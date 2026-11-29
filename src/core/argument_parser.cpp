@@ -1358,10 +1358,10 @@ namespace {
                         "Invalid --cropbox '{}'. A box needs six numbers x0,y0,z0,x1,y1,z1 with each minimum below its maximum",
                         ::args::get(cropbox)));
                 params.cropbox = *box;
+                if (!cropbox_rotation)
+                    params.cropbox_rotation = std::nullopt;
             }
             if (cropbox_rotation) {
-                if (!params.cropbox)
-                    return std::unexpected("--cropbox-rotation turns the --cropbox box about its centre: it needs --cropbox");
                 const auto rotation = lfs::core::param::parse_cropbox_rotation(::args::get(cropbox_rotation));
                 if (!rotation)
                     return std::unexpected(std::format(
@@ -1369,10 +1369,6 @@ namespace {
                         ::args::get(cropbox_rotation)));
                 params.cropbox_rotation = *rotation;
             }
-            if (crop && !params.cropbox && !params.resume_checkpoint && !params.resume_project)
-                return std::unexpected(
-                    "--crop removes the splats outside the training crop box when training completes and when exporting: "
-                    "it needs --cropbox, or a resumed project that has a crop box");
 
             auto add_splat_freeze = parse_add_splat_freeze_modifiers(args);
             if (!add_splat_freeze) {
@@ -2237,6 +2233,11 @@ lfs::core::args::parse_args_and_params(int argc, const char* const argv[], const
             return std::unexpected(std::format("Config load failed: {}", opt_result.error()));
         }
         params->optimization = *opt_result;
+        if (params->overrides.cropbox && !params->cropbox.has_value()) {
+            params->cropbox = params->overrides.cropbox;
+            if (!params->cropbox_rotation.has_value())
+                params->cropbox_rotation = params->overrides.cropbox_rotation;
+        }
 
         if (!strategy.empty() &&
             !lfs::core::param::strategy_names_match(strategy, params->optimization.strategy)) {
@@ -2292,6 +2293,15 @@ lfs::core::args::parse_args_and_params(int argc, const char* const argv[], const
 
     if (apply_overrides) {
         apply_overrides();
+    }
+    if (params->cropbox_rotation && !params->cropbox) {
+        return std::unexpected(
+            "--cropbox-rotation turns the --cropbox box about its centre: it needs --cropbox");
+    }
+    if (flag_given("--crop") && !params->cropbox && !params->resume_checkpoint && !params->resume_project) {
+        return std::unexpected(
+            "--crop removes the splats outside the training crop box when training completes and when exporting: "
+            "it needs --cropbox, or a resumed project that has a crop box");
     }
     // A resumed project may hold its own mesh; the trainer checks that one when it starts.
     if (params->optimization.eval_green_infill && !params->resume_project && !params->resume_checkpoint &&

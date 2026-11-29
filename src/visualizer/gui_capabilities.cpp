@@ -1827,6 +1827,32 @@ namespace lfs::vis::cap {
         if (!bounds_valid)
             return std::unexpected("Cannot compute bounds for node: " + parent->name);
 
+        if (use_percentile) {
+            // Keep all dataset cameras inside the fitted ROI and leave a proportional safety margin.
+            const glm::mat4 world_to_parent = glm::inverse(scene.getWorldTransform(parent->id));
+            for (const auto* node : scene.getNodes()) {
+                if (node->type != core::NodeType::CAMERA || !node->camera)
+                    continue;
+                const auto cam_pos_tensor = node->camera->cam_position().cpu().contiguous();
+                if (!cam_pos_tensor.is_valid() || cam_pos_tensor.numel() < 3)
+                    continue;
+                const float* p = cam_pos_tensor.ptr<float>();
+                const glm::vec4 cam_world = scene.getWorldTransform(node->id) * glm::vec4(p[0], p[1], p[2], 1.0f);
+                const glm::vec3 cam_local(world_to_parent * cam_world);
+                if (std::isfinite(cam_local.x) && std::isfinite(cam_local.y) && std::isfinite(cam_local.z)) {
+                    min_bounds = glm::min(min_bounds, cam_local);
+                    max_bounds = glm::max(max_bounds, cam_local);
+                }
+            }
+            const glm::vec3 span = glm::max(max_bounds - min_bounds, glm::vec3(0.0f));
+            const glm::vec3 pad(
+                std::clamp(0.02f * span.x, 1.0f, 6.0f),
+                std::clamp(0.02f * span.y, 1.0f, 6.0f),
+                std::clamp(0.02f * span.z, 1.0f, 6.0f));
+            min_bounds -= glm::vec3(pad.x, pad.y, std::min(pad.z, 2.0f));
+            max_bounds += pad;
+        }
+
         const auto before_data = *cropbox_node->cropbox;
         const auto before_transform = scene_manager.getNodeTransform(cropbox_node->name);
         bool show_before = cropbox_node->visible;

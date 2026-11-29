@@ -588,9 +588,12 @@ namespace lfs::core {
         struct LFS_CORE_API ExplicitTrainingOverrides {
             std::string optimization_json;
             std::string dataset_json;
+            std::optional<std::array<float, 6>> cropbox;
+            std::optional<std::array<float, 3>> cropbox_rotation;
 
             [[nodiscard]] bool empty() const noexcept {
-                return optimization_json.empty() && dataset_json.empty();
+                return optimization_json.empty() && dataset_json.empty() && !cropbox.has_value() &&
+                       !cropbox_rotation.has_value();
             }
             [[nodiscard]] bool has_optimization_key(std::string_view key) const;
             [[nodiscard]] bool has_dataset_key(std::string_view key) const;

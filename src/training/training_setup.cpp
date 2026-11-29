@@ -1453,9 +1453,13 @@ namespace lfs::training {
             }));
         }
         lfs::core::NodeId cropbox_id = scene.getCropForRole(model->id, lfs::core::CropRole::Primary, lfs::core::NodeType::CROPBOX);
-        if (cropbox_id == lfs::core::NULL_NODE) {
-            cropbox_id = scene.addCropBox("Model_cropbox", model->id);
+        const lfs::core::NodeId polygon_id =
+            scene.getCropForRole(model->id, lfs::core::CropRole::Primary, lfs::core::NodeType::CROP_POLYGON);
+        if (cropbox_id != lfs::core::NULL_NODE || polygon_id != lfs::core::NULL_NODE) {
+            LOG_INFO("Region of interest: keeping existing crop region on training model");
+            return {};
         }
+        cropbox_id = scene.addCropBox("Model_cropbox", model->id);
         if (cropbox_id == lfs::core::NULL_NODE) {
             return lfs::Status::failure(lfs::make_error(lfs::ErrorInit{
                 .code = lfs::ErrorCode::Internal,
