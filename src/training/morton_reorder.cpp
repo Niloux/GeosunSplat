@@ -620,6 +620,14 @@ namespace lfs::training::morton {
         if (optimizer != nullptr) {
             permute_optimizer(*optimizer, result.permutation, perm32, stream, scratch, bounds);
             permute_optimizer_shN(*optimizer, splat, result.permutation, stream, scratch, bounds);
+            auto& lazy_step = optimizer->lazy_last_step_mutable();
+            if (lazy_step.is_valid() && lazy_step.ndim() == 2 && lazy_step.size(0) == n) {
+                permute_row_tensor(lazy_step, perm32, scratch, stream);
+            }
+            auto& geom_step = optimizer->geom_last_step_mutable();
+            if (geom_step.is_valid() && geom_step.ndim() == 2 && geom_step.size(0) == n) {
+                permute_row_tensor(geom_step, perm32, scratch, stream);
+            }
         }
         if (extra_rows) {
             extra_rows([&](Tensor& rows) { permute_row_tensor(rows, perm32, scratch, stream); });
