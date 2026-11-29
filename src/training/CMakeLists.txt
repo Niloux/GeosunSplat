@@ -149,7 +149,6 @@ set(TRAINING_NEW_SOURCES
         normal_auto_generate.cpp
         las_prior_sidecar.cpp
         photometric_weights_sidecar.cpp
-        roi_sidecar.cpp
         vram_ledger.cpp
         perf_bench.cpp
     training_setup.cpp
