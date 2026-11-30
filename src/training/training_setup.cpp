@@ -591,6 +591,10 @@ namespace lfs::training {
                 lfs::core::SplatData::ShNLayout::Swizzled);
             merged_with_base_scale.set_active_sh_degree(merged->get_active_sh_degree());
             applyTrainingSHDegree(merged_with_base_scale, sh_degree);
+            if (merged->has_spherical_beta()) {
+                merged_with_base_scale.set_sb_params(
+                    std::move(merged->sb_params_raw()), merged->get_sb_lobes());
+            }
             merged_with_base_scale.set_frozen_ranges(std::move(frozen_ranges));
             model = std::move(merged_with_base_scale);
             return true;
@@ -801,6 +805,11 @@ namespace lfs::training {
                 isAllocatorBackedTrainingTensorReady(model.scaling_raw(), target_capacity) &&
                 isAllocatorBackedTrainingTensorReady(model.rotation_raw(), target_capacity) &&
                 isAllocatorBackedTrainingTensorReady(model.opacity_raw(), target_capacity) &&
+                (!model.has_spherical_beta() ||
+                 (model.sb_params_raw().is_valid() &&
+                  model.sb_params_raw().device() == lfs::core::Device::CUDA &&
+                  model.sb_params_raw().is_contiguous() &&
+                  model.sb_params_raw().capacity() >= target_capacity)) &&
                 shN_ready && bounds_ready;
             if (already_allocator_backed && !force_reallocation) {
                 model.set_tensor_allocator(tensor_allocator);
@@ -850,6 +859,29 @@ namespace lfs::training {
                     model.rotation_raw(), model.rotation_raw().shape(), target_capacity, "SplatData.rotation");
                 lfs::core::Tensor opacity = copy_param(
                     model.opacity_raw(), model.opacity_raw().shape(), target_capacity, "SplatData.opacity");
+                const int sb_lobes = model.get_sb_lobes();
+                lfs::core::Tensor sb_params;
+                if (model.has_spherical_beta()) {
+                    lfs::core::Tensor src_sb = model.sb_params_raw();
+                    if (src_sb.device() != lfs::core::Device::CUDA) {
+                        src_sb = src_sb.cuda();
+                    }
+                    if (!src_sb.is_contiguous()) {
+                        src_sb = src_sb.contiguous();
+                    }
+                    const size_t sb_cap = std::max<size_t>(
+                        target_capacity, src_sb.shape().rank() > 0 ? src_sb.shape()[0] : 0);
+                    if (src_sb.capacity() >= sb_cap) {
+                        sb_params = std::move(src_sb);
+                    } else {
+                        sb_params = lfs::core::Tensor::zeros_direct(
+                            src_sb.shape(), sb_cap, lfs::core::Device::CUDA, src_sb.dtype());
+                        sb_params.set_name("SplatData.sb_params");
+                        if (src_sb.numel() > 0) {
+                            sb_params.copy_from(src_sb);
+                        }
+                    }
+                }
 
                 lfs::core::Tensor shN;
                 lfs::core::Tensor shN_bounds;
@@ -939,6 +971,9 @@ namespace lfs::training {
                 }
                 if (max_screen_share.is_valid()) {
                     migrated._max_screen_share = std::move(max_screen_share);
+                }
+                if (sb_lobes > 0 && sb_params.is_valid()) {
+                    migrated.set_sb_params(std::move(sb_params), sb_lobes);
                 }
                 migrated.set_frozen_ranges(std::move(frozen_ranges));
                 model = std::move(migrated);
@@ -1900,7 +1935,14 @@ namespace lfs::training {
             if (cropped)
                 LOG_INFO("Exporting the splats inside the crop box: {} of {}", cropped->size(), unfrozen.visible_count());
         }
-        const auto& model = cropped ? *cropped : unfrozen;
+        const auto& base_model = cropped ? *cropped : unfrozen;
+        std::optional<lfs::core::SplatData> stripped_sb;
+        if (params.optimization.sb_strip_on_export && base_model.has_spherical_beta()) {
+            stripped_sb = base_model.clone();
+            stripped_sb->clear_spherical_beta();
+            LOG_INFO("Stripped Spherical Beta lobes on export (pure diffuse SH0)");
+        }
+        const auto& model = stripped_sb ? *stripped_sb : base_model;
         const std::filesystem::path out_dir = params.dataset.output_path;
         const std::string stem = params.dataset.output_name.empty()
                                      ? std::format("splat_{}", trainer.get_current_iteration())

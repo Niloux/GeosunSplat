@@ -756,6 +756,7 @@ set(TEST_FILES
     test_gradient_residual.cpp
     test_fused_reg_loss.cpp
     test_gut_regularization.cpp
+    test_spherical_beta.cpp
     test_opacity_gradients.cpp
     test_fused_bg_blend.cpp
     test_photometric_hygiene.cpp
@@ -2440,5 +2441,21 @@ add_test(NAME OpacityGradients COMMAND opacity_gradient_tests)
 set_tests_properties(OpacityGradients PROPERTIES LABELS "fast;gpu" TIMEOUT 120)
 if(WIN32)
     set_tests_properties(OpacityGradients PROPERTIES ENVIRONMENT_MODIFICATION
+        "PATH=path_list_prepend:$<TARGET_FILE_DIR:lfs_core>")
+endif()
+
+add_executable(spherical_beta_tests test_main.cpp test_spherical_beta.cpp)
+target_compile_features(spherical_beta_tests PRIVATE cxx_std_23)
+target_compile_definitions(spherical_beta_tests PRIVATE PROJECT_ROOT_PATH="${CMAKE_SOURCE_DIR}")
+target_include_directories(spherical_beta_tests PRIVATE
+    ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/src/training ${CUDAToolkit_INCLUDE_DIRS})
+target_link_libraries(spherical_beta_tests PRIVATE lfs_training lfs_core lfs_io GTest::gtest CUDA::cudart)
+if(COMMAND lfs_enable_fast_cxx_compile)
+    lfs_enable_fast_cxx_compile(spherical_beta_tests)
+endif()
+add_test(NAME SphericalBeta COMMAND spherical_beta_tests)
+set_tests_properties(SphericalBeta PROPERTIES LABELS "fast;gpu" TIMEOUT 120)
+if(WIN32)
+    set_tests_properties(SphericalBeta PROPERTIES ENVIRONMENT_MODIFICATION
         "PATH=path_list_prepend:$<TARGET_FILE_DIR:lfs_core>")
 endif()

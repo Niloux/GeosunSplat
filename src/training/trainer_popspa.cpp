@@ -42,9 +42,13 @@ namespace lfs::training {
             // Adam allocates gradients lazily. Empty views still need a zero
             // gradient for every resident parameter so momentum and age advance.
             for (const auto type : {ParamType::Means, ParamType::Sh0, ParamType::ShN,
-                                    ParamType::Scaling, ParamType::Rotation, ParamType::Opacity}) {
-                if (type != ParamType::ShN || model.max_sh_coeffs_rest() > 0)
-                    (void)optimizer->get_grad(type);
+                                    ParamType::Scaling, ParamType::Rotation, ParamType::Opacity,
+                                    ParamType::SbParams}) {
+                if (type == ParamType::ShN && model.max_sh_coeffs_rest() == 0)
+                    continue;
+                if (type == ParamType::SbParams && !model.has_spherical_beta())
+                    continue;
+                (void)optimizer->get_grad(type);
             }
             apply_frozen_ranges_to_optimizer(model, *optimizer, 0.0f);
             return optimizer;

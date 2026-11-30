@@ -280,12 +280,22 @@ namespace lfs::core {
             // 0 disables. Applied until stop_refine, at the densify-safe mutation point.
             size_t morton_reorder_interval = 1'000;
             int sh_degree = 3;
+            // Spherical Beta view-dependent color (Beta Splatting, Liu et al.). Additive lobes on
+            // top of the SH base color; orthogonal to sh_degree. 0 disables.
+            int sb_lobes = 0;
+            float sb_params_lr = 0.001f;
             float opacity_reg = 0.01f;
             float scale_reg = 0.01f;
             float scale_reg_decay_power = -1.0f;
             float erank_reg = 0.0f;
             float dc_reg = 0.0f;
             float sh_rest_reg = 0.0f;
+            // Constrained Spherical Beta controls (diffuse extraction on 3DGUT): L1 penalty on
+            // lobe colors, minimum sharpness beta, activation iteration, and stripping lobes on export.
+            float sb_color_reg = 0.0f;
+            float sb_min_beta = 0.0f;
+            int sb_start_iter = 1500;
+            bool sb_strip_on_export = false;
             float thin_structure_weight = 0.0f;
             float gradient_loss_weight = 0.0f;
             bool opacity_decay_rendered_only = false;
@@ -361,7 +371,8 @@ namespace lfs::core {
             int exposure_correction_grid_start_iter = 1000;
 
             [[nodiscard]] bool bilateral_grid_active() const {
-                return use_bilateral_grid || use_exposure_correction;
+                return use_bilateral_grid ||
+                       (use_exposure_correction && exposure_correction_grid_start_iter >= 0);
             }
             [[nodiscard]] bool ppisp_active() const {
                 return use_ppisp || use_exposure_correction;

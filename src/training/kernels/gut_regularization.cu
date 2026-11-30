@@ -94,4 +94,63 @@ namespace lfs::training::kernels {
         LFS_CUDA_LAUNCH_CHECK(stream, "training.regularization.gut_params");
     }
 
+    namespace {
+        constexpr float kSbSoftplusBeta = 6.931471805599453f; // 10 * ln(2)
+        constexpr float kSbMinRawRgb = -0.75f;
+
+        __global__ void gut_sb_post_step_kernel(
+            float* __restrict__ sb_params,
+            const size_t n,
+            const int sb_lobes,
+            const float min_beta,
+            const float max_beta,
+            const float color_decay,
+            const float* __restrict__ blend_peak) {
+            const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+            if (i >= n) {
+                return;
+            }
+            const bool visible = (blend_peak == nullptr || blend_peak[i] > 0.0f);
+            const size_t stride = static_cast<size_t>(sb_lobes) * 6u;
+            float* const p = sb_params + i * stride;
+            for (int l = 0; l < sb_lobes; ++l) {
+                const int off = l * 6;
+                for (int c = 0; c < 3; ++c) {
+                    float val = p[off + c];
+                    if (visible && color_decay > 0.0f) {
+                        const float z = val * kSbSoftplusBeta;
+                        float d_sp = 1.0f;
+                        if (z < -20.0f) {
+                            d_sp = expf(z);
+                        } else if (z <= 20.0f) {
+                            d_sp = 1.0f / (1.0f + expf(-z));
+                        }
+                        val -= color_decay * d_sp;
+                    }
+                    p[off + c] = fmaxf(val, kSbMinRawRgb);
+                }
+                p[off + 5] = fminf(fmaxf(p[off + 5], min_beta), max_beta);
+            }
+        }
+    } // namespace
+
+    void launch_gut_sb_post_step(
+        float* sb_params,
+        const size_t n,
+        const int sb_lobes,
+        const float min_beta,
+        const float max_beta,
+        const float color_decay,
+        const float* blend_peak,
+        cudaStream_t stream) {
+        stream = resolve_stream(stream);
+        if (n == 0 || sb_lobes <= 0 || sb_params == nullptr) {
+            return;
+        }
+        constexpr size_t kBlock = 256;
+        gut_sb_post_step_kernel<<<static_cast<unsigned int>((n + kBlock - 1) / kBlock), kBlock, 0, stream>>>(
+            sb_params, n, sb_lobes, min_beta, max_beta, color_decay, blend_peak);
+        LFS_CUDA_LAUNCH_CHECK(stream, "training.gut_sb_post_step");
+    }
+
 } // namespace lfs::training::kernels

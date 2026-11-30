@@ -34,4 +34,17 @@ namespace lfs::training::kernels {
         cudaStream_t stream = nullptr,
         const GutShapeRegularization& shape = {});
 
+    // Post-step Spherical Beta constraint kernel: applies visible-only decoupled color decay
+    // (p_rgb -= color_decay * d_softplus(p_rgb)), floors raw RGB at -0.75 to prevent permanent
+    // float32 gradient death, and clamps sharpness beta into [min_beta, max_beta].
+    void launch_gut_sb_post_step(
+        float* sb_params, // [N, sb_lobes * 6]
+        size_t n,
+        int sb_lobes,
+        float min_beta,
+        float max_beta,
+        float color_decay,
+        const float* blend_peak = nullptr, // [N], nullable; when non-null, decays visible splats only
+        cudaStream_t stream = nullptr);
+
 } // namespace lfs::training::kernels

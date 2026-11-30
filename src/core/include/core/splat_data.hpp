@@ -265,6 +265,25 @@ namespace lfs::core {
         inline Tensor& sh0_raw() { return _sh0; }
         inline const Tensor& sh0_raw() const { return _sh0; }
 
+        static constexpr int MAX_SB_LOBES = 8;
+        static constexpr int SB_PARAMS_PER_LOBE = 6;
+
+        inline Tensor& sb_params() { return _sb_params; }
+        inline const Tensor& sb_params() const { return _sb_params; }
+        inline Tensor& sb_params_raw() { return _sb_params; }
+        inline const Tensor& sb_params_raw() const { return _sb_params; }
+        [[nodiscard]] int get_sb_lobes() const { return _sb_lobes; }
+        [[nodiscard]] bool has_spherical_beta() const {
+            return _sb_lobes > 0 && _sb_params.is_valid() &&
+                   _sb_params.ndim() == 2 && _sb_params.shape()[0] == size() &&
+                   _sb_params.shape()[1] == static_cast<size_t>(_sb_lobes) * SB_PARAMS_PER_LOBE;
+        }
+        void set_sb_params(Tensor sb_params, int sb_lobes);
+        void init_spherical_beta(int sb_lobes, float min_beta = 0.0f);
+        void clear_spherical_beta();
+        void reserve_spherical_beta(size_t capacity);
+        [[nodiscard]] static Tensor make_spherical_beta_rows(size_t n, int sb_lobes, uint32_t seed, float min_beta = 0.0f);
+
         // shN is stored in vksplat-style float4-packed swizzled layout: 1D float tensor of
         // sh_swizzled_float_count(N, max_rest) = ceil(N / SH_REORDER_SIZE)
         //                                        * slots_for_max_rest
@@ -535,6 +554,9 @@ namespace lfs::core {
         Tensor _scaling;
         Tensor _rotation;
         Tensor _opacity;
+        // Spherical Beta lobes, dense [N, _sb_lobes * 6]; empty when disabled.
+        Tensor _sb_params;
+        int _sb_lobes = 0;
 
         // Soft deletion mask: bool tensor [N], true = hidden from rendering
         Tensor _deleted;

@@ -15,6 +15,7 @@
 #include "core/tensor/internal/cuda_stream_context.hpp"
 #include "core/tensor/internal/tensor_serialization.hpp"
 #include "diagnostics/vram_profiler.hpp"
+#include "lfs/kernels/gut_regularization.cuh"
 #include "lfs/training/joint_adam_codec.hpp"
 #include "lfs/training/ray_depth_step.cuh"
 #include "lfs/training/sh_value_storage.hpp"
@@ -676,6 +677,22 @@ namespace lfs::training {
                 fast_lfs::optimizer::ray_depth_commit(ray_depth, batch_stream);
         }
         step_param(ParamType::ShN, iteration, apply_sh_warmup);
+        if (splat_data_.has_spherical_beta() && iteration >= sb_start_iter_) {
+            step_param(ParamType::SbParams, iteration, false);
+            auto& sb = splat_data_.sb_params();
+            if (sb.is_valid() && sb.numel() > 0) {
+                const float sb_lr = static_cast<float>(get_param_lr(ParamType::SbParams));
+                kernels::launch_gut_sb_post_step(
+                    sb.ptr<float>(),
+                    static_cast<size_t>(sb.size(0)),
+                    splat_data_.get_sb_lobes(),
+                    sb_min_beta_,
+                    4.0f,
+                    sb_lr * sb_color_reg_,
+                    gut_cfg.blend_peak,
+                    sb.stream());
+            }
+        }
     }
 
     void AdamOptimizer::flush_lazy_steps() {
@@ -809,8 +826,9 @@ namespace lfs::training {
             const auto name = param_name(type);
             auto& state = states_[name];
 
-            if (!param.is_valid()) {
+            if (!param.is_valid() || param.numel() == 0) {
                 state = AdamParamState{};
+                state.size = 0;
                 continue;
             }
 
@@ -890,6 +908,7 @@ namespace lfs::training {
         case ParamType::Scaling: return splat_data_.scaling_raw();
         case ParamType::Rotation: return splat_data_.rotation_raw();
         case ParamType::Opacity: return splat_data_.opacity_raw();
+        case ParamType::SbParams: return splat_data_.sb_params();
         }
         throw std::runtime_error("Invalid ParamType");
     }
@@ -919,6 +938,7 @@ namespace lfs::training {
         case ParamType::Scaling: return "scaling";
         case ParamType::Rotation: return "rotation";
         case ParamType::Opacity: return "opacity";
+        case ParamType::SbParams: return "sb_params";
         }
         return "unknown";
     }
@@ -1013,6 +1033,12 @@ namespace lfs::training {
         auto& param = get_param(type);
         const auto name = param_name(type);
 
+        if (type == ParamType::SbParams && (!param.is_valid() || param.numel() == 0)) {
+            auto& state = states_[name];
+            state = AdamParamState{};
+            state.size = 0;
+            return;
+        }
         if (!param.is_valid()) {
             throw std::runtime_error("init_state: " + name + " not valid");
         }
@@ -1076,6 +1102,15 @@ namespace lfs::training {
 
         auto& state = states_[name];
         if (state.grad.is_valid() && state.grad.numel() > 0) {
+            return;
+        }
+        if (type == ParamType::SbParams && (!param.is_valid() || param.numel() == 0)) {
+            if (!state.grad.is_valid()) {
+                const auto dev = splat_data_.means().is_valid()
+                                     ? splat_data_.means().device()
+                                     : lfs::core::Device::CUDA;
+                state.grad = lfs::core::Tensor::zeros(lfs::core::TensorShape({0}), dev);
+            }
             return;
         }
         if (!param.is_valid() || param.ndim() == 0) {
@@ -1743,6 +1778,8 @@ namespace lfs::training {
         // ran with t≈1001 bias correction instead of t=1.
         const auto active_rest = splat_data_.active_sh_coeffs_rest();
         for (const auto type : all_param_types()) {
+            if (type == ParamType::SbParams)
+                continue;
             auto& param = get_param(type);
             if (!param.is_valid() || param.numel() == 0)
                 continue;
@@ -1911,6 +1948,10 @@ namespace lfs::training {
              !state.exp_avg.is_valid())) {
             return;
         }
+        if (type == ParamType::SbParams &&
+            (!param.is_valid() || param.numel() == 0 || !state.exp_avg.is_valid())) {
+            return;
+        }
 
         if (!param.is_valid() || param.shape().rank() == 0) {
             LOG_WARN("extend_state_by_gather: {} param invalid", name);
@@ -2029,6 +2070,10 @@ namespace lfs::training {
         auto& state = states_[name];
         if (type == ParamType::ShN &&
             (splat_data_.max_sh_coeffs_rest() == 0 || !state.exp_avg.is_valid())) {
+            return;
+        }
+        if (type == ParamType::SbParams &&
+            (!param.is_valid() || param.numel() == 0 || !state.exp_avg.is_valid())) {
             return;
         }
 
@@ -2701,6 +2746,8 @@ namespace lfs::training {
                 return ParamType::Rotation;
             if (name == "opacity")
                 return ParamType::Opacity;
+            if (name == "sb_params")
+                return ParamType::SbParams;
             return std::nullopt;
         };
 
@@ -2907,6 +2954,10 @@ namespace lfs::training {
         }
 
         for (auto& [name, state] : states_) {
+            if (name == "sb_params" &&
+                (!splat_data_.sb_params().is_valid() || splat_data_.sb_params().numel() == 0)) {
+                continue;
+            }
             const bool is_shN = (name == "shN");
             // Moments use float-count capacity for swizzled shN, primitive rows otherwise.
             // Scales / joint_bounds are always per-primitive (bounds table is ceil(N/256)).

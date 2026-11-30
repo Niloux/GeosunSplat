@@ -1640,6 +1640,7 @@ namespace lfs::training {
         const size_t noise_rows = noise_infill_rows(splatData);
         EvaluationViewSource source{.num_gaussians = static_cast<int>(splatData.size() - noise_rows)};
         lfs::core::SplatData* rendered = &splatData_mutable;
+        bool enable_sb = true;
         source.render = [&](lfs::core::Camera&, lfs::core::Camera& render_camera, const float dilation_scale)
             -> lfs::Result<EvaluationRenderResult> {
             try {
@@ -1649,7 +1650,7 @@ namespace lfs::training {
                         render_camera, *rendered, background,
                         1.0f, _params.optimization.mip_filter,
                         render_normal ? GsplatRenderMode::RGB_D_N : GsplatRenderMode::RGB_D,
-                        true);
+                        true, enable_sb);
                 } else {
                     output = fast_rasterize(
                         render_camera, *rendered, background,
@@ -1685,6 +1686,27 @@ namespace lfs::training {
             }
         }
         auto metrics = evaluate_views(iteration, val_dataset, source, background, image_loader, surface_view_boundary);
+        if (!metrics.cancelled && _params.optimization.gut && splatData.has_spherical_beta() &&
+            _params.optimization.sb_strip_on_export) {
+            try {
+                enable_sb = false;
+                auto diffuse_source = source;
+                diffuse_source.report_scores = false;
+                diffuse_source.image_dir = _params.dataset.output_path / std::format("eval_step_{}_diffuse", iteration);
+                diffuse_source.image_labels[1] = "Render (Diffuse SH0)";
+                const auto diffuse = evaluate_views(
+                    iteration, val_dataset, diffuse_source, background, image_loader, surface_view_boundary);
+                enable_sb = true;
+                if (!diffuse.cancelled) {
+                    LOG_INFO("[Eval Diffuse] Step {}: PSNR={:.4f}, SSIM={:.4f}{}",
+                             iteration, diffuse.psnr, diffuse.ssim,
+                             diffuse.lpips ? std::format(", LPIPS={:.4f}", *diffuse.lpips) : "");
+                }
+            } catch (const std::exception& e) {
+                enable_sb = true;
+                LOG_WARN("Eval: diffuse pass failed: {}", e.what());
+            }
+        }
         hidden_noise.reset();
         if (!_params.optimization.eval_green_infill || metrics.cancelled)
             return metrics;

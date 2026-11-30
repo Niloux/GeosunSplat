@@ -84,7 +84,7 @@ namespace lfs::training {
         bool is_known_model_attribute(const std::string& name) {
             return name == "means" || name == "position" || name == "scaling" || name == "scale" ||
                    name == "rotation" || name == "rot" || name == "opacity" || name == "alpha" ||
-                   name == "sh0" || name == "shN" || name == "sh";
+                   name == "sh0" || name == "shN" || name == "sh" || name == "sb_params";
         }
 
         std::optional<ParamType> param_type_from_attribute(const std::string& name) {
@@ -100,6 +100,8 @@ namespace lfs::training {
                 return ParamType::Sh0;
             if (name == "shN")
                 return ParamType::ShN;
+            if (name == "sb_params")
+                return ParamType::SbParams;
             return std::nullopt;
         }
     } // namespace
@@ -322,6 +324,14 @@ namespace lfs::training {
             // swizzled.
             row_dim_out = static_cast<std::size_t>(model.size());
             return &model.shN_raw();
+        }
+        if (name == "sb_params") {
+            if (!model.has_spherical_beta()) {
+                row_dim_out = 0;
+                return nullptr;
+            }
+            row_dim_out = model.sb_params_raw().shape()[0];
+            return &model.sb_params_raw();
         }
         return std::unexpected(std::string("Unknown attribute: ") + name);
     }

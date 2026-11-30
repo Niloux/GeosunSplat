@@ -76,7 +76,8 @@ namespace lfs::training {
         ShN,
         Scaling,
         Rotation,
-        Opacity
+        Opacity,
+        SbParams
     };
 
     struct FastGSFusedAdamParam {
@@ -167,6 +168,14 @@ namespace lfs::training {
         bool step_gut_fused_shN(int iteration, const float* v_colors, const float* dirs,
                                 int color_stride, cudaStream_t stream);
         void set_gut_regularization(const GutRegularizationConfig& cfg) { gut_reg_ = cfg; }
+        void set_sb_constraints(int start_iter, float min_beta, float color_reg = 0.0f) noexcept {
+            sb_start_iter_ = start_iter;
+            sb_min_beta_ = min_beta;
+            sb_color_reg_ = color_reg;
+        }
+        [[nodiscard]] int sb_start_iter() const noexcept { return sb_start_iter_; }
+        [[nodiscard]] float sb_min_beta() const noexcept { return sb_min_beta_; }
+        [[nodiscard]] float sb_color_reg() const noexcept { return sb_color_reg_; }
         void set_crop_damping_mask(lfs::core::Tensor mask);
         // Rows whose refine, sampling and keep scores are scaled by cropbox_lr_scale.
         void set_crop_score_mask(lfs::core::Tensor mask);
@@ -227,9 +236,10 @@ namespace lfs::training {
             return (it != config_.param_lrs.end()) ? it->second : static_cast<double>(config_.lr);
         }
 
-        static constexpr std::array<ParamType, 6> all_param_types() {
+        static constexpr std::array<ParamType, 7> all_param_types() {
             return {ParamType::Means, ParamType::Sh0, ParamType::ShN,
-                    ParamType::Scaling, ParamType::Rotation, ParamType::Opacity};
+                    ParamType::Scaling, ParamType::Rotation, ParamType::Opacity,
+                    ParamType::SbParams};
         }
 
         // MCMC operations (atomically update params + optimizer state)
@@ -308,6 +318,9 @@ namespace lfs::training {
         uint8_t zeroed_in_step_mask_ = 0;
         bool has_lazy_pending_ = false;
         GutRegularizationConfig gut_reg_{};
+        int sb_start_iter_ = 0;
+        float sb_min_beta_ = 0.0f;
+        float sb_color_reg_ = 0.0f;
         // Per-primitive [N, 2] uint8 storage holding uint16_t last-update step
         // for exact closed-form lazy Adam catch-up on sparse updates.
         lfs::core::Tensor lazy_last_step_;

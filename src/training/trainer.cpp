@@ -226,15 +226,25 @@ namespace lfs::training {
         constexpr float NON_JPEG_THRESHOLD = 0.1f;
         constexpr size_t JPEG_HOT_DECODER_POOL_SIZE = 2;
 
+        [[nodiscard]] std::expected<void, std::string> require_gsplat_for_spherical_beta(
+            const lfs::core::param::OptimizationParameters& opt) {
+            if (opt.sb_lobes > 0 && !opt.gut) {
+                return std::unexpected(
+                    "Spherical Beta lobes (--sb-lobes > 0) require the 3DGUT gsplat rasterizer; enable --gut");
+            }
+            return {};
+        }
+
         [[nodiscard]] std::optional<std::string_view> first_non_finite_parameter(
             const lfs::core::SplatData& model) {
-            const std::array<std::pair<std::string_view, const lfs::core::Tensor*>, 6> parameters{{
+            const std::array<std::pair<std::string_view, const lfs::core::Tensor*>, 7> parameters{{
                 {"means", &model.means()},
                 {"scaling", &model.scaling_raw()},
                 {"rotation", &model.rotation_raw()},
                 {"opacity", &model.opacity_raw()},
                 {"sh0", &model.sh0()},
                 {"shN", &model.shN()},
+                {"sb_params", &model.sb_params_raw()},
             }};
             for (const auto& [name, tensor] : parameters) {
                 if (tensor->is_valid() && tensor->numel() > 0 &&
@@ -801,6 +811,7 @@ namespace lfs::training {
             add_tensor_entry(entries, "means", splat.means());
             add_tensor_entry(entries, "sh0", splat.sh0());
             add_tensor_entry(entries, "shN", splat.shN());
+            add_tensor_entry(entries, "sb_params", splat.sb_params_raw());
             add_tensor_entry(entries, "scaling", splat.scaling_raw());
             add_tensor_entry(entries, "rotation", splat.rotation_raw());
             add_tensor_entry(entries, "opacity", splat.opacity_raw());
@@ -824,7 +835,8 @@ namespace lfs::training {
                     : type == ParamType::ShN      ? "shN"
                     : type == ParamType::Scaling  ? "scaling"
                     : type == ParamType::Rotation ? "rotation"
-                                                  : "opacity";
+                    : type == ParamType::Opacity  ? "opacity"
+                                                  : "sb_params";
                 record_vram_tensor("optimizer.adam", prefix + ".grad", state->grad);
                 record_vram_tensor("optimizer.adam", prefix + ".exp_avg", state->exp_avg);
             }
@@ -3706,6 +3718,9 @@ namespace lfs::training {
         if (const auto validation_error = params.validate(); !validation_error.empty()) {
             return std::unexpected("Invalid training parameters: " + validation_error);
         }
+        if (auto sb_check = require_gsplat_for_spherical_beta(params.optimization); !sb_check) {
+            return std::unexpected(sb_check.error());
+        }
         if (params.optimization.bg_mode == lfs::core::param::BackgroundMode::Image) {
             if (params.optimization.bg_image_path.empty()) {
                 return std::unexpected(
@@ -3904,6 +3919,16 @@ namespace lfs::training {
                          max_cap, splat.size(), max_cap);
                 lfs::core::random_choose(splat, max_cap);
                 syncTrainingSceneTopology(scene_, splat);
+            }
+
+            if (params_.optimization.sb_lobes > 0) {
+                if (!splat.has_spherical_beta()) {
+                    splat.init_spherical_beta(params_.optimization.sb_lobes, params_.optimization.sb_min_beta);
+                } else if (splat.get_sb_lobes() != params_.optimization.sb_lobes) {
+                    return std::unexpected(std::format(
+                        "Loaded model has {} Spherical Beta lobes, expected {}",
+                        splat.get_sb_lobes(), params_.optimization.sb_lobes));
+                }
             }
 
             // Re-initialize strategy with new parameters
@@ -7890,8 +7915,11 @@ namespace lfs::training {
                             for (;;) {
                                 ++forward_attempts;
                                 try {
+                                    auto& model_for_fwd = strategy_->get_model();
+                                    const bool sb_active_this_iter =
+                                        model_for_fwd.has_spherical_beta() && iter >= step_params.sb_start_iter;
                                     auto rasterize_result = gsplat_rasterize_forward(
-                                        *cam, strategy_->get_model(), bg,
+                                        *cam, model_for_fwd, bg,
                                         0, 0, 0, 0,
                                         1.0f, step_params.mip_filter,
                                         (normal_loss_weight_now > 0.f ||
@@ -7905,7 +7933,7 @@ namespace lfs::training {
                                            roi_surface_weights)
                                             ? GsplatRenderMode::RGB_D
                                             : GsplatRenderMode::RGB,
-                                        true, bg_tile, cull_weights, nullptr, cull_margin);
+                                        true, bg_tile, cull_weights, nullptr, cull_margin, sb_active_this_iter);
                                     if (!rasterize_result) {
                                         auto typed = lfs::from_legacy_expected<
                                             std::pair<RenderOutput, GsplatRasterizeContext>>(
@@ -12165,6 +12193,22 @@ namespace lfs::training {
                 return std::unexpected(storage_result.error());
             }
             apply_frozen_ranges_to_optimizer(strategy_->get_model(), strategy_->get_optimizer());
+            if (auto sb_check = require_gsplat_for_spherical_beta(params_.optimization); !sb_check) {
+                return std::unexpected(sb_check.error());
+            }
+            if (params_.optimization.sb_lobes > 0) {
+                auto& resumed_model = strategy_->get_model();
+                if (!resumed_model.has_spherical_beta()) {
+                    resumed_model.init_spherical_beta(
+                        params_.optimization.sb_lobes, params_.optimization.sb_min_beta);
+                } else if (resumed_model.get_sb_lobes() != params_.optimization.sb_lobes) {
+                    return std::unexpected(std::format(
+                        "Checkpoint model has {} Spherical Beta lobes, expected {}",
+                        resumed_model.get_sb_lobes(), params_.optimization.sb_lobes));
+                }
+            }
+            strategy_->get_optimizer().set_sb_constraints(
+                params_.optimization.sb_start_iter, params_.optimization.sb_min_beta, params_.optimization.sb_color_reg);
             if (popspa_optimizer_)
                 apply_frozen_ranges_to_optimizer(strategy_->get_model(), *popspa_optimizer_, 0.0f);
             noise_infill_row_count_.store(noise_infill_rows(strategy_->get_model()), std::memory_order_relaxed);

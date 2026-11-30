@@ -459,7 +459,7 @@ namespace lfs::training::morton {
         template <typename Visit>
         void for_each_permuted_rows(core::SplatData& splat, const AdamOptimizer* optimizer, Visit&& visit) {
             for (const Tensor* param : {&splat.means(), &splat.sh0(), &splat.scaling_raw(),
-                                        &splat.rotation_raw(), &splat.opacity_raw()}) {
+                                        &splat.rotation_raw(), &splat.opacity_raw(), &splat.sb_params()}) {
                 visit(*param, true);
             }
             visit(splat._densification_info, false);
@@ -601,6 +601,9 @@ namespace lfs::training::morton {
         permute_rows_in_place(splat.scaling_raw(), perm32, scratch, stream);
         permute_rows_in_place(splat.rotation_raw(), perm32, scratch, stream);
         permute_rows_in_place(splat.opacity_raw(), perm32, scratch, stream);
+        if (splat.has_spherical_beta()) {
+            permute_rows_in_place(splat.sb_params(), perm32, scratch, stream);
+        }
         permute_shN_impl(splat, result.permutation, stream, scratch, bounds);
 
         if (splat._densification_info.is_valid() && splat._densification_info.numel() > 0) {

@@ -42,6 +42,38 @@ namespace lfs::core::param {
             .precision(0)
             .ui_step(100)
             .all_strategies()
+            .int_prop(&OptimizationParameters::sb_lobes,
+                      "sb_lobes", "Spherical Beta Lobes", d.sb_lobes, 0, 8,
+                      "Spherical Beta specular lobes per splat, added on top of the SH color; 0 turns it off")
+            .flags(PROP_ADVANCED)
+            .strategies({"mcmc", "mrnf"})
+            .float_prop(&OptimizationParameters::sb_params_lr,
+                        "sb_params_lr", "Spherical Beta LR", d.sb_params_lr, 0.0f, 0.1f,
+                        "Learning rate for Spherical Beta lobe parameters")
+            .precision(4)
+            .ui_step(1e-4)
+            .flags(PROP_LIVE_UPDATE | PROP_ADVANCED)
+            .strategies({"mcmc", "mrnf"})
+            .int_prop(&OptimizationParameters::sb_start_iter,
+                      "sb_start_iter", "Spherical Beta Start Iteration", d.sb_start_iter, 0, 100000,
+                      "Iteration at which Spherical Beta lobes activate")
+            .precision(0)
+            .ui_step(100)
+            .flags(PROP_LIVE_UPDATE | PROP_ADVANCED)
+            .strategies({"mcmc", "mrnf"})
+            .float_prop(&OptimizationParameters::sb_min_beta,
+                        "sb_min_beta", "Spherical Beta Min Sharpness", d.sb_min_beta, -4.0f, 4.0f,
+                        "Minimum sharpness parameter beta (exponent = 4 * exp(beta)) preventing wide diffuse lobes")
+            .precision(2)
+            .ui_step(0.1)
+            .flags(PROP_LIVE_UPDATE | PROP_ADVANCED)
+            .strategies({"mcmc", "mrnf"})
+            .bool_prop(&OptimizationParameters::sb_strip_on_export,
+                       "sb_strip_on_export", "Strip SB on Export", d.sb_strip_on_export,
+                       "Remove Spherical Beta lobes from final exported splats to deliver pure diffuse SH0")
+            .flags(PROP_LIVE_UPDATE | PROP_ADVANCED)
+            .strategies({"mcmc", "mrnf"})
+            .all_strategies()
             .int_prop(&OptimizationParameters::max_cap,
                       "max_cap", "Max Gaussians", d.max_cap, 1000, 200000000,
                       "Maximum number of gaussians")
@@ -249,6 +281,13 @@ namespace lfs::core::param {
             .tooltip("training.tooltip.sh_rest_reg")
             .precision(4)
             .ui_step(0.001)
+            .flags(PROP_LIVE_UPDATE | PROP_ADVANCED)
+            .float_prop(&OptimizationParameters::sb_color_reg,
+                        "sb_color_reg", "Spherical Beta Color Penalty", d.sb_color_reg, 0.0f, 10.0f,
+                        "Keeps the Spherical Beta lobe colors small so lobes cannot flare in colors from new viewpoints; 0 turns it off")
+            .strategies({"mrnf"})
+            .precision(4)
+            .ui_step(0.01)
             .flags(PROP_LIVE_UPDATE | PROP_ADVANCED)
 
             .all_strategies()
@@ -507,8 +546,8 @@ namespace lfs::core::param {
             .all_strategies()
             .int_prop(&OptimizationParameters::exposure_correction_grid_start_iter,
                       "exposure_correction_grid_start_iter", "Grid start iteration",
-                      d.exposure_correction_grid_start_iter, 0, 100000,
-                      "Iteration at which the local residual grid starts training")
+                      d.exposure_correction_grid_start_iter, -1, 100000,
+                      "Iteration at which the local residual grid starts training (-1 disables the grid)")
             .locale("training_params.exposure_correction_grid_start")
             .tooltip("training.tooltip.exposure_correction_grid_start")
             .precision(0)

@@ -976,6 +976,8 @@ namespace lfs::training {
                 for (const auto type : AdamOptimizer::all_param_types()) {
                     if (type == ParamType::ShN && loaded_model.max_sh_coeffs_rest() == 0)
                         continue;
+                    if (type == ParamType::SbParams && !loaded_model.has_spherical_beta())
+                        continue;
                     (void)loaded_popspa_optimizer->get_grad(type);
                 }
                 validate_popspa_checkpoint(*loaded_popspa, *loaded_popspa_optimizer,

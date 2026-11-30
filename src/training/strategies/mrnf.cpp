@@ -591,6 +591,9 @@ namespace lfs::training {
             ensure_capacity_direct(_splat_data->scaling_raw());
             ensure_capacity_direct(_splat_data->rotation_raw());
             ensure_capacity_direct(_splat_data->opacity_raw());
+            if (_splat_data->has_spherical_beta()) {
+                ensure_capacity_direct(_splat_data->sb_params());
+            }
         }
 
         // Convert shN to pad-dropped u16 after reserving float capacity.
@@ -1405,6 +1408,9 @@ namespace lfs::training {
         reset_optimizer_state_at_indices(*_optimizer, ParamType::Scaling, indices);
         reset_optimizer_state_at_indices(*_optimizer, ParamType::Rotation, indices);
         reset_optimizer_state_at_indices(*_optimizer, ParamType::Opacity, indices);
+        if (_splat_data->has_spherical_beta()) {
+            reset_optimizer_state_at_indices(*_optimizer, ParamType::SbParams, indices);
+        }
     }
 
     lfs::core::Tensor MRNF::visibility_accumulator() const {
@@ -1802,6 +1808,9 @@ namespace lfs::training {
         reset_optimizer_state_at_indices(*_optimizer, ParamType::Scaling, split_indices);
         reset_optimizer_state_at_indices(*_optimizer, ParamType::Rotation, split_indices);
         reset_optimizer_state_at_indices(*_optimizer, ParamType::Opacity, split_indices);
+        if (_splat_data->has_spherical_beta()) {
+            reset_optimizer_state_at_indices(*_optimizer, ParamType::SbParams, split_indices);
+        }
 
         // Children are staged in canonical fp32 (the SH rest dominates). Large
         // growth events are split into chunks so the staging rows and the SH
@@ -1893,6 +1902,10 @@ namespace lfs::training {
                 lfs::training::sh_value::gather_shN_to_canonical(
                     *_splat_data, chunk_indices, child_shN);
             }
+            Tensor child_sb;
+            if (_splat_data->has_spherical_beta()) {
+                child_sb = _splat_data->sb_params().index_select(0, chunk_indices).contiguous();
+            }
 
             size_t append_start = 0;
             Tensor filled;
@@ -1906,7 +1919,8 @@ namespace lfs::training {
                     child_shN,
                     child_raw_opacities,
                     static_cast<int64_t>(count),
-                    &shn_batch);
+                    &shn_batch,
+                    child_sb.is_valid() ? &child_sb : nullptr);
                 append_start = count - static_cast<size_t>(remaining_after_fill);
                 filled = std::move(filled_indices);
             }
@@ -1921,7 +1935,8 @@ namespace lfs::training {
                 child_raw_opacities,
                 append_start,
                 count,
-                &shn_batch);
+                &shn_batch,
+                child_sb.is_valid() ? &child_sb : nullptr);
             n_append += appended;
             if (_ray_depth_state.is_valid() && append_start + appended > 0) {
                 const Tensor child_rows = split_child_rows(filled, rows_before_append, appended);
@@ -1984,6 +1999,7 @@ namespace lfs::training {
         using namespace lfs::core;
 
         const size_t old_size = static_cast<size_t>(_splat_data->size());
+        const bool has_sb = _splat_data->has_spherical_beta();
         Tensor valid_indices = keep_mask.nonzero().squeeze(-1);
         const size_t new_size = valid_indices.numel();
         const size_t cap = _params->max_cap > 0 ? static_cast<size_t>(_params->max_cap) : 0;
@@ -2118,12 +2134,18 @@ namespace lfs::training {
         compact_param(_splat_data->scaling_raw(), "SplatData.scaling");
         compact_param(_splat_data->rotation_raw(), "SplatData.rotation");
         compact_param(_splat_data->opacity_raw(), "SplatData.opacity");
+        if (has_sb) {
+            compact_param(_splat_data->sb_params(), "SplatData.sb_params");
+        }
 
         static constexpr ParamType ALL_PARAMS[] = {
             ParamType::Means, ParamType::Sh0, ParamType::ShN,
-            ParamType::Scaling, ParamType::Rotation, ParamType::Opacity};
+            ParamType::Scaling, ParamType::Rotation, ParamType::Opacity,
+            ParamType::SbParams};
 
         for (auto pt : ALL_PARAMS) {
+            if (pt == ParamType::SbParams && !has_sb)
+                continue;
             auto* state = _optimizer->get_state_mutable(pt);
             if (!state)
                 continue;
@@ -2196,6 +2218,9 @@ namespace lfs::training {
                     break;
                 case ParamType::Opacity:
                     param_t = &_splat_data->opacity_raw();
+                    break;
+                case ParamType::SbParams:
+                    param_t = &_splat_data->sb_params();
                     break;
                 default:
                     break;
@@ -2518,7 +2543,8 @@ namespace lfs::training {
         const lfs::core::Tensor& shN,
         const lfs::core::Tensor& opacities,
         int64_t count,
-        lfs::training::sh_value::ShNMutationBatch* shn_batch) {
+        lfs::training::sh_value::ShNMutationBatch* shn_batch,
+        const lfs::core::Tensor* sb_params) {
 
         using namespace lfs::core;
 
@@ -2588,6 +2614,12 @@ namespace lfs::training {
         // Zero residual grads so the post-densify Adam step does not use
         // previous-occupant / pre-split gradients on rewritten rows.
         zero_adam_grads_at_indices(*_optimizer, target_indices, layout_rest);
+        if (_splat_data->has_spherical_beta() && sb_params != nullptr &&
+            sb_params->is_valid() && sb_params->numel() > 0) {
+            auto sb_slice = sb_params->slice(0, 0, slots_to_fill).contiguous();
+            _splat_data->sb_params().index_put_(target_indices, sb_slice);
+            _optimizer->reset_state_at_indices(ParamType::SbParams, target_indices);
+        }
         if (_ray_depth_state.is_valid())
             _ray_depth_state.index_put_(
                 target_indices,
@@ -2609,7 +2641,8 @@ namespace lfs::training {
         const lfs::core::Tensor& child_raw_opacities,
         const size_t append_start,
         const size_t K,
-        lfs::training::sh_value::ShNMutationBatch* shn_batch) {
+        lfs::training::sh_value::ShNMutationBatch* shn_batch,
+        const lfs::core::Tensor* child_sb) {
         using namespace lfs::core;
         if (K <= append_start) {
             return 0;
@@ -2617,6 +2650,7 @@ namespace lfs::training {
 
         const size_t n_append = K - append_start;
         const size_t old_size = static_cast<size_t>(_splat_data->size());
+        const bool has_sb = _splat_data->has_spherical_beta();
         const auto layout_rest = static_cast<uint32_t>(_splat_data->max_sh_coeffs_rest());
         const bool use_shN = layout_rest > 0 &&
                              _splat_data->shN().is_valid() &&
@@ -2670,6 +2704,16 @@ namespace lfs::training {
         _optimizer->add_new_params(ParamType::Scaling, append_scaling, true);
         _optimizer->add_new_params(ParamType::Rotation, append_rotation, true);
         _optimizer->add_new_params(ParamType::Opacity, append_opacity, true);
+        if (has_sb) {
+            Tensor append_sb =
+                (child_sb != nullptr && child_sb->is_valid() && child_sb->numel() > 0)
+                    ? child_sb->slice(0, append_start, K).contiguous()
+                    : SplatData::make_spherical_beta_rows(
+                          n_append, _splat_data->get_sb_lobes(),
+                          static_cast<uint32_t>(old_size), _params->sb_min_beta)
+                          .to(_splat_data->sb_params().device());
+            _optimizer->add_new_params(ParamType::SbParams, append_sb, true);
+        }
         // Append live (false) deleted rows now that size() has advanced.
         append_live_deleted_rows(*_splat_data, _free_mask, n_append);
         if (_splat_data->has_deleted_mask() &&
@@ -2778,10 +2822,18 @@ namespace lfs::training {
         }
 
         lfs::training::sh_value::ShNMutationBatch shn_batch(*_splat_data);
+        Tensor seed_sb;
+        const lfs::core::Tensor* seed_sb_ptr = nullptr;
+        if (_splat_data->has_spherical_beta()) {
+            seed_sb = SplatData::make_spherical_beta_rows(
+                count, _splat_data->get_sb_lobes(),
+                static_cast<uint32_t>(_splat_data->size()), _params->sb_min_beta);
+            seed_sb_ptr = &seed_sb;
+        }
         auto [filled, remaining_after_fill] = fill_free_slots_with_data(
-            pos, rot, scl, sh0_t, shN, opa, static_cast<int64_t>(count), &shn_batch);
+            pos, rot, scl, sh0_t, shN, opa, static_cast<int64_t>(count), &shn_batch, seed_sb_ptr);
         const size_t append_start = count - static_cast<size_t>(remaining_after_fill);
-        append_child_rows(pos, rot, scl, sh0_t, shN, opa, append_start, count, &shn_batch);
+        append_child_rows(pos, rot, scl, sh0_t, shN, opa, append_start, count, &shn_batch, seed_sb_ptr);
         shn_batch.flush();
         LOG_INFO("MRNF: added {} blob seeds", count);
         LFS_COUNTER_ADD("strategy.mrnf.blob_seed", count);
@@ -2975,6 +3027,9 @@ namespace lfs::training {
         _optimizer->set_param_lr(ParamType::Opacity, static_cast<double>(_params->opacity_lr) * factor);
         _optimizer->set_param_lr(ParamType::Sh0, static_cast<double>(_params->shs_lr) * factor);
         _optimizer->set_param_lr(ParamType::ShN, static_cast<double>(_params->shs_lr / 20.0f) * factor);
+        if (_splat_data->has_spherical_beta()) {
+            _optimizer->set_param_lr(ParamType::SbParams, static_cast<double>(_params->sb_params_lr) * factor);
+        }
     }
 
     void MRNF::remove_gaussians(const lfs::core::Tensor& mask) {

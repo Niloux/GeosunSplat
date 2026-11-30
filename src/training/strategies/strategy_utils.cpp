@@ -317,6 +317,9 @@ namespace lfs::training {
         config.param_lrs["scaling"] = params.scaling_lr;
         config.param_lrs["rotation"] = params.rotation_lr;
         config.param_lrs["opacity"] = params.opacity_lr;
+        if (splat_data.has_spherical_beta() || params.sb_lobes > 0) {
+            config.param_lrs["sb_params"] = params.sb_params_lr;
+        }
         config.sh_warmup = !lfs::core::param::is_mrnf_strategy(params.strategy);
 
         // Pre-allocate optimizer state capacity to avoid reallocations during training
@@ -335,6 +338,7 @@ namespace lfs::training {
         LOG_DEBUG("  opacity: {:.2e}", config.param_lrs["opacity"]);
 
         auto optimizer = std::make_unique<AdamOptimizer>(splat_data, config);
+        optimizer->set_sb_constraints(params.sb_start_iter, params.sb_min_beta, params.sb_color_reg);
 
         return optimizer;
     }
@@ -1074,7 +1078,8 @@ namespace lfs::training {
 
         const ParamType types[] = {
             ParamType::Means, ParamType::Sh0, ParamType::ShN,
-            ParamType::Scaling, ParamType::Rotation, ParamType::Opacity};
+            ParamType::Scaling, ParamType::Rotation, ParamType::Opacity,
+            ParamType::SbParams};
 
         for (ParamType pt : types) {
             auto* state = optimizer.get_state_mutable(pt);
@@ -1122,7 +1127,8 @@ namespace lfs::training {
             tensors_.push_back({&tensor, valid ? tensor.size(0) : 0, valid, may_shrink});
         };
         for (auto* tensor : {&splat.means(), &splat.sh0(), &splat.shN(), &splat.shN_value_bounds(),
-                             &splat.scaling_raw(), &splat.rotation_raw(), &splat.opacity_raw()}) {
+                             &splat.scaling_raw(), &splat.rotation_raw(), &splat.opacity_raw(),
+                             &splat.sb_params()}) {
             record(*tensor, false);
         }
         for (const auto type : AdamOptimizer::all_param_types()) {

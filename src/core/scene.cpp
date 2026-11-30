@@ -5578,6 +5578,9 @@ namespace lfs::core {
                     (src.shN_value_quantized() && src.shN_value_bounds().is_valid())
                         ? src.shN_value_bounds().clone()
                         : lfs::core::Tensor{});
+                if (src.has_spherical_beta()) {
+                    result->set_sb_params(src.sb_params_raw().clone(), src.get_sb_lobes());
+                }
                 return limit_degree(std::move(result));
             }
 
@@ -5610,6 +5613,11 @@ namespace lfs::core {
                     src.get_scene_scale(),
                     lfs::core::SplatData::ShNLayout::Canonical);
                 result->set_active_sh_degree(active_sh);
+                if (src.has_spherical_beta()) {
+                    result->set_sb_params(
+                        src.sb_params_raw().index_select(0, keep_mask).contiguous(),
+                        src.get_sb_lobes());
+                }
                 return limit_degree(std::move(result));
             }
 
@@ -5645,6 +5653,11 @@ namespace lfs::core {
                 src.get_scene_scale(),
                 lfs::core::SplatData::ShNLayout::Swizzled);
             result->set_active_sh_degree(active_sh);
+            if (src.has_spherical_beta()) {
+                result->set_sb_params(
+                    src.sb_params_raw().index_select(0, keep_mask).contiguous(),
+                    src.get_sb_lobes());
+            }
             return limit_degree(std::move(result));
         };
 
@@ -5683,6 +5696,9 @@ namespace lfs::core {
                             std::make_unique<lfs::core::SplatLodTree>(
                                 *src->lod_tree);
                     }
+                    if (src->has_spherical_beta()) {
+                        result->set_sb_params(src->sb_params_raw(), src->get_sb_lobes());
+                    }
                     return limit_degree(std::move(result));
                 }
 
@@ -5693,6 +5709,7 @@ namespace lfs::core {
             int max_active_sh_identity = 0;
             int max_storage_sh = 0;
             bool has_shN = false;
+            int max_sb_lobes = 0;
             float total_scale = 0.0f;
             const auto device = splats.front().first->means_raw().device();
 
@@ -5706,6 +5723,9 @@ namespace lfs::core {
                 max_storage_sh = std::max(max_storage_sh, storage_degree(*model));
                 has_shN = has_shN || (storage_degree(*model) > 0 &&
                                       model->shN_raw().is_valid() && model->shN_raw().numel() > 0);
+                if (model->has_spherical_beta()) {
+                    max_sb_lobes = std::max(max_sb_lobes, model->get_sb_lobes());
+                }
             }
 
             if (total_visible == 0) {
@@ -5724,6 +5744,16 @@ namespace lfs::core {
                                               lfs::core::sh_swizzled_float_count(total_visible, dst_layout_rest),
                                               lfs::core::Device::CUDA)
                                         : lfs::core::Tensor{};
+            lfs::core::Tensor merged_sb_identity;
+            if (max_sb_lobes > 0) {
+                merged_sb_identity = lfs::core::Tensor::zeros(
+                    {total_visible, static_cast<size_t>(max_sb_lobes * lfs::core::SplatData::SB_PARAMS_PER_LOBE)},
+                    device);
+                for (int l = 0; l < max_sb_lobes; ++l) {
+                    const size_t base = static_cast<size_t>(l * lfs::core::SplatData::SB_PARAMS_PER_LOBE);
+                    merged_sb_identity.slice(1, base, base + 3).fill_(-10.0f);
+                }
+            }
 
             size_t offset = 0;
             for (const auto& [model, _] : splats) {
@@ -5755,6 +5785,13 @@ namespace lfs::core {
                         dst_layout_rest,
                         shN.stream());
                 }
+                if (merged_sb_identity.is_valid() && piece->has_spherical_beta()) {
+                    const size_t src_cols = static_cast<size_t>(
+                        piece->get_sb_lobes() * lfs::core::SplatData::SB_PARAMS_PER_LOBE);
+                    merged_sb_identity.slice(0, offset, offset + visible)
+                        .slice(1, 0, src_cols)
+                        .copy_from(piece->sb_params_raw());
+                }
 
                 offset += visible;
             }
@@ -5770,16 +5807,23 @@ namespace lfs::core {
                 total_scale / static_cast<float>(splats.size()),
                 lfs::core::SplatData::ShNLayout::Swizzled);
             result->set_active_sh_degree(max_active_sh_identity);
+            if (max_sb_lobes > 0 && merged_sb_identity.is_valid()) {
+                result->set_sb_params(std::move(merged_sb_identity), max_sb_lobes);
+            }
             return limit_degree(std::move(result));
         }
 
         const int shN_coeffs = static_cast<int>(sh_rest_coefficients_for_degree(max_sh));
         std::vector<lfs::core::Tensor> means_list, sh0_list, shN_list, scaling_list, rotation_list, opacity_list;
+        std::vector<lfs::core::Tensor> sb_list;
+        std::vector<size_t> piece_sizes;
         means_list.reserve(splats.size());
         sh0_list.reserve(splats.size());
         scaling_list.reserve(splats.size());
         rotation_list.reserve(splats.size());
         opacity_list.reserve(splats.size());
+        sb_list.reserve(splats.size());
+        piece_sizes.reserve(splats.size());
         if (shN_coeffs > 0)
             shN_list.reserve(splats.size());
         std::vector<size_t> shN_sizes;
@@ -5791,6 +5835,7 @@ namespace lfs::core {
 
         float total_scale = 0.0f;
         size_t total_count = 0;
+        int max_sb_lobes = 0;
 
         for (const auto& [model, world_transform] : splats) {
             auto transformed = clone_filtered_swizzled(*model);
@@ -5814,6 +5859,13 @@ namespace lfs::core {
             scaling_list.push_back(transformed->scaling_raw().clone());
             rotation_list.push_back(transformed->rotation_raw().clone());
             opacity_list.push_back(transformed->opacity_raw().clone());
+            piece_sizes.push_back(static_cast<size_t>(transformed->size()));
+            if (transformed->has_spherical_beta()) {
+                max_sb_lobes = std::max(max_sb_lobes, transformed->get_sb_lobes());
+                sb_list.push_back(transformed->sb_params_raw().clone());
+            } else {
+                sb_list.emplace_back();
+            }
 
             if (shN_coeffs > 0) {
                 shN_sizes.push_back(static_cast<size_t>(transformed->size()));
@@ -5867,6 +5919,27 @@ namespace lfs::core {
             total_scale / static_cast<float>(splats.size()),
             lfs::core::SplatData::ShNLayout::Swizzled);
         result->set_active_sh_degree(max_active_sh);
+        if (max_sb_lobes > 0) {
+            lfs::core::Tensor merged_sb = lfs::core::Tensor::zeros(
+                {total_count, static_cast<size_t>(max_sb_lobes * lfs::core::SplatData::SB_PARAMS_PER_LOBE)},
+                result->means_raw().device());
+            for (int l = 0; l < max_sb_lobes; ++l) {
+                const size_t base = static_cast<size_t>(l * lfs::core::SplatData::SB_PARAMS_PER_LOBE);
+                merged_sb.slice(1, base, base + 3).fill_(-10.0f);
+            }
+            size_t offset = 0;
+            for (size_t i = 0; i < piece_sizes.size(); ++i) {
+                const size_t count = piece_sizes[i];
+                if (sb_list[i].is_valid() && sb_list[i].numel() > 0) {
+                    const size_t src_cols = static_cast<size_t>(sb_list[i].size(1));
+                    merged_sb.slice(0, offset, offset + count)
+                        .slice(1, 0, src_cols)
+                        .copy_from(sb_list[i]);
+                }
+                offset += count;
+            }
+            result->set_sb_params(std::move(merged_sb), max_sb_lobes);
+        }
 
         return limit_degree(std::move(result));
     }
