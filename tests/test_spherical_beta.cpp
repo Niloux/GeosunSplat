@@ -2,11 +2,13 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "core/argument_parser.hpp"
+#include "core/contiguous_streambuf.hpp"
 #include "core/parameters.hpp"
 #include "core/splat_data.hpp"
 #include "core/splat_data_transform.hpp"
 #include "core/splat_exportable_storage.hpp"
 #include "core/tensor.hpp"
+#include "core/tensor_serialization_sink.hpp"
 #include "io/exporter.hpp"
 #include "io/formats/ply.hpp"
 #include "lfs/kernels/gut_regularization.cuh"
@@ -374,4 +376,157 @@ TEST(SphericalBetaSplatTest, ExportableStorageRebindPreservesSbInCudaDirect) {
     EXPECT_EQ(grown_model.size(), 12);
     EXPECT_TRUE(grown_model.has_spherical_beta());
     EXPECT_EQ(grown_model.sb_params_raw().size(0), 12u);
+}
+
+namespace {
+
+    class TestSpanStreambuf final : public ContiguousStreambuf {
+    public:
+        explicit TestSpanStreambuf(const std::string& data)
+            : data_(reinterpret_cast<const std::byte*>(data.data()), data.size()) {
+            char* const begin = const_cast<char*>(data.data());
+            setg(begin, begin, begin + data.size());
+        }
+
+        [[nodiscard]] std::span<const std::byte> remaining_bytes() const noexcept override {
+            const auto offset = static_cast<size_t>(gptr() - eback());
+            return data_.subspan(offset);
+        }
+
+    protected:
+        pos_type seekoff(const off_type off, const std::ios_base::seekdir dir,
+                         const std::ios_base::openmode which) override {
+            if ((which & std::ios_base::in) == 0) {
+                return pos_type(off_type(-1));
+            }
+            char* base = eback();
+            char* end = egptr();
+            char* target = nullptr;
+            if (dir == std::ios_base::beg) {
+                target = base + off;
+            } else if (dir == std::ios_base::cur) {
+                target = gptr() + off;
+            } else if (dir == std::ios_base::end) {
+                target = end + off;
+            }
+            if (!target || target < base || target > end) {
+                return pos_type(off_type(-1));
+            }
+            setg(base, target, end);
+            return pos_type(target - base);
+        }
+
+        pos_type seekpos(const pos_type sp, const std::ios_base::openmode which) override {
+            return seekoff(off_type(sp), std::ios_base::beg, which);
+        }
+
+    private:
+        std::span<const std::byte> data_;
+    };
+
+    struct RecordedTensorWrite {
+        const void* ptr = nullptr;
+        Device device = Device::CPU;
+        TensorShape shape;
+        uint64_t payload_bytes = 0;
+    };
+
+    class RecordingTensorSink final : public TensorSerializationSink {
+    public:
+        std::vector<RecordedTensorWrite> writes;
+
+        void write_tensor_payload(
+            std::ostream& destination,
+            const Tensor& source,
+            const Tensor* /*auxiliary_source*/,
+            const TensorSerializationDescriptor& descriptor) override {
+            const uint64_t bytes = descriptor.payload_bytes();
+            writes.push_back(RecordedTensorWrite{
+                .ptr = source.data_ptr(),
+                .device = source.device(),
+                .shape = source.shape(),
+                .payload_bytes = bytes,
+            });
+            std::vector<char> zeros(static_cast<size_t>(bytes), '\0');
+            if (!zeros.empty()) {
+                destination.write(zeros.data(), static_cast<std::streamsize>(zeros.size()));
+            }
+        }
+    };
+
+} // namespace
+
+TEST(SphericalBetaSplatTest, DeserializeWithAllocatorAndContiguousSpanPreservesSb) {
+    if (!has_cuda_device()) {
+        GTEST_SKIP() << "No CUDA device available";
+    }
+
+    auto model = make_test_splat(16, 2, 0.25f);
+    const auto expected_sb = model.sb_params_raw().cpu().to_vector();
+
+    std::stringstream ss;
+    model.serialize(ss);
+    const std::string serialized = ss.str();
+
+    auto storage_res = SplatExportableStorage::create(16, /*sh_degree=*/0);
+    ASSERT_TRUE(storage_res.has_value()) << storage_res.error();
+    auto alloc = storage_res->make_allocator();
+
+    // CPU stream path (host tensor has capacity() == 0).
+    {
+        std::stringstream in_stream(serialized);
+        SplatData reloaded;
+        reloaded.deserialize(in_stream, alloc);
+        ASSERT_TRUE(reloaded.has_spherical_beta());
+        EXPECT_EQ(reloaded.get_sb_lobes(), 2);
+        EXPECT_TRUE(reloaded.means_raw().is_external_storage());
+        EXPECT_FALSE(reloaded.sb_params_raw().is_external_storage());
+        EXPECT_EQ(reloaded.sb_params_raw().cpu().to_vector(), expected_sb);
+    }
+
+    // ContiguousStreambuf span-to-CUDA path (.licht CKPT hydration, cuda tensor capacity() == 0).
+    {
+        TestSpanStreambuf span_buf(serialized);
+        std::istream in_stream(&span_buf);
+        SplatData reloaded;
+        reloaded.deserialize(in_stream, alloc);
+        ASSERT_TRUE(reloaded.has_spherical_beta());
+        EXPECT_EQ(reloaded.get_sb_lobes(), 2);
+        EXPECT_TRUE(reloaded.means_raw().is_external_storage());
+        EXPECT_FALSE(reloaded.sb_params_raw().is_external_storage());
+        EXPECT_EQ(reloaded.sb_params_raw().cpu().to_vector(), expected_sb);
+    }
+}
+
+TEST(SphericalBetaSplatTest, SerializeUnderSinkKeepsStableDevicePointers) {
+    if (!has_cuda_device()) {
+        GTEST_SKIP() << "No CUDA device available";
+    }
+
+    auto model = make_test_splat(16, 2, 0.25f);
+
+    const auto capture = [&](std::vector<RecordedTensorWrite>& out) {
+        std::ostringstream os(std::ios::binary);
+        RecordingTensorSink sink;
+        TensorSerializationSinkScope scope(sink);
+        model.serialize(os);
+        out = std::move(sink.writes);
+    };
+
+    std::vector<RecordedTensorWrite> pass1;
+    std::vector<RecordedTensorWrite> pass2;
+    capture(pass1);
+    capture(pass2);
+
+    ASSERT_EQ(pass1.size(), 6u);
+    ASSERT_EQ(pass2.size(), pass1.size());
+    for (size_t i = 0; i < pass1.size(); ++i) {
+        EXPECT_EQ(pass1[i].ptr, pass2[i].ptr) << "tensor index " << i;
+        EXPECT_EQ(pass1[i].device, Device::CUDA) << "tensor index " << i;
+        EXPECT_EQ(pass2[i].device, Device::CUDA) << "tensor index " << i;
+        EXPECT_EQ(pass1[i].shape, pass2[i].shape) << "tensor index " << i;
+        EXPECT_EQ(pass1[i].payload_bytes, pass2[i].payload_bytes) << "tensor index " << i;
+    }
+    EXPECT_EQ(pass1.back().ptr, model.sb_params_raw().data_ptr());
+    EXPECT_EQ(pass1.back().shape, TensorShape({16, 12}));
 }

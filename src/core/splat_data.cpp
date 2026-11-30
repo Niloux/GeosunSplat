@@ -202,9 +202,11 @@ namespace {
                                             lfs::core::DataType dtype = lfs::core::DataType::Float32) {
         using namespace lfs::core;
         const bool use_allocator = allocator && name != "SplatData.sb_params";
+        const size_t rows = shape.rank() > 0 ? shape[0] : 0;
+        const size_t alloc_capacity = std::max(capacity, rows);
         Tensor tensor = use_allocator
                             ? allocator(shape, capacity, dtype, name)
-                            : Tensor::zeros_direct(shape, capacity, Device::CUDA, dtype);
+                            : Tensor::zeros_direct(shape, alloc_capacity, Device::CUDA, dtype);
         tensor.set_name(std::string{name});
         return tensor;
     }
@@ -2407,7 +2409,7 @@ namespace lfs::core {
         if (write_spherical_beta) {
             const int32_t sb_lobes = _sb_lobes;
             os.write(reinterpret_cast<const char*>(&sb_lobes), sizeof(sb_lobes));
-            os << _sb_params.cpu().contiguous();
+            os << _sb_params;
         }
 
         LOG_DEBUG("Serialized SplatData: {} Gaussians, SH {}/{}", size(), _active_sh_degree, _max_sh_degree);
@@ -2516,7 +2518,8 @@ namespace lfs::core {
             if (sb_lobes < 0 || sb_lobes > MAX_SB_LOBES)
                 throw std::runtime_error("Invalid SplatData: Spherical Beta lobe count is out of range");
             if (sb_lobes > 0)
-                is >> sb_params;
+                serialization_detail::read_serialized_tensor_device_from_span_or_host(
+                    is, sb_params, upload_stream);
         }
 
         const auto require_shape = [](const Tensor& value,
@@ -2583,7 +2586,7 @@ namespace lfs::core {
                 if (!source_cuda.is_contiguous()) {
                     source_cuda = source_cuda.contiguous();
                 }
-                if (!tensor_allocator) {
+                if (!tensor_allocator || name == "SplatData.sb_params") {
                     source_cuda.set_name(std::string{name});
                     return source_cuda;
                 }

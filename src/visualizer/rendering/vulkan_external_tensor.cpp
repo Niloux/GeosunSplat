@@ -508,6 +508,14 @@ namespace lfs::vis {
                                              const lfs::core::DataType dtype,
                                              const std::string_view name) -> lfs::core::Tensor {
             const std::string debug_name{name};
+            if (name == "SplatData.sb_params") {
+                const std::size_t rows = shape.rank() > 0 ? shape[0] : 0;
+                const std::size_t alloc_cap = std::max(capacity, rows);
+                auto t = lfs::core::Tensor::zeros_direct(
+                    std::move(shape), alloc_cap, lfs::core::Device::CUDA, dtype);
+                t.set_name(debug_name);
+                return t;
+            }
             if (!preserve_float_shN && keepFloatShNInPooledCuda(debug_name, dtype)) {
                 auto pooled = lfs::core::Tensor::zeros_direct(
                     std::move(shape), capacity, lfs::core::Device::CUDA, dtype);
