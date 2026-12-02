@@ -17,6 +17,7 @@
 #include "core/scene.hpp"
 #include "core/sh_value_quant.hpp"
 #include "core/shareable_allocation_limit.hpp"
+#include "core/skybox_shell.hpp"
 #include "core/source_site.hpp"
 #include "core/splat_data.hpp"
 #include "core/splat_data_transform.hpp"
@@ -1902,11 +1903,9 @@ namespace lfs::training {
         return std::optional<lfs::core::SplatData>{std::move(kept)};
     }
 
-    lfs::Status export_final_splats(const Trainer& trainer,
-                                    const lfs::core::param::TrainingParameters& params) {
-        if (params.export_formats.empty()) {
-            return {};
-        }
+    lfs::Status with_final_export_model(const Trainer& trainer,
+                                        const lfs::core::param::TrainingParameters& params,
+                                        const std::function<lfs::Status(const lfs::core::SplatData&)>& use) {
         const auto& trained = trainer.get_strategy().get_model();
         std::optional<lfs::core::SplatData> without_frozen;
         if (params.exclude_frozen_add_splats_from_export ||
@@ -1935,14 +1934,19 @@ namespace lfs::training {
             if (cropped)
                 LOG_INFO("Exporting the splats inside the crop box: {} of {}", cropped->size(), unfrozen.visible_count());
         }
-        const auto& base_model = cropped ? *cropped : unfrozen;
-        std::optional<lfs::core::SplatData> stripped_sb;
-        if (params.optimization.sb_strip_on_export && base_model.has_spherical_beta()) {
-            stripped_sb = base_model.clone();
-            stripped_sb->clear_spherical_beta();
+        const auto& model = cropped ? *cropped : unfrozen;
+        if (params.optimization.sb_strip_on_export && model.has_spherical_beta()) {
+            auto diffuse_model = model.clone();
+            diffuse_model.clear_spherical_beta();
             LOG_INFO("Stripped Spherical Beta lobes on export (pure diffuse SH0)");
+            return use(diffuse_model);
         }
-        const auto& model = stripped_sb ? *stripped_sb : base_model;
+        return use(model);
+    }
+
+    static lfs::Status write_final_splats(const Trainer& trainer,
+                                          const lfs::core::param::TrainingParameters& params,
+                                          const lfs::core::SplatData& model) {
         const std::filesystem::path out_dir = params.dataset.output_path;
         const std::string stem = params.dataset.output_name.empty()
                                      ? std::format("splat_{}", trainer.get_current_iteration())
@@ -1972,6 +1976,31 @@ namespace lfs::training {
                 failed += failed.empty() ? file : ", " + file;
             }
         }
+        if (params.optimization.bg_mode == lfs::core::param::BackgroundMode::Skybox) {
+            if (const auto skybox = trainer.skybox_snapshot();
+                skybox && lfs::core::skybox_snapshot_is_non_black(*skybox)) {
+                if (auto shell = lfs::core::build_skybox_shell_splat_data(*skybox, &model)) {
+                    const std::string bg_stem = params.dataset.output_name.empty()
+                                                    ? std::format("background_{}", trainer.get_current_iteration())
+                                                    : params.dataset.output_stem() + "_background";
+                    for (const auto format : params.export_formats) {
+                        const std::filesystem::path bg_path = out_dir / (bg_stem + final_export_extension(format));
+                        const std::string bg_file = lfs::core::path_to_utf8(bg_path);
+                        try {
+                            if (const auto result = save_final_splat(*shell, bg_path, format, stamp, params); !result) {
+                                LOG_ERROR("Failed to export skybox background to {}: {}", bg_file, result.error().message);
+                                failed += failed.empty() ? bg_file : ", " + bg_file;
+                                continue;
+                            }
+                            LOG_INFO("Exported skybox background: {}", bg_file);
+                        } catch (const std::exception& e) {
+                            LOG_ERROR("Failed to export skybox background to {}: {}", bg_file, e.what());
+                            failed += failed.empty() ? bg_file : ", " + bg_file;
+                        }
+                    }
+                }
+            }
+        }
         if (failed.empty()) {
             return {};
         }
@@ -1982,6 +2011,16 @@ namespace lfs::training {
             .detail = std::format("Final export failed for {}", failed),
             .detection = LFS_SOURCE_SITE_CURRENT(),
         }));
+    }
+
+    lfs::Status export_final_splats(const Trainer& trainer,
+                                    const lfs::core::param::TrainingParameters& params) {
+        if (params.export_formats.empty()) {
+            return {};
+        }
+        return with_final_export_model(trainer, params, [&](const lfs::core::SplatData& model) {
+            return write_final_splats(trainer, params, model);
+        });
     }
 
 } // namespace lfs::training

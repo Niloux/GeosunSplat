@@ -66,6 +66,8 @@ namespace lfs::core::args {
             OptimizationCliBinding{"--gradient-loss-weight", "gradient_loss_weight", Float},
             OptimizationCliBinding{"--densify-structure-weight", "densify_structure_weight", Float},
             OptimizationCliBinding{"--color-variance-weight", "color_variance_weight", Float},
+            OptimizationCliBinding{"--gut-vis-opacity-entropy-reg", "gut_vis_opacity_entropy_reg", Float, false,
+                                   "; GUT MRNF with pixel-error densification, 0 disables (default)"},
             OptimizationCliBinding{"--color-variance-warmup-iters", "color_variance_warmup_iters", Integer},
             OptimizationCliBinding{"--opacity-decay-rendered-only", "opacity_decay_rendered_only", Bool},
             OptimizationCliBinding{"--no-opacity-decay-rendered-only", "opacity_decay_rendered_only", Bool, true},
@@ -77,7 +79,7 @@ namespace lfs::core::args {
             OptimizationCliBinding{"--screen-share-penalty", "screen_share_penalty", Float},
             OptimizationCliBinding{"--no-edge-map", "use_edge_map", Bool, true},
             OptimizationCliBinding{"--bg-mode", "bg_mode", Enum, false,
-                                   "; values: solidcolor, modulation, image, random", "solid_color", "solidcolor"},
+                                   "; values: solidcolor, modulation, image, random, skybox", "solid_color", "solidcolor"},
             OptimizationCliBinding{"--random", "random", Bool},
             OptimizationCliBinding{"--init-num-pts", "init_num_pts", Integer},
             OptimizationCliBinding{"--init-extent", "init_extent", Float},
@@ -117,6 +119,7 @@ namespace lfs::core::args {
             OptimizationCliBinding{"--eval", "enable_eval", Bool},
             OptimizationCliBinding{"--keep-all-checkpoints", "keep_all_checkpoints", Bool},
             OptimizationCliBinding{"--no-keep-all-checkpoints", "keep_all_checkpoints", Bool, true},
+            OptimizationCliBinding{"--session-colors", "session_colors", Bool},
             OptimizationCliBinding{"--eval-all", "eval_all", Bool},
             OptimizationCliBinding{"--eval-flip", "eval_flip", Bool},
             OptimizationCliBinding{"--eval-green-infill", "eval_green_infill", Bool},
@@ -375,6 +378,8 @@ namespace {
             return BackgroundMode::Image;
         if (mode == "random")
             return BackgroundMode::Random;
+        if (mode == "skybox")
+            return BackgroundMode::Skybox;
         return std::nullopt;
     }
 
@@ -863,6 +868,10 @@ namespace {
                     {"ssim_cs", lfs::core::param::DensifyErrorMap::SsimCs}});
             ::args::ValueFlag<float> max_screen_share(training_group, "max_screen_share", lfs::core::args::optimization_cli_help("--max-screen-share"), {"max-screen-share"});
             ::args::ValueFlag<float> screen_share_penalty(training_group, "screen_share_penalty", lfs::core::args::optimization_cli_help("--screen-share-penalty"), {"screen-share-penalty"});
+            ::args::ValueFlag<float> vis_opacity_entropy_reg(training_group, "weight", "Area-squared concave visible-footprint opacity sparsity weight (MRNF default: 0.9, 0 disables)", {"vis-opacity-entropy-reg"});
+            ::args::ValueFlag<float> gut_vis_opacity_entropy_reg(training_group, "weight", lfs::core::args::optimization_cli_help("--gut-vis-opacity-entropy-reg"), {"gut-vis-opacity-entropy-reg"});
+            ::args::ValueFlag<float> sky_nullspace_reg(training_group, "weight", "Sky-nullspace color-match opacity tie-breaker weight (MRNF default: 0.025, 0 disables)", {"sky-nullspace-reg"});
+            ::args::ValueFlag<float> depth_coherence_reg(training_group, "weight", "Local truncated per-ray depth concentration weight (MRNF default: 0.05, 0 disables)", {"depth-coherence-reg"});
             ::args::Flag no_edge_map(training_group, "no_edge_map", lfs::core::args::optimization_cli_help("--no-edge-map"), {"no-edge-map"});
             ::args::ValueFlag<std::string> bg_mode(training_group, "mode", lfs::core::args::optimization_cli_help("--bg-mode"), {"bg-mode"});
             ::args::ValueFlag<std::string> bg_color(training_group, "color", "solidcolor background color as #RRGGBB or (R,G,B) with 0-255 channels (default: #000000)", {"bg-color"});
@@ -996,6 +1005,7 @@ namespace {
             ::args::Flag no_save_eval_images(output_group, "no_save_eval_images", "Disable saving of evaluation comparison images (GT vs rendered) during eval (default: enabled)", {"no-save-eval-images"});
             ::args::Flag keep_all_checkpoints(output_group, "enabled", lfs::core::args::optimization_cli_help("--keep-all-checkpoints"), {"keep-all-checkpoints"});
             ::args::Flag no_keep_all_checkpoints(output_group, "disabled", "Replace the checkpoint superseded by each new training save, preserving existing history. Overrides the saved project setting.", {"no-keep-all-checkpoints"});
+            ::args::Flag session_colors(output_group, "session_colors", lfs::core::args::optimization_cli_help("--session-colors"), {"session-colors"});
             ::args::ValueFlagList<std::string> timelapse_images(output_group, "timelapse_images", "Image filenames to render timelapse images for", {"timelapse-images"});
             ::args::ValueFlag<int> timelapse_every(output_group, "timelapse_every", "Render timelapse image every N iterations (default: 50)", {"timelapse-every"});
             ::args::ValueFlagList<std::string> save_project_at_iteration(
@@ -1606,7 +1616,7 @@ namespace {
             if (bg_mode) {
                 parsed_bg_mode = parse_bg_mode(::args::get(bg_mode));
                 if (!parsed_bg_mode) {
-                    return std::unexpected("ERROR: --bg-mode must be one of solidcolor, modulation, image, or random");
+                    return std::unexpected("ERROR: --bg-mode must be one of solidcolor, modulation, image, random, or skybox");
                 }
             }
 
@@ -1774,6 +1784,7 @@ namespace {
                                         no_save_eval_images_flag = bool(no_save_eval_images),
                                         keep_all_checkpoints_flag = bool(keep_all_checkpoints),
                                         no_keep_all_checkpoints_flag = bool(no_keep_all_checkpoints),
+                                        session_colors_flag = bool(session_colors),
                                         bg_mode_val = parsed_bg_mode,
                                         bg_color_val = parsed_bg_color,
                                         bg_image_path_val = cli_option_present({"--bg-image-path"}) ? std::optional<std::string>(::args::get(bg_image_path)) : std::optional<std::string>(),
@@ -1797,6 +1808,18 @@ namespace {
                                         screen_share_penalty_val = cli_option_present({"--screen-share-penalty"})
                                                                        ? std::optional<float>(::args::get(screen_share_penalty))
                                                                        : std::optional<float>(),
+                                        vis_opacity_entropy_reg_val = cli_option_present({"--vis-opacity-entropy-reg"})
+                                                                          ? std::optional<float>(::args::get(vis_opacity_entropy_reg))
+                                                                          : std::optional<float>(),
+                                        gut_vis_opacity_entropy_reg_val = cli_option_present({"--gut-vis-opacity-entropy-reg"})
+                                                                              ? std::optional<float>(::args::get(gut_vis_opacity_entropy_reg))
+                                                                              : std::optional<float>(),
+                                        sky_nullspace_reg_val = cli_option_present({"--sky-nullspace-reg"})
+                                                                    ? std::optional<float>(::args::get(sky_nullspace_reg))
+                                                                    : std::optional<float>(),
+                                        depth_coherence_reg_val = cli_option_present({"--depth-coherence-reg"})
+                                                                      ? std::optional<float>(::args::get(depth_coherence_reg))
+                                                                      : std::optional<float>(),
                                         no_edge_map_flag = bool(no_edge_map),
                                         eval_steps_val = std::move(eval_steps_val),
                                         freeze_lr_scale_val = cli_option_present({"--freeze-lr-scale"}) ? std::optional<float>(::args::get(freeze_lr_scale)) : std::optional<float>(),
@@ -1982,6 +2005,7 @@ namespace {
                     opt.keep_all_checkpoints = true;
                 if (no_keep_all_checkpoints_flag)
                     opt.keep_all_checkpoints = false;
+                setFlag(session_colors_flag, opt.session_colors);
                 if (bg_mode_val) {
                     opt.bg_mode = *bg_mode_val;
                     opt.bg_modulation = *bg_mode_val == lfs::core::param::BackgroundMode::Modulation;
@@ -2002,6 +2026,10 @@ namespace {
                 setVal(densify_error_map_val, opt.densify_error_map);
                 setVal(max_screen_share_val, opt.max_screen_share);
                 setVal(screen_share_penalty_val, opt.screen_share_penalty);
+                setVal(vis_opacity_entropy_reg_val, opt.vis_opacity_entropy_reg);
+                setVal(gut_vis_opacity_entropy_reg_val, opt.gut_vis_opacity_entropy_reg);
+                setVal(sky_nullspace_reg_val, opt.sky_nullspace_reg);
+                setVal(depth_coherence_reg_val, opt.depth_coherence_reg);
                 if (no_edge_map_flag)
                     opt.use_edge_map = false;
                 if (eval_steps_val && !eval_steps_val->empty()) {
@@ -2062,6 +2090,7 @@ namespace {
                 note_opt("densify_structure_weight", densify_structure_weight_val.has_value());
                 note_opt("color_variance_weight", color_variance_weight_val.has_value());
                 note_opt("color_variance_warmup_iters", color_variance_warmup_iters_val.has_value());
+                note_opt("gut_vis_opacity_entropy_reg", gut_vis_opacity_entropy_reg_val.has_value());
                 note_opt("opacity_decay_rendered_only", opacity_decay_rendered_only_flag || no_opacity_decay_rendered_only_flag);
                 note_opt("steps_scaler", steps_scaler_val.has_value());
                 note_opt("sh_degree_interval", sh_degree_interval_val.has_value());
@@ -2115,6 +2144,7 @@ namespace {
                 note_opt("debug_python_port", debug_python_port_val.has_value());
                 note_opt("enable_save_eval_images", no_save_eval_images_flag);
                 note_opt("keep_all_checkpoints", keep_all_checkpoints_flag || no_keep_all_checkpoints_flag);
+                note_opt("session_colors", session_colors_flag);
                 note_opt("bg_mode", bg_mode_val.has_value());
                 note_opt("bg_modulation", bg_mode_val.has_value());
                 note_opt("bg_color", bg_color_val.has_value());
@@ -2377,6 +2407,18 @@ lfs::core::args::parse_args_and_params(int argc, const char* const argv[], const
         return std::unexpected("ERROR: " + *error);
     if (auto error = validate_cli_nonnegative("--normal-flatten-weight", "normal_flatten_weight",
                                               params->optimization.normal_flatten_weight))
+        return std::unexpected("ERROR: " + *error);
+    if (auto error = validate_cli_nonnegative("--vis-opacity-entropy-reg", "vis_opacity_entropy_reg",
+                                              params->optimization.vis_opacity_entropy_reg))
+        return std::unexpected("ERROR: " + *error);
+    if (auto error = validate_cli_nonnegative("--gut-vis-opacity-entropy-reg", "gut_vis_opacity_entropy_reg",
+                                              params->optimization.gut_vis_opacity_entropy_reg))
+        return std::unexpected("ERROR: " + *error);
+    if (auto error = validate_cli_nonnegative("--sky-nullspace-reg", "sky_nullspace_reg",
+                                              params->optimization.sky_nullspace_reg))
+        return std::unexpected("ERROR: " + *error);
+    if (auto error = validate_cli_nonnegative("--depth-coherence-reg", "depth_coherence_reg",
+                                              params->optimization.depth_coherence_reg))
         return std::unexpected("ERROR: " + *error);
     if (flag_given("--max-screen-share") &&
         (!std::isfinite(params->optimization.max_screen_share) ||

@@ -193,6 +193,27 @@ namespace lfs::core {
                           cudaGetErrorName(sync_status), cudaGetErrorString(sync_status));
             }
         }
+
+        // Mirrors the camera's image/mask/depth paths onto its node; returns whether any changed.
+        bool syncCameraNodeAssetPaths(SceneNode& node) {
+            std::string next_image = lfs::core::path_to_utf8(node.camera->image_path());
+            std::string next_mask = lfs::core::path_to_utf8(node.camera->mask_path());
+            std::string next_depth = lfs::core::path_to_utf8(node.camera->depth_path());
+            bool changed = false;
+            if (node.image_path != next_image) {
+                node.image_path = std::move(next_image);
+                changed = true;
+            }
+            if (node.mask_path != next_mask) {
+                node.mask_path = std::move(next_mask);
+                changed = true;
+            }
+            if (node.depth_path != next_depth) {
+                node.depth_path = std::move(next_depth);
+                changed = true;
+            }
+            return changed;
+        }
     } // namespace
 
     SceneNode::SceneNode(Scene* scene) : scene_(scene) {
@@ -1001,6 +1022,11 @@ namespace lfs::core {
         id_to_index_.clear();
         name_to_id_.clear();
         uuid_to_id_.clear();
+        {
+            std::lock_guard lock(camera_cache_mutex_);
+            cached_all_cameras_.reset();
+            cached_visible_cameras_.reset();
+        }
 
         cached_combined_.reset();
         cached_combined_includes_hidden_ = false;
@@ -4696,9 +4722,7 @@ namespace lfs::core {
         node->name = unique_name;
         node->camera = std::move(camera);
         node->camera_uid = node->camera->uid();
-        node->image_path = lfs::core::path_to_utf8(node->camera->image_path());
-        node->mask_path = lfs::core::path_to_utf8(node->camera->mask_path());
-        node->depth_path = lfs::core::path_to_utf8(node->camera->depth_path());
+        syncCameraNodeAssetPaths(*node);
 
         const NodeId id = insertNode(std::move(node));
         return id;
@@ -4836,9 +4860,7 @@ namespace lfs::core {
             }
             node->camera = std::move(desc.camera);
             node->camera_uid = node->camera->uid();
-            node->image_path = lfs::core::path_to_utf8(node->camera->image_path());
-            node->mask_path = lfs::core::path_to_utf8(node->camera->mask_path());
-            node->depth_path = lfs::core::path_to_utf8(node->camera->depth_path());
+            syncCameraNodeAssetPaths(*node);
             break;
         case NodeType::KEYFRAME:
             if (!desc.keyframe) {
@@ -6785,14 +6807,16 @@ namespace lfs::core {
         LOG_INFO("Created training model node '{}' from checkpoint", name);
     }
 
-    void Scene::syncTrainingModelTopology(const size_t gaussian_count) {
+    void Scene::syncTrainingModelTopology(const size_t gaussian_count, const bool notify_viewport) {
         if (auto* const node = getNodeByUuid(training_model_uuid_)) {
             node->gaussian_count.store(gaussian_count, std::memory_order_release);
         }
 
         // Densification/pruning changes invalidate cached merged-model state and
         // per-gaussian transform indices derived from the previous topology.
-        invalidateCache();
+        // Live training step refines pass notify_viewport=false so viewport refresh
+        // stays on its scheduled training preview cadence instead of firing on every refine.
+        invalidateCache(notify_viewport);
     }
 
     lfs::core::SplatData* Scene::getTrainingModel() {
@@ -6986,12 +7010,26 @@ namespace lfs::core {
                 continue;
             }
             node->camera->rebase_asset_paths(old_root, new_root);
-            node->image_path = lfs::core::path_to_utf8(node->camera->image_path());
-            node->mask_path = lfs::core::path_to_utf8(node->camera->mask_path());
-            node->depth_path = lfs::core::path_to_utf8(node->camera->depth_path());
+            syncCameraNodeAssetPaths(*node);
             ++touched;
         }
         return touched;
+    }
+
+    size_t Scene::syncCameraAssetPaths(const bool emit_mask_mutation, const bool transient) {
+        size_t updated = 0;
+        for (const auto& node : nodes_) {
+            if (node->type != NodeType::CAMERA || !node->camera) {
+                continue;
+            }
+            if (syncCameraNodeAssetPaths(*node)) {
+                ++updated;
+            }
+        }
+        if (updated > 0 && emit_mask_mutation) {
+            notifyMutation(MutationType::CAMERA_MASK_CHANGED, transient);
+        }
+        return updated;
     }
 
     std::vector<std::string> Scene::revalidateCameraImagePresence() {

@@ -208,11 +208,12 @@ namespace lfs::training {
         bool mip_filter = false,
         GsplatRenderMode render_mode = GsplatRenderMode::RGB,
         bool use_gut = false,
-        bool enable_sb = true) {
+        bool enable_sb = true,
+        const lfs::core::Tensor& bg_image = {}) {
         auto result = gsplat_rasterize_forward(
             viewpoint_camera, gaussian_model, bg_color, 0, 0, 0, 0,
             scaling_modifier, mip_filter, render_mode, use_gut,
-            {}, {}, nullptr, 8, enable_sb);
+            bg_image, {}, nullptr, 8, enable_sb);
         if (!result) {
             throw std::runtime_error(result.error());
         }
@@ -236,7 +237,8 @@ namespace lfs::training {
         bool mip_filter = false,
         GsplatRenderMode render_mode = GsplatRenderMode::RGB,
         bool use_gut = false,
-        bool enable_sb = true) {
+        bool enable_sb = true,
+        const lfs::core::Tensor& bg_image = {}) {
         return gsplat_rasterize(
             const_cast<lfs::core::Camera&>(viewpoint_camera),
             gaussian_model,
@@ -245,7 +247,8 @@ namespace lfs::training {
             mip_filter,
             render_mode,
             use_gut,
-            enable_sb);
+            enable_sb,
+            bg_image);
     }
 
 } // namespace lfs::training

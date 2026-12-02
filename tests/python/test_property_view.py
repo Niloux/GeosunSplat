@@ -549,6 +549,10 @@ EXPECTED_CHECKBOX_ROWS = {
         "training.save.keep_all_checkpoints",
         "training.tooltip.keep_all_checkpoints",
     ),
+    "session_colors": (
+        "training.save.session_colors",
+        "training.tooltip.session_colors",
+    ),
     "use_exposure_correction": (
         "training_params.exposure_correction",
         "training.tooltip.exposure_correction",
@@ -650,6 +654,7 @@ EXPECTED_SELECT_ROWS = {
             (1, "training.options.bg.modulation"),
             (2, "training.options.bg.image"),
             (3, "training.options.bg.random"),
+            (4, "training.options.bg.skybox"),
         ),
     ),
     "normal_loss_space": (

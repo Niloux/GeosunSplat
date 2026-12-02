@@ -647,6 +647,23 @@ namespace lfs::core {
             scale_steps(steps_scaler);
         }
 
+        void OptimizationParameters::freeze_all_but_colors() {
+            enable_sparsity = false;
+            means_lr = means_lr_end = 0.0f;
+            scaling_lr = scaling_lr_end = 0.0f;
+            rotation_lr = 0.0f;
+            opacity_lr = 0.0f;
+            start_refine = stop_refine = grow_until_iter = 0;
+            reset_every = iterations + 1;
+            opacity_decay = scale_decay = 0.0f;
+            opacity_reg = scale_reg = 0.0f;
+            const auto share = [this](const double fraction) {
+                return static_cast<int>(std::lround(static_cast<double>(iterations) * fraction));
+            };
+            ppisp_warmup_steps = share(1.0 / 3.0);
+            exposure_correction_grid_start_iter = share(2.0 / 3.0);
+        }
+
         void OptimizationParameters::remove_step_scaling() {
             if (steps_scaler <= 0.f || steps_scaler == 1.f)
                 return;
@@ -1090,6 +1107,10 @@ namespace lfs::core {
                 std::pair{"dc_reg", dc_reg},
                 std::pair{"sh_rest_reg", sh_rest_reg},
                 std::pair{"sb_color_reg", sb_color_reg},
+                std::pair{"vis_opacity_entropy_reg", vis_opacity_entropy_reg},
+                std::pair{"gut_vis_opacity_entropy_reg", gut_vis_opacity_entropy_reg},
+                std::pair{"sky_nullspace_reg", sky_nullspace_reg},
+                std::pair{"depth_coherence_reg", depth_coherence_reg},
                 std::pair{"mask_opacity_penalty_weight", mask_opacity_penalty_weight},
                 std::pair{"depth_loss_weight", depth_loss_weight},
                 std::pair{"bilateral_grid_lr", bilateral_grid_lr},
@@ -1173,6 +1194,16 @@ namespace lfs::core {
                     "normal_start_fraction must not exceed normal_end_fraction ({} > {})",
                     normal_start_fraction, normal_end_fraction);
             return {};
+        }
+
+        std::optional<std::string> TrainingParameters::mrnf_iteration_warning() const {
+            const auto& opt = optimization;
+            if (!cli_iterations_set || !is_mrnf_strategy(opt.strategy) ||
+                opt.iterations >= opt.stop_refine || opt.start_refine >= opt.stop_refine)
+                return std::nullopt;
+            return std::format("--iter {} ends before MRNF's refinement cutoff. The configured growth cutoff is {} "
+                               "and refinement cutoff is {}. Use --steps-scaler to scale the whole schedule.",
+                               opt.iterations, opt.grow_until_iter, opt.stop_refine);
         }
 
         std::string TrainingParameters::validate() const {
@@ -1413,6 +1444,9 @@ namespace lfs::core {
             p.dc_reg = 0.001f;
             p.sh_rest_reg = 0.375f;
             p.sb_color_reg = 0.03f;
+            p.vis_opacity_entropy_reg = 0.9f;
+            p.sky_nullspace_reg = 0.025f;
+            p.depth_coherence_reg = 0.05f;
             p.use_error_map = true;
             p.use_edge_map = true;
             p.sh_degree_interval = 1; // every SH degree from the first steps

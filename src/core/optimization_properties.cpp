@@ -290,6 +290,12 @@ namespace lfs::core::param {
             .ui_step(0.01)
             .flags(PROP_LIVE_UPDATE | PROP_ADVANCED)
 
+            .float_prop(&OptimizationParameters::gut_vis_opacity_entropy_reg,
+                        "gut_vis_opacity_entropy_reg", "GUT Visible Opacity Penalty",
+                        d.gut_vis_opacity_entropy_reg, 0.0f, std::numeric_limits<float>::max(),
+                        "Penalizes broad translucent splats during GUT MRNF refinement", PropUIHint::Hidden)
+            .strategies({"mrnf"})
+
             .all_strategies()
             .float_prop(&OptimizationParameters::thin_structure_weight,
                         "thin_structure_weight", "Thin Structure Emphasis", d.thin_structure_weight, 0.0f, 4.0f,
@@ -804,7 +810,7 @@ namespace lfs::core::param {
                        "ppisp_holdout_appearance", "Held-Out Photo Appearance", d.ppisp_holdout_appearance,
                        {{"Mean", PPISPHoldoutAppearance::Mean, "training.options.ppisp_holdout_appearance.mean", "mean"},
                         {"Nearest", PPISPHoldoutAppearance::Nearest, "training.options.ppisp_holdout_appearance.nearest", "nearest"}},
-                       "Exposure and white balance used to evaluate held-out photos: nearest blends the training photos shot just before and after, mean uses one average setting")
+                       "Nearest uses bracketing training photos from the same camera and capture day, or photo folder for undated photos. Complete EXIF exposure tags can refine its exposure")
             .locale("training_params.ppisp_holdout_appearance")
             .tooltip("training.tooltip.ppisp_holdout_appearance")
             .flags(PROP_ADVANCED)
@@ -860,6 +866,12 @@ namespace lfs::core::param {
                        "Keep every training checkpoint in the .licht project. By default, each new checkpoint replaces the one it supersedes; existing history is preserved.")
             .locale("training.save.keep_all_checkpoints")
             .tooltip("training.tooltip.keep_all_checkpoints")
+            .all_strategies()
+            .bool_prop(&OptimizationParameters::session_colors,
+                       "session_colors", "Per-day colors", d.session_colors,
+                       "When the photos span two or more capture days, train each day's colors again after the run on that day's photos with the geometry fixed, and write sessions/<day>.ply beside the export where the day beats the main model on its held-out photos at 97.5 % confidence.")
+            .locale("training.save.session_colors")
+            .tooltip("training.tooltip.session_colors")
             .all_strategies()
             .bool_prop(&OptimizationParameters::eval_all,
                        "eval_all", "Eval All", d.eval_all,
@@ -1147,7 +1159,8 @@ namespace lfs::core::param {
                        {{"SolidColor", BackgroundMode::SolidColor, "training.options.bg.color", "solid_color"},
                         {"Modulation", BackgroundMode::Modulation, "training.options.bg.modulation", "modulation"},
                         {"Image", BackgroundMode::Image, "training.options.bg.image", "image"},
-                        {"Random", BackgroundMode::Random, "training.options.bg.random", "random"}},
+                        {"Random", BackgroundMode::Random, "training.options.bg.random", "random"},
+                        {"Skybox", BackgroundMode::Skybox, "training.options.bg.skybox", "skybox"}},
                        "Background mode")
             .locale("training_params.bg_mode")
             .tooltip("training.tooltip.bg_modulation")
