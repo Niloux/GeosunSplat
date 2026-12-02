@@ -118,10 +118,12 @@ namespace lfs::training::kernels {
         cudaStream_t stream = nullptr);
 
     // Generate random per-pixel RGB background [3, H, W] with values in [0, 1]
+    // power = 1.0 gives E[u] = 0.5; power > 0 shifts E[u^power] = 1 / (power + 1).
     void launch_random_background(
         float* output,
         int H, int W,
         uint64_t seed,
-        cudaStream_t stream = nullptr);
+        cudaStream_t stream = nullptr,
+        float power = 1.0f);
 
 } // namespace lfs::training::kernels

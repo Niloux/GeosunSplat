@@ -1233,6 +1233,7 @@ namespace lfs::training {
         // optimizer, evaluator, and source background image for resume.
         bg_mix_buffer_ = {};
         random_bg_buffer_ = {};
+        camera_mean_luma_.clear();
         skybox_bg_buffer_ = {};
         eval_skybox_bg_buffer_ = {};
         skybox_black_bg_ = {};
@@ -1602,20 +1603,50 @@ namespace lfs::training {
             const std::filesystem::path& data_path) {
             std::vector<int> uids;
             std::vector<std::filesystem::path> paths;
+            std::vector<std::filesystem::path> rel_names;
             for (const auto& cam : dataset.get_cameras()) {
                 if (cam && ppisp.is_known_frame(cam->uid())) {
                     uids.push_back(cam->uid());
                     paths.push_back(cam->image_path());
+                    rel_names.push_back(lfs::core::utf8_to_path(cam->image_name()));
                 }
             }
-            const auto evs = lfs::core::exif_exposure_ev_for_training_images(paths, data_path);
-            std::vector<std::pair<int, float>> uid_ev;
-            uid_ev.reserve(evs.size());
-            for (size_t i = 0; i < evs.size(); ++i) {
-                if (evs[i]) {
-                    const float ev = static_cast<float>(*evs[i]);
-                    uid_ev.emplace_back(uids[i], ev);
+            const auto exifs = lfs::core::photo_exif_for_training_images(paths, data_path, rel_names);
+            struct Entry {
+                int uid;
+                double ev;
+                std::string group_key;
+                uint8_t factor_mask;
+            };
+            std::vector<Entry> entries;
+            entries.reserve(exifs.size());
+            std::unordered_map<std::string, std::pair<double, size_t>> group_sums;
+            bool any_incomplete = false;
+            for (size_t i = 0; i < exifs.size(); ++i) {
+                if (!exifs[i].exposure_ev) {
+                    continue;
                 }
+                const auto mask = exifs[i].exposure_factor_mask;
+                any_incomplete = any_incomplete || (mask != 0x7u);
+                const std::string key =
+                    lfs::core::path_to_utf8(rel_names[i].parent_path()) + "#" + std::to_string(mask);
+                entries.push_back({uids[i], *exifs[i].exposure_ev, key, mask});
+                auto& acc = group_sums[key];
+                acc.first += *exifs[i].exposure_ev;
+                acc.second += 1;
+            }
+            // Partial factor masks (missing N or ISO) shift the raw log2 baseline across cameras/subfolders.
+            // Center each (parent_folder, factor_mask) group around zero when partial tags mix with other groups.
+            const bool recenter_groups = any_incomplete && group_sums.size() > 1;
+            std::vector<std::pair<int, float>> uid_ev;
+            uid_ev.reserve(entries.size());
+            for (const auto& entry : entries) {
+                double ev = entry.ev;
+                if (recenter_groups) {
+                    const auto& [sum, count] = group_sums.at(entry.group_key);
+                    ev -= sum / static_cast<double>(count);
+                }
+                uid_ev.emplace_back(entry.uid, static_cast<float>(ev));
             }
             return uid_ev;
         }
@@ -5002,6 +5033,7 @@ namespace lfs::training {
         bg_image_base_ = {};
         bg_image_cache_.clear();
         random_bg_buffer_ = {};
+        camera_mean_luma_.clear();
         pipelined_mask_ = {};
         pipelined_depth_ = {};
         pipelined_normal_ = {};
@@ -7713,7 +7745,7 @@ namespace lfs::training {
         return resized;
     }
 
-    lfs::core::Tensor Trainer::get_random_background_for_camera(int width, int height, int iteration) {
+    lfs::core::Tensor Trainer::get_random_background_for_camera(int width, int height, int iteration, float power) {
         const lfs::core::TensorShape shape{3, static_cast<size_t>(height), static_cast<size_t>(width)};
 
         if (!random_bg_buffer_.is_valid() || random_bg_buffer_.shape() != shape) {
@@ -7724,7 +7756,8 @@ namespace lfs::training {
             random_bg_buffer_.ptr<float>(),
             height, width,
             static_cast<uint64_t>(iteration),
-            random_bg_buffer_.stream());
+            random_bg_buffer_.stream(),
+            power);
 
         return random_bg_buffer_;
     }
@@ -8107,7 +8140,23 @@ namespace lfs::training {
                 } else if (step_params.bg_mode == lfs::core::param::BackgroundMode::Random) {
                     LFS_VRAM_SCOPE("train.random_background");
                     LOG_VRAM_DIFF("train.random_background");
-                    bg_image = get_random_background_for_camera(cam->image_width(), cam->image_height(), iter);
+                    float bg_power = 1.0f;
+                    if (step_params.bg_match_luminance) {
+                        auto luma_it = camera_mean_luma_.find(cam->uid());
+                        if (luma_it == camera_mean_luma_.end()) {
+                            float luma = 0.5f;
+                            if (gt_image.is_valid() && gt_image.ndim() == 3 && gt_image.shape()[0] >= 3) {
+                                const auto ch_means = gt_image.mean({1, 2}, false).cpu().to_vector();
+                                if (ch_means.size() >= 3) {
+                                    luma = 0.2126f * ch_means[0] + 0.7152f * ch_means[1] + 0.0722f * ch_means[2];
+                                }
+                            }
+                            luma = std::clamp(luma, 0.04f, 0.96f);
+                            luma_it = camera_mean_luma_.emplace(cam->uid(), luma).first;
+                        }
+                        bg_power = std::clamp(1.0f / luma_it->second - 1.0f, 0.05f, 20.0f);
+                    }
+                    bg_image = get_random_background_for_camera(cam->image_width(), cam->image_height(), iter, bg_power);
                 } else if (step_params.bg_mode == lfs::core::param::BackgroundMode::Skybox) {
                     LFS_VRAM_SCOPE("train.skybox_background");
                     LOG_VRAM_DIFF("train.skybox_background");
@@ -9264,8 +9313,8 @@ namespace lfs::training {
                                 nvtxRangePop();
                             }
                             // Final tonemapping: clamp to [0, 1] for loss computation.
-                            // skip when PPISP is active — CRF already clamps.
-                            if (!ppisp_on) {
+                            // Skip when PPISP applies its clamping CRF.
+                            if (!ppisp_on || !ppisp_->train_crf()) {
                                 clamp_corrected();
                             }
                             if (grid_on || ppisp_on)
@@ -9504,8 +9553,8 @@ namespace lfs::training {
                                             render_h, render_w, depth_stream);
                                     } else if (target_depth.shape()[0] != rendered_depth.shape()[0] ||
                                                target_depth.shape()[1] != rendered_depth.shape()[1]) {
-                                        target_depth = lfs::core::lanczos_resize_grayscale(
-                                            target_depth, render_h, render_w, 2, depth_stream);
+                                        target_depth = lfs::core::fit_depth_prior(
+                                            target_depth, render_h, render_w, render_h, render_w, depth_stream);
                                     }
                                 }
 
@@ -9709,8 +9758,8 @@ namespace lfs::training {
                                 } else if (target_normal.ndim() == 3 &&
                                            (target_normal.shape()[1] != rendered_normal.shape()[1] ||
                                             target_normal.shape()[2] != rendered_normal.shape()[2])) {
-                                    target_normal = lfs::core::lanczos_resize_float_chw(
-                                        target_normal, render_h, render_w, 2, normal_stream);
+                                    target_normal = lfs::core::fit_normal_prior(
+                                        target_normal, render_h, render_w, render_h, render_w, normal_stream);
                                 }
 
                                 const bool normal_shape_matches =

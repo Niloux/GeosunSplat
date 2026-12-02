@@ -619,7 +619,7 @@ namespace lfs::training {
         // a finished/stopped trainer can be resumed without reinitialization.
         void release_training_transient_state_at_boundary();
 
-        lfs::core::Tensor get_random_background_for_camera(int width, int height, int iteration);
+        lfs::core::Tensor get_random_background_for_camera(int width, int height, int iteration, float power = 1.0f);
 
         BackgroundSH& ensure_skybox();
         void publish_skybox_snapshot();
@@ -962,6 +962,7 @@ namespace lfs::training {
         size_t bg_image_cache_bytes_ = 0;
         uint64_t bg_image_cache_clock_ = 0;
         lfs::core::Tensor random_bg_buffer_{}; // Reusable buffer for random background
+        std::unordered_map<int, float> camera_mean_luma_; // Cached target mean Rec.709 luminance per camera uid
         // --bg-mode skybox: the learned sky and its reusable [3, H, W] renders for training and evaluation.
         std::unique_ptr<BackgroundSH> skybox_;
         lfs::core::Tensor skybox_bg_buffer_{};

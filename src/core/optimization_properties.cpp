@@ -1165,6 +1165,11 @@ namespace lfs::core::param {
             .locale("training_params.bg_mode")
             .tooltip("training.tooltip.bg_modulation")
             .all_strategies()
+            .bool_prop(&OptimizationParameters::bg_match_luminance,
+                       "bg_match_luminance", "Match Background Luminance", d.bg_match_luminance,
+                       "Bias random background toward each camera's mean luminance")
+            .flags(PROP_ADVANCED)
+            .all_strategies()
             .build();
     }
 

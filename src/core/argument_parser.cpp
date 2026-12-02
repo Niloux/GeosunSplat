@@ -876,6 +876,7 @@ namespace {
             ::args::ValueFlag<std::string> bg_mode(training_group, "mode", lfs::core::args::optimization_cli_help("--bg-mode"), {"bg-mode"});
             ::args::ValueFlag<std::string> bg_color(training_group, "color", "solidcolor background color as #RRGGBB or (R,G,B) with 0-255 channels (default: #000000)", {"bg-color"});
             ::args::ValueFlag<std::string> bg_image_path(training_group, "path", "Background image path (required when --bg-mode image)", {"bg-image-path"});
+            ::args::Flag bg_match_luminance(training_group, "bg_match_luminance", "Bias random background toward each camera's mean luminance", {"bg-match-luminance"});
 
             // =============================================================================
             // INITIALIZATION
@@ -1788,6 +1789,7 @@ namespace {
                                         bg_mode_val = parsed_bg_mode,
                                         bg_color_val = parsed_bg_color,
                                         bg_image_path_val = cli_option_present({"--bg-image-path"}) ? std::optional<std::string>(::args::get(bg_image_path)) : std::optional<std::string>(),
+                                        bg_match_luminance_flag = bool(bg_match_luminance),
                                         random_flag = bool(random),
                                         gut_flag = bool(gut),
                                         undistort_flag = bool(undistort),
@@ -2017,6 +2019,7 @@ namespace {
                 if (bg_image_path_val) {
                     opt.bg_image_path = lfs::core::utf8_to_path(*bg_image_path_val);
                 }
+                setFlag(bg_match_luminance_flag, opt.bg_match_luminance);
                 setFlag(random_flag, opt.random);
                 setFlag(gut_flag, opt.gut);
                 setFlag(undistort_flag, opt.undistort);
@@ -2149,6 +2152,7 @@ namespace {
                 note_opt("bg_modulation", bg_mode_val.has_value());
                 note_opt("bg_color", bg_color_val.has_value());
                 note_opt("bg_image_path", bg_image_path_val.has_value());
+                note_opt("bg_match_luminance", bg_match_luminance_flag);
                 note_opt("random", random_flag);
                 note_opt("gut", gut_flag);
                 note_opt("undistort", undistort_flag);
