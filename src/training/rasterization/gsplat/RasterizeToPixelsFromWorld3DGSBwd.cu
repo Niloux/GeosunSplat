@@ -831,6 +831,13 @@ namespace gsplat_lfs {
                 : -1;
         const float v_med =
             (med_id >= 0) ? extra_depth.v_median_depth[static_cast<size_t>(cid) * bwd_pixels + pix_id] : 0.f;
+        const float med_delta =
+            (med_id >= 0 && extra_depth.median_deltas != nullptr)
+                ? extra_depth.median_deltas[static_cast<size_t>(cid) * bwd_pixels + pix_id]
+                : 0.f;
+        bool med_need_prev = false;
+        float med_prev_w = 0.f;
+        float med_upstream_coeff = 0.f;
         const float fs_lim =
             (kHasRayDepth && extra_depth.has_free_space() && active)
                 ? extra_depth.free_space_limit[static_cast<size_t>(cid) * bwd_pixels + pix_id]
@@ -1036,8 +1043,32 @@ namespace gsplat_lfs {
                             v_alpha += -T_final * ra * bg_accum;
                         }
                         if constexpr (kHasRayDepth) {
-                            if (med_id >= 0 && isect_idx == med_id) {
-                                v_depth += v_med;
+                            if (med_id >= 0 && v_med != 0.f) {
+                                if (isect_idx == med_id) {
+                                    if (T >= 0.999f) {
+                                        v_depth += v_med;
+                                    } else {
+                                        const float denom = fmaxf(-__logf(1.0f - alpha), 1e-6f);
+                                        const float raw_w = (__logf(T) + 0.69314718056f) / denom;
+                                        const float w = fminf(fmaxf(raw_w, 0.0f), 1.0f);
+                                        v_depth += v_med * w;
+                                        const float dw_div_denom = (v_med * med_delta) / denom;
+                                        if (raw_w > 0.0f && raw_w < 1.0f) {
+                                            v_alpha += -(dw_div_denom * w) * ra;
+                                            med_upstream_coeff = -dw_div_denom;
+                                        }
+                                        med_need_prev = true;
+                                        med_prev_w = 1.0f - w;
+                                    }
+                                } else if (isect_idx < med_id) {
+                                    if (med_need_prev) {
+                                        v_depth += v_med * med_prev_w;
+                                        med_need_prev = false;
+                                    }
+                                    if (med_upstream_coeff != 0.f) {
+                                        v_alpha += med_upstream_coeff * ra;
+                                    }
+                                }
                             }
                         }
                         if constexpr (CDIM >= 3) {
@@ -1301,6 +1332,9 @@ namespace gsplat_lfs {
         __shared__ float s_cv_buf[kUseCv ? kSplatBwdPixels : 1];
         __shared__ int32_t s_median_id[kExtraDepth ? kSplatBwdPixels : 1];
         __shared__ float s_v_median[kExtraDepth ? kSplatBwdPixels : 1];
+        __shared__ float s_median_delta[kExtraDepth ? kSplatBwdPixels : 1];
+        __shared__ float s_median_prev_w[kExtraDepth ? kSplatBwdPixels : 1];
+        __shared__ float s_median_upstream[kExtraDepth ? kSplatBwdPixels : 1];
         __shared__ float2 s_free[kExtraDepth ? kSplatBwdPixels : 1];
         __shared__ float3 s_ray_o[kSplatBwdSub];
         __shared__ float s_ray_dx[kSplatBwdPixels];
@@ -1387,6 +1421,9 @@ namespace gsplat_lfs {
             if constexpr (kExtraDepth) {
                 s_median_id[p] = -1;
                 s_v_median[p] = 0.f;
+                s_median_delta[p] = 0.f;
+                s_median_prev_w[p] = 0.f;
+                s_median_upstream[p] = 0.f;
                 s_free[p] = make_float2(0.f, 0.f);
             }
             if (x >= image_width || y >= image_height)
@@ -1409,6 +1446,7 @@ namespace gsplat_lfs {
             }
             int32_t med_id = -1;
             float v_med = 0.f;
+            float med_delta = 0.f;
             float fs_lim = 0.f;
             float fs_w = 0.f;
             if constexpr (kExtraDepth && kHasRayDepth) {
@@ -1417,6 +1455,7 @@ namespace gsplat_lfs {
                     med_id = extra_depth.median_ids[epix];
                     if (med_id >= 0) {
                         v_med = extra_depth.v_median_depth[epix];
+                        med_delta = extra_depth.median_deltas != nullptr ? extra_depth.median_deltas[epix] : 0.f;
                         has_gradient |= (v_med != 0.f);
                     }
                 }
@@ -1480,6 +1519,7 @@ namespace gsplat_lfs {
             if constexpr (kExtraDepth) {
                 s_median_id[p] = med_id;
                 s_v_median[p] = v_med;
+                s_median_delta[p] = med_delta;
                 s_free[p] = make_float2(fs_lim, fs_w);
             }
             if constexpr (kEdgeScoring) {
@@ -1674,6 +1714,7 @@ namespace gsplat_lfs {
                                 if (blend_peak_out)
                                     blend_peak = fmaxf(blend_peak, fac);
                                 float v_depth = 0.f;
+                                float v_alpha_med = 0.f;
                                 float color_dot = 0.f;
 #pragma unroll
                                 for (uint32_t sc = 0; sc < kSplatColors; ++sc) {
@@ -1692,8 +1733,35 @@ namespace gsplat_lfs {
                                         v_depth += fac * (2.0f * depth) * v_d2;
                                     }
                                     if constexpr (kExtraDepth) {
-                                        if (isect_idx == s_median_id[p]) {
-                                            v_depth += s_v_median[p];
+                                        const int32_t med_id_p = s_median_id[p];
+                                        const float v_med_p = s_v_median[p];
+                                        if (med_id_p >= 0 && v_med_p != 0.f) {
+                                            if (isect_idx == med_id_p) {
+                                                if (T >= 0.999f) {
+                                                    v_depth += v_med_p;
+                                                } else {
+                                                    const float denom = fmaxf(-__logf(1.0f - alpha), 1e-6f);
+                                                    const float raw_w = (__logf(T) + 0.69314718056f) / denom;
+                                                    const float w = fminf(fmaxf(raw_w, 0.0f), 1.0f);
+                                                    v_depth += v_med_p * w;
+                                                    const float dw_div_denom = (v_med_p * s_median_delta[p]) / denom;
+                                                    if (raw_w > 0.0f && raw_w < 1.0f) {
+                                                        v_alpha_med += -(dw_div_denom * w) * ra;
+                                                        s_median_upstream[p] = -dw_div_denom;
+                                                    }
+                                                    s_median_prev_w[p] = 1.0f - w;
+                                                }
+                                            } else if (isect_idx < med_id_p) {
+                                                const float prev_w = s_median_prev_w[p];
+                                                if (prev_w != 0.f) {
+                                                    v_depth += v_med_p * prev_w;
+                                                    s_median_prev_w[p] = 0.f;
+                                                }
+                                                const float up_c = s_median_upstream[p];
+                                                if (up_c != 0.f) {
+                                                    v_alpha_med += up_c * ra;
+                                                }
+                                            }
                                         }
                                         const float2 fs = s_free[p];
                                         if (fs.x > 0.f && depth > 0.f && depth < fs.x && fs.y > 0.f) {
@@ -1704,6 +1772,9 @@ namespace gsplat_lfs {
                                 const float buffer_dot = s_buffer_dot[p];
                                 s_buffer_dot[p] = buffer_dot + color_dot * fac;
                                 float v_alpha = color_dot * T - buffer_dot * ra + ra * s_tail[p];
+                                if constexpr (kHasRayDepth && kExtraDepth) {
+                                    v_alpha += v_alpha_med;
+                                }
                                 if constexpr (kUseCv) {
                                     const float4 cv_t = s_cv_target[p];
                                     if (cv_t.w > 0.f) {

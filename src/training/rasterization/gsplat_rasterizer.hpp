@@ -137,6 +137,8 @@ namespace lfs::training {
         const float* unit_rays_ptr = nullptr;
         int32_t* median_ids_ptr = nullptr;
         lfs::core::Tensor median_ids; // Keeps median_ids_ptr alive when allocated internally
+        float* median_deltas_ptr = nullptr;
+        lfs::core::Tensor median_deltas; // Keeps median_deltas_ptr (d_m - d_{m-1}) alive when allocated internally
     };
 
     // Accumulates FP64 removal energy into aligned CUDA UInt8 [N, sizeof(double)] storage.

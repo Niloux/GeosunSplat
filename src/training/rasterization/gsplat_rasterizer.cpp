@@ -132,6 +132,7 @@ namespace lfs::training {
             core::Tensor depth_chw;
             core::Tensor median_depth_chw;
             core::Tensor median_ids_hw;
+            core::Tensor median_deltas_hw;
             core::Tensor camera_rays;
             core::Tensor geometry_bg;
             core::Tensor tile_sub_masks;
@@ -495,6 +496,7 @@ namespace lfs::training {
             // Median depth needs the splat depth channel and the whole image.
             core::Tensor median_depth_tensor;
             core::Tensor median_ids_tensor;
+            core::Tensor median_deltas_tensor;
             float* median_depth =
                 (median_depth_in != nullptr && channels != 3 && tile_width == 0 && tile_height == 0)
                     ? median_depth_in
@@ -513,6 +515,7 @@ namespace lfs::training {
                 median_depth = cached_median.ptr<float>();
             }
             int32_t* median_ids_ptr = nullptr;
+            float* median_deltas_ptr = nullptr;
             if (median_depth != nullptr) {
                 auto& cached_ids = gsplat_thread_caches.median_ids_hw;
                 const core::TensorShape ids_shape = {static_cast<size_t>(H), static_cast<size_t>(W)};
@@ -524,6 +527,16 @@ namespace lfs::training {
                 }
                 median_ids_tensor = cached_ids;
                 median_ids_ptr = cached_ids.ptr<int32_t>();
+
+                auto& cached_deltas = gsplat_thread_caches.median_deltas_hw;
+                if (!cached_deltas.is_valid() || cached_deltas.shape() != ids_shape) {
+                    cached_deltas = core::Tensor::empty(ids_shape, core::Device::CUDA, core::DataType::Float32);
+                }
+                if (cached_deltas.stream() != fwd_stream) {
+                    cached_deltas.set_stream(fwd_stream);
+                }
+                median_deltas_tensor = cached_deltas;
+                median_deltas_ptr = cached_deltas.ptr<float>();
             }
 
             // Weighted pixels decide which sub-tiles get pairs; only whole-frame renders.
@@ -756,7 +769,8 @@ namespace lfs::training {
                 cached_unit_rays_ptr,
                 median_ids_ptr,
                 sb_active ? sb_params.ptr<float>() : nullptr,
-                sb_lobes);
+                sb_lobes,
+                median_deltas_ptr);
             // isect_ids / flatten_ids are borrowed from the TLS VMM cache —
             // never transfer ownership or free on error paths.
 
@@ -908,6 +922,8 @@ namespace lfs::training {
             ctx.tile_sub_masks = tile_sub_masks;
             ctx.median_ids_ptr = median_ids_ptr;
             ctx.median_ids = std::move(median_ids_tensor);
+            ctx.median_deltas_ptr = median_deltas_ptr;
+            ctx.median_deltas = std::move(median_deltas_tensor);
 
             return std::pair{render_output, ctx};
         } catch (const lfs::Exception& exception) {
@@ -1240,6 +1256,7 @@ namespace lfs::training {
                     core::pin_operands({&grad_median_depth});
                     extra_depth.v_median_depth = grad_median_depth.ptr<float>();
                     extra_depth.median_ids = ctx.median_ids_ptr;
+                    extra_depth.median_deltas = ctx.median_deltas_ptr;
                 }
                 if (free_space_limit.is_valid() && free_space_limit.numel() > 0 &&
                     free_space_weight.is_valid() && free_space_weight.numel() > 0) {
@@ -1380,6 +1397,7 @@ namespace lfs::training {
         gsplat_thread_caches.depth_chw = {};
         gsplat_thread_caches.median_depth_chw = {};
         gsplat_thread_caches.median_ids_hw = {};
+        gsplat_thread_caches.median_deltas_hw = {};
         gsplat_thread_caches.camera_rays = {};
         gsplat_thread_caches.geometry_bg = {};
         gsplat_thread_caches.tile_sub_masks = {};

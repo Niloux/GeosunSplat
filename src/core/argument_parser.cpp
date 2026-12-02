@@ -957,6 +957,10 @@ namespace {
             ::args::ValueFlag<float> normal_start_fraction(mask_group, "normal_start_fraction", lfs::core::args::optimization_cli_help("--normal-start-fraction"), {"normal-start-fraction"});
             ::args::ValueFlag<float> normal_end_fraction(mask_group, "normal_end_fraction", lfs::core::args::optimization_cli_help("--normal-end-fraction"), {"normal-end-fraction"});
             ::args::ValueFlag<std::string> normal_loss_space(mask_group, "normal_loss_space", lfs::core::args::optimization_cli_help("--normal-loss-space"), {"normal-loss-space"});
+            ::args::Flag use_normal_bilateral_grid(mask_group, "use_normal_bilateral_grid", "Refine per-view normal priors with a coarse 8x8x4 bilateral grid", {"use-normal-bilateral-grid"});
+            ::args::ValueFlag<float> normal_bilateral_grid_lr(mask_group, "lr", "Learning rate for normal bilateral grid", {"normal-bilateral-grid-lr"});
+            ::args::ValueFlag<float> normal_bilateral_grid_tv_weight(mask_group, "weight", "Total-variation weight for normal bilateral grid", {"normal-bilateral-grid-tv-weight"});
+            ::args::ValueFlag<float> loss_saturation_threshold(mask_group, "threshold", "Mask pixels where both render and target max-channel >= threshold (0 disables)", {"loss-saturation-threshold"});
 
             // =============================================================================
             // SPARSITY OPTIMIZATION
@@ -1745,6 +1749,10 @@ namespace {
                                         normal_end_fraction_val = cli_option_present({"--normal-end-fraction"}) ? std::optional<float>(::args::get(normal_end_fraction)) : std::optional<float>(),
                                         ppisp_holdout_appearance_val = cli_option_present({"--ppisp-holdout-appearance"}) ? std::optional<std::string>(::args::get(ppisp_holdout_appearance)) : std::optional<std::string>(),
                                         normal_loss_space_val = parsed_normal_loss_space,
+                                        loss_saturation_threshold_val = cli_option_present({"--loss-saturation-threshold"}) ? std::optional<float>(::args::get(loss_saturation_threshold)) : std::optional<float>(),
+                                        use_normal_bilateral_grid_flag = bool(use_normal_bilateral_grid),
+                                        normal_bilateral_grid_lr_val = cli_option_present({"--normal-bilateral-grid-lr"}) ? std::optional<float>(::args::get(normal_bilateral_grid_lr)) : std::optional<float>(),
+                                        normal_bilateral_grid_tv_weight_val = cli_option_present({"--normal-bilateral-grid-tv-weight"}) ? std::optional<float>(::args::get(normal_bilateral_grid_tv_weight)) : std::optional<float>(),
                                         // Python scripts
                                         python_scripts_val = cli_option_present({"--python-script"}) ? std::optional<std::vector<std::string>>(::args::get(python_scripts)) : std::optional<std::vector<std::string>>(),
                                         centralize_val = cli_option_present({"--centralize"}) ? std::optional<std::string>(::args::get(centralize)) : std::optional<std::string>(),
@@ -2067,6 +2075,10 @@ namespace {
                 }
                 if (normal_loss_space_val)
                     opt.normal_loss_space = *normal_loss_space_val;
+                setVal(loss_saturation_threshold_val, opt.loss_saturation_threshold);
+                setFlag(use_normal_bilateral_grid_flag, opt.use_normal_bilateral_grid);
+                setVal(normal_bilateral_grid_lr_val, opt.normal_bilateral_grid_lr);
+                setVal(normal_bilateral_grid_tv_weight_val, opt.normal_bilateral_grid_tv_weight);
                 // Also propagate to dataset config for loading
                 ds.invert_masks = opt.invert_masks;
                 ds.mask_threshold = opt.mask_threshold;
@@ -2176,6 +2188,10 @@ namespace {
                 note_opt("normal_flatten_weight", normal_flatten_weight_val.has_value());
                 note_opt("ppisp_holdout_appearance", ppisp_holdout_appearance_val.has_value());
                 note_opt("normal_loss_space", normal_loss_space_val.has_value());
+                note_opt("loss_saturation_threshold", loss_saturation_threshold_val.has_value());
+                note_opt("use_normal_bilateral_grid", use_normal_bilateral_grid_flag);
+                note_opt("normal_bilateral_grid_lr", normal_bilateral_grid_lr_val.has_value());
+                note_opt("normal_bilateral_grid_tv_weight", normal_bilateral_grid_tv_weight_val.has_value());
 
                 if (!opt_keys.empty()) {
                     const auto serialized = opt.to_json();

@@ -787,6 +787,7 @@ namespace lfs::training {
         void adopt_legacy_view_uids();
         lfs::Status initialize_calibration_correction();
         std::expected<void, std::string> initialize_bilateral_grid();
+        std::expected<void, std::string> initialize_normal_bilateral_grid();
         std::expected<void, std::string> initialize_ppisp();
         std::expected<void, std::string> initialize_rolling_shutter(
             const std::vector<std::shared_ptr<lfs::core::Camera>>& cameras);
@@ -962,6 +963,7 @@ namespace lfs::training {
         size_t bg_image_cache_bytes_ = 0;
         uint64_t bg_image_cache_clock_ = 0;
         lfs::core::Tensor random_bg_buffer_{}; // Reusable buffer for random background
+        lfs::core::Tensor sat_mask_buffer_{};  // Reusable [H, W] buffer for mutual saturation weight mask
         std::unordered_map<int, float> camera_mean_luma_; // Cached target mean Rec.709 luminance per camera uid
         // --bg-mode skybox: the learned sky and its reusable [3, H, W] renders for training and evaluation.
         std::unique_ptr<BackgroundSH> skybox_;
@@ -989,6 +991,8 @@ namespace lfs::training {
 
         // Bilateral grid for appearance modeling (optional)
         std::unique_ptr<BilateralGrid> bilateral_grid_;
+        std::unique_ptr<class NormalBilateralGrid> normal_bilateral_grid_;
+        core::Tensor normal_target_grad_;
 
         // PPISP for physically-plausible ISP appearance modeling (optional)
         std::unique_ptr<PPISP> ppisp_;

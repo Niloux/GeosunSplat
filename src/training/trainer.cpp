@@ -5,6 +5,7 @@
 #include "trainer.hpp"
 #include "backward.h" // BWD-A T_eff hist arm/flush
 #include "components/bilateral_grid.hpp"
+#include "components/normal_bilateral_grid.hpp"
 #include "components/calibration_correction.hpp"
 #include "components/capture_sessions.hpp"
 #include "components/holdout_appearance.hpp"
@@ -1233,6 +1234,8 @@ namespace lfs::training {
         // optimizer, evaluator, and source background image for resume.
         bg_mix_buffer_ = {};
         random_bg_buffer_ = {};
+        sat_mask_buffer_ = {};
+        normal_target_grad_ = {};
         camera_mean_luma_.clear();
         skybox_bg_buffer_ = {};
         eval_skybox_bg_buffer_ = {};
@@ -1357,6 +1360,7 @@ namespace lfs::training {
         // Reset all components
         progress_.reset();
         bilateral_grid_.reset();
+        normal_bilateral_grid_.reset();
         ppisp_.reset();
         ppisp_controller_pool_.reset();
         pose_refinement_.reset();
@@ -1561,6 +1565,34 @@ namespace lfs::training {
             return {};
         } catch (const std::exception& e) {
             return std::unexpected(std::format("Failed to init bilateral grid: {}", e.what()));
+        }
+    }
+
+    std::expected<void, std::string> Trainer::initialize_normal_bilateral_grid() {
+        if (!params_.optimization.use_normal_bilateral_grid || !params_.optimization.use_normal_loss) {
+            normal_bilateral_grid_.reset();
+            return {};
+        }
+        try {
+            auto slots = camera_slot_count();
+            if (!slots)
+                return std::unexpected(std::string(slots.error().user_message()));
+            const int camera_slots = *slots;
+            NormalBilateralGrid::Config config;
+            config.lr = params_.optimization.normal_bilateral_grid_lr;
+            config.tv_weight = params_.optimization.normal_bilateral_grid_tv_weight;
+            normal_bilateral_grid_ = std::make_unique<NormalBilateralGrid>(
+                camera_slots,
+                kernels::kNormalGridX,
+                kernels::kNormalGridY,
+                kernels::kNormalGridZ,
+                config);
+            LOG_INFO("Normal bilateral grid initialized: {}x{}x{} for {} camera slots (lr={:.2e}, tv={:.2f})",
+                     kernels::kNormalGridX, kernels::kNormalGridY, kernels::kNormalGridZ,
+                     camera_slots, config.lr, config.tv_weight);
+            return {};
+        } catch (const std::exception& e) {
+            return std::unexpected(std::format("Failed to init normal bilateral grid: {}", e.what()));
         }
     }
 
@@ -4361,6 +4393,9 @@ namespace lfs::training {
             if (auto result = initialize_bilateral_grid(); !result) {
                 return std::unexpected(result.error());
             }
+            if (auto result = initialize_normal_bilateral_grid(); !result) {
+                return std::unexpected(result.error());
+            }
 
             // Initialize PPISP if enabled
             if (auto result = initialize_ppisp(); !result) {
@@ -5033,6 +5068,8 @@ namespace lfs::training {
         bg_image_base_ = {};
         bg_image_cache_.clear();
         random_bg_buffer_ = {};
+        sat_mask_buffer_ = {};
+        normal_target_grad_ = {};
         camera_mean_luma_.clear();
         pipelined_mask_ = {};
         pipelined_depth_ = {};
@@ -5065,6 +5102,7 @@ namespace lfs::training {
         gradient_residual_workspace_ = {};
         strategy_.reset();
         bilateral_grid_.reset();
+        normal_bilateral_grid_.reset();
         ppisp_.reset();
         ppisp_controller_pool_.reset();
         pose_refinement_.reset();
@@ -8146,7 +8184,11 @@ namespace lfs::training {
                         if (luma_it == camera_mean_luma_.end()) {
                             float luma = 0.5f;
                             if (gt_image.is_valid() && gt_image.ndim() == 3 && gt_image.shape()[0] >= 3) {
-                                const auto ch_means = gt_image.mean({1, 2}, false).cpu().to_vector();
+                                const auto gt_luma_src =
+                                    gt_image.dtype() == lfs::core::DataType::UInt8
+                                        ? gt_image.to(lfs::core::DataType::Float32) / 255.0f
+                                        : gt_image;
+                                const auto ch_means = gt_luma_src.mean({1, 2}, false).cpu().to_vector();
                                 if (ch_means.size() >= 3) {
                                     luma = 0.2126f * ch_means[0] + 0.7152f * ch_means[1] + 0.0722f * ch_means[2];
                                 }
@@ -8226,6 +8268,8 @@ namespace lfs::training {
                                 ? calibration_correction_.get()
                                 : nullptr;
                 int tiles_processed = 0;
+                bool normal_grid_step_pending = false;
+                cudaStream_t normal_grid_stream = nullptr;
                 const bool in_sparsification = get_active_sparsify_steps() > 0 &&
                                                iter > get_sparsity_boundary_iteration();
 
@@ -9410,6 +9454,7 @@ namespace lfs::training {
                                 : lfs::core::Tensor{};
                         const bool used_masked_fused =
                             (step_params.thin_structure_weight > 0.0f || roi_weight.is_valid() ||
+                             step_params.loss_saturation_threshold > 0.0f ||
                              diffuse_sidecar.is_valid() ||
                              (use_mask &&
                               (step_params.mask_mode == lfs::core::param::MaskMode::Segment ||
@@ -9433,10 +9478,43 @@ namespace lfs::training {
                                 }
                             }
                             const auto structure_map = prepare_target(corrected_image, mask_tile, use_mask);
-                            if (use_mask || roi_weight.is_valid() || structure_map.is_valid() || diffuse_sidecar.is_valid()) {
+                            lfs::core::Tensor photometric_roi_weight = roi_weight;
+                            if (step_params.loss_saturation_threshold > 0.0f &&
+                                corrected_image.is_valid() && gt_tile.is_valid() &&
+                                corrected_image.dtype() == lfs::core::DataType::Float32 &&
+                                (gt_tile.dtype() == lfs::core::DataType::Float32 ||
+                                 gt_tile.dtype() == lfs::core::DataType::UInt8) &&
+                                corrected_image.shape() == gt_tile.shape() && corrected_image.ndim() == 3) {
+                                const auto gt_sat =
+                                    gt_tile.dtype() == lfs::core::DataType::UInt8
+                                        ? gt_tile.to(lfs::core::DataType::Float32) / 255.0f
+                                        : gt_tile;
+                                const int sat_h = static_cast<int>(corrected_image.shape()[1]);
+                                const int sat_w = static_cast<int>(corrected_image.shape()[2]);
+                                const lfs::core::TensorShape sat_shape{static_cast<size_t>(sat_h), static_cast<size_t>(sat_w)};
+                                if (!sat_mask_buffer_.is_valid() || sat_mask_buffer_.shape() != sat_shape) {
+                                    sat_mask_buffer_ = lfs::core::Tensor::empty(
+                                        sat_shape, lfs::core::Device::CUDA, lfs::core::DataType::Float32);
+                                }
+                                const cudaStream_t sat_stream = corrected_image.stream();
+                                sat_mask_buffer_.set_stream(sat_stream);
+                                if (roi_weight.is_valid())
+                                    roi_weight.sync_to_stream(sat_stream);
+                                gt_sat.sync_to_stream(sat_stream);
+                                kernels::launch_apply_saturation_mask(
+                                    corrected_image.ptr<float>(),
+                                    gt_sat.ptr<float>(),
+                                    roi_weight.is_valid() ? roi_weight.ptr<float>() : nullptr,
+                                    sat_mask_buffer_.ptr<float>(),
+                                    sat_h, sat_w,
+                                    step_params.loss_saturation_threshold,
+                                    sat_stream);
+                                photometric_roi_weight = sat_mask_buffer_;
+                            }
+                            if (use_mask || photometric_roi_weight.is_valid() || structure_map.is_valid() || diffuse_sidecar.is_valid()) {
 
                                 auto result = compute_photometric_loss_with_mask(
-                                    corrected_image, gt_tile, mask_tile, roi_weight, output.alpha,
+                                    corrected_image, gt_tile, mask_tile, photometric_roi_weight, output.alpha,
                                     step_params, raw_loss_input, structure_map, iter, learning_fit,
                                     diffuse_sidecar);
                                 if (!result) {
@@ -9797,6 +9875,24 @@ namespace lfs::training {
                                         }
                                         normal_loss_partials_.set_stream(normal_stream);
 
+                                        lfs::core::Tensor raw_normal_for_grid;
+                                        const bool use_normal_grid_step =
+                                            normal_bilateral_grid_ && step_params.use_normal_bilateral_grid &&
+                                            cam->uid() >= 0 && cam->uid() < normal_bilateral_grid_->num_views();
+                                        float* normal_target_grad_ptr = nullptr;
+                                        if (use_normal_grid_step) {
+                                            raw_normal_for_grid = target_normal;
+                                            target_normal = normal_bilateral_grid_->apply(
+                                                raw_normal_for_grid, cam->uid(), normal_stream);
+                                            if (!normal_target_grad_.is_valid() ||
+                                                normal_target_grad_.shape() != rendered_normal.shape()) {
+                                                normal_target_grad_ = lfs::core::Tensor::empty(
+                                                    rendered_normal.shape(), lfs::core::Device::CUDA);
+                                            }
+                                            normal_target_grad_.set_stream(normal_stream);
+                                            normal_target_grad_ptr = normal_target_grad_.ptr<float>();
+                                        }
+
                                         lfs::core::pin_operands({&rendered_normal, &rendered_alpha, &target_normal});
                                         lfs::training::kernels::launch_normal_loss(
                                             rendered_normal.ptr<float>(),
@@ -9809,7 +9905,15 @@ namespace lfs::training {
                                             render_h,
                                             normal_loss_weight_now,
                                             normal_stream,
-                                            normal_pixel_weight);
+                                            normal_pixel_weight,
+                                            normal_target_grad_ptr);
+                                        if (use_normal_grid_step) {
+                                            normal_bilateral_grid_->zero_grad(normal_stream);
+                                            normal_bilateral_grid_->backward(
+                                                raw_normal_for_grid, normal_target_grad_, cam->uid(), normal_stream);
+                                            normal_grid_step_pending = true;
+                                            normal_grid_stream = normal_stream;
+                                        }
                                         tile_grad_normal = normal_loss_grad_;
                                         tile_loss = tile_loss + normal_loss_scalar_;
                                     }
@@ -10792,6 +10896,11 @@ namespace lfs::training {
                         std::unique_lock render_lock(render_mutex_);
                         pose_refinement_->commit();
                         LOG_INFO("{}", pose_refinement_->summary(iter));
+                    }
+
+                    if (!in_popspa && normal_grid_step_pending && normal_bilateral_grid_) {
+                        normal_bilateral_grid_->step_view(
+                            cam->uid(), step_params.normal_bilateral_grid_tv_weight, normal_grid_stream);
                     }
 
                     if (!in_popspa && bilateral_grid_ && step_params.bilateral_grid_active()) {

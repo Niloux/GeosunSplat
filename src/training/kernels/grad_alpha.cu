@@ -413,4 +413,39 @@ namespace lfs::training::kernels {
         LFS_CUDA_LAUNCH_CHECK(stream, "training.grad_alpha.random_background");
     }
 
+    __global__ void apply_saturation_mask_kernel(
+        const float* __restrict__ rendered,
+        const float* __restrict__ target,
+        const float* __restrict__ existing_weight,
+        float* __restrict__ out_weight,
+        const int HW,
+        const float threshold) {
+        const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+        if (idx >= HW)
+            return;
+
+        const float pred_max = fmaxf(rendered[idx], fmaxf(rendered[HW + idx], rendered[2 * HW + idx]));
+        const float gt_max = fmaxf(target[idx], fmaxf(target[HW + idx], target[2 * HW + idx]));
+        const bool both_saturated = (pred_max >= threshold) && (gt_max >= threshold);
+        out_weight[idx] = both_saturated ? 0.0f : (existing_weight ? existing_weight[idx] : 1.0f);
+    }
+
+    void launch_apply_saturation_mask(
+        const float* rendered,
+        const float* target,
+        const float* existing_weight,
+        float* out_weight,
+        const int H, const int W,
+        const float threshold,
+        cudaStream_t stream) {
+        stream = resolve_stream(stream);
+        const int HW = H * W;
+        if (HW <= 0)
+            return;
+        const unsigned int blocks = num_blocks_1d(HW);
+        apply_saturation_mask_kernel<<<blocks, kThreadsPerBlock, 0, stream>>>(
+            rendered, target, existing_weight, out_weight, HW, threshold);
+        LFS_CUDA_LAUNCH_CHECK(stream, "training.grad_alpha.apply_saturation_mask");
+    }
+
 } // namespace lfs::training::kernels

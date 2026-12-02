@@ -25,6 +25,7 @@ set(LFS_TRAINING_KERNEL_SOURCES
     kernels/bilateral_grid_forward.cu
     kernels/bilateral_grid_backward.cu
     kernels/bilateral_grid_tv.cu
+    kernels/normal_bilateral_grid.cu
     kernels/ppisp.cu
     kernels/pruning_kernels.cu
     kernels/mcmc_kernels.cu
@@ -119,6 +120,7 @@ set(TRAINING_NEW_SOURCES
     rasterization/pop_scores.cpp
     components/config_serialization.cpp
     components/bilateral_grid.cpp
+    components/normal_bilateral_grid.cpp
     components/ppisp.cpp
     components/calibration_correction.cpp
     components/corner_wedges.cpp

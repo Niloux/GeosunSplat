@@ -276,7 +276,8 @@ namespace gsplat_lfs {
         cudaStream_t stream = nullptr, TileRange tiles = {},
         float* median_depth = nullptr,
         const ScreenFootprint& footprint = {},
-        int32_t* median_ids = nullptr); // lets the micro-tile forward cull sub-tiles
+        int32_t* median_ids = nullptr, // lets the micro-tile forward cull sub-tiles
+        float* median_deltas = nullptr);
 
     //=========================================================================
     // Rasterization - Backward
@@ -312,6 +313,7 @@ namespace gsplat_lfs {
     struct ExtraDepthBwd {
         const float* v_median_depth = nullptr;    // [C, H, W]
         const int32_t* median_ids = nullptr;      // [C, H, W] isect_idx from forward (-1 if none)
+        const float* median_deltas = nullptr;     // [C, H, W] (d_m - d_{m-1}) from forward (0 if first splat)
         const float* free_space_limit = nullptr;  // [C, H, W] conservative max empty-air depth (>0 active)
         const float* free_space_weight = nullptr; // [C, H, W] per-pixel opacity suppression weight
 
@@ -470,7 +472,8 @@ namespace gsplat_lfs {
         const float* cached_unit_rays = nullptr,
         int32_t* median_ids = nullptr,
         const float* sb_params = nullptr, // [N, sb_lobes * 6] optional
-        uint32_t sb_lobes = 0);
+        uint32_t sb_lobes = 0,
+        float* median_deltas = nullptr);
 
     void rasterize_from_world_with_sh_bwd(
         // Gaussian parameters

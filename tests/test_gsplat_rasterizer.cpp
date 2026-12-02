@@ -3158,6 +3158,126 @@ TEST_F(GsplatRasterizerTest, MedianDepthAndMeanMedianGradientsMatchFiniteDiffere
     EXPECT_GT(splat_means.ptr<float>()[5], 0.f);
 }
 
+TEST_F(GsplatRasterizerTest, LogTransmittanceMedianDepthGradientsMatchFiniteDifferences) {
+    auto camera = make_camera(96, 64);
+    auto bg = Tensor::zeros({3}, Device::CUDA);
+    constexpr int kCenterPix = 32 * 96 + 48;
+
+    // 1-splat case: T_0=1.0 crosses 0.5 at first splat -> median == d_0, zero opacity grad.
+    {
+        auto make_one = [&](float z, float logit) {
+            auto means = Tensor::from_vector({0.f, 0.f, z - 3.f}, {1, 3}, Device::CUDA);
+            auto rots = Tensor::from_vector({1.f, 0.f, 0.f, 0.f}, {1, 4}, Device::CUDA);
+            return std::make_unique<SplatData>(
+                0, means, Tensor::full({1, 1, 3}, 0.5f, Device::CUDA), Tensor::zeros({1, 0, 3}, Device::CUDA),
+                Tensor::from_vector({std::log(0.05f), std::log(0.05f), std::log(0.001f)}, {1, 3}, Device::CUDA),
+                rots, Tensor::full({1}, logit, Device::CUDA), 1.f);
+        };
+        auto run_one = [&](bool force_dual) {
+            auto splat = make_one(3.1f, 1.0f);
+            auto r = gsplat_rasterize_forward(camera, *splat, bg, 0, 0, 0, 0, 1.0f, false, GsplatRenderMode::RGB_D_N, true);
+            EXPECT_TRUE(r.has_value());
+            if (force_dual)
+                r->second.conics_ptr = nullptr;
+            std::vector<float> gm1_host(64 * 96, 0.f);
+            gm1_host[kCenterPix] = 1.0f;
+            auto grad_med = Tensor::from_vector(gm1_host, {64, 96}, Device::CUDA);
+            AdamConfig config;
+            config.initial_capacity = 1;
+            AdamOptimizer optimizer(*splat, config);
+            optimizer.allocate_gradients(1);
+            gsplat_rasterize_backward(
+                r->second, Tensor::zeros_like(r->first.image), Tensor::zeros_like(r->first.alpha),
+                *splat, optimizer, {}, {}, {}, {}, {}, 0.f, {}, {}, {}, -1, grad_med);
+            EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+            return std::pair{optimizer.get_grad(ParamType::Means).cpu().contiguous(),
+                             optimizer.get_grad(ParamType::Opacity).cpu().contiguous()};
+        };
+        const auto [gm_s, go_s] = run_one(false);
+        const auto [gm_d, go_d] = run_one(true);
+        EXPECT_NEAR(gm_s.ptr<float>()[2], 1.0f, 2e-3f);
+        EXPECT_NEAR(gm_d.ptr<float>()[2], 1.0f, 2e-3f);
+        EXPECT_NEAR(go_s.ptr<float>()[0], 0.0f, 1e-5f);
+        EXPECT_NEAR(go_d.ptr<float>()[0], 0.0f, 1e-5f);
+    }
+
+    // 3-splat case: sigmoid(-0.9) ~ 0.289 -> T0=1, T1=0.711, T2=0.5055, T3=0.3594 < 0.5.
+    // Splat 0 is strictly upstream, splat 1 is prev_depth, splat 2 is med_id.
+    constexpr std::array<float, 3> kDepths = {2.6f, 3.0f, 3.5f};
+    constexpr float kLogit = -0.9f;
+    auto make_three = [&](std::array<float, 3> dz, std::array<float, 3> dl) {
+        auto means = Tensor::from_vector(
+            {0.f, 0.f, dz[0] - 3.f, 0.f, 0.f, dz[1] - 3.f, 0.f, 0.f, dz[2] - 3.f}, {3, 3}, Device::CUDA);
+        auto rots = Tensor::from_vector(
+            {1.f, 0.f, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f}, {3, 4}, Device::CUDA);
+        auto scales = Tensor::from_vector(
+            {std::log(0.05f), std::log(0.05f), std::log(0.001f),
+             std::log(0.05f), std::log(0.05f), std::log(0.001f),
+             std::log(0.05f), std::log(0.05f), std::log(0.001f)},
+            {3, 3}, Device::CUDA);
+        auto opacs = Tensor::from_vector({dl[0], dl[1], dl[2]}, {3}, Device::CUDA);
+        return std::make_unique<SplatData>(
+            0, means, Tensor::full({3, 1, 3}, 0.5f, Device::CUDA), Tensor::zeros({3, 0, 3}, Device::CUDA),
+            scales, rots, opacs, 1.f);
+    };
+    auto eval_med_center = [&](std::array<float, 3> dz, std::array<float, 3> dl) {
+        auto splat = make_three(dz, dl);
+        auto r = gsplat_rasterize_forward(camera, *splat, bg, 0, 0, 0, 0, 1.0f, false, GsplatRenderMode::RGB_D_N, true);
+        EXPECT_TRUE(r.has_value());
+        AdamConfig cfg;
+        cfg.initial_capacity = 3;
+        AdamOptimizer opt(*splat, cfg);
+        opt.allocate_gradients(3);
+        gsplat_rasterize_backward(r->second, Tensor::zeros_like(r->first.image), Tensor::zeros_like(r->first.alpha), *splat, opt);
+        return static_cast<double>(r->first.median_depth.cpu().contiguous().ptr<float>()[kCenterPix]);
+    };
+    auto run_three = [&](bool force_dual) {
+        auto splat = make_three(kDepths, {kLogit, kLogit, kLogit});
+        auto r = gsplat_rasterize_forward(camera, *splat, bg, 0, 0, 0, 0, 1.0f, false, GsplatRenderMode::RGB_D_N, true);
+        EXPECT_TRUE(r.has_value());
+        if (force_dual)
+            r->second.conics_ptr = nullptr;
+        auto grad_med = Tensor::zeros({64, 96}, Device::CUDA);
+        Tensor::from_vector({1.0f}, {1}, Device::CUDA);
+        std::vector<float> gm_host(64 * 96, 0.f);
+        gm_host[kCenterPix] = 1.0f;
+        grad_med = Tensor::from_vector(gm_host, {64, 96}, Device::CUDA);
+        AdamConfig cfg;
+        cfg.initial_capacity = 3;
+        AdamOptimizer opt(*splat, cfg);
+        opt.allocate_gradients(3);
+        gsplat_rasterize_backward(
+            r->second, Tensor::zeros_like(r->first.image), Tensor::zeros_like(r->first.alpha),
+            *splat, opt, {}, {}, {}, {}, {}, 0.f, {}, {}, {}, -1, grad_med);
+        EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        return std::pair{opt.get_grad(ParamType::Means).cpu().contiguous(),
+                         opt.get_grad(ParamType::Opacity).cpu().contiguous()};
+    };
+
+    const auto [gm_s, go_s] = run_three(false);
+    const auto [gm_d, go_d] = run_three(true);
+    constexpr float eps_z = 2e-3f;
+    constexpr float eps_o = 5e-3f;
+    for (int i = 0; i < 3; ++i) {
+        auto dp = kDepths, dm = kDepths;
+        dp[i] += eps_z;
+        dm[i] -= eps_z;
+        const double fd_z = (eval_med_center(dp, {kLogit, kLogit, kLogit}) - eval_med_center(dm, {kLogit, kLogit, kLogit})) / (2.0 * eps_z);
+        EXPECT_NEAR(gm_s.ptr<float>()[3 * i + 2], fd_z, std::max(1e-4, 2e-3 * std::abs(fd_z))) << "splat z " << i;
+        EXPECT_NEAR(gm_d.ptr<float>()[3 * i + 2], fd_z, std::max(1e-4, 2e-3 * std::abs(fd_z))) << "dual z " << i;
+
+        std::array<float, 3> lp{kLogit, kLogit, kLogit}, lm{kLogit, kLogit, kLogit};
+        lp[i] += eps_o;
+        lm[i] -= eps_o;
+        const double fd_o = (eval_med_center(kDepths, lp) - eval_med_center(kDepths, lm)) / (2.0 * eps_o);
+        EXPECT_NEAR(go_s.ptr<float>()[i], fd_o, std::max(2e-4, 2e-3 * std::abs(fd_o))) << "splat opac " << i;
+        EXPECT_NEAR(go_d.ptr<float>()[i], fd_o, std::max(2e-4, 2e-3 * std::abs(fd_o))) << "dual opac " << i;
+    }
+    EXPECT_LT(go_s.ptr<float>()[0], 0.0f) << "upstream opacity must get negative grad";
+    EXPECT_LT(go_s.ptr<float>()[1], 0.0f) << "prev opacity must get negative grad";
+    EXPECT_LT(go_s.ptr<float>()[2], 0.0f) << "crossing opacity must get negative grad";
+}
+
 TEST_F(GsplatRasterizerTest, FreeSpaceOpacityGradientsMatchFiniteDifferences) {
     auto camera = make_camera(96, 64);
     auto bg = Tensor::zeros({3}, Device::CUDA);

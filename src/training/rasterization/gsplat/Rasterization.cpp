@@ -74,7 +74,8 @@ namespace gsplat_lfs {
         cudaStream_t stream, TileRange tiles,
         float* median_depth,
         const ScreenFootprint& footprint,
-        int32_t* median_ids) {
+        int32_t* median_ids,
+        float* median_deltas) {
         gsplat_lfs::debug_validate_cuda_pointer(means, "means");
         gsplat_lfs::debug_validate_cuda_pointer(quats, "quats");
         gsplat_lfs::debug_validate_cuda_pointer(scales, "scales");
@@ -96,7 +97,7 @@ namespace gsplat_lfs {
             radial_coeffs, tangential_coeffs, thin_prism_coeffs,     \
             tile_offsets, flatten_ids,                               \
             renders, alphas, last_ids, stream, tiles, median_depth,  \
-            footprint, median_ids);                                  \
+            footprint, median_ids, median_deltas);                   \
         break;
 
         switch (channels) {
@@ -289,7 +290,8 @@ namespace gsplat_lfs {
         const float* cached_unit_rays,
         int32_t* median_ids,
         const float* sb_params,
-        uint32_t sb_lobes) {
+        uint32_t sb_lobes,
+        float* median_deltas) {
         gsplat_lfs::debug_validate_cuda_pointer(means, "means");
         gsplat_lfs::debug_validate_cuda_pointer(quats, "quats");
         gsplat_lfs::debug_validate_cuda_pointer(scales, "scales");
@@ -392,7 +394,7 @@ namespace gsplat_lfs {
                                 .tile_sub_masks = tile_sub_masks,
                                 .unit_rays = cached_unit_rays,
                                 .tile_order = micro_ok ? batch.tile_order : nullptr},
-                median_ids);
+                median_ids, median_deltas);
         };
 
         // Step 3: Tile intersection. The first call retains the existing speculative warm-cache path.
