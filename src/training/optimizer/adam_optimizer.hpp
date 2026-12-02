@@ -298,7 +298,8 @@ namespace lfs::training {
 
     private:
         [[nodiscard]] bool is_fixed(ParamType type) const noexcept {
-            return config_.fixed_geometry && type != ParamType::Sh0 && type != ParamType::ShN;
+            return config_.fixed_geometry &&
+                   type != ParamType::Sh0 && type != ParamType::ShN && type != ParamType::SbParams;
         }
         static void note_slow_path_grow(const char* site, const std::string& name);
         std::atomic<size_t> vram_growth_reserve_{0};

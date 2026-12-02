@@ -103,6 +103,9 @@ namespace lfs::training::kernels {
     void capture_gut_mip_compensation(
         const int32_t* radii, const float* compensation, float* view_compensation,
         const size_t n, cudaStream_t stream) {
+        stream = resolve_stream(stream);
+        if (n == 0 || !radii || !compensation || !view_compensation)
+            return;
         constexpr int kBlock = 256;
         capture_gut_mip_compensation_kernel<<<(n + kBlock - 1) / kBlock, kBlock, 0, stream>>>(
             radii, compensation, view_compensation, n);
@@ -113,6 +116,10 @@ namespace lfs::training::kernels {
         const float* opacity_raw, const float* coverage, const float* mip_compensation,
         float* opacity_grad, const size_t n, const float weight, const float inverse_image_area,
         cudaStream_t stream) {
+        stream = resolve_stream(stream);
+        if (n == 0 || weight <= 0.0f || inverse_image_area <= 0.0f ||
+            !opacity_raw || !coverage || !opacity_grad)
+            return;
         constexpr int kBlock = 256;
         gut_visible_opacity_regularization_kernel<<<(n + kBlock - 1) / kBlock, kBlock, 0, stream>>>(
             opacity_raw, coverage, mip_compensation, opacity_grad, n, weight, inverse_image_area);

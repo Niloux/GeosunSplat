@@ -100,6 +100,38 @@ TEST_F(GutRegularizationTest, VisibleOpacityUsesCombinedViewCoverageAndEachProje
     EXPECT_NEAR(actual[3], expected(1.0f), 1e-6f);
 }
 
+TEST_F(GutRegularizationTest, VisibleOpacityHandlesEmptyNullAndZeroAreaGuards) {
+    constexpr size_t count = 4;
+    auto logits = Tensor::zeros({count}, Device::CUDA);
+    auto coverage = Tensor::ones({count}, Device::CUDA);
+    auto gradient = Tensor::ones({count}, Device::CUDA);
+    auto view_compensation = Tensor::zeros({count}, Device::CUDA);
+    auto radii = Tensor::from_vector(std::vector<int32_t>{2, 2, 2, 2, 2, 2, 2, 2}, {count, 2}, Device::CUDA);
+    auto tile_comp = Tensor::full({count}, 0.5f, Device::CUDA);
+
+    // Null stream, zero count, and invalid pointers must return cleanly without CUDA errors.
+    kernels::capture_gut_mip_compensation(nullptr, tile_comp.ptr<float>(), view_compensation.ptr<float>(), count, nullptr);
+    kernels::capture_gut_mip_compensation(radii.ptr<int32_t>(), tile_comp.ptr<float>(), view_compensation.ptr<float>(), 0, nullptr);
+    kernels::capture_gut_mip_compensation(radii.ptr<int32_t>(), tile_comp.ptr<float>(), view_compensation.ptr<float>(), count, nullptr);
+    EXPECT_EQ(view_compensation.cpu().to_vector(), (std::vector<float>{0.5f, 0.5f, 0.5f, 0.5f}));
+
+    // Zero weight, zero inverse_image_area, zero count, and null pointers leave gradient untouched.
+    kernels::launch_gut_visible_opacity_regularization(
+        logits.ptr<float>(), coverage.ptr<float>(), view_compensation.ptr<float>(),
+        gradient.ptr<float>(), 0, 0.9f, 1.0f / 1024.0f, nullptr);
+    kernels::launch_gut_visible_opacity_regularization(
+        logits.ptr<float>(), coverage.ptr<float>(), view_compensation.ptr<float>(),
+        gradient.ptr<float>(), count, 0.0f, 1.0f / 1024.0f, nullptr);
+    kernels::launch_gut_visible_opacity_regularization(
+        logits.ptr<float>(), coverage.ptr<float>(), view_compensation.ptr<float>(),
+        gradient.ptr<float>(), count, 0.9f, 0.0f, nullptr);
+    kernels::launch_gut_visible_opacity_regularization(
+        logits.ptr<float>(), nullptr, view_compensation.ptr<float>(),
+        gradient.ptr<float>(), count, 0.9f, 1.0f / 1024.0f, nullptr);
+    EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    EXPECT_EQ(gradient.cpu().to_vector(), (std::vector<float>{1.0f, 1.0f, 1.0f, 1.0f}));
+}
+
 TEST_F(GutRegularizationTest, EffectiveRankGradientIsTheReportedLossDerivative) {
     Params p;
     constexpr float weight = 0.3f;

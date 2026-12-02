@@ -530,3 +530,51 @@ TEST(SphericalBetaSplatTest, SerializeUnderSinkKeepsStableDevicePointers) {
     EXPECT_EQ(pass1.back().ptr, model.sb_params_raw().data_ptr());
     EXPECT_EQ(pass1.back().shape, TensorShape({16, 12}));
 }
+
+TEST(SphericalBetaSplatTest, FixedGeometryTrainsSbParamsAndResetsSbStartIter) {
+    if (!has_cuda_device()) {
+        GTEST_SKIP() << "No CUDA device available";
+    }
+
+    auto opt_params = lfs::core::param::OptimizationParameters::mrnf_defaults();
+    EXPECT_GT(opt_params.sb_start_iter, 0);
+    opt_params.freeze_all_but_colors();
+    EXPECT_EQ(opt_params.sb_start_iter, 0);
+
+    auto model = make_test_splat(8, 2, 0.25f);
+    const auto means_before = model.means().cpu().to_vector();
+    const auto opacity_before = model.opacity_raw().cpu().to_vector();
+    const auto sb_before = model.sb_params_raw().cpu().to_vector();
+
+    AdamConfig cfg;
+    cfg.fixed_geometry = true;
+    cfg.lr = 1e-2f;
+    cfg.param_lrs["means"] = 1e-2;
+    cfg.param_lrs["opacity"] = 1e-2;
+    cfg.param_lrs["sh0"] = 1e-2;
+    cfg.param_lrs["sb_params"] = 1e-2;
+
+    AdamOptimizer optimizer(model, cfg);
+    optimizer.set_sb_constraints(0, 0.25f, 0.0f);
+    optimizer.allocate_gradients(8);
+
+    // Fixed geometry keeps geometry states unallocated while SbParams allocates Adam moments.
+    EXPECT_EQ(optimizer.get_state(ParamType::Means), nullptr);
+    EXPECT_EQ(optimizer.get_state(ParamType::Opacity), nullptr);
+    ASSERT_NE(optimizer.get_state(ParamType::SbParams), nullptr);
+
+    optimizer.get_grad(ParamType::Means).fill_(1.0f);
+    optimizer.get_grad(ParamType::Opacity).fill_(1.0f);
+    optimizer.get_grad(ParamType::Sh0).fill_(0.0f);
+    optimizer.get_grad(ParamType::SbParams).fill_(0.5f);
+
+    optimizer.step(1, false);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+    EXPECT_EQ(optimizer.get_step_count(ParamType::Means), 0);
+    EXPECT_EQ(optimizer.get_step_count(ParamType::Opacity), 0);
+    EXPECT_EQ(optimizer.get_step_count(ParamType::SbParams), 1);
+    EXPECT_EQ(model.means().cpu().to_vector(), means_before);
+    EXPECT_EQ(model.opacity_raw().cpu().to_vector(), opacity_before);
+    EXPECT_NE(model.sb_params_raw().cpu().to_vector(), sb_before);
+}

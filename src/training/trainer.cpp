@@ -1275,6 +1275,7 @@ namespace lfs::training {
         roi_weight_map_ = {};
         densification_ssim_workspace_ = {};
         densification_error_map_ = {};
+        gut_view_compensation_ = {};
         clearEdgeWeightCache();
         clear_thin_structure_cache();
         gradient_residual_workspace_ = {};
@@ -4062,6 +4063,13 @@ namespace lfs::training {
         if (auto sb_check = require_gsplat_for_spherical_beta(params.optimization); !sb_check) {
             return std::unexpected(sb_check.error());
         }
+        if (params.optimization.gut_vis_opacity_entropy_reg > 0.0f &&
+            (!params.optimization.gut ||
+             !core::param::is_mrnf_strategy(params.optimization.strategy) ||
+             !params.optimization.use_error_map)) {
+            LOG_WARN("gut_vis_opacity_entropy_reg ({}) is inactive: requires GUT, MRNF strategy, and use_error_map=true",
+                     params.optimization.gut_vis_opacity_entropy_reg);
+        }
         if (params.optimization.bg_mode == lfs::core::param::BackgroundMode::Image) {
             if (params.optimization.bg_image_path.empty()) {
                 return std::unexpected(
@@ -5019,6 +5027,7 @@ namespace lfs::training {
         normal_prior_depth_scalar_ = {};
         densification_ssim_workspace_ = {};
         densification_error_map_ = {};
+        gut_view_compensation_ = {};
         clearEdgeWeightCache();
         clear_thin_structure_cache();
         gradient_residual_workspace_ = {};
@@ -8364,8 +8373,15 @@ namespace lfs::training {
                         : 0.0f;
                 lfs::core::Tensor gut_view_compensation;
                 if (gut_visible_opacity_weight > 0.0f && step_params.mip_filter) {
-                    gut_view_compensation = lfs::core::Tensor::zeros(
-                        {static_cast<size_t>(strategy_->get_model().size())}, lfs::core::Device::CUDA);
+                    const size_t n_splats = static_cast<size_t>(strategy_->get_model().size());
+                    if (n_splats > 0) {
+                        if (!gut_view_compensation_.is_valid() || gut_view_compensation_.numel() != n_splats ||
+                            gut_view_compensation_.dtype() != lfs::core::DataType::Float32) {
+                            gut_view_compensation_ = lfs::core::Tensor::empty({n_splats}, lfs::core::Device::CUDA);
+                        }
+                        gut_view_compensation_.zero_();
+                        gut_view_compensation = gut_view_compensation_;
+                    }
                 }
                 if ((run_fastgs_gaussian_backward || run_gut_gaussian_backward) &&
                     step_params.color_variance_weight_at(iter) > 0.0f) {
@@ -9959,6 +9975,20 @@ namespace lfs::training {
                             const int dist_w = static_cast<int>(rendered_depth.shape()[1]);
                             const int dist_h = static_cast<int>(rendered_depth.shape()[0]);
 
+                            lfs::core::Tensor median_depth_tensor;
+                            const float* median_depth_ptr = nullptr;
+                            if (output.median_depth.is_valid() && output.median_depth.numel() > 0) {
+                                median_depth_tensor = output.median_depth;
+                                if (median_depth_tensor.ndim() == 3 && median_depth_tensor.shape()[0] == 1) {
+                                    median_depth_tensor = median_depth_tensor.squeeze(0);
+                                }
+                                if (!median_depth_tensor.is_contiguous()) {
+                                    median_depth_tensor = median_depth_tensor.contiguous();
+                                }
+                                median_depth_tensor.sync_to_stream(distortion_stream);
+                                median_depth_ptr = median_depth_tensor.ptr<float>();
+                            }
+
                             if (ramp_dist > 0.0f) {
                                 ensure_depth_grad_buffers(rendered_depth, distortion_stream, !depth_grad_buffers_active);
                                 if (!depth_distortion_grad_.is_valid() ||
@@ -9967,18 +9997,8 @@ namespace lfs::training {
                                 }
                                 depth_distortion_grad_.set_stream(distortion_stream);
 
-                                lfs::core::Tensor median_depth_tensor;
-                                float* median_depth_ptr = nullptr;
                                 float* median_grad_ptr = nullptr;
-                                if (output.median_depth.is_valid() && output.median_depth.numel() > 0) {
-                                    median_depth_tensor = output.median_depth;
-                                    if (median_depth_tensor.ndim() == 3 && median_depth_tensor.shape()[0] == 1) {
-                                        median_depth_tensor = median_depth_tensor.squeeze(0);
-                                    }
-                                    if (!median_depth_tensor.is_contiguous()) {
-                                        median_depth_tensor = median_depth_tensor.contiguous();
-                                    }
-                                    median_depth_tensor.sync_to_stream(distortion_stream);
+                                if (median_depth_tensor.is_valid()) {
                                     if (!median_depth_grad_.is_valid() ||
                                         median_depth_grad_.shape() != rendered_depth.shape()) {
                                         median_depth_grad_ = lfs::core::Tensor::empty(
@@ -9993,7 +10013,6 @@ namespace lfs::training {
                                         median_depth_grad_.sync_to_stream(distortion_stream);
                                     }
                                     lfs::core::pin_operands({&median_depth_tensor, &median_depth_grad_});
-                                    median_depth_ptr = median_depth_tensor.ptr<float>();
                                     median_grad_ptr = median_depth_grad_.ptr<float>();
                                 }
 
@@ -10053,6 +10072,9 @@ namespace lfs::training {
                                     }
                                     free_space_weight_.set_stream(distortion_stream);
                                     lfs::core::pin_operands({&adapted_target_depth, &free_space_limit_, &free_space_weight_});
+                                    if (median_depth_tensor.is_valid()) {
+                                        lfs::core::pin_operands({&median_depth_tensor});
+                                    }
                                     lfs::training::kernels::launch_build_free_space_map(
                                         adapted_target_depth.ptr<float>(),
                                         dist_w,
@@ -10064,7 +10086,8 @@ namespace lfs::training {
                                         free_space_weight_.ptr<float>(),
                                         distortion_stream,
                                         dist_pixel_weight,
-                                        active_depth_ray_grid ? &*active_depth_ray_grid : nullptr);
+                                        active_depth_ray_grid ? &*active_depth_ray_grid : nullptr,
+                                        median_depth_ptr);
                                     tile_free_space_limit = free_space_limit_;
                                     tile_free_space_weight = free_space_weight_;
                                 }
@@ -10592,12 +10615,17 @@ namespace lfs::training {
                         if (gut_visible_opacity_weight > 0.0f && n > 0) {
                             // Read the combined view coverage before MRNF folds and clears it.
                             const auto* coverage = model.densification_rows(n).weight;
-                            if (coverage) {
+                            const float img_w = static_cast<float>(cam->image_width());
+                            const float img_h = static_cast<float>(cam->image_height());
+                            const float inv_image_area =
+                                (img_w > 0.0f && img_h > 0.0f) ? (1.0f / (img_w * img_h)) : 0.0f;
+                            if (coverage && inv_image_area > 0.0f) {
                                 if (iter == kVisRegStartIter + 1)
                                     LOG_INFO("GUT visible opacity regularization active (target weight {:.3g})",
                                              step_params.gut_vis_opacity_entropy_reg);
                                 const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
                                 auto& opacity_grad = gaussian_optimizer.get_grad(ParamType::Opacity);
+                                model.opacity_raw().sync_to_stream(stream);
                                 model._densification_info.sync_to_stream(stream);
                                 if (gut_view_compensation.is_valid())
                                     gut_view_compensation.sync_to_stream(stream);
@@ -10606,7 +10634,7 @@ namespace lfs::training {
                                     model.opacity_raw().ptr<float>(), coverage,
                                     gut_view_compensation.is_valid() ? gut_view_compensation.ptr<float>() : nullptr,
                                     opacity_grad.ptr<float>(), n, gut_visible_opacity_weight,
-                                    1.0f / (static_cast<float>(cam->image_width()) * cam->image_height()), stream);
+                                    inv_image_area, stream);
                                 opacity_grad.set_stream(stream);
                             }
                         }

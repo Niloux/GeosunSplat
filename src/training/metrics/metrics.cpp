@@ -1706,8 +1706,6 @@ namespace lfs::training {
         auto metrics = evaluate_views(iteration, val_dataset, source, background, image_loader, surface_view_boundary);
         if (!metrics.cancelled && _params.optimization.gut && splatData.has_spherical_beta() &&
             _params.optimization.sb_strip_on_export) {
-            if (_params.optimization.session_colors)
-                metrics.diffuse_export_views.emplace();
             try {
                 enable_sb = false;
                 auto diffuse_source = source;
@@ -1721,7 +1719,7 @@ namespace lfs::training {
                     LOG_INFO("[Eval Diffuse] Step {}: PSNR={:.4f}, SSIM={:.4f}{}",
                              iteration, diffuse.psnr, diffuse.ssim,
                              diffuse.lpips ? std::format(", LPIPS={:.4f}", *diffuse.lpips) : "");
-                    if (metrics.diffuse_export_views)
+                    if (_params.optimization.session_colors)
                         metrics.diffuse_export_views = std::move(diffuse.views);
                 }
             } catch (const std::exception& e) {

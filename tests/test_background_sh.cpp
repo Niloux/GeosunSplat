@@ -369,3 +369,38 @@ TEST(BackgroundShTest, ParallaxPriorDiskLoaderMatchesInMemoryFit) {
     for (size_t i = 0; i < c_disk.size(); ++i)
         EXPECT_NEAR(c_disk[i], c_mem[i], 2e-2f) << "coeff=" << i;
 }
+
+TEST(BackgroundShTest, UndistortedFisheyeRenderUsesPinholeProjection) {
+    const auto rot = test_rot();
+    const auto r_tensor = Tensor::from_vector(std::vector<float>(rot.begin(), rot.end()), {3, 3}, Device::CPU);
+    const auto t_tensor = Tensor::from_vector(std::vector<float>{0.3f, -0.2f, 1.1f}, {3}, Device::CPU);
+    const auto radial = Tensor::from_vector(std::vector<float>{-0.1f, 0.02f, 0.0f, 0.0f}, {4}, Device::CPU);
+
+    Camera prepared(r_tensor, t_tensor, 24.0f, 22.0f, kW * 0.5f, kH * 0.5f, radial, Tensor{},
+                    CameraModelType::FISHEYE, "fisheye_undist", std::filesystem::path{}, std::filesystem::path{},
+                    kW, kH, 0);
+    prepared.prepare_undistortion();
+    ASSERT_TRUE(prepared.is_undistort_prepared());
+
+    const auto [fx, fy, cx, cy] = prepared.get_intrinsics();
+    Camera pinhole(r_tensor, t_tensor, fx, fy, cx, cy, Tensor{}, Tensor{},
+                   CameraModelType::PINHOLE, "pinhole_ref", std::filesystem::path{}, std::filesystem::path{},
+                   prepared.image_width(), prepared.image_height(), 1);
+
+    BackgroundSH sky_bg(3);
+    std::vector<float> coeffs(48, 0.0f);
+    for (size_t i = 0; i < coeffs.size(); ++i)
+        coeffs[i] = 0.08f * static_cast<float>(static_cast<int>(i % 5) - 2);
+    sky_bg.set_coefficient_values(coeffs);
+
+    Tensor out_prepared, out_pinhole;
+    sky_bg.render(prepared, out_prepared);
+    sky_bg.render(pinhole, out_pinhole);
+    ASSERT_EQ(out_prepared.shape(), out_pinhole.shape());
+
+    const auto a = out_prepared.cpu().to_vector();
+    const auto b = out_pinhole.cpu().to_vector();
+    ASSERT_EQ(a.size(), b.size());
+    for (size_t i = 0; i < a.size(); ++i)
+        EXPECT_NEAR(a[i], b[i], 1e-6f) << "idx=" << i;
+}

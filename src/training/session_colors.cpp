@@ -107,7 +107,7 @@ namespace lfs::training {
             uint64_t bytes = 0;
             for (const auto* tensor : {&model.means(), &model.sh0(), &model.shN(), &model.shN_value_bounds(),
                                        &model.scaling_raw(), &model.rotation_raw(), &model.opacity_raw(),
-                                       &model.deleted()})
+                                       &model.sb_params(), &model.deleted()})
                 if (tensor->is_valid())
                     bytes += tensor->bytes();
             return bytes;
@@ -275,6 +275,14 @@ namespace lfs::training {
                      "own poses");
             return std::optional<SessionColors>{};
         }
+        const bool needs_diffuse_eval =
+            params.optimization.gut &&
+            params.optimization.sb_strip_on_export &&
+            trainer.get_strategy().get_model().has_spherical_beta();
+        if (needs_diffuse_eval && (!evaluation->diffuse_export_views || evaluation->diffuse_export_views->empty())) {
+            LOG_WARN("Session colors skipped: the diffuse export evaluation pass did not complete");
+            return std::optional<SessionColors>{};
+        }
         LOG_INFO("Main run: training peaked at {:.0f} MiB of tensor memory; with its trainer the device has {:.0f} MiB in use by all processes",
                  static_cast<double>(tensor_pool_used_high_bytes()) / kMiB,
                  static_cast<double>(device_bytes_in_use()) / kMiB);
@@ -328,6 +336,8 @@ namespace lfs::training {
         opt.session_colors = false;
         if (opt.sb_strip_on_export)
             opt.sb_lobes = 0;
+        else
+            opt.sb_start_iter = 0;
         opt.shs_lr = kSessionRefitShRate;
         opt.late_lr_anneal = kSessionRefitLateAnneal;
         opt.pose_opt = false;

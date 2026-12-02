@@ -683,7 +683,7 @@ namespace lfs::training {
                 fast_lfs::optimizer::ray_depth_commit(ray_depth, batch_stream);
         }
         step_param(ParamType::ShN, iteration, apply_sh_warmup);
-        if (splat_data_.has_spherical_beta() && iteration >= sb_start_iter_) {
+        if (splat_data_.has_spherical_beta() && !is_fixed(ParamType::SbParams) && iteration >= sb_start_iter_) {
             step_param(ParamType::SbParams, iteration, false);
             auto& sb = splat_data_.sb_params();
             if (sb.is_valid() && sb.numel() > 0) {

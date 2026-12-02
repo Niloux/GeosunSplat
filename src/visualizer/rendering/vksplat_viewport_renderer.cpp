@@ -9832,12 +9832,12 @@ namespace lfs::vis {
                     // A live preview holds the training scratch while recording.
                     // Use the current count to avoid recording empty depth waves.
                     if (synchronize_input_upload && !reuse_stochastic_projection &&
-                        id_count <= HIGS_DEPTH_WAVE_INSTANCES / 2u) {
+                        id_count <= wave_capacity / 2u) {
                         const auto gate = renderer_.synchronizeTileInstanceGate(buffers_);
                         if (!gate.count_overflow) {
                             armed_depth_waves = std::min(
                                 max_preview_waves,
-                                indirect::depthWaveRecordUpperBound(gate.raw_count, id_count));
+                                indirect::depthWaveRecordUpperBound(gate.raw_count, id_count, wave_capacity));
                         }
                     }
                 }

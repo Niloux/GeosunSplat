@@ -1335,9 +1335,11 @@ namespace lfs::training {
             gsplat_lfs::flatten_scale_grad(ctx.scales.ptr<float>(), v_scales_ptr, N, flatten_weight, stream);
             optimizer.set_ray_depth_view(ctx.cam_position_ptr, ctx.far_plane);
 
+            if (densification_rows.weight != nullptr && (pixel_error_map_ptr != nullptr || stage_means)) {
+                gaussian_model._densification_info.set_stream(stream);
+            }
             if (stage_means) {
                 kernels::launch_grad_accumulate(means_grad.ptr<float>(), v_means_ptr, N * 3, stream);
-                gaussian_model._densification_info.set_stream(stream);
                 kernels::launch_grad_norm_accumulate(
                     densification_rows.weight,
                     v_means_ptr,

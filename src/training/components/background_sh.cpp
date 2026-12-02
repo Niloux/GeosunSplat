@@ -544,6 +544,9 @@ namespace lfs::training {
 
         [[nodiscard]] kernels::BackgroundShCamera sky_camera(const lfs::core::Camera& camera) {
             const auto [fx, fy, cx, cy] = camera.get_intrinsics();
+            const auto effective_model = camera.is_undistort_prepared()
+                                             ? lfs::core::CameraModelType::PINHOLE
+                                             : camera.camera_model_type();
             return {.world_to_camera = camera.world_view_transform_ptr(),
                     .fx = fx,
                     .fy = fy,
@@ -551,7 +554,7 @@ namespace lfs::training {
                     .cy = cy,
                     .width = camera.image_width(),
                     .height = camera.image_height(),
-                    .model = static_cast<int>(camera.camera_model_type())};
+                    .model = static_cast<int>(effective_model)};
         }
 
         [[nodiscard]] kernels::BackgroundShMask sky_mask(const BackgroundSHMask* mask, const size_t height,
