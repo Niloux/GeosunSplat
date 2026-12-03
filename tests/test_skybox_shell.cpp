@@ -2,12 +2,16 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "core/scene.hpp"
+#include "core/sh_value_quant.hpp"
 #include "core/skybox_shell.hpp"
 
 #include <cmath>
 #include <glm/gtc/matrix_transform.hpp>
 #include <glm/gtc/quaternion.hpp>
 #include <gtest/gtest.h>
+#include <mutex>
+#include <set>
+#include <string>
 
 namespace {
 
@@ -127,6 +131,59 @@ namespace {
             }
         }
         EXPECT_EQ(bg_count, 1);
+    }
+
+    TEST(SkyboxShellTest, CombinedModelWithBackgroundUsesConfiguredAllocator) {
+        const auto sky = make_skybox(false);
+        auto ref = make_ref_model();
+        const size_t model_size = static_cast<size_t>(ref->size());
+        if (lfs::core::sh_value_quant::enabled()) {
+            ASSERT_TRUE(ref->apply_shN_value_quant());
+            ASSERT_TRUE(ref->shN_value_quantized());
+        }
+
+        lfs::core::Scene scene;
+        const auto model_id = scene.addSplat("Model", std::move(ref));
+        ASSERT_NE(model_id, lfs::core::NULL_NODE);
+        scene.setTrainingModelNode(model_id);
+
+        std::mutex alloc_mutex;
+        std::set<std::string> allocated_names;
+        scene.setCombinedModelAllocator(
+            [&alloc_mutex, &allocated_names](lfs::core::TensorShape shape,
+                                             const size_t capacity,
+                                             const lfs::core::DataType dtype,
+                                             const std::string_view name) {
+                {
+                    std::lock_guard lock(alloc_mutex);
+                    allocated_names.emplace(name);
+                }
+                const size_t alloc_cap =
+                    shape.rank() > 0 ? std::max(capacity, shape[0]) : capacity;
+                return lfs::core::Tensor::zeros_direct(
+                    std::move(shape), alloc_cap, lfs::core::Device::CUDA, dtype);
+            });
+
+        const auto bg_id = lfs::core::upsert_skybox_background_node(scene, sky, {.subdivisions = 3});
+        ASSERT_NE(bg_id, lfs::core::NULL_NODE);
+        const auto* bg_node = scene.getNodeById(bg_id);
+        ASSERT_NE(bg_node, nullptr);
+        ASSERT_NE(bg_node->model, nullptr);
+        const size_t bg_size = static_cast<size_t>(bg_node->model->size());
+
+        const auto* combined = scene.getCombinedModel();
+        ASSERT_NE(combined, nullptr);
+        EXPECT_EQ(static_cast<size_t>(combined->size()), model_size + bg_size);
+
+        EXPECT_TRUE(allocated_names.contains("SplatData.means"));
+        EXPECT_TRUE(allocated_names.contains("SplatData.sh0"));
+        EXPECT_TRUE(allocated_names.contains("SplatData.scaling"));
+        EXPECT_TRUE(allocated_names.contains("SplatData.rotation"));
+        EXPECT_TRUE(allocated_names.contains("SplatData.opacity"));
+        EXPECT_TRUE(allocated_names.contains("SplatData.shN"));
+        if (combined->shN_value_quantized()) {
+            EXPECT_TRUE(allocated_names.contains("SplatData.shN_value_bounds"));
+        }
     }
 
 } // namespace

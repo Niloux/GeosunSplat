@@ -464,7 +464,9 @@ TEST(BackgroundShTest, SegmentAndIgnoreBackwardLearnsSkyAndIgnoresZeroBand) {
     const Tensor gt_t = Tensor::from_vector(
         std::vector<float>(gt.begin(), gt.end()), {3, static_cast<size_t>(kH), static_cast<size_t>(kW)}, Device::CUDA);
     const Tensor mask_t = Tensor::from_vector(
-        mask_u8, {static_cast<size_t>(kH), static_cast<size_t>(kW)}, Device::CUDA);
+        std::vector<int>(mask_u8.begin(), mask_u8.end()),
+        {static_cast<size_t>(kH), static_cast<size_t>(kW)}, Device::CUDA)
+                              .to(DataType::UInt8);
 
     sky_bg.zero_grad();
     sky_bg.backward_segment_and_ignore(*cam, grad_t, alpha_t, gt_t, mask_t, static_cast<float>(kSkyPhotoWeight));
