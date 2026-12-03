@@ -22,6 +22,7 @@
 #include "core/checkpoint_format.hpp"
 #include "core/cuda/lanczos_resize/lanczos_resize.hpp"
 #include "core/cuda/memory_arena.hpp"
+#include "core/cuda/vmm_device_buffer.hpp"
 #include "core/cuda_error.hpp"
 #include "core/cuda_error_typed.hpp"
 #include "core/environment.hpp"
@@ -945,8 +946,29 @@ namespace lfs::training {
                 record_vram_current(scope, "arena.frame_buffers", frame_bytes);
             }
             record_rasterizer_arena_disclosure(scope);
-            record_vram_current(scope, "forward.isect_ids", static_cast<std::size_t>(ctx.n_isects) * sizeof(std::int64_t));
+            if (ctx.isect_keys32_ptr != nullptr) {
+                record_vram_current(scope, "forward.isect_keys32",
+                                    static_cast<std::size_t>(ctx.n_isects) * sizeof(std::uint32_t));
+                record_vram_current(scope, "forward.isect_ids", 0);
+            } else {
+                record_vram_current(scope, "forward.isect_keys32", 0);
+                record_vram_current(scope, "forward.isect_ids",
+                                    static_cast<std::size_t>(ctx.n_isects) * sizeof(std::int64_t));
+            }
             record_vram_current(scope, "forward.flatten_ids", static_cast<std::size_t>(ctx.n_isects) * sizeof(std::int32_t));
+            const auto vmm_stats = gsplat_lfs::intersect_thread_local_cache_stats();
+            record_vram_current(scope, "vmm.committed_bytes", vmm_stats.total_committed_bytes,
+                                false, lfs::diagnostics::VramAllocationMethod::Direct);
+            auto& profiler = lfs::diagnostics::VramProfiler::instance();
+            profiler.setGauge("vram.audit.cuda.standalone_vmm_bytes",
+                              static_cast<double>(lfs::core::VmmDeviceBuffer::standalone_committed_bytes()));
+            const auto proc_snap = profiler.snapshot().process;
+            const std::size_t pool_slack =
+                (proc_snap.cuda_pool_valid && proc_snap.cuda_pool_reserved > proc_snap.cuda_pool_used)
+                    ? (proc_snap.cuda_pool_reserved - proc_snap.cuda_pool_used)
+                    : 0;
+            profiler.setGauge("vram.audit.cuda_pool.reserved_minus_used_bytes",
+                              static_cast<double>(pool_slack));
             record_vram_tensor(scope, "output.image", output.image);
             record_vram_tensor(scope, "output.alpha", output.alpha);
             record_vram_tensor(scope, "camera.K_tensor", ctx.K_tensor);
@@ -7474,103 +7496,8 @@ namespace lfs::training {
         bg_image_cache_clock_ = 0;
     }
 
-    size_t Trainer::map_cache_budget_bytes() const {
-        size_t free_bytes = 0;
-        size_t total_bytes = 0;
-        if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess) {
-            return EDGE_WEIGHT_CACHE_BUDGET_BYTES;
-        }
-        const size_t cached_bytes = edge_weight_cache_bytes_ + thin_structure_cache_bytes_;
-        const size_t usable = free_bytes + cached_bytes;
-        if (usable <= MAP_CACHE_MIN_FREE_VRAM_BYTES) {
-            return 0;
-        }
-        return std::min(MAP_CACHE_MAX_BUDGET_BYTES, (usable - MAP_CACHE_MIN_FREE_VRAM_BYTES) / 2);
-    }
-
-    void Trainer::evict_map_caches_for_entry(const bool for_edge_cache, const size_t map_bytes,
-                                             const size_t budget_bytes, const size_t height, const size_t width,
-                                             core::Tensor& recycled) {
-        const auto evict_thin = [&](const bool try_recycle) {
-            const auto lru = std::min_element(
-                thin_structure_cache_.begin(), thin_structure_cache_.end(),
-                [](const auto& left, const auto& right) {
-                    return left.second.last_used < right.second.last_used;
-                });
-            if (try_recycle && !recycled.is_valid() && lru->second.key.height == height &&
-                lru->second.key.width == width &&
-                lru->second.tensor.dtype() == core::DataType::UInt8) {
-                recycled = std::move(lru->second.tensor);
-            }
-            thin_structure_cache_bytes_ -= std::min(thin_structure_cache_bytes_, lru->second.allocation_bytes);
-            thin_structure_cache_.erase(lru);
-        };
-        const auto evict_edge = [&](const bool try_recycle) {
-            const auto lru = std::min_element(
-                edge_weight_cache_.begin(), edge_weight_cache_.end(),
-                [](const auto& left, const auto& right) {
-                    return left.second.last_used < right.second.last_used;
-                });
-            if (try_recycle && !recycled.is_valid() && lru->second.height == height &&
-                lru->second.width == width &&
-                lru->second.tensor.dtype() == lfs::core::DataType::Float16) {
-                recycled = std::move(lru->second.tensor);
-            }
-            edge_weight_cache_bytes_ -= std::min(edge_weight_cache_bytes_, lru->second.allocation_bytes);
-            edge_weight_cache_.erase(lru);
-        };
-
-        if (map_bytes > budget_bytes) {
-            if (for_edge_cache) {
-                while (!edge_weight_cache_.empty())
-                    evict_edge(false);
-                while (!thin_structure_cache_.empty() && thin_structure_cache_bytes_ > budget_bytes)
-                    evict_thin(false);
-            } else {
-                while (!thin_structure_cache_.empty())
-                    evict_thin(false);
-                while (!edge_weight_cache_.empty() && edge_weight_cache_bytes_ > budget_bytes)
-                    evict_edge(false);
-            }
-            return;
-        }
-
-        if (for_edge_cache) {
-            while (edge_weight_cache_.size() >= EDGE_WEIGHT_CACHE_MAX_ENTRIES)
-                evict_edge(true);
-        } else {
-            while (thin_structure_cache_.size() >= EDGE_WEIGHT_CACHE_MAX_ENTRIES)
-                evict_thin(true);
-        }
-
-        // Combined cap with 1:2 (thin:edge) fair share matching UInt8 vs Float16 per-pixel footprint.
-        const size_t thin_fair = budget_bytes / 3;
-        const size_t own_fair = for_edge_cache ? (budget_bytes - thin_fair) : thin_fair;
-        auto own_bytes = [&]() { return for_edge_cache ? edge_weight_cache_bytes_ : thin_structure_cache_bytes_; };
-        auto other_empty = [&]() { return for_edge_cache ? thin_structure_cache_.empty() : edge_weight_cache_.empty(); };
-        auto own_empty = [&]() { return for_edge_cache ? edge_weight_cache_.empty() : thin_structure_cache_.empty(); };
-
-        while (edge_weight_cache_bytes_ + thin_structure_cache_bytes_ > budget_bytes - map_bytes) {
-            if (!other_empty() && (own_empty() || own_bytes() + map_bytes <= own_fair)) {
-                if (for_edge_cache)
-                    evict_thin(false);
-                else
-                    evict_edge(false);
-            } else if (!own_empty()) {
-                if (for_edge_cache)
-                    evict_edge(true);
-                else
-                    evict_thin(true);
-            } else {
-                break;
-            }
-        }
-    }
-
     void Trainer::clear_thin_structure_cache() {
-        thin_structure_cache_.clear();
-        thin_structure_cache_bytes_ = 0;
-        thin_structure_cache_clock_ = 0;
+        thin_structure_last_key_ = {};
         thin_structure_workspace_ = {};
         thin_structure_map_buffer_ = {};
         thin_structure_weight_buffer_ = {};
@@ -7595,60 +7522,34 @@ namespace lfs::training {
                                       composite_target_alpha_,
                                       mask_mode,
                                       masked ? params_.optimization.mask_threshold : 0.0f,
-                                      masked && params_.optimization.invert_masks};
-        if (auto it = thin_structure_cache_.find(camera_uid);
-            it != thin_structure_cache_.end() && it->second.key == key &&
-            it->second.tensor.dtype() == DataType::UInt8) {
-            it->second.last_used = ++thin_structure_cache_clock_;
-            it->second.tensor.sync_to_stream(image.stream());
-            return it->second.tensor;
-        }
-        if (auto it = thin_structure_cache_.find(camera_uid); it != thin_structure_cache_.end()) {
-            thin_structure_cache_bytes_ -= std::min(thin_structure_cache_bytes_, it->second.allocation_bytes);
-            thin_structure_cache_.erase(it);
+                                      masked && params_.optimization.invert_masks,
+                                      image.data_ptr(),
+                                      masked ? photometric_mask.data_ptr() : nullptr};
+        if (thin_structure_last_key_ == key && thin_structure_map_buffer_.is_valid() &&
+            thin_structure_map_buffer_.dtype() == DataType::UInt8 &&
+            thin_structure_map_buffer_.shape() == TensorShape{height, width}) {
+            thin_structure_map_buffer_.sync_to_stream(image.stream());
+            return thin_structure_map_buffer_;
         }
 
-        const size_t map_bytes = height * width * sizeof(uint8_t);
-        const size_t budget_bytes = map_cache_budget_bytes();
-        const bool cacheable = map_bytes <= budget_bytes;
-        Tensor map;
-        evict_map_caches_for_entry(/*for_edge_cache=*/false, map_bytes, budget_bytes, height, width, map);
-
-        Tensor target;
-        if (cacheable) {
-            if (!map.is_valid()) {
-                map = Tensor::empty({height, width}, Device::CUDA, DataType::UInt8);
-            }
-            map.set_stream(image.stream());
-            target = map;
-        } else {
-            if (!thin_structure_map_buffer_.is_valid() ||
-                thin_structure_map_buffer_.shape() != TensorShape{height, width} ||
-                thin_structure_map_buffer_.dtype() != DataType::UInt8) {
-                thin_structure_map_buffer_ = Tensor::empty({height, width}, Device::CUDA, DataType::UInt8);
-            }
-            thin_structure_map_buffer_.set_stream(image.stream());
-            target = thin_structure_map_buffer_;
+        if (!thin_structure_map_buffer_.is_valid() ||
+            thin_structure_map_buffer_.shape() != TensorShape{height, width} ||
+            thin_structure_map_buffer_.dtype() != DataType::UInt8) {
+            thin_structure_map_buffer_ = Tensor::empty_exact({height, width}, DataType::UInt8);
         }
+        thin_structure_map_buffer_.set_stream(image.stream());
 
         if (masked)
-            kernels::ridge_structure_map(image, target, thin_structure_workspace_, photometric_mask, mask_mode);
+            kernels::ridge_structure_map(image, thin_structure_map_buffer_, thin_structure_workspace_, photometric_mask, mask_mode);
         else
-            kernels::ridge_structure_map(image, target, thin_structure_workspace_);
+            kernels::ridge_structure_map(image, thin_structure_map_buffer_, thin_structure_workspace_);
 
-        if (cacheable) {
-            thin_structure_cache_.insert_or_assign(
-                camera_uid,
-                ThinStructureCacheEntry{target, key, map_bytes, ++thin_structure_cache_clock_});
-            thin_structure_cache_bytes_ += map_bytes;
-        }
-        return target;
+        thin_structure_last_key_ = key;
+        return thin_structure_map_buffer_;
     }
 
     void Trainer::clearEdgeWeightCache() {
-        edge_weight_cache_.clear();
-        edge_weight_cache_bytes_ = 0;
-        edge_weight_cache_clock_ = 0;
+        edge_weight_last_key_ = {};
         ++edge_weight_preprocessing_generation_;
         edge_weight_scoring_active_ = false;
         edge_map_buffer_ = {};
@@ -7667,69 +7568,36 @@ namespace lfs::training {
 
         const size_t height = gt_image.shape()[1];
         const size_t width = gt_image.shape()[2];
-        LFS_ASSERT_MSG(width == 0 || height <= std::numeric_limits<size_t>::max() / width / sizeof(uint16_t),
+        LFS_ASSERT_MSG(width == 0 || height <= std::numeric_limits<size_t>::max() / width / sizeof(float),
                        "edge-weight map byte size overflow");
         const lfs::core::TensorShape map_shape{height, width};
-        const size_t map_bytes = height * width * sizeof(uint16_t);
         const cudaStream_t stream = gt_image.stream();
-
-        if (auto it = edge_weight_cache_.find(camera_uid);
-            it != edge_weight_cache_.end() &&
-            it->second.height == height && it->second.width == width &&
-            it->second.preprocessing_generation == edge_weight_preprocessing_generation_ &&
-            it->second.tensor.dtype() == lfs::core::DataType::Float16) {
-            it->second.last_used = ++edge_weight_cache_clock_;
-            it->second.tensor.sync_to_stream(stream);
-            return it->second.tensor;
-        }
-        if (auto it = edge_weight_cache_.find(camera_uid); it != edge_weight_cache_.end()) {
-            edge_weight_cache_bytes_ -= std::min(
-                edge_weight_cache_bytes_, it->second.allocation_bytes);
-            edge_weight_cache_.erase(it);
+        const bool masked = photometric_mask.is_valid() && photometric_mask.numel() > 0;
+        const EdgeWeightMapKey key{
+            camera_uid, height, width, edge_weight_preprocessing_generation_,
+            gt_image.data_ptr(), masked ? photometric_mask.data_ptr() : nullptr};
+        if (edge_weight_last_key_ == key && edge_map_buffer_.is_valid() &&
+            edge_map_buffer_.shape() == map_shape &&
+            edge_map_buffer_.dtype() == lfs::core::DataType::Float32) {
+            edge_map_buffer_.sync_to_stream(stream);
+            return edge_map_buffer_;
         }
 
-        const size_t budget_bytes = map_cache_budget_bytes();
-        const bool cacheable = map_bytes <= budget_bytes;
-        lfs::core::Tensor map;
-        evict_map_caches_for_entry(/*for_edge_cache=*/true, map_bytes, budget_bytes, height, width, map);
-
-        lfs::core::Tensor target;
-        if (cacheable) {
-            if (!map.is_valid()) {
-                // Pooled, not direct: evicting a map of another resolution would
-                // otherwise cudaFree, a device-wide sync that stalls every thread.
-                map = lfs::core::Tensor::empty(map_shape, lfs::core::Device::CUDA, lfs::core::DataType::Float16);
-            }
-            map.set_stream(stream);
-            target = map;
-        } else {
-            if (!edge_map_buffer_.is_valid() || edge_map_buffer_.shape() != map_shape ||
-                edge_map_buffer_.dtype() != lfs::core::DataType::Float32) {
-                edge_map_buffer_ = lfs::core::Tensor::empty_exact(map_shape, lfs::core::DataType::Float32);
-            }
-            edge_map_buffer_.set_stream(stream);
-            target = edge_map_buffer_;
+        if (!edge_map_buffer_.is_valid() || edge_map_buffer_.shape() != map_shape ||
+            edge_map_buffer_.dtype() != lfs::core::DataType::Float32) {
+            edge_map_buffer_ = lfs::core::Tensor::empty_exact(map_shape, lfs::core::DataType::Float32);
         }
+        edge_map_buffer_.set_stream(stream);
 
         kernels::compute_edge_weight_map(
             gt_image, photometric_mask,
             params_.optimization.mask_mode == lfs::core::param::MaskMode::SegmentAndIgnore
                 ? kernels::MaskPhotoMode::SegmentAndIgnore
                 : kernels::MaskPhotoMode::BinaryGt0,
-            target, stream, cacheable ? &edge_map_buffer_ : nullptr);
+            edge_map_buffer_, stream, nullptr);
 
-        if (!cacheable) {
-            return target;
-        }
-        auto [it, inserted] = edge_weight_cache_.insert_or_assign(
-            camera_uid,
-            EdgeWeightCacheEntry{
-                target, height, width, map_bytes, edge_weight_preprocessing_generation_,
-                ++edge_weight_cache_clock_});
-        (void)it;
-        (void)inserted;
-        edge_weight_cache_bytes_ += map_bytes;
-        return target;
+        edge_weight_last_key_ = key;
+        return edge_map_buffer_;
     }
 
     lfs::core::Tensor Trainer::get_background_image_for_camera(int width, int height) {
@@ -8176,6 +8044,8 @@ namespace lfs::training {
                         bilateral_grid_->zero_grad();
                 }
 
+                edge_weight_last_key_ = {};
+                thin_structure_last_key_ = {};
                 lfs::core::Tensor* bg_ptr = nullptr;
                 {
                     nvtxRangePush("background_for_step");
@@ -8972,8 +8842,8 @@ namespace lfs::training {
                             fast_ctx->release_forward_context();
                             fast_ctx.reset();
                         } else if (gsplat_ctx) {
-                            // Isect/flatten ids belong to the TLS VMM cache, not
-                            // the context; only end the arena frame here.
+                            // Isect/flatten ids live in the phase arena prefix;
+                            // ending the arena frame releases them.
                             auto& arena = lfs::core::GlobalArenaManager::instance().get_arena();
                             gsplat_ctx->isect_ids_ptr = nullptr;
                             gsplat_ctx->isect_keys32_ptr = nullptr;
@@ -8995,11 +8865,13 @@ namespace lfs::training {
                     auto prepare_target = [&](const core::Tensor& rendered, core::Tensor& mask, bool use_mask) {
                         const float gain = fit ? std::max(step_params.thin_structure_weight, step_params.densify_structure_weight)
                                                : step_params.thin_structure_weight;
-                        const bool borrow_ridge_scratch = fast_ctx.has_value() && loss_step_scratch_;
+                        const bool borrow_ridge_scratch =
+                            (fast_ctx.has_value() || gsplat_ctx.has_value()) && loss_step_scratch_;
                         if (borrow_ridge_scratch) {
-                            thin_structure_workspace_.bind_step_scratch(
-                                loss_step_scratch_,
-                                fast_lfs::rasterization::loss_phase_available_bytes(fast_ctx->forward_ctx));
+                            const size_t avail =
+                                fast_ctx ? fast_lfs::rasterization::loss_phase_available_bytes(fast_ctx->forward_ctx)
+                                         : gsplat_loss_phase_available_bytes(*gsplat_ctx);
+                            thin_structure_workspace_.bind_step_scratch(loss_step_scratch_, avail);
                         }
                         auto structure = get_thin_structure_map(cam->uid(), stable_gt, gain,
                                                                 use_mask && step_params.mask_mode != core::param::MaskMode::AlphaConsistent ? mask : core::Tensor{});
@@ -9007,7 +8879,9 @@ namespace lfs::training {
                             thin_structure_workspace_.release_step_scratch();
                             // Ridge horizontal bands are dead once `structure` is written; rewind
                             // the phase arena so photometric_loss_ reuses the same sort scratch.
-                            loss_step_scratch_ = fast_lfs::rasterization::begin_loss_phase(fast_ctx->forward_ctx);
+                            loss_step_scratch_ =
+                                fast_ctx ? fast_lfs::rasterization::begin_loss_phase(fast_ctx->forward_ctx)
+                                         : begin_gsplat_loss_phase(*gsplat_ctx);
                             photometric_loss_.arena().bind_step_scratch(loss_step_scratch_);
                         }
                         if (!fit)

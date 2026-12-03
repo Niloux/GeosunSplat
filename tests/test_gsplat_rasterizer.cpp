@@ -365,6 +365,45 @@ TEST(VmmDeviceBufferTest, GrowsInPlace) {
     }
 }
 
+TEST(VmmDeviceBufferTest, StandaloneVmmAccountingExcludesOptedOutBuffers) {
+    constexpr size_t kMiB = 1024u * 1024u;
+    const size_t base_total = VmmDeviceBuffer::total_committed_bytes();
+    const size_t base_standalone = VmmDeviceBuffer::standalone_committed_bytes();
+
+    auto standalone_res = VmmDeviceBuffer::create(16u * kMiB, "test.vmm.standalone", true);
+    ASSERT_TRUE(standalone_res) << format_for_developer(standalone_res.error());
+    auto standalone = std::move(*standalone_res);
+    ASSERT_TRUE(standalone.commit(4u * kMiB));
+    const size_t c1 = standalone.committed_bytes();
+    EXPECT_GE(c1, 4u * kMiB);
+    EXPECT_EQ(VmmDeviceBuffer::total_committed_bytes(), base_total + c1);
+    EXPECT_EQ(VmmDeviceBuffer::standalone_committed_bytes(), base_standalone + c1);
+
+    // Move-construct must not double-count or double-subtract on destruction.
+    auto moved = std::move(standalone);
+    EXPECT_EQ(VmmDeviceBuffer::total_committed_bytes(), base_total + c1);
+    EXPECT_EQ(VmmDeviceBuffer::standalone_committed_bytes(), base_standalone + c1);
+
+    // Non-standalone buffer (like LazyDeviceStorage) contributes to total but not standalone.
+    auto tracked_res = VmmDeviceBuffer::create(16u * kMiB, "test.vmm.lazy", false);
+    ASSERT_TRUE(tracked_res) << format_for_developer(tracked_res.error());
+    auto tracked = std::move(*tracked_res);
+    ASSERT_TRUE(tracked.commit(4u * kMiB));
+    const size_t c2 = tracked.committed_bytes();
+    EXPECT_EQ(VmmDeviceBuffer::total_committed_bytes(), base_total + c1 + c2);
+    EXPECT_EQ(VmmDeviceBuffer::standalone_committed_bytes(), base_standalone + c1);
+
+    ASSERT_TRUE(moved.decommit_tail(2u * kMiB));
+    const size_t c1_trimmed = moved.committed_bytes();
+    EXPECT_EQ(VmmDeviceBuffer::total_committed_bytes(), base_total + c1_trimmed + c2);
+    EXPECT_EQ(VmmDeviceBuffer::standalone_committed_bytes(), base_standalone + c1_trimmed);
+
+    moved.release();
+    tracked.release();
+    EXPECT_EQ(VmmDeviceBuffer::total_committed_bytes(), base_total);
+    EXPECT_EQ(VmmDeviceBuffer::standalone_committed_bytes(), base_standalone);
+}
+
 #if LFS_CUDA_FAILURE_INJECTION_ENABLED
 TEST_F(GsplatRasterizerTest, CudaAllocationFailureAbortsAndRecovers) {
     gsplat_lfs::set_cuda_allocation_failure_for_testing(true);

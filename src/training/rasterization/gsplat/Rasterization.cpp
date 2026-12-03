@@ -291,7 +291,8 @@ namespace gsplat_lfs {
         int32_t* median_ids,
         const float* sb_params,
         uint32_t sb_lobes,
-        float* median_deltas) {
+        float* median_deltas,
+        const IntersectArenaHooks* arena_hooks) {
         gsplat_lfs::debug_validate_cuda_pointer(means, "means");
         gsplat_lfs::debug_validate_cuda_pointer(quats, "quats");
         gsplat_lfs::debug_validate_cuda_pointer(scales, "scales");
@@ -397,20 +398,24 @@ namespace gsplat_lfs {
                 median_ids, median_deltas);
         };
 
-        // Step 3: Tile intersection. The first call retains the existing speculative warm-cache path.
-        auto intersect = [&](TileRange tiles, const IntersectQueuedFn& before_count_wait = {}) {
+        // Step 3: Tile intersection.
+        auto intersect = [&](TileRange tiles, const IntersectQueuedFn& before_count_wait = {},
+                             const IntersectArenaHooks* hooks = nullptr) {
             return intersect_tile(result.means2d, result.radii, result.depths,
                                   nullptr, nullptr, C, N, tile_size, tile_width, tile_height,
                                   true, result.tiles_per_gauss, stream, result.tile_offsets, tiles,
-                                  result.conics, tile_sub_masks, before_count_wait);
+                                  result.conics, tile_sub_masks, before_count_wait, hooks);
         };
-        // A warm cache queues its pairs before the host waits for their count; rendering them
-        // right away keeps the GPU busy through that wait. A list that turns out short is redone.
+        // When using the TLS cache fallback, a warm cache queues pairs before count wait;
+        // when using the phase arena, Pass 0 sizes and partitions into bands upfront.
         IntersectTileResult speculative{};
-        const auto whole = intersect({}, [&](const IntersectTileResult& queued) {
-            speculative = queued;
-            render(queued, {});
-        });
+        const auto whole = intersect(
+            {},
+            [&](const IntersectTileResult& queued) {
+                speculative = queued;
+                render(queued, {});
+            },
+            arena_hooks);
         result.n_isects = whole.n_isects;
         result.batches.clear();
         if (whole.n_isects == 0 || whole.n_sort > 0) {
@@ -424,9 +429,22 @@ namespace gsplat_lfs {
             return;
         }
         // Only the exceptional path counts additional ranges. Recursion depth
-        // is at most 31; every successful leaf fits the bounded pair cache.
+        // is at most 31; every successful leaf fits the bounded pair budget.
+        IntersectArenaHooks batch_hooks{};
+        const IntersectArenaHooks* batch_hooks_ptr = nullptr;
+        size_t batch_mark = 0;
+        if (arena_hooks != nullptr) {
+            batch_hooks = *arena_hooks;
+            batch_hooks.retain_outputs = false;
+            batch_hooks.retain_current = {};
+            batch_hooks_ptr = &batch_hooks;
+            batch_mark = batch_hooks.mark();
+        }
         auto visit = [&](auto&& self, TileRange tiles) -> void {
-            const auto batch = intersect(tiles);
+            if (batch_hooks_ptr != nullptr) {
+                batch_hooks.rewind(batch_mark);
+            }
+            const auto batch = intersect(tiles, {}, batch_hooks_ptr);
             if (batch.n_isects > 0 && batch.n_sort == 0) {
                 LFS_ASSERT(tiles.end - tiles.begin > 1);
                 const uint32_t mid = tiles.begin + (tiles.end - tiles.begin) / 2;
@@ -527,7 +545,8 @@ namespace gsplat_lfs {
         const ExtraDepthBwd& extra_depth,
         const float* sb_params,
         uint32_t sb_lobes,
-        float* v_sb_params) {
+        float* v_sb_params,
+        const IntersectArenaHooks* arena_hooks) {
         // Determine output channels
         uint32_t channels = 3;
         if (render_mode == 1 || render_mode == 2) {
@@ -588,13 +607,17 @@ namespace gsplat_lfs {
             } else {
                 const uint32_t tile_width = (image_width + tile_size - 1) / tile_size;
                 const uint32_t tile_height = (image_height + tile_size - 1) / tile_size;
+                const size_t batch_mark = arena_hooks != nullptr ? arena_hooks->mark() : 0;
                 for (const auto& saved : batches) {
                     if (saved.count == 0)
                         continue;
+                    if (arena_hooks != nullptr) {
+                        arena_hooks->rewind(batch_mark);
+                    }
                     const auto batch = intersect_tile(means2d, radii, depths, nullptr, nullptr,
                                                       C, N, tile_size, tile_width, tile_height, true,
                                                       tiles_per_gauss, stream, const_cast<int32_t*>(tile_offsets), saved.tiles,
-                                                      conics, tile_sub_masks);
+                                                      conics, tile_sub_masks, {}, arena_hooks);
                     LFS_ASSERT(batch.n_isects == saved.count && batch.n_sort > 0);
                     flatten_ids = batch.flatten_ids;
                     tile_keys = (!batch.isect_keys32 && batch.sub_tile_masks) ? batch.isect_ids : nullptr;

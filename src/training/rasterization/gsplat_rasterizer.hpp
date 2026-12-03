@@ -176,6 +176,7 @@ namespace lfs::training {
 
     // Temporary storage for loss work consumed before rasterizer backward.
     std::function<char*(size_t)> begin_gsplat_loss_phase(GsplatRasterizeContext& ctx);
+    [[nodiscard]] size_t gsplat_loss_phase_available_bytes(const GsplatRasterizeContext& ctx);
 
     // Explicit backward pass - computes gradients and accumulates into optimizer
     void gsplat_rasterize_backward(
@@ -219,7 +220,7 @@ namespace lfs::training {
         if (!result) {
             throw std::runtime_error(result.error());
         }
-        // Isect/flatten ids are owned by the TLS VMM cache, not this context.
+        // Isect/flatten ids live in the frame's phase_arena prefix and are released on end_frame.
         // Stream-ordered arena end_frame keeps the frame chain intact (a
         // streamless end_frame would force a device sync on the calling — often
         // UI — thread every inference render).

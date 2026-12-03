@@ -726,6 +726,49 @@ namespace lfs::training {
                 .flatten_ids = nullptr,
                 .n_isects = 0};
 
+            auto phase_arena = std::make_shared<RasterizerPhaseArena>(
+                arena.get_allocator(frame_id, "gsplat.phase_arena"), fwd_stream,
+                std::getenv("LFS_GSPLAT_PHASE_POISON") != nullptr);
+            phase_arena->begin_phase(RasterizerPhaseArena::Phase::Forward, 0);
+            auto make_fwd_oom_error = [](const size_t bytes) {
+                return lfs::Exception(lfs::make_error(lfs::ErrorInit{
+                    .code = lfs::ErrorCode::ResourceExhausted,
+                    .domain = lfs::ErrorDomain::CUDA,
+                    .user_message = "Ran out of GPU memory while rendering during training.",
+                    .detail = std::format("gsplat forward arena allocation failed ({} bytes)", bytes),
+                    .detection = LFS_SOURCE_SITE_CURRENT(),
+                }));
+            };
+            gsplat_lfs::IntersectArenaHooks arena_hooks{
+                .allocate = [phase_arena, &make_fwd_oom_error](const size_t bytes) -> char* {
+                    if (bytes == 0)
+                        return nullptr;
+                    char* ptr = nullptr;
+                    try {
+                        ptr = phase_arena->allocator(RasterizerPhaseArena::Phase::Forward)(bytes);
+                    } catch (const std::runtime_error&) {
+                        throw make_fwd_oom_error(bytes);
+                    }
+                    if (!ptr)
+                        throw make_fwd_oom_error(bytes);
+                    return ptr;
+                },
+                .mark = [phase_arena]() { return phase_arena->mark(); },
+                .rewind = [phase_arena](const size_t m) { phase_arena->rewind(m); },
+                .retain_current = [phase_arena]() { phase_arena->retain_current(); },
+                .reserve = [phase_arena, &make_fwd_oom_error](const size_t bytes) {
+                    bool ok = false;
+                    try {
+                        ok = phase_arena->ensure_capacity(bytes);
+                    } catch (const std::runtime_error&) {
+                        throw make_fwd_oom_error(bytes);
+                    }
+                    if (!ok)
+                        throw make_fwd_oom_error(bytes);
+                },
+                .retain_outputs = true,
+            };
+
             // Call raw pointer forward API
             gsplat_lfs::rasterize_from_world_with_sh_fwd(
                 means_ptr,
@@ -770,9 +813,10 @@ namespace lfs::training {
                 median_ids_ptr,
                 sb_active ? sb_params.ptr<float>() : nullptr,
                 sb_lobes,
-                median_deltas_ptr);
-            // isect_ids / flatten_ids are borrowed from the TLS VMM cache —
-            // never transfer ownership or free on error paths.
+                median_deltas_ptr,
+                &arena_hooks);
+            // isect_ids / flatten_ids live in the frame's phase_arena prefix and
+            // are released when arena.end_frame(...) finishes the frame.
 
             RenderOutput render_output;
             render_output.alpha = cached_alpha_chw;
@@ -852,7 +896,7 @@ namespace lfs::training {
             ctx.compensations_ptr = compensations_ptr_out;
             ctx.dilations_ptr = dilations_ptr_out;
 
-            // Borrowed TLS VMM pointers (valid through backward; do not free)
+            // Phase-arena retained prefix pointers (valid through backward; released on end_frame)
             ctx.isect_ids_ptr = result.isect_ids;
             ctx.isect_keys32_ptr = result.isect_keys32;
             ctx.sub_tile_masks = result.sub_tile_masks;
@@ -914,6 +958,7 @@ namespace lfs::training {
             ctx.render_mode = render_mode;
             ctx.camera_model = camera_model;
             ctx.frame_id = frame_id;
+            ctx.phase_arena = std::move(phase_arena);
             ctx.stream = fwd_stream;
             ctx.render_tile_x_offset = tile_x_offset;
             ctx.render_tile_y_offset = tile_y_offset;
@@ -934,7 +979,7 @@ namespace lfs::training {
             throw lfs::Exception(std::move(error).with_context(
                 "gsplat_rasterize_forward", LFS_SOURCE_SITE_CURRENT(), std::move(fields)));
         } catch (...) {
-            // Isect buffers belong to the TLS VMM cache; only unwind the arena.
+            // Only unwind the arena (which also owns retained isect buffers).
             // End on the same stream begin_frame used (same guard → same value),
             // not the streamless device-sync path, so the arena frame chain stays
             // intact for the next frame instead of falling back to a full sync.
@@ -944,11 +989,17 @@ namespace lfs::training {
     }
 
     std::function<char*(size_t)> begin_gsplat_loss_phase(GsplatRasterizeContext& ctx) {
-        auto& arena = core::GlobalArenaManager::instance().get_arena();
-        ctx.phase_arena = std::make_shared<RasterizerPhaseArena>(
-            arena.get_allocator(ctx.frame_id, "gsplat.loss_backward"), ctx.stream);
+        if (!ctx.phase_arena) {
+            auto& arena = core::GlobalArenaManager::instance().get_arena();
+            ctx.phase_arena = std::make_shared<RasterizerPhaseArena>(
+                arena.get_allocator(ctx.frame_id, "gsplat.loss_backward"), ctx.stream);
+        }
         ctx.phase_arena->begin_phase(RasterizerPhaseArena::Phase::Loss, 0);
         return ctx.phase_arena->allocator(RasterizerPhaseArena::Phase::Loss);
+    }
+
+    size_t gsplat_loss_phase_available_bytes(const GsplatRasterizeContext& ctx) {
+        return ctx.phase_arena ? ctx.phase_arena->available_phase_bytes() : 0;
     }
 
     void gsplat_rasterize_backward(
@@ -1272,6 +1323,48 @@ namespace lfs::training {
                 }
             }
 
+            std::optional<gsplat_lfs::IntersectArenaHooks> bwd_arena_hooks;
+            if (ctx.phase_arena && !ctx.batches.empty()) {
+                auto make_bwd_oom_error = [](const size_t bytes) {
+                    return lfs::Exception(lfs::make_error(lfs::ErrorInit{
+                        .code = lfs::ErrorCode::ResourceExhausted,
+                        .domain = lfs::ErrorDomain::CUDA,
+                        .user_message = "Ran out of GPU memory during training backward.",
+                        .detail = std::format("gsplat backward arena allocation failed ({} bytes)", bytes),
+                        .detection = LFS_SOURCE_SITE_CURRENT(),
+                    }));
+                };
+                bwd_arena_hooks = gsplat_lfs::IntersectArenaHooks{
+                    .allocate = [phase_arena = ctx.phase_arena, &make_bwd_oom_error](const size_t bytes) -> char* {
+                        if (bytes == 0)
+                            return nullptr;
+                        char* ptr = nullptr;
+                        try {
+                            ptr = phase_arena->allocator(RasterizerPhaseArena::Phase::Backward)(bytes);
+                        } catch (const std::runtime_error&) {
+                            throw make_bwd_oom_error(bytes);
+                        }
+                        if (!ptr)
+                            throw make_bwd_oom_error(bytes);
+                        return ptr;
+                    },
+                    .mark = [phase_arena = ctx.phase_arena]() { return phase_arena->mark(); },
+                    .rewind = [phase_arena = ctx.phase_arena](const size_t m) { phase_arena->rewind(m); },
+                    .retain_current = {},
+                    .reserve = [phase_arena = ctx.phase_arena, &make_bwd_oom_error](const size_t bytes) {
+                        bool ok = false;
+                        try {
+                            ok = phase_arena->ensure_capacity(bytes);
+                        } catch (const std::runtime_error&) {
+                            throw make_bwd_oom_error(bytes);
+                        }
+                        if (!ok)
+                            throw make_bwd_oom_error(bytes);
+                    },
+                    .retain_outputs = false,
+                };
+            }
+
             // Call backward with raw pointers
             gsplat_lfs::rasterize_from_world_with_sh_bwd(
                 ctx.means.ptr<float>(),
@@ -1347,7 +1440,8 @@ namespace lfs::training {
                 extra_depth,
                 sb_params_ptr,
                 ctx.sb_active ? ctx.sb_lobes : 0u,
-                dst_sb_params);
+                dst_sb_params,
+                bwd_arena_hooks ? &*bwd_arena_hooks : nullptr);
 
             gsplat_lfs::flatten_scale_grad(ctx.scales.ptr<float>(), v_scales_ptr, N, flatten_weight, stream);
             optimizer.set_ray_depth_view(ctx.cam_position_ptr, ctx.far_plane);

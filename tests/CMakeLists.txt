@@ -27,7 +27,7 @@ if(BUILD_LOCALIZATION_TESTS)
         USES_TERMINAL
     )
     message(STATUS "Registered headless localization contract tests (no LibTorch)")
-    if(NOT BUILD_TESTS AND NOT BUILD_UNICODE_TEST_ONLY AND NOT BUILD_FORMAT_TESTS AND NOT BUILD_VISUALIZER_TESTS)
+    if(NOT BUILD_TESTS AND NOT BUILD_TRAINING_TESTS AND NOT BUILD_UNICODE_TEST_ONLY AND NOT BUILD_FORMAT_TESTS AND NOT BUILD_VISUALIZER_TESTS)
         return()
     endif()
 endif()
@@ -385,7 +385,7 @@ if(BUILD_VISUALIZER_TESTS)
     set_tests_properties(lichtfeld.collision_archive PROPERTIES LABELS "cpu;collision" TIMEOUT 120 WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
     set_tests_properties(lichtfeld.collision_jobs_gpu PROPERTIES LABELS "gpu;collision" TIMEOUT 120
         WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
-    if(NOT BUILD_TESTS AND NOT BUILD_FORMAT_TESTS AND NOT BUILD_UNICODE_TEST_ONLY AND NOT BUILD_PANEL_LAYOUT_TESTS)
+    if(NOT BUILD_TESTS AND NOT BUILD_TRAINING_TESTS AND NOT BUILD_FORMAT_TESTS AND NOT BUILD_UNICODE_TEST_ONLY AND NOT BUILD_PANEL_LAYOUT_TESTS)
         return()
     endif()
 endif()
@@ -407,7 +407,7 @@ if(BUILD_PANEL_LAYOUT_TESTS)
         $<TARGET_PROPERTY:${PROJECT_NAME},LINK_LIBRARIES>
         GTest::gtest_main
     )
-    if(NOT BUILD_TESTS AND NOT BUILD_FORMAT_TESTS AND NOT BUILD_UNICODE_TEST_ONLY AND NOT BUILD_VISUALIZER_TESTS)
+    if(NOT BUILD_TESTS AND NOT BUILD_TRAINING_TESTS AND NOT BUILD_FORMAT_TESTS AND NOT BUILD_UNICODE_TEST_ONLY AND NOT BUILD_VISUALIZER_TESTS)
         return()
     endif()
 endif()
@@ -487,7 +487,7 @@ if(BUILD_UNICODE_TEST_ONLY)
     )
 
     message(STATUS "Building standalone Unicode path tests (no CUDA runtime linkage)")
-    if(NOT BUILD_TESTS AND NOT BUILD_FORMAT_TESTS)
+    if(NOT BUILD_TESTS AND NOT BUILD_TRAINING_TESTS AND NOT BUILD_FORMAT_TESTS)
         return()  # Skip the remaining targets when only standalone coverage was requested.
     endif()
 endif()
@@ -676,6 +676,52 @@ set_tests_properties(lichtfeld_tls_distrust_tests PROPERTIES
     LABELS "fast;security"
     TIMEOUT 30
 )
+
+if(BUILD_TRAINING_TESTS OR BUILD_TESTS)
+    add_executable(gsplat_tests test_main.cpp test_gsplat_rasterizer.cpp)
+    target_compile_features(gsplat_tests PRIVATE cxx_std_23)
+    target_include_directories(gsplat_tests PRIVATE
+        ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/src/training ${CUDAToolkit_INCLUDE_DIRS})
+    target_link_libraries(gsplat_tests PRIVATE lfs_training lfs_core GTest::gtest CUDA::cudart)
+    if(COMMAND lfs_enable_fast_cxx_compile)
+        lfs_enable_fast_cxx_compile(gsplat_tests)
+    endif()
+
+    add_executable(vram_and_map_tests
+        test_main.cpp
+        licht_test_support.cpp
+        test_vram_ledger_model.cpp
+        test_vram_owner_timeline.cpp
+        test_mask_edge_guidance.cpp
+        test_mask_thin_structure_guidance.cpp
+        test_thin_structure.cpp)
+    target_compile_features(vram_and_map_tests PRIVATE cxx_std_23)
+    target_include_directories(vram_and_map_tests PRIVATE
+        ${CMAKE_SOURCE_DIR}/src
+        ${CMAKE_SOURCE_DIR}/src/training
+        ${CMAKE_SOURCE_DIR}/src/io/include
+        ${CMAKE_SOURCE_DIR}/src/visualizer
+        ${CMAKE_SOURCE_DIR}/src/rendering/include
+        ${CMAKE_SOURCE_DIR}/src/sequencer/include
+        ${CMAKE_SOURCE_DIR}/src/geometry/include
+        ${CUDAToolkit_INCLUDE_DIRS})
+    target_link_libraries(vram_and_map_tests PRIVATE
+        lfs_visualizer
+        lfs_sequencer
+        lfs_rendering
+        lfs_training
+        lfs_core
+        lfs_geometry
+        lfs_io
+        fastlfs_backend
+        spz_lib
+        lfs_diagnostics
+        GTest::gtest
+        CUDA::cudart)
+    if(COMMAND lfs_enable_fast_cxx_compile)
+        lfs_enable_fast_cxx_compile(vram_and_map_tests)
+    endif()
+endif()
 
 if(NOT BUILD_TESTS)
     message(STATUS "Building CPU-only format tests (no CUDA); full suite disabled")
@@ -2415,15 +2461,6 @@ find_package(ZLIB REQUIRED)
 target_link_libraries(splat_mesh_tests PRIVATE lfs_training lfs_core GTest::gtest CUDA::cudart ZLIB::ZLIB)
 add_test(NAME SplatMesh COMMAND splat_mesh_tests)
 set_tests_properties(SplatMesh PROPERTIES LABELS "fast;gpu" TIMEOUT 120)
-
-add_executable(gsplat_tests test_main.cpp test_gsplat_rasterizer.cpp)
-target_compile_features(gsplat_tests PRIVATE cxx_std_23)
-target_include_directories(gsplat_tests PRIVATE
-    ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/src/training ${CUDAToolkit_INCLUDE_DIRS})
-target_link_libraries(gsplat_tests PRIVATE lfs_training lfs_core GTest::gtest CUDA::cudart)
-if(COMMAND lfs_enable_fast_cxx_compile)
-    lfs_enable_fast_cxx_compile(gsplat_tests)
-endif()
 
 add_executable(gut_adam_tests test_main.cpp test_joint_adam_codec.cpp test_gut_shN_joint_adam.cpp)
 target_compile_features(gut_adam_tests PRIVATE cxx_std_23)

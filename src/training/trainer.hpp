@@ -1200,21 +1200,16 @@ namespace lfs::training {
 
         // Reusable buffer for Sobel edge map (lfs edge-importance densification)
         core::Tensor edge_map_buffer_;
-        struct EdgeWeightCacheEntry {
-            core::Tensor tensor;
+        struct EdgeWeightMapKey {
+            int camera_uid = -1;
             size_t height = 0;
             size_t width = 0;
-            size_t allocation_bytes = 0;
             uint64_t preprocessing_generation = 0;
-            uint64_t last_used = 0;
+            const void* image_data = nullptr;
+            const void* mask_data = nullptr;
+            bool operator==(const EdgeWeightMapKey&) const = default;
         };
-        static constexpr size_t EDGE_WEIGHT_CACHE_MAX_ENTRIES = 512;
-        static constexpr size_t EDGE_WEIGHT_CACHE_BUDGET_BYTES = 40ULL * 1024 * 1024;
-        static constexpr size_t MAP_CACHE_MAX_BUDGET_BYTES = 2048ULL * 1024 * 1024;
-        static constexpr size_t MAP_CACHE_MIN_FREE_VRAM_BYTES = 2560ULL * 1024 * 1024;
-        std::unordered_map<int, EdgeWeightCacheEntry> edge_weight_cache_;
-        size_t edge_weight_cache_bytes_ = 0;
-        uint64_t edge_weight_cache_clock_ = 0;
+        EdgeWeightMapKey edge_weight_last_key_{};
         uint64_t edge_weight_preprocessing_generation_ = 0;
         bool edge_weight_scoring_active_ = false;
         bool composite_target_alpha_ = false;
@@ -1229,24 +1224,15 @@ namespace lfs::training {
             kernels::MaskPhotoMode mask_mode = kernels::MaskPhotoMode::BinaryGt0;
             float mask_threshold = 0.0f;
             bool invert_masks = false;
+            const void* image_data = nullptr;
+            const void* mask_data = nullptr;
             bool operator==(const ThinStructureMapKey&) const = default;
         };
-        struct ThinStructureCacheEntry {
-            core::Tensor tensor;
-            ThinStructureMapKey key;
-            size_t allocation_bytes = 0;
-            uint64_t last_used = 0;
-        };
-        std::unordered_map<int, ThinStructureCacheEntry> thin_structure_cache_;
-        size_t thin_structure_cache_bytes_ = 0;
-        uint64_t thin_structure_cache_clock_ = 0;
+        ThinStructureMapKey thin_structure_last_key_{};
         kernels::RidgeWorkspace thin_structure_workspace_;
         kernels::GradientResidualWorkspace gradient_residual_workspace_;
         core::Tensor thin_structure_map_buffer_;
         core::Tensor thin_structure_weight_buffer_;
-        size_t map_cache_budget_bytes() const;
-        void evict_map_caches_for_entry(bool for_edge_cache, size_t map_bytes, size_t budget_bytes,
-                                        size_t height, size_t width, core::Tensor& recycled);
 
         // Metrics evaluator - handles all evaluation logic
         std::unique_ptr<lfs::training::MetricsEvaluator> evaluator_;
