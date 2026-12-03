@@ -13,10 +13,13 @@
 namespace lfs::training::kernels {
     namespace {
         __global__ void capture_gut_mip_compensation_kernel(
-            const int32_t* radii, const float* compensation, float* view_compensation, const size_t n) {
+            const int32_t* radii, const float* compensation, float* view_compensation,
+            const size_t n, const int32_t* vis_gids) {
             const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-            if (i < n && radii[2 * i] > 0 && radii[2 * i + 1] > 0)
-                view_compensation[i] = compensation[i];
+            if (i < n && radii[2 * i] > 0 && radii[2 * i + 1] > 0) {
+                const size_t dst = vis_gids != nullptr ? static_cast<size_t>(vis_gids[i]) : i;
+                view_compensation[dst] = compensation[i];
+            }
         }
 
         __global__ void gut_visible_opacity_regularization_kernel(
@@ -168,13 +171,13 @@ namespace lfs::training::kernels {
 
     void capture_gut_mip_compensation(
         const int32_t* radii, const float* compensation, float* view_compensation,
-        const size_t n, cudaStream_t stream) {
+        const size_t n, cudaStream_t stream, const int32_t* vis_gids) {
         stream = resolve_stream(stream);
         if (n == 0 || !radii || !compensation || !view_compensation)
             return;
         constexpr int kBlock = 256;
         capture_gut_mip_compensation_kernel<<<(n + kBlock - 1) / kBlock, kBlock, 0, stream>>>(
-            radii, compensation, view_compensation, n);
+            radii, compensation, view_compensation, n, vis_gids);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.regularization.gut_opacity_mip");
     }
 

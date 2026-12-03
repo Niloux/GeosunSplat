@@ -75,24 +75,26 @@ namespace gsplat_lfs {
         const ShRestSource& sh_rest,
         uint32_t C,
         uint32_t N,
-        float* colors, // [C, N, color_stride]
+        float* colors, // [C, N, color_stride] or [nnz, color_stride]
         uint32_t color_stride,
         cudaStream_t stream,
-        const int32_t* radii = nullptr); // [C, N, 2] optional: skip invisible elements
+        const int32_t* radii = nullptr, // [C, N, 2] optional: skip invisible elements
+        const int32_t* vis_gids = nullptr);
 
     // Adds dL/d(sh0) and the swizzled dL/d(shN) straight into the optimizer's gradient
     // buffers, summing the C cameras. One thread per splat; v_shN may be null.
     void spherical_harmonics_streamed_bwd(
         uint32_t degrees_to_use,
         uint32_t layout_degree,
-        const float* dirs,     // [C, N, 3]
-        const float* v_colors, // [C, N, color_stride]
+        const float* dirs,     // [C, N, 3] or [nnz, 3]
+        const float* v_colors, // [C, N, color_stride] or [nnz, color_stride]
         uint32_t C,
         uint32_t N,
         uint32_t color_stride,
-        float* v_sh0, // [N, 3], accumulated
+        float* v_sh0, // [global_N, 3], accumulated
         float* v_shN, // swizzled at layout_degree, accumulated
-        cudaStream_t stream);
+        cudaStream_t stream,
+        const int32_t* vis_gids = nullptr);
 
     //=========================================================================
     // Tile Intersection
@@ -215,7 +217,8 @@ namespace gsplat_lfs {
         uint32_t C,
         uint32_t N,
         float* dirs, // [C, N, 3] output
-        cudaStream_t stream = nullptr);
+        cudaStream_t stream = nullptr,
+        const int32_t* vis_gids = nullptr);
 
     //=========================================================================
     // Projection - Unscented Transform for 3DGS
@@ -246,12 +249,52 @@ namespace gsplat_lfs {
         const float* tangential_coeffs, // [C, 2] optional
         const float* thin_prism_coeffs, // [C, 2] optional
         // outputs (pre-allocated)
-        int32_t* radii,       // [C, N, 2]
-        float* means2d,       // [C, N, 2]
-        float* depths,        // [C, N]
-        float* conics,        // [C, N, 3]
-        float* compensations, // [C, N] optional
-        float* dilations,     // [C, N] optional, mip filter
+        int32_t* radii,       // [C, N, 2] or [count, 2]
+        float* means2d,       // [C, N, 2] or [count, 2]
+        float* depths,        // [C, N] or [count]
+        float* conics,        // [C, N, 3] or [count, 3]
+        float* compensations, // [C, N] or [count] optional
+        float* dilations,     // [C, N] or [count] optional, mip filter
+        cudaStream_t stream = nullptr,
+        uint32_t count = 0,
+        const int32_t* vis_gids = nullptr);
+
+    size_t query_vis_select_workspace_bytes(uint32_t N, cudaStream_t stream = nullptr);
+
+    void projection_ut_3dgs_cull_and_select(
+        const float* means,
+        const float* quats,
+        const float* scales,
+        const float* opacities,
+        const float* viewmats0,
+        const float* viewmats1,
+        const float* Ks,
+        uint32_t N,
+        uint32_t image_width,
+        uint32_t image_height,
+        float eps2d,
+        float near_plane,
+        float far_plane,
+        float radius_clip,
+        bool calc_compensations,
+        ::CameraModelType camera_model,
+        const ::UnscentedTransformParameters& ut_params,
+        ::ShutterType rs_type,
+        const float* radial_coeffs,
+        const float* tangential_coeffs,
+        const float* thin_prism_coeffs,
+        uint8_t* vis_mask,
+        int32_t* vis_gids_out,
+        uint32_t* d_nnz_out,
+        void* cub_ws,
+        size_t cub_ws_bytes,
+        cudaStream_t stream = nullptr);
+
+    void launch_scatter_gid_to_vis(
+        const int32_t* vis_gids,
+        uint32_t nnz,
+        uint32_t N,
+        int32_t* gid_to_vis,
         cudaStream_t stream = nullptr);
 
     //=========================================================================
@@ -300,7 +343,8 @@ namespace gsplat_lfs {
         float* median_depth = nullptr,
         const ScreenFootprint& footprint = {},
         int32_t* median_ids = nullptr, // lets the micro-tile forward cull sub-tiles
-        float* median_deltas = nullptr);
+        float* median_deltas = nullptr,
+        const int32_t* vis_gids = nullptr);
 
     //=========================================================================
     // Rasterization - Backward
@@ -413,7 +457,8 @@ namespace gsplat_lfs {
         float* blend_peak_out = nullptr,
         const RenderGradPlanes& grad_planes = {},
         bool edge_weight_fp16 = false,
-        const ExtraDepthBwd& extra_depth = {});
+        const ExtraDepthBwd& extra_depth = {},
+        const int32_t* vis_gids = nullptr);
 
     //=========================================================================
     // High-level API: Fully fused rasterization with SH evaluation
@@ -497,7 +542,9 @@ namespace gsplat_lfs {
         const float* sb_params = nullptr, // [N, sb_lobes * 6] optional
         uint32_t sb_lobes = 0,
         float* median_deltas = nullptr,
-        const IntersectArenaHooks* arena_hooks = nullptr);
+        const IntersectArenaHooks* arena_hooks = nullptr,
+        const int32_t* vis_gids = nullptr,
+        uint32_t nnz = 0);
 
     void rasterize_from_world_with_sh_bwd(
         // Gaussian parameters
@@ -573,7 +620,7 @@ namespace gsplat_lfs {
         float* color_grad_workspace = nullptr, // [C, N, channels]
         const float* cached_unit_rays = nullptr,
         const RenderGradPlanes& grad_planes = {},
-        const std::function<void(const float*, const float*, uint32_t, cudaStream_t)>& on_sh_colors_ready = {},
+        const std::function<void(const float*, const float*, uint32_t, const int32_t*, cudaStream_t)>& on_sh_colors_ready = {},
         const uint32_t* tile_keys32 = nullptr,
         bool edge_weight_fp16 = false,
         const int32_t* tile_order = nullptr,
@@ -581,6 +628,8 @@ namespace gsplat_lfs {
         const float* sb_params = nullptr, // [N, sb_lobes * 6] optional
         uint32_t sb_lobes = 0,
         float* v_sb_params = nullptr,     // [N, sb_lobes * 6], accumulated
-        const IntersectArenaHooks* arena_hooks = nullptr);
+        const IntersectArenaHooks* arena_hooks = nullptr,
+        const int32_t* vis_gids = nullptr,
+        uint32_t nnz = 0);
 
 } // namespace gsplat_lfs

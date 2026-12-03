@@ -96,6 +96,8 @@ namespace lfs::training {
 
         // Dimensions
         uint32_t N = 0;
+        uint32_t nnz = 0;
+        int32_t* vis_gids_ptr = nullptr; // [nnz] sorted surviving global Gaussian ids (nullptr when dense)
         uint32_t K_sh = 0;
         uint32_t channels = 0;
         uint32_t tile_width = 0;

@@ -51,7 +51,7 @@ namespace lfs::training::kernels {
     // Only projected rows have initialized mip compensation. Preserve values from other tiles.
     void capture_gut_mip_compensation(
         const int32_t* radii, const float* compensation, float* view_compensation,
-        size_t n, cudaStream_t stream);
+        size_t n, cudaStream_t stream, const int32_t* vis_gids = nullptr);
 
     // One update per camera after all tiles have contributed to the MRNF coverage row.
     void launch_gut_visible_opacity_regularization(

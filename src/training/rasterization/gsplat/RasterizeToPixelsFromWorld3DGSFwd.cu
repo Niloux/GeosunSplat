@@ -62,7 +62,8 @@ namespace gsplat_lfs {
         const TileRange tiles,
         float* __restrict__ median_depth,
         int32_t* __restrict__ median_ids,
-        float* __restrict__ median_deltas) {
+        float* __restrict__ median_deltas,
+        const int32_t* __restrict__ vis_gids) {
         // each thread draws one pixel, but also timeshares caching gaussians in a
         // shared tile
 
@@ -191,11 +192,12 @@ namespace gsplat_lfs {
             uint32_t batch_start = range_start + stage_n * b;
             uint32_t idx = batch_start + tr;
             if (tr < stage_n && idx < range_end) {
-                int32_t g = flatten_ids[idx]; // flatten index in [C * N] or [nnz]
+                const int32_t vid = flatten_ids[idx]; // flatten index in [C * N] or [nnz]
+                const int32_t g = (vis_gids != nullptr) ? vis_gids[vid] : vid;
                 const float3 xyz_f = load_float3(reinterpret_cast<const float*>(&means[g]));
                 float opac = activated_opacity(opacities[g]);
                 if constexpr (kMipFilter)
-                    opac *= compensations[g];
+                    opac *= compensations[vid];
                 xyz_opacity_batch[tr] = {xyz_f.x, xyz_f.y, xyz_f.z, opac};
 
                 const vec4 quat = quats[g];
@@ -213,14 +215,14 @@ namespace gsplat_lfs {
                     1.0f / scale[2]);
                 iscl_rot_batch[tr] = S * glm::transpose(R);
                 if constexpr (kMipFilter)
-                    iscl_rot_batch[tr] = inverse_scale_matrix(dilated_scale(scale, dilations[g])) * glm::transpose(R);
+                    iscl_rot_batch[tr] = inverse_scale_matrix(dilated_scale(scale, dilations[vid])) * glm::transpose(R);
                 if constexpr (CDIM == 3) {
-                    const float3 c = load_float3(colors + g * 3);
+                    const float3 c = load_float3(colors + vid * 3);
                     rgbs_batch[tr * 3u + 0] = c.x;
                     rgbs_batch[tr * 3u + 1] = c.y;
                     rgbs_batch[tr * 3u + 2] = c.z;
                 } else if constexpr (CDIM == 4) {
-                    const float4 c = load_float4(colors + g * 4);
+                    const float4 c = load_float4(colors + vid * 4);
                     rgbs_batch[tr * 4u + 0] = c.x;
                     rgbs_batch[tr * 4u + 1] = c.y;
                     rgbs_batch[tr * 4u + 2] = c.z;
@@ -228,7 +230,7 @@ namespace gsplat_lfs {
                 } else {
 #pragma unroll
                     for (uint32_t k = 0; k < CDIM; ++k) {
-                        rgbs_batch[tr * CDIM + k] = colors[g * CDIM + k];
+                        rgbs_batch[tr * CDIM + k] = colors[vid * CDIM + k];
                     }
                 }
             }
@@ -426,7 +428,8 @@ namespace gsplat_lfs {
         float* __restrict__ median_depth,
         const ScreenFootprint footprint,
         int32_t* __restrict__ median_ids,
-        float* __restrict__ median_deltas) {
+        float* __restrict__ median_deltas,
+        const int32_t* __restrict__ vis_gids) {
         const uint32_t subs = tile_size / kMicroSub;
         uint32_t cid = 0, tile_id = 0, sub_bit = 0, sub_y = 0, sub_x = 0;
         if (footprint.tile_order != nullptr) {
@@ -645,18 +648,20 @@ namespace gsplat_lfs {
                     s_warp_count[warp] = __popc(ballot);
                 __syncthreads();
                 if (keep) {
+                    const int32_t vid = g;
+                    const int32_t g_global = (vis_gids != nullptr) ? vis_gids[vid] : vid;
                     const uint32_t slot = count + (warp != 0 ? s_warp_count[0] : 0u) +
                                           __popc(ballot & ((1u << lane) - 1u));
                     s_bin[slot] = gi;
                     s_hit[slot] = 0;
-                    const float3 xyz_f = load_float3(reinterpret_cast<const float*>(&means[g]));
-                    float opacity = activated_opacity(opacities[g]);
-                    vec3 scale = activated_scale(scales[g]);
+                    const float3 xyz_f = load_float3(reinterpret_cast<const float*>(&means[g_global]));
+                    float opacity = activated_opacity(opacities[g_global]);
+                    vec3 scale = activated_scale(scales[g_global]);
                     if constexpr (kMipFilter) {
-                        opacity *= compensations[g];
-                        scale = dilated_scale(scale, dilations[g]);
+                        opacity *= compensations[vid];
+                        scale = dilated_scale(scale, dilations[vid]);
                     }
-                    const mat3 iscl_rot = inverse_scale_matrix(scale) * glm::transpose(quat_to_rotmat(quats[g]));
+                    const mat3 iscl_rot = inverse_scale_matrix(scale) * glm::transpose(quat_to_rotmat(quats[g_global]));
                     s_iscl_rot[slot] = iscl_rot;
                     if constexpr (kGlobalShutter) {
                         const vec3 gro = iscl_rot * (ray_o - vec3{xyz_f.x, xyz_f.y, xyz_f.z});
@@ -666,7 +671,7 @@ namespace gsplat_lfs {
                     }
 #pragma unroll
                     for (uint32_t s = 0; s < kSplatColors; ++s) {
-                        s_rgbs[slot * kSmemColors + s] = colors[g * CDIM + fwd_splat_channel<CDIM>(s)];
+                        s_rgbs[slot * kSmemColors + s] = colors[vid * CDIM + fwd_splat_channel<CDIM>(s)];
                     }
                 }
                 count += s_warp_count[0] + s_warp_count[1];
@@ -824,7 +829,8 @@ namespace gsplat_lfs {
         float* median_depth,
         const ScreenFootprint& footprint,
         int32_t* median_ids,
-        float* median_deltas) {
+        float* median_deltas,
+        const int32_t* vis_gids) {
         const bool packed = false; // Only support non-packed for now
         const uint32_t tile_width = (image_width + tile_size - 1) / tile_size;
         const uint32_t tile_height = (image_height + tile_size - 1) / tile_size;
@@ -917,7 +923,7 @@ namespace gsplat_lfs {
                 flatten_ids,
                 renders,
                 alphas,
-                last_ids, tiles, median_depth, median_ids, median_deltas);
+                last_ids, tiles, median_depth, median_ids, median_deltas, vis_gids);
             LFS_CUDA_LAUNCH_CHECK(stream, "gsplat.rasterize_to_pixels_fwd");
         };
 
@@ -942,7 +948,7 @@ namespace gsplat_lfs {
                             viewmats0, viewmats1, Ks, camera_model, rs_type,
                             radial_coeffs, tangential_coeffs, thin_prism_coeffs,
                             tile_offsets, flatten_ids, renders, alphas, last_ids,
-                            tiles, median_depth, footprint, median_ids, median_deltas);
+                            tiles, median_depth, footprint, median_ids, median_deltas, vis_gids);
                         LFS_CUDA_LAUNCH_CHECK(stream, "gsplat.rasterize_to_pixels_fwd_micro");
                     };
                     if (global_shutter && perfect_pinhole)
@@ -1018,7 +1024,8 @@ namespace gsplat_lfs {
         float* median_depth,                                                   \
         const ScreenFootprint& footprint,                                      \
         int32_t* median_ids,                                                   \
-        float* median_deltas);
+        float* median_deltas,                                                  \
+        const int32_t* vis_gids);
 
     __INS__(1)
     __INS__(2)

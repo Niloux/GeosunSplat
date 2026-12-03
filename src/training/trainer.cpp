@@ -10476,8 +10476,10 @@ namespace lfs::training {
                                     gut_view_compensation.sync_to_stream(gsplat_ctx->stream);
                                     kernels::capture_gut_mip_compensation(
                                         gsplat_ctx->radii_ptr, gsplat_ctx->compensations_ptr,
-                                        gut_view_compensation.ptr<float>(), gut_view_compensation.numel(),
-                                        gsplat_ctx->stream);
+                                        gut_view_compensation.ptr<float>(),
+                                        gsplat_ctx->vis_gids_ptr ? gsplat_ctx->nnz : gut_view_compensation.numel(),
+                                        gsplat_ctx->stream,
+                                        gsplat_ctx->vis_gids_ptr);
                                     gut_view_compensation.set_stream(gsplat_ctx->stream);
                                 }
                                 tile_context_guard.release();
@@ -10486,6 +10488,12 @@ namespace lfs::training {
                                         strategy_->get_model().get_active_sh_degree() > 0
                                             ? step_params.sh_rest_reg
                                             : 0.0f);
+                                    gaussian_optimizer.set_gut_sh0_fusion(
+                                        step_params.dc_reg == 0.0f || !is_loss_readback_iteration(iter),
+                                        step_params.dc_reg,
+                                        cached_dc_max_rgb_);
+                                } else {
+                                    gaussian_optimizer.set_gut_sh0_fusion(false, 0.0f, 1.0f);
                                 }
                                 gsplat_rasterize_backward(*gsplat_ctx, raster_grad, grad_alpha,
                                                           strategy_->get_model(), gaussian_optimizer,
@@ -10778,15 +10786,19 @@ namespace lfs::training {
                                     fused_dc_reg_loss_gpu = device_scalar(fused_dc_reg_loss_);
                                 auto& sh0 = model.sh0();
                                 auto& scaling_grad = gaussian_optimizer.get_grad(ParamType::Scaling);
-                                auto& sh0_grad = gaussian_optimizer.get_grad(ParamType::Sh0);
                                 const cudaStream_t reg_stream = lfs::core::getCurrentCUDAStream();
                                 scaling_grad.sync_to_stream(reg_stream);
-                                sh0_grad.sync_to_stream(reg_stream);
+                                float* sh0_grad_ptr = nullptr;
+                                if (dc_weight > 0.0f) {
+                                    auto& sh0_grad = gaussian_optimizer.get_grad(ParamType::Sh0);
+                                    sh0_grad.sync_to_stream(reg_stream);
+                                    sh0_grad_ptr = sh0_grad.ptr<float>();
+                                }
                                 lfs::training::kernels::launch_gut_param_regularization(
                                     model.scaling_raw().ptr<float>(),
                                     scaling_grad.ptr<float>(),
                                     sh0.ptr<float>(),
-                                    sh0_grad.ptr<float>(),
+                                    sh0_grad_ptr,
                                     static_cast<int>(sh0.numel() / static_cast<size_t>(n)), n,
                                     erank_weight, dc_weight,
                                     erank_weight > 0.0f ? fused_erank_reg_loss_gpu.ptr<float>() : nullptr,
@@ -11074,7 +11086,9 @@ namespace lfs::training {
                             } else {
                                 strategy_->step(iter);
                                 if (step_params.gut) {
+                                    gaussian_optimizer.release_grad(ParamType::Sh0);
                                     gaussian_optimizer.release_grad(ParamType::ShN);
+                                    gaussian_optimizer.release_grad(ParamType::SbParams);
                                 }
                                 if (skybox_grad_accumulated && skybox_) {
                                     nvtxRangePush("skybox_step");

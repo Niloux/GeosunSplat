@@ -721,6 +721,33 @@ if(BUILD_TRAINING_TESTS OR BUILD_TESTS)
     if(COMMAND lfs_enable_fast_cxx_compile)
         lfs_enable_fast_cxx_compile(vram_and_map_tests)
     endif()
+
+    add_executable(gut_adam_tests test_main.cpp test_joint_adam_codec.cpp test_gut_shN_joint_adam.cpp)
+    target_compile_features(gut_adam_tests PRIVATE cxx_std_23)
+    target_include_directories(gut_adam_tests PRIVATE
+        ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/src/training
+        ${CMAKE_SOURCE_DIR}/src/training/rasterization/fastgs/optimizer/include
+        ${CUDAToolkit_INCLUDE_DIRS})
+    target_link_libraries(gut_adam_tests PRIVATE lfs_training lfs_core fastlfs_backend GTest::gtest CUDA::cudart)
+    if(COMMAND lfs_enable_fast_cxx_compile)
+        lfs_enable_fast_cxx_compile(gut_adam_tests)
+    endif()
+
+    add_executable(spherical_beta_tests test_main.cpp test_spherical_beta.cpp)
+    target_compile_features(spherical_beta_tests PRIVATE cxx_std_23)
+    target_compile_definitions(spherical_beta_tests PRIVATE PROJECT_ROOT_PATH="${CMAKE_SOURCE_DIR}")
+    target_include_directories(spherical_beta_tests PRIVATE
+        ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/src/training ${CUDAToolkit_INCLUDE_DIRS})
+    target_link_libraries(spherical_beta_tests PRIVATE lfs_training lfs_core lfs_io GTest::gtest CUDA::cudart)
+    if(COMMAND lfs_enable_fast_cxx_compile)
+        lfs_enable_fast_cxx_compile(spherical_beta_tests)
+    endif()
+    add_test(NAME SphericalBeta COMMAND spherical_beta_tests)
+    set_tests_properties(SphericalBeta PROPERTIES LABELS "fast;gpu" TIMEOUT 120)
+    if(WIN32)
+        set_tests_properties(SphericalBeta PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:lfs_core>")
+    endif()
 endif()
 
 if(NOT BUILD_TESTS)
@@ -2462,17 +2489,6 @@ target_link_libraries(splat_mesh_tests PRIVATE lfs_training lfs_core GTest::gtes
 add_test(NAME SplatMesh COMMAND splat_mesh_tests)
 set_tests_properties(SplatMesh PROPERTIES LABELS "fast;gpu" TIMEOUT 120)
 
-add_executable(gut_adam_tests test_main.cpp test_joint_adam_codec.cpp test_gut_shN_joint_adam.cpp)
-target_compile_features(gut_adam_tests PRIVATE cxx_std_23)
-target_include_directories(gut_adam_tests PRIVATE
-    ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/src/training
-    ${CMAKE_SOURCE_DIR}/src/training/rasterization/fastgs/optimizer/include
-    ${CUDAToolkit_INCLUDE_DIRS})
-target_link_libraries(gut_adam_tests PRIVATE lfs_training lfs_core fastlfs_backend GTest::gtest CUDA::cudart)
-if(COMMAND lfs_enable_fast_cxx_compile)
-    lfs_enable_fast_cxx_compile(gut_adam_tests)
-endif()
-
 add_executable(opacity_gradient_tests test_main.cpp test_opacity_gradients.cpp test_fused_reg_loss.cpp
     test_gut_regularization.cpp)
 target_compile_features(opacity_gradient_tests PRIVATE cxx_std_23)
@@ -2487,21 +2503,5 @@ add_test(NAME OpacityGradients COMMAND opacity_gradient_tests)
 set_tests_properties(OpacityGradients PROPERTIES LABELS "fast;gpu" TIMEOUT 120)
 if(WIN32)
     set_tests_properties(OpacityGradients PROPERTIES ENVIRONMENT_MODIFICATION
-        "PATH=path_list_prepend:$<TARGET_FILE_DIR:lfs_core>")
-endif()
-
-add_executable(spherical_beta_tests test_main.cpp test_spherical_beta.cpp)
-target_compile_features(spherical_beta_tests PRIVATE cxx_std_23)
-target_compile_definitions(spherical_beta_tests PRIVATE PROJECT_ROOT_PATH="${CMAKE_SOURCE_DIR}")
-target_include_directories(spherical_beta_tests PRIVATE
-    ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/src/training ${CUDAToolkit_INCLUDE_DIRS})
-target_link_libraries(spherical_beta_tests PRIVATE lfs_training lfs_core lfs_io GTest::gtest CUDA::cudart)
-if(COMMAND lfs_enable_fast_cxx_compile)
-    lfs_enable_fast_cxx_compile(spherical_beta_tests)
-endif()
-add_test(NAME SphericalBeta COMMAND spherical_beta_tests)
-set_tests_properties(SphericalBeta PROPERTIES LABELS "fast;gpu" TIMEOUT 120)
-if(WIN32)
-    set_tests_properties(SphericalBeta PROPERTIES ENVIRONMENT_MODIFICATION
         "PATH=path_list_prepend:$<TARGET_FILE_DIR:lfs_core>")
 endif()
