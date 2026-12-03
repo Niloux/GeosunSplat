@@ -76,6 +76,22 @@ namespace lfs::training::kernels {
         bool allow_negative_recovery = true,
         cudaStream_t stream = nullptr);
 
+    // SegmentAndIgnore variant: keeps `keep` pixels updating via dL/d(render) * (1 - alpha), learns `segment` (sky)
+    // pixels directly against gt_image via a smooth delta=0.05 Huber loss, and ignores the `ignore` band.
+    void launch_background_sh_backward_segment_and_ignore(
+        const float* coeffs,
+        int degree,
+        const BackgroundShCamera& camera,
+        const BackgroundShMask& mask,
+        const float* grad_image,
+        const float* alpha,
+        const float* gt_image_f32,
+        const uint8_t* gt_image_u8,
+        float* grad_coeffs,
+        float sky_photo_weight = 1.0f,
+        bool allow_negative_recovery = true,
+        cudaStream_t stream = nullptr);
+
     // One Adam step on state [3, K, 3] (coefficients, first and second moments) from grad [K, 3], which it clears.
     // Adds exact gradients of the convex anchor, Dirichlet l(l+1) smoothness, and 4pi positive-floor hinge regularizers
     // before moment updates. The DC row learns at lr_dc, higher degrees (l >= 1) at lr_rest.

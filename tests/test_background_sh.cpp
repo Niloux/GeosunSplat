@@ -404,3 +404,175 @@ TEST(BackgroundShTest, UndistortedFisheyeRenderUsesPinholeProjection) {
     for (size_t i = 0; i < a.size(); ++i)
         EXPECT_NEAR(a[i], b[i], 1e-6f) << "idx=" << i;
 }
+
+TEST(BackgroundShTest, SegmentAndIgnoreBackwardLearnsSkyAndIgnoresZeroBand) {
+    const auto cam = make_camera(test_rot());
+    const auto dirs = host_directions(*cam);
+    const size_t n = dirs.size();
+
+    std::vector<double> coeffs(48, 0.0);
+    for (size_t i = 0; i < 48; ++i)
+        coeffs[i] = 0.06 * std::cos(static_cast<double>(i) * 1.1 + 0.2);
+    coeffs[0] = 0.7;
+    coeffs[1] = 0.4;
+    coeffs[2] = 0.9;
+
+    BackgroundSH sky_bg(3);
+    sky_bg.set_coefficient_values(std::vector<float>(coeffs.begin(), coeffs.end()));
+    const auto raw = host_raw(dirs, coeffs);
+
+    std::vector<uint8_t> mask_u8(n, 0);
+    std::vector<double> g(3 * n, 0.0), alpha(n, 0.0), gt(3 * n, 0.0);
+    for (size_t p = 0; p < n; ++p) {
+        const int band = static_cast<int>(p % 3);
+        mask_u8[p] = (band == 0) ? 0 : ((band == 1) ? 128 : 255);
+        alpha[p] = 0.2 + 0.1 * static_cast<double>(p % 4);
+        for (int c = 0; c < 3; ++c) {
+            g[c * n + p] = 0.4 * std::sin(static_cast<double>(c * n + p) * 0.41 + 0.3);
+            const double pred = std::max(raw[c * n + p], 0.0);
+            const double delta = ((p + static_cast<size_t>(c)) % 2 == 0) ? 0.18 : -0.02;
+            gt[c * n + p] = std::clamp(pred + delta, 0.0, 1.0);
+        }
+    }
+
+    constexpr double kSkyPhotoWeight = 1.5;
+    constexpr double kDelta = 0.05;
+    auto huber_loss = [&](const double diff) {
+        const double ad = std::abs(diff);
+        return ad <= kDelta ? (0.5 * diff * diff / kDelta) : (ad - 0.5 * kDelta);
+    };
+    const auto eval_loss = [&](const std::vector<double>& cvec) {
+        const auto r = host_raw(dirs, cvec);
+        double loss = 0.0;
+        const double sky_scale = kSkyPhotoWeight / (3.0 * static_cast<double>(n));
+        for (size_t p = 0; p < n; ++p) {
+            if (mask_u8[p] == 255) {
+                for (int c = 0; c < 3; ++c)
+                    loss += g[c * n + p] * (1.0 - alpha[p]) * std::max(r[c * n + p], 0.0);
+            } else if (mask_u8[p] == 128) {
+                for (int c = 0; c < 3; ++c)
+                    loss += sky_scale * huber_loss(std::max(r[c * n + p], 0.0) - gt[c * n + p]);
+            }
+        }
+        return loss;
+    };
+
+    const Tensor grad_t = Tensor::from_vector(
+        std::vector<float>(g.begin(), g.end()), {3, static_cast<size_t>(kH), static_cast<size_t>(kW)}, Device::CUDA);
+    const Tensor alpha_t = Tensor::from_vector(
+        std::vector<float>(alpha.begin(), alpha.end()), {1, static_cast<size_t>(kH), static_cast<size_t>(kW)}, Device::CUDA);
+    const Tensor gt_t = Tensor::from_vector(
+        std::vector<float>(gt.begin(), gt.end()), {3, static_cast<size_t>(kH), static_cast<size_t>(kW)}, Device::CUDA);
+    const Tensor mask_t = Tensor::from_vector(
+        mask_u8, {static_cast<size_t>(kH), static_cast<size_t>(kW)}, Device::CUDA);
+
+    sky_bg.zero_grad();
+    sky_bg.backward_segment_and_ignore(*cam, grad_t, alpha_t, gt_t, mask_t, static_cast<float>(kSkyPhotoWeight));
+    const auto grad = sky_bg.grad().to_vector();
+
+    constexpr double eps = 1e-5;
+    for (size_t i = 0; i < 48; ++i) {
+        auto plus = coeffs, minus = coeffs;
+        plus[i] += eps;
+        minus[i] -= eps;
+        const double fd = (eval_loss(plus) - eval_loss(minus)) / (2.0 * eps);
+        EXPECT_NEAR(grad[i], fd, 1e-4 * std::abs(fd) + 1e-4) << "coeff=" << i;
+    }
+
+    // Zero-band only: non-zero gradients and targets on ignore pixels must yield exact zero gradient.
+    const Tensor all_zero_mask = Tensor::zeros({static_cast<size_t>(kH), static_cast<size_t>(kW)}, Device::CUDA, DataType::UInt8);
+    sky_bg.zero_grad();
+    sky_bg.backward_segment_and_ignore(*cam, grad_t, alpha_t, gt_t, all_zero_mask, static_cast<float>(kSkyPhotoWeight));
+    for (const float gv : sky_bg.grad().to_vector())
+        EXPECT_EQ(gv, 0.0f);
+}
+
+TEST(BackgroundShTest, MaskPriorFitsSkyFromSegmentBandAndFallsBackOnClosedIndoor) {
+    // Heavily occluded forest canopy where unmasked parallax fails, but mask==128 reveals true sky patches.
+    auto views = make_outdoor_views(24, 48, 36);
+    for (size_t i = 0; i < views.size(); ++i) {
+        auto& v = views[i];
+        v.mask_u8.assign(static_cast<size_t>(v.width * v.height), 255);
+        for (int y = 0; y < v.height; ++y) {
+            for (int x = 0; x < v.width; ++x) {
+                const size_t px = static_cast<size_t>(y * v.width + x);
+                if (x < 3 || y >= v.height - 3) {
+                    v.mask_u8[px] = 0;
+                    v.rgb_hwc[px * 3 + 0] = 0.0f;
+                    v.rgb_hwc[px * 3 + 1] = 0.0f;
+                    v.rgb_hwc[px * 3 + 2] = 0.0f;
+                    continue;
+                }
+                double cd[3];
+                sky::camera_ray<double>(sky::kModelPinhole, x, y, v.width, v.height, v.fx, v.fy, v.cx, v.cy, cd);
+                const glm::dvec3 d = glm::normalize(glm::dvec3(
+                    v.rotation_w2c[0] * cd[0] + v.rotation_w2c[3] * cd[1] + v.rotation_w2c[6] * cd[2],
+                    v.rotation_w2c[1] * cd[0] + v.rotation_w2c[4] * cd[1] + v.rotation_w2c[7] * cd[2],
+                    v.rotation_w2c[2] * cd[0] + v.rotation_w2c[5] * cd[1] + v.rotation_w2c[8] * cd[2]));
+                if (-d.y > 0.12) {
+                    if ((x + y) % 5 == 0) {
+                        v.mask_u8[px] = 128;
+                        v.rgb_hwc[px * 3 + 0] = 0.35f;
+                        v.rgb_hwc[px * 3 + 1] = 0.72f;
+                        v.rgb_hwc[px * 3 + 2] = 0.94f;
+                    } else {
+                        const float foliage = (((x ^ y) & 1) ? 0.28f : 0.10f);
+                        v.rgb_hwc[px * 3 + 0] = foliage * 0.7f;
+                        v.rgb_hwc[px * 3 + 1] = foliage;
+                        v.rgb_hwc[px * 3 + 2] = foliage * 0.5f;
+                    }
+                }
+            }
+        }
+    }
+
+    // Without mask_u8, dense foliage defeats the unmasked parallax gate -> closed black.
+    auto unmasked_views = views;
+    for (auto& v : unmasked_views)
+        v.mask_u8.clear();
+    BackgroundSH unmasked_sky(3);
+    EXPECT_TRUE(unmasked_sky.fit_parallax_prior_from_views(unmasked_views).closed_scene);
+
+    // With mask_u8==128, the mask prior recovers the blue sky accurately and stays positive over 4pi.
+    BackgroundSH masked_sky(3);
+    const auto summary = masked_sky.fit_parallax_prior_from_views(views);
+    EXPECT_FALSE(summary.closed_scene);
+    EXPECT_FALSE(masked_sky.is_closed_black());
+    EXPECT_GT(summary.stage2_bins, 4);
+    EXPECT_GT(min_raw_4pi(masked_sky.coefficient_values()), 0.0);
+
+    const auto cam = make_camera(test_rot());
+    Tensor rendered;
+    masked_sky.render(*cam, rendered);
+    const auto px_out = rendered.cpu().to_vector();
+    const size_t np = static_cast<size_t>(kW * kH);
+    const auto dirs = host_directions(*cam);
+    int checked = 0;
+    for (size_t p = 0; p < np; ++p) {
+        if (-dirs[p].y > 0.25) {
+            EXPECT_NEAR(px_out[0 * np + p], 0.35f, 0.12f);
+            EXPECT_NEAR(px_out[1 * np + p], 0.72f, 0.12f);
+            EXPECT_NEAR(px_out[2 * np + p], 0.94f, 0.12f);
+            ++checked;
+        }
+    }
+    EXPECT_GT(checked, 0);
+
+    // Indoor views with only {0, 255} masks and textured walls fall back to closed black.
+    auto indoor = unmasked_views;
+    for (size_t i = 0; i < indoor.size(); ++i) {
+        indoor[i].mask_u8.assign(static_cast<size_t>(indoor[i].width * indoor[i].height), 255);
+        for (size_t p = 0; p < indoor[i].rgb_hwc.size(); p += 3) {
+            const float pat = (((p / 3 + i * 5) & 1u) ? 0.38f : 0.14f);
+            indoor[i].rgb_hwc[p + 0] = pat;
+            indoor[i].rgb_hwc[p + 1] = pat;
+            indoor[i].rgb_hwc[p + 2] = pat;
+            if ((p / 3) % 7 == 0)
+                indoor[i].mask_u8[p / 3] = 0;
+        }
+    }
+    BackgroundSH indoor_sky(3);
+    const auto indoor_summary = indoor_sky.fit_parallax_prior_from_views(indoor);
+    EXPECT_TRUE(indoor_summary.closed_scene);
+    EXPECT_TRUE(indoor_sky.is_closed_black());
+}

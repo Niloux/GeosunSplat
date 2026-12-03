@@ -4438,7 +4438,9 @@ namespace lfs::training {
             if (params_.optimization.bg_mode == lfs::core::param::BackgroundMode::Skybox) {
                 auto& sky = ensure_skybox();
                 if (!params_.resume_checkpoint.has_value() && !params_.resume_project.has_value() && train_dataset_) {
-                    sky.fit_parallax_prior(train_dataset_->get_cameras());
+                    sky.fit_parallax_prior(
+                        train_dataset_->get_cameras(),
+                        params_.optimization.mask_mode == lfs::core::param::MaskMode::SegmentAndIgnore);
                 }
                 publish_skybox_snapshot();
             }
@@ -5232,6 +5234,17 @@ namespace lfs::training {
     void Trainer::apply_param_side_effects(
         const lfs::core::param::TrainingParameters& params,
         const bool bg_image_path_changed) {
+        // Fit any newly created skybox prior outside render_mutex_ so image/mask disk I/O
+        // does not stall the viewport render thread.
+        std::unique_ptr<BackgroundSH> new_skybox;
+        if (initialized_ && params.optimization.bg_mode == lfs::core::param::BackgroundMode::Skybox &&
+            !skybox_ && train_dataset_) {
+            new_skybox = std::make_unique<BackgroundSH>();
+            new_skybox->fit_parallax_prior(
+                train_dataset_->get_cameras(),
+                params.optimization.mask_mode == lfs::core::param::MaskMode::SegmentAndIgnore);
+        }
+
         // Metrics render under render_mutex_ shared and read background_ directly.
         // Publish the parameter-dependent tensors as one exclusive update.
         const std::unique_lock<std::shared_mutex> render_lock(render_mutex_);
@@ -5243,7 +5256,10 @@ namespace lfs::training {
         }
         // A sky learned earlier in the run is kept when the mode switches away and back.
         if (initialized_ && params.optimization.bg_mode == lfs::core::param::BackgroundMode::Skybox) {
-            (void)ensure_skybox();
+            if (!skybox_ && new_skybox)
+                skybox_ = std::move(new_skybox);
+            else
+                (void)ensure_skybox();
             publish_skybox_snapshot();
         } else {
             skybox_bg_buffer_ = {};
@@ -7837,19 +7853,17 @@ namespace lfs::training {
     std::optional<BackgroundSHMask> Trainer::skybox_segment_mask(
         lfs::core::Camera& camera, const lfs::core::param::OptimizationParameters& opt) {
         using lfs::core::param::MaskMode;
-        if (opt.mask_mode != MaskMode::Segment && opt.mask_mode != MaskMode::SegmentAndIgnore)
+        if (opt.mask_mode != MaskMode::Segment)
             return std::nullopt;
         if (!camera.has_mask() && !(opt.use_alpha_as_mask && camera.has_alpha()))
             return std::nullopt;
         auto mask = !composite_target_alpha_ && pipelined_mask_.is_valid() && pipelined_mask_.numel() > 0
                         ? pipelined_mask_
                         : camera.load_and_get_mask(params_.dataset.resize_factor, params_.dataset.max_width,
-                                                   opt.invert_masks, opt.mask_threshold,
-                                                   opt.mask_mode != MaskMode::SegmentAndIgnore);
+                                                   opt.invert_masks, opt.mask_threshold, true);
         if (!mask.is_valid() || mask.numel() == 0)
             return std::nullopt;
-        return BackgroundSHMask{.mask = std::move(mask),
-                                .segment_and_ignore = opt.mask_mode == MaskMode::SegmentAndIgnore};
+        return BackgroundSHMask{.mask = std::move(mask), .segment_and_ignore = false};
     }
 
     lfs::core::Tensor Trainer::get_skybox_background_for_camera(const lfs::core::Camera& camera, const int iteration,
@@ -8463,6 +8477,15 @@ namespace lfs::training {
                             use_pixel_error_densification && !in_sparsification && !step_params.colors_only &&
                             iter < static_cast<int>(step_params.stop_refine)
                         ? step_params.gut_vis_opacity_entropy_reg * vis_ramp
+                        : 0.0f;
+                const float gut_sky_nullspace_weight =
+                    run_gut_gaussian_backward && !in_popspa && !in_sparsification &&
+                            core::param::is_mrnf_strategy(step_params.strategy) &&
+                            !step_params.colors_only &&
+                            iter < static_cast<int>(step_params.stop_refine) &&
+                            skybox_learns && skybox_ && step_params.sky_nullspace_reg > 0.0f &&
+                            skybox_->values().is_valid()
+                        ? step_params.sky_nullspace_reg * vis_ramp
                         : 0.0f;
                 lfs::core::Tensor gut_view_compensation;
                 if (gut_visible_opacity_weight > 0.0f && step_params.mip_filter) {
@@ -10529,7 +10552,14 @@ namespace lfs::training {
                             nvtxRangePush("skybox_backward");
                             LFS_VRAM_SCOPE("train.skybox_background.backward");
                             LOG_VRAM_DIFF("train.skybox_background.backward");
-                            skybox_->backward(*cam, raster_grad, output.alpha, skybox_mask ? &*skybox_mask : nullptr);
+                            if (step_params.mask_mode == lfs::core::param::MaskMode::SegmentAndIgnore &&
+                                use_mask && mask_tile.is_valid() && gt_tile.is_valid()) {
+                                skybox_->backward_segment_and_ignore(*cam, raster_grad, output.alpha, gt_tile,
+                                                                     mask_tile);
+                            } else {
+                                skybox_->backward(*cam, raster_grad, output.alpha,
+                                                  skybox_mask ? &*skybox_mask : nullptr);
+                            }
                             skybox_grad_accumulated = true;
                             nvtxRangePop();
                         }
@@ -10765,7 +10795,7 @@ namespace lfs::training {
                         // GUT's backward leaves plain optimizer gradients: add the per-splat terms FastGS fuses.
                         auto& model = strategy_->get_model();
                         const int n = static_cast<int>(model.size());
-                        if (gut_visible_opacity_weight > 0.0f && n > 0) {
+                        if ((gut_visible_opacity_weight > 0.0f || gut_sky_nullspace_weight > 0.0f) && n > 0) {
                             // Read the combined view coverage before MRNF folds and clears it.
                             const auto* coverage = model.densification_rows(n).weight;
                             const float img_w = static_cast<float>(cam->image_width());
@@ -10773,9 +10803,12 @@ namespace lfs::training {
                             const float inv_image_area =
                                 (img_w > 0.0f && img_h > 0.0f) ? (1.0f / (img_w * img_h)) : 0.0f;
                             if (coverage && inv_image_area > 0.0f) {
-                                if (iter == kVisRegStartIter + 1)
+                                if (gut_visible_opacity_weight > 0.0f && iter == kVisRegStartIter + 1)
                                     LOG_INFO("GUT visible opacity regularization active (target weight {:.3g})",
                                              step_params.gut_vis_opacity_entropy_reg);
+                                if (gut_sky_nullspace_weight > 0.0f && iter == kVisRegStartIter + 1)
+                                    LOG_INFO("GUT sky-nullspace regularization active (target weight {:.3g})",
+                                             step_params.sky_nullspace_reg);
                                 const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
                                 auto& opacity_grad = gaussian_optimizer.get_grad(ParamType::Opacity);
                                 model.opacity_raw().sync_to_stream(stream);
@@ -10783,11 +10816,33 @@ namespace lfs::training {
                                 if (gut_view_compensation.is_valid())
                                     gut_view_compensation.sync_to_stream(stream);
                                 opacity_grad.sync_to_stream(stream);
+                                kernels::GutSkyNullspaceRegularization sky_reg;
+                                if (gut_sky_nullspace_weight > 0.0f && model.means().is_valid() &&
+                                    model.sh0().is_valid() && cam->cam_position().is_valid()) {
+                                    auto& sh0 = model.sh0();
+                                    model.means().sync_to_stream(stream);
+                                    sh0.sync_to_stream(stream);
+                                    cam->cam_position().sync_to_stream(stream);
+                                    skybox_->values().sync_to_stream(stream);
+                                    const auto& sky_up = skybox_->up_axis();
+                                    sky_reg = {
+                                        .means = model.means().ptr<float>(),
+                                        .sh0 = sh0.ptr<float>(),
+                                        .sh0_stride = static_cast<int>(sh0.numel() / static_cast<size_t>(n)),
+                                        .cam_position = cam->cam_position_ptr(),
+                                        .sky_sh_coeffs = skybox_->values().ptr<float>(),
+                                        .sky_sh_degree = skybox_->degree(),
+                                        .sky_up_x = sky_up[0],
+                                        .sky_up_y = sky_up[1],
+                                        .sky_up_z = sky_up[2],
+                                        .weight = gut_sky_nullspace_weight,
+                                    };
+                                }
                                 kernels::launch_gut_visible_opacity_regularization(
                                     model.opacity_raw().ptr<float>(), coverage,
                                     gut_view_compensation.is_valid() ? gut_view_compensation.ptr<float>() : nullptr,
                                     opacity_grad.ptr<float>(), n, gut_visible_opacity_weight,
-                                    inv_image_area, stream);
+                                    inv_image_area, stream, sky_reg);
                                 opacity_grad.set_stream(stream);
                             }
                         }

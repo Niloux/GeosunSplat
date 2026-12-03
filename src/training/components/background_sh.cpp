@@ -157,10 +157,17 @@ namespace lfs::training {
             glm::vec3 mu{0.0f};
         };
 
+        struct SkyMaskBinRecord {
+            int bin = 0;
+            glm::dvec3 sum_rgb{0.0};
+            int count = 0;
+        };
+
         struct CameraBinSummary {
             glm::dvec3 cam_center{0.0};
             std::vector<int> obs_bins;
             std::vector<SmoothBinRecord> smooth_bins;
+            std::vector<SkyMaskBinRecord> sky_mask_bins;
             std::vector<float> val_samples;
             bool valid = false;
         };
@@ -170,7 +177,8 @@ namespace lfs::training {
             const glm::dvec3& cam_center,
             const double fx, const double fy, const double cx, const double cy,
             const int model, const int width, const int height,
-            const float* rgb_hwc, const UpFrame& frame) {
+            const float* rgb_hwc, const UpFrame& frame,
+            const uint8_t* mask_u8 = nullptr) {
             CameraBinSummary summary;
             summary.cam_center = cam_center;
             const bool needs_focal = model != sky::kModelOrtho && model != sky::kModelEquirectangular;
@@ -184,6 +192,8 @@ namespace lfs::training {
             std::array<int, kParallaxBins> cnt{};
             std::array<int, kParallaxBins> cnt_s{};
             std::array<glm::dvec3, kParallaxBins> sum_s{};
+            std::array<int, kParallaxBins> cnt_sky{};
+            std::array<glm::dvec3, kParallaxBins> sum_sky{};
             summary.val_samples.reserve(static_cast<size_t>(width * height) / 16 + 1);
             size_t valid_pixel_idx = 0;
 
@@ -195,6 +205,10 @@ namespace lfs::training {
                         if (std::hypot(u, v) >= fisheye_max_theta)
                             continue;
                     }
+                    const size_t px_idx = static_cast<size_t>(y) * static_cast<size_t>(width) + static_cast<size_t>(x);
+                    const uint8_t mv = mask_u8 != nullptr ? mask_u8[px_idx] : 255;
+                    if (mask_u8 != nullptr && mv < 128)
+                        continue;
 
                     double cam_dir[3];
                     sky::camera_ray<double>(model, x, y, width, height, fx, fy, cx, cy, cam_dir);
@@ -203,7 +217,7 @@ namespace lfs::training {
                         r_w2c[1] * cam_dir[0] + r_w2c[4] * cam_dir[1] + r_w2c[7] * cam_dir[2],
                         r_w2c[2] * cam_dir[0] + r_w2c[5] * cam_dir[1] + r_w2c[8] * cam_dir[2]));
 
-                    const size_t base = (static_cast<size_t>(y) * static_cast<size_t>(width) + static_cast<size_t>(x)) * 3;
+                    const size_t base = px_idx * 3;
                     const glm::dvec3 rgb(rgb_hwc[base + 0], rgb_hwc[base + 1], rgb_hwc[base + 2]);
                     if ((valid_pixel_idx++ & 15u) == 0u)
                         summary.val_samples.push_back(static_cast<float>(std::max({rgb.r, rgb.g, rgb.b})));
@@ -236,21 +250,34 @@ namespace lfs::training {
                         ++cnt_s[bidx];
                         sum_s[bidx] += rgb;
                     }
+                    if (mask_u8 != nullptr && mv <= 250) {
+                        ++cnt_sky[bidx];
+                        sum_sky[bidx] += rgb;
+                    }
                 }
             }
 
             summary.obs_bins.reserve(256);
             summary.smooth_bins.reserve(128);
+            summary.sky_mask_bins.reserve(128);
             for (int b = 0; b < kParallaxBins; ++b) {
-                const int c = cnt[static_cast<size_t>(b)];
+                const size_t bu = static_cast<size_t>(b);
+                if (cnt_sky[bu] > 0) {
+                    summary.sky_mask_bins.push_back(SkyMaskBinRecord{
+                        .bin = b,
+                        .sum_rgb = sum_sky[bu],
+                        .count = cnt_sky[bu],
+                    });
+                }
+                const int c = cnt[bu];
                 if (c <= 0)
                     continue;
                 summary.obs_bins.push_back(b);
-                const int cs = cnt_s[static_cast<size_t>(b)];
+                const int cs = cnt_s[bu];
                 if (cs >= 2 && static_cast<double>(cs) >= 0.4 * static_cast<double>(c)) {
                     summary.smooth_bins.push_back(SmoothBinRecord{
                         .bin = b,
-                        .mu = glm::vec3(sum_s[static_cast<size_t>(b)] / static_cast<double>(cs)),
+                        .mu = glm::vec3(sum_s[bu] / static_cast<double>(cs)),
                     });
                 }
             }
@@ -277,6 +304,7 @@ namespace lfs::training {
         struct ParallaxFitSolveResult {
             std::vector<float> coeffs;
             ParallaxFitSummary summary{};
+            bool used_sky_masks = false;
         };
 
         [[nodiscard]] ParallaxFitSolveResult solve_parallax_bins(
@@ -326,6 +354,9 @@ namespace lfs::training {
             };
             std::vector<std::vector<Stage2Obs>> stage2_records(kParallaxBins);
             std::vector<double> val_samples;
+            std::array<int, kParallaxBins> sky_mask_cnt{};
+            std::array<glm::dvec3, kParallaxBins> sky_mask_sum{};
+            size_t total_sky_mask_pixels = 0;
 
             for (const auto& s : summaries) {
                 if (!s.valid)
@@ -334,6 +365,12 @@ namespace lfs::training {
                 val_samples.insert(val_samples.end(), s.val_samples.begin(), s.val_samples.end());
                 for (const int b : s.obs_bins)
                     ++cam_cnt[static_cast<size_t>(b)];
+                for (const auto& rec : s.sky_mask_bins) {
+                    const size_t b = static_cast<size_t>(rec.bin);
+                    sky_mask_cnt[b] += rec.count;
+                    sky_mask_sum[b] += rec.sum_rgb;
+                    total_sky_mask_pixels += static_cast<size_t>(rec.count);
+                }
                 for (const auto& rec : s.smooth_bins) {
                     const size_t b = static_cast<size_t>(rec.bin);
                     const glm::dvec3 m(rec.mu);
@@ -350,6 +387,53 @@ namespace lfs::training {
 
             if (val_samples.empty() || result.summary.views_used == 0) {
                 set_closed_scene();
+                return result;
+            }
+
+            constexpr std::array<double, sky::kMaxCoeffs> kDirichletPen{
+                0.0, 2.0, 2.0, 2.0, 6.0, 6.0, 6.0, 6.0, 6.0, 12.0, 12.0, 12.0, 12.0, 12.0, 12.0, 12.0};
+
+            int populated_sky_mask_bins = 0;
+            double mask_sum_wd = 0.0;
+            double mask_lower_omega = 0.0;
+            for (size_t b = 0; b < kParallaxBins; ++b) {
+                if (sky_mask_cnt[b] > 0) {
+                    ++populated_sky_mask_bins;
+                    mask_sum_wd += bin_omega[b];
+                }
+                if (bin_el_deg[b] < -20.0)
+                    mask_lower_omega += bin_omega[b];
+            }
+            if (total_sky_mask_pixels >= 64 && populated_sky_mask_bins >= 4 && mask_sum_wd > 0.0) {
+                std::vector<double> A(static_cast<size_t>(k_count * k_count), 0.0);
+                std::vector<double> rhs(static_cast<size_t>(k_count * 3), 0.0);
+                const double lower_scale = (mask_lower_omega > 0.0) ? (0.008 * mask_sum_wd / mask_lower_omega) : 0.0;
+                for (size_t b = 0; b < kParallaxBins; ++b) {
+                    if (sky_mask_cnt[b] > 0) {
+                        const glm::dvec3 mean_rgb = sky_mask_sum[b] / static_cast<double>(sky_mask_cnt[b]);
+                        accumulate_sh_normal_eqs(A, rhs, k_count, bin_dirs[b], bin_omega[b], mean_rgb);
+                    } else if (bin_el_deg[b] < -20.0 && lower_scale > 0.0) {
+                        accumulate_sh_normal_eqs(A, rhs, k_count, bin_dirs[b], lower_scale * bin_omega[b],
+                                                 glm::dvec3(0.20));
+                    }
+                }
+                for (int i = 0; i < k_count; ++i) {
+                    for (int j = 0; j < i; ++j)
+                        A[static_cast<size_t>(j * k_count + i)] = A[static_cast<size_t>(i * k_count + j)];
+                    A[static_cast<size_t>(i * k_count + i)] +=
+                        2.5e-4 * mask_sum_wd * kDirichletPen[static_cast<size_t>(i)];
+                }
+                std::vector<double> solved;
+                if (!solve_spd_cholesky(k_count, A, rhs, solved)) {
+                    set_closed_scene();
+                    return result;
+                }
+                for (size_t i = 0; i < solved.size(); ++i)
+                    result.coeffs[i] = static_cast<float>(solved[i]);
+                result.summary.stage2_bins = populated_sky_mask_bins;
+                result.summary.stage2_sky_fraction = static_cast<float>(mask_sum_wd / tot_omega);
+                result.summary.closed_scene = false;
+                result.used_sky_masks = true;
                 return result;
             }
 
@@ -463,8 +547,6 @@ namespace lfs::training {
                 return result;
             }
 
-            constexpr std::array<double, sky::kMaxCoeffs> kDirichletPen{
-                0.0, 2.0, 2.0, 2.0, 6.0, 6.0, 6.0, 6.0, 6.0, 12.0, 12.0, 12.0, 12.0, 12.0, 12.0, 12.0};
             std::vector<double> A(static_cast<size_t>(k_count * k_count), 0.0);
             std::vector<double> rhs(static_cast<size_t>(k_count * 3), 0.0);
             const double lower_scale = (lower_omega > 0.0) ? (0.008 * sum_wd / lower_omega) : 0.0;
@@ -519,10 +601,12 @@ namespace lfs::training {
             return true;
         }
 
-        [[nodiscard]] std::vector<size_t> select_parallax_indices(const size_t total) {
-            const size_t stride = total > kParallaxMaxTrainImgs ? std::max<size_t>(1, total / kParallaxMaxTrainImgs) : 1;
+        [[nodiscard]] std::vector<size_t> select_parallax_indices(const size_t total,
+                                                                  const size_t max_views = kParallaxMaxTrainImgs) {
+            const size_t cap = std::max<size_t>(1, max_views);
+            const size_t stride = total > cap ? std::max<size_t>(1, total / cap) : 1;
             std::vector<size_t> selected;
-            selected.reserve(std::min(total, kParallaxMaxTrainImgs + 1));
+            selected.reserve(std::min(total, cap + 1));
             for (size_t i = 0; i < total; i += stride)
                 selected.push_back(i);
             return selected;
@@ -643,9 +727,11 @@ namespace lfs::training {
             const auto& v = views[selected[idx]];
             if (v.width <= 0 || v.height <= 0 || v.rgb_hwc.size() < static_cast<size_t>(v.width * v.height * 3))
                 continue;
+            const size_t n_px = static_cast<size_t>(v.width) * static_cast<size_t>(v.height);
+            const uint8_t* mask_ptr = v.mask_u8.size() >= n_px ? v.mask_u8.data() : nullptr;
             summaries[idx] = bin_single_view(
                 v.rotation_w2c, {v.cam_center[0], v.cam_center[1], v.cam_center[2]},
-                v.fx, v.fy, v.cx, v.cy, v.model, v.width, v.height, v.rgb_hwc.data(), frame);
+                v.fx, v.fy, v.cx, v.cy, v.model, v.width, v.height, v.rgb_hwc.data(), frame, mask_ptr);
         }
 
         const auto solved = solve_parallax_bins(summaries, frame, r_orb, degree_);
@@ -660,7 +746,8 @@ namespace lfs::training {
                                               solved.coeffs.data(), solved.coeffs.size(), num_coeffs());
 
         const double elapsed_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-        LOG_INFO("Sky parallax prior: {} views, s1={} ({:.2f}%), s2={} ({:.1f}%), closed={}, elapsed={:.0f}ms",
+        LOG_INFO("{}: {} views, s1={} ({:.2f}%), s2={} ({:.1f}%), closed={}, elapsed={:.0f}ms",
+                 solved.used_sky_masks ? "Sky mask prior" : "Sky parallax prior",
                  solved.summary.views_used, solved.summary.stage1_bins,
                  solved.summary.stage1_sky_fraction * 100.0f, solved.summary.stage2_bins,
                  solved.summary.stage2_sky_fraction * 100.0f, solved.summary.closed_scene, elapsed_ms);
@@ -668,9 +755,11 @@ namespace lfs::training {
     }
 
     ParallaxFitSummary BackgroundSH::fit_parallax_prior(
-        const std::vector<std::shared_ptr<lfs::core::Camera>>& cameras) {
+        const std::vector<std::shared_ptr<lfs::core::Camera>>& cameras,
+        const bool use_segment_sky_masks) {
         struct CameraJob {
             std::filesystem::path image_path;
+            std::filesystem::path mask_path;
             std::array<double, 9> r_w2c{};
             glm::dvec3 cam_center{0.0};
             double fx = 0.0, fy = 0.0, cx = 0.0, cy = 0.0;
@@ -692,6 +781,9 @@ namespace lfs::training {
                 continue;
 
             CameraJob job{.image_path = cam->image_path(),
+                          .mask_path = (use_segment_sky_masks && cam->has_mask() && !cam->mask_path().empty())
+                                           ? cam->mask_path()
+                                           : std::filesystem::path{},
                           .fx = cam->focal_x(),
                           .fy = cam->focal_y(),
                           .cx = cam->center_x(),
@@ -706,7 +798,8 @@ namespace lfs::training {
             jobs.push_back(std::move(job));
         }
 
-        const auto selected = select_parallax_indices(jobs.size());
+        const size_t max_views = use_segment_sky_masks ? std::min<size_t>(kParallaxMaxTrainImgs, 128) : kParallaxMaxTrainImgs;
+        const auto selected = select_parallax_indices(jobs.size(), max_views);
         std::vector<ParallaxViewInput> decoded(selected.size());
         std::atomic<size_t> next_index{0};
         const size_t num_workers = std::min<size_t>(
@@ -743,6 +836,31 @@ namespace lfs::training {
                     for (size_t i = 0; i < n_elems; ++i)
                         out.rgb_hwc[i] = static_cast<float>(raw_u8[i]) * kInv255;
                     lfs::core::free_image(raw_u8);
+
+                    if (use_segment_sky_masks && !job.mask_path.empty() && lfs::core::native_fs::exists(job.mask_path)) {
+                        try {
+                            auto [mask_raw, mw, mh, mch] = lfs::core::load_image(job.mask_path, -1, 0);
+                            if (mask_raw && mw > 0 && mh > 0 && mch >= 1) {
+                                out.mask_u8.resize(static_cast<size_t>(w) * static_cast<size_t>(h));
+                                for (int y = 0; y < h; ++y) {
+                                    const int my = std::min(mh - 1, (y * mh) / h);
+                                    for (int x = 0; x < w; ++x) {
+                                        const int mx = std::min(mw - 1, (x * mw) / w);
+                                        const size_t src_idx =
+                                            (static_cast<size_t>(my) * static_cast<size_t>(mw) + static_cast<size_t>(mx)) *
+                                            static_cast<size_t>(mch);
+                                        out.mask_u8[static_cast<size_t>(y) * static_cast<size_t>(w) +
+                                                    static_cast<size_t>(x)] = mask_raw[src_idx];
+                                    }
+                                }
+                            }
+                            if (mask_raw)
+                                lfs::core::free_image(mask_raw);
+                        } catch (const std::exception& me) {
+                            LOG_DEBUG("Sky mask prior: skipping mask '{}': {}",
+                                      lfs::core::path_to_utf8(job.mask_path), me.what());
+                        }
+                    }
                 } catch (const std::exception& e) {
                     LOG_DEBUG("Sky parallax prior: skipping '{}': {}", lfs::core::path_to_utf8(job.image_path), e.what());
                 }
@@ -816,6 +934,49 @@ namespace lfs::training {
         kernels::launch_background_sh_backward(values_.ptr<float>(), degree_, view, kernel_mask,
                                                grad_in.ptr<float>(), alpha_in.ptr<float>(), grad_.ptr<float>(),
                                                !closed_black_, stream);
+    }
+
+    void BackgroundSH::backward_segment_and_ignore(const lfs::core::Camera& camera, const Tensor& grad_image,
+                                                   const Tensor& alpha, const Tensor& gt_image,
+                                                   const Tensor& mask, const float sky_photo_weight) {
+        const auto view = sky_camera(camera);
+        const auto height = static_cast<size_t>(view.height);
+        const auto width = static_cast<size_t>(view.width);
+        const lfs::core::TensorShape img_shape{3, height, width};
+        const bool alpha_shape_ok =
+            alpha.shape() == lfs::core::TensorShape{1, height, width} ||
+            alpha.shape() == lfs::core::TensorShape{height, width};
+        LFS_ASSERT_MSG(grad_image.is_valid() && grad_image.device() == Device::CUDA &&
+                           grad_image.dtype() == DataType::Float32 && grad_image.shape() == img_shape,
+                       "sky backward needs a CUDA [3, H, W] Float32 image gradient of the render");
+        LFS_ASSERT_MSG(alpha.is_valid() && alpha.device() == Device::CUDA &&
+                           alpha.dtype() == DataType::Float32 && alpha_shape_ok,
+                       "sky backward needs a CUDA [1, H, W] or [H, W] Float32 alpha of the render");
+        LFS_ASSERT_MSG(gt_image.is_valid() && gt_image.device() == Device::CUDA &&
+                           (gt_image.dtype() == DataType::Float32 || gt_image.dtype() == DataType::UInt8) &&
+                           gt_image.shape() == img_shape,
+                       "sky backward needs a CUDA [3, H, W] Float32 or UInt8 target image");
+        const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
+        make_home(grad_, stream);
+        camera.world_view_transform().sync_to_stream(stream);
+        values_.sync_to_stream(stream);
+        const Tensor grad_in = contiguous_on(grad_image, stream);
+        const Tensor alpha_in = contiguous_on(alpha, stream);
+        const Tensor gt_in = contiguous_on(gt_image, stream);
+        const BackgroundSHMask mask_desc{.mask = mask, .segment_and_ignore = true};
+        Tensor mask_storage;
+        const auto kernel_mask = sky_mask(&mask_desc, height, width, mask_storage, stream);
+        if (!kernel_mask.mask_f32 && !kernel_mask.mask_u8) {
+            kernels::launch_background_sh_backward(values_.ptr<float>(), degree_, view, kernel_mask,
+                                                   grad_in.ptr<float>(), alpha_in.ptr<float>(), grad_.ptr<float>(),
+                                                   !closed_black_, stream);
+            return;
+        }
+        const float* gt_f32 = gt_in.dtype() == DataType::Float32 ? gt_in.ptr<float>() : nullptr;
+        const uint8_t* gt_u8 = gt_in.dtype() == DataType::UInt8 ? gt_in.ptr<uint8_t>() : nullptr;
+        kernels::launch_background_sh_backward_segment_and_ignore(
+            values_.ptr<float>(), degree_, view, kernel_mask, grad_in.ptr<float>(), alpha_in.ptr<float>(),
+            gt_f32, gt_u8, grad_.ptr<float>(), sky_photo_weight, !closed_black_, stream);
     }
 
     void BackgroundSH::step() {

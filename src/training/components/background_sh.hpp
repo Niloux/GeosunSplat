@@ -48,7 +48,8 @@ namespace lfs::training {
         int model = 0; // lfs::core::CameraModelType
         int width = 0;
         int height = 0;
-        std::vector<float> rgb_hwc; // [height * width * 3] float32 in [0, 1]
+        std::vector<float> rgb_hwc;   // [height * width * 3] float32 in [0, 1]
+        std::vector<uint8_t> mask_u8; // optional [height * width] SegmentAndIgnore mask
     };
 
     struct ParallaxFitSummary {
@@ -86,7 +87,8 @@ namespace lfs::training {
 
         explicit BackgroundSH(int degree = kMaxDegree, BackgroundSHConfig config = {});
 
-        ParallaxFitSummary fit_parallax_prior(const std::vector<std::shared_ptr<lfs::core::Camera>>& cameras);
+        ParallaxFitSummary fit_parallax_prior(const std::vector<std::shared_ptr<lfs::core::Camera>>& cameras,
+                                              bool use_segment_sky_masks = false);
         ParallaxFitSummary fit_parallax_prior_from_views(const std::vector<ParallaxViewInput>& views);
 
         void render(const lfs::core::Camera& camera, lfs::core::Tensor& out,
@@ -95,6 +97,10 @@ namespace lfs::training {
 
         void backward(const lfs::core::Camera& camera, const lfs::core::Tensor& grad_image,
                       const lfs::core::Tensor& alpha, const BackgroundSHMask* mask = nullptr);
+
+        void backward_segment_and_ignore(const lfs::core::Camera& camera, const lfs::core::Tensor& grad_image,
+                                         const lfs::core::Tensor& alpha, const lfs::core::Tensor& gt_image,
+                                         const lfs::core::Tensor& mask, float sky_photo_weight = 1.0f);
 
         void step();
         void zero_grad();

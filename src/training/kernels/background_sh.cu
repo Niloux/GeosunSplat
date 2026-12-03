@@ -40,6 +40,33 @@ namespace lfs::training::kernels {
             return 0.0f;
         }
 
+        enum class SegmentIgnoreBand : uint8_t {
+            Ignore = 0,
+            Sky = 1,
+            Keep = 2,
+        };
+
+        __device__ __forceinline__ SegmentIgnoreBand classify_segment_and_ignore(
+            const BackgroundShMask& mask, const size_t idx) {
+            if (mask.mask_u8 != nullptr) {
+                const uint8_t value = mask.mask_u8[idx];
+                if (value > 250)
+                    return SegmentIgnoreBand::Keep;
+                if (value >= 128)
+                    return SegmentIgnoreBand::Sky;
+                return SegmentIgnoreBand::Ignore;
+            }
+            if (mask.mask_f32 != nullptr) {
+                const float value = mask.mask_f32[idx];
+                if (value > kMaskKeepMin)
+                    return SegmentIgnoreBand::Keep;
+                if (value >= kMaskSegmentMin)
+                    return SegmentIgnoreBand::Sky;
+                return SegmentIgnoreBand::Ignore;
+            }
+            return SegmentIgnoreBand::Ignore;
+        }
+
         // Unit world direction of the ray through pixel idx and the basis there.
         template <int Degree>
         __device__ __forceinline__ void pixel_basis(const BackgroundShCamera& camera, const float* w2c,
@@ -177,6 +204,112 @@ namespace lfs::training::kernels {
             }
         }
 
+        template <int Degree>
+        __global__ void __launch_bounds__(kThreads) background_sh_backward_segment_and_ignore_kernel(
+            const float* __restrict__ coeffs,
+            const BackgroundShCamera camera,
+            const BackgroundShMask mask,
+            const float* __restrict__ grad_image,
+            const float* __restrict__ alpha,
+            const float* __restrict__ gt_image_f32,
+            const uint8_t* __restrict__ gt_image_u8,
+            float* __restrict__ grad_coeffs,
+            const float sky_photo_weight,
+            const bool allow_negative_recovery) {
+            constexpr int K = sky::num_coeffs(Degree);
+            constexpr int V = 3 * K;
+            __shared__ float shared_coeffs[V];
+            __shared__ float shared_w2c[12];
+            __shared__ float partial[kWarps][V];
+            for (int i = threadIdx.x; i < V; i += blockDim.x)
+                shared_coeffs[i] = coeffs[i];
+            for (int i = threadIdx.x; i < 12; i += blockDim.x)
+                shared_w2c[i] = camera.world_to_camera[i];
+            __syncthreads();
+
+            float acc[V];
+#pragma unroll
+            for (int i = 0; i < V; ++i)
+                acc[i] = 0.0f;
+
+            const size_t n = static_cast<size_t>(camera.width) * static_cast<size_t>(camera.height);
+            const size_t stride = static_cast<size_t>(blockDim.x) * static_cast<size_t>(gridDim.x);
+            const float sky_scale = sky_photo_weight / (3.0f * static_cast<float>(n));
+            for (size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; idx < n; idx += stride) {
+                const auto band = classify_segment_and_ignore(mask, idx);
+                if (band == SegmentIgnoreBand::Ignore)
+                    continue;
+
+                if (band == SegmentIgnoreBand::Keep) {
+                    const float photo_w = fmaxf(1.0f - alpha[idx], 0.0f);
+                    if (!(photo_w > 0.0f))
+                        continue;
+                    float photo_g[3];
+#pragma unroll
+                    for (int c = 0; c < 3; ++c)
+                        photo_g[c] = photo_w * grad_image[static_cast<size_t>(c) * n + idx];
+                    if (photo_g[0] == 0.0f && photo_g[1] == 0.0f && photo_g[2] == 0.0f)
+                        continue;
+                    float basis[K];
+                    pixel_basis<Degree>(camera, shared_w2c, idx, basis);
+                    float g[3];
+#pragma unroll
+                    for (int c = 0; c < 3; ++c) {
+                        const float raw_c = sky_channel<Degree>(shared_coeffs, basis, c);
+                        g[c] = (raw_c > 0.0f || (allow_negative_recovery && photo_g[c] < 0.0f)) ? photo_g[c] : 0.0f;
+                    }
+#pragma unroll
+                    for (int k = 0; k < K; ++k) {
+#pragma unroll
+                        for (int c = 0; c < 3; ++c)
+                            acc[3 * k + c] = fmaf(g[c], basis[k], acc[3 * k + c]);
+                    }
+                } else {
+                    if (!(sky_photo_weight > 0.0f) || (gt_image_f32 == nullptr && gt_image_u8 == nullptr))
+                        continue;
+                    float basis[K];
+                    pixel_basis<Degree>(camera, shared_w2c, idx, basis);
+                    float g[3];
+#pragma unroll
+                    for (int c = 0; c < 3; ++c) {
+                        const size_t at = static_cast<size_t>(c) * n + idx;
+                        const float raw_c = sky_channel<Degree>(shared_coeffs, basis, c);
+                        const float pred_c = fmaxf(raw_c, 0.0f);
+                        const float target_c = gt_image_f32 != nullptr
+                                                   ? gt_image_f32[at]
+                                                   : static_cast<float>(gt_image_u8[at]) * (1.0f / 255.0f);
+                        const float diff = pred_c - target_c;
+                        const float huber = fabsf(diff) <= 0.05f ? (diff * 20.0f) : (diff > 0.0f ? 1.0f : -1.0f);
+                        const float photo_g = huber * sky_scale;
+                        g[c] = (raw_c > 0.0f || (allow_negative_recovery && photo_g < 0.0f)) ? photo_g : 0.0f;
+                    }
+#pragma unroll
+                    for (int k = 0; k < K; ++k) {
+#pragma unroll
+                        for (int c = 0; c < 3; ++c)
+                            acc[3 * k + c] = fmaf(g[c], basis[k], acc[3 * k + c]);
+                    }
+                }
+            }
+
+            const int lane = static_cast<int>(threadIdx.x) & 31;
+            const int warp = static_cast<int>(threadIdx.x) >> 5;
+#pragma unroll
+            for (int i = 0; i < V; ++i) {
+                const float sum = lfs::core::warp_ops::warp_reduce_sum(acc[i]);
+                if (lane == 0)
+                    partial[warp][i] = sum;
+            }
+            __syncthreads();
+            for (int i = threadIdx.x; i < V; i += blockDim.x) {
+                float sum = 0.0f;
+#pragma unroll
+                for (int w = 0; w < kWarps; ++w)
+                    sum += partial[w][i];
+                atomicAdd(&grad_coeffs[i], sum);
+            }
+        }
+
         __global__ void __launch_bounds__(64) background_sh_adam_kernel(
             float* __restrict__ state,
             float* __restrict__ grad,
@@ -264,6 +397,9 @@ namespace lfs::training::kernels {
         using ForwardKernel = void (*)(const float*, BackgroundShCamera, BackgroundShMask, const float*, float*);
         using BackwardKernel = void (*)(const float*, BackgroundShCamera, BackgroundShMask, const float*, const float*,
                                         float*, bool);
+        using BackwardSegmentAndIgnoreKernel = void (*)(const float*, BackgroundShCamera, BackgroundShMask,
+                                                        const float*, const float*, const float*, const uint8_t*,
+                                                        float*, float, bool);
 
         constexpr ForwardKernel kForwardKernels[] = {
             background_sh_forward_kernel<0>, background_sh_forward_kernel<1>, background_sh_forward_kernel<2>,
@@ -271,8 +407,15 @@ namespace lfs::training::kernels {
         constexpr BackwardKernel kBackwardKernels[] = {
             background_sh_backward_kernel<0>, background_sh_backward_kernel<1>, background_sh_backward_kernel<2>,
             background_sh_backward_kernel<3>};
+        constexpr BackwardSegmentAndIgnoreKernel kBackwardSegmentAndIgnoreKernels[] = {
+            background_sh_backward_segment_and_ignore_kernel<0>,
+            background_sh_backward_segment_and_ignore_kernel<1>,
+            background_sh_backward_segment_and_ignore_kernel<2>,
+            background_sh_backward_segment_and_ignore_kernel<3>};
         static_assert(sizeof(kForwardKernels) / sizeof(kForwardKernels[0]) == sky::kMaxDegree + 1);
         static_assert(sizeof(kBackwardKernels) / sizeof(kBackwardKernels[0]) == sky::kMaxDegree + 1);
+        static_assert(sizeof(kBackwardSegmentAndIgnoreKernels) / sizeof(kBackwardSegmentAndIgnoreKernels[0]) ==
+                      sky::kMaxDegree + 1);
 
     } // namespace
 
@@ -312,6 +455,34 @@ namespace lfs::training::kernels {
         kBackwardKernels[degree]<<<blocks, kThreads, 0, stream>>>(
             coeffs, camera, mask, grad_image, alpha, grad_coeffs, allow_negative_recovery);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.background_sh.backward");
+    }
+
+    void launch_background_sh_backward_segment_and_ignore(
+        const float* coeffs,
+        const int degree,
+        const BackgroundShCamera& camera,
+        const BackgroundShMask& mask,
+        const float* grad_image,
+        const float* alpha,
+        const float* gt_image_f32,
+        const uint8_t* gt_image_u8,
+        float* grad_coeffs,
+        const float sky_photo_weight,
+        const bool allow_negative_recovery,
+        cudaStream_t stream) {
+        check_inputs(coeffs, degree, camera);
+        LFS_ASSERT_MSG(mask.mask_f32 != nullptr || mask.mask_u8 != nullptr,
+                       "SegmentAndIgnore sky backward needs a mask");
+        LFS_ASSERT_MSG(grad_image != nullptr && alpha != nullptr, "sky backward needs the image gradient and alpha");
+        LFS_ASSERT_MSG(gt_image_f32 != nullptr || gt_image_u8 != nullptr,
+                       "SegmentAndIgnore sky backward needs a ground-truth target image");
+        LFS_ASSERT_MSG(grad_coeffs != nullptr, "sky coefficient gradient must not be null");
+        stream = resolve_stream(stream);
+        const int blocks = blocks_for(camera, kMaxBackwardBlocks);
+        kBackwardSegmentAndIgnoreKernels[degree]<<<blocks, kThreads, 0, stream>>>(
+            coeffs, camera, mask, grad_image, alpha, gt_image_f32, gt_image_u8, grad_coeffs,
+            sky_photo_weight, allow_negative_recovery);
+        LFS_CUDA_LAUNCH_CHECK(stream, "training.background_sh.backward_segment_and_ignore");
     }
 
     void launch_background_sh_adam(
