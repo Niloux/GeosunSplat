@@ -186,4 +186,32 @@ namespace {
         }
     }
 
+    TEST(SkyboxShellTest, BuildsSphereWithCubemapResidualMatchingSnapshot) {
+        auto sky = make_skybox(false);
+        sky.cubemap_res = 4;
+        sky.cubemap_residual.assign(6 * 4 * 4 * 3, 0.0f);
+        for (size_t i = 0; i < sky.cubemap_residual.size(); ++i)
+            sky.cubemap_residual[i] = 0.06f * std::sin(static_cast<float>(i) * 0.19f);
+
+        auto ref = make_ref_model();
+        auto shell = lfs::core::build_skybox_shell_splat_data(sky, ref.get(), {.subdivisions = 4});
+        ASSERT_NE(shell, nullptr);
+        const auto means = shell->means().cpu().contiguous();
+        const auto sh0 = shell->sh0().cpu().contiguous();
+        const float* m = means.ptr<float>();
+        const float* c = sh0.ptr<float>();
+
+        glm::vec3 avg(0.0f);
+        for (size_t i = 0; i < shell->size(); ++i)
+            avg += glm::vec3(m[i * 3], m[i * 3 + 1], m[i * 3 + 2]);
+        avg /= static_cast<float>(shell->size());
+
+        for (size_t i = 0; i < shell->size(); i += 19) {
+            const glm::vec3 u = glm::normalize(glm::vec3(m[i * 3], m[i * 3 + 1], m[i * 3 + 2]) - avg);
+            const auto expected_rgb = lfs::core::eval_skybox_sh_rgb(sky, u.x, u.y, u.z);
+            for (int ch = 0; ch < 3; ++ch)
+                EXPECT_NEAR(c[i * 3 + ch] * kShC0 + lfs::core::kSkyboxShColorOffset, expected_rgb[ch], 1e-4f);
+        }
+    }
+
 } // namespace

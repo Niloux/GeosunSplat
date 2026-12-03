@@ -4414,6 +4414,17 @@ namespace lfs::training {
 
             photometric_weights_.load(params_.dataset.data_path, train_dataset_->get_cameras());
 
+            if (params_.optimization.bg_mode == lfs::core::param::BackgroundMode::Skybox) {
+                auto& sky = ensure_skybox();
+                if (!params_.resume_checkpoint.has_value() && !params_.resume_project.has_value() && train_dataset_) {
+                    sky.fit_parallax_prior(
+                        train_dataset_->get_cameras(),
+                        params_.optimization.mask_mode == lfs::core::param::MaskMode::SegmentAndIgnore,
+                        params_.optimization.use_alpha_as_mask);
+                }
+                publish_skybox_snapshot();
+            }
+
             // Apply undistortion to camera intrinsics (params already precomputed at load time)
             if (params.optimization.undistort) {
                 int prepared = 0;
@@ -4433,16 +4444,6 @@ namespace lfs::training {
                 if (prepared > 0) {
                     LOG_INFO("Prepared undistortion for {} cameras", prepared);
                 }
-            }
-
-            if (params_.optimization.bg_mode == lfs::core::param::BackgroundMode::Skybox) {
-                auto& sky = ensure_skybox();
-                if (!params_.resume_checkpoint.has_value() && !params_.resume_project.has_value() && train_dataset_) {
-                    sky.fit_parallax_prior(
-                        train_dataset_->get_cameras(),
-                        params_.optimization.mask_mode == lfs::core::param::MaskMode::SegmentAndIgnore);
-                }
-                publish_skybox_snapshot();
             }
 
             pose_refinement_.reset();
@@ -5242,7 +5243,8 @@ namespace lfs::training {
             new_skybox = std::make_unique<BackgroundSH>();
             new_skybox->fit_parallax_prior(
                 train_dataset_->get_cameras(),
-                params.optimization.mask_mode == lfs::core::param::MaskMode::SegmentAndIgnore);
+                params.optimization.mask_mode == lfs::core::param::MaskMode::SegmentAndIgnore,
+                params.optimization.use_alpha_as_mask);
         }
 
         // Metrics render under render_mutex_ shared and read background_ directly.
@@ -7840,6 +7842,10 @@ namespace lfs::training {
         snapshot->degree = degree;
         std::copy_n(src, std::min(count, snapshot->coeffs.size()), snapshot->coeffs.begin());
         snapshot->up_axis = skybox_->up_axis();
+        if (skybox_->cubemap_res() > 0 && !skybox_->is_closed_black() && skybox_->cubemap_values().is_valid()) {
+            snapshot->cubemap_res = skybox_->cubemap_res();
+            snapshot->cubemap_residual = skybox_->cubemap_residual_values();
+        }
         std::lock_guard lock(skybox_snapshot_mutex_);
         snapshot->revision = ++skybox_snapshot_revision_;
         skybox_snapshot_ = std::move(snapshot);
@@ -8220,10 +8226,10 @@ namespace lfs::training {
                     if (!rgba_solid_composite) {
                         skybox_mask = skybox_segment_mask(*cam, step_params);
                         auto& skybox = ensure_skybox();
-                        if (!skybox_mask && skybox.is_closed_black()) {
+                        closed_black_skybox = skybox.is_closed_black();
+                        if (!skybox_mask && closed_black_skybox) {
                             // Closed-scene skybox is mathematically invariant at [0, 0, 0]; pass solid black
                             // directly to avoid allocating and rendering a full-resolution [3, H, W] sky buffer.
-                            closed_black_skybox = true;
                             skybox_bg_buffer_ = {};
                             if (!skybox_black_bg_.is_valid()) {
                                 skybox_black_bg_ = lfs::core::Tensor::zeros(
@@ -8478,11 +8484,16 @@ namespace lfs::training {
                             iter < static_cast<int>(step_params.stop_refine)
                         ? step_params.gut_vis_opacity_entropy_reg * vis_ramp
                         : 0.0f;
+                const bool has_segment_sky_mask =
+                    (step_params.mask_mode == lfs::core::param::MaskMode::Segment ||
+                     step_params.mask_mode == lfs::core::param::MaskMode::SegmentAndIgnore) &&
+                    (cam->has_mask() || (step_params.use_alpha_as_mask && cam->has_alpha()));
                 const float gut_sky_nullspace_weight =
                     run_gut_gaussian_backward && !in_popspa && !in_sparsification &&
                             core::param::is_mrnf_strategy(step_params.strategy) &&
                             !step_params.colors_only &&
                             iter < static_cast<int>(step_params.stop_refine) &&
+                            !has_segment_sky_mask &&
                             skybox_learns && skybox_ && step_params.sky_nullspace_reg > 0.0f &&
                             skybox_->values().is_valid()
                         ? step_params.sky_nullspace_reg * vis_ramp
@@ -8600,7 +8611,8 @@ namespace lfs::training {
                             if (vis_ramp > 0.0f) {
                                 fused_extra_gradients.vis_opacity_entropy_reg_weight =
                                     step_params.vis_opacity_entropy_reg * vis_ramp;
-                                if (skybox_learns && skybox_ && step_params.sky_nullspace_reg > 0.0f &&
+                                if (!has_segment_sky_mask && skybox_learns && skybox_ &&
+                                    step_params.sky_nullspace_reg > 0.0f &&
                                     skybox_->values().is_valid()) {
                                     fused_extra_gradients.sky_nullspace_reg_weight =
                                         step_params.sky_nullspace_reg * vis_ramp;
@@ -10554,8 +10566,20 @@ namespace lfs::training {
                             LOG_VRAM_DIFF("train.skybox_background.backward");
                             if (step_params.mask_mode == lfs::core::param::MaskMode::SegmentAndIgnore &&
                                 use_mask && mask_tile.is_valid() && gt_tile.is_valid()) {
-                                skybox_->backward_segment_and_ignore(*cam, raster_grad, output.alpha, gt_tile,
-                                                                     mask_tile);
+                                lfs::core::Tensor sky_target = gt_tile;
+                                if (ppisp_on && ppisp_->is_known_frame(cam->uid()) &&
+                                    ppisp_->is_known_camera(cam->camera_id())) {
+                                    const cudaStream_t sky_stream = lfs::core::getCurrentCUDAStream();
+                                    lfs::core::Tensor gt_f32 =
+                                        gt_tile.dtype() == lfs::core::DataType::UInt8
+                                            ? (gt_tile.to(lfs::core::DataType::Float32) * (1.0f / 255.0f))
+                                            : (gt_tile.is_contiguous() ? gt_tile : gt_tile.contiguous());
+                                    gt_f32.sync_to_stream(sky_stream);
+                                    sky_target = ppisp_->invert(gt_f32, cam->camera_id(), cam->uid(), sky_stream);
+                                    sky_target.set_stream(sky_stream);
+                                }
+                                const int erode_radius = (std::min(cam->image_width(), cam->image_height()) >= 64) ? 2 : 0;
+                                skybox_->backward_segment_and_ignore(*cam, sky_target, mask_tile, 1.0f, erode_radius);
                             } else {
                                 skybox_->backward(*cam, raster_grad, output.alpha,
                                                   skybox_mask ? &*skybox_mask : nullptr);
@@ -11997,13 +12021,13 @@ namespace lfs::training {
                 if (auto refreshed = refresh_masks_from_dataset(); !refreshed) {
                     LOG_WARN("Mask refresh before training run reported: {}", refreshed.error().user_message());
                 }
+                const bool is_seg_ignore = params_.optimization.mask_mode == lfs::core::param::MaskMode::SegmentAndIgnore;
                 aux_pipeline_config.fill_masked_rgb = true;
-                aux_pipeline_config.mask_keep_high_band = params_.optimization.mask_mode == lfs::core::param::MaskMode::SegmentAndIgnore;
-                aux_pipeline_config.invert_masks = params_.optimization.invert_masks;
-                aux_pipeline_config.mask_threshold = params_.optimization.mask_threshold;
-                if (params_.optimization.mask_mode == lfs::core::param::MaskMode::SegmentAndIgnore) {
-                    aux_pipeline_config.mask_threshold = 0.0f;
-                }
+                aux_pipeline_config.mask_keep_high_band = is_seg_ignore;
+                aux_pipeline_config.mask_keep_segment_band =
+                    is_seg_ignore && params_.optimization.bg_mode == lfs::core::param::BackgroundMode::Skybox;
+                aux_pipeline_config.invert_masks = is_seg_ignore ? false : params_.optimization.invert_masks;
+                aux_pipeline_config.mask_threshold = is_seg_ignore ? 0.0f : params_.optimization.mask_threshold;
                 if (params_.optimization.use_alpha_as_mask && alpha_available) {
                     aux_pipeline_config.use_alpha_as_mask = true;
                     aux_pipeline_config.load_masks = true;
