@@ -151,7 +151,6 @@ endif()
 if(DEFINED VCPKG_TARGET_TRIPLET)
     file(GLOB _slim_vcpkg_dlls CONFIGURE_DEPENDS
         "${CMAKE_BINARY_DIR}/vcpkg_installed/${VCPKG_TARGET_TRIPLET}/bin/*.dll")
-    list(FILTER _slim_vcpkg_dlls EXCLUDE REGEX "/(OpenEXR|OpenEXRUtil|Iex|IlmThread|Imath)-3_[0-9]+(_d)?[.]dll$")
     list(LENGTH _slim_vcpkg_dlls _slim_dll_count)
     if(_slim_dll_count GREATER 0)
         math(EXPR _slim_last_dll "${_slim_dll_count} - 1")

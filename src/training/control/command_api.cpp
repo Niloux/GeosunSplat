@@ -132,57 +132,6 @@ namespace lfs::training {
             if (ctx.trainer->isInitialized()) {
                 snapshot_.strategy = ctx.trainer->get_strategy().strategy_type();
             }
-            const auto project =
-                ctx.trainer
-                    ->get_project_snapshot_metrics();
-            snapshot_.project_snapshot =
-                project.capture;
-            snapshot_.project_snapshot_path =
-                lfs::core::path_to_utf8(
-                    project.last_path);
-            snapshot_.project_snapshot_writer_error =
-                project.last_writer_error;
-            snapshot_.project_snapshot_pre_step_mean_ms =
-                project.pre_snapshot_step_mean_ms;
-            snapshot_.project_snapshot_post_step_mean_ms =
-                project.post_resume_step_mean_ms;
-            snapshot_
-                .project_snapshot_pre_step_first_iteration =
-                project
-                    .pre_snapshot_step_first_iteration;
-            snapshot_
-                .project_snapshot_pre_step_last_iteration =
-                project
-                    .pre_snapshot_step_last_iteration;
-            snapshot_
-                .project_snapshot_pre_step_samples =
-                project.pre_snapshot_step_samples;
-            snapshot_
-                .project_snapshot_post_step_first_iteration =
-                project
-                    .post_resume_step_first_iteration;
-            snapshot_
-                .project_snapshot_post_step_last_iteration =
-                project
-                    .post_resume_step_last_iteration;
-            snapshot_
-                .project_snapshot_step_regression_percent =
-                project
-                    .post_resume_step_regression_percent;
-            snapshot_
-                .project_snapshot_post_step_samples =
-                project.post_resume_step_samples;
-            snapshot_
-                .project_snapshot_step_regression_gate_evaluated =
-                project
-                    .step_regression_gate_evaluated;
-            snapshot_
-                .project_snapshot_step_regression_within_gate =
-                project
-                    .step_regression_within_gate;
-            snapshot_
-                .project_snapshot_writer_in_flight =
-                project.writer_in_flight;
         }
 
         if (ctx.iteration > last_recorded_iteration_ && ctx.loss > 0.0f) {

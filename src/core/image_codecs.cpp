@@ -3,9 +3,6 @@
 
 #include "image_codecs.hpp"
 #include "core/native_fs.hpp"
-#include "image_exr.hpp"
-
-#include "core/native_fs.hpp"
 #include "core/path_utils.hpp"
 
 #include <jpeglib.h>
@@ -137,10 +134,6 @@ namespace lfs::core::image_codecs {
         bool is_hdr(const std::vector<std::uint8_t>& data) {
             return data.size() >= 10 && (std::memcmp(data.data(), "#?RADIANCE", 10) == 0 ||
                                          std::memcmp(data.data(), "#?RGBE", 6) == 0);
-        }
-
-        bool is_exr(const std::vector<std::uint8_t>& data) {
-            return data.size() >= 4 && data[0] == 0x76 && data[1] == 0x2f && data[2] == 0x31 && data[3] == 0x01;
         }
 
         void set_error(std::string& error, const char* prefix, const char* detail) {
@@ -1293,7 +1286,7 @@ namespace lfs::core::image_codecs {
             error = "Invalid WebP header";
             return false;
         }
-        if (is_tiff(header) || is_exr(header)) {
+        if (is_tiff(header)) {
             if (header.size() >= 16)
                 return true;
             error = "Incomplete image header";
@@ -1316,8 +1309,6 @@ namespace lfs::core::image_codecs {
 
     bool probe(const std::filesystem::path& path, Probe& result, std::string& error) {
         const auto extension = lower_extension(path);
-        if (extension == ".exr")
-            return probe_exr(path, result, error);
         if (extension == ".jpg" || extension == ".jpeg")
             return probe_jpeg_file(path, result, error);
         if (extension == ".png")
@@ -1352,8 +1343,6 @@ namespace lfs::core::image_codecs {
         std::vector<std::uint8_t> prefix;
         if (!read_prefix(path, prefix, error))
             return false;
-        if (is_exr(prefix))
-            return probe_exr(path, result, error);
         if (is_tiff(prefix) || extension == ".tif" || extension == ".tiff") {
             TIFF* tiff = open_tiff(path, "r", error);
             if (!tiff)
@@ -1458,15 +1447,11 @@ namespace lfs::core::image_codecs {
         const auto extension = lower_extension(path);
         if (extension == ".tif" || extension == ".tiff")
             return decode_tiff(path, result, error);
-        if (extension == ".exr")
-            return decode_exr(path, result, error);
         std::vector<std::uint8_t> data;
         if (!read_file(path, data, error))
             return false;
         if (is_tiff(data))
             return decode_tiff(path, result, error);
-        if (is_exr(data))
-            return decode_exr(path, result, error);
         if (is_jpeg(data))
             return decode_jpeg_bytes(data.data(), data.size(), result, error);
         if (is_png(data))

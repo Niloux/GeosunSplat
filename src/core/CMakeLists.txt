@@ -83,16 +83,12 @@ set(CORE_SOURCES
         argument_parser.cpp
         camera.cpp
         camera_views.cpp
-        collision_volume.cpp
-        collision_walk.cpp
-        collision_voxelization.cpp
         checkpoint_format.cpp
         crop_polygon.cpp
         image_loader.cpp
         cuda_version.cpp
         image_io.cpp
         image_codecs.cpp
-        image_exr.cpp
         mapped_file.cpp
         optimization_properties.cpp
         parameters.cpp
@@ -103,9 +99,6 @@ set(CORE_SOURCES
         skybox_shell.cpp
         session_breadcrumb.cpp
         uuid.cpp
-        splat_simplify.cpp
-        bhatt_lod.cpp
-        octree_lod.cpp
         splat_data.cpp
         splat_data_mirror.cpp
         splat_data_mirror_centroid.cu
@@ -114,7 +107,6 @@ set(CORE_SOURCES
         sh_value_quant.cpp
         shareable_allocation_limit.cpp
         tensor_debug.cpp
-        training_snapshot.cpp
         mesh_data.cpp
         system_info.cpp
         user_paths.cpp
@@ -136,7 +128,6 @@ target_include_directories(lfs_core
         ${CUDAToolkit_INCLUDE_DIRS}
     PRIVATE
         ${CMAKE_SOURCE_DIR}/src
-        ${CMAKE_SOURCE_DIR}/src/io/include
         ${CMAKE_CURRENT_SOURCE_DIR}/tensor  # For internal/ headers
         ${CMAKE_CURRENT_SOURCE_DIR}/nn
 )
@@ -166,8 +157,6 @@ target_link_libraries(lfs_core
         PNG::PNG
         TIFF::TIFF
         WebP::webp
-        OpenEXR::OpenEXRCore
-        OpenMeshCore
 )
 # Link OpenMP if found at top of core module
 if(OpenMP_CXX_FOUND)

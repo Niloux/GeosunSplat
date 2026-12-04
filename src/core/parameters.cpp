@@ -9,7 +9,6 @@
 #include "core/optimization_properties.hpp"
 #include "core/path_utils.hpp"
 #include "core/property_registry.hpp"
-#include "io/project_path.hpp"
 #include <algorithm>
 #include <any>
 #include <array>
@@ -1274,36 +1273,10 @@ namespace lfs::core {
                 return "--data-path project.licht and --resume are mutually exclusive";
             }
             if (project_path) {
-                auto extension = lfs::core::path_to_utf8(project_path->extension());
-                std::ranges::transform(
-                    extension, extension.begin(),
-                    [](const unsigned char character) {
-                        return static_cast<char>(
-                            std::tolower(character));
-                    });
-                if (extension != ".licht") {
-                    return "The project path must reference a .licht file";
-                }
-                if (!lfs::io::project::isPublishedLichtPath(*project_path)) {
-                    return lfs::io::project::unpublishedLichtUserMessage(
-                        *project_path);
-                }
+                return ".licht project files are not supported in this build";
             }
             if (resume_project) {
-                auto resume_extension = lfs::core::path_to_utf8(resume_project->extension());
-                std::ranges::transform(
-                    resume_extension, resume_extension.begin(),
-                    [](const unsigned char character) {
-                        return static_cast<char>(
-                            std::tolower(character));
-                    });
-                if (resume_extension != ".licht") {
-                    return "The resume project must reference a .licht file";
-                }
-                if (!lfs::io::project::isPublishedLichtPath(*resume_project)) {
-                    return lfs::io::project::unpublishedLichtUserMessage(
-                        *resume_project);
-                }
+                return ".licht project files are not supported in this build";
             }
             if (std::ranges::contains(save_project_at_iteration, size_t{0})) {
                 return "--save-project-at-iter must be positive";

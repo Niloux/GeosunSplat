@@ -4,26 +4,6 @@
 
 # External dependencies (EXCLUDE_FROM_ALL to prevent third-party install rules)
 
-# OpenMesh - Half-edge mesh data structure
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/OpenMesh/CMakeLists.txt")
-    message(STATUS "Adding OpenMesh")
-    set(OPENMESH_BUILD_SHARED OFF CACHE BOOL "" FORCE)
-    set(OPENMESH_BUILD_UNIT_TESTS OFF CACHE BOOL "" FORCE)
-    set(BUILD_TESTING OFF CACHE BOOL "" FORCE)
-    add_subdirectory(OpenMesh EXCLUDE_FROM_ALL)
-    # Silence warnings from vendored OpenMesh TUs; treat headers as SYSTEM so
-    # deprecated-enum-float and similar do not leak into our translation units.
-    foreach(_lfs_openmesh_tgt OpenMeshCore OpenMeshTools OpenMeshCoreStatic OpenMeshToolsStatic)
-        if(TARGET ${_lfs_openmesh_tgt})
-            target_compile_options(${_lfs_openmesh_tgt} PRIVATE -w)
-            set_target_properties(${_lfs_openmesh_tgt} PROPERTIES SYSTEM TRUE)
-        endif()
-    endforeach()
-    unset(_lfs_openmesh_tgt)
-else()
-    message(WARNING "OpenMesh not found at external/OpenMesh")
-endif()
-
 # nvImageCodec - GPU-accelerated image codec library
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/nvImageCodec/CMakeLists.txt")
     message(STATUS "Adding nvImageCodec")

@@ -548,13 +548,8 @@ find_package(PNG REQUIRED)
 find_package(TIFF REQUIRED)
 find_package(spdlog REQUIRED)
 find_package(WebP REQUIRED)
-find_package(OpenEXR 3.4.15 CONFIG REQUIRED)
 find_package(LibArchive REQUIRED)
-find_package(zstd CONFIG REQUIRED)
-find_package(libdeflate CONFIG REQUIRED)
 find_package(xxHash CONFIG REQUIRED)
-find_package(OpenSSL REQUIRED)
-find_package(assimp REQUIRED)
 
 # Zero-to-one clip-space depth [0, 1] for D3D11/CUDA rasterizer camera conventions.
 target_compile_definitions(glm::glm INTERFACE GLM_FORCE_DEPTH_ZERO_TO_ONE)
@@ -681,7 +676,6 @@ if(LFS_FAST_COMPILE AND MSVC)
         lfs_core
         lfs_training
         lfs_io
-        OpenMeshCore
     )
         lfs_enable_fast_cxx_compile(${_lfs_fast_target})
     endforeach()

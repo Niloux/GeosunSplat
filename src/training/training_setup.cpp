@@ -24,7 +24,6 @@
 #include "dataset.hpp"
 #include "io/exporter.hpp"
 #include "io/loader.hpp"
-#include "io/project_document.hpp"
 #include "lfs/training/sh_value_storage.hpp"
 #include "noise_infill.hpp"
 #include "normal_auto_generate.hpp"
@@ -190,8 +189,7 @@ namespace lfs::training {
         }
 
         bool isPlainPointCloudPly(const std::filesystem::path& path) {
-            return lfs::core::path_to_utf8(path.extension()) == ".ply" && !lfs::io::is_gaussian_splat_ply(path) &&
-                   !lfs::io::is_mesh_file(path);
+            return lfs::core::path_to_utf8(path.extension()) == ".ply" && !lfs::io::is_gaussian_splat_ply(path);
         }
 
         std::optional<std::filesystem::path> gaussianSplatInitPath(
@@ -1169,21 +1167,6 @@ namespace lfs::training {
                           load_result->data);
     }
 
-    void preloadInitMesh(const lfs::core::param::TrainingParameters& params) {
-        if (!params.init_path.has_value() || params.init_path->empty()) {
-            return;
-        }
-        const auto init_file = lfs::core::utf8_to_path(*params.init_path);
-        if (!lfs::io::is_mesh_file(init_file)) {
-            return;
-        }
-        auto loaded = lfs::io::Loader::create()->load(init_file);
-        if (auto* mesh = loaded ? std::get_if<std::shared_ptr<lfs::core::MeshData>>(&loaded->data) : nullptr;
-            mesh && *mesh) {
-            pendingInitMesh().keep(init_file, std::move(*mesh));
-        }
-    }
-
     lfs::Result<std::shared_ptr<lfs::core::PointCloud>> loadInitialPointCloud(
         const lfs::core::param::TrainingParameters& params, const glm::vec3& training_origin) {
         if (params.init_path.has_value() && !params.init_path->empty()) {
@@ -1674,150 +1657,6 @@ namespace lfs::training {
                           load_result.data);
     }
 
-    std::expected<ProjectCheckpointTrainer, std::string>
-    installTrainerFromProjectCheckpoint(
-        lfs::core::Scene& scene,
-        const lfs::io::project::ProjectDocument& document,
-        const lfs::core::Uuid& checkpoint_uuid,
-        const lfs::core::param::TrainingParameters& params,
-        const std::string_view source_name,
-        const int expected_iteration,
-        const std::optional<lfs::io::project::RecoverySession>&
-            recovery_session,
-        lfs::core::SplatTensorAllocator tensor_allocator) {
-        if (params.dataset.data_path.empty()) {
-            return std::unexpected(
-                "Project checkpoint has no dataset path");
-        }
-        if (!lfs::core::native_fs::exists(
-                params.dataset.data_path)) {
-            return std::unexpected(std::format(
-                "Dataset path does not exist: {}",
-                lfs::core::path_to_utf8(
-                    params.dataset.data_path)));
-        }
-
-        auto trainer = std::make_unique<Trainer>(scene);
-        auto source_nodes = document.scene_graph().nodes();
-        if (!source_nodes) {
-            return std::unexpected(std::format(
-                "Failed to read project scene graph for snapshot bindings: {}",
-                lfs::format_for_developer(source_nodes.error())));
-        }
-        lfs::io::project::ScenePayloadBindings snapshot_bindings;
-        const auto training_uuid = scene.getTrainingModelNodeUuid();
-        for (const auto& node : *source_nodes) {
-            if (node.uuid != training_uuid && node.payload) {
-                snapshot_bindings.emplace(node.uuid, *node.payload);
-            }
-        }
-        trainer->set_project_snapshot_payload_bindings(
-            std::move(snapshot_bindings));
-        if (recovery_session) {
-            trainer->set_recovery_session(*recovery_session);
-        }
-        if (!params.python_scripts.empty()) {
-            trainer->set_python_scripts(params.python_scripts);
-        }
-        if (tensor_allocator) {
-            trainer->setSplatTensorAllocator(
-                std::move(tensor_allocator));
-        }
-        lfs::core::SplatData preloaded_model;
-        lfs::core::SplatData* preloaded_model_ptr = nullptr;
-        if (auto* hydrated = scene.getTrainingModel();
-            hydrated && hydrated->size() > 0) {
-            preloaded_model = hydrated->clone();
-            preloaded_model.set_frozen_ranges(hydrated->frozen_ranges());
-            preloaded_model_ptr = &preloaded_model;
-        }
-        if (const auto initialized =
-                trainer->initialize(params);
-            !initialized) {
-            return std::unexpected(std::format(
-                "Failed to initialize trainer from project: {}",
-                initialized.error()));
-        }
-        const auto* checkpoint =
-            document.find_checkpoint(checkpoint_uuid);
-        if (!checkpoint) {
-            return std::unexpected(
-                "Project CKPT handle disappeared");
-        }
-        std::optional<CheckpointLoadResult> restored;
-        auto visited = checkpoint->visit_stream(
-            [&](std::istream& source,
-                const std::uint64_t bytes)
-                -> lfs::Result<void> {
-                restored = trainer->load_checkpoint(
-                    source, bytes, source_name,
-                    preloaded_model_ptr);
-                return {};
-            });
-        if (!visited) {
-            return std::unexpected(std::format(
-                "Failed to stream project CKPT: {}",
-                lfs::format_for_developer(visited.error())));
-        }
-        if (!restored || !*restored) {
-            return std::unexpected(std::format(
-                "Failed to restore project trainer state: {}",
-                restored ? restored->error()
-                         : "CKPT visitor did not run"));
-        }
-        // A metadata save can change PRMS after the last CKPT was captured.
-        // Explicit command-line overrides still take precedence on resume.
-        auto resumed_params = trainer->getParams();
-        // Retain the effective folder used to hydrate cameras and load sidecar masks.
-        resumed_params.dataset.images = params.dataset.images;
-        if (!params.overrides.has_optimization_key("keep_all_checkpoints")) {
-            auto retention = document.parameters().checkpoint_retention(
-                resumed_params.optimization.strategy, resumed_params.optimization.keep_all_checkpoints);
-            if (!retention)
-                return std::unexpected(lfs::format_for_developer(retention.error()));
-            resumed_params.optimization.keep_all_checkpoints = *retention;
-        }
-        trainer->setParams(resumed_params);
-        const int restored_iteration = **restored;
-        if (restored_iteration != expected_iteration ||
-            trainer->get_current_iteration() !=
-                expected_iteration) {
-            return std::unexpected(std::format(
-                "Project resume iteration mismatch: "
-                "display={} trainer={} expected={}",
-                restored_iteration,
-                trainer->get_current_iteration(),
-                expected_iteration));
-        }
-        return ProjectCheckpointTrainer{
-            .trainer = std::move(trainer),
-            .iteration = restored_iteration,
-        };
-    }
-
-    void grant_headless_project_saves(
-        Trainer& trainer,
-        const lfs::core::param::TrainingParameters& params,
-        const std::filesystem::path& destination,
-        std::optional<std::filesystem::path> source_path) {
-        if (destination.empty() &&
-            params.dataset.output_path.empty()) {
-            LOG_WARN(
-                "Headless project saves not granted: no output path is set");
-            return;
-        }
-        trainer.set_live_project_snapshot(
-            destination.empty()
-                ? params.dataset.project_file()
-                : destination,
-            {}, std::move(source_path));
-        trainer.set_trainer_project_save_policy({
-            .on_completion = true,
-            .on_stop_or_error = true,
-            .at_step_boundaries = true,
-        });
-    }
-
     namespace {
         const char* final_export_extension(const lfs::core::param::OutputFormat format) {
             using lfs::core::param::OutputFormat;
@@ -1840,43 +1679,25 @@ namespace lfs::training {
                                                const std::filesystem::path& output,
                                                const lfs::core::param::OutputFormat format,
                                                const lfs::core::ProvenanceStamp& provenance,
-                                               const lfs::core::param::TrainingParameters& params) {
+                                               const lfs::core::param::TrainingParameters&) {
             using lfs::core::param::OutputFormat;
             switch (format) {
             case OutputFormat::PLY:
                 return lfs::io::save_ply(splat, {.output_path = output, .binary = true, .provenance = provenance});
-            case OutputFormat::SSOG:
-                return lfs::io::save_ssog(splat, {.output_path = output,
-                                                  .lod_levels = params.lod_levels,
-                                                  .lod_ratio = params.lod_ratio,
-                                                  .chunk_count_k = params.lod_chunk_count,
-                                                  .chunk_extent = params.lod_chunk_extent,
-                                                  .chunk_min_k = params.lod_chunk_min,
-                                                  .kmeans_iterations = params.sog_iterations,
-                                                  .provenance = provenance});
             case OutputFormat::SOG:
                 return lfs::io::save_sog(splat, {.output_path = output, .kmeans_iterations = 10, .provenance = provenance});
+            case OutputFormat::SSOG:
             case OutputFormat::SPZ:
-                return lfs::io::save_spz(splat, {.output_path = output, .version = 4, .provenance = provenance});
             case OutputFormat::GLB:
-                return lfs::io::save_spz(splat, {.output_path = output, .provenance = provenance, .glb = true});
-            case OutputFormat::HTML: {
-                std::optional<glm::vec3> bg_color;
-                if (params.optimization.bg_mode == lfs::core::param::BackgroundMode::SolidColor) {
-                    const auto& train_bg = params.optimization.bg_color;
-                    bg_color = glm::vec3(train_bg[0], train_bg[1], train_bg[2]);
-                }
-                return lfs::io::export_html(splat, {.output_path = output,
-                                                    .kmeans_iterations = 10,
-                                                    .provenance = provenance,
-                                                    .background_color = bg_color});
-            }
+            case OutputFormat::HTML:
             case OutputFormat::USD:
             case OutputFormat::USDA:
             case OutputFormat::USDC:
-                return lfs::io::save_usd(splat, {.output_path = output, .provenance = provenance});
             case OutputFormat::RAD:
-                return lfs::io::save_rad(splat, {.output_path = output, .provenance = provenance});
+                return lfs::io::make_error(
+                    lfs::io::ErrorCode::UNSUPPORTED_FORMAT,
+                    "Unsupported export format in slim build (only PLY and SOG are supported)",
+                    output);
             }
             return lfs::io::save_ply(splat, {.output_path = output, .binary = true, .provenance = provenance});
         }

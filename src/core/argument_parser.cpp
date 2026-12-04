@@ -12,9 +12,6 @@
 #include "core/path_utils.hpp"
 #include "core/property_registry.hpp"
 #include "core/user_paths.hpp"
-#include "io/exporter.hpp"
-#include "io/project_path.hpp"
-#include "io/splat_path.hpp"
 #include "product_identity.hpp"
 #include <algorithm>
 #include <any>
@@ -112,6 +109,7 @@ namespace lfs::core::args {
             OptimizationCliBinding{"--pose-opt", "pose_opt", Bool},
             OptimizationCliBinding{"--no-calibration-correction", "calibration_correction", Bool, true},
             OptimizationCliBinding{"--ppisp", "ppisp", Bool},
+            OptimizationCliBinding{"--ppisp-exif-exposure", "ppisp_exposure_from_exif", Bool},
             OptimizationCliBinding{"--no-ppisp-exif-exposure", "ppisp_exposure_from_exif", Bool, true},
             OptimizationCliBinding{"--ppisp-controller", "ppisp_use_controller", Bool},
             OptimizationCliBinding{"--ppisp-freeze", "ppisp_freeze_from_sidecar", Bool},
@@ -533,14 +531,11 @@ namespace {
                 params.lod_chunk_extent = ::args::get(chunk_extent);
             if (chunk_min)
                 params.lod_chunk_min = ::args::get(chunk_min);
-            return lfs::io::SsogSaveOptions{
-                .lod_levels = params.lod_levels,
-                .lod_ratio = params.lod_ratio,
-                .chunk_count_k = params.lod_chunk_count,
-                .chunk_extent = params.lod_chunk_extent,
-                .chunk_min_k = params.lod_chunk_min,
-                .kmeans_iterations = params.sog_iterations}
-                .validate();
+            return params.lod_levels >= 1 && params.lod_levels <= 8 &&
+                   std::isfinite(params.lod_ratio) && params.lod_ratio > 0.0f && params.lod_ratio < 1.0f &&
+                   params.lod_chunk_count > 0 && params.lod_chunk_min >= 0 &&
+                   std::isfinite(params.lod_chunk_extent) && params.lod_chunk_extent > 0.0f &&
+                   params.sog_iterations >= 1;
         }
     };
 
@@ -572,15 +567,8 @@ namespace {
                 std::format("Path does not exist: {}", lfs::core::path_to_utf8(view_path)));
         }
 
-        if (lfs::io::is_ssog_path(view_path)) {
-            params.view_paths.push_back(view_path);
-            return {};
-        }
-
-        constexpr std::array<std::string_view, 18> SUPPORTED_EXTENSIONS = {
-            ".ply", ".sog", ".ssog", ".spz", ".rad", ".resume",
-            ".usd", ".usda", ".usdc", ".usdz",
-            ".obj", ".fbx", ".gltf", ".glb", ".stl", ".dae", ".3ds", ".blend"};
+        constexpr std::array<std::string_view, 3> SUPPORTED_EXTENSIONS = {
+            ".ply", ".sog", ".resume"};
         const auto is_supported = [&](const std::filesystem::path& p) {
             auto ext = lfs::core::path_to_utf8(p.extension());
             std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
@@ -610,12 +598,7 @@ namespace {
                 return static_cast<char>(std::tolower(character));
             });
         if (extension == ".licht") {
-            if (!lfs::io::project::isPublishedLichtPath(view_path)) {
-                return std::unexpected(
-                    lfs::io::project::unpublishedLichtUserMessage(view_path));
-            }
-            params.project_path = view_path;
-            return {};
+            return std::unexpected(".licht project files are not supported in this build");
         }
         if (!is_supported(view_path)) {
             return std::unexpected(std::format(
@@ -981,6 +964,7 @@ namespace {
             ::args::Flag no_exposure_correction(rendering_group, "no_exposure_correction", lfs::core::args::optimization_cli_help("--no-exposure-correction"), {"no-exposure-correction"});
             ::args::ValueFlag<std::string> ppisp_holdout_appearance(rendering_group, "ppisp_holdout_appearance", lfs::core::args::optimization_cli_help("--ppisp-holdout-appearance"), {"ppisp-holdout-appearance"});
             ::args::Flag use_ppisp(rendering_group, "ppisp", lfs::core::args::optimization_cli_help("--ppisp"), {"ppisp"});
+            ::args::Flag ppisp_exif_exposure(rendering_group, "ppisp_exif_exposure", lfs::core::args::optimization_cli_help("--ppisp-exif-exposure"), {"ppisp-exif-exposure"});
             ::args::Flag no_ppisp_exif_exposure(rendering_group, "no_ppisp_exif_exposure", lfs::core::args::optimization_cli_help("--no-ppisp-exif-exposure"), {"no-ppisp-exif-exposure"});
             ::args::Flag ppisp_controller(rendering_group, "ppisp_controller", lfs::core::args::optimization_cli_help("--ppisp-controller"), {"ppisp-controller"});
             ::args::Flag ppisp_freeze_from_sidecar(rendering_group, "ppisp_freeze", lfs::core::args::optimization_cli_help("--ppisp-freeze"), {"ppisp-freeze"});
@@ -1348,14 +1332,7 @@ namespace {
                                 std::tolower(character));
                         });
                     if (extension == ".licht") {
-                        if (!lfs::io::project::isPublishedLichtPath(
-                                ckpt_path)) {
-                            return std::unexpected(
-                                lfs::io::project::
-                                    unpublishedLichtUserMessage(
-                                        ckpt_path));
-                        }
-                        params.resume_project = ckpt_path;
+                        return std::unexpected(".licht project files are not supported in this build");
                     } else {
                         params.resume_checkpoint = ckpt_path;
                     }
@@ -1475,11 +1452,7 @@ namespace {
             // can work without explicit paths (extracted from checkpoint).
             if (has_data_path && (has_output_path || data_path_is_project)) {
                 if (data_path_is_project) {
-                    if (!lfs::io::project::isPublishedLichtPath(data_path_value)) {
-                        return std::unexpected(
-                            lfs::io::project::unpublishedLichtUserMessage(data_path_value));
-                    }
-                    params.dataset_project = data_path_value;
+                    return std::unexpected(".licht project files are not supported in this build");
                 } else {
                     params.dataset.data_path = absolute_input_path(::args::get(data_path));
                 }
@@ -1767,6 +1740,7 @@ namespace {
                                         pose_opt_flag = bool(pose_opt),
                                         no_calibration_correction_flag = bool(no_calibration_correction),
                                         use_ppisp_flag = bool(use_ppisp),
+                                        ppisp_exif_exposure_flag = bool(ppisp_exif_exposure),
                                         no_ppisp_exif_exposure_flag = bool(no_ppisp_exif_exposure),
                                         ppisp_controller_flag = bool(ppisp_controller),
                                         ppisp_freeze_from_sidecar_flag = bool(ppisp_freeze_from_sidecar),
@@ -1975,6 +1949,7 @@ namespace {
                 if (no_calibration_correction_flag)
                     opt.calibration_correction = false;
                 setFlag(use_ppisp_flag, opt.use_ppisp);
+                setFlag(ppisp_exif_exposure_flag, opt.ppisp_exposure_from_exif);
                 if (no_ppisp_exif_exposure_flag)
                     opt.ppisp_exposure_from_exif = false;
                 setFlag(ppisp_controller_flag, opt.ppisp_use_controller);
@@ -2140,6 +2115,8 @@ namespace {
                 note_opt("calibration_correction", no_calibration_correction_flag);
                 note_opt("use_ppisp", use_ppisp_flag || ppisp_controller_flag ||
                                           ppisp_freeze_from_sidecar_flag);
+                note_opt("ppisp_exposure_from_exif",
+                         ppisp_exif_exposure_flag || no_ppisp_exif_exposure_flag);
                 note_opt("ppisp_use_controller", ppisp_controller_flag);
                 note_opt("ppisp_freeze_from_sidecar", ppisp_freeze_from_sidecar_flag);
                 note_opt("ppisp_sidecar_path", ppisp_sidecar_path_val.has_value());
@@ -3661,54 +3638,7 @@ lfs::core::args::parse_args(const int argc, const char* const argv[]) {
             return WarmupMode{};
         }
 
-        if (arg1 == "voxelize") {
-            ::args::ArgumentParser parser("Generate a .voxel.json/.voxel.bin collision pair.",
-                                          "Scene-unit distances, squared scene-unit areas. Connected filtering, fill/carve and surfaces are deferred.");
-            parser.Prog(std::string(argv[0]) + " voxelize");
-            ::args::HelpFlag help(parser, "help", "Display help", {'h', "help"});
-            ::args::Positional<std::string> input(parser, "input", "Gaussian splat file or SOG/SSOG folder");
-            ::args::Positional<std::string> output(parser, "output", "Output .voxel.json");
-            ::args::ValueFlag<std::string> out(parser, "path", "Output .voxel.json", {'o', "output"});
-            VoxelizeMode mode;
-            ::args::ValueFlag<float> size(parser, "size", "Cell edge (default 0.05)", {"voxel-size"}, mode.settings.voxel_size);
-            ::args::ValueFlag<float> opacity(parser, "opacity", "Accumulated opacity threshold [0,1)", {"voxel-opacity"}, mode.settings.opacity);
-            ::args::ValueFlag<float> area(parser, "area", "Maximum Gaussian area; 0 automatic", {"max-gaussian-area"}, mode.settings.max_gaussian_area);
-            ::args::ValueFlag<std::string> filter(parser, "filter", "cleanup (default) or none", {"filter"});
-            ::args::Flag automatic(parser, "auto", "Scale-relative automatic resolution", {"auto"});
-            ::args::Flag overwrite(parser, "overwrite", "Replace BOTH output files", {'y', "overwrite"});
-            LogLevelFlag log_level(parser);
-            try {
-                parser.ParseArgs(std::vector<std::string>(argv + 2, argv + argc));
-                if (!input || (!output && !out) || (output && out))
-                    return std::unexpected("Provide input and one output path, positionally or with --output");
-                if (automatic && size)
-                    return std::unexpected("--auto and --voxel-size are mutually exclusive");
-                mode.input_path = absolute_input_path(::args::get(input));
-                mode.output_path = absolute_input_path(out ? ::args::get(out) : ::args::get(output));
-                if (!native_fs::exists(mode.input_path))
-                    return std::unexpected("Input not found: " + path_to_utf8(mode.input_path));
-                if (!path_to_utf8(mode.output_path.filename()).ends_with(".voxel.json"))
-                    return std::unexpected("Output must end in .voxel.json");
-                if (filter && ::args::get(filter) != "cleanup" && ::args::get(filter) != "none")
-                    return std::unexpected("--filter supports cleanup or none; connected filtering is deferred");
-                mode.settings.cleanup = !filter || ::args::get(filter) == "cleanup";
-                mode.settings.auto_resolution = automatic;
-                mode.settings.voxel_size = ::args::get(size);
-                mode.settings.opacity = ::args::get(opacity);
-                mode.settings.max_gaussian_area = ::args::get(area);
-                mode.settings.validate();
-                std::string error;
-                if (!log_level.apply(error))
-                    return std::unexpected(error);
-                mode.overwrite = overwrite;
-                return mode;
-            } catch (const ::args::Help&) {
-                std::print("{}", parser.Help());
-                return HelpMode{};
-            } catch (const std::exception& e) {
-                return std::unexpected(std::format("{}\n{}", e.what(), parser.Help()));
-            }
-        } else if (arg1 == "convert") {
+        if (arg1 == "convert") {
             return parseConvertArgs(argc, argv);
         } else if (arg1 == "batch-train" || arg1 == "batch" || arg1 == "batch_train") {
             std::string err;

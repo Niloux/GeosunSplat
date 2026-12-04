@@ -9,18 +9,10 @@
 #include "core/sh_value_quant.hpp"
 #include "core/splat_data.hpp"
 #include "io/error.hpp"
-#include "io/formats/rad.hpp"
-#include "io/loaders/blender_loader.hpp"
 #include "io/loaders/checkpoint_loader.hpp"
 #include "io/loaders/colmap_loader.hpp"
-#include "io/loaders/mesh_loader.hpp"
-#include "io/loaders/opf_loader.hpp"
 #include "io/loaders/ply_loader.hpp"
-#include "io/loaders/rad_loader.hpp"
 #include "io/loaders/sogs_loader.hpp"
-#include "io/loaders/spz_loader.hpp"
-#include "io/loaders/ssog_loader.hpp"
-#include "io/loaders/usd_loader.hpp"
 
 #include <algorithm>
 #include <cstdlib>
@@ -35,15 +27,8 @@ namespace lfs::io {
         // Register default loaders
         registry_->registerLoader(std::make_unique<PLYLoader>());
         registry_->registerLoader(std::make_unique<SogLoader>());
-        registry_->registerLoader(std::make_unique<SsogLoader>());
-        registry_->registerLoader(std::make_unique<SpzLoader>());
-        registry_->registerLoader(std::make_unique<USDLoader>());
-        registry_->registerLoader(std::make_unique<RadLoader>());
         registry_->registerLoader(std::make_unique<CheckpointLoader>());
         registry_->registerLoader(std::make_unique<ColmapLoader>());
-        registry_->registerLoader(std::make_unique<BlenderLoader>());
-        registry_->registerLoader(std::make_unique<OpfLoader>());
-        registry_->registerLoader(std::make_unique<MeshLoader>());
 
         LOG_DEBUG("LoaderService initialized with {} loaders", registry_->size());
     }
@@ -56,10 +41,6 @@ namespace lfs::io {
             // Match what the Vulkan splat renderer actually binds (vksplat requires this kind).
             return tensor.is_external_storage() &&
                    tensor.external_storage_kind() == "vulkan_external_buffer";
-        }
-
-        [[nodiscard]] bool pagedRadGpuResidencyRequested(const lfs::core::SplatData& model) {
-            return lfs::io::rad_paged_load_recommended(model);
         }
     } // namespace
 
@@ -79,12 +60,6 @@ namespace lfs::io {
     Result<void> migrateSplatTensorsToAllocator(lfs::core::SplatData& model,
                                                 const SplatTensorAllocator& allocator) {
         if (!allocator) {
-            return {};
-        }
-        if (pagedRadGpuResidencyRequested(model)) {
-            model.set_tensor_allocator(allocator);
-            LOG_INFO("RAD paged LOD active: skipping full renderer-storage migration (chunks={})",
-                     model.lod_tree->chunk_count());
             return {};
         }
         try {
@@ -194,23 +169,15 @@ namespace lfs::io {
                     "For COLMAP datasets, ensure the folder contains:\n"
                     "  - cameras.bin (or cameras.txt)\n"
                     "  - images.bin (or images.txt)\n"
-                    "  - An 'images' folder with your photos\n\n"
-                    "For NeRF/Blender datasets, ensure the folder contains:\n"
-                    "  - transforms.json (or transforms_train.json)\n\n"
-                    "For OPF datasets, ensure the folder contains:\n"
-                    "  - A .opf project file (e.g. project.opf)",
+                    "  - An 'images' folder with your photos",
                     filename);
             } else {
                 auto ext = lfs::core::path_to_utf8(path.extension());
                 message = std::format(
                     "Cannot open '{}' - unsupported file format.\n\n"
                     "Supported formats:\n"
-                    "  - SSOG (.ssog, lod-meta.json): bundle or directory\n"
-                    "  - Gaussian Splat files: .ply, .sog, .spz, .rad, .usd, .usda, .usdc, .usdz\n"
-                    "  - Mesh files: .obj, .fbx, .gltf, .glb, .stl, .dae\n"
-                    "  - Training checkpoints: .resume\n"
-                    "  - NeRF transforms: .json\n"
-                    "  - OPF photogrammetry projects: .opf",
+                    "  - Gaussian Splat files: .ply, .sog\n"
+                    "  - Training checkpoints: .resume",
                     filename);
             }
 

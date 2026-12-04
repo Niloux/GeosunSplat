@@ -60,9 +60,6 @@ if(UNIX)
     if(DEFINED VCPKG_TARGET_TRIPLET)
         list(APPEND _lfs_train_rpath "${CMAKE_BINARY_DIR}/vcpkg_installed/${VCPKG_TARGET_TRIPLET}/lib")
     endif()
-    if(TARGET OpenMeshCore)
-        list(APPEND _lfs_train_rpath "$<TARGET_FILE_DIR:OpenMeshCore>")
-    endif()
     list(JOIN _lfs_train_rpath ":" _lfs_train_rpath)
     set_target_properties(lfs_train PROPERTIES
         BUILD_RPATH "${_lfs_train_rpath}"

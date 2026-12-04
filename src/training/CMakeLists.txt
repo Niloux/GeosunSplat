@@ -141,14 +141,7 @@ set(TRAINING_NEW_SOURCES
     metrics/mesh_mask_kernels.cu
     metrics/metrics.cpp
         checkpoint.cpp
-        project_snapshot_chapters.cpp
-        training_snapshot_service.cpp
         progress.cpp
-        splat_mesh.cpp
-        splat_mesh_texture.cpp
-        splat_mesh_tiles.cpp
-        splat_mesh_osgb.cpp
-        ${CMAKE_SOURCE_DIR}/external/xatlas/xatlas.cpp
         training_cropbox_mask.cpp
         trainer.cpp
         trainer_popspa.cpp
@@ -184,9 +177,6 @@ target_include_directories(lfs_training SYSTEM PRIVATE
     $<BUILD_INTERFACE:${CMAKE_SOURCE_DIR}/external>
 )
 
-find_package(meshoptimizer CONFIG REQUIRED)
-find_package(ZLIB REQUIRED)
-
 # Link dependencies
 target_link_libraries(lfs_training
     PUBLIC
@@ -199,8 +189,6 @@ target_link_libraries(lfs_training
         gsplat_backend_lfs      # LibTorch-free gsplat rasterization backend
     PRIVATE
         lfs_depth_anchor        # Shared depth-anchor fit + sidecar cache
-        meshoptimizer::meshoptimizer
-        ZLIB::ZLIB
 )
 
 # No Python scripts, MoGe-2 prior generation or Mesh2Splat in the slim build.

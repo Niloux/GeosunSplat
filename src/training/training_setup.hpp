@@ -11,7 +11,6 @@
 #include "core/splat_data.hpp"
 #include "core/uuid.hpp"
 #include "io/loader.hpp"
-#include "io/project_recovery.hpp"
 #include <expected>
 #include <filesystem>
 #include <functional>
@@ -19,10 +18,6 @@
 #include <optional>
 #include <string>
 #include <string_view>
-
-namespace lfs::io::project {
-    class ProjectDocument;
-}
 
 namespace lfs::training {
     class Trainer;
@@ -72,24 +67,6 @@ namespace lfs::training {
 
     [[nodiscard]] TrainingModelGraphCapture captureTrainingModelGraph(lfs::core::Scene& scene);
 
-    /// Result of streaming an embedded project CKPT into a Trainer on an
-    /// already-hydrated scene (no scene clear). Caller owns TrainerManager
-    /// install (setTrainer / setTrainerFromCheckpoint).
-    struct ProjectCheckpointTrainer {
-        std::unique_ptr<Trainer> trainer;
-        int iteration = 0;
-    };
-
-    // Headless sessions have no project lifecycle; the application grants the
-    // trainer its standing save destination and triggers here. source_path may
-    // seed a fresh destination only when it contains the dataset being trained;
-    // recovered sources must remain alive until the trainer finishes saving.
-    void grant_headless_project_saves(
-        Trainer& trainer,
-        const lfs::core::param::TrainingParameters& params,
-        const std::filesystem::path& destination = {},
-        std::optional<std::filesystem::path> source_path = std::nullopt);
-
     /// Rows of model without its frozen --add-splat ranges and soft-deleted rows;
     /// nullopt when model has no frozen ranges.
     [[nodiscard]] lfs::Result<std::optional<lfs::core::SplatData>> exclude_frozen_rows(
@@ -110,21 +87,6 @@ namespace lfs::training {
     [[nodiscard]] lfs::Status export_final_splats(
         const Trainer& trainer,
         const lfs::core::param::TrainingParameters& params);
-
-    /// Construct + initialize Trainer on the live scene, then stream the
-    /// document's CKPT payload via load_checkpoint(istream). Does not clear
-    /// the scene and does not install into TrainerManager.
-    [[nodiscard]] std::expected<ProjectCheckpointTrainer, std::string>
-    installTrainerFromProjectCheckpoint(
-        lfs::core::Scene& scene,
-        const lfs::io::project::ProjectDocument& document,
-        const lfs::core::Uuid& checkpoint_uuid,
-        const lfs::core::param::TrainingParameters& params,
-        std::string_view source_name,
-        int expected_iteration,
-        const std::optional<lfs::io::project::RecoverySession>&
-            recovery_session = std::nullopt,
-        lfs::core::SplatTensorAllocator tensor_allocator = {});
 
     /// Parse training data without changing the active scene or trainer.
     [[nodiscard]] lfs::io::Result<lfs::io::LoadResult> loadTrainingData(
@@ -150,10 +112,6 @@ namespace lfs::training {
     std::expected<void, std::string> loadTrainingDataIntoScene(
         const lfs::core::param::TrainingParameters& params,
         lfs::core::Scene& scene);
-
-    /// Parses a mesh init file ahead of installing the dataset, so neither the preview nor training
-    /// start parse it again; does nothing for other init files. Load errors surface in the preview.
-    void preloadInitMesh(const lfs::core::param::TrainingParameters& params);
 
     /// Points a model trained with these parameters started from, in the training frame at
     /// `training_origin`: the --init file when one was given, otherwise the dataset's sparse points.

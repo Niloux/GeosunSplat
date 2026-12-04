@@ -21,7 +21,6 @@
 #include "core/parameters.hpp"
 #include "core/tensor.hpp"
 #include "dataset.hpp"
-#include "io/project_recovery.hpp"
 #include "io/sidecar_discovery.hpp"
 #include "kernels/depth_loss.hpp"
 #include "kernels/gradient_residual.hpp"
@@ -35,10 +34,8 @@
 #include "optimizer/scheduler.hpp"
 #include "photometric_weights_sidecar.hpp"
 #include "progress.hpp"
-#include "project_snapshot_chapters.hpp"
 #include "strategies/istrategy.hpp"
 #include "training_cropbox_mask.hpp"
-#include "training_snapshot_service.hpp"
 #include <array>
 #include <atomic>
 #include <cstdint>
@@ -61,43 +58,6 @@
 
 namespace lfs::core {
     class Scene;
-}
-
-namespace lfs::vis {
-    class VisualizerImplResetTest_TrainingSnapshotCleanupTerminalizesProjectWrite_Test;
-    class VisualizerImplResetTest_TrainingSnapshotPrepareFailureTerminalizesProjectWrite_Test;
-    class VisualizerImplResetTest_TrainingSnapshotSupersedeTerminalizesOldAndCompletesNew_Test;
-    class VisualizerImplResetTest_CloseSaveRoutesTrainingSnapshotToLiveDocument_Test;
-    class VisualizerImplResetTest_TrainerOwnedSaveTargetsLiveDocumentPath_Test;
-    class VisualizerImplResetTest_StartConflictSeesDiskCheckpointAfterTrainerReplacement_Test;
-    class VisualizerImplResetTest_SaveAsRoutesThroughFinishedTrainer_Test;
-    class VisualizerImplResetTest_SaveWhilePausedTrainingRoutesThroughLiveTrainer_Test;
-    class VisualizerImplResetTest_SaveWhilePausedNoWorkerTrainerCompletes_Test;
-    class VisualizerImplResetTest_SaveWhileStoppingStillBlocksUntilSnapshotPublished_Test;
-    class VisualizerImplResetTest_SaveWhileTrainerWriterInFlightQueuesUntilCompletion_Test;
-    class VisualizerImplResetTest_TemporaryPauseRequestIsObservedAtNextSafePoint_Test;
-    class VisualizerImplResetTest_SaveAsWhilePausedTrainingRoutesThroughLiveTrainer_Test;
-    class VisualizerImplResetTest_AsyncPausedExplicitPreparationAdoptsItsSnapshot_Test;
-    class VisualizerImplResetTest_SaveAsRoutesThroughFailedTerminalSnapshotAftermath_Test;
-    class VisualizerImplResetTest_InfoSurvivesFailedTerminalSnapshotAftermath_Test;
-    class VisualizerImplResetTest_AdoptCompletedTrainingSnapshotSkipsOpenWhenCountersEqual_Test;
-    class VisualizerImplResetTest_AdoptedStepBoundaryPublishRebasesAutosaveBase_Test;
-    class VisualizerImplResetTest_LightAutosaveRebasesWhenSnapshotCountersMissNewMaster_Test;
-    class VisualizerImplResetTest_ExplicitSaveAfterUnadoptedTrainerAppendUsesCurrentHead_Test;
-    class VisualizerImplResetTest_ExplicitSaveAfterTrainerRewriteUsesCurrentHead_Test;
-    class VisualizerImplResetTest_UntitledTrainerRewriteAdoptThenSaveAsUsesCurrentHead_Test;
-    class VisualizerImplResetTest_EditModeSaveRetainsUnboundCheckpointHistory_Test;
-    class VisualizerImplResetTest_UntitledTrainingSnapshotAdoptionRegistersProjectInMru_Test;
-    class VisualizerImplResetTest_SaveAsAfterAutoCreatedTrainingKeepsOriginalAndCheckpoint_Test;
-    class VisualizerImplResetTest_FreshTrainingStartSaveAsDropsCheckpointHistory_Test;
-    class VisualizerImplResetTest_FailedFreshTrainingStartSaveAsPreservesSourceHistory_Test;
-    class VisualizerImplResetTest_CompletedAutoCreatedTrainingSavesRealMasterOnClose_Test;
-    class VisualizerImplResetTest_SaveAsAfterUntitledTrainingRoutesThroughFinishedTrainer_Test;
-    class VisualizerImplResetTest_FinishedTrainingStartReportsOverwriteConflict_Test;
-} // namespace lfs::vis
-
-namespace lfs::vis::project {
-    class ProjectLifecycle;
 }
 
 namespace lfs::training {
@@ -187,37 +147,6 @@ namespace lfs::training {
             std::uint64_t last_used = 0;
         };
 
-        struct ProjectSnapshotRuntimeMetrics {
-            TrainingSnapshotServiceMetrics capture;
-            std::filesystem::path last_path;
-            std::string last_writer_error;
-            double pre_snapshot_step_mean_ms = 0.0;
-            double post_resume_step_mean_ms = 0.0;
-            double post_resume_step_regression_percent = 0.0;
-            int pre_snapshot_step_first_iteration = 0;
-            int pre_snapshot_step_last_iteration = 0;
-            std::size_t pre_snapshot_step_samples = 0;
-            int post_resume_step_first_iteration = 0;
-            int post_resume_step_last_iteration = 0;
-            std::size_t post_resume_step_samples = 0;
-            bool step_regression_gate_evaluated = false;
-            bool step_regression_within_gate = false;
-            bool writer_in_flight = false;
-            bool request_pending = false;
-            std::uint64_t
-                last_completed_request_id = 0;
-            std::uint64_t
-                last_failed_request_id = 0;
-            std::uint64_t
-                last_autosave_sequence = 0;
-            bool last_completed_was_autosave =
-                false;
-        };
-
-        enum class ProjectSnapshotWriteKind {
-            Explicit,
-            Autosave,
-        };
         /**
          * @brief Constructor - takes Scene reference (Scene owns all data)
          *
@@ -256,33 +185,6 @@ namespace lfs::training {
         // Control methods for GUI interaction
         void request_pause() { pause_requested_ = true; }
         void request_resume() { pause_requested_ = false; }
-        [[nodiscard]] std::uint64_t
-        request_project_save(
-            std::filesystem::path path = {},
-            std::vector<std::byte> preview_png = {},
-            std::optional<ProjectSnapshotDocumentContext>
-                document_context = std::nullopt);
-        // Queue helper used by request-machinery tests. Production training
-        // autosave is light-only (ProjectLifecycle::startAutosave) and must
-        // never reach GPU checkpoint capture; consume/prepare fail closed.
-        [[nodiscard]] std::uint64_t
-        request_project_autosave(
-            std::filesystem::path master_path,
-            lfs::core::Uuid
-                base_explicit_commit_uuid,
-            std::uint64_t autosave_sequence,
-            std::optional<
-                ProjectSnapshotDocumentContext>
-                document_context =
-                    std::nullopt);
-        void cancel_project_snapshot_request(
-            std::uint64_t request_id,
-            const lfs::Error& reason);
-        void set_recovery_session(
-            lfs::io::project::RecoverySession session) {
-            recovery_session_.emplace(
-                std::move(session));
-        }
         void request_stop() { stop_requested_ = true; }
 
         bool is_paused() const { return is_paused_.load(); }
@@ -306,7 +208,7 @@ namespace lfs::training {
         // A paused step has not run yet. Report the model's completed step,
         // while retaining the executing iteration for hooks and schedules.
         int get_progress_iteration() const {
-            return is_running() ? project_snapshot_iteration() : get_current_iteration();
+            return is_running() ? completed_iteration_for_progress() : get_current_iteration();
         }
         int get_total_iterations() const;
         std::filesystem::path get_output_path() const { return getParams().dataset.output_path; }
@@ -444,56 +346,8 @@ namespace lfs::training {
         std::unique_ptr<PPISP> takePPISP() { return std::move(ppisp_); }
         std::unique_ptr<PPISPControllerPool> takePPISPControllerPool() { return std::move(ppisp_controller_pool_); }
 
-        // Project persistence. Standalone LFKP files are import-only; saves
-        // always publish a .licht generation.
-        // Trainer-initiated project writes are off by default; the owner that
-        // manages project persistence opts in per trigger. Explicit save requests
-        // (request_project_save / save_project_to with a destination) are not
-        // affected by this policy.
-        struct TrainerProjectSavePolicy {
-            bool on_completion = false;      // terminal save when training reaches its target
-            bool on_stop_or_error = false;   // terminal save on user stop or training error
-            bool at_step_boundaries = false; // save_steps + sparsity phase boundary
-        };
-        void set_trainer_project_save_policy(TrainerProjectSavePolicy policy);
-        void set_project_snapshot_payload_bindings(
-            lfs::io::project::ScenePayloadBindings bindings);
-        [[nodiscard]] TrainerProjectSavePolicy
-        trainer_project_save_policy() const;
-        [[nodiscard]] std::optional<std::filesystem::path>
-        bound_project_path() const;
-        void set_live_project_snapshot(
-            std::optional<std::filesystem::path> path,
-            std::function<std::optional<
-                ProjectSnapshotDocumentContext>()>
-                context_provider = {},
-            std::optional<std::filesystem::path> headless_source_path = std::nullopt);
-        [[nodiscard]] bool can_flush_project_snapshot() const {
-            return project_snapshot_service_ && strategy_ &&
-                   scene_;
-        }
         void restore_current_loss(const float loss) {
             current_loss_.store(loss);
-        }
-        void set_pending_snapshot_finish_reason(
-            lfs::io::project::TrainingFinishReason reason) {
-            pending_snapshot_finish_reason_ = reason;
-        }
-        std::expected<std::filesystem::path, std::string>
-        save_project_to(
-            const std::filesystem::path& path,
-            int iteration,
-            std::optional<ProjectSnapshotDocumentContext>
-                document_context = std::nullopt);
-        // Runs the save hooks waiting in the hook queue, and only those, in order, on this
-        // thread: for where no step drains the queue. Training calls it while paused; an owner
-        // that saves through the trainer while no training thread runs calls it once the save
-        // settles. Call it with no lock held.
-        void run_save_hooks();
-        // Whether run_save_hooks() is running them now. A hook can ask for the trainer to be
-        // released, and the trainer must outlive its hooks: an owner refuses then.
-        [[nodiscard]] bool is_running_save_hooks() const {
-            return save_hooks_running_.load(std::memory_order_acquire) > 0;
         }
         std::expected<int, std::string> load_checkpoint(const std::filesystem::path& checkpoint_path);
         CheckpointLoadResult load_checkpoint(
@@ -501,44 +355,11 @@ namespace lfs::training {
             std::uint64_t source_bytes,
             std::string_view source_name = "embedded CKPT",
             lfs::core::SplatData* preloaded_model = nullptr);
-        [[nodiscard]] ProjectSnapshotRuntimeMetrics
-        get_project_snapshot_metrics() const;
 
         // Orderly shutdown - GPU sync, wait for async saves, release resources. Idempotent.
         void shutdown();
 
     private:
-        friend class lfs::vis::VisualizerImplResetTest_TrainingSnapshotCleanupTerminalizesProjectWrite_Test;
-        friend class lfs::vis::VisualizerImplResetTest_TrainingSnapshotPrepareFailureTerminalizesProjectWrite_Test;
-        friend class lfs::vis::VisualizerImplResetTest_TrainingSnapshotSupersedeTerminalizesOldAndCompletesNew_Test;
-        friend class lfs::vis::VisualizerImplResetTest_CloseSaveRoutesTrainingSnapshotToLiveDocument_Test;
-        friend class lfs::vis::VisualizerImplResetTest_TrainerOwnedSaveTargetsLiveDocumentPath_Test;
-        friend class lfs::vis::VisualizerImplResetTest_StartConflictSeesDiskCheckpointAfterTrainerReplacement_Test;
-        friend class lfs::vis::VisualizerImplResetTest_SaveAsRoutesThroughFinishedTrainer_Test;
-        friend class lfs::vis::VisualizerImplResetTest_SaveWhilePausedTrainingRoutesThroughLiveTrainer_Test;
-        friend class lfs::vis::VisualizerImplResetTest_SaveWhilePausedNoWorkerTrainerCompletes_Test;
-        friend class lfs::vis::VisualizerImplResetTest_SaveWhileStoppingStillBlocksUntilSnapshotPublished_Test;
-        friend class lfs::vis::VisualizerImplResetTest_SaveWhileTrainerWriterInFlightQueuesUntilCompletion_Test;
-        friend class lfs::vis::VisualizerImplResetTest_TemporaryPauseRequestIsObservedAtNextSafePoint_Test;
-        friend class lfs::vis::VisualizerImplResetTest_SaveAsWhilePausedTrainingRoutesThroughLiveTrainer_Test;
-        friend class lfs::vis::VisualizerImplResetTest_AsyncPausedExplicitPreparationAdoptsItsSnapshot_Test;
-        friend class lfs::vis::VisualizerImplResetTest_SaveAsRoutesThroughFailedTerminalSnapshotAftermath_Test;
-        friend class lfs::vis::VisualizerImplResetTest_InfoSurvivesFailedTerminalSnapshotAftermath_Test;
-        friend class lfs::vis::VisualizerImplResetTest_AdoptCompletedTrainingSnapshotSkipsOpenWhenCountersEqual_Test;
-        friend class lfs::vis::VisualizerImplResetTest_AdoptedStepBoundaryPublishRebasesAutosaveBase_Test;
-        friend class lfs::vis::VisualizerImplResetTest_LightAutosaveRebasesWhenSnapshotCountersMissNewMaster_Test;
-        friend class lfs::vis::VisualizerImplResetTest_ExplicitSaveAfterUnadoptedTrainerAppendUsesCurrentHead_Test;
-        friend class lfs::vis::VisualizerImplResetTest_ExplicitSaveAfterTrainerRewriteUsesCurrentHead_Test;
-        friend class lfs::vis::VisualizerImplResetTest_UntitledTrainerRewriteAdoptThenSaveAsUsesCurrentHead_Test;
-        friend class lfs::vis::VisualizerImplResetTest_EditModeSaveRetainsUnboundCheckpointHistory_Test;
-        friend class lfs::vis::VisualizerImplResetTest_UntitledTrainingSnapshotAdoptionRegistersProjectInMru_Test;
-        friend class lfs::vis::VisualizerImplResetTest_SaveAsAfterAutoCreatedTrainingKeepsOriginalAndCheckpoint_Test;
-        friend class lfs::vis::VisualizerImplResetTest_FreshTrainingStartSaveAsDropsCheckpointHistory_Test;
-        friend class lfs::vis::VisualizerImplResetTest_FailedFreshTrainingStartSaveAsPreservesSourceHistory_Test;
-        friend class lfs::vis::VisualizerImplResetTest_CompletedAutoCreatedTrainingSavesRealMasterOnClose_Test;
-        friend class lfs::vis::VisualizerImplResetTest_SaveAsAfterUntitledTrainingRoutesThroughFinishedTrainer_Test;
-        friend class lfs::vis::VisualizerImplResetTest_FinishedTrainingStartReportsOverwriteConflict_Test;
-        friend class lfs::vis::project::ProjectLifecycle;
         friend struct TrainerBilateralGridTestAccess;
         friend struct TrainerHoldoutAppearanceTestAccess;
         friend struct TrainerRetryTestAccess;
@@ -660,7 +481,6 @@ namespace lfs::training {
         AdamOptimizer& active_gaussian_optimizer();
         [[nodiscard]] lfs::core::param::OptimizationParameters popspa_step_parameters() const;
         void preserve_active_popspa_parameters(lfs::core::param::TrainingParameters& update) const;
-        void consume_popspa_project_snapshot(int completed_iteration);
         std::expected<void, std::string> initialize_camera_loss_heatmap(
             const std::vector<std::shared_ptr<lfs::core::Camera>>& cameras);
         void update_camera_loss_heatmap(const lfs::core::Camera& camera,
@@ -830,73 +650,13 @@ namespace lfs::training {
         EvalMetrics evaluate_model(int iteration, lfs::io::PipelinedImageLoader* image_loader,
                                    std::function<bool()> on_view_boundary);
         bool service_evaluation_controls(int iteration, std::stop_token stop_token);
-        [[nodiscard]] lfs::core::param::TrainingParameters params_for_project_snapshot() const;
-        [[nodiscard]] std::function<void(std::uint64_t)> release_image_cache_for_snapshot() const;
         [[nodiscard]] TrainingProgress::Phase get_progress_phase(
             int iter,
             bool in_controller_phase = false) const;
 
         // Handle control requests
         void handle_control_requests(int iter, std::stop_token stop_token = {});
-        void reserve_project_hook_chapters();
-        void prepare_project_snapshot_at_safe_point(
-            int capture_iteration,
-            const std::filesystem::path& path,
-            std::vector<std::byte> preview_png = {},
-            std::uint64_t request_id = 0,
-            ProjectSnapshotWriteKind write_kind =
-                ProjectSnapshotWriteKind::Explicit,
-            lfs::core::Uuid
-                base_explicit_commit_uuid = {},
-            std::uint64_t autosave_sequence = 0,
-            // A prepare made a step ahead, prepared again at its iteration if refused:
-            // its refusal is not the save's, so the save hooks are not told of it.
-            bool retried_if_refused = false);
-        [[nodiscard]] lfs::Result<
-            std::shared_ptr<ProjectSnapshotChapters>>
-        reserve_project_snapshot_chapters() const;
-        [[nodiscard]] lfs::Result<void>
-        initialize_project_snapshot_service();
-        void capture_project_snapshot_at_safe_point(int iteration);
-        void consume_requested_project_snapshot(int iteration);
-        // What the save hooks are told of one save as it starts.
-        [[nodiscard]] HookContext save_hook_context(
-            int iteration, const lfs::core::Uuid& snapshot_uuid,
-            const std::filesystem::path& path, bool standalone,
-            ProjectSnapshotWriteKind write_kind);
-        // A save given up on before its writer started: queues its start, and its end, not ok.
-        void queue_refused_save(const HookContext& ctx, std::string error);
-        // Several --save-project-at-iter iterations with --save-project-path
-        // write one standalone project each; a single one keeps saving through
-        // the regular snapshot path.
-        [[nodiscard]] bool saves_standalone_projects() const {
-            return params_.save_project_at_iteration.size() > 1 && !params_.save_project_path.empty();
-        }
-        [[nodiscard]] std::filesystem::path standalone_project_path(int iteration) const;
-        // Starts writing <stem>_<iteration>.licht, holding only this iteration's
-        // checkpoint. Failures are kept in project_at_iteration_error_.
-        void save_standalone_project(int iteration);
-        // Requires project_snapshot_mutex_.
-        void record_project_at_iteration_failure_locked(
-            int iteration, const std::filesystem::path& path, std::string_view reason,
-            lfs::ErrorCode code = lfs::ErrorCode::Internal);
-        [[nodiscard]] int project_snapshot_iteration() const;
-        void attach_live_document_context(
-            std::optional<ProjectSnapshotDocumentContext>&
-                document_context) const;
-        void observe_training_step_duration(
-            int iteration,
-            double elapsed_ms,
-            bool topology_changed);
-        void join_finished_project_writer();
-        void wait_for_project_writer();
-        void finish_project_writer();
-        void fail_project_request_locked(
-            std::uint64_t request_id,
-            std::string_view message);
-        void abandon_pending_project_requests(
-            std::string_view reason);
-        void clear_prepared_project_request();
+        [[nodiscard]] int completed_iteration_for_progress() const;
         void apply_pending_params_at_safe_point();
         void apply_param_side_effects(
             const lfs::core::param::TrainingParameters& params,
@@ -1018,89 +778,6 @@ namespace lfs::training {
         std::unique_ptr<AdamOptimizer> popspa_optimizer_;
         bool popspa_dataset_validated_ = false;
         std::atomic<int> popspa_completed_iteration_{-1};
-
-        std::unique_ptr<TrainingSnapshotService>
-            project_snapshot_service_;
-        lfs::io::project::ScenePayloadBindings
-            project_snapshot_payload_bindings_;
-        std::optional<PreparedTrainingSnapshot>
-            prepared_project_snapshot_;
-        std::shared_ptr<ProjectSnapshotChapters>
-            prestaged_project_chapters_;
-        // Independent of coalesced explicit requests; reserved before the
-        // target POPSpa step, or by a standalone save, and consumed only by
-        // its CLI capture.
-        std::shared_ptr<ProjectSnapshotChapters>
-            popspa_cli_project_chapters_;
-        std::uint64_t
-            prestaged_project_request_id_ = 0;
-        std::filesystem::path prepared_project_path_;
-        std::vector<std::byte>
-            prepared_project_preview_png_;
-        int prepared_project_iteration_ = 0;
-        std::uint64_t
-            prepared_project_request_id_ = 0;
-        ProjectSnapshotWriteKind
-            prepared_project_write_kind_ =
-                ProjectSnapshotWriteKind::
-                    Explicit;
-        lfs::core::Uuid
-            prepared_project_base_commit_uuid_;
-        std::uint64_t
-            prepared_project_autosave_sequence_ = 0;
-        lfs::core::Uuid project_uuid_;
-        std::jthread project_writer_thread_;
-        std::atomic<bool> project_writer_done_{true};
-        std::atomic<bool> project_writer_in_flight_{false};
-        mutable std::mutex project_snapshot_mutex_;
-        std::atomic<int> save_hooks_running_{0};
-        std::optional<std::filesystem::path>
-            requested_project_path_;
-        std::vector<std::byte>
-            requested_project_preview_png_;
-        std::optional<std::uint64_t>
-            requested_project_request_id_;
-        ProjectSnapshotWriteKind
-            requested_project_write_kind_ =
-                ProjectSnapshotWriteKind::
-                    Explicit;
-        lfs::core::Uuid
-            requested_project_base_commit_uuid_;
-        std::uint64_t
-            requested_project_autosave_sequence_ = 0;
-        std::uint64_t
-            next_project_snapshot_request_id_ = 1;
-        std::uint64_t
-            last_completed_project_request_id_ =
-                0;
-        std::uint64_t
-            last_failed_project_request_id_ = 0;
-        std::uint64_t
-            last_completed_autosave_sequence_ = 0;
-        std::optional<
-            lfs::io::project::RecoverySession>
-            recovery_session_;
-        bool last_completed_was_autosave_ =
-            false;
-        TrainingStepRegressionTracker
-            project_step_regression_;
-        std::filesystem::path last_project_snapshot_path_;
-        std::string last_project_writer_error_;
-        std::optional<lfs::Error>
-            last_project_writer_typed_error_;
-        std::optional<std::filesystem::path>
-            live_project_path_;
-        // Used only to seed a fresh headless destination; never a GUI context.
-        std::optional<std::filesystem::path> headless_project_source_path_;
-        std::shared_ptr<lfs::io::project::ProjectReader> retained_project_source_;
-        TrainerProjectSavePolicy trainer_project_save_policy_{};
-        std::function<std::optional<
-            ProjectSnapshotDocumentContext>()>
-            live_document_context_provider_;
-        lfs::io::project::TrainingFinishReason
-            pending_snapshot_finish_reason_ =
-                lfs::io::project::
-                    TrainingFinishReason::None;
 
         // Persistent photometric loss (workspace reuse across iterations)
         lfs::training::losses::PhotometricLoss photometric_loss_;
@@ -1239,9 +916,6 @@ namespace lfs::training {
         std::unique_ptr<lfs::training::MetricsEvaluator> evaluator_;
         std::function<std::optional<core::nn::WeightFile>()> lpips_weights_preparer_;
         std::optional<lfs::Error> deferred_evaluation_error_;
-        // Failed standalone --save-project-at-iter saves; they fail the run at
-        // its end. Guarded by project_snapshot_mutex_: writers record their own.
-        std::optional<lfs::Error> project_at_iteration_error_;
 
         // Single mutex that protects the model during training
         mutable std::shared_mutex render_mutex_;
@@ -1379,32 +1053,6 @@ namespace lfs::training {
         int exportable_densify_barrier_depth_ = 0;
         GTLoadConfigSnapshot gt_load_config_snapshot_;
     };
-
-    enum class StaleTrainerDefaultRecovery : std::uint8_t {
-        FailLoudly,
-        RelocateAndFirstSave,
-    };
-
-    [[nodiscard]] constexpr StaleTrainerDefaultRecovery
-    stale_trainer_default_recovery(
-        const bool adopt_container_identity,
-        const bool open_failed,
-        const std::optional<lfs::ErrorCode> save_error) noexcept {
-        if (!adopt_container_identity) {
-            return StaleTrainerDefaultRecovery::FailLoudly;
-        }
-        if (open_failed ||
-            save_error == lfs::ErrorCode::Unsupported) {
-            return StaleTrainerDefaultRecovery::
-                RelocateAndFirstSave;
-        }
-        return StaleTrainerDefaultRecovery::FailLoudly;
-    }
-
-    [[nodiscard]] lfs::Result<std::filesystem::path>
-    relocate_unreadable_trainer_default_project(
-        const std::filesystem::path& destination,
-        const lfs::Error& cause);
 
     // Test hooks for the crop box damping masks.
     struct TrainerCropboxMaskTestAccess {

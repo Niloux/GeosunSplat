@@ -636,7 +636,7 @@ namespace {
                     if (ImGui::MenuItem("打开 3D 模型 (.ply / .sog / .resume)…")) {
                         handleOpenFile(lfs::slim::D3D11Host::pickOpenFile(
                             host.hwnd(), L"打开 PLY / SOG / Checkpoint",
-                            L"3DGS / PointCloud / Checkpoint", L"*.ply;*.sog;*.spz;*.resume"));
+                            L"3DGS / PointCloud / Checkpoint", L"*.ply;*.sog;*.resume"));
                     }
                     if (ImGui::MenuItem("加载配置文件 (.json)…")) {
                         handleOpenConfig(lfs::slim::D3D11Host::pickOpenFile(
@@ -1398,7 +1398,7 @@ namespace {
                             if (lfs::slim::theme::iconTextButton("打开模型##OnboardMdl", lfs::slim::theme::IconType::Eye, ImVec2(mdl_btn_w, 0.0f))) {
                                 handleOpenFile(lfs::slim::D3D11Host::pickOpenFile(
                                     host.hwnd(), L"打开 PLY / SOG / Checkpoint",
-                                    L"3DGS / PointCloud / Checkpoint", L"*.ply;*.sog;*.spz;*.resume"));
+                                    L"3DGS / PointCloud / Checkpoint", L"*.ply;*.sog;*.resume"));
                             }
 
                             if (!ui_state.recent.empty()) {

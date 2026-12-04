@@ -224,19 +224,9 @@ namespace lfs::io {
     /// Returns false for simple point clouds (xyz + colors only)
     LFS_IO_API bool is_gaussian_splat_ply(const std::filesystem::path& filepath);
 
-    /// Check if the loader reads this file as a triangle mesh: a mesh format, a PLY with faces,
-    /// or a GLB without splat data
-    LFS_IO_API bool is_mesh_file(const std::filesystem::path& filepath);
-
     /// Load PLY as simple point cloud (xyz + optional colors and normals)
     /// Use this for PLY files that are NOT Gaussian splats
     LFS_IO_API std::expected<PointCloud, std::string> load_ply_point_cloud(const std::filesystem::path& filepath,
                                                                            const LoadOptions& options = {});
-
-    /// Collect core files referenced by an OPF dataset (manifest, OPF JSONs,
-    /// selected point cloud glTF + buffers, and images) for dataset embedding.
-    [[nodiscard]] LFS_IO_API std::vector<std::pair<std::filesystem::path, std::string>>
-    collect_opf_embeddable_files(const std::filesystem::path& path,
-                                 const std::string& images_folder = {});
 
 } // namespace lfs::io
