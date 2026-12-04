@@ -1,75 +1,41 @@
-# Agent Guide
+# Agent Guide (`LichtFeld-Studio-slim`)
 
-This repository exposes a large local MCP surface for LichtFeld Studio. When the task is to drive the app, inspect runtime state, manipulate the GUI, run training, edit selections, or export data, prefer MCP discovery before reading C++.
+This repository is the slimmed Windows/CUDA branch of LichtFeld Studio focused on fast Gaussian Splatting training and a lightweight native GUI.
 
-## Fast Start
+## Targets & Architecture
 
-- MCP server config lives in `.mcp.json`.
-- Repo MCP config launches `scripts/lichtfeld_mcp_bridge.py`, which starts LichtFeld Studio and then proxies MCP over the local HTTP endpoint.
-- Default HTTP endpoint after startup: `http://localhost:45677/mcp`.
-- Initialize first, then use `tools/list` and `resources/list`.
-- Read these resources before guessing tool names or argument shapes:
-  1. `lichtfeld://runtime/catalog`
-  2. `lichtfeld://runtime/state`
-  3. `lichtfeld://ui/state`
-  4. `lichtfeld://scene/state`
-  5. `lichtfeld://selection/current`
+- **`LichtFeld-Slim.exe`** (`src/slim_gui/`): Native Win32 + Direct3D 11 + Dear ImGui + ImPlot desktop trainer & viewer using CUDA-D3D11 interop directly with the CUDA/gsplat rasterizer (`fastlfs_backend` / `gsplat_backend_lfs`).
+- **`geosun_3dgs_train.exe`** (`src/train_cli/`, target `lfs_train`): Headless CLI trainer built with `LFS_TRAINER_ONLY=ON` (zero GUI dependencies).
 
-Pull narrower resources only when needed:
+## Module Map
 
-- `lichtfeld://ui/tools`
-- `lichtfeld://ui/menus`
-- `lichtfeld://ui/panels`
-- `lichtfeld://operators/registry`
-- `lichtfeld://operators/modal_state`
-- `lichtfeld://scene/nodes`
-- `lichtfeld://scene/selected_nodes`
-- `lichtfeld://runtime/jobs/<job_id>`
-- `lichtfeld://runtime/events/<event_type>`
+- `src/slim_gui/`: Win32/D3D11 host, Graphite Neutral theme, Spirula-style navigation camera, live training session, searchable parameters panel, and ImageCompare view.
+- `src/train_cli/`: Headless training executable entrypoint.
+- `src/training/`: Trainer loop, strategies (`mrnf`, `mcmc`, `default`), losses, PPISP, CropBox mask, metrics (PSNR/SSIM/LPIPS), and exporters (PLY/SOG/checkpoint).
+- `src/io/`: Dataset loaders, nvImageCodec pipelined loader, checkpoints, PLY/SOG/SPZ/USD I/O.
+- `src/core/`: Tensor runtime, CUDA kernels, memory arena, LPIPS evaluation kernels, parameters, logger, crash handler.
+- `src/geometry/`: `EuclideanTransform`, `BoundingBox`, and geometry utilities.
+- `src/diagnostics/`: Structured diagnostic reporting.
+- `src/app/include/app/headless_run_coordinator.hpp`: Shared coordinator header for headless CLI execution.
 
-## Operating Rules
+## Build & Smoke Verification (Windows)
 
-- Prefer the bridge-backed `.mcp.json` entry when you want Codex to start LichtFeld for you. Use the raw HTTP endpoint only if LichtFeld is already running.
-- Prefer resources for discovery and current state; use tools for mutations.
-- Check tool metadata before invoking. `annotations` contains only the standard MCP hints `readOnlyHint`, `destructiveHint`, and `idempotentHint`. LichtFeld metadata is under `_meta`, using keys such as `app.lichtfeld/category`, `app.lichtfeld/kind`, `app.lichtfeld/runtime`, `app.lichtfeld/thread_affinity`, `app.lichtfeld/long_running`, and `app.lichtfeld/user_visible`.
-- For long-running operations, pair the mutating call with `runtime_job_describe`, `runtime_job_wait`, or `runtime_events_tail` instead of sleeping.
-- Do not guess operator ids, menu paths, panel ids, or UI tool ids. Read `operators/registry`, `ui/tools`, or `ui/menus` first.
-- After selection writes, confirm with `selection_get` or `lichtfeld://selection/current`.
-- Scene exports are synchronous in the current GUI implementation. `scene_export_status` reports idle semantics and `scene_export_cancel` cannot stop an export once started.
-- `editor_run` can wait inline. For longer scripts, use `editor_is_running`, `editor_wait`, and `editor_get_output`.
+On Chinese Windows systems, initialize MSVC and switch the console code page to UTF-8 (`chcp 65001`) with compiler cache disabled so Ninja tracks `/showIncludes` header dependencies properly.
 
-## Important Runtime Job IDs
+- **Build GUI + run smoke test (`windows-release`)**:
+  ```cmd
+  scripts\build-windows-release.cmd
+  ```
+  Or manually inside an MSVC x64 UTF-8 (`chcp 65001`) shell:
+  ```cmd
+  cmake --preset windows-release -DENABLE_COMPILER_CACHE=OFF
+  cmake --build build-windows-release --target LichtFeld-Slim
+  build-windows-release\LichtFeld-Slim.exe --version
+  ```
 
-- `training.main`
-- `editor.python`
-- `import.dataset`
-- `export.scene`
-- `export.video`
-- `operator.modal`
-
-## Default Playbooks
-
-### Load Dataset And Train
-
-- `scene_load_dataset` or `scene_load_checkpoint`
-- read `lichtfeld://scene/state`
-- `training_start`
-- watch `training.main` through `runtime_job_*` or `runtime_events_tail`
-
-### Manipulate UI Or Operators
-
-- read `lichtfeld://ui/state`
-- inspect `lichtfeld://ui/tools`, `lichtfeld://ui/menus`, or `lichtfeld://operators/registry`
-- call `ui_*` or `operator_*`
-- if the tool goes modal, watch `operator.modal` and `lichtfeld://operators/modal_state`
-- for confirm/input overlays, `ui_modal_get` then `ui_modal_press` with a button label
-
-### Work On Gaussian Selection
-
-- use `selection_rect`, `selection_click`, `selection_brush`, `selection_lasso`, or `selection_by_description`
-- verify via `selection_get` or `lichtfeld://selection/current`
-- then call `gaussians_read`, `gaussians_write`, `transform_*`, `scene_*`, or `operator_invoke`
-
-## Docs
-
-See `docs/docs/development/mcp/` for the repo-local MCP guide and workflow recipes.
+- **Build Headless Trainer (`windows-trainer`)**:
+  ```cmd
+  cmake --preset windows-trainer -DENABLE_COMPILER_CACHE=OFF
+  cmake --build build-windows-trainer --target lfs_train
+  build-windows-trainer\geosun_3dgs_train.exe --version
+  ```

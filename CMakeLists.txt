@@ -32,13 +32,12 @@ if(LFS_TRAINER_ONLY)
     endif()
     # The GUI dependency set is the manifest's default "gui" feature.
     set(VCPKG_MANIFEST_NO_DEFAULT_FEATURES ON CACHE BOOL "" FORCE)
-    set(LFS_ENFORCE_LINUX_GUI_BACKENDS OFF CACHE BOOL "" FORCE)
 endif()
 
 # Keep test-only packages out of the application dependency graph. Command-line
 # cache values are visible before project(), when the vcpkg toolchain resolves
 # manifest features.
-list(REMOVE_ITEM VCPKG_MANIFEST_FEATURES tests vulkan-validation)
+list(REMOVE_ITEM VCPKG_MANIFEST_FEATURES tests)
 if(BUILD_TESTS OR BUILD_TRAINING_TESTS OR BUILD_UNICODE_TEST_ONLY OR BUILD_FORMAT_TESTS OR BUILD_PANEL_LAYOUT_TESTS OR BUILD_VISUALIZER_TESTS)
     list(APPEND VCPKG_MANIFEST_FEATURES tests)
 endif()
@@ -85,11 +84,6 @@ set(ENV{VCPKG_MAX_CONCURRENCY} "${_LFS_EFFECTIVE_VCPKG_MAX_CONCURRENCY}")
 message(STATUS "vcpkg package build concurrency limited to ${_LFS_EFFECTIVE_VCPKG_MAX_CONCURRENCY}")
 unset(_LFS_EFFECTIVE_VCPKG_MAX_CONCURRENCY)
 unset(_LFS_HOST_PROCESSOR_COUNT)
-
-option(LFS_ENFORCE_LINUX_GUI_BACKENDS "Fail configure when Linux SDL3 would lack X11 and Wayland support" ON)
-
-include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/LinuxGuiSanity.cmake")
-lfs_linux_preflight_gui_backends()
 
 # Suppress CMake developer warnings
 set(CMAKE_SUPPRESS_DEVELOPER_WARNINGS ON CACHE BOOL "" FORCE)
@@ -562,9 +556,7 @@ find_package(xxHash CONFIG REQUIRED)
 find_package(OpenSSL REQUIRED)
 find_package(assimp REQUIRED)
 
-# Vulkan-native depth: glm::perspective/ortho/frustum must emit clip-space z in
-# [0, 1], not OpenGL's [-1, 1]. Keeps gl_FragDepth, the grid pass, the depth-
-# blit pass and the CPU-side NDC bound checks on a single convention.
+# Zero-to-one clip-space depth [0, 1] for D3D11/CUDA rasterizer camera conventions.
 target_compile_definitions(glm::glm INTERFACE GLM_FORCE_DEPTH_ZERO_TO_ONE)
 
 # TORCH_CUDA_ARCH_LIST is already defined by Torch

@@ -9,7 +9,7 @@
     {
       "name": "build",
       "displayName": "Build",
-      "description": "Release build: full application dependency set, one locally detected CUDA architecture, tests off, compiler cache on",
+      "description": "Release build of LichtFeld-Slim (Win32/D3D11/ImGui + CUDA rasterizer), one locally detected CUDA architecture, tests off, compiler cache on",
       "generator": "Ninja",
       "binaryDir": "${sourceDir}/build",
       "cacheVariables": {
@@ -32,7 +32,7 @@
     {
       "name": "trainer",
       "displayName": "Trainer only",
-      "description": "Release build of the headless lfs_train executable only: no GUI, Python, video, MCP/TCP or MoGe, and none of their vcpkg packages",
+      "description": "Release build of the headless geosun_3dgs_train executable only: no GUI or ImGui/ImPlot packages",
       "inherits": "build",
       "binaryDir": "${sourceDir}/build-trainer",
       "cacheVariables": {
@@ -66,7 +66,7 @@
     {
       "name": "windows-relwithdebinfo",
       "displayName": "Windows x64 RelWithDebInfo (Release-only dependencies)",
-      "description": "Optimized Windows x64 application with debug information, reusing the windows-release dependency profile; Vulkan validation remains enabled",
+      "description": "Optimized Windows x64 LichtFeld-Slim application with debug information, reusing the windows-release dependency profile",
       "inherits": "windows-release",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "RelWithDebInfo"
@@ -75,7 +75,7 @@
     {
       "name": "windows-trainer",
       "displayName": "Windows x64 Trainer only (Release-only dependencies)",
-      "description": "Headless lfs_train only, reusing the windows-release dependency profile without the GUI, Python, video, MCP/TCP or MoGe packages",
+      "description": "Headless geosun_3dgs_train only, reusing the windows-release dependency profile without GUI dependencies",
       "inherits": "windows-release",
       "cacheVariables": {
         "LFS_TRAINER_ONLY": "ON"
@@ -99,7 +99,7 @@
     {
       "name": "linux-relwithdebinfo",
       "displayName": "Linux x64 RelWithDebInfo (Release-only dependencies)",
-      "description": "Optimized Linux x64 application with debug information, reusing the linux-release dependency profile; Vulkan validation remains enabled",
+      "description": "Optimized Linux x64 application with debug information, reusing the linux-release dependency profile",
       "inherits": "linux-release",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "RelWithDebInfo"
