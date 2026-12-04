@@ -79,6 +79,10 @@ namespace lfs::training {
 
         size_t total_cuda_bytes = 0;
         size_t cpu_fallback_count = 0;
+        uint64_t total_pixels = 0;
+        uint64_t zero_pixels = 0;
+        uint64_t low_pixels = 0;
+        double weight_sum = 0.0;
         for (const auto& cam : cameras) {
             if (!cam || cam->is_undistort_prepared())
                 continue;
@@ -93,6 +97,21 @@ namespace lfs::training {
                 continue;
             }
             const size_t bytes = tensor.numel();
+            const uint8_t* ptr = tensor.ptr<uint8_t>();
+            uint64_t local_sum = 0;
+            uint64_t local_zero = 0;
+            uint64_t local_low = 0;
+            for (size_t i = 0; i < bytes; ++i) {
+                const uint8_t v = ptr[i];
+                local_sum += v;
+                local_zero += (v == 0);
+                local_low += (v < 128);
+            }
+            total_pixels += bytes;
+            zero_pixels += local_zero;
+            low_pixels += local_low;
+            weight_sum += static_cast<double>(local_sum) / 255.0;
+
             if (try_cuda && total_cuda_bytes + bytes <= kMaxCudaResidentWeightBytes) {
                 tensor = tensor.cuda();
                 total_cuda_bytes += bytes;
@@ -103,10 +122,14 @@ namespace lfs::training {
         }
 
         if (!weights_by_uid_.empty()) {
-            LOG_INFO("Photometric diffuse weights loaded for {}/{} training cameras ({:.1f} MiB CUDA, {} CPU)",
+            const double mean_weight = total_pixels > 0 ? weight_sum / static_cast<double>(total_pixels) : 0.0;
+            const double zero_pct = total_pixels > 0 ? 100.0 * static_cast<double>(zero_pixels) / static_cast<double>(total_pixels) : 0.0;
+            const double low_pct = total_pixels > 0 ? 100.0 * static_cast<double>(low_pixels) / static_cast<double>(total_pixels) : 0.0;
+            LOG_INFO("Photometric diffuse weights loaded for {}/{} training cameras ({:.1f} MiB CUDA, {} CPU; mean={:.3f}, zero={:.1f}%, <0.5={:.1f}%)",
                      weights_by_uid_.size(), cameras.size(),
                      static_cast<double>(total_cuda_bytes) / (1024.0 * 1024.0),
-                     cpu_fallback_count);
+                     cpu_fallback_count,
+                     mean_weight, zero_pct, low_pct);
         }
     }
 

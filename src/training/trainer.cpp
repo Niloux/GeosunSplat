@@ -105,10 +105,12 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <nlohmann/json.hpp>
 #include <numeric>
 #include <nvtx3/nvToolsExt.h>
 #include <nvtx3/nvToolsExtCudaRt.h>
 #include <optional>
+#include <sstream>
 #include <string_view>
 #include <thread>
 #include <unordered_map>
@@ -2980,7 +2982,7 @@ namespace lfs::training {
         }
         for (size_t i = 0; i < loss_slots_.size(); ++i) {
             loss_slots_[i].pinned = static_cast<float*>(
-                lfs::core::PinnedMemoryAllocator::instance().allocate(2 * sizeof(float)));
+                lfs::core::PinnedMemoryAllocator::instance().allocate(kLossSlotFloats * sizeof(float)));
             LFS_ASSERT_MSG(
                 loss_slots_[i].pinned != nullptr,
                 std::format("Trainer loss slot {} pinned allocation failed", i));
@@ -3079,7 +3081,8 @@ namespace lfs::training {
     }
 
     void Trainer::submitLossReadback(const lfs::core::Tensor& total_loss, int iter,
-                                     const lfs::core::Tensor& region_weight) {
+                                     const lfs::core::Tensor& region_weight,
+                                     const LossBreakdownTensors& breakdown) {
         LossReadbackSlot& slot = loss_slots_[loss_slot_head_];
         if (!slot.pinned || !slot.done) {
             return;
@@ -3094,21 +3097,149 @@ namespace lfs::training {
             slot.in_flight = false;
         }
         // The slot is not in flight, so the host may write it before queuing the copies.
-        slot.pinned[1] = 1.0f;
-        if (cudaMemcpyAsync(slot.pinned, total_loss.ptr<float>(), sizeof(float),
+        slot.pinned[kLossRegionWeight] = 1.0f;
+        for (size_t idx = kLossPhoto; idx < kLossSlotFloats; ++idx) {
+            slot.pinned[idx] = 0.0f;
+        }
+        if (cudaMemcpyAsync(slot.pinned + kLossTotal, total_loss.ptr<float>(), sizeof(float),
                             cudaMemcpyDeviceToHost, training_stream_) != cudaSuccess) {
             return;
         }
         if (region_weight.is_valid() &&
-            cudaMemcpyAsync(slot.pinned + 1, region_weight.ptr<float>(), sizeof(float),
+            cudaMemcpyAsync(slot.pinned + kLossRegionWeight, region_weight.ptr<float>(), sizeof(float),
                             cudaMemcpyDeviceToHost, training_stream_) != cudaSuccess) {
             return;
         }
+        const auto copy_scalar = [&](const size_t idx, const lfs::core::Tensor& tensor) {
+            if (!tensor.is_valid() || tensor.numel() == 0 ||
+                tensor.device() != lfs::core::Device::CUDA ||
+                tensor.dtype() != lfs::core::DataType::Float32) {
+                return;
+            }
+            tensor.sync_to_stream(training_stream_);
+            (void)cudaMemcpyAsync(slot.pinned + idx, tensor.ptr<float>(), sizeof(float),
+                                  cudaMemcpyDeviceToHost, training_stream_);
+        };
+        copy_scalar(kLossPhoto, breakdown.photo);
+        copy_scalar(kLossMaskReg, breakdown.mask_reg);
+        copy_scalar(kLossGradRes, breakdown.grad_res);
+        copy_scalar(kLossDepth, breakdown.depth);
+        copy_scalar(kLossNormal, breakdown.normal);
+        copy_scalar(kLossNormalDepth, breakdown.normal_depth);
+        copy_scalar(kLossNormalCons, breakdown.normal_cons);
+        copy_scalar(kLossColorVar, breakdown.color_var);
+        copy_scalar(kLossScaleReg, breakdown.scale_reg);
+        copy_scalar(kLossErankReg, breakdown.erank_reg);
+        copy_scalar(kLossDcReg, breakdown.dc_reg);
+        copy_scalar(kLossOpacityReg, breakdown.opacity_reg);
+        copy_scalar(kLossTvReg, breakdown.tv_reg);
+        copy_scalar(kLossPpispReg, breakdown.ppisp_reg);
         if (cudaEventRecord(slot.done, training_stream_) == cudaSuccess) {
             slot.iter = iter;
             slot.in_flight = true;
             loss_slot_head_ = (loss_slot_head_ + 1) % LOSS_RING;
         }
+    }
+
+    void Trainer::flushLossDiagWindow(const int iter, const bool force, const bool in_controller_phase) {
+        if (loss_diag_window_.count == 0 && (!force || loss_diag_window_.missed_cropbox == 0))
+            return;
+        const auto now = std::chrono::steady_clock::now();
+        if (!loss_diag_window_.initialized) {
+            loss_diag_window_.train_start = now;
+            loss_diag_window_.window_start = now;
+            loss_diag_window_.window_start_iter = std::max(0, iter - 1);
+            loss_diag_window_.last_logged_iter = std::max(0, iter - 1);
+            loss_diag_window_.initialized = true;
+        }
+        const double inv_n = loss_diag_window_.count > 0 ? (1.0 / static_cast<double>(loss_diag_window_.count)) : 0.0;
+        const auto avg = [&](const size_t idx) -> double { return loss_diag_window_.sums[idx] * inv_n; };
+
+        const double win_secs = std::chrono::duration<double>(now - loss_diag_window_.window_start).count();
+        const int delta_iters = std::max(0, iter - loss_diag_window_.window_start_iter);
+        const double it_per_sec = (win_secs > 1e-4 && delta_iters > 0) ? (static_cast<double>(delta_iters) / win_secs) : 0.0;
+        const double elapsed_s = std::chrono::duration<double>(now - loss_diag_window_.train_start).count();
+
+        const size_t active_splats = strategy_ ? reported_gaussian_count(strategy_->get_model()) : 0;
+        const size_t total_slots = strategy_ ? static_cast<size_t>(strategy_->get_model().size()) : 0;
+        const int sh_deg = strategy_ ? strategy_->get_model().get_active_sh_degree() : 0;
+        const double means_lr = strategy_ ? strategy_->get_optimizer().get_param_lr(ParamType::Means) : 0.0;
+        const int total_iters = get_total_iterations();
+
+        std::ostringstream breakdown_str;
+        breakdown_str << std::fixed << std::setprecision(4);
+        const auto append_term = [&](const char* name, const size_t idx) {
+            const double v = avg(idx);
+            if (std::abs(v) > 1e-7) {
+                if (breakdown_str.tellp() > 0)
+                    breakdown_str << ' ';
+                breakdown_str << name << '=' << v;
+            }
+        };
+        append_term("photo", kLossPhoto);
+        append_term("grad", kLossGradRes);
+        append_term("depth", kLossDepth);
+        append_term("norm", kLossNormal);
+        append_term("n_dep", kLossNormalDepth);
+        append_term("n_cons", kLossNormalCons);
+        append_term("cvar", kLossColorVar);
+        append_term("mask", kLossMaskReg);
+        append_term("scale", kLossScaleReg);
+        append_term("erank", kLossErankReg);
+        append_term("dc", kLossDcReg);
+        append_term("opac", kLossOpacityReg);
+        append_term("tv", kLossTvReg);
+        append_term("ppisp", kLossPpispReg);
+
+        LOG_INFO("[Train iter={}/{}] loss={:.4f} ({}) | splats={}/{} | sh={} | lr={:.2e} | {:.1f} it/s",
+                 iter, total_iters, avg(kLossTotal),
+                 breakdown_str.str().empty() ? "none" : breakdown_str.str(),
+                 active_splats, total_slots, sh_deg, means_lr, it_per_sec);
+
+        if (!params_.dataset.output_path.empty()) {
+            std::error_code ec;
+            lfs::core::native_fs::create_directories(params_.dataset.output_path, ec);
+            const auto jsonl_path = params_.dataset.output_path / "train_diagnostics.jsonl";
+            std::ofstream out;
+            if (lfs::core::open_file_for_write(jsonl_path, std::ios::app, out)) {
+                nlohmann::json row = {
+                    {"iter", iter},
+                    {"total_iters", total_iters},
+                    {"samples", loss_diag_window_.count},
+                    {"missed_cropbox", loss_diag_window_.missed_cropbox},
+                    {"loss", avg(kLossTotal)},
+                    {"photo", avg(kLossPhoto)},
+                    {"mask_reg", avg(kLossMaskReg)},
+                    {"grad_res", avg(kLossGradRes)},
+                    {"depth", avg(kLossDepth)},
+                    {"normal", avg(kLossNormal)},
+                    {"normal_depth", avg(kLossNormalDepth)},
+                    {"normal_cons", avg(kLossNormalCons)},
+                    {"color_var", avg(kLossColorVar)},
+                    {"scale_reg", avg(kLossScaleReg)},
+                    {"erank_reg", avg(kLossErankReg)},
+                    {"dc_reg", avg(kLossDcReg)},
+                    {"opacity_reg", avg(kLossOpacityReg)},
+                    {"tv_reg", avg(kLossTvReg)},
+                    {"ppisp_reg", avg(kLossPpispReg)},
+                    {"active_splats", active_splats},
+                    {"total_slots", total_slots},
+                    {"sh_degree", sh_deg},
+                    {"means_lr", means_lr},
+                    {"iter_per_sec", it_per_sec},
+                    {"elapsed_s", elapsed_s},
+                    {"in_controller_phase", in_controller_phase},
+                };
+                out << row.dump() << '\n';
+            }
+        }
+
+        loss_diag_window_.count = 0;
+        loss_diag_window_.missed_cropbox = 0;
+        loss_diag_window_.sums.fill(0.0);
+        loss_diag_window_.last_logged_iter = iter;
+        loss_diag_window_.window_start_iter = iter;
+        loss_diag_window_.window_start = now;
     }
 
     std::expected<void, std::string> Trainer::harvestLossReadbacks(bool drain, bool in_controller_phase) {
@@ -3128,11 +3259,30 @@ namespace lfs::training {
             slot.in_flight = false;
 
             // The view missed the crop box: its region loss says nothing, keep the last value.
-            if (slot.pinned[1] < 1.0f)
+            if (slot.pinned[kLossRegionWeight] < 1.0f) {
+                ++loss_diag_window_.missed_cropbox;
                 continue;
-            const float loss_value = slot.pinned[0];
+            }
+            const float loss_value = slot.pinned[kLossTotal];
             if (std::isnan(loss_value) || std::isinf(loss_value)) {
                 return std::unexpected(std::format("NaN/Inf loss at iteration {}", slot.iter));
+            }
+
+            if (!loss_diag_window_.initialized) {
+                const auto now = std::chrono::steady_clock::now();
+                loss_diag_window_.train_start = now;
+                loss_diag_window_.window_start = now;
+                loss_diag_window_.window_start_iter = std::max(0, slot.iter - 1);
+                loss_diag_window_.last_logged_iter = std::max(0, slot.iter - 1);
+                loss_diag_window_.initialized = true;
+            }
+            ++loss_diag_window_.count;
+            loss_diag_window_.sums[kLossTotal] += static_cast<double>(loss_value);
+            for (size_t idx = kLossPhoto; idx < kLossSlotFloats; ++idx) {
+                const float term = slot.pinned[idx];
+                if (std::isfinite(term)) {
+                    loss_diag_window_.sums[idx] += static_cast<double>(term);
+                }
             }
 
             current_loss_ = loss_value;
@@ -3149,6 +3299,13 @@ namespace lfs::training {
                 .num_gaussians = static_cast<int>(reported_gaussian_count(strategy_->get_model())),
                 .is_refining = strategy_->is_refining(slot.iter)}
                 .emit();
+
+            if (slot.iter == 1 || (slot.iter - loss_diag_window_.last_logged_iter) >= 500) {
+                flushLossDiagWindow(slot.iter, false, in_controller_phase);
+            }
+        }
+        if (drain) {
+            flushLossDiagWindow(current_iteration_.load(), true, in_controller_phase);
         }
         return {};
     }
@@ -3861,6 +4018,398 @@ namespace lfs::training {
         if (params_.dataset.output_path.empty())
             return {};
         return write_capture_sessions(params_.dataset.output_path / "sessions.tsv", capture_sessions());
+    }
+
+    void Trainer::log_and_save_model_health(const std::filesystem::path& out_path,
+                                            const int iteration,
+                                            const char* const stage_label) const {
+        if (!strategy_)
+            return;
+        try {
+            const auto& model = strategy_->get_model();
+            const size_t n = static_cast<size_t>(model.size());
+            if (n == 0)
+                return;
+
+            std::vector<uint8_t> deleted_host;
+            if (model.deleted_mask_matches_size()) {
+                const auto del_u8 = model.deleted().to(lfs::core::DataType::UInt8).cpu().contiguous();
+                if (del_u8.is_valid() && del_u8.numel() == n) {
+                    const auto* p = del_u8.ptr<uint8_t>();
+                    deleted_host.assign(p, p + n);
+                }
+            }
+
+            std::vector<uint8_t> outside_host;
+            if (const auto crop = current_cropbox()) {
+                if (const auto mask = training_cropbox_crop_mask(model, *crop)) {
+                    const auto out_u8 = mask->to(lfs::core::DataType::UInt8).cpu().contiguous();
+                    if (out_u8.is_valid() && out_u8.numel() == n) {
+                        const auto* p = out_u8.ptr<uint8_t>();
+                        outside_host.assign(p, p + n);
+                    }
+                }
+            }
+
+            const auto opacity_cpu = model.opacity_raw().to(lfs::core::DataType::Float32).cpu().contiguous();
+            const auto scaling_cpu = model.scaling_raw().to(lfs::core::DataType::Float32).cpu().contiguous();
+            const float* opac_ptr = opacity_cpu.is_valid() ? opacity_cpu.ptr<float>() : nullptr;
+            const float* scale_ptr = scaling_cpu.is_valid() ? scaling_cpu.ptr<float>() : nullptr;
+            const size_t opac_stride = opacity_cpu.ndim() == 2 ? static_cast<size_t>(opacity_cpu.shape()[1]) : 1;
+            const size_t scale_stride = scaling_cpu.ndim() == 2 ? static_cast<size_t>(scaling_cpu.shape()[1]) : 3;
+
+            std::vector<float> opacities;
+            std::vector<float> s_max_vals;
+            std::vector<float> s_min_vals;
+            std::vector<float> aspect_vals;
+            opacities.reserve(n);
+            s_max_vals.reserve(n);
+            s_min_vals.reserve(n);
+            aspect_vals.reserve(n);
+
+            size_t active_splats = 0;
+            size_t deleted_splats = 0;
+            size_t outside_cropbox = 0;
+            size_t opac_non_finite = 0;
+            size_t opac_lt_005 = 0;
+            size_t opac_gt_095 = 0;
+            size_t scale_non_finite = 0;
+            size_t aspect_gt_20 = 0;
+
+            for (size_t i = 0; i < n; ++i) {
+                if (!deleted_host.empty() && deleted_host[i] != 0) {
+                    ++deleted_splats;
+                    continue;
+                }
+                ++active_splats;
+                if (!outside_host.empty() && outside_host[i] != 0) {
+                    ++outside_cropbox;
+                }
+                if (opac_ptr) {
+                    const float raw = opac_ptr[i * opac_stride];
+                    if (!std::isfinite(raw)) {
+                        ++opac_non_finite;
+                    } else {
+                        const float op = raw >= 0.0f
+                                             ? 1.0f / (1.0f + std::exp(-raw))
+                                             : std::exp(raw) / (1.0f + std::exp(raw));
+                        opacities.push_back(op);
+                        if (op < 0.05f)
+                            ++opac_lt_005;
+                        if (op > 0.95f)
+                            ++opac_gt_095;
+                    }
+                }
+                if (scale_ptr && scale_stride >= 3) {
+                    const float rx = scale_ptr[i * scale_stride + 0];
+                    const float ry = scale_ptr[i * scale_stride + 1];
+                    const float rz = scale_ptr[i * scale_stride + 2];
+                    if (!std::isfinite(rx) || !std::isfinite(ry) || !std::isfinite(rz)) {
+                        ++scale_non_finite;
+                    } else {
+                        const float sx = std::exp(std::clamp(rx, -30.0f, 30.0f));
+                        const float sy = std::exp(std::clamp(ry, -30.0f, 30.0f));
+                        const float sz = std::exp(std::clamp(rz, -30.0f, 30.0f));
+                        const float smax = std::max({sx, sy, sz});
+                        const float smin = std::min({sx, sy, sz});
+                        const float asp = smax / std::max(smin, 1e-8f);
+                        s_max_vals.push_back(smax);
+                        s_min_vals.push_back(smin);
+                        aspect_vals.push_back(asp);
+                        if (asp > 20.0f)
+                            ++aspect_gt_20;
+                    }
+                }
+            }
+
+            const auto pct = [](std::vector<float>& vals, const double q) -> double {
+                if (vals.empty())
+                    return 0.0;
+                const size_t idx = static_cast<size_t>(std::clamp(q, 0.0, 1.0) * static_cast<double>(vals.size() - 1));
+                std::nth_element(vals.begin(), vals.begin() + static_cast<std::ptrdiff_t>(idx), vals.end());
+                return static_cast<double>(vals[idx]);
+            };
+
+            const double op_min = opacities.empty() ? 0.0 : static_cast<double>(*std::min_element(opacities.begin(), opacities.end()));
+            const double op_max = opacities.empty() ? 0.0 : static_cast<double>(*std::max_element(opacities.begin(), opacities.end()));
+            const double op_p10 = pct(opacities, 0.10);
+            const double op_p50 = pct(opacities, 0.50);
+            const double op_p90 = pct(opacities, 0.90);
+
+            const double smax_p50 = pct(s_max_vals, 0.50);
+            const double smax_p95 = pct(s_max_vals, 0.95);
+            const double smax_p99 = pct(s_max_vals, 0.99);
+            const double smax_max = s_max_vals.empty() ? 0.0 : static_cast<double>(*std::max_element(s_max_vals.begin(), s_max_vals.end()));
+            const double smin_p10 = pct(s_min_vals, 0.10);
+            const double smin_p50 = pct(s_min_vals, 0.50);
+            const double asp_p50 = pct(aspect_vals, 0.50);
+            const double asp_p95 = pct(aspect_vals, 0.95);
+
+            const double active_denom = active_splats > 0 ? static_cast<double>(active_splats) : 1.0;
+            const double outside_pct = !outside_host.empty() ? 100.0 * static_cast<double>(outside_cropbox) / active_denom : 0.0;
+            const double lt005_pct = !opacities.empty() ? 100.0 * static_cast<double>(opac_lt_005) / static_cast<double>(opacities.size()) : 0.0;
+            const double gt095_pct = !opacities.empty() ? 100.0 * static_cast<double>(opac_gt_095) / static_cast<double>(opacities.size()) : 0.0;
+            const double asp20_pct = !aspect_vals.empty() ? 100.0 * static_cast<double>(aspect_gt_20) / static_cast<double>(aspect_vals.size()) : 0.0;
+
+            nlohmann::json doc = {
+                {"stage", stage_label ? stage_label : ""},
+                {"iteration", iteration},
+                {"total_slots", n},
+                {"active_splats", active_splats},
+                {"deleted_splats", deleted_splats},
+                {"cropbox_checked", !outside_host.empty()},
+                {"outside_cropbox", outside_cropbox},
+                {"inside_cropbox", !outside_host.empty() ? (active_splats - outside_cropbox) : active_splats},
+                {"outside_cropbox_pct", outside_pct},
+                {"opacity", {
+                    {"non_finite", opac_non_finite},
+                    {"min", op_min},
+                    {"p10", op_p10},
+                    {"p50", op_p50},
+                    {"p90", op_p90},
+                    {"max", op_max},
+                    {"frac_lt_005", lt005_pct / 100.0},
+                    {"frac_gt_095", gt095_pct / 100.0},
+                }},
+                {"scale", {
+                    {"non_finite", scale_non_finite},
+                    {"s_max_p50", smax_p50},
+                    {"s_max_p95", smax_p95},
+                    {"s_max_p99", smax_p99},
+                    {"s_max_max", smax_max},
+                    {"s_min_p10", smin_p10},
+                    {"s_min_p50", smin_p50},
+                    {"aspect_p50", asp_p50},
+                    {"aspect_p95", asp_p95},
+                    {"frac_aspect_gt_20", asp20_pct / 100.0},
+                }},
+            };
+
+            LOG_INFO("[ModelHealth {} iter={}] active={}/{} (deleted={}), outside_cropbox={} ({:.1f}%) | "
+                     "opacity p10={:.3f} p50={:.3f} p90={:.3f} (<0.05: {:.1f}%, >0.95: {:.1f}%, nan={}) | "
+                     "scale_max p50={:.4f} p95={:.4f} p99={:.4f} max={:.4f} | aspect p50={:.1f} p95={:.1f} (>20: {:.1f}%)",
+                     stage_label ? stage_label : "", iteration,
+                     active_splats, n, deleted_splats, outside_cropbox, outside_pct,
+                     op_p10, op_p50, op_p90, lt005_pct, gt095_pct, opac_non_finite,
+                     smax_p50, smax_p95, smax_p99, smax_max,
+                     asp_p50, asp_p95, asp20_pct);
+
+            if (model.has_spherical_beta()) {
+                const int lobes = model.get_sb_lobes();
+                const auto sb_cpu = model.sb_params_raw().to(lfs::core::DataType::Float32).cpu().contiguous();
+                if (sb_cpu.is_valid() && sb_cpu.ndim() == 2 &&
+                    sb_cpu.shape()[0] == n &&
+                    sb_cpu.shape()[1] == static_cast<size_t>(lobes) * lfs::core::SplatData::SB_PARAMS_PER_LOBE) {
+                    const float* sb_ptr = sb_cpu.ptr<float>();
+                    const size_t stride = sb_cpu.shape()[1];
+                    std::vector<float> sb_rgb_max;
+                    std::vector<float> sb_betas;
+                    sb_rgb_max.reserve(active_splats * static_cast<size_t>(lobes));
+                    sb_betas.reserve(active_splats * static_cast<size_t>(lobes));
+                    size_t sb_active_gt_005 = 0;
+                    constexpr float kSbSoftplusBeta = 6.931471805599453f; // matches SphericalBeta.h
+                    auto softplus = [kSbSoftplusBeta](const float x) {
+                        const float z = x * kSbSoftplusBeta;
+                        return z > 20.0f ? x : std::log1p(std::exp(std::max(z, -40.0f))) / kSbSoftplusBeta;
+                    };
+                    for (size_t i = 0; i < n; ++i) {
+                        if (!deleted_host.empty() && deleted_host[i] != 0)
+                            continue;
+                        for (int l = 0; l < lobes; ++l) {
+                            const float* lobe = sb_ptr + i * stride + static_cast<size_t>(l) * lfs::core::SplatData::SB_PARAMS_PER_LOBE;
+                            const float r = softplus(lobe[0]);
+                            const float g = softplus(lobe[1]);
+                            const float b = softplus(lobe[2]);
+                            const float mx = std::max({r, g, b});
+                            if (std::isfinite(mx)) {
+                                sb_rgb_max.push_back(mx);
+                                if (mx > 0.05f)
+                                    ++sb_active_gt_005;
+                            }
+                            if (std::isfinite(lobe[5]))
+                                sb_betas.push_back(lobe[5]);
+                        }
+                    }
+                    const double sb_p50 = pct(sb_rgb_max, 0.50);
+                    const double sb_p95 = pct(sb_rgb_max, 0.95);
+                    const double sb_max = sb_rgb_max.empty() ? 0.0 : static_cast<double>(*std::max_element(sb_rgb_max.begin(), sb_rgb_max.end()));
+                    const double sb_act_pct = !sb_rgb_max.empty() ? 100.0 * static_cast<double>(sb_active_gt_005) / static_cast<double>(sb_rgb_max.size()) : 0.0;
+                    const double beta_p10 = pct(sb_betas, 0.10);
+                    const double beta_p50 = pct(sb_betas, 0.50);
+                    const double beta_p95 = pct(sb_betas, 0.95);
+                    doc["spherical_beta"] = {
+                        {"lobes", lobes},
+                        {"lobe_samples", sb_rgb_max.size()},
+                        {"rgb_max_p50", sb_p50},
+                        {"rgb_max_p95", sb_p95},
+                        {"rgb_max_max", sb_max},
+                        {"frac_rgb_max_gt_005", sb_act_pct / 100.0},
+                        {"beta_p10", beta_p10},
+                        {"beta_p50", beta_p50},
+                        {"beta_p95", beta_p95},
+                    };
+                    LOG_INFO("[ModelHealth {} SB] lobes={} rgb_max p50={:.4f} p95={:.4f} max={:.4f} (>0.05: {:.1f}%) | beta p10={:.2f} p50={:.2f} p95={:.2f}",
+                             stage_label ? stage_label : "", lobes, sb_p50, sb_p95, sb_max, sb_act_pct,
+                             beta_p10, beta_p50, beta_p95);
+                }
+            }
+
+            if (!out_path.empty()) {
+                std::error_code ec;
+                lfs::core::native_fs::create_directories(out_path.parent_path(), ec);
+                std::ofstream out;
+                if (lfs::core::open_file_for_write(out_path, out)) {
+                    out << doc.dump(2) << '\n';
+                }
+            }
+        } catch (const std::exception& e) {
+            LOG_WARN("Failed to compute model health diagnostics: {}", e.what());
+        }
+    }
+
+    void Trainer::write_training_diagnostics_reports(const int terminal_iteration, const bool user_stopped) const {
+        (void)user_stopped;
+        std::unordered_map<int, std::string> uid_to_name;
+        if (train_dataset_) {
+            for (const auto& cam : train_dataset_->get_cameras()) {
+                if (cam)
+                    uid_to_name.emplace(cam->uid(), cam->image_name());
+            }
+        }
+
+        std::unordered_map<int, float> uid_to_ev;
+        if (ppisp_ && ppisp_->isFinalized()) {
+            ppisp_->log_eval_diagnostics();
+            const auto exposures = ppisp_->frame_exposures_by_uid();
+            if (!exposures.empty()) {
+                std::vector<std::pair<float, int>> ev_with_uid;
+                ev_with_uid.reserve(exposures.size());
+                for (const auto& [uid, ev] : exposures) {
+                    uid_to_ev.emplace(uid, ev);
+                    if (std::isfinite(ev))
+                        ev_with_uid.emplace_back(ev, uid);
+                }
+                if (!ev_with_uid.empty()) {
+                    std::sort(ev_with_uid.begin(), ev_with_uid.end(),
+                              [](const auto& a, const auto& b) { return a.first < b.first; });
+                    const size_t n = ev_with_uid.size();
+                    const auto name_of = [&](const int uid) -> std::string {
+                        if (const auto it = uid_to_name.find(uid); it != uid_to_name.end())
+                            return it->second;
+                        return std::format("uid={}", uid);
+                    };
+                    LOG_INFO("Exposure EV summary (n={}): min={:.3f} p05={:.3f} p50={:.3f} p95={:.3f} max={:.3f} | darkest={} ({:.3f} EV), brightest={} ({:.3f} EV)",
+                             n,
+                             ev_with_uid.front().first,
+                             ev_with_uid[static_cast<size_t>(0.05 * static_cast<double>(n - 1))].first,
+                             ev_with_uid[(n - 1) / 2].first,
+                             ev_with_uid[static_cast<size_t>(0.95 * static_cast<double>(n - 1))].first,
+                             ev_with_uid.back().first,
+                             name_of(ev_with_uid.front().second), ev_with_uid.front().first,
+                             name_of(ev_with_uid.back().second), ev_with_uid.back().first);
+                }
+            }
+        }
+
+        const auto heatmap = getCameraLossHeatmap();
+        if (heatmap && train_dataset_ && !params_.dataset.output_path.empty()) {
+            try {
+                std::vector<float> ema_cpu;
+                std::vector<float> latest_cpu;
+                if (heatmap->ema_loss_gpu.is_valid())
+                    ema_cpu = heatmap->ema_loss_gpu.cpu().to_vector();
+                if (heatmap->latest_loss_gpu.is_valid())
+                    latest_cpu = heatmap->latest_loss_gpu.cpu().to_vector();
+
+                struct CamLossRow {
+                    int uid = -1;
+                    int camera_id = -1;
+                    std::string image_name;
+                    float ema_loss = -1.0f;
+                    float latest_loss = -1.0f;
+                    std::optional<float> exposure_ev;
+                };
+                std::vector<CamLossRow> rows;
+                std::vector<float> valid_ema;
+                for (const auto& cam : train_dataset_->get_cameras()) {
+                    if (!cam)
+                        continue;
+                    const auto slot_it = heatmap->uid_to_slot.find(cam->uid());
+                    if (slot_it == heatmap->uid_to_slot.end())
+                        continue;
+                    const size_t slot = slot_it->second;
+                    const float ema = slot < ema_cpu.size() ? ema_cpu[slot] : -1.0f;
+                    const float lat = slot < latest_cpu.size() ? latest_cpu[slot] : -1.0f;
+                    std::optional<float> ev;
+                    if (const auto ev_it = uid_to_ev.find(cam->uid()); ev_it != uid_to_ev.end())
+                        ev = ev_it->second;
+                    rows.push_back({cam->uid(), cam->camera_id(), cam->image_name(), ema, lat, ev});
+                    if (std::isfinite(ema) && ema >= 0.0f)
+                        valid_ema.push_back(ema);
+                }
+                std::sort(rows.begin(), rows.end(), [](const CamLossRow& a, const CamLossRow& b) {
+                    return a.ema_loss > b.ema_loss;
+                });
+                std::sort(valid_ema.begin(), valid_ema.end());
+
+                nlohmann::json cameras_json = nlohmann::json::array();
+                for (const auto& r : rows) {
+                    nlohmann::json item = {
+                        {"uid", r.uid},
+                        {"camera_id", r.camera_id},
+                        {"image_name", r.image_name},
+                        {"ema_loss", r.ema_loss},
+                        {"latest_loss", r.latest_loss},
+                    };
+                    if (r.exposure_ev)
+                        item["exposure_ev"] = *r.exposure_ev;
+                    cameras_json.push_back(std::move(item));
+                }
+
+                nlohmann::json out_doc = {
+                    {"iteration", terminal_iteration},
+                    {"camera_count", rows.size()},
+                    {"valid_count", valid_ema.size()},
+                    {"cameras", std::move(cameras_json)},
+                };
+                if (!valid_ema.empty()) {
+                    const size_t vn = valid_ema.size();
+                    out_doc["summary"] = {
+                        {"min", valid_ema.front()},
+                        {"p50", valid_ema[(vn - 1) / 2]},
+                        {"p90", valid_ema[static_cast<size_t>(0.90 * static_cast<double>(vn - 1))]},
+                        {"p95", valid_ema[static_cast<size_t>(0.95 * static_cast<double>(vn - 1))]},
+                        {"max", valid_ema.back()},
+                    };
+                    std::string top_str;
+                    const size_t top_n = std::min<size_t>(5, rows.size());
+                    for (size_t i = 0; i < top_n; ++i) {
+                        if (rows[i].ema_loss < 0.0f)
+                            break;
+                        if (!top_str.empty())
+                            top_str += ", ";
+                        top_str += std::format("{}={:.4f}", rows[i].image_name, rows[i].ema_loss);
+                    }
+                    LOG_INFO("Train camera EMA loss (n={}): min={:.4f} p50={:.4f} p90={:.4f} p95={:.4f} max={:.4f} | worst5: {}",
+                             vn,
+                             valid_ema.front(),
+                             valid_ema[(vn - 1) / 2],
+                             valid_ema[static_cast<size_t>(0.90 * static_cast<double>(vn - 1))],
+                             valid_ema[static_cast<size_t>(0.95 * static_cast<double>(vn - 1))],
+                             valid_ema.back(),
+                             top_str);
+                }
+
+                std::error_code ec;
+                lfs::core::native_fs::create_directories(params_.dataset.output_path, ec);
+                std::ofstream out;
+                if (lfs::core::open_file_for_write(params_.dataset.output_path / "train_camera_loss.json", out)) {
+                    out << out_doc.dump(2) << '\n';
+                }
+            } catch (const std::exception& e) {
+                LOG_WARN("Failed to write train_camera_loss.json: {}", e.what());
+            }
+        }
     }
 
     void Trainer::maybe_publish_camera_loss_heatmap(const int iter, const bool force) {
@@ -5710,6 +6259,15 @@ namespace lfs::training {
 
                 // The crop box for this whole step; refine steps also get fresh score masks.
                 refresh_cropbox_snapshot();
+                if (cropbox_ && !cropbox_bounds_logged_) {
+                    cropbox_bounds_logged_ = true;
+                    LOG_INFO("Training cropbox active: min=({:.3f},{:.3f},{:.3f}) max=({:.3f},{:.3f},{:.3f}) inverse={} crop_on_finish={} loss_weight={:.3f} lr_scale={:.3f} growth_inside={:.2f}",
+                             cropbox_->min.x, cropbox_->min.y, cropbox_->min.z,
+                             cropbox_->max.x, cropbox_->max.y, cropbox_->max.z,
+                             cropbox_->inverse, params_.optimization.crop_to_cropbox,
+                             params_.optimization.cropbox_loss_weight, params_.optimization.cropbox_lr_scale,
+                             params_.optimization.cropbox_growth_inside);
+                }
                 if (strategy_) {
                     auto& optimizer = strategy_->get_optimizer();
                     if (strategy_->is_refining(iter)) {
@@ -5858,6 +6416,12 @@ namespace lfs::training {
                     record_pipeline_vram_breakdown(getActiveImageLoader());
                 }
                 auto& loss_tensor_gpu = loss_accumulator_;
+                LossBreakdownTensors loss_breakdown;
+                const bool capture_breakdown = is_loss_readback_iteration(iter);
+                const auto accum_term = [capture_breakdown](lfs::core::Tensor& dst, const lfs::core::Tensor& src) {
+                    if (capture_breakdown && src.is_valid() && src.numel() > 0)
+                        dst = dst.is_valid() ? (dst + src) : src;
+                };
                 RenderOutput r_output;
                 r_output.camera = cam;
                 r_output.target_image = gt_image;
@@ -6075,6 +6639,12 @@ namespace lfs::training {
                                 auto& model_for_fwd = strategy_->get_model();
                                 const bool sb_active_this_iter =
                                     model_for_fwd.has_spherical_beta() && iter >= step_params.sb_start_iter;
+                                if (sb_active_this_iter && !sb_activation_logged_) {
+                                    sb_activation_logged_ = true;
+                                    LOG_INFO("Spherical Beta activated at iter {} (lobes={}, min_beta={:.3f}, color_reg={:.4f}, strip_on_export={})",
+                                             iter, model_for_fwd.get_sb_lobes(), step_params.sb_min_beta,
+                                             step_params.sb_color_reg, step_params.sb_strip_on_export);
+                                }
                                 auto rasterize_result = gsplat_rasterize_forward(
                                     *cam, model_for_fwd, bg,
                                     0, 0, 0, 0,
@@ -6426,6 +6996,8 @@ namespace lfs::training {
                                 tile_loss = result->loss;
                                 tile_grad = result->grad_corrected;
                                 tile_mask_regularization_loss = result->mask_regularization_loss;
+                                accum_term(loss_breakdown.photo, tile_loss);
+                                accum_term(loss_breakdown.mask_reg, tile_mask_regularization_loss);
                             } else {
                                 auto result = compute_photometric_loss_with_gradient(
                                     corrected_image, gt_tile, step_params, raw_loss_input, iter, learning_fit);
@@ -6445,6 +7017,7 @@ namespace lfs::training {
                                 }
                                 tile_loss = result->loss;
                                 tile_grad = result->grad_corrected;
+                                accum_term(loss_breakdown.photo, tile_loss);
                             }
                             if (roi_report_weight.is_valid()) {
                                 region_image_loss = report_region_image_loss(
@@ -6747,6 +7320,8 @@ namespace lfs::training {
                                 tile_mask_regularization_loss = result->mask_regularization_loss;
                                 normal_terms_weight = result->normal_pixel_weight;
                                 tile_diffuse_weight = result->diffuse_weight;
+                                accum_term(loss_breakdown.photo, tile_loss);
+                                accum_term(loss_breakdown.mask_reg, tile_mask_regularization_loss);
                             } else {
                                 auto result = compute_photometric_loss_with_gradient(
                                     corrected_image, gt_tile, step_params, raw_loss_input, iter, learning_fit);
@@ -6767,6 +7342,7 @@ namespace lfs::training {
                                 tile_grad = result->grad_corrected;
                                 tile_raw_gradient = result->raw_gradient;
                                 tile_raw_residual = result->raw_residual;
+                                accum_term(loss_breakdown.photo, tile_loss);
                             }
                             if (roi_report_weight.is_valid()) {
                                 region_image_loss = report_region_image_loss(
@@ -6977,6 +7553,7 @@ namespace lfs::training {
                                         }
 
                                         tile_loss = tile_loss + depth_loss_scalar_;
+                                        accum_term(loss_breakdown.depth, depth_loss_scalar_);
                                         // Rendered against an external depth target, the loss changes along the
                                         // ray-depth coordinate: this step leaves the coordinate alone.
                                         if (depth_weight_now > 0.0f)
@@ -7126,6 +7703,7 @@ namespace lfs::training {
                                         }
                                         tile_grad_normal = normal_loss_grad_;
                                         tile_loss = tile_loss + normal_loss_scalar_;
+                                        accum_term(loss_breakdown.normal, normal_loss_scalar_);
                                     }
 
                                     if (normal_loss_weight_now > 0.0f &&
@@ -7195,6 +7773,7 @@ namespace lfs::training {
                                                 gsplat_ctx ? gsplat_ctx->camera_rays.ptr<float>() : nullptr,
                                                 gsplat_ctx && gsplat_ctx->camera_model == ::CameraModelType::EQUIRECTANGULAR);
                                             tile_loss = tile_loss + normal_prior_depth_scalar_;
+                                            accum_term(loss_breakdown.normal_depth, normal_prior_depth_scalar_);
                                             strategy_->get_optimizer().skip_ray_depth_step();
                                         }
                                     }
@@ -7314,6 +7893,7 @@ namespace lfs::training {
                                     gsplat_ctx && gsplat_ctx->camera_model == ::CameraModelType::EQUIRECTANGULAR);
 
                                 tile_loss = tile_loss + normal_consistency_scalar_;
+                                accum_term(loss_breakdown.normal_cons, normal_consistency_scalar_);
                             }
                         }
 
@@ -7674,6 +8254,7 @@ namespace lfs::training {
                                         step_params.gradient_loss_weight,
                                         gradient_residual_workspace_);
                                     loss_tensor_gpu = loss_tensor_gpu + residual_loss;
+                                    accum_term(loss_breakdown.grad_res, residual_loss);
                                     if (reported_image_loss.is_valid())
                                         reported_image_loss = reported_image_loss + residual_loss;
                                     tile_raw_residual.reset();
@@ -7719,6 +8300,7 @@ namespace lfs::training {
                                 step_params.gradient_loss_weight,
                                 gradient_residual_workspace_);
                             loss_tensor_gpu = loss_tensor_gpu + residual_loss;
+                            accum_term(loss_breakdown.grad_res, residual_loss);
                             if (reported_image_loss.is_valid())
                                 reported_image_loss = reported_image_loss + residual_loss;
                         }
@@ -7862,8 +8444,10 @@ namespace lfs::training {
                     PerfBenchCollector::phase_mark(PerfBenchCollector::PhaseBoundary::OptBegin, iter);
                     // Normal phase: regularization losses + optimizer steps for all components
 
-                    if (color_variance.loss.is_valid())
+                    if (color_variance.loss.is_valid()) {
                         loss_tensor_gpu = loss_tensor_gpu + color_variance.loss;
+                        accum_term(loss_breakdown.color_var, color_variance.loss);
+                    }
 
                     if (!gut_rendered_only && step_params.scale_reg_at(iter) > 0.0f) {
                         nvtxRangePush("compute_scale_reg_loss");
@@ -7882,6 +8466,7 @@ namespace lfs::training {
                                 .error();
                         }
                         loss_tensor_gpu = loss_tensor_gpu + *scale_loss_result;
+                        accum_term(loss_breakdown.scale_reg, *scale_loss_result);
                         nvtxRangePop();
                     }
                     const bool fuse_gut_shN_step = !in_popspa && !in_controller_phase && !in_sparsification &&
@@ -8001,8 +8586,10 @@ namespace lfs::training {
                                         .dc_max_rgb = cached_dc_max_rgb_});
                                 gsplat_lfs::flatten_scale_grad(model.scaling_raw().ptr<float>(), scaling_grad.ptr<float>(),
                                                                n, flatten_weight, reg_stream, blend_peak);
-                                if (log_scale_weight > 0.0f)
+                                if (log_scale_weight > 0.0f) {
                                     loss_tensor_gpu = loss_tensor_gpu + fused_scale_reg_loss_gpu;
+                                    accum_term(loss_breakdown.scale_reg, fused_scale_reg_loss_gpu);
+                                }
                             }
                         }
                     }
@@ -8014,10 +8601,14 @@ namespace lfs::training {
                                 ? step_params.sh_rest_reg
                                 : 0.0f);
                     }
-                    if (fused_erank_reg_loss_gpu.is_valid())
+                    if (fused_erank_reg_loss_gpu.is_valid()) {
                         loss_tensor_gpu = loss_tensor_gpu + fused_erank_reg_loss_gpu;
-                    if (fused_dc_reg_loss_gpu.is_valid())
+                        accum_term(loss_breakdown.erank_reg, fused_erank_reg_loss_gpu);
+                    }
+                    if (fused_dc_reg_loss_gpu.is_valid()) {
                         loss_tensor_gpu = loss_tensor_gpu + fused_dc_reg_loss_gpu;
+                        accum_term(loss_breakdown.dc_reg, fused_dc_reg_loss_gpu);
+                    }
 
                     if (step_params.opacity_reg > 0.0f) {
                         nvtxRangePush("compute_opacity_reg_loss");
@@ -8037,6 +8628,7 @@ namespace lfs::training {
                                 .error();
                         }
                         loss_tensor_gpu = loss_tensor_gpu + *opacity_loss_result;
+                        accum_term(loss_breakdown.opacity_reg, *opacity_loss_result);
                         nvtxRangePop();
                     }
 
@@ -8054,8 +8646,9 @@ namespace lfs::training {
                             LFS_VRAM_SCOPE("train.bilateral_grid.step");
                             LOG_VRAM_DIFF("train.bilateral_grid.step");
                             const float tv_weight = step_params.tv_loss_weight;
-
-                            loss_tensor_gpu = loss_tensor_gpu + bilateral_grid_->tv_loss_gpu(cam->uid()) * tv_weight;
+                            auto tv_loss = bilateral_grid_->tv_loss_gpu(cam->uid()) * tv_weight;
+                            loss_tensor_gpu = loss_tensor_gpu + tv_loss;
+                            accum_term(loss_breakdown.tv_reg, tv_loss);
                             bilateral_grid_->step_image(cam->uid(), tv_weight);
                             ++mutation_epoch_;
                             persistent_commit = true;
@@ -8068,7 +8661,9 @@ namespace lfs::training {
                         LFS_VRAM_SCOPE("train.ppisp.reg_and_step");
                         LOG_VRAM_DIFF("train.ppisp.reg_and_step");
 
-                        loss_tensor_gpu = loss_tensor_gpu + ppisp_->reg_loss_gpu();
+                        auto ppisp_reg = ppisp_->reg_loss_gpu();
+                        loss_tensor_gpu = loss_tensor_gpu + ppisp_reg;
+                        accum_term(loss_breakdown.ppisp_reg, ppisp_reg);
                         const int active_ppisp_uid = step_params.use_exposure_correction ? cam->uid() : -1;
                         ppisp_->reg_backward(active_ppisp_uid);
                         ppisp_->optimizer_step(active_ppisp_uid);
@@ -8128,7 +8723,7 @@ namespace lfs::training {
                                    })
                             .error();
                     }
-                    submitLossReadback(total_loss, iter, region_weight);
+                    submitLossReadback(total_loss, iter, region_weight, loss_breakdown);
                 }
 
                 if (update_gaussians_this_iter && !in_sparsification) {
@@ -8630,6 +9225,18 @@ namespace lfs::training {
 
         training_complete_ = false;
         empty_ignore_mask_warned_ = false;
+        loss_diag_window_ = {};
+        sb_activation_logged_ = false;
+        cropbox_bounds_logged_ = false;
+        if (!params_.dataset.output_path.empty()) {
+            std::error_code ec;
+            lfs::core::native_fs::create_directories(params_.dataset.output_path, ec);
+            if (const auto saved = lfs::core::param::save_training_parameters_to_json(
+                    params_, params_.dataset.output_path / "training_config.json");
+                !saved) {
+                LOG_WARN("Failed to write training_config.json: {}", saved.error());
+            }
+        }
         ready_to_start_ = false; // Reset the flag
         lfs::training::CommandCenter::instance().set_phase(lfs::training::TrainingPhase::SafeControl);
 
@@ -9265,6 +9872,12 @@ namespace lfs::training {
 
         // Only a completed run is cropped: a stopped one saves every splat so it can resume, and its exports
         // are cropped instead (export_cropbox()).
+        if (!terminal_error && strategy_) {
+            log_and_save_model_health(
+                params_.dataset.output_path.empty() ? std::filesystem::path{} : (params_.dataset.output_path / "model_health.json"),
+                terminal_iteration,
+                "pre_crop");
+        }
         if (!terminal_error && !user_stopped && params_.optimization.crop_to_cropbox) {
             if (auto cropped = crop_to_training_cropbox(); !cropped)
                 append_terminal_error(std::move(cropped).error());
@@ -9297,6 +9910,7 @@ namespace lfs::training {
             }
             if (auto written = write_capture_sessions_report(); !written)
                 LOG_WARN("Capture sessions not written: {}", lfs::format_for_developer(written.error()));
+            write_training_diagnostics_reports(terminal_iteration, user_stopped);
             if (progress_ && strategy_) {
                 progress_->print_final_summary(static_cast<int>(strategy_->get_model().size()),
                                                terminal_iteration, user_stopped);

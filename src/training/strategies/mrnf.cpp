@@ -1123,12 +1123,13 @@ namespace lfs::training {
             record_exchange_births(growth.split_indices);
         }
 
+        const size_t active_now = active_count();
+        LOG_INFO("MRNF refine {}: active {}/{} (slots {}, at_cap={}), pruned {}, retired {}, exchanged {}, refilled {}, grown {}",
+                 iter, active_now, _params->max_cap, _splat_data->size(),
+                 at_cap(active_now) ? 1 : 0,
+                 pruned_count, _last_retired, growth.exchange_victims,
+                 growth.replacement_count, growth.growth_count);
         const bool debug_log = lfs::core::Logger::get().is_enabled(lfs::core::LogLevel::Debug);
-        if (debug_log) {
-            LOG_DEBUG("MRNF refine {}: active {} / cap {}, pruned {}, retired {}, exchanged {}, refilled {}, grown {}", iter,
-                      active_count(), _params->max_cap, pruned_count, _last_retired, growth.exchange_victims,
-                      growth.replacement_count, growth.growth_count);
-        }
         enforce_max_cap();
         if (exchanging) {
             reset_exchange_window_outputs();

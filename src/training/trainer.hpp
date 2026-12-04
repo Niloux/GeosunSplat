@@ -37,6 +37,7 @@
 #include "training_cropbox_mask.hpp"
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <expected>
 #include <filesystem>
@@ -648,6 +649,8 @@ namespace lfs::training {
         // PPISP camera index of a view: its training frame's camera, else its own camera when PPISP knows it, else 0.
         [[nodiscard]] int ppisp_camera_index(int camera_uid, int camera_id) const;
         void log_eval_appearance() const;
+        void write_training_diagnostics_reports(int terminal_iteration, bool user_stopped) const;
+        void log_and_save_model_health(const std::filesystem::path& out_path, int iteration, const char* stage_label) const;
         void evaluate_at(int iteration, std::stop_token stop_token = {});
         // With --pose-opt each held-out camera is refitted to the model first (RefittedCameraPoses).
         EvalMetrics evaluate_model(int iteration, lfs::io::PipelinedImageLoader* image_loader,
@@ -1005,11 +1008,59 @@ namespace lfs::training {
         // LOSS_RING * LOSS_SYNC_INTERVAL iterations.
         static constexpr size_t LOSS_RING = 4;
         static constexpr int LOSS_SYNC_INTERVAL = 10;
+        enum LossSlotIndex : size_t {
+            kLossTotal = 0,
+            kLossRegionWeight = 1,
+            kLossPhoto = 2,
+            kLossMaskReg = 3,
+            kLossGradRes = 4,
+            kLossDepth = 5,
+            kLossNormal = 6,
+            kLossNormalDepth = 7,
+            kLossNormalCons = 8,
+            kLossColorVar = 9,
+            kLossScaleReg = 10,
+            kLossErankReg = 11,
+            kLossDcReg = 12,
+            kLossOpacityReg = 13,
+            kLossTvReg = 14,
+            kLossPpispReg = 15,
+            kLossSlotFloats = 16
+        };
+        struct LossBreakdownTensors {
+            lfs::core::Tensor photo;
+            lfs::core::Tensor mask_reg;
+            lfs::core::Tensor grad_res;
+            lfs::core::Tensor depth;
+            lfs::core::Tensor normal;
+            lfs::core::Tensor normal_depth;
+            lfs::core::Tensor normal_cons;
+            lfs::core::Tensor color_var;
+            lfs::core::Tensor scale_reg;
+            lfs::core::Tensor erank_reg;
+            lfs::core::Tensor dc_reg;
+            lfs::core::Tensor opacity_reg;
+            lfs::core::Tensor tv_reg;
+            lfs::core::Tensor ppisp_reg;
+        };
+        struct LossDiagWindow {
+            int count = 0;
+            int missed_cropbox = 0;
+            int last_logged_iter = 0;
+            std::array<double, kLossSlotFloats> sums{};
+            std::chrono::steady_clock::time_point window_start{};
+            std::chrono::steady_clock::time_point train_start{};
+            int window_start_iter = 0;
+            bool initialized = false;
+        };
+        LossDiagWindow loss_diag_window_{};
+        bool sb_activation_logged_ = false;
+        bool cropbox_bounds_logged_ = false;
         [[nodiscard]] static bool is_loss_readback_iteration(const int iter) {
             return iter % LOSS_SYNC_INTERVAL == 0 || iter == 1;
         }
         struct LossReadbackSlot {
-            float* pinned = nullptr; // [loss, weight of the reported region]
+            float* pinned = nullptr; // [kLossSlotFloats]
             cudaEvent_t done = nullptr;
             int iter = 0;
             bool in_flight = false;
@@ -1030,7 +1081,9 @@ namespace lfs::training {
                                               const core::param::OptimizationParameters& params, int iteration,
                                               const core::Tensor& mask_regularization_loss = {});
         void submitLossReadback(const lfs::core::Tensor& total_loss, int iter,
-                                const lfs::core::Tensor& region_weight = {});
+                                const lfs::core::Tensor& region_weight = {},
+                                const LossBreakdownTensors& breakdown = {});
+        void flushLossDiagWindow(int iter, bool force, bool in_controller_phase);
         // Warns once when an ignore mask leaves a view no pixel. A zero host value means the
         // normalization is only on the device; it is then checked a step or more later.
         void check_empty_ignore_mask(float host_value, const lfs::core::Tensor& device_value);
