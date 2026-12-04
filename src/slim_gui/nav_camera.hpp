@@ -57,6 +57,8 @@ namespace lfs::slim {
         NavCamera();
 
         void resetHome();
+        void setWorldUpFromCameras(const std::vector<CameraEntry>& cams);
+        void resetWorldUp() noexcept;
         void frameBounds(const glm::vec3& min_pt, const glm::vec3& max_pt);
         void frameCameras(const std::vector<CameraEntry>& cams);
         void framePointCloud(const lfs::core::PointCloud& pc);
@@ -68,7 +70,8 @@ namespace lfs::slim {
 
         int lockedCameraIndex() const noexcept { return locked_camera_idx_; }
         bool isGliding() const noexcept { return gliding_; }
-        bool isInteracting() const noexcept { return interacting_ || gliding_ || zoom_damping_; }
+        bool isMouseDragging() const noexcept { return mouse_dragging_; }
+        bool isInteracting() const noexcept { return interacting_ || gliding_ || zoom_damping_ || hasMomentum(); }
         bool showSpeedToast() const noexcept { return speed_toast_timer_ > 0.0f; }
         bool consumeDirty() noexcept;
         void markDirty() noexcept { dirty_ = true; }
@@ -126,18 +129,37 @@ namespace lfs::slim {
         glm::vec3 rightVec() const;
         glm::vec3 downVec() const;
         glm::vec3 forwardVec() const;
+        glm::vec3 worldUpVec() const noexcept { return -world_down_; }
         void updateOrbitTargetFromLook();
+        void applyUprightOrbit(float yaw_rad, float pitch_rad);
+        void applyUprightLook(float yaw_rad, float pitch_rad);
+        float panDistance() const noexcept;
+        bool hasMomentum() const noexcept;
+        void clearMomentum() noexcept;
 
         // OpenCV camera axes relative to world: R_c2w columns = (right, down, forward).
         glm::vec3 pos_{0.0f, -1.5f, -4.0f};
         glm::quat c2w_rot_{1.0f, 0.0f, 0.0f, 0.0f};
         glm::vec3 target_{0.0f, 0.0f, 0.0f};
+        glm::vec3 world_down_{0.0f, 1.0f, 0.0f};
+        float scene_extent_ = 2.0f;
         float orbit_dist_ = 4.2f;
         float target_orbit_dist_ = 4.2f;
+        glm::vec3 zoom_pivot_pending_{0.0f};
         bool zoom_damping_ = false;
         float vfov_deg_ = 55.0f;
         float move_speed_ = 4.0f;
         float speed_toast_timer_ = 0.0f;
+
+        // Smooth inertial coasting & flight momentum
+        float orbit_vel_yaw_ = 0.0f;
+        float orbit_vel_pitch_ = 0.0f;
+        glm::vec3 pan_velocity_{0.0f};
+        glm::vec3 wasd_velocity_{0.0f};
+        bool mouse_dragging_ = false;
+        bool was_orbiting_ = false;
+        bool was_panning_ = false;
+        bool wasd_active_ = false;
 
         // Home pose (re-applied when pressing H or Home button)
         glm::vec3 home_pos_{0.0f, -1.5f, -4.0f};

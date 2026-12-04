@@ -23,8 +23,12 @@ namespace lfs::slim {
             const glm::vec3 f = f_len > 1e-6f ? (forward_dir / f_len) : glm::vec3(0.0f, 0.0f, 1.0f);
 
             glm::vec3 down_ref = world_down_hint;
-            if (std::abs(glm::dot(f, down_ref)) > 0.98f)
-                down_ref = glm::vec3(0.0f, 0.0f, 1.0f);
+            if (glm::length(down_ref) < 1e-6f)
+                down_ref = glm::vec3(0.0f, 1.0f, 0.0f);
+            else
+                down_ref = glm::normalize(down_ref);
+            if (std::abs(glm::dot(f, down_ref)) > 0.995f)
+                down_ref = (std::abs(f.z) < 0.9f) ? glm::vec3(0.0f, 0.0f, 1.0f) : glm::vec3(0.0f, 1.0f, 0.0f);
 
             // OpenCV camera axes: +X right, +Y down, +Z forward -> right = cross(down, forward)
             glm::vec3 r = glm::cross(down_ref, f);
@@ -101,9 +105,92 @@ namespace lfs::slim {
         target_ = pos_ + forwardVec() * orbit_dist_;
     }
 
+    float NavCamera::panDistance() const noexcept {
+        return std::min(orbit_dist_, std::max(scene_extent_ * 1.5f, 2.0f));
+    }
+
+    bool NavCamera::hasMomentum() const noexcept {
+        return orbit_vel_yaw_ != 0.0f || orbit_vel_pitch_ != 0.0f ||
+               glm::dot(pan_velocity_, pan_velocity_) > 0.0f ||
+               glm::dot(wasd_velocity_, wasd_velocity_) > 0.0f;
+    }
+
+    void NavCamera::clearMomentum() noexcept {
+        orbit_vel_yaw_ = 0.0f;
+        orbit_vel_pitch_ = 0.0f;
+        pan_velocity_ = glm::vec3(0.0f);
+        wasd_velocity_ = glm::vec3(0.0f);
+        zoom_pivot_pending_ = glm::vec3(0.0f);
+        was_orbiting_ = false;
+        was_panning_ = false;
+        wasd_active_ = false;
+    }
+
+    void NavCamera::resetWorldUp() noexcept {
+        world_down_ = glm::vec3(0.0f, 1.0f, 0.0f);
+    }
+
+    void NavCamera::setWorldUpFromCameras(const std::vector<CameraEntry>& cams) {
+        if (cams.empty()) {
+            resetWorldUp();
+            return;
+        }
+        glm::vec3 sum(0.0f);
+        for (const auto& c : cams) {
+            sum += c.cam_to_world_rot * glm::vec3(0.0f, 1.0f, 0.0f);
+        }
+        const float len = glm::length(sum);
+        if (!std::isfinite(len) || len <= 0.25f * static_cast<float>(cams.size())) {
+            resetWorldUp();
+            return;
+        }
+        glm::vec3 d = sum / len;
+        // Snap nearly-cardinal axes so standard Y-up / Z-up datasets stay perfectly level.
+        if (std::abs(d.x) > 0.94f)
+            d = glm::vec3(d.x >= 0.0f ? 1.0f : -1.0f, 0.0f, 0.0f);
+        else if (std::abs(d.y) > 0.94f)
+            d = glm::vec3(0.0f, d.y >= 0.0f ? 1.0f : -1.0f, 0.0f);
+        else if (std::abs(d.z) > 0.94f)
+            d = glm::vec3(0.0f, 0.0f, d.z >= 0.0f ? 1.0f : -1.0f);
+        world_down_ = d;
+    }
+
+    void NavCamera::applyUprightOrbit(const float yaw_rad, const float pitch_rad) {
+        const glm::vec3 world_up = worldUpVec();
+        const glm::vec3 fwd = forwardVec();
+        constexpr float kMaxElev = glm::radians(89.0f);
+        const float elev = std::asin(std::clamp(glm::dot(fwd, world_up), -1.0f, 1.0f));
+        const float limit = std::max(kMaxElev, std::abs(elev));
+        const float clamped_pitch = std::clamp(pitch_rad, -limit - elev, limit - elev);
+
+        const glm::quat q_pitch = glm::angleAxis(clamped_pitch, rightVec());
+        const glm::quat q_yaw = glm::angleAxis(yaw_rad, world_up);
+        const glm::vec3 new_fwd = glm::normalize((q_yaw * q_pitch) * fwd);
+
+        c2w_rot_ = lookRotationOpenCV(new_fwd, world_down_);
+        pos_ = target_ - forwardVec() * orbit_dist_;
+    }
+
+    void NavCamera::applyUprightLook(const float yaw_rad, const float pitch_rad) {
+        const glm::vec3 world_up = worldUpVec();
+        const glm::vec3 fwd = forwardVec();
+        constexpr float kMaxElev = glm::radians(89.0f);
+        const float elev = std::asin(std::clamp(glm::dot(fwd, world_up), -1.0f, 1.0f));
+        const float limit = std::max(kMaxElev, std::abs(elev));
+        const float clamped_pitch = std::clamp(pitch_rad, -limit - elev, limit - elev);
+
+        const glm::quat q_pitch = glm::angleAxis(clamped_pitch, rightVec());
+        const glm::quat q_yaw = glm::angleAxis(yaw_rad, world_up);
+        const glm::vec3 new_fwd = glm::normalize((q_yaw * q_pitch) * fwd);
+
+        c2w_rot_ = lookRotationOpenCV(new_fwd, world_down_);
+        updateOrbitTargetFromLook();
+    }
+
     void NavCamera::resetHome() {
         gliding_ = true;
         zoom_damping_ = false;
+        clearMomentum();
         glide_elapsed_ = 0.0f;
         glide_start_pos_ = pos_;
         glide_start_rot_ = c2w_rot_;
@@ -123,15 +210,21 @@ namespace lfs::slim {
     void NavCamera::frameBounds(const glm::vec3& min_pt, const glm::vec3& max_pt) {
         const glm::vec3 center = 0.5f * (min_pt + max_pt);
         const float diag = std::max(glm::length(max_pt - min_pt), 1.0f);
+        scene_extent_ = std::max(diag * 0.5f, 0.5f);
         const float dist = diag * 1.15f;
+
+        const glm::vec3 ref = (std::abs(world_down_.z) < 0.9f) ? glm::vec3(0.0f, 0.0f, 1.0f) : glm::vec3(0.0f, 1.0f, 0.0f);
+        const glm::vec3 h_right = glm::normalize(glm::cross(world_down_, ref));
+        const glm::vec3 h_fwd = glm::normalize(glm::cross(h_right, world_down_));
 
         target_ = center;
         orbit_dist_ = dist;
         target_orbit_dist_ = dist;
         zoom_damping_ = false;
-        pos_ = center + glm::vec3(0.0f, -0.35f * dist, -dist);
-        c2w_rot_ = lookRotationOpenCV(target_ - pos_, glm::vec3(0.0f, 1.0f, 0.0f));
-        move_speed_ = std::clamp(diag * 0.25f, 0.5f, 50.0f);
+        clearMomentum();
+        pos_ = center - h_fwd * dist - world_down_ * (0.35f * dist);
+        c2w_rot_ = lookRotationOpenCV(target_ - pos_, world_down_);
+        move_speed_ = std::clamp(diag * 0.20f, 0.5f, 30.0f);
 
         home_pos_ = pos_;
         home_rot_ = c2w_rot_;
@@ -165,12 +258,47 @@ namespace lfs::slim {
         const int64_t n = pc.size();
         const int64_t step = std::max<int64_t>(1, n / 4096);
 
-        glm::vec3 min_pt(1e30f);
-        glm::vec3 max_pt(-1e30f);
+        std::vector<float> xs;
+        std::vector<float> ys;
+        std::vector<float> zs;
+        const size_t est = static_cast<size_t>((n + step - 1) / step);
+        xs.reserve(est);
+        ys.reserve(est);
+        zs.reserve(est);
+
+        glm::vec3 raw_min(1e30f);
+        glm::vec3 raw_max(-1e30f);
         for (int64_t i = 0; i < n; i += step) {
-            const glm::vec3 p(pts[i * 3 + 0], pts[i * 3 + 1], pts[i * 3 + 2]);
-            min_pt = glm::min(min_pt, p);
-            max_pt = glm::max(max_pt, p);
+            const float x = pts[i * 3 + 0];
+            const float y = pts[i * 3 + 1];
+            const float z = pts[i * 3 + 2];
+            if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z))
+                continue;
+            xs.push_back(x);
+            ys.push_back(y);
+            zs.push_back(z);
+            const glm::vec3 p(x, y, z);
+            raw_min = glm::min(raw_min, p);
+            raw_max = glm::max(raw_max, p);
+        }
+        if (xs.empty())
+            return;
+
+        glm::vec3 min_pt = raw_min;
+        glm::vec3 max_pt = raw_max;
+        if (xs.size() >= 20) {
+            const size_t lo_idx = xs.size() / 20;
+            const size_t hi_idx = xs.size() - 1 - lo_idx;
+            auto pct = [&](std::vector<float>& v, const size_t k) {
+                std::nth_element(v.begin(), v.begin() + k, v.end());
+                return v[k];
+            };
+            const glm::vec3 p_min(pct(xs, lo_idx), pct(ys, lo_idx), pct(zs, lo_idx));
+            const glm::vec3 p_max(pct(xs, hi_idx), pct(ys, hi_idx), pct(zs, hi_idx));
+            if (glm::length(p_max - p_min) >= 1e-3f) {
+                min_pt = p_min;
+                max_pt = p_max;
+            }
         }
         frameBounds(min_pt, max_pt);
     }
@@ -178,6 +306,7 @@ namespace lfs::slim {
     void NavCamera::jumpToCamera(const CameraEntry& cam, const int index) {
         gliding_ = true;
         zoom_damping_ = false;
+        clearMomentum();
         glide_elapsed_ = 0.0f;
         glide_start_pos_ = pos_;
         glide_start_rot_ = c2w_rot_;
@@ -186,6 +315,8 @@ namespace lfs::slim {
         glide_end_pos_ = cam.world_pos;
         glide_end_rot_ = cam.cam_to_world_rot;
         glide_end_vfov_ = std::clamp(cam.vfov_deg, 15.0f, 120.0f);
+        orbit_dist_ = std::clamp(scene_extent_ * 0.35f, 1.5f, 8.0f);
+        target_orbit_dist_ = orbit_dist_;
 
         // Keep shortest quaternion path during SLERP.
         if (glm::dot(glide_start_rot_, glide_end_rot_) < 0.0f)
@@ -216,13 +347,14 @@ namespace lfs::slim {
 
         gliding_ = true;
         zoom_damping_ = false;
+        clearMomentum();
         glide_elapsed_ = 0.0f;
         glide_start_pos_ = pos_;
         glide_start_rot_ = c2w_rot_;
         glide_start_vfov_ = vfov_deg_;
 
         glide_end_pos_ = target_ + dir * orbit_dist_;
-        glide_end_rot_ = lookRotationOpenCV(-dir, glm::vec3(0.0f, 1.0f, 0.0f));
+        glide_end_rot_ = lookRotationOpenCV(-dir, world_down_);
         glide_end_vfov_ = vfov_deg_;
         if (glm::dot(glide_start_rot_, glide_end_rot_) < 0.0f)
             glide_end_rot_ = -glide_end_rot_;
@@ -269,6 +401,13 @@ namespace lfs::slim {
             speed_toast_timer_ = std::max(0.0f, speed_toast_timer_ - dt_seconds);
         }
 
+        const bool keep_orbit = was_orbiting_;
+        const bool keep_pan = was_panning_;
+        const bool keep_wasd = wasd_active_;
+        was_orbiting_ = false;
+        was_panning_ = false;
+        wasd_active_ = false;
+
         if (gliding_) {
             glide_elapsed_ += dt_seconds;
             const float raw_t = std::clamp(glide_elapsed_ / kGlideDuration, 0.0f, 1.0f);
@@ -294,15 +433,64 @@ namespace lfs::slim {
             return;
         }
 
+        constexpr float kCoastRate = 18.0f;
+        const float safe_dt = std::max(0.0f, dt_seconds);
+
+        if (!keep_orbit && (orbit_vel_yaw_ != 0.0f || orbit_vel_pitch_ != 0.0f)) {
+            const float decay = std::exp(-safe_dt * kCoastRate);
+            const float coast_dt = (1.0f - decay) / kCoastRate;
+            applyUprightOrbit(orbit_vel_yaw_ * coast_dt, orbit_vel_pitch_ * coast_dt);
+            orbit_vel_yaw_ *= decay;
+            orbit_vel_pitch_ *= decay;
+            if (std::abs(orbit_vel_yaw_) < 1e-4f && std::abs(orbit_vel_pitch_) < 1e-4f) {
+                orbit_vel_yaw_ = 0.0f;
+                orbit_vel_pitch_ = 0.0f;
+            }
+            dirty_ = true;
+        }
+
+        if (!keep_pan && glm::length(pan_velocity_) > 0.0f) {
+            const float decay = std::exp(-safe_dt * kCoastRate);
+            const float coast_dt = (1.0f - decay) / kCoastRate;
+            const glm::vec3 step = pan_velocity_ * coast_dt;
+            pos_ += step;
+            target_ += step;
+            pan_velocity_ *= decay;
+            if (glm::length(pan_velocity_) < 1e-4f) {
+                pan_velocity_ = glm::vec3(0.0f);
+            }
+            dirty_ = true;
+        }
+
         if (zoom_damping_) {
-            orbit_dist_ = theme::smoothDamp(orbit_dist_, target_orbit_dist_, 20.0f, dt_seconds);
+            const float alpha = 1.0f - std::exp(-20.0f * safe_dt);
+            orbit_dist_ += (target_orbit_dist_ - orbit_dist_) * alpha;
+            const glm::vec3 pivot_step = zoom_pivot_pending_ * alpha;
+            target_ += pivot_step;
+            zoom_pivot_pending_ -= pivot_step;
             pos_ = target_ - forwardVec() * orbit_dist_;
             dirty_ = true;
-            if (std::abs(orbit_dist_ - target_orbit_dist_) < 1e-4f) {
+            if (std::abs(orbit_dist_ - target_orbit_dist_) < 1e-4f &&
+                glm::length(zoom_pivot_pending_) < 1e-4f) {
                 orbit_dist_ = target_orbit_dist_;
+                target_ += zoom_pivot_pending_;
+                zoom_pivot_pending_ = glm::vec3(0.0f);
                 pos_ = target_ - forwardVec() * orbit_dist_;
                 zoom_damping_ = false;
             }
+        }
+
+        if (!keep_wasd && glm::length(wasd_velocity_) > 0.0f) {
+            const float decay = std::exp(-14.0f * safe_dt);
+            wasd_velocity_ *= decay;
+            const glm::vec3 step = wasd_velocity_ * safe_dt;
+            pos_ += step;
+            target_ += step;
+            const float stop_thresh = std::max(1e-4f, move_speed_ * 0.01f);
+            if (glm::length(wasd_velocity_) < stop_thresh) {
+                wasd_velocity_ = glm::vec3(0.0f);
+            }
+            dirty_ = true;
         }
     }
 
@@ -310,10 +498,11 @@ namespace lfs::slim {
         const bool viewport_hovered,
         const bool viewport_active,
         const bool viewport_focused,
-        const ImVec2 /*viewport_size*/,
+        const ImVec2 viewport_size,
         const float dt_seconds) {
         ImGuiIO& io = ImGui::GetIO();
         interacting_ = false;
+        mouse_dragging_ = false;
 
         if (!viewport_hovered && !viewport_active && !viewport_focused) {
             return;
@@ -325,10 +514,12 @@ namespace lfs::slim {
         const ImVec2 delta = io.MouseDelta;
         const bool moved = (std::abs(delta.x) > 0.01f || std::abs(delta.y) > 0.01f);
         const bool can_drag = viewport_active;
+        mouse_dragging_ = can_drag && (lmb || mmb || rmb);
 
         if (can_drag && (lmb || mmb || rmb) && moved) {
             gliding_ = false;
             zoom_damping_ = false;
+            zoom_pivot_pending_ = glm::vec3(0.0f);
             target_orbit_dist_ = orbit_dist_;
             locked_camera_idx_ = -1;
             interacting_ = true;
@@ -337,43 +528,79 @@ namespace lfs::slim {
 
         if (viewport_hovered && io.MouseWheel != 0.0f) {
             if (rmb) {
-                move_speed_ = std::clamp(move_speed_ * std::pow(1.18f, io.MouseWheel), 0.1f, 200.0f);
+                move_speed_ = std::clamp(move_speed_ * std::pow(1.18f, io.MouseWheel), 0.05f, 200.0f);
                 speed_toast_timer_ = 1.6f;
             } else {
                 gliding_ = false;
                 locked_camera_idx_ = -1;
-                const float factor = std::pow(0.86f, io.MouseWheel);
-                target_orbit_dist_ = std::clamp(target_orbit_dist_ * factor, 0.1f, 500.0f);
+                orbit_vel_yaw_ = 0.0f;
+                orbit_vel_pitch_ = 0.0f;
+                pan_velocity_ = glm::vec3(0.0f);
+
+                const float min_dist = std::clamp(scene_extent_ * 0.015f, 0.05f, 0.35f);
+                const float max_dist = std::max(500.0f, scene_extent_ * 20.0f);
+                if (io.MouseWheel > 0.0f) {
+                    const float exp_step = target_orbit_dist_ * (1.0f - std::pow(0.86f, io.MouseWheel));
+                    const float floor_step = std::max(0.05f, move_speed_ * 0.10f) * io.MouseWheel;
+                    const float step = std::max(exp_step, floor_step);
+                    if (target_orbit_dist_ - step >= min_dist) {
+                        target_orbit_dist_ -= step;
+                    } else {
+                        const float overshoot = step - std::max(0.0f, target_orbit_dist_ - min_dist);
+                        target_orbit_dist_ = min_dist;
+                        zoom_pivot_pending_ += forwardVec() * overshoot;
+                    }
+                } else {
+                    zoom_pivot_pending_ = glm::vec3(0.0f);
+                    target_orbit_dist_ = std::clamp(
+                        target_orbit_dist_ * std::pow(0.86f, io.MouseWheel), min_dist, max_dist);
+                }
                 zoom_damping_ = true;
                 interacting_ = true;
                 dirty_ = true;
             }
         }
 
-        if (can_drag && moved) {
+        const float dt_safe = std::max(dt_seconds, 1.0f / 240.0f);
+        const float hold_decay = std::exp(-std::max(0.0f, dt_seconds) * 18.0f);
+
+        if (can_drag) {
             if (lmb && !io.KeyShift && !io.KeyCtrl) {
-                // Orbit around target
-                const float yaw = -delta.x * 0.0055f;
-                const float pitch = -delta.y * 0.0055f;
-                const glm::quat q_yaw = glm::angleAxis(yaw, downVec());
-                const glm::quat q_pitch = glm::angleAxis(pitch, rightVec());
-                const glm::quat q_delta = glm::normalize(q_yaw * q_pitch);
-                c2w_rot_ = glm::normalize(q_delta * c2w_rot_);
-                pos_ = target_ - forwardVec() * orbit_dist_;
+                was_orbiting_ = true;
+                pan_velocity_ = glm::vec3(0.0f);
+                if (moved) {
+                    const float yaw = -delta.x * 0.0050f;
+                    const float pitch = -delta.y * 0.0050f;
+                    applyUprightOrbit(yaw, pitch);
+                    orbit_vel_yaw_ = glm::mix(orbit_vel_yaw_, yaw / dt_safe, 0.35f);
+                    orbit_vel_pitch_ = glm::mix(orbit_vel_pitch_, pitch / dt_safe, 0.35f);
+                } else {
+                    orbit_vel_yaw_ *= hold_decay;
+                    orbit_vel_pitch_ *= hold_decay;
+                }
             } else if (mmb || (lmb && io.KeyShift)) {
-                // Pan
-                const float pan_scale = orbit_dist_ * 0.0014f;
-                const glm::vec3 shift = (-rightVec() * delta.x - downVec() * delta.y) * pan_scale;
-                pos_ += shift;
-                target_ += shift;
+                was_panning_ = true;
+                orbit_vel_yaw_ = 0.0f;
+                orbit_vel_pitch_ = 0.0f;
+                if (moved) {
+                    const float visible_h = 2.0f * panDistance() * std::tan(glm::radians(vfov_deg_ * 0.5f));
+                    const float pan_scale = visible_h / std::max(viewport_size.y, 1.0f);
+                    const glm::vec3 shift = (-rightVec() * delta.x - downVec() * delta.y) * pan_scale;
+                    pos_ += shift;
+                    target_ += shift;
+                    pan_velocity_ = glm::mix(pan_velocity_, shift / dt_safe, 0.35f);
+                } else {
+                    pan_velocity_ *= hold_decay;
+                }
             } else if (rmb) {
-                // Free-look FPS yaw/pitch in place
-                const float yaw = -delta.x * 0.0045f;
-                const float pitch = -delta.y * 0.0045f;
-                const glm::quat q_yaw = glm::angleAxis(yaw, downVec());
-                const glm::quat q_pitch = glm::angleAxis(pitch, rightVec());
-                c2w_rot_ = glm::normalize(q_yaw * q_pitch * c2w_rot_);
-                updateOrbitTargetFromLook();
+                orbit_vel_yaw_ = 0.0f;
+                orbit_vel_pitch_ = 0.0f;
+                pan_velocity_ = glm::vec3(0.0f);
+                if (moved) {
+                    const float yaw = -delta.x * 0.0042f;
+                    const float pitch = -delta.y * 0.0042f;
+                    applyUprightLook(yaw, pitch);
+                }
             }
         }
 
@@ -388,17 +615,23 @@ namespace lfs::slim {
             if (ImGui::IsKeyDown(ImGuiKey_A))
                 move -= rightVec();
             if (ImGui::IsKeyDown(ImGuiKey_E))
-                move -= downVec(); // up
+                move += worldUpVec();
             if (ImGui::IsKeyDown(ImGuiKey_Q))
-                move += downVec(); // down
+                move -= worldUpVec();
 
             if (glm::length(move) > 1e-4f) {
-                const float spd = move_speed_ * (io.KeyShift ? 2.5f : 1.0f);
-                const glm::vec3 step = glm::normalize(move) * spd * dt_seconds;
+                const float mult = io.KeyShift ? 2.5f : (io.KeyAlt ? 0.25f : 1.0f);
+                const glm::vec3 target_vel = glm::normalize(move) * (move_speed_ * mult);
+                const float blend = 1.0f - std::exp(-std::max(0.0f, dt_seconds) * 14.0f);
+                wasd_velocity_ = glm::mix(wasd_velocity_, target_vel, blend);
+                const glm::vec3 step = wasd_velocity_ * std::max(0.0f, dt_seconds);
                 pos_ += step;
                 target_ += step;
+
+                wasd_active_ = true;
                 gliding_ = false;
                 zoom_damping_ = false;
+                zoom_pivot_pending_ = glm::vec3(0.0f);
                 target_orbit_dist_ = orbit_dist_;
                 locked_camera_idx_ = -1;
                 interacting_ = true;

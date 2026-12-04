@@ -13,6 +13,7 @@
 #include <cstring>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 namespace lfs::slim::theme {
 
@@ -999,6 +1000,96 @@ namespace lfs::slim::theme {
         dl->AddCircleFilled(center, radius, colors::u32(color), 12);
         ImGui::SetCursorScreenPos(ImVec2(pos.x + radius * 2.0f + ImGui::GetStyle().ItemInnerSpacing.x + 2.0f, pos.y));
         ImGui::TextColored(colors::kTextPrimary, "%s", label);
+    }
+
+    std::string_view cameraBasename(std::string_view name) noexcept {
+        const size_t slash = name.find_last_of("/\\");
+        if (slash == std::string_view::npos || slash + 1 >= name.size())
+            return name;
+        return name.substr(slash + 1);
+    }
+
+    std::string elideMiddleUtf8(std::string_view text, const float max_width, const float tail_ratio) {
+        if (max_width <= 0.0f || text.empty())
+            return "";
+        const char* const begin = text.data();
+        const char* const end = begin + text.size();
+        if (ImGui::CalcTextSize(begin, end).x <= max_width)
+            return std::string(text);
+
+        const float ell_w = ImGui::CalcTextSize("...").x;
+        if (max_width <= ell_w)
+            return "";
+
+        std::vector<size_t> cuts;
+        cuts.reserve(text.size() + 1);
+        for (size_t i = 0; i < text.size();) {
+            cuts.push_back(i);
+            const unsigned char c = static_cast<unsigned char>(text[i]);
+            size_t char_len = 1;
+            if ((c & 0xE0) == 0xC0)
+                char_len = 2;
+            else if ((c & 0xF0) == 0xE0)
+                char_len = 3;
+            else if ((c & 0xF8) == 0xF0)
+                char_len = 4;
+            i = std::min(text.size(), i + char_len);
+        }
+        cuts.push_back(text.size());
+
+        const size_t n_cp = cuts.size() - 1;
+        if (n_cp <= 1)
+            return "";
+
+        const float avail = max_width - ell_w;
+        const float tail_budget = avail * std::clamp(tail_ratio, 0.35f, 0.85f);
+
+        size_t tail_idx = n_cp;
+        while (tail_idx > 1) {
+            const size_t next_idx = tail_idx - 1;
+            const float w = ImGui::CalcTextSize(begin + cuts[next_idx], end).x;
+            if (w <= tail_budget || tail_idx == n_cp) {
+                if (w > avail && tail_idx == n_cp)
+                    break;
+                tail_idx = next_idx;
+                if (w > tail_budget)
+                    break;
+            } else {
+                break;
+            }
+        }
+
+        const float tail_w = (tail_idx < n_cp) ? ImGui::CalcTextSize(begin + cuts[tail_idx], end).x : 0.0f;
+        const float head_budget = std::max(0.0f, avail - tail_w);
+        size_t head_idx = 0;
+        while (head_idx + 1 < tail_idx) {
+            const size_t next_idx = head_idx + 1;
+            if (ImGui::CalcTextSize(begin, begin + cuts[next_idx]).x > head_budget)
+                break;
+            head_idx = next_idx;
+        }
+
+        auto build = [&](const size_t h, const size_t t) {
+            std::string out;
+            out.reserve(cuts[h] + 3 + (text.size() - cuts[t]));
+            out.append(text.substr(0, cuts[h]));
+            out.append("...");
+            out.append(text.substr(cuts[t]));
+            return out;
+        };
+
+        std::string res = build(head_idx, tail_idx);
+        while (ImGui::CalcTextSize(res.c_str()).x > max_width) {
+            if (head_idx > 0) {
+                --head_idx;
+            } else if (tail_idx < n_cp) {
+                ++tail_idx;
+            } else {
+                return "";
+            }
+            res = build(head_idx, tail_idx);
+        }
+        return res;
     }
 
 } // namespace lfs::slim::theme

@@ -74,6 +74,9 @@ namespace lfs::slim {
         lfs::core::Tensor gt_chw_cuda;
         lfs::core::Tensor render_chw_cuda;
         lfs::core::Tensor mask_hw_cuda;
+        lfs::core::Tensor depth_hw_cuda;
+        lfs::core::Tensor normal_chw_cuda;
+        lfs::core::Tensor alpha_hw_cuda;
 
         void reset() {
             tex_gt.reset();
@@ -85,6 +88,9 @@ namespace lfs::slim {
             gt_chw_cuda = lfs::core::Tensor();
             render_chw_cuda = lfs::core::Tensor();
             mask_hw_cuda = lfs::core::Tensor();
+            depth_hw_cuda = lfs::core::Tensor();
+            normal_chw_cuda = lfs::core::Tensor();
+            alpha_hw_cuda = lfs::core::Tensor();
             valid = false;
             has_render = false;
             has_mask = false;
@@ -160,11 +166,14 @@ namespace lfs::slim {
             bool reload_gt,
             std::string& error_out);
 
-        // Re-tint GT & Render textures when mask display mode changes without re-rasterizing.
+        // Re-tint GT, Render, Error, Depth, and Normal textures when mask display mode changes without re-rasterizing.
         bool reapplyMaskOverlay(
             ID3D11Device* d3d_device,
             CompareCapture& cap,
             int mask_show_mode,
+            float error_gain,
+            float depth_near,
+            float depth_far,
             std::string& error_out);
 
         // Recompute Error Heatmap texture only when gain changes without re-rasterizing.
@@ -172,6 +181,7 @@ namespace lfs::slim {
             ID3D11Device* d3d_device,
             CompareCapture& cap,
             float error_gain,
+            int mask_show_mode,
             std::string& error_out);
 
         cudaStream_t stream() const noexcept { return viewer_stream_; }

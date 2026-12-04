@@ -226,12 +226,47 @@ namespace lfs::slim {
         const int64_t n = splat.size();
         const int64_t step = std::max<int64_t>(1, n / 4096);
 
-        glm::vec3 min_pt(1e30f);
-        glm::vec3 max_pt(-1e30f);
+        std::vector<float> xs;
+        std::vector<float> ys;
+        std::vector<float> zs;
+        const size_t est = static_cast<size_t>((n + step - 1) / step);
+        xs.reserve(est);
+        ys.reserve(est);
+        zs.reserve(est);
+
+        glm::vec3 raw_min(1e30f);
+        glm::vec3 raw_max(-1e30f);
         for (int64_t i = 0; i < n; i += step) {
-            const glm::vec3 p(pts[i * 3 + 0], pts[i * 3 + 1], pts[i * 3 + 2]);
-            min_pt = glm::min(min_pt, p);
-            max_pt = glm::max(max_pt, p);
+            const float x = pts[i * 3 + 0];
+            const float y = pts[i * 3 + 1];
+            const float z = pts[i * 3 + 2];
+            if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z))
+                continue;
+            xs.push_back(x);
+            ys.push_back(y);
+            zs.push_back(z);
+            const glm::vec3 p(x, y, z);
+            raw_min = glm::min(raw_min, p);
+            raw_max = glm::max(raw_max, p);
+        }
+        if (xs.empty())
+            return;
+
+        glm::vec3 min_pt = raw_min;
+        glm::vec3 max_pt = raw_max;
+        if (xs.size() >= 20) {
+            const size_t lo_idx = xs.size() / 20;
+            const size_t hi_idx = xs.size() - 1 - lo_idx;
+            auto pct = [&](std::vector<float>& v, const size_t k) {
+                std::nth_element(v.begin(), v.begin() + k, v.end());
+                return v[k];
+            };
+            const glm::vec3 p_min(pct(xs, lo_idx), pct(ys, lo_idx), pct(zs, lo_idx));
+            const glm::vec3 p_max(pct(xs, hi_idx), pct(ys, hi_idx), pct(zs, hi_idx));
+            if (glm::length(p_max - p_min) >= 1e-3f) {
+                min_pt = p_min;
+                max_pt = p_max;
+            }
         }
         nav.frameBounds(min_pt, max_pt);
     }
@@ -276,6 +311,7 @@ namespace lfs::slim {
         cropbox_geom_ = lfs::training::resolve_training_cropbox_geom(*scene_);
         syncRenderSettingsFromParams(settings);
 
+        nav.setWorldUpFromCameras(cameras_);
         if (initial_pc_ && initial_pc_->size() > 0) {
             nav.framePointCloud(*initial_pc_);
             settings.display_mode = DisplayMode::PointCloud;
@@ -327,6 +363,7 @@ namespace lfs::slim {
             }
             standalone_path_ = file;
             settings.display_mode = DisplayMode::RGB;
+            nav.resetWorldUp();
             frameSplatModel(*standalone_splat_, nav);
             {
                 std::lock_guard<std::mutex> lk(state_mutex_);
@@ -352,6 +389,7 @@ namespace lfs::slim {
                 if constexpr (std::is_same_v<T, std::shared_ptr<lfs::core::SplatData>>) {
                     standalone_splat_ = payload;
                     settings.display_mode = DisplayMode::RGB;
+                    nav.resetWorldUp();
                     if (standalone_splat_)
                         frameSplatModel(*standalone_splat_, nav);
                 } else if constexpr (std::is_same_v<T, lfs::io::LoadedScene>) {
@@ -366,6 +404,7 @@ namespace lfs::slim {
                     train_cam_count_ = static_cast<int>(cameras_.size());
                     val_cam_count_ = 0;
                     settings.display_mode = DisplayMode::PointCloud;
+                    nav.setWorldUpFromCameras(cameras_);
                     if (initial_pc_ && initial_pc_->size() > 0)
                         nav.framePointCloud(*initial_pc_);
                     else
@@ -608,6 +647,7 @@ namespace lfs::slim {
             train_cam_count_ = ready_data->train_cam_count;
             val_cam_count_ = ready_data->val_cam_count;
             syncRenderSettingsFromParams(settings);
+            nav.setWorldUpFromCameras(cameras_);
             if (initial_pc_ && initial_pc_->size() > 0) {
                 nav.framePointCloud(*initial_pc_);
                 settings.display_mode = DisplayMode::PointCloud;
@@ -632,6 +672,10 @@ namespace lfs::slim {
                 syncRenderSettingsFromParams(settings);
             }
             settings.display_mode = ready_data->initial_display_mode;
+            if (cameras_.empty())
+                nav.resetWorldUp();
+            else
+                nav.setWorldUpFromCameras(cameras_);
             if (standalone_splat_ && standalone_splat_->size() > 0) {
                 frameSplatModel(*standalone_splat_, nav);
             } else if (initial_pc_ && initial_pc_->size() > 0) {

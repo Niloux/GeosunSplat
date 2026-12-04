@@ -26,11 +26,11 @@ namespace lfs::slim::cuda_kernels {
     void launch_rgb_hwc_to_rgba8(
         const float* rgb_hwc, uchar4* out_rgba, int width, int height, cudaStream_t stream);
     void launch_depth_to_turbo_rgba8(
-        const float* depth_hw, const float* alpha_hw, uchar4* out_rgba,
-        int width, int height, float near_d, float far_d, cudaStream_t stream);
+        const float* depth_hw, const float* alpha_hw, const float* mask_hw, uchar4* out_rgba,
+        int width, int height, float near_d, float far_d, int mask_show_mode, bool three_band, cudaStream_t stream);
     void launch_normal_chw_to_rgba8(
-        const float* normal_chw, const float* alpha_hw, uchar4* out_rgba,
-        int width, int height, cudaStream_t stream);
+        const float* normal_chw, const float* alpha_hw, const float* mask_hw, uchar4* out_rgba,
+        int width, int height, int mask_show_mode, bool three_band, cudaStream_t stream);
     void launch_alpha_to_rgba8(
         const float* alpha_hw, uchar4* out_rgba, int width, int height, cudaStream_t stream);
     void launch_point_cloud_splat(
@@ -52,8 +52,8 @@ namespace lfs::slim::cuda_kernels {
         uchar4* out_rgba,
         cudaStream_t stream);
     void launch_error_heatmap_rgba8(
-        const float* render_chw, const float* gt_chw, uchar4* out_rgba,
-        int width, int height, float gain, cudaStream_t stream);
+        const float* render_chw, const float* gt_chw, const float* mask_hw, uchar4* out_rgba,
+        int width, int height, float gain, int mask_show_mode, bool three_band, cudaStream_t stream);
     void launch_mask_to_rgba8(
         const float* mask_hw, const float* gt_chw, uchar4* out_rgba,
         int width, int height, bool three_band, cudaStream_t stream);
@@ -376,11 +376,14 @@ namespace lfs::slim {
                 cuda_kernels::launch_depth_to_turbo_rgba8(
                     depth_c.ptr<float>(),
                     alpha_ptr,
+                    nullptr,
                     dst,
                     width,
                     height,
                     settings.depth_near,
                     settings.depth_far,
+                    1,
+                    false,
                     viewer_stream_);
                 break;
             }
@@ -392,7 +395,7 @@ namespace lfs::slim {
                 auto norm_c = out.normal.contiguous();
                 const float* alpha_ptr = out.alpha.is_valid() ? out.alpha.contiguous().ptr<float>() : nullptr;
                 cuda_kernels::launch_normal_chw_to_rgba8(
-                    norm_c.ptr<float>(), alpha_ptr, dst, width, height, viewer_stream_);
+                    norm_c.ptr<float>(), alpha_ptr, nullptr, dst, width, height, 1, false, viewer_stream_);
                 break;
             }
             case DisplayMode::Alpha: {
@@ -749,21 +752,28 @@ namespace lfs::slim {
                 if (!out.tex_render.uploadFromStaging(viewer_stream_))
                     return false;
 
+                out.depth_hw_cuda = lfs::core::Tensor();
+                out.normal_chw_cuda = lfs::core::Tensor();
+                out.alpha_hw_cuda = lfs::core::Tensor();
+
                 if (rout.depth.is_valid() && rout.alpha.is_valid()) {
                     auto exp_depth = rout.depth.div(rout.alpha.clamp_min(1e-10f)).contiguous();
                     auto alpha_c = rout.alpha.contiguous();
+                    out.depth_hw_cuda = exp_depth;
+                    out.alpha_hw_cuda = alpha_c;
                     cuda_kernels::launch_depth_to_turbo_rgba8(
-                        exp_depth.ptr<float>(), alpha_c.ptr<float>(),
+                        exp_depth.ptr<float>(), alpha_c.ptr<float>(), m_ptr,
                         out.tex_depth.deviceStagingPtr(), w, h,
-                        settings.depth_near, settings.depth_far, viewer_stream_);
+                        settings.depth_near, settings.depth_far, mask_show_mode, out.mask_three_band, viewer_stream_);
                     if (!out.tex_depth.uploadFromStaging(viewer_stream_))
                         return false;
 
                     if (rout.normal.is_valid()) {
                         auto norm_c = rout.normal.contiguous();
+                        out.normal_chw_cuda = norm_c;
                         cuda_kernels::launch_normal_chw_to_rgba8(
-                            norm_c.ptr<float>(), alpha_c.ptr<float>(),
-                            out.tex_normal.deviceStagingPtr(), w, h, viewer_stream_);
+                            norm_c.ptr<float>(), alpha_c.ptr<float>(), m_ptr,
+                            out.tex_normal.deviceStagingPtr(), w, h, mask_show_mode, out.mask_three_band, viewer_stream_);
                         if (!out.tex_normal.uploadFromStaging(viewer_stream_))
                             return false;
                     }
@@ -772,8 +782,9 @@ namespace lfs::slim {
                 cuda_kernels::launch_error_heatmap_rgba8(
                     out.render_chw_cuda.ptr<float>(),
                     gt_on_stream.ptr<float>(),
+                    m_ptr,
                     out.tex_error.deviceStagingPtr(),
-                    w, h, error_gain, viewer_stream_);
+                    w, h, error_gain, mask_show_mode, out.mask_three_band, viewer_stream_);
                 if (!out.tex_error.uploadFromStaging(viewer_stream_))
                     return false;
 
@@ -813,6 +824,9 @@ namespace lfs::slim {
         ID3D11Device* d3d_device,
         CompareCapture& cap,
         const int mask_show_mode,
+        const float error_gain,
+        const float depth_near,
+        const float depth_far,
         std::string& error_out) {
         if (!d3d_device || !cap.valid || !cap.gt_chw_cuda.is_valid())
             return false;
@@ -840,6 +854,60 @@ namespace lfs::slim {
                     return false;
                 }
             }
+            if (cap.has_render && cap.render_chw_cuda.is_valid() && cap.gt_chw_cuda.is_valid() &&
+                cap.tex_error.ensureSize(d3d_device, cap.width, cap.height)) {
+                cuda_kernels::launch_error_heatmap_rgba8(
+                    cap.render_chw_cuda.ptr<float>(),
+                    cap.gt_chw_cuda.ptr<float>(),
+                    m_ptr,
+                    cap.tex_error.deviceStagingPtr(),
+                    cap.width,
+                    cap.height,
+                    error_gain,
+                    mask_show_mode,
+                    cap.mask_three_band,
+                    viewer_stream_);
+                if (!cap.tex_error.uploadFromStaging(viewer_stream_)) {
+                    error_out = "Failed to update error heatmap mask overlay";
+                    return false;
+                }
+            }
+            if (cap.has_render && cap.depth_hw_cuda.is_valid() && cap.alpha_hw_cuda.is_valid() &&
+                cap.tex_depth.ensureSize(d3d_device, cap.width, cap.height)) {
+                cuda_kernels::launch_depth_to_turbo_rgba8(
+                    cap.depth_hw_cuda.ptr<float>(),
+                    cap.alpha_hw_cuda.ptr<float>(),
+                    m_ptr,
+                    cap.tex_depth.deviceStagingPtr(),
+                    cap.width,
+                    cap.height,
+                    depth_near,
+                    depth_far,
+                    mask_show_mode,
+                    cap.mask_three_band,
+                    viewer_stream_);
+                if (!cap.tex_depth.uploadFromStaging(viewer_stream_)) {
+                    error_out = "Failed to update depth mask overlay";
+                    return false;
+                }
+            }
+            if (cap.has_render && cap.normal_chw_cuda.is_valid() && cap.alpha_hw_cuda.is_valid() &&
+                cap.tex_normal.ensureSize(d3d_device, cap.width, cap.height)) {
+                cuda_kernels::launch_normal_chw_to_rgba8(
+                    cap.normal_chw_cuda.ptr<float>(),
+                    cap.alpha_hw_cuda.ptr<float>(),
+                    m_ptr,
+                    cap.tex_normal.deviceStagingPtr(),
+                    cap.width,
+                    cap.height,
+                    mask_show_mode,
+                    cap.mask_three_band,
+                    viewer_stream_);
+                if (!cap.tex_normal.uploadFromStaging(viewer_stream_)) {
+                    error_out = "Failed to update normal mask overlay";
+                    return false;
+                }
+            }
             if (const cudaError_t err = cudaStreamSynchronize(viewer_stream_); err != cudaSuccess) {
                 error_out = cudaGetErrorString(err);
                 return false;
@@ -855,6 +923,7 @@ namespace lfs::slim {
         ID3D11Device* d3d_device,
         CompareCapture& cap,
         const float error_gain,
+        const int mask_show_mode,
         std::string& error_out) {
         if (!d3d_device || !cap.has_render || !cap.render_chw_cuda.is_valid() || !cap.gt_chw_cuda.is_valid())
             return false;
@@ -866,13 +935,17 @@ namespace lfs::slim {
         }
         try {
             lfs::core::CUDAStreamGuard guard(viewer_stream_);
+            const float* m_ptr = cap.mask_hw_cuda.is_valid() ? cap.mask_hw_cuda.ptr<float>() : nullptr;
             cuda_kernels::launch_error_heatmap_rgba8(
                 cap.render_chw_cuda.ptr<float>(),
                 cap.gt_chw_cuda.ptr<float>(),
+                m_ptr,
                 cap.tex_error.deviceStagingPtr(),
                 cap.width,
                 cap.height,
                 error_gain,
+                mask_show_mode,
+                cap.mask_three_band,
                 viewer_stream_);
             if (!cap.tex_error.uploadFromStaging(viewer_stream_)) {
                 error_out = "Failed to upload error heatmap texture";

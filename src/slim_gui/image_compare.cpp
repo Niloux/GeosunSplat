@@ -13,7 +13,6 @@
 #include <cctype>
 #include <cmath>
 #include <cstdio>
-#include <filesystem>
 #include <format>
 #include <string_view>
 
@@ -229,16 +228,34 @@ namespace lfs::slim {
                 selectCamera(std::clamp(one_based - 1, 0, std::max(0, n - 1)));
             }
 
+            constexpr const char* kModes[] = {"并排", "卷帘", "融合"};
+            const float mode_w = theme::segmentedToggleWidth(kModes, 3);
+            const float ideal_mode_x = start_x + (row_w - mode_w) * 0.5f;
+            const float only_val_w = (session.valCameraCount() > 0)
+                                         ? (ImGui::CalcTextSize("仅 Val").x + st.FramePadding.x * 2.0f + st.ItemSpacing.x)
+                                         : 0.0f;
+
             ImGui::SameLine();
-            const float combo_w = std::clamp(row_w * 0.16f, 130.0f * dpi_scale, 220.0f * dpi_scale);
+            const float cur_x_before_combo = ImGui::GetItemRectMax().x - ImGui::GetWindowPos().x;
+            const float avail_combo_w = ideal_mode_x - cur_x_before_combo - st.ItemSpacing.x * 2.0f - only_val_w;
+            const float combo_w = std::clamp(avail_combo_w, 180.0f * dpi_scale, 360.0f * dpi_scale);
             ImGui::SetNextItemWidth(combo_w);
-            const std::string cur_label = (selected_cam_idx_ < n)
-                                              ? std::format("{} {}", cams[selected_cam_idx_].is_val ? "[Val]" : "",
-                                                            std::filesystem::path(cams[selected_cam_idx_].name).filename().string())
-                                              : "";
-            if (ImGui::BeginCombo("##CmpCamName", cur_label.c_str(), ImGuiComboFlags_HeightLarge)) {
-                ImGui::SetNextItemWidth(-1.0f);
-                ImGui::InputTextWithHint("##CmpFilter", "搜索相机文件名...", cam_filter_, sizeof(cam_filter_));
+            std::string cur_full;
+            if (selected_cam_idx_ >= 0 && selected_cam_idx_ < n) {
+                const auto cur_fname = theme::cameraBasename(cams[selected_cam_idx_].name);
+                cur_full = cams[selected_cam_idx_].is_val
+                               ? std::format("[Val] {}", cur_fname)
+                               : std::string(cur_fname);
+            }
+            const float preview_text_w = std::max(40.0f * dpi_scale, combo_w - ImGui::GetFrameHeight() - st.FramePadding.x * 2.0f);
+            const std::string cur_preview = theme::elideMiddleUtf8(cur_full, preview_text_w, 0.65f);
+            const bool combo_open = ImGui::BeginCombo("##CmpCamName", cur_preview.c_str(), ImGuiComboFlags_HeightLarge);
+            if (!combo_open && ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort) &&
+                selected_cam_idx_ >= 0 && selected_cam_idx_ < n) {
+                const auto& c = cams[selected_cam_idx_];
+                ImGui::SetTooltip("#%d  %s%s", selected_cam_idx_, c.is_val ? "[Val] " : "", c.name.c_str());
+            }
+            if (combo_open) {
                 std::vector<int> hits;
                 hits.reserve(cams.size());
                 for (int i = 0; i < n; ++i) {
@@ -248,17 +265,66 @@ namespace lfs::slim {
                         continue;
                     hits.push_back(i);
                 }
-                ImGui::BeginChild("##CmpCamList", ImVec2(0.0f, 250.0f * dpi_scale));
+
+                float max_lbl_w = 0.0f;
+                if (!hits.empty()) {
+                    std::vector<size_t> by_len(hits.size());
+                    for (size_t k = 0; k < hits.size(); ++k)
+                        by_len[k] = k;
+                    const size_t sample_n = std::min<size_t>(8, by_len.size());
+                    std::partial_sort(by_len.begin(), by_len.begin() + sample_n, by_len.end(),
+                                      [&](const size_t a, const size_t b) {
+                                          const auto& ca = cams[hits[a]];
+                                          const auto& cb = cams[hits[b]];
+                                          const size_t la = theme::cameraBasename(ca.name).size() + (ca.is_val ? 6 : 0);
+                                          const size_t lb = theme::cameraBasename(cb.name).size() + (cb.is_val ? 6 : 0);
+                                          return la > lb;
+                                      });
+                    for (size_t k = 0; k < sample_n; ++k) {
+                        const int i = hits[by_len[k]];
+                        const auto fname = theme::cameraBasename(cams[i].name);
+                        const std::string lbl = cams[i].is_val
+                                                    ? std::format("#{:<4d} [Val] {}", i, fname)
+                                                    : std::format("#{:<4d} {}", i, fname);
+                        max_lbl_w = std::max(max_lbl_w, ImGui::CalcTextSize(lbl.c_str()).x);
+                    }
+                }
+                const float max_popup_w = std::min(720.0f * dpi_scale, ImGui::GetMainViewport()->Size.x * 0.65f);
+                const float popup_list_w = std::clamp(
+                    max_lbl_w + st.ScrollbarSize + st.WindowPadding.x * 2.0f + 16.0f * dpi_scale,
+                    std::max(combo_w, 320.0f * dpi_scale),
+                    std::max(combo_w, max_popup_w));
+
+                ImGui::SetNextItemWidth(popup_list_w);
+                ImGui::InputTextWithHint("##CmpFilter", "搜索相机文件名...", cam_filter_, sizeof(cam_filter_));
+
+                ImGui::BeginChild("##CmpCamList", ImVec2(popup_list_w, 280.0f * dpi_scale),
+                                  ImGuiChildFlags_None, ImGuiWindowFlags_HorizontalScrollbar);
+                if (ImGui::IsWindowAppearing()) {
+                    for (size_t r = 0; r < hits.size(); ++r) {
+                        if (hits[r] == selected_cam_idx_) {
+                            ImGui::SetScrollY(std::max(0.0f, static_cast<float>(r) * ImGui::GetTextLineHeightWithSpacing() - 100.0f * dpi_scale));
+                            break;
+                        }
+                    }
+                }
                 ImGuiListClipper clip;
                 clip.Begin(static_cast<int>(hits.size()));
                 while (clip.Step()) {
                     for (int r = clip.DisplayStart; r < clip.DisplayEnd; ++r) {
                         const int i = hits[r];
-                        const std::string lbl = std::format("#{:<4d} {} {}", i, cams[i].is_val ? "[Val]" : "     ",
-                                                            std::filesystem::path(cams[i].name).filename().string());
+                        const auto fname = theme::cameraBasename(cams[i].name);
+                        const std::string lbl = cams[i].is_val
+                                                    ? std::format("#{:<4d} [Val] {}", i, fname)
+                                                    : std::format("#{:<4d} {}", i, fname);
                         if (ImGui::Selectable(lbl.c_str(), i == selected_cam_idx_)) {
                             selectCamera(i);
                             ImGui::CloseCurrentPopup();
+                        }
+                        if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort) &&
+                            (ImGui::CalcTextSize(lbl.c_str()).x > popup_list_w - st.ScrollbarSize - st.WindowPadding.x * 2.0f ||
+                             fname.size() != cams[i].name.size())) {
+                            ImGui::SetTooltip("#%d  %s%s", i, cams[i].is_val ? "[Val] " : "", cams[i].name.c_str());
                         }
                     }
                 }
@@ -272,8 +338,6 @@ namespace lfs::slim {
                 pillToggle("仅 Val", &only_val_);
             }
 
-            constexpr const char* kModes[] = {"并排", "卷帘", "融合"};
-            const float mode_w = theme::segmentedToggleWidth(kModes, 3);
             const std::string stats_s = capture_.has_render
                                             ? std::format("PSNR {:.2f} dB  ·  L1 {:.4f}", capture_.psnr, capture_.mae_l1)
                                             : std::string();
@@ -282,7 +346,6 @@ namespace lfs::slim {
             const float right_w = stats_w + ImGui::GetFrameHeight() + st.ItemSpacing.x + auto_lbl_w;
             const float right_x = start_x + row_w - right_w;
             const float cur_x_after_left = ImGui::GetItemRectMax().x - ImGui::GetWindowPos().x;
-            const float ideal_mode_x = start_x + (row_w - mode_w) * 0.5f;
             const float mode_x = std::clamp(ideal_mode_x, cur_x_after_left + st.ItemSpacing.x,
                                             std::max(cur_x_after_left + st.ItemSpacing.x, right_x - mode_w - st.ItemSpacing.x));
 
@@ -671,12 +734,19 @@ namespace lfs::slim {
             } else {
                 if (need_mask_reapply_) {
                     std::string err;
-                    renderer.reapplyMaskOverlay(d3d_device, capture_, mask_show_mode_, err);
+                    renderer.reapplyMaskOverlay(
+                        d3d_device,
+                        capture_,
+                        mask_show_mode_,
+                        error_gain_,
+                        render_settings.depth_near,
+                        render_settings.depth_far,
+                        err);
                     need_mask_reapply_ = false;
                 }
                 if (need_error_recompute_) {
                     std::string err;
-                    renderer.recomputeErrorHeatmap(d3d_device, capture_, error_gain_, err);
+                    renderer.recomputeErrorHeatmap(d3d_device, capture_, error_gain_, mask_show_mode_, err);
                     need_error_recompute_ = false;
                 }
             }

@@ -63,66 +63,110 @@ namespace lfs::slim::cuda_kernels {
                 255);
         }
 
+        __device__ __forceinline__ bool apply_mask_overlay_rgb(
+            float& r, float& g, float& b,
+            const float* __restrict__ mask_hw,
+            const int idx,
+            const int mask_show_mode,
+            const bool three_band) {
+            if (mask_hw && mask_show_mode != 1) {
+                const float m = mask_hw[idx];
+                const bool ignored = three_band ? (m < 0.45f) : (m < 0.5f);
+                if (ignored) {
+                    if (mask_show_mode == 2) {
+                        return true;
+                    }
+                    // Dim ignored region cleanly without harsh tinting.
+                    r = r * 0.28f + 0.08f;
+                    g *= 0.25f;
+                    b *= 0.25f;
+                } else if (three_band && m < 0.98f && mask_show_mode == 0) {
+                    r *= 0.92f;
+                    g *= 0.96f;
+                    b = fminf(1.0f, b * 0.95f + 0.05f);
+                }
+            }
+            return false;
+        }
+
         __global__ void depth_to_turbo_rgba8_kernel(
             const float* __restrict__ depth_hw,
             const float* __restrict__ alpha_hw,
+            const float* __restrict__ mask_hw,
             uchar4* __restrict__ out_rgba,
             const int width,
             const int height,
             const float near_d,
-            const float inv_range) {
+            const float inv_range,
+            const int mask_show_mode,
+            const bool three_band) {
             const int idx = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
             const int hw = width * height;
             if (idx >= hw)
                 return;
 
-            const float a = alpha_hw ? fminf(fmaxf(alpha_hw[idx], 0.0f), 1.0f) : 1.0f;
-            if (a <= 1e-4f) {
-                out_rgba[idx] = make_uchar4(17, 18, 20, 255);
-                return;
-            }
-            const float d = depth_hw[idx];
-            const float t = (d - near_d) * inv_range;
-            const float3 col = turbo_colormap(t);
             const float bg_r = 17.0f / 255.0f;
             const float bg_g = 18.0f / 255.0f;
             const float bg_b = 20.0f / 255.0f;
-            out_rgba[idx] = make_uchar4(
-                to_u8(col.x * a + bg_r * (1.0f - a)),
-                to_u8(col.y * a + bg_g * (1.0f - a)),
-                to_u8(col.z * a + bg_b * (1.0f - a)),
-                255);
+            const float a = alpha_hw ? fminf(fmaxf(alpha_hw[idx], 0.0f), 1.0f) : 1.0f;
+            float r = bg_r;
+            float g = bg_g;
+            float b = bg_b;
+            if (a > 1e-4f) {
+                const float d = depth_hw[idx];
+                const float t = (d - near_d) * inv_range;
+                const float3 col = turbo_colormap(t);
+                r = col.x * a + bg_r * (1.0f - a);
+                g = col.y * a + bg_g * (1.0f - a);
+                b = col.z * a + bg_b * (1.0f - a);
+            }
+            if (apply_mask_overlay_rgb(r, g, b, mask_hw, idx, mask_show_mode, three_band)) {
+                out_rgba[idx] = make_uchar4(17, 18, 20, 255);
+                return;
+            }
+            out_rgba[idx] = make_uchar4(to_u8(r), to_u8(g), to_u8(b), 255);
         }
 
         __global__ void normal_chw_to_rgba8_kernel(
             const float* __restrict__ normal_chw,
             const float* __restrict__ alpha_hw,
+            const float* __restrict__ mask_hw,
             uchar4* __restrict__ out_rgba,
             const int width,
-            const int height) {
+            const int height,
+            const int mask_show_mode,
+            const bool three_band) {
             const int idx = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
             const int hw = width * height;
             if (idx >= hw)
                 return;
 
+            const float bg_r = 17.0f / 255.0f;
+            const float bg_g = 18.0f / 255.0f;
+            const float bg_b = 20.0f / 255.0f;
             const float a = alpha_hw ? fminf(fmaxf(alpha_hw[idx], 0.0f), 1.0f) : 1.0f;
-            if (a <= 1e-4f) {
+            float r = bg_r;
+            float g = bg_g;
+            float b = bg_b;
+            if (a > 1e-4f) {
+                float nx = normal_chw[idx];
+                float ny = normal_chw[hw + idx];
+                float nz = normal_chw[2 * hw + idx];
+                const float len = sqrtf(nx * nx + ny * ny + nz * nz);
+                if (len > 1e-6f) {
+                    const float inv_l = 1.0f / len;
+                    nx *= inv_l;
+                    ny *= inv_l;
+                    nz *= inv_l;
+                }
+                r = (nx * 0.5f + 0.5f) * a + bg_r * (1.0f - a);
+                g = (-ny * 0.5f + 0.5f) * a + bg_g * (1.0f - a);
+                b = (-nz * 0.5f + 0.5f) * a + bg_b * (1.0f - a);
+            }
+            if (apply_mask_overlay_rgb(r, g, b, mask_hw, idx, mask_show_mode, three_band)) {
                 out_rgba[idx] = make_uchar4(17, 18, 20, 255);
                 return;
             }
-            float nx = normal_chw[idx];
-            float ny = normal_chw[hw + idx];
-            float nz = normal_chw[2 * hw + idx];
-            const float len = sqrtf(nx * nx + ny * ny + nz * nz);
-            if (len > 1e-6f) {
-                const float inv_l = 1.0f / len;
-                nx *= inv_l;
-                ny *= inv_l;
-                nz *= inv_l;
-            }
-            const float r = (nx * 0.5f + 0.5f) * a + (17.0f / 255.0f) * (1.0f - a);
-            const float g = (-ny * 0.5f + 0.5f) * a + (18.0f / 255.0f) * (1.0f - a);
-            const float b = (-nz * 0.5f + 0.5f) * a + (20.0f / 255.0f) * (1.0f - a);
             out_rgba[idx] = make_uchar4(to_u8(r), to_u8(g), to_u8(b), 255);
         }
 
@@ -236,9 +280,12 @@ namespace lfs::slim::cuda_kernels {
         __global__ void error_heatmap_rgba8_kernel(
             const float* __restrict__ render_chw,
             const float* __restrict__ gt_chw,
+            const float* __restrict__ mask_hw,
             uchar4* __restrict__ out_rgba,
             const int hw,
-            const float gain) {
+            const float gain,
+            const int mask_show_mode,
+            const bool three_band) {
             const int idx = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
             if (idx >= hw)
                 return;
@@ -247,7 +294,14 @@ namespace lfs::slim::cuda_kernels {
             const float db = fabsf(render_chw[2 * hw + idx] - gt_chw[2 * hw + idx]);
             const float mae = ((dr + dg + db) * (1.0f / 3.0f)) * gain;
             const float3 col = turbo_colormap(mae);
-            out_rgba[idx] = make_uchar4(to_u8(col.x), to_u8(col.y), to_u8(col.z), 255);
+            float r = col.x;
+            float g = col.y;
+            float b = col.z;
+            if (apply_mask_overlay_rgb(r, g, b, mask_hw, idx, mask_show_mode, three_band)) {
+                out_rgba[idx] = make_uchar4(17, 18, 20, 255);
+                return;
+            }
+            out_rgba[idx] = make_uchar4(to_u8(r), to_u8(g), to_u8(b), 255);
         }
 
         __global__ void mask_overlay_rgba8_kernel(
@@ -298,24 +352,9 @@ namespace lfs::slim::cuda_kernels {
             float r = rgb_chw[idx];
             float g = rgb_chw[hw + idx];
             float b = rgb_chw[2 * hw + idx];
-            if (mask_hw && mask_show_mode != 1) {
-                const float m = mask_hw[idx];
-                const bool ignored = three_band ? (m < 0.45f) : (m < 0.5f);
-                if (ignored) {
-                    if (mask_show_mode == 2) {
-                        out_rgba[idx] = make_uchar4(17, 18, 20, 255);
-                        return;
-                    }
-                    // Dim ignored region cleanly without harsh tinting.
-                    r = r * 0.28f + 0.08f;
-                    g *= 0.25f;
-                    b *= 0.25f;
-                } else if (three_band && m < 0.98f && mask_show_mode == 0) {
-                    // Subtle sky/segment hint (match Spirula segment_and_ignore: keep clean or very subtle).
-                    r *= 0.92f;
-                    g *= 0.96f;
-                    b = fminf(1.0f, b * 0.95f + 0.05f);
-                }
+            if (apply_mask_overlay_rgb(r, g, b, mask_hw, idx, mask_show_mode, three_band)) {
+                out_rgba[idx] = make_uchar4(17, 18, 20, 255);
+                return;
             }
             out_rgba[idx] = make_uchar4(to_u8(r), to_u8(g), to_u8(b), 255);
         }
@@ -342,26 +381,26 @@ namespace lfs::slim::cuda_kernels {
     }
 
     void launch_depth_to_turbo_rgba8(
-        const float* depth_hw, const float* alpha_hw, uchar4* out_rgba,
-        int width, int height, float near_d, float far_d, cudaStream_t stream) {
+        const float* depth_hw, const float* alpha_hw, const float* mask_hw, uchar4* out_rgba,
+        int width, int height, float near_d, float far_d, int mask_show_mode, bool three_band, cudaStream_t stream) {
         const int hw = width * height;
         if (hw <= 0)
             return;
         const float inv_range = 1.0f / fmaxf(far_d - near_d, 1e-5f);
         constexpr int kBlock = 256;
         depth_to_turbo_rgba8_kernel<<<(hw + kBlock - 1) / kBlock, kBlock, 0, stream>>>(
-            depth_hw, alpha_hw, out_rgba, width, height, near_d, inv_range);
+            depth_hw, alpha_hw, mask_hw, out_rgba, width, height, near_d, inv_range, mask_show_mode, three_band);
     }
 
     void launch_normal_chw_to_rgba8(
-        const float* normal_chw, const float* alpha_hw, uchar4* out_rgba,
-        int width, int height, cudaStream_t stream) {
+        const float* normal_chw, const float* alpha_hw, const float* mask_hw, uchar4* out_rgba,
+        int width, int height, int mask_show_mode, bool three_band, cudaStream_t stream) {
         const int hw = width * height;
         if (hw <= 0)
             return;
         constexpr int kBlock = 256;
         normal_chw_to_rgba8_kernel<<<(hw + kBlock - 1) / kBlock, kBlock, 0, stream>>>(
-            normal_chw, alpha_hw, out_rgba, width, height);
+            normal_chw, alpha_hw, mask_hw, out_rgba, width, height, mask_show_mode, three_band);
     }
 
     void launch_alpha_to_rgba8(
@@ -423,14 +462,14 @@ namespace lfs::slim::cuda_kernels {
     }
 
     void launch_error_heatmap_rgba8(
-        const float* render_chw, const float* gt_chw, uchar4* out_rgba,
-        int width, int height, float gain, cudaStream_t stream) {
+        const float* render_chw, const float* gt_chw, const float* mask_hw, uchar4* out_rgba,
+        int width, int height, float gain, int mask_show_mode, bool three_band, cudaStream_t stream) {
         const int hw = width * height;
         if (hw <= 0 || !render_chw || !gt_chw || !out_rgba)
             return;
         constexpr int kBlock = 256;
         error_heatmap_rgba8_kernel<<<(hw + kBlock - 1) / kBlock, kBlock, 0, stream>>>(
-            render_chw, gt_chw, out_rgba, hw, gain);
+            render_chw, gt_chw, mask_hw, out_rgba, hw, gain, mask_show_mode, three_band);
     }
 
     void launch_mask_to_rgba8(

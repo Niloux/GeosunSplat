@@ -371,6 +371,7 @@ namespace {
         bool show_gizmo = ui_state.show_gizmo;
         bool show_hud = ui_state.show_hud;
         bool show_shortcuts_modal = false;
+        bool gizmo_click_captured = false;
 
         int main_tab = 0; // 0 = 3D 视口, 1 = 图像对比
         int prev_main_tab = 0;
@@ -1235,7 +1236,20 @@ namespace {
                     const bool over_gizmo = session.hasRenderableContent() && show_gizmo &&
                                             (gdx * gdx + gdy * gdy) <= (gizmo_r * gizmo_r);
 
-                    nav.handleInput(vp_hovered && !over_gizmo, vp_active && !over_gizmo, vp_focused, avail, dt);
+                    if (vp_hovered && !over_gizmo &&
+                        (ImGui::IsMouseClicked(ImGuiMouseButton_Left) ||
+                         ImGui::IsMouseClicked(ImGuiMouseButton_Right) ||
+                         ImGui::IsMouseClicked(ImGuiMouseButton_Middle))) {
+                        ImGui::SetWindowFocus();
+                    }
+                    if (vp_hovered && over_gizmo && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+                        gizmo_click_captured = true;
+                    }
+                    if (!ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+                        gizmo_click_captured = false;
+                    }
+
+                    nav.handleInput(vp_hovered && !over_gizmo, vp_active && !gizmo_click_captured, vp_focused, avail, dt);
 
                     // Keyboard shortcuts for camera stepping ([ / ]) and Home (H / F)
                     if (!ImGui::GetIO().WantTextInput) {
@@ -1288,8 +1302,7 @@ namespace {
                                               hc.is_val ? "[Val] " : "",
                                               hc.name.c_str());
                             if (ImGui::IsMouseReleased(ImGuiMouseButton_Left)) {
-                                const ImVec2 drag_d = ImGui::GetMouseDragDelta(ImGuiMouseButton_Left);
-                                if (drag_d.x * drag_d.x + drag_d.y * drag_d.y < 16.0f) {
+                                if (ImGui::GetIO().MouseDragMaxDistanceSqr[ImGuiMouseButton_Left] < 16.0f) {
                                     nav.jumpToCamera(hc, hovered_frustum);
                                 }
                             }
@@ -1308,7 +1321,7 @@ namespace {
                         hovered_frustum);
 
                     if (session.hasRenderableContent() && show_gizmo) {
-                        nav.drawOrientationGizmo(dl, gizmo_center, gizmo_r, dpi_scale, vp_hovered);
+                        nav.drawOrientationGizmo(dl, gizmo_center, gizmo_r, dpi_scale, vp_hovered && !nav.isMouseDragging());
                     }
 
                     if (!session.hasRenderableContent() && !load_st.active) {
@@ -1538,7 +1551,10 @@ namespace {
                     if (!session.cameras().empty() && !load_st.active) {
                         const auto& cams = session.cameras();
                         const int active_idx = nav.lockedCameraIndex();
-                        const float bar_w = std::min(430.0f * dpi_scale, avail.x - 24.0f * dpi_scale);
+                        const float gizmo_reserve = (session.hasRenderableContent() && show_gizmo)
+                                                        ? (210.0f * dpi_scale)
+                                                        : (24.0f * dpi_scale);
+                        const float bar_w = std::min(500.0f * dpi_scale, std::max(220.0f * dpi_scale, avail.x - gizmo_reserve));
                         const float pad_x = 6.0f * dpi_scale;
                         const float pad_y = 5.0f * dpi_scale;
                         const float bar_h = ImGui::GetFrameHeight() + pad_y * 2.0f;
@@ -1567,25 +1583,97 @@ namespace {
                             }
                             ImGui::SameLine();
 
-                            const std::string preview = (active_idx >= 0 && active_idx < static_cast<int>(cams.size()))
-                                                            ? std::format("#{} {} {}", active_idx, cams[active_idx].is_val ? "[Val]" : "", cams[active_idx].name)
-                                                            : std::format("自由视角 (共 {} 个相机)", cams.size());
+                            std::string preview;
+                            if (active_idx >= 0 && active_idx < static_cast<int>(cams.size())) {
+                                const auto fname = lfs::slim::theme::cameraBasename(cams[active_idx].name);
+                                const std::string full_preview = std::format(
+                                    "#{} {}{}", active_idx, cams[active_idx].is_val ? "[Val] " : "", fname);
+                                const float preview_text_w = std::max(40.0f * dpi_scale, combo_w - ImGui::GetFrameHeight() - ui_style.FramePadding.x * 2.0f);
+                                preview = lfs::slim::theme::elideMiddleUtf8(full_preview, preview_text_w, 0.65f);
+                            } else {
+                                preview = std::format("自由视角 (共 {} 个相机)", cams.size());
+                            }
                             ImGui::SetNextItemWidth(combo_w);
-                            if (ImGui::BeginCombo("##CamSelect", preview.c_str(), ImGuiComboFlags_HeightLarge)) {
-                                ImGui::SetNextItemWidth(-1.0f);
-                                ImGui::InputTextWithHint("##CamFilter", "搜索相机名称...", cam_filter, sizeof(cam_filter));
-                                for (size_t i = 0; i < cams.size(); ++i) {
-                                    const auto& c = cams[i];
-                                    if (cam_filter[0] != '\0' && !containsCaseInsensitive(c.name, cam_filter))
+                            const bool vp_combo_open = ImGui::BeginCombo("##CamSelect", preview.c_str(), ImGuiComboFlags_HeightLarge);
+                            if (!vp_combo_open && ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort) &&
+                                active_idx >= 0 && active_idx < static_cast<int>(cams.size())) {
+                                const auto& c = cams[active_idx];
+                                ImGui::SetTooltip("#%d  %s%s", active_idx, c.is_val ? "[Val] " : "", c.name.c_str());
+                            }
+                            if (vp_combo_open) {
+                                std::vector<int> hits;
+                                hits.reserve(cams.size());
+                                for (int i = 0; i < static_cast<int>(cams.size()); ++i) {
+                                    if (cam_filter[0] != '\0' && !containsCaseInsensitive(cams[i].name, cam_filter))
                                         continue;
-                                    const std::string item_lbl = std::format("#{:<4d} {} {}", static_cast<int>(i), c.is_val ? "[Val]" : "     ", c.name);
-                                    const bool selected = (static_cast<int>(i) == active_idx);
-                                    if (ImGui::Selectable(item_lbl.c_str(), selected)) {
-                                        nav.jumpToCamera(c, static_cast<int>(i));
-                                    }
-                                    if (selected)
-                                        ImGui::SetItemDefaultFocus();
+                                    hits.push_back(i);
                                 }
+
+                                float max_lbl_w = 0.0f;
+                                if (!hits.empty()) {
+                                    std::vector<size_t> by_len(hits.size());
+                                    for (size_t k = 0; k < hits.size(); ++k)
+                                        by_len[k] = k;
+                                    const size_t sample_n = std::min<size_t>(8, by_len.size());
+                                    std::partial_sort(by_len.begin(), by_len.begin() + sample_n, by_len.end(),
+                                                      [&](const size_t a, const size_t b) {
+                                                          const auto& ca = cams[hits[a]];
+                                                          const auto& cb = cams[hits[b]];
+                                                          const size_t la = lfs::slim::theme::cameraBasename(ca.name).size() + (ca.is_val ? 6 : 0);
+                                                          const size_t lb = lfs::slim::theme::cameraBasename(cb.name).size() + (cb.is_val ? 6 : 0);
+                                                          return la > lb;
+                                                      });
+                                    for (size_t k = 0; k < sample_n; ++k) {
+                                        const int i = hits[by_len[k]];
+                                        const auto fname = lfs::slim::theme::cameraBasename(cams[i].name);
+                                        const std::string lbl = cams[i].is_val
+                                                                    ? std::format("#{:<4d} [Val] {}", i, fname)
+                                                                    : std::format("#{:<4d} {}", i, fname);
+                                        max_lbl_w = std::max(max_lbl_w, ImGui::CalcTextSize(lbl.c_str()).x);
+                                    }
+                                }
+                                const float max_popup_w = std::min(720.0f * dpi_scale, ImGui::GetMainViewport()->Size.x * 0.65f);
+                                const float popup_list_w = std::clamp(
+                                    max_lbl_w + ui_style.ScrollbarSize + ui_style.WindowPadding.x * 2.0f + 16.0f * dpi_scale,
+                                    std::max(combo_w, 320.0f * dpi_scale),
+                                    std::max(combo_w, max_popup_w));
+
+                                ImGui::SetNextItemWidth(popup_list_w);
+                                ImGui::InputTextWithHint("##CamFilter", "搜索相机名称...", cam_filter, sizeof(cam_filter));
+
+                                ImGui::BeginChild("##VpCamList", ImVec2(popup_list_w, 280.0f * dpi_scale),
+                                                  ImGuiChildFlags_None, ImGuiWindowFlags_HorizontalScrollbar);
+                                if (ImGui::IsWindowAppearing()) {
+                                    for (size_t r = 0; r < hits.size(); ++r) {
+                                        if (hits[r] == active_idx) {
+                                            ImGui::SetScrollY(std::max(0.0f, static_cast<float>(r) * ImGui::GetTextLineHeightWithSpacing() - 100.0f * dpi_scale));
+                                            break;
+                                        }
+                                    }
+                                }
+                                ImGuiListClipper clip;
+                                clip.Begin(static_cast<int>(hits.size()));
+                                while (clip.Step()) {
+                                    for (int r = clip.DisplayStart; r < clip.DisplayEnd; ++r) {
+                                        const int i = hits[r];
+                                        const auto fname = lfs::slim::theme::cameraBasename(cams[i].name);
+                                        const std::string item_lbl = cams[i].is_val
+                                                                         ? std::format("#{:<4d} [Val] {}", i, fname)
+                                                                         : std::format("#{:<4d} {}", i, fname);
+                                        const bool selected = (i == active_idx);
+                                        if (ImGui::Selectable(item_lbl.c_str(), selected)) {
+                                            nav.jumpToCamera(cams[i], i);
+                                            ImGui::CloseCurrentPopup();
+                                        }
+                                        if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort) &&
+                                            (ImGui::CalcTextSize(item_lbl.c_str()).x > popup_list_w - ui_style.ScrollbarSize - ui_style.WindowPadding.x * 2.0f ||
+                                             fname.size() != cams[i].name.size())) {
+                                            ImGui::SetTooltip("#%d  %s%s", i, cams[i].is_val ? "[Val] " : "", cams[i].name.c_str());
+                                        }
+                                    }
+                                }
+                                clip.End();
+                                ImGui::EndChild();
                                 ImGui::EndCombo();
                             }
 
@@ -1900,7 +1988,7 @@ namespace {
                     row("H  /  F", "平滑归位到全景视角");
                     row("左键拖拽", "围绕目标旋转视角 (点击视锥可跳转)");
                     row("中键 / Shift+左键", "平移视口");
-                    row("右键 + WASD / QE", "第一人称漫游 (滚轮实时调速)");
+                    row("右键 + WASD / QE", "第一人称漫游 (滚轮调速 · Shift 加速 · Alt 慢速)");
                     row("Ctrl + B", "展开 / 收起侧边栏");
                     row("` (反引号)", "展开 / 隐藏实时日志抽屉");
                     row("F1  /  ?", "打开此快捷键速查表");
