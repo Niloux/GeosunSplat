@@ -41,7 +41,7 @@ namespace lfs::slim {
         std::array<float, 3> bg_rgb{0.043f, 0.047f, 0.059f};
         bool show_skybox = true;
         bool apply_ppisp = true;
-        bool use_gut = false;
+        bool use_gut = true;
         bool enable_sb = true;
         bool mip_filter = false;
         float scaling_modifier = 1.0f;

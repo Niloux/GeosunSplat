@@ -55,6 +55,8 @@ namespace lfs::slim {
     SlimSession::SlimSession()
         : scene_(std::make_unique<lfs::core::Scene>()) {
         params_.optimization = lfs::core::param::OptimizationParameters::mrnf_defaults();
+        params_.optimization.gut = true;
+        params_.optimization.pose_opt = false;
     }
 
     SlimSession::~SlimSession() {
@@ -135,7 +137,7 @@ namespace lfs::slim {
     }
 
     void SlimSession::syncRenderSettingsFromParams(RenderSettings& settings) const {
-        settings.use_gut = params_.optimization.gut;
+        settings.use_gut = true;
         settings.show_skybox = (params_.optimization.bg_mode == lfs::core::param::BackgroundMode::Skybox);
         settings.enable_sb = (params_.optimization.sb_lobes > 0);
         settings.apply_ppisp = params_.optimization.ppisp_active();
@@ -159,6 +161,8 @@ namespace lfs::slim {
         }
 
         params_ = std::move(*loaded);
+        params_.optimization.gut = true;
+        params_.optimization.pose_opt = false;
         if (params_.dataset.data_path.empty() && !preserved_data.empty())
             params_.dataset.data_path = preserved_data;
         if (params_.dataset.output_path.empty()) {

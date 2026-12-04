@@ -2,8 +2,8 @@
 #
 # SPDX-License-Identifier: GPL-3.0-or-later
 
-# Add fastlfs backend
-add_subdirectory(rasterization/fastgs)
+# Add shared Adam CUDA kernels
+add_subdirectory(optimizer/cuda)
 
 # Add LibTorch-free gsplat backend
 add_subdirectory(rasterization/gsplat)
@@ -46,7 +46,6 @@ set(LFS_TRAINING_KERNEL_SOURCES
     kernels/mask_preprocess.cu
     kernels/calibration_correction.cu
     kernels/background_sh.cu
-    kernels/camera_pose.cu
 )
 
 # Create CUDA kernels library
@@ -115,7 +114,6 @@ set(TRAINING_NEW_SOURCES
     strategies/blob_seeding.cpp
     strategies/strategy_factory.cpp
     strategies/improved_gs_plus.cpp
-    rasterization/fast_rasterizer.cpp
     rasterization/gsplat_rasterizer.cpp
     rasterization/pop_scores.cpp
     components/config_serialization.cpp
@@ -125,7 +123,6 @@ set(TRAINING_NEW_SOURCES
     components/calibration_correction.cpp
     components/corner_wedges.cpp
     components/background_sh.cpp
-    components/camera_pose_refinement.cpp
     components/capture_sessions.cpp
     components/ppisp_controller.cu
     components/ppisp_controller_pool.cu
@@ -166,10 +163,7 @@ target_include_directories(lfs_training
     PRIVATE
         ${CMAKE_SOURCE_DIR}/src                   # For old training components (TODO: port)
         ${CMAKE_SOURCE_DIR}/src/training          # For old training components (TODO: port)
-        ${CMAKE_SOURCE_DIR}/src/training/fastgs  # For adam_api.h (old)
-        ${CMAKE_CURRENT_SOURCE_DIR}/rasterization/fastgs/rasterization/include  # For rasterization_api.h
-        ${CMAKE_CURRENT_SOURCE_DIR}/rasterization/fastgs/optimizer/include
-        ${CMAKE_CURRENT_SOURCE_DIR}/rasterization/fastgs/utils
+        ${CMAKE_CURRENT_SOURCE_DIR}/optimizer/cuda/include
         ${CMAKE_CURRENT_SOURCE_DIR}/rasterization  # For gsplat headers
 )
 # indicators.hpp is an implementation detail of progress.cpp.
@@ -185,7 +179,7 @@ target_link_libraries(lfs_training
         lfs_io                  # For CacheLoader, exporter, pipelined loader
         lfs_event_bridge        # Shared event bridge for cross-module singletons
         lfs_training_kernels    # LibTorch-free SSIM kernels
-        fastlfs_backend         # LibTorch-free FastGS rasterization and optimizer kernels
+        lfs_adam_cuda           # LibTorch-free Adam optimizer kernels
         gsplat_backend_lfs      # LibTorch-free gsplat rasterization backend
     PRIVATE
         lfs_depth_anchor        # Shared depth-anchor fit + sidecar cache
@@ -206,4 +200,4 @@ message(STATUS "|  lfs_training - Training Module with Optimizer & Losses       
 message(STATUS "+------------------------------------------------------------------+")
 message(STATUS "  - Contains: AdamOptimizer, LR Schedulers, Losses (LibTorch-free API)")
 message(STATUS "  - Namespace: lfs::training")
-message(STATUS "  - Uses: CUDA kernels from gs_training_kernels, fastgs_backend")
+message(STATUS "  - Uses: CUDA kernels from lfs_training_kernels, lfs_adam_cuda, gsplat_backend_lfs")

@@ -7,7 +7,6 @@
 #include "checkpoint.hpp"
 #include "components/background_sh.hpp"
 #include "components/bilateral_grid.hpp"
-#include "components/camera_pose_refinement.hpp"
 #include "components/capture_sessions.hpp"
 #include "components/corner_wedges.hpp"
 #include "components/popspa_controller.hpp"
@@ -757,10 +756,7 @@ namespace lfs::training {
 
         // PPISP for physically-plausible ISP appearance modeling (optional)
         std::unique_ptr<PPISP> ppisp_;
-        // --pose-opt; null when off.
         std::unique_ptr<CalibrationCorrection> calibration_correction_;
-        std::unique_ptr<CameraPoseRefinement> pose_refinement_;
-        std::vector<core::CameraViewGroup> held_out_pose_groups_;
         // Train-set EXIF EV mean used by seed_exposure (0.5 * (ev - mean)). Unset
         // when the seed was skipped or disabled; eval then uses exposure 0.
         std::optional<float> ppisp_exif_exposure_mean_;
@@ -781,7 +777,7 @@ namespace lfs::training {
 
         // Persistent photometric loss (workspace reuse across iterations)
         lfs::training::losses::PhotometricLoss photometric_loss_;
-        // Bound between a FastGS forward and its backward: scratch the loss reads only before the
+        // Bound between a gsplat forward and its backward: scratch the loss reads only before the
         // backward, taken from the frame's phase slice. Empty otherwise.
         std::function<char*(size_t)> loss_step_scratch_;
         // This step's blur-tolerant SSIM sigma (select_blur_tolerant_ssim), 0 = plain SSIM.
@@ -792,12 +788,10 @@ namespace lfs::training {
         core::Tensor loss_accumulator_;
         size_t last_morton_size_ = 0;
         int last_morton_iter_ = 0;
-        // persistent FastGS scale/opacity reg loss scalars (filled in fused bwd)
+        // Persistent GUT regularization loss scalars
         core::Tensor fused_scale_reg_loss_;
-        core::Tensor fused_opacity_reg_loss_;
         core::Tensor fused_erank_reg_loss_;
         core::Tensor fused_dc_reg_loss_;
-        core::Tensor fused_sh_rest_reg_loss_;
         core::Tensor color_variance_loss_;
         float train_frame_scale_ = 1.0f;
         // Crop box (ROI) state: the snapshot for this step, the published one, and per-step masks.

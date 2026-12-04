@@ -3,7 +3,7 @@
 #include "noise_infill.hpp"
 
 #include "dataset.hpp"
-#include "rasterization/fast_rasterizer.hpp"
+#include "rasterization/gsplat_rasterizer.hpp"
 
 #include "core/logger.hpp"
 #include "core/parameters.hpp"
@@ -107,7 +107,7 @@ namespace lfs::training {
         model.set_active_sh_degree(0);
         auto black = core::Tensor::zeros({3}, model.sh0().device());
         const auto green_sum = [&](core::Camera& camera) {
-            const auto image = fast_rasterize(camera, model, black, mip_filter).image;
+            const auto image = gsplat_rasterize(camera, model, black, 1.0f, mip_filter, GsplatRenderMode::RGB, true).image;
             assert(image.ndim() == 3 && image.size(0) == 3);
             return double(image.slice(0, 1, 2).sum().item<float>());
         };

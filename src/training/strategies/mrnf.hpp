@@ -131,13 +131,6 @@ namespace lfs::training {
         std::shared_ptr<CameraDataset> get_training_dataset() const override { return _views; }
         lfs::core::Tensor edge_score_scratch(int iter) override;
         void on_edge_score_accumulated(int iter) override;
-        void on_edge_score_accumulated_sparse(
-            int iter, const uint32_t* visible_indices, size_t n_visible, void* stream) override;
-        bool fold_step_stats_sparse(
-            int backward_iter, const uint32_t* visible_indices, size_t n_visible, void* stream) override;
-        bool prepare_fastgs_fused_mrnf_hooks(
-            int backward_iter, bool allow_noise, void* stream, FastGSFusedMrnfHooks& out) override;
-        void commit_fastgs_fused_mrnf_hooks(const FastGSFusedMrnfHooks& prepared, void* stream) override;
         lfs::core::Tensor blend_peak_scratch(int iter) override;
         // The shape regularisers act on rendered splats only.
         bool regularize_rendered_only() const override { return true; }
@@ -365,8 +358,6 @@ namespace lfs::training {
         lfs::core::Tensor _step_blend_peak;                                     // [N] largest blend weight of this step (backward)
         lfs::core::Tensor _renders;                                             // [N] steps rendered since birth
         double _blend_peak_scale = 1.0;                                         // deferred global decay factor applied on flush
-        bool _step_stats_folded_sparse = false;                                 // set when sparse hook folded the prior backward step
-        bool _noise_injected_fused = false;                                     // set when the sparse backward applied this step's mean noise
         int _retire_first_iter = -1;                                            // first refine at the cap
         size_t _last_retired = 0;                                               // retirees of the current refine
         float _covered_log_size_floor = std::numeric_limits<float>::infinity(); // log of the keep-covered size floor

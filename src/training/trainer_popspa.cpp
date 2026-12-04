@@ -11,7 +11,6 @@
 #include "lfs/training/live_model_mutation_guard.hpp"
 #include "noise_infill.hpp"
 #include "popspa_cameras.hpp"
-#include "rasterization/fast_rasterizer.hpp"
 #include "rasterization/gsplat_rasterizer.hpp"
 #include "strategies/postprocess_compaction.hpp"
 #include "strategies/strategy_utils.hpp"
@@ -265,21 +264,13 @@ namespace lfs::training {
                         image_bg = get_random_background_for_camera(cam->image_width(), cam->image_height(), background_step);
                     else if (params_.optimization.bg_mode == core::param::BackgroundMode::Skybox)
                         image_bg = get_skybox_background_for_camera(*cam, background_step, nullptr);
-                    if (params_.optimization.gut) {
+                    {
                         auto rendered = gsplat_rasterize_forward(*cam, model, bg, 0, 0, 0, 0,
                                                                  1.0f, params_.optimization.mip_filter, GsplatRenderMode::RGB, true, image_bg);
                         if (!rendered)
                             throw std::runtime_error(rendered.error());
                         const auto scored = gsplat_accumulate_pop_scores(rendered->second, popspa_controller_.scores());
                         core::GlobalArenaManager::instance().get_arena().end_frame(rendered->second.frame_id, rendered->second.stream);
-                        if (!scored)
-                            return scored;
-                    } else {
-                        auto rendered = fast_rasterize_forward(*cam, model, bg, 0, 0, 0, 0,
-                                                               params_.optimization.mip_filter, image_bg);
-                        if (!rendered)
-                            return lfs::Status::failure(std::move(rendered).error());
-                        auto scored = fast_accumulate_pop_scores(rendered->second, popspa_controller_.scores());
                         if (!scored)
                             return scored;
                     }

@@ -1,9 +1,7 @@
 /* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
  *
  * SPDX-License-Identifier: GPL-3.0-or-later */
-#include "fastgs/rasterization/include/pop_scores.h"
 #include "core/tensor/internal/cuda_stream_context.hpp"
-#include "fast_rasterizer.hpp"
 #include "gsplat/PopScores.h"
 #include "gsplat_rasterizer.hpp"
 #include <format>
@@ -64,27 +62,6 @@ namespace lfs::training {
             }
         }
     } // namespace
-
-    lfs::Status fast_accumulate_pop_scores(const FastRasterizeContext& ctx, core::Tensor& scores) try {
-        const size_t n = ctx.means.is_valid() && ctx.means.ndim() > 0 ? ctx.means.shape()[0] : 0;
-        if (auto status = validate_pop(scores, n, ctx.width, ctx.height, ctx.bg_color, ctx.bg_image); !status)
-            return status;
-        if (!ctx.forward_ctx.success || ctx.forward_ctx.n_instances < 0 || ctx.forward_ctx.n_visible < 0 ||
-            static_cast<size_t>(ctx.forward_ctx.n_visible) > n || (ctx.forward_ctx.n_instances > 0 && (!ctx.forward_ctx.per_primitive_buffers || !ctx.forward_ctx.per_tile_buffers || !ctx.forward_ctx.sorted_primitive_indices || !ctx.forward_ctx.primitive_work_indices)))
-            return invalid_pop(std::format("FastGS context must be live (success={}, instances={}, visible={})",
-                                           ctx.forward_ctx.success, ctx.forward_ctx.n_instances, ctx.forward_ctx.n_visible));
-        const auto stream = core::prepare_inputs_for_stream({&scores}, ctx.forward_ctx.stream ? ctx.forward_ctx.stream : core::getCurrentCUDAStream());
-        prepare_background(ctx.bg_color, ctx.bg_image, stream);
-        fast_lfs::rasterization::accumulate_pop_scores(ctx.forward_ctx, ctx.width, ctx.height,
-                                                       optional_float(ctx.bg_color), optional_float(ctx.bg_image), reinterpret_cast<double*>(scores.data_ptr()), n, stream);
-        scores.set_stream(stream);
-        return {};
-    } catch (const lfs::Exception& e) {
-        return lfs::Status::failure(e.error());
-    } catch (const std::exception& e) {
-        // LFS-CENSUS-OK(empty-catch): pop_runtime_error() returns a typed rendering error with the exception detail.
-        return pop_runtime_error(e);
-    }
 
     lfs::Status gsplat_accumulate_pop_scores(const GsplatRasterizeContext& ctx, core::Tensor& scores) try {
         if (auto status = validate_pop(scores, ctx.N, ctx.image_width, ctx.image_height, ctx.bg_color, ctx.bg_image); !status)

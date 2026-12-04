@@ -7,7 +7,6 @@
 #include "../components/corner_wedges.hpp"
 #include "../kernels/normal_loss.hpp"
 #include "../noise_infill.hpp"
-#include "../rasterization/fast_rasterizer.hpp"
 #include "../rasterization/gsplat_rasterizer.hpp"
 #include "core/camera_views.hpp"
 #include "core/cuda/lanczos_resize/lanczos_resize.hpp"
@@ -483,20 +482,17 @@ namespace lfs::training {
                      green.lpips.value_or(0.0f));
             nlohmann::json document{{"iteration", iteration}, {"psnr", green.psnr}, {"ssim", green.ssim}, {"lpips", json_metric(green.lpips)}};
             try {
-                // The surface opacity score renders with the pinhole rasterizer.
-                if (!params.optimization.gut) {
-                    const auto scored = surface_see_through(model, rows, cameras, params.optimization.mip_filter, on_view_boundary);
-                    if (!scored) {
-                        LOG_WARN("Eval: surface opacity not scored: stopped, or no view sees the inside of the mesh");
-                        write_json_file(params.dataset.output_path / std::format("green_infill_step_{}.json", iteration), document);
-                        return;
-                    }
-                    const double see_through = *scored;
-                    const double score = std::log(see_through + 1e-10) / std::log(1e-10);
-                    LOG_INFO("Eval: surface opacity {:.4f}: {:.3e} of the inside shows through the surface", score, see_through);
-                    document["see_through"] = see_through;
-                    document["surface_opacity"] = score;
+                const auto scored = surface_see_through(model, rows, cameras, params.optimization.mip_filter, on_view_boundary);
+                if (!scored) {
+                    LOG_WARN("Eval: surface opacity not scored: stopped, or no view sees the inside of the mesh");
+                    write_json_file(params.dataset.output_path / std::format("green_infill_step_{}.json", iteration), document);
+                    return;
                 }
+                const double see_through = *scored;
+                const double score = std::log(see_through + 1e-10) / std::log(1e-10);
+                LOG_INFO("Eval: surface opacity {:.4f}: {:.3e} of the inside shows through the surface", score, see_through);
+                document["see_through"] = see_through;
+                document["surface_opacity"] = score;
             } catch (const std::exception& e) {
                 LOG_WARN("Eval: surface opacity not scored ({})", e.what());
             }
@@ -796,14 +792,14 @@ namespace lfs::training {
             float dilation_scale = 1.0f;
             const bool distorted_evaluation =
                 scaled_undistort && !undistorted_reference;
-            const bool native_gut_evaluation = distorted_evaluation && params.optimization.gut;
-            const bool warp_to_distorted = distorted_evaluation && !native_gut_evaluation;
+            const bool native_gut_evaluation = distorted_evaluation;
+            const bool warp_to_distorted = false;
             // Geometric masks follow the lens the scored image was taken with: the source lens when
             // evaluating distorted images, and the camera's own lens when GUT renders it without --undistort.
             std::optional<lfs::core::UndistortParams> mask_lens;
             if (distorted_evaluation) {
                 mask_lens = scaled_undistort;
-            } else if (params.optimization.gut && !camera.is_undistort_prepared() && camera.has_distortion()) {
+            } else if (!camera.is_undistort_prepared() && camera.has_distortion()) {
                 camera.precompute_undistortion();
                 if (camera.is_undistort_precomputed())
                     mask_lens = lfs::core::prepare_undistort_params(
@@ -897,13 +893,9 @@ namespace lfs::training {
                     background.is_valid() ? background : lfs::core::Tensor::zeros({3}, lfs::core::Device::CUDA);
                 lfs::core::Tensor alpha;
                 try {
-                    alpha = params.optimization.gut
-                                ? gsplat_rasterize(*render_camera, model, mask_background, 1.0f, params.optimization.mip_filter,
-                                                   GsplatRenderMode::RGB, true)
-                                      .alpha
-                                : fast_rasterize(*render_camera, model, mask_background, params.optimization.mip_filter,
-                                                 {}, false, dilation_scale)
-                                      .alpha;
+                    alpha = gsplat_rasterize(*render_camera, model, mask_background, 1.0f, params.optimization.mip_filter,
+                                             GsplatRenderMode::RGB, true)
+                                .alpha;
                 } catch (const std::exception& e) {
                     // LFS-CENSUS-OK(empty-catch): converted into a typed evaluation error
                     return evaluation_error(std::string("splat mask render failed: ") + e.what(),
@@ -1662,19 +1654,12 @@ namespace lfs::training {
             try {
                 const lfs::core::Tensor bg_image =
                     background_image_ ? background_image_(reference, render_camera) : lfs::core::Tensor{};
-                RenderOutput output;
-                if (_params.optimization.gut) {
-                    output = gsplat_rasterize(
-                        render_camera, *rendered, background,
-                        1.0f, _params.optimization.mip_filter,
-                        render_normal ? GsplatRenderMode::RGB_D_N : GsplatRenderMode::RGB_D,
-                        true, enable_sb, bg_image);
-                } else {
-                    output = fast_rasterize(
-                        render_camera, *rendered, background,
-                        _params.optimization.mip_filter, bg_image, render_normal,
-                        dilation_scale);
-                }
+                (void)dilation_scale;
+                RenderOutput output = gsplat_rasterize(
+                    render_camera, *rendered, background,
+                    1.0f, _params.optimization.mip_filter,
+                    render_normal ? GsplatRenderMode::RGB_D_N : GsplatRenderMode::RGB_D,
+                    true, enable_sb, bg_image);
                 auto raw_image = output.image;
                 if (appearance_ && output.image.is_valid())
                     output.image = appearance_(output.image, render_camera);
@@ -1704,7 +1689,7 @@ namespace lfs::training {
             }
         }
         auto metrics = evaluate_views(iteration, val_dataset, source, background, image_loader, surface_view_boundary);
-        if (!metrics.cancelled && _params.optimization.gut && splatData.has_spherical_beta() &&
+        if (!metrics.cancelled && splatData.has_spherical_beta() &&
             _params.optimization.sb_strip_on_export) {
             try {
                 enable_sb = false;
@@ -2275,7 +2260,7 @@ namespace lfs::training {
                         const float* const R = R_cpu.ptr<float>();
                         const float* const T = T_cpu.ptr<float>();
                         // GUT renders radial depth for non-pinhole lenses it rasterizes natively.
-                        const bool radial_depth = _params.optimization.gut && !render_geometry.undistorted &&
+                        const bool radial_depth = !render_geometry.undistorted &&
                                                   cam->camera_model_type() != lfs::core::CameraModelType::PINHOLE;
                         // Observed pixels live in the distorted source image; the undistorted
                         // render is sampled at the point's projection through its own camera.

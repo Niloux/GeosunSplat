@@ -78,7 +78,6 @@ target_link_libraries(LichtFeld-Slim PRIVATE
     lfs_core
     lfs_diagnostics
     lfs_geometry
-    fastlfs_backend
     gsplat_backend_lfs
     imgui::imgui
     implot::implot

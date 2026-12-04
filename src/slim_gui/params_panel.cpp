@@ -141,7 +141,7 @@ namespace lfs::slim {
         const ImVec2 search_pos = ImGui::GetCursorScreenPos();
         ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(icon_pad_l, ImGui::GetStyle().FramePadding.y));
         ImGui::SetNextItemWidth(search_w);
-        ImGui::InputTextWithHint("##ParamSearch", "搜索参数 (lr / gut / sky / ppisp...)",
+        ImGui::InputTextWithHint("##ParamSearch", "搜索参数 (lr / sky / ppisp / mask...)",
                                  search_buf_, sizeof(search_buf_));
         ImGui::PopStyleVar();
         {
@@ -309,7 +309,6 @@ namespace lfs::slim {
         // 1. Core parameters (default open)
         const int core_mods =
             (opt.iterations != def_opt.iterations ? 1 : 0) +
-            (opt.gut != def_opt.gut ? 1 : 0) +
             (opt.calibration_correction != def_opt.calibration_correction ? 1 : 0) +
             (opt.bg_mode != def_opt.bg_mode ? 1 : 0) +
             (opt.mask_mode != def_opt.mask_mode ? 1 : 0) +
@@ -323,8 +322,7 @@ namespace lfs::slim {
 
         if (beginSection("##SecCore", "高频核心参数", true, core_mods, {
                 {"总迭代数", "iterations"},
-                {"优化策略", "strategy mrnf mcmc igs"},
-                {"GUT 广义投影", "gut"},
+                {"优化策略", "strategy mrnf mcmc"},
                 {"校准修正", "calibration_correction"},
                 {"背景模式", "bg_mode skybox solidcolor"},
                 {"Mask 模式", "mask_mode segment_and_ignore"},
@@ -345,31 +343,14 @@ namespace lfs::slim {
                         if (ImGui::DragInt("##iterations", &iters, 200.0f, 100, 300000))
                             opt.iterations = static_cast<size_t>(std::clamp(iters, 100, 300000));
                     });
-            propRow("优化策略", "strategy mrnf mcmc igs", "高斯加密与剪枝策略 (mrnf / mcmc / igs+)",
+            propRow("优化策略", "strategy mrnf mcmc", "高斯加密与剪枝策略 (mrnf / mcmc)",
                     opt.strategy != "mrnf",
                     [&]() { opt.strategy = "mrnf"; },
                     [&]() {
-                        constexpr const char* kStrategies[] = {"mrnf", "mcmc", "igs+"};
-                        int strat_idx = 0;
-                        if (opt.strategy == "mcmc")
-                            strat_idx = 1;
-                        else if (opt.strategy == "igs+")
-                            strat_idx = 2;
+                        constexpr const char* kStrategies[] = {"mrnf", "mcmc"};
+                        int strat_idx = (opt.strategy == "mcmc") ? 1 : 0;
                         if (ImGui::Combo("##strategy", &strat_idx, kStrategies, IM_ARRAYSIZE(kStrategies)))
                             opt.strategy = kStrategies[strat_idx];
-                    });
-            propRow("GUT 广义投影", "gut", "启用广义非针孔相机投影光栅化",
-                    opt.gut != def_opt.gut,
-                    [&]() {
-                        opt.gut = def_opt.gut;
-                        render_settings.use_gut = opt.gut;
-                        nav_dirty_out = true;
-                    },
-                    [&]() {
-                        if (theme::toggleSwitch("##gut", &opt.gut)) {
-                            render_settings.use_gut = opt.gut;
-                            nav_dirty_out = true;
-                        }
                     });
             propRow("校准修正", "calibration_correction", "训练中联合微调相机畸变/校准残差",
                     opt.calibration_correction != def_opt.calibration_correction,
@@ -967,7 +948,7 @@ namespace lfs::slim {
             ImGui::EndTable();
         }
 
-        // 7. Auto-CropBox, Mask & Pose
+        // 7. Auto-CropBox & Mask
         const int crop_mods =
             (floatDiff(opt.cropbox_lr_scale, def_opt.cropbox_lr_scale) ? 1 : 0) +
             (floatDiff(opt.cropbox_loss_weight, def_opt.cropbox_loss_weight) ? 1 : 0) +
@@ -975,17 +956,15 @@ namespace lfs::slim {
             (floatDiff(opt.mask_opacity_penalty_weight, def_opt.mask_opacity_penalty_weight) ? 1 : 0) +
             (floatDiff(opt.mask_opacity_penalty_power, def_opt.mask_opacity_penalty_power) ? 1 : 0) +
             (opt.use_alpha_as_mask != def_opt.use_alpha_as_mask ? 1 : 0) +
-            (opt.pose_opt != def_opt.pose_opt ? 1 : 0) +
             (opt.undistort != def_opt.undistort ? 1 : 0);
 
-        if (beginSection("##SecCropPose", "Auto-CropBox、Mask 与姿态", false, crop_mods, {
+        if (beginSection("##SecCropPose", "Auto-CropBox 与 Mask", false, crop_mods, {
                 {"框外 LR 缩放", "cropbox_lr_scale"},
                 {"框外 Loss 权重", "cropbox_loss_weight"},
                 {"框内增长比例", "cropbox_growth_inside"},
                 {"Mask 透明惩罚", "mask_opacity_penalty_weight"},
                 {"Mask 惩罚幂次", "mask_opacity_penalty_power"},
                 {"Alpha 作 Mask", "use_alpha_as_mask"},
-                {"相机姿态优化", "pose_opt"},
                 {"去畸变", "undistort"},
             }) &&
             beginPropTable("##TblCropPose")) {
@@ -1013,10 +992,6 @@ namespace lfs::slim {
                     opt.use_alpha_as_mask != def_opt.use_alpha_as_mask,
                     [&]() { opt.use_alpha_as_mask = def_opt.use_alpha_as_mask; },
                     [&]() { theme::toggleSwitch("##use_alpha_as_mask", &opt.use_alpha_as_mask); });
-            propRow("相机姿态优化", "pose_opt", "训练时联合优化相机外参位姿 (R/t)",
-                    opt.pose_opt != def_opt.pose_opt,
-                    [&]() { opt.pose_opt = def_opt.pose_opt; },
-                    [&]() { theme::toggleSwitch("##pose_opt", &opt.pose_opt); });
             propRow("去畸变", "undistort", "对输入的畸变相机模型执行实时去畸变",
                     opt.undistort != def_opt.undistort,
                     [&]() { opt.undistort = def_opt.undistort; },
@@ -1119,6 +1094,8 @@ namespace lfs::slim {
                 const auto cfg = opt.config_file;
                 opt = lfs::core::param::OptimizationParameters::defaults_for_strategy(opt.strategy);
                 opt.config_file = cfg;
+                opt.gut = true;
+                opt.pose_opt = false;
                 steps_synced_ = false;
                 ImGui::CloseCurrentPopup();
             }

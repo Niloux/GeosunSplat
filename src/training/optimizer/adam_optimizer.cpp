@@ -479,11 +479,6 @@ namespace lfs::training {
         refresh_screen_share_buffer();
         const float* const ray_depth_camera = std::exchange(ray_depth_camera_, nullptr);
         const bool ray_depth_skipped = std::exchange(ray_depth_skip_, false);
-        if (fused_step_iteration_ == iteration) {
-            last_step_zeroed_gradients_ = true;
-            return;
-        }
-        last_step_zeroed_gradients_ = false;
         zeroed_in_step_mask_ = 0;
         const auto gut_cfg = std::exchange(gut_reg_, {});
 
@@ -967,10 +962,6 @@ namespace lfs::training {
     }
 
     void AdamOptimizer::zero_grad(int /*iteration*/) {
-        if (last_step_zeroed_gradients_) {
-            last_step_zeroed_gradients_ = false;
-            return;
-        }
         const uint8_t already_zeroed = std::exchange(zeroed_in_step_mask_, 0);
         for (const auto type : all_param_types()) {
             if ((already_zeroed & (1u << static_cast<int>(type))) != 0) {
@@ -1798,354 +1789,6 @@ namespace lfs::training {
         return true;
     }
 
-    std::uint16_t* AdamOptimizer::ensure_lazy_step_buffer(
-        lfs::core::Tensor& buf,
-        const size_t n_live,
-        const std::uint32_t init_committed_step,
-        const cudaStream_t stream) {
-        if (n_live == 0)
-            return nullptr;
-        const size_t cap = std::max({lazy_reserved_capacity_, n_live, splat_data_.means().capacity()});
-        const std::uint16_t init_step = encode_lazy_step_host(init_committed_step);
-        if (!buf.is_valid() || buf.ndim() != 2 ||
-            buf.shape()[1] != 2 || buf.dtype() != lfs::core::DataType::UInt8 ||
-            buf.shape()[0] > n_live || buf.capacity() < n_live) {
-            auto fresh = lfs::core::Tensor::zeros_direct(
-                lfs::core::TensorShape({n_live, size_t{2}}), cap,
-                lfs::core::Device::CUDA, lfs::core::DataType::UInt8);
-            const cudaStream_t s = stream ? stream : lfs::core::getCurrentCUDAStream();
-            size_t copied = 0;
-            if (buf.is_valid() && buf.ndim() == 2 &&
-                buf.shape()[1] == 2 &&
-                buf.dtype() == lfs::core::DataType::UInt8 &&
-                buf.shape()[0] > 0 && buf.shape()[0] < n_live) {
-                lfs::core::waitForCUDAStream(s, buf.stream());
-                copied = buf.shape()[0];
-                LFS_CUDA_CHECK(cudaMemcpyAsync(
-                    fresh.ptr<uint8_t>(), buf.ptr<uint8_t>(),
-                    copied * size_t{2},
-                    cudaMemcpyDeviceToDevice, s));
-            }
-            if (init_step != 0u && copied < n_live) {
-                fast_lfs::optimizer::fill_u16_range(
-                    reinterpret_cast<std::uint16_t*>(fresh.ptr<uint8_t>()),
-                    static_cast<int>(copied), static_cast<int>(n_live - copied), init_step, s);
-            }
-            fresh.set_stream(s);
-            buf = std::move(fresh);
-        } else if (buf.shape()[0] < n_live) {
-            const size_t old_n = buf.shape()[0];
-            buf.commit_rows(n_live);
-            const cudaStream_t s = stream ? stream : lfs::core::getCurrentCUDAStream();
-            lfs::core::waitForCUDAStream(s, buf.stream());
-            fast_lfs::optimizer::fill_u16_range(
-                reinterpret_cast<std::uint16_t*>(buf.ptr<uint8_t>()),
-                static_cast<int>(old_n), static_cast<int>(n_live - old_n), init_step, s);
-            buf.set_stream(s);
-        }
-        if (stream)
-            buf.sync_to_stream(stream);
-        return reinterpret_cast<std::uint16_t*>(buf.ptr<uint8_t>());
-    }
-
-    std::uint16_t* AdamOptimizer::ensure_lazy_last_step(const size_t n_live, const cudaStream_t stream) {
-        return ensure_lazy_step_buffer(lazy_last_step_, n_live, last_shn_committed_step_, stream);
-    }
-
-    std::uint16_t* AdamOptimizer::ensure_geom_last_step(const size_t n_live, const cudaStream_t stream) {
-        return ensure_lazy_step_buffer(geom_last_step_, n_live, last_geom_committed_step_, stream);
-    }
-
-    FastGSFusedAdamState AdamOptimizer::prepare_fastgs_fused_adam(
-        const int iteration,
-        const cudaStream_t execution_stream) {
-        validate_mean_step_far_mask();
-        if (mean_step_far_mask_storage_.is_valid()) {
-            mean_step_far_mask_storage_.sync_to_stream(execution_stream);
-        }
-        if (crop_damping_mask_.is_valid()) {
-            crop_damping_mask_.sync_to_stream(execution_stream);
-        }
-
-        FastGSFusedAdamState fused;
-        fused.enabled = true;
-        fused.step_seed = static_cast<std::uint32_t>(iteration);
-        fused.beta1 = static_cast<float>(config_.beta1);
-        fused.beta2 = static_cast<float>(config_.beta2);
-        fused.eps = static_cast<float>(config_.eps);
-
-        auto prepare_param = [&](ParamType type, const int n_attributes, const bool update_enabled) {
-            FastGSFusedAdamParam out;
-            auto& param = get_param(type);
-            if (!param.is_valid() || param.numel() == 0 || n_attributes <= 0) {
-                return out;
-            }
-            if (!update_enabled) {
-                return out;
-            }
-
-            const auto name = param_name(type);
-            if (!states_.contains(name)) {
-                init_state(type, false);
-            }
-            auto& state = states_[name];
-            const bool joint_ok = state.is_joint() && state.exp_avg.is_valid() &&
-                                  state.joint_bounds.is_valid();
-            if (!joint_ok) {
-                init_state(type, false);
-            }
-
-            // Moments track float4-swizzled cell count even when SH value quant stores
-            // pad-dropped u16 params (different numel). After densify grow/relocate/compact
-            // or re-encode, heal undersized SH moment bookkeeping + joint_bounds.
-            //
-            //   HEAL  — moment capacity already covers float_layout(N): advance state.size;
-            //           grow joint_bounds logical rows (capacity-first, else realloc bounds).
-            //   REBUILD — capacity short: extend_state_for_new_params (growth_factor re-reserve).
-            // Moments stay on the float4-swizzle layout; never resize to u16 cell count.
-            if (type != ParamType::ShN) {
-                if (param.shape()[0] != state.size) {
-                    throw std::runtime_error("Optimizer state desync before fused Adam: " + name);
-                }
-            } else {
-                const auto layout_rest =
-                    static_cast<uint32_t>(splat_data_.max_sh_coeffs_rest());
-                const size_t n_live = static_cast<size_t>(splat_data_.size());
-                const size_t float_layout =
-                    lfs::core::sh_swizzled_float_count(n_live, layout_rest);
-                // q16 param numel ≠ float_layout; only compare state.size to float_layout.
-                // state.capacity is float cells; joint exp_avg.capacity is packed bytes
-                // (float_cells * bpc) — never compare those units directly.
-                const size_t moment_cap_floats = sh_moment_cells(
-                    std::max(state.exp_avg.capacity(), state.exp_avg.numel()), state.joint_bits);
-                state.capacity = moment_cap_floats;
-                if (state.size != float_layout) {
-                    if (moment_cap_floats >= float_layout && state.size < float_layout) {
-                        // Capacity reserved at max_cap: advance logical size (new slots
-                        // already zero-initialized under joint bounds when pre-allocated).
-                        state.exp_avg.commit_rows(
-                            joint_adam::packed_bytes(float_layout, state.joint_bits));
-                        grow_grad_rows(state.grad, name, state.size, float_layout, moment_cap_floats, true);
-                        state.size = float_layout;
-                    } else if (state.size < float_layout) {
-                        // Pad-aware: derive n_new from prim count, not float/N (pad jumps).
-                        const size_t floats_per_approx =
-                            n_live > 0 ? (float_layout + n_live - 1) / n_live : 0;
-                        const size_t n_prev =
-                            floats_per_approx > 0 ? state.size / floats_per_approx : 0;
-                        // Prefer exact pad inverse via binary search free: use means size
-                        // delta if means grew; else extend by remaining prims.
-                        size_t n_new = n_live > n_prev ? n_live - n_prev : 0;
-                        if (n_new == 0 && float_layout > state.size) {
-                            // Fallback: at least one prim of growth.
-                            n_new = 1;
-                        }
-                        if (n_new > 0) {
-                            extend_state_for_new_params(type, n_new);
-                        }
-                        if (state.size != float_layout) {
-                            // Last resort: force size when capacity allows after extend.
-                            const size_t cap2 = state.capacity;
-                            if (cap2 >= float_layout && state.size < float_layout) {
-                                state.exp_avg.commit_rows(
-                                    joint_adam::packed_bytes(float_layout, state.joint_bits));
-                                grow_grad_rows(state.grad, name, state.size, float_layout, cap2, true);
-                                state.size = float_layout;
-                            }
-                        }
-                        if (state.size != float_layout) {
-                            throw std::runtime_error(
-                                "Optimizer state desync before fused Adam: " + name +
-                                " param_n=" + std::to_string(param.numel()) +
-                                " state=" + std::to_string(state.size) +
-                                " float_layout=" + std::to_string(float_layout));
-                        }
-                    } else if (state.size > float_layout) {
-                        // Compact path should rebuild; tolerate oversize (use live N).
-                        state.size = float_layout;
-                    }
-                }
-                // joint_bounds must cover ceil(N/256) blocks; capacity tracks max_cap.
-                if (state.is_joint() && n_live > 0) {
-                    const size_t nb = joint_adam::n_bounds_for_prims(n_live);
-                    const size_t prim_cap = std::max(
-                        n_live,
-                        sh_cell_primitives(state.capacity, layout_rest));
-                    const size_t nb_cap = std::max(nb, joint_adam::n_bounds_for_prims(prim_cap));
-                    const size_t cur_nb =
-                        state.joint_bounds.is_valid() && state.joint_bounds.ndim() >= 1
-                            ? state.joint_bounds.shape()[0]
-                            : 0;
-                    const size_t cur_cap =
-                        state.joint_bounds.is_valid() ? state.joint_bounds.capacity() : 0;
-                    if (!state.joint_bounds.is_valid() || cur_nb < nb || cur_cap < nb_cap) {
-                        if (state.joint_bounds.is_valid() && cur_cap >= nb_cap && cur_nb < nb) {
-                            state.joint_bounds.append_zeros(nb - cur_nb);
-                        } else {
-                            auto new_bounds = lfs::core::Tensor::zeros_direct(
-                                lfs::core::TensorShape({nb, size_t{4}}), nb_cap, param.device());
-                            if (state.joint_bounds.is_valid() && state.joint_bounds.numel() > 0) {
-                                const cudaStream_t bstream = lfs::core::getCurrentCUDAStream();
-                                lfs::core::waitForCUDAStream(bstream, state.joint_bounds.stream());
-                                lfs::core::waitForCUDAStream(bstream, new_bounds.stream());
-                                const size_t copy_n = std::min(state.joint_bounds.numel(),
-                                                               new_bounds.numel());
-                                auto old_jb = std::move(state.joint_bounds);
-                                LFS_CUDA_CHECK(cudaMemcpyAsync(
-                                    new_bounds.ptr<float>(), old_jb.ptr<float>(),
-                                    copy_n * sizeof(float), cudaMemcpyDeviceToDevice, bstream));
-                                LFS_CUDA_CHECK(cudaStreamSynchronize(bstream));
-                                state.joint_bounds = std::move(new_bounds);
-                            } else {
-                                state.joint_bounds = std::move(new_bounds);
-                            }
-                        }
-                    }
-                }
-            }
-
-            const auto next_step = state.step_count + 1;
-            const double bias_correction1_rcp = 1.0 / (1.0 - std::pow(config_.beta1, next_step));
-            const double bias_correction2_sqrt_rcp = 1.0 / std::sqrt(1.0 - std::pow(config_.beta2, next_step));
-
-            // SH value quant stores u16 codes as Float16 bit-patterns; use data_ptr.
-            // Generation-checked when exportable-backed so a pre-grow raw pointer
-            // cannot survive into the fused step.
-            out.param = static_cast<float*>(
-                lfs::core::resolve_exportable_device_ptr(param));
-            out.n_primitives = static_cast<int>(splat_data_.size());
-            out.joint_packed = state.exp_avg.ptr<uint8_t>();
-            out.joint_bounds = state.joint_bounds.ptr<float>();
-            out.joint_bits = state.joint_bits;
-            out.frozen_mask = frozen_mask_ptr();
-            out.frozen_mask_size = frozen_mask_size();
-            out.frozen_lr_scale = frozen_lr_scale_;
-            out.crop_damping_mask = crop_damping_mask_ptr();
-            out.crop_damping_mask_size = crop_damping_mask_size();
-            out.cropbox_lr_scale = cropbox_lr_scale_;
-            out.n_elements = static_cast<int>(param.numel());
-            out.n_attributes = n_attributes;
-            out.step_size = static_cast<float>(get_param_lr(type) * bias_correction1_rcp);
-            out.bias_correction2_sqrt_rcp = static_cast<float>(bias_correction2_sqrt_rcp);
-            out.sr_seed = joint_adam::stochastic_rounding_enabled()
-                              ? static_cast<uint32_t>(state.step_count + 1)
-                              : 0u;
-            out.enabled = true;
-            return out;
-        };
-
-        fused.means = prepare_param(ParamType::Means, 3, !is_fixed(ParamType::Means));
-        fused.sh0 = prepare_param(ParamType::Sh0, 3, true);
-        // shN is laid out in swizzled float4 order (vksplat shAt). The fused-backward kernel
-        // indexes it via shAt(p, k) float4-slot reads/writes, not via
-        // primitive_idx*n_attributes+offset, so n_attributes is informational only.
-        const auto active_rest = static_cast<uint32_t>(splat_data_.active_sh_coeffs_rest());
-        const auto layout_rest = static_cast<uint32_t>(splat_data_.max_sh_coeffs_rest());
-        fused.shN = prepare_param(ParamType::ShN,
-                                  static_cast<int>(lfs::core::sh_float4_slots_for_rest(layout_rest) * 4u),
-                                  active_rest > 0 && !(config_.sh_warmup && iteration <= SH_WARMUP_ITERATIONS));
-        // Generation-checked q16 fetch — never bake a pre-grow exportable pointer.
-        if (fused.shN.enabled && splat_data_.shN_value_quantized() &&
-            splat_data_.shN_value_bounds().is_valid()) {
-            const auto q16 = lfs::core::resolve_q16_bind_ptrs(splat_data_);
-            fused.shN.param = const_cast<float*>(q16.codes);
-            fused.shN.sh_value_bounds = const_cast<float*>(q16.bounds);
-            fused.shN.sh_value_bits = 16;
-            fused.shN.sh_value_n_cells = static_cast<int>(q16.n_cells_per_prim);
-        } else if (fused.shN.enabled && splat_data_.shN_ieee_f16()) {
-            // IEEE f16 float4-swizzle (exportable GUI): half load/store, no bounds.
-            fused.shN.param = static_cast<float*>(
-                lfs::core::resolve_exportable_device_ptr(splat_data_.shN()));
-            fused.shN.sh_value_bits = 16;
-            fused.shN.sh_value_bounds = nullptr;
-            fused.shN.sh_value_n_cells = 0;
-        }
-        fused.scaling = prepare_param(ParamType::Scaling, 3, !is_fixed(ParamType::Scaling));
-        refresh_screen_share_buffer();
-        fused.scaling.screen_share_max = screen_share_max_;
-        fused.scaling.screen_share_n = screen_share_n_;
-        fused.scaling.screen_share_limit = screen_share_limit_;
-        fused.scaling.screen_share_penalty = screen_share_penalty_;
-        fused.rotation = prepare_param(ParamType::Rotation, 4, !is_fixed(ParamType::Rotation));
-        fused.opacity = prepare_param(ParamType::Opacity, 1, !is_fixed(ParamType::Opacity));
-        fused.per_splat_mean_step = per_splat_mean_step_;
-        fused.mean_step_median_extent = mean_step_median_extent_;
-        fused.mean_step_far_mask = mean_step_far_mask_;
-        fused.mean_step_far_mask_n = mean_step_far_mask_n_;
-        if (fused.means.enabled && !ray_depth_skip_ && ray_depth_bound()) {
-            ray_depth_state_.sync_to_stream(execution_stream);
-            fused.ray_depth_state = ray_depth_state_.ptr<float>();
-            fused.ray_depth_n = static_cast<int>(ray_depth_state_.shape()[0]);
-            fused.ray_depth_lr = ray_depth_lr_;
-            fused.ray_depth_mean_lr = static_cast<float>(get_param_lr(ParamType::Means));
-        }
-
-        fused.enabled = fused.means.enabled || fused.sh0.enabled || fused.shN.enabled ||
-                        fused.scaling.enabled || fused.rotation.enabled || fused.opacity.enabled;
-        if (fused.enabled && splat_data_.size() > 0) {
-            const size_t n_live = static_cast<size_t>(splat_data_.size());
-            fused.lazy_last_step = ensure_lazy_last_step(n_live, execution_stream);
-            fused.lazy_last_step_n = static_cast<int>(n_live);
-            // Rotation and sh0 rows of non-contributing splats coast lazily once the
-            // second-moment bias correction has flattened; they are caught up in closed
-            // form when the splat contributes again or before any full-model consumer.
-            constexpr int64_t kMinLazyGeomStep = 2000;
-            const auto rot_it = states_.find(param_name(ParamType::Rotation));
-            const auto sh0_it = states_.find(param_name(ParamType::Sh0));
-            const bool lazy_geom_ready =
-                fused.rotation.enabled && fused.sh0.enabled &&
-                fused.rotation.joint_bits == 16 && fused.sh0.joint_bits == 16 &&
-                rot_it != states_.end() && sh0_it != states_.end() &&
-                rot_it->second.step_count >= kMinLazyGeomStep &&
-                sh0_it->second.step_count >= kMinLazyGeomStep &&
-                static_cast<int64_t>(iteration) > fused_step_iteration_;
-            if (lazy_geom_ready || geom_last_step_.is_valid()) {
-                // A fresh buffer starts with every row current as of the previous step.
-                if (!geom_last_step_.is_valid() && iteration > 0)
-                    last_geom_committed_step_ = static_cast<std::uint32_t>(iteration - 1);
-                fused.geom_last_step = ensure_geom_last_step(n_live, execution_stream);
-                fused.geom_last_step_n = static_cast<int>(n_live);
-                fused.last_geom_committed_step = last_geom_committed_step_;
-            }
-        }
-        return fused;
-    }
-
-    void AdamOptimizer::commit_fastgs_fused_adam(const int iteration) {
-        flush_lazy_steps();
-        // Only bump step_count for parameters that prepare_fastgs_fused_adam
-        // actually enabled this iteration. During SH warmup prepare disables shN
-        // but the old commit still advanced its counter → first real shN update
-        // ran with t≈1001 bias correction instead of t=1.
-        const auto active_rest = splat_data_.active_sh_coeffs_rest();
-        for (const auto type : all_param_types()) {
-            if (type == ParamType::SbParams)
-                continue;
-            auto& param = get_param(type);
-            if (!param.is_valid() || param.numel() == 0)
-                continue;
-            if (type == ParamType::ShN &&
-                ((config_.sh_warmup && iteration <= SH_WARMUP_ITERATIONS) || active_rest == 0)) {
-                continue;
-            }
-            const auto name = param_name(type);
-            if (!states_.contains(name)) {
-                continue;
-            }
-            auto& state = states_[name];
-            if (state.exp_avg.is_valid() && state.is_joint()) {
-                state.step_count++;
-                if (type == ParamType::ShN && iteration > 0) {
-                    last_shn_committed_step_ = static_cast<std::uint32_t>(iteration);
-                } else if (type == ParamType::Means && iteration > 0) {
-                    last_geom_committed_step_ = static_cast<std::uint32_t>(iteration);
-                }
-            }
-        }
-        fused_step_iteration_ = iteration;
-        last_step_zeroed_gradients_ = true;
-    }
-
     void AdamOptimizer::reset_state_at_indices(ParamType type, const std::vector<int64_t>& indices) {
         if (indices.empty())
             return;
@@ -2191,16 +1834,6 @@ namespace lfs::training {
                     state.joint_bits,
                     static_cast<int>(splat_data_.size()),
                     stream);
-                if (lazy_last_step_.is_valid() &&
-                    lazy_last_step_.shape()[0] == static_cast<size_t>(splat_data_.size())) {
-                    lfs::core::waitForCUDAStream(stream, lazy_last_step_.stream());
-                    fast_lfs::optimizer::fill_u16_at_indices(
-                        reinterpret_cast<uint16_t*>(lazy_last_step_.ptr<uint8_t>()),
-                        d_indices, static_cast<int>(indices.size()),
-                        static_cast<int>(splat_data_.size()),
-                        encode_lazy_step_host(last_shn_committed_step_), stream);
-                    lazy_last_step_.set_stream(stream);
-                }
             }
         } else {
             const int bpc = joint_adam::bytes_per_cell(state.joint_bits);
@@ -2216,16 +1849,6 @@ namespace lfs::training {
                     state.joint_bits,
                     static_cast<int>(splat_data_.size()),
                     stream);
-                if (type == ParamType::Means && geom_last_step_.is_valid() &&
-                    geom_last_step_.shape()[0] == static_cast<size_t>(splat_data_.size())) {
-                    lfs::core::waitForCUDAStream(stream, geom_last_step_.stream());
-                    fast_lfs::optimizer::fill_u16_at_indices(
-                        reinterpret_cast<uint16_t*>(geom_last_step_.ptr<uint8_t>()),
-                        d_indices, static_cast<int>(indices.size()),
-                        static_cast<int>(splat_data_.size()),
-                        encode_lazy_step_host(last_geom_committed_step_), stream);
-                    geom_last_step_.set_stream(stream);
-                }
             }
         }
         state.exp_avg.set_stream(stream);
@@ -2939,16 +2562,6 @@ namespace lfs::training {
                         state.joint_bits,
                         static_cast<int>(splat_data_.size()),
                         stream);
-                    if (lazy_last_step_.is_valid() &&
-                        lazy_last_step_.shape()[0] == static_cast<size_t>(splat_data_.size())) {
-                        lfs::core::waitForCUDAStream(stream, lazy_last_step_.stream());
-                        fast_lfs::optimizer::fill_u16_at_indices(
-                            reinterpret_cast<uint16_t*>(lazy_last_step_.ptr<uint8_t>()),
-                            indices_device, static_cast<int>(n_indices),
-                            static_cast<int>(splat_data_.size()),
-                            encode_lazy_step_host(last_shn_committed_step_), stream);
-                        lazy_last_step_.set_stream(stream);
-                    }
                 }
             } else {
                 const int bpc = joint_adam::bytes_per_cell(state.joint_bits);
@@ -2964,16 +2577,6 @@ namespace lfs::training {
                         state.joint_bits,
                         static_cast<int>(splat_data_.size()),
                         stream);
-                    if (type == ParamType::Means && geom_last_step_.is_valid() &&
-                        geom_last_step_.shape()[0] == static_cast<size_t>(splat_data_.size())) {
-                        lfs::core::waitForCUDAStream(stream, geom_last_step_.stream());
-                        fast_lfs::optimizer::fill_u16_at_indices(
-                            reinterpret_cast<uint16_t*>(geom_last_step_.ptr<uint8_t>()),
-                            indices_device, static_cast<int>(n_indices),
-                            static_cast<int>(splat_data_.size()),
-                            encode_lazy_step_host(last_geom_committed_step_), stream);
-                        geom_last_step_.set_stream(stream);
-                    }
                 }
             }
             state.exp_avg.set_stream(stream);
@@ -3288,10 +2891,6 @@ namespace lfs::training {
         config_ = std::move(loaded_config);
         states_ = std::move(loaded_states);
         has_lazy_pending_ = false;
-        lazy_last_step_ = {};
-        geom_last_step_ = {};
-        last_shn_committed_step_ = 0u;
-        last_geom_committed_step_ = 0u;
 
         // Gradient buffers are transient and allocated lazily by get_grad().
         const auto milliseconds = [](const auto begin, const auto end) {
@@ -3313,22 +2912,11 @@ namespace lfs::training {
         states_ = std::move(loaded.states_);
         frozen_lr_scale_ = loaded.frozen_lr_scale_;
         has_lazy_pending_ = loaded.has_lazy_pending_;
-        lazy_last_step_ = {};
-        geom_last_step_ = {};
-        last_shn_committed_step_ = 0u;
-        last_geom_committed_step_ = 0u;
     }
 
     void AdamOptimizer::reserve_capacity(const size_t capacity) {
         using namespace joint_adam;
         flush_lazy_steps();
-        lazy_reserved_capacity_ = std::max(lazy_reserved_capacity_, capacity);
-        if (lazy_last_step_.is_valid() && capacity > lazy_last_step_.capacity()) {
-            reserve_tensor_rows(lazy_last_step_, capacity);
-        }
-        if (geom_last_step_.is_valid() && capacity > geom_last_step_.capacity()) {
-            reserve_tensor_rows(geom_last_step_, capacity);
-        }
 
         for (auto& [name, state] : states_) {
             if (name == "sb_params" &&
@@ -3389,15 +2977,6 @@ namespace lfs::training {
         if (state->lazy_step.is_valid())
             state->lazy_step.zero_();
         state->step_count = 0;
-        if (type == ParamType::ShN) {
-            if (lazy_last_step_.is_valid())
-                lazy_last_step_.zero_();
-            last_shn_committed_step_ = 0u;
-        } else if (type == ParamType::Means) {
-            if (geom_last_step_.is_valid())
-                geom_last_step_.zero_();
-            last_geom_committed_step_ = 0u;
-        }
     }
 
 } // namespace lfs::training
