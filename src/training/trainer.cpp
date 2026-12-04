@@ -1732,6 +1732,7 @@ namespace lfs::training {
                     config.warmup_steps == lfs::core::param::OptimizationParameters{}.ppisp_warmup_steps) {
                     config.warmup_steps = std::min(config.warmup_steps, 100);
                 }
+                config.final_lr_factor = 0.1;
                 config.train_crf = false;
                 config.exposure_mean = 0.0f;
                 config.color_mean = 0.0f;
@@ -1740,7 +1741,7 @@ namespace lfs::training {
                 config.vig_non_pos = 0.01f;
                 config.vig_channel = 0.1f;
                 config.vig_alpha_l2 = 0.5f;
-                config.exposure_prior = params_.optimization.ppisp_exposure_from_exif ? 0.5f : 0.0f;
+                config.exposure_prior = params_.optimization.ppisp_exposure_from_exif ? 0.02f : 0.0f;
                 config.color_l2 = 0.05f;
             } else {
                 const float reg_weight = params_.optimization.ppisp_reg_weight;
@@ -10940,8 +10941,9 @@ namespace lfs::training {
                         LOG_VRAM_DIFF("train.ppisp.reg_and_step");
 
                         loss_tensor_gpu = loss_tensor_gpu + ppisp_->reg_loss_gpu();
-                        ppisp_->reg_backward();
-                        ppisp_->optimizer_step();
+                        const int active_ppisp_uid = step_params.use_exposure_correction ? cam->uid() : -1;
+                        ppisp_->reg_backward(active_ppisp_uid);
+                        ppisp_->optimizer_step(active_ppisp_uid);
                         if (step_params.use_exposure_correction) {
                             nvtxRangePush("ppisp_project_mean");
                             ppisp_->project_mean();
@@ -13081,6 +13083,17 @@ namespace lfs::training {
             result = overrides.isIdentity() ? ppisp_->apply(rgb_chw, camera_id, camera_uid)
                                             : ppisp_->apply_with_overrides(rgb_chw, camera_id, camera_uid,
                                                                            toRenderOverrides(overrides));
+        } else if (params.optimization.use_exposure_correction) {
+            // Canonical exposure is centered at 0 EV under exposure correction; avoid applying an
+            // arbitrary training frame's exposure to free-orbit/novel views.
+            const int neutral_camera = ppisp_->majority_camera_id();
+            if (overrides.isIdentity()) {
+                result = ppisp_->apply_with_exposure(rgb_chw, neutral_camera, 0.0f);
+            } else {
+                const auto zero_ctrl = lfs::core::Tensor::zeros({1, 9}, lfs::core::Device::CUDA);
+                result = ppisp_->apply_with_controller_params_and_overrides(
+                    rgb_chw, zero_ctrl, ppisp_->camera_index(neutral_camera), toRenderOverrides(overrides));
+            }
         } else {
             // Manual viewport overrides should remain usable on novel views even without a controller.
             // Fall back to any learned PPISP frame/camera pair so the user can still inspect exposure,

@@ -2125,9 +2125,29 @@ namespace lfs::vis {
             LOG_INFO("Synced viewer mip filter with training: {}", training_mip_filter ? "enabled" : "disabled");
         };
 
+        const auto sync_viewer_appearance_with_training = [this] {
+            if (!rendering_manager_ || !trainer_manager_)
+                return;
+            const auto* trainer = trainer_manager_->getTrainer();
+            if (!trainer || !trainer->hasPPISP())
+                return;
+            if (!trainer->getParams().optimization.use_exposure_correction)
+                return;
+
+            auto settings = rendering_manager_->getSettings();
+            if (settings.apply_appearance_correction)
+                return;
+
+            settings.apply_appearance_correction = true;
+            settings.ppisp_mode = RenderSettings::PPISPMode::MANUAL;
+            rendering_manager_->updateSettings(settings);
+            LOG_INFO("Synced viewer appearance correction with training: enabled");
+        };
+
         // Trainer ready signal
-        internal::TrainerReady::when([this, sync_viewer_mip_filter_with_training](const auto&) {
+        internal::TrainerReady::when([this, sync_viewer_mip_filter_with_training, sync_viewer_appearance_with_training](const auto&) {
             sync_viewer_mip_filter_with_training();
+            sync_viewer_appearance_with_training();
             internal::TrainingReadyToStart{}.emit();
         });
 

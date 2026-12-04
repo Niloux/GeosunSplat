@@ -209,10 +209,10 @@ namespace lfs::training {
         lfs::core::Tensor reg_loss_gpu();
 
         /// Accumulate regularization gradients
-        void reg_backward();
+        void reg_backward(int active_uid = -1);
 
         /// Apply Adam with all accumulated gradients
-        void optimizer_step();
+        void optimizer_step(int active_uid = -1);
 
         /// Clear gradients for next iteration
         void zero_grad();
@@ -227,7 +227,7 @@ namespace lfs::training {
         [[nodiscard]] float mean_exposure_ev() const;
         /// Minimum per-frame exposure EV across finalized frames (CPU).
         [[nodiscard]] float min_exposure_ev() const;
-        /// Fitted affine EXIF prior slope clamped to [0.30, 0.60], or 0.5f when unavailable (CPU).
+        /// Fitted affine EXIF prior slope clamped to [0.0, 0.60], or 0.5f when unavailable (CPU).
         [[nodiscard]] float exposure_prior_slope() const;
         /// RMS residual of exposure_params_ against the affine EXIF prior over valid frames (CPU).
         [[nodiscard]] float exposure_prior_rms() const;
@@ -372,6 +372,7 @@ namespace lfs::training {
         int exif_ev_count_ = 0;
         float exif_ev_ss_ = 0.0f;
         bool has_exif_prior_ = false;
+        std::vector<int64_t> frame_steps_;
     };
 
 } // namespace lfs::training

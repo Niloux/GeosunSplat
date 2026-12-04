@@ -182,11 +182,15 @@ namespace lfs::training::kernels {
                 }
             } else if constexpr (ClampWithoutCRF) {
                 if (camera_idx != -1) {
-                    if (rgb_after_color.x <= 0.0f || rgb_after_color.x >= 1.0f)
+                    // Only block gradients that push further past [0, 1]; allow gradients that restore saturated values.
+                    if ((rgb_after_color.x <= 0.0f && grad_rgb.x > 0.0f) ||
+                        (rgb_after_color.x >= 1.0f && grad_rgb.x < 0.0f))
                         grad_rgb.x = 0.0f;
-                    if (rgb_after_color.y <= 0.0f || rgb_after_color.y >= 1.0f)
+                    if ((rgb_after_color.y <= 0.0f && grad_rgb.y > 0.0f) ||
+                        (rgb_after_color.y >= 1.0f && grad_rgb.y < 0.0f))
                         grad_rgb.y = 0.0f;
-                    if (rgb_after_color.z <= 0.0f || rgb_after_color.z >= 1.0f)
+                    if ((rgb_after_color.z <= 0.0f && grad_rgb.z > 0.0f) ||
+                        (rgb_after_color.z >= 1.0f && grad_rgb.z < 0.0f))
                         grad_rgb.z = 0.0f;
                 }
             }
@@ -344,7 +348,9 @@ namespace lfs::training::kernels {
 
     __global__ void ppisp_adam_update_batched_kernel(PPISPAdamGroup g0, PPISPAdamGroup g1, PPISPAdamGroup g2,
                                                      PPISPAdamGroup g3, float lr, float beta1, float beta2,
-                                                     float bc1_rcp, float bc2_sqrt_rcp, float eps) {
+                                                     float bc1_rcp, float bc2_sqrt_rcp, float eps,
+                                                     float frame_lr, float frame_bc1_rcp,
+                                                     float frame_bc2_sqrt_rcp) {
         const int idx = blockIdx.x * blockDim.x + threadIdx.x;
         const int n0 = g0.n > 0 ? g0.n : 0;
         const int n1 = g1.n > 0 ? g1.n : 0;
@@ -356,14 +362,14 @@ namespace lfs::training::kernels {
         if (idx >= total)
             return;
         if (idx < n0) {
-            ppisp_adam_one(g0.params, g0.exp_avg, g0.exp_avg_sq, g0.grad, idx, lr, beta1, beta2, bc1_rcp,
-                           bc2_sqrt_rcp, eps);
+            ppisp_adam_one(g0.params, g0.exp_avg, g0.exp_avg_sq, g0.grad, idx, frame_lr, beta1, beta2,
+                           frame_bc1_rcp, frame_bc2_sqrt_rcp, eps);
         } else if (idx < t01) {
             ppisp_adam_one(g1.params, g1.exp_avg, g1.exp_avg_sq, g1.grad, idx - n0, lr, beta1, beta2, bc1_rcp,
                            bc2_sqrt_rcp, eps);
         } else if (idx < t012) {
-            ppisp_adam_one(g2.params, g2.exp_avg, g2.exp_avg_sq, g2.grad, idx - t01, lr, beta1, beta2, bc1_rcp,
-                           bc2_sqrt_rcp, eps);
+            ppisp_adam_one(g2.params, g2.exp_avg, g2.exp_avg_sq, g2.grad, idx - t01, frame_lr, beta1, beta2,
+                           frame_bc1_rcp, frame_bc2_sqrt_rcp, eps);
         } else {
             ppisp_adam_one(g3.params, g3.exp_avg, g3.exp_avg_sq, g3.grad, idx - t012, lr, beta1, beta2, bc1_rcp,
                            bc2_sqrt_rcp, eps);
@@ -454,7 +460,8 @@ namespace lfs::training::kernels {
                                            float* __restrict__ loss,
                                            const int num_frames,
                                            const float w_exposure_prior,
-                                           const float w_color_l2) {
+                                           const float w_color_l2,
+                                           const int active_frame_idx) {
         using BlockReduce = cub::BlockReduce<float, PPISP_BLOCK_SIZE>;
         __shared__ typename BlockReduce::TempStorage temp;
         __shared__ float s_mean_e;
@@ -480,7 +487,7 @@ namespace lfs::training::kernels {
             if (threadIdx.x == 0) {
                 s_mean_e = sum_e / static_cast<float>(exif_ev_count);
                 s_slope = (exif_ev_ss > 1.0e-4f)
-                              ? fminf(0.60f, fmaxf(0.30f, sum_xe / exif_ev_ss))
+                              ? fminf(0.60f, fmaxf(0.0f, sum_xe / exif_ev_ss))
                               : 0.0f;
             }
             __syncthreads();
@@ -488,6 +495,17 @@ namespace lfs::training::kernels {
             const float mean_e = s_mean_e;
             const float slope = s_slope;
             const float inv_count = 1.0f / static_cast<float>(exif_ev_count);
+            if (active_frame_idx >= 0) {
+                if (exposure_grad && threadIdx.x == 0 && active_frame_idx < num_frames &&
+                    exif_ev_valid[active_frame_idx] > 0.0f) {
+                    const float e = ppisp_finite_or_zero(exposure_params[active_frame_idx]);
+                    const float x = ppisp_finite_or_zero(exif_ev_centered[active_frame_idx]);
+                    const float r = e - (mean_e + slope * x);
+                    exposure_grad[active_frame_idx] += 2.0f * w_exposure_prior * r;
+                }
+                if (!loss)
+                    return;
+            }
             const float g_scale = 2.0f * w_exposure_prior * inv_count;
             float local_loss = 0.0f;
             for (int f = static_cast<int>(threadIdx.x); f < num_frames; f += PPISP_BLOCK_SIZE) {
@@ -495,31 +513,46 @@ namespace lfs::training::kernels {
                     const float e = ppisp_finite_or_zero(exposure_params[f]);
                     const float x = ppisp_finite_or_zero(exif_ev_centered[f]);
                     const float r = e - (mean_e + slope * x);
-                    local_loss += w_exposure_prior * r * r * inv_count;
-                    if (exposure_grad)
+                    if (loss)
+                        local_loss += w_exposure_prior * r * r * inv_count;
+                    if (exposure_grad && active_frame_idx < 0)
                         exposure_grad[f] += g_scale * r;
                 }
             }
-            __syncthreads();
-            const float block_loss = BlockReduce(temp).Sum(local_loss);
-            if (loss && threadIdx.x == 0 && block_loss != 0.0f)
-                atomicAdd(loss, block_loss);
+            if (loss) {
+                __syncthreads();
+                const float block_loss = BlockReduce(temp).Sum(local_loss);
+                if (threadIdx.x == 0 && block_loss != 0.0f)
+                    atomicAdd(loss, block_loss);
+            }
         } else {
             if (w_color_l2 <= 0.0f || !color_params || num_frames <= 0)
                 return;
+            if (active_frame_idx >= 0) {
+                if (color_grad && active_frame_idx < num_frames && threadIdx.x < 8) {
+                    const int col_idx = active_frame_idx * 8 + static_cast<int>(threadIdx.x);
+                    const float c = ppisp_finite_or_zero(color_params[col_idx]);
+                    color_grad[col_idx] += (2.0f * w_color_l2 * 0.125f) * c;
+                }
+                if (!loss)
+                    return;
+            }
             const int total = num_frames * 8;
             const float inv_total = 1.0f / static_cast<float>(total);
             const float g_scale = 2.0f * w_color_l2 * inv_total;
             float local_loss = 0.0f;
             for (int i = static_cast<int>(threadIdx.x); i < total; i += PPISP_BLOCK_SIZE) {
                 const float c = ppisp_finite_or_zero(color_params[i]);
-                local_loss += w_color_l2 * c * c * inv_total;
-                if (color_grad)
+                if (loss)
+                    local_loss += w_color_l2 * c * c * inv_total;
+                if (color_grad && active_frame_idx < 0)
                     color_grad[i] += g_scale * c;
             }
-            const float block_loss = BlockReduce(temp).Sum(local_loss);
-            if (loss && threadIdx.x == 0 && block_loss != 0.0f)
-                atomicAdd(loss, block_loss);
+            if (loss) {
+                const float block_loss = BlockReduce(temp).Sum(local_loss);
+                if (threadIdx.x == 0 && block_loss != 0.0f)
+                    atomicAdd(loss, block_loss);
+            }
         }
     }
 
@@ -716,7 +749,8 @@ namespace lfs::training::kernels {
 
     void launch_ppisp_adam_update_batched(PPISPAdamGroup exposure, PPISPAdamGroup vignetting, PPISPAdamGroup color,
                                           PPISPAdamGroup crf, float lr, float beta1, float beta2, float bc1_rcp,
-                                          float bc2_sqrt_rcp, float eps, cudaStream_t stream) {
+                                          float bc2_sqrt_rcp, float eps, cudaStream_t stream,
+                                          float frame_lr, float frame_bc1_rcp, float frame_bc2_sqrt_rcp) {
         const int n0 = exposure.n > 0 ? exposure.n : 0;
         const int n1 = vignetting.n > 0 ? vignetting.n : 0;
         const int n2 = color.n > 0 ? color.n : 0;
@@ -724,11 +758,15 @@ namespace lfs::training::kernels {
         const int total = n0 + n1 + n2 + n3;
         if (total <= 0)
             return;
+        const float f_lr = frame_lr > 0.0f ? frame_lr : lr;
+        const float f_bc1_rcp = frame_bc1_rcp > 0.0f ? frame_bc1_rcp : bc1_rcp;
+        const float f_bc2_sqrt_rcp = frame_bc2_sqrt_rcp > 0.0f ? frame_bc2_sqrt_rcp : bc2_sqrt_rcp;
         stream = resolve_stream(stream);
         const int threads = PPISP_BLOCK_SIZE;
         const int blocks = divUp(total, threads);
         ppisp_adam_update_batched_kernel<<<blocks, threads, 0, stream>>>(
-            exposure, vignetting, color, crf, lr, beta1, beta2, bc1_rcp, bc2_sqrt_rcp, eps);
+            exposure, vignetting, color, crf, lr, beta1, beta2, bc1_rcp, bc2_sqrt_rcp, eps,
+            f_lr, f_bc1_rcp, f_bc2_sqrt_rcp);
         LFS_CUDA_CHECK_MSG(cudaGetLastError(), "PPISP batched Adam update kernel launch failed");
     }
 
@@ -752,14 +790,14 @@ namespace lfs::training::kernels {
                                 int exif_ev_count, float exif_ev_ss,
                                 float* loss, int num_frames,
                                 float exposure_prior_weight, float color_l2_weight,
-                                cudaStream_t stream) {
+                                cudaStream_t stream, int active_frame_idx) {
         if (num_frames <= 0 || (exposure_prior_weight <= 0.0f && color_l2_weight <= 0.0f))
             return;
         stream = resolve_stream(stream);
         ppisp_frame_reg_kernel<<<2, PPISP_BLOCK_SIZE, 0, stream>>>(
             exposure_params, exposure_grad, color_params, color_grad,
             exif_ev_centered, exif_ev_valid, exif_ev_count, exif_ev_ss,
-            loss, num_frames, exposure_prior_weight, color_l2_weight);
+            loss, num_frames, exposure_prior_weight, color_l2_weight, active_frame_idx);
         LFS_CUDA_CHECK_MSG(cudaGetLastError(), "PPISP frame reg kernel launch failed");
     }
 

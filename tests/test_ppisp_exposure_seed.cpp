@@ -698,17 +698,26 @@ TEST(PPISPExposureSeedTest, UnclampedNoCrfPreservesHighlightsAndGradientsForResi
     const std::vector<float> pixels{0.6f, 0.8f, 0.6f, 0.8f, 0.6f, 0.8f};
     const auto rgb = lfs::core::Tensor::from_vector(pixels, {3, 1, 2}, Device::CUDA);
 
-    // Default clamp_without_crf=true saturates both pixels to 1.0 and drops backward gradients.
+    // Default clamp_without_crf=true saturates both pixels to 1.0, blocks gradients pushing further
+    // above 1.0, and preserves gradients pulling saturated values back into [0, 1].
     const auto clamped = ppisp.apply(rgb, 0, 1).cpu().contiguous().to_vector();
     for (float v : clamped)
         EXPECT_FLOAT_EQ(v, 1.0f);
 
     ppisp.zero_grad();
-    auto grad_clamped = lfs::core::Tensor::ones({3, 1, 2}, Device::CUDA);
-    ppisp.backward_in_place(rgb, grad_clamped, 0, 1);
-    for (float g : grad_clamped.cpu().contiguous().to_vector())
+    auto grad_brighter = lfs::core::Tensor::full({3, 1, 2}, -1.0f, Device::CUDA);
+    ppisp.backward_in_place(rgb, grad_brighter, 0, 1);
+    for (float g : grad_brighter.cpu().contiguous().to_vector())
         EXPECT_FLOAT_EQ(g, 0.0f);
     EXPECT_FLOAT_EQ(ppisp.exposure_grad().cpu().item<float>(), 0.0f);
+
+    ppisp.zero_grad();
+    auto grad_darker = lfs::core::Tensor::ones({3, 1, 2}, Device::CUDA);
+    ppisp.backward_in_place(rgb, grad_darker, 0, 1);
+    const auto grad_darker_host = grad_darker.cpu().contiguous().to_vector();
+    EXPECT_GT(grad_darker_host[0], 0.0f);
+    EXPECT_GT(grad_darker_host[1], 0.0f);
+    EXPECT_GT(ppisp.exposure_grad().cpu().item<float>(), 0.0f);
 
     // Unclamped mode (before residual bilateral grid) preserves >1.0 highlights and gradients.
     const auto unclamped = ppisp.apply(rgb, 0, 1, {}, false).cpu().contiguous().to_vector();
