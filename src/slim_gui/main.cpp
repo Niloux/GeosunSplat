@@ -380,7 +380,7 @@ namespace {
 
                     std::string out_buf = lfs::core::path_to_utf8(ds.output_path);
                     out_buf.resize(512, '\0');
-                    ImGui::SetNextItemWidth(-42.0f * dpi_scale);
+                    ImGui::SetNextItemWidth(-60.0f * dpi_scale);
                     if (ImGui::InputText("##OutputDir", out_buf.data(), out_buf.size())) {
                         ds.output_path = lfs::core::utf8_to_path(out_buf.c_str());
                         ds.output_path_explicit = !ds.output_path.empty();

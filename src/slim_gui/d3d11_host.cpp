@@ -5,9 +5,11 @@
 #include "d3d11_host.hpp"
 
 #include "core/logger.hpp"
+#include "core/path_utils.hpp"
 
 #include <cuda_d3d11_interop.h>
 #include <dwmapi.h>
+#include <dxgi.h>
 #include <imgui.h>
 #include <imgui_impl_dx11.h>
 #include <imgui_impl_win32.h>
@@ -45,8 +47,10 @@ namespace lfs::slim {
           height_(std::exchange(other.height_, 0)),
           texture_(std::move(other.texture_)),
           srv_(std::move(other.srv_)),
+          fallback_ctx_(std::move(other.fallback_ctx_)),
           cuda_res_(std::exchange(other.cuda_res_, nullptr)),
           d_staging_(std::exchange(other.d_staging_, nullptr)),
+          h_fallback_(std::exchange(other.h_fallback_, nullptr)),
           staging_pixels_(std::exchange(other.staging_pixels_, 0)),
           registered_(std::exchange(other.registered_, false)) {}
 
@@ -57,8 +61,10 @@ namespace lfs::slim {
             height_ = std::exchange(other.height_, 0);
             texture_ = std::move(other.texture_);
             srv_ = std::move(other.srv_);
+            fallback_ctx_ = std::move(other.fallback_ctx_);
             cuda_res_ = std::exchange(other.cuda_res_, nullptr);
             d_staging_ = std::exchange(other.d_staging_, nullptr);
+            h_fallback_ = std::exchange(other.h_fallback_, nullptr);
             staging_pixels_ = std::exchange(other.staging_pixels_, 0);
             registered_ = std::exchange(other.registered_, false);
         }
@@ -76,6 +82,11 @@ namespace lfs::slim {
             d_staging_ = nullptr;
             staging_pixels_ = 0;
         }
+        if (h_fallback_ != nullptr) {
+            cudaFreeHost(h_fallback_);
+            h_fallback_ = nullptr;
+        }
+        fallback_ctx_.Reset();
         srv_.Reset();
         texture_.Reset();
         width_ = 0;
@@ -85,8 +96,10 @@ namespace lfs::slim {
     bool CudaD3D11Texture::ensureSize(ID3D11Device* device, const int width, const int height) {
         if (!device || width <= 0 || height <= 0)
             return false;
-        if (width == width_ && height == height_ && texture_ && srv_ && registered_ && d_staging_)
+        if (width == width_ && height == height_ && texture_ && srv_ && d_staging_ &&
+            (registered_ || h_fallback_ != nullptr)) {
             return true;
+        }
 
         reset();
 
@@ -126,45 +139,74 @@ namespace lfs::slim {
         staging_pixels_ = pixels;
 
         if (const cudaError_t err = cudaGraphicsD3D11RegisterResource(
-                &cuda_res_, texture_.Get(), cudaGraphicsRegisterFlagsWriteDiscard);
-            err != cudaSuccess) {
-            LOG_ERROR("cudaGraphicsD3D11RegisterResource failed: {}", cudaGetErrorString(err));
-            reset();
-            return false;
+                &cuda_res_, texture_.Get(), cudaGraphicsRegisterFlagsNone);
+            err == cudaSuccess) {
+            registered_ = true;
+        } else {
+            (void)cudaGetLastError();
+            LOG_WARN("cudaGraphicsD3D11RegisterResource failed ({}), using pinned host D3D11 fallback",
+                     cudaGetErrorString(err));
+            cuda_res_ = nullptr;
+            registered_ = false;
+            if (const cudaError_t host_err = cudaMallocHost(&h_fallback_, pixels * sizeof(uchar4));
+                host_err != cudaSuccess) {
+                LOG_ERROR("cudaMallocHost fallback {}x{} failed: {}", width, height, cudaGetErrorString(host_err));
+                reset();
+                return false;
+            }
+            device->GetImmediateContext(&fallback_ctx_);
         }
-        registered_ = true;
+
         width_ = width;
         height_ = height;
         return true;
     }
 
     bool CudaD3D11Texture::uploadFromStaging(cudaStream_t stream) {
-        if (!registered_ || !cuda_res_ || !d_staging_ || width_ <= 0 || height_ <= 0)
+        if (!d_staging_ || width_ <= 0 || height_ <= 0)
             return false;
 
-        if (const cudaError_t err = cudaGraphicsMapResources(1, &cuda_res_, stream); err != cudaSuccess) {
-            LOG_ERROR("cudaGraphicsMapResources failed: {}", cudaGetErrorString(err));
-            return false;
+        if (registered_ && cuda_res_) {
+            if (const cudaError_t err = cudaGraphicsMapResources(1, &cuda_res_, stream); err != cudaSuccess) {
+                LOG_ERROR("cudaGraphicsMapResources failed: {}", cudaGetErrorString(err));
+                return false;
+            }
+
+            cudaArray_t array = nullptr;
+            const cudaError_t arr_err = cudaGraphicsSubResourceGetMappedArray(&array, cuda_res_, 0, 0);
+            cudaError_t copy_err = cudaSuccess;
+            if (arr_err == cudaSuccess && array != nullptr) {
+                const size_t pitch = static_cast<size_t>(width_) * sizeof(uchar4);
+                copy_err = cudaMemcpy2DToArrayAsync(
+                    array, 0, 0,
+                    d_staging_, pitch,
+                    pitch, static_cast<size_t>(height_),
+                    cudaMemcpyDeviceToDevice, stream);
+            }
+
+            const cudaError_t unmap_err = cudaGraphicsUnmapResources(1, &cuda_res_, stream);
+            if (arr_err != cudaSuccess || copy_err != cudaSuccess || unmap_err != cudaSuccess) {
+                LOG_ERROR("CUDA->D3D11 texture copy failed (arr={}, copy={}, unmap={})",
+                          cudaGetErrorString(arr_err), cudaGetErrorString(copy_err), cudaGetErrorString(unmap_err));
+                return false;
+            }
+            return true;
         }
 
-        cudaArray_t array = nullptr;
-        const cudaError_t arr_err = cudaGraphicsSubResourceGetMappedArray(&array, cuda_res_, 0, 0);
-        cudaError_t copy_err = cudaSuccess;
-        if (arr_err == cudaSuccess && array != nullptr) {
-            const size_t pitch = static_cast<size_t>(width_) * sizeof(uchar4);
-            copy_err = cudaMemcpy2DToArrayAsync(
-                array, 0, 0,
-                d_staging_, pitch,
-                pitch, static_cast<size_t>(height_),
-                cudaMemcpyDeviceToDevice, stream);
-        }
+        if (!h_fallback_ || !fallback_ctx_ || !texture_)
+            return false;
 
-        const cudaError_t unmap_err = cudaGraphicsUnmapResources(1, &cuda_res_, stream);
-        if (arr_err != cudaSuccess || copy_err != cudaSuccess || unmap_err != cudaSuccess) {
-            LOG_ERROR("CUDA->D3D11 texture copy failed (arr={}, copy={}, unmap={})",
-                      cudaGetErrorString(arr_err), cudaGetErrorString(copy_err), cudaGetErrorString(unmap_err));
+        const size_t bytes = static_cast<size_t>(width_) * static_cast<size_t>(height_) * sizeof(uchar4);
+        if (const cudaError_t err = cudaMemcpyAsync(h_fallback_, d_staging_, bytes, cudaMemcpyDeviceToHost, stream);
+            err != cudaSuccess) {
+            LOG_ERROR("Pinned D3D11 fallback memcpy failed: {}", cudaGetErrorString(err));
             return false;
         }
+        if (const cudaError_t err = cudaStreamSynchronize(stream); err != cudaSuccess) {
+            LOG_ERROR("Pinned D3D11 fallback sync failed: {}", cudaGetErrorString(err));
+            return false;
+        }
+        fallback_ctx_->UpdateSubresource(texture_.Get(), 0, nullptr, h_fallback_, static_cast<UINT>(width_ * 4), 0);
         return true;
     }
 
@@ -367,6 +409,39 @@ namespace lfs::slim {
     }
 
     bool D3D11Host::createDeviceD3D() {
+        Microsoft::WRL::ComPtr<IDXGIAdapter1> chosen_adapter;
+        Microsoft::WRL::ComPtr<IDXGIFactory1> factory;
+        if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) {
+            for (UINT i = 0;; ++i) {
+                Microsoft::WRL::ComPtr<IDXGIAdapter1> cand;
+                if (factory->EnumAdapters1(i, &cand) == DXGI_ERROR_NOT_FOUND)
+                    break;
+                DXGI_ADAPTER_DESC1 desc{};
+                cand->GetDesc1(&desc);
+                if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)
+                    continue;
+                int cuda_dev = -1;
+                if (cudaD3D11GetDevice(&cuda_dev, cand.Get()) == cudaSuccess) {
+                    if (!chosen_adapter || cuda_dev == 0) {
+                        chosen_adapter = cand;
+                        if (cuda_dev == 0)
+                            break;
+                    }
+                } else {
+                    (void)cudaGetLastError();
+                }
+            }
+        }
+
+        if (chosen_adapter) {
+            DXGI_ADAPTER_DESC1 desc{};
+            chosen_adapter->GetDesc1(&desc);
+            LOG_INFO("D3D11 selected CUDA-capable DXGI adapter: {}",
+                     lfs::core::wstring_to_utf8(desc.Description));
+        } else {
+            LOG_WARN("No CUDA-matched DXGI adapter found, falling back to default D3D11 hardware adapter");
+        }
+
         DXGI_SWAP_CHAIN_DESC sd{};
         sd.BufferCount = 2;
         sd.BufferDesc.Width = 0;
@@ -387,9 +462,17 @@ namespace lfs::slim {
         D3D_FEATURE_LEVEL out_level{};
 
         HRESULT hr = D3D11CreateDeviceAndSwapChain(
-            nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, flags,
+            chosen_adapter.Get(),
+            chosen_adapter ? D3D_DRIVER_TYPE_UNKNOWN : D3D_DRIVER_TYPE_HARDWARE,
+            nullptr, flags,
             levels, 2, D3D11_SDK_VERSION, &sd,
             &swap_chain_, &device_, &out_level, &context_);
+        if (FAILED(hr) && chosen_adapter) {
+            hr = D3D11CreateDeviceAndSwapChain(
+                nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, flags,
+                levels, 2, D3D11_SDK_VERSION, &sd,
+                &swap_chain_, &device_, &out_level, &context_);
+        }
         if (FAILED(hr))
             return false;
 

@@ -67,8 +67,10 @@ namespace lfs::slim {
         int height_ = 0;
         Microsoft::WRL::ComPtr<ID3D11Texture2D> texture_;
         Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> srv_;
+        Microsoft::WRL::ComPtr<ID3D11DeviceContext> fallback_ctx_;
         cudaGraphicsResource_t cuda_res_ = nullptr;
         uchar4* d_staging_ = nullptr;
+        uchar4* h_fallback_ = nullptr;
         size_t staging_pixels_ = 0;
         bool registered_ = false;
     };
