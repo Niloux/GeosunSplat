@@ -334,6 +334,10 @@ namespace lfs::training {
             return ppisp_controller_pool_ != nullptr && params.optimization.ppisp_use_controller;
         }
 
+        [[nodiscard]] core::Camera::NormalPriorDecode normalPriorDecode() const noexcept {
+            return {normal_prior_srgb_, normal_prior_flip_yz_, normal_prior_world_space_, normal_prior_world_rotation_};
+        }
+
         PPISPControllerPool* getPPISPControllerPool() const { return ppisp_controller_pool_.get(); }
         const CalibrationCorrection* getCalibrationCorrection() const { return calibration_correction_.get(); }
         const BilateralGrid* getBilateralGrid() const { return bilateral_grid_.get(); }

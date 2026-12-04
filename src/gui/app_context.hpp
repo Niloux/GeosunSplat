@@ -65,6 +65,9 @@ namespace lfs::gui {
         int last_render_h = 0;
         double last_render_ms = 0.0;
         double last_full_render_ms = 0.0;
+        double vram_used_gb = 0.0;
+        double vram_total_gb = 0.0;
+        double last_vram_poll_sec = -10.0;
         char cam_filter[128]{};
 
         std::string banner_error;

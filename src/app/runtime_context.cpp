@@ -52,6 +52,9 @@ namespace lfs::app {
     }
 
     void initialize_process_diagnostics() {
+        if (!lfs::core::Logger::get().is_ready()) {
+            lfs::core::Logger::get().init(lfs::core::LogLevel::Info);
+        }
         lfs::core::install_crash_handlers();
         lfs::core::record_session_start();
         lfs::core::initialize_cuda_diagnostics();
@@ -159,6 +162,7 @@ namespace lfs::app {
 
     [[noreturn]] void teardown_and_exit(const int exit_code, const bool clean_exit) {
         lfs::core::teardown_gpu_before_exit();
+        lfs::core::Logger::get().flush();
         if (clean_exit) {
             lfs::core::mark_clean_exit();
         }

@@ -696,4 +696,107 @@ namespace lfs::training {
                                                                       step_);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.calibration.update");
     }
+
+    CalibrationCorrection::PreviewWarpResult CalibrationCorrection::preview_warp(
+        const int slot,
+        const float fx,
+        const float fy,
+        const Tensor& photo,
+        const Tensor& render,
+        const Tensor& mask,
+        const Tensor& depth,
+        const Tensor& normal,
+        const bool wrap,
+        const bool segment_and_ignore,
+        const cudaStream_t stream) const {
+        PreviewWarpResult out;
+        if (!field_.is_valid() || field_.ndim() < 3 ||
+            slot < 0 || static_cast<size_t>(slot) >= field_.shape()[0] ||
+            !photo.is_valid() || !render.is_valid() ||
+            photo.ndim() != 3 || photo.shape()[0] != 3 ||
+            render.shape() != photo.shape() ||
+            photo.device() != Device::CUDA || render.device() != Device::CUDA) {
+            return out;
+        }
+
+        CUDAStreamGuard guard(stream);
+        const int side = static_cast<int>(field_.shape()[1]);
+        const int points = side * side;
+        const int w = static_cast<int>(photo.shape()[2]);
+        const int h = static_cast<int>(photo.shape()[1]);
+        if (side <= 1 || w <= 0 || h <= 0)
+            return out;
+
+        const Tile t{w, h, 0, 0, w, h, side, fx * 0.001f, fy * 0.001f, wrap};
+        const float2* row = reinterpret_cast<const float2*>(field_.ptr<float>()) + static_cast<size_t>(slot) * points;
+
+        Tensor photo_c = (photo.dtype() == DataType::Float32 && photo.is_contiguous())
+                             ? photo
+                             : photo.to(DataType::Float32).contiguous();
+        Tensor render_c = (render.dtype() == DataType::Float32 && render.is_contiguous())
+                              ? render
+                              : render.to(DataType::Float32).contiguous();
+        photo_c.sync_to_stream(stream);
+        render_c.sync_to_stream(stream);
+
+        out.image = Tensor::empty({size_t{3}, static_cast<size_t>(h), static_cast<size_t>(w)},
+                                  Device::CUDA, DataType::Float32);
+        if (out.image.stream() != stream)
+            out.image.set_stream(stream);
+
+        Maps maps{};
+        Tensor mask_c;
+        if (mask.is_valid() && mask.device() == Device::CUDA && mask.ndim() >= 2 &&
+            static_cast<int>(mask.shape()[0]) == h && static_cast<int>(mask.shape()[1]) == w) {
+            mask_c = (mask.dtype() == DataType::Float32 && mask.is_contiguous())
+                         ? mask
+                         : mask.to(DataType::Float32).contiguous();
+            mask_c.sync_to_stream(stream);
+            out.mask = Tensor::empty({static_cast<size_t>(h), static_cast<size_t>(w)},
+                                     Device::CUDA, DataType::Float32);
+            if (out.mask.stream() != stream)
+                out.mask.set_stream(stream);
+            maps.mask = mask_c.data_ptr();
+            maps.out_mask = out.mask.data_ptr();
+            maps.mask_float = true;
+            maps.mask_segment_and_ignore = segment_and_ignore;
+        }
+
+        sample<<<(w * h + 255) / 256, 256, 0, stream>>>(
+            t, photo_c.ptr<float>(), render_c.ptr<float>(), row, out.image.ptr<float>(), maps);
+        LFS_CUDA_LAUNCH_CHECK(stream, "training.calibration.preview_sample");
+
+        if (depth.is_valid() && depth.device() == Device::CUDA && depth.ndim() == 2 &&
+            static_cast<int>(depth.shape()[0]) == h && static_cast<int>(depth.shape()[1]) == w) {
+            Tensor depth_c = (depth.dtype() == DataType::Float32 && depth.is_contiguous())
+                                 ? depth
+                                 : depth.to(DataType::Float32).contiguous();
+            depth_c.sync_to_stream(stream);
+            out.depth = Tensor::empty({static_cast<size_t>(h), static_cast<size_t>(w)},
+                                      Device::CUDA, DataType::Float32);
+            if (out.depth.stream() != stream)
+                out.depth.set_stream(stream);
+            follow_prior<<<(w * h + 255) / 256, 256, 0, stream>>>(
+                t, row, depth_c.ptr<float>(), out.depth.ptr<float>(), 1);
+            LFS_CUDA_LAUNCH_CHECK(stream, "training.calibration.preview_depth");
+        }
+
+        if (normal.is_valid() && normal.device() == Device::CUDA && normal.ndim() == 3 &&
+            normal.shape()[0] == 3 &&
+            static_cast<int>(normal.shape()[1]) == h && static_cast<int>(normal.shape()[2]) == w) {
+            Tensor normal_c = (normal.dtype() == DataType::Float32 && normal.is_contiguous())
+                                  ? normal
+                                  : normal.to(DataType::Float32).contiguous();
+            normal_c.sync_to_stream(stream);
+            out.normal = Tensor::empty({size_t{3}, static_cast<size_t>(h), static_cast<size_t>(w)},
+                                       Device::CUDA, DataType::Float32);
+            if (out.normal.stream() != stream)
+                out.normal.set_stream(stream);
+            follow_prior<<<(w * h + 255) / 256, 256, 0, stream>>>(
+                t, row, normal_c.ptr<float>(), out.normal.ptr<float>(), 3);
+            LFS_CUDA_LAUNCH_CHECK(stream, "training.calibration.preview_normal");
+        }
+
+        return out;
+    }
 } // namespace lfs::training

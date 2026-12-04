@@ -66,6 +66,24 @@ namespace lfs::training {
         static core::Tensor align_for_scoring(const core::Tensor& render, const core::Tensor& photo,
                                               const core::Tensor& mask, core::Tensor& displacement, core::Tensor* raw = nullptr);
 
+        struct PreviewWarpResult {
+            core::Tensor image;
+            core::Tensor mask;
+            core::Tensor depth;
+            core::Tensor normal;
+        };
+
+        // Thread-safe read-only warp for GUI ImageCompare (does not mutate scratch buffers or field_).
+        [[nodiscard]] PreviewWarpResult preview_warp(int slot, float fx, float fy,
+                                                     const core::Tensor& photo,
+                                                     const core::Tensor& render,
+                                                     const core::Tensor& mask,
+                                                     const core::Tensor& depth,
+                                                     const core::Tensor& normal,
+                                                     bool wrap,
+                                                     bool segment_and_ignore,
+                                                     cudaStream_t stream) const;
+
         struct Tile {
             int width, height, x, y, w, h, side;
             float sx, sy;

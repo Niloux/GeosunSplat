@@ -21,6 +21,7 @@
 
 namespace lfs::training {
     class Trainer;
+    struct LasPriorSidecar;
 }
 
 namespace lfs::gui {
@@ -54,6 +55,8 @@ namespace lfs::gui {
 
     struct CompareCapture {
         CudaD3D11Texture tex_gt;
+        CudaD3D11Texture tex_gt_depth;
+        CudaD3D11Texture tex_gt_normal;
         CudaD3D11Texture tex_render;
         CudaD3D11Texture tex_depth;
         CudaD3D11Texture tex_normal;
@@ -62,16 +65,30 @@ namespace lfs::gui {
 
         bool valid = false;
         bool has_render = false;
+        bool has_gt_depth = false;
+        bool has_gt_depth_metric = false;
+        bool has_gt_normal = false;
         bool has_mask = false;
         bool mask_three_band = false;
+        bool calib_warp_applied = false;
         int width = 0;
         int height = 0;
         float psnr = 0.0f;
         float mae_l1 = 0.0f;
+        float gt_depth_min_m = 0.0f;
+        float gt_depth_max_m = 0.0f;
+        float depth_vis_near = 0.2f;
+        float depth_vis_far = 35.0f;
         int captured_uid = -1;
         int captured_iter = -1;
 
         lfs::core::Tensor gt_chw_cuda;
+        lfs::core::Tensor gt_depth_hw_cuda;
+        lfs::core::Tensor gt_normal_chw_cuda;
+        lfs::core::Tensor gt_warped_chw_cuda;
+        lfs::core::Tensor mask_warped_hw_cuda;
+        lfs::core::Tensor gt_depth_warped_hw_cuda;
+        lfs::core::Tensor gt_normal_warped_chw_cuda;
         lfs::core::Tensor render_chw_cuda;
         lfs::core::Tensor mask_hw_cuda;
         lfs::core::Tensor depth_hw_cuda;
@@ -80,12 +97,20 @@ namespace lfs::gui {
 
         void reset() {
             tex_gt.reset();
+            tex_gt_depth.reset();
+            tex_gt_normal.reset();
             tex_render.reset();
             tex_depth.reset();
             tex_normal.reset();
             tex_error.reset();
             tex_mask.reset();
             gt_chw_cuda = lfs::core::Tensor();
+            gt_depth_hw_cuda = lfs::core::Tensor();
+            gt_normal_chw_cuda = lfs::core::Tensor();
+            gt_warped_chw_cuda = lfs::core::Tensor();
+            mask_warped_hw_cuda = lfs::core::Tensor();
+            gt_depth_warped_hw_cuda = lfs::core::Tensor();
+            gt_normal_warped_chw_cuda = lfs::core::Tensor();
             render_chw_cuda = lfs::core::Tensor();
             mask_hw_cuda = lfs::core::Tensor();
             depth_hw_cuda = lfs::core::Tensor();
@@ -93,12 +118,20 @@ namespace lfs::gui {
             alpha_hw_cuda = lfs::core::Tensor();
             valid = false;
             has_render = false;
+            has_gt_depth = false;
+            has_gt_depth_metric = false;
+            has_gt_normal = false;
             has_mask = false;
             mask_three_band = false;
+            calib_warp_applied = false;
             width = 0;
             height = 0;
             psnr = 0.0f;
             mae_l1 = 0.0f;
+            gt_depth_min_m = 0.0f;
+            gt_depth_max_m = 0.0f;
+            depth_vis_near = 0.2f;
+            depth_vis_far = 35.0f;
             captured_uid = -1;
             captured_iter = -1;
         }
@@ -160,9 +193,11 @@ namespace lfs::gui {
             lfs::core::SplatData* standalone_splat,
             const lfs::core::param::DatasetConfig& ds,
             const lfs::core::param::OptimizationParameters& opt,
+            const lfs::training::LasPriorSidecar* prior_sidecar,
             const RenderSettings& settings,
             float error_gain,
             int mask_show_mode,
+            bool apply_calib_warp,
             bool reload_gt,
             std::string& error_out);
 

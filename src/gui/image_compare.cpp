@@ -34,7 +34,22 @@ namespace lfs::gui {
             {"Render 渲染", "误差热图"},
             {"Render 渲染", "深度图"},
             {"Render 渲染", "法线图"},
+            {"GT 深度", "Render 深度"},
+            {"GT 法线", "Render 法线"},
         };
+
+        bool isBlendPairAvailable(const int pair, const CompareCapture& cap) {
+            switch (pair) {
+            case 0: return true;
+            case 1:
+            case 2:
+            case 3:
+            case 4: return cap.has_render;
+            case 5: return cap.has_gt_depth && cap.has_render;
+            case 6: return cap.has_gt_normal && cap.has_render;
+            default: return false;
+            }
+        }
 
         std::string blendPairLabel(const int pair) {
             return std::format("{} <-> {}", kBlendPairs[pair][0], kBlendPairs[pair][1]);
@@ -360,17 +375,30 @@ namespace lfs::gui {
             ImGui::TextColored(theme::colors::kTextSecondary, "自动");
 
             // --- Row 2: Contextual Channel / Pair Controls ---
+            if (!isBlendPairAvailable(blend_pair_, capture_)) {
+                blend_pair_ = static_cast<int>(BlendPair::GtVsRender);
+            }
             if (mode_ == CompareMode::Separate) {
                 pillToggle("误差图", &show_error_);
                 ImGui::SameLine();
                 pillToggle("深度图", &show_depth_);
+                if (capture_.has_gt_depth) {
+                    ImGui::SameLine();
+                    pillToggle("GT 深度", &show_gt_depth_);
+                }
                 ImGui::SameLine();
                 pillToggle("法线图", &show_normal_);
+                if (capture_.has_gt_normal) {
+                    ImGui::SameLine();
+                    pillToggle("GT 法线", &show_gt_normal_);
+                }
             } else {
                 const float pw = 185.0f * dpi_scale;
                 ImGui::SetNextItemWidth(pw);
                 if (ImGui::BeginCombo("##CmpBlendPair", blendPairLabel(blend_pair_).c_str())) {
                     for (int i = 0; i < static_cast<int>(BlendPair::Count); ++i) {
+                        if (!isBlendPairAvailable(i, capture_))
+                            continue;
                         if (ImGui::Selectable(blendPairLabel(i).c_str(), i == blend_pair_))
                             blend_pair_ = i;
                     }
@@ -420,6 +448,15 @@ namespace lfs::gui {
                 ImGui::SameLine();
                 if (pillToggle("外观匹配", &apply_ppisp_))
                     needs_refresh_ = true;
+            }
+
+            if (session.stats().has_calib_correction) {
+                ImGui::SameLine();
+                if (pillToggle("校准修正", &apply_calib_warp_))
+                    needs_refresh_ = true;
+                if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+                    ImGui::SetTooltip("对 GT 原图、Mask、深度与法线叠加训练学到的标定形变位移场（与训练 Loss 对齐口径一致）");
+                }
             }
 
             const bool uses_err = (mode_ == CompareMode::Separate)
@@ -704,9 +741,11 @@ namespace lfs::gui {
                             session.standaloneSplatPtr(),
                             session.params().dataset,
                             session.params().optimization,
+                            session.lasPriorSidecar() ? &*session.lasPriorSidecar() : nullptr,
                             eff,
                             error_gain_,
                             mask_show_mode_,
+                            apply_calib_warp_,
                             need_gt_reload_,
                             err)) {
                         need_gt_reload_ = false;
@@ -750,10 +789,25 @@ namespace lfs::gui {
                 ImGui::SetCursorPos(ImVec2(24.0f * dpi_scale, ImGui::GetCursorPosY() + 24.0f * dpi_scale));
                 ImGui::TextColored(theme::colors::kTextSecondary, "正在准备对比图像...");
             } else if (mode_ == CompareMode::SplitWipe || mode_ == CompareMode::Blend) {
+                if (!isBlendPairAvailable(blend_pair_, capture_)) {
+                    blend_pair_ = static_cast<int>(BlendPair::GtVsRender);
+                }
                 const CudaD3D11Texture* bases[] = {
-                    &capture_.tex_gt, &capture_.tex_gt, &capture_.tex_render, &capture_.tex_render, &capture_.tex_render};
+                    &capture_.tex_gt,
+                    &capture_.tex_gt,
+                    &capture_.tex_render,
+                    &capture_.tex_render,
+                    &capture_.tex_render,
+                    &capture_.tex_gt_depth,
+                    &capture_.tex_gt_normal};
                 const CudaD3D11Texture* overlays[] = {
-                    &capture_.tex_render, &capture_.tex_error, &capture_.tex_error, &capture_.tex_depth, &capture_.tex_normal};
+                    &capture_.tex_render,
+                    &capture_.tex_error,
+                    &capture_.tex_error,
+                    &capture_.tex_depth,
+                    &capture_.tex_normal,
+                    &capture_.tex_depth,
+                    &capture_.tex_normal};
                 const bool is_wipe = (mode_ == CompareMode::SplitWipe);
                 const std::string title = is_wipe ? std::string(kBlendPairs[blend_pair_][0])
                                                   : blendPairLabel(blend_pair_);
@@ -774,17 +828,29 @@ namespace lfs::gui {
                 struct PaneSpec {
                     const CudaD3D11Texture* tex;
                     const char* id;
-                    const char* caption;
+                    std::string caption;
                 };
                 std::vector<PaneSpec> panes;
                 panes.push_back({&capture_.tex_gt, "##PaneGT", "GT 原图"});
                 panes.push_back({capture_.has_render ? &capture_.tex_render : nullptr, "##PaneRender", "Render 渲染"});
                 if (show_error_ && capture_.has_render)
                     panes.push_back({&capture_.tex_error, "##PaneError", "误差热图 (L1)"});
-                if (show_depth_ && capture_.has_render)
-                    panes.push_back({&capture_.tex_depth, "##PaneDepth", "深度图 (Turbo)"});
+                if (show_gt_depth_ && capture_.has_gt_depth) {
+                    const std::string gt_d_cap = capture_.has_gt_depth_metric
+                                                     ? std::format("GT 深度 ({:.1f}-{:.1f}m)", capture_.gt_depth_min_m, capture_.gt_depth_max_m)
+                                                     : std::string("GT 深度 (相对)");
+                    panes.push_back({&capture_.tex_gt_depth, "##PaneGtDepth", gt_d_cap});
+                }
+                if (show_depth_ && capture_.has_render) {
+                    const std::string ren_d_cap = capture_.has_gt_depth_metric
+                                                      ? std::format("Render 深度 ({:.1f}-{:.1f}m)", capture_.depth_vis_near, capture_.depth_vis_far)
+                                                      : std::string("Render 深度 (Turbo)");
+                    panes.push_back({&capture_.tex_depth, "##PaneDepth", ren_d_cap});
+                }
+                if (show_gt_normal_ && capture_.has_gt_normal)
+                    panes.push_back({&capture_.tex_gt_normal, "##PaneGtNormal", "GT 法线"});
                 if (show_normal_ && capture_.has_render)
-                    panes.push_back({&capture_.tex_normal, "##PaneNormal", "法线图"});
+                    panes.push_back({&capture_.tex_normal, "##PaneNormal", "Render 法线"});
 
                 const ImGuiStyle& ui_style = ImGui::GetStyle();
                 const ImVec2 chrome(8.0f * dpi_scale, 8.0f * dpi_scale);
@@ -805,7 +871,7 @@ namespace lfs::gui {
                     const int col = static_cast<int>(i) % g.cols;
                     const int row = static_cast<int>(i) / g.cols;
                     ImGui::SetCursorPos(ImVec2(start.x + col * step_x, start.y + row * step_y));
-                    drawPane(point_sampler, panes[i].tex, box, panes[i].id, panes[i].caption, dpi_scale);
+                    drawPane(point_sampler, panes[i].tex, box, panes[i].id, panes[i].caption.c_str(), dpi_scale);
                 }
                 handleViewInput(true);
             }

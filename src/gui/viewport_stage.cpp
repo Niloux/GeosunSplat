@@ -12,6 +12,7 @@
 #include <imgui.h>
 
 #include <algorithm>
+#include <chrono>
 #include <format>
 #include <string>
 #include <vector>
@@ -107,14 +108,16 @@ namespace lfs::gui {
                 const bool train_dirty = ctx.session.consumeTrainingRenderDirty();
 
                 if (ctx.session.hasRenderableContent() && (size_changed || nav_dirty || train_dirty || !ctx.viewport_tex.valid())) {
-                    const double t0 = ImGui::GetTime();
+                    const auto t0 = std::chrono::steady_clock::now();
                     std::string render_err;
                     if (ctx.viewport_bridge.renderViewport(
                             ctx.session, ctx.renderer, ctx.host.device(), ctx.viewport_tex,
                             ctx.nav, target_w, target_h, ctx.render_settings, render_err)) {
                         ctx.last_render_w = target_w;
                         ctx.last_render_h = target_h;
-                        ctx.last_render_ms = (ImGui::GetTime() - t0) * 1000.0;
+                        ctx.last_render_ms = std::chrono::duration<double, std::milli>(
+                                                 std::chrono::steady_clock::now() - t0)
+                                                 .count();
                         if (scale >= 0.99f)
                             ctx.last_full_render_ms = ctx.last_render_ms;
                     } else if (!render_err.empty()) {
@@ -296,11 +299,25 @@ namespace lfs::gui {
                                 7.0f * dpi_scale, dpi_scale);
                             if (ctx.fonts.mono)
                                 ImGui::PushFont(ctx.fonts.mono, theme::kFontSizeMono);
-                            if (scale < 0.99f) {
-                                ImGui::Text("%dx%d  %.1fms  Preview", ctx.last_render_w, ctx.last_render_h, ctx.last_render_ms);
-                            } else {
-                                ImGui::Text("%dx%d  %.1fms", ctx.last_render_w, ctx.last_render_h, ctx.last_render_ms);
+                            const char* mode_lbl = "RGB";
+                            switch (ctx.render_settings.display_mode) {
+                            case DisplayMode::RGB: mode_lbl = "RGB"; break;
+                            case DisplayMode::Depth: mode_lbl = "深度"; break;
+                            case DisplayMode::Normal: mode_lbl = "法线"; break;
+                            case DisplayMode::Alpha: mode_lbl = "Alpha"; break;
+                            case DisplayMode::PointCloud: mode_lbl = "点云"; break;
                             }
+                            const double render_fps = (ctx.last_render_ms > 0.05) ? (1000.0 / ctx.last_render_ms) : 0.0;
+                            std::string hud_text = (render_fps > 0.0)
+                                                       ? std::format("{}x{} · {:.1f}ms ({:.0f} FPS) · {}",
+                                                                     ctx.last_render_w, ctx.last_render_h, ctx.last_render_ms, render_fps, mode_lbl)
+                                                       : std::format("{}x{} · {:.1f}ms · {}",
+                                                                     ctx.last_render_w, ctx.last_render_h, ctx.last_render_ms, mode_lbl);
+                            if (scale < 0.99f)
+                                hud_text += " · Preview";
+                            if (ctx.vram_total_gb > 0.0)
+                                hud_text += std::format(" · VRAM {:.1f}/{:.1f} GB", ctx.vram_used_gb, ctx.vram_total_gb);
+                            ImGui::TextUnformatted(hud_text.c_str());
                             if (ctx.fonts.mono)
                                 ImGui::PopFont();
                             if (ctx.nav.showSpeedToast()) {

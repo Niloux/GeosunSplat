@@ -26,6 +26,7 @@
 #include "core/logger.hpp"
 #include "core/path_utils.hpp"
 
+#include <cuda_runtime.h>
 #include <imgui.h>
 
 #include <algorithm>
@@ -166,6 +167,16 @@ namespace lfs::gui {
                 theme::applyDpiScale(dpi_scale);
                 theme::beginFrame(dt);
                 ctx.session.pollUpdates(dt);
+                if (const double now_sec = ImGui::GetTime(); (now_sec - ctx.last_vram_poll_sec) >= 0.5) {
+                    ctx.last_vram_poll_sec = now_sec;
+                    size_t free_b = 0;
+                    size_t total_b = 0;
+                    if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && total_b >= free_b) {
+                        constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
+                        ctx.vram_total_gb = static_cast<double>(total_b) / kGiB;
+                        ctx.vram_used_gb = static_cast<double>(total_b - free_b) / kGiB;
+                    }
+                }
                 ctx.nav.update(dt);
 
                 if (const auto load_done = ctx.session.consumeCompletedLoad(); load_done.completed) {

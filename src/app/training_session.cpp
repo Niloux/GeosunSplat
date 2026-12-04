@@ -12,6 +12,7 @@
 #include "io/exporter.hpp"
 #include "io/loader.hpp"
 #include "training/checkpoint.hpp"
+#include "training/components/rolling_shutter.hpp"
 #include "training/strategies/istrategy.hpp"
 #include "training/training_setup.hpp"
 
@@ -19,7 +20,10 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cmath>
+#include <ctime>
+#include <format>
 #include <fstream>
 #include <shared_mutex>
 #include <utility>
@@ -32,6 +36,21 @@ namespace lfs::app {
                 return static_cast<char>(std::tolower(c));
             });
             return s;
+        }
+
+        void try_attach_rolling_shutter(const std::filesystem::path& dir,
+                                        const lfs::core::param::OptimizationParameters& opt,
+                                        lfs::core::Scene& scene) {
+            if (opt.undistort) {
+                return;
+            }
+            auto table = lfs::training::read_rolling_shutter(dir);
+            if (table && table->has_value()) {
+                auto cams = scene.getAllCameras();
+                if (auto res = lfs::training::attach_rolling_shutter(**table, cams); !res) {
+                    LOG_WARN("Rolling shutter attach skipped on preview load: {}", res.error());
+                }
+            }
         }
     } // namespace
 
@@ -85,6 +104,7 @@ namespace lfs::app {
         initial_pc_.reset();
         standalone_cameras_.clear();
         cropbox_geom_.reset();
+        las_prior_sidecar_.reset();
         train_cam_count_ = 0;
         val_cam_count_ = 0;
         loss_iters_.clear();
@@ -113,6 +133,7 @@ namespace lfs::app {
         standalone_splat_.reset();
         initial_pc_.reset();
         standalone_cameras_.clear();
+        las_prior_sidecar_.reset();
         if (scene_) {
             scene_->clear();
         }
@@ -213,9 +234,11 @@ namespace lfs::app {
             return false;
         }
 
+        try_attach_rolling_shutter(dir, params_.optimization, *scene_);
         countSceneCameras(*scene_, train_cam_count_, val_cam_count_);
         initial_pc_ = scene_->getInitialPointCloud();
         cropbox_geom_ = lfs::training::resolve_training_cropbox_geom(*scene_);
+        las_prior_sidecar_ = lfs::training::read_las_prior_sidecar(dir);
 
         {
             std::lock_guard<std::mutex> lk(state_mutex_);
@@ -360,9 +383,11 @@ namespace lfs::app {
                     std::lock_guard<std::mutex> lk(load_mutex_);
                     loading_status_.stage = "正在构建相机视锥与空间范围...";
                 }
+                try_attach_rolling_shutter(dir, out.params.optimization, *out.scene);
                 countSceneCameras(*out.scene, out.train_cam_count, out.val_cam_count);
                 out.initial_pc = out.scene->getInitialPointCloud();
                 out.cropbox_geom = lfs::training::resolve_training_cropbox_geom(*out.scene);
+                out.las_prior_sidecar = lfs::training::read_las_prior_sidecar(dir);
                 out.success = true;
                 LOG_INFO("Dataset ready: {} train + {} eval cameras, {} initial points",
                          out.train_cam_count, out.val_cam_count,
@@ -520,6 +545,7 @@ namespace lfs::app {
             standalone_cameras_.clear();
             initial_pc_ = std::move(ready_data->initial_pc);
             cropbox_geom_ = std::move(ready_data->cropbox_geom);
+            las_prior_sidecar_ = std::move(ready_data->las_prior_sidecar);
             train_cam_count_ = ready_data->train_cam_count;
             val_cam_count_ = ready_data->val_cam_count;
             comp.has_splats = false;
@@ -712,7 +738,19 @@ namespace lfs::app {
         if (snap.generation != last_log_gen_) {
             last_log_gen_ = snap.generation;
             for (const auto& entry : snap.entries) {
-                log_lines_.push_back(LogLine{entry.level, entry.message});
+                const std::time_t tt = std::chrono::system_clock::to_time_t(entry.timestamp);
+                std::tm tm{};
+#ifdef _WIN32
+                localtime_s(&tm, &tt);
+#else
+                localtime_r(&tt, &tm);
+#endif
+                const std::string line = std::format(
+                    "[{:02d}:{:02d}:{:02d}] [{}] {}",
+                    tm.tm_hour, tm.tm_min, tm.tm_sec,
+                    lfs::core::Logger::to_string(entry.level),
+                    entry.message);
+                log_lines_.push_back(LogLine{entry.level, line});
                 if (log_lines_.size() > kMaxLogLines) {
                     log_lines_.pop_front();
                 }
@@ -774,6 +812,8 @@ namespace lfs::app {
             st.loss = trainer_->get_current_loss();
             st.has_skybox = (trainer_->getSkybox() != nullptr);
             st.has_ppisp = trainer_->hasPPISP();
+            st.has_calib_correction =
+                (trainer_->getCalibrationCorrection() != nullptr && params_.optimization.calibration_correction);
             if (const auto& ev = trainer_->latest_evaluation(); ev.has_value()) {
                 st.last_eval = EvalSummary{ev->psnr, ev->ssim, ev->lpips};
             }

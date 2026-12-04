@@ -10,6 +10,7 @@
 #include "core/point_cloud.hpp"
 #include "core/scene.hpp"
 #include "core/splat_data.hpp"
+#include "training/las_prior_sidecar.hpp"
 #include "training/trainer.hpp"
 #include "training/training_cropbox_mask.hpp"
 
@@ -92,6 +93,7 @@ namespace lfs::app {
         std::string last_error;
         bool has_skybox = false;
         bool has_ppisp = false;
+        bool has_calib_correction = false;
         std::optional<EvalSummary> last_eval;
     };
 
@@ -155,6 +157,9 @@ namespace lfs::app {
         const std::optional<lfs::training::TrainingCropBoxGeometry>& cropboxGeom() const noexcept {
             return cropbox_geom_;
         }
+        const std::optional<lfs::training::LasPriorSidecar>& lasPriorSidecar() const noexcept {
+            return las_prior_sidecar_;
+        }
 
         TrainingStats stats() const;
         ModelSummary modelSummary() const;
@@ -181,6 +186,7 @@ namespace lfs::app {
             std::shared_ptr<lfs::core::PointCloud> initial_pc;
             std::vector<std::shared_ptr<lfs::core::Camera>> standalone_cameras;
             std::optional<lfs::training::TrainingCropBoxGeometry> cropbox_geom;
+            std::optional<lfs::training::LasPriorSidecar> las_prior_sidecar;
             int train_cam_count = 0;
             int val_cam_count = 0;
             lfs::core::param::TrainingParameters params;
@@ -201,6 +207,7 @@ namespace lfs::app {
         std::shared_ptr<lfs::core::PointCloud> initial_pc_;
         std::vector<std::shared_ptr<lfs::core::Camera>> standalone_cameras_;
         std::optional<lfs::training::TrainingCropBoxGeometry> cropbox_geom_;
+        std::optional<lfs::training::LasPriorSidecar> las_prior_sidecar_;
 
         int train_cam_count_ = 0;
         int val_cam_count_ = 0;

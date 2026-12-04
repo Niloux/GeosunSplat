@@ -49,7 +49,9 @@ namespace lfs::gui {
             RenderVsError = 2,
             RenderVsDepth = 3,
             RenderVsNormal = 4,
-            Count = 5,
+            GtDepthVsRenderDepth = 5,
+            GtNormalVsRenderNormal = 6,
+            Count = 7,
         };
 
         void selectCamera(int new_idx);
@@ -79,15 +81,18 @@ namespace lfs::gui {
         float wipe_pos_ = 0.5f;
         bool dragging_wipe_ = false;
         int blend_pair_ = static_cast<int>(BlendPair::GtVsRender);
-        float blend_amount_[static_cast<int>(BlendPair::Count)]{50.0f, 50.0f, 50.0f, 50.0f, 50.0f};
+        float blend_amount_[static_cast<int>(BlendPair::Count)]{50.0f, 50.0f, 50.0f, 50.0f, 50.0f, 50.0f, 50.0f};
         bool blend_playing_ = false;
         float blend_phase_ = 0.0f;
 
         bool show_error_ = true;
         bool show_depth_ = false;
+        bool show_gt_depth_ = false;
         bool show_normal_ = false;
+        bool show_gt_normal_ = false;
         int mask_show_mode_ = 0; // 0 = 暗化遮罩, 1 = 不标记, 2 = 隐藏遮罩
         bool apply_ppisp_ = true;
+        bool apply_calib_warp_ = true;
 
         float zoom_ = 1.0f;
         float cx_ = 0.5f; // Normalized center in [0, 1] image space

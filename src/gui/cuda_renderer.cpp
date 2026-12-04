@@ -7,9 +7,14 @@
 #include "d3d11_host.hpp"
 #include "nav_camera.hpp"
 
+#include "core/image_io.hpp"
 #include "core/logger.hpp"
+#include "core/normal_prior_rotation.hpp"
+#include "core/cuda/lanczos_resize/lanczos_resize.hpp"
 #include "core/tensor/internal/cuda_stream_context.hpp"
 #include "training/components/background_sh.hpp"
+#include "training/components/calibration_correction.hpp"
+#include "training/las_prior_sidecar.hpp"
 #include "training/metrics/metrics.hpp"
 #include "training/rasterization/gsplat_rasterizer.hpp"
 #include "training/strategies/istrategy.hpp"
@@ -533,9 +538,11 @@ namespace lfs::gui {
         lfs::core::SplatData* standalone_splat,
         const lfs::core::param::DatasetConfig& ds,
         const lfs::core::param::OptimizationParameters& opt,
+        const lfs::training::LasPriorSidecar* prior_sidecar,
         const RenderSettings& settings,
         const float error_gain,
         const int mask_show_mode,
+        const bool apply_calib_warp,
         const bool reload_gt,
         std::string& error_out) {
         if (!d3d_device || (!viewer_stream_ && !initialize())) {
@@ -613,7 +620,173 @@ namespace lfs::gui {
                         return false;
                     }
                 }
+
+                // Load optional GT depth and normal priors directly from disk without mutating gt_cam caches.
+                out.has_gt_depth = false;
+                out.has_gt_depth_metric = false;
+                out.has_gt_normal = false;
+                out.gt_depth_min_m = 0.0f;
+                out.gt_depth_max_m = 0.0f;
+                out.gt_depth_hw_cuda = lfs::core::Tensor();
+                out.gt_normal_chw_cuda = lfs::core::Tensor();
+
+                if (gt_cam.has_depth()) {
+                    auto [decoded, nat_w, nat_h, nat_ch] = lfs::core::load_image_float(gt_cam.depth_path());
+                    if (decoded && nat_w > 0 && nat_h > 0 && nat_ch >= 1) {
+                        const size_t nat_hw = static_cast<size_t>(nat_w) * static_cast<size_t>(nat_h);
+                        std::vector<float> cpu_depth(nat_hw, 0.0f);
+                        for (size_t i = 0; i < nat_hw; ++i) {
+                            if (nat_ch >= 3) {
+                                cpu_depth[i] = (decoded[i * nat_ch + 0] +
+                                                decoded[i * nat_ch + 1] +
+                                                decoded[i * nat_ch + 2]) *
+                                               (1.0f / 3.0f);
+                            } else {
+                                cpu_depth[i] = decoded[i * nat_ch];
+                            }
+                        }
+                        lfs::core::free_image_float(decoded);
+
+                        if (prior_sidecar && prior_sidecar->metric_aligned &&
+                            !prior_sidecar->metric_depth_ranges.empty()) {
+                            std::string key = gt_cam.image_name();
+                            std::replace(key.begin(), key.end(), '\\', '/');
+                            if (const auto it = prior_sidecar->metric_depth_ranges.find(key);
+                                it != prior_sidecar->metric_depth_ranges.end()) {
+                                const float min_d = it->second.min_distance_m;
+                                const float max_d = it->second.max_distance_m;
+                                if (min_d > 0.0f && max_d > min_d + 1.0e-4f) {
+                                    const float scale = (max_d - min_d) / 0.98f;
+                                    const float shift = min_d - (0.02f / 0.98f) * (max_d - min_d);
+                                    for (float& v : cpu_depth) {
+                                        v = (v > 1.0e-6f) ? (v * scale + shift) : 0.0f;
+                                    }
+                                    out.has_gt_depth_metric = true;
+                                    out.gt_depth_min_m = min_d;
+                                    out.gt_depth_max_m = max_d;
+                                }
+                            }
+                        }
+
+                        lfs::core::CUDAStreamGuard guard(viewer_stream_);
+                        auto d_cuda = lfs::core::Tensor::from_vector(
+                            cpu_depth,
+                            {static_cast<size_t>(nat_h), static_cast<size_t>(nat_w)},
+                            lfs::core::Device::CUDA);
+                        if (d_cuda.stream() != viewer_stream_)
+                            d_cuda.set_stream(viewer_stream_);
+                        if (nat_w != w || nat_h != h) {
+                            d_cuda = lfs::core::resize_depth_prior(d_cuda, h, w, viewer_stream_);
+                        }
+                        out.gt_depth_hw_cuda = d_cuda.contiguous();
+
+                        if (out.tex_gt_depth.ensureSize(d3d_device, w, h)) {
+                            const float* m_ptr = out.mask_hw_cuda.is_valid() ? out.mask_hw_cuda.ptr<float>() : nullptr;
+                            const float gt_near = out.has_gt_depth_metric ? out.gt_depth_min_m : 0.0f;
+                            const float gt_far = out.has_gt_depth_metric ? out.gt_depth_max_m : 1.0f;
+                            cuda_kernels::launch_depth_to_turbo_rgba8(
+                                out.gt_depth_hw_cuda.ptr<float>(),
+                                nullptr,
+                                m_ptr,
+                                out.tex_gt_depth.deviceStagingPtr(),
+                                w,
+                                h,
+                                gt_near,
+                                gt_far,
+                                mask_show_mode,
+                                out.mask_three_band,
+                                viewer_stream_);
+                            if (out.tex_gt_depth.uploadFromStaging(viewer_stream_)) {
+                                out.has_gt_depth = true;
+                            }
+                        }
+                    } else if (decoded) {
+                        lfs::core::free_image_float(decoded);
+                    }
+                }
+
+                if (gt_cam.has_normal()) {
+                    auto [decoded, nat_w, nat_h, nat_ch] = lfs::core::load_image_float(gt_cam.normal_path());
+                    if (decoded && nat_w > 0 && nat_h > 0 && nat_ch >= 3) {
+                        const size_t nat_hw = static_cast<size_t>(nat_w) * static_cast<size_t>(nat_h);
+                        std::vector<float> cpu_norm(nat_hw * 3, 0.0f);
+                        std::vector<uint8_t> valid_px(nat_hw, 0);
+                        for (size_t i = 0; i < nat_hw; ++i) {
+                            const float r = decoded[i * nat_ch + 0];
+                            const float g = decoded[i * nat_ch + 1];
+                            const float b = decoded[i * nat_ch + 2];
+                            if (r > 0.0f || g > 0.0f || b > 0.0f) {
+                                valid_px[i] = 1;
+                                cpu_norm[i] = r * 2.0f - 1.0f;
+                                cpu_norm[nat_hw + i] = g * 2.0f - 1.0f;
+                                cpu_norm[2 * nat_hw + i] = b * 2.0f - 1.0f;
+                            }
+                        }
+                        lfs::core::free_image_float(decoded);
+
+                        lfs::core::Camera::NormalPriorDecode decode{};
+                        if (trainer != nullptr) {
+                            decode = trainer->normalPriorDecode();
+                        } else {
+                            decode.flip_yz =
+                                (opt.normal_loss_space == lfs::core::param::NormalLossSpace::CameraOpenGL &&
+                                 !(prior_sidecar && prior_sidecar->normals_camera_opencv));
+                        }
+                        if (decode.srgb) {
+                            lfs::core::srgb_normal_prior_to_linear_chw(cpu_norm.data(), nat_hw * 3);
+                        }
+                        if (decode.flip_yz) {
+                            lfs::core::flip_normal_prior_yz_chw(cpu_norm.data(), nat_hw);
+                        }
+                        if (const auto rot = lfs::core::normal_prior_rotation(
+                                gt_cam, decode.world_space, decode.world_rotation);
+                            rot.has_value()) {
+                            lfs::core::transform_normal_prior_world_to_camera_chw(cpu_norm.data(), nat_hw, *rot);
+                        }
+                        for (size_t i = 0; i < nat_hw; ++i) {
+                            if (!valid_px[i]) {
+                                cpu_norm[i] = 0.0f;
+                                cpu_norm[nat_hw + i] = 0.0f;
+                                cpu_norm[2 * nat_hw + i] = 0.0f;
+                            }
+                        }
+
+                        lfs::core::CUDAStreamGuard guard(viewer_stream_);
+                        auto n_cuda = lfs::core::Tensor::from_vector(
+                            cpu_norm,
+                            {size_t{3}, static_cast<size_t>(nat_h), static_cast<size_t>(nat_w)},
+                            lfs::core::Device::CUDA);
+                        if (n_cuda.stream() != viewer_stream_)
+                            n_cuda.set_stream(viewer_stream_);
+                        if (nat_w != w || nat_h != h) {
+                            n_cuda = lfs::core::resize_normal_prior(n_cuda, h, w, viewer_stream_);
+                        }
+                        out.gt_normal_chw_cuda = n_cuda.contiguous();
+
+                        if (out.tex_gt_normal.ensureSize(d3d_device, w, h)) {
+                            const float* m_ptr = out.mask_hw_cuda.is_valid() ? out.mask_hw_cuda.ptr<float>() : nullptr;
+                            cuda_kernels::launch_normal_chw_to_rgba8(
+                                out.gt_normal_chw_cuda.ptr<float>(),
+                                nullptr,
+                                m_ptr,
+                                out.tex_gt_normal.deviceStagingPtr(),
+                                w,
+                                h,
+                                mask_show_mode,
+                                out.mask_three_band,
+                                viewer_stream_);
+                            if (out.tex_gt_normal.uploadFromStaging(viewer_stream_)) {
+                                out.has_gt_normal = true;
+                            }
+                        }
+                    } else if (decoded) {
+                        lfs::core::free_image_float(decoded);
+                    }
+                }
             }
+
+            out.depth_vis_near = out.has_gt_depth_metric ? out.gt_depth_min_m : settings.depth_near;
+            out.depth_vis_far = out.has_gt_depth_metric ? out.gt_depth_max_m : settings.depth_far;
 
             const int w = out.width;
             const int h = out.height;
@@ -667,6 +840,9 @@ namespace lfs::gui {
                 w,
                 h,
                 gt_cam.uid());
+            if (!opt.undistort && gt_cam.rolling_shutter().has_value()) {
+                render_cam.set_rolling_shutter(gt_cam.rolling_shutter());
+            }
 
             auto render_with_model = [&](lfs::core::SplatData& mdl, const lfs::training::Trainer* tr) -> bool {
                 lfs::core::CUDAStreamGuard guard(viewer_stream_);
@@ -719,33 +895,137 @@ namespace lfs::gui {
                 }
                 out.render_chw_cuda = rgb.clone();
 
-                // Ensure gt_chw_cuda stream compatibility and compute PSNR / L1 on unmasked pixels
+                // Ensure stream compatibility and optionally apply read-only calibration correction warp
+                out.calib_warp_applied = false;
+                out.gt_warped_chw_cuda = lfs::core::Tensor();
+                out.mask_warped_hw_cuda = lfs::core::Tensor();
+                out.gt_depth_warped_hw_cuda = lfs::core::Tensor();
+                out.gt_normal_warped_chw_cuda = lfs::core::Tensor();
+
                 lfs::core::Tensor gt_on_stream = out.gt_chw_cuda;
-                if (gt_on_stream.stream() != viewer_stream_) {
+                if (gt_on_stream.stream() != viewer_stream_)
                     gt_on_stream = gt_on_stream.clone();
+
+                lfs::core::Tensor mask_on_stream;
+                if (out.mask_hw_cuda.is_valid()) {
+                    mask_on_stream = out.mask_hw_cuda;
+                    if (mask_on_stream.stream() != viewer_stream_)
+                        mask_on_stream = mask_on_stream.clone();
                 }
 
-                lfs::core::Tensor valid_mask;
-                if (out.mask_hw_cuda.is_valid()) {
-                    lfs::core::Tensor mask_on_stream = out.mask_hw_cuda;
-                    if (mask_on_stream.stream() != viewer_stream_) {
-                        mask_on_stream = mask_on_stream.clone();
+                lfs::core::Tensor gt_depth_on_stream;
+                if (out.has_gt_depth && out.gt_depth_hw_cuda.is_valid()) {
+                    gt_depth_on_stream = out.gt_depth_hw_cuda;
+                    if (gt_depth_on_stream.stream() != viewer_stream_)
+                        gt_depth_on_stream = gt_depth_on_stream.clone();
+                }
+
+                lfs::core::Tensor gt_normal_on_stream;
+                if (out.has_gt_normal && out.gt_normal_chw_cuda.is_valid()) {
+                    gt_normal_on_stream = out.gt_normal_chw_cuda;
+                    if (gt_normal_on_stream.stream() != viewer_stream_)
+                        gt_normal_on_stream = gt_normal_on_stream.clone();
+                }
+
+                if (apply_calib_warp && tr != nullptr && opt.calibration_correction) {
+                    const auto* calib = tr->getCalibrationCorrection();
+                    if (calib != nullptr && calib->field().is_valid() && gt_cam.uid() >= 0 &&
+                        static_cast<size_t>(gt_cam.uid()) < calib->field().shape()[0]) {
+                        const auto lens = lfs::training::CalibrationCorrection::lens(
+                            render_cam.camera_model_type(), render_cam.focal_x(), render_cam.focal_y(), w, h);
+                        auto warped = calib->preview_warp(
+                            gt_cam.uid(),
+                            lens.fx,
+                            lens.fy,
+                            gt_on_stream,
+                            out.render_chw_cuda,
+                            mask_on_stream,
+                            gt_depth_on_stream,
+                            gt_normal_on_stream,
+                            lens.wrap,
+                            out.mask_three_band,
+                            viewer_stream_);
+                        if (warped.image.is_valid()) {
+                            out.gt_warped_chw_cuda = std::move(warped.image);
+                            out.mask_warped_hw_cuda = std::move(warped.mask);
+                            out.gt_depth_warped_hw_cuda = std::move(warped.depth);
+                            out.gt_normal_warped_chw_cuda = std::move(warped.normal);
+                            out.calib_warp_applied = true;
+                        }
                     }
+                }
+
+                const lfs::core::Tensor& active_gt = out.calib_warp_applied ? out.gt_warped_chw_cuda : gt_on_stream;
+                const lfs::core::Tensor& active_mask =
+                    (out.calib_warp_applied && out.mask_warped_hw_cuda.is_valid())
+                        ? out.mask_warped_hw_cuda
+                        : mask_on_stream;
+                const lfs::core::Tensor& active_gt_depth =
+                    (out.calib_warp_applied && out.gt_depth_warped_hw_cuda.is_valid())
+                        ? out.gt_depth_warped_hw_cuda
+                        : gt_depth_on_stream;
+                const lfs::core::Tensor& active_gt_normal =
+                    (out.calib_warp_applied && out.gt_normal_warped_chw_cuda.is_valid())
+                        ? out.gt_normal_warped_chw_cuda
+                        : gt_normal_on_stream;
+
+                lfs::core::Tensor valid_mask;
+                if (active_mask.is_valid()) {
                     const float thresh = out.mask_three_band ? 0.45f : 0.5f;
-                    auto cand = (mask_on_stream >= thresh).to(lfs::core::DataType::Float32);
+                    auto cand = (active_mask >= thresh).to(lfs::core::DataType::Float32);
                     const float valid_px = cand.sum().item<float>();
                     if (valid_px > 1.0f) {
                         valid_mask = cand;
-                        const auto diff = (out.render_chw_cuda - gt_on_stream).abs() * valid_mask.unsqueeze(0);
+                        const auto diff = (out.render_chw_cuda - active_gt).abs() * valid_mask.unsqueeze(0);
                         out.mae_l1 = diff.sum().item<float>() / (valid_px * 3.0f);
                     }
                 }
                 if (!valid_mask.is_valid()) {
-                    out.mae_l1 = (out.render_chw_cuda - gt_on_stream).abs().mean().item<float>();
+                    out.mae_l1 = (out.render_chw_cuda - active_gt).abs().mean().item<float>();
                 }
-                out.psnr = lfs::training::PSNR(1.0f).compute(out.render_chw_cuda, gt_on_stream, valid_mask);
+                out.psnr = lfs::training::PSNR(1.0f).compute(out.render_chw_cuda, active_gt, valid_mask);
 
-                const float* m_ptr = out.mask_hw_cuda.is_valid() ? out.mask_hw_cuda.ptr<float>() : nullptr;
+                const float* m_ptr = active_mask.is_valid() ? active_mask.ptr<float>() : nullptr;
+                cuda_kernels::launch_rgb_masked_to_rgba8(
+                    active_gt.ptr<float>(), m_ptr, out.tex_gt.deviceStagingPtr(),
+                    w, h, mask_show_mode, out.mask_three_band, viewer_stream_);
+                if (!out.tex_gt.uploadFromStaging(viewer_stream_))
+                    return false;
+
+                if (out.has_gt_depth && active_gt_depth.is_valid()) {
+                    const float gt_near = out.has_gt_depth_metric ? out.gt_depth_min_m : 0.0f;
+                    const float gt_far = out.has_gt_depth_metric ? out.gt_depth_max_m : 1.0f;
+                    cuda_kernels::launch_depth_to_turbo_rgba8(
+                        active_gt_depth.ptr<float>(),
+                        nullptr,
+                        m_ptr,
+                        out.tex_gt_depth.deviceStagingPtr(),
+                        w,
+                        h,
+                        gt_near,
+                        gt_far,
+                        mask_show_mode,
+                        out.mask_three_band,
+                        viewer_stream_);
+                    if (!out.tex_gt_depth.uploadFromStaging(viewer_stream_))
+                        return false;
+                }
+
+                if (out.has_gt_normal && active_gt_normal.is_valid()) {
+                    cuda_kernels::launch_normal_chw_to_rgba8(
+                        active_gt_normal.ptr<float>(),
+                        nullptr,
+                        m_ptr,
+                        out.tex_gt_normal.deviceStagingPtr(),
+                        w,
+                        h,
+                        mask_show_mode,
+                        out.mask_three_band,
+                        viewer_stream_);
+                    if (!out.tex_gt_normal.uploadFromStaging(viewer_stream_))
+                        return false;
+                }
+
                 cuda_kernels::launch_rgb_masked_to_rgba8(
                     out.render_chw_cuda.ptr<float>(), m_ptr, out.tex_render.deviceStagingPtr(),
                     w, h, mask_show_mode, out.mask_three_band, viewer_stream_);
@@ -764,7 +1044,7 @@ namespace lfs::gui {
                     cuda_kernels::launch_depth_to_turbo_rgba8(
                         exp_depth.ptr<float>(), alpha_c.ptr<float>(), m_ptr,
                         out.tex_depth.deviceStagingPtr(), w, h,
-                        settings.depth_near, settings.depth_far, mask_show_mode, out.mask_three_band, viewer_stream_);
+                        out.depth_vis_near, out.depth_vis_far, mask_show_mode, out.mask_three_band, viewer_stream_);
                     if (!out.tex_depth.uploadFromStaging(viewer_stream_))
                         return false;
 
@@ -781,7 +1061,7 @@ namespace lfs::gui {
 
                 cuda_kernels::launch_error_heatmap_rgba8(
                     out.render_chw_cuda.ptr<float>(),
-                    gt_on_stream.ptr<float>(),
+                    active_gt.ptr<float>(),
                     m_ptr,
                     out.tex_error.deviceStagingPtr(),
                     w, h, error_gain, mask_show_mode, out.mask_three_band, viewer_stream_);
@@ -834,10 +1114,22 @@ namespace lfs::gui {
             return false;
         try {
             lfs::core::CUDAStreamGuard guard(viewer_stream_);
-            const float* m_ptr = cap.mask_hw_cuda.is_valid() ? cap.mask_hw_cuda.ptr<float>() : nullptr;
+            const auto& gt_t = (cap.calib_warp_applied && cap.gt_warped_chw_cuda.is_valid())
+                                   ? cap.gt_warped_chw_cuda
+                                   : cap.gt_chw_cuda;
+            const auto& mask_t = (cap.calib_warp_applied && cap.mask_warped_hw_cuda.is_valid())
+                                     ? cap.mask_warped_hw_cuda
+                                     : cap.mask_hw_cuda;
+            const auto& gt_depth_t = (cap.calib_warp_applied && cap.gt_depth_warped_hw_cuda.is_valid())
+                                         ? cap.gt_depth_warped_hw_cuda
+                                         : cap.gt_depth_hw_cuda;
+            const auto& gt_normal_t = (cap.calib_warp_applied && cap.gt_normal_warped_chw_cuda.is_valid())
+                                          ? cap.gt_normal_warped_chw_cuda
+                                          : cap.gt_normal_chw_cuda;
+            const float* m_ptr = mask_t.is_valid() ? mask_t.ptr<float>() : nullptr;
             if (cap.tex_gt.ensureSize(d3d_device, cap.width, cap.height)) {
                 cuda_kernels::launch_rgb_masked_to_rgba8(
-                    cap.gt_chw_cuda.ptr<float>(), m_ptr, cap.tex_gt.deviceStagingPtr(),
+                    gt_t.ptr<float>(), m_ptr, cap.tex_gt.deviceStagingPtr(),
                     cap.width, cap.height, mask_show_mode, cap.mask_three_band, viewer_stream_);
                 if (!cap.tex_gt.uploadFromStaging(viewer_stream_)) {
                     error_out = "Failed to update GT mask overlay";
@@ -854,11 +1146,11 @@ namespace lfs::gui {
                     return false;
                 }
             }
-            if (cap.has_render && cap.render_chw_cuda.is_valid() && cap.gt_chw_cuda.is_valid() &&
+            if (cap.has_render && cap.render_chw_cuda.is_valid() && gt_t.is_valid() &&
                 cap.tex_error.ensureSize(d3d_device, cap.width, cap.height)) {
                 cuda_kernels::launch_error_heatmap_rgba8(
                     cap.render_chw_cuda.ptr<float>(),
-                    cap.gt_chw_cuda.ptr<float>(),
+                    gt_t.ptr<float>(),
                     m_ptr,
                     cap.tex_error.deviceStagingPtr(),
                     cap.width,
@@ -872,8 +1164,48 @@ namespace lfs::gui {
                     return false;
                 }
             }
+            if (cap.has_gt_depth && gt_depth_t.is_valid() &&
+                cap.tex_gt_depth.ensureSize(d3d_device, cap.width, cap.height)) {
+                const float gt_near = cap.has_gt_depth_metric ? cap.gt_depth_min_m : 0.0f;
+                const float gt_far = cap.has_gt_depth_metric ? cap.gt_depth_max_m : 1.0f;
+                cuda_kernels::launch_depth_to_turbo_rgba8(
+                    gt_depth_t.ptr<float>(),
+                    nullptr,
+                    m_ptr,
+                    cap.tex_gt_depth.deviceStagingPtr(),
+                    cap.width,
+                    cap.height,
+                    gt_near,
+                    gt_far,
+                    mask_show_mode,
+                    cap.mask_three_band,
+                    viewer_stream_);
+                if (!cap.tex_gt_depth.uploadFromStaging(viewer_stream_)) {
+                    error_out = "Failed to update GT depth mask overlay";
+                    return false;
+                }
+            }
+            if (cap.has_gt_normal && gt_normal_t.is_valid() &&
+                cap.tex_gt_normal.ensureSize(d3d_device, cap.width, cap.height)) {
+                cuda_kernels::launch_normal_chw_to_rgba8(
+                    gt_normal_t.ptr<float>(),
+                    nullptr,
+                    m_ptr,
+                    cap.tex_gt_normal.deviceStagingPtr(),
+                    cap.width,
+                    cap.height,
+                    mask_show_mode,
+                    cap.mask_three_band,
+                    viewer_stream_);
+                if (!cap.tex_gt_normal.uploadFromStaging(viewer_stream_)) {
+                    error_out = "Failed to update GT normal mask overlay";
+                    return false;
+                }
+            }
             if (cap.has_render && cap.depth_hw_cuda.is_valid() && cap.alpha_hw_cuda.is_valid() &&
                 cap.tex_depth.ensureSize(d3d_device, cap.width, cap.height)) {
+                const float vis_near = cap.has_gt_depth_metric ? cap.depth_vis_near : depth_near;
+                const float vis_far = cap.has_gt_depth_metric ? cap.depth_vis_far : depth_far;
                 cuda_kernels::launch_depth_to_turbo_rgba8(
                     cap.depth_hw_cuda.ptr<float>(),
                     cap.alpha_hw_cuda.ptr<float>(),
@@ -881,8 +1213,8 @@ namespace lfs::gui {
                     cap.tex_depth.deviceStagingPtr(),
                     cap.width,
                     cap.height,
-                    depth_near,
-                    depth_far,
+                    vis_near,
+                    vis_far,
                     mask_show_mode,
                     cap.mask_three_band,
                     viewer_stream_);
@@ -935,10 +1267,16 @@ namespace lfs::gui {
         }
         try {
             lfs::core::CUDAStreamGuard guard(viewer_stream_);
-            const float* m_ptr = cap.mask_hw_cuda.is_valid() ? cap.mask_hw_cuda.ptr<float>() : nullptr;
+            const auto& gt_t = (cap.calib_warp_applied && cap.gt_warped_chw_cuda.is_valid())
+                                   ? cap.gt_warped_chw_cuda
+                                   : cap.gt_chw_cuda;
+            const auto& mask_t = (cap.calib_warp_applied && cap.mask_warped_hw_cuda.is_valid())
+                                     ? cap.mask_warped_hw_cuda
+                                     : cap.mask_hw_cuda;
+            const float* m_ptr = mask_t.is_valid() ? mask_t.ptr<float>() : nullptr;
             cuda_kernels::launch_error_heatmap_rgba8(
                 cap.render_chw_cuda.ptr<float>(),
-                cap.gt_chw_cuda.ptr<float>(),
+                gt_t.ptr<float>(),
                 m_ptr,
                 cap.tex_error.deviceStagingPtr(),
                 cap.width,

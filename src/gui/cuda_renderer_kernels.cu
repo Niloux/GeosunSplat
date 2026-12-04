@@ -112,8 +112,8 @@ namespace lfs::gui::cuda_kernels {
             float r = bg_r;
             float g = bg_g;
             float b = bg_b;
-            if (a > 1e-4f) {
-                const float d = depth_hw[idx];
+            const float d = depth_hw[idx];
+            if (a > 1e-4f && isfinite(d) && d > 1e-6f) {
                 const float t = (d - near_d) * inv_range;
                 const float3 col = turbo_colormap(t);
                 r = col.x * a + bg_r * (1.0f - a);
@@ -153,15 +153,15 @@ namespace lfs::gui::cuda_kernels {
                 float ny = normal_chw[hw + idx];
                 float nz = normal_chw[2 * hw + idx];
                 const float len = sqrtf(nx * nx + ny * ny + nz * nz);
-                if (len > 1e-6f) {
+                if (len > 1e-4f) {
                     const float inv_l = 1.0f / len;
                     nx *= inv_l;
                     ny *= inv_l;
                     nz *= inv_l;
+                    r = (nx * 0.5f + 0.5f) * a + bg_r * (1.0f - a);
+                    g = (-ny * 0.5f + 0.5f) * a + bg_g * (1.0f - a);
+                    b = (-nz * 0.5f + 0.5f) * a + bg_b * (1.0f - a);
                 }
-                r = (nx * 0.5f + 0.5f) * a + bg_r * (1.0f - a);
-                g = (-ny * 0.5f + 0.5f) * a + bg_g * (1.0f - a);
-                b = (-nz * 0.5f + 0.5f) * a + bg_b * (1.0f - a);
             }
             if (apply_mask_overlay_rgb(r, g, b, mask_hw, idx, mask_show_mode, three_band)) {
                 out_rgba[idx] = make_uchar4(17, 18, 20, 255);

@@ -191,57 +191,6 @@ namespace lfs::gui {
         bool open_defaults_confirm = false;
         ImGui::BeginDisabled(lock_training_params);
 
-        // Quick preset strip (shown when not filtering)
-        if (!filtering) {
-            ImGui::Spacing();
-            const float avail_w = ImGui::GetContentRegionAvail().x;
-            const float gap = ImGui::GetStyle().ItemSpacing.x * 0.75f;
-            const float btn_w = (avail_w - gap * 2.0f) / 3.0f;
-            const int active_preset = (opt.iterations == 7000) ? 0
-                                                               : (opt.iterations == def_opt.iterations ? 1
-                                                                                                      : (opt.iterations == 50000 ? 2 : -1));
-            auto drawPresetBtn = [&](const int idx, const char* lbl, const size_t target_iters) {
-                const bool sel = (active_preset == idx);
-                if (sel) {
-                    ImGui::PushStyleColor(ImGuiCol_Button, theme::colors::kAccentMuted);
-                    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, theme::colors::kAccentMuted);
-                    ImGui::PushStyleColor(ImGuiCol_Text, theme::colors::kAccentHover);
-                }
-                const bool clicked = ImGui::Button(lbl, ImVec2(btn_w, 0.0f));
-                if (sel)
-                    ImGui::PopStyleColor(3);
-                if (clicked) {
-                    if (idx == 0) {
-                        opt.iterations = 7000;
-                        opt.stop_refine = 4500;
-                        opt.grow_until_iter = 4500;
-                        opt.eval_steps = {3500, 7000};
-                        opt.save_steps = {7000};
-                    } else if (idx == 1) {
-                        opt.iterations = def_opt.iterations;
-                        opt.stop_refine = def_opt.stop_refine;
-                        opt.grow_until_iter = def_opt.grow_until_iter;
-                        opt.eval_steps = def_opt.eval_steps;
-                        opt.save_steps = def_opt.save_steps;
-                    } else {
-                        opt.iterations = target_iters;
-                        opt.stop_refine = 30000;
-                        opt.grow_until_iter = 30000;
-                        opt.eval_steps = {7000, 30000, 50000};
-                        opt.save_steps = {30000, 50000};
-                    }
-                    steps_synced_ = false;
-                }
-            };
-            ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(gap, ImGui::GetStyle().ItemSpacing.y));
-            drawPresetBtn(0, "快速 7k", 7000);
-            ImGui::SameLine();
-            drawPresetBtn(1, "均衡 30k", 30000);
-            ImGui::SameLine();
-            drawPresetBtn(2, "精修 50k", 50000);
-            ImGui::PopStyleVar();
-        }
-
         auto beginSection = [&](
                                 const char* sec_id,
                                 const char* title,
@@ -1201,7 +1150,7 @@ namespace lfs::gui {
             drawSimpleRow("3D 坐标轴 Gizmo", "在视口右下角显示交互式 3D 方向轴", dpi_scale, [&]() {
                 theme::toggleSwitch("##show_gizmo", &show_gizmo);
             });
-            drawSimpleRow("视口性能 HUD", "在视口左上角显示分辨率与帧耗时", dpi_scale, [&]() {
+            drawSimpleRow("视口性能 HUD", "在视口左上角显示分辨率、渲染耗时、等效帧率与显存占用", dpi_scale, [&]() {
                 theme::toggleSwitch("##show_hud", &show_hud);
             });
             ImGui::EndTable();
