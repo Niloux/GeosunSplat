@@ -955,7 +955,20 @@ TEST(ArgumentParserTest, NoPpispExifExposureDisablesSeed) {
     auto default_parsed =
         lfs::core::args::parse_args_and_params(static_cast<int>(std::size(default_argv)), default_argv);
     ASSERT_TRUE(default_parsed.has_value()) << default_parsed.error();
-    EXPECT_TRUE((*default_parsed)->optimization.ppisp_exposure_from_exif);
+    EXPECT_FALSE((*default_parsed)->optimization.ppisp_exposure_from_exif);
+
+    const char* on_argv[] = {
+        "LichtFeld-Studio",
+        "--headless",
+        "--data-path",
+        data_path.c_str(),
+        "--output-path",
+        output_path.c_str(),
+        "--ppisp-exif-exposure"};
+    auto on_parsed =
+        lfs::core::args::parse_args_and_params(static_cast<int>(std::size(on_argv)), on_argv);
+    ASSERT_TRUE(on_parsed.has_value()) << on_parsed.error();
+    EXPECT_TRUE((*on_parsed)->optimization.ppisp_exposure_from_exif);
 
     const char* argv[] = {
         "LichtFeld-Studio",
@@ -964,6 +977,7 @@ TEST(ArgumentParserTest, NoPpispExifExposureDisablesSeed) {
         data_path.c_str(),
         "--output-path",
         output_path.c_str(),
+        "--ppisp-exif-exposure",
         "--no-ppisp-exif-exposure"};
     auto parsed = lfs::core::args::parse_args_and_params(static_cast<int>(std::size(argv)), argv);
     ASSERT_TRUE(parsed.has_value()) << parsed.error();

@@ -28,10 +28,11 @@ namespace lfs::training {
         constexpr uint32_t CHECKPOINT_MAGIC = 0x4C465050; // "LFPP"
         constexpr uint32_t CHECKPOINT_MIN_VERSION = 2;
         constexpr uint32_t CHECKPOINT_VERSION = 4;
-        constexpr uint32_t CONFIG_SCHEMA_VERSION = 3;
+        constexpr uint32_t CONFIG_SCHEMA_VERSION = 4;
         constexpr uint32_t CONFIG_SCHEMA_V1_BYTES = 76;
         constexpr uint32_t CONFIG_SCHEMA_V2_BYTES = 80;
         constexpr uint32_t CONFIG_SCHEMA_V3_BYTES = 92;
+        constexpr uint32_t CONFIG_SCHEMA_V4_BYTES = 96;
 
         struct LegacyConfigV2 {
             double lr;
@@ -55,7 +56,7 @@ namespace lfs::training {
             // Schema v1 is append-only. Bump the schema version and append fields;
             // payload size lets older readers skip the suffix and retain defaults.
             write_little_endian(os, CONFIG_SCHEMA_VERSION, "PPISP config schema");
-            write_little_endian(os, CONFIG_SCHEMA_V3_BYTES, "PPISP config size");
+            write_little_endian(os, CONFIG_SCHEMA_V4_BYTES, "PPISP config size");
             write_little_endian(os, config.lr, "PPISP config lr");
             write_little_endian(os, config.beta1, "PPISP config beta1");
             write_little_endian(os, config.beta2, "PPISP config beta2");
@@ -73,6 +74,8 @@ namespace lfs::training {
             write_little_endian(os, config.vig_alpha_l2, "PPISP config vig_alpha_l2");
             write_little_endian(os, config.exposure_prior, "PPISP config exposure_prior");
             write_little_endian(os, config.color_l2, "PPISP config color_l2");
+            write_little_endian(os, static_cast<int32_t>(config.train_vignetting ? 1 : 0),
+                                "PPISP config train_vignetting");
         }
 
         [[nodiscard]] PPISP::Config deserialize_config(std::istream& is) {
@@ -116,6 +119,12 @@ namespace lfs::training {
                 config.exposure_prior = read_little_endian<float>(is, "PPISP config exposure_prior");
                 config.color_l2 = read_little_endian<float>(is, "PPISP config color_l2");
                 consumed = CONFIG_SCHEMA_V3_BYTES;
+            }
+            if (payload_bytes >= CONFIG_SCHEMA_V4_BYTES) {
+                const int32_t train_vignetting =
+                    read_little_endian<int32_t>(is, "PPISP config train_vignetting");
+                config.train_vignetting = train_vignetting != 0;
+                consumed = CONFIG_SCHEMA_V4_BYTES;
             }
             config_serialization_detail::skip_bytes(
                 is, payload_bytes - consumed, "PPISP config");
@@ -1014,10 +1023,12 @@ namespace lfs::training {
             const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
             LFS_CUDA_CHECK(cudaMemsetAsync(
                 vig_reg_loss_.ptr<float>(), 0, sizeof(float), stream));
-            kernels::launch_ppisp_vignetting_reg(
-                vignetting_params_.ptr<float>(), nullptr, vig_reg_loss_.ptr<float>(),
-                num_cameras_, config_.vig_center, config_.vig_channel, config_.vig_non_pos,
-                stream, config_.vig_alpha_l2);
+            if (config_.train_vignetting) {
+                kernels::launch_ppisp_vignetting_reg(
+                    vignetting_params_.ptr<float>(), nullptr, vig_reg_loss_.ptr<float>(),
+                    num_cameras_, config_.vig_center, config_.vig_channel, config_.vig_non_pos,
+                    stream, config_.vig_alpha_l2);
+            }
             if ((config_.exposure_prior > 0.0f && has_exif_prior_) || config_.color_l2 > 0.0f) {
                 kernels::launch_ppisp_frame_reg(
                     exposure_params_.ptr<float>(), nullptr,
@@ -1058,7 +1069,7 @@ namespace lfs::training {
 
         // Vignetting layout: [num_cameras * 3 * 5] = [cam][channel][cx, cy, alpha0, alpha1, alpha2]
         // 2. Vignetting center loss: mean(cx^2 + cy^2)
-        if (config_.vig_center > 0.0f) {
+        if (config_.train_vignetting && config_.vig_center > 0.0f) {
             float vig_center_sum = 0.0f;
             for (int cam = 0; cam < num_cameras_; ++cam) {
                 for (int ch = 0; ch < 3; ++ch) {
@@ -1072,7 +1083,7 @@ namespace lfs::training {
         }
 
         // 3. Vignetting non-positivity and L2 penalties
-        if (config_.vig_non_pos > 0.0f || config_.vig_alpha_l2 > 0.0f) {
+        if (config_.train_vignetting && (config_.vig_non_pos > 0.0f || config_.vig_alpha_l2 > 0.0f)) {
             float vig_non_pos_sum = 0.0f;
             float vig_alpha_l2_sum = 0.0f;
             for (int cam = 0; cam < num_cameras_; ++cam) {
@@ -1095,7 +1106,7 @@ namespace lfs::training {
         }
 
         // 4. Vignetting channel variance: mean(var(vig, dim=channel))
-        if (config_.vig_channel > 0.0f) {
+        if (config_.train_vignetting && config_.vig_channel > 0.0f) {
             float vig_var_sum = 0.0f;
             for (int cam = 0; cam < num_cameras_; ++cam) {
                 // For each of the 5 param indices, compute variance across 3 channels
@@ -1204,10 +1215,12 @@ namespace lfs::training {
         const bool skip_crf = !config_.train_crf || config_.crf_channel <= 0.0f;
         if (skip_mean && skip_crf) {
             const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
-            kernels::launch_ppisp_vignetting_reg(
-                vignetting_params_.ptr<float>(), vignetting_grad_.ptr<float>(), nullptr,
-                num_cameras_, config_.vig_center, config_.vig_channel, config_.vig_non_pos,
-                stream, config_.vig_alpha_l2);
+            if (config_.train_vignetting) {
+                kernels::launch_ppisp_vignetting_reg(
+                    vignetting_params_.ptr<float>(), vignetting_grad_.ptr<float>(), nullptr,
+                    num_cameras_, config_.vig_center, config_.vig_channel, config_.vig_non_pos,
+                    stream, config_.vig_alpha_l2);
+            }
             if ((config_.exposure_prior > 0.0f && has_exif_prior_) || config_.color_l2 > 0.0f) {
                 kernels::launch_ppisp_frame_reg(
                     exposure_params_.ptr<float>(), exposure_grad_.ptr<float>(),
@@ -1254,7 +1267,7 @@ namespace lfs::training {
         }
 
         // 2. Vignetting center gradient: d/d(cx,cy) of (cx^2 + cy^2) = 2*cx, 2*cy
-        if (config_.vig_center > 0.0f) {
+        if (config_.train_vignetting && config_.vig_center > 0.0f) {
             const float scale = config_.vig_center * 2.0f / static_cast<float>(num_cameras_ * 3);
             for (int cam = 0; cam < num_cameras_; ++cam) {
                 for (int ch = 0; ch < 3; ++ch) {
@@ -1266,7 +1279,7 @@ namespace lfs::training {
         }
 
         // 3. Vignetting non-positivity and L2 alpha gradients
-        if (config_.vig_non_pos > 0.0f || config_.vig_alpha_l2 > 0.0f) {
+        if (config_.train_vignetting && (config_.vig_non_pos > 0.0f || config_.vig_alpha_l2 > 0.0f)) {
             const float inv_alphas = 1.0f / static_cast<float>(num_cameras_ * 3 * 3);
             const float scale_non_pos = config_.vig_non_pos * inv_alphas;
             const float scale_l2 = config_.vig_alpha_l2 * 2.0f * inv_alphas;
@@ -1287,7 +1300,7 @@ namespace lfs::training {
         }
 
         // 4. Vignetting channel variance gradient
-        if (config_.vig_channel > 0.0f) {
+        if (config_.train_vignetting && config_.vig_channel > 0.0f) {
             const float scale = config_.vig_channel / static_cast<float>(num_cameras_ * 5);
             for (int cam = 0; cam < num_cameras_; ++cam) {
                 for (int p = 0; p < 5; ++p) {
@@ -1436,6 +1449,12 @@ namespace lfs::training {
         const float beta2 = static_cast<float>(config_.beta2);
         const float eps = static_cast<float>(config_.eps);
 
+        kernels::PPISPAdamGroup vig_group{};
+        if (config_.train_vignetting) {
+            vig_group = {vignetting_params_.ptr<float>(), vignetting_exp_avg_.ptr<float>(),
+                         vignetting_exp_avg_sq_.ptr<float>(), vignetting_grad_.ptr<float>(),
+                         static_cast<int>(vignetting_params_.numel())};
+        }
         kernels::PPISPAdamGroup crf_group{};
         if (config_.train_crf) {
             crf_group = {crf_params_.ptr<float>(), crf_exp_avg_.ptr<float>(), crf_exp_avg_sq_.ptr<float>(),
@@ -1450,15 +1469,13 @@ namespace lfs::training {
             const int64_t fstep = frame_steps_[static_cast<size_t>(frame_idx)]++;
             const float f_bc1_rcp = static_cast<float>(1.0 / (1.0 - std::pow(config_.beta1, fstep + 1)));
             const float f_bc2_sqrt_rcp = static_cast<float>(1.0 / std::sqrt(1.0 - std::pow(config_.beta2, fstep + 1)));
-            const double frame_lr_scale = std::clamp(static_cast<double>(num_frames_) / 25.0, 5.0, 40.0);
-            const float frame_lr = static_cast<float>(std::min(0.08, current_lr_ * frame_lr_scale));
+            const double frame_lr_scale = std::clamp(static_cast<double>(num_frames_) / 50.0, 1.0, 10.0);
+            const float frame_lr = static_cast<float>(std::min(0.02, current_lr_ * frame_lr_scale));
             const size_t color_off = static_cast<size_t>(frame_idx) * 8;
             kernels::launch_ppisp_adam_update_batched(
                 {exposure_params_.ptr<float>() + frame_idx, exposure_exp_avg_.ptr<float>() + frame_idx,
                  exposure_exp_avg_sq_.ptr<float>() + frame_idx, exposure_grad_.ptr<float>() + frame_idx, 1},
-                {vignetting_params_.ptr<float>(), vignetting_exp_avg_.ptr<float>(),
-                 vignetting_exp_avg_sq_.ptr<float>(), vignetting_grad_.ptr<float>(),
-                 static_cast<int>(vignetting_params_.numel())},
+                vig_group,
                 {color_params_.ptr<float>() + color_off, color_exp_avg_.ptr<float>() + color_off,
                  color_exp_avg_sq_.ptr<float>() + color_off, color_grad_.ptr<float>() + color_off, 8},
                 crf_group, lr, beta1, beta2, bc1_rcp, bc2_sqrt_rcp, eps, stream,
@@ -1468,9 +1485,7 @@ namespace lfs::training {
         kernels::launch_ppisp_adam_update_batched(
             {exposure_params_.ptr<float>(), exposure_exp_avg_.ptr<float>(), exposure_exp_avg_sq_.ptr<float>(),
              exposure_grad_.ptr<float>(), static_cast<int>(exposure_params_.numel())},
-            {vignetting_params_.ptr<float>(), vignetting_exp_avg_.ptr<float>(),
-             vignetting_exp_avg_sq_.ptr<float>(), vignetting_grad_.ptr<float>(),
-             static_cast<int>(vignetting_params_.numel())},
+            vig_group,
             {color_params_.ptr<float>(), color_exp_avg_.ptr<float>(), color_exp_avg_sq_.ptr<float>(),
              color_grad_.ptr<float>(), static_cast<int>(color_params_.numel())},
             crf_group, lr, beta1, beta2, bc1_rcp, bc2_sqrt_rcp, eps, stream);

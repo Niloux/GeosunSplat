@@ -66,6 +66,7 @@ namespace lfs::training {
         float vig_alpha_l2 = 0.0f;   // L2 penalty on vignetting alpha coefficients
         float exposure_prior = 0.0f; // Affine-invariant L2 anchor to EXIF relative EV prior
         float color_l2 = 0.0f;       // Per-frame L2 penalty on ZCA color latents
+        bool train_vignetting = true; // When false, vignetting stays at zero/identity and is not stepped
     };
 
     /// Full-width row band of a larger image: vignetting is evaluated in full-image
@@ -99,6 +100,8 @@ namespace lfs::training {
         [[nodiscard]] std::optional<float> exif_exposure_mean() const { return exif_exposure_mean_; }
         void set_train_crf(bool train) { config_.train_crf = train; }
         [[nodiscard]] bool train_crf() const { return config_.train_crf; }
+        void set_train_vignetting(bool train) { config_.train_vignetting = train; }
+        [[nodiscard]] bool train_vignetting() const { return config_.train_vignetting; }
 
         /// Per-frame exposure in EV (same units as the optimiser).
         [[nodiscard]] lfs::core::Tensor& exposure_params() { return exposure_params_; }

@@ -517,13 +517,13 @@ namespace {
 
     TEST_F(TrainingParametersTest, PpispExposureFromExifRoundTripsThroughJson) {
         auto params = OptimizationParameters::mrnf_defaults();
-        EXPECT_TRUE(params.ppisp_exposure_from_exif);
-        EXPECT_TRUE(params.to_json().at("ppisp_exposure_from_exif").get<bool>());
+        EXPECT_FALSE(params.ppisp_exposure_from_exif);
+        EXPECT_FALSE(params.to_json().at("ppisp_exposure_from_exif").get<bool>());
 
-        params.ppisp_exposure_from_exif = false;
+        params.ppisp_exposure_from_exif = true;
         const auto json = params.to_json();
-        EXPECT_FALSE(json.at("ppisp_exposure_from_exif").get<bool>());
-        EXPECT_FALSE(OptimizationParameters::from_json(json).ppisp_exposure_from_exif);
+        EXPECT_TRUE(json.at("ppisp_exposure_from_exif").get<bool>());
+        EXPECT_TRUE(OptimizationParameters::from_json(json).ppisp_exposure_from_exif);
     }
 
     TEST_F(TrainingParametersTest, CheckpointRetentionDefaultsAndJsonRoundTrip) {
