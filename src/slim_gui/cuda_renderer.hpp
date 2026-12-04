@@ -63,6 +63,7 @@ namespace lfs::slim {
         bool valid = false;
         bool has_render = false;
         bool has_mask = false;
+        bool mask_three_band = false;
         int width = 0;
         int height = 0;
         float psnr = 0.0f;
@@ -87,6 +88,7 @@ namespace lfs::slim {
             valid = false;
             has_render = false;
             has_mask = false;
+            mask_three_band = false;
             width = 0;
             height = 0;
             psnr = 0.0f;
@@ -143,6 +145,7 @@ namespace lfs::slim {
             std::string& error_out);
 
         // Render GT / Render / Depth / Normal / Error / Mask textures for ImageCompare.
+        // mask_show_mode: 0 = Dim excluded pixels, 1 = Unmarked raw RGB, 2 = Hide excluded pixels.
         bool renderCameraCompare(
             ID3D11Device* d3d_device,
             CompareCapture& out,
@@ -153,7 +156,15 @@ namespace lfs::slim {
             const lfs::core::param::OptimizationParameters& opt,
             const RenderSettings& settings,
             float error_gain,
+            int mask_show_mode,
             bool reload_gt,
+            std::string& error_out);
+
+        // Re-tint GT & Render textures when mask display mode changes without re-rasterizing.
+        bool reapplyMaskOverlay(
+            ID3D11Device* d3d_device,
+            CompareCapture& cap,
+            int mask_show_mode,
             std::string& error_out);
 
         // Recompute Error Heatmap texture only when gain changes without re-rasterizing.

@@ -9,59 +9,76 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
+#include <filesystem>
 #include <format>
 
 namespace lfs::slim {
 
     namespace {
-        constexpr const char* kChannelNames[] = {
-            "GT 原图",
-            "Render 渲染",
-            "深度图 (Turbo)",
-            "法线图",
-            "误差热图 (L1)",
-            "Mask 遮罩",
+        constexpr float kBlendSweepHz = 2.5f;
+
+        const char* kBlendPairs[][2] = {
+            {"GT 原图", "Render 渲染"},
+            {"GT 原图", "误差热图"},
+            {"Render 渲染", "误差热图"},
+            {"Render 渲染", "深度图"},
+            {"Render 渲染", "法线图"},
         };
 
-        const char* channelLabel(const CompareChannel ch) {
-            const int idx = std::clamp(static_cast<int>(ch), 0, 5);
-            return kChannelNames[idx];
+        std::string blendPairLabel(const int pair) {
+            return std::format("{} <-> {}", kBlendPairs[pair][0], kBlendPairs[pair][1]);
         }
 
-        void computeFittedRect(
-            const ImVec2 canvas_min,
-            const ImVec2 canvas_max,
-            const int img_w,
-            const int img_h,
-            const float zoom,
-            const ImVec2 pan,
-            ImVec2& out_min,
-            ImVec2& out_max) {
-            const float cw = std::max(1.0f, canvas_max.x - canvas_min.x);
-            const float ch = std::max(1.0f, canvas_max.y - canvas_min.y);
-            const float iw = static_cast<float>(std::max(1, img_w));
-            const float ih = static_cast<float>(std::max(1, img_h));
+        // Spirula-style smooth track slider with midpoint notch and circular knob.
+        void drawBlendSlider(float* amount, const float width, const float dpi_scale) {
+            const ImVec2 p = ImGui::GetCursorScreenPos();
+            const float h = ImGui::GetFrameHeight();
+            const float cy = p.y + h * 0.5f;
+            const float cx = p.x + width * 0.5f;
+            ImDrawList* dl = ImGui::GetWindowDrawList();
+            const ImU32 track = ImGui::GetColorU32(ImGuiCol_TextDisabled);
+            dl->AddLine(ImVec2(p.x + h * 0.5f, cy), ImVec2(p.x + width - h * 0.5f, cy),
+                         track, 2.0f * dpi_scale);
+            dl->AddLine(ImVec2(cx, cy - 4.0f * dpi_scale), ImVec2(cx, cy + 4.0f * dpi_scale), track);
 
-            const float base_scale = std::min(cw / iw, ch / ih);
-            const float disp_w = iw * base_scale * zoom;
-            const float disp_h = ih * base_scale * zoom;
-
-            const ImVec2 center(
-                (canvas_min.x + canvas_max.x) * 0.5f + pan.x * disp_w,
-                (canvas_min.y + canvas_max.y) * 0.5f + pan.y * disp_h);
-            out_min = ImVec2(center.x - disp_w * 0.5f, center.y - disp_h * 0.5f);
-            out_max = ImVec2(center.x + disp_w * 0.5f, center.y + disp_h * 0.5f);
+            for (const ImGuiCol col : {ImGuiCol_FrameBg, ImGuiCol_FrameBgHovered, ImGuiCol_FrameBgActive})
+                ImGui::PushStyleColor(col, ImVec4(0, 0, 0, 0));
+            ImGui::PushStyleVar(ImGuiStyleVar_GrabMinSize, h - 4.0f);
+            ImGui::PushStyleVar(ImGuiStyleVar_GrabRounding, h * 0.5f);
+            ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 0.0f);
+            ImGui::SetNextItemWidth(width);
+            ImGui::SliderFloat("##blendamount", amount, 0.0f, 100.0f, "",
+                               ImGuiSliderFlags_NoInput | ImGuiSliderFlags_NoRoundToFormat);
+            ImGui::PopStyleVar(3);
+            ImGui::PopStyleColor(3);
+            if (ImGui::IsItemHovered() || ImGui::IsItemActive())
+                ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
         }
 
-        void drawPillBadge(ImDrawList* dl, const ImVec2 pos, const char* text, const ImU32 accent_col = 0) {
-            if (!dl || !text || text[0] == '\0')
-                return;
-            const ImVec2 tsz = ImGui::CalcTextSize(text);
-            const ImVec2 pad(8.0f, 3.0f);
-            const ImVec2 p1(pos.x + tsz.x + pad.x * 2.0f, pos.y + tsz.y + pad.y * 2.0f);
-            dl->AddRectFilled(pos, p1, IM_COL32(17, 18, 20, 210), 4.0f);
-            dl->AddRect(pos, p1, accent_col ? accent_col : IM_COL32(75, 85, 99, 180), 4.0f);
-            dl->AddText(ImVec2(pos.x + pad.x, pos.y + pad.y), IM_COL32(238, 240, 244, 255), text);
+        // Optimal grid packing (adapted from Spirula Studio's ImageCompare::plan_grid).
+        struct GridPlan {
+            int cols = 1;
+            int rows = 1;
+            float cell_w = 100.0f;
+            float cell_h = 100.0f;
+        };
+
+        GridPlan planGrid(const int count, const ImVec2& avail, const float aspect,
+                          const ImVec2& spacing, const ImVec2& chrome) {
+            GridPlan best{};
+            float best_score = -1e30f;
+            for (int cols = 1; cols <= count; ++cols) {
+                const int rows = (count + cols - 1) / cols;
+                const float cw = (avail.x - spacing.x * (cols - 1)) / cols;
+                const float ch = (avail.y - spacing.y * (rows - 1)) / rows;
+                const float pic_h = std::min((cw - chrome.x) / std::max(aspect, 0.1f), ch - chrome.y);
+                if (pic_h > best_score) {
+                    best_score = pic_h;
+                    best = GridPlan{cols, rows, cw, ch};
+                }
+            }
+            return best;
         }
     } // namespace
 
@@ -73,40 +90,27 @@ namespace lfs::slim {
         }
     }
 
+    void ImageComparePanel::selectCamera(const int new_idx) {
+        if (new_idx != selected_cam_idx_) {
+            selected_cam_idx_ = new_idx;
+            need_gt_reload_ = true;
+            needs_refresh_ = true;
+        }
+    }
+
     void ImageComparePanel::resetResources() {
         capture_.reset();
         needs_refresh_ = true;
         need_gt_reload_ = true;
     }
 
-    void ImageComparePanel::resetPanZoom() noexcept {
+    void ImageComparePanel::resetZoom() noexcept {
         zoom_ = 1.0f;
-        pan_ = ImVec2(0.0f, 0.0f);
-    }
-
-    const CudaD3D11Texture* ImageComparePanel::textureForChannel(const CompareChannel ch) const {
-        switch (ch) {
-        case CompareChannel::GT:
-            return capture_.tex_gt.valid() ? &capture_.tex_gt : nullptr;
-        case CompareChannel::Render:
-            return capture_.tex_render.valid() ? &capture_.tex_render : nullptr;
-        case CompareChannel::Depth:
-            return capture_.tex_depth.valid() ? &capture_.tex_depth : nullptr;
-        case CompareChannel::Normal:
-            return capture_.tex_normal.valid() ? &capture_.tex_normal : nullptr;
-        case CompareChannel::Error:
-            return capture_.tex_error.valid() ? &capture_.tex_error : nullptr;
-        case CompareChannel::Mask:
-            return capture_.has_mask && capture_.tex_mask.valid() ? &capture_.tex_mask : nullptr;
-        }
-        return nullptr;
+        cx_ = 0.5f;
+        cy_ = 0.5f;
     }
 
     const CudaD3D11Texture* ImageComparePanel::primaryExportTexture() const {
-        if (layout_mode_ == 0) {
-            if (const auto* right = textureForChannel(split_right_))
-                return right;
-        }
         if (capture_.tex_render.valid())
             return &capture_.tex_render;
         if (capture_.tex_gt.valid())
@@ -122,14 +126,302 @@ namespace lfs::slim {
         for (int tries = 0; tries < n; ++tries) {
             cur = (cur + delta % n + n) % n;
             if (!only_val_ || cams[cur].is_val) {
-                if (cur != selected_cam_idx_) {
-                    selected_cam_idx_ = cur;
-                    need_gt_reload_ = true;
-                    needs_refresh_ = true;
-                }
+                selectCamera(cur);
                 return;
             }
         }
+    }
+
+    void ImageComparePanel::drawToolbar(
+        SlimSession& session, const RenderSettings& /*render_settings*/, const float dpi_scale) {
+        const auto& cams = session.cameras();
+        const int n = static_cast<int>(cams.size());
+        const ImGuiStyle& st = ImGui::GetStyle();
+        const float row_w = ImGui::GetContentRegionAvail().x;
+        float row_used = 0.0f;
+
+        auto place = [&](const float w) {
+            if (row_used > 0.0f && row_used + st.ItemSpacing.x + w <= row_w) {
+                ImGui::SameLine();
+                row_used += st.ItemSpacing.x + w;
+            } else {
+                row_used = w;
+            }
+        };
+        auto check_w = [&](const char* lbl) {
+            return ImGui::GetFrameHeight() + st.ItemInnerSpacing.x + ImGui::CalcTextSize(lbl).x;
+        };
+
+        // 1. Camera picker (<, >, slider i/N, searchable combo, only-val)
+        place(ImGui::GetFrameHeight() * 2.0f + st.ItemSpacing.x);
+        ImGui::BeginDisabled(n <= 1);
+        if (theme::iconButton("##CmpPrev", theme::IconType::Prev, "上一张相机 (← / [)"))
+            stepCamera(cams, -1);
+        ImGui::SameLine();
+        if (theme::iconButton("##CmpNext", theme::IconType::Next, "下一张相机 (→ / ])"))
+            stepCamera(cams, 1);
+        ImGui::EndDisabled();
+
+        char fmt[32];
+        std::snprintf(fmt, sizeof(fmt), "%%d / %d", std::max(n, 1));
+        int one_based = selected_cam_idx_ + 1;
+        const float slider_w = 150.0f * dpi_scale;
+        place(slider_w);
+        ImGui::SetNextItemWidth(slider_w);
+        if (ImGui::SliderInt("##CamIdxSlider", &one_based, 1, std::max(n, 1), fmt)) {
+            selectCamera(std::clamp(one_based - 1, 0, std::max(0, n - 1)));
+        }
+
+        const float combo_w = 210.0f * dpi_scale;
+        place(combo_w);
+        ImGui::SetNextItemWidth(combo_w);
+        const std::string cur_label = (selected_cam_idx_ < n)
+                                          ? std::format("{} {}", cams[selected_cam_idx_].is_val ? "[Val]" : "",
+                                                        std::filesystem::path(cams[selected_cam_idx_].name).filename().string())
+                                          : "";
+        if (ImGui::BeginCombo("##CmpCamName", cur_label.c_str(), ImGuiComboFlags_HeightLarge)) {
+            ImGui::SetNextItemWidth(-1.0f);
+            ImGui::InputTextWithHint("##CmpFilter", "搜索相机文件名...", cam_filter_, sizeof(cam_filter_));
+            std::vector<int> hits;
+            hits.reserve(cams.size());
+            for (int i = 0; i < n; ++i) {
+                if (only_val_ && !cams[i].is_val)
+                    continue;
+                if (cam_filter_[0] != '\0' && cams[i].name.find(cam_filter_) == std::string::npos)
+                    continue;
+                hits.push_back(i);
+            }
+            ImGui::BeginChild("##CmpCamList", ImVec2(0.0f, 250.0f * dpi_scale));
+            ImGuiListClipper clip;
+            clip.Begin(static_cast<int>(hits.size()));
+            while (clip.Step()) {
+                for (int r = clip.DisplayStart; r < clip.DisplayEnd; ++r) {
+                    const int i = hits[r];
+                    const std::string lbl = std::format("#{:<4d} {} {}", i, cams[i].is_val ? "[Val]" : "     ",
+                                                        std::filesystem::path(cams[i].name).filename().string());
+                    if (ImGui::Selectable(lbl.c_str(), i == selected_cam_idx_)) {
+                        selectCamera(i);
+                        ImGui::CloseCurrentPopup();
+                    }
+                }
+            }
+            clip.End();
+            ImGui::EndChild();
+            ImGui::EndCombo();
+        }
+
+        if (session.valCameraCount() > 0) {
+            place(check_w("仅 Val"));
+            ImGui::Checkbox("仅 Val", &only_val_);
+        }
+
+        // 2. Separate vs Blend radio toggle
+        place(check_w("并排"));
+        if (ImGui::RadioButton("并排", !blend_mode_))
+            blend_mode_ = false;
+        place(check_w("融合"));
+        if (ImGui::RadioButton("融合", blend_mode_))
+            blend_mode_ = true;
+
+        // 3. Mask visibility (Dim / Unmarked / Hide) when camera has a mask
+        if (capture_.has_mask) {
+            const float mw = 110.0f * dpi_scale;
+            place(mw);
+            ImGui::SetNextItemWidth(mw);
+            constexpr const char* kMaskOpts[] = {"暗化遮罩", "不标记", "隐藏遮罩"};
+            if (ImGui::Combo("##CmpMaskShow", &mask_show_mode_, kMaskOpts, IM_ARRAYSIZE(kMaskOpts))) {
+                need_mask_reapply_ = true;
+            }
+        }
+
+        // 4. PPISP color match toggle when trainer has PPISP
+        if (session.stats().has_ppisp) {
+            place(check_w("外观匹配"));
+            if (ImGui::Checkbox("外观匹配", &apply_ppisp_))
+                needs_refresh_ = true;
+        }
+
+        // 5. Channel toggles (Separate) or Pair + Blend Slider + Play (Blend)
+        if (!blend_mode_) {
+            place(check_w("误差图"));
+            ImGui::Checkbox("误差图", &show_error_);
+            place(check_w("深度图"));
+            ImGui::Checkbox("深度图", &show_depth_);
+            place(check_w("法线图"));
+            ImGui::Checkbox("法线图", &show_normal_);
+        } else {
+            const float pw = 175.0f * dpi_scale;
+            place(pw);
+            ImGui::SetNextItemWidth(pw);
+            if (ImGui::BeginCombo("##CmpBlendPair", blendPairLabel(blend_pair_).c_str())) {
+                for (int i = 0; i < static_cast<int>(BlendPair::Count); ++i) {
+                    if (ImGui::Selectable(blendPairLabel(i).c_str(), i == blend_pair_))
+                        blend_pair_ = i;
+                }
+                ImGui::EndCombo();
+            }
+
+            const int right_pct = static_cast<int>(std::lround(blend_amount_[blend_pair_]));
+            const int left_pct = 100 - right_pct;
+            const std::string left_str = std::format("{} {}%", kBlendPairs[blend_pair_][0], left_pct);
+            const std::string right_str = std::format("{}% {}", right_pct, kBlendPairs[blend_pair_][1]);
+            const float slider_blk_w = ImGui::CalcTextSize(left_str.c_str()).x + 150.0f * dpi_scale +
+                                       ImGui::CalcTextSize(right_str.c_str()).x +
+                                       ImGui::GetFrameHeight() + st.ItemSpacing.x * 4.0f;
+            place(slider_blk_w);
+            ImGui::TextColored(theme::colors::kTextSecondary, "%s", left_str.c_str());
+            ImGui::SameLine();
+            drawBlendSlider(&blend_amount_[blend_pair_], 140.0f * dpi_scale, dpi_scale);
+            if (ImGui::IsItemActive())
+                blend_playing_ = false;
+            ImGui::SameLine();
+            ImGui::TextColored(theme::colors::kTextSecondary, "%s", right_str.c_str());
+            ImGui::SameLine();
+            if (theme::iconButton("##BlendPlay", blend_playing_ ? theme::IconType::Pause : theme::IconType::Play,
+                                  blend_playing_ ? "暂停往返融合" : "自动往返对比")) {
+                blend_playing_ = !blend_playing_;
+                blend_phase_ = blend_amount_[blend_pair_] / 100.0f;
+            }
+            if (blend_playing_) {
+                blend_phase_ = std::fmod(blend_phase_ + ImGui::GetIO().DeltaTime * kBlendSweepHz, 2.0f);
+                blend_amount_[blend_pair_] =
+                    100.0f * (blend_phase_ < 1.0f ? blend_phase_ : 2.0f - blend_phase_);
+            }
+        }
+
+        // 6. Error gain, Refresh, Auto-follow & Metrics
+        const bool uses_err = blend_mode_
+                                  ? (blend_pair_ == static_cast<int>(BlendPair::GtVsError) ||
+                                     blend_pair_ == static_cast<int>(BlendPair::RenderVsError))
+                                  : show_error_;
+        if (uses_err) {
+            const float gw = 82.0f * dpi_scale;
+            place(gw);
+            ImGui::SetNextItemWidth(gw);
+            if (ImGui::SliderFloat("##CmpGain", &error_gain_, 1.0f, 10.0f, "增益 %.1fx"))
+                need_error_recompute_ = true;
+        }
+
+        place(check_w("自动") + 48.0f * dpi_scale);
+        if (ImGui::Button("刷新"))
+            needs_refresh_ = true;
+        ImGui::SameLine();
+        ImGui::Checkbox("自动", &auto_follow_training_);
+
+        if (capture_.has_render) {
+            const std::string stats_s = std::format(
+                "PSNR {:.2f} dB  ·  L1 {:.4f}  ·  {}x{}",
+                capture_.psnr, capture_.mae_l1, capture_.width, capture_.height);
+            place(ImGui::CalcTextSize(stats_s.c_str()).x);
+            ImGui::TextColored(theme::colors::kInfo, "%s", stats_s.c_str());
+        }
+    }
+
+    void ImageComparePanel::handleViewInput() {
+        ImGuiIO& io = ImGui::GetIO();
+        const float dw = std::max(hot_w_, 1.0f);
+        const float dh = std::max(hot_h_, 1.0f);
+
+        if (hot_ && io.MouseWheel != 0.0f) {
+            // Keep pixel directly under cursor fixed during zoom (Spirula formula).
+            const float u = cx_ + (io.MousePos.x - hot_min_.x - hot_size_.x * 0.5f) / dw;
+            const float v = cy_ + (io.MousePos.y - hot_min_.y - hot_size_.y * 0.5f) / dh;
+            const float prev = zoom_;
+            zoom_ = std::clamp(zoom_ * std::pow(1.2f, io.MouseWheel), 1.0f, 64.0f);
+            const float k = prev / zoom_;
+            cx_ = u + (cx_ - u) * k;
+            cy_ = v + (cy_ - v) * k;
+        }
+
+        if (hot_ && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
+            resetZoom();
+            return;
+        }
+
+        if (hot_ && ImGui::IsMouseClicked(ImGuiMouseButton_Left))
+            dragging_ = true;
+        if (dragging_) {
+            if (!ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+                dragging_ = false;
+            } else {
+                cx_ -= io.MouseDelta.x / dw;
+                cy_ -= io.MouseDelta.y / dh;
+            }
+        }
+    }
+
+    void ImageComparePanel::drawPane(
+        const CudaD3D11Texture* base,
+        const ImVec2& box,
+        const char* id,
+        const char* caption,
+        const CudaD3D11Texture* overlay,
+        const float opacity) {
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, theme::colors::kBgSurface);
+        ImGui::BeginChild(id, box, ImGuiChildFlags_Borders,
+                          ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+        ImGui::TextColored(theme::colors::kTextSecondary, "%s", caption);
+
+        ImVec2 avail = ImGui::GetContentRegionAvail();
+        avail.x = std::max(avail.x, 16.0f);
+        avail.y = std::max(avail.y, 16.0f);
+
+        if (base && base->valid()) {
+            const float iw = static_cast<float>(base->width());
+            const float ih = static_cast<float>(base->height());
+            const float fit = std::min(avail.x / iw, avail.y / ih);
+            const float disp_w = iw * fit * zoom_;
+            const float disp_h = ih * fit * zoom_;
+            const float vw = std::min(avail.x, disp_w);
+            const float vh = std::min(avail.y, disp_h);
+            const float fu = vw / disp_w;
+            const float fv = vh / disp_h;
+            cx_ = std::clamp(cx_, fu * 0.5f, 1.0f - fu * 0.5f);
+            cy_ = std::clamp(cy_, fv * 0.5f, 1.0f - fv * 0.5f);
+
+            ImGui::SetCursorPos(ImVec2(
+                ImGui::GetCursorPosX() + (avail.x - vw) * 0.5f,
+                ImGui::GetCursorPosY() + (avail.y - vh) * 0.5f));
+            const ImVec2 org = ImGui::GetCursorScreenPos();
+            ImGui::Dummy(ImVec2(vw, vh));
+
+            if (ImGui::BeginPopupContextItem("##CmpViewCtx")) {
+                if (ImGui::MenuItem("重置缩放 (适应窗口)", nullptr, false, zoom_ != 1.0f))
+                    resetZoom();
+                ImGui::EndPopup();
+            }
+
+            const float ox = org.x - (cx_ - fu * 0.5f) * disp_w;
+            const float oy = org.y - (cy_ - fv * 0.5f) * disp_h;
+            const ImVec2 p0(ox, oy);
+            const ImVec2 p1(ox + disp_w, oy + disp_h);
+
+            ImDrawList* dl = ImGui::GetWindowDrawList();
+            dl->PushClipRect(org, ImVec2(org.x + vw, org.y + vh), true);
+            if (!overlay || opacity < 1.0f) {
+                dl->AddImage(reinterpret_cast<ImTextureID>(base->imguiTexId()), p0, p1);
+            }
+            if (overlay && overlay->valid() && opacity > 0.0f) {
+                const int alpha_u8 = std::clamp(static_cast<int>(std::lround(opacity * 255.0f)), 0, 255);
+                dl->AddImage(reinterpret_cast<ImTextureID>(overlay->imguiTexId()), p0, p1,
+                             ImVec2(0, 0), ImVec2(1, 1), IM_COL32(255, 255, 255, alpha_u8));
+            }
+            dl->PopClipRect();
+
+            if (ImGui::IsItemHovered()) {
+                hot_ = true;
+                hot_min_ = org;
+                hot_size_ = ImVec2(vw, vh);
+                hot_w_ = disp_w;
+                hot_h_ = disp_h;
+            }
+        } else {
+            ImGui::SetCursorPos(ImVec2(14.0f, 36.0f));
+            ImGui::TextColored(theme::colors::kTextMuted, "暂无该通道图像");
+        }
+
+        ImGui::EndChild();
+        ImGui::PopStyleColor();
     }
 
     void ImageComparePanel::draw(
@@ -144,7 +436,7 @@ namespace lfs::slim {
         if (cams.empty()) {
             ImGui::SetCursorPos(ImVec2(28.0f * dpi_scale, 28.0f * dpi_scale));
             ImGui::TextColored(theme::colors::kTextSecondary,
-                               "请先打开包含训练/验证相机的 COLMAP 数据集，即可在此对比 GT 原图与渲染结果。");
+                               "请先打开包含训练/验证相机的 COLMAP 数据集，即可在此使用 Spirula 风格对比视图。");
             return;
         }
 
@@ -153,306 +445,146 @@ namespace lfs::slim {
             stepCamera(cams, 1);
         }
 
-        // Toolbar bar
-        const float toolbar_h = 42.0f * dpi_scale;
-        ImGui::PushStyleColor(ImGuiCol_ChildBg, theme::colors::kBgSurface);
-        ImGui::BeginChild("##CompareToolbar", ImVec2(-1.0f, toolbar_h), ImGuiChildFlags_Borders, ImGuiWindowFlags_NoScrollbar);
+        ImGui::BeginChild("##ImageCompareRoot", ImVec2(-1.0f, -1.0f), ImGuiChildFlags_None,
+                          ImGuiWindowFlags_NoScrollbar);
         {
-            ImGui::SetCursorPos(ImVec2(10.0f, 6.0f));
-            theme::segmentedToggle2("##CompareLayout", "卷帘对比", "2x2 宫格", &layout_mode_);
+            ImGui::SetCursorPos(ImVec2(10.0f * dpi_scale, 8.0f * dpi_scale));
+            ImGui::BeginGroup();
+            drawToolbar(session, render_settings, dpi_scale);
+            ImGui::EndGroup();
 
-            ImGui::SameLine(0.0f, 12.0f);
-            if (theme::iconButton("##CmpPrev", theme::IconType::Prev, "上一张相机 ["))
-                stepCamera(cams, -1);
-            ImGui::SameLine();
-
-            const auto& cur_cam = cams[selected_cam_idx_];
-            const std::string cam_preview = std::format(
-                "#{} {} {}", selected_cam_idx_, cur_cam.is_val ? "[Val]" : "", cur_cam.name);
-            ImGui::SetNextItemWidth(220.0f * dpi_scale);
-            if (ImGui::BeginCombo("##CmpCamCombo", cam_preview.c_str(), ImGuiComboFlags_HeightLarge)) {
-                ImGui::SetNextItemWidth(-1.0f);
-                ImGui::InputTextWithHint("##CmpCamSearch", "搜索相机...", cam_filter_, sizeof(cam_filter_));
-                for (size_t i = 0; i < cams.size(); ++i) {
-                    const auto& c = cams[i];
-                    if (only_val_ && !c.is_val)
-                        continue;
-                    if (cam_filter_[0] != '\0' && c.name.find(cam_filter_) == std::string::npos)
-                        continue;
-                    const std::string lbl = std::format("#{:<4d} {} {}", static_cast<int>(i), c.is_val ? "[Val]" : "     ", c.name);
-                    const bool sel = (static_cast<int>(i) == selected_cam_idx_);
-                    if (ImGui::Selectable(lbl.c_str(), sel)) {
-                        if (selected_cam_idx_ != static_cast<int>(i)) {
-                            selected_cam_idx_ = static_cast<int>(i);
-                            need_gt_reload_ = true;
-                            needs_refresh_ = true;
-                        }
-                    }
-                    if (sel)
-                        ImGui::SetItemDefaultFocus();
-                }
-                ImGui::EndCombo();
-            }
-            ImGui::SameLine();
-            if (theme::iconButton("##CmpNext", theme::IconType::Next, "下一张相机 ]"))
-                stepCamera(cams, 1);
-
-            if (session.valCameraCount() > 0) {
-                ImGui::SameLine();
-                ImGui::Checkbox("仅 Val", &only_val_);
+            // Keyboard navigation (matching Spirula)
+            if (!ImGui::GetIO().WantTextInput &&
+                (ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows) ||
+                 ImGui::IsWindowFocused(ImGuiFocusedFlags_ChildWindows))) {
+                const int n = static_cast<int>(cams.size());
+                if (ImGui::IsKeyPressed(ImGuiKey_LeftArrow, true) || ImGui::IsKeyPressed(ImGuiKey_LeftBracket, true))
+                    stepCamera(cams, -1);
+                if (ImGui::IsKeyPressed(ImGuiKey_RightArrow, true) || ImGui::IsKeyPressed(ImGuiKey_RightBracket, true))
+                    stepCamera(cams, 1);
+                if (ImGui::IsKeyPressed(ImGuiKey_PageUp, true))
+                    stepCamera(cams, -10);
+                if (ImGui::IsKeyPressed(ImGuiKey_PageDown, true))
+                    stepCamera(cams, 10);
+                if (ImGui::IsKeyPressed(ImGuiKey_Home))
+                    selectCamera(0);
+                if (ImGui::IsKeyPressed(ImGuiKey_End) && n > 0)
+                    selectCamera(n - 1);
             }
 
-            if (layout_mode_ == 0) {
-                ImGui::SameLine(0.0f, 12.0f);
-                int left_i = static_cast<int>(split_left_);
-                ImGui::SetNextItemWidth(115.0f * dpi_scale);
-                if (ImGui::Combo("##LeftCh", &left_i, kChannelNames, IM_ARRAYSIZE(kChannelNames)))
-                    split_left_ = static_cast<CompareChannel>(left_i);
-                ImGui::SameLine();
-                ImGui::TextColored(theme::colors::kTextSecondary, "vs");
-                ImGui::SameLine();
-                int right_i = static_cast<int>(split_right_);
-                ImGui::SetNextItemWidth(115.0f * dpi_scale);
-                if (ImGui::Combo("##RightCh", &right_i, kChannelNames, IM_ARRAYSIZE(kChannelNames)))
-                    split_right_ = static_cast<CompareChannel>(right_i);
-            } else {
-                ImGui::SameLine(0.0f, 12.0f);
-                constexpr const char* kFourthNames[] = {"深度图 (Turbo)", "法线图", "Mask 遮罩"};
-                int g4_idx = 0;
-                if (grid_fourth_ == CompareChannel::Normal)
-                    g4_idx = 1;
-                else if (grid_fourth_ == CompareChannel::Mask)
-                    g4_idx = 2;
-                ImGui::SetNextItemWidth(135.0f * dpi_scale);
-                if (ImGui::Combo("第4格", &g4_idx, kFourthNames, IM_ARRAYSIZE(kFourthNames))) {
-                    grid_fourth_ = (g4_idx == 0) ? CompareChannel::Depth
-                                                 : (g4_idx == 1 ? CompareChannel::Normal : CompareChannel::Mask);
-                }
-            }
-
-            ImGui::SameLine(0.0f, 10.0f);
-            ImGui::SetNextItemWidth(85.0f * dpi_scale);
-            if (ImGui::SliderFloat("增益", &error_gain_, 1.0f, 10.0f, "%.1fx")) {
-                need_error_recompute_ = true;
-            }
-
-            ImGui::SameLine();
-            if (ImGui::Button("刷新"))
-                needs_refresh_ = true;
-            ImGui::SameLine();
-            ImGui::Checkbox("自动", &auto_follow_training_);
-            if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal))
-                ImGui::SetTooltip("训练过程中每 1.5s 自动刷新一次对比渲染");
-
-            ImGui::SameLine();
-            if (ImGui::Button("适应"))
-                resetPanZoom();
-            ImGui::SameLine();
-            if (ImGui::Button("1:1") && capture_.width > 0 && capture_.height > 0) {
-                const float avail_w = std::max(1.0f, ImGui::GetWindowWidth());
-                const float base = avail_w / static_cast<float>(capture_.width);
-                zoom_ = std::clamp(base > 1e-3f ? (1.0f / base) : 1.0f, 0.25f, 16.0f);
-                pan_ = ImVec2(0.0f, 0.0f);
-            }
-
-            // Metrics readout on the right of toolbar
+            // Refresh GPU textures if needed
             const auto st = session.stats();
-            if (capture_.has_render) {
-                ImGui::SameLine(0.0f, 14.0f);
-                ImGui::TextColored(theme::colors::kInfo, "PSNR %.2f dB  L1 %.4f", capture_.psnr, capture_.mae_l1);
-            } else if (st.last_eval.has_value()) {
-                ImGui::SameLine(0.0f, 14.0f);
-                ImGui::TextColored(theme::colors::kInfo, "Eval PSNR %.2f / SSIM %.4f",
-                                   st.last_eval->psnr, st.last_eval->ssim);
+            const bool is_training = (st.state == SessionState::Training);
+            if (auto_follow_training_ && is_training && st.iteration > last_seen_iter_ &&
+                (current_time_sec - last_auto_refresh_sec_) >= 1.5) {
+                needs_refresh_ = true;
+            }
+
+            if (needs_refresh_) {
+                if (auto core_cam = session.getCoreCameraByUid(cams[selected_cam_idx_].uid)) {
+                    RenderSettings eff = render_settings;
+                    eff.apply_ppisp = apply_ppisp_;
+                    std::string err;
+                    if (renderer.renderCameraCompare(
+                            d3d_device,
+                            capture_,
+                            *core_cam,
+                            session.trainerPtr(),
+                            session.standaloneSplatPtr(),
+                            session.params().dataset,
+                            session.params().optimization,
+                            eff,
+                            error_gain_,
+                            mask_show_mode_,
+                            need_gt_reload_,
+                            err)) {
+                        need_gt_reload_ = false;
+                        needs_refresh_ = false;
+                        need_mask_reapply_ = false;
+                        need_error_recompute_ = false;
+                        last_seen_iter_ = st.iteration;
+                        last_auto_refresh_sec_ = current_time_sec;
+                    } else if (!err.empty()) {
+                        error_out = err;
+                        needs_refresh_ = false;
+                    }
+                }
+            } else {
+                if (need_mask_reapply_) {
+                    std::string err;
+                    renderer.reapplyMaskOverlay(d3d_device, capture_, mask_show_mode_, err);
+                    need_mask_reapply_ = false;
+                }
+                if (need_error_recompute_) {
+                    std::string err;
+                    renderer.recomputeErrorHeatmap(d3d_device, capture_, error_gain_, err);
+                    need_error_recompute_ = false;
+                }
+            }
+
+            ImGui::Separator();
+            ImVec2 avail = ImGui::GetContentRegionAvail();
+            avail.x = std::max(avail.x - 16.0f * dpi_scale, 32.0f);
+            avail.y = std::max(avail.y - 8.0f * dpi_scale, 32.0f);
+
+            hot_ = false;
+            if (!capture_.valid || capture_.width <= 0 || capture_.height <= 0) {
+                ImGui::SetCursorPos(ImVec2(24.0f * dpi_scale, ImGui::GetCursorPosY() + 24.0f * dpi_scale));
+                ImGui::TextColored(theme::colors::kTextSecondary, "正在准备对比图像...");
+            } else if (blend_mode_) {
+                const CudaD3D11Texture* bases[] = {
+                    &capture_.tex_gt, &capture_.tex_gt, &capture_.tex_render, &capture_.tex_render, &capture_.tex_render};
+                const CudaD3D11Texture* overlays[] = {
+                    &capture_.tex_render, &capture_.tex_error, &capture_.tex_error, &capture_.tex_depth, &capture_.tex_normal};
+                const std::string title = blendPairLabel(blend_pair_);
+                ImGui::SetCursorPosX(ImGui::GetCursorPosX() + 8.0f * dpi_scale);
+                drawPane(bases[blend_pair_], avail, "##BlendPane", title.c_str(),
+                         overlays[blend_pair_], blend_amount_[blend_pair_] / 100.0f);
+                handleViewInput();
+            } else {
+                struct PaneSpec {
+                    const CudaD3D11Texture* tex;
+                    const char* id;
+                    const char* caption;
+                };
+                std::vector<PaneSpec> panes;
+                panes.push_back({&capture_.tex_gt, "##PaneGT", "GT 原图"});
+                panes.push_back({capture_.has_render ? &capture_.tex_render : nullptr, "##PaneRender", "Render 渲染"});
+                if (show_error_ && capture_.has_render)
+                    panes.push_back({&capture_.tex_error, "##PaneError", "误差热图 (L1)"});
+                if (show_depth_ && capture_.has_render)
+                    panes.push_back({&capture_.tex_depth, "##PaneDepth", "深度图 (Turbo)"});
+                if (show_normal_ && capture_.has_render)
+                    panes.push_back({&capture_.tex_normal, "##PaneNormal", "法线图"});
+
+                const ImGuiStyle& ui_style = ImGui::GetStyle();
+                const ImVec2 chrome(
+                    2.0f * (ui_style.WindowPadding.x + ui_style.ChildBorderSize),
+                    2.0f * (ui_style.WindowPadding.y + ui_style.ChildBorderSize) + ImGui::GetTextLineHeight() + ui_style.ItemSpacing.y);
+                const float aspect = static_cast<float>(capture_.width) / static_cast<float>(capture_.height);
+                const GridPlan g = planGrid(static_cast<int>(panes.size()), avail, aspect, ui_style.ItemSpacing, chrome);
+
+                // Tightly hug the fitted picture inside each cell (Spirula layout).
+                const float drawn_h = std::max(
+                    std::min((g.cell_w - chrome.x) / std::max(aspect, 0.1f), g.cell_h - chrome.y), 48.0f);
+                const ImVec2 box(drawn_h * aspect + chrome.x, drawn_h + chrome.y);
+                const float step_x = box.x + ui_style.ItemSpacing.x;
+                const float step_y = box.y + ui_style.ItemSpacing.y;
+
+                const ImVec2 start(
+                    ImGui::GetCursorPosX() + 8.0f * dpi_scale + std::max(0.0f, (avail.x - (g.cols * step_x - ui_style.ItemSpacing.x)) * 0.5f),
+                    ImGui::GetCursorPosY() + std::max(0.0f, (avail.y - (g.rows * step_y - ui_style.ItemSpacing.y)) * 0.5f));
+
+                for (size_t i = 0; i < panes.size(); ++i) {
+                    const int col = static_cast<int>(i) % g.cols;
+                    const int row = static_cast<int>(i) / g.cols;
+                    ImGui::SetCursorPos(ImVec2(start.x + col * step_x, start.y + row * step_y));
+                    drawPane(panes[i].tex, box, panes[i].id, panes[i].caption);
+                }
+                handleViewInput();
             }
         }
         ImGui::EndChild();
-        ImGui::PopStyleColor();
-
-        // Keyboard stepping inside ImageCompare
-        if (!ImGui::GetIO().WantTextInput) {
-            if (ImGui::IsKeyPressed(ImGuiKey_LeftBracket))
-                stepCamera(cams, -1);
-            if (ImGui::IsKeyPressed(ImGuiKey_RightBracket))
-                stepCamera(cams, 1);
-        }
-
-        // Refresh comparison textures on demand / training cadence
-        const auto st = session.stats();
-        const bool is_training = (st.state == SessionState::Training);
-        if (auto_follow_training_ && is_training && st.iteration > last_seen_iter_ &&
-            (current_time_sec - last_auto_refresh_sec_) >= 1.5) {
-            needs_refresh_ = true;
-        }
-
-        if (needs_refresh_) {
-            if (auto core_cam = session.getCoreCameraByUid(cams[selected_cam_idx_].uid)) {
-                std::string err;
-                if (renderer.renderCameraCompare(
-                        d3d_device,
-                        capture_,
-                        *core_cam,
-                        session.trainerPtr(),
-                        session.standaloneSplatPtr(),
-                        session.params().dataset,
-                        session.params().optimization,
-                        render_settings,
-                        error_gain_,
-                        need_gt_reload_,
-                        err)) {
-                    need_gt_reload_ = false;
-                    needs_refresh_ = false;
-                    need_error_recompute_ = false;
-                    last_seen_iter_ = st.iteration;
-                    last_auto_refresh_sec_ = current_time_sec;
-                } else if (!err.empty()) {
-                    error_out = err;
-                    needs_refresh_ = false;
-                }
-            }
-        } else if (need_error_recompute_) {
-            std::string err;
-            renderer.recomputeErrorHeatmap(d3d_device, capture_, error_gain_, err);
-            need_error_recompute_ = false;
-        }
-
-        // Drawing canvas
-        const ImVec2 canvas_min = ImGui::GetCursorScreenPos();
-        const ImVec2 canvas_sz = ImGui::GetContentRegionAvail();
-        const ImVec2 canvas_max(canvas_min.x + std::max(1.0f, canvas_sz.x), canvas_min.y + std::max(1.0f, canvas_sz.y));
-
-        ImGui::InvisibleButton("##CompareCanvas", ImVec2(std::max(1.0f, canvas_sz.x), std::max(1.0f, canvas_sz.y)),
-                               ImGuiButtonFlags_MouseButtonLeft | ImGuiButtonFlags_MouseButtonMiddle);
-        const bool hovered = ImGui::IsItemHovered();
-
-        ImDrawList* dl = ImGui::GetWindowDrawList();
-        dl->AddRectFilled(canvas_min, canvas_max, theme::colors::u32(theme::colors::kBgCanvas));
-
-        if (!capture_.valid || capture_.width <= 0 || capture_.height <= 0) {
-            const char* msg = "等待解码对比图像...";
-            const ImVec2 tsz = ImGui::CalcTextSize(msg);
-            dl->AddText(ImVec2(canvas_min.x + (canvas_sz.x - tsz.x) * 0.5f,
-                               canvas_min.y + (canvas_sz.y - tsz.y) * 0.5f),
-                        theme::colors::u32(theme::colors::kTextSecondary), msg);
-            return;
-        }
-
-        // Shared mouse zoom & pan across Split / 2x2 Grid
-        ImGuiIO& io = ImGui::GetIO();
-        if (hovered && io.MouseWheel != 0.0f) {
-            const float factor = std::pow(1.12f, io.MouseWheel);
-            zoom_ = std::clamp(zoom_ * factor, 0.25f, 16.0f);
-        }
-        if (hovered && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
-            resetPanZoom();
-        }
-
-        if (layout_mode_ == 0) {
-            // Split Wipe View
-            const float split_x = canvas_min.x + (canvas_max.x - canvas_min.x) * split_pos_;
-            const bool near_handle = hovered && std::abs(io.MousePos.x - split_x) < 10.0f * dpi_scale;
-
-            if (near_handle || dragging_split_)
-                ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
-            if (near_handle && ImGui::IsMouseClicked(ImGuiMouseButton_Left))
-                dragging_split_ = true;
-            if (!ImGui::IsMouseDown(ImGuiMouseButton_Left))
-                dragging_split_ = false;
-
-            if (dragging_split_) {
-                split_pos_ = std::clamp((io.MousePos.x - canvas_min.x) / std::max(1.0f, canvas_sz.x), 0.02f, 0.98f);
-            } else if (hovered && (ImGui::IsMouseDown(ImGuiMouseButton_Left) || ImGui::IsMouseDown(ImGuiMouseButton_Middle))) {
-                const float denom = std::max(64.0f, std::min(canvas_sz.x, canvas_sz.y) * zoom_);
-                pan_.x += io.MouseDelta.x / denom;
-                pan_.y += io.MouseDelta.y / denom;
-            }
-
-            ImVec2 img_min{}, img_max{};
-            computeFittedRect(canvas_min, canvas_max, capture_.width, capture_.height, zoom_, pan_, img_min, img_max);
-
-            const float cur_split_x = canvas_min.x + (canvas_max.x - canvas_min.x) * split_pos_;
-
-            // Draw left half
-            dl->PushClipRect(canvas_min, ImVec2(cur_split_x, canvas_max.y), true);
-            if (const auto* tex = textureForChannel(split_left_)) {
-                dl->AddImage(reinterpret_cast<ImTextureID>(tex->imguiTexId()), img_min, img_max);
-            } else {
-                const ImVec2 tsz = ImGui::CalcTextSize("无该通道数据");
-                dl->AddText(ImVec2(canvas_min.x + 24.0f, canvas_min.y + 44.0f),
-                            theme::colors::u32(theme::colors::kTextMuted), "无该通道数据");
-                (void)tsz;
-            }
-            dl->PopClipRect();
-
-            // Draw right half
-            dl->PushClipRect(ImVec2(cur_split_x, canvas_min.y), canvas_max, true);
-            if (const auto* tex = textureForChannel(split_right_)) {
-                dl->AddImage(reinterpret_cast<ImTextureID>(tex->imguiTexId()), img_min, img_max);
-            } else {
-                dl->AddText(ImVec2(cur_split_x + 24.0f, canvas_min.y + 44.0f),
-                            theme::colors::u32(theme::colors::kTextMuted),
-                            capture_.has_render ? "无该通道数据" : "尚未训练 / 加载模型");
-            }
-            dl->PopClipRect();
-
-            // Split line & circular grip handle
-            const ImU32 line_col = dragging_split_ ? theme::colors::u32(theme::colors::kAccent)
-                                                   : IM_COL32(238, 240, 244, 210);
-            dl->AddLine(ImVec2(cur_split_x, canvas_min.y), ImVec2(cur_split_x, canvas_max.y), line_col, 2.0f);
-            const ImVec2 handle_c(cur_split_x, (canvas_min.y + canvas_max.y) * 0.5f);
-            dl->AddCircleFilled(handle_c, 12.0f * dpi_scale, IM_COL32(24, 26, 30, 235), 24);
-            dl->AddCircle(handle_c, 12.0f * dpi_scale, line_col, 24, 1.5f);
-            dl->AddText(ImVec2(handle_c.x - 6.0f * dpi_scale, handle_c.y - 7.0f * dpi_scale), line_col, "<>");
-
-            drawPillBadge(dl, ImVec2(canvas_min.x + 12.0f, canvas_min.y + 10.0f), channelLabel(split_left_));
-            const char* r_lbl = channelLabel(split_right_);
-            const ImVec2 r_sz = ImGui::CalcTextSize(r_lbl);
-            drawPillBadge(dl, ImVec2(canvas_max.x - r_sz.x - 28.0f, canvas_min.y + 10.0f), r_lbl,
-                          theme::colors::u32(theme::colors::kAccent));
-        } else {
-            // 2x2 Synchronized Grid View
-            if (hovered && (ImGui::IsMouseDown(ImGuiMouseButton_Left) || ImGui::IsMouseDown(ImGuiMouseButton_Middle))) {
-                const float denom = std::max(64.0f, std::min(canvas_sz.x, canvas_sz.y) * 0.5f * zoom_);
-                pan_.x += io.MouseDelta.x / denom;
-                pan_.y += io.MouseDelta.y / denom;
-            }
-
-            const float mid_x = canvas_min.x + (canvas_max.x - canvas_min.x) * 0.5f;
-            const float mid_y = canvas_min.y + (canvas_max.y - canvas_min.y) * 0.5f;
-
-            struct Tile {
-                ImVec2 min;
-                ImVec2 max;
-                CompareChannel ch;
-                bool accent;
-            };
-            const Tile tiles[4] = {
-                {canvas_min, ImVec2(mid_x, mid_y), CompareChannel::GT, false},
-                {ImVec2(mid_x, canvas_min.y), ImVec2(canvas_max.x, mid_y), CompareChannel::Render, true},
-                {ImVec2(canvas_min.x, mid_y), ImVec2(mid_x, canvas_max.y), CompareChannel::Error, false},
-                {ImVec2(mid_x, mid_y), canvas_max, grid_fourth_, false},
-            };
-
-            for (const auto& t : tiles) {
-                dl->PushClipRect(t.min, t.max, true);
-                if (const auto* tex = textureForChannel(t.ch)) {
-                    ImVec2 im_min{}, im_max{};
-                    computeFittedRect(t.min, t.max, capture_.width, capture_.height, zoom_, pan_, im_min, im_max);
-                    dl->AddImage(reinterpret_cast<ImTextureID>(tex->imguiTexId()), im_min, im_max);
-                } else {
-                    dl->AddText(ImVec2(t.min.x + 16.0f, t.min.y + 42.0f),
-                                theme::colors::u32(theme::colors::kTextMuted),
-                                t.ch == CompareChannel::Mask ? "该视角无 Mask 文件" : "尚未渲染 / 无数据");
-                }
-                drawPillBadge(dl, ImVec2(t.min.x + 10.0f, t.min.y + 10.0f), channelLabel(t.ch),
-                              t.accent ? theme::colors::u32(theme::colors::kAccent) : 0);
-                dl->PopClipRect();
-            }
-
-            const ImU32 div_col = theme::colors::u32(theme::colors::kBorderStrong);
-            dl->AddLine(ImVec2(mid_x, canvas_min.y), ImVec2(mid_x, canvas_max.y), div_col, 1.0f);
-            dl->AddLine(ImVec2(canvas_min.x, mid_y), ImVec2(canvas_max.x, mid_y), div_col, 1.0f);
-        }
     }
 
 } // namespace lfs::slim

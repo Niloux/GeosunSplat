@@ -284,6 +284,41 @@ namespace lfs::slim::cuda_kernels {
             }
             out_rgba[idx] = make_uchar4(to_u8(r), to_u8(g), to_u8(b), 255);
         }
+
+        __global__ void rgb_masked_to_rgba8_kernel(
+            const float* __restrict__ rgb_chw,
+            const float* __restrict__ mask_hw,
+            uchar4* __restrict__ out_rgba,
+            const int hw,
+            const int mask_show_mode,
+            const bool three_band) {
+            const int idx = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+            if (idx >= hw)
+                return;
+            float r = rgb_chw[idx];
+            float g = rgb_chw[hw + idx];
+            float b = rgb_chw[2 * hw + idx];
+            if (mask_hw && mask_show_mode != 1) {
+                const float m = mask_hw[idx];
+                const bool ignored = three_band ? (m < 0.45f) : (m < 0.5f);
+                if (ignored) {
+                    if (mask_show_mode == 2) {
+                        out_rgba[idx] = make_uchar4(17, 18, 20, 255);
+                        return;
+                    }
+                    // Dim ignored region cleanly without harsh tinting.
+                    r = r * 0.28f + 0.08f;
+                    g *= 0.25f;
+                    b *= 0.25f;
+                } else if (three_band && m < 0.98f && mask_show_mode == 0) {
+                    // Subtle sky/segment hint (match Spirula segment_and_ignore: keep clean or very subtle).
+                    r *= 0.92f;
+                    g *= 0.96f;
+                    b = fminf(1.0f, b * 0.95f + 0.05f);
+                }
+            }
+            out_rgba[idx] = make_uchar4(to_u8(r), to_u8(g), to_u8(b), 255);
+        }
     } // namespace
 
     void launch_rgb_chw_to_rgba8(
@@ -407,6 +442,17 @@ namespace lfs::slim::cuda_kernels {
         constexpr int kBlock = 256;
         mask_overlay_rgba8_kernel<<<(hw + kBlock - 1) / kBlock, kBlock, 0, stream>>>(
             mask_hw, gt_chw, out_rgba, hw, three_band);
+    }
+
+    void launch_rgb_masked_to_rgba8(
+        const float* rgb_chw, const float* mask_hw, uchar4* out_rgba,
+        int width, int height, int mask_show_mode, bool three_band, cudaStream_t stream) {
+        const int hw = width * height;
+        if (hw <= 0 || !rgb_chw || !out_rgba)
+            return;
+        constexpr int kBlock = 256;
+        rgb_masked_to_rgba8_kernel<<<(hw + kBlock - 1) / kBlock, kBlock, 0, stream>>>(
+            rgb_chw, mask_hw, out_rgba, hw, mask_show_mode, three_band);
     }
 
 } // namespace lfs::slim::cuda_kernels

@@ -466,8 +466,8 @@ namespace lfs::slim {
         e.mask_path = cam.mask_path();
         e.is_val = is_val;
         e.model_type = cam.camera_model_type();
-        e.width = cam.image_width();
-        e.height = cam.image_height();
+        e.width = cam.camera_width() > 0 ? cam.camera_width() : cam.image_width();
+        e.height = cam.camera_height() > 0 ? cam.camera_height() : cam.image_height();
         e.fx = cam.focal_x();
         e.fy = cam.focal_y();
         e.cx = cam.center_x();

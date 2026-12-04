@@ -11,19 +11,11 @@
 #include <imgui.h>
 
 #include <string>
+#include <vector>
 
 namespace lfs::slim {
 
     class SlimSession;
-
-    enum class CompareChannel : int {
-        GT = 0,
-        Render = 1,
-        Depth = 2,
-        Normal = 3,
-        Error = 4,
-        Mask = 5,
-    };
 
     class ImageComparePanel {
     public:
@@ -43,22 +35,52 @@ namespace lfs::slim {
         const CudaD3D11Texture* primaryExportTexture() const;
 
     private:
-        const CudaD3D11Texture* textureForChannel(CompareChannel ch) const;
+        enum class BlendPair : int {
+            GtVsRender = 0,
+            GtVsError = 1,
+            RenderVsError = 2,
+            RenderVsDepth = 3,
+            RenderVsNormal = 4,
+            Count = 5,
+        };
+
+        void selectCamera(int new_idx);
         void stepCamera(const std::vector<CameraEntry>& cams, int delta);
-        void resetPanZoom() noexcept;
+        void drawToolbar(SlimSession& session, const RenderSettings& render_settings, float dpi_scale);
+        void drawPane(
+            const CudaD3D11Texture* base,
+            const ImVec2& box,
+            const char* id,
+            const char* caption,
+            const CudaD3D11Texture* overlay = nullptr,
+            float opacity = 0.0f);
+        void handleViewInput();
+        void resetZoom() noexcept;
 
         CompareCapture capture_;
 
-        int layout_mode_ = 0; // 0 = 卷帘对比 (Split), 1 = 2x2 宫格 (Grid)
-        CompareChannel split_left_ = CompareChannel::GT;
-        CompareChannel split_right_ = CompareChannel::Render;
-        CompareChannel grid_fourth_ = CompareChannel::Depth;
+        bool blend_mode_ = false; // false = 并排 (Separate), true = 融合 (Blend)
+        int blend_pair_ = static_cast<int>(BlendPair::GtVsRender);
+        float blend_amount_[static_cast<int>(BlendPair::Count)]{50.0f, 50.0f, 50.0f, 50.0f, 50.0f};
+        bool blend_playing_ = false;
+        float blend_phase_ = 0.0f;
 
-        float split_pos_ = 0.5f;
-        bool dragging_split_ = false;
+        bool show_error_ = true;
+        bool show_depth_ = false;
+        bool show_normal_ = false;
+        int mask_show_mode_ = 0; // 0 = 暗化遮罩, 1 = 不标记, 2 = 隐藏遮罩
+        bool apply_ppisp_ = true;
 
         float zoom_ = 1.0f;
-        ImVec2 pan_{0.0f, 0.0f}; // Normalized offset in image space
+        float cx_ = 0.5f; // Normalized center in [0, 1] image space
+        float cy_ = 0.5f;
+        bool dragging_ = false;
+
+        bool hot_ = false;
+        ImVec2 hot_min_{0.0f, 0.0f};
+        ImVec2 hot_size_{0.0f, 0.0f};
+        float hot_w_ = 0.0f;
+        float hot_h_ = 0.0f;
 
         int selected_cam_idx_ = 0;
         bool only_val_ = false;
@@ -68,6 +90,7 @@ namespace lfs::slim {
 
         bool needs_refresh_ = true;
         bool need_gt_reload_ = true;
+        bool need_mask_reapply_ = false;
         bool need_error_recompute_ = false;
         double last_auto_refresh_sec_ = 0.0;
         int last_seen_iter_ = -1;

@@ -370,7 +370,7 @@ namespace {
                     compare_panel.resetResources();
                 }
                 ImGui::SameLine();
-                if (ImGui::Button("导出 ▾")) {
+                if (ImGui::Button("导出")) {
                     ImGui::OpenPopup("##ExportPopup");
                 }
                 if (ImGui::BeginPopup("##ExportPopup")) {

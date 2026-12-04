@@ -57,6 +57,9 @@ namespace lfs::slim::cuda_kernels {
     void launch_mask_to_rgba8(
         const float* mask_hw, const float* gt_chw, uchar4* out_rgba,
         int width, int height, bool three_band, cudaStream_t stream);
+    void launch_rgb_masked_to_rgba8(
+        const float* rgb_chw, const float* mask_hw, uchar4* out_rgba,
+        int width, int height, int mask_show_mode, bool three_band, cudaStream_t stream);
 } // namespace lfs::slim::cuda_kernels
 
 namespace lfs::slim {
@@ -529,6 +532,7 @@ namespace lfs::slim {
         const lfs::core::param::OptimizationParameters& opt,
         const RenderSettings& settings,
         const float error_gain,
+        const int mask_show_mode,
         const bool reload_gt,
         std::string& error_out) {
         if (!d3d_device || (!viewer_stream_ && !initialize())) {
@@ -561,21 +565,8 @@ namespace lfs::slim {
                 out.height = h;
                 out.captured_uid = gt_cam.uid();
 
-                if (!out.tex_gt.ensureSize(d3d_device, w, h)) {
-                    error_out = "Failed to allocate GT comparison texture";
-                    return false;
-                }
-                {
-                    lfs::core::CUDAStreamGuard guard(viewer_stream_);
-                    cuda_kernels::launch_rgb_chw_to_rgba8(
-                        out.gt_chw_cuda.ptr<float>(), out.tex_gt.deviceStagingPtr(), w, h, viewer_stream_);
-                    if (!out.tex_gt.uploadFromStaging(viewer_stream_)) {
-                        error_out = "GT comparison texture upload failed";
-                        return false;
-                    }
-                }
-
                 out.has_mask = false;
+                out.mask_three_band = false;
                 out.mask_hw_cuda = lfs::core::Tensor();
                 if (!gt_cam.mask_path().empty()) {
                     const bool binarize = (opt.mask_mode != lfs::core::param::MaskMode::SegmentAndIgnore);
@@ -586,6 +577,7 @@ namespace lfs::slim {
                     if (mask.ndim() >= 2 && static_cast<int>(mask.shape()[0]) == h &&
                         static_cast<int>(mask.shape()[1]) == w) {
                         out.mask_hw_cuda = mask;
+                        out.mask_three_band = !binarize;
                         if (out.tex_mask.ensureSize(d3d_device, w, h)) {
                             lfs::core::CUDAStreamGuard guard(viewer_stream_);
                             cuda_kernels::launch_mask_to_rgba8(
@@ -594,12 +586,28 @@ namespace lfs::slim {
                                 out.tex_mask.deviceStagingPtr(),
                                 w,
                                 h,
-                                !binarize,
+                                out.mask_three_band,
                                 viewer_stream_);
                             if (out.tex_mask.uploadFromStaging(viewer_stream_)) {
                                 out.has_mask = true;
                             }
                         }
+                    }
+                }
+
+                if (!out.tex_gt.ensureSize(d3d_device, w, h)) {
+                    error_out = "Failed to allocate GT comparison texture";
+                    return false;
+                }
+                {
+                    lfs::core::CUDAStreamGuard guard(viewer_stream_);
+                    const float* m_ptr = out.mask_hw_cuda.is_valid() ? out.mask_hw_cuda.ptr<float>() : nullptr;
+                    cuda_kernels::launch_rgb_masked_to_rgba8(
+                        out.gt_chw_cuda.ptr<float>(), m_ptr, out.tex_gt.deviceStagingPtr(),
+                        w, h, mask_show_mode, out.mask_three_band, viewer_stream_);
+                    if (!out.tex_gt.uploadFromStaging(viewer_stream_)) {
+                        error_out = "GT comparison texture upload failed";
+                        return false;
                     }
                 }
             }
@@ -634,10 +642,11 @@ namespace lfs::slim {
                 return false;
             }
 
-            const int src_w = std::max(gt_cam.image_width(), 1);
-            const int src_h = std::max(gt_cam.image_height(), 1);
-            const float sx = static_cast<float>(w) / static_cast<float>(src_w);
-            const float sy = static_cast<float>(h) / static_cast<float>(src_h);
+            // Camera intrinsics (fx, fy, cx, cy) are anchored to original calibration dims camera_width/height!
+            const int cal_w = std::max(gt_cam.camera_width() > 0 ? gt_cam.camera_width() : gt_cam.image_width(), 1);
+            const int cal_h = std::max(gt_cam.camera_height() > 0 ? gt_cam.camera_height() : gt_cam.image_height(), 1);
+            const float sx = static_cast<float>(w) / static_cast<float>(cal_w);
+            const float sy = static_cast<float>(h) / static_cast<float>(cal_h);
 
             lfs::core::Camera render_cam(
                 gt_cam.R().to(lfs::core::Device::CPU).contiguous(),
@@ -707,16 +716,36 @@ namespace lfs::slim {
                 }
                 out.render_chw_cuda = rgb.clone();
 
-                // Ensure gt_chw_cuda stream compatibility and compute PSNR / L1 on GPU
+                // Ensure gt_chw_cuda stream compatibility and compute PSNR / L1 on unmasked pixels
                 lfs::core::Tensor gt_on_stream = out.gt_chw_cuda;
                 if (gt_on_stream.stream() != viewer_stream_) {
                     gt_on_stream = gt_on_stream.clone();
                 }
-                out.psnr = lfs::training::PSNR(1.0f).compute(out.render_chw_cuda, gt_on_stream);
-                out.mae_l1 = (out.render_chw_cuda - gt_on_stream).abs().mean().item();
 
-                cuda_kernels::launch_rgb_chw_to_rgba8(
-                    out.render_chw_cuda.ptr<float>(), out.tex_render.deviceStagingPtr(), w, h, viewer_stream_);
+                lfs::core::Tensor valid_mask;
+                if (out.mask_hw_cuda.is_valid()) {
+                    lfs::core::Tensor mask_on_stream = out.mask_hw_cuda;
+                    if (mask_on_stream.stream() != viewer_stream_) {
+                        mask_on_stream = mask_on_stream.clone();
+                    }
+                    const float thresh = out.mask_three_band ? 0.45f : 0.5f;
+                    auto cand = (mask_on_stream >= thresh).to(lfs::core::DataType::Float32);
+                    const float valid_px = cand.sum().item<float>();
+                    if (valid_px > 1.0f) {
+                        valid_mask = cand;
+                        const auto diff = (out.render_chw_cuda - gt_on_stream).abs() * valid_mask.unsqueeze(0);
+                        out.mae_l1 = diff.sum().item<float>() / (valid_px * 3.0f);
+                    }
+                }
+                if (!valid_mask.is_valid()) {
+                    out.mae_l1 = (out.render_chw_cuda - gt_on_stream).abs().mean().item<float>();
+                }
+                out.psnr = lfs::training::PSNR(1.0f).compute(out.render_chw_cuda, gt_on_stream, valid_mask);
+
+                const float* m_ptr = out.mask_hw_cuda.is_valid() ? out.mask_hw_cuda.ptr<float>() : nullptr;
+                cuda_kernels::launch_rgb_masked_to_rgba8(
+                    out.render_chw_cuda.ptr<float>(), m_ptr, out.tex_render.deviceStagingPtr(),
+                    w, h, mask_show_mode, out.mask_three_band, viewer_stream_);
                 if (!out.tex_render.uploadFromStaging(viewer_stream_))
                     return false;
 
@@ -774,6 +803,48 @@ namespace lfs::slim {
                 out.has_render = true;
             }
             return ok;
+        } catch (const std::exception& ex) {
+            error_out = ex.what();
+            return false;
+        }
+    }
+
+    bool CudaViewportRenderer::reapplyMaskOverlay(
+        ID3D11Device* d3d_device,
+        CompareCapture& cap,
+        const int mask_show_mode,
+        std::string& error_out) {
+        if (!d3d_device || !cap.valid || !cap.gt_chw_cuda.is_valid())
+            return false;
+        if (!viewer_stream_ && !initialize())
+            return false;
+        try {
+            lfs::core::CUDAStreamGuard guard(viewer_stream_);
+            const float* m_ptr = cap.mask_hw_cuda.is_valid() ? cap.mask_hw_cuda.ptr<float>() : nullptr;
+            if (cap.tex_gt.ensureSize(d3d_device, cap.width, cap.height)) {
+                cuda_kernels::launch_rgb_masked_to_rgba8(
+                    cap.gt_chw_cuda.ptr<float>(), m_ptr, cap.tex_gt.deviceStagingPtr(),
+                    cap.width, cap.height, mask_show_mode, cap.mask_three_band, viewer_stream_);
+                if (!cap.tex_gt.uploadFromStaging(viewer_stream_)) {
+                    error_out = "Failed to update GT mask overlay";
+                    return false;
+                }
+            }
+            if (cap.has_render && cap.render_chw_cuda.is_valid() &&
+                cap.tex_render.ensureSize(d3d_device, cap.width, cap.height)) {
+                cuda_kernels::launch_rgb_masked_to_rgba8(
+                    cap.render_chw_cuda.ptr<float>(), m_ptr, cap.tex_render.deviceStagingPtr(),
+                    cap.width, cap.height, mask_show_mode, cap.mask_three_band, viewer_stream_);
+                if (!cap.tex_render.uploadFromStaging(viewer_stream_)) {
+                    error_out = "Failed to update render mask overlay";
+                    return false;
+                }
+            }
+            if (const cudaError_t err = cudaStreamSynchronize(viewer_stream_); err != cudaSuccess) {
+                error_out = cudaGetErrorString(err);
+                return false;
+            }
+            return true;
         } catch (const std::exception& ex) {
             error_out = ex.what();
             return false;
