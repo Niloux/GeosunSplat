@@ -620,8 +620,28 @@ const torch::Tensor COLOR_PINV_BLOCK_DIAG = torch::tensor({
             g.crf.data_ptr<float>(), g.rgb_in.data_ptr<float>(), 1, 4, 1, 1, 0, 0, nullptr, false);
         cudaDeviceSynchronize();
 
+        // Restoring gradients (grad_out > 0 pulling saturated highlights down into [0, 1]) pass through.
         EXPECT_EQ(g.crf.abs().max().item<float>(), 0.0f);
         EXPECT_NEAR(g.rgb_in[0][0][0].item<float>(), scale, 1e-5f);
+        EXPECT_NEAR(g.rgb_in[0][0][1].item<float>(), scale, 1e-5f);
+        EXPECT_NEAR(g.rgb_in[0][0][3].item<float>(), scale, 1e-5f);
+
+        // Brightening gradients (grad_out < 0 pushing saturated pixels further above 1.0) are zeroed.
+        auto grad_out_brighter = -torch::ones_like(rgb_in);
+        g.exposure.zero_();
+        g.vignetting.zero_();
+        g.color.zero_();
+        g.crf.zero_();
+        g.rgb_in.zero_();
+        lfs::training::kernels::launch_ppisp_backward_chw(
+            params.exposure.data_ptr<float>(), params.vignetting.data_ptr<float>(), params.color.data_ptr<float>(),
+            params.crf.data_ptr<float>(), rgb_in.data_ptr<float>(), grad_out_brighter.data_ptr<float>(),
+            g.exposure.data_ptr<float>(), g.vignetting.data_ptr<float>(), g.color.data_ptr<float>(),
+            g.crf.data_ptr<float>(), g.rgb_in.data_ptr<float>(), 1, 4, 1, 1, 0, 0, nullptr, false);
+        cudaDeviceSynchronize();
+
+        EXPECT_EQ(g.crf.abs().max().item<float>(), 0.0f);
+        EXPECT_NEAR(g.rgb_in[0][0][0].item<float>(), -scale, 1e-5f);
         EXPECT_FLOAT_EQ(g.rgb_in[0][0][1].item<float>(), 0.0f);
         EXPECT_FLOAT_EQ(g.rgb_in[0][0][3].item<float>(), 0.0f);
     }

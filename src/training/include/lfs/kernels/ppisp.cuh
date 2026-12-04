@@ -52,10 +52,14 @@ namespace lfs::training::kernels {
     };
 
     // One launch covering the four PPISP Adam groups. A group with n==0 is skipped.
+    // When frame_lr / frame_bc* > 0, exposure and color use those per-frame values.
     void launch_ppisp_adam_update_batched(PPISPAdamGroup exposure, PPISPAdamGroup vignetting,
                                           PPISPAdamGroup color, PPISPAdamGroup crf, float lr, float beta1,
                                           float beta2, float bc1_rcp, float bc2_sqrt_rcp, float eps,
-                                          cudaStream_t stream = nullptr);
+                                          cudaStream_t stream = nullptr,
+                                          float frame_lr = -1.0f,
+                                          float frame_bc1_rcp = -1.0f,
+                                          float frame_bc2_sqrt_rcp = -1.0f);
 
     // Fused vignetting regulariser. Layout [num_cameras, 3, 5]. Null grad or loss
     // skips that output. Grad is accumulated (+=). Caller zeros *loss if writing it.
@@ -65,13 +69,15 @@ namespace lfs::training::kernels {
 
     // Fused per-frame regulariser for affine-invariant EXIF exposure prior and ZCA color latent L2.
     // Null grad or loss skips that output. Grads are accumulated (+=). Caller zeros *loss if writing it.
+    // When active_frame_idx >= 0, gradients are written only for that frame index.
     void launch_ppisp_frame_reg(const float* exposure_params, float* exposure_grad,
                                 const float* color_params, float* color_grad,
                                 const float* exif_ev_centered, const float* exif_ev_valid,
                                 int exif_ev_count, float exif_ev_ss,
                                 float* loss, int num_frames,
                                 float exposure_prior_weight, float color_l2_weight,
-                                cudaStream_t stream = nullptr);
+                                cudaStream_t stream = nullptr,
+                                int active_frame_idx = -1);
 
     // Subtract per-vector mean of exposure [N] and colour [N, 8] in one launch.
     void launch_ppisp_project_mean(float* exposure_params, float* color_params, int num_frames,

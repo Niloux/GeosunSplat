@@ -846,7 +846,8 @@ namespace {
     TEST_F(PPISPRegularizationTest, ExposurePriorAffineInvariantMatchesFiniteDiff) {
         const std::vector<std::tuple<const char*, std::vector<float>, std::vector<float>, float>> cases{
             {"interior_slope", {0.0f, 1.0f, 2.0f, 3.0f, 4.0f}, {-0.90f, -0.40f, 0.02f, 0.50f, 0.88f}, 0.44f},
-            {"clamped_low_slope", {0.0f, 1.0f, 2.0f, 3.0f, 4.0f}, {-0.20f, -0.05f, 0.0f, 0.15f, 0.25f}, 0.30f},
+            {"small_positive_slope", {0.0f, 1.0f, 2.0f, 3.0f, 4.0f}, {-0.20f, -0.05f, 0.0f, 0.15f, 0.25f}, 0.11f},
+            {"clamped_zero_slope", {0.0f, 1.0f, 2.0f, 3.0f, 4.0f}, {0.40f, 0.20f, 0.0f, -0.20f, -0.40f}, 0.0f},
             {"clamped_high_slope", {0.0f, 1.0f, 2.0f, 3.0f, 4.0f}, {-1.60f, -0.80f, 0.05f, 0.75f, 1.65f}, 0.60f},
             {"flat_exif", {2.0f, 2.0f, 2.0f, 2.0f, 2.0f}, {-0.3f, 0.1f, 0.0f, 0.4f, -0.2f}, 0.50f},
         };
@@ -955,6 +956,80 @@ namespace {
                 const float l_minus = ppisp.reg_loss_gpu().cpu().item<float>();
                 const float fd = (l_plus - l_minus) / (2.0f * eps);
                 EXPECT_NEAR(grad[i], fd, 5e-4f) << "index=" << i;
+            }
+        }
+    }
+
+    TEST_F(PPISPRegularizationTest, SparseActiveFrameStepLeavesUnobservedFramesUntouched) {
+        constexpr int num_frames = 20;
+        lfs::training::PPISPConfig config;
+        config.train_crf = false;
+        config.exposure_mean = 0.0f;
+        config.color_mean = 0.0f;
+        config.crf_channel = 0.0f;
+        config.vig_center = 0.02f;
+        config.vig_channel = 0.1f;
+        config.vig_non_pos = 0.01f;
+        config.vig_alpha_l2 = 0.5f;
+        config.exposure_prior = 0.02f;
+        config.color_l2 = 0.05f;
+        config.warmup_steps = 0;
+
+        auto ppisp_ptr = create_test_ppisp(2, num_frames, 1000, config);
+        auto& ppisp = *ppisp_ptr;
+
+        std::vector<std::pair<int, float>> prior;
+        std::vector<float> exp_init(num_frames, 0.0f);
+        std::vector<float> col_init(num_frames * 8, 0.0f);
+        for (int i = 0; i < num_frames; ++i) {
+            prior.emplace_back(i, static_cast<float>(i - 10) * 0.3f);
+            exp_init[static_cast<size_t>(i)] = static_cast<float>(i - 10) * 0.15f + (i == 3 ? 0.5f : -0.1f);
+            for (int c = 0; c < 8; ++c) {
+                col_init[static_cast<size_t>(i) * 8 + static_cast<size_t>(c)] = 0.05f * static_cast<float>(c + 1);
+            }
+        }
+        ppisp.set_exposure_prior(prior);
+        ppisp.exposure_params().copy_from(
+            lfs::core::Tensor::from_vector(exp_init, {static_cast<size_t>(num_frames)}, lfs::core::Device::CUDA));
+        ppisp.color_params().copy_from(
+            lfs::core::Tensor::from_vector(col_init, {static_cast<size_t>(num_frames) * 8}, lfs::core::Device::CUDA));
+
+        constexpr int active_uid = 3;
+        ppisp.zero_grad();
+        ppisp.reg_backward(active_uid);
+
+        const auto exp_grad_only = ppisp.exposure_grad().cpu().to_vector();
+        const auto col_grad_only = ppisp.color_grad().cpu().to_vector();
+        for (int i = 0; i < num_frames; ++i) {
+            if (i == active_uid) {
+                EXPECT_NE(exp_grad_only[static_cast<size_t>(i)], 0.0f);
+                for (int c = 0; c < 8; ++c)
+                    EXPECT_GT(col_grad_only[static_cast<size_t>(i) * 8 + static_cast<size_t>(c)], 0.0f);
+            } else {
+                EXPECT_FLOAT_EQ(exp_grad_only[static_cast<size_t>(i)], 0.0f) << "frame=" << i;
+                for (int c = 0; c < 8; ++c)
+                    EXPECT_FLOAT_EQ(col_grad_only[static_cast<size_t>(i) * 8 + static_cast<size_t>(c)], 0.0f);
+            }
+        }
+
+        // Add a strong positive photometric gradient on active_uid (wants exposure to decrease despite negative EXIF).
+        const auto rgb = lfs::core::Tensor::full({3, 8, 8}, 0.5f, lfs::core::Device::CUDA);
+        auto grad_out = lfs::core::Tensor::full({3, 8, 8}, 0.25f, lfs::core::Device::CUDA);
+        ppisp.backward_in_place(rgb, grad_out, active_uid % 2, active_uid, true);
+
+        ppisp.optimizer_step(active_uid);
+        const auto exp_after = ppisp.exposure_params().cpu().to_vector();
+        const auto col_after = ppisp.color_params().cpu().to_vector();
+        for (int i = 0; i < num_frames; ++i) {
+            if (i == active_uid) {
+                EXPECT_LT(exp_after[static_cast<size_t>(i)], exp_init[static_cast<size_t>(i)]);
+                EXPECT_LT(col_after[static_cast<size_t>(i) * 8], col_init[static_cast<size_t>(i) * 8]);
+            } else {
+                EXPECT_FLOAT_EQ(exp_after[static_cast<size_t>(i)], exp_init[static_cast<size_t>(i)]) << "frame=" << i;
+                for (int c = 0; c < 8; ++c) {
+                    EXPECT_FLOAT_EQ(col_after[static_cast<size_t>(i) * 8 + static_cast<size_t>(c)],
+                                    col_init[static_cast<size_t>(i) * 8 + static_cast<size_t>(c)]);
+                }
             }
         }
     }

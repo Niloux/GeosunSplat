@@ -403,6 +403,7 @@ namespace lfs::training {
         kernels::launch_ppisp_init_identity(exposure_params_.ptr<float>(), vignetting_params_.ptr<float>(),
                                             color_params_.ptr<float>(), crf_params_.ptr<float>(), num_cameras_,
                                             num_frames_, lfs::core::getCurrentCUDAStream());
+        frame_steps_.assign(static_cast<size_t>(num_frames_), 0);
 
         init_color_pinv_block_diag();
     }
@@ -989,7 +990,7 @@ namespace lfs::training {
             }
             fit.mean_e = static_cast<float>(sum_e / static_cast<double>(exif_ev_count));
             fit.slope = (exif_ev_ss > 1.0e-4f)
-                            ? std::clamp(static_cast<float>(sum_xe / static_cast<double>(exif_ev_ss)), 0.30f, 0.60f)
+                            ? std::clamp(static_cast<float>(sum_xe / static_cast<double>(exif_ev_ss)), 0.0f, 0.60f)
                             : 0.0f;
             double sq_sum = 0.0;
             for (int f = 0; f < num_frames; ++f) {
@@ -1196,7 +1197,9 @@ namespace lfs::training {
         return loss;
     }
 
-    void PPISP::reg_backward() {
+    void PPISP::reg_backward(const int active_uid) {
+        const int active_frame_idx =
+            (active_uid >= 0 && is_known_frame(active_uid)) ? translate_frame(active_uid) : -1;
         const bool skip_mean = config_.exposure_mean <= 0.0f && config_.color_mean <= 0.0f;
         const bool skip_crf = !config_.train_crf || config_.crf_channel <= 0.0f;
         if (skip_mean && skip_crf) {
@@ -1214,7 +1217,7 @@ namespace lfs::training {
                     exif_ev_count_, exif_ev_ss_,
                     nullptr, num_frames_,
                     has_exif_prior_ ? config_.exposure_prior : 0.0f,
-                    config_.color_l2, stream);
+                    config_.color_l2, stream, active_frame_idx);
             }
             return;
         }
@@ -1369,22 +1372,41 @@ namespace lfs::training {
             const auto fit = fit_exposure_prior_cpu(
                 exp_ptr, centered_ptr, valid_ptr,
                 num_frames_, exif_ev_count_, exif_ev_ss_);
-            const float g_scale = 2.0f * config_.exposure_prior / static_cast<float>(exif_ev_count_);
-            for (int f = 0; f < num_frames_; ++f) {
-                if (valid_ptr[f] > 0.0f) {
-                    const float e = std::isfinite(exp_ptr[f]) ? exp_ptr[f] : 0.0f;
-                    const float x = std::isfinite(centered_ptr[f]) ? centered_ptr[f] : 0.0f;
-                    exp_grad[static_cast<size_t>(f)] += g_scale * (e - (fit.mean_e + fit.slope * x));
+            if (active_frame_idx >= 0) {
+                if (active_frame_idx < num_frames_ && valid_ptr[active_frame_idx] > 0.0f) {
+                    const float e = std::isfinite(exp_ptr[active_frame_idx]) ? exp_ptr[active_frame_idx] : 0.0f;
+                    const float x = std::isfinite(centered_ptr[active_frame_idx]) ? centered_ptr[active_frame_idx] : 0.0f;
+                    exp_grad[static_cast<size_t>(active_frame_idx)] +=
+                        2.0f * config_.exposure_prior * (e - (fit.mean_e + fit.slope * x));
+                }
+            } else {
+                const float g_scale = 2.0f * config_.exposure_prior / static_cast<float>(exif_ev_count_);
+                for (int f = 0; f < num_frames_; ++f) {
+                    if (valid_ptr[f] > 0.0f) {
+                        const float e = std::isfinite(exp_ptr[f]) ? exp_ptr[f] : 0.0f;
+                        const float x = std::isfinite(centered_ptr[f]) ? centered_ptr[f] : 0.0f;
+                        exp_grad[static_cast<size_t>(f)] += g_scale * (e - (fit.mean_e + fit.slope * x));
+                    }
                 }
             }
         }
 
         // 8. Per-frame ZCA color latent L2 gradient
         if (config_.color_l2 > 0.0f && num_frames_ > 0) {
-            const int total = num_frames_ * 8;
-            const float g_scale = 2.0f * config_.color_l2 / static_cast<float>(total);
-            for (int i = 0; i < total; ++i) {
-                color_grad[static_cast<size_t>(i)] += g_scale * color_ptr[i];
+            if (active_frame_idx >= 0) {
+                if (active_frame_idx < num_frames_) {
+                    const float g_scale = 2.0f * config_.color_l2 / 8.0f;
+                    for (int c = 0; c < 8; ++c) {
+                        const size_t idx = static_cast<size_t>(active_frame_idx) * 8 + static_cast<size_t>(c);
+                        color_grad[idx] += g_scale * color_ptr[idx];
+                    }
+                }
+            } else {
+                const int total = num_frames_ * 8;
+                const float g_scale = 2.0f * config_.color_l2 / static_cast<float>(total);
+                for (int i = 0; i < total; ++i) {
+                    color_grad[static_cast<size_t>(i)] += g_scale * color_ptr[i];
+                }
             }
         }
 
@@ -1405,7 +1427,7 @@ namespace lfs::training {
         crf_grad_ = crf_grad_.add(crf_grad_tensor);
     }
 
-    void PPISP::optimizer_step() {
+    void PPISP::optimizer_step(const int active_uid) {
         float bc1_rcp, bc2_sqrt_rcp;
         compute_bias_corrections(bc1_rcp, bc2_sqrt_rcp);
 
@@ -1420,6 +1442,29 @@ namespace lfs::training {
                          crf_grad_.ptr<float>(), static_cast<int>(crf_params_.numel())};
         }
         const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
+        if (active_uid >= 0 && is_known_frame(active_uid)) {
+            const int frame_idx = translate_frame(active_uid);
+            if (frame_steps_.size() != static_cast<size_t>(num_frames_)) {
+                frame_steps_.assign(static_cast<size_t>(num_frames_), 0);
+            }
+            const int64_t fstep = frame_steps_[static_cast<size_t>(frame_idx)]++;
+            const float f_bc1_rcp = static_cast<float>(1.0 / (1.0 - std::pow(config_.beta1, fstep + 1)));
+            const float f_bc2_sqrt_rcp = static_cast<float>(1.0 / std::sqrt(1.0 - std::pow(config_.beta2, fstep + 1)));
+            const double frame_lr_scale = std::clamp(static_cast<double>(num_frames_) / 25.0, 5.0, 40.0);
+            const float frame_lr = static_cast<float>(std::min(0.08, current_lr_ * frame_lr_scale));
+            const size_t color_off = static_cast<size_t>(frame_idx) * 8;
+            kernels::launch_ppisp_adam_update_batched(
+                {exposure_params_.ptr<float>() + frame_idx, exposure_exp_avg_.ptr<float>() + frame_idx,
+                 exposure_exp_avg_sq_.ptr<float>() + frame_idx, exposure_grad_.ptr<float>() + frame_idx, 1},
+                {vignetting_params_.ptr<float>(), vignetting_exp_avg_.ptr<float>(),
+                 vignetting_exp_avg_sq_.ptr<float>(), vignetting_grad_.ptr<float>(),
+                 static_cast<int>(vignetting_params_.numel())},
+                {color_params_.ptr<float>() + color_off, color_exp_avg_.ptr<float>() + color_off,
+                 color_exp_avg_sq_.ptr<float>() + color_off, color_grad_.ptr<float>() + color_off, 8},
+                crf_group, lr, beta1, beta2, bc1_rcp, bc2_sqrt_rcp, eps, stream,
+                frame_lr, f_bc1_rcp, f_bc2_sqrt_rcp);
+            return;
+        }
         kernels::launch_ppisp_adam_update_batched(
             {exposure_params_.ptr<float>(), exposure_exp_avg_.ptr<float>(), exposure_exp_avg_sq_.ptr<float>(),
              exposure_grad_.ptr<float>(), static_cast<int>(exposure_params_.numel())},
@@ -1725,6 +1770,7 @@ namespace lfs::training {
         crf_exp_avg_sq_.zero_();
         crf_grad_.zero_();
         step_ = 0;
+        frame_steps_.assign(static_cast<size_t>(num_frames_), 0);
         current_lr_ = config_.warmup_steps > 0 ? initial_lr_ * config_.warmup_start_factor : initial_lr_;
         has_exif_prior_ = false;
         exif_ev_count_ = 0;
@@ -1966,6 +2012,7 @@ namespace lfs::training {
         ctrl_bwd_rgb_w_ = 0;
 
         init_color_pinv_block_diag();
+        frame_steps_.assign(static_cast<size_t>(num_frames), std::max<int64_t>(0, step / std::max(1, num_frames)));
         finalized_ = true;
     }
 
@@ -2012,6 +2059,7 @@ namespace lfs::training {
         std::swap(exif_ev_count_, loaded.exif_ev_count_);
         std::swap(exif_ev_ss_, loaded.exif_ev_ss_);
         std::swap(has_exif_prior_, loaded.has_exif_prior_);
+        std::swap(frame_steps_, loaded.frame_steps_);
     }
 
     void PPISP::serialize_inference(std::ostream& os) const {
