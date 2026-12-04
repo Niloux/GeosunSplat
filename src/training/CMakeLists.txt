@@ -203,16 +203,8 @@ target_link_libraries(lfs_training
         ZLIB::ZLIB
 )
 
-if(LFS_TRAINER_ONLY)
-    # No Python scripts, MoGe-2 prior generation or Mesh2Splat initialization.
-    target_compile_definitions(lfs_training PUBLIC LFS_TRAINER_ONLY)
-else()
-    target_link_libraries(lfs_training
-        PRIVATE
-            lfs_python_utils
-            lfs_rendering           # Mesh2Splat for mesh initialization
-    )
-endif()
+# No Python scripts, MoGe-2 prior generation or Mesh2Splat in the slim build.
+target_compile_definitions(lfs_training PUBLIC LFS_TRAINER_ONLY)
 
 # Set C++ standard
 set_target_properties(lfs_training PROPERTIES

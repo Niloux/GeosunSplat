@@ -1,5 +1,0 @@
-/* Shared border roles and shape scale. */
-
-.bugreport-radio-option {
-    border-radius: 3dp;
-}

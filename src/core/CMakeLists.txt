@@ -5,6 +5,9 @@
 # core module - LibTorch-free core + tensor library (SHARED)
 # ============================================================================
 
+# OpenMP for tensor & core_cuda multi-threaded operations
+find_package(OpenMP)
+
 # Tensor CUDA kernels (STATIC, linked privately)
 add_subdirectory(tensor)
 
@@ -176,8 +179,7 @@ target_link_libraries(lfs_core
         OpenEXR::OpenEXRCore
         OpenMeshCore
 )
-# OpenMP for tensor multi-threaded operations
-find_package(OpenMP)
+# Link OpenMP if found at top of core module
 if(OpenMP_CXX_FOUND)
     target_link_libraries(lfs_core PRIVATE OpenMP::OpenMP_CXX)
     message(STATUS "[ok] OpenMP support enabled for lfs_core")

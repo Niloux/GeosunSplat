@@ -1,5 +1,5 @@
 @echo off
-rem Build the windows-release preset (LichtFeld-Studio.exe).
+rem Build the windows-release preset (LichtFeld-Slim.exe).
 rem Usage: scripts\build-windows-release.cmd [clean]
 rem
 rem With Chinese MSVC, cl reports its /showIncludes notes in UTF-8 and the
@@ -53,14 +53,14 @@ if exist "%BUILD%\.ninja_deps" if exist "%BUILD%\CMakeCache.txt" (
     if errorlevel 1 exit /b 1
 )
 
-cmake --build "%BUILD%" --target LichtFeld-Studio
+cmake --build "%BUILD%" --target LichtFeld-Slim
 if errorlevel 1 exit /b 1
 
-"%BUILD%\LichtFeld-Studio.exe" --version
+"%BUILD%\LichtFeld-Slim.exe" --version
 if errorlevel 1 (
-    echo Smoke test failed: LichtFeld-Studio.exe --version returned errorlevel %ERRORLEVEL%.
+    echo Smoke test failed: LichtFeld-Slim.exe --version returned errorlevel %ERRORLEVEL%.
     exit /b 1
 )
 
 echo.
-echo Built %BUILD%\LichtFeld-Studio.exe
+echo Built %BUILD%\LichtFeld-Slim.exe

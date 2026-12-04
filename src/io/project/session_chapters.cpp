@@ -6,7 +6,6 @@
 #include "io/session_chapters.hpp"
 
 #include "core/uuid.hpp"
-#include "rendering/coordinate_conventions.hpp"
 
 #include <algorithm>
 #include <array>
@@ -17,6 +16,7 @@
 #include <cstring>
 #include <exception>
 #include <format>
+#include <glm/glm.hpp>
 #include <limits>
 #include <map>
 #include <optional>
@@ -115,10 +115,19 @@ namespace lfs::io::project {
             });
         }
 
+        glm::mat3 localMakeVisualizerLookAtRotation(const glm::vec3& eye, const glm::vec3& target) {
+            const glm::vec3 forward = glm::normalize(target - eye);
+            const glm::vec3 up_ref(0.0f, 1.0f, 0.0f);
+            const glm::vec3 right = glm::normalize(glm::cross(forward, up_ref));
+            const glm::vec3 backward = -forward;
+            const glm::vec3 camera_up = glm::normalize(glm::cross(backward, right));
+            return glm::mat3(right, camera_up, backward);
+        }
+
         Json default_camera_look_at_rotation() {
             // Same look-at as Viewport::CameraMotion (from t toward origin).
             return rotation_matrix(
-                lfs::rendering::makeVisualizerLookAtRotation(
+                localMakeVisualizerLookAtRotation(
                     glm::vec3(-5.657f, 3.0f, -5.657f),
                     glm::vec3(0.0f, 0.0f, 0.0f)));
         }

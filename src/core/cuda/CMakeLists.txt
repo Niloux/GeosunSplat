@@ -25,13 +25,6 @@ set(LFS_CORE_CUDA_SOURCES
 
 add_library(lfs_core_cuda STATIC ${LFS_CORE_CUDA_SOURCES})
 
-# Keep the MSVC-hosted nvcc diagnostics surface compiling as an independent TU.
-# Linux nvcc locks the header/API shape; Windows CI remains the ICE verifier.
-add_library(lfs_cuda_diagnostics_compile_check OBJECT
-    diagnostics_compile_check.cpp
-    diagnostics_compile_check.cu
-)
-
 target_include_directories(lfs_core_cuda
     PUBLIC
         ${CMAKE_SOURCE_DIR}/include
@@ -45,19 +38,6 @@ target_include_directories(lfs_core_cuda
         ${CMAKE_SOURCE_DIR}/src/core/tensor/internal  # For memory_pool.hpp and other internal headers
 )
 
-target_include_directories(lfs_cuda_diagnostics_compile_check
-    PRIVATE
-        ${CMAKE_SOURCE_DIR}/include
-        ${CMAKE_SOURCE_DIR}/src
-        ${CMAKE_SOURCE_DIR}/src/core/include
-        ${CMAKE_BINARY_DIR}/include
-        ${CUDAToolkit_INCLUDE_DIRS}
-        ${CMAKE_CURRENT_SOURCE_DIR}
-        ${CMAKE_SOURCE_DIR}/src/core/tensor
-        ${CMAKE_SOURCE_DIR}/src/core/tensor/internal
-)
-
-find_package(OpenMP REQUIRED COMPONENTS CXX)
 target_link_libraries(lfs_core_cuda
     PUBLIC
         CUDA::cudart
@@ -69,34 +49,9 @@ target_link_libraries(lfs_core_cuda
         OpenMP::OpenMP_CXX
 )
 
-target_link_libraries(lfs_cuda_diagnostics_compile_check
-    PRIVATE
-        CUDA::cudart
-        lfs_diagnostics
-        spdlog::spdlog
-        glm::glm
-        OpenMP::OpenMP_CXX
-)
-if(LFS_TRAINER_ONLY)
-    # The check includes Vulkan rasterizer and visualizer headers.
-    set_target_properties(lfs_cuda_diagnostics_compile_check PROPERTIES EXCLUDE_FROM_ALL TRUE)
-else()
-    target_link_libraries(lfs_cuda_diagnostics_compile_check PRIVATE Vulkan::Vulkan)
-endif()
-
 set_target_properties(lfs_core_cuda PROPERTIES
     CUDA_STANDARD 20
     CUDA_STANDARD_REQUIRED ON
-    CUDA_SEPARABLE_COMPILATION OFF
-    POSITION_INDEPENDENT_CODE ON
-)
-
-set_target_properties(lfs_cuda_diagnostics_compile_check PROPERTIES
-    CXX_STANDARD 23
-    CXX_STANDARD_REQUIRED ON
-    CUDA_STANDARD 20
-    CUDA_STANDARD_REQUIRED ON
-    CUDA_ARCHITECTURES "${LichtFeld-Studio_CUDA_ARCH}"
     CUDA_SEPARABLE_COMPILATION OFF
     POSITION_INDEPENDENT_CODE ON
 )
@@ -109,24 +64,10 @@ target_compile_options(lfs_core_cuda PRIVATE
     $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CONFIG:Debug>,$<CXX_COMPILER_ID:GNU>>:-O0 -g --extended-lambda --expt-relaxed-constexpr>
 )
 
-target_compile_options(lfs_cuda_diagnostics_compile_check PRIVATE
-    # Keep the C++ half of this compile-only target on MSVC's traditional
-    # preprocessor. Production C++ uses /Zc:preprocessor; this override proves
-    # that diagnostics headers remain independently portable without the flag.
-    $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:MSVC>>:/Zc:preprocessor->
-    $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CXX_COMPILER_ID:MSVC>,$<CONFIG:Debug>>:-O0 -g --extended-lambda --expt-relaxed-constexpr -Xcompiler=/utf-8 -Xcompiler=/D_CRT_SECURE_NO_WARNINGS --diag-suppress=27>
-    $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CXX_COMPILER_ID:MSVC>,$<CONFIG:Release>>:-O3 -use_fast_math --extended-lambda --expt-relaxed-constexpr --ptxas-options=-v -Xcompiler=/DNDEBUG -Xcompiler=/utf-8 -Xcompiler=/D_CRT_SECURE_NO_WARNINGS --diag-suppress=27>
-    $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CXX_COMPILER_ID:GNU>>:-use_fast_math --extended-lambda --expt-relaxed-constexpr --ptxas-options=-v>
-    $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CONFIG:Debug>,$<CXX_COMPILER_ID:GNU>>:-O0 -g --extended-lambda --expt-relaxed-constexpr>
-)
-
 # Windows: Disable fmt Unicode check for CUDA files
 target_compile_definitions(lfs_core_cuda PRIVATE LFS_CORE_EXPORTS)
 if(MSVC)
     target_compile_definitions(lfs_core_cuda PRIVATE
-        $<$<COMPILE_LANGUAGE:CUDA>:FMT_UNICODE=0>
-    )
-    target_compile_definitions(lfs_cuda_diagnostics_compile_check PRIVATE
         $<$<COMPILE_LANGUAGE:CUDA>:FMT_UNICODE=0>
     )
 endif()

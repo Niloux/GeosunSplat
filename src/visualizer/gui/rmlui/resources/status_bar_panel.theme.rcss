@@ -1,5 +1,0 @@
-/* Theme-dependent status bar panel styles. */
-
-body.status-bar-panel {
-    background-color: transparent;
-}

@@ -121,6 +121,15 @@ if(TARGET nvimgcodec)
                 "$<TARGET_FILE_DIR:LichtFeld-Slim>"
             COMMENT "Copying nvjpeg2k extension for LichtFeld-Slim"
         )
+        set(_slim_nvjpeg2k_rt "${CMAKE_BINARY_DIR}/_deps/nvjpeg2k_headers-src/lib/${CUDAToolkit_VERSION_MAJOR}/nvjpeg2k_0.dll")
+        if(EXISTS "${_slim_nvjpeg2k_rt}")
+            add_custom_command(TARGET LichtFeld-Slim POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    "${_slim_nvjpeg2k_rt}"
+                    "$<TARGET_FILE_DIR:LichtFeld-Slim>/nvjpeg2k_0.dll"
+                COMMENT "Copying nvjpeg2k runtime for LichtFeld-Slim"
+            )
+        endif()
     endif()
 endif()
 
@@ -160,9 +169,9 @@ add_custom_command(TARGET LichtFeld-Slim POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E make_directory
         "$<TARGET_FILE_DIR:LichtFeld-Slim>/assets/fonts"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
-        "${CMAKE_SOURCE_DIR}/src/visualizer/gui/assets/fonts/Inter-Regular.ttf"
-        "${CMAKE_SOURCE_DIR}/src/visualizer/gui/assets/fonts/Inter-SemiBold.ttf"
-        "${CMAKE_SOURCE_DIR}/src/rendering/resources/assets/JetBrainsMono-Regular.ttf"
+        "${CMAKE_SOURCE_DIR}/resources/fonts/Inter-Regular.ttf"
+        "${CMAKE_SOURCE_DIR}/resources/fonts/Inter-SemiBold.ttf"
+        "${CMAKE_SOURCE_DIR}/resources/fonts/JetBrainsMono-Regular.ttf"
         "$<TARGET_FILE_DIR:LichtFeld-Slim>/assets/fonts"
     COMMENT "Copying UI fonts for LichtFeld-Slim"
 )
