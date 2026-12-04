@@ -42,18 +42,10 @@
 #include "io/filesystem_utils.hpp"
 #include "io/loader.hpp"
 #include "io/loaders/missing_dataset_images.hpp"
-#include "io/video/video_encoder.hpp"
-#include "io/video/video_export_schedule.hpp"
-#include "preprocessing/preprocess.hpp"
 #include "python/runner.hpp"
-#include "rendering/coordinate_conventions.hpp"
-#include "sequencer/timeline.hpp"
 #include "training/rasterization/fast_rasterizer.hpp"
-#include "training/rasterization/gsplat_rasterizer.hpp"
 #include "visualizer/gui/layout_state.hpp"
 #include "visualizer/gui/panels/python_scripts_panel.hpp"
-#include "visualizer/gui/video_widget_interface.hpp"
-#include "visualizer/gui/windows/video_extractor_dialog.hpp"
 #include "visualizer/input/input_bindings.hpp"
 #include "visualizer/preferences.hpp"
 #include <condition_variable>
@@ -81,9 +73,11 @@
 namespace lfs::app {
 
     std::optional<core::nn::WeightFile> prepare_lpips_weights(const bool allow_download) {
+        static_cast<void>(allow_download);
         const auto custom = core::environment::value("LFS_LPIPS_WEIGHTS");
-        auto result = custom ? core::nn::WeightFile::open(core::utf8_to_path(*custom))
-                             : lfs::preprocessing::ensure_lpips_weights(allow_download);
+        if (!custom)
+            return std::nullopt;
+        auto result = core::nn::WeightFile::open(core::utf8_to_path(*custom));
         if (result)
             return std::move(*result);
         LOG_WARN("LPIPS unavailable: {}", result.error().detail());
@@ -1208,139 +1202,10 @@ namespace lfs::app {
             core::flush_and_exit(0);
         }
 
-        // Renders a sequencer camera path against a trained scene to a video file, headless.
         int runHeadlessRender(std::unique_ptr<lfs::core::param::TrainingParameters> params) {
-            const auto& cfg = *params->render_path;
-
-            // Load the trained scene.
-            std::shared_ptr<core::SplatData> model;
-            const auto load_ext = lfs::core::path_to_utf8(cfg.load_path.extension());
-            if (load_ext == ".resume") {
-                auto splat_result = core::load_checkpoint_splat_data(cfg.load_path);
-                if (!splat_result) {
-                    LOG_ERROR("Failed to load checkpoint: {}", splat_result.error());
-                    return 1;
-                }
-                model = std::make_shared<core::SplatData>(std::move(*splat_result));
-            } else {
-                auto loader = lfs::io::Loader::create();
-                auto load_result = loader->load(cfg.load_path);
-                if (!load_result) {
-                    LOG_ERROR("Failed to load scene: {}", load_result.error().message);
-                    return 1;
-                }
-                if (auto* const splat = std::get_if<std::shared_ptr<core::SplatData>>(&load_result->data)) {
-                    model = *splat;
-                } else {
-                    LOG_ERROR("--render-load is not a Gaussian splat scene: {}", core::path_to_utf8(cfg.load_path));
-                    return 1;
-                }
-            }
-            if (!model || model->size() == 0) {
-                LOG_ERROR("Loaded scene has no Gaussians: {}", core::path_to_utf8(cfg.load_path));
-                return 1;
-            }
-
-            lfs::sequencer::Timeline timeline;
-            if (!timeline.loadFromJson(core::path_to_utf8(cfg.camera_path)) || timeline.empty()) {
-                LOG_ERROR("Failed to load camera path (or it has no keyframes): {}", core::path_to_utf8(cfg.camera_path));
-                return 1;
-            }
-
-            // Solid black background, matching Trainer's default bg_color init.
-            auto background = core::Tensor::empty({3}, core::Device::CPU, core::DataType::Float32);
-            {
-                auto* const bg_ptr = background.ptr<float>();
-                bg_ptr[0] = bg_ptr[1] = bg_ptr[2] = 0.0f;
-            }
-            background = background.to(core::Device::CUDA);
-
-            lfs::io::video::VideoEncoder encoder;
-            lfs::io::video::VideoExportOptions options;
-            options.preset = lfs::io::video::VideoPreset::CUSTOM;
-            options.width = cfg.width;
-            options.height = cfg.height;
-            options.framerate = cfg.fps;
-            options.crf = cfg.crf;
-            options.provenance = cfg.include_provenance ? core::make_provenance_stamp()
-                                                        : core::make_minimal_provenance_stamp();
-            if (const auto open_result = encoder.open(cfg.output_path, options); !open_result) {
-                LOG_ERROR("Failed to open video encoder: {}", open_result.error());
-                return 1;
-            }
-
-            const float duration = timeline.clipDuration();
-            const int total_frames = lfs::io::video::videoExportFrameCount(duration, cfg.fps);
-            LOG_INFO("Rendering {} frame(s) ({:.2f}s @ {}fps) from {} to {}",
-                     total_frames, duration, cfg.fps,
-                     core::path_to_utf8(cfg.camera_path), core::path_to_utf8(cfg.output_path));
-
-            for (int frame = 0; frame < total_frames; ++frame) {
-                const float t = lfs::io::video::videoExportSampleTime(frame, cfg.fps);
-                const auto cam_state = timeline.evaluate(t);
-
-                const glm::mat4 data_view = rendering::dataWorldToCameraFromVisualizerPose(
-                    glm::mat3_cast(cam_state.rotation), cam_state.position);
-                const glm::mat3 r_w2c(data_view);
-                const glm::vec3 t_w2c(data_view[3]);
-
-                std::vector<float> r_flat(9);
-                for (int row = 0; row < 3; ++row) {
-                    for (int col = 0; col < 3; ++col) {
-                        r_flat[row * 3 + col] = r_w2c[col][row]; // glm is column-major
-                    }
-                }
-                auto R = core::Tensor::from_vector(r_flat, {3, 3}, core::Device::CPU);
-                auto T = core::Tensor::from_vector(
-                    std::vector<float>{t_w2c.x, t_w2c.y, t_w2c.z}, {3}, core::Device::CPU);
-
-                const auto [focal_x, focal_y] = rendering::computePixelFocalLengths(
-                    {cfg.width, cfg.height}, cam_state.focal_length_mm);
-
-                core::Camera camera(
-                    R, T,
-                    focal_x, focal_y,
-                    static_cast<float>(cfg.width) * 0.5f, static_cast<float>(cfg.height) * 0.5f,
-                    core::Tensor::empty({0}, core::Device::CPU),
-                    core::Tensor::empty({0}, core::Device::CPU),
-                    core::CameraModelType::PINHOLE,
-                    std::format("frame_{:06d}", frame),
-                    {}, {},
-                    cfg.width, cfg.height,
-                    frame);
-
-                const bool mip_filter = params->optimization.mip_filter;
-                auto render_output = params->optimization.gut
-                                         ? training::gsplat_rasterize(camera, *model, background, 1.0f, mip_filter,
-                                                                      training::GsplatRenderMode::RGB, true)
-                                         : training::fast_rasterize(camera, *model, background, mip_filter);
-                auto image = render_output.image;
-                if (image.dtype() != core::DataType::Float32) {
-                    image = image.to(core::DataType::Float32);
-                }
-                if (image.device() != core::Device::CUDA) {
-                    image = image.cuda();
-                }
-                auto image_hwc = image.permute({1, 2, 0}).contiguous();
-
-                const auto write_result = encoder.writeFrameGpu(image_hwc.data_ptr(), cfg.width, cfg.height, nullptr);
-                if (!write_result) {
-                    LOG_ERROR("Failed to encode frame {}: {}", frame, write_result.error());
-                    if (const auto close_result = encoder.close(); !close_result)
-                        LOG_WARN("Failed to finalize partial video: {}", close_result.error());
-                    return 1;
-                }
-                LOG_INFO("Encoded frame {}/{}", frame + 1, total_frames);
-            }
-
-            if (const auto close_result = encoder.close(); !close_result) {
-                LOG_ERROR("Failed to finalize video: {}", close_result.error());
-                return 1;
-            }
-
-            LOG_INFO("Wrote {} frame(s) to {}", total_frames, core::path_to_utf8(cfg.output_path));
-            core::mark_clean_exit();
-            return 0;
+            static_cast<void>(params);
+            LOG_ERROR("Headless video rendering is not supported in this build");
+            return 1;
         }
 
         // Only an accurate paraphrase of SM 7.5 — Turing also covers the GTX 16-series and T4,
@@ -1529,13 +1394,6 @@ namespace lfs::app {
             warmupCudaAsync();
 
             lfs::event::CommandCenterBridge::instance().set(&lfs::training::CommandCenter::instance());
-
-            lfs::gui::setVideoWidgetFactory([] {
-                return std::make_unique<lfs::gui::VideoExtractorDialog>();
-            });
-            lfs::gui::setVideoEncoderFactory([] {
-                return std::make_unique<lfs::io::video::VideoEncoder>();
-            });
 
             constexpr auto graphics_backend = lfs::vis::GraphicsBackend::Vulkan;
             const auto startup_project =

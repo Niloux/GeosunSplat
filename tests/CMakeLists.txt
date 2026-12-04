@@ -299,7 +299,6 @@ if(BUILD_VISUALIZER_TESTS)
     )
     # Focused RmlUi migration contracts for the retained master interface.
     add_executable(lichtfeld_rmlui_tests
-        test_assisted_masking.cpp
         test_model_cache.cpp
         test_rml_text_input_handler.cpp
         test_rml_text_input_native_keys.cpp
@@ -318,7 +317,7 @@ if(BUILD_VISUALIZER_TESTS)
         $<TARGET_PROPERTY:lfs_visualizer,INCLUDE_DIRECTORIES>)
     target_compile_definitions(lichtfeld_rmlui_tests PRIVATE PROJECT_ROOT_PATH="${CMAKE_SOURCE_DIR}")
     target_link_libraries(lichtfeld_rmlui_tests PRIVATE
-        lfs_visualizer lfs_preprocessing lfs_core lfs_python_runtime GTest::gtest_main Zep::Zep SDL3::SDL3)
+        lfs_visualizer lfs_core lfs_python_runtime GTest::gtest_main Zep::Zep SDL3::SDL3)
     if(MSVC)
         target_link_options(lichtfeld_rmlui_tests PRIVATE "/DELAYLOAD:nvcuda.dll")
         target_link_libraries(lichtfeld_rmlui_tests PRIVATE delayimp)
@@ -1319,7 +1318,6 @@ target_include_directories(lichtfeld_tests PRIVATE
     ${CMAKE_SOURCE_DIR}/tests
     ${CMAKE_SOURCE_DIR}/src/training   # For training headers
     ${CMAKE_SOURCE_DIR}/src            # For module headers
-    ${CMAKE_SOURCE_DIR}/src/preprocessing/include
     ${CMAKE_SOURCE_DIR}/src/app/include
     ${CMAKE_SOURCE_DIR}/src/visualizer # For visualizer-relative headers (e.g. gui/ui_widgets.hpp)
     ${CMAKE_SOURCE_DIR}/external/spz   # SPZ library headers
@@ -1377,7 +1375,7 @@ target_compile_definitions(lichtfeld_tests PRIVATE LFS_SIMPLIFY_TEST_PLY="${LFS_
 
 if(CMAKE_CXX_LINK_GROUP_USING_RESCAN_SUPPORTED)
     set(LFS_TEST_INTERNAL_LINK_LIBS
-        "$<LINK_GROUP:RESCAN,lfs_visualizer,lfs_sequencer,lfs_rendering,lfs_training,lfs_core,lfs_geometry,lfs_io,lfs_video,fastlfs_backend,spz_lib,lfs_python_utils>"
+        "$<LINK_GROUP:RESCAN,lfs_visualizer,lfs_sequencer,lfs_rendering,lfs_training,lfs_core,lfs_geometry,lfs_io,fastlfs_backend,spz_lib,lfs_python_utils>"
     )
 else()
     set(LFS_TEST_INTERNAL_LINK_LIBS
@@ -1388,7 +1386,6 @@ else()
         lfs_core
         lfs_geometry
         lfs_io
-        lfs_video
         fastlfs_backend
         spz_lib
         lfs_python_utils
@@ -1397,7 +1394,6 @@ endif()
 
 # Link libraries
 target_link_libraries(lichtfeld_tests PRIVATE
-    lfs_preprocessing
     ${LFS_TEST_INTERNAL_LINK_LIBS}
 
     # External libraries

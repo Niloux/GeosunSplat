@@ -42,20 +42,7 @@
     "gui": {
       "description": "Dependencies of the GUI application (visualizer, Python, video, MCP/TCP, MoGe preprocessing). Trainer-only builds disable this default feature.",
       "dependencies": [
-        "curl",
-        {
-          "name": "ffmpeg",
-          "features": [
-            "avcodec",
-            "avfilter",
-            "avformat",
-            "nvcodec",
-            "swscale",
-            "x264"
-          ]
-        },
         "freetype",
-        "libplacebo",
         "nanobind",
         {
           "name": "nativefiledialog-extended",
@@ -132,14 +119,6 @@
       "version": "6.4.8"
     },
     {
-      "name": "ffmpeg",
-      "version": "8.1.2#3"
-    },
-    {
-      "name": "ffnvcodec",
-      "version": "13.0.19.0"
-    },
-    {
       "name": "freetype",
       "version": "2.14.3"
     },
@@ -214,10 +193,6 @@
     {
       "name": "shader-slang",
       "version": "2026.5"
-    },
-    {
-      "name": "curl",
-      "version": "8.23.0"
     },
     {
       "name": "expat",

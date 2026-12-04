@@ -209,7 +209,6 @@ if(LFS_TRAINER_ONLY)
 else()
     target_link_libraries(lfs_training
         PRIVATE
-            lfs_preprocessing       # MoGe-2 normal auto-generate
             lfs_python_utils
             lfs_rendering           # Mesh2Splat for mesh initialization
     )

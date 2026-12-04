@@ -9,9 +9,6 @@
 #include "core/logger.hpp"
 #include "core/path_utils.hpp"
 #include "io/filesystem_utils.hpp"
-#ifndef LFS_TRAINER_ONLY
-#include "preprocessing/preprocess.hpp"
-#endif
 
 #include <algorithm>
 #include <array>
@@ -175,8 +172,8 @@ namespace lfs::training {
             const std::string& normals_folder,
             std::span<const PriorMapJob> jobs,
             const PriorMapProgress& progress) {
-#ifdef LFS_TRAINER_ONLY
             static_cast<void>(params);
+            static_cast<void>(dataset_root);
             static_cast<void>(images_folder);
             static_cast<void>(depth_folder);
             static_cast<void>(normals_folder);
@@ -185,56 +182,11 @@ namespace lfs::training {
             return std::unexpected(lfs::make_error(lfs::ErrorInit{
                 .code = lfs::ErrorCode::FailedPrecondition,
                 .domain = lfs::ErrorDomain::Training,
-                .user_message = "prior map generation is not available in the trainer-only build",
+                .user_message = "prior map generation is not available in this build",
                 .detail = "MoGe-2 is not built; provide depth/normal maps with the dataset "
                           "or pass --no-depth-auto-generate / --no-normal-auto-generate",
                 .detection = LFS_SOURCE_SITE_CURRENT(),
             }));
-#else
-            using lfs::core::param::PreprocessOutputMode;
-            std::size_t done_before = 0;
-            for (const auto mode : {PreprocessOutputMode::Both, PreprocessOutputMode::Depth,
-                                    PreprocessOutputMode::Normals}) {
-                lfs::core::param::PreprocessParameters pp;
-                pp.dataset_path = dataset_root;
-                pp.images_folder = images_folder;
-                pp.mode = mode;
-                // Jobs are only cameras without a valid map; overwrite stale mismatched files.
-                pp.overwrite = true;
-                pp.no_download = params.safe_mode;
-                pp.depth_folder = depth_folder;
-                pp.normals_folder = normals_folder;
-                for (const auto& job : jobs) {
-                    const bool depth = !job.depth_output_path.empty();
-                    const bool normal = !job.normal_output_path.empty();
-                    const auto job_mode = depth && normal ? PreprocessOutputMode::Both
-                                          : depth         ? PreprocessOutputMode::Depth
-                                                          : PreprocessOutputMode::Normals;
-                    if (job_mode == mode)
-                        pp.image_paths.push_back(job.image_path);
-                }
-                if (pp.image_paths.empty())
-                    continue;
-
-                const std::size_t batch = pp.image_paths.size();
-                const auto result = lfs::preprocessing::run_preprocess_ex(
-                    pp, [&](const std::size_t done, std::size_t, const std::string_view filename) {
-                        if (progress)
-                            progress(done_before + done, jobs.size(), filename);
-                    });
-                if (!result.ok) {
-                    return std::unexpected(lfs::make_error(lfs::ErrorInit{
-                        .code = lfs::ErrorCode::Internal,
-                        .domain = lfs::ErrorDomain::Training,
-                        .user_message = "prior map generation failed",
-                        .detail = result.error,
-                        .detection = LFS_SOURCE_SITE_CURRENT(),
-                    }));
-                }
-                done_before += batch;
-            }
-            return {};
-#endif
         }
 
     } // namespace

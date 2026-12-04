@@ -689,7 +689,6 @@ add_subdirectory(src/io)         # I/O module (lfs::io namespace)
 if(NOT LFS_TRAINER_ONLY)
 add_subdirectory(src/rendering)  # Rendering module (lfs::rendering namespace)
 add_subdirectory(src/sequencer)  # Sequencer module (lfs::sequencer namespace)
-add_subdirectory(src/preprocessing) # CLI preprocessing module (ONNXRuntime)
 add_subdirectory(src/visualizer) # Visualizer module (lfs::vis namespace)
 endif()
 add_subdirectory(src/geometry)   # Geometry utilities
@@ -791,7 +790,7 @@ target_include_directories(${PROJECT_NAME}
 
 if(CMAKE_CXX_LINK_GROUP_USING_RESCAN_SUPPORTED)
     set(LFS_APP_INTERNAL_LINK_LIBS
-        "$<LINK_GROUP:RESCAN,lfs_visualizer,lfs_sequencer,lfs_rendering_tensor,lfs_training,lfs_preprocessing,lfs_geometry,lfs_core,lfs_io,lfs_video,fastlfs_backend,lfs_python_utils>"
+        "$<LINK_GROUP:RESCAN,lfs_visualizer,lfs_sequencer,lfs_rendering_tensor,lfs_training,lfs_geometry,lfs_core,lfs_io,fastlfs_backend,lfs_python_utils>"
     )
 else()
     set(LFS_APP_INTERNAL_LINK_LIBS
@@ -799,11 +798,9 @@ else()
         lfs_sequencer
         lfs_rendering_tensor
         lfs_training
-        lfs_preprocessing
         lfs_geometry
         lfs_core
         lfs_io
-        lfs_video
         fastlfs_backend
         lfs_python_utils
     )

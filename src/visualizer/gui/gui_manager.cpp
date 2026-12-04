@@ -16,7 +16,6 @@
 #include "core/resource_messages.hpp"
 #include "diagnostics/vram_ledger_model.hpp"
 #include "diagnostics/vram_profiler.hpp"
-#include "gui/assisted_masking.hpp"
 #include "gui/camera_thumbnail_policy.hpp"
 #include "gui/frustum_overlay_key.hpp"
 #include "gui/guide_segment_clipping.hpp"
@@ -4680,8 +4679,8 @@ namespace lfs::vis::gui {
             }
         });
         lfs::python::set_rml_manager(&rmlui_manager_);
-        rmlui_manager_.setPreviewMemoryProvider([this](std::string_view key) {
-            return async_tasks_.assistedMasking().sequencePreview(key);
+        rmlui_manager_.setPreviewMemoryProvider([](std::string_view) -> std::weak_ptr<const std::vector<std::byte>> {
+            return {};
         });
         initDevResourceHotReload();
 

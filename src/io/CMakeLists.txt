@@ -111,108 +111,6 @@ target_compile_definitions(spz_lib PUBLIC SPZ_BUILD_EXTENSIONS)
 target_compile_features(spz_lib PUBLIC cxx_std_17)
 set_target_properties(spz_lib PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
-# Video encoding library (FFmpeg + CUDA for GPU-accelerated encoding)
-if(NOT LFS_TRAINER_ONLY)
-find_package(PkgConfig REQUIRED)
-# Keep pkg-config results separate from FindFFMPEG's cached variables.
-pkg_check_modules(LFS_FFMPEG REQUIRED IMPORTED_TARGET
-        libavcodec
-        libavformat
-        libswscale
-        libavutil
-)
-pkg_check_modules(LIBPLACEBO REQUIRED IMPORTED_TARGET libplacebo)
-
-add_library(lfs_video STATIC
-        include/io/video/video_encoder_interface.hpp
-        include/io/video/video_export_options.hpp
-        include/io/video/video_frame_rate.hpp
-        include/io/video/video_frame_geometry.hpp
-        include/io/video/video_extensions.hpp
-        video/video_encoder.hpp
-        video/video_encoder.cpp
-        video/color_convert.cuh
-        video/color_convert.cu
-        video/cuda_frame_handoff.hpp
-        video/cuda_frame_handoff.cpp
-        video/video_metadata.hpp
-        video/video_metadata.cpp
-        video_frame_extractor.hpp
-        video_frame_extractor.cpp
-        sharpness_score.hpp
-        sharpness_score.cpp
-        sharpness_edge.hpp
-        cuda/sharpness_score.cpp
-        cuda/sharpness_score.cu
-        hdr_tonemap.hpp
-        hdr_tonemap.cpp
-        hdr_libplacebo.hpp
-        hdr_libplacebo.cpp
-        hdr_libplacebo_av.c
-        video_player.hpp
-        video_player.cpp
-)
-
-target_include_directories(lfs_video
-        PUBLIC
-        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
-        $<INSTALL_INTERFACE:include>
-        PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}
-        ${CMAKE_SOURCE_DIR}/src/core/include
-        ${CMAKE_SOURCE_DIR}/src
-)
-target_include_directories(lfs_video SYSTEM PRIVATE
-    ${CMAKE_SOURCE_DIR}/external
-)
-
-target_link_libraries(lfs_video
-        PRIVATE
-        lfs_core
-        PkgConfig::LFS_FFMPEG
-        spdlog::spdlog
-        CUDA::cudart
-        CUDA::cuda_driver
-        TBB::tbb
-)
-
-if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    # FFmpeg assembly references archive-local data directly. Keep those symbols
-    # local in every ELF consumer, including Python modules reached transitively.
-    target_link_options(lfs_video INTERFACE
-            "LINKER:--exclude-libs,libavcodec.a:libavutil.a")
-endif()
-
-# libplacebo's static pkg-config dependency chain includes shaderc and
-# SPIR-V Tools. GNU ld resolves static archives left-to-right, so rescan the
-# complete chain on ELF platforms.
-if(UNIX AND NOT APPLE)
-    target_link_libraries(lfs_video PRIVATE
-            "-Wl,--start-group"
-            PkgConfig::LIBPLACEBO
-            "-Wl,--end-group"
-    )
-else()
-    target_link_libraries(lfs_video PRIVATE PkgConfig::LIBPLACEBO)
-endif()
-
-target_compile_features(lfs_video PUBLIC cxx_std_23)
-
-set_target_properties(lfs_video PROPERTIES
-        CUDA_SEPARABLE_COMPILATION OFF
-        CUDA_STANDARD 20
-        CUDA_STANDARD_REQUIRED ON
-        POSITION_INDEPENDENT_CODE ON
-)
-
-target_compile_options(lfs_video PRIVATE
-        $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CXX_COMPILER_ID:MSVC>,$<CONFIG:Debug>>:-O0 -g --extended-lambda -Xcompiler=/utf-8>
-        $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CXX_COMPILER_ID:MSVC>,$<CONFIG:Release>>:-O3 -use_fast_math --extended-lambda -Xcompiler=/utf-8>
-        $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<NOT:$<CXX_COMPILER_ID:MSVC>>,$<CONFIG:Debug>>:-O0 -g --extended-lambda>
-        $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<NOT:$<CXX_COMPILER_ID:MSVC>>,$<CONFIG:Release>>:-O3 -use_fast_math --extended-lambda>
-)
-endif() # NOT LFS_TRAINER_ONLY
-
 # Main IO library
 add_library(lfs_tinyusdz STATIC
         ${CMAKE_SOURCE_DIR}/external/tinyusdz/src/ascii-parser-basetype.cc
@@ -258,6 +156,9 @@ endif()
 
 add_library(lfs_io STATIC
     collision_export.cpp
+    sharpness_score.hpp
+    sharpness_score.cpp
+    sharpness_edge.hpp
         # Implementation file only (header is in include/io/)
         loader.cpp
         splat_decimate.cpp

@@ -7,12 +7,12 @@
 add_library(lfs_depth_anchor STATIC
     depth_anchor_cache.cpp
     depth_anchor_cache.hpp
-    ../../preprocessing/lens_views.cu
+    lens_views.cu
 )
 
 target_include_directories(lfs_depth_anchor
     PUBLIC
-        $<BUILD_INTERFACE:${CMAKE_SOURCE_DIR}/src/preprocessing/include>
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>
     PRIVATE
         ${CMAKE_SOURCE_DIR}/src          # For training/kernels/depth_loss.hpp

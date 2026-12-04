@@ -86,7 +86,6 @@ add_library(lfs_visualizer ${LFS_VIS_LIB_TYPE}
         gui/native_panels.cpp
         gui/layout_state.cpp
         gui/async_task_manager.cpp
-        gui/assisted_masking.cpp
         gui/gallery_scene_publication.cpp
         gui/bounds_gizmo.cpp
         gui/rotation_gizmo.cpp
@@ -133,7 +132,6 @@ add_library(lfs_visualizer ${LFS_VIS_LIB_TYPE}
         # Terminal emulator
         gui/terminal/pty_process.cpp
         gui/terminal/terminal_widget.cpp
-        gui/windows/video_extractor_dialog.cpp
         gui/video_widget_factory.cpp
 
         # Scene management
@@ -242,12 +240,9 @@ target_include_directories(lfs_visualizer
 )
 
 target_link_libraries(lfs_visualizer
-        PUBLIC
-        lfs_preprocessing
         PRIVATE
         lfs_core
         lfs_diagnostics
-        lfs_video
         lfs_geometry
         lfs_io
         lfs_rendering_tensor
