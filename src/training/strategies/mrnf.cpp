@@ -3185,7 +3185,7 @@ namespace lfs::training {
         constexpr uint32_t LFS_VERSION = 3;
         constexpr uint32_t LFS_MAX_VERSION = 4;
         // Later versions may append fields; a reader takes the ones it knows.
-        constexpr uint32_t TRAILING_STATE_VERSION = 1;
+        constexpr uint32_t TRAILING_STATE_VERSION = 2;
     } // namespace
 
     void MRNF::serialize(std::ostream& os) const {
@@ -3223,6 +3223,7 @@ namespace lfs::training {
     void MRNF::serialize_trailing_state(std::ostream& os) const {
         os.write(reinterpret_cast<const char*>(&TRAILING_STATE_VERSION), sizeof(TRAILING_STATE_VERSION));
         write_peak_state(os);
+        write_cycle_stats_state(os);
     }
 
     void MRNF::deserialize_trailing_state(std::istream& is) {
@@ -3231,6 +3232,8 @@ namespace lfs::training {
         if (version == 0)
             throw std::runtime_error("Invalid MRNF trailing state: version 0");
         read_peak_state(is);
+        if (version >= 2)
+            read_cycle_stats_state(is);
     }
 
     void MRNF::write_peak_state(std::ostream& os) const {
@@ -3296,6 +3299,79 @@ namespace lfs::training {
             _step_blend_peak = std::move(step_blend_peak);
         }
         _retire_first_iter = static_cast<int>(retire_first_iter);
+    }
+
+    void MRNF::write_cycle_stats_state(std::ostream& os) const {
+        const size_t model_size = _splat_data ? static_cast<size_t>(_splat_data->size()) : 0;
+        const auto write_vector = [&](const lfs::core::Tensor& tensor) {
+            const uint8_t present = (model_size > 0 && tensor.is_valid() &&
+                                     tensor.dtype() == lfs::core::DataType::Float32 &&
+                                     tensor.ndim() == 1 && tensor.numel() == model_size)
+                                        ? 1
+                                        : 0;
+            os.write(reinterpret_cast<const char*>(&present), sizeof(present));
+            if (present) {
+                os << (tensor.is_contiguous() ? tensor : tensor.contiguous());
+            }
+        };
+
+        write_vector(_refine_weight_max);
+        write_vector(_rendered_count);
+        lfs::core::Tensor error_views;
+        if (model_size > 0 && _splat_data && _splat_data->_densification_info.is_valid() &&
+            _splat_data->_densification_info.ndim() == 2 &&
+            _splat_data->_densification_info.shape()[0] >= 4 &&
+            _splat_data->_densification_info.shape()[1] == model_size) {
+            error_views = _splat_data->_densification_info.slice(0, 3, 4).squeeze(0);
+        }
+        write_vector(error_views);
+    }
+
+    void MRNF::read_cycle_stats_state(std::istream& is) {
+        const size_t model_size = _splat_data ? static_cast<size_t>(_splat_data->size()) : 0;
+        const auto read_vector = [&](const char* label) -> lfs::core::Tensor {
+            uint8_t present = 0;
+            lfs::core::serialization_detail::read_exact(is, &present, sizeof(present), label);
+            if (present > 1)
+                throw std::runtime_error(std::string("Invalid MRNF checkpoint: ") + label + " flag must be boolean");
+            lfs::core::Tensor tensor;
+            if (present) {
+                is >> tensor;
+                if (!tensor.is_valid() || tensor.dtype() != lfs::core::DataType::Float32 ||
+                    tensor.ndim() != 1 || tensor.numel() != model_size) {
+                    throw std::runtime_error(std::string("Invalid MRNF checkpoint: ") + label + " has incompatible schema");
+                }
+            }
+            return tensor;
+        };
+
+        auto refine_weight = read_vector("refine_weight_max");
+        auto rendered_count = read_vector("rendered_count");
+        auto error_views = read_vector("error_view_count");
+
+        if (!_splat_data || model_size == 0)
+            return;
+
+        const auto dev = _splat_data->means().device();
+        const size_t capacity = splat_reserved_capacity(*_splat_data);
+        if (refine_weight.is_valid()) {
+            if (refine_weight.device() != dev)
+                refine_weight = refine_weight.to(dev);
+            reset_vector_buffer(_refine_weight_max, model_size, dev, capacity);
+            _refine_weight_max.copy_(refine_weight);
+        }
+        if (rendered_count.is_valid() && _params && _params->opacity_decay_rendered_only) {
+            if (rendered_count.device() != dev)
+                rendered_count = rendered_count.to(dev);
+            reset_vector_buffer(_rendered_count, model_size, dev, capacity);
+            _rendered_count.copy_(rendered_count);
+        }
+        if (error_views.is_valid()) {
+            ensure_densification_info_shape();
+            if (error_views.device() != dev)
+                error_views = error_views.to(dev);
+            _splat_data->_densification_info.slice(0, 3, 4).copy_(error_views.unsqueeze(0));
+        }
     }
 
     void MRNF::deserialize(std::istream& is) {

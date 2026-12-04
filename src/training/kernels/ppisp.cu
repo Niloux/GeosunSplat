@@ -25,7 +25,7 @@ namespace lfs::training::kernels {
     // Forward kernel (CHW layout). Processes a full-width row band starting at
     // y_offset within an image of full_height rows; vignetting is evaluated in
     // full-image coordinates so banded application matches the full-image pass.
-    template <bool ApplyCRF>
+    template <bool ApplyCRF, bool ClampWithoutCRF = true>
     __global__ void ppisp_forward_chw_kernel(int height, int width, int y_offset, int full_height, int num_cameras,
                                              int num_frames, const float* __restrict__ exposure_params,
                                              const VignettingChannelParams* __restrict__ vignetting_params,
@@ -66,8 +66,10 @@ namespace lfs::training::kernels {
             if (camera_idx != -1) {
                 ppisp_apply_crf(rgb, &crf_params[camera_idx * 3], rgb);
             }
-        } else if (camera_idx != -1) {
-            rgb = ppisp_clamp(rgb, 0.0f, 1.0f);
+        } else if constexpr (ClampWithoutCRF) {
+            if (camera_idx != -1) {
+                rgb = ppisp_clamp(rgb, 0.0f, 1.0f);
+            }
         }
 
         // Store output (CHW layout)
@@ -101,7 +103,7 @@ namespace lfs::training::kernels {
     }
 
     // Backward kernel (CHW layout)
-    template <int BLOCK_SIZE, bool ApplyCRF>
+    template <int BLOCK_SIZE, bool ApplyCRF, bool ClampWithoutCRF = true>
     __global__ void ppisp_backward_chw_kernel(int height, int width, int num_cameras, int num_frames,
                                               const float* __restrict__ exposure_params,
                                               const VignettingChannelParams* __restrict__ vignetting_params,
@@ -178,13 +180,15 @@ namespace lfs::training::kernels {
                 if (camera_idx != -1) {
                     ppisp_apply_crf_bwd(rgb_after_color, &crf_params[camera_idx * 3], grad_rgb, grad_rgb, grad_crf_local);
                 }
-            } else if (camera_idx != -1) {
-                if (rgb_after_color.x <= 0.0f || rgb_after_color.x >= 1.0f)
-                    grad_rgb.x = 0.0f;
-                if (rgb_after_color.y <= 0.0f || rgb_after_color.y >= 1.0f)
-                    grad_rgb.y = 0.0f;
-                if (rgb_after_color.z <= 0.0f || rgb_after_color.z >= 1.0f)
-                    grad_rgb.z = 0.0f;
+            } else if constexpr (ClampWithoutCRF) {
+                if (camera_idx != -1) {
+                    if (rgb_after_color.x <= 0.0f || rgb_after_color.x >= 1.0f)
+                        grad_rgb.x = 0.0f;
+                    if (rgb_after_color.y <= 0.0f || rgb_after_color.y >= 1.0f)
+                        grad_rgb.y = 0.0f;
+                    if (rgb_after_color.z <= 0.0f || rgb_after_color.z >= 1.0f)
+                        grad_rgb.z = 0.0f;
+                }
             }
 
             if (frame_idx != -1) {
@@ -608,7 +612,7 @@ namespace lfs::training::kernels {
                                          const float* color_params, const float* crf_params, const float* rgb_in,
                                          float* rgb_out, int band_height, int width, int y_offset, int full_height,
                                          int num_cameras, int num_frames, int camera_idx, int frame_idx,
-                                         cudaStream_t stream, bool apply_crf) {
+                                         cudaStream_t stream, bool apply_crf, bool clamp_without_crf) {
         assert(band_height > 0 && width > 0);
         assert(y_offset >= 0 && y_offset + band_height <= full_height);
         stream = resolve_stream(stream);
@@ -616,18 +620,19 @@ namespace lfs::training::kernels {
         int threads = PPISP_BLOCK_SIZE;
         int blocks = divUp(num_pixels, threads);
 
+        auto launch = [&](auto apply_crf_tag, auto clamp_tag) {
+            ppisp_forward_chw_kernel<apply_crf_tag.value, clamp_tag.value><<<blocks, threads, 0, stream>>>(
+                band_height, width, y_offset, full_height, num_cameras, num_frames, exposure_params,
+                reinterpret_cast<const VignettingChannelParams*>(vignetting_params),
+                reinterpret_cast<const ColorPPISPParams*>(color_params),
+                reinterpret_cast<const CRFPPISPChannelParams*>(crf_params), rgb_in, rgb_out, camera_idx, frame_idx);
+        };
         if (apply_crf) {
-            ppisp_forward_chw_kernel<true><<<blocks, threads, 0, stream>>>(
-                band_height, width, y_offset, full_height, num_cameras, num_frames, exposure_params,
-                reinterpret_cast<const VignettingChannelParams*>(vignetting_params),
-                reinterpret_cast<const ColorPPISPParams*>(color_params),
-                reinterpret_cast<const CRFPPISPChannelParams*>(crf_params), rgb_in, rgb_out, camera_idx, frame_idx);
+            launch(std::true_type{}, std::false_type{});
+        } else if (clamp_without_crf) {
+            launch(std::false_type{}, std::true_type{});
         } else {
-            ppisp_forward_chw_kernel<false><<<blocks, threads, 0, stream>>>(
-                band_height, width, y_offset, full_height, num_cameras, num_frames, exposure_params,
-                reinterpret_cast<const VignettingChannelParams*>(vignetting_params),
-                reinterpret_cast<const ColorPPISPParams*>(color_params),
-                reinterpret_cast<const CRFPPISPChannelParams*>(crf_params), rgb_in, rgb_out, camera_idx, frame_idx);
+            launch(std::false_type{}, std::false_type{});
         }
 
         LFS_CUDA_CHECK_MSG(cudaGetLastError(), "PPISP forward kernel launch failed");
@@ -654,10 +659,11 @@ namespace lfs::training::kernels {
     void launch_ppisp_forward_chw(const float* exposure_params, const float* vignetting_params,
                                   const float* color_params, const float* crf_params, const float* rgb_in,
                                   float* rgb_out, int height, int width, int num_cameras, int num_frames,
-                                  int camera_idx, int frame_idx, cudaStream_t stream, bool apply_crf) {
+                                  int camera_idx, int frame_idx, cudaStream_t stream, bool apply_crf,
+                                  bool clamp_without_crf) {
         launch_ppisp_forward_chw_region(exposure_params, vignetting_params, color_params, crf_params, rgb_in, rgb_out,
                                         height, width, 0, height, num_cameras, num_frames, camera_idx, frame_idx,
-                                        stream, apply_crf);
+                                        stream, apply_crf, clamp_without_crf);
     }
 
     void launch_ppisp_backward_chw(const float* exposure_params, const float* vignetting_params,
@@ -665,7 +671,8 @@ namespace lfs::training::kernels {
                                    const float* grad_rgb_out, float* grad_exposure_params,
                                    float* grad_vignetting_params, float* grad_color_params, float* grad_crf_params,
                                    float* grad_rgb_in, int height, int width, int num_cameras, int num_frames,
-                                   int camera_idx, int frame_idx, cudaStream_t stream, bool apply_crf) {
+                                   int camera_idx, int frame_idx, cudaStream_t stream, bool apply_crf,
+                                   bool clamp_without_crf) {
         stream = resolve_stream(stream);
         int num_pixels = height * width;
         if (num_pixels <= 0)
@@ -673,24 +680,22 @@ namespace lfs::training::kernels {
         int threads = PPISP_BLOCK_SIZE;
         int blocks = min(divUp(num_pixels, threads), 512);
 
+        auto launch = [&](auto apply_crf_tag, auto clamp_tag) {
+            ppisp_backward_chw_kernel<PPISP_BLOCK_SIZE, apply_crf_tag.value, clamp_tag.value><<<blocks, threads, 0, stream>>>(
+                height, width, num_cameras, num_frames, exposure_params,
+                reinterpret_cast<const VignettingChannelParams*>(vignetting_params),
+                reinterpret_cast<const ColorPPISPParams*>(color_params),
+                reinterpret_cast<const CRFPPISPChannelParams*>(crf_params), rgb_in, grad_rgb_out, grad_exposure_params,
+                reinterpret_cast<VignettingChannelParams*>(grad_vignetting_params),
+                reinterpret_cast<ColorPPISPParams*>(grad_color_params),
+                reinterpret_cast<CRFPPISPChannelParams*>(grad_crf_params), grad_rgb_in, camera_idx, frame_idx);
+        };
         if (apply_crf) {
-            ppisp_backward_chw_kernel<PPISP_BLOCK_SIZE, true><<<blocks, threads, 0, stream>>>(
-                height, width, num_cameras, num_frames, exposure_params,
-                reinterpret_cast<const VignettingChannelParams*>(vignetting_params),
-                reinterpret_cast<const ColorPPISPParams*>(color_params),
-                reinterpret_cast<const CRFPPISPChannelParams*>(crf_params), rgb_in, grad_rgb_out, grad_exposure_params,
-                reinterpret_cast<VignettingChannelParams*>(grad_vignetting_params),
-                reinterpret_cast<ColorPPISPParams*>(grad_color_params),
-                reinterpret_cast<CRFPPISPChannelParams*>(grad_crf_params), grad_rgb_in, camera_idx, frame_idx);
+            launch(std::true_type{}, std::false_type{});
+        } else if (clamp_without_crf) {
+            launch(std::false_type{}, std::true_type{});
         } else {
-            ppisp_backward_chw_kernel<PPISP_BLOCK_SIZE, false><<<blocks, threads, 0, stream>>>(
-                height, width, num_cameras, num_frames, exposure_params,
-                reinterpret_cast<const VignettingChannelParams*>(vignetting_params),
-                reinterpret_cast<const ColorPPISPParams*>(color_params),
-                reinterpret_cast<const CRFPPISPChannelParams*>(crf_params), rgb_in, grad_rgb_out, grad_exposure_params,
-                reinterpret_cast<VignettingChannelParams*>(grad_vignetting_params),
-                reinterpret_cast<ColorPPISPParams*>(grad_color_params),
-                reinterpret_cast<CRFPPISPChannelParams*>(grad_crf_params), grad_rgb_in, camera_idx, frame_idx);
+            launch(std::false_type{}, std::false_type{});
         }
 
         LFS_CUDA_CHECK_MSG(cudaGetLastError(), "PPISP backward kernel launch failed");

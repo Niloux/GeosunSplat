@@ -40,7 +40,7 @@ namespace lfs::training {
         core::Tensor warp(int slot, float fx, float fy, int x, int y, const core::Tensor& photo,
                           const core::Tensor& render, core::Tensor& mask, core::Tensor& structure,
                           core::Tensor& edge, bool first_tile = true, const Composite* composite = nullptr,
-                          bool wrap = false);
+                          bool wrap = false, bool segment_and_ignore = false);
         // `gradient` is the loss gradient with respect to the render tile. With the decoupled appearance loss, `raw`
         // holds its contrast and structure part, taken with respect to the raw render. `margin` is the loss's valid
         // padding: pixels that close to the tile's edge have no loss term of their own and add no curvature.
@@ -80,7 +80,7 @@ namespace lfs::training {
         core::Tensor sample_image(int slot, float sx, float sy, int x, int y, const core::Tensor& source,
                                   const core::Tensor& fallback, core::Tensor& mask, core::Tensor& structure,
                                   core::Tensor& edge, bool first_tile, const Composite* composite = nullptr,
-                                  bool wrap = false);
+                                  bool wrap = false, bool segment_and_ignore = false);
         Tile tile_{};
         int slot_ = 0;
         bool first_tile_ = true;

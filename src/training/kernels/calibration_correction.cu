@@ -4,6 +4,7 @@
 #include "core/memory_pressure.hpp"
 #include "kernel_stream.hpp"
 #include "lfs/kernels/ssim.cuh"
+#include "mask_preprocess.hpp"
 #include "normal_loss.hpp"
 #include <algorithm>
 #include <cuda_fp16.h>
@@ -84,6 +85,7 @@ namespace lfs::training {
             const void* mask;
             void* out_mask;
             bool mask_float;
+            bool mask_segment_and_ignore = false;
             const void* structure;
             bool structure_u8 = false;
             float* out_structure;
@@ -149,6 +151,18 @@ namespace lfs::training {
                 return true;
             return maps.mask_float ? static_cast<const float*>(maps.mask)[i] > 0.f
                                    : static_cast<const uint8_t*>(maps.mask)[i] > 0;
+        }
+        __device__ __forceinline__ int mask_band(const Maps& maps, int i) {
+            if (!maps.mask)
+                return 2;
+            const float v = maps.mask_float
+                                ? static_cast<const float*>(maps.mask)[i]
+                                : static_cast<float>(static_cast<const uint8_t*>(maps.mask)[i]) * (1.f / 255.f);
+            if (v > kernels::kMaskKeepMin)
+                return 2;
+            if (v >= kernels::kMaskSegmentMin)
+                return 1;
+            return 0;
         }
         template <class Read, class Valid>
         __device__ __forceinline__ float sample_cubic_masked(Source s, Tile t, Read read, Valid is_valid, float fallback) {
@@ -226,6 +240,22 @@ namespace lfs::training {
             Source s{};
             const bool valid = source(p, t, s);
             const int pixels = t.width * t.height, dest = (a / t.w + t.y) * t.width + a % t.w + t.x;
+            int q = 0;
+            int target_band = 2;
+            if (maps.mask) {
+                // Edge-clamp the warped mask instead of zeroing OOB pixels, so segmented foregrounds
+                // touching the frame border are not carved by mask opacity penalties.
+                const int qy = line(t, static_cast<int>(floorf(p.y + .5f)));
+                const int qx = column(t, static_cast<int>(floorf(p.x + .5f)));
+                q = qy * t.width + qx;
+                if (maps.mask_segment_and_ignore)
+                    target_band = mask_band(maps, q);
+            }
+            const auto tap_valid = [&](int i) {
+                if (!maps.mask_segment_and_ignore)
+                    return mask_at_valid(maps, i);
+                return target_band > 0 && mask_band(maps, i) == target_band;
+            };
             constexpr float scale = sizeof(Pixel) == 1 ? 1.f / 255.f : 1.f;
             for (int c = 0; c < 3; ++c) {
                 const Pixel* plane = src + c * pixels;
@@ -239,7 +269,7 @@ namespace lfs::training {
                 const auto over = [&](float background) {
                     const auto tap = [&](int i) { return read_over(background, i); };
                     if (maps.mask)
-                        return sample_cubic_masked(s, t, tap, [&](int i) { return mask_at_valid(maps, i); }, render_val);
+                        return sample_cubic_masked(s, t, tap, tap_valid, render_val);
                     return sample_cubic(s, t, tap);
                 };
                 float value = render_val;
@@ -253,7 +283,7 @@ namespace lfs::training {
                             return float(plane[i]);
                     };
                     if (maps.mask)
-                        value = sample_cubic_masked(s, t, tap, [&](int i) { return mask_at_valid(maps, i); }, render_val);
+                        value = sample_cubic_masked(s, t, tap, tap_valid, render_val);
                     else
                         value = sample_cubic(s, t, tap);
                 }
@@ -262,11 +292,6 @@ namespace lfs::training {
                 output[c * n + a] = value;
             }
             if (maps.mask) {
-                // Edge-clamp the warped mask instead of zeroing OOB pixels, so segmented foregrounds
-                // touching the frame border are not carved by mask opacity penalties.
-                const int qy = line(t, static_cast<int>(floorf(p.y + .5f)));
-                const int qx = column(t, static_cast<int>(floorf(p.x + .5f)));
-                const int q = qy * t.width + qx;
                 if (maps.mask_float)
                     static_cast<float*>(maps.out_mask)[a] = static_cast<const float*>(maps.mask)[q];
                 else
@@ -505,13 +530,13 @@ namespace lfs::training {
 
     Tensor CalibrationCorrection::warp(int slot, float fx, float fy, int x, int y, const Tensor& photo, const Tensor& render,
                                        Tensor& mask, Tensor& structure, Tensor& edge, bool first_tile, const Composite* composite,
-                                       bool wrap) {
-        return sample_image(slot, fx * .001f, fy * .001f, x, y, photo, render, mask, structure, edge, first_tile, composite, wrap);
+                                       bool wrap, bool segment_and_ignore) {
+        return sample_image(slot, fx * .001f, fy * .001f, x, y, photo, render, mask, structure, edge, first_tile, composite, wrap, segment_and_ignore);
     }
 
     Tensor CalibrationCorrection::sample_image(int slot, float sx, float sy, int x, int y, const Tensor& photo, const Tensor& render,
                                                Tensor& mask, Tensor& structure, Tensor& edge, bool first_tile,
-                                               const Composite* composite, bool wrap) {
+                                               const Composite* composite, bool wrap, bool segment_and_ignore) {
         const auto stream = getCurrentCUDAStream();
         const int side = field_.shape()[1], points = side * side;
         const auto w = render.shape()[2], h = render.shape()[1];
@@ -548,6 +573,7 @@ namespace lfs::training {
             maps.mask = mask.data_ptr();
             maps.out_mask = mask_.data_ptr();
             maps.mask_float = mask.dtype() == DataType::Float32;
+            maps.mask_segment_and_ignore = segment_and_ignore;
         }
         if (structure.is_valid()) {
             LFS_ASSERT(structure.dtype() == DataType::Float32 || structure.dtype() == DataType::UInt8);

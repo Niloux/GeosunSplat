@@ -2,13 +2,17 @@
  *
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
+#include "core/camera.hpp"
 #include "core/image_io.hpp"
 #include "core/parameters.hpp"
 #include "core/tensor.hpp"
 #include "io/pipelined_image_loader.hpp"
+#include "training/depth_anchor/depth_anchor_cache.hpp"
+#include "training/kernels/depth_loss.hpp"
 #include "training/las_prior_sidecar.hpp"
 
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cuda_runtime.h>
 #include <filesystem>
@@ -214,4 +218,71 @@ TEST(NormalPriorBlank, ZeroRgbDecodesToZeroVector) {
             }
         }
     }
+}
+
+TEST(LasPriorSidecar, NativePinholeRayDistanceUsesRayGridAndZeroesPlanarMetricLoss) {
+    if (!cuda_available()) {
+        GTEST_SKIP() << "No CUDA device available";
+    }
+    constexpr int w = 16, h = 16;
+    constexpr float fx = 12.0f, fy = 12.0f, cx = 8.0f, cy = 8.0f;
+    constexpr float plane_z = 4.0f;
+
+    lfs::core::Camera pinhole(
+        Tensor::eye(3, Device::CPU), Tensor::zeros({3}, Device::CPU),
+        fx, fy, cx, cy, Tensor{}, Tensor{}, lfs::core::CameraModelType::PINHOLE,
+        "pinhole.png", {}, {}, w, h, 0);
+    lfs::core::Camera fisheye(
+        Tensor::eye(3, Device::CPU), Tensor::zeros({3}, Device::CPU),
+        fx, fy, cx, cy, Tensor{}, Tensor{}, lfs::core::CameraModelType::FISHEYE,
+        "fisheye.png", {}, {}, w, h, 1);
+
+    EXPECT_FALSE(lfs::training::depth_prior_ray_grid(pinhole, 0, 0, false).has_value());
+    EXPECT_FALSE(lfs::training::depth_camera_projection(pinhole, false).pinhole_ray_distance);
+    const auto grid = lfs::training::depth_prior_ray_grid(pinhole, 0, 0, true);
+    ASSERT_TRUE(grid.has_value());
+    EXPECT_TRUE(lfs::training::depth_camera_projection(pinhole, true).pinhole_ray_distance);
+    EXPECT_FALSE(lfs::training::depth_prior_ray_grid(fisheye, 0, 0, true).has_value());
+
+    // Target encodes ray distance for a fronto-parallel plane at Z = plane_z, while rendered_depth holds Z.
+    const size_t n = static_cast<size_t>(w) * h;
+    std::vector<float> target(n);
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            const float dx = (x + 0.5f - cx) / fx;
+            const float dy = (y + 0.5f - cy) / fy;
+            target[static_cast<size_t>(y) * w + x] = plane_z * std::sqrt(1.0f + dx * dx + dy * dy);
+        }
+    }
+    const auto rendered_depth = Tensor::full({h, w}, plane_z, Device::CUDA);
+    const auto rendered_alpha = Tensor::ones({h, w}, Device::CUDA);
+    const auto target_depth = Tensor::from_vector(target, {h, w}, Device::CUDA);
+    auto grad_depth = Tensor::zeros({h, w}, Device::CUDA);
+    auto grad_alpha = Tensor::zeros({h, w}, Device::CUDA);
+    auto loss = Tensor::zeros({1}, Device::CUDA);
+    auto partials = Tensor::zeros({lfs::training::kernels::depth_loss_partial_count(n)}, Device::CUDA);
+
+    lfs::training::kernels::DepthAnchor anchor;
+    anchor.valid = true;
+    anchor.metric_exact = true;
+    anchor.model = 1;
+    anchor.scale = 1.0f;
+    anchor.shift = 0.0f;
+    anchor.floor = 0.05f;
+
+    // Without ray_grid, comparing Z depth directly to ray distance produces non-zero loss.
+    lfs::training::kernels::launch_metric_depth_loss(
+        rendered_depth.ptr<float>(), rendered_alpha.ptr<float>(), nullptr, target_depth.ptr<float>(),
+        grad_depth.ptr<float>(), grad_alpha.ptr<float>(), nullptr, loss.ptr<float>(), partials.ptr<float>(),
+        w, h, 1.0f, 0.0f, 1.0f, 0.0f, &anchor, nullptr, nullptr, nullptr);
+    const float loss_without_grid = loss.cpu().item<float>();
+    EXPECT_GT(loss_without_grid, 0.05f);
+
+    // With ray_grid for native PINHOLE + ray_distance, loss on the exact plane drops to zero.
+    lfs::training::kernels::launch_metric_depth_loss(
+        rendered_depth.ptr<float>(), rendered_alpha.ptr<float>(), nullptr, target_depth.ptr<float>(),
+        grad_depth.ptr<float>(), grad_alpha.ptr<float>(), nullptr, loss.ptr<float>(), partials.ptr<float>(),
+        w, h, 1.0f, 0.0f, 1.0f, 0.0f, &anchor, nullptr, nullptr, &*grid);
+    const float loss_with_grid = loss.cpu().item<float>();
+    EXPECT_NEAR(loss_with_grid, 0.0f, 1e-6f);
 }

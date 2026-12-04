@@ -132,7 +132,7 @@ namespace lfs::training {
         /// @param camera_id Original COLMAP camera_id (translated internally)
         /// @param uid Original frame UID (translated internally)
         lfs::core::Tensor apply(const lfs::core::Tensor& rgb, int camera_id, int uid,
-                                const PPISPRegion& region = {});
+                                const PPISPRegion& region = {}, bool clamp_without_crf = true);
 
         /// Takes a photo [C,H,W] back to what the model renders for that frame. Inverts apply() except
         /// where it clipped; the falloff of vignetting is limited near the rim.
@@ -185,11 +185,13 @@ namespace lfs::training {
         /// @param camera_id Original COLMAP camera_id (translated internally)
         /// @param uid Original frame UID (translated internally)
         lfs::core::Tensor backward(const lfs::core::Tensor& rgb, const lfs::core::Tensor& grad_output, int camera_id,
-                                   int uid);
+                                   int uid, bool clamp_without_crf = true);
         /// Backward pass that overwrites the contiguous grad with the gradient with respect to rgb.
-        void backward_in_place(const lfs::core::Tensor& rgb, lfs::core::Tensor& grad, int camera_id, int uid);
+        void backward_in_place(const lfs::core::Tensor& rgb, lfs::core::Tensor& grad, int camera_id, int uid,
+                               bool clamp_without_crf = true);
         /// Backward pass w.r.t. rgb only, leaving exposure/color/vignetting/CRF parameter gradients untouched.
-        void backward_rgb_only_in_place(const lfs::core::Tensor& rgb, lfs::core::Tensor& grad, int camera_id, int uid);
+        void backward_rgb_only_in_place(const lfs::core::Tensor& rgb, lfs::core::Tensor& grad, int camera_id, int uid,
+                                        bool clamp_without_crf = true);
 
         /// Backward pass through ISP using controller-predicted params.
         /// Returns gradient w.r.t. controller_params [1,9] for controller backward.
@@ -290,7 +292,7 @@ namespace lfs::training {
 
         lfs::core::Tensor apply_forward(const lfs::core::Tensor& rgb, int camera_idx, int frame_idx,
                                         const float* exposure, const float* color, int num_frames,
-                                        const PPISPRegion& region);
+                                        const PPISPRegion& region, bool clamp_without_crf = true);
 
         void allocate_tensors();
         void init_color_pinv_block_diag();

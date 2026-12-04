@@ -431,7 +431,7 @@ namespace lfs::training {
 
     lfs::core::Tensor PPISP::apply_forward(const lfs::core::Tensor& rgb, int camera_idx, int frame_idx,
                                            const float* exposure, const float* color, int num_frames,
-                                           const PPISPRegion& region) {
+                                           const PPISPRegion& region, bool clamp_without_crf) {
         const auto& shape = rgb.shape();
         assert(shape.rank() == 3 && shape[0] == 3 && "Expected CHW layout with 3 channels");
 
@@ -445,17 +445,19 @@ namespace lfs::training {
         kernels::launch_ppisp_forward_chw_region(exposure, vignetting_params_.ptr<float>(), color,
                                                  crf_params_.ptr<float>(), rgb.ptr<float>(), output.ptr<float>(), h, w,
                                                  region.y_offset, full_h, num_cameras_, num_frames, camera_idx,
-                                                 frame_idx, lfs::core::getCurrentCUDAStream(), config_.train_crf);
+                                                 frame_idx, lfs::core::getCurrentCUDAStream(), config_.train_crf,
+                                                 clamp_without_crf);
 
         return output;
     }
 
-    lfs::core::Tensor PPISP::apply(const lfs::core::Tensor& rgb, int camera_id, int uid, const PPISPRegion& region) {
+    lfs::core::Tensor PPISP::apply(const lfs::core::Tensor& rgb, int camera_id, int uid, const PPISPRegion& region,
+                                   bool clamp_without_crf) {
         assert(finalized_ && "Must call finalize() before apply()");
         const int camera_idx = translate_camera(camera_id);
         const int frame_idx = translate_frame(uid);
         return apply_forward(rgb, camera_idx, frame_idx, exposure_params_.ptr<float>(), color_params_.ptr<float>(),
-                             num_frames_, region);
+                             num_frames_, region, clamp_without_crf);
     }
 
     lfs::core::Tensor PPISP::invert(const lfs::core::Tensor& photo, const int camera_id, const int uid, const cudaStream_t stream) const {
@@ -819,7 +821,7 @@ namespace lfs::training {
     }
 
     lfs::core::Tensor PPISP::backward(const lfs::core::Tensor& rgb, const lfs::core::Tensor& grad_output, int camera_id,
-                                      int uid) {
+                                      int uid, bool clamp_without_crf) {
         assert(finalized_ && "Must call finalize() before backward()");
         const int camera_idx = translate_camera(camera_id);
         const int frame_idx = translate_frame(uid);
@@ -836,12 +838,14 @@ namespace lfs::training {
             exposure_params_.ptr<float>(), vignetting_params_.ptr<float>(), color_params_.ptr<float>(),
             crf_params_.ptr<float>(), rgb.ptr<float>(), grad_output.ptr<float>(), exposure_grad_.ptr<float>(),
             vignetting_grad_.ptr<float>(), color_grad_.ptr<float>(), crf_grad_.ptr<float>(), grad_rgb.ptr<float>(), h,
-            w, num_cameras_, num_frames_, camera_idx, frame_idx, lfs::core::getCurrentCUDAStream(), config_.train_crf);
+            w, num_cameras_, num_frames_, camera_idx, frame_idx, lfs::core::getCurrentCUDAStream(), config_.train_crf,
+            clamp_without_crf);
 
         return grad_rgb;
     }
 
-    void PPISP::backward_in_place(const lfs::core::Tensor& rgb, lfs::core::Tensor& grad, int camera_id, int uid) {
+    void PPISP::backward_in_place(const lfs::core::Tensor& rgb, lfs::core::Tensor& grad, int camera_id, int uid,
+                                  bool clamp_without_crf) {
         assert(finalized_ && "Must call finalize() before backward_in_place()");
         LFS_ASSERT(grad.is_contiguous() && grad.shape() == rgb.shape());
         const int camera_idx = translate_camera(camera_id);
@@ -855,10 +859,11 @@ namespace lfs::training {
             crf_params_.ptr<float>(), rgb.ptr<float>(), grad.ptr<float>(), exposure_grad_.ptr<float>(),
             vignetting_grad_.ptr<float>(), color_grad_.ptr<float>(), crf_grad_.ptr<float>(), grad.ptr<float>(),
             static_cast<int>(shape[1]), static_cast<int>(shape[2]), num_cameras_, num_frames_, camera_idx, frame_idx,
-            lfs::core::getCurrentCUDAStream(), config_.train_crf);
+            lfs::core::getCurrentCUDAStream(), config_.train_crf, clamp_without_crf);
     }
 
-    void PPISP::backward_rgb_only_in_place(const lfs::core::Tensor& rgb, lfs::core::Tensor& grad, int camera_id, int uid) {
+    void PPISP::backward_rgb_only_in_place(const lfs::core::Tensor& rgb, lfs::core::Tensor& grad, int camera_id, int uid,
+                                           bool clamp_without_crf) {
         assert(finalized_ && "Must call finalize() before backward_rgb_only_in_place()");
         LFS_ASSERT(grad.is_contiguous() && grad.shape() == rgb.shape());
         const int camera_idx = translate_camera(camera_id);
@@ -885,7 +890,7 @@ namespace lfs::training {
             crf_params_.ptr<float>(), rgb.ptr<float>(), grad.ptr<float>(), rgb_only_bwd_exposure_.ptr<float>(),
             rgb_only_bwd_vignetting_.ptr<float>(), rgb_only_bwd_color_.ptr<float>(), rgb_only_bwd_crf_.ptr<float>(),
             grad.ptr<float>(), static_cast<int>(shape[1]), static_cast<int>(shape[2]), num_cameras_, num_frames_,
-            camera_idx, frame_idx, lfs::core::getCurrentCUDAStream(), config_.train_crf);
+            camera_idx, frame_idx, lfs::core::getCurrentCUDAStream(), config_.train_crf, clamp_without_crf);
     }
 
     lfs::core::Tensor PPISP::backward_with_controller_params(const lfs::core::Tensor& rgb,

@@ -732,6 +732,92 @@ namespace {
         EXPECT_EQ(std::filesystem::last_write_time(sidecar), old_write_time);
     }
 
+    TEST(PanoramaPriors, PartialMetricMetadataFallsBackToSsiForRemainingCameras) {
+        using namespace lfs::training;
+        lfs::test::licht::TemporaryDirectory temp;
+        constexpr int w = 32, h = 32;
+        std::filesystem::create_directories(temp.path / "images");
+        std::filesystem::create_directories(temp.path / "depths");
+        const std::vector<uint8_t> rgb(w * h * 3, 127);
+
+        auto make_cam = [&](const int uid, const std::string& name) {
+            const auto img_path = temp.path / "images" / name;
+            const auto depth_path = temp.path / "depths" / name;
+            EXPECT_TRUE(save_png(img_path, rgb.data(), w, h, 3, 8, 0));
+            std::vector<uint16_t> depth(w * h);
+            for (int y = 0; y < h; ++y) {
+                for (int x = 0; x < w; ++x) {
+                    const float z = 2.0f + 0.05f * static_cast<float>(x) + 0.03f * static_cast<float>(y);
+                    const float encoded = std::clamp((z - 1.0f) / 4.0f * 0.98f + 0.02f, 0.02f, 1.0f);
+                    depth[static_cast<size_t>(y) * w + x] = static_cast<uint16_t>(std::lround(encoded * 65535.0f));
+                }
+            }
+            EXPECT_TRUE(save_png(depth_path, depth.data(), w, h, 1, 16, 0));
+            auto cam = std::make_shared<Camera>(
+                Tensor::eye(3, Device::CPU), Tensor::zeros({3}, Device::CPU),
+                32.0f, 32.0f, 16.0f, 16.0f, Tensor{}, Tensor{}, CameraModelType::PINHOLE,
+                name, img_path, std::filesystem::path{}, w, h, uid);
+            cam->set_depth_path(depth_path);
+            return cam;
+        };
+
+        const auto cam0 = make_cam(0, "cam0.png");
+        const auto cam1 = make_cam(1, "cam1.png");
+        Scene scene;
+        scene.addCamera(cam0->image_name(), NULL_NODE, cam0);
+        scene.addCamera(cam1->image_name(), NULL_NODE, cam1);
+
+        std::vector<float> points;
+        points.reserve(w * h * 3);
+        for (int y = 0; y < h; ++y) {
+            for (int x = 0; x < w; ++x) {
+                const float z = 2.0f + 0.05f * static_cast<float>(x) + 0.03f * static_cast<float>(y);
+                const float X = (static_cast<float>(x) + 0.5f - 16.0f) / 32.0f * z;
+                const float Y = (static_cast<float>(y) + 0.5f - 16.0f) / 32.0f * z;
+                points.insert(points.end(), {X, Y, z});
+            }
+        }
+        const auto means = Tensor::from_vector(points, {static_cast<size_t>(w * h), 3}, Device::CUDA);
+        SplatData model(0, means, Tensor::zeros({static_cast<size_t>(w * h), 1, 3}, Device::CUDA),
+                        Tensor::zeros({static_cast<size_t>(w * h), 0, 3}, Device::CUDA),
+                        Tensor::zeros({static_cast<size_t>(w * h), 3}, Device::CUDA),
+                        Tensor::zeros({static_cast<size_t>(w * h), 4}, Device::CUDA),
+                        Tensor::zeros({static_cast<size_t>(w * h)}, Device::CUDA), 1.0f);
+        auto created = StrategyFactory::instance().create("mcmc", model);
+        ASSERT_TRUE(created) << created.error();
+        auto strategy = std::move(*created);
+
+        // Only cam0 has metric metadata in supervision.json; cam1 must still be aligned via SSI.
+        {
+            std::ofstream json_out(temp.path / "supervision.json", std::ios::binary);
+            json_out << R"({
+                "depth_alignment": "las_face_bilateral_v1",
+                "depth_encoding": "linear_[min_d,max_d]_to_[0.02,1.0]*65535",
+                "depth_format": "uint16_png_ssi",
+                "depth_source": "moge2_ssi",
+                "images": [
+                    {"name": "cam0.png", "monocular": {"min_distance_m": 1.0, "max_distance_m": 5.0}}
+                ]
+            })";
+        }
+
+        param::TrainingParameters params;
+        params.dataset.data_path = temp.path;
+        params.optimization.use_depth_loss = true;
+        params.optimization.depth_loss_weight = 1.0f;
+        params.optimization.depth_loss_mode = "ssi";
+
+        Trainer trainer(scene);
+        const auto anchors = TrainerDepthAnchorTestAccess::fit(trainer, params, {cam0, cam1}, strategy);
+        ASSERT_EQ(anchors.size(), 2u);
+        ASSERT_TRUE(anchors.contains(0));
+        ASSERT_TRUE(anchors.contains(1));
+        EXPECT_TRUE(anchors.at(0).valid);
+        EXPECT_TRUE(anchors.at(0).metric_exact);
+        EXPECT_TRUE(anchors.at(1).valid);
+        EXPECT_FALSE(anchors.at(1).metric_exact);
+    }
+
     // Fails if area resampling takes a fixed number of samples per face pixel: toward a pole one face pixel spans
     // 1 / cos(latitude) times as many columns of the panorama, so a pattern along the longitude that the samples
     // average out on the equator aliases there. Measured where cos(latitude) < 0.25, where every face pixel spans

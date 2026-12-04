@@ -3826,10 +3826,10 @@ TEST(MRNFStrategyTest, CheckpointSectionStaysReadableByOlderBuilds) {
     std::memcpy(&version, bytes.data() + sizeof(uint32_t), sizeof(version));
     EXPECT_EQ(version, 3u);
 
-    // A version 4 section ends with the trailing state's fields (without its version).
+    // A version 4 section ends with the peak state fields directly.
     std::stringstream trailing(std::ios::in | std::ios::out | std::ios::binary);
-    strategy.serialize_trailing_state(trailing);
-    bytes += trailing.str().substr(sizeof(uint32_t));
+    strategy.write_peak_state(trailing);
+    bytes += trailing.str();
     const uint32_t legacy_version = 4;
     std::memcpy(bytes.data() + sizeof(uint32_t), &legacy_version, sizeof(legacy_version));
 
@@ -3842,6 +3842,64 @@ TEST(MRNFStrategyTest, CheckpointSectionStaysReadableByOlderBuilds) {
     EXPECT_EQ(restored._retire_first_iter, 1200);
     EXPECT_EQ(restored._blend_peak.cpu().to_vector(), peaks);
     EXPECT_EQ(restored._renders.cpu().to_vector(), renders);
+}
+
+TEST(MRNFStrategyTest, CheckpointRoundTripPreservesDensificationCycleStatsAndRenderedOnlyDecay) {
+    constexpr int n = 4;
+    const auto logit_half = 0.0f; // sigmoid(0) == 0.5
+    auto make_splat = [&]() {
+        auto s = create_mrnf_test_splat_data(n, 0);
+        s.opacity_raw().copy_(Tensor::full({size_t{n}, 1}, logit_half, Device::CUDA));
+        return s;
+    };
+
+    param::TrainingParameters params;
+    params.optimization = vanilla_mrnf_params();
+    params.optimization.iterations = 3000;
+    params.optimization.max_cap = 32;
+    params.optimization.opacity_decay = 0.004f;
+    params.optimization.opacity_decay_rendered_only = true;
+    params.optimization.scale_decay = 0.0f;
+
+    auto splat = make_splat();
+    MRNF continuous(splat);
+    continuous.initialize(params.optimization);
+    const std::vector<float> refine_scores = {0.15f, 0.42f, 0.0f, 0.77f};
+    const std::vector<float> rendered_counts = {0.0f, 3.0f, 0.0f, 1.0f};
+    const std::vector<float> error_views = {2.0f, 5.0f, 0.0f, 1.0f};
+    continuous._refine_weight_max.copy_(Tensor::from_vector(refine_scores, {size_t{n}}, Device::CUDA));
+    continuous._rendered_count.copy_(Tensor::from_vector(rendered_counts, {size_t{n}}, Device::CUDA));
+    continuous._splat_data->_densification_info.slice(0, 3, 4).copy_(
+        Tensor::from_vector(error_views, {1, size_t{n}}, Device::CUDA));
+
+    std::stringstream stream(std::ios::in | std::ios::out | std::ios::binary);
+    const auto saved = serialize_checkpoint(stream, 100, continuous, params, nullptr, nullptr, nullptr);
+    ASSERT_TRUE(saved) << lfs::format_for_developer(saved.error());
+
+    auto resumed_splat = make_splat();
+    MRNF resumed(resumed_splat);
+    resumed.initialize(params.optimization);
+    param::TrainingParameters resumed_params = params;
+    stream.clear();
+    stream.seekg(0);
+    const auto loaded_iter = load_checkpoint(stream, saved->bytes, resumed, resumed_params, nullptr, nullptr, nullptr);
+    ASSERT_TRUE(loaded_iter);
+    EXPECT_EQ(*loaded_iter, 100);
+
+    EXPECT_EQ(resumed._refine_weight_max.cpu().to_vector(), refine_scores);
+    EXPECT_EQ(resumed._rendered_count.cpu().to_vector(), rendered_counts);
+    EXPECT_EQ(resumed._splat_data->_densification_info.slice(0, 3, 4).squeeze(0).cpu().to_vector(), error_views);
+
+    // Apply rendered-only decay at the same step on both continuous and resumed strategies:
+    // unrendered Gaussian 0 stays at 0.5, while rendered Gaussian 1 decays identically.
+    continuous.apply_decay(101);
+    resumed.apply_decay(101);
+    const auto op_cont = continuous.get_model().get_opacity().squeeze(-1).cpu().to_vector();
+    const auto op_resumed = resumed.get_model().get_opacity().squeeze(-1).cpu().to_vector();
+    EXPECT_FLOAT_EQ(op_cont[0], 0.5f);
+    EXPECT_FLOAT_EQ(op_resumed[0], 0.5f);
+    EXPECT_LT(op_cont[1], 0.5f);
+    EXPECT_FLOAT_EQ(op_resumed[1], op_cont[1]);
 }
 
 TEST(MRNFStrategyTest, DeadGhostRecyclingPrunesLowPeakGhostsAndSparesTwigsNewbornsAndWalls) {

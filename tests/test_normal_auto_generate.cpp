@@ -7,10 +7,14 @@
 #include "core/logger.hpp"
 #include "core/parameters.hpp"
 #include "core/path_utils.hpp"
+#include "core/scene.hpp"
+#include "core/splat_data.hpp"
 #include "core/tensor.hpp"
 #include "io/loader.hpp"
+#include "licht_test_support.hpp"
 #include "preprocessing/preprocess.hpp"
 #include "training/normal_auto_generate.hpp"
+#include "training/trainer.hpp"
 
 #include "core/error.hpp"
 #include "core/source_site.hpp"
@@ -881,4 +885,86 @@ TEST(NormalAutoGenerateIntegration, MixedImagesAndExtraFolderKeepDistinctNormalM
     EXPECT_EQ(loaded_cams[1]->normal_path(), root / "normals/extra/frame.png");
 
     fs::remove_all(root);
+}
+
+TEST(NormalAutoGenerateIntegration, AutoRejectedNormalPriorDoesNotContributeToGutLoss) {
+    using namespace lfs::core;
+    using namespace lfs::training;
+
+    const lfs::test::licht::TemporaryDirectory temp("gut-rejected-normal");
+    constexpr int size = 32;
+    const auto img_path = temp.path / "images/cam0.png";
+    const auto normal_path = temp.path / "normals/cam0.png";
+    fs::create_directories(img_path.parent_path());
+    fs::create_directories(normal_path.parent_path());
+    ASSERT_TRUE(save_png(img_path, std::vector<uint8_t>(size * size * 3, 128).data(), size, size, 3, 8, 1));
+    // All-(255,255,255) decodes to (1,1,1), norm sqrt(3), which Auto rejects as non-unit
+    // while still exceeding kNormalLossMinPriorNorm if erroneously loaded in GUT training.
+    ASSERT_TRUE(save_png(normal_path, std::vector<uint8_t>(size * size * 3, 255).data(), size, size, 3, 8, 1));
+
+    auto run_one_step = [&](const bool use_normal_loss) -> float {
+        Scene scene;
+        auto cam = std::make_shared<Camera>(
+            Tensor::eye(3, Device::CPU), Tensor::zeros({3}, Device::CPU),
+            32.0f, 32.0f, 16.0f, 16.0f, Tensor{}, Tensor{}, CameraModelType::PINHOLE,
+            "cam0.png", img_path, fs::path{}, size, size, 0);
+        if (use_normal_loss)
+            cam->set_normal_path(normal_path);
+        scene.addCamera("cam0.png", scene.addGroup("Cameras"), cam);
+
+        constexpr size_t count = 16;
+        std::vector<float> means(count * 3), rotations(count * 4, 0.0f);
+        for (size_t i = 0; i < count; ++i) {
+            means[i * 3 + 0] = (static_cast<float>(i % 4) - 1.5f) * 0.2f;
+            means[i * 3 + 1] = (static_cast<float>(i / 4) - 1.5f) * 0.2f;
+            means[i * 3 + 2] = 2.0f;
+            rotations[i * 4 + 0] = 1.0f;
+        }
+        auto model = std::make_unique<SplatData>(
+            0, Tensor::from_vector(means, {count, 3}, Device::CUDA),
+            Tensor::full({count, 1, 3}, 0.0f, Device::CUDA),
+            Tensor::zeros({count, 0, 3}, Device::CUDA),
+            Tensor::full({count, 3}, -2.0f, Device::CUDA),
+            Tensor::from_vector(rotations, {count, 4}, Device::CUDA),
+            Tensor::full({count, 1}, 1.0f, Device::CUDA), 1.0f);
+        scene.setTrainingModelNode(scene.addSplat("Model", std::move(model)));
+
+        param::TrainingParameters params;
+        params.dataset.data_path = temp.path;
+        params.dataset.output_path = temp.path / (use_normal_loss ? "out_on" : "out_off");
+        params.no_download = true;
+        auto& opt = params.optimization;
+        opt = param::OptimizationParameters::mrnf_defaults();
+        opt.gut = true;
+        opt.iterations = 1;
+        opt.start_refine = 0;
+        opt.stop_refine = 0;
+        opt.headless = true;
+        opt.enable_eval = false;
+        opt.save_steps.clear();
+        opt.use_exposure_correction = false;
+        opt.use_ppisp = false;
+        opt.use_bilateral_grid = false;
+        opt.calibration_correction = false;
+        opt.use_depth_loss = false;
+        opt.use_normal_loss = use_normal_loss;
+        opt.normal_auto_generate = false;
+        opt.normal_loss_space = param::NormalLossSpace::Auto;
+        opt.normal_start_fraction = 0.0f;
+        opt.normal_end_fraction = 1.0f;
+        opt.normal_loss_weight = 1.0f;
+        opt.normal_consistency_weight = 0.0f;
+        opt.depth_distortion_weight = 0.0f;
+
+        Trainer trainer(scene);
+        const auto init = trainer.initialize(params);
+        EXPECT_TRUE(init) << init.error();
+        const auto trained = trainer.train();
+        EXPECT_TRUE(trained) << lfs::format_for_developer(trained.error());
+        return trainer.get_current_loss();
+    };
+
+    const float loss_disabled = run_one_step(false);
+    const float loss_rejected = run_one_step(true);
+    EXPECT_FLOAT_EQ(loss_rejected, loss_disabled);
 }

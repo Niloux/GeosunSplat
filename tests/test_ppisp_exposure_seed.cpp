@@ -685,3 +685,44 @@ TEST(PPISPExposureSeedTest, MinExposureEvAndInterpolatedOffsetMatchExplicitParam
             EXPECT_NEAR(actual[i], expected[i], 2e-6f);
     }
 }
+
+TEST(PPISPExposureSeedTest, UnclampedNoCrfPreservesHighlightsAndGradientsForResidualGrid) {
+    PPISPConfig config;
+    config.train_crf = false;
+    PPISP ppisp(100, config);
+    ppisp.register_frame(1, 0);
+    ppisp.finalize();
+    ppisp.exposure_params().copy_from(
+        lfs::core::Tensor::from_vector({1.0f}, {1}, Device::CUDA));
+
+    const std::vector<float> pixels{0.6f, 0.8f, 0.6f, 0.8f, 0.6f, 0.8f};
+    const auto rgb = lfs::core::Tensor::from_vector(pixels, {3, 1, 2}, Device::CUDA);
+
+    // Default clamp_without_crf=true saturates both pixels to 1.0 and drops backward gradients.
+    const auto clamped = ppisp.apply(rgb, 0, 1).cpu().contiguous().to_vector();
+    for (float v : clamped)
+        EXPECT_FLOAT_EQ(v, 1.0f);
+
+    ppisp.zero_grad();
+    auto grad_clamped = lfs::core::Tensor::ones({3, 1, 2}, Device::CUDA);
+    ppisp.backward_in_place(rgb, grad_clamped, 0, 1);
+    for (float g : grad_clamped.cpu().contiguous().to_vector())
+        EXPECT_FLOAT_EQ(g, 0.0f);
+    EXPECT_FLOAT_EQ(ppisp.exposure_grad().cpu().item<float>(), 0.0f);
+
+    // Unclamped mode (before residual bilateral grid) preserves >1.0 highlights and gradients.
+    const auto unclamped = ppisp.apply(rgb, 0, 1, {}, false).cpu().contiguous().to_vector();
+    EXPECT_NEAR(unclamped[0], 1.2f, 1e-5f);
+    EXPECT_NEAR(unclamped[1], 1.6f, 1e-5f);
+    // Applying a -1 EV residual grid scale (* 0.5) restores distinct highlights.
+    EXPECT_NEAR(unclamped[0] * 0.5f, 0.6f, 1e-5f);
+    EXPECT_NEAR(unclamped[1] * 0.5f, 0.8f, 1e-5f);
+
+    ppisp.zero_grad();
+    auto grad_unclamped = lfs::core::Tensor::ones({3, 1, 2}, Device::CUDA);
+    ppisp.backward_in_place(rgb, grad_unclamped, 0, 1, false);
+    const auto grad_in = grad_unclamped.cpu().contiguous().to_vector();
+    EXPECT_GT(grad_in[0], 0.0f);
+    EXPECT_GT(grad_in[1], 0.0f);
+    EXPECT_GT(ppisp.exposure_grad().cpu().item<float>(), 0.0f);
+}

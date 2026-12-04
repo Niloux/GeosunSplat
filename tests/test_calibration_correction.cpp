@@ -725,3 +725,49 @@ TEST(CalibrationCorrectionTest, AccumulateSkipsPixelsAdjacentToMaskedNeighbors) 
     fit.update();
     EXPECT_EQ(fit.field().to_vector(), std::vector<float>(162, 0.f));
 }
+
+TEST(CalibrationCorrectionTest, SegmentAndIgnoreDoesNotBlendSkyIntoForeground) {
+    constexpr int w = 24, h = 16;
+    std::vector<float> photo_data(3 * w * h, 0.2f), render_data(3 * w * h, 0.5f);
+    std::vector<float> mask_u8(w * h, 255.f);
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            if (x >= 12) {
+                mask_u8[y * w + x] = (x >= 18) ? 0.f : 128.f;
+                const float val = (x >= 18) ? 0.1f : 0.9f;
+                for (int c = 0; c < 3; ++c)
+                    photo_data[(c * h + y) * w + x] = val;
+            }
+        }
+    }
+    auto photo = Tensor::from_vector(photo_data, {3, h, w}, Device::CUDA);
+    auto render = Tensor::from_vector(render_data, {3, h, w}, Device::CUDA);
+    auto mask_bytes = Tensor::from_vector(mask_u8, {h, w}, Device::CUDA).to(DataType::UInt8);
+    auto mask_float = mask_bytes.to(DataType::Float32) * (1.f / 255.f);
+
+    for (const bool use_float : {false, true}) {
+        SCOPED_TRACE(use_float ? "Float32" : "UInt8");
+        CalibrationCorrection fit(1);
+        set_uniform(fit, 0.4f, 0.0f);
+        Tensor mask = use_float ? mask_float.clone() : mask_bytes.clone();
+        Tensor structure, edge;
+        const auto warped = fit.warp(0, 1000, 1000, 0, 0, photo, render, mask, structure, edge, true, nullptr, false, true).to_vector();
+        const auto out_mask = mask.to(DataType::Float32).to_vector();
+
+        // Foreground pixel x=11 samples p.x=11.4: mask stays keep (255), RGB stays pure foreground (0.2).
+        EXPECT_EQ(out_mask[8 * w + 11], use_float ? 1.0f : 255.0f);
+        EXPECT_NEAR(warped[8 * w + 11], 0.2f, 1e-5f);
+
+        // Sky pixel x=12 samples p.x=12.4: mask stays sky (128), RGB stays pure sky (0.9) without foreground bleed.
+        if (use_float) {
+            EXPECT_NEAR(out_mask[8 * w + 12], 128.0f / 255.0f, 1e-6f);
+        } else {
+            EXPECT_EQ(out_mask[8 * w + 12], 128.0f);
+        }
+        EXPECT_NEAR(warped[8 * w + 12], 0.9f, 1e-5f);
+
+        // Ignore pixel x=19 samples p.x=19.4: mask stays ignore (0), RGB falls back to render (0.5).
+        EXPECT_EQ(out_mask[8 * w + 19], 0.0f);
+        EXPECT_NEAR(warped[8 * w + 19], 0.5f, 1e-5f);
+    }
+}

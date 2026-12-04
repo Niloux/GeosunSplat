@@ -109,15 +109,22 @@ namespace lfs::training {
         return p;
     }
 
-    kernels::DepthCameraProjection depth_camera_projection(const lfs::core::Camera& cam) {
+    kernels::DepthCameraProjection depth_camera_projection(const lfs::core::Camera& cam,
+                                                           const bool prior_is_ray_distance) {
         if (cam.is_undistort_prepared())
-            return {.pinhole_ray_distance = is_view(cam.undistort_params())};
-        return photograph_projection(cam);
+            return {.pinhole_ray_distance = is_view(cam.undistort_params()) || prior_is_ray_distance};
+        auto p = photograph_projection(cam);
+        if (prior_is_ray_distance && cam.camera_model_type() == lfs::core::CameraModelType::PINHOLE)
+            p.pinhole_ray_distance = true;
+        return p;
     }
 
     std::optional<kernels::DepthRayGrid> depth_prior_ray_grid(
-        const lfs::core::Camera& cam, const int tile_x, const int tile_y) {
-        if (!cam.is_undistort_prepared() || !is_view(cam.undistort_params()))
+        const lfs::core::Camera& cam, const int tile_x, const int tile_y, const bool prior_is_ray_distance) {
+        const bool derived_view = cam.is_undistort_prepared() && is_view(cam.undistort_params());
+        const bool is_pinhole = cam.is_undistort_prepared() ||
+                                cam.camera_model_type() == lfs::core::CameraModelType::PINHOLE;
+        if (!derived_view && !(prior_is_ray_distance && is_pinhole))
             return std::nullopt;
         const auto [fx, fy, cx, cy] = cam.get_intrinsics();
         return kernels::DepthRayGrid{fx, fy, cx - tile_x, cy - tile_y};
@@ -128,7 +135,8 @@ namespace lfs::training {
         const std::vector<std::shared_ptr<lfs::core::Camera>>& cameras,
         const int resize_factor,
         const int max_width,
-        const DepthAnchorProgress& progress) {
+        const DepthAnchorProgress& progress,
+        const bool prior_is_ray_distance) {
 
         RawDepthAnchorMap anchors;
         if (!means_in.is_valid() || means_in.ndim() != 2 || means_in.shape()[0] == 0) {
@@ -321,7 +329,7 @@ namespace lfs::training {
                 prior_h,
                 0.01f,
                 aabb_lo,
-                aabb_hi, nullptr, depth_camera_projection(*cam));
+                aabb_hi, nullptr, depth_camera_projection(*cam, prior_is_ray_distance));
             cam->release_depth_cache();
 
             if (samples.empty()) {
@@ -361,7 +369,8 @@ namespace lfs::training {
     DepthAnchorFingerprint computeAnchorFingerprint(
         std::uint64_t hash,
         const std::vector<std::shared_ptr<lfs::core::Camera>>& cameras,
-        const DepthAnchorProgress& progress) {
+        const DepthAnchorProgress& progress,
+        const bool prior_is_ray_distance) {
         DepthAnchorFingerprint fingerprint;
         fingerprint.version = kSchemaVersion;
 
@@ -389,13 +398,15 @@ namespace lfs::training {
             hash_scalar(hash, cam->center_y());
             hash_scalar(hash, cam->camera_width());
             hash_scalar(hash, cam->camera_height());
-            const auto projection = depth_camera_projection(*cam);
+            const auto projection = depth_camera_projection(*cam, prior_is_ray_distance);
             hash_scalar(hash, projection.model);
             if (projection.pinhole_ray_distance) {
                 hash_scalar(hash, projection.pinhole_ray_distance);
-                const auto& params = cam->undistort_params();
-                for (const float v : params.view_rotation)
-                    hash_scalar(hash, v);
+                if (cam->is_undistort_prepared() && is_view(cam->undistort_params())) {
+                    const auto& params = cam->undistort_params();
+                    for (const float v : params.view_rotation)
+                        hash_scalar(hash, v);
+                }
             }
             for (float v : projection.radial)
                 hash_scalar(hash, v);

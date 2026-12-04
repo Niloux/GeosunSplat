@@ -3535,63 +3535,93 @@ namespace lfs::training {
         if (!las_prior_sidecar_ && !params_.dataset.data_path.empty()) {
             las_prior_sidecar_ = read_las_prior_sidecar(params_.dataset.data_path);
         }
+        std::unordered_map<int, lfs::training::kernels::DepthAnchor> metric_anchors;
+        size_t matched_views = 0;
         if (las_prior_sidecar_ && las_prior_sidecar_->metric_aligned &&
             !las_prior_sidecar_->metric_depth_ranges.empty()) {
             size_t matched_photographs = 0;
-            size_t matched_views = 0;
-            for (const auto& [photograph, drawn] : photographs) {
+            std::vector<lfs::core::CameraViewGroup> remaining_photographs;
+            for (auto& group : photographs) {
+                const auto& photograph = group.photograph;
+                const auto& drawn = group.drawn;
                 std::string key = photograph->image_name();
                 std::replace(key.begin(), key.end(), '\\', '/');
                 const auto it = las_prior_sidecar_->metric_depth_ranges.find(key);
-                if (it == las_prior_sidecar_->metric_depth_ranges.end()) {
-                    continue;
-                }
-                const float min_d = it->second.min_distance_m;
-                const float max_d = it->second.max_distance_m;
-                if (!(min_d > 0.0f) || !(max_d > min_d + 1.0e-4f)) {
-                    continue;
-                }
-                const float scale = (max_d - min_d) / 0.98f;
-                const float shift = min_d - (0.02f / 0.98f) * (max_d - min_d);
-                lfs::training::kernels::DepthAnchor anchor;
-                anchor.valid = true;
-                anchor.metric_exact = true;
-                anchor.model = 1;
-                anchor.scale = scale;
-                anchor.shift = shift;
-                anchor.floor = std::clamp(
-                    lfs::training::kernels::kDepthLossFloorFraction * std::sqrt(min_d * max_d),
-                    0.05f, 0.25f);
-                anchor.corr = 1.0f;
-                anchor.samples = 1;
-                anchor.depth.valid = true;
-                anchor.depth.scale = scale;
-                anchor.depth.shift = shift;
-                anchor.depth.corr = 1.0f;
-                anchor.depth.samples = 1;
+                bool matched_this_photo = false;
+                if (it != las_prior_sidecar_->metric_depth_ranges.end()) {
+                    const float min_d = it->second.min_distance_m;
+                    const float max_d = it->second.max_distance_m;
+                    if (min_d > 0.0f && max_d > min_d + 1.0e-4f) {
+                        const float scale = (max_d - min_d) / 0.98f;
+                        const float shift = min_d - (0.02f / 0.98f) * (max_d - min_d);
+                        lfs::training::kernels::DepthAnchor anchor;
+                        anchor.valid = true;
+                        anchor.metric_exact = true;
+                        anchor.model = 1;
+                        anchor.scale = scale;
+                        anchor.shift = shift;
+                        anchor.floor = std::clamp(
+                            lfs::training::kernels::kDepthLossFloorFraction * std::sqrt(min_d * max_d),
+                            0.05f, 0.25f);
+                        anchor.corr = 1.0f;
+                        anchor.samples = 1;
+                        anchor.depth.valid = true;
+                        anchor.depth.scale = scale;
+                        anchor.depth.shift = shift;
+                        anchor.depth.corr = 1.0f;
+                        anchor.depth.samples = 1;
 
-                bool any_view_has_depth = false;
-                for (const auto& cam : drawn) {
-                    if (!cam || !cam->has_depth()) {
-                        continue;
+                        bool any_view_has_depth = false;
+                        for (const auto& cam : drawn) {
+                            if (!cam || !cam->has_depth()) {
+                                continue;
+                            }
+                            metric_anchors[cam->uid()] = anchor;
+                            ++matched_views;
+                            any_view_has_depth = true;
+                        }
+                        if (any_view_has_depth) {
+                            ++matched_photographs;
+                            matched_this_photo = true;
+                        }
                     }
-                    depth_anchors_[cam->uid()] = anchor;
-                    ++matched_views;
-                    any_view_has_depth = true;
                 }
-                if (any_view_has_depth) {
-                    ++matched_photographs;
+                if (!matched_this_photo) {
+                    const bool has_unmatched_depth = std::any_of(
+                        drawn.begin(), drawn.end(),
+                        [](const auto& cam) { return cam && cam->has_depth(); });
+                    if (has_unmatched_depth) {
+                        remaining_photographs.push_back(std::move(group));
+                    }
                 }
             }
-            if (matched_views > 0) {
+            if (matched_views > 0 && remaining_photographs.empty()) {
+                depth_anchors_ = std::move(metric_anchors);
                 resolved_depth_prior_ = lfs::training::kernels::DepthPriorType::Depth;
                 depth_anchor_fit_attempted_ = true;
                 LOG_INFO("Depth anchors: loaded {}/{} exact metric anchors from supervision.json ({})",
                          matched_photographs, photographs.size(), las_prior_sidecar_->depth_alignment);
                 return;
             }
-            depth_anchors_.clear();
+            if (matched_views > 0) {
+                LOG_INFO("Depth anchors: loaded {}/{} exact metric anchors from supervision.json ({}); "
+                         "fitting remaining {} photographs via SSI",
+                         matched_photographs, photographs.size(), las_prior_sidecar_->depth_alignment,
+                         remaining_photographs.size());
+                photographs = std::move(remaining_photographs);
+            }
         }
+        const auto merge_metric_anchors = [&]() {
+            if (!metric_anchors.empty()) {
+                for (const auto& [uid, anchor] : metric_anchors) {
+                    depth_anchors_.emplace(uid, anchor);
+                }
+                if (resolved_depth_prior_ == lfs::training::kernels::DepthPriorType::Auto) {
+                    resolved_depth_prior_ = lfs::training::kernels::DepthPriorType::Depth;
+                }
+                depth_anchor_fit_attempted_ = true;
+            }
+        };
 
         const bool resumed = current_iteration_.load() > 0;
         std::optional<std::uint64_t> seed;
@@ -3604,6 +3634,7 @@ namespace lfs::training {
         if (!resumed) {
             means = strategy_->get_model().means();
             if (!means.is_valid() || means.numel() == 0) {
+                merge_metric_anchors();
                 LOG_WARN("Depth anchors: no initial point cloud available; depth supervision is disabled without anchors");
                 return;
             }
@@ -3616,6 +3647,7 @@ namespace lfs::training {
             cameras.push_back(group.photograph);
         const auto sidecar = depthAnchorSidecarPath(cameras);
 
+        const bool prior_is_ray_distance = las_prior_sidecar_ && las_prior_sidecar_->ray_distance;
         DepthAnchorFingerprint fingerprint;
         double fingerprint_ms = 0.0;
         double source_ms = 0.0;
@@ -3625,10 +3657,13 @@ namespace lfs::training {
                 nvtxRangePush("depth_anchors/fingerprint");
                 const FitRange fingerprint_range;
                 const auto start = std::chrono::steady_clock::now();
-                fingerprint = computeAnchorFingerprint(*seed, cameras, [](std::size_t file, std::size_t total) {
-                    if (file == 1 || file == total || file % 256 == 0)
-                        LOG_INFO("Depth anchors: checking depth file {}/{}", file, total);
-                });
+                fingerprint = computeAnchorFingerprint(
+                    *seed, cameras,
+                    [](std::size_t file, std::size_t total) {
+                        if (file == 1 || file == total || file % 256 == 0)
+                            LOG_INFO("Depth anchors: checking depth file {}/{}", file, total);
+                    },
+                    prior_is_ray_distance);
                 fingerprint_ms += phase_ms(start);
             }
             nvtxRangePush("depth_anchors/read_sidecar");
@@ -3665,6 +3700,7 @@ namespace lfs::training {
                 geometry = "restored model";
                 means = strategy_->get_model().means();
                 if (!means.is_valid() || means.numel() == 0) {
+                    merge_metric_anchors();
                     LOG_WARN("Depth anchors: no source point cloud or restored geometry available; "
                              "depth supervision is disabled without anchors");
                     return;
@@ -3694,7 +3730,8 @@ namespace lfs::training {
                     [](std::size_t started, std::size_t total) {
                         if (started == 1 || started == total || started % 256 == 0)
                             LOG_INFO("Depth anchors: fitting photograph {}/{}", started, total);
-                    });
+                    },
+                    prior_is_ray_distance);
             }
             source_ms = phase_ms(compute_start);
             if (!sidecar.empty() && !writeDepthAnchorSidecar(sidecar, raw, fingerprint)) {
@@ -3784,6 +3821,7 @@ namespace lfs::training {
         } else {
             depth_anchors_.clear();
         }
+        merge_metric_anchors();
 
         size_t reliable_anchors = 0;
         double reliable_corr_sum = 0.0;
@@ -3800,7 +3838,7 @@ namespace lfs::training {
         if (reliable_anchors > 0) {
             LOG_INFO("Depth anchors: {}/{} cameras aligned "
                      "(mean |corr| {:.3f}, {} ms)",
-                     reliable_anchors, processed,
+                     reliable_anchors, processed + matched_views,
                      reliable_corr_sum / static_cast<double>(reliable_anchors), fit_ms);
         } else {
             LOG_WARN("Depth anchors: no camera could be aligned "
@@ -8332,7 +8370,7 @@ namespace lfs::training {
 
                 const bool normal_supervision_started = !in_popspa && normal_supervision_active(iter);
                 const float normal_loss_weight_now =
-                    normal_supervision_started ? step_params.normal_loss_weight : 0.0f;
+                    (normal_supervision_started && normal_prior_usable_) ? step_params.normal_loss_weight : 0.0f;
                 bool skybox_grad_accumulated = false;
                 if (skybox_learns && skybox_)
                     skybox_->zero_grad();
@@ -8902,7 +8940,8 @@ namespace lfs::training {
                             &pipelined_mask_, bg_image.is_valid() ? &bg_image : &bg, &background_, &stable_gt};
                         gt_tile = fit->warp(cam->uid(), lens.fx, lens.fy, x, y, composited ? source_gt : gt_image, rendered,
                                             mask, structure, edge_weight_map, tiles_processed == 0,
-                                            composited ? &composite : nullptr, lens.wrap);
+                                            composited ? &composite : nullptr, lens.wrap,
+                                            step_params.mask_mode == core::param::MaskMode::SegmentAndIgnore);
                         corrected_structure = structure;
                         if (edge_weight_map.is_valid()) {
                             if (edge_weight_map.dtype() == lfs::core::DataType::Float16) {
@@ -9227,7 +9266,7 @@ namespace lfs::training {
                                 LFS_VRAM_SCOPE("train.ppisp.forward");
                                 LOG_VRAM_DIFF("train.ppisp.forward");
                                 ppisp_unclamped = ppisp_->apply(
-                                    output.image, cam->camera_id(), cam->uid());
+                                    output.image, cam->camera_id(), cam->uid(), {}, !grid_active_this_iter);
                                 corrected_image = ppisp_unclamped;
                                 nvtxRangePop();
                             }
@@ -9596,7 +9635,8 @@ namespace lfs::training {
                                         const float depth_prior_qstep = cam->depth_prior_quantization_step();
                                         const int x0 = fast_ctx ? fast_ctx->tile_x_offset : gsplat_ctx->render_tile_x_offset;
                                         const int y0 = fast_ctx ? fast_ctx->tile_y_offset : gsplat_ctx->render_tile_y_offset;
-                                        const auto ray_grid = depth_prior_ray_grid(*cam, x0, y0);
+                                        const auto ray_grid = depth_prior_ray_grid(
+                                            *cam, x0, y0, las_prior_sidecar_ && las_prior_sidecar_->ray_distance);
                                         adapted_target_depth = target_depth;
                                         active_depth_anchor = depth_anchor;
                                         active_depth_ray_grid = ray_grid;
@@ -10368,7 +10408,8 @@ namespace lfs::training {
                                 nvtxRangePush("ppisp_backward");
                                 LFS_VRAM_SCOPE("train.ppisp.backward");
                                 LOG_VRAM_DIFF("train.ppisp.backward");
-                                ppisp_->backward_in_place(output.image, raster_grad, cam->camera_id(), cam->uid());
+                                ppisp_->backward_in_place(
+                                    output.image, raster_grad, cam->camera_id(), cam->uid(), !grid_active_this_iter);
                                 if (ppisp_frozen) {
                                     ppisp_->zero_grad();
                                 }
@@ -10397,7 +10438,7 @@ namespace lfs::training {
                                     raw_ppisp_grad.mul_(in_range);
                                 }
                                 ppisp_->backward_rgb_only_in_place(
-                                    output.image, raw_ppisp_grad, cam->camera_id(), cam->uid());
+                                    output.image, raw_ppisp_grad, cam->camera_id(), cam->uid(), false);
                                 raster_grad.add_(raw_ppisp_grad);
                             }
                         } else {

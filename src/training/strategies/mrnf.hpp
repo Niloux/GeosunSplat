@@ -65,6 +65,7 @@ class MRNFStrategyTest_PerSplatMeanStepScalesWithExtentAndClamps_Test;
 class MRNFStrategyTest_EdgeWindowNormalizesViewsAndClosesBeforeRefineBackward_Test;
 class MRNFStrategyTest_CheckpointRoundTripPreservesPeakEvidenceAndSkyboxAfterSolid_Test;
 class MRNFStrategyTest_CheckpointSectionStaysReadableByOlderBuilds_Test;
+class MRNFStrategyTest_CheckpointRoundTripPreservesDensificationCycleStatsAndRenderedOnlyDecay_Test;
 class MRNFStrategyTest_DeadGhostRecyclingPrunesLowPeakGhostsAndSparesTwigsNewbornsAndWalls_Test;
 class MRNFStrategyTest_RayDepthStateFollowsItsSplats_Test;
 class MRNFStrategyTest_SparseEdgeScoreAccumulationMatchesDense_Test;
@@ -188,6 +189,7 @@ namespace lfs::training {
         friend class ::MRNFStrategyTest_SparseStepStatsFoldMatchesDenseAcrossSteps_Test;
         friend class ::MRNFStrategyTest_CheckpointRoundTripPreservesPeakEvidenceAndSkyboxAfterSolid_Test;
         friend class ::MRNFStrategyTest_CheckpointSectionStaysReadableByOlderBuilds_Test;
+        friend class ::MRNFStrategyTest_CheckpointRoundTripPreservesDensificationCycleStatsAndRenderedOnlyDecay_Test;
         friend class ::MRNFStrategyTest_DeadGhostRecyclingPrunesLowPeakGhostsAndSparesTwigsNewbornsAndWalls_Test;
 
         void clear_rendered_support(const lfs::core::Tensor& indices);
@@ -222,6 +224,9 @@ namespace lfs::training {
         // The retire start and the peak rows: version 4 sections end with them, the trailing state holds them since.
         void write_peak_state(std::ostream& os) const;
         void read_peak_state(std::istream& is);
+        // Active densification-cycle statistics preserved across checkpoint resume since trailing state v2.
+        void write_cycle_stats_state(std::ostream& os) const;
+        void read_cycle_stats_state(std::istream& is);
         void flush_blend_peak_scale();
         void fold_blend_peak();
         void retire_lowest_reach(int iter, lfs::core::Tensor& prune_mask);
