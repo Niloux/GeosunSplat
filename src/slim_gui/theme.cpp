@@ -10,12 +10,19 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstring>
+#include <string>
 
 namespace lfs::slim::theme {
 
     namespace {
         constexpr float kBaseFontSize = 15.0f;
         constexpr float kMonoFontSize = 13.0f;
+
+        ImGuiStyle g_base_style{};
+        ImPlotStyle g_base_plot_style{};
+        bool g_base_style_ready = false;
+        float g_applied_dpi = 0.0f;
 
         bool fileExists(const std::filesystem::path& p) {
             std::error_code ec;
@@ -100,8 +107,8 @@ namespace lfs::slim::theme {
         c[ImGuiCol_ScrollbarGrabActive] = colors::kAccent;
 
         c[ImGuiCol_CheckMark] = colors::kAccent;
-        c[ImGuiCol_SliderGrab] = colors::kAccent;
-        c[ImGuiCol_SliderGrabActive] = colors::kAccentHover;
+        c[ImGuiCol_SliderGrab] = ImVec4(0.42f, 0.46f, 0.53f, 1.0f);
+        c[ImGuiCol_SliderGrabActive] = colors::kAccent;
 
         c[ImGuiCol_Button] = colors::kBgInteractive;
         c[ImGuiCol_ButtonHovered] = ImVec4(0.204f, 0.227f, 0.267f, 1.0f);
@@ -129,12 +136,17 @@ namespace lfs::slim::theme {
         c[ImGuiCol_ModalWindowDimBg] = ImVec4(0.03f, 0.035f, 0.045f, 0.65f);
 
         ImPlotStyle& pstyle = ImPlot::GetStyle();
-        pstyle.PlotPadding = ImVec2(6.0f, 6.0f);
+        pstyle.PlotPadding = ImVec2(6.0f, 8.0f);
         pstyle.LabelPadding = ImVec2(4.0f, 3.0f);
         pstyle.Colors[ImPlotCol_PlotBg] = colors::kBgCanvas;
         pstyle.Colors[ImPlotCol_PlotBorder] = colors::kBorderSubtle;
         pstyle.Colors[ImPlotCol_AxisGrid] = ImVec4(0.20f, 0.22f, 0.25f, 0.35f);
         pstyle.Colors[ImPlotCol_AxisText] = colors::kTextSecondary;
+
+        g_base_style = style;
+        g_base_plot_style = pstyle;
+        g_base_style_ready = true;
+        g_applied_dpi = 0.0f;
     }
 
     Fonts loadFonts(const std::filesystem::path& exe_dir) {
@@ -155,8 +167,23 @@ namespace lfs::slim::theme {
     }
 
     void applyDpiScale(const float dpi_scale) {
-        ImGuiStyle& style = ImGui::GetStyle();
-        style.FontScaleMain = std::clamp(dpi_scale, 0.85f, 2.5f);
+        const float s = std::clamp(dpi_scale, 0.85f, 2.5f);
+        if (!g_base_style_ready) {
+            ImGui::GetStyle().FontScaleMain = s;
+            return;
+        }
+        if (std::abs(s - g_applied_dpi) > 1e-3f) {
+            ImGuiStyle& style = ImGui::GetStyle();
+            style = g_base_style;
+            style.ScaleAllSizes(s);
+            style.FontScaleMain = s;
+
+            ImPlotStyle& pstyle = ImPlot::GetStyle();
+            pstyle = g_base_plot_style;
+            pstyle.PlotPadding = ImVec2(g_base_plot_style.PlotPadding.x * s, g_base_plot_style.PlotPadding.y * s);
+            pstyle.LabelPadding = ImVec2(g_base_plot_style.LabelPadding.x * s, g_base_plot_style.LabelPadding.y * s);
+            g_applied_dpi = s;
+        }
     }
 
     void drawIcon(ImDrawList* dl, const IconType icon, const ImVec2 c, const float size, const ImU32 col) {
@@ -304,7 +331,61 @@ namespace lfs::slim::theme {
             dl->AddCircleFilled(c, r * 0.26f, col, 12);
             break;
         }
+        case IconType::WinMinimize: {
+            const float wt = std::max(1.2f, size * 0.08f);
+            dl->AddLine(ImVec2(c.x - r * 0.65f, c.y + r * 0.1f), ImVec2(c.x + r * 0.65f, c.y + r * 0.1f), col, wt);
+            break;
         }
+        case IconType::WinMaximize: {
+            const float wt = std::max(1.2f, size * 0.08f);
+            dl->AddRect(ImVec2(c.x - r * 0.58f, c.y - r * 0.58f), ImVec2(c.x + r * 0.58f, c.y + r * 0.58f), col, 0.0f, 0, wt);
+            break;
+        }
+        case IconType::WinRestore: {
+            const float wt = std::max(1.2f, size * 0.08f);
+            const float d = r * 0.24f;
+            dl->AddRect(ImVec2(c.x - r * 0.62f, c.y - r * 0.34f), ImVec2(c.x + r * 0.34f, c.y + r * 0.62f), col, 0.0f, 0, wt);
+            dl->AddPolyline(
+                std::array<ImVec2, 3>{
+                    ImVec2(c.x - r * 0.34f, c.y - r * 0.34f),
+                    ImVec2(c.x - r * 0.34f, c.y - r * 0.34f - d),
+                    ImVec2(c.x + r * 0.62f, c.y - r * 0.34f - d),
+                }
+                    .data(),
+                3, col, 0, wt);
+            dl->AddPolyline(
+                std::array<ImVec2, 2>{
+                    ImVec2(c.x + r * 0.62f, c.y - r * 0.34f - d),
+                    ImVec2(c.x + r * 0.62f, c.y + r * 0.34f),
+                }
+                    .data(),
+                2, col, 0, wt);
+            dl->AddLine(ImVec2(c.x + r * 0.34f, c.y + r * 0.34f), ImVec2(c.x + r * 0.62f, c.y + r * 0.34f), col, wt);
+            break;
+        }
+        case IconType::WinClose: {
+            const float wt = std::max(1.3f, size * 0.085f);
+            dl->AddLine(ImVec2(c.x - r * 0.56f, c.y - r * 0.56f), ImVec2(c.x + r * 0.56f, c.y + r * 0.56f), col, wt);
+            dl->AddLine(ImVec2(c.x - r * 0.56f, c.y + r * 0.56f), ImVec2(c.x + r * 0.56f, c.y - r * 0.56f), col, wt);
+            break;
+        }
+        }
+    }
+
+    void pushPrimaryButtonColors() {
+        ImGui::PushStyleColor(ImGuiCol_Button, colors::kAccent);
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, colors::kAccentHover);
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive, colors::kAccentActive);
+    }
+
+    void pushDangerButtonColors() {
+        ImGui::PushStyleColor(ImGuiCol_Button, colors::kDanger);
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, colors::kDangerHover);
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive, colors::kDangerActive);
+    }
+
+    void popButtonColors() {
+        ImGui::PopStyleColor(3);
     }
 
     bool iconButton(const char* id, const IconType icon, const char* tooltip, const bool active, const float width) {
@@ -328,38 +409,174 @@ namespace lfs::slim::theme {
         return clicked;
     }
 
+    bool ghostIconButton(const char* id, const IconType icon, const char* tooltip, const bool active, const float width) {
+        const float h = ImGui::GetFrameHeight();
+        const float w = width > 0.0f ? width : h;
+        ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 0.0f);
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, colors::kBgInteractive);
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.204f, 0.227f, 0.267f, 1.0f));
+        const bool clicked = ImGui::Button(id, ImVec2(w, h));
+        const bool hovered = ImGui::IsItemHovered();
+        const ImVec2 rmin = ImGui::GetItemRectMin();
+        const ImVec2 rmax = ImGui::GetItemRectMax();
+        const ImVec2 center((rmin.x + rmax.x) * 0.5f, (rmin.y + rmax.y) * 0.5f);
+        const ImU32 col = colors::u32(active ? colors::kAccent : (hovered ? colors::kTextPrimary : colors::kTextSecondary));
+        drawIcon(ImGui::GetWindowDrawList(), icon, center, h * 0.62f, col);
+        ImGui::PopStyleColor(3);
+        ImGui::PopStyleVar();
+        if (tooltip && ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal))
+            ImGui::SetTooltip("%s", tooltip);
+        return clicked;
+    }
+
+    float iconTextButtonWidth(const char* label, const float height) {
+        const ImGuiStyle& style = ImGui::GetStyle();
+        const char* text_end = ImGui::FindRenderedTextEnd(label);
+        const float h = height > 0.0f ? height : ImGui::GetFrameHeight();
+        const float pad_x = height > 0.0f ? std::min(style.FramePadding.x, height * 0.38f) : style.FramePadding.x;
+        const float icon_sz = h * 0.56f;
+        const float gap = style.ItemInnerSpacing.x;
+        const ImVec2 text_sz = ImGui::CalcTextSize(label, text_end);
+        return pad_x * 2.0f + icon_sz + (text_sz.x > 0.0f ? (gap + text_sz.x) : 0.0f);
+    }
+
+    bool iconTextButton(const char* label, const IconType icon, const ImVec2& size) {
+        const ImGuiStyle& style = ImGui::GetStyle();
+        const char* text_end = ImGui::FindRenderedTextEnd(label);
+        const float h = size.y > 0.0f ? size.y : ImGui::GetFrameHeight();
+        const float pad_x = size.y > 0.0f ? std::min(style.FramePadding.x, size.y * 0.38f) : style.FramePadding.x;
+        const float icon_sz = h * 0.56f;
+        const float gap = style.ItemInnerSpacing.x;
+        const ImVec2 text_sz = ImGui::CalcTextSize(label, text_end);
+        const float natural_w = pad_x * 2.0f + icon_sz + (text_sz.x > 0.0f ? (gap + text_sz.x) : 0.0f);
+        const float w = size.x > 0.0f ? size.x : natural_w;
+
+        std::string btn_id;
+        if (const char* hash = std::strstr(label, "##")) {
+            btn_id = hash;
+        } else {
+            btn_id = std::string("##itb_") + label;
+        }
+
+        const bool clicked = ImGui::Button(btn_id.c_str(), ImVec2(w, h));
+        const ImVec2 rmin = ImGui::GetItemRectMin();
+        const ImVec2 rmax = ImGui::GetItemRectMax();
+        const float cy = (rmin.y + rmax.y) * 0.5f;
+        const float content_w = icon_sz + (text_sz.x > 0.0f ? (gap + text_sz.x) : 0.0f);
+        const float start_x = rmin.x + std::max(pad_x, (rmax.x - rmin.x - content_w) * 0.5f);
+        const ImU32 col = ImGui::GetColorU32(ImGuiCol_Text);
+
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        drawIcon(dl, icon, ImVec2(start_x + icon_sz * 0.5f, cy), icon_sz, col);
+        if (text_sz.x > 0.0f) {
+            dl->AddText(ImVec2(start_x + icon_sz + gap, cy - text_sz.y * 0.5f), col, label, text_end);
+        }
+        return clicked;
+    }
+
+    bool ghostIconTextButton(const char* label, const IconType icon, const ImVec2& size) {
+        ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 0.0f);
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, colors::kBgInteractive);
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.204f, 0.227f, 0.267f, 1.0f));
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.84f, 0.87f, 0.91f, 1.0f));
+        const bool clicked = iconTextButton(label, icon, size);
+        ImGui::PopStyleColor(4);
+        ImGui::PopStyleVar();
+        return clicked;
+    }
+
+    bool windowControlButton(
+        const char* id, const IconType icon, const char* tooltip,
+        const float width, const float height, const bool is_close) {
+        ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 0.0f);
+        ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 0.0f);
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered,
+                              is_close ? ImVec4(0.84f, 0.17f, 0.20f, 1.0f) : ImVec4(1.0f, 1.0f, 1.0f, 0.08f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive,
+                              is_close ? ImVec4(0.68f, 0.13f, 0.16f, 1.0f) : ImVec4(1.0f, 1.0f, 1.0f, 0.14f));
+        const bool clicked = ImGui::Button(id, ImVec2(width, height));
+        const bool hovered = ImGui::IsItemHovered();
+        const ImVec2 rmin = ImGui::GetItemRectMin();
+        const ImVec2 rmax = ImGui::GetItemRectMax();
+        const ImVec2 center((rmin.x + rmax.x) * 0.5f, (rmin.y + rmax.y) * 0.5f);
+        const ImU32 col = colors::u32((is_close && hovered) ? ImVec4(1.0f, 1.0f, 1.0f, 1.0f)
+                                                            : (hovered ? colors::kTextPrimary : colors::kTextSecondary));
+        drawIcon(ImGui::GetWindowDrawList(), icon, center, height * 0.42f, col);
+        ImGui::PopStyleColor(3);
+        ImGui::PopStyleVar(2);
+        if (tooltip && ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal))
+            ImGui::SetTooltip("%s", tooltip);
+        return clicked;
+    }
+
+    float segmentedToggle2Width(const char* label_a, const char* label_b) {
+        const ImGuiStyle& style = ImGui::GetStyle();
+        const float pad_x = style.FramePadding.x * 1.2f;
+        const float track_pad = std::max(2.0f, style.FramePadding.y * 0.45f);
+        const float gap = std::max(2.0f, style.ItemInnerSpacing.x * 0.35f);
+        const ImVec2 sz_a = ImGui::CalcTextSize(label_a);
+        const ImVec2 sz_b = ImGui::CalcTextSize(label_b);
+        const float btn_w = std::max(sz_a.x, sz_b.x) + pad_x * 2.0f;
+        return btn_w * 2.0f + gap + track_pad * 2.0f;
+    }
+
     bool segmentedToggle2(const char* id, const char* label_a, const char* label_b, int* current_idx) {
         if (!current_idx)
             return false;
         ImGui::PushID(id);
         bool changed = false;
 
-        const float pad_x = 12.0f;
+        const ImGuiStyle& style = ImGui::GetStyle();
+        const float pad_x = style.FramePadding.x * 1.2f;
+        const float track_pad = std::max(2.0f, style.FramePadding.y * 0.45f);
+        const float gap = std::max(2.0f, style.ItemInnerSpacing.x * 0.35f);
         const float h = ImGui::GetFrameHeight();
+        const float inner_h = std::max(12.0f, h - track_pad * 2.0f);
         const ImVec2 sz_a = ImGui::CalcTextSize(label_a);
         const ImVec2 sz_b = ImGui::CalcTextSize(label_b);
         const float btn_w = std::max(sz_a.x, sz_b.x) + pad_x * 2.0f;
+        const float total_w = btn_w * 2.0f + gap + track_pad * 2.0f;
 
-        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(2.0f, 0.0f));
-        ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 5.0f);
+        const ImVec2 track_min = ImGui::GetCursorScreenPos();
+        const ImVec2 track_max(track_min.x + total_w, track_min.y + h);
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        const float track_rounding = style.FrameRounding + 1.5f;
+        dl->AddRectFilled(track_min, track_max, colors::u32(colors::kBgCanvas), track_rounding);
+        dl->AddRect(track_min, track_max, colors::u32(colors::kBorderSubtle), track_rounding, 0, 1.0f);
+
+        ImGui::BeginGroup();
+        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(gap, 0.0f));
+        ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, style.FrameRounding);
 
         auto draw_seg = [&](const int idx, const char* lbl) {
             const bool sel = (*current_idx == idx);
-            ImGui::PushStyleColor(ImGuiCol_Button, sel ? colors::kAccent : colors::kBgElevated);
-            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, sel ? colors::kAccentHover : colors::kBgInteractive);
+            ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, sel ? 1.0f : 0.0f);
+            ImGui::PushStyleColor(ImGuiCol_Border, colors::kBorderStrong);
+            ImGui::PushStyleColor(ImGuiCol_Button, sel ? colors::kBgInteractive : ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, sel ? ImVec4(0.204f, 0.227f, 0.267f, 1.0f) : ImVec4(1.0f, 1.0f, 1.0f, 0.05f));
+            ImGui::PushStyleColor(ImGuiCol_ButtonActive, colors::kBgInteractive);
             ImGui::PushStyleColor(ImGuiCol_Text, sel ? colors::kTextPrimary : colors::kTextSecondary);
-            if (ImGui::Button(lbl, ImVec2(btn_w, h)) && *current_idx != idx) {
+            if (ImGui::Button(lbl, ImVec2(btn_w, inner_h)) && *current_idx != idx) {
                 *current_idx = idx;
                 changed = true;
             }
-            ImGui::PopStyleColor(3);
+            ImGui::PopStyleColor(5);
+            ImGui::PopStyleVar();
         };
 
+        ImGui::SetCursorScreenPos(ImVec2(track_min.x + track_pad, track_min.y + track_pad));
         draw_seg(0, label_a);
         ImGui::SameLine();
         draw_seg(1, label_b);
 
+        ImGui::SetCursorScreenPos(track_min);
+        ImGui::Dummy(ImVec2(total_w, h));
+
         ImGui::PopStyleVar(2);
+        ImGui::EndGroup();
         ImGui::PopID();
         return changed;
     }
@@ -373,9 +590,10 @@ namespace lfs::slim::theme {
     void statusBadge(const char* label, const ImVec4& color) {
         const ImVec2 pos = ImGui::GetCursorScreenPos();
         const float h = ImGui::GetTextLineHeight();
-        const ImVec2 center(pos.x + 5.0f, pos.y + h * 0.5f);
-        ImGui::GetWindowDrawList()->AddCircleFilled(center, 4.0f, colors::u32(color), 12);
-        ImGui::SetCursorScreenPos(ImVec2(pos.x + 14.0f, pos.y));
+        const float radius = h * 0.27f;
+        const ImVec2 center(pos.x + radius + 1.0f, pos.y + h * 0.5f);
+        ImGui::GetWindowDrawList()->AddCircleFilled(center, radius, colors::u32(color), 12);
+        ImGui::SetCursorScreenPos(ImVec2(pos.x + radius * 2.0f + ImGui::GetStyle().ItemInnerSpacing.x, pos.y));
         ImGui::TextColored(colors::kTextPrimary, "%s", label);
     }
 

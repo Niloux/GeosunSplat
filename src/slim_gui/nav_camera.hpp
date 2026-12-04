@@ -72,8 +72,8 @@ namespace lfs::slim {
         // Returns 0.5f while dragging/gliding, transitioning smoothly to 1.0f after 0.15s idle.
         float renderScale(float dt_seconds);
 
-        // Process mouse/keyboard input inside the hovered/active viewport rectangle.
-        void handleInput(bool viewport_hovered, bool viewport_focused, ImVec2 viewport_size, float dt_seconds);
+        // Process mouse/keyboard input inside the hovered/active/focused viewport rectangle.
+        void handleInput(bool viewport_hovered, bool viewport_active, bool viewport_focused, ImVec2 viewport_size, float dt_seconds);
 
         // Advance smooth 0.3s cubic glide if active.
         void update(float dt_seconds);

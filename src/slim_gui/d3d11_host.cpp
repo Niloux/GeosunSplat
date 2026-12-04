@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <utility>
 
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
@@ -311,6 +312,11 @@ namespace lfs::slim {
         const BOOL dark_mode = TRUE;
         DwmSetWindowAttribute(hwnd_, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark_mode, sizeof(dark_mode));
 
+        const MARGINS margins{0, 0, 1, 0};
+        DwmExtendFrameIntoClientArea(hwnd_, &margins);
+        SetWindowPos(hwnd_, nullptr, 0, 0, 0, 0,
+                     SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+
         if (!createDeviceD3D()) {
             cleanupDeviceD3D();
             DestroyWindow(hwnd_);
@@ -362,6 +368,26 @@ namespace lfs::slim {
     void D3D11Host::requestClose() {
         if (hwnd_)
             PostMessageW(hwnd_, WM_CLOSE, 0, 0);
+    }
+
+    void D3D11Host::minimizeWindow() {
+        if (hwnd_)
+            ShowWindow(hwnd_, SW_MINIMIZE);
+    }
+
+    void D3D11Host::toggleMaximizeWindow() {
+        if (hwnd_)
+            ShowWindow(hwnd_, IsZoomed(hwnd_) ? SW_RESTORE : SW_MAXIMIZE);
+    }
+
+    bool D3D11Host::isMaximized() const noexcept {
+        return hwnd_ != nullptr && IsZoomed(hwnd_) != FALSE;
+    }
+
+    void D3D11Host::setTitleBarHitRegion(int height_px, std::vector<RECT> interactive_rects, bool drag_enabled) {
+        titlebar_height_px_ = std::max(0, height_px);
+        titlebar_interactive_rects_ = std::move(interactive_rects);
+        titlebar_drag_enabled_ = drag_enabled;
     }
 
     void D3D11Host::setTitle(const std::wstring& title) {
@@ -539,6 +565,70 @@ namespace lfs::slim {
             return 1;
 
         switch (msg) {
+        case WM_NCCALCSIZE:
+            if (wparam == TRUE) {
+                auto* params = reinterpret_cast<NCCALCSIZE_PARAMS*>(lparam);
+                if (IsZoomed(hwnd)) {
+                    const UINT dpi = GetDpiForWindow(hwnd);
+                    const int fx = GetSystemMetricsForDpi(SM_CXSIZEFRAME, dpi) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+                    const int fy = GetSystemMetricsForDpi(SM_CYSIZEFRAME, dpi) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+                    params->rgrc[0].left += fx;
+                    params->rgrc[0].right -= fx;
+                    params->rgrc[0].top += fy;
+                    params->rgrc[0].bottom -= fy;
+                }
+                return 0;
+            }
+            break;
+        case WM_NCHITTEST: {
+            const POINT pt_screen{
+                static_cast<LONG>(static_cast<short>(LOWORD(lparam))),
+                static_cast<LONG>(static_cast<short>(HIWORD(lparam)))};
+            RECT wr{};
+            GetWindowRect(hwnd, &wr);
+            const bool zoomed = (IsZoomed(hwnd) != FALSE);
+            if (!zoomed) {
+                const int border = std::max(5, static_cast<int>(std::round(6.0f * dpi_scale_)));
+                const int top_border = std::max(3, static_cast<int>(std::round(4.0f * dpi_scale_)));
+                const bool left = pt_screen.x < wr.left + border;
+                const bool right = pt_screen.x >= wr.right - border;
+                const bool top = pt_screen.y < wr.top + top_border;
+                const bool bottom = pt_screen.y >= wr.bottom - border;
+                if (top && left)
+                    return HTTOPLEFT;
+                if (top && right)
+                    return HTTOPRIGHT;
+                if (bottom && left)
+                    return HTBOTTOMLEFT;
+                if (bottom && right)
+                    return HTBOTTOMRIGHT;
+                if (left)
+                    return HTLEFT;
+                if (right)
+                    return HTRIGHT;
+                if (top)
+                    return HTTOP;
+                if (bottom)
+                    return HTBOTTOM;
+            }
+            if (titlebar_drag_enabled_ && titlebar_height_px_ > 0) {
+                POINT pt_client = pt_screen;
+                ScreenToClient(hwnd, &pt_client);
+                if (pt_client.y >= 0 && pt_client.y < titlebar_height_px_) {
+                    bool on_interactive = false;
+                    for (const RECT& r : titlebar_interactive_rects_) {
+                        if (pt_client.x >= r.left && pt_client.x <= r.right &&
+                            pt_client.y >= r.top && pt_client.y <= r.bottom) {
+                            on_interactive = true;
+                            break;
+                        }
+                    }
+                    if (!on_interactive)
+                        return HTCAPTION;
+                }
+            }
+            return HTCLIENT;
+        }
         case WM_SIZE:
             if (wparam == SIZE_MINIMIZED)
                 return 0;

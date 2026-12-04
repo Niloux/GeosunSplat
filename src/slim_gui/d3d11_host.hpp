@@ -98,6 +98,10 @@ namespace lfs::slim {
         void setDropCallback(DropCallback cb) { on_drop_ = std::move(cb); }
         void setCloseCheckCallback(CloseCheckCallback cb) { on_close_check_ = std::move(cb); }
         void requestClose();
+        void minimizeWindow();
+        void toggleMaximizeWindow();
+        bool isMaximized() const noexcept;
+        void setTitleBarHitRegion(int height_px, std::vector<RECT> interactive_rects, bool drag_enabled = true);
         void setTitle(const std::wstring& title);
 
         HWND hwnd() const noexcept { return hwnd_; }
@@ -139,6 +143,10 @@ namespace lfs::slim {
 
         DropCallback on_drop_;
         CloseCheckCallback on_close_check_;
+
+        int titlebar_height_px_ = 0;
+        std::vector<RECT> titlebar_interactive_rects_;
+        bool titlebar_drag_enabled_ = true;
     };
 
 } // namespace lfs::slim

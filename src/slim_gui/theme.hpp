@@ -31,11 +31,15 @@ namespace lfs::slim::theme {
 
         inline constexpr ImVec4 kAccent{0.231f, 0.510f, 0.965f, 1.0f};        // #3B82F6
         inline constexpr ImVec4 kAccentHover{0.314f, 0.569f, 0.980f, 1.0f};
+        inline constexpr ImVec4 kAccentActive{0.184f, 0.431f, 0.878f, 1.0f};
         inline constexpr ImVec4 kAccentMuted{0.231f, 0.510f, 0.965f, 0.18f};
 
         inline constexpr ImVec4 kSuccess{0.133f, 0.773f, 0.369f, 1.0f};       // #22C55E
         inline constexpr ImVec4 kWarning{0.961f, 0.620f, 0.043f, 1.0f};       // #F59E0B
         inline constexpr ImVec4 kDanger{0.937f, 0.267f, 0.267f, 1.0f};        // #EF4444
+        inline constexpr ImVec4 kDangerHover{0.973f, 0.376f, 0.376f, 1.0f};
+        inline constexpr ImVec4 kDangerActive{0.800f, 0.200f, 0.200f, 1.0f};
+        inline constexpr ImVec4 kDangerMuted{0.937f, 0.267f, 0.267f, 0.20f};
         inline constexpr ImVec4 kInfo{0.220f, 0.741f, 0.973f, 1.0f};          // #38BDF8
 
         inline ImU32 u32(const ImVec4& c) { return ImGui::ColorConvertFloat4ToU32(c); }
@@ -59,6 +63,10 @@ namespace lfs::slim::theme {
         SidebarLeft,
         Search,
         Eye,
+        WinMinimize,
+        WinMaximize,
+        WinRestore,
+        WinClose,
     };
 
     void applyGraphiteStyle();
@@ -68,7 +76,17 @@ namespace lfs::slim::theme {
     // Draws crisp vector icons directly onto ImDrawList (zero icon-font dependency).
     void drawIcon(ImDrawList* dl, IconType icon, ImVec2 center, float size, ImU32 col);
 
+    void pushPrimaryButtonColors();
+    void pushDangerButtonColors();
+    void popButtonColors();
+
     bool iconButton(const char* id, IconType icon, const char* tooltip = nullptr, bool active = false, float width = 0.0f);
+    bool ghostIconButton(const char* id, IconType icon, const char* tooltip = nullptr, bool active = false, float width = 0.0f);
+    float iconTextButtonWidth(const char* label, float height = 0.0f);
+    bool iconTextButton(const char* label, IconType icon, const ImVec2& size = ImVec2(0.0f, 0.0f));
+    bool ghostIconTextButton(const char* label, IconType icon, const ImVec2& size = ImVec2(0.0f, 0.0f));
+    bool windowControlButton(const char* id, IconType icon, const char* tooltip, float width, float height, bool is_close = false);
+    float segmentedToggle2Width(const char* label_a, const char* label_b);
     bool segmentedToggle2(const char* id, const char* label_a, const char* label_b, int* current_idx);
     void sectionLabel(const char* text);
     void statusBadge(const char* label, const ImVec4& color);

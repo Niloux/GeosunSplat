@@ -220,15 +220,14 @@ namespace lfs::slim {
 
     void NavCamera::handleInput(
         const bool viewport_hovered,
+        const bool viewport_active,
         const bool viewport_focused,
         const ImVec2 /*viewport_size*/,
         const float dt_seconds) {
         ImGuiIO& io = ImGui::GetIO();
         interacting_ = false;
 
-        if (!viewport_hovered && !ImGui::IsMouseDown(ImGuiMouseButton_Left) &&
-            !ImGui::IsMouseDown(ImGuiMouseButton_Middle) &&
-            !ImGui::IsMouseDown(ImGuiMouseButton_Right)) {
+        if (!viewport_hovered && !viewport_active && !viewport_focused) {
             return;
         }
 
@@ -237,8 +236,9 @@ namespace lfs::slim {
         const bool rmb = ImGui::IsMouseDown(ImGuiMouseButton_Right);
         const ImVec2 delta = io.MouseDelta;
         const bool moved = (std::abs(delta.x) > 0.01f || std::abs(delta.y) > 0.01f);
+        const bool can_drag = viewport_active;
 
-        if (viewport_hovered && (lmb || mmb || rmb) && moved) {
+        if (can_drag && (lmb || mmb || rmb) && moved) {
             gliding_ = false;
             locked_camera_idx_ = -1;
             interacting_ = true;
@@ -255,7 +255,7 @@ namespace lfs::slim {
             dirty_ = true;
         }
 
-        if (viewport_hovered && moved) {
+        if (can_drag && moved) {
             if (lmb && !io.KeyShift && !io.KeyCtrl) {
                 // Orbit around target
                 const float yaw = -delta.x * 0.0055f;

@@ -130,6 +130,7 @@ namespace lfs::slim {
         const std::optional<lfs::training::TrainingCropBoxGeometry>& cropboxGeom() const noexcept { return cropbox_geom_; }
 
         TrainingStats stats() const;
+        void clearError();
         const std::vector<float>& lossIters() const noexcept { return loss_iters_; }
         const std::vector<float>& lossValues() const noexcept { return loss_values_; }
         const std::deque<LogLine>& logs() const noexcept { return log_lines_; }

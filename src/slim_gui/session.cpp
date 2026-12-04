@@ -619,6 +619,11 @@ namespace lfs::slim {
         return st;
     }
 
+    void SlimSession::clearError() {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        last_error_.clear();
+    }
+
     std::shared_ptr<lfs::core::Camera> SlimSession::getCoreCameraByUid(const int uid) {
         return scene_.getCameraByUid(uid);
     }

@@ -8,15 +8,29 @@
 #include "theme.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
 #include <format>
+#include <string_view>
 
 namespace lfs::slim {
 
     namespace {
         constexpr float kBlendSweepHz = 2.5f;
+
+        bool containsCaseInsensitive(std::string_view haystack, std::string_view needle) {
+            if (needle.empty())
+                return true;
+            const auto it = std::search(
+                haystack.begin(), haystack.end(),
+                needle.begin(), needle.end(),
+                [](const unsigned char a, const unsigned char b) {
+                    return std::tolower(a) == std::tolower(b);
+                });
+            return it != haystack.end();
+        }
 
         const char* kBlendPairs[][2] = {
             {"GT 原图", "Render 渲染"},
@@ -187,7 +201,7 @@ namespace lfs::slim {
             for (int i = 0; i < n; ++i) {
                 if (only_val_ && !cams[i].is_val)
                     continue;
-                if (cam_filter_[0] != '\0' && cams[i].name.find(cam_filter_) == std::string::npos)
+                if (cam_filter_[0] != '\0' && !containsCaseInsensitive(cams[i].name, cam_filter_))
                     continue;
                 hits.push_back(i);
             }
