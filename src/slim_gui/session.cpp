@@ -19,6 +19,8 @@
 #include "training/strategies/istrategy.hpp"
 #include "training/training_setup.hpp"
 
+#include <cuda_runtime.h>
+
 #include <algorithm>
 #include <cctype>
 #include <cstring>
@@ -50,7 +52,8 @@ namespace lfs::slim {
         }
     } // namespace
 
-    SlimSession::SlimSession() {
+    SlimSession::SlimSession()
+        : scene_(std::make_unique<lfs::core::Scene>()) {
         params_.optimization = lfs::core::param::OptimizationParameters::mrnf_defaults();
     }
 
@@ -82,7 +85,39 @@ namespace lfs::slim {
         }
     }
 
+    void SlimSession::joinLoadWorker() {
+        if (load_thread_.joinable()) {
+            load_thread_.request_stop();
+            load_thread_.join();
+        }
+    }
+
+    void SlimSession::clearLoadedSceneOnUiThread() {
+        joinWorker();
+        if (trainer_) {
+            trainer_->shutdown();
+            trainer_.reset();
+        }
+        standalone_splat_.reset();
+        standalone_path_.clear();
+        initial_pc_.reset();
+        cropbox_geom_.reset();
+        cameras_.clear();
+        train_cam_count_ = 0;
+        val_cam_count_ = 0;
+        loss_iters_.clear();
+        loss_values_.clear();
+        loss_ema_values_.clear();
+        last_recorded_iter_ = -1;
+        train_elapsed_sec_ = 0.0;
+        if (!scene_)
+            scene_ = std::make_unique<lfs::core::Scene>();
+        else
+            scene_->clear();
+    }
+
     void SlimSession::shutdown() {
+        joinLoadWorker();
         joinWorker();
         if (export_thread_.joinable()) {
             export_thread_.request_stop();
@@ -95,7 +130,8 @@ namespace lfs::slim {
         standalone_splat_.reset();
         initial_pc_.reset();
         cameras_.clear();
-        scene_.clear();
+        if (scene_)
+            scene_->clear();
     }
 
     void SlimSession::syncRenderSettingsFromParams(RenderSettings& settings) const {
@@ -152,24 +188,34 @@ namespace lfs::slim {
         return true;
     }
 
-    void SlimSession::extractCamerasFromScene() {
-        cameras_.clear();
-        train_cam_count_ = 0;
-        val_cam_count_ = 0;
+    void SlimSession::extractCameras(
+        lfs::core::Scene& scene,
+        std::vector<CameraEntry>& out_cams,
+        int& out_train_count,
+        int& out_val_count) {
+        out_cams.clear();
+        out_train_count = 0;
+        out_val_count = 0;
 
-        auto all_cams = scene_.getAllCameras();
-        cameras_.reserve(all_cams.size());
+        auto all_cams = scene.getAllCameras();
+        out_cams.reserve(all_cams.size());
         for (size_t i = 0; i < all_cams.size(); ++i) {
             const auto& c = all_cams[i];
             if (!c)
                 continue;
             const bool is_val = (c->split() == lfs::core::CameraSplit::Eval);
             if (is_val)
-                ++val_cam_count_;
+                ++out_val_count;
             else
-                ++train_cam_count_;
-            cameras_.push_back(NavCamera::fromCoreCamera(*c, static_cast<int>(cameras_.size()), is_val));
+                ++out_train_count;
+            out_cams.push_back(NavCamera::fromCoreCamera(*c, static_cast<int>(out_cams.size()), is_val));
         }
+    }
+
+    void SlimSession::extractCamerasFromScene() {
+        if (!scene_)
+            return;
+        extractCameras(*scene_, cameras_, train_cam_count_, val_cam_count_);
     }
 
     void SlimSession::frameSplatModel(const lfs::core::SplatData& splat, NavCamera& nav) const {
@@ -205,21 +251,8 @@ namespace lfs::slim {
             return false;
         }
 
-        joinWorker();
-        if (trainer_) {
-            trainer_->shutdown();
-            trainer_.reset();
-        }
-        standalone_splat_.reset();
-        standalone_path_.clear();
-        initial_pc_.reset();
-        cropbox_geom_.reset();
-        cameras_.clear();
-        loss_iters_.clear();
-        loss_values_.clear();
-        last_recorded_iter_ = -1;
-        train_elapsed_sec_ = 0.0;
-        scene_.clear();
+        joinLoadWorker();
+        clearLoadedSceneOnUiThread();
 
         params_.dataset.data_path = dir;
         if (params_.dataset.output_path.empty() || !params_.dataset.output_path_explicit) {
@@ -229,7 +262,7 @@ namespace lfs::slim {
         installImageLoader(params_.dataset.loading_params.use_cpu_memory);
 
         LOG_INFO("Loading dataset: {}", lfs::core::path_to_utf8(dir));
-        if (const auto res = lfs::training::loadTrainingDataIntoScene(params_, scene_); !res) {
+        if (const auto res = lfs::training::loadTrainingDataIntoScene(params_, *scene_); !res) {
             error_out = res.error();
             LOG_ERROR("Failed to load dataset '{}': {}", lfs::core::path_to_utf8(dir), error_out);
             std::lock_guard<std::mutex> lk(state_mutex_);
@@ -239,8 +272,8 @@ namespace lfs::slim {
         }
 
         extractCamerasFromScene();
-        initial_pc_ = scene_.getInitialPointCloud();
-        cropbox_geom_ = lfs::training::resolve_training_cropbox_geom(scene_);
+        initial_pc_ = scene_->getInitialPointCloud();
+        cropbox_geom_ = lfs::training::resolve_training_cropbox_geom(*scene_);
         syncRenderSettingsFromParams(settings);
 
         if (initial_pc_ && initial_pc_->size() > 0) {
@@ -276,18 +309,8 @@ namespace lfs::slim {
             return false;
         }
 
-        joinWorker();
-        if (trainer_) {
-            trainer_->shutdown();
-            trainer_.reset();
-        }
-        standalone_splat_.reset();
-        initial_pc_.reset();
-        cropbox_geom_.reset();
-        cameras_.clear();
-        loss_iters_.clear();
-        loss_values_.clear();
-        scene_.clear();
+        joinLoadWorker();
+        clearLoadedSceneOnUiThread();
 
         const auto ext = toLowerAscii(lfs::core::path_to_utf8(file.extension()));
         if (ext == ".resume" || lfs::core::load_checkpoint_header(file).has_value()) {
@@ -365,7 +388,280 @@ namespace lfs::slim {
         return true;
     }
 
+    bool SlimSession::startLoadDatasetAsync(const std::filesystem::path& dir, std::string& error_out) {
+        if (dir.empty()) {
+            error_out = "数据集目录为空";
+            return false;
+        }
+        std::string rt_err;
+        if (!initializeRuntime(rt_err)) {
+            error_out = rt_err;
+            return false;
+        }
+
+        joinLoadWorker();
+        clearLoadedSceneOnUiThread();
+
+        params_.dataset.data_path = dir;
+        if (params_.dataset.output_path.empty() || !params_.dataset.output_path_explicit) {
+            params_.dataset.output_path = lfs::core::param::default_dataset_output_path(dir);
+        }
+        installImageLoader(params_.dataset.loading_params.use_cpu_memory);
+
+        const auto local_params = params_;
+        {
+            std::lock_guard<std::mutex> lk(load_mutex_);
+            pending_load_.reset();
+            loading_status_ = LoadingStatus{
+                true,
+                lfs::core::path_to_utf8(dir.filename().empty() ? dir : dir.filename()),
+                "正在读取 COLMAP 相机与稀疏点云...",
+            };
+        }
+        {
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            state_ = SessionState::Loading;
+            last_error_.clear();
+        }
+
+        load_thread_ = std::jthread([this, dir, local_params](std::stop_token) {
+            cudaSetDevice(0);
+            PendingLoadData out;
+            out.ready = true;
+            out.is_dataset = true;
+            out.source_path = dir;
+            out.params = local_params;
+            out.scene = std::make_unique<lfs::core::Scene>();
+
+            LOG_INFO("Loading dataset (async): {}", lfs::core::path_to_utf8(dir));
+            if (const auto res = lfs::training::loadTrainingDataIntoScene(out.params, *out.scene); !res) {
+                out.success = false;
+                out.error = res.error();
+                LOG_ERROR("Failed to load dataset '{}': {}", lfs::core::path_to_utf8(dir), out.error);
+            } else {
+                {
+                    std::lock_guard<std::mutex> lk(load_mutex_);
+                    loading_status_.stage = "正在构建相机视锥与空间范围...";
+                }
+                extractCameras(*out.scene, out.cameras, out.train_cam_count, out.val_cam_count);
+                out.initial_pc = out.scene->getInitialPointCloud();
+                out.cropbox_geom = lfs::training::resolve_training_cropbox_geom(*out.scene);
+                out.initial_display_mode = (out.initial_pc && out.initial_pc->size() > 0)
+                                               ? DisplayMode::PointCloud
+                                               : DisplayMode::RGB;
+                out.success = true;
+                LOG_INFO("Dataset ready: {} train + {} eval cameras, {} initial points",
+                         out.train_cam_count, out.val_cam_count,
+                         out.initial_pc ? out.initial_pc->size() : 0);
+            }
+
+            std::lock_guard<std::mutex> lk(load_mutex_);
+            loading_status_.active = false;
+            pending_load_ = std::move(out);
+        });
+        return true;
+    }
+
+    bool SlimSession::startLoadStandaloneFileAsync(const std::filesystem::path& file, std::string& error_out) {
+        if (file.empty()) {
+            error_out = "文件路径为空";
+            return false;
+        }
+        std::string rt_err;
+        if (!initializeRuntime(rt_err)) {
+            error_out = rt_err;
+            return false;
+        }
+
+        joinLoadWorker();
+        clearLoadedSceneOnUiThread();
+
+        const auto local_params = params_;
+        {
+            std::lock_guard<std::mutex> lk(load_mutex_);
+            pending_load_.reset();
+            loading_status_ = LoadingStatus{
+                true,
+                lfs::core::path_to_utf8(file.filename()),
+                "正在解析 3D 高斯 / 点云文件...",
+            };
+        }
+        {
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            state_ = SessionState::Loading;
+            last_error_.clear();
+        }
+
+        load_thread_ = std::jthread([this, file, local_params](std::stop_token) {
+            cudaSetDevice(0);
+            PendingLoadData out;
+            out.ready = true;
+            out.is_dataset = false;
+            out.source_path = file;
+            out.params = local_params;
+            out.scene = std::make_unique<lfs::core::Scene>();
+
+            const auto ext = toLowerAscii(lfs::core::path_to_utf8(file.extension()));
+            if (ext == ".resume" || lfs::core::load_checkpoint_header(file).has_value()) {
+                {
+                    std::lock_guard<std::mutex> lk(load_mutex_);
+                    loading_status_.stage = "正在加载训练 Checkpoint...";
+                }
+                auto splat_res = lfs::core::load_checkpoint_splat_data(file);
+                if (!splat_res) {
+                    out.success = false;
+                    out.error = splat_res.error();
+                    LOG_ERROR("Checkpoint load failed '{}': {}", lfs::core::path_to_utf8(file), out.error);
+                } else {
+                    out.standalone_splat = std::make_shared<lfs::core::SplatData>(std::move(*splat_res));
+                    if (auto ckpt_params = lfs::core::load_checkpoint_params(file); ckpt_params) {
+                        out.params = std::move(*ckpt_params);
+                        out.update_params = true;
+                    }
+                    out.initial_display_mode = DisplayMode::RGB;
+                    out.success = true;
+                    LOG_INFO("Loaded checkpoint '{}' ({} splats)", lfs::core::path_to_utf8(file), out.standalone_splat->size());
+                }
+            } else {
+                auto loader = lfs::io::Loader::create();
+                auto loaded = loader->load(file);
+                if (!loaded) {
+                    out.success = false;
+                    out.error = loaded.error().format();
+                    LOG_ERROR("Load failed '{}': {}", lfs::core::path_to_utf8(file), out.error);
+                } else {
+                    std::visit(
+                        [&](auto&& payload) {
+                            using T = std::decay_t<decltype(payload)>;
+                            if constexpr (std::is_same_v<T, std::shared_ptr<lfs::core::SplatData>>) {
+                                out.standalone_splat = payload;
+                                out.initial_display_mode = DisplayMode::RGB;
+                                out.success = true;
+                            } else if constexpr (std::is_same_v<T, lfs::io::LoadedScene>) {
+                                out.initial_pc = payload.point_cloud;
+                                out.cameras.reserve(payload.cameras.size());
+                                for (size_t i = 0; i < payload.cameras.size(); ++i) {
+                                    if (payload.cameras[i]) {
+                                        out.cameras.push_back(NavCamera::fromCoreCamera(
+                                            *payload.cameras[i], static_cast<int>(out.cameras.size()), false));
+                                    }
+                                }
+                                out.train_cam_count = static_cast<int>(out.cameras.size());
+                                out.val_cam_count = 0;
+                                out.initial_display_mode = DisplayMode::PointCloud;
+                                out.success = true;
+                            } else {
+                                out.success = false;
+                                out.error = "精简查看器暂不支持 Mesh 文件显示";
+                            }
+                        },
+                        loaded->data);
+                }
+            }
+
+            std::lock_guard<std::mutex> lk(load_mutex_);
+            loading_status_.active = false;
+            pending_load_ = std::move(out);
+        });
+        return true;
+    }
+
+    LoadCompletion SlimSession::consumeCompletedLoad(NavCamera& nav, RenderSettings& settings) {
+        LoadCompletion comp;
+        std::optional<PendingLoadData> ready_data;
+        {
+            std::lock_guard<std::mutex> lk(load_mutex_);
+            if (!pending_load_.has_value() || !pending_load_->ready)
+                return comp;
+            ready_data = std::move(pending_load_);
+            pending_load_.reset();
+        }
+
+        if (load_thread_.joinable())
+            load_thread_.join();
+
+        comp.completed = true;
+        comp.is_dataset = ready_data->is_dataset;
+        comp.path = ready_data->source_path;
+        comp.success = ready_data->success;
+        comp.error = ready_data->error;
+
+        if (!ready_data->success) {
+            if (ready_data->is_dataset)
+                params_.dataset.data_path.clear();
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            state_ = SessionState::Failed;
+            last_error_ = ready_data->error;
+            return comp;
+        }
+
+        scene_ = std::move(ready_data->scene);
+        if (!scene_)
+            scene_ = std::make_unique<lfs::core::Scene>();
+
+        if (ready_data->is_dataset) {
+            standalone_path_.clear();
+            standalone_splat_.reset();
+            initial_pc_ = std::move(ready_data->initial_pc);
+            cropbox_geom_ = std::move(ready_data->cropbox_geom);
+            cameras_ = std::move(ready_data->cameras);
+            train_cam_count_ = ready_data->train_cam_count;
+            val_cam_count_ = ready_data->val_cam_count;
+            syncRenderSettingsFromParams(settings);
+            if (initial_pc_ && initial_pc_->size() > 0) {
+                nav.framePointCloud(*initial_pc_);
+                settings.display_mode = DisplayMode::PointCloud;
+            } else {
+                nav.frameCameras(cameras_);
+                settings.display_mode = ready_data->initial_display_mode;
+            }
+            nav.markDirty();
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            state_ = SessionState::DatasetReady;
+            last_error_.clear();
+        } else {
+            params_.dataset.data_path.clear();
+            standalone_path_ = ready_data->source_path;
+            standalone_splat_ = std::move(ready_data->standalone_splat);
+            initial_pc_ = std::move(ready_data->initial_pc);
+            cameras_ = std::move(ready_data->cameras);
+            train_cam_count_ = ready_data->train_cam_count;
+            val_cam_count_ = ready_data->val_cam_count;
+            if (ready_data->update_params) {
+                params_ = std::move(ready_data->params);
+                syncRenderSettingsFromParams(settings);
+            }
+            settings.display_mode = ready_data->initial_display_mode;
+            if (standalone_splat_ && standalone_splat_->size() > 0) {
+                frameSplatModel(*standalone_splat_, nav);
+            } else if (initial_pc_ && initial_pc_->size() > 0) {
+                nav.framePointCloud(*initial_pc_);
+            } else {
+                nav.frameCameras(cameras_);
+            }
+            nav.markDirty();
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            state_ = SessionState::StandaloneReady;
+            last_error_.clear();
+        }
+        return comp;
+    }
+
+    LoadingStatus SlimSession::loadingStatus() const {
+        std::lock_guard<std::mutex> lk(load_mutex_);
+        return loading_status_;
+    }
+
+    bool SlimSession::isLoading() const {
+        std::lock_guard<std::mutex> lk(load_mutex_);
+        return loading_status_.active;
+    }
+
     bool SlimSession::startTraining(RenderSettings& settings, std::string& error_out) {
+        if (isLoading()) {
+            error_out = "正在加载数据，请稍候";
+            return false;
+        }
         if (trainer_ && trainer_->is_paused()) {
             trainer_->request_resume();
             std::lock_guard<std::mutex> lk(state_mutex_);
@@ -385,7 +681,7 @@ namespace lfs::slim {
         }
 
         // Fresh trainer initialization requires clean dataset point cloud / scene state.
-        if (trainer_ || !scene_.hasTrainingData()) {
+        if (trainer_ || !scene_ || !scene_->hasTrainingData()) {
             NavCamera dummy_nav;
             if (!loadDataset(params_.dataset.data_path, dummy_nav, settings, error_out))
                 return false;
@@ -403,13 +699,13 @@ namespace lfs::slim {
             params_.dataset.output_path = lfs::core::param::default_dataset_output_path(params_.dataset.data_path);
         }
 
-        if (const auto res = lfs::training::initializeTrainingModel(params_, scene_); !res) {
+        if (const auto res = lfs::training::initializeTrainingModel(params_, *scene_); !res) {
             error_out = res.error();
             LOG_ERROR("initializeTrainingModel failed: {}", error_out);
             return false;
         }
 
-        trainer_ = std::make_unique<lfs::training::Trainer>(scene_);
+        trainer_ = std::make_unique<lfs::training::Trainer>(*scene_);
         if (const auto res = trainer_->initialize(params_); !res) {
             error_out = res.error();
             LOG_ERROR("Trainer::initialize failed: {}", error_out);
@@ -419,7 +715,7 @@ namespace lfs::slim {
 
         // Refresh cameras/cropbox in case Trainer resolved cropbox or evaluation splits.
         extractCamerasFromScene();
-        cropbox_geom_ = lfs::training::resolve_training_cropbox_geom(scene_);
+        cropbox_geom_ = lfs::training::resolve_training_cropbox_geom(*scene_);
         syncRenderSettingsFromParams(settings);
         if (settings.display_mode == DisplayMode::PointCloud)
             settings.display_mode = DisplayMode::RGB;
@@ -428,6 +724,7 @@ namespace lfs::slim {
 
         loss_iters_.clear();
         loss_values_.clear();
+        loss_ema_values_.clear();
         last_recorded_iter_ = -1;
         train_elapsed_sec_ = 0.0;
         training_render_dirty_.store(true);
@@ -482,6 +779,10 @@ namespace lfs::slim {
     }
 
     bool SlimSession::resetTraining(NavCamera& nav, RenderSettings& settings, std::string& error_out) {
+        if (isLoading()) {
+            error_out = "正在加载数据，请稍候";
+            return false;
+        }
         joinWorker();
         if (trainer_) {
             trainer_->shutdown();
@@ -489,6 +790,7 @@ namespace lfs::slim {
         }
         loss_iters_.clear();
         loss_values_.clear();
+        loss_ema_values_.clear();
         last_recorded_iter_ = -1;
         train_elapsed_sec_ = 0.0;
 
@@ -526,6 +828,10 @@ namespace lfs::slim {
                 if (iter > 0 && std::isfinite(loss)) {
                     loss_iters_.push_back(static_cast<float>(iter));
                     loss_values_.push_back(loss);
+                    const float ema = loss_ema_values_.empty()
+                                          ? loss
+                                          : (0.92f * loss_ema_values_.back() + 0.08f * loss);
+                    loss_ema_values_.push_back(ema);
                 }
             }
         } else {
@@ -619,13 +925,33 @@ namespace lfs::slim {
         return st;
     }
 
+    ModelSummary SlimSession::modelSummary() const {
+        ModelSummary ms;
+        ms.source_name = sourceTitle();
+        if (trainer_) {
+            std::shared_lock<std::shared_mutex> mlock(trainer_->getModelAccessMutex());
+            const auto& mdl = trainer_->get_strategy().get_model();
+            ms.splat_count = mdl.size();
+            ms.sh_degree = mdl.get_max_sh_degree();
+            ms.has_skybox = (trainer_->getSkybox() != nullptr);
+            ms.has_ppisp = trainer_->hasPPISP();
+        } else if (standalone_splat_) {
+            ms.splat_count = standalone_splat_->size();
+            ms.sh_degree = standalone_splat_->get_max_sh_degree();
+        } else if (initial_pc_) {
+            ms.splat_count = initial_pc_->size();
+            ms.is_point_cloud = true;
+        }
+        return ms;
+    }
+
     void SlimSession::clearError() {
         std::lock_guard<std::mutex> lk(state_mutex_);
         last_error_.clear();
     }
 
     std::shared_ptr<lfs::core::Camera> SlimSession::getCoreCameraByUid(const int uid) {
-        return scene_.getCameraByUid(uid);
+        return scene_ ? scene_->getCameraByUid(uid) : nullptr;
     }
 
     ExportStatus SlimSession::exportStatus() const {
@@ -634,6 +960,10 @@ namespace lfs::slim {
     }
 
     bool SlimSession::startExportPly(const std::filesystem::path& path, std::string& error_out) {
+        if (isLoading()) {
+            error_out = "正在加载数据，请稍候";
+            return false;
+        }
         if (path.empty()) {
             error_out = "导出 PLY 路径为空";
             return false;
@@ -702,6 +1032,10 @@ namespace lfs::slim {
     }
 
     bool SlimSession::startExportSog(const std::filesystem::path& path, std::string& error_out) {
+        if (isLoading()) {
+            error_out = "正在加载数据，请稍候";
+            return false;
+        }
         if (path.empty()) {
             error_out = "导出 SOG 路径为空";
             return false;
@@ -770,6 +1104,10 @@ namespace lfs::slim {
     }
 
     bool SlimSession::saveCheckpoint(const std::filesystem::path& path, std::string& error_out) {
+        if (isLoading()) {
+            error_out = "正在加载数据，请稍候";
+            return false;
+        }
         if (path.empty()) {
             error_out = "Checkpoint 路径为空";
             return false;

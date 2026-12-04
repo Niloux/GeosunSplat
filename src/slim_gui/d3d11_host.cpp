@@ -27,6 +27,12 @@ extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg
 #ifndef DWMWA_USE_IMMERSIVE_DARK_MODE
 #define DWMWA_USE_IMMERSIVE_DARK_MODE 20
 #endif
+#ifndef DWMWA_WINDOW_CORNER_PREFERENCE
+#define DWMWA_WINDOW_CORNER_PREFERENCE 33
+#endif
+#ifndef DWMWA_BORDER_COLOR
+#define DWMWA_BORDER_COLOR 34
+#endif
 
 namespace lfs::slim {
 
@@ -312,6 +318,11 @@ namespace lfs::slim {
         const BOOL dark_mode = TRUE;
         DwmSetWindowAttribute(hwnd_, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark_mode, sizeof(dark_mode));
 
+        const DWORD corner_pref = 2; // DWMWCP_ROUND on Windows 11
+        DwmSetWindowAttribute(hwnd_, DWMWA_WINDOW_CORNER_PREFERENCE, &corner_pref, sizeof(corner_pref));
+        const COLORREF border_col = RGB(38, 42, 51);
+        DwmSetWindowAttribute(hwnd_, DWMWA_BORDER_COLOR, &border_col, sizeof(border_col));
+
         const MARGINS margins{0, 0, 1, 0};
         DwmExtendFrameIntoClientArea(hwnd_, &margins);
         SetWindowPos(hwnd_, nullptr, 0, 0, 0, 0,
@@ -327,7 +338,7 @@ namespace lfs::slim {
 
         dpi_scale_ = queryWindowDpiScale(hwnd_);
 
-        ShowWindow(hwnd_, SW_SHOWDEFAULT);
+        ShowWindow(hwnd_, cfg.start_maximized ? SW_SHOWMAXIMIZED : SW_SHOWDEFAULT);
         UpdateWindow(hwnd_);
 
         IMGUI_CHECKVERSION();
@@ -384,6 +395,22 @@ namespace lfs::slim {
         return hwnd_ != nullptr && IsZoomed(hwnd_) != FALSE;
     }
 
+    void D3D11Host::windowRestoredSize(int& w, int& h) const noexcept {
+        if (!hwnd_)
+            return;
+        WINDOWPLACEMENT wp{};
+        wp.length = sizeof(WINDOWPLACEMENT);
+        if (GetWindowPlacement(hwnd_, &wp)) {
+            const float s = std::max(0.5f, dpi_scale_);
+            const int rw = static_cast<int>(std::lround(static_cast<float>(wp.rcNormalPosition.right - wp.rcNormalPosition.left) / s));
+            const int rh = static_cast<int>(std::lround(static_cast<float>(wp.rcNormalPosition.bottom - wp.rcNormalPosition.top) / s));
+            if (rw >= 640 && rh >= 480) {
+                w = rw;
+                h = rh;
+            }
+        }
+    }
+
     void D3D11Host::setTitleBarHitRegion(int height_px, std::vector<RECT> interactive_rects, bool drag_enabled) {
         titlebar_height_px_ = std::max(0, height_px);
         titlebar_interactive_rects_ = std::move(interactive_rects);
@@ -436,7 +463,7 @@ namespace lfs::slim {
                 on_frame(dt, dpi_scale_);
 
             ImGui::Render();
-            const float clear_rgba[4] = {0.067f, 0.071f, 0.078f, 1.0f}; // #111214
+            const float clear_rgba[4] = {0.043f, 0.047f, 0.059f, 1.0f}; // #0B0C0F
             ID3D11RenderTargetView* rtv_ptr = rtv_.Get();
             context_->OMSetRenderTargets(1, &rtv_ptr, nullptr);
             context_->ClearRenderTargetView(rtv_ptr, clear_rgba);
@@ -517,12 +544,22 @@ namespace lfs::slim {
         if (FAILED(hr))
             return false;
 
+        D3D11_SAMPLER_DESC samp_desc{};
+        samp_desc.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
+        samp_desc.AddressU = D3D11_TEXTURE_ADDRESS_CLAMP;
+        samp_desc.AddressV = D3D11_TEXTURE_ADDRESS_CLAMP;
+        samp_desc.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+        samp_desc.ComparisonFunc = D3D11_COMPARISON_NEVER;
+        samp_desc.MaxLOD = D3D11_FLOAT32_MAX;
+        device_->CreateSamplerState(&samp_desc, &point_sampler_);
+
         createRenderTarget();
         return true;
     }
 
     void D3D11Host::cleanupDeviceD3D() {
         cleanupRenderTarget();
+        point_sampler_.Reset();
         swap_chain_.Reset();
         context_.Reset();
         device_.Reset();

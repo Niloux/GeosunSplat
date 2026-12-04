@@ -12,17 +12,26 @@
 #include <cmath>
 #include <cstring>
 #include <string>
+#include <unordered_map>
 
 namespace lfs::slim::theme {
 
     namespace {
-        constexpr float kBaseFontSize = 15.0f;
-        constexpr float kMonoFontSize = 13.0f;
-
         ImGuiStyle g_base_style{};
         ImPlotStyle g_base_plot_style{};
         bool g_base_style_ready = false;
         float g_applied_dpi = 0.0f;
+        float g_frame_dt = 1.0f / 60.0f;
+
+        std::unordered_map<ImGuiID, float> g_anim_floats;
+
+        float stepAnimFloat(const ImGuiID id, const float target, const float speed = 18.0f) {
+            auto [it, inserted] = g_anim_floats.try_emplace(id, target);
+            if (!inserted) {
+                it->second = smoothDamp(it->second, target, speed, g_frame_dt);
+            }
+            return it->second;
+        }
 
         bool fileExists(const std::filesystem::path& p) {
             std::error_code ec;
@@ -48,13 +57,24 @@ namespace lfs::slim::theme {
             if (fileExists(cjk_ttc)) {
                 ImFontConfig cjk_cfg;
                 cjk_cfg.MergeMode = true;
-                cjk_cfg.OversampleH = 1;
+                cjk_cfg.OversampleH = 2;
                 cjk_cfg.OversampleV = 1;
-                cjk_cfg.FontNo = 0; // Microsoft YaHei Regular inside msyh.ttc
+                cjk_cfg.FontNo = 0;
+                cjk_cfg.GlyphOffset = ImVec2(0.0f, 0.5f);
                 io.Fonts->AddFontFromFileTTF(cjk_ttc.string().c_str(), size_px, &cjk_cfg);
             }
         }
     } // namespace
+
+    void beginFrame(const float dt_seconds) {
+        g_frame_dt = std::clamp(dt_seconds, 1.0e-4f, 0.1f);
+    }
+
+    float smoothDamp(const float current, const float target, const float speed, const float dt_seconds) {
+        const float alpha = 1.0f - std::exp(-std::max(0.01f, speed) * std::max(0.0f, dt_seconds));
+        const float next = current + (target - current) * alpha;
+        return std::abs(target - next) < 1.0e-4f ? target : next;
+    }
 
     void applyGraphiteStyle() {
         ImGuiStyle& style = ImGui::GetStyle();
@@ -66,21 +86,21 @@ namespace lfs::slim::theme {
         style.ItemSpacing = ImVec2(8.0f, 7.0f);
         style.ItemInnerSpacing = ImVec2(6.0f, 4.0f);
         style.IndentSpacing = 14.0f;
-        style.ScrollbarSize = 11.0f;
-        style.GrabMinSize = 8.0f;
+        style.ScrollbarSize = 9.0f;
+        style.GrabMinSize = 10.0f;
 
         style.WindowRounding = 0.0f;
-        style.ChildRounding = 6.0f;
-        style.FrameRounding = 5.0f;
-        style.PopupRounding = 6.0f;
+        style.ChildRounding = 8.0f;
+        style.FrameRounding = 6.0f;
+        style.PopupRounding = 8.0f;
         style.ScrollbarRounding = 6.0f;
-        style.GrabRounding = 4.0f;
-        style.TabRounding = 5.0f;
+        style.GrabRounding = 6.0f;
+        style.TabRounding = 6.0f;
 
-        style.WindowBorderSize = 1.0f;
-        style.ChildBorderSize = 1.0f;
+        style.WindowBorderSize = 0.0f;
+        style.ChildBorderSize = 0.0f;
         style.PopupBorderSize = 1.0f;
-        style.FrameBorderSize = 1.0f;
+        style.FrameBorderSize = 0.0f;
         style.TabBorderSize = 0.0f;
 
         auto* c = style.Colors;
@@ -94,35 +114,35 @@ namespace lfs::slim::theme {
 
         c[ImGuiCol_FrameBg] = colors::kBgElevated;
         c[ImGuiCol_FrameBgHovered] = colors::kBgInteractive;
-        c[ImGuiCol_FrameBgActive] = ImVec4(0.188f, 0.208f, 0.243f, 1.0f);
+        c[ImGuiCol_FrameBgActive] = colors::kBgInteractiveHover;
 
         c[ImGuiCol_TitleBg] = colors::kBgSurface;
         c[ImGuiCol_TitleBgActive] = colors::kBgSurface;
         c[ImGuiCol_TitleBgCollapsed] = colors::kBgSurface;
         c[ImGuiCol_MenuBarBg] = colors::kBgSurface;
 
-        c[ImGuiCol_ScrollbarBg] = colors::kBgCanvas;
-        c[ImGuiCol_ScrollbarGrab] = ImVec4(0.24f, 0.26f, 0.30f, 1.0f);
-        c[ImGuiCol_ScrollbarGrabHovered] = ImVec4(0.32f, 0.35f, 0.40f, 1.0f);
+        c[ImGuiCol_ScrollbarBg] = ImVec4(0.0f, 0.0f, 0.0f, 0.0f);
+        c[ImGuiCol_ScrollbarGrab] = ImVec4(1.0f, 1.0f, 1.0f, 0.14f);
+        c[ImGuiCol_ScrollbarGrabHovered] = ImVec4(1.0f, 1.0f, 1.0f, 0.24f);
         c[ImGuiCol_ScrollbarGrabActive] = colors::kAccent;
 
         c[ImGuiCol_CheckMark] = colors::kAccent;
-        c[ImGuiCol_SliderGrab] = ImVec4(0.42f, 0.46f, 0.53f, 1.0f);
+        c[ImGuiCol_SliderGrab] = ImVec4(0.55f, 0.60f, 0.68f, 1.0f);
         c[ImGuiCol_SliderGrabActive] = colors::kAccent;
 
         c[ImGuiCol_Button] = colors::kBgInteractive;
-        c[ImGuiCol_ButtonHovered] = ImVec4(0.204f, 0.227f, 0.267f, 1.0f);
-        c[ImGuiCol_ButtonActive] = ImVec4(0.243f, 0.271f, 0.318f, 1.0f);
+        c[ImGuiCol_ButtonHovered] = colors::kBgInteractiveHover;
+        c[ImGuiCol_ButtonActive] = ImVec4(0.21f, 0.24f, 0.29f, 1.0f);
 
-        c[ImGuiCol_Header] = ImVec4(0.165f, 0.184f, 0.216f, 1.0f);
-        c[ImGuiCol_HeaderHovered] = ImVec4(0.204f, 0.227f, 0.267f, 1.0f);
+        c[ImGuiCol_Header] = colors::kBgElevated;
+        c[ImGuiCol_HeaderHovered] = colors::kBgInteractive;
         c[ImGuiCol_HeaderActive] = colors::kAccentMuted;
 
         c[ImGuiCol_Separator] = colors::kBorderSubtle;
         c[ImGuiCol_SeparatorHovered] = colors::kAccent;
         c[ImGuiCol_SeparatorActive] = colors::kAccent;
 
-        c[ImGuiCol_ResizeGrip] = ImVec4(0.24f, 0.26f, 0.30f, 0.35f);
+        c[ImGuiCol_ResizeGrip] = ImVec4(1.0f, 1.0f, 1.0f, 0.12f);
         c[ImGuiCol_ResizeGripHovered] = colors::kAccent;
         c[ImGuiCol_ResizeGripActive] = colors::kAccentHover;
 
@@ -133,15 +153,16 @@ namespace lfs::slim::theme {
         c[ImGuiCol_PlotLines] = colors::kAccent;
         c[ImGuiCol_PlotHistogram] = colors::kAccent;
         c[ImGuiCol_TextSelectedBg] = colors::kAccentMuted;
-        c[ImGuiCol_ModalWindowDimBg] = ImVec4(0.03f, 0.035f, 0.045f, 0.65f);
+        c[ImGuiCol_ModalWindowDimBg] = ImVec4(0.02f, 0.025f, 0.035f, 0.70f);
 
         ImPlotStyle& pstyle = ImPlot::GetStyle();
-        pstyle.PlotPadding = ImVec2(6.0f, 8.0f);
+        pstyle.PlotPadding = ImVec2(4.0f, 6.0f);
         pstyle.LabelPadding = ImVec2(4.0f, 3.0f);
-        pstyle.Colors[ImPlotCol_PlotBg] = colors::kBgCanvas;
+        pstyle.Colors[ImPlotCol_PlotBg] = ImVec4(0.0f, 0.0f, 0.0f, 0.0f);
+        pstyle.Colors[ImPlotCol_FrameBg] = ImVec4(0.0f, 0.0f, 0.0f, 0.0f);
         pstyle.Colors[ImPlotCol_PlotBorder] = colors::kBorderSubtle;
-        pstyle.Colors[ImPlotCol_AxisGrid] = ImVec4(0.20f, 0.22f, 0.25f, 0.35f);
-        pstyle.Colors[ImPlotCol_AxisText] = colors::kTextSecondary;
+        pstyle.Colors[ImPlotCol_AxisGrid] = ImVec4(1.0f, 1.0f, 1.0f, 0.06f);
+        pstyle.Colors[ImPlotCol_AxisText] = colors::kTextMuted;
 
         g_base_style = style;
         g_base_plot_style = pstyle;
@@ -154,13 +175,15 @@ namespace lfs::slim::theme {
         Fonts fonts{};
 
         const auto fonts_dir = exe_dir / "assets" / "fonts";
-        const auto cjk_sys = std::filesystem::path(L"C:/Windows/Fonts/msyh.ttc");
+        const auto cjk_reg_sys = std::filesystem::path(L"C:/Windows/Fonts/msyh.ttc");
+        const auto cjk_bold_sys = std::filesystem::path(L"C:/Windows/Fonts/msyhbd.ttc");
         const auto cjk_fallback = std::filesystem::path(L"C:/Windows/Fonts/simhei.ttf");
-        const auto& cjk_path = fileExists(cjk_sys) ? cjk_sys : cjk_fallback;
+        const auto& cjk_reg = fileExists(cjk_reg_sys) ? cjk_reg_sys : cjk_fallback;
+        const auto& cjk_bold = fileExists(cjk_bold_sys) ? cjk_bold_sys : cjk_reg;
 
-        loadMergedUiFont(io, fonts_dir / "Inter-Regular.ttf", cjk_path, kBaseFontSize, fonts.ui_regular);
-        loadMergedUiFont(io, fonts_dir / "Inter-SemiBold.ttf", cjk_path, kBaseFontSize, fonts.ui_semibold);
-        loadMergedUiFont(io, fonts_dir / "JetBrainsMono-Regular.ttf", cjk_path, kMonoFontSize, fonts.mono);
+        loadMergedUiFont(io, fonts_dir / "Inter-Regular.ttf", cjk_reg, kFontSizeBody, fonts.ui_regular);
+        loadMergedUiFont(io, fonts_dir / "Inter-SemiBold.ttf", cjk_bold, kFontSizeBody, fonts.ui_semibold);
+        loadMergedUiFont(io, fonts_dir / "JetBrainsMono-Regular.ttf", cjk_reg, kFontSizeMono, fonts.mono);
 
         io.FontDefault = fonts.ui_regular;
         return fonts;
@@ -190,65 +213,70 @@ namespace lfs::slim::theme {
         if (!dl)
             return;
         const float r = size * 0.42f;
-        const float t = std::max(1.4f, size * 0.11f);
+        const float t = std::max(1.35f, size * 0.105f);
 
         switch (icon) {
         case IconType::Folder: {
-            const ImVec2 p0(c.x - r, c.y - r * 0.65f);
-            const ImVec2 p1(c.x + r, c.y + r * 0.72f);
-            dl->AddRect(p0, p1, col, 2.0f, 0, t);
-            dl->AddLine(ImVec2(p0.x + 1.0f, c.y - r * 0.25f), ImVec2(p1.x - 1.0f, c.y - r * 0.25f), col, t);
+            const ImVec2 pts[6] = {
+                {c.x - r, c.y - r * 0.68f},
+                {c.x - r * 0.22f, c.y - r * 0.68f},
+                {c.x - r * 0.04f, c.y - r * 0.42f},
+                {c.x + r, c.y - r * 0.42f},
+                {c.x + r, c.y + r * 0.72f},
+                {c.x - r, c.y + r * 0.72f},
+            };
+            dl->AddPolyline(pts, 6, col, ImDrawFlags_Closed, t);
             break;
         }
         case IconType::File: {
-            const ImVec2 p0(c.x - r * 0.75f, c.y - r * 0.9f);
-            const ImVec2 p1(c.x + r * 0.75f, c.y + r * 0.9f);
+            const ImVec2 p0(c.x - r * 0.72f, c.y - r * 0.88f);
+            const ImVec2 p1(c.x + r * 0.72f, c.y + r * 0.88f);
             dl->AddRect(p0, p1, col, 2.0f, 0, t);
-            dl->AddLine(ImVec2(c.x - r * 0.4f, c.y - r * 0.2f), ImVec2(c.x + r * 0.4f, c.y - r * 0.2f), col, t);
-            dl->AddLine(ImVec2(c.x - r * 0.4f, c.y + r * 0.25f), ImVec2(c.x + r * 0.25f, c.y + r * 0.25f), col, t);
+            dl->AddLine(ImVec2(c.x - r * 0.38f, c.y - r * 0.22f), ImVec2(c.x + r * 0.38f, c.y - r * 0.22f), col, t);
+            dl->AddLine(ImVec2(c.x - r * 0.38f, c.y + r * 0.24f), ImVec2(c.x + r * 0.22f, c.y + r * 0.24f), col, t);
             break;
         }
         case IconType::Play: {
             dl->AddTriangleFilled(
-                ImVec2(c.x - r * 0.55f, c.y - r * 0.78f),
-                ImVec2(c.x + r * 0.85f, c.y),
-                ImVec2(c.x - r * 0.55f, c.y + r * 0.78f),
+                ImVec2(c.x - r * 0.52f, c.y - r * 0.76f),
+                ImVec2(c.x + r * 0.82f, c.y),
+                ImVec2(c.x - r * 0.52f, c.y + r * 0.76f),
                 col);
             break;
         }
         case IconType::Pause: {
-            const float w = r * 0.34f;
-            dl->AddRectFilled(ImVec2(c.x - r * 0.62f, c.y - r * 0.72f), ImVec2(c.x - r * 0.62f + w, c.y + r * 0.72f), col, 1.0f);
-            dl->AddRectFilled(ImVec2(c.x + r * 0.62f - w, c.y - r * 0.72f), ImVec2(c.x + r * 0.62f, c.y + r * 0.72f), col, 1.0f);
+            const float w = r * 0.32f;
+            dl->AddRectFilled(ImVec2(c.x - r * 0.60f, c.y - r * 0.70f), ImVec2(c.x - r * 0.60f + w, c.y + r * 0.70f), col, 1.5f);
+            dl->AddRectFilled(ImVec2(c.x + r * 0.60f - w, c.y - r * 0.70f), ImVec2(c.x + r * 0.60f, c.y + r * 0.70f), col, 1.5f);
             break;
         }
         case IconType::Stop: {
-            dl->AddRectFilled(ImVec2(c.x - r * 0.65f, c.y - r * 0.65f), ImVec2(c.x + r * 0.65f, c.y + r * 0.65f), col, 1.5f);
+            dl->AddRectFilled(ImVec2(c.x - r * 0.62f, c.y - r * 0.62f), ImVec2(c.x + r * 0.62f, c.y + r * 0.62f), col, 2.0f);
             break;
         }
         case IconType::Reset: {
             dl->PathClear();
-            dl->PathArcTo(c, r * 0.78f, -2.5f, 1.8f, 18);
+            dl->PathArcTo(c, r * 0.76f, -2.45f, 1.9f, 20);
             dl->PathStroke(col, 0, t);
-            const ImVec2 tip(c.x - r * 0.65f, c.y - r * 0.55f);
+            const ImVec2 tip(c.x - r * 0.62f, c.y - r * 0.50f);
             dl->AddTriangleFilled(
                 tip,
-                ImVec2(tip.x + r * 0.5f, tip.y - r * 0.1f),
-                ImVec2(tip.x + r * 0.05f, tip.y + r * 0.45f),
+                ImVec2(tip.x + r * 0.52f, tip.y - r * 0.08f),
+                ImVec2(tip.x + r * 0.08f, tip.y + r * 0.48f),
                 col);
             break;
         }
         case IconType::Camera: {
-            dl->AddRect(ImVec2(c.x - r, c.y - r * 0.6f), ImVec2(c.x + r, c.y + r * 0.75f), col, 2.5f, 0, t);
-            dl->AddCircle(ImVec2(c.x, c.y + r * 0.08f), r * 0.38f, col, 16, t);
+            dl->AddRect(ImVec2(c.x - r, c.y - r * 0.58f), ImVec2(c.x + r, c.y + r * 0.74f), col, 2.5f, 0, t);
+            dl->AddCircle(ImVec2(c.x, c.y + r * 0.08f), r * 0.36f, col, 16, t);
             break;
         }
         case IconType::Prev: {
             dl->AddPolyline(
                 std::array<ImVec2, 3>{
-                    ImVec2(c.x + r * 0.35f, c.y - r * 0.7f),
-                    ImVec2(c.x - r * 0.45f, c.y),
-                    ImVec2(c.x + r * 0.35f, c.y + r * 0.7f),
+                    ImVec2(c.x + r * 0.32f, c.y - r * 0.68f),
+                    ImVec2(c.x - r * 0.42f, c.y),
+                    ImVec2(c.x + r * 0.32f, c.y + r * 0.68f),
                 }
                     .data(),
                 3, col, 0, t);
@@ -257,78 +285,92 @@ namespace lfs::slim::theme {
         case IconType::Next: {
             dl->AddPolyline(
                 std::array<ImVec2, 3>{
-                    ImVec2(c.x - r * 0.35f, c.y - r * 0.7f),
-                    ImVec2(c.x + r * 0.45f, c.y),
-                    ImVec2(c.x - r * 0.35f, c.y + r * 0.7f),
+                    ImVec2(c.x - r * 0.32f, c.y - r * 0.68f),
+                    ImVec2(c.x + r * 0.42f, c.y),
+                    ImVec2(c.x - r * 0.32f, c.y + r * 0.68f),
                 }
                     .data(),
                 3, col, 0, t);
             break;
         }
         case IconType::Home: {
-            dl->AddTriangle(
-                ImVec2(c.x, c.y - r * 0.85f),
-                ImVec2(c.x - r * 0.9f, c.y + r * 0.05f),
-                ImVec2(c.x + r * 0.9f, c.y + r * 0.05f),
-                col, t);
-            dl->AddRect(ImVec2(c.x - r * 0.55f, c.y + r * 0.05f), ImVec2(c.x + r * 0.55f, c.y + r * 0.8f), col, 0.0f, 0, t);
+            const ImVec2 roof[3] = {
+                {c.x - r * 0.90f, c.y - r * 0.02f},
+                {c.x, c.y - r * 0.85f},
+                {c.x + r * 0.90f, c.y - r * 0.02f},
+            };
+            dl->AddPolyline(roof, 3, col, 0, t);
+            const ImVec2 body[4] = {
+                {c.x - r * 0.62f, c.y + r * 0.08f},
+                {c.x - r * 0.62f, c.y + r * 0.78f},
+                {c.x + r * 0.62f, c.y + r * 0.78f},
+                {c.x + r * 0.62f, c.y + r * 0.08f},
+            };
+            dl->AddPolyline(body, 4, col, 0, t);
             break;
         }
         case IconType::Export: {
-            dl->AddLine(ImVec2(c.x, c.y - r * 0.85f), ImVec2(c.x, c.y + r * 0.35f), col, t);
+            dl->AddLine(ImVec2(c.x, c.y - r * 0.82f), ImVec2(c.x, c.y + r * 0.32f), col, t);
             dl->AddPolyline(
                 std::array<ImVec2, 3>{
-                    ImVec2(c.x - r * 0.45f, c.y - r * 0.35f),
-                    ImVec2(c.x, c.y - r * 0.85f),
-                    ImVec2(c.x + r * 0.45f, c.y - r * 0.35f),
+                    ImVec2(c.x - r * 0.44f, c.y - r * 0.34f),
+                    ImVec2(c.x, c.y - r * 0.82f),
+                    ImVec2(c.x + r * 0.44f, c.y - r * 0.34f),
                 }
                     .data(),
                 3, col, 0, t);
-            dl->AddLine(ImVec2(c.x - r * 0.8f, c.y + r * 0.75f), ImVec2(c.x + r * 0.8f, c.y + r * 0.75f), col, t);
+            const ImVec2 tray[4] = {
+                {c.x - r * 0.78f, c.y + r * 0.35f},
+                {c.x - r * 0.78f, c.y + r * 0.76f},
+                {c.x + r * 0.78f, c.y + r * 0.76f},
+                {c.x + r * 0.78f, c.y + r * 0.35f},
+            };
+            dl->AddPolyline(tray, 4, col, 0, t);
             break;
         }
         case IconType::Check: {
             dl->AddPolyline(
                 std::array<ImVec2, 3>{
-                    ImVec2(c.x - r * 0.7f, c.y + r * 0.05f),
-                    ImVec2(c.x - r * 0.15f, c.y + r * 0.6f),
-                    ImVec2(c.x + r * 0.75f, c.y - r * 0.55f),
+                    ImVec2(c.x - r * 0.68f, c.y + r * 0.04f),
+                    ImVec2(c.x - r * 0.14f, c.y + r * 0.58f),
+                    ImVec2(c.x + r * 0.74f, c.y - r * 0.54f),
                 }
                     .data(),
                 3, col, 0, t);
             break;
         }
         case IconType::Terminal: {
-            dl->AddRect(ImVec2(c.x - r, c.y - r * 0.75f), ImVec2(c.x + r, c.y + r * 0.75f), col, 2.0f, 0, t);
+            dl->AddRect(ImVec2(c.x - r, c.y - r * 0.74f), ImVec2(c.x + r, c.y + r * 0.74f), col, 2.5f, 0, t);
             dl->AddPolyline(
                 std::array<ImVec2, 3>{
-                    ImVec2(c.x - r * 0.55f, c.y - r * 0.28f),
-                    ImVec2(c.x - r * 0.15f, c.y + r * 0.05f),
-                    ImVec2(c.x - r * 0.55f, c.y + r * 0.38f),
+                    ImVec2(c.x - r * 0.54f, c.y - r * 0.28f),
+                    ImVec2(c.x - r * 0.16f, c.y + r * 0.04f),
+                    ImVec2(c.x - r * 0.54f, c.y + r * 0.36f),
                 }
                     .data(),
                 3, col, 0, t);
-            dl->AddLine(ImVec2(c.x + r * 0.05f, c.y + r * 0.38f), ImVec2(c.x + r * 0.55f, c.y + r * 0.38f), col, t);
+            dl->AddLine(ImVec2(c.x + r * 0.05f, c.y + r * 0.36f), ImVec2(c.x + r * 0.54f, c.y + r * 0.36f), col, t);
             break;
         }
-        case IconType::SplitView: {
-            dl->AddRect(ImVec2(c.x - r, c.y - r * 0.75f), ImVec2(c.x + r, c.y + r * 0.75f), col, 2.0f, 0, t);
-            dl->AddLine(ImVec2(c.x, c.y - r * 0.75f), ImVec2(c.x, c.y + r * 0.75f), col, t);
+        case IconType::SplitView:
+        case IconType::CompareSplit: {
+            dl->AddRect(ImVec2(c.x - r, c.y - r * 0.74f), ImVec2(c.x + r, c.y + r * 0.74f), col, 2.5f, 0, t);
+            dl->AddLine(ImVec2(c.x, c.y - r * 0.74f), ImVec2(c.x, c.y + r * 0.74f), col, t);
             break;
         }
         case IconType::SidebarLeft: {
-            dl->AddRect(ImVec2(c.x - r, c.y - r * 0.75f), ImVec2(c.x + r, c.y + r * 0.75f), col, 2.0f, 0, t);
-            dl->AddLine(ImVec2(c.x - r * 0.32f, c.y - r * 0.75f), ImVec2(c.x - r * 0.32f, c.y + r * 0.75f), col, t);
+            dl->AddRect(ImVec2(c.x - r, c.y - r * 0.74f), ImVec2(c.x + r, c.y + r * 0.74f), col, 2.5f, 0, t);
+            dl->AddLine(ImVec2(c.x - r * 0.32f, c.y - r * 0.74f), ImVec2(c.x - r * 0.32f, c.y + r * 0.74f), col, t);
             break;
         }
         case IconType::Search: {
-            dl->AddCircle(ImVec2(c.x - r * 0.18f, c.y - r * 0.18f), r * 0.56f, col, 16, t);
-            dl->AddLine(ImVec2(c.x + r * 0.24f, c.y + r * 0.24f), ImVec2(c.x + r * 0.8f, c.y + r * 0.8f), col, t);
+            dl->AddCircle(ImVec2(c.x - r * 0.18f, c.y - r * 0.18f), r * 0.54f, col, 16, t);
+            dl->AddLine(ImVec2(c.x + r * 0.22f, c.y + r * 0.22f), ImVec2(c.x + r * 0.78f, c.y + r * 0.78f), col, t);
             break;
         }
         case IconType::Eye: {
-            dl->AddEllipse(c, ImVec2(r, r * 0.58f), col, 0.0f, 16, t);
-            dl->AddCircleFilled(c, r * 0.26f, col, 12);
+            dl->AddEllipse(c, ImVec2(r, r * 0.56f), col, 0.0f, 18, t);
+            dl->AddCircleFilled(c, r * 0.25f, col, 12);
             break;
         }
         case IconType::WinMinimize: {
@@ -369,7 +411,170 @@ namespace lfs::slim::theme {
             dl->AddLine(ImVec2(c.x - r * 0.56f, c.y + r * 0.56f), ImVec2(c.x + r * 0.56f, c.y - r * 0.56f), col, wt);
             break;
         }
+        case IconType::ChevronDown: {
+            dl->AddPolyline(
+                std::array<ImVec2, 3>{
+                    ImVec2(c.x - r * 0.55f, c.y - r * 0.25f),
+                    ImVec2(c.x, c.y + r * 0.32f),
+                    ImVec2(c.x + r * 0.55f, c.y - r * 0.25f),
+                }
+                    .data(),
+                3, col, 0, t);
+            break;
         }
+        case IconType::ChevronRight: {
+            dl->AddPolyline(
+                std::array<ImVec2, 3>{
+                    ImVec2(c.x - r * 0.25f, c.y - r * 0.55f),
+                    ImVec2(c.x + r * 0.32f, c.y),
+                    ImVec2(c.x - r * 0.25f, c.y + r * 0.55f),
+                }
+                    .data(),
+                3, col, 0, t);
+            break;
+        }
+        case IconType::Sliders: {
+            for (int row = -1; row <= 1; ++row) {
+                const float y = c.y + static_cast<float>(row) * r * 0.56f;
+                dl->AddLine(ImVec2(c.x - r * 0.85f, y), ImVec2(c.x + r * 0.85f, y), col, t);
+                const float kx = c.x + (row == 0 ? r * 0.35f : -r * 0.32f);
+                dl->AddCircleFilled(ImVec2(kx, y), r * 0.21f, col, 10);
+            }
+            break;
+        }
+        case IconType::Layers: {
+            const float dx = r * 0.88f;
+            const float dy = r * 0.34f;
+            const ImVec2 top[4] = {
+                {c.x, c.y - r * 0.82f},
+                {c.x + dx, c.y - r * 0.34f},
+                {c.x, c.y + r * 0.14f},
+                {c.x - dx, c.y - r * 0.34f},
+            };
+            dl->AddPolyline(top, 4, col, ImDrawFlags_Closed, t);
+            dl->AddPolyline(
+                std::array<ImVec2, 3>{
+                    ImVec2(c.x - dx, c.y + dy * 0.3f),
+                    ImVec2(c.x, c.y + dy * 0.3f + r * 0.48f),
+                    ImVec2(c.x + dx, c.y + dy * 0.3f),
+                }
+                    .data(),
+                3, col, 0, t);
+            dl->AddPolyline(
+                std::array<ImVec2, 3>{
+                    ImVec2(c.x - dx, c.y + dy * 1.4f),
+                    ImVec2(c.x, c.y + dy * 1.4f + r * 0.48f),
+                    ImVec2(c.x + dx, c.y + dy * 1.4f),
+                }
+                    .data(),
+                3, col, 0, t);
+            break;
+        }
+        case IconType::Box: {
+            const float dx = r * 0.78f;
+            const float dy = r * 0.42f;
+            const ImVec2 top(c.x, c.y - r * 0.88f);
+            const ImVec2 mid(c.x, c.y);
+            const ImVec2 bot(c.x, c.y + r * 0.88f);
+            const ImVec2 tl(c.x - dx, c.y - dy);
+            const ImVec2 tr(c.x + dx, c.y - dy);
+            const ImVec2 bl(c.x - dx, c.y + dy);
+            const ImVec2 br(c.x + dx, c.y + dy);
+            const ImVec2 ring[6] = {top, tr, br, bot, bl, tl};
+            dl->AddPolyline(ring, 6, col, ImDrawFlags_Closed, t);
+            dl->AddLine(tl, mid, col, t);
+            dl->AddLine(tr, mid, col, t);
+            dl->AddLine(mid, bot, col, t);
+            break;
+        }
+        case IconType::Copy: {
+            dl->AddRect(ImVec2(c.x - r * 0.28f, c.y - r * 0.75f), ImVec2(c.x + r * 0.78f, c.y + r * 0.42f), col, 2.0f, 0, t);
+            const ImVec2 back[4] = {
+                {c.x - r * 0.28f, c.y - r * 0.42f},
+                {c.x - r * 0.74f, c.y - r * 0.42f},
+                {c.x - r * 0.74f, c.y + r * 0.78f},
+                {c.x + r * 0.34f, c.y + r * 0.78f},
+            };
+            dl->AddPolyline(back, 4, col, 0, t);
+            dl->AddLine(ImVec2(c.x + r * 0.34f, c.y + r * 0.78f), ImVec2(c.x + r * 0.34f, c.y + r * 0.42f), col, t);
+            break;
+        }
+        case IconType::Trash: {
+            dl->AddLine(ImVec2(c.x - r * 0.78f, c.y - r * 0.48f), ImVec2(c.x + r * 0.78f, c.y - r * 0.48f), col, t);
+            dl->AddRect(ImVec2(c.x - r * 0.32f, c.y - r * 0.80f), ImVec2(c.x + r * 0.32f, c.y - r * 0.48f), col, 1.0f, 0, t);
+            dl->AddRect(ImVec2(c.x - r * 0.58f, c.y - r * 0.48f), ImVec2(c.x + r * 0.58f, c.y + r * 0.80f), col, 2.0f, 0, t);
+            dl->AddLine(ImVec2(c.x - r * 0.20f, c.y - r * 0.16f), ImVec2(c.x - r * 0.20f, c.y + r * 0.48f), col, t);
+            dl->AddLine(ImVec2(c.x + r * 0.20f, c.y - r * 0.16f), ImVec2(c.x + r * 0.20f, c.y + r * 0.48f), col, t);
+            break;
+        }
+        case IconType::Keyboard: {
+            dl->AddRect(ImVec2(c.x - r, c.y - r * 0.62f), ImVec2(c.x + r, c.y + r * 0.62f), col, 2.5f, 0, t);
+            dl->AddLine(ImVec2(c.x - r * 0.55f, c.y - r * 0.18f), ImVec2(c.x + r * 0.55f, c.y - r * 0.18f), col, t);
+            dl->AddLine(ImVec2(c.x - r * 0.40f, c.y + r * 0.24f), ImVec2(c.x + r * 0.40f, c.y + r * 0.24f), col, t);
+            break;
+        }
+        case IconType::CompareGrid: {
+            const float g = r * 0.18f;
+            dl->AddRect(ImVec2(c.x - r * 0.85f, c.y - r * 0.85f), ImVec2(c.x - g, c.y - g), col, 1.5f, 0, t);
+            dl->AddRect(ImVec2(c.x + g, c.y - r * 0.85f), ImVec2(c.x + r * 0.85f, c.y - g), col, 1.5f, 0, t);
+            dl->AddRect(ImVec2(c.x - r * 0.85f, c.y + g), ImVec2(c.x - g, c.y + r * 0.85f), col, 1.5f, 0, t);
+            dl->AddRect(ImVec2(c.x + g, c.y + g), ImVec2(c.x + r * 0.85f, c.y + r * 0.85f), col, 1.5f, 0, t);
+            break;
+        }
+        case IconType::CompareBlend: {
+            dl->AddCircle(ImVec2(c.x - r * 0.30f, c.y), r * 0.58f, col, 16, t);
+            dl->AddCircle(ImVec2(c.x + r * 0.30f, c.y), r * 0.58f, col, 16, t);
+            break;
+        }
+        case IconType::Info: {
+            dl->AddCircle(c, r * 0.88f, col, 20, t);
+            dl->AddCircleFilled(ImVec2(c.x, c.y - r * 0.36f), t * 0.6f, col, 8);
+            dl->AddLine(ImVec2(c.x, c.y - r * 0.08f), ImVec2(c.x, c.y + r * 0.44f), col, t);
+            break;
+        }
+        }
+    }
+
+    void drawBrandLogo(ImDrawList* dl, const ImVec2 c, const float size) {
+        if (!dl)
+            return;
+        const float r = size * 0.45f;
+        const ImVec2 top(c.x, c.y - r);
+        const ImVec2 right(c.x + r * 0.92f, c.y + r * 0.58f);
+        const ImVec2 left(c.x - r * 0.92f, c.y + r * 0.58f);
+        const ImVec2 inner(c.x, c.y + r * 0.10f);
+
+        // Faceted optical prism emblem
+        dl->AddTriangleFilled(top, right, inner, colors::u32(colors::kAccent));
+        dl->AddTriangleFilled(top, inner, left, colors::u32(colors::kAccentHover));
+        dl->AddTriangleFilled(left, inner, right, colors::u32(ImVec4(0.16f, 0.35f, 0.72f, 1.0f)));
+        dl->AddCircleFilled(inner, r * 0.22f, IM_COL32(240, 244, 250, 235), 14);
+    }
+
+    void drawFloatingShadow(ImDrawList* dl, const ImVec2 rmin, const ImVec2 rmax, const float rounding, const float dpi_scale) {
+        if (!dl)
+            return;
+        for (int i = 3; i >= 1; --i) {
+            const float spread = static_cast<float>(i) * 2.5f * dpi_scale;
+            const int alpha = 28 - i * 6;
+            dl->AddRectFilled(
+                ImVec2(rmin.x - spread * 0.5f, rmin.y - spread * 0.25f + static_cast<float>(i) * 1.5f * dpi_scale),
+                ImVec2(rmax.x + spread * 0.5f, rmax.y + spread * 0.85f + static_cast<float>(i) * 1.5f * dpi_scale),
+                IM_COL32(0, 0, 0, alpha),
+                rounding + spread * 0.4f);
+        }
+        dl->AddRect(rmin, rmax, colors::u32(colors::kBorderStrong), rounding, 0, 1.0f);
+    }
+
+    void drawSpinner(ImDrawList* dl, const ImVec2 c, const float radius, const float thickness, const double time_sec, const ImU32 col) {
+        if (!dl)
+            return;
+        const float start_ang = static_cast<float>(std::fmod(time_sec * 4.2, 6.2831853));
+        const float arc_len = 4.3f;
+        dl->AddCircle(c, radius, IM_COL32(255, 255, 255, 22), 32, thickness);
+        dl->PathClear();
+        dl->PathArcTo(c, radius, start_ang, start_ang + arc_len, 28);
+        dl->PathStroke(col, 0, thickness);
     }
 
     void pushPrimaryButtonColors() {
@@ -394,16 +599,19 @@ namespace lfs::slim::theme {
         if (active) {
             ImGui::PushStyleColor(ImGuiCol_Button, colors::kAccentMuted);
             ImGui::PushStyleColor(ImGuiCol_ButtonHovered, colors::kAccent);
-            ImGui::PushStyleColor(ImGuiCol_Border, colors::kAccent);
+            ImGui::PushStyleColor(ImGuiCol_Border, colors::kAccentBorder);
+            ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 1.0f);
         }
         const bool clicked = ImGui::Button(id, ImVec2(w, h));
         const ImVec2 rmin = ImGui::GetItemRectMin();
         const ImVec2 rmax = ImGui::GetItemRectMax();
         const ImVec2 center((rmin.x + rmax.x) * 0.5f, (rmin.y + rmax.y) * 0.5f);
         const ImU32 col = colors::u32(active ? colors::kTextPrimary : colors::kTextSecondary);
-        drawIcon(ImGui::GetWindowDrawList(), icon, center, h * 0.62f, col);
-        if (active)
+        drawIcon(ImGui::GetWindowDrawList(), icon, center, h * 0.58f, col);
+        if (active) {
+            ImGui::PopStyleVar();
             ImGui::PopStyleColor(3);
+        }
         if (tooltip && ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal))
             ImGui::SetTooltip("%s", tooltip);
         return clicked;
@@ -413,16 +621,16 @@ namespace lfs::slim::theme {
         const float h = ImGui::GetFrameHeight();
         const float w = width > 0.0f ? width : h;
         ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 0.0f);
-        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
+        ImGui::PushStyleColor(ImGuiCol_Button, active ? colors::kAccentMuted : ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
         ImGui::PushStyleColor(ImGuiCol_ButtonHovered, colors::kBgInteractive);
-        ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.204f, 0.227f, 0.267f, 1.0f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive, colors::kBgInteractiveHover);
         const bool clicked = ImGui::Button(id, ImVec2(w, h));
         const bool hovered = ImGui::IsItemHovered();
         const ImVec2 rmin = ImGui::GetItemRectMin();
         const ImVec2 rmax = ImGui::GetItemRectMax();
         const ImVec2 center((rmin.x + rmax.x) * 0.5f, (rmin.y + rmax.y) * 0.5f);
         const ImU32 col = colors::u32(active ? colors::kAccent : (hovered ? colors::kTextPrimary : colors::kTextSecondary));
-        drawIcon(ImGui::GetWindowDrawList(), icon, center, h * 0.62f, col);
+        drawIcon(ImGui::GetWindowDrawList(), icon, center, h * 0.58f, col);
         ImGui::PopStyleColor(3);
         ImGui::PopStyleVar();
         if (tooltip && ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal))
@@ -435,7 +643,7 @@ namespace lfs::slim::theme {
         const char* text_end = ImGui::FindRenderedTextEnd(label);
         const float h = height > 0.0f ? height : ImGui::GetFrameHeight();
         const float pad_x = height > 0.0f ? std::min(style.FramePadding.x, height * 0.38f) : style.FramePadding.x;
-        const float icon_sz = h * 0.56f;
+        const float icon_sz = h * 0.54f;
         const float gap = style.ItemInnerSpacing.x;
         const ImVec2 text_sz = ImGui::CalcTextSize(label, text_end);
         return pad_x * 2.0f + icon_sz + (text_sz.x > 0.0f ? (gap + text_sz.x) : 0.0f);
@@ -446,7 +654,7 @@ namespace lfs::slim::theme {
         const char* text_end = ImGui::FindRenderedTextEnd(label);
         const float h = size.y > 0.0f ? size.y : ImGui::GetFrameHeight();
         const float pad_x = size.y > 0.0f ? std::min(style.FramePadding.x, size.y * 0.38f) : style.FramePadding.x;
-        const float icon_sz = h * 0.56f;
+        const float icon_sz = h * 0.54f;
         const float gap = style.ItemInnerSpacing.x;
         const ImVec2 text_sz = ImGui::CalcTextSize(label, text_end);
         const float natural_w = pad_x * 2.0f + icon_sz + (text_sz.x > 0.0f ? (gap + text_sz.x) : 0.0f);
@@ -479,7 +687,7 @@ namespace lfs::slim::theme {
         ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 0.0f);
         ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
         ImGui::PushStyleColor(ImGuiCol_ButtonHovered, colors::kBgInteractive);
-        ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.204f, 0.227f, 0.267f, 1.0f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive, colors::kBgInteractiveHover);
         ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.84f, 0.87f, 0.91f, 1.0f));
         const bool clicked = iconTextButton(label, icon, size);
         ImGui::PopStyleColor(4);
@@ -512,33 +720,42 @@ namespace lfs::slim::theme {
         return clicked;
     }
 
-    float segmentedToggle2Width(const char* label_a, const char* label_b) {
+    float segmentedToggleWidth(const char* const* labels, const int count, const float height) {
+        if (!labels || count <= 0)
+            return 0.0f;
         const ImGuiStyle& style = ImGui::GetStyle();
-        const float pad_x = style.FramePadding.x * 1.2f;
-        const float track_pad = std::max(2.0f, style.FramePadding.y * 0.45f);
+        const float h = height > 0.0f ? height : ImGui::GetFrameHeight();
+        const float pad_x = std::max(8.0f, style.FramePadding.x * 1.15f);
+        const float track_pad = std::max(2.0f, h * 0.08f);
         const float gap = std::max(2.0f, style.ItemInnerSpacing.x * 0.35f);
-        const ImVec2 sz_a = ImGui::CalcTextSize(label_a);
-        const ImVec2 sz_b = ImGui::CalcTextSize(label_b);
-        const float btn_w = std::max(sz_a.x, sz_b.x) + pad_x * 2.0f;
-        return btn_w * 2.0f + gap + track_pad * 2.0f;
+        float max_txt = 0.0f;
+        for (int i = 0; i < count; ++i) {
+            max_txt = std::max(max_txt, ImGui::CalcTextSize(labels[i]).x);
+        }
+        const float btn_w = max_txt + pad_x * 2.0f;
+        return btn_w * static_cast<float>(count) + gap * static_cast<float>(count - 1) + track_pad * 2.0f;
     }
 
-    bool segmentedToggle2(const char* id, const char* label_a, const char* label_b, int* current_idx) {
-        if (!current_idx)
+    bool segmentedToggle(
+        const char* id, const char* const* labels, const int count, int* current_idx, const float height) {
+        if (!current_idx || !labels || count <= 0)
             return false;
         ImGui::PushID(id);
         bool changed = false;
 
         const ImGuiStyle& style = ImGui::GetStyle();
-        const float pad_x = style.FramePadding.x * 1.2f;
-        const float track_pad = std::max(2.0f, style.FramePadding.y * 0.45f);
+        const float h = height > 0.0f ? height : ImGui::GetFrameHeight();
+        const float pad_x = std::max(8.0f, style.FramePadding.x * 1.15f);
+        const float track_pad = std::max(2.0f, h * 0.08f);
         const float gap = std::max(2.0f, style.ItemInnerSpacing.x * 0.35f);
-        const float h = ImGui::GetFrameHeight();
         const float inner_h = std::max(12.0f, h - track_pad * 2.0f);
-        const ImVec2 sz_a = ImGui::CalcTextSize(label_a);
-        const ImVec2 sz_b = ImGui::CalcTextSize(label_b);
-        const float btn_w = std::max(sz_a.x, sz_b.x) + pad_x * 2.0f;
-        const float total_w = btn_w * 2.0f + gap + track_pad * 2.0f;
+
+        float max_txt = 0.0f;
+        for (int i = 0; i < count; ++i) {
+            max_txt = std::max(max_txt, ImGui::CalcTextSize(labels[i]).x);
+        }
+        const float btn_w = max_txt + pad_x * 2.0f;
+        const float total_w = btn_w * static_cast<float>(count) + gap * static_cast<float>(count - 1) + track_pad * 2.0f;
 
         const ImVec2 track_min = ImGui::GetCursorScreenPos();
         const ImVec2 track_max(track_min.x + total_w, track_min.y + h);
@@ -547,38 +764,220 @@ namespace lfs::slim::theme {
         dl->AddRectFilled(track_min, track_max, colors::u32(colors::kBgCanvas), track_rounding);
         dl->AddRect(track_min, track_max, colors::u32(colors::kBorderSubtle), track_rounding, 0, 1.0f);
 
-        ImGui::BeginGroup();
-        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(gap, 0.0f));
-        ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, style.FrameRounding);
+        const int clamped_idx = std::clamp(*current_idx, 0, count - 1);
+        const float anim_idx = stepAnimFloat(ImGui::GetID("##seg_anim"), static_cast<float>(clamped_idx), 20.0f);
+        const float pill_x = track_min.x + track_pad + anim_idx * (btn_w + gap);
+        const ImVec2 pill_min(pill_x, track_min.y + track_pad);
+        const ImVec2 pill_max(pill_x + btn_w, track_min.y + track_pad + inner_h);
+        dl->AddRectFilled(pill_min, pill_max, colors::u32(colors::kBgInteractive), style.FrameRounding);
+        dl->AddRect(pill_min, pill_max, colors::u32(colors::kBorderStrong), style.FrameRounding, 0, 1.0f);
 
-        auto draw_seg = [&](const int idx, const char* lbl) {
-            const bool sel = (*current_idx == idx);
-            ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, sel ? 1.0f : 0.0f);
-            ImGui::PushStyleColor(ImGuiCol_Border, colors::kBorderStrong);
-            ImGui::PushStyleColor(ImGuiCol_Button, sel ? colors::kBgInteractive : ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
-            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, sel ? ImVec4(0.204f, 0.227f, 0.267f, 1.0f) : ImVec4(1.0f, 1.0f, 1.0f, 0.05f));
-            ImGui::PushStyleColor(ImGuiCol_ButtonActive, colors::kBgInteractive);
-            ImGui::PushStyleColor(ImGuiCol_Text, sel ? colors::kTextPrimary : colors::kTextSecondary);
-            if (ImGui::Button(lbl, ImVec2(btn_w, inner_h)) && *current_idx != idx) {
-                *current_idx = idx;
+        ImGui::BeginGroup();
+        for (int i = 0; i < count; ++i) {
+            const float bx = track_min.x + track_pad + static_cast<float>(i) * (btn_w + gap);
+            ImGui::SetCursorScreenPos(ImVec2(bx, track_min.y + track_pad));
+            const bool sel = (clamped_idx == i);
+            ImGui::PushID(i);
+            const bool clicked = ImGui::InvisibleButton("##seg_btn", ImVec2(btn_w, inner_h));
+            const bool hovered = ImGui::IsItemHovered();
+            if (clicked && *current_idx != i) {
+                *current_idx = i;
                 changed = true;
             }
-            ImGui::PopStyleColor(5);
-            ImGui::PopStyleVar();
-        };
-
-        ImGui::SetCursorScreenPos(ImVec2(track_min.x + track_pad, track_min.y + track_pad));
-        draw_seg(0, label_a);
-        ImGui::SameLine();
-        draw_seg(1, label_b);
-
+            if (hovered && !sel) {
+                dl->AddRectFilled(ImVec2(bx, track_min.y + track_pad),
+                                  ImVec2(bx + btn_w, track_min.y + track_pad + inner_h),
+                                  IM_COL32(255, 255, 255, 12), style.FrameRounding);
+            }
+            const ImVec2 tsz = ImGui::CalcTextSize(labels[i]);
+            const ImU32 tcol = colors::u32(sel ? colors::kTextPrimary
+                                               : (hovered ? colors::kTextPrimary : colors::kTextSecondary));
+            dl->AddText(ImVec2(bx + (btn_w - tsz.x) * 0.5f, track_min.y + track_pad + (inner_h - tsz.y) * 0.5f),
+                        tcol, labels[i]);
+            ImGui::PopID();
+        }
         ImGui::SetCursorScreenPos(track_min);
         ImGui::Dummy(ImVec2(total_w, h));
-
-        ImGui::PopStyleVar(2);
         ImGui::EndGroup();
+
         ImGui::PopID();
         return changed;
+    }
+
+    float segmentedToggle2Width(const char* label_a, const char* label_b) {
+        const char* labels[2] = {label_a, label_b};
+        return segmentedToggleWidth(labels, 2, 0.0f);
+    }
+
+    bool segmentedToggle2(const char* id, const char* label_a, const char* label_b, int* current_idx) {
+        const char* labels[2] = {label_a, label_b};
+        return segmentedToggle(id, labels, 2, current_idx, 0.0f);
+    }
+
+    bool toggleSwitch(const char* id, bool* value) {
+        if (!value)
+            return false;
+        const float fh = ImGui::GetFrameHeight();
+        const float h = std::max(16.0f, fh * 0.68f);
+        const float w = h * 1.85f;
+        const float pad_y = (fh - h) * 0.5f;
+
+        const ImVec2 cur = ImGui::GetCursorScreenPos();
+        ImGui::SetCursorScreenPos(ImVec2(cur.x, cur.y + pad_y));
+        const bool clicked = ImGui::InvisibleButton(id, ImVec2(w, h));
+        const bool hovered = ImGui::IsItemHovered();
+        if (clicked)
+            *value = !*value;
+
+        const float t = stepAnimFloat(ImGui::GetID(id), *value ? 1.0f : 0.0f, 18.0f);
+        const ImVec2 pmin = ImGui::GetItemRectMin();
+        const ImVec2 pmax = ImGui::GetItemRectMax();
+        const float r = h * 0.5f;
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+
+        const ImVec4 off_col = hovered ? colors::kBgInteractiveHover : colors::kBgInteractive;
+        const ImVec4 on_col = hovered ? colors::kAccentHover : colors::kAccent;
+        const ImVec4 track_col(
+            off_col.x + (on_col.x - off_col.x) * t,
+            off_col.y + (on_col.y - off_col.y) * t,
+            off_col.z + (on_col.z - off_col.z) * t,
+            1.0f);
+        dl->AddRectFilled(pmin, pmax, colors::u32(track_col), r);
+        dl->AddRect(pmin, pmax, colors::u32(*value ? colors::kAccentBorder : colors::kBorderSubtle), r, 0, 1.0f);
+
+        const float knob_r = r - 2.5f;
+        const float kx = pmin.x + r + t * (w - h);
+        const float ky = pmin.y + r;
+        dl->AddCircleFilled(ImVec2(kx, ky + 0.5f), knob_r, IM_COL32(0, 0, 0, 55), 14);
+        dl->AddCircleFilled(ImVec2(kx, ky), knob_r, IM_COL32(244, 246, 250, 255), 14);
+
+        // Restore cursor height to standard frame height for table/form row alignment.
+        ImGui::SetCursorScreenPos(cur);
+        ImGui::Dummy(ImVec2(w, fh));
+        return clicked;
+    }
+
+    bool collapsingSection(
+        const char* id, const char* title, const bool default_open, const bool force_open, const int modified_count) {
+        ImGuiStorage* storage = ImGui::GetStateStorage();
+        const ImGuiID key = ImGui::GetID(id);
+        bool open = storage->GetBool(key, default_open);
+        if (force_open)
+            open = true;
+
+        const float w = ImGui::GetContentRegionAvail().x;
+        const float h = ImGui::GetFrameHeight() * 1.05f;
+        const ImVec2 pmin = ImGui::GetCursorScreenPos();
+        const ImVec2 pmax(pmin.x + w, pmin.y + h);
+
+        ImGui::PushID(id);
+        const bool clicked = ImGui::InvisibleButton("##sec_hdr", ImVec2(w, h));
+        const bool hovered = ImGui::IsItemHovered();
+        if (clicked && !force_open) {
+            open = !open;
+            storage->SetBool(key, open);
+        }
+
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        const float rounding = ImGui::GetStyle().FrameRounding;
+        if (hovered) {
+            dl->AddRectFilled(pmin, pmax, IM_COL32(255, 255, 255, 14), rounding);
+        }
+
+        const float cy = (pmin.y + pmax.y) * 0.5f;
+        const float icon_sz = h * 0.44f;
+        const ImVec2 chev_c(pmin.x + 8.0f + icon_sz * 0.35f, cy);
+        drawIcon(dl, open ? IconType::ChevronDown : IconType::ChevronRight, chev_c, icon_sz,
+                 colors::u32(hovered ? colors::kTextPrimary : colors::kTextSecondary));
+
+        const ImVec2 tsz = ImGui::CalcTextSize(title);
+        dl->AddText(ImVec2(pmin.x + 22.0f + icon_sz * 0.4f, cy - tsz.y * 0.5f),
+                    colors::u32(open ? colors::kTextPrimary : colors::kTextSecondary), title);
+
+        if (modified_count > 0) {
+            char badge[16];
+            std::snprintf(badge, sizeof(badge), "%d", modified_count);
+            const ImVec2 bsz = ImGui::CalcTextSize(badge);
+            const float bh = bsz.y + 4.0f;
+            const float bw = std::max(bh, bsz.x + 10.0f);
+            const ImVec2 bmin(pmax.x - bw - 6.0f, cy - bh * 0.5f);
+            const ImVec2 bmax(pmax.x - 6.0f, cy + bh * 0.5f);
+            dl->AddRectFilled(bmin, bmax, colors::u32(colors::kAccentMuted), bh * 0.5f);
+            dl->AddText(ImVec2(bmin.x + (bw - bsz.x) * 0.5f, cy - bsz.y * 0.5f),
+                        colors::u32(colors::kAccentHover), badge);
+        }
+
+        ImGui::PopID();
+        return open;
+    }
+
+    void slimProgressBar(const float fraction, const float height, const bool animated_sheen) {
+        const float frac = std::clamp(fraction, 0.0f, 1.0f);
+        const float w = std::max(24.0f, ImGui::GetContentRegionAvail().x);
+        const ImVec2 pmin = ImGui::GetCursorScreenPos();
+        const ImVec2 pmax(pmin.x + w, pmin.y + height);
+        ImGui::Dummy(ImVec2(w, height));
+
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        const float r = height * 0.5f;
+        dl->AddRectFilled(pmin, pmax, colors::u32(colors::kBgCanvas), r);
+        if (frac > 0.002f) {
+            const float fill_w = std::max(height, w * frac);
+            const ImVec2 fmax(pmin.x + fill_w, pmax.y);
+            dl->AddRectFilled(pmin, fmax, colors::u32(colors::kAccent), r);
+            if (animated_sheen && fill_w > height * 2.0f) {
+                const float phase = static_cast<float>(std::fmod(ImGui::GetTime() * 0.85, 1.4)) - 0.2f;
+                const float sx0 = std::clamp(pmin.x + fill_w * phase, pmin.x, fmax.x);
+                const float sx1 = std::clamp(sx0 + fill_w * 0.22f, pmin.x, fmax.x);
+                if (sx1 - sx0 > 2.0f) {
+                    dl->AddRectFilled(ImVec2(sx0, pmin.y), ImVec2(sx1, pmax.y), IM_COL32(255, 255, 255, 55), r);
+                }
+            }
+        }
+    }
+
+    void kpiTile(
+        const char* label, const char* value, ImFont* mono_font, const ImVec4& value_col, const float width) {
+        const ImGuiStyle& st = ImGui::GetStyle();
+        const float pad_x = st.FramePadding.x * 0.85f;
+        const float pad_y = st.FramePadding.y * 0.75f;
+        const float lbl_h = ImGui::GetTextLineHeight();
+        const float val_h = ImGui::GetTextLineHeight();
+        const float total_h = pad_y * 2.0f + lbl_h + val_h + 2.0f;
+
+        const ImVec2 pmin = ImGui::GetCursorScreenPos();
+        const ImVec2 pmax(pmin.x + width, pmin.y + total_h);
+        ImGui::Dummy(ImVec2(width, total_h));
+
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        dl->AddRectFilled(pmin, pmax, colors::u32(colors::kBgSurface), st.FrameRounding);
+        dl->AddRect(pmin, pmax, colors::u32(colors::kBorderSubtle), st.FrameRounding, 0, 1.0f);
+
+        ImGui::PushFont(nullptr, kFontSizeSmall);
+        dl->AddText(ImVec2(pmin.x + pad_x, pmin.y + pad_y), colors::u32(colors::kTextMuted), label);
+        ImGui::PopFont();
+
+        if (mono_font)
+            ImGui::PushFont(mono_font, kFontSizeMono);
+        dl->AddText(ImVec2(pmin.x + pad_x, pmin.y + pad_y + lbl_h + 1.0f), colors::u32(value_col), value);
+        if (mono_font)
+            ImGui::PopFont();
+    }
+
+    std::string formatCount(const int64_t n) {
+        const bool neg = (n < 0);
+        const uint64_t abs_v = neg ? static_cast<uint64_t>(-(n + 1)) + 1ULL : static_cast<uint64_t>(n);
+        const std::string raw = std::to_string(abs_v);
+        std::string out;
+        out.reserve(raw.size() + raw.size() / 3 + 1);
+        for (size_t i = 0; i < raw.size(); ++i) {
+            if (i > 0 && (raw.size() - i) % 3 == 0)
+                out.push_back(',');
+            out.push_back(raw[i]);
+        }
+        if (neg)
+            out.insert(out.begin(), '-');
+        return out;
     }
 
     void sectionLabel(const char* text) {
@@ -592,8 +991,13 @@ namespace lfs::slim::theme {
         const float h = ImGui::GetTextLineHeight();
         const float radius = h * 0.27f;
         const ImVec2 center(pos.x + radius + 1.0f, pos.y + h * 0.5f);
-        ImGui::GetWindowDrawList()->AddCircleFilled(center, radius, colors::u32(color), 12);
-        ImGui::SetCursorScreenPos(ImVec2(pos.x + radius * 2.0f + ImGui::GetStyle().ItemInnerSpacing.x, pos.y));
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        dl->AddCircleFilled(center, radius * 1.7f,
+                            IM_COL32(static_cast<int>(color.x * 255), static_cast<int>(color.y * 255),
+                                     static_cast<int>(color.z * 255), 55),
+                            14);
+        dl->AddCircleFilled(center, radius, colors::u32(color), 12);
+        ImGui::SetCursorScreenPos(ImVec2(pos.x + radius * 2.0f + ImGui::GetStyle().ItemInnerSpacing.x + 2.0f, pos.y));
         ImGui::TextColored(colors::kTextPrimary, "%s", label);
     }
 

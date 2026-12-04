@@ -22,6 +22,8 @@ add_executable(LichtFeld-Slim
     image_compare.cpp
     session.hpp
     session.cpp
+    ui_state.hpp
+    ui_state.cpp
     ${CMAKE_SOURCE_DIR}/resources/lichtfeld-studio.rc
     ${CMAKE_SOURCE_DIR}/resources/lichtfeld-studio.manifest
 )

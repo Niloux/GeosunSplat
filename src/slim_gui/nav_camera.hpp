@@ -50,6 +50,8 @@ namespace lfs::slim {
         float cy = 0.0f;
     };
 
+    void drawEmptyViewportBackdrop(ImDrawList* dl, ImVec2 rect_min, ImVec2 rect_max, float dpi_scale);
+
     class NavCamera {
     public:
         NavCamera();
@@ -61,21 +63,23 @@ namespace lfs::slim {
 
         void jumpToCamera(const CameraEntry& cam, int index);
         void stepCamera(const std::vector<CameraEntry>& cams, int delta);
+        void glideToDirection(const glm::vec3& from_target_dir);
         void clearLockedCamera() noexcept { locked_camera_idx_ = -1; }
 
         int lockedCameraIndex() const noexcept { return locked_camera_idx_; }
         bool isGliding() const noexcept { return gliding_; }
-        bool isInteracting() const noexcept { return interacting_ || gliding_; }
+        bool isInteracting() const noexcept { return interacting_ || gliding_ || zoom_damping_; }
+        bool showSpeedToast() const noexcept { return speed_toast_timer_ > 0.0f; }
         bool consumeDirty() noexcept;
         void markDirty() noexcept { dirty_ = true; }
 
-        // Returns 0.5f while dragging/gliding, transitioning smoothly to 1.0f after 0.15s idle.
-        float renderScale(float dt_seconds);
+        // Adaptive preview scale: keeps 1.0x when full-res render <= 20ms, otherwise 0.6x while moving.
+        float renderScale(float dt_seconds, double last_full_render_ms);
 
         // Process mouse/keyboard input inside the hovered/active/focused viewport rectangle.
         void handleInput(bool viewport_hovered, bool viewport_active, bool viewport_focused, ImVec2 viewport_size, float dt_seconds);
 
-        // Advance smooth 0.3s cubic glide if active.
+        // Advance smooth glide, wheel zoom damping, and roam speed toast timer.
         void update(float dt_seconds);
 
         // OpenCV world-to-camera matrices (row-major R_w2c [3x3] and t_w2c [3]).
@@ -87,8 +91,16 @@ namespace lfs::slim {
         glm::quat orientation() const noexcept { return c2w_rot_; }
         float vfovDeg() const noexcept { return vfov_deg_; }
         float& speed() noexcept { return move_speed_; }
+        float speed() const noexcept { return move_speed_; }
 
         bool projectWorldPoint(const glm::vec3& world_pt, ImVec2 rect_min, ImVec2 rect_max, ImVec2& out_screen) const;
+
+        int pickFrustum(
+            ImVec2 mouse_pos,
+            ImVec2 rect_min,
+            ImVec2 rect_max,
+            const std::vector<CameraEntry>& cams,
+            float dpi_scale) const;
 
         void drawOverlays(
             ImDrawList* dl,
@@ -97,7 +109,16 @@ namespace lfs::slim {
             const std::vector<CameraEntry>& cams,
             bool show_frustums,
             const std::optional<lfs::training::TrainingCropBoxGeometry>& cropbox,
-            bool show_cropbox) const;
+            bool show_cropbox,
+            int hovered_frustum_idx = -1) const;
+
+        // Interactive 3D orientation axis gizmo in bottom-right corner; returns true if hovered/clicked.
+        bool drawOrientationGizmo(
+            ImDrawList* dl,
+            ImVec2 center,
+            float radius,
+            float dpi_scale,
+            bool allow_click);
 
         static CameraEntry fromCoreCamera(const lfs::core::Camera& cam, int index, bool is_val);
 
@@ -112,8 +133,11 @@ namespace lfs::slim {
         glm::quat c2w_rot_{1.0f, 0.0f, 0.0f, 0.0f};
         glm::vec3 target_{0.0f, 0.0f, 0.0f};
         float orbit_dist_ = 4.2f;
+        float target_orbit_dist_ = 4.2f;
+        bool zoom_damping_ = false;
         float vfov_deg_ = 55.0f;
         float move_speed_ = 4.0f;
+        float speed_toast_timer_ = 0.0f;
 
         // Home pose (re-applied when pressing H or Home button)
         glm::vec3 home_pos_{0.0f, -1.5f, -4.0f};

@@ -32,6 +32,7 @@ namespace lfs::slim {
 
     enum class SessionState {
         Idle,
+        Loading,
         DatasetReady,
         StandaloneReady,
         Training,
@@ -58,6 +59,29 @@ namespace lfs::slim {
         std::string label;
         std::string last_message;
         bool last_error = false;
+    };
+
+    struct LoadingStatus {
+        bool active = false;
+        std::string title;
+        std::string stage;
+    };
+
+    struct LoadCompletion {
+        bool completed = false;
+        bool success = false;
+        bool is_dataset = false;
+        std::filesystem::path path;
+        std::string error;
+    };
+
+    struct ModelSummary {
+        int64_t splat_count = 0;
+        int sh_degree = 0;
+        bool is_point_cloud = false;
+        bool has_skybox = false;
+        bool has_ppisp = false;
+        std::string source_name;
     };
 
     struct TrainingStats {
@@ -88,6 +112,12 @@ namespace lfs::slim {
         bool saveConfigJson(const std::filesystem::path& path, std::string& error_out) const;
         bool loadDataset(const std::filesystem::path& dir, NavCamera& nav, RenderSettings& settings, std::string& error_out);
         bool loadStandaloneFile(const std::filesystem::path& file, NavCamera& nav, RenderSettings& settings, std::string& error_out);
+
+        bool startLoadDatasetAsync(const std::filesystem::path& dir, std::string& error_out);
+        bool startLoadStandaloneFileAsync(const std::filesystem::path& file, std::string& error_out);
+        LoadCompletion consumeCompletedLoad(NavCamera& nav, RenderSettings& settings);
+        LoadingStatus loadingStatus() const;
+        bool isLoading() const;
 
         bool startTraining(RenderSettings& settings, std::string& error_out);
         void pauseTraining();
@@ -130,9 +160,11 @@ namespace lfs::slim {
         const std::optional<lfs::training::TrainingCropBoxGeometry>& cropboxGeom() const noexcept { return cropbox_geom_; }
 
         TrainingStats stats() const;
+        ModelSummary modelSummary() const;
         void clearError();
         const std::vector<float>& lossIters() const noexcept { return loss_iters_; }
         const std::vector<float>& lossValues() const noexcept { return loss_values_; }
+        const std::vector<float>& lossEmaValues() const noexcept { return loss_ema_values_; }
         const std::deque<LogLine>& logs() const noexcept { return log_lines_; }
         void clearLogs() { log_lines_.clear(); }
         bool consumeTrainingRenderDirty() noexcept { return training_render_dirty_.exchange(false); }
@@ -140,14 +172,40 @@ namespace lfs::slim {
         std::string sourceTitle() const;
 
     private:
+        struct PendingLoadData {
+            bool ready = false;
+            bool success = false;
+            bool is_dataset = false;
+            std::filesystem::path source_path;
+            std::string error;
+
+            std::unique_ptr<lfs::core::Scene> scene;
+            std::shared_ptr<lfs::core::SplatData> standalone_splat;
+            std::shared_ptr<lfs::core::PointCloud> initial_pc;
+            std::optional<lfs::training::TrainingCropBoxGeometry> cropbox_geom;
+            std::vector<CameraEntry> cameras;
+            int train_cam_count = 0;
+            int val_cam_count = 0;
+            lfs::core::param::TrainingParameters params;
+            bool update_params = false;
+            DisplayMode initial_display_mode = DisplayMode::RGB;
+        };
+
         void joinWorker();
+        void joinLoadWorker();
+        void clearLoadedSceneOnUiThread();
         void extractCamerasFromScene();
+        static void extractCameras(
+            lfs::core::Scene& scene,
+            std::vector<CameraEntry>& out_cams,
+            int& out_train_count,
+            int& out_val_count);
         void syncRenderSettingsFromParams(RenderSettings& settings) const;
         void frameSplatModel(const lfs::core::SplatData& splat, NavCamera& nav) const;
 
         bool runtime_ready_ = false;
         lfs::core::param::TrainingParameters params_;
-        lfs::core::Scene scene_;
+        std::unique_ptr<lfs::core::Scene> scene_;
         std::unique_ptr<lfs::training::Trainer> trainer_;
         std::shared_ptr<lfs::core::SplatData> standalone_splat_;
         std::shared_ptr<lfs::core::PointCloud> initial_pc_;
@@ -158,6 +216,11 @@ namespace lfs::slim {
         int val_cam_count_ = 0;
         std::filesystem::path standalone_path_;
         std::filesystem::path loaded_config_path_;
+
+        std::jthread load_thread_;
+        mutable std::mutex load_mutex_;
+        LoadingStatus loading_status_;
+        std::optional<PendingLoadData> pending_load_;
 
         std::jthread train_thread_;
         std::jthread export_thread_;
@@ -171,6 +234,7 @@ namespace lfs::slim {
         int last_recorded_iter_ = -1;
         std::vector<float> loss_iters_;
         std::vector<float> loss_values_;
+        std::vector<float> loss_ema_values_;
         std::atomic<bool> training_render_dirty_{false};
 
         uint64_t last_log_gen_ = 0;

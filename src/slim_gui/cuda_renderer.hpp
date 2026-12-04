@@ -38,7 +38,7 @@ namespace lfs::slim {
 
     struct RenderSettings {
         DisplayMode display_mode = DisplayMode::RGB;
-        std::array<float, 3> bg_rgb{0.067f, 0.071f, 0.078f};
+        std::array<float, 3> bg_rgb{0.043f, 0.047f, 0.059f};
         bool show_skybox = true;
         bool apply_ppisp = true;
         bool use_gut = false;

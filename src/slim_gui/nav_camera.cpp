@@ -9,6 +9,7 @@
 #include <glm/gtc/matrix_transform.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
 
@@ -49,9 +50,39 @@ namespace lfs::slim {
         }
     } // namespace
 
+    void drawEmptyViewportBackdrop(
+        ImDrawList* dl, const ImVec2 rect_min, const ImVec2 rect_max, const float dpi_scale) {
+        if (!dl)
+            return;
+        const float w = rect_max.x - rect_min.x;
+        const float h = rect_max.y - rect_min.y;
+        if (w <= 4.0f || h <= 4.0f)
+            return;
+
+        dl->PushClipRect(rect_min, rect_max, true);
+
+        const ImVec2 center((rect_min.x + rect_max.x) * 0.5f, (rect_min.y + rect_max.y) * 0.48f);
+        const float glow_r = std::min(w, h) * 0.55f;
+        dl->AddCircleFilled(center, glow_r, IM_COL32(76, 139, 245, 9), 48);
+        dl->AddCircleFilled(center, glow_r * 0.55f, IM_COL32(76, 139, 245, 11), 40);
+
+        const float step = std::max(18.0f, 28.0f * dpi_scale);
+        const ImU32 dot_col = IM_COL32(255, 255, 255, 15);
+        const float start_x = rect_min.x + std::fmod(w * 0.5f, step);
+        const float start_y = rect_min.y + std::fmod(h * 0.5f, step);
+        for (float y = start_y; y < rect_max.y; y += step) {
+            for (float x = start_x; x < rect_max.x; x += step) {
+                dl->AddRectFilled(ImVec2(x, y), ImVec2(x + 1.5f, y + 1.5f), dot_col);
+            }
+        }
+
+        dl->PopClipRect();
+    }
+
     NavCamera::NavCamera() {
         c2w_rot_ = lookRotationOpenCV(target_ - pos_, glm::vec3(0.0f, 1.0f, 0.0f));
         home_rot_ = c2w_rot_;
+        target_orbit_dist_ = orbit_dist_;
     }
 
     glm::vec3 NavCamera::rightVec() const {
@@ -72,6 +103,7 @@ namespace lfs::slim {
 
     void NavCamera::resetHome() {
         gliding_ = true;
+        zoom_damping_ = false;
         glide_elapsed_ = 0.0f;
         glide_start_pos_ = pos_;
         glide_start_rot_ = c2w_rot_;
@@ -79,8 +111,11 @@ namespace lfs::slim {
         glide_end_pos_ = home_pos_;
         glide_end_rot_ = home_rot_;
         glide_end_vfov_ = home_vfov_;
+        if (glm::dot(glide_start_rot_, glide_end_rot_) < 0.0f)
+            glide_end_rot_ = -glide_end_rot_;
         target_ = home_target_;
         orbit_dist_ = home_dist_;
+        target_orbit_dist_ = home_dist_;
         locked_camera_idx_ = -1;
         dirty_ = true;
     }
@@ -92,6 +127,8 @@ namespace lfs::slim {
 
         target_ = center;
         orbit_dist_ = dist;
+        target_orbit_dist_ = dist;
+        zoom_damping_ = false;
         pos_ = center + glm::vec3(0.0f, -0.35f * dist, -dist);
         c2w_rot_ = lookRotationOpenCV(target_ - pos_, glm::vec3(0.0f, 1.0f, 0.0f));
         move_speed_ = std::clamp(diag * 0.25f, 0.5f, 50.0f);
@@ -140,6 +177,7 @@ namespace lfs::slim {
 
     void NavCamera::jumpToCamera(const CameraEntry& cam, const int index) {
         gliding_ = true;
+        zoom_damping_ = false;
         glide_elapsed_ = 0.0f;
         glide_start_pos_ = pos_;
         glide_start_rot_ = c2w_rot_;
@@ -170,24 +208,56 @@ namespace lfs::slim {
         jumpToCamera(cams[next], next);
     }
 
+    void NavCamera::glideToDirection(const glm::vec3& from_target_dir) {
+        const float len = glm::length(from_target_dir);
+        if (len < 1e-5f)
+            return;
+        const glm::vec3 dir = from_target_dir / len;
+
+        gliding_ = true;
+        zoom_damping_ = false;
+        glide_elapsed_ = 0.0f;
+        glide_start_pos_ = pos_;
+        glide_start_rot_ = c2w_rot_;
+        glide_start_vfov_ = vfov_deg_;
+
+        glide_end_pos_ = target_ + dir * orbit_dist_;
+        glide_end_rot_ = lookRotationOpenCV(-dir, glm::vec3(0.0f, 1.0f, 0.0f));
+        glide_end_vfov_ = vfov_deg_;
+        if (glm::dot(glide_start_rot_, glide_end_rot_) < 0.0f)
+            glide_end_rot_ = -glide_end_rot_;
+
+        locked_camera_idx_ = -1;
+        dirty_ = true;
+    }
+
     bool NavCamera::consumeDirty() noexcept {
         const bool was = dirty_;
         dirty_ = false;
         return was;
     }
 
-    float NavCamera::renderScale(const float dt_seconds) {
-        if (interacting_ || gliding_) {
+    float NavCamera::renderScale(const float dt_seconds, const double last_full_render_ms) {
+        const bool fast_gpu = (last_full_render_ms <= 20.0);
+        if (fast_gpu) {
+            if (current_scale_ != 1.0f) {
+                current_scale_ = 1.0f;
+                dirty_ = true;
+            }
+            return current_scale_;
+        }
+
+        if (isInteracting()) {
             idle_timer_ = 0.0f;
-            if (current_scale_ != 0.5f) {
-                current_scale_ = 0.5f;
+            if (current_scale_ != 0.6f) {
+                current_scale_ = 0.6f;
                 dirty_ = true;
             }
             return current_scale_;
         }
 
         idle_timer_ += dt_seconds;
-        if (idle_timer_ >= 0.15f && current_scale_ < 1.0f) {
+        if (idle_timer_ >= 0.12f && current_scale_ < 1.0f) {
             current_scale_ = 1.0f;
             dirty_ = true;
         }
@@ -195,26 +265,44 @@ namespace lfs::slim {
     }
 
     void NavCamera::update(const float dt_seconds) {
-        if (!gliding_)
-            return;
-        glide_elapsed_ += dt_seconds;
-        const float raw_t = std::clamp(glide_elapsed_ / kGlideDuration, 0.0f, 1.0f);
-        // Cubic ease-out: 1 - (1 - t)^3
-        const float inv = 1.0f - raw_t;
-        const float t = 1.0f - inv * inv * inv;
+        if (speed_toast_timer_ > 0.0f) {
+            speed_toast_timer_ = std::max(0.0f, speed_toast_timer_ - dt_seconds);
+        }
 
-        pos_ = glm::mix(glide_start_pos_, glide_end_pos_, t);
-        c2w_rot_ = glm::normalize(glm::slerp(glide_start_rot_, glide_end_rot_, t));
-        vfov_deg_ = glm::mix(glide_start_vfov_, glide_end_vfov_, t);
-        updateOrbitTargetFromLook();
-        dirty_ = true;
+        if (gliding_) {
+            glide_elapsed_ += dt_seconds;
+            const float raw_t = std::clamp(glide_elapsed_ / kGlideDuration, 0.0f, 1.0f);
+            // Cubic ease-out: 1 - (1 - t)^3
+            const float inv = 1.0f - raw_t;
+            const float t = 1.0f - inv * inv * inv;
 
-        if (raw_t >= 1.0f) {
-            gliding_ = false;
-            pos_ = glide_end_pos_;
-            c2w_rot_ = glide_end_rot_;
-            vfov_deg_ = glide_end_vfov_;
+            pos_ = glm::mix(glide_start_pos_, glide_end_pos_, t);
+            c2w_rot_ = glm::normalize(glm::slerp(glide_start_rot_, glide_end_rot_, t));
+            vfov_deg_ = glm::mix(glide_start_vfov_, glide_end_vfov_, t);
             updateOrbitTargetFromLook();
+            target_orbit_dist_ = orbit_dist_;
+            dirty_ = true;
+
+            if (raw_t >= 1.0f) {
+                gliding_ = false;
+                pos_ = glide_end_pos_;
+                c2w_rot_ = glide_end_rot_;
+                vfov_deg_ = glide_end_vfov_;
+                updateOrbitTargetFromLook();
+                target_orbit_dist_ = orbit_dist_;
+            }
+            return;
+        }
+
+        if (zoom_damping_) {
+            orbit_dist_ = theme::smoothDamp(orbit_dist_, target_orbit_dist_, 20.0f, dt_seconds);
+            pos_ = target_ - forwardVec() * orbit_dist_;
+            dirty_ = true;
+            if (std::abs(orbit_dist_ - target_orbit_dist_) < 1e-4f) {
+                orbit_dist_ = target_orbit_dist_;
+                pos_ = target_ - forwardVec() * orbit_dist_;
+                zoom_damping_ = false;
+            }
         }
     }
 
@@ -240,19 +328,26 @@ namespace lfs::slim {
 
         if (can_drag && (lmb || mmb || rmb) && moved) {
             gliding_ = false;
+            zoom_damping_ = false;
+            target_orbit_dist_ = orbit_dist_;
             locked_camera_idx_ = -1;
             interacting_ = true;
             dirty_ = true;
         }
 
         if (viewport_hovered && io.MouseWheel != 0.0f) {
-            gliding_ = false;
-            locked_camera_idx_ = -1;
-            const float factor = std::pow(0.86f, io.MouseWheel);
-            orbit_dist_ = std::clamp(orbit_dist_ * factor, 0.1f, 500.0f);
-            pos_ = target_ - forwardVec() * orbit_dist_;
-            interacting_ = true;
-            dirty_ = true;
+            if (rmb) {
+                move_speed_ = std::clamp(move_speed_ * std::pow(1.18f, io.MouseWheel), 0.1f, 200.0f);
+                speed_toast_timer_ = 1.6f;
+            } else {
+                gliding_ = false;
+                locked_camera_idx_ = -1;
+                const float factor = std::pow(0.86f, io.MouseWheel);
+                target_orbit_dist_ = std::clamp(target_orbit_dist_ * factor, 0.1f, 500.0f);
+                zoom_damping_ = true;
+                interacting_ = true;
+                dirty_ = true;
+            }
         }
 
         if (can_drag && moved) {
@@ -303,6 +398,8 @@ namespace lfs::slim {
                 pos_ += step;
                 target_ += step;
                 gliding_ = false;
+                zoom_damping_ = false;
+                target_orbit_dist_ = orbit_dist_;
                 locked_camera_idx_ = -1;
                 interacting_ = true;
                 dirty_ = true;
@@ -357,6 +454,40 @@ namespace lfs::slim {
         return true;
     }
 
+    int NavCamera::pickFrustum(
+        const ImVec2 mouse_pos,
+        const ImVec2 rect_min,
+        const ImVec2 rect_max,
+        const std::vector<CameraEntry>& cams,
+        const float dpi_scale) const {
+        if (cams.empty())
+            return -1;
+        if (mouse_pos.x < rect_min.x || mouse_pos.x > rect_max.x ||
+            mouse_pos.y < rect_min.y || mouse_pos.y > rect_max.y) {
+            return -1;
+        }
+
+        const float max_dist_sq = std::pow(14.0f * dpi_scale, 2.0f);
+        float best_dist_sq = max_dist_sq;
+        int best_idx = -1;
+        for (size_t i = 0; i < cams.size(); ++i) {
+            const bool is_active = (static_cast<int>(i) == locked_camera_idx_);
+            if (is_active && !gliding_ && glm::length(cams[i].world_pos - pos_) < 0.02f)
+                continue;
+            ImVec2 s_apex{};
+            if (!projectWorldPoint(cams[i].world_pos, rect_min, rect_max, s_apex))
+                continue;
+            const float dx = s_apex.x - mouse_pos.x;
+            const float dy = s_apex.y - mouse_pos.y;
+            const float d2 = dx * dx + dy * dy;
+            if (d2 < best_dist_sq) {
+                best_dist_sq = d2;
+                best_idx = static_cast<int>(i);
+            }
+        }
+        return best_idx;
+    }
+
     void NavCamera::drawOverlays(
         ImDrawList* dl,
         const ImVec2 rect_min,
@@ -364,7 +495,8 @@ namespace lfs::slim {
         const std::vector<CameraEntry>& cams,
         const bool show_frustums,
         const std::optional<lfs::training::TrainingCropBoxGeometry>& cropbox,
-        const bool show_cropbox) const {
+        const bool show_cropbox,
+        const int hovered_frustum_idx) const {
         if (!dl)
             return;
         dl->PushClipRect(rect_min, rect_max, true);
@@ -401,6 +533,7 @@ namespace lfs::slim {
             const float frustum_depth = std::clamp(orbit_dist_ * 0.045f, 0.08f, 0.65f);
             for (size_t i = 0; i < cams.size(); ++i) {
                 const bool is_active = (static_cast<int>(i) == locked_camera_idx_);
+                const bool is_hovered = (static_cast<int>(i) == hovered_frustum_idx);
                 const auto& c = cams[i];
                 // Skip drawing the exact frustum we are currently snapped inside.
                 if (is_active && !gliding_ && glm::length(c.world_pos - pos_) < 0.02f)
@@ -437,13 +570,16 @@ namespace lfs::slim {
                 if (!ok)
                     continue;
 
-                ImU32 col = IM_COL32(158, 166, 180, 120);
+                ImU32 col = IM_COL32(154, 162, 177, 115);
                 float thickness = 1.0f;
-                if (is_active) {
+                if (is_hovered) {
+                    col = theme::colors::u32(theme::colors::kAccentHover);
+                    thickness = 2.0f;
+                } else if (is_active) {
                     col = theme::colors::u32(theme::colors::kAccent);
                     thickness = 2.0f;
                 } else if (c.is_val) {
-                    col = IM_COL32(245, 158, 11, 180);
+                    col = IM_COL32(245, 165, 36, 175);
                     thickness = 1.25f;
                 }
 
@@ -451,10 +587,111 @@ namespace lfs::slim {
                     dl->AddLine(s_apex, s_corners[k], col, thickness);
                     dl->AddLine(s_corners[k], s_corners[(k + 1) % 4], col, thickness);
                 }
+                if (is_hovered) {
+                    dl->AddCircleFilled(s_apex, 4.0f, col, 12);
+                }
             }
         }
 
         dl->PopClipRect();
+    }
+
+    bool NavCamera::drawOrientationGizmo(
+        ImDrawList* dl,
+        const ImVec2 center,
+        const float radius,
+        const float dpi_scale,
+        const bool allow_click) {
+        if (!dl)
+            return false;
+
+        struct AxisTip {
+            glm::vec3 world_dir;
+            const char* label;
+            ImU32 color;
+            bool positive;
+            ImVec2 screen;
+            float cam_z;
+        };
+
+        const glm::mat3 r_w2c = glm::transpose(glm::mat3_cast(c2w_rot_));
+        const ImU32 col_x = IM_COL32(239, 83, 80, 255);
+        const ImU32 col_y = IM_COL32(74, 222, 128, 255);
+        const ImU32 col_z = IM_COL32(56, 189, 248, 255);
+
+        std::array<AxisTip, 6> tips{{
+            {{1.0f, 0.0f, 0.0f}, "X", col_x, true, {}, 0.0f},
+            {{-1.0f, 0.0f, 0.0f}, "-X", IM_COL32(239, 83, 80, 125), false, {}, 0.0f},
+            {{0.0f, 1.0f, 0.0f}, "Y", col_y, true, {}, 0.0f},
+            {{0.0f, -1.0f, 0.0f}, "-Y", IM_COL32(74, 222, 128, 125), false, {}, 0.0f},
+            {{0.0f, 0.0f, 1.0f}, "Z", col_z, true, {}, 0.0f},
+            {{0.0f, 0.0f, -1.0f}, "-Z", IM_COL32(56, 189, 248, 125), false, {}, 0.0f},
+        }};
+
+        const float arm_len = radius * 0.72f;
+        for (auto& tip : tips) {
+            const glm::vec3 cam_v = r_w2c * tip.world_dir;
+            tip.screen = ImVec2(center.x + cam_v.x * arm_len, center.y + cam_v.y * arm_len);
+            tip.cam_z = cam_v.z;
+        }
+
+        // Back-to-front sort (larger cam_z is further away in OpenCV +Z forward).
+        std::sort(tips.begin(), tips.end(), [](const AxisTip& a, const AxisTip& b) {
+            return a.cam_z > b.cam_z;
+        });
+
+        const ImVec2 mouse = ImGui::GetMousePos();
+        const float dx_c = mouse.x - center.x;
+        const float dy_c = mouse.y - center.y;
+        const bool mouse_inside = (dx_c * dx_c + dy_c * dy_c) <= radius * radius;
+
+        dl->AddCircleFilled(center, radius, IM_COL32(16, 18, 24, mouse_inside ? 210 : 145), 32);
+        if (mouse_inside) {
+            dl->AddCircle(center, radius, theme::colors::u32(theme::colors::kBorderStrong), 32, 1.0f);
+        }
+
+        int hovered_tip = -1;
+        const float hit_r_sq = std::pow(10.0f * dpi_scale, 2.0f);
+        if (allow_click && mouse_inside) {
+            float best_d2 = hit_r_sq;
+            for (int i = 0; i < static_cast<int>(tips.size()); ++i) {
+                const float dx = mouse.x - tips[i].screen.x;
+                const float dy = mouse.y - tips[i].screen.y;
+                const float d2 = dx * dx + dy * dy;
+                if (d2 < best_d2) {
+                    best_d2 = d2;
+                    hovered_tip = i;
+                }
+            }
+        }
+
+        ImGui::PushFont(nullptr, theme::kFontSizeSmall);
+        for (int i = 0; i < static_cast<int>(tips.size()); ++i) {
+            const auto& tip = tips[i];
+            const bool is_hov = (i == hovered_tip);
+            const float dot_r = (tip.positive ? 7.5f : 5.0f) * dpi_scale * (is_hov ? 1.18f : 1.0f);
+            if (tip.positive) {
+                dl->AddLine(center, tip.screen, tip.color, std::max(1.5f, 1.8f * dpi_scale));
+            }
+            dl->AddCircleFilled(tip.screen, dot_r, tip.color, 16);
+            if (is_hov) {
+                dl->AddCircle(tip.screen, dot_r + 1.5f, IM_COL32(255, 255, 255, 210), 16, 1.2f);
+            }
+            if (tip.positive) {
+                const ImVec2 tsz = ImGui::CalcTextSize(tip.label);
+                dl->AddText(ImVec2(tip.screen.x - tsz.x * 0.5f, tip.screen.y - tsz.y * 0.5f),
+                            IM_COL32(11, 12, 15, 255), tip.label);
+            }
+        }
+        ImGui::PopFont();
+
+        if (hovered_tip >= 0 && allow_click) {
+            ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+            if (ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+                glideToDirection(tips[hovered_tip].world_dir);
+            }
+        }
+        return mouse_inside;
     }
 
     CameraEntry NavCamera::fromCoreCamera(const lfs::core::Camera& cam, const int index, const bool is_val) {

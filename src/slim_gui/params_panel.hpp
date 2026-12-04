@@ -14,12 +14,22 @@ namespace lfs::slim {
 
     class ParamsPanel {
     public:
-        void draw(
+        void drawTrainingParams(
             lfs::core::param::TrainingParameters& params,
             RenderSettings& render_settings,
             bool lock_training_params,
             float dpi_scale,
             const std::function<void()>& on_save_json,
+            bool& nav_dirty_out);
+
+        void drawViewportParams(
+            RenderSettings& render_settings,
+            bool has_skybox,
+            bool has_ppisp,
+            bool has_cropbox,
+            bool& show_gizmo,
+            bool& show_hud,
+            float dpi_scale,
             bool& nav_dirty_out);
 
     private:

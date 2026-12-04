@@ -25,6 +25,7 @@ namespace lfs::slim {
 
         void draw(
             ID3D11Device* d3d_device,
+            ID3D11SamplerState* point_sampler,
             CudaViewportRenderer& renderer,
             SlimSession& session,
             const RenderSettings& render_settings,
@@ -35,6 +36,12 @@ namespace lfs::slim {
         const CudaD3D11Texture* primaryExportTexture() const;
 
     private:
+        enum class CompareMode : int {
+            Separate = 0,
+            SplitWipe = 1,
+            Blend = 2,
+        };
+
         enum class BlendPair : int {
             GtVsRender = 0,
             GtVsError = 1,
@@ -48,18 +55,24 @@ namespace lfs::slim {
         void stepCamera(const std::vector<CameraEntry>& cams, int delta);
         void drawToolbar(SlimSession& session, const RenderSettings& render_settings, float dpi_scale);
         void drawPane(
+            ID3D11SamplerState* point_sampler,
             const CudaD3D11Texture* base,
             const ImVec2& box,
             const char* id,
             const char* caption,
+            float dpi_scale,
             const CudaD3D11Texture* overlay = nullptr,
-            float opacity = 0.0f);
-        void handleViewInput();
+            float opacity = 0.0f,
+            bool split_wipe = false,
+            const char* right_caption = nullptr);
+        void handleViewInput(bool allow_pan);
         void resetZoom() noexcept;
 
         CompareCapture capture_;
 
-        bool blend_mode_ = false; // false = 并排 (Separate), true = 融合 (Blend)
+        CompareMode mode_ = CompareMode::Separate;
+        float wipe_pos_ = 0.5f;
+        bool dragging_wipe_ = false;
         int blend_pair_ = static_cast<int>(BlendPair::GtVsRender);
         float blend_amount_[static_cast<int>(BlendPair::Count)]{50.0f, 50.0f, 50.0f, 50.0f, 50.0f};
         bool blend_playing_ = false;

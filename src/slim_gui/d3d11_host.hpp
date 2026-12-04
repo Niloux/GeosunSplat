@@ -26,9 +26,10 @@ namespace lfs::slim {
 
     struct HostConfig {
         std::wstring title = L"LichtFeld Slim";
-        int width = 1480;
-        int height = 920;
+        int width = 1520;
+        int height = 960;
         bool vsync = true;
+        bool start_maximized = false;
     };
 
     class D3D11Host;
@@ -101,12 +102,14 @@ namespace lfs::slim {
         void minimizeWindow();
         void toggleMaximizeWindow();
         bool isMaximized() const noexcept;
+        void windowRestoredSize(int& w, int& h) const noexcept;
         void setTitleBarHitRegion(int height_px, std::vector<RECT> interactive_rects, bool drag_enabled = true);
         void setTitle(const std::wstring& title);
 
         HWND hwnd() const noexcept { return hwnd_; }
         ID3D11Device* device() const noexcept { return device_.Get(); }
         ID3D11DeviceContext* context() const noexcept { return context_.Get(); }
+        ID3D11SamplerState* pointSampler() const noexcept { return point_sampler_.Get(); }
         float dpiScale() const noexcept { return dpi_scale_; }
         bool vsync() const noexcept { return vsync_; }
         void setVsync(bool enabled) noexcept { vsync_ = enabled; }
@@ -132,6 +135,7 @@ namespace lfs::slim {
         Microsoft::WRL::ComPtr<ID3D11DeviceContext> context_;
         Microsoft::WRL::ComPtr<IDXGISwapChain> swap_chain_;
         Microsoft::WRL::ComPtr<ID3D11RenderTargetView> rtv_;
+        Microsoft::WRL::ComPtr<ID3D11SamplerState> point_sampler_;
 
         bool swap_chain_occluded_ = false;
         UINT pending_width_ = 0;

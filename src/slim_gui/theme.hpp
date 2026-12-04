@@ -6,7 +6,9 @@
 
 #include <imgui.h>
 
+#include <cstdint>
 #include <filesystem>
+#include <string>
 
 namespace lfs::slim::theme {
 
@@ -16,26 +18,34 @@ namespace lfs::slim::theme {
         ImFont* mono = nullptr;
     };
 
+    inline constexpr float kFontSizeTitle = 19.0f;
+    inline constexpr float kFontSizeBody = 14.5f;
+    inline constexpr float kFontSizeSmall = 12.5f;
+    inline constexpr float kFontSizeMono = 13.0f;
+
     namespace colors {
-        // Graphite Neutral palette
-        inline constexpr ImVec4 kBgCanvas{0.067f, 0.071f, 0.078f, 1.0f};      // #111214
-        inline constexpr ImVec4 kBgSurface{0.094f, 0.102f, 0.118f, 1.0f};     // #181A1E
-        inline constexpr ImVec4 kBgElevated{0.125f, 0.137f, 0.157f, 1.0f};    // #202328
-        inline constexpr ImVec4 kBgInteractive{0.157f, 0.173f, 0.200f, 1.0f}; // #282C33
-        inline constexpr ImVec4 kBorderSubtle{0.200f, 0.216f, 0.243f, 0.45f}; // subtle hairline
-        inline constexpr ImVec4 kBorderStrong{0.235f, 0.255f, 0.290f, 0.75f};
+        // Obsidian-Graphite darkroom palette
+        inline constexpr ImVec4 kBgCanvas{0.043f, 0.047f, 0.059f, 1.0f};           // #0B0C0F
+        inline constexpr ImVec4 kBgSurface{0.078f, 0.086f, 0.106f, 1.0f};          // #14161B
+        inline constexpr ImVec4 kBgElevated{0.106f, 0.118f, 0.145f, 1.0f};         // #1B1E25
+        inline constexpr ImVec4 kBgInteractive{0.137f, 0.153f, 0.188f, 1.0f};      // #232730
+        inline constexpr ImVec4 kBgInteractiveHover{0.169f, 0.188f, 0.231f, 1.0f}; // #2B303B
+        inline constexpr ImVec4 kBorderSubtle{1.0f, 1.0f, 1.0f, 0.07f};
+        inline constexpr ImVec4 kBorderStrong{1.0f, 1.0f, 1.0f, 0.14f};
+        inline constexpr ImVec4 kHighlightTop{1.0f, 1.0f, 1.0f, 0.06f};
 
-        inline constexpr ImVec4 kTextPrimary{0.933f, 0.941f, 0.957f, 1.0f};   // #EEF0F4
-        inline constexpr ImVec4 kTextSecondary{0.620f, 0.651f, 0.706f, 1.0f}; // #9EA6B4
-        inline constexpr ImVec4 kTextMuted{0.427f, 0.459f, 0.514f, 1.0f};     // #6D7583
+        inline constexpr ImVec4 kTextPrimary{0.941f, 0.949f, 0.961f, 1.0f};   // #F0F2F5
+        inline constexpr ImVec4 kTextSecondary{0.604f, 0.635f, 0.694f, 1.0f}; // #9AA2B1
+        inline constexpr ImVec4 kTextMuted{0.400f, 0.431f, 0.490f, 1.0f};     // #666E7D
 
-        inline constexpr ImVec4 kAccent{0.231f, 0.510f, 0.965f, 1.0f};        // #3B82F6
-        inline constexpr ImVec4 kAccentHover{0.314f, 0.569f, 0.980f, 1.0f};
-        inline constexpr ImVec4 kAccentActive{0.184f, 0.431f, 0.878f, 1.0f};
-        inline constexpr ImVec4 kAccentMuted{0.231f, 0.510f, 0.965f, 0.18f};
+        inline constexpr ImVec4 kAccent{0.298f, 0.545f, 0.961f, 1.0f};        // #4C8BF5
+        inline constexpr ImVec4 kAccentHover{0.384f, 0.608f, 0.973f, 1.0f};
+        inline constexpr ImVec4 kAccentActive{0.220f, 0.467f, 0.878f, 1.0f};
+        inline constexpr ImVec4 kAccentMuted{0.298f, 0.545f, 0.961f, 0.16f};
+        inline constexpr ImVec4 kAccentBorder{0.298f, 0.545f, 0.961f, 0.48f};
 
-        inline constexpr ImVec4 kSuccess{0.133f, 0.773f, 0.369f, 1.0f};       // #22C55E
-        inline constexpr ImVec4 kWarning{0.961f, 0.620f, 0.043f, 1.0f};       // #F59E0B
+        inline constexpr ImVec4 kSuccess{0.176f, 0.831f, 0.482f, 1.0f};       // #2DD47B
+        inline constexpr ImVec4 kWarning{0.961f, 0.647f, 0.141f, 1.0f};       // #F5A524
         inline constexpr ImVec4 kDanger{0.937f, 0.267f, 0.267f, 1.0f};        // #EF4444
         inline constexpr ImVec4 kDangerHover{0.973f, 0.376f, 0.376f, 1.0f};
         inline constexpr ImVec4 kDangerActive{0.800f, 0.200f, 0.200f, 1.0f};
@@ -67,14 +77,33 @@ namespace lfs::slim::theme {
         WinMaximize,
         WinRestore,
         WinClose,
+        ChevronDown,
+        ChevronRight,
+        Sliders,
+        Layers,
+        Box,
+        Copy,
+        Trash,
+        Keyboard,
+        CompareSplit,
+        CompareGrid,
+        CompareBlend,
+        Info,
     };
 
     void applyGraphiteStyle();
     Fonts loadFonts(const std::filesystem::path& exe_dir);
     void applyDpiScale(float dpi_scale);
 
+    // Call once per frame before drawing UI so animated widgets use actual dt.
+    void beginFrame(float dt_seconds);
+    float smoothDamp(float current, float target, float speed, float dt_seconds);
+
     // Draws crisp vector icons directly onto ImDrawList (zero icon-font dependency).
     void drawIcon(ImDrawList* dl, IconType icon, ImVec2 center, float size, ImU32 col);
+    void drawBrandLogo(ImDrawList* dl, ImVec2 center, float size);
+    void drawFloatingShadow(ImDrawList* dl, ImVec2 rmin, ImVec2 rmax, float rounding, float dpi_scale);
+    void drawSpinner(ImDrawList* dl, ImVec2 center, float radius, float thickness, double time_sec, ImU32 col);
 
     void pushPrimaryButtonColors();
     void pushDangerButtonColors();
@@ -86,8 +115,18 @@ namespace lfs::slim::theme {
     bool iconTextButton(const char* label, IconType icon, const ImVec2& size = ImVec2(0.0f, 0.0f));
     bool ghostIconTextButton(const char* label, IconType icon, const ImVec2& size = ImVec2(0.0f, 0.0f));
     bool windowControlButton(const char* id, IconType icon, const char* tooltip, float width, float height, bool is_close = false);
+
+    float segmentedToggleWidth(const char* const* labels, int count, float height = 0.0f);
+    bool segmentedToggle(const char* id, const char* const* labels, int count, int* current_idx, float height = 0.0f);
     float segmentedToggle2Width(const char* label_a, const char* label_b);
     bool segmentedToggle2(const char* id, const char* label_a, const char* label_b, int* current_idx);
+
+    bool toggleSwitch(const char* id, bool* value);
+    bool collapsingSection(const char* id, const char* title, bool default_open, bool force_open, int modified_count = 0);
+    void slimProgressBar(float fraction, float height, bool animated_sheen = false);
+    void kpiTile(const char* label, const char* value, ImFont* mono_font, const ImVec4& value_col, float width);
+    std::string formatCount(int64_t n);
+
     void sectionLabel(const char* text);
     void statusBadge(const char* label, const ImVec4& color);
 
