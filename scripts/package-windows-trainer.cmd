@@ -46,12 +46,12 @@ if errorlevel 1 exit /b 1
 :have_msvc
 
 pushd "%ROOT%"
-cmake --preset windows-trainer -B "%BUILD%" -DBUILD_CUDA_PTX_ONLY=ON -DBUILD_CUDA_MIN_SM=80 "-DBUILD_CUDA_REAL_SMS=86;89;120" -DENABLE_COMPILER_CACHE=OFF >nul
+cmake --preset windows-release -B "%BUILD%" -DLFS_ENABLE_GUI=OFF -DBUILD_CUDA_PTX_ONLY=ON -DBUILD_CUDA_MIN_SM=80 "-DBUILD_CUDA_REAL_SMS=86;89;120" -DENABLE_COMPILER_CACHE=OFF >nul
 set "RC=%ERRORLEVEL%"
 popd
 if not "%RC%"=="0" exit /b %RC%
 
-cmake --build "%BUILD%" --target lfs_train
+cmake --build "%BUILD%" --target LichtFeld-Slim
 if errorlevel 1 exit /b 1
 
 powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0package-windows-trainer.ps1" -BuildDir "%BUILD%" -Config "%CONFIG%" -Output "%OUT%" -GeosunPreRevision "%GSREV%"

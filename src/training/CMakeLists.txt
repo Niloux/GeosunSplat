@@ -184,9 +184,6 @@ target_link_libraries(lfs_training
         lfs_depth_anchor        # Shared depth-anchor fit + sidecar cache
 )
 
-# No Python scripts, MoGe-2 prior generation or Mesh2Splat in the slim build.
-target_compile_definitions(lfs_training PUBLIC LFS_TRAINER_ONLY)
-
 # Set C++ standard
 set_target_properties(lfs_training PROPERTIES
     CXX_STANDARD 23

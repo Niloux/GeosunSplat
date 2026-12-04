@@ -62,5 +62,11 @@ if errorlevel 1 (
     exit /b 1
 )
 
+"%BUILD%\LichtFeld-Slim.exe" --headless --help >nul
+if errorlevel 1 (
+    echo Smoke test failed: LichtFeld-Slim.exe --headless --help returned errorlevel %ERRORLEVEL%.
+    exit /b 1
+)
+
 echo.
 echo Built %BUILD%\LichtFeld-Slim.exe

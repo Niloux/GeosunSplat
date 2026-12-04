@@ -1,0 +1,17 @@
+/* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
+ *
+ * SPDX-License-Identifier: GPL-3.0-or-later */
+
+#pragma once
+
+#include "core/parameters.hpp"
+
+#include <memory>
+
+namespace lfs::app {
+
+    int run_headless_training(
+        std::unique_ptr<lfs::core::param::TrainingParameters> params,
+        int min_sm);
+
+} // namespace lfs::app

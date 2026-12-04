@@ -1,0 +1,1039 @@
+/* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
+ *
+ * SPDX-License-Identifier: GPL-3.0-or-later */
+
+#include "app/training_session.hpp"
+
+#include "app/runtime_context.hpp"
+#include "core/checkpoint_format.hpp"
+#include "core/error.hpp"
+#include "core/path_utils.hpp"
+#include "core/tensor.hpp"
+#include "io/exporter.hpp"
+#include "io/loader.hpp"
+#include "training/checkpoint.hpp"
+#include "training/strategies/istrategy.hpp"
+#include "training/training_setup.hpp"
+
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <cctype>
+#include <cmath>
+#include <fstream>
+#include <shared_mutex>
+#include <utility>
+
+namespace lfs::app {
+
+    namespace {
+        std::string to_lower_ascii(std::string s) {
+            std::transform(s.begin(), s.end(), s.begin(), [](const unsigned char c) {
+                return static_cast<char>(std::tolower(c));
+            });
+            return s;
+        }
+    } // namespace
+
+    TrainingSession::TrainingSession()
+        : params_(default_training_parameters()),
+          scene_(std::make_unique<lfs::core::Scene>()) {}
+
+    TrainingSession::~TrainingSession() {
+        shutdown();
+    }
+
+    bool TrainingSession::initializeRuntime(std::string& error_out) {
+        if (runtime_ready_) {
+            return true;
+        }
+        try {
+            initialize_training_runtime();
+            runtime_ready_ = true;
+            return true;
+        } catch (const std::exception& ex) {
+            error_out = ex.what();
+            return false;
+        }
+    }
+
+    void TrainingSession::joinWorker() {
+        if (trainer_) {
+            trainer_->request_stop();
+        }
+        if (train_thread_.joinable()) {
+            train_thread_.request_stop();
+            train_thread_.join();
+        }
+    }
+
+    void TrainingSession::joinLoadWorker() {
+        if (load_thread_.joinable()) {
+            load_thread_.request_stop();
+            load_thread_.join();
+        }
+    }
+
+    void TrainingSession::clearLoadedScene() {
+        joinWorker();
+        if (trainer_) {
+            trainer_->shutdown();
+            trainer_.reset();
+        }
+        standalone_splat_.reset();
+        standalone_path_.clear();
+        initial_pc_.reset();
+        standalone_cameras_.clear();
+        cropbox_geom_.reset();
+        train_cam_count_ = 0;
+        val_cam_count_ = 0;
+        loss_iters_.clear();
+        loss_values_.clear();
+        loss_ema_values_.clear();
+        last_recorded_iter_ = -1;
+        train_elapsed_sec_ = 0.0;
+        if (!scene_) {
+            scene_ = std::make_unique<lfs::core::Scene>();
+        } else {
+            scene_->clear();
+        }
+    }
+
+    void TrainingSession::shutdown() {
+        joinLoadWorker();
+        joinWorker();
+        if (export_thread_.joinable()) {
+            export_thread_.request_stop();
+            export_thread_.join();
+        }
+        if (trainer_) {
+            trainer_->shutdown();
+            trainer_.reset();
+        }
+        standalone_splat_.reset();
+        initial_pc_.reset();
+        standalone_cameras_.clear();
+        if (scene_) {
+            scene_->clear();
+        }
+    }
+
+    void TrainingSession::countSceneCameras(const lfs::core::Scene& scene, int& out_train_count, int& out_val_count) {
+        out_train_count = 0;
+        out_val_count = 0;
+        for (const auto& cam : scene.getAllCameras()) {
+            if (!cam) {
+                continue;
+            }
+            if (cam->split() == lfs::core::CameraSplit::Eval) {
+                ++out_val_count;
+            } else {
+                ++out_train_count;
+            }
+        }
+    }
+
+    bool TrainingSession::loadConfigJson(const std::filesystem::path& path, std::string& error_out) {
+        if (path.empty()) {
+            error_out = "配置文件路径为空";
+            return false;
+        }
+        const auto preserved_data = params_.dataset.data_path;
+        const auto preserved_output = params_.dataset.output_path;
+        const bool preserved_output_explicit = params_.dataset.output_path_explicit;
+
+        auto loaded = lfs::core::param::read_training_parameters_from_json(path, params_);
+        if (!loaded) {
+            error_out = lfs::format_for_developer(loaded.error());
+            LOG_ERROR("Failed to load config '{}': {}", lfs::core::path_to_utf8(path), error_out);
+            return false;
+        }
+
+        params_ = std::move(*loaded);
+        params_.optimization.gut = true;
+        params_.optimization.pose_opt = false;
+        if (params_.dataset.data_path.empty() && !preserved_data.empty()) {
+            params_.dataset.data_path = preserved_data;
+        }
+        if (params_.dataset.output_path.empty()) {
+            if (!preserved_output.empty() && preserved_output_explicit) {
+                params_.dataset.output_path = preserved_output;
+                params_.dataset.output_path_explicit = true;
+            } else if (!params_.dataset.data_path.empty()) {
+                params_.dataset.output_path = lfs::core::param::default_dataset_output_path(params_.dataset.data_path);
+            }
+        }
+
+        loaded_config_path_ = path;
+        LOG_INFO("Loaded training config: {}", lfs::core::path_to_utf8(path));
+        return true;
+    }
+
+    bool TrainingSession::saveConfigJson(const std::filesystem::path& path, std::string& error_out) const {
+        if (path.empty()) {
+            error_out = "输出配置路径为空";
+            return false;
+        }
+        if (const auto res = lfs::core::param::save_training_parameters_to_json(params_, path); !res) {
+            error_out = res.error();
+            return false;
+        }
+        LOG_INFO("Saved training config: {}", lfs::core::path_to_utf8(path));
+        return true;
+    }
+
+    bool TrainingSession::loadDataset(const std::filesystem::path& dir, std::string& error_out) {
+        if (dir.empty()) {
+            error_out = "数据集目录为空";
+            return false;
+        }
+        std::string rt_err;
+        if (!initializeRuntime(rt_err)) {
+            error_out = rt_err;
+            return false;
+        }
+
+        joinLoadWorker();
+        clearLoadedScene();
+
+        params_.dataset.data_path = dir;
+        if (params_.dataset.output_path.empty() || !params_.dataset.output_path_explicit) {
+            params_.dataset.output_path = lfs::core::param::default_dataset_output_path(dir);
+        }
+
+        install_image_loader(params_.dataset.loading_params.use_cpu_memory);
+
+        LOG_INFO("Loading dataset: {}", lfs::core::path_to_utf8(dir));
+        if (const auto res = lfs::training::loadTrainingDataIntoScene(params_, *scene_); !res) {
+            error_out = res.error();
+            LOG_ERROR("Failed to load dataset '{}': {}", lfs::core::path_to_utf8(dir), error_out);
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            state_ = SessionState::Failed;
+            last_error_ = error_out;
+            return false;
+        }
+
+        countSceneCameras(*scene_, train_cam_count_, val_cam_count_);
+        initial_pc_ = scene_->getInitialPointCloud();
+        cropbox_geom_ = lfs::training::resolve_training_cropbox_geom(*scene_);
+
+        {
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            state_ = SessionState::DatasetReady;
+            last_error_.clear();
+        }
+        LOG_INFO("Dataset ready: {} train + {} eval cameras, {} initial points",
+                 train_cam_count_, val_cam_count_, initial_pc_ ? initial_pc_->size() : 0);
+        return true;
+    }
+
+    bool TrainingSession::loadStandaloneFile(const std::filesystem::path& file, std::string& error_out) {
+        if (file.empty()) {
+            error_out = "文件路径为空";
+            return false;
+        }
+        std::string rt_err;
+        if (!initializeRuntime(rt_err)) {
+            error_out = rt_err;
+            return false;
+        }
+
+        joinLoadWorker();
+        clearLoadedScene();
+
+        const auto ext = to_lower_ascii(lfs::core::path_to_utf8(file.extension()));
+        if (ext == ".resume" || lfs::core::load_checkpoint_header(file).has_value()) {
+            auto splat_res = lfs::core::load_checkpoint_splat_data(file);
+            if (!splat_res) {
+                error_out = splat_res.error();
+                LOG_ERROR("Checkpoint load failed '{}': {}", lfs::core::path_to_utf8(file), error_out);
+                return false;
+            }
+            standalone_splat_ = std::make_shared<lfs::core::SplatData>(std::move(*splat_res));
+            if (auto ckpt_params = lfs::core::load_checkpoint_params(file); ckpt_params) {
+                params_ = std::move(*ckpt_params);
+            }
+            standalone_path_ = file;
+            {
+                std::lock_guard<std::mutex> lk(state_mutex_);
+                state_ = SessionState::StandaloneReady;
+                last_error_.clear();
+            }
+            LOG_INFO("Loaded checkpoint '{}' ({} splats)", lfs::core::path_to_utf8(file), standalone_splat_->size());
+            return true;
+        }
+
+        auto loader = lfs::io::Loader::create();
+        auto loaded = loader->load(file);
+        if (!loaded) {
+            error_out = loaded.error().format();
+            LOG_ERROR("Load failed '{}': {}", lfs::core::path_to_utf8(file), error_out);
+            return false;
+        }
+
+        standalone_path_ = file;
+        std::visit(
+            [&](auto&& payload) {
+                using T = std::decay_t<decltype(payload)>;
+                if constexpr (std::is_same_v<T, std::shared_ptr<lfs::core::SplatData>>) {
+                    standalone_splat_ = payload;
+                } else if constexpr (std::is_same_v<T, lfs::io::LoadedScene>) {
+                    initial_pc_ = payload.point_cloud;
+                    standalone_cameras_.reserve(payload.cameras.size());
+                    for (const auto& cam : payload.cameras) {
+                        if (cam) {
+                            standalone_cameras_.push_back(cam);
+                        }
+                    }
+                    train_cam_count_ = static_cast<int>(standalone_cameras_.size());
+                    val_cam_count_ = 0;
+                } else {
+                    error_out = "精简查看器暂不支持 Mesh 文件显示";
+                }
+            },
+            loaded->data);
+
+        if (!error_out.empty()) {
+            return false;
+        }
+
+        {
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            state_ = SessionState::StandaloneReady;
+            last_error_.clear();
+        }
+        return true;
+    }
+
+    bool TrainingSession::startLoadDatasetAsync(const std::filesystem::path& dir, std::string& error_out) {
+        if (dir.empty()) {
+            error_out = "数据集目录为空";
+            return false;
+        }
+        std::string rt_err;
+        if (!initializeRuntime(rt_err)) {
+            error_out = rt_err;
+            return false;
+        }
+
+        joinLoadWorker();
+        clearLoadedScene();
+
+        params_.dataset.data_path = dir;
+        if (params_.dataset.output_path.empty() || !params_.dataset.output_path_explicit) {
+            params_.dataset.output_path = lfs::core::param::default_dataset_output_path(dir);
+        }
+        install_image_loader(params_.dataset.loading_params.use_cpu_memory);
+
+        const auto local_params = params_;
+        {
+            std::lock_guard<std::mutex> lk(load_mutex_);
+            pending_load_.reset();
+            loading_status_ = LoadingStatus{
+                true,
+                lfs::core::path_to_utf8(dir.filename().empty() ? dir : dir.filename()),
+                "正在读取 COLMAP 相机与稀疏点云...",
+            };
+        }
+        {
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            state_ = SessionState::Loading;
+            last_error_.clear();
+        }
+
+        load_thread_ = std::jthread([this, dir, local_params](std::stop_token) {
+            cudaSetDevice(0);
+            PendingLoadData out;
+            out.ready = true;
+            out.is_dataset = true;
+            out.source_path = dir;
+            out.params = local_params;
+            out.scene = std::make_unique<lfs::core::Scene>();
+
+            LOG_INFO("Loading dataset (async): {}", lfs::core::path_to_utf8(dir));
+            if (const auto res = lfs::training::loadTrainingDataIntoScene(out.params, *out.scene); !res) {
+                out.success = false;
+                out.error = res.error();
+                LOG_ERROR("Failed to load dataset '{}': {}", lfs::core::path_to_utf8(dir), out.error);
+            } else {
+                {
+                    std::lock_guard<std::mutex> lk(load_mutex_);
+                    loading_status_.stage = "正在构建相机视锥与空间范围...";
+                }
+                countSceneCameras(*out.scene, out.train_cam_count, out.val_cam_count);
+                out.initial_pc = out.scene->getInitialPointCloud();
+                out.cropbox_geom = lfs::training::resolve_training_cropbox_geom(*out.scene);
+                out.success = true;
+                LOG_INFO("Dataset ready: {} train + {} eval cameras, {} initial points",
+                         out.train_cam_count, out.val_cam_count,
+                         out.initial_pc ? out.initial_pc->size() : 0);
+            }
+
+            std::lock_guard<std::mutex> lk(load_mutex_);
+            loading_status_.active = false;
+            pending_load_ = std::move(out);
+        });
+        return true;
+    }
+
+    bool TrainingSession::startLoadStandaloneFileAsync(const std::filesystem::path& file, std::string& error_out) {
+        if (file.empty()) {
+            error_out = "文件路径为空";
+            return false;
+        }
+        std::string rt_err;
+        if (!initializeRuntime(rt_err)) {
+            error_out = rt_err;
+            return false;
+        }
+
+        joinLoadWorker();
+        clearLoadedScene();
+
+        const auto local_params = params_;
+        {
+            std::lock_guard<std::mutex> lk(load_mutex_);
+            pending_load_.reset();
+            loading_status_ = LoadingStatus{
+                true,
+                lfs::core::path_to_utf8(file.filename()),
+                "正在解析 3D 高斯 / 点云文件...",
+            };
+        }
+        {
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            state_ = SessionState::Loading;
+            last_error_.clear();
+        }
+
+        load_thread_ = std::jthread([this, file, local_params](std::stop_token) {
+            cudaSetDevice(0);
+            PendingLoadData out;
+            out.ready = true;
+            out.is_dataset = false;
+            out.source_path = file;
+            out.params = local_params;
+            out.scene = std::make_unique<lfs::core::Scene>();
+
+            const auto ext = to_lower_ascii(lfs::core::path_to_utf8(file.extension()));
+            if (ext == ".resume" || lfs::core::load_checkpoint_header(file).has_value()) {
+                {
+                    std::lock_guard<std::mutex> lk(load_mutex_);
+                    loading_status_.stage = "正在加载训练 Checkpoint...";
+                }
+                auto splat_res = lfs::core::load_checkpoint_splat_data(file);
+                if (!splat_res) {
+                    out.success = false;
+                    out.error = splat_res.error();
+                    LOG_ERROR("Checkpoint load failed '{}': {}", lfs::core::path_to_utf8(file), out.error);
+                } else {
+                    out.standalone_splat = std::make_shared<lfs::core::SplatData>(std::move(*splat_res));
+                    if (auto ckpt_params = lfs::core::load_checkpoint_params(file); ckpt_params) {
+                        out.params = std::move(*ckpt_params);
+                        out.update_params = true;
+                    }
+                    out.success = true;
+                    LOG_INFO("Loaded checkpoint '{}' ({} splats)",
+                             lfs::core::path_to_utf8(file), out.standalone_splat->size());
+                }
+            } else {
+                auto loader = lfs::io::Loader::create();
+                auto loaded = loader->load(file);
+                if (!loaded) {
+                    out.success = false;
+                    out.error = loaded.error().format();
+                    LOG_ERROR("Load failed '{}': {}", lfs::core::path_to_utf8(file), out.error);
+                } else {
+                    std::visit(
+                        [&](auto&& payload) {
+                            using T = std::decay_t<decltype(payload)>;
+                            if constexpr (std::is_same_v<T, std::shared_ptr<lfs::core::SplatData>>) {
+                                out.standalone_splat = payload;
+                                out.success = true;
+                            } else if constexpr (std::is_same_v<T, lfs::io::LoadedScene>) {
+                                out.initial_pc = payload.point_cloud;
+                                out.standalone_cameras.reserve(payload.cameras.size());
+                                for (const auto& cam : payload.cameras) {
+                                    if (cam) {
+                                        out.standalone_cameras.push_back(cam);
+                                    }
+                                }
+                                out.train_cam_count = static_cast<int>(out.standalone_cameras.size());
+                                out.val_cam_count = 0;
+                                out.success = true;
+                            } else {
+                                out.success = false;
+                                out.error = "精简查看器暂不支持 Mesh 文件显示";
+                            }
+                        },
+                        loaded->data);
+                }
+            }
+
+            std::lock_guard<std::mutex> lk(load_mutex_);
+            loading_status_.active = false;
+            pending_load_ = std::move(out);
+        });
+        return true;
+    }
+
+    LoadCompletion TrainingSession::consumeCompletedLoad() {
+        LoadCompletion comp;
+        std::optional<PendingLoadData> ready_data;
+        {
+            std::lock_guard<std::mutex> lk(load_mutex_);
+            if (!pending_load_.has_value() || !pending_load_->ready) {
+                return comp;
+            }
+            ready_data = std::move(pending_load_);
+            pending_load_.reset();
+        }
+
+        if (load_thread_.joinable()) {
+            load_thread_.join();
+        }
+
+        comp.completed = true;
+        comp.is_dataset = ready_data->is_dataset;
+        comp.path = ready_data->source_path;
+        comp.success = ready_data->success;
+        comp.error = ready_data->error;
+
+        if (!ready_data->success) {
+            if (ready_data->is_dataset) {
+                params_.dataset.data_path.clear();
+            }
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            state_ = SessionState::Failed;
+            last_error_ = ready_data->error;
+            return comp;
+        }
+
+        scene_ = std::move(ready_data->scene);
+        if (!scene_) {
+            scene_ = std::make_unique<lfs::core::Scene>();
+        }
+
+        if (ready_data->is_dataset) {
+            standalone_path_.clear();
+            standalone_splat_.reset();
+            standalone_cameras_.clear();
+            initial_pc_ = std::move(ready_data->initial_pc);
+            cropbox_geom_ = std::move(ready_data->cropbox_geom);
+            train_cam_count_ = ready_data->train_cam_count;
+            val_cam_count_ = ready_data->val_cam_count;
+            comp.has_splats = false;
+            comp.has_point_cloud = (initial_pc_ != nullptr && initial_pc_->size() > 0);
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            state_ = SessionState::DatasetReady;
+            last_error_.clear();
+        } else {
+            params_.dataset.data_path.clear();
+            standalone_path_ = ready_data->source_path;
+            standalone_splat_ = std::move(ready_data->standalone_splat);
+            initial_pc_ = std::move(ready_data->initial_pc);
+            standalone_cameras_ = std::move(ready_data->standalone_cameras);
+            train_cam_count_ = ready_data->train_cam_count;
+            val_cam_count_ = ready_data->val_cam_count;
+            if (ready_data->update_params) {
+                params_ = std::move(ready_data->params);
+                comp.params_updated = true;
+            }
+            comp.has_splats = (standalone_splat_ != nullptr && standalone_splat_->size() > 0);
+            comp.has_point_cloud = (initial_pc_ != nullptr && initial_pc_->size() > 0);
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            state_ = SessionState::StandaloneReady;
+            last_error_.clear();
+        }
+        return comp;
+    }
+
+    LoadingStatus TrainingSession::loadingStatus() const {
+        std::lock_guard<std::mutex> lk(load_mutex_);
+        return loading_status_;
+    }
+
+    bool TrainingSession::isLoading() const {
+        std::lock_guard<std::mutex> lk(load_mutex_);
+        return loading_status_.active;
+    }
+
+    bool TrainingSession::startTraining(std::string& error_out) {
+        if (isLoading()) {
+            error_out = "正在加载数据，请稍候";
+            return false;
+        }
+        if (trainer_ && trainer_->is_paused()) {
+            trainer_->request_resume();
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            state_ = SessionState::Training;
+            return true;
+        }
+
+        if (params_.dataset.data_path.empty()) {
+            error_out = "请先打开数据集目录";
+            return false;
+        }
+
+        std::string rt_err;
+        if (!initializeRuntime(rt_err)) {
+            error_out = rt_err;
+            return false;
+        }
+
+        install_image_loader(params_.dataset.loading_params.use_cpu_memory);
+
+        // Fresh trainer initialization requires clean dataset point cloud / scene state.
+        if (trainer_ || !scene_ || !scene_->hasTrainingData()) {
+            if (!loadDataset(params_.dataset.data_path, error_out)) {
+                return false;
+            }
+        }
+
+        joinWorker();
+        if (trainer_) {
+            trainer_->shutdown();
+            trainer_.reset();
+        }
+        standalone_splat_.reset();
+        standalone_cameras_.clear();
+
+        params_.optimization.headless = false;
+        if (params_.dataset.output_path.empty()) {
+            params_.dataset.output_path = lfs::core::param::default_dataset_output_path(params_.dataset.data_path);
+        }
+
+        if (const auto res = lfs::training::initializeTrainingModel(params_, *scene_); !res) {
+            error_out = res.error();
+            LOG_ERROR("initializeTrainingModel failed: {}", error_out);
+            return false;
+        }
+
+        trainer_ = std::make_unique<lfs::training::Trainer>(*scene_);
+        if (const auto res = trainer_->initialize(params_); !res) {
+            error_out = res.error();
+            LOG_ERROR("Trainer::initialize failed: {}", error_out);
+            trainer_->shutdown();
+            trainer_.reset();
+            return false;
+        }
+        configure_lpips_preparer(*trainer_, params_);
+
+        // Refresh camera counts and cropbox in case Trainer resolved cropbox or evaluation splits.
+        countSceneCameras(*scene_, train_cam_count_, val_cam_count_);
+        cropbox_geom_ = lfs::training::resolve_training_cropbox_geom(*scene_);
+
+        lfs::core::Tensor::trim_memory_pool();
+
+        loss_iters_.clear();
+        loss_values_.clear();
+        loss_ema_values_.clear();
+        last_recorded_iter_ = -1;
+        train_elapsed_sec_ = 0.0;
+        training_render_dirty_.store(true);
+
+        {
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            state_ = SessionState::Training;
+            last_error_.clear();
+        }
+
+        train_thread_ = std::jthread([this](std::stop_token stop_tok) {
+            auto result = trainer_->train(stop_tok);
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            if (!result) {
+                last_error_ = lfs::format_for_developer(result.error());
+                state_ = SessionState::Failed;
+                LOG_ERROR("Training error: {}", last_error_);
+            } else if (trainer_->is_training_complete()) {
+                state_ = SessionState::Completed;
+                LOG_INFO("Training completed");
+            } else {
+                state_ = SessionState::Stopped;
+                LOG_INFO("Training stopped by user");
+            }
+            training_render_dirty_.store(true);
+        });
+
+        LOG_INFO("Started training ({} iters, strategy={})",
+                 params_.optimization.iterations, params_.optimization.strategy);
+        return true;
+    }
+
+    void TrainingSession::pauseTraining() {
+        if (!trainer_) {
+            return;
+        }
+        if (trainer_->is_paused()) {
+            trainer_->request_resume();
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            state_ = SessionState::Training;
+        } else if (trainer_->is_running()) {
+            trainer_->request_pause();
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            state_ = SessionState::Paused;
+        }
+    }
+
+    void TrainingSession::stopTraining() {
+        if (trainer_) {
+            trainer_->request_stop();
+        }
+        joinWorker();
+    }
+
+    bool TrainingSession::resetTraining(std::string& error_out) {
+        if (isLoading()) {
+            error_out = "正在加载数据，请稍候";
+            return false;
+        }
+        joinWorker();
+        if (trainer_) {
+            trainer_->shutdown();
+            trainer_.reset();
+        }
+        loss_iters_.clear();
+        loss_values_.clear();
+        loss_ema_values_.clear();
+        last_recorded_iter_ = -1;
+        train_elapsed_sec_ = 0.0;
+
+        if (!params_.dataset.data_path.empty()) {
+            return loadDataset(params_.dataset.data_path, error_out);
+        }
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        state_ = standalone_splat_ ? SessionState::StandaloneReady : SessionState::Idle;
+        last_error_.clear();
+        return true;
+    }
+
+    void TrainingSession::pollUpdates(const double dt_seconds) {
+        auto snap = lfs::core::Logger::get().log_buffer_snapshot(last_log_gen_);
+        if (snap.generation != last_log_gen_) {
+            last_log_gen_ = snap.generation;
+            for (const auto& entry : snap.entries) {
+                log_lines_.push_back(LogLine{entry.level, entry.message});
+                if (log_lines_.size() > kMaxLogLines) {
+                    log_lines_.pop_front();
+                }
+            }
+        }
+
+        if (!trainer_) {
+            return;
+        }
+
+        if (trainer_->is_running() && !trainer_->is_paused()) {
+            train_elapsed_sec_ += dt_seconds;
+            const int iter = trainer_->get_current_iteration();
+            const float loss = trainer_->get_current_loss();
+            if (iter > last_recorded_iter_) {
+                last_recorded_iter_ = iter;
+                training_render_dirty_.store(true);
+                if (iter > 0 && std::isfinite(loss)) {
+                    loss_iters_.push_back(static_cast<float>(iter));
+                    loss_values_.push_back(loss);
+                    const float ema = loss_ema_values_.empty()
+                                          ? loss
+                                          : (0.92f * loss_ema_values_.back() + 0.08f * loss);
+                    loss_ema_values_.push_back(ema);
+                }
+            }
+        } else {
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            if (state_ == SessionState::Training && trainer_->is_paused()) {
+                state_ = SessionState::Paused;
+            } else if (state_ == SessionState::Paused && trainer_->is_running() && !trainer_->is_paused()) {
+                state_ = SessionState::Training;
+            }
+        }
+    }
+
+    bool TrainingSession::hasRenderableContent() const noexcept {
+        return hasSplats() || hasPointCloud();
+    }
+
+    bool TrainingSession::hasSplats() const noexcept {
+        if (trainer_) {
+            return true;
+        }
+        return standalone_splat_ != nullptr && standalone_splat_->size() > 0;
+    }
+
+    TrainingStats TrainingSession::stats() const {
+        TrainingStats st{};
+        {
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            st.state = state_;
+            st.last_error = last_error_;
+        }
+        st.elapsed_seconds = train_elapsed_sec_;
+        if (trainer_) {
+            st.iteration = trainer_->get_current_iteration();
+            st.total_iterations = trainer_->get_total_iterations();
+            st.loss = trainer_->get_current_loss();
+            st.has_skybox = (trainer_->getSkybox() != nullptr);
+            st.has_ppisp = trainer_->hasPPISP();
+            if (const auto& ev = trainer_->latest_evaluation(); ev.has_value()) {
+                st.last_eval = EvalSummary{ev->psnr, ev->ssim, ev->lpips};
+            }
+            std::shared_lock<std::shared_mutex> mlock(trainer_->getModelAccessMutex());
+            st.splat_count = trainer_->get_strategy().get_model().size();
+        } else if (standalone_splat_) {
+            st.splat_count = standalone_splat_->size();
+        } else if (initial_pc_) {
+            st.splat_count = initial_pc_->size();
+        }
+        return st;
+    }
+
+    ModelSummary TrainingSession::modelSummary() const {
+        ModelSummary ms;
+        ms.source_name = sourceTitle();
+        if (trainer_) {
+            std::shared_lock<std::shared_mutex> mlock(trainer_->getModelAccessMutex());
+            const auto& mdl = trainer_->get_strategy().get_model();
+            ms.splat_count = mdl.size();
+            ms.sh_degree = mdl.get_max_sh_degree();
+            ms.has_skybox = (trainer_->getSkybox() != nullptr);
+            ms.has_ppisp = trainer_->hasPPISP();
+        } else if (standalone_splat_) {
+            ms.splat_count = standalone_splat_->size();
+            ms.sh_degree = standalone_splat_->get_max_sh_degree();
+        } else if (initial_pc_) {
+            ms.splat_count = initial_pc_->size();
+            ms.is_point_cloud = true;
+        }
+        return ms;
+    }
+
+    void TrainingSession::clearError() {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        last_error_.clear();
+    }
+
+    std::shared_ptr<lfs::core::Camera> TrainingSession::getCoreCameraByUid(const int uid) {
+        if (scene_) {
+            if (auto cam = scene_->getCameraByUid(uid)) {
+                return cam;
+            }
+        }
+        for (const auto& cam : standalone_cameras_) {
+            if (cam && cam->uid() == uid) {
+                return cam;
+            }
+        }
+        return nullptr;
+    }
+
+    ExportStatus TrainingSession::exportStatus() const {
+        std::lock_guard<std::mutex> lk(export_mutex_);
+        return export_status_;
+    }
+
+    std::optional<lfs::core::SplatData> TrainingSession::captureExportSnapshot(std::string& error_out) const {
+        std::optional<lfs::core::SplatData> snapshot;
+        if (trainer_) {
+            // Preserve lock order: render_mutex_ before model_access_mutex_.
+            std::shared_lock<std::shared_mutex> rlock(trainer_->getRenderMutex());
+            std::shared_lock<std::shared_mutex> mlock(trainer_->getModelAccessMutex());
+            cudaStreamSynchronize(trainer_->trainingStream());
+            const auto st = lfs::training::with_final_export_model(
+                *trainer_, params_, [&](const lfs::core::SplatData& mdl) -> lfs::Status {
+                    snapshot = mdl.clone();
+                    return {};
+                });
+            if (!st) {
+                error_out = lfs::format_for_developer(st.error());
+                return std::nullopt;
+            }
+            return snapshot;
+        }
+        if (standalone_splat_ && standalone_splat_->size() > 0) {
+            return standalone_splat_->clone();
+        }
+        error_out = "当前没有可导出的高斯模型";
+        return std::nullopt;
+    }
+
+    bool TrainingSession::startExportPly(const std::filesystem::path& path, std::string& error_out) {
+        if (isLoading()) {
+            error_out = "正在加载数据，请稍候";
+            return false;
+        }
+        if (path.empty()) {
+            error_out = "导出 PLY 路径为空";
+            return false;
+        }
+        if (exportStatus().active) {
+            error_out = "当前已有导出任务正在执行";
+            return false;
+        }
+        if (export_thread_.joinable()) {
+            export_thread_.join();
+        }
+
+        auto snapshot = captureExportSnapshot(error_out);
+        if (!snapshot) {
+            return false;
+        }
+
+        {
+            std::lock_guard<std::mutex> lk(export_mutex_);
+            export_status_ = ExportStatus{true, 0.0f, "正在导出 PLY...", "", false};
+        }
+
+        auto shared_snap = std::make_shared<lfs::core::SplatData>(std::move(*snapshot));
+        export_thread_ = std::jthread([this, path, shared_snap](std::stop_token stop_tok) {
+            cudaSetDevice(0);
+            lfs::io::PlySaveOptions opts;
+            opts.output_path = path;
+            opts.binary = true;
+            opts.progress_callback = [this, stop_tok](const float p, const std::string& stage) -> bool {
+                std::lock_guard<std::mutex> lk(export_mutex_);
+                export_status_.progress = p;
+                if (!stage.empty()) {
+                    export_status_.label = stage;
+                }
+                return !stop_tok.stop_requested();
+            };
+
+            const auto res = lfs::io::save_ply(*shared_snap, opts);
+            std::lock_guard<std::mutex> lk(export_mutex_);
+            export_status_.active = false;
+            export_status_.progress = res ? 1.0f : 0.0f;
+            if (res) {
+                export_status_.last_error = false;
+                export_status_.last_message = "已导出 PLY: " + lfs::core::path_to_utf8(path);
+                LOG_INFO("{}", export_status_.last_message);
+            } else {
+                export_status_.last_error = true;
+                export_status_.last_message = res.error().format();
+                LOG_ERROR("Export PLY failed: {}", export_status_.last_message);
+            }
+        });
+        return true;
+    }
+
+    bool TrainingSession::startExportSog(const std::filesystem::path& path, std::string& error_out) {
+        if (isLoading()) {
+            error_out = "正在加载数据，请稍候";
+            return false;
+        }
+        if (path.empty()) {
+            error_out = "导出 SOG 路径为空";
+            return false;
+        }
+        if (exportStatus().active) {
+            error_out = "当前已有导出任务正在执行";
+            return false;
+        }
+        if (export_thread_.joinable()) {
+            export_thread_.join();
+        }
+
+        auto snapshot = captureExportSnapshot(error_out);
+        if (!snapshot) {
+            return false;
+        }
+
+        {
+            std::lock_guard<std::mutex> lk(export_mutex_);
+            export_status_ = ExportStatus{true, 0.0f, "正在编码 SOG...", "", false};
+        }
+
+        const int sog_iterations = params_.sog_iterations;
+        auto shared_snap = std::make_shared<lfs::core::SplatData>(std::move(*snapshot));
+        export_thread_ = std::jthread([this, path, sog_iterations, shared_snap](std::stop_token stop_tok) {
+            cudaSetDevice(0);
+            lfs::io::SogSaveOptions opts;
+            opts.output_path = path;
+            opts.kmeans_iterations = sog_iterations;
+            opts.use_gpu = true;
+            opts.progress_callback = [this, stop_tok](const float p, const std::string& stage) -> bool {
+                std::lock_guard<std::mutex> lk(export_mutex_);
+                export_status_.progress = p;
+                if (!stage.empty()) {
+                    export_status_.label = stage;
+                }
+                return !stop_tok.stop_requested();
+            };
+
+            const auto res = lfs::io::save_sog(*shared_snap, opts);
+            std::lock_guard<std::mutex> lk(export_mutex_);
+            export_status_.active = false;
+            export_status_.progress = res ? 1.0f : 0.0f;
+            if (res) {
+                export_status_.last_error = false;
+                export_status_.last_message = "已导出 SOG: " + lfs::core::path_to_utf8(path);
+                LOG_INFO("{}", export_status_.last_message);
+            } else {
+                export_status_.last_error = true;
+                export_status_.last_message = res.error().format();
+                LOG_ERROR("Export SOG failed: {}", export_status_.last_message);
+            }
+        });
+        return true;
+    }
+
+    bool TrainingSession::saveCheckpoint(const std::filesystem::path& path, std::string& error_out) {
+        if (isLoading()) {
+            error_out = "正在加载数据，请稍候";
+            return false;
+        }
+        if (path.empty()) {
+            error_out = "Checkpoint 路径为空";
+            return false;
+        }
+        if (!trainer_) {
+            error_out = "需要先初始化或运行训练，才能保存训练 Checkpoint (.resume)";
+            return false;
+        }
+
+        // Preserve lock order: render_mutex_ before model_access_mutex_.
+        std::shared_lock<std::shared_mutex> rlock(trainer_->getRenderMutex());
+        std::shared_lock<std::shared_mutex> mlock(trainer_->getModelAccessMutex());
+        cudaStreamSynchronize(trainer_->trainingStream());
+
+        std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+        if (!ofs.is_open()) {
+            error_out = "无法打开目标文件: " + lfs::core::path_to_utf8(path);
+            return false;
+        }
+
+        const auto res = lfs::training::serialize_checkpoint(
+            ofs,
+            trainer_->get_current_iteration(),
+            trainer_->get_strategy(),
+            params_,
+            trainer_->getBilateralGrid(),
+            trainer_->getPPISP(),
+            trainer_->getPPISPControllerPool(),
+            nullptr,
+            nullptr,
+            trainer_->getCalibrationCorrection(),
+            trainer_->getSkybox());
+        if (!res) {
+            error_out = lfs::format_for_developer(res.error());
+            return false;
+        }
+        LOG_INFO("Saved checkpoint '{}' (iter={})",
+                 lfs::core::path_to_utf8(path), trainer_->get_current_iteration());
+        return true;
+    }
+
+    std::string TrainingSession::sourceTitle() const {
+        if (!params_.dataset.data_path.empty()) {
+            const auto name = params_.dataset.data_path.filename();
+            if (!name.empty()) {
+                return lfs::core::path_to_utf8(name);
+            }
+            return lfs::core::path_to_utf8(params_.dataset.data_path);
+        }
+        if (!standalone_path_.empty()) {
+            return lfs::core::path_to_utf8(standalone_path_.filename());
+        }
+        return "未加载场景";
+    }
+
+} // namespace lfs::app

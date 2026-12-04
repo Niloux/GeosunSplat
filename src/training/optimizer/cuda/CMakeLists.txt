@@ -33,7 +33,6 @@ target_link_libraries(lfs_adam_cuda
     PUBLIC
         CUDA::cudart
         CUDA::curand
-        ${CUDA_CUDA_LIBRARY}
         lfs_core
 )
 

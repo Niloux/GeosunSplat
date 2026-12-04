@@ -1,15 +1,13 @@
 # SPDX-FileCopyrightText: 2025 LichtFeld Studio Authors
 # SPDX-License-Identifier: GPL-3.0-or-later
 
-# Event bridge SHARED library - solves singleton duplication between
-# main executable and Python module
+# Event bridge STATIC library
 
-add_library(lfs_event_bridge SHARED
+add_library(lfs_event_bridge STATIC
     event_bridge.cpp
     control_boundary.cpp
     command_center.cpp
     command_center_bridge.cpp
-    scoped_handler.cpp
     localization_manager.cpp
 )
 
@@ -31,8 +29,8 @@ target_link_libraries(lfs_event_bridge
 )
 
 target_compile_definitions(lfs_event_bridge
-    PRIVATE
-        LFS_EVENT_BRIDGE_EXPORTS
+    PUBLIC
+        LFS_STATIC_BUILD
 )
 
 set_target_properties(lfs_event_bridge PROPERTIES
@@ -41,17 +39,4 @@ set_target_properties(lfs_event_bridge PROPERTIES
     CXX_STANDARD_REQUIRED ON
     CXX_VISIBILITY_PRESET hidden
     VISIBILITY_INLINES_HIDDEN ON
-    LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}
-    RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}
 )
-get_property(_IS_MULTI_CONFIG GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
-if(WIN32 AND _IS_MULTI_CONFIG)
-    set_target_properties(lfs_event_bridge PROPERTIES
-        LIBRARY_OUTPUT_DIRECTORY              ${CMAKE_BINARY_DIR}/$<CONFIG>
-        RUNTIME_OUTPUT_DIRECTORY              ${CMAKE_BINARY_DIR}/$<CONFIG>
-        RUNTIME_OUTPUT_DIRECTORY_DEBUG        ${CMAKE_BINARY_DIR}/Debug
-        RUNTIME_OUTPUT_DIRECTORY_RELEASE      ${CMAKE_BINARY_DIR}/Release
-        RUNTIME_OUTPUT_DIRECTORY_RELWITHDEBINFO ${CMAKE_BINARY_DIR}/RelWithDebInfo
-        RUNTIME_OUTPUT_DIRECTORY_MINSIZEREL   ${CMAKE_BINARY_DIR}/MinSizeRel
-    )
-endif()

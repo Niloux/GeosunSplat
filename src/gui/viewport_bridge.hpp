@@ -1,0 +1,53 @@
+/* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
+ *
+ * SPDX-License-Identifier: GPL-3.0-or-later */
+
+#pragma once
+
+#include "cuda_renderer.hpp"
+#include "nav_camera.hpp"
+
+#include "app/training_session.hpp"
+
+#include <d3d11.h>
+
+#include <filesystem>
+#include <string>
+#include <vector>
+
+namespace lfs::gui {
+
+    class ViewportBridge {
+    public:
+        void syncFromSession(const lfs::app::TrainingSession& session);
+        void syncRenderSettingsFromParams(
+            const lfs::core::param::TrainingParameters& params,
+            RenderSettings& settings) const;
+        void frameLoadedContent(
+            const lfs::app::TrainingSession& session,
+            NavCamera& nav,
+            RenderSettings& settings) const;
+
+        bool renderViewport(
+            lfs::app::TrainingSession& session,
+            CudaViewportRenderer& renderer,
+            ID3D11Device* d3d_device,
+            CudaD3D11Texture& target,
+            const NavCamera& nav,
+            int width,
+            int height,
+            const RenderSettings& settings,
+            std::string& error_out) const;
+
+        bool saveScreenshotPng(
+            const CudaD3D11Texture& tex,
+            const std::filesystem::path& path,
+            std::string& error_out) const;
+
+        const std::vector<CameraEntry>& cameras() const noexcept { return cameras_; }
+
+    private:
+        std::vector<CameraEntry> cameras_;
+    };
+
+} // namespace lfs::gui

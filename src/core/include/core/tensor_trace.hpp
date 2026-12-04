@@ -29,7 +29,10 @@ namespace lfs::core::debug {
             int depth = 0;
         };
 
-        static TensorOpTracer& instance();
+        static TensorOpTracer& instance() {
+            static TensorOpTracer inst;
+            return inst;
+        }
 
         void set_enabled(const bool enabled) { enabled_ = enabled; }
         [[nodiscard]] bool is_enabled() const { return enabled_; }

@@ -1,0 +1,427 @@
+/* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
+ *
+ * SPDX-License-Identifier: GPL-3.0-or-later */
+
+#include "sidebar_panel.hpp"
+
+#include "gui_helpers.hpp"
+#include "theme.hpp"
+
+#include "core/path_utils.hpp"
+
+#include <imgui.h>
+#include <implot.h>
+
+#include <algorithm>
+#include <cmath>
+#include <format>
+#include <iterator>
+#include <string>
+
+namespace lfs::gui {
+
+    void draw_sidebar_panel(
+        GuiAppContext& ctx, const float body_y, const float body_h, const float cur_sidebar_w) {
+        const ImGuiViewport* vp = ImGui::GetMainViewport();
+        const ImGuiStyle& ui_style = ImGui::GetStyle();
+        const float dpi_scale = ctx.dpi_scale;
+        const ImU32 hairline_col = theme::colors::u32(theme::colors::kBorderSubtle);
+
+        if (cur_sidebar_w <= 4.0f * dpi_scale)
+            return;
+
+        ImGui::SetNextWindowPos(ImVec2(vp->Pos.x, body_y));
+        ImGui::SetNextWindowSize(ImVec2(cur_sidebar_w, body_h));
+        ImGui::PushStyleColor(ImGuiCol_WindowBg, theme::colors::kBgSurface);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
+        ImGui::Begin("##Sidebar", nullptr,
+                     ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
+                         ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoSavedSettings |
+                         ImGuiWindowFlags_NoScrollbar);
+
+        // Top Sidebar Tab Switcher
+        constexpr const char* kSidebarTabs[] = {"训练参数", "视口与场景"};
+        const float sb_tab_w = theme::segmentedToggleWidth(kSidebarTabs, 2);
+        const float sb_avail_w = ImGui::GetContentRegionAvail().x;
+        ImGui::SetCursorPosX(ImGui::GetCursorPosX() + std::max(0.0f, (sb_avail_w - sb_tab_w) * 0.5f));
+        theme::segmentedToggle("##SidebarTab", kSidebarTabs, 2, &ctx.sidebar_tab);
+        ImGui::Spacing();
+
+        const auto& st = ctx.stats;
+        const auto& exp_st = ctx.export_status;
+        const auto& load_st = ctx.loading_status;
+
+        const bool show_train_card = (!ctx.session.params().dataset.data_path.empty() || ctx.session.hasTrainer()) && !load_st.active;
+        const bool show_model_card = !show_train_card && (st.state == lfs::app::SessionState::StandaloneReady);
+
+        float bottom_card_h = 0.0f;
+        if (show_train_card) {
+            const float base_card_h = 304.0f * dpi_scale + (st.last_eval.has_value() ? 26.0f * dpi_scale : 0.0f);
+            bottom_card_h = std::min(base_card_h, std::max(170.0f * dpi_scale, body_h * 0.52f));
+        } else if (show_model_card) {
+            bottom_card_h = 128.0f * dpi_scale;
+        }
+
+        const float scroll_h = bottom_card_h > 0.0f
+                                   ? std::max(100.0f, ImGui::GetContentRegionAvail().y - bottom_card_h - 8.0f * dpi_scale)
+                                   : ImGui::GetContentRegionAvail().y;
+
+        ImGui::BeginChild("##SidebarScroll", ImVec2(-1.0f, scroll_h), ImGuiChildFlags_None);
+        {
+            if (ctx.sidebar_tab == 0) {
+                auto& ds = ctx.session.params().dataset;
+
+                if (theme::collapsingSection("##SecDsOut", "数据集与输出", true, false)) {
+                    ImGui::Spacing();
+                    ImGui::TextColored(theme::colors::kTextSecondary, "输入:");
+                    ImGui::SameLine();
+                    ImGui::TextWrapped("%s", ds.data_path.empty() ? "未选择 (支持拖放目录)" : lfs::core::path_to_utf8(ds.data_path).c_str());
+
+                    ImGui::AlignTextToFramePadding();
+                    ImGui::TextColored(theme::colors::kTextSecondary, "输出:");
+                    ImGui::SameLine();
+                    std::string out_buf = lfs::core::path_to_utf8(ds.output_path);
+                    out_buf.resize(512, '\0');
+                    const float browse_w = std::max(54.0f * dpi_scale,
+                                                    ImGui::CalcTextSize("浏览").x + ui_style.FramePadding.x * 2.0f);
+                    ImGui::SetNextItemWidth(-(browse_w + ui_style.ItemSpacing.x));
+                    if (ImGui::InputTextWithHint("##OutputDir", "输出目录（留空则自动生成）", out_buf.data(), out_buf.size())) {
+                        ds.output_path = lfs::core::utf8_to_path(out_buf.c_str());
+                        ds.output_path_explicit = !ds.output_path.empty();
+                    }
+                    ImGui::SameLine();
+                    if (ImGui::Button("浏览", ImVec2(-1.0f, 0.0f))) {
+                        if (auto p = D3D11Host::pickFolder(ctx.host.hwnd(), L"选择输出目录"); !p.empty()) {
+                            ds.output_path = p;
+                            ds.output_path_explicit = true;
+                        }
+                    }
+
+                    ImGui::TextColored(theme::colors::kTextSecondary,
+                                       "相机: %d 训练 / %d 验证", ctx.session.trainCameraCount(), ctx.session.valCameraCount());
+                    if (ctx.session.cropboxGeom().has_value()) {
+                        ImGui::SameLine();
+                        ImGui::TextColored(theme::colors::kWarning, "  [Auto-CropBox]");
+                    }
+                }
+
+                const bool lock_core = (st.state == lfs::app::SessionState::Training ||
+                                        st.state == lfs::app::SessionState::Paused ||
+                                        load_st.active);
+                bool params_nav_dirty = false;
+                ctx.params_panel.drawTrainingParams(
+                    ctx.session.params(),
+                    ctx.render_settings,
+                    lock_core,
+                    dpi_scale,
+                    [&]() {
+                        if (auto dst = D3D11Host::pickSaveFile(
+                                ctx.host.hwnd(), L"保存训练配置", L"JSON 文件 (*.json)", L"*.json", L"json", L"trainer.json");
+                            !dst.empty()) {
+                            std::string err;
+                            if (!ctx.session.saveConfigJson(dst, err)) {
+                                ctx.banner_error = err;
+                            } else {
+                                ctx.showToast("已保存配置: " + lfs::core::path_to_utf8(dst), ImGui::GetTime());
+                            }
+                        }
+                    },
+                    params_nav_dirty);
+                if (params_nav_dirty)
+                    ctx.nav.markDirty();
+            } else {
+                bool vp_nav_dirty = false;
+                ctx.params_panel.drawViewportParams(
+                    ctx.render_settings,
+                    st.has_skybox,
+                    st.has_ppisp,
+                    ctx.session.cropboxGeom().has_value(),
+                    ctx.show_gizmo,
+                    ctx.show_hud,
+                    dpi_scale,
+                    vp_nav_dirty);
+                if (vp_nav_dirty)
+                    ctx.nav.markDirty();
+            }
+        }
+        ImGui::EndChild();
+
+        // Contextual bottom card (Training Dashboard OR Standalone Model Summary)
+        bool request_reset_modal = false;
+        if (show_train_card) {
+            ImGui::PushStyleColor(ImGuiCol_ChildBg, theme::colors::kBgElevated);
+            ImGui::BeginChild("##TrainingCard", ImVec2(-1.0f, -1.0f), ImGuiChildFlags_Borders);
+            {
+                const float card_w = ImGui::GetContentRegionAvail().x;
+                theme::statusBadge(stateLabel(st.state), stateColor(st.state));
+
+                const std::string step_str = (st.total_iterations > 0)
+                                                 ? std::format("{} / {}", st.iteration, st.total_iterations)
+                                                 : std::format("目标 {} 步", ctx.session.params().optimization.iterations);
+                if (ctx.fonts.mono)
+                    ImGui::PushFont(ctx.fonts.mono, theme::kFontSizeMono);
+                const float step_w = ImGui::CalcTextSize(step_str.c_str()).x;
+                ImGui::SameLine(std::max(ImGui::GetCursorPosX() + 8.0f, card_w - step_w));
+                ImGui::TextColored(theme::colors::kTextSecondary, "%s", step_str.c_str());
+                if (ctx.fonts.mono)
+                    ImGui::PopFont();
+
+                const float progress = (st.total_iterations > 0)
+                                           ? std::clamp(static_cast<float>(st.iteration) / static_cast<float>(st.total_iterations), 0.0f, 1.0f)
+                                           : 0.0f;
+                const bool running = (st.state == lfs::app::SessionState::Training);
+                const bool paused = (st.state == lfs::app::SessionState::Paused);
+                theme::slimProgressBar(progress, 5.0f * dpi_scale, running);
+
+                const float stop_w = std::max(60.0f * dpi_scale, theme::iconTextButtonWidth("停止"));
+                const float rst_w = std::max(60.0f * dpi_scale, theme::iconTextButtonWidth("重置"));
+                const float primary_w = std::max(68.0f * dpi_scale, card_w - stop_w - rst_w - ui_style.ItemSpacing.x * 2.0f);
+
+                if (!running)
+                    theme::pushPrimaryButtonColors();
+                const char* primary_lbl = running ? "暂停" : (paused ? "继续训练" : "开始训练");
+                const auto primary_icon = running ? theme::IconType::Pause : theme::IconType::Play;
+                if (theme::iconTextButton(primary_lbl, primary_icon, ImVec2(primary_w, 0.0f))) {
+                    if (running || paused) {
+                        ctx.session.pauseTraining();
+                    } else {
+                        ctx.startTraining();
+                    }
+                }
+                if (!running)
+                    theme::popButtonColors();
+
+                ImGui::SameLine();
+                ImGui::BeginDisabled(!running && !paused);
+                ImGui::PushStyleColor(ImGuiCol_ButtonHovered, theme::colors::kDanger);
+                ImGui::PushStyleColor(ImGuiCol_ButtonActive, theme::colors::kDangerActive);
+                if (theme::iconTextButton("停止", theme::IconType::Stop, ImVec2(stop_w, 0.0f))) {
+                    ctx.session.stopTraining();
+                }
+                ImGui::PopStyleColor(2);
+                if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal))
+                    ImGui::SetTooltip("停止训练（保留当前模型以便查看或导出）");
+                ImGui::EndDisabled();
+
+                ImGui::SameLine();
+                const bool can_reset = ctx.session.hasTrainer() || ctx.session.hasRenderableContent();
+                ImGui::BeginDisabled(!can_reset);
+                if (theme::iconTextButton("重置", theme::IconType::Reset, ImVec2(rst_w, 0.0f))) {
+                    if (running || paused || st.iteration > 0) {
+                        request_reset_modal = true;
+                    } else {
+                        ctx.resetTraining();
+                    }
+                }
+                if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal))
+                    ImGui::SetTooltip("重置训练状态并重新加载数据集");
+                ImGui::EndDisabled();
+
+                // 2x2 KPI Tile Grid
+                const float kpi_gap = ui_style.ItemSpacing.x * 0.75f;
+                const float tile_w = (card_w - kpi_gap) * 0.5f;
+                const std::string loss_s = (st.iteration > 0 && std::isfinite(st.loss))
+                                               ? std::format("{:.5f}", st.loss)
+                                               : "—";
+                const std::string splats_s = theme::formatCount(st.splat_count);
+                const double iters_per_sec = (st.elapsed_seconds > 0.5 && st.iteration > 0)
+                                                 ? (static_cast<double>(st.iteration) / st.elapsed_seconds)
+                                                 : 0.0;
+                const std::string speed_s = (iters_per_sec > 0.01)
+                                                ? std::format("{:.1f} it/s", iters_per_sec)
+                                                : "—";
+                std::string time_s = formatDuration(st.elapsed_seconds);
+                if (running && iters_per_sec > 0.01 && st.total_iterations > st.iteration) {
+                    const double eta_sec = static_cast<double>(st.total_iterations - st.iteration) / iters_per_sec;
+                    time_s = std::format("{} / {}", time_s, formatDuration(eta_sec));
+                }
+
+                theme::kpiTile("Loss", loss_s.c_str(), ctx.fonts.mono, theme::colors::kTextPrimary, tile_w);
+                ImGui::SameLine(0.0f, kpi_gap);
+                theme::kpiTile("高斯点数", splats_s.c_str(), ctx.fonts.mono, theme::colors::kTextPrimary, tile_w);
+
+                theme::kpiTile("训练速度", speed_s.c_str(), ctx.fonts.mono, theme::colors::kTextSecondary, tile_w);
+                ImGui::SameLine(0.0f, kpi_gap);
+                theme::kpiTile("已耗时 / ETA", time_s.c_str(), ctx.fonts.mono, theme::colors::kTextSecondary, tile_w);
+
+                if (st.last_eval.has_value()) {
+                    if (ctx.fonts.mono)
+                        ImGui::PushFont(ctx.fonts.mono, theme::kFontSizeMono);
+                    if (st.last_eval->lpips.has_value()) {
+                        ImGui::TextColored(theme::colors::kInfo,
+                                           "Eval PSNR %.2f dB · SSIM %.4f · LPIPS %.4f",
+                                           st.last_eval->psnr, st.last_eval->ssim, *st.last_eval->lpips);
+                    } else {
+                        ImGui::TextColored(theme::colors::kInfo,
+                                           "Eval PSNR %.2f dB · SSIM %.4f",
+                                           st.last_eval->psnr, st.last_eval->ssim);
+                    }
+                    if (ctx.fonts.mono)
+                        ImGui::PopFont();
+                }
+
+                const auto& iters = ctx.session.lossIters();
+                const auto& vals = ctx.session.lossValues();
+                const auto& ema_vals = ctx.session.lossEmaValues();
+                if (iters.empty()) {
+                    ImGui::PushStyleColor(ImGuiCol_ChildBg, theme::colors::kBgCanvas);
+                    ImGui::BeginChild("##LossPlaceholder", ImVec2(-1.0f, -1.0f),
+                                      ImGuiChildFlags_None, ImGuiWindowFlags_NoScrollbar);
+                    {
+                        const char* msg = "开始训练后显示实时 Loss 曲线";
+                        const ImVec2 msg_sz = ImGui::CalcTextSize(msg);
+                        const ImVec2 box_sz = ImGui::GetContentRegionAvail();
+                        ImGui::SetCursorPos(ImVec2(
+                            ImGui::GetCursorPosX() + std::max(0.0f, (box_sz.x - msg_sz.x) * 0.5f),
+                            ImGui::GetCursorPosY() + std::max(0.0f, (box_sz.y - msg_sz.y) * 0.5f)));
+                        ImGui::TextColored(theme::colors::kTextMuted, "%s", msg);
+                    }
+                    ImGui::EndChild();
+                    ImGui::PopStyleColor();
+                } else if (ImPlot::BeginPlot("##LossPlot", ImVec2(-1.0f, -1.0f),
+                                             ImPlotFlags_NoLegend | ImPlotFlags_NoMenus | ImPlotFlags_NoBoxSelect)) {
+                    ImPlot::SetupAxes(nullptr, nullptr,
+                                      ImPlotAxisFlags_AutoFit | ImPlotAxisFlags_NoTickLabels,
+                                      ImPlotAxisFlags_AutoFit);
+                    const int count = static_cast<int>(iters.size());
+                    if (ema_vals.size() == iters.size()) {
+                        ImPlotSpec shade_spec;
+                        shade_spec.FillColor = theme::colors::kAccent;
+                        shade_spec.FillAlpha = 0.16f;
+                        ImPlot::PlotShaded("LossFill", iters.data(), ema_vals.data(), count, 0.0, shade_spec);
+                    }
+                    ImPlotSpec raw_spec;
+                    raw_spec.LineColor = ImVec4(
+                        theme::colors::kAccent.x,
+                        theme::colors::kAccent.y,
+                        theme::colors::kAccent.z,
+                        0.32f);
+                    raw_spec.LineWeight = 1.0f;
+                    ImPlot::PlotLine("LossRaw", iters.data(), vals.data(), count, raw_spec);
+
+                    if (ema_vals.size() == iters.size()) {
+                        ImPlotSpec ema_spec;
+                        ema_spec.LineColor = theme::colors::kAccent;
+                        ema_spec.LineWeight = 2.0f;
+                        ImPlot::PlotLine("LossEMA", iters.data(), ema_vals.data(), count, ema_spec);
+                    }
+
+                    if (ImPlot::IsPlotHovered() && count > 0) {
+                        const ImPlotPoint mouse_pt = ImPlot::GetPlotMousePos();
+                        const auto it = std::lower_bound(iters.begin(), iters.end(), static_cast<float>(mouse_pt.x));
+                        size_t idx = static_cast<size_t>(std::distance(iters.begin(), it));
+                        if (idx >= iters.size())
+                            idx = iters.size() - 1;
+                        const ImVec2 px = ImPlot::PlotToPixels(ImPlotPoint(iters[idx], vals[idx]));
+                        const ImVec2 plot_pos = ImPlot::GetPlotPos();
+                        const ImVec2 plot_sz = ImPlot::GetPlotSize();
+                        ImPlot::GetPlotDrawList()->AddLine(
+                            ImVec2(px.x, plot_pos.y),
+                            ImVec2(px.x, plot_pos.y + plot_sz.y),
+                            IM_COL32(255, 255, 255, 70), 1.0f);
+                        const float ema_v = (idx < ema_vals.size()) ? ema_vals[idx] : vals[idx];
+                        ImGui::SetTooltip("步数: %.0f\nLoss: %.5f\nEMA: %.5f", iters[idx], vals[idx], ema_v);
+                    }
+                    ImPlot::EndPlot();
+                }
+            }
+            ImGui::EndChild();
+            ImGui::PopStyleColor();
+        } else if (show_model_card) {
+            const auto ms = ctx.session.modelSummary();
+            ImGui::PushStyleColor(ImGuiCol_ChildBg, theme::colors::kBgElevated);
+            ImGui::BeginChild("##ModelSummaryCard", ImVec2(-1.0f, -1.0f), ImGuiChildFlags_Borders);
+            {
+                theme::statusBadge(ms.is_point_cloud ? "点云已加载" : "模型已加载", theme::colors::kInfo);
+                const float card_w = ImGui::GetContentRegionAvail().x;
+                const float kpi_gap = ui_style.ItemSpacing.x * 0.75f;
+                const float tile_w = (card_w - kpi_gap) * 0.5f;
+                const std::string cnt_s = theme::formatCount(ms.splat_count);
+                const std::string sh_s = ms.is_point_cloud ? "点云 (RGB)" : std::format("SH {}", ms.sh_degree);
+                theme::kpiTile(ms.is_point_cloud ? "点云点数" : "高斯点数",
+                               cnt_s.c_str(), ctx.fonts.mono, theme::colors::kTextPrimary, tile_w);
+                ImGui::SameLine(0.0f, kpi_gap);
+                theme::kpiTile("阶数 / 类型", sh_s.c_str(), ctx.fonts.mono, theme::colors::kTextSecondary, tile_w);
+
+                const float btn_w = (card_w - kpi_gap) * 0.5f;
+                ImGui::BeginDisabled(!ctx.session.hasSplats() || exp_st.active);
+                if (theme::iconTextButton("导出 PLY", theme::IconType::Export, ImVec2(btn_w, 0.0f))) {
+                    if (auto dst = D3D11Host::pickSaveFile(
+                            ctx.host.hwnd(), L"导出 3DGS PLY", L"PLY 点云/高斯 (*.ply)", L"*.ply", L"ply", L"splat.ply");
+                        !dst.empty()) {
+                        std::string err;
+                        if (!ctx.session.startExportPly(dst, err))
+                            ctx.banner_error = err;
+                    }
+                }
+                ImGui::EndDisabled();
+                ImGui::SameLine(0.0f, kpi_gap);
+                ImGui::BeginDisabled(!ctx.viewport_tex.valid());
+                if (theme::iconTextButton("保存截图", theme::IconType::Camera, ImVec2(btn_w, 0.0f))) {
+                    if (auto dst = D3D11Host::pickSaveFile(
+                            ctx.host.hwnd(), L"保存当前视口截图", L"PNG 图像 (*.png)", L"*.png", L"png", L"screenshot.png");
+                        !dst.empty()) {
+                        std::string err;
+                        if (ctx.viewport_bridge.saveScreenshotPng(ctx.viewport_tex, dst, err)) {
+                            ctx.showToast("已保存截图: " + lfs::core::path_to_utf8(dst), ImGui::GetTime());
+                        } else {
+                            ctx.banner_error = err;
+                        }
+                    }
+                }
+                ImGui::EndDisabled();
+            }
+            ImGui::EndChild();
+            ImGui::PopStyleColor();
+        }
+
+        if (request_reset_modal) {
+            ImGui::OpenPopup("确认重置训练##ConfirmReset");
+        }
+        ImGui::SetNextWindowPos(vp->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+        if (ImGui::BeginPopupModal("确认重置训练##ConfirmReset", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+            ImGui::TextWrapped("确定要重置当前训练吗？\n当前已完成 %d / %d 步训练，重置后进度将被清空并重新加载数据集。",
+                               st.iteration, st.total_iterations);
+            ImGui::Spacing();
+            const float modal_btn_w = 110.0f * dpi_scale;
+            if (ImGui::Button("取消", ImVec2(modal_btn_w, 0.0f))) {
+                ImGui::CloseCurrentPopup();
+            }
+            ImGui::SameLine();
+            theme::pushDangerButtonColors();
+            if (ImGui::Button("确认重置", ImVec2(modal_btn_w, 0.0f))) {
+                ctx.resetTraining();
+                ImGui::CloseCurrentPopup();
+            }
+            theme::popButtonColors();
+            ImGui::EndPopup();
+        }
+
+        ImGui::GetWindowDrawList()->AddLine(
+            ImVec2(vp->Pos.x + cur_sidebar_w - 1.0f, body_y),
+            ImVec2(vp->Pos.x + cur_sidebar_w - 1.0f, body_y + body_h),
+            hairline_col, 1.0f);
+        ImGui::End();
+        ImGui::PopStyleVar();
+        ImGui::PopStyleColor();
+
+        // Sidebar vertical splitter handle
+        if (ctx.sidebar_open) {
+            const float splitter_w = 4.0f;
+            ImGui::SetNextWindowPos(ImVec2(vp->Pos.x + cur_sidebar_w - splitter_w * 0.5f, body_y));
+            ImGui::SetNextWindowSize(ImVec2(splitter_w, body_h));
+            ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
+            ImGui::Begin("##SidebarSplit", nullptr,
+                         ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
+                             ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoSavedSettings);
+            ImGui::InvisibleButton("##SplitDrag", ImVec2(splitter_w, body_h));
+            if (ImGui::IsItemHovered() || ImGui::IsItemActive())
+                ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
+            if (ImGui::IsItemActive())
+                ctx.sidebar_width = std::clamp(ctx.sidebar_width + ImGui::GetIO().MouseDelta.x / dpi_scale, 280.0f, 500.0f);
+            ImGui::End();
+            ImGui::PopStyleVar();
+        }
+    }
+
+} // namespace lfs::gui

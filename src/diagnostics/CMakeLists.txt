@@ -2,14 +2,12 @@
 #
 # SPDX-License-Identifier: GPL-3.0-or-later
 
-add_library(lfs_diagnostics SHARED
+add_library(lfs_diagnostics STATIC
     vram_profiler.cpp
     vram_ledger_model.cpp
-    vram_owner_model.cpp
-    vram_timeline.cpp
 )
 
-target_compile_definitions(lfs_diagnostics PRIVATE LFS_DIAGNOSTICS_EXPORTS)
+target_compile_definitions(lfs_diagnostics PUBLIC LFS_STATIC_BUILD)
 
 target_include_directories(lfs_diagnostics
     PUBLIC
@@ -31,18 +29,4 @@ set_target_properties(lfs_diagnostics PROPERTIES
     POSITION_INDEPENDENT_CODE ON
     CXX_VISIBILITY_PRESET hidden
     VISIBILITY_INLINES_HIDDEN ON
-    LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}
-    RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}
 )
-
-get_property(_IS_MULTI_CONFIG GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
-if(WIN32 AND _IS_MULTI_CONFIG)
-    set_target_properties(lfs_diagnostics PROPERTIES
-        LIBRARY_OUTPUT_DIRECTORY                ${CMAKE_BINARY_DIR}/$<CONFIG>
-        RUNTIME_OUTPUT_DIRECTORY                ${CMAKE_BINARY_DIR}/$<CONFIG>
-        RUNTIME_OUTPUT_DIRECTORY_DEBUG          ${CMAKE_BINARY_DIR}/Debug
-        RUNTIME_OUTPUT_DIRECTORY_RELEASE        ${CMAKE_BINARY_DIR}/Release
-        RUNTIME_OUTPUT_DIRECTORY_RELWITHDEBINFO ${CMAKE_BINARY_DIR}/RelWithDebInfo
-        RUNTIME_OUTPUT_DIRECTORY_MINSIZEREL     ${CMAKE_BINARY_DIR}/MinSizeRel
-    )
-endif()

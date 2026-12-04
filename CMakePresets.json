@@ -9,7 +9,7 @@
     {
       "name": "build",
       "displayName": "Build",
-      "description": "Release build of LichtFeld-Slim (Win32/D3D11/ImGui + CUDA rasterizer), one locally detected CUDA architecture, tests off, compiler cache on",
+      "description": "Release build of LichtFeld-Slim with default GUI settings, one locally detected CUDA architecture, tests off, compiler cache on",
       "generator": "Ninja",
       "binaryDir": "${sourceDir}/build",
       "cacheVariables": {
@@ -30,16 +30,6 @@
       }
     },
     {
-      "name": "trainer",
-      "displayName": "Trainer only",
-      "description": "Release build of the headless geosun_3dgs_train executable only: no GUI or ImGui/ImPlot packages",
-      "inherits": "build",
-      "binaryDir": "${sourceDir}/build-trainer",
-      "cacheVariables": {
-        "LFS_TRAINER_ONLY": "ON"
-      }
-    },
-    {
       "name": "release-only-base",
       "hidden": true,
       "inherits": "build",
@@ -51,7 +41,7 @@
     {
       "name": "windows-release",
       "displayName": "Windows x64 Release (Release-only dependencies)",
-      "description": "Native Windows x64 Release build with Release-only target and host dependencies; keeps build/ and build-debug/ intact",
+      "description": "Native Windows x64 Release build of LichtFeld-Slim with GUI enabled and Release-only dependencies",
       "inherits": "release-only-base",
       "condition": {
         "type": "equals",
@@ -60,7 +50,8 @@
       },
       "cacheVariables": {
         "VCPKG_TARGET_TRIPLET": "x64-windows",
-        "VCPKG_HOST_TRIPLET": "x64-windows"
+        "VCPKG_HOST_TRIPLET": "x64-windows",
+        "LFS_ENABLE_GUI": "ON"
       }
     },
     {
@@ -73,18 +64,19 @@
       }
     },
     {
-      "name": "windows-trainer",
-      "displayName": "Windows x64 Trainer only (Release-only dependencies)",
-      "description": "Headless geosun_3dgs_train only, reusing the windows-release dependency profile without GUI dependencies",
+      "name": "windows-headless",
+      "displayName": "Windows x64 Headless (Release-only dependencies)",
+      "description": "Headless LichtFeld-Slim build without GUI dependencies, reusing the windows-release dependency profile",
       "inherits": "windows-release",
+      "binaryDir": "${sourceDir}/build-windows-headless",
       "cacheVariables": {
-        "LFS_TRAINER_ONLY": "ON"
+        "LFS_ENABLE_GUI": "OFF"
       }
     },
     {
       "name": "linux-release",
       "displayName": "Linux x64 Release (Release-only dependencies)",
-      "description": "Native Linux x64 Release build with Release-only target and host dependencies; keeps build/ and build-debug/ intact",
+      "description": "Native Linux x64 Release headless build of LichtFeld-Slim with Release-only target and host dependencies",
       "inherits": "release-only-base",
       "condition": {
         "type": "equals",
@@ -93,16 +85,18 @@
       },
       "cacheVariables": {
         "VCPKG_TARGET_TRIPLET": "x64-linux",
-        "VCPKG_HOST_TRIPLET": "x64-linux"
+        "VCPKG_HOST_TRIPLET": "x64-linux",
+        "LFS_ENABLE_GUI": "OFF"
       }
     },
     {
       "name": "linux-relwithdebinfo",
       "displayName": "Linux x64 RelWithDebInfo (Release-only dependencies)",
-      "description": "Optimized Linux x64 application with debug information, reusing the linux-release dependency profile",
+      "description": "Optimized Linux x64 headless LichtFeld-Slim build with debug information, reusing the linux-release dependency profile",
       "inherits": "linux-release",
       "cacheVariables": {
-        "CMAKE_BUILD_TYPE": "RelWithDebInfo"
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "LFS_ENABLE_GUI": "OFF"
       }
     }
   ],
@@ -115,11 +109,6 @@
     {
       "name": "debug",
       "configurePreset": "debug",
-      "jobs": 6
-    },
-    {
-      "name": "trainer",
-      "configurePreset": "trainer",
       "jobs": 6
     },
     {
@@ -143,8 +132,8 @@
       "jobs": 6
     },
     {
-      "name": "windows-trainer",
-      "configurePreset": "windows-trainer",
+      "name": "windows-headless",
+      "configurePreset": "windows-headless",
       "condition": {
         "type": "equals",
         "lhs": "${hostSystemName}",

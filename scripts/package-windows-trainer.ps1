@@ -36,10 +36,10 @@ foreach ($path in @($destination, $stage, $archive, $stagedArchive, $checksum, $
 }
 
 $cache = Get-Content -Raw -LiteralPath (Join-Path $build 'CMakeCache.txt')
-if ($cache -notmatch '(?m)^LFS_TRAINER_ONLY:BOOL=ON\r?$' -or
+if ($cache -notmatch '(?m)^LFS_ENABLE_GUI:BOOL=OFF\r?$' -or
     $cache -notmatch '(?m)^CMAKE_BUILD_TYPE:STRING=Release\r?$' -or
     $cache -notmatch '(?m)^CMAKE_CUDA_ARCHITECTURES:STRING=(80-virtual(;[0-9]+-real)*)\r?$') {
-    throw 'Build the windows-trainer preset with BUILD_CUDA_PTX_ONLY=ON and BUILD_CUDA_MIN_SM=80 first.'
+    throw 'Build the windows-release preset with -DLFS_ENABLE_GUI=OFF, BUILD_CUDA_PTX_ONLY=ON, and BUILD_CUDA_MIN_SM=80 first.'
 }
 $null = $cache -match '(?m)^CMAKE_CUDA_ARCHITECTURES:STRING=([^\r\n]+)'
 $architectures = $Matches[1]
@@ -58,9 +58,14 @@ if ($header -notmatch 'GIT_TAGGED_VERSION "([^"]+)"') { throw 'Missing trainer b
 $version = $Matches[1]
 
 New-Item -ItemType Directory -Path $stage | Out-Null
-& cmake --install $build --config Release --component trainer-runtime --prefix $stage
+& cmake --install $build --config Release --component runtime --prefix $stage
 if ($LASTEXITCODE -ne 0) { throw "Trainer install failed. Staged files are in $stage" }
-if (-not (Test-Path -LiteralPath (Join-Path $stage 'bin/geosun_3dgs_train.exe') -PathType Leaf)) {
+$slimExe = Join-Path $stage 'bin/LichtFeld-Slim.exe'
+$trainerExe = Join-Path $stage 'bin/geosun_3dgs_train.exe'
+if (Test-Path -LiteralPath $slimExe -PathType Leaf) {
+    Move-Item -LiteralPath $slimExe -Destination $trainerExe -Force
+}
+if (-not (Test-Path -LiteralPath $trainerExe -PathType Leaf)) {
     throw 'Trainer install did not produce bin/geosun_3dgs_train.exe.'
 }
 New-Item -ItemType Directory -Path (Join-Path $stage 'config') | Out-Null

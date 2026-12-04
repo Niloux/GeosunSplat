@@ -12,14 +12,12 @@ set(LFS_CORE_CUDA_SOURCES
     exportable_storage.cpp
     lanczos_resize/lanczos_resize.cu
     undistort/undistort.cu
-    kernels/selection_ops.cu
     kernels/splat_transform.cu
     kernels/sh_layout.cu
     kernels/initial_scales.cu
     kernels/image_quantize.cu
     kernels/mask_normalization.cu
     sh_value_quant_kernels.cu
-    tensor_debug.cu
 )
 
 add_library(lfs_core_cuda STATIC ${LFS_CORE_CUDA_SOURCES})
@@ -45,8 +43,10 @@ target_link_libraries(lfs_core_cuda
         lfs_diagnostics
         spdlog::spdlog
         glm::glm
-        OpenMP::OpenMP_CXX
 )
+if(OpenMP_CXX_FOUND)
+    target_link_libraries(lfs_core_cuda PUBLIC OpenMP::OpenMP_CXX)
+endif()
 
 set_target_properties(lfs_core_cuda PROPERTIES
     CUDA_STANDARD 20
@@ -64,7 +64,7 @@ target_compile_options(lfs_core_cuda PRIVATE
 )
 
 # Windows: Disable fmt Unicode check for CUDA files
-target_compile_definitions(lfs_core_cuda PRIVATE LFS_CORE_EXPORTS)
+target_compile_definitions(lfs_core_cuda PUBLIC LFS_STATIC_BUILD)
 if(MSVC)
     target_compile_definitions(lfs_core_cuda PRIVATE
         $<$<COMPILE_LANGUAGE:CUDA>:FMT_UNICODE=0>

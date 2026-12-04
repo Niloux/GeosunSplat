@@ -1,0 +1,168 @@
+/* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
+ *
+ * SPDX-License-Identifier: GPL-3.0-or-later */
+
+#include "app/runtime_context.hpp"
+
+#include "control/command_api.hpp"
+#include "core/crash_handler.hpp"
+#include "core/cuda_error.hpp"
+#include "core/cuda_version.hpp"
+#include "core/environment.hpp"
+#include "core/event_bridge/command_center_bridge.hpp"
+#include "core/image_loader.hpp"
+#include "core/logger.hpp"
+#include "core/nn/weight_file.hpp"
+#include "core/path_utils.hpp"
+#include "core/session_breadcrumb.hpp"
+#include "io/cache_image_loader.hpp"
+#include "training/trainer.hpp"
+
+#include <cuda_runtime.h>
+
+#include <cstdlib>
+#include <format>
+#include <utility>
+
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
+
+namespace lfs::app {
+
+    std::string GpuPreflightResult::display_label() const {
+        const std::string& name = device_name.empty() ? std::string("CUDA GPU") : device_name;
+        const double gb = static_cast<double>(total_mem_bytes) / (1024.0 * 1024.0 * 1024.0);
+        return std::format("{} ({:.1f} GB)", name, gb);
+    }
+
+    void apply_process_tuning() {
+#ifdef _WIN32
+        if (!lfs::core::environment::value("CUDA_MODULE_LOADING")) {
+            _putenv_s("CUDA_MODULE_LOADING", "LAZY");
+        }
+#else
+        setenv("CUDA_MODULE_LOADING", "LAZY", /*overwrite=*/0);
+#endif
+#ifdef __GLIBC__
+        if (std::getenv("MALLOC_ARENA_MAX") == nullptr) {
+            (void)mallopt(M_ARENA_MAX, 4);
+        }
+#endif
+    }
+
+    void initialize_process_diagnostics() {
+        lfs::core::install_crash_handlers();
+        lfs::core::record_session_start();
+        lfs::core::initialize_cuda_diagnostics();
+    }
+
+    GpuPreflightResult preflight_gpu(const int min_sm) {
+        GpuPreflightResult result;
+        const auto info = lfs::core::check_cuda_version();
+        if (info.query_failed) {
+            LOG_WARN("Failed to query CUDA driver version");
+        } else {
+            LOG_INFO("CUDA driver version: {}.{}", info.major, info.minor);
+            if (!info.supported) {
+                result.error = std::format(
+                    "CUDA {}.{} is too old; requires CUDA 12.8 or newer (NVIDIA driver 570 or newer)",
+                    info.major, info.minor);
+                LOG_ERROR("{}", result.error);
+                return result;
+            }
+        }
+
+        cudaDeviceProp prop{};
+        if (const cudaError_t err = cudaGetDeviceProperties(&prop, 0); err != cudaSuccess) {
+            result.error = std::format("No usable NVIDIA GPU found ({})", cudaGetErrorString(err));
+            LOG_ERROR("{}", result.error);
+            return result;
+        }
+
+        result.device_name = prop.name;
+        result.total_mem_bytes = prop.totalGlobalMem;
+        result.sm_major = prop.major;
+        result.sm_minor = prop.minor;
+
+        LOG_INFO("GPU: {} (SM {}.{}, {} MB)", prop.name, prop.major, prop.minor,
+                 prop.totalGlobalMem / (1024 * 1024));
+
+        if (const int device_sm = prop.major * 10 + prop.minor; device_sm < min_sm) {
+            result.error = std::format(
+                "GPU {} has compute capability {}.{}, below the {}.{} this build requires",
+                prop.name, prop.major, prop.minor, min_sm / 10, min_sm % 10);
+            LOG_ERROR("{}", result.error);
+            return result;
+        }
+
+        result.ok = true;
+        return result;
+    }
+
+    void install_image_loader(const bool use_cpu_memory) {
+        lfs::io::CacheLoader::getInstance(use_cpu_memory);
+        lfs::core::set_image_loader([](const lfs::core::ImageLoadParams& p) {
+            return lfs::io::CacheLoader::getInstance().load_cached_image(
+                p.path,
+                {.resize_factor = p.resize_factor,
+                 .max_width = p.max_width,
+                 .cuda_stream = p.stream,
+                 .output_uint8 = p.output_uint8,
+                 .skip_blob_cache = p.skip_blob_cache,
+                 .mask_grayscale = p.mask_grayscale,
+                 .mask_nearest = p.mask_nearest});
+        });
+    }
+
+    void initialize_training_runtime() {
+        lfs::event::CommandCenterBridge::instance().set(&lfs::training::CommandCenter::instance());
+    }
+
+    std::optional<std::filesystem::path> lpips_weights_from_environment() {
+        if (const auto path = lfs::core::environment::value("GEOSUN_LPIPS_WEIGHTS")) {
+            return lfs::core::utf8_to_path(*path);
+        }
+        if (const auto path = lfs::core::environment::value("LFS_LPIPS_WEIGHTS")) {
+            return lfs::core::utf8_to_path(*path);
+        }
+        LOG_WARN("LPIPS unavailable: set GEOSUN_LPIPS_WEIGHTS or LFS_LPIPS_WEIGHTS to the weights file");
+        return std::nullopt;
+    }
+
+    void configure_lpips_preparer(lfs::training::Trainer& trainer,
+                                  const lfs::core::param::TrainingParameters& params) {
+        if (!params.optimization.enable_eval) {
+            return;
+        }
+        trainer.set_lpips_weights_preparer([]() -> std::optional<lfs::core::nn::WeightFile> {
+            const auto path = lpips_weights_from_environment();
+            if (!path) {
+                return std::nullopt;
+            }
+            auto weights = lfs::core::nn::WeightFile::open(*path);
+            if (weights) {
+                return std::move(*weights);
+            }
+            LOG_WARN("LPIPS unavailable: {}", weights.error().detail());
+            return std::nullopt;
+        });
+    }
+
+    lfs::core::param::TrainingParameters default_training_parameters() {
+        lfs::core::param::TrainingParameters params;
+        params.optimization = lfs::core::param::OptimizationParameters::mrnf_defaults();
+        params.optimization.gut = true;
+        params.optimization.pose_opt = false;
+        return params;
+    }
+
+    [[noreturn]] void teardown_and_exit(const int exit_code, const bool clean_exit) {
+        lfs::core::teardown_gpu_before_exit();
+        if (clean_exit) {
+            lfs::core::mark_clean_exit();
+        }
+        lfs::core::flush_and_exit(exit_code);
+    }
+
+} // namespace lfs::app

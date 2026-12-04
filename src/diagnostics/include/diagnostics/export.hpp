@@ -5,10 +5,14 @@
 #pragma once
 
 #ifdef _WIN32
+#ifdef LFS_STATIC_BUILD
+#define LFS_DIAGNOSTICS_API
+#else
 #ifdef LFS_DIAGNOSTICS_EXPORTS
 #define LFS_DIAGNOSTICS_API __declspec(dllexport)
 #else
 #define LFS_DIAGNOSTICS_API __declspec(dllimport)
+#endif
 #endif
 #else
 #define LFS_DIAGNOSTICS_API __attribute__((visibility("default")))

@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 # ============================================================================
-# core module - LibTorch-free core + tensor library (SHARED)
+# core module - LibTorch-free core + tensor library (STATIC)
 # ============================================================================
 
 # OpenMP for tensor & core_cuda multi-threaded operations
@@ -17,10 +17,10 @@ add_subdirectory(nn)
 # Core CUDA library (STATIC, linked privately)
 add_subdirectory(cuda)
 
-# Event bridge shared library
+# Event bridge static library
 add_subdirectory(event_bridge)
 
-# Logger shared library (leaf dep, breaks lfs_core ↔ lfs_event_bridge cycle)
+# Logger static library (leaf dep, breaks lfs_core ↔ lfs_event_bridge cycle)
 add_subdirectory(logger)
 
 # Tensor C++ sources (merged from src/core/tensor/)
@@ -59,7 +59,6 @@ set(TENSOR_SOURCES
 
 # Core module sources
 set(CORE_SOURCES
-        abi.cpp
         alloc_counter.cpp
         crash_handler.cpp
         cuda_error.cpp
@@ -69,18 +68,13 @@ set(CORE_SOURCES
         error_bus.cpp
         exif.cpp
         error_envelope.cpp
-        error_latch.cpp
         error_reporter.cpp
-        guarded_task.cpp
-        host_metrics.cpp
         failure_report.cpp
         cuda/memory_arena_owner.cpp
         cuda/vmm_device_buffer.cpp
         memory_pressure.cpp
         memory_domain.cpp
-        operator_callbacks.cpp
         animatable_property.cpp
-        argument_parser.cpp
         camera.cpp
         camera_views.cpp
         checkpoint_format.cpp
@@ -94,32 +88,23 @@ set(CORE_SOURCES
         parameters.cpp
         property_registry.cpp
         provenance.cpp
-        reactive_store.cpp
         scene.cpp
         skybox_shell.cpp
         session_breadcrumb.cpp
         uuid.cpp
         splat_data.cpp
-        splat_data_mirror.cpp
-        splat_data_mirror_centroid.cu
         splat_data_transform.cpp
         splat_exportable_storage.cpp
         sh_value_quant.cpp
         shareable_allocation_limit.cpp
-        tensor_debug.cpp
         mesh_data.cpp
         system_info.cpp
         user_paths.cpp
-        persisted_settings.cpp
-        legacy_settings_migration.cpp
 )
 
-add_library(lfs_core SHARED ${CORE_SOURCES} ${TENSOR_SOURCES})
+add_library(lfs_core STATIC ${CORE_SOURCES} ${TENSOR_SOURCES})
 
-add_dependencies(lfs_core lfs_core_abi_stamp)
-target_include_directories(lfs_core BEFORE PRIVATE "${LFS_CORE_ABI_INCLUDE_DIR}")
-
-target_compile_definitions(lfs_core PRIVATE LFS_CORE_EXPORTS)
+target_compile_definitions(lfs_core PUBLIC LFS_STATIC_BUILD)
 
 target_include_directories(lfs_core
     PUBLIC
@@ -149,10 +134,9 @@ target_link_libraries(lfs_core
         CUDA::curand
         spdlog::spdlog
     PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,lfs_core_cuda>
+        lfs_core_cuda
         lfs_tensor_kernels
         lfs_nn_kernels
-        taywee::args
         JPEG::JPEG
         PNG::PNG
         TIFF::TIFF
@@ -188,7 +172,6 @@ if(MSVC)
     target_compile_definitions(lfs_core PRIVATE _USE_MATH_DEFINES NOMINMAX
         $<$<COMPILE_LANGUAGE:CUDA>:FMT_UNICODE=0>
     )
-    target_link_options(lfs_core PRIVATE /ignore:4217)
 else()
     # Release binaries and compiler-cache entries must not depend on the build
     # host's CPU. Keep the explicit AVX2/FMA baseline below instead of enabling
@@ -212,11 +195,6 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
         )
         target_compile_definitions(lfs_core PRIVATE HAS_AVX2_SUPPORT)
     endif()
-
-    # The splat simplifier is sensitive to tiny FP contraction differences.
-    set_source_files_properties(
-        ${CMAKE_CURRENT_SOURCE_DIR}/splat_simplify.cpp
-        PROPERTIES COMPILE_OPTIONS "-ffp-contract=off;-fno-tree-vectorize;-fno-unsafe-math-optimizations;-frounding-math;-ffloat-store;-fexcess-precision=standard$<$<BOOL:${COMPILER_SUPPORTS_AVX2}>:;-mno-fma;-mno-avx2>")
 endif()
 
 # Visibility: hide by default, export only LFS_CORE_API symbols
@@ -231,28 +209,14 @@ set_target_properties(lfs_core PROPERTIES
     EXPORT_COMPILE_COMMANDS ON
     CXX_VISIBILITY_PRESET hidden
     VISIBILITY_INLINES_HIDDEN ON
-    LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}
-    RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}
-    DEBUG_POSTFIX d
 )
-get_property(_IS_MULTI_CONFIG GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
-if(WIN32 AND _IS_MULTI_CONFIG)
-    set_target_properties(lfs_core PROPERTIES
-        LIBRARY_OUTPUT_DIRECTORY              ${CMAKE_BINARY_DIR}/$<CONFIG>
-        RUNTIME_OUTPUT_DIRECTORY              ${CMAKE_BINARY_DIR}/$<CONFIG>
-        RUNTIME_OUTPUT_DIRECTORY_DEBUG        ${CMAKE_BINARY_DIR}/Debug
-        RUNTIME_OUTPUT_DIRECTORY_RELEASE      ${CMAKE_BINARY_DIR}/Release
-        RUNTIME_OUTPUT_DIRECTORY_RELWITHDEBINFO ${CMAKE_BINARY_DIR}/RelWithDebInfo
-        RUNTIME_OUTPUT_DIRECTORY_MINSIZEREL   ${CMAKE_BINARY_DIR}/MinSizeRel
-    )
-endif()
 
 # Allocation profiling
 target_compile_definitions(lfs_core PUBLIC
     LFS_ALLOCATION_PROFILING_ENABLED=$<BOOL:${LFS_ENABLE_ALLOCATION_PROFILING}>)
 
 message(STATUS "+------------------------------------------------------------------+")
-message(STATUS "|  lfs_core - Core + Tensor Library (SHARED)                       |")
+message(STATUS "|  lfs_core - Core + Tensor Library (STATIC)                       |")
 message(STATUS "+------------------------------------------------------------------+")
 message(STATUS "  - Namespace: lfs::core")
 message(STATUS "  - Includes: tensor, core utilities, parameters, splat data")

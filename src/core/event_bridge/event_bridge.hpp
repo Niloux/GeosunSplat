@@ -12,10 +12,14 @@
 #include <vector>
 
 #ifdef _WIN32
+#ifdef LFS_STATIC_BUILD
+#define LFS_BRIDGE_API
+#else
 #ifdef LFS_EVENT_BRIDGE_EXPORTS
 #define LFS_BRIDGE_API __declspec(dllexport)
 #else
 #define LFS_BRIDGE_API __declspec(dllimport)
+#endif
 #endif
 #else
 #define LFS_BRIDGE_API __attribute__((visibility("default")))

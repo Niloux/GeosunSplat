@@ -20,24 +20,20 @@ file(GLOB_RECURSE LFS_VCPKG_OVERLAY_FILES CONFIGURE_DEPENDS LIST_DIRECTORIES FAL
     "${CMAKE_CURRENT_SOURCE_DIR}/.github/overlays/*")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${LFS_VCPKG_OVERLAY_FILES})
 
-# Trainer-only builds produce just the headless lfs_train executable: no GUI,
-# Python, video, MCP/TCP or MoGe preprocessing, and none of their vcpkg packages.
-option(LFS_TRAINER_ONLY "Build only the headless lfs_train executable without GUI, Python and video dependencies" OFF)
-if(LFS_TRAINER_ONLY)
-    if(BUILD_TESTS OR BUILD_TRAINING_TESTS OR BUILD_UNICODE_TEST_ONLY)
-        message(FATAL_ERROR "LFS_TRAINER_ONLY cannot be combined with the test options; use a regular build directory for tests")
-    endif()
-    if(BUILD_PORTABLE)
-        message(FATAL_ERROR "LFS_TRAINER_ONLY does not support BUILD_PORTABLE")
-    endif()
-    # The GUI dependency set is the manifest's default "gui" feature.
-    set(VCPKG_MANIFEST_NO_DEFAULT_FEATURES ON CACHE BOOL "" FORCE)
+set(_lfs_enable_gui_default OFF)
+if(CMAKE_HOST_WIN32 AND NOT (DEFINED CMAKE_SYSTEM_NAME AND NOT CMAKE_SYSTEM_NAME STREQUAL "Windows"))
+    set(_lfs_enable_gui_default ON)
 endif()
+option(LFS_ENABLE_GUI "Build the Win32/D3D11/ImGui graphical interface (WIN32 only)" ${_lfs_enable_gui_default})
+unset(_lfs_enable_gui_default)
 
-# Keep test-only packages out of the application dependency graph. Command-line
-# cache values are visible before project(), when the vcpkg toolchain resolves
-# manifest features.
-list(REMOVE_ITEM VCPKG_MANIFEST_FEATURES tests)
+# Keep GUI and test-only packages explicit in the manifest feature set.
+# Command-line cache values are visible before project(), when the vcpkg
+# toolchain resolves manifest features.
+list(REMOVE_ITEM VCPKG_MANIFEST_FEATURES gui tests)
+if(LFS_ENABLE_GUI)
+    list(APPEND VCPKG_MANIFEST_FEATURES gui)
+endif()
 if(BUILD_TESTS OR BUILD_TRAINING_TESTS OR BUILD_UNICODE_TEST_ONLY)
     list(APPEND VCPKG_MANIFEST_FEATURES tests)
 endif()
@@ -102,6 +98,10 @@ lfs_validate_vcpkg_profile()
 
 project(LichtFeld-Studio VERSION 0.5.5 LANGUAGES CUDA CXX C)
 
+if(LFS_ENABLE_GUI AND NOT WIN32)
+    message(FATAL_ERROR "LFS_ENABLE_GUI is only supported on Windows (Win32/D3D11)")
+endif()
+
 if(WIN32)
     # Public headers can include windows.h in consumers such as the test targets.
     add_compile_definitions(NOMINMAX)
@@ -109,19 +109,12 @@ if(WIN32)
 endif()
 include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/WindowsVersionResource.cmake")
 
-if(WIN32 AND LFS_TRAINER_ONLY)
-    set(GEOSUN_TRAINER_BUILD ON)
-    set(LFS_PRODUCT_NAME "Geosun 3DGS Trainer")
-    set(LFS_PRODUCT_COMMAND "geosun_3dgs_train")
-    set(LFS_USER_DIRECTORY ".geosun-3dgs-trainer")
-    set(LFS_LOG_FILENAME "geosun-3dgs-trainer.log")
-else()
-    set(LFS_PRODUCT_NAME "LichtFeld Studio")
-    set(LFS_PRODUCT_COMMAND "lichtfeld-studio")
-    set(LFS_USER_DIRECTORY ".lichtfeld")
-    set(LFS_LOG_FILENAME "lichtfeld.log")
-endif()
+set(LFS_PRODUCT_NAME "LichtFeld Studio")
+set(LFS_PRODUCT_COMMAND "lichtfeld-studio")
+set(LFS_USER_DIRECTORY ".lichtfeld")
+set(LFS_LOG_FILENAME "lichtfeld.log")
 configure_file(cmake/product_identity.hpp.in include/product_identity.hpp @ONLY)
+add_compile_definitions(LFS_STATIC_BUILD)
 
 include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/SelectFastLinker.cmake")
 
@@ -208,30 +201,9 @@ option(BUILD_TESTS "Build tests" OFF)
 option(BUILD_TRAINING_TESTS "Build focused Torch-free CUDA training, rasterizer, and VRAM tests" OFF)
 option(BUILD_UNICODE_TEST_ONLY "Build only Unicode path tests (no CUDA runtime linkage)" OFF)
 option(LFS_FAST_COMPILE "Optimize measured slow C++ components for build speed instead of runtime speed (WIN32 only)" OFF)
-# Cannot catch MSVC-specific dllimport template issues in third-party DLLs (e.g. Rml::ObserverPtr).
-option(LFS_HIDDEN_SYMBOLS "Check Windows DLL export boundaries with hidden visibility on non-Windows" OFF)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
 include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/DeveloperOptions.cmake")
-
-# Keep immutable third-party archives outside individual build trees. A clean
-# configure still verifies each declared checksum and extracts into its own
-# tree, but it does not redownload hundreds of MiB already fetched locally.
-if(WIN32 AND DEFINED ENV{LOCALAPPDATA})
-    file(TO_CMAKE_PATH "$ENV{LOCALAPPDATA}/LichtFeldStudio/downloads" _lfs_download_cache_default)
-elseif(APPLE AND DEFINED ENV{HOME})
-    set(_lfs_download_cache_default "$ENV{HOME}/Library/Caches/LichtFeldStudio/downloads")
-elseif(DEFINED ENV{XDG_CACHE_HOME} AND NOT "$ENV{XDG_CACHE_HOME}" STREQUAL "")
-    set(_lfs_download_cache_default "$ENV{XDG_CACHE_HOME}/lichtfeld/downloads")
-elseif(DEFINED ENV{HOME})
-    set(_lfs_download_cache_default "$ENV{HOME}/.cache/lichtfeld/downloads")
-else()
-    set(_lfs_download_cache_default "${CMAKE_BINARY_DIR}/_downloads")
-endif()
-set(LFS_DOWNLOAD_CACHE_DIR "${_lfs_download_cache_default}" CACHE PATH
-    "Shared cache for checksum-pinned third-party download archives")
-file(MAKE_DIRECTORY "${LFS_DOWNLOAD_CACHE_DIR}")
-unset(_lfs_download_cache_default)
 
 # Add -rdynamic for backtrace symbol resolution
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
@@ -518,43 +490,6 @@ if(LichtFeld-Studio_CUDA_ARCH)
     set(CMAKE_CUDA_ARCHITECTURES "${LichtFeld-Studio_CUDA_ARCH}" CACHE STRING "CUDA architectures" FORCE)
 endif()
 
-# Create configuration header (static options)
-configure_file(
-        "${CMAKE_CURRENT_SOURCE_DIR}/cmake/config.h.in"
-        "${CMAKE_CURRENT_BINARY_DIR}/include/config.h"
-        @ONLY
-)
-
-# App/core ABI tripwire. Seed headers for IDEs and syntax checks at configure
-# time, then refresh before ABI consumers build without making core source/header
-# edits configure dependencies. Define this after the effective CUDA architecture
-# selection so the stamp represents the actual
-# target configuration. Each multi-config configuration gets its own header so
-# Debug and Release cannot race or overwrite each other.
-include(cmake/InitializeCoreAbiStamp.cmake)
-lfs_initialize_core_abi_stamps()
-add_custom_target(lfs_core_abi_stamp ALL
-    BYPRODUCTS "${LFS_CORE_ABI_HEADER}"
-    COMMAND ${CMAKE_COMMAND}
-        "-DLFS_SOURCE_DIR=${CMAKE_SOURCE_DIR}"
-        "-DLFS_CORE_ABI_TEMPLATE=${CMAKE_SOURCE_DIR}/cmake/lfs_core_abi_stamp.h.in"
-        "-DLFS_CORE_ABI_HEADER=${LFS_CORE_ABI_HEADER}"
-        "-DLFS_PROJECT_VERSION=${PROJECT_VERSION}"
-        "-DLFS_CONFIGURED_GIT_COMMIT_HASH_SHORT=${GIT_COMMIT_HASH_SHORT}"
-        "-DLFS_BUILD_CONFIG=$<CONFIG>"
-        "-DLFS_SYSTEM_NAME=${CMAKE_SYSTEM_NAME}"
-        "-DLFS_SIZEOF_VOID_P=${CMAKE_SIZEOF_VOID_P}"
-        "-DLFS_CXX_COMPILER_ID=${CMAKE_CXX_COMPILER_ID}"
-        "-DLFS_CXX_COMPILER_VERSION=${CMAKE_CXX_COMPILER_VERSION}"
-        "-DLFS_CUDA_COMPILER_ID=${CMAKE_CUDA_COMPILER_ID}"
-        "-DLFS_CUDA_COMPILER_VERSION=${CMAKE_CUDA_COMPILER_VERSION}"
-        "-DLFS_CUDA_ARCHITECTURES=${CMAKE_CUDA_ARCHITECTURES}"
-        "-DLFS_VCPKG_TARGET_TRIPLET=${VCPKG_TARGET_TRIPLET}"
-        -P "${CMAKE_SOURCE_DIR}/cmake/GenerateCoreAbiStamp.cmake"
-    COMMENT "Refreshing lfs_core ABI stamp"
-    VERBATIM
-)
-
 if(CMAKE_BUILD_TYPE STREQUAL "Debug")
     if(NOT MSVC)
         set(CMAKE_CXX_FLAGS_DEBUG "${CMAKE_CXX_FLAGS_DEBUG} -g -O0")
@@ -598,27 +533,25 @@ add_compile_definitions(
 # LIBRARY MODULES
 # =============================================================================
 add_subdirectory(src/diagnostics) # Shared diagnostics/profiling module
-add_subdirectory(src/core)       # Core module (lfs::core namespace)
-add_subdirectory(src/training)   # Training module (lfs::training namespace)
-add_subdirectory(src/io)         # I/O module (lfs::io namespace)
-add_subdirectory(src/geometry)   # Geometry utilities
-
-# =============================================================================
-# MAIN EXECUTABLES
-# =============================================================================
-
-if(LFS_TRAINER_ONLY)
-    add_subdirectory(src/train_cli)  # Headless lfs_train executable
-else()
-
-lfs_add_windows_version_resource(lfs_core "LichtFeld Slim core and tensor runtime")
-lfs_add_windows_version_resource(lfs_diagnostics "LichtFeld Slim diagnostics")
-lfs_add_windows_version_resource(lfs_logger "LichtFeld Slim logging")
-lfs_add_windows_version_resource(lfs_event_bridge "LichtFeld Slim event bridge")
+add_subdirectory(src/core)        # Core module (lfs::core namespace)
+add_subdirectory(src/training)    # Training module (lfs::training namespace)
+add_subdirectory(src/io)          # I/O module (lfs::io namespace)
+add_subdirectory(src/geometry)    # Geometry utilities
 
 if(TARGET lfs_core)
     add_dependencies(lfs_core lfs_git_version)
 endif()
+
+# =============================================================================
+# MAIN EXECUTABLE & RUNTIME DEPLOYMENT
+# =============================================================================
+include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/DeployRuntimeDeps.cmake")
+
+if(LFS_ENABLE_GUI)
+    add_subdirectory(src/gui)
+endif()
+
+add_subdirectory(src/app)
 
 if(LFS_FAST_COMPILE AND MSVC)
     function(lfs_enable_fast_cxx_compile target)
@@ -634,20 +567,15 @@ if(LFS_FAST_COMPILE AND MSVC)
         lfs_core
         lfs_training
         lfs_io
+        lfs_app
     )
         lfs_enable_fast_cxx_compile(${_lfs_fast_target})
     endforeach()
 endif()
 
-if(WIN32)
-    add_subdirectory(src/slim_gui)
-endif()
-
 if(MSVC AND TARGET LichtFeld-Slim)
     set_property(DIRECTORY ${CMAKE_SOURCE_DIR} PROPERTY VS_STARTUP_PROJECT LichtFeld-Slim)
 endif()
-
-endif() # NOT LFS_TRAINER_ONLY
 
 # =============================================================================
 # TESTING (Optional)
@@ -679,19 +607,15 @@ message(STATUS "  CUDA Standard: ${CMAKE_CUDA_STANDARD}")
 message(STATUS "  Tests: ${BUILD_TESTS}")
 message(STATUS "  Unicode Test Only: ${BUILD_UNICODE_TEST_ONLY}")
 message(STATUS "  Portable Build: ${BUILD_PORTABLE}")
-message(STATUS "  Trainer Only: ${LFS_TRAINER_ONLY}")
+message(STATUS "  GUI Enabled: ${LFS_ENABLE_GUI}")
 message(STATUS "===========================================")
 
 if(CMAKE_INSTALL_PREFIX_INITIALIZED_TO_DEFAULT)
     set(CMAKE_INSTALL_PREFIX "${CMAKE_BINARY_DIR}/install" CACHE PATH "" FORCE)
 endif()
 
-if(LFS_TRAINER_ONLY)
-    set(CMAKE_INSTALL_UCRT_LIBRARIES FALSE)
-    set(CMAKE_INSTALL_SYSTEM_RUNTIME_COMPONENT trainer-runtime)
-else()
-    set(CMAKE_INSTALL_UCRT_LIBRARIES TRUE)
-endif()
+set(CMAKE_INSTALL_UCRT_LIBRARIES FALSE)
+set(CMAKE_INSTALL_SYSTEM_RUNTIME_COMPONENT runtime)
 set(CMAKE_INSTALL_OPENMP_LIBRARIES TRUE)
 
 include(GNUInstallDirs)

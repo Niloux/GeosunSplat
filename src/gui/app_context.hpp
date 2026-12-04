@@ -1,0 +1,84 @@
+/* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
+ *
+ * SPDX-License-Identifier: GPL-3.0-or-later */
+
+#pragma once
+
+#include "cuda_renderer.hpp"
+#include "d3d11_host.hpp"
+#include "image_compare.hpp"
+#include "nav_camera.hpp"
+#include "params_panel.hpp"
+#include "theme.hpp"
+#include "ui_state.hpp"
+#include "viewport_bridge.hpp"
+
+#include "app/training_session.hpp"
+
+#include <cstddef>
+#include <filesystem>
+#include <string>
+
+namespace lfs::gui {
+
+    struct GuiAppContext {
+        lfs::app::TrainingSession& session;
+        ViewportBridge& viewport_bridge;
+        D3D11Host& host;
+        CudaViewportRenderer& renderer;
+        CudaD3D11Texture& viewport_tex;
+        NavCamera& nav;
+        RenderSettings& render_settings;
+        UiState& ui_state;
+        const theme::Fonts& fonts;
+        ParamsPanel& params_panel;
+        ImageComparePanel& compare_panel;
+        const std::string& gpu_label;
+
+        float frame_dt = 1.0f / 60.0f;
+        float dpi_scale = 1.0f;
+        lfs::app::TrainingStats stats{};
+        lfs::app::ExportStatus export_status{};
+        lfs::app::LoadingStatus loading_status{};
+
+        bool sidebar_open = true;
+        float sidebar_width = 340.0f;
+        float sidebar_anim = 1.0f;
+        int sidebar_tab = 0; // 0 = 训练参数, 1 = 视口与场景
+
+        bool log_drawer_open = false;
+        float log_drawer_height = 180.0f;
+        int log_filter_level = 0; // 0 = 全部, 1 = 警告, 2 = 错误
+        char log_search[128]{};
+        size_t last_seen_log_count = 0;
+        bool has_unread_warn = false;
+        bool has_unread_err = false;
+
+        bool show_gizmo = true;
+        bool show_hud = true;
+        bool show_shortcuts_modal = false;
+        bool gizmo_click_captured = false;
+
+        int main_tab = 0; // 0 = 3D 视口, 1 = 图像对比
+        int prev_main_tab = 0;
+        int last_render_w = 0;
+        int last_render_h = 0;
+        double last_render_ms = 0.0;
+        double last_full_render_ms = 0.0;
+        char cam_filter[128]{};
+
+        std::string banner_error;
+        std::string export_toast;
+        double export_toast_expire_sec = 0.0;
+        bool prev_export_active = false;
+        std::string last_window_title;
+
+        void openDataset(const std::filesystem::path& dir);
+        void openConfig(const std::filesystem::path& file);
+        void openFile(const std::filesystem::path& file);
+        bool startTraining();
+        bool resetTraining();
+        void showToast(const std::string& message, double now_sec);
+    };
+
+} // namespace lfs::gui

@@ -5,8 +5,6 @@
 #pragma once
 #include "core/error_envelope.hpp"
 #include "core/event_bridge/event_bridge.hpp"
-#include "core/extracted_frame.hpp"
-#include "core/side_dock.hpp"
 #include "core/uuid.hpp"
 #include "geometry/bounding_box.hpp"
 #include <cstdint>
@@ -116,9 +114,6 @@ namespace lfs::core {
             EVENT(ExecuteConsole, std::string command;);
             EVENT(GoToCamView, int cam_id;);
             EVENT(OpenCameraPreview, int cam_id;);
-            EVENT(OpenImagePreview, std::vector<std::filesystem::path> paths; std::filesystem::path weights;
-                  std::vector<ExtractedFrame> frames{}; std::filesystem::path video{};
-                  std::filesystem::path output{}; Uuid run{};);
             EVENT(PrepareTrainingFromScene, );
             EVENT(AddPLY, std::filesystem::path path; std::string name;);
             EVENT(RemovePLY, std::string name; bool keep_children = false;);
@@ -348,7 +343,6 @@ namespace lfs::core {
             EVENT(SplitPositionChanged, float position;);
             EVENT(FocusTrainingPanel, );
             EVENT(ToggleUI, );
-            EVENT(ToggleSideDock, SideDock side;);
             EVENT(RevealPanel, std::string id;);
             EVENT(ToggleFullscreen, );
             EVENT(ToggleVramHud, );

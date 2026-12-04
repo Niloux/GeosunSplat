@@ -1,0 +1,98 @@
+# SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
+#
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+find_package(imgui CONFIG REQUIRED)
+find_package(implot CONFIG REQUIRED)
+
+add_library(lfs_gui STATIC
+    app_context.hpp
+    app_context.cpp
+    cuda_renderer.hpp
+    cuda_renderer.cpp
+    cuda_renderer_kernels.cu
+    d3d11_host.hpp
+    d3d11_host.cpp
+    gui_entry.hpp
+    gui_entry.cpp
+    gui_helpers.hpp
+    gui_helpers.cpp
+    image_compare.hpp
+    image_compare.cpp
+    log_drawer.hpp
+    log_drawer.cpp
+    nav_camera.hpp
+    nav_camera.cpp
+    params_panel.hpp
+    params_panel.cpp
+    sidebar_panel.hpp
+    sidebar_panel.cpp
+    status_bar.hpp
+    status_bar.cpp
+    theme.hpp
+    theme.cpp
+    title_bar.hpp
+    title_bar.cpp
+    ui_state.hpp
+    ui_state.cpp
+    viewport_bridge.hpp
+    viewport_bridge.cpp
+    viewport_stage.hpp
+    viewport_stage.cpp
+)
+
+target_include_directories(lfs_gui
+    PUBLIC
+        ${CMAKE_SOURCE_DIR}/src
+    PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}
+        ${CMAKE_SOURCE_DIR}/src/core/include
+        ${CMAKE_SOURCE_DIR}/src/training
+        ${CMAKE_SOURCE_DIR}/src/io/include
+        ${CMAKE_SOURCE_DIR}/src/geometry/include
+        ${CUDAToolkit_INCLUDE_DIRS}
+)
+
+target_compile_definitions(lfs_gui PRIVATE
+    NOMINMAX
+    WIN32_LEAN_AND_MEAN
+    UNICODE
+    _UNICODE
+)
+
+target_compile_features(lfs_gui PRIVATE cxx_std_23)
+
+set_target_properties(lfs_gui PROPERTIES
+    CXX_STANDARD 23
+    CXX_STANDARD_REQUIRED ON
+    CUDA_STANDARD 20
+    CUDA_STANDARD_REQUIRED ON
+    CUDA_ARCHITECTURES "${LichtFeld-Studio_CUDA_ARCH}"
+    CUDA_SEPARABLE_COMPILATION OFF
+    POSITION_INDEPENDENT_CODE ON
+)
+
+target_compile_options(lfs_gui PRIVATE
+    $<$<COMPILE_LANGUAGE:CXX>:/W4>
+    $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CXX_COMPILER_ID:MSVC>,$<CONFIG:Debug>>:-O0 -g --extended-lambda --expt-relaxed-constexpr -Xcompiler=/utf-8>
+    $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CXX_COMPILER_ID:MSVC>,$<CONFIG:Release>>:-O3 -use_fast_math --extended-lambda --expt-relaxed-constexpr -Xcompiler=/DNDEBUG -Xcompiler=/utf-8>
+)
+
+target_link_libraries(lfs_gui
+    PUBLIC
+        lfs_app
+    PRIVATE
+        gsplat_backend_lfs
+        imgui::imgui
+        implot::implot
+        CUDA::cudart
+        spdlog::spdlog
+        nlohmann_json::nlohmann_json
+        glm::glm
+        d3d11
+        dxgi
+        dwmapi
+        ole32
+        shell32
+        comdlg32
+)

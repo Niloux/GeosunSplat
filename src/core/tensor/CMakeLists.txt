@@ -3,7 +3,7 @@
 
 # ============================================================================
 # lfs_tensor_kernels - CUDA kernels for tensor operations
-# The C++ tensor sources are now compiled as part of lfs_core (SHARED).
+# The C++ tensor sources are now compiled as part of lfs_core (STATIC).
 # Only the CUDA .cu files remain here as a STATIC library linked privately.
 # ============================================================================
 
@@ -56,7 +56,7 @@ if(LFS_TENSOR_CUDA_SOURCES)
             $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<NOT:$<CXX_COMPILER_ID:MSVC>>,$<CONFIG:Release>>:-O3 -use_fast_math --extended-lambda --expt-relaxed-constexpr>
     )
 
-    target_compile_definitions(lfs_tensor_kernels PRIVATE LFS_CORE_EXPORTS)
+    target_compile_definitions(lfs_tensor_kernels PUBLIC LFS_STATIC_BUILD)
 
     if(MSVC)
         target_compile_definitions(lfs_tensor_kernels PRIVATE

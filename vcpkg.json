@@ -19,12 +19,9 @@
     "xxhash",
     "zlib"
   ],
-  "default-features": [
-    "gui"
-  ],
   "features": {
     "gui": {
-      "description": "Dependencies of the slim Win32/D3D11/ImGui GUI (LichtFeld-Slim). Trainer-only builds disable this default feature.",
+      "description": "Dependencies of the slim Win32/D3D11/ImGui GUI (LichtFeld-Slim).",
       "dependencies": [
         {
           "name": "imgui",
@@ -33,9 +30,13 @@
             "dx11-binding",
             "docking-experimental",
             "freetype"
-          ]
+          ],
+          "platform": "windows"
         },
-        "implot"
+        {
+          "name": "implot",
+          "platform": "windows"
+        }
       ]
     },
     "tests": {

@@ -42,4 +42,4 @@ target_compile_options(lfs_nn_kernels PRIVATE
     $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CXX_COMPILER_ID:MSVC>,$<CONFIG:Release>>:-O3 -use_fast_math --extended-lambda --expt-relaxed-constexpr -Xcompiler=/DNDEBUG -Xcompiler=/utf-8>
 )
 
-target_compile_definitions(lfs_nn_kernels PRIVATE LFS_CORE_EXPORTS)
+target_compile_definitions(lfs_nn_kernels PUBLIC LFS_STATIC_BUILD)

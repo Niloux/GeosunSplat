@@ -1,0 +1,220 @@
+/* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
+ *
+ * SPDX-License-Identifier: GPL-3.0-or-later */
+
+#include "viewport_bridge.hpp"
+
+#include "core/image_io.hpp"
+#include "core/logger.hpp"
+#include "core/path_utils.hpp"
+#include "training/strategies/istrategy.hpp"
+
+#include <glm/glm.hpp>
+
+#include <algorithm>
+#include <cmath>
+#include <shared_mutex>
+
+namespace lfs::gui {
+
+    namespace {
+        void frameSplatModel(const lfs::core::SplatData& splat, NavCamera& nav) {
+            if (splat.size() <= 0 || !splat.means().is_valid())
+                return;
+            auto cpu_means = splat.means().to(lfs::core::Device::CPU).contiguous();
+            const float* pts = cpu_means.ptr<float>();
+            const int64_t n = splat.size();
+            const int64_t step = std::max<int64_t>(1, n / 4096);
+
+            std::vector<float> xs;
+            std::vector<float> ys;
+            std::vector<float> zs;
+            const size_t est = static_cast<size_t>((n + step - 1) / step);
+            xs.reserve(est);
+            ys.reserve(est);
+            zs.reserve(est);
+
+            glm::vec3 raw_min(1e30f);
+            glm::vec3 raw_max(-1e30f);
+            for (int64_t i = 0; i < n; i += step) {
+                const float x = pts[i * 3 + 0];
+                const float y = pts[i * 3 + 1];
+                const float z = pts[i * 3 + 2];
+                if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z))
+                    continue;
+                xs.push_back(x);
+                ys.push_back(y);
+                zs.push_back(z);
+                const glm::vec3 p(x, y, z);
+                raw_min = glm::min(raw_min, p);
+                raw_max = glm::max(raw_max, p);
+            }
+            if (xs.empty())
+                return;
+
+            glm::vec3 min_pt = raw_min;
+            glm::vec3 max_pt = raw_max;
+            if (xs.size() >= 20) {
+                const size_t lo_idx = xs.size() / 20;
+                const size_t hi_idx = xs.size() - 1 - lo_idx;
+                auto pct = [&](std::vector<float>& v, const size_t k) {
+                    std::nth_element(v.begin(), v.begin() + k, v.end());
+                    return v[k];
+                };
+                const glm::vec3 p_min(pct(xs, lo_idx), pct(ys, lo_idx), pct(zs, lo_idx));
+                const glm::vec3 p_max(pct(xs, hi_idx), pct(ys, hi_idx), pct(zs, hi_idx));
+                if (glm::length(p_max - p_min) >= 1e-3f) {
+                    min_pt = p_min;
+                    max_pt = p_max;
+                }
+            }
+            nav.frameBounds(min_pt, max_pt);
+        }
+    } // namespace
+
+    void ViewportBridge::syncFromSession(const lfs::app::TrainingSession& session) {
+        cameras_.clear();
+        if (const auto* scene = session.scenePtr()) {
+            const auto all_cams = scene->getAllCameras();
+            if (!all_cams.empty()) {
+                cameras_.reserve(all_cams.size());
+                for (const auto& c : all_cams) {
+                    if (!c)
+                        continue;
+                    const bool is_val = (c->split() == lfs::core::CameraSplit::Eval);
+                    cameras_.push_back(NavCamera::fromCoreCamera(*c, static_cast<int>(cameras_.size()), is_val));
+                }
+                return;
+            }
+        }
+
+        const auto& standalone_cams = session.standaloneCameras();
+        if (!standalone_cams.empty()) {
+            cameras_.reserve(standalone_cams.size());
+            for (const auto& c : standalone_cams) {
+                if (!c)
+                    continue;
+                cameras_.push_back(NavCamera::fromCoreCamera(*c, static_cast<int>(cameras_.size()), false));
+            }
+        }
+    }
+
+    void ViewportBridge::syncRenderSettingsFromParams(
+        const lfs::core::param::TrainingParameters& params,
+        RenderSettings& settings) const {
+        settings.use_gut = true;
+        settings.show_skybox = (params.optimization.bg_mode == lfs::core::param::BackgroundMode::Skybox);
+        settings.enable_sb = (params.optimization.sb_lobes > 0);
+        settings.apply_ppisp = params.optimization.ppisp_active();
+        settings.mip_filter = params.optimization.mip_filter;
+    }
+
+    void ViewportBridge::frameLoadedContent(
+        const lfs::app::TrainingSession& session,
+        NavCamera& nav,
+        RenderSettings& settings) const {
+        if (cameras_.empty()) {
+            nav.resetWorldUp();
+        } else {
+            nav.setWorldUpFromCameras(cameras_);
+        }
+
+        if (!session.hasSplats() && session.hasPointCloud()) {
+            settings.display_mode = DisplayMode::PointCloud;
+        } else {
+            settings.display_mode = DisplayMode::RGB;
+        }
+
+        if (const auto* splat = session.standaloneSplatPtr(); splat != nullptr && splat->size() > 0) {
+            frameSplatModel(*splat, nav);
+        } else if (const auto* trainer = session.trainerPtr()) {
+            std::shared_lock<std::shared_mutex> render_lock(trainer->getRenderMutex());
+            std::shared_lock<std::shared_mutex> access_lock(trainer->getModelAccessMutex());
+            const auto& mdl = trainer->get_strategy().get_model();
+            if (mdl.size() > 0) {
+                frameSplatModel(mdl, nav);
+            } else if (const auto* pc = session.initialPointCloudPtr(); pc != nullptr && pc->size() > 0) {
+                nav.framePointCloud(*pc);
+            } else {
+                nav.frameCameras(cameras_);
+            }
+        } else if (const auto* pc = session.initialPointCloudPtr(); pc != nullptr && pc->size() > 0) {
+            nav.framePointCloud(*pc);
+        } else {
+            nav.frameCameras(cameras_);
+        }
+
+        nav.markDirty();
+    }
+
+    bool ViewportBridge::renderViewport(
+        lfs::app::TrainingSession& session,
+        CudaViewportRenderer& renderer,
+        ID3D11Device* d3d_device,
+        CudaD3D11Texture& target,
+        const NavCamera& nav,
+        const int width,
+        const int height,
+        const RenderSettings& settings,
+        std::string& error_out) const {
+        const CameraEntry* locked_cam = nullptr;
+        const int cam_idx = nav.lockedCameraIndex();
+        if (cam_idx >= 0 && cam_idx < static_cast<int>(cameras_.size())) {
+            locked_cam = &cameras_[cam_idx];
+        }
+
+        const auto* pc = session.initialPointCloudPtr();
+        if (settings.display_mode == DisplayMode::PointCloud) {
+            if (pc && pc->size() > 0) {
+                return renderer.renderPointCloud(
+                    d3d_device, target, *pc, nav, width, height, settings, error_out);
+            }
+        }
+
+        if (auto* trainer = session.trainerPtr()) {
+            const bool ok = renderer.renderTrainer(
+                d3d_device, target, *trainer, nav, locked_cam, width, height, settings, error_out);
+            if (!ok && pc && pc->size() > 0) {
+                return renderer.renderPointCloud(
+                    d3d_device, target, *pc, nav, width, height, settings, error_out);
+            }
+            return ok;
+        }
+
+        if (auto* splat = session.standaloneSplatPtr()) {
+            if (splat->size() > 0) {
+                return renderer.renderStandaloneSplat(
+                    d3d_device, target, *splat, nav, locked_cam, width, height, settings, error_out);
+            }
+        }
+
+        if (pc && pc->size() > 0) {
+            return renderer.renderPointCloud(
+                d3d_device, target, *pc, nav, width, height, settings, error_out);
+        }
+        return false;
+    }
+
+    bool ViewportBridge::saveScreenshotPng(
+        const CudaD3D11Texture& tex,
+        const std::filesystem::path& path,
+        std::string& error_out) const {
+        if (path.empty()) {
+            error_out = "截图保存路径为空";
+            return false;
+        }
+        std::vector<uint8_t> rgba;
+        int w = 0, h = 0;
+        if (!tex.readbackRgba8(rgba, w, h) || w <= 0 || h <= 0) {
+            error_out = "当前视口没有可保存的画面";
+            return false;
+        }
+        if (!lfs::core::save_png(path, rgba.data(), w, h, 4, 8, 6)) {
+            error_out = "保存 PNG 截图失败: " + lfs::core::path_to_utf8(path);
+            return false;
+        }
+        LOG_INFO("Saved screenshot {}x{} to {}", w, h, lfs::core::path_to_utf8(path));
+        return true;
+    }
+
+} // namespace lfs::gui
