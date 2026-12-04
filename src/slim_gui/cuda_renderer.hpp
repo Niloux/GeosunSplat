@@ -4,7 +4,10 @@
 
 #pragma once
 
+#include "d3d11_host.hpp"
+
 #include "core/camera.hpp"
+#include "core/parameters.hpp"
 #include "core/point_cloud.hpp"
 #include "core/splat_data.hpp"
 #include "core/tensor.hpp"
@@ -22,7 +25,6 @@ namespace lfs::training {
 
 namespace lfs::slim {
 
-    class CudaD3D11Texture;
     class NavCamera;
     struct CameraEntry;
 
@@ -48,6 +50,50 @@ namespace lfs::slim {
         int point_radius = 1;
         bool show_frustums = true;
         bool show_cropbox = true;
+    };
+
+    struct CompareCapture {
+        CudaD3D11Texture tex_gt;
+        CudaD3D11Texture tex_render;
+        CudaD3D11Texture tex_depth;
+        CudaD3D11Texture tex_normal;
+        CudaD3D11Texture tex_error;
+        CudaD3D11Texture tex_mask;
+
+        bool valid = false;
+        bool has_render = false;
+        bool has_mask = false;
+        int width = 0;
+        int height = 0;
+        float psnr = 0.0f;
+        float mae_l1 = 0.0f;
+        int captured_uid = -1;
+        int captured_iter = -1;
+
+        lfs::core::Tensor gt_chw_cuda;
+        lfs::core::Tensor render_chw_cuda;
+        lfs::core::Tensor mask_hw_cuda;
+
+        void reset() {
+            tex_gt.reset();
+            tex_render.reset();
+            tex_depth.reset();
+            tex_normal.reset();
+            tex_error.reset();
+            tex_mask.reset();
+            gt_chw_cuda = lfs::core::Tensor();
+            render_chw_cuda = lfs::core::Tensor();
+            mask_hw_cuda = lfs::core::Tensor();
+            valid = false;
+            has_render = false;
+            has_mask = false;
+            width = 0;
+            height = 0;
+            psnr = 0.0f;
+            mae_l1 = 0.0f;
+            captured_uid = -1;
+            captured_iter = -1;
+        }
     };
 
     class CudaViewportRenderer {
@@ -94,6 +140,27 @@ namespace lfs::slim {
             int width,
             int height,
             const RenderSettings& settings,
+            std::string& error_out);
+
+        // Render GT / Render / Depth / Normal / Error / Mask textures for ImageCompare.
+        bool renderCameraCompare(
+            ID3D11Device* d3d_device,
+            CompareCapture& out,
+            lfs::core::Camera& gt_cam,
+            lfs::training::Trainer* trainer,
+            lfs::core::SplatData* standalone_splat,
+            const lfs::core::param::DatasetConfig& ds,
+            const lfs::core::param::OptimizationParameters& opt,
+            const RenderSettings& settings,
+            float error_gain,
+            bool reload_gt,
+            std::string& error_out);
+
+        // Recompute Error Heatmap texture only when gain changes without re-rasterizing.
+        bool recomputeErrorHeatmap(
+            ID3D11Device* d3d_device,
+            CompareCapture& cap,
+            float error_gain,
             std::string& error_out);
 
         cudaStream_t stream() const noexcept { return viewer_stream_; }

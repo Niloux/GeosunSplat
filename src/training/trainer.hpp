@@ -435,6 +435,7 @@ namespace lfs::training {
 
         PPISPControllerPool* getPPISPControllerPool() const { return ppisp_controller_pool_.get(); }
         const CalibrationCorrection* getCalibrationCorrection() const { return calibration_correction_.get(); }
+        const BilateralGrid* getBilateralGrid() const { return bilateral_grid_.get(); }
         // The learned sky of --bg-mode skybox; null until a run uses that mode.
         const BackgroundSH* getSkybox() const { return skybox_.get(); }
         // Thread-safe host snapshot of the learned skybox coefficients for viewport rendering.

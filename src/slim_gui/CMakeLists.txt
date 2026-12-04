@@ -16,6 +16,10 @@ add_executable(LichtFeld-Slim
     cuda_renderer_kernels.cu
     nav_camera.hpp
     nav_camera.cpp
+    params_panel.hpp
+    params_panel.cpp
+    image_compare.hpp
+    image_compare.cpp
     session.hpp
     session.cpp
     ${CMAKE_SOURCE_DIR}/resources/lichtfeld-studio.rc

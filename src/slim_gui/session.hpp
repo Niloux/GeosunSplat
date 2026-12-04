@@ -46,6 +46,20 @@ namespace lfs::slim {
         std::string text;
     };
 
+    struct EvalSummary {
+        float psnr = 0.0f;
+        float ssim = 0.0f;
+        std::optional<float> lpips;
+    };
+
+    struct ExportStatus {
+        bool active = false;
+        float progress = 0.0f;
+        std::string label;
+        std::string last_message;
+        bool last_error = false;
+    };
+
     struct TrainingStats {
         SessionState state = SessionState::Idle;
         int iteration = 0;
@@ -56,6 +70,7 @@ namespace lfs::slim {
         std::string last_error;
         bool has_skybox = false;
         bool has_ppisp = false;
+        std::optional<EvalSummary> last_eval;
     };
 
     class SlimSession {
@@ -94,6 +109,17 @@ namespace lfs::slim {
         bool hasRenderableContent() const noexcept;
         bool hasSplats() const noexcept;
         bool hasPointCloud() const noexcept { return initial_pc_ != nullptr && initial_pc_->size() > 0; }
+        bool hasTrainer() const noexcept { return trainer_ != nullptr; }
+
+        lfs::training::Trainer* trainerPtr() noexcept { return trainer_.get(); }
+        lfs::core::SplatData* standaloneSplatPtr() noexcept { return standalone_splat_.get(); }
+        std::shared_ptr<lfs::core::Camera> getCoreCameraByUid(int uid);
+
+        bool startExportPly(const std::filesystem::path& path, std::string& error_out);
+        bool startExportSog(const std::filesystem::path& path, std::string& error_out);
+        bool saveCheckpoint(const std::filesystem::path& path, std::string& error_out);
+        bool saveScreenshotPng(const CudaD3D11Texture& tex, const std::filesystem::path& path, std::string& error_out) const;
+        ExportStatus exportStatus() const;
 
         lfs::core::param::TrainingParameters& params() noexcept { return params_; }
         const lfs::core::param::TrainingParameters& params() const noexcept { return params_; }
@@ -133,6 +159,9 @@ namespace lfs::slim {
         std::filesystem::path loaded_config_path_;
 
         std::jthread train_thread_;
+        std::jthread export_thread_;
+        mutable std::mutex export_mutex_;
+        ExportStatus export_status_;
         mutable std::mutex state_mutex_;
         SessionState state_ = SessionState::Idle;
         std::string last_error_;

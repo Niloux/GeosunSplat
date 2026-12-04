@@ -232,6 +232,58 @@ namespace lfs::slim::cuda_kernels {
                 static_cast<uint8_t>((c >> 16) & 0xFFu),
                 255);
         }
+
+        __global__ void error_heatmap_rgba8_kernel(
+            const float* __restrict__ render_chw,
+            const float* __restrict__ gt_chw,
+            uchar4* __restrict__ out_rgba,
+            const int hw,
+            const float gain) {
+            const int idx = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+            if (idx >= hw)
+                return;
+            const float dr = fabsf(render_chw[idx] - gt_chw[idx]);
+            const float dg = fabsf(render_chw[hw + idx] - gt_chw[hw + idx]);
+            const float db = fabsf(render_chw[2 * hw + idx] - gt_chw[2 * hw + idx]);
+            const float mae = ((dr + dg + db) * (1.0f / 3.0f)) * gain;
+            const float3 col = turbo_colormap(mae);
+            out_rgba[idx] = make_uchar4(to_u8(col.x), to_u8(col.y), to_u8(col.z), 255);
+        }
+
+        __global__ void mask_overlay_rgba8_kernel(
+            const float* __restrict__ mask_hw,
+            const float* __restrict__ gt_chw,
+            uchar4* __restrict__ out_rgba,
+            const int hw,
+            const bool three_band) {
+            const int idx = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+            if (idx >= hw)
+                return;
+            const float m = mask_hw[idx];
+            float r = gt_chw ? gt_chw[idx] : m;
+            float g = gt_chw ? gt_chw[hw + idx] : m;
+            float b = gt_chw ? gt_chw[2 * hw + idx] : m;
+
+            if (three_band) {
+                if (m < 0.45f) {
+                    // Ignore band -> red tint
+                    r = r * 0.45f + 0.55f;
+                    g = g * 0.45f + 0.12f;
+                    b = b * 0.45f + 0.12f;
+                } else if (m < 0.98f) {
+                    // Segment / sky band -> sky-blue tint
+                    r = r * 0.45f + 0.12f;
+                    g = g * 0.45f + 0.38f;
+                    b = b * 0.45f + 0.55f;
+                }
+            } else if (m < 0.5f) {
+                // Masked out -> red tint
+                r = r * 0.45f + 0.55f;
+                g = g * 0.45f + 0.12f;
+                b = b * 0.45f + 0.12f;
+            }
+            out_rgba[idx] = make_uchar4(to_u8(r), to_u8(g), to_u8(b), 255);
+        }
     } // namespace
 
     void launch_rgb_chw_to_rgba8(
@@ -333,6 +385,28 @@ namespace lfs::slim::cuda_kernels {
 
         resolve_pc_zbuffer_kernel<<<(hw + kBlock - 1) / kBlock, kBlock, 0, stream>>>(
             zbuffer_scratch, out_rgba, hw);
+    }
+
+    void launch_error_heatmap_rgba8(
+        const float* render_chw, const float* gt_chw, uchar4* out_rgba,
+        int width, int height, float gain, cudaStream_t stream) {
+        const int hw = width * height;
+        if (hw <= 0 || !render_chw || !gt_chw || !out_rgba)
+            return;
+        constexpr int kBlock = 256;
+        error_heatmap_rgba8_kernel<<<(hw + kBlock - 1) / kBlock, kBlock, 0, stream>>>(
+            render_chw, gt_chw, out_rgba, hw, gain);
+    }
+
+    void launch_mask_to_rgba8(
+        const float* mask_hw, const float* gt_chw, uchar4* out_rgba,
+        int width, int height, bool three_band, cudaStream_t stream) {
+        const int hw = width * height;
+        if (hw <= 0 || !mask_hw || !out_rgba)
+            return;
+        constexpr int kBlock = 256;
+        mask_overlay_rgba8_kernel<<<(hw + kBlock - 1) / kBlock, kBlock, 0, stream>>>(
+            mask_hw, gt_chw, out_rgba, hw, three_band);
     }
 
 } // namespace lfs::slim::cuda_kernels

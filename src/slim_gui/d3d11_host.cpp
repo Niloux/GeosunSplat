@@ -253,6 +253,21 @@ namespace lfs::slim {
         return true;
     }
 
+    bool CudaD3D11Texture::readbackRgba8(std::vector<uint8_t>& out_rgba, int& out_w, int& out_h) const {
+        if (!d_staging_ || width_ <= 0 || height_ <= 0)
+            return false;
+        const size_t bytes = static_cast<size_t>(width_) * static_cast<size_t>(height_) * sizeof(uchar4);
+        out_rgba.resize(bytes);
+        if (const cudaError_t err = cudaMemcpy(out_rgba.data(), d_staging_, bytes, cudaMemcpyDeviceToHost);
+            err != cudaSuccess) {
+            LOG_ERROR("readbackRgba8 cudaMemcpy failed: {}", cudaGetErrorString(err));
+            return false;
+        }
+        out_w = width_;
+        out_h = height_;
+        return true;
+    }
+
     D3D11Host::~D3D11Host() {
         shutdown();
     }

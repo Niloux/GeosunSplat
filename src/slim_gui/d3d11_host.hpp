@@ -56,6 +56,9 @@ namespace lfs::slim {
         // Upload tightly packed host RGBA8 bytes into D3D11 texture directly.
         bool uploadHostRgba8(ID3D11Device* device, int width, int height, const uint8_t* rgba);
 
+        // Read back current CUDA staging RGBA8 buffer to host memory (for PNG screenshot export).
+        bool readbackRgba8(std::vector<uint8_t>& out_rgba, int& out_w, int& out_h) const;
+
         ID3D11ShaderResourceView* srv() const noexcept { return srv_.Get(); }
         void* imguiTexId() const noexcept { return reinterpret_cast<void*>(srv_.Get()); }
         int width() const noexcept { return width_; }

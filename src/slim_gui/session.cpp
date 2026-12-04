@@ -8,17 +8,21 @@
 #include "core/checkpoint_format.hpp"
 #include "core/error.hpp"
 #include "core/event_bridge/command_center_bridge.hpp"
+#include "core/image_io.hpp"
 #include "core/image_loader.hpp"
 #include "core/path_utils.hpp"
 #include "core/tensor.hpp"
 #include "io/cache_image_loader.hpp"
+#include "io/exporter.hpp"
 #include "io/loader.hpp"
+#include "training/checkpoint.hpp"
 #include "training/strategies/istrategy.hpp"
 #include "training/training_setup.hpp"
 
 #include <algorithm>
 #include <cctype>
 #include <cstring>
+#include <fstream>
 
 namespace lfs::slim {
 
@@ -80,6 +84,10 @@ namespace lfs::slim {
 
     void SlimSession::shutdown() {
         joinWorker();
+        if (export_thread_.joinable()) {
+            export_thread_.request_stop();
+            export_thread_.join();
+        }
         if (trainer_) {
             trainer_->shutdown();
             trainer_.reset();
@@ -598,6 +606,9 @@ namespace lfs::slim {
             st.loss = trainer_->get_current_loss();
             st.has_skybox = (trainer_->getSkybox() != nullptr);
             st.has_ppisp = trainer_->hasPPISP();
+            if (const auto& ev = trainer_->latest_evaluation(); ev.has_value()) {
+                st.last_eval = EvalSummary{ev->psnr, ev->ssim, ev->lpips};
+            }
             std::shared_lock<std::shared_mutex> mlock(trainer_->getModelAccessMutex());
             st.splat_count = trainer_->get_strategy().get_model().size();
         } else if (standalone_splat_) {
@@ -606,6 +617,213 @@ namespace lfs::slim {
             st.splat_count = initial_pc_->size();
         }
         return st;
+    }
+
+    std::shared_ptr<lfs::core::Camera> SlimSession::getCoreCameraByUid(const int uid) {
+        return scene_.getCameraByUid(uid);
+    }
+
+    ExportStatus SlimSession::exportStatus() const {
+        std::lock_guard<std::mutex> lk(export_mutex_);
+        return export_status_;
+    }
+
+    bool SlimSession::startExportPly(const std::filesystem::path& path, std::string& error_out) {
+        if (path.empty()) {
+            error_out = "导出 PLY 路径为空";
+            return false;
+        }
+        if (exportStatus().active) {
+            error_out = "当前已有导出任务正在执行";
+            return false;
+        }
+        if (export_thread_.joinable())
+            export_thread_.join();
+
+        std::optional<lfs::core::SplatData> snapshot;
+        if (trainer_) {
+            std::shared_lock<std::shared_mutex> rlock(trainer_->getRenderMutex());
+            std::shared_lock<std::shared_mutex> mlock(trainer_->getModelAccessMutex());
+            cudaStreamSynchronize(trainer_->trainingStream());
+            const auto st = lfs::training::with_final_export_model(
+                *trainer_, params_, [&](const lfs::core::SplatData& mdl) -> lfs::Status {
+                    snapshot = mdl.clone();
+                    return {};
+                });
+            if (!st) {
+                error_out = lfs::format_for_developer(st.error());
+                return false;
+            }
+        } else if (standalone_splat_ && standalone_splat_->size() > 0) {
+            snapshot = standalone_splat_->clone();
+        } else {
+            error_out = "当前没有可导出的高斯模型";
+            return false;
+        }
+
+        {
+            std::lock_guard<std::mutex> lk(export_mutex_);
+            export_status_ = ExportStatus{true, 0.0f, "正在导出 PLY...", "", false};
+        }
+
+        auto shared_snap = std::make_shared<lfs::core::SplatData>(std::move(*snapshot));
+        export_thread_ = std::jthread([this, path, shared_snap](std::stop_token stop_tok) {
+            lfs::io::PlySaveOptions opts;
+            opts.output_path = path;
+            opts.binary = true;
+            opts.progress_callback = [this, stop_tok](const float p, const std::string& stage) -> bool {
+                std::lock_guard<std::mutex> lk(export_mutex_);
+                export_status_.progress = p;
+                if (!stage.empty())
+                    export_status_.label = stage;
+                return !stop_tok.stop_requested();
+            };
+
+            const auto res = lfs::io::save_ply(*shared_snap, opts);
+            std::lock_guard<std::mutex> lk(export_mutex_);
+            export_status_.active = false;
+            export_status_.progress = res ? 1.0f : 0.0f;
+            if (res) {
+                export_status_.last_error = false;
+                export_status_.last_message = "已导出 PLY: " + lfs::core::path_to_utf8(path);
+                LOG_INFO("{}", export_status_.last_message);
+            } else {
+                export_status_.last_error = true;
+                export_status_.last_message = res.error().format();
+                LOG_ERROR("Export PLY failed: {}", export_status_.last_message);
+            }
+        });
+        return true;
+    }
+
+    bool SlimSession::startExportSog(const std::filesystem::path& path, std::string& error_out) {
+        if (path.empty()) {
+            error_out = "导出 SOG 路径为空";
+            return false;
+        }
+        if (exportStatus().active) {
+            error_out = "当前已有导出任务正在执行";
+            return false;
+        }
+        if (export_thread_.joinable())
+            export_thread_.join();
+
+        std::optional<lfs::core::SplatData> snapshot;
+        if (trainer_) {
+            std::shared_lock<std::shared_mutex> rlock(trainer_->getRenderMutex());
+            std::shared_lock<std::shared_mutex> mlock(trainer_->getModelAccessMutex());
+            cudaStreamSynchronize(trainer_->trainingStream());
+            const auto st = lfs::training::with_final_export_model(
+                *trainer_, params_, [&](const lfs::core::SplatData& mdl) -> lfs::Status {
+                    snapshot = mdl.clone();
+                    return {};
+                });
+            if (!st) {
+                error_out = lfs::format_for_developer(st.error());
+                return false;
+            }
+        } else if (standalone_splat_ && standalone_splat_->size() > 0) {
+            snapshot = standalone_splat_->clone();
+        } else {
+            error_out = "当前没有可导出的高斯模型";
+            return false;
+        }
+
+        {
+            std::lock_guard<std::mutex> lk(export_mutex_);
+            export_status_ = ExportStatus{true, 0.0f, "正在编码 SOG...", "", false};
+        }
+
+        auto shared_snap = std::make_shared<lfs::core::SplatData>(std::move(*snapshot));
+        export_thread_ = std::jthread([this, path, shared_snap](std::stop_token stop_tok) {
+            lfs::io::SogSaveOptions opts;
+            opts.output_path = path;
+            opts.use_gpu = true;
+            opts.progress_callback = [this, stop_tok](const float p, const std::string& stage) -> bool {
+                std::lock_guard<std::mutex> lk(export_mutex_);
+                export_status_.progress = p;
+                if (!stage.empty())
+                    export_status_.label = stage;
+                return !stop_tok.stop_requested();
+            };
+
+            const auto res = lfs::io::save_sog(*shared_snap, opts);
+            std::lock_guard<std::mutex> lk(export_mutex_);
+            export_status_.active = false;
+            export_status_.progress = res ? 1.0f : 0.0f;
+            if (res) {
+                export_status_.last_error = false;
+                export_status_.last_message = "已导出 SOG: " + lfs::core::path_to_utf8(path);
+                LOG_INFO("{}", export_status_.last_message);
+            } else {
+                export_status_.last_error = true;
+                export_status_.last_message = res.error().format();
+                LOG_ERROR("Export SOG failed: {}", export_status_.last_message);
+            }
+        });
+        return true;
+    }
+
+    bool SlimSession::saveCheckpoint(const std::filesystem::path& path, std::string& error_out) {
+        if (path.empty()) {
+            error_out = "Checkpoint 路径为空";
+            return false;
+        }
+        if (!trainer_) {
+            error_out = "需要先初始化或运行训练，才能保存训练 Checkpoint (.resume)";
+            return false;
+        }
+
+        std::shared_lock<std::shared_mutex> rlock(trainer_->getRenderMutex());
+        std::shared_lock<std::shared_mutex> mlock(trainer_->getModelAccessMutex());
+        cudaStreamSynchronize(trainer_->trainingStream());
+
+        std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+        if (!ofs.is_open()) {
+            error_out = "无法打开目标文件: " + lfs::core::path_to_utf8(path);
+            return false;
+        }
+
+        const auto res = lfs::training::serialize_checkpoint(
+            ofs,
+            trainer_->get_current_iteration(),
+            trainer_->get_strategy(),
+            params_,
+            trainer_->getBilateralGrid(),
+            trainer_->getPPISP(),
+            trainer_->getPPISPControllerPool(),
+            nullptr,
+            nullptr,
+            trainer_->getCalibrationCorrection(),
+            trainer_->getSkybox());
+        if (!res) {
+            error_out = lfs::format_for_developer(res.error());
+            return false;
+        }
+        LOG_INFO("Saved checkpoint '{}' (iter={})", lfs::core::path_to_utf8(path), trainer_->get_current_iteration());
+        return true;
+    }
+
+    bool SlimSession::saveScreenshotPng(
+        const CudaD3D11Texture& tex,
+        const std::filesystem::path& path,
+        std::string& error_out) const {
+        if (path.empty()) {
+            error_out = "截图保存路径为空";
+            return false;
+        }
+        std::vector<uint8_t> rgba;
+        int w = 0, h = 0;
+        if (!tex.readbackRgba8(rgba, w, h) || w <= 0 || h <= 0) {
+            error_out = "当前视口没有可保存的画面";
+            return false;
+        }
+        if (!lfs::core::save_png(path, rgba.data(), w, h, 4, 8, 6)) {
+            error_out = "保存 PNG 截图失败: " + lfs::core::path_to_utf8(path);
+            return false;
+        }
+        LOG_INFO("Saved screenshot {}x{} to {}", w, h, lfs::core::path_to_utf8(path));
+        return true;
     }
 
     std::string SlimSession::sourceTitle() const {

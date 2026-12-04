@@ -4,7 +4,9 @@
 
 #include "cuda_renderer.hpp"
 #include "d3d11_host.hpp"
+#include "image_compare.hpp"
 #include "nav_camera.hpp"
+#include "params_panel.hpp"
 #include "session.hpp"
 #include "theme.hpp"
 
@@ -282,18 +284,35 @@ namespace {
         float sidebar_width = 330.0f;
         bool log_drawer_open = false;
         float log_drawer_height = 175.0f;
-        int main_tab = 0; // 0 = 3D 视口, 1 = 图像对比 (Stage 2B)
+        int main_tab = 0; // 0 = 3D 视口, 1 = 图像对比
+        int prev_main_tab = 0;
         int last_render_w = 0;
         int last_render_h = 0;
         double last_render_ms = 0.0;
         char cam_filter[128]{};
+        lfs::slim::ParamsPanel params_panel;
+        lfs::slim::ImageComparePanel compare_panel;
+        std::string export_toast;
+        bool prev_export_active = false;
 
         host.run([&](const float dt, const float dpi_scale) {
             lfs::slim::theme::applyDpiScale(dpi_scale);
             session.pollUpdates(dt);
             nav.update(dt);
 
+            if (main_tab == 1 && prev_main_tab != 1) {
+                if (nav.lockedCameraIndex() >= 0)
+                    compare_panel.syncCameraIndex(nav.lockedCameraIndex());
+                compare_panel.markDirty();
+            }
+            prev_main_tab = main_tab;
+
             const auto st = session.stats();
+            const auto exp_st = session.exportStatus();
+            if (prev_export_active && !exp_st.active && !exp_st.last_message.empty()) {
+                export_toast = exp_st.last_message;
+            }
+            prev_export_active = exp_st.active;
             const ImGuiViewport* vp = ImGui::GetMainViewport();
 
             const float top_bar_h = 44.0f * dpi_scale;
@@ -332,10 +351,11 @@ namespace {
                 lfs::slim::theme::segmentedToggle2("##MainTab", "3D 视口", "图像对比", &main_tab);
 
                 // Right action buttons
-                const float right_group_w = 305.0f * dpi_scale;
+                const float right_group_w = 372.0f * dpi_scale;
                 ImGui::SameLine(std::max(ImGui::GetCursorPosX() + 12.0f, vp->Size.x - right_group_w));
                 if (ImGui::Button("打开数据集")) {
                     handleOpenDataset(lfs::slim::D3D11Host::pickFolder(host.hwnd(), L"选择 COLMAP 数据集目录"));
+                    compare_panel.resetResources();
                 }
                 ImGui::SameLine();
                 if (ImGui::Button("加载配置")) {
@@ -347,6 +367,62 @@ namespace {
                     handleOpenFile(lfs::slim::D3D11Host::pickOpenFile(
                         host.hwnd(), L"打开 PLY / SOG / Checkpoint",
                         L"3DGS / PointCloud / Checkpoint", L"*.ply;*.sog;*.spz;*.resume"));
+                    compare_panel.resetResources();
+                }
+                ImGui::SameLine();
+                if (ImGui::Button("导出 ▾")) {
+                    ImGui::OpenPopup("##ExportPopup");
+                }
+                if (ImGui::BeginPopup("##ExportPopup")) {
+                    const bool can_splat = session.hasSplats() && !exp_st.active;
+                    const bool can_ckpt = session.hasTrainer() && !exp_st.active;
+                    const auto* shot_tex = (main_tab == 1 && compare_panel.primaryExportTexture())
+                                               ? compare_panel.primaryExportTexture()
+                                               : &viewport_tex;
+                    const bool can_shot = (shot_tex != nullptr && shot_tex->valid());
+
+                    if (ImGui::MenuItem("导出 PLY (.ply)", nullptr, false, can_splat)) {
+                        if (auto dst = lfs::slim::D3D11Host::pickSaveFile(
+                                host.hwnd(), L"导出 3DGS PLY", L"PLY 点云/高斯 (*.ply)", L"*.ply", L"ply", L"splat.ply");
+                            !dst.empty()) {
+                            std::string err;
+                            if (!session.startExportPly(dst, err))
+                                banner_error = err;
+                        }
+                    }
+                    if (ImGui::MenuItem("导出 SOG (.sog)", nullptr, false, can_splat)) {
+                        if (auto dst = lfs::slim::D3D11Host::pickSaveFile(
+                                host.hwnd(), L"导出压缩 SOG", L"SOG 档案 (*.sog)", L"*.sog", L"sog", L"splat.sog");
+                            !dst.empty()) {
+                            std::string err;
+                            if (!session.startExportSog(dst, err))
+                                banner_error = err;
+                        }
+                    }
+                    if (ImGui::MenuItem("保存训练 Checkpoint (.resume)", nullptr, false, can_ckpt)) {
+                        if (auto dst = lfs::slim::D3D11Host::pickSaveFile(
+                                host.hwnd(), L"保存训练 Checkpoint", L"Checkpoint (*.resume)", L"*.resume", L"resume", L"checkpoint.resume");
+                            !dst.empty()) {
+                            std::string err;
+                            if (session.saveCheckpoint(dst, err))
+                                export_toast = "已保存 Checkpoint: " + lfs::core::path_to_utf8(dst);
+                            else
+                                banner_error = err;
+                        }
+                    }
+                    ImGui::Separator();
+                    if (ImGui::MenuItem("保存当前截图 (.png)", nullptr, false, can_shot)) {
+                        if (auto dst = lfs::slim::D3D11Host::pickSaveFile(
+                                host.hwnd(), L"保存当前视口截图", L"PNG 图像 (*.png)", L"*.png", L"png", L"screenshot.png");
+                            !dst.empty()) {
+                            std::string err;
+                            if (session.saveScreenshotPng(*shot_tex, dst, err))
+                                export_toast = "已保存截图: " + lfs::core::path_to_utf8(dst);
+                            else
+                                banner_error = err;
+                        }
+                    }
+                    ImGui::EndPopup();
                 }
             }
             ImGui::End();
@@ -370,7 +446,6 @@ namespace {
 
                 ImGui::BeginChild("##SidebarScroll", ImVec2(-1.0f, scroll_h), ImGuiChildFlags_None);
                 {
-                    auto& opt = session.params().optimization;
                     auto& ds = session.params().dataset;
 
                     lfs::slim::theme::sectionLabel("数据集与输出");
@@ -400,99 +475,27 @@ namespace {
                         ImGui::TextColored(lfs::slim::theme::colors::kWarning, "  [Auto-CropBox]");
                     }
 
-                    lfs::slim::theme::sectionLabel("高频训练参数");
                     const bool lock_core = (st.state == lfs::slim::SessionState::Training ||
                                             st.state == lfs::slim::SessionState::Paused);
-                    ImGui::BeginDisabled(lock_core);
-
-                    int iters = static_cast<int>(opt.iterations);
-                    if (ImGui::InputInt("总迭代数", &iters, 1000, 5000)) {
-                        opt.iterations = static_cast<size_t>(std::clamp(iters, 100, 300000));
-                    }
-
-                    constexpr const char* kStrategies[] = {"mrnf", "mcmc", "igs+"};
-                    int strat_idx = 0;
-                    if (opt.strategy == "mcmc")
-                        strat_idx = 1;
-                    else if (opt.strategy == "igs+")
-                        strat_idx = 2;
-                    if (ImGui::Combo("优化策略", &strat_idx, kStrategies, IM_ARRAYSIZE(kStrategies))) {
-                        opt.strategy = kStrategies[strat_idx];
-                    }
-
-                    ImGui::Checkbox("GUT 广义投影", &opt.gut);
-                    ImGui::SameLine();
-                    ImGui::Checkbox("校准修正", &opt.calibration_correction);
-
-                    int bg_idx = (opt.bg_mode == lfs::core::param::BackgroundMode::Skybox) ? 1 : 0;
-                    constexpr const char* kBgModes[] = {"纯色 (SolidColor)", "天空球 (Skybox)"};
-                    if (ImGui::Combo("背景模式", &bg_idx, kBgModes, IM_ARRAYSIZE(kBgModes))) {
-                        opt.bg_mode = (bg_idx == 1) ? lfs::core::param::BackgroundMode::Skybox
-                                                    : lfs::core::param::BackgroundMode::SolidColor;
-                        render_settings.show_skybox = (bg_idx == 1);
-                        nav.markDirty();
-                    }
-
-                    constexpr const char* kMaskModes[] = {"None", "Segment", "Ignore", "SegmentAndIgnore", "AlphaConsistent"};
-                    int mask_idx = static_cast<int>(opt.mask_mode);
-                    if (ImGui::Combo("Mask 模式", &mask_idx, kMaskModes, IM_ARRAYSIZE(kMaskModes))) {
-                        opt.mask_mode = static_cast<lfs::core::param::MaskMode>(mask_idx);
-                    }
-
-                    ImGui::SliderInt("SH 阶数", &opt.sh_degree, 0, 3);
-                    ImGui::SliderInt("SB 瓣数", &opt.sb_lobes, 0, 4);
-                    ImGui::InputInt("最大点数 (Cap)", &opt.max_cap, 100000, 500000);
-                    opt.max_cap = std::max(10000, opt.max_cap);
-                    ImGui::Checkbox("PPISP 曝光校正", &opt.use_exposure_correction);
-                    ImGui::Checkbox("Auto-CropBox 裁剪训练", &opt.crop_to_cropbox);
-
-                    ImGui::EndDisabled();
-
-                    if (ImGui::Button("保存配置到 JSON", ImVec2(-1.0f, 0.0f))) {
-                        if (auto dst = lfs::slim::D3D11Host::pickSaveFile(
-                                host.hwnd(), L"保存训练配置", L"JSON 文件 (*.json)", L"*.json", L"json", L"trainer.json");
-                            !dst.empty()) {
-                            std::string err;
-                            if (!session.saveConfigJson(dst, err))
-                                banner_error = err;
-                        }
-                    }
-
-                    lfs::slim::theme::sectionLabel("3D 视口渲染设置");
-                    constexpr const char* kDispModes[] = {"RGB", "深度图 (Turbo)", "法线图", "不透明度 (Alpha)", "原始点云"};
-                    int disp_idx = static_cast<int>(render_settings.display_mode);
-                    if (ImGui::Combo("显示模式", &disp_idx, kDispModes, IM_ARRAYSIZE(kDispModes))) {
-                        render_settings.display_mode = static_cast<lfs::slim::DisplayMode>(disp_idx);
-                        nav.markDirty();
-                    }
-                    if (render_settings.display_mode == lfs::slim::DisplayMode::Depth) {
-                        if (ImGui::DragFloatRange2("深度范围", &render_settings.depth_near, &render_settings.depth_far,
-                                                   0.1f, 0.05f, 500.0f, "近: %.1fm", "远: %.1fm")) {
-                            nav.markDirty();
-                        }
-                    } else if (render_settings.display_mode == lfs::slim::DisplayMode::PointCloud) {
-                        if (ImGui::SliderInt("点云像素半径", &render_settings.point_radius, 0, 3))
-                            nav.markDirty();
-                    }
-
-                    if (ImGui::Checkbox("视锥 (Frustums)", &render_settings.show_frustums))
-                        nav.markDirty();
-                    ImGui::SameLine();
-                    if (ImGui::Checkbox("CropBox 线框", &render_settings.show_cropbox))
-                        nav.markDirty();
-
-                    if (ImGui::Checkbox("Skybox", &render_settings.show_skybox))
-                        nav.markDirty();
-                    ImGui::SameLine();
-                    if (ImGui::Checkbox("PPISP", &render_settings.apply_ppisp))
-                        nav.markDirty();
-                    ImGui::SameLine();
-                    if (ImGui::Checkbox("MIP", &render_settings.mip_filter))
-                        nav.markDirty();
-
-                    if (ImGui::SliderFloat("高斯缩放", &render_settings.scaling_modifier, 0.1f, 1.5f, "%.2f"))
-                        nav.markDirty();
-                    if (ImGui::ColorEdit3("背景色", render_settings.bg_rgb.data()))
+                    bool params_nav_dirty = false;
+                    params_panel.draw(
+                        session.params(),
+                        render_settings,
+                        lock_core,
+                        dpi_scale,
+                        [&]() {
+                            if (auto dst = lfs::slim::D3D11Host::pickSaveFile(
+                                    host.hwnd(), L"保存训练配置", L"JSON 文件 (*.json)", L"*.json", L"json", L"trainer.json");
+                                !dst.empty()) {
+                                std::string err;
+                                if (!session.saveConfigJson(dst, err))
+                                    banner_error = err;
+                                else
+                                    export_toast = "已保存配置: " + lfs::core::path_to_utf8(dst);
+                            }
+                        },
+                        params_nav_dirty);
+                    if (params_nav_dirty)
                         nav.markDirty();
                 }
                 ImGui::EndChild();
@@ -548,6 +551,11 @@ namespace {
                                 st.loss,
                                 static_cast<long long>(st.splat_count),
                                 formatDuration(st.elapsed_seconds).c_str());
+                    if (st.last_eval.has_value()) {
+                        ImGui::TextColored(lfs::slim::theme::colors::kInfo,
+                                           "Eval PSNR: %.2f dB   SSIM: %.4f",
+                                           st.last_eval->psnr, st.last_eval->ssim);
+                    }
                     if (fonts.mono)
                         ImGui::PopFont();
 
@@ -607,11 +615,14 @@ namespace {
                 const ImVec2 rect_max(rect_min.x + avail.x, rect_min.y + avail.y);
 
                 if (main_tab == 1) {
-                    ImGui::SetCursorScreenPos(ImVec2(rect_min.x + 28.0f, rect_min.y + 28.0f));
-                    ImGui::TextColored(lfs::slim::theme::colors::kTextPrimary, "GT / 渲染图像对比 (ImageCompare)");
-                    ImGui::SetCursorScreenPos(ImVec2(rect_min.x + 28.0f, rect_min.y + 56.0f));
-                    ImGui::TextColored(lfs::slim::theme::colors::kTextSecondary,
-                                       "将在 Stage 2B 中接入 2x2 / 卷帘对比、PSNR/误差热图及天空遮罩查看。");
+                    compare_panel.draw(
+                        host.device(),
+                        renderer,
+                        session,
+                        render_settings,
+                        dpi_scale,
+                        ImGui::GetTime(),
+                        banner_error);
                 } else {
                     // Invisible canvas receiver for mouse/keyboard navigation
                     ImGui::InvisibleButton("##ViewportCanvas", avail,
@@ -826,6 +837,17 @@ namespace {
                 if (fonts.mono)
                     ImGui::PopFont();
 
+                if (exp_st.active) {
+                    ImGui::SameLine(0.0f, 18.0f);
+                    ImGui::TextColored(lfs::slim::theme::colors::kAccent,
+                                       "%s (%.0f%%)", exp_st.label.c_str(), exp_st.progress * 100.0f);
+                } else if (!export_toast.empty()) {
+                    ImGui::SameLine(0.0f, 18.0f);
+                    ImGui::TextColored(exp_st.last_error ? lfs::slim::theme::colors::kDanger
+                                                         : lfs::slim::theme::colors::kSuccess,
+                                       "%s", export_toast.c_str());
+                }
+
                 const float btn_w = 82.0f * dpi_scale;
                 ImGui::SameLine(vp->Size.x - btn_w - 12.0f);
                 if (ImGui::SmallButton(log_drawer_open ? "隐藏日志" : "日志输出")) {
@@ -839,6 +861,7 @@ namespace {
 
         // Deterministic GPU/D3D11 shutdown order.
         session.shutdown();
+        compare_panel.resetResources();
         viewport_tex.reset();
         renderer.shutdown();
         host.shutdown();
