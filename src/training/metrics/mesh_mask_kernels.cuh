@@ -24,22 +24,6 @@ namespace lfs::training {
         int height = 0;
     };
 
-    [[nodiscard]] lfs::core::Tensor rasterize_mesh_coverage(
-        const lfs::core::Tensor& vertices,
-        const lfs::core::Tensor& indices,
-        const MeshMaskCamera& camera,
-        float z_near,
-        cudaStream_t stream = nullptr);
-
-    [[nodiscard]] lfs::core::Tensor rasterize_mesh_coverage(
-        const lfs::core::Tensor& vertices,
-        const lfs::core::Tensor& indices,
-        const MeshMaskCamera& camera,
-        const lfs::core::Tensor& inverse_sample_map,
-        const lfs::core::UndistortParams& distortion,
-        float z_near,
-        cudaStream_t stream = nullptr);
-
     // Pixels within `radius` of each projected point, closed by `close` pixels so gaps between
     // neighbouring points fill in. `distortion` projects through the source lens for distorted evaluation.
     [[nodiscard]] lfs::core::Tensor splat_point_coverage(

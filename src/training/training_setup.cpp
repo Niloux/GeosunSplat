@@ -27,9 +27,6 @@
 #include "lfs/training/sh_value_storage.hpp"
 #include "noise_infill.hpp"
 #include "normal_auto_generate.hpp"
-#ifndef LFS_TRAINER_ONLY
-#include "rendering/mesh2splat.hpp"
-#endif
 #include "strategies/strategy_utils.hpp"
 #include "trainer.hpp"
 #include <algorithm>
@@ -259,42 +256,13 @@ namespace lfs::training {
         // count grows with the square of the resolution. Refitting the resolution keeps the
         // whole surface covered within the budget, where dropping random splats leaves holes.
         lfs::Result<std::unique_ptr<lfs::core::SplatData>> splatsFromInitMesh(
-            const lfs::core::MeshData& mesh,
+            const lfs::core::MeshData&,
             const std::filesystem::path& init_file,
-            const int resolution,
-            const int64_t budget) {
-#ifdef LFS_TRAINER_ONLY
-            static_cast<void>(mesh);
-            static_cast<void>(resolution);
-            static_cast<void>(budget);
+            const int,
+            const int64_t) {
             return initFileError(std::format("Cannot initialize from mesh '{}': Mesh2Splat is not "
-                                             "available in the trainer-only build",
+                                             "available in this slim build",
                                              lfs::core::path_to_utf8(init_file)));
-#else
-            lfs::core::Mesh2SplatOptions options;
-            options.resolution_target = resolution;
-            auto converted = lfs::rendering::mesh_to_splat(mesh, options);
-            while (converted && budget > 0 && static_cast<int64_t>((*converted)->size()) > budget &&
-                   options.resolution_target > lfs::core::Mesh2SplatOptions::kMinResolution) {
-                const double shrink = std::sqrt(static_cast<double>(budget) / static_cast<double>((*converted)->size()));
-                const int fitted_resolution = std::clamp(static_cast<int>(options.resolution_target * shrink),
-                                                         lfs::core::Mesh2SplatOptions::kMinResolution,
-                                                         options.resolution_target - 1);
-                LOG_INFO("Mesh init: {} splats at resolution {} exceed the budget of {}, converting at resolution {}",
-                         (*converted)->size(), options.resolution_target, budget, fitted_resolution);
-                options.resolution_target = fitted_resolution;
-                converted.value().reset();
-                converted = lfs::rendering::mesh_to_splat(mesh, options);
-            }
-            if (!converted) {
-                return initFileError(std::format("Failed to convert mesh '{}' to splats: {}",
-                                                 lfs::core::path_to_utf8(init_file), converted.error()));
-            }
-            LOG_INFO("Mesh init: {} splats from {} triangles in {} (resolution {})",
-                     (*converted)->size(), mesh.face_count(), lfs::core::path_to_utf8(init_file.filename()),
-                     options.resolution_target);
-            return std::move(*converted);
-#endif
         }
 
         void warnIfMeshResolutionIgnored(const lfs::core::param::OptimizationParameters& opt) {

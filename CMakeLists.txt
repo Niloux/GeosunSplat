@@ -24,7 +24,7 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${LFS_VCPKG_OVERL
 # Python, video, MCP/TCP or MoGe preprocessing, and none of their vcpkg packages.
 option(LFS_TRAINER_ONLY "Build only the headless lfs_train executable without GUI, Python and video dependencies" OFF)
 if(LFS_TRAINER_ONLY)
-    if(BUILD_TESTS OR BUILD_TRAINING_TESTS OR BUILD_UNICODE_TEST_ONLY OR BUILD_FORMAT_TESTS OR BUILD_PANEL_LAYOUT_TESTS OR BUILD_VISUALIZER_TESTS OR BUILD_LOCALIZATION_TESTS)
+    if(BUILD_TESTS OR BUILD_TRAINING_TESTS OR BUILD_UNICODE_TEST_ONLY)
         message(FATAL_ERROR "LFS_TRAINER_ONLY cannot be combined with the test options; use a regular build directory for tests")
     endif()
     if(BUILD_PORTABLE)
@@ -38,7 +38,7 @@ endif()
 # cache values are visible before project(), when the vcpkg toolchain resolves
 # manifest features.
 list(REMOVE_ITEM VCPKG_MANIFEST_FEATURES tests)
-if(BUILD_TESTS OR BUILD_TRAINING_TESTS OR BUILD_UNICODE_TEST_ONLY OR BUILD_FORMAT_TESTS OR BUILD_PANEL_LAYOUT_TESTS OR BUILD_VISUALIZER_TESTS)
+if(BUILD_TESTS OR BUILD_TRAINING_TESTS OR BUILD_UNICODE_TEST_ONLY)
     list(APPEND VCPKG_MANIFEST_FEATURES tests)
 endif()
 list(REMOVE_DUPLICATES VCPKG_MANIFEST_FEATURES)
@@ -206,11 +206,7 @@ add_custom_target(lfs_git_version ALL
 
 option(BUILD_TESTS "Build tests" OFF)
 option(BUILD_TRAINING_TESTS "Build focused Torch-free CUDA training, rasterizer, and VRAM tests" OFF)
-option(BUILD_PANEL_LAYOUT_TESTS "Build focused panel layout and registry tests" OFF)
-option(BUILD_VISUALIZER_TESTS "Build CPU-only visualizer tests without LibTorch" OFF)
-option(BUILD_FORMAT_TESTS "Build only the CPU-only .licht format tests (no CUDA)" OFF)
 option(BUILD_UNICODE_TEST_ONLY "Build only Unicode path tests (no CUDA runtime linkage)" OFF)
-option(BUILD_LOCALIZATION_TESTS "Register headless localization contract tests without LibTorch" OFF)
 option(LFS_FAST_COMPILE "Optimize measured slow C++ components for build speed instead of runtime speed (WIN32 only)" OFF)
 # Cannot catch MSVC-specific dllimport template issues in third-party DLLs (e.g. Rml::ObserverPtr).
 option(LFS_HIDDEN_SYMBOLS "Check Windows DLL export boundaries with hidden visibility on non-Windows" OFF)
@@ -250,7 +246,6 @@ option(BUILD_PORTABLE "Build portable distribution" OFF)
 if(BUILD_PORTABLE)
     set(BUILD_CUDA_PTX_ONLY ON CACHE BOOL "" FORCE)
     set(BUILD_TESTS OFF CACHE BOOL "" FORCE)
-    set(BUILD_FORMAT_TESTS OFF CACHE BOOL "" FORCE)
     add_compile_definitions(LFS_BUILD_PORTABLE=1)
     message(STATUS "Portable: PTX-only, tests disabled")
 endif()
@@ -460,10 +455,6 @@ else()
 endif()
 
 
-if(DEFINED TORCH_CUDA_ARCH_LIST)
-    unset(TORCH_CUDA_ARCH_LIST CACHE)
-endif()
-
 if(BUILD_CUDA_PTX_ONLY)
     # PTX-only: JIT compile at runtime, smaller binary
     if(NOT BUILD_CUDA_MIN_SM MATCHES "^[0-9]+$")
@@ -482,14 +473,9 @@ if(BUILD_CUDA_PTX_ONLY)
     endforeach()
     set(LFS_RUNTIME_MIN_SM "${BUILD_CUDA_MIN_SM}")
 
-    math(EXPR _maj "${BUILD_CUDA_MIN_SM}/10")
-    math(EXPR _min "${BUILD_CUDA_MIN_SM}%10")
-    set(TORCH_CUDA_ARCH_LIST "${_maj}.${_min}+PTX" CACHE STRING "" FORCE)
-
     message(STATUS "CUDA: PTX-only (SM >= ${BUILD_CUDA_MIN_SM}, JIT at runtime)")
 else()
     # Native GPU only
-    set(TORCH_CUDA_ARCH_LIST "${DETECTED_COMPUTE_CAP}" CACHE STRING "" FORCE)
     string(REPLACE "." "" LFS_RUNTIME_MIN_SM "${DETECTED_COMPUTE_CAP}")
     message(STATUS "CUDA: native (${LichtFeld-Studio_CUDA_ARCH})")
 endif()
@@ -506,32 +492,6 @@ find_package(CUDAToolkit 12.8 REQUIRED)
 set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} --extended-lambda --expt-relaxed-constexpr")
 if(WIN32)
     set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} --diag-suppress 221,1394,1388 -Xcompiler=/wd4267 -Xcompiler=/Zc:preprocessor")
-endif()
-
-# Create nvToolsExt target BEFORE finding Torch (PyTorch expects this)
-if(NOT TARGET CUDA::nvToolsExt)
-    find_library(NVTOOLSEXT_LIBRARY
-            NAMES nvToolsExt
-            PATHS
-            ${CUDAToolkit_LIBRARY_ROOT}
-            ${CUDAToolkit_LIBRARY_DIR}
-            ${CUDAToolkit_TARGET_DIR}/lib64
-            /usr/local/cuda-12.8/lib64
-            PATH_SUFFIXES lib lib64
-            NO_DEFAULT_PATH
-    )
-
-    if(NVTOOLSEXT_LIBRARY)
-        add_library(CUDA::nvToolsExt UNKNOWN IMPORTED)
-        set_target_properties(CUDA::nvToolsExt PROPERTIES
-                IMPORTED_LOCATION ${NVTOOLSEXT_LIBRARY}
-        )
-        message(STATUS "Created CUDA::nvToolsExt target: ${NVTOOLSEXT_LIBRARY}")
-    else()
-        # Create empty interface library (nvToolsExt is deprecated in CUDA 12+)
-        add_library(CUDA::nvToolsExt INTERFACE IMPORTED)
-        message(STATUS "nvToolsExt not found (normal for CUDA 12+), created empty interface target")
-    endif()
 endif()
 
 message(STATUS "CUDA Toolkit ${CUDAToolkit_VERSION} found at ${CUDAToolkit_TARGET_DIR}")
@@ -554,8 +514,6 @@ find_package(xxHash CONFIG REQUIRED)
 # Zero-to-one clip-space depth [0, 1] for D3D11/CUDA rasterizer camera conventions.
 target_compile_definitions(glm::glm INTERFACE GLM_FORCE_DEPTH_ZERO_TO_ONE)
 
-# TORCH_CUDA_ARCH_LIST is already defined by Torch
-# use it here as the global default CUDA architecture list too
 if(LichtFeld-Studio_CUDA_ARCH)
     set(CMAKE_CUDA_ARCHITECTURES "${LichtFeld-Studio_CUDA_ARCH}" CACHE STRING "CUDA architectures" FORCE)
 endif()
@@ -694,21 +652,13 @@ endif() # NOT LFS_TRAINER_ONLY
 # =============================================================================
 # TESTING (Optional)
 # =============================================================================
-if(BUILD_TESTS OR BUILD_TRAINING_TESTS OR BUILD_UNICODE_TEST_ONLY OR BUILD_FORMAT_TESTS OR BUILD_LOCALIZATION_TESTS OR BUILD_PANEL_LAYOUT_TESTS OR BUILD_VISUALIZER_TESTS)
+if(BUILD_TESTS OR BUILD_TRAINING_TESTS OR BUILD_UNICODE_TEST_ONLY)
     enable_testing()
     add_subdirectory(tests)
     if(BUILD_UNICODE_TEST_ONLY)
         message(STATUS "Unicode path test enabled. Build with 'ninja unicode_path_test' and run with 'ctest -R UnicodePathTest'")
     elseif(BUILD_TRAINING_TESTS AND NOT BUILD_TESTS)
         message(STATUS "Torch-free training tests enabled. Build targets 'gsplat_tests' and 'vram_and_map_tests'")
-    elseif(BUILD_LOCALIZATION_TESTS AND NOT BUILD_TESTS)
-        message(STATUS "Headless localization tests enabled. Build with 'ninja test_localization_contracts' and run with 'ctest -R LocalizationContracts'")
-    elseif(BUILD_PANEL_LAYOUT_TESTS AND NOT BUILD_TESTS)
-        message(STATUS "Panel layout tests enabled. Build target panel_layout_tests to run them")
-    elseif(BUILD_VISUALIZER_TESTS AND NOT BUILD_TESTS)
-        message(STATUS "CPU-only visualizer tests enabled. Build target lichtfeld_visualizer_tests and run with 'ctest -R lichtfeld_visualizer_tests'")
-    elseif(NOT BUILD_TESTS)
-        message(STATUS "Format tests enabled. Build with 'ninja lichtfeld_format_tests' and run with 'ctest -L format'")
     else()
         message(STATUS "Tests enabled. Build with 'ninja lichtfeld_tests' and run with 'ninja run_tests' or 'ctest -L fast'")
     endif()

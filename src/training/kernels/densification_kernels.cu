@@ -850,53 +850,6 @@ namespace lfs::training::kernels {
         LFS_CUDA_LAUNCH_CHECK(stream, "training.densify.div_by_median");
     }
 
-    __global__ void accumulate_edge_scores_sparse_kernel(
-        float* __restrict__ view_scores,
-        float* __restrict__ score_sum,
-        const bool* __restrict__ frozen_mask,
-        const size_t frozen_n,
-        const uint32_t* __restrict__ visible_indices,
-        const size_t n_visible,
-        const radix_select::State* __restrict__ median) {
-        const size_t k = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-        if (k >= n_visible)
-            return;
-        const uint32_t prim = visible_indices[k];
-        const float val = view_scores[prim];
-        if (val == 0.0f)
-            return;
-        view_scores[prim] = 0.0f;
-        if (median->total == 0u || isnan(val))
-            return;
-        if (frozen_mask != nullptr && prim < frozen_n && frozen_mask[prim])
-            return;
-        score_sum[prim] += val / fmaxf(median->value, 1e-9f);
-    }
-
-    void launch_normalize_and_accumulate_edge_scores_sparse(
-        float* view_scores,
-        float* score_sum,
-        const bool* frozen_mask,
-        const size_t frozen_n,
-        const uint32_t* visible_indices,
-        const size_t n_visible,
-        cudaStream_t stream) {
-        stream = resolve_stream(stream);
-        if (n_visible == 0 || view_scores == nullptr || score_sum == nullptr || visible_indices == nullptr)
-            return;
-        LFS_ASSERT_MSG(n_visible <= static_cast<size_t>(std::numeric_limits<unsigned int>::max()),
-                       "positive-median input exceeds the 32-bit count limit");
-
-        radix_select::Workspace workspace(stream);
-        radix_select::run<true, true>(view_scores, n_visible, workspace.state, workspace.hist, stream,
-                                      visible_indices);
-        constexpr int kBlock = 256;
-        const int grid = static_cast<int>((n_visible + kBlock - 1) / kBlock);
-        accumulate_edge_scores_sparse_kernel<<<grid, kBlock, 0, stream>>>(
-            view_scores, score_sum, frozen_mask, frozen_n, visible_indices, n_visible, workspace.state);
-        LFS_CUDA_LAUNCH_CHECK(stream, "training.densify.accumulate_edge_scores_sparse");
-    }
-
     namespace {
         __global__ void accumulate_projected_screen_share_kernel(
             const int32_t* __restrict__ radii, const float* __restrict__ means2d,

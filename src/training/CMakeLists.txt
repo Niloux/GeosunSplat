@@ -113,7 +113,6 @@ set(TRAINING_NEW_SOURCES
     strategies/mrnf_retire.cpp
     strategies/blob_seeding.cpp
     strategies/strategy_factory.cpp
-    strategies/improved_gs_plus.cpp
     rasterization/gsplat_rasterizer.cpp
     rasterization/pop_scores.cpp
     components/config_serialization.cpp

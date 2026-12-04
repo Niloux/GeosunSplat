@@ -15,7 +15,6 @@
 #include "core/filename_key.hpp"
 #include "core/image_io.hpp"
 #include "core/logger.hpp"
-#include "core/mesh_data.hpp"
 #include "core/native_fs.hpp"
 #include "core/path_utils.hpp"
 #include "core/provenance.hpp"
@@ -554,39 +553,9 @@ namespace lfs::training {
     }
 
     lfs::Result<EvaluationMesh> load_evaluation_mesh(
-        const std::filesystem::path& path, const std::array<float, 3>& training_origin) {
-        lfs::io::LoadOptions options;
-        options.mesh_geometry_only = true;
-        auto loaded = lfs::io::Loader::create()->load(path, options);
-        if (!loaded)
-            return evaluation_error(loaded.error().format(), LFS_SOURCE_SITE_CURRENT());
-        const auto* mesh = std::get_if<std::shared_ptr<lfs::core::MeshData>>(&loaded->data);
-        if (!mesh || !*mesh)
-            return evaluation_error("the file does not contain a triangle mesh", LFS_SOURCE_SITE_CURRENT());
-        const auto& data = **mesh;
-        if (!data.indices.is_valid() || data.indices.numel() == 0)
-            return evaluation_error("the mesh has no triangles", LFS_SOURCE_SITE_CURRENT());
-        assert(data.vertices.ndim() == 2 && data.vertices.shape()[1] == 3);
-        assert(data.indices.ndim() == 2 && data.indices.shape()[1] == 3);
-
-        const auto positions = data.vertices.cpu().contiguous().to_vector();
-        std::array<float, 3> lower{std::numeric_limits<float>::max(), std::numeric_limits<float>::max(),
-                                   std::numeric_limits<float>::max()};
-        std::array<float, 3> upper{std::numeric_limits<float>::lowest(), std::numeric_limits<float>::lowest(),
-                                   std::numeric_limits<float>::lowest()};
-        for (size_t i = 0; i < positions.size(); ++i) {
-            lower[i % 3] = std::min(lower[i % 3], positions[i]);
-            upper[i % 3] = std::max(upper[i % 3], positions[i]);
-        }
-        const float diagonal = std::hypot(upper[0] - lower[0], upper[1] - lower[1], upper[2] - lower[2]);
-
-        const auto origin = lfs::core::Tensor::from_vector(
-            {training_origin[0], training_origin[1], training_origin[2]},
-            lfs::core::TensorShape({1, 3}), lfs::core::Device::CUDA);
-        return EvaluationMesh{
-            .vertices = (data.vertices.to(lfs::core::Device::CUDA) - origin).contiguous(),
-            .indices = data.indices.to(lfs::core::Device::CUDA).contiguous(),
-            .z_near = std::max(1.0e-6f, 1.0e-4f * diagonal)};
+        const std::filesystem::path&, const std::array<float, 3>&) {
+        return evaluation_error("Mesh evaluation masks are unavailable in this slim build",
+                                LFS_SOURCE_SITE_CURRENT());
     }
 
     lfs::Result<lfs::core::SplatData> load_evaluation_splat(
@@ -1078,46 +1047,8 @@ namespace lfs::training {
             }
 
             if (mesh) {
-                const auto stream = rendered->output.image.stream();
-                const auto R = camera.R().cpu().contiguous().to_vector();
-                const auto T = camera.T().cpu().contiguous().to_vector();
-                MeshMaskCamera mesh_camera;
-                mesh_camera.world_to_camera = {R[0], R[1], R[2], T[0],
-                                               R[3], R[4], R[5], T[1],
-                                               R[6], R[7], R[8], T[2]};
-                lfs::core::Tensor coverage;
-                if (mask_lens) {
-                    mesh_camera.fx = mask_lens->src_fx;
-                    mesh_camera.fy = mask_lens->src_fy;
-                    mesh_camera.cx = mask_lens->src_cx;
-                    mesh_camera.cy = mask_lens->src_cy;
-                    mesh_camera.width = inputs.source_width;
-                    mesh_camera.height = inputs.source_height;
-                    const auto samples = lfs::core::inverse_distortion_sample_map(*mask_lens, stream);
-                    coverage = rasterize_mesh_coverage(
-                        mesh->vertices, mesh->indices, mesh_camera, samples, *mask_lens,
-                        mesh->z_near, stream);
-                } else {
-                    mesh_camera.fx = geometry.fx;
-                    mesh_camera.fy = geometry.fy;
-                    mesh_camera.cx = geometry.cx;
-                    mesh_camera.cy = geometry.cy;
-                    mesh_camera.width = geometry.width;
-                    mesh_camera.height = geometry.height;
-                    coverage = rasterize_mesh_coverage(
-                        mesh->vertices, mesh->indices, mesh_camera, mesh->z_near, stream);
-                }
-                if (mesh->invert)
-                    coverage = coverage.eq(0).to(lfs::core::DataType::UInt8);
-                metric_mask = validity_mask.is_valid()
-                                  ? (coverage.to(lfs::core::DataType::Float32) *
-                                     validity_mask.to(lfs::core::DataType::Float32))
-                                        .gt(0.5f)
-                                        .to(lfs::core::DataType::UInt8)
-                                        .contiguous()
-                                  : coverage;
-                if (metric_mask.to(lfs::core::DataType::Float32).sum().item<float>() <= 0.0f)
-                    return evaluation_error("mesh mask covers no evaluated pixel", LFS_SOURCE_SITE_CURRENT());
+                return evaluation_error("Mesh evaluation masks are unavailable in this slim build",
+                                        LFS_SOURCE_SITE_CURRENT());
             }
 
             if (rendered->raw_image.is_valid())

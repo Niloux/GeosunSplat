@@ -64,9 +64,6 @@
 #include "normal_auto_generate.hpp"
 #include "optimizer/adam_optimizer.hpp"
 #include "preprocessing/lens_priors.hpp"
-#ifndef LFS_TRAINER_ONLY
-#include "python/runner.hpp"
-#endif
 #include "rasterization/gsplat/GeometryFeatures.h"
 #include "rasterization/gsplat/Ops.h"
 #include "rasterization/gsplat_rasterizer.hpp"
@@ -4498,16 +4495,8 @@ namespace lfs::training {
 
             // Execute configured Python scripts to register iteration callbacks
             if (!python_scripts_.empty()) {
-#ifdef LFS_TRAINER_ONLY
                 return std::unexpected(std::string(
-                    "Python scripts are not supported by the trainer-only build"));
-#else
-                auto py_result = lfs::python::run_scripts(python_scripts_);
-                if (!py_result) {
-                    return std::unexpected(std::format("Failed to run Python scripts: {}",
-                                                       lfs::format_for_developer(py_result.error())));
-                }
-#endif
+                    "Python scripts are not supported in this slim build"));
             }
 
             initialized_ = true;
@@ -5900,7 +5889,6 @@ namespace lfs::training {
                                                         step_params.ppisp_freeze_gaussians_on_distill &&
                                                         iter >= ppisp_activation_step;
                 const bool use_pixel_error_densification = !in_popspa && ((step_params.strategy == "mcmc") ||
-                                                                          (step_params.strategy == "igs+") ||
                                                                           (core::param::is_mrnf_strategy(step_params.strategy) &&
                                                                            step_params.use_error_map));
                 const bool use_ssim_error = use_pixel_error_densification;

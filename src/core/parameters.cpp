@@ -1167,8 +1167,8 @@ namespace lfs::core {
                                    static_cast<uint64_t>(bilateral_grid_W))
                 return std::format("bilateral grid dimensions are too large ({}x{}x{})",
                                    bilateral_grid_X, bilateral_grid_Y, bilateral_grid_W);
-            if (gut && canonical_strategy_name(strategy) == kStrategyIGSPlus)
-                return "GUT and igs+ strategy cannot be used together";
+            if (canonical_strategy_name(strategy) == kStrategyIGSPlus)
+                return "igs+ strategy is unavailable in this GUT-only build; use mrnf or mcmc";
             if (pose_opt)
                 return "pose_opt is unavailable in this GUT-only build (train distorted cameras with GUT or --undistort instead)";
             if (use_exposure_correction &&
