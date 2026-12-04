@@ -230,7 +230,7 @@ if(BUILD_VISUALIZER_TESTS)
     # the driver API directly too, and CI imports the module from a plain Python
     # process where nothing has loaded nvcuda.dll first.
     if(MSVC)
-        foreach(_driver_user IN ITEMS lfs_core lfs_visualizer lfs_mcp lfs_py)
+        foreach(_driver_user IN ITEMS lfs_core lfs_visualizer lfs_py)
             if(TARGET ${_driver_user})
                 target_link_options(${_driver_user} PRIVATE "/DELAYLOAD:nvcuda.dll")
                 target_link_libraries(${_driver_user} PRIVATE delayimp)
@@ -1377,12 +1377,10 @@ target_compile_definitions(lichtfeld_tests PRIVATE LFS_SIMPLIFY_TEST_PLY="${LFS_
 
 if(CMAKE_CXX_LINK_GROUP_USING_RESCAN_SUPPORTED)
     set(LFS_TEST_INTERNAL_LINK_LIBS
-        "$<LINK_GROUP:RESCAN,lfs_mcp,lfs_tcp,lfs_visualizer,lfs_sequencer,lfs_rendering,lfs_training,lfs_core,lfs_geometry,lfs_io,lfs_video,fastlfs_backend,spz_lib,lfs_python_utils>"
+        "$<LINK_GROUP:RESCAN,lfs_visualizer,lfs_sequencer,lfs_rendering,lfs_training,lfs_core,lfs_geometry,lfs_io,lfs_video,fastlfs_backend,spz_lib,lfs_python_utils>"
     )
 else()
     set(LFS_TEST_INTERNAL_LINK_LIBS
-        lfs_mcp
-        lfs_tcp
         lfs_visualizer
         lfs_sequencer
         lfs_rendering

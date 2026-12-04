@@ -13,11 +13,6 @@
 #include <thread>
 #include <vector>
 
-#define CPPHTTPLIB_OPENSSL_SUPPORT
-#include <httplib.h>
-
-#include "core/tls_distrust.hpp"
-
 namespace lfs::vis::gui {
 
     MenuBar::MenuBar() = default;
@@ -49,23 +44,7 @@ namespace lfs::vis::gui {
         if (video_id.empty() || thumbnails_.contains(video_id))
             return;
 
-        auto& thumb = thumbnails_[video_id];
-        thumb.state = Thumbnail::State::LOADING;
-
-        thumb.download_future = std::async(std::launch::async, [video_id]() -> std::vector<uint8_t> {
-            httplib::Client cli("https://img.youtube.com");
-            cli.set_server_certificate_verifier([](SSL* ssl) {
-                return lfs::core::peer_chain_has_distrusted_ca(ssl) ? httplib::SSLVerifierResponse::CertificateRejected
-                                                                    : httplib::SSLVerifierResponse::NoDecisionMade;
-            });
-            cli.set_connection_timeout(5);
-            cli.set_read_timeout(5);
-
-            if (const auto res = cli.Get("/vi/" + video_id + "/mqdefault.jpg"))
-                if (res->status == 200)
-                    return {res->body.begin(), res->body.end()};
-            return {};
-        });
+        thumbnails_[video_id].state = Thumbnail::State::FAILED;
     }
 
     void MenuBar::updateThumbnails() {

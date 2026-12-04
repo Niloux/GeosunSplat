@@ -691,24 +691,22 @@ add_subdirectory(src/rendering)  # Rendering module (lfs::rendering namespace)
 add_subdirectory(src/sequencer)  # Sequencer module (lfs::sequencer namespace)
 add_subdirectory(src/preprocessing) # CLI preprocessing module (ONNXRuntime)
 add_subdirectory(src/visualizer) # Visualizer module (lfs::vis namespace)
-add_subdirectory(src/tcp)        # TCP event server (ZMQ responder + publisher)
 endif()
 add_subdirectory(src/geometry)   # Geometry utilities
 if(NOT LFS_TRAINER_ONLY)
-add_subdirectory(src/mcp)        # MCP server (AI agent integration)
 add_subdirectory(src/python)
 endif()
 
 if(LFS_HIDDEN_SYMBOLS AND NOT WIN32 AND NOT LFS_TRAINER_ONLY)
     # Match the libraries using LFS_*_API DLL exports; leave static libraries alone.
-    set_target_properties(lfs_logger lfs_core lfs_visualizer lfs_mcp PROPERTIES
+    set_target_properties(lfs_logger lfs_core lfs_visualizer PROPERTIES
         CXX_VISIBILITY_PRESET hidden
         CUDA_VISIBILITY_PRESET hidden
         VISIBILITY_INLINES_HIDDEN ON
     )
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         # ELF shared links otherwise defer missing exports until Python imports the module.
-        foreach(_lfs_export_consumer IN ITEMS lfs_logger lfs_core lfs_visualizer lfs_mcp lfs_py)
+        foreach(_lfs_export_consumer IN ITEMS lfs_logger lfs_core lfs_visualizer lfs_py)
             target_link_options(${_lfs_export_consumer} PRIVATE "LINKER:--no-undefined")
         endforeach()
         # SPZ globals must stay local: the Python module links another copy of its archive.
@@ -732,14 +730,6 @@ else()
 add_executable(${PROJECT_NAME}
     src/app/main.cpp
     src/app/application.cpp
-    src/app/mcp_gui_tools.cpp
-    src/app/mcp_operator_schema.cpp
-    src/app/mcp_operator_tools.cpp
-    src/app/mcp_runtime_tools.cpp
-    src/app/mcp_sequencer_tools.cpp
-    src/app/mcp_shader_tools.cpp
-    src/app/mcp_editor_tools.cpp
-    src/app/mcp_ui_registry_tools.cpp
     src/app/compare.cpp
     src/app/converter.cpp
     src/app/batch_trainer.cpp
@@ -763,7 +753,6 @@ lfs_add_windows_version_resource(lfs_diagnostics "LichtFeld Studio diagnostics")
 lfs_add_windows_version_resource(lfs_logger "LichtFeld Studio logging")
 lfs_add_windows_version_resource(lfs_event_bridge "LichtFeld Studio event bridge")
 lfs_add_windows_version_resource(lfs_visualizer "LichtFeld Studio visualizer")
-lfs_add_windows_version_resource(lfs_mcp "LichtFeld Studio MCP server")
 lfs_add_windows_version_resource(lfs_python_runtime "LichtFeld Studio Python runtime")
 lfs_add_windows_version_resource(lfs_py "LichtFeld Studio Python module")
 
@@ -775,8 +764,7 @@ foreach(_lfs_git_version_consumer IN ITEMS
         ${PROJECT_NAME}
         lfs_core
         lfs_visualizer
-        lfs_py
-        lfs_mcp)
+        lfs_py)
     if(TARGET ${_lfs_git_version_consumer})
         add_dependencies(${_lfs_git_version_consumer} lfs_git_version)
     endif()
@@ -794,9 +782,8 @@ target_include_directories(${PROJECT_NAME}
         ${CMAKE_CURRENT_BINARY_DIR}/include
         ${CMAKE_CURRENT_SOURCE_DIR}/src/app/include  # For app headers
         ${CMAKE_CURRENT_SOURCE_DIR}/src              # For training/, visualizer/, etc.
-        ${CMAKE_CURRENT_SOURCE_DIR}/src/visualizer   # For internal visualizer headers used by GUI MCP
-        ${CMAKE_CURRENT_SOURCE_DIR}/src/rendering/include  # For rendering headers (MCP GUI tools)
-        ${CMAKE_CURRENT_SOURCE_DIR}/src/tcp          # For tcp event server
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/visualizer   # For internal visualizer headers used by app
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/rendering/include  # For rendering headers
         ${CMAKE_CURRENT_SOURCE_DIR}/external         # For external headers
 
         ${CUDAToolkit_INCLUDE_DIRS}
@@ -804,13 +791,11 @@ target_include_directories(${PROJECT_NAME}
 
 if(CMAKE_CXX_LINK_GROUP_USING_RESCAN_SUPPORTED)
     set(LFS_APP_INTERNAL_LINK_LIBS
-        "$<LINK_GROUP:RESCAN,lfs_visualizer,lfs_mcp,lfs_sequencer,lfs_rendering_tensor,lfs_training,lfs_preprocessing,lfs_geometry,lfs_core,lfs_io,lfs_video,fastlfs_backend,lfs_python_utils,lfs_tcp>"
+        "$<LINK_GROUP:RESCAN,lfs_visualizer,lfs_sequencer,lfs_rendering_tensor,lfs_training,lfs_preprocessing,lfs_geometry,lfs_core,lfs_io,lfs_video,fastlfs_backend,lfs_python_utils>"
     )
 else()
     set(LFS_APP_INTERNAL_LINK_LIBS
         lfs_visualizer
-        lfs_tcp
-        lfs_mcp
         lfs_sequencer
         lfs_rendering_tensor
         lfs_training
@@ -1322,7 +1307,6 @@ if(LFS_FAST_COMPILE AND MSVC)
         lfs_core
         lfs_training
         lfs_io
-        lfs_mcp
         Zep
         OpenMeshCore
     )
@@ -1447,10 +1431,6 @@ install(TARGETS lfs_visualizer
     LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
     RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
 )
-install(TARGETS lfs_mcp
-    LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
-    RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
-)
 install(FILES "${CMAKE_SOURCE_DIR}/LICENSE" "${CMAKE_SOURCE_DIR}/LICENSE-EXCEPTION.txt" DESTINATION ".")
 install(DIRECTORY "${CMAKE_SOURCE_DIR}/resources/licenses/"
         DESTINATION "${CMAKE_INSTALL_DATADIR}/LichtFeld-Studio/licenses")
@@ -1469,7 +1449,6 @@ install(DIRECTORY "${CMAKE_SOURCE_DIR}/src/visualizer/gui/assets/fonts" DESTINAT
 install(FILES "${CMAKE_SOURCE_DIR}/src/rendering/resources/assets/JetBrainsMono-Regular.ttf" DESTINATION "${INSTALL_RESOURCE_DIR}/assets/fonts")
 install(DIRECTORY "${CMAKE_SOURCE_DIR}/src/visualizer/gui/assets/themes" DESTINATION "${INSTALL_RESOURCE_DIR}/assets")
 install(DIRECTORY "${CMAKE_SOURCE_DIR}/src/visualizer/gui/assets/environments" DESTINATION "${INSTALL_RESOURCE_DIR}/assets")
-install(DIRECTORY "${CMAKE_SOURCE_DIR}/src/visualizer/gui/assets/vr" DESTINATION "${INSTALL_RESOURCE_DIR}/assets")
 install(FILES "${CMAKE_SOURCE_DIR}/src/visualizer/gui/assets/lichtfeld-icon.png" DESTINATION "${INSTALL_RESOURCE_DIR}/assets")
 install(FILES "${CMAKE_SOURCE_DIR}/src/visualizer/gui/assets/lichtfeld-splash-logo.png" DESTINATION "${INSTALL_RESOURCE_DIR}/assets")
 install(FILES "${CMAKE_SOURCE_DIR}/src/visualizer/gui/assets/lichtfeld-splash-logo-dark.png" DESTINATION "${INSTALL_RESOURCE_DIR}/assets")

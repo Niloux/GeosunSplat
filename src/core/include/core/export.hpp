@@ -12,7 +12,6 @@
 #define LFS_CORE_API
 #define LFS_IO_API
 #define LFS_VIS_API
-#define LFS_MCP_API
 #else
 #ifdef LFS_LOGGER_EXPORTS
 #define LFS_LOGGER_API __declspec(dllexport)
@@ -30,11 +29,6 @@
 #else
 #define LFS_VIS_API __declspec(dllimport)
 #endif
-#ifdef LFS_MCP_EXPORTS
-#define LFS_MCP_API __declspec(dllexport)
-#else
-#define LFS_MCP_API __declspec(dllimport)
-#endif
 #endif
 // rendering is a static library today (lfs_rendering_tensor / lfs_vulkan_rasterizer).
 // Empty on Windows like LFS_IO_API; visibility default on ELF.
@@ -45,7 +39,6 @@
 #define LFS_CORE_API      __attribute__((visibility("default")))
 #define LFS_IO_API        __attribute__((visibility("default")))
 #define LFS_VIS_API       __attribute__((visibility("default")))
-#define LFS_MCP_API       __attribute__((visibility("default")))
 #define LFS_RENDERING_API __attribute__((visibility("default")))
 #endif
 

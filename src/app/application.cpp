@@ -31,8 +31,6 @@
 #include "io/embedded_dataset.hpp"
 #include "io/project_document.hpp"
 #include "io/project_recovery.hpp"
-#include "tcp/include/tcp_publisher.hpp"
-#include "tcp/include/tcp_responder.hpp"
 #include "training/splat_mesh.hpp"
 #include "training/session_colors.hpp"
 #include "training/trainer.hpp"
@@ -40,15 +38,12 @@
 #include "visualizer/training/training_manager.hpp"
 #include "visualizer/visualizer.hpp"
 
-#include "app/mcp_gui_tools.hpp"
 #include "gui/gpu_memory_query.hpp"
 #include "io/filesystem_utils.hpp"
 #include "io/loader.hpp"
 #include "io/loaders/missing_dataset_images.hpp"
 #include "io/video/video_encoder.hpp"
 #include "io/video/video_export_schedule.hpp"
-#include "mcp/mcp_http_server.hpp"
-#include "mcp/mcp_tools.hpp"
 #include "preprocessing/preprocess.hpp"
 #include "python/runner.hpp"
 #include "rendering/coordinate_conventions.hpp"
@@ -815,251 +810,6 @@ namespace lfs::app {
             };
         }
 
-        int runHeadlessWithTCP(std::unique_ptr<lfs::core::param::TrainingParameters> params) {
-            if (params->dataset.data_path.empty() &&
-                !params->resume_checkpoint &&
-                !params->resume_project) {
-                LOG_ERROR("Headless with TCP mode requires --data-path or --resume");
-                return 1;
-            }
-
-            lfs::event::CommandCenterBridge::instance().set(&lfs::training::CommandCenter::instance());
-            HeadlessRunCoordinator coordinator;
-            HeadlessPluginSignalGuard plugin_signals;
-
-            {
-                core::Scene scene;
-                std::optional<core::param::TrainingParameters> checkpoint_params{std::nullopt};
-                std::optional<LoadedTrainingProject>
-                    training_project;
-
-                if (params->resume_project) {
-                    auto loaded =
-                        loadTrainingProject(
-                            *params, scene);
-                    if (!loaded) {
-                        LOG_ERROR(
-                            "Failed to load training project: {}",
-                            lfs::format_for_developer(
-                                loaded.error()));
-                        return 1;
-                    }
-                    checkpoint_params =
-                        loaded->params;
-                    training_project.emplace(
-                        std::move(*loaded));
-                } else if (params->resume_checkpoint) {
-                    const auto ckpt_params_result = loadCheckpointParams(*params, scene);
-                    if (!ckpt_params_result) {
-                        LOG_ERROR("Failed to load checkpoint: {}", ckpt_params_result.error());
-                        return 1;
-                    }
-                    checkpoint_params = *ckpt_params_result;
-                } else {
-                    LOG_INFO("Starting headless with TCP training...");
-
-                    if (const auto result = training::loadTrainingDataIntoScene(*params, scene); !result) {
-                        LOG_ERROR("Failed to load training data: {}", result.error());
-                        return 1;
-                    }
-
-                    if (const auto result = training::initializeTrainingModel(*params, scene); !result) {
-                        LOG_ERROR("Failed to initialize model: {}", result.error());
-                        return 1;
-                    }
-                }
-
-                auto manager = std::make_shared<vis::TrainerManager>();
-                manager->set_evaluation_weights_preparer(
-                    [no_download = params->no_download](const bool allow_download) {
-                        return prepare_lpips_weights(allow_download && !no_download);
-                    });
-                {
-                    const auto& effective_params =
-                        checkpoint_params
-                            ? *checkpoint_params
-                            : *params;
-
-                    if (!effective_params.python_scripts.empty()) {
-                        vis::gui::panels::PythonScriptManagerState::getInstance().setScripts(effective_params.python_scripts);
-                    }
-
-                    if (training_project) {
-                        std::optional<
-                            io::project::RecoverySession>
-                            recovery_session;
-                        if (const auto* session =
-                                training_project->document
-                                    .recovery_session()) {
-                            recovery_session = *session;
-                        }
-                        auto installed =
-                            training::
-                                installTrainerFromProjectCheckpoint(
-                                    scene,
-                                    training_project
-                                        ->document
-                                        .document(),
-                                    training_project
-                                        ->checkpoint_uuid,
-                                    effective_params,
-                                    core::path_to_utf8(
-                                        *params
-                                             ->resume_project),
-                                    training_project
-                                        ->iteration,
-                                    recovery_session);
-                        if (!installed) {
-                            LOG_ERROR(
-                                "Failed to complete project CKPT "
-                                "hydration before TCP training: {}",
-                                installed.error());
-                            return 1;
-                        }
-                        training::grant_headless_project_saves(
-                            *installed->trainer,
-                            effective_params,
-                            headless_project_save_destination(
-                                *params, *params->resume_project),
-                            training_project->snapshot_source_path);
-                        manager->setTrainer(
-                            std::move(installed->trainer));
-                    } else {
-                        // Legacy .resume auto-load remains unchanged.
-                        auto trainer =
-                            std::make_unique<training::Trainer>(
-                                scene);
-                        if (!effective_params.python_scripts
-                                 .empty()) {
-                            trainer->set_python_scripts(
-                                effective_params
-                                    .python_scripts);
-                        }
-                        trainer->setParams(effective_params);
-                        training::grant_headless_project_saves(
-                            *trainer, effective_params,
-                            headless_dataset_project_destination(effective_params),
-                            effective_params.dataset_project);
-                        manager->setTrainer(std::move(trainer));
-                    }
-                }
-
-                core::Tensor::trim_memory_pool();
-
-                try {
-                    tcp::ResponderServer responder(params->server.tcp_server_connection_port, manager);
-                    tcp::PublisherServer publisher(params->server.tcp_broadcast_connection_port, manager);
-
-                    responder.start();
-                    publisher.start();
-                    LOG_INFO("Responder server listening on {}", responder.getEndpoint());
-                    LOG_INFO("Publisher server listening on {}", publisher.getEndpoint());
-
-                    std::mutex completion_mutex;
-                    std::condition_variable completion_cv;
-                    std::optional<core::events::state::TrainingCompleted> completion;
-                    lfs::event::ScopedHandler completion_subscription;
-                    completion_subscription.subscribe<core::events::state::TrainingCompleted>(
-                        [&](const core::events::state::TrainingCompleted& event) {
-                            {
-                                std::lock_guard lock(completion_mutex);
-                                if (completion) {
-                                    return;
-                                }
-                                completion = event;
-                            }
-                            completion_cv.notify_all();
-                        });
-
-                    if (!manager->startTraining()) {
-                        throw std::runtime_error("Failed to start TCP headless training");
-                    }
-
-                    bool stop_requested = false;
-                    std::optional<std::chrono::steady_clock::time_point> stop_deadline;
-                    std::string completion_error;
-                    std::unique_lock completion_lock(completion_mutex);
-                    while (!completion) {
-                        completion_cv.wait_for(completion_lock, std::chrono::milliseconds(100));
-                        if (completion) {
-                            break;
-                        }
-
-                        if (coordinator.interrupted() && !stop_requested) {
-                            stop_requested = true;
-                            stop_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
-                            completion_lock.unlock();
-                            LOG_INFO("Interrupt signal received, requesting TCP training stop");
-                            manager->stopTraining();
-                            completion_lock.lock();
-                        }
-
-                        if (manager->isFinished()) {
-                            completion_error = "Training reached a terminal state without a completion event";
-                            break;
-                        }
-                        if (stop_deadline && std::chrono::steady_clock::now() >= *stop_deadline) {
-                            completion_error = "Timed out waiting for interrupted TCP training to save and stop";
-                            break;
-                        }
-                    }
-                    completion_lock.unlock();
-
-                    if (!manager->waitForCompletion()) {
-                        throw std::runtime_error("Training worker did not finish after terminal event");
-                    }
-
-                    if (!completion_error.empty()) {
-                        throw std::runtime_error(completion_error);
-                    }
-                    if (!completion) {
-                        throw std::runtime_error("TCP training completion was not observed");
-                    }
-
-                    publisher.stop();
-                    responder.stop();
-                    responder.join();
-                } catch (const std::exception& e) {
-                    LOG_ERROR("Headless TCP lifecycle failed: {}", e.what());
-                    return 1;
-                }
-
-                if (manager->getStateMachine().getFinishReason() == vis::FinishReason::Error) {
-                    LOG_ERROR("Training error: {}", manager->getLastError());
-                    if (!params->python_scripts.empty()) {
-                        core::teardown_gpu_before_exit();
-                        python::finalize();
-                        core::flush_and_exit(1);
-                    }
-                    return 1;
-                }
-
-                if (training_project && !params->dataset.output_path_explicit) {
-                    if (auto rebound =
-                            training_project->document
-                                .rebind_after_durable_merge();
-                        !rebound) {
-                        LOG_ERROR(
-                            "Headless TCP recovery merge could not rebind the live project document: {}",
-                            lfs::format_for_developer(
-                                rebound.error()));
-                        return 1;
-                    }
-                }
-
-                LOG_INFO("Headless with TCP training completed");
-            }
-
-            core::teardown_gpu_before_exit();
-
-            const int exit_code = coordinator.interrupted() ? coordinator.interrupted_exit_code() : 0;
-            if (!params->python_scripts.empty()) {
-                python::finalize();
-                core::flush_and_exit(exit_code);
-            }
-            return exit_code;
-        }
-
         int runHeadless(std::unique_ptr<lfs::core::param::TrainingParameters> params) {
             if (params->dataset.data_path.empty() &&
                 !params->resume_checkpoint &&
@@ -1788,9 +1538,6 @@ namespace lfs::app {
             });
 
             constexpr auto graphics_backend = lfs::vis::GraphicsBackend::Vulkan;
-            mcp::McpHttpServer mcp_http({.enable_resources = true});
-            const auto mcp_preferences = vis::loadMcpPreferences();
-            const auto mcp_port_override = params->mcp_port;
             const auto startup_project =
                 params->project_path
                     ? params->project_path
@@ -1802,50 +1549,6 @@ namespace lfs::app {
                 .antialiasing = false,
                 .show_startup_overlay = !disable_splash,
                 .safe_mode = safe_mode,
-                .mcp_status_provider = [] {
-                    const auto status = mcp::activeMcpHttpStatus();
-                    return vis::RuntimeServiceStatus{
-                        .enabled = status.enabled,
-                        .running = status.running,
-                        .phase = [&] {
-                            switch (status.phase) {
-                            case mcp::McpHttpPhase::Disabled:
-                                return vis::RuntimeServicePhase::Disabled;
-                            case mcp::McpHttpPhase::Starting:
-                                return vis::RuntimeServicePhase::Starting;
-                            case mcp::McpHttpPhase::Running:
-                                return vis::RuntimeServicePhase::Running;
-                            case mcp::McpHttpPhase::Stopping:
-                                return vis::RuntimeServicePhase::Stopping;
-                            case mcp::McpHttpPhase::Failed:
-                                return vis::RuntimeServicePhase::Failed;
-                            }
-                            return vis::RuntimeServicePhase::Failed; }(),
-                        .network_exposed = status.expose_network,
-                        .port = status.port,
-                        .request_count = status.request_count,
-                        .success_count = status.success_count,
-                        .error_count = status.error_count,
-                        .endpoints = status.endpoints,
-                        .request_logging = status.request_logging,
-                        .log_file = status.log_file,
-                        .error = status.error,
-                        .error_kind = [&] {
-                            switch (status.error_kind) {
-                            case mcp::McpHttpErrorKind::None:
-                                return vis::RuntimeServiceErrorKind::None;
-                            case mcp::McpHttpErrorKind::InvalidPort:
-                                return vis::RuntimeServiceErrorKind::InvalidPort;
-                            case mcp::McpHttpErrorKind::BindFailed:
-                                return vis::RuntimeServiceErrorKind::BindFailed;
-                            case mcp::McpHttpErrorKind::ListenerFailed:
-                                return vis::RuntimeServiceErrorKind::RuntimeFailure;
-                            }
-                            return vis::RuntimeServiceErrorKind::RuntimeFailure; }(),
-                        .error_address = status.error_address,
-                        .error_port = status.error_port,
-                    };
-                },
                 .gut = params->optimization.gut,
                 .graphics_backend = graphics_backend,
                 .startup_project = startup_project,
@@ -1886,78 +1589,7 @@ namespace lfs::app {
                 }
             }
 
-            mcp::ToolRegistry::instance().set_lazy_initializer([viewer_ptr = viewer.get()] {
-                mcp::register_core_tools();
-                register_gui_scene_tools(viewer_ptr);
-            });
-            mcp::ResourceRegistry::instance().set_lazy_initializer([viewer_ptr = viewer.get()] {
-                mcp::register_core_resources();
-                register_gui_scene_resources(viewer_ptr);
-            });
-
-            mcp::setActiveMcpHttpServer(&mcp_http);
-            vis::setRuntimeServiceControls({
-                .toggle_mcp_enabled = [safe_mode, mcp_port_override] {
-                    if (safe_mode)
-                        return false;
-                    const auto status = mcp::activeMcpHttpStatus();
-                    const auto mcp_preferences = vis::loadMcpPreferences();
-                    const mcp::McpHttpConfig config{
-                        .enabled = !status.enabled,
-                        .expose_network = status.expose_network,
-                        .port = mcp_port_override.value_or(mcp_preferences.port),
-                        .request_logging = status.request_logging,
-                    };
-                    if (!mcp::applyActiveMcpHttpConfig(config))
-                        return false;
-                    vis::saveMcpPreferences({
-                        .enabled = config.enabled,
-                        .expose_network = config.expose_network,
-                        .port = mcp_preferences.port,
-                        .request_logging = config.request_logging,
-                    });
-                    return true; },
-                .toggle_mcp_binding = [safe_mode, mcp_port_override] {
-                    if (safe_mode)
-                        return false;
-                    const auto status = mcp::activeMcpHttpStatus();
-                    const auto mcp_preferences = vis::loadMcpPreferences();
-                    const mcp::McpHttpConfig config{
-                        .enabled = status.enabled,
-                        .expose_network = !status.expose_network,
-                        .port = mcp_port_override.value_or(mcp_preferences.port),
-                        .request_logging = status.request_logging,
-                    };
-                    if (!mcp::applyActiveMcpHttpConfig(config))
-                        return false;
-                    vis::saveMcpPreferences({
-                        .enabled = config.enabled,
-                        .expose_network = config.expose_network,
-                        .port = mcp_preferences.port,
-                        .request_logging = config.request_logging,
-                    });
-                    return true; },
-                .mcp_port_override = mcp_port_override,
-            });
-            viewer->setShutdownRequestedCallback([&mcp_http]() {
-                vis::setRuntimeServiceControls({});
-                mcp::setActiveMcpHttpServer(nullptr);
-                mcp_http.stop();
-            });
-            if (!mcp_http.start({
-                    .enabled = mcp_preferences.enabled,
-                    .expose_network = mcp_preferences.expose_network,
-                    .port = mcp_port_override.value_or(mcp_preferences.port),
-                    .request_logging = mcp_preferences.request_logging,
-                    .allow_port_fallback = !mcp_port_override.has_value(),
-                }))
-                LOG_ERROR("Failed to start MCP HTTP server");
-
             viewer->run();
-
-            vis::setRuntimeServiceControls({});
-            mcp::setActiveMcpHttpServer(nullptr);
-            mcp_http.stop();
 
             // GuiManager drains scheduled Python UI work while tearing down the
             // viewer. Keep the runtime/GIL available until that work and the
@@ -2020,7 +1652,8 @@ namespace lfs::app {
         }
 
         if (params->optimization.headless && params->server.tcp_connection) {
-            return runHeadlessWithTCP(std::move(params));
+            LOG_ERROR("Headless TCP server mode is not supported in this build");
+            return 1;
         }
 
         if (params->optimization.headless) {

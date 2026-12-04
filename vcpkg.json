@@ -42,7 +42,6 @@
     "gui": {
       "description": "Dependencies of the GUI application (visualizer, Python, video, MCP/TCP, MoGe preprocessing). Trainer-only builds disable this default feature.",
       "dependencies": [
-        "cppzmq",
         "curl",
         {
           "name": "ffmpeg",
@@ -80,7 +79,6 @@
             "vulkan"
           ]
         },
-        "openxr-loader",
         "vulkan",
         {
           "name": "vulkan-loader",
@@ -129,14 +127,6 @@
     }
   },
   "overrides": [
-    {
-      "name": "cppzmq",
-      "version": "4.11.0"
-    },
-    {
-      "name": "zeromq",
-      "version": "4.3.5#3"
-    },
     {
       "name": "args",
       "version": "6.4.8"

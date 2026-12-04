@@ -29,7 +29,6 @@
 #include "py_error.hpp"
 #include "py_gizmo.hpp"
 #include "py_io.hpp"
-#include "py_mcp.hpp"
 #include "py_mesh.hpp"
 #include "py_mesh2splat.hpp"
 #include "py_operation_callbacks.hpp"
@@ -3791,9 +3790,6 @@ NB_MODULE(lichtfeld, m) {
 
     // Script management (for Python scripts panel)
     lfs::python::register_scripts(m);
-
-    // MCP (Model Context Protocol) tool registration
-    lfs::python::register_mcp(m);
 
     // Test-only error-boundary hooks (lichtfeld._testing, unstable)
     lfs::python::register_testing(m);

@@ -30,7 +30,6 @@
 #include "internal/resource_paths.hpp"
 #include "io/exporter.hpp"
 #include "io/video/video_export_options.hpp"
-#include "mcp/mcp_http_server.hpp"
 #include "operator/ops/model_alignment_ops.hpp"
 #include "preferences.hpp"
 #include "preprocessing/preprocess.hpp"
@@ -73,7 +72,6 @@
 #include "visualizer/training/training_manager.hpp"
 #include "visualizer/visualizer.hpp"
 #include "visualizer/visualizer_impl.hpp"
-#include "vr/openxr_runtimes.hpp"
 #include "window/window_manager.hpp"
 #include <RmlUi/Core/Core.h>
 #include <RmlUi/Core/ElementDocument.h>
@@ -6305,47 +6303,22 @@ namespace lfs::python {
         m.def(
             "get_mcp_preferences",
             [] {
-                vis::McpPreferenceState state;
-                bool safe_mode = false;
-                {
-                    nb::gil_scoped_release release;
-                    state = vis::loadMcpPreferences();
-                    safe_mode = core::environment::flag("LFS_SAFE_MODE", false);
-                }
                 nb::dict result;
-                result["enabled"] = !safe_mode && state.enabled;
-                result["expose_network"] = state.expose_network;
-                result["port"] = state.port;
-                result["request_logging"] = !safe_mode && state.request_logging;
-                result["safe_mode"] = safe_mode;
+                result["enabled"] = false;
+                result["expose_network"] = false;
+                result["port"] = 45677;
+                result["request_logging"] = false;
+                result["safe_mode"] = true;
                 return result;
             },
             "Get effective MCP HTTP server preferences");
 
-        m.def("get_mcp_access_token", []() {
-            nb::gil_scoped_release release;
-            return mcp::mcpBearerToken(); }, "Get the local MCP network access token");
+        m.def("get_mcp_access_token", []() { return std::string{}; }, "Get the local MCP network access token");
 
         m.def(
             "set_mcp_preferences",
-            [](const bool enabled, const bool expose_network, const int port,
-               const bool request_logging) {
-                if (port < 1 || port > 65535)
-                    throw nb::value_error("MCP port must be between 1 and 65535");
-                nb::gil_scoped_release release;
-                const vis::McpPreferenceState state{
-                    .enabled = enabled,
-                    .expose_network = expose_network,
-                    .port = port,
-                    .request_logging = request_logging,
-                };
-                vis::saveMcpPreferences(state);
-                return mcp::applyActiveMcpHttpConfig({
-                    .enabled = state.enabled,
-                    .expose_network = state.expose_network,
-                    .port = vis::mcpPortOverride().value_or(state.port),
-                    .request_logging = state.request_logging,
-                });
+            [](const bool, const bool, const int, const bool) {
+                return false;
             },
             nb::arg("enabled"), nb::arg("expose_network"), nb::arg("port"),
             nb::arg("request_logging") = false,
@@ -6354,11 +6327,10 @@ namespace lfs::python {
         m.def(
             "get_vr_state",
             [] {
-                const auto state = vis::app_store().vr_state.get();
                 nb::dict result;
-                result["available"] = state.available;
-                result["active"] = state.active;
-                result["status"] = LOCF(state.status_key, state.status_detail);
+                result["available"] = false;
+                result["active"] = false;
+                result["status"] = "Disabled";
                 return result;
             },
             "Get whether VR can be entered, whether it is active, and the runtime status");
@@ -6366,67 +6338,44 @@ namespace lfs::python {
         m.def(
             "get_vr_preferences",
             [] {
-                const auto preferences = vis::UserPreferences::instance().vrPreferences();
                 nb::dict result;
-                result["enabled"] = preferences.enabled;
-                result["resolution_scale"] = preferences.resolution_scale;
-                result["scene_units_per_meter"] = preferences.scene_units_per_meter;
-                result["move_speed"] = preferences.move_speed;
-                result["show_hands"] = preferences.show_hands;
+                result["enabled"] = false;
+                result["resolution_scale"] = 1.0f;
+                result["scene_units_per_meter"] = 1.0f;
+                result["move_speed"] = 2.0f;
+                result["show_hands"] = false;
                 return result;
             },
             "Get the VR preferences");
 
         m.def(
             "set_vr_preferences",
-            [](const bool enabled, const float resolution_scale, const float scene_units_per_meter,
-               const float move_speed, const bool show_hands, const bool persist) {
-                invoke_on_viewer([=] {
-                    lfs::core::events::cmd::SetVrPreferences{.enabled = enabled,
-                                                             .resolution_scale = resolution_scale,
-                                                             .scene_units_per_meter = scene_units_per_meter,
-                                                             .move_speed = move_speed,
-                                                             .show_hands = show_hands,
-                                                             .persist = persist}
-                        .emit();
-                });
-            },
+            [](const bool, const float, const float, const float, const bool, const bool) {},
             nb::arg("enabled"), nb::arg("resolution_scale"), nb::arg("scene_units_per_meter"), nb::arg("move_speed"),
             nb::arg("show_hands") = true, nb::arg("persist") = true,
-            "Set the VR preferences; VR support takes effect after restart");
+            "Set the VR preferences");
 
         m.def(
             "get_vr_runtimes",
             [] {
-                const auto runtimes = vis::vr::installedOpenXrRuntimes();
                 nb::dict result;
-                result["active"] = runtimes.active;
-                result["selected"] = vis::UserPreferences::instance().vrRuntime();
-                nb::list installed;
-                for (const auto& runtime : runtimes.installed) {
-                    nb::dict entry;
-                    entry["name"] = runtime.name;
-                    entry["manifest"] = runtime.manifest;
-                    installed.append(entry);
-                }
-                result["installed"] = installed;
+                result["active"] = "";
+                result["selected"] = "";
+                result["installed"] = nb::list();
                 return result;
             },
-            "Get the OpenXR runtimes installed on this computer, the name of the system's active one, and the "
-            "manifest of the one chosen for VR (empty: the active one)");
+            "Get installed OpenXR runtimes");
 
         m.def(
             "set_vr_runtime",
-            [](const std::string& manifest) { vis::UserPreferences::instance().setVrRuntime(manifest); },
+            [](const std::string&) {},
             nb::arg("manifest"),
-            "Choose the OpenXR runtime VR uses by its manifest path; empty follows the system's active runtime. "
-            "Takes effect after restart");
+            "Choose the OpenXR runtime VR uses");
 
         m.def(
             "get_mcp_port_override",
             []() -> std::optional<int> {
-                nb::gil_scoped_release release;
-                return vis::mcpPortOverride();
+                return std::nullopt;
             },
             "Get the MCP port set on the command line for this session, or None");
 
@@ -6517,50 +6466,23 @@ namespace lfs::python {
         m.def(
             "get_mcp_status",
             [] {
-                mcp::McpHttpStatus status;
-                bool safe_mode = false;
-                {
-                    nb::gil_scoped_release release;
-                    status = mcp::activeMcpHttpStatus();
-                    safe_mode = core::environment::flag("LFS_SAFE_MODE", false);
-                }
                 nb::dict result;
-                result["enabled"] = status.enabled;
-                result["running"] = status.running;
-                result["safe_mode"] = safe_mode;
-                switch (status.phase) {
-                case mcp::McpHttpPhase::Disabled: result["phase"] = "disabled"; break;
-                case mcp::McpHttpPhase::Starting: result["phase"] = "starting"; break;
-                case mcp::McpHttpPhase::Running: result["phase"] = "running"; break;
-                case mcp::McpHttpPhase::Stopping: result["phase"] = "stopping"; break;
-                case mcp::McpHttpPhase::Failed: result["phase"] = "failed"; break;
-                }
-                result["expose_network"] = status.expose_network;
-                result["port"] = status.port;
-                result["request_count"] = status.request_count;
-                result["success_count"] = status.success_count;
-                result["error_count"] = status.error_count;
-                result["endpoints"] = status.endpoints;
-                result["request_logging"] = status.request_logging;
-                result["log_file"] = status.log_file;
-                result["error"] = status.error;
-                switch (status.error_kind) {
-                case mcp::McpHttpErrorKind::None: result["error_kind"] = "none"; break;
-                case mcp::McpHttpErrorKind::InvalidPort:
-                    result["error_kind"] = "invalid_port";
-                    break;
-                case mcp::McpHttpErrorKind::BindFailed:
-                    result["error_kind"] = "bind_failed";
-                    break;
-                case mcp::McpHttpErrorKind::ListenerFailed:
-                    result["error_kind"] = "listener_failed";
-                    break;
-                case mcp::McpHttpErrorKind::CredentialFailed:
-                    result["error_kind"] = "credential_failed";
-                    break;
-                }
-                result["error_address"] = status.error_address;
-                result["error_port"] = status.error_port;
+                result["enabled"] = false;
+                result["running"] = false;
+                result["safe_mode"] = true;
+                result["phase"] = "disabled";
+                result["expose_network"] = false;
+                result["port"] = 45677;
+                result["request_count"] = 0;
+                result["success_count"] = 0;
+                result["error_count"] = 0;
+                result["endpoints"] = std::vector<std::string>{};
+                result["request_logging"] = false;
+                result["log_file"] = "";
+                result["error"] = "";
+                result["error_kind"] = "none";
+                result["error_address"] = "";
+                result["error_port"] = 0;
                 return result;
             },
             "Get current MCP HTTP server runtime status");
@@ -6568,19 +6490,7 @@ namespace lfs::python {
         m.def(
             "get_mcp_log_directory",
             [] {
-                std::string path;
-                std::string error;
-                {
-                    nb::gil_scoped_release release;
-                    const auto paths = core::UserPaths::resolve();
-                    if (paths)
-                        path = core::path_to_utf8(paths->mcpLogDir());
-                    else
-                        error = lfs::format_for_developer(paths.error());
-                }
-                if (!error.empty())
-                    throw std::runtime_error(error);
-                return path;
+                return std::string{};
             },
             "Return the MCP per-session log directory");
 

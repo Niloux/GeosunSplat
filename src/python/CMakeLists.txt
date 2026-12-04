@@ -216,7 +216,6 @@ nanobind_add_module(
     lfs/py_uilist.cpp
     lfs/py_viewport.cpp
     viewport_overlay.cpp
-    lfs/py_mcp.cpp
     lfs/py_mesh.cpp
     lfs/py_mesh2splat.cpp
     lfs/py_apriltag.cpp
@@ -258,7 +257,7 @@ target_compile_definitions(lfs_py PRIVATE
 
 if(CMAKE_CXX_LINK_GROUP_USING_RESCAN_SUPPORTED)
     set(LFS_PY_INTERNAL_LINK_LIBS
-        "$<LINK_GROUP:RESCAN,lfs_core,lfs_diagnostics,lfs_event_bridge,lfs_geometry,lfs_visualizer,lfs_mcp,lfs_python_runtime,lfs_training,lfs_io,lfs_rendering_tensor,lfs_sequencer>"
+        "$<LINK_GROUP:RESCAN,lfs_core,lfs_diagnostics,lfs_event_bridge,lfs_geometry,lfs_visualizer,lfs_python_runtime,lfs_training,lfs_io,lfs_rendering_tensor,lfs_sequencer>"
     )
 else()
     set(LFS_PY_INTERNAL_LINK_LIBS
@@ -267,7 +266,6 @@ else()
         lfs_event_bridge
         lfs_geometry
         lfs_visualizer
-        lfs_mcp
         lfs_python_runtime
         lfs_training
         lfs_io
@@ -327,7 +325,6 @@ if(WIN32)
             "$<TARGET_FILE:lfs_core>"
             "$<TARGET_FILE:lfs_diagnostics>"
             "$<TARGET_FILE:lfs_visualizer>"
-            "$<TARGET_FILE:lfs_mcp>"
             "${CMAKE_CURRENT_BINARY_DIR}"
         COMMENT "Copying project DLLs to Python module directory"
     )
