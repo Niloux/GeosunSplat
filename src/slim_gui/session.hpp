@@ -1,0 +1,151 @@
+/* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
+ *
+ * SPDX-License-Identifier: GPL-3.0-or-later */
+
+#pragma once
+
+#include "cuda_renderer.hpp"
+#include "nav_camera.hpp"
+
+#include "core/logger.hpp"
+#include "core/parameters.hpp"
+#include "core/point_cloud.hpp"
+#include "core/scene.hpp"
+#include "core/splat_data.hpp"
+#include "training/trainer.hpp"
+#include "training/training_cropbox_mask.hpp"
+
+#include <atomic>
+#include <chrono>
+#include <deque>
+#include <filesystem>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace lfs::slim {
+
+    class CudaD3D11Texture;
+
+    enum class SessionState {
+        Idle,
+        DatasetReady,
+        StandaloneReady,
+        Training,
+        Paused,
+        Completed,
+        Stopped,
+        Failed,
+    };
+
+    struct LogLine {
+        lfs::core::LogLevel level = lfs::core::LogLevel::Info;
+        std::string text;
+    };
+
+    struct TrainingStats {
+        SessionState state = SessionState::Idle;
+        int iteration = 0;
+        int total_iterations = 0;
+        float loss = 0.0f;
+        int64_t splat_count = 0;
+        double elapsed_seconds = 0.0;
+        std::string last_error;
+        bool has_skybox = false;
+        bool has_ppisp = false;
+    };
+
+    class SlimSession {
+    public:
+        SlimSession();
+        ~SlimSession();
+
+        SlimSession(const SlimSession&) = delete;
+        SlimSession& operator=(const SlimSession&) = delete;
+
+        bool initializeRuntime(std::string& error_out);
+        void shutdown();
+
+        bool loadConfigJson(const std::filesystem::path& path, std::string& error_out);
+        bool saveConfigJson(const std::filesystem::path& path, std::string& error_out) const;
+        bool loadDataset(const std::filesystem::path& dir, NavCamera& nav, RenderSettings& settings, std::string& error_out);
+        bool loadStandaloneFile(const std::filesystem::path& file, NavCamera& nav, RenderSettings& settings, std::string& error_out);
+
+        bool startTraining(RenderSettings& settings, std::string& error_out);
+        void pauseTraining();
+        void stopTraining();
+        bool resetTraining(NavCamera& nav, RenderSettings& settings, std::string& error_out);
+
+        void pollUpdates(double dt_seconds);
+
+        bool renderViewport(
+            CudaViewportRenderer& renderer,
+            ID3D11Device* d3d_device,
+            CudaD3D11Texture& target,
+            const NavCamera& nav,
+            int width,
+            int height,
+            const RenderSettings& settings,
+            std::string& error_out);
+
+        bool hasRenderableContent() const noexcept;
+        bool hasSplats() const noexcept;
+        bool hasPointCloud() const noexcept { return initial_pc_ != nullptr && initial_pc_->size() > 0; }
+
+        lfs::core::param::TrainingParameters& params() noexcept { return params_; }
+        const lfs::core::param::TrainingParameters& params() const noexcept { return params_; }
+
+        const std::vector<CameraEntry>& cameras() const noexcept { return cameras_; }
+        int trainCameraCount() const noexcept { return train_cam_count_; }
+        int valCameraCount() const noexcept { return val_cam_count_; }
+        const std::optional<lfs::training::TrainingCropBoxGeometry>& cropboxGeom() const noexcept { return cropbox_geom_; }
+
+        TrainingStats stats() const;
+        const std::vector<float>& lossIters() const noexcept { return loss_iters_; }
+        const std::vector<float>& lossValues() const noexcept { return loss_values_; }
+        const std::deque<LogLine>& logs() const noexcept { return log_lines_; }
+        void clearLogs() { log_lines_.clear(); }
+        bool consumeTrainingRenderDirty() noexcept { return training_render_dirty_.exchange(false); }
+
+        std::string sourceTitle() const;
+
+    private:
+        void joinWorker();
+        void extractCamerasFromScene();
+        void syncRenderSettingsFromParams(RenderSettings& settings) const;
+        void frameSplatModel(const lfs::core::SplatData& splat, NavCamera& nav) const;
+
+        bool runtime_ready_ = false;
+        lfs::core::param::TrainingParameters params_;
+        lfs::core::Scene scene_;
+        std::unique_ptr<lfs::training::Trainer> trainer_;
+        std::shared_ptr<lfs::core::SplatData> standalone_splat_;
+        std::shared_ptr<lfs::core::PointCloud> initial_pc_;
+        std::optional<lfs::training::TrainingCropBoxGeometry> cropbox_geom_;
+
+        std::vector<CameraEntry> cameras_;
+        int train_cam_count_ = 0;
+        int val_cam_count_ = 0;
+        std::filesystem::path standalone_path_;
+        std::filesystem::path loaded_config_path_;
+
+        std::jthread train_thread_;
+        mutable std::mutex state_mutex_;
+        SessionState state_ = SessionState::Idle;
+        std::string last_error_;
+        double train_elapsed_sec_ = 0.0;
+
+        int last_recorded_iter_ = -1;
+        std::vector<float> loss_iters_;
+        std::vector<float> loss_values_;
+        std::atomic<bool> training_render_dirty_{false};
+
+        uint64_t last_log_gen_ = 0;
+        std::deque<LogLine> log_lines_;
+        static constexpr size_t kMaxLogLines = 1500;
+    };
+
+} // namespace lfs::slim

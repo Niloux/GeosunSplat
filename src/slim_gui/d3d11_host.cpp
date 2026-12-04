@@ -1,0 +1,595 @@
+/* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
+ *
+ * SPDX-License-Identifier: GPL-3.0-or-later */
+
+#include "d3d11_host.hpp"
+
+#include "core/logger.hpp"
+
+#include <cuda_d3d11_interop.h>
+#include <dwmapi.h>
+#include <imgui.h>
+#include <imgui_impl_dx11.h>
+#include <imgui_impl_win32.h>
+#include <implot.h>
+#include <shellapi.h>
+#include <shobjidl.h>
+
+#include <algorithm>
+#include <chrono>
+#include <utility>
+
+extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
+
+#ifndef DWMWA_USE_IMMERSIVE_DARK_MODE
+#define DWMWA_USE_IMMERSIVE_DARK_MODE 20
+#endif
+
+namespace lfs::slim {
+
+    namespace {
+        constexpr wchar_t kWindowClassName[] = L"LichtFeldSlimWindowClass";
+
+        float queryWindowDpiScale(HWND hwnd) {
+            const UINT dpi = GetDpiForWindow(hwnd);
+            return dpi > 0 ? static_cast<float>(dpi) / 96.0f : 1.0f;
+        }
+    } // namespace
+
+    CudaD3D11Texture::~CudaD3D11Texture() {
+        reset();
+    }
+
+    CudaD3D11Texture::CudaD3D11Texture(CudaD3D11Texture&& other) noexcept
+        : width_(std::exchange(other.width_, 0)),
+          height_(std::exchange(other.height_, 0)),
+          texture_(std::move(other.texture_)),
+          srv_(std::move(other.srv_)),
+          cuda_res_(std::exchange(other.cuda_res_, nullptr)),
+          d_staging_(std::exchange(other.d_staging_, nullptr)),
+          staging_pixels_(std::exchange(other.staging_pixels_, 0)),
+          registered_(std::exchange(other.registered_, false)) {}
+
+    CudaD3D11Texture& CudaD3D11Texture::operator=(CudaD3D11Texture&& other) noexcept {
+        if (this != &other) {
+            reset();
+            width_ = std::exchange(other.width_, 0);
+            height_ = std::exchange(other.height_, 0);
+            texture_ = std::move(other.texture_);
+            srv_ = std::move(other.srv_);
+            cuda_res_ = std::exchange(other.cuda_res_, nullptr);
+            d_staging_ = std::exchange(other.d_staging_, nullptr);
+            staging_pixels_ = std::exchange(other.staging_pixels_, 0);
+            registered_ = std::exchange(other.registered_, false);
+        }
+        return *this;
+    }
+
+    void CudaD3D11Texture::reset() {
+        if (registered_ && cuda_res_ != nullptr) {
+            cudaGraphicsUnregisterResource(cuda_res_);
+            cuda_res_ = nullptr;
+            registered_ = false;
+        }
+        if (d_staging_ != nullptr) {
+            cudaFree(d_staging_);
+            d_staging_ = nullptr;
+            staging_pixels_ = 0;
+        }
+        srv_.Reset();
+        texture_.Reset();
+        width_ = 0;
+        height_ = 0;
+    }
+
+    bool CudaD3D11Texture::ensureSize(ID3D11Device* device, const int width, const int height) {
+        if (!device || width <= 0 || height <= 0)
+            return false;
+        if (width == width_ && height == height_ && texture_ && srv_ && registered_ && d_staging_)
+            return true;
+
+        reset();
+
+        D3D11_TEXTURE2D_DESC desc{};
+        desc.Width = static_cast<UINT>(width);
+        desc.Height = static_cast<UINT>(height);
+        desc.MipLevels = 1;
+        desc.ArraySize = 1;
+        desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        desc.SampleDesc.Count = 1;
+        desc.SampleDesc.Quality = 0;
+        desc.Usage = D3D11_USAGE_DEFAULT;
+        desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+
+        if (FAILED(device->CreateTexture2D(&desc, nullptr, &texture_))) {
+            LOG_ERROR("Failed to create D3D11 texture {}x{}", width, height);
+            reset();
+            return false;
+        }
+
+        D3D11_SHADER_RESOURCE_VIEW_DESC srv_desc{};
+        srv_desc.Format = desc.Format;
+        srv_desc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+        srv_desc.Texture2D.MipLevels = 1;
+        if (FAILED(device->CreateShaderResourceView(texture_.Get(), &srv_desc, &srv_))) {
+            LOG_ERROR("Failed to create D3D11 SRV {}x{}", width, height);
+            reset();
+            return false;
+        }
+
+        const size_t pixels = static_cast<size_t>(width) * static_cast<size_t>(height);
+        if (const cudaError_t err = cudaMalloc(&d_staging_, pixels * sizeof(uchar4)); err != cudaSuccess) {
+            LOG_ERROR("cudaMalloc staging {}x{} failed: {}", width, height, cudaGetErrorString(err));
+            reset();
+            return false;
+        }
+        staging_pixels_ = pixels;
+
+        if (const cudaError_t err = cudaGraphicsD3D11RegisterResource(
+                &cuda_res_, texture_.Get(), cudaGraphicsRegisterFlagsWriteDiscard);
+            err != cudaSuccess) {
+            LOG_ERROR("cudaGraphicsD3D11RegisterResource failed: {}", cudaGetErrorString(err));
+            reset();
+            return false;
+        }
+        registered_ = true;
+        width_ = width;
+        height_ = height;
+        return true;
+    }
+
+    bool CudaD3D11Texture::uploadFromStaging(cudaStream_t stream) {
+        if (!registered_ || !cuda_res_ || !d_staging_ || width_ <= 0 || height_ <= 0)
+            return false;
+
+        if (const cudaError_t err = cudaGraphicsMapResources(1, &cuda_res_, stream); err != cudaSuccess) {
+            LOG_ERROR("cudaGraphicsMapResources failed: {}", cudaGetErrorString(err));
+            return false;
+        }
+
+        cudaArray_t array = nullptr;
+        const cudaError_t arr_err = cudaGraphicsSubResourceGetMappedArray(&array, cuda_res_, 0, 0);
+        cudaError_t copy_err = cudaSuccess;
+        if (arr_err == cudaSuccess && array != nullptr) {
+            const size_t pitch = static_cast<size_t>(width_) * sizeof(uchar4);
+            copy_err = cudaMemcpy2DToArrayAsync(
+                array, 0, 0,
+                d_staging_, pitch,
+                pitch, static_cast<size_t>(height_),
+                cudaMemcpyDeviceToDevice, stream);
+        }
+
+        const cudaError_t unmap_err = cudaGraphicsUnmapResources(1, &cuda_res_, stream);
+        if (arr_err != cudaSuccess || copy_err != cudaSuccess || unmap_err != cudaSuccess) {
+            LOG_ERROR("CUDA->D3D11 texture copy failed (arr={}, copy={}, unmap={})",
+                      cudaGetErrorString(arr_err), cudaGetErrorString(copy_err), cudaGetErrorString(unmap_err));
+            return false;
+        }
+        return true;
+    }
+
+    bool CudaD3D11Texture::uploadHostRgba8(ID3D11Device* device, const int width, const int height, const uint8_t* rgba) {
+        if (!device || !rgba || width <= 0 || height <= 0)
+            return false;
+
+        if (width != width_ || height != height_ || !texture_ || !srv_) {
+            reset();
+            D3D11_TEXTURE2D_DESC desc{};
+            desc.Width = static_cast<UINT>(width);
+            desc.Height = static_cast<UINT>(height);
+            desc.MipLevels = 1;
+            desc.ArraySize = 1;
+            desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+            desc.SampleDesc.Count = 1;
+            desc.Usage = D3D11_USAGE_DEFAULT;
+            desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+
+            D3D11_SUBRESOURCE_DATA init_data{};
+            init_data.pSysMem = rgba;
+            init_data.SysMemPitch = static_cast<UINT>(width * 4);
+
+            if (FAILED(device->CreateTexture2D(&desc, &init_data, &texture_))) {
+                reset();
+                return false;
+            }
+            D3D11_SHADER_RESOURCE_VIEW_DESC srv_desc{};
+            srv_desc.Format = desc.Format;
+            srv_desc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+            srv_desc.Texture2D.MipLevels = 1;
+            if (FAILED(device->CreateShaderResourceView(texture_.Get(), &srv_desc, &srv_))) {
+                reset();
+                return false;
+            }
+            width_ = width;
+            height_ = height;
+            return true;
+        }
+
+        Microsoft::WRL::ComPtr<ID3D11DeviceContext> ctx;
+        device->GetImmediateContext(&ctx);
+        ctx->UpdateSubresource(texture_.Get(), 0, nullptr, rgba, static_cast<UINT>(width * 4), 0);
+        return true;
+    }
+
+    D3D11Host::~D3D11Host() {
+        shutdown();
+    }
+
+    bool D3D11Host::create(const HostConfig& cfg) {
+        vsync_ = cfg.vsync;
+
+        const HRESULT com_hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        com_initialized_ = SUCCEEDED(com_hr);
+
+        ImGui_ImplWin32_EnableDpiAwareness();
+
+        wc_ = {};
+        wc_.cbSize = sizeof(WNDCLASSEXW);
+        wc_.style = CS_CLASSDC;
+        wc_.lpfnWndProc = &D3D11Host::wndProc;
+        wc_.hInstance = GetModuleHandleW(nullptr);
+        wc_.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        wc_.lpszClassName = kWindowClassName;
+        RegisterClassExW(&wc_);
+
+        const float main_scale = ImGui_ImplWin32_GetDpiScaleForMonitor(
+            MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY));
+
+        const int init_w = static_cast<int>(static_cast<float>(cfg.width) * main_scale);
+        const int init_h = static_cast<int>(static_cast<float>(cfg.height) * main_scale);
+
+        hwnd_ = CreateWindowExW(
+            WS_EX_ACCEPTFILES,
+            kWindowClassName,
+            cfg.title.c_str(),
+            WS_OVERLAPPEDWINDOW,
+            CW_USEDEFAULT, CW_USEDEFAULT,
+            init_w, init_h,
+            nullptr, nullptr, wc_.hInstance, this);
+        if (!hwnd_) {
+            LOG_ERROR("CreateWindowExW failed");
+            return false;
+        }
+
+        const BOOL dark_mode = TRUE;
+        DwmSetWindowAttribute(hwnd_, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark_mode, sizeof(dark_mode));
+
+        if (!createDeviceD3D()) {
+            cleanupDeviceD3D();
+            DestroyWindow(hwnd_);
+            hwnd_ = nullptr;
+            UnregisterClassW(kWindowClassName, wc_.hInstance);
+            return false;
+        }
+
+        dpi_scale_ = queryWindowDpiScale(hwnd_);
+
+        ShowWindow(hwnd_, SW_SHOWDEFAULT);
+        UpdateWindow(hwnd_);
+
+        IMGUI_CHECKVERSION();
+        ImGui::CreateContext();
+        ImPlot::CreateContext();
+
+        ImGuiIO& io = ImGui::GetIO();
+        io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
+        io.ConfigFlags |= ImGuiConfigFlags_DockingEnable;
+        io.IniFilename = nullptr; // Clean deterministic Graphite Neutral layout
+
+        ImGui_ImplWin32_Init(hwnd_);
+        ImGui_ImplDX11_Init(device_.Get(), context_.Get());
+        imgui_initialized_ = true;
+        return true;
+    }
+
+    void D3D11Host::shutdown() {
+        if (imgui_initialized_) {
+            ImGui_ImplDX11_Shutdown();
+            ImGui_ImplWin32_Shutdown();
+            ImPlot::DestroyContext();
+            ImGui::DestroyContext();
+            imgui_initialized_ = false;
+        }
+        cleanupDeviceD3D();
+        if (hwnd_) {
+            DestroyWindow(hwnd_);
+            hwnd_ = nullptr;
+            UnregisterClassW(kWindowClassName, wc_.hInstance);
+        }
+        if (com_initialized_) {
+            CoUninitialize();
+            com_initialized_ = false;
+        }
+    }
+
+    void D3D11Host::requestClose() {
+        if (hwnd_)
+            PostMessageW(hwnd_, WM_CLOSE, 0, 0);
+    }
+
+    void D3D11Host::setTitle(const std::wstring& title) {
+        if (hwnd_)
+            SetWindowTextW(hwnd_, title.c_str());
+    }
+
+    int D3D11Host::run(const FrameCallback& on_frame) {
+        using clock = std::chrono::steady_clock;
+        auto last_time = clock::now();
+
+        bool done = false;
+        while (!done) {
+            MSG msg{};
+            while (PeekMessageW(&msg, nullptr, 0U, 0U, PM_REMOVE)) {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+                if (msg.message == WM_QUIT)
+                    done = true;
+            }
+            if (done)
+                break;
+
+            if (swap_chain_occluded_ && swap_chain_->Present(0, DXGI_PRESENT_TEST) == DXGI_STATUS_OCCLUDED) {
+                Sleep(10);
+                continue;
+            }
+            swap_chain_occluded_ = false;
+
+            if (pending_width_ != 0 && pending_height_ != 0) {
+                resizeSwapChain(pending_width_, pending_height_);
+                pending_width_ = 0;
+                pending_height_ = 0;
+            }
+
+            const auto now = clock::now();
+            const float dt = std::clamp(
+                std::chrono::duration<float>(now - last_time).count(), 1.0e-4f, 0.25f);
+            last_time = now;
+
+            ImGui_ImplDX11_NewFrame();
+            ImGui_ImplWin32_NewFrame();
+            ImGui::NewFrame();
+
+            if (on_frame)
+                on_frame(dt, dpi_scale_);
+
+            ImGui::Render();
+            const float clear_rgba[4] = {0.067f, 0.071f, 0.078f, 1.0f}; // #111214
+            ID3D11RenderTargetView* rtv_ptr = rtv_.Get();
+            context_->OMSetRenderTargets(1, &rtv_ptr, nullptr);
+            context_->ClearRenderTargetView(rtv_ptr, clear_rgba);
+            ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
+
+            const HRESULT hr = swap_chain_->Present(vsync_ ? 1 : 0, 0);
+            swap_chain_occluded_ = (hr == DXGI_STATUS_OCCLUDED);
+        }
+
+        return 0;
+    }
+
+    bool D3D11Host::createDeviceD3D() {
+        DXGI_SWAP_CHAIN_DESC sd{};
+        sd.BufferCount = 2;
+        sd.BufferDesc.Width = 0;
+        sd.BufferDesc.Height = 0;
+        sd.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        sd.BufferDesc.RefreshRate.Numerator = 60;
+        sd.BufferDesc.RefreshRate.Denominator = 1;
+        sd.Flags = DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH;
+        sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+        sd.OutputWindow = hwnd_;
+        sd.SampleDesc.Count = 1;
+        sd.SampleDesc.Quality = 0;
+        sd.Windowed = TRUE;
+        sd.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
+
+        UINT flags = 0;
+        constexpr D3D_FEATURE_LEVEL levels[2] = {D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_0};
+        D3D_FEATURE_LEVEL out_level{};
+
+        HRESULT hr = D3D11CreateDeviceAndSwapChain(
+            nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, flags,
+            levels, 2, D3D11_SDK_VERSION, &sd,
+            &swap_chain_, &device_, &out_level, &context_);
+        if (FAILED(hr))
+            return false;
+
+        createRenderTarget();
+        return true;
+    }
+
+    void D3D11Host::cleanupDeviceD3D() {
+        cleanupRenderTarget();
+        swap_chain_.Reset();
+        context_.Reset();
+        device_.Reset();
+    }
+
+    void D3D11Host::createRenderTarget() {
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> back_buffer;
+        if (SUCCEEDED(swap_chain_->GetBuffer(0, IID_PPV_ARGS(&back_buffer)))) {
+            device_->CreateRenderTargetView(back_buffer.Get(), nullptr, &rtv_);
+        }
+    }
+
+    void D3D11Host::cleanupRenderTarget() {
+        rtv_.Reset();
+    }
+
+    void D3D11Host::resizeSwapChain(const UINT width, const UINT height) {
+        if (!swap_chain_)
+            return;
+        cleanupRenderTarget();
+        swap_chain_->ResizeBuffers(0, width, height, DXGI_FORMAT_UNKNOWN, 0);
+        createRenderTarget();
+    }
+
+    LRESULT CALLBACK D3D11Host::wndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
+        if (msg == WM_NCCREATE) {
+            auto* cs = reinterpret_cast<CREATESTRUCTW*>(lparam);
+            auto* self = static_cast<D3D11Host*>(cs->lpCreateParams);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        }
+        auto* self = reinterpret_cast<D3D11Host*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+        if (self)
+            return self->handleMessage(hwnd, msg, wparam, lparam);
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+
+    LRESULT D3D11Host::handleMessage(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
+        if (ImGui_ImplWin32_WndProcHandler(hwnd, msg, wparam, lparam))
+            return 1;
+
+        switch (msg) {
+        case WM_SIZE:
+            if (wparam == SIZE_MINIMIZED)
+                return 0;
+            pending_width_ = LOWORD(lparam);
+            pending_height_ = HIWORD(lparam);
+            return 0;
+        case WM_DPICHANGED: {
+            const UINT new_dpi = HIWORD(wparam);
+            dpi_scale_ = new_dpi > 0 ? static_cast<float>(new_dpi) / 96.0f : 1.0f;
+            const auto* suggested = reinterpret_cast<const RECT*>(lparam);
+            SetWindowPos(
+                hwnd, nullptr,
+                suggested->left, suggested->top,
+                suggested->right - suggested->left,
+                suggested->bottom - suggested->top,
+                SWP_NOZORDER | SWP_NOACTIVATE);
+            return 0;
+        }
+        case WM_DROPFILES: {
+            if (on_drop_) {
+                auto drop = reinterpret_cast<HDROP>(wparam);
+                const UINT count = DragQueryFileW(drop, 0xFFFFFFFF, nullptr, 0);
+                std::vector<std::filesystem::path> paths;
+                paths.reserve(count);
+                for (UINT i = 0; i < count; ++i) {
+                    const UINT len = DragQueryFileW(drop, i, nullptr, 0);
+                    std::wstring buf(len + 1, L'\0');
+                    if (DragQueryFileW(drop, i, buf.data(), len + 1) > 0) {
+                        buf.resize(len);
+                        paths.emplace_back(buf);
+                    }
+                }
+                DragFinish(drop);
+                on_drop_(paths);
+            }
+            return 0;
+        }
+        case WM_SYSCOMMAND:
+            if ((wparam & 0xfff0) == SC_KEYMENU)
+                return 0;
+            break;
+        case WM_CLOSE:
+            if (on_close_check_ && !on_close_check_())
+                return 0;
+            DestroyWindow(hwnd);
+            return 0;
+        case WM_DESTROY:
+            PostQuitMessage(0);
+            return 0;
+        default:
+            break;
+        }
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+
+    std::filesystem::path D3D11Host::pickFolder(HWND owner, const wchar_t* title) {
+        Microsoft::WRL::ComPtr<IFileOpenDialog> dlg;
+        if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&dlg))))
+            return {};
+
+        DWORD opts = 0;
+        dlg->GetOptions(&opts);
+        dlg->SetOptions(opts | FOS_PICKFOLDERS | FOS_PATHMUSTEXIST | FOS_FORCEFILESYSTEM);
+        if (title)
+            dlg->SetTitle(title);
+
+        if (FAILED(dlg->Show(owner)))
+            return {};
+
+        Microsoft::WRL::ComPtr<IShellItem> item;
+        if (FAILED(dlg->GetResult(&item)))
+            return {};
+
+        PWSTR raw_path = nullptr;
+        std::filesystem::path result;
+        if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &raw_path)) && raw_path) {
+            result = std::filesystem::path(raw_path);
+            CoTaskMemFree(raw_path);
+        }
+        return result;
+    }
+
+    std::filesystem::path D3D11Host::pickOpenFile(
+        HWND owner, const wchar_t* title, const wchar_t* filter_desc, const wchar_t* filter_spec) {
+        Microsoft::WRL::ComPtr<IFileOpenDialog> dlg;
+        if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&dlg))))
+            return {};
+
+        DWORD opts = 0;
+        dlg->GetOptions(&opts);
+        dlg->SetOptions(opts | FOS_FILEMUSTEXIST | FOS_FORCEFILESYSTEM);
+        if (title)
+            dlg->SetTitle(title);
+        if (filter_desc && filter_spec) {
+            const COMDLG_FILTERSPEC spec[] = {{filter_desc, filter_spec}, {L"All Files", L"*.*"}};
+            dlg->SetFileTypes(2, spec);
+        }
+
+        if (FAILED(dlg->Show(owner)))
+            return {};
+
+        Microsoft::WRL::ComPtr<IShellItem> item;
+        if (FAILED(dlg->GetResult(&item)))
+            return {};
+
+        PWSTR raw_path = nullptr;
+        std::filesystem::path result;
+        if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &raw_path)) && raw_path) {
+            result = std::filesystem::path(raw_path);
+            CoTaskMemFree(raw_path);
+        }
+        return result;
+    }
+
+    std::filesystem::path D3D11Host::pickSaveFile(
+        HWND owner, const wchar_t* title, const wchar_t* filter_desc,
+        const wchar_t* filter_spec, const wchar_t* default_ext, const wchar_t* default_name) {
+        Microsoft::WRL::ComPtr<IFileSaveDialog> dlg;
+        if (FAILED(CoCreateInstance(CLSID_FileSaveDialog, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&dlg))))
+            return {};
+
+        DWORD opts = 0;
+        dlg->GetOptions(&opts);
+        dlg->SetOptions(opts | FOS_OVERWRITEPROMPT | FOS_FORCEFILESYSTEM);
+        if (title)
+            dlg->SetTitle(title);
+        if (filter_desc && filter_spec) {
+            const COMDLG_FILTERSPEC spec[] = {{filter_desc, filter_spec}, {L"All Files", L"*.*"}};
+            dlg->SetFileTypes(2, spec);
+        }
+        if (default_ext)
+            dlg->SetDefaultExtension(default_ext);
+        if (default_name)
+            dlg->SetFileName(default_name);
+
+        if (FAILED(dlg->Show(owner)))
+            return {};
+
+        Microsoft::WRL::ComPtr<IShellItem> item;
+        if (FAILED(dlg->GetResult(&item)))
+            return {};
+
+        PWSTR raw_path = nullptr;
+        std::filesystem::path result;
+        if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &raw_path)) && raw_path) {
+            result = std::filesystem::path(raw_path);
+            CoTaskMemFree(raw_path);
+        }
+        return result;
+    }
+
+} // namespace lfs::slim

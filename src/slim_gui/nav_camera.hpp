@@ -1,0 +1,143 @@
+/* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
+ *
+ * SPDX-License-Identifier: GPL-3.0-or-later */
+
+#pragma once
+
+#include "core/camera.hpp"
+#include "core/point_cloud.hpp"
+#include "training/training_cropbox_mask.hpp"
+
+#include <glm/glm.hpp>
+#include <glm/gtc/quaternion.hpp>
+#include <imgui.h>
+
+#include <array>
+#include <filesystem>
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace lfs::slim {
+
+    struct CameraEntry {
+        int uid = -1;
+        int index = 0;
+        std::string name;
+        std::filesystem::path image_path;
+        std::filesystem::path mask_path;
+        bool is_val = false;
+        lfs::core::CameraModelType model_type = lfs::core::CameraModelType::PINHOLE;
+        int width = 0;
+        int height = 0;
+        float fx = 0.0f;
+        float fy = 0.0f;
+        float cx = 0.0f;
+        float cy = 0.0f;
+        std::vector<float> radial;
+        std::vector<float> tangential;
+        std::array<float, 9> r_w2c{}; // row-major 3x3
+        std::array<float, 3> t_w2c{};
+        glm::vec3 world_pos{0.0f};
+        glm::quat cam_to_world_rot{1.0f, 0.0f, 0.0f, 0.0f};
+        float vfov_deg = 55.0f;
+    };
+
+    struct ViewportIntrinsics {
+        float fx = 0.0f;
+        float fy = 0.0f;
+        float cx = 0.0f;
+        float cy = 0.0f;
+    };
+
+    class NavCamera {
+    public:
+        NavCamera();
+
+        void resetHome();
+        void frameBounds(const glm::vec3& min_pt, const glm::vec3& max_pt);
+        void frameCameras(const std::vector<CameraEntry>& cams);
+        void framePointCloud(const lfs::core::PointCloud& pc);
+
+        void jumpToCamera(const CameraEntry& cam, int index);
+        void stepCamera(const std::vector<CameraEntry>& cams, int delta);
+        void clearLockedCamera() noexcept { locked_camera_idx_ = -1; }
+
+        int lockedCameraIndex() const noexcept { return locked_camera_idx_; }
+        bool isGliding() const noexcept { return gliding_; }
+        bool isInteracting() const noexcept { return interacting_ || gliding_; }
+        bool consumeDirty() noexcept;
+        void markDirty() noexcept { dirty_ = true; }
+
+        // Returns 0.5f while dragging/gliding, transitioning smoothly to 1.0f after 0.15s idle.
+        float renderScale(float dt_seconds);
+
+        // Process mouse/keyboard input inside the hovered/active viewport rectangle.
+        void handleInput(bool viewport_hovered, bool viewport_focused, ImVec2 viewport_size, float dt_seconds);
+
+        // Advance smooth 0.3s cubic glide if active.
+        void update(float dt_seconds);
+
+        // OpenCV world-to-camera matrices (row-major R_w2c [3x3] and t_w2c [3]).
+        std::array<float, 9> worldToCameraMatrix3x3() const;
+        std::array<float, 3> worldToCameraTranslation() const;
+        ViewportIntrinsics intrinsicsForSize(int width, int height) const;
+
+        glm::vec3 position() const noexcept { return pos_; }
+        glm::quat orientation() const noexcept { return c2w_rot_; }
+        float vfovDeg() const noexcept { return vfov_deg_; }
+        float& speed() noexcept { return move_speed_; }
+
+        bool projectWorldPoint(const glm::vec3& world_pt, ImVec2 rect_min, ImVec2 rect_max, ImVec2& out_screen) const;
+
+        void drawOverlays(
+            ImDrawList* dl,
+            ImVec2 rect_min,
+            ImVec2 rect_max,
+            const std::vector<CameraEntry>& cams,
+            bool show_frustums,
+            const std::optional<lfs::training::TrainingCropBoxGeometry>& cropbox,
+            bool show_cropbox) const;
+
+        static CameraEntry fromCoreCamera(const lfs::core::Camera& cam, int index, bool is_val);
+
+    private:
+        glm::vec3 rightVec() const;
+        glm::vec3 downVec() const;
+        glm::vec3 forwardVec() const;
+        void updateOrbitTargetFromLook();
+
+        // OpenCV camera axes relative to world: R_c2w columns = (right, down, forward).
+        glm::vec3 pos_{0.0f, -1.5f, -4.0f};
+        glm::quat c2w_rot_{1.0f, 0.0f, 0.0f, 0.0f};
+        glm::vec3 target_{0.0f, 0.0f, 0.0f};
+        float orbit_dist_ = 4.2f;
+        float vfov_deg_ = 55.0f;
+        float move_speed_ = 4.0f;
+
+        // Home pose (re-applied when pressing H or Home button)
+        glm::vec3 home_pos_{0.0f, -1.5f, -4.0f};
+        glm::quat home_rot_{1.0f, 0.0f, 0.0f, 0.0f};
+        glm::vec3 home_target_{0.0f, 0.0f, 0.0f};
+        float home_dist_ = 4.2f;
+        float home_vfov_ = 55.0f;
+
+        // 0.3s cubic-ease glide state
+        bool gliding_ = false;
+        float glide_elapsed_ = 0.0f;
+        static constexpr float kGlideDuration = 0.30f;
+        glm::vec3 glide_start_pos_{0.0f};
+        glm::quat glide_start_rot_{1.0f, 0.0f, 0.0f, 0.0f};
+        float glide_start_vfov_ = 55.0f;
+        glm::vec3 glide_end_pos_{0.0f};
+        glm::quat glide_end_rot_{1.0f, 0.0f, 0.0f, 0.0f};
+        float glide_end_vfov_ = 55.0f;
+
+        int locked_camera_idx_ = -1;
+        bool interacting_ = false;
+        bool dirty_ = true;
+        float idle_timer_ = 1.0f;
+        float current_scale_ = 1.0f;
+    };
+
+} // namespace lfs::slim

@@ -1317,6 +1317,10 @@ if(MSVC)
     set_property(DIRECTORY ${CMAKE_SOURCE_DIR} PROPERTY VS_STARTUP_PROJECT ${PROJECT_NAME})
 endif()
 
+if(WIN32)
+    add_subdirectory(src/slim_gui)
+endif()
+
 endif() # NOT LFS_TRAINER_ONLY
 
 # =============================================================================

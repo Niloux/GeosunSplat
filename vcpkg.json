@@ -43,6 +43,16 @@
       "description": "Dependencies of the GUI application (visualizer, Python, video, MCP/TCP, MoGe preprocessing). Trainer-only builds disable this default feature.",
       "dependencies": [
         "freetype",
+        {
+          "name": "imgui",
+          "features": [
+            "win32-binding",
+            "dx11-binding",
+            "docking-experimental",
+            "freetype"
+          ]
+        },
+        "implot",
         "nanobind",
         {
           "name": "nativefiledialog-extended",
