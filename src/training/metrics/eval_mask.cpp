@@ -31,10 +31,11 @@ namespace lfs::training {
             const MetricsMaskLoadConfig& config) {
             try {
                 const bool undistort = camera.is_undistort_prepared() && config.apply_undistortion;
+                const bool sai = is_segment_and_ignore(config.mask_mode);
                 const auto rgba = lfs::io::load_rgba_image_cpu_decoded(
                     camera.image_path(),
                     undistort ? 1 : config.resize_factor,
-                    undistort ? 0 : config.max_width, nullptr, false, true);
+                    undistort ? 0 : config.max_width, nullptr, false, true, nullptr, !undistort && sai);
                 const auto H = rgba.shape()[1];
                 const auto W = rgba.shape()[2];
                 const auto rgb_float = rgba.slice(0, 0, 3).contiguous();
@@ -47,7 +48,6 @@ namespace lfs::training {
                 lfs::io::cuda::launch_float32_chw_to_uint8_chw(
                     rgb_float.ptr<float>(), rgb.ptr<uint8_t>(), H, W, 3, nullptr);
 
-                const bool sai = is_segment_and_ignore(config.mask_mode);
                 if (config.invert_masks) {
                     lfs::io::cuda::launch_mask_invert(mask.ptr<float>(), H, W, nullptr);
                 }
@@ -112,7 +112,8 @@ namespace lfs::training {
                 config.invert_masks,
                 config.mask_threshold,
                 !sai,
-                config.apply_undistortion);
+                config.apply_undistortion,
+                sai);
             // The caller holds its own reference, so a mask cached only for this load does not stay on the camera.
             if (!cached_before)
                 camera.release_cached_mask();
@@ -169,7 +170,9 @@ namespace lfs::training {
             config.invert_masks,
             config.mask_threshold,
             !sai,
-            config.apply_undistortion);
+            config.apply_undistortion,
+            true,
+            sai);
         return finish_keep_mask(std::move(mask), sai);
     }
 

@@ -46,6 +46,13 @@ namespace lfs::core {
         cudaStream_t cuda_stream = nullptr,
         bool normalize_mask = false);
 
+    // Nearest-neighbor resize for discrete 2D label masks [H, W] (uint8 or float32).
+    LFS_CORE_API Tensor resize_mask_nearest(
+        const Tensor& input,
+        int output_h,
+        int output_w,
+        cudaStream_t cuda_stream = nullptr);
+
     /**
      * High-quality Lanczos resampling for planar 3-channel float images on GPU
      *

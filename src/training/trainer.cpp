@@ -2434,6 +2434,7 @@ namespace lfs::training {
 
         const bool normal_terms_on =
             (opt_params.use_normal_loss && opt_params.normal_loss_weight > 0.0f) ||
+            (opt_params.use_depth_loss && opt_params.depth_loss_weight > 0.0f) ||
             opt_params.normal_consistency_weight > 0.0f ||
             opt_params.depth_distortion_weight > 0.0f ||
             (opt_params.gut && opt_params.color_variance_weight > 0.0f);
@@ -8440,7 +8441,9 @@ namespace lfs::training {
                                           params_.dataset.max_width,
                                           params_.optimization.invert_masks,
                                           params_.optimization.mask_threshold,
-                                          mask_mode != lfs::core::param::MaskMode::SegmentAndIgnore);
+                                          mask_mode != lfs::core::param::MaskMode::SegmentAndIgnore,
+                                          true,
+                                          mask_mode == lfs::core::param::MaskMode::SegmentAndIgnore);
                         }
                         edge_weight_map = get_edge_weight_map(cam->uid(), source_gt, photometric_mask);
                         edge_weight_scoring_active_ = true;
@@ -9095,7 +9098,9 @@ namespace lfs::training {
                                         params_.dataset.max_width,
                                         step_params.invert_masks,
                                         step_params.mask_threshold,
-                                        step_params.mask_mode != lfs::core::param::MaskMode::SegmentAndIgnore);
+                                        step_params.mask_mode != lfs::core::param::MaskMode::SegmentAndIgnore,
+                                        true,
+                                        step_params.mask_mode == lfs::core::param::MaskMode::SegmentAndIgnore);
                                 }
                             }
                             const auto structure_map = prepare_target(corrected_image, mask, use_mask);
@@ -9383,7 +9388,9 @@ namespace lfs::training {
                                         params_.dataset.max_width,
                                         step_params.invert_masks,
                                         step_params.mask_threshold,
-                                        step_params.mask_mode != lfs::core::param::MaskMode::SegmentAndIgnore);
+                                        step_params.mask_mode != lfs::core::param::MaskMode::SegmentAndIgnore,
+                                        true,
+                                        step_params.mask_mode == lfs::core::param::MaskMode::SegmentAndIgnore);
                                 }
                             }
                             const auto structure_map = prepare_target(corrected_image, mask_tile, use_mask);
@@ -9655,7 +9662,7 @@ namespace lfs::training {
                                                 ray_grid ? &*ray_grid : nullptr);
                                         } else {
                                             const float* const depth_pixel_weight =
-                                                roi_weight_ptr_on_stream(depth_stream);
+                                                normal_weight_ptr_on_stream(depth_stream);
                                             lfs::training::kernels::launch_depth_loss(
                                                 rendered_depth.ptr<float>(),
                                                 rendered_alpha.ptr<float>(),

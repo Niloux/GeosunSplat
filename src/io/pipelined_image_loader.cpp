@@ -1518,11 +1518,15 @@ namespace lfs::io {
             std::ostringstream key;
             key << lfs::core::path_to_utf8(path) << ":udm4_" << std::hex
                 << undistort_cache_hash(params, config_.use_16bit_color, 0x6d61736bULL);
+            if (params.mask_nearest)
+                key << "_nearest";
             return key.str();
         }
         auto key = lfs::core::path_to_utf8(path) +
                    ":mask_rf" + std::to_string(params.resize_factor) +
                    "_mw" + std::to_string(params.max_width);
+        if (params.mask_nearest)
+            key += "_nearest";
         return key;
     }
 
@@ -2686,7 +2690,9 @@ namespace lfs::io {
                     rgb_key += "_sidecar_" + lfs::core::path_to_utf8(*request.mask_path);
             }
             if (request.extract_alpha_as_mask) {
-                const auto alpha_key = make_mask_cache_key(request.path, request.params) + (request.alpha_is_transparency ? "_transparency" : "");
+                auto alpha_params = request.params;
+                alpha_params.mask_nearest = request.alpha_mask_params.nearest || request.mask_keep_high_band;
+                const auto alpha_key = make_mask_cache_key(request.path, alpha_params) + (request.alpha_is_transparency ? "_transparency" : "");
                 const bool gpu_decode = use_nvcodec();
                 auto cached_rgb = gpu_decode ? get_from_jpeg_cache(rgb_key) : nullptr;
                 auto cached_alpha = gpu_decode ? get_from_jpeg_cache(alpha_key) : nullptr;
@@ -2706,11 +2712,12 @@ namespace lfs::io {
                     mask_item.sequence_id = request.sequence_id;
                     mask_item.loader_generation = request.loader_generation;
                     mask_item.path = request.path;
-                    mask_item.params = request.params;
+                    mask_item.params = alpha_params;
                     mask_item.cache_key = alpha_key;
                     mask_item.jpeg_data = cached_alpha;
                     mask_item.is_mask = true;
                     mask_item.mask_params = request.alpha_mask_params;
+                    mask_item.mask_params.nearest = alpha_params.mask_nearest;
                     mask_item.alpha_is_transparency = request.alpha_is_transparency;
                     mask_item.is_cache_hit = true;
                     hot_queue_.push(std::move(mask_item));
@@ -2727,6 +2734,7 @@ namespace lfs::io {
                     result.alpha_as_mask = true;
                     result.alpha_is_transparency = request.alpha_is_transparency;
                     result.alpha_mask_params = request.alpha_mask_params;
+                    result.alpha_mask_params.nearest = alpha_params.mask_nearest;
                     result.fill_masked_rgb = request.fill_masked_rgb;
                     result.mask_keep_high_band = request.mask_keep_high_band;
                     result.mask_keep_segment_band = request.mask_keep_segment_band;
@@ -2824,9 +2832,11 @@ namespace lfs::io {
                 mask_result.loader_generation = request.loader_generation;
                 mask_result.path = *request.mask_path;
                 mask_result.params = request.params;
-                mask_result.cache_key = make_mask_cache_key(*request.mask_path, request.params);
+                mask_result.params.mask_nearest = request.mask_params.nearest || request.mask_keep_high_band;
+                mask_result.cache_key = make_mask_cache_key(*request.mask_path, mask_result.params);
                 mask_result.is_mask = true;
                 mask_result.mask_params = request.mask_params;
+                mask_result.mask_params.nearest = mask_result.params.mask_nearest;
                 mask_result.undistort = request.undistort;
 
                 try {
@@ -3307,7 +3317,8 @@ namespace lfs::io {
                         item.undistort ? 1 : item.params.resize_factor,
                         item.undistort ? 0 : item.params.max_width,
                         sidecar_stream,
-                        config_.use_16bit_color, !item.alpha_is_transparency, item.fill_masked_rgb ? &fill : nullptr);
+                        config_.use_16bit_color, !item.alpha_is_transparency, item.fill_masked_rgb ? &fill : nullptr,
+                        !item.undistort && (item.alpha_mask_params.nearest || item.mask_keep_high_band));
                     const size_t H = rgba.shape()[1];
                     const size_t W = rgba.shape()[2];
                     auto rgb = rgba.slice(0, 0, 3).contiguous();
@@ -3357,7 +3368,9 @@ namespace lfs::io {
                         try {
                             write_derived_cache(*nvcodec, rgb, item.cache_key, sidecar_stream, item.params);
 
-                            const auto alpha_key = make_mask_cache_key(item.path, item.params) + (item.alpha_is_transparency ? "_transparency" : "");
+                            auto alpha_params = item.params;
+                            alpha_params.mask_nearest = item.alpha_mask_params.nearest || item.mask_keep_high_band;
+                            const auto alpha_key = make_mask_cache_key(item.path, alpha_params) + (item.alpha_is_transparency ? "_transparency" : "");
                             auto alpha_jpeg = nvcodec->encode_grayscale_to_jpeg2k(alpha, sidecar_stream, true, false);
                             put_in_jpeg_cache(alpha_key,
                                               std::make_shared<std::vector<uint8_t>>(std::move(alpha_jpeg)));
@@ -3400,11 +3413,13 @@ namespace lfs::io {
                     if (nvcodec && !item.is_depth && !explicit_tiff_mask) {
                         try {
                             const NvcodecSlotGuard slot;
+                            const auto mask_decode_format =
+                                item.params.mask_nearest ? DecodeFormat::MaskNearest : DecodeFormat::Mask;
                             aux_tensor = nvcodec->load_image_gpu(
                                 item.path,
                                 item.undistort || item.mask_source_promise ? 1 : item.params.resize_factor,
                                 item.undistort || item.mask_source_promise ? 0 : item.params.max_width,
-                                aux_stream, item.is_mask ? DecodeFormat::Mask : DecodeFormat::Grayscale);
+                                aux_stream, item.is_mask ? mask_decode_format : DecodeFormat::Grayscale);
                             used_gpu = true;
                         } catch (...) {
                         }
@@ -3426,7 +3441,9 @@ namespace lfs::io {
                         const auto [target_w, target_h] = sidecar_target_size(item, src_w, src_h);
                         if (target_w != src_w || target_h != src_h) {
                             item.mask_source_promise->set_value(aux_tensor);
-                            aux_tensor = lfs::core::lanczos_resize_grayscale(aux_tensor, target_h, target_w, 2, aux_stream, true);
+                            aux_tensor = item.params.mask_nearest
+                                             ? lfs::core::resize_mask_nearest(aux_tensor, target_h, target_w, aux_stream)
+                                             : lfs::core::lanczos_resize_grayscale(aux_tensor, target_h, target_w, 2, aux_stream, true);
                         } else if (item.undistort) {
                             item.mask_source_promise->set_value(aux_tensor);
                         } else {
@@ -3509,7 +3526,9 @@ namespace lfs::io {
                                 aux_tensor = lfs::core::resize_depth_prior(gpu_gray, target_h, target_w, aux_stream);
                             }
                         } else if (target_w != src_w || target_h != src_h) {
-                            aux_tensor = lfs::core::lanczos_resize_grayscale(gpu_gray, target_h, target_w, 2, aux_stream, true);
+                            aux_tensor = item.params.mask_nearest
+                                             ? lfs::core::resize_mask_nearest(gpu_gray, target_h, target_w, aux_stream)
+                                             : lfs::core::lanczos_resize_grayscale(gpu_gray, target_h, target_w, 2, aux_stream, true);
                         } else if (gpu_gray.dtype() == lfs::core::DataType::Float32) {
                             aux_tensor = std::move(gpu_gray);
                         } else {
@@ -3775,8 +3794,11 @@ namespace lfs::io {
                                     LOG_DEBUG("Mask GPU decode unavailable for image fill; using CPU grayscale");
                                 }
                             }
-                            if (!mask.is_valid())
-                                mask = load_mask_image_cpu_decoded(*item.rgb_mask_path, item.params).squeeze(0);
+                            if (!mask.is_valid()) {
+                                auto fill_mask_params = item.params;
+                                fill_mask_params.mask_nearest = item.mask_params.nearest || item.mask_keep_high_band;
+                                mask = load_mask_image_cpu_decoded(*item.rgb_mask_path, fill_mask_params).squeeze(0);
+                            }
                         }
                         if (from_sidecar && tiff_sidecar && mask.dtype() == lfs::core::DataType::Float32)
                             mask = lfs::core::cuda::mask_values_to_byte_grid(mask);

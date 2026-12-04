@@ -75,8 +75,16 @@ namespace lfs::training::kernels {
             const int x = static_cast<int>(idx % w);
             const int y = static_cast<int>(idx / w);
             float cam[3];
+            sky::CameraDistortion<float> dist{};
+            if (camera.has_distortion) {
+                dist.has_distortion = true;
+                for (int i = 0; i < 6; ++i)
+                    dist.radial[i] = camera.radial[i];
+                for (int i = 0; i < 4; ++i)
+                    dist.tangential[i] = camera.tangential[i];
+            }
             sky::camera_ray<float>(camera.model, x, y, camera.width, camera.height,
-                                   camera.fx, camera.fy, camera.cx, camera.cy, cam);
+                                   camera.fx, camera.fy, camera.cx, camera.cy, dist, cam);
             float world[3];
             sky::world_direction<float>(w2c, cam, world);
             const float inv = rsqrtf(fmaxf(world[0] * world[0] + world[1] * world[1] + world[2] * world[2], 1e-20f));

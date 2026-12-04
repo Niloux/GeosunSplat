@@ -237,12 +237,12 @@ namespace lfs::io {
             key << lfs::core::path_to_utf8(path) << ":udr4_" << std::hex << hash;
             if (include_output_format)
                 key << (params.output_uint8 ? "_u8" : "_f32");
-            return params.mask_grayscale ? key.str() + "_mask" : key.str();
+            return params.mask_grayscale ? key.str() + (params.mask_nearest ? "_mask_nearest" : "_mask") : key.str();
         }
         auto key = std::format("{}:rf{}_mw{}", lfs::core::path_to_utf8(path), params.resize_factor, params.max_width);
         if (include_output_format)
             key += params.output_uint8 ? "_u8" : "_f32";
-        return params.mask_grayscale ? key + "_mask" : key;
+        return params.mask_grayscale ? key + (params.mask_nearest ? "_mask_nearest" : "_mask") : key;
     }
 
     namespace {
@@ -514,8 +514,11 @@ namespace lfs::io {
                                      image.slice(2, 2, 3).squeeze(2) * 29.0f) /
                                         256.0f;
                 const auto [target_w, target_h] = resized_image_dimensions(width, height, params.resize_factor, params.max_width);
-                if (target_w != width || target_h != height)
-                    source = lanczos_resize_grayscale(source, target_h, target_w, 2, stream, true);
+                if (target_w != width || target_h != height) {
+                    source = params.mask_nearest
+                                 ? resize_mask_nearest(source, target_h, target_w, stream)
+                                 : lanczos_resize_grayscale(source, target_h, target_w, 2, stream, true);
+                }
                 synchronize_decode_stream(stream);
                 source.set_stream(getCurrentCUDAStream());
                 return source.unsqueeze(0);
@@ -548,9 +551,14 @@ namespace lfs::io {
         }
         const auto bytes = cpu.to(Device::CUDA, stream);
         const auto [target_w, target_h] = resized_image_dimensions(width, height, params.resize_factor, params.max_width);
-        auto mask = target_w == width && target_h == height
-                        ? lfs::core::cuda::normalize_mask_bytes(bytes)
-                        : lanczos_resize_grayscale(bytes, target_h, target_w, 2, stream, true);
+        Tensor mask;
+        if (target_w == width && target_h == height) {
+            mask = lfs::core::cuda::normalize_mask_bytes(bytes);
+        } else if (params.mask_nearest) {
+            mask = resize_mask_nearest(bytes, target_h, target_w, stream);
+        } else {
+            mask = lanczos_resize_grayscale(bytes, target_h, target_w, 2, stream, true);
+        }
         synchronize_decode_stream(stream);
         mask.set_stream(getCurrentCUDAStream());
         return mask.unsqueeze(0);
@@ -558,7 +566,8 @@ namespace lfs::io {
 
     lfs::core::Tensor load_rgba_image_cpu_decoded(
         const std::filesystem::path& path, const int resize_factor, const int max_width, void* const cuda_stream,
-        const bool decode_16bit, const bool exact_mask_alpha, const MaskedImageFill* masked_fill) {
+        const bool decode_16bit, const bool exact_mask_alpha, const MaskedImageFill* masked_fill,
+        const bool nearest_alpha) {
         using namespace lfs::core;
         const auto stream = static_cast<cudaStream_t>(cuda_stream);
         const auto finish = [&](const auto* data, const int width, const int height, const int channels) {
@@ -567,6 +576,35 @@ namespace lfs::io {
             auto staging = upload_hwc(data, width, height, channels, stream);
             if (masked_fill)
                 fill_masked_image(staging, *masked_fill, staging.stream());
+            const auto [target_w, target_h] = resized_image_dimensions(width, height, resize_factor, max_width);
+            if (nearest_alpha && (target_w != width || target_h != height)) {
+                auto rgb_hwc = staging.slice(2, 0, 3).contiguous();
+                auto rgb_chw = hwc_to_chw(rgb_hwc, resize_factor, max_width, false, stream, false);
+                auto alpha_hw = staging.slice(2, 3, 4).squeeze(2).contiguous();
+                if (alpha_hw.dtype() == DataType::Float16) {
+                    auto alpha_f32 = Tensor::empty(alpha_hw.shape(), Device::CUDA, DataType::Float32);
+                    alpha_f32.set_stream(stream);
+                    cuda::launch_uint16_hwc_to_float32_hwc(
+                        static_cast<const uint16_t*>(alpha_hw.data_ptr()),
+                        alpha_f32.ptr<float>(),
+                        static_cast<size_t>(height), static_cast<size_t>(width), 1, stream, exact_mask_alpha);
+                    alpha_hw = std::move(alpha_f32);
+                }
+                auto alpha_resized = resize_mask_nearest(alpha_hw, target_h, target_w, stream);
+                auto rgba_out = Tensor::empty(
+                    TensorShape({4, static_cast<size_t>(target_h), static_cast<size_t>(target_w)}),
+                    Device::CUDA, DataType::Float32);
+                rgba_out.set_stream(stream);
+                const size_t plane_bytes = static_cast<size_t>(target_h) * static_cast<size_t>(target_w) * sizeof(float);
+                rgb_chw.sync_to_stream(stream);
+                alpha_resized.sync_to_stream(stream);
+                LFS_CUDA_CHECK(cudaMemcpyAsync(
+                    rgba_out.ptr<float>(), rgb_chw.ptr<float>(), 3 * plane_bytes, cudaMemcpyDeviceToDevice, stream));
+                LFS_CUDA_CHECK(cudaMemcpyAsync(
+                    rgba_out.ptr<float>() + 3 * static_cast<size_t>(target_h) * static_cast<size_t>(target_w),
+                    alpha_resized.ptr<float>(), plane_bytes, cudaMemcpyDeviceToDevice, stream));
+                return rgba_out;
+            }
             return hwc_to_chw(staging, resize_factor, max_width, false, stream, exact_mask_alpha);
         };
         if (decode_16bit) {
@@ -816,7 +854,8 @@ namespace lfs::io {
 
                 if (params.mask_grayscale) {
                     auto mask = nvcodec.load_image_from_memory_gpu(
-                        jpeg_bytes, params.resize_factor, params.max_width, params.cuda_stream, DecodeFormat::Mask);
+                        jpeg_bytes, params.resize_factor, params.max_width, params.cuda_stream,
+                        params.mask_nearest ? DecodeFormat::MaskNearest : DecodeFormat::Mask);
                     if (!from_cache && !params.skip_blob_cache) {
                         std::lock_guard lock(jpeg_blob_mutex_);
                         if (has_sufficient_memory(jpeg_bytes.size())) {

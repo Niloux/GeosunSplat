@@ -510,3 +510,62 @@ TEST_F(RoiWeightedLossTest, ComposedUserMaskSuppressesAllNormalLossCenters) {
         }
     }
 }
+
+TEST_F(RoiWeightedLossTest, SegmentAndIgnoreWeightSuppressesRelativeDepthLossOnIgnoreAndSkyPixels) {
+    constexpr int height = 16;
+    constexpr int width = 16;
+    const size_t pixels = static_cast<size_t>(height) * width;
+    std::vector<float> depth_values(pixels);
+    std::vector<float> target_values(pixels);
+    std::vector<float> active_target_values(pixels, 0.0f);
+    std::vector<uint8_t> mask_values(pixels, 255);
+    for (int y = 0; y < height; ++y) {
+        for (int x = 0; x < width; ++x) {
+            const size_t idx = static_cast<size_t>(y) * width + x;
+            depth_values[idx] = 1.5f + 0.03f * x + 0.02f * y;
+            target_values[idx] = 0.25f + 0.01f * x - 0.005f * y;
+            if (x < width / 4) {
+                mask_values[idx] = 0;
+            } else if (x < width / 2) {
+                mask_values[idx] = 128;
+            } else {
+                mask_values[idx] = 255;
+                active_target_values[idx] = target_values[idx];
+            }
+        }
+    }
+
+    const auto depth = Tensor::from_vector(depth_values, {size_t{height}, size_t{width}}, Device::CUDA);
+    const auto alpha = Tensor::ones({size_t{height}, size_t{width}}, Device::CUDA);
+    const auto target = Tensor::from_vector(target_values, {size_t{height}, size_t{width}}, Device::CUDA);
+    const auto active_target = Tensor::from_vector(active_target_values, {size_t{height}, size_t{width}}, Device::CUDA);
+    const auto mask = Tensor::from_blob(
+                          mask_values.data(), {size_t{height}, size_t{width}},
+                          Device::CPU, lfs::core::DataType::UInt8)
+                          .to(Device::CUDA);
+    lfs::training::kernels::DepthAnchor anchor{
+        .valid = true,
+        .model = 0,
+        .scale = 1.0f,
+        .shift = 0.0f,
+        .floor = 0.05f};
+
+    for (const bool with_roi : {false, true}) {
+        const auto roi = with_roi
+                             ? Tensor::full({size_t{height}, size_t{width}}, 0.5f, Device::CUDA)
+                             : Tensor{};
+        lfs::training::losses::MaskPreprocessWorkspace workspace;
+        const auto weight = lfs::training::losses::fuse_photometric_mask_weight(
+            workspace, mask, roi, true, true);
+
+        const auto masked = run_depth_loss(depth, alpha, target, anchor, weight);
+        const auto oracle = run_depth_loss(depth, alpha, active_target, anchor, roi);
+        EXPECT_GT(masked.loss.item<float>(), 0.0f);
+        EXPECT_EQ(masked.grad_depth.slice(1, 0, width / 2).abs().max().item<float>(), 0.0f);
+        EXPECT_EQ(masked.grad_alpha.slice(1, 0, width / 2).abs().max().item<float>(), 0.0f);
+        EXPECT_GT(masked.grad_depth.slice(1, width / 2, width).abs().max().item<float>(), 0.0f);
+        expect_tensors_near(masked.loss, oracle.loss, 1.0e-6f);
+        expect_tensors_near(masked.grad_depth, oracle.grad_depth, 1.0e-6f);
+        expect_tensors_near(masked.grad_alpha, oracle.grad_alpha, 1.0e-6f);
+    }
+}

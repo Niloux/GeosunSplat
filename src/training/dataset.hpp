@@ -475,13 +475,15 @@ namespace lfs::training {
                     // Direct-scene plugins attach masks as in-memory tensors
                     // via Camera::set_mask_tensor — load_and_get_mask returns
                     // the processed-and-cached tensor (skips file I/O).
-                    bool segment_and_ignore = aux_config_.mask_threshold <= 0.f;
+                    bool segment_and_ignore = aux_config_.mask_keep_high_band || aux_config_.mask_threshold <= 0.f;
                     auto m = cam->load_and_get_mask(
                         dataset_->get_resize_factor(),
                         dataset_->get_max_width(),
                         aux_config_.invert_masks,
                         aux_config_.mask_threshold,
-                        !segment_and_ignore);
+                        !segment_and_ignore,
+                        true,
+                        aux_config_.mask_keep_high_band);
                     if (m.is_valid()) {
                         example.mask = std::move(m);
                     }
@@ -574,16 +576,20 @@ namespace lfs::training {
             if (aux_config_.load_masks && cam->has_in_memory_mask()) {
                 request.rgb_mask = cam->raw_mask_tensor();
                 request.rgb_mask_revision = cam->mask_revision();
-                request.mask_params = {.invert = aux_config_.invert_masks, .threshold = aux_config_.mask_threshold};
+                request.mask_params = {.invert = aux_config_.invert_masks,
+                                       .threshold = aux_config_.mask_threshold,
+                                       .nearest = aux_config_.mask_keep_high_band};
             } else if (aux_config_.load_masks && cam->has_mask()) {
                 request.mask_path = cam->mask_path();
                 request.mask_params.invert = aux_config_.invert_masks;
                 request.mask_params.threshold = aux_config_.mask_threshold;
+                request.mask_params.nearest = aux_config_.mask_keep_high_band;
             } else if (aux_config_.use_alpha_as_mask && cam->has_alpha()) {
                 request.extract_alpha_as_mask = true;
                 request.alpha_is_transparency = aux_config_.alpha_is_transparency;
                 request.alpha_mask_params.invert = aux_config_.invert_masks;
                 request.alpha_mask_params.threshold = aux_config_.mask_threshold;
+                request.alpha_mask_params.nearest = aux_config_.mask_keep_high_band;
             }
             if (aux_config_.load_depths && cam->has_depth()) {
                 request.depth_path = cam->depth_path();

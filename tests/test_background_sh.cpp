@@ -7,6 +7,7 @@
 #include "training/components/background_sh.hpp"
 #include "training/kernels/background_sh.hpp"
 #include "training/kernels/background_sh_math.hpp"
+#include "training/rasterization/gsplat/GeometryFeatures.h"
 
 #include <algorithm>
 #include <array>
@@ -23,7 +24,6 @@
 namespace {
 
     using lfs::core::Camera;
-    using lfs::core::CameraModelType;
     using lfs::core::DataType;
     using lfs::core::Device;
     using lfs::core::Tensor;
@@ -38,7 +38,7 @@ namespace {
     constexpr double kPi = 3.14159265358979323846;
 
     std::unique_ptr<Camera> make_camera(const std::array<float, 9>& r, const int w = kW, const int h = kH,
-                                        const CameraModelType model = CameraModelType::PINHOLE) {
+                                        const lfs::core::CameraModelType model = lfs::core::CameraModelType::PINHOLE) {
         auto rot = Tensor::from_vector(std::vector<float>(r.begin(), r.end()), {3, 3}, Device::CPU);
         auto t = Tensor::from_vector(std::vector<float>{0.3f, -0.2f, 1.1f}, {3}, Device::CPU);
         return std::make_unique<Camera>(rot, t, 24.0f, 22.0f, w * 0.5f, h * 0.5f, Tensor{}, Tensor{},
@@ -358,7 +358,7 @@ TEST(BackgroundShTest, ParallaxPriorDiskLoaderMatchesInMemoryFit) {
         cams.push_back(std::make_shared<Camera>(
             Tensor::from_vector(rf, {3, 3}, Device::CPU), Tensor::from_vector(tf, {3}, Device::CPU),
             static_cast<float>(v.fx), static_cast<float>(v.fy), static_cast<float>(v.cx), static_cast<float>(v.cy),
-            Tensor{}, Tensor{}, CameraModelType::PINHOLE, path.filename().string(), path, std::filesystem::path{},
+            Tensor{}, Tensor{}, lfs::core::CameraModelType::PINHOLE, path.filename().string(), path, std::filesystem::path{},
             v.width, v.height, static_cast<int>(i)));
     }
 
@@ -383,14 +383,14 @@ TEST(BackgroundShTest, UndistortedFisheyeRenderUsesPinholeProjection) {
     const auto radial = Tensor::from_vector(std::vector<float>{-0.1f, 0.02f, 0.0f, 0.0f}, {4}, Device::CPU);
 
     Camera prepared(r_tensor, t_tensor, 24.0f, 22.0f, kW * 0.5f, kH * 0.5f, radial, Tensor{},
-                    CameraModelType::FISHEYE, "fisheye_undist", std::filesystem::path{}, std::filesystem::path{},
+                    lfs::core::CameraModelType::FISHEYE, "fisheye_undist", std::filesystem::path{}, std::filesystem::path{},
                     kW, kH, 0);
     prepared.prepare_undistortion();
     ASSERT_TRUE(prepared.is_undistort_prepared());
 
     const auto [fx, fy, cx, cy] = prepared.get_intrinsics();
     Camera pinhole(r_tensor, t_tensor, fx, fy, cx, cy, Tensor{}, Tensor{},
-                   CameraModelType::PINHOLE, "pinhole_ref", std::filesystem::path{}, std::filesystem::path{},
+                   lfs::core::CameraModelType::PINHOLE, "pinhole_ref", std::filesystem::path{}, std::filesystem::path{},
                    prepared.image_width(), prepared.image_height(), 1);
 
     BackgroundSH sky_bg(3);
@@ -737,4 +737,196 @@ TEST(BackgroundShTest, CubemapCrossFaceLaplacianAndErosionFilterWork) {
     sky_bg.zero_grad();
     sky_bg.backward_segment_and_ignore(*cam, gt_t, wide_t, 1.0f, 2);
     EXPECT_NE(sky_bg.grad().to_vector()[0], 0.0f);
+}
+
+TEST(BackgroundShTest, MaskPriorDoesNotLockBlackOnNarrowSkyAngle) {
+    // 576 total sky-masked pixels concentrated in < 4 spherical bins under a narrow FOV.
+    constexpr int w = 48;
+    constexpr int h = 48;
+    constexpr int n_views = 1;
+    const double fx = 80.0 * w;
+    const double fy = 80.0 * w;
+    const double cx = 0.5 * w;
+    const double cy = 0.5 * h;
+    std::vector<ParallaxViewInput> views;
+    for (int i = 0; i < n_views; ++i) {
+        const glm::dvec3 eye(0.5 * i, -1.0, 4.0);
+        const glm::dvec3 target(0.5 * i + 0.7, -0.4, 0.0);
+        ParallaxViewInput v{
+            .rotation_w2c = look_at_w2c(eye, target),
+            .cam_center = {eye.x, eye.y, eye.z},
+            .fx = fx,
+            .fy = fy,
+            .cx = cx,
+            .cy = cy,
+            .model = sky::kModelPinhole,
+            .width = w,
+            .height = h,
+            .rgb_hwc = std::vector<float>(static_cast<size_t>(w * h * 3), 0.2f),
+            .mask_u8 = std::vector<uint8_t>(static_cast<size_t>(w * h), 255),
+        };
+        for (int y = 0; y < h; ++y) {
+            for (int x = 0; x < w; ++x) {
+                const size_t px = static_cast<size_t>(y * w + x);
+                if (x >= 12 && x < 36 && y >= 12 && y < 36) {
+                    v.mask_u8[px] = 128;
+                    v.rgb_hwc[px * 3 + 0] = 0.30f;
+                    v.rgb_hwc[px * 3 + 1] = 0.65f;
+                    v.rgb_hwc[px * 3 + 2] = 0.92f;
+                } else {
+                    const float pat = (((x ^ y) & 1) ? 0.35f : 0.12f);
+                    v.rgb_hwc[px * 3 + 0] = pat;
+                    v.rgb_hwc[px * 3 + 1] = pat;
+                    v.rgb_hwc[px * 3 + 2] = pat;
+                }
+            }
+        }
+        views.push_back(std::move(v));
+    }
+
+    BackgroundSH sky_bg(3);
+    const auto summary = sky_bg.fit_parallax_prior_from_views(views);
+    EXPECT_FALSE(summary.closed_scene);
+    EXPECT_FALSE(sky_bg.is_closed_black());
+    EXPECT_LT(summary.stage2_bins, 4);
+
+    const auto cam = make_camera(test_rot(), w, h);
+    Tensor rendered;
+    sky_bg.render(*cam, rendered);
+    const auto px_out = rendered.cpu().to_vector();
+    const size_t np = static_cast<size_t>(w * h);
+    EXPECT_NEAR(px_out[0 * np], 0.30f, 0.05f);
+    EXPECT_NEAR(px_out[1 * np], 0.65f, 0.05f);
+    EXPECT_NEAR(px_out[2 * np], 0.92f, 0.05f);
+
+    const Tensor mask_t = Tensor::full({static_cast<size_t>(h), static_cast<size_t>(w)}, 128.0f, Device::CUDA).to(DataType::UInt8);
+    const Tensor gt_t = Tensor::full({3, static_cast<size_t>(h), static_cast<size_t>(w)}, 0.8f, Device::CUDA);
+    sky_bg.zero_grad();
+    sky_bg.backward_segment_and_ignore(*cam, gt_t, mask_t, 1.0f, 0);
+    EXPECT_NE(sky_bg.grad().to_vector()[0], 0.0f);
+}
+
+TEST(BackgroundShTest, NativeFisheyeRaysMatchGsplatDistortionModel) {
+    constexpr int w = 64;
+    constexpr int h = 48;
+    constexpr float fx = 18.0f;
+    constexpr float fy = 18.0f;
+    constexpr float cx = w * 0.5f;
+    constexpr float cy = h * 0.5f;
+    const std::array<float, 4> k_vals{-0.08f, 0.02f, -0.005f, 0.001f};
+
+    const auto rot = test_rot();
+    const auto r_tensor = Tensor::from_vector(std::vector<float>(rot.begin(), rot.end()), {3, 3}, Device::CPU);
+    const auto t_tensor = Tensor::from_vector(std::vector<float>{0.3f, -0.2f, 1.1f}, {3}, Device::CPU);
+    const auto radial_t = Tensor::from_vector(std::vector<float>(k_vals.begin(), k_vals.end()), {4}, Device::CPU);
+    Camera fisheye(r_tensor, t_tensor, fx, fy, cx, cy, radial_t, Tensor{},
+                   lfs::core::CameraModelType::FISHEYE, "fisheye_native", std::filesystem::path{}, std::filesystem::path{},
+                   w, h, 0);
+
+    const auto K = Tensor::from_vector(std::vector<float>{fx, 0.0f, cx, 0.0f, fy, cy, 0.0f, 0.0f, 1.0f},
+                                       {3, 3}, Device::CUDA);
+    const auto radial_cuda = radial_t.cuda();
+    auto gsplat_rays = Tensor::empty({static_cast<size_t>(h), static_cast<size_t>(w), 3}, Device::CUDA);
+    gsplat_lfs::geometry_camera_rays(
+        gsplat_rays.ptr<float>(), static_cast<uint32_t>(w), static_cast<uint32_t>(h),
+        K.ptr<float>(), ::CameraModelType::FISHEYE,
+        radial_cuda.ptr<float>(), nullptr, nullptr, nullptr);
+    const auto gut_rays = gsplat_rays.cpu().to_vector();
+
+    sky::CameraDistortion<float> dist{};
+    dist.has_distortion = true;
+    for (size_t i = 0; i < 4; ++i)
+        dist.radial[i] = k_vals[i];
+
+    double max_err_rad = 0.0;
+    double max_ideal_diff_rad = 0.0;
+    int valid_count = 0;
+    const auto w2c = fisheye.world_view_transform().cpu().to_vector();
+    std::vector<glm::dvec3> gut_world_dirs(static_cast<size_t>(w * h));
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            const size_t idx = static_cast<size_t>(y * w + x);
+            const glm::dvec3 gut_cam(gut_rays[idx * 3 + 0], gut_rays[idx * 3 + 1], gut_rays[idx * 3 + 2]);
+            double wdir[3];
+            const double gut_cam_arr[3]{gut_cam.x, gut_cam.y, gut_cam.z};
+            sky::world_direction<double>(w2c.data(), gut_cam_arr, wdir);
+            gut_world_dirs[idx] = glm::normalize(glm::dvec3(wdir[0], wdir[1], wdir[2]));
+            if (!std::isfinite(gut_cam.x) || !std::isfinite(gut_cam.y) || !std::isfinite(gut_cam.z))
+                continue;
+            float sky_cam[3];
+            bool valid = false;
+            sky::camera_ray<float>(sky::kModelFisheye, x, y, w, h, fx, fy, cx, cy, dist, sky_cam, &valid);
+            ASSERT_TRUE(valid) << "x=" << x << " y=" << y;
+            const glm::dvec3 sky_v(sky_cam[0], sky_cam[1], sky_cam[2]);
+            const double err = std::acos(std::clamp(glm::dot(glm::normalize(gut_cam), glm::normalize(sky_v)), -1.0, 1.0));
+            max_err_rad = std::max(max_err_rad, err);
+
+            float ideal_cam[3];
+            sky::camera_ray<float>(sky::kModelFisheye, x, y, w, h, fx, fy, cx, cy, ideal_cam);
+            const glm::dvec3 ideal_v(ideal_cam[0], ideal_cam[1], ideal_cam[2]);
+            const double diff_ideal = std::acos(std::clamp(glm::dot(glm::normalize(gut_cam), glm::normalize(ideal_v)), -1.0, 1.0));
+            max_ideal_diff_rad = std::max(max_ideal_diff_rad, diff_ideal);
+            ++valid_count;
+        }
+    }
+    EXPECT_GT(valid_count, 0);
+    EXPECT_LT(max_err_rad, 1e-4);
+    EXPECT_GT(max_ideal_diff_rad, 0.02); // > 1 deg difference vs ideal equidistant
+
+    std::vector<double> coeffs(48, 0.0);
+    for (size_t i = 0; i < 48; ++i)
+        coeffs[i] = 0.08 * std::sin(static_cast<double>(i) * 1.1 + 0.3);
+    coeffs[0] = 0.6;
+    coeffs[1] = 0.4;
+    coeffs[2] = 0.8;
+    BackgroundSH sky_bg(3);
+    sky_bg.set_coefficient_values(std::vector<float>(coeffs.begin(), coeffs.end()));
+    Tensor rendered;
+    sky_bg.render(fisheye, rendered);
+    const auto out = rendered.cpu().to_vector();
+    const auto expected_raw = host_raw(gut_world_dirs, coeffs);
+    const size_t np = static_cast<size_t>(w * h);
+    for (size_t p = 0; p < np; ++p) {
+        if (!std::isfinite(gut_rays[p * 3 + 0]))
+            continue;
+        for (size_t c = 0; c < 3; ++c) {
+            EXPECT_NEAR(out[c * np + p], static_cast<float>(std::max(expected_raw[c * np + p], 0.0)), 1e-5f);
+        }
+    }
+
+    // Parallax prior with distorted fisheye views also uses distorted rays and recovers directional sky.
+    auto views = make_outdoor_views(12, w, h);
+    for (auto& v : views) {
+        v.model = sky::kModelFisheye;
+        v.fx = fx;
+        v.fy = fy;
+        v.cx = cx;
+        v.cy = cy;
+        v.has_distortion = true;
+        for (size_t i = 0; i < 4; ++i)
+            v.radial[i] = k_vals[i];
+        sky::CameraDistortion<double> d_dist{};
+        d_dist.has_distortion = true;
+        for (size_t i = 0; i < 4; ++i)
+            d_dist.radial[i] = k_vals[i];
+        for (int y = 0; y < h; ++y) {
+            for (int x = 0; x < w; ++x) {
+                double cd[3];
+                bool valid = true;
+                sky::camera_ray<double>(sky::kModelFisheye, x, y, w, h, v.fx, v.fy, v.cx, v.cy, d_dist, cd, &valid);
+                const glm::dvec3 d = glm::normalize(glm::dvec3(
+                    v.rotation_w2c[0] * cd[0] + v.rotation_w2c[3] * cd[1] + v.rotation_w2c[6] * cd[2],
+                    v.rotation_w2c[1] * cd[0] + v.rotation_w2c[4] * cd[1] + v.rotation_w2c[7] * cd[2],
+                    v.rotation_w2c[2] * cd[0] + v.rotation_w2c[5] * cd[1] + v.rotation_w2c[8] * cd[2]));
+                const glm::dvec3 rgb = (-d.y > 0.1) ? glm::dvec3(0.42, 0.72, 0.94) : glm::dvec3(0.20, 0.22, 0.18);
+                const size_t base = static_cast<size_t>(y * w + x) * 3;
+                for (int c = 0; c < 3; ++c)
+                    v.rgb_hwc[base + c] = static_cast<float>(rgb[c]);
+            }
+        }
+    }
+    BackgroundSH fisheye_prior(3);
+    const auto prior_summary = fisheye_prior.fit_parallax_prior_from_views(views);
+    EXPECT_FALSE(prior_summary.closed_scene);
+    EXPECT_FALSE(fisheye_prior.is_closed_black());
 }

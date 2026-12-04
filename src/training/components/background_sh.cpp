@@ -175,11 +175,54 @@ namespace lfs::training {
             bool valid = false;
         };
 
+        template <typename T>
+        [[nodiscard]] bool copy_distortion_array(const Tensor& src, T* dst, const size_t max_count) {
+            if (!src.is_valid() || src.numel() == 0)
+                return false;
+            Tensor host = src;
+            if (!host.is_contiguous())
+                host = host.contiguous();
+            if (host.device() != Device::CPU)
+                host = host.cpu();
+            if (host.dtype() != DataType::Float32)
+                host = host.to(DataType::Float32);
+            const size_t n = std::min(max_count, host.numel());
+            const float* ptr = host.ptr<float>();
+            bool non_zero = false;
+            for (size_t i = 0; i < n; ++i) {
+                const float v = ptr[i];
+                if (std::isfinite(v) && v != 0.0f) {
+                    dst[i] = static_cast<T>(v);
+                    non_zero = true;
+                }
+            }
+            return non_zero;
+        }
+
+        template <typename T>
+        [[nodiscard]] bool extract_camera_distortion(const lfs::core::Camera& camera,
+                                                     const int model,
+                                                     T radial[6],
+                                                     T tangential[4]) {
+            std::fill(radial, radial + 6, T(0));
+            std::fill(tangential, tangential + 4, T(0));
+            if (model == sky::kModelOrtho || model == sky::kModelEquirectangular)
+                return false;
+            const size_t max_rad = (model == sky::kModelFisheye || model == sky::kModelThinPrismFisheye) ? 4u : 6u;
+            const size_t max_tan = (model == sky::kModelThinPrismFisheye) ? 4u : 2u;
+            const bool has_rad = copy_distortion_array(camera.radial_distortion(), radial, max_rad);
+            const bool has_tan = (model == sky::kModelFisheye)
+                                     ? false
+                                     : copy_distortion_array(camera.tangential_distortion(), tangential, max_tan);
+            return has_rad || has_tan;
+        }
+
         [[nodiscard]] CameraBinSummary bin_single_view(
             const std::array<double, 9>& r_w2c,
             const glm::dvec3& cam_center,
             const double fx, const double fy, const double cx, const double cy,
             const int model, const int width, const int height,
+            const sky::CameraDistortion<double>& dist,
             const float* rgb_hwc, const UpFrame& frame,
             const uint8_t* mask_u8 = nullptr) {
             CameraBinSummary summary;
@@ -204,19 +247,20 @@ namespace lfs::training {
 
             for (int y = 0; y < height; ++y) {
                 for (int x = 0; x < width; ++x) {
+                    double cam_dir[3];
+                    bool ray_valid = true;
+                    sky::camera_ray<double>(model, x, y, width, height, fx, fy, cx, cy, dist, cam_dir, &ray_valid);
                     if (is_fisheye) {
-                        const double u = (x + 0.5 - cx) / fx;
-                        const double v = (y + 0.5 - cy) / fy;
-                        if (std::hypot(u, v) >= fisheye_max_theta)
+                        if (!ray_valid)
+                            continue;
+                        const double theta = std::acos(std::clamp(cam_dir[2], -1.0, 1.0));
+                        if (theta >= fisheye_max_theta)
                             continue;
                     }
                     const size_t px_idx = static_cast<size_t>(y) * static_cast<size_t>(width) + static_cast<size_t>(x);
                     const uint8_t mv = mask_u8 != nullptr ? mask_u8[px_idx] : 255;
                     if (mask_u8 != nullptr && mv < 128)
                         continue;
-
-                    double cam_dir[3];
-                    sky::camera_ray<double>(model, x, y, width, height, fx, fy, cx, cy, cam_dir);
                     const glm::dvec3 w = glm::normalize(glm::dvec3(
                         r_w2c[0] * cam_dir[0] + r_w2c[3] * cam_dir[1] + r_w2c[6] * cam_dir[2],
                         r_w2c[1] * cam_dir[0] + r_w2c[4] * cam_dir[1] + r_w2c[7] * cam_dir[2],
@@ -476,14 +520,42 @@ namespace lfs::training {
                         2.5e-4 * mask_sum_wd * kDirichletPen[static_cast<size_t>(i)];
                 }
                 std::vector<double> solved;
-                if (!solve_spd_cholesky(k_count, A, rhs, solved)) {
-                    set_closed_scene();
+                if (solve_spd_cholesky(k_count, A, rhs, solved)) {
+                    for (size_t i = 0; i < solved.size(); ++i)
+                        result.coeffs[i] = static_cast<float>(solved[i]);
+                    result.summary.stage2_bins = use_populated_bins;
+                    result.summary.stage2_sky_fraction = static_cast<float>(mask_sum_wd / tot_omega);
+                    result.summary.closed_scene = false;
+                    result.used_sky_masks = true;
                     return result;
                 }
-                for (size_t i = 0; i < solved.size(); ++i)
-                    result.coeffs[i] = static_cast<float>(solved[i]);
-                result.summary.stage2_bins = use_populated_bins;
-                result.summary.stage2_sky_fraction = static_cast<float>(mask_sum_wd / tot_omega);
+            }
+            if (total_sky_mask_pixels > 0) {
+                // Sparse/narrow-FOV 128 sky masks still prove an open sky exists: keep skybox unlocked with DC mean.
+                const bool fb_core = total_sky_mask_core_pixels > 0;
+                const auto& fb_cnt = fb_core ? sky_mask_core_cnt : sky_mask_cnt;
+                const auto& fb_sum = fb_core ? sky_mask_core_sum : sky_mask_sum;
+                glm::dvec3 rgb_sum(0.0);
+                size_t px_total = 0;
+                int fb_bins = 0;
+                double fb_omega = 0.0;
+                for (size_t b = 0; b < kParallaxBins; ++b) {
+                    if (fb_cnt[b] > 0) {
+                        rgb_sum += fb_sum[b];
+                        px_total += static_cast<size_t>(fb_cnt[b]);
+                        ++fb_bins;
+                        fb_omega += bin_omega[b];
+                    }
+                }
+                const glm::dvec3 mean_rgb = glm::clamp(
+                    px_total > 0 ? (rgb_sum / static_cast<double>(px_total)) : glm::dvec3(0.5),
+                    glm::dvec3(0.0), glm::dvec3(1.0));
+                std::fill(result.coeffs.begin(), result.coeffs.end(), 0.0f);
+                for (size_t c = 0; c < 3; ++c) {
+                    result.coeffs[c] = static_cast<float>((mean_rgb[static_cast<int>(c)] - static_cast<double>(sky::kColorOffset)) / kShC0);
+                }
+                result.summary.stage2_bins = fb_bins;
+                result.summary.stage2_sky_fraction = static_cast<float>(fb_omega / tot_omega);
                 result.summary.closed_scene = false;
                 result.used_sky_masks = true;
                 return result;
@@ -680,17 +752,24 @@ namespace lfs::training {
 
         [[nodiscard]] kernels::BackgroundShCamera sky_camera(const lfs::core::Camera& camera) {
             const auto [fx, fy, cx, cy] = camera.get_intrinsics();
-            const auto effective_model = camera.is_undistort_prepared()
+            const bool undistorted = camera.is_undistort_prepared();
+            const auto effective_model = undistorted
                                              ? lfs::core::CameraModelType::PINHOLE
                                              : camera.camera_model_type();
-            return {.world_to_camera = camera.world_view_transform_ptr(),
-                    .fx = fx,
-                    .fy = fy,
-                    .cx = cx,
-                    .cy = cy,
-                    .width = camera.image_width(),
-                    .height = camera.image_height(),
-                    .model = static_cast<int>(effective_model)};
+            kernels::BackgroundShCamera out{
+                .world_to_camera = camera.world_view_transform_ptr(),
+                .fx = fx,
+                .fy = fy,
+                .cx = cx,
+                .cy = cy,
+                .width = camera.image_width(),
+                .height = camera.image_height(),
+                .model = static_cast<int>(effective_model)};
+            if (!undistorted) {
+                out.has_distortion = extract_camera_distortion(
+                    camera, out.model, out.radial, out.tangential);
+            }
+            return out;
         }
 
         [[nodiscard]] kernels::BackgroundShMask sky_mask(const BackgroundSHMask* mask, const size_t height,
@@ -788,9 +867,15 @@ namespace lfs::training {
                 continue;
             const size_t n_px = static_cast<size_t>(v.width) * static_cast<size_t>(v.height);
             const uint8_t* mask_ptr = v.mask_u8.size() >= n_px ? v.mask_u8.data() : nullptr;
+            sky::CameraDistortion<double> dist{};
+            dist.has_distortion = v.has_distortion;
+            for (size_t i = 0; i < 6; ++i)
+                dist.radial[i] = v.radial[i];
+            for (size_t i = 0; i < 4; ++i)
+                dist.tangential[i] = v.tangential[i];
             summaries[idx] = bin_single_view(
                 v.rotation_w2c, {v.cam_center[0], v.cam_center[1], v.cam_center[2]},
-                v.fx, v.fy, v.cx, v.cy, v.model, v.width, v.height, v.rgb_hwc.data(), frame, mask_ptr);
+                v.fx, v.fy, v.cx, v.cy, v.model, v.width, v.height, dist, v.rgb_hwc.data(), frame, mask_ptr);
         }
 
         const auto solved = solve_parallax_bins(summaries, frame, r_orb, degree_);
@@ -832,6 +917,9 @@ namespace lfs::training {
             glm::dvec3 cam_center{0.0};
             double fx = 0.0, fy = 0.0, cx = 0.0, cy = 0.0;
             int ref_width = 0, ref_height = 0, model = 0;
+            std::array<double, 6> radial{};
+            std::array<double, 4> tangential{};
+            bool has_distortion = false;
         };
 
         std::vector<CameraJob> jobs;
@@ -867,6 +955,9 @@ namespace lfs::training {
                           .ref_height = ref_h,
                           .model = use_src_intrinsics ? static_cast<int>(up.model_type)
                                                       : static_cast<int>(cam->camera_model_type())};
+            // Prepared undistortion decodes source pixels, so extract source distortion in both cases.
+            job.has_distortion = extract_camera_distortion(
+                *cam, job.model, job.radial.data(), job.tangential.data());
             for (size_t i = 0; i < 9; ++i)
                 job.r_w2c[i] = static_cast<double>(r_vec[i]);
             for (int j = 0; j < 3; ++j)
@@ -906,6 +997,9 @@ namespace lfs::training {
                     out.cx = job.cx * sx;
                     out.cy = job.cy * sy;
                     out.model = job.model;
+                    out.radial = job.radial;
+                    out.tangential = job.tangential;
+                    out.has_distortion = job.has_distortion;
                     out.width = w;
                     out.height = h;
                     out.rgb_hwc.resize(n_elems);

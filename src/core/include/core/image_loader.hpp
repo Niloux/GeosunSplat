@@ -19,6 +19,7 @@ namespace lfs::core {
         bool output_uint8 = false;
         bool skip_blob_cache = false;
         bool mask_grayscale = false;
+        bool mask_nearest = false;
     };
 
     using ImageLoadFunc = std::function<Tensor(const ImageLoadParams&)>;

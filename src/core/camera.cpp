@@ -277,6 +277,7 @@ namespace lfs::core {
           _cached_mask_threshold(other._cached_mask_threshold),
           _cached_mask_binarize(other._cached_mask_binarize),
           _cached_mask_was_undistorted(other._cached_mask_was_undistorted),
+          _cached_mask_nearest_resize(other._cached_mask_nearest_resize),
           _in_memory_mask_raw(std::move(other._in_memory_mask_raw)),
           _mask_revision(other._mask_revision),
           _mask_asset_uuid(other._mask_asset_uuid),
@@ -357,6 +358,7 @@ namespace lfs::core {
             _cached_mask_threshold = other._cached_mask_threshold;
             _cached_mask_binarize = other._cached_mask_binarize;
             _cached_mask_was_undistorted = other._cached_mask_was_undistorted;
+            _cached_mask_nearest_resize = other._cached_mask_nearest_resize;
             _in_memory_mask_raw = std::move(other._in_memory_mask_raw);
             _mask_revision = other._mask_revision;
             _mask_asset_uuid = other._mask_asset_uuid;
@@ -763,7 +765,7 @@ namespace lfs::core {
     }
 
     Tensor Camera::read_mask_image(const std::filesystem::path& path, const bool keep_cached, const int resize_factor, const int max_width,
-                                   const bool apply_undistortion) const {
+                                   const bool apply_undistortion, const bool nearest_resize) const {
         Tensor mask;
         const bool warp_full_resolution = _undistort_prepared && apply_undistortion;
         const ImageLoadParams params{
@@ -772,7 +774,8 @@ namespace lfs::core {
             .max_width = warp_full_resolution ? 0 : max_width,
             .stream = _stream,
             .skip_blob_cache = !keep_cached,
-            .mask_grayscale = true};
+            .mask_grayscale = true,
+            .mask_nearest = !warp_full_resolution && nearest_resize};
 
         mask = load_image_cached(params);
 
@@ -838,15 +841,17 @@ namespace lfs::core {
 
     Tensor Camera::load_mask_file(const std::filesystem::path& path, const int resize_factor, const int max_width,
                                   const bool invert_mask, const float mask_threshold, const bool binarize,
-                                  const bool apply_undistortion, const bool keep_cached) const {
+                                  const bool apply_undistortion, const bool keep_cached,
+                                  const bool nearest_resize) const {
         const CUDAStreamGuard stream_guard(_stream);
-        return finish_mask(read_mask_image(path, keep_cached, resize_factor, max_width, apply_undistortion), resize_factor,
-                           max_width, invert_mask, mask_threshold, binarize, false);
+        return finish_mask(read_mask_image(path, keep_cached, resize_factor, max_width, apply_undistortion, nearest_resize),
+                           resize_factor, max_width, invert_mask, mask_threshold, binarize, false);
     }
 
     Tensor Camera::load_and_get_mask(const int resize_factor, const int max_width,
                                      const bool invert_mask, const float mask_threshold,
-                                     const bool binarize, const bool apply_undistortion) {
+                                     const bool binarize, const bool apply_undistortion,
+                                     const bool nearest_resize) {
         Tensor raw;
         std::filesystem::path path;
         std::uint64_t revision = 0;
@@ -858,7 +863,8 @@ namespace lfs::core {
                 _cached_mask_invert == invert_mask &&
                 _cached_mask_threshold == mask_threshold &&
                 _cached_mask_binarize == binarize &&
-                _cached_mask_was_undistorted == (_undistort_prepared && apply_undistortion)) {
+                _cached_mask_was_undistorted == (_undistort_prepared && apply_undistortion) &&
+                _cached_mask_nearest_resize == nearest_resize) {
                 return _cached_mask;
             }
             raw = _in_memory_mask_raw;
@@ -918,12 +924,15 @@ namespace lfs::core {
                     mask.shape()[1] == static_cast<size_t>(_source_image_width)) {
                     const auto [target_width, target_height] = resized_image_dimensions(
                         _source_image_width, _source_image_height, resize_factor, max_width);
-                    if (target_width != _source_image_width || target_height != _source_image_height)
-                        mask = lanczos_resize_grayscale(mask, target_height, target_width, 2, _stream);
+                    if (target_width != _source_image_width || target_height != _source_image_height) {
+                        mask = nearest_resize
+                                   ? resize_mask_nearest(mask, target_height, target_width, _stream)
+                                   : lanczos_resize_grayscale(mask, target_height, target_width, 2, _stream);
+                    }
                 }
             }
         } else if (!path.empty() && lfs::core::native_fs::exists(path)) {
-            mask = read_mask_image(path, true, resize_factor, max_width, apply_undistortion);
+            mask = read_mask_image(path, true, resize_factor, max_width, apply_undistortion, nearest_resize);
         } else {
             return Tensor();
         }
@@ -942,6 +951,7 @@ namespace lfs::core {
             _cached_mask_threshold = mask_threshold;
             _cached_mask_binarize = binarize;
             _cached_mask_was_undistorted = _undistort_prepared && apply_undistortion;
+            _cached_mask_nearest_resize = nearest_resize;
         }
         return mask;
     }

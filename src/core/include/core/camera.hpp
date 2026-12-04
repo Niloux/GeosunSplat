@@ -86,7 +86,7 @@ namespace lfs::core {
         // Load mask from disk, process it, and return it (cached)
         Tensor load_and_get_mask(int resize_factor = -1, int max_width = 0,
                                  bool invert_mask = false, float mask_threshold = 0.5f, bool binarize = true,
-                                 bool apply_undistortion = true);
+                                 bool apply_undistortion = true, bool nearest_resize = false);
 
         [[nodiscard]] bool has_cached_mask() const;
         // The next load_and_get_mask loads and processes the mask again.
@@ -96,7 +96,7 @@ namespace lfs::core {
         // keep_cached leaves the decoded file in the loader's cache, which grows until RAM runs short.
         Tensor load_mask_file(const std::filesystem::path& path, int resize_factor, int max_width,
                               bool invert_mask, float mask_threshold, bool binarize, bool apply_undistortion,
-                              bool keep_cached = true) const;
+                              bool keep_cached = true, bool nearest_resize = false) const;
 
         // Load depth map from disk, convert to [H,W] float32 [0,1], and return it (cached)
         Tensor load_and_get_depth(int resize_factor = -1, int max_width = 0);
@@ -355,7 +355,7 @@ namespace lfs::core {
         std::string _image_name;
         std::filesystem::path _image_path;
         Tensor read_mask_image(const std::filesystem::path& path, bool keep_cached, int resize_factor, int max_width,
-                               bool apply_undistortion) const;
+                               bool apply_undistortion, bool nearest_resize = false) const;
         Tensor finish_mask(Tensor mask, int resize_factor, int max_width, bool invert_mask, float mask_threshold,
                            bool binarize, bool apply_undistortion) const;
         std::filesystem::path _mask_path;
@@ -392,6 +392,7 @@ namespace lfs::core {
         float _cached_mask_threshold = 0.5f;
         bool _cached_mask_binarize = true;
         bool _cached_mask_was_undistorted = false;
+        bool _cached_mask_nearest_resize = false;
         // Raw, pre-supplied in-memory mask (used by direct-scene plugins) —
         // takes precedence over _mask_path when set. Processed on first use.
         Tensor _in_memory_mask_raw;

@@ -1528,8 +1528,13 @@ namespace lfs::io {
         Tensor output_tensor;
         if (needs_resize) {
             if (is_grayscale) {
-                output_tensor = lanczos_resize_grayscale(resize_input_image, target_height, target_width,
-                                                         LANCZOS_KERNEL_SIZE, static_cast<cudaStream_t>(cuda_stream), format == DecodeFormat::Mask);
+                if (format == DecodeFormat::MaskNearest) {
+                    output_tensor = resize_mask_nearest(resize_input_image, target_height, target_width,
+                                                        static_cast<cudaStream_t>(cuda_stream));
+                } else {
+                    output_tensor = lanczos_resize_grayscale(resize_input_image, target_height, target_width,
+                                                             LANCZOS_KERNEL_SIZE, static_cast<cudaStream_t>(cuda_stream), format == DecodeFormat::Mask);
+                }
             } else {
                 output_tensor = lanczos_resize(resize_input_image, target_height, target_width,
                                                LANCZOS_KERNEL_SIZE, static_cast<cudaStream_t>(cuda_stream));
@@ -1549,7 +1554,7 @@ namespace lfs::io {
             if (is_grayscale) {
                 const auto shape = image_tensor_aux.shape();
                 const size_t H = shape[0], W = shape[1];
-                if (format == DecodeFormat::Mask) {
+                if (format == DecodeFormat::Mask || format == DecodeFormat::MaskNearest) {
                     output_tensor = lfs::core::cuda::normalize_mask_bytes(image_tensor_aux).reshape(TensorShape({H, W}));
                 } else {
                     output_tensor = Tensor::empty(TensorShape({H, W}), Device::CUDA, DataType::Float32);

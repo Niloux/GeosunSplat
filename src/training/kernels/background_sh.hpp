@@ -19,6 +19,9 @@ namespace lfs::training::kernels {
         int width = 0;
         int height = 0;
         int model = 0; // lfs::core::CameraModelType
+        float radial[6]{};
+        float tangential[4]{};
+        bool has_distortion = false;
     };
 
     // A photometric mask [H, W]: pixels it keeps show the kept background instead of the sky, and the sky learns only

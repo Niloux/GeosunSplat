@@ -34,7 +34,7 @@ namespace {
                                       true, lfs::io::DEFAULT_PRINT_STATUS_FREQ);
             set_image_loader([](const ImageLoadParams& p) {
                 return lfs::io::CacheLoader::getInstance().load_cached_image(p.path,
-                                                                             {.resize_factor = p.resize_factor, .max_width = p.max_width, .cuda_stream = p.stream, .output_uint8 = p.output_uint8, .mask_grayscale = p.mask_grayscale});
+                                                                             {.resize_factor = p.resize_factor, .max_width = p.max_width, .cuda_stream = p.stream, .output_uint8 = p.output_uint8, .mask_grayscale = p.mask_grayscale, .mask_nearest = p.mask_nearest});
             });
             const std::vector<uint8_t> rgb(width * height * 3, 96);
             ASSERT_TRUE(save_png(temp.path / "image.png", rgb.data(), width, height, 3, 8, 0));
@@ -147,4 +147,112 @@ TEST_F(MaskResizedCache, CameraColdHotAndSpilledMasksShareTheExistingByteGrid) {
     }
     if (const char* path = std::getenv("LFS_MASK_RESIZED_EVIDENCE"))
         std::ofstream(path) << evidence.dump();
+}
+
+TEST_F(MaskResizedCache, SegmentAndIgnoreNearestResizePreservesBinaryAndTriBandLabels) {
+    constexpr size_t src_w = 128, src_h = 96;
+    const std::vector<uint8_t> rgb(src_w * src_h * 3, 96);
+    ASSERT_TRUE(save_png(temp.path / "image.png", rgb.data(), src_w, src_h, 3, 8, 0));
+
+    // Binary {0, 255} step edge at 2x downscale must not create phantom 128..250 values under nearest=true.
+    std::vector<uint8_t> binary_bytes(src_w * src_h, 255);
+    for (size_t y = 0; y < src_h; ++y) {
+        for (size_t x = 0; x < src_w / 2; ++x) {
+            binary_bytes[y * src_w + x] = 0;
+        }
+    }
+    const auto binary_mask_path = temp.path / "mask_binary_edge.png";
+    ASSERT_TRUE(save_png(binary_mask_path, binary_bytes.data(), src_w, src_h, 1, 8, 0));
+
+    {
+        lfs::io::PipelinedImageLoader loader(config());
+        lfs::io::ImageRequest req;
+        req.path = temp.path / "image.png";
+        req.mask_path = binary_mask_path;
+        req.params.resize_factor = 2;
+        req.mask_params = {.invert = false, .threshold = 0.f, .nearest = true};
+        req.mask_keep_high_band = true;
+
+        for (size_t visit = 0; visit < 3; ++visit) {
+            if (visit == 2) {
+                const auto stats = loader.get_stats();
+                ASSERT_GT(loader.release_host_cache(stats.jpeg_cache_bytes), 0u);
+            }
+            req.sequence_id = visit;
+            loader.prefetch({req});
+            const auto ready = loader.get();
+            ASSERT_TRUE(ready.error.empty()) << ready.error;
+            ASSERT_TRUE(ready.mask);
+            const auto actual = ready.mask->cpu().to_vector();
+            for (const float v : actual) {
+                EXPECT_TRUE(v == 0.0f || v == 1.0f) << "unexpected intermediate mask value " << v;
+            }
+        }
+    }
+
+    // Tri-band {0, 128, 255} mask: nearest=true preserves exact band values, while nearest=false uses Lanczos
+    // on the same file without cache collision.
+    std::vector<uint8_t> tri_bytes(src_w * src_h, 255);
+    for (size_t y = 0; y < src_h; ++y) {
+        for (size_t x = 0; x < src_w; ++x) {
+            if (x < src_w / 3)
+                tri_bytes[y * src_w + x] = 0;
+            else if (x < (2 * src_w) / 3)
+                tri_bytes[y * src_w + x] = 128;
+            else
+                tri_bytes[y * src_w + x] = 255;
+        }
+    }
+    const auto tri_mask_path = temp.path / "mask_tri.png";
+    ASSERT_TRUE(save_png(tri_mask_path, tri_bytes.data(), src_w, src_h, 1, 8, 0));
+
+    const float v0 = 0.0f;
+    const float v128 = static_cast<float>(128.0 / 255.0);
+    const float v255 = 1.0f;
+    auto is_tri_band = [&](const float v) {
+        return std::bit_cast<uint32_t>(v) == std::bit_cast<uint32_t>(v0) ||
+               std::bit_cast<uint32_t>(v) == std::bit_cast<uint32_t>(v128) ||
+               std::bit_cast<uint32_t>(v) == std::bit_cast<uint32_t>(v255);
+    };
+
+    auto cam = std::make_shared<Camera>(Tensor::eye(3, Device::CPU), Tensor::zeros({3}, Device::CPU),
+                                        110.f, 110.f, src_w / 2.f, src_h / 2.f, Tensor{}, Tensor{}, CameraModelType::PINHOLE,
+                                        "image.png", temp.path / "image.png", tri_mask_path, src_w, src_h, 0);
+    const auto cam_nearest = cam->load_and_get_mask(2, 0, false, 0.f, false, true, true).cpu().to_vector();
+    const auto cam_lanczos = cam->load_and_get_mask(2, 0, false, 0.f, false, true, false).cpu().to_vector();
+    ASSERT_EQ(cam_nearest.size(), (src_w / 2) * (src_h / 2));
+    for (const float v : cam_nearest) {
+        EXPECT_TRUE(is_tri_band(v)) << "Camera nearest mask value " << v;
+    }
+    EXPECT_TRUE(std::any_of(cam_lanczos.begin(), cam_lanczos.end(), [&](const float v) { return !is_tri_band(v); }));
+
+    lfs::io::PipelinedImageLoader loader(config());
+    lfs::io::ImageRequest req_nearest;
+    req_nearest.path = temp.path / "image.png";
+    req_nearest.mask_path = tri_mask_path;
+    req_nearest.params.resize_factor = 2;
+    req_nearest.mask_params = {.invert = false, .threshold = 0.f, .nearest = true};
+    req_nearest.mask_keep_high_band = true;
+
+    lfs::io::ImageRequest req_lanczos = req_nearest;
+    req_lanczos.mask_params.nearest = false;
+    req_lanczos.mask_keep_high_band = false;
+
+    for (size_t visit = 0; visit < 2; ++visit) {
+        req_nearest.sequence_id = visit * 2;
+        loader.prefetch({req_nearest});
+        const auto ready_n = loader.get();
+        ASSERT_TRUE(ready_n.error.empty()) << ready_n.error;
+        ASSERT_TRUE(ready_n.mask);
+        const auto actual_n = ready_n.mask->cpu().to_vector();
+        EXPECT_EQ(actual_n, cam_nearest);
+
+        req_lanczos.sequence_id = visit * 2 + 1;
+        loader.prefetch({req_lanczos});
+        const auto ready_l = loader.get();
+        ASSERT_TRUE(ready_l.error.empty()) << ready_l.error;
+        ASSERT_TRUE(ready_l.mask);
+        const auto actual_l = ready_l.mask->cpu().to_vector();
+        EXPECT_EQ(actual_l, cam_lanczos);
+    }
 }

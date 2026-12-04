@@ -110,6 +110,7 @@ namespace lfs::io {
     struct MaskParams {
         bool invert = false;    // Invert mask values (1.0 - mask)
         float threshold = 0.0f; // Binary threshold: >= threshold → 1.0, else → 0.0
+        bool nearest = false;   // Use nearest-neighbor downscale to preserve discrete labels
     };
 
     struct ImageRequest {

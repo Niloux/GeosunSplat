@@ -50,6 +50,7 @@ namespace lfs::io {
         // Keeps floating-point files (EXR, float TIFF) at float precision instead of an integer decode.
         bool decode_float = false;
         bool mask_grayscale = false;
+        bool mask_nearest = false;
         // Applied by the pipelined loader after resize and undistortion, before caching.
         lfs::core::SharpenParams sharpen;
         // Cold staging only; never stored in queued requests or cache entries.
@@ -75,7 +76,8 @@ namespace lfs::io {
     // Same for RGBA sources; returns float32 [4, H, W] with alpha in [0, 1].
     LFS_IO_API lfs::core::Tensor load_rgba_image_cpu_decoded(
         const std::filesystem::path& path, int resize_factor, int max_width, void* cuda_stream = nullptr,
-        bool decode_16bit = false, bool exact_mask_alpha = false, const MaskedImageFill* masked_fill = nullptr);
+        bool decode_16bit = false, bool exact_mask_alpha = false, const MaskedImageFill* masked_fill = nullptr,
+        bool nearest_alpha = false);
 
     struct CachedImageData {
         std::shared_ptr<lfs::core::Tensor> tensor;

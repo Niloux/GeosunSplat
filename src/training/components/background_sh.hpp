@@ -53,6 +53,9 @@ namespace lfs::training {
         int model = 0; // lfs::core::CameraModelType
         int width = 0;
         int height = 0;
+        std::array<double, 6> radial{};
+        std::array<double, 4> tangential{};
+        bool has_distortion = false;
         std::vector<float> rgb_hwc;   // [height * width * 3] float32 in [0, 1]
         std::vector<uint8_t> mask_u8; // optional [height * width] SegmentAndIgnore mask
     };
