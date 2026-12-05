@@ -10322,6 +10322,7 @@ namespace lfs::training {
         if (ppisp_) {
             if (params_.optimization.use_exposure_correction) {
                 ppisp_->set_train_crf(false);
+                ppisp_->set_train_vignetting(false);
                 if (params_.optimization.ppisp_exposure_from_exif && train_dataset_) {
                     const auto uid_ev = collect_ppisp_exif_evs(
                         *train_dataset_, *ppisp_, params_.dataset.data_path);
