@@ -83,6 +83,7 @@ namespace lfs::gui {
     public:
         using DropCallback = std::function<void(const std::vector<std::filesystem::path>&)>;
         using FrameCallback = std::function<void(float dt_seconds, float dpi_scale)>;
+        using MinimizedTickCallback = std::function<void(float dt_seconds)>;
         using CloseCheckCallback = std::function<bool()>;
 
         D3D11Host() = default;
@@ -97,6 +98,7 @@ namespace lfs::gui {
         int run(const FrameCallback& on_frame);
 
         void setDropCallback(DropCallback cb) { on_drop_ = std::move(cb); }
+        void setMinimizedTickCallback(MinimizedTickCallback cb) { on_minimized_tick_ = std::move(cb); }
         void setCloseCheckCallback(CloseCheckCallback cb) { on_close_check_ = std::move(cb); }
         void requestClose();
         void minimizeWindow();
@@ -146,6 +148,7 @@ namespace lfs::gui {
         bool imgui_initialized_ = false;
 
         DropCallback on_drop_;
+        MinimizedTickCallback on_minimized_tick_;
         CloseCheckCallback on_close_check_;
 
         int titlebar_height_px_ = 0;

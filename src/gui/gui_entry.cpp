@@ -155,6 +155,10 @@ namespace lfs::gui {
                 return true;
             });
 
+            host.setMinimizedTickCallback([&ctx](const float dt) {
+                ctx.session.pollUpdates(dt);
+            });
+
             host.run([&ctx](const float dt, const float dpi_scale) {
                 ctx.frame_dt = dt;
                 ctx.dpi_scale = dpi_scale;
@@ -204,6 +208,16 @@ namespace lfs::gui {
                 ctx.prev_main_tab = ctx.main_tab;
 
                 ctx.stats = ctx.session.stats();
+                if (ctx.session.consumeTrainingRenderDirty()) {
+                    ctx.training_render_pending = true;
+                }
+                const bool training_just_ended =
+                    (ctx.prev_session_state == lfs::app::SessionState::Training &&
+                     ctx.stats.state != lfs::app::SessionState::Training);
+                ctx.prev_session_state = ctx.stats.state;
+                if (training_just_ended) {
+                    ctx.training_render_pending = true;
+                }
                 ctx.export_status = ctx.session.exportStatus();
                 ctx.loading_status = ctx.session.loadingStatus();
                 if (ctx.prev_export_active && !ctx.export_status.active && !ctx.export_status.last_message.empty()) {

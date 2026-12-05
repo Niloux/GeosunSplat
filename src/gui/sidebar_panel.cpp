@@ -280,7 +280,62 @@ namespace lfs::gui {
                 const auto& iters = ctx.session.lossIters();
                 const auto& vals = ctx.session.lossValues();
                 const auto& ema_vals = ctx.session.lossEmaValues();
-                if (iters.empty()) {
+                constexpr size_t kMaxPlotPoints = 2000;
+                const float last_iter_val = iters.empty() ? 0.0f : iters.back();
+                if (iters.size() <= kMaxPlotPoints || vals.size() != iters.size()) {
+                    ctx.loss_plot_src_count = iters.size();
+                    ctx.loss_plot_last_iter = last_iter_val;
+                    ctx.loss_plot_iters.clear();
+                    ctx.loss_plot_vals.clear();
+                    ctx.loss_plot_ema.clear();
+                } else if (ctx.loss_plot_src_count != iters.size() || ctx.loss_plot_last_iter != last_iter_val) {
+                    ctx.loss_plot_src_count = iters.size();
+                    ctx.loss_plot_last_iter = last_iter_val;
+                    const size_t n = iters.size();
+                    const bool has_ema = (ema_vals.size() == n);
+                    ctx.loss_plot_iters.resize(kMaxPlotPoints);
+                    ctx.loss_plot_vals.resize(kMaxPlotPoints);
+                    if (has_ema) {
+                        ctx.loss_plot_ema.resize(kMaxPlotPoints);
+                    } else {
+                        ctx.loss_plot_ema.clear();
+                    }
+                    ctx.loss_plot_iters[0] = iters[0];
+                    ctx.loss_plot_vals[0] = vals[0];
+                    if (has_ema)
+                        ctx.loss_plot_ema[0] = ema_vals[0];
+
+                    const size_t inner_bins = kMaxPlotPoints - 2;
+                    const size_t inner_count = n - 2;
+                    for (size_t b = 0; b < inner_bins; ++b) {
+                        const size_t start = 1 + (b * inner_count) / inner_bins;
+                        const size_t end = std::max(start + 1, 1 + ((b + 1) * inner_count) / inner_bins);
+                        double sum_x = 0.0;
+                        double sum_y = 0.0;
+                        double sum_ema = 0.0;
+                        for (size_t i = start; i < end; ++i) {
+                            sum_x += iters[i];
+                            sum_y += vals[i];
+                            if (has_ema)
+                                sum_ema += ema_vals[i];
+                        }
+                        const double inv = 1.0 / static_cast<double>(end - start);
+                        ctx.loss_plot_iters[b + 1] = static_cast<float>(sum_x * inv);
+                        ctx.loss_plot_vals[b + 1] = static_cast<float>(sum_y * inv);
+                        if (has_ema)
+                            ctx.loss_plot_ema[b + 1] = static_cast<float>(sum_ema * inv);
+                    }
+                    ctx.loss_plot_iters[kMaxPlotPoints - 1] = iters.back();
+                    ctx.loss_plot_vals[kMaxPlotPoints - 1] = vals.back();
+                    if (has_ema)
+                        ctx.loss_plot_ema[kMaxPlotPoints - 1] = ema_vals.back();
+                }
+
+                const auto& plot_iters = (iters.size() <= kMaxPlotPoints || vals.size() != iters.size()) ? iters : ctx.loss_plot_iters;
+                const auto& plot_vals = (iters.size() <= kMaxPlotPoints || vals.size() != iters.size()) ? vals : ctx.loss_plot_vals;
+                const auto& plot_ema = (iters.size() <= kMaxPlotPoints || vals.size() != iters.size()) ? ema_vals : ctx.loss_plot_ema;
+
+                if (plot_iters.empty()) {
                     ImGui::PushStyleColor(ImGuiCol_ChildBg, theme::colors::kBgCanvas);
                     ImGui::BeginChild("##LossPlaceholder", ImVec2(-1.0f, -1.0f),
                                       ImGuiChildFlags_None, ImGuiWindowFlags_NoScrollbar);
@@ -300,12 +355,12 @@ namespace lfs::gui {
                     ImPlot::SetupAxes(nullptr, nullptr,
                                       ImPlotAxisFlags_AutoFit | ImPlotAxisFlags_NoTickLabels,
                                       ImPlotAxisFlags_AutoFit);
-                    const int count = static_cast<int>(iters.size());
-                    if (ema_vals.size() == iters.size()) {
+                    const int count = static_cast<int>(plot_iters.size());
+                    if (plot_ema.size() == plot_iters.size()) {
                         ImPlotSpec shade_spec;
                         shade_spec.FillColor = theme::colors::kAccent;
                         shade_spec.FillAlpha = 0.16f;
-                        ImPlot::PlotShaded("LossFill", iters.data(), ema_vals.data(), count, 0.0, shade_spec);
+                        ImPlot::PlotShaded("LossFill", plot_iters.data(), plot_ema.data(), count, 0.0, shade_spec);
                     }
                     ImPlotSpec raw_spec;
                     raw_spec.LineColor = ImVec4(
@@ -314,30 +369,30 @@ namespace lfs::gui {
                         theme::colors::kAccent.z,
                         0.32f);
                     raw_spec.LineWeight = 1.0f;
-                    ImPlot::PlotLine("LossRaw", iters.data(), vals.data(), count, raw_spec);
+                    ImPlot::PlotLine("LossRaw", plot_iters.data(), plot_vals.data(), count, raw_spec);
 
-                    if (ema_vals.size() == iters.size()) {
+                    if (plot_ema.size() == plot_iters.size()) {
                         ImPlotSpec ema_spec;
                         ema_spec.LineColor = theme::colors::kAccent;
                         ema_spec.LineWeight = 2.0f;
-                        ImPlot::PlotLine("LossEMA", iters.data(), ema_vals.data(), count, ema_spec);
+                        ImPlot::PlotLine("LossEMA", plot_iters.data(), plot_ema.data(), count, ema_spec);
                     }
 
                     if (ImPlot::IsPlotHovered() && count > 0) {
                         const ImPlotPoint mouse_pt = ImPlot::GetPlotMousePos();
-                        const auto it = std::lower_bound(iters.begin(), iters.end(), static_cast<float>(mouse_pt.x));
-                        size_t idx = static_cast<size_t>(std::distance(iters.begin(), it));
-                        if (idx >= iters.size())
-                            idx = iters.size() - 1;
-                        const ImVec2 px = ImPlot::PlotToPixels(ImPlotPoint(iters[idx], vals[idx]));
+                        const auto it = std::lower_bound(plot_iters.begin(), plot_iters.end(), static_cast<float>(mouse_pt.x));
+                        size_t idx = static_cast<size_t>(std::distance(plot_iters.begin(), it));
+                        if (idx >= plot_iters.size())
+                            idx = plot_iters.size() - 1;
+                        const ImVec2 px = ImPlot::PlotToPixels(ImPlotPoint(plot_iters[idx], plot_vals[idx]));
                         const ImVec2 plot_pos = ImPlot::GetPlotPos();
                         const ImVec2 plot_sz = ImPlot::GetPlotSize();
                         ImPlot::GetPlotDrawList()->AddLine(
                             ImVec2(px.x, plot_pos.y),
                             ImVec2(px.x, plot_pos.y + plot_sz.y),
                             IM_COL32(255, 255, 255, 70), 1.0f);
-                        const float ema_v = (idx < ema_vals.size()) ? ema_vals[idx] : vals[idx];
-                        ImGui::SetTooltip("步数: %.0f\nLoss: %.5f\nEMA: %.5f", iters[idx], vals[idx], ema_v);
+                        const float ema_v = (idx < plot_ema.size()) ? plot_ema[idx] : plot_vals[idx];
+                        ImGui::SetTooltip("步数: %.0f\nLoss: %.5f\nEMA: %.5f", plot_iters[idx], plot_vals[idx], ema_v);
                     }
                     ImPlot::EndPlot();
                 }

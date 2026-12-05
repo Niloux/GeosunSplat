@@ -17,6 +17,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cuda_runtime.h>
 #include <limits>
 #include <nvtx3/nvToolsExt.h>
 #include <span>
@@ -574,8 +575,13 @@ namespace lfs::training {
 
     void BilateralGrid::allocate_resident_slots() {
         const size_t per_image_bytes = 3u * slice_elements() * sizeof(float);
+        size_t resident_budget = kMinResidentBytes;
+        size_t free_bytes = 0, total_bytes = 0;
+        if (cudaMemGetInfo(&free_bytes, &total_bytes) == cudaSuccess) {
+            resident_budget = std::clamp(free_bytes / size_t{16}, kMinResidentBytes, kMaxResidentBytes);
+        }
         const size_t budget_slots =
-            std::max<size_t>(2u, kMaxResidentBytes / std::max<size_t>(per_image_bytes, 1u));
+            std::max<size_t>(2u, resident_budget / std::max<size_t>(per_image_bytes, 1u));
         resident_slot_count_ =
             static_cast<int>(std::min<size_t>(static_cast<size_t>(num_images_), budget_slots));
         const lfs::core::TensorShape shape{

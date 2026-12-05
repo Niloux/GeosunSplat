@@ -148,7 +148,8 @@ namespace lfs::training {
         // Per-image grids and Adam moments [N, C, L, H, W] live in pinned host
         // memory; a VRAM-budgeted LRU pool caches slices on the device so
         // moderate image counts stay resident without per-step D2H/H2D thrashing.
-        static constexpr size_t kMaxResidentBytes = 128ull * 1024ull * 1024ull;
+        static constexpr size_t kMinResidentBytes = 128ull * 1024ull * 1024ull;
+        static constexpr size_t kMaxResidentBytes = 512ull * 1024ull * 1024ull;
         struct ResidentSlot {
             int image = -1;
             bool dirty = false;

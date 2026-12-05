@@ -5691,6 +5691,12 @@ namespace lfs::training {
 
         // Handle pause/resume
         if (pause_requested_.load() && !is_paused_.load()) {
+            if (strategy_) {
+                std::unique_lock<std::shared_mutex> model_write_lock(model_access_mutex_);
+                waitForModelReaders();
+                strategy_->get_optimizer().flush_lazy_steps();
+                recordParamsReady();
+            }
             is_paused_ = true;
             if (progress_) {
                 progress_->pause();
@@ -6156,7 +6162,9 @@ namespace lfs::training {
     // Splits shrink their parents before the children land, so an undone
     // refine is not repeated; the step is dropped and the next refine grows.
     void Trainer::post_backward_or_undo(const int iter, RenderOutput& render_output, bool& refine_undone) {
-        strategy_->get_optimizer().flush_lazy_steps();
+        if (strategy_->is_refining(iter)) {
+            strategy_->get_optimizer().flush_lazy_steps();
+        }
         const RefineRowSnapshot rows_before(
             strategy_->get_model(), strategy_->get_optimizer(),
             [this](const std::function<void(lfs::core::Tensor&)>& visit) { strategy_->for_each_gaussian_row(visit); });
@@ -9916,6 +9924,7 @@ namespace lfs::training {
         }
 
         if (!terminal_error && strategy_) {
+            strategy_->get_optimizer().flush_lazy_steps();
             if (const auto parameter = first_non_finite_parameter(strategy_->get_model())) {
                 append_terminal_error(lfs::make_error(lfs::ErrorInit{
                     .code = lfs::ErrorCode::Internal,

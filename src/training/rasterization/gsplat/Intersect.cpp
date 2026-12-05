@@ -678,8 +678,14 @@ namespace gsplat_lfs {
             if (cache.raw_pair_budget == 0 || (calls_seen & 31u) == 0) {
                 size_t free_bytes = 0, total_bytes = 0;
                 LFS_CUDA_CHECK_MSG(cudaMemGetInfo(&free_bytes, &total_bytes), "gsplat pair budget");
+                const size_t arena_reusable =
+                    arena_hooks->available_bytes ? arena_hooks->available_bytes() : 0;
+                const size_t effective_free =
+                    (free_bytes <= std::numeric_limits<size_t>::max() - arena_reusable)
+                        ? (free_bytes + arena_reusable)
+                        : std::numeric_limits<size_t>::max();
                 cache.raw_pair_budget = std::max<size_t>(
-                    1, std::min<size_t>(INT32_MAX, free_bytes / 32));
+                    1, std::min<size_t>(INT32_MAX, effective_free / 32));
             }
             ++cache.call_count;
             cache.pair_budget = cache.raw_pair_budget;

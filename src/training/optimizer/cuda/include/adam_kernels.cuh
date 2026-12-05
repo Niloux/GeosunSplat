@@ -228,7 +228,8 @@ namespace fast_lfs::optimizer::kernels::adam {
                 } else if (gut_reg.blend_peak != nullptr) {
                     prim_active = gut_reg.blend_peak[prim] > 0.0f;
                 }
-                if (!prim_active && ent.apply_screen_share && screen_share_max != nullptr &&
+                if (!prim_active && ent.apply_screen_share && screen_share_penalty > 0.0f &&
+                    screen_share_max != nullptr &&
                     prim < screen_share_n && screen_share_max[prim] > screen_share_limit) {
                     prim_active = true;
                 }

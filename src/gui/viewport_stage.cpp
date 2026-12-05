@@ -105,9 +105,19 @@ namespace lfs::gui {
                 const int target_h = std::max(64, static_cast<int>(avail.y * scale));
                 const bool size_changed = (target_w != ctx.last_render_w || target_h != ctx.last_render_h);
                 const bool nav_dirty = ctx.nav.consumeDirty();
-                const bool train_dirty = ctx.session.consumeTrainingRenderDirty();
+                if (ctx.session.consumeTrainingRenderDirty()) {
+                    ctx.training_render_pending = true;
+                }
+                constexpr double kTrainingViewportIntervalSec = 0.25;
+                const double now_sec = ImGui::GetTime();
+                const bool training_active = (ctx.stats.state == lfs::app::SessionState::Training);
+                const bool train_render_due =
+                    ctx.training_render_pending &&
+                    (!training_active || (now_sec - ctx.last_train_viewport_render_sec) >= kTrainingViewportIntervalSec);
+                const bool minimized = (IsIconic(ctx.host.hwnd()) != 0);
 
-                if (ctx.session.hasRenderableContent() && (size_changed || nav_dirty || train_dirty || !ctx.viewport_tex.valid())) {
+                if (!minimized && ctx.session.hasRenderableContent() &&
+                    (size_changed || nav_dirty || train_render_due || !ctx.viewport_tex.valid())) {
                     const auto t0 = std::chrono::steady_clock::now();
                     std::string render_err;
                     if (ctx.viewport_bridge.renderViewport(
@@ -120,6 +130,8 @@ namespace lfs::gui {
                                                  .count();
                         if (scale >= 0.99f)
                             ctx.last_full_render_ms = ctx.last_render_ms;
+                        ctx.training_render_pending = false;
+                        ctx.last_train_viewport_render_sec = now_sec;
                     } else if (!render_err.empty()) {
                         ctx.banner_error = render_err;
                     }

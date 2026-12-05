@@ -822,6 +822,16 @@ namespace lfs::training {
                     if (!ok)
                         throw make_fwd_oom_error(bytes);
                 },
+                .available_bytes = [phase_arena]() -> size_t {
+                    size_t reusable = phase_arena ? phase_arena->available_phase_bytes() : 0;
+                    if (auto* arena_ptr = lfs::core::GlobalArenaManager::instance().try_get_arena()) {
+                        const auto info = arena_ptr->get_memory_info();
+                        if (info.arena_capacity > info.current_usage) {
+                            reusable += info.arena_capacity - info.current_usage;
+                        }
+                    }
+                    return reusable;
+                },
                 .retain_outputs = true,
             };
 
@@ -1455,6 +1465,16 @@ namespace lfs::training {
                         }
                         if (!ok)
                             throw make_bwd_oom_error(bytes);
+                    },
+                    .available_bytes = [phase_arena = ctx.phase_arena]() -> size_t {
+                        size_t reusable = phase_arena ? phase_arena->available_phase_bytes() : 0;
+                        if (auto* arena_ptr = lfs::core::GlobalArenaManager::instance().try_get_arena()) {
+                            const auto info = arena_ptr->get_memory_info();
+                            if (info.arena_capacity > info.current_usage) {
+                                reusable += info.arena_capacity - info.current_usage;
+                            }
+                        }
+                        return reusable;
                     },
                     .retain_outputs = false,
                 };

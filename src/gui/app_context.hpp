@@ -18,6 +18,7 @@
 #include <cstddef>
 #include <filesystem>
 #include <string>
+#include <vector>
 
 namespace lfs::gui {
 
@@ -65,6 +66,14 @@ namespace lfs::gui {
         int last_render_h = 0;
         double last_render_ms = 0.0;
         double last_full_render_ms = 0.0;
+        bool training_render_pending = false;
+        double last_train_viewport_render_sec = -10.0;
+        lfs::app::SessionState prev_session_state = lfs::app::SessionState::Idle;
+        size_t loss_plot_src_count = 0;
+        float loss_plot_last_iter = 0.0f;
+        std::vector<float> loss_plot_iters;
+        std::vector<float> loss_plot_vals;
+        std::vector<float> loss_plot_ema;
         double vram_used_gb = 0.0;
         double vram_total_gb = 0.0;
         double last_vram_poll_sec = -10.0;

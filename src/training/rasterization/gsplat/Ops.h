@@ -121,6 +121,7 @@ namespace gsplat_lfs {
         std::function<void(size_t)> rewind;
         std::function<void()> retain_current;
         std::function<void(size_t)> reserve;
+        std::function<size_t()> available_bytes;
         bool retain_outputs = true;
     };
 

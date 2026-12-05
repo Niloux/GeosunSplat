@@ -438,8 +438,16 @@ namespace lfs::gui {
             if (done)
                 break;
 
-            if (swap_chain_occluded_ && swap_chain_->Present(0, DXGI_PRESENT_TEST) == DXGI_STATUS_OCCLUDED) {
-                Sleep(10);
+            const bool minimized = (IsIconic(hwnd_) != 0);
+            const bool occluded = swap_chain_occluded_ && swap_chain_->Present(0, DXGI_PRESENT_TEST) == DXGI_STATUS_OCCLUDED;
+            if (minimized || occluded) {
+                const auto now = clock::now();
+                const float dt = std::clamp(
+                    std::chrono::duration<float>(now - last_time).count(), 1.0e-4f, 0.25f);
+                last_time = now;
+                if (on_minimized_tick_)
+                    on_minimized_tick_(dt);
+                Sleep(minimized ? 100 : 10);
                 continue;
             }
             swap_chain_occluded_ = false;
