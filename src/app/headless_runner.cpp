@@ -30,6 +30,9 @@ namespace lfs::app {
         params->optimization.headless = true;
 
         LOG_INFO("{} {} ({})", LFS_PRODUCT_NAME, GIT_TAGGED_VERSION, GIT_COMMIT_HASH_SHORT);
+        if (!params->optimization.config_file.empty()) {
+            LOG_INFO("Using training config: {}", params->optimization.config_file);
+        }
         apply_process_tuning();
         if (const auto gpu = preflight_gpu(min_sm); !gpu.ok) {
             teardown_and_exit(1, false);

@@ -119,16 +119,11 @@ namespace lfs::gui {
                 session.params().dataset.output_path_explicit = options.output_path_explicit;
             }
             if (!options.config_path.empty()) {
-                std::string err;
-                if (!session.loadConfigJson(options.config_path, err)) {
-                    ctx.banner_error = err;
-                } else {
-                    viewport_bridge.syncRenderSettingsFromParams(session.params(), render_settings);
-                }
+                session.setLoadedConfigPath(options.config_path);
             }
 
             if (!options.data_path.empty()) {
-                ctx.openDataset(options.data_path);
+                ctx.openDataset(options.data_path, false);
             } else if (!options.view_path.empty()) {
                 ctx.openFile(options.view_path);
             }
@@ -191,6 +186,9 @@ namespace lfs::gui {
                         pushRecent(ctx.ui_state, load_done.path, load_done.is_dataset);
                         saveUiState(ctx.ui_state);
                         ctx.sidebar_tab = load_done.is_dataset ? 0 : 1;
+                        if (load_done.config_auto_loaded) {
+                            ctx.showToast("已自动加载数据集配置: trainer.json", ImGui::GetTime());
+                        }
                     } else {
                         ctx.banner_error = load_done.error;
                     }

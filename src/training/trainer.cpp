@@ -2306,7 +2306,7 @@ namespace lfs::training {
         const lfs::core::param::OptimizationParameters& opt_params,
         const lfs::core::Tensor& raw_rendered,
         const lfs::core::Tensor& structure_map, const int iteration, CalibrationCorrection* fit,
-        const lfs::core::Tensor& diffuse_weight_sidecar,
+        const std::optional<float> frame_weight_sidecar,
         const lfs::core::Tensor* opacity_roi_weight) {
 
         using namespace lfs::core;
@@ -2315,7 +2315,7 @@ namespace lfs::training {
         const auto mode = opt_params.mask_mode;
         const bool has_user_mask = mask.is_valid() && mask.numel() > 0;
         const bool has_roi_weight = roi_weight.is_valid() && roi_weight.numel() > 0;
-        const bool has_diffuse_sidecar = diffuse_weight_sidecar.is_valid() && diffuse_weight_sidecar.numel() > 0;
+        const bool has_diffuse_sidecar = frame_weight_sidecar.has_value();
         const Tensor mask_2d =
             has_user_mask && mask.ndim() == 3 ? mask.squeeze(0) : mask;
 
@@ -2356,17 +2356,19 @@ namespace lfs::training {
                     : 0;
             const int warmup_iters = std::max({3000, get_total_iterations() / 6, grid_warm});
             const bool online_suppress = iteration >= warmup_iters;
-            const auto robust = kernels::compute_photometric_robust_weight(
-                base_photometric_weight,
-                diffuse_weight_sidecar,
-                corrected,
-                gt_image,
-                online_suppress,
-                photometric_robust_workspace_,
-                corrected.stream(),
-                alpha);
-            effective_base_weight = robust.loss_weight;
-            diffuse_weight = robust.static_weight;
+            if (online_suppress || *frame_weight_sidecar < 0.9999f) {
+                const auto robust = kernels::compute_photometric_robust_weight(
+                    base_photometric_weight,
+                    *frame_weight_sidecar,
+                    corrected,
+                    gt_image,
+                    online_suppress,
+                    photometric_robust_workspace_,
+                    corrected.stream(),
+                    alpha);
+                effective_base_weight = robust.loss_weight;
+                diffuse_weight = robust.static_weight;
+            }
         }
 
         Tensor photometric_weight = effective_base_weight;
@@ -7045,8 +7047,8 @@ namespace lfs::training {
                             const auto diffuse_sidecar =
                                 (cam && !cam->is_undistort_prepared())
                                     ? photometric_weights_.weight_for_camera(cam->uid())
-                                    : lfs::core::Tensor{};
-                            if (use_mask || roi_weight.is_valid() || structure_map.is_valid() || diffuse_sidecar.is_valid()) {
+                                    : std::optional<float>{};
+                            if (use_mask || roi_weight.is_valid() || structure_map.is_valid() || diffuse_sidecar.has_value()) {
 
                                 lfs::core::Tensor mask_tile = mask;
 
@@ -7306,11 +7308,11 @@ namespace lfs::training {
                         const auto diffuse_sidecar =
                             (cam && !cam->is_undistort_prepared())
                                 ? photometric_weights_.weight_for_camera(cam->uid())
-                                : lfs::core::Tensor{};
+                                : std::optional<float>{};
                         const bool used_masked_fused =
                             (step_params.thin_structure_weight > 0.0f || roi_weight.is_valid() ||
                              step_params.loss_saturation_threshold > 0.0f ||
-                             diffuse_sidecar.is_valid() ||
+                             diffuse_sidecar.has_value() ||
                              (use_mask &&
                               (step_params.mask_mode == lfs::core::param::MaskMode::Segment ||
                                step_params.mask_mode == lfs::core::param::MaskMode::Ignore ||
@@ -7368,7 +7370,7 @@ namespace lfs::training {
                                     sat_stream);
                                 photometric_roi_weight = sat_mask_buffer_;
                             }
-                            if (use_mask || photometric_roi_weight.is_valid() || structure_map.is_valid() || diffuse_sidecar.is_valid()) {
+                            if (use_mask || photometric_roi_weight.is_valid() || structure_map.is_valid() || diffuse_sidecar.has_value()) {
 
                                 auto result = compute_photometric_loss_with_mask(
                                     corrected_image, gt_tile, mask_tile, photometric_roi_weight, output.alpha,

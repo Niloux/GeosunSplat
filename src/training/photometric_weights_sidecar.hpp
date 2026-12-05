@@ -4,10 +4,10 @@
 #pragma once
 
 #include "core/camera.hpp"
-#include "core/tensor.hpp"
 #include <cstddef>
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <unordered_map>
 #include <vector>
 
@@ -21,10 +21,10 @@ namespace lfs::training {
 
         [[nodiscard]] bool has_weights() const noexcept { return !weights_by_uid_.empty(); }
         [[nodiscard]] size_t count() const noexcept { return weights_by_uid_.size(); }
-        [[nodiscard]] lfs::core::Tensor weight_for_camera(int uid) const;
+        [[nodiscard]] std::optional<float> weight_for_camera(int uid) const;
 
     private:
-        std::unordered_map<int, lfs::core::Tensor> weights_by_uid_;
+        std::unordered_map<int, float> weights_by_uid_;
     };
 
 } // namespace lfs::training

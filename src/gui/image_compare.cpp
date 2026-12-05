@@ -721,6 +721,23 @@ namespace lfs::gui {
             }
 
             // Refresh GPU textures if needed
+            const auto& cur_cam = cams[selected_cam_idx_];
+            const bool want_gt_depth = (mode_ == CompareMode::Separate)
+                                           ? show_gt_depth_
+                                           : (blend_pair_ == static_cast<int>(BlendPair::GtDepthVsRenderDepth));
+            const bool want_gt_normal = (mode_ == CompareMode::Separate)
+                                            ? show_gt_normal_
+                                            : (blend_pair_ == static_cast<int>(BlendPair::GtNormalVsRenderNormal));
+
+            if (capture_.captured_uid != cur_cam.uid) {
+                need_gt_reload_ = true;
+                needs_refresh_ = true;
+            }
+            if ((want_gt_depth && capture_.has_gt_depth && !capture_.gt_depth_loaded) ||
+                (want_gt_normal && capture_.has_gt_normal && !capture_.gt_normal_loaded)) {
+                needs_refresh_ = true;
+            }
+
             const auto st = session.stats();
             const bool is_training = (st.state == lfs::app::SessionState::Training);
             if (auto_follow_training_ && is_training && st.iteration > last_seen_iter_ &&
@@ -729,7 +746,7 @@ namespace lfs::gui {
             }
 
             if (needs_refresh_) {
-                if (auto core_cam = session.getCoreCameraByUid(cams[selected_cam_idx_].uid)) {
+                if (auto core_cam = session.getCoreCameraByUid(cur_cam.uid)) {
                     RenderSettings eff = render_settings;
                     eff.apply_ppisp = apply_ppisp_;
                     std::string err;
@@ -747,6 +764,8 @@ namespace lfs::gui {
                             mask_show_mode_,
                             apply_calib_warp_,
                             need_gt_reload_,
+                            want_gt_depth,
+                            want_gt_normal,
                             err)) {
                         need_gt_reload_ = false;
                         needs_refresh_ = false;
@@ -785,7 +804,8 @@ namespace lfs::gui {
             avail.y = std::max(avail.y - 10.0f * dpi_scale, 32.0f);
 
             hot_ = false;
-            if (!capture_.valid || capture_.width <= 0 || capture_.height <= 0) {
+            if (!capture_.valid || capture_.captured_uid != cur_cam.uid ||
+                capture_.width <= 0 || capture_.height <= 0) {
                 ImGui::SetCursorPos(ImVec2(24.0f * dpi_scale, ImGui::GetCursorPosY() + 24.0f * dpi_scale));
                 ImGui::TextColored(theme::colors::kTextSecondary, "正在准备对比图像...");
             } else if (mode_ == CompareMode::SplitWipe || mode_ == CompareMode::Blend) {
@@ -831,7 +851,8 @@ namespace lfs::gui {
                     std::string caption;
                 };
                 std::vector<PaneSpec> panes;
-                panes.push_back({&capture_.tex_gt, "##PaneGT", "GT 原图"});
+                panes.push_back({&capture_.tex_gt, "##PaneGT",
+                                 capture_.calib_warp_applied ? "GT 原图 (校准对齐)" : "GT 原图"});
                 panes.push_back({capture_.has_render ? &capture_.tex_render : nullptr, "##PaneRender", "Render 渲染"});
                 if (show_error_ && capture_.has_render)
                     panes.push_back({&capture_.tex_error, "##PaneError", "误差热图 (L1)"});

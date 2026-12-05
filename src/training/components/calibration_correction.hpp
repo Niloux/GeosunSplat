@@ -76,7 +76,6 @@ namespace lfs::training {
         // Thread-safe read-only warp for GUI ImageCompare (does not mutate scratch buffers or field_).
         [[nodiscard]] PreviewWarpResult preview_warp(int slot, float fx, float fy,
                                                      const core::Tensor& photo,
-                                                     const core::Tensor& render,
                                                      const core::Tensor& mask,
                                                      const core::Tensor& depth,
                                                      const core::Tensor& normal,

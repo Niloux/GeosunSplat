@@ -76,7 +76,7 @@ namespace lfs::gui {
         bool prev_export_active = false;
         std::string last_window_title;
 
-        void openDataset(const std::filesystem::path& dir);
+        void openDataset(const std::filesystem::path& dir, bool auto_load_config = true);
         void openConfig(const std::filesystem::path& file);
         void openFile(const std::filesystem::path& file);
         bool startTraining();

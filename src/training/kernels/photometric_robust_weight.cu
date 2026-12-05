@@ -40,29 +40,6 @@ namespace lfs::training::kernels {
                 return gt[offset];
         }
 
-        __device__ __forceinline__ float sample_u8_bilinear(
-            const uint8_t* __restrict__ map,
-            const int sw,
-            const int sh,
-            const float u,
-            const float v) {
-            const float uc = fminf(fmaxf(u, 0.0f), static_cast<float>(sw - 1));
-            const float vc = fminf(fmaxf(v, 0.0f), static_cast<float>(sh - 1));
-            const int x0 = static_cast<int>(floorf(uc));
-            const int y0 = static_cast<int>(floorf(vc));
-            const int x1 = min(x0 + 1, sw - 1);
-            const int y1 = min(y0 + 1, sh - 1);
-            const float fx = uc - static_cast<float>(x0);
-            const float fy = vc - static_cast<float>(y0);
-            const float v00 = static_cast<float>(map[y0 * sw + x0]);
-            const float v01 = static_cast<float>(map[y0 * sw + x1]);
-            const float v10 = static_cast<float>(map[y1 * sw + x0]);
-            const float v11 = static_cast<float>(map[y1 * sw + x1]);
-            const float top = v00 + fx * (v01 - v00);
-            const float bot = v10 + fx * (v11 - v10);
-            return (top + fy * (bot - top)) * (1.0f / 255.0f);
-        }
-
         __device__ __forceinline__ float sample_f32_bilinear(
             const float* __restrict__ map,
             const int sw,
@@ -89,15 +66,13 @@ namespace lfs::training::kernels {
         template <typename BaseT, typename GtT>
         __global__ void low_res_residual_block_kernel(
             const BaseT* __restrict__ base_weight,
-            const uint8_t* __restrict__ sidecar,
+            const float frame_weight,
             const float* __restrict__ corrected,
             const GtT* __restrict__ gt,
             const float* __restrict__ alpha,
             float* __restrict__ low_res_out,
             const int H,
             const int W,
-            const int sh,
-            const int sw,
             const int gw) {
             const int bx = static_cast<int>(blockIdx.x);
             const int by = static_cast<int>(blockIdx.y);
@@ -110,13 +85,7 @@ namespace lfs::training::kernels {
             if (x < W && y < H) {
                 const int idx = y * W + x;
                 const float wb = read_base_weight(base_weight, idx);
-                float ws = 1.0f;
-                if (sidecar && sw > 0 && sh > 0) {
-                    const float u = (static_cast<float>(x) + 0.5f) * (static_cast<float>(sw) / static_cast<float>(W)) - 0.5f;
-                    const float v = (static_cast<float>(y) + 0.5f) * (static_cast<float>(sh) / static_cast<float>(H)) - 0.5f;
-                    ws = sample_u8_bilinear(sidecar, sw, sh, u, v);
-                }
-                if (wb > 0.0f && ws > kSidecarOnlineMin && (!alpha || alpha[idx] >= kSolidAlphaGate)) {
+                if (wb > 0.0f && frame_weight > kSidecarOnlineMin && (!alpha || alpha[idx] >= kSolidAlphaGate)) {
                     const int n = H * W;
                     const float yc = 0.2126f * corrected[idx] +
                                      0.7152f * corrected[n + idx] +
@@ -174,15 +143,13 @@ namespace lfs::training::kernels {
         template <typename BaseT>
         __global__ void compose_robust_weight_kernel(
             const BaseT* __restrict__ base_weight,
-            const uint8_t* __restrict__ sidecar,
+            const float frame_weight,
             const float* __restrict__ low_res_residual,
             const float* __restrict__ alpha,
             float* __restrict__ out,
             float* __restrict__ static_out,
             const int H,
             const int W,
-            const int sh,
-            const int sw,
             const int gh,
             const int gw) {
             const int idx = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);
@@ -202,10 +169,8 @@ namespace lfs::training::kernels {
             const int x = idx % W;
             const float a = alpha ? alpha[idx] : 1.0f;
 
-            if (sidecar && sw > 0 && sh > 0) {
-                const float u = (static_cast<float>(x) + 0.5f) * (static_cast<float>(sw) / static_cast<float>(W)) - 0.5f;
-                const float v = (static_cast<float>(y) + 0.5f) * (static_cast<float>(sh) / static_cast<float>(H)) - 0.5f;
-                float ws = sample_u8_bilinear(sidecar, sw, sh, u, v);
+            if (frame_weight < 1.0f) {
+                float ws = frame_weight;
                 if (alpha && a < kSolidAlphaGate) {
                     const float unsolid = fminf(fmaxf((kSolidAlphaGate - a) / kSolidAlphaGate, 0.0f), 1.0f);
                     ws = fmaxf(ws, kUnsolidSidecarFloor * unsolid);
@@ -239,29 +204,27 @@ namespace lfs::training::kernels {
         template <typename BaseT>
         void launch_compose(
             const BaseT* base_ptr,
-            const uint8_t* sidecar_ptr,
+            const float frame_weight,
             const float* low_res_ptr,
             const float* alpha_ptr,
             float* out_ptr,
             float* static_out_ptr,
             const int H,
             const int W,
-            const int sh,
-            const int sw,
             const int gh,
             const int gw,
             cudaStream_t stream) {
             const int n = H * W;
             const int blocks = (n + kBlock - 1) / kBlock;
             compose_robust_weight_kernel<BaseT><<<blocks, kBlock, 0, stream>>>(
-                base_ptr, sidecar_ptr, low_res_ptr, alpha_ptr, out_ptr, static_out_ptr, H, W, sh, sw, gh, gw);
+                base_ptr, frame_weight, low_res_ptr, alpha_ptr, out_ptr, static_out_ptr, H, W, gh, gw);
             LFS_CUDA_LAUNCH_CHECK(stream, "training.photometric_robust_weight.compose");
         }
 
         template <typename BaseT, typename GtT>
         void launch_low_res_residual(
             const BaseT* base_ptr,
-            const uint8_t* sidecar_ptr,
+            const float frame_weight,
             const float* corrected_ptr,
             const GtT* gt_ptr,
             const float* alpha_ptr,
@@ -269,15 +232,13 @@ namespace lfs::training::kernels {
             float* low_b_ptr,
             const int H,
             const int W,
-            const int sh,
-            const int sw,
             const int gh,
             const int gw,
             cudaStream_t stream) {
             const dim3 block_lr(kLowBlock, kLowBlock);
             const dim3 grid_lr(gw, gh);
             low_res_residual_block_kernel<BaseT, GtT><<<grid_lr, block_lr, 0, stream>>>(
-                base_ptr, sidecar_ptr, corrected_ptr, gt_ptr, alpha_ptr, low_a_ptr, H, W, sh, sw, gw);
+                base_ptr, frame_weight, corrected_ptr, gt_ptr, alpha_ptr, low_a_ptr, H, W, gw);
             LFS_CUDA_LAUNCH_CHECK(stream, "training.photometric_robust_weight.low_res_block");
 
             const dim3 block_sm(16, 16);
@@ -320,7 +281,7 @@ namespace lfs::training::kernels {
 
     PhotometricRobustWeights compute_photometric_robust_weight(
         const lfs::core::Tensor& base_weight,
-        const lfs::core::Tensor& sidecar_u8,
+        float frame_weight,
         const lfs::core::Tensor& corrected_image,
         const lfs::core::Tensor& gt_image,
         const bool online_suppress,
@@ -329,6 +290,7 @@ namespace lfs::training::kernels {
         const lfs::core::Tensor& alpha) {
         using namespace lfs::core;
         stream = resolve_stream(stream);
+        frame_weight = std::clamp(frame_weight, 0.0f, 1.0f);
 
         LFS_ASSERT_MSG(corrected_image.is_valid() && corrected_image.device() == Device::CUDA &&
                            corrected_image.dtype() == DataType::Float32 &&
@@ -347,33 +309,6 @@ namespace lfs::training::kernels {
                                 base_weight.dtype() == DataType::UInt8 ||
                                 base_weight.dtype() == DataType::Bool),
                            "base_weight must be contiguous CUDA Float32/UInt8/Bool [H, W]");
-        }
-
-        const bool has_sidecar = sidecar_u8.is_valid() && sidecar_u8.numel() > 0;
-        const uint8_t* sidecar_ptr = nullptr;
-        int sh = 0, sw = 0;
-        if (has_sidecar) {
-            LFS_ASSERT_MSG(sidecar_u8.ndim() == 2 && sidecar_u8.dtype() == DataType::UInt8 &&
-                               sidecar_u8.is_contiguous(),
-                           "sidecar_u8 must be contiguous UInt8 [H_w, W_w]");
-            sh = static_cast<int>(sidecar_u8.shape()[0]);
-            sw = static_cast<int>(sidecar_u8.shape()[1]);
-            LFS_ASSERT_MSG(sh > 0 && sw > 0, "sidecar_u8 dimensions must be positive");
-            if (sidecar_u8.device() == Device::CUDA) {
-                sidecar_ptr = sidecar_u8.ptr<uint8_t>();
-            } else {
-                if (!workspace.sidecar_cuda.is_valid() || workspace.sidecar_cuda.shape() != sidecar_u8.shape()) {
-                    workspace.sidecar_cuda = Tensor::empty(sidecar_u8.shape(), Device::CUDA, DataType::UInt8);
-                }
-                workspace.sidecar_cuda.set_stream(stream);
-                LFS_CUDA_CHECK(cudaMemcpyAsync(
-                    workspace.sidecar_cuda.ptr<uint8_t>(),
-                    sidecar_u8.ptr<uint8_t>(),
-                    sidecar_u8.numel(),
-                    cudaMemcpyHostToDevice,
-                    stream));
-                sidecar_ptr = workspace.sidecar_cuda.ptr<uint8_t>();
-            }
         }
 
         if (online_suppress) {
@@ -413,14 +348,14 @@ namespace lfs::training::kernels {
             auto dispatch_gt = [&](const auto* base_ptr) {
                 if (gt_contig.dtype() == DataType::UInt8) {
                     launch_low_res_residual(
-                        base_ptr, sidecar_ptr, corr_contig.ptr<float>(), gt_contig.ptr<uint8_t>(), alpha_ptr,
+                        base_ptr, frame_weight, corr_contig.ptr<float>(), gt_contig.ptr<uint8_t>(), alpha_ptr,
                         workspace.low_res_a.ptr<float>(), workspace.low_res_b.ptr<float>(),
-                        iH, iW, sh, sw, gh, gw, stream);
+                        iH, iW, gh, gw, stream);
                 } else {
                     launch_low_res_residual(
-                        base_ptr, sidecar_ptr, corr_contig.ptr<float>(), gt_contig.ptr<float>(), alpha_ptr,
+                        base_ptr, frame_weight, corr_contig.ptr<float>(), gt_contig.ptr<float>(), alpha_ptr,
                         workspace.low_res_a.ptr<float>(), workspace.low_res_b.ptr<float>(),
-                        iH, iW, sh, sw, gh, gw, stream);
+                        iH, iW, gh, gw, stream);
                 }
             };
             if (!has_base)
@@ -440,16 +375,16 @@ namespace lfs::training::kernels {
 
         if (!has_base) {
             launch_compose(
-                static_cast<const float*>(nullptr), sidecar_ptr, low_res_ptr, alpha_ptr,
-                workspace.diffuse_weight.ptr<float>(), static_out_ptr, iH, iW, sh, sw, gh, gw, stream);
+                static_cast<const float*>(nullptr), frame_weight, low_res_ptr, alpha_ptr,
+                workspace.diffuse_weight.ptr<float>(), static_out_ptr, iH, iW, gh, gw, stream);
         } else if (base_weight.dtype() == DataType::Float32) {
             launch_compose(
-                base_weight.ptr<float>(), sidecar_ptr, low_res_ptr, alpha_ptr,
-                workspace.diffuse_weight.ptr<float>(), static_out_ptr, iH, iW, sh, sw, gh, gw, stream);
+                base_weight.ptr<float>(), frame_weight, low_res_ptr, alpha_ptr,
+                workspace.diffuse_weight.ptr<float>(), static_out_ptr, iH, iW, gh, gw, stream);
         } else {
             launch_compose(
-                base_weight.ptr<uint8_t>(), sidecar_ptr, low_res_ptr, alpha_ptr,
-                workspace.diffuse_weight.ptr<float>(), static_out_ptr, iH, iW, sh, sw, gh, gw, stream);
+                base_weight.ptr<uint8_t>(), frame_weight, low_res_ptr, alpha_ptr,
+                workspace.diffuse_weight.ptr<float>(), static_out_ptr, iH, iW, gh, gw, stream);
         }
 
         return {

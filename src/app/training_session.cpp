@@ -7,6 +7,7 @@
 #include "app/runtime_context.hpp"
 #include "core/checkpoint_format.hpp"
 #include "core/error.hpp"
+#include "core/native_fs.hpp"
 #include "core/path_utils.hpp"
 #include "core/skybox_shell.hpp"
 #include "core/tensor.hpp"
@@ -212,7 +213,65 @@ namespace lfs::app {
         return true;
     }
 
-    bool TrainingSession::loadDataset(const std::filesystem::path& dir, std::string& error_out) {
+    bool TrainingSession::applyDatasetAutoConfig(
+        const std::filesystem::path& dir,
+        const std::filesystem::path& previous_data_path,
+        const bool auto_load_config,
+        bool& out_auto_loaded,
+        std::string& error_out) {
+        out_auto_loaded = false;
+        if (!auto_load_config) {
+            return true;
+        }
+        std::error_code ec;
+        const auto trainer_cfg = dir / "trainer.json";
+        if (!lfs::core::native_fs::is_regular_file(trainer_cfg, ec)) {
+            if (dir != previous_data_path) {
+                params_.cropbox.reset();
+                params_.cropbox_rotation.reset();
+            }
+            return true;
+        }
+
+        auto base_params = default_training_parameters();
+        if (params_.dataset.output_path_explicit && !params_.dataset.output_path.empty()) {
+            base_params.dataset.output_path = params_.dataset.output_path;
+            base_params.dataset.output_path_explicit = true;
+        }
+        base_params.dataset.data_path = dir;
+
+        auto loaded = lfs::core::param::read_training_parameters_from_json(trainer_cfg, base_params);
+        if (!loaded) {
+            error_out = lfs::format_for_developer(loaded.error());
+            LOG_ERROR("Failed to auto-load dataset config '{}': {}",
+                      lfs::core::path_to_utf8(trainer_cfg), error_out);
+            return false;
+        }
+
+        params_ = std::move(*loaded);
+        params_.optimization.gut = true;
+        params_.optimization.pose_opt = false;
+        params_.optimization.bg_modulation =
+            (params_.optimization.bg_mode == lfs::core::param::BackgroundMode::Modulation);
+        params_.dataset.data_path = dir;
+        if (!params_.dataset.output_path.empty()) {
+            params_.dataset.output_path_explicit = true;
+        } else if (base_params.dataset.output_path_explicit && !base_params.dataset.output_path.empty()) {
+            params_.dataset.output_path = base_params.dataset.output_path;
+            params_.dataset.output_path_explicit = true;
+        } else {
+            params_.dataset.output_path = lfs::core::param::default_dataset_output_path(dir);
+            params_.dataset.output_path_explicit = false;
+        }
+
+        loaded_config_path_ = trainer_cfg;
+        out_auto_loaded = true;
+        LOG_INFO("Auto-loaded dataset config: {}", lfs::core::path_to_utf8(trainer_cfg));
+        return true;
+    }
+
+    bool TrainingSession::loadDataset(
+        const std::filesystem::path& dir, std::string& error_out, const bool auto_load_config) {
         if (dir.empty()) {
             error_out = "数据集目录为空";
             return false;
@@ -223,8 +282,14 @@ namespace lfs::app {
             return false;
         }
 
+        const auto previous_data_path = params_.dataset.data_path;
         joinLoadWorker();
         clearLoadedScene();
+
+        bool config_auto_loaded = false;
+        if (!applyDatasetAutoConfig(dir, previous_data_path, auto_load_config, config_auto_loaded, error_out)) {
+            return false;
+        }
 
         params_.dataset.data_path = dir;
         if (params_.dataset.output_path.empty() || !params_.dataset.output_path_explicit) {
@@ -338,7 +403,8 @@ namespace lfs::app {
         return true;
     }
 
-    bool TrainingSession::startLoadDatasetAsync(const std::filesystem::path& dir, std::string& error_out) {
+    bool TrainingSession::startLoadDatasetAsync(
+        const std::filesystem::path& dir, std::string& error_out, const bool auto_load_config) {
         if (dir.empty()) {
             error_out = "数据集目录为空";
             return false;
@@ -349,8 +415,14 @@ namespace lfs::app {
             return false;
         }
 
+        const auto previous_data_path = params_.dataset.data_path;
         joinLoadWorker();
         clearLoadedScene();
+
+        bool config_auto_loaded = false;
+        if (!applyDatasetAutoConfig(dir, previous_data_path, auto_load_config, config_auto_loaded, error_out)) {
+            return false;
+        }
 
         params_.dataset.data_path = dir;
         if (params_.dataset.output_path.empty() || !params_.dataset.output_path_explicit) {
@@ -374,13 +446,14 @@ namespace lfs::app {
             last_error_.clear();
         }
 
-        load_thread_ = std::jthread([this, dir, local_params](std::stop_token) {
+        load_thread_ = std::jthread([this, dir, local_params, config_auto_loaded](std::stop_token) {
             cudaSetDevice(0);
             PendingLoadData out;
             out.ready = true;
             out.is_dataset = true;
             out.source_path = dir;
             out.params = local_params;
+            out.config_auto_loaded = config_auto_loaded;
             out.scene = std::make_unique<lfs::core::Scene>();
 
             LOG_INFO("Loading dataset (async): {}", lfs::core::path_to_utf8(dir));
@@ -561,6 +634,7 @@ namespace lfs::app {
             loaded_dataset_fingerprint_ = captureDatasetLoadFingerprint(ready_data->params);
             comp.has_splats = false;
             comp.has_point_cloud = (initial_pc_ != nullptr && initial_pc_->size() > 0);
+            comp.config_auto_loaded = ready_data->config_auto_loaded;
             std::lock_guard<std::mutex> lk(state_mutex_);
             state_ = SessionState::DatasetReady;
             last_error_.clear();

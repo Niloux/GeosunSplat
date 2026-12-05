@@ -62,13 +62,14 @@ namespace lfs::gui {
         CudaD3D11Texture tex_depth;
         CudaD3D11Texture tex_normal;
         CudaD3D11Texture tex_error;
-        CudaD3D11Texture tex_mask;
 
         bool valid = false;
         bool has_render = false;
         bool has_gt_depth = false;
         bool has_gt_depth_metric = false;
         bool has_gt_normal = false;
+        bool gt_depth_loaded = false;
+        bool gt_normal_loaded = false;
         bool has_mask = false;
         bool mask_three_band = false;
         bool calib_warp_applied = false;
@@ -82,6 +83,11 @@ namespace lfs::gui {
         float depth_vis_far = 35.0f;
         int captured_uid = -1;
         int captured_iter = -1;
+        int captured_resize_factor = 0;
+        int captured_max_width = 0;
+        int captured_mask_mode = -1;
+        bool captured_invert_masks = false;
+        float captured_mask_threshold = 0.5f;
 
         lfs::core::Tensor gt_chw_cuda;
         lfs::core::Tensor gt_depth_hw_cuda;
@@ -104,7 +110,6 @@ namespace lfs::gui {
             tex_depth.reset();
             tex_normal.reset();
             tex_error.reset();
-            tex_mask.reset();
             gt_chw_cuda = lfs::core::Tensor();
             gt_depth_hw_cuda = lfs::core::Tensor();
             gt_normal_chw_cuda = lfs::core::Tensor();
@@ -122,6 +127,8 @@ namespace lfs::gui {
             has_gt_depth = false;
             has_gt_depth_metric = false;
             has_gt_normal = false;
+            gt_depth_loaded = false;
+            gt_normal_loaded = false;
             has_mask = false;
             mask_three_band = false;
             calib_warp_applied = false;
@@ -135,6 +142,11 @@ namespace lfs::gui {
             depth_vis_far = 35.0f;
             captured_uid = -1;
             captured_iter = -1;
+            captured_resize_factor = 0;
+            captured_max_width = 0;
+            captured_mask_mode = -1;
+            captured_invert_masks = false;
+            captured_mask_threshold = 0.5f;
         }
     };
 
@@ -200,6 +212,8 @@ namespace lfs::gui {
             int mask_show_mode,
             bool apply_calib_warp,
             bool reload_gt,
+            bool want_gt_depth,
+            bool want_gt_normal,
             std::string& error_out);
 
         // Re-tint GT, Render, Error, Depth, and Normal textures when mask display mode changes without re-rasterizing.

@@ -307,6 +307,55 @@ namespace lfs::training {
                                          : 0;
         }
 
+        __global__ void preview_sample_kernel(
+            Tile t, const float* src, const float2* row, float* output,
+            const float* mask, float* out_mask, bool mask_segment_and_ignore) {
+            const int n = t.width * t.height, a = blockIdx.x * blockDim.x + threadIdx.x;
+            if (a >= n)
+                return;
+            const auto p = locate(t, a % t.width, a / t.width, row);
+            Source s{};
+            const bool valid = source(p, t, s);
+            int q = 0;
+            int target_band = 2;
+            if (mask) {
+                const int qy = line(t, static_cast<int>(floorf(p.y + .5f)));
+                const int qx = column(t, static_cast<int>(floorf(p.x + .5f)));
+                q = qy * t.width + qx;
+                if (mask_segment_and_ignore) {
+                    const float v = mask[q];
+                    target_band = (v > kernels::kMaskKeepMin) ? 2 : ((v >= kernels::kMaskSegmentMin) ? 1 : 0);
+                } else {
+                    target_band = (mask[q] > 0.f) ? 1 : 0;
+                }
+            }
+            const auto tap_valid = [&](int i) {
+                if (!mask)
+                    return true;
+                if (mask_segment_and_ignore) {
+                    const float v = mask[i];
+                    const int b = (v > kernels::kMaskKeepMin) ? 2 : ((v >= kernels::kMaskSegmentMin) ? 1 : 0);
+                    return b == target_band;
+                }
+                return (mask[i] > 0.f) == (target_band != 0);
+            };
+            for (int c = 0; c < 3; ++c) {
+                const float* plane = src + c * n;
+                float value = 0.0f;
+                if (valid) {
+                    const auto tap = [&](int i) { return plane[i]; };
+                    if (mask)
+                        value = sample_cubic_masked(s, t, tap, tap_valid, tap(s.y * t.width + s.x));
+                    else
+                        value = sample_cubic(s, t, tap);
+                }
+                output[c * n + a] = value;
+            }
+            if (mask && out_mask) {
+                out_mask[a] = mask[q];
+            }
+        }
+
         __global__ void clear_outside_tile(Tile t, const float2* row, float* grad) {
             const int n = t.w * t.h, a = blockIdx.x * blockDim.x + threadIdx.x;
             Source s{};
@@ -702,7 +751,6 @@ namespace lfs::training {
         const float fx,
         const float fy,
         const Tensor& photo,
-        const Tensor& render,
         const Tensor& mask,
         const Tensor& depth,
         const Tensor& normal,
@@ -712,10 +760,9 @@ namespace lfs::training {
         PreviewWarpResult out;
         if (!field_.is_valid() || field_.ndim() < 3 ||
             slot < 0 || static_cast<size_t>(slot) >= field_.shape()[0] ||
-            !photo.is_valid() || !render.is_valid() ||
+            !photo.is_valid() ||
             photo.ndim() != 3 || photo.shape()[0] != 3 ||
-            render.shape() != photo.shape() ||
-            photo.device() != Device::CUDA || render.device() != Device::CUDA) {
+            photo.device() != Device::CUDA) {
             return out;
         }
 
@@ -733,19 +780,16 @@ namespace lfs::training {
         Tensor photo_c = (photo.dtype() == DataType::Float32 && photo.is_contiguous())
                              ? photo
                              : photo.to(DataType::Float32).contiguous();
-        Tensor render_c = (render.dtype() == DataType::Float32 && render.is_contiguous())
-                              ? render
-                              : render.to(DataType::Float32).contiguous();
         photo_c.sync_to_stream(stream);
-        render_c.sync_to_stream(stream);
 
         out.image = Tensor::empty({size_t{3}, static_cast<size_t>(h), static_cast<size_t>(w)},
                                   Device::CUDA, DataType::Float32);
         if (out.image.stream() != stream)
             out.image.set_stream(stream);
 
-        Maps maps{};
         Tensor mask_c;
+        const float* mask_ptr = nullptr;
+        float* out_mask_ptr = nullptr;
         if (mask.is_valid() && mask.device() == Device::CUDA && mask.ndim() >= 2 &&
             static_cast<int>(mask.shape()[0]) == h && static_cast<int>(mask.shape()[1]) == w) {
             mask_c = (mask.dtype() == DataType::Float32 && mask.is_contiguous())
@@ -756,14 +800,12 @@ namespace lfs::training {
                                      Device::CUDA, DataType::Float32);
             if (out.mask.stream() != stream)
                 out.mask.set_stream(stream);
-            maps.mask = mask_c.data_ptr();
-            maps.out_mask = out.mask.data_ptr();
-            maps.mask_float = true;
-            maps.mask_segment_and_ignore = segment_and_ignore;
+            mask_ptr = mask_c.ptr<float>();
+            out_mask_ptr = out.mask.ptr<float>();
         }
 
-        sample<<<(w * h + 255) / 256, 256, 0, stream>>>(
-            t, photo_c.ptr<float>(), render_c.ptr<float>(), row, out.image.ptr<float>(), maps);
+        preview_sample_kernel<<<(w * h + 255) / 256, 256, 0, stream>>>(
+            t, photo_c.ptr<float>(), row, out.image.ptr<float>(), mask_ptr, out_mask_ptr, segment_and_ignore);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.calibration.preview_sample");
 
         if (depth.is_valid() && depth.device() == Device::CUDA && depth.ndim() == 2 &&

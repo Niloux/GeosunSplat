@@ -1339,6 +1339,14 @@ namespace lfs::app {
             } else if (!pos_config_path.empty()) {
                 resolved_config_path = pos_config_path;
             }
+            const bool config_explicit = !resolved_config_path.empty();
+            if (!config_explicit && !resolved_data_path.empty()) {
+                std::error_code ec;
+                const auto candidate = resolved_data_path / "trainer.json";
+                if (lfs::core::native_fs::is_regular_file(candidate, ec)) {
+                    resolved_config_path = candidate;
+                }
+            }
 
             std::filesystem::path resolved_view_path;
             if (view_flag && !::args::get(view_flag).empty()) {
@@ -1598,7 +1606,12 @@ namespace lfs::app {
                 }
                 if (!requested_strategy.empty() &&
                     !lfs::core::param::strategy_names_match(requested_strategy, params->optimization.strategy)) {
-                    return std::unexpected("--strategy conflicts with config file");
+                    if (config_explicit) {
+                        return std::unexpected("--strategy conflicts with config file");
+                    }
+                    params->optimization =
+                        lfs::core::param::OptimizationParameters::defaults_for_strategy(requested_strategy);
+                    params->optimization.config_file = lfs::core::path_to_utf8(resolved_config_path);
                 }
             } else {
                 if (!requested_strategy.empty()) {

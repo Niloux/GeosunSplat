@@ -6,14 +6,15 @@
 
 namespace lfs::gui {
 
-    void GuiAppContext::openDataset(const std::filesystem::path& dir) {
+    void GuiAppContext::openDataset(const std::filesystem::path& dir, const bool auto_load_config) {
         if (dir.empty())
             return;
         std::string err;
-        if (!session.startLoadDatasetAsync(dir, err)) {
+        if (!session.startLoadDatasetAsync(dir, err, auto_load_config)) {
             banner_error = err;
         } else {
             banner_error.clear();
+            viewport_bridge.syncRenderSettingsFromParams(session.params(), render_settings);
         }
     }
 
@@ -50,6 +51,7 @@ namespace lfs::gui {
         banner_error.clear();
         viewport_bridge.syncFromSession(session);
         viewport_bridge.syncRenderSettingsFromParams(session.params(), render_settings);
+        compare_panel.resetResources();
         if (render_settings.display_mode == DisplayMode::PointCloud) {
             render_settings.display_mode = DisplayMode::RGB;
         }
@@ -66,6 +68,7 @@ namespace lfs::gui {
         banner_error.clear();
         viewport_bridge.syncFromSession(session);
         viewport_bridge.syncRenderSettingsFromParams(session.params(), render_settings);
+        compare_panel.resetResources();
         if (!session.params().dataset.data_path.empty()) {
             viewport_bridge.frameLoadedContent(session, nav, render_settings);
         }

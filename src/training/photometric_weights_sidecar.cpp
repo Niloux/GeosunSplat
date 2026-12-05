@@ -7,61 +7,17 @@
 #include "core/native_fs.hpp"
 #include "core/path_utils.hpp"
 
-#include <cstring>
+#include <algorithm>
+#include <cmath>
 #include <fstream>
-#include <memory>
-#include <stb_image.h>
+#include <nlohmann/json.hpp>
 
 namespace lfs::training {
 
     namespace {
-        constexpr size_t kMaxCudaResidentWeightBytes = 256ULL * 1024 * 1024;
-
-        [[nodiscard]] std::filesystem::path resolve_weight_path(
-            const std::filesystem::path& weights_dir,
-            const std::string& image_name) {
-            const auto rel = lfs::core::utf8_to_path(image_name);
-            auto candidate = weights_dir / lfs::core::utf8_to_path(image_name + ".png");
-            std::error_code ec;
-            if (lfs::core::native_fs::is_regular_file(candidate, ec))
-                return candidate;
-
-            auto stem_rel = rel;
-            stem_rel.replace_extension(".png");
-            candidate = weights_dir / stem_rel;
-            if (lfs::core::native_fs::is_regular_file(candidate, ec))
-                return candidate;
-
-            return {};
-        }
-
-        [[nodiscard]] lfs::core::Tensor decode_u8_grayscale_png(
-            const std::filesystem::path& path) {
-            std::ifstream file;
-            if (!lfs::core::open_file_for_read(path, std::ios::binary, file))
-                return {};
-            file.seekg(0, std::ios::end);
-            const auto size = file.tellg();
-            if (size <= 0)
-                return {};
-            file.seekg(0, std::ios::beg);
-            std::vector<stbi_uc> bytes(static_cast<size_t>(size));
-            if (!file.read(reinterpret_cast<char*>(bytes.data()), size))
-                return {};
-
-            int w = 0, h = 0, comp = 0;
-            const std::unique_ptr<stbi_uc, decltype(&stbi_image_free)> decoded(
-                stbi_load_from_memory(bytes.data(), static_cast<int>(bytes.size()), &w, &h, &comp, 1),
-                stbi_image_free);
-            if (!decoded || w <= 0 || h <= 0)
-                return {};
-
-            auto tensor = lfs::core::Tensor::empty(
-                {static_cast<size_t>(h), static_cast<size_t>(w)},
-                lfs::core::Device::CPU,
-                lfs::core::DataType::UInt8);
-            std::memcpy(tensor.ptr<uint8_t>(), decoded.get(), static_cast<size_t>(w) * static_cast<size_t>(h));
-            return tensor;
+        [[nodiscard]] std::string normalize_rel_name(std::string name) {
+            std::replace(name.begin(), name.end(), '\\', '/');
+            return name;
         }
     } // namespace
 
@@ -72,64 +28,65 @@ namespace lfs::training {
         if (dataset_path.empty() || cameras.empty())
             return;
 
-        const auto weights_dir = dataset_path / "weights";
+        const auto manifest_path = dataset_path / "manifest.json";
         std::error_code ec;
-        if (!lfs::core::native_fs::is_directory(weights_dir, ec))
+        if (!lfs::core::native_fs::is_regular_file(manifest_path, ec))
             return;
 
-        size_t total_cuda_bytes = 0;
-        size_t cpu_fallback_count = 0;
-        uint64_t total_pixels = 0;
-        uint64_t zero_pixels = 0;
-        uint64_t low_pixels = 0;
+        std::ifstream file;
+        if (!lfs::core::open_file_for_read(manifest_path, file)) {
+            LOG_WARN("Could not open {} for photometric blur weights", lfs::core::path_to_utf8(manifest_path));
+            return;
+        }
+        const auto json = nlohmann::json::parse(file, nullptr, false);
+        if (json.is_discarded() || !json.is_object()) {
+            LOG_WARN("Ignoring {}: not a JSON object", lfs::core::path_to_utf8(manifest_path));
+            return;
+        }
+        const auto images_it = json.find("images");
+        if (images_it == json.end() || !images_it->is_array())
+            return;
+
+        std::unordered_map<std::string, float> by_name;
+        by_name.reserve(images_it->size());
+        for (const auto& item : *images_it) {
+            if (!item.is_object())
+                continue;
+            const auto name_it = item.find("name");
+            const auto bw_it = item.find("blur_weight");
+            if (name_it == item.end() || !name_it->is_string() ||
+                bw_it == item.end() || !bw_it->is_number())
+                continue;
+            const double raw_w = bw_it->get<double>();
+            if (!std::isfinite(raw_w))
+                continue;
+            const float w = static_cast<float>(std::clamp(raw_w, 0.0, 1.0));
+            by_name.emplace(normalize_rel_name(name_it->get<std::string>()), w);
+        }
+        if (by_name.empty())
+            return;
+
+        size_t attenuated_count = 0;
+        float min_weight = 1.0f;
         double weight_sum = 0.0;
         for (const auto& cam : cameras) {
             if (!cam || cam->is_undistort_prepared())
                 continue;
-            const auto path = resolve_weight_path(weights_dir, cam->image_name());
-            if (path.empty())
+            const auto it = by_name.find(normalize_rel_name(cam->image_name()));
+            if (it == by_name.end())
                 continue;
-            // Decode on CPU first when approaching the 256 MiB VRAM resident cap.
-            const bool try_cuda = total_cuda_bytes < kMaxCudaResidentWeightBytes;
-            auto tensor = decode_u8_grayscale_png(path);
-            if (!tensor.is_valid()) {
-                LOG_WARN("Failed to decode photometric weight map '{}'", lfs::core::path_to_utf8(path));
-                continue;
-            }
-            const size_t bytes = tensor.numel();
-            const uint8_t* ptr = tensor.ptr<uint8_t>();
-            uint64_t local_sum = 0;
-            uint64_t local_zero = 0;
-            uint64_t local_low = 0;
-            for (size_t i = 0; i < bytes; ++i) {
-                const uint8_t v = ptr[i];
-                local_sum += v;
-                local_zero += (v == 0);
-                local_low += (v < 128);
-            }
-            total_pixels += bytes;
-            zero_pixels += local_zero;
-            low_pixels += local_low;
-            weight_sum += static_cast<double>(local_sum) / 255.0;
-
-            if (try_cuda && total_cuda_bytes + bytes <= kMaxCudaResidentWeightBytes) {
-                tensor = tensor.cuda();
-                total_cuda_bytes += bytes;
-            } else {
-                ++cpu_fallback_count;
-            }
-            weights_by_uid_.emplace(cam->uid(), std::move(tensor));
+            const float w = it->second;
+            weights_by_uid_.emplace(cam->uid(), w);
+            if (w < 0.999f)
+                ++attenuated_count;
+            min_weight = std::min(min_weight, w);
+            weight_sum += static_cast<double>(w);
         }
 
         if (!weights_by_uid_.empty()) {
-            const double mean_weight = total_pixels > 0 ? weight_sum / static_cast<double>(total_pixels) : 0.0;
-            const double zero_pct = total_pixels > 0 ? 100.0 * static_cast<double>(zero_pixels) / static_cast<double>(total_pixels) : 0.0;
-            const double low_pct = total_pixels > 0 ? 100.0 * static_cast<double>(low_pixels) / static_cast<double>(total_pixels) : 0.0;
-            LOG_INFO("Photometric diffuse weights loaded for {}/{} training cameras ({:.1f} MiB CUDA, {} CPU; mean={:.3f}, zero={:.1f}%, <0.5={:.1f}%)",
-                     weights_by_uid_.size(), cameras.size(),
-                     static_cast<double>(total_cuda_bytes) / (1024.0 * 1024.0),
-                     cpu_fallback_count,
-                     mean_weight, zero_pct, low_pct);
+            const double mean_weight = weight_sum / static_cast<double>(weights_by_uid_.size());
+            LOG_INFO("Photometric blur weights loaded from manifest.json for {}/{} training cameras (attenuated={}, min={:.3f}, mean={:.3f})",
+                     weights_by_uid_.size(), cameras.size(), attenuated_count, min_weight, mean_weight);
         }
     }
 
@@ -137,9 +94,9 @@ namespace lfs::training {
         weights_by_uid_.clear();
     }
 
-    lfs::core::Tensor PhotometricWeightsSidecar::weight_for_camera(const int uid) const {
+    std::optional<float> PhotometricWeightsSidecar::weight_for_camera(const int uid) const {
         const auto it = weights_by_uid_.find(uid);
-        return it != weights_by_uid_.end() ? it->second : lfs::core::Tensor{};
+        return it != weights_by_uid_.end() ? std::optional<float>(it->second) : std::nullopt;
     }
 
 } // namespace lfs::training

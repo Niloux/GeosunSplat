@@ -13,6 +13,7 @@
 #include "core/path_utils.hpp"
 #include "core/pinned_memory_allocator.hpp"
 #include "core/tensor.hpp"
+#include "core/tensor/internal/cuda_stream_context.hpp"
 #include "cuda/image_format_kernels.cuh"
 #include "cuda/masked_image_fill.hpp"
 #include "diagnostics/vram_profiler.hpp"
@@ -1408,6 +1409,7 @@ namespace lfs::io {
         cudaSetDevice(impl_->device_id);
 
         using namespace lfs::core;
+        const CUDAStreamGuard stream_guard(static_cast<cudaStream_t>(cuda_stream));
         Tensor image_tensor_aux;
         if (is_grayscale) {
             image_tensor_aux = Tensor::empty(
@@ -1972,6 +1974,9 @@ namespace lfs::io {
 
         std::lock_guard<std::mutex> lock(impl_->encoder_mutex);
 
+        const auto stream = static_cast<cudaStream_t>(cuda_stream);
+        const CUDAStreamGuard stream_guard(stream);
+
         const auto& shape = image.shape();
         if (shape.rank() != 3) {
             throw std::runtime_error("Expected 3D tensor, got " + std::to_string(shape.rank()) + "D");
@@ -1982,6 +1987,7 @@ namespace lfs::io {
         const int height = static_cast<int>(is_chw ? shape[1] : shape[0]);
         const int width = static_cast<int>(is_chw ? shape[2] : shape[1]);
 
+        image.sync_to_stream(stream);
         Tensor hwc_uint8;
         if (is_chw) {
             auto permuted = image.permute({1, 2, 0}).contiguous();
@@ -1998,6 +2004,7 @@ namespace lfs::io {
             hwc_uint8 = hwc_uint8.to(Device::CUDA);
         }
         hwc_uint8 = hwc_uint8.contiguous();
+        hwc_uint8.sync_to_stream(stream);
 
         nvimgcodecImageInfo_t image_info{};
         image_info.struct_type = NVIMGCODEC_STRUCTURE_TYPE_IMAGE_INFO;
@@ -2062,12 +2069,17 @@ namespace lfs::io {
 
         nvimgcodecFutureWaitForAll(encode_future);
 
-        nvimgcodecProcessingStatus_t encode_status;
-        size_t status_size;
+        nvimgcodecProcessingStatus_t encode_status = NVIMGCODEC_PROCESSING_STATUS_UNKNOWN;
+        size_t status_size = 1;
         nvimgcodecFutureGetProcessingStatus(encode_future, &encode_status, &status_size);
         nvimgcodecFutureDestroy(encode_future);
         nvimgcodecCodeStreamDestroy(code_stream);
         nvimgcodecImageDestroy(nv_image);
+        if (stream) {
+            cudaStreamSynchronize(stream);
+        } else {
+            cudaDeviceSynchronize();
+        }
 
         if (encode_status != NVIMGCODEC_PROCESSING_STATUS_SUCCESS) {
             throw std::runtime_error("JPEG encoding failed: " +
@@ -2203,12 +2215,17 @@ namespace lfs::io {
 
         nvimgcodecFutureWaitForAll(encode_future);
 
-        nvimgcodecProcessingStatus_t encode_status;
-        size_t status_size;
+        nvimgcodecProcessingStatus_t encode_status = NVIMGCODEC_PROCESSING_STATUS_UNKNOWN;
+        size_t status_size = 1;
         nvimgcodecFutureGetProcessingStatus(encode_future, &encode_status, &status_size);
         nvimgcodecFutureDestroy(encode_future);
         nvimgcodecCodeStreamDestroy(code_stream);
         nvimgcodecImageDestroy(nv_image);
+        if (cuda_stream) {
+            cudaStreamSynchronize(static_cast<cudaStream_t>(cuda_stream));
+        } else {
+            cudaDeviceSynchronize();
+        }
 
         if (encode_status != NVIMGCODEC_PROCESSING_STATUS_SUCCESS) {
             throw std::runtime_error("JPEG2000 encoding failed: " +
@@ -2350,12 +2367,17 @@ namespace lfs::io {
 
         nvimgcodecFutureWaitForAll(encode_future);
 
-        nvimgcodecProcessingStatus_t encode_status;
-        size_t status_size;
+        nvimgcodecProcessingStatus_t encode_status = NVIMGCODEC_PROCESSING_STATUS_UNKNOWN;
+        size_t status_size = 1;
         nvimgcodecFutureGetProcessingStatus(encode_future, &encode_status, &status_size);
         nvimgcodecFutureDestroy(encode_future);
         nvimgcodecCodeStreamDestroy(code_stream);
         nvimgcodecImageDestroy(nv_image);
+        if (cuda_stream) {
+            cudaStreamSynchronize(static_cast<cudaStream_t>(cuda_stream));
+        } else {
+            cudaDeviceSynchronize();
+        }
 
         if (encode_status != NVIMGCODEC_PROCESSING_STATUS_SUCCESS) {
             throw std::runtime_error("Grayscale JPEG2000 encoding failed: " +
@@ -2854,12 +2876,17 @@ namespace lfs::io {
 
         nvimgcodecFutureWaitForAll(encode_future);
 
-        nvimgcodecProcessingStatus_t encode_status;
-        size_t status_size;
+        nvimgcodecProcessingStatus_t encode_status = NVIMGCODEC_PROCESSING_STATUS_UNKNOWN;
+        size_t status_size = 1;
         nvimgcodecFutureGetProcessingStatus(encode_future, &encode_status, &status_size);
         nvimgcodecFutureDestroy(encode_future);
         nvimgcodecCodeStreamDestroy(code_stream);
         nvimgcodecImageDestroy(nv_image);
+        if (cuda_stream) {
+            cudaStreamSynchronize(static_cast<cudaStream_t>(cuda_stream));
+        } else {
+            cudaDeviceSynchronize();
+        }
 
         if (encode_status != NVIMGCODEC_PROCESSING_STATUS_SUCCESS) {
             throw std::runtime_error("Grayscale JPEG encoding failed: " +

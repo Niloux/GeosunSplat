@@ -70,6 +70,7 @@ namespace lfs::app {
         bool has_splats = false;
         bool has_point_cloud = false;
         bool params_updated = false;
+        bool config_auto_loaded = false;
         std::filesystem::path path;
         std::string error;
     };
@@ -110,10 +111,11 @@ namespace lfs::app {
 
         bool loadConfigJson(const std::filesystem::path& path, std::string& error_out);
         bool saveConfigJson(const std::filesystem::path& path, std::string& error_out) const;
-        bool loadDataset(const std::filesystem::path& dir, std::string& error_out);
+        void setLoadedConfigPath(const std::filesystem::path& path) { loaded_config_path_ = path; }
+        bool loadDataset(const std::filesystem::path& dir, std::string& error_out, bool auto_load_config = false);
         bool loadStandaloneFile(const std::filesystem::path& file, std::string& error_out);
 
-        bool startLoadDatasetAsync(const std::filesystem::path& dir, std::string& error_out);
+        bool startLoadDatasetAsync(const std::filesystem::path& dir, std::string& error_out, bool auto_load_config = true);
         bool startLoadStandaloneFileAsync(const std::filesystem::path& file, std::string& error_out);
         LoadCompletion consumeCompletedLoad();
         LoadingStatus loadingStatus() const;
@@ -192,6 +194,7 @@ namespace lfs::app {
             int val_cam_count = 0;
             lfs::core::param::TrainingParameters params;
             bool update_params = false;
+            bool config_auto_loaded = false;
         };
 
         struct DatasetLoadFingerprint {
@@ -219,6 +222,11 @@ namespace lfs::app {
         void joinWorker();
         void joinLoadWorker();
         void clearLoadedScene();
+        bool applyDatasetAutoConfig(const std::filesystem::path& dir,
+                                    const std::filesystem::path& previous_data_path,
+                                    bool auto_load_config,
+                                    bool& out_auto_loaded,
+                                    std::string& error_out);
         static void countSceneCameras(const lfs::core::Scene& scene, int& out_train_count, int& out_val_count);
         std::optional<lfs::core::SplatData> captureExportSnapshot(
             std::string& error_out,
