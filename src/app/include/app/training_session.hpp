@@ -220,7 +220,9 @@ namespace lfs::app {
         void joinLoadWorker();
         void clearLoadedScene();
         static void countSceneCameras(const lfs::core::Scene& scene, int& out_train_count, int& out_val_count);
-        std::optional<lfs::core::SplatData> captureExportSnapshot(std::string& error_out) const;
+        std::optional<lfs::core::SplatData> captureExportSnapshot(
+            std::string& error_out,
+            std::shared_ptr<const lfs::core::SkyboxSHSnapshot>* skybox_out = nullptr) const;
 
         bool runtime_ready_ = false;
         lfs::core::param::TrainingParameters params_;

@@ -4803,10 +4803,18 @@ namespace lfs::training {
             if (params_.optimization.bg_mode == lfs::core::param::BackgroundMode::Skybox) {
                 auto& sky = ensure_skybox();
                 if (!params_.resume_checkpoint.has_value() && !params_.resume_project.has_value() && train_dataset_) {
+                    const auto prior_mode =
+                        params_.optimization.mask_mode == lfs::core::param::MaskMode::SegmentAndIgnore
+                            ? SkyPriorMaskMode::SegmentAndIgnore
+                            : (params_.optimization.mask_mode == lfs::core::param::MaskMode::Segment
+                                   ? SkyPriorMaskMode::Segment
+                                   : SkyPriorMaskMode::None);
                     sky.fit_parallax_prior(
                         train_dataset_->get_cameras(),
-                        params_.optimization.mask_mode == lfs::core::param::MaskMode::SegmentAndIgnore,
-                        params_.optimization.use_alpha_as_mask);
+                        prior_mode,
+                        params_.optimization.use_alpha_as_mask,
+                        params_.optimization.invert_masks,
+                        params_.optimization.mask_threshold);
                 }
                 publish_skybox_snapshot();
             }
@@ -5549,10 +5557,18 @@ namespace lfs::training {
         if (initialized_ && params.optimization.bg_mode == lfs::core::param::BackgroundMode::Skybox &&
             !skybox_ && train_dataset_) {
             new_skybox = std::make_unique<BackgroundSH>();
+            const auto prior_mode =
+                params.optimization.mask_mode == lfs::core::param::MaskMode::SegmentAndIgnore
+                    ? SkyPriorMaskMode::SegmentAndIgnore
+                    : (params.optimization.mask_mode == lfs::core::param::MaskMode::Segment
+                           ? SkyPriorMaskMode::Segment
+                           : SkyPriorMaskMode::None);
             new_skybox->fit_parallax_prior(
                 train_dataset_->get_cameras(),
-                params.optimization.mask_mode == lfs::core::param::MaskMode::SegmentAndIgnore,
-                params.optimization.use_alpha_as_mask);
+                prior_mode,
+                params.optimization.use_alpha_as_mask,
+                params.optimization.invert_masks,
+                params.optimization.mask_threshold);
         }
 
         // Metrics render under render_mutex_ shared and read background_ directly.
@@ -5987,9 +6003,39 @@ namespace lfs::training {
         return *skybox_;
     }
 
+    namespace {
+        std::shared_ptr<lfs::core::SkyboxSHSnapshot> build_skybox_snapshot_from(
+            const BackgroundSH& skybox, const std::uint64_t revision) {
+            if (!skybox.values().is_valid())
+                return nullptr;
+            const int degree = std::clamp(skybox.degree(), 0, BackgroundSH::kMaxDegree);
+            const size_t count = static_cast<size_t>(3 * skybox.num_coeffs());
+            const auto host_coeffs = skybox.values().slice(0, 0, 1).cpu().contiguous();
+            const float* src = host_coeffs.ptr<float>();
+            auto snapshot = std::make_shared<lfs::core::SkyboxSHSnapshot>();
+            snapshot->degree = degree;
+            snapshot->revision = revision;
+            std::copy_n(src, std::min(count, snapshot->coeffs.size()), snapshot->coeffs.begin());
+            snapshot->up_axis = skybox.up_axis();
+            if (skybox.cubemap_res() > 0 && !skybox.is_closed_black() && skybox.cubemap_values().is_valid()) {
+                snapshot->cubemap_res = skybox.cubemap_res();
+                snapshot->cubemap_residual = skybox.cubemap_residual_values();
+            }
+            return snapshot;
+        }
+    } // namespace
+
     std::shared_ptr<const lfs::core::SkyboxSHSnapshot> Trainer::skybox_snapshot() const {
         std::lock_guard lock(skybox_snapshot_mutex_);
         return skybox_snapshot_;
+    }
+
+    std::shared_ptr<const lfs::core::SkyboxSHSnapshot> Trainer::capture_skybox_snapshot_locked() const {
+        if (skybox_ && skybox_->values().is_valid()) {
+            std::lock_guard lock(skybox_snapshot_mutex_);
+            return build_skybox_snapshot_from(*skybox_, skybox_snapshot_revision_);
+        }
+        return skybox_snapshot();
     }
 
     void Trainer::publish_skybox_snapshot() {
@@ -5997,17 +6043,10 @@ namespace lfs::training {
             clear_skybox_snapshot();
             return;
         }
-        const int degree = std::clamp(skybox_->degree(), 0, BackgroundSH::kMaxDegree);
-        const size_t count = static_cast<size_t>(3 * skybox_->num_coeffs());
-        const auto host_coeffs = skybox_->values().slice(0, 0, 1).cpu().contiguous();
-        const float* src = host_coeffs.ptr<float>();
-        auto snapshot = std::make_shared<lfs::core::SkyboxSHSnapshot>();
-        snapshot->degree = degree;
-        std::copy_n(src, std::min(count, snapshot->coeffs.size()), snapshot->coeffs.begin());
-        snapshot->up_axis = skybox_->up_axis();
-        if (skybox_->cubemap_res() > 0 && !skybox_->is_closed_black() && skybox_->cubemap_values().is_valid()) {
-            snapshot->cubemap_res = skybox_->cubemap_res();
-            snapshot->cubemap_residual = skybox_->cubemap_residual_values();
+        auto snapshot = build_skybox_snapshot_from(*skybox_, 0);
+        if (!snapshot) {
+            clear_skybox_snapshot();
+            return;
         }
         std::lock_guard lock(skybox_snapshot_mutex_);
         snapshot->revision = ++skybox_snapshot_revision_;
@@ -6019,28 +6058,55 @@ namespace lfs::training {
         skybox_snapshot_.reset();
     }
 
+    float Trainer::random_bg_power_for_camera(const lfs::core::Camera& camera,
+                                              const lfs::core::Tensor& gt_image,
+                                              const lfs::core::param::OptimizationParameters& opt) {
+        if (!opt.bg_match_luminance)
+            return 1.0f;
+        auto luma_it = camera_mean_luma_.find(camera.uid());
+        if (luma_it == camera_mean_luma_.end()) {
+            float luma = 0.5f;
+            if (gt_image.is_valid() && gt_image.ndim() == 3 && gt_image.shape()[0] >= 3) {
+                const auto gt_luma_src =
+                    gt_image.dtype() == lfs::core::DataType::UInt8
+                        ? gt_image.to(lfs::core::DataType::Float32) / 255.0f
+                        : gt_image;
+                const auto ch_means = gt_luma_src.mean({1, 2}, false).cpu().to_vector();
+                if (ch_means.size() >= 3) {
+                    luma = 0.2126f * ch_means[0] + 0.7152f * ch_means[1] + 0.0722f * ch_means[2];
+                }
+            }
+            luma = std::clamp(luma, 0.04f, 0.96f);
+            luma_it = camera_mean_luma_.emplace(camera.uid(), luma).first;
+        }
+        return std::clamp(1.0f / luma_it->second - 1.0f, 0.05f, 20.0f);
+    }
+
     std::optional<BackgroundSHMask> Trainer::skybox_segment_mask(
         lfs::core::Camera& camera, const lfs::core::param::OptimizationParameters& opt) {
         using lfs::core::param::MaskMode;
-        if (opt.mask_mode != MaskMode::Segment)
+        if (opt.mask_mode != MaskMode::Segment && opt.mask_mode != MaskMode::SegmentAndIgnore)
             return std::nullopt;
         if (!camera.has_mask() && !(opt.use_alpha_as_mask && camera.has_alpha()))
             return std::nullopt;
+        const bool is_seg_ignore = opt.mask_mode == MaskMode::SegmentAndIgnore;
         auto mask = !composite_target_alpha_ && pipelined_mask_.is_valid() && pipelined_mask_.numel() > 0
                         ? pipelined_mask_
                         : camera.load_and_get_mask(params_.dataset.resize_factor, params_.dataset.max_width,
-                                                   opt.invert_masks, opt.mask_threshold, true);
+                                                   opt.invert_masks, opt.mask_threshold,
+                                                   !is_seg_ignore, true, is_seg_ignore);
         if (!mask.is_valid() || mask.numel() == 0)
             return std::nullopt;
-        return BackgroundSHMask{.mask = std::move(mask), .segment_and_ignore = false};
+        return BackgroundSHMask{.mask = std::move(mask), .segment_and_ignore = is_seg_ignore};
     }
 
     lfs::core::Tensor Trainer::get_skybox_background_for_camera(const lfs::core::Camera& camera, const int iteration,
-                                                                const BackgroundSHMask* mask) {
+                                                                const BackgroundSHMask* mask,
+                                                                const float kept_bg_power) {
         auto& skybox = ensure_skybox();
         lfs::core::Tensor kept;
         if (mask)
-            kept = get_random_background_for_camera(camera.image_width(), camera.image_height(), iteration);
+            kept = get_random_background_for_camera(camera.image_width(), camera.image_height(), iteration, kept_bg_power);
         skybox.render(camera, skybox_bg_buffer_, mask, kept);
         return skybox_bg_buffer_;
     }
@@ -6337,26 +6403,7 @@ namespace lfs::training {
                 } else if (step_params.bg_mode == lfs::core::param::BackgroundMode::Random) {
                     LFS_VRAM_SCOPE("train.random_background");
                     LOG_VRAM_DIFF("train.random_background");
-                    float bg_power = 1.0f;
-                    if (step_params.bg_match_luminance) {
-                        auto luma_it = camera_mean_luma_.find(cam->uid());
-                        if (luma_it == camera_mean_luma_.end()) {
-                            float luma = 0.5f;
-                            if (gt_image.is_valid() && gt_image.ndim() == 3 && gt_image.shape()[0] >= 3) {
-                                const auto gt_luma_src =
-                                    gt_image.dtype() == lfs::core::DataType::UInt8
-                                        ? gt_image.to(lfs::core::DataType::Float32) / 255.0f
-                                        : gt_image;
-                                const auto ch_means = gt_luma_src.mean({1, 2}, false).cpu().to_vector();
-                                if (ch_means.size() >= 3) {
-                                    luma = 0.2126f * ch_means[0] + 0.7152f * ch_means[1] + 0.0722f * ch_means[2];
-                                }
-                            }
-                            luma = std::clamp(luma, 0.04f, 0.96f);
-                            luma_it = camera_mean_luma_.emplace(cam->uid(), luma).first;
-                        }
-                        bg_power = std::clamp(1.0f / luma_it->second - 1.0f, 0.05f, 20.0f);
-                    }
+                    const float bg_power = random_bg_power_for_camera(*cam, gt_image, step_params);
                     bg_image = get_random_background_for_camera(cam->image_width(), cam->image_height(), iter, bg_power);
                 } else if (step_params.bg_mode == lfs::core::param::BackgroundMode::Skybox) {
                     LFS_VRAM_SCOPE("train.skybox_background");
@@ -6376,7 +6423,10 @@ namespace lfs::training {
                             }
                             bg_ptr = &skybox_black_bg_;
                         } else {
-                            bg_image = get_skybox_background_for_camera(*cam, iter, skybox_mask ? &*skybox_mask : nullptr);
+                            const float kept_bg_power =
+                                skybox_mask ? random_bg_power_for_camera(*cam, gt_image, step_params) : 1.0f;
+                            bg_image = get_skybox_background_for_camera(
+                                *cam, iter, skybox_mask ? &*skybox_mask : nullptr, kept_bg_power);
                         }
                     }
                 }
@@ -8314,7 +8364,8 @@ namespace lfs::training {
                             nvtxRangePush("skybox_backward");
                             LFS_VRAM_SCOPE("train.skybox_background.backward");
                             LOG_VRAM_DIFF("train.skybox_background.backward");
-                            if (step_params.mask_mode == lfs::core::param::MaskMode::SegmentAndIgnore &&
+                            if ((step_params.mask_mode == lfs::core::param::MaskMode::SegmentAndIgnore ||
+                                 step_params.mask_mode == lfs::core::param::MaskMode::Segment) &&
                                 use_mask && mask_tile.is_valid() && gt_tile.is_valid()) {
                                 lfs::core::Tensor sky_target = gt_tile;
                                 if (ppisp_on && ppisp_->is_known_frame(cam->uid()) &&
@@ -8328,8 +8379,11 @@ namespace lfs::training {
                                     sky_target = ppisp_->invert(gt_f32, cam->camera_id(), cam->uid(), sky_stream);
                                     sky_target.set_stream(sky_stream);
                                 }
+                                const bool is_seg_ignore =
+                                    step_params.mask_mode == lfs::core::param::MaskMode::SegmentAndIgnore;
                                 const int erode_radius = (std::min(cam->image_width(), cam->image_height()) >= 64) ? 2 : 0;
-                                skybox_->backward_segment_and_ignore(*cam, sky_target, mask_tile, 1.0f, erode_radius);
+                                skybox_->backward_segment_and_ignore(
+                                    *cam, sky_target, mask_tile, 1.0f, erode_radius, is_seg_ignore);
                             } else {
                                 skybox_->backward(*cam, raster_grad, output.alpha,
                                                   skybox_mask ? &*skybox_mask : nullptr);
@@ -9454,10 +9508,12 @@ namespace lfs::training {
                     LOG_WARN("Mask refresh before training run reported: {}", refreshed.error().user_message());
                 }
                 const bool is_seg_ignore = params_.optimization.mask_mode == lfs::core::param::MaskMode::SegmentAndIgnore;
-                aux_pipeline_config.fill_masked_rgb = true;
+                const bool is_segment = params_.optimization.mask_mode == lfs::core::param::MaskMode::Segment;
+                // Keep sky pixels intact in Segment / SegmentAndIgnore so live mode switches to Skybox
+                // never train the skybox on foreground-inpainted RGB; SegmentAndIgnore still fills Ignore (0).
+                aux_pipeline_config.fill_masked_rgb = !is_segment;
                 aux_pipeline_config.mask_keep_high_band = is_seg_ignore;
-                aux_pipeline_config.mask_keep_segment_band =
-                    is_seg_ignore && params_.optimization.bg_mode == lfs::core::param::BackgroundMode::Skybox;
+                aux_pipeline_config.mask_keep_segment_band = is_seg_ignore;
                 aux_pipeline_config.invert_masks = is_seg_ignore ? false : params_.optimization.invert_masks;
                 aux_pipeline_config.mask_threshold = is_seg_ignore ? 0.0f : params_.optimization.mask_threshold;
                 if (params_.optimization.use_alpha_as_mask && alpha_available) {
@@ -9974,17 +10030,43 @@ namespace lfs::training {
             params_.optimization.bg_mode == lfs::core::param::BackgroundMode::Skybox) {
             publish_skybox_snapshot();
             if (const auto snap = skybox_snapshot()) {
-                const auto zenith = lfs::core::eval_skybox_sh_rgb(*snap, 0.0f, -1.0f, 0.0f);
-                const auto nadir = lfs::core::eval_skybox_sh_rgb(*snap, 0.0f, 1.0f, 0.0f);
+                const auto& raw_up = snap->up_axis;
+                const double u_len = std::sqrt(
+                    static_cast<double>(raw_up[0]) * raw_up[0] +
+                    static_cast<double>(raw_up[1]) * raw_up[1] +
+                    static_cast<double>(raw_up[2]) * raw_up[2]);
+                const double ux = (u_len > 1e-6 && std::isfinite(u_len)) ? raw_up[0] / u_len : 0.0;
+                const double uy = (u_len > 1e-6 && std::isfinite(u_len)) ? raw_up[1] / u_len : -1.0;
+                const double uz = (u_len > 1e-6 && std::isfinite(u_len)) ? raw_up[2] / u_len : 0.0;
+                const double rx = std::abs(ux) < 0.9 ? 1.0 : 0.0;
+                const double ry = 0.0;
+                const double rz = std::abs(ux) < 0.9 ? 0.0 : 1.0;
+                double ex = ry * uz - rz * uy;
+                double ey = rz * ux - rx * uz;
+                double ez = rx * uy - ry * ux;
+                const double e_len = std::sqrt(ex * ex + ey * ey + ez * ez);
+                ex /= e_len;
+                ey /= e_len;
+                ez /= e_len;
+                const double fx = uy * ez - uz * ey;
+                const double fy = uz * ex - ux * ez;
+                const double fz = ux * ey - uy * ex;
+
+                const auto zenith = lfs::core::eval_skybox_sh_rgb(
+                    *snap, static_cast<float>(ux), static_cast<float>(uy), static_cast<float>(uz));
+                const auto nadir = lfs::core::eval_skybox_sh_rgb(
+                    *snap, static_cast<float>(-ux), static_cast<float>(-uy), static_cast<float>(-uz));
                 std::array<float, 3> horizon{};
-                for (const auto& d : std::array<std::array<float, 3>, 4>{
-                         {{1.0f, 0.0f, 0.0f}, {-1.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, -1.0f}}}) {
-                    const auto r = lfs::core::eval_skybox_sh_rgb(*snap, d[0], d[1], d[2]);
+                for (const auto& d : std::array<std::array<double, 3>, 4>{
+                         {{ex, ey, ez}, {-ex, -ey, -ez}, {fx, fy, fz}, {-fx, -fy, -fz}}}) {
+                    const auto r = lfs::core::eval_skybox_sh_rgb(
+                        *snap, static_cast<float>(d[0]), static_cast<float>(d[1]), static_cast<float>(d[2]));
                     for (int c = 0; c < 3; ++c)
                         horizon[c] += 0.25f * r[c];
                 }
-                LOG_INFO("Skybox SH{} ({} steps) RGB: zenith=({:.3f},{:.3f},{:.3f}) horizon=({:.3f},{:.3f},{:.3f}) nadir=({:.3f},{:.3f},{:.3f})",
+                LOG_INFO("Skybox SH{} ({} steps, up=({:.2f},{:.2f},{:.2f})) RGB: zenith=({:.3f},{:.3f},{:.3f}) horizon=({:.3f},{:.3f},{:.3f}) nadir=({:.3f},{:.3f},{:.3f})",
                          snap->degree, skybox_->step_count(),
+                         static_cast<float>(ux), static_cast<float>(uy), static_cast<float>(uz),
                          zenith[0], zenith[1], zenith[2],
                          horizon[0], horizon[1], horizon[2],
                          nadir[0], nadir[1], nadir[2]);

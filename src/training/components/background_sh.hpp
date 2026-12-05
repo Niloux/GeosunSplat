@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include "core/skybox_sh_snapshot.hpp"
 #include "core/tensor.hpp"
 
 #include <array>
@@ -43,6 +44,12 @@ namespace lfs::training {
         bool segment_and_ignore = false;
     };
 
+    enum class SkyPriorMaskMode : std::uint8_t {
+        None = 0,
+        SegmentAndIgnore = 1,
+        Segment = 2,
+    };
+
     struct ParallaxViewInput {
         std::array<double, 9> rotation_w2c{};
         std::array<double, 3> cam_center{};
@@ -56,6 +63,9 @@ namespace lfs::training {
         std::array<double, 6> radial{};
         std::array<double, 4> tangential{};
         bool has_distortion = false;
+        std::array<double, 3> rolling_shutter_rot{};
+        bool has_rolling_shutter = false;
+        bool rolling_shutter_rows = true;
         std::vector<float> rgb_hwc;   // [height * width * 3] float32 in [0, 1]
         std::vector<uint8_t> mask_u8; // optional [height * width] SegmentAndIgnore mask
     };
@@ -99,9 +109,24 @@ namespace lfs::training {
 
         explicit BackgroundSH(int degree = kMaxDegree, BackgroundSHConfig config = {});
 
+        struct SkyboxSnapshotGpuCache {
+            std::uint64_t revision = 0;
+            int degree = 0;
+            int cubemap_res = 0;
+            lfs::core::Tensor coeffs_gpu;
+            lfs::core::Tensor cubemap_gpu;
+        };
+
+        static void render_snapshot(const lfs::core::SkyboxSHSnapshot& snapshot,
+                                    const lfs::core::Camera& camera,
+                                    SkyboxSnapshotGpuCache& cache,
+                                    lfs::core::Tensor& out);
+
         ParallaxFitSummary fit_parallax_prior(const std::vector<std::shared_ptr<lfs::core::Camera>>& cameras,
-                                              bool use_segment_sky_masks = false,
-                                              bool use_alpha_as_mask = false);
+                                              SkyPriorMaskMode mask_mode = SkyPriorMaskMode::None,
+                                              bool use_alpha_as_mask = false,
+                                              bool invert_masks = false,
+                                              float mask_threshold = 0.5f);
         ParallaxFitSummary fit_parallax_prior_from_views(const std::vector<ParallaxViewInput>& views);
 
         void render(const lfs::core::Camera& camera, lfs::core::Tensor& out,
@@ -113,7 +138,7 @@ namespace lfs::training {
 
         void backward_segment_and_ignore(const lfs::core::Camera& camera, const lfs::core::Tensor& gt_image,
                                          const lfs::core::Tensor& mask, float sky_photo_weight = 1.0f,
-                                         int erode_radius = 0);
+                                         int erode_radius = 0, bool segment_and_ignore = true);
 
         void step();
         void zero_grad();
@@ -159,6 +184,7 @@ namespace lfs::training {
         lfs::core::Tensor cubemap_values_;
         lfs::core::Tensor cubemap_grad_;
         lfs::core::Tensor sky_obs_count_;
+        std::uint64_t sky_obs_total_pixels_ = 0;
         bool has_sky_obs_gate_ = false;
     };
 

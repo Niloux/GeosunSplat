@@ -399,6 +399,32 @@ namespace lfs::training::background_sh {
         camera_ray(model, px, py, width, height, fx, fy, cx, cy, CameraDistortion<T>{}, dir);
     }
 
+    // Applies inverse rolling-shutter rotation exp(-s [w]x) to a camera-space ray before world_direction,
+    // matching rolling_shutter.cpp's SO(3) model R_w2c(s) = exp(s [w]x) R_w2c.
+    template <typename T>
+    LFS_SKY_HD void apply_rolling_shutter_ray(const T rot[3], const T s, T cam[3]) {
+        const T wx = -s * rot[0];
+        const T wy = -s * rot[1];
+        const T wz = -s * rot[2];
+        const T theta2 = wx * wx + wy * wy + wz * wz;
+        if (theta2 <= T(0))
+            return;
+        const T theta = std::sqrt(theta2);
+        const T a = theta < T(1e-4) ? (T(1) - theta2 / T(6)) : (std::sin(theta) / theta);
+        const T b = theta < T(1e-4) ? (T(0.5) - theta2 / T(24)) : ((T(1) - std::cos(theta)) / theta2);
+        // k x cam
+        const T kx = wy * cam[2] - wz * cam[1];
+        const T ky = wz * cam[0] - wx * cam[2];
+        const T kz = wx * cam[1] - wy * cam[0];
+        // k x (k x cam)
+        const T k2x = wy * kz - wz * ky;
+        const T k2y = wz * kx - wx * kz;
+        const T k2z = wx * ky - wy * kx;
+        cam[0] += a * kx + b * k2x;
+        cam[1] += a * ky + b * k2y;
+        cam[2] += a * kz + b * k2z;
+    }
+
     // world = R^T camera, R the rotation of the row-major world-to-camera matrix.
     template <typename T>
     LFS_SKY_HD void world_direction(const float* w2c, const T cam[3], T world[3]) {

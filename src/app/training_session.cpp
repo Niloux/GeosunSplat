@@ -8,6 +8,7 @@
 #include "core/checkpoint_format.hpp"
 #include "core/error.hpp"
 #include "core/path_utils.hpp"
+#include "core/skybox_shell.hpp"
 #include "core/tensor.hpp"
 #include "io/exporter.hpp"
 #include "io/loader.hpp"
@@ -51,6 +52,11 @@ namespace lfs::app {
                     LOG_WARN("Rolling shutter attach skipped on preview load: {}", res.error());
                 }
             }
+        }
+        std::filesystem::path skybox_sibling_path(const std::filesystem::path& foreground_path) {
+            const std::string stem = lfs::core::path_to_utf8(foreground_path.stem());
+            const std::string ext = lfs::core::path_to_utf8(foreground_path.extension());
+            return foreground_path.parent_path() / lfs::core::utf8_to_path(stem + "_background" + ext);
         }
     } // namespace
 
@@ -935,8 +941,12 @@ namespace lfs::app {
         return export_status_;
     }
 
-    std::optional<lfs::core::SplatData> TrainingSession::captureExportSnapshot(std::string& error_out) const {
+    std::optional<lfs::core::SplatData> TrainingSession::captureExportSnapshot(
+        std::string& error_out,
+        std::shared_ptr<const lfs::core::SkyboxSHSnapshot>* skybox_out) const {
         std::optional<lfs::core::SplatData> snapshot;
+        if (skybox_out)
+            skybox_out->reset();
         if (trainer_) {
             // Preserve lock order: render_mutex_ before model_access_mutex_.
             std::shared_lock<std::shared_mutex> rlock(trainer_->getRenderMutex());
@@ -950,6 +960,9 @@ namespace lfs::app {
             if (!st) {
                 error_out = lfs::format_for_developer(st.error());
                 return std::nullopt;
+            }
+            if (skybox_out && params_.optimization.bg_mode == lfs::core::param::BackgroundMode::Skybox) {
+                *skybox_out = trainer_->capture_skybox_snapshot_locked();
             }
             return snapshot;
         }
@@ -977,7 +990,8 @@ namespace lfs::app {
             export_thread_.join();
         }
 
-        auto snapshot = captureExportSnapshot(error_out);
+        std::shared_ptr<const lfs::core::SkyboxSHSnapshot> skybox_snap;
+        auto snapshot = captureExportSnapshot(error_out, &skybox_snap);
         if (!snapshot) {
             return false;
         }
@@ -988,7 +1002,7 @@ namespace lfs::app {
         }
 
         auto shared_snap = std::make_shared<lfs::core::SplatData>(std::move(*snapshot));
-        export_thread_ = std::jthread([this, path, shared_snap](std::stop_token stop_tok) {
+        export_thread_ = std::jthread([this, path, shared_snap, skybox_snap](std::stop_token stop_tok) {
             cudaSetDevice(0);
             lfs::io::PlySaveOptions opts;
             opts.output_path = path;
@@ -1002,13 +1016,29 @@ namespace lfs::app {
                 return !stop_tok.stop_requested();
             };
 
-            const auto res = lfs::io::save_ply(*shared_snap, opts);
+            auto res = lfs::io::save_ply(*shared_snap, opts);
+            std::filesystem::path bg_path;
+            if (res && skybox_snap && lfs::core::skybox_snapshot_is_non_black(*skybox_snap)) {
+                if (auto shell = lfs::core::build_skybox_shell_splat_data(*skybox_snap, shared_snap.get())) {
+                    bg_path = skybox_sibling_path(path);
+                    lfs::io::PlySaveOptions bg_opts = opts;
+                    bg_opts.output_path = bg_path;
+                    auto bg_res = lfs::io::save_ply(*shell, bg_opts);
+                    if (bg_res) {
+                        LOG_INFO("Exported skybox background: {}", lfs::core::path_to_utf8(bg_path));
+                    } else {
+                        res = std::move(bg_res);
+                    }
+                }
+            }
             std::lock_guard<std::mutex> lk(export_mutex_);
             export_status_.active = false;
             export_status_.progress = res ? 1.0f : 0.0f;
             if (res) {
                 export_status_.last_error = false;
                 export_status_.last_message = "已导出 PLY: " + lfs::core::path_to_utf8(path);
+                if (!bg_path.empty())
+                    export_status_.last_message += " (+ 天空背景)";
                 LOG_INFO("{}", export_status_.last_message);
             } else {
                 export_status_.last_error = true;
@@ -1036,7 +1066,8 @@ namespace lfs::app {
             export_thread_.join();
         }
 
-        auto snapshot = captureExportSnapshot(error_out);
+        std::shared_ptr<const lfs::core::SkyboxSHSnapshot> skybox_snap;
+        auto snapshot = captureExportSnapshot(error_out, &skybox_snap);
         if (!snapshot) {
             return false;
         }
@@ -1048,7 +1079,7 @@ namespace lfs::app {
 
         const int sog_iterations = params_.sog_iterations;
         auto shared_snap = std::make_shared<lfs::core::SplatData>(std::move(*snapshot));
-        export_thread_ = std::jthread([this, path, sog_iterations, shared_snap](std::stop_token stop_tok) {
+        export_thread_ = std::jthread([this, path, sog_iterations, shared_snap, skybox_snap](std::stop_token stop_tok) {
             cudaSetDevice(0);
             lfs::io::SogSaveOptions opts;
             opts.output_path = path;
@@ -1063,13 +1094,29 @@ namespace lfs::app {
                 return !stop_tok.stop_requested();
             };
 
-            const auto res = lfs::io::save_sog(*shared_snap, opts);
+            auto res = lfs::io::save_sog(*shared_snap, opts);
+            std::filesystem::path bg_path;
+            if (res && skybox_snap && lfs::core::skybox_snapshot_is_non_black(*skybox_snap)) {
+                if (auto shell = lfs::core::build_skybox_shell_splat_data(*skybox_snap, shared_snap.get())) {
+                    bg_path = skybox_sibling_path(path);
+                    lfs::io::SogSaveOptions bg_opts = opts;
+                    bg_opts.output_path = bg_path;
+                    auto bg_res = lfs::io::save_sog(*shell, bg_opts);
+                    if (bg_res) {
+                        LOG_INFO("Exported skybox background: {}", lfs::core::path_to_utf8(bg_path));
+                    } else {
+                        res = std::move(bg_res);
+                    }
+                }
+            }
             std::lock_guard<std::mutex> lk(export_mutex_);
             export_status_.active = false;
             export_status_.progress = res ? 1.0f : 0.0f;
             if (res) {
                 export_status_.last_error = false;
                 export_status_.last_message = "已导出 SOG: " + lfs::core::path_to_utf8(path);
+                if (!bg_path.empty())
+                    export_status_.last_message += " (+ 天空背景)";
                 LOG_INFO("{}", export_status_.last_message);
             } else {
                 export_status_.last_error = true;

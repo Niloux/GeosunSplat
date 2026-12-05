@@ -67,9 +67,16 @@ namespace lfs::training::kernels {
             return SegmentIgnoreBand::Ignore;
         }
 
+        __device__ __forceinline__ bool is_sky_pixel(const BackgroundShMask& mask, const size_t idx) {
+            if (mask.segment_and_ignore)
+                return classify_segment_and_ignore(mask, idx) == SegmentIgnoreBand::Sky;
+            return kept_share(mask, idx) < 0.5f;
+        }
+
         // Unit world direction of the ray through pixel idx and the basis there.
+        // Returns false when distorted unprojection failed to converge (out-of-FOV corner).
         template <int Degree>
-        __device__ __forceinline__ void pixel_basis_and_dir(const BackgroundShCamera& camera, const float* w2c,
+        __device__ __forceinline__ bool pixel_basis_and_dir(const BackgroundShCamera& camera, const float* w2c,
                                                             const size_t idx, float* basis, float* unit_world_dir) {
             const size_t w = static_cast<size_t>(camera.width);
             const int x = static_cast<int>(idx % w);
@@ -83,8 +90,15 @@ namespace lfs::training::kernels {
                 for (int i = 0; i < 4; ++i)
                     dist.tangential[i] = camera.tangential[i];
             }
+            bool ray_valid = true;
             sky::camera_ray<float>(camera.model, x, y, camera.width, camera.height,
-                                   camera.fx, camera.fy, camera.cx, camera.cy, dist, cam);
+                                   camera.fx, camera.fy, camera.cx, camera.cy, dist, cam, &ray_valid);
+            if (camera.has_rolling_shutter) {
+                const float extent = static_cast<float>(camera.rolling_shutter_rows ? camera.height : camera.width);
+                const float coord = static_cast<float>(camera.rolling_shutter_rows ? y : x);
+                const float s = (coord + 0.5f) / fmaxf(extent, 1.0f) - 0.5f;
+                sky::apply_rolling_shutter_ray<float>(camera.rolling_shutter_rot, s, cam);
+            }
             float world[3];
             sky::world_direction<float>(w2c, cam, world);
             const float inv = rsqrtf(fmaxf(world[0] * world[0] + world[1] * world[1] + world[2] * world[2], 1e-20f));
@@ -95,6 +109,7 @@ namespace lfs::training::kernels {
             unit_world_dir[1] = wy;
             unit_world_dir[2] = wz;
             sky::eval_basis<Degree, float>(wx, wy, wz, basis);
+            return ray_valid;
         }
 
         struct CubemapBilinearSample {
@@ -115,16 +130,11 @@ namespace lfs::training::kernels {
             const int iy = static_cast<int>(floorf(fy));
             const float wx = fx - static_cast<float>(ix);
             const float wy = fy - static_cast<float>(iy);
-            const int x0 = max(0, min(res - 1, ix));
-            const int x1 = max(0, min(res - 1, ix + 1));
-            const int y0 = max(0, min(res - 1, iy));
-            const int y1 = max(0, min(res - 1, iy + 1));
-            const int face_base = face * res * res;
             return {
-                .i00 = (face_base + y0 * res + x0) * 3,
-                .i10 = (face_base + y0 * res + x1) * 3,
-                .i01 = (face_base + y1 * res + x0) * 3,
-                .i11 = (face_base + y1 * res + x1) * 3,
+                .i00 = lfs::core::cubemap_face_texel_to_linear_base(face, ix, iy, res),
+                .i10 = lfs::core::cubemap_face_texel_to_linear_base(face, ix + 1, iy, res),
+                .i01 = lfs::core::cubemap_face_texel_to_linear_base(face, ix, iy + 1, res),
+                .i11 = lfs::core::cubemap_face_texel_to_linear_base(face, ix + 1, iy + 1, res),
                 .w00 = (1.0f - wx) * (1.0f - wy),
                 .w10 = wx * (1.0f - wy),
                 .w01 = (1.0f - wx) * wy,
@@ -154,7 +164,7 @@ namespace lfs::training::kernels {
             const int height,
             const size_t idx,
             const int erode_radius) {
-            if (classify_segment_and_ignore(mask, idx) != SegmentIgnoreBand::Sky)
+            if (!is_sky_pixel(mask, idx))
                 return false;
             if (erode_radius <= 0)
                 return true;
@@ -165,8 +175,7 @@ namespace lfs::training::kernels {
                 return false;
             const size_t w = static_cast<size_t>(width);
             const auto is_sky_at = [&](const int px, const int py) {
-                return classify_segment_and_ignore(mask, static_cast<size_t>(py) * w + static_cast<size_t>(px)) ==
-                       SegmentIgnoreBand::Sky;
+                return is_sky_pixel(mask, static_cast<size_t>(py) * w + static_cast<size_t>(px));
             };
             if (!is_sky_at(x - erode_radius, y) || !is_sky_at(x + erode_radius, y) ||
                 !is_sky_at(x, y - erode_radius) || !is_sky_at(x, y + erode_radius) ||
@@ -185,20 +194,7 @@ namespace lfs::training::kernels {
 
         __device__ __forceinline__ int cubemap_neighbor_texel_base(
             const int face, const int x, const int y, const int dx, const int dy, const int res) {
-            const int nx = x + dx;
-            const int ny = y + dy;
-            if (nx >= 0 && nx < res && ny >= 0 && ny < res)
-                return ((face * res + ny) * res + nx) * 3;
-            float dir[3];
-            lfs::core::cubemap_face_texel_to_dir(face, static_cast<float>(nx), static_cast<float>(ny), res, dir);
-            const float inv = rsqrtf(fmaxf(dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2], 1e-20f));
-            int nf = 0;
-            float u = 0.0f;
-            float v = 0.0f;
-            lfs::core::cubemap_dir_to_face_uv(dir[0] * inv, dir[1] * inv, dir[2] * inv, nf, u, v);
-            const int tx = max(0, min(res - 1, static_cast<int>(floorf(u * static_cast<float>(res)))));
-            const int ty = max(0, min(res - 1, static_cast<int>(floorf(v * static_cast<float>(res)))));
-            return ((nf * res + ty) * res + tx) * 3;
+            return lfs::core::cubemap_face_texel_to_linear_base(face, x + dx, y + dy, res);
         }
 
         template <int Degree>
@@ -306,7 +302,8 @@ namespace lfs::training::kernels {
                     continue;
                 float basis[K];
                 float world_dir[3];
-                pixel_basis_and_dir<Degree>(camera, shared_w2c, idx, basis, world_dir);
+                if (!pixel_basis_and_dir<Degree>(camera, shared_w2c, idx, basis, world_dir))
+                    continue;
                 CubemapBilinearSample cube_sample{};
                 if (use_cube)
                     cube_sample = cubemap_bilinear_sample(world_dir, cubemap_res);
@@ -366,13 +363,11 @@ namespace lfs::training::kernels {
             __shared__ float shared_coeffs[V];
             __shared__ float shared_w2c[12];
             __shared__ float partial[kWarps][V];
-            __shared__ int s_had_sky;
+            __shared__ int partial_sky_px[kWarps];
             for (int i = threadIdx.x; i < V; i += blockDim.x)
                 shared_coeffs[i] = coeffs[i];
             for (int i = threadIdx.x; i < 12; i += blockDim.x)
                 shared_w2c[i] = camera.world_to_camera[i];
-            if (threadIdx.x == 0)
-                s_had_sky = 0;
             __syncthreads();
 
             float acc[V];
@@ -385,16 +380,17 @@ namespace lfs::training::kernels {
             const size_t n = static_cast<size_t>(camera.width) * static_cast<size_t>(camera.height);
             const size_t stride = static_cast<size_t>(blockDim.x) * static_cast<size_t>(gridDim.x);
             const float sky_scale = sky_photo_weight / (3.0f * static_cast<float>(n));
-            bool thread_had_sky = false;
+            int thread_sky_px = 0;
             for (size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; idx < n; idx += stride) {
                 if (!is_sky_core(mask, camera.width, camera.height, idx, erode_radius))
                     continue;
-                thread_had_sky = true;
-                if (!(sky_photo_weight > 0.0f) || (gt_image_f32 == nullptr && gt_image_u8 == nullptr))
-                    continue;
                 float basis[K];
                 float world_dir[3];
-                pixel_basis_and_dir<Degree>(camera, shared_w2c, idx, basis, world_dir);
+                if (!pixel_basis_and_dir<Degree>(camera, shared_w2c, idx, basis, world_dir))
+                    continue;
+                ++thread_sky_px;
+                if (!(sky_photo_weight > 0.0f) || (gt_image_f32 == nullptr && gt_image_u8 == nullptr))
+                    continue;
                 CubemapBilinearSample cube_sample{};
                 if (use_cube)
                     cube_sample = cubemap_bilinear_sample(world_dir, cubemap_res);
@@ -423,11 +419,12 @@ namespace lfs::training::kernels {
                         acc[3 * k + c] = fmaf(g[c], basis[k], acc[3 * k + c]);
                 }
             }
-            if (thread_had_sky)
-                atomicOr(&s_had_sky, 1);
 
             const int lane = static_cast<int>(threadIdx.x) & 31;
             const int warp = static_cast<int>(threadIdx.x) >> 5;
+            const int warp_sky_px = lfs::core::warp_ops::warp_reduce_sum(thread_sky_px);
+            if (lane == 0)
+                partial_sky_px[warp] = warp_sky_px;
 #pragma unroll
             for (int i = 0; i < V; ++i) {
                 const float sum = lfs::core::warp_ops::warp_reduce_sum(acc[i]);
@@ -435,8 +432,14 @@ namespace lfs::training::kernels {
                     partial[warp][i] = sum;
             }
             __syncthreads();
-            if (threadIdx.x == 0 && s_had_sky != 0 && sky_obs_count != nullptr)
-                atomicAdd(sky_obs_count, 1);
+            if (threadIdx.x == 0 && sky_obs_count != nullptr) {
+                int block_sky_px = 0;
+#pragma unroll
+                for (int w = 0; w < kWarps; ++w)
+                    block_sky_px += partial_sky_px[w];
+                if (block_sky_px > 0)
+                    atomicAdd(sky_obs_count, block_sky_px);
+            }
             for (int i = threadIdx.x; i < V; i += blockDim.x) {
                 float sum = 0.0f;
 #pragma unroll
@@ -469,6 +472,10 @@ namespace lfs::training::kernels {
             const int c = i - 3 * k;
             const float c_val = s_param[i];
             float g = grad[i];
+            if (active_count != nullptr && adam.sky_obs_total_pixels > 0.0f) {
+                const float sky_frac = fmaxf(static_cast<float>(*active_count) / adam.sky_obs_total_pixels, 0.05f);
+                g /= sky_frac;
+            }
 
             if (adam.lambda_anc > 0.0f) {
                 const float anchor = c_init != nullptr ? c_init[i] : 0.0f;
@@ -494,7 +501,7 @@ namespace lfs::training::kernels {
                         if (deficit > 0.0f)
                             floor_sum = fmaf(-deficit, ym[k], floor_sum);
                     }
-                    if (adam.lambda_lower_soft > 0.0f && m >= kBackgroundShLowerCapStart) {
+                    if (adam.lambda_lower_soft > 0.0f && m < kBackgroundShLowerCapEnd) {
                         lower_sum = fmaf(raw - adam.lower_target, ym[k], lower_sum);
                     }
                 }
@@ -540,6 +547,10 @@ namespace lfs::training::kernels {
             const float val = state[i];
             const float inv_elems = 1.0f / static_cast<float>(elems);
             float g = grad[i];
+            if (active_count != nullptr && adam.sky_obs_total_pixels > 0.0f) {
+                const float sky_frac = fmaxf(static_cast<float>(*active_count) / adam.sky_obs_total_pixels, 0.05f);
+                g /= sky_frac;
+            }
             if (adam.lambda_l2 > 0.0f) {
                 g = fmaf(adam.lambda_l2 * inv_elems, val, g);
             }

@@ -346,6 +346,8 @@ namespace lfs::training {
         const BackgroundSH* getSkybox() const { return skybox_.get(); }
         // Thread-safe host snapshot of the learned skybox coefficients for viewport rendering.
         [[nodiscard]] std::shared_ptr<const lfs::core::SkyboxSHSnapshot> skybox_snapshot() const;
+        // Fresh snapshot captured directly from live skybox_ (caller must hold render/model locks and sync training stream).
+        [[nodiscard]] std::shared_ptr<const lfs::core::SkyboxSHSnapshot> capture_skybox_snapshot_locked() const;
         PPISP* getPPISP() const { return ppisp_.get(); }
         std::unique_ptr<PPISP> takePPISP() { return std::move(ppisp_); }
         std::unique_ptr<PPISPControllerPool> takePPISPControllerPool() { return std::move(ppisp_controller_pool_); }
@@ -446,6 +448,9 @@ namespace lfs::training {
         void release_training_transient_state_at_boundary();
 
         lfs::core::Tensor get_random_background_for_camera(int width, int height, int iteration, float power = 1.0f);
+        [[nodiscard]] float random_bg_power_for_camera(const lfs::core::Camera& camera,
+                                                       const lfs::core::Tensor& gt_image,
+                                                       const lfs::core::param::OptimizationParameters& opt);
 
         BackgroundSH& ensure_skybox();
         void publish_skybox_snapshot();
@@ -456,7 +461,8 @@ namespace lfs::training {
         // The learned sky behind `camera`. With a segment mask its kept pixels show the random background of
         // `iteration` instead, which keeps the object from turning transparent.
         lfs::core::Tensor get_skybox_background_for_camera(const lfs::core::Camera& camera, int iteration,
-                                                           const BackgroundSHMask* mask);
+                                                           const BackgroundSHMask* mask,
+                                                           float kept_bg_power = 1.0f);
 
         // Protected method for processing a single training step
         [[nodiscard]] lfs::Result<StepDisposition> train_step(

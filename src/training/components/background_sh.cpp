@@ -223,6 +223,9 @@ namespace lfs::training {
             const double fx, const double fy, const double cx, const double cy,
             const int model, const int width, const int height,
             const sky::CameraDistortion<double>& dist,
+            const std::array<double, 3>& rolling_shutter_rot,
+            const bool has_rolling_shutter,
+            const bool rolling_shutter_rows,
             const float* rgb_hwc, const UpFrame& frame,
             const uint8_t* mask_u8 = nullptr) {
             CameraBinSummary summary;
@@ -256,6 +259,12 @@ namespace lfs::training {
                         const double theta = std::acos(std::clamp(cam_dir[2], -1.0, 1.0));
                         if (theta >= fisheye_max_theta)
                             continue;
+                    }
+                    if (has_rolling_shutter && model != sky::kModelEquirectangular) {
+                        const double extent = static_cast<double>(rolling_shutter_rows ? height : width);
+                        const double coord = static_cast<double>(rolling_shutter_rows ? y : x);
+                        const double s = (coord + 0.5) / std::max(extent, 1.0) - 0.5;
+                        sky::apply_rolling_shutter_ray<double>(rolling_shutter_rot.data(), s, cam_dir);
                     }
                     const size_t px_idx = static_cast<size_t>(y) * static_cast<size_t>(width) + static_cast<size_t>(x);
                     const uint8_t mv = mask_u8 != nullptr ? mask_u8[px_idx] : 255;
@@ -768,6 +777,13 @@ namespace lfs::training {
             if (!undistorted) {
                 out.has_distortion = extract_camera_distortion(
                     camera, out.model, out.radial, out.tangential);
+                if (camera.rolling_shutter().has_value() && out.model != sky::kModelEquirectangular) {
+                    const auto& rs = *camera.rolling_shutter();
+                    out.has_rolling_shutter = true;
+                    out.rolling_shutter_rows = rs.readout_rows;
+                    for (int i = 0; i < 3; ++i)
+                        out.rolling_shutter_rot[i] = rs.rotation[i];
+                }
             }
             return out;
         }
@@ -875,7 +891,9 @@ namespace lfs::training {
                 dist.tangential[i] = v.tangential[i];
             summaries[idx] = bin_single_view(
                 v.rotation_w2c, {v.cam_center[0], v.cam_center[1], v.cam_center[2]},
-                v.fx, v.fy, v.cx, v.cy, v.model, v.width, v.height, dist, v.rgb_hwc.data(), frame, mask_ptr);
+                v.fx, v.fy, v.cx, v.cy, v.model, v.width, v.height, dist,
+                v.rolling_shutter_rot, v.has_rolling_shutter, v.rolling_shutter_rows,
+                v.rgb_hwc.data(), frame, mask_ptr);
         }
 
         const auto solved = solve_parallax_bins(summaries, frame, r_orb, degree_);
@@ -891,6 +909,7 @@ namespace lfs::training {
             cubemap_grad_.zero_();
         if (sky_obs_count_.is_valid())
             sky_obs_count_.zero_();
+        sky_obs_total_pixels_ = 0;
         has_sky_obs_gate_ = false;
         step_ = 0;
         closed_black_ = is_closed_black_state(full_values.data(), full_values.size(),
@@ -907,8 +926,11 @@ namespace lfs::training {
 
     ParallaxFitSummary BackgroundSH::fit_parallax_prior(
         const std::vector<std::shared_ptr<lfs::core::Camera>>& cameras,
-        const bool use_segment_sky_masks,
-        const bool use_alpha_as_mask) {
+        const SkyPriorMaskMode mask_mode,
+        const bool use_alpha_as_mask,
+        const bool invert_masks,
+        const float mask_threshold) {
+        const bool use_segment_sky_masks = mask_mode != SkyPriorMaskMode::None;
         struct CameraJob {
             std::filesystem::path image_path;
             std::filesystem::path mask_path;
@@ -920,6 +942,9 @@ namespace lfs::training {
             std::array<double, 6> radial{};
             std::array<double, 4> tangential{};
             bool has_distortion = false;
+            std::array<double, 3> rolling_shutter_rot{};
+            bool has_rolling_shutter = false;
+            bool rolling_shutter_rows = true;
         };
 
         std::vector<CameraJob> jobs;
@@ -958,6 +983,14 @@ namespace lfs::training {
             // Prepared undistortion decodes source pixels, so extract source distortion in both cases.
             job.has_distortion = extract_camera_distortion(
                 *cam, job.model, job.radial.data(), job.tangential.data());
+            if (!cam->is_undistort_prepared() && cam->rolling_shutter().has_value() &&
+                job.model != sky::kModelEquirectangular) {
+                const auto& rs = *cam->rolling_shutter();
+                job.has_rolling_shutter = true;
+                job.rolling_shutter_rows = rs.readout_rows;
+                for (int i = 0; i < 3; ++i)
+                    job.rolling_shutter_rot[i] = rs.rotation[i];
+            }
             for (size_t i = 0; i < 9; ++i)
                 job.r_w2c[i] = static_cast<double>(r_vec[i]);
             for (int j = 0; j < 3; ++j)
@@ -971,6 +1004,12 @@ namespace lfs::training {
         std::atomic<size_t> next_index{0};
         const size_t num_workers = std::min<size_t>(
             4, std::max<size_t>(1, std::min<size_t>(selected.size(), std::thread::hardware_concurrency())));
+
+        auto encode_prior_mask = [&](const float norm_val) -> uint8_t {
+            float v = invert_masks ? (1.0f - norm_val) : norm_val;
+            const bool keep = mask_threshold > 0.0f ? (v >= mask_threshold) : (v > 0.0f);
+            return keep ? uint8_t{255} : uint8_t{128};
+        };
 
         auto worker = [&]() {
             constexpr float kInv255 = 1.0f / 255.0f;
@@ -1000,6 +1039,9 @@ namespace lfs::training {
                     out.radial = job.radial;
                     out.tangential = job.tangential;
                     out.has_distortion = job.has_distortion;
+                    out.rolling_shutter_rot = job.rolling_shutter_rot;
+                    out.has_rolling_shutter = job.has_rolling_shutter;
+                    out.rolling_shutter_rows = job.rolling_shutter_rows;
                     out.width = w;
                     out.height = h;
                     out.rgb_hwc.resize(n_elems);
@@ -1019,8 +1061,19 @@ namespace lfs::training {
                                         const size_t src_idx =
                                             (static_cast<size_t>(my) * static_cast<size_t>(mw) + static_cast<size_t>(mx)) *
                                             static_cast<size_t>(mch);
+                                        uint8_t mv = mask_raw[src_idx];
+                                        if (mask_mode == SkyPriorMaskMode::Segment) {
+                                            float norm_v = static_cast<float>(mv) * kInv255;
+                                            if (mch >= 3) {
+                                                norm_v = (static_cast<float>(mask_raw[src_idx + 0]) +
+                                                          static_cast<float>(mask_raw[src_idx + 1]) +
+                                                          static_cast<float>(mask_raw[src_idx + 2])) *
+                                                         (kInv255 / 3.0f);
+                                            }
+                                            mv = encode_prior_mask(norm_v);
+                                        }
                                         out.mask_u8[static_cast<size_t>(y) * static_cast<size_t>(w) +
-                                                    static_cast<size_t>(x)] = mask_raw[src_idx];
+                                                    static_cast<size_t>(x)] = mv;
                                     }
                                 }
                             }
@@ -1043,8 +1096,12 @@ namespace lfs::training {
                                             (static_cast<size_t>(ay) * static_cast<size_t>(iw) + static_cast<size_t>(ax)) *
                                                 static_cast<size_t>(ich) +
                                             3;
+                                        uint8_t mv = img_raw[src_idx];
+                                        if (mask_mode == SkyPriorMaskMode::Segment) {
+                                            mv = encode_prior_mask(static_cast<float>(mv) * kInv255);
+                                        }
                                         out.mask_u8[static_cast<size_t>(y) * static_cast<size_t>(w) +
-                                                    static_cast<size_t>(x)] = img_raw[src_idx];
+                                                    static_cast<size_t>(x)] = mv;
                                     }
                                 }
                             }
@@ -1072,6 +1129,57 @@ namespace lfs::training {
                 t.join();
         }
         return fit_parallax_prior_from_views(decoded);
+    }
+
+    void BackgroundSH::render_snapshot(const lfs::core::SkyboxSHSnapshot& snapshot,
+                                       const lfs::core::Camera& camera,
+                                       SkyboxSnapshotGpuCache& cache,
+                                       Tensor& out) {
+        const auto view = sky_camera(camera);
+        const auto height = static_cast<size_t>(view.height);
+        const auto width = static_cast<size_t>(view.width);
+        const lfs::core::TensorShape shape{3, height, width};
+        const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
+        if (!out.is_valid() || out.device() != Device::CUDA || out.shape() != shape ||
+            out.dtype() != DataType::Float32 || !out.is_contiguous()) {
+            out = Tensor::empty(shape, Device::CUDA, DataType::Float32);
+        }
+        make_home(out, stream);
+        camera.world_view_transform().sync_to_stream(stream);
+
+        const int degree = std::clamp(snapshot.degree, 0, kMaxDegree);
+        const size_t k = static_cast<size_t>(coefficient_count(degree));
+        const int cube_res = (snapshot.cubemap_res > 0 &&
+                              snapshot.cubemap_res <= kMaxCubemapRes &&
+                              snapshot.cubemap_residual.size() ==
+                                  size_t{6} * static_cast<size_t>(snapshot.cubemap_res) *
+                                      static_cast<size_t>(snapshot.cubemap_res) * size_t{3})
+                                 ? snapshot.cubemap_res
+                                 : 0;
+        const bool need_upload = cache.revision != snapshot.revision ||
+                                 cache.degree != degree ||
+                                 cache.cubemap_res != cube_res ||
+                                 !cache.coeffs_gpu.is_valid() ||
+                                 cache.coeffs_gpu.stream() != stream ||
+                                 (cube_res > 0 && (!cache.cubemap_gpu.is_valid() ||
+                                                   cache.cubemap_gpu.stream() != stream));
+        if (need_upload) {
+            std::vector<float> coeffs(snapshot.coeffs.begin(), snapshot.coeffs.begin() + 3 * k);
+            cache.coeffs_gpu = Tensor::from_vector(coeffs, {k, 3}, Device::CUDA);
+            if (cube_res > 0) {
+                const auto r = static_cast<size_t>(cube_res);
+                cache.cubemap_gpu = Tensor::from_vector(snapshot.cubemap_residual, {6, r, r, 3}, Device::CUDA);
+            } else {
+                cache.cubemap_gpu = {};
+            }
+            cache.revision = snapshot.revision;
+            cache.degree = degree;
+            cache.cubemap_res = cube_res;
+        }
+        kernels::launch_background_sh_forward(
+            cache.coeffs_gpu.ptr<float>(), degree, view, kernels::BackgroundShMask{},
+            nullptr, out.ptr<float>(), stream,
+            cube_res > 0 ? cache.cubemap_gpu.ptr<float>() : nullptr, cube_res);
     }
 
     void BackgroundSH::render(const lfs::core::Camera& camera, Tensor& out, const BackgroundSHMask* mask,
@@ -1145,7 +1253,7 @@ namespace lfs::training {
 
     void BackgroundSH::backward_segment_and_ignore(const lfs::core::Camera& camera, const Tensor& gt_image,
                                                    const Tensor& mask, const float sky_photo_weight,
-                                                   const int erode_radius) {
+                                                   const int erode_radius, const bool segment_and_ignore) {
         const auto view = sky_camera(camera);
         const auto height = static_cast<size_t>(view.height);
         const auto width = static_cast<size_t>(view.width);
@@ -1167,8 +1275,9 @@ namespace lfs::training {
             sky_obs_count_ = Tensor::zeros({1}, Device::CUDA, DataType::Int32);
         make_home(sky_obs_count_, stream);
         has_sky_obs_gate_ = true;
+        sky_obs_total_pixels_ += static_cast<std::uint64_t>(width) * static_cast<std::uint64_t>(height);
         const Tensor gt_in = contiguous_on(gt_image, stream);
-        const BackgroundSHMask mask_desc{.mask = mask, .segment_and_ignore = true};
+        const BackgroundSHMask mask_desc{.mask = mask, .segment_and_ignore = segment_and_ignore};
         Tensor mask_storage;
         const auto kernel_mask = sky_mask(&mask_desc, height, width, mask_storage, stream);
         if (!kernel_mask.mask_f32 && !kernel_mask.mask_u8)
@@ -1189,6 +1298,9 @@ namespace lfs::training {
         const double bc2 = 1.0 - std::pow(static_cast<double>(config_.beta2), static_cast<double>(step_));
         const float bc1_rcp = static_cast<float>(1.0 / bc1);
         const float bc2_sqrt_rcp = static_cast<float>(1.0 / std::sqrt(bc2));
+        const float obs_total = (has_sky_obs_gate_ && sky_obs_total_pixels_ > 0)
+                                    ? static_cast<float>(sky_obs_total_pixels_)
+                                    : 0.0f;
         const kernels::BackgroundShAdam adam{
             .lr_dc = config_.lr_dc,
             .lr_rest = config_.lr_rest,
@@ -1202,7 +1314,8 @@ namespace lfs::training {
             .lambda_floor = closed_black_ ? 0.0f : config_.lambda_floor,
             .floor_min = config_.floor_min,
             .lambda_lower_soft = closed_black_ ? 0.0f : config_.lambda_lower_soft,
-            .lower_target = config_.lower_target};
+            .lower_target = config_.lower_target,
+            .sky_obs_total_pixels = obs_total};
         const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
         make_home(values_, stream);
         make_home(grad_, stream);
@@ -1232,11 +1345,13 @@ namespace lfs::training {
                 .lambda_l2 = config_.lambda_cube_l2,
                 .lambda_lap = config_.lambda_cube_lap,
                 .min_val = -1.0f,
-                .max_val = 4.0f};
+                .max_val = 4.0f,
+                .sky_obs_total_pixels = obs_total};
             kernels::launch_background_cubemap_adam(
                 cubemap_values_.ptr<float>(), cubemap_grad_.ptr<float>(), cubemap_res_,
                 cube_adam, stream, active_count);
         }
+        sky_obs_total_pixels_ = 0;
         has_sky_obs_gate_ = false;
     }
 
@@ -1252,6 +1367,7 @@ namespace lfs::training {
             make_home(sky_obs_count_, stream);
             sky_obs_count_.zero_();
         }
+        sky_obs_total_pixels_ = 0;
         has_sky_obs_gate_ = false;
     }
 
@@ -1265,6 +1381,7 @@ namespace lfs::training {
             cubemap_grad_.zero_();
         if (sky_obs_count_.is_valid())
             sky_obs_count_.zero_();
+        sky_obs_total_pixels_ = 0;
         has_sky_obs_gate_ = false;
         c_init_ = Tensor::zeros({k, 3}, Device::CUDA, DataType::Float32);
         up_axis_ = kDefaultUpAxis;
@@ -1501,6 +1618,7 @@ namespace lfs::training {
             sky_obs_count_.zero_();
         else
             sky_obs_count_ = Tensor::zeros({1}, Device::CUDA, DataType::Int32);
+        sky_obs_total_pixels_ = 0;
         has_sky_obs_gate_ = false;
     }
 

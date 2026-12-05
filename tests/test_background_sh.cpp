@@ -484,6 +484,22 @@ TEST(BackgroundShTest, SegmentAndIgnoreBackwardLearnsSkyAndIgnoresZeroBand) {
         }
     }
 
+    // Same SegmentAndIgnore check with a normalized Float32 mask (as produced by pipelined_mask_ / load_and_get_mask).
+    const Tensor mask_f32_t = mask_t.to(DataType::Float32) * (1.0f / 255.0f);
+    const BackgroundSHMask seg_ignore_mask_f32{.mask = mask_f32_t, .segment_and_ignore = true};
+    Tensor rendered_f32;
+    sky_bg.render(*cam, rendered_f32, &seg_ignore_mask_f32, kept_bg);
+    const auto rendered_f32_vec = rendered_f32.cpu().to_vector();
+    for (size_t p = 0; p < n; ++p) {
+        if (mask_u8[p] == 255) {
+            for (size_t c = 0; c < 3; ++c)
+                EXPECT_NEAR(rendered_f32_vec[c * n + p], kept_bg_vec[c * n + p], 1e-6f);
+        } else {
+            for (size_t c = 0; c < 3; ++c)
+                EXPECT_NEAR(rendered_f32_vec[c * n + p], static_cast<float>(std::max(raw[c * n + p], 0.0)), 1e-5f);
+        }
+    }
+
     sky_bg.zero_grad();
     sky_bg.backward_segment_and_ignore(*cam, gt_t, mask_t, static_cast<float>(kSkyPhotoWeight));
     const auto grad = sky_bg.grad().to_vector();
@@ -929,4 +945,138 @@ TEST(BackgroundShTest, NativeFisheyeRaysMatchGsplatDistortionModel) {
     const auto prior_summary = fisheye_prior.fit_parallax_prior_from_views(views);
     EXPECT_FALSE(prior_summary.closed_scene);
     EXPECT_FALSE(fisheye_prior.is_closed_black());
+}
+
+TEST(BackgroundShTest, LowerCapSoftAnchorPullsNadirNotZenith) {
+    // Z-up scene: zenith is +Z, nadir is -Z. Start with bright sky everywhere (0.85).
+    BackgroundSHConfig cfg{};
+    cfg.lambda_anc = 0.0f;
+    cfg.lambda_lap = 0.0f;
+    cfg.lambda_floor = 0.0f;
+    cfg.lambda_lower_soft = 0.05f;
+    cfg.lower_target = 0.20f;
+    cfg.cubemap_res = 0;
+
+    BackgroundSH sky_bg(3, cfg);
+    const float init_dc = static_cast<float>((0.85 - sky::kColorOffset) / 0.28209479177387814);
+    std::vector<float> coeffs(48, 0.0f);
+    coeffs[0] = coeffs[1] = coeffs[2] = init_dc;
+    sky_bg.set_coefficient_values(coeffs);
+    sky_bg.set_prior_anchor(coeffs, {0.0f, 0.0f, 1.0f});
+
+    for (int s = 0; s < 120; ++s) {
+        sky_bg.zero_grad();
+        sky_bg.step();
+    }
+    const auto vals = sky_bg.coefficient_values();
+    auto eval_dir = [&](const float dx, const float dy, const float dz) {
+        float rgb[3];
+        lfs::core::eval_skybox_sh_rgb_raw(vals.data(), 3, dx, dy, dz, rgb);
+        return rgb[0];
+    };
+    const float zenith_r = eval_dir(0.0f, 0.0f, 1.0f);
+    const float nadir_r = eval_dir(0.0f, 0.0f, -1.0f);
+    EXPECT_LT(nadir_r, 0.55f);
+    EXPECT_GT(zenith_r, 0.80f);
+}
+
+TEST(BackgroundShTest, SegmentModeBackwardAndSnapshotRenderWork) {
+    const auto cam = make_camera(test_rot());
+    const auto dirs = host_directions(*cam);
+    const size_t n = dirs.size();
+
+    BackgroundSH sky_bg(3, {.cubemap_res = 0});
+    std::vector<uint8_t> mask_u8(n, 255); // Keep foreground
+    std::vector<float> gt(3 * n, 0.1f);
+    for (size_t p = 0; p < n; ++p) {
+        if ((p % 3) == 0) {
+            mask_u8[p] = 0; // Sky/background in MaskMode::Segment
+            gt[0 * n + p] = 0.30f;
+            gt[1 * n + p] = 0.65f;
+            gt[2 * n + p] = 0.95f;
+        }
+    }
+    const Tensor gt_t = Tensor::from_vector(
+        gt, {3, static_cast<size_t>(kH), static_cast<size_t>(kW)}, Device::CUDA);
+    const Tensor mask_t = Tensor::from_vector(
+                              std::vector<int>(mask_u8.begin(), mask_u8.end()),
+                              {static_cast<size_t>(kH), static_cast<size_t>(kW)}, Device::CUDA)
+                              .to(DataType::UInt8);
+
+    for (int step = 0; step < 60; ++step) {
+        sky_bg.zero_grad();
+        sky_bg.backward_segment_and_ignore(*cam, gt_t, mask_t, 1.0f, 0, /*segment_and_ignore=*/false);
+        sky_bg.step();
+    }
+
+    lfs::core::SkyboxSHSnapshot snap;
+    snap.degree = sky_bg.degree();
+    snap.revision = 1;
+    const auto coeffs = sky_bg.coefficient_values();
+    std::copy_n(coeffs.begin(), std::min(coeffs.size(), snap.coeffs.size()), snap.coeffs.begin());
+    snap.up_axis = sky_bg.up_axis();
+
+    BackgroundSH::SkyboxSnapshotGpuCache cache;
+    Tensor snap_render, live_render;
+    BackgroundSH::render_snapshot(snap, *cam, cache, snap_render);
+    sky_bg.render(*cam, live_render);
+    const auto snap_v = snap_render.cpu().to_vector();
+    const auto live_v = live_render.cpu().to_vector();
+    ASSERT_EQ(snap_v.size(), live_v.size());
+    for (size_t i = 0; i < snap_v.size(); ++i)
+        EXPECT_NEAR(snap_v[i], live_v[i], 1e-6f);
+
+    // Sky pixels (mask==0) learned toward blue [0.30, 0.65, 0.95] rather than foreground [0.1, 0.1, 0.1].
+    EXPECT_GT(live_v[2 * n + 0], live_v[0 * n + 0] + 0.20f);
+}
+
+TEST(BackgroundShTest, CubemapBilinearSamplingWrapsAcrossFaceSeams) {
+    constexpr int R = 4;
+    std::vector<float> cube(6 * R * R * 3, 0.0f);
+    // Set face 0 (+X) top-left edge texel (x=0, y=1) to +0.4 and its neighbor across the -Z edge
+    // on face 5 (-Z) right edge (x=R-1, y=1) to +0.4 as well; center of face 0 stays 0.
+    // Specifically test an edge point between face 0 (+X) and face 4 (+Z): direction (1, 0, 1)/sqrt(2)
+    // has u = 0.0 on face 0 (+X, sc=-z) and u = 1.0 on face 4 (+Z, sc=x).
+    const int base_f0 = ((0 * R + 1) * R + 0) * 3;
+    const int base_f4 = ((4 * R + 1) * R + (R - 1)) * 3;
+    cube[base_f0 + 0] = 0.2f;
+    cube[base_f4 + 0] = 0.8f;
+
+    // Slightly inside face 0 near its seam with face 4 (u -> 0+):
+    // fx = u*R - 0.5 < 0, so ix = -1 wraps onto face 4's (R-1) texel rather than clamping to face 0's texel 0.
+    const float inv_s = 1.0f / std::sqrt(1.0f + 0.999f * 0.999f + 0.25f * 0.25f);
+    float delta[3]{};
+    lfs::core::eval_skybox_cubemap_bilinear(cube.data(), R, 1.0f * inv_s, 0.25f * inv_s, 0.999f * inv_s, delta);
+    // With cross-face wrapping, value blends between face 4 (~0.8) and face 0 (~0.2), so > 0.35.
+    EXPECT_GT(delta[0], 0.35f);
+    EXPECT_LT(delta[0], 0.65f);
+}
+
+TEST(BackgroundShTest, RollingShutterRotatesSkyRays) {
+    auto cam = make_camera(test_rot(), 32, 32);
+    lfs::core::RollingShutterMotion motion;
+    motion.readout_rows = true;
+    motion.rotation = {0.0f, 0.08f, 0.0f};
+    motion.displacement = {0.0f, 0.0f, 0.0f};
+    cam->set_rolling_shutter(motion);
+
+    BackgroundSH sky_bg(3, {.cubemap_res = 0});
+    std::vector<float> coeffs(48, 0.0f);
+    coeffs[3 * 3 + 0] = 0.9f; // Linear X gradient (Y_3 = -C1 * x)
+    sky_bg.set_coefficient_values(coeffs);
+
+    Tensor rs_img;
+    sky_bg.render(*cam, rs_img);
+
+    cam->set_rolling_shutter(std::nullopt);
+    Tensor gs_img;
+    sky_bg.render(*cam, gs_img);
+
+    const auto rs_v = rs_img.cpu().to_vector();
+    const auto gs_v = gs_img.cpu().to_vector();
+    // Top row (s < 0) and bottom row (s > 0) shift in opposite directions relative to global shutter.
+    const float top_diff = rs_v[0 * 32 + 16] - gs_v[0 * 32 + 16];
+    const float bot_diff = rs_v[31 * 32 + 16] - gs_v[31 * 32 + 16];
+    EXPECT_GT(std::abs(top_diff), 1e-3f);
+    EXPECT_LT(top_diff * bot_diff, 0.0f);
 }

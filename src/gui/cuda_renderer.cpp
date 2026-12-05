@@ -120,6 +120,7 @@ namespace lfs::gui {
         cached_pc_colors_cuda_ = lfs::core::Tensor();
         bg_color_ = lfs::core::Tensor();
         bg_image_ = lfs::core::Tensor();
+        skybox_cache_ = {};
 
         if (viewer_stream_ != nullptr) {
             cudaStreamDestroy(viewer_stream_);
@@ -311,17 +312,11 @@ namespace lfs::gui {
             lfs::core::Tensor sky_bg;
             if (settings.display_mode == DisplayMode::RGB &&
                 settings.show_skybox &&
-                trainer != nullptr &&
-                trainer->getSkybox() != nullptr) {
-                const auto* sky = trainer->getSkybox();
-                const lfs::core::TensorShape bg_shape{3UL, static_cast<size_t>(height), static_cast<size_t>(width)};
-                if (!bg_image_.is_valid() || bg_image_.shape() != bg_shape || bg_image_.stream() != viewer_stream_) {
-                    bg_image_ = lfs::core::Tensor::empty(bg_shape, lfs::core::Device::CUDA, lfs::core::DataType::Float32);
-                    if (bg_image_.stream() != viewer_stream_)
-                        bg_image_.set_stream(viewer_stream_);
+                trainer != nullptr) {
+                if (const auto sky_snap = trainer->skybox_snapshot()) {
+                    lfs::training::BackgroundSH::render_snapshot(*sky_snap, cam, skybox_cache_, bg_image_);
+                    sky_bg = bg_image_;
                 }
-                sky->render(cam, bg_image_);
-                sky_bg = bg_image_;
             }
 
             lfs::training::GsplatRenderMode mode = lfs::training::GsplatRenderMode::RGB;
@@ -859,16 +854,11 @@ namespace lfs::gui {
                 }
 
                 lfs::core::Tensor sky_bg;
-                if (settings.show_skybox && tr != nullptr && tr->getSkybox() != nullptr) {
-                    const auto* sky = tr->getSkybox();
-                    const lfs::core::TensorShape bg_shape{3UL, static_cast<size_t>(h), static_cast<size_t>(w)};
-                    if (!bg_image_.is_valid() || bg_image_.shape() != bg_shape || bg_image_.stream() != viewer_stream_) {
-                        bg_image_ = lfs::core::Tensor::empty(bg_shape, lfs::core::Device::CUDA, lfs::core::DataType::Float32);
-                        if (bg_image_.stream() != viewer_stream_)
-                            bg_image_.set_stream(viewer_stream_);
+                if (settings.show_skybox && tr != nullptr) {
+                    if (const auto sky_snap = tr->skybox_snapshot()) {
+                        lfs::training::BackgroundSH::render_snapshot(*sky_snap, render_cam, skybox_cache_, bg_image_);
+                        sky_bg = bg_image_;
                     }
-                    sky->render(render_cam, bg_image_);
-                    sky_bg = bg_image_;
                 }
 
                 const bool use_sb = settings.enable_sb && mdl.has_spherical_beta();

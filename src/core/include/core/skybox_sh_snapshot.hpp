@@ -139,6 +139,32 @@ namespace lfs::core {
         }
     }
 
+    // Maps cubemap face texel coordinates (tx, ty) (possibly -1 or res across borders) to a linear [6, res, res, 3]
+    // channel-0 base index, wrapping across cube face edges onto the matching neighbor face texel.
+    LFS_SH_HD int cubemap_face_texel_to_linear_base(
+        const int face,
+        const int tx,
+        const int ty,
+        const int res) noexcept {
+        if (tx >= 0 && tx < res && ty >= 0 && ty < res) {
+            return ((face * res + ty) * res + tx) * 3;
+        }
+        float dir[3];
+        cubemap_face_texel_to_dir(face, static_cast<float>(tx), static_cast<float>(ty), res, dir);
+        const float n2 = dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2];
+        const float inv = 1.0f / sqrtf(n2 > 1e-20f ? n2 : 1e-20f);
+        int nf = 0;
+        float u = 0.0f;
+        float v = 0.0f;
+        cubemap_dir_to_face_uv(dir[0] * inv, dir[1] * inv, dir[2] * inv, nf, u, v);
+        const auto clamp_idx = [res](const int idx) noexcept {
+            return idx < 0 ? 0 : (idx >= res ? res - 1 : idx);
+        };
+        const int cx = clamp_idx(static_cast<int>(floorf(u * static_cast<float>(res))));
+        const int cy = clamp_idx(static_cast<int>(floorf(v * static_cast<float>(res))));
+        return ((nf * res + cy) * res + cx) * 3;
+    }
+
     // Evaluates bilinearly interpolated RGB residual from [6, res, res, 3] cubemap at unit direction (x, y, z).
     LFS_SH_HD void eval_skybox_cubemap_bilinear(
         const float* cube,
@@ -162,18 +188,10 @@ namespace lfs::core {
         const int iy = static_cast<int>(floorf(fy));
         const float wx = fx - static_cast<float>(ix);
         const float wy = fy - static_cast<float>(iy);
-        const auto clamp_idx = [res](const int idx) noexcept {
-            return idx < 0 ? 0 : (idx >= res ? res - 1 : idx);
-        };
-        const int x0 = clamp_idx(ix);
-        const int x1 = clamp_idx(ix + 1);
-        const int y0 = clamp_idx(iy);
-        const int y1 = clamp_idx(iy + 1);
-        const int face_base = face * res * res;
-        const int i00 = (face_base + y0 * res + x0) * 3;
-        const int i10 = (face_base + y0 * res + x1) * 3;
-        const int i01 = (face_base + y1 * res + x0) * 3;
-        const int i11 = (face_base + y1 * res + x1) * 3;
+        const int i00 = cubemap_face_texel_to_linear_base(face, ix, iy, res);
+        const int i10 = cubemap_face_texel_to_linear_base(face, ix + 1, iy, res);
+        const int i01 = cubemap_face_texel_to_linear_base(face, ix, iy + 1, res);
+        const int i11 = cubemap_face_texel_to_linear_base(face, ix + 1, iy + 1, res);
         const float w00 = (1.0f - wx) * (1.0f - wy);
         const float w10 = wx * (1.0f - wy);
         const float w01 = (1.0f - wx) * wy;

@@ -11,6 +11,7 @@
 #include "core/point_cloud.hpp"
 #include "core/splat_data.hpp"
 #include "core/tensor.hpp"
+#include "training/components/background_sh.hpp"
 
 #include <cuda_runtime.h>
 #include <d3d11.h>
@@ -245,6 +246,7 @@ namespace lfs::gui {
         cudaStream_t viewer_stream_ = nullptr;
         lfs::core::Tensor bg_color_;
         lfs::core::Tensor bg_image_;
+        lfs::training::BackgroundSH::SkyboxSnapshotGpuCache skybox_cache_;
         std::array<float, 3> cached_bg_rgb_{-1.0f, -1.0f, -1.0f};
 
         unsigned long long* d_pc_zbuffer_ = nullptr;

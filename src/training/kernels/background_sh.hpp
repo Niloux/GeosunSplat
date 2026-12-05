@@ -22,6 +22,9 @@ namespace lfs::training::kernels {
         float radial[6]{};
         float tangential[4]{};
         bool has_distortion = false;
+        float rolling_shutter_rot[3]{};
+        bool has_rolling_shutter = false;
+        bool rolling_shutter_rows = true;
     };
 
     // A photometric mask [H, W]: pixels it keeps show the kept background instead of the sky, and the sky learns only
@@ -33,9 +36,11 @@ namespace lfs::training::kernels {
     };
 
     inline constexpr int kBackgroundShFloorSamples = 64;
-    // Lower-hemisphere cap (el < -20 deg) slice inside the 64-point Fibonacci sphere (z_43 = -0.3594 = sin(-21.1 deg)).
-    inline constexpr int kBackgroundShLowerCapStart = 43;
-    inline constexpr int kBackgroundShLowerCapCount = kBackgroundShFloorSamples - kBackgroundShLowerCapStart;
+    // Lower-hemisphere cap (el < -20 deg) slice inside the 64-point Fibonacci sphere.
+    // build_sphere_floor_basis sweeps z from -1 (nadir, m=0) to +1 (zenith, m=63),
+    // so m in [0, 21) covers z <= -0.3594 = sin(-21.1 deg).
+    inline constexpr int kBackgroundShLowerCapEnd = 21;
+    inline constexpr int kBackgroundShLowerCapCount = kBackgroundShLowerCapEnd;
 
     struct BackgroundShAdam {
         float lr_dc = 0.0f;
@@ -51,6 +56,7 @@ namespace lfs::training::kernels {
         float floor_min = 0.05f;
         float lambda_lower_soft = 0.0f;
         float lower_target = 0.20f;
+        float sky_obs_total_pixels = 0.0f;
     };
 
     struct BackgroundCubemapAdam {
@@ -64,6 +70,7 @@ namespace lfs::training::kernels {
         float lambda_lap = 0.08f;
         float min_val = -1.0f;
         float max_val = 4.0f;
+        float sky_obs_total_pixels = 0.0f;
     };
 
     // out [3, H, W] = max(0.5 + sum_k coeffs[k] Y_k + cubemap(d), 0) per channel, coeffs [K, 3] for degree 0..3.
