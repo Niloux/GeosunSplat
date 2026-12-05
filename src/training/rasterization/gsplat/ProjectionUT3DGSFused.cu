@@ -131,7 +131,7 @@ namespace gsplat_lfs {
             const float* const vm0 = viewmats0 + cid * 16;
             const float* const vm1 = (kRollingShutter && viewmats1 != nullptr) ? (viewmats1 + cid * 16) : nullptr;
             auto* const rs_ptr = new (s_rs_storage) RollingShutterParameters(vm0, vm1);
-            const ShutterPose mid_pose = interpolate_shutter_pose(0.5f, *rs_ptr);
+            const ShutterPose mid_pose = interpolate_shutter_pose(vm1 != nullptr ? 0.5f : 0.0f, *rs_ptr);
             new (s_pose_storage) ShutterPose(mid_pose);
 
             const vec2 focal_length = {Ks[cid * 9 + 0], Ks[cid * 9 + 4]};

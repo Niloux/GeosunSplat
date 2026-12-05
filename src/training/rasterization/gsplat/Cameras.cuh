@@ -275,13 +275,31 @@ inline __device__ auto interpolate_shutter_pose(
     RollingShutterParameters const& rolling_shutter_parameters) -> ShutterPose {
     auto const t_start = rolling_shutter_parameters.t_start;
     auto const q_start = rolling_shutter_parameters.q_start;
+    if (relative_frame_time == 0.0f) {
+        return {t_start, q_start};
+    }
     auto const t_end = rolling_shutter_parameters.t_end;
-    auto const q_end = rolling_shutter_parameters.q_end;
-    // Interpolate a pose linearly for a relative frame time
-    auto const t_rs =
-        (1.f - relative_frame_time) * t_start + relative_frame_time * t_end;
-    auto const q_rs = glm::slerp(q_start, q_end, relative_frame_time);
-    return ShutterPose{t_rs, q_rs};
+    auto q_end = rolling_shutter_parameters.q_end;
+    const float cosine = glm::dot(q_start, q_end);
+    if (cosine < 0.0f) {
+        q_end = -q_end;
+    }
+
+    const auto translation = t_start + relative_frame_time * (t_end - t_start);
+    // Fast float sine can change the quaternion norm abruptly between readout lines.
+    // Interpolate nearby rotations without trigonometry and normalize both paths.
+    if (fabsf(cosine) > 0.9995f) {
+        const auto rotation = glm::normalize(q_start + relative_frame_time * (q_end - q_start));
+        return {translation, rotation};
+    }
+
+    const double angle = ::acos(static_cast<double>(fabsf(cosine)));
+    const double time = relative_frame_time;
+    const float start_weight = static_cast<float>(::sin((1.0 - time) * angle));
+    const float end_weight = static_cast<float>(::sin(time * angle));
+    // Normalization cancels the common Slerp denominator sin(angle).
+    const auto rotation = glm::normalize(start_weight * q_start + end_weight * q_end);
+    return {translation, rotation};
 }
 
 template <class DerivedCameraModel>
@@ -379,10 +397,9 @@ struct BaseCameraModel {
         uint32_t start_iter = 0;
 
         if (init_relative_time >= 0.f) {
-            auto const t_init = (1.f - init_relative_time) * t_start + init_relative_time * t_end;
-            auto const q_init = glm::slerp(q_start, q_end, init_relative_time);
+            const auto pose = interpolate_shutter_pose(init_relative_time, rolling_shutter_parameters);
             auto const proj_init = derived->camera_ray_to_image_point(
-                glm::rotate(q_init, world_point) + t_init, margin_factor);
+                glm::rotate(pose.q, world_point) + pose.t, margin_factor);
             if (proj_init.valid_flag) {
                 image_points_rs_prev = proj_init.imagePoint;
                 prev_t = init_relative_time;
@@ -426,12 +443,9 @@ struct BaseCameraModel {
             }
             prev_t = relative_frame_time;
 
-            auto const t_rs = (1.f - relative_frame_time) * t_start +
-                              relative_frame_time * t_end;
-            auto const q_rs = glm::slerp(q_start, q_end, relative_frame_time);
-
+            const auto pose = interpolate_shutter_pose(relative_frame_time, rolling_shutter_parameters);
             auto const projection_rs = derived->camera_ray_to_image_point(
-                glm::rotate(q_rs, world_point) + t_rs, margin_factor);
+                glm::rotate(pose.q, world_point) + pose.t, margin_factor);
             image_points_rs_prev = projection_rs.imagePoint;
         }
         if (out_relative_time != nullptr) {

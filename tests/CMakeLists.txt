@@ -677,6 +677,16 @@ set_tests_properties(lichtfeld_tls_distrust_tests PROPERTIES
 )
 
 if(BUILD_TRAINING_TESTS OR BUILD_TESTS)
+    add_executable(rolling_shutter_pose_cuda_test test_rolling_shutter_pose_cuda.cu)
+    set_target_properties(rolling_shutter_pose_cuda_test PROPERTIES CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED ON)
+    target_compile_definitions(rolling_shutter_pose_cuda_test PRIVATE GLM_FORCE_CUDA)
+    target_compile_options(rolling_shutter_pose_cuda_test PRIVATE --use_fast_math --expt-relaxed-constexpr)
+    target_include_directories(rolling_shutter_pose_cuda_test PRIVATE
+        ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/src/core/include)
+    target_link_libraries(rolling_shutter_pose_cuda_test PRIVATE CUDA::cudart glm::glm)
+    add_test(NAME RollingShutterPoseCuda COMMAND rolling_shutter_pose_cuda_test)
+    set_tests_properties(RollingShutterPoseCuda PROPERTIES LABELS "fast;gpu" SKIP_RETURN_CODE 77 TIMEOUT 30)
+
     add_executable(gsplat_tests test_main.cpp test_gsplat_rasterizer.cpp)
     target_compile_features(gsplat_tests PRIVATE cxx_std_23)
     target_include_directories(gsplat_tests PRIVATE
