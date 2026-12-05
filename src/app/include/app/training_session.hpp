@@ -118,6 +118,7 @@ namespace lfs::app {
         LoadCompletion consumeCompletedLoad();
         LoadingStatus loadingStatus() const;
         bool isLoading() const;
+        bool needsDatasetReload() const noexcept;
 
         bool startTraining(std::string& error_out);
         void pauseTraining();
@@ -193,6 +194,28 @@ namespace lfs::app {
             bool update_params = false;
         };
 
+        struct DatasetLoadFingerprint {
+            std::filesystem::path data_path;
+            std::string images;
+            int resize_factor = -1;
+            int max_width = 3840;
+            int min_track_length = 0;
+            std::string centralize_dataset;
+            int test_every = 8;
+            bool load_masks = false;
+            bool load_depths = false;
+            bool load_normals = false;
+            bool depth_auto_generate = true;
+            bool normal_auto_generate = true;
+            bool holds_out_eval_images = false;
+            bool enable_eval = false;
+            bool eval_all = false;
+
+            bool operator==(const DatasetLoadFingerprint&) const = default;
+        };
+
+        static DatasetLoadFingerprint captureDatasetLoadFingerprint(const lfs::core::param::TrainingParameters& p);
+
         void joinWorker();
         void joinLoadWorker();
         void clearLoadedScene();
@@ -213,6 +236,7 @@ namespace lfs::app {
         int val_cam_count_ = 0;
         std::filesystem::path standalone_path_;
         std::filesystem::path loaded_config_path_;
+        std::optional<DatasetLoadFingerprint> loaded_dataset_fingerprint_;
 
         std::jthread load_thread_;
         mutable std::mutex load_mutex_;

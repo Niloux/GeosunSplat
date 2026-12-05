@@ -113,18 +113,35 @@ namespace lfs::gui {
                     ctx.session.params(),
                     ctx.render_settings,
                     lock_core,
+                    ctx.session.needsDatasetReload(),
                     dpi_scale,
-                    [&]() {
-                        if (auto dst = D3D11Host::pickSaveFile(
-                                ctx.host.hwnd(), L"保存训练配置", L"JSON 文件 (*.json)", L"*.json", L"json", L"trainer.json");
-                            !dst.empty()) {
-                            std::string err;
-                            if (!ctx.session.saveConfigJson(dst, err)) {
-                                ctx.banner_error = err;
-                            } else {
-                                ctx.showToast("已保存配置: " + lfs::core::path_to_utf8(dst), ImGui::GetTime());
+                    ParamsPanelCallbacks{
+                        .on_save_json = [&]() {
+                            if (auto dst = D3D11Host::pickSaveFile(
+                                    ctx.host.hwnd(), L"保存训练配置", L"JSON 文件 (*.json)", L"*.json", L"json", L"trainer.json");
+                                !dst.empty()) {
+                                std::string err;
+                                if (!ctx.session.saveConfigJson(dst, err)) {
+                                    ctx.banner_error = err;
+                                } else {
+                                    ctx.showToast("已保存配置: " + lfs::core::path_to_utf8(dst), ImGui::GetTime());
+                                }
                             }
-                        }
+                        },
+                        .on_pick_bg_image = [&]() {
+                            return D3D11Host::pickOpenFile(
+                                ctx.host.hwnd(),
+                                L"选择背景图像",
+                                L"图像文件 (*.png;*.jpg;*.jpeg;*.bmp;*.webp)",
+                                L"*.png;*.jpg;*.jpeg;*.bmp;*.webp");
+                        },
+                        .on_pick_ppisp_sidecar = [&]() {
+                            return D3D11Host::pickOpenFile(
+                                ctx.host.hwnd(),
+                                L"选择 PPISP Sidecar 文件",
+                                L"PPISP / JSON 文件 (*.ppisp;*.json;*.*)",
+                                L"*.ppisp;*.json;*.*");
+                        },
                     },
                     params_nav_dirty);
                 if (params_nav_dirty)

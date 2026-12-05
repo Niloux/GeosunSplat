@@ -105,6 +105,7 @@ namespace lfs::app {
         standalone_cameras_.clear();
         cropbox_geom_.reset();
         las_prior_sidecar_.reset();
+        loaded_dataset_fingerprint_.reset();
         train_cam_count_ = 0;
         val_cam_count_ = 0;
         loss_iters_.clear();
@@ -173,6 +174,8 @@ namespace lfs::app {
         params_ = std::move(*loaded);
         params_.optimization.gut = true;
         params_.optimization.pose_opt = false;
+        params_.optimization.bg_modulation =
+            (params_.optimization.bg_mode == lfs::core::param::BackgroundMode::Modulation);
         if (params_.dataset.data_path.empty() && !preserved_data.empty()) {
             params_.dataset.data_path = preserved_data;
         }
@@ -239,6 +242,7 @@ namespace lfs::app {
         initial_pc_ = scene_->getInitialPointCloud();
         cropbox_geom_ = lfs::training::resolve_training_cropbox_geom(*scene_);
         las_prior_sidecar_ = lfs::training::read_las_prior_sidecar(dir);
+        loaded_dataset_fingerprint_ = captureDatasetLoadFingerprint(params_);
 
         {
             std::lock_guard<std::mutex> lk(state_mutex_);
@@ -548,6 +552,7 @@ namespace lfs::app {
             las_prior_sidecar_ = std::move(ready_data->las_prior_sidecar);
             train_cam_count_ = ready_data->train_cam_count;
             val_cam_count_ = ready_data->val_cam_count;
+            loaded_dataset_fingerprint_ = captureDatasetLoadFingerprint(ready_data->params);
             comp.has_splats = false;
             comp.has_point_cloud = (initial_pc_ != nullptr && initial_pc_->size() > 0);
             std::lock_guard<std::mutex> lk(state_mutex_);
@@ -561,6 +566,7 @@ namespace lfs::app {
             standalone_cameras_ = std::move(ready_data->standalone_cameras);
             train_cam_count_ = ready_data->train_cam_count;
             val_cam_count_ = ready_data->val_cam_count;
+            loaded_dataset_fingerprint_ = captureDatasetLoadFingerprint(ready_data->params);
             if (ready_data->update_params) {
                 params_ = std::move(ready_data->params);
                 comp.params_updated = true;
@@ -582,6 +588,59 @@ namespace lfs::app {
     bool TrainingSession::isLoading() const {
         std::lock_guard<std::mutex> lk(load_mutex_);
         return loading_status_.active;
+    }
+
+    TrainingSession::DatasetLoadFingerprint TrainingSession::captureDatasetLoadFingerprint(
+        const lfs::core::param::TrainingParameters& p) {
+        const auto& ds = p.dataset;
+        const auto& opt = p.optimization;
+        return DatasetLoadFingerprint{
+            .data_path = ds.data_path,
+            .images = ds.images,
+            .resize_factor = ds.resize_factor,
+            .max_width = ds.max_width,
+            .min_track_length = ds.min_track_length,
+            .centralize_dataset = ds.centralize_dataset,
+            .test_every = ds.test_every,
+            .load_masks = (opt.mask_mode != lfs::core::param::MaskMode::None),
+            .load_depths = (opt.use_depth_loss && opt.depth_loss_weight > 0.0f),
+            .load_normals = ((opt.use_normal_loss && opt.normal_loss_weight > 0.0f) || opt.enable_eval),
+            .depth_auto_generate = opt.depth_auto_generate,
+            .normal_auto_generate = opt.normal_auto_generate,
+            .holds_out_eval_images = opt.holds_out_eval_images(),
+            .enable_eval = opt.enable_eval,
+            .eval_all = opt.eval_all,
+        };
+    }
+
+    bool TrainingSession::needsDatasetReload() const noexcept {
+        if (params_.dataset.data_path.empty() || !scene_ || !scene_->hasTrainingData()) {
+            return false;
+        }
+        if (!loaded_dataset_fingerprint_.has_value()) {
+            return true;
+        }
+        const auto& fp = *loaded_dataset_fingerprint_;
+        const auto& ds = params_.dataset;
+        const auto& opt = params_.optimization;
+        const bool load_masks = (opt.mask_mode != lfs::core::param::MaskMode::None);
+        const bool load_depths = (opt.use_depth_loss && opt.depth_loss_weight > 0.0f);
+        const bool load_normals = ((opt.use_normal_loss && opt.normal_loss_weight > 0.0f) || opt.enable_eval);
+        return fp.data_path.native() != ds.data_path.native() ||
+               fp.images != ds.images ||
+               fp.resize_factor != ds.resize_factor ||
+               fp.max_width != ds.max_width ||
+               fp.min_track_length != ds.min_track_length ||
+               fp.centralize_dataset != ds.centralize_dataset ||
+               fp.test_every != ds.test_every ||
+               fp.load_masks != load_masks ||
+               fp.load_depths != load_depths ||
+               fp.load_normals != load_normals ||
+               fp.depth_auto_generate != opt.depth_auto_generate ||
+               fp.normal_auto_generate != opt.normal_auto_generate ||
+               fp.holds_out_eval_images != opt.holds_out_eval_images() ||
+               fp.enable_eval != opt.enable_eval ||
+               fp.eval_all != opt.eval_all;
     }
 
     bool TrainingSession::startTraining(std::string& error_out) {
@@ -609,8 +668,13 @@ namespace lfs::app {
 
         install_image_loader(params_.dataset.loading_params.use_cpu_memory);
 
-        // Fresh trainer initialization requires clean dataset point cloud / scene state.
-        if (trainer_ || !scene_ || !scene_->hasTrainingData()) {
+        // Fresh trainer initialization requires clean dataset point cloud / scene state,
+        // or a reload when load-time dataset/split/prior options changed since last load.
+        const bool reload_for_params = !trainer_ && scene_ && scene_->hasTrainingData() && needsDatasetReload();
+        if (trainer_ || !scene_ || !scene_->hasTrainingData() || reload_for_params) {
+            if (reload_for_params) {
+                LOG_INFO("Reloading dataset because load-time parameters changed");
+            }
             if (!loadDataset(params_.dataset.data_path, error_out)) {
                 return false;
             }

@@ -8,9 +8,16 @@
 
 #include "core/parameters.hpp"
 
+#include <filesystem>
 #include <functional>
 
 namespace lfs::gui {
+
+    struct ParamsPanelCallbacks {
+        std::function<void()> on_save_json;
+        std::function<std::filesystem::path()> on_pick_bg_image;
+        std::function<std::filesystem::path()> on_pick_ppisp_sidecar;
+    };
 
     class ParamsPanel {
     public:
@@ -18,8 +25,9 @@ namespace lfs::gui {
             lfs::core::param::TrainingParameters& params,
             RenderSettings& render_settings,
             bool lock_training_params,
+            bool needs_dataset_reload,
             float dpi_scale,
-            const std::function<void()>& on_save_json,
+            const ParamsPanelCallbacks& callbacks,
             bool& nav_dirty_out);
 
         void drawViewportParams(
@@ -36,6 +44,7 @@ namespace lfs::gui {
         char search_buf_[128]{};
         char eval_steps_buf_[128]{};
         char save_steps_buf_[128]{};
+        bool only_modified_ = false;
         bool steps_synced_ = false;
         size_t last_eval_hash_ = 0;
         size_t last_save_hash_ = 0;
