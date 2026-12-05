@@ -84,8 +84,10 @@ namespace lfs::training::kernels {
         cudaStream_t stream = nullptr);
 
     /// Fuse band remap + (1-mask)^power + opacity penalty loss/grad into one pass.
-    /// Writes grad_alpha[i] = effective_weight[i] * (scale / n)
-    /// and loss_out[0] = mean(alpha * effective_weight) * scale
+    /// When `log_barrier` is false, penalizes linear `alpha`; when true, applies a
+    /// C1 clamped convex barrier `-log(1 - alpha)` (clamped at 1 - 0.05, max slope 20).
+    /// Writes grad_alpha[i] = effective_weight[i] * dval * (scale / n)
+    /// and loss_out[0] = mean(val * effective_weight) * scale
     /// where effective_weight = penalty_weight * (roi or 1).
     /// Uses two-stage block reduce via `reduce_temp` (≥ min(num_blocks, 1024) floats).
     void launch_fuse_mask_opacity_penalty_u8(
@@ -100,7 +102,8 @@ namespace lfs::training::kernels {
         float power,
         float scale,
         MaskOpacityMode mode,
-        cudaStream_t stream = nullptr);
+        cudaStream_t stream = nullptr,
+        bool log_barrier = false);
 
     void launch_fuse_mask_opacity_penalty_f32(
         const float* alpha,
@@ -114,7 +117,8 @@ namespace lfs::training::kernels {
         float power,
         float scale,
         MaskOpacityMode mode,
-        cudaStream_t stream = nullptr);
+        cudaStream_t stream = nullptr,
+        bool log_barrier = false);
 
     /// Fuse AlphaConsistent path: abs/sign of (alpha - mask_as_float), optional ROI,
     /// mean * weight → loss, grad_alpha = sign * (weight / n) * roi.

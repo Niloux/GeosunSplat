@@ -121,7 +121,8 @@ namespace lfs::training::losses {
         const lfs::core::Tensor& roi_weight,
         const float power,
         const float scale,
-        const bool segment_and_ignore) {
+        const bool segment_and_ignore,
+        const bool log_barrier) {
         LFS_ASSERT_MSG(alpha.is_valid() && mask_raw.is_valid(), "opacity penalty inputs");
         LFS_ASSERT_MSG(alpha.dtype() == lfs::core::DataType::Float32, "alpha must be Float32");
         LFS_ASSERT_MSG(alpha.ndim() == 2 && mask_raw.ndim() == 2, "opacity penalty expects 2D");
@@ -155,7 +156,9 @@ namespace lfs::training::losses {
                 static_cast<int>(W),
                 power,
                 scale,
-                mode);
+                mode,
+                nullptr,
+                log_barrier);
         } else {
             LFS_ASSERT_MSG(
                 mask_raw.dtype() == lfs::core::DataType::UInt8 ||
@@ -172,7 +175,9 @@ namespace lfs::training::losses {
                 static_cast<int>(W),
                 power,
                 scale,
-                mode);
+                mode,
+                nullptr,
+                log_barrier);
         }
 
         return MaskOpacityPenalty{

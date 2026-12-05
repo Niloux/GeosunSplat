@@ -51,7 +51,8 @@ namespace lfs::training::losses {
         const lfs::core::Tensor& roi_weight,
         float power,
         float scale,
-        bool segment_and_ignore);
+        bool segment_and_ignore,
+        bool log_barrier = false);
 
     /// Fuse AlphaConsistent abs/sign + mean + grad (weight typically 10.0f).
     [[nodiscard]] MaskOpacityPenalty fuse_alpha_consistent(

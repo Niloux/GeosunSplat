@@ -73,6 +73,34 @@ namespace lfs::training::kernels {
             return kept_share(mask, idx) < 0.5f;
         }
 
+        __device__ __forceinline__ bool has_nearby_sky(
+            const BackgroundShMask& mask,
+            const int width,
+            const int height,
+            const size_t idx,
+            const int radius) {
+            if (radius <= 0 || width <= 0 || height <= 0)
+                return false;
+            const int x = static_cast<int>(idx % static_cast<size_t>(width));
+            const int y = static_cast<int>(idx / static_cast<size_t>(width));
+            const int y0 = max(0, y - radius);
+            const int y1 = min(height - 1, y + radius);
+            const int x0 = max(0, x - radius);
+            const int x1 = min(width - 1, x + radius);
+            const int r2 = radius * radius;
+            const size_t w = static_cast<size_t>(width);
+            for (int ny = y0; ny <= y1; ++ny) {
+                const int dy = ny - y;
+                const size_t row = static_cast<size_t>(ny) * w;
+                for (int nx = x0; nx <= x1; ++nx) {
+                    const int dx = nx - x;
+                    if (dx * dx + dy * dy <= r2 && is_sky_pixel(mask, row + static_cast<size_t>(nx)))
+                        return true;
+                }
+            }
+            return false;
+        }
+
         // Unit world direction of the ray through pixel idx and the basis there.
         // Returns false when distorted unprojection failed to converge (out-of-FOV corner).
         template <int Degree>
@@ -229,7 +257,11 @@ namespace lfs::training::kernels {
             const size_t n = static_cast<size_t>(camera.width) * static_cast<size_t>(camera.height);
             const size_t stride = static_cast<size_t>(blockDim.x) * static_cast<size_t>(gridDim.x);
             for (size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; idx < n; idx += stride) {
-                const float kept = kept_share(mask, idx);
+                float kept = kept_share(mask, idx);
+                if (kept > 0.0f && mask.sky_boundary_radius > 0 &&
+                    has_nearby_sky(mask, camera.width, camera.height, idx, mask.sky_boundary_radius)) {
+                    kept = 0.0f;
+                }
                 float color[3] = {0.0f, 0.0f, 0.0f};
                 if (kept < 1.0f) {
                     float basis[K];

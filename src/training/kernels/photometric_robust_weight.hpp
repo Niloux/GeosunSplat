@@ -41,6 +41,7 @@ namespace lfs::training::kernels {
         const lfs::core::Tensor& gt_image,
         bool online_suppress,
         PhotometricRobustWorkspace& workspace,
-        cudaStream_t stream = nullptr);
+        cudaStream_t stream = nullptr,
+        const lfs::core::Tensor& alpha = {});
 
 } // namespace lfs::training::kernels

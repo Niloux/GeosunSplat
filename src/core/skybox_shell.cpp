@@ -203,9 +203,27 @@ namespace lfs::core {
         if (!skybox_snapshot_is_non_black(snapshot))
             return nullptr;
         const auto mesh = build_unit_icosphere(options.subdivisions);
-        const size_t n = mesh.vertices.size();
-        if (n == 0)
+        if (mesh.vertices.empty())
             return nullptr;
+
+        const auto& raw_up = snapshot.up_axis;
+        const float up_len = std::sqrt(raw_up[0] * raw_up[0] + raw_up[1] * raw_up[1] + raw_up[2] * raw_up[2]);
+        const glm::vec3 up = (up_len > 1e-6f && std::isfinite(up_len))
+                                 ? glm::vec3(raw_up[0], raw_up[1], raw_up[2]) / up_len
+                                 : glm::vec3(0.0f, -1.0f, 0.0f);
+
+        std::vector<glm::vec3> vertices = mesh.vertices;
+        if (options.min_elevation_sin > -1.0f) {
+            std::vector<glm::vec3> dome;
+            dome.reserve(vertices.size());
+            for (const glm::vec3& u : vertices) {
+                if (glm::dot(u, up) >= options.min_elevation_sin)
+                    dome.push_back(u);
+            }
+            if (!dome.empty())
+                vertices = std::move(dome);
+        }
+        const size_t n = vertices.size();
 
         glm::vec3 center(0.0f);
         float radius = 0.0f;
@@ -226,7 +244,7 @@ namespace lfs::core {
         std::vector<float> opacity_vec(n, raw_opacity);
 
         for (size_t i = 0; i < n; ++i) {
-            const glm::vec3 u = mesh.vertices[i];
+            const glm::vec3 u = vertices[i];
             const glm::vec3 p = center + radius * u;
             means_vec[i * 3 + 0] = p.x;
             means_vec[i * 3 + 1] = p.y;

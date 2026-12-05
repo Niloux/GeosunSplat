@@ -114,7 +114,8 @@ namespace lfs::training::kernels {
             const int n,
             const float power,
             const float grad_scale,
-            const MaskOpacityMode mode) {
+            const MaskOpacityMode mode,
+            const bool log_barrier) {
             float local_sum = 0.0f;
             for (int idx = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
                  idx < n;
@@ -125,8 +126,24 @@ namespace lfs::training::kernels {
                 if (roi_weight != nullptr) {
                     pen *= roi_weight[idx];
                 }
-                grad_alpha[idx] = pen * grad_scale;
-                local_sum += alpha[idx] * pen;
+                float val = alpha[idx];
+                float dval = 1.0f;
+                if (log_barrier) {
+                    constexpr float kEps = 0.05f;
+                    constexpr float kCut = 1.0f - kEps;
+                    constexpr float kMaxSlope = 1.0f / kEps;
+                    const float a = fmaxf(val, 0.0f);
+                    if (a <= kCut) {
+                        const float one_minus_a = 1.0f - a;
+                        val = -logf(one_minus_a);
+                        dval = 1.0f / one_minus_a;
+                    } else {
+                        val = -logf(kEps) + (a - kCut) * kMaxSlope;
+                        dval = kMaxSlope;
+                    }
+                }
+                grad_alpha[idx] = pen * dval * grad_scale;
+                local_sum += val * pen;
             }
             local_sum = lfs::core::warp_ops::block_reduce_sum(local_sum);
             if (threadIdx.x == 0) {
@@ -230,7 +247,8 @@ namespace lfs::training::kernels {
             const float power,
             const float scale,
             const MaskOpacityMode mode,
-            cudaStream_t stream) {
+            cudaStream_t stream,
+            const bool log_barrier) {
             stream = resolve_stream(stream);
             const int n = H * W;
             if (n <= 0) {
@@ -245,7 +263,7 @@ namespace lfs::training::kernels {
             const int blocks = reduce_blocks(n);
             const float grad_scale = scale / static_cast<float>(n);
             fuse_mask_opacity_penalty_kernel<MaskT><<<blocks, kBlock, 0, stream>>>(
-                alpha, mask, roi, grad_alpha, reduce_temp, n, power, grad_scale, mode);
+                alpha, mask, roi, grad_alpha, reduce_temp, n, power, grad_scale, mode, log_barrier);
             LFS_CUDA_LAUNCH_CHECK(stream, "training.mask_preprocess.opacity_penalty");
             final_mean_scale_reduce_kernel<<<1, kBlock, 0, stream>>>(
                 reduce_temp, loss_out, blocks, scale, n);
@@ -334,9 +352,10 @@ namespace lfs::training::kernels {
         const float power,
         const float scale,
         const MaskOpacityMode mode,
-        cudaStream_t stream) {
+        cudaStream_t stream,
+        const bool log_barrier) {
         launch_opacity(alpha, mask, roi_weight, grad_alpha, reduce_temp, loss_out,
-                       H, W, power, scale, mode, stream);
+                       H, W, power, scale, mode, stream, log_barrier);
     }
 
     void launch_fuse_mask_opacity_penalty_f32(
@@ -351,9 +370,10 @@ namespace lfs::training::kernels {
         const float power,
         const float scale,
         const MaskOpacityMode mode,
-        cudaStream_t stream) {
+        cudaStream_t stream,
+        const bool log_barrier) {
         launch_opacity(alpha, mask, roi_weight, grad_alpha, reduce_temp, loss_out,
-                       H, W, power, scale, mode, stream);
+                       H, W, power, scale, mode, stream, log_barrier);
     }
 
     void launch_fuse_alpha_consistent_u8(

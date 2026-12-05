@@ -33,6 +33,7 @@ namespace lfs::training::kernels {
         const float* mask_f32 = nullptr;
         const uint8_t* mask_u8 = nullptr;
         bool segment_and_ignore = false;
+        int sky_boundary_radius = 0;
     };
 
     inline constexpr int kBackgroundShFloorSamples = 64;

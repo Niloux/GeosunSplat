@@ -336,7 +336,8 @@ namespace {
     // frame placed so that the camera sits at camera_in_polygon.
     std::vector<float> run_polygon_weight_map(const glm::vec3& camera_in_polygon, const std::vector<glm::vec3>& rays,
                                               const bool inverse, const std::vector<float>& depth = {},
-                                              const std::vector<float>& alpha = {}) {
+                                              const std::vector<float>& alpha = {},
+                                              const bool keep_unrendered_in_roi = false) {
         const int width = static_cast<int>(rays.size());
         std::vector<float> values;
         for (const auto& ray : rays)
@@ -356,7 +357,7 @@ namespace {
             w2c.ptr<float>(), camera_pos.ptr<float>(), 1.0f, 1.0f, 0.0f, 0.0f, width, 1,
             glm::translate(glm::mat4(1.0f), camera_in_polygon), kLPrism, inverse, 0.25f, rays_tensor.ptr<float>(),
             depth.empty() ? nullptr : depth_tensor.ptr<float>(), alpha.empty() ? nullptr : alpha_tensor.ptr<float>(),
-            output.ptr<float>(), output.stream());
+            output.ptr<float>(), output.stream(), keep_unrendered_in_roi);
         return output.cpu().to_vector();
     }
 } // namespace
@@ -427,4 +428,24 @@ TEST(RoiSplatMaskTest, PolygonRelevanceMaskAndRoiRowsFollowTheConcaveOutline) {
         rejected.ptr<bool>(), in_roi.ptr<bool>(), nullptr);
     EXPECT_EQ(to_bools(rejected), (std::vector<bool>{false, true, false, true}));
     EXPECT_EQ(to_bools(in_roi), (std::vector<bool>{true, false, false, false}));
+}
+
+TEST(RoiWeightMapTest, KeepUnrenderedInRoiPreservesLowAlphaHolesButDampsOutsideSurfaces) {
+    const std::vector<glm::vec3> rays{{1.0f, 0.0f, 0.0f}, {1.0f, 1.0f, 0.0f}, {1.0f, 0.0f, 0.0f}};
+    // Polygon ROI with keep_unrendered_in_roi = true: low-alpha pixel keeps 1.0, outside solid keeps 0.25.
+    EXPECT_EQ(run_polygon_weight_map({-0.5f, -0.5f, 0.0f}, rays, false, {1.0f, 1.0f, 0.1f}, {1.0f, 1.0f, 0.2f}, true),
+              (std::vector<float>{1.0f, 0.25f, 1.0f}));
+
+    // Box ROI with keep_unrendered_in_roi = true: camera at origin inside [-1, 1]^3.
+    const std::vector<float> identity{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    const auto w2c = lfs::core::Tensor::from_vector(identity, {size_t{4}, size_t{4}}, lfs::core::Device::CUDA);
+    const auto camera_pos = lfs::core::Tensor::zeros({size_t{3}}, lfs::core::Device::CUDA);
+    const auto depth = lfs::core::Tensor::from_vector({0.5f, 5.0f, 0.1f}, {size_t{1}, size_t{3}}, lfs::core::Device::CUDA);
+    const auto alpha = lfs::core::Tensor::from_vector({0.9f, 0.9f, 0.2f}, {size_t{1}, size_t{3}}, lfs::core::Device::CUDA);
+    auto output = lfs::core::Tensor::empty({size_t{1}, size_t{3}}, lfs::core::Device::CUDA);
+    lfs::training::kernels::launch_roi_weight_map(
+        w2c.ptr<float>(), camera_pos.ptr<float>(), 1.0f, 1.0f, 1.0f, 0.5f, 3, 1,
+        glm::mat4(1.0f), glm::vec3(-1.0f), glm::vec3(1.0f), false, 0.25f, nullptr,
+        depth.ptr<float>(), alpha.ptr<float>(), output.ptr<float>(), output.stream(), true);
+    EXPECT_EQ(output.cpu().to_vector(), (std::vector<float>{1.0f, 0.25f, 1.0f}));
 }

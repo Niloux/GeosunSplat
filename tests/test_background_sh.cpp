@@ -1080,3 +1080,53 @@ TEST(BackgroundShTest, RollingShutterRotatesSkyRays) {
     EXPECT_GT(std::abs(top_diff), 1e-3f);
     EXPECT_LT(top_diff * bot_diff, 0.0f);
 }
+
+TEST(BackgroundShTest, SkyBoundaryRadiusUsesSkyboxNearSkyAndRandomFarFromSky) {
+    constexpr int w = 24;
+    constexpr int h = 24;
+    constexpr size_t np = static_cast<size_t>(w * h);
+    const auto cam = make_camera(test_rot(), w, h);
+
+    BackgroundSH sky_bg(3, {.cubemap_res = 0});
+    constexpr float kShC0 = 0.28209479177387814f;
+    std::vector<float> coeffs(48, 0.0f);
+    coeffs[0] = static_cast<float>((0.20 - sky::kColorOffset) / kShC0);
+    coeffs[1] = static_cast<float>((0.50 - sky::kColorOffset) / kShC0);
+    coeffs[2] = static_cast<float>((0.90 - sky::kColorOffset) / kShC0);
+    sky_bg.set_coefficient_values(coeffs);
+
+    std::vector<uint8_t> mask_u8(np, 255); // Keep everywhere by default
+    mask_u8[12 * w + 12] = 128;            // Sky seed at center
+    mask_u8[2 * w + 2] = 0;                // Ignore seed near top-left
+    const Tensor mask_t = Tensor::from_vector(
+                              std::vector<int>(mask_u8.begin(), mask_u8.end()),
+                              {static_cast<size_t>(h), static_cast<size_t>(w)}, Device::CUDA)
+                              .to(DataType::UInt8);
+
+    std::vector<float> kept_h(3 * np, 0.0f);
+    std::fill_n(kept_h.data() + 0 * np, np, 0.90f);
+    std::fill_n(kept_h.data() + 1 * np, np, 0.30f);
+    std::fill_n(kept_h.data() + 2 * np, np, 0.10f);
+    const Tensor kept_t = Tensor::from_vector(kept_h, {3, static_cast<size_t>(h), static_cast<size_t>(w)}, Device::CUDA);
+
+    BackgroundSHMask bg_mask{.mask = mask_t, .segment_and_ignore = true, .sky_boundary_radius = 2};
+    Tensor out;
+    sky_bg.render(*cam, out, &bg_mask, kept_t);
+    const auto v = out.cpu().to_vector();
+
+    auto expect_rgb = [&](const int x, const int y, const float r, const float g, const float b) {
+        const size_t p = static_cast<size_t>(y * w + x);
+        EXPECT_NEAR(v[0 * np + p], r, 1e-4f);
+        EXPECT_NEAR(v[1 * np + p], g, 1e-4f);
+        EXPECT_NEAR(v[2 * np + p], b, 1e-4f);
+    };
+
+    // Sky center and adjacent Keep pixels within radius 2 use skybox.
+    expect_rgb(12, 12, 0.20f, 0.50f, 0.90f);
+    expect_rgb(14, 12, 0.20f, 0.50f, 0.90f);
+    expect_rgb(12, 10, 0.20f, 0.50f, 0.90f);
+    // Keep diagonal at dist sqrt(8) > 2 keeps kept_background.
+    expect_rgb(14, 14, 0.90f, 0.30f, 0.10f);
+    // Keep pixel next to Ignore (2, 2) must keep kept_background.
+    expect_rgb(3, 2, 0.90f, 0.30f, 0.10f);
+}

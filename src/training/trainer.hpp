@@ -562,7 +562,8 @@ namespace lfs::training {
             const lfs::core::Tensor& raw_rendered,
             const lfs::core::Tensor& structure_map = {},
             int iteration = 0, CalibrationCorrection* fit = nullptr,
-            const lfs::core::Tensor& diffuse_weight_sidecar = {});
+            const lfs::core::Tensor& diffuse_weight_sidecar = {},
+            const lfs::core::Tensor* opacity_roi_weight = nullptr);
 
         // Refresh and validate masks exist for all cameras when mask mode is enabled
         lfs::Status refresh_masks_from_dataset();

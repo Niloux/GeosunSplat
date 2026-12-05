@@ -2306,7 +2306,8 @@ namespace lfs::training {
         const lfs::core::param::OptimizationParameters& opt_params,
         const lfs::core::Tensor& raw_rendered,
         const lfs::core::Tensor& structure_map, const int iteration, CalibrationCorrection* fit,
-        const lfs::core::Tensor& diffuse_weight_sidecar) {
+        const lfs::core::Tensor& diffuse_weight_sidecar,
+        const lfs::core::Tensor* opacity_roi_weight) {
 
         using namespace lfs::core;
         constexpr float ALPHA_CONSISTENCY_WEIGHT = 10.0f;
@@ -2362,7 +2363,8 @@ namespace lfs::training {
                 gt_image,
                 online_suppress,
                 photometric_robust_workspace_,
-                corrected.stream());
+                corrected.stream(),
+                alpha);
             effective_base_weight = robust.loss_weight;
             diffuse_weight = robust.static_weight;
         }
@@ -2466,14 +2468,17 @@ namespace lfs::training {
                 alpha.is_valid()) {
                 const Tensor alpha_2d = alpha.ndim() == 3 ? alpha.squeeze(0) : alpha;
                 // Fused: band remap + (1-mask)^power + mean/grad (single kernel).
+                const Tensor effective_opacity_roi =
+                    opacity_roi_weight ? *opacity_roi_weight : roi_weight;
                 const auto penalty = losses::fuse_mask_opacity_penalty(
                     mask_preprocess_workspace_,
                     alpha_2d,
                     mask_2d,
-                    roi_weight,
+                    effective_opacity_roi,
                     opt_params.mask_opacity_penalty_power,
                     opt_params.mask_opacity_penalty_weight,
-                    mode == param::MaskMode::SegmentAndIgnore);
+                    mode == param::MaskMode::SegmentAndIgnore,
+                    opt_params.bg_mode == param::BackgroundMode::Skybox);
                 grad_alpha = penalty.grad_alpha;
                 loss = loss + penalty.loss;
                 mask_regularization_loss = penalty.loss;
@@ -6097,7 +6102,12 @@ namespace lfs::training {
                                                    !is_seg_ignore, true, is_seg_ignore);
         if (!mask.is_valid() || mask.numel() == 0)
             return std::nullopt;
-        return BackgroundSHMask{.mask = std::move(mask), .segment_and_ignore = is_seg_ignore};
+        const int min_dim = std::min(camera.image_width(), camera.image_height());
+        const int sky_boundary_radius = min_dim >= 128 ? std::clamp((min_dim + 160) / 320, 2, 6) : 0;
+        return BackgroundSHMask{
+            .mask = std::move(mask),
+            .segment_and_ignore = is_seg_ignore,
+            .sky_boundary_radius = sky_boundary_radius};
     }
 
     lfs::core::Tensor Trainer::get_skybox_background_for_camera(const lfs::core::Camera& camera, const int iteration,
@@ -6835,6 +6845,7 @@ namespace lfs::training {
                     };
 
                     lfs::core::Tensor roi_weight;
+                    lfs::core::Tensor opacity_roi_weight;
                     lfs::core::Tensor roi_report_weight;
                     const bool fuse_gut_shN = !in_popspa && !in_controller_phase && !in_sparsification &&
                                               update_gaussians_this_iter && strategy_ &&
@@ -6884,6 +6895,10 @@ namespace lfs::training {
                             roi_surface_alpha = output.alpha.contiguous();
                             lfs::core::pin_operands({&roi_surface_depth, &roi_surface_alpha});
                         }
+                        const bool keep_unrendered_in_roi =
+                            !cropbox_->inverse &&
+                            step_params.mask_mode == lfs::core::param::MaskMode::SegmentAndIgnore &&
+                            (cam->has_mask() || (step_params.use_alpha_as_mask && cam->has_alpha()));
                         const auto launch_roi_map = [&](const float outside_weight, lfs::core::Tensor& map) {
                             if (!map.is_valid() || map.shape() != roi_shape)
                                 map = lfs::core::Tensor::empty(roi_shape, lfs::core::Device::CUDA,
@@ -6908,7 +6923,8 @@ namespace lfs::training {
                                     roi_surface ? roi_surface_depth.ptr<float>() : nullptr,
                                     roi_surface ? roi_surface_alpha.ptr<float>() : nullptr,
                                     map.ptr<float>(),
-                                    roi_stream);
+                                    roi_stream,
+                                    keep_unrendered_in_roi);
                             } else {
                                 lfs::training::kernels::launch_roi_weight_map(
                                     cam->world_view_transform_ptr(),
@@ -6928,13 +6944,19 @@ namespace lfs::training {
                                     roi_surface ? roi_surface_depth.ptr<float>() : nullptr,
                                     roi_surface ? roi_surface_alpha.ptr<float>() : nullptr,
                                     map.ptr<float>(),
-                                    roi_stream);
+                                    roi_stream,
+                                    keep_unrendered_in_roi);
                             }
                             map.sync_to_stream(lfs::core::getCurrentCUDAStream());
                         };
+                        const bool roi_surface_applied = roi_loss_weighting && roi_surface;
                         if (roi_loss_weighting) {
                             launch_roi_map(step_params.cropbox_loss_weight, roi_weight_map_);
                             roi_weight = roi_weight_map_;
+                            // When camera is inside the CropBox (roi_surface), low-alpha sky pixels
+                            // would otherwise drop to cropbox_loss_weight; keep full opacity penalty there.
+                            if (!roi_surface_applied)
+                                opacity_roi_weight = roi_weight;
                             // Color variance weights its pixels like the photometric loss.
                             if (color_variance.weight > 0.0f)
                                 color_variance.pixel_weight = roi_weight;
@@ -6953,6 +6975,9 @@ namespace lfs::training {
                         const int y0 = gsplat_ctx ? gsplat_ctx->render_tile_y_offset : 0;
                         const auto outside_wedges = corner_wedge_weight(*wedges, x0, y0, output.width, output.height);
                         roi_weight = roi_weight.is_valid() ? roi_weight * outside_wedges : outside_wedges;
+                        opacity_roi_weight = opacity_roi_weight.is_valid()
+                                                 ? opacity_roi_weight * outside_wedges
+                                                 : outside_wedges;
                         if (roi_report_weight.is_valid())
                             roi_report_weight = roi_report_weight * outside_wedges;
                         if (color_variance.weight > 0.0f)
@@ -7028,7 +7053,7 @@ namespace lfs::training {
                                 auto result = compute_photometric_loss_with_mask(
                                     corrected_image, gt_tile, mask_tile, roi_weight, output.alpha,
                                     step_params, raw_loss_input, structure_map, iter, learning_fit,
-                                    diffuse_sidecar);
+                                    diffuse_sidecar, &opacity_roi_weight);
                                 if (!result) {
                                     nvtxRangePop();
                                     nvtxRangePop();
@@ -7348,7 +7373,7 @@ namespace lfs::training {
                                 auto result = compute_photometric_loss_with_mask(
                                     corrected_image, gt_tile, mask_tile, photometric_roi_weight, output.alpha,
                                     step_params, raw_loss_input, structure_map, iter, learning_fit,
-                                    diffuse_sidecar);
+                                    diffuse_sidecar, &opacity_roi_weight);
                                 if (!result) {
                                     nvtxRangePop();
                                     nvtxRangePop();

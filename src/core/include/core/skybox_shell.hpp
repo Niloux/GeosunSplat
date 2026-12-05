@@ -26,9 +26,10 @@ namespace lfs::core {
         bool auto_center = true;        // Derive shell center from reference_model when available
         int max_sh_degree = 3;          // SH degree of the generated SplatData (shN stays zero)
         float overlap_scale = 1.15f;    // Tangent disc sigma in multiples of mean icosphere edge length
-        float normal_thickness = 0.05f; // Radial thickness as a fraction of tangent sigma
-        float opacity = 0.90f;          // Soft-opaque discs for crack-free, seam-free 4pi blending
-        Device device = Device::CUDA;   // Target tensor device
+        float normal_thickness = 0.05f;   // Radial thickness as a fraction of tangent sigma
+        float opacity = 0.90f;            // Soft-opaque discs for crack-free, seam-free blending
+        float min_elevation_sin = -0.20f; // Filter vertices to dot(u, up) >= min_elevation_sin (-1 keeps full sphere)
+        Device device = Device::CUDA;     // Target tensor device
     };
 
     // Returns true when the learned skybox produces non-zero radiance anywhere on the sphere.

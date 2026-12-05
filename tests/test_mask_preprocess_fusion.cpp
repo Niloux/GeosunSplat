@@ -408,3 +408,98 @@ TEST(MaskPreprocessFusionTest, PhotometricRobustWeightProtectsFineTextAndSuppres
     EXPECT_GE(ps[32 * W + 64], 0.99f);
     EXPECT_GE(ps[72 * W + 24], 0.99f);
 }
+
+TEST(MaskPreprocessFusionTest, LogBarrierOpacityPenaltyMatchesConvexFormulaAndCapsSlope) {
+    const std::vector<float> a_vals{0.0f, 0.25f, 0.5f, 0.95f, 0.99f, 1.0f};
+    const std::vector<uint8_t> m_vals{40, 180, 255, 128, 200, 180};
+    const auto alpha = f32_from(a_vals, 2, 3);
+    const auto mask = u8_mask_from(m_vals, 2, 3);
+    const Tensor no_roi{};
+    constexpr float power = 2.0f;
+    constexpr float scale = 1.5f;
+    constexpr float kEps = 0.05f;
+    constexpr float kCut = 1.0f - kEps;
+    constexpr float kMaxSlope = 1.0f / kEps;
+
+    std::vector<float> expected_grad(6, 0.0f);
+    double sum_val = 0.0;
+    for (size_t i = 0; i < 6; ++i) {
+        const bool is_seg = (m_vals[i] >= 128 && m_vals[i] <= 250);
+        if (!is_seg)
+            continue;
+        const float a = a_vals[i];
+        const float val = a <= kCut
+                              ? -std::log(1.0f - a)
+                              : -std::log(kEps) + (a - kCut) * kMaxSlope;
+        const float dval = a <= kCut ? (1.0f / (1.0f - a)) : kMaxSlope;
+        sum_val += val;
+        expected_grad[i] = dval * (scale / 6.0f);
+    }
+    const float expected_loss = static_cast<float>((sum_val / 6.0) * scale);
+
+    MaskPreprocessWorkspace ws;
+    const auto fused = fuse_mask_opacity_penalty(
+        ws, alpha, mask, no_roi, power, scale, /*segment_and_ignore=*/true, /*log_barrier=*/true);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+    EXPECT_NEAR(fused.loss.item<float>(), expected_loss, 1e-5f);
+    expect_near_vec(fused.grad_alpha, f32_from(expected_grad, 2, 3), 1e-5f, "opacity_log_barrier");
+}
+
+TEST(MaskPreprocessFusionTest, PhotometricRobustWeightProtectsUnsolidHolesAndRestoresFullSuppressionWhenSolid) {
+    constexpr int H = 16;
+    constexpr int W = 32;
+    constexpr int N = H * W;
+
+    std::vector<float> corr_h(3 * N, 0.25f);
+    std::vector<float> gt_h(3 * N, 0.70f); // +0.45 gross residual everywhere so online_suppress triggers when solid
+    std::vector<float> alpha_h(N, 0.95f);
+    std::vector<uint8_t> sidecar_h(N, 255);
+
+    for (int y = 0; y < H; ++y) {
+        for (int x = 0; x < W; ++x) {
+            const int idx = y * W + x;
+            const bool left_half = (x < 16);
+            alpha_h[idx] = left_half ? 0.20f : 0.95f;
+            const bool upper_half = (y < 8);
+            sidecar_h[idx] = upper_half ? 0 : 255;
+        }
+    }
+
+    auto sidecar = Tensor::empty({static_cast<size_t>(H), static_cast<size_t>(W)}, Device::CPU, DataType::UInt8);
+    std::copy(sidecar_h.begin(), sidecar_h.end(), sidecar.ptr<uint8_t>());
+    sidecar = sidecar.to(Device::CUDA);
+
+    const auto base = Tensor::full({static_cast<size_t>(H), static_cast<size_t>(W)}, 1.0f, Device::CUDA);
+    const auto corr = Tensor::from_vector(corr_h, {3, static_cast<size_t>(H), static_cast<size_t>(W)}, Device::CUDA);
+    const auto gt = Tensor::from_vector(gt_h, {3, static_cast<size_t>(H), static_cast<size_t>(W)}, Device::CUDA);
+    const auto alpha = Tensor::from_vector(alpha_h, {1, static_cast<size_t>(H), static_cast<size_t>(W)}, Device::CUDA);
+
+    lfs::training::kernels::PhotometricRobustWorkspace rws;
+    const auto out = lfs::training::kernels::compute_photometric_robust_weight(
+        base, sidecar, corr, gt, /*online_suppress=*/true, rws, nullptr, alpha);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+    const auto loss_cpu = out.loss_weight.to(Device::CPU);
+    const auto static_cpu = out.static_weight.to(Device::CPU);
+    const float* p = loss_cpu.ptr<float>();
+    const float* ps = static_cpu.ptr<float>();
+
+    // Left-upper (alpha=0.20, sidecar=0): unsolid hole gets sidecar floor and skips online_suppress.
+    const float expected_floor = 0.35f * ((0.85f - 0.20f) / 0.85f);
+    EXPECT_NEAR(ps[4 * W + 8], expected_floor, 1e-4f);
+    EXPECT_NEAR(p[4 * W + 8], expected_floor, 1e-4f);
+
+    // Left-lower (alpha=0.20, sidecar=255): unsolid hole skips online_suppress even with +0.45 residual.
+    EXPECT_NEAR(ps[12 * W + 8], 1.0f, 1e-4f);
+    EXPECT_NEAR(p[12 * W + 8], 1.0f, 1e-4f);
+
+    // Right-upper (alpha=0.95, sidecar=0): solid surface restores full zero sidecar suppression.
+    EXPECT_NEAR(ps[4 * W + 24], 0.0f, 1e-5f);
+    EXPECT_NEAR(p[4 * W + 24], 0.0f, 1e-5f);
+
+    // Right-lower (alpha=0.95, sidecar=255): solid surface still triggers online_suppress (< 0.30).
+    EXPECT_NEAR(ps[12 * W + 24], 1.0f, 1e-4f);
+    EXPECT_LT(p[12 * W + 24], 0.30f);
+    EXPECT_GE(p[12 * W + 24], 0.19f);
+}

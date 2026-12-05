@@ -809,7 +809,9 @@ namespace lfs::training {
                            "sky mask must have Float32 or UInt8 dtype");
             contiguous = m.is_contiguous() ? m : m.contiguous();
             contiguous.sync_to_stream(stream);
-            kernels::BackgroundShMask result{.segment_and_ignore = mask->segment_and_ignore};
+            kernels::BackgroundShMask result{
+                .segment_and_ignore = mask->segment_and_ignore,
+                .sky_boundary_radius = std::max(mask->sky_boundary_radius, 0)};
             if (contiguous.dtype() == DataType::Float32)
                 result.mask_f32 = contiguous.ptr<float>();
             else

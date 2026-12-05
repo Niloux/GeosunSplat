@@ -69,7 +69,7 @@ namespace {
         const auto sky = make_skybox(false);
         EXPECT_TRUE(lfs::core::skybox_snapshot_is_non_black(sky));
         auto ref = make_ref_model();
-        lfs::core::SkyboxShellOptions opts{.subdivisions = 4};
+        lfs::core::SkyboxShellOptions opts{.subdivisions = 4, .min_elevation_sin = -1.0f};
         auto shell = lfs::core::build_skybox_shell_splat_data(sky, ref.get(), opts);
         ASSERT_NE(shell, nullptr);
         ASSERT_EQ(shell->size(), 2562u);
@@ -113,7 +113,7 @@ namespace {
         scene.setNodeTransform(model_id, glm::translate(glm::mat4(1.0f), glm::vec3(1.0f, 2.0f, 3.0f)));
         scene.setTrainingModelNode(model_id);
 
-        const auto bg1 = lfs::core::upsert_skybox_background_node(scene, sky, {.subdivisions = 3});
+        const auto bg1 = lfs::core::upsert_skybox_background_node(scene, sky, {.subdivisions = 3, .min_elevation_sin = -1.0f});
         ASSERT_NE(bg1, lfs::core::NULL_NODE);
         const auto* node = scene.getNode(std::string(lfs::core::kSkyboxBackgroundNodeName));
         ASSERT_NE(node, nullptr);
@@ -121,7 +121,7 @@ namespace {
         EXPECT_EQ(node->model->size(), 642u);
 
         scene.setNodeVisibility(bg1, false);
-        ASSERT_NE(lfs::core::upsert_skybox_background_node(scene, sky, {.subdivisions = 4}), lfs::core::NULL_NODE);
+        ASSERT_NE(lfs::core::upsert_skybox_background_node(scene, sky, {.subdivisions = 4, .min_elevation_sin = -1.0f}), lfs::core::NULL_NODE);
         int bg_count = 0;
         for (const auto* n : scene.getNodes()) {
             if (n && n->name == lfs::core::kSkyboxBackgroundNodeName) {
@@ -208,6 +208,43 @@ namespace {
 
         for (size_t i = 0; i < shell->size(); i += 19) {
             const glm::vec3 u = glm::normalize(glm::vec3(m[i * 3], m[i * 3 + 1], m[i * 3 + 2]) - avg);
+            const auto expected_rgb = lfs::core::eval_skybox_sh_rgb(sky, u.x, u.y, u.z);
+            for (int ch = 0; ch < 3; ++ch)
+                EXPECT_NEAR(c[i * 3 + ch] * kShC0 + lfs::core::kSkyboxShColorOffset, expected_rgb[ch], 1e-4f);
+        }
+    }
+
+    TEST(SkyboxShellTest, BuildsUpperHemisphereDomeAlongUpAxis) {
+        auto sky = make_skybox(false);
+        sky.up_axis = {0.0f, 0.0f, 1.0f};
+        auto ref = make_ref_model();
+
+        // Default min_elevation_sin (-0.20) retains upper hemisphere + horizon skirt only.
+        auto dome_auto = lfs::core::build_skybox_shell_splat_data(sky, ref.get(), {.subdivisions = 4});
+        ASSERT_NE(dome_auto, nullptr);
+        EXPECT_GT(dome_auto->size(), 1200u);
+        EXPECT_LT(dome_auto->size(), 2562u);
+
+        const lfs::core::SkyboxShellOptions explicit_opts{
+            .subdivisions = 4,
+            .radius = 100.0f,
+            .center = {2.0f, -1.0f, 4.0f},
+            .auto_center = false};
+        auto dome = lfs::core::build_skybox_shell_splat_data(sky, ref.get(), explicit_opts);
+        ASSERT_NE(dome, nullptr);
+        EXPECT_EQ(dome->size(), dome_auto->size());
+
+        const auto means = dome->means().cpu().contiguous();
+        const auto sh0 = dome->sh0().cpu().contiguous();
+        const float* m = means.ptr<float>();
+        const float* c = sh0.ptr<float>();
+        const glm::vec3 center(2.0f, -1.0f, 4.0f);
+        const glm::vec3 up(0.0f, 0.0f, 1.0f);
+        for (size_t i = 0; i < dome->size(); ++i) {
+            const glm::vec3 rel = glm::vec3(m[i * 3 + 0], m[i * 3 + 1], m[i * 3 + 2]) - center;
+            EXPECT_NEAR(glm::length(rel), 100.0f, 1e-2f);
+            const glm::vec3 u = glm::normalize(rel);
+            EXPECT_GE(glm::dot(u, up), explicit_opts.min_elevation_sin - 1e-4f);
             const auto expected_rgb = lfs::core::eval_skybox_sh_rgb(sky, u.x, u.y, u.z);
             for (int ch = 0; ch < 3; ++ch)
                 EXPECT_NEAR(c[i * 3 + ch] * kShC0 + lfs::core::kSkyboxShColorOffset, expected_rgb[ch], 1e-4f);

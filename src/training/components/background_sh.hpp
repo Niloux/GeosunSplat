@@ -42,6 +42,7 @@ namespace lfs::training {
     struct BackgroundSHMask {
         lfs::core::Tensor mask; // [H, W] or [1, H, W]: Float32 in [0, 1] or UInt8
         bool segment_and_ignore = false;
+        int sky_boundary_radius = 0;
     };
 
     enum class SkyPriorMaskMode : std::uint8_t {
