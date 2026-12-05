@@ -2315,7 +2315,8 @@ namespace lfs::training {
         const auto mode = opt_params.mask_mode;
         const bool has_user_mask = mask.is_valid() && mask.numel() > 0;
         const bool has_roi_weight = roi_weight.is_valid() && roi_weight.numel() > 0;
-        const bool has_diffuse_sidecar = frame_weight_sidecar.has_value();
+        const bool has_frame_blur_weight =
+            frame_weight_sidecar.has_value() && *frame_weight_sidecar < 0.9999f;
         const Tensor mask_2d =
             has_user_mask && mask.ndim() == 3 ? mask.squeeze(0) : mask;
 
@@ -2345,30 +2346,20 @@ namespace lfs::training {
             user_masks_photometric ? mask_2d : Tensor{},
             roi_weight,
             mode == param::MaskMode::SegmentAndIgnore,
-            user_masks_photometric && (normal_terms_on || has_diffuse_sidecar));
+            user_masks_photometric && (normal_terms_on || has_frame_blur_weight));
 
         Tensor effective_base_weight = base_photometric_weight;
-        Tensor diffuse_weight;
-        if (has_diffuse_sidecar) {
-            const int grid_warm =
-                (opt_params.use_exposure_correction && bilateral_grid_ && opt_params.bilateral_grid_active())
-                    ? (opt_params.exposure_correction_grid_start_iter + 1000)
-                    : 0;
-            const int warmup_iters = std::max({3000, get_total_iterations() / 6, grid_warm});
-            const bool online_suppress = iteration >= warmup_iters;
-            if (online_suppress || *frame_weight_sidecar < 0.9999f) {
-                const auto robust = kernels::compute_photometric_robust_weight(
-                    base_photometric_weight,
-                    *frame_weight_sidecar,
-                    corrected,
-                    gt_image,
-                    online_suppress,
-                    photometric_robust_workspace_,
-                    corrected.stream(),
-                    alpha);
-                effective_base_weight = robust.loss_weight;
-                diffuse_weight = robust.static_weight;
-            }
+        if (has_frame_blur_weight) {
+            const auto robust = kernels::compute_photometric_robust_weight(
+                base_photometric_weight,
+                *frame_weight_sidecar,
+                corrected,
+                gt_image,
+                /*online_suppress=*/false,
+                photometric_robust_workspace_,
+                corrected.stream(),
+                alpha);
+            effective_base_weight = robust.loss_weight;
         }
 
         Tensor photometric_weight = effective_base_weight;
@@ -2530,8 +2521,7 @@ namespace lfs::training {
             .raw_residual = raw_residual,
             .grad_alpha = grad_alpha,
             .normal_pixel_weight = user_masks_photometric && normal_terms_on ? base_photometric_weight : Tensor{},
-            .mask_regularization_loss = mask_regularization_loss,
-            .diffuse_weight = diffuse_weight};
+            .mask_regularization_loss = mask_regularization_loss};
     }
 
     // Returns GPU tensor for loss - NO SYNC!
@@ -6430,12 +6420,13 @@ namespace lfs::training {
                     LOG_VRAM_DIFF("train.skybox_background");
                     // RGBA targets composited over solid background match held-out eval and avoid sky self-feedback.
                     if (!rgba_solid_composite) {
-                        skybox_mask = skybox_segment_mask(*cam, step_params);
                         auto& skybox = ensure_skybox();
                         closed_black_skybox = skybox.is_closed_black();
-                        if (!skybox_mask && closed_black_skybox) {
-                            // Closed-scene skybox is mathematically invariant at [0, 0, 0]; pass solid black
-                            // directly to avoid allocating and rendering a full-resolution [3, H, W] sky buffer.
+                        if (closed_black_skybox) {
+                            // Closed-scene skybox is mathematically invariant at [0, 0, 0] with no sky
+                            // pixels to separate; keep solid black instead of per-pixel random noise
+                            // (which inflates dark cavity splats and outside-cropbox seals) and avoid
+                            // allocating and rendering a full-resolution [3, H, W] sky buffer.
                             skybox_bg_buffer_ = {};
                             if (!skybox_black_bg_.is_valid()) {
                                 skybox_black_bg_ = lfs::core::Tensor::zeros(
@@ -6443,6 +6434,7 @@ namespace lfs::training {
                             }
                             bg_ptr = &skybox_black_bg_;
                         } else {
+                            skybox_mask = skybox_segment_mask(*cam, step_params);
                             const float kept_bg_power =
                                 skybox_mask ? random_bg_power_for_camera(*cam, gt_image, step_params) : 1.0f;
                             bg_image = get_skybox_background_for_camera(
@@ -7056,14 +7048,16 @@ namespace lfs::training {
                                 (cam && !cam->is_undistort_prepared())
                                     ? photometric_weights_.weight_for_camera(cam->uid())
                                     : std::optional<float>{};
-                            if (use_mask || roi_weight.is_valid() || structure_map.is_valid() || diffuse_sidecar.has_value()) {
+                            const bool has_blur_weight =
+                                diffuse_sidecar.has_value() && *diffuse_sidecar < 0.9999f;
+                            if (use_mask || roi_weight.is_valid() || structure_map.is_valid() || has_blur_weight) {
 
                                 lfs::core::Tensor mask_tile = mask;
 
                                 auto result = compute_photometric_loss_with_mask(
                                     corrected_image, gt_tile, mask_tile, roi_weight, output.alpha,
                                     step_params, raw_loss_input, structure_map, iter, learning_fit,
-                                    diffuse_sidecar, &opacity_roi_weight);
+                                    has_blur_weight ? diffuse_sidecar : std::nullopt, &opacity_roi_weight);
                                 if (!result) {
                                     nvtxRangePop();
                                     nvtxRangePop();
@@ -7249,7 +7243,6 @@ namespace lfs::training {
                         std::optional<lfs::training::kernels::DepthRayGrid> active_depth_ray_grid;
                         bool median_grad_active = false;
                         lfs::core::Tensor tile_error_map;
-                        lfs::core::Tensor tile_diffuse_weight;
                         lfs::core::Tensor mask_tile;
                         // Retain the photometric workspace view through all normal terms.
                         lfs::core::Tensor normal_terms_weight;
@@ -7317,10 +7310,12 @@ namespace lfs::training {
                             (cam && !cam->is_undistort_prepared())
                                 ? photometric_weights_.weight_for_camera(cam->uid())
                                 : std::optional<float>{};
+                        const bool has_blur_weight =
+                            diffuse_sidecar.has_value() && *diffuse_sidecar < 0.9999f;
                         const bool used_masked_fused =
                             (step_params.thin_structure_weight > 0.0f || roi_weight.is_valid() ||
                              step_params.loss_saturation_threshold > 0.0f ||
-                             diffuse_sidecar.has_value() ||
+                             has_blur_weight ||
                              (use_mask &&
                               (step_params.mask_mode == lfs::core::param::MaskMode::Segment ||
                                step_params.mask_mode == lfs::core::param::MaskMode::Ignore ||
@@ -7378,12 +7373,12 @@ namespace lfs::training {
                                     sat_stream);
                                 photometric_roi_weight = sat_mask_buffer_;
                             }
-                            if (use_mask || photometric_roi_weight.is_valid() || structure_map.is_valid() || diffuse_sidecar.has_value()) {
+                            if (use_mask || photometric_roi_weight.is_valid() || structure_map.is_valid() || has_blur_weight) {
 
                                 auto result = compute_photometric_loss_with_mask(
                                     corrected_image, gt_tile, mask_tile, photometric_roi_weight, output.alpha,
                                     step_params, raw_loss_input, structure_map, iter, learning_fit,
-                                    diffuse_sidecar, &opacity_roi_weight);
+                                    has_blur_weight ? diffuse_sidecar : std::nullopt, &opacity_roi_weight);
                                 if (!result) {
                                     nvtxRangePop();
                                     nvtxRangePop();
@@ -7404,7 +7399,6 @@ namespace lfs::training {
                                 tile_grad_alpha = result->grad_alpha;
                                 tile_mask_regularization_loss = result->mask_regularization_loss;
                                 normal_terms_weight = result->normal_pixel_weight;
-                                tile_diffuse_weight = result->diffuse_weight;
                                 accum_term(loss_breakdown.photo, tile_loss);
                                 accum_term(loss_breakdown.mask_reg, tile_mask_regularization_loss);
                             } else {
@@ -8233,9 +8227,8 @@ namespace lfs::training {
                             }
                         }
 
-                        if (tile_error_map.is_valid() && tile_diffuse_weight.is_valid() &&
-                            tile_error_map.numel() == tile_diffuse_weight.numel()) {
-                            tile_error_map.mul_(tile_diffuse_weight.reshape(tile_error_map.shape()));
+                        if (tile_error_map.is_valid() && has_blur_weight) {
+                            tile_error_map.mul_(*diffuse_sidecar);
                         }
 
                         // Growth credit follows the ROI pixel weights, so splats grow where the crop

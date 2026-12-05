@@ -358,26 +358,13 @@ TEST(MaskPreprocessFusionTest, PhotometricRobustWeightProtectsFineTextAndSuppres
         }
     }
 
-    // Sidecar map [24, 24] with top-left quadrant 128 (~0.502) and remaining 255.
-    constexpr int SH = 24;
-    constexpr int SW = 24;
-    std::vector<uint8_t> sidecar_h(SH * SW, 255);
-    for (int y = 0; y < 8; ++y) {
-        for (int x = 0; x < 8; ++x) {
-            sidecar_h[y * SW + x] = 128;
-        }
-    }
-    auto sidecar = Tensor::empty({SH, SW}, Device::CPU, DataType::UInt8);
-    std::copy(sidecar_h.begin(), sidecar_h.end(), sidecar.ptr<uint8_t>());
-    sidecar = sidecar.to(Device::CUDA);
-
     const auto base = Tensor::full({H, W}, 1.0f, Device::CUDA);
     const auto corr = Tensor::from_vector(corr_h, {3, H, W}, Device::CUDA);
     const auto gt = Tensor::from_vector(gt_h, {3, H, W}, Device::CUDA);
 
     lfs::training::kernels::PhotometricRobustWorkspace rws;
     const auto out = lfs::training::kernels::compute_photometric_robust_weight(
-        base, sidecar, corr, gt, /*online_suppress=*/true, rws);
+        base, /*frame_weight=*/1.0f, corr, gt, /*online_suppress=*/true, rws);
     ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
 
     const auto loss_cpu = out.loss_weight.to(Device::CPU);
@@ -385,9 +372,9 @@ TEST(MaskPreprocessFusionTest, PhotometricRobustWeightProtectsFineTextAndSuppres
     const float* p = loss_cpu.ptr<float>();
     const float* ps = static_cpu.ptr<float>();
 
-    // Sidecar bilinear check in interior of [0..8) scaled block -> 128/255 ~= 0.50196.
-    EXPECT_NEAR(p[8 * W + 8], 128.0f / 255.0f, 0.02f);
-    EXPECT_NEAR(ps[8 * W + 8], 128.0f / 255.0f, 0.02f);
+    // Unperturbed interior pixel keeps full weight.
+    EXPECT_NEAR(p[8 * W + 8], 1.0f, 1e-4f);
+    EXPECT_NEAR(ps[8 * W + 8], 1.0f, 1e-4f);
 
     // Fine 2 px text stroke must stay high weight (>= 0.95).
     EXPECT_GE(p[42 * W + 20], 0.95f);
@@ -407,6 +394,16 @@ TEST(MaskPreprocessFusionTest, PhotometricRobustWeightProtectsFineTextAndSuppres
     // Static weight (for densification error map) must ignore online residual suppression.
     EXPECT_GE(ps[32 * W + 64], 0.99f);
     EXPECT_GE(ps[72 * W + 24], 0.99f);
+
+    // Blur-weight mode (online_suppress = false) applies uniform scalar frame scaling even on +/-0.45 residuals.
+    const auto out_blur = lfs::training::kernels::compute_photometric_robust_weight(
+        base, /*frame_weight=*/0.5f, corr, gt, /*online_suppress=*/false, rws);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    const auto blur_cpu = out_blur.loss_weight.to(Device::CPU);
+    const float* pb = blur_cpu.ptr<float>();
+    EXPECT_NEAR(pb[8 * W + 8], 0.5f, 1e-4f);
+    EXPECT_NEAR(pb[32 * W + 64], 0.5f, 1e-4f);
+    EXPECT_NEAR(pb[72 * W + 24], 0.5f, 1e-4f);
 }
 
 TEST(MaskPreprocessFusionTest, LogBarrierOpacityPenaltyMatchesConvexFormulaAndCapsSlope) {
@@ -454,21 +451,13 @@ TEST(MaskPreprocessFusionTest, PhotometricRobustWeightProtectsUnsolidHolesAndRes
     std::vector<float> corr_h(3 * N, 0.25f);
     std::vector<float> gt_h(3 * N, 0.70f); // +0.45 gross residual everywhere so online_suppress triggers when solid
     std::vector<float> alpha_h(N, 0.95f);
-    std::vector<uint8_t> sidecar_h(N, 255);
 
     for (int y = 0; y < H; ++y) {
         for (int x = 0; x < W; ++x) {
             const int idx = y * W + x;
-            const bool left_half = (x < 16);
-            alpha_h[idx] = left_half ? 0.20f : 0.95f;
-            const bool upper_half = (y < 8);
-            sidecar_h[idx] = upper_half ? 0 : 255;
+            alpha_h[idx] = (x < 16) ? 0.20f : 0.95f;
         }
     }
-
-    auto sidecar = Tensor::empty({static_cast<size_t>(H), static_cast<size_t>(W)}, Device::CPU, DataType::UInt8);
-    std::copy(sidecar_h.begin(), sidecar_h.end(), sidecar.ptr<uint8_t>());
-    sidecar = sidecar.to(Device::CUDA);
 
     const auto base = Tensor::full({static_cast<size_t>(H), static_cast<size_t>(W)}, 1.0f, Device::CUDA);
     const auto corr = Tensor::from_vector(corr_h, {3, static_cast<size_t>(H), static_cast<size_t>(W)}, Device::CUDA);
@@ -476,30 +465,52 @@ TEST(MaskPreprocessFusionTest, PhotometricRobustWeightProtectsUnsolidHolesAndRes
     const auto alpha = Tensor::from_vector(alpha_h, {1, static_cast<size_t>(H), static_cast<size_t>(W)}, Device::CUDA);
 
     lfs::training::kernels::PhotometricRobustWorkspace rws;
-    const auto out = lfs::training::kernels::compute_photometric_robust_weight(
-        base, sidecar, corr, gt, /*online_suppress=*/true, rws, nullptr, alpha);
-    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
-
-    const auto loss_cpu = out.loss_weight.to(Device::CPU);
-    const auto static_cpu = out.static_weight.to(Device::CPU);
-    const float* p = loss_cpu.ptr<float>();
-    const float* ps = static_cpu.ptr<float>();
-
-    // Left-upper (alpha=0.20, sidecar=0): unsolid hole gets sidecar floor and skips online_suppress.
     const float expected_floor = 0.35f * ((0.85f - 0.20f) / 0.85f);
-    EXPECT_NEAR(ps[4 * W + 8], expected_floor, 1e-4f);
-    EXPECT_NEAR(p[4 * W + 8], expected_floor, 1e-4f);
 
-    // Left-lower (alpha=0.20, sidecar=255): unsolid hole skips online_suppress even with +0.45 residual.
-    EXPECT_NEAR(ps[12 * W + 8], 1.0f, 1e-4f);
-    EXPECT_NEAR(p[12 * W + 8], 1.0f, 1e-4f);
+    // 1) frame_weight = 0.0f: unsolid hole (alpha=0.20) gets unsolid sidecar floor; solid surface gets 0.
+    {
+        const auto out = lfs::training::kernels::compute_photometric_robust_weight(
+            base, /*frame_weight=*/0.0f, corr, gt, /*online_suppress=*/true, rws, nullptr, alpha);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
 
-    // Right-upper (alpha=0.95, sidecar=0): solid surface restores full zero sidecar suppression.
-    EXPECT_NEAR(ps[4 * W + 24], 0.0f, 1e-5f);
-    EXPECT_NEAR(p[4 * W + 24], 0.0f, 1e-5f);
+        const auto loss_cpu = out.loss_weight.to(Device::CPU);
+        const auto static_cpu = out.static_weight.to(Device::CPU);
+        const float* p = loss_cpu.ptr<float>();
+        const float* ps = static_cpu.ptr<float>();
 
-    // Right-lower (alpha=0.95, sidecar=255): solid surface still triggers online_suppress (< 0.30).
-    EXPECT_NEAR(ps[12 * W + 24], 1.0f, 1e-4f);
-    EXPECT_LT(p[12 * W + 24], 0.30f);
-    EXPECT_GE(p[12 * W + 24], 0.19f);
+        EXPECT_NEAR(ps[4 * W + 8], expected_floor, 1e-4f);
+        EXPECT_NEAR(p[4 * W + 8], expected_floor, 1e-4f);
+        EXPECT_NEAR(ps[4 * W + 24], 0.0f, 1e-5f);
+        EXPECT_NEAR(p[4 * W + 24], 0.0f, 1e-5f);
+    }
+
+    // 2) frame_weight = 1.0f with online_suppress = true: unsolid hole skips online_suppress; solid surface suppresses (< 0.30).
+    {
+        const auto out = lfs::training::kernels::compute_photometric_robust_weight(
+            base, /*frame_weight=*/1.0f, corr, gt, /*online_suppress=*/true, rws, nullptr, alpha);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+        const auto loss_cpu = out.loss_weight.to(Device::CPU);
+        const auto static_cpu = out.static_weight.to(Device::CPU);
+        const float* p = loss_cpu.ptr<float>();
+        const float* ps = static_cpu.ptr<float>();
+
+        EXPECT_NEAR(ps[12 * W + 8], 1.0f, 1e-4f);
+        EXPECT_NEAR(p[12 * W + 8], 1.0f, 1e-4f);
+        EXPECT_NEAR(ps[12 * W + 24], 1.0f, 1e-4f);
+        EXPECT_LT(p[12 * W + 24], 0.30f);
+        EXPECT_GE(p[12 * W + 24], 0.19f);
+    }
+
+    // 3) frame_weight = 1.0f with online_suppress = false: solid surface stays 1.0f even with +0.45 residual.
+    {
+        const auto out = lfs::training::kernels::compute_photometric_robust_weight(
+            base, /*frame_weight=*/1.0f, corr, gt, /*online_suppress=*/false, rws, nullptr, alpha);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+        const auto loss_cpu = out.loss_weight.to(Device::CPU);
+        const float* p = loss_cpu.ptr<float>();
+        EXPECT_NEAR(p[12 * W + 8], 1.0f, 1e-4f);
+        EXPECT_NEAR(p[12 * W + 24], 1.0f, 1e-4f);
+    }
 }

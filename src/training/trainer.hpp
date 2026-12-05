@@ -546,9 +546,6 @@ namespace lfs::training {
             lfs::core::Tensor normal_pixel_weight;
             // Already included in loss; retain it when replacing only the image terms for ROI reporting.
             lfs::core::Tensor mask_regularization_loss;
-            // Offline static confidence weight (base * sidecar only, excluding online residual suppression)
-            // for densify error map.
-            lfs::core::Tensor diffuse_weight;
         };
 
         // Masked photometric loss with optional alpha gradient
