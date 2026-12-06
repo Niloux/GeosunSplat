@@ -34,15 +34,15 @@ namespace {
     constexpr uint32_t BILATERAL_LEGACY_VERSION = 1;
     constexpr uint32_t BILATERAL_VERSION = 3;
     constexpr size_t BILATERAL_CONFIG_OFFSET = 24;
-    constexpr size_t BILATERAL_CONFIG_BLOCK_BYTES = 64;
-    constexpr uint32_t BILATERAL_CONFIG_SCHEMA_VERSION = 2;
-    constexpr uint32_t BILATERAL_CONFIG_V2_BYTES = 56;
+    constexpr size_t BILATERAL_CONFIG_BLOCK_BYTES = 68;
+    constexpr uint32_t BILATERAL_CONFIG_SCHEMA_VERSION = 3;
+    constexpr uint32_t BILATERAL_CONFIG_V3_BYTES = 60;
 
     constexpr uint32_t PPISP_MAGIC = 0x4C465050;
     constexpr uint32_t PPISP_LEGACY_VERSION = 2;
     constexpr uint32_t PPISP_VERSION = 4;
     constexpr size_t PPISP_CONFIG_OFFSET = 16;
-    constexpr size_t PPISP_CONFIG_BLOCK_BYTES = 100;
+    constexpr size_t PPISP_CONFIG_BLOCK_BYTES = 108;
 
     constexpr uint32_t CONTROLLER_POOL_MAGIC = 0x4C465043;
     constexpr uint32_t CONTROLLER_POOL_LEGACY_VERSION = 1;
@@ -52,8 +52,8 @@ namespace {
 
     constexpr uint32_t CONFIG_SCHEMA_VERSION = 1;
     constexpr uint32_t OPTIMIZER_CONFIG_V1_BYTES = 52;
-    constexpr uint32_t PPISP_CONFIG_SCHEMA_VERSION = 4;
-    constexpr uint32_t PPISP_CONFIG_V4_BYTES = 96;
+    constexpr uint32_t PPISP_CONFIG_SCHEMA_VERSION = 5;
+    constexpr uint32_t PPISP_CONFIG_V5_BYTES = 100;
 
     struct LegacyBilateralConfigV1 {
         double lr;
@@ -165,6 +165,7 @@ namespace {
             .warmup_steps = 7,
             .warmup_start_factor = 0.23,
             .final_lr_factor = 0.37,
+            .use_adagrad = true,
         };
     }
 
@@ -188,6 +189,7 @@ namespace {
             .exposure_prior = 0.53f,
             .color_l2 = 0.09f,
             .train_vignetting = false,
+            .use_adagrad = true,
         };
     }
 
@@ -229,6 +231,7 @@ namespace {
         EXPECT_FLOAT_EQ(actual.exposure_prior, expected.exposure_prior);
         EXPECT_FLOAT_EQ(actual.color_l2, expected.color_l2);
         EXPECT_EQ(actual.train_vignetting, expected.train_vignetting);
+        EXPECT_EQ(actual.use_adagrad, expected.use_adagrad);
     }
 
     template <typename Config>
@@ -261,7 +264,7 @@ namespace {
         const lfs::training::PPISP::Config& config) {
         EXPECT_EQ(read_little_endian<uint32_t>(bytes, offset), PPISP_CONFIG_SCHEMA_VERSION);
         offset += sizeof(uint32_t);
-        EXPECT_EQ(read_little_endian<uint32_t>(bytes, offset), PPISP_CONFIG_V4_BYTES);
+        EXPECT_EQ(read_little_endian<uint32_t>(bytes, offset), PPISP_CONFIG_V5_BYTES);
         offset += sizeof(uint32_t);
         EXPECT_DOUBLE_EQ(read_little_endian<double>(bytes, offset), config.lr);
         offset += sizeof(double);
@@ -298,6 +301,8 @@ namespace {
         EXPECT_FLOAT_EQ(read_little_endian<float>(bytes, offset), config.color_l2);
         offset += sizeof(float);
         EXPECT_EQ(read_little_endian<int32_t>(bytes, offset), config.train_vignetting ? 1 : 0);
+        offset += sizeof(int32_t);
+        EXPECT_EQ(read_little_endian<int32_t>(bytes, offset), config.use_adagrad ? 1 : 0);
     }
 
     template <typename Load>
@@ -374,7 +379,7 @@ namespace {
         size_t offset = BILATERAL_CONFIG_OFFSET;
         EXPECT_EQ(read_little_endian<uint32_t>(bytes, offset), BILATERAL_CONFIG_SCHEMA_VERSION);
         offset += sizeof(uint32_t);
-        EXPECT_EQ(read_little_endian<uint32_t>(bytes, offset), BILATERAL_CONFIG_V2_BYTES);
+        EXPECT_EQ(read_little_endian<uint32_t>(bytes, offset), BILATERAL_CONFIG_V3_BYTES);
         offset += sizeof(uint32_t);
         EXPECT_DOUBLE_EQ(read_little_endian<double>(bytes, offset), config.lr);
         offset += sizeof(double);
@@ -392,10 +397,13 @@ namespace {
         offset += sizeof(double);
         EXPECT_EQ(read_little_endian<int32_t>(bytes, offset),
                   static_cast<int32_t>(lfs::training::BilateralGridParameterization::Affine));
+        offset += sizeof(int32_t);
+        EXPECT_EQ(read_little_endian<int32_t>(bytes, offset), config.use_adagrad ? 1 : 0);
 
         lfs::training::BilateralGrid loaded(1, 1, 1, 1, 1);
         loaded.deserialize(stream);
         expect_optimizer_config_eq(config, loaded.get_config());
+        EXPECT_EQ(loaded.get_config().use_adagrad, config.use_adagrad);
     }
 
     TEST(BilateralGridConfigSerializationTest, VersionTwoOmitsLastStepAndDefaultsToZero) {
@@ -438,6 +446,7 @@ namespace {
         lfs::training::BilateralGrid loaded(1, 1, 1, 1, 1);
         loaded.deserialize(stream);
         expect_optimizer_config_eq(config, loaded.get_config());
+        EXPECT_FALSE(loaded.get_config().use_adagrad);
     }
 
     TEST(PPISPConfigSerializationTest, NewFormatRoundTripPreservesEveryField) {
@@ -494,6 +503,7 @@ namespace {
         expected.exposure_prior = 0.0f;
         expected.color_l2 = 0.0f;
         expected.train_vignetting = true; // v2/v3 blobs predate the field; default is trainable
+        expected.use_adagrad = false;     // v2-v4 blobs predate the field; default is Adam
         expect_ppisp_config_eq(expected, loaded.get_config());
     }
 

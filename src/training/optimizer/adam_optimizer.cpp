@@ -702,6 +702,7 @@ namespace lfs::training {
                     sb_min_beta_,
                     4.0f,
                     sb_lr * sb_color_reg_,
+                    sb_lr * sb_chroma_reg_,
                     gut_cfg.blend_peak,
                     sb.stream());
             }
@@ -867,6 +868,7 @@ namespace lfs::training {
                         static_cast<float>(bias_correction2_sqrt_rcp),
                         sb_min_beta_,
                         4.0f,
+                        0.0f,
                         0.0f,
                         nullptr,
                         static_cast<int>(sb_state.step_count),
@@ -1770,6 +1772,7 @@ namespace lfs::training {
             sb_min_beta_,
             4.0f,
             sb_lr * sb_color_reg_,
+            sb_lr * sb_chroma_reg_,
             blend_peak,
             static_cast<int>(state.step_count),
             allow_lazy,

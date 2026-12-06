@@ -3316,6 +3316,9 @@ namespace lfs::training {
         if (_optimizer) {
             _optimizer->set_param_lr(ParamType::Scaling, _scale_lr_current);
             sync_mean_learning_rate();
+            _optimizer->set_sb_constraints(
+                resolved_params.sb_start_iter, resolved_params.sb_min_beta,
+                resolved_params.sb_color_reg, resolved_params.sb_chroma_reg);
         }
     }
 

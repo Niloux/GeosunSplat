@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <gtest/gtest.h>
 #include <sstream>
@@ -222,18 +223,43 @@ namespace {
         EXPECT_NEAR(gpu_tv, cpu, 1e-5f);
 
         constexpr float kWeight = 1.0f;
-        const auto cpu_g = cpu_tv_grad(host, kWeight, 2, 12, 3, 3, 3);
         const int slice = 12 * 3 * 3 * 3;
         for (int image = 0; image < 2; ++image) {
+            const std::vector<float> slice_host(
+                host.begin() + static_cast<std::ptrdiff_t>(image * slice),
+                host.begin() + static_cast<std::ptrdiff_t>((image + 1) * slice));
+            const auto cpu_g = cpu_tv_grad(slice_host, kWeight, 1, 12, 3, 3, 3);
             grid.zero_grad();
             grid.tv_backward(kWeight, image);
             const std::vector<float> gpu_grad = cpu_copy(grid.grad_slice());
             ASSERT_EQ(gpu_grad.size(), static_cast<size_t>(slice));
             for (int i = 0; i < slice; ++i) {
                 EXPECT_NEAR(gpu_grad[static_cast<size_t>(i)],
-                            cpu_g[static_cast<size_t>(image * slice + i)], 1e-5f)
+                            cpu_g[static_cast<size_t>(i)], 1e-5f)
                     << "image " << image << " index " << i;
             }
+        }
+
+        // Single-image TV forward/backward must be invariant to dataset image count N.
+        BilateralGrid grid20(20, 3, 3, 3, 20);
+        auto& grids20 = grid20.grids();
+        std::vector<float> host20 = cpu_copy(grids20);
+        std::copy(host.begin(), host.begin() + static_cast<std::ptrdiff_t>(slice), host20.begin());
+        grids20.copy_from(Tensor::from_vector(host20, grids20.shape(), Device::CUDA));
+
+        const float tv2_img0 = grid.tv_loss_gpu(0).cpu().item<float>();
+        const float tv20_img0 = grid20.tv_loss_gpu(0).cpu().item<float>();
+        EXPECT_NEAR(tv20_img0, tv2_img0, 1e-6f);
+
+        grid.zero_grad();
+        grid.tv_backward(kWeight, 0);
+        const std::vector<float> grad2 = cpu_copy(grid.grad_slice());
+        grid20.zero_grad();
+        grid20.tv_backward(kWeight, 0);
+        const std::vector<float> grad20 = cpu_copy(grid20.grad_slice());
+        ASSERT_EQ(grad20.size(), grad2.size());
+        for (size_t i = 0; i < grad2.size(); ++i) {
+            EXPECT_NEAR(grad20[i], grad2[i], 1e-6f) << "index " << i;
         }
     }
 

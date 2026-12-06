@@ -745,6 +745,7 @@ namespace lfs::gui {
         if (beginSection("##SecAppearance", "外观与高光", false, {
                 {"外观校正模式", "use_exposure_correction use_ppisp use_bilateral_grid ppisp", appearance_mode_mod},
                 {"曝光网格起始步", "exposure_correction_grid_start_iter", opt.exposure_correction_grid_start_iter != def_opt.exposure_correction_grid_start_iter},
+                {"PPISP AdaGrad LR", "ppisp_adagrad_lr", floatDiff(opt.ppisp_adagrad_lr, def_opt.ppisp_adagrad_lr)},
                 {"PPISP LR", "ppisp_lr", floatDiff(opt.ppisp_lr, def_opt.ppisp_lr)},
                 {"PPISP 正则", "ppisp_reg_weight", floatDiff(opt.ppisp_reg_weight, def_opt.ppisp_reg_weight)},
                 {"PPISP 预热步", "ppisp_warmup_steps", opt.ppisp_warmup_steps != def_opt.ppisp_warmup_steps},
@@ -756,12 +757,14 @@ namespace lfs::gui {
                 {"蒸馏时冻结高斯", "ppisp_freeze_gaussians", opt.ppisp_freeze_gaussians_on_distill != def_opt.ppisp_freeze_gaussians_on_distill},
                 {"从 Sidecar 冻结 PPISP", "ppisp_freeze_from_sidecar", opt.ppisp_freeze_from_sidecar != def_opt.ppisp_freeze_from_sidecar},
                 {"PPISP Sidecar 路径", "ppisp_sidecar_path", opt.ppisp_sidecar_path != def_opt.ppisp_sidecar_path},
+                {"双边网格 AdaGrad LR", "bilateral_grid_adagrad_lr", floatDiff(opt.bilateral_grid_adagrad_lr, def_opt.bilateral_grid_adagrad_lr)},
                 {"双边网格 LR", "bilateral_grid_lr", floatDiff(opt.bilateral_grid_lr, def_opt.bilateral_grid_lr)},
                 {"TV 损失权重", "tv_loss_weight", floatDiff(opt.tv_loss_weight, def_opt.tv_loss_weight)},
                 {"网格尺寸 (X/Y/W)", "bilateral_grid_x bilateral_grid_y bilateral_grid_w", bilateral_dims_mod},
                 {"SB 高光瓣数", "sb_lobes", opt.sb_lobes != def_opt.sb_lobes},
                 {"SB 学习率", "sb_params_lr", floatDiff(opt.sb_params_lr, def_opt.sb_params_lr)},
                 {"SB 颜色正则", "sb_color_reg", floatDiff(opt.sb_color_reg, def_opt.sb_color_reg)},
+                {"SB 色度正则", "sb_chroma_reg", floatDiff(opt.sb_chroma_reg, def_opt.sb_chroma_reg)},
                 {"SB 最小 Beta", "sb_min_beta", floatDiff(opt.sb_min_beta, def_opt.sb_min_beta)},
                 {"SB 启用步数", "sb_start_iter", opt.sb_start_iter != def_opt.sb_start_iter},
                 {"导出剔除 SB", "sb_strip_on_export", opt.sb_strip_on_export != def_opt.sb_strip_on_export},
@@ -811,10 +814,18 @@ namespace lfs::gui {
                          [&]() { ImGui::DragInt("##exposure_grid_start", &opt.exposure_correction_grid_start_iter, 50.0f, -1, 100000); });
             }
             if (ppisp_active || show_conditional_matches) {
-                childRow("PPISP LR", "ppisp_lr", "PPISP 外观校正模块学习率",
-                         floatDiff(opt.ppisp_lr, def_opt.ppisp_lr),
-                         [&]() { opt.ppisp_lr = def_opt.ppisp_lr; },
-                         [&]() { ImGui::InputFloat("##ppisp_lr", &opt.ppisp_lr, 0.0f, 0.0f, "%.5f"); });
+                if (opt.use_exposure_correction || show_conditional_matches) {
+                    childRow("PPISP AdaGrad LR", "ppisp_adagrad_lr", "联合曝光校正模式下的 PPISP AdaGrad 学习率",
+                             floatDiff(opt.ppisp_adagrad_lr, def_opt.ppisp_adagrad_lr),
+                             [&]() { opt.ppisp_adagrad_lr = def_opt.ppisp_adagrad_lr; },
+                             [&]() { ImGui::InputFloat("##ppisp_adagrad_lr", &opt.ppisp_adagrad_lr, 0.0f, 0.0f, "%.4f"); });
+                }
+                if (!opt.use_exposure_correction || show_conditional_matches) {
+                    childRow("PPISP LR", "ppisp_lr", "PPISP 外观校正模块学习率",
+                             floatDiff(opt.ppisp_lr, def_opt.ppisp_lr),
+                             [&]() { opt.ppisp_lr = def_opt.ppisp_lr; },
+                             [&]() { ImGui::InputFloat("##ppisp_lr", &opt.ppisp_lr, 0.0f, 0.0f, "%.5f"); });
+                }
                 childRow("PPISP 正则", "ppisp_reg_weight", "防止外观校正过度漂移的正则权重",
                          floatDiff(opt.ppisp_reg_weight, def_opt.ppisp_reg_weight),
                          [&]() { opt.ppisp_reg_weight = def_opt.ppisp_reg_weight; },
@@ -881,10 +892,18 @@ namespace lfs::gui {
                 }
             }
             if (bgrid_active || show_conditional_matches) {
-                childRow("双边网格 LR", "bilateral_grid_lr", "双边网格学习率",
-                         floatDiff(opt.bilateral_grid_lr, def_opt.bilateral_grid_lr),
-                         [&]() { opt.bilateral_grid_lr = def_opt.bilateral_grid_lr; },
-                         [&]() { ImGui::InputFloat("##bilateral_grid_lr", &opt.bilateral_grid_lr, 0.0f, 0.0f, "%.5f"); });
+                if (opt.use_exposure_correction || show_conditional_matches) {
+                    childRow("双边网格 AdaGrad LR", "bilateral_grid_adagrad_lr", "联合曝光校正模式下的双边网格 AdaGrad 学习率",
+                             floatDiff(opt.bilateral_grid_adagrad_lr, def_opt.bilateral_grid_adagrad_lr),
+                             [&]() { opt.bilateral_grid_adagrad_lr = def_opt.bilateral_grid_adagrad_lr; },
+                             [&]() { ImGui::InputFloat("##bilateral_grid_adagrad_lr", &opt.bilateral_grid_adagrad_lr, 0.0f, 0.0f, "%.4f"); });
+                }
+                if (!opt.use_exposure_correction || show_conditional_matches) {
+                    childRow("双边网格 LR", "bilateral_grid_lr", "双边网格学习率",
+                             floatDiff(opt.bilateral_grid_lr, def_opt.bilateral_grid_lr),
+                             [&]() { opt.bilateral_grid_lr = def_opt.bilateral_grid_lr; },
+                             [&]() { ImGui::InputFloat("##bilateral_grid_lr", &opt.bilateral_grid_lr, 0.0f, 0.0f, "%.5f"); });
+                }
                 childRow("TV 损失权重", "tv_loss_weight", "双边网格总变差 (Total Variation) 平滑权重",
                          floatDiff(opt.tv_loss_weight, def_opt.tv_loss_weight),
                          [&]() { opt.tv_loss_weight = def_opt.tv_loss_weight; },
@@ -926,6 +945,10 @@ namespace lfs::gui {
                          floatDiff(opt.sb_color_reg, def_opt.sb_color_reg),
                          [&]() { opt.sb_color_reg = def_opt.sb_color_reg; },
                          [&]() { ImGui::InputFloat("##sb_color_reg", &opt.sb_color_reg, 0.0f, 0.0f, "%.5f"); });
+                childRow("SB 色度正则", "sb_chroma_reg", "抑制 SB 波瓣 RGB 通道分化（绿-品红伪影）的消色差惩罚权重",
+                         floatDiff(opt.sb_chroma_reg, def_opt.sb_chroma_reg),
+                         [&]() { opt.sb_chroma_reg = def_opt.sb_chroma_reg; },
+                         [&]() { ImGui::InputFloat("##sb_chroma_reg", &opt.sb_chroma_reg, 0.0f, 0.0f, "%.5f"); });
                 childRow("SB 最小 Beta", "sb_min_beta", "Spherical Beta 瓣宽最小下限 (-4~4)",
                          floatDiff(opt.sb_min_beta, def_opt.sb_min_beta),
                          [&]() { opt.sb_min_beta = def_opt.sb_min_beta; },

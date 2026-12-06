@@ -61,6 +61,7 @@ namespace lfs::app {
             OptimizationCliBinding{"--sb-lobes", "sb_lobes", OptimizationCliParseType::Integer, false, " [0-8]; uses the gsplat rasterizer (--gut)"},
             OptimizationCliBinding{"--sb-params-lr", "sb_params_lr", OptimizationCliParseType::Float},
             OptimizationCliBinding{"--sb-color-reg", "sb_color_reg", OptimizationCliParseType::Float},
+            OptimizationCliBinding{"--sb-chroma-reg", "sb_chroma_reg", OptimizationCliParseType::Float},
             OptimizationCliBinding{"--sb-min-beta", "sb_min_beta", OptimizationCliParseType::Float},
             OptimizationCliBinding{"--sb-start-iter", "sb_start_iter", OptimizationCliParseType::Integer},
             OptimizationCliBinding{"--sb-strip-on-export", "sb_strip_on_export", OptimizationCliParseType::Bool},
@@ -116,6 +117,8 @@ namespace lfs::app {
             OptimizationCliBinding{"--bilateral-grid", "use_bilateral_grid", OptimizationCliParseType::Bool},
             OptimizationCliBinding{"--exposure-correction", "use_exposure_correction", OptimizationCliParseType::Bool},
             OptimizationCliBinding{"--no-exposure-correction", "use_exposure_correction", OptimizationCliParseType::Bool, true},
+            OptimizationCliBinding{"--ppisp-adagrad-lr", "ppisp_adagrad_lr", OptimizationCliParseType::Float},
+            OptimizationCliBinding{"--bilateral-grid-adagrad-lr", "bilateral_grid_adagrad_lr", OptimizationCliParseType::Float},
             OptimizationCliBinding{"--pose-opt", "pose_opt", OptimizationCliParseType::Bool},
             OptimizationCliBinding{"--no-calibration-correction", "calibration_correction", OptimizationCliParseType::Bool, true},
             OptimizationCliBinding{"--ppisp", "ppisp", OptimizationCliParseType::Bool},
@@ -742,6 +745,9 @@ namespace lfs::app {
             ::args::ValueFlag<float> sb_color_reg(
                 training_group, "sb_color_reg",
                 optimization_cli_help("--sb-color-reg"), {"sb-color-reg"});
+            ::args::ValueFlag<float> sb_chroma_reg(
+                training_group, "sb_chroma_reg",
+                optimization_cli_help("--sb-chroma-reg"), {"sb-chroma-reg"});
             ::args::ValueFlag<float> sb_min_beta(
                 training_group, "sb_min_beta",
                 optimization_cli_help("--sb-min-beta"), {"sb-min-beta"});
@@ -1035,6 +1041,12 @@ namespace lfs::app {
             ::args::Flag no_exposure_correction(
                 rendering_group, "no_exposure_correction",
                 optimization_cli_help("--no-exposure-correction"), {"no-exposure-correction"});
+            ::args::ValueFlag<float> ppisp_adagrad_lr(
+                rendering_group, "ppisp_adagrad_lr",
+                optimization_cli_help("--ppisp-adagrad-lr"), {"ppisp-adagrad-lr"});
+            ::args::ValueFlag<float> bilateral_grid_adagrad_lr(
+                rendering_group, "bilateral_grid_adagrad_lr",
+                optimization_cli_help("--bilateral-grid-adagrad-lr"), {"bilateral-grid-adagrad-lr"});
             ::args::ValueFlag<std::string> ppisp_holdout_appearance(
                 rendering_group, "ppisp_holdout_appearance",
                 optimization_cli_help("--ppisp-holdout-appearance"), {"ppisp-holdout-appearance"});
@@ -1502,6 +1514,16 @@ namespace lfs::app {
             if (sb_color_reg && (!std::isfinite(::args::get(sb_color_reg)) || ::args::get(sb_color_reg) < 0.0f)) {
                 return std::unexpected("ERROR: --sb-color-reg must be finite and >= 0");
             }
+            if (sb_chroma_reg && (!std::isfinite(::args::get(sb_chroma_reg)) || ::args::get(sb_chroma_reg) < 0.0f)) {
+                return std::unexpected("ERROR: --sb-chroma-reg must be finite and >= 0");
+            }
+            if (ppisp_adagrad_lr && (!std::isfinite(::args::get(ppisp_adagrad_lr)) || ::args::get(ppisp_adagrad_lr) < 0.0f)) {
+                return std::unexpected("ERROR: --ppisp-adagrad-lr must be finite and >= 0");
+            }
+            if (bilateral_grid_adagrad_lr &&
+                (!std::isfinite(::args::get(bilateral_grid_adagrad_lr)) || ::args::get(bilateral_grid_adagrad_lr) < 0.0f)) {
+                return std::unexpected("ERROR: --bilateral-grid-adagrad-lr must be finite and >= 0");
+            }
             if (sb_min_beta &&
                 (!std::isfinite(::args::get(sb_min_beta)) || ::args::get(sb_min_beta) < -4.0f || ::args::get(sb_min_beta) > 4.0f)) {
                 return std::unexpected("ERROR: --sb-min-beta must be finite and within [-4, 4]");
@@ -1745,6 +1767,9 @@ namespace lfs::app {
                 const bool sb_lobes_present = cli_option_present({"--sb-lobes"});
                 const bool sb_params_lr_present = cli_option_present({"--sb-params-lr"});
                 const bool sb_color_reg_present = cli_option_present({"--sb-color-reg"});
+                const bool sb_chroma_reg_present = cli_option_present({"--sb-chroma-reg"});
+                const bool ppisp_adagrad_lr_present = cli_option_present({"--ppisp-adagrad-lr"});
+                const bool bilateral_grid_adagrad_lr_present = cli_option_present({"--bilateral-grid-adagrad-lr"});
                 const bool sb_min_beta_present = cli_option_present({"--sb-min-beta"});
                 const bool sb_start_iter_present = cli_option_present({"--sb-start-iter"});
                 const bool min_opacity_present = cli_option_present({"--min-opacity"});
@@ -1806,6 +1831,11 @@ namespace lfs::app {
                 if (sb_lobes_present) opt.sb_lobes = ::args::get(sb_lobes);
                 if (sb_params_lr_present) opt.sb_params_lr = ::args::get(sb_params_lr);
                 if (sb_color_reg_present) opt.sb_color_reg = ::args::get(sb_color_reg);
+                if (sb_chroma_reg_present) opt.sb_chroma_reg = ::args::get(sb_chroma_reg);
+                if (ppisp_adagrad_lr_present) opt.ppisp_adagrad_lr = ::args::get(ppisp_adagrad_lr);
+                if (bilateral_grid_adagrad_lr_present) {
+                    opt.bilateral_grid_adagrad_lr = ::args::get(bilateral_grid_adagrad_lr);
+                }
                 if (sb_min_beta_present) opt.sb_min_beta = ::args::get(sb_min_beta);
                 if (sb_start_iter_present) opt.sb_start_iter = ::args::get(sb_start_iter);
                 set_flag(bool(sb_strip_on_export), opt.sb_strip_on_export);
@@ -1950,6 +1980,9 @@ namespace lfs::app {
                 note_opt("sb_lobes", sb_lobes_present);
                 note_opt("sb_params_lr", sb_params_lr_present);
                 note_opt("sb_color_reg", sb_color_reg_present);
+                note_opt("sb_chroma_reg", sb_chroma_reg_present);
+                note_opt("ppisp_adagrad_lr", ppisp_adagrad_lr_present);
+                note_opt("bilateral_grid_adagrad_lr", bilateral_grid_adagrad_lr_present);
                 note_opt("sb_min_beta", sb_min_beta_present);
                 note_opt("sb_start_iter", sb_start_iter_present);
                 note_opt("sb_strip_on_export", bool(sb_strip_on_export));

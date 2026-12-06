@@ -61,6 +61,13 @@ namespace lfs::training::kernels {
                                           float frame_bc1_rcp = -1.0f,
                                           float frame_bc2_sqrt_rcp = -1.0f);
 
+    // One launch covering the four PPISP AdaGrad groups. A group with n==0 is skipped.
+    // Reuses PPISPAdamGroup where exp_avg_sq holds the AdaGrad squared-gradient accumulator.
+    void launch_ppisp_adagrad_update_batched(PPISPAdamGroup exposure, PPISPAdamGroup vignetting,
+                                             PPISPAdamGroup color, PPISPAdamGroup crf,
+                                             float lr, float eps,
+                                             cudaStream_t stream = nullptr);
+
     // Fused vignetting regulariser. Layout [num_cameras, 3, 5]. Null grad or loss
     // skips that output. Grad is accumulated (+=). Caller zeros *loss if writing it.
     void launch_ppisp_vignetting_reg(const float* vignetting_params, float* vignetting_grad, float* loss,

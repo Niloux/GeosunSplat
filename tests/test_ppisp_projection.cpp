@@ -172,4 +172,50 @@ namespace {
         }
     }
 
+    TEST_F(PPISPProjectionTest, AdaGradMatchesClosedFormAndLeavesInactiveFramesUntouched) {
+        PPISP::Config cfg;
+        cfg.lr = 0.1;
+        cfg.eps = 1e-15;
+        cfg.warmup_steps = 500;
+        cfg.train_crf = false;
+        cfg.train_vignetting = false;
+        cfg.use_adagrad = true;
+
+        PPISP ppisp(1000, cfg);
+        ppisp.register_frame(10, 0);
+        ppisp.register_frame(20, 0);
+        ppisp.finalize();
+        EXPECT_DOUBLE_EQ(ppisp.get_lr(), 0.1);
+
+        const_cast<Tensor&>(ppisp.exposure_grad()).copy_from(
+            Tensor::from_vector({0.2f, 99.0f}, {2}, Device::CUDA));
+        const_cast<Tensor&>(ppisp.color_grad()).copy_from(
+            Tensor::from_vector(std::vector<float>(16, -0.4f), {16}, Device::CUDA));
+        ppisp.optimizer_step(10);
+        ppisp.zero_grad();
+        ppisp.scheduler_step();
+        EXPECT_DOUBLE_EQ(ppisp.get_lr(), 0.1);
+
+        const_cast<Tensor&>(ppisp.exposure_grad()).copy_from(
+            Tensor::from_vector({0.6f, 0.0f}, {2}, Device::CUDA));
+        const_cast<Tensor&>(ppisp.color_grad()).copy_from(
+            Tensor::from_vector(std::vector<float>(16, -0.2f), {16}, Device::CUDA));
+        ppisp.optimizer_step(10);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+        const float e1 = -0.1f * 0.2f / (std::sqrt(0.04f) + 1e-15f);
+        const float e2 = e1 - 0.1f * 0.6f / (std::sqrt(0.04f + 0.36f) + 1e-15f);
+        const float c1 = -0.1f * (-0.4f) / (std::sqrt(0.16f) + 1e-15f);
+        const float c2 = c1 - 0.1f * (-0.2f) / (std::sqrt(0.16f + 0.04f) + 1e-15f);
+
+        const auto exp_h = cpu_copy(ppisp.exposure_params());
+        const auto col_h = cpu_copy(ppisp.color_params());
+        EXPECT_NEAR(exp_h[0], e2, 1e-5f);
+        EXPECT_FLOAT_EQ(exp_h[1], 0.0f);
+        for (int c = 0; c < 8; ++c) {
+            EXPECT_NEAR(col_h[c], c2, 1e-5f);
+            EXPECT_FLOAT_EQ(col_h[8 + c], 0.0f);
+        }
+    }
+
 } // namespace

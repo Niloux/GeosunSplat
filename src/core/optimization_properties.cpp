@@ -296,6 +296,13 @@ namespace lfs::core::param {
             .precision(4)
             .ui_step(0.01)
             .flags(PROP_LIVE_UPDATE | PROP_ADVANCED)
+            .float_prop(&OptimizationParameters::sb_chroma_reg,
+                        "sb_chroma_reg", "Spherical Beta Chroma Penalty", d.sb_chroma_reg, 0.0f, 10.0f,
+                        "Pulls each Spherical Beta lobe's RGB channels toward neutral grey to suppress complementary green/magenta view-splitting; 0 turns it off")
+            .strategies({"mrnf"})
+            .precision(4)
+            .ui_step(0.05)
+            .flags(PROP_LIVE_UPDATE | PROP_ADVANCED)
 
             .float_prop(&OptimizationParameters::gut_vis_opacity_entropy_reg,
                         "gut_vis_opacity_entropy_reg", "GUT Visible Opacity Penalty",
@@ -628,6 +635,13 @@ namespace lfs::core::param {
             .precision(6)
             .ui_step(0.00001)
             .all_strategies()
+            .float_prop(&OptimizationParameters::bilateral_grid_adagrad_lr,
+                        "bilateral_grid_adagrad_lr", "Grid AdaGrad LR", d.bilateral_grid_adagrad_lr, 0.0f, 1.0f,
+                        "Bilateral grid AdaGrad learning rate used in combined exposure correction mode")
+            .precision(4)
+            .ui_step(0.005)
+            .flags(PROP_ADVANCED)
+            .all_strategies()
             .float_prop(&OptimizationParameters::tv_loss_weight,
                         "tv_loss_weight", "TV Loss Weight", d.tv_loss_weight, 0.0f, 100.0f,
                         "Total variation loss weight")
@@ -812,6 +826,13 @@ namespace lfs::core::param {
             .tooltip("training.tooltip.ppisp_lr")
             .precision(5)
             .ui_step(0.0001)
+            .flags(PROP_ADVANCED)
+            .all_strategies()
+            .float_prop(&OptimizationParameters::ppisp_adagrad_lr,
+                        "ppisp_adagrad_lr", "PPISP AdaGrad Learning Rate", d.ppisp_adagrad_lr, 0.0f, 1.0f,
+                        "PPISP AdaGrad learning rate used in combined exposure correction mode")
+            .precision(4)
+            .ui_step(0.005)
             .flags(PROP_ADVANCED)
             .all_strategies()
             .float_prop(&OptimizationParameters::ppisp_reg_weight,

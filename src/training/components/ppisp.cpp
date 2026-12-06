@@ -28,11 +28,12 @@ namespace lfs::training {
         constexpr uint32_t CHECKPOINT_MAGIC = 0x4C465050; // "LFPP"
         constexpr uint32_t CHECKPOINT_MIN_VERSION = 2;
         constexpr uint32_t CHECKPOINT_VERSION = 4;
-        constexpr uint32_t CONFIG_SCHEMA_VERSION = 4;
+        constexpr uint32_t CONFIG_SCHEMA_VERSION = 5;
         constexpr uint32_t CONFIG_SCHEMA_V1_BYTES = 76;
         constexpr uint32_t CONFIG_SCHEMA_V2_BYTES = 80;
         constexpr uint32_t CONFIG_SCHEMA_V3_BYTES = 92;
         constexpr uint32_t CONFIG_SCHEMA_V4_BYTES = 96;
+        constexpr uint32_t CONFIG_SCHEMA_V5_BYTES = 100;
 
         struct LegacyConfigV2 {
             double lr;
@@ -56,7 +57,7 @@ namespace lfs::training {
             // Schema v1 is append-only. Bump the schema version and append fields;
             // payload size lets older readers skip the suffix and retain defaults.
             write_little_endian(os, CONFIG_SCHEMA_VERSION, "PPISP config schema");
-            write_little_endian(os, CONFIG_SCHEMA_V4_BYTES, "PPISP config size");
+            write_little_endian(os, CONFIG_SCHEMA_V5_BYTES, "PPISP config size");
             write_little_endian(os, config.lr, "PPISP config lr");
             write_little_endian(os, config.beta1, "PPISP config beta1");
             write_little_endian(os, config.beta2, "PPISP config beta2");
@@ -76,6 +77,8 @@ namespace lfs::training {
             write_little_endian(os, config.color_l2, "PPISP config color_l2");
             write_little_endian(os, static_cast<int32_t>(config.train_vignetting ? 1 : 0),
                                 "PPISP config train_vignetting");
+            write_little_endian(os, static_cast<int32_t>(config.use_adagrad ? 1 : 0),
+                                "PPISP config use_adagrad");
         }
 
         [[nodiscard]] PPISP::Config deserialize_config(std::istream& is) {
@@ -125,6 +128,12 @@ namespace lfs::training {
                     read_little_endian<int32_t>(is, "PPISP config train_vignetting");
                 config.train_vignetting = train_vignetting != 0;
                 consumed = CONFIG_SCHEMA_V4_BYTES;
+            }
+            if (payload_bytes >= CONFIG_SCHEMA_V5_BYTES) {
+                const int32_t use_adagrad =
+                    read_little_endian<int32_t>(is, "PPISP config use_adagrad");
+                config.use_adagrad = use_adagrad != 0;
+                consumed = CONFIG_SCHEMA_V5_BYTES;
             }
             config_serialization_detail::skip_bytes(
                 is, payload_bytes - consumed, "PPISP config");
@@ -200,7 +209,9 @@ namespace lfs::training {
 
     PPISP::PPISP(int total_iterations, Config config)
         : config_(config),
-          current_lr_(config.warmup_steps > 0 ? config.lr * config.warmup_start_factor : config.lr),
+          current_lr_((!config.use_adagrad && config.warmup_steps > 0)
+                          ? config.lr * config.warmup_start_factor
+                          : config.lr),
           initial_lr_(config.lr),
           total_iterations_(total_iterations) {
     }
@@ -1461,6 +1472,32 @@ namespace lfs::training {
                          crf_grad_.ptr<float>(), static_cast<int>(crf_params_.numel())};
         }
         const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
+        if (config_.use_adagrad) {
+            if (active_uid >= 0 && is_known_frame(active_uid)) {
+                const int frame_idx = translate_frame(active_uid);
+                if (frame_steps_.size() != static_cast<size_t>(num_frames_)) {
+                    frame_steps_.assign(static_cast<size_t>(num_frames_), 0);
+                }
+                ++frame_steps_[static_cast<size_t>(frame_idx)];
+                const size_t color_off = static_cast<size_t>(frame_idx) * 8;
+                kernels::launch_ppisp_adagrad_update_batched(
+                    {exposure_params_.ptr<float>() + frame_idx, exposure_exp_avg_.ptr<float>() + frame_idx,
+                     exposure_exp_avg_sq_.ptr<float>() + frame_idx, exposure_grad_.ptr<float>() + frame_idx, 1},
+                    vig_group,
+                    {color_params_.ptr<float>() + color_off, color_exp_avg_.ptr<float>() + color_off,
+                     color_exp_avg_sq_.ptr<float>() + color_off, color_grad_.ptr<float>() + color_off, 8},
+                    crf_group, lr, eps, stream);
+                return;
+            }
+            kernels::launch_ppisp_adagrad_update_batched(
+                {exposure_params_.ptr<float>(), exposure_exp_avg_.ptr<float>(), exposure_exp_avg_sq_.ptr<float>(),
+                 exposure_grad_.ptr<float>(), static_cast<int>(exposure_params_.numel())},
+                vig_group,
+                {color_params_.ptr<float>(), color_exp_avg_.ptr<float>(), color_exp_avg_sq_.ptr<float>(),
+                 color_grad_.ptr<float>(), static_cast<int>(color_params_.numel())},
+                crf_group, lr, eps, stream);
+            return;
+        }
         if (active_uid >= 0 && is_known_frame(active_uid)) {
             const int frame_idx = translate_frame(active_uid);
             if (frame_steps_.size() != static_cast<size_t>(num_frames_)) {
@@ -1505,6 +1542,10 @@ namespace lfs::training {
 
     void PPISP::scheduler_step() {
         ++step_;
+        if (config_.use_adagrad) {
+            current_lr_ = initial_lr_;
+            return;
+        }
 
         if (step_ <= config_.warmup_steps) {
             const double progress = static_cast<double>(step_) / config_.warmup_steps;
@@ -1786,7 +1827,9 @@ namespace lfs::training {
         crf_grad_.zero_();
         step_ = 0;
         frame_steps_.assign(static_cast<size_t>(num_frames_), 0);
-        current_lr_ = config_.warmup_steps > 0 ? initial_lr_ * config_.warmup_start_factor : initial_lr_;
+        current_lr_ = (!config_.use_adagrad && config_.warmup_steps > 0)
+                          ? initial_lr_ * config_.warmup_start_factor
+                          : initial_lr_;
         has_exif_prior_ = false;
         exif_ev_count_ = 0;
         exif_ev_ss_ = 0.0f;

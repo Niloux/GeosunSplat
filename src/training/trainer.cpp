@@ -1480,7 +1480,13 @@ namespace lfs::training {
 
         try {
             BilateralGrid::Config config;
-            config.lr = params_.optimization.bilateral_grid_lr;
+            config.use_adagrad = params_.optimization.use_exposure_correction;
+            config.lr = config.use_adagrad
+                            ? params_.optimization.bilateral_grid_adagrad_lr
+                            : params_.optimization.bilateral_grid_lr;
+            if (config.use_adagrad) {
+                config.warmup_steps = 0;
+            }
 
             const auto parameterization = params_.optimization.use_exposure_correction
                                               ? BilateralGridParameterization::ExposureChroma
@@ -1504,12 +1510,14 @@ namespace lfs::training {
                 config,
                 parameterization);
 
-            LOG_INFO("Bilateral grid initialized: {}x{}x{} for {} camera slots ({} train images)",
+            LOG_INFO("Bilateral grid initialized: {}x{}x{} for {} camera slots ({} train images, {}, lr={:.2e})",
                      params_.optimization.bilateral_grid_X,
                      params_.optimization.bilateral_grid_Y,
                      params_.optimization.bilateral_grid_W,
                      camera_slots,
-                     train_dataset_size_);
+                     train_dataset_size_,
+                     config.use_adagrad ? "AdaGrad" : "Adam",
+                     config.lr);
 
             return {};
         } catch (const std::exception& e) {
@@ -1649,11 +1657,9 @@ namespace lfs::training {
             config.warmup_steps = params_.optimization.ppisp_warmup_steps;
             const bool exposure_correction = params_.optimization.use_exposure_correction;
             if (exposure_correction) {
-                if (params_.optimization.ppisp_exposure_from_exif &&
-                    params_.optimization.bg_mode == lfs::core::param::BackgroundMode::Skybox &&
-                    config.warmup_steps == lfs::core::param::OptimizationParameters{}.ppisp_warmup_steps) {
-                    config.warmup_steps = std::min(config.warmup_steps, 100);
-                }
+                config.use_adagrad = true;
+                config.lr = params_.optimization.ppisp_adagrad_lr;
+                config.warmup_steps = 0;
                 config.final_lr_factor = 0.1;
                 config.train_crf = false;
                 config.train_vignetting = false;
@@ -1665,7 +1671,7 @@ namespace lfs::training {
                 config.vig_channel = 0.0f;
                 config.vig_alpha_l2 = 0.0f;
                 config.exposure_prior = params_.optimization.ppisp_exposure_from_exif ? 0.02f : 0.0f;
-                config.color_l2 = 0.05f;
+                config.color_l2 = 0.0f;
             } else {
                 const float reg_weight = params_.optimization.ppisp_reg_weight;
                 config.exposure_mean *= reg_weight;
@@ -1684,8 +1690,10 @@ namespace lfs::training {
             }
             ppisp_->finalize();
 
-            LOG_INFO("PPISP initialized: {} cameras (physical), {} frames, lr={:.2e}, warmup={}, train_crf={}, train_vig={}",
-                     ppisp_->num_cameras(), ppisp_->num_frames(), params_.optimization.ppisp_lr,
+            LOG_INFO("PPISP initialized: {} cameras (physical), {} frames, {}, lr={:.2e}, warmup={}, train_crf={}, train_vig={}",
+                     ppisp_->num_cameras(), ppisp_->num_frames(),
+                     config.use_adagrad ? "AdaGrad" : "Adam",
+                     config.lr,
                      config.warmup_steps, config.train_crf, config.train_vignetting);
 
             const bool resume = params_.resume_checkpoint.has_value() || params_.resume_project.has_value();
@@ -6730,9 +6738,10 @@ namespace lfs::training {
                                     model_for_fwd.has_spherical_beta() && iter >= step_params.sb_start_iter;
                                 if (sb_active_this_iter && !sb_activation_logged_) {
                                     sb_activation_logged_ = true;
-                                    LOG_INFO("Spherical Beta activated at iter {} (lobes={}, min_beta={:.3f}, color_reg={:.4f}, strip_on_export={})",
+                                    LOG_INFO("Spherical Beta activated at iter {} (lobes={}, min_beta={:.3f}, color_reg={:.4f}, chroma_reg={:.4f}, strip_on_export={})",
                                              iter, model_for_fwd.get_sb_lobes(), step_params.sb_min_beta,
-                                             step_params.sb_color_reg, step_params.sb_strip_on_export);
+                                             step_params.sb_color_reg, step_params.sb_chroma_reg,
+                                             step_params.sb_strip_on_export);
                                 }
                                 auto rasterize_result = gsplat_rasterize_forward(
                                     *cam, model_for_fwd, bg,
@@ -10498,7 +10507,8 @@ namespace lfs::training {
                 }
             }
             strategy_->get_optimizer().set_sb_constraints(
-                params_.optimization.sb_start_iter, params_.optimization.sb_min_beta, params_.optimization.sb_color_reg);
+                params_.optimization.sb_start_iter, params_.optimization.sb_min_beta,
+                params_.optimization.sb_color_reg, params_.optimization.sb_chroma_reg);
             if (popspa_optimizer_)
                 apply_frozen_ranges_to_optimizer(strategy_->get_model(), *popspa_optimizer_, 0.0f);
             noise_infill_row_count_.store(noise_infill_rows(strategy_->get_model()), std::memory_order_relaxed);

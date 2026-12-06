@@ -216,6 +216,28 @@ namespace lfs::training::kernels {
         constexpr float kSbSoftplusBeta = 6.931471805599453f; // 10 * ln(2)
         constexpr float kSbMinRawRgb = -0.75f;
 
+        __device__ __forceinline__ float sb_softplus(const float x) {
+            const float z = x * kSbSoftplusBeta;
+            if (z > 20.0f) {
+                return x;
+            }
+            if (z < -20.0f) {
+                return expf(z) / kSbSoftplusBeta;
+            }
+            return log1pf(expf(z)) / kSbSoftplusBeta;
+        }
+
+        __device__ __forceinline__ float sb_softplus_deriv(const float x) {
+            const float z = x * kSbSoftplusBeta;
+            if (z > 20.0f) {
+                return 1.0f;
+            }
+            if (z < -20.0f) {
+                return expf(z);
+            }
+            return 1.0f / (1.0f + expf(-z));
+        }
+
         __global__ void gut_sb_post_step_kernel(
             float* __restrict__ sb_params,
             const size_t n,
@@ -223,6 +245,7 @@ namespace lfs::training::kernels {
             const float min_beta,
             const float max_beta,
             const float color_decay,
+            const float chroma_decay,
             const float* __restrict__ blend_peak) {
             const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
             if (i >= n) {
@@ -233,19 +256,23 @@ namespace lfs::training::kernels {
             float* const p = sb_params + i * stride;
             for (int l = 0; l < sb_lobes; ++l) {
                 const int off = l * 6;
-                for (int c = 0; c < 3; ++c) {
-                    float val = p[off + c];
-                    if (visible && color_decay > 0.0f) {
-                        const float z = val * kSbSoftplusBeta;
-                        float d_sp = 1.0f;
-                        if (z < -20.0f) {
-                            d_sp = expf(z);
-                        } else if (z <= 20.0f) {
-                            d_sp = 1.0f / (1.0f + expf(-z));
-                        }
-                        val -= color_decay * d_sp;
+                float rgb[3] = {p[off + 0], p[off + 1], p[off + 2]};
+                if (visible && (color_decay > 0.0f || chroma_decay > 0.0f)) {
+                    float dev[3] = {0.0f, 0.0f, 0.0f};
+                    if (chroma_decay > 0.0f) {
+                        const float a0 = sb_softplus(rgb[0]);
+                        const float a1 = sb_softplus(rgb[1]);
+                        const float a2 = sb_softplus(rgb[2]);
+                        dev[0] = (2.0f * a0 - a1 - a2) * (1.0f / 3.0f);
+                        dev[1] = (2.0f * a1 - a0 - a2) * (1.0f / 3.0f);
+                        dev[2] = (2.0f * a2 - a0 - a1) * (1.0f / 3.0f);
                     }
-                    p[off + c] = fmaxf(val, kSbMinRawRgb);
+                    for (int c = 0; c < 3; ++c) {
+                        rgb[c] -= (color_decay + chroma_decay * dev[c]) * sb_softplus_deriv(rgb[c]);
+                    }
+                }
+                for (int c = 0; c < 3; ++c) {
+                    p[off + c] = fmaxf(rgb[c], kSbMinRawRgb);
                 }
                 p[off + 5] = fminf(fmaxf(p[off + 5], min_beta), max_beta);
             }
@@ -259,6 +286,7 @@ namespace lfs::training::kernels {
         const float min_beta,
         const float max_beta,
         const float color_decay,
+        const float chroma_decay,
         const float* blend_peak,
         cudaStream_t stream) {
         stream = resolve_stream(stream);
@@ -267,7 +295,7 @@ namespace lfs::training::kernels {
         }
         constexpr size_t kBlock = 256;
         gut_sb_post_step_kernel<<<static_cast<unsigned int>((n + kBlock - 1) / kBlock), kBlock, 0, stream>>>(
-            sb_params, n, sb_lobes, min_beta, max_beta, color_decay, blend_peak);
+            sb_params, n, sb_lobes, min_beta, max_beta, color_decay, chroma_decay, blend_peak);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.gut_sb_post_step");
     }
 

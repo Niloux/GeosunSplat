@@ -1188,6 +1188,46 @@ namespace lfs::training::kernels {
         LFS_CUDA_LAUNCH_CHECK(stream, "training.bilateral.adam_update");
     }
 
+    __global__ void bilateral_grid_adagrad_update_kernel(
+        float* __restrict__ grid,
+        float* __restrict__ accum,
+        const float* __restrict__ grad_grid,
+        const int num_elements,
+        const float lr,
+        const float eps) {
+
+        const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+        if (idx >= num_elements)
+            return;
+
+        const float p = isfinite(grid[idx]) ? grid[idx] : 0.0f;
+        const float g = isfinite(grad_grid[idx]) ? grad_grid[idx] : 0.0f;
+        float a0 = (isfinite(accum[idx]) && accum[idx] >= 0.0f) ? accum[idx] : 0.0f;
+        float a = a0 + g * g;
+        if (!isfinite(a))
+            a = a0;
+
+        const float updated = p - lr * g / (sqrtf(a) + eps);
+        if (isfinite(updated)) {
+            grid[idx] = updated;
+            accum[idx] = a;
+        }
+    }
+
+    void launch_bilateral_grid_adagrad_update(
+        float* grid, float* accum, const float* grad_grid,
+        int num_elements, float lr, float eps,
+        cudaStream_t stream) {
+        if (num_elements <= 0)
+            return;
+        stream = resolve_stream(stream);
+
+        const int blocks = (num_elements + BLOCK_SIZE - 1) / BLOCK_SIZE;
+        bilateral_grid_adagrad_update_kernel<<<blocks, BLOCK_SIZE, 0, stream>>>(
+            grid, accum, grad_grid, num_elements, lr, eps);
+        LFS_CUDA_LAUNCH_CHECK(stream, "training.bilateral.adagrad_update");
+    }
+
     __global__ void bilateral_grid_scale_moments_kernel(
         float* __restrict__ exp_avg,
         float* __restrict__ exp_avg_sq,

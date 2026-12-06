@@ -67,6 +67,7 @@ namespace lfs::training {
         float exposure_prior = 0.0f; // Affine-invariant L2 anchor to EXIF relative EV prior
         float color_l2 = 0.0f;       // Per-frame L2 penalty on ZCA color latents
         bool train_vignetting = true; // When false, vignetting stays at zero/identity and is not stepped
+        bool use_adagrad = false;    // When true, use unscheduled AdaGrad accumulator (exp_avg_sq_)
     };
 
     /// Full-width row band of a larger image: vignetting is evaluated in full-image

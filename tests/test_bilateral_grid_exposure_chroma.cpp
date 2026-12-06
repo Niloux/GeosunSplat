@@ -183,4 +183,86 @@ namespace {
         check_finite_difference(grid, image, 3e-2f, 5e-3f);
     }
 
+    TEST_F(BilateralGridExposureChromaTest, AdaGradMatchesClosedFormUnderSparseImageStepping) {
+        BilateralGrid::Config cfg;
+        cfg.lr = 0.04;
+        cfg.eps = 1e-15;
+        cfg.warmup_steps = 500; // ignored in AdaGrad mode
+        cfg.use_adagrad = true;
+
+        constexpr int kImages = 200;
+        BilateralGrid grid(kImages, 2, 2, 2, 1000, cfg, BilateralGridParameterization::ExposureChroma);
+        EXPECT_DOUBLE_EQ(grid.get_lr(), 0.04);
+
+        const auto grad_shape = grid.grad_slice().shape();
+        const size_t n_cells = grad_shape.elements();
+        const int target_img = 17;
+        const int other_img = 42;
+
+        // First update on target_img
+        const auto g1 = Tensor::full(grad_shape, 0.25f, Device::CUDA);
+        grid.grad_slice().copy_from(g1);
+        grid.optimizer_step(target_img);
+        grid.zero_grad();
+        grid.scheduler_step();
+        EXPECT_DOUBLE_EQ(grid.get_lr(), 0.04);
+
+        // Simulate sparse iterations touching other_img (must not decay target_img's AdaGrad accum)
+        for (int step = 0; step < 5; ++step) {
+            grid.grad_slice().fill_(0.1f);
+            grid.optimizer_step(other_img);
+            grid.zero_grad();
+            grid.scheduler_step();
+        }
+        EXPECT_DOUBLE_EQ(grid.get_lr(), 0.04);
+
+        // Second update on target_img
+        const auto g2 = Tensor::full(grad_shape, 0.5f, Device::CUDA);
+        grid.grad_slice().copy_from(g2);
+        grid.optimizer_step(target_img);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+        const float x1 = -0.04f * 0.25f / (std::sqrt(0.25f * 0.25f) + 1e-15f);
+        const float a2 = 0.25f * 0.25f + 0.5f * 0.5f;
+        const float expected_x2 = x1 - 0.04f * 0.5f / (std::sqrt(a2) + 1e-15f);
+
+        const auto grids_h = cpu_copy(grid.grids());
+        const size_t base = static_cast<size_t>(target_img) * n_cells;
+        for (size_t i = 0; i < n_cells; ++i) {
+            EXPECT_NEAR(grids_h[base + i], expected_x2, 1e-5f) << "cell=" << i;
+            EXPECT_FLOAT_EQ(grids_h[i], 0.0f); // untouched image 0 stays identity
+        }
+    }
+
+    TEST_F(BilateralGridExposureChromaTest, StepImageDoesNotPolluteOtherFramesOrDriftSharedOffset) {
+        BilateralGrid::Config cfg;
+        cfg.lr = 0.04;
+        cfg.eps = 1e-15;
+        cfg.warmup_steps = 0;
+        cfg.use_adagrad = true;
+
+        constexpr int kImages = 8;
+        BilateralGrid grid(kImages, 4, 4, 4, 1000, cfg, BilateralGridParameterization::ExposureChroma);
+        const auto probe_img = random_image({8, 8, 3}, 5.0f);
+
+        // Apply repeated non-zero constant image gradients only to frame 0 (mean shifts during optimizer_step,
+        // then per-image mean projection subtracts the shift back to 0).
+        const auto grad_shape = grid.grad_slice().shape();
+        for (int s = 0; s < 5; ++s) {
+            grid.grad_slice().copy_from(Tensor::full(grad_shape, 0.35f, Device::CUDA));
+            grid.step_image(0, 10.0f);
+        }
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+        EXPECT_LT(grid.max_abs_channel_mean_deviation(), 1e-5f);
+
+        const auto offset = cpu_copy(grid.shared_offset());
+        for (size_t c = 0; c < offset.size(); ++c) {
+            EXPECT_NEAR(offset[c], 0.0f, 1e-5f) << "channel=" << c;
+        }
+
+        const auto out1 = grid.apply(probe_img, 1);
+        EXPECT_LT(max_abs_diff(out1, probe_img), 1e-5f);
+    }
+
 } // namespace

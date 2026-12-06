@@ -39,6 +39,7 @@ namespace lfs::training {
         int warmup_steps = 1000;
         double warmup_start_factor = 0.01;
         double final_lr_factor = 0.01;
+        bool use_adagrad = false;
     };
 
     /// Bilateral grid for per-image appearance modeling with fused Adam optimizer
@@ -144,6 +145,7 @@ namespace lfs::training {
         // Forgets device copies after the host tensors were changed directly.
         void drop_resident();
         lfs::core::Tensor channel_mean_of_image(int image_idx);
+        void project_image_with_old_mean(int image_idx, const lfs::core::Tensor& mean_old);
 
         // Per-image grids and Adam moments [N, C, L, H, W] live in pinned host
         // memory; a VRAM-budgeted LRU pool caches slices on the device so
@@ -174,7 +176,6 @@ namespace lfs::training {
         lfs::core::Tensor identity_mean_;  // [C]
         lfs::core::Tensor shared_offset_;  // [C]
         lfs::core::Tensor channel_sum_;    // [C]
-        lfs::core::Tensor zeros_channels_; // [C] persistent CUDA zeros
 
         Config config_;
         int64_t step_ = 0;

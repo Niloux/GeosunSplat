@@ -376,6 +376,45 @@ namespace lfs::training::kernels {
         }
     }
 
+    __device__ __forceinline__ void ppisp_adagrad_one(float* params, float* accum, const float* grad, int idx,
+                                                      float lr, float eps) {
+        const bool valid_param = isfinite(params[idx]);
+        const float p = valid_param ? params[idx] : 0.0f;
+        const float g = valid_param && isfinite(grad[idx]) ? grad[idx] : 0.0f;
+        float a0 = valid_param && isfinite(accum[idx]) && accum[idx] >= 0.0f ? accum[idx] : 0.0f;
+        float a = a0 + g * g;
+        if (!isfinite(a))
+            a = a0;
+        const float updated = p - lr * g / (sqrtf(a) + eps);
+        if (isfinite(updated)) {
+            params[idx] = updated;
+            accum[idx] = a;
+        }
+    }
+
+    __global__ void ppisp_adagrad_update_batched_kernel(PPISPAdamGroup g0, PPISPAdamGroup g1, PPISPAdamGroup g2,
+                                                         PPISPAdamGroup g3, float lr, float eps) {
+        const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+        const int n0 = g0.n > 0 ? g0.n : 0;
+        const int n1 = g1.n > 0 ? g1.n : 0;
+        const int n2 = g2.n > 0 ? g2.n : 0;
+        const int n3 = g3.n > 0 ? g3.n : 0;
+        const int t01 = n0 + n1;
+        const int t012 = t01 + n2;
+        const int total = t012 + n3;
+        if (idx >= total)
+            return;
+        if (idx < n0) {
+            ppisp_adagrad_one(g0.params, g0.exp_avg_sq, g0.grad, idx, lr, eps);
+        } else if (idx < t01) {
+            ppisp_adagrad_one(g1.params, g1.exp_avg_sq, g1.grad, idx - n0, lr, eps);
+        } else if (idx < t012) {
+            ppisp_adagrad_one(g2.params, g2.exp_avg_sq, g2.grad, idx - t01, lr, eps);
+        } else {
+            ppisp_adagrad_one(g3.params, g3.exp_avg_sq, g3.grad, idx - t012, lr, eps);
+        }
+    }
+
     // One thread owns one camera's 15 vignetting params so grad += needs no atomics.
     __global__ void ppisp_vignetting_reg_kernel(const float* __restrict__ vig, float* __restrict__ grad,
                                                 float* __restrict__ loss, int num_cameras, float w_center,
@@ -768,6 +807,23 @@ namespace lfs::training::kernels {
             exposure, vignetting, color, crf, lr, beta1, beta2, bc1_rcp, bc2_sqrt_rcp, eps,
             f_lr, f_bc1_rcp, f_bc2_sqrt_rcp);
         LFS_CUDA_CHECK_MSG(cudaGetLastError(), "PPISP batched Adam update kernel launch failed");
+    }
+
+    void launch_ppisp_adagrad_update_batched(PPISPAdamGroup exposure, PPISPAdamGroup vignetting, PPISPAdamGroup color,
+                                             PPISPAdamGroup crf, float lr, float eps, cudaStream_t stream) {
+        const int n0 = exposure.n > 0 ? exposure.n : 0;
+        const int n1 = vignetting.n > 0 ? vignetting.n : 0;
+        const int n2 = color.n > 0 ? color.n : 0;
+        const int n3 = crf.n > 0 ? crf.n : 0;
+        const int total = n0 + n1 + n2 + n3;
+        if (total <= 0)
+            return;
+        stream = resolve_stream(stream);
+        const int threads = PPISP_BLOCK_SIZE;
+        const int blocks = divUp(total, threads);
+        ppisp_adagrad_update_batched_kernel<<<blocks, threads, 0, stream>>>(
+            exposure, vignetting, color, crf, lr, eps);
+        LFS_CUDA_LAUNCH_CHECK(stream, "training.ppisp.adagrad_update_batched");
     }
 
     void launch_ppisp_vignetting_reg(const float* vignetting_params, float* vignetting_grad, float* loss,

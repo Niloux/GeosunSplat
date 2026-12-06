@@ -351,7 +351,7 @@ namespace lfs::training {
         LOG_DEBUG("  opacity: {:.2e}", config.param_lrs["opacity"]);
 
         auto optimizer = std::make_unique<AdamOptimizer>(splat_data, config);
-        optimizer->set_sb_constraints(params.sb_start_iter, params.sb_min_beta, params.sb_color_reg);
+        optimizer->set_sb_constraints(params.sb_start_iter, params.sb_min_beta, params.sb_color_reg, params.sb_chroma_reg);
 
         return optimizer;
     }

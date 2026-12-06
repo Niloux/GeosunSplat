@@ -240,6 +240,7 @@ namespace fast_lfs::optimizer {
         float min_beta,
         float max_beta,
         float color_decay,
+        float chroma_decay,
         const float* blend_peak,
         int step_count,
         bool allow_lazy,

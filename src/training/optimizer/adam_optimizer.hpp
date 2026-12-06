@@ -140,14 +140,17 @@ namespace lfs::training {
                                const float* blend_peak, cudaStream_t stream,
                                const int32_t* gid_to_vis = nullptr);
         void set_gut_regularization(const GutRegularizationConfig& cfg) { gut_reg_ = cfg; }
-        void set_sb_constraints(int start_iter, float min_beta, float color_reg = 0.0f) noexcept {
+        void set_sb_constraints(int start_iter, float min_beta, float color_reg = 0.0f,
+                                float chroma_reg = 0.0f) noexcept {
             sb_start_iter_ = start_iter;
             sb_min_beta_ = min_beta;
             sb_color_reg_ = color_reg;
+            sb_chroma_reg_ = chroma_reg;
         }
         [[nodiscard]] int sb_start_iter() const noexcept { return sb_start_iter_; }
         [[nodiscard]] float sb_min_beta() const noexcept { return sb_min_beta_; }
         [[nodiscard]] float sb_color_reg() const noexcept { return sb_color_reg_; }
+        [[nodiscard]] float sb_chroma_reg() const noexcept { return sb_chroma_reg_; }
         void set_crop_damping_mask(lfs::core::Tensor mask);
         // Rows whose refine, sampling and keep scores are scaled by cropbox_lr_scale.
         void set_crop_score_mask(lfs::core::Tensor mask);
@@ -306,6 +309,7 @@ namespace lfs::training {
         int sb_start_iter_ = 0;
         float sb_min_beta_ = 0.0f;
         float sb_color_reg_ = 0.0f;
+        float sb_chroma_reg_ = 0.0f;
 
         lfs::core::Tensor& get_param(ParamType type);
         std::string param_name(ParamType type) const;

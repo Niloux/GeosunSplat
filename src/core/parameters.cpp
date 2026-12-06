@@ -1107,6 +1107,7 @@ namespace lfs::core {
                 std::pair{"dc_reg", dc_reg},
                 std::pair{"sh_rest_reg", sh_rest_reg},
                 std::pair{"sb_color_reg", sb_color_reg},
+                std::pair{"sb_chroma_reg", sb_chroma_reg},
                 std::pair{"vis_opacity_entropy_reg", vis_opacity_entropy_reg},
                 std::pair{"gut_vis_opacity_entropy_reg", gut_vis_opacity_entropy_reg},
                 std::pair{"sky_nullspace_reg", sky_nullspace_reg},
@@ -1114,8 +1115,10 @@ namespace lfs::core {
                 std::pair{"mask_opacity_penalty_weight", mask_opacity_penalty_weight},
                 std::pair{"depth_loss_weight", depth_loss_weight},
                 std::pair{"bilateral_grid_lr", bilateral_grid_lr},
+                std::pair{"bilateral_grid_adagrad_lr", bilateral_grid_adagrad_lr},
                 std::pair{"tv_loss_weight", tv_loss_weight},
                 std::pair{"ppisp_lr", ppisp_lr},
+                std::pair{"ppisp_adagrad_lr", ppisp_adagrad_lr},
                 std::pair{"ppisp_reg_weight", ppisp_reg_weight},
                 std::pair{"ppisp_controller_lr", ppisp_controller_lr},
                 std::pair{"normal_bilateral_grid_lr", normal_bilateral_grid_lr},
@@ -1419,7 +1422,9 @@ namespace lfs::core {
             p.erank_reg = 0.001f;
             p.dc_reg = 0.001f;
             p.sh_rest_reg = 0.375f;
-            p.sb_color_reg = 0.03f;
+            p.sb_color_reg = 0.2f;
+            p.sb_chroma_reg = 1.5f;
+            p.sb_min_beta = 0.7f;
             p.vis_opacity_entropy_reg = 0.9f;
             p.sky_nullspace_reg = 0.025f;
             p.depth_coherence_reg = 0.05f;

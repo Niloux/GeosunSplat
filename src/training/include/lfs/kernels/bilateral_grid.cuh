@@ -135,6 +135,11 @@ namespace lfs::training::kernels {
         float bias_corr1_rcp, float bias_corr2_sqrt_rcp, float eps,
         cudaStream_t stream = nullptr);
 
+    void launch_bilateral_grid_adagrad_update(
+        float* grid, float* accum, const float* grad_grid,
+        int num_elements, float lr, float eps,
+        cudaStream_t stream = nullptr);
+
     void launch_bilateral_grid_scale_moments(
         float* exp_avg, float* exp_avg_sq, int num_elements,
         float scale_avg, float scale_avg_sq,

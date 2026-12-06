@@ -94,15 +94,17 @@ namespace {
 
 TEST(SphericalBetaParamsTest, ValidationJsonAndBilateralGridDisable) {
     auto p = param::OptimizationParameters::mrnf_defaults();
-    EXPECT_FLOAT_EQ(p.sb_color_reg, 0.03f);
+    EXPECT_FLOAT_EQ(p.sb_color_reg, 0.2f);
+    EXPECT_FLOAT_EQ(p.sb_chroma_reg, 1.5f);
     EXPECT_EQ(p.sb_lobes, 0);
     EXPECT_EQ(p.sb_start_iter, 1500);
-    EXPECT_FLOAT_EQ(p.sb_min_beta, 0.0f);
+    EXPECT_FLOAT_EQ(p.sb_min_beta, 0.7f);
     EXPECT_FALSE(p.sb_strip_on_export);
 
     p.sb_lobes = 2;
     p.sb_params_lr = 0.001f;
     p.sb_color_reg = 0.03f;
+    p.sb_chroma_reg = 0.65f;
     p.sb_min_beta = 0.2f;
     p.sb_start_iter = 1500;
     p.sb_strip_on_export = true;
@@ -116,6 +118,7 @@ TEST(SphericalBetaParamsTest, ValidationJsonAndBilateralGridDisable) {
     EXPECT_EQ(p2.sb_lobes, 2);
     EXPECT_FLOAT_EQ(p2.sb_params_lr, 0.001f);
     EXPECT_FLOAT_EQ(p2.sb_color_reg, 0.03f);
+    EXPECT_FLOAT_EQ(p2.sb_chroma_reg, 0.65f);
     EXPECT_FLOAT_EQ(p2.sb_min_beta, 0.2f);
     EXPECT_EQ(p2.sb_start_iter, 1500);
     EXPECT_TRUE(p2.sb_strip_on_export);
@@ -926,4 +929,69 @@ TEST(SphericalBetaSplatTest, FusedSbStepInitializesAfterEmptyPlaceholderState) {
     ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
     EXPECT_EQ(lazy_step.shape(), TensorShape({size_t{1}}));
     EXPECT_EQ(lazy_step.cpu().ptr<int32_t>()[0], 42);
+}
+
+TEST(SphericalBetaSplatTest, ChromaRegularizationSuppressesSpreadPreservesNeutralAndMatchesFusedPath) {
+    if (!has_cuda_device()) {
+        GTEST_SKIP() << "No CUDA device available";
+    }
+
+    constexpr int n = 2;
+    constexpr int sb_lobes = 1;
+    constexpr float min_beta = 0.7f;
+    constexpr float sb_lr = 0.01f;
+    constexpr float chroma_reg = 1.0f;
+
+    auto init_sb = [](SplatData& m) {
+        // Splat 0: strongly chromatic lobe [0.8, -0.3, 0.7]; Splat 1: neutral grey [0.5, 0.5, 0.5]
+        std::vector<float> sb = {
+            0.8f, -0.3f, 0.7f, 1.0f, 0.5f, 1.0f,
+            0.5f,  0.5f, 0.5f, 1.0f, 0.5f, 1.0f,
+        };
+        m.set_sb_params(Tensor::from_vector(sb, {n, 6}, Device::CUDA), sb_lobes);
+    };
+
+    auto model_post = make_test_splat(n, sb_lobes, min_beta);
+    auto model_fused = make_test_splat(n, sb_lobes, min_beta);
+    init_sb(model_post);
+    init_sb(model_fused);
+
+    const auto blend_peak = Tensor::full({n}, 1.0f, Device::CUDA);
+    kernels::launch_gut_sb_post_step(
+        model_post.sb_params_raw().ptr<float>(), n, sb_lobes, min_beta, 4.0f,
+        0.0f, sb_lr * chroma_reg, blend_peak.ptr<float>());
+
+    AdamConfig cfg;
+    cfg.lr = sb_lr;
+    cfg.param_lrs["sb_params"] = sb_lr;
+    AdamOptimizer opt(model_fused, cfg);
+    opt.set_sb_constraints(0, min_beta, 0.0f, chroma_reg);
+    const auto zero_vc = Tensor::zeros({n, 3}, Device::CUDA);
+    const auto dirs = Tensor::full({n, 3}, 0.5f, Device::CUDA);
+    ASSERT_TRUE(opt.step_gut_fused_sb(
+        1, zero_vc.ptr<float>(), dirs.ptr<float>(), nullptr, 3, blend_peak.ptr<float>(), nullptr));
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+    const auto post_h = model_post.sb_params_raw().cpu().to_vector();
+    const auto fused_h = model_fused.sb_params_raw().cpu().to_vector();
+    ASSERT_EQ(post_h.size(), 12u);
+    ASSERT_EQ(fused_h.size(), 12u);
+
+    // Chromatic splat spread decreases strictly (R drops, G rises toward mean)
+    const float spread_before = 0.8f - (-0.3f);
+    const float spread_post = std::max({post_h[0], post_h[1], post_h[2]}) -
+                              std::min({post_h[0], post_h[1], post_h[2]});
+    EXPECT_LT(spread_post, spread_before - 1e-3f);
+    EXPECT_LT(post_h[0], 0.8f);
+    EXPECT_GT(post_h[1], -0.3f);
+
+    // Neutral grey splat receives zero chroma penalty
+    EXPECT_NEAR(post_h[6], 0.5f, 1e-6f);
+    EXPECT_NEAR(post_h[7], 0.5f, 1e-6f);
+    EXPECT_NEAR(post_h[8], 0.5f, 1e-6f);
+
+    // Fused and non-fused post-step chroma updates agree tightly
+    for (size_t i = 0; i < 12; ++i) {
+        EXPECT_NEAR(fused_h[i], post_h[i], 1e-4f) << "idx=" << i;
+    }
 }

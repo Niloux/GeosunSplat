@@ -295,8 +295,10 @@ namespace lfs::core {
             float dc_reg = 0.0f;
             float sh_rest_reg = 0.0f;
             // Constrained Spherical Beta controls (diffuse extraction on 3DGUT): L1 penalty on
-            // lobe colors, minimum sharpness beta, activation iteration, and stripping lobes on export.
+            // lobe colors, achromatic channel-variance penalty, minimum sharpness beta, activation
+            // iteration, and stripping lobes on export.
             float sb_color_reg = 0.0f;
+            float sb_chroma_reg = 0.0f;
             float sb_min_beta = 0.0f;
             int sb_start_iter = 1500;
             bool sb_strip_on_export = false;
@@ -376,6 +378,7 @@ namespace lfs::core {
             int bilateral_grid_Y = 16;
             int bilateral_grid_W = 8;
             float bilateral_grid_lr = 2e-3f;
+            float bilateral_grid_adagrad_lr = 0.04f;
             float tv_loss_weight = 10.f;
 
             // Combined per-photo exposure + residual grid (replaces standalone grid/PPISP)
@@ -403,6 +406,7 @@ namespace lfs::core {
             bool use_ppisp = false;
             bool ppisp_exposure_from_exif = false;
             float ppisp_lr = 2e-3f;
+            float ppisp_adagrad_lr = 0.1f;
             float ppisp_reg_weight = 0.001f;
             int ppisp_warmup_steps = 500;
             bool ppisp_freeze_from_sidecar = false;
