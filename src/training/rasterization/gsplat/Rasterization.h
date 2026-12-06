@@ -59,7 +59,8 @@ namespace gsplat_lfs {
         const ScreenFootprint& footprint = {},
         int32_t* median_ids = nullptr, // lets the micro-tile forward cull sub-tiles
         float* median_deltas = nullptr,
-        const int32_t* vis_gids = nullptr);
+        const int32_t* vis_gids = nullptr,
+        float ring_width = 0.0f);
 
     /////////////////////////////////////////////////
     // rasterize_to_pixels_from_world_3dgs - Backward

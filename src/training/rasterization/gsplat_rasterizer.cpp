@@ -168,7 +168,8 @@ namespace lfs::training {
         const core::Tensor& pixel_weights,
         float* median_depth_in,
         uint32_t cull_margin,
-        bool enable_sb) {
+        bool enable_sb,
+        const float ring_width) {
 
         // Begin arena frame for memory allocation
         auto& arena = core::GlobalArenaManager::instance().get_arena();
@@ -882,7 +883,8 @@ namespace lfs::training {
                 median_deltas_ptr,
                 &arena_hooks,
                 vis_gids_ptr_out,
-                nnz);
+                nnz,
+                ring_width);
             // isect_ids / flatten_ids live in the frame's phase_arena prefix and
             // are released when arena.end_frame(...) finishes the frame.
 

@@ -32,6 +32,8 @@ namespace lfs::gui {
 
         void drawViewportParams(
             RenderSettings& render_settings,
+            bool has_splats,
+            bool has_initial_point_cloud,
             bool has_skybox,
             bool has_ppisp,
             bool has_cropbox,

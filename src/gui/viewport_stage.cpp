@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <format>
 #include <string>
 #include <vector>
@@ -90,14 +91,21 @@ namespace lfs::gui {
 
                 ctx.nav.handleInput(vp_hovered && !over_gizmo, vp_active && !ctx.gizmo_click_captured, vp_focused, avail, ctx.frame_dt);
 
+                const bool match_cam_fov = (ctx.render_settings.lens_mode == ViewportLensMode::MatchCamera);
+
                 // Keyboard shortcuts for camera stepping ([ / ]) and Home (H / F)
                 if (!ImGui::GetIO().WantTextInput) {
                     if (ImGui::IsKeyPressed(ImGuiKey_LeftBracket))
-                        ctx.nav.stepCamera(cams, -1);
+                        ctx.nav.stepCamera(cams, -1, match_cam_fov);
                     if (ImGui::IsKeyPressed(ImGuiKey_RightBracket))
-                        ctx.nav.stepCamera(cams, 1);
+                        ctx.nav.stepCamera(cams, 1, match_cam_fov);
                     if (ImGui::IsKeyPressed(ImGuiKey_H) || ImGui::IsKeyPressed(ImGuiKey_F))
                         ctx.nav.resetHome();
+                }
+
+                if (ctx.nav.lockedCameraIndex() < 0 && !ctx.nav.isGliding() &&
+                    std::abs(ctx.nav.vfovDeg() - ctx.render_settings.vfov_deg) > 1e-3f) {
+                    ctx.nav.setVfovDeg(ctx.render_settings.vfov_deg);
                 }
 
                 const float scale = ctx.nav.renderScale(ctx.frame_dt, ctx.last_full_render_ms);
@@ -144,8 +152,18 @@ namespace lfs::gui {
                     drawEmptyViewportBackdrop(dl, rect_min, rect_max, dpi_scale);
                 }
 
+                const int locked_idx = ctx.nav.lockedCameraIndex();
+                const CameraEntry* locked_cam =
+                    (locked_idx >= 0 && locked_idx < static_cast<int>(cams.size())) ? &cams[locked_idx] : nullptr;
+                const bool active_non_pinhole =
+                    (ctx.render_settings.lens_mode == ViewportLensMode::Fisheye ||
+                     ctx.render_settings.lens_mode == ViewportLensMode::Equirectangular ||
+                     (ctx.render_settings.lens_mode == ViewportLensMode::MatchCamera &&
+                      locked_cam != nullptr && !ctx.nav.isGliding() &&
+                      locked_cam->model_type != lfs::core::CameraModelType::PINHOLE));
+
                 int hovered_frustum = -1;
-                if (ctx.session.hasRenderableContent() && ctx.render_settings.show_frustums &&
+                if (!active_non_pinhole && ctx.session.hasRenderableContent() && ctx.render_settings.show_frustums &&
                     !cams.empty() && vp_hovered && !over_gizmo) {
                     hovered_frustum = ctx.nav.pickFrustum(mouse_pos, rect_min, rect_max, cams, dpi_scale);
                     if (hovered_frustum >= 0) {
@@ -157,22 +175,24 @@ namespace lfs::gui {
                                           hc.name.c_str());
                         if (ImGui::IsMouseReleased(ImGuiMouseButton_Left)) {
                             if (ImGui::GetIO().MouseDragMaxDistanceSqr[ImGuiMouseButton_Left] < 16.0f) {
-                                ctx.nav.jumpToCamera(hc, hovered_frustum);
+                                ctx.nav.jumpToCamera(hc, hovered_frustum, match_cam_fov);
                             }
                         }
                     }
                 }
 
-                // Draw camera frustums + auto-CropBox overlay
-                ctx.nav.drawOverlays(
-                    dl,
-                    rect_min,
-                    rect_max,
-                    cams,
-                    ctx.render_settings.show_frustums,
-                    ctx.session.cropboxGeom(),
-                    ctx.render_settings.show_cropbox,
-                    hovered_frustum);
+                // Draw camera frustums + auto-CropBox overlay (pinhole projection only)
+                if (!active_non_pinhole) {
+                    ctx.nav.drawOverlays(
+                        dl,
+                        rect_min,
+                        rect_max,
+                        cams,
+                        ctx.render_settings.show_frustums,
+                        ctx.session.cropboxGeom(),
+                        ctx.render_settings.show_cropbox,
+                        hovered_frustum);
+                }
 
                 if (ctx.session.hasRenderableContent() && ctx.show_gizmo) {
                     ctx.nav.drawOrientationGizmo(dl, gizmo_center, gizmo_r, dpi_scale, vp_hovered && !ctx.nav.isMouseDragging());
@@ -317,7 +337,15 @@ namespace lfs::gui {
                             case DisplayMode::Depth: mode_lbl = "深度"; break;
                             case DisplayMode::Normal: mode_lbl = "法线"; break;
                             case DisplayMode::Alpha: mode_lbl = "Alpha"; break;
-                            case DisplayMode::PointCloud: mode_lbl = "点云"; break;
+                            case DisplayMode::Rings: mode_lbl = "环"; break;
+                            case DisplayMode::PointCloud: {
+                                const bool use_gaussian_pc =
+                                    ctx.session.hasSplats() &&
+                                    (ctx.render_settings.point_cloud_source == PointCloudSource::Gaussians ||
+                                     !ctx.session.hasPointCloud());
+                                mode_lbl = use_gaussian_pc ? "点云 (高斯)" : "点云 (初始)";
+                                break;
+                            }
                             }
                             const double render_fps = (ctx.last_render_ms > 0.05) ? (1000.0 / ctx.last_render_ms) : 0.0;
                             std::string hud_text = (render_fps > 0.0)
@@ -325,6 +353,13 @@ namespace lfs::gui {
                                                                      ctx.last_render_w, ctx.last_render_h, ctx.last_render_ms, render_fps, mode_lbl)
                                                        : std::format("{}x{} · {:.1f}ms · {}",
                                                                      ctx.last_render_w, ctx.last_render_h, ctx.last_render_ms, mode_lbl);
+                            if (ctx.render_settings.lens_mode == ViewportLensMode::MatchCamera) {
+                                hud_text += " · 匹配相机";
+                            } else if (ctx.render_settings.lens_mode == ViewportLensMode::Fisheye) {
+                                hud_text += std::format(" · 鱼眼 {:.0f}°", ctx.render_settings.fisheye_fov_deg);
+                            } else if (ctx.render_settings.lens_mode == ViewportLensMode::Equirectangular) {
+                                hud_text += " · 360° 全景";
+                            }
                             if (scale < 0.99f)
                                 hud_text += " · Preview";
                             if (ctx.vram_total_gb > 0.0)
@@ -344,8 +379,8 @@ namespace lfs::gui {
                     }
 
                     // Top-right floating Viewport Toolbar
-                    constexpr const char* kVpModes[] = {"RGB", "深度", "法线", "Alpha", "点云"};
-                    const float seg_w = theme::segmentedToggleWidth(kVpModes, 5, ImGui::GetFrameHeight() * 0.9f);
+                    constexpr const char* kVpModes[] = {"RGB", "深度", "法线", "Alpha", "环", "点云"};
+                    const float seg_w = theme::segmentedToggleWidth(kVpModes, 6, ImGui::GetFrameHeight() * 0.9f);
                     const float icon_btn_sz = ImGui::GetFrameHeight() * 0.9f;
                     const float pad_x = 6.0f * dpi_scale;
                     const float pad_y = 5.0f * dpi_scale;
@@ -371,7 +406,7 @@ namespace lfs::gui {
 
                             ImGui::SetCursorPos(ImVec2(pad_x, pad_y));
                             int dm = static_cast<int>(ctx.render_settings.display_mode);
-                            if (theme::segmentedToggle("##VpDispSeg", kVpModes, 5, &dm, icon_btn_sz)) {
+                            if (theme::segmentedToggle("##VpDispSeg", kVpModes, 6, &dm, icon_btn_sz)) {
                                 ctx.render_settings.display_mode = static_cast<DisplayMode>(dm);
                                 ctx.nav.markDirty();
                             }
@@ -395,6 +430,49 @@ namespace lfs::gui {
                                 ImGui::OpenPopup("##VpQuickPop");
                             }
                             if (ImGui::BeginPopup("##VpQuickPop")) {
+                                {
+                                    constexpr const char* kLensModes[] = {
+                                        "透视 (Pinhole)", "匹配原相机", "鱼眼 (Fisheye)", "360° 全景"};
+                                    int lm = static_cast<int>(ctx.render_settings.lens_mode);
+                                    ImGui::SetNextItemWidth(160.0f * dpi_scale);
+                                    if (ImGui::Combo("镜头模型", &lm, kLensModes, IM_ARRAYSIZE(kLensModes))) {
+                                        ctx.render_settings.lens_mode = static_cast<ViewportLensMode>(lm);
+                                        if (ctx.render_settings.lens_mode == ViewportLensMode::Pinhole) {
+                                            ctx.nav.setVfovDeg(ctx.render_settings.vfov_deg);
+                                        }
+                                        ctx.nav.markDirty();
+                                    }
+                                    if (ctx.render_settings.lens_mode == ViewportLensMode::Pinhole ||
+                                        ctx.render_settings.lens_mode == ViewportLensMode::MatchCamera) {
+                                        ImGui::SetNextItemWidth(160.0f * dpi_scale);
+                                        if (ImGui::SliderFloat("视口 FOV", &ctx.render_settings.vfov_deg, 20.0f, 120.0f, "%.0f°")) {
+                                            ctx.nav.setVfovDeg(ctx.render_settings.vfov_deg);
+                                        }
+                                    } else if (ctx.render_settings.lens_mode == ViewportLensMode::Fisheye) {
+                                        ImGui::SetNextItemWidth(160.0f * dpi_scale);
+                                        if (ImGui::SliderFloat("鱼眼 FOV", &ctx.render_settings.fisheye_fov_deg, 60.0f, 300.0f, "%.0f°")) {
+                                            ctx.nav.markDirty();
+                                        }
+                                    }
+                                }
+                                if (ctx.render_settings.display_mode == DisplayMode::Rings) {
+                                    ImGui::SetNextItemWidth(160.0f * dpi_scale);
+                                    if (ImGui::SliderFloat("环宽度", &ctx.render_settings.ring_width, 0.01f, 0.30f, "%.2f"))
+                                        ctx.nav.markDirty();
+                                } else if (ctx.render_settings.display_mode == DisplayMode::PointCloud) {
+                                    if (ctx.session.hasSplats() && ctx.session.hasPointCloud()) {
+                                        constexpr const char* kPcSources[] = {"高斯中心", "初始点云"};
+                                        int pc_src = static_cast<int>(ctx.render_settings.point_cloud_source);
+                                        ImGui::SetNextItemWidth(160.0f * dpi_scale);
+                                        if (ImGui::Combo("点云来源", &pc_src, kPcSources, IM_ARRAYSIZE(kPcSources))) {
+                                            ctx.render_settings.point_cloud_source = static_cast<PointCloudSource>(pc_src);
+                                            ctx.nav.markDirty();
+                                        }
+                                    }
+                                    ImGui::SetNextItemWidth(160.0f * dpi_scale);
+                                    if (ImGui::SliderInt("点云像素半径", &ctx.render_settings.point_radius, 0, 3))
+                                        ctx.nav.markDirty();
+                                }
                                 ImGui::SetNextItemWidth(160.0f * dpi_scale);
                                 if (ImGui::SliderFloat("高斯缩放", &ctx.render_settings.scaling_modifier, 0.1f, 1.5f, "%.2f"))
                                     ctx.nav.markDirty();
@@ -446,7 +524,7 @@ namespace lfs::gui {
 
                         ImGui::SetCursorPos(ImVec2(pad_x, pad_y));
                         if (theme::iconButton("##PrevCam", theme::IconType::Prev, "上一张相机 [")) {
-                            ctx.nav.stepCamera(cams, -1);
+                            ctx.nav.stepCamera(cams, -1, match_cam_fov);
                         }
                         ImGui::SameLine();
 
@@ -529,7 +607,7 @@ namespace lfs::gui {
                                                                      : std::format("#{:<4d} {}", i, fname);
                                     const bool selected = (i == active_idx);
                                     if (ImGui::Selectable(item_lbl.c_str(), selected)) {
-                                        ctx.nav.jumpToCamera(cams[i], i);
+                                        ctx.nav.jumpToCamera(cams[i], i, match_cam_fov);
                                         ImGui::CloseCurrentPopup();
                                     }
                                     if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort) &&
@@ -546,7 +624,7 @@ namespace lfs::gui {
 
                         ImGui::SameLine();
                         if (theme::iconButton("##NextCam", theme::IconType::Next, "下一张相机 ]")) {
-                            ctx.nav.stepCamera(cams, 1);
+                            ctx.nav.stepCamera(cams, 1, match_cam_fov);
                         }
                         ImGui::SameLine();
                         if (theme::iconButton("##HomeCam", theme::IconType::Home, "回到全景视角 (H)")) {

@@ -56,6 +56,27 @@ namespace lfs::gui::cuda_kernels {
         int width,
         int height,
         int point_radius,
+        int proj_mode,
+        uint32_t bg_rgba_packed,
+        unsigned long long* zbuffer_scratch,
+        uchar4* out_rgba,
+        cudaStream_t stream);
+    void launch_gaussian_point_cloud_splat(
+        const float* means_xyz,
+        const float* sh0_rgb,
+        const float* opacity_raw,
+        const uint8_t* deleted_mask,
+        int n_points,
+        const float* r_w2c,
+        const float* t_w2c,
+        float fx,
+        float fy,
+        float cx,
+        float cy,
+        int width,
+        int height,
+        int point_radius,
+        int proj_mode,
         uint32_t bg_rgba_packed,
         unsigned long long* zbuffer_scratch,
         uchar4* out_rgba,
@@ -84,6 +105,101 @@ namespace lfs::gui {
                    (static_cast<uint32_t>(floatToU8(rgb[1])) << 8) |
                    (static_cast<uint32_t>(floatToU8(rgb[2])) << 16) |
                    (255u << 24);
+        }
+
+        lfs::core::Tensor ensureCudaFloat32Contiguous(const lfs::core::Tensor& src) {
+            if (!src.is_valid() || src.dtype() != lfs::core::DataType::Float32)
+                return {};
+            lfs::core::Tensor t = src;
+            if (t.device() != lfs::core::Device::CUDA)
+                t = t.to(lfs::core::Device::CUDA);
+            if (!t.is_contiguous())
+                t = t.contiguous();
+            return t;
+        }
+
+        void computeUniformCameraIntrinsics(
+            const CameraEntry& cam,
+            const int width,
+            const int height,
+            float& fx,
+            float& fy,
+            float& cx,
+            float& cy) {
+            const float sx = static_cast<float>(width) / static_cast<float>(cam.width);
+            const float sy = static_cast<float>(height) / static_cast<float>(cam.height);
+            const float s = std::min(sx, sy);
+            fx = cam.fx * s;
+            fy = cam.fy * s;
+            cx = 0.5f * static_cast<float>(width) + (cam.cx - 0.5f * static_cast<float>(cam.width)) * s;
+            cy = 0.5f * static_cast<float>(height) + (cam.cy - 0.5f * static_cast<float>(cam.height)) * s;
+        }
+
+        struct ViewportProjection {
+            lfs::core::CameraModelType model_type = lfs::core::CameraModelType::PINHOLE;
+            float fx = 0.0f;
+            float fy = 0.0f;
+            float cx = 0.0f;
+            float cy = 0.0f;
+            int point_proj_mode = 0; // 0: pinhole, 1: equidistant fisheye, 2: equirectangular
+            bool matched_camera = false;
+        };
+
+        ViewportProjection computeViewportProjection(
+            const NavCamera& nav,
+            const CameraEntry* locked_cam,
+            const int width,
+            const int height,
+            const RenderSettings& settings) {
+            ViewportProjection out{};
+            if (settings.lens_mode == ViewportLensMode::MatchCamera &&
+                locked_cam != nullptr && locked_cam->width > 0 && locked_cam->height > 0 &&
+                !nav.isGliding()) {
+                out.model_type = locked_cam->model_type;
+                out.matched_camera = true;
+                computeUniformCameraIntrinsics(*locked_cam, width, height, out.fx, out.fy, out.cx, out.cy);
+                if (out.model_type == lfs::core::CameraModelType::EQUIRECTANGULAR) {
+                    out.fx = static_cast<float>(width);
+                    out.fy = static_cast<float>(height);
+                    out.point_proj_mode = 2;
+                } else if (out.model_type == lfs::core::CameraModelType::FISHEYE ||
+                           out.model_type == lfs::core::CameraModelType::THIN_PRISM_FISHEYE) {
+                    out.point_proj_mode = 1;
+                } else {
+                    out.point_proj_mode = 0;
+                }
+                return out;
+            }
+            if (settings.lens_mode == ViewportLensMode::Fisheye) {
+                constexpr float kPi = 3.14159265358979323846f;
+                const float fov_rad = std::clamp(settings.fisheye_fov_deg, 60.0f, 300.0f) * (kPi / 180.0f);
+                const float f = (0.5f * static_cast<float>(width)) / std::max(0.5f * fov_rad, 1e-4f);
+                out.model_type = lfs::core::CameraModelType::FISHEYE;
+                out.fx = f;
+                out.fy = f;
+                out.cx = 0.5f * static_cast<float>(width);
+                out.cy = 0.5f * static_cast<float>(height);
+                out.point_proj_mode = 1;
+                return out;
+            }
+            if (settings.lens_mode == ViewportLensMode::Equirectangular) {
+                out.model_type = lfs::core::CameraModelType::EQUIRECTANGULAR;
+                out.fx = static_cast<float>(width);
+                out.fy = static_cast<float>(height);
+                out.cx = 0.5f * static_cast<float>(width);
+                out.cy = 0.5f * static_cast<float>(height);
+                out.point_proj_mode = 2;
+                return out;
+            }
+
+            const auto proj = nav.intrinsicsForSize(width, height);
+            out.model_type = lfs::core::CameraModelType::PINHOLE;
+            out.fx = proj.fx;
+            out.fy = proj.fy;
+            out.cx = proj.cx;
+            out.cy = proj.cy;
+            out.point_proj_mode = 0;
+            return out;
         }
     } // namespace
 
@@ -136,7 +252,8 @@ namespace lfs::gui {
         const NavCamera& nav,
         const CameraEntry* locked_cam,
         const int width,
-        const int height) const {
+        const int height,
+        const RenderSettings& settings) const {
         auto r_cpu = lfs::core::Tensor::empty({3, 3}, lfs::core::Device::CPU, lfs::core::DataType::Float32);
         auto t_cpu = lfs::core::Tensor::empty({3}, lfs::core::Device::CPU, lfs::core::DataType::Float32);
 
@@ -145,32 +262,16 @@ namespace lfs::gui {
         std::memcpy(r_cpu.ptr<float>(), w2c.data(), 9 * sizeof(float));
         std::memcpy(t_cpu.ptr<float>(), t_vec.data(), 3 * sizeof(float));
 
-        const auto proj = nav.intrinsicsForSize(width, height);
-
-        lfs::core::CameraModelType model_type = lfs::core::CameraModelType::PINHOLE;
+        const ViewportProjection vp = computeViewportProjection(nav, locked_cam, width, height, settings);
         lfs::core::Tensor radial = lfs::core::Tensor::empty({0}, lfs::core::Device::CPU, lfs::core::DataType::Float32);
         lfs::core::Tensor tangential = lfs::core::Tensor::empty({0}, lfs::core::Device::CPU, lfs::core::DataType::Float32);
         int uid = -1;
         std::string name = "viewport";
 
-        float fx = proj.fx;
-        float fy = proj.fy;
-        float cx = proj.cx;
-        float cy = proj.cy;
-
-        // When snapped directly onto a training camera (without manual deviation), preserve distortion/type if non-pinhole.
-        if (locked_cam != nullptr && locked_cam->width > 0 && locked_cam->height > 0) {
+        if (locked_cam != nullptr) {
             uid = locked_cam->uid;
             name = locked_cam->name;
-            if (locked_cam->model_type != lfs::core::CameraModelType::PINHOLE &&
-                !nav.isGliding()) {
-                model_type = locked_cam->model_type;
-                const float sx = static_cast<float>(width) / static_cast<float>(locked_cam->width);
-                const float sy = static_cast<float>(height) / static_cast<float>(locked_cam->height);
-                fx = locked_cam->fx * sx;
-                fy = locked_cam->fy * sy;
-                cx = locked_cam->cx * sx;
-                cy = locked_cam->cy * sy;
+            if (vp.matched_camera) {
                 if (!locked_cam->radial.empty()) {
                     radial = lfs::core::Tensor::from_vector(
                         locked_cam->radial, {locked_cam->radial.size()}, lfs::core::Device::CPU);
@@ -185,13 +286,13 @@ namespace lfs::gui {
         lfs::core::Camera cam(
             r_cpu,
             t_cpu,
-            fx,
-            fy,
-            cx,
-            cy,
+            vp.fx,
+            vp.fy,
+            vp.cx,
+            vp.cy,
             std::move(radial),
             std::move(tangential),
-            model_type,
+            vp.model_type,
             name,
             {},
             {},
@@ -300,6 +401,11 @@ namespace lfs::gui {
         try {
             lfs::core::CUDAStreamGuard guard(viewer_stream_);
 
+            if (settings.display_mode == DisplayMode::PointCloud) {
+                return renderSplatPointCloudInternal(
+                    target, model, nav, locked_cam, width, height, settings, error_out);
+            }
+
             if (!bg_color_.is_valid() || bg_color_.stream() != viewer_stream_ ||
                 cached_bg_rgb_ != settings.bg_rgb) {
                 bg_color_ = lfs::core::Tensor::from_vector(
@@ -311,10 +417,11 @@ namespace lfs::gui {
                 cached_bg_rgb_ = settings.bg_rgb;
             }
 
-            lfs::core::Camera cam = buildCamera(nav, locked_cam, width, height);
+            lfs::core::Camera cam = buildCamera(nav, locked_cam, width, height, settings);
 
             lfs::core::Tensor sky_bg;
-            if (settings.display_mode == DisplayMode::RGB &&
+            if ((settings.display_mode == DisplayMode::RGB ||
+                 settings.display_mode == DisplayMode::Rings) &&
                 settings.show_skybox &&
                 trainer != nullptr) {
                 if (const auto sky_snap = trainer->skybox_snapshot()) {
@@ -332,6 +439,8 @@ namespace lfs::gui {
 
             const bool use_sb = settings.enable_sb && model.has_spherical_beta();
             const bool use_gut = settings.use_gut || (cam.camera_model_type() != lfs::core::CameraModelType::PINHOLE);
+            const float ring_width =
+                (settings.display_mode == DisplayMode::Rings) ? std::max(settings.ring_width, 1e-4f) : 0.0f;
 
             lfs::training::RenderOutput out = lfs::training::gsplat_rasterize(
                 cam,
@@ -342,7 +451,8 @@ namespace lfs::gui {
                 mode,
                 use_gut,
                 use_sb,
-                sky_bg);
+                sky_bg,
+                ring_width);
 
             uchar4* dst = target.deviceStagingPtr();
             if (!dst) {
@@ -351,7 +461,8 @@ namespace lfs::gui {
             }
 
             switch (settings.display_mode) {
-            case DisplayMode::RGB: {
+            case DisplayMode::RGB:
+            case DisplayMode::Rings: {
                 lfs::core::Tensor rgb = out.image;
                 if (settings.apply_ppisp && trainer != nullptr && trainer->hasPPISP()) {
                     const int uid = (locked_cam != nullptr && !nav.isGliding()) ? locked_cam->uid : -1;
@@ -427,7 +538,7 @@ namespace lfs::gui {
         }
     }
 
-    bool CudaViewportRenderer::ensurePointCloudCache(const lfs::core::PointCloud& pc, const size_t hw) {
+    bool CudaViewportRenderer::ensurePointCloudZBuffer(const size_t hw) {
         if (hw > pc_zbuffer_pixels_) {
             if (d_pc_zbuffer_ != nullptr) {
                 cudaFree(d_pc_zbuffer_);
@@ -441,6 +552,12 @@ namespace lfs::gui {
             }
             pc_zbuffer_pixels_ = hw;
         }
+        return d_pc_zbuffer_ != nullptr;
+    }
+
+    bool CudaViewportRenderer::ensurePointCloudCache(const lfs::core::PointCloud& pc, const size_t hw) {
+        if (!ensurePointCloudZBuffer(hw))
+            return false;
 
         if (cached_pc_ptr_ != &pc || cached_pc_size_ != pc.size()) {
             cached_pc_ptr_ = &pc;
@@ -455,6 +572,82 @@ namespace lfs::gui {
         return cached_pc_means_cuda_.is_valid();
     }
 
+    bool CudaViewportRenderer::renderSplatPointCloudInternal(
+        CudaD3D11Texture& target,
+        const lfs::core::SplatData& model,
+        const NavCamera& nav,
+        const CameraEntry* locked_cam,
+        const int width,
+        const int height,
+        const RenderSettings& settings,
+        std::string& error_out) {
+        const int64_t n = static_cast<int64_t>(model.size());
+        if (n <= 0 || !model.means().is_valid()) {
+            error_out = "Gaussian means missing";
+            return false;
+        }
+
+        const lfs::core::Tensor means = ensureCudaFloat32Contiguous(model.means());
+        if (!means.is_valid() || means.numel() < static_cast<size_t>(n) * 3) {
+            error_out = "Gaussian means CUDA layout invalid";
+            return false;
+        }
+
+        const size_t hw = static_cast<size_t>(width) * static_cast<size_t>(height);
+        if (!ensurePointCloudZBuffer(hw)) {
+            error_out = "Point cloud zbuffer allocation failed";
+            return false;
+        }
+        uchar4* dst = target.deviceStagingPtr();
+        if (!dst) {
+            error_out = "Null CUDA staging pointer";
+            return false;
+        }
+
+        lfs::core::Tensor sh0 = ensureCudaFloat32Contiguous(model.sh0());
+        const float* sh0_ptr =
+            (sh0.is_valid() && sh0.numel() >= static_cast<size_t>(n) * 3) ? sh0.ptr<float>() : nullptr;
+
+        lfs::core::Tensor opacity = ensureCudaFloat32Contiguous(model.opacity_raw());
+        const float* opacity_ptr =
+            (opacity.is_valid() && opacity.numel() >= static_cast<size_t>(n)) ? opacity.ptr<float>() : nullptr;
+
+        const uint8_t* deleted_ptr = model.deleted_mask_matches_size()
+                                         ? reinterpret_cast<const uint8_t*>(model.deleted().ptr<bool>())
+                                         : nullptr;
+
+        const auto w2c = nav.worldToCameraMatrix3x3();
+        const auto t_vec = nav.worldToCameraTranslation();
+        const ViewportProjection vp = computeViewportProjection(nav, locked_cam, width, height, settings);
+
+        cuda_kernels::launch_gaussian_point_cloud_splat(
+            means.ptr<float>(),
+            sh0_ptr,
+            opacity_ptr,
+            deleted_ptr,
+            static_cast<int>(n),
+            w2c.data(),
+            t_vec.data(),
+            vp.fx,
+            vp.fy,
+            vp.cx,
+            vp.cy,
+            width,
+            height,
+            settings.point_radius,
+            vp.point_proj_mode,
+            packBgRgba(settings.bg_rgb),
+            d_pc_zbuffer_,
+            dst,
+            viewer_stream_);
+
+        if (!target.uploadFromStaging(viewer_stream_)) {
+            error_out = "Gaussian point cloud D3D11 upload failed";
+            return false;
+        }
+        return true;
+    }
+
     bool CudaViewportRenderer::renderPointCloud(
         ID3D11Device* d3d_device,
         CudaD3D11Texture& target,
@@ -463,7 +656,8 @@ namespace lfs::gui {
         const int width,
         const int height,
         const RenderSettings& settings,
-        std::string& error_out) {
+        std::string& error_out,
+        const CameraEntry* locked_cam) {
         if (!viewer_stream_ && !initialize()) {
             error_out = "CUDA viewer stream init failed";
             return false;
@@ -482,10 +676,15 @@ namespace lfs::gui {
                 error_out = "Point cloud GPU upload failed";
                 return false;
             }
+            uchar4* dst = target.deviceStagingPtr();
+            if (!dst) {
+                error_out = "Null CUDA staging pointer";
+                return false;
+            }
 
             const auto w2c = nav.worldToCameraMatrix3x3();
             const auto t_vec = nav.worldToCameraTranslation();
-            const auto proj = nav.intrinsicsForSize(width, height);
+            const ViewportProjection vp = computeViewportProjection(nav, locked_cam, width, height, settings);
 
             const void* colors_ptr = nullptr;
             bool colors_u8 = false;
@@ -502,16 +701,17 @@ namespace lfs::gui {
                 static_cast<int>(pc.size()),
                 w2c.data(),
                 t_vec.data(),
-                proj.fx,
-                proj.fy,
-                proj.cx,
-                proj.cy,
+                vp.fx,
+                vp.fy,
+                vp.cx,
+                vp.cy,
                 width,
                 height,
                 settings.point_radius,
+                vp.point_proj_mode,
                 packBgRgba(settings.bg_rgb),
                 d_pc_zbuffer_,
-                target.deviceStagingPtr(),
+                dst,
                 viewer_stream_);
 
             if (!target.uploadFromStaging(viewer_stream_)) {

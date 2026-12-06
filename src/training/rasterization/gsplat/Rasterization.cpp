@@ -77,7 +77,8 @@ namespace gsplat_lfs {
         const ScreenFootprint& footprint,
         int32_t* median_ids,
         float* median_deltas,
-        const int32_t* vis_gids) {
+        const int32_t* vis_gids,
+        const float ring_width) {
         gsplat_lfs::debug_validate_cuda_pointer(means, "means");
         gsplat_lfs::debug_validate_cuda_pointer(quats, "quats");
         gsplat_lfs::debug_validate_cuda_pointer(scales, "scales");
@@ -99,7 +100,7 @@ namespace gsplat_lfs {
             radial_coeffs, tangential_coeffs, thin_prism_coeffs,     \
             tile_offsets, flatten_ids,                               \
             renders, alphas, last_ids, stream, tiles, median_depth,  \
-            footprint, median_ids, median_deltas, vis_gids);         \
+            footprint, median_ids, median_deltas, vis_gids, ring_width); \
         break;
 
         switch (channels) {
@@ -297,7 +298,8 @@ namespace gsplat_lfs {
         float* median_deltas,
         const IntersectArenaHooks* arena_hooks,
         const int32_t* vis_gids,
-        uint32_t nnz) {
+        uint32_t nnz,
+        const float ring_width) {
         gsplat_lfs::debug_validate_cuda_pointer(means, "means");
         gsplat_lfs::debug_validate_cuda_pointer(quats, "quats");
         gsplat_lfs::debug_validate_cuda_pointer(scales, "scales");
@@ -357,7 +359,7 @@ namespace gsplat_lfs {
                 ScreenFootprint{.means2d = result.means2d, .conics = result.conics, .radii = result.radii,
                                 .tile_sub_masks = tile_sub_masks,
                                 .unit_rays = cached_unit_rays},
-                median_ids, median_deltas, active_vis_gids);
+                median_ids, median_deltas, active_vis_gids, ring_width);
             return;
         }
 
@@ -435,7 +437,7 @@ namespace gsplat_lfs {
                                 .tile_sub_masks = tile_sub_masks,
                                 .unit_rays = cached_unit_rays,
                                 .tile_order = micro_ok ? batch.tile_order : nullptr},
-                median_ids, median_deltas, active_vis_gids);
+                median_ids, median_deltas, active_vis_gids, ring_width);
         };
 
         // Step 3: Tile intersection.

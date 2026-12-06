@@ -148,8 +148,11 @@ namespace lfs::gui {
                     ctx.nav.markDirty();
             } else {
                 bool vp_nav_dirty = false;
+                const float prev_vfov = ctx.render_settings.vfov_deg;
                 ctx.params_panel.drawViewportParams(
                     ctx.render_settings,
+                    ctx.session.hasSplats(),
+                    ctx.session.hasPointCloud(),
                     st.has_skybox,
                     st.has_ppisp,
                     ctx.session.cropboxGeom().has_value(),
@@ -157,6 +160,11 @@ namespace lfs::gui {
                     ctx.show_hud,
                     dpi_scale,
                     vp_nav_dirty);
+                if (std::abs(ctx.render_settings.vfov_deg - prev_vfov) > 1e-4f ||
+                    (vp_nav_dirty && ctx.render_settings.lens_mode == ViewportLensMode::Pinhole &&
+                     std::abs(ctx.nav.vfovDeg() - ctx.render_settings.vfov_deg) > 1e-4f)) {
+                    ctx.nav.setVfovDeg(ctx.render_settings.vfov_deg);
+                }
                 if (vp_nav_dirty)
                     ctx.nav.markDirty();
             }

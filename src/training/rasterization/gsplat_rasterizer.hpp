@@ -168,7 +168,8 @@ namespace lfs::training {
         const lfs::core::Tensor& pixel_weights = {},
         float* median_depth = nullptr,
         uint32_t cull_margin = 8,
-        bool enable_sb = true);
+        bool enable_sb = true,
+        float ring_width = 0.0f);
 
     struct GsplatColorVarianceLoss {
         lfs::core::Tensor loss;
@@ -214,11 +215,12 @@ namespace lfs::training {
         GsplatRenderMode render_mode = GsplatRenderMode::RGB,
         bool use_gut = false,
         bool enable_sb = true,
-        const lfs::core::Tensor& bg_image = {}) {
+        const lfs::core::Tensor& bg_image = {},
+        float ring_width = 0.0f) {
         auto result = gsplat_rasterize_forward(
             viewpoint_camera, gaussian_model, bg_color, 0, 0, 0, 0,
             scaling_modifier, mip_filter, render_mode, use_gut,
-            bg_image, {}, nullptr, 8, enable_sb);
+            bg_image, {}, nullptr, 8, enable_sb, ring_width);
         if (!result) {
             throw std::runtime_error(result.error());
         }
@@ -243,7 +245,8 @@ namespace lfs::training {
         GsplatRenderMode render_mode = GsplatRenderMode::RGB,
         bool use_gut = false,
         bool enable_sb = true,
-        const lfs::core::Tensor& bg_image = {}) {
+        const lfs::core::Tensor& bg_image = {},
+        float ring_width = 0.0f) {
         return gsplat_rasterize(
             const_cast<lfs::core::Camera&>(viewpoint_camera),
             gaussian_model,
@@ -253,7 +256,8 @@ namespace lfs::training {
             render_mode,
             use_gut,
             enable_sb,
-            bg_image);
+            bg_image,
+            ring_width);
     }
 
 } // namespace lfs::training

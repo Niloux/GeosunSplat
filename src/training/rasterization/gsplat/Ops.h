@@ -345,7 +345,8 @@ namespace gsplat_lfs {
         const ScreenFootprint& footprint = {},
         int32_t* median_ids = nullptr, // lets the micro-tile forward cull sub-tiles
         float* median_deltas = nullptr,
-        const int32_t* vis_gids = nullptr);
+        const int32_t* vis_gids = nullptr,
+        float ring_width = 0.0f);
 
     //=========================================================================
     // Rasterization - Backward
@@ -545,7 +546,8 @@ namespace gsplat_lfs {
         float* median_deltas = nullptr,
         const IntersectArenaHooks* arena_hooks = nullptr,
         const int32_t* vis_gids = nullptr,
-        uint32_t nnz = 0);
+        uint32_t nnz = 0,
+        float ring_width = 0.0f);
 
     void rasterize_from_world_with_sh_bwd(
         // Gaussian parameters

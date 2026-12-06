@@ -30,16 +30,30 @@ namespace lfs::gui {
     class NavCamera;
     struct CameraEntry;
 
+    enum class ViewportLensMode : int {
+        Pinhole = 0,
+        MatchCamera = 1,
+        Fisheye = 2,
+        Equirectangular = 3,
+    };
+
     enum class DisplayMode : int {
         RGB = 0,
         Depth = 1,
         Normal = 2,
         Alpha = 3,
-        PointCloud = 4,
+        Rings = 4,
+        PointCloud = 5,
+    };
+
+    enum class PointCloudSource : int {
+        Gaussians = 0,
+        Initial = 1,
     };
 
     struct RenderSettings {
         DisplayMode display_mode = DisplayMode::RGB;
+        ViewportLensMode lens_mode = ViewportLensMode::Pinhole;
         std::array<float, 3> bg_rgb{0.043f, 0.047f, 0.059f};
         bool show_skybox = true;
         bool apply_ppisp = true;
@@ -47,8 +61,12 @@ namespace lfs::gui {
         bool enable_sb = true;
         bool mip_filter = false;
         float scaling_modifier = 1.0f;
+        float ring_width = 0.05f;
+        float vfov_deg = 55.0f;
+        float fisheye_fov_deg = 160.0f;
         float depth_near = 0.2f;
         float depth_far = 35.0f;
+        PointCloudSource point_cloud_source = PointCloudSource::Gaussians;
         int point_radius = 1;
         bool show_frustums = true;
         bool show_cropbox = true;
@@ -194,7 +212,8 @@ namespace lfs::gui {
             int width,
             int height,
             const RenderSettings& settings,
-            std::string& error_out);
+            std::string& error_out,
+            const CameraEntry* locked_cam = nullptr);
 
         // Render GT / Render / Depth / Normal / Error / Mask textures for ImageCompare.
         // mask_show_mode: 0 = Dim excluded pixels, 1 = Unmarked raw RGB, 2 = Hide excluded pixels.
@@ -253,9 +272,20 @@ namespace lfs::gui {
             const NavCamera& nav,
             const CameraEntry* locked_cam,
             int width,
-            int height) const;
+            int height,
+            const RenderSettings& settings) const;
 
+        bool ensurePointCloudZBuffer(size_t hw);
         bool ensurePointCloudCache(const lfs::core::PointCloud& pc, size_t hw);
+        bool renderSplatPointCloudInternal(
+            CudaD3D11Texture& target,
+            const lfs::core::SplatData& model,
+            const NavCamera& nav,
+            const CameraEntry* locked_cam,
+            int width,
+            int height,
+            const RenderSettings& settings,
+            std::string& error_out);
 
         cudaStream_t viewer_stream_ = nullptr;
         lfs::core::Tensor bg_color_;

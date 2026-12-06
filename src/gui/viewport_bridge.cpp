@@ -164,11 +164,14 @@ namespace lfs::gui {
         }
 
         const auto* pc = session.initialPointCloudPtr();
-        if (settings.display_mode == DisplayMode::PointCloud) {
-            if (pc && pc->size() > 0) {
-                return renderer.renderPointCloud(
-                    d3d_device, target, *pc, nav, width, height, settings, error_out);
-            }
+        const bool has_initial_pc = (pc != nullptr && pc->size() > 0);
+        const bool want_initial_pc =
+            (settings.display_mode == DisplayMode::PointCloud) &&
+            has_initial_pc &&
+            (settings.point_cloud_source == PointCloudSource::Initial || !session.hasSplats());
+        if (want_initial_pc) {
+            return renderer.renderPointCloud(
+                d3d_device, target, *pc, nav, width, height, settings, error_out, locked_cam);
         }
 
         if (auto* trainer = session.trainerPtr()) {
@@ -176,7 +179,7 @@ namespace lfs::gui {
                 d3d_device, target, *trainer, nav, locked_cam, width, height, settings, error_out);
             if (!ok && pc && pc->size() > 0) {
                 return renderer.renderPointCloud(
-                    d3d_device, target, *pc, nav, width, height, settings, error_out);
+                    d3d_device, target, *pc, nav, width, height, settings, error_out, locked_cam);
             }
             return ok;
         }
@@ -190,7 +193,7 @@ namespace lfs::gui {
 
         if (pc && pc->size() > 0) {
             return renderer.renderPointCloud(
-                d3d_device, target, *pc, nav, width, height, settings, error_out);
+                d3d_device, target, *pc, nav, width, height, settings, error_out, locked_cam);
         }
         return false;
     }

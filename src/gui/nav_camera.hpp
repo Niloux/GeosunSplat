@@ -63,9 +63,10 @@ namespace lfs::gui {
         void frameCameras(const std::vector<CameraEntry>& cams);
         void framePointCloud(const lfs::core::PointCloud& pc);
 
-        void jumpToCamera(const CameraEntry& cam, int index);
-        void stepCamera(const std::vector<CameraEntry>& cams, int delta);
+        void jumpToCamera(const CameraEntry& cam, int index, bool match_camera_fov = false);
+        void stepCamera(const std::vector<CameraEntry>& cams, int delta, bool match_camera_fov = false);
         void glideToDirection(const glm::vec3& from_target_dir);
+        void setVfovDeg(float deg) noexcept;
         void clearLockedCamera() noexcept { locked_camera_idx_ = -1; }
 
         int lockedCameraIndex() const noexcept { return locked_camera_idx_; }

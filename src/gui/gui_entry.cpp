@@ -253,15 +253,17 @@ namespace lfs::gui {
                         }
                     }
                     if (ctx.main_tab == 0 && ctx.session.hasRenderableContent()) {
-                        const DisplayMode modes[5] = {
+                        const DisplayMode modes[6] = {
                             DisplayMode::RGB,
                             DisplayMode::Depth,
                             DisplayMode::Normal,
                             DisplayMode::Alpha,
+                            DisplayMode::Rings,
                             DisplayMode::PointCloud,
                         };
-                        const ImGuiKey keys[5] = {ImGuiKey_1, ImGuiKey_2, ImGuiKey_3, ImGuiKey_4, ImGuiKey_5};
-                        for (int k = 0; k < 5; ++k) {
+                        const ImGuiKey keys[6] = {
+                            ImGuiKey_1, ImGuiKey_2, ImGuiKey_3, ImGuiKey_4, ImGuiKey_5, ImGuiKey_6};
+                        for (int k = 0; k < 6; ++k) {
                             if (ImGui::IsKeyPressed(keys[k])) {
                                 ctx.render_settings.display_mode = modes[k];
                                 ctx.nav.markDirty();

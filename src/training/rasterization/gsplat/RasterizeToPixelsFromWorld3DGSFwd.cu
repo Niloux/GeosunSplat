@@ -21,7 +21,7 @@ namespace gsplat_lfs {
     ////////////////////////////////////////////////////////////////
 
     // kMipFilter is a template parameter so the unfiltered kernel compiles exactly as before.
-    template <uint32_t CDIM, typename scalar_t, bool kPerfectPinhole, bool kBatched, bool kMipFilter>
+    template <uint32_t CDIM, typename scalar_t, bool kPerfectPinhole, bool kBatched, bool kMipFilter, bool kRingMode = false>
     __global__ void rasterize_to_pixels_from_world_3dgs_fwd_kernel(
         const uint32_t C,
         const uint32_t N,
@@ -63,7 +63,8 @@ namespace gsplat_lfs {
         float* __restrict__ median_depth,
         int32_t* __restrict__ median_ids,
         float* __restrict__ median_deltas,
-        const int32_t* __restrict__ vis_gids) {
+        const int32_t* __restrict__ vis_gids,
+        const float ring_width = 0.0f) {
         // each thread draws one pixel, but also timeshares caching gaussians in a
         // shared tile
 
@@ -266,6 +267,15 @@ namespace gsplat_lfs {
                 float alpha = min(0.999f, opac * __expf(power));
                 if (alpha < 1.f / 255.f) {
                     continue;
+                }
+                if constexpr (kRingMode) {
+                    constexpr float kAlphaThreshold = 1.0f / 255.0f;
+                    const float ring_outer = kAlphaThreshold * (1.0f + fmaxf(ring_width, 0.0f) * 20.0f);
+                    if (alpha < ring_outer) {
+                        alpha = 0.8f;
+                    }
+                } else {
+                    (void)ring_width;
                 }
 
                 const float next_T = T * (1.0f - alpha);
@@ -830,7 +840,8 @@ namespace gsplat_lfs {
         const ScreenFootprint& footprint,
         int32_t* median_ids,
         float* median_deltas,
-        const int32_t* vis_gids) {
+        const int32_t* vis_gids,
+        const float ring_width) {
         const bool packed = false; // Only support non-packed for now
         const uint32_t tile_width = (image_width + tile_size - 1) / tile_size;
         const uint32_t tile_height = (image_height + tile_size - 1) / tile_size;
@@ -923,13 +934,14 @@ namespace gsplat_lfs {
                 flatten_ids,
                 renders,
                 alphas,
-                last_ids, tiles, median_depth, median_ids, median_deltas, vis_gids);
+                last_ids, tiles, median_depth, median_ids, median_deltas, vis_gids, ring_width);
             LFS_CUDA_LAUNCH_CHECK(stream, "gsplat.rasterize_to_pixels_fwd");
         };
 
         auto dispatch = [&]<bool kBatched, bool kMipFilter>() {
+            [[maybe_unused]] const bool ring_mode = (CDIM == 3 && ring_width > 0.0f);
             if constexpr (CDIM <= 8) {
-                if (use_micro_forward() && footprint.valid() && tile_size % kMicroSub == 0) {
+                if (!ring_mode && use_micro_forward() && footprint.valid() && tile_size % kMicroSub == 0) {
                     const uint32_t subs = tile_size / kMicroSub;
                     const dim3 micro_grid =
                         (footprint.tile_order != nullptr && C == 1 && !kBatched)
@@ -965,12 +977,20 @@ namespace gsplat_lfs {
                 }
             }
             if constexpr (CDIM == 3) {
+                if (ring_mode) {
+                    if (global_shutter && perfect_pinhole) {
+                        launch(rasterize_to_pixels_from_world_3dgs_fwd_kernel<CDIM, float, true, kBatched, kMipFilter, true>);
+                    } else {
+                        launch(rasterize_to_pixels_from_world_3dgs_fwd_kernel<CDIM, float, false, kBatched, kMipFilter, true>);
+                    }
+                    return;
+                }
                 if (global_shutter && perfect_pinhole) {
-                    launch(rasterize_to_pixels_from_world_3dgs_fwd_kernel<CDIM, float, true, kBatched, kMipFilter>);
+                    launch(rasterize_to_pixels_from_world_3dgs_fwd_kernel<CDIM, float, true, kBatched, kMipFilter, false>);
                     return;
                 }
             }
-            launch(rasterize_to_pixels_from_world_3dgs_fwd_kernel<CDIM, float, false, kBatched, kMipFilter>);
+            launch(rasterize_to_pixels_from_world_3dgs_fwd_kernel<CDIM, float, false, kBatched, kMipFilter, false>);
         };
         auto dispatch_batched = [&]<bool kMipFilter>() {
             if (tiles.end == UINT32_MAX)
@@ -1025,7 +1045,8 @@ namespace gsplat_lfs {
         const ScreenFootprint& footprint,                                      \
         int32_t* median_ids,                                                   \
         float* median_deltas,                                                  \
-        const int32_t* vis_gids);
+        const int32_t* vis_gids,                                               \
+        float ring_width);
 
     __INS__(1)
     __INS__(2)

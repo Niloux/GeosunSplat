@@ -200,7 +200,105 @@ namespace lfs::gui::cuda_kernels {
             float fx, fy, cx, cy;
             int w, h;
             int radius;
+            int proj_mode;
         };
+
+        __host__ __forceinline__ CamProj make_cam_proj(
+            const float* r_w2c,
+            const float* t_w2c,
+            const float fx,
+            const float fy,
+            const float cx,
+            const float cy,
+            const int width,
+            const int height,
+            const int point_radius,
+            const int proj_mode) {
+            CamProj cam{};
+            for (int i = 0; i < 9; ++i)
+                cam.r[i] = r_w2c[i];
+            for (int i = 0; i < 3; ++i)
+                cam.t[i] = t_w2c[i];
+            cam.fx = fx;
+            cam.fy = fy;
+            cam.cx = cx;
+            cam.cy = cy;
+            cam.w = width;
+            cam.h = height;
+            cam.radius = point_radius < 0 ? 0 : (point_radius > 3 ? 3 : point_radius);
+            cam.proj_mode = proj_mode;
+            return cam;
+        }
+
+        __device__ __forceinline__ void splat_projected_point(
+            const float x,
+            const float y,
+            const float z,
+            const uint32_t r,
+            const uint32_t g,
+            const uint32_t b,
+            const CamProj& cam,
+            unsigned long long* __restrict__ zcol) {
+            const float xc = cam.r[0] * x + cam.r[1] * y + cam.r[2] * z + cam.t[0];
+            const float yc = cam.r[3] * x + cam.r[4] * y + cam.r[5] * z + cam.t[1];
+            const float zc = cam.r[6] * x + cam.r[7] * y + cam.r[8] * z + cam.t[2];
+            if (!isfinite(xc) || !isfinite(yc) || !isfinite(zc))
+                return;
+
+            int px = 0;
+            int py = 0;
+            float depth = zc;
+            if (cam.proj_mode == 1) {
+                const float dist = sqrtf(xc * xc + yc * yc + zc * zc);
+                if (!(dist > 0.05f))
+                    return;
+                const float r_xy = hypotf(xc, yc);
+                const float theta = atan2f(r_xy, zc);
+                if (!(theta < 3.13f))
+                    return;
+                const float scale = (r_xy > 1e-6f) ? (theta / r_xy) : 0.0f;
+                px = static_cast<int>(lrintf(cam.fx * scale * xc + cam.cx));
+                py = static_cast<int>(lrintf(cam.cy + cam.fy * scale * yc));
+                depth = dist;
+            } else if (cam.proj_mode == 2) {
+                const float dist = sqrtf(xc * xc + yc * yc + zc * zc);
+                if (!(dist > 0.05f))
+                    return;
+                constexpr float kInvTwoPi = 0.15915494309189534f;
+                constexpr float kInvPi = 0.31830988618379067f;
+                const float az = atan2f(xc, zc);
+                const float el = asinf(fminf(fmaxf(yc / dist, -1.0f), 1.0f));
+                px = static_cast<int>(lrintf((az * kInvTwoPi + 0.5f) * static_cast<float>(cam.w)));
+                py = static_cast<int>(lrintf((el * kInvPi + 0.5f) * static_cast<float>(cam.h)));
+                depth = dist;
+            } else {
+                if (!(zc > 0.05f))
+                    return;
+                const float inv_z = 1.0f / zc;
+                px = static_cast<int>(lrintf(cam.fx * xc * inv_z + cam.cx));
+                py = static_cast<int>(lrintf(cam.cy + cam.fy * yc * inv_z));
+            }
+            if (px < -cam.radius || px >= cam.w + cam.radius ||
+                py < -cam.radius || py >= cam.h + cam.radius)
+                return;
+
+            const uint32_t packed_col = r | (g << 8) | (b << 16) | (255u << 24);
+            const unsigned long long key =
+                (static_cast<unsigned long long>(__float_as_uint(depth)) << 32) |
+                static_cast<unsigned long long>(packed_col);
+
+            for (int dy = -cam.radius; dy <= cam.radius; ++dy) {
+                const int yy = py + dy;
+                if (yy < 0 || yy >= cam.h)
+                    continue;
+                for (int dx = -cam.radius; dx <= cam.radius; ++dx) {
+                    const int xx = px + dx;
+                    if (xx < 0 || xx >= cam.w)
+                        continue;
+                    atomicMin(&zcol[yy * cam.w + xx], key);
+                }
+            }
+        }
 
         __global__ void splat_point_cloud_kernel(
             const float* __restrict__ means,
@@ -211,23 +309,6 @@ namespace lfs::gui::cuda_kernels {
             unsigned long long* __restrict__ zcol) {
             const int idx = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
             if (idx >= n_points)
-                return;
-
-            const float x = means[idx * 3 + 0];
-            const float y = means[idx * 3 + 1];
-            const float z = means[idx * 3 + 2];
-
-            const float xc = cam.r[0] * x + cam.r[1] * y + cam.r[2] * z + cam.t[0];
-            const float yc = cam.r[3] * x + cam.r[4] * y + cam.r[5] * z + cam.t[1];
-            const float zc = cam.r[6] * x + cam.r[7] * y + cam.r[8] * z + cam.t[2];
-            if (zc <= 0.05f)
-                return;
-
-            const float inv_z = 1.0f / zc;
-            const int px = static_cast<int>(lrintf(cam.fx * xc * inv_z + cam.cx));
-            const int py = static_cast<int>(lrintf(cam.cy + cam.fy * yc * inv_z));
-            if (px < -cam.radius || px >= cam.w + cam.radius ||
-                py < -cam.radius || py >= cam.h + cam.radius)
                 return;
 
             uint32_t r = 210, g = 215, b = 225;
@@ -244,22 +325,40 @@ namespace lfs::gui::cuda_kernels {
                     b = to_u8(cf[idx * 3 + 2]);
                 }
             }
-            const uint32_t packed_col = r | (g << 8) | (b << 16) | (255u << 24);
-            const unsigned long long key =
-                (static_cast<unsigned long long>(__float_as_uint(zc)) << 32) |
-                static_cast<unsigned long long>(packed_col);
+            splat_projected_point(
+                means[idx * 3 + 0], means[idx * 3 + 1], means[idx * 3 + 2],
+                r, g, b, cam, zcol);
+        }
 
-            for (int dy = -cam.radius; dy <= cam.radius; ++dy) {
-                const int yy = py + dy;
-                if (yy < 0 || yy >= cam.h)
-                    continue;
-                for (int dx = -cam.radius; dx <= cam.radius; ++dx) {
-                    const int xx = px + dx;
-                    if (xx < 0 || xx >= cam.w)
-                        continue;
-                    atomicMin(&zcol[yy * cam.w + xx], key);
-                }
+        __global__ void splat_gaussian_centers_kernel(
+            const float* __restrict__ means,
+            const float* __restrict__ sh0_rgb,
+            const float* __restrict__ opacity_raw,
+            const uint8_t* __restrict__ deleted_mask,
+            const int n_points,
+            const CamProj cam,
+            unsigned long long* __restrict__ zcol) {
+            const int idx = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+            if (idx >= n_points)
+                return;
+            if (deleted_mask && deleted_mask[idx] != 0)
+                return;
+            if (opacity_raw) {
+                const float opac = 1.0f / (1.0f + __expf(-opacity_raw[idx]));
+                if (!(opac >= (1.0f / 255.0f)))
+                    return;
             }
+
+            uint32_t r = 210, g = 215, b = 225;
+            if (sh0_rgb) {
+                constexpr float kShC0 = 0.28209479177387814f;
+                r = to_u8(sh0_rgb[idx * 3 + 0] * kShC0 + 0.5f);
+                g = to_u8(sh0_rgb[idx * 3 + 1] * kShC0 + 0.5f);
+                b = to_u8(sh0_rgb[idx * 3 + 2] * kShC0 + 0.5f);
+            }
+            splat_projected_point(
+                means[idx * 3 + 0], means[idx * 3 + 1], means[idx * 3 + 2],
+                r, g, b, cam, zcol);
         }
 
         __global__ void resolve_pc_zbuffer_kernel(
@@ -427,6 +526,7 @@ namespace lfs::gui::cuda_kernels {
         int width,
         int height,
         int point_radius,
+        int proj_mode,
         uint32_t bg_rgba_packed,
         unsigned long long* zbuffer_scratch,
         uchar4* out_rgba,
@@ -440,21 +540,47 @@ namespace lfs::gui::cuda_kernels {
             zbuffer_scratch, hw, bg_rgba_packed);
 
         if (means_xyz && n_points > 0) {
-            CamProj cam{};
-            for (int i = 0; i < 9; ++i)
-                cam.r[i] = r_w2c[i];
-            for (int i = 0; i < 3; ++i)
-                cam.t[i] = t_w2c[i];
-            cam.fx = fx;
-            cam.fy = fy;
-            cam.cx = cx;
-            cam.cy = cy;
-            cam.w = width;
-            cam.h = height;
-            cam.radius = point_radius < 0 ? 0 : (point_radius > 3 ? 3 : point_radius);
-
+            const CamProj cam = make_cam_proj(r_w2c, t_w2c, fx, fy, cx, cy, width, height, point_radius, proj_mode);
             splat_point_cloud_kernel<<<(n_points + kBlock - 1) / kBlock, kBlock, 0, stream>>>(
                 means_xyz, colors, colors_u8, n_points, cam, zbuffer_scratch);
+        }
+
+        resolve_pc_zbuffer_kernel<<<(hw + kBlock - 1) / kBlock, kBlock, 0, stream>>>(
+            zbuffer_scratch, out_rgba, hw);
+    }
+
+    void launch_gaussian_point_cloud_splat(
+        const float* means_xyz,
+        const float* sh0_rgb,
+        const float* opacity_raw,
+        const uint8_t* deleted_mask,
+        int n_points,
+        const float* r_w2c,
+        const float* t_w2c,
+        float fx,
+        float fy,
+        float cx,
+        float cy,
+        int width,
+        int height,
+        int point_radius,
+        int proj_mode,
+        uint32_t bg_rgba_packed,
+        unsigned long long* zbuffer_scratch,
+        uchar4* out_rgba,
+        cudaStream_t stream) {
+        const int hw = width * height;
+        if (hw <= 0 || !zbuffer_scratch || !out_rgba)
+            return;
+
+        constexpr int kBlock = 256;
+        clear_pc_zbuffer_kernel<<<(hw + kBlock - 1) / kBlock, kBlock, 0, stream>>>(
+            zbuffer_scratch, hw, bg_rgba_packed);
+
+        if (means_xyz && n_points > 0) {
+            const CamProj cam = make_cam_proj(r_w2c, t_w2c, fx, fy, cx, cy, width, height, point_radius, proj_mode);
+            splat_gaussian_centers_kernel<<<(n_points + kBlock - 1) / kBlock, kBlock, 0, stream>>>(
+                means_xyz, sh0_rgb, opacity_raw, deleted_mask, n_points, cam, zbuffer_scratch);
         }
 
         resolve_pc_zbuffer_kernel<<<(hw + kBlock - 1) / kBlock, kBlock, 0, stream>>>(

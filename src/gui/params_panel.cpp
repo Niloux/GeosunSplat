@@ -1737,6 +1737,8 @@ namespace lfs::gui {
 
     void ParamsPanel::drawViewportParams(
         RenderSettings& render_settings,
+        const bool has_splats,
+        const bool has_initial_point_cloud,
         const bool has_skybox,
         const bool has_ppisp,
         const bool has_cropbox,
@@ -1746,8 +1748,9 @@ namespace lfs::gui {
         bool& nav_dirty_out) {
         ImGui::Spacing();
         if (theme::collapsingSection("##VpSecRender", "渲染通道与质量", true, false) && beginPropTable("##TblVpRender")) {
-            drawSimpleRow("显示模式", "切换 3D 视口渲染通道 (快捷键 1~5)", dpi_scale, [&]() {
-                constexpr const char* kDispModes[] = {"RGB", "深度图 (Turbo)", "法线图", "不透明度 (Alpha)", "原始点云"};
+            drawSimpleRow("显示模式", "切换 3D 视口渲染通道 (快捷键 1~6)", dpi_scale, [&]() {
+                constexpr const char* kDispModes[] = {
+                    "RGB", "深度图 (Turbo)", "法线图", "不透明度 (Alpha)", "环模式 (Rings)", "点云模式"};
                 int disp_idx = static_cast<int>(render_settings.display_mode);
                 if (ImGui::Combo("##display_mode", &disp_idx, kDispModes, IM_ARRAYSIZE(kDispModes))) {
                     render_settings.display_mode = static_cast<DisplayMode>(disp_idx);
@@ -1761,9 +1764,45 @@ namespace lfs::gui {
                         nav_dirty_out = true;
                     }
                 });
+            } else if (render_settings.display_mode == DisplayMode::Rings) {
+                drawSimpleRow("环宽度", "环模式下椭圆边缘轮廓线的相对厚度", dpi_scale, [&]() {
+                    if (ImGui::SliderFloat("##ring_width", &render_settings.ring_width, 0.01f, 0.30f, "%.2f"))
+                        nav_dirty_out = true;
+                });
             } else if (render_settings.display_mode == DisplayMode::PointCloud) {
-                drawSimpleRow("点云像素半径", "原始点云模式下每个点的像素半径", dpi_scale, [&]() {
+                if (has_splats && has_initial_point_cloud) {
+                    drawSimpleRow("点云来源", "选择显示训练/加载的高斯中心点云或初始 SfM/LAS 点云", dpi_scale, [&]() {
+                        constexpr const char* kPcSources[] = {"高斯中心 (实时)", "初始点云 (SfM/LAS)"};
+                        int pc_src = static_cast<int>(render_settings.point_cloud_source);
+                        if (ImGui::Combo("##point_cloud_source", &pc_src, kPcSources, IM_ARRAYSIZE(kPcSources))) {
+                            render_settings.point_cloud_source = static_cast<PointCloudSource>(pc_src);
+                            nav_dirty_out = true;
+                        }
+                    });
+                }
+                drawSimpleRow("点云像素半径", "点云模式下每个点的像素半径", dpi_scale, [&]() {
                     if (ImGui::SliderInt("##point_radius", &render_settings.point_radius, 0, 3))
+                        nav_dirty_out = true;
+                });
+            }
+            drawSimpleRow("镜头模型", "选择 3D 视口的投影模型：默认透视针孔、匹配原相机、等距鱼眼或 360° 全景", dpi_scale, [&]() {
+                constexpr const char* kLensModes[] = {
+                    "透视 (Pinhole)", "匹配原相机 (无拉伸)", "鱼眼 (等距)", "360° 全景 (Equirect)"};
+                int lm = static_cast<int>(render_settings.lens_mode);
+                if (ImGui::Combo("##lens_mode", &lm, kLensModes, IM_ARRAYSIZE(kLensModes))) {
+                    render_settings.lens_mode = static_cast<ViewportLensMode>(lm);
+                    nav_dirty_out = true;
+                }
+            });
+            if (render_settings.lens_mode == ViewportLensMode::Pinhole ||
+                render_settings.lens_mode == ViewportLensMode::MatchCamera) {
+                drawSimpleRow("视口 FOV", "透视投影下的垂直视场角 (20°~120°)", dpi_scale, [&]() {
+                    if (ImGui::SliderFloat("##vfov_deg", &render_settings.vfov_deg, 20.0f, 120.0f, "%.0f°"))
+                        nav_dirty_out = true;
+                });
+            } else if (render_settings.lens_mode == ViewportLensMode::Fisheye) {
+                drawSimpleRow("鱼眼 FOV", "自由鱼眼模式下的水平视场角 (60°~300°)", dpi_scale, [&]() {
+                    if (ImGui::SliderFloat("##fisheye_fov_deg", &render_settings.fisheye_fov_deg, 60.0f, 300.0f, "%.0f°"))
                         nav_dirty_out = true;
                 });
             }
@@ -1818,10 +1857,15 @@ namespace lfs::gui {
         ImGui::Spacing();
         if (ImGui::Button("恢复视口默认设置", ImVec2(-1.0f, 0.0f))) {
             render_settings.display_mode = DisplayMode::RGB;
+            render_settings.lens_mode = ViewportLensMode::Pinhole;
             render_settings.bg_rgb = {0.043f, 0.047f, 0.059f};
             render_settings.scaling_modifier = 1.0f;
+            render_settings.ring_width = 0.05f;
+            render_settings.vfov_deg = 55.0f;
+            render_settings.fisheye_fov_deg = 160.0f;
             render_settings.depth_near = 0.2f;
             render_settings.depth_far = 35.0f;
+            render_settings.point_cloud_source = PointCloudSource::Gaussians;
             render_settings.point_radius = 1;
             render_settings.show_frustums = true;
             render_settings.show_cropbox = true;
