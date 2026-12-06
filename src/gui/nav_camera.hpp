@@ -74,6 +74,7 @@ namespace lfs::gui {
         bool isMouseDragging() const noexcept { return mouse_dragging_; }
         bool isInteracting() const noexcept { return interacting_ || gliding_ || zoom_damping_ || hasMomentum(); }
         bool showSpeedToast() const noexcept { return speed_toast_timer_ > 0.0f; }
+        float speedToastRemaining() const noexcept { return speed_toast_timer_; }
         bool consumeDirty() noexcept;
         void markDirty() noexcept { dirty_ = true; }
 
@@ -148,7 +149,7 @@ namespace lfs::gui {
         float target_orbit_dist_ = 4.2f;
         glm::vec3 zoom_pivot_pending_{0.0f};
         bool zoom_damping_ = false;
-        float vfov_deg_ = 55.0f;
+        float vfov_deg_ = 90.0f;
         float move_speed_ = 4.0f;
         float speed_toast_timer_ = 0.0f;
 
@@ -158,6 +159,8 @@ namespace lfs::gui {
         glm::vec3 pan_velocity_{0.0f};
         glm::vec3 wasd_velocity_{0.0f};
         bool mouse_dragging_ = false;
+        float drag_accum_px_ = 0.0f;
+        bool drag_engaged_ = false;
         bool was_orbiting_ = false;
         bool was_panning_ = false;
         bool wasd_active_ = false;
@@ -167,7 +170,7 @@ namespace lfs::gui {
         glm::quat home_rot_{1.0f, 0.0f, 0.0f, 0.0f};
         glm::vec3 home_target_{0.0f, 0.0f, 0.0f};
         float home_dist_ = 4.2f;
-        float home_vfov_ = 55.0f;
+        float home_vfov_ = 90.0f;
 
         // 0.3s cubic-ease glide state
         bool gliding_ = false;
@@ -175,10 +178,10 @@ namespace lfs::gui {
         static constexpr float kGlideDuration = 0.30f;
         glm::vec3 glide_start_pos_{0.0f};
         glm::quat glide_start_rot_{1.0f, 0.0f, 0.0f, 0.0f};
-        float glide_start_vfov_ = 55.0f;
+        float glide_start_vfov_ = 90.0f;
         glm::vec3 glide_end_pos_{0.0f};
         glm::quat glide_end_rot_{1.0f, 0.0f, 0.0f, 0.0f};
-        float glide_end_vfov_ = 55.0f;
+        float glide_end_vfov_ = 90.0f;
 
         int locked_camera_idx_ = -1;
         bool interacting_ = false;

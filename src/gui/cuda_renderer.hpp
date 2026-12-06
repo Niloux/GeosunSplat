@@ -62,7 +62,7 @@ namespace lfs::gui {
         bool mip_filter = false;
         float scaling_modifier = 1.0f;
         float ring_width = 0.05f;
-        float vfov_deg = 55.0f;
+        float vfov_deg = 90.0f;
         float fisheye_fov_deg = 160.0f;
         float depth_near = 0.2f;
         float depth_far = 35.0f;

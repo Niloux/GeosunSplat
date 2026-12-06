@@ -90,6 +90,8 @@ namespace lfs::gui::theme {
         CompareGrid,
         CompareBlend,
         Info,
+        Close,
+        Locate,
     };
 
     void applyGraphiteStyle();
@@ -110,17 +112,36 @@ namespace lfs::gui::theme {
     void pushDangerButtonColors();
     void popButtonColors();
 
-    bool iconButton(const char* id, IconType icon, const char* tooltip = nullptr, bool active = false, float width = 0.0f);
-    bool ghostIconButton(const char* id, IconType icon, const char* tooltip = nullptr, bool active = false, float width = 0.0f);
+    bool iconButton(const char* id, IconType icon, const char* tooltip = nullptr, bool active = false, float size = 0.0f);
+    bool ghostIconButton(const char* id, IconType icon, const char* tooltip = nullptr, bool active = false, float size = 0.0f);
     float iconTextButtonWidth(const char* label, float height = 0.0f);
     bool iconTextButton(const char* label, IconType icon, const ImVec2& size = ImVec2(0.0f, 0.0f));
-    bool ghostIconTextButton(const char* label, IconType icon, const ImVec2& size = ImVec2(0.0f, 0.0f));
+    bool ghostIconTextButton(const char* label, IconType icon, const ImVec2& size = ImVec2(0.0f, 0.0f), bool active = false);
+    float ghostDropdownButtonWidth(const char* label, float height = 0.0f);
+    bool ghostDropdownButton(const char* label, IconType icon, bool active = false, const ImVec2& size = ImVec2(0.0f, 0.0f));
     bool windowControlButton(const char* id, IconType icon, const char* tooltip, float width, float height, bool is_close = false);
 
     float segmentedToggleWidth(const char* const* labels, int count, float height = 0.0f);
-    bool segmentedToggle(const char* id, const char* const* labels, int count, int* current_idx, float height = 0.0f);
+    bool segmentedToggle(
+        const char* id,
+        const char* const* labels,
+        int count,
+        int* current_idx,
+        float height = 0.0f,
+        const bool* enabled_flags = nullptr,
+        const char* const* disabled_tooltips = nullptr);
     float segmentedToggle2Width(const char* label_a, const char* label_b);
     bool segmentedToggle2(const char* id, const char* label_a, const char* label_b, int* current_idx);
+
+    bool searchInput(
+        const char* id,
+        const char* hint,
+        char* buf,
+        size_t buf_size,
+        float width,
+        float dpi_scale,
+        bool focus_now = false,
+        float height = 0.0f);
 
     bool toggleSwitch(const char* id, bool* value);
     bool collapsingSection(const char* id, const char* title, bool default_open, bool force_open, int modified_count = 0);

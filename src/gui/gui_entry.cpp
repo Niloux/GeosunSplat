@@ -190,8 +190,11 @@ namespace lfs::gui {
                         pushRecent(ctx.ui_state, load_done.path, load_done.is_dataset);
                         saveUiState(ctx.ui_state);
                         ctx.sidebar_tab = load_done.is_dataset ? 0 : 1;
+                        if (ctx.viewport_bridge.cameras().empty() && ctx.main_tab == 1) {
+                            ctx.main_tab = 0;
+                        }
                         if (load_done.config_auto_loaded) {
-                            ctx.showToast("已自动加载数据集配置: trainer.json", ImGui::GetTime());
+                            ctx.showToast("已自动加载数据集配置: trainer.json", ImGui::GetTime(), ToastLevel::Info);
                         }
                     } else {
                         ctx.banner_error = load_done.error;
@@ -221,17 +224,29 @@ namespace lfs::gui {
                 ctx.export_status = ctx.session.exportStatus();
                 ctx.loading_status = ctx.session.loadingStatus();
                 if (ctx.prev_export_active && !ctx.export_status.active && !ctx.export_status.last_message.empty()) {
-                    ctx.showToast(ctx.export_status.last_message, ImGui::GetTime());
+                    ctx.showToast(ctx.export_status.last_message, ImGui::GetTime(),
+                                  ctx.export_status.last_error ? ToastLevel::Error : ToastLevel::Success);
                 }
                 ctx.prev_export_active = ctx.export_status.active;
                 if (!ctx.export_status.active && !ctx.export_toast.empty() && ImGui::GetTime() > ctx.export_toast_expire_sec) {
                     ctx.export_toast.clear();
                 }
 
-                // Global hotkeys (only when no text input or modal is active)
-                if (!ImGui::GetIO().WantTextInput && !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId)) {
+                // Global hotkeys (only when no text input, active widget, or modal/popup is active)
+                const bool shortcut_modal_open = ImGui::IsPopupOpen("快捷键速查##ShortcutsModal");
+                if (shortcut_modal_open && !ImGui::GetIO().WantTextInput &&
+                    (ImGui::IsKeyPressed(ImGuiKey_F1) ||
+                     (ImGui::IsKeyPressed(ImGuiKey_Slash) && ImGui::GetIO().KeyShift))) {
+                    ctx.show_shortcuts_modal = true;
+                } else if (!ImGui::GetIO().WantTextInput &&
+                           !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId)) {
                     if (ImGui::IsKeyPressed(ImGuiKey_B) && ImGui::GetIO().KeyCtrl) {
                         ctx.sidebar_open = !ctx.sidebar_open;
+                    }
+                    if (ImGui::IsKeyPressed(ImGuiKey_F) && ImGui::GetIO().KeyCtrl) {
+                        ctx.sidebar_open = true;
+                        ctx.sidebar_tab = 0;
+                        ctx.params_panel.requestSearchFocus();
                     }
                     if (ImGui::IsKeyPressed(ImGuiKey_GraveAccent)) {
                         ctx.log_drawer_open = !ctx.log_drawer_open;
@@ -240,33 +255,35 @@ namespace lfs::gui {
                         (ImGui::IsKeyPressed(ImGuiKey_Slash) && ImGui::GetIO().KeyShift)) {
                         ctx.show_shortcuts_modal = true;
                     }
-                    if (ImGui::IsKeyPressed(ImGuiKey_Tab) && !ctx.viewport_bridge.cameras().empty()) {
-                        ctx.main_tab = (ctx.main_tab == 0) ? 1 : 0;
-                    }
-                    if (ImGui::IsKeyPressed(ImGuiKey_Space) && !ctx.loading_status.active &&
-                        (!ctx.session.params().dataset.data_path.empty() || ctx.session.hasTrainer())) {
-                        if (ctx.stats.state == lfs::app::SessionState::Training ||
-                            ctx.stats.state == lfs::app::SessionState::Paused) {
-                            ctx.session.pauseTraining();
-                        } else {
-                            ctx.startTraining();
+                    if (!ImGui::IsAnyItemActive()) {
+                        if (ImGui::IsKeyPressed(ImGuiKey_Tab) && !ctx.viewport_bridge.cameras().empty()) {
+                            ctx.main_tab = (ctx.main_tab == 0) ? 1 : 0;
                         }
-                    }
-                    if (ctx.main_tab == 0 && ctx.session.hasRenderableContent()) {
-                        const DisplayMode modes[6] = {
-                            DisplayMode::RGB,
-                            DisplayMode::Depth,
-                            DisplayMode::Normal,
-                            DisplayMode::Alpha,
-                            DisplayMode::Rings,
-                            DisplayMode::PointCloud,
-                        };
-                        const ImGuiKey keys[6] = {
-                            ImGuiKey_1, ImGuiKey_2, ImGuiKey_3, ImGuiKey_4, ImGuiKey_5, ImGuiKey_6};
-                        for (int k = 0; k < 6; ++k) {
-                            if (ImGui::IsKeyPressed(keys[k])) {
-                                ctx.render_settings.display_mode = modes[k];
-                                ctx.nav.markDirty();
+                        if (ImGui::IsKeyPressed(ImGuiKey_Space) && !ctx.loading_status.active &&
+                            (!ctx.session.params().dataset.data_path.empty() || ctx.session.hasTrainer())) {
+                            if (ctx.stats.state == lfs::app::SessionState::Training ||
+                                ctx.stats.state == lfs::app::SessionState::Paused) {
+                                ctx.session.pauseTraining();
+                            } else {
+                                ctx.startTraining();
+                            }
+                        }
+                        if (ctx.main_tab == 0 && ctx.session.hasRenderableContent()) {
+                            const DisplayMode modes[6] = {
+                                DisplayMode::RGB,
+                                DisplayMode::Depth,
+                                DisplayMode::Normal,
+                                DisplayMode::Alpha,
+                                DisplayMode::Rings,
+                                DisplayMode::PointCloud,
+                            };
+                            const ImGuiKey keys[6] = {
+                                ImGuiKey_1, ImGuiKey_2, ImGuiKey_3, ImGuiKey_4, ImGuiKey_5, ImGuiKey_6};
+                            for (int k = 0; k < 6; ++k) {
+                                if (ImGui::IsKeyPressed(keys[k])) {
+                                    ctx.render_settings.display_mode = modes[k];
+                                    ctx.nav.markDirty();
+                                }
                             }
                         }
                     }
@@ -305,7 +322,7 @@ namespace lfs::gui {
                 const float status_y = vp->Pos.y + vp->Size.y - status_bar_h;
 
                 draw_title_bar(ctx, top_bar_h, cur_sidebar_w);
-                draw_sidebar_panel(ctx, body_y, body_h, cur_sidebar_w);
+                draw_sidebar_panel(ctx, body_y, body_h, cur_sidebar_w, target_sidebar_w);
                 draw_center_stage(ctx, body_y, body_h, cur_sidebar_w);
                 if (ctx.log_drawer_open) {
                     draw_log_drawer(ctx, body_y, body_h, actual_log_h);

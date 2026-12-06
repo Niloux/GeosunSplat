@@ -86,11 +86,14 @@ namespace lfs::gui {
             ImGui::TextColored(theme::colors::kTextMuted, "  /  ");
 
             constexpr const char* kMainTabs[] = {"3D 视口", "图像对比"};
+            const bool has_cams = !ctx.viewport_bridge.cameras().empty();
+            const bool tab_enabled[2] = {true, has_cams};
+            const char* const tab_disabled_tips[2] = {nullptr, "请先打开包含相机的 COLMAP 数据集"};
             const float toggle_w = theme::segmentedToggleWidth(kMainTabs, 2);
             const float help_w = ImGui::GetFrameHeight();
             const float right_group_w =
-                theme::iconTextButtonWidth("打开 ▾") +
-                theme::iconTextButtonWidth("导出 ▾") +
+                theme::ghostDropdownButtonWidth("打开") +
+                theme::ghostDropdownButtonWidth("导出") +
                 help_w +
                 ui_style.ItemSpacing.x * 2.0f;
             const float right_actions_start_x = vp->Size.x - win_ctrl_w - 14.0f * dpi_scale - right_group_w;
@@ -108,9 +111,6 @@ namespace lfs::gui {
                 ImGui::SetCursorPosY(bar_item_y);
                 ImGui::AlignTextToFramePadding();
                 ImGui::TextColored(theme::colors::kTextSecondary, "%s", disp_title.c_str());
-                if (disp_title != src_title && ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal)) {
-                    ImGui::SetTooltip("%s", src_title.c_str());
-                }
             } else {
                 ImGui::Dummy(ImVec2(0.0f, ImGui::GetFrameHeight()));
             }
@@ -118,17 +118,21 @@ namespace lfs::gui {
             // Center [3D 视口 | 图像对比] segmented pill aligned over the 3D stage
             ImGui::SameLine(std::max(ImGui::GetCursorPosX() + 8.0f * dpi_scale, target_center_x));
             ImGui::SetCursorPosY(bar_item_y);
-            theme::segmentedToggle("##MainTab", kMainTabs, 2, &ctx.main_tab);
+            theme::segmentedToggle("##MainTab", kMainTabs, 2, &ctx.main_tab, 0.0f, tab_enabled, tab_disabled_tips);
             recordTitlebarItem();
 
-            // Right unified actions: [打开 ▾] [导出 ▾] [?]
+            // Right unified actions: [打开] [导出] [?]
             ImGui::SameLine(std::max(ImGui::GetCursorPosX() + 8.0f * dpi_scale, right_actions_start_x));
             ImGui::SetCursorPosY(bar_item_y);
-            if (theme::ghostIconTextButton("打开 ▾", theme::IconType::Folder)) {
+            const bool open_popup_active = ImGui::IsPopupOpen("##OpenPopup");
+            if (theme::ghostDropdownButton("打开", theme::IconType::Folder, open_popup_active)) {
                 ImGui::OpenPopup("##OpenPopup");
             }
+            const ImVec2 open_btn_min = ImGui::GetItemRectMin();
+            const ImVec2 open_btn_max = ImGui::GetItemRectMax();
             recordTitlebarItem();
 
+            ImGui::SetNextWindowPos(ImVec2(open_btn_min.x, open_btn_max.y + 4.0f * dpi_scale), ImGuiCond_Appearing);
             if (ImGui::BeginPopup("##OpenPopup")) {
                 if (ImGui::MenuItem("打开 COLMAP 数据集目录…")) {
                     ctx.openDataset(D3D11Host::pickFolder(ctx.host.hwnd(), L"选择 COLMAP 数据集目录"));
@@ -166,11 +170,15 @@ namespace lfs::gui {
 
             ImGui::SameLine();
             ImGui::SetCursorPosY(bar_item_y);
-            if (theme::ghostIconTextButton("导出 ▾", theme::IconType::Export)) {
+            const bool export_popup_active = ImGui::IsPopupOpen("##ExportPopup");
+            if (theme::ghostDropdownButton("导出", theme::IconType::Export, export_popup_active)) {
                 ImGui::OpenPopup("##ExportPopup");
             }
+            const ImVec2 export_btn_min = ImGui::GetItemRectMin();
+            const ImVec2 export_btn_max = ImGui::GetItemRectMax();
             recordTitlebarItem();
 
+            ImGui::SetNextWindowPos(ImVec2(export_btn_min.x, export_btn_max.y + 4.0f * dpi_scale), ImGuiCond_Appearing);
             if (ImGui::BeginPopup("##ExportPopup")) {
                 const bool can_splat = ctx.session.hasSplats() && !ctx.export_status.active && !ctx.loading_status.active;
                 const bool can_ckpt = ctx.session.hasTrainer() && !ctx.export_status.active && !ctx.loading_status.active;

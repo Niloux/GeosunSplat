@@ -110,6 +110,8 @@ namespace lfs::gui {
                 ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 1.0f);
             }
             const bool clicked = ImGui::Button(label);
+            if (ImGui::IsItemHovered())
+                ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
             if (clicked)
                 *v = !*v;
             if (active) {
@@ -117,6 +119,12 @@ namespace lfs::gui {
                 ImGui::PopStyleColor(4);
             }
             return clicked;
+        }
+
+        float pillToggleWidth(const char* label) {
+            const ImGuiStyle& style = ImGui::GetStyle();
+            const char* text_end = std::strstr(label, "##");
+            return ImGui::CalcTextSize(label, text_end).x + style.FramePadding.x * 2.0f;
         }
 
         // Optimal grid packing (adapted from Spirula Studio's ImageCompare::plan_grid).
@@ -195,11 +203,34 @@ namespace lfs::gui {
         }
     }
 
+    void ImageComparePanel::selectBoundaryCamera(const std::vector<CameraEntry>& cams, const bool from_end) {
+        if (cams.empty())
+            return;
+        const int n = static_cast<int>(cams.size());
+        if (!from_end) {
+            for (int i = 0; i < n; ++i) {
+                if (!only_val_ || cams[i].is_val) {
+                    selectCamera(i);
+                    return;
+                }
+            }
+        } else {
+            for (int i = n - 1; i >= 0; --i) {
+                if (!only_val_ || cams[i].is_val) {
+                    selectCamera(i);
+                    return;
+                }
+            }
+        }
+    }
+
     void ImageComparePanel::drawToolbar(
         lfs::app::TrainingSession& session,
         const std::vector<CameraEntry>& cams,
         const RenderSettings& /*render_settings*/,
-        const float dpi_scale) {
+        const float dpi_scale,
+        ImFont* mono_font,
+        const std::function<void(int)>& on_jump_to_3d) {
         const int n = static_cast<int>(cams.size());
         const ImGuiStyle& st = ImGui::GetStyle();
         const float pad_x = 12.0f * dpi_scale;
@@ -213,7 +244,7 @@ namespace lfs::gui {
             const float row_w = ImGui::GetContentRegionAvail().x;
             const float start_x = ImGui::GetCursorPosX();
 
-            // --- Row 1: Camera Picker (left) | Mode Toggle (center) | Metrics & Refresh (right) ---
+            // --- Row 1: Camera Picker (left) | Mode Toggle (center) | Metrics & Actions (right) ---
             ImGui::BeginDisabled(n <= 1);
             if (theme::iconButton("##CmpPrev", theme::IconType::Prev, "上一张相机 (← / [)"))
                 stepCamera(cams, -1);
@@ -226,7 +257,7 @@ namespace lfs::gui {
             char fmt[32];
             std::snprintf(fmt, sizeof(fmt), "%%d / %d", std::max(n, 1));
             int one_based = selected_cam_idx_ + 1;
-            const float slider_w = 115.0f * dpi_scale;
+            const float slider_w = 105.0f * dpi_scale;
             ImGui::SetNextItemWidth(slider_w);
             if (ImGui::SliderInt("##CamIdxSlider", &one_based, 1, std::max(n, 1), fmt)) {
                 selectCamera(std::clamp(one_based - 1, 0, std::max(0, n - 1)));
@@ -236,13 +267,29 @@ namespace lfs::gui {
             const float mode_w = theme::segmentedToggleWidth(kModes, 3);
             const float ideal_mode_x = start_x + (row_w - mode_w) * 0.5f;
             const float only_val_w = (session.valCameraCount() > 0)
-                                         ? (ImGui::CalcTextSize("仅 Val").x + st.FramePadding.x * 2.0f + st.ItemSpacing.x)
+                                         ? (pillToggleWidth("仅 Val") + st.ItemSpacing.x)
                                          : 0.0f;
+
+            const std::string stats_s = capture_.has_render
+                                            ? std::format("PSNR {:.2f} dB  ·  L1 {:.4f}", capture_.psnr, capture_.mae_l1)
+                                            : std::string();
+            float stats_w = 0.0f;
+            if (!stats_s.empty()) {
+                if (mono_font)
+                    ImGui::PushFont(mono_font, theme::kFontSizeMono);
+                stats_w = ImGui::CalcTextSize(stats_s.c_str()).x + st.ItemSpacing.x;
+                if (mono_font)
+                    ImGui::PopFont();
+            }
+            const float jump_btn_w = on_jump_to_3d ? (ImGui::GetFrameHeight() + st.ItemSpacing.x) : 0.0f;
+            const float switch_w = std::max(16.0f, ImGui::GetFrameHeight() * 0.68f) * 1.85f;
+            const float auto_lbl_w = ImGui::CalcTextSize("自动").x + switch_w + 4.0f * dpi_scale + st.ItemSpacing.x;
+            const float right_w = stats_w + jump_btn_w + ImGui::GetFrameHeight() + st.ItemSpacing.x + auto_lbl_w;
 
             ImGui::SameLine();
             const float cur_x_before_combo = ImGui::GetItemRectMax().x - ImGui::GetWindowPos().x;
             const float avail_combo_w = ideal_mode_x - cur_x_before_combo - st.ItemSpacing.x * 2.0f - only_val_w;
-            const float combo_w = std::clamp(avail_combo_w, 180.0f * dpi_scale, 360.0f * dpi_scale);
+            const float combo_w = std::clamp(avail_combo_w, 130.0f * dpi_scale, 340.0f * dpi_scale);
             ImGui::SetNextItemWidth(combo_w);
             std::string cur_full;
             if (selected_cam_idx_ >= 0 && selected_cam_idx_ < n) {
@@ -260,80 +307,12 @@ namespace lfs::gui {
                 ImGui::SetTooltip("#%d  %s%s", selected_cam_idx_, c.is_val ? "[Val] " : "", c.name.c_str());
             }
             if (combo_open) {
-                std::vector<int> hits;
-                hits.reserve(cams.size());
-                for (int i = 0; i < n; ++i) {
-                    if (only_val_ && !cams[i].is_val)
-                        continue;
-                    if (cam_filter_[0] != '\0' && !containsCaseInsensitive(cams[i].name, cam_filter_))
-                        continue;
-                    hits.push_back(i);
+                int picked = -1;
+                if (drawCameraPickerPopup(
+                        "##CmpCamList", "##CmpFilter", cam_filter_, sizeof(cam_filter_),
+                        cams, selected_cam_idx_, only_val_, combo_w, dpi_scale, picked)) {
+                    selectCamera(picked);
                 }
-
-                float max_lbl_w = 0.0f;
-                if (!hits.empty()) {
-                    std::vector<size_t> by_len(hits.size());
-                    for (size_t k = 0; k < hits.size(); ++k)
-                        by_len[k] = k;
-                    const size_t sample_n = std::min<size_t>(8, by_len.size());
-                    std::partial_sort(by_len.begin(), by_len.begin() + sample_n, by_len.end(),
-                                      [&](const size_t a, const size_t b) {
-                                          const auto& ca = cams[hits[a]];
-                                          const auto& cb = cams[hits[b]];
-                                          const size_t la = theme::cameraBasename(ca.name).size() + (ca.is_val ? 6 : 0);
-                                          const size_t lb = theme::cameraBasename(cb.name).size() + (cb.is_val ? 6 : 0);
-                                          return la > lb;
-                                      });
-                    for (size_t k = 0; k < sample_n; ++k) {
-                        const int i = hits[by_len[k]];
-                        const auto fname = theme::cameraBasename(cams[i].name);
-                        const std::string lbl = cams[i].is_val
-                                                    ? std::format("#{:<4d} [Val] {}", i, fname)
-                                                    : std::format("#{:<4d} {}", i, fname);
-                        max_lbl_w = std::max(max_lbl_w, ImGui::CalcTextSize(lbl.c_str()).x);
-                    }
-                }
-                const float max_popup_w = std::min(720.0f * dpi_scale, ImGui::GetMainViewport()->Size.x * 0.65f);
-                const float popup_list_w = std::clamp(
-                    max_lbl_w + st.ScrollbarSize + st.WindowPadding.x * 2.0f + 16.0f * dpi_scale,
-                    std::max(combo_w, 320.0f * dpi_scale),
-                    std::max(combo_w, max_popup_w));
-
-                ImGui::SetNextItemWidth(popup_list_w);
-                ImGui::InputTextWithHint("##CmpFilter", "搜索相机文件名...", cam_filter_, sizeof(cam_filter_));
-
-                ImGui::BeginChild("##CmpCamList", ImVec2(popup_list_w, 280.0f * dpi_scale),
-                                  ImGuiChildFlags_None, ImGuiWindowFlags_HorizontalScrollbar);
-                if (ImGui::IsWindowAppearing()) {
-                    for (size_t r = 0; r < hits.size(); ++r) {
-                        if (hits[r] == selected_cam_idx_) {
-                            ImGui::SetScrollY(std::max(0.0f, static_cast<float>(r) * ImGui::GetTextLineHeightWithSpacing() - 100.0f * dpi_scale));
-                            break;
-                        }
-                    }
-                }
-                ImGuiListClipper clip;
-                clip.Begin(static_cast<int>(hits.size()));
-                while (clip.Step()) {
-                    for (int r = clip.DisplayStart; r < clip.DisplayEnd; ++r) {
-                        const int i = hits[r];
-                        const auto fname = theme::cameraBasename(cams[i].name);
-                        const std::string lbl = cams[i].is_val
-                                                    ? std::format("#{:<4d} [Val] {}", i, fname)
-                                                    : std::format("#{:<4d} {}", i, fname);
-                        if (ImGui::Selectable(lbl.c_str(), i == selected_cam_idx_)) {
-                            selectCamera(i);
-                            ImGui::CloseCurrentPopup();
-                        }
-                        if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort) &&
-                            (ImGui::CalcTextSize(lbl.c_str()).x > popup_list_w - st.ScrollbarSize - st.WindowPadding.x * 2.0f ||
-                             fname.size() != cams[i].name.size())) {
-                            ImGui::SetTooltip("#%d  %s%s", i, cams[i].is_val ? "[Val] " : "", cams[i].name.c_str());
-                        }
-                    }
-                }
-                clip.End();
-                ImGui::EndChild();
                 ImGui::EndCombo();
             }
 
@@ -342,30 +321,48 @@ namespace lfs::gui {
                 pillToggle("仅 Val", &only_val_);
             }
 
-            const std::string stats_s = capture_.has_render
-                                            ? std::format("PSNR {:.2f} dB  ·  L1 {:.4f}", capture_.psnr, capture_.mae_l1)
-                                            : std::string();
-            const float stats_w = stats_s.empty() ? 0.0f : (ImGui::CalcTextSize(stats_s.c_str()).x + st.ItemSpacing.x);
-            const float auto_lbl_w = ImGui::CalcTextSize("自动").x + ImGui::GetFrameHeight() * 1.4f + st.ItemSpacing.x;
-            const float right_w = stats_w + ImGui::GetFrameHeight() + st.ItemSpacing.x + auto_lbl_w;
-            const float right_x = start_x + row_w - right_w;
             const float cur_x_after_left = ImGui::GetItemRectMax().x - ImGui::GetWindowPos().x;
-            const float mode_x = std::clamp(ideal_mode_x, cur_x_after_left + st.ItemSpacing.x,
-                                            std::max(cur_x_after_left + st.ItemSpacing.x, right_x - mode_w - st.ItemSpacing.x));
+            const bool single_row_fits = (cur_x_after_left + st.ItemSpacing.x * 2.0f + mode_w + right_w <= start_x + row_w);
 
-            ImGui::SameLine(mode_x);
-            int mode_idx = static_cast<int>(mode_);
-            if (theme::segmentedToggle("##CmpMode", kModes, 3, &mode_idx)) {
-                mode_ = static_cast<CompareMode>(mode_idx);
+            if (single_row_fits) {
+                const float right_x = start_x + row_w - right_w;
+                const float mode_x = std::clamp(ideal_mode_x, cur_x_after_left + st.ItemSpacing.x,
+                                                std::max(cur_x_after_left + st.ItemSpacing.x, right_x - mode_w - st.ItemSpacing.x));
+                ImGui::SameLine(mode_x);
+                int mode_idx = static_cast<int>(mode_);
+                if (theme::segmentedToggle("##CmpMode", kModes, 3, &mode_idx)) {
+                    mode_ = static_cast<CompareMode>(mode_idx);
+                }
+                const float actual_right_x = std::max(ImGui::GetItemRectMax().x - ImGui::GetWindowPos().x + st.ItemSpacing.x, right_x);
+                ImGui::SameLine(actual_right_x);
+            } else if (cur_x_after_left + st.ItemSpacing.x + mode_w <= start_x + row_w) {
+                ImGui::SameLine(std::max(cur_x_after_left + st.ItemSpacing.x, start_x + row_w - mode_w));
+                int mode_idx = static_cast<int>(mode_);
+                if (theme::segmentedToggle("##CmpMode", kModes, 3, &mode_idx)) {
+                    mode_ = static_cast<CompareMode>(mode_idx);
+                }
+            } else {
+                int mode_idx = static_cast<int>(mode_);
+                if (theme::segmentedToggle("##CmpMode", kModes, 3, &mode_idx)) {
+                    mode_ = static_cast<CompareMode>(mode_idx);
+                }
             }
 
-            const float actual_right_x = std::max(ImGui::GetItemRectMax().x - ImGui::GetWindowPos().x + st.ItemSpacing.x, right_x);
-            ImGui::SameLine(actual_right_x);
             if (!stats_s.empty()) {
                 ImGui::AlignTextToFramePadding();
+                if (mono_font)
+                    ImGui::PushFont(mono_font, theme::kFontSizeMono);
                 ImGui::TextColored(theme::colors::kInfo, "%s", stats_s.c_str());
+                if (mono_font)
+                    ImGui::PopFont();
                 ImGui::SameLine();
             }
+            if (on_jump_to_3d &&
+                theme::iconButton("##CmpJump3D", theme::IconType::Locate, "在 3D 视口中定位到此相机")) {
+                on_jump_to_3d(selected_cam_idx_);
+            }
+            if (on_jump_to_3d)
+                ImGui::SameLine();
             if (theme::iconButton("##CmpRefresh", theme::IconType::Reset, "立即刷新渲染对比"))
                 needs_refresh_ = true;
             ImGui::SameLine();
@@ -374,26 +371,41 @@ namespace lfs::gui {
             ImGui::AlignTextToFramePadding();
             ImGui::TextColored(theme::colors::kTextSecondary, "自动");
 
-            // --- Row 2: Contextual Channel / Pair Controls ---
+            // --- Row 2: Contextual Channel / Pair Controls (flow-wrapped so nothing clips off-screen) ---
+            const float row_right = start_x + row_w;
+            bool row2_started = false;
+            auto placeNextOrWrap = [&](const float item_w) {
+                if (!row2_started) {
+                    row2_started = true;
+                    return;
+                }
+                const float cur_rel_x = ImGui::GetItemRectMax().x - ImGui::GetWindowPos().x;
+                if (cur_rel_x + st.ItemSpacing.x + item_w <= row_right) {
+                    ImGui::SameLine();
+                }
+            };
+
             if (!isBlendPairAvailable(blend_pair_, capture_)) {
                 blend_pair_ = static_cast<int>(BlendPair::GtVsRender);
             }
             if (mode_ == CompareMode::Separate) {
+                placeNextOrWrap(pillToggleWidth("误差图"));
                 pillToggle("误差图", &show_error_);
-                ImGui::SameLine();
+                placeNextOrWrap(pillToggleWidth("深度图"));
                 pillToggle("深度图", &show_depth_);
                 if (capture_.has_gt_depth) {
-                    ImGui::SameLine();
+                    placeNextOrWrap(pillToggleWidth("GT 深度"));
                     pillToggle("GT 深度", &show_gt_depth_);
                 }
-                ImGui::SameLine();
+                placeNextOrWrap(pillToggleWidth("法线图"));
                 pillToggle("法线图", &show_normal_);
                 if (capture_.has_gt_normal) {
-                    ImGui::SameLine();
+                    placeNextOrWrap(pillToggleWidth("GT 法线"));
                     pillToggle("GT 法线", &show_gt_normal_);
                 }
             } else {
                 const float pw = 185.0f * dpi_scale;
+                placeNextOrWrap(pw);
                 ImGui::SetNextItemWidth(pw);
                 if (ImGui::BeginCombo("##CmpBlendPair", blendPairLabel(blend_pair_).c_str())) {
                     for (int i = 0; i < static_cast<int>(BlendPair::Count); ++i) {
@@ -406,11 +418,16 @@ namespace lfs::gui {
                 }
 
                 if (mode_ == CompareMode::Blend) {
-                    ImGui::SameLine();
                     const int right_pct = static_cast<int>(std::lround(blend_amount_[blend_pair_]));
                     const int left_pct = 100 - right_pct;
                     const std::string left_str = std::format("{} {}%", kBlendPairs[blend_pair_][0], left_pct);
                     const std::string right_str = std::format("{}% {}", right_pct, kBlendPairs[blend_pair_][1]);
+                    const std::string max_left_str = std::format("{} 100%", kBlendPairs[blend_pair_][0]);
+                    const std::string max_right_str = std::format("100% {}", kBlendPairs[blend_pair_][1]);
+                    const float blend_group_w =
+                        ImGui::CalcTextSize(max_left_str.c_str()).x + 140.0f * dpi_scale +
+                        ImGui::CalcTextSize(max_right_str.c_str()).x + ImGui::GetFrameHeight() + st.ItemSpacing.x * 3.0f;
+                    placeNextOrWrap(blend_group_w);
                     ImGui::AlignTextToFramePadding();
                     ImGui::TextColored(theme::colors::kTextSecondary, "%s", left_str.c_str());
                     ImGui::SameLine();
@@ -435,8 +452,8 @@ namespace lfs::gui {
             }
 
             if (capture_.has_mask) {
-                ImGui::SameLine();
                 const float mw = 110.0f * dpi_scale;
+                placeNextOrWrap(mw);
                 ImGui::SetNextItemWidth(mw);
                 constexpr const char* kMaskOpts[] = {"暗化遮罩", "不标记", "隐藏遮罩"};
                 if (ImGui::Combo("##CmpMaskShow", &mask_show_mode_, kMaskOpts, IM_ARRAYSIZE(kMaskOpts))) {
@@ -445,13 +462,13 @@ namespace lfs::gui {
             }
 
             if (session.stats().has_ppisp) {
-                ImGui::SameLine();
+                placeNextOrWrap(pillToggleWidth("外观匹配"));
                 if (pillToggle("外观匹配", &apply_ppisp_))
                     needs_refresh_ = true;
             }
 
             if (session.stats().has_calib_correction) {
-                ImGui::SameLine();
+                placeNextOrWrap(pillToggleWidth("校准修正"));
                 if (pillToggle("校准修正", &apply_calib_warp_))
                     needs_refresh_ = true;
                 if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
@@ -464,8 +481,9 @@ namespace lfs::gui {
                                       : (blend_pair_ == static_cast<int>(BlendPair::GtVsError) ||
                                          blend_pair_ == static_cast<int>(BlendPair::RenderVsError));
             if (uses_err) {
-                ImGui::SameLine();
-                ImGui::SetNextItemWidth(105.0f * dpi_scale);
+                const float gw = 105.0f * dpi_scale;
+                placeNextOrWrap(gw);
+                ImGui::SetNextItemWidth(gw);
                 if (ImGui::SliderFloat("##CmpGain", &error_gain_, 1.0f, 10.0f, "增益 %.1fx"))
                     need_error_recompute_ = true;
             }
@@ -574,9 +592,13 @@ namespace lfs::gui {
             if (split_wipe && overlay && overlay->valid()) {
                 const float split_x = org.x + vw * wipe_pos_;
                 const ImVec2 mouse = ImGui::GetMousePos();
-                const bool near_handle = (std::abs(mouse.x - split_x) <= 14.0f * dpi_scale) &&
+                const bool pane_hovered = ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem);
+                const bool popup_open = ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId);
+                const bool near_handle = !dragging_ && !popup_open && pane_hovered &&
+                                         (std::abs(mouse.x - split_x) <= 14.0f * dpi_scale) &&
                                          (mouse.y >= org.y && mouse.y <= org_max.y);
                 if (near_handle) {
+                    wipe_interacted_ = true;
                     ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
                     if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
                         wipe_pos_ = 0.5f;
@@ -585,6 +607,7 @@ namespace lfs::gui {
                     }
                 }
                 if (dragging_wipe_) {
+                    wipe_interacted_ = true;
                     if (!ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
                         dragging_wipe_ = false;
                     } else {
@@ -663,6 +686,11 @@ namespace lfs::gui {
                 hot_size_ = ImVec2(vw, vh);
                 hot_w_ = disp_w;
                 hot_h_ = disp_h;
+                if (dragging_) {
+                    ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeAll);
+                } else if (zoom_ > 1.01f && !wipe_interacted_ && !over_zoom_badge_) {
+                    ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+                }
             }
         } else {
             ImGui::SetCursorPos(ImVec2(14.0f * dpi_scale, 18.0f * dpi_scale));
@@ -683,7 +711,9 @@ namespace lfs::gui {
         const RenderSettings& render_settings,
         const float dpi_scale,
         const double current_time_sec,
-        std::string& error_out) {
+        std::string& error_out,
+        ImFont* mono_font,
+        const std::function<void(int)>& on_jump_to_3d) {
         if (cams.empty()) {
             ImGui::SetCursorPos(ImVec2(28.0f * dpi_scale, 28.0f * dpi_scale));
             ImGui::TextColored(theme::colors::kTextSecondary,
@@ -699,10 +729,11 @@ namespace lfs::gui {
         ImGui::BeginChild("##ImageCompareRoot", ImVec2(-1.0f, -1.0f), ImGuiChildFlags_None,
                           ImGuiWindowFlags_NoScrollbar);
         {
-            drawToolbar(session, cams, render_settings, dpi_scale);
+            drawToolbar(session, cams, render_settings, dpi_scale, mono_font, on_jump_to_3d);
 
             // Keyboard navigation (matching Spirula)
             if (!ImGui::GetIO().WantTextInput &&
+                !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId) &&
                 (ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows) ||
                  ImGui::IsWindowFocused(ImGuiFocusedFlags_ChildWindows))) {
                 const int n = static_cast<int>(cams.size());
@@ -715,9 +746,17 @@ namespace lfs::gui {
                 if (ImGui::IsKeyPressed(ImGuiKey_PageDown, true))
                     stepCamera(cams, 10);
                 if (ImGui::IsKeyPressed(ImGuiKey_Home))
-                    selectCamera(0);
+                    selectBoundaryCamera(cams, false);
                 if (ImGui::IsKeyPressed(ImGuiKey_End) && n > 0)
-                    selectCamera(n - 1);
+                    selectBoundaryCamera(cams, true);
+                if (ImGui::IsKeyPressed(ImGuiKey_0) || ImGui::IsKeyPressed(ImGuiKey_R))
+                    resetZoom();
+                if (ImGui::IsKeyPressed(ImGuiKey_1))
+                    mode_ = CompareMode::Separate;
+                if (ImGui::IsKeyPressed(ImGuiKey_2))
+                    mode_ = CompareMode::SplitWipe;
+                if (ImGui::IsKeyPressed(ImGuiKey_3))
+                    mode_ = CompareMode::Blend;
             }
 
             // Refresh GPU textures if needed
@@ -804,6 +843,33 @@ namespace lfs::gui {
             avail.y = std::max(avail.y - 10.0f * dpi_scale, 32.0f);
 
             hot_ = false;
+            wipe_interacted_ = false;
+            over_zoom_badge_ = false;
+
+            char zbuf[64]{};
+            ImVec2 zbtn_pos(0.0f, 0.0f);
+            ImVec2 zbtn_sz(0.0f, 0.0f);
+            if (zoom_ > 1.01f) {
+                const char* zoom_fmt = (zoom_ >= 4.0f && point_sampler != nullptr)
+                                           ? "%.1fx · 像素点采样 · 重置"
+                                           : "%.1fx · 重置缩放";
+                std::snprintf(zbuf, sizeof(zbuf), zoom_fmt, zoom_);
+                if (mono_font)
+                    ImGui::PushFont(mono_font, theme::kFontSizeMono);
+                const float zbtn_w = ImGui::CalcTextSize(zbuf).x + 20.0f * dpi_scale;
+                if (mono_font)
+                    ImGui::PopFont();
+                const float zbtn_h = ImGui::GetFrameHeight() * 0.85f;
+                const ImVec2 root_min = ImGui::GetWindowPos();
+                const ImVec2 root_sz = ImGui::GetWindowSize();
+                zbtn_pos = ImVec2(
+                    root_min.x + root_sz.x - zbtn_w - 16.0f * dpi_scale,
+                    root_min.y + root_sz.y - zbtn_h - 14.0f * dpi_scale);
+                zbtn_sz = ImVec2(zbtn_w, zbtn_h);
+                over_zoom_badge_ = ImGui::IsMouseHoveringRect(
+                    zbtn_pos, ImVec2(zbtn_pos.x + zbtn_sz.x, zbtn_pos.y + zbtn_sz.y), false);
+            }
+
             if (!capture_.valid || capture_.captured_uid != cur_cam.uid ||
                 capture_.width <= 0 || capture_.height <= 0) {
                 ImGui::SetCursorPos(ImVec2(24.0f * dpi_scale, ImGui::GetCursorPosY() + 24.0f * dpi_scale));
@@ -843,7 +909,10 @@ namespace lfs::gui {
                     blend_amount_[blend_pair_] / 100.0f,
                     is_wipe,
                     is_wipe ? kBlendPairs[blend_pair_][1] : nullptr);
-                handleViewInput(!dragging_wipe_);
+                const bool allow_canvas_pan =
+                    !dragging_wipe_ && !wipe_interacted_ && !over_zoom_badge_ &&
+                    !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId);
+                handleViewInput(allow_canvas_pan);
             } else {
                 struct PaneSpec {
                     const CudaD3D11Texture* tex;
@@ -894,31 +963,29 @@ namespace lfs::gui {
                     ImGui::SetCursorPos(ImVec2(start.x + col * step_x, start.y + row * step_y));
                     drawPane(point_sampler, panes[i].tex, box, panes[i].id, panes[i].caption.c_str(), dpi_scale);
                 }
-                handleViewInput(true);
+                const bool allow_canvas_pan =
+                    !dragging_wipe_ && !wipe_interacted_ && !over_zoom_badge_ &&
+                    !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId);
+                handleViewInput(allow_canvas_pan);
             }
 
             // Bottom-right floating zoom badge when zoomed in
             if (zoom_ > 1.01f) {
-                const char* zoom_fmt = (zoom_ >= 4.0f && point_sampler != nullptr)
-                                           ? "%.1fx · 像素点采样 · 重置"
-                                           : "%.1fx · 重置缩放";
-                char zbuf[64];
-                std::snprintf(zbuf, sizeof(zbuf), zoom_fmt, zoom_);
-                const ImVec2 root_min = ImGui::GetWindowPos();
-                const ImVec2 root_sz = ImGui::GetWindowSize();
-                const float zbtn_w = ImGui::CalcTextSize(zbuf).x + 20.0f * dpi_scale;
-                const float zbtn_h = ImGui::GetFrameHeight() * 0.85f;
-                ImGui::SetCursorScreenPos(ImVec2(
-                    root_min.x + root_sz.x - zbtn_w - 16.0f * dpi_scale,
-                    root_min.y + root_sz.y - zbtn_h - 14.0f * dpi_scale));
+                ImGui::SetCursorScreenPos(zbtn_pos);
                 ImGui::PushStyleColor(ImGuiCol_Button, IM_COL32(15, 17, 22, 215));
                 ImGui::PushStyleColor(ImGuiCol_ButtonHovered, theme::colors::kBgInteractive);
                 ImGui::PushStyleColor(ImGuiCol_Text, theme::colors::kTextPrimary);
                 ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 1.0f);
                 ImGui::PushStyleColor(ImGuiCol_Border, theme::colors::kBorderStrong);
-                if (ImGui::Button(zbuf, ImVec2(zbtn_w, zbtn_h))) {
+                if (mono_font)
+                    ImGui::PushFont(mono_font, theme::kFontSizeMono);
+                if (ImGui::Button(zbuf, zbtn_sz)) {
                     resetZoom();
                 }
+                if (ImGui::IsItemHovered())
+                    ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+                if (mono_font)
+                    ImGui::PopFont();
                 ImGui::PopStyleColor(4);
                 ImGui::PopStyleVar();
             }

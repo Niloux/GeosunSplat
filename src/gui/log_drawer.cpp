@@ -10,6 +10,7 @@
 #include <imgui.h>
 
 #include <algorithm>
+#include <format>
 #include <string>
 #include <vector>
 
@@ -38,25 +39,10 @@ namespace lfs::gui {
     void draw_log_drawer(
         GuiAppContext& ctx, const float body_y, const float body_h, const float actual_log_h) {
         const ImGuiViewport* vp = ImGui::GetMainViewport();
+        const ImGuiStyle& style = ImGui::GetStyle();
         const float dpi_scale = ctx.dpi_scale;
         const ImU32 hairline_col = theme::colors::u32(theme::colors::kBorderSubtle);
         const float log_y = body_y + body_h;
-
-        // Top vertical resize splitter handle
-        const float split_h = 4.0f;
-        ImGui::SetNextWindowPos(ImVec2(vp->Pos.x, log_y - split_h * 0.5f));
-        ImGui::SetNextWindowSize(ImVec2(vp->Size.x, split_h));
-        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
-        ImGui::Begin("##LogSplit", nullptr,
-                     ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
-                         ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoSavedSettings);
-        ImGui::InvisibleButton("##LogSplitDrag", ImVec2(vp->Size.x, split_h));
-        if (ImGui::IsItemHovered() || ImGui::IsItemActive())
-            ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeNS);
-        if (ImGui::IsItemActive())
-            ctx.log_drawer_height = std::clamp(ctx.log_drawer_height - ImGui::GetIO().MouseDelta.y / dpi_scale, 110.0f, 420.0f);
-        ImGui::End();
-        ImGui::PopStyleVar();
 
         ImGui::SetNextWindowPos(ImVec2(vp->Pos.x, log_y));
         ImGui::SetNextWindowSize(ImVec2(vp->Size.x, actual_log_h));
@@ -65,25 +51,6 @@ namespace lfs::gui {
         ImGui::Begin("##LogDrawer", nullptr,
                      ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
                          ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoSavedSettings);
-
-        constexpr const char* kLogFilters[] = {"全部", "警告", "错误"};
-        const float hdr_h = ImGui::GetFrameHeight() * 0.88f;
-        theme::segmentedToggle("##LogFilterSeg", kLogFilters, 3, &ctx.log_filter_level, hdr_h);
-        ImGui::SameLine();
-        ImGui::SetNextItemWidth(190.0f * dpi_scale);
-        ImGui::InputTextWithHint("##LogSearch", "过滤日志关键词...", ctx.log_search, sizeof(ctx.log_search));
-        ImGui::SameLine();
-        if (theme::iconTextButton("复制全部", theme::IconType::Copy, ImVec2(0.0f, hdr_h))) {
-            std::string all;
-            for (const auto& entry : ctx.session.logs()) {
-                all += entry.text;
-                all.push_back('\n');
-            }
-            ImGui::SetClipboardText(all.c_str());
-        }
-        ImGui::SameLine();
-        if (theme::iconTextButton("清空", theme::IconType::Trash, ImVec2(0.0f, hdr_h)))
-            ctx.session.clearLogs();
 
         const auto& logs = ctx.session.logs();
         std::vector<size_t> filtered_indices;
@@ -101,10 +68,58 @@ namespace lfs::gui {
             filtered_indices.push_back(i);
         }
 
+        constexpr const char* kLogFilters[] = {"全部", "警告", "错误"};
+        const float hdr_h = ImGui::GetFrameHeight();
+        const float hdr_row_y = ImGui::GetCursorScreenPos().y;
+        theme::segmentedToggle("##LogFilterSeg", kLogFilters, 3, &ctx.log_filter_level, hdr_h);
+        ImGui::SameLine();
+        theme::searchInput("##LogSearch", "过滤日志关键词...", ctx.log_search, sizeof(ctx.log_search),
+                           200.0f * dpi_scale, dpi_scale, false, hdr_h);
+        ImGui::SameLine();
+        if (theme::iconTextButton("复制", theme::IconType::Copy, ImVec2(0.0f, hdr_h))) {
+            std::string out;
+            for (const size_t idx : filtered_indices) {
+                out += logs[idx].text;
+                out.push_back('\n');
+            }
+            ImGui::SetClipboardText(out.c_str());
+            ctx.showToast(std::format("已复制 {} 条日志", filtered_indices.size()), ImGui::GetTime(), ToastLevel::Info);
+        }
+        ImGui::SameLine();
+        if (theme::iconTextButton("清空", theme::IconType::Trash, ImVec2(0.0f, hdr_h))) {
+            ctx.session.clearLogs();
+            ctx.log_auto_scroll = true;
+            ctx.last_log_scroll_y = 0.0f;
+        }
         ImGui::SameLine();
         ImGui::AlignTextToFramePadding();
         ImGui::TextColored(theme::colors::kTextSecondary,
                            "显示 %zu / %zu 条", filtered_indices.size(), logs.size());
+
+        const float close_w = hdr_h;
+        const float jump_w = !ctx.log_auto_scroll ? (ImGui::CalcTextSize("↓ 到底部").x + style.FramePadding.x * 2.0f) : 0.0f;
+        const float right_end = ImGui::GetWindowPos().x + ImGui::GetWindowWidth() - style.WindowPadding.x;
+        const float close_x = right_end - close_w;
+        if (!ctx.log_auto_scroll) {
+            const float jump_x = close_x - style.ItemSpacing.x - jump_w;
+            if (jump_x > ImGui::GetItemRectMax().x + style.ItemSpacing.x) {
+                ImGui::SameLine();
+                ImGui::SetCursorScreenPos(ImVec2(jump_x, hdr_row_y));
+                if (ImGui::Button("↓ 到底部##LogJumpBottom", ImVec2(jump_w, hdr_h))) {
+                    ctx.log_auto_scroll = true;
+                }
+                if (ImGui::IsItemHovered())
+                    ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+            }
+        }
+        if (close_x > ImGui::GetItemRectMax().x + style.ItemSpacing.x) {
+            ImGui::SameLine();
+            ImGui::SetCursorScreenPos(ImVec2(close_x, hdr_row_y));
+            if (theme::ghostIconButton("##CloseLogDrawer", theme::IconType::Close, "隐藏日志 (`)", false, close_w)) {
+                ctx.log_drawer_open = false;
+            }
+        }
+
         ImGui::Separator();
 
         ImGui::BeginChild("##LogScroll", ImVec2(-1.0f, -1.0f));
@@ -122,12 +137,37 @@ namespace lfs::gui {
                     col = theme::colors::kWarning;
                 else if (entry.level == lfs::core::LogLevel::Info)
                     col = theme::colors::kTextPrimary;
+                ImGui::PushID(row);
                 ImGui::TextColored(col, "%s", entry.text.c_str());
+                if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
+                    ImGui::SetClipboardText(entry.text.c_str());
+                    ctx.showToast("已复制该行日志", ImGui::GetTime(), ToastLevel::Info);
+                }
+                if (ImGui::BeginPopupContextItem("##LogLineCtx")) {
+                    if (ImGui::MenuItem("复制此行")) {
+                        ImGui::SetClipboardText(entry.text.c_str());
+                        ctx.showToast("已复制该行日志", ImGui::GetTime(), ToastLevel::Info);
+                    }
+                    ImGui::EndPopup();
+                }
+                ImGui::PopID();
             }
         }
         clipper.End();
-        if (ImGui::GetScrollY() >= ImGui::GetScrollMaxY())
+
+        const float scroll_y = ImGui::GetScrollY();
+        const float scroll_max = ImGui::GetScrollMaxY();
+        if ((ImGui::IsWindowHovered() && ImGui::GetIO().MouseWheel > 0.0f) ||
+            (scroll_y < ctx.last_log_scroll_y - 1.0f)) {
+            ctx.log_auto_scroll = false;
+        } else if (!ctx.log_auto_scroll && scroll_max > 0.0f && scroll_y >= scroll_max - 4.0f) {
+            ctx.log_auto_scroll = true;
+        }
+        if (ctx.log_auto_scroll) {
             ImGui::SetScrollHereY(1.0f);
+        }
+        ctx.last_log_scroll_y = scroll_y;
+
         if (ctx.fonts.mono)
             ImGui::PopFont();
         ImGui::EndChild();
@@ -138,6 +178,33 @@ namespace lfs::gui {
         ImGui::End();
         ImGui::PopStyleVar();
         ImGui::PopStyleColor();
+
+        // Top vertical resize splitter handle (rendered above drawer so highlight bar is crisp)
+        const float split_h = 6.0f * dpi_scale;
+        ImGui::SetNextWindowPos(ImVec2(vp->Pos.x, log_y - split_h * 0.5f));
+        ImGui::SetNextWindowSize(ImVec2(vp->Size.x, split_h));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
+        ImGui::Begin("##LogSplit", nullptr,
+                     ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
+                         ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoSavedSettings);
+        ImGui::InvisibleButton("##LogSplitDrag", ImVec2(vp->Size.x, split_h));
+        const bool split_hov = ImGui::IsItemHovered();
+        const bool split_act = ImGui::IsItemActive();
+        if (split_hov || split_act) {
+            ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeNS);
+            const ImU32 bar_col = theme::colors::u32(split_act ? theme::colors::kAccent : theme::colors::kBorderStrong);
+            ImGui::GetWindowDrawList()->AddLine(
+                ImVec2(vp->Pos.x, log_y),
+                ImVec2(vp->Pos.x + vp->Size.x, log_y),
+                bar_col, 2.0f * dpi_scale);
+        }
+        if (split_hov && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
+            ctx.log_drawer_height = 180.0f;
+        } else if (split_act) {
+            ctx.log_drawer_height = std::clamp(ctx.log_drawer_height - ImGui::GetIO().MouseDelta.y / dpi_scale, 110.0f, 420.0f);
+        }
+        ImGui::End();
+        ImGui::PopStyleVar();
     }
 
 } // namespace lfs::gui

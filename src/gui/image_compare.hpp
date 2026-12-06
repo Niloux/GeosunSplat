@@ -12,6 +12,7 @@
 #include <d3d11.h>
 #include <imgui.h>
 
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -32,7 +33,9 @@ namespace lfs::gui {
             const RenderSettings& render_settings,
             float dpi_scale,
             double current_time_sec,
-            std::string& error_out);
+            std::string& error_out,
+            ImFont* mono_font = nullptr,
+            const std::function<void(int)>& on_jump_to_3d = nullptr);
 
         const CudaD3D11Texture* primaryExportTexture() const;
 
@@ -56,11 +59,14 @@ namespace lfs::gui {
 
         void selectCamera(int new_idx);
         void stepCamera(const std::vector<CameraEntry>& cams, int delta);
+        void selectBoundaryCamera(const std::vector<CameraEntry>& cams, bool from_end);
         void drawToolbar(
             lfs::app::TrainingSession& session,
             const std::vector<CameraEntry>& cams,
             const RenderSettings& render_settings,
-            float dpi_scale);
+            float dpi_scale,
+            ImFont* mono_font,
+            const std::function<void(int)>& on_jump_to_3d);
         void drawPane(
             ID3D11SamplerState* point_sampler,
             const CudaD3D11Texture* base,
@@ -100,6 +106,8 @@ namespace lfs::gui {
         bool dragging_ = false;
 
         bool hot_ = false;
+        bool wipe_interacted_ = false;
+        bool over_zoom_badge_ = false;
         ImVec2 hot_min_{0.0f, 0.0f};
         ImVec2 hot_size_{0.0f, 0.0f};
         float hot_w_ = 0.0f;

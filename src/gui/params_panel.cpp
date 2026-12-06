@@ -184,6 +184,9 @@ namespace lfs::gui {
                 if (auto p = picker(); !p.empty())
                     path = std::move(p);
             }
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal)) {
+                ImGui::SetTooltip("浏览选择文件");
+            }
         }
 
         void drawNoticeBanner(const char* text, const ImVec4& accent_col, const ImU32 fill_col, const float dpi_scale) {
@@ -225,9 +228,26 @@ namespace lfs::gui {
             ImGui::TableNextRow();
             ImGui::TableSetColumnIndex(0);
             ImGui::AlignTextToFramePadding();
-            ImGui::SetCursorPosX(ImGui::GetCursorPosX() + 6.0f * dpi_scale);
-            ImGui::TextColored(theme::colors::kTextSecondary, "%s", label);
-            if (tooltip && tooltip[0] != '\0' && ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+
+            const ImVec2 cell_pos = ImGui::GetCursorScreenPos();
+            const float cell_w = std::max(24.0f, ImGui::GetContentRegionAvail().x);
+            const float fh = ImGui::GetFrameHeight();
+            ImGui::PushID(label);
+            ImGui::InvisibleButton("##RowHit", ImVec2(cell_w, fh));
+            const bool label_hovered = ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled);
+            const bool label_tip_hovered =
+                ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort | ImGuiHoveredFlags_AllowWhenDisabled);
+            ImGui::PopID();
+
+            ImDrawList* dl = ImGui::GetWindowDrawList();
+            const float text_x = cell_pos.x + 6.0f * dpi_scale;
+            const float text_y = cell_pos.y + (fh - ImGui::GetTextLineHeight()) * 0.5f;
+            dl->PushClipRect(cell_pos, ImVec2(cell_pos.x + cell_w, cell_pos.y + fh), true);
+            dl->AddText(ImVec2(text_x, text_y),
+                        theme::colors::u32(label_hovered ? theme::colors::kTextPrimary : theme::colors::kTextSecondary),
+                        label);
+            dl->PopClipRect();
+            if (label_tip_hovered && tooltip && tooltip[0] != '\0') {
                 ImGui::BeginTooltip();
                 ImGui::PushTextWrapPos(ImGui::GetFontSize() * 24.0f);
                 ImGui::TextUnformatted(label);
@@ -239,6 +259,9 @@ namespace lfs::gui {
             ImGui::TableSetColumnIndex(1);
             ImGui::SetNextItemWidth(-FLT_MIN);
             draw_widget();
+            if (label_hovered || ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+                ImGui::TableSetBgColor(ImGuiTableBgTarget_RowBg1, IM_COL32(255, 255, 255, 10));
+            }
         }
     } // namespace
 
@@ -285,32 +308,10 @@ namespace lfs::gui {
         ImGui::Spacing();
         const ImGuiStyle& style = ImGui::GetStyle();
         const float mod_btn_w = ImGui::CalcTextSize("仅已改").x + style.FramePadding.x * 2.0f;
-        const float clear_btn_w = search_buf_[0] != '\0' ? (26.0f * dpi_scale) : 0.0f;
-        const float right_reserve =
-            mod_btn_w + style.ItemSpacing.x +
-            (clear_btn_w > 0.0f ? (clear_btn_w + style.ItemSpacing.x) : 0.0f);
-        const float search_w = std::max(60.0f, ImGui::GetContentRegionAvail().x - right_reserve);
-        const float icon_pad_l = 26.0f * dpi_scale;
-        const ImVec2 search_pos = ImGui::GetCursorScreenPos();
-        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(icon_pad_l, style.FramePadding.y));
-        ImGui::SetNextItemWidth(search_w);
-        ImGui::InputTextWithHint("##ParamSearch", "搜索参数 (lr / sky / ppisp / mask...)",
-                                 search_buf_, sizeof(search_buf_));
-        ImGui::PopStyleVar();
-        {
-            const float fh = ImGui::GetFrameHeight();
-            theme::drawIcon(
-                ImGui::GetWindowDrawList(),
-                theme::IconType::Search,
-                ImVec2(search_pos.x + 13.0f * dpi_scale, search_pos.y + fh * 0.5f),
-                fh * 0.48f,
-                theme::colors::u32(theme::colors::kTextMuted));
-        }
-        if (clear_btn_w > 0.0f) {
-            ImGui::SameLine();
-            if (ImGui::Button("×##ClearParamSearch", ImVec2(clear_btn_w, 0.0f)))
-                search_buf_[0] = '\0';
-        }
+        const float search_w = std::max(60.0f, ImGui::GetContentRegionAvail().x - mod_btn_w - style.ItemSpacing.x);
+        theme::searchInput("##ParamSearch", "搜索参数 (Ctrl+F)...",
+                           search_buf_, sizeof(search_buf_), search_w, dpi_scale, focus_search_requested_);
+        focus_search_requested_ = false;
         ImGui::SameLine();
         {
             if (only_modified_) {
@@ -322,6 +323,8 @@ namespace lfs::gui {
             }
             if (ImGui::Button("仅已改##OnlyModifiedFilter", ImVec2(-FLT_MIN, 0.0f)))
                 only_modified_ = !only_modified_;
+            if (ImGui::IsItemHovered())
+                ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
             if (only_modified_) {
                 ImGui::PopStyleVar();
                 ImGui::PopStyleColor(4);
@@ -388,7 +391,10 @@ namespace lfs::gui {
             ImGui::AlignTextToFramePadding();
 
             const ImVec2 cell_pos = ImGui::GetCursorScreenPos();
+            const float cell_w = std::max(24.0f, ImGui::GetContentRegionAvail().x);
             const float fh = ImGui::GetFrameHeight();
+            const bool show_quick_reset = is_modified && !lock_training_params;
+            const float quick_rst_sz = fh * 0.78f;
             auto* dl = ImGui::GetWindowDrawList();
             if (indent_level > 0) {
                 const float rail_x = cell_pos.x + 7.0f * dpi_scale;
@@ -407,12 +413,53 @@ namespace lfs::gui {
                     theme::colors::u32(theme::colors::kAccent),
                     10);
             }
-            ImGui::SetCursorPosX(ImGui::GetCursorPosX() + (indent_level > 0 ? 20.0f : 9.0f) * dpi_scale);
-            ImGui::TextColored(
-                is_modified ? theme::colors::kTextPrimary : theme::colors::kTextSecondary,
-                "%s", cn_label);
 
-            if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+            // Full-cell interactive hit target (tooltip + right-click context menu across whole label cell)
+            ImGui::PushID(key);
+            ImGui::SetNextItemAllowOverlap();
+            ImGui::InvisibleButton("##CellHit", ImVec2(cell_w, fh));
+            const bool cell_hovered = ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled);
+            const bool cell_tip_hovered =
+                ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort | ImGuiHoveredFlags_AllowWhenDisabled);
+            if (ImGui::BeginPopupContextItem(key)) {
+                if (ImGui::MenuItem("恢复此项默认值", nullptr, false, show_quick_reset)) {
+                    on_reset();
+                }
+                ImGui::EndPopup();
+            }
+
+            const bool no_popup = !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId);
+            const bool win_hovered = ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem);
+            const bool mouse_in_cell = no_popup && win_hovered && !ImGui::IsAnyItemActive() &&
+                                       ImGui::IsMouseHoveringRect(cell_pos, ImVec2(cell_pos.x + cell_w, cell_pos.y + fh));
+            const bool draw_quick_reset = show_quick_reset && (cell_hovered || mouse_in_cell);
+
+            bool reset_btn_hovered = false;
+            if (draw_quick_reset) {
+                const float rx = cell_pos.x + cell_w - quick_rst_sz - 2.0f * dpi_scale;
+                const float ry = cell_pos.y + (fh - quick_rst_sz) * 0.5f;
+                ImGui::SetCursorScreenPos(ImVec2(rx, ry));
+                if (theme::ghostIconButton("##QuickRst", theme::IconType::Reset, "恢复此项默认值", false, quick_rst_sz)) {
+                    on_reset();
+                }
+                reset_btn_hovered = ImGui::IsItemHovered();
+            }
+
+            const float text_x = cell_pos.x + (indent_level > 0 ? 20.0f : 9.0f) * dpi_scale;
+            const float text_max_w = std::max(
+                16.0f,
+                cell_pos.x + cell_w - text_x - (draw_quick_reset ? (quick_rst_sz + 4.0f * dpi_scale) : 2.0f * dpi_scale));
+            const std::string disp_lbl = theme::elideMiddleUtf8(cn_label, text_max_w, 0.55f);
+            const float text_y = cell_pos.y + (fh - ImGui::GetTextLineHeight()) * 0.5f;
+            dl->PushClipRect(cell_pos, ImVec2(cell_pos.x + cell_w, cell_pos.y + fh), true);
+            dl->AddText(
+                ImVec2(text_x, text_y),
+                theme::colors::u32(is_modified ? theme::colors::kTextPrimary
+                                               : (cell_hovered ? theme::colors::kTextPrimary : theme::colors::kTextSecondary)),
+                disp_lbl.c_str());
+            dl->PopClipRect();
+
+            if (cell_tip_hovered && !reset_btn_hovered) {
                 ImGui::BeginTooltip();
                 ImGui::PushTextWrapPos(ImGui::GetFontSize() * 24.0f);
                 ImGui::TextUnformatted(cn_label);
@@ -423,22 +470,19 @@ namespace lfs::gui {
                 }
                 if (is_modified) {
                     ImGui::Spacing();
-                    ImGui::TextColored(theme::colors::kAccentHover, "已修改（右键可恢复默认值）");
+                    ImGui::TextColored(theme::colors::kAccentHover, "已修改（点击右侧重置图标或右键可恢复默认值）");
                 }
                 ImGui::PopTextWrapPos();
                 ImGui::EndTooltip();
             }
-
-            if (ImGui::BeginPopupContextItem(key)) {
-                if (ImGui::MenuItem("恢复此项默认值", nullptr, false, is_modified && !lock_training_params)) {
-                    on_reset();
-                }
-                ImGui::EndPopup();
-            }
+            ImGui::PopID();
 
             ImGui::TableSetColumnIndex(1);
             ImGui::SetNextItemWidth(-FLT_MIN);
             draw_widget();
+            if (cell_hovered || reset_btn_hovered || ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+                ImGui::TableSetBgColor(ImGuiTableBgTarget_RowBg1, IM_COL32(255, 255, 255, 10));
+            }
         };
 
         auto propRow = [&](const char* cn_label, const char* key, const char* tooltip,
@@ -1686,7 +1730,9 @@ namespace lfs::gui {
             ImGui::TextWrapped("将所有优化参数恢复为 %s 策略默认值？当前未保存的修改将会丢失。", opt.strategy.c_str());
             ImGui::Spacing();
             const float modal_btn_w = 110.0f * dpi_scale;
-            if (ImGui::Button("取消", ImVec2(modal_btn_w, 0.0f))) {
+            const float total_btns_w = modal_btn_w * 2.0f + style.ItemSpacing.x;
+            ImGui::SetCursorPosX(ImGui::GetCursorPosX() + std::max(0.0f, ImGui::GetContentRegionAvail().x - total_btns_w));
+            if (ImGui::Button("取消", ImVec2(modal_btn_w, 0.0f)) || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
                 ImGui::CloseCurrentPopup();
             }
             ImGui::SameLine();
@@ -1861,7 +1907,7 @@ namespace lfs::gui {
             render_settings.bg_rgb = {0.043f, 0.047f, 0.059f};
             render_settings.scaling_modifier = 1.0f;
             render_settings.ring_width = 0.05f;
-            render_settings.vfov_deg = 55.0f;
+            render_settings.vfov_deg = 90.0f;
             render_settings.fisheye_fov_deg = 160.0f;
             render_settings.depth_near = 0.2f;
             render_settings.depth_far = 35.0f;

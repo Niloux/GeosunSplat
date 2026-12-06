@@ -21,17 +21,22 @@
 namespace lfs::gui {
 
     void draw_sidebar_panel(
-        GuiAppContext& ctx, const float body_y, const float body_h, const float cur_sidebar_w) {
+        GuiAppContext& ctx,
+        const float body_y,
+        const float body_h,
+        const float cur_sidebar_w,
+        const float target_sidebar_w) {
         const ImGuiViewport* vp = ImGui::GetMainViewport();
         const ImGuiStyle& ui_style = ImGui::GetStyle();
         const float dpi_scale = ctx.dpi_scale;
         const ImU32 hairline_col = theme::colors::u32(theme::colors::kBorderSubtle);
 
-        if (cur_sidebar_w <= 4.0f * dpi_scale)
+        if (cur_sidebar_w <= 2.0f * dpi_scale)
             return;
 
-        ImGui::SetNextWindowPos(ImVec2(vp->Pos.x, body_y));
-        ImGui::SetNextWindowSize(ImVec2(cur_sidebar_w, body_h));
+        // Slide smoothly off-screen to the left at fixed width so internal content never reflows mid-animation
+        ImGui::SetNextWindowPos(ImVec2(vp->Pos.x + cur_sidebar_w - target_sidebar_w, body_y));
+        ImGui::SetNextWindowSize(ImVec2(target_sidebar_w, body_h));
         ImGui::PushStyleColor(ImGuiCol_WindowBg, theme::colors::kBgSurface);
         ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
         ImGui::Begin("##Sidebar", nullptr,
@@ -73,9 +78,32 @@ namespace lfs::gui {
 
                 if (theme::collapsingSection("##SecDsOut", "数据集与输出", true, false)) {
                     ImGui::Spacing();
+                    const std::string ds_utf8 = lfs::core::path_to_utf8(ds.data_path);
+                    const bool has_ds_path = !ds.data_path.empty();
+                    const float open_dir_sz = ImGui::GetFrameHeight();
+                    const float ds_row_y = ImGui::GetCursorScreenPos().y;
+                    const float ds_row_right = ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x;
+                    ImGui::AlignTextToFramePadding();
                     ImGui::TextColored(theme::colors::kTextSecondary, "输入:");
                     ImGui::SameLine();
-                    ImGui::TextWrapped("%s", ds.data_path.empty() ? "未选择 (支持拖放目录)" : lfs::core::path_to_utf8(ds.data_path).c_str());
+                    if (has_ds_path) {
+                        const float path_avail = std::max(
+                            40.0f * dpi_scale,
+                            ImGui::GetContentRegionAvail().x - open_dir_sz - ui_style.ItemSpacing.x);
+                        const std::string disp_ds = theme::elideMiddleUtf8(ds_utf8, path_avail, 0.65f);
+                        ImGui::AlignTextToFramePadding();
+                        ImGui::TextUnformatted(disp_ds.c_str());
+                        if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort))
+                            ImGui::SetTooltip("%s", ds_utf8.c_str());
+                        ImGui::SameLine(0.0f, 0.0f);
+                        ImGui::SetCursorScreenPos(ImVec2(ds_row_right - open_dir_sz, ds_row_y));
+                        if (theme::ghostIconButton("##OpenDsDir", theme::IconType::Folder, "在资源管理器中打开数据集目录")) {
+                            openDirectoryInExplorer(ds.data_path);
+                        }
+                    } else {
+                        ImGui::AlignTextToFramePadding();
+                        ImGui::TextColored(theme::colors::kTextMuted, "未选择 (支持拖放目录)");
+                    }
 
                     ImGui::AlignTextToFramePadding();
                     ImGui::TextColored(theme::colors::kTextSecondary, "输出:");
@@ -84,16 +112,30 @@ namespace lfs::gui {
                     out_buf.resize(512, '\0');
                     const float browse_w = std::max(54.0f * dpi_scale,
                                                     ImGui::CalcTextSize("浏览").x + ui_style.FramePadding.x * 2.0f);
-                    ImGui::SetNextItemWidth(-(browse_w + ui_style.ItemSpacing.x));
+                    std::error_code out_ec;
+                    const bool has_out_dir = !ds.output_path.empty() && std::filesystem::exists(ds.output_path, out_ec);
+                    const float out_open_reserve = has_out_dir ? (open_dir_sz + ui_style.ItemSpacing.x) : 0.0f;
+                    ImGui::SetNextItemWidth(-(browse_w + ui_style.ItemSpacing.x + out_open_reserve));
                     if (ImGui::InputTextWithHint("##OutputDir", "输出目录（留空则自动生成）", out_buf.data(), out_buf.size())) {
                         ds.output_path = lfs::core::utf8_to_path(out_buf.c_str());
                         ds.output_path_explicit = !ds.output_path.empty();
                     }
+                    if (!ds.output_path.empty() && ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal)) {
+                        ImGui::SetTooltip("%s", lfs::core::path_to_utf8(ds.output_path).c_str());
+                    }
                     ImGui::SameLine();
-                    if (ImGui::Button("浏览", ImVec2(-1.0f, 0.0f))) {
+                    if (ImGui::Button("浏览", ImVec2(browse_w, 0.0f))) {
                         if (auto p = D3D11Host::pickFolder(ctx.host.hwnd(), L"选择输出目录"); !p.empty()) {
                             ds.output_path = p;
                             ds.output_path_explicit = true;
+                        }
+                    }
+                    if (ImGui::IsItemHovered())
+                        ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+                    if (has_out_dir) {
+                        ImGui::SameLine();
+                        if (theme::ghostIconButton("##OpenOutDir", theme::IconType::Folder, "在资源管理器中打开输出目录")) {
+                            openDirectoryInExplorer(ds.output_path);
                         }
                     }
 
@@ -464,7 +506,9 @@ namespace lfs::gui {
                                st.iteration, st.total_iterations);
             ImGui::Spacing();
             const float modal_btn_w = 110.0f * dpi_scale;
-            if (ImGui::Button("取消", ImVec2(modal_btn_w, 0.0f))) {
+            const float total_btns_w = modal_btn_w * 2.0f + ui_style.ItemSpacing.x;
+            ImGui::SetCursorPosX(ImGui::GetCursorPosX() + std::max(0.0f, ImGui::GetContentRegionAvail().x - total_btns_w));
+            if (ImGui::Button("取消", ImVec2(modal_btn_w, 0.0f)) || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
                 ImGui::CloseCurrentPopup();
             }
             ImGui::SameLine();
@@ -487,7 +531,7 @@ namespace lfs::gui {
 
         // Sidebar vertical splitter handle
         if (ctx.sidebar_open) {
-            const float splitter_w = 4.0f;
+            const float splitter_w = 6.0f * dpi_scale;
             ImGui::SetNextWindowPos(ImVec2(vp->Pos.x + cur_sidebar_w - splitter_w * 0.5f, body_y));
             ImGui::SetNextWindowSize(ImVec2(splitter_w, body_h));
             ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
@@ -495,10 +539,21 @@ namespace lfs::gui {
                          ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
                              ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoSavedSettings);
             ImGui::InvisibleButton("##SplitDrag", ImVec2(splitter_w, body_h));
-            if (ImGui::IsItemHovered() || ImGui::IsItemActive())
+            const bool split_hov = ImGui::IsItemHovered();
+            const bool split_act = ImGui::IsItemActive();
+            if (split_hov || split_act) {
                 ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
-            if (ImGui::IsItemActive())
+                const ImU32 bar_col = theme::colors::u32(split_act ? theme::colors::kAccent : theme::colors::kBorderStrong);
+                ImGui::GetWindowDrawList()->AddLine(
+                    ImVec2(vp->Pos.x + cur_sidebar_w - 0.5f, body_y),
+                    ImVec2(vp->Pos.x + cur_sidebar_w - 0.5f, body_y + body_h),
+                    bar_col, 2.0f * dpi_scale);
+            }
+            if (split_hov && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
+                ctx.sidebar_width = 340.0f;
+            } else if (split_act) {
                 ctx.sidebar_width = std::clamp(ctx.sidebar_width + ImGui::GetIO().MouseDelta.x / dpi_scale, 280.0f, 500.0f);
+            }
             ImGui::End();
             ImGui::PopStyleVar();
         }

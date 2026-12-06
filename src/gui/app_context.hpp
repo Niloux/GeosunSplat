@@ -22,6 +22,13 @@
 
 namespace lfs::gui {
 
+    enum class ToastLevel {
+        Info,
+        Success,
+        Warning,
+        Error,
+    };
+
     struct GuiAppContext {
         lfs::app::TrainingSession& session;
         ViewportBridge& viewport_bridge;
@@ -51,6 +58,8 @@ namespace lfs::gui {
         float log_drawer_height = 180.0f;
         int log_filter_level = 0; // 0 = 全部, 1 = 警告, 2 = 错误
         char log_search[128]{};
+        bool log_auto_scroll = true;
+        float last_log_scroll_y = 0.0f;
         size_t last_seen_log_count = 0;
         bool has_unread_warn = false;
         bool has_unread_err = false;
@@ -81,6 +90,7 @@ namespace lfs::gui {
 
         std::string banner_error;
         std::string export_toast;
+        ToastLevel toast_level = ToastLevel::Success;
         double export_toast_expire_sec = 0.0;
         bool prev_export_active = false;
         std::string last_window_title;
@@ -90,7 +100,7 @@ namespace lfs::gui {
         void openFile(const std::filesystem::path& file);
         bool startTraining();
         bool resetTraining();
-        void showToast(const std::string& message, double now_sec);
+        void showToast(const std::string& message, double now_sec, ToastLevel level = ToastLevel::Success);
     };
 
 } // namespace lfs::gui

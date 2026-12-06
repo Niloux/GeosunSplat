@@ -42,11 +42,14 @@ namespace lfs::gui {
             float dpi_scale,
             bool& nav_dirty_out);
 
+        void requestSearchFocus() noexcept { focus_search_requested_ = true; }
+
     private:
         char search_buf_[128]{};
         char eval_steps_buf_[128]{};
         char save_steps_buf_[128]{};
         bool only_modified_ = false;
+        bool focus_search_requested_ = false;
         bool steps_synced_ = false;
         size_t last_eval_hash_ = 0;
         size_t last_save_hash_ = 0;

@@ -45,7 +45,13 @@ namespace lfs::gui {
             const ImVec2 avail = ImGui::GetContentRegionAvail();
             const ImVec2 rect_max(rect_min.x + avail.x, rect_min.y + avail.y);
 
+            const float icon_btn_sz = ImGui::GetFrameHeight() * 0.9f;
+            const float tb_pad_y = 5.0f * dpi_scale;
+            const float tb_h = icon_btn_sz + tb_pad_y * 2.0f;
+            bool show_toolbar = false;
+
             if (ctx.main_tab == 1) {
+                const bool match_cam_fov = (ctx.render_settings.lens_mode == ViewportLensMode::MatchCamera);
                 ctx.compare_panel.draw(
                     ctx.host.device(),
                     ctx.host.pointSampler(),
@@ -55,7 +61,14 @@ namespace lfs::gui {
                     ctx.render_settings,
                     dpi_scale,
                     ImGui::GetTime(),
-                    ctx.banner_error);
+                    ctx.banner_error,
+                    ctx.fonts.mono,
+                    [&](const int idx) {
+                        if (idx >= 0 && idx < static_cast<int>(cams.size())) {
+                            ctx.main_tab = 0;
+                            ctx.nav.jumpToCamera(cams[idx], idx, match_cam_fov);
+                        }
+                    });
             } else {
                 // Invisible canvas receiver for mouse/keyboard navigation
                 ImGui::InvisibleButton("##ViewportCanvas", avail,
@@ -91,10 +104,18 @@ namespace lfs::gui {
 
                 ctx.nav.handleInput(vp_hovered && !over_gizmo, vp_active && !ctx.gizmo_click_captured, vp_focused, avail, ctx.frame_dt);
 
+                if (vp_active && !ctx.gizmo_click_captured && ctx.nav.isMouseDragging()) {
+                    const ImGuiIO& nav_io = ImGui::GetIO();
+                    if (ImGui::IsMouseDown(ImGuiMouseButton_Middle) ||
+                        (ImGui::IsMouseDown(ImGuiMouseButton_Left) && nav_io.KeyShift)) {
+                        ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeAll);
+                    }
+                }
+
                 const bool match_cam_fov = (ctx.render_settings.lens_mode == ViewportLensMode::MatchCamera);
 
                 // Keyboard shortcuts for camera stepping ([ / ]) and Home (H / F)
-                if (!ImGui::GetIO().WantTextInput) {
+                if (!ImGui::GetIO().WantTextInput && !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId)) {
                     if (ImGui::IsKeyPressed(ImGuiKey_LeftBracket))
                         ctx.nav.stepCamera(cams, -1, match_cam_fov);
                     if (ImGui::IsKeyPressed(ImGuiKey_RightBracket))
@@ -197,6 +218,15 @@ namespace lfs::gui {
                 if (ctx.session.hasRenderableContent() && ctx.show_gizmo) {
                     ctx.nav.drawOrientationGizmo(dl, gizmo_center, gizmo_r, dpi_scale, vp_hovered && !ctx.nav.isMouseDragging());
                 }
+
+                constexpr const char* kVpModes[] = {"RGB", "深度", "法线", "Alpha", "环", "点云"};
+                const float seg_w = theme::segmentedToggleWidth(kVpModes, 6, icon_btn_sz);
+                const float tb_pad_x = 6.0f * dpi_scale;
+                const bool has_cb = ctx.session.cropboxGeom().has_value();
+                const int extra_btns = 2 + (has_cb ? 1 : 0);
+                const float tb_w = tb_pad_x * 2.0f + seg_w +
+                                   static_cast<float>(extra_btns) * (icon_btn_sz + ui_style.ItemSpacing.x * 0.6f);
+                show_toolbar = ctx.session.hasRenderableContent() && (avail.x > tb_w + 24.0f * dpi_scale);
 
                 if (!ctx.session.hasRenderableContent() && !load_st.active) {
                     static float onboard_card_h = 0.0f;
@@ -313,11 +343,66 @@ namespace lfs::gui {
                     ImGui::PopStyleVar(2);
                     ImGui::PopStyleColor();
                 } else if (ctx.session.hasRenderableContent()) {
-                    // Top-left compact viewport HUD
+                    // Pre-compute HUD readout to prevent collision with top-right toolbar
                     if (ctx.show_hud) {
-                        ImGui::SetCursorScreenPos(ImVec2(rect_min.x + 12.0f * dpi_scale, rect_min.y + 10.0f * dpi_scale));
+                        const char* mode_lbl = "RGB";
+                        switch (ctx.render_settings.display_mode) {
+                        case DisplayMode::RGB: mode_lbl = "RGB"; break;
+                        case DisplayMode::Depth: mode_lbl = "深度"; break;
+                        case DisplayMode::Normal: mode_lbl = "法线"; break;
+                        case DisplayMode::Alpha: mode_lbl = "Alpha"; break;
+                        case DisplayMode::Rings: mode_lbl = "环"; break;
+                        case DisplayMode::PointCloud: {
+                            const bool use_gaussian_pc =
+                                ctx.session.hasSplats() &&
+                                (ctx.render_settings.point_cloud_source == PointCloudSource::Gaussians ||
+                                 !ctx.session.hasPointCloud());
+                            mode_lbl = use_gaussian_pc ? "点云 (高斯)" : "点云 (初始)";
+                            break;
+                        }
+                        }
+                        const double render_fps = (ctx.last_render_ms > 0.05) ? (1000.0 / ctx.last_render_ms) : 0.0;
+                        std::string base_hud = (render_fps > 0.0)
+                                                   ? std::format("{}x{} · {:.1f}ms ({:.0f} FPS) · {}",
+                                                                 ctx.last_render_w, ctx.last_render_h, ctx.last_render_ms, render_fps, mode_lbl)
+                                                   : std::format("{}x{} · {:.1f}ms · {}",
+                                                                 ctx.last_render_w, ctx.last_render_h, ctx.last_render_ms, mode_lbl);
+                        if (ctx.render_settings.lens_mode == ViewportLensMode::MatchCamera) {
+                            base_hud += " · 匹配相机";
+                        } else if (ctx.render_settings.lens_mode == ViewportLensMode::Fisheye) {
+                            base_hud += std::format(" · 鱼眼 {:.0f}°", ctx.render_settings.fisheye_fov_deg);
+                        } else if (ctx.render_settings.lens_mode == ViewportLensMode::Equirectangular) {
+                            base_hud += " · 360° 全景";
+                        }
+                        if (scale < 0.99f)
+                            base_hud += " · Preview";
+                        std::string full_hud = base_hud;
+                        if (ctx.vram_total_gb > 0.0)
+                            full_hud += std::format(" · VRAM {:.1f}/{:.1f} GB", ctx.vram_used_gb, ctx.vram_total_gb);
+
+                        if (ctx.fonts.mono)
+                            ImGui::PushFont(ctx.fonts.mono, theme::kFontSizeMono);
+                        const float hud_pad_x = 10.0f * dpi_scale;
+                        const float full_w = ImGui::CalcTextSize(full_hud.c_str()).x + hud_pad_x * 2.0f;
+                        const float compact_w = ImGui::CalcTextSize(base_hud.c_str()).x + hud_pad_x * 2.0f;
+                        const float max_top_hud_w = show_toolbar ? std::max(0.0f, avail.x - tb_w - 36.0f * dpi_scale) : (avail.x - 24.0f * dpi_scale);
+
+                        std::string hud_text = full_hud;
+                        float hud_y = rect_min.y + 10.0f * dpi_scale;
+                        if (show_toolbar && full_w > max_top_hud_w) {
+                            if (compact_w <= max_top_hud_w) {
+                                hud_text = base_hud;
+                            } else {
+                                hud_y = rect_min.y + tb_h + 18.0f * dpi_scale;
+                                const float max_below_w = std::max(80.0f * dpi_scale, avail.x - 24.0f * dpi_scale);
+                                if (full_w > max_below_w)
+                                    hud_text = truncateUtf8ToWidth(base_hud, max_below_w - hud_pad_x * 2.0f);
+                            }
+                        }
+
+                        ImGui::SetCursorScreenPos(ImVec2(rect_min.x + 12.0f * dpi_scale, hud_y));
                         ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.059f, 0.067f, 0.086f, 0.80f));
-                        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10.0f * dpi_scale, 5.0f * dpi_scale));
+                        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(hud_pad_x, 5.0f * dpi_scale));
                         ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 7.0f * dpi_scale);
                         ImGui::BeginChild("##VpHud", ImVec2(0.0f, 0.0f),
                                           ImGuiChildFlags_AutoResizeX | ImGuiChildFlags_AutoResizeY,
@@ -329,72 +414,54 @@ namespace lfs::gui {
                                 ImVec2(ImGui::GetWindowPos().x + ImGui::GetWindowWidth(),
                                        ImGui::GetWindowPos().y + ImGui::GetWindowHeight()),
                                 7.0f * dpi_scale, dpi_scale);
-                            if (ctx.fonts.mono)
-                                ImGui::PushFont(ctx.fonts.mono, theme::kFontSizeMono);
-                            const char* mode_lbl = "RGB";
-                            switch (ctx.render_settings.display_mode) {
-                            case DisplayMode::RGB: mode_lbl = "RGB"; break;
-                            case DisplayMode::Depth: mode_lbl = "深度"; break;
-                            case DisplayMode::Normal: mode_lbl = "法线"; break;
-                            case DisplayMode::Alpha: mode_lbl = "Alpha"; break;
-                            case DisplayMode::Rings: mode_lbl = "环"; break;
-                            case DisplayMode::PointCloud: {
-                                const bool use_gaussian_pc =
-                                    ctx.session.hasSplats() &&
-                                    (ctx.render_settings.point_cloud_source == PointCloudSource::Gaussians ||
-                                     !ctx.session.hasPointCloud());
-                                mode_lbl = use_gaussian_pc ? "点云 (高斯)" : "点云 (初始)";
-                                break;
-                            }
-                            }
-                            const double render_fps = (ctx.last_render_ms > 0.05) ? (1000.0 / ctx.last_render_ms) : 0.0;
-                            std::string hud_text = (render_fps > 0.0)
-                                                       ? std::format("{}x{} · {:.1f}ms ({:.0f} FPS) · {}",
-                                                                     ctx.last_render_w, ctx.last_render_h, ctx.last_render_ms, render_fps, mode_lbl)
-                                                       : std::format("{}x{} · {:.1f}ms · {}",
-                                                                     ctx.last_render_w, ctx.last_render_h, ctx.last_render_ms, mode_lbl);
-                            if (ctx.render_settings.lens_mode == ViewportLensMode::MatchCamera) {
-                                hud_text += " · 匹配相机";
-                            } else if (ctx.render_settings.lens_mode == ViewportLensMode::Fisheye) {
-                                hud_text += std::format(" · 鱼眼 {:.0f}°", ctx.render_settings.fisheye_fov_deg);
-                            } else if (ctx.render_settings.lens_mode == ViewportLensMode::Equirectangular) {
-                                hud_text += " · 360° 全景";
-                            }
-                            if (scale < 0.99f)
-                                hud_text += " · Preview";
-                            if (ctx.vram_total_gb > 0.0)
-                                hud_text += std::format(" · VRAM {:.1f}/{:.1f} GB", ctx.vram_used_gb, ctx.vram_total_gb);
                             ImGui::TextUnformatted(hud_text.c_str());
-                            if (ctx.fonts.mono)
-                                ImGui::PopFont();
-                            if (ctx.nav.showSpeedToast()) {
-                                ImGui::SameLine();
-                                ImGui::TextColored(theme::colors::kAccentHover,
-                                                   " · 漫游速度 %.1f", ctx.nav.speed());
-                            }
                         }
                         ImGui::EndChild();
                         ImGui::PopStyleVar(2);
                         ImGui::PopStyleColor();
+                        if (ctx.fonts.mono)
+                            ImGui::PopFont();
+                    }
+
+                    // Independent floating roam-speed toast (works even if HUD is hidden, anchored bottom-center above camera bar)
+                    if (ctx.nav.showSpeedToast()) {
+                        const float fade = std::clamp(ctx.nav.speedToastRemaining() / 0.4f, 0.0f, 1.0f);
+                        const std::string spd_txt = std::format("漫游速度  {:.1f}", ctx.nav.speed());
+                        const float sp_pad_x = 12.0f * dpi_scale;
+                        const float sp_pad_y = 5.0f * dpi_scale;
+                        const float sp_w = ImGui::CalcTextSize(spd_txt.c_str()).x + sp_pad_x * 2.0f;
+                        const float sp_h = ImGui::GetTextLineHeight() + sp_pad_y * 2.0f;
+                        const float round_r = sp_h * 0.5f;
+                        const float cam_bar_reserve = (!cams.empty() && !load_st.active)
+                                                          ? (ImGui::GetFrameHeight() + 10.0f * dpi_scale + 24.0f * dpi_scale)
+                                                          : (20.0f * dpi_scale);
+                        const float sp_y = rect_max.y - cam_bar_reserve - sp_h;
+                        const ImVec2 sp_pos(rect_min.x + std::max(12.0f * dpi_scale, (avail.x - sp_w) * 0.5f), sp_y);
+
+                        ImGui::PushStyleVar(ImGuiStyleVar_Alpha, fade);
+                        ImGui::SetCursorScreenPos(sp_pos);
+                        ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.078f, 0.086f, 0.106f, 0.90f));
+                        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(sp_pad_x, sp_pad_y));
+                        ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, round_r);
+                        ImGui::BeginChild("##VpSpeedToast", ImVec2(sp_w, sp_h),
+                                          ImGuiChildFlags_None, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoInputs);
+                        {
+                            ImGui::GetWindowDrawList()->AddRect(
+                                sp_pos, ImVec2(sp_pos.x + sp_w, sp_pos.y + sp_h),
+                                theme::colors::u32(theme::colors::kAccentBorder), round_r, 0, 1.0f);
+                            ImGui::TextColored(theme::colors::kAccentHover, "%s", spd_txt.c_str());
+                        }
+                        ImGui::EndChild();
+                        ImGui::PopStyleVar(3);
+                        ImGui::PopStyleColor();
                     }
 
                     // Top-right floating Viewport Toolbar
-                    constexpr const char* kVpModes[] = {"RGB", "深度", "法线", "Alpha", "环", "点云"};
-                    const float seg_w = theme::segmentedToggleWidth(kVpModes, 6, ImGui::GetFrameHeight() * 0.9f);
-                    const float icon_btn_sz = ImGui::GetFrameHeight() * 0.9f;
-                    const float pad_x = 6.0f * dpi_scale;
-                    const float pad_y = 5.0f * dpi_scale;
-                    const bool has_cb = ctx.session.cropboxGeom().has_value();
-                    const int extra_btns = 2 + (has_cb ? 1 : 0);
-                    const float tb_w = pad_x * 2.0f + seg_w +
-                                       static_cast<float>(extra_btns) * (icon_btn_sz + ui_style.ItemSpacing.x * 0.6f);
-                    const float tb_h = icon_btn_sz + pad_y * 2.0f;
-
-                    if (avail.x > tb_w + 180.0f * dpi_scale) {
+                    if (show_toolbar) {
                         const ImVec2 tb_pos(rect_max.x - tb_w - 12.0f * dpi_scale, rect_min.y + 10.0f * dpi_scale);
                         ImGui::SetCursorScreenPos(tb_pos);
                         ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.059f, 0.067f, 0.086f, 0.84f));
-                        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(pad_x, pad_y));
+                        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(tb_pad_x, tb_pad_y));
                         ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 8.0f * dpi_scale);
                         ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(ui_style.ItemSpacing.x * 0.6f, 0.0f));
                         ImGui::BeginChild("##VpToolbar", ImVec2(tb_w, tb_h), ImGuiChildFlags_None, ImGuiWindowFlags_NoScrollbar);
@@ -404,7 +471,7 @@ namespace lfs::gui {
                                 ImVec2(tb_pos.x + tb_w, tb_pos.y + tb_h),
                                 8.0f * dpi_scale, dpi_scale);
 
-                            ImGui::SetCursorPos(ImVec2(pad_x, pad_y));
+                            ImGui::SetCursorPos(ImVec2(tb_pad_x, tb_pad_y));
                             int dm = static_cast<int>(ctx.render_settings.display_mode);
                             if (theme::segmentedToggle("##VpDispSeg", kVpModes, 6, &dm, icon_btn_sz)) {
                                 ctx.render_settings.display_mode = static_cast<DisplayMode>(dm);
@@ -425,10 +492,15 @@ namespace lfs::gui {
                                 }
                             }
                             ImGui::SameLine();
+                            const bool qp_open = ImGui::IsPopupOpen("##VpQuickPop");
                             if (theme::ghostIconButton("##VpQuickPopBtn", theme::IconType::Sliders,
-                                                       "快捷渲染参数")) {
+                                                       "快捷渲染参数", qp_open, icon_btn_sz)) {
                                 ImGui::OpenPopup("##VpQuickPop");
                             }
+                            const ImVec2 qp_min = ImGui::GetItemRectMin();
+                            const ImVec2 qp_max = ImGui::GetItemRectMax();
+                            ImGui::SetNextWindowPos(ImVec2(qp_max.x, qp_max.y + 6.0f * dpi_scale),
+                                                    ImGuiCond_Appearing, ImVec2(1.0f, 0.0f));
                             if (ImGui::BeginPopup("##VpQuickPop")) {
                                 {
                                     constexpr const char* kLensModes[] = {
@@ -486,6 +558,7 @@ namespace lfs::gui {
                                 ImGui::Checkbox("视口信息 HUD", &ctx.show_hud);
                                 ImGui::EndPopup();
                             }
+                            (void)qp_min;
                         }
                         ImGui::EndChild();
                         ImGui::PopStyleVar(3);
@@ -493,22 +566,25 @@ namespace lfs::gui {
                     }
                 }
 
-                // Bottom floating Spirula-style Camera Jump Bar
+                // Bottom floating Spirula-style Camera Jump Bar (gizmo-safe horizontal placement)
                 if (!cams.empty() && !load_st.active) {
                     const int active_idx = ctx.nav.lockedCameraIndex();
-                    const float gizmo_reserve = (ctx.session.hasRenderableContent() && ctx.show_gizmo)
-                                                    ? (210.0f * dpi_scale)
-                                                    : (24.0f * dpi_scale);
-                    const float bar_w = std::min(500.0f * dpi_scale, std::max(220.0f * dpi_scale, avail.x - gizmo_reserve));
+                    const float gizmo_left = (ctx.session.hasRenderableContent() && ctx.show_gizmo)
+                                                 ? (rect_max.x - gizmo_r * 2.0f - 18.0f * dpi_scale)
+                                                 : rect_max.x;
+                    const float max_bar_w = std::max(180.0f * dpi_scale, gizmo_left - rect_min.x - 24.0f * dpi_scale);
+                    const float bar_w = std::min(500.0f * dpi_scale, max_bar_w);
                     const float pad_x = 6.0f * dpi_scale;
                     const float pad_y = 5.0f * dpi_scale;
                     const float bar_h = ImGui::GetFrameHeight() + pad_y * 2.0f;
                     const float icon_w = ImGui::GetFrameHeight();
                     const float combo_w = std::max(
-                        100.0f * dpi_scale,
+                        90.0f * dpi_scale,
                         bar_w - pad_x * 2.0f - icon_w * 3.0f - ui_style.ItemSpacing.x * 3.0f);
+                    const float ideal_bar_x = rect_min.x + (avail.x - bar_w) * 0.5f;
+                    const float max_bar_x = std::max(rect_min.x + 12.0f * dpi_scale, gizmo_left - 12.0f * dpi_scale - bar_w);
                     const ImVec2 bar_pos(
-                        rect_min.x + (avail.x - bar_w) * 0.5f,
+                        std::clamp(ideal_bar_x, rect_min.x + 12.0f * dpi_scale, max_bar_x),
                         rect_max.y - bar_h - 14.0f * dpi_scale);
 
                     ImGui::SetCursorScreenPos(bar_pos);
@@ -546,79 +622,13 @@ namespace lfs::gui {
                             ImGui::SetTooltip("#%d  %s%s", active_idx, c.is_val ? "[Val] " : "", c.name.c_str());
                         }
                         if (vp_combo_open) {
-                            std::vector<int> hits;
-                            hits.reserve(cams.size());
-                            for (int i = 0; i < static_cast<int>(cams.size()); ++i) {
-                                if (ctx.cam_filter[0] != '\0' && !containsCaseInsensitive(cams[i].name, ctx.cam_filter))
-                                    continue;
-                                hits.push_back(i);
+                            int picked = -1;
+                            if (drawCameraPickerPopup(
+                                    "##VpCamList", "##CamFilter", ctx.cam_filter, sizeof(ctx.cam_filter),
+                                    cams, active_idx, false, combo_w, dpi_scale, picked) &&
+                                picked >= 0 && picked < static_cast<int>(cams.size())) {
+                                ctx.nav.jumpToCamera(cams[picked], picked, match_cam_fov);
                             }
-
-                            float max_lbl_w = 0.0f;
-                            if (!hits.empty()) {
-                                std::vector<size_t> by_len(hits.size());
-                                for (size_t k = 0; k < hits.size(); ++k)
-                                    by_len[k] = k;
-                                const size_t sample_n = std::min<size_t>(8, by_len.size());
-                                std::partial_sort(by_len.begin(), by_len.begin() + sample_n, by_len.end(),
-                                                  [&](const size_t a, const size_t b) {
-                                                      const auto& ca = cams[hits[a]];
-                                                      const auto& cb = cams[hits[b]];
-                                                      const size_t la = theme::cameraBasename(ca.name).size() + (ca.is_val ? 6 : 0);
-                                                      const size_t lb = theme::cameraBasename(cb.name).size() + (cb.is_val ? 6 : 0);
-                                                      return la > lb;
-                                                  });
-                                for (size_t k = 0; k < sample_n; ++k) {
-                                    const int i = hits[by_len[k]];
-                                    const auto fname = theme::cameraBasename(cams[i].name);
-                                    const std::string lbl = cams[i].is_val
-                                                                ? std::format("#{:<4d} [Val] {}", i, fname)
-                                                                : std::format("#{:<4d} {}", i, fname);
-                                    max_lbl_w = std::max(max_lbl_w, ImGui::CalcTextSize(lbl.c_str()).x);
-                                }
-                            }
-                            const float max_popup_w = std::min(720.0f * dpi_scale, ImGui::GetMainViewport()->Size.x * 0.65f);
-                            const float popup_list_w = std::clamp(
-                                max_lbl_w + ui_style.ScrollbarSize + ui_style.WindowPadding.x * 2.0f + 16.0f * dpi_scale,
-                                std::max(combo_w, 320.0f * dpi_scale),
-                                std::max(combo_w, max_popup_w));
-
-                            ImGui::SetNextItemWidth(popup_list_w);
-                            ImGui::InputTextWithHint("##CamFilter", "搜索相机名称...", ctx.cam_filter, sizeof(ctx.cam_filter));
-
-                            ImGui::BeginChild("##VpCamList", ImVec2(popup_list_w, 280.0f * dpi_scale),
-                                              ImGuiChildFlags_None, ImGuiWindowFlags_HorizontalScrollbar);
-                            if (ImGui::IsWindowAppearing()) {
-                                for (size_t r = 0; r < hits.size(); ++r) {
-                                    if (hits[r] == active_idx) {
-                                        ImGui::SetScrollY(std::max(0.0f, static_cast<float>(r) * ImGui::GetTextLineHeightWithSpacing() - 100.0f * dpi_scale));
-                                        break;
-                                    }
-                                }
-                            }
-                            ImGuiListClipper clip;
-                            clip.Begin(static_cast<int>(hits.size()));
-                            while (clip.Step()) {
-                                for (int r = clip.DisplayStart; r < clip.DisplayEnd; ++r) {
-                                    const int i = hits[r];
-                                    const auto fname = theme::cameraBasename(cams[i].name);
-                                    const std::string item_lbl = cams[i].is_val
-                                                                     ? std::format("#{:<4d} [Val] {}", i, fname)
-                                                                     : std::format("#{:<4d} {}", i, fname);
-                                    const bool selected = (i == active_idx);
-                                    if (ImGui::Selectable(item_lbl.c_str(), selected)) {
-                                        ctx.nav.jumpToCamera(cams[i], i, match_cam_fov);
-                                        ImGui::CloseCurrentPopup();
-                                    }
-                                    if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort) &&
-                                        (ImGui::CalcTextSize(item_lbl.c_str()).x > popup_list_w - ui_style.ScrollbarSize - ui_style.WindowPadding.x * 2.0f ||
-                                         fname.size() != cams[i].name.size())) {
-                                        ImGui::SetTooltip("#%d  %s%s", i, cams[i].is_val ? "[Val] " : "", cams[i].name.c_str());
-                                    }
-                                }
-                            }
-                            clip.End();
-                            ImGui::EndChild();
                             ImGui::EndCombo();
                         }
 
@@ -693,24 +703,53 @@ namespace lfs::gui {
                 const float err_w = std::min(440.0f * dpi_scale, avail.x - 24.0f * dpi_scale);
                 const float text_wrap_w = std::max(80.0f * dpi_scale, err_w - err_pad_x * 2.0f);
                 const float text_h = ImGui::CalcTextSize(active_err.c_str(), nullptr, false, text_wrap_w).y;
+                const float hdr_h = ImGui::GetFrameHeight() * 0.9f;
                 const float err_h = std::clamp(
-                    text_h + ImGui::GetFrameHeight() + err_pad_y * 2.0f + ui_style.ItemSpacing.y + 4.0f * dpi_scale,
-                    64.0f * dpi_scale,
-                    200.0f * dpi_scale);
-                const float top_offset = (ctx.main_tab == 0 && ctx.session.hasRenderableContent()) ? (54.0f * dpi_scale) : (12.0f * dpi_scale);
+                    text_h + hdr_h + err_pad_y * 2.0f + ui_style.ItemSpacing.y + 6.0f * dpi_scale,
+                    72.0f * dpi_scale,
+                    220.0f * dpi_scale);
+                const float top_offset = (ctx.main_tab == 0 && show_toolbar) ? (tb_h + 18.0f * dpi_scale) : (12.0f * dpi_scale);
                 const ImVec2 epos(rect_max.x - err_w - 12.0f * dpi_scale, rect_min.y + top_offset);
                 ImGui::SetCursorScreenPos(epos);
-                ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.28f, 0.08f, 0.09f, 0.94f));
+                ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.18f, 0.07f, 0.08f, 0.95f));
+                ImGui::PushStyleColor(ImGuiCol_Border, theme::colors::kDanger);
                 ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(err_pad_x, err_pad_y));
-                ImGui::BeginChild("##ErrToast", ImVec2(err_w, err_h), ImGuiChildFlags_Borders);
-                ImGui::TextWrapped("%s", active_err.c_str());
-                if (ImGui::SmallButton("关闭")) {
-                    ctx.banner_error.clear();
-                    ctx.session.clearError();
+                ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 8.0f * dpi_scale);
+                ImGui::PushStyleVar(ImGuiStyleVar_ChildBorderSize, 1.0f);
+                ImGui::BeginChild("##ErrToast", ImVec2(err_w, err_h), ImGuiChildFlags_Borders, ImGuiWindowFlags_NoScrollbar);
+                {
+                    theme::drawFloatingShadow(
+                        ImGui::GetWindowDrawList(), epos,
+                        ImVec2(epos.x + err_w, epos.y + err_h),
+                        8.0f * dpi_scale, dpi_scale);
+                    ImGui::GetWindowDrawList()->AddRect(
+                        epos, ImVec2(epos.x + err_w, epos.y + err_h),
+                        theme::colors::u32(ImVec4(theme::colors::kDanger.x, theme::colors::kDanger.y, theme::colors::kDanger.z, 0.55f)),
+                        8.0f * dpi_scale, 0, 1.0f);
+                    ImGui::AlignTextToFramePadding();
+                    ImGui::TextColored(theme::colors::kDangerHover, "错误");
+                    const float right_btns_x = err_w - err_pad_x - hdr_h * 2.0f - ui_style.ItemSpacing.x * 0.5f;
+                    ImGui::SameLine(std::max(ImGui::GetCursorPosX() + 8.0f, right_btns_x));
+                    if (theme::ghostIconButton("##ErrCopy", theme::IconType::Copy, "复制错误信息", false, hdr_h)) {
+                        ImGui::SetClipboardText(active_err.c_str());
+                        ctx.showToast("已复制错误信息到剪贴板", ImGui::GetTime(), ToastLevel::Info);
+                    }
+                    ImGui::SameLine(0.0f, ui_style.ItemSpacing.x * 0.5f);
+                    if (theme::ghostIconButton("##ErrClose", theme::IconType::Close, "关闭错误提示", false, hdr_h)) {
+                        ctx.banner_error.clear();
+                        ctx.session.clearError();
+                    }
+                    ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
+                    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
+                    ImGui::BeginChild("##ErrBody", ImVec2(-1.0f, -1.0f), ImGuiChildFlags_None);
+                    ImGui::TextWrapped("%s", active_err.c_str());
+                    ImGui::EndChild();
+                    ImGui::PopStyleVar();
+                    ImGui::PopStyleColor();
                 }
                 ImGui::EndChild();
-                ImGui::PopStyleVar();
-                ImGui::PopStyleColor();
+                ImGui::PopStyleVar(3);
+                ImGui::PopStyleColor(2);
             }
         }
         ImGui::End();

@@ -588,9 +588,19 @@ namespace lfs::gui {
         const ImVec2 delta = io.MouseDelta;
         const bool moved = (std::abs(delta.x) > 0.01f || std::abs(delta.y) > 0.01f);
         const bool can_drag = viewport_active;
-        mouse_dragging_ = can_drag && (lmb || mmb || rmb);
+        const bool any_btn = can_drag && (lmb || mmb || rmb);
+        if (!any_btn) {
+            drag_accum_px_ = 0.0f;
+            drag_engaged_ = false;
+        } else {
+            drag_accum_px_ += std::hypot(delta.x, delta.y);
+            if (!drag_engaged_ && drag_accum_px_ >= 2.5f) {
+                drag_engaged_ = true;
+            }
+        }
+        mouse_dragging_ = any_btn && drag_engaged_;
 
-        if (can_drag && (lmb || mmb || rmb) && moved) {
+        if (mouse_dragging_ && moved) {
             gliding_ = false;
             zoom_damping_ = false;
             zoom_pivot_pending_ = glm::vec3(0.0f);
@@ -638,7 +648,7 @@ namespace lfs::gui {
         const float dt_safe = std::max(dt_seconds, 1.0f / 240.0f);
         const float hold_decay = std::exp(-std::max(0.0f, dt_seconds) * 18.0f);
 
-        if (can_drag) {
+        if (can_drag && drag_engaged_) {
             if (lmb && !io.KeyShift && !io.KeyCtrl) {
                 was_orbiting_ = true;
                 pan_velocity_ = glm::vec3(0.0f);
@@ -984,7 +994,7 @@ namespace lfs::gui {
             if (is_hov) {
                 dl->AddCircle(tip.screen, dot_r + 1.5f, IM_COL32(255, 255, 255, 210), 16, 1.2f);
             }
-            if (tip.positive) {
+            if (tip.positive || is_hov) {
                 const ImVec2 tsz = ImGui::CalcTextSize(tip.label);
                 dl->AddText(ImVec2(tip.screen.x - tsz.x * 0.5f, tip.screen.y - tsz.y * 0.5f),
                             IM_COL32(11, 12, 15, 255), tip.label);
@@ -994,8 +1004,14 @@ namespace lfs::gui {
 
         if (hovered_tip >= 0 && allow_click) {
             ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+            const auto& tip = tips[hovered_tip];
+            if (tip.positive) {
+                ImGui::SetTooltip("对齐到 +%s 视角", tip.label);
+            } else {
+                ImGui::SetTooltip("对齐到 %s 视角", tip.label);
+            }
             if (ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
-                glideToDirection(tips[hovered_tip].world_dir);
+                glideToDirection(tip.world_dir);
             }
         }
         return mouse_inside;

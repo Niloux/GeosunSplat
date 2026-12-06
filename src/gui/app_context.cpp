@@ -76,8 +76,9 @@ namespace lfs::gui {
         return true;
     }
 
-    void GuiAppContext::showToast(const std::string& message, const double now_sec) {
+    void GuiAppContext::showToast(const std::string& message, const double now_sec, const ToastLevel level) {
         export_toast = message;
+        toast_level = level;
         export_toast_expire_sec = now_sec + 6.0;
     }
 

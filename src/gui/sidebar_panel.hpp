@@ -8,6 +8,7 @@
 
 namespace lfs::gui {
 
-    void draw_sidebar_panel(GuiAppContext& ctx, float body_y, float body_h, float cur_sidebar_w);
+    void draw_sidebar_panel(
+        GuiAppContext& ctx, float body_y, float body_h, float cur_sidebar_w, float target_sidebar_w);
 
 } // namespace lfs::gui
