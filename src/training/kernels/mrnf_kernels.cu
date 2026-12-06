@@ -272,24 +272,23 @@ namespace lfs::training::mrnf_strategy {
         if (frozen_mask != nullptr && idx < frozen_mask_size && frozen_mask[idx])
             return;
 
-        // Both decays scale by the row's reach (1 without one); reach 1 gives exactly the plain decay.
+        // Opacity decay scales by reach so covered surfaces fade slowly; scale decay
+        // runs at full schedule so hidden oversized splats still shrink.
         const float r = reach != nullptr ? fminf(fmaxf(reach[idx], 0.0f), 1.0f) : 1.0f;
-        const float t_shrink = (1.0f - train_t) * r;
-
-        const float opacity_delta = opacity_decay * t_shrink;
+        const float t_scale = 1.0f - train_t;
+        const float opacity_delta = opacity_decay * t_scale * r;
         // A sigmoid/logit round trip loses finite saturated logits even when
         // decay is disabled. Still repair infinities from older checkpoints.
         if ((!RenderedOnly || rendered_count[idx] > 0.0f) &&
             (opacity_delta != 0.0f || isinf(raw_opacities[idx]))) {
             raw_opacities[idx] = d_logit(d_sigmoid(raw_opacities[idx]) - opacity_delta);
         }
-        if (!(r > 0.0f))
-            return; // no reach: the scale stays as it is
-
-        const float decay_factor = 1.0f - scale_decay * t_shrink;
-        for (int d = 0; d < 3; ++d) {
-            const float scale = expf(log_scales[idx * 3 + d]) * decay_factor;
-            log_scales[idx * 3 + d] = logf(fmaxf(scale, 1e-12f));
+        if (scale_decay != 0.0f && t_scale > 0.0f) {
+            const float decay_factor = 1.0f - scale_decay * t_scale;
+            for (int d = 0; d < 3; ++d) {
+                const float scale = expf(log_scales[idx * 3 + d]) * decay_factor;
+                log_scales[idx * 3 + d] = logf(fmaxf(scale, 1e-12f));
+            }
         }
     }
 

@@ -1580,12 +1580,16 @@ namespace lfs::training {
             // Inference and strategies that do not request this metric do no work.
             auto& shares = gaussian_model._max_screen_share;
             if (optimizer.collect_projected_screen_share() &&
-                shares.is_valid() && shares.numel() == N && N > 0) {
+                shares.is_valid() && shares.numel() == N && N > 0 &&
+                ctx.cam_position_ptr != nullptr && ctx.means.is_valid() &&
+                ctx.scales.is_valid() && ctx.opacities.is_valid()) {
                 shares.sync_to_stream(stream);
                 const uint32_t share_n = ctx.vis_gids_ptr ? ctx.nnz : N;
                 if (share_n > 0) {
-                    kernels::launch_accumulate_projected_screen_share(
-                        ctx.radii_ptr, ctx.means2d_ptr, shares.ptr<float>(), share_n, W, H, stream, ctx.vis_gids_ptr);
+                    kernels::launch_accumulate_angular_screen_share(
+                        ctx.radii_ptr, ctx.means.ptr<float>(), ctx.scales.ptr<float>(),
+                        ctx.opacities.ptr<float>(), ctx.cam_position_ptr,
+                        shares.ptr<float>(), share_n, stream, ctx.vis_gids_ptr);
                 }
                 shares.set_stream(stream);
             }

@@ -82,6 +82,12 @@ namespace lfs::training {
         }
     }
 
+    __device__ __forceinline__ float screen_share_hinge_axis_weight(
+        const float log_s_axis,
+        const float log_s_max) {
+        return __expf((log_s_axis - log_s_max) * 2.0f);
+    }
+
     __device__ __forceinline__ float screen_share_hinge_extra_grad(
         const float share,
         const float limit,

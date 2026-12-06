@@ -239,8 +239,10 @@ namespace gsplat_lfs {
         const vec3 mean_c = glm::rotate(shutter_pose.q, mean) + shutter_pose.t;
         constexpr bool kIsPinhole =
             (kCamTag == UtCameraTag::PERFECT_PINHOLE || kCamTag == UtCameraTag::OPENCV_PINHOLE);
-        const float depth = kIsPinhole ? mean_c.z : glm::length(mean_c);
-        if (depth < near_plane || depth > far_plane) {
+        constexpr bool kIsFisheye =
+            (kCamTag == UtCameraTag::FISHEYE || kCamTag == UtCameraTag::THIN_PRISM_FISHEYE);
+        const float cull_depth = kIsPinhole ? mean_c.z : glm::length(mean_c);
+        if (cull_depth < near_plane || cull_depth > far_plane) {
             write_culled();
             return;
         }
@@ -337,7 +339,15 @@ namespace gsplat_lfs {
             radii[idx * 2 + 1] = (int32_t)radius_y;
             means2d[idx * 2] = mean2d.x;
             means2d[idx * 2 + 1] = mean2d.y;
-            depths[idx] = depth;
+            float sort_depth = cull_depth;
+            if constexpr (kIsFisheye) {
+                // 1-homogeneous form of z^4 + (1/512)(x^2+y^2)^2: aligns front-hemisphere order
+                // with pinhole z_cam while staying strictly positive and radial-monotonic for >180 deg.
+                const float cz = mean_c.z / cull_depth;
+                const float s2 = fmaxf(1.0f - cz * cz, 0.0f);
+                sort_depth = cull_depth * sqrtf(sqrtf(cz * cz * cz * cz + (1.0f / 512.0f) * s2 * s2));
+            }
+            depths[idx] = sort_depth;
             conics[idx * 3] = covar2d_inv[0][0];
             conics[idx * 3 + 1] = covar2d_inv[0][1];
             conics[idx * 3 + 2] = covar2d_inv[1][1];

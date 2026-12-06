@@ -99,6 +99,7 @@ namespace lfs::training {
         float flatten_weight = 0.0f;
         float dc_weight = 0.0f;
         float dc_max_rgb = 1.0f;
+        float opacity_reg_weight = 0.0f;
     };
 
     class AdamOptimizer {

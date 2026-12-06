@@ -567,6 +567,9 @@ namespace lfs::training {
             if (type == ParamType::Sh0) {
                 e.apply_gut_dc_reg = 1;
             }
+            if (type == ParamType::Opacity) {
+                e.apply_gut_opacity_reg = 1;
+            }
             e.zero_grad = 1;
             e.sr_seed = joint_adam::stochastic_rounding_enabled()
                             ? static_cast<uint32_t>(state.step_count)
@@ -643,7 +646,7 @@ namespace lfs::training {
                     case ParamType::Rotation:
                     case ParamType::Scaling:
                         entries[i].allow_lazy = 1;
-                        entries[i].check_grad_for_active = 0;
+                        entries[i].check_grad_for_active = 1;
                         any_lazy = true;
                         break;
                     case ParamType::Opacity:
@@ -654,7 +657,7 @@ namespace lfs::training {
                     case ParamType::Sh0:
                         if (gut_cfg.dc_weight == 0.0f) {
                             entries[i].allow_lazy = 1;
-                            entries[i].check_grad_for_active = 0;
+                            entries[i].check_grad_for_active = 1;
                             any_lazy = true;
                         }
                         break;
@@ -662,6 +665,9 @@ namespace lfs::training {
                         break;
                     }
                 }
+            }
+            if (gut_cfg.blend_peak != nullptr) {
+                lfs::core::waitForCUDAStream(batch_stream, lfs::core::getCurrentCUDAStream());
             }
             has_lazy_pending_ = has_lazy_pending_ || any_lazy;
             const fast_lfs::optimizer::GutRegularizationArgs gut_reg{
@@ -671,7 +677,8 @@ namespace lfs::training {
                 gut_cfg.flatten_weight,
                 gut_cfg.dc_weight,
                 nullptr, nullptr, nullptr,
-                gut_cfg.dc_max_rgb};
+                gut_cfg.dc_max_rgb,
+                gut_cfg.opacity_reg_weight};
             fast_lfs::optimizer::adam_step_joint_contiguous_batched(
                 entries, n_entries,
                 frozen_mask_ptr(), frozen_mask_size(), frozen_lr_scale_,
@@ -1654,7 +1661,8 @@ namespace lfs::training {
             0.0f,
             gut_sh0_dc_weight_,
             nullptr, nullptr, nullptr,
-            gut_sh0_dc_max_rgb_};
+            gut_sh0_dc_max_rgb_,
+            0.0f};
         fast_lfs::optimizer::adam_step_joint_contiguous_batched(
             &entry, 1,
             frozen_mask_ptr(), frozen_mask_size(), frozen_lr_scale_,

@@ -1410,8 +1410,8 @@ namespace lfs::core {
             p.scaling_lr_end = 5e-3f;
             p.late_lr_anneal = 0.3f;
             p.lambda_dssim = 0.22f;
-            p.max_screen_share = 0.586511f;
-            p.screen_share_penalty = 0.847085f;
+            p.max_screen_share = 0.30f;
+            p.screen_share_penalty = 1.0f;
             p.means_lr = 2.17871e-5f;
             p.refine_every = 163;
             p.scaling_lr = 0.00828016f;

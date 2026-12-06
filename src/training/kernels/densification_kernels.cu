@@ -882,6 +882,47 @@ namespace lfs::training::kernels {
     }
 
     namespace {
+        __global__ void accumulate_angular_screen_share_kernel(
+            const int32_t* __restrict__ radii,
+            const float* __restrict__ means,
+            const float* __restrict__ log_scales,
+            const float* __restrict__ raw_opacities,
+            const float* __restrict__ cam_pos,
+            float* shares,
+            size_t n,
+            const int32_t* __restrict__ vis_gids) {
+            const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+            if (i >= n || radii[2 * i] <= 0 || radii[2 * i + 1] <= 0)
+                return;
+            const size_t dst = vis_gids != nullptr ? static_cast<size_t>(vis_gids[i]) : i;
+            const float share = lfs::training::gaussian_screen_share(
+                means[dst * 3 + 0], means[dst * 3 + 1], means[dst * 3 + 2],
+                cam_pos[0], cam_pos[1], cam_pos[2],
+                log_scales[dst * 3 + 0], log_scales[dst * 3 + 1], log_scales[dst * 3 + 2],
+                raw_opacities[dst]);
+            shares[dst] = fmaxf(shares[dst], share);
+        }
+    } // namespace
+
+    void launch_accumulate_angular_screen_share(
+        const int32_t* radii,
+        const float* means,
+        const float* log_scales,
+        const float* raw_opacities,
+        const float* cam_pos,
+        float* shares,
+        size_t n,
+        cudaStream_t stream,
+        const int32_t* vis_gids) {
+        if (n == 0 || radii == nullptr || means == nullptr || log_scales == nullptr ||
+            raw_opacities == nullptr || cam_pos == nullptr || shares == nullptr)
+            return;
+        accumulate_angular_screen_share_kernel<<<(n + 255) / 256, 256, 0, stream>>>(
+            radii, means, log_scales, raw_opacities, cam_pos, shares, n, vis_gids);
+        LFS_CUDA_LAUNCH_CHECK(stream, "training.densify.accumulate_angular_screen_share");
+    }
+
+    namespace {
         __global__ void clip_log_scale_by_screen_share_kernel(
             float* __restrict__ log_scales,
             const float* __restrict__ max_share,

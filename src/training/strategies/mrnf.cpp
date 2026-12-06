@@ -913,7 +913,9 @@ namespace lfs::training {
             inject_noise(iter);
         }
         if (peak_rows_on()) {
-            fold_blend_peak();
+            // Keep _step_blend_peak intact through AdamOptimizer::step() on non-refining
+            // steps so folded GUT shape regularization still sees rendered visibility.
+            fold_blend_peak(/*clear_step_peak=*/refining_this_iter);
         }
 
         if (refining_this_iter) {
@@ -1043,6 +1045,29 @@ namespace lfs::training {
             _splat_data->_max_screen_share.numel() > 0) {
             LFS_CUDA_CHECK_MSG(cudaDeviceSynchronize(),
                                "wait fused adam before screen-share mutate");
+        }
+
+        if (_params && screen_share_cap_active(_params->max_screen_share) &&
+            _splat_data->_max_screen_share.is_valid() &&
+            _splat_data->_max_screen_share.numel() == n) {
+            auto& log_scales = _splat_data->scaling_raw();
+            assert(log_scales.shape()[0] == n && log_scales.shape()[1] == 3);
+            const bool* frozen = nullptr;
+            size_t frozen_n = 0;
+            if (_optimizer) {
+                const auto& mask = _optimizer->frozen_mask();
+                if (mask.is_valid()) {
+                    frozen = mask.ptr<bool>();
+                    frozen_n = mask.numel();
+                }
+            }
+            kernels::launch_clip_log_scale_by_screen_share(
+                log_scales.ptr<float>(),
+                _splat_data->_max_screen_share.ptr<float>(),
+                frozen,
+                frozen_n,
+                _params->max_screen_share,
+                n);
         }
 
         const auto& means = _splat_data->means();
@@ -1424,7 +1449,7 @@ namespace lfs::training {
             exchange_quota,
             static_cast<size_t>(INT_MAX - physical_budget)));
         const int budget = physical_budget + exchange_extra;
-        const int requested_replace = std::min(pruned_count, budget);
+        int requested_replace = std::min(pruned_count, budget);
         int n_grow = 0;
         lfs::core::Tensor above_threshold;
 
@@ -1434,10 +1459,71 @@ namespace lfs::training {
         const auto edge_guidance = this->edge_guidance();
 
         Tensor split_indices;
+        Tensor oversize_inds;
+        Tensor oversize_mask;
         Tensor replace_inds;
         Tensor growth_inds;
         Tensor replace_mask;
+        int actual_oversize = 0;
         int actual_replace = 0;
+
+        if (!_refine_counts_dev.is_valid() || _refine_counts_dev.numel() < 4) {
+            _refine_counts_dev = Tensor::zeros({4}, Device::CUDA, DataType::Int64);
+        }
+
+        // Dedicated oversize long-axis split channel (15% of split budget) when angular screen-share exceeds limit.
+        if (_params && screen_share_cap_active(_params->max_screen_share) &&
+            _splat_data->_max_screen_share.is_valid() &&
+            _splat_data->_max_screen_share.numel() == n && budget > 0) {
+            auto raw_opacities = _splat_data->opacity_raw();
+            if (raw_opacities.ndim() == 2 && raw_opacities.shape()[1] == 1)
+                raw_opacities = raw_opacities.squeeze(-1);
+            constexpr float kMinOversizeSplitLogit = -2.94443898f; // logit(0.05)
+            Tensor oversize_weights =
+                (_splat_data->_max_screen_share - _params->max_screen_share) *
+                (_splat_data->_max_screen_share > _params->max_screen_share).to(DataType::Float32);
+            oversize_weights.masked_fill_(raw_opacities < kMinOversizeSplitLogit, 0.0f);
+            if (active_mask.is_valid()) {
+                oversize_weights.masked_fill_(active_mask.logical_not(), 0.0f);
+            }
+            if (trainable_mask.is_valid()) {
+                oversize_weights.masked_fill_(trainable_mask.logical_not(), 0.0f);
+            }
+            kernels::launch_packed_refine_counts(
+                refine_candidates.ptr<bool>(), n,
+                nullptr, 0,
+                oversize_weights.ptr<float>(), n,
+                nullptr, 0,
+                _refine_counts_dev.ptr<int64_t>());
+            int64_t os_counts[4] = {0, 0, 0, 0};
+            LFS_CUDA_CHECK_MSG(
+                cudaMemcpy(os_counts, _refine_counts_dev.ptr<int64_t>(),
+                           4 * sizeof(int64_t), cudaMemcpyDeviceToHost),
+                "MRNF oversize counts D2H");
+            const int selectable_oversize = static_cast<int>(os_counts[2]);
+            if (selectable_oversize > 0) {
+                const int est_desired = static_cast<int>(
+                    std::round(static_cast<float>(os_counts[0]) * _params->grow_fraction));
+                const int est_total = (iter < static_cast<int>(_params->grow_until_iter))
+                                          ? std::min(budget, std::max(requested_replace, est_desired))
+                                          : requested_replace;
+                const int oversize_cap = std::min(
+                    budget, static_cast<int>(std::lround(0.15f * static_cast<float>(est_total))));
+                const int oversize_budget = std::min(selectable_oversize, oversize_cap);
+                if (oversize_budget > 0) {
+                    oversize_inds = sample_with_roi_share(oversize_weights, oversize_budget, seed + 2);
+                    actual_oversize = oversize_inds.is_valid() ? static_cast<int>(oversize_inds.numel()) : 0;
+                    if (actual_oversize > 0) {
+                        oversize_mask = Tensor::zeros_bool({n}, Device::CUDA);
+                        auto os_true = Tensor::ones_bool({static_cast<size_t>(actual_oversize)}, Device::CUDA);
+                        oversize_mask.index_put_(oversize_inds, os_true);
+                    }
+                }
+            }
+        }
+        const int oversize_replace_used = std::min(actual_oversize, requested_replace);
+        requested_replace -= oversize_replace_used;
+        const int remaining_budget = std::max(0, budget - actual_oversize);
 
         // Build replacement weights first so the candidate sum and nonzero count
         // share one D2H transfer. Store the final weights in grow-only scratch.
@@ -1445,11 +1531,11 @@ namespace lfs::training {
         if (requested_replace > 0) {
             replace_weights = build_replace_parent_weights(n, active_mask, trainable_mask, edge_guidance,
                                                            _refine_weight_max);
+            if (oversize_mask.is_valid()) {
+                replace_weights.masked_fill_(oversize_mask, 0.0f);
+            }
         }
 
-        if (!_refine_counts_dev.is_valid() || _refine_counts_dev.numel() < 4) {
-            _refine_counts_dev = Tensor::zeros({4}, Device::CUDA, DataType::Int64);
-        }
         kernels::launch_packed_refine_counts(
             refine_candidates.ptr<bool>(), n,
             nullptr, 0,
@@ -1482,17 +1568,19 @@ namespace lfs::training {
             }
         }
 
+        const int oversize_growth_used = actual_oversize - oversize_replace_used;
         if (iter < static_cast<int>(_params->grow_until_iter)) {
             above_threshold = refine_candidates;
-            n_grow = std::max(0, desired_total - actual_replace);
+            n_grow = std::max(0, desired_total - (actual_replace + actual_oversize));
             // Every exchanged slot goes to growth, also when the error-driven demand is smaller.
-            n_grow = std::max(n_grow, exchange_extra);
-            if (physical_budget < cap_budget && n_grow > budget - actual_replace) {
+            n_grow = std::max(n_grow, std::max(0, exchange_extra - oversize_growth_used));
+            const int avail_growth = std::max(0, remaining_budget - actual_replace);
+            if (physical_budget < cap_budget && n_grow > avail_growth) {
                 note_vram_growth_limit(*_splat_data, _optimizer.get(),
-                                       static_cast<size_t>(std::max(0, budget - actual_replace)),
+                                       static_cast<size_t>(avail_growth),
                                        static_cast<size_t>(n_grow));
             }
-            n_grow = std::min(n_grow, budget - actual_replace);
+            n_grow = std::min(n_grow, avail_growth);
         }
 
         if (n_grow > 0) {
@@ -1504,6 +1592,9 @@ namespace lfs::training {
                 // Keep replacement and growth disjoint on device instead of
                 // deduplicating sampled indices on the host.
                 growth_weights.masked_fill_(replace_mask, 0.0f);
+            }
+            if (oversize_mask.is_valid()) {
+                growth_weights.masked_fill_(oversize_mask, 0.0f);
             }
 
             // Growth nnz is data-dependent on replace_mask — second packed slot.
@@ -1523,11 +1614,13 @@ namespace lfs::training {
             }
         }
 
-        result.replacement_count = replace_inds.is_valid() ? static_cast<int>(replace_inds.numel()) : 0;
-        result.growth_count = growth_inds.is_valid() ? static_cast<int>(growth_inds.numel()) : 0;
+        result.replacement_count = (replace_inds.is_valid() ? static_cast<int>(replace_inds.numel()) : 0) + oversize_replace_used;
+        result.growth_count = (growth_inds.is_valid() ? static_cast<int>(growth_inds.numel()) : 0) + oversize_growth_used;
 
         const auto assemble_split_indices = [&]() {
             std::vector<Tensor> split_parts;
+            if (oversize_inds.is_valid() && oversize_inds.numel() > 0)
+                split_parts.push_back(oversize_inds);
             if (replace_inds.is_valid() && replace_inds.numel() > 0)
                 split_parts.push_back(replace_inds);
             if (growth_inds.is_valid() && growth_inds.numel() > 0)
@@ -1545,6 +1638,7 @@ namespace lfs::training {
         trainable_mask = Tensor();
         refine_candidates = Tensor();
         above_threshold = Tensor();
+        oversize_mask = Tensor();
         replace_weights = Tensor();
         replace_mask = Tensor();
         _precomputed_edge_scores = Tensor();
@@ -1570,12 +1664,24 @@ namespace lfs::training {
                 }
                 if (result.exchange_victims < wanted_victims) {
                     const size_t allowed_total = static_cast<size_t>(physical_budget) + result.exchange_victims;
-                    const size_t allowed_growth = allowed_total > static_cast<size_t>(result.replacement_count)
-                                                      ? allowed_total - static_cast<size_t>(result.replacement_count)
-                                                      : 0;
-                    if (growth_inds.is_valid() && growth_inds.numel() > allowed_growth) {
-                        growth_inds = growth_inds.slice(0, 0, allowed_growth).contiguous();
-                        result.growth_count = static_cast<int>(allowed_growth);
+                    if (split_indices.numel() > allowed_total) {
+                        size_t trim = split_indices.numel() - allowed_total;
+                        if (growth_inds.is_valid() && growth_inds.numel() > 0) {
+                            const size_t cut = std::min(trim, growth_inds.numel());
+                            growth_inds = cut < growth_inds.numel()
+                                              ? growth_inds.slice(0, 0, growth_inds.numel() - cut).contiguous()
+                                              : Tensor{};
+                            result.growth_count -= static_cast<int>(cut);
+                            trim -= cut;
+                        }
+                        if (trim > 0 && oversize_inds.is_valid() && oversize_inds.numel() > 0) {
+                            const size_t cut = std::min(trim, oversize_inds.numel());
+                            oversize_inds = cut < oversize_inds.numel()
+                                                ? oversize_inds.slice(0, 0, oversize_inds.numel() - cut).contiguous()
+                                                : Tensor{};
+                            result.growth_count = std::max(0, result.growth_count - static_cast<int>(cut));
+                            trim -= cut;
+                        }
                         split_indices = assemble_split_indices();
                     }
                 }
@@ -2801,12 +2907,8 @@ namespace lfs::training {
     }
 
     bool MRNF::screen_share_shrink_active(const int iter) const {
-        // Shrink only once growth has ended and refinement has begun. Compare
-        // cadence buckets rather than multiplying a potentially large step.
-        return iter > 0 && _params->refine_every > 0 &&
-               static_cast<size_t>(iter) / _params->refine_every >
-                   _params->start_refine / _params->refine_every &&
-               iter >= static_cast<int>(_params->grow_until_iter);
+        return iter > 0 && _params && screen_share_cap_active(_params->max_screen_share) &&
+               iter < static_cast<int>(_params->stop_refine);
     }
 
     void MRNF::step(int iter) {
@@ -2818,6 +2920,12 @@ namespace lfs::training {
             }
             _optimizer->step(iter);
             _optimizer->zero_grad(iter);
+            if (_step_blend_peak.is_valid() && _step_blend_peak.numel() > 0) {
+                const cudaStream_t s = _splat_data->scaling_raw().stream();
+                _step_blend_peak.sync_to_stream(s);
+                _step_blend_peak.zero_();
+                _step_blend_peak.set_stream(s);
+            }
 
             _mean_lr_unscaled *= _mean_lr_gamma;
             _scale_lr_current *= _scale_lr_gamma;

@@ -14,6 +14,10 @@ namespace lfs::training::kernels {
         float log_scale_weight = 0.0f;
         float* scale_loss_out = nullptr;
         float dc_max_rgb = 1.0f;
+        const float* opacity_raw = nullptr;
+        float* opacity_grad = nullptr;
+        float opacity_reg_weight = 0.0f;
+        float* opacity_loss_out = nullptr;
     };
 
     struct GutSkyNullspaceRegularization {

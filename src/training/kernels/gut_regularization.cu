@@ -113,6 +113,7 @@ namespace lfs::training::kernels {
             float scale_loss = 0.0f;
             float erank_loss = 0.0f;
             float dc_loss = 0.0f;
+            float opacity_loss = 0.0f;
             if (i < n) {
                 const bool apply_shape = !shape.blend_peak || shape.blend_peak[i] > 0.0f;
                 if (apply_shape && shape.log_scale_weight > 0.0f) {
@@ -132,6 +133,15 @@ namespace lfs::training::kernels {
                     erank_loss = coef * penalty.value;
                     for (int axis = 0; axis < 3; ++axis)
                         scales_grad[3 * i + axis] += coef * penalty.gradient[axis];
+                }
+                if (apply_shape && shape.opacity_reg_weight > 0.0f &&
+                    shape.opacity_raw != nullptr && shape.opacity_grad != nullptr) {
+                    const float x = shape.opacity_raw[i];
+                    const float sig = 1.0f / (1.0f + expf(-x));
+                    const float deriv = (x > 0.0f) ? 0.25f : (sig * (1.0f - sig));
+                    const float coef = shape.opacity_reg_weight / static_cast<float>(n);
+                    shape.opacity_grad[i] += coef * deriv;
+                    opacity_loss = coef * fmaxf(sig, 0.5f + 0.25f * x);
                 }
                 if (dc_weight > 0.0f) {
                     constexpr float kSh0 = 0.28209479177387814f;
@@ -165,6 +175,11 @@ namespace lfs::training::kernels {
                 const float block_sum = lfs::core::warp_ops::block_reduce_sum(dc_loss);
                 if (threadIdx.x == 0 && block_sum != 0.0f)
                     atomicAdd(dc_loss_out, block_sum);
+            }
+            if (shape.opacity_loss_out != nullptr) {
+                const float block_sum = lfs::core::warp_ops::block_reduce_sum(opacity_loss);
+                if (threadIdx.x == 0 && block_sum != 0.0f)
+                    atomicAdd(shape.opacity_loss_out, block_sum);
             }
         }
     } // namespace
@@ -201,7 +216,8 @@ namespace lfs::training::kernels {
         float* erank_loss_out, float* dc_loss_out, cudaStream_t stream,
         const GutShapeRegularization& shape) {
         stream = resolve_stream(stream);
-        if (n <= 0 || (erank_weight <= 0.0f && dc_weight <= 0.0f && shape.log_scale_weight <= 0.0f))
+        if (n <= 0 || (erank_weight <= 0.0f && dc_weight <= 0.0f &&
+                       shape.log_scale_weight <= 0.0f && shape.opacity_reg_weight <= 0.0f))
             return;
         constexpr int kBlock = 256;
         gut_param_regularization_kernel<<<(n + kBlock - 1) / kBlock, kBlock, 0, stream>>>(

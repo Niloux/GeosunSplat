@@ -221,7 +221,7 @@ namespace lfs::training {
         void write_cycle_stats_state(std::ostream& os) const;
         void read_cycle_stats_state(std::istream& is);
         void flush_blend_peak_scale();
-        void fold_blend_peak();
+        void fold_blend_peak(bool clear_step_peak = true);
         void retire_lowest_reach(int iter, lfs::core::Tensor& prune_mask);
         // MRNF_RETIRE_SHARE x live at iter, tapering linearly from first_iter (the first refine at the
         // cap) to 0 at stop; 0 before the cap.

@@ -1213,6 +1213,7 @@ namespace lfs::training {
         fused_scale_reg_loss_ = {};
         fused_erank_reg_loss_ = {};
         fused_dc_reg_loss_ = {};
+        fused_opacity_reg_loss_ = {};
         color_variance_loss_ = {};
         cropbox_view_reject_ = {};
         cropbox_score_reject_ = {};
@@ -8652,10 +8653,13 @@ namespace lfs::training {
                             gut_rendered_only ? step_params.scale_reg_at(iter) * 0.01f / train_frame_scale_ : 0.0f;
                         const float flatten_weight =
                             gut_rendered_only && normal_supervision_started ? step_params.normal_flatten_weight : 0.0f;
+                        const float gut_opacity_reg_weight =
+                            gut_rendered_only && update_gaussians_this_iter ? step_params.opacity_reg : 0.0f;
                         const bool can_fold_gut_reg =
                             update_gaussians_this_iter && !in_sparsification &&
                             !refining_this_step && !morton_due && !is_loss_readback_iteration(iter);
-                        if (n > 0 && (erank_weight > 0.0f || dc_weight > 0.0f || log_scale_weight > 0.0f || flatten_weight > 0.0f)) {
+                        if (n > 0 && (erank_weight > 0.0f || dc_weight > 0.0f || log_scale_weight > 0.0f ||
+                                      flatten_weight > 0.0f || gut_opacity_reg_weight > 0.0f)) {
                             const float* blend_peak = gut_rendered_only ? blend_peak_rows.ptr<float>() : nullptr;
                             if (can_fold_gut_reg) {
                                 gaussian_optimizer.set_gut_regularization({
@@ -8664,7 +8668,8 @@ namespace lfs::training {
                                     .erank_weight = erank_weight,
                                     .flatten_weight = flatten_weight,
                                     .dc_weight = dc_weight,
-                                    .dc_max_rgb = cached_dc_max_rgb_});
+                                    .dc_max_rgb = cached_dc_max_rgb_,
+                                    .opacity_reg_weight = gut_opacity_reg_weight});
                             } else {
                                 const auto device_scalar = [](lfs::core::Tensor& t) -> lfs::core::Tensor {
                                     if (!t.is_valid())
@@ -8678,6 +8683,9 @@ namespace lfs::training {
                                     fused_erank_reg_loss_gpu = device_scalar(fused_erank_reg_loss_);
                                 if (dc_weight > 0.0f)
                                     fused_dc_reg_loss_gpu = device_scalar(fused_dc_reg_loss_);
+                                lfs::core::Tensor fused_opacity_reg_loss_gpu;
+                                if (gut_opacity_reg_weight > 0.0f)
+                                    fused_opacity_reg_loss_gpu = device_scalar(fused_opacity_reg_loss_);
                                 auto& sh0 = model.sh0();
                                 auto& scaling_grad = gaussian_optimizer.get_grad(ParamType::Scaling);
                                 const cudaStream_t reg_stream = lfs::core::getCurrentCUDAStream();
@@ -8687,6 +8695,15 @@ namespace lfs::training {
                                     auto& sh0_grad = gaussian_optimizer.get_grad(ParamType::Sh0);
                                     sh0_grad.sync_to_stream(reg_stream);
                                     sh0_grad_ptr = sh0_grad.ptr<float>();
+                                }
+                                float* opacity_grad_ptr = nullptr;
+                                const float* opacity_raw_ptr = nullptr;
+                                if (gut_opacity_reg_weight > 0.0f) {
+                                    auto& opacity_grad = gaussian_optimizer.get_grad(ParamType::Opacity);
+                                    model.opacity_raw().sync_to_stream(reg_stream);
+                                    opacity_grad.sync_to_stream(reg_stream);
+                                    opacity_raw_ptr = model.opacity_raw().ptr<float>();
+                                    opacity_grad_ptr = opacity_grad.ptr<float>();
                                 }
                                 lfs::training::kernels::launch_gut_param_regularization(
                                     model.scaling_raw().ptr<float>(),
@@ -8702,12 +8719,20 @@ namespace lfs::training {
                                         .blend_peak = blend_peak,
                                         .log_scale_weight = log_scale_weight,
                                         .scale_loss_out = log_scale_weight > 0.0f ? fused_scale_reg_loss_gpu.ptr<float>() : nullptr,
-                                        .dc_max_rgb = cached_dc_max_rgb_});
+                                        .dc_max_rgb = cached_dc_max_rgb_,
+                                        .opacity_raw = opacity_raw_ptr,
+                                        .opacity_grad = opacity_grad_ptr,
+                                        .opacity_reg_weight = gut_opacity_reg_weight,
+                                        .opacity_loss_out = gut_opacity_reg_weight > 0.0f ? fused_opacity_reg_loss_gpu.ptr<float>() : nullptr});
                                 gsplat_lfs::flatten_scale_grad(model.scaling_raw().ptr<float>(), scaling_grad.ptr<float>(),
                                                                n, flatten_weight, reg_stream, blend_peak);
                                 if (log_scale_weight > 0.0f) {
                                     loss_tensor_gpu = loss_tensor_gpu + fused_scale_reg_loss_gpu;
                                     accum_term(loss_breakdown.scale_reg, fused_scale_reg_loss_gpu);
+                                }
+                                if (fused_opacity_reg_loss_gpu.is_valid()) {
+                                    loss_tensor_gpu = loss_tensor_gpu + fused_opacity_reg_loss_gpu;
+                                    accum_term(loss_breakdown.opacity_reg, fused_opacity_reg_loss_gpu);
                                 }
                             }
                         }
@@ -8729,7 +8754,7 @@ namespace lfs::training {
                         accum_term(loss_breakdown.dc_reg, fused_dc_reg_loss_gpu);
                     }
 
-                    if (step_params.opacity_reg > 0.0f) {
+                    if (!gut_rendered_only && step_params.opacity_reg > 0.0f) {
                         nvtxRangePush("compute_opacity_reg_loss");
                         LFS_VRAM_SCOPE("train.regularizers.opacity_loss");
                         LOG_VRAM_DIFF("train.regularizers.opacity_loss");

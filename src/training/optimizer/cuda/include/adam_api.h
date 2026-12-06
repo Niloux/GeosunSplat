@@ -25,9 +25,10 @@ namespace fast_lfs::optimizer {
         int apply_screen_share = 0;
         // sparse in-place gradient zeroing after reading
         int zero_grad = 0;
-        // per-splat GUT shape / DC regularization flags (Scaling / Sh0)
+        // per-splat GUT shape / DC / opacity regularization flags (Scaling / Sh0 / Opacity)
         int apply_gut_scale_reg = 0;
         int apply_gut_dc_reg = 0;
+        int apply_gut_opacity_reg = 0;
         // optional strided / scaled input gradient view (0 = contiguous n_attr)
         int grad_stride = 0;
         float grad_scale = 1.0f;
@@ -51,6 +52,7 @@ namespace fast_lfs::optimizer {
         float* erank_loss_out = nullptr;
         float* dc_loss_out = nullptr;
         float dc_max_rgb = 1.0f;
+        float opacity_reg_weight = 0.0f;
     };
 
     // Ray-depth coordinate around the unfused Adam step (lfs/training/ray_depth_step.cuh).

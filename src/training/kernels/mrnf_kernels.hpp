@@ -251,7 +251,8 @@ namespace lfs::training::mrnf_strategy {
         float peak_decay,
         size_t N,
         void* stream = nullptr,
-        float* rendered_count = nullptr);
+        float* rendered_count = nullptr,
+        bool clear_step_peak = true);
 
     // Keep covered. A row's reach: for a row rendered at least grace times, clamp(peak / max(sigmoid(raw
     // opacity), 1e-6), 0, 1), the share of its opacity that reached a photo in its best recent view; 1 for the
@@ -267,7 +268,11 @@ namespace lfs::training::mrnf_strategy {
         float log_size_floor,
         size_t N,
         float* factor,
-        void* stream = nullptr);
+        void* stream = nullptr,
+        float dead_peak = 0.01f,
+        const float* max_screen_share = nullptr,
+        float max_screen_share_limit = 0.0f,
+        float max_needle_ratio = 4.0f);
 
     // Retire rank key, ascending: peak - 1 for a dead row (peak < dead_peak), so dead rows come first, by peak;
     // the reach of every other row, as in launch_mrnf_covered_factor.

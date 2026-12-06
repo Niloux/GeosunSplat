@@ -22,6 +22,7 @@ namespace lfs::training::mrnf_strategy {
         return peak >= opacity ? 1.0f : fminf(fmaxf(peak / opacity, 0.0f), 1.0f);
     }
 
+    template <bool ClearStepPeak>
     __global__ void blend_peak_update_kernel(float* __restrict__ step_peak, float* __restrict__ peak,
                                              float* __restrict__ renders, const float peak_decay, const size_t N,
                                              float* __restrict__ rendered_count) {
@@ -29,8 +30,10 @@ namespace lfs::training::mrnf_strategy {
         if (idx >= N)
             return;
         const float step = step_peak[idx];
-        if (step != 0.0f)
-            step_peak[idx] = 0.0f;
+        if constexpr (ClearStepPeak) {
+            if (step != 0.0f)
+                step_peak[idx] = 0.0f;
+        }
         if (step > 0.0f) {
             renders[idx] += 1.0f;
             if (rendered_count)
@@ -38,6 +41,7 @@ namespace lfs::training::mrnf_strategy {
         }
         peak[idx] = fmaxf(peak[idx] * peak_decay, step);
     }
+    template <bool ClearStepPeak>
     __global__ void blend_peak_update_vec4_kernel(float* __restrict__ step_peak, float* __restrict__ peak,
                                                   float* __restrict__ renders, const float peak_decay, const size_t N,
                                                   float* __restrict__ rendered_count) {
@@ -46,7 +50,9 @@ namespace lfs::training::mrnf_strategy {
         if (idx4 + 3 < N) {
             const float4 s = reinterpret_cast<const float4*>(step_peak)[idx];
             if (s.x != 0.0f || s.y != 0.0f || s.z != 0.0f || s.w != 0.0f) {
-                reinterpret_cast<float4*>(step_peak)[idx] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                if constexpr (ClearStepPeak) {
+                    reinterpret_cast<float4*>(step_peak)[idx] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                }
                 float4 r = reinterpret_cast<const float4*>(renders)[idx];
                 if (s.x > 0.0f) r.x += 1.0f;
                 if (s.y > 0.0f) r.y += 1.0f;
@@ -72,8 +78,10 @@ namespace lfs::training::mrnf_strategy {
         }
         for (size_t i = idx4; i < N; ++i) {
             const float step = step_peak[i];
-            if (step != 0.0f)
-                step_peak[i] = 0.0f;
+            if constexpr (ClearStepPeak) {
+                if (step != 0.0f)
+                    step_peak[i] = 0.0f;
+            }
             if (step > 0.0f) {
                 renders[i] += 1.0f;
                 if (rendered_count)
@@ -83,7 +91,8 @@ namespace lfs::training::mrnf_strategy {
         }
     }
     void launch_blend_peak_update(float* step_peak, float* peak, float* renders, const float peak_decay,
-                                  const size_t N, void* stream, float* rendered_count) {
+                                  const size_t N, void* stream, float* rendered_count,
+                                  const bool clear_step_peak) {
         if (N == 0)
             return;
         constexpr int threads = 256;
@@ -95,12 +104,22 @@ namespace lfs::training::mrnf_strategy {
         if (aligned16 && N >= 4) {
             const size_t n4 = (N + 3) / 4;
             const int blocks = static_cast<int>((n4 + threads - 1) / threads);
-            blend_peak_update_vec4_kernel<<<blocks, threads, 0, s>>>(
-                step_peak, peak, renders, peak_decay, N, rendered_count);
+            if (clear_step_peak) {
+                blend_peak_update_vec4_kernel<true><<<blocks, threads, 0, s>>>(
+                    step_peak, peak, renders, peak_decay, N, rendered_count);
+            } else {
+                blend_peak_update_vec4_kernel<false><<<blocks, threads, 0, s>>>(
+                    step_peak, peak, renders, peak_decay, N, rendered_count);
+            }
         } else {
             const int blocks = static_cast<int>((N + threads - 1) / threads);
-            blend_peak_update_kernel<<<blocks, threads, 0, s>>>(
-                step_peak, peak, renders, peak_decay, N, rendered_count);
+            if (clear_step_peak) {
+                blend_peak_update_kernel<true><<<blocks, threads, 0, s>>>(
+                    step_peak, peak, renders, peak_decay, N, rendered_count);
+            } else {
+                blend_peak_update_kernel<false><<<blocks, threads, 0, s>>>(
+                    step_peak, peak, renders, peak_decay, N, rendered_count);
+            }
         }
         LFS_CUDA_LAUNCH_CHECK(s, "training.mrnf.blend_peak_update");
     }
@@ -113,7 +132,11 @@ namespace lfs::training::mrnf_strategy {
         float keep_reach,
         float log_size_floor,
         size_t N,
-        float* __restrict__ factor) {
+        float* __restrict__ factor,
+        float dead_peak,
+        const float* __restrict__ max_screen_share,
+        float max_screen_share_limit,
+        float max_needle_ratio) {
 
         const size_t idx = threadIdx.x + blockIdx.x * static_cast<size_t>(blockDim.x);
         if (idx >= N)
@@ -121,8 +144,21 @@ namespace lfs::training::mrnf_strategy {
         // Within the grace: unknown, treated as visible.
         const float op = 1.0f / (1.0f + expf(-raw_opacities[idx]));
         const float r = renders[idx] >= grace ? row_reach(peak[idx], raw_opacities[idx]) : 1.0f;
-        const float largest = fmaxf(fmaxf(log_scales[idx * 3 + 0], log_scales[idx * 3 + 1]), log_scales[idx * 3 + 2]);
-        factor[idx] = op >= MRNF_RETIRE_REACH_OPACITY_FLOOR && r < keep_reach && largest >= log_size_floor ? r : 1.0f;
+        const float sx = log_scales[idx * 3 + 0];
+        const float sy = log_scales[idx * 3 + 1];
+        const float sz = log_scales[idx * 3 + 2];
+        const float largest = fmaxf(fmaxf(sx, sy), sz);
+        const float smallest = fminf(fminf(sx, sy), sz);
+        const float second = (sx + sy + sz) - largest - smallest;
+        const bool is_needle = (max_needle_ratio > 1.0f) && ((largest - second) > logf(max_needle_ratio));
+        const bool is_dead = peak[idx] < dead_peak;
+        const bool is_oversize = max_screen_share != nullptr &&
+                                 max_screen_share_limit > 0.0f && max_screen_share_limit < 1.0f &&
+                                 max_screen_share[idx] > max_screen_share_limit;
+        factor[idx] = (!is_dead && !is_oversize && !is_needle &&
+                       op >= MRNF_RETIRE_REACH_OPACITY_FLOOR && r < keep_reach && largest >= log_size_floor)
+                          ? r
+                          : 1.0f;
     }
     void launch_mrnf_covered_factor(
         const float* peak,
@@ -134,15 +170,20 @@ namespace lfs::training::mrnf_strategy {
         float log_size_floor,
         size_t N,
         float* factor,
-        void* stream) {
+        void* stream,
+        float dead_peak,
+        const float* max_screen_share,
+        float max_screen_share_limit,
+        float max_needle_ratio) {
 
         if (N == 0)
             return;
         constexpr int threads = 256;
         const int blocks = static_cast<int>((N + threads - 1) / threads);
         cudaStream_t s = resolve_stream(stream);
-        mrnf_covered_factor_kernel<<<blocks, threads, 0, s>>>(peak, renders, raw_opacities, log_scales, grace,
-                                                              keep_reach, log_size_floor, N, factor);
+        mrnf_covered_factor_kernel<<<blocks, threads, 0, s>>>(
+            peak, renders, raw_opacities, log_scales, grace, keep_reach, log_size_floor, N, factor,
+            dead_peak, max_screen_share, max_screen_share_limit, max_needle_ratio);
         LFS_CUDA_LAUNCH_CHECK(s, "training.mrnf.covered_factor");
     }
 

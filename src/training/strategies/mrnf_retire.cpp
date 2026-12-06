@@ -89,7 +89,7 @@ namespace lfs::training {
 
     // After the backward: folds the step's peak into the running peak, which halves every
     // MRNF_PEAK_HALF_LIFE_STEPS, and counts the step as a render where the splat was seen.
-    void MRNF::fold_blend_peak() {
+    void MRNF::fold_blend_peak(const bool clear_step_peak) {
         flush_blend_peak_scale();
         const size_t n = static_cast<size_t>(_splat_data->size());
         if (n == 0 || _blend_peak.numel() != n || _step_blend_peak.numel() != n || _renders.numel() != n) {
@@ -100,7 +100,8 @@ namespace lfs::training {
                                                 std::pow(0.5f, 1.0f / MRNF_PEAK_HALF_LIFE_STEPS), n, nullptr,
                                                 _params->gut && _params->opacity_decay_rendered_only
                                                     ? _rendered_count.ptr<float>()
-                                                    : nullptr);
+                                                    : nullptr,
+                                                clear_step_peak);
     }
 
     // Retire quota: at the cap, each refine also frees the dead splats (peak blend weight below
@@ -205,10 +206,16 @@ namespace lfs::training {
         const Tensor peak =
             _blend_peak_scale == 1.0 ? _blend_peak : _blend_peak.mul(static_cast<float>(_blend_peak_scale));
         Tensor factor = Tensor::empty({n}, Device::CUDA, DataType::Float32);
+        const float* shares = (_splat_data->_max_screen_share.is_valid() &&
+                               _splat_data->_max_screen_share.numel() == n)
+                                  ? _splat_data->_max_screen_share.ptr<float>()
+                                  : nullptr;
+        const float share_limit = _params ? _params->max_screen_share : 0.0f;
         mrnf_strategy::launch_mrnf_covered_factor(
             peak.ptr<float>(), _renders.ptr<float>(), _splat_data->opacity_raw().ptr<float>(),
             _splat_data->scaling_raw().ptr<float>(), MRNF_RETIRE_GRACE, MRNF_COVERED_REACH,
-            _covered_log_size_floor, n, factor.ptr<float>());
+            _covered_log_size_floor, n, factor.ptr<float>(), nullptr,
+            MRNF_RETIRE_DEAD_PEAK, shares, share_limit, 4.0f);
         return factor;
     }
 

@@ -461,6 +461,18 @@ namespace fast_lfs::rasterization::kernels {
         float us_s[MAX_FUSED_ADAM_ATTRIBUTES];
 
         if (touch) {
+            const bool has_ss = (param.screen_share_max != nullptr &&
+                                 primitive_idx < static_cast<uint>(param.screen_share_n) &&
+                                 active == 3);
+            const float ss_smax = has_ss
+                                      ? fmaxf(param.param[base + 0], fmaxf(param.param[base + 1], param.param[base + 2]))
+                                      : 0.0f;
+            float ss_scale[3] = {0.0f, 0.0f, 0.0f};
+            if (has_ss) {
+                ss_scale[0] = param.param[base + 0];
+                ss_scale[1] = param.param[base + 1];
+                ss_scale[2] = param.param[base + 2];
+            }
             for (uint i = 0; i < row; ++i) {
                 // Packed layout: [N, n_attr * bytes_per_cell] — cell = base+i
                 const int64_t cell = static_cast<int64_t>(base + i);
@@ -479,6 +491,9 @@ namespace fast_lfs::rasterization::kernels {
                             mv.y,
                             param.bias_correction2_sqrt_rcp,
                             eps);
+                        if (has_ss && i < 3) {
+                            hinge *= lfs::training::screen_share_hinge_axis_weight(ss_scale[i], ss_smax);
+                        }
                     }
                     m = beta1 * mv.x + (1.0f - beta1) * (grad + hinge);
                     v = beta2 * mv.y + (1.0f - beta2) * grad * grad;
@@ -1572,6 +1587,15 @@ namespace fast_lfs::rasterization::kernels {
                                param.screen_share_limit < 1.0f &&
                                screen_share_val > param.screen_share_limit &&
                                param.screen_share_penalty > 0.0f;
+        const float ss_smax = (has_hinge && row == 3)
+                                  ? fmaxf(param.param[base + 0], fmaxf(param.param[base + 1], param.param[base + 2]))
+                                  : 0.0f;
+        float ss_scale[3] = {0.0f, 0.0f, 0.0f};
+        if (has_hinge && row == 3) {
+            ss_scale[0] = param.param[base + 0];
+            ss_scale[1] = param.param[base + 1];
+            ss_scale[2] = param.param[base + 2];
+        }
 
 #pragma unroll
         for (uint i = 0; i < ROW_DIM; ++i) {
@@ -1620,9 +1644,12 @@ namespace fast_lfs::rasterization::kernels {
                     } else if (__builtin_expect(has_hinge, 0)) {
                         const uint steps = min(missed_steps, 32u);
                         for (uint s = 0u; s < steps; ++s) {
-                            const float h = lfs::training::screen_share_hinge_extra_grad(
+                            float h = lfs::training::screen_share_hinge_extra_grad(
                                 screen_share_val, param.screen_share_limit, param.screen_share_penalty,
                                 g2, param.bias_correction2_sqrt_rcp, eps);
+                            if (row == 3 && i < 3) {
+                                h *= lfs::training::screen_share_hinge_axis_weight(ss_scale[i], ss_smax);
+                            }
                             g1 = beta1 * g1 + (1.0f - beta1) * h;
                             g2 = beta2 * g2;
                             if (g1 != 0.0f) {
@@ -1653,15 +1680,18 @@ namespace fast_lfs::rasterization::kernels {
                         }
                     }
                 }
-                const float hinge = has_hinge
-                                        ? lfs::training::screen_share_hinge_extra_grad(
-                                              screen_share_val,
-                                              param.screen_share_limit,
-                                              param.screen_share_penalty,
-                                              g2,
-                                              param.bias_correction2_sqrt_rcp,
-                                              eps)
-                                        : 0.0f;
+                float hinge = has_hinge
+                                  ? lfs::training::screen_share_hinge_extra_grad(
+                                        screen_share_val,
+                                        param.screen_share_limit,
+                                        param.screen_share_penalty,
+                                        g2,
+                                        param.bias_correction2_sqrt_rcp,
+                                        eps)
+                                  : 0.0f;
+                if (has_hinge && row == 3 && i < 3) {
+                    hinge *= lfs::training::screen_share_hinge_axis_weight(ss_scale[i], ss_smax);
+                }
                 const float m = beta1 * g1 + (1.0f - beta1) * (grad + hinge);
                 const float v = beta2 * g2 + (1.0f - beta2) * grad * grad;
                 const float sqrt_v = sqrtf(fmaxf(v, 0.0f));
@@ -1748,6 +1778,8 @@ namespace fast_lfs::rasterization::kernels {
 
         float screen_share_val = 0.0f;
         bool has_hinge = false;
+        float ss_smax = 0.0f;
+        float ss_scale[3] = {0.0f, 0.0f, 0.0f};
         if constexpr (CHECK_SCREEN_SHARE) {
             if (param.screen_share_max != nullptr &&
                 primitive_idx < static_cast<uint>(param.screen_share_n)) {
@@ -1756,6 +1788,12 @@ namespace fast_lfs::rasterization::kernels {
                              param.screen_share_limit < 1.0f &&
                              screen_share_val > param.screen_share_limit &&
                              param.screen_share_penalty > 0.0f);
+                if (has_hinge && row == 3) {
+                    ss_scale[0] = param.param[base + 0];
+                    ss_scale[1] = param.param[base + 1];
+                    ss_scale[2] = param.param[base + 2];
+                    ss_smax = fmaxf(ss_scale[0], fmaxf(ss_scale[1], ss_scale[2]));
+                }
             }
         }
 
@@ -1794,6 +1832,9 @@ namespace fast_lfs::rasterization::kernels {
                             hinge = lfs::training::screen_share_hinge_extra_grad(
                                 screen_share_val, param.screen_share_limit, param.screen_share_penalty,
                                 g2, param.bias_correction2_sqrt_rcp, eps);
+                            if (row == 3 && i < 3) {
+                                hinge *= lfs::training::screen_share_hinge_axis_weight(ss_scale[i], ss_smax);
+                            }
                         }
                     }
 

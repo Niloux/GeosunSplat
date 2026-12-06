@@ -90,6 +90,18 @@ namespace fast_lfs::optimizer::kernels::adam {
         const float beta2_comp = 1.0f - beta2;
 
         if (in_range) {
+            const bool has_ss = (screen_share_max != nullptr && prim < screen_share_n);
+            const float ss_smax = (has_ss && row == 3)
+                                      ? fmaxf(param[static_cast<int64_t>(prim) * 3 + 0],
+                                              fmaxf(param[static_cast<int64_t>(prim) * 3 + 1],
+                                                    param[static_cast<int64_t>(prim) * 3 + 2]))
+                                      : 0.0f;
+            float ss_scale[3] = {0.0f, 0.0f, 0.0f};
+            if (has_ss && row == 3) {
+                ss_scale[0] = param[static_cast<int64_t>(prim) * 3 + 0];
+                ss_scale[1] = param[static_cast<int64_t>(prim) * 3 + 1];
+                ss_scale[2] = param[static_cast<int64_t>(prim) * 3 + 2];
+            }
 #pragma unroll
             for (int i = 0; i < kMaxAttr; ++i) {
                 if (i >= row)
@@ -101,10 +113,13 @@ namespace fast_lfs::optimizer::kernels::adam {
                 if (apply_step) {
                     float grad = param_grad[static_cast<int64_t>(prim) * n_attr + i];
                     float hinge = 0.0f;
-                    if (screen_share_max != nullptr && prim < screen_share_n) {
+                    if (has_ss) {
                         hinge = lfs::training::screen_share_hinge_extra_grad(
                             screen_share_max[prim], screen_share_limit, screen_share_penalty,
                             mv.y, bias_correction2_sqrt_rcp, eps);
+                        if (row == 3 && i < 3) {
+                            hinge *= lfs::training::screen_share_hinge_axis_weight(ss_scale[i], ss_smax);
+                        }
                     }
                     m = beta1 * mv.x + beta1_comp * (grad + hinge);
                     v = beta2 * mv.y + beta2_comp * grad * grad;
@@ -225,7 +240,8 @@ namespace fast_lfs::optimizer::kernels::adam {
                             prim_active = true;
                         }
                     }
-                } else if (gut_reg.blend_peak != nullptr) {
+                }
+                if (!prim_active && gut_reg.blend_peak != nullptr) {
                     prim_active = gut_reg.blend_peak[prim] > 0.0f;
                 }
                 if (!prim_active && ent.apply_screen_share && screen_share_penalty > 0.0f &&
@@ -300,6 +316,17 @@ namespace fast_lfs::optimizer::kernels::adam {
         const float beta2_comp = 1.0f - beta2;
 
         if (in_range) {
+            const bool has_ss =
+                (ent.apply_screen_share && screen_share_max != nullptr && prim < screen_share_n && n_attr == 3);
+            const float ss_smax = has_ss
+                                      ? fmaxf(param[3 * prim + 0], fmaxf(param[3 * prim + 1], param[3 * prim + 2]))
+                                      : 0.0f;
+            float ss_scale[3] = {0.0f, 0.0f, 0.0f};
+            if (has_ss) {
+                ss_scale[0] = param[3 * prim + 0];
+                ss_scale[1] = param[3 * prim + 1];
+                ss_scale[2] = param[3 * prim + 2];
+            }
             float extra_grad[3] = {0.0f, 0.0f, 0.0f};
             if (!flush_only && ent.apply_gut_scale_reg && n_attr == 3) {
                 const bool apply_shape = !gut_reg.blend_peak || gut_reg.blend_peak[prim] > 0.0f;
@@ -340,6 +367,15 @@ namespace fast_lfs::optimizer::kernels::adam {
                     extra_grad[c] += dc_scale * delta;
                 }
             }
+            if (!flush_only && ent.apply_gut_opacity_reg && n_attr == 1 && gut_reg.opacity_reg_weight > 0.0f) {
+                const bool apply_op = !gut_reg.blend_peak || gut_reg.blend_peak[prim] > 0.0f;
+                if (apply_op) {
+                    const float x = param[prim];
+                    const float sig = 1.0f / (1.0f + expf(-x));
+                    const float deriv = (x > 0.0f) ? 0.25f : (sig * (1.0f - sig));
+                    extra_grad[0] += (gut_reg.opacity_reg_weight / static_cast<float>(n_prims)) * deriv;
+                }
+            }
 
 #pragma unroll
             for (int i = 0; i < kMaxAttr; ++i) {
@@ -377,6 +413,9 @@ namespace fast_lfs::optimizer::kernels::adam {
                             hinge = lfs::training::screen_share_hinge_extra_grad(
                                 screen_share_max[prim], screen_share_limit, screen_share_penalty,
                                 mv.y, bias_correction2_sqrt_rcp, eps);
+                            if (has_ss && i < 3) {
+                                hinge *= lfs::training::screen_share_hinge_axis_weight(ss_scale[i], ss_smax);
+                            }
                         }
                         m = beta1 * mv.x + beta1_comp * (grad + hinge);
                         v = beta2 * mv.y + beta2_comp * grad * grad;

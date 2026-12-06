@@ -161,6 +161,19 @@ namespace lfs::training::kernels {
         float* shares, size_t n, uint32_t width, uint32_t height, cudaStream_t stream,
         const int32_t* vis_gids = nullptr);
 
+    /// Accumulate the 3D angular screen-share metric (gaussian_screen_share) for
+    /// visible splats on the GUT path, matching FastGS.
+    void launch_accumulate_angular_screen_share(
+        const int32_t* radii,
+        const float* means,
+        const float* log_scales,
+        const float* raw_opacities,
+        const float* cam_pos,
+        float* shares,
+        size_t n,
+        cudaStream_t stream,
+        const int32_t* vis_gids = nullptr);
+
     /// Subtract min(log(share/limit), log(1.5)) from the longest log-scale axis
     /// when share > limit. The other two axes are left unchanged.
     void launch_clip_log_scale_by_screen_share(
