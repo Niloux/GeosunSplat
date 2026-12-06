@@ -228,12 +228,23 @@ namespace gsplat_lfs {
         const glm::fvec3 scale_raw = glm::make_vec3(scales + gid * 3);
         const glm::fvec3 scale = glm::fvec3(
             expf(scale_raw.x), expf(scale_raw.y), expf(scale_raw.z));
-        glm::fquat quat = glm::fquat{
-            quats[gid * 4 + 0],
-            quats[gid * 4 + 1],
-            quats[gid * 4 + 2],
-            quats[gid * 4 + 3]}; // w,x,y,z quaternion
-        quat = glm::normalize(quat);
+        const float qw = quats[gid * 4 + 0];
+        const float qx = quats[gid * 4 + 1];
+        const float qy = quats[gid * 4 + 2];
+        const float qz = quats[gid * 4 + 3];
+        // MRNF soft-deletes rows by zeroing rotation_raw; match compute_near_zero_rotation_mask (1e-8)
+        // and reject non-finite quaternions before glm::normalize would map zero to identity.
+        const float q_norm2 = qw * qw + qx * qx + qy * qy + qz * qz;
+        if (!(q_norm2 >= 1e-8f) || !isfinite(q_norm2)) {
+            write_culled();
+            return;
+        }
+        const float q_inv_norm = rsqrtf(q_norm2);
+        const glm::fquat quat = glm::fquat{
+            qw * q_inv_norm,
+            qx * q_inv_norm,
+            qy * q_inv_norm,
+            qz * q_inv_norm}; // w,x,y,z quaternion
 
         // transform Gaussian center to camera space
         const vec3 mean_c = glm::rotate(shutter_pose.q, mean) + shutter_pose.t;
@@ -300,7 +311,11 @@ namespace gsplat_lfs {
         float extend = 3.33f;
         if (opacities != nullptr) {
             float opacity = activated_opacity(opacities[gid]);
-            opacity *= compensation;
+            // Only attenuate culling/bounds opacity when the mip filter is enabled; unfiltered GUT
+            // evaluates raw opacity directly along pixel rays while keeping the blurred 2D footprint.
+            if (calc_mip) {
+                opacity *= compensation;
+            }
             if (opacity < ALPHA_THRESHOLD) {
                 write_culled();
                 return;

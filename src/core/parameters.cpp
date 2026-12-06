@@ -567,6 +567,13 @@ namespace lfs::core {
             template <typename Scale>
             void scale_schedule(OptimizationParameters& p, Scale scale) {
                 const auto interval = [&](size_t v) { return std::max<size_t>(1, scale(v)); };
+                const auto scale_nonnegative_int = [&](int& field) {
+                    if (field < 0)
+                        return;
+                    const size_t scaled = scale(static_cast<size_t>(field));
+                    field = static_cast<int>(std::min<size_t>(
+                        scaled, static_cast<size_t>(std::numeric_limits<int>::max())));
+                };
                 p.iterations = scale(p.iterations);
                 p.start_refine = scale(p.start_refine);
                 p.stop_refine = scale(p.stop_refine);
@@ -576,6 +583,9 @@ namespace lfs::core {
                 p.sh_degree_interval = interval(p.sh_degree_interval);
                 p.grow_until_iter = scale(p.grow_until_iter);
                 p.color_variance_warmup_iters = scale(p.color_variance_warmup_iters);
+                scale_nonnegative_int(p.sb_start_iter);
+                scale_nonnegative_int(p.exposure_correction_grid_start_iter);
+                scale_nonnegative_int(p.ppisp_warmup_steps);
                 for (auto* steps : {&p.eval_steps, &p.save_steps}) {
                     std::set<size_t> unique;
                     for (const size_t step : *steps) {
@@ -1203,11 +1213,20 @@ namespace lfs::core {
 
         std::optional<std::string> TrainingParameters::mrnf_iteration_warning() const {
             const auto& opt = optimization;
-            if (!cli_iterations_set || !is_mrnf_strategy(opt.strategy) ||
-                opt.iterations >= opt.stop_refine || opt.start_refine >= opt.stop_refine)
+            if (!is_mrnf_strategy(opt.strategy) || opt.colors_only)
                 return std::nullopt;
-            return std::format("--iter {} ends before MRNF's refinement cutoff. The configured growth cutoff is {} "
-                               "and refinement cutoff is {}. Use --steps-scaler to scale the whole schedule.",
+            const bool refine_active = opt.start_refine < opt.stop_refine;
+            const bool refine_exceeds = refine_active && opt.iterations < opt.stop_refine;
+            const bool growth_exceeds = opt.grow_until_iter > 0 && opt.iterations < opt.grow_until_iter;
+            if (!refine_exceeds && !growth_exceeds)
+                return std::nullopt;
+            if (cli_iterations_set) {
+                return std::format("--iter {} ends before MRNF's schedule cutoff. The configured growth cutoff is {} "
+                                   "and refinement cutoff is {}. Use --steps-scaler to scale the whole schedule.",
+                                   opt.iterations, opt.grow_until_iter, opt.stop_refine);
+            }
+            return std::format("iterations ({}) ends before MRNF's schedule cutoff (grow_until_iter={}, "
+                               "stop_refine={}). Scale the schedule with steps_scaler or enable linked schedule scaling.",
                                opt.iterations, opt.grow_until_iter, opt.stop_refine);
         }
 

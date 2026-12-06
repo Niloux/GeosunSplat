@@ -701,6 +701,9 @@ namespace lfs::training {
             step_param(ParamType::SbParams, iteration, false);
             auto& sb = splat_data_.sb_params();
             if (sb.is_valid() && sb.numel() > 0) {
+                if (gut_cfg.blend_peak != nullptr) {
+                    lfs::core::waitForCUDAStream(sb.stream(), lfs::core::getCurrentCUDAStream());
+                }
                 const float sb_lr = static_cast<float>(get_param_lr(ParamType::SbParams));
                 kernels::launch_gut_sb_post_step(
                     sb.ptr<float>(),

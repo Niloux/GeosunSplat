@@ -2921,10 +2921,21 @@ namespace lfs::training {
             _optimizer->step(iter);
             _optimizer->zero_grad(iter);
             if (_step_blend_peak.is_valid() && _step_blend_peak.numel() > 0) {
-                const cudaStream_t s = _splat_data->scaling_raw().stream();
-                _step_blend_peak.sync_to_stream(s);
+                const cudaStream_t clear_stream = lfs::core::getCurrentCUDAStream();
+                _step_blend_peak.set_stream(clear_stream);
+                if (_splat_data->means().is_valid()) {
+                    lfs::core::waitForCUDAStream(clear_stream, _splat_data->means().stream());
+                }
+                if (_splat_data->scaling_raw().is_valid()) {
+                    lfs::core::waitForCUDAStream(clear_stream, _splat_data->scaling_raw().stream());
+                }
+                if (_splat_data->opacity_raw().is_valid()) {
+                    lfs::core::waitForCUDAStream(clear_stream, _splat_data->opacity_raw().stream());
+                }
+                if (_splat_data->has_spherical_beta() && _splat_data->sb_params().is_valid()) {
+                    lfs::core::waitForCUDAStream(clear_stream, _splat_data->sb_params().stream());
+                }
                 _step_blend_peak.zero_();
-                _step_blend_peak.set_stream(s);
             }
 
             _mean_lr_unscaled *= _mean_lr_gamma;

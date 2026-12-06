@@ -48,6 +48,11 @@ namespace lfs::gui {
         bool steps_synced_ = false;
         size_t last_eval_hash_ = 0;
         size_t last_save_hash_ = 0;
+        bool link_schedule_to_iterations_ = true;
+        bool editing_iterations_ = false;
+        int iterations_draft_ = 30000;
+        bool editing_steps_scaler_ = false;
+        float steps_scaler_draft_ = 1.0f;
     };
 
 } // namespace lfs::gui

@@ -335,12 +335,13 @@ namespace fast_lfs::optimizer::kernels::adam {
                     const float s1 = param[3 * prim + 1];
                     const float s2 = param[3 * prim + 2];
                     if (gut_reg.log_scale_weight > 0.0f) {
+                        constexpr float kLogScaleRegFloor = -27.631021f; // log(1e-12f), matches MRNF decay floor
                         const float coef = gut_reg.log_scale_weight / (3.0f * static_cast<float>(n_prims));
-                        if (s0 > -40.0f)
+                        if (s0 > kLogScaleRegFloor)
                             extra_grad[0] += coef;
-                        if (s1 > -40.0f)
+                        if (s1 > kLogScaleRegFloor)
                             extra_grad[1] += coef;
-                        if (s2 > -40.0f)
+                        if (s2 > kLogScaleRegFloor)
                             extra_grad[2] += coef;
                     }
                     if (gut_reg.erank_weight > 0.0f) {

@@ -117,12 +117,13 @@ namespace lfs::training::kernels {
             if (i < n) {
                 const bool apply_shape = !shape.blend_peak || shape.blend_peak[i] > 0.0f;
                 if (apply_shape && shape.log_scale_weight > 0.0f) {
+                    constexpr float kLogScaleRegFloor = -27.631021f; // log(1e-12f), matches MRNF decay floor
                     const float coef = shape.log_scale_weight / (3.0f * static_cast<float>(n));
                     for (int axis = 0; axis < 3; ++axis) {
                         const int offset = 3 * i + axis;
                         const float scale = log_scales[offset];
-                        scale_loss += coef * fmaxf(scale, -40.0f);
-                        if (scale > -40.0f)
+                        scale_loss += coef * fmaxf(scale, kLogScaleRegFloor);
+                        if (scale > kLogScaleRegFloor)
                             scales_grad[offset] += coef;
                     }
                 }

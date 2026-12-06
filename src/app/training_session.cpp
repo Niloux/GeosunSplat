@@ -178,6 +178,15 @@ namespace lfs::app {
             return false;
         }
 
+        loaded->optimization.apply_step_scaling();
+        if (const std::string err = loaded->validate(); !err.empty()) {
+            error_out = err;
+            LOG_ERROR("Invalid scaled config '{}': {}", lfs::core::path_to_utf8(path), error_out);
+            return false;
+        }
+        loaded->cli_iterations_set = false;
+        loaded->cli_step_values_set = false;
+
         params_ = std::move(*loaded);
         params_.optimization.gut = true;
         params_.optimization.pose_opt = false;
@@ -247,6 +256,16 @@ namespace lfs::app {
                       lfs::core::path_to_utf8(trainer_cfg), error_out);
             return false;
         }
+
+        loaded->optimization.apply_step_scaling();
+        if (const std::string err = loaded->validate(); !err.empty()) {
+            error_out = err;
+            LOG_ERROR("Invalid scaled dataset config '{}': {}",
+                      lfs::core::path_to_utf8(trainer_cfg), error_out);
+            return false;
+        }
+        loaded->cli_iterations_set = false;
+        loaded->cli_step_values_set = false;
 
         params_ = std::move(*loaded);
         params_.optimization.gut = true;

@@ -16,6 +16,7 @@
 #include <cfloat>
 #include <cmath>
 #include <cstdio>
+#include <format>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -275,6 +276,10 @@ namespace lfs::gui {
             last_save_hash_ = sh;
         }
         steps_synced_ = true;
+        if (lock_training_params) {
+            editing_iterations_ = false;
+            editing_steps_scaler_ = false;
+        }
 
         // Top bar: search box + "仅已改" toggle
         ImGui::Spacing();
@@ -330,6 +335,12 @@ namespace lfs::gui {
         } else if (needs_dataset_reload) {
             drawNoticeBanner("加载期参数已变更，点击「开始训练」时将自动重新加载数据集",
                              theme::colors::kInfo, IM_COL32(56, 189, 248, 24), dpi_scale);
+        }
+        if (params.mrnf_iteration_warning().has_value()) {
+            const std::string warn_text = std::format(
+                "MRNF 调度步数超出总迭代数（迭代 {}，生长截止 {}，加密截止 {}），训练结束前无法完成拓扑冻结与后期精修，建议开启「联动缩放调度」或调整步数缩放系数。",
+                opt.iterations, opt.grow_until_iter, opt.stop_refine);
+            drawNoticeBanner(warn_text.c_str(), theme::colors::kWarning, IM_COL32(245, 165, 36, 26), dpi_scale);
         }
 
         const std::string query = toLower(search_buf_);
@@ -453,8 +464,44 @@ namespace lfs::gui {
             floatDiff(opt.bg_color[1], def_opt.bg_color[1]) ||
             floatDiff(opt.bg_color[2], def_opt.bg_color[2]);
 
+        auto applyLinkedIterations = [&](const size_t target) {
+            if (target == opt.iterations)
+                return;
+            if (link_schedule_to_iterations_ && opt.iterations > 0) {
+                try {
+                    auto candidate = opt.scaled_to_iterations(target);
+                    candidate.image_count_scaler = 1.0f;
+                    if (candidate.validate().empty()) {
+                        opt = std::move(candidate);
+                        steps_synced_ = false;
+                        return;
+                    }
+                } catch (const std::exception&) {
+                }
+            }
+            opt.iterations = target;
+        };
+
+        auto applyStepsScaler = [&](const float raw_scaler) {
+            if (!std::isfinite(raw_scaler) || raw_scaler <= 0.0f)
+                return;
+            const float clamped = std::clamp(raw_scaler, 0.01f, 100.0f);
+            const float old_scaler = opt.steps_scaler > 0.0f ? opt.steps_scaler : 1.0f;
+            if (!floatDiff(clamped, old_scaler))
+                return;
+            auto candidate = opt;
+            candidate.scale_steps(clamped / old_scaler);
+            candidate.steps_scaler = clamped;
+            candidate.image_count_scaler = 1.0f;
+            if (candidate.validate().empty()) {
+                opt = std::move(candidate);
+                steps_synced_ = false;
+            }
+        };
+
         if (beginSection("##SecCore", "核心设置", true, {
                 {"总迭代数", "iterations", opt.iterations != def_opt.iterations},
+                {"联动缩放调度", "link_schedule iterations steps_scaler", !link_schedule_to_iterations_},
                 {"优化策略", "strategy mrnf mcmc", strategy_mod},
                 {"最大点数", "max_cap", opt.max_cap != def_opt.max_cap},
                 {"SH 阶数", "sh_degree", opt.sh_degree != def_opt.sh_degree},
@@ -469,12 +516,30 @@ namespace lfs::gui {
             beginPropTable("##TblCore")) {
             propRow("总迭代数", "iterations", "训练总步数 (100 ~ 300000)",
                     opt.iterations != def_opt.iterations,
-                    [&]() { opt.iterations = def_opt.iterations; },
                     [&]() {
-                        int iters = static_cast<int>(opt.iterations);
-                        if (ImGui::DragInt("##iterations", &iters, 200.0f, 100, 300000))
-                            opt.iterations = static_cast<size_t>(std::clamp(iters, 100, 300000));
+                        editing_iterations_ = false;
+                        applyLinkedIterations(def_opt.iterations);
+                    },
+                    [&]() {
+                        if (!editing_iterations_) {
+                            iterations_draft_ = static_cast<int>(std::clamp<size_t>(opt.iterations, 100, 300000));
+                        }
+                        ImGui::DragInt("##iterations", &iterations_draft_, 200.0f, 100, 300000);
+                        if (ImGui::IsItemActivated()) {
+                            editing_iterations_ = true;
+                        }
+                        if (ImGui::IsItemDeactivatedAfterEdit()) {
+                            applyLinkedIterations(static_cast<size_t>(std::clamp(iterations_draft_, 100, 300000)));
+                            editing_iterations_ = false;
+                        } else if (ImGui::IsItemDeactivated()) {
+                            editing_iterations_ = false;
+                        }
                     });
+            childRow("联动缩放调度", "link_schedule iterations steps_scaler",
+                     "修改总迭代数时，按比例同步缩放加密、生长、SB/曝光起始与评估保存等调度步数",
+                     !link_schedule_to_iterations_,
+                     [&]() { link_schedule_to_iterations_ = true; },
+                     [&]() { theme::toggleSwitch("##link_schedule", &link_schedule_to_iterations_); });
             propRow("优化策略", "strategy mrnf mcmc", "高斯加密与剪枝策略 (mrnf / mcmc)",
                     strategy_mod,
                     [&]() { opt.strategy = app_def.optimization.strategy; },
@@ -1556,8 +1621,25 @@ namespace lfs::gui {
                     [&]() { theme::toggleSwitch("##keep_all_checkpoints", &opt.keep_all_checkpoints); });
             propRow("步数缩放系数", "steps_scaler", "按比例整体缩放加密与评估调度步数",
                     floatDiff(opt.steps_scaler, def_opt.steps_scaler),
-                    [&]() { opt.steps_scaler = def_opt.steps_scaler; },
-                    [&]() { ImGui::InputFloat("##steps_scaler", &opt.steps_scaler, 0.0f, 0.0f, "%.2f"); });
+                    [&]() {
+                        editing_steps_scaler_ = false;
+                        applyStepsScaler(def_opt.steps_scaler);
+                    },
+                    [&]() {
+                        if (!editing_steps_scaler_) {
+                            steps_scaler_draft_ = opt.steps_scaler;
+                        }
+                        ImGui::InputFloat("##steps_scaler", &steps_scaler_draft_, 0.0f, 0.0f, "%.2f");
+                        if (ImGui::IsItemActivated()) {
+                            editing_steps_scaler_ = true;
+                        }
+                        if (ImGui::IsItemDeactivatedAfterEdit()) {
+                            applyStepsScaler(steps_scaler_draft_);
+                            editing_steps_scaler_ = false;
+                        } else if (ImGui::IsItemDeactivated()) {
+                            editing_steps_scaler_ = false;
+                        }
+                    });
             propRow("启用稀疏化 (POPSpa)", "enable_sparsity", "启用 POPSpa 高斯点数压缩稀疏化",
                     opt.enable_sparsity != def_opt.enable_sparsity,
                     [&]() { opt.enable_sparsity = def_opt.enable_sparsity; },
@@ -1619,6 +1701,8 @@ namespace lfs::gui {
                 render_settings.mip_filter = opt.mip_filter;
                 nav_dirty_out = true;
                 steps_synced_ = false;
+                editing_iterations_ = false;
+                editing_steps_scaler_ = false;
                 ImGui::CloseCurrentPopup();
             }
             theme::popButtonColors();

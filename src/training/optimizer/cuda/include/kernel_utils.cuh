@@ -591,7 +591,8 @@ namespace fast_lfs::rasterization::kernels {
             return 0.0f;
         if constexpr (RUNTIME_LOG_SCALE) {
             if (fused_adam.scale_reg_log) {
-                if (param.param[element_idx] <= -40.0f)
+                constexpr float kLogScaleRegFloor = -27.631021f; // log(1e-12f), matches MRNF decay floor
+                if (param.param[element_idx] <= kLogScaleRegFloor)
                     return 0.0f;
                 return fused_adam.scale_reg_weight * 0.01f /
                        (static_cast<float>(param.n_elements) * fused_adam.scale_reg_normalizer);
