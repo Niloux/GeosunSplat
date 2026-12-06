@@ -17,6 +17,8 @@
 #include "lfs/kernels/ssim.cuh"
 #include "masked_ssim_reference.hpp"
 #include "training/kernels/grad_alpha.hpp"
+#include "training/kernels/gradient_residual.hpp"
+#include "training/kernels/image_kernels.hpp"
 #include "training/losses/photometric_loss.hpp"
 #include <cmath>
 #include <cuda_runtime.h>
@@ -995,4 +997,101 @@ TEST_F(MaskedFusedL1SSIMTest, MutualSaturationMaskZeroesOnlyJointHighlights) {
     auto grad = masked_fused_l1_ssim_backward(ctx, ws);
     EXPECT_FLOAT_EQ(loss.item<float>(), 0.0f);
     EXPECT_FLOAT_EQ(grad.abs().max().item<float>(), 0.0f);
+}
+
+TEST_F(FusedL1SSIMTest, DecoupledRawGradientRespectsFrameScale) {
+    const auto corrected = Tensor::rand({1, 3, 48, 64}, Device::CUDA);
+    const auto raw = Tensor::rand({1, 3, 48, 64}, Device::CUDA);
+    const auto gt = Tensor::rand({1, 3, 48, 64}, Device::CUDA);
+    const auto mask = Tensor::rand({48, 64}, Device::CUDA) + 0.1f;
+
+    auto verify_raw_scale = [&](DecoupledRawGradient raw_grad) {
+        auto full = Tensor::zeros_like(raw);
+        compute_decoupled_raw_gradient(raw_grad, full);
+        const auto full_vec = full.cpu().to_vector();
+
+        raw_grad.scale = 0.5f;
+        auto half_computed = Tensor::full(raw.shape(), 9.0f, Device::CUDA);
+        compute_decoupled_raw_gradient(raw_grad, half_computed);
+        const auto half_vec = half_computed.cpu().to_vector();
+        ASSERT_EQ(half_vec.size(), full_vec.size());
+        for (size_t i = 0; i < full_vec.size(); ++i) {
+            EXPECT_NEAR(half_vec[i], 0.5f * full_vec[i], 1e-5f);
+        }
+
+        const auto base = Tensor::full(raw.shape(), 0.25f, Device::CUDA);
+        auto half_accum = base.clone();
+        accumulate_decoupled_raw_gradient(raw_grad, half_accum);
+        const auto half_accum_vec = half_accum.cpu().to_vector();
+        for (size_t i = 0; i < full_vec.size(); ++i) {
+            EXPECT_NEAR(half_accum_vec[i], 0.25f + 0.5f * full_vec[i], 1e-5f);
+        }
+
+        raw_grad.scale = 0.0f;
+        auto zero_computed = Tensor::full(raw.shape(), 7.0f, Device::CUDA);
+        compute_decoupled_raw_gradient(raw_grad, zero_computed);
+        EXPECT_FLOAT_EQ(zero_computed.abs().max().item<float>(), 0.0f);
+
+        auto zero_accum = base.clone();
+        accumulate_decoupled_raw_gradient(raw_grad, zero_accum);
+        EXPECT_EQ(zero_accum.cpu().to_vector(), base.cpu().to_vector());
+    };
+
+    {
+        DecoupledFusedL1SSIMWorkspace workspace;
+        auto [loss, ctx] = decoupled_fused_l1_ssim_forward(corrected, raw, gt, 0.2f, workspace, true);
+        (void)loss;
+        auto raw_grad = decoupled_raw_gradient(ctx);
+        verify_raw_scale(raw_grad);
+
+        auto precomputed = Tensor::zeros_like(raw);
+        compute_decoupled_raw_gradient(raw_grad, precomputed);
+        raw_grad.precomputed = precomputed;
+        verify_raw_scale(raw_grad);
+    }
+
+    {
+        MaskedDecoupledFusedL1SSIMWorkspace masked_workspace;
+        auto [loss, ctx] =
+            masked_decoupled_fused_l1_ssim_forward(corrected, raw, gt, mask, 0.2f, masked_workspace);
+        (void)loss;
+        auto raw_grad = decoupled_raw_gradient(ctx);
+        verify_raw_scale(raw_grad);
+
+        auto precomputed = Tensor::zeros_like(raw);
+        compute_decoupled_raw_gradient(raw_grad, precomputed);
+        raw_grad.precomputed = precomputed;
+        verify_raw_scale(raw_grad);
+    }
+
+    // Verify gradient residual scales linearly with frame-scaled weight and MRNF normalization preserves post-scale.
+    {
+        GradientResidualWorkspace res_ws;
+        auto img3 = raw.squeeze(0);
+        auto gt3 = gt.squeeze(0);
+        auto grad_full = Tensor::zeros_like(img3);
+        const float loss_full =
+            gradient_residual_loss_gradient(img3, gt3, mask, grad_full, 0.4f, res_ws).item<float>();
+
+        auto grad_half = Tensor::zeros_like(img3);
+        const float loss_half =
+            gradient_residual_loss_gradient(img3, gt3, mask, grad_half, 0.2f, res_ws).item<float>();
+
+        EXPECT_NEAR(loss_half, 0.5f * loss_full, 1e-6f);
+        const auto gf = grad_full.cpu().to_vector();
+        const auto gh = grad_half.cpu().to_vector();
+        ASSERT_EQ(gf.size(), gh.size());
+        for (size_t i = 0; i < gf.size(); ++i) {
+            EXPECT_NEAR(gh[i], 0.5f * gf[i], 1e-6f);
+        }
+    }
+
+    {
+        auto error_map = Tensor::rand({48, 64}, Device::CUDA) + 0.1f;
+        const auto map_mean = error_map.mean();
+        lfs::core::pin_operands({&error_map, &map_mean});
+        launch_normalize_by_device_scalar(error_map.ptr<float>(), error_map.numel(), map_mean.ptr<float>(), 1e-6f);
+        error_map.mul_(0.5f);
+        EXPECT_NEAR(error_map.mean().item<float>(), 0.5f, 1e-5f);
+    }
 }

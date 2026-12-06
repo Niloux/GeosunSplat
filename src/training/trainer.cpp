@@ -605,6 +605,33 @@ namespace lfs::training {
                    weight.device() == lfs::core::Device::CUDA && weight.is_contiguous();
         }
 
+        [[nodiscard]] float resolve_frame_photometric_weight(const std::optional<float> frame_weight_sidecar) {
+            if (!frame_weight_sidecar.has_value())
+                return 1.0f;
+            const float weight = std::clamp(*frame_weight_sidecar, 0.0f, 1.0f);
+            return weight < 0.9999f ? weight : 1.0f;
+        }
+
+        void scale_photometric_outputs(
+            lfs::core::Tensor& loss,
+            lfs::core::Tensor& grad_corrected,
+            std::optional<lfs::training::kernels::DecoupledRawGradient>* raw_gradient,
+            const float frame_weight) {
+            if (frame_weight >= 0.9999f)
+                return;
+            if (loss.is_valid())
+                loss.mul_(frame_weight);
+            if (grad_corrected.is_valid())
+                grad_corrected.mul_(frame_weight);
+            if (raw_gradient && raw_gradient->has_value()) {
+                auto& raw = **raw_gradient;
+                if (raw.precomputed.is_valid())
+                    raw.precomputed.mul_(frame_weight);
+                else
+                    raw.scale *= frame_weight;
+            }
+        }
+
         [[nodiscard]] const char* depth_prior_name(const kernels::DepthPriorType prior) {
             switch (prior) {
             case kernels::DepthPriorType::Disparity:
@@ -1214,7 +1241,6 @@ namespace lfs::training {
         clear_thin_structure_cache();
         gradient_residual_workspace_ = {};
         mask_preprocess_workspace_ = {};
-        photometric_robust_workspace_ = {};
     }
 
     std::optional<lfs::Error> Trainer::check_invisible_iteration(const int iter) {
@@ -2013,17 +2039,20 @@ namespace lfs::training {
         const core::Tensor& corrected, const core::Tensor& target,
         const core::Tensor& raw, const core::Tensor& pixel_weight,
         const core::param::OptimizationParameters& params, const int iteration,
-        core::Tensor& loss, core::Tensor& grad_corrected, std::optional<RawGradientResidual>& raw_residual) {
-        if (params.gradient_loss_weight == 0.0f || iteration < kernels::GRADIENT_LOSS_START_STEP)
+        core::Tensor& loss, core::Tensor& grad_corrected, std::optional<RawGradientResidual>& raw_residual,
+        const float frame_weight) {
+        const float effective_weight = params.gradient_loss_weight * frame_weight;
+        if (!(effective_weight > 0.0f) || iteration < kernels::GRADIENT_LOSS_START_STEP)
             return;
         if (raw.is_valid() && raw.numel() > 0) {
-            raw_residual = RawGradientResidual{.raw = raw, .target = target, .pixel_weight = pixel_weight};
+            raw_residual = RawGradientResidual{
+                .raw = raw, .target = target, .pixel_weight = pixel_weight, .weight = effective_weight};
             return;
         }
         if (!grad_corrected.is_valid())
             grad_corrected = core::Tensor::zeros_like(corrected);
         const auto term = kernels::gradient_residual_loss_gradient(
-            corrected, target, pixel_weight, grad_corrected, params.gradient_loss_weight,
+            corrected, target, pixel_weight, grad_corrected, effective_weight,
             gradient_residual_workspace_);
         loss = loss + term;
     }
@@ -2098,7 +2127,9 @@ namespace lfs::training {
         const lfs::core::Tensor& corrected,
         const lfs::core::Tensor& gt_image,
         const lfs::core::param::OptimizationParameters& opt_params,
-        const lfs::core::Tensor& raw_rendered, const int iteration, CalibrationCorrection* fit) {
+        const lfs::core::Tensor& raw_rendered, const int iteration, CalibrationCorrection* fit,
+        const std::optional<float> frame_weight_sidecar) {
+        const float frame_weight = resolve_frame_photometric_weight(frame_weight_sidecar);
         // With SSIM the unmasked loss uses valid padding: pixels within 5 of the edge have no term of their own.
         const int photometric_valid_padding = opt_params.lambda_dssim > 0 ? 5 : 0;
         const auto photometric_value_count = [&] {
@@ -2116,12 +2147,13 @@ namespace lfs::training {
                 corrected, use_decoupled_appearance_loss ? raw_rendered : core::Tensor{}, gt_image, core::Tensor{},
                 opt_params.lambda_dssim, blur_sigma_, photometric_loss_.arena());
             auto grad_corrected = corrected.ndim() == 3 ? result.grad_corrected.squeeze(0) : result.grad_corrected;
+            scale_photometric_outputs(result.loss, grad_corrected, &result.raw, frame_weight);
             std::optional<RawGradientResidual> raw_residual;
             if (fit)
                 fit->accumulate(corrected, grad_corrected, {}, photometric_value_count(), photometric_valid_padding,
                                 result.raw ? &*result.raw : nullptr, nullptr, loss_step_scratch_);
             add_gradient_residual(corrected, gt_image, raw_rendered, {}, opt_params, iteration, result.loss,
-                                  grad_corrected, raw_residual);
+                                  grad_corrected, raw_residual, frame_weight);
             return PhotometricLossResult{
                 .loss = result.loss,
                 .grad_corrected = grad_corrected,
@@ -2141,24 +2173,27 @@ namespace lfs::training {
             }
 
             std::optional<RawGradientResidual> raw_residual;
-            auto raw_gradient = lfs::training::kernels::decoupled_raw_gradient(ctx);
+            std::optional<lfs::training::kernels::DecoupledRawGradient> raw_gradient =
+                lfs::training::kernels::decoupled_raw_gradient(ctx);
+            scale_photometric_outputs(loss_tensor, grads.grad_corrected, &raw_gradient, frame_weight);
             if (fit) {
-                if (!raw_gradient.precomputed.is_valid() && loss_step_scratch_ && grads.grad_corrected.is_valid()) {
+                if (!raw_gradient->precomputed.is_valid() && loss_step_scratch_ && grads.grad_corrected.is_valid()) {
                     const size_t bytes = grads.grad_corrected.numel() * sizeof(float);
                     if (char* const memory = loss_step_scratch_(bytes)) {
                         auto precomputed = lfs::core::Tensor::from_blob(
                             memory, grads.grad_corrected.shape(), lfs::core::Device::CUDA,
                             lfs::core::DataType::Float32, lfs::core::getCurrentCUDAStream());
                         lfs::training::kernels::compute_decoupled_raw_gradient(
-                            raw_gradient, precomputed);
-                        raw_gradient.precomputed = std::move(precomputed);
+                            *raw_gradient, precomputed);
+                        raw_gradient->precomputed = std::move(precomputed);
+                        raw_gradient->scale = 1.0f;
                     }
                 }
                 fit->accumulate(corrected, grads.grad_corrected, {}, photometric_value_count(),
-                                photometric_valid_padding, &raw_gradient, nullptr, loss_step_scratch_);
+                                photometric_valid_padding, &*raw_gradient, nullptr, loss_step_scratch_);
             }
             add_gradient_residual(corrected, gt_image, raw_rendered, {}, opt_params, iteration,
-                                  loss_tensor, grads.grad_corrected, raw_residual);
+                                  loss_tensor, grads.grad_corrected, raw_residual, frame_weight);
             return PhotometricLossResult{
                 .loss = loss_tensor,
                 .grad_corrected = grads.grad_corrected,
@@ -2172,11 +2207,12 @@ namespace lfs::training {
             return std::unexpected(result.error());
         }
         auto [loss_tensor, ctx] = *result;
+        scale_photometric_outputs(loss_tensor, ctx.grad_image, nullptr, frame_weight);
         std::optional<RawGradientResidual> raw_residual;
         if (fit)
             fit->accumulate(corrected, ctx.grad_image, {}, photometric_value_count(), photometric_valid_padding);
         add_gradient_residual(corrected, gt_image, raw_rendered, {}, opt_params, iteration,
-                              loss_tensor, ctx.grad_image, raw_residual);
+                              loss_tensor, ctx.grad_image, raw_residual, frame_weight);
         return PhotometricLossResult{
             .loss = loss_tensor,
             .grad_corrected = ctx.grad_image,
@@ -2315,8 +2351,7 @@ namespace lfs::training {
         const auto mode = opt_params.mask_mode;
         const bool has_user_mask = mask.is_valid() && mask.numel() > 0;
         const bool has_roi_weight = roi_weight.is_valid() && roi_weight.numel() > 0;
-        const bool has_frame_blur_weight =
-            frame_weight_sidecar.has_value() && *frame_weight_sidecar < 0.9999f;
+        const float frame_weight = resolve_frame_photometric_weight(frame_weight_sidecar);
         const Tensor mask_2d =
             has_user_mask && mask.ndim() == 3 ? mask.squeeze(0) : mask;
 
@@ -2346,21 +2381,9 @@ namespace lfs::training {
             user_masks_photometric ? mask_2d : Tensor{},
             roi_weight,
             mode == param::MaskMode::SegmentAndIgnore,
-            user_masks_photometric && (normal_terms_on || has_frame_blur_weight));
+            user_masks_photometric && normal_terms_on);
 
-        Tensor effective_base_weight = base_photometric_weight;
-        if (has_frame_blur_weight) {
-            const auto robust = kernels::compute_photometric_robust_weight(
-                base_photometric_weight,
-                *frame_weight_sidecar,
-                corrected,
-                gt_image,
-                /*online_suppress=*/false,
-                photometric_robust_workspace_,
-                corrected.stream(),
-                alpha);
-            effective_base_weight = robust.loss_weight;
-        }
+        const Tensor& effective_base_weight = base_photometric_weight;
 
         Tensor photometric_weight = effective_base_weight;
         float base_denominator = 0.0f;
@@ -2436,6 +2459,8 @@ namespace lfs::training {
                 }
             }
 
+            scale_photometric_outputs(loss, grad_corrected, &raw_gradient, frame_weight);
+
             if (fit) {
                 if (raw_gradient && !raw_gradient->precomputed.is_valid() && loss_step_scratch_ &&
                     grad_corrected.is_valid()) {
@@ -2447,6 +2472,7 @@ namespace lfs::training {
                         lfs::training::kernels::compute_decoupled_raw_gradient(
                             *raw_gradient, precomputed);
                         raw_gradient->precomputed = std::move(precomputed);
+                        raw_gradient->scale = 1.0f;
                     }
                 }
                 fit->accumulate(corrected, grad_corrected, photometric_weight, mask_normalization, 0,
@@ -2477,7 +2503,8 @@ namespace lfs::training {
                 mask_regularization_loss = penalty.loss;
             }
         } else {
-            auto fallback = compute_photometric_loss_with_gradient(corrected, gt_image, opt_params, raw_rendered, iteration, fit);
+            auto fallback = compute_photometric_loss_with_gradient(
+                corrected, gt_image, opt_params, raw_rendered, iteration, fit, frame_weight_sidecar);
             if (!fallback) {
                 return std::unexpected(fallback.error());
             }
@@ -2512,7 +2539,7 @@ namespace lfs::training {
 
         if (photometric_weight.is_valid())
             add_gradient_residual(corrected, gt_image, raw_rendered, effective_base_weight,
-                                  opt_params, iteration, loss, grad_corrected, raw_residual);
+                                  opt_params, iteration, loss, grad_corrected, raw_residual, frame_weight);
 
         return MaskLossResult{
             .loss = loss,
@@ -7050,7 +7077,7 @@ namespace lfs::training {
                                     : std::optional<float>{};
                             const bool has_blur_weight =
                                 diffuse_sidecar.has_value() && *diffuse_sidecar < 0.9999f;
-                            if (use_mask || roi_weight.is_valid() || structure_map.is_valid() || has_blur_weight) {
+                            if (use_mask || roi_weight.is_valid() || structure_map.is_valid()) {
 
                                 lfs::core::Tensor mask_tile = mask;
 
@@ -7079,7 +7106,8 @@ namespace lfs::training {
                                 accum_term(loss_breakdown.mask_reg, tile_mask_regularization_loss);
                             } else {
                                 auto result = compute_photometric_loss_with_gradient(
-                                    corrected_image, gt_tile, step_params, raw_loss_input, iter, learning_fit);
+                                    corrected_image, gt_tile, step_params, raw_loss_input, iter, learning_fit,
+                                    has_blur_weight ? diffuse_sidecar : std::nullopt);
                                 if (!result) {
                                     nvtxRangePop();
                                     nvtxRangePop();
@@ -7315,7 +7343,6 @@ namespace lfs::training {
                         const bool used_masked_fused =
                             (step_params.thin_structure_weight > 0.0f || roi_weight.is_valid() ||
                              step_params.loss_saturation_threshold > 0.0f ||
-                             has_blur_weight ||
                              (use_mask &&
                               (step_params.mask_mode == lfs::core::param::MaskMode::Segment ||
                                step_params.mask_mode == lfs::core::param::MaskMode::Ignore ||
@@ -7373,7 +7400,7 @@ namespace lfs::training {
                                     sat_stream);
                                 photometric_roi_weight = sat_mask_buffer_;
                             }
-                            if (use_mask || photometric_roi_weight.is_valid() || structure_map.is_valid() || has_blur_weight) {
+                            if (use_mask || photometric_roi_weight.is_valid() || structure_map.is_valid()) {
 
                                 auto result = compute_photometric_loss_with_mask(
                                     corrected_image, gt_tile, mask_tile, photometric_roi_weight, output.alpha,
@@ -7403,7 +7430,8 @@ namespace lfs::training {
                                 accum_term(loss_breakdown.mask_reg, tile_mask_regularization_loss);
                             } else {
                                 auto result = compute_photometric_loss_with_gradient(
-                                    corrected_image, gt_tile, step_params, raw_loss_input, iter, learning_fit);
+                                    corrected_image, gt_tile, step_params, raw_loss_input, iter, learning_fit,
+                                    has_blur_weight ? diffuse_sidecar : std::nullopt);
                                 if (!result) {
                                     nvtxRangePop();
                                     nvtxRangePop();
@@ -8227,10 +8255,6 @@ namespace lfs::training {
                             }
                         }
 
-                        if (tile_error_map.is_valid() && has_blur_weight) {
-                            tile_error_map.mul_(*diffuse_sidecar);
-                        }
-
                         // Growth credit follows the ROI pixel weights, so splats grow where the crop
                         // box is seen, including the background behind it, not where pixels are ignored.
                         if (tile_error_map.is_valid() && roi_weight.is_valid() &&
@@ -8253,6 +8277,10 @@ namespace lfs::training {
                             lfs::training::kernels::launch_normalize_by_device_scalar(
                                 tile_error_map.ptr<float>(), tile_error_map.numel(),
                                 map_mean.ptr<float>(), 1e-6f);
+                        }
+
+                        if (tile_error_map.is_valid() && has_blur_weight) {
+                            tile_error_map.mul_(std::clamp(*diffuse_sidecar, 0.0f, 1.0f));
                         }
 
                         if (live_vram_profiler_enabled()) {
@@ -8329,7 +8357,7 @@ namespace lfs::training {
                                     const auto residual_loss = kernels::gradient_residual_loss_gradient(
                                         tile_raw_residual->raw, tile_raw_residual->target,
                                         tile_raw_residual->pixel_weight, raw_ppisp_grad,
-                                        step_params.gradient_loss_weight,
+                                        tile_raw_residual->weight,
                                         gradient_residual_workspace_);
                                     loss_tensor_gpu = loss_tensor_gpu + residual_loss;
                                     accum_term(loss_breakdown.grad_res, residual_loss);
@@ -8375,7 +8403,7 @@ namespace lfs::training {
                             const auto residual_loss = kernels::gradient_residual_loss_gradient(
                                 tile_raw_residual->raw, tile_raw_residual->target,
                                 tile_raw_residual->pixel_weight, raster_grad,
-                                step_params.gradient_loss_weight,
+                                tile_raw_residual->weight,
                                 gradient_residual_workspace_);
                             loss_tensor_gpu = loss_tensor_gpu + residual_loss;
                             accum_term(loss_breakdown.grad_res, residual_loss);

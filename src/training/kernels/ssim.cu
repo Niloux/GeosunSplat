@@ -1467,11 +1467,13 @@ namespace {
         float* __restrict__ dL_dimg1,
         const __half* __restrict__ dm_dmu1,
         const __half* __restrict__ dm_dsigma1_sq,
-        const __half* __restrict__ dm_dsigma12) {
+        const __half* __restrict__ dm_dsigma12,
+        float grad_scale = 1.0f) {
 
         if (mask_sum != nullptr) {
             inv_mask_sum = 1.0f / *mask_sum;
         }
+        inv_mask_sum *= grad_scale;
         auto block = cg::this_thread_block();
         const int pix_y = block.group_index().y * BLOCK_Y + block.thread_index().y;
         const int pix_x = block.group_index().x * BLOCK_X + block.thread_index().x;
@@ -2779,10 +2781,18 @@ namespace lfs::training::kernels {
     }
 
     namespace {
-        __global__ void add_gradient_kernel(float* __restrict__ dst, const float* __restrict__ src, const size_t n) {
+        __global__ void add_gradient_kernel(float* __restrict__ dst, const float* __restrict__ src, const size_t n,
+                                            const float scale) {
             const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
             if (idx < n)
-                dst[idx] += src[idx];
+                dst[idx] += src[idx] * scale;
+        }
+
+        __global__ void copy_scaled_gradient_kernel(float* __restrict__ dst, const float* __restrict__ src,
+                                                    const size_t n, const float scale) {
+            const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+            if (idx < n)
+                dst[idx] = src[idx] * scale;
         }
 
         template <bool Accumulate>
@@ -2811,7 +2821,8 @@ namespace lfs::training::kernels {
                                 grad_image.ptr<float>(),
                                 raw.raw_dm_dmu1.ptr<__half>(),
                                 raw.raw_dm_dsigma1_sq.ptr<__half>(),
-                                raw.raw_dm_dsigma12.ptr<__half>());
+                                raw.raw_dm_dsigma12.ptr<__half>(),
+                                raw.scale);
                         LFS_CUDA_LAUNCH_CHECK(lfs::core::getCurrentCUDAStream(), "training.ssim.masked_decoupled_raw_backward");
                     });
                 });
@@ -2825,7 +2836,7 @@ namespace lfs::training::kernels {
                 grad_w = grad_w > 10 ? grad_w - 10 : grad_w;
             }
             const size_t numel = N * C * grad_h * grad_w;
-            const float grad_per_pixel = 1.0f / static_cast<float>(numel);
+            const float grad_per_pixel = raw.scale / static_cast<float>(numel);
 
             dispatch_target_ptr(raw.gt_img, [&](auto* gt_ptr) {
                 using TargetT = std::remove_cv_t<std::remove_pointer_t<decltype(gt_ptr)>>;
@@ -2844,28 +2855,45 @@ namespace lfs::training::kernels {
     } // namespace
 
     void compute_decoupled_raw_gradient(const DecoupledRawGradient& raw, lfs::core::Tensor& grad_out) {
+        LFS_ASSERT(std::isfinite(raw.scale) && raw.scale >= 0.0f);
         LFS_ASSERT(grad_out.is_contiguous() && grad_out.dtype() == lfs::core::DataType::Float32 &&
                    grad_out.numel() == raw.raw_img.numel());
+        if (raw.scale == 0.0f) {
+            LFS_CUDA_CHECK(cudaMemsetAsync(
+                grad_out.ptr<float>(), 0, grad_out.numel() * sizeof(float), lfs::core::getCurrentCUDAStream()));
+            return;
+        }
         if (raw.precomputed.is_valid()) {
             LFS_ASSERT(raw.precomputed.is_contiguous() && raw.precomputed.dtype() == lfs::core::DataType::Float32 &&
                        raw.precomputed.numel() == grad_out.numel() &&
                        raw.precomputed.data_ptr() != grad_out.data_ptr());
-            grad_out.copy_from(raw.precomputed);
+            if (raw.scale == 1.0f) {
+                grad_out.copy_from(raw.precomputed);
+            } else {
+                const size_t n = grad_out.numel();
+                const auto stream = lfs::core::getCurrentCUDAStream();
+                copy_scaled_gradient_kernel<<<static_cast<unsigned>((n + 255) / 256), 256, 0, stream>>>(
+                    grad_out.ptr<float>(), raw.precomputed.ptr<float>(), n, raw.scale);
+                LFS_CUDA_LAUNCH_CHECK(stream, "training.ssim.decoupled_raw_precomputed_copy");
+            }
             return;
         }
         dispatch_decoupled_raw_gradient</*Accumulate=*/false>(raw, grad_out);
     }
 
     void accumulate_decoupled_raw_gradient(const DecoupledRawGradient& raw, lfs::core::Tensor& grad_image) {
+        LFS_ASSERT(std::isfinite(raw.scale) && raw.scale >= 0.0f);
         LFS_ASSERT(grad_image.is_contiguous() && grad_image.dtype() == lfs::core::DataType::Float32 &&
                    grad_image.numel() == raw.raw_img.numel());
+        if (raw.scale == 0.0f)
+            return;
         if (raw.precomputed.is_valid()) {
             LFS_ASSERT(raw.precomputed.is_contiguous() && raw.precomputed.dtype() == lfs::core::DataType::Float32 &&
                        raw.precomputed.numel() == grad_image.numel());
             const size_t n = grad_image.numel();
             const auto stream = lfs::core::getCurrentCUDAStream();
             add_gradient_kernel<<<static_cast<unsigned>((n + 255) / 256), 256, 0, stream>>>(
-                grad_image.ptr<float>(), raw.precomputed.ptr<float>(), n);
+                grad_image.ptr<float>(), raw.precomputed.ptr<float>(), n, raw.scale);
             LFS_CUDA_LAUNCH_CHECK(stream, "training.ssim.decoupled_raw_precomputed");
             return;
         }

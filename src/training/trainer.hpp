@@ -23,7 +23,6 @@
 #include "io/sidecar_discovery.hpp"
 #include "kernels/depth_loss.hpp"
 #include "kernels/gradient_residual.hpp"
-#include "kernels/photometric_robust_weight.hpp"
 #include "kernels/thin_structure.hpp"
 #include "las_prior_sidecar.hpp"
 #include "lfs/kernels/ssim.cuh"
@@ -508,6 +507,7 @@ namespace lfs::training {
             lfs::core::Tensor raw;
             lfs::core::Tensor target;
             lfs::core::Tensor pixel_weight;
+            float weight = 0.0f;
         };
 
         struct PhotometricLossResult {
@@ -529,13 +529,15 @@ namespace lfs::training {
             const lfs::core::Tensor& gt_image,
             const lfs::core::param::OptimizationParameters& opt_params,
             const lfs::core::Tensor& raw_rendered,
-            int iteration = 0, CalibrationCorrection* fit = nullptr);
+            int iteration = 0, CalibrationCorrection* fit = nullptr,
+            std::optional<float> frame_weight_sidecar = std::nullopt);
 
         void add_gradient_residual(
             const core::Tensor& corrected, const core::Tensor& target,
             const core::Tensor& raw, const core::Tensor& pixel_weight,
             const core::param::OptimizationParameters& params, int iteration,
-            core::Tensor& loss, core::Tensor& grad_corrected, std::optional<RawGradientResidual>& raw_residual);
+            core::Tensor& loss, core::Tensor& grad_corrected, std::optional<RawGradientResidual>& raw_residual,
+            float frame_weight = 1.0f);
 
         struct MaskLossResult {
             lfs::core::Tensor loss;
@@ -869,7 +871,6 @@ namespace lfs::training {
         // (fused kernels; grow-only for allocation-free steady state when masks/ROI on).
         lfs::training::losses::MaskPreprocessWorkspace mask_preprocess_workspace_;
         PhotometricWeightsSidecar photometric_weights_;
-        kernels::PhotometricRobustWorkspace photometric_robust_workspace_;
         bool empty_ignore_mask_warned_ = false;
         // The ignore-mask warning reads a view's loss normalization through this pinned slot
         // on a later step, so the loss never waits for it.

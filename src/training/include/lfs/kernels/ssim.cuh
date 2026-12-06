@@ -211,6 +211,7 @@ namespace lfs::training::kernels {
         bool apply_valid_padding = true;
         // When valid, the gradient itself, added as is (the blur-tolerant SSIM forms it in its own pass).
         lfs::core::Tensor precomputed;
+        float scale = 1.0f;
     };
 
     struct DecoupledFusedL1SSIMWorkspace {
