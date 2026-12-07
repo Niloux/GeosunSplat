@@ -459,9 +459,12 @@ namespace lfs::training {
             lfs::core::Camera& camera, const lfs::core::param::OptimizationParameters& opt);
         // The learned sky behind `camera`. With a segment mask its kept pixels show the random background of
         // `iteration` instead, which keeps the object from turning transparent.
-        lfs::core::Tensor get_skybox_background_for_camera(const lfs::core::Camera& camera, int iteration,
-                                                           const BackgroundSHMask* mask,
-                                                           float kept_bg_power = 1.0f);
+        lfs::core::Tensor get_skybox_background_for_camera(
+            const lfs::core::Camera& camera, int iteration,
+            const BackgroundSHMask* mask,
+            float kept_bg_power = 1.0f,
+            const lfs::core::param::OptimizationParameters* step_params = nullptr,
+            const lfs::core::Tensor& target_image = {});
 
         // Protected method for processing a single training step
         [[nodiscard]] lfs::Result<StepDisposition> train_step(
@@ -740,6 +743,7 @@ namespace lfs::training {
         // --bg-mode skybox: the learned sky and its reusable [3, H, W] renders for training and evaluation.
         std::unique_ptr<BackgroundSH> skybox_;
         lfs::core::Tensor skybox_bg_buffer_{};
+        lfs::core::Tensor skybox_sky_like_kept_mask_{};
         lfs::core::Tensor eval_skybox_bg_buffer_{};
         lfs::core::Tensor skybox_black_bg_{};
         mutable std::mutex skybox_snapshot_mutex_;

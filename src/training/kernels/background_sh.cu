@@ -101,11 +101,10 @@ namespace lfs::training::kernels {
             return false;
         }
 
-        // Unit world direction of the ray through pixel idx and the basis there.
+        // Unit world direction of the ray through pixel idx.
         // Returns false when distorted unprojection failed to converge (out-of-FOV corner).
-        template <int Degree>
-        __device__ __forceinline__ bool pixel_basis_and_dir(const BackgroundShCamera& camera, const float* w2c,
-                                                            const size_t idx, float* basis, float* unit_world_dir) {
+        __device__ __forceinline__ bool pixel_unit_world_dir(const BackgroundShCamera& camera, const float* w2c,
+                                                             const size_t idx, float* unit_world_dir) {
             const size_t w = static_cast<size_t>(camera.width);
             const int x = static_cast<int>(idx % w);
             const int y = static_cast<int>(idx / w);
@@ -130,13 +129,19 @@ namespace lfs::training::kernels {
             float world[3];
             sky::world_direction<float>(w2c, cam, world);
             const float inv = rsqrtf(fmaxf(world[0] * world[0] + world[1] * world[1] + world[2] * world[2], 1e-20f));
-            const float wx = world[0] * inv;
-            const float wy = world[1] * inv;
-            const float wz = world[2] * inv;
-            unit_world_dir[0] = wx;
-            unit_world_dir[1] = wy;
-            unit_world_dir[2] = wz;
-            sky::eval_basis<Degree, float>(wx, wy, wz, basis);
+            unit_world_dir[0] = world[0] * inv;
+            unit_world_dir[1] = world[1] * inv;
+            unit_world_dir[2] = world[2] * inv;
+            return ray_valid;
+        }
+
+        // Unit world direction of the ray through pixel idx and the basis there.
+        // Returns false when distorted unprojection failed to converge (out-of-FOV corner).
+        template <int Degree>
+        __device__ __forceinline__ bool pixel_basis_and_dir(const BackgroundShCamera& camera, const float* w2c,
+                                                            const size_t idx, float* basis, float* unit_world_dir) {
+            const bool ray_valid = pixel_unit_world_dir(camera, w2c, idx, unit_world_dir);
+            sky::eval_basis<Degree, float>(unit_world_dir[0], unit_world_dir[1], unit_world_dir[2], basis);
             return ray_valid;
         }
 
@@ -282,6 +287,89 @@ namespace lfs::training::kernels {
                 for (int c = 0; c < 3; ++c) {
                     const size_t at = static_cast<size_t>(c) * n + idx;
                     out[at] = kept > 0.0f ? kept * kept_background[at] + (1.0f - kept) * color[c] : color[c];
+                }
+            }
+        }
+
+        __global__ void __launch_bounds__(kThreads) background_sh_apply_kept_mask_kernel(
+            const BackgroundShCamera camera,
+            const BackgroundShMask mask,
+            const float* __restrict__ kept_background,
+            const BackgroundShSkyGate sky_gate,
+            float* __restrict__ sky_bg_inout) {
+            __shared__ float shared_w2c[12];
+            for (int i = threadIdx.x; i < 12; i += blockDim.x)
+                shared_w2c[i] = camera.world_to_camera[i];
+            __syncthreads();
+
+            const size_t n = static_cast<size_t>(camera.width) * static_cast<size_t>(camera.height);
+            const size_t stride = static_cast<size_t>(blockDim.x) * static_cast<size_t>(gridDim.x);
+            const bool has_target = (sky_gate.target_image_f32 != nullptr || sky_gate.target_image_u8 != nullptr);
+            const bool gate_active = sky_gate.rms_threshold > 0.0f && has_target;
+            const float thresh_sq = sky_gate.rms_threshold * sky_gate.rms_threshold;
+
+            for (size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; idx < n; idx += stride) {
+                float kept = kept_share(mask, idx);
+                bool is_sky_like = false;
+                if (kept > 0.0f) {
+                    if (gate_active) {
+                        float world_dir[3];
+                        const bool ray_valid = pixel_unit_world_dir(camera, shared_w2c, idx, world_dir);
+                        const float el = world_dir[0] * sky_gate.sky_up[0] +
+                                         world_dir[1] * sky_gate.sky_up[1] +
+                                         world_dir[2] * sky_gate.sky_up[2];
+                        if (ray_valid && el > sky_gate.min_elevation_sin) {
+                            const float* sky_src =
+                                sky_gate.expected_sky_photo != nullptr ? sky_gate.expected_sky_photo : sky_bg_inout;
+                            const float sr = fminf(fmaxf(sky_src[0 * n + idx], 0.0f), 1.0f);
+                            const float sg = fminf(fmaxf(sky_src[1 * n + idx], 0.0f), 1.0f);
+                            const float sb = fminf(fmaxf(sky_src[2 * n + idx], 0.0f), 1.0f);
+                            if (sr * sr + sg * sg + sb * sb > 0.02f) {
+                                float gr, gg, gb;
+                                if (sky_gate.target_image_f32 != nullptr) {
+                                    gr = sky_gate.target_image_f32[0 * n + idx];
+                                    gg = sky_gate.target_image_f32[1 * n + idx];
+                                    gb = sky_gate.target_image_f32[2 * n + idx];
+                                } else {
+                                    constexpr float kInv255 = 1.0f / 255.0f;
+                                    gr = static_cast<float>(sky_gate.target_image_u8[0 * n + idx]) * kInv255;
+                                    gg = static_cast<float>(sky_gate.target_image_u8[1 * n + idx]) * kInv255;
+                                    gb = static_cast<float>(sky_gate.target_image_u8[2 * n + idx]) * kInv255;
+                                }
+                                const float dr = gr - sr;
+                                const float dg = gg - sg;
+                                const float db = gb - sb;
+                                const float rms2 = (dr * dr + dg * dg + db * db) * (1.0f / 3.0f);
+                                if (rms2 <= thresh_sq) {
+                                    is_sky_like = true;
+                                } else if (el > 0.05f) {
+                                    const float sky_min = fminf(sr, fminf(sg, sb));
+                                    const float sky_max = fmaxf(sr, fmaxf(sg, sb));
+                                    const float gt_min = fminf(gr, fminf(gg, gb));
+                                    const float gt_max = fmaxf(gr, fmaxf(gg, gb));
+                                    if (sky_min >= 0.55f && (sky_max - sky_min) <= 0.18f &&
+                                        gt_min >= fmaxf(0.82f, sky_min) && (gt_max - gt_min) <= 0.14f) {
+                                        is_sky_like = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (is_sky_like ||
+                        (mask.sky_boundary_radius > 0 &&
+                         has_nearby_sky(mask, camera.width, camera.height, idx, mask.sky_boundary_radius))) {
+                        kept = 0.0f;
+                    }
+                }
+                if (sky_gate.sky_like_kept_out != nullptr) {
+                    sky_gate.sky_like_kept_out[idx] = is_sky_like ? 1u : 0u;
+                }
+                if (kept > 0.0f) {
+#pragma unroll
+                    for (int c = 0; c < 3; ++c) {
+                        const size_t at = static_cast<size_t>(c) * n + idx;
+                        sky_bg_inout[at] = kept * kept_background[at] + (1.0f - kept) * sky_bg_inout[at];
+                    }
                 }
             }
         }
@@ -684,6 +772,25 @@ namespace lfs::training::kernels {
         kForwardKernels[degree]<<<blocks, kThreads, 0, stream>>>(
             coeffs, camera, mask, kept_background, out, cubemap, cubemap_res);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.background_sh.forward");
+    }
+
+    void launch_background_sh_apply_kept_mask(
+        const BackgroundShCamera& camera,
+        const BackgroundShMask& mask,
+        const float* kept_background,
+        const BackgroundShSkyGate& sky_gate,
+        float* sky_bg_inout,
+        cudaStream_t stream) {
+        LFS_ASSERT_MSG(camera.world_to_camera != nullptr, "sky world-to-camera pointer must not be null");
+        LFS_ASSERT_MSG(camera.width > 0 && camera.height > 0, "sky render dimensions must be positive");
+        LFS_ASSERT_MSG(sky_bg_inout != nullptr, "sky output buffer must not be null");
+        LFS_ASSERT_MSG((mask.mask_f32 == nullptr && mask.mask_u8 == nullptr) || kept_background != nullptr,
+                       "a masked sky needs the background of its kept pixels");
+        stream = resolve_stream(stream);
+        const int blocks = blocks_for(camera, kMaxForwardBlocks);
+        background_sh_apply_kept_mask_kernel<<<blocks, kThreads, 0, stream>>>(
+            camera, mask, kept_background, sky_gate, sky_bg_inout);
+        LFS_CUDA_LAUNCH_CHECK(stream, "training.background_sh.apply_kept_mask");
     }
 
     void launch_background_sh_backward(

@@ -38,7 +38,8 @@ namespace lfs::training::kernels {
         const float* surface_alpha, // [H,W] CUDA accumulated alpha, or null
         float* output,              // [H,W] CUDA
         cudaStream_t stream = nullptr,
-        bool keep_unrendered_in_roi = false);
+        bool keep_unrendered_in_roi = false,
+        const uint8_t* unrendered_exclude_mask = nullptr);
 
     // launch_roi_weight_map for a crop polygon: a pixel is in the ROI when its ray passes through the prism
     // (or, for a camera inside the prism, when the surface it shows lies in it). The test is exact for
@@ -61,7 +62,8 @@ namespace lfs::training::kernels {
         const float* surface_alpha,
         float* output,
         cudaStream_t stream = nullptr,
-        bool keep_unrendered_in_roi = false);
+        bool keep_unrendered_in_roi = false,
+        const uint8_t* unrendered_exclude_mask = nullptr);
 
     // Largest stretch of the model-to-box transform: box units per model unit.
     [[nodiscard]] float box_units_per_model_unit(const glm::mat4& model_to_cropbox);

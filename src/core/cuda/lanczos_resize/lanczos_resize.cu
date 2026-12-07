@@ -86,10 +86,41 @@ namespace {
         const int y = blockIdx.y * blockDim.y + threadIdx.y;
         if (x >= dw || y >= dh)
             return;
+        const size_t dst_idx = static_cast<size_t>(y) * static_cast<size_t>(dw) + static_cast<size_t>(x);
+        if (sw > dw || sh > dh) {
+            const float scale_x = static_cast<float>(sw) / static_cast<float>(dw);
+            const float scale_y = static_cast<float>(sh) / static_cast<float>(dh);
+            const int x0 = min(max(static_cast<int>(floorf(static_cast<float>(x) * scale_x)), 0), sw - 1);
+            const int x1 = min(max(static_cast<int>(ceilf(static_cast<float>(x + 1) * scale_x)), x0 + 1), sw);
+            const int y0 = min(max(static_cast<int>(floorf(static_cast<float>(y) * scale_y)), 0), sh - 1);
+            const int y1 = min(max(static_cast<int>(ceilf(static_cast<float>(y + 1) * scale_y)), y0 + 1), sh);
+            bool has_keep = false;
+            bool has_sky = false;
+            for (int py = y0; py < y1; ++py) {
+                const size_t row = static_cast<size_t>(py) * static_cast<size_t>(sw);
+                for (int px = x0; px < x1; ++px) {
+                    const T v = src[row + static_cast<size_t>(px)];
+                    if constexpr (std::is_same_v<T, uint8_t>) {
+                        if (v > 250)
+                            has_keep = true;
+                        else if (v >= 128)
+                            has_sky = true;
+                    } else {
+                        if (v > (250.5f / 255.0f))
+                            has_keep = true;
+                        else if (v >= (127.5f / 255.0f))
+                            has_sky = true;
+                    }
+                    if (has_keep && has_sky) {
+                        dst[dst_idx] = 0.0f;
+                        return;
+                    }
+                }
+            }
+        }
         const int sx = min(max(static_cast<int>(floorf((static_cast<float>(x) + 0.5f) * static_cast<float>(sw) / static_cast<float>(dw))), 0), sw - 1);
         const int sy = min(max(static_cast<int>(floorf((static_cast<float>(y) + 0.5f) * static_cast<float>(sh) / static_cast<float>(dh))), 0), sh - 1);
         const size_t src_idx = static_cast<size_t>(sy) * static_cast<size_t>(sw) + static_cast<size_t>(sx);
-        const size_t dst_idx = static_cast<size_t>(y) * static_cast<size_t>(dw) + static_cast<size_t>(x);
         if constexpr (std::is_same_v<T, uint8_t>) {
             dst[dst_idx] = lfs::core::cuda::normalize_mask_byte(src[src_idx]);
         } else {

@@ -117,7 +117,8 @@ namespace lfs::training::kernels {
             const float* __restrict__ surface_depth,
             const float* __restrict__ surface_alpha,
             float* __restrict__ output,
-            const bool keep_unrendered_in_roi) {
+            const bool keep_unrendered_in_roi,
+            const uint8_t* __restrict__ unrendered_exclude_mask) {
             const size_t num_pixels = static_cast<size_t>(width) * height;
             for (size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
                  idx < num_pixels;
@@ -162,7 +163,8 @@ namespace lfs::training::kernels {
                     // keep full ROI weight while solid outside surfaces are damped.
                     const float alpha = surface_alpha[idx];
                     if (!(alpha >= kMinSurfaceAlpha)) {
-                        in_roi = keep_unrendered_in_roi;
+                        in_roi = keep_unrendered_in_roi &&
+                                 (!unrendered_exclude_mask || unrendered_exclude_mask[idx] == 0);
                     } else {
                         const float t = surface_depth[idx] / alpha;
                         const float3 p = make_float3(origin_in_box.x + t * direction_in_box.x,
@@ -452,7 +454,8 @@ namespace lfs::training::kernels {
             const float* __restrict__ surface_depth,
             const float* __restrict__ surface_alpha,
             float* __restrict__ output,
-            const bool keep_unrendered_in_roi) {
+            const bool keep_unrendered_in_roi,
+            const uint8_t* __restrict__ unrendered_exclude_mask) {
             const size_t num_pixels = static_cast<size_t>(width) * height;
             const float3 origin = transform_point(
                 world_to_polygon, make_float3(camera_position[0], camera_position[1], camera_position[2]));
@@ -488,7 +491,8 @@ namespace lfs::training::kernels {
                 if (surface_depth && surface_alpha) {
                     const float alpha = surface_alpha[idx];
                     if (!(alpha >= kMinSurfaceAlpha)) {
-                        in_roi = keep_unrendered_in_roi;
+                        in_roi = keep_unrendered_in_roi &&
+                                 (!unrendered_exclude_mask || unrendered_exclude_mask[idx] == 0);
                     } else {
                         const float t = surface_depth[idx] / alpha;
                         in_roi = prism_contains(prism, make_float3(origin.x + t * direction.x,
@@ -591,7 +595,8 @@ namespace lfs::training::kernels {
         const float* surface_alpha,
         float* output,
         cudaStream_t stream,
-        const bool keep_unrendered_in_roi) {
+        const bool keep_unrendered_in_roi,
+        const uint8_t* unrendered_exclude_mask) {
         LFS_ASSERT_MSG(world_to_camera != nullptr, "ROI world-to-camera pointer must not be null");
         LFS_ASSERT_MSG(camera_position != nullptr, "ROI camera-position pointer must not be null");
         LFS_ASSERT_MSG(output != nullptr, "ROI output pointer must not be null");
@@ -624,7 +629,8 @@ namespace lfs::training::kernels {
             surface_depth,
             surface_alpha,
             output,
-            keep_unrendered_in_roi);
+            keep_unrendered_in_roi,
+            unrendered_exclude_mask);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.roi_weight_map");
     }
 
@@ -646,7 +652,8 @@ namespace lfs::training::kernels {
         const float* surface_alpha,
         float* output,
         cudaStream_t stream,
-        const bool keep_unrendered_in_roi) {
+        const bool keep_unrendered_in_roi,
+        const uint8_t* unrendered_exclude_mask) {
         LFS_ASSERT_MSG(world_to_camera != nullptr, "ROI world-to-camera pointer must not be null");
         LFS_ASSERT_MSG(camera_position != nullptr, "ROI camera-position pointer must not be null");
         LFS_ASSERT_MSG(output != nullptr, "ROI output pointer must not be null");
@@ -664,7 +671,7 @@ namespace lfs::training::kernels {
         roi_weight_map_polygon_kernel<<<num_blocks, kThreadsPerBlock, 0, stream>>>(
             world_to_camera, camera_position, fx, fy, cx, cy, width, height, pack_affine(world_to_polygon),
             pack_polygon(polygon), inverse, outside_weight, camera_rays, surface_depth, surface_alpha, output,
-            keep_unrendered_in_roi);
+            keep_unrendered_in_roi, unrendered_exclude_mask);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.roi_weight_map_polygon");
     }
 

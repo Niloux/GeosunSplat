@@ -1216,6 +1216,80 @@ namespace lfs::training {
                                               use_cube ? cubemap_res_ : 0);
     }
 
+    void BackgroundSH::apply_kept_background(
+        const lfs::core::Camera& camera,
+        Tensor& sky_bg_inout,
+        const BackgroundSHMask& mask,
+        const Tensor& kept_background,
+        const Tensor& target_image,
+        const Tensor& expected_sky_photo,
+        const float sky_match_rms_threshold,
+        const float sky_min_elevation_sin,
+        Tensor* sky_like_kept_out) const {
+        const auto view = sky_camera(camera);
+        const auto height = static_cast<size_t>(view.height);
+        const auto width = static_cast<size_t>(view.width);
+        const lfs::core::TensorShape shape{3, height, width};
+        const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
+        LFS_ASSERT_MSG(sky_bg_inout.is_valid() && sky_bg_inout.device() == Device::CUDA &&
+                           sky_bg_inout.shape() == shape && sky_bg_inout.dtype() == DataType::Float32 &&
+                           sky_bg_inout.is_contiguous(),
+                       "apply_kept_background needs a contiguous CUDA [3, H, W] Float32 sky buffer");
+        make_home(sky_bg_inout, stream);
+        camera.world_view_transform().sync_to_stream(stream);
+
+        Tensor mask_storage;
+        const auto kernel_mask = sky_mask(&mask, height, width, mask_storage, stream);
+        Tensor kept;
+        if (kernel_mask.mask_f32 || kernel_mask.mask_u8) {
+            LFS_ASSERT_MSG(kept_background.is_valid() && kept_background.device() == Device::CUDA &&
+                               kept_background.shape() == shape && kept_background.dtype() == DataType::Float32,
+                           "a masked sky needs a CUDA [3, H, W] Float32 background for its kept pixels");
+            kept = contiguous_on(kept_background, stream);
+        }
+
+        Tensor target_storage;
+        Tensor expected_storage;
+        kernels::BackgroundShSkyGate sky_gate{
+            .sky_up = {up_axis_[0], up_axis_[1], up_axis_[2]},
+            .min_elevation_sin = sky_min_elevation_sin,
+            .rms_threshold = sky_match_rms_threshold};
+
+        if (sky_like_kept_out != nullptr) {
+            const lfs::core::TensorShape mask_shape{height, width};
+            if (!sky_like_kept_out->is_valid() || sky_like_kept_out->device() != Device::CUDA ||
+                sky_like_kept_out->shape() != mask_shape || sky_like_kept_out->dtype() != DataType::UInt8 ||
+                !sky_like_kept_out->is_contiguous()) {
+                *sky_like_kept_out = Tensor::empty(mask_shape, Device::CUDA, DataType::UInt8);
+            }
+            make_home(*sky_like_kept_out, stream);
+            sky_gate.sky_like_kept_out = sky_like_kept_out->ptr<uint8_t>();
+        }
+
+        if (sky_match_rms_threshold > 0.0f && target_image.is_valid() &&
+            target_image.device() == Device::CUDA && target_image.ndim() == 3 &&
+            target_image.shape()[0] >= 3 && target_image.shape()[1] == height &&
+            target_image.shape()[2] == width &&
+            (target_image.dtype() == DataType::Float32 || target_image.dtype() == DataType::UInt8)) {
+            const Tensor rgb = target_image.shape()[0] == 3 ? target_image : target_image.slice(0, 0, 3);
+            target_storage = contiguous_on(rgb, stream);
+            if (target_storage.dtype() == DataType::Float32)
+                sky_gate.target_image_f32 = target_storage.ptr<float>();
+            else
+                sky_gate.target_image_u8 = target_storage.ptr<uint8_t>();
+        }
+
+        if (expected_sky_photo.is_valid() && expected_sky_photo.device() == Device::CUDA &&
+            expected_sky_photo.shape() == shape && expected_sky_photo.dtype() == DataType::Float32) {
+            expected_storage = contiguous_on(expected_sky_photo, stream);
+            sky_gate.expected_sky_photo = expected_storage.ptr<float>();
+        }
+
+        kernels::launch_background_sh_apply_kept_mask(
+            view, kernel_mask, kept.is_valid() ? kept.ptr<float>() : nullptr, sky_gate,
+            sky_bg_inout.ptr<float>(), stream);
+    }
+
     void BackgroundSH::backward(const lfs::core::Camera& camera, const Tensor& grad_image, const Tensor& alpha,
                                 const BackgroundSHMask* mask) {
         const auto view = sky_camera(camera);

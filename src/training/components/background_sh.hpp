@@ -134,6 +134,17 @@ namespace lfs::training {
                     const BackgroundSHMask* mask = nullptr,
                     const lfs::core::Tensor& kept_background = {}) const;
 
+        void apply_kept_background(
+            const lfs::core::Camera& camera,
+            lfs::core::Tensor& sky_bg_inout,
+            const BackgroundSHMask& mask,
+            const lfs::core::Tensor& kept_background,
+            const lfs::core::Tensor& target_image = {},
+            const lfs::core::Tensor& expected_sky_photo = {},
+            float sky_match_rms_threshold = 0.0f,
+            float sky_min_elevation_sin = 0.02f,
+            lfs::core::Tensor* sky_like_kept_out = nullptr) const;
+
         void backward(const lfs::core::Camera& camera, const lfs::core::Tensor& grad_image,
                       const lfs::core::Tensor& alpha, const BackgroundSHMask* mask = nullptr);
 

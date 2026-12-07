@@ -36,6 +36,16 @@ namespace lfs::training::kernels {
         int sky_boundary_radius = 0;
     };
 
+    struct BackgroundShSkyGate {
+        const float* target_image_f32 = nullptr;   // [3, H, W] CHW Float32 in [0, 1]
+        const uint8_t* target_image_u8 = nullptr;  // [3, H, W] CHW UInt8
+        const float* expected_sky_photo = nullptr; // [3, H, W] CHW Float32 (appearance-mapped sky), optional (null -> clamp(sky_bg, 0, 1))
+        float sky_up[3]{0.0f, -1.0f, 0.0f};
+        float min_elevation_sin = 0.02f;
+        float rms_threshold = 0.0f;           // <= 0 disables color-likelihood gate
+        uint8_t* sky_like_kept_out = nullptr; // optional [H, W] UInt8: 1 iff kept pixel matched upper-hemi sky likelihood
+    };
+
     inline constexpr int kBackgroundShFloorSamples = 64;
     // Lower-hemisphere cap (el < -20 deg) slice inside the 64-point Fibonacci sphere.
     // build_sphere_floor_basis sweeps z from -1 (nadir, m=0) to +1 (zenith, m=63),
@@ -86,6 +96,16 @@ namespace lfs::training::kernels {
         cudaStream_t stream = nullptr,
         const float* cubemap = nullptr,
         int cubemap_res = 0);
+
+    // Applies mask/boundary/elevation-sky-likelihood gating onto an already rendered canonical sky buffer
+    // `sky_bg_inout` [3, H, W], compositing `kept_background` only where pixels stay kept.
+    void launch_background_sh_apply_kept_mask(
+        const BackgroundShCamera& camera,
+        const BackgroundShMask& mask,
+        const float* kept_background,
+        const BackgroundShSkyGate& sky_gate,
+        float* sky_bg_inout,
+        cudaStream_t stream = nullptr);
 
     // Adds dL/d(coeffs) [K, 3] (and optionally dL/d(cubemap)) for a render composited as
     // image = colour + (1 - alpha) * background, from grad_image [3, H, W] = dL/d(image) and alpha [H, W].

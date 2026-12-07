@@ -1197,6 +1197,7 @@ namespace lfs::training {
         normal_target_grad_ = {};
         camera_mean_luma_.clear();
         skybox_bg_buffer_ = {};
+        skybox_sky_like_kept_mask_ = {};
         eval_skybox_bg_buffer_ = {};
         skybox_black_bg_ = {};
         clearBackgroundImageCache();
@@ -1320,6 +1321,7 @@ namespace lfs::training {
         skybox_.reset();
         clear_skybox_snapshot();
         skybox_bg_buffer_ = {};
+        skybox_sky_like_kept_mask_ = {};
         eval_skybox_bg_buffer_ = {};
         skybox_black_bg_ = {};
         ppisp_exif_exposure_mean_.reset();
@@ -5455,6 +5457,7 @@ namespace lfs::training {
         skybox_.reset();
         clear_skybox_snapshot();
         skybox_bg_buffer_ = {};
+        skybox_sky_like_kept_mask_ = {};
         eval_skybox_bg_buffer_ = {};
         skybox_black_bg_ = {};
         ppisp_exif_exposure_mean_.reset();
@@ -5615,6 +5618,7 @@ namespace lfs::training {
             publish_skybox_snapshot();
         } else {
             skybox_bg_buffer_ = {};
+            skybox_sky_like_kept_mask_ = {};
             eval_skybox_bg_buffer_ = {};
         }
         const bool bg_mode_is_image =
@@ -6137,10 +6141,54 @@ namespace lfs::training {
             .sky_boundary_radius = sky_boundary_radius};
     }
 
-    lfs::core::Tensor Trainer::get_skybox_background_for_camera(const lfs::core::Camera& camera, const int iteration,
-                                                                const BackgroundSHMask* mask,
-                                                                const float kept_bg_power) {
+    lfs::core::Tensor Trainer::get_skybox_background_for_camera(
+        const lfs::core::Camera& camera, const int iteration,
+        const BackgroundSHMask* mask,
+        const float kept_bg_power,
+        const lfs::core::param::OptimizationParameters* step_params,
+        const lfs::core::Tensor& target_image) {
         auto& skybox = ensure_skybox();
+        if (mask && mask->segment_and_ignore && target_image.is_valid()) {
+            skybox.render(camera, skybox_bg_buffer_);
+            lfs::core::Tensor expected_sky_photo;
+            if (step_params) {
+                const bool ppisp_on = ppisp_ && step_params->ppisp_active() &&
+                                      ppisp_->is_known_frame(camera.uid()) &&
+                                      ppisp_->is_known_camera(camera.camera_id());
+                const bool grid_on = bilateral_grid_ && step_params->bilateral_grid_active() &&
+                                     camera.uid() >= 0 && camera.uid() < bilateral_grid_->num_images();
+                const bool grid_active = grid_on &&
+                                         (!step_params->use_exposure_correction ||
+                                          iteration >= step_params->exposure_correction_grid_start_iter);
+                if (step_params->use_exposure_correction) {
+                    if (ppisp_on) {
+                        expected_sky_photo = ppisp_->apply(
+                            skybox_bg_buffer_, camera.camera_id(), camera.uid(), {}, !grid_active);
+                    }
+                    if (grid_active) {
+                        if (expected_sky_photo.is_valid())
+                            bilateral_grid_->apply_in_place(expected_sky_photo, camera.uid());
+                        else
+                            expected_sky_photo = bilateral_grid_->apply(skybox_bg_buffer_, camera.uid());
+                    }
+                } else {
+                    if (grid_on)
+                        expected_sky_photo = bilateral_grid_->apply(skybox_bg_buffer_, camera.uid());
+                    if (ppisp_on) {
+                        expected_sky_photo = ppisp_->apply(
+                            expected_sky_photo.is_valid() ? expected_sky_photo : skybox_bg_buffer_,
+                            camera.camera_id(), camera.uid());
+                    }
+                }
+            }
+            const auto kept = get_random_background_for_camera(
+                camera.image_width(), camera.image_height(), iteration, kept_bg_power);
+            skybox.apply_kept_background(
+                camera, skybox_bg_buffer_, *mask, kept, target_image, expected_sky_photo,
+                0.18f, 0.02f, &skybox_sky_like_kept_mask_);
+            return skybox_bg_buffer_;
+        }
+        skybox_sky_like_kept_mask_ = {};
         lfs::core::Tensor kept;
         if (mask)
             kept = get_random_background_for_camera(camera.image_width(), camera.image_height(), iteration, kept_bg_power);
@@ -6435,6 +6483,7 @@ namespace lfs::training {
                 lfs::core::Tensor bg_image;
                 std::optional<BackgroundSHMask> skybox_mask;
                 bool closed_black_skybox = false;
+                skybox_sky_like_kept_mask_ = {};
                 if (step_params.bg_mode == lfs::core::param::BackgroundMode::Image) {
                     LFS_VRAM_SCOPE("train.background_image");
                     LOG_VRAM_DIFF("train.background_image");
@@ -6467,7 +6516,8 @@ namespace lfs::training {
                             const float kept_bg_power =
                                 skybox_mask ? random_bg_power_for_camera(*cam, gt_image, step_params) : 1.0f;
                             bg_image = get_skybox_background_for_camera(
-                                *cam, iter, skybox_mask ? &*skybox_mask : nullptr, kept_bg_power);
+                                *cam, iter, skybox_mask ? &*skybox_mask : nullptr, kept_bg_power,
+                                &step_params, gt_image);
                         }
                     }
                 }
@@ -6588,15 +6638,22 @@ namespace lfs::training {
                     (step_params.mask_mode == lfs::core::param::MaskMode::Segment ||
                      step_params.mask_mode == lfs::core::param::MaskMode::SegmentAndIgnore) &&
                     (cam->has_mask() || (step_params.use_alpha_as_mask && cam->has_alpha()));
+                constexpr int kSegSkyNullStartIter = 1500;
+                constexpr int kSegSkyNullEndIter = 4500;
+                const float sky_null_ramp = has_segment_sky_mask
+                                                ? std::clamp(
+                                                      static_cast<float>(iter - kSegSkyNullStartIter) /
+                                                          (kSegSkyNullEndIter - kSegSkyNullStartIter),
+                                                      0.0f, 1.0f)
+                                                : vis_ramp;
                 const float gut_sky_nullspace_weight =
                     run_gut_gaussian_backward && !in_popspa && !in_sparsification &&
                             core::param::is_mrnf_strategy(step_params.strategy) &&
                             !step_params.colors_only &&
                             iter < static_cast<int>(step_params.stop_refine) &&
-                            !has_segment_sky_mask &&
                             skybox_learns && skybox_ && step_params.sky_nullspace_reg > 0.0f &&
                             skybox_->values().is_valid()
-                        ? step_params.sky_nullspace_reg * vis_ramp
+                        ? step_params.sky_nullspace_reg * sky_null_ramp
                         : 0.0f;
                 lfs::core::Tensor gut_view_compensation;
                 if (gut_visible_opacity_weight > 0.0f && step_params.mip_filter) {
@@ -6931,6 +6988,12 @@ namespace lfs::training {
                             !cropbox_->inverse &&
                             step_params.mask_mode == lfs::core::param::MaskMode::SegmentAndIgnore &&
                             (cam->has_mask() || (step_params.use_alpha_as_mask && cam->has_alpha()));
+                        const uint8_t* unrendered_exclude_mask = nullptr;
+                        if (keep_unrendered_in_roi && skybox_sky_like_kept_mask_.is_valid() &&
+                            skybox_sky_like_kept_mask_.shape() == roi_shape) {
+                            skybox_sky_like_kept_mask_.sync_to_stream(roi_stream);
+                            unrendered_exclude_mask = skybox_sky_like_kept_mask_.ptr<uint8_t>();
+                        }
                         const auto launch_roi_map = [&](const float outside_weight, lfs::core::Tensor& map) {
                             if (!map.is_valid() || map.shape() != roi_shape)
                                 map = lfs::core::Tensor::empty(roi_shape, lfs::core::Device::CUDA,
@@ -6956,7 +7019,8 @@ namespace lfs::training {
                                     roi_surface ? roi_surface_alpha.ptr<float>() : nullptr,
                                     map.ptr<float>(),
                                     roi_stream,
-                                    keep_unrendered_in_roi);
+                                    keep_unrendered_in_roi,
+                                    unrendered_exclude_mask);
                             } else {
                                 lfs::training::kernels::launch_roi_weight_map(
                                     cam->world_view_transform_ptr(),
@@ -6977,7 +7041,8 @@ namespace lfs::training {
                                     roi_surface ? roi_surface_alpha.ptr<float>() : nullptr,
                                     map.ptr<float>(),
                                     roi_stream,
-                                    keep_unrendered_in_roi);
+                                    keep_unrendered_in_roi,
+                                    unrendered_exclude_mask);
                             }
                             map.sync_to_stream(lfs::core::getCurrentCUDAStream());
                         };
@@ -8600,7 +8665,9 @@ namespace lfs::training {
                                 if (gut_visible_opacity_weight > 0.0f && iter == kVisRegStartIter + 1)
                                     LOG_INFO("GUT visible opacity regularization active (target weight {:.3g})",
                                              step_params.gut_vis_opacity_entropy_reg);
-                                if (gut_sky_nullspace_weight > 0.0f && iter == kVisRegStartIter + 1)
+                                const int sky_null_log_iter =
+                                    (has_segment_sky_mask ? kSegSkyNullStartIter : kVisRegStartIter) + 1;
+                                if (gut_sky_nullspace_weight > 0.0f && iter == sky_null_log_iter)
                                     LOG_INFO("GUT sky-nullspace regularization active (target weight {:.3g})",
                                              step_params.sky_nullspace_reg);
                                 const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
@@ -10474,6 +10541,7 @@ namespace lfs::training {
             calibration_correction_.reset();
         if (params_.optimization.bg_mode != lfs::core::param::BackgroundMode::Skybox) {
             skybox_bg_buffer_ = {};
+            skybox_sky_like_kept_mask_ = {};
             eval_skybox_bg_buffer_ = {};
             if (skybox_ && skybox_->step_count() > 0) {
                 publish_skybox_snapshot();

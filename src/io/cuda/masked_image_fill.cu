@@ -29,31 +29,51 @@ namespace lfs::io {
                                   unsigned count, int channels, bool alpha, bool invert, float threshold, bool high_band,
                                   bool keep_segment_band) {
             const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
-            unsigned candidate = missing;
+            unsigned cand_fg = missing;
+            unsigned cand_any = missing;
             if (i < count) {
                 float value = alpha        ? alpha_value(image[static_cast<size_t>(i) * channels + 3])
                               : mask_bytes ? lfs::core::cuda::normalize_mask_byte(mask_bytes[i])
                                            : mask[i];
                 if (invert)
                     value = __fsub_rn(1.f, value);
-                const bool retained = high_band         ? (keep_segment_band ? value >= (127.5f / 255.0f)
-                                                                             : value > (250.5f / 255.0f))
-                                      : threshold > 0.f ? lfs::core::cuda::mask_value_at_least(value, threshold)
-                                                        : value > 0.f;
-                keep[i] = retained;
-                if (retained)
-                    candidate = i;
+                uint8_t state = 0;
+                if (high_band) {
+                    if (value > (250.5f / 255.0f))
+                        state = 2;
+                    else if (keep_segment_band && value >= (127.5f / 255.0f))
+                        state = 1;
+                } else {
+                    const bool retained = threshold > 0.f
+                                              ? lfs::core::cuda::mask_value_at_least(value, threshold)
+                                              : value > 0.f;
+                    if (retained)
+                        state = 2;
+                }
+                keep[i] = state;
+                if (state == 2)
+                    cand_fg = i;
+                if (state >= 1)
+                    cand_any = i;
             }
-            __shared__ unsigned minima[256];
-            minima[threadIdx.x] = candidate;
+            __shared__ unsigned minima_fg[256];
+            __shared__ unsigned minima_any[256];
+            minima_fg[threadIdx.x] = cand_fg;
+            minima_any[threadIdx.x] = cand_any;
             __syncthreads();
             for (unsigned step = blockDim.x / 2; step; step /= 2) {
-                if (threadIdx.x < step)
-                    minima[threadIdx.x] = min(minima[threadIdx.x], minima[threadIdx.x + step]);
+                if (threadIdx.x < step) {
+                    minima_fg[threadIdx.x] = min(minima_fg[threadIdx.x], minima_fg[threadIdx.x + step]);
+                    minima_any[threadIdx.x] = min(minima_any[threadIdx.x], minima_any[threadIdx.x + step]);
+                }
                 __syncthreads();
             }
-            if (!threadIdx.x && minima[0] != missing)
-                atomicMin(first, minima[0]);
+            if (!threadIdx.x) {
+                if (minima_fg[0] != missing)
+                    atomicMin(&first[0], minima_fg[0]);
+                if (minima_any[0] != missing)
+                    atomicMin(&first[1], minima_any[0]);
+            }
         }
         template <typename T>
         __global__ void fill_rgb(T* image, const uint8_t* keep, const unsigned* first, int width, int height, int channels) {
@@ -73,30 +93,42 @@ namespace lfs::io {
             }
             __syncthreads();
             const int x = bx + tx, y = by + ty;
-            if (x >= width || y >= height || keep[y * width + x])
+            if (x >= width || y >= height || keep[y * width + x] != 0)
                 return;
-            unsigned nearest = missing;
-            int distance = 2 * radius * radius + 1;
+            unsigned nearest_fg = missing;
+            int dist_fg = 2 * radius * radius + 1;
+            unsigned nearest_seg = missing;
+            int dist_seg = 2 * radius * radius + 1;
             if (any_kept) {
                 for (int r = 1; r <= radius; ++r) {
                     for (int dy = -r; dy <= r; ++dy) {
                         for (int dx = -r; dx <= r; dx += abs(dy) == r ? 1 : 2 * r) {
-                            if (!halo[(ty + radius + dy) * extent + tx + radius + dx])
+                            const uint8_t k = halo[(ty + radius + dy) * extent + tx + radius + dx];
+                            if (k == 0)
                                 continue;
                             const int d = dx * dx + dy * dy;
-                            const unsigned index = (y + dy) * width + x + dx;
-                            if (d < distance || (d == distance && index < nearest)) {
-                                distance = d;
-                                nearest = index;
+                            const unsigned index = static_cast<unsigned>(y + dy) * static_cast<unsigned>(width) +
+                                                   static_cast<unsigned>(x + dx);
+                            if (k == 2) {
+                                if (d < dist_fg || (d == dist_fg && index < nearest_fg)) {
+                                    dist_fg = d;
+                                    nearest_fg = index;
+                                }
+                            } else if (d < dist_seg || (d == dist_seg && index < nearest_seg)) {
+                                dist_seg = d;
+                                nearest_seg = index;
                             }
                         }
                     }
-                    if (distance <= r * r)
+                    if (dist_fg <= r * r)
                         break;
                 }
             }
+            unsigned nearest = nearest_fg;
             if (nearest == missing)
-                nearest = *first;
+                nearest = nearest_seg;
+            if (nearest == missing)
+                nearest = first[0] != missing ? first[0] : first[1];
             // Reads target kept pixels only: they are never written by this kernel.
             for (int c = 0; c < 3; ++c)
                 image[(static_cast<size_t>(y) * width + x) * channels + c] =
@@ -164,8 +196,8 @@ namespace lfs::io {
         if (!count)
             return;
         auto keep = Tensor::empty({count}, Device::CUDA, DataType::UInt8);
-        auto first = Tensor::empty({1}, Device::CUDA, DataType::Int32);
-        LFS_CUDA_CHECK(cudaMemsetAsync(first.data_ptr(), 0xff, sizeof(unsigned), stream));
+        auto first = Tensor::empty({2}, Device::CUDA, DataType::Int32);
+        LFS_CUDA_CHECK(cudaMemsetAsync(first.data_ptr(), 0xff, 2 * sizeof(unsigned), stream));
         auto* index = static_cast<unsigned*>(first.data_ptr());
         if (image.dtype() == DataType::UInt8)
             launch<uint8_t>(image, mask, policy, keep.ptr<uint8_t>(), index, stream);
