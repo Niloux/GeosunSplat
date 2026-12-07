@@ -15,6 +15,7 @@
 #include <chrono>
 #include <cmath>
 #include <format>
+#include <iterator>
 #include <string>
 #include <vector>
 
@@ -527,6 +528,18 @@ namespace lfs::gui {
                                         }
                                     }
                                 }
+                                 if (ctx.viewport_bridge.usesStandaloneWorldUp(ctx.session)) {
+                                     constexpr const char* kUpLabels[] = {"+X", "-X", "+Y", "-Y", "+Z", "-Z"};
+                                     constexpr glm::vec3 kUpDirections[] = {
+                                         {1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1}};
+                                     const auto* current = std::find(std::begin(kUpDirections), std::end(kUpDirections),
+                                                                     ctx.viewport_bridge.standaloneWorldUp());
+                                     int axis = static_cast<int>(current - std::begin(kUpDirections));
+                                     ImGui::SetNextItemWidth(160.0f * dpi_scale);
+                                     if (ImGui::Combo("朝上方向", &axis, kUpLabels, IM_ARRAYSIZE(kUpLabels))) {
+                                         ctx.viewport_bridge.setStandaloneWorldUp(kUpDirections[axis], ctx.nav);
+                                     }
+                                 }
                                 if (ctx.render_settings.display_mode == DisplayMode::Rings) {
                                     ImGui::SetNextItemWidth(160.0f * dpi_scale);
                                     if (ImGui::SliderFloat("环宽度", &ctx.render_settings.ring_width, 0.01f, 0.30f, "%.2f"))

@@ -1786,7 +1786,7 @@ namespace lfs::gui {
         }
     }
 
-    void ParamsPanel::drawViewportParams(
+    bool ParamsPanel::drawViewportParams(
         RenderSettings& render_settings,
         const bool has_splats,
         const bool has_initial_point_cloud,
@@ -1923,7 +1923,9 @@ namespace lfs::gui {
             show_gizmo = true;
             show_hud = true;
             nav_dirty_out = true;
+            return true;
         }
+        return false;
     }
 
 } // namespace lfs::gui

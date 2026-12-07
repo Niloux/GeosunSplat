@@ -30,7 +30,7 @@ namespace lfs::gui {
             const ParamsPanelCallbacks& callbacks,
             bool& nav_dirty_out);
 
-        void drawViewportParams(
+        bool drawViewportParams(
             RenderSettings& render_settings,
             bool has_splats,
             bool has_initial_point_cloud,

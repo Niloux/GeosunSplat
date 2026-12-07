@@ -32,20 +32,15 @@ namespace lfs::gui {
                 down_ref = glm::normalize(down_ref);
 
             // OpenCV camera axes: +X right, +Y down, +Z forward -> right = cross(down, forward)
-            glm::vec3 r(0.0f);
-            if (std::abs(glm::dot(f, down_ref)) > 0.9999f) {
-                if (fallback_right_hint.has_value()) {
-                    const glm::vec3 proj = *fallback_right_hint - f * glm::dot(*fallback_right_hint, f);
-                    if (glm::length(proj) > 1e-4f)
-                        r = proj;
-                }
-                if (glm::length(r) <= 1e-6f) {
+            glm::vec3 r = glm::cross(down_ref, f);
+            if (glm::length(r) < 1e-4f) {
+                if (fallback_right_hint.has_value())
+                    r = *fallback_right_hint - f * glm::dot(*fallback_right_hint, f);
+                if (glm::length(r) < 1e-4f) {
                     const glm::vec3 alt_down =
                         (std::abs(f.z) < 0.9f) ? glm::vec3(0.0f, 0.0f, 1.0f) : glm::vec3(0.0f, 1.0f, 0.0f);
                     r = glm::cross(alt_down, f);
                 }
-            } else {
-                r = glm::cross(down_ref, f);
             }
             const float r_len = glm::length(r);
             r = r_len > 1e-6f ? (r / r_len) : glm::vec3(1.0f, 0.0f, 0.0f);
@@ -56,6 +51,13 @@ namespace lfs::gui {
             m[1] = d;
             m[2] = f;
             return glm::normalize(glm::quat_cast(m));
+        }
+
+        glm::vec3 framedCameraPosition(const glm::vec3& center, const float dist, const glm::vec3& world_down) {
+            const glm::vec3 ref = (std::abs(world_down.z) < 0.9f) ? glm::vec3(0.0f, 0.0f, 1.0f) : glm::vec3(0.0f, 1.0f, 0.0f);
+            const glm::vec3 h_right = glm::normalize(glm::cross(world_down, ref));
+            const glm::vec3 h_fwd = glm::normalize(glm::cross(h_right, world_down));
+            return center - h_fwd * dist - world_down * (0.35f * dist);
         }
 
         struct UprightStepResult {
@@ -209,6 +211,20 @@ namespace lfs::gui {
         world_down_ = glm::vec3(0.0f, 1.0f, 0.0f);
     }
 
+    void NavCamera::setWorldUp(const glm::vec3& up) {
+        world_down_ = -up;
+        c2w_rot_ = lookRotationOpenCV(forwardVec(), world_down_, rightVec());
+        home_pos_ = framedCameraPosition(home_target_, home_dist_, world_down_);
+        home_rot_ = lookRotationOpenCV(home_target_ - home_pos_, world_down_);
+        if (gliding_)
+            updateOrbitTargetFromLook();
+        gliding_ = false;
+        zoom_damping_ = false;
+        target_orbit_dist_ = orbit_dist_;
+        clearMomentum();
+        dirty_ = true;
+    }
+
     void NavCamera::setWorldUpFromCameras(const std::vector<CameraEntry>& cams) {
         if (cams.empty()) {
             resetWorldUp();
@@ -276,16 +292,12 @@ namespace lfs::gui {
         scene_extent_ = std::max(diag * 0.5f, 0.5f);
         const float dist = diag * 1.15f;
 
-        const glm::vec3 ref = (std::abs(world_down_.z) < 0.9f) ? glm::vec3(0.0f, 0.0f, 1.0f) : glm::vec3(0.0f, 1.0f, 0.0f);
-        const glm::vec3 h_right = glm::normalize(glm::cross(world_down_, ref));
-        const glm::vec3 h_fwd = glm::normalize(glm::cross(h_right, world_down_));
-
         target_ = center;
         orbit_dist_ = dist;
         target_orbit_dist_ = dist;
         zoom_damping_ = false;
         clearMomentum();
-        pos_ = center - h_fwd * dist - world_down_ * (0.35f * dist);
+        pos_ = framedCameraPosition(center, dist, world_down_);
         c2w_rot_ = lookRotationOpenCV(target_ - pos_, world_down_);
         move_speed_ = std::clamp(diag * 0.20f, 0.5f, 30.0f);
 

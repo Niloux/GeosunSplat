@@ -132,6 +132,7 @@ namespace lfs::app {
         bool hasRenderableContent() const noexcept;
         bool hasSplats() const noexcept;
         bool hasPointCloud() const noexcept { return initial_pc_ != nullptr && initial_pc_->size() > 0; }
+        bool hasStandaloneFile() const noexcept { return !standalone_path_.empty(); }
         bool hasTrainer() const noexcept { return trainer_ != nullptr; }
 
         lfs::core::Scene* scenePtr() noexcept { return scene_.get(); }

@@ -191,7 +191,7 @@ namespace lfs::gui {
             } else {
                 bool vp_nav_dirty = false;
                 const float prev_vfov = ctx.render_settings.vfov_deg;
-                ctx.params_panel.drawViewportParams(
+                const bool reset_viewport = ctx.params_panel.drawViewportParams(
                     ctx.render_settings,
                     ctx.session.hasSplats(),
                     ctx.session.hasPointCloud(),
@@ -202,6 +202,8 @@ namespace lfs::gui {
                     ctx.show_hud,
                     dpi_scale,
                     vp_nav_dirty);
+                if (reset_viewport && ctx.viewport_bridge.usesStandaloneWorldUp(ctx.session))
+                    ctx.viewport_bridge.resetStandaloneWorldUp(ctx.nav);
                 if (std::abs(ctx.render_settings.vfov_deg - prev_vfov) > 1e-4f ||
                     (vp_nav_dirty && ctx.render_settings.lens_mode == ViewportLensMode::Pinhole &&
                      std::abs(ctx.nav.vfovDeg() - ctx.render_settings.vfov_deg) > 1e-4f)) {

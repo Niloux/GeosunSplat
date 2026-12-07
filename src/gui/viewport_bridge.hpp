@@ -27,6 +27,10 @@ namespace lfs::gui {
             const lfs::app::TrainingSession& session,
             NavCamera& nav,
             RenderSettings& settings) const;
+        bool usesStandaloneWorldUp(const lfs::app::TrainingSession& session) const noexcept;
+        glm::vec3 standaloneWorldUp() const noexcept { return standalone_world_up_; }
+        void setStandaloneWorldUp(const glm::vec3& up, NavCamera& nav);
+        void resetStandaloneWorldUp(NavCamera& nav);
 
         bool renderViewport(
             lfs::app::TrainingSession& session,
@@ -47,7 +51,9 @@ namespace lfs::gui {
         const std::vector<CameraEntry>& cameras() const noexcept { return cameras_; }
 
     private:
+        static constexpr glm::vec3 kDefaultStandaloneWorldUp{0.0f, 0.0f, 1.0f};
         std::vector<CameraEntry> cameras_;
+        glm::vec3 standalone_world_up_ = kDefaultStandaloneWorldUp;
     };
 
 } // namespace lfs::gui

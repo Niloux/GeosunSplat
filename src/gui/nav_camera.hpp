@@ -57,6 +57,7 @@ namespace lfs::gui {
         NavCamera();
 
         void resetHome();
+        void setWorldUp(const glm::vec3& up);
         void setWorldUpFromCameras(const std::vector<CameraEntry>& cams);
         void resetWorldUp() noexcept;
         void frameBounds(const glm::vec3& min_pt, const glm::vec3& max_pt);

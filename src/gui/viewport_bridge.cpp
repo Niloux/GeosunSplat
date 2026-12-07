@@ -109,14 +109,31 @@ namespace lfs::gui {
         settings.mip_filter = params.optimization.mip_filter;
     }
 
+    bool ViewportBridge::usesStandaloneWorldUp(const lfs::app::TrainingSession& session) const noexcept {
+        return cameras_.empty() && session.hasStandaloneFile() && session.hasRenderableContent();
+    }
+
+    void ViewportBridge::setStandaloneWorldUp(const glm::vec3& up, NavCamera& nav) {
+        if (standalone_world_up_ == up)
+            return;
+        standalone_world_up_ = up;
+        nav.setWorldUp(up);
+    }
+
+    void ViewportBridge::resetStandaloneWorldUp(NavCamera& nav) {
+        setStandaloneWorldUp(kDefaultStandaloneWorldUp, nav);
+    }
+
     void ViewportBridge::frameLoadedContent(
         const lfs::app::TrainingSession& session,
         NavCamera& nav,
         RenderSettings& settings) const {
-        if (cameras_.empty()) {
-            nav.resetWorldUp();
-        } else {
+        if (!cameras_.empty()) {
             nav.setWorldUpFromCameras(cameras_);
+        } else if (usesStandaloneWorldUp(session)) {
+            nav.setWorldUp(standalone_world_up_);
+        } else {
+            nav.resetWorldUp();
         }
 
         if (!session.hasSplats() && session.hasPointCloud()) {
