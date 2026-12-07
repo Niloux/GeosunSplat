@@ -3,7 +3,7 @@
 
 # Event bridge STATIC library
 
-add_library(lfs_event_bridge STATIC
+add_library(gsplat_event_bridge STATIC
     event_bridge.cpp
     control_boundary.cpp
     command_center.cpp
@@ -11,29 +11,29 @@ add_library(lfs_event_bridge STATIC
     localization_manager.cpp
 )
 
-target_include_directories(lfs_event_bridge
+target_include_directories(gsplat_event_bridge
     PUBLIC
         ${CMAKE_CURRENT_SOURCE_DIR}
         ${CMAKE_SOURCE_DIR}/src
         ${CMAKE_SOURCE_DIR}/src/core/include
 )
 
-target_link_libraries(lfs_event_bridge
+target_link_libraries(gsplat_event_bridge
     PUBLIC
         CUDA::cudart
     PRIVATE
-        lfs_logger
-        lfs_geometry
+        gsplat_logger
+        gsplat_geometry
         spdlog::spdlog
         nlohmann_json::nlohmann_json
 )
 
-target_compile_definitions(lfs_event_bridge
+target_compile_definitions(gsplat_event_bridge
     PUBLIC
         LFS_STATIC_BUILD
 )
 
-set_target_properties(lfs_event_bridge PROPERTIES
+set_target_properties(gsplat_event_bridge PROPERTIES
     POSITION_INDEPENDENT_CODE ON
     CXX_STANDARD 23
     CXX_STANDARD_REQUIRED ON

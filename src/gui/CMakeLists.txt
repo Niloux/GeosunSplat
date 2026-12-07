@@ -5,7 +5,7 @@
 find_package(imgui CONFIG REQUIRED)
 find_package(implot CONFIG REQUIRED)
 
-add_library(lfs_gui STATIC
+add_library(gsplat_gui STATIC
     app_context.hpp
     app_context.cpp
     cuda_renderer.hpp
@@ -41,7 +41,7 @@ add_library(lfs_gui STATIC
     viewport_stage.cpp
 )
 
-target_include_directories(lfs_gui
+target_include_directories(gsplat_gui
     PUBLIC
         ${CMAKE_SOURCE_DIR}/src
     PRIVATE
@@ -53,36 +53,36 @@ target_include_directories(lfs_gui
         ${CUDAToolkit_INCLUDE_DIRS}
 )
 
-target_compile_definitions(lfs_gui PRIVATE
+target_compile_definitions(gsplat_gui PRIVATE
     NOMINMAX
     WIN32_LEAN_AND_MEAN
     UNICODE
     _UNICODE
 )
 
-target_compile_features(lfs_gui PRIVATE cxx_std_23)
+target_compile_features(gsplat_gui PRIVATE cxx_std_23)
 
-set_target_properties(lfs_gui PROPERTIES
+set_target_properties(gsplat_gui PROPERTIES
     CXX_STANDARD 23
     CXX_STANDARD_REQUIRED ON
     CUDA_STANDARD 20
     CUDA_STANDARD_REQUIRED ON
-    CUDA_ARCHITECTURES "${LichtFeld-Studio_CUDA_ARCH}"
+    CUDA_ARCHITECTURES "${GEOSUNSPLAT_CUDA_ARCH}"
     CUDA_SEPARABLE_COMPILATION OFF
     POSITION_INDEPENDENT_CODE ON
 )
 
-target_compile_options(lfs_gui PRIVATE
+target_compile_options(gsplat_gui PRIVATE
     $<$<COMPILE_LANGUAGE:CXX>:/W4>
     $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CXX_COMPILER_ID:MSVC>,$<CONFIG:Debug>>:-O0 -g --extended-lambda --expt-relaxed-constexpr -Xcompiler=/utf-8>
     $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CXX_COMPILER_ID:MSVC>,$<CONFIG:Release>>:-O3 -use_fast_math --extended-lambda --expt-relaxed-constexpr -Xcompiler=/DNDEBUG -Xcompiler=/utf-8>
 )
 
-target_link_libraries(lfs_gui
+target_link_libraries(gsplat_gui
     PUBLIC
-        lfs_app
+        gsplat_app
     PRIVATE
-        gsplat_backend_lfs
+        gsplat_raster_backend
         imgui::imgui
         implot::implot
         CUDA::cudart

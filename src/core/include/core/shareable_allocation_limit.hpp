@@ -13,16 +13,16 @@
 
 namespace lfs::core {
 
-    inline constexpr const char* kShareableAllocLimitEnvName = "LFS_SHAREABLE_ALLOC_LIMIT_BYTES";
-    inline constexpr const char* kShareableChunkBytesEnvName = "LFS_SHAREABLE_CHUNK_BYTES";
+    inline constexpr const char* kShareableAllocLimitEnvName = "GSPLAT_SHAREABLE_ALLOC_LIMIT_BYTES";
+    inline constexpr const char* kShareableChunkBytesEnvName = "GSPLAT_SHAREABLE_CHUNK_BYTES";
 
     class LFS_CORE_API ShareableAllocationLimitError : public TensorError {
     public:
         explicit ShareableAllocationLimitError(const std::string& msg, const Tensor* t = nullptr);
     };
 
-    // Unrounded per-allocation ceiling: min(env LFS_SHAREABLE_CHUNK_BYTES or
-    // LFS_SHAREABLE_ALLOC_LIMIT_BYTES, 4 GiB - 64 MiB, device limit if published).
+    // Unrounded per-allocation ceiling: min(env GSPLAT_SHAREABLE_CHUNK_BYTES or
+    // GSPLAT_SHAREABLE_ALLOC_LIMIT_BYTES, 4 GiB - 64 MiB, device limit if published).
     [[nodiscard]] LFS_CORE_API std::size_t max_shareable_allocation_bytes();
 
     // Same ceiling rounded down to the CUDA VMM granularity, never below one granule.

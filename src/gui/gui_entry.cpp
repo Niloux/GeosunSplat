@@ -46,7 +46,7 @@ namespace lfs::gui {
             MessageBoxW(
                 nullptr,
                 L"未检测到可用的 NVIDIA CUDA GPU 或驱动版本过低。",
-                L"LichtFeld Slim",
+                L"Geosun Splat",
                 MB_ICONERROR | MB_OK);
             lfs::app::teardown_and_exit(1, false);
         }
@@ -56,8 +56,8 @@ namespace lfs::gui {
             UiState ui_state = loadUiState();
 
             D3D11Host host;
-            if (!host.create({L"LichtFeld Slim", ui_state.win_width, ui_state.win_height, true, ui_state.win_maximized})) {
-                MessageBoxW(nullptr, L"无法初始化 Direct3D 11 窗口。", L"LichtFeld Slim", MB_ICONERROR | MB_OK);
+            if (!host.create({L"Geosun Splat", ui_state.win_width, ui_state.win_height, true, ui_state.win_maximized})) {
+                MessageBoxW(nullptr, L"无法初始化 Direct3D 11 窗口。", L"Geosun Splat", MB_ICONERROR | MB_OK);
                 lfs::app::teardown_and_exit(1, false);
             }
 
@@ -293,13 +293,13 @@ namespace lfs::gui {
                 const float title_progress = (ctx.stats.total_iterations > 0)
                                                  ? std::clamp(static_cast<float>(ctx.stats.iteration) / static_cast<float>(ctx.stats.total_iterations), 0.0f, 1.0f)
                                                  : 0.0f;
-                std::string desired_title = "LichtFeld Slim";
+                std::string desired_title = "Geosun Splat";
                 if (ctx.stats.state == lfs::app::SessionState::Training && ctx.stats.total_iterations > 0) {
-                    desired_title = std::format("[{:.0f}%] {} - LichtFeld Slim", title_progress * 100.0f, src_title);
+                    desired_title = std::format("[{:.0f}%] {} - Geosun Splat", title_progress * 100.0f, src_title);
                 } else if (ctx.stats.state == lfs::app::SessionState::Paused && ctx.stats.total_iterations > 0) {
-                    desired_title = std::format("[已暂停 {:.0f}%] {} - LichtFeld Slim", title_progress * 100.0f, src_title);
+                    desired_title = std::format("[已暂停 {:.0f}%] {} - Geosun Splat", title_progress * 100.0f, src_title);
                 } else if (ctx.session.hasRenderableContent() || !ctx.session.params().dataset.data_path.empty()) {
-                    desired_title = std::format("{} - LichtFeld Slim", src_title);
+                    desired_title = std::format("{} - Geosun Splat", src_title);
                 }
                 if (desired_title != ctx.last_window_title) {
                     ctx.host.setTitle(lfs::core::utf8_to_wstring(desired_title));

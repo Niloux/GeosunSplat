@@ -307,7 +307,7 @@ namespace lfs::io {
         }
 
         bool should_run_nvimgcodec_diagnostics() {
-            return lfs::core::environment::flag("LFS_NVCODEC_DIAGNOSTICS");
+            return lfs::core::environment::flag("GSPLAT_NVCODEC_DIAGNOSTICS");
         }
 
         // 16x16 baseline JPEG. Built-in modules alone create an instance that decodes no JPEG, so the GPU path
@@ -1137,7 +1137,7 @@ namespace lfs::io {
         [[nodiscard]] int resolve_max_cpu_threads(const int requested) {
             if (requested > 0)
                 return requested;
-            if (const auto env = lfs::core::environment::unsigned_integer<unsigned>("LFS_NVCODEC_CPU_THREADS"))
+            if (const auto env = lfs::core::environment::unsigned_integer<unsigned>("GSPLAT_NVCODEC_CPU_THREADS"))
                 return static_cast<int>(*env); // 0 restores nvImageCodec's one-per-core default
             return DEFAULT_MAX_CPU_THREADS;
         }
@@ -1268,7 +1268,7 @@ namespace lfs::io {
                 LOG_INFO("JPEG decoding runs on the GPU (nvImageCodec)");
             } else {
                 LOG_WARN("JPEG decoding runs on the CPU: nvImageCodec cannot decode JPEG on this system{}. "
-                         "Set LFS_NVCODEC_DIAGNOSTICS=1 for details.",
+                         "Set GSPLAT_NVCODEC_DIAGNOSTICS=1 for details.",
                          reason.empty() ? std::string{} : " (" + reason + ")");
             }
         });

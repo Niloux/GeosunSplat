@@ -7,7 +7,7 @@
 
 #include "core/logger.hpp"
 #include "core/path_utils.hpp"
-#include "core/user_paths.hpp"
+#include "core/runtime_paths.hpp"
 #include "core/utc_time.hpp"
 #include "product_identity.hpp"
 
@@ -37,18 +37,16 @@ namespace lfs::core {
         std::optional<SessionBreadcrumb> previous_record;
         std::optional<SessionBreadcrumb> current_record;
 
-        fs::path breadcrumb_path() {
-            const auto paths = UserPaths::resolve();
-            return (paths ? paths->logDir()
-                          : lichtfeld_home_directory() / LFS_USER_DIRECTORY / "logs") /
-                   "last_session.json";
+        std::optional<fs::path> breadcrumb_path() {
+            if (const auto dir = runtime_log_directory())
+                return *dir / "last_session.json";
+            return std::nullopt;
         }
 
-        fs::path snapshot_path() {
-            const auto paths = UserPaths::resolve();
-            return (paths ? paths->logDir()
-                          : lichtfeld_home_directory() / LFS_USER_DIRECTORY / "logs") /
-                   "previous_session.log";
+        std::optional<fs::path> snapshot_path() {
+            if (const auto dir = runtime_log_directory())
+                return *dir / "previous_session.log";
+            return std::nullopt;
         }
 
         std::uint64_t process_id() {
@@ -81,7 +79,7 @@ namespace lfs::core {
         }
 
         bool write_atomically(const fs::path& path, const std::string_view contents) {
-            return writeTextFileAtomically(path, std::string(contents)).has_value();
+            return write_text_file_atomically(path, contents);
         }
 
         bool write_record(const fs::path& path, const SessionBreadcrumb& record) {
@@ -119,13 +117,13 @@ namespace lfs::core {
             return tail;
         }
 
-        bool snapshot_previous_log(const std::string& live_log_path) {
+        bool snapshot_previous_log(const std::string& live_log_path, const fs::path& target_snapshot) {
             if (live_log_path.empty())
                 return false;
             const std::string tail = read_log_tail(utf8_to_path(live_log_path));
             if (tail.empty())
                 return false;
-            return write_atomically(snapshot_path(), tail);
+            return write_atomically(target_snapshot, tail);
         }
 
     } // namespace
@@ -133,11 +131,17 @@ namespace lfs::core {
     void record_session_start() noexcept {
         try {
             std::lock_guard lock(breadcrumb_mutex);
-            previous_record = decode_record(breadcrumb_path());
+            const auto bc_path = breadcrumb_path();
+            const auto snap_path = snapshot_path();
+            const auto live_log_path = runtime_log_file();
+            if (!bc_path || !snap_path || !live_log_path)
+                return;
+
+            previous_record = decode_record(*bc_path);
             if (previous_record && !previous_record->clean_exit) {
                 try {
-                    if (snapshot_previous_log(previous_record->log_path))
-                        previous_record->log_path = path_to_utf8(snapshot_path());
+                    if (snapshot_previous_log(previous_record->log_path, *snap_path))
+                        previous_record->log_path = path_to_utf8(*snap_path);
                     else
                         previous_record->log_path.clear();
                 } catch (...) {
@@ -147,18 +151,13 @@ namespace lfs::core {
                 previous_record->log_path.clear();
             }
 
-            const auto paths = UserPaths::resolve();
-            const auto live_log_path =
-                (paths ? paths->logDir()
-                       : lichtfeld_home_directory() / LFS_USER_DIRECTORY / "logs") /
-                LFS_LOG_FILENAME;
             current_record = SessionBreadcrumb{
                 .pid = process_id(),
                 .started_at = utc_now(),
-                .log_path = path_to_utf8(live_log_path),
+                .log_path = path_to_utf8(*live_log_path),
                 .clean_exit = false,
             };
-            static_cast<void>(write_record(breadcrumb_path(), *current_record));
+            static_cast<void>(write_record(*bc_path, *current_record));
         } catch (...) {
         }
     }
@@ -168,8 +167,11 @@ namespace lfs::core {
             std::lock_guard lock(breadcrumb_mutex);
             if (!current_record)
                 return;
+            const auto bc_path = breadcrumb_path();
+            if (!bc_path)
+                return;
             current_record->clean_exit = true;
-            static_cast<void>(write_record(breadcrumb_path(), *current_record));
+            static_cast<void>(write_record(*bc_path, *current_record));
         } catch (...) {
         }
     }

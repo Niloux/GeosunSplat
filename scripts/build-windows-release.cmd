@@ -1,5 +1,5 @@
 @echo off
-rem Build the windows-release preset (LichtFeld-Slim.exe).
+rem Build the windows-release preset (GeosunSplat.exe).
 rem Usage: scripts\build-windows-release.cmd [clean]
 rem
 rem With Chinese MSVC, cl reports its /showIncludes notes in UTF-8 and the
@@ -53,20 +53,20 @@ if exist "%BUILD%\.ninja_deps" if exist "%BUILD%\CMakeCache.txt" (
     if errorlevel 1 exit /b 1
 )
 
-cmake --build "%BUILD%" --target LichtFeld-Slim
+cmake --build "%BUILD%" --target GeosunSplat
 if errorlevel 1 exit /b 1
 
-"%BUILD%\LichtFeld-Slim.exe" --version
+"%BUILD%\GeosunSplat.exe" --version
 if errorlevel 1 (
-    echo Smoke test failed: LichtFeld-Slim.exe --version returned errorlevel %ERRORLEVEL%.
+    echo Smoke test failed: GeosunSplat.exe --version returned errorlevel %ERRORLEVEL%.
     exit /b 1
 )
 
-"%BUILD%\LichtFeld-Slim.exe" --headless --help >nul
+"%BUILD%\GeosunSplat.exe" --headless --help >nul
 if errorlevel 1 (
-    echo Smoke test failed: LichtFeld-Slim.exe --headless --help returned errorlevel %ERRORLEVEL%.
+    echo Smoke test failed: GeosunSplat.exe --headless --help returned errorlevel %ERRORLEVEL%.
     exit /b 1
 )
 
 echo.
-echo Built %BUILD%\LichtFeld-Slim.exe
+echo Built %BUILD%\GeosunSplat.exe

@@ -641,7 +641,7 @@ namespace lfs::training {
 
             auto phase_arena = std::make_shared<RasterizerPhaseArena>(
                 arena.get_allocator(frame_id, "gsplat.phase_arena"), fwd_stream,
-                std::getenv("LFS_GSPLAT_PHASE_POISON") != nullptr);
+                std::getenv("GSPLAT_PHASE_POISON") != nullptr);
             phase_arena->begin_phase(RasterizerPhaseArena::Phase::Forward, 0);
             auto make_fwd_oom_error = [](const size_t bytes) {
                 return lfs::Exception(lfs::make_error(lfs::ErrorInit{

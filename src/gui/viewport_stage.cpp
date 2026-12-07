@@ -272,7 +272,7 @@ namespace lfs::gui {
                             logo_sz);
 
                         ImGui::Spacing();
-                        const char* title = "LichtFeld Slim";
+                        const char* title = "Geosun Splat";
                         if (ctx.fonts.ui_semibold)
                             ImGui::PushFont(ctx.fonts.ui_semibold, theme::kFontSizeTitle);
                         const ImVec2 title_sz = ImGui::CalcTextSize(title);

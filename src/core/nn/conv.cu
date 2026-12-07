@@ -797,7 +797,7 @@ namespace lfs::core::nn::kernels {
         auto* wt = static_cast<const __half*>(weight);
         auto* y = static_cast<__half*>(output);
         auto* b = static_cast<const __half*>(bias);
-        const char* const forced_path = std::getenv("LFS_LPIPS_CONV");
+        const char* const forced_path = std::getenv("GSPLAT_LPIPS_CONV");
         const bool force_simt = forced_path && std::strcmp(forced_path, "simt") == 0;
         const bool force_wmma = forced_path && std::strcmp(forced_path, "wmma") == 0;
         const bool force_mma = forced_path && std::strcmp(forced_path, "mma") == 0;

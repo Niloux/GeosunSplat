@@ -30,7 +30,7 @@ namespace lfs::training::joint_adam {
 
     [[nodiscard]] inline bool stochastic_rounding_enabled() noexcept {
         static const bool enabled = [] {
-            const char* v = std::getenv("LFS_ADAM_SR");
+            const char* v = std::getenv("GSPLAT_ADAM_SR");
             return v == nullptr || v[0] != '0';
         }();
         return enabled;

@@ -52,8 +52,7 @@ namespace lfs::training {
         std::uint64_t bytes = 0;
     };
 
-    // Serialize the exact LFKP stream to a seekable destination for embedding
-    // in a .licht CKPT chapter.
+    // Serialize the exact LFKP stream to a seekable destination (.resume checkpoint).
     // An initialized POPSpa controller requires its dedicated Adam optimizer;
     // the two form one v4 payload.
     [[nodiscard]] lfs::Result<CheckpointStreamResult>

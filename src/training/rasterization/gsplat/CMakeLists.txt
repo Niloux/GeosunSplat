@@ -37,20 +37,19 @@ set(GSPLAT_SOURCES
         SphericalHarmonicsCUDA.cu
 )
 
-# lfs suffix avoids conflict with legacy gsplat_backend
-add_library(gsplat_backend_lfs STATIC ${GSPLAT_SOURCES})
+add_library(gsplat_raster_backend STATIC ${GSPLAT_SOURCES})
 
-set_target_properties(gsplat_backend_lfs PROPERTIES
+set_target_properties(gsplat_raster_backend PROPERTIES
         CXX_STANDARD 23
         CXX_STANDARD_REQUIRED ON
         CUDA_STANDARD 20
         CUDA_STANDARD_REQUIRED ON
-        CUDA_ARCHITECTURES "${LichtFeld-Studio_CUDA_ARCH}"
+        CUDA_ARCHITECTURES "${GEOSUNSPLAT_CUDA_ARCH}"
         CUDA_SEPARABLE_COMPILATION OFF
         POSITION_INDEPENDENT_CODE ON
 )
 
-target_include_directories(gsplat_backend_lfs
+target_include_directories(gsplat_raster_backend
         PUBLIC
         ${CMAKE_SOURCE_DIR}/include
         ${CUDAToolkit_INCLUDE_DIRS}
@@ -62,14 +61,14 @@ target_include_directories(gsplat_backend_lfs
         ${CMAKE_SOURCE_DIR}/src/diagnostics/include
 )
 
-target_link_libraries(gsplat_backend_lfs
+target_link_libraries(gsplat_raster_backend
         PUBLIC
         CUDA::cudart
         CUDA::curand
         glm::glm
 )
 
-target_compile_options(gsplat_backend_lfs PRIVATE
+target_compile_options(gsplat_raster_backend PRIVATE
   # CUDA device code + MSVC host compiler flags (Windows only)
   $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CXX_COMPILER_ID:MSVC>,$<CONFIG:Debug>>:-O0 -g --expt-relaxed-constexpr>
   $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CXX_COMPILER_ID:MSVC>,$<CONFIG:Release>>:-O3 --use_fast_math --expt-relaxed-constexpr --diag-suppress=20012,186,221 -Xcompiler=/DNDEBUG>
@@ -88,15 +87,15 @@ target_compile_options(gsplat_backend_lfs PRIVATE
 )
 
 # GLM_COMPILER must not be set externally — platform.h redefines it unconditionally (C4005)
-target_compile_definitions(gsplat_backend_lfs PRIVATE
+target_compile_definitions(gsplat_raster_backend PRIVATE
     GLM_FORCE_CUDA
 )
 
-target_compile_definitions(gsplat_backend_lfs PUBLIC
-    LFS_CUDA_FAILURE_INJECTION_ENABLED=$<BOOL:${LFS_ENABLE_CUDA_FAILURE_INJECTION}>)
+target_compile_definitions(gsplat_raster_backend PUBLIC
+    LFS_CUDA_FAILURE_INJECTION_ENABLED=$<BOOL:${GSPLAT_ENABLE_CUDA_FAILURE_INJECTION}>)
 
 # Print debug info
-message(STATUS "gsplat_backend_lfs configuration:")
+message(STATUS "gsplat_raster_backend configuration:")
 message(STATUS "  - Sources: ${GSPLAT_SOURCES}")
 message(STATUS "  - Build type: ${CMAKE_BUILD_TYPE}")
 message(STATUS "  - C++ Standard: 23")

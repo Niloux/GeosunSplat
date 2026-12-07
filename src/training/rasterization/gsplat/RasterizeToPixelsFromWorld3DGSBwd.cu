@@ -1947,11 +1947,11 @@ namespace gsplat_lfs {
         }
     }
 
-    // The per-splat backward is the default; LFS_GUT_SPLAT_BWD=0 falls back to the
+    // The per-splat backward is the default; GSPLAT_GUT_SPLAT_BWD=0 falls back to the
     // per-pixel kernels.
     bool use_splat_backward() {
         static const bool enabled = [] {
-            const char* value = std::getenv("LFS_GUT_SPLAT_BWD");
+            const char* value = std::getenv("GSPLAT_GUT_SPLAT_BWD");
             return value == nullptr || value[0] != '0';
         }();
         return enabled;

@@ -8,22 +8,22 @@ set(GEOMETRY_SOURCES
     bounding_box.cpp
 )
 
-add_library(lfs_geometry STATIC ${GEOMETRY_SOURCES})
+add_library(gsplat_geometry STATIC ${GEOMETRY_SOURCES})
 
-target_include_directories(lfs_geometry
+target_include_directories(gsplat_geometry
     PUBLIC
         ${CMAKE_CURRENT_SOURCE_DIR}/include
         ${CMAKE_BINARY_DIR}/include
         ${CMAKE_CURRENT_SOURCE_DIR}/../core/include
 )
 
-target_link_libraries(lfs_geometry
+target_link_libraries(gsplat_geometry
     PUBLIC
         glm::glm
         nlohmann_json::nlohmann_json
 )
 
-set_target_properties(lfs_geometry PROPERTIES
+set_target_properties(gsplat_geometry PROPERTIES
     CXX_STANDARD 23
     CXX_STANDARD_REQUIRED ON
     POSITION_INDEPENDENT_CODE ON

@@ -315,7 +315,7 @@ namespace lfs::core {
             int max_cap = 1000000;
 
             std::vector<size_t> eval_steps = {7'000, 30'000}; // Steps to evaluate the model
-            std::vector<size_t> save_steps = {7'000, 30'000}; // Steps at which to save the project (project.licht)
+            std::vector<size_t> save_steps = {7'000, 30'000}; // Steps at which to save checkpoints/exports
             bool keep_all_checkpoints = false;
             bool bg_modulation = false;                        // Enable sinusoidal background modulation
             bool enable_eval = false;                          // Only evaluate when explicitly enabled
@@ -592,10 +592,8 @@ namespace lfs::core {
             static DatasetConfig from_json(const nlohmann::json& j);
             [[nodiscard]] std::string validate() const;
 
-            // output_name without a splat or project extension, so "scene.ply" names scene.ply, not scene.ply.ply.
+            // output_name without a splat extension, so "scene.ply" names scene.ply, not scene.ply.ply.
             [[nodiscard]] std::string output_stem() const;
-            // output_path/<output_stem>.licht, or output_path/project.licht without an output name.
-            [[nodiscard]] std::filesystem::path project_file() const;
         };
 
         struct LFS_CORE_API ServerConfig {
@@ -623,7 +621,7 @@ namespace lfs::core {
         enum class OutputFormat;
 
         // Process-local presence map for --resume. Keys dumped here are the
-        // only ones re-applied after a project/checkpoint restore; omitted
+        // only ones re-applied after a checkpoint restore; omitted
         // keys leave the restored values untouched. Not serialized.
         struct LFS_CORE_API ExplicitTrainingOverrides {
             std::string optimization_json;
@@ -689,27 +687,6 @@ namespace lfs::core {
             // Checkpoint to resume training from
             std::optional<std::filesystem::path> resume_checkpoint = std::nullopt;
 
-            // Project to open as the GUI lifecycle document.
-            std::optional<std::filesystem::path> project_path = std::nullopt;
-
-            // Embedded CKPT project to resume training from. The display model
-            // is hydrated first; full trainer state must be loaded before
-            // train() is allowed to start.
-            std::optional<std::filesystem::path> resume_project = std::nullopt;
-
-            // Untrained .licht passed to --data-path. Its REFS dataset folder,
-            // or the embedded dataset copy, becomes the training data source.
-            std::optional<std::filesystem::path> dataset_project = std::nullopt;
-
-            // Headless/integration-test trigger for the production training
-            // snapshot path, at each of these sorted iterations. Empty
-            // save_project_path saves into the bound project destination.
-            // Several iterations require a save_project_path; each is then a
-            // standalone <stem>_<iter>.licht holding only that iteration's
-            // checkpoint.
-            std::vector<size_t> save_project_at_iteration;
-            std::filesystem::path save_project_path;
-
             // Headless camera-path -> video render mode (see --render-camera-path)
             std::optional<RenderPathConfig> render_path = std::nullopt;
 
@@ -723,8 +700,7 @@ namespace lfs::core {
             // Python scripts to execute for custom training callbacks
             std::vector<std::filesystem::path> python_scripts;
 
-            // Additional final-splat exports written next to project.licht after
-            // training completes. Empty = only the .licht project is written.
+            // Final-splat exports written to output_path after training completes.
             std::vector<OutputFormat> export_formats;
             int sog_iterations = 10;
             int lod_levels = 4;

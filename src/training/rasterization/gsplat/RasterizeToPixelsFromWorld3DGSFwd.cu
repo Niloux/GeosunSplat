@@ -371,7 +371,7 @@ namespace gsplat_lfs {
 
     bool use_micro_forward() {
         static const bool enabled = [] {
-            const char* value = std::getenv("LFS_GUT_MICRO_FWD");
+            const char* value = std::getenv("GSPLAT_GUT_MICRO_FWD");
             return value == nullptr || value[0] != '0';
         }();
         return enabled;

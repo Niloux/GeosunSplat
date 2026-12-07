@@ -6,7 +6,7 @@ include_guard(GLOBAL)
 
 # Validate the opt-in overlay before project() runs vcpkg. Standard presets,
 # custom triplets and user-managed overlays keep their existing behavior.
-function(lfs_validate_vcpkg_profile)
+function(gsplat_validate_vcpkg_profile)
     file(REAL_PATH "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/triplets/release-only" _release_overlay)
     set(_uses_release_overlay FALSE)
     foreach(_overlay IN LISTS VCPKG_OVERLAY_TRIPLETS)
@@ -25,7 +25,7 @@ function(lfs_validate_vcpkg_profile)
     get_property(_multi_config GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
     if(_multi_config OR NOT CMAKE_BUILD_TYPE MATCHES "^(Release|RelWithDebInfo|MinSizeRel)$")
         message(FATAL_ERROR
-            "The LichtFeld Release-only vcpkg profile requires a single-config "
+            "The GeosunSplat Release-only vcpkg profile requires a single-config "
             "Release, RelWithDebInfo or MinSizeRel build. Use a separate build "
             "directory with the standard triplet for Debug or multi-config builds "
             "(for example, cmake --preset debug). "
@@ -35,7 +35,7 @@ function(lfs_validate_vcpkg_profile)
     if(NOT VCPKG_TARGET_TRIPLET MATCHES "^x64-(windows|linux)$" OR
        NOT VCPKG_HOST_TRIPLET STREQUAL VCPKG_TARGET_TRIPLET)
         message(FATAL_ERROR
-            "The LichtFeld Release-only vcpkg profile requires matching native "
+            "The GeosunSplat Release-only vcpkg profile requires matching native "
             "x64-windows or x64-linux target and host triplets. Use the standard "
             "presets for other architectures or custom triplets.")
     endif()

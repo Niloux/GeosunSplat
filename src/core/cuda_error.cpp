@@ -347,7 +347,7 @@ namespace lfs::core {
             append_breadcrumbs(out, breadcrumbs);
             append_address_annotations(out, breadcrumbs);
             out << "Hint: CUDA reports async errors at the next sync point. Set "
-                   "LFS_CUDA_SYNC_DEBUG=cuda-sync to synchronize after every op and pinpoint the true origin.\n";
+                   "GSPLAT_CUDA_SYNC_DEBUG=cuda-sync to synchronize after every op and pinpoint the true origin.\n";
         }
 
         void ensure_cuda_failure_report_provider_registered() {
@@ -588,8 +588,8 @@ namespace lfs::core {
 
     unsigned diagnostic_modes() noexcept {
         static const unsigned modes = [] {
-            const auto sync_debug_value = environment::value("LFS_CUDA_SYNC_DEBUG");
-            const auto vk_validation_fatal_value = environment::value("LFS_VK_VALIDATION_FATAL");
+            const auto sync_debug_value = environment::value("GSPLAT_CUDA_SYNC_DEBUG");
+            const auto vk_validation_fatal_value = environment::value("GSPLAT_VK_VALIDATION_FATAL");
             const ParsedDiagnosticModes parsed = parse_diagnostic_modes(
                 sync_debug_value ? std::optional<std::string_view>{*sync_debug_value} : std::nullopt,
                 vk_validation_fatal_value ? std::optional<std::string_view>{*vk_validation_fatal_value}
@@ -598,13 +598,13 @@ namespace lfs::core {
                 if (parsed.legacy_alias_present) {
                     std::fprintf(
                         stderr,
-                        "LFS_VK_VALIDATION_FATAL is deprecated; set LFS_CUDA_SYNC_DEBUG=vk-fatal "
+                        "GSPLAT_VK_VALIDATION_FATAL is deprecated; set GSPLAT_CUDA_SYNC_DEBUG=vk-fatal "
                         "(or add vk-fatal to its mode list) instead.\n");
                 }
                 if (parsed.unknown_tokens_present) {
                     std::fprintf(
                         stderr,
-                        "LFS_CUDA_SYNC_DEBUG: ignoring unknown mode token(s) [%s]; valid modes are "
+                        "GSPLAT_CUDA_SYNC_DEBUG: ignoring unknown mode token(s) [%s]; valid modes are "
                         "cuda-sync, device-trap, vk-fatal.\n",
                         parsed.unknown_tokens.c_str());
                 }
@@ -632,7 +632,7 @@ namespace lfs::core {
                 std::call_once(g_sync_debug_log_once, [] {
                     std::fprintf(
                         stderr,
-                        "LFS_CUDA_SYNC_DEBUG active (cuda-sync mode): synchronizing before and after "
+                        "GSPLAT_CUDA_SYNC_DEBUG active (cuda-sync mode): synchronizing before and after "
                         "every checked CUDA operation\n");
                 });
             }

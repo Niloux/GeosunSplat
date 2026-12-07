@@ -395,7 +395,7 @@ namespace lfs::core {
     size_t MemoryPressureCoordinator::reserve_bytes() const noexcept {
         std::call_once(impl_->reserve_once, [this]() {
             size_t reserve = static_cast<size_t>(512) * 1024 * 1024;
-            if (const auto mb = environment::unsigned_integer<unsigned long long>("LFS_VRAM_RESERVE_MB");
+            if (const auto mb = environment::unsigned_integer<unsigned long long>("GSPLAT_VRAM_RESERVE_MB");
                 mb && *mb > 0) {
                 constexpr size_t MIB = size_t{1024} * 1024;
                 reserve = *mb > std::numeric_limits<size_t>::max() / MIB

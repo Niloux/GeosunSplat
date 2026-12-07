@@ -35,7 +35,7 @@ namespace lfs::core {
                                                   uint64_t required,
                                                   std::string_view field);
         // Consume one serialized tensor without allocating host or device storage.
-        // Uses a seek over the payload so framed .licht streams do not decompress it.
+        // Uses a seek over the payload so framed checkpoint streams do not decompress it.
         LFS_CORE_API void skip_serialized_tensor(std::istream& is);
 
         struct TensorLoadTiming {

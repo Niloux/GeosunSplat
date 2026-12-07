@@ -6,6 +6,7 @@
 #include "core/environment.hpp"
 #include "core/native_fs.hpp"
 #include "core/path_utils.hpp"
+#include "core/runtime_paths.hpp"
 #include "diagnostics/vram_profiler.hpp"
 #include "product_identity.hpp"
 #include <algorithm>
@@ -52,23 +53,6 @@ namespace lfs::core {
         if (newline == std::string_view::npos)
             return std::string(text.substr(start));
         return std::string(text.substr(newline + 1));
-    }
-
-    std::filesystem::path lichtfeld_home_directory() {
-#ifdef _WIN32
-        if (const auto profile = environment::value("USERPROFILE"))
-            return utf8_to_path(*profile);
-        const auto drive = environment::value("HOMEDRIVE");
-        const auto homepath = environment::value("HOMEPATH");
-        if (drive && homepath)
-            return utf8_to_path(*drive + *homepath);
-        if (const auto home = environment::value("HOME"))
-            return utf8_to_path(*home);
-#else
-        if (const auto home = environment::value("HOME"))
-            return utf8_to_path(*home);
-#endif
-        return lfs::core::native_fs::temp_directory_path();
     }
 
     namespace {
@@ -518,14 +502,10 @@ namespace lfs::core {
             }
         }
 
-        fs::path resolve_default_log_directory(const std::string& user_dir_override) {
+        std::optional<fs::path> resolve_default_log_path(const std::string& user_dir_override) {
             if (!user_dir_override.empty())
-                return utf8_to_path(user_dir_override) / "logs";
-            return lichtfeld_home_directory() / LFS_USER_DIRECTORY / "logs";
-        }
-
-        fs::path resolve_default_log_path(const std::string& user_dir_override) {
-            return resolve_default_log_directory(user_dir_override) / LFS_LOG_FILENAME;
+                return utf8_to_path(user_dir_override) / "logs" / GSPLAT_LOG_FILENAME;
+            return runtime_log_file();
         }
 
         // Keeps a line that passes the startup level or the current Capture
@@ -592,14 +572,14 @@ namespace lfs::core {
             std::error_code ec;
             native_fs::create_directories(path.parent_path(), ec);
             if (ec) {
-                std::fprintf(stderr, LFS_PRODUCT_NAME ": could not create log directory '%s': %s\n",
+                std::fprintf(stderr, GSPLAT_PRODUCT_NAME ": could not create log directory '%s': %s\n",
                              path_to_utf8(path.parent_path()).c_str(), ec.message().c_str());
                 return nullptr;
             }
             try {
                 return make_rotating_file_sink(path);
             } catch (const std::exception& e) {
-                std::fprintf(stderr, LFS_PRODUCT_NAME ": could not open default log file '%s': %s\n",
+                std::fprintf(stderr, GSPLAT_PRODUCT_NAME ": could not open default log file '%s': %s\n",
                              path_to_utf8(path).c_str(), e.what());
                 return nullptr;
             }
@@ -690,26 +670,29 @@ namespace lfs::core {
         impl_->memory_sink->set_level(spdlog::level::trace);
         sinks.push_back(impl_->memory_sink);
 
-        const fs::path default_log_path = resolve_default_log_path(default_log_dir_override);
+        const std::optional<fs::path> default_log_path = resolve_default_log_path(default_log_dir_override);
         const bool explicit_log_file = !log_file.empty();
         const fs::path explicit_path = explicit_log_file ? utf8_to_path(log_file) : fs::path{};
         bool explicit_uses_default = false;
-        if (auto default_sink = make_default_file_sink(default_log_path)) {
-            // An explicit --log-file that is the session file stays unfiltered.
-            explicit_uses_default =
-                explicit_log_file && same_log_target(default_log_path, explicit_path);
-            if (explicit_uses_default)
-                sinks.push_back(std::move(default_sink));
-            else
-                sinks.push_back(std::make_shared<StartupLevelFileSink>(
-                    std::move(default_sink), console_level, &global_level_));
+        if (default_log_path) {
+            if (auto default_sink = make_default_file_sink(*default_log_path)) {
+                // An explicit --log-file that is the session file stays unfiltered.
+                explicit_uses_default =
+                    explicit_log_file && same_log_target(*default_log_path, explicit_path);
+                if (explicit_uses_default)
+                    sinks.push_back(std::move(default_sink));
+                else
+                    sinks.push_back(std::make_shared<StartupLevelFileSink>(
+                        std::move(default_sink), console_level, &global_level_));
+            }
         }
 
         if (explicit_log_file && !explicit_uses_default) {
-            sinks.push_back(make_rotating_file_sink(explicit_path));
+            if (auto explicit_sink = make_default_file_sink(explicit_path))
+                sinks.push_back(std::move(explicit_sink));
         }
 
-        impl_->logger = std::make_shared<spdlog::logger>("lfs", sinks.begin(), sinks.end());
+        impl_->logger = std::make_shared<spdlog::logger>("gsplat", sinks.begin(), sinks.end());
         impl_->logger->set_level(spdlog::level::trace);
         // Gallery stage records are INFO lines. Flush at INFO so a native crash
         // immediately after a stage cannot erase the last durable breadcrumb.
@@ -722,8 +705,13 @@ namespace lfs::core {
         global_level_ = static_cast<uint8_t>(console_level);
         capture_all_to_file_ = !log_file.empty();
 
-        impl_->logger->log(spdlog::source_loc{__FILE__, __LINE__, __func__},
-                           spdlog::level::info, "Log file: {}", path_to_utf8(default_log_path));
+        if (default_log_path) {
+            impl_->logger->log(spdlog::source_loc{__FILE__, __LINE__, __func__},
+                               spdlog::level::info, "Log file: {}", path_to_utf8(*default_log_path));
+        } else if (explicit_log_file) {
+            impl_->logger->log(spdlog::source_loc{__FILE__, __LINE__, __func__},
+                               spdlog::level::info, "Log file: {}", log_file);
+        }
 
 #ifdef _WIN32
         const auto long_paths = fs::process_long_paths_enabled();
@@ -734,12 +722,13 @@ namespace lfs::core {
         // startup log. It exercises the same UTF-8 -> UTF-16 console path as a
         // real diagnostic without changing the terminal's shared code page.
         impl_->logger->log(spdlog::source_loc{__FILE__, __LINE__, __func__}, spdlog::level::info,
-                           LFS_PRODUCT_NAME " logger initialized \xE2\x80\x94 UTF-8 console: \xE2\x9C\x93");
+                           GSPLAT_PRODUCT_NAME " logger initialized \xE2\x80\x94 UTF-8 console: \xE2\x9C\x93");
 #endif
     }
 
     std::string Logger::default_log_file_path(const std::string& user_dir_override) {
-        return path_to_utf8(resolve_default_log_path(user_dir_override));
+        const auto resolved = resolve_default_log_path(user_dir_override);
+        return resolved ? path_to_utf8(*resolved) : std::string{};
     }
 
     bool Logger::is_ready() const noexcept {
@@ -805,12 +794,12 @@ namespace lfs::core {
             } catch (const std::exception& e) {
                 // LFS-CENSUS-OK(empty-catch): handler containment reports directly to
                 // stderr, not LOG_*, because the failure is Logger's own handler misbehaving.
-                std::fprintf(stderr, LFS_PRODUCT_NAME ": log handler %u threw '%s'; disabling it\n",
+                std::fprintf(stderr, GSPLAT_PRODUCT_NAME ": log handler %u threw '%s'; disabling it\n",
                              static_cast<unsigned>(token), e.what());
                 faulty_tokens.push_back(token);
             } catch (...) {
                 // LFS-CENSUS-OK(empty-catch): same rationale as the std::exception branch above.
-                std::fprintf(stderr, LFS_PRODUCT_NAME ": log handler %u threw a non-std exception; disabling it\n",
+                std::fprintf(stderr, GSPLAT_PRODUCT_NAME ": log handler %u threw a non-std exception; disabling it\n",
                              static_cast<unsigned>(token));
                 faulty_tokens.push_back(token);
             }

@@ -425,7 +425,7 @@ namespace lfs::io {
         }
 
         [[nodiscard]] std::filesystem::path run_spill_base() {
-            return get_temp_folder() / "LichtFeld" / "pipeline_runs";
+            return get_temp_folder() / "GeosunSplat" / "pipeline_runs";
         }
 
         void remove_stale_run_spill_directories() {

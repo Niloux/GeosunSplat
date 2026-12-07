@@ -21,7 +21,7 @@ namespace lfs::core::nn {
             return lfs::make_error({
                 .code = code,
                 .domain = lfs::ErrorDomain::IO,
-                .user_message = "Failed to read a LichtFeld weight file",
+                .user_message = "Failed to read a Geosun Splat weight file",
                 .detail = std::move(detail),
                 .detection = LFS_SOURCE_SITE_CURRENT(),
             });
@@ -104,7 +104,7 @@ namespace lfs::core::nn {
             return lfs::make_error({
                 .code = lfs::ErrorCode::DataLoss,
                 .domain = lfs::ErrorDomain::IO,
-                .user_message = "Failed to read a LichtFeld weight file",
+                .user_message = "Failed to read a Geosun Splat weight file",
                 .detail = std::format("JSON header parse failed: {}", ex.what()),
                 .detection = LFS_SOURCE_SITE_CURRENT(),
             });

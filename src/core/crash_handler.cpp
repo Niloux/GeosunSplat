@@ -17,7 +17,7 @@
 #include "core/pinned_memory_allocator.hpp"
 #include "core/tensor.hpp"
 #endif
-#include "core/user_paths.hpp"
+#include "core/runtime_paths.hpp"
 
 #include <algorithm>
 #include <array>
@@ -164,7 +164,7 @@ namespace lfs::core {
                                        : 0;
                 const int length = std::snprintf(
                     header.data(), header.size(),
-                    LFS_PRODUCT_NAME " unhandled exception 0x%08lx\r\n", code);
+                    GSPLAT_PRODUCT_NAME " unhandled exception 0x%08lx\r\n", code);
                 DWORD written = 0;
                 if (length > 0) {
                     WriteFile(crash_log, header.data(), static_cast<DWORD>(length), &written, nullptr);
@@ -209,15 +209,15 @@ namespace lfs::core {
 
         void fatal_signal_handler(const int signal_number) noexcept {
             static constexpr char SIGSEGV_HEADER[] =
-                "LichtFeld Studio fatal signal SIGSEGV; backtrace follows\n";
+                GSPLAT_PRODUCT_NAME " fatal signal SIGSEGV; backtrace follows\n";
             static constexpr char SIGABRT_HEADER[] =
-                "LichtFeld Studio fatal signal SIGABRT; backtrace follows\n";
+                GSPLAT_PRODUCT_NAME " fatal signal SIGABRT; backtrace follows\n";
             static constexpr char SIGFPE_HEADER[] =
-                "LichtFeld Studio fatal signal SIGFPE; backtrace follows\n";
+                GSPLAT_PRODUCT_NAME " fatal signal SIGFPE; backtrace follows\n";
             static constexpr char SIGBUS_HEADER[] =
-                "LichtFeld Studio fatal signal SIGBUS; backtrace follows\n";
+                GSPLAT_PRODUCT_NAME " fatal signal SIGBUS; backtrace follows\n";
             static constexpr char UNKNOWN_HEADER[] =
-                "LichtFeld Studio fatal signal; backtrace follows\n";
+                GSPLAT_PRODUCT_NAME " fatal signal; backtrace follows\n";
 
             const int fd = open_crash_log();
             switch (signal_number) {
@@ -313,7 +313,7 @@ namespace lfs::core {
         }
 
         [[nodiscard]] bool crash_handlers_disabled() noexcept {
-            return environment::flag("LFS_NO_CRASH_HANDLER");
+            return environment::flag("GSPLAT_NO_CRASH_HANDLER");
         }
 
     } // namespace
@@ -357,31 +357,22 @@ namespace lfs::core {
     void install_crash_handlers() {
         std::call_once(g_install_once, [] {
             if (crash_handlers_disabled()) {
-                std::fprintf(stderr, "Crash handlers disabled by LFS_NO_CRASH_HANDLER=1\n");
+                std::fprintf(stderr, "Crash handlers disabled by GSPLAT_NO_CRASH_HANDLER=1\n");
                 return;
             }
 
-            const auto paths = UserPaths::resolve();
-            if (paths) {
-                std::error_code error;
-                lfs::core::native_fs::create_directories(paths->logDir(), error);
-                if (!error) {
-                    const auto date = std::chrono::floor<std::chrono::seconds>(std::chrono::system_clock::now());
+            if (const auto log_dir = runtime_log_directory()) {
+                const auto date = std::chrono::floor<std::chrono::seconds>(std::chrono::system_clock::now());
 #ifdef _WIN32
-                    const auto pid = GetCurrentProcessId();
+                const auto pid = GetCurrentProcessId();
 #else
-                    const auto pid = ::getpid();
+                const auto pid = ::getpid();
 #endif
-                    g_crash_log_path = paths->logDir() /
-                                       std::format(LFS_PRODUCT_COMMAND "-crash-{:%Y-%m-%d-%H%M%S}-{}.log", date, pid);
+                g_crash_log_path = *log_dir /
+                                   std::format(GSPLAT_PRODUCT_COMMAND "-crash-{:%Y-%m-%d-%H%M%S}-{}.log", date, pid);
 #ifdef _WIN32
-                    g_crash_log_native_path = lfs::core::native_fs::native_path(g_crash_log_path);
+                g_crash_log_native_path = lfs::core::native_fs::native_path(g_crash_log_path);
 #endif
-                } else {
-                    std::fprintf(stderr, "Could not create crash log directory: %s\n", error.message().c_str());
-                }
-            } else {
-                std::fprintf(stderr, "Could not resolve the user directory for crash logs\n");
             }
 #ifdef _WIN32
             SetUnhandledExceptionFilter(unhandled_exception_filter);
@@ -399,8 +390,10 @@ namespace lfs::core {
 #endif
 
             std::set_terminate(terminate_handler);
-            const std::string path = path_to_utf8(g_crash_log_path);
-            std::fprintf(stderr, "Crash diagnostics: %s\n", path.c_str());
+            if (!g_crash_log_path.empty()) {
+                const std::string path = path_to_utf8(g_crash_log_path);
+                std::fprintf(stderr, "Crash diagnostics: %s\n", path.c_str());
+            }
         });
     }
 

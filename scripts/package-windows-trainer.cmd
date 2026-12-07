@@ -3,7 +3,7 @@ rem Build the headless trainer (PTX-only, sm80+) and package it in one step.
 rem Usage: scripts\package-windows-trainer.cmd [config.json] [geosunpre-revision] [output-dir]
 rem   config.json          default: configs\trainer.json of the sibling ..\GeosunPre checkout
 rem   geosunpre-revision   default: HEAD of the sibling ..\GeosunPre checkout
-rem   output-dir           default: build-delivery\Geosun-3DGS-Trainer-sm80-<timestamp>
+rem   output-dir           default: build-delivery\GeosunSplat-Trainer-sm80-<timestamp>
 rem See build-windows-release.cmd for why the code page and compiler cache matter.
 setlocal
 
@@ -30,7 +30,7 @@ if not defined GSREV (
 set "OUT=%~3"
 if defined OUT goto :have_out
 for /f "usebackq delims=" %%i in (`powershell -NoProfile -Command "Get-Date -Format yyyyMMdd-HHmmss"`) do set "STAMP=%%i"
-set "OUT=%ROOT%\build-delivery\Geosun-3DGS-Trainer-sm80-%STAMP%"
+set "OUT=%ROOT%\build-delivery\GeosunSplat-Trainer-sm80-%STAMP%"
 :have_out
 
 if defined VCINSTALLDIR goto :have_msvc
@@ -46,12 +46,12 @@ if errorlevel 1 exit /b 1
 :have_msvc
 
 pushd "%ROOT%"
-cmake --preset windows-release -B "%BUILD%" -DLFS_ENABLE_GUI=OFF -DBUILD_CUDA_PTX_ONLY=ON -DBUILD_CUDA_MIN_SM=80 "-DBUILD_CUDA_REAL_SMS=86;89;120" -DENABLE_COMPILER_CACHE=OFF >nul
+cmake --preset windows-release -B "%BUILD%" -DGSPLAT_ENABLE_GUI=OFF -DBUILD_CUDA_PTX_ONLY=ON -DBUILD_CUDA_MIN_SM=80 "-DBUILD_CUDA_REAL_SMS=86;89;120" -DENABLE_COMPILER_CACHE=OFF >nul
 set "RC=%ERRORLEVEL%"
 popd
 if not "%RC%"=="0" exit /b %RC%
 
-cmake --build "%BUILD%" --target LichtFeld-Slim
+cmake --build "%BUILD%" --target GeosunSplat
 if errorlevel 1 exit /b 1
 
 powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0package-windows-trainer.ps1" -BuildDir "%BUILD%" -Config "%CONFIG%" -Output "%OUT%" -GeosunPreRevision "%GSREV%"

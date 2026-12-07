@@ -21,7 +21,7 @@
   ],
   "features": {
     "gui": {
-      "description": "Dependencies of the slim Win32/D3D11/ImGui GUI (LichtFeld-Slim).",
+      "description": "Dependencies of the Win32/D3D11/ImGui GUI (GeosunSplat).",
       "dependencies": [
         {
           "name": "imgui",

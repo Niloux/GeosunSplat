@@ -99,14 +99,13 @@ set(CORE_SOURCES
         shareable_allocation_limit.cpp
         mesh_data.cpp
         system_info.cpp
-        user_paths.cpp
 )
 
-add_library(lfs_core STATIC ${CORE_SOURCES} ${TENSOR_SOURCES})
+add_library(gsplat_core STATIC ${CORE_SOURCES} ${TENSOR_SOURCES})
 
-target_compile_definitions(lfs_core PUBLIC LFS_STATIC_BUILD)
+target_compile_definitions(gsplat_core PUBLIC LFS_STATIC_BUILD)
 
-target_include_directories(lfs_core
+target_include_directories(gsplat_core
     PUBLIC
         ${CMAKE_CURRENT_SOURCE_DIR}/include
         ${CMAKE_BINARY_DIR}/include
@@ -116,16 +115,16 @@ target_include_directories(lfs_core
         ${CMAKE_CURRENT_SOURCE_DIR}/tensor  # For internal/ headers
         ${CMAKE_CURRENT_SOURCE_DIR}/nn
 )
-target_include_directories(lfs_core SYSTEM PRIVATE
+target_include_directories(gsplat_core SYSTEM PRIVATE
     ${CMAKE_SOURCE_DIR}/external
 )
 
-target_link_libraries(lfs_core
+target_link_libraries(gsplat_core
     PUBLIC
-        lfs_logger
-        lfs_diagnostics
-        lfs_event_bridge
-        lfs_geometry
+        gsplat_logger
+        gsplat_diagnostics
+        gsplat_event_bridge
+        gsplat_geometry
         TBB::tbb
         nlohmann_json::nlohmann_json
         glm::glm
@@ -134,9 +133,9 @@ target_link_libraries(lfs_core
         CUDA::curand
         spdlog::spdlog
     PRIVATE
-        lfs_core_cuda
-        lfs_tensor_kernels
-        lfs_nn_kernels
+        gsplat_core_cuda
+        gsplat_tensor_kernels
+        gsplat_nn_kernels
         JPEG::JPEG
         PNG::PNG
         TIFF::TIFF
@@ -144,39 +143,39 @@ target_link_libraries(lfs_core
 )
 # Link OpenMP if found at top of core module
 if(OpenMP_CXX_FOUND)
-    target_link_libraries(lfs_core PRIVATE OpenMP::OpenMP_CXX)
-    message(STATUS "[ok] OpenMP support enabled for lfs_core")
+    target_link_libraries(gsplat_core PRIVATE OpenMP::OpenMP_CXX)
+    message(STATUS "[ok] OpenMP support enabled for gsplat_core")
 endif()
 
 # Platform-specific settings
 if(UNIX)
-    target_link_libraries(lfs_core PUBLIC dl)
+    target_link_libraries(gsplat_core PUBLIC dl)
 endif()
 
 if(WIN32)
-    target_link_libraries(lfs_core PRIVATE bcrypt)
+    target_link_libraries(gsplat_core PRIVATE bcrypt)
 endif()
 
 if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL 12)
-    target_link_libraries(lfs_core PRIVATE stdc++exp)
+    target_link_libraries(gsplat_core PRIVATE stdc++exp)
 endif()
 
 # Compiler options
 if(MSVC)
-    target_compile_options(lfs_core PRIVATE
+    target_compile_options(gsplat_core PRIVATE
         $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CONFIG:Debug>>:/Od>
         $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CONFIG:Release>>:/O2 /DNDEBUG>
         $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CONFIG:Debug>>:-O0 -g --extended-lambda --expt-relaxed-constexpr -Xcompiler=/utf-8 -Xcompiler=/D_CRT_SECURE_NO_WARNINGS -Xcompiler=/bigobj --diag-suppress=27>
         $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CONFIG:Release>>:-O3 -use_fast_math --extended-lambda --expt-relaxed-constexpr -Xcompiler=/DNDEBUG -Xcompiler=/utf-8 -Xcompiler=/D_CRT_SECURE_NO_WARNINGS -Xcompiler=/bigobj --diag-suppress=27>
     )
-    target_compile_definitions(lfs_core PRIVATE _USE_MATH_DEFINES NOMINMAX
+    target_compile_definitions(gsplat_core PRIVATE _USE_MATH_DEFINES NOMINMAX
         $<$<COMPILE_LANGUAGE:CUDA>:FMT_UNICODE=0>
     )
 else()
     # Release binaries and compiler-cache entries must not depend on the build
     # host's CPU. Keep the explicit AVX2/FMA baseline below instead of enabling
     # every instruction detected by -march=native on a hosted runner.
-    target_compile_options(lfs_core PRIVATE
+    target_compile_options(gsplat_core PRIVATE
         $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CONFIG:Debug>>:-O0 -g -fno-omit-frame-pointer -DDEBUG>
         $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CONFIG:Release>>:-O3 -DNDEBUG>
         $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CONFIG:Debug>>:-O0 -g --extended-lambda --expt-relaxed-constexpr>
@@ -190,20 +189,20 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     check_cxx_compiler_flag("-mavx2" COMPILER_SUPPORTS_AVX2)
 
     if(COMPILER_SUPPORTS_AVX2)
-        target_compile_options(lfs_core PRIVATE
+        target_compile_options(gsplat_core PRIVATE
             $<$<COMPILE_LANGUAGE:CXX>:-mavx2 -mfma>
         )
-        target_compile_definitions(lfs_core PRIVATE HAS_AVX2_SUPPORT)
+        target_compile_definitions(gsplat_core PRIVATE HAS_AVX2_SUPPORT)
     endif()
 endif()
 
 # Visibility: hide by default, export only LFS_CORE_API symbols
-set_target_properties(lfs_core PROPERTIES
+set_target_properties(gsplat_core PROPERTIES
     CXX_STANDARD 23
     CXX_STANDARD_REQUIRED ON
     CUDA_STANDARD 20
     CUDA_STANDARD_REQUIRED ON
-    CUDA_ARCHITECTURES "${LichtFeld-Studio_CUDA_ARCH}"
+    CUDA_ARCHITECTURES "${GEOSUNSPLAT_CUDA_ARCH}"
     CUDA_SEPARABLE_COMPILATION OFF
     POSITION_INDEPENDENT_CODE ON
     EXPORT_COMPILE_COMMANDS ON
@@ -212,11 +211,11 @@ set_target_properties(lfs_core PROPERTIES
 )
 
 # Allocation profiling
-target_compile_definitions(lfs_core PUBLIC
-    LFS_ALLOCATION_PROFILING_ENABLED=$<BOOL:${LFS_ENABLE_ALLOCATION_PROFILING}>)
+target_compile_definitions(gsplat_core PUBLIC
+    LFS_ALLOCATION_PROFILING_ENABLED=$<BOOL:${GSPLAT_ENABLE_ALLOCATION_PROFILING}>)
 
 message(STATUS "+------------------------------------------------------------------+")
-message(STATUS "|  lfs_core - Core + Tensor Library (STATIC)                       |")
+message(STATUS "|  gsplat_core - Core + Tensor Library (STATIC)                    |")
 message(STATUS "+------------------------------------------------------------------+")
 message(STATUS "  - Namespace: lfs::core")
 message(STATUS "  - Includes: tensor, core utilities, parameters, splat data")

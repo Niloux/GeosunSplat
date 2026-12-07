@@ -212,7 +212,7 @@ namespace lfs {
     // constructible/observable: with_suppressed() and suppressed() (see
     // error.cpp for the reasoning) and is_immortal(), used by tests and by
     // future degraded-diagnostics handling to recognize the OOM-safe seed.
-    class [[nodiscard("discarded LichtFeld error")]] LFS_CORE_API Error {
+    class [[nodiscard("discarded GeosunSplat error")]] LFS_CORE_API Error {
     public:
         Error(const Error& other) noexcept;
         Error(Error&& other) noexcept;

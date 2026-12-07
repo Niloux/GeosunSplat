@@ -14,7 +14,7 @@ namespace gsplat_lfs {
 
     inline bool gut_profile_enabled() {
         static const bool enabled = [] {
-            const char* v = std::getenv("LFS_GUT_PROFILE");
+            const char* v = std::getenv("GSPLAT_GUT_PROFILE");
             return v != nullptr && v[0] != '\0' && v[0] != '0';
         }();
         return enabled;
@@ -233,7 +233,7 @@ namespace gsplat_lfs {
                 "proj_ut", "sh_geom_fwd", "isect_depth_sort", "isect_count_scan",
                 "isect_fill_sort", "raster_fwd", "raster_bwd", "geom_sh_bwd"};
             const double inv_f = 1.0 / static_cast<double>(steady_frames_);
-            std::fprintf(stderr, "\n[LFS_GUT_PROFILE:%s] steady_frames=%llu avg_N=%.0f avg_n_isects=%.0f\n",
+            std::fprintf(stderr, "\n[GSPLAT_GUT_PROFILE:%s] steady_frames=%llu avg_N=%.0f avg_n_isects=%.0f\n",
                          tag, static_cast<unsigned long long>(steady_frames_),
                          sum_N_ * inv_f, sum_isects_ * inv_f);
             double fwd_sum = 0.0, bwd_sum = 0.0;

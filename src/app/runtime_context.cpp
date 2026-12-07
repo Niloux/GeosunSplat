@@ -126,10 +126,10 @@ namespace lfs::app {
         if (const auto path = lfs::core::environment::value("GEOSUN_LPIPS_WEIGHTS")) {
             return lfs::core::utf8_to_path(*path);
         }
-        if (const auto path = lfs::core::environment::value("LFS_LPIPS_WEIGHTS")) {
+        if (const auto path = lfs::core::environment::value("GSPLAT_LPIPS_WEIGHTS")) {
             return lfs::core::utf8_to_path(*path);
         }
-        LOG_WARN("LPIPS unavailable: set GEOSUN_LPIPS_WEIGHTS or LFS_LPIPS_WEIGHTS to the weights file");
+        LOG_WARN("LPIPS unavailable: set GSPLAT_LPIPS_WEIGHTS or GEOSUN_LPIPS_WEIGHTS to the weights file");
         return std::nullopt;
     }
 

@@ -19,10 +19,10 @@
 namespace gsplat_lfs {
 
     // The micro-tile forward drops the pairs that blend no pixel of a sub-tile from the
-    // keys the backward walks; LFS_GUT_PRUNE=0 keeps every pair.
+    // keys the backward walks; GSPLAT_GUT_PRUNE=0 keeps every pair.
     static bool use_contributor_pruning() {
         static const bool enabled = [] {
-            const char* value = std::getenv("LFS_GUT_PRUNE");
+            const char* value = std::getenv("GSPLAT_GUT_PRUNE");
             return value == nullptr || value[0] != '0';
         }();
         return enabled;
@@ -30,7 +30,7 @@ namespace gsplat_lfs {
 
     static bool use_micro_forward_enabled() {
         static const bool enabled = [] {
-            const char* value = std::getenv("LFS_GUT_MICRO_FWD");
+            const char* value = std::getenv("GSPLAT_GUT_MICRO_FWD");
             return value == nullptr || value[0] != '0';
         }();
         return enabled;

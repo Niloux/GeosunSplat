@@ -1697,7 +1697,7 @@ namespace lfs::training {
                      config.lr,
                      config.warmup_steps, config.train_crf, config.train_vignetting);
 
-            const bool resume = params_.resume_checkpoint.has_value() || params_.resume_project.has_value();
+            const bool resume = params_.resume_checkpoint.has_value();
             if (params_.optimization.ppisp_exposure_from_exif && !resume) {
                 const auto uid_ev = collect_ppisp_exif_evs(
                     *train_dataset_, *ppisp_, params_.dataset.data_path);
@@ -4631,16 +4631,9 @@ namespace lfs::training {
                 }
 
                 const bool hold_out = params.optimization.holds_out_eval_images();
-                const bool keep_project_split = params.resume_project && hold_out &&
-                                                std::ranges::any_of(scene_->getAllCameras(), [](const auto& camera) {
-                                                    return camera->split() == lfs::core::CameraSplit::Eval;
-                                                });
                 if (params.overrides.has_dataset_key("test_every") ||
-                    (!keep_project_split &&
-                     (params.overrides.has_optimization_key("enable_eval") ||
-                      params.overrides.has_optimization_key("eval_all")))) {
-                    if (params.resume_project)
-                        LOG_INFO("Updating project camera split from explicit evaluation options");
+                    params.overrides.has_optimization_key("enable_eval") ||
+                    params.overrides.has_optimization_key("eval_all")) {
                     std::sort(
                         source_cameras.begin(), source_cameras.end(),
                         [&](const auto& lhs, const auto& rhs) {
@@ -4835,7 +4828,7 @@ namespace lfs::training {
 
             if (params_.optimization.bg_mode == lfs::core::param::BackgroundMode::Skybox) {
                 auto& sky = ensure_skybox();
-                if (!params_.resume_checkpoint.has_value() && !params_.resume_project.has_value() && train_dataset_) {
+                if (!params_.resume_checkpoint.has_value() && train_dataset_) {
                     const auto prior_mode =
                         params_.optimization.mask_mode == lfs::core::param::MaskMode::SegmentAndIgnore
                             ? SkyPriorMaskMode::SegmentAndIgnore
@@ -6707,9 +6700,9 @@ namespace lfs::training {
                         LOG_VRAM_DIFF("train.rasterize_forward");
                         current_phase = StepPhase::Forward;
                         // Ignored pixels carry no loss, so GUT skips the sub-tiles that have
-                        // no kept pixel nearby. LFS_GUT_MASK_CULL=0 renders the whole frame.
+                        // no kept pixel nearby. GSPLAT_GUT_MASK_CULL=0 renders the whole frame.
                         static const bool mask_cull_enabled = [] {
-                            const char* value = std::getenv("LFS_GUT_MASK_CULL");
+                            const char* value = std::getenv("GSPLAT_GUT_MASK_CULL");
                             return value == nullptr || value[0] != '0';
                         }();
                         lfs::core::Tensor cull_weights;
@@ -10504,12 +10497,6 @@ namespace lfs::training {
             }
             ppisp_exif_exposure_mean_ = ppisp_->exif_exposure_mean();
             refresh_dc_max_rgb();
-        }
-        if (params_.resume_project && scene_) {
-            const auto disabled =
-                scene_->getTrainingDisabledCameraUids();
-            params_.disabled_camera_uids.assign(
-                disabled.begin(), disabled.end());
         }
         {
             std::unique_lock<std::shared_mutex> render_lock(render_mutex_);

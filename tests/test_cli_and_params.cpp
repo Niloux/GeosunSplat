@@ -1,0 +1,139 @@
+/* SPDX-FileCopyrightText: 2026 Geosun
+ *
+ * SPDX-License-Identifier: GPL-3.0-or-later */
+
+#include "app/cli_parser.hpp"
+#include "core/executable_path.hpp"
+#include "core/logger.hpp"
+#include "core/parameters.hpp"
+#include "core/path_utils.hpp"
+
+#include <gtest/gtest.h>
+#include <nlohmann/json.hpp>
+
+#include <chrono>
+#include <filesystem>
+#include <fstream>
+#include <string>
+
+namespace {
+
+    namespace fs = std::filesystem;
+
+    struct ScopedTempDir {
+        fs::path path;
+
+        explicit ScopedTempDir(const std::string& tag) {
+            const auto ticks = std::chrono::steady_clock::now().time_since_epoch().count();
+            path = fs::temp_directory_path() / ("geosunsplat_cli_test_" + tag + "_" + std::to_string(ticks));
+            std::error_code ec;
+            fs::create_directories(path, ec);
+        }
+
+        ~ScopedTempDir() {
+            std::error_code ec;
+            fs::remove_all(path, ec);
+        }
+    };
+
+    TEST(CliAndParamsTest, VersionAndHelpDoNotInitializeLoggerOrCreateLogsDir) {
+        lfs::core::Logger::get().reset_for_testing();
+        const auto exe_dir = lfs::core::getExecutableDir();
+        const auto logs_dir = exe_dir / "logs";
+        std::error_code ec;
+        const bool existed_before = fs::exists(logs_dir, ec);
+
+        {
+            const char* argv[] = {"GeosunSplat.exe", "--version"};
+            auto res = lfs::app::parse_cli(2, argv, true);
+            ASSERT_TRUE(res.has_value());
+            EXPECT_EQ(res->mode, lfs::app::AppMode::Version);
+            EXPECT_FALSE(res->invoked_as_headless_alias);
+            EXPECT_FALSE(lfs::core::Logger::get().is_ready());
+        }
+
+        {
+            const char* argv[] = {"GeosunSplat.exe", "--help"};
+            auto res = lfs::app::parse_cli(2, argv, true);
+            ASSERT_TRUE(res.has_value());
+            EXPECT_EQ(res->mode, lfs::app::AppMode::Help);
+            EXPECT_NE(res->help_text.find("Geosun Splat"), std::string::npos);
+            EXPECT_EQ(res->help_text.find("LichtFeld"), std::string::npos);
+            EXPECT_EQ(res->help_text.find(".licht"), std::string::npos);
+            EXPECT_FALSE(lfs::core::Logger::get().is_ready());
+        }
+
+        if (!existed_before) {
+            EXPECT_FALSE(fs::exists(logs_dir, ec));
+        }
+    }
+
+    TEST(CliAndParamsTest, GeosunSplatExeDefaultsToGuiAndSupportsHeadlessFlag) {
+        ScopedTempDir root("headless");
+        const auto data_dir = root.path / "data";
+        const auto out_dir = root.path / "out";
+        std::error_code ec;
+        fs::create_directories(data_dir, ec);
+
+        {
+            const char* argv[] = {"GeosunSplat.exe"};
+            auto res = lfs::app::parse_cli(1, argv, true);
+            ASSERT_TRUE(res.has_value());
+            EXPECT_EQ(res->mode, lfs::app::AppMode::Gui);
+            EXPECT_FALSE(res->invoked_as_headless_alias);
+        }
+
+        {
+            const std::string data_utf8 = lfs::core::path_to_utf8(data_dir);
+            const std::string out_utf8 = lfs::core::path_to_utf8(out_dir);
+            const char* argv[] = {"GeosunSplat.exe", "--headless", "-d", data_utf8.c_str(), "-o", out_utf8.c_str()};
+            auto res = lfs::app::parse_cli(6, argv, true);
+            ASSERT_TRUE(res.has_value());
+            EXPECT_EQ(res->mode, lfs::app::AppMode::HeadlessTrain);
+            EXPECT_EQ(res->output_path, out_dir);
+            EXPECT_TRUE(res->output_path_explicit);
+        }
+    }
+
+    TEST(CliAndParamsTest, RejectsInvalidFlagsAndUnsupportedFiles) {
+        ScopedTempDir root("reject");
+        const auto bogus_file = root.path / "project.licht";
+        {
+            std::ofstream ofs(bogus_file, std::ios::binary);
+            ofs << "dummy";
+        }
+        const std::string bogus_utf8 = lfs::core::path_to_utf8(bogus_file);
+        const char* argv[] = {"GeosunSplat.exe", bogus_utf8.c_str()};
+        auto res = lfs::app::parse_cli(2, argv, true);
+        EXPECT_FALSE(res.has_value());
+    }
+
+    TEST(CliAndParamsTest, AutoLoadsTrainerJsonFromDatasetDirectory) {
+        ScopedTempDir root("trainer_json");
+        const auto data_dir = root.path / "dataset";
+        const auto out_dir = root.path / "output";
+        std::error_code ec;
+        fs::create_directories(data_dir, ec);
+
+        {
+            auto opt = lfs::core::param::OptimizationParameters::mrnf_defaults();
+            opt.iterations = 12345;
+            opt.max_cap = 1500000;
+            nlohmann::json cfg;
+            cfg["optimization"] = opt.to_json();
+            std::ofstream ofs(data_dir / "trainer.json", std::ios::binary);
+            ofs << cfg.dump(2);
+        }
+
+        const std::string data_utf8 = lfs::core::path_to_utf8(data_dir);
+        const std::string out_utf8 = lfs::core::path_to_utf8(out_dir);
+        const char* argv[] = {"GeosunSplat.exe", "--headless", "-d", data_utf8.c_str(), "-o", out_utf8.c_str()};
+        auto res = lfs::app::parse_cli(6, argv, true);
+        ASSERT_TRUE(res.has_value()) << res.error();
+        ASSERT_TRUE(res->params != nullptr);
+        EXPECT_EQ(res->config_path, data_dir / "trainer.json");
+        EXPECT_EQ(res->params->optimization.iterations, 12345u);
+        EXPECT_EQ(res->params->optimization.max_cap, 1500000);
+    }
+
+} // namespace

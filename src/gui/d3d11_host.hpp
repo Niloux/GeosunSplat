@@ -25,7 +25,7 @@
 namespace lfs::gui {
 
     struct HostConfig {
-        std::wstring title = L"LichtFeld Slim";
+        std::wstring title = L"Geosun Splat";
         int width = 1520;
         int height = 960;
         bool vsync = true;

@@ -5,7 +5,7 @@
 include_guard(GLOBAL)
 include(GNUInstallDirs)
 
-function(_lfs_resolve_nvjpeg2k_runtime out_file_var out_dir_var)
+function(_gsplat_resolve_nvjpeg2k_runtime out_file_var out_dir_var)
     set(${out_file_var} "" PARENT_SCOPE)
     set(${out_dir_var} "" PARENT_SCOPE)
 
@@ -45,7 +45,7 @@ function(_lfs_resolve_nvjpeg2k_runtime out_file_var out_dir_var)
     set(${out_dir_var} "${_runtime_dir}" PARENT_SCOPE)
 endfunction()
 
-function(_lfs_copy_dlls_batched target dll_list comment_str debug_only)
+function(_gsplat_copy_dlls_batched target dll_list comment_str debug_only)
     list(LENGTH dll_list _dll_count)
     if(_dll_count EQUAL 0)
         return()
@@ -68,7 +68,7 @@ function(_lfs_copy_dlls_batched target dll_list comment_str debug_only)
     endforeach()
 endfunction()
 
-function(lfs_configure_shared_lib_rpath)
+function(gsplat_configure_shared_lib_rpath)
     if(NOT UNIX)
         return()
     endif()
@@ -96,10 +96,10 @@ function(lfs_configure_shared_lib_rpath)
     endforeach()
 endfunction()
 
-function(lfs_deploy_runtime_deps)
+function(gsplat_deploy_runtime_deps)
     cmake_parse_arguments(ARG "DEPLOY_GUI_FONTS" "TARGET" "" ${ARGN})
     if(NOT ARG_TARGET)
-        message(FATAL_ERROR "lfs_deploy_runtime_deps requires TARGET")
+        message(FATAL_ERROR "gsplat_deploy_runtime_deps requires TARGET")
     endif()
 
     if(UNIX)
@@ -112,7 +112,7 @@ function(lfs_deploy_runtime_deps)
             BUILD_RPATH "${_target_rpath}"
             INSTALL_RPATH "$ORIGIN:$ORIGIN/../lib"
         )
-        lfs_configure_shared_lib_rpath()
+        gsplat_configure_shared_lib_rpath()
     endif()
 
     if(TARGET nvimgcodec)
@@ -157,7 +157,7 @@ function(lfs_deploy_runtime_deps)
         )
 
         if(WITH_DYNAMIC_NVJPEG2K)
-            _lfs_resolve_nvjpeg2k_runtime(_nvjpeg2k_runtime_file _nvjpeg2k_runtime_dir)
+            _gsplat_resolve_nvjpeg2k_runtime(_nvjpeg2k_runtime_file _nvjpeg2k_runtime_dir)
             if(_nvjpeg2k_runtime_file)
                 get_filename_component(_nvjpeg2k_runtime_name "${_nvjpeg2k_runtime_file}" NAME)
                 add_custom_command(TARGET ${ARG_TARGET} POST_BUILD
@@ -198,7 +198,7 @@ function(lfs_deploy_runtime_deps)
                 )
                 list(APPEND _cuda_dlls ${_nvjpeg_dlls})
             endif()
-            _lfs_copy_dlls_batched(${ARG_TARGET} "${_cuda_dlls}"
+            _gsplat_copy_dlls_batched(${ARG_TARGET} "${_cuda_dlls}"
                 "Copying CUDA runtime DLLs for ${ARG_TARGET}" FALSE)
         endif()
 
@@ -206,9 +206,9 @@ function(lfs_deploy_runtime_deps)
             set(_vcpkg_bin "${CMAKE_BINARY_DIR}/vcpkg_installed/${VCPKG_TARGET_TRIPLET}")
             file(GLOB _vcpkg_release_dlls CONFIGURE_DEPENDS "${_vcpkg_bin}/bin/*.dll")
             file(GLOB _vcpkg_debug_dlls CONFIGURE_DEPENDS "${_vcpkg_bin}/debug/bin/*.dll")
-            _lfs_copy_dlls_batched(${ARG_TARGET} "${_vcpkg_release_dlls}"
+            _gsplat_copy_dlls_batched(${ARG_TARGET} "${_vcpkg_release_dlls}"
                 "Copying vcpkg release DLLs for ${ARG_TARGET}" FALSE)
-            _lfs_copy_dlls_batched(${ARG_TARGET} "${_vcpkg_debug_dlls}"
+            _gsplat_copy_dlls_batched(${ARG_TARGET} "${_vcpkg_debug_dlls}"
                 "Copying vcpkg debug DLLs for ${ARG_TARGET} (Debug only)" TRUE)
         endif()
     endif()
@@ -227,10 +227,10 @@ function(lfs_deploy_runtime_deps)
     endif()
 endfunction()
 
-function(lfs_install_runtime)
+function(gsplat_install_runtime)
     cmake_parse_arguments(ARG "INSTALL_GUI_FONTS" "TARGET;COMPONENT" "" ${ARGN})
     if(NOT ARG_TARGET)
-        message(FATAL_ERROR "lfs_install_runtime requires TARGET")
+        message(FATAL_ERROR "gsplat_install_runtime requires TARGET")
     endif()
     if(NOT ARG_COMPONENT)
         set(ARG_COMPONENT runtime)
@@ -238,7 +238,7 @@ function(lfs_install_runtime)
 
     set(_runtime_set "")
     if(WIN32)
-        set(_runtime_set RUNTIME_DEPENDENCY_SET lfs_app_runtime)
+        set(_runtime_set RUNTIME_DEPENDENCY_SET gsplat_app_runtime)
     endif()
 
     install(TARGETS ${ARG_TARGET} ${_runtime_set}
@@ -273,7 +273,7 @@ function(lfs_install_runtime)
         )
 
         if(WITH_DYNAMIC_NVJPEG2K)
-            _lfs_resolve_nvjpeg2k_runtime(_nvjpeg2k_runtime_file _nvjpeg2k_runtime_dir)
+            _gsplat_resolve_nvjpeg2k_runtime(_nvjpeg2k_runtime_file _nvjpeg2k_runtime_dir)
             if(_nvjpeg2k_runtime_file)
                 get_filename_component(_nvjpeg2k_runtime_name "${_nvjpeg2k_runtime_file}" NAME)
                 if(WIN32)
@@ -318,7 +318,7 @@ function(lfs_install_runtime)
     if(WIN32)
         install(CODE "if(POLICY CMP0207)\n    cmake_policy(SET CMP0207 NEW)\nendif()"
             COMPONENT ${ARG_COMPONENT})
-        install(RUNTIME_DEPENDENCY_SET lfs_app_runtime
+        install(RUNTIME_DEPENDENCY_SET gsplat_app_runtime
             DIRECTORIES "$<TARGET_FILE_DIR:${ARG_TARGET}>"
             PRE_EXCLUDE_REGEXES
                 [[^[Aa][Pp][Ii]-[Mm][Ss]-]]
@@ -334,7 +334,7 @@ function(lfs_install_runtime)
         )
     endif()
 
-    if(ARG_INSTALL_GUI_FONTS OR LFS_ENABLE_GUI)
+    if(ARG_INSTALL_GUI_FONTS OR GSPLAT_ENABLE_GUI)
         install(FILES
             "${CMAKE_SOURCE_DIR}/resources/fonts/Inter-Regular.ttf"
             "${CMAKE_SOURCE_DIR}/resources/fonts/Inter-SemiBold.ttf"
@@ -352,7 +352,7 @@ function(lfs_install_runtime)
         COMPONENT ${ARG_COMPONENT}
     )
     install(DIRECTORY "${CMAKE_SOURCE_DIR}/resources/licenses/"
-        DESTINATION "${CMAKE_INSTALL_DATADIR}/LichtFeld-Studio/licenses"
+        DESTINATION "${CMAKE_INSTALL_DATADIR}/GeosunSplat/licenses"
         COMPONENT ${ARG_COMPONENT}
     )
 endfunction()

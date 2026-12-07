@@ -28,7 +28,7 @@ namespace gsplat_lfs {
     namespace {
         bool use_packed_keys32() {
             static const bool enabled = [] {
-                const char* v = std::getenv("LFS_GUT_KEYS32");
+                const char* v = std::getenv("GSPLAT_GUT_KEYS32");
                 return v == nullptr || v[0] != '0';
             }();
             return enabled;
@@ -36,7 +36,7 @@ namespace gsplat_lfs {
 
         bool use_lpt_tile_order() {
             static const bool enabled = [] {
-                const char* v = std::getenv("LFS_GUT_LPT");
+                const char* v = std::getenv("GSPLAT_GUT_LPT");
                 return v == nullptr || v[0] != '0';
             }();
             return enabled;
@@ -689,7 +689,7 @@ namespace gsplat_lfs {
             }
             ++cache.call_count;
             cache.pair_budget = cache.raw_pair_budget;
-            if (const auto value = lfs::core::environment::value("LFS_GSPLAT_PAIR_BUDGET")) {
+            if (const auto value = lfs::core::environment::value("GSPLAT_PAIR_BUDGET")) {
                 const auto requested = lfs::core::environment::unsigned_integer<size_t>(*value);
                 if (requested && *requested > 0) {
                     cache.pair_budget = std::min(cache.pair_budget, *requested);

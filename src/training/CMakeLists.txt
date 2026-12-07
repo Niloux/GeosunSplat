@@ -9,7 +9,7 @@ add_subdirectory(optimizer/cuda)
 add_subdirectory(rasterization/gsplat)
 
 # LibTorch-free CUDA kernels
-set(LFS_TRAINING_KERNEL_SOURCES
+set(GSPLAT_TRAINING_KERNEL_SOURCES
     kernels/loss_tensor_contract.cpp
     kernels/camera_loss_heatmap.cu
     kernels/thin_structure.cu
@@ -49,9 +49,9 @@ set(LFS_TRAINING_KERNEL_SOURCES
 )
 
 # Create CUDA kernels library
-add_library(lfs_training_kernels STATIC ${LFS_TRAINING_KERNEL_SOURCES})
+add_library(gsplat_training_kernels STATIC ${GSPLAT_TRAINING_KERNEL_SOURCES})
 
-target_include_directories(lfs_training_kernels
+target_include_directories(gsplat_training_kernels
     PUBLIC
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
         $<INSTALL_INTERFACE:include>
@@ -60,21 +60,21 @@ target_include_directories(lfs_training_kernels
         ${CMAKE_SOURCE_DIR}/src
 )
 
-target_link_libraries(lfs_training_kernels
+target_link_libraries(gsplat_training_kernels
     PUBLIC
-        lfs_core         # For lfs::core::Tensor (tensor merged into lfs_core)
+        gsplat_core      # For lfs::core::Tensor (tensor merged into gsplat_core)
         CUDA::cudart
 )
 
-set_target_properties(lfs_training_kernels PROPERTIES
+set_target_properties(gsplat_training_kernels PROPERTIES
     CUDA_SEPARABLE_COMPILATION OFF
     POSITION_INDEPENDENT_CODE ON
     CUDA_STANDARD 20
     CUDA_STANDARD_REQUIRED ON
 )
 
-# CUDA compiler options for lfs_training_kernels
-target_compile_options(lfs_training_kernels PRIVATE
+# CUDA compiler options for gsplat_training_kernels
+target_compile_options(gsplat_training_kernels PRIVATE
     # CUDA device code + MSVC host compiler flags (Windows only)
     $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CXX_COMPILER_ID:MSVC>,$<CONFIG:Debug>>:-O0 -g --extended-lambda --expt-relaxed-constexpr -Xcompiler=/utf-8 -Xcompiler=/D_CRT_SECURE_NO_WARNINGS --diag-suppress=27>
     $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CXX_COMPILER_ID:MSVC>,$<CONFIG:Release>>:-O3 -use_fast_math --extended-lambda --expt-relaxed-constexpr -Xcompiler=/DNDEBUG -Xcompiler=/utf-8 -Xcompiler=/D_CRT_SECURE_NO_WARNINGS --diag-suppress=27>
@@ -85,7 +85,7 @@ target_compile_options(lfs_training_kernels PRIVATE
 )
 
 if(MSVC)
-    target_compile_definitions(lfs_training_kernels PRIVATE
+    target_compile_definitions(gsplat_training_kernels PRIVATE
             $<$<COMPILE_LANGUAGE:CUDA>:FMT_UNICODE=0>
     )
 endif()
@@ -151,10 +151,10 @@ set(TRAINING_NEW_SOURCES
     training_setup.cpp
 )
 
-# lfs_training - Training module with optimizer
-add_library(lfs_training STATIC ${TRAINING_NEW_SOURCES})
+# gsplat_training - Training module with optimizer
+add_library(gsplat_training STATIC ${TRAINING_NEW_SOURCES})
 
-target_include_directories(lfs_training
+target_include_directories(gsplat_training
     PUBLIC
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>
@@ -166,34 +166,34 @@ target_include_directories(lfs_training
         ${CMAKE_CURRENT_SOURCE_DIR}/rasterization  # For gsplat headers
 )
 # indicators.hpp is an implementation detail of progress.cpp.
-target_include_directories(lfs_training SYSTEM PRIVATE
+target_include_directories(gsplat_training SYSTEM PRIVATE
     $<BUILD_INTERFACE:${CMAKE_SOURCE_DIR}/external>
 )
 
 # Link dependencies
-target_link_libraries(lfs_training
+target_link_libraries(gsplat_training
     PUBLIC
-        lfs_core                # Depends on new core module (SplatData, Tensor)
-        lfs_diagnostics         # Live VRAM diagnostic accounting
-        lfs_io                  # For CacheLoader, exporter, pipelined loader
-        lfs_event_bridge        # Shared event bridge for cross-module singletons
-        lfs_training_kernels    # LibTorch-free SSIM kernels
-        lfs_adam_cuda           # LibTorch-free Adam optimizer kernels
-        gsplat_backend_lfs      # LibTorch-free gsplat rasterization backend
+        gsplat_core             # Depends on core module (SplatData, Tensor)
+        gsplat_diagnostics      # Live VRAM diagnostic accounting
+        gsplat_io               # For CacheLoader, exporter, pipelined loader
+        gsplat_event_bridge     # Shared event bridge for cross-module singletons
+        gsplat_training_kernels # LibTorch-free SSIM kernels
+        gsplat_adam_cuda        # LibTorch-free Adam optimizer kernels
+        gsplat_raster_backend   # LibTorch-free gsplat rasterization backend
     PRIVATE
-        lfs_depth_anchor        # Shared depth-anchor fit + sidecar cache
+        gsplat_depth_anchor     # Shared depth-anchor fit + sidecar cache
 )
 
 # Set C++ standard
-set_target_properties(lfs_training PROPERTIES
+set_target_properties(gsplat_training PROPERTIES
     CXX_STANDARD 23
     CXX_STANDARD_REQUIRED ON
     POSITION_INDEPENDENT_CODE ON
 )
 
 message(STATUS "+------------------------------------------------------------------+")
-message(STATUS "|  lfs_training - Training Module with Optimizer & Losses          |")
+message(STATUS "|  gsplat_training - Training Module with Optimizer & Losses       |")
 message(STATUS "+------------------------------------------------------------------+")
 message(STATUS "  - Contains: AdamOptimizer, LR Schedulers, Losses (LibTorch-free API)")
 message(STATUS "  - Namespace: lfs::training")
-message(STATUS "  - Uses: CUDA kernels from lfs_training_kernels, lfs_adam_cuda, gsplat_backend_lfs")
+message(STATUS "  - Uses: CUDA kernels from gsplat_training_kernels, gsplat_adam_cuda, gsplat_raster_backend")

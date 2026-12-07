@@ -23,7 +23,7 @@ namespace lfs::training::config_serialization_detail {
         throw lfs::Exception(lfs::make_error(lfs::ErrorInit{
             .code = lfs::ErrorCode::Unsupported,
             .domain = lfs::ErrorDomain::Training,
-            .user_message = "This checkpoint component was written by an unsupported LichtFeld version.",
+            .user_message = "This checkpoint component was written by an unsupported Geosun Splat version.",
             .detail = "Unsupported " + std::string(component) + " checkpoint version " +
                       std::to_string(version) + "; supported range is " +
                       std::to_string(minimum_version) + ".." + std::to_string(current_version),
@@ -53,7 +53,7 @@ namespace lfs::training::config_serialization_detail {
         throw lfs::Exception(lfs::make_error(lfs::ErrorInit{
             .code = lfs::ErrorCode::Internal,
             .domain = lfs::ErrorDomain::Training,
-            .user_message = "LichtFeld could not serialize component configuration data.",
+            .user_message = "Geosun Splat could not serialize component configuration data.",
             .detail = "Failed to write serialized " + std::string(field),
             .detection = LFS_SOURCE_SITE_CURRENT(),
             .fields = std::move(fields),

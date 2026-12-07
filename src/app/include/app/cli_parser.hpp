@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include "core/logger.hpp"
 #include "core/parameters.hpp"
 
 #include <expected>
@@ -30,6 +31,9 @@ namespace lfs::app {
         std::filesystem::path view_path;
         std::filesystem::path output_path;
         bool output_path_explicit = false;
+        lfs::core::LogLevel log_level = lfs::core::LogLevel::Info;
+        std::filesystem::path log_file;
+        std::string log_filter;
     };
 
     [[nodiscard]] std::expected<ParsedCli, std::string> parse_cli(

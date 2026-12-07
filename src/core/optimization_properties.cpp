@@ -910,7 +910,7 @@ namespace lfs::core::param {
             .all_strategies()
             .bool_prop(&OptimizationParameters::keep_all_checkpoints,
                        "keep_all_checkpoints", "Keep all checkpoints", d.keep_all_checkpoints,
-                       "Keep every training checkpoint in the .licht project. By default, each new checkpoint replaces the one it supersedes; existing history is preserved.")
+                       "Keep every saved training checkpoint. By default, each new checkpoint replaces the previous one.")
             .locale("training.save.keep_all_checkpoints")
             .tooltip("training.tooltip.keep_all_checkpoints")
             .all_strategies()

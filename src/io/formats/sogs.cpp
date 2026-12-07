@@ -2392,9 +2392,9 @@ namespace lfs::io {
 
             nlohmann::json meta;
             meta["version"] = 2;
-            meta["asset"]["generator"] = "LichtFeld Studio";
+            meta["asset"]["generator"] = "Geosun Splat";
             if (options.provenance) {
-                meta["asset"]["lichtfeld_provenance"] =
+                meta["asset"]["geosunsplat_provenance"] =
                     nlohmann::json::parse(core::provenance_to_json(*options.provenance));
             }
             meta["count"] = num_rows;

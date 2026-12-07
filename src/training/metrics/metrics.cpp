@@ -2144,7 +2144,7 @@ namespace lfs::training {
                                 normal_values.push_back(*angle);
                             }
                             if (_params.optimization.enable_save_eval_images &&
-                                std::getenv("LFS_EVAL_SAVE_NORMALS")) {
+                                std::getenv("GSPLAT_EVAL_SAVE_NORMALS")) {
                                 const std::vector<lfs::core::Tensor> normal_maps = {
                                     r_output.normal.clamp(-1.0f, 1.0f).mul(0.5f) + 0.5f,
                                     prior.clamp(-1.0f, 1.0f).mul(0.5f) + 0.5f};

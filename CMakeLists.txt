@@ -16,25 +16,26 @@ cmake_minimum_required(VERSION 3.30)
 # Manifest-mode vcpkg runs only while CMake configures. Track overlay-port
 # contents explicitly so the usual `cmake --build` regeneration also reruns
 # vcpkg when a portfile, patch or overlay manifest changes.
-file(GLOB_RECURSE LFS_VCPKG_OVERLAY_FILES CONFIGURE_DEPENDS LIST_DIRECTORIES FALSE
-    "${CMAKE_CURRENT_SOURCE_DIR}/.github/overlays/*")
-set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${LFS_VCPKG_OVERLAY_FILES})
+file(GLOB_RECURSE GSPLAT_VCPKG_OVERLAY_FILES CONFIGURE_DEPENDS LIST_DIRECTORIES FALSE
+    "${CMAKE_CURRENT_SOURCE_DIR}/cmake/vcpkg-overlays/*")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${GSPLAT_VCPKG_OVERLAY_FILES})
 
-set(_lfs_enable_gui_default OFF)
+set(_gsplat_enable_gui_default OFF)
 if(CMAKE_HOST_WIN32 AND NOT (DEFINED CMAKE_SYSTEM_NAME AND NOT CMAKE_SYSTEM_NAME STREQUAL "Windows"))
-    set(_lfs_enable_gui_default ON)
+    set(_gsplat_enable_gui_default ON)
 endif()
-option(LFS_ENABLE_GUI "Build the Win32/D3D11/ImGui graphical interface (WIN32 only)" ${_lfs_enable_gui_default})
-unset(_lfs_enable_gui_default)
+option(GSPLAT_ENABLE_GUI "Build the Win32/D3D11/ImGui graphical interface (WIN32 only)" ${_gsplat_enable_gui_default})
+unset(_gsplat_enable_gui_default)
+option(GSPLAT_BUILD_TESTS "Build tests" OFF)
 
 # Keep GUI and test-only packages explicit in the manifest feature set.
 # Command-line cache values are visible before project(), when the vcpkg
 # toolchain resolves manifest features.
 list(REMOVE_ITEM VCPKG_MANIFEST_FEATURES gui tests)
-if(LFS_ENABLE_GUI)
+if(GSPLAT_ENABLE_GUI)
     list(APPEND VCPKG_MANIFEST_FEATURES gui)
 endif()
-if(BUILD_TESTS OR BUILD_TRAINING_TESTS OR BUILD_UNICODE_TEST_ONLY)
+if(GSPLAT_BUILD_TESTS)
     list(APPEND VCPKG_MANIFEST_FEATURES tests)
 endif()
 list(REMOVE_DUPLICATES VCPKG_MANIFEST_FEATURES)
@@ -42,44 +43,44 @@ list(REMOVE_DUPLICATES VCPKG_MANIFEST_FEATURES)
 # Opt in to lower vcpkg disk usage at the cost of slower dependency rebuilds.
 # Set this before project() loads the toolchain; keep the appended flag out of
 # the cache so turning the option off restores the original install options.
-option(LFS_VCPKG_CLEAN_AFTER_BUILD "Clean vcpkg build artifacts after installation to save disk space (slower rebuilds)" OFF)
-if(LFS_VCPKG_CLEAN_AFTER_BUILD AND NOT "--clean-after-build" IN_LIST VCPKG_INSTALL_OPTIONS)
+option(GSPLAT_VCPKG_CLEAN_AFTER_BUILD "Clean vcpkg build artifacts after installation to save disk space (slower rebuilds)" OFF)
+if(GSPLAT_VCPKG_CLEAN_AFTER_BUILD AND NOT "--clean-after-build" IN_LIST VCPKG_INSTALL_OPTIONS)
     list(APPEND VCPKG_INSTALL_OPTIONS "--clean-after-build")
 endif()
 
 # vcpkg manifest install runs during CMake configure/regeneration, outside the
 # native build tool's `cmake --build -j ...` limit. Cap vcpkg separately before
 # the toolchain is loaded by project().
-set(LFS_VCPKG_MAX_CONCURRENCY "" CACHE STRING "Maximum number of concurrent jobs vcpkg may use while building packages; empty uses an explicit vcpkg setting or caps auto-detection at 6")
-set(_LFS_EFFECTIVE_VCPKG_MAX_CONCURRENCY "${LFS_VCPKG_MAX_CONCURRENCY}")
-if(_LFS_EFFECTIVE_VCPKG_MAX_CONCURRENCY STREQUAL "")
+set(GSPLAT_VCPKG_MAX_CONCURRENCY "" CACHE STRING "Maximum number of concurrent jobs vcpkg may use while building packages; empty uses an explicit vcpkg setting or caps auto-detection at 6")
+set(_GSPLAT_EFFECTIVE_VCPKG_MAX_CONCURRENCY "${GSPLAT_VCPKG_MAX_CONCURRENCY}")
+if(_GSPLAT_EFFECTIVE_VCPKG_MAX_CONCURRENCY STREQUAL "")
     if(DEFINED ENV{VCPKG_MAX_CONCURRENCY} AND NOT "$ENV{VCPKG_MAX_CONCURRENCY}" STREQUAL "")
-        set(_LFS_EFFECTIVE_VCPKG_MAX_CONCURRENCY "$ENV{VCPKG_MAX_CONCURRENCY}")
+        set(_GSPLAT_EFFECTIVE_VCPKG_MAX_CONCURRENCY "$ENV{VCPKG_MAX_CONCURRENCY}")
     elseif(DEFINED ENV{CMAKE_BUILD_PARALLEL_LEVEL} AND NOT "$ENV{CMAKE_BUILD_PARALLEL_LEVEL}" STREQUAL "")
-        set(_LFS_EFFECTIVE_VCPKG_MAX_CONCURRENCY "$ENV{CMAKE_BUILD_PARALLEL_LEVEL}")
-        if(_LFS_EFFECTIVE_VCPKG_MAX_CONCURRENCY MATCHES "^[1-9][0-9]*$" AND
-           _LFS_EFFECTIVE_VCPKG_MAX_CONCURRENCY GREATER 6)
-            set(_LFS_EFFECTIVE_VCPKG_MAX_CONCURRENCY 6)
+        set(_GSPLAT_EFFECTIVE_VCPKG_MAX_CONCURRENCY "$ENV{CMAKE_BUILD_PARALLEL_LEVEL}")
+        if(_GSPLAT_EFFECTIVE_VCPKG_MAX_CONCURRENCY MATCHES "^[1-9][0-9]*$" AND
+           _GSPLAT_EFFECTIVE_VCPKG_MAX_CONCURRENCY GREATER 6)
+            set(_GSPLAT_EFFECTIVE_VCPKG_MAX_CONCURRENCY 6)
         endif()
     else()
         include(ProcessorCount)
-        ProcessorCount(_LFS_HOST_PROCESSOR_COUNT)
-        if(_LFS_HOST_PROCESSOR_COUNT EQUAL 0)
-            set(_LFS_EFFECTIVE_VCPKG_MAX_CONCURRENCY 6)
-        elseif(_LFS_HOST_PROCESSOR_COUNT GREATER 6)
-            set(_LFS_EFFECTIVE_VCPKG_MAX_CONCURRENCY 6)
+        ProcessorCount(_GSPLAT_HOST_PROCESSOR_COUNT)
+        if(_GSPLAT_HOST_PROCESSOR_COUNT EQUAL 0)
+            set(_GSPLAT_EFFECTIVE_VCPKG_MAX_CONCURRENCY 6)
+        elseif(_GSPLAT_HOST_PROCESSOR_COUNT GREATER 6)
+            set(_GSPLAT_EFFECTIVE_VCPKG_MAX_CONCURRENCY 6)
         else()
-            set(_LFS_EFFECTIVE_VCPKG_MAX_CONCURRENCY "${_LFS_HOST_PROCESSOR_COUNT}")
+            set(_GSPLAT_EFFECTIVE_VCPKG_MAX_CONCURRENCY "${_GSPLAT_HOST_PROCESSOR_COUNT}")
         endif()
     endif()
 endif()
-if(NOT _LFS_EFFECTIVE_VCPKG_MAX_CONCURRENCY MATCHES "^[1-9][0-9]*$")
-    message(FATAL_ERROR "LFS_VCPKG_MAX_CONCURRENCY must resolve to a positive integer, got '${_LFS_EFFECTIVE_VCPKG_MAX_CONCURRENCY}'")
+if(NOT _GSPLAT_EFFECTIVE_VCPKG_MAX_CONCURRENCY MATCHES "^[1-9][0-9]*$")
+    message(FATAL_ERROR "GSPLAT_VCPKG_MAX_CONCURRENCY must resolve to a positive integer, got '${_GSPLAT_EFFECTIVE_VCPKG_MAX_CONCURRENCY}'")
 endif()
-set(ENV{VCPKG_MAX_CONCURRENCY} "${_LFS_EFFECTIVE_VCPKG_MAX_CONCURRENCY}")
-message(STATUS "vcpkg package build concurrency limited to ${_LFS_EFFECTIVE_VCPKG_MAX_CONCURRENCY}")
-unset(_LFS_EFFECTIVE_VCPKG_MAX_CONCURRENCY)
-unset(_LFS_HOST_PROCESSOR_COUNT)
+set(ENV{VCPKG_MAX_CONCURRENCY} "${_GSPLAT_EFFECTIVE_VCPKG_MAX_CONCURRENCY}")
+message(STATUS "vcpkg package build concurrency limited to ${_GSPLAT_EFFECTIVE_VCPKG_MAX_CONCURRENCY}")
+unset(_GSPLAT_EFFECTIVE_VCPKG_MAX_CONCURRENCY)
+unset(_GSPLAT_HOST_PROCESSOR_COUNT)
 
 # Suppress CMake developer warnings
 set(CMAKE_SUPPRESS_DEVELOPER_WARNINGS ON CACHE BOOL "" FORCE)
@@ -94,12 +95,12 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
 endif()
 
 include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/VcpkgProfiles.cmake")
-lfs_validate_vcpkg_profile()
+gsplat_validate_vcpkg_profile()
 
-project(LichtFeld-Studio VERSION 0.5.5 LANGUAGES CUDA CXX C)
+project(GeosunSplat VERSION 0.1.0 LANGUAGES CUDA CXX C)
 
-if(LFS_ENABLE_GUI AND NOT WIN32)
-    message(FATAL_ERROR "LFS_ENABLE_GUI is only supported on Windows (Win32/D3D11)")
+if(GSPLAT_ENABLE_GUI AND NOT WIN32)
+    message(FATAL_ERROR "GSPLAT_ENABLE_GUI is only supported on Windows (Win32/D3D11)")
 endif()
 
 if(WIN32)
@@ -109,10 +110,9 @@ if(WIN32)
 endif()
 include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/WindowsVersionResource.cmake")
 
-set(LFS_PRODUCT_NAME "LichtFeld Studio")
-set(LFS_PRODUCT_COMMAND "lichtfeld-studio")
-set(LFS_USER_DIRECTORY ".lichtfeld")
-set(LFS_LOG_FILENAME "lichtfeld.log")
+set(GSPLAT_PRODUCT_NAME "Geosun Splat")
+set(GSPLAT_PRODUCT_COMMAND "geosunsplat")
+set(GSPLAT_LOG_FILENAME "geosunsplat.log")
 configure_file(cmake/product_identity.hpp.in include/product_identity.hpp @ONLY)
 add_compile_definitions(LFS_STATIC_BUILD)
 
@@ -129,7 +129,7 @@ include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/SelectFastLinker.cmake")
 # path crashes inside free(). The list is targeted at libraries with known
 # clashes against system loaders (libpng + libz for gdk-pixbuf, libjpeg /
 # libtiff / libwebp for the same code path); our own static archives
-# (lfs_tensor_kernels, lfs_core_cuda, ...) stay exported so the rest of our
+# (gsplat_tensor_kernels, gsplat_core_cuda, ...) stay exported so the rest of our
 # .so graph keeps resolving cross-module symbols.
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     # ld accepts comma- or colon-separated archive lists for --exclude-libs,
@@ -186,21 +186,18 @@ set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
 set(GIT_SRC_DIR "${CMAKE_SOURCE_DIR}")
 set(GIT_VERSION_HEADER "${CMAKE_BINARY_DIR}/include/git_version.h")
 include("${CMAKE_SOURCE_DIR}/cmake/GenerateGitVersion.cmake")
-add_custom_target(lfs_git_version ALL
+add_custom_target(gsplat_git_version ALL
     BYPRODUCTS "${CMAKE_BINARY_DIR}/include/git_version.h"
     COMMAND ${CMAKE_COMMAND}
             "-DGIT_SRC_DIR=${CMAKE_SOURCE_DIR}"
             "-DGIT_VERSION_HEADER=${CMAKE_BINARY_DIR}/include/git_version.h"
-            "-DLFS_PROJECT_VERSION=${PROJECT_VERSION}"
+            "-DGSPLAT_PROJECT_VERSION=${PROJECT_VERSION}"
             -P "${CMAKE_SOURCE_DIR}/cmake/GenerateGitVersion.cmake"
     COMMENT "Refreshing git_version.h"
     VERBATIM
 )
 
-option(BUILD_TESTS "Build tests" OFF)
-option(BUILD_TRAINING_TESTS "Build focused Torch-free CUDA training, rasterizer, and VRAM tests" OFF)
-option(BUILD_UNICODE_TEST_ONLY "Build only Unicode path tests (no CUDA runtime linkage)" OFF)
-option(LFS_FAST_COMPILE "Optimize measured slow C++ components for build speed instead of runtime speed (WIN32 only)" OFF)
+option(GSPLAT_FAST_COMPILE "Optimize measured slow C++ components for build speed instead of runtime speed (WIN32 only)" OFF)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
 include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/DeveloperOptions.cmake")
@@ -217,15 +214,15 @@ option(BUILD_CUDA_PTX_ONLY "Build PTX-only (JIT at runtime, ~5-15s first startup
 option(BUILD_PORTABLE "Build portable distribution" OFF)
 if(BUILD_PORTABLE)
     set(BUILD_CUDA_PTX_ONLY ON CACHE BOOL "" FORCE)
-    set(BUILD_TESTS OFF CACHE BOOL "" FORCE)
-    add_compile_definitions(LFS_BUILD_PORTABLE=1)
+    set(GSPLAT_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+    add_compile_definitions(GSPLAT_BUILD_PORTABLE=1)
     message(STATUS "Portable: PTX-only, tests disabled")
 endif()
 
 # Compiler caching is part of the default developer loop. Disable it for clean
 # compiler benchmarks or when diagnosing a launcher-specific problem.
 option(ENABLE_COMPILER_CACHE "Auto-detect and use sccache/ccache compiler launchers" ON)
-set(LFS_CUDA_COMPILER_CACHE "" CACHE STRING
+set(GSPLAT_CUDA_COMPILER_CACHE "" CACHE STRING
     "Compiler cache for CUDA only: empty follows the auto-detected launcher, OFF disables CUDA caching, or name/path of a launcher such as ccache")
 if(ENABLE_COMPILER_CACHE)
     if(NOT WIN32 AND
@@ -240,18 +237,18 @@ if(ENABLE_COMPILER_CACHE)
     find_program(SCCACHE_PROGRAM sccache)
     find_program(CCACHE_PROGRAM ccache)
     if(SCCACHE_PROGRAM)
-        set(_lfs_compiler_cache_program "${SCCACHE_PROGRAM}")
-        set(_lfs_compiler_cache_name "sccache")
+        set(_gsplat_compiler_cache_program "${SCCACHE_PROGRAM}")
+        set(_gsplat_compiler_cache_name "sccache")
     elseif(CCACHE_PROGRAM)
-        set(_lfs_compiler_cache_program "${CCACHE_PROGRAM}")
-        set(_lfs_compiler_cache_name "ccache")
+        set(_gsplat_compiler_cache_program "${CCACHE_PROGRAM}")
+        set(_gsplat_compiler_cache_name "ccache")
     else()
         message(STATUS "Compiler cache: requested, but no launcher was found")
     endif()
 
-    if(_lfs_compiler_cache_program)
-        set(_lfs_compiler_cache_launcher "${_lfs_compiler_cache_program}")
-        set(_lfs_compiler_cache_paths_normalized OFF)
+    if(_gsplat_compiler_cache_program)
+        set(_gsplat_compiler_cache_launcher "${_gsplat_compiler_cache_program}")
+        set(_gsplat_compiler_cache_paths_normalized OFF)
 
         # MSVC has no equivalent prefix-map support, and the existing Windows
         # launcher behavior (including uncached CUDA) must remain unchanged.
@@ -264,95 +261,85 @@ if(ENABLE_COMPILER_CACHE)
            CMAKE_BUILD_TYPE MATCHES "^(Release|MinSizeRel)$")
             # Prefix maps normalize __FILE__, but older cache versions still
             # hash absolute input paths and the map argument itself.
-            set(_lfs_compiler_cache_source_alias "${CMAKE_BINARY_DIR}/.lfs-cache-source")
-            if(EXISTS "${_lfs_compiler_cache_source_alias}" OR
-               IS_SYMLINK "${_lfs_compiler_cache_source_alias}")
-                file(REMOVE "${_lfs_compiler_cache_source_alias}")
+            set(_gsplat_compiler_cache_source_alias "${CMAKE_BINARY_DIR}/.gsplat-cache-source")
+            if(EXISTS "${_gsplat_compiler_cache_source_alias}" OR
+               IS_SYMLINK "${_gsplat_compiler_cache_source_alias}")
+                file(REMOVE "${_gsplat_compiler_cache_source_alias}")
             endif()
             file(CREATE_LINK
                 "${CMAKE_SOURCE_DIR}"
-                "${_lfs_compiler_cache_source_alias}"
+                "${_gsplat_compiler_cache_source_alias}"
                 SYMBOLIC
-                RESULT _lfs_compiler_cache_link_result)
-            if(NOT _lfs_compiler_cache_link_result STREQUAL "0")
+                RESULT _gsplat_compiler_cache_link_result)
+            if(NOT _gsplat_compiler_cache_link_result STREQUAL "0")
                 message(FATAL_ERROR
-                    "Failed to create compiler-cache source alias: ${_lfs_compiler_cache_link_result}")
+                    "Failed to create compiler-cache source alias: ${_gsplat_compiler_cache_link_result}")
             endif()
 
-            set(_lfs_compiler_cache_launcher
+            set(_gsplat_compiler_cache_launcher
                 "${CMAKE_COMMAND}"
-                "-DLFS_COMPILER_CACHE_PROGRAM=${_lfs_compiler_cache_program}"
+                "-DLFS_COMPILER_CACHE_PROGRAM=${_gsplat_compiler_cache_program}"
                 "-DLFS_COMPILER_CACHE_SOURCE_ROOT=${CMAKE_SOURCE_DIR}"
                 "-DLFS_COMPILER_CACHE_BINARY_ROOT=${CMAKE_BINARY_DIR}"
                 -P "${CMAKE_SOURCE_DIR}/cmake/CompilerCacheLauncher.cmake"
                 --)
 
             add_compile_options(
-                "$<$<COMPILE_LANG_AND_ID:C,GNU,Clang,AppleClang>:-ffile-prefix-map=.lfs-cache-source=.>"
-                "$<$<COMPILE_LANG_AND_ID:CXX,GNU,Clang,AppleClang>:-ffile-prefix-map=.lfs-cache-source=.>")
-            set(_lfs_compiler_cache_paths_normalized ON)
+                "$<$<COMPILE_LANG_AND_ID:C,GNU,Clang,AppleClang>:-ffile-prefix-map=.gsplat-cache-source=.>"
+                "$<$<COMPILE_LANG_AND_ID:CXX,GNU,Clang,AppleClang>:-ffile-prefix-map=.gsplat-cache-source=.>")
+            set(_gsplat_compiler_cache_paths_normalized ON)
         endif()
 
-        set(CMAKE_C_COMPILER_LAUNCHER ${_lfs_compiler_cache_launcher})
-        set(CMAKE_CXX_COMPILER_LAUNCHER ${_lfs_compiler_cache_launcher})
+        set(CMAKE_C_COMPILER_LAUNCHER ${_gsplat_compiler_cache_launcher})
+        set(CMAKE_CXX_COMPILER_LAUNCHER ${_gsplat_compiler_cache_launcher})
         if(WIN32)
-            message(STATUS "Compiler cache: ${_lfs_compiler_cache_name} (C/C++ only, CUDA uncached)")
+            message(STATUS "Compiler cache: ${_gsplat_compiler_cache_name} (C/C++ only, CUDA uncached)")
         else()
-            # Keep the existing CUDA launcher unchanged. sccache decomposes
-            # nvcc compilations after canonicalizing their input path, so the
-            # C/C++ source alias does not provide cross-worktree CUDA hits.
-            #
-            # LFS_CUDA_COMPILER_CACHE retargets the CUDA launcher without
-            # touching the C/C++ one. Some nvcc versions cannot be wrapped by
-            # sccache: with CUDA 13.3 a single invocation emitting both PTX and
-            # SASS fails as "fatbinary fatal: Could not open input file
-            # <name>.ptx", because sccache relocates the intermediate. Earlier
-            # toolkits are unaffected, so the default is deliberately unchanged.
-            if(LFS_CUDA_COMPILER_CACHE STREQUAL "")
-                set(CMAKE_CUDA_COMPILER_LAUNCHER "${_lfs_compiler_cache_program}")
-            elseif(LFS_CUDA_COMPILER_CACHE MATCHES "^(OFF|NO|FALSE|0)$")
+            if(GSPLAT_CUDA_COMPILER_CACHE STREQUAL "")
+                set(CMAKE_CUDA_COMPILER_LAUNCHER "${_gsplat_compiler_cache_program}")
+            elseif(GSPLAT_CUDA_COMPILER_CACHE MATCHES "^(OFF|NO|FALSE|0)$")
                 unset(CMAKE_CUDA_COMPILER_LAUNCHER)
-                message(STATUS "Compiler cache: CUDA uncached (LFS_CUDA_COMPILER_CACHE=${LFS_CUDA_COMPILER_CACHE})")
+                message(STATUS "Compiler cache: CUDA uncached (GSPLAT_CUDA_COMPILER_CACHE=${GSPLAT_CUDA_COMPILER_CACHE})")
             else()
-                find_program(LFS_CUDA_COMPILER_CACHE_PROGRAM NAMES "${LFS_CUDA_COMPILER_CACHE}")
-                if(NOT LFS_CUDA_COMPILER_CACHE_PROGRAM)
+                find_program(GSPLAT_CUDA_COMPILER_CACHE_PROGRAM NAMES "${GSPLAT_CUDA_COMPILER_CACHE}")
+                if(NOT GSPLAT_CUDA_COMPILER_CACHE_PROGRAM)
                     message(FATAL_ERROR
-                        "LFS_CUDA_COMPILER_CACHE=${LFS_CUDA_COMPILER_CACHE} was not found")
+                        "GSPLAT_CUDA_COMPILER_CACHE=${GSPLAT_CUDA_COMPILER_CACHE} was not found")
                 endif()
-                set(CMAKE_CUDA_COMPILER_LAUNCHER "${LFS_CUDA_COMPILER_CACHE_PROGRAM}")
-                message(STATUS "Compiler cache: CUDA via ${LFS_CUDA_COMPILER_CACHE_PROGRAM}")
+                set(CMAKE_CUDA_COMPILER_LAUNCHER "${GSPLAT_CUDA_COMPILER_CACHE_PROGRAM}")
+                message(STATUS "Compiler cache: CUDA via ${GSPLAT_CUDA_COMPILER_CACHE_PROGRAM}")
             endif()
-            message(STATUS "Compiler cache: ${_lfs_compiler_cache_name}")
-            if(_lfs_compiler_cache_paths_normalized)
+            message(STATUS "Compiler cache: ${_gsplat_compiler_cache_name}")
+            if(_gsplat_compiler_cache_paths_normalized)
                 message(STATUS "Compiler cache: C/C++ checkout-local paths normalized")
             endif()
         endif()
 
-        unset(_lfs_compiler_cache_launcher)
-        unset(_lfs_compiler_cache_link_result)
-        unset(_lfs_compiler_cache_name)
-        unset(_lfs_compiler_cache_paths_normalized)
-        unset(_lfs_compiler_cache_program)
-        unset(_lfs_compiler_cache_source_alias)
+        unset(_gsplat_compiler_cache_launcher)
+        unset(_gsplat_compiler_cache_link_result)
+        unset(_gsplat_compiler_cache_name)
+        unset(_gsplat_compiler_cache_paths_normalized)
+        unset(_gsplat_compiler_cache_program)
+        unset(_gsplat_compiler_cache_source_alias)
     endif()
 else()
     message(STATUS "Compiler cache: disabled")
 endif()
 
 if(MSVC)
-    foreach(_lfs_language IN ITEMS C CXX CUDA)
-        set(CMAKE_${_lfs_language}_COMPILER_LAUNCHER
+    foreach(_gsplat_language IN ITEMS C CXX CUDA)
+        set(CMAKE_${_gsplat_language}_COMPILER_LAUNCHER
             "${CMAKE_COMMAND}"
             -P "${CMAKE_SOURCE_DIR}/cmake/NormalizeMsvcFlags.cmake"
             --
-            ${CMAKE_${_lfs_language}_COMPILER_LAUNCHER})
+            ${CMAKE_${_gsplat_language}_COMPILER_LAUNCHER})
     endforeach()
-    unset(_lfs_language)
+    unset(_gsplat_language)
 endif()
 
 # native_fs relies on MSVC's lexically_relative fix for \\?\ paths (LWG 3699, VS 2022 17.4).
 if(MSVC AND MSVC_VERSION LESS 1934)
-    message(FATAL_ERROR "LichtFeld Studio needs Visual Studio 2022 17.4 or newer, found MSVC ${MSVC_VERSION}")
+    message(FATAL_ERROR "GeosunSplat needs Visual Studio 2022 17.4 or newer, found MSVC ${MSVC_VERSION}")
 endif()
 
 # Minimum SM for PTX-only (75=Turing, 80=Ampere, 86=GA102, 89=Ada, 90=Hopper)
@@ -416,14 +403,14 @@ if(NVIDIA_SMI AND NOT NVIDIA_SMI_FAILED)
 
     message(STATUS "Detected GPU compute capability: ${DETECTED_COMPUTE_CAP}")
     if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 13.1)
-        string(REPLACE "." "" LichtFeld-Studio_CUDA_ARCH "${DETECTED_COMPUTE_CAP}")
+        string(REPLACE "." "" GEOSUNSPLAT_CUDA_ARCH "${DETECTED_COMPUTE_CAP}")
     else()
-        set(LichtFeld-Studio_CUDA_ARCH "native")
+        set(GEOSUNSPLAT_CUDA_ARCH "native")
     endif()
 else()
     message(STATUS "No GPU found through nvidia-smi; using CUDA architecture 8.6 for this build")
     set(DETECTED_COMPUTE_CAP 8.6)
-    set(LichtFeld-Studio_CUDA_ARCH "86")
+    set(GEOSUNSPLAT_CUDA_ARCH "86")
 endif()
 
 
@@ -436,28 +423,28 @@ if(BUILD_CUDA_PTX_ONLY)
         message(FATAL_ERROR "BUILD_CUDA_MIN_SM must be >= 70")
     endif()
 
-    set(LichtFeld-Studio_CUDA_ARCH "${BUILD_CUDA_MIN_SM}-virtual")
+    set(GEOSUNSPLAT_CUDA_ARCH "${BUILD_CUDA_MIN_SM}-virtual")
     foreach(_sm IN LISTS BUILD_CUDA_REAL_SMS)
         if(NOT _sm MATCHES "^[0-9]+$" OR _sm LESS BUILD_CUDA_MIN_SM)
             message(FATAL_ERROR "BUILD_CUDA_REAL_SMS entries must be integers >= BUILD_CUDA_MIN_SM, got '${_sm}'")
         endif()
-        list(APPEND LichtFeld-Studio_CUDA_ARCH "${_sm}-real")
+        list(APPEND GEOSUNSPLAT_CUDA_ARCH "${_sm}-real")
     endforeach()
-    set(LFS_RUNTIME_MIN_SM "${BUILD_CUDA_MIN_SM}")
+    set(GSPLAT_RUNTIME_MIN_SM "${BUILD_CUDA_MIN_SM}")
 
     message(STATUS "CUDA: PTX-only (SM >= ${BUILD_CUDA_MIN_SM}, JIT at runtime)")
 else()
     # Native GPU only
-    string(REPLACE "." "" LFS_RUNTIME_MIN_SM "${DETECTED_COMPUTE_CAP}")
-    message(STATUS "CUDA: native (${LichtFeld-Studio_CUDA_ARCH})")
+    string(REPLACE "." "" GSPLAT_RUNTIME_MIN_SM "${DETECTED_COMPUTE_CAP}")
+    message(STATUS "CUDA: native (${GEOSUNSPLAT_CUDA_ARCH})")
 endif()
 
-if(NOT LFS_RUNTIME_MIN_SM MATCHES "^[0-9]+$")
-    message(WARNING "Could not derive a runtime SM floor from '${LFS_RUNTIME_MIN_SM}'; "
+if(NOT GSPLAT_RUNTIME_MIN_SM MATCHES "^[0-9]+$")
+    message(WARNING "Could not derive a runtime SM floor from '${GSPLAT_RUNTIME_MIN_SM}'; "
         "falling back to 70. The startup GPU check will be permissive.")
-    set(LFS_RUNTIME_MIN_SM "70")
+    set(GSPLAT_RUNTIME_MIN_SM "70")
 endif()
-message(STATUS "Runtime GPU floor: SM ${LFS_RUNTIME_MIN_SM}")
+message(STATUS "Runtime GPU floor: SM ${GSPLAT_RUNTIME_MIN_SM}")
 
 enable_language(CUDA)
 find_package(CUDAToolkit 12.8 REQUIRED)
@@ -486,8 +473,8 @@ find_package(xxHash CONFIG REQUIRED)
 # Zero-to-one clip-space depth [0, 1] for D3D11/CUDA rasterizer camera conventions.
 target_compile_definitions(glm::glm INTERFACE GLM_FORCE_DEPTH_ZERO_TO_ONE)
 
-if(LichtFeld-Studio_CUDA_ARCH)
-    set(CMAKE_CUDA_ARCHITECTURES "${LichtFeld-Studio_CUDA_ARCH}" CACHE STRING "CUDA architectures" FORCE)
+if(GEOSUNSPLAT_CUDA_ARCH)
+    set(CMAKE_CUDA_ARCHITECTURES "${GEOSUNSPLAT_CUDA_ARCH}" CACHE STRING "CUDA architectures" FORCE)
 endif()
 
 if(CMAKE_BUILD_TYPE STREQUAL "Debug")
@@ -500,7 +487,7 @@ endif()
 # External dependencies (EXCLUDE_FROM_ALL to handle install ourselves)
 add_subdirectory(external EXCLUDE_FROM_ALL)
 
-# Keep LichtFeld's ordinary MSVC translation units on nvcc's conforming host
+# Keep GeosunSplat's ordinary MSVC translation units on nvcc's conforming host
 # preprocessor and report the selected C++ language version accurately.
 # This is intentionally added after external/ so vendored targets keep their
 # upstream compiler settings.
@@ -516,7 +503,7 @@ if(MSVC)
     )
 endif()
 
-if(LFS_ENABLE_CUDA_DEVICE_DEBUG)
+if(GSPLAT_ENABLE_CUDA_DEVICE_DEBUG)
     add_compile_options($<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CONFIG:Debug>>:-G>)
 else()
     # Device debug already includes line information; passing both flags makes
@@ -538,8 +525,8 @@ add_subdirectory(src/training)    # Training module (lfs::training namespace)
 add_subdirectory(src/io)          # I/O module (lfs::io namespace)
 add_subdirectory(src/geometry)    # Geometry utilities
 
-if(TARGET lfs_core)
-    add_dependencies(lfs_core lfs_git_version)
+if(TARGET gsplat_core)
+    add_dependencies(gsplat_core gsplat_git_version)
 endif()
 
 # =============================================================================
@@ -547,14 +534,14 @@ endif()
 # =============================================================================
 include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/DeployRuntimeDeps.cmake")
 
-if(LFS_ENABLE_GUI)
+if(GSPLAT_ENABLE_GUI)
     add_subdirectory(src/gui)
 endif()
 
 add_subdirectory(src/app)
 
-if(LFS_FAST_COMPILE AND MSVC)
-    function(lfs_enable_fast_cxx_compile target)
+if(GSPLAT_FAST_COMPILE AND MSVC)
+    function(gsplat_enable_fast_cxx_compile target)
         if(TARGET ${target})
             target_compile_options(${target} PRIVATE
                 $<$<COMPILE_LANGUAGE:CXX>:/Od>
@@ -563,33 +550,27 @@ if(LFS_FAST_COMPILE AND MSVC)
         endif()
     endfunction()
 
-    foreach(_lfs_fast_target IN ITEMS
-        lfs_core
-        lfs_training
-        lfs_io
-        lfs_app
+    foreach(_gsplat_fast_target IN ITEMS
+        gsplat_core
+        gsplat_training
+        gsplat_io
+        gsplat_app
     )
-        lfs_enable_fast_cxx_compile(${_lfs_fast_target})
+        gsplat_enable_fast_cxx_compile(${_gsplat_fast_target})
     endforeach()
 endif()
 
-if(MSVC AND TARGET LichtFeld-Slim)
-    set_property(DIRECTORY ${CMAKE_SOURCE_DIR} PROPERTY VS_STARTUP_PROJECT LichtFeld-Slim)
+if(MSVC AND TARGET GeosunSplat)
+    set_property(DIRECTORY ${CMAKE_SOURCE_DIR} PROPERTY VS_STARTUP_PROJECT GeosunSplat)
 endif()
 
 # =============================================================================
 # TESTING (Optional)
 # =============================================================================
-if(BUILD_TESTS OR BUILD_TRAINING_TESTS OR BUILD_UNICODE_TEST_ONLY)
+if(GSPLAT_BUILD_TESTS)
     enable_testing()
     add_subdirectory(tests)
-    if(BUILD_UNICODE_TEST_ONLY)
-        message(STATUS "Unicode path test enabled. Build with 'ninja unicode_path_test' and run with 'ctest -R UnicodePathTest'")
-    elseif(BUILD_TRAINING_TESTS AND NOT BUILD_TESTS)
-        message(STATUS "Torch-free training tests enabled. Build targets 'gsplat_tests' and 'vram_and_map_tests'")
-    else()
-        message(STATUS "Tests enabled. Build with 'ninja lichtfeld_tests' and run with 'ninja run_tests' or 'ctest -L fast'")
-    endif()
+    message(STATUS "Tests enabled. Build target 'geosunsplat_tests' and run with 'ctest --output-on-failure'")
 endif()
 
 # =============================================================================
@@ -604,10 +585,9 @@ message(STATUS "  LibArchive Found: ${LibArchive_FOUND}")
 message(STATUS "  Build Type: ${CMAKE_BUILD_TYPE}")
 message(STATUS "  C++ Standard: ${CMAKE_CXX_STANDARD}")
 message(STATUS "  CUDA Standard: ${CMAKE_CUDA_STANDARD}")
-message(STATUS "  Tests: ${BUILD_TESTS}")
-message(STATUS "  Unicode Test Only: ${BUILD_UNICODE_TEST_ONLY}")
+message(STATUS "  Tests: ${GSPLAT_BUILD_TESTS}")
 message(STATUS "  Portable Build: ${BUILD_PORTABLE}")
-message(STATUS "  GUI Enabled: ${LFS_ENABLE_GUI}")
+message(STATUS "  GUI Enabled: ${GSPLAT_ENABLE_GUI}")
 message(STATUS "===========================================")
 
 if(CMAKE_INSTALL_PREFIX_INITIALIZED_TO_DEFAULT)

@@ -26,18 +26,18 @@ namespace lfs::core {
         }
 
         size_t configured_cache_limit() {
-            const auto value = environment::value("LFS_PINNED_CACHE_LIMIT_MB");
+            const auto value = environment::value("GSPLAT_PINNED_CACHE_LIMIT_MB");
             if (!value) {
                 return DEFAULT_CACHE_LIMIT;
             }
 
             const auto megabytes = environment::unsigned_integer<unsigned long long>(*value);
             if (!megabytes) {
-                LOG_WARN("Ignoring invalid LFS_PINNED_CACHE_LIMIT_MB='{}'", *value);
+                LOG_WARN("Ignoring invalid GSPLAT_PINNED_CACHE_LIMIT_MB='{}'", *value);
                 return DEFAULT_CACHE_LIMIT;
             }
             if (*megabytes > std::numeric_limits<size_t>::max() / MIB) {
-                LOG_WARN("LFS_PINNED_CACHE_LIMIT_MB='{}' exceeds this platform's address range", *value);
+                LOG_WARN("GSPLAT_PINNED_CACHE_LIMIT_MB='{}' exceeds this platform's address range", *value);
                 return std::numeric_limits<size_t>::max();
             }
             return static_cast<size_t>(*megabytes) * MIB;

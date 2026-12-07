@@ -643,7 +643,6 @@ namespace lfs::training {
             return params.optimization.ppisp_active() &&
                    params.optimization.ppisp_freeze_from_sidecar &&
                    !params.resume_checkpoint.has_value() &&
-                   !params.resume_project.has_value() &&
                    !params.optimization.ppisp_sidecar_path.empty();
         }
         [[nodiscard]] PPISPControllerPool* controller_pool_for_save(int iteration) const;

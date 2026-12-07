@@ -32,7 +32,7 @@ namespace lfs::core {
 
         std::string serialize_provenance_json(const ProvenanceStamp& stamp, const bool with_identity) {
             nlohmann::ordered_json json;
-            json["lichtfeld_provenance"] = 1;
+            json["geosunsplat_provenance"] = 1;
             if (!stamp.export_id.empty())
                 json["export_id"] = stamp.export_id;
             if (with_identity) {

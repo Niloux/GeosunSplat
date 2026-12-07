@@ -77,7 +77,7 @@ namespace lfs::gui {
             if (ctx.fonts.ui_semibold)
                 ImGui::PushFont(ctx.fonts.ui_semibold, theme::kFontSizeBody);
             ImGui::AlignTextToFramePadding();
-            ImGui::TextUnformatted("LichtFeld Slim");
+            ImGui::TextUnformatted("Geosun Splat");
             if (ctx.fonts.ui_semibold)
                 ImGui::PopFont();
             ImGui::SameLine(0.0f, 0.0f);

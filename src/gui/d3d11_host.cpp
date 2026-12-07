@@ -37,7 +37,7 @@ extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg
 namespace lfs::gui {
 
     namespace {
-        constexpr wchar_t kWindowClassName[] = L"LichtFeldSlimWindowClass";
+        constexpr wchar_t kWindowClassName[] = L"GeosunSplatWindowClass";
 
         float queryWindowDpiScale(HWND hwnd) {
             const UINT dpi = GetDpiForWindow(hwnd);

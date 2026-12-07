@@ -22,12 +22,12 @@ namespace lfs::core::nn {
         NvtxRange& operator=(const NvtxRange&) = delete;
     };
 
-    // CUDA-event stage table. Enabled with LFS_NN_PROFILE=1. Records are
+    // CUDA-event stage table. Enabled with GSPLAT_NN_PROFILE=1. Records are
     // ordered on `stream`; dump() synchronizes once at the end.
     class StageProfile {
     public:
         explicit StageProfile(cudaStream_t stream) : stream_(stream) {
-            const char* env = std::getenv("LFS_NN_PROFILE");
+            const char* env = std::getenv("GSPLAT_NN_PROFILE");
             on_ = env != nullptr && env[0] != '\0' && env[0] != '0';
             alloc0_ = alloc_counter::snapshot();
             if (on_) {

@@ -6,10 +6,13 @@
 #include "app/headless_runner.hpp"
 #include "app/runtime_context.hpp"
 #include "core/crash_handler.hpp"
+#include "core/logger.hpp"
 #include "core/path_utils.hpp"
+#include "core/runtime_paths.hpp"
 #include "git_version.h"
+#include "product_identity.hpp"
 
-#if defined(LFS_ENABLE_GUI) && LFS_ENABLE_GUI
+#if defined(GSPLAT_ENABLE_GUI) && GSPLAT_ENABLE_GUI
 #include "gui/gui_entry.hpp"
 #endif
 
@@ -18,8 +21,8 @@
 #include <utility>
 #include <vector>
 
-#ifndef LFS_MIN_SM
-#define LFS_MIN_SM 75
+#ifndef GSPLAT_MIN_SM
+#define GSPLAT_MIN_SM 75
 #endif
 
 #ifdef _WIN32
@@ -40,7 +43,7 @@ int wmain(int argc, wchar_t* wide_argv[]) {
 #else
 int main(int argc, char* argv[]) {
 #endif
-#if defined(LFS_ENABLE_GUI) && LFS_ENABLE_GUI
+#if defined(GSPLAT_ENABLE_GUI) && GSPLAT_ENABLE_GUI
     constexpr bool gui_available = true;
 #else
     constexpr bool gui_available = false;
@@ -58,18 +61,26 @@ int main(int argc, char* argv[]) {
         return 0;
     }
     if (cli.mode == lfs::app::AppMode::Version) {
-        std::println("LichtFeld Slim {} ({})", GIT_TAGGED_VERSION, GIT_COMMIT_HASH_SHORT);
+        std::println("{} {} ({})", GSPLAT_PRODUCT_NAME, GIT_TAGGED_VERSION, GIT_COMMIT_HASH_SHORT);
         return 0;
     }
 
+    lfs::core::configure_runtime_log_paths(
+        cli.log_file,
+        cli.output_path_explicit ? cli.output_path : std::filesystem::path{});
+    lfs::core::Logger::get().init(
+        cli.log_level,
+        lfs::core::path_to_utf8(cli.log_file),
+        cli.log_filter,
+        false);
     lfs::app::initialize_process_diagnostics();
 
     return lfs::core::run_with_exception_firewall([&cli]() -> int {
         switch (cli.mode) {
         case lfs::app::AppMode::HeadlessTrain:
-            return lfs::app::run_headless_training(std::move(cli.params), LFS_MIN_SM);
+            return lfs::app::run_headless_training(std::move(cli.params), GSPLAT_MIN_SM);
         case lfs::app::AppMode::Gui: {
-#if defined(LFS_ENABLE_GUI) && LFS_ENABLE_GUI
+#if defined(GSPLAT_ENABLE_GUI) && GSPLAT_ENABLE_GUI
             lfs::gui::GuiLaunchOptions opts;
             opts.data_path = std::move(cli.data_path);
             opts.config_path = std::move(cli.config_path);
@@ -77,7 +88,7 @@ int main(int argc, char* argv[]) {
             opts.output_path = std::move(cli.output_path);
             opts.output_path_explicit = cli.output_path_explicit;
             opts.initial_params = std::move(cli.params);
-            opts.min_sm = LFS_MIN_SM;
+            opts.min_sm = GSPLAT_MIN_SM;
             return lfs::gui::run_gui(std::move(opts));
 #else
             std::println(stderr, "Error: GUI is not enabled in this build; pass --headless");

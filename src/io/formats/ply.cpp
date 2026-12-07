@@ -3573,7 +3573,7 @@ namespace lfs::io {
                 header.reserve(512 + expected_properties * 32);
                 header += "ply\nformat binary_little_endian 1.0\n";
                 if (provenance) {
-                    header += "comment lichtfeld_provenance ";
+                    header += "comment geosunsplat_provenance ";
                     header += core::provenance_to_json(*provenance);
                     header += '\n';
                 }
@@ -3915,7 +3915,7 @@ namespace lfs::io {
             // ASCII path via tinyply (binary uses parallel-pack above).
             if (provenance) {
                 ply.get_comments().push_back(
-                    "lichtfeld_provenance " + core::provenance_to_json(*provenance));
+                    "geosunsplat_provenance " + core::provenance_to_json(*provenance));
             }
 
             {

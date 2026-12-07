@@ -4,21 +4,21 @@
 
 cmake_minimum_required(VERSION 3.30)
 
-set(LFS_ADAM_CUDA_SOURCES
+set(GSPLAT_ADAM_CUDA_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/src/adam_api.cu
     ${CMAKE_CURRENT_SOURCE_DIR}/src/adam_sb_joint.cu
     ${CMAKE_CURRENT_SOURCE_DIR}/src/adam_shN_joint.cu
 )
 
-add_library(lfs_adam_cuda STATIC ${LFS_ADAM_CUDA_SOURCES})
+add_library(gsplat_adam_cuda STATIC ${GSPLAT_ADAM_CUDA_SOURCES})
 
-set_target_properties(lfs_adam_cuda PROPERTIES
-    CUDA_ARCHITECTURES "${LichtFeld-Studio_CUDA_ARCH}"
+set_target_properties(gsplat_adam_cuda PROPERTIES
+    CUDA_ARCHITECTURES "${GEOSUNSPLAT_CUDA_ARCH}"
     CUDA_SEPARABLE_COMPILATION OFF
     POSITION_INDEPENDENT_CODE ON
 )
 
-target_include_directories(lfs_adam_cuda
+target_include_directories(gsplat_adam_cuda
     PUBLIC
         ${CMAKE_CURRENT_SOURCE_DIR}/include
         ${CMAKE_SOURCE_DIR}/include
@@ -29,14 +29,14 @@ target_include_directories(lfs_adam_cuda
         ${CMAKE_SOURCE_DIR}/src/training/include
 )
 
-target_link_libraries(lfs_adam_cuda
+target_link_libraries(gsplat_adam_cuda
     PUBLIC
         CUDA::cudart
         CUDA::curand
-        lfs_core
+        gsplat_core
 )
 
-target_compile_options(lfs_adam_cuda PRIVATE
+target_compile_options(gsplat_adam_cuda PRIVATE
     $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CXX_COMPILER_ID:MSVC>,$<CONFIG:Debug>>:-O0 -g>
     $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CXX_COMPILER_ID:MSVC>,$<CONFIG:Release>>:-O3 --use_fast_math --expt-relaxed-constexpr --diag-suppress=20012,186,221 -Xcompiler=/DNDEBUG>
 
@@ -57,7 +57,7 @@ target_compile_options(lfs_adam_cuda PRIVATE
 )
 
 if(MSVC)
-    target_compile_definitions(lfs_adam_cuda PRIVATE
+    target_compile_definitions(gsplat_adam_cuda PRIVATE
         $<$<COMPILE_LANGUAGE:CUDA>:FMT_UNICODE=0>
     )
 endif()

@@ -26,6 +26,6 @@ namespace lfs::core::sh_value_quant {
         const int o = override_flag().load(std::memory_order_relaxed);
         if (o >= 0)
             return o != 0;
-        return environment::flag("LFS_SH_VALUE_QUANT", true);
+        return environment::flag("GSPLAT_SH_VALUE_QUANT", true);
     }
 } // namespace lfs::core::sh_value_quant

@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 # CUDA library for IO-specific kernels (morton encoding, e-means)
-add_library(lfs_io_cuda STATIC
+add_library(gsplat_io_cuda STATIC
         cuda/morton_encoding.hpp
         cuda/morton_encoding.cu
         cuda/emeans.hpp
@@ -14,7 +14,7 @@ add_library(lfs_io_cuda STATIC
         cuda/image_sharpen.cu
 )
 
-target_include_directories(lfs_io_cuda
+target_include_directories(gsplat_io_cuda
         PUBLIC
         ${CMAKE_CURRENT_SOURCE_DIR}
         PRIVATE
@@ -22,23 +22,23 @@ target_include_directories(lfs_io_cuda
         ${CMAKE_SOURCE_DIR}/src
 )
 
-target_link_libraries(lfs_io_cuda
+target_link_libraries(gsplat_io_cuda
         INTERFACE
-        lfs_core      # Propagate to consumers, not linked during device linking
+        gsplat_core   # Propagate to consumers, not linked during device linking
         PRIVATE
-        lfs_diagnostics
+        gsplat_diagnostics
         CUDA::cudart
 )
 
-set_target_properties(lfs_io_cuda PROPERTIES
+set_target_properties(gsplat_io_cuda PROPERTIES
         CUDA_SEPARABLE_COMPILATION OFF
         CUDA_STANDARD 20
         CUDA_STANDARD_REQUIRED ON
         POSITION_INDEPENDENT_CODE ON
 )
 
-# CUDA compiler options for lfs_io_cuda
-target_compile_options(lfs_io_cuda PRIVATE
+# CUDA compiler options for gsplat_io_cuda
+target_compile_options(gsplat_io_cuda PRIVATE
         # CUDA device code + MSVC host compiler flags (Windows only)
         $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CXX_COMPILER_ID:MSVC>,$<CONFIG:Debug>>:-O0 -g --extended-lambda --expt-relaxed-constexpr -Xcompiler=/utf-8 -Xcompiler=/D_CRT_SECURE_NO_WARNINGS --diag-suppress=27>
         $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CXX_COMPILER_ID:MSVC>,$<CONFIG:Release>>:-O3 -use_fast_math --extended-lambda --expt-relaxed-constexpr -Xcompiler=/DNDEBUG -Xcompiler=/utf-8 -Xcompiler=/D_CRT_SECURE_NO_WARNINGS --diag-suppress=27>
@@ -49,12 +49,12 @@ target_compile_options(lfs_io_cuda PRIVATE
 )
 
 if(MSVC)
-    target_compile_definitions(lfs_io_cuda PRIVATE
+    target_compile_definitions(gsplat_io_cuda PRIVATE
             $<$<COMPILE_LANGUAGE:CUDA>:FMT_UNICODE=0>
     )
 endif()
 
-add_library(lfs_io STATIC
+add_library(gsplat_io STATIC
     sharpness_score.hpp
     sharpness_score.cpp
     sharpness_edge.hpp
@@ -99,7 +99,7 @@ add_library(lfs_io STATIC
 )
 
 # Set include directories
-target_include_directories(lfs_io
+target_include_directories(gsplat_io
         PUBLIC
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
         $<INSTALL_INTERFACE:include>
@@ -107,10 +107,10 @@ target_include_directories(lfs_io
         ${CMAKE_SOURCE_DIR}/src
         # Project-container sources include core CUDA runtime declarations.
         # Keep the toolkit include explicit for MSVC compile-database entries;
-        # relying on lfs_core's transitive include is not sufficient there.
+        # relying on gsplat_core's transitive include is not sufficient there.
         ${CUDAToolkit_INCLUDE_DIRS}
 )
-target_include_directories(lfs_io SYSTEM PRIVATE
+target_include_directories(gsplat_io SYSTEM PRIVATE
     ${CMAKE_SOURCE_DIR}/external
     ${CMAKE_SOURCE_DIR}/external/nvImageCodec/include
 )
@@ -150,14 +150,14 @@ else()
 endif()
 
 # Ensure CUDA library is built first
-add_dependencies(lfs_io lfs_io_cuda)
+add_dependencies(gsplat_io gsplat_io_cuda)
 
 # Link dependencies
-target_link_libraries(lfs_io
+target_link_libraries(gsplat_io
         PUBLIC
-        lfs_core            # Link to modular core library for SplatData, Camera, etc.
+        gsplat_core            # Link to modular core library for SplatData, Camera, etc.
         PRIVATE
-        lfs_geometry
+        gsplat_geometry
         TBB::tbb
         spdlog::spdlog
         nlohmann_json::nlohmann_json
@@ -166,15 +166,15 @@ target_link_libraries(lfs_io
         ${ARCHIVE_LIB}         # LibArchive for SOG bundle support
         CUDA::cudart           # CUDA runtime for nvImageCodec
         CUDA::cuda_driver      # CUDA driver API for nvcodec context handoff
-        lfs_io_cuda            # IO-specific CUDA kernels (morton, e-means)
+        gsplat_io_cuda         # IO-specific CUDA kernels (morton, e-means)
 )
-target_compile_definitions(lfs_io PRIVATE nsel_CONFIG_SELECT_EXPECTED=1)
+target_compile_definitions(gsplat_io PRIVATE nsel_CONFIG_SELECT_EXPECTED=1)
 
 # Link nvImageCodec if available
 if(TARGET nvimgcodec)
-    target_link_libraries(lfs_io PRIVATE nvimgcodec)
-    add_dependencies(lfs_io nvimgcodec)
-    message(STATUS "Linking nvImageCodec to lfs_io")
+    target_link_libraries(gsplat_io PRIVATE nvimgcodec)
+    add_dependencies(gsplat_io nvimgcodec)
+    message(STATUS "Linking nvImageCodec to gsplat_io")
 else()
     message(WARNING "nvImageCodec target not found - JPEG hardware decode will not work")
 endif()
@@ -193,13 +193,13 @@ if(TARGET nvimgcodec)
 endif()
 
 # Set C++ standard
-target_compile_features(lfs_io PUBLIC cxx_std_23)
+target_compile_features(gsplat_io PUBLIC cxx_std_23)
 
-# Enable position-independent code for shared library linking (Python module)
-set_target_properties(lfs_io PROPERTIES POSITION_INDEPENDENT_CODE ON)
+# Enable position-independent code for shared library linking
+set_target_properties(gsplat_io PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
 # Compiler options
-target_compile_options(lfs_io PRIVATE
+target_compile_options(gsplat_io PRIVATE
         $<$<CXX_COMPILER_FRONTEND_VARIANT:GNU>:-Wall -Wextra -Wpedantic>
         $<$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>:/W4>
 )
@@ -210,10 +210,10 @@ if (CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     check_cxx_compiler_flag("-mavx2" COMPILER_SUPPORTS_AVX2)
 
     if (COMPILER_SUPPORTS_AVX2)
-        target_compile_options(lfs_io PRIVATE
+        target_compile_options(gsplat_io PRIVATE
                 $<$<COMPILE_LANGUAGE:CXX>:-mavx2 -mfma>
         )
-        target_compile_definitions(lfs_io PRIVATE HAS_AVX2_SUPPORT)
+        target_compile_definitions(gsplat_io PRIVATE HAS_AVX2_SUPPORT)
     endif ()
 endif ()
 
@@ -223,6 +223,6 @@ if(NOT BUILD_PORTABLE)
 endif()
 
 message(STATUS "I/O module configured with SOG support")
-message(STATUS "  IO CUDA library: lfs_io_cuda (morton, e-means)")
+message(STATUS "  IO CUDA library: gsplat_io_cuda (morton, e-means)")
 message(STATUS "  WebP decoder library: ${WEBP_DECODE_LIB}")
 message(STATUS "  Archive library: ${ARCHIVE_LIB}")

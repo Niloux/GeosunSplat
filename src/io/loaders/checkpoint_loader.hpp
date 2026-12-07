@@ -10,7 +10,7 @@
 namespace lfs::io {
 
     /**
-     * @brief Loader for LichtFeld checkpoint files (.resume)
+     * @brief Loader for Geosun Splat checkpoint files (.resume)
      *
      * Checkpoint files contain complete training state:
      * - SplatData (Gaussian parameters)

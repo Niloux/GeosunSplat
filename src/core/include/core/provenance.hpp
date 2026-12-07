@@ -17,8 +17,7 @@ namespace lfs::core {
         std::string app_version;  // GIT_TAGGED_VERSION; always set by the factory functions
         std::string build_commit; // GIT_COMMIT_HASH_SHORT; always set by the factory functions
         std::string exported_at;  // ISO-8601 UTC; empty on a minimal stamp
-        // Project identity (.licht project format, #1525 / #1507). Empty until the
-        // project session wiring lands; serialized only when non-empty.
+        // Optional provenance identity fields; serialized only when non-empty.
         std::string project_id;
         std::string commit_id;
         std::string node_id;
@@ -36,10 +35,10 @@ namespace lfs::core {
     // this minimal stamp.
     [[nodiscard]] LFS_CORE_API ProvenanceStamp make_minimal_provenance_stamp();
 
-    // Single-line JSON: {"lichtfeld_provenance":1,...}
+    // Single-line JSON: {"geosunsplat_provenance":1,...}
     // Omits iteration when < 0 and every string field that is empty, except the
     // schema version. A stamp from either factory always yields app_version and
-    // build_commit. Field order: lichtfeld_provenance, export_id, project,
+    // build_commit. Field order: geosunsplat_provenance, export_id, project,
     // commit, node, dataset, iteration, strategy, app_version, build_commit,
     // exported_at. No newlines.
     [[nodiscard]] LFS_CORE_API std::string provenance_to_json(const ProvenanceStamp& stamp);

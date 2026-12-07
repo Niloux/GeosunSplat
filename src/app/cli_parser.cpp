@@ -12,7 +12,7 @@
 #include "core/optimization_properties.hpp"
 #include "core/path_utils.hpp"
 #include "core/property_registry.hpp"
-#include "core/user_paths.hpp"
+#include "product_identity.hpp"
 
 #include <algorithm>
 #include <args.hxx>
@@ -137,7 +137,7 @@ namespace lfs::app {
             OptimizationCliBinding{"--eval-space", "eval_space", OptimizationCliParseType::Enum},
             OptimizationCliBinding{"--eval-bit-depth", "eval_bit_depth", OptimizationCliParseType::Enum},
             OptimizationCliBinding{"--eval-mask", "eval_mask", OptimizationCliParseType::String, false,
-                                   ". Sources: mesh:<file> pixels covered by the mesh; bbox:x0,y0,z0,x1,y1,z1 pixels covered by the axis-aligned box with that minimum and maximum corner; cropbox pixels covered by the training model's crop box; masks:<folder> one mask per image, white pixels scored, found at the image's relative path in the folder, else by file name, as .png, .jpg, .jpeg, .mask.png or the image's own extension (a relative folder is resolved from the current directory); depth:near,far solid rendered pixels whose depth lies between near and far; points or points:radius,close pixels around the initial point cloud, each point drawn as a disk of radius pixels (default 2) with gaps up to twice close pixels filled (default 3); points:<file> the same around the points of a splat or point cloud PLY; splat:<file> pixels a splat PLY covers when rendered with its positions, sizes, rotations and opacities, counting pixels whose rendered opacity reaches --eval-mask-opacity; none clears a mask stored in a resumed project. Meshes, boxes, point files and splats use the dataset's coordinates"},
+                                   ". Sources: mesh:<file> pixels covered by the mesh; bbox:x0,y0,z0,x1,y1,z1 pixels covered by the axis-aligned box with that minimum and maximum corner; cropbox pixels covered by the training model's crop box; masks:<folder> one mask per image, white pixels scored, found at the image's relative path in the folder, else by file name, as .png, .jpg, .jpeg, .mask.png or the image's own extension (a relative folder is resolved from the current directory); depth:near,far solid rendered pixels whose depth lies between near and far; points or points:radius,close pixels around the initial point cloud, each point drawn as a disk of radius pixels (default 2) with gaps up to twice close pixels filled (default 3); points:<file> the same around the points of a splat or point cloud PLY; splat:<file> pixels a splat PLY covers when rendered with its positions, sizes, rotations and opacities, counting pixels whose rendered opacity reaches --eval-mask-opacity; none clears a mask stored in a resumed checkpoint. Meshes, boxes, point files and splats use the dataset's coordinates"},
             OptimizationCliBinding{"--eval-mask-opacity", "eval_mask_opacity", OptimizationCliParseType::Float, false,
                                    ". Applies to splat:<file> masks. A splat's edges fade out gradually, so the rendered opacity drops from 1 inside the subject to 0 outside over a few pixels; the cutoff picks where along that falloff the mask boundary lies. 0.5 includes a thin rim of background around the outline, 0.85 follows the outline of opaque subjects closely, and values near 1 start trimming the subject's edges"},
             OptimizationCliBinding{"--headless", "headless", OptimizationCliParseType::Bool},
@@ -228,7 +228,7 @@ namespace lfs::app {
             }
             const auto stem = to_lower_ascii(
                 lfs::core::path_to_utf8(lfs::core::utf8_to_path(argv0).stem()));
-            return stem.starts_with("geosun") || stem == "lfs_train";
+            return stem == "geosun_3dgs_train" || stem == "geosunsplat_headless" || stem == "lfs_train";
         }
 
         std::filesystem::path absolute_input_path(const std::string& value) {
@@ -567,10 +567,6 @@ namespace lfs::app {
                 }
                 return found.front();
             }
-            const auto ext = to_lower_ascii(lfs::core::path_to_utf8(view_path.extension()));
-            if (ext == ".licht") {
-                return std::unexpected(".licht project files are not supported in this build");
-            }
             if (!is_supported_view_extension(view_path)) {
                 return std::unexpected(
                     std::format("Unsupported file format: {}", lfs::core::path_to_utf8(view_path)));
@@ -648,25 +644,26 @@ namespace lfs::app {
                 }
             }
             if (args.empty()) {
-                args.emplace_back("LichtFeld-Slim");
+                args.emplace_back("GeosunSplat");
             }
 
             ParsedCli out;
             out.invoked_as_headless_alias = detect_headless_alias(args.front().c_str());
 
             const std::string description = out.invoked_as_headless_alias
-                                                ? "LichtFeld Slim (headless trainer) — CUDA training for 3D Gaussian Splatting.\n"
-                                                : "LichtFeld Slim — CUDA 3D Gaussian Splatting trainer & viewer.\n";
+                                                ? GSPLAT_PRODUCT_NAME " (headless trainer) — CUDA training for 3D Gaussian Splatting.\n"
+                                                : GSPLAT_PRODUCT_NAME " — CUDA 3D Gaussian Splatting trainer & viewer.\n";
             const std::string epilog =
                 "\nEXAMPLES:\n"
-                "  LichtFeld-Slim\n"
-                "  LichtFeld-Slim ./data\n"
-                "  LichtFeld-Slim model.ply\n"
-                "  LichtFeld-Slim --headless -d ./data -o ./output --export ply\n"
-                "  LichtFeld-Slim --config trainer.json -d ./data -o ./output\n"
+                "  GeosunSplat\n"
+                "  GeosunSplat ./data\n"
+                "  GeosunSplat model.ply\n"
+                "  GeosunSplat --headless -d ./data -o ./output --export ply\n"
+                "  GeosunSplat --config trainer.json -d ./data -o ./output\n"
                 "\nENVIRONMENT:\n"
-                "  LFS_LOG_LEVEL / GEOSUN_LOG_LEVEL  Set log level (trace/debug/info/perf/warn/error)\n"
-                "  LFS_LPIPS_WEIGHTS / GEOSUN_LPIPS_WEIGHTS  Path to LPIPS weights (.lfw)\n";
+                "  GSPLAT_LOG_LEVEL / GEOSUN_LOG_LEVEL        Set log level (trace/debug/info/perf/warn/error)\n"
+                "  GSPLAT_LOG_DIR                             Override directory for session and crash logs\n"
+                "  GSPLAT_LPIPS_WEIGHTS / GEOSUN_LPIPS_WEIGHTS  Path to LPIPS weights (.lfw)\n";
 
             ::args::ArgumentParser parser(description, epilog);
             parser.helpParams.width = 240;
@@ -1231,13 +1228,11 @@ namespace lfs::app {
                     "--steps-scaler rescales the default schedule");
             }
 
-            // Initialize logger (CLI overrides environment variables)
+            // Resolve logger configuration (applied by the executable after early exits and output_path resolution)
             {
                 auto level = lfs::core::LogLevel::Info;
-                std::string log_file_path;
-                std::string filter_pattern;
 
-                auto env_level = lfs::core::environment::value("LFS_LOG_LEVEL");
+                auto env_level = lfs::core::environment::value("GSPLAT_LOG_LEVEL");
                 if (const auto geosun_level = lfs::core::environment::value("GEOSUN_LOG_LEVEL")) {
                     env_level = geosun_level;
                 }
@@ -1259,19 +1254,13 @@ namespace lfs::app {
                         return std::unexpected(err);
                     }
                 }
+                out.log_level = level;
                 if (log_file) {
-                    log_file_path = ::args::get(log_file);
+                    out.log_file = lfs::core::utf8_to_path(::args::get(log_file));
                 }
                 if (log_filter) {
-                    filter_pattern = ::args::get(log_filter);
+                    out.log_filter = ::args::get(log_filter);
                 }
-
-                std::string default_log_root;
-                if (const auto paths = lfs::core::UserPaths::resolve()) {
-                    default_log_root = lfs::core::path_to_utf8(paths->logDir().parent_path());
-                }
-                lfs::core::Logger::get().init(
-                    level, log_file_path, filter_pattern, false, default_log_root);
             }
 
             // Validate --profile-window early
@@ -1314,8 +1303,6 @@ namespace lfs::app {
                             return std::unexpected("Multiple view files specified");
                         }
                         pos_view_path = p;
-                    } else if (ext == ".licht") {
-                        return std::unexpected(".licht project files are not supported in this build");
                     } else if (lfs::core::native_fs::is_directory(p, ec)) {
                         if (!pos_data_path.empty() || data_path) {
                             return std::unexpected("Multiple dataset directories specified");
@@ -1335,12 +1322,7 @@ namespace lfs::app {
             // Resolve paths
             std::filesystem::path resolved_data_path;
             if (data_path && !::args::get(data_path).empty()) {
-                const auto raw = ::args::get(data_path);
-                const auto ext = to_lower_ascii(lfs::core::path_to_utf8(lfs::core::utf8_to_path(raw).extension()));
-                if (ext == ".licht") {
-                    return std::unexpected(".licht project files are not supported in this build");
-                }
-                resolved_data_path = absolute_input_path(raw);
+                resolved_data_path = absolute_input_path(::args::get(data_path));
             } else if (!pos_data_path.empty()) {
                 resolved_data_path = pos_data_path;
             }

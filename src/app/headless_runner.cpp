@@ -29,7 +29,7 @@ namespace lfs::app {
         }
         params->optimization.headless = true;
 
-        LOG_INFO("{} {} ({})", LFS_PRODUCT_NAME, GIT_TAGGED_VERSION, GIT_COMMIT_HASH_SHORT);
+        LOG_INFO("{} {} ({})", GSPLAT_PRODUCT_NAME, GIT_TAGGED_VERSION, GIT_COMMIT_HASH_SHORT);
         if (!params->optimization.config_file.empty()) {
             LOG_INFO("Using training config: {}", params->optimization.config_file);
         }

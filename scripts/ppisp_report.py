@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Generate PDF reports from LichtFeld Studio .ppisp binary files.
+Generate PDF reports from Geosun Splat .ppisp binary files.
 
 Reads the binary tensor format directly and produces per-camera PDF reports
 showing exposure, vignetting, color correction, and CRF parameters.

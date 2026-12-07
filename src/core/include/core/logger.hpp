@@ -28,11 +28,6 @@ namespace lfs::core {
     [[nodiscard]] LFS_LOGGER_API std::string truncate_log_tail(std::string_view text,
                                                                std::size_t max_bytes);
 
-    // Resolve the current user's home directory without depending on lfs_core.
-    // This lives in the leaf lfs_logger library so startup code can use the same
-    // location as the durable logger before Logger::init().
-    [[nodiscard]] LFS_LOGGER_API std::filesystem::path lichtfeld_home_directory();
-
     enum class LogLevel : uint8_t {
         Trace = 0,
         Debug = 1,
@@ -81,9 +76,9 @@ namespace lfs::core {
                   const std::string& log_file,
                   const std::string& filter_pattern,
                   bool use_stderr);
-        // default_log_dir_override replaces the resolved per-user LichtFeld root
-        // used to place the always-on durable log under its logs directory; empty means
-        // use the real per-user directory. Exists so tests can redirect it without a
+        // default_log_dir_override overrides the resolved runtime log root
+        // (placing the log under <override>/logs/<log_filename>); empty means
+        // use runtime_log_file(). Exists so tests can redirect it without a
         // process-global env var.
         void init(LogLevel console_level,
                   const std::string& log_file,
@@ -91,8 +86,8 @@ namespace lfs::core {
                   bool use_stderr,
                   const std::string& default_log_dir_override);
 
-        // Resolves the durable default log file path (<user_dir>/logs/lichtfeld.log).
-        // user_dir_override replaces the per-user LichtFeld directory when non-empty.
+        // Resolves the durable default log file path (<dir>/logs/<log_filename>),
+        // or empty string when no writable log directory is available.
         [[nodiscard]] static std::string default_log_file_path(const std::string& user_dir_override = {});
 
         // True once init() has installed a backing spdlog logger. ErrorReporter

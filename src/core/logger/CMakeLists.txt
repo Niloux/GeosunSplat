@@ -2,14 +2,15 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 # Logger STATIC library - leaf dependency with zero upstream deps.
-# Extracted from lfs_core to break the lfs_core ↔ lfs_event_bridge cycle.
+# Extracted from gsplat_core to break the gsplat_core <-> gsplat_event_bridge cycle.
 
-add_library(lfs_logger STATIC
+add_library(gsplat_logger STATIC
     ../logger.cpp
     ../environment.cpp
+    ../runtime_paths.cpp
 )
 
-target_include_directories(lfs_logger
+target_include_directories(gsplat_logger
     PUBLIC
         ${CMAKE_SOURCE_DIR}/src/core/include
     PRIVATE
@@ -17,19 +18,19 @@ target_include_directories(lfs_logger
         ${CMAKE_BINARY_DIR}/include
 )
 
-target_link_libraries(lfs_logger
+target_link_libraries(gsplat_logger
     PRIVATE
-        lfs_diagnostics
+        gsplat_diagnostics
         spdlog::spdlog
         xxHash::xxhash
 )
 
-target_compile_definitions(lfs_logger
+target_compile_definitions(gsplat_logger
     PUBLIC
         LFS_STATIC_BUILD
 )
 
-set_target_properties(lfs_logger PROPERTIES
+set_target_properties(gsplat_logger PROPERTIES
     POSITION_INDEPENDENT_CODE ON
     CXX_STANDARD 23
     CXX_STANDARD_REQUIRED ON

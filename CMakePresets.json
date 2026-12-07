@@ -9,13 +9,12 @@
     {
       "name": "build",
       "displayName": "Build",
-      "description": "Release build of LichtFeld-Slim with default GUI settings, one locally detected CUDA architecture, tests off, compiler cache on",
+      "description": "Release build of GeosunSplat with default GUI settings, one locally detected CUDA architecture, tests off, compiler cache on",
       "generator": "Ninja",
       "binaryDir": "${sourceDir}/build",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Release",
-        "BUILD_TESTS": "OFF",
-        "BUILD_UNICODE_TEST_ONLY": "OFF",
+        "GSPLAT_BUILD_TESTS": "OFF",
         "ENABLE_COMPILER_CACHE": "ON"
       }
     },
@@ -41,7 +40,7 @@
     {
       "name": "windows-release",
       "displayName": "Windows x64 Release (Release-only dependencies)",
-      "description": "Native Windows x64 Release build of LichtFeld-Slim with GUI enabled and Release-only dependencies",
+      "description": "Native Windows x64 Release build of GeosunSplat with GUI enabled and Release-only dependencies",
       "inherits": "release-only-base",
       "condition": {
         "type": "equals",
@@ -51,13 +50,13 @@
       "cacheVariables": {
         "VCPKG_TARGET_TRIPLET": "x64-windows",
         "VCPKG_HOST_TRIPLET": "x64-windows",
-        "LFS_ENABLE_GUI": "ON"
+        "GSPLAT_ENABLE_GUI": "ON"
       }
     },
     {
       "name": "windows-relwithdebinfo",
       "displayName": "Windows x64 RelWithDebInfo (Release-only dependencies)",
-      "description": "Optimized Windows x64 LichtFeld-Slim application with debug information, reusing the windows-release dependency profile",
+      "description": "Optimized Windows x64 GeosunSplat application with debug information, reusing the windows-release dependency profile",
       "inherits": "windows-release",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "RelWithDebInfo"
@@ -66,17 +65,17 @@
     {
       "name": "windows-headless",
       "displayName": "Windows x64 Headless (Release-only dependencies)",
-      "description": "Headless LichtFeld-Slim build without GUI dependencies, reusing the windows-release dependency profile",
+      "description": "Headless GeosunSplat build without GUI dependencies, reusing the windows-release dependency profile",
       "inherits": "windows-release",
       "binaryDir": "${sourceDir}/build-windows-headless",
       "cacheVariables": {
-        "LFS_ENABLE_GUI": "OFF"
+        "GSPLAT_ENABLE_GUI": "OFF"
       }
     },
     {
       "name": "linux-release",
       "displayName": "Linux x64 Release (Release-only dependencies)",
-      "description": "Native Linux x64 Release headless build of LichtFeld-Slim with Release-only target and host dependencies",
+      "description": "Native Linux x64 Release headless build of GeosunSplat with Release-only target and host dependencies",
       "inherits": "release-only-base",
       "condition": {
         "type": "equals",
@@ -86,17 +85,17 @@
       "cacheVariables": {
         "VCPKG_TARGET_TRIPLET": "x64-linux",
         "VCPKG_HOST_TRIPLET": "x64-linux",
-        "LFS_ENABLE_GUI": "OFF"
+        "GSPLAT_ENABLE_GUI": "OFF"
       }
     },
     {
       "name": "linux-relwithdebinfo",
       "displayName": "Linux x64 RelWithDebInfo (Release-only dependencies)",
-      "description": "Optimized Linux x64 headless LichtFeld-Slim build with debug information, reusing the linux-release dependency profile",
+      "description": "Optimized Linux x64 headless GeosunSplat build with debug information, reusing the linux-release dependency profile",
       "inherits": "linux-release",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "RelWithDebInfo",
-        "LFS_ENABLE_GUI": "OFF"
+        "GSPLAT_ENABLE_GUI": "OFF"
       }
     }
   ],

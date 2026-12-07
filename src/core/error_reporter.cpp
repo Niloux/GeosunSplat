@@ -106,11 +106,11 @@ namespace lfs::core {
         // routing back through Logger or std::format for the header line.
         void write_stderr_fallback(const Error& error, const char* reason) noexcept {
             static constexpr char kAbsoluteFallback[] =
-                "lichtfeld: ErrorReporter fallback formatting failed; error suppressed\n";
+                "geosunsplat: ErrorReporter fallback formatting failed; error suppressed\n";
             try {
                 char header[192];
                 const int header_length = std::snprintf(
-                    header, sizeof(header), "lichtfeld: ErrorReporter stderr fallback (%s)\n", reason);
+                    header, sizeof(header), "geosunsplat: ErrorReporter stderr fallback (%s)\n", reason);
                 if (header_length > 0) {
                     const auto length = std::min<std::size_t>(static_cast<std::size_t>(header_length),
                                                               sizeof(header) - 1);

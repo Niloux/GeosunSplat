@@ -4,6 +4,7 @@
 
 #include "ui_state.hpp"
 
+#include "core/executable_path.hpp"
 #include "core/logger.hpp"
 #include "core/path_utils.hpp"
 
@@ -22,17 +23,10 @@ namespace lfs::gui {
         constexpr size_t kMaxRecentEntries = 6;
 
         std::filesystem::path uiStatePath() {
-            std::filesystem::path base;
-            char* raw_local = nullptr;
-            size_t len = 0;
-            if (_dupenv_s(&raw_local, &len, "LOCALAPPDATA") == 0 && raw_local != nullptr) {
-                base = lfs::core::utf8_to_path(raw_local);
-                free(raw_local);
-            } else {
-                std::error_code ec;
-                base = std::filesystem::temp_directory_path(ec);
-            }
-            return base / "LichtFeld-Slim" / "ui_state.json";
+            const auto exe_dir = lfs::core::getExecutableDir();
+            if (exe_dir.empty())
+                return {};
+            return exe_dir / "ui_state.json";
         }
 
         bool equalsCaseInsensitive(const std::string& a, const std::string& b) {
@@ -52,6 +46,8 @@ namespace lfs::gui {
         UiState state;
         try {
             const auto p = uiStatePath();
+            if (p.empty())
+                return state;
             std::error_code ec;
             if (!std::filesystem::exists(p, ec))
                 return state;
@@ -116,8 +112,12 @@ namespace lfs::gui {
     void saveUiState(const UiState& state) {
         try {
             const auto p = uiStatePath();
+            if (p.empty())
+                return;
             std::error_code ec;
-            std::filesystem::create_directories(p.parent_path(), ec);
+            if (!p.parent_path().empty()) {
+                std::filesystem::create_directories(p.parent_path(), ec);
+            }
 
             nlohmann::json j;
             j["win_width"] = state.win_width;

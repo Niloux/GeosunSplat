@@ -1263,10 +1263,7 @@ namespace lfs::core {
                 return std::format("freeze_lr_scale must be within [0, 1] (got {})", freeze_lr_scale);
             }
             if (!add_splat_paths.empty()) {
-                if (!add_splats_applied &&
-                    (resume_checkpoint.has_value() ||
-                     resume_project.has_value() ||
-                     project_path.has_value())) {
+                if (!add_splats_applied && resume_checkpoint.has_value()) {
                     return "--add-splat cannot be used together with --resume";
                 }
                 if (!add_splat_freeze.empty() && add_splat_freeze.size() != add_splat_paths.size()) {
@@ -1282,46 +1279,8 @@ namespace lfs::core {
                     }
                 }
             }
-            if (resume_checkpoint && resume_project) {
-                return "Only one resume source may be active";
-            }
-            if (project_path &&
-                (resume_checkpoint || resume_project)) {
-                return "A project path and --resume are mutually exclusive";
-            }
-            if (dataset_project &&
-                (resume_checkpoint || resume_project)) {
-                return "--data-path project.licht and --resume are mutually exclusive";
-            }
-            if (project_path) {
-                return ".licht project files are not supported in this build";
-            }
-            if (resume_project) {
-                return ".licht project files are not supported in this build";
-            }
-            if (std::ranges::contains(save_project_at_iteration, size_t{0})) {
-                return "--save-project-at-iter must be positive";
-            }
-            const auto project_snapshot_limit = optimization.enable_sparsity
-                                                    ? static_cast<size_t>(optimization.resolved_total_iterations())
-                                                    : optimization.iterations;
-            if (!save_project_at_iteration.empty() &&
-                std::ranges::max(save_project_at_iteration) > project_snapshot_limit) {
-                return "--save-project-at-iter cannot exceed the training iteration limit";
-            }
-            if (save_project_at_iteration.empty() &&
-                !save_project_path.empty()) {
-                return "--save-project-path requires --save-project-at-iter";
-            }
-            if (save_project_at_iteration.size() > 1 && save_project_path.empty()) {
-                return "Several --save-project-at-iter iterations require --save-project-path";
-            }
-            if (!save_project_path.empty() &&
-                save_project_path.extension() != ".licht") {
-                return "--save-project-path must end in .licht";
-            }
             if (optimization.ppisp_freeze_from_sidecar &&
-                !resume_checkpoint.has_value() && !resume_project.has_value()) {
+                !resume_checkpoint.has_value()) {
                 if (optimization.ppisp_sidecar_path.empty()) {
                     return "PPISP sidecar freeze requires a sidecar path";
                 }
@@ -1387,19 +1346,12 @@ namespace lfs::core {
                                                OutputFormat::RAD};
             const auto name = lfs::core::utf8_to_path(output_name);
             const bool names_a_file_type =
-                lfs::core::has_extension(name, ".licht") ||
                 std::ranges::any_of(kNamedFormats, [&](const OutputFormat format) {
                     return lfs::core::has_extension(name, output_format_extension(format));
                 });
             if (!names_a_file_type)
                 return output_name;
             return lfs::core::path_to_utf8(std::filesystem::path(name).replace_extension());
-        }
-
-        std::filesystem::path DatasetConfig::project_file() const {
-            const auto stem = output_stem();
-            return output_path / (stem.empty() ? std::filesystem::path("project.licht")
-                                               : lfs::core::utf8_to_path(stem + ".licht"));
         }
 
         OptimizationParameters OptimizationParameters::mcmc_defaults() {
