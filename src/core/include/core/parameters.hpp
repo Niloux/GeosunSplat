@@ -302,6 +302,8 @@ namespace lfs::core {
             float sb_min_beta = 0.0f;
             int sb_start_iter = 1500;
             bool sb_strip_on_export = false;
+            int export_sh_degree = -1;     // -1 = follow model's active SH degree, 0..3 = cap exported SH degree
+            bool export_background = true; // Merge non-black skybox shell into exported splat
             float vis_opacity_entropy_reg = 0.0f;
             float gut_vis_opacity_entropy_reg = 0.0f;
             float sky_nullspace_reg = 0.0f;

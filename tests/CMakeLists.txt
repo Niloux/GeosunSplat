@@ -7,6 +7,7 @@ add_executable(geosunsplat_tests
     test_runtime_paths.cpp
     test_cli_and_params.cpp
     test_core_smoke.cpp
+    test_export_prepare.cpp
     test_mrnf_fixes.cpp
 )
 

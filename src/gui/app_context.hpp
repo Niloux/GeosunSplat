@@ -69,6 +69,17 @@ namespace lfs::gui {
         bool show_shortcuts_modal = false;
         bool gizmo_click_captured = false;
 
+        struct ExportModalState {
+            bool open_requested = false;
+            int format_idx = 0; // 0 = PLY, 1 = SOG
+            int sh_degree = 3;  // 0..3
+            bool include_sb = true;
+            bool include_background = true;
+            int sog_iterations = 10;
+            char path_buf[1024]{};
+            std::string inline_error;
+        } export_modal{};
+
         int main_tab = 0; // 0 = 3D 视口, 1 = 图像对比
         int prev_main_tab = 0;
         int last_render_w = 0;

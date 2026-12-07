@@ -77,7 +77,8 @@ namespace lfs::training {
     [[nodiscard]] lfs::Status with_final_export_model(
         const Trainer& trainer,
         const lfs::core::param::TrainingParameters& params,
-        const std::function<lfs::Status(const lfs::core::SplatData&)>& use);
+        const std::function<lfs::Status(const lfs::core::SplatData&)>& use,
+        bool apply_sb_strip = true);
 
     /// Write `--export` formats into `params.dataset.output_path` after training
     /// completes. No-op when `params.export_formats` is empty. Frozen --add-splat rows

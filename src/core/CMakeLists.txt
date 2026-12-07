@@ -90,6 +90,7 @@ set(CORE_SOURCES
         provenance.cpp
         scene.cpp
         skybox_shell.cpp
+        splat_export_prepare.cpp
         session_breadcrumb.cpp
         uuid.cpp
         splat_data.cpp

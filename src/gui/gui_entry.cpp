@@ -7,6 +7,7 @@
 #include "app_context.hpp"
 #include "cuda_renderer.hpp"
 #include "d3d11_host.hpp"
+#include "export_modal.hpp"
 #include "gui_helpers.hpp"
 #include "image_compare.hpp"
 #include "log_drawer.hpp"
@@ -329,6 +330,7 @@ namespace lfs::gui {
                 }
                 draw_status_bar(ctx, status_y, status_bar_h);
                 draw_shortcuts_modal(ctx);
+                draw_export_modal(ctx);
             });
 
             // Save persistent UI layout & preferences before shutdown

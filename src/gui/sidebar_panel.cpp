@@ -4,6 +4,7 @@
 
 #include "sidebar_panel.hpp"
 
+#include "export_modal.hpp"
 #include "gui_helpers.hpp"
 #include "theme.hpp"
 
@@ -469,14 +470,8 @@ namespace lfs::gui {
 
                 const float btn_w = (card_w - kpi_gap) * 0.5f;
                 ImGui::BeginDisabled(!ctx.session.hasSplats() || exp_st.active);
-                if (theme::iconTextButton("导出 PLY", theme::IconType::Export, ImVec2(btn_w, 0.0f))) {
-                    if (auto dst = D3D11Host::pickSaveFile(
-                            ctx.host.hwnd(), L"导出 3DGS PLY", L"PLY 点云/高斯 (*.ply)", L"*.ply", L"ply", L"splat.ply");
-                        !dst.empty()) {
-                        std::string err;
-                        if (!ctx.session.startExportPly(dst, err))
-                            ctx.banner_error = err;
-                    }
+                if (theme::iconTextButton("导出模型", theme::IconType::Export, ImVec2(btn_w, 0.0f))) {
+                    open_export_modal(ctx, 0);
                 }
                 ImGui::EndDisabled();
                 ImGui::SameLine(0.0f, kpi_gap);

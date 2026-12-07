@@ -13,6 +13,8 @@ add_library(gsplat_gui STATIC
     cuda_renderer_kernels.cu
     d3d11_host.hpp
     d3d11_host.cpp
+    export_modal.hpp
+    export_modal.cpp
     gui_entry.hpp
     gui_entry.cpp
     gui_helpers.hpp

@@ -877,6 +877,8 @@ namespace lfs::gui {
                 {"SB 最小 Beta", "sb_min_beta", floatDiff(opt.sb_min_beta, def_opt.sb_min_beta)},
                 {"SB 启用步数", "sb_start_iter", opt.sb_start_iter != def_opt.sb_start_iter},
                 {"导出剔除 SB", "sb_strip_on_export", opt.sb_strip_on_export != def_opt.sb_strip_on_export},
+                {"导出 SH 阶数", "export_sh_degree", opt.export_sh_degree != def_opt.export_sh_degree},
+                {"合并导出背景", "export_background", opt.export_background != def_opt.export_background},
             }) &&
             beginPropTable("##TblAppearance")) {
             auto apply_appearance_mode = [&](const int idx) {
@@ -1074,6 +1076,22 @@ namespace lfs::gui {
                          [&]() { opt.sb_strip_on_export = def_opt.sb_strip_on_export; },
                          [&]() { theme::toggleSwitch("##sb_strip_on_export", &opt.sb_strip_on_export); });
             }
+            propRow("导出 SH 阶数", "export_sh_degree",
+                    "自动导出时限制导出的 SH 阶数 (-1 跟随模型当前阶数，0~3 向下钳制)",
+                    opt.export_sh_degree != def_opt.export_sh_degree,
+                    [&]() { opt.export_sh_degree = def_opt.export_sh_degree; },
+                    [&]() {
+                        constexpr const char* kExportShOpts[] = {"自动 (跟随模型)", "SH 0", "SH 1", "SH 2", "SH 3"};
+                        int idx = std::clamp(opt.export_sh_degree + 1, 0, 4);
+                        if (ImGui::Combo("##export_sh_degree", &idx, kExportShOpts, IM_ARRAYSIZE(kExportShOpts))) {
+                            opt.export_sh_degree = idx - 1;
+                        }
+                    });
+            propRow("合并导出背景", "export_background",
+                    "存在非黑天空背景时，将天空穹顶壳与前景合并导出到同一文件",
+                    opt.export_background != def_opt.export_background,
+                    [&]() { opt.export_background = def_opt.export_background; },
+                    [&]() { theme::toggleSwitch("##export_background", &opt.export_background); });
             ImGui::EndTable();
         }
 

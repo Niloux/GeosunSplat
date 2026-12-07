@@ -1013,6 +1013,8 @@ namespace lfs::core {
                 return std::format("sb_min_beta must be finite and within [-4, 4] (got {})", sb_min_beta);
             if (sb_start_iter < 0)
                 return std::format("sb_start_iter must be nonnegative (got {})", sb_start_iter);
+            if (export_sh_degree < -1 || export_sh_degree > 3)
+                return std::format("export_sh_degree must be within [-1, 3] (got {})", export_sh_degree);
             if (exposure_correction_grid_start_iter < -1)
                 return std::format("exposure_correction_grid_start_iter must be >= -1 (got {})",
                                    exposure_correction_grid_start_iter);

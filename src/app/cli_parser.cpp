@@ -65,6 +65,11 @@ namespace lfs::app {
             OptimizationCliBinding{"--sb-min-beta", "sb_min_beta", OptimizationCliParseType::Float},
             OptimizationCliBinding{"--sb-start-iter", "sb_start_iter", OptimizationCliParseType::Integer},
             OptimizationCliBinding{"--sb-strip-on-export", "sb_strip_on_export", OptimizationCliParseType::Bool},
+            OptimizationCliBinding{"--no-sb-strip-on-export", "sb_strip_on_export", OptimizationCliParseType::Bool, true},
+            OptimizationCliBinding{"--export-sh-degree", "export_sh_degree", OptimizationCliParseType::Integer, false,
+                                   " [-1..3]; -1 keeps model SH degree"},
+            OptimizationCliBinding{"--export-background", "export_background", OptimizationCliParseType::Bool},
+            OptimizationCliBinding{"--no-export-background", "export_background", OptimizationCliParseType::Bool, true},
             OptimizationCliBinding{"--morton-reorder-interval", "morton_reorder_interval", OptimizationCliParseType::Integer},
             OptimizationCliBinding{"--max-cap", "max_cap", OptimizationCliParseType::Integer},
             OptimizationCliBinding{"--min-opacity", "min_opacity", OptimizationCliParseType::Float},
@@ -756,6 +761,18 @@ namespace lfs::app {
             ::args::Flag sb_strip_on_export(
                 training_group, "sb_strip_on_export",
                 optimization_cli_help("--sb-strip-on-export"), {"sb-strip-on-export"});
+            ::args::Flag no_sb_strip_on_export(
+                training_group, "no_sb_strip_on_export",
+                optimization_cli_help("--no-sb-strip-on-export"), {"no-sb-strip-on-export"});
+            ::args::ValueFlag<int> export_sh_degree(
+                training_group, "export_sh_degree",
+                optimization_cli_help("--export-sh-degree"), {"export-sh-degree"});
+            ::args::Flag export_background(
+                training_group, "export_background",
+                optimization_cli_help("--export-background"), {"export-background"});
+            ::args::Flag no_export_background(
+                training_group, "no_export_background",
+                optimization_cli_help("--no-export-background"), {"no-export-background"});
             ::args::ValueFlag<int> morton_reorder_interval(
                 training_group, "morton_reorder_interval",
                 optimization_cli_help("--morton-reorder-interval"), {"morton-reorder-interval"});
@@ -1521,6 +1538,18 @@ namespace lfs::app {
             if (sb_start_iter && ::args::get(sb_start_iter) < 0) {
                 return std::unexpected("ERROR: --sb-start-iter must be >= 0");
             }
+            if (sb_strip_on_export && no_sb_strip_on_export) {
+                return std::unexpected("ERROR: --sb-strip-on-export and --no-sb-strip-on-export cannot be used together");
+            }
+            if (export_sh_degree) {
+                const int degree = ::args::get(export_sh_degree);
+                if (degree < -1 || degree > 3) {
+                    return std::unexpected("ERROR: --export-sh-degree must be between -1 and 3");
+                }
+            }
+            if (export_background && no_export_background) {
+                return std::unexpected("ERROR: --export-background and --no-export-background cannot be used together");
+            }
             if (ppisp_holdout_appearance &&
                 !lfs::core::param::ppisp_holdout_appearance_from_string(::args::get(ppisp_holdout_appearance))) {
                 return std::unexpected("ERROR: --ppisp-holdout-appearance must be mean or nearest");
@@ -1762,6 +1791,7 @@ namespace lfs::app {
                 const bool bilateral_grid_adagrad_lr_present = cli_option_present({"--bilateral-grid-adagrad-lr"});
                 const bool sb_min_beta_present = cli_option_present({"--sb-min-beta"});
                 const bool sb_start_iter_present = cli_option_present({"--sb-start-iter"});
+                const bool export_sh_degree_present = cli_option_present({"--export-sh-degree"});
                 const bool min_opacity_present = cli_option_present({"--min-opacity"});
                 const bool eval_mask_opacity_present = cli_option_present({"--eval-mask-opacity"});
                 const bool cropbox_lr_present = cli_option_present({"--cropbox-lr-scale"});
@@ -1828,7 +1858,11 @@ namespace lfs::app {
                 }
                 if (sb_min_beta_present) opt.sb_min_beta = ::args::get(sb_min_beta);
                 if (sb_start_iter_present) opt.sb_start_iter = ::args::get(sb_start_iter);
-                set_flag(bool(sb_strip_on_export), opt.sb_strip_on_export);
+                if (sb_strip_on_export) opt.sb_strip_on_export = true;
+                if (no_sb_strip_on_export) opt.sb_strip_on_export = false;
+                if (export_sh_degree_present) opt.export_sh_degree = ::args::get(export_sh_degree);
+                if (export_background) opt.export_background = true;
+                if (no_export_background) opt.export_background = false;
                 if (min_opacity_present) opt.min_opacity = ::args::get(min_opacity);
                 if (cropbox_lr_present) opt.cropbox_lr_scale = ::args::get(cropbox_lr_scale);
                 if (cropbox_loss_present) opt.cropbox_loss_weight = ::args::get(cropbox_loss_weight);
@@ -1977,7 +2011,9 @@ namespace lfs::app {
                 note_opt("bilateral_grid_adagrad_lr", bilateral_grid_adagrad_lr_present);
                 note_opt("sb_min_beta", sb_min_beta_present);
                 note_opt("sb_start_iter", sb_start_iter_present);
-                note_opt("sb_strip_on_export", bool(sb_strip_on_export));
+                note_opt("sb_strip_on_export", bool(sb_strip_on_export) || bool(no_sb_strip_on_export));
+                note_opt("export_sh_degree", export_sh_degree_present);
+                note_opt("export_background", bool(export_background) || bool(no_export_background));
                 note_opt("min_opacity", min_opacity_present);
                 note_opt("cropbox_lr_scale", cropbox_lr_present);
                 note_opt("cropbox_loss_weight", cropbox_loss_present);

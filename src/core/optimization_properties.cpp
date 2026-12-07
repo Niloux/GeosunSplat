@@ -74,6 +74,18 @@ namespace lfs::core::param {
             .flags(PROP_LIVE_UPDATE | PROP_ADVANCED)
             .strategies({"mcmc", "mrnf"})
             .all_strategies()
+            .int_prop(&OptimizationParameters::export_sh_degree,
+                      "export_sh_degree", "Export SH Degree", d.export_sh_degree, -1, 3,
+                      "SH degree to export (-1 keeps the model's current SH degree; clamped to trained degree)")
+            .precision(0)
+            .ui_step(1)
+            .flags(PROP_LIVE_UPDATE | PROP_ADVANCED)
+            .all_strategies()
+            .bool_prop(&OptimizationParameters::export_background,
+                       "export_background", "Export Merged Background", d.export_background,
+                       "Merge learned skybox background into the exported splat file when present")
+            .flags(PROP_LIVE_UPDATE | PROP_ADVANCED)
+            .all_strategies()
             .int_prop(&OptimizationParameters::max_cap,
                       "max_cap", "Max Gaussians", d.max_cap, 1000, 200000000,
                       "Maximum number of gaussians")

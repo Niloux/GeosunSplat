@@ -4,6 +4,7 @@
 
 #include "title_bar.hpp"
 
+#include "export_modal.hpp"
 #include "gui_helpers.hpp"
 #include "theme.hpp"
 
@@ -188,22 +189,10 @@ namespace lfs::gui {
                 const bool can_shot = (shot_tex != nullptr && shot_tex->valid());
 
                 if (ImGui::MenuItem("导出 PLY (.ply)", nullptr, false, can_splat)) {
-                    if (auto dst = D3D11Host::pickSaveFile(
-                            ctx.host.hwnd(), L"导出 3DGS PLY", L"PLY 点云/高斯 (*.ply)", L"*.ply", L"ply", L"splat.ply");
-                        !dst.empty()) {
-                        std::string err;
-                        if (!ctx.session.startExportPly(dst, err))
-                            ctx.banner_error = err;
-                    }
+                    open_export_modal(ctx, 0);
                 }
                 if (ImGui::MenuItem("导出 SOG (.sog)", nullptr, false, can_splat)) {
-                    if (auto dst = D3D11Host::pickSaveFile(
-                            ctx.host.hwnd(), L"导出压缩 SOG", L"SOG 档案 (*.sog)", L"*.sog", L"sog", L"splat.sog");
-                        !dst.empty()) {
-                        std::string err;
-                        if (!ctx.session.startExportSog(dst, err))
-                            ctx.banner_error = err;
-                    }
+                    open_export_modal(ctx, 1);
                 }
                 if (ImGui::MenuItem("保存训练 Checkpoint (.resume)", nullptr, false, can_ckpt)) {
                     if (auto dst = D3D11Host::pickSaveFile(

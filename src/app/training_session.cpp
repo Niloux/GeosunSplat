@@ -54,11 +54,6 @@ namespace lfs::app {
                 }
             }
         }
-        std::filesystem::path skybox_sibling_path(const std::filesystem::path& foreground_path) {
-            const std::string stem = lfs::core::path_to_utf8(foreground_path.stem());
-            const std::string ext = lfs::core::path_to_utf8(foreground_path.extension());
-            return foreground_path.parent_path() / lfs::core::utf8_to_path(stem + "_background" + ext);
-        }
     } // namespace
 
     TrainingSession::TrainingSession()
@@ -998,11 +993,18 @@ namespace lfs::app {
             const auto& mdl = trainer_->get_strategy().get_model();
             ms.splat_count = mdl.size();
             ms.sh_degree = mdl.get_max_sh_degree();
-            ms.has_skybox = (trainer_->getSkybox() != nullptr);
+            ms.active_sh_degree = mdl.get_active_sh_degree();
+            ms.sb_lobes = mdl.has_spherical_beta() ? mdl.get_sb_lobes() : 0;
+            if (params_.optimization.bg_mode == lfs::core::param::BackgroundMode::Skybox) {
+                const auto sky = trainer_->skybox_snapshot();
+                ms.has_skybox = sky && lfs::core::skybox_snapshot_is_non_black(*sky);
+            }
             ms.has_ppisp = trainer_->hasPPISP();
         } else if (standalone_splat_) {
             ms.splat_count = standalone_splat_->size();
             ms.sh_degree = standalone_splat_->get_max_sh_degree();
+            ms.active_sh_degree = standalone_splat_->get_active_sh_degree();
+            ms.sb_lobes = standalone_splat_->has_spherical_beta() ? standalone_splat_->get_sb_lobes() : 0;
         } else if (initial_pc_) {
             ms.splat_count = initial_pc_->size();
             ms.is_point_cloud = true;
@@ -1049,7 +1051,8 @@ namespace lfs::app {
                 *trainer_, params_, [&](const lfs::core::SplatData& mdl) -> lfs::Status {
                     snapshot = mdl.clone();
                     return {};
-                });
+                },
+                /*apply_sb_strip=*/false);
             if (!st) {
                 error_out = lfs::format_for_developer(st.error());
                 return std::nullopt;
@@ -1066,13 +1069,18 @@ namespace lfs::app {
         return std::nullopt;
     }
 
-    bool TrainingSession::startExportPly(const std::filesystem::path& path, std::string& error_out) {
+    bool TrainingSession::startExport(const ExportRequest& request, std::string& error_out) {
+        using lfs::core::param::OutputFormat;
+        if (request.format != OutputFormat::PLY && request.format != OutputFormat::SOG) {
+            error_out = "仅支持导出 PLY 或 SOG 格式";
+            return false;
+        }
         if (isLoading()) {
             error_out = "正在加载数据，请稍候";
             return false;
         }
-        if (path.empty()) {
-            error_out = "导出 PLY 路径为空";
+        if (request.path.empty()) {
+            error_out = "导出路径为空";
             return false;
         }
         if (exportStatus().active) {
@@ -1089,18 +1097,18 @@ namespace lfs::app {
             return false;
         }
 
+        const bool is_sog = (request.format == OutputFormat::SOG);
         {
             std::lock_guard<std::mutex> lk(export_mutex_);
-            export_status_ = ExportStatus{true, 0.0f, "正在导出 PLY...", "", false};
+            export_status_ = ExportStatus{true, 0.0f, is_sog ? "正在编码 SOG..." : "正在导出 PLY...", "", false};
         }
 
         auto shared_snap = std::make_shared<lfs::core::SplatData>(std::move(*snapshot));
-        export_thread_ = std::jthread([this, path, shared_snap, skybox_snap](std::stop_token stop_tok) {
+        const ExportRequest req_copy = request;
+        export_thread_ = std::jthread([this, req_copy, is_sog, shared_snap, skybox_snap](std::stop_token stop_tok) {
             cudaSetDevice(0);
-            lfs::io::PlySaveOptions opts;
-            opts.output_path = path;
-            opts.binary = true;
-            opts.progress_callback = [this, stop_tok](const float p, const std::string& stage) -> bool {
+
+            auto update_progress = [this, stop_tok](const float p, const std::string& stage) -> bool {
                 std::lock_guard<std::mutex> lk(export_mutex_);
                 export_status_.progress = p;
                 if (!stage.empty()) {
@@ -1109,115 +1117,92 @@ namespace lfs::app {
                 return !stop_tok.stop_requested();
             };
 
-            auto res = lfs::io::save_ply(*shared_snap, opts);
-            std::filesystem::path bg_path;
-            if (res && skybox_snap && lfs::core::skybox_snapshot_is_non_black(*skybox_snap)) {
-                if (auto shell = lfs::core::build_skybox_shell_splat_data(*skybox_snap, shared_snap.get())) {
-                    bg_path = skybox_sibling_path(path);
-                    lfs::io::PlySaveOptions bg_opts = opts;
-                    bg_opts.output_path = bg_path;
-                    auto bg_res = lfs::io::save_ply(*shell, bg_opts);
-                    if (bg_res) {
-                        LOG_INFO("Exported skybox background: {}", lfs::core::path_to_utf8(bg_path));
-                    } else {
-                        res = std::move(bg_res);
-                    }
+            update_progress(0.02f, "正在准备导出数据...");
+            lfs::core::SplatExportOptions effective_opts = req_copy.options;
+            if (is_sog && effective_opts.include_sb) {
+                if (shared_snap->has_spherical_beta()) {
+                    LOG_INFO("SOG export ignores Spherical Beta lobes (SOG v2 format only stores SH)");
                 }
+                effective_opts.include_sb = false;
             }
+
+            const auto prepared = lfs::core::prepare_splat_for_export(*shared_snap, skybox_snap.get(), effective_opts);
+
+            lfs::io::Result<void> res;
+            if (is_sog) {
+                lfs::io::SogSaveOptions opts;
+                opts.output_path = req_copy.path;
+                opts.kmeans_iterations = std::max(1, req_copy.sog_iterations);
+                opts.use_gpu = true;
+                opts.progress_callback = [update_progress](const float p, const std::string& stage) -> bool {
+                    return update_progress(0.05f + 0.95f * p, stage);
+                };
+                res = lfs::io::save_sog(prepared.splat, opts);
+            } else {
+                lfs::io::PlySaveOptions opts;
+                opts.output_path = req_copy.path;
+                opts.binary = true;
+                opts.progress_callback = [update_progress](const float p, const std::string& stage) -> bool {
+                    return update_progress(0.05f + 0.95f * p, stage);
+                };
+                res = lfs::io::save_ply(prepared.splat, opts);
+            }
+
             std::lock_guard<std::mutex> lk(export_mutex_);
             export_status_.active = false;
             export_status_.progress = res ? 1.0f : 0.0f;
             if (res) {
                 export_status_.last_error = false;
-                export_status_.last_message = "已导出 PLY: " + lfs::core::path_to_utf8(path);
-                if (!bg_path.empty())
-                    export_status_.last_message += " (+ 天空背景)";
+                std::string summary = std::format("SH {}", prepared.effective_sh_degree);
+                if (!is_sog && prepared.exported_sb_lobes > 0) {
+                    summary += std::format(", SB {} 瓣", prepared.exported_sb_lobes);
+                }
+                if (prepared.merged_background) {
+                    summary += ", 含合并天空背景";
+                }
+                export_status_.last_message = std::format(
+                    "已导出 {}: {} ({})",
+                    is_sog ? "SOG" : "PLY",
+                    lfs::core::path_to_utf8(req_copy.path),
+                    summary);
                 LOG_INFO("{}", export_status_.last_message);
             } else {
                 export_status_.last_error = true;
                 export_status_.last_message = res.error().format();
-                LOG_ERROR("Export PLY failed: {}", export_status_.last_message);
+                LOG_ERROR("Export {} failed: {}", is_sog ? "SOG" : "PLY", export_status_.last_message);
             }
         });
         return true;
     }
 
+    bool TrainingSession::startExportPly(const std::filesystem::path& path, std::string& error_out) {
+        return startExport(
+            ExportRequest{
+                .format = lfs::core::param::OutputFormat::PLY,
+                .path = path,
+                .options = {
+                    .sh_degree = params_.optimization.export_sh_degree,
+                    .include_sb = !params_.optimization.sb_strip_on_export,
+                    .include_background = params_.optimization.export_background,
+                },
+                .sog_iterations = params_.sog_iterations,
+            },
+            error_out);
+    }
+
     bool TrainingSession::startExportSog(const std::filesystem::path& path, std::string& error_out) {
-        if (isLoading()) {
-            error_out = "正在加载数据，请稍候";
-            return false;
-        }
-        if (path.empty()) {
-            error_out = "导出 SOG 路径为空";
-            return false;
-        }
-        if (exportStatus().active) {
-            error_out = "当前已有导出任务正在执行";
-            return false;
-        }
-        if (export_thread_.joinable()) {
-            export_thread_.join();
-        }
-
-        std::shared_ptr<const lfs::core::SkyboxSHSnapshot> skybox_snap;
-        auto snapshot = captureExportSnapshot(error_out, &skybox_snap);
-        if (!snapshot) {
-            return false;
-        }
-
-        {
-            std::lock_guard<std::mutex> lk(export_mutex_);
-            export_status_ = ExportStatus{true, 0.0f, "正在编码 SOG...", "", false};
-        }
-
-        const int sog_iterations = params_.sog_iterations;
-        auto shared_snap = std::make_shared<lfs::core::SplatData>(std::move(*snapshot));
-        export_thread_ = std::jthread([this, path, sog_iterations, shared_snap, skybox_snap](std::stop_token stop_tok) {
-            cudaSetDevice(0);
-            lfs::io::SogSaveOptions opts;
-            opts.output_path = path;
-            opts.kmeans_iterations = sog_iterations;
-            opts.use_gpu = true;
-            opts.progress_callback = [this, stop_tok](const float p, const std::string& stage) -> bool {
-                std::lock_guard<std::mutex> lk(export_mutex_);
-                export_status_.progress = p;
-                if (!stage.empty()) {
-                    export_status_.label = stage;
-                }
-                return !stop_tok.stop_requested();
-            };
-
-            auto res = lfs::io::save_sog(*shared_snap, opts);
-            std::filesystem::path bg_path;
-            if (res && skybox_snap && lfs::core::skybox_snapshot_is_non_black(*skybox_snap)) {
-                if (auto shell = lfs::core::build_skybox_shell_splat_data(*skybox_snap, shared_snap.get())) {
-                    bg_path = skybox_sibling_path(path);
-                    lfs::io::SogSaveOptions bg_opts = opts;
-                    bg_opts.output_path = bg_path;
-                    auto bg_res = lfs::io::save_sog(*shell, bg_opts);
-                    if (bg_res) {
-                        LOG_INFO("Exported skybox background: {}", lfs::core::path_to_utf8(bg_path));
-                    } else {
-                        res = std::move(bg_res);
-                    }
-                }
-            }
-            std::lock_guard<std::mutex> lk(export_mutex_);
-            export_status_.active = false;
-            export_status_.progress = res ? 1.0f : 0.0f;
-            if (res) {
-                export_status_.last_error = false;
-                export_status_.last_message = "已导出 SOG: " + lfs::core::path_to_utf8(path);
-                if (!bg_path.empty())
-                    export_status_.last_message += " (+ 天空背景)";
-                LOG_INFO("{}", export_status_.last_message);
-            } else {
-                export_status_.last_error = true;
-                export_status_.last_message = res.error().format();
-                LOG_ERROR("Export SOG failed: {}", export_status_.last_message);
-            }
-        });
-        return true;
+        return startExport(
+            ExportRequest{
+                .format = lfs::core::param::OutputFormat::SOG,
+                .path = path,
+                .options = {
+                    .sh_degree = params_.optimization.export_sh_degree,
+                    .include_sb = false,
+                    .include_background = params_.optimization.export_background,
+                },
+                .sog_iterations = params_.sog_iterations,
+            },
+            error_out);
     }
 
     bool TrainingSession::saveCheckpoint(const std::filesystem::path& path, std::string& error_out) {

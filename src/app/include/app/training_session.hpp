@@ -10,6 +10,7 @@
 #include "core/point_cloud.hpp"
 #include "core/scene.hpp"
 #include "core/splat_data.hpp"
+#include "core/splat_export_prepare.hpp"
 #include "training/las_prior_sidecar.hpp"
 #include "training/trainer.hpp"
 #include "training/training_cropbox_mask.hpp"
@@ -78,10 +79,19 @@ namespace lfs::app {
     struct ModelSummary {
         int64_t splat_count = 0;
         int sh_degree = 0;
+        int active_sh_degree = 0;
+        int sb_lobes = 0;
         bool is_point_cloud = false;
         bool has_skybox = false;
         bool has_ppisp = false;
         std::string source_name;
+    };
+
+    struct ExportRequest {
+        lfs::core::param::OutputFormat format = lfs::core::param::OutputFormat::PLY;
+        std::filesystem::path path;
+        lfs::core::SplatExportOptions options{};
+        int sog_iterations = 10;
     };
 
     struct TrainingStats {
@@ -148,6 +158,7 @@ namespace lfs::app {
         }
         std::shared_ptr<lfs::core::Camera> getCoreCameraByUid(int uid);
 
+        bool startExport(const ExportRequest& request, std::string& error_out);
         bool startExportPly(const std::filesystem::path& path, std::string& error_out);
         bool startExportSog(const std::filesystem::path& path, std::string& error_out);
         bool saveCheckpoint(const std::filesystem::path& path, std::string& error_out);

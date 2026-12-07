@@ -187,4 +187,103 @@ namespace {
         }
     }
 
+    TEST(CliAndParamsTest, ExportOptionsJsonCliAndValidation) {
+        // Default values and missing-key backward compatibility
+        {
+            const auto def = lfs::core::param::OptimizationParameters::mrnf_defaults();
+            EXPECT_EQ(def.export_sh_degree, -1);
+            EXPECT_TRUE(def.export_background);
+            EXPECT_FALSE(def.sb_strip_on_export);
+
+            nlohmann::json legacy_json = lfs::core::param::OptimizationParameters::mrnf_defaults().to_json();
+            legacy_json.erase("export_sh_degree");
+            legacy_json.erase("export_background");
+            legacy_json.erase("sb_strip_on_export");
+            const auto loaded = lfs::core::param::OptimizationParameters::from_json(legacy_json);
+            EXPECT_EQ(loaded.export_sh_degree, -1);
+            EXPECT_TRUE(loaded.export_background);
+            EXPECT_FALSE(loaded.sb_strip_on_export);
+        }
+
+        // JSON round-trip and validation bounds
+        {
+            auto opt = lfs::core::param::OptimizationParameters::mrnf_defaults();
+            opt.export_sh_degree = 1;
+            opt.export_background = false;
+            opt.sb_strip_on_export = true;
+            EXPECT_TRUE(opt.validate().empty());
+
+            const auto parsed = lfs::core::param::OptimizationParameters::from_json(opt.to_json());
+            EXPECT_EQ(parsed.export_sh_degree, 1);
+            EXPECT_FALSE(parsed.export_background);
+            EXPECT_TRUE(parsed.sb_strip_on_export);
+
+            auto bad_hi = opt;
+            bad_hi.export_sh_degree = 4;
+            EXPECT_FALSE(bad_hi.validate().empty());
+
+            auto bad_lo = opt;
+            bad_lo.export_sh_degree = -2;
+            EXPECT_FALSE(bad_lo.validate().empty());
+        }
+
+        ScopedTempDir root("export_cli");
+        const auto data_dir = root.path / "dataset";
+        const auto out_dir = root.path / "output";
+        std::error_code ec;
+        fs::create_directories(data_dir, ec);
+
+        {
+            auto opt = lfs::core::param::OptimizationParameters::mrnf_defaults();
+            opt.sb_strip_on_export = true;
+            opt.export_sh_degree = 2;
+            opt.export_background = false;
+            nlohmann::json cfg;
+            cfg["optimization"] = opt.to_json();
+            std::ofstream ofs(data_dir / "trainer.json", std::ios::binary);
+            ofs << cfg.dump(2);
+        }
+
+        const std::string data_utf8 = lfs::core::path_to_utf8(data_dir);
+        const std::string out_utf8 = lfs::core::path_to_utf8(out_dir);
+
+        // CLI overrides JSON settings
+        {
+            const char* argv[] = {
+                "GeosunSplat.exe", "--headless", "-d", data_utf8.c_str(), "-o", out_utf8.c_str(),
+                "--export-sh-degree", "0", "--export-background", "--no-sb-strip-on-export"};
+            auto res = lfs::app::parse_cli(10, argv, true);
+            ASSERT_TRUE(res.has_value()) << res.error();
+            ASSERT_TRUE(res->params != nullptr);
+            EXPECT_EQ(res->params->optimization.export_sh_degree, 0);
+            EXPECT_TRUE(res->params->optimization.export_background);
+            EXPECT_FALSE(res->params->optimization.sb_strip_on_export);
+        }
+
+        // Negative flags and out-of-range rejection
+        {
+            const char* argv[] = {
+                "GeosunSplat.exe", "--headless", "-d", data_utf8.c_str(), "-o", out_utf8.c_str(),
+                "--no-export-background", "--sb-strip-on-export"};
+            auto res = lfs::app::parse_cli(8, argv, true);
+            ASSERT_TRUE(res.has_value()) << res.error();
+            EXPECT_FALSE(res->params->optimization.export_background);
+            EXPECT_TRUE(res->params->optimization.sb_strip_on_export);
+        }
+        {
+            const char* argv[] = {
+                "GeosunSplat.exe", "--headless", "-d", data_utf8.c_str(), "-o", out_utf8.c_str(),
+                "--export-sh-degree", "4"};
+            auto res = lfs::app::parse_cli(8, argv, true);
+            EXPECT_FALSE(res.has_value());
+        }
+        {
+            const char* argv[] = {
+                "GeosunSplat.exe", "--headless", "-d", data_utf8.c_str(), "-o", out_utf8.c_str(),
+                "--export-background", "--no-export-background"};
+            auto res = lfs::app::parse_cli(8, argv, true);
+            EXPECT_FALSE(res.has_value());
+        }
+    }
+
 } // namespace
