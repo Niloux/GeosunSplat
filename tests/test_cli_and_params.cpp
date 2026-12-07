@@ -136,4 +136,55 @@ namespace {
         EXPECT_EQ(res->params->optimization.max_cap, 1500000);
     }
 
+    TEST(CliAndParamsTest, GrowthExchangeJsonAndCliFlags) {
+        EXPECT_TRUE(lfs::core::param::OptimizationParameters::mrnf_defaults().growth_exchange);
+
+        ScopedTempDir root("growth_exchange");
+        const auto data_dir = root.path / "dataset";
+        const auto out_dir = root.path / "output";
+        std::error_code ec;
+        fs::create_directories(data_dir, ec);
+
+        {
+            auto opt = lfs::core::param::OptimizationParameters::mrnf_defaults();
+            opt.growth_exchange = false;
+            nlohmann::json cfg;
+            cfg["optimization"] = opt.to_json();
+            std::ofstream ofs(data_dir / "trainer.json", std::ios::binary);
+            ofs << cfg.dump(2);
+        }
+
+        const std::string data_utf8 = lfs::core::path_to_utf8(data_dir);
+        const std::string out_utf8 = lfs::core::path_to_utf8(out_dir);
+
+        {
+            const char* argv[] = {"GeosunSplat.exe", "--headless", "-d", data_utf8.c_str(), "-o", out_utf8.c_str()};
+            auto res = lfs::app::parse_cli(6, argv, true);
+            ASSERT_TRUE(res.has_value()) << res.error();
+            ASSERT_TRUE(res->params != nullptr);
+            EXPECT_FALSE(res->params->optimization.growth_exchange);
+        }
+
+        {
+            const char* argv[] = {"GeosunSplat.exe", "--headless", "-d", data_utf8.c_str(), "-o", out_utf8.c_str(),
+                                  "--growth-exchange"};
+            auto res = lfs::app::parse_cli(7, argv, true);
+            ASSERT_TRUE(res.has_value()) << res.error();
+            ASSERT_TRUE(res->params != nullptr);
+            EXPECT_TRUE(res->params->optimization.growth_exchange);
+        }
+
+        const auto no_cfg_dir = root.path / "no_cfg";
+        fs::create_directories(no_cfg_dir, ec);
+        const std::string no_cfg_utf8 = lfs::core::path_to_utf8(no_cfg_dir);
+        {
+            const char* argv[] = {"GeosunSplat.exe", "--headless", "-d", no_cfg_utf8.c_str(), "-o", out_utf8.c_str(),
+                                  "--no-growth-exchange"};
+            auto res = lfs::app::parse_cli(7, argv, true);
+            ASSERT_TRUE(res.has_value()) << res.error();
+            ASSERT_TRUE(res->params != nullptr);
+            EXPECT_FALSE(res->params->optimization.growth_exchange);
+        }
+    }
+
 } // namespace

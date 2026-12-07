@@ -139,4 +139,151 @@ namespace lfs::training::mrnf_strategy {
             "training.mrnf.sort_int64");
     }
 
+    __global__ void exchange_victim_scores_kernel(
+        const float* __restrict__ importance_sum,
+        const float* __restrict__ views,
+        const float* __restrict__ blend_peak,
+        const float* __restrict__ refine_need,
+        const float view_floor,
+        const float area_cap,
+        const float need_protect_threshold,
+        const size_t N,
+        float* __restrict__ out_scores,
+        bool* __restrict__ eligible_inout) {
+        const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+        if (i >= N)
+            return;
+
+        if (eligible_inout != nullptr && refine_need != nullptr) {
+            const float need = refine_need[i];
+            if (isfinite(need) && need > need_protect_threshold)
+                eligible_inout[i] = false;
+        }
+
+        const float v = (views != nullptr && isfinite(views[i])) ? fmaxf(views[i], view_floor) : view_floor;
+        const float imp = isfinite(importance_sum[i]) ? fmaxf(importance_sum[i], 0.0f) : 0.0f;
+        const float mean_area = imp / fmaxf(v, 1e-6f);
+        if (blend_peak != nullptr) {
+            const float pk = isfinite(blend_peak[i]) ? fmaxf(blend_peak[i], 0.0f) : 0.0f;
+            out_scores[i] = pk * sqrtf(fminf(mean_area, area_cap));
+        } else {
+            out_scores[i] = mean_area;
+        }
+    }
+
+    void launch_exchange_victim_scores(
+        const float* importance_sum,
+        const float* views,
+        const float* blend_peak,
+        const float* refine_need,
+        const float view_floor,
+        const float area_cap,
+        const float need_protect_threshold,
+        const size_t N,
+        float* out_scores,
+        bool* eligible_inout,
+        void* stream) {
+        if (N == 0)
+            return;
+        constexpr int threads = 256;
+        const int blocks = static_cast<int>((N + threads - 1) / threads);
+        cudaStream_t s = resolve_stream(stream);
+        exchange_victim_scores_kernel<<<blocks, threads, 0, s>>>(
+            importance_sum, views, blend_peak, refine_need, view_floor, area_cap, need_protect_threshold, N,
+            out_scores, eligible_inout);
+        LFS_CUDA_LAUNCH_CHECK(s, "training.mrnf.exchange_victim_scores");
+    }
+
+    __global__ void normalize_edge_by_coverage_kernel(
+        float* __restrict__ view_scores,
+        const float* __restrict__ coverage,
+        const float min_coverage,
+        const size_t N) {
+        const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+        if (i >= N)
+            return;
+        const float s = view_scores[i];
+        const float c = coverage[i];
+        if (s > 0.0f && isfinite(s) && c > 0.0f && isfinite(c)) {
+            view_scores[i] = s / fmaxf(c, min_coverage);
+        }
+    }
+
+    void launch_normalize_edge_by_coverage(
+        float* view_scores,
+        const float* coverage,
+        const float min_coverage,
+        const size_t N,
+        void* stream) {
+        if (N == 0 || coverage == nullptr)
+            return;
+        constexpr int threads = 256;
+        const int blocks = static_cast<int>((N + threads - 1) / threads);
+        cudaStream_t s = resolve_stream(stream);
+        normalize_edge_by_coverage_kernel<<<blocks, threads, 0, s>>>(view_scores, coverage, min_coverage, N);
+        LFS_CUDA_LAUNCH_CHECK(s, "training.mrnf.normalize_edge_by_coverage");
+    }
+
+    __global__ void accumulate_edge_scores_kernel(
+        const float* __restrict__ view_scores,
+        const float* __restrict__ visibility,
+        float* __restrict__ score_sum,
+        float* __restrict__ view_counts,
+        const size_t N) {
+        const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+        if (i >= N)
+            return;
+        const float s = view_scores[i];
+        const bool pos = (s > 0.0f && isfinite(s));
+        if (pos) {
+            score_sum[i] += s;
+        }
+        const bool vis = pos || (visibility != nullptr && visibility[i] > 0.0f && isfinite(visibility[i]));
+        if (vis) {
+            view_counts[i] += 1.0f;
+        }
+    }
+
+    void launch_accumulate_edge_scores(
+        const float* view_scores,
+        const float* visibility,
+        float* score_sum,
+        float* view_counts,
+        const size_t N,
+        void* stream) {
+        if (N == 0)
+            return;
+        constexpr int threads = 256;
+        const int blocks = static_cast<int>((N + threads - 1) / threads);
+        cudaStream_t s = resolve_stream(stream);
+        accumulate_edge_scores_kernel<<<blocks, threads, 0, s>>>(
+            view_scores, visibility, score_sum, view_counts, N);
+        LFS_CUDA_LAUNCH_CHECK(s, "training.mrnf.accumulate_edge_scores");
+    }
+
+    __global__ void finalize_edge_scores_kernel(
+        float* __restrict__ scores_inout,
+        const float* __restrict__ view_counts,
+        const size_t N) {
+        const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+        if (i >= N)
+            return;
+        const float c = (view_counts != nullptr && isfinite(view_counts[i])) ? fmaxf(view_counts[i], 1.0f) : 1.0f;
+        scores_inout[i] /= c;
+    }
+
+    void launch_finalize_edge_scores(
+        float* scores_inout,
+        const float* view_counts,
+        const size_t N,
+        void* stream) {
+        if (N == 0)
+            return;
+        constexpr int threads = 256;
+        const int blocks = static_cast<int>((N + threads - 1) / threads);
+        cudaStream_t s = resolve_stream(stream);
+        finalize_edge_scores_kernel<<<blocks, threads, 0, s>>>(scores_inout, view_counts, N);
+        LFS_CUDA_LAUNCH_CHECK(s, "training.mrnf.finalize_edge_scores");
+    }
+
 } // namespace lfs::training::mrnf_strategy

@@ -88,6 +88,8 @@ namespace lfs::app {
             OptimizationCliBinding{"--max-screen-share", "max_screen_share", OptimizationCliParseType::Float},
             OptimizationCliBinding{"--screen-share-penalty", "screen_share_penalty", OptimizationCliParseType::Float},
             OptimizationCliBinding{"--no-edge-map", "use_edge_map", OptimizationCliParseType::Bool, true},
+            OptimizationCliBinding{"--growth-exchange", "growth_exchange", OptimizationCliParseType::Bool},
+            OptimizationCliBinding{"--no-growth-exchange", "growth_exchange", OptimizationCliParseType::Bool, true},
             OptimizationCliBinding{"--bg-mode", "bg_mode", OptimizationCliParseType::Enum, false,
                                    "; values: solidcolor, modulation, image, random, skybox", "solid_color", "solidcolor"},
             OptimizationCliBinding{"--random", "random", OptimizationCliParseType::Bool},
@@ -849,6 +851,12 @@ namespace lfs::app {
             ::args::Flag no_edge_map(
                 training_group, "no_edge_map",
                 optimization_cli_help("--no-edge-map"), {"no-edge-map"});
+            ::args::Flag growth_exchange(
+                training_group, "growth_exchange",
+                optimization_cli_help("--growth-exchange"), {"growth-exchange"});
+            ::args::Flag no_growth_exchange(
+                training_group, "no_growth_exchange",
+                optimization_cli_help("--no-growth-exchange"), {"no-growth-exchange"});
             ::args::ValueFlag<std::string> bg_mode(
                 training_group, "mode", optimization_cli_help("--bg-mode"), {"bg-mode"});
             ::args::ValueFlag<std::string> bg_color(
@@ -1901,6 +1909,8 @@ namespace lfs::app {
                 if (sky_nullspace_present) opt.sky_nullspace_reg = ::args::get(sky_nullspace_reg);
                 if (depth_coherence_present) opt.depth_coherence_reg = ::args::get(depth_coherence_reg);
                 if (no_edge_map) opt.use_edge_map = false;
+                if (growth_exchange) opt.growth_exchange = true;
+                if (no_growth_exchange) opt.growth_exchange = false;
                 if (eval_steps_val && !eval_steps_val->empty()) {
                     opt.eval_steps = *eval_steps_val;
                 }
@@ -2023,6 +2033,7 @@ namespace lfs::app {
                 note_opt("max_screen_share", max_screen_share_present);
                 note_opt("screen_share_penalty", screen_share_penalty_present);
                 note_opt("use_edge_map", bool(no_edge_map));
+                note_opt("growth_exchange", bool(growth_exchange) || bool(no_growth_exchange));
                 note_opt("eval_steps", eval_steps_val && !eval_steps_val->empty());
                 note_opt("mask_mode", mask_mode_present);
                 note_opt("invert_masks", bool(invert_masks));

@@ -7,6 +7,7 @@ add_executable(geosunsplat_tests
     test_runtime_paths.cpp
     test_cli_and_params.cpp
     test_core_smoke.cpp
+    test_mrnf_fixes.cpp
 )
 
 add_dependencies(geosunsplat_tests gsplat_git_version)
@@ -16,6 +17,7 @@ target_include_directories(geosunsplat_tests PRIVATE
     ${CMAKE_SOURCE_DIR}/src/app/include
     ${CMAKE_SOURCE_DIR}/src/core/include
     ${CMAKE_SOURCE_DIR}/src/io/include
+    ${CMAKE_SOURCE_DIR}/src/training
     ${CMAKE_BINARY_DIR}/include
 )
 
@@ -23,6 +25,7 @@ target_link_libraries(geosunsplat_tests PRIVATE
     gsplat_app
     gsplat_core
     gsplat_io
+    gsplat_training
     GTest::gtest_main
     nlohmann_json::nlohmann_json
 )

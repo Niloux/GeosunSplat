@@ -1401,6 +1401,7 @@ namespace lfs::core {
             p.depth_coherence_reg = 0.05f;
             p.use_error_map = true;
             p.use_edge_map = true;
+            p.growth_exchange = true;
             p.sh_degree_interval = 1; // every SH degree from the first steps
             return p;
         }

@@ -42,6 +42,7 @@ namespace lfs::training {
     namespace {
 
         constexpr float MRNF_EDGE_SCORE_WEIGHT = 0.25f;
+        constexpr float MRNF_EDGE_MIN_COVERAGE = 0.25f;
         constexpr int MRNF_BOUNDS_RECOMPUTE_INTERVAL_REFINES = 5;
         constexpr float MRNF_RAW_OPACITY_PRUNE_THRESHOLD = -5.54126358f; // logit(1 / 255)
         constexpr float MRNF_GHOST_RAW_OPACITY_THRESHOLD = -3.17805383f; // logit(0.04)
@@ -654,8 +655,11 @@ namespace lfs::training {
 
         const size_t n = static_cast<size_t>(_splat_data->size());
         if (!_edge_score_sum.is_valid() || _edge_score_sum.ndim() != 1 ||
-            _edge_score_sum.numel() != n) {
+            _edge_score_sum.numel() != n ||
+            !_edge_view_counts.is_valid() || _edge_view_counts.ndim() != 1 ||
+            _edge_view_counts.numel() != n) {
             _edge_score_sum = zero_splat_vector(n, _splat_data->means().device());
+            _edge_view_counts = zero_splat_vector(n, _splat_data->means().device());
             _edge_sample_count = 0;
         }
         if (!_edge_view_scores.is_valid() || _edge_view_scores.ndim() != 1 ||
@@ -673,16 +677,94 @@ namespace lfs::training {
             iter <= static_cast<int>(_params->start_refine) ||
             iter >= static_cast<int>(_params->stop_refine) ||
             !_edge_view_scores.is_valid() || !_edge_score_sum.is_valid() ||
-            _edge_view_scores.numel() != _edge_score_sum.numel()) {
+            !_edge_view_counts.is_valid() ||
+            _edge_view_scores.numel() != _edge_score_sum.numel() ||
+            _edge_view_counts.numel() != _edge_score_sum.numel()) {
             return;
         }
 
-        // Match the old per-view estimator boundary: normalize each view's
-        // splat vector independently, then apply the frozen mask in effect for
-        // that sample before adding it to the persistent refine window.
-        normalize_by_positive_median_inplace(_edge_view_scores);
-        zero_frozen_scores_inplace(*_splat_data, _edge_view_scores);
-        _edge_score_sum.add_(_edge_view_scores);
+        const size_t n = _edge_view_scores.numel();
+        // Row 0 of _densification_info holds this view's pixel coverage (sum alpha * T) only when
+        // use_error_map is enabled; otherwise it holds 3D mean gradient norms.
+        const bool has_view_coverage =
+            _params->use_error_map && _splat_data &&
+            _splat_data->_densification_info.is_valid() &&
+            _splat_data->_densification_info.ndim() == 2 &&
+            _splat_data->_densification_info.shape()[0] >= 1 &&
+            _splat_data->_densification_info.shape()[1] == n &&
+            _splat_data->_densification_info.device() == _edge_view_scores.device();
+        const bool has_step_peak =
+            _step_blend_peak.is_valid() && _step_blend_peak.ndim() == 1 &&
+            _step_blend_peak.numel() == n &&
+            _step_blend_peak.device() == _edge_view_scores.device();
+
+        if (_edge_view_scores.device() == lfs::core::Device::CUDA) {
+            const cudaStream_t cur_stream = lfs::core::getCurrentCUDAStream();
+            _edge_view_scores.sync_to_stream(cur_stream);
+            _edge_score_sum.sync_to_stream(cur_stream);
+            _edge_view_counts.sync_to_stream(cur_stream);
+            if (has_view_coverage) {
+                _splat_data->_densification_info.sync_to_stream(cur_stream);
+                mrnf_strategy::launch_normalize_edge_by_coverage(
+                    _edge_view_scores.ptr<float>(),
+                    _splat_data->_densification_info.ptr<float>(),
+                    MRNF_EDGE_MIN_COVERAGE,
+                    n,
+                    cur_stream);
+                _edge_view_scores.set_stream(cur_stream);
+            } else if (has_step_peak) {
+                _step_blend_peak.sync_to_stream(cur_stream);
+            }
+
+            normalize_by_positive_median_inplace(_edge_view_scores);
+            zero_frozen_scores_inplace(*_splat_data, _edge_view_scores);
+            _edge_view_scores.sync_to_stream(cur_stream);
+
+            const float* visibility_ptr = has_view_coverage
+                                              ? _splat_data->_densification_info.ptr<float>()
+                                              : (has_step_peak ? _step_blend_peak.ptr<float>() : nullptr);
+            mrnf_strategy::launch_accumulate_edge_scores(
+                _edge_view_scores.ptr<float>(),
+                visibility_ptr,
+                _edge_score_sum.ptr<float>(),
+                _edge_view_counts.ptr<float>(),
+                n,
+                cur_stream);
+            _edge_score_sum.set_stream(cur_stream);
+            _edge_view_counts.set_stream(cur_stream);
+        } else {
+            if (has_view_coverage) {
+                auto* scores = _edge_view_scores.ptr<float>();
+                const auto* cov = _splat_data->_densification_info.ptr<float>();
+                for (size_t i = 0; i < n; ++i) {
+                    const float s = scores[i];
+                    const float c = cov[i];
+                    if (s > 0.0f && std::isfinite(s) && c > 0.0f && std::isfinite(c)) {
+                        scores[i] = s / std::max(c, MRNF_EDGE_MIN_COVERAGE);
+                    }
+                }
+            }
+            normalize_by_positive_median_inplace(_edge_view_scores);
+            zero_frozen_scores_inplace(*_splat_data, _edge_view_scores);
+            const auto* scores = _edge_view_scores.ptr<float>();
+            const float* visibility = has_view_coverage
+                                          ? _splat_data->_densification_info.ptr<float>()
+                                          : (has_step_peak ? _step_blend_peak.ptr<float>() : nullptr);
+            auto* sums = _edge_score_sum.ptr<float>();
+            auto* counts = _edge_view_counts.ptr<float>();
+            for (size_t i = 0; i < n; ++i) {
+                const float s = scores[i];
+                const bool pos = (s > 0.0f && std::isfinite(s));
+                if (pos) {
+                    sums[i] += s;
+                }
+                const bool vis = pos || (visibility != nullptr && visibility[i] > 0.0f && std::isfinite(visibility[i]));
+                if (vis) {
+                    counts[i] += 1.0f;
+                }
+            }
+        }
+
         _edge_view_scores_clean = false;
         ++_edge_sample_count;
         publish_vram_attribution();
@@ -707,7 +789,10 @@ namespace lfs::training {
         if (_edge_sample_count <= 0 ||
             !_edge_score_sum.is_valid() ||
             _edge_score_sum.ndim() != 1 ||
-            _edge_score_sum.numel() != static_cast<size_t>(_splat_data->size())) {
+            _edge_score_sum.numel() != static_cast<size_t>(_splat_data->size()) ||
+            !_edge_view_counts.is_valid() ||
+            _edge_view_counts.ndim() != 1 ||
+            _edge_view_counts.numel() != static_cast<size_t>(_splat_data->size())) {
             reset_edge_accumulator();
             publish_vram_attribution();
             return;
@@ -717,12 +802,27 @@ namespace lfs::training {
         // completed [previous-refine, iter) window here, before this iteration's
         // main backward can request a scratch vector. Iteration iter therefore
         // starts the next window after refinement/topology mutation.
-        const int completed_views = std::exchange(_edge_sample_count, 0);
+        _edge_sample_count = 0;
         _precomputed_edge_scores = std::move(_edge_score_sum);
+        auto edge_view_counts = std::move(_edge_view_counts);
         _edge_view_scores = lfs::core::Tensor();
         _edge_view_scores_clean = false;
-        _precomputed_edge_scores.sync_to_stream(lfs::core::getCurrentCUDAStream());
-        _precomputed_edge_scores.div_(static_cast<float>(completed_views));
+        const size_t n = _precomputed_edge_scores.numel();
+        if (_precomputed_edge_scores.device() == lfs::core::Device::CUDA) {
+            const cudaStream_t cur_stream = lfs::core::getCurrentCUDAStream();
+            _precomputed_edge_scores.sync_to_stream(cur_stream);
+            edge_view_counts.sync_to_stream(cur_stream);
+            mrnf_strategy::launch_finalize_edge_scores(
+                _precomputed_edge_scores.ptr<float>(), edge_view_counts.ptr<float>(), n, cur_stream);
+            _precomputed_edge_scores.set_stream(cur_stream);
+        } else {
+            auto* scores = _precomputed_edge_scores.ptr<float>();
+            const auto* counts = edge_view_counts.ptr<float>();
+            for (size_t i = 0; i < n; ++i) {
+                const float c = std::isfinite(counts[i]) ? std::max(counts[i], 1.0f) : 1.0f;
+                scores[i] /= c;
+            }
+        }
         zero_frozen_scores_inplace(*_splat_data, _precomputed_edge_scores);
         _edge_precompute_valid = true;
         publish_vram_attribution();
@@ -754,6 +854,7 @@ namespace lfs::training {
 
     void MRNF::reset_edge_accumulator() {
         _edge_score_sum = lfs::core::Tensor();
+        _edge_view_counts = lfs::core::Tensor();
         _edge_view_scores = lfs::core::Tensor();
         _edge_sample_count = 0;
         _edge_view_scores_clean = false;
@@ -786,6 +887,7 @@ namespace lfs::training {
             account_tensor("refine_counts_device", _refine_counts_dev);
             account_tensor("edge.precomputed_scores", _precomputed_edge_scores);
             account_tensor("edge.score_sum", _edge_score_sum);
+            account_tensor("edge.view_counts", _edge_view_counts);
             account_tensor("edge.view_scores", _edge_view_scores);
             account_tensor("far_field_mask", _far_field_mask);
             account_tensor("ray_depth_state", _ray_depth_state);
@@ -932,7 +1034,7 @@ namespace lfs::training {
     void MRNF::for_each_gaussian_row(const std::function<void(lfs::core::Tensor&)>& visit) {
         flush_blend_peak_scale();
         for (auto* rows : {&_refine_weight_max, &_rendered_count, &_precomputed_edge_scores, &_edge_score_sum,
-                           &_free_mask, &_exchange_importance_sum, &_exchange_birth,
+                           &_edge_view_counts, &_free_mask, &_exchange_importance_sum, &_exchange_birth,
                            &_exchange_view_count, &_exchange_window_views, &_far_field_mask,
                            &_ray_depth_state, &_blend_peak, &_step_blend_peak, &_renders}) {
             visit(*rows);
@@ -2247,6 +2349,8 @@ namespace lfs::training {
             compact(_precomputed_edge_scores);
         if (_edge_score_sum.is_valid() && _edge_score_sum.numel() > new_size)
             compact(_edge_score_sum);
+        if (_edge_view_counts.is_valid() && _edge_view_counts.numel() > new_size)
+            compact(_edge_view_counts);
         const bool has_exchange_state = _exchange_importance_sum.is_valid() ||
                                         _exchange_birth.is_valid();
         const bool exchange_state_aligned =
@@ -3364,6 +3468,7 @@ namespace lfs::training {
         std::swap(_precomputed_edge_scores, source._precomputed_edge_scores);
         std::swap(_edge_precompute_valid, source._edge_precompute_valid);
         std::swap(_edge_score_sum, source._edge_score_sum);
+        std::swap(_edge_view_counts, source._edge_view_counts);
         std::swap(_edge_view_scores, source._edge_view_scores);
         std::swap(_edge_sample_count, source._edge_sample_count);
         std::swap(_edge_view_scores_clean, source._edge_view_scores_clean);

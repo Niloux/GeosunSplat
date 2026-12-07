@@ -240,6 +240,45 @@ namespace lfs::training::mrnf_strategy {
         size_t N,
         void* stream = nullptr);
 
+    // Growth exchange victim score: peak * sqrt(min(mean_area, area_cap)) when blend_peak is
+    // provided, else mean_area. Also clears eligible_inout[i] when refine_need[i] > need_protect_threshold.
+    void launch_exchange_victim_scores(
+        const float* importance_sum,
+        const float* views,
+        const float* blend_peak,
+        const float* refine_need,
+        float view_floor,
+        float area_cap,
+        float need_protect_threshold,
+        size_t N,
+        float* out_scores,
+        bool* eligible_inout,
+        void* stream = nullptr);
+
+    // Edge-map scoring: normalize per-view accumulated edge weight by per-splat pixel coverage.
+    void launch_normalize_edge_by_coverage(
+        float* view_scores,
+        const float* coverage,
+        float min_coverage,
+        size_t N,
+        void* stream = nullptr);
+
+    // Edge-map scoring: add normalized per-view scores into score_sum and count visible views per splat.
+    void launch_accumulate_edge_scores(
+        const float* view_scores,
+        const float* visibility,
+        float* score_sum,
+        float* view_counts,
+        size_t N,
+        void* stream = nullptr);
+
+    // Edge-map scoring: divide accumulated edge scores by each splat's own visible view count.
+    void launch_finalize_edge_scores(
+        float* scores_inout,
+        const float* view_counts,
+        size_t N,
+        void* stream = nullptr);
+
     // Retire quota and keep covered (mrnf_retire_kernels.cu).
     // Peak blend weight, one launch per training step after the backward: renders += 1 where step_peak > 0,
     // peak = max(peak x peak_decay, step_peak), and step_peak is cleared for the next step.

@@ -8,6 +8,7 @@
 // overlap.
 
 #include "core/assert.hpp"
+#include "core/tensor/internal/cuda_stream_context.hpp"
 #include "kernels/mrnf_kernels.hpp"
 #include "mrnf.hpp"
 #include "strategy_utils.hpp"
@@ -29,8 +30,13 @@ namespace lfs::training {
         constexpr float MRNF_REFINE_NEED_POWER = 3.0f;
         // Upper clamp of error / mean error before the power, so a few outliers cannot take all growth.
         constexpr float MRNF_NEED_ERROR_MAX = 20.0f;
-        // Floor of a victim candidate's view count as a share of the training views (at least one view).
-        constexpr double MRNF_EXCHANGE_VIEW_FLOOR_SHARE = 0.05;
+        // Floor of a victim candidate's view count as a share of the training views (clamped to [1, 4]).
+        constexpr double MRNF_EXCHANGE_VIEW_FLOOR_SHARE = 0.01;
+        constexpr double MRNF_EXCHANGE_VIEW_FLOOR_MAX = 4.0;
+        // Area cap (in pixels) when combining peak blend weight with mean area in victim scoring.
+        constexpr float MRNF_EXCHANGE_AREA_CAP = 2.0f;
+        // High-NEED splats (refine_weight_max > threshold) are actively underfit and spared from exchange.
+        constexpr float MRNF_EXCHANGE_NEED_PROTECT = 1.0f;
         // Share of the rows a refine already freed (pruned and retired) that it takes off its exchange quota.
         constexpr double MRNF_EXCHANGE_FREED_CREDIT = 0.5;
         // Split at the cap: factor on the longest and the smallest axis of both halves (the middle axis is kept).
@@ -68,7 +74,7 @@ namespace lfs::training {
 
     bool MRNF::growth_exchange_active(const int iter) const {
         // Without a finite cap growth always has budget, so there is nothing to exchange.
-        return _params && _params->max_cap > 0 && !_topology_frozen &&
+        return _params && _params->growth_exchange && _params->max_cap > 0 && !_topology_frozen &&
                iter < static_cast<int>(_params->grow_until_iter) &&
                iter < static_cast<int>(_params->stop_refine);
     }
@@ -169,13 +175,13 @@ namespace lfs::training {
 
     float MRNF::exchange_view_floor() const {
         const size_t views = _views ? _views->size() : 0;
-        return static_cast<float>(
-            std::max(1.0, std::round(MRNF_EXCHANGE_VIEW_FLOOR_SHARE * static_cast<double>(views))));
+        return static_cast<float>(std::clamp(
+            std::round(MRNF_EXCHANGE_VIEW_FLOOR_SHARE * static_cast<double>(views)),
+            1.0, MRNF_EXCHANGE_VIEW_FLOOR_MAX));
     }
 
-    // Exchange victims: the eligible splats with the least contribution per view that saw them. Structure seen
-    // by few views is not drained for that alone, and the view floor keeps a splat seen once from
-    // ranking on noise.
+    // Exchange victims: eligible splats with the lowest peak-weighted importance per covering view,
+    // sparing small sharp details, close-up low-view splats, and active high-NEED regions.
     lfs::core::Tensor MRNF::select_exchange_victims(
         size_t count,
         const lfs::core::Tensor& excluded) {
@@ -200,17 +206,51 @@ namespace lfs::training {
         // A splat is ranked only after a full pass over the training views since its birth.
         eligible = eligible.logical_and(
             _exchange_birth < static_cast<float>(_exchange_windows - exchange_warmup_windows()));
+
+        flush_blend_peak_scale();
+        const Tensor views = _exchange_view_count.is_valid() && _exchange_view_count.numel() == n
+                                 ? _exchange_view_count
+                                 : Tensor::zeros({n}, Device::CUDA);
+        const bool use_peak = peak_rows_on() && _blend_peak.is_valid() &&
+                              _blend_peak.numel() == n && _blend_peak.device() == Device::CUDA;
+        const bool use_need = _refine_weight_max.is_valid() &&
+                              _refine_weight_max.numel() == n && _refine_weight_max.device() == Device::CUDA;
+
+        const cudaStream_t cur_stream = getCurrentCUDAStream();
+        _exchange_importance_sum.sync_to_stream(cur_stream);
+        views.sync_to_stream(cur_stream);
+        eligible.sync_to_stream(cur_stream);
+        if (use_peak) {
+            _blend_peak.sync_to_stream(cur_stream);
+        }
+        if (use_need) {
+            _refine_weight_max.sync_to_stream(cur_stream);
+        }
+
+        Tensor ranked = Tensor::empty({n}, Device::CUDA, DataType::Float32);
+        ranked.set_stream(cur_stream);
+        mrnf_strategy::launch_exchange_victim_scores(
+            _exchange_importance_sum.ptr<float>(),
+            views.ptr<float>(),
+            use_peak ? _blend_peak.ptr<float>() : nullptr,
+            use_need ? _refine_weight_max.ptr<float>() : nullptr,
+            exchange_view_floor(),
+            MRNF_EXCHANGE_AREA_CAP,
+            MRNF_EXCHANGE_NEED_PROTECT,
+            n,
+            ranked.ptr<float>(),
+            eligible.ptr<bool>(),
+            cur_stream);
+        eligible.set_stream(cur_stream);
+
         count = std::min(count, static_cast<size_t>(eligible.count_nonzero()));
         if (count == 0) {
             return {};
         }
         Tensor victims = Tensor::empty({count}, Device::CUDA, DataType::Int64);
-        const Tensor views = _exchange_view_count.is_valid() && _exchange_view_count.numel() == n
-                                 ? _exchange_view_count
-                                 : Tensor::zeros({n}, Device::CUDA);
-        const Tensor ranked = _exchange_importance_sum.div(views.clamp_min(exchange_view_floor())).contiguous();
+        victims.set_stream(cur_stream);
         mrnf_strategy::launch_lowest_eligible_rows(
-            ranked.ptr<float>(), eligible.ptr<bool>(), n, count, victims.ptr<int64_t>());
+            ranked.ptr<float>(), eligible.ptr<bool>(), n, count, victims.ptr<int64_t>(), cur_stream);
         return victims;
     }
 

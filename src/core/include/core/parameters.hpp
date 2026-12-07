@@ -438,6 +438,7 @@ namespace lfs::core {
             float max_screen_share = 0.3f;
             float screen_share_penalty = 1.0f;
             bool use_edge_map = true;
+            bool growth_exchange = true;
 
             // Random initialization parameters
             bool random = false;        // Use random initialization instead of SfM

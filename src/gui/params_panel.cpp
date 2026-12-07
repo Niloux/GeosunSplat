@@ -1367,6 +1367,7 @@ namespace lfs::gui {
                 {"使用误差图", "use_error_map", opt.use_error_map != def_opt.use_error_map},
                 {"误差图类型", "densify_error_map", opt.densify_error_map != def_opt.densify_error_map},
                 {"使用边缘图", "use_edge_map", opt.use_edge_map != def_opt.use_edge_map},
+                {"增长交换", "growth_exchange", opt.growth_exchange != def_opt.growth_exchange},
                 {"结构加密权重", "densify_structure_weight", floatDiff(opt.densify_structure_weight, def_opt.densify_structure_weight)},
                 {"最大屏幕占比", "max_screen_share", floatDiff(opt.max_screen_share, def_opt.max_screen_share)},
                 {"屏幕占比惩罚", "screen_share_penalty", floatDiff(opt.screen_share_penalty, def_opt.screen_share_penalty)},
@@ -1535,6 +1536,10 @@ namespace lfs::gui {
                     opt.use_edge_map != def_opt.use_edge_map,
                     [&]() { opt.use_edge_map = def_opt.use_edge_map; },
                     [&]() { theme::toggleSwitch("##use_edge_map", &opt.use_edge_map); });
+            propRow("增长交换", "growth_exchange", "达到点数上限后置换低贡献高斯以维持加密增长",
+                    opt.growth_exchange != def_opt.growth_exchange,
+                    [&]() { opt.growth_exchange = def_opt.growth_exchange; },
+                    [&]() { theme::toggleSwitch("##growth_exchange", &opt.growth_exchange); });
             propRow("结构加密权重", "densify_structure_weight", "高频结构梯度引导加密采样的权重 (0~4)",
                     floatDiff(opt.densify_structure_weight, def_opt.densify_structure_weight),
                     [&]() { opt.densify_structure_weight = def_opt.densify_structure_weight; },

@@ -70,6 +70,7 @@ class MRNFStrategyTest_DeadGhostRecyclingPrunesLowPeakGhostsAndSparesTwigsNewbor
 class MRNFStrategyTest_RayDepthStateFollowsItsSplats_Test;
 class MRNFStrategyTest_SparseEdgeScoreAccumulationMatchesDense_Test;
 class MRNFStrategyTest_SparseStepStatsFoldMatchesDenseAcrossSteps_Test;
+class MRNFStrategyTest_GrowthExchangeAndEdgeNormalization_Test;
 
 namespace lfs::training {
 
@@ -184,6 +185,7 @@ namespace lfs::training {
         friend class ::MRNFStrategyTest_CheckpointSectionStaysReadableByOlderBuilds_Test;
         friend class ::MRNFStrategyTest_CheckpointRoundTripPreservesDensificationCycleStatsAndRenderedOnlyDecay_Test;
         friend class ::MRNFStrategyTest_DeadGhostRecyclingPrunesLowPeakGhostsAndSparesTwigsNewbornsAndWalls_Test;
+        friend class ::MRNFStrategyTest_GrowthExchangeAndEdgeNormalization_Test;
 
         void clear_rendered_support(const lfs::core::Tensor& indices);
         // Frees rows the way refine() prunes them: free mask, deleted mask, zero
@@ -329,6 +331,7 @@ namespace lfs::training {
         lfs::core::Tensor _precomputed_edge_scores;
         bool _edge_precompute_valid = false;
         lfs::core::Tensor _edge_score_sum;
+        lfs::core::Tensor _edge_view_counts;
         lfs::core::Tensor _edge_view_scores;
         int _edge_sample_count = 0;
         bool _edge_view_scores_clean = false;

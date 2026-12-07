@@ -780,6 +780,11 @@ namespace lfs::core::param {
             .tooltip("training.tooltip.use_edge_map")
             .flags(PROP_ADVANCED)
             .strategies({"mrnf"})
+            .bool_prop(&OptimizationParameters::growth_exchange,
+                       "growth_exchange", "Growth Exchange", d.growth_exchange,
+                       "At max_cap, recycle low-value splats to keep MRNF growth active until grow_until_iter")
+            .flags(PROP_ADVANCED)
+            .strategies({"mrnf"})
 
             // Flags
             .all_strategies()
