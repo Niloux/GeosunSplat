@@ -1198,6 +1198,7 @@ namespace lfs::training {
         camera_mean_luma_.clear();
         skybox_bg_buffer_ = {};
         skybox_sky_like_kept_mask_ = {};
+        skybox_sky_like_kept_valid_ = false;
         eval_skybox_bg_buffer_ = {};
         skybox_black_bg_ = {};
         clearBackgroundImageCache();
@@ -1322,6 +1323,7 @@ namespace lfs::training {
         clear_skybox_snapshot();
         skybox_bg_buffer_ = {};
         skybox_sky_like_kept_mask_ = {};
+        skybox_sky_like_kept_valid_ = false;
         eval_skybox_bg_buffer_ = {};
         skybox_black_bg_ = {};
         ppisp_exif_exposure_mean_.reset();
@@ -5458,6 +5460,7 @@ namespace lfs::training {
         clear_skybox_snapshot();
         skybox_bg_buffer_ = {};
         skybox_sky_like_kept_mask_ = {};
+        skybox_sky_like_kept_valid_ = false;
         eval_skybox_bg_buffer_ = {};
         skybox_black_bg_ = {};
         ppisp_exif_exposure_mean_.reset();
@@ -5619,6 +5622,7 @@ namespace lfs::training {
         } else {
             skybox_bg_buffer_ = {};
             skybox_sky_like_kept_mask_ = {};
+            skybox_sky_like_kept_valid_ = false;
             eval_skybox_bg_buffer_ = {};
         }
         const bool bg_mode_is_image =
@@ -6186,9 +6190,10 @@ namespace lfs::training {
             skybox.apply_kept_background(
                 camera, skybox_bg_buffer_, *mask, kept, target_image, expected_sky_photo,
                 0.18f, 0.02f, &skybox_sky_like_kept_mask_);
+            skybox_sky_like_kept_valid_ = skybox_sky_like_kept_mask_.is_valid();
             return skybox_bg_buffer_;
         }
-        skybox_sky_like_kept_mask_ = {};
+        skybox_sky_like_kept_valid_ = false;
         lfs::core::Tensor kept;
         if (mask)
             kept = get_random_background_for_camera(camera.image_width(), camera.image_height(), iteration, kept_bg_power);
@@ -6483,7 +6488,7 @@ namespace lfs::training {
                 lfs::core::Tensor bg_image;
                 std::optional<BackgroundSHMask> skybox_mask;
                 bool closed_black_skybox = false;
-                skybox_sky_like_kept_mask_ = {};
+                skybox_sky_like_kept_valid_ = false;
                 if (step_params.bg_mode == lfs::core::param::BackgroundMode::Image) {
                     LFS_VRAM_SCOPE("train.background_image");
                     LOG_VRAM_DIFF("train.background_image");
@@ -6506,6 +6511,8 @@ namespace lfs::training {
                             // (which inflates dark cavity splats and outside-cropbox seals) and avoid
                             // allocating and rendering a full-resolution [3, H, W] sky buffer.
                             skybox_bg_buffer_ = {};
+                            skybox_sky_like_kept_mask_ = {};
+                            skybox_sky_like_kept_valid_ = false;
                             if (!skybox_black_bg_.is_valid()) {
                                 skybox_black_bg_ = lfs::core::Tensor::zeros(
                                     {3}, lfs::core::Device::CUDA, lfs::core::DataType::Float32);
@@ -6989,7 +6996,8 @@ namespace lfs::training {
                             step_params.mask_mode == lfs::core::param::MaskMode::SegmentAndIgnore &&
                             (cam->has_mask() || (step_params.use_alpha_as_mask && cam->has_alpha()));
                         const uint8_t* unrendered_exclude_mask = nullptr;
-                        if (keep_unrendered_in_roi && skybox_sky_like_kept_mask_.is_valid() &&
+                        if (keep_unrendered_in_roi && skybox_sky_like_kept_valid_ &&
+                            skybox_sky_like_kept_mask_.is_valid() &&
                             skybox_sky_like_kept_mask_.shape() == roi_shape) {
                             skybox_sky_like_kept_mask_.sync_to_stream(roi_stream);
                             unrendered_exclude_mask = skybox_sky_like_kept_mask_.ptr<uint8_t>();
@@ -10542,6 +10550,7 @@ namespace lfs::training {
         if (params_.optimization.bg_mode != lfs::core::param::BackgroundMode::Skybox) {
             skybox_bg_buffer_ = {};
             skybox_sky_like_kept_mask_ = {};
+            skybox_sky_like_kept_valid_ = false;
             eval_skybox_bg_buffer_ = {};
             if (skybox_ && skybox_->step_count() > 0) {
                 publish_skybox_snapshot();

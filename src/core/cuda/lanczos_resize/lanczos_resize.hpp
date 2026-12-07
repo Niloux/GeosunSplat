@@ -47,11 +47,14 @@ namespace lfs::core {
         bool normalize_mask = false);
 
     // Nearest-neighbor resize for discrete 2D label masks [H, W] (uint8 or float32).
+    // When suppress_mixed_sky_keep is true, downsampled blocks mixing sky (128..250)
+    // and keep (>250) pixels are downgraded to Ignore (0.0f) for SegmentAndIgnore masks.
     LFS_CORE_API Tensor resize_mask_nearest(
         const Tensor& input,
         int output_h,
         int output_w,
-        cudaStream_t cuda_stream = nullptr);
+        cudaStream_t cuda_stream = nullptr,
+        bool suppress_mixed_sky_keep = true);
 
     /**
      * High-quality Lanczos resampling for planar 3-channel float images on GPU

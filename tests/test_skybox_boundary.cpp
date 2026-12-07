@@ -218,6 +218,11 @@ namespace {
         EXPECT_FLOAT_EQ(v_up[0], 0.0f);
         EXPECT_FLOAT_EQ(v_up[3], 1.0f);
         EXPECT_NEAR(v_up[8], 128.0f / 255.0f, 1e-6f);
+
+        // When suppress_mixed_sky_keep=false, pure nearest-neighbor is preserved on mixed 128/255 blocks.
+        const auto raw = resize_mask_nearest(t_u8, 2, 2, nullptr, false);
+        const auto v_raw = raw.cpu().to_vector();
+        EXPECT_FLOAT_EQ(v_raw[0], 1.0f);
     }
 
     TEST(SkyboxBoundaryTest, FillMaskedImagePrefersForegroundOverCloserSkyForIgnorePixels) {

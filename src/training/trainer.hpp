@@ -744,6 +744,7 @@ namespace lfs::training {
         std::unique_ptr<BackgroundSH> skybox_;
         lfs::core::Tensor skybox_bg_buffer_{};
         lfs::core::Tensor skybox_sky_like_kept_mask_{};
+        bool skybox_sky_like_kept_valid_ = false;
         lfs::core::Tensor eval_skybox_bg_buffer_{};
         lfs::core::Tensor skybox_black_bg_{};
         mutable std::mutex skybox_snapshot_mutex_;

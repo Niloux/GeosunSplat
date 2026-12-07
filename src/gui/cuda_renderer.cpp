@@ -844,6 +844,7 @@ namespace lfs::gui {
                 const bool has_file_mask =
                     !has_mem_mask && !mask_path.empty() && lfs::core::native_fs::exists(mask_path, mask_ec);
                 if (has_mem_mask || has_file_mask) {
+                    const bool is_seg_ignore = (opt.mask_mode == lfs::core::param::MaskMode::SegmentAndIgnore);
                     lfs::core::Tensor mask;
                     if (has_mem_mask) {
                         mask = gt_cam.raw_mask_tensor();
@@ -856,7 +857,7 @@ namespace lfs::gui {
                             .output_uint8 = false,
                             .skip_blob_cache = true,
                             .mask_grayscale = true,
-                            .mask_nearest = true});
+                            .mask_nearest = is_seg_ignore});
                     }
                     if (mask.is_valid()) {
                         if (mask.device() != lfs::core::Device::CUDA) {
@@ -882,12 +883,14 @@ namespace lfs::gui {
                         if (mask.ndim() == 2) {
                             if (static_cast<int>(mask.shape()[0]) != h ||
                                 static_cast<int>(mask.shape()[1]) != w) {
-                                mask = lfs::core::resize_mask_nearest(mask, h, w, viewer_stream_);
+                                mask = is_seg_ignore
+                                           ? lfs::core::resize_mask_nearest(mask, h, w, viewer_stream_, true)
+                                           : lfs::core::lanczos_resize_grayscale(mask, h, w, 2, viewer_stream_, true);
                             }
                             if (opt.invert_masks) {
                                 mask = lfs::core::Tensor::full(mask.shape(), 1.0f, lfs::core::Device::CUDA) - mask;
                             }
-                            const bool binarize = (opt.mask_mode != lfs::core::param::MaskMode::SegmentAndIgnore);
+                            const bool binarize = !is_seg_ignore;
                             if (binarize) {
                                 const float thresh =
                                     (opt.mask_threshold > 0.0f && opt.mask_threshold <= 1.0f)

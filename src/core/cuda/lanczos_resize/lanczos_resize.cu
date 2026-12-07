@@ -81,13 +81,14 @@ namespace {
         int sw,
         int sh,
         int dw,
-        int dh) {
+        int dh,
+        bool suppress_mixed_sky_keep) {
         const int x = blockIdx.x * blockDim.x + threadIdx.x;
         const int y = blockIdx.y * blockDim.y + threadIdx.y;
         if (x >= dw || y >= dh)
             return;
         const size_t dst_idx = static_cast<size_t>(y) * static_cast<size_t>(dw) + static_cast<size_t>(x);
-        if (sw > dw || sh > dh) {
+        if (suppress_mixed_sky_keep && (sw > dw || sh > dh)) {
             const float scale_x = static_cast<float>(sw) / static_cast<float>(dw);
             const float scale_y = static_cast<float>(sh) / static_cast<float>(dh);
             const int x0 = min(max(static_cast<int>(floorf(static_cast<float>(x) * scale_x)), 0), sw - 1);
@@ -652,7 +653,8 @@ namespace lfs::core {
         const Tensor& input,
         int output_h,
         int output_w,
-        cudaStream_t cuda_stream) {
+        cudaStream_t cuda_stream,
+        bool suppress_mixed_sky_keep) {
 
         if (!input.is_valid() || input.device() != Device::CUDA) {
             LOG_ERROR("resize_mask_nearest: Input must be a valid CUDA tensor");
@@ -695,10 +697,10 @@ namespace lfs::core {
         const dim3 grid((output_w + BLOCK_X - 1) / BLOCK_X, (output_h + BLOCK_Y - 1) / BLOCK_Y);
         if (src.dtype() == DataType::UInt8) {
             resize_mask_nearest_kernel<uint8_t><<<grid, block, 0, cuda_stream>>>(
-                src.ptr<uint8_t>(), output.ptr<float>(), input_w, input_h, output_w, output_h);
+                src.ptr<uint8_t>(), output.ptr<float>(), input_w, input_h, output_w, output_h, suppress_mixed_sky_keep);
         } else {
             resize_mask_nearest_kernel<float><<<grid, block, 0, cuda_stream>>>(
-                src.ptr<float>(), output.ptr<float>(), input_w, input_h, output_w, output_h);
+                src.ptr<float>(), output.ptr<float>(), input_w, input_h, output_w, output_h, suppress_mixed_sky_keep);
         }
         LFS_CUDA_CHECK_MSG(cudaGetLastError(), "Mask nearest resize kernel launch");
         LFS_CUDA_CHECK_MSG(cudaStreamSynchronize(cuda_stream), "Mask nearest resize completion");
