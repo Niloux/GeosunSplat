@@ -1,7 +1,6 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)] [string]$BuildDir,
-    [string]$Config = '',
     [Parameter(Mandatory)] [string]$Output,
     [string]$GeosunPreRevision = '',
     [switch]$Delivery,
@@ -25,13 +24,8 @@ function Get-Sha256([string]$Path) {
 }
 
 $build = (Resolve-Path -LiteralPath $BuildDir).ProviderPath
-$configPath = ''
-if (-not $Delivery) {
-    if (-not $Config) { throw '-Config is required for non-delivery trainer packages.' }
-    if ($GeosunPreRevision -notmatch '^[0-9a-f]{7,40}$') { throw '-GeosunPreRevision (7-40 hex chars) is required for non-delivery trainer packages.' }
-    $configPath = (Resolve-Path -LiteralPath $Config).ProviderPath
-} elseif ($Config) {
-    $configPath = (Resolve-Path -LiteralPath $Config).ProviderPath
+if (-not $Delivery -and $GeosunPreRevision -notmatch '^[0-9a-f]{7,40}$') {
+    throw '-GeosunPreRevision (7-40 hex chars) is required for non-delivery trainer packages.'
 }
 $destination = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Output)
 $destination = $destination.TrimEnd([char[]]'\/')
@@ -53,15 +47,6 @@ if ($cache -notmatch '(?m)^GSPLAT_ENABLE_GUI:BOOL=OFF\r?$' -or
 if ($Delivery) {
     if ($cache -notmatch '(?m)^GSPLAT_DELIVERY_MODE:BOOL=ON\r?$') {
         throw 'Delivery packaging requires -DGSPLAT_DELIVERY_MODE=ON in CMakeCache.txt.'
-    }
-    if ($configPath) {
-        if ($cache -notmatch '(?m)^GSPLAT_EMBEDDED_TRAINER_CONFIG:FILEPATH=([^\r\n]+)') {
-            throw 'Missing GSPLAT_EMBEDDED_TRAINER_CONFIG in CMakeCache.txt.'
-        }
-        $bakedConfig = (Resolve-Path -LiteralPath $Matches[1]).ProviderPath
-        if ($bakedConfig -ine $configPath) {
-            throw "Delivery build baked '$bakedConfig', which differs from -Config '$configPath'."
-        }
     }
 } else {
     if ($cache -match '(?m)^GSPLAT_DELIVERY_MODE:BOOL=ON\r?$') {
@@ -96,7 +81,7 @@ if ($Delivery) {
         throw 'Delivery trainer install did not produce bin/gs_train.exe.'
     }
     Get-ChildItem -LiteralPath $stage -Recurse -File -Filter '*.pdb' | ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force }
-    foreach ($forbidden in @('LICENSE', 'LICENSE-EXCEPTION.txt', 'THIRD_PARTY_LICENSES.md', 'README.md', 'package.json', 'share', 'config')) {
+    foreach ($forbidden in @('LICENSE', 'LICENSE-EXCEPTION.txt', 'THIRD_PARTY_LICENSES.md', 'README.md', 'package.json', 'share')) {
         $target = Join-Path $stage $forbidden
         if (Test-Path -LiteralPath $target) {
             Remove-Item -LiteralPath $target -Recurse -Force
@@ -107,8 +92,6 @@ if ($Delivery) {
     if (-not (Test-Path -LiteralPath $trainerExe -PathType Leaf)) {
         throw 'Trainer install did not produce bin/GeosunSplat.exe.'
     }
-    New-Item -ItemType Directory -Path (Join-Path $stage 'config') | Out-Null
-    Copy-Item -LiteralPath $configPath -Destination (Join-Path $stage 'config/trainer.json')
     @'
 # Geosun Splat Trainer
 
@@ -116,7 +99,7 @@ Run this command from the extracted directory. Pass the GeosunPre delivery
 directory as input and choose a separate output directory.
 
 ```powershell
-.\bin\GeosunSplat.exe --config .\config\trainer.json -d "path\to\GeosunPre-output" -o "path\to\training-output"
+.\bin\GeosunSplat.exe --headless -d "path\to\GeosunPre-output" -o "path\to\training-output"
 ```
 
 Wait for the process to exit. Exit code 0 indicates success. Keep the package

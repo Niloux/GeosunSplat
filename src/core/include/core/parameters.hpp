@@ -571,7 +571,7 @@ namespace lfs::core {
             bool output_path_explicit = false;
             std::string output_name = "";
             std::string images = "images";
-            int resize_factor = -1;
+            int resize_factor = 2; // -1 keeps the photos' native size
             int test_every = 8;
             // Train and evaluate only the photos whose EXIF capture time falls on this local day. The held-out split
             // is drawn over all photos first, so the day keeps the full run's held-out photos. Set by session colors.

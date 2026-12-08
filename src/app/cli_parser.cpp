@@ -11,7 +11,6 @@
 #include "product_identity.hpp"
 
 #ifdef GSPLAT_DELIVERY_MODE
-#include "embedded_trainer_config.hpp"
 #include "io/scene_bundle.hpp"
 #include "io/scene_policy.hpp"
 
@@ -300,8 +299,7 @@ namespace lfs::app {
             return std::unexpected("Missing required option: --output-path");
         }
 
-        auto params = std::make_unique<lfs::core::param::TrainingParameters>(
-            lfs::core::param::make_embedded_delivery_parameters());
+        auto params = std::make_unique<lfs::core::param::TrainingParameters>(default_training_parameters());
         params->include_provenance = false;
         params->optimization.headless = true;
 
@@ -2073,16 +2071,9 @@ namespace lfs::app {
                 if (!requested_strategy.empty()) {
                     params->optimization =
                         lfs::core::param::OptimizationParameters::defaults_for_strategy(requested_strategy);
-                } else if (!is_headless) {
-                    params->optimization = default_training_parameters().optimization;
                 } else {
-                    params->optimization = lfs::core::param::OptimizationParameters::mrnf_defaults();
+                    params->optimization = default_training_parameters().optimization;
                 }
-            }
-
-            if (!is_headless && resolved_config_path.empty() && requested_strategy.empty()) {
-                params->optimization.gut = true;
-                params->optimization.pose_opt = false;
             }
 
             params->dataset.loading_params = lfs::core::param::LoadingParams{};
@@ -2147,14 +2138,14 @@ namespace lfs::app {
                 if (resize_factor) {
                     ds.resize_factor = ::args::get(resize_factor);
                 } else if (!params->overrides.has_dataset_key("resize_factor")) {
-                    ds.resize_factor = 1;
+                    ds.resize_factor = lfs::core::param::DatasetConfig{}.resize_factor;
                 }
                 note_ds("resize_factor", static_cast<bool>(resize_factor));
 
                 if (max_width) {
                     ds.max_width = ::args::get(max_width);
                 } else if (!params->overrides.has_dataset_key("max_width")) {
-                    ds.max_width = 3840;
+                    ds.max_width = lfs::core::param::DatasetConfig{}.max_width;
                 }
                 note_ds("max_width", static_cast<bool>(max_width));
 

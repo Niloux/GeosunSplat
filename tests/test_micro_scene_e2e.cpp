@@ -390,6 +390,7 @@ namespace {
         {
             nlohmann::json opt_j = lfs::core::param::OptimizationParameters::mrnf_defaults().to_json();
             opt_j["gut"] = false;
+            opt_j["mask_mode"] = "none"; // color variance needs gut for masked training
             opt_j["pose_opt"] = false;
             opt_j["sh_degree"] = 2;
             opt_j["bg_mode"] = "modulation";
@@ -476,6 +477,50 @@ namespace {
                 "GeosunSplat.exe", "--headless", "-d", data_utf8.c_str(),
                 "-o", out_utf8.c_str(), "--gpu", "999"};
             EXPECT_FALSE(lfs::app::parse_cli(8, bad_oob, false).has_value());
+        }
+    }
+
+    TEST(MicroSceneE2E, SceneBundleDatasetTrainsFromTunedDefaults) {
+        ScopedTempDir root("bundle_defaults");
+        const fs::path data_dir = root.path / "dataset";
+        const fs::path out_dir = root.path / "output";
+        std::error_code ec;
+        fs::create_directories(data_dir, ec);
+
+        lfs::io::SceneBundle bundle;
+        bundle.flags = lfs::io::SceneBundle::kFlagHasSupervision | lfs::io::SceneBundle::kFlagHasDepths |
+                       lfs::io::SceneBundle::kFlagHasNormals | lfs::io::SceneBundle::kFlagHasMasks;
+        bundle.registered_images = 588;
+        bundle.selected_images = 588;
+        bundle.geom_point_count = 881'495;
+        bundle.images.resize(2);
+        bundle.images[0].name = "L/a.jpg";
+        bundle.images[1].name = "R/a.jpg";
+        ASSERT_TRUE(lfs::io::write_scene_bundle(data_dir / "scene.dat", bundle).has_value());
+
+        const std::string data_utf8 = lfs::core::path_to_utf8(data_dir);
+        const std::string out_utf8 = lfs::core::path_to_utf8(out_dir);
+        for (const bool gui_mode : {false, true}) {
+            std::vector<const char*> argv = {"GeosunSplat.exe"};
+            if (!gui_mode)
+                argv.push_back("--headless");
+            for (const char* a : {"-d", data_utf8.c_str(), "-o", out_utf8.c_str(), "--max-cap", "2600000"})
+                argv.push_back(a);
+            auto parsed = lfs::app::parse_cli(static_cast<int>(argv.size()), argv.data(), gui_mode);
+            ASSERT_TRUE(parsed.has_value()) << parsed.error();
+            const auto& p = *parsed->params;
+            // Tuned baseline is the trainer default, not a dataset-dependent template.
+            EXPECT_EQ(p.dataset.resize_factor, 2);
+            EXPECT_TRUE(p.optimization.gut);
+            EXPECT_TRUE(p.optimization.use_depth_loss);
+            EXPECT_TRUE(p.optimization.use_normal_loss);
+            EXPECT_EQ(p.optimization.mask_mode, lfs::core::param::MaskMode::SegmentAndIgnore);
+            EXPECT_EQ(p.optimization.bg_mode, lfs::core::param::BackgroundMode::Skybox);
+            EXPECT_EQ(p.optimization.sh_degree, 0);
+            EXPECT_EQ(p.optimization.sb_lobes, 2);
+            // scene_policy adapts the schedule to the scene: 30000 * (588 / 550)^0.6 -> 31000.
+            EXPECT_EQ(p.optimization.iterations, 31'000u);
+            EXPECT_EQ(p.optimization.max_cap, 2'600'000);
         }
     }
 

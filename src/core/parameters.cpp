@@ -1328,7 +1328,6 @@ namespace lfs::core {
             auto p = OptimizationParameters{};
             p.strategy = std::string(kStrategyMRNF);
             p.use_exposure_correction = true;
-            p.refine_every = 200;
             p.start_refine = 0;
             p.stop_refine = 28'500;
             p.grow_until_iter = 27'500;
@@ -1351,7 +1350,6 @@ namespace lfs::core {
             p.refine_every = 163;
             p.scaling_lr = 0.00828016f;
             p.rotation_lr = 0.0015f;
-            p.opacity_reg = 0.0f;
             p.scale_reg = 0.01f;
             p.scale_reg_decay_power = 0.4f;
             p.erank_reg = 0.001f;
@@ -1366,7 +1364,25 @@ namespace lfs::core {
             p.use_error_map = true;
             p.use_edge_map = true;
             p.growth_exchange = true;
-            p.sh_degree_interval = 1; // every SH degree from the first steps
+            // Tuned GeosunPre baseline (fisheye + LAS priors); scene_policy adapts iterations, max_cap and cropbox.
+            p.gut = true;
+            p.max_cap = 3'000'000;
+            p.sh_degree = 0;
+            p.sh_degree_interval = 1'000;
+            p.sb_lobes = 2;
+            p.sb_strip_on_export = true;
+            p.bg_mode = BackgroundMode::Skybox;
+            p.mask_mode = MaskMode::SegmentAndIgnore;
+            p.use_depth_loss = true;
+            p.use_normal_loss = true;
+            p.depth_distortion_weight = 0.05f;
+            p.opacity_reg = 0.005f;
+            p.color_variance_weight = 0.05f;
+            p.color_variance_warmup_iters = 1'500;
+            p.exposure_correction_grid_start_iter = 500;
+            p.crop_to_cropbox = true;
+            p.cropbox_loss_weight = 0.05f;
+            p.cropbox_growth_inside = 0.95f;
             return p;
         }
 

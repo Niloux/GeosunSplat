@@ -155,8 +155,6 @@ namespace lfs::app {
     lfs::core::param::TrainingParameters default_training_parameters() {
         lfs::core::param::TrainingParameters params;
         params.optimization = lfs::core::param::OptimizationParameters::mrnf_defaults();
-        params.optimization.gut = true;
-        params.optimization.pose_opt = false;
         return params;
     }
 
