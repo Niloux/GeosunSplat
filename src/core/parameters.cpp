@@ -1355,9 +1355,11 @@ namespace lfs::core {
             p.erank_reg = 0.001f;
             p.dc_reg = 0.001f;
             p.sh_rest_reg = 0.375f;
-            p.sb_color_reg = 0.2f;
-            p.sb_chroma_reg = 1.5f;
-            p.sb_min_beta = 0.7f;
+            p.sb_params_lr = 0.0025f;
+            p.sb_start_iter = 300;
+            p.sb_color_reg = 0.15f;
+            p.sb_chroma_reg = 0.6f;
+            p.sb_min_beta = 0.25f;
             p.vis_opacity_entropy_reg = 0.9f;
             p.sky_nullspace_reg = 0.025f;
             p.depth_coherence_reg = 0.05f;
@@ -1379,7 +1381,7 @@ namespace lfs::core {
             p.opacity_reg = 0.005f;
             p.color_variance_weight = 0.05f;
             p.color_variance_warmup_iters = 1'500;
-            p.exposure_correction_grid_start_iter = 500;
+            p.exposure_correction_grid_start_iter = 1'000;
             p.crop_to_cropbox = true;
             p.cropbox_loss_weight = 0.05f;
             p.cropbox_growth_inside = 0.95f;

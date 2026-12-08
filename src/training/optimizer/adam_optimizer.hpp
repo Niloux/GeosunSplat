@@ -134,7 +134,8 @@ namespace lfs::training {
         [[nodiscard]] bool can_fuse_gut_sh0(int iteration) const;
         bool step_gut_fused_sh0(int iteration, const float* v_colors, int color_stride,
                                 const float* blend_peak, cudaStream_t stream,
-                                const int32_t* gid_to_vis = nullptr);
+                                const int32_t* gid_to_vis = nullptr,
+                                bool clamp_sh0_nonneg = false);
         [[nodiscard]] bool can_fuse_gut_sb(int iteration) const;
         bool step_gut_fused_sb(int iteration, const float* v_colors, const float* dirs,
                                float* v_means, int color_stride,

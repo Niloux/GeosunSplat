@@ -776,7 +776,8 @@ namespace gsplat_lfs {
         const float* __restrict__ v_colors,
         float* __restrict__ v_sh0,
         float4* __restrict__ v_shN,
-        const int32_t* __restrict__ vis_gids) {
+        const int32_t* __restrict__ vis_gids,
+        const float* __restrict__ sh0_clamp_ref) {
         const uint32_t vid = blockIdx.x * blockDim.x + threadIdx.x;
         if (vid >= N) {
             return;
@@ -815,6 +816,18 @@ namespace gsplat_lfs {
         }
         if (!any) {
             return;
+        }
+        if constexpr (DEG == 0) {
+            if (sh0_clamp_ref != nullptr) {
+                constexpr float kSh0Floor = -SH_DC_OFFSET / SH_C0;
+                const float* const ref = sh0_clamp_ref + p * 3u;
+                if (ref[0] < kSh0Floor)
+                    g0[0] = 0.f;
+                if (ref[1] < kSh0Floor)
+                    g0[1] = 0.f;
+                if (ref[2] < kSh0Floor)
+                    g0[2] = 0.f;
+            }
         }
 
         if (v_sh0 != nullptr) {
@@ -905,7 +918,8 @@ namespace gsplat_lfs {
         float* v_sh0,
         float* v_shN,
         cudaStream_t stream,
-        const int32_t* vis_gids) {
+        const int32_t* vis_gids,
+        const float* sh0_clamp_ref) {
         if (N == 0 || C == 0 ||
             (v_sh0 == nullptr && (degrees_to_use == 0 || dirs == nullptr || v_shN == nullptr))) {
             return;
@@ -916,7 +930,8 @@ namespace gsplat_lfs {
             constexpr uint32_t D = decltype(deg)::value;
             spherical_harmonics_streamed_bwd_kernel<D><<<blocks, kShStreamThreads, 0, stream>>>(
                 C, N, shRestSlots(layout_degree), color_stride, reinterpret_cast<const vec3*>(dirs),
-                v_colors, v_sh0, reinterpret_cast<float4*>(v_shN), vis_gids);
+                v_colors, v_sh0, reinterpret_cast<float4*>(v_shN), vis_gids,
+                D == 0 ? sh0_clamp_ref : nullptr);
         });
         LFS_CUDA_LAUNCH_CHECK(stream, "gsplat.sh_streamed_bwd");
     }

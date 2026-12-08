@@ -1374,16 +1374,20 @@ namespace lfs::training {
             }
             const float* const blend_peak_ptr =
                 blend_peak_out.is_valid() ? blend_peak_out.ptr<float>() : nullptr;
+            const bool clamp_sh0_nonneg = sb_eval_active && (ctx.sh_degree == 0u);
+            const float* const sh0_clamp_ref_ptr =
+                (clamp_sh0_nonneg && ctx.sh0.is_valid() && ctx.sh0.numel() > 0) ? ctx.sh0.ptr<float>() : nullptr;
             std::function<void(const float*, const float*, uint32_t, const int32_t*, cudaStream_t)> on_sh_colors_ready;
             if (fuse_sh0 || fuse_sb || fuse_shN) {
-                on_sh_colors_ready = [&, fuse_sh0, fuse_sb, fuse_shN, blend_peak_ptr](
+                on_sh_colors_ready = [&, fuse_sh0, fuse_sb, fuse_shN, blend_peak_ptr, clamp_sh0_nonneg](
                                          const float* v_colors_ptr, const float* dirs_ptr,
                                          const uint32_t color_stride, const int32_t* gid_to_vis,
                                          const cudaStream_t exec_stream) {
                     if (fuse_sh0) {
                         if (!optimizer.step_gut_fused_sh0(
                                 fuse_shN_iteration, v_colors_ptr,
-                                static_cast<int>(color_stride), blend_peak_ptr, exec_stream, gid_to_vis)) {
+                                static_cast<int>(color_stride), blend_peak_ptr, exec_stream, gid_to_vis,
+                                clamp_sh0_nonneg)) {
                             throw std::runtime_error("gsplat_rasterize_backward: fused sh0 step failed after can_fuse_gut_sh0 succeeded");
                         }
                     }
@@ -1560,7 +1564,8 @@ namespace lfs::training {
                 dst_sb_params,
                 bwd_arena_hooks ? &*bwd_arena_hooks : nullptr,
                 ctx.vis_gids_ptr,
-                ctx.nnz);
+                ctx.nnz,
+                sh0_clamp_ref_ptr);
 
             gsplat_lfs::flatten_scale_grad(ctx.scales.ptr<float>(), v_scales_ptr, N, flatten_weight, stream);
             optimizer.set_ray_depth_view(ctx.cam_position_ptr, ctx.far_plane);

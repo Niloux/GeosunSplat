@@ -40,6 +40,7 @@ namespace fast_lfs::optimizer {
         int step_count = 0;
         int allow_lazy = 0;
         int check_grad_for_active = 0;
+        int clamp_sh0_nonneg = 0;
     };
 
     struct GutRegularizationArgs {
@@ -116,7 +117,8 @@ namespace fast_lfs::optimizer {
         int screen_share_n = 0,
         float screen_share_limit = 0.0f,
         float screen_share_penalty = 0.0f,
-        std::uint32_t sr_seed = 0);
+        std::uint32_t sr_seed = 0,
+        bool sb_comp_lr = false);
 
     // One launch over a fixed-size value batch of contiguous joint params
     // (means/sh0/scale/rot/opa).

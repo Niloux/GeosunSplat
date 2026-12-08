@@ -94,7 +94,8 @@ namespace gsplat_lfs {
         float* v_sh0, // [global_N, 3], accumulated
         float* v_shN, // swizzled at layout_degree, accumulated
         cudaStream_t stream,
-        const int32_t* vis_gids = nullptr);
+        const int32_t* vis_gids = nullptr,
+        const float* sh0_clamp_ref = nullptr);
 
     //=========================================================================
     // Tile Intersection
@@ -633,6 +634,7 @@ namespace gsplat_lfs {
         float* v_sb_params = nullptr,     // [N, sb_lobes * 6], accumulated
         const IntersectArenaHooks* arena_hooks = nullptr,
         const int32_t* vis_gids = nullptr,
-        uint32_t nnz = 0);
+        uint32_t nnz = 0,
+        const float* sh0_clamp_ref = nullptr);
 
 } // namespace gsplat_lfs

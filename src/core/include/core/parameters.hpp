@@ -286,7 +286,7 @@ namespace lfs::core {
             // Spherical Beta view-dependent color (Beta Splatting, Liu et al.). Additive lobes on
             // top of the SH base color; orthogonal to sh_degree. 0 disables.
             int sb_lobes = 0;
-            float sb_params_lr = 0.001f;
+            float sb_params_lr = 0.0025f;
             float opacity_reg = 0.01f;
             float scale_reg = 0.01f;
             float scale_reg_decay_power = -1.0f;
@@ -299,7 +299,7 @@ namespace lfs::core {
             float sb_color_reg = 0.0f;
             float sb_chroma_reg = 0.0f;
             float sb_min_beta = 0.0f;
-            int sb_start_iter = 1500;
+            int sb_start_iter = 300;
             bool sb_strip_on_export = false;
             int export_sh_degree = -1;     // -1 = follow model's active SH degree, 0..3 = cap exported SH degree
             bool export_background = true; // Merge non-black skybox shell into exported splat

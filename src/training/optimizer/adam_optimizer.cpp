@@ -1436,7 +1436,8 @@ namespace lfs::training {
                 share_n,
                 share_limit,
                 share_penalty,
-                sr_seed);
+                sr_seed,
+                type == ParamType::SbParams);
             param_live.set_stream(execution_stream);
             state.exp_avg.set_stream(execution_stream);
             state.joint_bounds.set_stream(execution_stream);
@@ -1592,7 +1593,8 @@ namespace lfs::training {
         const int color_stride,
         const float* blend_peak,
         const cudaStream_t execution_stream,
-        const int32_t* gid_to_vis) {
+        const int32_t* gid_to_vis,
+        const bool clamp_sh0_nonneg) {
         if (!can_fuse_gut_sh0(iteration) || v_colors == nullptr || color_stride < 3) {
             return false;
         }
@@ -1648,6 +1650,7 @@ namespace lfs::training {
         entry.grad_stride = color_stride;
         entry.grad_scale = 0.28209479177387814f; // SH_C0
         entry.grad_index_map = gid_to_vis;
+        entry.clamp_sh0_nonneg = clamp_sh0_nonneg ? 1 : 0;
         entry.sr_seed = sr_seed;
         entry.lazy_step = state.lazy_step.is_valid() ? state.lazy_step.ptr<int32_t>() : nullptr;
         entry.step_count = static_cast<int>(state.step_count);

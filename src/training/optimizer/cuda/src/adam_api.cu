@@ -38,7 +38,8 @@ namespace fast_lfs::optimizer {
         const int screen_share_n,
         const float screen_share_limit,
         const float screen_share_penalty,
-        const std::uint32_t sr_seed) {
+        const std::uint32_t sr_seed,
+        const bool sb_comp_lr) {
         LFS_VALIDATE_CUDA_DEVICE_POINTER(param, "param");
         LFS_VALIDATE_CUDA_DEVICE_POINTER(packed, "joint_packed");
         LFS_VALIDATE_CUDA_DEVICE_POINTER(bounds, "joint_bounds");
@@ -61,7 +62,7 @@ namespace fast_lfs::optimizer {
                 crop_damping_mask, crop_damping_mask_size, cropbox_lr_scale,
                 n_prims, n_attr, lr, beta1, beta2, eps,
                 bias_correction1_rcp, bias_correction2_sqrt_rcp,
-                screen_share_max, screen_share_n, screen_share_limit, screen_share_penalty, sr_seed);
+                screen_share_max, screen_share_n, screen_share_limit, screen_share_penalty, sr_seed, sb_comp_lr);
         };
         if (bits == 16) {
             if (n_attr <= 16)

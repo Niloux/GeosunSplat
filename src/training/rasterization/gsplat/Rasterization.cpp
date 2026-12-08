@@ -590,7 +590,8 @@ namespace gsplat_lfs {
         float* v_sb_params,
         const IntersectArenaHooks* arena_hooks,
         const int32_t* vis_gids,
-        uint32_t nnz) {
+        uint32_t nnz,
+        const float* sh0_clamp_ref) {
         // Determine output channels
         uint32_t channels = 3;
         if (render_mode == 1 || render_mode == 2) {
@@ -691,7 +692,8 @@ namespace gsplat_lfs {
                 if (active_n > 0) {
                     spherical_harmonics_streamed_bwd(
                         sh_degree, sh_layout_degree, dirs, v_colors, C, active_n, channels,
-                        v_sh0, v_shN, stream, active_vis_gids);
+                        v_sh0, v_shN, stream, active_vis_gids,
+                        (sh_degree == 0u && sb_lobes > 0u) ? sh0_clamp_ref : nullptr);
                     if (sb_lobes > 0 && sb_params != nullptr && v_sb_params != nullptr && dirs != nullptr) {
                         launch_spherical_beta_bwd_kernel(
                             dirs, sb_params, v_colors,

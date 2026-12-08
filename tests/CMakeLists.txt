@@ -12,6 +12,7 @@ add_executable(geosunsplat_tests
     test_micro_scene_e2e.cpp
     test_mrnf_fixes.cpp
     test_skybox_boundary.cpp
+    test_spherical_beta.cpp
 )
 
 add_dependencies(geosunsplat_tests gsplat_git_version)

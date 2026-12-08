@@ -18,6 +18,15 @@ namespace fast_lfs::optimizer {
         constexpr int kSbParamsPerLobe = 6;
         constexpr float kSbSoftplusBeta = 6.931471805599453f; // 10 * ln(2)
         constexpr float kSbMinRawRgb = -0.75f;
+        constexpr float kSbMaxRawRgb = 1.25f;
+
+        __device__ __forceinline__ float sb_comp_lr_mult(const int comp) {
+            if (comp < 3)
+                return 1.0f; // raw rgb
+            if (comp < 5)
+                return 5.0f; // theta, phi (radians)
+            return 2.0f;     // beta (sharpness)
+        }
 
         __device__ __forceinline__ float sb_softplus(const float x) {
             const float z = x * kSbSoftplusBeta;
@@ -252,6 +261,8 @@ namespace fast_lfs::optimizer {
                 bool lobe_dirty[3] = {false, false, false};
                 for (int i = 0; i < n_attr; ++i) {
                     const int64_t cell = base_cell + i;
+                    const int comp = i % kSbParamsPerLobe;
+                    const float comp_step_size = step_size * sb_comp_lr_mult(comp);
                     float2 mv = C::decode_g1g2(packed, cell, old_mm);
                     bool p_dirty = false;
                     const float orig_pval = sb_params[cell];
@@ -259,7 +270,7 @@ namespace fast_lfs::optimizer {
                     if (gap > 0) {
                         if (apply_step && mv.x != 0.0f) {
                             const float denom_c = sqrtf(mv.y) * bias_correction2_sqrt_rcp + eps;
-                            pval -= (step_size * catchup_geom) * mv.x / denom_c;
+                            pval -= (comp_step_size * catchup_geom) * mv.x / denom_c;
                             p_dirty = true;
                         }
                         mv.x *= catchup_b1;
@@ -272,10 +283,9 @@ namespace fast_lfs::optimizer {
                         m = beta1 * mv.x + beta1_comp * grad;
                         v = beta2 * mv.y + beta2_comp * grad * grad;
                         const float denom = sqrtf(v) * bias_correction2_sqrt_rcp + eps;
-                        pval -= step_size * m / denom;
+                        pval -= comp_step_size * m / denom;
                         p_dirty = true;
                     }
-                    const int comp = i % kSbParamsPerLobe;
                     if (comp < 3) {
                         lobe_orig_rgb[comp] = orig_pval;
                         lobe_rgb[comp] = pval;
@@ -291,13 +301,15 @@ namespace fast_lfs::optimizer {
                                     dev[1] = (2.0f * a1 - a0 - a2) * (1.0f / 3.0f);
                                     dev[2] = (2.0f * a2 - a0 - a1) * (1.0f / 3.0f);
                                 }
+                                const float lobe_beta = fminf(fmaxf(sb_params[cell + 3], min_beta), max_beta);
+                                const float eff_color_decay = color_decay * expf(-fmaxf(lobe_beta, 0.0f));
                                 for (int c = 0; c < 3; ++c) {
-                                    lobe_rgb[c] -= (color_decay + chroma_decay * dev[c]) * sb_softplus_deriv(lobe_rgb[c]);
+                                    lobe_rgb[c] -= (eff_color_decay + chroma_decay * dev[c]) * sb_softplus_deriv(lobe_rgb[c]);
                                     lobe_dirty[c] = true;
                                 }
                             }
                             for (int c = 0; c < 3; ++c) {
-                                const float clamped = fmaxf(lobe_rgb[c], kSbMinRawRgb);
+                                const float clamped = fminf(fmaxf(lobe_rgb[c], kSbMinRawRgb), kSbMaxRawRgb);
                                 if (clamped != lobe_orig_rgb[c] || lobe_dirty[c]) {
                                     sb_params[cell - 2 + c] = clamped;
                                 }

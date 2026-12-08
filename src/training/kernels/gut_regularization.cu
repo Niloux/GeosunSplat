@@ -232,6 +232,7 @@ namespace lfs::training::kernels {
     namespace {
         constexpr float kSbSoftplusBeta = 6.931471805599453f; // 10 * ln(2)
         constexpr float kSbMinRawRgb = -0.75f;
+        constexpr float kSbMaxRawRgb = 1.25f;
 
         __device__ __forceinline__ float sb_softplus(const float x) {
             const float z = x * kSbSoftplusBeta;
@@ -274,6 +275,7 @@ namespace lfs::training::kernels {
             for (int l = 0; l < sb_lobes; ++l) {
                 const int off = l * 6;
                 float rgb[3] = {p[off + 0], p[off + 1], p[off + 2]};
+                const float lobe_beta = fminf(fmaxf(p[off + 5], min_beta), max_beta);
                 if (visible && (color_decay > 0.0f || chroma_decay > 0.0f)) {
                     float dev[3] = {0.0f, 0.0f, 0.0f};
                     if (chroma_decay > 0.0f) {
@@ -284,14 +286,15 @@ namespace lfs::training::kernels {
                         dev[1] = (2.0f * a1 - a0 - a2) * (1.0f / 3.0f);
                         dev[2] = (2.0f * a2 - a0 - a1) * (1.0f / 3.0f);
                     }
+                    const float eff_color_decay = color_decay * expf(-fmaxf(lobe_beta, 0.0f));
                     for (int c = 0; c < 3; ++c) {
-                        rgb[c] -= (color_decay + chroma_decay * dev[c]) * sb_softplus_deriv(rgb[c]);
+                        rgb[c] -= (eff_color_decay + chroma_decay * dev[c]) * sb_softplus_deriv(rgb[c]);
                     }
                 }
                 for (int c = 0; c < 3; ++c) {
-                    p[off + c] = fmaxf(rgb[c], kSbMinRawRgb);
+                    p[off + c] = fminf(fmaxf(rgb[c], kSbMinRawRgb), kSbMaxRawRgb);
                 }
-                p[off + 5] = fminf(fmaxf(p[off + 5], min_beta), max_beta);
+                p[off + 5] = lobe_beta;
             }
         }
     } // namespace
