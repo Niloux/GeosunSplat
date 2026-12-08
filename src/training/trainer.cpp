@@ -3233,6 +3233,7 @@ namespace lfs::training {
                  breakdown_str.str().empty() ? "none" : breakdown_str.str(),
                  active_splats, total_slots, sh_deg, means_lr, it_per_sec);
 
+#ifndef GSPLAT_DELIVERY_MODE
         if (!params_.dataset.output_path.empty()) {
             std::error_code ec;
             lfs::core::native_fs::create_directories(params_.dataset.output_path, ec);
@@ -3270,6 +3271,17 @@ namespace lfs::training {
                 out << row.dump() << '\n';
             }
         }
+#else
+        (void)iter;
+        (void)total_iters;
+        (void)active_splats;
+        (void)total_slots;
+        (void)sh_deg;
+        (void)means_lr;
+        (void)it_per_sec;
+        (void)elapsed_s;
+        (void)in_controller_phase;
+#endif
 
         loss_diag_window_.count = 0;
         loss_diag_window_.missed_cropbox = 0;
@@ -4348,6 +4360,7 @@ namespace lfs::training {
             }
         }
 
+#ifndef GSPLAT_DELIVERY_MODE
         const auto heatmap = getCameraLossHeatmap();
         if (heatmap && train_dataset_ && !params_.dataset.output_path.empty()) {
             try {
@@ -4447,6 +4460,9 @@ namespace lfs::training {
                 LOG_WARN("Failed to write train_camera_loss.json: {}", e.what());
             }
         }
+#else
+        (void)terminal_iteration;
+#endif
     }
 
     void Trainer::maybe_publish_camera_loss_heatmap(const int iter, const bool force) {
@@ -5055,7 +5071,9 @@ namespace lfs::training {
                 LOG_INFO("Starting from iteration: {}", current_iteration_.load());
             }
             if (evaluator_->is_enabled()) {
+#ifndef GSPLAT_DELIVERY_MODE
                 evaluator_->write_training_config(params_);
+#endif
                 std::string unreachable;
                 for (const size_t step : lfs::training::unreachable_eval_steps(
                          params_.optimization.eval_steps, static_cast<size_t>(get_total_iterations())))

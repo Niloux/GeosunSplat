@@ -129,31 +129,37 @@ namespace lfs::app {
         lfs::core::Scene scene;
         if (const auto result = lfs::training::loadTrainingDataIntoScene(*params, scene); !result) {
 #ifdef GSPLAT_DELIVERY_MODE
-            LOG_ERROR("Failed to load scene");
+            constexpr const char* kLoadSceneErr = "Failed to load scene";
+            LOG_ERROR("{}", kLoadSceneErr);
+            progress.emit({{"type", "failed"}, {"stage", "loading"}, {"error", kLoadSceneErr}});
 #else
             LOG_ERROR("Failed to load training data: {}", result.error());
-#endif
             progress.emit({{"type", "failed"}, {"stage", "loading"}, {"error", result.error()}});
+#endif
             teardown_and_exit(1, false);
         }
         if (const auto result = lfs::training::initializeTrainingModel(*params, scene); !result) {
 #ifdef GSPLAT_DELIVERY_MODE
-            LOG_ERROR("Failed to initialize scene");
+            constexpr const char* kInitSceneErr = "Failed to initialize scene";
+            LOG_ERROR("{}", kInitSceneErr);
+            progress.emit({{"type", "failed"}, {"stage", "loading"}, {"error", kInitSceneErr}});
 #else
             LOG_ERROR("Failed to initialize model: {}", result.error());
-#endif
             progress.emit({{"type", "failed"}, {"stage", "loading"}, {"error", result.error()}});
+#endif
             teardown_and_exit(1, false);
         }
 
         auto trainer = std::make_unique<lfs::training::Trainer>(scene);
         if (const auto result = trainer->initialize(*params); !result) {
 #ifdef GSPLAT_DELIVERY_MODE
-            LOG_ERROR("Failed to initialize trainer");
+            constexpr const char* kInitTrainerErr = "Failed to initialize trainer";
+            LOG_ERROR("{}", kInitTrainerErr);
+            progress.emit({{"type", "failed"}, {"stage", "loading"}, {"error", kInitTrainerErr}});
 #else
             LOG_ERROR("Failed to initialize trainer: {}", result.error());
-#endif
             progress.emit({{"type", "failed"}, {"stage", "loading"}, {"error", result.error()}});
+#endif
             trainer->shutdown();
             static_cast<void>(trainer.release());
             teardown_and_exit(1, false);

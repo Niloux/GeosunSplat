@@ -54,6 +54,15 @@ if ($Delivery) {
     if ($cache -notmatch '(?m)^GSPLAT_DELIVERY_MODE:BOOL=ON\r?$') {
         throw 'Delivery packaging requires -DGSPLAT_DELIVERY_MODE=ON in CMakeCache.txt.'
     }
+    if ($configPath) {
+        if ($cache -notmatch '(?m)^GSPLAT_EMBEDDED_TRAINER_CONFIG:FILEPATH=([^\r\n]+)') {
+            throw 'Missing GSPLAT_EMBEDDED_TRAINER_CONFIG in CMakeCache.txt.'
+        }
+        $bakedConfig = (Resolve-Path -LiteralPath $Matches[1]).ProviderPath
+        if ($bakedConfig -ine $configPath) {
+            throw "Delivery build baked '$bakedConfig', which differs from -Config '$configPath'."
+        }
+    }
 } else {
     if ($cache -match '(?m)^GSPLAT_DELIVERY_MODE:BOOL=ON\r?$') {
         throw 'Non-delivery packaging cannot use a GSPLAT_DELIVERY_MODE=ON build.'
@@ -86,7 +95,7 @@ if ($Delivery) {
     if (-not (Test-Path -LiteralPath $trainerExe -PathType Leaf)) {
         throw 'Delivery trainer install did not produce bin/gs_train.exe.'
     }
-    Get-ChildItem -LiteralPath $stage -Recurse -File -Filter '*.pdb' | Remove-Item -Force
+    Get-ChildItem -LiteralPath $stage -Recurse -File -Filter '*.pdb' | ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force }
     foreach ($forbidden in @('LICENSE', 'LICENSE-EXCEPTION.txt', 'THIRD_PARTY_LICENSES.md', 'README.md', 'package.json', 'share', 'config')) {
         $target = Join-Path $stage $forbidden
         if (Test-Path -LiteralPath $target) {

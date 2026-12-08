@@ -3,6 +3,7 @@
 #pragma once
 
 #include "core/native_fs.hpp"
+#include "core/path_utils.hpp"
 
 #include <algorithm>
 #include <array>
@@ -84,8 +85,11 @@ namespace lfs::io {
         }
 
         template <class T>
-        [[nodiscard]] inline bool read_pod_le(const std::vector<uint8_t>& buf, size_t& offset, T& out) noexcept {
-            if (offset + sizeof(T) > buf.size()) {
+        [[nodiscard]] inline bool read_pod_le(const std::vector<uint8_t>& buf,
+                                              size_t& offset,
+                                              const size_t limit,
+                                              T& out) noexcept {
+            if (offset > limit || sizeof(T) > limit - offset) {
                 return false;
             }
             std::memcpy(&out, buf.data() + offset, sizeof(T));
@@ -106,12 +110,12 @@ namespace lfs::io {
         if (!lfs::core::native_fs::is_regular_file(path, ec)) {
             return std::unexpected("Missing dataset metadata");
         }
-        const uint64_t file_bytes = std::filesystem::file_size(path, ec);
-        if (ec || file_bytes < 132 || file_bytes > (256ULL << 20)) {
+        const uint64_t file_bytes = lfs::core::native_fs::file_size(path, ec);
+        if (ec || file_bytes < 124 || file_bytes > (256ULL << 20)) {
             return std::unexpected("Invalid dataset metadata size");
         }
-        std::ifstream in(path, std::ios::binary);
-        if (!in) {
+        std::ifstream in;
+        if (!lfs::core::open_file_for_read(path, std::ios::binary, in)) {
             return std::unexpected("Cannot open dataset metadata");
         }
         std::vector<uint8_t> buf(static_cast<size_t>(file_bytes));
@@ -132,72 +136,78 @@ namespace lfs::io {
         uint32_t version = 0;
         uint32_t rs_camera_count = 0;
         uint32_t image_count = 0;
-        if (!detail::read_pod_le(buf, off, magic) || magic != SceneBundle::kMagic ||
-            !detail::read_pod_le(buf, off, version) || version != SceneBundle::kVersion ||
-            !detail::read_pod_le(buf, off, out.flags) ||
-            !detail::read_pod_le(buf, off, out.recommended_iterations) ||
-            !detail::read_pod_le(buf, off, out.recommended_max_cap) ||
-            !detail::read_pod_le(buf, off, out.registered_images) ||
-            !detail::read_pod_le(buf, off, out.selected_images) ||
-            !detail::read_pod_le(buf, off, out.init_point_count)) {
+        if (!detail::read_pod_le(buf, off, payload_size, magic) || magic != SceneBundle::kMagic ||
+            !detail::read_pod_le(buf, off, payload_size, version) || version != SceneBundle::kVersion ||
+            !detail::read_pod_le(buf, off, payload_size, out.flags) ||
+            !detail::read_pod_le(buf, off, payload_size, out.recommended_iterations) ||
+            !detail::read_pod_le(buf, off, payload_size, out.recommended_max_cap) ||
+            !detail::read_pod_le(buf, off, payload_size, out.registered_images) ||
+            !detail::read_pod_le(buf, off, payload_size, out.selected_images) ||
+            !detail::read_pod_le(buf, off, payload_size, out.init_point_count)) {
             return std::unexpected("Corrupt dataset metadata header");
         }
         for (double& v : out.cropbox) {
-            if (!detail::read_pod_le(buf, off, v) || !std::isfinite(v)) {
+            if (!detail::read_pod_le(buf, off, payload_size, v) || !std::isfinite(v)) {
                 return std::unexpected("Invalid dataset metadata bounds");
             }
         }
         for (double& v : out.cropbox_rotation) {
-            if (!detail::read_pod_le(buf, off, v) || !std::isfinite(v)) {
+            if (!detail::read_pod_le(buf, off, payload_size, v) || !std::isfinite(v)) {
                 return std::unexpected("Invalid dataset metadata rotation");
             }
         }
-        if (!detail::read_pod_le(buf, off, rs_camera_count) ||
-            !detail::read_pod_le(buf, off, image_count) ||
+        if (!detail::read_pod_le(buf, off, payload_size, rs_camera_count) ||
+            !detail::read_pod_le(buf, off, payload_size, image_count) ||
             rs_camera_count > 1024u || image_count > 1000000u) {
             return std::unexpected("Invalid dataset metadata counts");
+        }
+        if (static_cast<uint64_t>(rs_camera_count) * 12ULL > static_cast<uint64_t>(payload_size - off)) {
+            return std::unexpected("Invalid dataset metadata camera table size");
         }
 
         out.rs_cameras.resize(rs_camera_count);
         for (uint32_t i = 0; i < rs_camera_count; ++i) {
-            if (!detail::read_pod_le(buf, off, out.rs_cameras[i].camera_id) ||
-                !detail::read_pod_le(buf, off, out.rs_cameras[i].readout_s) ||
+            if (!detail::read_pod_le(buf, off, payload_size, out.rs_cameras[i].camera_id) ||
+                !detail::read_pod_le(buf, off, payload_size, out.rs_cameras[i].readout_s) ||
                 !std::isfinite(out.rs_cameras[i].readout_s)) {
                 return std::unexpected("Invalid dataset metadata camera table");
             }
         }
 
+        if (static_cast<uint64_t>(image_count) * 95ULL > static_cast<uint64_t>(payload_size - off)) {
+            return std::unexpected("Invalid dataset metadata image table size");
+        }
         out.images.resize(image_count);
         for (uint32_t i = 0; i < image_count; ++i) {
             uint16_t name_len = 0;
-            if (!detail::read_pod_le(buf, off, name_len) || name_len == 0 || name_len > 4096u ||
-                off + name_len > payload_size) {
+            if (!detail::read_pod_le(buf, off, payload_size, name_len) || name_len == 0 || name_len > 4096u ||
+                name_len > payload_size - off) {
                 return std::unexpected("Invalid dataset metadata image entry");
             }
             auto& rec = out.images[i];
             rec.name.assign(reinterpret_cast<const char*>(buf.data() + off), name_len);
             off += name_len;
-            if (!detail::read_pod_le(buf, off, rec.camera_id) ||
-                !detail::read_pod_le(buf, off, rec.image_id) ||
-                !detail::read_pod_le(buf, off, rec.blur_weight) ||
-                !detail::read_pod_le(buf, off, rec.depth_min_m) ||
-                !detail::read_pod_le(buf, off, rec.depth_max_m) ||
+            if (!detail::read_pod_le(buf, off, payload_size, rec.camera_id) ||
+                !detail::read_pod_le(buf, off, payload_size, rec.image_id) ||
+                !detail::read_pod_le(buf, off, payload_size, rec.blur_weight) ||
+                !detail::read_pod_le(buf, off, payload_size, rec.depth_min_m) ||
+                !detail::read_pod_le(buf, off, payload_size, rec.depth_max_m) ||
                 !std::isfinite(rec.blur_weight) || !std::isfinite(rec.depth_min_m) ||
                 !std::isfinite(rec.depth_max_m)) {
                 return std::unexpected("Invalid dataset metadata image scalars");
             }
             for (double& v : rec.rs_rotation) {
-                if (!detail::read_pod_le(buf, off, v) || !std::isfinite(v)) {
+                if (!detail::read_pod_le(buf, off, payload_size, v) || !std::isfinite(v)) {
                     return std::unexpected("Invalid dataset metadata motion");
                 }
             }
             for (double& v : rec.rs_velocity) {
-                if (!detail::read_pod_le(buf, off, v) || !std::isfinite(v)) {
+                if (!detail::read_pod_le(buf, off, payload_size, v) || !std::isfinite(v)) {
                     return std::unexpected("Invalid dataset metadata motion");
                 }
             }
             for (double& v : rec.rs_translation) {
-                if (!detail::read_pod_le(buf, off, v) || !std::isfinite(v)) {
+                if (!detail::read_pod_le(buf, off, payload_size, v) || !std::isfinite(v)) {
                     return std::unexpected("Invalid dataset metadata motion");
                 }
             }
@@ -275,10 +285,10 @@ namespace lfs::io {
 
         std::error_code ec;
         if (const auto parent = path.parent_path(); !parent.empty()) {
-            std::filesystem::create_directories(parent, ec);
+            lfs::core::native_fs::create_directories(parent, ec);
         }
-        std::ofstream out(path, std::ios::binary | std::ios::trunc);
-        if (!out) {
+        std::ofstream out;
+        if (!lfs::core::open_file_for_write(path, std::ios::binary | std::ios::trunc, out)) {
             return std::unexpected("Cannot write dataset metadata");
         }
         out.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(buf.size()));

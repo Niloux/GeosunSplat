@@ -22,7 +22,6 @@
 #include <format>
 #include <limits>
 #include <optional>
-#include <set>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -104,66 +103,6 @@ namespace lfs::app {
                 return std::unexpected("No export format specified");
             }
             return {};
-        }
-
-        void scale_delivery_schedule(lfs::core::param::OptimizationParameters& opt, const size_t target_iters) {
-            const size_t base_iters = opt.iterations;
-            if (base_iters == 0 || target_iters == 0) {
-                return;
-            }
-            if (target_iters == base_iters) {
-                opt.steps_scaler = 1.0f;
-                opt.image_count_scaler = 1.0f;
-                return;
-            }
-            const double ratio = static_cast<double>(target_iters) / static_cast<double>(base_iters);
-            const auto scale_step = [&](const size_t value) -> size_t {
-                if (value == base_iters) {
-                    return target_iters;
-                }
-                const long long scaled = std::llround(static_cast<double>(value) * ratio);
-                return scaled > 0 ? static_cast<size_t>(scaled) : size_t{0};
-            };
-            const auto scale_size = [&](size_t& field, const bool clamp_to_one) {
-                size_t scaled = scale_step(field);
-                if (clamp_to_one) {
-                    scaled = std::max<size_t>(1, scaled);
-                }
-                field = scaled;
-            };
-            const auto scale_nonneg_int = [&](int& field) {
-                if (field < 0) {
-                    return;
-                }
-                const size_t scaled = scale_step(static_cast<size_t>(field));
-                field = static_cast<int>(std::min<size_t>(
-                    scaled, static_cast<size_t>(std::numeric_limits<int>::max())));
-            };
-            const auto scale_list = [&](std::vector<size_t>& steps) {
-                std::set<size_t> unique;
-                for (const size_t s : steps) {
-                    if (const size_t scaled = scale_step(s); scaled > 0) {
-                        unique.insert(scaled);
-                    }
-                }
-                steps.assign(unique.begin(), unique.end());
-            };
-
-            opt.iterations = target_iters;
-            scale_size(opt.start_refine, false);
-            scale_size(opt.stop_refine, false);
-            scale_size(opt.reset_every, true);
-            scale_size(opt.refine_every, true);
-            scale_size(opt.morton_reorder_interval, false);
-            scale_size(opt.sh_degree_interval, true);
-            scale_size(opt.grow_until_iter, false);
-            scale_size(opt.color_variance_warmup_iters, false);
-            scale_nonneg_int(opt.sb_start_iter);
-            scale_nonneg_int(opt.exposure_correction_grid_start_iter);
-            scale_list(opt.eval_steps);
-            scale_list(opt.save_steps);
-            opt.steps_scaler = 1.0f;
-            opt.image_count_scaler = 1.0f;
         }
 
         [[nodiscard]] std::string delivery_help_text() {
@@ -345,15 +284,6 @@ namespace lfs::app {
         params->dataset.data_path = resolved_data_path;
         params->dataset.output_path = resolved_output_path;
         params->dataset.output_path_explicit = true;
-        {
-            std::error_code ec;
-            lfs::core::native_fs::create_directories(params->dataset.output_path, ec);
-            if (ec) {
-                return std::unexpected(std::format(
-                    "Failed to create output directory '{}'",
-                    lfs::core::path_to_utf8(params->dataset.output_path)));
-            }
-        }
 
         if (!output_name_str.empty()) {
             params->dataset.output_name = std::move(output_name_str);
@@ -374,7 +304,7 @@ namespace lfs::app {
         }
 
         if ((bundle->flags & lfs::io::SceneBundle::kFlagHasCropbox) != 0) {
-            params->cropbox = std::array<float, 6>{
+            const std::array<float, 6> box{
                 static_cast<float>(bundle->cropbox[0]),
                 static_cast<float>(bundle->cropbox[1]),
                 static_cast<float>(bundle->cropbox[2]),
@@ -382,8 +312,18 @@ namespace lfs::app {
                 static_cast<float>(bundle->cropbox[4]),
                 static_cast<float>(bundle->cropbox[5]),
             };
+            if (!(box[0] < box[3] && box[1] < box[4] && box[2] < box[5])) {
+                return std::unexpected("Invalid dataset metadata bounds");
+            }
+            params->cropbox = box;
+            if ((bundle->flags & lfs::io::SceneBundle::kFlagHasCropboxRotation) == 0) {
+                params->cropbox_rotation = std::nullopt;
+            }
         }
         if ((bundle->flags & lfs::io::SceneBundle::kFlagHasCropboxRotation) != 0) {
+            if (!params->cropbox.has_value()) {
+                return std::unexpected("Invalid dataset metadata rotation");
+            }
             params->cropbox_rotation = std::array<float, 3>{
                 static_cast<float>(bundle->cropbox_rotation[0]),
                 static_cast<float>(bundle->cropbox_rotation[1]),
@@ -400,7 +340,18 @@ namespace lfs::app {
             params->cli_iterations_set = true;
             params->cli_step_values_set = true;
         }
-        scale_delivery_schedule(params->optimization, target_iters);
+        if (target_iters == params->optimization.iterations) {
+            params->optimization.steps_scaler = 1.0f;
+            params->optimization.image_count_scaler = 1.0f;
+        } else {
+            try {
+                params->optimization.steps_scaler = 1.0f;
+                params->optimization = params->optimization.scaled_to_iterations(target_iters);
+                params->optimization.image_count_scaler = 1.0f;
+            } catch (const std::exception& e) {
+                return std::unexpected(std::format("Invalid iteration schedule: {}", e.what()));
+            }
+        }
 
         if (bundle->recommended_max_cap > 0) {
             params->optimization.max_cap = static_cast<int>(bundle->recommended_max_cap);
@@ -412,6 +363,16 @@ namespace lfs::app {
 
         if (const auto err = params->validate(); !err.empty()) {
             return std::unexpected("Invalid parameters: " + err);
+        }
+
+        {
+            std::error_code ec;
+            lfs::core::native_fs::create_directories(params->dataset.output_path, ec);
+            if (ec) {
+                return std::unexpected(std::format(
+                    "Failed to create output directory '{}'",
+                    lfs::core::path_to_utf8(params->dataset.output_path)));
+            }
         }
 
         out.mode = AppMode::HeadlessTrain;
