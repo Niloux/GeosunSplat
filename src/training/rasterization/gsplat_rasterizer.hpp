@@ -31,7 +31,8 @@ namespace lfs::training {
         ED = 2,     // Expected depth
         RGB_D = 3,  // RGB + depth
         RGB_ED = 4, // RGB + expected depth
-        RGB_D_N = 5 // RGB + accumulated depth + camera-space normals + accumulated squared depth
+        RGB_D_N = 5, // RGB + accumulated depth + camera-space normals + accumulated squared depth
+        BAND = 6     // coverage, c0, c1 of the occupancy line (mesh extraction)
     };
 
     // Forward pass context - holds raw pointers needed for backward (arena allocated)

@@ -4,26 +4,37 @@
 
 #include "app/headless_runner.hpp"
 
+#include "app/cli_parser.hpp"
 #include "app/headless_run_coordinator.hpp"
 #include "app/runtime_context.hpp"
+#include "core/checkpoint_format.hpp"
 #include "core/error.hpp"
 #include "core/logger.hpp"
+#include "core/native_fs.hpp"
 #include "core/path_utils.hpp"
 #include "core/scene.hpp"
+#include "core/splat_mesh_settings.hpp"
 #include "core/tensor.hpp"
 #include "git_version.h"
 #include "product_identity.hpp"
+#include "training/splat_mesh.hpp"
 #include "training/trainer.hpp"
 #include "training/training_setup.hpp"
 
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <chrono>
+#include <format>
 #include <fstream>
 #include <memory>
 #include <mutex>
+#include <optional>
+#include <print>
 #include <string>
+#include <string_view>
 #include <utility>
+#include <vector>
 
 namespace lfs::app {
 
@@ -208,6 +219,348 @@ namespace lfs::app {
         });
 
         teardown_and_exit(coordinator.interrupted() ? coordinator.interrupted_exit_code() : 0, true);
+    }
+
+    namespace {
+
+        constexpr std::string_view kMeshUsage =
+            "usage:\n"
+            "  GeosunSplat mesh <model.ply|model.sog|model.resume> -o <mesh.ply> -d <dataset> [options]\n"
+            "\n"
+            "Renders the model, fuses the depth into a surface and writes a vertex-colored PLY.\n"
+            "A .resume model needs no -d; a splat file does, for the camera poses and colors.\n"
+            "\n"
+            "options:\n"
+            "  -d, --data-path DIR        COLMAP dataset the model was trained on\n"
+            "  -o, --output mesh.ply      destination PLY\n"
+            "  --method NAME              adaptive (default) or uniform\n"
+            "  --voxel-size V             voxel size in scene units; 0 derives it (default 0)\n"
+            "  --iso-threshold V          adaptive solid occupancy threshold, 0-1 (default 0.4)\n"
+            "  --truncation V             half band around the surface; 0 derives it (default 0)\n"
+            "  --trunc-gradient V         widen the band by the local depth step (default 1.25)\n"
+            "  --trunc-cap V              cap of the widened band; 0 derives it (default 0)\n"
+            "  --block-voxels N           voxels per TSDF block (default 8)\n"
+            "  --fill-holes V             close holes with a shorter rim; 0 derives it (default 0)\n"
+            "  --ear-cut-holes N          ear-clip rims with fewer edges; 0 uses the fan (default 50)\n"
+            "  --full-weight-range V      views beyond this count less; 0 weighs them equally (default 1)\n"
+            "  --view-stride N            fuse every Nth view (default 1)\n"
+            "  --color-stride N           vertex colors from every Nth view (default 2)\n"
+            "  --min-views N              views a voxel needs to count as observed (default 2)\n"
+            "  --simplify-error V         surface deviation allowed when reducing faces; 0 derives it\n"
+            "  --simplify-color-weight V  color weight against surface error (default 0.2)\n"
+            "  --no-simplify-seam-thinning   keep the simplify piece seams untouched\n"
+            "  --no-reproject-vertex-colors  keep the fused vertex colors after simplifying\n"
+            "  --spurious-edge-factor V   drop faces with edges over the 95th percentile times V;\n"
+            "                             0 disables this pass (default 30)\n"
+            "  --spurious-component-factor V  drop components smaller than the 55th percentile\n"
+            "                                 edge times V; 0 disables (default 10)\n"
+            "  --no-clean-topology        skip the topology cleanup\n"
+            "  --no-clean-non-manifold    skip the last non-manifold cleanup\n"
+            "  --no-remove-spikes         keep vertices that hang off one face\n"
+            "  --no-remove-isolated-small-components  keep small isolated components\n"
+            "  --isolated-max-faces N     faces under which a component counts as small (default 150)\n"
+            "  --isolated-neighbor-radius V  how far a small component must sit from the rest, in\n"
+            "                                voxels, to be dropped (default 8)\n"
+            "  --adaptive-band-pixels V   adaptive band in pixel footprints (default 4)\n"
+            "  --max-range V              ignore surfaces no view saw from closer; 0 = no limit\n"
+            "  --render-width N           render and photo width limit (default 1600)\n"
+            "  --from-mesh mesh.ply       use this mesh instead of extracting one\n"
+            "  -h, --help\n";
+
+        struct MeshCommandOptions {
+            lfs::core::SplatMeshSettings settings;
+            std::string model;
+            std::string output;
+            std::vector<std::string> forwarded;
+        };
+
+        std::optional<std::string> forwarded_value(const std::vector<std::string>& args,
+                                                   const std::string_view short_name,
+                                                   const std::string_view long_name) {
+            for (size_t i = 0; i < args.size(); ++i) {
+                if (args[i] == short_name || args[i] == long_name) {
+                    if (i + 1 < args.size())
+                        return args[i + 1];
+                } else if (args[i].starts_with(std::string(long_name) + "=")) {
+                    return args[i].substr(long_name.size() + 1);
+                }
+            }
+            return std::nullopt;
+        }
+
+        bool parse_mesh_command(int argc, const char* const* argv, MeshCommandOptions& options, std::string& error) {
+            if (argc < 3) {
+                error = "mesh needs a model file";
+                return false;
+            }
+            std::vector<std::string> args(argv + 2, argv + argc);
+            if (args.front() == "-h" || args.front() == "--help") {
+                error = {};
+                return false;
+            }
+            options.model = args.front();
+            if (options.model.starts_with('-')) {
+                error = "mesh: the model file comes first";
+                return false;
+            }
+            // Tier A writes vertex colors only; the texture bake stays off.
+            options.settings.bake_texture = false;
+
+            for (size_t i = 1; i < args.size(); ++i) {
+                std::string flag = args[i];
+                std::optional<std::string> inline_value;
+                if (const auto equals = flag.find('='); flag.starts_with("--") && equals != std::string::npos) {
+                    inline_value = flag.substr(equals + 1);
+                    flag.resize(equals);
+                }
+                const auto value = [&]() -> std::string {
+                    if (inline_value)
+                        return *inline_value;
+                    if (i + 1 >= args.size())
+                        throw std::invalid_argument(flag + " needs a value");
+                    return args[++i];
+                };
+                try {
+                    if (flag == "--voxel-size") {
+                        options.settings.voxel_size = std::stof(value());
+                    } else if (flag == "--truncation") {
+                        options.settings.truncation = std::stof(value());
+                    } else if (flag == "--fill-holes") {
+                        options.settings.fill_hole_perimeter = std::stof(value());
+                    } else if (flag == "--full-weight-range") {
+                        options.settings.full_weight_range = std::stof(value());
+                    } else if (flag == "--view-stride") {
+                        options.settings.view_stride = std::max(1, std::stoi(value()));
+                    } else if (flag == "--color-stride") {
+                        options.settings.color_stride = std::max(1, std::stoi(value()));
+                    } else if (flag == "--min-views") {
+                        options.settings.min_views = std::max(1, std::stoi(value()));
+                    } else if (flag == "--simplify-error") {
+                        options.settings.simplify_error = std::stof(value());
+                    } else if (flag == "--iso-threshold") {
+                        options.settings.iso_threshold = std::clamp(std::stof(value()), 0.01f, 0.99f);
+                    } else if (flag == "--trunc-gradient") {
+                        options.settings.trunc_gradient = std::max(0.0f, std::stof(value()));
+                    } else if (flag == "--trunc-cap") {
+                        options.settings.trunc_cap = std::max(0.0f, std::stof(value()));
+                    } else if (flag == "--block-voxels") {
+                        options.settings.block_voxels = std::clamp(std::stoi(value()), 2, 32);
+                    } else if (flag == "--ear-cut-holes") {
+                        options.settings.ear_cut_holes = std::max(0, std::stoi(value()));
+                    } else if (flag == "--simplify-color-weight") {
+                        options.settings.simplify_color_weight = std::max(0.0f, std::stof(value()));
+                    } else if (flag == "--spurious-edge-factor") {
+                        options.settings.spurious_edge_factor = std::max(0.0f, std::stof(value()));
+                    } else if (flag == "--spurious-component-factor") {
+                        options.settings.spurious_component_factor = std::max(0.0f, std::stof(value()));
+                    } else if (flag == "--isolated-max-faces") {
+                        options.settings.isolated_component_max_faces = std::max(0, std::stoi(value()));
+                    } else if (flag == "--isolated-neighbor-radius") {
+                        options.settings.isolated_component_neighbor_radius = std::max(0.0f, std::stof(value()));
+                    } else if (flag == "--adaptive-band-pixels") {
+                        options.settings.adaptive_band_pixels = std::max(0.0f, std::stof(value()));
+                    } else if (flag == "--no-simplify-seam-thinning") {
+                        options.settings.simplify_seam_thinning = false;
+                    } else if (flag == "--no-reproject-vertex-colors") {
+                        options.settings.reproject_vertex_colors = false;
+                    } else if (flag == "--no-clean-topology") {
+                        options.settings.clean_topology = false;
+                    } else if (flag == "--no-clean-non-manifold") {
+                        options.settings.clean_non_manifold = false;
+                    } else if (flag == "--no-remove-spikes") {
+                        options.settings.remove_spikes = false;
+                    } else if (flag == "--no-remove-isolated-small-components") {
+                        options.settings.remove_isolated_small_components = 0;
+                    } else if (flag == "--max-range") {
+                        options.settings.max_range = std::stof(value());
+                    } else if (flag == "--render-width") {
+                        options.settings.max_width = std::max(1, std::stoi(value()));
+                    } else if (flag == "--from-mesh") {
+                        options.settings.from_mesh = value();
+                    } else if (flag == "--method") {
+                        const std::string method = value();
+                        if (method == "uniform")
+                            options.settings.surface_method = lfs::core::SurfaceMethod::Uniform;
+                        else if (method == "adaptive")
+                            options.settings.surface_method = lfs::core::SurfaceMethod::Adaptive;
+                        else
+                            throw std::invalid_argument("--method must be adaptive or uniform");
+                    } else if (flag == "-o" || flag == "--output" || flag == "--output-path") {
+                        options.output = value();
+                    } else if (flag == "--no-texture") {
+                        options.settings.bake_texture = false;
+                    } else {
+                        options.forwarded.push_back(args[i]);
+                        if (inline_value)
+                            options.forwarded.back() += "=" + *inline_value;
+                    }
+                } catch (const std::exception& e) {
+                    error = std::format("mesh: invalid {}: {}", flag, e.what());
+                    return false;
+                }
+            }
+
+            if (options.output.empty() || lfs::core::path_to_utf8(lfs::core::utf8_to_path(options.output).extension()) != ".ply") {
+                error = "mesh needs -o <mesh.ply>";
+                return false;
+            }
+            return true;
+        }
+
+        bool is_checkpoint_model(const std::string& model) {
+            return lfs::core::path_to_utf8(lfs::core::utf8_to_path(model).extension()) == ".resume";
+        }
+
+        int run_headless_mesh(std::unique_ptr<lfs::core::param::TrainingParameters> params,
+                              const lfs::core::SplatMeshSettings& settings,
+                              const bool checkpoint,
+                              const int min_sm) {
+            params->optimization.headless = true;
+            apply_process_tuning();
+            if (const auto gpu = preflight_gpu(min_sm); !gpu.ok) {
+                LOG_ERROR("{}", gpu.error);
+                teardown_and_exit(1, false);
+            }
+            install_image_loader(params->dataset.loading_params.use_cpu_memory);
+            initialize_training_runtime();
+
+            lfs::core::Scene scene;
+            if (const auto result = lfs::training::loadTrainingDataIntoScene(*params, scene); !result) {
+                LOG_ERROR("Failed to load training data: {}", result.error());
+                teardown_and_exit(1, false);
+            }
+            if (!checkpoint) {
+                if (const auto result = lfs::training::initializeTrainingModel(*params, scene); !result) {
+                    LOG_ERROR("Failed to load the model: {}", result.error());
+                    teardown_and_exit(1, false);
+                }
+            }
+
+            auto trainer = std::make_unique<lfs::training::Trainer>(scene);
+            if (const auto result = trainer->initialize(*params); !result) {
+                LOG_ERROR("Failed to initialize trainer: {}", result.error());
+                trainer->shutdown();
+                static_cast<void>(trainer.release());
+                teardown_and_exit(1, false);
+            }
+            if (checkpoint) {
+                if (const auto loaded = trainer->load_checkpoint(*params->resume_checkpoint); !loaded) {
+                    LOG_ERROR("Failed to restore checkpoint state: {}", loaded.error());
+                    trainer->shutdown();
+                    static_cast<void>(trainer.release());
+                    teardown_and_exit(1, false);
+                }
+            } else {
+                auto& model = trainer->get_strategy_mutable().get_model();
+                model.set_active_sh_degree(model.get_max_sh_degree());
+            }
+
+            const auto& dataset = trainer->train_dataset();
+            std::vector<lfs::core::Camera*> cameras;
+            if (dataset) {
+                cameras.reserve(dataset->size());
+                for (size_t i = 0; i < dataset->size(); ++i)
+                    cameras.push_back(dataset->get_camera(i));
+            }
+            if (cameras.empty()) {
+                LOG_ERROR("The dataset has no cameras; the mesh needs the views the model was trained on");
+                trainer->shutdown();
+                static_cast<void>(trainer.release());
+                teardown_and_exit(1, false);
+            }
+
+            const auto progress = [](const float value, const std::string& stage) {
+                LOG_INFO("Mesh: {:>5.1f}%  {}", static_cast<double>(value) * 100.0, stage);
+                return true;
+            };
+            std::optional<lfs::training::SplatMesh> mesh;
+            try {
+                const bool appearance_known = checkpoint && trainer->hasPPISP();
+                mesh = lfs::training::extract_splat_mesh(
+                    trainer->get_strategy_mutable().get_model(), cameras, settings, {},
+                    progress, appearance_known ? trainer->getPPISP() : nullptr,
+                    params->mesh_output.parent_path());
+            } catch (const std::exception& e) {
+                LOG_ERROR("Mesh extraction failed: {}", e.what());
+                trainer->shutdown();
+                static_cast<void>(trainer.release());
+                teardown_and_exit(1, false);
+            }
+
+            std::error_code ec;
+            const auto parent = params->mesh_output.parent_path();
+            if (!parent.empty())
+                lfs::core::native_fs::create_directories(parent, ec);
+            lfs::training::write_splat_mesh_ply(*mesh, params->mesh_output);
+            LOG_INFO("Mesh written to {}: {} vertices, {} faces, {} views, {}s",
+                     lfs::core::path_to_utf8(params->mesh_output), mesh->vertices.size(), mesh->faces.size(), mesh->views,
+                     mesh->seconds_render + mesh->seconds_fusion + mesh->seconds_extract +
+                         mesh->seconds_color + mesh->seconds_simplify);
+            trainer->shutdown();
+            static_cast<void>(trainer.release());
+            teardown_and_exit(0, true);
+        }
+
+    } // namespace
+
+    int run_mesh_command(const int argc, const char* const* argv, const int min_sm) {
+        if (argc >= 3 && (std::string_view(argv[2]) == "-h" || std::string_view(argv[2]) == "--help")) {
+            std::print("{}", kMeshUsage);
+            return 0;
+        }
+
+        MeshCommandOptions options;
+        std::string error;
+        if (!parse_mesh_command(argc, argv, options, error)) {
+            if (!error.empty())
+                std::print(stderr, "Error: {}\n\n{}", error, kMeshUsage);
+            return error.empty() ? 0 : 1;
+        }
+        const auto output_path = lfs::core::utf8_to_path(options.output);
+        const auto output_absolute = std::filesystem::absolute(output_path);
+        const bool checkpoint = is_checkpoint_model(options.model);
+
+        std::unique_ptr<lfs::core::param::TrainingParameters> params;
+        if (checkpoint) {
+            auto checkpoint_params = lfs::core::load_checkpoint_params(lfs::core::utf8_to_path(options.model));
+            if (!checkpoint_params) {
+                LOG_ERROR("Failed to read checkpoint parameters: {}", checkpoint_params.error());
+                return 1;
+            }
+            params = std::make_unique<lfs::core::param::TrainingParameters>(std::move(*checkpoint_params));
+            if (const auto data = forwarded_value(options.forwarded, "-d", "--data-path")) {
+                params->dataset.data_path = lfs::core::utf8_to_path(*data);
+            }
+            if (params->dataset.data_path.empty()) {
+                LOG_ERROR("A .resume checkpoint without a dataset path needs -d <dataset>");
+                return 1;
+            }
+            params->resume_checkpoint = lfs::core::utf8_to_path(options.model);
+            params->dataset.output_path = output_absolute.parent_path();
+        } else {
+            std::vector<std::string> training_args{
+                argv[0], "--headless", "--init", options.model,
+                "-o", lfs::core::path_to_utf8(output_absolute.parent_path())};
+            training_args.insert(training_args.end(), options.forwarded.begin(), options.forwarded.end());
+            std::vector<const char*> training_argv;
+            training_argv.reserve(training_args.size());
+            for (const auto& arg : training_args)
+                training_argv.push_back(arg.c_str());
+            auto parsed = lfs::app::parse_cli(static_cast<int>(training_argv.size()), training_argv.data(), false);
+            if (!parsed) {
+                LOG_ERROR("{}", parsed.error());
+                return 1;
+            }
+            if (parsed->mode != AppMode::HeadlessTrain) {
+                LOG_ERROR("mesh needs a dataset and a model file");
+                return 1;
+            }
+            params = std::move(parsed->params);
+        }
+
+        params->mesh_settings = options.settings;
+        params->mesh_output = output_absolute;
+        return run_headless_mesh(std::move(params), options.settings, checkpoint, min_sm);
     }
 
 } // namespace lfs::app

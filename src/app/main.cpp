@@ -54,6 +54,9 @@ int main(int argc, char* argv[]) {
     if (argc > 1 && std::string_view(argv[1]) == "partition-train") {
         return lfs::app::run_partition_training(argc, argv);
     }
+    if (argc > 1 && std::string_view(argv[1]) == "mesh") {
+        return lfs::app::run_mesh_command(argc, argv, GSPLAT_MIN_SM);
+    }
 
     auto cli_res = lfs::app::parse_cli(argc, argv, gui_available);
     if (!cli_res) {

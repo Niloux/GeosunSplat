@@ -23,6 +23,8 @@ add_library(gsplat_gui STATIC
     image_compare.cpp
     log_drawer.hpp
     log_drawer.cpp
+    mesh_flow.hpp
+    mesh_flow.cpp
     nav_camera.hpp
     nav_camera.cpp
     params_panel.hpp

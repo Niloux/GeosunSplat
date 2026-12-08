@@ -123,10 +123,10 @@ void visit_camera_tracks(const std::vector<int64_t>& beg, const std::vector<int3
     }
 }
 
-spirula::graph::WeightedGraph camera_graph_of(const std::vector<int64_t>& beg,
+part::graph::WeightedGraph camera_graph_of(const std::vector<int64_t>& beg,
                                               const std::vector<int32_t>& frame, size_t n_frames,
                                               const std::atomic<bool>* cancel = nullptr) {
-    spirula::graph::EdgeAccumulator acc;
+    part::graph::EdgeAccumulator acc;
     acc.reserve(std::min<size_t>(frame.size(), 1u << 20));
     visit_camera_tracks(beg, frame, cancel, [&](const uint32_t* sampled, size_t n) {
         for (size_t a = 0; a < n; a++)
@@ -251,7 +251,7 @@ std::vector<int32_t> own_points(const Dataset& ds, const Covisibility& cov,
             }
         }
     const auto& frames = shared_rows ? cov.frame : frame_storage;
-    const spirula::graph::WeightedGraph& g = cov.cameras;
+    const part::graph::WeightedGraph& g = cov.cameras;
     std::vector<uint32_t> cam_adj = g.adj;
     for (size_t c = 0; c < g.n(); c++)
         std::sort(cam_adj.begin() + g.offs[c], cam_adj.begin() + g.offs[c + 1]);
@@ -419,7 +419,7 @@ Visibility visibility_of(const Dataset& ds, const Covisibility& cov,
             for (int64_t k = v.pbeg[(size_t)j]; k < v.pbeg[(size_t)j + 1]; k++)
                 v.pw[(size_t)k] = v.cw[(size_t)fill[(size_t)v.pcam[(size_t)k]]++];
     }
-    const spirula::graph::WeightedGraph& g = cov.cameras;
+    const part::graph::WeightedGraph& g = cov.cameras;
     std::vector<uint32_t> cam_adj = g.adj;
     for (size_t c = 0; c < g.n(); c++)
         std::sort(cam_adj.begin() + g.offs[c], cam_adj.begin() + g.offs[c + 1]);
@@ -486,11 +486,11 @@ std::vector<int32_t> patch_points(const Visibility& v, int32_t& n_patch) {
     return patch;
 }
 
-spirula::graph::WeightedGraph joint_graph(const Visibility& v, const std::vector<int32_t>& patch,
+part::graph::WeightedGraph joint_graph(const Visibility& v, const std::vector<int32_t>& patch,
                                           int32_t n_patch, int64_t n_cam, double lambda) {
     constexpr int kNb = Visibility::kNb;
     const int64_t n = (int64_t)v.pbeg.size() - 1;
-    spirula::graph::EdgeAccumulator acc;
+    part::graph::EdgeAccumulator acc;
     acc.reserve((size_t)v.pcam.size() + (size_t)n * 4);
     for (int64_t j = 0; j < n; j++) {
         const uint32_t pn = (uint32_t)(n_cam + patch[(size_t)j]);
@@ -581,12 +581,12 @@ int absorb_tiny_parts(std::vector<int32_t>& home, std::vector<int32_t>& own,
     return renumber_parts(home, own);
 }
 
-void account_for_disconnected_parts(const spirula::graph::WeightedGraph& g,
-                                    spirula::graph::LabelCutOptions& options) {
+void account_for_disconnected_parts(const part::graph::WeightedGraph& g,
+                                    part::graph::LabelCutOptions& options) {
     if (!options.parts) return;
     std::vector<uint32_t> all((size_t)g.n());
     std::iota(all.begin(), all.end(), 0u);
-    const auto components = spirula::graph::connected_components(g, all);
+    const auto components = part::graph::connected_components(g, all);
     size_t tiny = 0;
     for (const auto& component : components) {
         double cameras = 0;
@@ -872,7 +872,7 @@ void covisibility_from_proximity(const Dataset& ds, const PartitionOptions& opt,
         }
     });
     stop_if(cancel);
-    spirula::graph::EdgeAccumulator acc;
+    part::graph::EdgeAccumulator acc;
     for (int64_t i = 0; i < n; i++)
         for (const auto& [d2, j] : nearest[(size_t)i]) {
             double cosang = 0;
@@ -1004,7 +1004,7 @@ ScenePartition partition_scene(const Dataset& ds, const Covisibility& cov,
         for (float w : vis.pw) vote_mass += w;
         for (float a : vis.nw) nb_mass += a;
         const double lambda = nb_mass > 0 ? kSmooth * vote_mass / nb_mass : 0.0;
-        const spirula::graph::WeightedGraph joint = joint_graph(vis, patch, n_patch, n_cam, lambda);
+        const part::graph::WeightedGraph joint = joint_graph(vis, patch, n_patch, n_cam, lambda);
         std::vector<double> cost((size_t)joint.n(), 1e-9);
         std::fill(cost.begin(), cost.begin() + (std::ptrdiff_t)n_cam, 1.0);
 
@@ -1012,7 +1012,7 @@ ScenePartition partition_scene(const Dataset& ds, const Covisibility& cov,
         std::vector<double> share;
         std::vector<int64_t> hits;
         for (int attempt = 0; attempt < 6; attempt++) {
-            spirula::graph::LabelCutOptions co;
+            part::graph::LabelCutOptions co;
             co.parts = opt.parts > 0 ? (size_t)opt.parts : 0;
             co.leaf_max = leaf;
             co.min_part = 2;
@@ -1020,7 +1020,7 @@ ScenePartition partition_scene(const Dataset& ds, const Covisibility& cov,
             co.min_final = (size_t)min_final;
             co.cancel = cancel;
             account_for_disconnected_parts(joint, co);
-            const std::vector<int32_t> label = spirula::graph::cut_labels(joint, co);
+            const std::vector<int32_t> label = part::graph::cut_labels(joint, co);
             stop_if(cancel);
             p.frame_label.assign(label.begin(), label.begin() + (std::ptrdiff_t)n_cam);
             own.resize(pick.size());
@@ -1064,14 +1064,14 @@ ScenePartition partition_scene(const Dataset& ds, const Covisibility& cov,
         absorb_tiny_parts(p.frame_label, own, p.frame_centers, min_final);
         p.num_parts = renumber_parts(p.frame_label, own);
     } else {
-        spirula::graph::LabelCutOptions co;
+        part::graph::LabelCutOptions co;
         co.parts = opt.parts > 0 ? (size_t)opt.parts : 0;
         co.leaf_max = (double)std::max(1, opt.max_images);
         co.min_part = 2;
         co.min_final = (size_t)std::max<int64_t>(2, n_cam / 50);
         co.cancel = cancel;
         account_for_disconnected_parts(cov.cameras, co);
-        p.frame_label = spirula::graph::cut_labels(cov.cameras, co);
+        p.frame_label = part::graph::cut_labels(cov.cameras, co);
         stop_if(cancel);
 
         int n_parts = 0;
@@ -1127,10 +1127,10 @@ ScenePartition partition_scene(const Dataset& ds, const Covisibility& cov,
             std::vector<uint32_t> nodes;
             for (int64_t i = 0; i < n_cam; i++)
                 if (p.frame_label[(size_t)i] == k) nodes.push_back((uint32_t)i);
-            p.core_pieces[(size_t)k] = (int32_t)spirula::graph::connected_components(cov.cameras, nodes).size();
+            p.core_pieces[(size_t)k] = (int32_t)part::graph::connected_components(cov.cameras, nodes).size();
         }
         double total = 0, cut = 0;
-        const spirula::graph::WeightedGraph& g = cov.cameras;
+        const part::graph::WeightedGraph& g = cov.cameras;
         for (uint32_t i = 0; i < g.n(); i++)
             for (uint32_t k = g.offs[i]; k < g.offs[i + 1]; k++) {
                 total += g.w[k];
@@ -1213,7 +1213,7 @@ ScenePartition partition_scene(const Dataset& ds, const Covisibility& cov,
             }
         }
     } else {
-        const spirula::graph::WeightedGraph& g = cov.cameras;
+        const part::graph::WeightedGraph& g = cov.cameras;
         for (uint32_t c = 0; c < g.n(); c++) {
             std::vector<double> into((size_t)p.num_parts, 0.0);
             double total = 0;

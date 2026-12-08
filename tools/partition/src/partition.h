@@ -43,7 +43,7 @@ struct Covisibility {
     std::vector<int64_t> beg;       // [num_rows + 1]
     std::vector<int32_t> frame;     // frame indices per row
     std::vector<int32_t> point_row; // per point, its row (projection only)
-    spirula::graph::WeightedGraph cameras;
+    part::graph::WeightedGraph cameras;
     bool camera_graph_built = true;
     CovisibilitySource source = CovisibilitySource::Proximity;
 

@@ -1,3 +1,7 @@
+/* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
+ *
+ * SPDX-License-Identifier: GPL-3.0-or-later */
+
 #pragma once
 
 // Spectral partitioning of a weighted undirected graph: connected components,
@@ -14,7 +18,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace spirula {
+namespace part {
 namespace graph {
 
 // Undirected weighted graph in CSR form.
@@ -524,4 +528,4 @@ inline std::vector<int32_t> cut_labels(const WeightedGraph& g, const LabelCutOpt
 }
 
 }  // namespace graph
-}  // namespace spirula
+}  // namespace part

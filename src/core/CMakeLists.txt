@@ -83,6 +83,7 @@ set(CORE_SOURCES
         cuda_version.cpp
         image_io.cpp
         image_codecs.cpp
+        host_metrics.cpp
         mapped_file.cpp
         optimization_properties.cpp
         parameters.cpp

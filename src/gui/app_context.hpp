@@ -7,6 +7,7 @@
 #include "cuda_renderer.hpp"
 #include "d3d11_host.hpp"
 #include "image_compare.hpp"
+#include "mesh_flow.hpp"
 #include "nav_camera.hpp"
 #include "params_panel.hpp"
 #include "partition_flow.hpp"
@@ -71,6 +72,7 @@ namespace lfs::gui {
         bool gizmo_click_captured = false;
 
         PartitionFlow partition_flow;
+        MeshFlow mesh_flow;
 
         struct ExportModalState {
             bool open_requested = false;

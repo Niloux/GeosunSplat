@@ -14,7 +14,6 @@ add_library(gsplat_partition STATIC
 target_include_directories(gsplat_partition
     PUBLIC
         ${CMAKE_CURRENT_SOURCE_DIR}/src
-        ${CMAKE_CURRENT_SOURCE_DIR}/third_party/spirula
     PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/third_party/stb
 )
