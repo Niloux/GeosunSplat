@@ -287,6 +287,15 @@ namespace lfs::gui {
                     ImGui::SetTooltip("重置训练状态并重新加载数据集");
                 ImGui::EndDisabled();
 
+                ImGui::Spacing();
+                ImGui::BeginDisabled(ctx.partition_flow.active());
+                if (theme::iconTextButton("分块训练", theme::IconType::Layers, ImVec2(card_w, 0.0f))) {
+                    ctx.partition_flow.setOpen(true);
+                }
+                ImGui::EndDisabled();
+                if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal))
+                    ImGui::SetTooltip("把数据集按相机分区，逐块训练后合并；相机模型与 mask 保持不变");
+
                 // 2x2 KPI Tile Grid
                 const float kpi_gap = ui_style.ItemSpacing.x * 0.75f;
                 const float tile_w = (card_w - kpi_gap) * 0.5f;

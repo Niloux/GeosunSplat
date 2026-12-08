@@ -1,0 +1,101 @@
+#pragma once
+
+// Scene partition, ported from spirula-studio's data/ScenePartition.{h,cpp},
+// VoronoiPartition.h and core/GraphCut.h. It decides who sees what (tracks,
+// projection, or camera proximity), cuts the joint camera/point visibility
+// graph into parts under an image cap, gives each part the space its points
+// own (a LabelField), and the ring of outside cameras it borrows.
+
+#include "camera.h"
+#include "colmap.h"
+#include "graph_cut.h"
+#include "label_field.h"
+
+#include <atomic>
+#include <functional>
+#include <memory>
+
+namespace part {
+
+enum class CovisibilitySource { Auto = 0, Tracks, Projection, Proximity };
+const char* covisibility_source_name(CovisibilitySource s);
+bool covisibility_source_from_name(const std::string& s, CovisibilitySource& out);
+
+enum class PartitionMethod { Graph = 0, ViewGraph, Voronoi };
+const char* partition_method_name(PartitionMethod m);
+bool partition_method_from_name(const std::string& s, PartitionMethod& out);
+
+struct PartitionOptions {
+    PartitionMethod method = PartitionMethod::ViewGraph;
+    int parts = 0;
+    int max_images = 600;
+    float ring_fraction = 0.1f;
+    int ring_min_points = 20;
+    float outside_seed_fraction = 0.2f;
+    int max_seeds = 1000000;
+    CovisibilitySource source = CovisibilitySource::Auto;
+    int max_projected_points = 200000;
+    float projection_depth_slack = 0.0f;
+    int proximity_neighbours = 8;
+};
+
+struct Covisibility {
+    std::vector<int64_t> beg;       // [num_rows + 1]
+    std::vector<int32_t> frame;     // frame indices per row
+    std::vector<int32_t> point_row; // per point, its row (projection only)
+    spirula::graph::WeightedGraph cameras;
+    bool camera_graph_built = true;
+    CovisibilitySource source = CovisibilitySource::Proximity;
+
+    int64_t num_points() const {
+        if (!point_row.empty()) return (int64_t)point_row.size();
+        return beg.empty() ? 0 : (int64_t)beg.size() - 1;
+    }
+    int64_t begin(int64_t i) const {
+        return beg[(size_t)(point_row.empty() ? i : point_row[(size_t)i])];
+    }
+    int64_t end(int64_t i) const {
+        return beg[(size_t)(point_row.empty() ? i : point_row[(size_t)i]) + 1];
+    }
+    bool has_tracks() const { return !frame.empty(); }
+};
+
+using PartitionLog = std::function<void(const std::string&)>;
+
+struct ScenePartition {
+    int num_parts = 0;
+    CovisibilitySource source = CovisibilitySource::Proximity;
+    PartitionOptions options;
+    std::vector<std::string> frame_names;      // leaf/relative names
+    std::vector<int32_t> frame_label;
+    std::vector<std::vector<int32_t>> ring;
+    std::vector<int32_t> point_label;
+    std::vector<std::vector<int64_t>> part_points;
+    std::shared_ptr<LabelField> field;
+    std::vector<float> frame_centers;
+    std::vector<int32_t> core_pieces;
+    double cut_fraction = 0.0;
+    std::vector<float> view_share;
+
+    bool empty() const { return num_parts == 0; }
+    std::vector<int32_t> frames_of(int part) const;
+    int64_t core_count(int part) const;
+};
+
+Covisibility build_covisibility(const Dataset& ds, const PartitionOptions& opt,
+                                const PartitionLog& log = {},
+                                const std::atomic<bool>* cancel = nullptr);
+
+bool tracks_usable(const Dataset& ds);
+
+ScenePartition partition_scene(const Dataset& ds, const Covisibility& cov,
+                               const PartitionOptions& opt,
+                               const PartitionLog& log = {},
+                               const std::atomic<bool>* cancel = nullptr);
+
+// partition.json beside <stem>.bin, the same format spirula writes.
+void write_partition(const ScenePartition& p, const std::string& json_path,
+                     const std::string& dataset);
+ScenePartition read_partition(const std::string& json_path, std::string* dataset = nullptr);
+
+}  // namespace part

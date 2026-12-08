@@ -9,6 +9,7 @@
 #include "image_compare.hpp"
 #include "nav_camera.hpp"
 #include "params_panel.hpp"
+#include "partition_flow.hpp"
 #include "theme.hpp"
 #include "ui_state.hpp"
 #include "viewport_bridge.hpp"
@@ -68,6 +69,8 @@ namespace lfs::gui {
         bool show_hud = true;
         bool show_shortcuts_modal = false;
         bool gizmo_click_captured = false;
+
+        PartitionFlow partition_flow;
 
         struct ExportModalState {
             bool open_requested = false;

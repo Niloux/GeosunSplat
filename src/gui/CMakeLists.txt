@@ -27,6 +27,8 @@ add_library(gsplat_gui STATIC
     nav_camera.cpp
     params_panel.hpp
     params_panel.cpp
+    partition_flow.hpp
+    partition_flow.cpp
     sidebar_panel.hpp
     sidebar_panel.cpp
     status_bar.hpp
