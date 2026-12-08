@@ -4,12 +4,15 @@
 #include "rolling_shutter.hpp"
 #include "core/native_fs.hpp"
 #include "core/path_utils.hpp"
+#include "io/scene_bundle.hpp"
 #include <algorithm>
 #include <cmath>
 #include <format>
+#ifndef GSPLAT_DELIVERY_MODE
 #include <fstream>
 #include <nlohmann/json.hpp>
 #include <sstream>
+#endif
 
 namespace lfs::training {
 
@@ -19,6 +22,7 @@ namespace lfs::training {
         constexpr double MAX_READOUT = 0.05;
         constexpr double TRANSLATION_TOLERANCE = 1e-8;
 
+#ifndef GSPLAT_DELIVERY_MODE
         struct ParseError {
             std::string message;
         };
@@ -55,6 +59,58 @@ namespace lfs::training {
                 out[k] = v[k].get<double>();
             }
             return out;
+        }
+#endif
+
+        [[nodiscard]] std::expected<std::optional<RollingShutterTable>, std::string> read_rolling_shutter_bundle(
+            const std::filesystem::path& dataset) {
+            const auto bundle_path = dataset / "scene.dat";
+            std::error_code ec;
+            if (!core::native_fs::is_regular_file(bundle_path, ec)) {
+                return std::nullopt;
+            }
+            const auto bundle = lfs::io::read_scene_bundle(bundle_path);
+            if (!bundle) {
+                return std::unexpected(bundle.error());
+            }
+            if ((bundle->flags & lfs::io::SceneBundle::kFlagHasRollingShutter) == 0) {
+                return std::nullopt;
+            }
+            RollingShutterTable table;
+            table.readout_rows = (bundle->flags & lfs::io::SceneBundle::kFlagRsReadoutRows) != 0;
+            for (const auto& cam : bundle->rs_cameras) {
+                if (!std::isfinite(cam.readout_s) || std::abs(cam.readout_s) > MAX_READOUT) {
+                    return std::unexpected("Invalid shutter readout metadata");
+                }
+                if (!table.readout_s.emplace(cam.camera_id, cam.readout_s).second) {
+                    return std::unexpected("Duplicate shutter camera metadata");
+                }
+            }
+            for (const auto& rec : bundle->images) {
+                RollingShutterTable::Image img;
+                img.camera_id = rec.camera_id;
+                if (!table.readout_s.contains(img.camera_id)) {
+                    return std::unexpected("Unknown camera in shutter metadata");
+                }
+                for (int k = 0; k < 3; ++k) {
+                    if (!std::isfinite(rec.rs_rotation[k]) ||
+                        !std::isfinite(rec.rs_velocity[k]) ||
+                        !std::isfinite(rec.rs_translation[k]) ||
+                        std::abs(rec.rs_rotation[k]) > MAX_ROTATION) {
+                        return std::unexpected("Invalid shutter motion value");
+                    }
+                }
+                img.rotation = rec.rs_rotation;
+                img.velocity = rec.rs_velocity;
+                img.translation = rec.rs_translation;
+                if (!table.images.emplace(rec.name, img).second) {
+                    return std::unexpected("Duplicate image in shutter metadata");
+                }
+            }
+            if (table.images.empty() || table.readout_s.empty()) {
+                return std::unexpected("Empty shutter metadata");
+            }
+            return std::optional<RollingShutterTable>(std::move(table));
         }
 
         using Mat3 = std::array<double, 9>;
@@ -115,6 +171,10 @@ namespace lfs::training {
     } // namespace
 
     std::expected<RollingShutterTable, std::string> parse_rolling_shutter(const std::string_view json_text) {
+#ifdef GSPLAT_DELIVERY_MODE
+        (void)json_text;
+        return std::unexpected("Unsupported shutter format");
+#else
         try {
             const auto j = nlohmann::json::parse(json_text);
             // GeosunPre's sidecar carries no version or model field: the camera model is fixed
@@ -171,16 +231,20 @@ namespace lfs::training {
         } catch (const std::exception& e) {
             return std::unexpected(std::format("{}: {}", ROLLING_SHUTTER_SIDECAR, e.what()));
         }
+#endif
     }
 
     std::expected<std::optional<RollingShutterTable>, std::string> read_rolling_shutter(
         const std::filesystem::path& dataset) {
         if (dataset.empty())
             return std::nullopt;
+#ifdef GSPLAT_DELIVERY_MODE
+        return read_rolling_shutter_bundle(dataset);
+#else
         const auto path = dataset / ROLLING_SHUTTER_SIDECAR;
         std::error_code ec;
         if (!core::native_fs::is_regular_file(path, ec))
-            return std::nullopt;
+            return read_rolling_shutter_bundle(dataset);
         std::ifstream file;
         if (!core::open_file_for_read(path, std::ios::binary, file))
             return std::unexpected(std::format("Cannot read '{}'", core::path_to_utf8(path)));
@@ -190,30 +254,36 @@ namespace lfs::training {
         if (!table)
             return std::unexpected(table.error());
         return std::optional<RollingShutterTable>(std::move(*table));
+#endif
     }
 
     std::expected<void, std::string> attach_rolling_shutter(
         const RollingShutterTable& table, const std::span<const std::shared_ptr<core::Camera>> cameras) {
+#ifdef GSPLAT_DELIVERY_MODE
+        constexpr const char* kShutterSourceLabel = "dataset shutter metadata";
+#else
+        const char* const kShutterSourceLabel = ROLLING_SHUTTER_SIDECAR;
+#endif
         for (const auto& camera : cameras) {
             if (!camera)
                 continue;
             const auto found = table.images.find(camera->image_name());
             if (found == table.images.end())
                 return std::unexpected(std::format("{} has no entry for image '{}'",
-                                                   ROLLING_SHUTTER_SIDECAR, camera->image_name()));
+                                                   kShutterSourceLabel, camera->image_name()));
             const auto& image = found->second;
             if (image.camera_id >= 0 && image.camera_id != camera->camera_id())
                 return std::unexpected(std::format("{}: image '{}' belongs to camera {} but COLMAP says {}",
-                                                   ROLLING_SHUTTER_SIDECAR, camera->image_name(),
+                                                   kShutterSourceLabel, camera->image_name(),
                                                    image.camera_id, camera->camera_id()));
             const auto readout = table.readout_s.find(camera->camera_id());
             if (readout == table.readout_s.end())
                 return std::unexpected(std::format("{} has no readout time for camera {}",
-                                                   ROLLING_SHUTTER_SIDECAR, camera->camera_id()));
+                                                   kShutterSourceLabel, camera->camera_id()));
             for (int k = 0; k < 3; ++k) {
                 if (std::abs(image.translation[k] - readout->second * image.velocity[k]) > TRANSLATION_TOLERANCE)
-                    return std::unexpected(std::format("{}: translation_m of image '{}' differs from readout_s * velocity_m_s",
-                                                       ROLLING_SHUTTER_SIDECAR, camera->image_name()));
+                    return std::unexpected(std::format("{}: translation differs from readout * velocity for '{}'",
+                                                       kShutterSourceLabel, camera->image_name()));
             }
             core::RollingShutterMotion motion;
             motion.readout_rows = table.readout_rows;

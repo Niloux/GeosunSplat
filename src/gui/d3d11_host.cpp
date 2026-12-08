@@ -292,6 +292,14 @@ namespace lfs::gui {
         wc_.style = CS_CLASSDC;
         wc_.lpfnWndProc = &D3D11Host::wndProc;
         wc_.hInstance = GetModuleHandleW(nullptr);
+        wc_.hIcon = static_cast<HICON>(LoadImageW(
+            wc_.hInstance, L"IDI_ICON1", IMAGE_ICON,
+            GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON),
+            LR_DEFAULTCOLOR | LR_SHARED));
+        wc_.hIconSm = static_cast<HICON>(LoadImageW(
+            wc_.hInstance, L"IDI_ICON1", IMAGE_ICON,
+            GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON),
+            LR_DEFAULTCOLOR | LR_SHARED));
         wc_.hCursor = LoadCursorW(nullptr, IDC_ARROW);
         wc_.lpszClassName = kWindowClassName;
         RegisterClassExW(&wc_);

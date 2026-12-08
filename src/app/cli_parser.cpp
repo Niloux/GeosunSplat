@@ -5,14 +5,432 @@
 #include "app/cli_parser.hpp"
 
 #include "app/runtime_context.hpp"
+#include "core/native_fs.hpp"
+#include "core/path_utils.hpp"
+#include "product_identity.hpp"
+
+#ifdef GSPLAT_DELIVERY_MODE
+#include "embedded_trainer_config.hpp"
+#include "io/scene_bundle.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cctype>
+#include <charconv>
+#include <cmath>
+#include <filesystem>
+#include <format>
+#include <limits>
+#include <optional>
+#include <set>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace lfs::app {
+
+    namespace {
+
+        [[nodiscard]] std::string to_lower_ascii(std::string_view text) {
+            std::string out(text);
+            for (char& ch : out) {
+                ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+            }
+            return out;
+        }
+
+        [[nodiscard]] std::string_view trim_view(std::string_view text) {
+            while (!text.empty() && std::isspace(static_cast<unsigned char>(text.front()))) {
+                text.remove_prefix(1);
+            }
+            while (!text.empty() && std::isspace(static_cast<unsigned char>(text.back()))) {
+                text.remove_suffix(1);
+            }
+            return text;
+        }
+
+        [[nodiscard]] std::filesystem::path absolute_input_path(const std::string& raw) {
+            std::error_code ec;
+            auto p = lfs::core::utf8_to_path(raw);
+            if (!p.is_absolute()) {
+                p = std::filesystem::absolute(p, ec);
+            }
+            auto canonical = lfs::core::native_fs::weakly_canonical(p, ec);
+            return ec ? p.lexically_normal() : canonical;
+        }
+
+        [[nodiscard]] std::expected<int, std::string> parse_positive_int(
+            const std::string_view flag,
+            const std::string_view raw) {
+            int val = 0;
+            const char* begin = raw.data();
+            const char* end = raw.data() + raw.size();
+            const auto [ptr, ec] = std::from_chars(begin, end, val);
+            if (ec != std::errc{} || ptr != end || val <= 0) {
+                return std::unexpected(std::format("Invalid positive integer for {}", flag));
+            }
+            return val;
+        }
+
+        [[nodiscard]] std::expected<void, std::string> append_export_formats(
+            const std::string_view raw,
+            std::vector<lfs::core::param::OutputFormat>& out) {
+            using lfs::core::param::OutputFormat;
+            size_t start = 0;
+            bool any = false;
+            while (start < raw.size()) {
+                size_t end = raw.find(',', start);
+                if (end == std::string_view::npos) {
+                    end = raw.size();
+                }
+                const auto token = to_lower_ascii(trim_view(raw.substr(start, end - start)));
+                if (!token.empty()) {
+                    OutputFormat fmt{};
+                    if (token == "ply") {
+                        fmt = OutputFormat::PLY;
+                    } else if (token == "sog") {
+                        fmt = OutputFormat::SOG;
+                    } else {
+                        return std::unexpected(std::format("Unsupported export format '{}'", token));
+                    }
+                    if (std::ranges::find(out, fmt) == out.end()) {
+                        out.push_back(fmt);
+                    }
+                    any = true;
+                }
+                start = end + 1;
+            }
+            if (!any) {
+                return std::unexpected("No export format specified");
+            }
+            return {};
+        }
+
+        void scale_delivery_schedule(lfs::core::param::OptimizationParameters& opt, const size_t target_iters) {
+            const size_t base_iters = opt.iterations;
+            if (base_iters == 0 || target_iters == 0) {
+                return;
+            }
+            if (target_iters == base_iters) {
+                opt.steps_scaler = 1.0f;
+                opt.image_count_scaler = 1.0f;
+                return;
+            }
+            const double ratio = static_cast<double>(target_iters) / static_cast<double>(base_iters);
+            const auto scale_step = [&](const size_t value) -> size_t {
+                if (value == base_iters) {
+                    return target_iters;
+                }
+                const long long scaled = std::llround(static_cast<double>(value) * ratio);
+                return scaled > 0 ? static_cast<size_t>(scaled) : size_t{0};
+            };
+            const auto scale_size = [&](size_t& field, const bool clamp_to_one) {
+                size_t scaled = scale_step(field);
+                if (clamp_to_one) {
+                    scaled = std::max<size_t>(1, scaled);
+                }
+                field = scaled;
+            };
+            const auto scale_nonneg_int = [&](int& field) {
+                if (field < 0) {
+                    return;
+                }
+                const size_t scaled = scale_step(static_cast<size_t>(field));
+                field = static_cast<int>(std::min<size_t>(
+                    scaled, static_cast<size_t>(std::numeric_limits<int>::max())));
+            };
+            const auto scale_list = [&](std::vector<size_t>& steps) {
+                std::set<size_t> unique;
+                for (const size_t s : steps) {
+                    if (const size_t scaled = scale_step(s); scaled > 0) {
+                        unique.insert(scaled);
+                    }
+                }
+                steps.assign(unique.begin(), unique.end());
+            };
+
+            opt.iterations = target_iters;
+            scale_size(opt.start_refine, false);
+            scale_size(opt.stop_refine, false);
+            scale_size(opt.reset_every, true);
+            scale_size(opt.refine_every, true);
+            scale_size(opt.morton_reorder_interval, false);
+            scale_size(opt.sh_degree_interval, true);
+            scale_size(opt.grow_until_iter, false);
+            scale_size(opt.color_variance_warmup_iters, false);
+            scale_nonneg_int(opt.sb_start_iter);
+            scale_nonneg_int(opt.exposure_correction_grid_start_iter);
+            scale_list(opt.eval_steps);
+            scale_list(opt.save_steps);
+            opt.steps_scaler = 1.0f;
+            opt.image_count_scaler = 1.0f;
+        }
+
+        [[nodiscard]] std::string delivery_help_text() {
+            return std::format(
+                "Usage: {} --data-path <dir> --output-path <dir> [options]\n\n"
+                "Options:\n"
+                "  -h, --help                     Show this help message\n"
+                "  --version                      Show version information\n"
+                "  --headless                     Run without graphical interface\n"
+                "  -d, --data-path <dir>          Dataset input directory\n"
+                "  -o, --output-path <dir>        Output directory\n"
+                "  --output-name <name>           Output file stem\n"
+                "  --export <ply|sog>             Export format (comma-separated or repeated)\n"
+                "  --export-background-variants   Export background variants\n"
+                "  --skip-export-on-cancel        Skip export when cancelled\n"
+                "  --cancel-event <name>          Cancellation event handle name\n"
+                "  --progress-file <path>         Progress event output file\n"
+                "  --iter <n>                     Training iteration override\n"
+                "  --max-cap <n>                  Maximum point capacity override\n",
+                GSPLAT_PRODUCT_COMMAND);
+        }
+
+    } // namespace
+
+    std::expected<ParsedCli, std::string> parse_cli(
+        const int argc,
+        const char* const* argv,
+        const bool gui_available) {
+        (void)gui_available;
+
+        ParsedCli out;
+        std::string data_path_str;
+        std::string output_path_str;
+        std::string output_name_str;
+        std::string cancel_event_str;
+        std::string progress_file_str;
+        std::vector<lfs::core::param::OutputFormat> export_formats;
+        std::optional<int> cli_iter;
+        std::optional<int> cli_max_cap;
+        bool export_bg_variants = false;
+        bool skip_export_on_cancel = false;
+
+        for (int i = 1; i < argc; ++i) {
+            const std::string_view raw = argv[i] ? std::string_view(argv[i]) : std::string_view{};
+            if (raw.empty()) {
+                continue;
+            }
+
+            std::string_view flag = raw;
+            std::optional<std::string_view> inline_value;
+            if (raw.starts_with("--")) {
+                if (const size_t eq = raw.find('='); eq != std::string_view::npos) {
+                    flag = raw.substr(0, eq);
+                    inline_value = raw.substr(eq + 1);
+                }
+            }
+
+            const auto consume_value = [&]() -> std::expected<std::string_view, std::string> {
+                if (inline_value.has_value()) {
+                    return *inline_value;
+                }
+                if (i + 1 >= argc || argv[i + 1] == nullptr) {
+                    return std::unexpected(std::format("Missing value for {}", flag));
+                }
+                return std::string_view(argv[++i]);
+            };
+
+            if (flag == "-h" || flag == "--help") {
+                out.mode = AppMode::Help;
+                out.help_text = delivery_help_text();
+                return out;
+            }
+            if (flag == "--version" || flag == "-v") {
+                out.mode = AppMode::Version;
+                return out;
+            }
+            if (flag == "--headless") {
+                if (inline_value.has_value()) {
+                    return std::unexpected(std::format("Unexpected value for {}", flag));
+                }
+                continue;
+            }
+            if (flag == "--export-background-variants") {
+                if (inline_value.has_value()) {
+                    return std::unexpected(std::format("Unexpected value for {}", flag));
+                }
+                export_bg_variants = true;
+                continue;
+            }
+            if (flag == "--skip-export-on-cancel") {
+                if (inline_value.has_value()) {
+                    return std::unexpected(std::format("Unexpected value for {}", flag));
+                }
+                skip_export_on_cancel = true;
+                continue;
+            }
+            if (flag == "-d" || flag == "--data-path") {
+                const auto val = consume_value();
+                if (!val)
+                    return std::unexpected(val.error());
+                data_path_str = std::string(*val);
+                continue;
+            }
+            if (flag == "-o" || flag == "--output-path") {
+                const auto val = consume_value();
+                if (!val)
+                    return std::unexpected(val.error());
+                output_path_str = std::string(*val);
+                continue;
+            }
+            if (flag == "--output-name") {
+                const auto val = consume_value();
+                if (!val)
+                    return std::unexpected(val.error());
+                output_name_str = std::string(*val);
+                continue;
+            }
+            if (flag == "--export") {
+                const auto val = consume_value();
+                if (!val)
+                    return std::unexpected(val.error());
+                if (const auto res = append_export_formats(*val, export_formats); !res) {
+                    return std::unexpected(res.error());
+                }
+                continue;
+            }
+            if (flag == "--cancel-event") {
+                const auto val = consume_value();
+                if (!val)
+                    return std::unexpected(val.error());
+                cancel_event_str = std::string(*val);
+                continue;
+            }
+            if (flag == "--progress-file") {
+                const auto val = consume_value();
+                if (!val)
+                    return std::unexpected(val.error());
+                progress_file_str = std::string(*val);
+                continue;
+            }
+            if (flag == "--iter" || flag == "-i") {
+                const auto val = consume_value();
+                if (!val)
+                    return std::unexpected(val.error());
+                const auto parsed = parse_positive_int(flag, *val);
+                if (!parsed)
+                    return std::unexpected(parsed.error());
+                cli_iter = *parsed;
+                continue;
+            }
+            if (flag == "--max-cap") {
+                const auto val = consume_value();
+                if (!val)
+                    return std::unexpected(val.error());
+                const auto parsed = parse_positive_int(flag, *val);
+                if (!parsed)
+                    return std::unexpected(parsed.error());
+                cli_max_cap = *parsed;
+                continue;
+            }
+            return std::unexpected(std::format("Unknown option: {}", raw));
+        }
+
+        if (data_path_str.empty()) {
+            return std::unexpected("Missing required option: --data-path");
+        }
+        if (output_path_str.empty()) {
+            return std::unexpected("Missing required option: --output-path");
+        }
+
+        auto params = std::make_unique<lfs::core::param::TrainingParameters>(
+            lfs::core::param::make_embedded_delivery_parameters());
+        params->include_provenance = false;
+        params->optimization.headless = true;
+
+        const std::filesystem::path resolved_data_path = absolute_input_path(data_path_str);
+        const std::filesystem::path resolved_output_path = lfs::core::utf8_to_path(output_path_str);
+
+        params->dataset.data_path = resolved_data_path;
+        params->dataset.output_path = resolved_output_path;
+        params->dataset.output_path_explicit = true;
+        {
+            std::error_code ec;
+            lfs::core::native_fs::create_directories(params->dataset.output_path, ec);
+            if (ec) {
+                return std::unexpected(std::format(
+                    "Failed to create output directory '{}'",
+                    lfs::core::path_to_utf8(params->dataset.output_path)));
+            }
+        }
+
+        if (!output_name_str.empty()) {
+            params->dataset.output_name = std::move(output_name_str);
+        }
+        if (!export_formats.empty()) {
+            params->export_formats = std::move(export_formats);
+        }
+        params->export_background_variants = export_bg_variants;
+        params->skip_export_on_cancel = skip_export_on_cancel;
+        params->cancel_event_name = std::move(cancel_event_str);
+        if (!progress_file_str.empty()) {
+            params->progress_file = lfs::core::utf8_to_path(progress_file_str);
+        }
+
+        const auto bundle = lfs::io::read_scene_bundle(resolved_data_path / "scene.dat");
+        if (!bundle) {
+            return std::unexpected(bundle.error());
+        }
+
+        if ((bundle->flags & lfs::io::SceneBundle::kFlagHasCropbox) != 0) {
+            params->cropbox = std::array<float, 6>{
+                static_cast<float>(bundle->cropbox[0]),
+                static_cast<float>(bundle->cropbox[1]),
+                static_cast<float>(bundle->cropbox[2]),
+                static_cast<float>(bundle->cropbox[3]),
+                static_cast<float>(bundle->cropbox[4]),
+                static_cast<float>(bundle->cropbox[5]),
+            };
+        }
+        if ((bundle->flags & lfs::io::SceneBundle::kFlagHasCropboxRotation) != 0) {
+            params->cropbox_rotation = std::array<float, 3>{
+                static_cast<float>(bundle->cropbox_rotation[0]),
+                static_cast<float>(bundle->cropbox_rotation[1]),
+                static_cast<float>(bundle->cropbox_rotation[2]),
+            };
+        }
+
+        size_t target_iters = params->optimization.iterations;
+        if (bundle->recommended_iterations > 0) {
+            target_iters = static_cast<size_t>(bundle->recommended_iterations);
+        }
+        if (cli_iter) {
+            target_iters = static_cast<size_t>(*cli_iter);
+            params->cli_iterations_set = true;
+            params->cli_step_values_set = true;
+        }
+        scale_delivery_schedule(params->optimization, target_iters);
+
+        if (bundle->recommended_max_cap > 0) {
+            params->optimization.max_cap = static_cast<int>(bundle->recommended_max_cap);
+        }
+        if (cli_max_cap) {
+            params->optimization.max_cap = *cli_max_cap;
+        }
+        params->optimization.resolve_mrnf_capacity_defaults();
+
+        if (const auto err = params->validate(); !err.empty()) {
+            return std::unexpected("Invalid parameters: " + err);
+        }
+
+        out.mode = AppMode::HeadlessTrain;
+        out.data_path = params->dataset.data_path;
+        out.output_path = params->dataset.output_path;
+        out.output_path_explicit = true;
+        out.params = std::move(params);
+        return out;
+    }
+
+} // namespace lfs::app
+
+#else
+
 #include "core/environment.hpp"
 #include "core/error.hpp"
 #include "core/logger.hpp"
-#include "core/native_fs.hpp"
 #include "core/optimization_properties.hpp"
-#include "core/path_utils.hpp"
 #include "core/property_registry.hpp"
-#include "product_identity.hpp"
 
 #include <algorithm>
 #include <args.hxx>
@@ -2281,3 +2699,4 @@ namespace lfs::app {
     }
 
 } // namespace lfs::app
+#endif

@@ -43,7 +43,9 @@ namespace lfs::core {
 
 // std::source_location remains the exact host capture mechanism. nvcc never
 // parses that branch and receives only scalar built-ins at the call site.
-#if defined(__CUDACC__)
+#if defined(GSPLAT_DELIVERY_MODE)
+#define LFS_SOURCE_SITE_CURRENT() ::lfs::core::SourceSite("", 0, "")
+#elif defined(__CUDACC__)
 #if defined(_MSC_VER)
 #define LFS_SOURCE_SITE_CURRENT() \
     ::lfs::core::SourceSite(__builtin_FILE(), __builtin_LINE(), __builtin_FUNCSIG())

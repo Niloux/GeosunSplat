@@ -9440,6 +9440,7 @@ namespace lfs::training {
         loss_diag_window_ = {};
         sb_activation_logged_ = false;
         cropbox_bounds_logged_ = false;
+#ifndef GSPLAT_DELIVERY_MODE
         if (!params_.dataset.output_path.empty()) {
             std::error_code ec;
             lfs::core::native_fs::create_directories(params_.dataset.output_path, ec);
@@ -9449,6 +9450,7 @@ namespace lfs::training {
                 LOG_WARN("Failed to write training_config.json: {}", saved.error());
             }
         }
+#endif
         ready_to_start_ = false; // Reset the flag
         lfs::training::CommandCenter::instance().set_phase(lfs::training::TrainingPhase::SafeControl);
 
