@@ -19,6 +19,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <glm/glm.hpp>
 #include <istream>
 #include <ostream>
@@ -37,7 +38,8 @@ namespace lfs::training {
         namespace sky = lfs::training::background_sh;
 
         constexpr std::uint32_t kLegacyFormatVersion = 1;
-        constexpr std::uint32_t kFormatVersion = 2;
+        constexpr std::uint32_t kFormatVersionV2 = 2;
+        constexpr std::uint32_t kFormatVersion = 3;
         constexpr int kMaxCubemapRes = 256;
         constexpr double kPi = 3.14159265358979323846;
         constexpr double kShC0 = 0.28209479177387814;
@@ -46,8 +48,43 @@ namespace lfs::training {
         constexpr int kParallaxAzBins = 64;
         constexpr int kParallaxElBins = 32;
         constexpr int kParallaxBins = kParallaxAzBins * kParallaxElBins;
+        static_assert(kParallaxAzBins == kernels::kBackgroundShSkySupportAzBins &&
+                      kParallaxElBins == kernels::kBackgroundShSkySupportElBins);
         constexpr int kParallaxMaxWidth = 128;
         constexpr size_t kParallaxMaxTrainImgs = 400;
+
+        [[nodiscard]] Tensor u8_cuda_tensor(const std::vector<uint8_t>& data, const lfs::core::TensorShape& shape) {
+            auto cpu = Tensor::empty(shape, Device::CPU, DataType::UInt8);
+            std::memcpy(cpu.data_ptr(), data.data(), data.size());
+            return cpu.to(Device::CUDA);
+        }
+
+        template <typename Pred>
+        [[nodiscard]] std::vector<uint8_t> build_dilated_sky_support(Pred&& is_sky_bin) {
+            std::vector<uint8_t> dilated(static_cast<size_t>(kParallaxBins), 0);
+            bool zenith_any = false;
+            for (int el = 0; el < kParallaxElBins; ++el) {
+                for (int az = 0; az < kParallaxAzBins; ++az) {
+                    const size_t b = static_cast<size_t>(el * kParallaxAzBins + az);
+                    if (!is_sky_bin(b))
+                        continue;
+                    for (int del = -1; del <= 1; ++del) {
+                        const int nel = std::clamp(el + del, 0, kParallaxElBins - 1);
+                        if (nel == kParallaxElBins - 1)
+                            zenith_any = true;
+                        for (int daz = -1; daz <= 1; ++daz) {
+                            const int naz = (az + daz + kParallaxAzBins) % kParallaxAzBins;
+                            dilated[static_cast<size_t>(nel * kParallaxAzBins + naz)] = 1u;
+                        }
+                    }
+                }
+            }
+            if (zenith_any) {
+                const size_t row = static_cast<size_t>((kParallaxElBins - 1) * kParallaxAzBins);
+                std::fill(dilated.begin() + static_cast<std::ptrdiff_t>(row), dilated.end(), uint8_t{1});
+            }
+            return dilated;
+        }
 
         [[nodiscard]] constexpr int coefficient_count(const int degree) { return (degree + 1) * (degree + 1); }
 
@@ -386,6 +423,7 @@ namespace lfs::training {
 
         struct ParallaxFitSolveResult {
             std::vector<float> coeffs;
+            std::vector<uint8_t> sky_support;
             ParallaxFitSummary summary{};
             bool used_sky_masks = false;
         };
@@ -532,6 +570,7 @@ namespace lfs::training {
                 if (solve_spd_cholesky(k_count, A, rhs, solved)) {
                     for (size_t i = 0; i < solved.size(); ++i)
                         result.coeffs[i] = static_cast<float>(solved[i]);
+                    result.sky_support = build_dilated_sky_support([&](const size_t b) { return use_sky_cnt[b] > 0; });
                     result.summary.stage2_bins = use_populated_bins;
                     result.summary.stage2_sky_fraction = static_cast<float>(mask_sum_wd / tot_omega);
                     result.summary.closed_scene = false;
@@ -563,6 +602,7 @@ namespace lfs::training {
                 for (size_t c = 0; c < 3; ++c) {
                     result.coeffs[c] = static_cast<float>((mean_rgb[static_cast<int>(c)] - static_cast<double>(sky::kColorOffset)) / kShC0);
                 }
+                result.sky_support = build_dilated_sky_support([&](const size_t b) { return fb_cnt[b] > 0; });
                 result.summary.stage2_bins = fb_bins;
                 result.summary.stage2_sky_fraction = static_cast<float>(fb_omega / tot_omega);
                 result.summary.closed_scene = false;
@@ -705,6 +745,7 @@ namespace lfs::training {
             }
             for (size_t i = 0; i < solved.size(); ++i)
                 result.coeffs[i] = static_cast<float>(solved[i]);
+            result.sky_support = build_dilated_sky_support([&](const size_t b) { return p_sky[b] > 0.0; });
             result.summary.closed_scene = false;
             return result;
         }
@@ -916,6 +957,13 @@ namespace lfs::training {
         step_ = 0;
         closed_black_ = is_closed_black_state(full_values.data(), full_values.size(),
                                               solved.coeffs.data(), solved.coeffs.size(), num_coeffs());
+        if (!closed_black_ && !solved.summary.closed_scene && solved.sky_support.size() == kParallaxBins) {
+            sky_support_ = u8_cuda_tensor(
+                solved.sky_support,
+                {static_cast<size_t>(kParallaxElBins), static_cast<size_t>(kParallaxAzBins)});
+        } else {
+            sky_support_ = {};
+        }
 
         const double elapsed_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         LOG_INFO("{}: {} views, s1={} ({:.2f}%), s2={} ({:.1f}%), closed={}, elapsed={:.0f}ms",
@@ -1225,7 +1273,8 @@ namespace lfs::training {
         const Tensor& expected_sky_photo,
         const float sky_match_rms_threshold,
         const float sky_min_elevation_sin,
-        Tensor* sky_like_kept_out) const {
+        Tensor* sky_like_kept_out,
+        const BackgroundSHDepthPrior* depth_prior) const {
         const auto view = sky_camera(camera);
         const auto height = static_cast<size_t>(view.height);
         const auto width = static_cast<size_t>(view.width);
@@ -1250,10 +1299,75 @@ namespace lfs::training {
 
         Tensor target_storage;
         Tensor expected_storage;
+        Tensor depth_storage;
+        Tensor normal_storage;
+        const auto frame = build_up_frame({up_axis_[0], up_axis_[1], up_axis_[2]});
         kernels::BackgroundShSkyGate sky_gate{
+            .sky_e1 = {static_cast<float>(frame.e1.x), static_cast<float>(frame.e1.y), static_cast<float>(frame.e1.z)},
+            .sky_e2 = {static_cast<float>(frame.e2.x), static_cast<float>(frame.e2.y), static_cast<float>(frame.e2.z)},
             .sky_up = {up_axis_[0], up_axis_[1], up_axis_[2]},
             .min_elevation_sin = sky_min_elevation_sin,
             .rms_threshold = sky_match_rms_threshold};
+
+        if (kernel_mask.mask_f32 != nullptr || kernel_mask.mask_u8 != nullptr) {
+            const int tile_size = std::max(16, std::min(view.width, view.height) / 64);
+            const int tile_w = (view.width + tile_size - 1) / tile_size;
+            const int tile_h = (view.height + tile_size - 1) / tile_size;
+            const lfs::core::TensorShape tile_shape{static_cast<size_t>(tile_h), static_cast<size_t>(tile_w)};
+            if (!sky_tile_mask_.is_valid() || sky_tile_mask_.device() != Device::CUDA ||
+                sky_tile_mask_.dtype() != DataType::UInt8 || sky_tile_mask_.shape() != tile_shape ||
+                !sky_tile_mask_.is_contiguous()) {
+                sky_tile_mask_ = Tensor::empty(tile_shape, Device::CUDA, DataType::UInt8);
+            }
+            make_home(sky_tile_mask_, stream);
+            kernels::launch_build_sky_tile_mask(
+                kernel_mask, view.width, view.height, tile_size, sky_tile_mask_.ptr<uint8_t>(), stream);
+            sky_gate.sky_tile_mask = sky_tile_mask_.ptr<uint8_t>();
+            sky_gate.sky_tile_size = tile_size;
+            sky_gate.sky_tile_width = tile_w;
+            sky_gate.sky_tile_height = tile_h;
+        }
+
+        if (sky_support_.is_valid() &&
+            sky_support_.device() == Device::CUDA &&
+            sky_support_.dtype() == DataType::UInt8 &&
+            sky_support_.is_contiguous() &&
+            sky_support_.shape() ==
+                lfs::core::TensorShape{static_cast<size_t>(kParallaxElBins), static_cast<size_t>(kParallaxAzBins)}) {
+            sky_support_.sync_to_stream(stream);
+            sky_gate.sky_support = sky_support_.ptr<uint8_t>();
+        }
+
+        if (depth_prior != nullptr && depth_prior->depth.is_valid() && depth_prior->depth.numel() > 0 &&
+            depth_prior->depth.dtype() == DataType::Float32) {
+            Tensor d = depth_prior->depth;
+            if (d.ndim() == 3 && d.shape()[0] == 1)
+                d = d.squeeze(0);
+            if (d.ndim() == 2 && d.shape()[0] > 0 && d.shape()[1] > 0) {
+                if (d.device() != Device::CUDA)
+                    d = d.cuda();
+                depth_storage = contiguous_on(d, stream);
+                sky_gate.depth_prior = depth_storage.ptr<float>();
+                sky_gate.depth_height = static_cast<int>(depth_storage.shape()[0]);
+                sky_gate.depth_width = static_cast<int>(depth_storage.shape()[1]);
+                sky_gate.depth_min_valid = depth_prior->metric_ssi ? 0.018f : 1e-6f;
+                sky_gate.depth_scale = depth_prior->scale;
+                sky_gate.depth_shift = depth_prior->shift;
+            }
+        }
+
+        if (depth_prior != nullptr && depth_prior->normal.is_valid() && depth_prior->normal.numel() > 0 &&
+            depth_prior->normal.dtype() == DataType::Float32 && depth_prior->normal.ndim() == 3 &&
+            depth_prior->normal.shape()[0] == 3 && depth_prior->normal.shape()[1] > 0 &&
+            depth_prior->normal.shape()[2] > 0) {
+            Tensor nrm = depth_prior->normal;
+            if (nrm.device() != Device::CUDA)
+                nrm = nrm.cuda();
+            normal_storage = contiguous_on(nrm, stream);
+            sky_gate.normal_prior = normal_storage.ptr<float>();
+            sky_gate.normal_height = static_cast<int>(normal_storage.shape()[1]);
+            sky_gate.normal_width = static_cast<int>(normal_storage.shape()[2]);
+        }
 
         if (sky_like_kept_out != nullptr) {
             const lfs::core::TensorShape mask_shape{height, width};
@@ -1462,8 +1576,28 @@ namespace lfs::training {
         c_init_ = Tensor::zeros({k, 3}, Device::CUDA, DataType::Float32);
         up_axis_ = kDefaultUpAxis;
         y_sphere_ = build_sphere_floor_basis(degree_, up_axis_);
+        sky_support_ = {};
+        sky_tile_mask_ = {};
         step_ = 0;
         closed_black_ = false;
+    }
+
+    std::array<float, 3> BackgroundSH::sky_frame_e1() const noexcept {
+        const auto frame = build_up_frame({up_axis_[0], up_axis_[1], up_axis_[2]});
+        return {static_cast<float>(frame.e1.x), static_cast<float>(frame.e1.y), static_cast<float>(frame.e1.z)};
+    }
+
+    std::array<float, 3> BackgroundSH::sky_frame_e2() const noexcept {
+        const auto frame = build_up_frame({up_axis_[0], up_axis_[1], up_axis_[2]});
+        return {static_cast<float>(frame.e2.x), static_cast<float>(frame.e2.y), static_cast<float>(frame.e2.z)};
+    }
+
+    void BackgroundSH::set_sky_support_mask(const std::vector<uint8_t>& grid) {
+        LFS_ASSERT_MSG(grid.size() == static_cast<size_t>(kParallaxBins),
+                       "sky support mask must be [32, 64]");
+        sky_support_ = u8_cuda_tensor(
+            grid,
+            {static_cast<size_t>(kParallaxElBins), static_cast<size_t>(kParallaxAzBins)});
     }
 
     std::vector<float> BackgroundSH::coefficient_values() const {
@@ -1538,11 +1672,19 @@ namespace lfs::training {
         write_value(os, cube_res);
         if (cube_res > 0)
             os << cubemap_values_;
+        const bool has_support =
+            sky_support_.is_valid() &&
+            sky_support_.dtype() == DataType::UInt8 &&
+            sky_support_.shape() ==
+                lfs::core::TensorShape{static_cast<size_t>(kParallaxElBins), static_cast<size_t>(kParallaxAzBins)};
+        write_value(os, static_cast<std::uint8_t>(has_support ? 1u : 0u));
+        if (has_support)
+            os << sky_support_;
     }
 
     BackgroundSH::DecodedRecord BackgroundSH::deserialize_record(std::istream& is) {
         const auto version = read_value<std::uint32_t>(is, "sky format version");
-        if (version != kLegacyFormatVersion && version != kFormatVersion)
+        if (version != kLegacyFormatVersion && version != kFormatVersionV2 && version != kFormatVersion)
             throw std::runtime_error("unsupported sky format version " + std::to_string(version));
         const auto degree = read_value<std::int32_t>(is, "sky degree");
         if (degree < 0 || degree > kMaxDegree)
@@ -1596,7 +1738,8 @@ namespace lfs::training {
 
         int cubemap_res = 0;
         Tensor cubemap_values_cpu;
-        if (version == kFormatVersion) {
+        Tensor sky_support_cpu;
+        if (version >= kFormatVersionV2) {
             cubemap_res = read_value<std::int32_t>(is, "sky cubemap resolution");
             if (cubemap_res < 0 || cubemap_res > kMaxCubemapRes)
                 throw std::runtime_error("sky cubemap resolution is out of range");
@@ -1623,6 +1766,23 @@ namespace lfs::training {
                 }
             }
         }
+        if (version >= kFormatVersion) {
+            const auto has_support = read_value<std::uint8_t>(is, "sky support flag");
+            if (has_support > 1u)
+                throw std::runtime_error("sky support flag is invalid");
+            if (has_support == 1u) {
+                Tensor support_values;
+                is >> support_values;
+                if (!is)
+                    throw std::runtime_error("sky support mask is cut short");
+                if (support_values.dtype() != DataType::UInt8 ||
+                    support_values.shape() !=
+                        lfs::core::TensorShape{static_cast<size_t>(kParallaxElBins), static_cast<size_t>(kParallaxAzBins)}) {
+                    throw std::runtime_error("sky support mask has invalid shape or dtype");
+                }
+                sky_support_cpu = support_values.cpu().contiguous();
+            }
+        }
 
         return {.degree = degree,
                 .step = step,
@@ -1630,7 +1790,8 @@ namespace lfs::training {
                 .c_init_cpu = c_init_cpu,
                 .up_axis = up_axis,
                 .cubemap_res = cubemap_res,
-                .cubemap_values_cpu = cubemap_values_cpu};
+                .cubemap_values_cpu = cubemap_values_cpu,
+                .sky_support_cpu = sky_support_cpu};
     }
 
     BackgroundSH::State BackgroundSH::state_from_record(DecodedRecord&& record) {
@@ -1643,6 +1804,9 @@ namespace lfs::training {
         Tensor cube_cuda;
         if (record.cubemap_res > 0 && record.cubemap_values_cpu.is_valid())
             cube_cuda = record.cubemap_values_cpu.cuda().contiguous();
+        Tensor support_cuda;
+        if (record.sky_support_cpu.is_valid())
+            support_cuda = record.sky_support_cpu.cuda().contiguous();
         return {.degree = record.degree,
                 .step = record.step,
                 .values = record.values_cpu.cuda().contiguous(),
@@ -1654,7 +1818,8 @@ namespace lfs::training {
                 .up_axis = up,
                 .closed_black = closed,
                 .cubemap_res = record.cubemap_res,
-                .cubemap_values = std::move(cube_cuda)};
+                .cubemap_values = std::move(cube_cuda),
+                .sky_support = std::move(support_cuda)};
     }
 
     BackgroundSH::State BackgroundSH::deserialize(std::istream& is) {
@@ -1690,6 +1855,12 @@ namespace lfs::training {
             cubemap_values_ = {};
             cubemap_grad_ = {};
         }
+        sky_support_ = (state.sky_support.is_valid() &&
+                        state.sky_support.dtype() == DataType::UInt8 &&
+                        state.sky_support.shape() ==
+                            lfs::core::TensorShape{static_cast<size_t>(kParallaxElBins), static_cast<size_t>(kParallaxAzBins)})
+                           ? std::move(state.sky_support)
+                           : Tensor{};
         if (sky_obs_count_.is_valid())
             sky_obs_count_.zero_();
         else

@@ -408,6 +408,7 @@ namespace lfs::training {
         const bool skybox_grad_accumulated = ctx.skybox_grad_accumulated;
         const bool gut_rendered_only = ctx.gut_rendered_only;
         auto& gut_view_compensation = ctx.gut_view_compensation;
+        const auto& gut_sky_nullspace_eligible = ctx.gut_sky_nullspace_eligible;
         const auto& blend_peak_rows = ctx.blend_peak_rows;
         auto& color_variance = ctx.color_variance;
         const auto& reported_image_loss = ctx.reported_image_loss;
@@ -504,7 +505,26 @@ namespace lfs::training {
                                     sh0.sync_to_stream(stream);
                                     cam->cam_position().sync_to_stream(stream);
                                     skybox_->values().sync_to_stream(stream);
+                                    const uint8_t* eligible_ptr = nullptr;
+                                    if (gut_sky_nullspace_eligible.is_valid() &&
+                                        gut_sky_nullspace_eligible.numel() == static_cast<size_t>(n)) {
+                                        gut_sky_nullspace_eligible.sync_to_stream(stream);
+                                        eligible_ptr = gut_sky_nullspace_eligible.ptr<uint8_t>();
+                                    }
+                                    const uint8_t* support_ptr = nullptr;
+                                    const auto& sky_support = skybox_->sky_support();
+                                    if (sky_support.is_valid() && sky_support.device() == lfs::core::Device::CUDA &&
+                                        sky_support.dtype() == lfs::core::DataType::UInt8 &&
+                                        sky_support.is_contiguous() &&
+                                        sky_support.numel() ==
+                                            static_cast<size_t>(kernels::kBackgroundShSkySupportElBins) *
+                                                static_cast<size_t>(kernels::kBackgroundShSkySupportAzBins)) {
+                                        sky_support.sync_to_stream(stream);
+                                        support_ptr = sky_support.ptr<uint8_t>();
+                                    }
                                     const auto& sky_up = skybox_->up_axis();
+                                    const auto sky_e1 = skybox_->sky_frame_e1();
+                                    const auto sky_e2 = skybox_->sky_frame_e2();
                                     sky_reg = {
                                         .means = model.means().ptr<float>(),
                                         .sh0 = sh0.ptr<float>(),
@@ -516,6 +536,15 @@ namespace lfs::training {
                                         .sky_up_y = sky_up[1],
                                         .sky_up_z = sky_up[2],
                                         .weight = gut_sky_nullspace_weight,
+                                        .eligible_mask = eligible_ptr,
+                                        .sky_support = support_ptr,
+                                        .sky_e1_x = sky_e1[0],
+                                        .sky_e1_y = sky_e1[1],
+                                        .sky_e1_z = sky_e1[2],
+                                        .sky_e2_x = sky_e2[0],
+                                        .sky_e2_y = sky_e2[1],
+                                        .sky_e2_z = sky_e2[2],
+                                        .linear_opacity_grad = has_segment_sky_mask && eligible_ptr != nullptr,
                                     };
                                 }
                                 kernels::launch_gut_visible_opacity_regularization(

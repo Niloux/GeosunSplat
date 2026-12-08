@@ -850,6 +850,7 @@ namespace lfs::training {
         // Pre-allocated error map buffer for densification (avoids per-iteration allocation)
         core::Tensor densification_error_map_;
         core::Tensor gut_view_compensation_;
+        core::Tensor gut_sky_nullspace_eligible_;
 
         // Reusable buffer for Sobel edge map (lfs edge-importance densification)
         core::Tensor edge_map_buffer_;

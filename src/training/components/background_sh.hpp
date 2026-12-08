@@ -45,6 +45,14 @@ namespace lfs::training {
         int sky_boundary_radius = 0;
     };
 
+    struct BackgroundSHDepthPrior {
+        lfs::core::Tensor depth;  // [H_d, W_d] or [1, H_d, W_d] CUDA Float32
+        lfs::core::Tensor normal; // optional [3, H_n, W_n] CUDA Float32 CHW unit normals
+        bool metric_ssi = false;
+        float scale = 0.0f;
+        float shift = 0.0f;
+    };
+
     enum class SkyPriorMaskMode : std::uint8_t {
         None = 0,
         SegmentAndIgnore = 1,
@@ -93,6 +101,7 @@ namespace lfs::training {
             std::array<float, 3> up_axis{0.0f, -1.0f, 0.0f};
             int cubemap_res = 0;
             lfs::core::Tensor cubemap_values_cpu; // [3, 6, R, R, 3] CPU Float32 contiguous when cubemap_res > 0
+            lfs::core::Tensor sky_support_cpu;    // [32, 64] CPU UInt8 contiguous when available
         };
 
         struct State {
@@ -106,6 +115,7 @@ namespace lfs::training {
             bool closed_black = false;
             int cubemap_res = 0;
             lfs::core::Tensor cubemap_values; // [3, 6, R, R, 3] CUDA when cubemap_res > 0
+            lfs::core::Tensor sky_support;    // [32, 64] CUDA UInt8 directional sky-support mask
         };
 
         explicit BackgroundSH(int degree = kMaxDegree, BackgroundSHConfig config = {});
@@ -143,7 +153,8 @@ namespace lfs::training {
             const lfs::core::Tensor& expected_sky_photo = {},
             float sky_match_rms_threshold = 0.0f,
             float sky_min_elevation_sin = 0.02f,
-            lfs::core::Tensor* sky_like_kept_out = nullptr) const;
+            lfs::core::Tensor* sky_like_kept_out = nullptr,
+            const BackgroundSHDepthPrior* depth_prior = nullptr) const;
 
         void backward(const lfs::core::Camera& camera, const lfs::core::Tensor& grad_image,
                       const lfs::core::Tensor& alpha, const BackgroundSHMask* mask = nullptr);
@@ -169,6 +180,10 @@ namespace lfs::training {
         [[nodiscard]] int cubemap_res() const noexcept { return cubemap_res_; }
         [[nodiscard]] const lfs::core::Tensor& cubemap_values() const noexcept { return cubemap_values_; }
         [[nodiscard]] const lfs::core::Tensor& cubemap_grad() const noexcept { return cubemap_grad_; }
+        [[nodiscard]] const lfs::core::Tensor& sky_support() const noexcept { return sky_support_; }
+        [[nodiscard]] std::array<float, 3> sky_frame_e1() const noexcept;
+        [[nodiscard]] std::array<float, 3> sky_frame_e2() const noexcept;
+        void set_sky_support_mask(const std::vector<uint8_t>& grid);
 
         [[nodiscard]] std::vector<float> coefficient_values() const;
         void set_coefficient_values(const std::vector<float>& coefficients);
@@ -195,6 +210,8 @@ namespace lfs::training {
         int cubemap_res_ = 0;
         lfs::core::Tensor cubemap_values_;
         lfs::core::Tensor cubemap_grad_;
+        lfs::core::Tensor sky_support_;
+        mutable lfs::core::Tensor sky_tile_mask_;
         lfs::core::Tensor sky_obs_count_;
         std::uint64_t sky_obs_total_pixels_ = 0;
         bool has_sky_obs_gate_ = false;

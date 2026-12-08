@@ -946,6 +946,7 @@ namespace lfs::training {
                         ? step_params.sky_nullspace_reg * sky_null_ramp
                         : 0.0f;
                 lfs::core::Tensor gut_view_compensation;
+                lfs::core::Tensor gut_sky_nullspace_eligible;
                 if (gut_visible_opacity_weight > 0.0f && step_params.mip_filter) {
                     const size_t n_splats = static_cast<size_t>(strategy_->get_model().size());
                     if (n_splats > 0) {
@@ -955,6 +956,19 @@ namespace lfs::training {
                         }
                         gut_view_compensation_.zero_();
                         gut_view_compensation = gut_view_compensation_;
+                    }
+                }
+                if (gut_sky_nullspace_weight > 0.0f) {
+                    const size_t n_splats = static_cast<size_t>(strategy_->get_model().size());
+                    if (n_splats > 0) {
+                        if (!gut_sky_nullspace_eligible_.is_valid() ||
+                            gut_sky_nullspace_eligible_.numel() != n_splats ||
+                            gut_sky_nullspace_eligible_.dtype() != lfs::core::DataType::UInt8) {
+                            gut_sky_nullspace_eligible_ = lfs::core::Tensor::empty(
+                                {n_splats}, lfs::core::Device::CUDA, lfs::core::DataType::UInt8);
+                        }
+                        gut_sky_nullspace_eligible_.zero_();
+                        gut_sky_nullspace_eligible = gut_sky_nullspace_eligible_;
                     }
                 }
                 if (run_gut_gaussian_backward &&
@@ -1047,6 +1061,7 @@ namespace lfs::training {
         ctx.gut_visible_opacity_weight = gut_visible_opacity_weight;
         ctx.gut_sky_nullspace_weight = gut_sky_nullspace_weight;
         ctx.gut_view_compensation = std::move(gut_view_compensation);
+        ctx.gut_sky_nullspace_eligible = std::move(gut_sky_nullspace_eligible);
         ctx.regularize_rendered_only = regularize_rendered_only;
         ctx.gut_rendered_only = gut_rendered_only;
         ctx.blend_peak_rows = std::move(blend_peak_rows);
@@ -1150,6 +1165,7 @@ namespace lfs::training {
         const auto& edge_score_scratch = ctx.edge_score_scratch;
         const auto& blend_peak_rows = ctx.blend_peak_rows;
         auto& gut_view_compensation = ctx.gut_view_compensation;
+        auto& gut_sky_nullspace_eligible = ctx.gut_sky_nullspace_eligible;
         auto& color_variance = ctx.color_variance;
         auto& current_phase = *ctx.current_phase;
         auto& loss_tensor_gpu = loss_accumulator_;
@@ -2462,6 +2478,104 @@ namespace lfs::training {
                                         gsplat_ctx->stream,
                                         gsplat_ctx->vis_gids_ptr);
                                     gut_view_compensation.set_stream(gsplat_ctx->stream);
+                                }
+                                if (gut_sky_nullspace_eligible.is_valid()) {
+                                    auto& model_for_sky = strategy_->get_model();
+                                    const size_t count =
+                                        gsplat_ctx->vis_gids_ptr ? gsplat_ctx->nnz : gut_sky_nullspace_eligible.numel();
+                                    kernels::GutSkyEligibilityInputs sky_elig{};
+                                    sky_elig.width = output.width;
+                                    sky_elig.height = output.height;
+                                    sky_elig.depths = gsplat_ctx->depths_ptr;
+                                    lfs::core::Tensor means_contig;
+                                    if (model_for_sky.means().is_valid() &&
+                                        model_for_sky.means().device() == lfs::core::Device::CUDA) {
+                                        means_contig = model_for_sky.means().is_contiguous()
+                                                           ? model_for_sky.means()
+                                                           : model_for_sky.means().contiguous();
+                                        means_contig.sync_to_stream(gsplat_ctx->stream);
+                                        sky_elig.means = means_contig.ptr<float>();
+                                    }
+                                    if (cropbox_ && !cropbox_->inverse) {
+                                        sky_elig.has_cropbox = true;
+                                        const glm::mat4& m = cropbox_->model_to_cropbox;
+                                        for (int r = 0; r < 3; ++r) {
+                                            sky_elig.model_to_cropbox_rows[r * 4 + 0] = m[0][r];
+                                            sky_elig.model_to_cropbox_rows[r * 4 + 1] = m[1][r];
+                                            sky_elig.model_to_cropbox_rows[r * 4 + 2] = m[2][r];
+                                            sky_elig.model_to_cropbox_rows[r * 4 + 3] = m[3][r];
+                                        }
+                                        sky_elig.crop_min[0] = cropbox_->min.x;
+                                        sky_elig.crop_min[1] = cropbox_->min.y;
+                                        sky_elig.crop_min[2] = cropbox_->min.z;
+                                        sky_elig.crop_max[0] = cropbox_->max.x;
+                                        sky_elig.crop_max[1] = cropbox_->max.y;
+                                        sky_elig.crop_max[2] = cropbox_->max.z;
+                                    }
+                                    lfs::core::Tensor mask_contig;
+                                    const bool seg_mask_mode =
+                                        step_params.mask_mode == lfs::core::param::MaskMode::Segment ||
+                                        step_params.mask_mode == lfs::core::param::MaskMode::SegmentAndIgnore;
+                                    if (seg_mask_mode && use_mask && mask_tile.is_valid() && mask_tile.numel() > 0 &&
+                                        mask_tile.device() == lfs::core::Device::CUDA) {
+                                        lfs::core::Tensor m2d =
+                                            (mask_tile.ndim() == 3 && mask_tile.shape()[0] == 1)
+                                                ? mask_tile.squeeze(0)
+                                                : mask_tile;
+                                        if (m2d.ndim() == 2 &&
+                                            static_cast<int>(m2d.shape()[0]) == output.height &&
+                                            static_cast<int>(m2d.shape()[1]) == output.width) {
+                                            mask_contig = m2d.is_contiguous() ? m2d : m2d.contiguous();
+                                            mask_contig.sync_to_stream(gsplat_ctx->stream);
+                                            sky_elig.mask_segment_and_ignore =
+                                                step_params.mask_mode == lfs::core::param::MaskMode::SegmentAndIgnore;
+                                            if (mask_contig.dtype() == lfs::core::DataType::Float32) {
+                                                sky_elig.mask_f32 = mask_contig.ptr<float>();
+                                            } else if (mask_contig.dtype() == lfs::core::DataType::UInt8 ||
+                                                       mask_contig.dtype() == lfs::core::DataType::Bool) {
+                                                sky_elig.mask_u8 = mask_contig.ptr<uint8_t>();
+                                            }
+                                        }
+                                    }
+                                    if (skybox_sky_like_kept_valid_ && skybox_sky_like_kept_mask_.is_valid() &&
+                                        skybox_sky_like_kept_mask_.device() == lfs::core::Device::CUDA &&
+                                        skybox_sky_like_kept_mask_.dtype() == lfs::core::DataType::UInt8 &&
+                                        skybox_sky_like_kept_mask_.is_contiguous() &&
+                                        static_cast<int>(skybox_sky_like_kept_mask_.shape()[0]) == output.height &&
+                                        static_cast<int>(skybox_sky_like_kept_mask_.shape()[1]) == output.width) {
+                                        skybox_sky_like_kept_mask_.sync_to_stream(gsplat_ctx->stream);
+                                        sky_elig.sky_like_kept = skybox_sky_like_kept_mask_.ptr<uint8_t>();
+                                    }
+                                    lfs::core::Tensor depth_contig;
+                                    if (sky_elig.mask_f32 == nullptr && sky_elig.mask_u8 == nullptr &&
+                                        pipelined_depth_.is_valid() && pipelined_depth_.numel() > 0 &&
+                                        pipelined_depth_.device() == lfs::core::Device::CUDA &&
+                                        pipelined_depth_.dtype() == lfs::core::DataType::Float32) {
+                                        if (const auto anchor_it = depth_anchors_.find(cam->uid());
+                                            anchor_it != depth_anchors_.end() && anchor_it->second.valid &&
+                                            anchor_it->second.metric_exact) {
+                                            lfs::core::Tensor d2d =
+                                                (pipelined_depth_.ndim() == 3 && pipelined_depth_.shape()[0] == 1)
+                                                    ? pipelined_depth_.squeeze(0)
+                                                    : pipelined_depth_;
+                                            if (d2d.ndim() == 2 && d2d.shape()[0] > 0 && d2d.shape()[1] > 0) {
+                                                depth_contig = d2d.is_contiguous() ? d2d : d2d.contiguous();
+                                                depth_contig.sync_to_stream(gsplat_ctx->stream);
+                                                sky_elig.depth_prior = depth_contig.ptr<float>();
+                                                sky_elig.depth_height = static_cast<int>(depth_contig.shape()[0]);
+                                                sky_elig.depth_width = static_cast<int>(depth_contig.shape()[1]);
+                                                sky_elig.depth_metric_exact = true;
+                                                sky_elig.depth_scale = anchor_it->second.scale;
+                                                sky_elig.depth_shift = anchor_it->second.shift;
+                                            }
+                                        }
+                                    }
+                                    gut_sky_nullspace_eligible.sync_to_stream(gsplat_ctx->stream);
+                                    kernels::capture_gut_sky_nullspace_eligibility(
+                                        gsplat_ctx->radii_ptr, gsplat_ctx->means2d_ptr, sky_elig,
+                                        gut_sky_nullspace_eligible.ptr<uint8_t>(), count,
+                                        gsplat_ctx->stream, gsplat_ctx->vis_gids_ptr);
+                                    gut_sky_nullspace_eligible.set_stream(gsplat_ctx->stream);
                                 }
                                 ctx.release_tile_context_guard();
                                 if (fuse_gut_shN) {

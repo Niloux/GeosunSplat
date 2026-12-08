@@ -68,6 +68,7 @@
 #include "strategies/mcmc.hpp"
 #include "strategies/strategy_factory.hpp"
 #include "strategies/strategy_utils.hpp"
+#include "training/kernels/background_sh.hpp"
 #include "training/kernels/camera_loss_heatmap.cuh"
 #include "training/kernels/depth_distortion_loss.hpp"
 #include "training/kernels/depth_loss.hpp"
@@ -550,6 +551,7 @@ namespace lfs::training {
         float gut_visible_opacity_weight = 0.0f;
         float gut_sky_nullspace_weight = 0.0f;
         lfs::core::Tensor gut_view_compensation;
+        lfs::core::Tensor gut_sky_nullspace_eligible;
         bool regularize_rendered_only = false;
         bool gut_rendered_only = false;
         lfs::core::Tensor blend_peak_rows;

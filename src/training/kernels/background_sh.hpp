@@ -36,14 +36,33 @@ namespace lfs::training::kernels {
         int sky_boundary_radius = 0;
     };
 
+    inline constexpr int kBackgroundShSkySupportAzBins = 64;
+    inline constexpr int kBackgroundShSkySupportElBins = 32;
+
     struct BackgroundShSkyGate {
         const float* target_image_f32 = nullptr;   // [3, H, W] CHW Float32 in [0, 1]
         const uint8_t* target_image_u8 = nullptr;  // [3, H, W] CHW UInt8
         const float* expected_sky_photo = nullptr; // [3, H, W] CHW Float32 (appearance-mapped sky), optional (null -> clamp(sky_bg, 0, 1))
+        const uint8_t* sky_support = nullptr;      // [32 * 64] UInt8 row-major (iel * 64 + iaz), nullable -> el > min_elevation_sin
+        float sky_e1[3]{1.0f, 0.0f, 0.0f};
+        float sky_e2[3]{0.0f, 0.0f, 1.0f};
         float sky_up[3]{0.0f, -1.0f, 0.0f};
         float min_elevation_sin = 0.02f;
         float rms_threshold = 0.0f;           // <= 0 disables color-likelihood gate
         uint8_t* sky_like_kept_out = nullptr; // optional [H, W] UInt8: 1 iff kept pixel matched upper-hemi sky likelihood
+        const float* depth_prior = nullptr;   // optional [depth_height, depth_width] Float32 CUDA
+        int depth_width = 0;
+        int depth_height = 0;
+        float depth_min_valid = 1e-6f;
+        float depth_scale = 0.0f;
+        float depth_shift = 0.0f;
+        const float* normal_prior = nullptr;  // optional [3, normal_height, normal_width] CHW Float32 CUDA
+        int normal_width = 0;
+        int normal_height = 0;
+        const uint8_t* sky_tile_mask = nullptr; // optional [sky_tile_height, sky_tile_width] UInt8 CUDA
+        int sky_tile_size = 0;
+        int sky_tile_width = 0;
+        int sky_tile_height = 0;
     };
 
     inline constexpr int kBackgroundShFloorSamples = 64;
@@ -96,6 +115,15 @@ namespace lfs::training::kernels {
         cudaStream_t stream = nullptr,
         const float* cubemap = nullptr,
         int cubemap_res = 0);
+
+    // Builds a coarse [ceil(H/tile_size), ceil(W/tile_size)] UInt8 mask where each tile is 1 iff it contains any sky pixel.
+    void launch_build_sky_tile_mask(
+        const BackgroundShMask& mask,
+        int width,
+        int height,
+        int tile_size,
+        uint8_t* tile_mask_out,
+        cudaStream_t stream = nullptr);
 
     // Applies mask/boundary/elevation-sky-likelihood gating onto an already rendered canonical sky buffer
     // `sky_bg_inout` [3, H, W], compositing `kept_background` only where pixels stay kept.

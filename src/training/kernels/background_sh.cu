@@ -291,6 +291,239 @@ namespace lfs::training::kernels {
             }
         }
 
+        __device__ __forceinline__ bool sky_support_allows_dir(
+            const uint8_t* __restrict__ sky_support,
+            const float* __restrict__ sky_e1,
+            const float* __restrict__ sky_e2,
+            const float* __restrict__ world_dir,
+            const float el_sin) {
+            if (sky_support == nullptr)
+                return true;
+            constexpr float kPiF = 3.14159265358979323846f;
+            const float el = asinf(fminf(fmaxf(el_sin, -1.0f), 1.0f));
+            const float az = atan2f(
+                world_dir[0] * sky_e2[0] + world_dir[1] * sky_e2[1] + world_dir[2] * sky_e2[2],
+                world_dir[0] * sky_e1[0] + world_dir[1] * sky_e1[1] + world_dir[2] * sky_e1[2]);
+            const int iel = min(max(static_cast<int>(floorf(
+                                        (el + 0.5f * kPiF) * (1.0f / kPiF) *
+                                        static_cast<float>(kBackgroundShSkySupportElBins))),
+                                    0),
+                                kBackgroundShSkySupportElBins - 1);
+            const int iaz = min(max(static_cast<int>(floorf(
+                                        (az + kPiF) * (0.5f / kPiF) *
+                                        static_cast<float>(kBackgroundShSkySupportAzBins))),
+                                    0),
+                                kBackgroundShSkySupportAzBins - 1);
+            return sky_support[iel * kBackgroundShSkySupportAzBins + iaz] != 0u;
+        }
+
+        __device__ __forceinline__ bool has_smooth_foreground_depth(
+            const BackgroundShSkyGate& sky_gate,
+            const int x,
+            const int y,
+            const int width,
+            const int height) {
+            if (sky_gate.depth_prior == nullptr || sky_gate.depth_width <= 0 || sky_gate.depth_height <= 0 ||
+                width <= 0 || height <= 0) {
+                return false;
+            }
+            const int dw = sky_gate.depth_width;
+            const int dh = sky_gate.depth_height;
+            const int dx = min(dw - 1, max(0, (x * dw) / width));
+            const int dy = min(dh - 1, max(0, (y * dh) / height));
+            const float t =
+                sky_gate.depth_prior[static_cast<size_t>(dy) * static_cast<size_t>(dw) + static_cast<size_t>(dx)];
+            if (!isfinite(t) || t < sky_gate.depth_min_valid)
+                return false;
+            const bool metric = sky_gate.depth_scale > 0.0f;
+            const float d_c = metric ? (sky_gate.depth_scale * t + sky_gate.depth_shift) : t;
+            if (!isfinite(d_c) || (metric && d_c < 0.05f))
+                return false;
+            const float max_diff = 0.15f * fmaxf(d_c, metric ? 0.25f : 0.05f);
+            const int nx[4] = {max(dx - 1, 0), min(dx + 1, dw - 1), dx, dx};
+            const int ny[4] = {dy, dy, max(dy - 1, 0), min(dy + 1, dh - 1)};
+            int smooth_neighbors = 0;
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const float tn = sky_gate.depth_prior[static_cast<size_t>(ny[k]) * static_cast<size_t>(dw) +
+                                                      static_cast<size_t>(nx[k])];
+                if (!isfinite(tn) || tn < sky_gate.depth_min_valid)
+                    continue;
+                const float d_n = metric ? (sky_gate.depth_scale * tn + sky_gate.depth_shift) : tn;
+                if (!isfinite(d_n) || (metric && d_n < 0.05f))
+                    continue;
+                if (fabsf(d_n - d_c) <= max_diff)
+                    ++smooth_neighbors;
+            }
+            return smooth_neighbors >= 3;
+        }
+
+        __device__ __forceinline__ bool has_nearby_ignore_not_sky(
+            const BackgroundShMask& mask,
+            const int width,
+            const int height,
+            const int x,
+            const int y) {
+            if (!mask.segment_and_ignore || width <= 0 || height <= 0)
+                return false;
+            const int r = max(mask.sky_boundary_radius, 4);
+            const int y0 = max(0, y - r);
+            const int y1 = min(height - 1, y + r);
+            const int x0 = max(0, x - r);
+            const int x1 = min(width - 1, x + r);
+            const int r2 = r * r;
+            const size_t w = static_cast<size_t>(width);
+            bool found_ignore = false;
+            for (int ny = y0; ny <= y1; ++ny) {
+                const int dy = ny - y;
+                const size_t row = static_cast<size_t>(ny) * w;
+                for (int nx = x0; nx <= x1; ++nx) {
+                    const int dx = nx - x;
+                    if (dx * dx + dy * dy > r2)
+                        continue;
+                    const auto band = classify_segment_and_ignore(mask, row + static_cast<size_t>(nx));
+                    if (band == SegmentIgnoreBand::Sky)
+                        return false;
+                    if (band == SegmentIgnoreBand::Ignore)
+                        found_ignore = true;
+                }
+            }
+            return found_ignore;
+        }
+
+        __device__ __forceinline__ bool is_near_sky_tile(
+            const BackgroundShSkyGate& sky_gate, const int x, const int y) {
+            if (sky_gate.sky_tile_mask == nullptr || sky_gate.sky_tile_size <= 0 ||
+                sky_gate.sky_tile_width <= 0 || sky_gate.sky_tile_height <= 0) {
+                return false;
+            }
+            const int tx = min(max(x / sky_gate.sky_tile_size, 0), sky_gate.sky_tile_width - 1);
+            const int ty = min(max(y / sky_gate.sky_tile_size, 0), sky_gate.sky_tile_height - 1);
+            const int y0 = max(0, ty - 1);
+            const int y1 = min(sky_gate.sky_tile_height - 1, ty + 1);
+            const int x0 = max(0, tx - 1);
+            const int x1 = min(sky_gate.sky_tile_width - 1, tx + 1);
+            for (int ny = y0; ny <= y1; ++ny) {
+                const size_t row = static_cast<size_t>(ny) * static_cast<size_t>(sky_gate.sky_tile_width);
+                for (int nx = x0; nx <= x1; ++nx) {
+                    if (sky_gate.sky_tile_mask[row + static_cast<size_t>(nx)] != 0u)
+                        return true;
+                }
+            }
+            return false;
+        }
+
+        __device__ __forceinline__ bool has_planar_foreground_normal(
+            const BackgroundShSkyGate& sky_gate,
+            const int x,
+            const int y,
+            const int width,
+            const int height) {
+            if (sky_gate.normal_prior == nullptr || sky_gate.normal_width <= 0 ||
+                sky_gate.normal_height <= 0 || width <= 0 || height <= 0) {
+                return false;
+            }
+            const int nw = sky_gate.normal_width;
+            const int nh = sky_gate.normal_height;
+            const size_t plane = static_cast<size_t>(nw) * static_cast<size_t>(nh);
+            const int nx = min(nw - 1, max(0, (x * nw) / width));
+            const int ny = min(nh - 1, max(0, (y * nh) / height));
+            const size_t c_idx = static_cast<size_t>(ny) * static_cast<size_t>(nw) + static_cast<size_t>(nx);
+            const float cx = sky_gate.normal_prior[0 * plane + c_idx];
+            const float cy = sky_gate.normal_prior[1 * plane + c_idx];
+            const float cz = sky_gate.normal_prior[2 * plane + c_idx];
+            if (!isfinite(cx) || !isfinite(cy) || !isfinite(cz))
+                return false;
+            const float c_len2 = cx * cx + cy * cy + cz * cz;
+            if (c_len2 < 0.25f)
+                return false;
+            const float c_inv = rsqrtf(c_len2);
+            const float ux = cx * c_inv;
+            const float uy = cy * c_inv;
+            const float uz = cz * c_inv;
+
+            const int step = min(nw, nh) >= 128 ? 2 : 1;
+            const int ox[4] = {max(nx - step, 0), min(nx + step, nw - 1), nx, nx};
+            const int oy[4] = {ny, ny, max(ny - step, 0), min(ny + step, nh - 1)};
+            float dot_sum = 0.0f;
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const size_t n_idx = static_cast<size_t>(oy[k]) * static_cast<size_t>(nw) + static_cast<size_t>(ox[k]);
+                const float vx = sky_gate.normal_prior[0 * plane + n_idx];
+                const float vy = sky_gate.normal_prior[1 * plane + n_idx];
+                const float vz = sky_gate.normal_prior[2 * plane + n_idx];
+                if (!isfinite(vx) || !isfinite(vy) || !isfinite(vz))
+                    return false;
+                const float len2 = vx * vx + vy * vy + vz * vz;
+                if (len2 < 0.25f)
+                    return false;
+                const float inv = rsqrtf(len2);
+                dot_sum += (ux * vx + uy * vy + uz * vz) * inv;
+            }
+            return (dot_sum * 0.25f) >= 0.97f;
+        }
+
+        __device__ __forceinline__ bool has_dark_surround(
+            const BackgroundShSkyGate& sky_gate,
+            const int x,
+            const int y,
+            const int width,
+            const int height) {
+            if ((sky_gate.target_image_f32 == nullptr && sky_gate.target_image_u8 == nullptr) ||
+                width <= 0 || height <= 0) {
+                return false;
+            }
+            const size_t n = static_cast<size_t>(width) * static_cast<size_t>(height);
+            const int min_dim = min(width, height);
+            const int radii[2] = {max(2, min_dim / 256), max(4, min_dim / 128)};
+            constexpr int kOffX[8] = {-1, 1, 0, 0, -1, 1, -1, 1};
+            constexpr int kOffY[8] = {0, 0, -1, 1, -1, -1, 1, 1};
+            constexpr float kInv255 = 1.0f / 255.0f;
+            for (int ri = 0; ri < 2; ++ri) {
+                const int r = radii[ri];
+#pragma unroll
+                for (int k = 0; k < 8; ++k) {
+                    const int sx = min(max(x + kOffX[k] * r, 0), width - 1);
+                    const int sy = min(max(y + kOffY[k] * r, 0), height - 1);
+                    const size_t idx = static_cast<size_t>(sy) * static_cast<size_t>(width) + static_cast<size_t>(sx);
+                    float r_v, g_v, b_v;
+                    if (sky_gate.target_image_f32 != nullptr) {
+                        r_v = sky_gate.target_image_f32[0 * n + idx];
+                        g_v = sky_gate.target_image_f32[1 * n + idx];
+                        b_v = sky_gate.target_image_f32[2 * n + idx];
+                    } else {
+                        r_v = static_cast<float>(sky_gate.target_image_u8[0 * n + idx]) * kInv255;
+                        g_v = static_cast<float>(sky_gate.target_image_u8[1 * n + idx]) * kInv255;
+                        b_v = static_cast<float>(sky_gate.target_image_u8[2 * n + idx]) * kInv255;
+                    }
+                    const float luma = 0.299f * r_v + 0.587f * g_v + 0.114f * b_v;
+                    if (luma < 0.45f)
+                        return true;
+                }
+            }
+            return false;
+        }
+
+        __global__ void __launch_bounds__(kThreads) build_sky_tile_mask_kernel(
+            const BackgroundShMask mask,
+            const int width,
+            const int height,
+            const int tile_size,
+            const int tile_width,
+            uint8_t* __restrict__ tile_mask_out) {
+            const size_t n = static_cast<size_t>(width) * static_cast<size_t>(height);
+            const size_t stride = static_cast<size_t>(blockDim.x) * static_cast<size_t>(gridDim.x);
+            for (size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; idx < n; idx += stride) {
+                if (!is_sky_pixel(mask, idx))
+                    continue;
+                const int x = static_cast<int>(idx % static_cast<size_t>(width));
+                const int y = static_cast<int>(idx / static_cast<size_t>(width));
+                const int tx = x / tile_size;
+                const int ty = y / tile_size;
+                tile_mask_out[static_cast<size_t>(ty) * static_cast<size_t>(tile_width) + static_cast<size_t>(tx)] = 1u;
+            }
+        }
+
         __global__ void __launch_bounds__(kThreads) background_sh_apply_kept_mask_kernel(
             const BackgroundShCamera camera,
             const BackgroundShMask mask,
@@ -318,38 +551,64 @@ namespace lfs::training::kernels {
                         const float el = world_dir[0] * sky_gate.sky_up[0] +
                                          world_dir[1] * sky_gate.sky_up[1] +
                                          world_dir[2] * sky_gate.sky_up[2];
-                        if (ray_valid && el > sky_gate.min_elevation_sin) {
-                            const float* sky_src =
-                                sky_gate.expected_sky_photo != nullptr ? sky_gate.expected_sky_photo : sky_bg_inout;
-                            const float sr = fminf(fmaxf(sky_src[0 * n + idx], 0.0f), 1.0f);
-                            const float sg = fminf(fmaxf(sky_src[1 * n + idx], 0.0f), 1.0f);
-                            const float sb = fminf(fmaxf(sky_src[2 * n + idx], 0.0f), 1.0f);
-                            if (sr * sr + sg * sg + sb * sb > 0.02f) {
-                                float gr, gg, gb;
-                                if (sky_gate.target_image_f32 != nullptr) {
-                                    gr = sky_gate.target_image_f32[0 * n + idx];
-                                    gg = sky_gate.target_image_f32[1 * n + idx];
-                                    gb = sky_gate.target_image_f32[2 * n + idx];
-                                } else {
-                                    constexpr float kInv255 = 1.0f / 255.0f;
-                                    gr = static_cast<float>(sky_gate.target_image_u8[0 * n + idx]) * kInv255;
-                                    gg = static_cast<float>(sky_gate.target_image_u8[1 * n + idx]) * kInv255;
-                                    gb = static_cast<float>(sky_gate.target_image_u8[2 * n + idx]) * kInv255;
-                                }
-                                const float dr = gr - sr;
-                                const float dg = gg - sg;
-                                const float db = gb - sb;
-                                const float rms2 = (dr * dr + dg * dg + db * db) * (1.0f / 3.0f);
-                                if (rms2 <= thresh_sq) {
-                                    is_sky_like = true;
-                                } else if (el > 0.05f) {
-                                    const float sky_min = fminf(sr, fminf(sg, sb));
-                                    const float sky_max = fmaxf(sr, fmaxf(sg, sb));
-                                    const float gt_min = fminf(gr, fminf(gg, gb));
-                                    const float gt_max = fmaxf(gr, fmaxf(gg, gb));
-                                    if (sky_min >= 0.55f && (sky_max - sky_min) <= 0.18f &&
-                                        gt_min >= fmaxf(0.82f, sky_min) && (gt_max - gt_min) <= 0.14f) {
+                        if (ray_valid && el > sky_gate.min_elevation_sin &&
+                            sky_support_allows_dir(sky_gate.sky_support, sky_gate.sky_e1, sky_gate.sky_e2,
+                                                   world_dir, el)) {
+                            const int x = static_cast<int>(idx % static_cast<size_t>(camera.width));
+                            const int y = static_cast<int>(idx / static_cast<size_t>(camera.width));
+                            const bool smooth_depth =
+                                has_smooth_foreground_depth(sky_gate, x, y, camera.width, camera.height);
+                            bool depth_veto = false;
+                            if (smooth_depth) {
+                                const bool near_sky = is_near_sky_tile(sky_gate, x, y);
+                                const bool near_dark = has_dark_surround(sky_gate, x, y, camera.width, camera.height);
+                                const bool has_normal =
+                                    sky_gate.normal_prior != nullptr &&
+                                    sky_gate.normal_width > 0 && sky_gate.normal_height > 0;
+                                const bool planar = has_normal
+                                                        ? has_planar_foreground_normal(
+                                                              sky_gate, x, y, camera.width, camera.height)
+                                                        : false;
+                                depth_veto = near_sky
+                                                 ? (has_normal && planar && !near_dark)
+                                                 : (has_normal ? (planar || !near_dark) : !near_dark);
+                            } else {
+                                depth_veto = mask.segment_and_ignore && sky_gate.depth_prior != nullptr &&
+                                             has_nearby_ignore_not_sky(mask, camera.width, camera.height, x, y);
+                            }
+                            if (!depth_veto) {
+                                const float* sky_src =
+                                    sky_gate.expected_sky_photo != nullptr ? sky_gate.expected_sky_photo : sky_bg_inout;
+                                const float sr = fminf(fmaxf(sky_src[0 * n + idx], 0.0f), 1.0f);
+                                const float sg = fminf(fmaxf(sky_src[1 * n + idx], 0.0f), 1.0f);
+                                const float sb = fminf(fmaxf(sky_src[2 * n + idx], 0.0f), 1.0f);
+                                if (sr * sr + sg * sg + sb * sb > 0.02f) {
+                                    float gr, gg, gb;
+                                    if (sky_gate.target_image_f32 != nullptr) {
+                                        gr = sky_gate.target_image_f32[0 * n + idx];
+                                        gg = sky_gate.target_image_f32[1 * n + idx];
+                                        gb = sky_gate.target_image_f32[2 * n + idx];
+                                    } else {
+                                        constexpr float kInv255 = 1.0f / 255.0f;
+                                        gr = static_cast<float>(sky_gate.target_image_u8[0 * n + idx]) * kInv255;
+                                        gg = static_cast<float>(sky_gate.target_image_u8[1 * n + idx]) * kInv255;
+                                        gb = static_cast<float>(sky_gate.target_image_u8[2 * n + idx]) * kInv255;
+                                    }
+                                    const float dr = gr - sr;
+                                    const float dg = gg - sg;
+                                    const float db = gb - sb;
+                                    const float rms2 = (dr * dr + dg * dg + db * db) * (1.0f / 3.0f);
+                                    if (rms2 <= thresh_sq) {
                                         is_sky_like = true;
+                                    } else if (el > 0.05f) {
+                                        const float sky_min = fminf(sr, fminf(sg, sb));
+                                        const float sky_max = fmaxf(sr, fmaxf(sg, sb));
+                                        const float gt_min = fminf(gr, fminf(gg, gb));
+                                        const float gt_max = fmaxf(gr, fmaxf(gg, gb));
+                                        if (sky_min >= 0.55f && (sky_max - sky_min) <= 0.18f &&
+                                            gt_min >= fmaxf(0.82f, sky_min) && (gt_max - gt_min) <= 0.14f) {
+                                            is_sky_like = true;
+                                        }
                                     }
                                 }
                             }
@@ -772,6 +1031,31 @@ namespace lfs::training::kernels {
         kForwardKernels[degree]<<<blocks, kThreads, 0, stream>>>(
             coeffs, camera, mask, kept_background, out, cubemap, cubemap_res);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.background_sh.forward");
+    }
+
+    void launch_build_sky_tile_mask(
+        const BackgroundShMask& mask,
+        const int width,
+        const int height,
+        const int tile_size,
+        uint8_t* tile_mask_out,
+        cudaStream_t stream) {
+        LFS_ASSERT_MSG(width > 0 && height > 0, "sky tile mask dimensions must be positive");
+        LFS_ASSERT_MSG(tile_size > 0, "sky tile size must be positive");
+        LFS_ASSERT_MSG(tile_mask_out != nullptr, "sky tile mask output must not be null");
+        stream = resolve_stream(stream);
+        const int tile_w = (width + tile_size - 1) / tile_size;
+        const int tile_h = (height + tile_size - 1) / tile_size;
+        cudaMemsetAsync(tile_mask_out, 0, static_cast<size_t>(tile_w) * static_cast<size_t>(tile_h), stream);
+        LFS_CUDA_LAUNCH_CHECK(stream, "training.background_sh.clear_sky_tile_mask");
+        if (mask.mask_f32 == nullptr && mask.mask_u8 == nullptr)
+            return;
+        const size_t pixels = static_cast<size_t>(width) * static_cast<size_t>(height);
+        const int blocks = static_cast<int>(std::min<size_t>(
+            (pixels + kThreads - 1) / kThreads, static_cast<size_t>(kMaxForwardBlocks)));
+        build_sky_tile_mask_kernel<<<blocks, kThreads, 0, stream>>>(
+            mask, width, height, tile_size, tile_w, tile_mask_out);
+        LFS_CUDA_LAUNCH_CHECK(stream, "training.background_sh.build_sky_tile_mask");
     }
 
     void launch_background_sh_apply_kept_mask(

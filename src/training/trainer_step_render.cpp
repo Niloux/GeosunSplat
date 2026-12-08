@@ -393,9 +393,27 @@ namespace lfs::training {
             }
             const auto kept = get_random_background_for_camera(
                 camera.image_width(), camera.image_height(), iteration, kept_bg_power);
+            BackgroundSHDepthPrior depth_prior_desc;
+            if (pipelined_depth_.is_valid() && pipelined_depth_.numel() > 0 &&
+                pipelined_depth_.dtype() == lfs::core::DataType::Float32) {
+                depth_prior_desc.depth = pipelined_depth_;
+                if (pipelined_normal_.is_valid() && pipelined_normal_.numel() > 0 &&
+                    pipelined_normal_.dtype() == lfs::core::DataType::Float32 &&
+                    pipelined_normal_.ndim() == 3 && pipelined_normal_.shape()[0] == 3) {
+                    depth_prior_desc.normal = pipelined_normal_;
+                }
+                if (const auto anchor_it = depth_anchors_.find(camera.uid());
+                    anchor_it != depth_anchors_.end() && anchor_it->second.valid &&
+                    anchor_it->second.metric_exact) {
+                    depth_prior_desc.metric_ssi = true;
+                    depth_prior_desc.scale = anchor_it->second.scale;
+                    depth_prior_desc.shift = anchor_it->second.shift;
+                }
+            }
             skybox.apply_kept_background(
                 camera, skybox_bg_buffer_, *mask, kept, target_image, expected_sky_photo,
-                0.18f, 0.02f, &skybox_sky_like_kept_mask_);
+                0.18f, 0.02f, &skybox_sky_like_kept_mask_,
+                depth_prior_desc.depth.is_valid() ? &depth_prior_desc : nullptr);
             skybox_sky_like_kept_valid_ = skybox_sky_like_kept_mask_.is_valid();
             return skybox_bg_buffer_;
         }

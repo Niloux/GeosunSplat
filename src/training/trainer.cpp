@@ -746,6 +746,7 @@ namespace lfs::training {
         densification_ssim_workspace_ = {};
         densification_error_map_ = {};
         gut_view_compensation_ = {};
+        gut_sky_nullspace_eligible_ = {};
         clearEdgeWeightCache();
         clear_thin_structure_cache();
         gradient_residual_workspace_ = {};
@@ -3055,6 +3056,7 @@ namespace lfs::training {
         densification_ssim_workspace_ = {};
         densification_error_map_ = {};
         gut_view_compensation_ = {};
+        gut_sky_nullspace_eligible_ = {};
         clearEdgeWeightCache();
         clear_thin_structure_cache();
         gradient_residual_workspace_ = {};
