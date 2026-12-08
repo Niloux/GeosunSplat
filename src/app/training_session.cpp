@@ -7,12 +7,14 @@
 #include "app/runtime_context.hpp"
 #include "core/checkpoint_format.hpp"
 #include "core/cuda_device.hpp"
+#include "core/cuda_error_typed.hpp"
 #include "core/error.hpp"
 #include "core/native_fs.hpp"
 #include "core/path_utils.hpp"
 #include "core/skybox_shell.hpp"
 #include "core/tensor.hpp"
 #include "core/tensor/internal/cuda_stream_context.hpp"
+#include "core/tensor/internal/memory_pool.hpp"
 #include "io/exporter.hpp"
 #include "io/loader.hpp"
 #include "io/scene_bundle.hpp"
@@ -1167,8 +1169,14 @@ namespace lfs::app {
                 }
                 ~ExportStreamScope() {
                     if (stream) {
-                        cudaStreamSynchronize(stream);
-                        cudaStreamDestroy(stream);
+                        if (auto* pool = lfs::core::try_live_cuda_memory_pool()) {
+                            pool->release_stream(stream);
+                        } else {
+                            LFS_CUDA_LOG_TEARDOWN(
+                                cudaStreamSynchronize(stream), stream,
+                                "export worker: synchronize stream");
+                        }
+                        LFS_CUDA_LOG_STREAM_DESTROY(stream, "export worker: destroy stream");
                     }
                 }
             } stream_scope;
