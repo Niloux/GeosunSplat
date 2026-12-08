@@ -9985,6 +9985,9 @@ namespace lfs::training {
 
                 if (repeat_iteration)
                     continue;
+                if (progress_callback_) {
+                    progress_callback_(iter, get_total_iterations());
+                }
                 ++next_iter;
                 if (static_cast<size_t>(next_iter) == params_.optimization.stop_refine)
                     lfs::diagnostics::VramProfiler::instance().mark("densification_stop");

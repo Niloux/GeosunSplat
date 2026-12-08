@@ -11,6 +11,7 @@
 #include "core/splat_data.hpp"
 #include "core/uuid.hpp"
 #include "io/loader.hpp"
+#include <cstddef>
 #include <expected>
 #include <filesystem>
 #include <functional>
@@ -18,6 +19,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace lfs::training {
     class Trainer;
@@ -80,6 +82,21 @@ namespace lfs::training {
         const std::function<lfs::Status(const lfs::core::SplatData&)>& use,
         bool apply_sb_strip = true);
 
+    struct ExportedSplatFile {
+        lfs::core::param::OutputFormat format = lfs::core::param::OutputFormat::PLY;
+        bool with_background = false;
+        std::filesystem::path path;
+        std::size_t gaussian_count = 0;
+        std::size_t foreground_count = 0;
+        std::size_t background_count = 0;
+    };
+
+    struct ExportFinalSummary {
+        bool has_background = false;
+        int completed_iterations = 0;
+        std::vector<ExportedSplatFile> files;
+    };
+
     /// Write `--export` formats into `params.dataset.output_path` after training
     /// completes. No-op when `params.export_formats` is empty. Frozen --add-splat rows
     /// are left out when --exclude-export was given or restored from the checkpoint.
@@ -87,7 +104,8 @@ namespace lfs::training {
     /// also after a stop, which leaves the model whole.
     [[nodiscard]] lfs::Status export_final_splats(
         const Trainer& trainer,
-        const lfs::core::param::TrainingParameters& params);
+        const lfs::core::param::TrainingParameters& params,
+        ExportFinalSummary* summary_out = nullptr);
 
     /// Parse training data without changing the active scene or trainer.
     [[nodiscard]] lfs::io::Result<lfs::io::LoadResult> loadTrainingData(

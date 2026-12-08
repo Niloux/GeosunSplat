@@ -712,6 +712,12 @@ namespace lfs::core {
             float lod_chunk_extent = 16.0f;
             int lod_chunk_min = 8;
 
+            // Process-local headless SDK integration controls.
+            std::string cancel_event_name;
+            std::filesystem::path progress_file;
+            bool export_background_variants = false;
+            bool skip_export_on_cancel = false;
+
             // True when --bg-color was provided on the command line.
             bool cli_bg_color_set = false;
             // True when -i/--iter was provided. Resume adapters use this to

@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "app/cli_parser.hpp"
+#include "app/headless_run_coordinator.hpp"
 #include "core/executable_path.hpp"
 #include "core/logger.hpp"
 #include "core/parameters.hpp"
@@ -284,6 +285,68 @@ namespace {
             auto res = lfs::app::parse_cli(8, argv, true);
             EXPECT_FALSE(res.has_value());
         }
+    }
+
+    TEST(CliAndParamsTest, ParsesSdkHeadlessControlFlagsAndNamedCancelEvent) {
+        ScopedTempDir root("sdk_flags");
+        const auto data_dir = root.path / "dataset";
+        const auto out_dir = root.path / "output";
+        const auto progress_path = root.path / "progress.jsonl";
+        std::error_code ec;
+        fs::create_directories(data_dir, ec);
+
+        const std::string data_utf8 = lfs::core::path_to_utf8(data_dir);
+        const std::string out_utf8 = lfs::core::path_to_utf8(out_dir);
+        const std::string prog_utf8 = lfs::core::path_to_utf8(progress_path);
+        const std::string event_name =
+            "Local\\geosunsplat_test_cancel_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+
+        const char* argv[] = {
+            "GeosunSplat.exe",
+            "--headless",
+            "-d",
+            data_utf8.c_str(),
+            "-o",
+            out_utf8.c_str(),
+            "--cancel-event",
+            event_name.c_str(),
+            "--progress-file",
+            prog_utf8.c_str(),
+            "--export-background-variants",
+            "--skip-export-on-cancel",
+        };
+        auto res = lfs::app::parse_cli(12, argv, true);
+        ASSERT_TRUE(res.has_value()) << res.error();
+        ASSERT_TRUE(res->params != nullptr);
+        EXPECT_EQ(res->params->cancel_event_name, event_name);
+        EXPECT_EQ(res->params->progress_file, progress_path);
+        EXPECT_TRUE(res->params->export_background_variants);
+        EXPECT_TRUE(res->params->skip_export_on_cancel);
+
+#ifdef _WIN32
+        lfs::app::HeadlessRunCoordinator coordinator(event_name);
+        EXPECT_FALSE(coordinator.interrupted());
+        EXPECT_FALSE(coordinator.cancelled_by_event());
+
+        const int wide_len = MultiByteToWideChar(
+            CP_UTF8, 0, event_name.data(), static_cast<int>(event_name.size()), nullptr, 0);
+        ASSERT_GT(wide_len, 0);
+        std::wstring wide_name(static_cast<size_t>(wide_len), L'\0');
+        MultiByteToWideChar(CP_UTF8, 0, event_name.data(), static_cast<int>(event_name.size()),
+                            wide_name.data(), wide_len);
+        HANDLE evt = OpenEventW(EVENT_MODIFY_STATE, FALSE, wide_name.c_str());
+        ASSERT_NE(evt, nullptr);
+        EXPECT_TRUE(SetEvent(evt));
+        CloseHandle(evt);
+
+        for (int i = 0; i < 100 && !coordinator.stop_token().stop_requested(); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        EXPECT_TRUE(coordinator.stop_token().stop_requested());
+        EXPECT_TRUE(coordinator.cancelled_by_event());
+        EXPECT_TRUE(coordinator.interrupted());
+        EXPECT_EQ(coordinator.interrupted_exit_code(), 130);
+#endif
     }
 
 } // namespace

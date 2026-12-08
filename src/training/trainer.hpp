@@ -296,6 +296,7 @@ namespace lfs::training {
 
         void setOnIterationStart(std::function<void()> cb) { on_iteration_start_ = std::move(cb); }
         void setOnPaused(std::function<void(int)> cb) { on_paused_ = std::move(cb); }
+        void set_progress_callback(std::function<void(int, int)> cb) { progress_callback_ = std::move(cb); }
 
         lfs::core::Scene* getScene() const { return scene_; }
         std::shared_ptr<lfs::io::PipelinedImageLoader> getActiveImageLoader() const;
@@ -1109,6 +1110,7 @@ namespace lfs::training {
 
         std::function<void()> on_iteration_start_;
         std::function<void(int)> on_paused_;
+        std::function<void(int, int)> progress_callback_;
         std::function<bool()> exportable_densify_barrier_begin_;
         std::function<bool()> exportable_densify_barrier_end_;
         int exportable_densify_barrier_depth_ = 0;

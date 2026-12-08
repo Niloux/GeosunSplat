@@ -8,14 +8,44 @@
 #include <csignal>
 #include <stdexcept>
 #include <stop_token>
+#include <string>
+#include <string_view>
 #include <thread>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
 
 namespace lfs::app {
 
     class HeadlessRunCoordinator {
     public:
-        HeadlessRunCoordinator() {
+        explicit HeadlessRunCoordinator(std::string_view cancel_event_name = {}) {
             pending_signal_ = 0;
+#ifdef _WIN32
+            if (!cancel_event_name.empty()) {
+                const int wide_len = MultiByteToWideChar(
+                    CP_UTF8, 0, cancel_event_name.data(), static_cast<int>(cancel_event_name.size()), nullptr, 0);
+                if (wide_len <= 0) {
+                    throw std::runtime_error("Invalid UTF-8 cancel event name");
+                }
+                std::wstring wide_name(static_cast<size_t>(wide_len), L'\0');
+                MultiByteToWideChar(CP_UTF8, 0, cancel_event_name.data(), static_cast<int>(cancel_event_name.size()),
+                                    wide_name.data(), wide_len);
+                cancel_event_ = CreateEventW(nullptr, TRUE, FALSE, wide_name.c_str());
+                if (!cancel_event_) {
+                    throw std::runtime_error("Failed to create or open Win32 cancel event");
+                }
+            }
+#else
+            static_cast<void>(cancel_event_name);
+#endif
             previous_sigint_ = std::signal(SIGINT, &HeadlessRunCoordinator::signal_handler);
             previous_sigterm_ = std::signal(SIGTERM, &HeadlessRunCoordinator::signal_handler);
 #ifdef SIGBREAK
@@ -35,6 +65,12 @@ namespace lfs::app {
 #ifdef SIGBREAK
                 if (previous_sigbreak_ != SIG_ERR) {
                     std::signal(SIGBREAK, previous_sigbreak_);
+                }
+#endif
+#ifdef _WIN32
+                if (cancel_event_) {
+                    CloseHandle(cancel_event_);
+                    cancel_event_ = nullptr;
                 }
 #endif
                 throw std::runtime_error("Failed to install headless signal handlers");
@@ -61,6 +97,12 @@ namespace lfs::app {
             if (monitor_.joinable()) {
                 monitor_.join();
             }
+#ifdef _WIN32
+            if (cancel_event_) {
+                CloseHandle(cancel_event_);
+                cancel_event_ = nullptr;
+            }
+#endif
             if (previous_sigint_ != SIG_ERR) {
                 std::signal(SIGINT, previous_sigint_);
             }
@@ -85,13 +127,20 @@ namespace lfs::app {
             return received_signal_.load(std::memory_order_acquire);
         }
 
+        [[nodiscard]] bool cancelled_by_event() const noexcept {
+            return cancelled_by_event_.load(std::memory_order_acquire);
+        }
+
         [[nodiscard]] bool interrupted() const noexcept {
-            return received_signal() != 0;
+            return received_signal() != 0 || cancelled_by_event();
         }
 
         [[nodiscard]] int interrupted_exit_code() const noexcept {
             const int signal = received_signal();
-            return signal == 0 ? 0 : 128 + signal;
+            if (signal != 0) {
+                return 128 + signal;
+            }
+            return cancelled_by_event() ? 130 : 0;
         }
 
     private:
@@ -115,6 +164,13 @@ namespace lfs::app {
                     stop_source_.request_stop();
                     return;
                 }
+#ifdef _WIN32
+                if (cancel_event_ && WaitForSingleObject(cancel_event_, 0) == WAIT_OBJECT_0) {
+                    cancelled_by_event_.store(true, std::memory_order_release);
+                    stop_source_.request_stop();
+                    return;
+                }
+#endif
                 std::this_thread::sleep_for(std::chrono::milliseconds(5));
             }
         }
@@ -126,8 +182,12 @@ namespace lfs::app {
 #ifdef SIGBREAK
         SignalHandler previous_sigbreak_ = SIG_DFL;
 #endif
+#ifdef _WIN32
+        HANDLE cancel_event_ = nullptr;
+#endif
         std::stop_source stop_source_;
         std::atomic<int> received_signal_{0};
+        std::atomic<bool> cancelled_by_event_{false};
         std::jthread monitor_;
     };
 

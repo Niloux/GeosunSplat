@@ -725,6 +725,22 @@ namespace lfs::app {
                 paths_group, "formats",
                 "Export the final trained splat: comma-separated ply, sog",
                 {"export"});
+            ::args::ValueFlag<std::string> cancel_event(
+                paths_group, "name",
+                "Win32 named event that triggers graceful cancellation in headless training",
+                {"cancel-event"});
+            ::args::ValueFlag<std::string> progress_file(
+                paths_group, "path",
+                "Write structured JSONL progress events to this file during headless training",
+                {"progress-file"});
+            ::args::Flag export_background_variants(
+                paths_group, "export_background_variants",
+                "Export both foreground-only and merged-skybox outputs when skybox is active",
+                {"export-background-variants"});
+            ::args::Flag skip_export_on_cancel(
+                paths_group, "skip_export_on_cancel",
+                "Skip final splat export when headless training is cancelled",
+                {"skip-export-on-cancel"});
             SogFlags sog_flags(paths_group);
 
             // =========================================================================
@@ -1484,6 +1500,18 @@ namespace lfs::app {
                     return std::unexpected(formats.error());
                 }
                 params->export_formats = std::move(*formats);
+            }
+            if (cancel_event) {
+                params->cancel_event_name = ::args::get(cancel_event);
+            }
+            if (progress_file) {
+                params->progress_file = lfs::core::utf8_to_path(::args::get(progress_file));
+            }
+            if (export_background_variants) {
+                params->export_background_variants = true;
+            }
+            if (skip_export_on_cancel) {
+                params->skip_export_on_cancel = true;
             }
 
             std::string requested_strategy;
