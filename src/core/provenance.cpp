@@ -18,6 +18,7 @@
 
 namespace lfs::core {
 
+#ifndef GSPLAT_DELIVERY_MODE
     namespace {
 
         bool is_safe_identity_id(const std::string& value) {
@@ -98,28 +99,42 @@ namespace lfs::core {
         }
 
     } // namespace
+#endif
 
     ProvenanceStamp make_provenance_stamp() {
+#ifdef GSPLAT_DELIVERY_MODE
+        return ProvenanceStamp{};
+#else
         ProvenanceStamp stamp;
         stamp.export_id = uuid_v4();
         stamp.app_version = GIT_TAGGED_VERSION;
         stamp.build_commit = GIT_COMMIT_HASH_SHORT;
         stamp.exported_at = utc_now();
         return stamp;
+#endif
     }
 
     ProvenanceStamp make_minimal_provenance_stamp() {
+#ifdef GSPLAT_DELIVERY_MODE
+        return ProvenanceStamp{};
+#else
         ProvenanceStamp stamp;
         stamp.app_version = GIT_TAGGED_VERSION;
         stamp.build_commit = GIT_COMMIT_HASH_SHORT;
         return stamp;
+#endif
     }
 
     std::string provenance_to_json(const ProvenanceStamp& stamp) {
+#ifdef GSPLAT_DELIVERY_MODE
+        (void)stamp;
+        return "{}";
+#else
         std::string json = serialize_provenance_json(stamp, true);
         if (json.size() > 4096)
             json = serialize_provenance_json(stamp, false);
         return json;
+#endif
     }
 
 } // namespace lfs::core

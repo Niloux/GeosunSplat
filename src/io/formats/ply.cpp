@@ -3572,11 +3572,15 @@ namespace lfs::io {
                 std::string header;
                 header.reserve(512 + expected_properties * 32);
                 header += "ply\nformat binary_little_endian 1.0\n";
+#ifndef GSPLAT_DELIVERY_MODE
                 if (provenance) {
                     header += "comment geosunsplat_provenance ";
                     header += core::provenance_to_json(*provenance);
                     header += '\n';
                 }
+#else
+                (void)provenance;
+#endif
                 header += std::format("element vertex {}\n", N);
                 if (has_colors) {
                     header += "property uchar red\n"
@@ -3913,10 +3917,12 @@ namespace lfs::io {
             }
 
             // ASCII path via tinyply (binary uses parallel-pack above).
+#ifndef GSPLAT_DELIVERY_MODE
             if (provenance) {
                 ply.get_comments().push_back(
                     "geosunsplat_provenance " + core::provenance_to_json(*provenance));
             }
+#endif
 
             {
                 LOG_TIMER_DEBUG("PLY export: file write");
@@ -4167,9 +4173,11 @@ namespace lfs::io {
 
     Result<void> save_ply(const SplatData& splat_data, const PlySaveOptions& options_in) {
         PlySaveOptions options = options_in;
+#ifndef GSPLAT_DELIVERY_MODE
         if (!options.provenance) {
             options.provenance = core::make_minimal_provenance_stamp();
         }
+#endif
 
         if (!report_export_progress(options.progress_callback, 0.0f, "Preparing PLY"))
             return make_error(ErrorCode::CANCELLED, "Export cancelled by user", options.output_path);
@@ -4203,9 +4211,11 @@ namespace lfs::io {
 
     Result<void> save_ply(const PointCloud& point_cloud, const PlySaveOptions& options_in) {
         PlySaveOptions options = options_in;
+#ifndef GSPLAT_DELIVERY_MODE
         if (!options.provenance) {
             options.provenance = core::make_minimal_provenance_stamp();
         }
+#endif
 
         // Validation canonicalizes every attribute to one contiguous CPU tensor. Keep this
         // prepared copy alive through packing so direct GPU PointCloud exports do not download

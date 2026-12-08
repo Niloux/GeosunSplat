@@ -1,9 +1,11 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)] [string]$BuildDir,
-    [Parameter(Mandatory)] [string]$Config,
+    [string]$Config = '',
     [Parameter(Mandatory)] [string]$Output,
-    [Parameter(Mandatory)] [ValidatePattern('^[0-9a-f]{7,40}$')] [string]$GeosunPreRevision
+    [string]$GeosunPreRevision = '',
+    [switch]$Delivery,
+    [switch]$AllowDirty
 )
 
 $ErrorActionPreference = 'Stop'
@@ -23,7 +25,14 @@ function Get-Sha256([string]$Path) {
 }
 
 $build = (Resolve-Path -LiteralPath $BuildDir).ProviderPath
-$configPath = (Resolve-Path -LiteralPath $Config).ProviderPath
+$configPath = ''
+if (-not $Delivery) {
+    if (-not $Config) { throw '-Config is required for non-delivery trainer packages.' }
+    if ($GeosunPreRevision -notmatch '^[0-9a-f]{7,40}$') { throw '-GeosunPreRevision (7-40 hex chars) is required for non-delivery trainer packages.' }
+    $configPath = (Resolve-Path -LiteralPath $Config).ProviderPath
+} elseif ($Config) {
+    $configPath = (Resolve-Path -LiteralPath $Config).ProviderPath
+}
 $destination = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Output)
 $destination = $destination.TrimEnd([char[]]'\/')
 $stage = "$destination.pending"
@@ -41,18 +50,38 @@ if ($cache -notmatch '(?m)^GSPLAT_ENABLE_GUI:BOOL=OFF\r?$' -or
     $cache -notmatch '(?m)^CMAKE_CUDA_ARCHITECTURES:STRING=(80-virtual(;[0-9]+-real)*)\r?$') {
     throw 'Build the windows-release preset with -DGSPLAT_ENABLE_GUI=OFF, BUILD_CUDA_PTX_ONLY=ON, and BUILD_CUDA_MIN_SM=80 first.'
 }
+if ($Delivery) {
+    if ($cache -notmatch '(?m)^GSPLAT_DELIVERY_MODE:BOOL=ON\r?$') {
+        throw 'Delivery packaging requires -DGSPLAT_DELIVERY_MODE=ON in CMakeCache.txt.'
+    }
+    if ($configPath) {
+        if ($cache -notmatch '(?m)^GSPLAT_EMBEDDED_TRAINER_CONFIG:FILEPATH=([^\r\n]+)') {
+            throw 'Missing GSPLAT_EMBEDDED_TRAINER_CONFIG in CMakeCache.txt.'
+        }
+        $bakedConfig = (Resolve-Path -LiteralPath $Matches[1]).ProviderPath
+        if ($bakedConfig -ine $configPath) {
+            throw "Delivery build baked '$bakedConfig', which differs from -Config '$configPath'."
+        }
+    }
+} else {
+    if ($cache -match '(?m)^GSPLAT_DELIVERY_MODE:BOOL=ON\r?$') {
+        throw 'Non-delivery packaging cannot use a GSPLAT_DELIVERY_MODE=ON build.'
+    }
+}
 $null = $cache -match '(?m)^CMAKE_CUDA_ARCHITECTURES:STRING=([^\r\n]+)'
 $architectures = $Matches[1]
 $header = Get-Content -Raw -LiteralPath (Join-Path $build 'include/git_version.h')
 if ($header -notmatch 'GIT_COMMIT_HASH_SHORT "([0-9a-f]+)"') { throw 'Missing trainer build revision.' }
 $revision = $Matches[1]
-$dirty = (& git -C $PSScriptRoot status --porcelain --untracked-files=no) -ne $null
-if ($LASTEXITCODE -ne 0) { throw 'Cannot read git status.' }
-# A delivery must be reproducible from a commit: clean tree, built from HEAD.
-if ($dirty) { throw 'Working tree has uncommitted changes. Commit, rebuild, then package.' }
-$head = & git -C $PSScriptRoot rev-parse HEAD
-if ($LASTEXITCODE -ne 0 -or -not $head.StartsWith($revision)) {
-    throw "Trainer was built from $revision, not HEAD $head. Rebuild, then package."
+if (-not $AllowDirty) {
+    $dirty = (& git -C $PSScriptRoot status --porcelain --untracked-files=no) -ne $null
+    if ($LASTEXITCODE -ne 0) { throw 'Cannot read git status.' }
+    # A delivery must be reproducible from a commit: clean tree, built from HEAD.
+    if ($dirty) { throw 'Working tree has uncommitted changes. Commit, rebuild, then package.' }
+    $head = & git -C $PSScriptRoot rev-parse HEAD
+    if ($LASTEXITCODE -ne 0 -or -not $head.StartsWith($revision)) {
+        throw "Trainer was built from $revision, not HEAD $head. Rebuild, then package."
+    }
 }
 if ($header -notmatch 'GIT_TAGGED_VERSION "([^"]+)"') { throw 'Missing trainer build version.' }
 $version = $Matches[1]
@@ -60,13 +89,27 @@ $version = $Matches[1]
 New-Item -ItemType Directory -Path $stage | Out-Null
 & cmake --install $build --config Release --component runtime --prefix $stage
 if ($LASTEXITCODE -ne 0) { throw "Trainer install failed. Staged files are in $stage" }
-$trainerExe = Join-Path $stage 'bin/GeosunSplat.exe'
-if (-not (Test-Path -LiteralPath $trainerExe -PathType Leaf)) {
-    throw 'Trainer install did not produce bin/GeosunSplat.exe.'
-}
-New-Item -ItemType Directory -Path (Join-Path $stage 'config') | Out-Null
-Copy-Item -LiteralPath $configPath -Destination (Join-Path $stage 'config/trainer.json')
-@'
+
+if ($Delivery) {
+    $trainerExe = Join-Path $stage 'bin/gs_train.exe'
+    if (-not (Test-Path -LiteralPath $trainerExe -PathType Leaf)) {
+        throw 'Delivery trainer install did not produce bin/gs_train.exe.'
+    }
+    Get-ChildItem -LiteralPath $stage -Recurse -File -Filter '*.pdb' | ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force }
+    foreach ($forbidden in @('LICENSE', 'LICENSE-EXCEPTION.txt', 'THIRD_PARTY_LICENSES.md', 'README.md', 'package.json', 'share', 'config')) {
+        $target = Join-Path $stage $forbidden
+        if (Test-Path -LiteralPath $target) {
+            Remove-Item -LiteralPath $target -Recurse -Force
+        }
+    }
+} else {
+    $trainerExe = Join-Path $stage 'bin/GeosunSplat.exe'
+    if (-not (Test-Path -LiteralPath $trainerExe -PathType Leaf)) {
+        throw 'Trainer install did not produce bin/GeosunSplat.exe.'
+    }
+    New-Item -ItemType Directory -Path (Join-Path $stage 'config') | Out-Null
+    Copy-Item -LiteralPath $configPath -Destination (Join-Path $stage 'config/trainer.json')
+    @'
 # Geosun Splat Trainer
 
 Run this command from the extracted directory. Pass the GeosunPre delivery
@@ -107,20 +150,21 @@ package.json) free of charge from the distributor's published source channel
 or upon written request to the distributor.
 '@ | Set-Content -LiteralPath (Join-Path $stage 'README.md') -Encoding Ascii
 
-$files = [ordered]@{}
-Get-ChildItem -LiteralPath $stage -Recurse -File | Sort-Object FullName | ForEach-Object {
-    $relative = $_.FullName.Substring($stage.Length + 1).Replace('\', '/')
-    $files[$relative] = Get-Sha256 $_.FullName
+    $files = [ordered]@{}
+    Get-ChildItem -LiteralPath $stage -Recurse -File | Sort-Object FullName | ForEach-Object {
+        $relative = $_.FullName.Substring($stage.Length + 1).Replace('\', '/')
+        $files[$relative] = Get-Sha256 $_.FullName
+    }
+    $manifest = [ordered]@{
+        name = 'Geosun Splat Trainer'
+        version = $version
+        revision = $revision
+        geosunpre_revision = $GeosunPreRevision
+        cuda_architectures = $architectures
+        files = $files
+    }
+    $manifest | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $stage 'package.json') -Encoding UTF8
 }
-$manifest = [ordered]@{
-    name = 'Geosun Splat Trainer'
-    version = $version
-    revision = $revision
-    geosunpre_revision = $GeosunPreRevision
-    cuda_architectures = $architectures
-    files = $files
-}
-$manifest | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $stage 'package.json') -Encoding UTF8
 
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 [IO.Compression.ZipFile]::CreateFromDirectory($stage, $stagedArchive)

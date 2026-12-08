@@ -50,6 +50,8 @@ namespace lfs::training {
         : impl_(std::make_unique<Impl>()) {
         impl_->total_iterations = total_iterations;
         impl_->update_frequency = update_frequency;
+        impl_->start_time = std::chrono::steady_clock::now();
+#ifndef GSPLAT_DELIVERY_MODE
         impl_->progress_bar = std::make_unique<indicators::ProgressBar>();
 
         impl_->progress_bar->set_option(indicators::option::Start("["));
@@ -76,7 +78,9 @@ namespace lfs::training {
         std::vector<indicators::FontStyle> styles;
         styles.push_back(indicators::FontStyle::bold);
         impl_->progress_bar->set_option(indicators::option::FontStyles(styles));
-        impl_->start_time = std::chrono::steady_clock::now();
+#else
+        (void)phase_label;
+#endif
     }
 
     TrainingProgress::~TrainingProgress() {
@@ -88,6 +92,13 @@ namespace lfs::training {
         const float loss,
         const int splat_count,
         const Phase phase) {
+#ifdef GSPLAT_DELIVERY_MODE
+        (void)current_iteration;
+        (void)loss;
+        (void)splat_count;
+        (void)phase;
+        return;
+#else
         if (current_iteration % impl_->update_frequency != 0) {
             return;
         }
@@ -101,13 +112,16 @@ namespace lfs::training {
                 << " | Splats: " << splat_count
                 << " " << phase_label(phase);
         impl_->progress_bar->set_option(indicators::option::PostfixText(postfix.str()));
+#endif
     }
 
     void TrainingProgress::pause() {
+#ifndef GSPLAT_DELIVERY_MODE
         if (!impl_->progress_bar->is_completed()) {
             impl_->progress_bar->mark_as_completed();
             std::cout << std::endl;
         }
+#endif
     }
 
     void TrainingProgress::resume(
@@ -115,12 +129,25 @@ namespace lfs::training {
         const float loss,
         const int splat_count,
         const Phase phase) {
+#ifdef GSPLAT_DELIVERY_MODE
+        (void)current_iteration;
+        (void)loss;
+        (void)splat_count;
+        (void)phase;
+        return;
+#else
         impl_->progress_bar->set_progress(static_cast<size_t>(
             static_cast<float>(current_iteration) / impl_->total_iterations * 100));
         update(current_iteration, loss, splat_count, phase);
+#endif
     }
 
     void TrainingProgress::complete(const bool user_stopped, const int actual_iterations) {
+#ifdef GSPLAT_DELIVERY_MODE
+        (void)user_stopped;
+        (void)actual_iterations;
+        return;
+#else
         if (!impl_->progress_bar->is_completed()) {
             const int iterations = actual_iterations > 0 ? actual_iterations : impl_->total_iterations;
             const float fraction = impl_->total_iterations > 0
@@ -135,10 +162,17 @@ namespace lfs::training {
             impl_->progress_bar->mark_as_completed();
             std::cout << std::endl;
         }
+#endif
     }
 
     void TrainingProgress::print_final_summary(const int final_splats, const int actual_iterations,
                                                const bool user_stopped) {
+#ifdef GSPLAT_DELIVERY_MODE
+        (void)final_splats;
+        (void)actual_iterations;
+        (void)user_stopped;
+        return;
+#else
         complete(user_stopped, actual_iterations);
 
         const auto end_time = std::chrono::steady_clock::now();
@@ -168,5 +202,6 @@ namespace lfs::training {
                   << (user_stopped ? "* Final splats: " : "✓ Final splats: ") << final_splats
 #endif
                   << std::endl;
+#endif
     }
 } // namespace lfs::training

@@ -6,16 +6,20 @@
 
 #include "core/logger.hpp"
 #include "core/path_utils.hpp"
+#include "io/scene_bundle.hpp"
 
 #include <algorithm>
 #include <cmath>
+#ifndef GSPLAT_DELIVERY_MODE
 #include <fstream>
 #include <nlohmann/json.hpp>
+#endif
 #include <string_view>
 
 namespace lfs::training {
 
     namespace {
+#ifndef GSPLAT_DELIVERY_MODE
         constexpr std::string_view kSidecarName = "supervision.json";
         constexpr std::string_view kLinearDepthEncoding = "linear_[min_d,max_d]_to_[0.02,1.0]*65535";
 
@@ -23,18 +27,59 @@ namespace lfs::training {
             const auto it = json.find(key);
             return it != json.end() && it->is_string() ? it->get<std::string>() : std::string{};
         }
+#endif
 
         [[nodiscard]] std::string normalize_rel_name(std::string name) {
             std::replace(name.begin(), name.end(), '\\', '/');
             return name;
         }
+
+        [[nodiscard]] std::optional<LasPriorSidecar> read_from_scene_bundle(
+            const std::filesystem::path& dataset_path) {
+            const auto bundle_path = dataset_path / "scene.dat";
+            std::error_code ec;
+            if (!lfs::core::native_fs::is_regular_file(bundle_path, ec)) {
+                return std::nullopt;
+            }
+            const auto bundle = lfs::io::read_scene_bundle(bundle_path);
+            if (!bundle) {
+                return std::nullopt;
+            }
+            LasPriorSidecar sidecar;
+            sidecar.ssi_depth = (bundle->flags & lfs::io::SceneBundle::kFlagHasSsiDepth) != 0;
+            sidecar.ray_distance = (bundle->flags & lfs::io::SceneBundle::kFlagHasRayDistance) != 0;
+            sidecar.normals_camera_opencv =
+                (bundle->flags & lfs::io::SceneBundle::kFlagHasNormalsCameraOpenCV) != 0;
+            sidecar.metric_aligned =
+                (bundle->flags & lfs::io::SceneBundle::kFlagHasMetricDepthRanges) != 0;
+            if (sidecar.metric_aligned) {
+                sidecar.depth_alignment = "las_metric";
+                sidecar.metric_depth_ranges.reserve(bundle->images.size());
+                for (const auto& img : bundle->images) {
+                    if (std::isfinite(img.depth_min_m) && std::isfinite(img.depth_max_m) &&
+                        img.depth_min_m > 0.0f && img.depth_max_m > img.depth_min_m + 1.0e-4f) {
+                        sidecar.metric_depth_ranges.emplace(
+                            normalize_rel_name(img.name),
+                            LasPriorSidecar::MetricDepthRange{img.depth_min_m, img.depth_max_m});
+                    }
+                }
+                sidecar.metric_aligned = !sidecar.metric_depth_ranges.empty();
+            }
+            if (!sidecar.ssi_depth && !sidecar.normals_camera_opencv && !sidecar.metric_aligned) {
+                return std::nullopt;
+            }
+            return sidecar;
+        }
     } // namespace
 
     std::optional<LasPriorSidecar> read_las_prior_sidecar(const std::filesystem::path& dataset_path) {
+#ifdef GSPLAT_DELIVERY_MODE
+        return read_from_scene_bundle(dataset_path);
+#else
         const auto path = dataset_path / kSidecarName;
         std::error_code ec;
         if (!lfs::core::native_fs::exists(path, ec)) {
-            return std::nullopt;
+            return read_from_scene_bundle(dataset_path);
         }
         std::ifstream file;
         if (!lfs::core::open_file_for_read(path, file)) {
@@ -97,6 +142,7 @@ namespace lfs::training {
             return std::nullopt;
         }
         return sidecar;
+#endif
     }
 
     std::vector<std::string> apply_las_prior_defaults(

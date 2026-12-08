@@ -344,15 +344,17 @@ function(gsplat_install_runtime)
         )
     endif()
 
-    install(FILES
-        "${CMAKE_SOURCE_DIR}/LICENSE"
-        "${CMAKE_SOURCE_DIR}/LICENSE-EXCEPTION.txt"
-        "${CMAKE_SOURCE_DIR}/THIRD_PARTY_LICENSES.md"
-        DESTINATION "."
-        COMPONENT ${ARG_COMPONENT}
-    )
-    install(DIRECTORY "${CMAKE_SOURCE_DIR}/resources/licenses/"
-        DESTINATION "${CMAKE_INSTALL_DATADIR}/GeosunSplat/licenses"
-        COMPONENT ${ARG_COMPONENT}
-    )
+    if(NOT GSPLAT_DELIVERY_MODE)
+        install(FILES
+            "${CMAKE_SOURCE_DIR}/LICENSE"
+            "${CMAKE_SOURCE_DIR}/LICENSE-EXCEPTION.txt"
+            "${CMAKE_SOURCE_DIR}/THIRD_PARTY_LICENSES.md"
+            DESTINATION "."
+            COMPONENT ${ARG_COMPONENT}
+        )
+        install(DIRECTORY "${CMAKE_SOURCE_DIR}/resources/licenses/"
+            DESTINATION "${CMAKE_INSTALL_DATADIR}/GeosunSplat/licenses"
+            COMPONENT ${ARG_COMPONENT}
+        )
+    endif()
 endfunction()

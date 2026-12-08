@@ -27,6 +27,12 @@ endif()
 option(GSPLAT_ENABLE_GUI "Build the Win32/D3D11/ImGui graphical interface (WIN32 only)" ${_gsplat_enable_gui_default})
 unset(_gsplat_enable_gui_default)
 option(GSPLAT_BUILD_TESTS "Build tests" OFF)
+option(GSPLAT_DELIVERY_MODE "Build delivery binary without sensitive logging/metadata/plaintext configs" OFF)
+set(GSPLAT_EMBEDDED_TRAINER_CONFIG "" CACHE FILEPATH "Trainer JSON baked into delivery binary at compile time")
+
+if(GSPLAT_DELIVERY_MODE AND GSPLAT_ENABLE_GUI)
+    message(FATAL_ERROR "GSPLAT_DELIVERY_MODE=ON requires GSPLAT_ENABLE_GUI=OFF")
+endif()
 
 # Keep GUI and test-only packages explicit in the manifest feature set.
 # Command-line cache values are visible before project(), when the vcpkg
@@ -110,9 +116,26 @@ if(WIN32)
 endif()
 include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/WindowsVersionResource.cmake")
 
-set(GSPLAT_PRODUCT_NAME "Geosun Splat")
-set(GSPLAT_PRODUCT_COMMAND "geosunsplat")
-set(GSPLAT_LOG_FILENAME "geosunsplat.log")
+if(GSPLAT_DELIVERY_MODE)
+    add_compile_definitions(GSPLAT_DELIVERY_MODE=1)
+    set(GSPLAT_PRODUCT_NAME "Geosun 3DGS")
+    set(GSPLAT_PRODUCT_COMMAND "gs_train")
+    set(GSPLAT_LOG_FILENAME "")
+    set(GSPLAT_LEGAL_COPYRIGHT "Copyright (c) 2026 Geosun")
+    include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/GenerateEmbeddedTrainerConfig.cmake")
+    if(NOT GSPLAT_EMBEDDED_TRAINER_CONFIG)
+        message(FATAL_ERROR "GSPLAT_DELIVERY_MODE=ON requires -DGSPLAT_EMBEDDED_TRAINER_CONFIG=<path/to/trainer.json>")
+    endif()
+    gsplat_generate_embedded_trainer_config(
+        "${GSPLAT_EMBEDDED_TRAINER_CONFIG}"
+        "${CMAKE_BINARY_DIR}/include/embedded_trainer_config.hpp"
+    )
+else()
+    set(GSPLAT_PRODUCT_NAME "Geosun Splat")
+    set(GSPLAT_PRODUCT_COMMAND "geosunsplat")
+    set(GSPLAT_LOG_FILENAME "geosunsplat.log")
+    set(GSPLAT_LEGAL_COPYRIGHT "Copyright (c) 2026 Geosun (derived from LichtFeld Studio, GPL-3.0-or-later)")
+endif()
 configure_file(cmake/product_identity.hpp.in include/product_identity.hpp @ONLY)
 add_compile_definitions(LFS_STATIC_BUILD)
 

@@ -70,7 +70,11 @@ int main(int argc, char* argv[]) {
         return 0;
     }
     if (cli.mode == lfs::app::AppMode::Version) {
+#ifdef GSPLAT_DELIVERY_MODE
+        std::println("{}", GSPLAT_PRODUCT_NAME);
+#else
         std::println("{} {} ({})", GSPLAT_PRODUCT_NAME, GIT_TAGGED_VERSION, GIT_COMMIT_HASH_SHORT);
+#endif
         return 0;
     }
 

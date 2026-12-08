@@ -64,11 +64,9 @@ namespace lfs::io {
 
     } // namespace detail
 
-    inline constexpr std::array<const char*, 4> MASK_SEARCH_FOLDERS = {
-        "masks",
-        "mask",
-        "segmentation",
-        "dynamic_masks",
+#ifdef GSPLAT_DELIVERY_MODE
+    inline constexpr std::array<const char*, 1> MASK_SEARCH_FOLDERS = {
+        ".gs/c0",
     };
 
     inline constexpr std::array<const char*, 4> MASK_SEARCH_EXTENSIONS = {
@@ -78,9 +76,8 @@ namespace lfs::io {
         ".mask.png",
     };
 
-    inline constexpr std::array<const char*, 2> DEPTH_SEARCH_FOLDERS = {
-        "depth",
-        "depths",
+    inline constexpr std::array<const char*, 1> DEPTH_SEARCH_FOLDERS = {
+        ".gs/c1",
     };
 
     inline constexpr std::array<const char*, 6> DEPTH_SEARCH_EXTENSIONS = {
@@ -92,10 +89,46 @@ namespace lfs::io {
         ".depth.png",
     };
 
-    inline constexpr std::array<const char*, 2> NORMAL_SEARCH_FOLDERS = {
+    inline constexpr std::array<const char*, 1> NORMAL_SEARCH_FOLDERS = {
+        ".gs/c2",
+    };
+#else
+    inline constexpr std::array<const char*, 5> MASK_SEARCH_FOLDERS = {
+        "masks",
+        "mask",
+        "segmentation",
+        "dynamic_masks",
+        ".gs/c0",
+    };
+
+    inline constexpr std::array<const char*, 4> MASK_SEARCH_EXTENSIONS = {
+        ".png",
+        ".jpg",
+        ".jpeg",
+        ".mask.png",
+    };
+
+    inline constexpr std::array<const char*, 3> DEPTH_SEARCH_FOLDERS = {
+        "depth",
+        "depths",
+        ".gs/c1",
+    };
+
+    inline constexpr std::array<const char*, 6> DEPTH_SEARCH_EXTENSIONS = {
+        ".png",
+        ".jpg",
+        ".jpeg",
+        ".tif",
+        ".tiff",
+        ".depth.png",
+    };
+
+    inline constexpr std::array<const char*, 3> NORMAL_SEARCH_FOLDERS = {
         "normal",
         "normals",
+        ".gs/c2",
     };
+#endif
 
     inline constexpr std::array<const char*, 3> NORMAL_SEARCH_EXTENSIONS = {
         ".png",

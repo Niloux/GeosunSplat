@@ -250,6 +250,24 @@ namespace lfs::core {
 } // namespace lfs::core
 
 // Global macros
+#if defined(GSPLAT_DELIVERY_MODE)
+#define LOG_TRACE(...) ((void)0)
+#define LOG_DEBUG(...) ((void)0)
+#define LOG_INFO(...) ((void)0)
+#define LOG_PERF(...) ((void)0)
+#define LOG_WARN(...) ((void)0)
+#define LOG_ERROR(...) \
+    ::lfs::core::Logger::get().log_internal(::lfs::core::LogLevel::Error, LFS_SOURCE_SITE_CURRENT(), __VA_ARGS__)
+#define LOG_CRITICAL(...) \
+    ::lfs::core::Logger::get().log_internal(::lfs::core::LogLevel::Critical, LFS_SOURCE_SITE_CURRENT(), __VA_ARGS__)
+#define LOG_DELIVERY(...) \
+    ::lfs::core::Logger::get().log_internal(::lfs::core::LogLevel::Info, LFS_SOURCE_SITE_CURRENT(), __VA_ARGS__)
+
+#define LOG_TIMER(name) ((void)0)
+#define LOG_TIMER_THRESHOLD(name, min_log_ms) ((void)0)
+#define LOG_TIMER_TRACE(name) ((void)0)
+#define LOG_TIMER_DEBUG(name) ((void)0)
+#else
 #define LOG_TRACE(...) \
     ::lfs::core::Logger::get().log_internal(::lfs::core::LogLevel::Trace, LFS_SOURCE_SITE_CURRENT(), __VA_ARGS__)
 
@@ -271,6 +289,9 @@ namespace lfs::core {
 #define LOG_CRITICAL(...) \
     ::lfs::core::Logger::get().log_internal(::lfs::core::LogLevel::Critical, LFS_SOURCE_SITE_CURRENT(), __VA_ARGS__)
 
+#define LOG_DELIVERY(...) \
+    ::lfs::core::Logger::get().log_internal(::lfs::core::LogLevel::Info, LFS_SOURCE_SITE_CURRENT(), __VA_ARGS__)
+
 // Helper macros to force expansion of __COUNTER__ before concatenation
 #define _LOG_TIMER_CONCAT_IMPL(x, y)  x##y
 #define _LOG_TIMER_MACRO_CONCAT(x, y) _LOG_TIMER_CONCAT_IMPL(x, y)
@@ -288,5 +309,6 @@ namespace lfs::core {
 #define LOG_TIMER_DEBUG(name)                                               \
     ::lfs::core::ScopedTimer _LOG_TIMER_MACRO_CONCAT(_timer_, __COUNTER__)( \
         (name), ::lfs::core::LogLevel::Debug, LFS_SOURCE_SITE_CURRENT())
+#endif
 
 // Memory logging: use LOG_DEBUG("[MEM] ...") and filter with --log-filter "*MEM*"

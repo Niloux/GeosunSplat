@@ -1645,9 +1645,11 @@ namespace lfs::io {
         }
 
         SogEncodeOptions options = options_in;
+#ifndef GSPLAT_DELIVERY_MODE
         if (!options.provenance) {
             options.provenance = core::make_minimal_provenance_stamp();
         }
+#endif
 
         try {
             const auto export_started = std::chrono::steady_clock::now();
@@ -2392,11 +2394,15 @@ namespace lfs::io {
 
             nlohmann::json meta;
             meta["version"] = 2;
+#ifdef GSPLAT_DELIVERY_MODE
+            meta["asset"]["generator"] = "Geosun 3DGS";
+#else
             meta["asset"]["generator"] = "Geosun Splat";
             if (options.provenance) {
                 meta["asset"]["geosunsplat_provenance"] =
                     nlohmann::json::parse(core::provenance_to_json(*options.provenance));
             }
+#endif
             meta["count"] = num_rows;
 
             meta["means"]["mins"] = {means_min_max[0][0], means_min_max[1][0], means_min_max[2][0]};

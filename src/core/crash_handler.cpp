@@ -361,6 +361,7 @@ namespace lfs::core {
                 return;
             }
 
+#ifndef GSPLAT_DELIVERY_MODE
             if (const auto log_dir = runtime_log_directory()) {
                 const auto date = std::chrono::floor<std::chrono::seconds>(std::chrono::system_clock::now());
 #ifdef _WIN32
@@ -374,6 +375,7 @@ namespace lfs::core {
                 g_crash_log_native_path = lfs::core::native_fs::native_path(g_crash_log_path);
 #endif
             }
+#endif
 #ifdef _WIN32
             SetUnhandledExceptionFilter(unhandled_exception_filter);
 #else
@@ -390,10 +392,12 @@ namespace lfs::core {
 #endif
 
             std::set_terminate(terminate_handler);
+#ifndef GSPLAT_DELIVERY_MODE
             if (!g_crash_log_path.empty()) {
                 const std::string path = path_to_utf8(g_crash_log_path);
                 std::fprintf(stderr, "Crash diagnostics: %s\n", path.c_str());
             }
+#endif
         });
     }
 

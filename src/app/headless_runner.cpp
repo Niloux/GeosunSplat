@@ -24,6 +24,7 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <format>
 #include <fstream>
@@ -110,10 +111,14 @@ namespace lfs::app {
         params->optimization.headless = true;
         ProgressReporter progress(params->progress_file);
 
+#ifdef GSPLAT_DELIVERY_MODE
+        LOG_DELIVERY("{} started", GSPLAT_PRODUCT_NAME);
+#else
         LOG_INFO("{} {} ({})", GSPLAT_PRODUCT_NAME, GIT_TAGGED_VERSION, GIT_COMMIT_HASH_SHORT);
         if (!params->optimization.config_file.empty()) {
             LOG_INFO("Using training config: {}", params->optimization.config_file);
         }
+#endif
         apply_process_tuning();
         if (const auto gpu = preflight_gpu(min_sm); !gpu.ok) {
             progress.emit({{"type", "failed"}, {"stage", "loading"}, {"error", gpu.error}});
@@ -128,22 +133,43 @@ namespace lfs::app {
 
         // Scene and trainer stay alive until flush_and_exit so CUDA allocations
         // are torn down explicitly through teardown_and_exit().
+#ifdef GSPLAT_DELIVERY_MODE
+        LOG_DELIVERY("Loading scene");
+#endif
         lfs::core::Scene scene;
         if (const auto result = lfs::training::loadTrainingDataIntoScene(*params, scene); !result) {
+#ifdef GSPLAT_DELIVERY_MODE
+            constexpr const char* kLoadSceneErr = "Failed to load scene";
+            LOG_ERROR("{}", kLoadSceneErr);
+            progress.emit({{"type", "failed"}, {"stage", "loading"}, {"error", kLoadSceneErr}});
+#else
             LOG_ERROR("Failed to load training data: {}", result.error());
             progress.emit({{"type", "failed"}, {"stage", "loading"}, {"error", result.error()}});
+#endif
             teardown_and_exit(1, false);
         }
         if (const auto result = lfs::training::initializeTrainingModel(*params, scene); !result) {
+#ifdef GSPLAT_DELIVERY_MODE
+            constexpr const char* kInitSceneErr = "Failed to initialize scene";
+            LOG_ERROR("{}", kInitSceneErr);
+            progress.emit({{"type", "failed"}, {"stage", "loading"}, {"error", kInitSceneErr}});
+#else
             LOG_ERROR("Failed to initialize model: {}", result.error());
             progress.emit({{"type", "failed"}, {"stage", "loading"}, {"error", result.error()}});
+#endif
             teardown_and_exit(1, false);
         }
 
         auto trainer = std::make_unique<lfs::training::Trainer>(scene);
         if (const auto result = trainer->initialize(*params); !result) {
+#ifdef GSPLAT_DELIVERY_MODE
+            constexpr const char* kInitTrainerErr = "Failed to initialize trainer";
+            LOG_ERROR("{}", kInitTrainerErr);
+            progress.emit({{"type", "failed"}, {"stage", "loading"}, {"error", kInitTrainerErr}});
+#else
             LOG_ERROR("Failed to initialize trainer: {}", result.error());
             progress.emit({{"type", "failed"}, {"stage", "loading"}, {"error", result.error()}});
+#endif
             trainer->shutdown();
             static_cast<void>(trainer.release());
             teardown_and_exit(1, false);
@@ -151,9 +177,30 @@ namespace lfs::app {
         configure_lpips_preparer(*trainer, *params);
         lfs::core::Tensor::trim_memory_pool();
 
+#ifdef GSPLAT_DELIVERY_MODE
+        std::atomic<int> last_logged_bucket{-1};
+        trainer->set_progress_callback([&progress, &last_logged_bucket](const int iter, const int total_iters) {
+            progress.emit_throttled_progress(iter, total_iters);
+            if (total_iters > 0) {
+                const int pct = std::clamp(
+                    static_cast<int>((static_cast<long long>(iter) * 100LL) / total_iters),
+                    0, 100);
+                const int bucket = pct / 10;
+                int prev = last_logged_bucket.load(std::memory_order_relaxed);
+                while (bucket > prev &&
+                       !last_logged_bucket.compare_exchange_weak(prev, bucket, std::memory_order_relaxed)) {
+                }
+                if (bucket > prev) {
+                    LOG_DELIVERY("Progress: {}% ({}/{})", bucket * 10, iter, total_iters);
+                }
+            }
+        });
+        LOG_DELIVERY("Training started ({} iterations)", trainer->get_total_iterations());
+#else
         trainer->set_progress_callback([&progress](const int iter, const int total_iters) {
             progress.emit_throttled_progress(iter, total_iters);
         });
+#endif
         progress.emit({
             {"type", "stage"},
             {"stage", "training"},
@@ -162,8 +209,14 @@ namespace lfs::app {
         });
 
         if (const auto result = trainer->train(coordinator.stop_token()); !result) {
+#ifdef GSPLAT_DELIVERY_MODE
+            const std::string user_msg(result.error().user_message());
+            const std::string& err_msg = user_msg.empty() ? std::string("Training failed") : user_msg;
+            LOG_ERROR("{}", err_msg);
+#else
             const std::string err_msg = lfs::format_for_developer(result.error());
             LOG_ERROR("Training error: {}", err_msg);
+#endif
             progress.emit({{"type", "failed"}, {"stage", "training"}, {"error", err_msg}});
             trainer->shutdown();
             static_cast<void>(trainer.release());
@@ -173,7 +226,11 @@ namespace lfs::app {
         if (coordinator.interrupted() && params->skip_export_on_cancel) {
             const int cur_iter = trainer->get_current_iteration();
             const int total_iters = trainer->get_total_iterations();
+#ifdef GSPLAT_DELIVERY_MODE
+            LOG_DELIVERY("Cancelled ({}/{})", cur_iter, total_iters);
+#else
             LOG_INFO("Training cancelled at iteration {}/{}; skipping final export", cur_iter, total_iters);
+#endif
             progress.emit({
                 {"type", "cancelled"},
                 {"stage", "training"},
@@ -196,11 +253,19 @@ namespace lfs::app {
         trainer->shutdown();
         static_cast<void>(trainer.release());
         if (!exported) {
+#ifdef GSPLAT_DELIVERY_MODE
+            const std::string user_msg(exported.error().user_message());
+            const std::string& err_msg = user_msg.empty() ? std::string("Export failed") : user_msg;
+#else
             const std::string err_msg = lfs::format_for_developer(exported.error());
+#endif
             LOG_ERROR("{}", err_msg);
             progress.emit({{"type", "failed"}, {"stage", "exporting"}, {"error", err_msg}});
             teardown_and_exit(1, false);
         }
+#ifdef GSPLAT_DELIVERY_MODE
+        LOG_DELIVERY("Completed ({} files exported)", export_summary.files.size());
+#endif
 
         nlohmann::json files_json = nlohmann::json::array();
         for (const auto& f : export_summary.files) {

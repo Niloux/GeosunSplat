@@ -2,13 +2,19 @@
 #
 # SPDX-License-Identifier: GPL-3.0-or-later
 
-add_library(gsplat_app STATIC
+set(_gsplat_app_sources
     runtime_context.cpp
     cli_parser.cpp
-    training_session.cpp
     headless_runner.cpp
     partition_training.cpp
     partition_train_cli.cpp
+)
+if(NOT GSPLAT_DELIVERY_MODE)
+    list(APPEND _gsplat_app_sources training_session.cpp)
+endif()
+
+add_library(gsplat_app STATIC
+    ${_gsplat_app_sources}
 )
 
 target_include_directories(gsplat_app
@@ -91,12 +97,19 @@ if(WIN32 AND _gsplat_app_multi_config)
     )
 endif()
 
+if(GSPLAT_DELIVERY_MODE)
+    set_target_properties(GeosunSplat PROPERTIES OUTPUT_NAME "gs_train")
+endif()
+
 if(MSVC)
     target_compile_options(GeosunSplat PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/W4>)
+    if(GSPLAT_DELIVERY_MODE)
+        target_link_options(GeosunSplat PRIVATE /DEBUG:NONE /OPT:REF /OPT:ICF)
+    endif()
 endif()
 
 if(WIN32)
-    gsplat_add_windows_version_resource(GeosunSplat "Geosun Splat")
+    gsplat_add_windows_version_resource(GeosunSplat "${GSPLAT_PRODUCT_NAME}")
 endif()
 
 if(COMMAND gsplat_deploy_runtime_deps)

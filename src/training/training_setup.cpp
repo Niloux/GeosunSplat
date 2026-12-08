@@ -1651,7 +1651,7 @@ namespace lfs::training {
         lfs::io::Result<void> save_final_splat(const lfs::core::SplatData& splat,
                                                const std::filesystem::path& output,
                                                const lfs::core::param::OutputFormat format,
-                                               const lfs::core::ProvenanceStamp& provenance,
+                                               const std::optional<lfs::core::ProvenanceStamp>& provenance,
                                                const lfs::core::param::TrainingParameters& params) {
             using lfs::core::param::OutputFormat;
             switch (format) {
@@ -1750,13 +1750,17 @@ namespace lfs::training {
                                      ? std::format("splat_{}", trainer.get_current_iteration())
                                      : params.dataset.output_stem();
 
-        lfs::core::ProvenanceStamp stamp = params.include_provenance
-                                               ? lfs::core::make_provenance_stamp()
-                                               : lfs::core::make_minimal_provenance_stamp();
-        if (params.include_provenance) {
-            stamp.iteration = trainer.get_current_iteration();
-            stamp.strategy = params.optimization.strategy;
+#ifdef GSPLAT_DELIVERY_MODE
+        const std::optional<lfs::core::ProvenanceStamp> stamp = std::nullopt;
+#else
+        std::optional<lfs::core::ProvenanceStamp> stamp = params.include_provenance
+                                                              ? lfs::core::make_provenance_stamp()
+                                                              : lfs::core::make_minimal_provenance_stamp();
+        if (params.include_provenance && stamp) {
+            stamp->iteration = trainer.get_current_iteration();
+            stamp->strategy = params.optimization.strategy;
         }
+#endif
 
         std::shared_ptr<const lfs::core::SkyboxSHSnapshot> skybox;
         if (params.optimization.bg_mode == lfs::core::param::BackgroundMode::Skybox) {

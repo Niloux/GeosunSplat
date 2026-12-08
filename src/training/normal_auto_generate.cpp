@@ -183,8 +183,12 @@ namespace lfs::training {
                 .code = lfs::ErrorCode::FailedPrecondition,
                 .domain = lfs::ErrorDomain::Training,
                 .user_message = "prior map generation is not available in this build",
+#ifdef GSPLAT_DELIVERY_MODE
+                .detail = "Depth/normal priors must be provided with the dataset",
+#else
                 .detail = "MoGe-2 is not built; provide depth/normal maps with the dataset "
                           "or pass --no-depth-auto-generate / --no-normal-auto-generate",
+#endif
                 .detection = LFS_SOURCE_SITE_CURRENT(),
             }));
         }

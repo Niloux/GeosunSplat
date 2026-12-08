@@ -65,7 +65,11 @@ namespace lfs::core {
         constexpr size_t MAX_BUFFERED_MESSAGE_BYTES = 64 * 1024;
         constexpr size_t DEFAULT_LOG_ROTATION_MAX_BYTES = 10 * 1024 * 1024;
         constexpr size_t DEFAULT_LOG_ROTATION_MAX_FILES = 4;
+#ifdef GSPLAT_DELIVERY_MODE
+        constexpr const char* DEFAULT_LOG_FILE_PATTERN = "[%Y-%m-%d %H:%M:%S.%e] [%l] %v";
+#else
         constexpr const char* DEFAULT_LOG_FILE_PATTERN = "[%Y-%m-%d %H:%M:%S.%e] [%l] %s:%# %v";
+#endif
 
         // Convert glob pattern to regex: * -> .*, ? -> .
         std::string glob_to_regex(const std::string& glob) {
@@ -193,6 +197,12 @@ namespace lfs::core {
         }
 
         [[nodiscard]] std::string format_log_line(const LogEntrySnapshot& entry) {
+#ifdef GSPLAT_DELIVERY_MODE
+            return std::format("[{}] [{}] {}",
+                               format_timestamp(entry.timestamp),
+                               log_level_tag(entry.level),
+                               entry.message);
+#else
             const std::string_view file = entry.file.empty() ? std::string_view("unknown") : std::string_view(entry.file);
             return std::format("[{}] [{}] {}:{}  {}",
                                format_timestamp(entry.timestamp),
@@ -200,6 +210,7 @@ namespace lfs::core {
                                file,
                                entry.line,
                                entry.message);
+#endif
         }
 
         [[nodiscard]] constexpr bool passes_display_filter(const LogLevel message_level,
@@ -307,6 +318,27 @@ namespace lfs::core {
 
                 std::string output_msg = is_perf ? strip_perf_prefix(msg_view) : std::string(msg_view);
 
+#ifdef GSPLAT_DELIVERY_MODE
+#ifdef _WIN32
+                const auto console = detail::console_output_handle(target_);
+                if (console != INVALID_HANDLE_VALUE) {
+                    const auto line = std::format("[{:02}:{:02}:{:02}.{:03}] [{}] {}\n",
+                                                  tm.tm_hour, tm.tm_min, tm.tm_sec, static_cast<int>(millis),
+                                                  level_str, output_msg);
+                    std::fflush(target_);
+                    if (detail::write_console_utf8(console, line))
+                        return;
+                }
+#endif
+                std::fprintf(target_, "[%02d:%02d:%02d.%03d] [%s] %s\n",
+                             tm.tm_hour, tm.tm_min, tm.tm_sec, static_cast<int>(millis),
+                             level_str, output_msg.c_str());
+                if (!is_perf) {
+                    std::fflush(target_);
+                }
+                (void)color;
+                (void)filename;
+#else
 #ifdef _WIN32
                 const auto console = detail::console_output_handle(target_);
                 if (console != INVALID_HANDLE_VALUE) {
@@ -328,6 +360,7 @@ namespace lfs::core {
                 if (!is_perf) {
                     std::fflush(target_);
                 }
+#endif
             }
 
             void flush_() override { std::fflush(target_); }
@@ -670,7 +703,12 @@ namespace lfs::core {
         impl_->memory_sink->set_level(spdlog::level::trace);
         sinks.push_back(impl_->memory_sink);
 
+#ifdef GSPLAT_DELIVERY_MODE
+        (void)default_log_dir_override;
+        const std::optional<fs::path> default_log_path = std::nullopt;
+#else
         const std::optional<fs::path> default_log_path = resolve_default_log_path(default_log_dir_override);
+#endif
         const bool explicit_log_file = !log_file.empty();
         const fs::path explicit_path = explicit_log_file ? utf8_to_path(log_file) : fs::path{};
         bool explicit_uses_default = false;
@@ -705,6 +743,7 @@ namespace lfs::core {
         global_level_ = static_cast<uint8_t>(console_level);
         capture_all_to_file_ = !log_file.empty();
 
+#ifndef GSPLAT_DELIVERY_MODE
         if (default_log_path) {
             impl_->logger->log(spdlog::source_loc{__FILE__, __LINE__, __func__},
                                spdlog::level::info, "Log file: {}", path_to_utf8(*default_log_path));
@@ -723,6 +762,7 @@ namespace lfs::core {
         // real diagnostic without changing the terminal's shared code page.
         impl_->logger->log(spdlog::source_loc{__FILE__, __LINE__, __func__}, spdlog::level::info,
                            GSPLAT_PRODUCT_NAME " logger initialized \xE2\x80\x94 UTF-8 console: \xE2\x9C\x93");
+#endif
 #endif
     }
 
