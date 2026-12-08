@@ -665,6 +665,12 @@ namespace lfs::training {
             if (params.init_path) {
                 params_json["init_path"] = *params.init_path;
             }
+            if (params.cropbox) {
+                params_json["cropbox"] = *params.cropbox;
+                if (params.cropbox_rotation) {
+                    params_json["cropbox_rotation"] = *params.cropbox_rotation;
+                }
+            }
             if (params.exclude_frozen_add_splats_from_export) {
                 params_json["exclude_frozen_add_splats_from_export"] =
                     true;
@@ -689,11 +695,6 @@ namespace lfs::training {
             if (!params.view_paths.empty()) {
                 params_json["view_paths"] =
                     paths_to_utf8(params.view_paths);
-            }
-            if (params.import_cameras_path) {
-                params_json["import_cameras_path"] =
-                    lfs::core::path_to_utf8(
-                        *params.import_cameras_path);
             }
             if (!params.add_splat_paths.empty()) {
                 params_json["add_splat_paths"] =
@@ -893,12 +894,6 @@ namespace lfs::training {
                     loaded_params.optimization.headless;
                 const auto runtime_auto_train =
                     loaded_params.optimization.auto_train;
-                const auto runtime_no_splash =
-                    loaded_params.optimization.no_splash;
-                const auto runtime_debug_python =
-                    loaded_params.optimization.debug_python;
-                const auto runtime_debug_python_port =
-                    loaded_params.optimization.debug_python_port;
                 const auto runtime_config_file =
                     loaded_params.optimization.config_file;
                 const auto cli_iterations_set =
@@ -923,12 +918,6 @@ namespace lfs::training {
                     runtime_headless;
                 loaded_params.optimization.auto_train =
                     runtime_auto_train;
-                loaded_params.optimization.no_splash =
-                    runtime_no_splash;
-                loaded_params.optimization.debug_python =
-                    runtime_debug_python;
-                loaded_params.optimization.debug_python_port =
-                    runtime_debug_python_port;
                 loaded_params.optimization.config_file =
                     runtime_config_file;
                 if (cli_iterations_set)

@@ -64,10 +64,8 @@ namespace lfs::training {
     using SessionDayStarted = std::function<void(const SessionRefit& refit, size_t day, size_t days)>;
 
     // After the main trainer has left the device. Checks free space for every file before the first is written,
-    // then trains the days neediest first and writes each one its SessionGate ships. Each
-    // child runs in a DetachedScope: the application sees only `on_day`, and reaches the day through CommandCenter's
-    // session colors control. A stop ends the phase; files already written stay whole. `free_bytes` overrides the
-    // free space the folder reports.
+    // then trains the days neediest first and writes each one its SessionGate ships. A stop ends the phase;
+    // files already written stay whole. `free_bytes` overrides the free space the folder reports.
     [[nodiscard]] lfs::Status run_session_colors(const SessionColors& session_colors, std::stop_token stop = {},
                                                  const SessionDayStarted& on_day = {},
                                                  std::optional<uint64_t> free_bytes = std::nullopt);

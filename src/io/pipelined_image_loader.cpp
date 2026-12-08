@@ -3,6 +3,7 @@
 
 #include "io/pipelined_image_loader.hpp"
 #include "core/assert.hpp"
+#include "core/cuda_device.hpp"
 #include "core/cuda/lanczos_resize/lanczos_resize.hpp"
 #include "core/cuda/mask_normalization.hpp"
 #include "core/cuda/undistort/undistort.hpp"
@@ -489,7 +490,7 @@ namespace lfs::io {
 
             auto instance = [&requested_pool_size, create_eagerly] {
                 NvCodecImageLoader::Options opts;
-                opts.device_id = 0;
+                opts.device_id = lfs::core::active_cuda_device();
                 opts.decoder_pool_size = requested_pool_size;
                 opts.enable_fallback = true;
                 opts.create_eagerly = create_eagerly;

@@ -5,7 +5,6 @@
 #include "normal_auto_generate.hpp"
 
 #include "core/camera_views.hpp"
-#include "core/events.hpp"
 #include "core/logger.hpp"
 #include "core/path_utils.hpp"
 #include "io/filesystem_utils.hpp"
@@ -186,8 +185,8 @@ namespace lfs::training {
 #ifdef GSPLAT_DELIVERY_MODE
                 .detail = "Depth/normal priors must be provided with the dataset",
 #else
-                .detail = "MoGe-2 is not built; provide depth/normal maps with the dataset "
-                          "or pass --no-depth-auto-generate / --no-normal-auto-generate",
+                .detail = "Generate depth/normal maps in GeosunPre (without --no-las-supervision) "
+                          "or provide them with the dataset before training",
 #endif
                 .detection = LFS_SOURCE_SITE_CURRENT(),
             }));
@@ -351,24 +350,12 @@ namespace lfs::training {
                      kind, jobs.size(), cameras.size());
         }
 
-        lfs::core::events::state::DatasetLoadStarted{.path = dataset_root}.emit();
-        lfs::core::events::state::DatasetLoadProgress{
-            .path = dataset_root,
-            .progress = 0.0f,
-            .step = std::format("Generating {}", maps)}
-            .emit();
-
         std::size_t last_logged_bucket = 0;
         const PriorMapProgress progress =
-            [dataset_root, kind, maps, &last_logged_bucket](
+            [kind, &last_logged_bucket](
                 const std::size_t done, const std::size_t total, const std::string_view filename) {
                 const std::size_t denom = total == 0 ? 1 : total;
                 const float pct = 100.0f * static_cast<float>(done) / static_cast<float>(denom);
-                lfs::core::events::state::DatasetLoadProgress{
-                    .path = dataset_root,
-                    .progress = pct,
-                    .step = std::format("Generating {} {}/{}: {}", maps, done, total, filename)}
-                    .emit();
                 const std::size_t bucket = static_cast<std::size_t>(pct) / 10;
                 if (done == 1 || done == total || bucket > last_logged_bucket) {
                     last_logged_bucket = bucket;
@@ -394,32 +381,22 @@ namespace lfs::training {
 
         if (!generated) {
             outcome.failed = true;
-            const auto mode = generate_depth && generate_normal ? "both" : generate_depth ? "depth"
-                                                                                          : "normals";
             const auto skip_flags = generate_depth && generate_normal
                                         ? "--no-depth-auto-generate and --no-normal-auto-generate"
                                     : generate_depth ? "--no-depth-auto-generate"
                                                      : "--no-normal-auto-generate";
             outcome.warning = std::format(
-                "{} auto-generate failed ({}). Continuing without the prior loss. "
-                "Generate maps with `preprocess <dataset> --mode {}` or pass {} to skip this step.",
+                "{} prior map check failed ({}). Continuing without the prior loss. "
+                "Generate prior maps with GeosunPre or pass {} to disable auto-generation checks.",
                 kind,
                 generated.error().detail().empty() ? generated.error().user_message() : generated.error().detail(),
-                mode, skip_flags);
+                skip_flags);
             LOG_WARN("{}", outcome.warning);
         } else {
             outcome.generated = true;
             LOG_INFO("{} auto-generate: finished {} images in {:.1f}s ({} cameras have depth maps, {} have normal maps)",
                      kind, jobs.size(), elapsed_s, outcome.depth.existing, outcome.normal.existing);
         }
-
-        lfs::core::events::state::DatasetLoadCompleted{
-            .path = dataset_root,
-            .success = true,
-            .error = std::nullopt,
-            .num_images = jobs.size(),
-            .num_points = 0}
-            .emit();
 
         return outcome;
     }

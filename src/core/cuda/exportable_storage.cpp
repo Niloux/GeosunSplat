@@ -4,6 +4,7 @@
 
 #include "core/exportable_storage.hpp"
 
+#include "core/cuda_device.hpp"
 #include "core/cuda_error.hpp"
 #include "core/logger.hpp"
 #include "core/shareable_allocation_limit.hpp"
@@ -319,7 +320,10 @@ namespace lfs::core {
 
     } // namespace
 
-    std::size_t exportable_allocation_granularity(const int device) {
+    std::size_t exportable_allocation_granularity(int device) {
+        if (device < 0) {
+            device = active_cuda_device();
+        }
         CUmemAllocationProp prop = make_prop(device);
         std::size_t granularity = 0;
         const CUresult r = cuMemGetAllocationGranularity(&granularity, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM);
@@ -418,6 +422,9 @@ namespace lfs::core {
                                   std::size_t reserve_bytes) {
         if (size == 0) {
             return std::unexpected("allocateExportableDeviceBlock: size must be non-zero");
+        }
+        if (device < 0) {
+            device = active_cuda_device();
         }
         if (!vmm_supported(device)) {
             return std::unexpected(std::format(

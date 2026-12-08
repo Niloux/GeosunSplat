@@ -5,6 +5,8 @@
 #include "core/logger.hpp"
 #include "core/native_fs.hpp"
 #include "core/path_utils.hpp"
+#include <array>
+#include <cmath>
 #include <fstream>
 #include <nlohmann/json.hpp>
 #include <stdexcept>
@@ -288,6 +290,8 @@ namespace lfs::core {
             }
         };
         base_params.depth_anchor_seed_v1.reset();
+        base_params.cropbox.reset();
+        base_params.cropbox_rotation.reset();
         if (const auto seed = params_json.find("depth_anchor_seed_v1"); seed != params_json.end()) {
             if (!seed->is_number_unsigned())
                 throw std::runtime_error("Invalid checkpoint parameters: depth_anchor_seed_v1 must be unsigned");
@@ -306,8 +310,47 @@ namespace lfs::core {
         if (params_json.contains("init_path")) {
             base_params.init_path = params_json["init_path"].get<std::string>();
         }
-        if (params_json.contains("server")) {
-            base_params.server = param::ServerConfig::from_json(params_json["server"]);
+        if (params_json.contains("cropbox")) {
+            const auto& jbox = params_json["cropbox"];
+            if (!jbox.is_array() || jbox.size() != 6) {
+                throw std::runtime_error("Invalid checkpoint parameters: invalid cropbox");
+            }
+            std::array<float, 6> box{};
+            for (size_t i = 0; i < 6; ++i) {
+                if (!jbox[i].is_number()) {
+                    throw std::runtime_error("Invalid checkpoint parameters: invalid cropbox");
+                }
+                const double v = jbox[i].get<double>();
+                if (!std::isfinite(v)) {
+                    throw std::runtime_error("Invalid checkpoint parameters: invalid cropbox");
+                }
+                box[i] = static_cast<float>(v);
+            }
+            if (!(box[0] < box[3] && box[1] < box[4] && box[2] < box[5])) {
+                throw std::runtime_error("Invalid checkpoint parameters: invalid cropbox");
+            }
+            base_params.cropbox = box;
+        }
+        if (params_json.contains("cropbox_rotation")) {
+            if (!base_params.cropbox.has_value()) {
+                throw std::runtime_error("Invalid checkpoint parameters: invalid cropbox_rotation");
+            }
+            const auto& jrot = params_json["cropbox_rotation"];
+            if (!jrot.is_array() || jrot.size() != 3) {
+                throw std::runtime_error("Invalid checkpoint parameters: invalid cropbox_rotation");
+            }
+            std::array<float, 3> rot{};
+            for (size_t i = 0; i < 3; ++i) {
+                if (!jrot[i].is_number()) {
+                    throw std::runtime_error("Invalid checkpoint parameters: invalid cropbox_rotation");
+                }
+                const double v = jrot[i].get<double>();
+                if (!std::isfinite(v)) {
+                    throw std::runtime_error("Invalid checkpoint parameters: invalid cropbox_rotation");
+                }
+                rot[i] = static_cast<float>(v);
+            }
+            base_params.cropbox_rotation = rot;
         }
         if (params_json.contains("exclude_frozen_add_splats_from_export")) {
             base_params.exclude_frozen_add_splats_from_export =
@@ -330,10 +373,6 @@ namespace lfs::core {
         };
         if (params_json.contains("view_paths")) {
             base_params.view_paths = utf8_to_paths(params_json["view_paths"]);
-        }
-        if (params_json.contains("import_cameras_path")) {
-            base_params.import_cameras_path =
-                utf8_to_path(params_json["import_cameras_path"].get<std::string>());
         }
         if (params_json.contains("add_splat_paths")) {
             base_params.add_splat_paths = utf8_to_paths(params_json["add_splat_paths"]);

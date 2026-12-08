@@ -26,7 +26,7 @@ namespace lfs::core {
     [[nodiscard]] LFS_CORE_API std::size_t max_shareable_allocation_bytes();
 
     // Same ceiling rounded down to the CUDA VMM granularity, never below one granule.
-    [[nodiscard]] LFS_CORE_API std::size_t shareable_chunk_bytes(int device = 0);
+    [[nodiscard]] LFS_CORE_API std::size_t shareable_chunk_bytes(int device = -1);
 
     [[nodiscard]] LFS_CORE_API bool shareable_allocation_limited();
 

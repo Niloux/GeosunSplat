@@ -14,7 +14,6 @@
 #include "components/ppisp_controller_pool.hpp"
 #include "core/camera.hpp"
 #include "core/error.hpp"
-#include "core/event_bridge/control_boundary.hpp"
 #include "core/exif.hpp"
 #include "core/nn/weight_file.hpp"
 #include "core/parameters.hpp"
@@ -192,11 +191,6 @@ namespace lfs::training {
         bool has_stopped() const { return stop_requested_.load(); }
         bool is_saving_model() const { return saving_model_.load(std::memory_order_acquire); }
 
-        // Set Python script paths to execute once before training; scripts register per-iteration callbacks.
-        void set_python_scripts(std::vector<std::filesystem::path> scripts) {
-            python_scripts_ = std::move(scripts);
-        }
-
         // The photos' capture days, neediest first by each day's mean latest training loss.
         [[nodiscard]] std::vector<CaptureSession> capture_sessions() const;
         // The scores of the run's latest completed evaluation, each held-out view's among them.
@@ -246,13 +240,6 @@ namespace lfs::training {
 
         cudaStream_t trainingStream() const { return training_stream_; }
 
-        // Reverse edge for the zero-copy viewport: the viewer's render-complete
-        // timeline imported into CUDA, plus the latest timeline value covering
-        // submits that bound live training storage. The trainer waits the value
-        // on its stream before the next step's in-place writes.
-        void setViewerReleaseFence(cudaExternalSemaphore_t semaphore);
-        void publishViewerBorrow(uint64_t value);
-
         lfs::core::param::TrainingParameters getParams() const {
             std::lock_guard<std::mutex> lock(params_mutex_);
             return params_;
@@ -269,30 +256,6 @@ namespace lfs::training {
         void setSplatTensorAllocator(lfs::core::SplatTensorAllocator allocator) {
             splat_tensor_allocator_ = std::move(allocator);
         }
-
-        /// densify re-encodes pad-dropped q16 into the live
-        /// exportable block. TrainerManager installs begin/end that drop the
-        /// Vulkan import for the exclusive densify window and re-import after
-        /// commit — same exclusion principle as growExportableForDensify.
-        /// Headless leaves both empty (no-op).
-        void setExportableDensifyBarrier(std::function<bool()> begin,
-                                         std::function<bool()> end) {
-            exportable_densify_barrier_begin_ = std::move(begin);
-            exportable_densify_barrier_end_ = std::move(end);
-        }
-
-        enum class ExportableDensifyBarrierBegin {
-            NotInstalled,
-            Acquired,
-            Failed,
-        };
-
-        /// Begin densify-window Vulkan exclusion. Headless callers proceed on
-        /// NotInstalled; Failed means the mutation must be aborted.
-        [[nodiscard]] ExportableDensifyBarrierBegin beginExportableDensifyBarrier();
-        /// Release one nesting level. A failed outermost callback is logged and
-        /// stops training because the post-mutation device state is not known safe.
-        [[nodiscard]] bool endExportableDensifyBarrier();
 
         void setOnIterationStart(std::function<void()> cb) { on_iteration_start_ = std::move(cb); }
         void setOnPaused(std::function<void(int)> cb) { on_paused_ = std::move(cb); }
@@ -376,21 +339,6 @@ namespace lfs::training {
         friend struct TrainerDepthAnchorTestAccess;
         friend struct TrainerViewIdTestAccess;
 
-        // Helper for deferred event emission to prevent deadlocks
-        struct DeferredEvents {
-            std::vector<std::function<void()>> events;
-
-            template <typename Event>
-            void add(Event&& e) {
-                events.push_back([e = std::move(e)]() { e.emit(); });
-            }
-
-            ~DeferredEvents() {
-                for (auto& e : events)
-                    e();
-            }
-        };
-
         // Frozen: .codex_tmp/error-architecture-analysis.md Section 7.3.
         enum class StepDisposition : std::uint8_t { Continue,
                                                     Stop };
@@ -441,6 +389,7 @@ namespace lfs::training {
         friend struct TrainerGradientResidualTestAccess;
         friend struct TrainerMaskSupervisionTestAccess;
         friend struct TrainerBlurTolerantSsimTestAccess;
+        friend struct TrainerOomPolicyTestAccess;
 
         // Release GPU state that is only needed while a train step is active.
         // The model, optimizer, and source background image remain resident so
@@ -468,11 +417,25 @@ namespace lfs::training {
             const lfs::core::Tensor& target_image = {});
 
         // Protected method for processing a single training step
+        struct TrainStepContext;
         [[nodiscard]] lfs::Result<StepDisposition> train_step(
             int iter,
             lfs::core::Camera* cam,
             lfs::core::Tensor gt_image,
             std::stop_token stop_token = {});
+
+        [[nodiscard]] lfs::Result<void> execute_step_prepare_background(TrainStepContext& ctx);
+        void execute_step_prepare_regularization(TrainStepContext& ctx);
+        [[nodiscard]] lfs::Result<void> execute_step_render_tile(TrainStepContext& ctx);
+        void execute_step_roi_and_wedges(TrainStepContext& ctx);
+        [[nodiscard]] lfs::core::Tensor prepare_step_target(
+            TrainStepContext& ctx,
+            const lfs::core::Tensor& rendered,
+            lfs::core::Tensor& mask,
+            bool use_mask);
+        [[nodiscard]] lfs::Result<void> execute_step_controller_phase_tile(TrainStepContext& ctx);
+        [[nodiscard]] lfs::Result<void> execute_step_normal_tile_loss_and_backward(TrainStepContext& ctx);
+        [[nodiscard]] lfs::Result<void> execute_step_regularize_and_commit(TrainStepContext& ctx);
 
         [[nodiscard]] static RetryDecision classify_forward_retry(
             const lfs::Error& forward_error, MutationStamp stamp, unsigned attempts) noexcept;
@@ -993,9 +956,6 @@ namespace lfs::training {
         std::array<cudaEvent_t, READER_DONE_RING> reader_done_events_{};
         uint32_t reader_done_head_ = 0;
         uint32_t reader_done_pending_ = 0;
-        cudaExternalSemaphore_t viewer_release_semaphore_ = nullptr;
-        std::atomic<uint64_t> viewer_borrow_value_{0};
-        uint64_t viewer_borrow_waited_ = 0;
         mutable std::mutex stream_sync_mutex_;
 
         // Sidecar (depth/normal) ready-events whose training-stream wait was
@@ -1105,15 +1065,9 @@ namespace lfs::training {
         int invisible_iteration_streak_ = 0;
         [[nodiscard]] std::optional<lfs::Error> check_invisible_iteration(int iter);
 
-        // Python control scripts (file paths) to execute before training starts
-        std::vector<std::filesystem::path> python_scripts_;
-
         std::function<void()> on_iteration_start_;
         std::function<void(int)> on_paused_;
         std::function<void(int, int)> progress_callback_;
-        std::function<bool()> exportable_densify_barrier_begin_;
-        std::function<bool()> exportable_densify_barrier_end_;
-        int exportable_densify_barrier_depth_ = 0;
         GTLoadConfigSnapshot gt_load_config_snapshot_;
     };
 
@@ -1135,6 +1089,25 @@ namespace lfs::training {
         }
         [[nodiscard]] static const std::optional<TrainingCropBoxGeometry>& snapshot(const Trainer& t) {
             return t.cropbox_;
+        }
+    };
+    struct TrainerOomPolicyTestAccess {
+        using StepPhase = Trainer::StepPhase;
+        using RetryDecision = Trainer::RetryDecision;
+        using StepOomRecovery = Trainer::StepOomRecovery;
+        using MutationStamp = Trainer::MutationStamp;
+
+        [[nodiscard]] static RetryDecision classify_forward_retry(
+            const lfs::Error& forward_error,
+            const MutationStamp stamp,
+            const unsigned attempts) noexcept {
+            return Trainer::classify_forward_retry(forward_error, stamp, attempts);
+        }
+
+        [[nodiscard]] static StepOomRecovery classify_step_oom(
+            const lfs::Error& step_error,
+            const MutationStamp failed) noexcept {
+            return Trainer::classify_step_oom(step_error, failed);
         }
     };
 } // namespace lfs::training

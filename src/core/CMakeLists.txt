@@ -17,10 +17,7 @@ add_subdirectory(nn)
 # Core CUDA library (STATIC, linked privately)
 add_subdirectory(cuda)
 
-# Event bridge static library
-add_subdirectory(event_bridge)
-
-# Logger static library (leaf dep, breaks lfs_core ↔ lfs_event_bridge cycle)
+# Logger static library (leaf dep)
 add_subdirectory(logger)
 
 # Tensor C++ sources (merged from src/core/tensor/)
@@ -61,6 +58,7 @@ set(TENSOR_SOURCES
 set(CORE_SOURCES
         alloc_counter.cpp
         crash_handler.cpp
+        cuda_device.cpp
         cuda_error.cpp
         cuda_error_typed.cpp
         device_fault.cpp
@@ -74,11 +72,9 @@ set(CORE_SOURCES
         cuda/vmm_device_buffer.cpp
         memory_pressure.cpp
         memory_domain.cpp
-        animatable_property.cpp
         camera.cpp
         camera_views.cpp
         checkpoint_format.cpp
-        crop_polygon.cpp
         image_loader.cpp
         cuda_version.cpp
         image_io.cpp
@@ -124,7 +120,6 @@ target_link_libraries(gsplat_core
     PUBLIC
         gsplat_logger
         gsplat_diagnostics
-        gsplat_event_bridge
         gsplat_geometry
         TBB::tbb
         nlohmann_json::nlohmann_json

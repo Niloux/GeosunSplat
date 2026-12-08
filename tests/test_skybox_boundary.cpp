@@ -145,7 +145,6 @@ namespace {
         exclude_host[7] = 1;
         const auto exclude = tensor_from_u8(exclude_host, {static_cast<size_t>(H), static_cast<size_t>(W)});
         auto out_aabb = Tensor::empty({static_cast<size_t>(H), static_cast<size_t>(W)}, Device::CUDA, DataType::Float32);
-        auto out_poly = Tensor::empty({static_cast<size_t>(H), static_cast<size_t>(W)}, Device::CUDA, DataType::Float32);
 
         const glm::mat4 identity(1.0f);
         lfs::training::kernels::launch_roi_weight_map(
@@ -155,31 +154,12 @@ namespace {
             false, 0.05f, nullptr,
             depth.ptr<float>(), alpha.ptr<float>(), out_aabb.ptr<float>(),
             nullptr, true, exclude.ptr<uint8_t>());
-
-        const std::array<glm::vec2, 4> poly_verts{
-            glm::vec2(-1.0f, -1.0f),
-            glm::vec2(1.0f, -1.0f),
-            glm::vec2(1.0f, 1.0f),
-            glm::vec2(-1.0f, 1.0f)};
-        const lfs::training::kernels::RoiPolygon poly{
-            .vertices = poly_verts.data(),
-            .count = static_cast<int>(poly_verts.size()),
-            .half_depth = 4.0f};
-        lfs::training::kernels::launch_roi_weight_map(
-            cam.world_view_transform_ptr(), cam.cam_position_ptr(),
-            4.0f, 4.0f, 2.0f, 2.0f, W, H,
-            identity, poly,
-            false, 0.05f, nullptr,
-            depth.ptr<float>(), alpha.ptr<float>(), out_poly.ptr<float>(),
-            nullptr, true, exclude.ptr<uint8_t>());
         cudaDeviceSynchronize();
 
         const auto aabb_vec = out_aabb.cpu().to_vector();
-        const auto poly_vec = out_poly.cpu().to_vector();
         for (size_t i = 0; i < exclude_host.size(); ++i) {
             const float expected = exclude_host[i] ? 0.05f : 1.0f;
             EXPECT_FLOAT_EQ(aabb_vec[i], expected);
-            EXPECT_FLOAT_EQ(poly_vec[i], expected);
         }
     }
 

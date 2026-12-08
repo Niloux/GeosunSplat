@@ -5,6 +5,7 @@
 #include "core/splat_exportable_storage.hpp"
 
 #include "core/checked_arithmetic.hpp"
+#include "core/cuda_device.hpp"
 #include "core/cuda/sh_layout.cuh"
 #include "core/logger.hpp"
 #include "core/sh_value_quant.hpp"
@@ -186,6 +187,9 @@ namespace lfs::core {
                                    std::size_t reserve_capacity) {
         if (capacity == 0) {
             return std::unexpected("SplatExportableStorage::create: capacity must be > 0");
+        }
+        if (device < 0) {
+            device = active_cuda_device();
         }
 
         const std::size_t reserve_gaussians =

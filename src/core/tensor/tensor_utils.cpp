@@ -1,6 +1,7 @@
 /* SPDX-FileCopyrightText: 2025 LichtFeld Studio Authors
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
+#include "core/cuda_device.hpp"
 #include "core/logger.hpp"
 #include "internal/cuda_stream_context.hpp"
 #include "internal/tensor_impl.hpp"
@@ -100,7 +101,9 @@ namespace lfs::core {
         info.free_bytes = free_bytes;
         info.total_bytes = total_bytes;
         info.allocated_bytes = total_bytes - free_bytes;
-        info.device_id = 0;
+        int dev = active_cuda_device();
+        (void)cudaGetDevice(&dev);
+        info.device_id = dev;
 
         return info;
     }

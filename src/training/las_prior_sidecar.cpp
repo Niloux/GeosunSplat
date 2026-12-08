@@ -41,21 +41,22 @@ namespace lfs::training {
             if (!lfs::core::native_fs::is_regular_file(bundle_path, ec)) {
                 return std::nullopt;
             }
-            const auto bundle = lfs::io::read_scene_bundle(bundle_path);
+            const auto bundle = lfs::io::read_scene_bundle_cached(bundle_path);
             if (!bundle) {
                 return std::nullopt;
             }
+            const auto& b = **bundle;
             LasPriorSidecar sidecar;
-            sidecar.ssi_depth = (bundle->flags & lfs::io::SceneBundle::kFlagHasSsiDepth) != 0;
-            sidecar.ray_distance = (bundle->flags & lfs::io::SceneBundle::kFlagHasRayDistance) != 0;
+            sidecar.ssi_depth = (b.flags & lfs::io::SceneBundle::kFlagHasSsiDepth) != 0;
+            sidecar.ray_distance = (b.flags & lfs::io::SceneBundle::kFlagHasRayDistance) != 0;
             sidecar.normals_camera_opencv =
-                (bundle->flags & lfs::io::SceneBundle::kFlagHasNormalsCameraOpenCV) != 0;
+                (b.flags & lfs::io::SceneBundle::kFlagHasNormalsCameraOpenCV) != 0;
             sidecar.metric_aligned =
-                (bundle->flags & lfs::io::SceneBundle::kFlagHasMetricDepthRanges) != 0;
+                (b.flags & lfs::io::SceneBundle::kFlagHasMetricDepthRanges) != 0;
             if (sidecar.metric_aligned) {
                 sidecar.depth_alignment = "las_metric";
-                sidecar.metric_depth_ranges.reserve(bundle->images.size());
-                for (const auto& img : bundle->images) {
+                sidecar.metric_depth_ranges.reserve(b.images.size());
+                for (const auto& img : b.images) {
                     if (std::isfinite(img.depth_min_m) && std::isfinite(img.depth_max_m) &&
                         img.depth_min_m > 0.0f && img.depth_max_m > img.depth_min_m + 1.0e-4f) {
                         sidecar.metric_depth_ranges.emplace(
@@ -76,10 +77,13 @@ namespace lfs::training {
 #ifdef GSPLAT_DELIVERY_MODE
         return read_from_scene_bundle(dataset_path);
 #else
-        const auto path = dataset_path / kSidecarName;
         std::error_code ec;
-        if (!lfs::core::native_fs::exists(path, ec)) {
+        if (lfs::core::native_fs::is_regular_file(dataset_path / "scene.dat", ec)) {
             return read_from_scene_bundle(dataset_path);
+        }
+        const auto path = dataset_path / kSidecarName;
+        if (!lfs::core::native_fs::exists(path, ec)) {
+            return std::nullopt;
         }
         std::ifstream file;
         if (!lfs::core::open_file_for_read(path, file)) {

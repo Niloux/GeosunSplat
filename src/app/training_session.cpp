@@ -6,13 +6,17 @@
 
 #include "app/runtime_context.hpp"
 #include "core/checkpoint_format.hpp"
+#include "core/cuda_device.hpp"
 #include "core/error.hpp"
 #include "core/native_fs.hpp"
 #include "core/path_utils.hpp"
 #include "core/skybox_shell.hpp"
 #include "core/tensor.hpp"
+#include "core/tensor/internal/cuda_stream_context.hpp"
 #include "io/exporter.hpp"
 #include "io/loader.hpp"
+#include "io/scene_bundle.hpp"
+#include "io/scene_policy.hpp"
 #include "training/checkpoint.hpp"
 #include "training/components/rolling_shutter.hpp"
 #include "training/strategies/istrategy.hpp"
@@ -173,20 +177,13 @@ namespace lfs::app {
             return false;
         }
 
-        loaded->optimization.apply_step_scaling();
-        if (const std::string err = loaded->validate(); !err.empty()) {
-            error_out = err;
+        if (const auto norm = normalize_loaded_training_parameters(*loaded); !norm) {
+            error_out = norm.error();
             LOG_ERROR("Invalid scaled config '{}': {}", lfs::core::path_to_utf8(path), error_out);
             return false;
         }
-        loaded->cli_iterations_set = false;
-        loaded->cli_step_values_set = false;
 
         params_ = std::move(*loaded);
-        params_.optimization.gut = true;
-        params_.optimization.pose_opt = false;
-        params_.optimization.bg_modulation =
-            (params_.optimization.bg_mode == lfs::core::param::BackgroundMode::Modulation);
         if (params_.dataset.data_path.empty() && !preserved_data.empty()) {
             params_.dataset.data_path = preserved_data;
         }
@@ -230,10 +227,60 @@ namespace lfs::app {
         std::error_code ec;
         const auto trainer_cfg = dir / "trainer.json";
         if (!lfs::core::native_fs::is_regular_file(trainer_cfg, ec)) {
-            if (dir != previous_data_path) {
-                params_.cropbox.reset();
-                params_.cropbox_rotation.reset();
+            const auto bundle_path = dir / "scene.dat";
+            if (!lfs::core::native_fs::is_regular_file(bundle_path, ec)) {
+                if (dir != previous_data_path) {
+                    params_.cropbox.reset();
+                    params_.cropbox_rotation.reset();
+                }
+                return true;
             }
+
+            const auto bundle = lfs::io::read_scene_bundle_cached(bundle_path);
+            if (!bundle) {
+                error_out = bundle.error();
+                LOG_ERROR("Failed to auto-load dataset bundle '{}': {}",
+                          lfs::core::path_to_utf8(bundle_path), error_out);
+                return false;
+            }
+
+            auto base_params = default_training_parameters();
+            if (params_.dataset.output_path_explicit && !params_.dataset.output_path.empty()) {
+                base_params.dataset.output_path = params_.dataset.output_path;
+                base_params.dataset.output_path_explicit = true;
+            }
+            base_params.dataset.data_path = dir;
+
+            if (const auto res = lfs::io::apply_scene_bundle_policy(base_params, **bundle); !res) {
+                error_out = res.error();
+                LOG_ERROR("Failed to apply scene policy for '{}': {}",
+                          lfs::core::path_to_utf8(bundle_path), error_out);
+                return false;
+            }
+
+            if (const auto norm = normalize_loaded_training_parameters(base_params, /*apply_step_scaling=*/false);
+                !norm) {
+                error_out = norm.error();
+                LOG_ERROR("Invalid scene policy parameters for '{}': {}",
+                          lfs::core::path_to_utf8(bundle_path), error_out);
+                return false;
+            }
+
+            params_ = std::move(base_params);
+            params_.dataset.data_path = dir;
+            if (!params_.dataset.output_path.empty()) {
+                params_.dataset.output_path_explicit = true;
+            } else {
+                params_.dataset.output_path = lfs::core::param::default_dataset_output_path(dir);
+                params_.dataset.output_path_explicit = false;
+            }
+
+            loaded_config_path_.clear();
+            out_auto_loaded = true;
+            LOG_INFO("Auto-applied scene bundle policy: {} (iterations={}, max_cap={})",
+                     lfs::core::path_to_utf8(bundle_path),
+                     params_.optimization.iterations,
+                     params_.optimization.max_cap);
             return true;
         }
 
@@ -252,21 +299,14 @@ namespace lfs::app {
             return false;
         }
 
-        loaded->optimization.apply_step_scaling();
-        if (const std::string err = loaded->validate(); !err.empty()) {
-            error_out = err;
+        if (const auto norm = normalize_loaded_training_parameters(*loaded); !norm) {
+            error_out = norm.error();
             LOG_ERROR("Invalid scaled dataset config '{}': {}",
                       lfs::core::path_to_utf8(trainer_cfg), error_out);
             return false;
         }
-        loaded->cli_iterations_set = false;
-        loaded->cli_step_values_set = false;
 
         params_ = std::move(*loaded);
-        params_.optimization.gut = true;
-        params_.optimization.pose_opt = false;
-        params_.optimization.bg_modulation =
-            (params_.optimization.bg_mode == lfs::core::param::BackgroundMode::Modulation);
         params_.dataset.data_path = dir;
         if (!params_.dataset.output_path.empty()) {
             params_.dataset.output_path_explicit = true;
@@ -461,7 +501,7 @@ namespace lfs::app {
         }
 
         load_thread_ = std::jthread([this, dir, local_params, config_auto_loaded](std::stop_token) {
-            cudaSetDevice(0);
+            (void)lfs::core::bind_active_cuda_device();
             PendingLoadData out;
             out.ready = true;
             out.is_dataset = true;
@@ -529,7 +569,7 @@ namespace lfs::app {
         }
 
         load_thread_ = std::jthread([this, file, local_params](std::stop_token) {
-            cudaSetDevice(0);
+            (void)lfs::core::bind_active_cuda_device();
             PendingLoadData out;
             out.ready = true;
             out.is_dataset = false;
@@ -823,6 +863,7 @@ namespace lfs::app {
         }
 
         train_thread_ = std::jthread([this](std::stop_token stop_tok) {
+            (void)lfs::core::bind_active_cuda_device();
             auto result = trainer_->train(stop_tok);
             std::lock_guard<std::mutex> lk(state_mutex_);
             if (!result) {
@@ -956,6 +997,11 @@ namespace lfs::app {
         return standalone_splat_ != nullptr && standalone_splat_->size() > 0;
     }
 
+    bool TrainingSession::isTraining() const noexcept {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        return state_ == SessionState::Training;
+    }
+
     TrainingStats TrainingSession::stats() const {
         TrainingStats st{};
         {
@@ -1079,6 +1125,10 @@ namespace lfs::app {
             error_out = "正在加载数据，请稍候";
             return false;
         }
+        if (isTraining()) {
+            error_out = "训练进行中无法导出，请先暂停或停止训练";
+            return false;
+        }
         if (request.path.empty()) {
             error_out = "导出路径为空";
             return false;
@@ -1106,7 +1156,27 @@ namespace lfs::app {
         auto shared_snap = std::make_shared<lfs::core::SplatData>(std::move(*snapshot));
         const ExportRequest req_copy = request;
         export_thread_ = std::jthread([this, req_copy, is_sog, shared_snap, skybox_snap](std::stop_token stop_tok) {
-            cudaSetDevice(0);
+            (void)lfs::core::bind_active_cuda_device();
+
+            struct ExportStreamScope {
+                cudaStream_t stream = nullptr;
+                ExportStreamScope() {
+                    if (cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) != cudaSuccess) {
+                        stream = nullptr;
+                    }
+                }
+                ~ExportStreamScope() {
+                    if (stream) {
+                        cudaStreamSynchronize(stream);
+                        cudaStreamDestroy(stream);
+                    }
+                }
+            } stream_scope;
+
+            std::optional<lfs::core::CUDAStreamGuard> stream_guard;
+            if (stream_scope.stream) {
+                stream_guard.emplace(stream_scope.stream);
+            }
 
             auto update_progress = [this, stop_tok](const float p, const std::string& stage) -> bool {
                 std::lock_guard<std::mutex> lk(export_mutex_);

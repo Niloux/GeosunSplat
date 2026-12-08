@@ -68,7 +68,9 @@ add_library(gsplat_io STATIC
         loader_service.hpp
         loader_service.cpp
         include/io/sidecar_discovery.hpp
+        include/io/scene_policy.hpp
         sidecar_discovery.cpp
+        scene_policy.cpp
 
         # Format implementations (load + save)
         formats/ply.hpp

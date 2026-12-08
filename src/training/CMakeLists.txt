@@ -128,7 +128,6 @@ set(TRAINING_NEW_SOURCES
     components/ppisp_file.cpp
     components/rolling_shutter.cpp
     components/popspa_controller.cpp
-    control/command_api.cpp
     metrics/compare_images.cpp
     metrics/eval_image_labels.cpp
     metrics/eval_mask.cpp
@@ -140,6 +139,11 @@ set(TRAINING_NEW_SOURCES
         progress.cpp
         training_cropbox_mask.cpp
         trainer.cpp
+        trainer_oom_policy.cpp
+        trainer_step_render.cpp
+        trainer_step_appearance.cpp
+        trainer_step_loss.cpp
+        trainer_step_densify.cpp
         trainer_popspa.cpp
         noise_infill.cpp
         normal_auto_generate.cpp
@@ -176,7 +180,6 @@ target_link_libraries(gsplat_training
         gsplat_core             # Depends on core module (SplatData, Tensor)
         gsplat_diagnostics      # Live VRAM diagnostic accounting
         gsplat_io               # For CacheLoader, exporter, pipelined loader
-        gsplat_event_bridge     # Shared event bridge for cross-module singletons
         gsplat_training_kernels # LibTorch-free SSIM kernels
         gsplat_adam_cuda        # LibTorch-free Adam optimizer kernels
         gsplat_raster_backend   # LibTorch-free gsplat rasterization backend

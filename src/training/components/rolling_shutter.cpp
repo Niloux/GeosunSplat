@@ -22,6 +22,11 @@ namespace lfs::training {
         constexpr double MAX_READOUT = 0.05;
         constexpr double TRANSLATION_TOLERANCE = 1e-8;
 
+        [[nodiscard]] std::string normalize_image_key(std::string s) {
+            std::replace(s.begin(), s.end(), '\\', '/');
+            return s;
+        }
+
 #ifndef GSPLAT_DELIVERY_MODE
         struct ParseError {
             std::string message;
@@ -69,16 +74,17 @@ namespace lfs::training {
             if (!core::native_fs::is_regular_file(bundle_path, ec)) {
                 return std::nullopt;
             }
-            const auto bundle = lfs::io::read_scene_bundle(bundle_path);
+            const auto bundle = lfs::io::read_scene_bundle_cached(bundle_path);
             if (!bundle) {
                 return std::unexpected(bundle.error());
             }
-            if ((bundle->flags & lfs::io::SceneBundle::kFlagHasRollingShutter) == 0) {
+            const auto& b = **bundle;
+            if ((b.flags & lfs::io::SceneBundle::kFlagHasRollingShutter) == 0) {
                 return std::nullopt;
             }
             RollingShutterTable table;
-            table.readout_rows = (bundle->flags & lfs::io::SceneBundle::kFlagRsReadoutRows) != 0;
-            for (const auto& cam : bundle->rs_cameras) {
+            table.readout_rows = (b.flags & lfs::io::SceneBundle::kFlagRsReadoutRows) != 0;
+            for (const auto& cam : b.rs_cameras) {
                 if (!std::isfinite(cam.readout_s) || std::abs(cam.readout_s) > MAX_READOUT) {
                     return std::unexpected("Invalid shutter readout metadata");
                 }
@@ -86,7 +92,7 @@ namespace lfs::training {
                     return std::unexpected("Duplicate shutter camera metadata");
                 }
             }
-            for (const auto& rec : bundle->images) {
+            for (const auto& rec : b.images) {
                 RollingShutterTable::Image img;
                 img.camera_id = rec.camera_id;
                 if (!table.readout_s.contains(img.camera_id)) {
@@ -103,7 +109,7 @@ namespace lfs::training {
                 img.rotation = rec.rs_rotation;
                 img.velocity = rec.rs_velocity;
                 img.translation = rec.rs_translation;
-                if (!table.images.emplace(rec.name, img).second) {
+                if (!table.images.emplace(normalize_image_key(rec.name), img).second) {
                     return std::unexpected("Duplicate image in shutter metadata");
                 }
             }
@@ -220,7 +226,7 @@ namespace lfs::training {
                         throw ParseError{std::format("rotation of image '{}' is outside +-{} rad", name, MAX_ROTATION)};
                 }
                 image.translation = vector3(row, "translation_m");
-                if (!table.images.emplace(name, image).second)
+                if (!table.images.emplace(normalize_image_key(name), image).second)
                     throw ParseError{std::format("duplicate image '{}'", name)};
             }
             if (table.images.empty() || table.readout_s.empty())
@@ -241,10 +247,12 @@ namespace lfs::training {
 #ifdef GSPLAT_DELIVERY_MODE
         return read_rolling_shutter_bundle(dataset);
 #else
-        const auto path = dataset / ROLLING_SHUTTER_SIDECAR;
         std::error_code ec;
-        if (!core::native_fs::is_regular_file(path, ec))
+        if (core::native_fs::is_regular_file(dataset / "scene.dat", ec))
             return read_rolling_shutter_bundle(dataset);
+        const auto path = dataset / ROLLING_SHUTTER_SIDECAR;
+        if (!core::native_fs::is_regular_file(path, ec))
+            return std::nullopt;
         std::ifstream file;
         if (!core::open_file_for_read(path, std::ios::binary, file))
             return std::unexpected(std::format("Cannot read '{}'", core::path_to_utf8(path)));
@@ -267,7 +275,7 @@ namespace lfs::training {
         for (const auto& camera : cameras) {
             if (!camera)
                 continue;
-            const auto found = table.images.find(camera->image_name());
+            const auto found = table.images.find(normalize_image_key(camera->image_name()));
             if (found == table.images.end())
                 return std::unexpected(std::format("{} has no entry for image '{}'",
                                                    kShutterSourceLabel, camera->image_name()));

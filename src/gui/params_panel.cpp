@@ -79,24 +79,6 @@ namespace lfs::gui {
             return std::abs(a - b) > 1e-6f * std::max(1.0f, std::max(std::abs(a), std::abs(b)));
         }
 
-        float estimateMrnfShsLr(const int max_cap) {
-            constexpr double kReferenceCapacity = 1'000'000.0;
-            const double cap = std::max(static_cast<double>(max_cap), kReferenceCapacity);
-            return static_cast<float>(0.005 * std::sqrt(kReferenceCapacity / cap));
-        }
-
-        float estimateMrnfGrowFraction(const int max_cap) {
-            constexpr double kReferenceCapacity = 1'000'000.0;
-            constexpr double kSaturationCapacity = 5'000'000.0;
-            constexpr double kAtReference = 0.0758;
-            constexpr double kAtSaturation = 0.12;
-            const double cap = std::clamp(static_cast<double>(max_cap),
-                                          kReferenceCapacity, kSaturationCapacity);
-            const double t = std::log(cap / kReferenceCapacity) /
-                             std::log(kSaturationCapacity / kReferenceCapacity);
-            return static_cast<float>(kAtReference + t * (kAtSaturation - kAtReference));
-        }
-
         int appearanceModeIndex(const lfs::core::param::OptimizationParameters& opt) {
             if (opt.use_exposure_correction)
                 return 1;
@@ -1413,7 +1395,8 @@ namespace lfs::gui {
                     [&]() {
                         if (is_mrnf) {
                             drawAutoFloat("##shs_lr_auto", "##shs_lr_disp", opt.shs_lr,
-                                          estimateMrnfShsLr(opt.max_cap), 0.0025f, "自动 (~%.5f)",
+                                          lfs::core::param::OptimizationParameters::auto_mrnf_shs_lr(opt.max_cap),
+                                          0.0025f, "自动 (~%.5f)",
                                           [&]() {
                                               if (ImGui::InputFloat("##shs_lr", &opt.shs_lr, 0.0f, 0.0f, "%.5f"))
                                                   opt.shs_lr = std::max(0.0f, opt.shs_lr);
@@ -1503,7 +1486,8 @@ namespace lfs::gui {
                     [&]() {
                         if (is_mrnf) {
                             drawAutoFloat("##grow_frac_auto", "##grow_frac_disp", opt.grow_fraction,
-                                          estimateMrnfGrowFraction(opt.max_cap), 0.0758f, "自动 (~%.4f)",
+                                          lfs::core::param::OptimizationParameters::auto_mrnf_grow_fraction(opt.max_cap),
+                                          0.0758f, "自动 (~%.4f)",
                                           [&]() { ImGui::SliderFloat("##grow_fraction", &opt.grow_fraction, 0.01f, 0.25f, "%.3f"); });
                         } else {
                             ImGui::SliderFloat("##grow_fraction", &opt.grow_fraction, 0.01f, 0.25f, "%.3f");

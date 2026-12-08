@@ -4,6 +4,7 @@
 
 #include "d3d11_host.hpp"
 
+#include "core/cuda_device.hpp"
 #include "core/logger.hpp"
 #include "core/path_utils.hpp"
 
@@ -494,6 +495,7 @@ namespace lfs::gui {
     bool D3D11Host::createDeviceD3D() {
         Microsoft::WRL::ComPtr<IDXGIAdapter1> chosen_adapter;
         Microsoft::WRL::ComPtr<IDXGIFactory1> factory;
+        const int target_cuda_dev = lfs::core::active_cuda_device();
         if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) {
             for (UINT i = 0;; ++i) {
                 Microsoft::WRL::ComPtr<IDXGIAdapter1> cand;
@@ -505,9 +507,9 @@ namespace lfs::gui {
                     continue;
                 int cuda_dev = -1;
                 if (cudaD3D11GetDevice(&cuda_dev, cand.Get()) == cudaSuccess) {
-                    if (!chosen_adapter || cuda_dev == 0) {
+                    if (!chosen_adapter || cuda_dev == target_cuda_dev) {
                         chosen_adapter = cand;
-                        if (cuda_dev == 0)
+                        if (cuda_dev == target_cuda_dev)
                             break;
                     }
                 } else {

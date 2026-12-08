@@ -42,7 +42,9 @@ namespace lfs::gui {
         detachOwnedConsoleIfExplorerLaunch();
         lfs::app::apply_process_tuning();
 
-        const auto preflight = lfs::app::preflight_gpu(options.min_sm);
+        const auto preflight = lfs::app::preflight_gpu(
+            options.min_sm,
+            options.initial_params ? options.initial_params->gpu_device : std::nullopt);
         if (!preflight.ok) {
             MessageBoxW(
                 nullptr,
@@ -111,8 +113,6 @@ namespace lfs::gui {
 
             if (options.initial_params) {
                 session.params() = *options.initial_params;
-                session.params().optimization.gut = true;
-                session.params().optimization.pose_opt = false;
                 viewport_bridge.syncRenderSettingsFromParams(session.params(), render_settings);
             }
             if (!options.output_path.empty()) {

@@ -5,7 +5,6 @@
 
 #include "core/error.hpp"
 #include "core/error_bus.hpp"
-#include "core/event_bridge/localization_manager.hpp"
 #include "core/logger.hpp"
 
 #include <algorithm>
@@ -37,22 +36,12 @@ namespace lfs::io {
         const std::vector<std::string>& names) {
         if (names.empty())
             return {};
-        const auto& localization = lfs::event::LocalizationManager::getInstance();
-        constexpr auto key = "io.dataset_camera_invalid_focal";
-        if (localization.hasKey(key)) {
-            return lfs::event::formatLocalized(
-                key, names.size(), join_invalid_dataset_camera_examples(names));
-        }
         return std::format("Skipped {} dataset camera(s) with invalid focal lengths ({}).",
                            names.size(), join_invalid_dataset_camera_examples(names));
     }
 
     [[nodiscard]] inline std::string format_no_valid_dataset_cameras_error() {
-        const auto& localization = lfs::event::LocalizationManager::getInstance();
-        constexpr auto key = "io.dataset_camera_no_valid_focal";
-        return localization.hasKey(key)
-                   ? lfs::event::formatLocalized(key)
-                   : "No dataset cameras have valid focal lengths.";
+        return "No dataset cameras have valid focal lengths.";
     }
 
     inline void notify_invalid_dataset_cameras(const std::vector<std::string>& names) {

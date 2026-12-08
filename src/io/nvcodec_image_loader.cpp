@@ -4,6 +4,7 @@
 
 #include "io/nvcodec_image_loader.hpp"
 #include "core/assert.hpp"
+#include "core/cuda_device.hpp"
 #include "core/cuda/lanczos_resize/lanczos_resize.hpp"
 #include "core/cuda/mask_normalization.hpp"
 #include "core/environment.hpp"
@@ -21,6 +22,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -31,6 +33,7 @@
 #include <fstream>
 #include <mutex>
 #include <nvimgcodec.h>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -397,6 +400,136 @@ namespace lfs::io {
             return processing == NVIMGCODEC_PROCESSING_STATUS_SUCCESS;
         }
 
+        // Resolve nvImageCodec extension directory for ANSI char* APIs on Windows.
+        std::string resolve_extensions_path_impl(const std::filesystem::path& extensions_dir) {
+            if (extensions_dir.empty() || !lfs::core::native_fs::exists(extensions_dir)) {
+                return {};
+            }
+#ifdef _WIN32
+            const auto is_pure_ascii = [](const std::wstring_view ws) noexcept {
+                for (const wchar_t ch : ws) {
+                    if (static_cast<unsigned int>(ch) >= 0x80u) {
+                        return false;
+                    }
+                }
+                return true;
+            };
+            const auto to_ascii = [](const std::wstring_view ws) {
+                std::string out;
+                out.reserve(ws.size());
+                for (const wchar_t ch : ws) {
+                    out.push_back(static_cast<char>(ch));
+                }
+                return out;
+            };
+            const auto try_short_ascii = [&](const std::wstring& w) -> std::optional<std::string> {
+                const DWORD needed = GetShortPathNameW(w.c_str(), nullptr, 0);
+                if (needed == 0) {
+                    return std::nullopt;
+                }
+                std::wstring short_w(needed, L'\0');
+                const DWORD copied = GetShortPathNameW(w.c_str(), short_w.data(), needed);
+                if (copied == 0 || copied >= needed) {
+                    return std::nullopt;
+                }
+                short_w.resize(copied);
+                if (is_pure_ascii(short_w)) {
+                    return to_ascii(short_w);
+                }
+                return std::nullopt;
+            };
+
+            const std::wstring wide = extensions_dir.wstring();
+            if (is_pure_ascii(wide)) {
+                return to_ascii(wide);
+            }
+            if (auto short_ascii = try_short_ascii(wide)) {
+                return *short_ascii;
+            }
+
+            BOOL used_default = FALSE;
+            const int acp_len = WideCharToMultiByte(
+                CP_ACP, WC_NO_BEST_FIT_CHARS, wide.data(), static_cast<int>(wide.size()),
+                nullptr, 0, nullptr, &used_default);
+            if (acp_len > 0 && !used_default) {
+                std::string acp(static_cast<size_t>(acp_len), '\0');
+                BOOL used_default2 = FALSE;
+                const int written = WideCharToMultiByte(
+                    CP_ACP, WC_NO_BEST_FIT_CHARS, wide.data(), static_cast<int>(wide.size()),
+                    acp.data(), acp_len, nullptr, &used_default2);
+                if (written > 0 && !used_default2) {
+                    acp.resize(static_cast<size_t>(written));
+                    const DWORD attrs = GetFileAttributesA(acp.c_str());
+                    if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+                        return acp;
+                    }
+                }
+            }
+
+            // Fallback when 8.3 short paths are disabled and path is not representable in CP_ACP:
+            // stage extension DLLs into a deterministic pure-ASCII temp directory.
+            std::error_code ec;
+            const std::filesystem::path temp_base = std::filesystem::temp_directory_path(ec);
+            if (!ec && !temp_base.empty()) {
+                uint64_t hash = 14695981039346656037ULL;
+                for (const wchar_t ch : wide) {
+                    hash ^= static_cast<uint64_t>(ch);
+                    hash *= 1099511628211ULL;
+                }
+                const std::filesystem::path stage_dir =
+                    temp_base / std::format("gsplat_nvimgcodec_ext_{:016x}", hash);
+                lfs::core::native_fs::create_directories(stage_dir, ec);
+                if (!ec) {
+                    bool copy_ok = true;
+                    for (std::filesystem::directory_iterator it(
+                             lfs::core::native_fs::traversal_path(extensions_dir), ec),
+                         end;
+                         !ec && it != end; it.increment(ec)) {
+                        if (!it->is_regular_file(ec) || ec) {
+                            continue;
+                        }
+                        std::string ext = lfs::core::path_to_utf8(it->path().extension());
+                        std::transform(ext.begin(), ext.end(), ext.begin(),
+                                       [](const unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                        if (ext != ".dll") {
+                            continue;
+                        }
+                        const std::filesystem::path dst = stage_dir / it->path().filename();
+                        std::error_code cmp_ec;
+                        const bool same_size = lfs::core::native_fs::exists(dst) &&
+                                               lfs::core::native_fs::file_size(dst, cmp_ec) == it->file_size(cmp_ec) &&
+                                               !cmp_ec;
+                        const bool same_time = same_size &&
+                                               std::filesystem::last_write_time(dst, cmp_ec) == it->last_write_time(cmp_ec) &&
+                                               !cmp_ec;
+                        if (!same_time) {
+                            std::filesystem::copy_file(
+                                it->path(), dst, std::filesystem::copy_options::overwrite_existing, cmp_ec);
+                            if (cmp_ec) {
+                                copy_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if (!ec && copy_ok) {
+                        const std::wstring stage_w = stage_dir.wstring();
+                        if (is_pure_ascii(stage_w)) {
+                            return to_ascii(stage_w);
+                        }
+                        if (auto stage_short = try_short_ascii(stage_w)) {
+                            return *stage_short;
+                        }
+                    }
+                }
+            }
+            LOG_WARN("[NvCodecImageLoader] Could not resolve ASCII/ACP path for extensions dir '{}'",
+                     lfs::core::path_to_utf8(extensions_dir));
+            return lfs::core::path_to_utf8(extensions_dir);
+#else
+            return extensions_dir.string();
+#endif
+        }
+
         // Why the GPU decoder is unusable, empty when the probe JPEG decodes.
         std::string nvimgcodec_unavailable_reason() {
             int device_count = 0;
@@ -406,12 +539,9 @@ namespace lfs::io {
                 return "no CUDA device";
 
             const auto extensions_dir = lfs::core::getExtensionsDir();
-            std::string extensions_path_str;
-            const char* extensions_path_ptr = nullptr;
-            if (!extensions_dir.empty() && lfs::core::native_fs::exists(extensions_dir)) {
-                extensions_path_str = lfs::core::path_to_utf8(extensions_dir);
-                extensions_path_ptr = extensions_path_str.c_str();
-            }
+            const std::string extensions_path_str = resolve_extensions_path_impl(extensions_dir);
+            const char* extensions_path_ptr =
+                extensions_path_str.empty() ? nullptr : extensions_path_str.c_str();
 
             nvimgcodecInstance_t test_instance = nullptr;
             const nvimgcodecInstanceCreateInfo_t create_info{
@@ -466,13 +596,9 @@ namespace lfs::io {
             // Step 3: Try to create an nvImageCodec instance
             LOG_INFO("[nvImageCodec Diagnostics] Attempting to create nvImageCodec instance...");
 
-            std::string extensions_path_str;
-            const char* extensions_path_ptr = nullptr;
-
-            if (!extensions_dir.empty() && lfs::core::native_fs::exists(extensions_dir)) {
-                extensions_path_str = lfs::core::path_to_utf8(extensions_dir);
-                extensions_path_ptr = extensions_path_str.c_str();
-            }
+            const std::string extensions_path_str = resolve_extensions_path_impl(extensions_dir);
+            const char* extensions_path_ptr =
+                extensions_path_str.empty() ? nullptr : extensions_path_str.c_str();
 
             // First try WITHOUT loading extension modules (builtin only)
             nvimgcodecInstance_t test_instance = nullptr;
@@ -575,7 +701,7 @@ namespace lfs::io {
 
         bool cuda_default_pool_used_now(size_t& used_bytes) {
 #if CUDART_VERSION >= 12080
-            int device = 0;
+            int device = lfs::core::active_cuda_device();
             cudaMemPool_t pool = nullptr;
             std::uint64_t pool_used = 0;
             if (cudaGetDevice(&device) == cudaSuccess &&
@@ -940,7 +1066,7 @@ namespace lfs::io {
         std::condition_variable pool_cv;
         nvimgcodecEncoder_t encoder = nullptr;
         std::mutex encoder_mutex;
-        int device_id = 0;
+        int device_id = -1;
         int max_num_cpu_threads = 0;
         bool fallback_enabled = true;
         int sentinel_test_skipped_member = -1;
@@ -1143,29 +1269,33 @@ namespace lfs::io {
         }
     } // namespace
 
+    std::string resolve_nvimgcodec_extensions_path(const std::filesystem::path& extensions_dir) {
+        return resolve_extensions_path_impl(extensions_dir);
+    }
+
     NvCodecImageLoader::NvCodecImageLoader(const Options& options)
         : impl_(std::make_unique<Impl>()) {
 
-        impl_->device_id = options.device_id;
+        impl_->device_id =
+            options.device_id >= 0 ? options.device_id : lfs::core::active_cuda_device();
         impl_->max_num_cpu_threads = resolve_max_cpu_threads(options.max_num_cpu_threads);
         impl_->fallback_enabled = options.enable_fallback;
         impl_->sentinel_test_skipped_member = options.sentinel_validation_test_seam.skipped_member;
         impl_->sentinel_test_skip_cuda_retry = options.sentinel_validation_test_seam.skip_cuda_retry;
         const cudaError_t set_device_status = cudaSetDevice(impl_->device_id);
         if (set_device_status == cudaSuccess && options.enable_device_allocator) {
-            impl_->configure_device_allocator(options.device_id, options.device_allocator_budget_bytes);
+            impl_->configure_device_allocator(impl_->device_id, options.device_allocator_budget_bytes);
         }
         const auto init_vram_before =
             set_device_status == cudaSuccess ? cuda_usage_snapshot_now() : CudaUsageSnapshot{};
 
         const auto extensions_dir = lfs::core::getExtensionsDir();
-        std::string extensions_path_str;
-        const char* extensions_path_ptr = nullptr;
+        const std::string extensions_path_str = resolve_extensions_path_impl(extensions_dir);
+        const char* extensions_path_ptr =
+            extensions_path_str.empty() ? nullptr : extensions_path_str.c_str();
 
-        if (!extensions_dir.empty() && lfs::core::native_fs::exists(extensions_dir)) {
-            extensions_path_str = lfs::core::path_to_utf8(extensions_dir);
-            extensions_path_ptr = extensions_path_str.c_str();
-            LOG_DEBUG("[NvCodecImageLoader] Extensions: {}", extensions_path_str);
+        if (extensions_path_ptr) {
+            LOG_DEBUG("[NvCodecImageLoader] Extensions: {}", lfs::core::path_to_utf8(extensions_dir));
         } else {
             const auto exe_dir = lfs::core::getRuntimeDir();
             const auto lib_dir = lfs::core::getLibDir();

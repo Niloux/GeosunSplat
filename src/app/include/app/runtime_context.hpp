@@ -7,6 +7,7 @@
 #include "core/parameters.hpp"
 
 #include <cstddef>
+#include <expected>
 #include <filesystem>
 #include <optional>
 #include <string>
@@ -19,6 +20,7 @@ namespace lfs::app {
 
     struct GpuPreflightResult {
         bool ok = false;
+        int device_id = 0;
         std::string device_name;
         size_t total_mem_bytes = 0;
         int sm_major = 0;
@@ -30,13 +32,18 @@ namespace lfs::app {
 
     void apply_process_tuning();
     void initialize_process_diagnostics();
-    [[nodiscard]] GpuPreflightResult preflight_gpu(int min_sm);
+    [[nodiscard]] GpuPreflightResult preflight_gpu(
+        int min_sm,
+        std::optional<int> requested_device = std::nullopt);
     void install_image_loader(bool use_cpu_memory);
     void initialize_training_runtime();
     [[nodiscard]] std::optional<std::filesystem::path> lpips_weights_from_environment();
     void configure_lpips_preparer(lfs::training::Trainer& trainer,
                                   const lfs::core::param::TrainingParameters& params);
     [[nodiscard]] lfs::core::param::TrainingParameters default_training_parameters();
+    [[nodiscard]] std::expected<void, std::string> normalize_loaded_training_parameters(
+        lfs::core::param::TrainingParameters& params,
+        bool apply_step_scaling = true);
     [[noreturn]] void teardown_and_exit(int exit_code, bool clean_exit);
 
 } // namespace lfs::app

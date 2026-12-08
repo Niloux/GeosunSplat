@@ -6,7 +6,6 @@
 
 #include "core/error.hpp"
 #include "core/error_bus.hpp"
-#include "core/event_bridge/localization_manager.hpp"
 #include "core/logger.hpp"
 #include "io/error.hpp"
 
@@ -115,20 +114,13 @@ namespace lfs::io {
 
     [[nodiscard]] inline std::string format_unreadable_dataset_images_warning(
         const std::vector<std::string>& names) {
-        const auto& localization = lfs::event::LocalizationManager::getInstance();
         if (names.size() == 1) {
-            constexpr std::string_view key = "io.dataset_image_unreadable_one";
-            return localization.hasKey(key)
-                       ? lfs::event::formatLocalized(key, names.front())
-                       : std::format("Dataset image '{}' cannot be read. Its camera remains in the scene, but training may fail when it is used.",
-                                     names.front());
+            return std::format("Dataset image '{}' cannot be read. Its camera remains in the scene, but training may fail when it is used.",
+                               names.front());
         }
-        constexpr std::string_view key = "io.dataset_image_unreadable_many";
         const auto examples = join_missing_dataset_image_examples(names);
-        return localization.hasKey(key)
-                   ? lfs::event::formatLocalized(key, names.size(), examples)
-                   : std::format("{} dataset images cannot be read (examples: {}). Their cameras remain in the scene, but training may fail when they are used.",
-                                 names.size(), examples);
+        return std::format("{} dataset images cannot be read (examples: {}). Their cameras remain in the scene, but training may fail when they are used.",
+                           names.size(), examples);
     }
 
     inline void notify_unreadable_dataset_images(const std::vector<std::string>& names) {

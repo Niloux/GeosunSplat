@@ -20,11 +20,13 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <fstream>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <utility>
 
 namespace lfs::app {
@@ -51,7 +53,8 @@ namespace lfs::app {
                 if (!out) {
                     return;
                 }
-                const std::string line = payload.dump() + "\n";
+                const std::string line =
+                    payload.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace) + "\n";
                 out.write(line.data(), static_cast<std::streamsize>(line.size()));
                 out.flush();
             }
@@ -89,6 +92,36 @@ namespace lfs::app {
             }
         }
 
+#ifdef GSPLAT_DELIVERY_MODE
+        [[nodiscard]] std::string classify_delivery_init_error(
+            const std::string_view base_msg,
+            const std::string_view detail) {
+            std::string lower;
+            lower.reserve(detail.size());
+            for (const unsigned char c : detail) {
+                lower.push_back(static_cast<char>(std::tolower(c)));
+            }
+            if (lower.find("out of memory") != std::string::npos ||
+                lower.find("memoryallocation") != std::string::npos ||
+                lower.find("cuda error: memory") != std::string::npos) {
+                return std::string(base_msg) + " (insufficient GPU memory)";
+            }
+            if (lower.find("corrupt") != std::string::npos ||
+                lower.find("checksum") != std::string::npos ||
+                lower.find("invalid dataset") != std::string::npos ||
+                lower.find("invalid magic") != std::string::npos) {
+                return std::string(base_msg) + " (invalid or corrupt dataset)";
+            }
+            if (lower.find("missing") != std::string::npos ||
+                lower.find("not found") != std::string::npos ||
+                lower.find("cannot open") != std::string::npos ||
+                lower.find("does not exist") != std::string::npos) {
+                return std::string(base_msg) + " (missing required file)";
+            }
+            return std::string(base_msg);
+        }
+#endif
+
     } // namespace
 
     int run_headless_training(
@@ -110,7 +143,7 @@ namespace lfs::app {
         }
 #endif
         apply_process_tuning();
-        if (const auto gpu = preflight_gpu(min_sm); !gpu.ok) {
+        if (const auto gpu = preflight_gpu(min_sm, params->gpu_device); !gpu.ok) {
             progress.emit({{"type", "failed"}, {"stage", "loading"}, {"error", gpu.error}});
             teardown_and_exit(1, false);
         }
@@ -129,33 +162,61 @@ namespace lfs::app {
         lfs::core::Scene scene;
         if (const auto result = lfs::training::loadTrainingDataIntoScene(*params, scene); !result) {
 #ifdef GSPLAT_DELIVERY_MODE
-            constexpr const char* kLoadSceneErr = "Failed to load scene";
-            LOG_ERROR("{}", kLoadSceneErr);
-            progress.emit({{"type", "failed"}, {"stage", "loading"}, {"error", kLoadSceneErr}});
+            const std::string err_msg = classify_delivery_init_error("Failed to load scene", result.error());
+            LOG_ERROR("{}", err_msg);
+            progress.emit({{"type", "failed"}, {"stage", "loading"}, {"error", err_msg}});
 #else
             LOG_ERROR("Failed to load training data: {}", result.error());
             progress.emit({{"type", "failed"}, {"stage", "loading"}, {"error", result.error()}});
 #endif
             teardown_and_exit(1, false);
         }
+        if (coordinator.interrupted()) {
+#ifdef GSPLAT_DELIVERY_MODE
+            LOG_DELIVERY("Cancelled during loading");
+#else
+            LOG_INFO("Training cancelled during scene loading");
+#endif
+            progress.emit({
+                {"type", "cancelled"},
+                {"stage", "loading"},
+                {"current_iteration", 0},
+                {"total_iterations", params->optimization.iterations},
+            });
+            teardown_and_exit(coordinator.interrupted_exit_code(), true);
+        }
         if (const auto result = lfs::training::initializeTrainingModel(*params, scene); !result) {
 #ifdef GSPLAT_DELIVERY_MODE
-            constexpr const char* kInitSceneErr = "Failed to initialize scene";
-            LOG_ERROR("{}", kInitSceneErr);
-            progress.emit({{"type", "failed"}, {"stage", "loading"}, {"error", kInitSceneErr}});
+            const std::string err_msg = classify_delivery_init_error("Failed to initialize scene", result.error());
+            LOG_ERROR("{}", err_msg);
+            progress.emit({{"type", "failed"}, {"stage", "loading"}, {"error", err_msg}});
 #else
             LOG_ERROR("Failed to initialize model: {}", result.error());
             progress.emit({{"type", "failed"}, {"stage", "loading"}, {"error", result.error()}});
 #endif
             teardown_and_exit(1, false);
         }
+        if (coordinator.interrupted()) {
+#ifdef GSPLAT_DELIVERY_MODE
+            LOG_DELIVERY("Cancelled during initialization");
+#else
+            LOG_INFO("Training cancelled during model initialization");
+#endif
+            progress.emit({
+                {"type", "cancelled"},
+                {"stage", "loading"},
+                {"current_iteration", 0},
+                {"total_iterations", params->optimization.iterations},
+            });
+            teardown_and_exit(coordinator.interrupted_exit_code(), true);
+        }
 
         auto trainer = std::make_unique<lfs::training::Trainer>(scene);
         if (const auto result = trainer->initialize(*params); !result) {
 #ifdef GSPLAT_DELIVERY_MODE
-            constexpr const char* kInitTrainerErr = "Failed to initialize trainer";
-            LOG_ERROR("{}", kInitTrainerErr);
-            progress.emit({{"type", "failed"}, {"stage", "loading"}, {"error", kInitTrainerErr}});
+            const std::string err_msg = classify_delivery_init_error("Failed to initialize trainer", result.error());
+            LOG_ERROR("{}", err_msg);
+            progress.emit({{"type", "failed"}, {"stage", "loading"}, {"error", err_msg}});
 #else
             LOG_ERROR("Failed to initialize trainer: {}", result.error());
             progress.emit({{"type", "failed"}, {"stage", "loading"}, {"error", result.error()}});
@@ -232,17 +293,34 @@ namespace lfs::app {
             teardown_and_exit(coordinator.interrupted_exit_code(), true);
         }
 
+        const int cur_export_iter = trainer->get_current_iteration();
+        const int total_export_iters = trainer->get_total_iterations();
         progress.emit({
             {"type", "stage"},
             {"stage", "exporting"},
-            {"current_iteration", trainer->get_current_iteration()},
-            {"total_iterations", trainer->get_total_iterations()},
+            {"current_iteration", cur_export_iter},
+            {"total_iterations", total_export_iters},
         });
         lfs::training::ExportFinalSummary export_summary;
-        const auto exported = lfs::training::export_final_splats(*trainer, *params, &export_summary);
+        const auto exported = lfs::training::export_final_splats(
+            *trainer, *params, &export_summary, coordinator.stop_token());
         trainer->shutdown();
         static_cast<void>(trainer.release());
         if (!exported) {
+            if (coordinator.interrupted()) {
+#ifdef GSPLAT_DELIVERY_MODE
+                LOG_DELIVERY("Cancelled during export ({}/{})", cur_export_iter, total_export_iters);
+#else
+                LOG_INFO("Export cancelled at iteration {}/{}", cur_export_iter, total_export_iters);
+#endif
+                progress.emit({
+                    {"type", "cancelled"},
+                    {"stage", "exporting"},
+                    {"current_iteration", cur_export_iter},
+                    {"total_iterations", total_export_iters},
+                });
+                teardown_and_exit(coordinator.interrupted_exit_code(), true);
+            }
 #ifdef GSPLAT_DELIVERY_MODE
             const std::string user_msg(exported.error().user_message());
             const std::string& err_msg = user_msg.empty() ? std::string("Export failed") : user_msg;
