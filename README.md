@@ -6,15 +6,15 @@ Derived from [LichtFeld Studio](https://github.com/MrNeRF/LichtFeld-Studio) and 
 
 ## Workflow
 
-`GeosunSplat` operates directly on a dataset directory (with optional `trainer.json`) and writes results directly into an output directory (`.ply`, `.sog`, `.resume`), without global user profile directories or intermediate `.licht` project files:
+`GeosunSplat` operates directly on a dataset directory (with `scene.dat` auto-policy and optional `--config` JSON override) and writes results directly into an output directory (`.ply`, `.sog`, `.resume`), without global user profile directories or intermediate `.licht` project files:
 
 ```powershell
 # Launch GUI viewer / interactive trainer
 GeosunSplat.exe
 GeosunSplat.exe path\to\dataset
 
-# Headless training
-GeosunSplat.exe --headless --config path\to\trainer.json -d path\to\dataset -o path\to\output --export ply
+# Headless training (uses built-in tuned defaults; optional --config path\to\override.json and --gpu <index>)
+GeosunSplat.exe --headless -d path\to\dataset -o path\to\output --export ply
 ```
 
 ### Runtime Logs
@@ -48,7 +48,7 @@ ctest --test-dir build-tests --output-on-failure
 ### Packaging Headless Trainer
 
 ```cmd
-scripts\package-windows-trainer.cmd [config.json] [geosunpre-revision] [output-dir]
+scripts\package-windows-trainer.cmd [geosunpre-revision] [output-dir]
 ```
 
 ## License & Attribution
