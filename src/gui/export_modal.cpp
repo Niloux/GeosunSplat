@@ -278,6 +278,12 @@ namespace lfs::gui {
         ImGui::Separator();
         ImGui::Spacing();
 
+        const bool is_training = (ctx.stats.state == lfs::app::SessionState::Training);
+        if (is_training) {
+            ImGui::TextDisabled("训练进行中，请先暂停或停止训练后再导出");
+            ImGui::Spacing();
+        }
+
         const float btn_w = 110.0f * dpi;
         const float total_btns_w = btn_w * 2.0f + style.ItemSpacing.x;
         ImGui::SetCursorPosX(ImGui::GetCursorPosX() + std::max(0.0f, ImGui::GetContentRegionAvail().x - total_btns_w));
@@ -286,7 +292,7 @@ namespace lfs::gui {
         }
         ImGui::SameLine();
 
-        const bool can_export = ctx.session.hasSplats() && !ctx.export_status.active && !ctx.loading_status.active;
+        const bool can_export = ctx.session.hasSplats() && !is_training && !ctx.export_status.active && !ctx.loading_status.active;
         ImGui::BeginDisabled(!can_export);
         theme::pushPrimaryButtonColors();
         if (ImGui::Button("开始导出", ImVec2(btn_w, 0.0f))) {

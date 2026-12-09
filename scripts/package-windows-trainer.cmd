@@ -1,7 +1,6 @@
 @echo off
 rem Build the headless trainer (PTX-only, sm80+) and package it in one step.
-rem Usage: scripts\package-windows-trainer.cmd [config.json] [geosunpre-revision] [output-dir]
-rem   config.json          default: configs\trainer.json of the sibling ..\GeosunPre checkout
+rem Usage: scripts\package-windows-trainer.cmd [geosunpre-revision] [output-dir]
 rem   geosunpre-revision   default: HEAD of the sibling ..\GeosunPre checkout
 rem   output-dir           default: build-delivery\GeosunSplat-Trainer-sm80-<timestamp>
 rem See build-windows-release.cmd for why the code page and compiler cache matter.
@@ -11,23 +10,16 @@ chcp 65001 >nul
 for %%i in ("%~dp0..") do set "ROOT=%%~fi"
 set "BUILD=%ROOT%\build-windows-trainer-ptx80"
 
-set "CONFIG=%~1"
-if not defined CONFIG set "CONFIG=%ROOT%\..\GeosunPre\configs\trainer.json"
-if not exist "%CONFIG%" (
-    echo Training config not found: %CONFIG%
-    exit /b 1
-)
-
-set "GSREV=%~2"
+set "GSREV=%~1"
 if not defined GSREV (
     for /f "usebackq delims=" %%i in (`git -C "%ROOT%\..\GeosunPre" rev-parse --short^=7 HEAD 2^>nul`) do set "GSREV=%%i"
 )
 if not defined GSREV (
-    echo Pass the GeosunPre revision as the second argument; ..\GeosunPre was not readable.
+    echo Pass the GeosunPre revision as the first argument; ..\GeosunPre was not readable.
     exit /b 1
 )
 
-set "OUT=%~3"
+set "OUT=%~2"
 if defined OUT goto :have_out
 for /f "usebackq delims=" %%i in (`powershell -NoProfile -Command "Get-Date -Format yyyyMMdd-HHmmss"`) do set "STAMP=%%i"
 set "OUT=%ROOT%\build-delivery\GeosunSplat-Trainer-sm80-%STAMP%"
@@ -54,5 +46,5 @@ if not "%RC%"=="0" exit /b %RC%
 cmake --build "%BUILD%" --target GeosunSplat
 if errorlevel 1 exit /b 1
 
-powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0package-windows-trainer.ps1" -BuildDir "%BUILD%" -Config "%CONFIG%" -Output "%OUT%" -GeosunPreRevision "%GSREV%"
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0package-windows-trainer.ps1" -BuildDir "%BUILD%" -Output "%OUT%" -GeosunPreRevision "%GSREV%"
 exit /b %ERRORLEVEL%

@@ -6,7 +6,7 @@
 #include "core/cuda/lanczos_resize/lanczos_resize.hpp"
 #include "core/cuda/mask_normalization.hpp"
 #include "core/cuda/undistort/undistort.hpp"
-#include "core/event_bridge/localization_manager.hpp"
+#include "core/cuda_device.hpp"
 #include "core/image_io.hpp"
 #include "core/logger.hpp"
 #include "core/native_fs.hpp"
@@ -416,9 +416,7 @@ namespace lfs::io {
     } // namespace
 
     const char* masked_image_fill_error() {
-        const auto& localization = lfs::event::LocalizationManager::getInstance();
-        return localization.hasKey("io.mask_fill_failed") ? LOC("io.mask_fill_failed")
-                                                          : "Unable to prepare this image for masked training.";
+        return "Unable to prepare this image for masked training.";
     }
 
     lfs::core::Tensor upload_rgb_image(const unsigned char* data, const int width, const int height, const int channels,
@@ -538,10 +536,7 @@ namespace lfs::io {
             auto [data, w, h, c] = load_image(path, 1, 0);
             const std::unique_ptr<unsigned char, decltype(&free_image)> rgb(data, &free_image);
             if (!data || c != 3)
-                throw std::runtime_error(std::string(lfs::event::LocalizationManager::getInstance().hasKey("io.mask_decode_failed")
-                                                         ? LOC("io.mask_decode_failed")
-                                                         : "Failed to decode mask") +
-                                         ": " + path_to_utf8(path));
+                throw std::runtime_error("Failed to decode mask: " + path_to_utf8(path));
             width = w;
             height = h;
             cpu = Tensor::empty({static_cast<size_t>(height), static_cast<size_t>(width)}, Device::CPU, DataType::UInt8);
@@ -797,7 +792,7 @@ namespace lfs::io {
 
             std::call_once(init_flag, [] {
                 NvCodecImageLoader::Options opts;
-                opts.device_id = 0;
+                opts.device_id = lfs::core::active_cuda_device();
                 opts.decoder_pool_size = DEFAULT_DECODER_POOL_SIZE;
                 opts.enable_fallback = true;
                 instance = new NvCodecImageLoader(opts);

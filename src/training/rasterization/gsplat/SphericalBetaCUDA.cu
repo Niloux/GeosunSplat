@@ -54,8 +54,12 @@ namespace gsplat_lfs {
             const float dx = dirs[idx * 3u + 0u];
             const float dy = dirs[idx * 3u + 1u];
             const float dz = dirs[idx * 3u + 2u];
+            float* const out = colors + static_cast<size_t>(idx) * color_stride;
             const float dir_sq = dx * dx + dy * dy + dz * dz;
             if (dir_sq <= 1e-12f) {
+                out[0] = fmaxf(out[0], 0.0f);
+                out[1] = fmaxf(out[1], 0.0f);
+                out[2] = fmaxf(out[2], 0.0f);
                 return;
             }
             const float inv_len = rsqrtf(dir_sq);
@@ -93,10 +97,9 @@ namespace gsplat_lfs {
                 add_b += sb_softplus(lobe[2]) * w;
             }
 
-            float* const out = colors + static_cast<size_t>(idx) * color_stride;
-            out[0] += add_r;
-            out[1] += add_g;
-            out[2] += add_b;
+            out[0] = fmaxf(out[0], 0.0f) + add_r;
+            out[1] = fmaxf(out[1], 0.0f) + add_g;
+            out[2] = fmaxf(out[2], 0.0f) + add_b;
         }
 
         __global__ void __launch_bounds__(kSbThreads) spherical_beta_bwd_kernel(

@@ -194,7 +194,7 @@ namespace {
             const auto def = lfs::core::param::OptimizationParameters::mrnf_defaults();
             EXPECT_EQ(def.export_sh_degree, -1);
             EXPECT_TRUE(def.export_background);
-            EXPECT_FALSE(def.sb_strip_on_export);
+            EXPECT_TRUE(def.sb_strip_on_export);
 
             nlohmann::json legacy_json = lfs::core::param::OptimizationParameters::mrnf_defaults().to_json();
             legacy_json.erase("export_sh_degree");
@@ -203,7 +203,7 @@ namespace {
             const auto loaded = lfs::core::param::OptimizationParameters::from_json(legacy_json);
             EXPECT_EQ(loaded.export_sh_degree, -1);
             EXPECT_TRUE(loaded.export_background);
-            EXPECT_FALSE(loaded.sb_strip_on_export);
+            EXPECT_TRUE(loaded.sb_strip_on_export);
         }
 
         // JSON round-trip and validation bounds

@@ -7,14 +7,13 @@
 // those and leaves the tensor-free volume types out.
 
 #include "core/error.hpp"
-#include "core/event_bridge/localization_manager.hpp"
 #include <string>
 #include <string_view>
 
 namespace lfs::core {
 
-    inline const char* collisionStage(std::string_view key, const char* diagnostic) {
-        return event::LocalizationManager::getInstance().hasKey(key) ? LOC(key) : diagnostic;
+    inline const char* collisionStage(std::string_view /*key*/, const char* diagnostic) {
+        return diagnostic;
     }
 
     inline Exception collisionError(std::string_view key, std::string diagnostic,
@@ -38,11 +37,7 @@ namespace lfs::core {
 
     inline std::string localizedCollisionError(const std::exception& exception) {
         const auto* typed = dynamic_cast<const Exception*>(&exception);
-        const auto key = typed ? collisionErrorField(typed->error(), "message_key") : std::string_view{};
-        if (key.empty())
-            return LOC("selection.operation_failed_generic");
-        const auto details = collisionErrorField(typed->error(), "message_details");
-        return std::string(LOC(key)) + (details.empty() ? "" : "\n" + std::string(details));
+        return typed ? typed->what() : std::string("Operation failed");
     }
 
 } // namespace lfs::core

@@ -4,7 +4,6 @@
 
 #include "colmap.hpp"
 #include "core/assert.hpp"
-#include "core/event_bridge/localization_manager.hpp"
 #include "core/image_io.hpp"
 #include "core/logger.hpp"
 #include "core/native_fs.hpp"
@@ -126,11 +125,10 @@ namespace lfs::io {
                     }
                     joined += samples_[i];
                 }
-                const std::string message = !localized_key.empty() &&
-                                                    lfs::event::LocalizationManager::getInstance().hasKey(localized_key)
-                                                ? LOCF(localized_key, skipped_, samples_.size(), joined)
-                                                : std::format("COLMAP import skipped {} {} ({} sampled: {})",
-                                                              skipped_, noun, samples_.size(), joined);
+                static_cast<void>(localized_key);
+                const std::string message = std::format(
+                    "COLMAP import skipped {} {} ({} sampled: {})",
+                    skipped_, noun, samples_.size(), joined);
                 return Diagnostic{
                     .code = code,
                     .message = message,

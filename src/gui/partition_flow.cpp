@@ -6,11 +6,11 @@
 
 #include "app_context.hpp"
 
+#include "core/cuda_device.hpp"
 #include "core/native_fs.hpp"
 #include "core/path_utils.hpp"
 
 #include <imgui.h>
-#include <cuda_runtime.h>
 
 #include <algorithm>
 #include <format>
@@ -90,7 +90,7 @@ namespace lfs::gui {
         worker_kind_ = WorkerKind::Prepare;
         worker_done_.store(false);
         worker_ = std::jthread([this, base, settings](std::stop_token) {
-            cudaSetDevice(0);
+            static_cast<void>(lfs::core::bind_active_cuda_device());
             std::string error;
             const bool ok = run_.prepare(base, settings, error);
             worker_error_ = std::move(error);
@@ -148,7 +148,7 @@ namespace lfs::gui {
         worker_kind_ = WorkerKind::Merge;
         worker_done_.store(false);
         worker_ = std::jthread([this, merged, parts_out, export_parts](std::stop_token) {
-            cudaSetDevice(0);
+            static_cast<void>(lfs::core::bind_active_cuda_device());
             std::string error;
             const bool ok =
                 run_.merge(merged, parts_out, error, export_parts, export_parts);

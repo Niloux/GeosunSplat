@@ -304,13 +304,13 @@ namespace lfs::core {
         const NodeId parent_id = anchor->parent_id;
         bool visible = true;
         bool locked = false;
-        glm::mat4 transform = anchor->local_transform.get();
+        glm::mat4 transform = anchor->local_transform;
 
         if (const auto* existing = scene.getNode(std::string(kSkyboxBackgroundNodeName));
             existing && existing->type == NodeType::SPLAT) {
             visible = existing->visible;
             locked = existing->locked;
-            transform = existing->local_transform.get();
+            transform = existing->local_transform;
             scene.removeNodeById(existing->id, false);
         }
 

@@ -51,7 +51,8 @@ namespace fast_lfs::optimizer::kernels::adam {
         const int screen_share_n,
         const float screen_share_limit,
         const float screen_share_penalty,
-        const uint32_t sr_seed = 0u) {
+        const uint32_t sr_seed = 0u,
+        const bool sb_comp_lr = false) {
         using C = lfs::training::joint_adam::DeviceCodec<BITS>;
         constexpr float kInf = 1e30f;
         constexpr int kBS = lfs::training::joint_adam::kBlockSizeDevice;
@@ -124,7 +125,9 @@ namespace fast_lfs::optimizer::kernels::adam {
                     m = beta1 * mv.x + beta1_comp * (grad + hinge);
                     v = beta2 * mv.y + beta2_comp * grad * grad;
                     const float denom = sqrtf(v) * bias_correction2_sqrt_rcp + eps;
-                    param[static_cast<int64_t>(prim) * n_attr + i] -= step_size * m / denom;
+                    const float comp_mult =
+                        sb_comp_lr ? (((i % 6) < 3) ? 1.0f : (((i % 6) < 5) ? 5.0f : 2.0f)) : 1.0f;
+                    param[static_cast<int64_t>(prim) * n_attr + i] -= (step_size * comp_mult) * m / denom;
                 }
                 const float2 prim_us = C::g1g2_to_us(m, v);
                 us_u[i] = prim_us.x;
@@ -395,6 +398,7 @@ namespace fast_lfs::optimizer::kernels::adam {
                 float m = mv.x;
                 float v = mv.y;
                 if (!flush_only && param_grad != nullptr) {
+                    const float p_pre = param[cell];
                     float raw_grad = 0.0f;
                     if (grad_row >= 0) {
                         const int64_t grad_cell = static_cast<int64_t>(grad_row) * grad_stride + i;
@@ -405,6 +409,9 @@ namespace fast_lfs::optimizer::kernels::adam {
                     }
                     float grad = raw_grad * ent.grad_scale;
                     if (apply_step) {
+                        if (ent.clamp_sh0_nonneg && p_pre < (-0.5f / 0.28209479177387814f)) {
+                            grad = 0.0f;
+                        }
                         if (i < 3) {
                             grad += extra_grad[i];
                         }

@@ -2,20 +2,27 @@
  *
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
+#include "app/training_session.hpp"
+#include "core/logger.hpp"
+#include "core/path_utils.hpp"
 #include "core/skybox_sh_snapshot.hpp"
 #include "core/skybox_shell.hpp"
 #include "core/splat_data.hpp"
 #include "core/splat_export_prepare.hpp"
 #include "core/tensor.hpp"
+#include "core/tensor/internal/size_bucketed_pool.hpp"
 #include "io/exporter.hpp"
 #include "io/loader.hpp"
 
+#include <cuda_runtime.h>
 #include <gtest/gtest.h>
 
 #include <chrono>
 #include <cmath>
 #include <filesystem>
 #include <memory>
+#include <mutex>
+#include <thread>
 #include <variant>
 #include <vector>
 
@@ -310,6 +317,121 @@ namespace {
             EXPECT_EQ(loaded.get_max_sh_degree(), 1);
             EXPECT_FALSE(loaded.has_spherical_beta());
         }
+    }
+
+    TEST(ExportPrepareTest, SessionAsyncExportReleasesStreamCleanly) {
+        ScopedTempDir tmp("session_export_stream");
+        struct LoggerScope {
+            bool initialized_here = false;
+            explicit LoggerScope(const fs::path& log_dir) {
+                if (!lfs::core::Logger::get().is_ready()) {
+                    lfs::core::Logger::get().init(
+                        lfs::core::LogLevel::Info, "", "", false, lfs::core::path_to_utf8(log_dir));
+                    initialized_here = true;
+                }
+            }
+            ~LoggerScope() {
+                if (initialized_here) {
+                    lfs::core::Logger::get().reset_for_testing();
+                }
+            }
+        } logger_scope(tmp.path);
+        ASSERT_TRUE(lfs::core::Logger::get().is_ready());
+
+        constexpr size_t kRows = 180000;
+        auto splat = make_synthetic_splat(kRows, /*max_sh=*/0, /*active_sh=*/0, /*sb_lobes=*/0);
+        const fs::path input_ply = tmp.path / "input.ply";
+        const auto init_save = lfs::io::save_ply(splat, {.output_path = input_ply, .binary = true});
+        ASSERT_TRUE(init_save.has_value()) << init_save.error().format();
+
+        lfs::app::TrainingSession session;
+        std::string err;
+        ASSERT_TRUE(session.loadStandaloneFile(input_ply, err)) << err;
+        ASSERT_NE(session.standaloneSplatPtr(), nullptr);
+
+        std::vector<bool> delete_flags(kRows, false);
+        delete_flags[0] = true;
+        const auto del_mask = lfs::core::Tensor::from_vector(
+            delete_flags, lfs::core::TensorShape({kRows}), lfs::core::Device::CUDA);
+        session.standaloneSplatPtr()->soft_delete(del_mask);
+
+        struct TrainingActiveScope {
+            bool prev = lfs::core::SizeBucketedPool::instance().is_training_active();
+            TrainingActiveScope() { lfs::core::SizeBucketedPool::instance().set_training_active(true); }
+            ~TrainingActiveScope() { lfs::core::SizeBucketedPool::instance().set_training_active(prev); }
+        } training_active_scope;
+
+        std::mutex log_mutex;
+        std::vector<std::string> bad_logs;
+        bool saw_export_info = false;
+        const auto log_token = lfs::core::Logger::get().add_log_handler(
+            [&](const lfs::core::LogLevel level, const lfs::core::SourceSite&, const std::string_view msg) {
+                if (msg.find("已导出 PLY") != std::string_view::npos) {
+                    std::lock_guard<std::mutex> lk(log_mutex);
+                    saw_export_info = true;
+                }
+                if (level < lfs::core::LogLevel::Warn) {
+                    return;
+                }
+                if (msg.find("skipping stream bridge") != std::string_view::npos ||
+                    msg.find("cudaErrorInvalidResourceHandle") != std::string_view::npos ||
+                    msg.find("LFS FAILURE REPORT") != std::string_view::npos) {
+                    std::lock_guard<std::mutex> lk(log_mutex);
+                    bad_logs.emplace_back(msg);
+                }
+            });
+        struct LogHandlerScope {
+            lfs::core::LogHandlerToken token;
+            ~LogHandlerScope() { lfs::core::Logger::get().remove_log_handler(token); }
+        } log_scope{log_token};
+
+        (void)cudaGetLastError();
+
+        const fs::path exported_ply = tmp.path / "exported.ply";
+        ASSERT_TRUE(session.startExport(
+            lfs::app::ExportRequest{
+                .format = lfs::core::param::OutputFormat::PLY,
+                .path = exported_ply,
+                .options = {.sh_degree = 0, .include_sb = false, .include_background = false},
+            },
+            err))
+            << err;
+
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+        auto status = session.exportStatus();
+        while (status.active && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            status = session.exportStatus();
+        }
+        ASSERT_FALSE(status.active) << "Export timed out";
+        EXPECT_FALSE(status.last_error) << status.last_message;
+
+        session.shutdown();
+        lfs::core::SizeBucketedPool::instance().trim_cache();
+
+        EXPECT_EQ(cudaGetLastError(), cudaSuccess);
+        EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+        {
+            std::lock_guard<std::mutex> lk(log_mutex);
+            EXPECT_TRUE(saw_export_info);
+            EXPECT_TRUE(bad_logs.empty()) << [&] {
+                std::string joined;
+                for (const auto& entry : bad_logs) {
+                    joined += entry + "\n";
+                }
+                return joined;
+            }();
+        }
+
+        ASSERT_TRUE(fs::exists(exported_ply));
+        auto loader = lfs::io::Loader::create();
+        ASSERT_TRUE(loader != nullptr);
+        const auto reload_res = loader->load(exported_ply);
+        ASSERT_TRUE(reload_res.has_value()) << reload_res.error().format();
+        ASSERT_TRUE(std::holds_alternative<std::shared_ptr<lfs::core::SplatData>>(reload_res->data));
+        const auto& reloaded = *std::get<std::shared_ptr<lfs::core::SplatData>>(reload_res->data);
+        EXPECT_EQ(reloaded.size(), kRows - 1);
     }
 
 } // namespace

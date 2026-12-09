@@ -16,36 +16,10 @@
 namespace lfs::training {
 
     namespace {
-        std::optional<TrainingCropBoxGeometry> resolve_training_crop_polygon_geom(
-            const core::Scene& scene,
-            const core::NodeId training_node_id) {
-            const core::NodeId polygon_id = scene.getCropForRole(training_node_id, core::CropRole::Primary, core::NodeType::CROP_POLYGON);
-            const auto* polygon = scene.getCropPolygonData(polygon_id);
-            if (!polygon || !polygon->enabled || !core::crop_polygon::isValidOutline(polygon->vertices) ||
-                !core::crop_polygon::isValidHalfDepth(polygon->half_depth)) {
-                return std::nullopt;
-            }
-
-            const glm::vec2 extents = core::crop_polygon::outlineHalfExtents(polygon->vertices);
-            const glm::mat4 world_to_polygon = glm::inverse(scene.getWorldTransform(polygon_id));
-            return TrainingCropBoxGeometry{
-                .min = glm::vec3(-extents, -polygon->half_depth),
-                .max = glm::vec3(extents, polygon->half_depth),
-                .world_to_cropbox = world_to_polygon,
-                .model_to_cropbox = world_to_polygon * scene.getWorldTransform(training_node_id),
-                .inverse = polygon->inverse,
-                .polygon = polygon->vertices};
-        }
-
         std::optional<core::Tensor> region_remove_mask(
             const core::Tensor& means,
             const TrainingCropBoxGeometry& geometry,
             const core::Tensor* const deleted_mask) {
-            if (geometry.is_polygon()) {
-                return compute_crop_polygon_remove_mask(
-                    means, geometry.polygon, geometry.max.z, geometry.model_to_cropbox, geometry.inverse,
-                    deleted_mask);
-            }
             return compute_cropbox_remove_mask(
                 means, geometry.min, geometry.max, geometry.model_to_cropbox, geometry.inverse, deleted_mask);
         }
@@ -60,7 +34,7 @@ namespace lfs::training {
 
         const core::NodeId cropbox_id = scene.getCropForRole(training_node->id, core::CropRole::Primary, core::NodeType::CROPBOX);
         if (cropbox_id == core::NULL_NODE) {
-            return resolve_training_crop_polygon_geom(scene, training_node->id);
+            return std::nullopt;
         }
 
         const auto* cropbox = scene.getCropBoxData(cropbox_id);
@@ -82,12 +56,8 @@ namespace lfs::training {
     bool training_crop_region_contains(
         const TrainingCropBoxGeometry& geometry,
         const glm::vec3& local_point) {
-        if (!glm::all(glm::greaterThanEqual(local_point, geometry.min)) ||
-            !glm::all(glm::lessThanEqual(local_point, geometry.max))) {
-            return false;
-        }
-        return !geometry.is_polygon() ||
-               core::crop_polygon::containsPoint(geometry.polygon, glm::vec2(local_point));
+        return glm::all(glm::greaterThanEqual(local_point, geometry.min)) &&
+               glm::all(glm::lessThanEqual(local_point, geometry.max));
     }
 
     std::array<std::array<float, 3>, 8> training_cropbox_model_corners(
@@ -147,36 +117,6 @@ namespace lfs::training {
             LFS_ASSERT_MSG(
                 deleted_mask->numel() == remove_mask.numel(),
                 "crop box deleted mask must match the means row count");
-            remove_mask = remove_mask.logical_and(deleted_mask->logical_not());
-        }
-
-        return remove_mask;
-    }
-
-    std::optional<core::Tensor> compute_crop_polygon_remove_mask(
-        const core::Tensor& means,
-        const std::vector<glm::vec2>& vertices,
-        const float half_depth,
-        const glm::mat4& points_to_polygon,
-        const bool inverse,
-        const core::Tensor* const deleted_mask) {
-        if (!means.is_valid()) {
-            return std::nullopt;
-        }
-        LFS_ASSERT_MSG(means.dtype() == core::DataType::Float32, "crop polygon means must be Float32");
-        LFS_ASSERT_MSG(means.ndim() == 2, "crop polygon means must be a 2D tensor");
-        LFS_ASSERT_MSG(means.size(1) >= 3, "crop polygon means must have at least three columns");
-        if (means.size(0) == 0) {
-            return std::nullopt;
-        }
-
-        const auto inside_mask = core::compute_crop_polygon_mask(means, vertices, half_depth, points_to_polygon);
-        auto remove_mask = inverse ? inside_mask : inside_mask.logical_not();
-        if (deleted_mask) {
-            LFS_ASSERT_MSG(deleted_mask->is_valid(), "crop polygon deleted mask must be valid");
-            LFS_ASSERT_MSG(
-                deleted_mask->numel() == remove_mask.numel(),
-                "crop polygon deleted mask must match the means row count");
             remove_mask = remove_mask.logical_and(deleted_mask->logical_not());
         }
 

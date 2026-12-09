@@ -104,12 +104,12 @@ namespace lfs::core {
     }
 
     // CUDA VMM allocation granularity for `device` (2 MiB on current NVIDIA).
-    [[nodiscard]] LFS_CORE_API std::size_t exportable_allocation_granularity(int device = 0);
+    [[nodiscard]] LFS_CORE_API std::size_t exportable_allocation_granularity(int device = -1);
 
     // Allocates a block reserving max(reserve_bytes, size) virtual bytes and
     // committing [0, size) as shareable chunks. `size` must be non-zero.
     [[nodiscard]] LFS_CORE_API std::expected<std::shared_ptr<ExportableBlock>, std::string>
-    allocateExportableDeviceBlock(std::size_t size, int device = 0, bool track_splat_bytes = true,
+    allocateExportableDeviceBlock(std::size_t size, int device = -1, bool track_splat_bytes = true,
                                   std::size_t reserve_bytes = 0);
 
     // Commits the granularity-aligned cover of [offset, offset+bytes) minus

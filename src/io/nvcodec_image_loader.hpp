@@ -36,6 +36,11 @@ namespace lfs::io {
         CHW  // planar [3, H, W]
     };
 
+    // Resolve nvImageCodec extension directory to a path safe for nvimgcodec's ANSI char* API on Windows.
+    // Returns empty string when the directory is empty or does not exist.
+    [[nodiscard]] std::string resolve_nvimgcodec_extensions_path(
+        const std::filesystem::path& extensions_dir);
+
     /**
      * @brief GPU-accelerated image loader using NVIDIA nvImageCodec
      *
@@ -53,7 +58,7 @@ namespace lfs::io {
                 bool skip_cuda_retry = false;
             };
 
-            int device_id = 0;
+            int device_id = -1;
             int max_num_cpu_threads = 0; // 0 = small default (GSPLAT_NVCODEC_CPU_THREADS overrides)
             bool enable_fallback = true;
             size_t decoder_pool_size = 8;

@@ -4,12 +4,11 @@
 
 #include "app/runtime_context.hpp"
 
-#include "control/command_api.hpp"
 #include "core/crash_handler.hpp"
+#include "core/cuda_device.hpp"
 #include "core/cuda_error.hpp"
 #include "core/cuda_version.hpp"
 #include "core/environment.hpp"
-#include "core/event_bridge/command_center_bridge.hpp"
 #include "core/image_loader.hpp"
 #include "core/logger.hpp"
 #include "core/nn/weight_file.hpp"
@@ -62,7 +61,7 @@ namespace lfs::app {
         lfs::core::initialize_cuda_diagnostics();
     }
 
-    GpuPreflightResult preflight_gpu(const int min_sm) {
+    GpuPreflightResult preflight_gpu(const int min_sm, const std::optional<int> requested_device) {
         GpuPreflightResult result;
         const auto info = lfs::core::check_cuda_version();
         if (info.query_failed) {
@@ -78,28 +77,28 @@ namespace lfs::app {
             }
         }
 
-        cudaDeviceProp prop{};
-        if (const cudaError_t err = cudaGetDeviceProperties(&prop, 0); err != cudaSuccess) {
-            result.error = std::format("No usable NVIDIA GPU found ({})", cudaGetErrorString(err));
+        const auto dev_res = lfs::core::select_cuda_device(requested_device, min_sm);
+        if (!dev_res) {
+            result.error = dev_res.error().user_message();
+            if (result.error.empty()) {
+                result.error = lfs::format_for_developer(dev_res.error());
+            }
             LOG_ERROR("{}", result.error);
             return result;
         }
 
-        result.device_name = prop.name;
-        result.total_mem_bytes = prop.totalGlobalMem;
-        result.sm_major = prop.major;
-        result.sm_minor = prop.minor;
+        result.device_id = dev_res->device_id;
+        result.device_name = dev_res->device_name;
+        result.total_mem_bytes = dev_res->total_mem_bytes;
+        result.sm_major = dev_res->sm_major;
+        result.sm_minor = dev_res->sm_minor;
 
-        LOG_INFO("GPU: {} (SM {}.{}, {} MB)", prop.name, prop.major, prop.minor,
-                 prop.totalGlobalMem / (1024 * 1024));
-
-        if (const int device_sm = prop.major * 10 + prop.minor; device_sm < min_sm) {
-            result.error = std::format(
-                "GPU {} has compute capability {}.{}, below the {}.{} this build requires",
-                prop.name, prop.major, prop.minor, min_sm / 10, min_sm % 10);
-            LOG_ERROR("{}", result.error);
-            return result;
-        }
+        LOG_INFO("GPU [{}]: {} (SM {}.{}, {} MB)",
+                 dev_res->device_id,
+                 dev_res->device_name,
+                 dev_res->sm_major,
+                 dev_res->sm_minor,
+                 dev_res->total_mem_bytes / (1024 * 1024));
 
         result.ok = true;
         return result;
@@ -121,7 +120,6 @@ namespace lfs::app {
     }
 
     void initialize_training_runtime() {
-        lfs::event::CommandCenterBridge::instance().set(&lfs::training::CommandCenter::instance());
     }
 
     std::optional<std::filesystem::path> lpips_weights_from_environment() {
@@ -157,9 +155,25 @@ namespace lfs::app {
     lfs::core::param::TrainingParameters default_training_parameters() {
         lfs::core::param::TrainingParameters params;
         params.optimization = lfs::core::param::OptimizationParameters::mrnf_defaults();
-        params.optimization.gut = true;
-        params.optimization.pose_opt = false;
         return params;
+    }
+
+    std::expected<void, std::string> normalize_loaded_training_parameters(
+        lfs::core::param::TrainingParameters& params,
+        const bool apply_step_scaling) {
+        if (apply_step_scaling) {
+            params.optimization.apply_step_scaling();
+        }
+        params.optimization.bg_modulation =
+            (params.optimization.bg_mode == lfs::core::param::BackgroundMode::Modulation);
+        params.dataset.invert_masks = params.optimization.invert_masks;
+        params.dataset.mask_threshold = params.optimization.mask_threshold;
+        if (const std::string err = params.validate(); !err.empty()) {
+            return std::unexpected(err);
+        }
+        params.cli_iterations_set = false;
+        params.cli_step_values_set = false;
+        return {};
     }
 
     [[noreturn]] void teardown_and_exit(const int exit_code, const bool clean_exit) {

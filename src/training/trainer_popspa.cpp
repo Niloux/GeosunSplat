@@ -288,50 +288,36 @@ namespace lfs::training {
                 const size_t old_size = model.size();
                 {
                     std::unique_lock render_lock(render_mutex_);
-                    std::unique_lock<std::mutex> combined_lock;
-                    if (scene_)
-                        combined_lock = scene_->acquireCombinedModelExclusive();
                     struct MutationLockMark {
                         MutationLockMark() { mark_live_model_mutation_lock_held(true); }
                         ~MutationLockMark() { mark_live_model_mutation_lock_held(false); }
                     } mutation_lock_mark;
                     waitForModelReaders();
-                    const auto barrier = beginExportableDensifyBarrier();
-                    if (barrier == ExportableDensifyBarrierBegin::Failed)
-                        throw std::runtime_error("POPSpa could not acquire the exportable topology barrier");
-                    try {
-                        POPSpaController staged_controller = popspa_controller_;
-                        std::unique_ptr<AdamOptimizer> staged_optimizer;
-                        auto compacted = compact_gaussians_for_postprocess(
-                            *strategy_, get_runtime_optimization_params(), *indices,
-                            [&](core::SplatData& staged_model) -> lfs::Status {
-                                auto accepted = staged_controller.accept_prune(staged_model.opacity_raw(), {},
-                                                                               make_frozen_mask(staged_model, staged_model.size(), staged_model.means().device()));
-                                if (!accepted)
-                                    return accepted;
-                                staged_optimizer = make_popspa_optimizer(staged_model, params_.optimization);
-                                return {};
-                            });
-                        if (!compacted)
-                            throw lfs::Exception(std::move(compacted).error());
-                        // Algorithm state is prepared before committing topology.
-                        // Publish into the shared external storage only afterward:
-                        // its allocator can alias the old model's physical buffers.
-                        popspa_controller_.adopt_checkpoint_state(staged_controller);
-                        popspa_optimizer_->adopt_checkpoint_state(*staged_optimizer);
-                        popspa_optimizer_->set_frozen_mask(staged_optimizer->frozen_mask());
-                        popspa_optimizer_->set_frozen_lr_scale(0.0f);
-                        ++mutation_epoch_;
-                        if (auto storage = ensureModelTensorAllocatorStorage(model, "POPSpa compaction"); !storage)
-                            throw std::runtime_error(storage.error());
-                        recordParamsReady();
-                    } catch (...) {
-                        if (barrier == ExportableDensifyBarrierBegin::Acquired)
-                            (void)endExportableDensifyBarrier();
-                        throw;
-                    }
-                    if (barrier == ExportableDensifyBarrierBegin::Acquired && !endExportableDensifyBarrier())
-                        throw std::runtime_error("POPSpa could not publish compacted exportable storage");
+                    POPSpaController staged_controller = popspa_controller_;
+                    std::unique_ptr<AdamOptimizer> staged_optimizer;
+                    auto compacted = compact_gaussians_for_postprocess(
+                        *strategy_, get_runtime_optimization_params(), *indices,
+                        [&](core::SplatData& staged_model) -> lfs::Status {
+                            auto accepted = staged_controller.accept_prune(staged_model.opacity_raw(), {},
+                                                                           make_frozen_mask(staged_model, staged_model.size(), staged_model.means().device()));
+                            if (!accepted)
+                                return accepted;
+                            staged_optimizer = make_popspa_optimizer(staged_model, params_.optimization);
+                            return {};
+                        });
+                    if (!compacted)
+                        throw lfs::Exception(std::move(compacted).error());
+                    // Algorithm state is prepared before committing topology.
+                    // Publish into the shared external storage only afterward:
+                    // its allocator can alias the old model's physical buffers.
+                    popspa_controller_.adopt_checkpoint_state(staged_controller);
+                    popspa_optimizer_->adopt_checkpoint_state(*staged_optimizer);
+                    popspa_optimizer_->set_frozen_mask(staged_optimizer->frozen_mask());
+                    popspa_optimizer_->set_frozen_lr_scale(0.0f);
+                    ++mutation_epoch_;
+                    if (auto storage = ensureModelTensorAllocatorStorage(model, "POPSpa compaction"); !storage)
+                        throw std::runtime_error(storage.error());
+                    recordParamsReady();
                 }
                 if (scene_)
                     scene_->syncTrainingModelTopology(model.size());

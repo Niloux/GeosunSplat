@@ -7,6 +7,7 @@
 #include "app_context.hpp"
 #include "theme.hpp"
 
+#include "core/cuda_device.hpp"
 #include "core/logger.hpp"
 #include "core/native_fs.hpp"
 #include "core/path_utils.hpp"
@@ -15,7 +16,6 @@
 #include "training/trainer.hpp"
 
 #include <imgui.h>
-#include <cuda_runtime.h>
 
 #include <algorithm>
 #include <cstdio>
@@ -97,7 +97,7 @@ namespace lfs::gui {
                                    const std::stop_token stop) {
             // A fresh thread has no CUDA context current; without this every runtime call,
             // including the tensor pool's exit cleanup, fails with cudaErrorInitializationError.
-            cudaSetDevice(0);
+            static_cast<void>(lfs::core::bind_active_cuda_device());
             try {
                 const lfs::core::ProgressCallback progress =
                     [this, &stop](const float value, const std::string& stage) {

@@ -7,6 +7,7 @@
 #include "d3d11_host.hpp"
 #include "nav_camera.hpp"
 
+#include "core/cuda_error_typed.hpp"
 #include "core/image_io.hpp"
 #include "core/image_loader.hpp"
 #include "core/logger.hpp"
@@ -16,6 +17,7 @@
 #include "core/cuda/lanczos_resize/lanczos_resize.hpp"
 #include "core/cuda/mask_normalization.hpp"
 #include "core/tensor/internal/cuda_stream_context.hpp"
+#include "core/tensor/internal/memory_pool.hpp"
 #include "training/components/background_sh.hpp"
 #include "training/components/calibration_correction.hpp"
 #include "training/las_prior_sidecar.hpp"
@@ -243,7 +245,14 @@ namespace lfs::gui {
         skybox_cache_ = {};
 
         if (viewer_stream_ != nullptr) {
-            cudaStreamDestroy(viewer_stream_);
+            if (auto* pool = lfs::core::try_live_cuda_memory_pool()) {
+                pool->release_stream(viewer_stream_);
+            } else {
+                LFS_CUDA_LOG_TEARDOWN(
+                    cudaStreamSynchronize(viewer_stream_), viewer_stream_,
+                    "viewer renderer: synchronize viewer stream");
+            }
+            LFS_CUDA_LOG_STREAM_DESTROY(viewer_stream_, "viewer renderer: destroy viewer stream");
             viewer_stream_ = nullptr;
         }
     }

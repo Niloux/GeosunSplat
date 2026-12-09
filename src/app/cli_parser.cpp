@@ -5,13 +5,14 @@
 #include "app/cli_parser.hpp"
 
 #include "app/runtime_context.hpp"
+#include "core/cuda_device.hpp"
 #include "core/native_fs.hpp"
 #include "core/path_utils.hpp"
 #include "product_identity.hpp"
 
 #ifdef GSPLAT_DELIVERY_MODE
-#include "embedded_trainer_config.hpp"
 #include "io/scene_bundle.hpp"
+#include "io/scene_policy.hpp"
 
 #include <algorithm>
 #include <array>
@@ -56,6 +57,19 @@ namespace lfs::app {
             }
             auto canonical = lfs::core::native_fs::weakly_canonical(p, ec);
             return ec ? p.lexically_normal() : canonical;
+        }
+
+        [[nodiscard]] std::expected<int, std::string> parse_nonnegative_int(
+            const std::string_view flag,
+            const std::string_view raw) {
+            int val = 0;
+            const char* begin = raw.data();
+            const char* end = raw.data() + raw.size();
+            const auto [ptr, ec] = std::from_chars(begin, end, val);
+            if (ec != std::errc{} || ptr != end || val < 0) {
+                return std::unexpected(std::format("Invalid non-negative integer for {}", flag));
+            }
+            return val;
         }
 
         [[nodiscard]] std::expected<int, std::string> parse_positive_int(
@@ -121,7 +135,8 @@ namespace lfs::app {
                 "  --cancel-event <name>          Cancellation event handle name\n"
                 "  --progress-file <path>         Progress event output file\n"
                 "  --iter <n>                     Training iteration override\n"
-                "  --max-cap <n>                  Maximum point capacity override\n",
+                "  --max-cap <n>                  Maximum point capacity override\n"
+                "  --gpu <index>                  CUDA GPU device index\n",
                 GSPLAT_PRODUCT_COMMAND);
         }
 
@@ -142,6 +157,7 @@ namespace lfs::app {
         std::vector<lfs::core::param::OutputFormat> export_formats;
         std::optional<int> cli_iter;
         std::optional<int> cli_max_cap;
+        std::optional<int> cli_gpu;
         bool export_bg_variants = false;
         bool skip_export_on_cancel = false;
 
@@ -253,6 +269,16 @@ namespace lfs::app {
                 cli_iter = *parsed;
                 continue;
             }
+            if (flag == "--gpu") {
+                const auto val = consume_value();
+                if (!val)
+                    return std::unexpected(val.error());
+                const auto parsed = parse_nonnegative_int(flag, *val);
+                if (!parsed)
+                    return std::unexpected(parsed.error());
+                cli_gpu = *parsed;
+                continue;
+            }
             if (flag == "--max-cap") {
                 const auto val = consume_value();
                 if (!val)
@@ -273,8 +299,7 @@ namespace lfs::app {
             return std::unexpected("Missing required option: --output-path");
         }
 
-        auto params = std::make_unique<lfs::core::param::TrainingParameters>(
-            lfs::core::param::make_embedded_delivery_parameters());
+        auto params = std::make_unique<lfs::core::param::TrainingParameters>(default_training_parameters());
         params->include_provenance = false;
         params->optimization.headless = true;
 
@@ -298,68 +323,33 @@ namespace lfs::app {
             params->progress_file = lfs::core::utf8_to_path(progress_file_str);
         }
 
-        const auto bundle = lfs::io::read_scene_bundle(resolved_data_path / "scene.dat");
+        params->gpu_device = cli_gpu;
+        if (cli_gpu.has_value()) {
+            if (const auto gpu_res = lfs::core::select_cuda_device(cli_gpu, 0); !gpu_res) {
+                return std::unexpected(std::string(gpu_res.error().user_message()));
+            }
+        } else {
+            (void)lfs::core::select_cuda_device(std::nullopt, 0);
+        }
+
+        const auto bundle = lfs::io::read_scene_bundle_cached(resolved_data_path / "scene.dat");
         if (!bundle) {
             return std::unexpected(bundle.error());
         }
 
-        if ((bundle->flags & lfs::io::SceneBundle::kFlagHasCropbox) != 0) {
-            const std::array<float, 6> box{
-                static_cast<float>(bundle->cropbox[0]),
-                static_cast<float>(bundle->cropbox[1]),
-                static_cast<float>(bundle->cropbox[2]),
-                static_cast<float>(bundle->cropbox[3]),
-                static_cast<float>(bundle->cropbox[4]),
-                static_cast<float>(bundle->cropbox[5]),
-            };
-            if (!(box[0] < box[3] && box[1] < box[4] && box[2] < box[5])) {
-                return std::unexpected("Invalid dataset metadata bounds");
-            }
-            params->cropbox = box;
-            if ((bundle->flags & lfs::io::SceneBundle::kFlagHasCropboxRotation) == 0) {
-                params->cropbox_rotation = std::nullopt;
-            }
-        }
-        if ((bundle->flags & lfs::io::SceneBundle::kFlagHasCropboxRotation) != 0) {
-            if (!params->cropbox.has_value()) {
-                return std::unexpected("Invalid dataset metadata rotation");
-            }
-            params->cropbox_rotation = std::array<float, 3>{
-                static_cast<float>(bundle->cropbox_rotation[0]),
-                static_cast<float>(bundle->cropbox_rotation[1]),
-                static_cast<float>(bundle->cropbox_rotation[2]),
-            };
-        }
-
-        size_t target_iters = params->optimization.iterations;
-        if (bundle->recommended_iterations > 0) {
-            target_iters = static_cast<size_t>(bundle->recommended_iterations);
-        }
+        lfs::io::ScenePolicyOptions policy_opts;
+        policy_opts.apply_adaptive_schedule = true;
         if (cli_iter) {
-            target_iters = static_cast<size_t>(*cli_iter);
+            policy_opts.explicit_iterations = static_cast<size_t>(*cli_iter);
             params->cli_iterations_set = true;
             params->cli_step_values_set = true;
         }
-        if (target_iters == params->optimization.iterations) {
-            params->optimization.steps_scaler = 1.0f;
-            params->optimization.image_count_scaler = 1.0f;
-        } else {
-            try {
-                params->optimization.steps_scaler = 1.0f;
-                params->optimization = params->optimization.scaled_to_iterations(target_iters);
-                params->optimization.image_count_scaler = 1.0f;
-            } catch (const std::exception& e) {
-                return std::unexpected(std::format("Invalid iteration schedule: {}", e.what()));
-            }
-        }
-
-        if (bundle->recommended_max_cap > 0) {
-            params->optimization.max_cap = static_cast<int>(bundle->recommended_max_cap);
-        }
         if (cli_max_cap) {
-            params->optimization.max_cap = *cli_max_cap;
+            policy_opts.explicit_max_cap = *cli_max_cap;
         }
-        params->optimization.resolve_mrnf_capacity_defaults();
+        if (const auto res = lfs::io::apply_scene_bundle_policy(*params, **bundle, policy_opts); !res) {
+            return std::unexpected(res.error());
+        }
 
         if (const auto err = params->validate(); !err.empty()) {
             return std::unexpected("Invalid parameters: " + err);
@@ -392,6 +382,8 @@ namespace lfs::app {
 #include "core/logger.hpp"
 #include "core/optimization_properties.hpp"
 #include "core/property_registry.hpp"
+#include "io/scene_bundle.hpp"
+#include "io/scene_policy.hpp"
 
 #include <algorithm>
 #include <args.hxx>
@@ -1104,6 +1096,10 @@ namespace lfs::app {
                 paths_group, "formats",
                 "Export the final trained splat: comma-separated ply, sog",
                 {"export"});
+            ::args::ValueFlag<int> gpu_device_flag(
+                paths_group, "index",
+                "CUDA GPU device index (default: highest-VRAM GPU meeting SM requirement)",
+                {"gpu"});
             ::args::ValueFlag<std::string> cancel_event(
                 paths_group, "name",
                 "Win32 named event that triggers graceful cancellation in headless training",
@@ -1738,6 +1734,16 @@ namespace lfs::app {
 
             auto params = std::make_unique<lfs::core::param::TrainingParameters>();
             params->include_provenance = !no_provenance;
+            if (gpu_device_flag) {
+                const int dev = ::args::get(gpu_device_flag);
+                if (dev < 0) {
+                    return std::unexpected("--gpu must be a non-negative integer");
+                }
+                if (const auto gpu_res = lfs::core::select_cuda_device(dev, 0); !gpu_res) {
+                    return std::unexpected(std::string(gpu_res.error().user_message()));
+                }
+                params->gpu_device = dev;
+            }
 
             // Resolve paths
             std::filesystem::path resolved_data_path;
@@ -2065,16 +2071,9 @@ namespace lfs::app {
                 if (!requested_strategy.empty()) {
                     params->optimization =
                         lfs::core::param::OptimizationParameters::defaults_for_strategy(requested_strategy);
-                } else if (!is_headless) {
-                    params->optimization = default_training_parameters().optimization;
                 } else {
-                    params->optimization = lfs::core::param::OptimizationParameters::mrnf_defaults();
+                    params->optimization = default_training_parameters().optimization;
                 }
-            }
-
-            if (!is_headless) {
-                params->optimization.gut = true;
-                params->optimization.pose_opt = false;
             }
 
             params->dataset.loading_params = lfs::core::param::LoadingParams{};
@@ -2124,9 +2123,8 @@ namespace lfs::app {
                 opt.apply_step_scaling();
 
                 const bool iterations_present = cli_option_present({"-i", "--iter"});
-                if (iterations_present) {
-                    opt.iterations = ::args::get(iterations);
-                }
+                const std::optional<size_t> cli_iterations_val =
+                    iterations_present ? std::optional<size_t>(::args::get(iterations)) : std::nullopt;
                 const bool sh_degree_interval_present = cli_option_present({"--sh-degree-interval"});
                 const bool morton_reorder_present = cli_option_present({"--morton-reorder-interval"});
                 const bool color_var_warmup_present = cli_option_present({"--color-variance-warmup-iters"});
@@ -2140,14 +2138,14 @@ namespace lfs::app {
                 if (resize_factor) {
                     ds.resize_factor = ::args::get(resize_factor);
                 } else if (!params->overrides.has_dataset_key("resize_factor")) {
-                    ds.resize_factor = 1;
+                    ds.resize_factor = lfs::core::param::DatasetConfig{}.resize_factor;
                 }
                 note_ds("resize_factor", static_cast<bool>(resize_factor));
 
                 if (max_width) {
                     ds.max_width = ::args::get(max_width);
                 } else if (!params->overrides.has_dataset_key("max_width")) {
-                    ds.max_width = 3840;
+                    ds.max_width = lfs::core::param::DatasetConfig{}.max_width;
                 }
                 note_ds("max_width", static_cast<bool>(max_width));
 
@@ -2382,9 +2380,58 @@ namespace lfs::app {
                 set_flag(bool(use_normal_bilateral_grid), opt.use_normal_bilateral_grid);
                 if (normal_bg_lr_present) opt.normal_bilateral_grid_lr = ::args::get(normal_bilateral_grid_lr);
                 if (normal_bg_tv_present) opt.normal_bilateral_grid_tv_weight = ::args::get(normal_bilateral_grid_tv_weight);
+                opt.bg_modulation = (opt.bg_mode == lfs::core::param::BackgroundMode::Modulation);
                 ds.invert_masks = opt.invert_masks;
                 ds.mask_threshold = opt.mask_threshold;
                 if (centralize_present) ds.centralize_dataset = ::args::get(centralize);
+
+                {
+                    std::error_code ec;
+                    const auto bundle_path = !resolved_data_path.empty()
+                                                 ? (resolved_data_path / "scene.dat")
+                                                 : std::filesystem::path{};
+                    if (!bundle_path.empty() && lfs::core::native_fs::is_regular_file(bundle_path, ec)) {
+                        if (!params->gpu_device.has_value()) {
+                            (void)lfs::core::select_cuda_device(std::nullopt, 0);
+                        }
+                        const auto bundle = lfs::io::read_scene_bundle_cached(bundle_path);
+                        if (!bundle) {
+                            return std::unexpected(bundle.error());
+                        }
+                        lfs::io::ScenePolicyOptions policy_opts;
+                        policy_opts.apply_adaptive_schedule =
+                            (resolved_config_path != (resolved_data_path / "trainer.json"));
+                        policy_opts.explicit_iterations = cli_iterations_val;
+                        if (max_cap_present) {
+                            policy_opts.explicit_max_cap = ::args::get(max_cap);
+                        }
+                        policy_opts.explicit_steps_scaler = steps_scaler_present;
+                        policy_opts.explicit_use_depth_loss = bool(use_depth_loss);
+                        policy_opts.explicit_use_normal_loss = bool(use_normal_loss);
+                        policy_opts.explicit_cropbox = bool(cropbox) || params->cropbox.has_value();
+                        if (const auto res =
+                                lfs::io::apply_scene_bundle_policy(*params, **bundle, policy_opts);
+                            !res) {
+                            return std::unexpected(res.error());
+                        }
+                    } else if (cli_iterations_val) {
+                        const bool custom_steps_given =
+                            steps_scaler_present || sh_degree_interval_present ||
+                            morton_reorder_present || color_var_warmup_present ||
+                            (eval_steps_val && !eval_steps_val->empty());
+                        if (!custom_steps_given && opt.iterations != *cli_iterations_val) {
+                            try {
+                                opt.steps_scaler = 1.0f;
+                                opt = opt.scaled_to_iterations(*cli_iterations_val);
+                                opt.image_count_scaler = 1.0f;
+                            } catch (const std::exception& e) {
+                                return std::unexpected(std::format("Invalid iteration schedule: {}", e.what()));
+                            }
+                        } else {
+                            opt.iterations = *cli_iterations_val;
+                        }
+                    }
+                }
 
                 note_ds("images", images_present);
                 note_ds("test_every", test_every_present);

@@ -17,19 +17,13 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <stop_token>
 #include <string>
 #include <string_view>
 #include <vector>
 
 namespace lfs::training {
     class Trainer;
-
-    struct PreservedRoiIdentity {
-        lfs::core::Uuid uuid;
-        std::string name;
-        bool visible = true;
-        bool locked = false;
-    };
 
     /// Scene-graph payload produced by prepareTrainingModel(). Heavy tensor work
     /// is finished; the owner thread still has to replace the POINTCLOUD node.
@@ -40,13 +34,9 @@ namespace lfs::training {
         glm::mat4 node_transform{1.0f};
         // Removing the point cloud node drops the scene's initial point cloud; the points eval mask still needs it.
         bool keep_initial_point_cloud = false;
-        std::optional<PreservedRoiIdentity> roi_identity;
         bool has_preserved_cropbox = false;
         lfs::core::CropBoxData preserved_cropbox_data{};
         glm::mat4 preserved_cropbox_transform{1.0f};
-        // The point cloud's crop polygon, carried to the model like its crop box.
-        std::optional<lfs::core::CropPolygonData> preserved_crop_polygon;
-        glm::mat4 preserved_crop_polygon_transform{1.0f};
     };
 
     /// Owner-thread snapshot of the graph inputs initializeTrainingModel needs.
@@ -56,12 +46,9 @@ namespace lfs::training {
         lfs::core::NodeId parent_id = lfs::core::NULL_NODE;
         glm::mat4 node_transform{1.0f};
         std::optional<lfs::core::PointCloud> point_cloud;
-        std::optional<PreservedRoiIdentity> roi_identity;
         lfs::core::CropBoxData preserved_cropbox_data{};
         glm::mat4 preserved_cropbox_transform{1.0f};
         bool has_preserved_cropbox = false;
-        std::optional<lfs::core::CropPolygonData> preserved_crop_polygon;
-        glm::mat4 preserved_crop_polygon_transform{1.0f};
         lfs::core::SplatData* training_model = nullptr;
         lfs::core::Tensor scene_center;
         glm::vec3 training_data_origin{0.0f};
@@ -105,7 +92,8 @@ namespace lfs::training {
     [[nodiscard]] lfs::Status export_final_splats(
         const Trainer& trainer,
         const lfs::core::param::TrainingParameters& params,
-        ExportFinalSummary* summary_out = nullptr);
+        ExportFinalSummary* summary_out = nullptr,
+        std::stop_token stop_token = {});
 
     /// Parse training data without changing the active scene or trainer.
     [[nodiscard]] lfs::io::Result<lfs::io::LoadResult> loadTrainingData(

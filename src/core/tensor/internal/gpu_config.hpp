@@ -7,6 +7,7 @@
 
 #pragma once
 
+#include "core/cuda_device.hpp"
 #include "core/cuda_error.hpp"
 
 #include <cstdint>
@@ -37,14 +38,15 @@ namespace lfs::core {
                 GPUConfig cfg;
                 cudaDeviceProp prop;
 
-                // Query device 0 (can be extended for multi-GPU)
-                cudaError_t err = cudaGetDeviceProperties(&prop, 0);
+                const int dev = active_cuda_device();
+                cudaError_t err = cudaGetDeviceProperties(&prop, dev);
                 if (err != cudaSuccess) {
                     ensure_cuda_success(
                         err, "cudaGetDeviceProperties(tensor GPU configuration)",
-                        "device=0, fallback=conservative defaults",
+                        "fallback=conservative defaults",
                         LFS_SOURCE_SITE_CURRENT(), CudaFailureDisposition::LogOnly);
                     // Fallback to safe defaults
+                    cfg.device_id = dev;
                     cfg.sm_count = 108; // Assume A100/H100 for safety
                     cfg.max_threads_per_sm = 2048;
                     cfg.max_threads_per_block = 1024;
@@ -54,7 +56,7 @@ namespace lfs::core {
                     return cfg;
                 }
 
-                cfg.device_id = 0;
+                cfg.device_id = dev;
                 cfg.sm_count = prop.multiProcessorCount;
                 cfg.max_threads_per_sm = prop.maxThreadsPerMultiProcessor;
                 cfg.max_threads_per_block = prop.maxThreadsPerBlock;

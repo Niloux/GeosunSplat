@@ -130,6 +130,7 @@ namespace lfs::app {
         LoadCompletion consumeCompletedLoad();
         LoadingStatus loadingStatus() const;
         bool isLoading() const;
+        [[nodiscard]] bool isTraining() const noexcept;
         bool needsDatasetReload() const noexcept;
 
         bool startTraining(std::string& error_out);

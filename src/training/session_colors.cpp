@@ -2,9 +2,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "session_colors.hpp"
-#include "control/command_api.hpp"
 #include "core/assert.hpp"
-#include "core/event_bridge/event_bridge.hpp"
 #include "core/logger.hpp"
 #include "core/native_fs.hpp"
 #include "core/path_utils.hpp"
@@ -113,20 +111,9 @@ namespace lfs::training {
             return bytes;
         }
 
-        // The day in training, for the application's pause, resume and stop while the days run.
+        // Coordinates stop/pause propagation for day refits.
         class DayControl {
         public:
-            void apply(const CommandCenter::SessionControl control) {
-                if (control == CommandCenter::SessionControl::Stop) {
-                    stop_.request_stop();
-                    return;
-                }
-                std::lock_guard lock(mutex_);
-                paused_ = control == CommandCenter::SessionControl::Pause;
-                if (trainer_)
-                    paused_ ? trainer_->request_pause() : trainer_->request_resume();
-            }
-
             void attach(Trainer* const trainer) {
                 std::lock_guard lock(mutex_);
                 trainer_ = trainer;
@@ -158,7 +145,6 @@ namespace lfs::training {
         [[nodiscard]] lfs::Result<bool> refit_one_day(const SessionColors& session_colors, const SessionRefit& refit,
                                                       const std::filesystem::path& file, DayControl& control) {
             const auto stop = control.stop().get_token();
-            const lfs::event::DetachedScope detached;
             const auto& final_model = session_colors.final_model;
             const auto child = session_child_parameters(session_colors.params, refit, final_model.size());
             lfs::core::Scene scene;
@@ -324,7 +310,6 @@ namespace lfs::training {
         child.dataset.capture_day = refit.day;
         child.dataset.output_path.clear();
         child.dataset.timelapse_images.clear();
-        child.import_cameras_path = main.import_cameras_path;
         child.disabled_camera_uids = main.disabled_camera_uids;
         child.no_download = main.no_download;
         child.include_provenance = main.include_provenance;
@@ -354,7 +339,6 @@ namespace lfs::training {
         opt.max_cap = static_cast<int>(rows);
         opt.perf_bench = false;
         opt.profile_start_iter = opt.profile_stop_iter = -1;
-        opt.debug_python = false;
         return child;
     }
 
@@ -390,11 +374,6 @@ namespace lfs::training {
 
         DayControl control;
         const std::stop_callback forward_stop(stop, [&control] { control.stop().request_stop(); });
-        CommandCenter::instance().begin_session_colors(
-            [&control](const CommandCenter::SessionControl command) { control.apply(command); });
-        struct EndSessionColors {
-            ~EndSessionColors() { CommandCenter::instance().end_session_colors(); }
-        } end_session_colors;
 
         const auto& refits = session_colors.refits;
         size_t written = 0;

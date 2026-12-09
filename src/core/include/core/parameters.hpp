@@ -4,12 +4,12 @@
 
 #pragma once
 
-#include "core/splat_mesh_settings.hpp"
 #include "core/error.hpp"
 #include "core/export.hpp"
 #include "core/image_sharpen.hpp"
 #include "core/mesh2splat.hpp"
 #include "core/path_utils.hpp"
+#include "core/splat_mesh_settings.hpp"
 
 #include <algorithm>
 #include <array>
@@ -287,7 +287,7 @@ namespace lfs::core {
             // Spherical Beta view-dependent color (Beta Splatting, Liu et al.). Additive lobes on
             // top of the SH base color; orthogonal to sh_degree. 0 disables.
             int sb_lobes = 0;
-            float sb_params_lr = 0.001f;
+            float sb_params_lr = 0.0025f;
             float opacity_reg = 0.01f;
             float scale_reg = 0.01f;
             float scale_reg_decay_power = -1.0f;
@@ -300,7 +300,7 @@ namespace lfs::core {
             float sb_color_reg = 0.0f;
             float sb_chroma_reg = 0.0f;
             float sb_min_beta = 0.0f;
-            int sb_start_iter = 1500;
+            int sb_start_iter = 300;
             bool sb_strip_on_export = false;
             int export_sh_degree = -1;     // -1 = follow model's active SH degree, 0..3 = cap exported SH degree
             bool export_background = true; // Merge non-black skybox shell into exported splat
@@ -332,9 +332,6 @@ namespace lfs::core {
             bool enable_save_eval_images = true;               // Save during evaluation images
             bool headless = false;                             // Disable visualization during training
             bool auto_train = false;                           // Start training immediately on startup
-            bool no_splash = false;                            // Skip splash screen on startup
-            bool debug_python = false;                         // Start debugpy listener for plugin debugging
-            int debug_python_port = 5678;                      // Port for debugpy listener
             std::string strategy = std::string(kStrategyMRNF); // Optimization strategy: mcmc, mrnf, igs+.
 
             // Mask parameters
@@ -349,11 +346,11 @@ namespace lfs::core {
             bool use_depth_loss = false;         // Use dataset depth maps when available
             float depth_loss_weight = 2.0f;      // Depth supervision weight (decays over training)
             std::string depth_loss_mode = "ssi"; // ssi (auto prior), ssi-disparity, or ssi-depth
-            bool depth_auto_generate = true;     // Generate missing/mismatched maps from images/ with MoGe-2
+            bool depth_auto_generate = false;    // Expect pre-generated depth priors from GeosunPre (MoGe-2 runtime removed)
 
             // Normal supervision
             bool use_normal_loss = false;             // Use dataset normal maps when available
-            bool normal_auto_generate = true;         // Generate missing/mismatched maps from images/ with MoGe-2
+            bool normal_auto_generate = false;        // Expect pre-generated normal priors from GeosunPre (MoGe-2 runtime removed)
             float normal_loss_weight = 0.005f;        // Prior normal supervision weight (sweep: free geometry; raise to ~0.1 when geometry is the product)
             float normal_consistency_weight = 0.001f; // Depth-normal consistency weight
             float depth_distortion_weight = 0.0f;     // Spread of depth along each ray (--gut); 0 = off
@@ -499,6 +496,8 @@ namespace lfs::core {
             [[nodiscard]] float color_variance_weight_at(int iteration) const;
             [[nodiscard]] bool normal_supervision_active(int iter) const;
             [[nodiscard]] float scale_reg_at(int iter) const;
+            [[nodiscard]] static float auto_mrnf_shs_lr(int max_cap);
+            [[nodiscard]] static float auto_mrnf_grow_fraction(int max_cap);
             void resolve_mrnf_capacity_defaults();
             // Every test_every-th image is withheld from training for evaluation.
             [[nodiscard]] bool holds_out_eval_images() const { return enable_eval && !eval_all; }
@@ -573,7 +572,7 @@ namespace lfs::core {
             bool output_path_explicit = false;
             std::string output_name = "";
             std::string images = "images";
-            int resize_factor = -1;
+            int resize_factor = 2; // -1 keeps the photos' native size
             int test_every = 8;
             // Train and evaluate only the photos whose EXIF capture time falls on this local day. The held-out split
             // is drawn over all photos first, so the day keeps the full run's held-out photos. Set by session colors.
@@ -597,27 +596,6 @@ namespace lfs::core {
 
             // output_name without a splat extension, so "scene.ply" names scene.ply, not scene.ply.ply.
             [[nodiscard]] std::string output_stem() const;
-        };
-
-        struct LFS_CORE_API ServerConfig {
-            int tcp_server_connection_port = -1;    // Set the TCP connection port when tcp connection is in use for server requests, -1 for auto
-            int tcp_broadcast_connection_port = -1; // Set the TCP connection port when tcp connection is in use for broadcasting, -1 for auto
-            bool tcp_connection = false;            // Use TCP connection for signals and events
-
-            nlohmann::json to_json() const;
-            static ServerConfig from_json(const nlohmann::json& j);
-        };
-
-        // Headless camera-path -> video render mode (see --render-camera-path)
-        struct LFS_CORE_API RenderPathConfig {
-            std::filesystem::path camera_path; // sequencer::Timeline JSON keyframe path
-            std::filesystem::path load_path;   // trained scene: .ply/.sog/.spz or .resume checkpoint
-            std::filesystem::path output_path; // destination .mp4
-            int width = 1920;
-            int height = 1080;
-            int fps = 30;
-            int crf = 18;
-            bool include_provenance = true; // always written to the format's metadata slot; caller chooses full vs minimal, writers fall back to minimal
         };
 
         struct TrainingParameters;
@@ -648,25 +626,15 @@ namespace lfs::core {
         struct LFS_CORE_API TrainingParameters {
             DatasetConfig dataset;
             OptimizationParameters optimization;
-            ServerConfig server;
 
-            // Process-local startup policy. These flags deliberately do not
-            // belong to OptimizationParameters: saved training configurations
-            // must not make a later normal launch enter safe mode.
-            bool safe_mode = false;
+            // Process-local startup flag.
             bool no_download = false;
-            bool reset_preferences = false;
-            bool reset_layout = false;
-            bool reset_all_settings = false;
-            std::optional<int> mcp_port = std::nullopt;
+            std::optional<int> gpu_device = std::nullopt;
 
-            // Viewer mode: splat files to load (.ply, .sog, .spz, .usd, .usda, .usdc, .usdz, .resume)
+            // Viewer mode: splat files to load (.ply, .sog, .resume)
             std::vector<std::filesystem::path> view_paths;
 
-            // COLMAP sparse folder for camera-only import (no images required)
-            std::optional<std::filesystem::path> import_cameras_path = std::nullopt;
-
-            // Optional splat file for initialization (.ply, .sog, .spz, .usd, .usda, .usdc, .usdz, .resume)
+            // Optional splat file for initialization (.ply, .sog, .resume)
             std::optional<std::string> init_path = std::nullopt;
 
             // Region of interest: an enabled crop box on the training model, min x, y, z then max x, y, z in the
@@ -689,19 +657,6 @@ namespace lfs::core {
 
             // Checkpoint to resume training from
             std::optional<std::filesystem::path> resume_checkpoint = std::nullopt;
-
-            // Headless camera-path -> video render mode (see --render-camera-path)
-            std::optional<RenderPathConfig> render_path = std::nullopt;
-
-            // eval subcommand: score the model without training, saving or exporting.
-            bool evaluate_only = false;
-
-            // mesh subcommand: extract a mesh from the model without training or saving it.
-            std::optional<SplatMeshSettings> mesh_settings = std::nullopt;
-            std::filesystem::path mesh_output;
-
-            // Python scripts to execute for custom training callbacks
-            std::vector<std::filesystem::path> python_scripts;
 
             // Final-splat exports written to output_path after training completes.
             std::vector<OutputFormat> export_formats;
@@ -726,6 +681,10 @@ namespace lfs::core {
             // True when the command line set any absolute step value; the GUI
             // image-count auto-scale then leaves that strategy untouched.
             bool cli_step_values_set = false;
+
+            // Splat -> mesh extraction. Unset keeps extraction disabled.
+            std::optional<SplatMeshSettings> mesh_settings = std::nullopt;
+            std::filesystem::path mesh_output;
 
             ExplicitTrainingOverrides overrides;
 
@@ -765,56 +724,6 @@ namespace lfs::core {
             return ".ply";
         }
 
-        // PLY -> RAD only: per-bucket LOD tree builder for the out-of-core
-        // converter. BHATT is the quality-validated default; OCTREE trades
-        // unvalidated quality for a much faster parallel build.
-        enum class LodBuilder { BHATT,
-                                OCTREE };
-
-        enum class RadExportMode { Stream,
-                                   NonStream };
-
-        // Parameters for the convert command
-        struct LFS_CORE_API ConvertParameters {
-            std::filesystem::path input_path;
-            std::filesystem::path output_path; // Empty = derive from input
-            OutputFormat format = OutputFormat::PLY;
-            int sh_degree = 3; // 0-3, -1 = keep original
-            int sog_iterations = 10;
-            int lod_levels = 4;
-            float lod_ratio = 0.5f;
-            int lod_chunk_count = 512;
-            float lod_chunk_extent = 16.0f;
-            int lod_chunk_min = 8;
-            int spz_version = 4; // SPZ container version: 4 (zstd) or 3 (legacy gzip)
-            // PLY -> RAD only: replicate the source across an AxB ground-plane
-            // grid instead of pre-tiling the input file.
-            std::uint32_t tiles_x = 1;
-            std::uint32_t tiles_y = 1;
-            LodBuilder lod_builder = LodBuilder::BHATT;
-            RadExportMode rad_export_mode = RadExportMode::Stream;
-            bool overwrite = false;         // Skip overwrite prompts
-            bool include_provenance = true; // always written to the format's metadata slot; caller chooses full vs minimal, writers fall back to minimal
-        };
-
-        // Parameters for the mesh2splat command
-        struct LFS_CORE_API Mesh2SplatParameters {
-            std::filesystem::path input_path;
-            std::filesystem::path output_path; // Empty = derive from input
-            OutputFormat format = OutputFormat::PLY;
-            std::vector<OutputFormat> formats{OutputFormat::PLY};
-            Mesh2SplatOptions options;
-            int sog_iterations = 10;
-            int lod_levels = 4;
-            float lod_ratio = 0.5f;
-            int lod_chunk_count = 512;
-            float lod_chunk_extent = 16.0f;
-            int lod_chunk_min = 8;
-            int spz_version = 4; // SPZ container version: 4 (zstd) or 3 (legacy gzip)
-            bool overwrite = false;
-            bool include_provenance = true; // always written to the format's metadata slot; caller chooses full vs minimal, writers fall back to minimal
-        };
-
         // Parameters for the compare command
         struct LFS_CORE_API CompareParameters {
             std::filesystem::path reference_path; // An image, a folder of images or a COLMAP dataset folder
@@ -828,71 +737,6 @@ namespace lfs::core {
             bool no_download = false;
         };
 
-        enum class PreprocessOutputMode { Depth,
-                                          Normals,
-                                          Both };
-
-        // Native in-tree MoGe-2 is the only runtime. The CLI still accepts
-        // --inference-backend native (and auto as an alias).
-        enum class InferenceBackend { Native };
-
-        struct LFS_CORE_API PreprocessParameters {
-            std::filesystem::path dataset_path;
-            std::string images_folder = "images";
-            std::filesystem::path model_path;
-            PreprocessOutputMode mode = PreprocessOutputMode::Both;
-            InferenceBackend inference_backend = InferenceBackend::Native;
-            int max_side = 518;
-            std::int64_t num_tokens = 1800;
-            int threads = 0;
-            int png_compression = 6;
-            int bit_depth = 16;
-            bool overwrite = false;
-            bool no_download = false;
-            bool download_only = false;
-            std::vector<std::filesystem::path> image_paths; // Empty = scan images_folder
-            std::string depth_folder = "depth";
-            std::string normals_folder = "normals";
-        };
-
-        // Parameters for an individual batch training job
-        struct LFS_CORE_API BatchJobItem {
-            std::filesystem::path dataset_path;
-            std::string name;                                 // Friendly name; defaults to stem of dataset_path
-            std::filesystem::path output_path;                // Explicit output directory
-            std::vector<std::string> extra_args;              // Extra CLI args for this specific job
-            std::optional<std::filesystem::path> config_file; // Optional per-job JSON config
-        };
-
-        // Parameters for the batch-train command
-        struct LFS_CORE_API BatchTrainingParameters {
-            std::vector<std::filesystem::path> input_paths; // Folders to scan, dataset paths, or manifest JSONs
-            std::filesystem::path output_dir;               // Base output directory
-            std::filesystem::path config_file;              // Path to batch manifest JSON
-            std::vector<BatchJobItem> jobs;                 // Explicit jobs
-            std::vector<std::string> shared_args;           // Command-line training flags passed to all jobs
-            bool recursive = false;                         // Recursively scan directories for datasets
-            bool continue_on_failure = true;                // Keep running subsequent jobs on failure
-            bool dry_run = false;                           // Inspect resolved jobs without running
-            int timeout_minutes = 0;                        // Timeout per job in minutes (0 = disabled)
-            std::filesystem::path summary_file;             // Path for batch_summary.json
-            std::filesystem::path report_file;              // Path for batch_report.txt
-            std::string log_level = "info";
-        };
-
-        struct VideoMaskParameters {
-            std::filesystem::path input_path, output_path, model_path;
-            std::vector<std::array<float, 3>> points;
-            std::optional<std::array<float, 4>> box;
-            std::array<double, 4> circle{0.5, 0.5, 0.0, 0.0};
-            int seed_frame = 0;
-            double fps = 1.0, start_time = 0.0, end_time = -1.0;
-            float fisheye_fov = 200, view_fov = 160;
-            int dilation = 12;
-            bool recenter = false, require_operator = false;
-            bool overwrite = false, no_download = false, download_only = false;
-        };
-
         // Modern C++23 functions returning expected values
         LFS_CORE_API std::expected<OptimizationParameters, std::string> read_optim_params_from_json(const std::filesystem::path& path);
         LFS_CORE_API std::expected<OptimizationParameters, std::string> read_optim_params_from_json(
@@ -901,9 +745,6 @@ namespace lfs::core {
         LFS_CORE_API std::expected<TrainingParameters, lfs::Error> read_training_parameters_from_json(
             const std::filesystem::path& path,
             const TrainingParameters& defaults = {});
-        LFS_CORE_API std::expected<BatchTrainingParameters, lfs::Error> read_batch_training_parameters_from_json(
-            const std::filesystem::path& path,
-            const BatchTrainingParameters& defaults = {});
 
         // Save training parameters to JSON
         LFS_CORE_API std::expected<void, std::string> save_training_parameters_to_json(

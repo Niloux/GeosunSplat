@@ -18,18 +18,13 @@ namespace lfs::core {
 
 namespace lfs::training {
 
-    // The training region of interest: the crop box of the training model, or its crop polygon when it has no
-    // box. For a polygon, polygon holds the outline in the local XY plane, the region is the prism over
-    // |z| <= max.z, and min and max bound it, so code that needs only bounds treats both alike.
+    // The training region of interest: the crop box of the training model.
     struct TrainingCropBoxGeometry {
         glm::vec3 min;
         glm::vec3 max;
         glm::mat4 world_to_cropbox;
         glm::mat4 model_to_cropbox;
         bool inverse = false;
-        std::vector<glm::vec2> polygon;
-
-        [[nodiscard]] bool is_polygon() const { return !polygon.empty(); }
     };
 
     [[nodiscard]] std::optional<TrainingCropBoxGeometry> resolve_training_cropbox_geom(
@@ -53,15 +48,6 @@ namespace lfs::training {
         const glm::vec3& crop_min,
         const glm::vec3& crop_max,
         const glm::mat4& points_to_cropbox,
-        bool inverse,
-        const core::Tensor* deleted_mask = nullptr);
-
-    // compute_cropbox_remove_mask for an extruded polygon outline over |z| <= half_depth.
-    [[nodiscard]] std::optional<core::Tensor> compute_crop_polygon_remove_mask(
-        const core::Tensor& means,
-        const std::vector<glm::vec2>& vertices,
-        float half_depth,
-        const glm::mat4& points_to_polygon,
         bool inverse,
         const core::Tensor* deleted_mask = nullptr);
 

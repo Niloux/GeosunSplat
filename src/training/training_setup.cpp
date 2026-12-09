@@ -7,7 +7,6 @@
 #include "training_setup.hpp"
 #include "core/cuda/sh_layout.cuh"
 #include "core/error.hpp"
-#include "core/events.hpp"
 #include "core/logger.hpp"
 #include "core/mesh_data.hpp"
 #include "core/native_fs.hpp"
@@ -45,18 +44,15 @@
 #include <numeric>
 #include <optional>
 #include <random>
+#include <stop_token>
 #include <unordered_set>
 #include <variant>
 
 namespace lfs::training {
 
     namespace {
-        // The model local training continues from. A transient training model
-        // is only a preview (e.g. a model trained elsewhere) that is never
-        // saved, so training starts from the dataset instead.
         lfs::core::SplatData* localTrainingModel(lfs::core::Scene& scene) {
-            const auto* node = scene.getNodeByUuid(scene.getTrainingModelNodeUuid());
-            return node && node->transient ? nullptr : scene.getTrainingModel();
+            return scene.getTrainingModel();
         }
 
         std::shared_ptr<lfs::core::PointCloud> createRandomPointCloud(const lfs::core::param::TrainingParameters& params) {
@@ -440,12 +436,9 @@ namespace lfs::training {
             install.parent_id = context.parent_id;
             install.point_cloud_node_id = context.point_cloud_node_id;
             install.node_transform = context.node_transform;
-            install.roi_identity = context.roi_identity;
             install.has_preserved_cropbox = context.has_preserved_cropbox;
             install.preserved_cropbox_data = context.preserved_cropbox_data;
             install.preserved_cropbox_transform = context.preserved_cropbox_transform;
-            install.preserved_crop_polygon = context.preserved_crop_polygon;
-            install.preserved_crop_polygon_transform = context.preserved_crop_polygon_transform;
             return install;
         }
 
@@ -576,7 +569,7 @@ namespace lfs::training {
             const glm::vec3& dataset_origin) {
             const auto& opt = params.optimization;
             // A scored model needs no noise of its own: with --eval-green-infill the evaluator builds its own.
-            if (opt.noise_infill_mesh.empty() || params.evaluate_only || noise_infill_rows(model) > 0) {
+            if (opt.noise_infill_mesh.empty() || noise_infill_rows(model) > 0) {
                 return {};
             }
             auto noise = load_noise_infill(lfs::core::utf8_to_path(opt.noise_infill_mesh),
@@ -995,13 +988,8 @@ namespace lfs::training {
             .normal_auto_generate = params.optimization.normal_auto_generate,
             .depth_auto_generate = params.optimization.depth_auto_generate,
             .centralize = parse_centralize(params.dataset.centralize_dataset),
-            .progress = [&data_path](float percentage, const std::string& message) {
+            .progress = [](float percentage, const std::string& message) {
                 LOG_DEBUG("[{:5.1f}%] {}", percentage, message);
-                lfs::core::events::state::DatasetLoadProgress{
-                    .path = data_path,
-                    .progress = percentage,
-                    .step = message}
-                    .emit();
             }};
 
         LOG_INFO("Loading dataset from: {}", lfs::core::path_to_utf8(params.dataset.data_path));
@@ -1121,13 +1109,8 @@ namespace lfs::training {
                 return {};
 
             } else if constexpr (std::is_same_v<T, std::shared_ptr<lfs::core::MeshData>>) {
-                assert(data && "MeshData must not be null");
-                std::string mesh_name = lfs::core::path_to_utf8(params.dataset.data_path.stem());
-                if (mesh_name.empty())
-                    mesh_name = "mesh";
-                scene.addMesh(mesh_name, data);
-                LOG_INFO("Loaded mesh '{}' into scene", mesh_name);
-                return {};
+                static_cast<void>(data);
+                return std::unexpected("Loading standalone mesh files into the scene is not supported");
 
             } else {
                 return std::unexpected("Unknown data type returned from loader");
@@ -1176,19 +1159,6 @@ namespace lfs::training {
             return context;
         }
 
-        const auto local_to_point_cloud = [&](const lfs::core::SceneNode& volume) {
-            return volume.parent_id == context.point_cloud_node_id
-                       ? volume.transform()
-                       : glm::inverse(scene.getWorldTransform(context.point_cloud_node_id)) *
-                             scene.getWorldTransform(volume.id);
-        };
-        if (const auto* polygon_node = scene.getNodeById(scene.getCropForRole(context.point_cloud_node_id, lfs::core::CropRole::Primary, lfs::core::NodeType::CROP_POLYGON));
-            polygon_node && polygon_node->crop_polygon) {
-            context.roi_identity = PreservedRoiIdentity{polygon_node->uuid, polygon_node->name, polygon_node->visible, polygon_node->locked};
-            context.preserved_crop_polygon = *polygon_node->crop_polygon;
-            context.preserved_crop_polygon_transform = local_to_point_cloud(*polygon_node);
-        }
-
         const lfs::core::NodeId cropbox_id = scene.getCropForRole(context.point_cloud_node_id, lfs::core::CropRole::Primary, lfs::core::NodeType::CROPBOX);
         if (cropbox_id == lfs::core::NULL_NODE) {
             return context;
@@ -1197,9 +1167,12 @@ namespace lfs::training {
         if (!cropbox_node || !cropbox_node->cropbox) {
             return context;
         }
-        context.roi_identity = PreservedRoiIdentity{cropbox_node->uuid, cropbox_node->name, cropbox_node->visible, cropbox_node->locked};
         context.preserved_cropbox_data = *cropbox_node->cropbox;
-        context.preserved_cropbox_transform = local_to_point_cloud(*cropbox_node);
+        context.preserved_cropbox_transform =
+            cropbox_node->parent_id == context.point_cloud_node_id
+                ? cropbox_node->transform()
+                : glm::inverse(scene.getWorldTransform(context.point_cloud_node_id)) *
+                      scene.getWorldTransform(cropbox_node->id);
         context.has_preserved_cropbox = true;
         return context;
     }
@@ -1395,36 +1368,12 @@ namespace lfs::training {
             scene.setNodeTransform(model_id, install.node_transform);
         }
         scene.setTrainingModelNode(model_id);
-        if (install.roi_identity && (install.has_preserved_cropbox || install.preserved_crop_polygon)) {
-            lfs::core::Scene::RestoreNodeDesc desc;
-            desc.uuid = install.roi_identity->uuid;
-            desc.name = install.roi_identity->name;
-            desc.parent = model_id;
-            desc.visible = install.roi_identity->visible;
-            desc.locked = install.roi_identity->locked;
-            if (install.has_preserved_cropbox) {
-                desc.type = lfs::core::NodeType::CROPBOX;
-                desc.local_transform = install.preserved_cropbox_transform;
-                desc.cropbox = std::make_unique<lfs::core::CropBoxData>(install.preserved_cropbox_data);
-            } else {
-                desc.type = lfs::core::NodeType::CROP_POLYGON;
-                desc.local_transform = install.preserved_crop_polygon_transform;
-                desc.crop_polygon = std::make_unique<lfs::core::CropPolygonData>(*install.preserved_crop_polygon);
-            }
-            if (scene.restoreNodeWithUuid(std::move(desc)) == lfs::core::NULL_NODE)
-                return std::unexpected("Failed to preserve the training ROI in the scene");
-            return {};
-        }
         if (install.has_preserved_cropbox) {
             const lfs::core::NodeId model_cropbox_id = scene.addCropBox("Model_cropbox", model_id);
             if (model_cropbox_id != lfs::core::NULL_NODE) {
                 scene.setCropBoxData(model_cropbox_id, install.preserved_cropbox_data);
                 scene.setNodeTransform(model_cropbox_id, install.preserved_cropbox_transform);
             }
-        }
-        if (install.preserved_crop_polygon) {
-            static_cast<void>(scene.addCropPolygon("Model_crop_polygon", model_id, *install.preserved_crop_polygon,
-                                                   install.preserved_crop_polygon_transform));
         }
         return {};
     }
@@ -1445,9 +1394,7 @@ namespace lfs::training {
             }));
         }
         lfs::core::NodeId cropbox_id = scene.getCropForRole(model->id, lfs::core::CropRole::Primary, lfs::core::NodeType::CROPBOX);
-        const lfs::core::NodeId polygon_id =
-            scene.getCropForRole(model->id, lfs::core::CropRole::Primary, lfs::core::NodeType::CROP_POLYGON);
-        if (cropbox_id != lfs::core::NULL_NODE || polygon_id != lfs::core::NULL_NODE) {
+        if (cropbox_id != lfs::core::NULL_NODE) {
             LOG_INFO("Region of interest: keeping existing crop region on training model");
             return {};
         }
@@ -1615,13 +1562,8 @@ namespace lfs::training {
                 return {};
 
             } else if constexpr (std::is_same_v<T, std::shared_ptr<lfs::core::MeshData>>) {
-                assert(data && "MeshData must not be null");
-                std::string mesh_name = lfs::core::path_to_utf8(params.dataset.data_path.stem());
-                if (mesh_name.empty())
-                    mesh_name = "mesh";
-                scene.addMesh(mesh_name, data);
-                LOG_INFO("Loaded mesh '{}' into scene", mesh_name);
-                return {};
+                static_cast<void>(data);
+                return std::unexpected("Loading standalone mesh files into the scene is not supported");
 
             } else {
                 return std::unexpected("Unknown data type from loader");
@@ -1652,15 +1594,32 @@ namespace lfs::training {
                                                const std::filesystem::path& output,
                                                const lfs::core::param::OutputFormat format,
                                                const std::optional<lfs::core::ProvenanceStamp>& provenance,
-                                               const lfs::core::param::TrainingParameters& params) {
+                                               const lfs::core::param::TrainingParameters& params,
+                                               const std::stop_token& stop_token) {
             using lfs::core::param::OutputFormat;
+            lfs::io::ExportProgressCallback cb;
+            if (stop_token.stop_possible()) {
+                cb = [stop_token](const float, const std::string&) {
+                    return !stop_token.stop_requested();
+                };
+            }
             switch (format) {
             case OutputFormat::PLY:
-                return lfs::io::save_ply(splat, {.output_path = output, .binary = true, .provenance = provenance});
+                return lfs::io::save_ply(splat, {
+                                                    .output_path = output,
+                                                    .binary = true,
+                                                    .progress_callback = cb,
+                                                    .provenance = provenance,
+                                                });
             case OutputFormat::SOG:
                 return lfs::io::save_sog(
                     splat,
-                    {.output_path = output, .kmeans_iterations = params.sog_iterations, .provenance = provenance});
+                    {
+                        .output_path = output,
+                        .kmeans_iterations = params.sog_iterations,
+                        .progress_callback = cb,
+                        .provenance = provenance,
+                    });
             case OutputFormat::SSOG:
             case OutputFormat::SPZ:
             case OutputFormat::GLB:
@@ -1674,7 +1633,12 @@ namespace lfs::training {
                     "Unsupported export format in slim build (only PLY and SOG are supported)",
                     output);
             }
-            return lfs::io::save_ply(splat, {.output_path = output, .binary = true, .provenance = provenance});
+            return lfs::io::save_ply(splat, {
+                                                .output_path = output,
+                                                .binary = true,
+                                                .progress_callback = cb,
+                                                .provenance = provenance,
+                                            });
         }
     } // namespace
 
@@ -1744,7 +1708,8 @@ namespace lfs::training {
     static lfs::Status write_final_splats(const Trainer& trainer,
                                           const lfs::core::param::TrainingParameters& params,
                                           const lfs::core::SplatData& model,
-                                          ExportFinalSummary* summary_out) {
+                                          ExportFinalSummary* summary_out,
+                                          const std::stop_token& stop_token) {
         const std::filesystem::path out_dir = params.dataset.output_path;
         const std::string stem = params.dataset.output_name.empty()
                                      ? std::format("splat_{}", trainer.get_current_iteration())
@@ -1790,6 +1755,15 @@ namespace lfs::training {
         std::string failed;
         for (const auto format : params.export_formats) {
             for (const bool include_bg : bg_variants) {
+                if (stop_token.stop_requested()) {
+                    return lfs::Status::failure(lfs::make_error(lfs::ErrorInit{
+                        .code = lfs::ErrorCode::Cancelled,
+                        .domain = lfs::ErrorDomain::IO,
+                        .user_message = "Final export cancelled.",
+                        .detail = "Export stopped before writing variant",
+                        .detection = LFS_SOURCE_SITE_CURRENT(),
+                    }));
+                }
                 lfs::core::SplatExportOptions fmt_opts{
                     .sh_degree = params.optimization.export_sh_degree,
                     .include_sb = !params.optimization.sb_strip_on_export,
@@ -1820,7 +1794,18 @@ namespace lfs::training {
                     out_dir / (stem + variant_suffix + final_export_extension(format));
                 const std::string file = lfs::core::path_to_utf8(path);
                 try {
-                    if (const auto result = save_final_splat(prepared.splat, path, format, stamp, params); !result) {
+                    if (const auto result = save_final_splat(prepared.splat, path, format, stamp, params, stop_token); !result) {
+                        if (stop_token.stop_requested()) {
+                            std::error_code rm_ec;
+                            lfs::core::native_fs::remove(path, rm_ec);
+                            return lfs::Status::failure(lfs::make_error(lfs::ErrorInit{
+                                .code = lfs::ErrorCode::Cancelled,
+                                .domain = lfs::ErrorDomain::IO,
+                                .user_message = "Final export cancelled.",
+                                .detail = result.error().message,
+                                .detection = LFS_SOURCE_SITE_CURRENT(),
+                            }));
+                        }
                         LOG_ERROR("Failed to export final splat to {}: {}", file, result.error().message);
                         failed += failed.empty() ? file : ", " + file;
                         continue;
@@ -1863,7 +1848,8 @@ namespace lfs::training {
 
     lfs::Status export_final_splats(const Trainer& trainer,
                                     const lfs::core::param::TrainingParameters& params,
-                                    ExportFinalSummary* summary_out) {
+                                    ExportFinalSummary* summary_out,
+                                    std::stop_token stop_token) {
         if (params.export_formats.empty()) {
             if (summary_out) {
                 summary_out->has_background = false;
@@ -1872,11 +1858,20 @@ namespace lfs::training {
             }
             return {};
         }
+        if (stop_token.stop_requested()) {
+            return lfs::Status::failure(lfs::make_error(lfs::ErrorInit{
+                .code = lfs::ErrorCode::Cancelled,
+                .domain = lfs::ErrorDomain::IO,
+                .user_message = "Final export cancelled.",
+                .detail = "Export stopped before preparation",
+                .detection = LFS_SOURCE_SITE_CURRENT(),
+            }));
+        }
         return with_final_export_model(
             trainer,
             params,
             [&](const lfs::core::SplatData& model) {
-                return write_final_splats(trainer, params, model, summary_out);
+                return write_final_splats(trainer, params, model, summary_out, stop_token);
             },
             /*apply_sb_strip=*/false);
     }

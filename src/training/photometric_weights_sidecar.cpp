@@ -32,58 +32,57 @@ namespace lfs::training {
             return;
 
         std::unordered_map<std::string, float> by_name;
-#ifndef GSPLAT_DELIVERY_MODE
-        const auto manifest_path = dataset_path / "manifest.json";
-        std::error_code ec;
-        if (lfs::core::native_fs::is_regular_file(manifest_path, ec)) {
-            std::ifstream file;
-            if (!lfs::core::open_file_for_read(manifest_path, file)) {
-                LOG_WARN("Could not open {} for photometric blur weights", lfs::core::path_to_utf8(manifest_path));
+        const auto bundle_path = dataset_path / "scene.dat";
+        std::error_code ec_bundle;
+        if (lfs::core::native_fs::is_regular_file(bundle_path, ec_bundle)) {
+            const auto bundle = lfs::io::read_scene_bundle_cached(bundle_path);
+            if (!bundle || ((*bundle)->flags & lfs::io::SceneBundle::kFlagHasBlurWeights) == 0) {
                 return;
             }
-            const auto json = nlohmann::json::parse(file, nullptr, false);
-            if (json.is_discarded() || !json.is_object()) {
-                LOG_WARN("Ignoring {}: not a JSON object", lfs::core::path_to_utf8(manifest_path));
-                return;
-            }
-            const auto images_it = json.find("images");
-            if (images_it == json.end() || !images_it->is_array())
-                return;
-
-            by_name.reserve(images_it->size());
-            for (const auto& item : *images_it) {
-                if (!item.is_object())
-                    continue;
-                const auto name_it = item.find("name");
-                const auto bw_it = item.find("blur_weight");
-                if (name_it == item.end() || !name_it->is_string() ||
-                    bw_it == item.end() || !bw_it->is_number())
-                    continue;
-                const double raw_w = bw_it->get<double>();
-                if (!std::isfinite(raw_w))
-                    continue;
-                const float w = static_cast<float>(std::clamp(raw_w, 0.0, 1.0));
-                by_name.emplace(normalize_rel_name(name_it->get<std::string>()), w);
-            }
-        }
-#endif
-        if (by_name.empty()) {
-            const auto bundle_path = dataset_path / "scene.dat";
-            std::error_code ec_bundle;
-            if (!lfs::core::native_fs::is_regular_file(bundle_path, ec_bundle)) {
-                return;
-            }
-            const auto bundle = lfs::io::read_scene_bundle(bundle_path);
-            if (!bundle || (bundle->flags & lfs::io::SceneBundle::kFlagHasBlurWeights) == 0) {
-                return;
-            }
-            by_name.reserve(bundle->images.size());
-            for (const auto& img : bundle->images) {
+            by_name.reserve((*bundle)->images.size());
+            for (const auto& img : (*bundle)->images) {
                 if (!std::isfinite(img.blur_weight))
                     continue;
                 by_name.emplace(normalize_rel_name(img.name), std::clamp(img.blur_weight, 0.0f, 1.0f));
             }
         }
+#ifndef GSPLAT_DELIVERY_MODE
+        else {
+            const auto manifest_path = dataset_path / "manifest.json";
+            std::error_code ec;
+            if (lfs::core::native_fs::is_regular_file(manifest_path, ec)) {
+                std::ifstream file;
+                if (!lfs::core::open_file_for_read(manifest_path, file)) {
+                    LOG_WARN("Could not open {} for photometric blur weights", lfs::core::path_to_utf8(manifest_path));
+                    return;
+                }
+                const auto json = nlohmann::json::parse(file, nullptr, false);
+                if (json.is_discarded() || !json.is_object()) {
+                    LOG_WARN("Ignoring {}: not a JSON object", lfs::core::path_to_utf8(manifest_path));
+                    return;
+                }
+                const auto images_it = json.find("images");
+                if (images_it == json.end() || !images_it->is_array())
+                    return;
+
+                by_name.reserve(images_it->size());
+                for (const auto& item : *images_it) {
+                    if (!item.is_object())
+                        continue;
+                    const auto name_it = item.find("name");
+                    const auto bw_it = item.find("blur_weight");
+                    if (name_it == item.end() || !name_it->is_string() ||
+                        bw_it == item.end() || !bw_it->is_number())
+                        continue;
+                    const double raw_w = bw_it->get<double>();
+                    if (!std::isfinite(raw_w))
+                        continue;
+                    const float w = static_cast<float>(std::clamp(raw_w, 0.0, 1.0));
+                    by_name.emplace(normalize_rel_name(name_it->get<std::string>()), w);
+                }
+            }
+        }
+#endif
         if (by_name.empty())
             return;
 

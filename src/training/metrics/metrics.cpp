@@ -11,7 +11,6 @@
 #include "core/camera_views.hpp"
 #include "core/cuda/lanczos_resize/lanczos_resize.hpp"
 #include "core/cuda/undistort/undistort.hpp"
-#include "core/events.hpp"
 #include "core/filename_key.hpp"
 #include "core/image_io.hpp"
 #include "core/logger.hpp"
@@ -2399,16 +2398,6 @@ namespace lfs::training {
 
         LOG_INFO("Eval: rolling shutter active for {} / {} cameras",
                  result.rolling_shutter_cameras, result.evaluated_cameras);
-
-        // Emit evaluation completed event for GUI display and other subscribers.
-        lfs::core::events::state::EvaluationCompleted{
-            .iteration = result.iteration,
-            .psnr = result.psnr,
-            .ssim = result.ssim,
-            .lpips = result.lpips,
-            .elapsed_time = result.elapsed_time,
-            .num_gaussians = result.num_gaussians}
-            .emit();
 
         if (_reporter) {
             _reporter->add_metrics(result);

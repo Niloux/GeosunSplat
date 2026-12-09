@@ -22,6 +22,7 @@
 #include "nanoflann.hpp"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -1962,23 +1963,92 @@ namespace lfs::core {
     Tensor SplatData::make_spherical_beta_rows(const size_t n, const int sb_lobes, const uint32_t seed,
                                              const float min_beta) {
         const size_t cols = static_cast<size_t>(std::max(sb_lobes, 0)) * SB_PARAMS_PER_LOBE;
-        // Per lobe [r, g, b, theta, phi, beta]: dark rgb (-0.5 -> softplus ~0.0044),
-        // sphere-uniform direction (acos(1 - 2u)), and beta clamped to [max(0, min_beta), 4].
+        // Per lobe [r, g, b, theta, phi, beta]: dim rgb (-0.25 -> softplus ~0.0233),
+        // symmetric sphere-uniform directions rotated per splat, and beta clamped to [max(0, min_beta), 4].
         Tensor host = Tensor::zeros({n, cols}, Device::CPU);
         if (n > 0 && cols > 0) {
             float* const p = host.ptr<float>();
             std::mt19937 rng(seed);
             std::uniform_real_distribution<float> u01(0.0f, 1.0f);
             constexpr float kPi = std::numbers::pi_v<float>;
+            constexpr float kTwoPi = 2.0f * kPi;
             const float init_beta = std::clamp(std::max(0.0f, min_beta), -4.0f, 4.0f);
-            for (size_t i = 0; i < n * static_cast<size_t>(sb_lobes); ++i) {
-                float* const lobe = p + i * SB_PARAMS_PER_LOBE;
-                lobe[0] = -0.5f;
-                lobe[1] = -0.5f;
-                lobe[2] = -0.5f;
-                lobe[3] = std::acos(std::clamp(1.0f - 2.0f * u01(rng), -1.0f, 1.0f));
-                lobe[4] = 2.0f * kPi * u01(rng);
-                lobe[5] = init_beta;
+
+            std::vector<std::array<float, 3>> base_dirs(static_cast<size_t>(sb_lobes));
+            if (sb_lobes == 1) {
+                base_dirs[0] = {0.0f, 0.0f, 1.0f};
+            } else if (sb_lobes == 2) {
+                base_dirs[0] = {0.0f, 0.0f, 1.0f};
+                base_dirs[1] = {0.0f, 0.0f, -1.0f};
+            } else if (sb_lobes == 3) {
+                const float h = std::sqrt(3.0f) * 0.5f;
+                base_dirs[0] = {1.0f, 0.0f, 0.0f};
+                base_dirs[1] = {-0.5f, h, 0.0f};
+                base_dirs[2] = {-0.5f, -h, 0.0f};
+            } else if (sb_lobes == 4) {
+                const float inv_s3 = 1.0f / std::sqrt(3.0f);
+                base_dirs[0] = {inv_s3, inv_s3, inv_s3};
+                base_dirs[1] = {inv_s3, -inv_s3, -inv_s3};
+                base_dirs[2] = {-inv_s3, inv_s3, -inv_s3};
+                base_dirs[3] = {-inv_s3, -inv_s3, inv_s3};
+            } else {
+                const float golden = kPi * (3.0f - std::sqrt(5.0f));
+                for (int l = 0; l < sb_lobes; ++l) {
+                    const float z = 1.0f - 2.0f * (static_cast<float>(l) + 0.5f) / static_cast<float>(sb_lobes);
+                    const float r = std::sqrt(std::max(0.0f, 1.0f - z * z));
+                    const float a = golden * static_cast<float>(l);
+                    base_dirs[static_cast<size_t>(l)] = {r * std::cos(a), r * std::sin(a), z};
+                }
+            }
+
+            for (size_t s = 0; s < n; ++s) {
+                // Shoemake's uniform random quaternion on SO(3)
+                const float u1 = u01(rng);
+                const float u2 = u01(rng);
+                const float u3 = u01(rng);
+                const float s1 = std::sqrt(std::max(0.0f, 1.0f - u1));
+                const float s2 = std::sqrt(std::max(0.0f, u1));
+                const float t1 = kTwoPi * u2;
+                const float t2 = kTwoPi * u3;
+                const float qx = s1 * std::sin(t1);
+                const float qy = s1 * std::cos(t1);
+                const float qz = s2 * std::sin(t2);
+                const float qw = s2 * std::cos(t2);
+
+                const float r00 = 1.0f - 2.0f * (qy * qy + qz * qz);
+                const float r01 = 2.0f * (qx * qy - qw * qz);
+                const float r02 = 2.0f * (qx * qz + qw * qy);
+                const float r10 = 2.0f * (qx * qy + qw * qz);
+                const float r11 = 1.0f - 2.0f * (qx * qx + qz * qz);
+                const float r12 = 2.0f * (qy * qz - qw * qx);
+                const float r20 = 2.0f * (qx * qz - qw * qy);
+                const float r21 = 2.0f * (qy * qz + qw * qx);
+                const float r22 = 1.0f - 2.0f * (qx * qx + qy * qy);
+
+                for (int l = 0; l < sb_lobes; ++l) {
+                    const auto& b = base_dirs[static_cast<size_t>(l)];
+                    float dx = r00 * b[0] + r01 * b[1] + r02 * b[2];
+                    float dy = r10 * b[0] + r11 * b[1] + r12 * b[2];
+                    float dz = r20 * b[0] + r21 * b[1] + r22 * b[2];
+                    const float norm = std::sqrt(dx * dx + dy * dy + dz * dz);
+                    if (norm > 0.0f) {
+                        const float inv_norm = 1.0f / norm;
+                        dx *= inv_norm;
+                        dy *= inv_norm;
+                        dz *= inv_norm;
+                    }
+                    float* const lobe = p + (s * static_cast<size_t>(sb_lobes) + static_cast<size_t>(l)) * SB_PARAMS_PER_LOBE;
+                    lobe[0] = -0.25f;
+                    lobe[1] = -0.25f;
+                    lobe[2] = -0.25f;
+                    lobe[3] = std::acos(std::clamp(dz, -1.0f, 1.0f));
+                    float phi = std::atan2(dy, dx);
+                    if (phi < 0.0f) {
+                        phi += kTwoPi;
+                    }
+                    lobe[4] = phi;
+                    lobe[5] = init_beta;
+                }
             }
         }
         return host.cuda();

@@ -3,13 +3,13 @@
 
 #include "core/memory_pressure.hpp"
 #include "core/cuda_allocation.hpp"
+#include "core/cuda_device.hpp"
 #include "cuda/memory_arena.hpp"
 
 #include "core/alloc_counter.hpp"
 #include "core/checked_arithmetic.hpp"
 #include "core/cuda_error.hpp"
 #include "core/environment.hpp"
-#include "core/events.hpp"
 #include "core/logger.hpp"
 #include "core/pinned_memory_allocator.hpp"
 #include "tensor/internal/lazy_device_storage.hpp"
@@ -524,15 +524,6 @@ namespace lfs::core {
             impl_->last_status = summary;
         }
 
-        // Formatting/emitting after relief keeps the raw OOM path allocation-free.
-        events::state::VramPressure{
-            .domain = to_string(failure.domain),
-            .requested_bytes = failure.requested_bytes,
-            .freed_bytes = observed_released,
-            .recovered = satisfied,
-        }
-            .emit();
-
         return observed_released;
     }
 
@@ -569,7 +560,7 @@ namespace lfs::core {
             .requested_bytes = saturating_add(
                 plan.persistent_device_bytes, plan.temporary_device_bytes),
             .target_free_bytes = result.required_peak_bytes,
-            .device = 0,
+            .device = active_cuda_device(),
             .episode_id = 0,
         };
         {

@@ -41,24 +41,6 @@ namespace lfs::core {
             using prop::PropertyRegistry;
             using prop::PropType;
 
-            [[nodiscard]] float mrnf_shs_lr_for_capacity(const int max_cap) {
-                constexpr double kReferenceCapacity = 1'000'000.0;
-                const double cap = std::max(static_cast<double>(max_cap), kReferenceCapacity);
-                return static_cast<float>(0.005 * std::sqrt(kReferenceCapacity / cap));
-            }
-
-            [[nodiscard]] float mrnf_grow_fraction_for_capacity(const int max_cap) {
-                constexpr double kReferenceCapacity = 1'000'000.0;
-                constexpr double kSaturationCapacity = 5'000'000.0;
-                constexpr double kAtReference = 0.0758;
-                constexpr double kAtSaturation = 0.12;
-                const double cap = std::clamp(static_cast<double>(max_cap),
-                                              kReferenceCapacity, kSaturationCapacity);
-                const double t = std::log(cap / kReferenceCapacity) /
-                                 std::log(kSaturationCapacity / kReferenceCapacity);
-                return static_cast<float>(kAtReference + t * (kAtSaturation - kAtReference));
-            }
-
             [[nodiscard]] std::string_view optimization_json_key(const PropertyMeta& meta) {
                 return meta.json_key.empty() ? std::string_view(meta.id) : std::string_view(meta.json_key);
             }
@@ -280,20 +262,6 @@ namespace lfs::core {
                     if (loading.contains("print_status_freq_num") && !is_json_int32(loading.at("print_status_freq_num")))
                         return "Invalid type for dataset.loading_params.print_status_freq_num; expected integer";
                 }
-                return std::nullopt;
-            }
-
-            [[nodiscard]] std::optional<std::string> validate_server_json_types(const nlohmann::json& json) {
-                if (!json.is_object())
-                    return std::nullopt;
-                if (json.contains("tcp_server_connection_port") &&
-                    !is_json_int32(json.at("tcp_server_connection_port")))
-                    return "Invalid type for server.tcp_server_connection_port; expected integer";
-                if (json.contains("tcp_broadcast_connection_port") &&
-                    !is_json_int32(json.at("tcp_broadcast_connection_port")))
-                    return "Invalid type for server.tcp_broadcast_connection_port; expected integer";
-                if (json.contains("tcp_connection") && !json.at("tcp_connection").is_boolean())
-                    return "Invalid type for server.tcp_connection; expected boolean";
                 return std::nullopt;
             }
 
@@ -712,13 +680,31 @@ namespace lfs::core {
             return scale_reg * (p + 1.0f) * std::pow(1.0f - t, p);
         }
 
+        float OptimizationParameters::auto_mrnf_shs_lr(const int max_cap) {
+            constexpr double kReferenceCapacity = 1'000'000.0;
+            const double cap = std::max(static_cast<double>(max_cap), kReferenceCapacity);
+            return static_cast<float>(0.005 * std::sqrt(kReferenceCapacity / cap));
+        }
+
+        float OptimizationParameters::auto_mrnf_grow_fraction(const int max_cap) {
+            constexpr double kReferenceCapacity = 1'000'000.0;
+            constexpr double kSaturationCapacity = 5'000'000.0;
+            constexpr double kAtReference = 0.0758;
+            constexpr double kAtSaturation = 0.12;
+            const double cap = std::clamp(static_cast<double>(max_cap),
+                                          kReferenceCapacity, kSaturationCapacity);
+            const double t = std::log(cap / kReferenceCapacity) /
+                             std::log(kSaturationCapacity / kReferenceCapacity);
+            return static_cast<float>(kAtReference + t * (kAtSaturation - kAtReference));
+        }
+
         void OptimizationParameters::resolve_mrnf_capacity_defaults() {
             if (canonical_strategy_name(strategy) != kStrategyMRNF)
                 return;
             if (grow_fraction < 0.0f)
-                grow_fraction = mrnf_grow_fraction_for_capacity(max_cap);
+                grow_fraction = auto_mrnf_grow_fraction(max_cap);
             if (shs_lr < 0.0f)
-                shs_lr = mrnf_shs_lr_for_capacity(max_cap);
+                shs_lr = auto_mrnf_shs_lr(max_cap);
         }
 
         int OptimizationParameters::resolved_ppisp_controller_activation_step(const int total_iterations) const {
@@ -1101,8 +1087,6 @@ namespace lfs::core {
                 return std::format("perf_bench_warmup must be nonnegative (got {})", perf_bench_warmup);
             if (ppisp_warmup_steps < 0)
                 return std::format("ppisp_warmup_steps must be nonnegative (got {})", ppisp_warmup_steps);
-            if (debug_python && (debug_python_port <= 0 || debug_python_port > 65535))
-                return std::format("debug_python_port must be within [1, 65535] (got {})", debug_python_port);
 
             const std::array nonnegative_fields{
                 std::pair{"means_lr", means_lr},
@@ -1239,28 +1223,6 @@ namespace lfs::core {
             if (auto error = dataset.validate(); !error.empty()) {
                 return error;
             }
-            const auto valid_port = [](const int port) { return port == -1 || (port > 0 && port <= 65535); };
-            if (!valid_port(server.tcp_server_connection_port))
-                return std::format("tcp_server_connection_port must be -1 or within [1, 65535] (got {})",
-                                   server.tcp_server_connection_port);
-            if (!valid_port(server.tcp_broadcast_connection_port))
-                return std::format("tcp_broadcast_connection_port must be -1 or within [1, 65535] (got {})",
-                                   server.tcp_broadcast_connection_port);
-            if (mcp_port && (*mcp_port < 1 || *mcp_port > 65535))
-                return std::format("mcp_port must be within [1, 65535] (got {})", *mcp_port);
-            if (render_path) {
-                if (render_path->width <= 0 || render_path->height <= 0 ||
-                    (render_path->width % 2) != 0 || (render_path->height % 2) != 0)
-                    return std::format("render dimensions must be positive and even (got {}x{})",
-                                       render_path->width, render_path->height);
-                if (render_path->width > std::numeric_limits<int>::max() / render_path->height)
-                    return std::format("render pixel count exceeds signed-int limits (got {}x{})",
-                                       render_path->width, render_path->height);
-                if (render_path->fps <= 0)
-                    return std::format("render fps must be positive (got {})", render_path->fps);
-                if (render_path->crf < 0 || render_path->crf > 51)
-                    return std::format("render crf must be within [0, 51] (got {})", render_path->crf);
-            }
             if (!std::isfinite(freeze_lr_scale) || freeze_lr_scale < 0.0f || freeze_lr_scale > 1.0f) {
                 return std::format("freeze_lr_scale must be within [0, 1] (got {})", freeze_lr_scale);
             }
@@ -1366,7 +1328,6 @@ namespace lfs::core {
             auto p = OptimizationParameters{};
             p.strategy = std::string(kStrategyMRNF);
             p.use_exposure_correction = true;
-            p.refine_every = 200;
             p.start_refine = 0;
             p.stop_refine = 28'500;
             p.grow_until_iter = 27'500;
@@ -1389,22 +1350,41 @@ namespace lfs::core {
             p.refine_every = 163;
             p.scaling_lr = 0.00828016f;
             p.rotation_lr = 0.0015f;
-            p.opacity_reg = 0.0f;
             p.scale_reg = 0.01f;
             p.scale_reg_decay_power = 0.4f;
             p.erank_reg = 0.001f;
             p.dc_reg = 0.001f;
             p.sh_rest_reg = 0.375f;
-            p.sb_color_reg = 0.2f;
-            p.sb_chroma_reg = 1.5f;
-            p.sb_min_beta = 0.7f;
+            p.sb_params_lr = 0.0025f;
+            p.sb_start_iter = 300;
+            p.sb_color_reg = 0.15f;
+            p.sb_chroma_reg = 0.6f;
+            p.sb_min_beta = 0.25f;
             p.vis_opacity_entropy_reg = 0.9f;
             p.sky_nullspace_reg = 0.025f;
             p.depth_coherence_reg = 0.05f;
             p.use_error_map = true;
             p.use_edge_map = true;
             p.growth_exchange = true;
-            p.sh_degree_interval = 1; // every SH degree from the first steps
+            // Tuned GeosunPre baseline (fisheye + LAS priors); scene_policy adapts iterations, max_cap and cropbox.
+            p.gut = true;
+            p.max_cap = 3'000'000;
+            p.sh_degree = 0;
+            p.sh_degree_interval = 1'000;
+            p.sb_lobes = 2;
+            p.sb_strip_on_export = true;
+            p.bg_mode = BackgroundMode::Skybox;
+            p.mask_mode = MaskMode::SegmentAndIgnore;
+            p.use_depth_loss = true;
+            p.use_normal_loss = true;
+            p.depth_distortion_weight = 0.05f;
+            p.opacity_reg = 0.005f;
+            p.color_variance_weight = 0.05f;
+            p.color_variance_warmup_iters = 1'500;
+            p.exposure_correction_grid_start_iter = 1'000;
+            p.crop_to_cropbox = true;
+            p.cropbox_loss_weight = 0.05f;
+            p.cropbox_growth_inside = 0.95f;
             return p;
         }
 
@@ -1584,12 +1564,6 @@ namespace lfs::core {
                     if (const auto error = validate_dataset_json_types(json["dataset"]))
                         return std::unexpected(*error);
                 }
-                if (json.contains("server")) {
-                    if (!json["server"].is_object())
-                        return std::unexpected("Server parameters must be a JSON object");
-                    if (const auto error = validate_server_json_types(json["server"]))
-                        return std::unexpected(*error);
-                }
 
                 // A parameter file is no saved run: a key it leaves out takes the strategy's default.
                 auto params = optimization_from_json(opt_json);
@@ -1658,39 +1632,6 @@ namespace lfs::core {
                     }
                     apply_dataset_json_overlay(params.dataset, json["dataset"]);
                 }
-                if (json.contains("server")) {
-                    if (!json["server"].is_object()) {
-                        return std::unexpected(config_import_error("Server parameters must be a JSON object", path));
-                    }
-                    const auto& server_json = json["server"];
-                    if (server_json.contains("tcp_server_connection_port")) {
-                        if (!is_json_integer(server_json["tcp_server_connection_port"]) ||
-                            server_json["tcp_server_connection_port"].get<long double>() < std::numeric_limits<int>::min() ||
-                            server_json["tcp_server_connection_port"].get<long double>() > std::numeric_limits<int>::max()) {
-                            return std::unexpected(config_import_error(
-                                "Invalid type for server field 'tcp_server_connection_port'; expected integer", path));
-                        }
-                        params.server.tcp_server_connection_port =
-                            server_json["tcp_server_connection_port"].get<int>();
-                    }
-                    if (server_json.contains("tcp_broadcast_connection_port")) {
-                        if (!is_json_integer(server_json["tcp_broadcast_connection_port"]) ||
-                            server_json["tcp_broadcast_connection_port"].get<long double>() < std::numeric_limits<int>::min() ||
-                            server_json["tcp_broadcast_connection_port"].get<long double>() > std::numeric_limits<int>::max()) {
-                            return std::unexpected(config_import_error(
-                                "Invalid type for server field 'tcp_broadcast_connection_port'; expected integer", path));
-                        }
-                        params.server.tcp_broadcast_connection_port =
-                            server_json["tcp_broadcast_connection_port"].get<int>();
-                    }
-                    if (server_json.contains("tcp_connection")) {
-                        if (!server_json["tcp_connection"].is_boolean()) {
-                            return std::unexpected(config_import_error(
-                                "Invalid type for server field 'tcp_connection'; expected boolean", path));
-                        }
-                        params.server.tcp_connection = server_json["tcp_connection"].get<bool>();
-                    }
-                }
 
                 if (const auto error = parse_cropbox_fields_from_json(
                         json, params.cropbox, params.cropbox_rotation)) {
@@ -1718,7 +1659,6 @@ namespace lfs::core {
 
                 nlohmann::json json;
                 json["dataset"] = params.dataset.to_json();
-                json["server"] = params.server.to_json();
                 json["optimization"] = opt_copy.to_json();
                 if (params.cropbox)
                     json["cropbox"] = *params.cropbox;
@@ -1813,31 +1753,6 @@ namespace lfs::core {
             return loading_json;
         }
 
-        nlohmann::json ServerConfig::to_json() const {
-            nlohmann::json json;
-            json["tcp_server_connection_port"] = tcp_server_connection_port;
-            json["tcp_broadcast_connection_port"] = tcp_broadcast_connection_port;
-            json["tcp_connection"] = tcp_connection;
-
-            return json;
-        }
-
-        ServerConfig ServerConfig::from_json(const nlohmann::json& j) {
-            ServerConfig server;
-
-            if (j.contains("tcp_server_connection_port")) {
-                server.tcp_server_connection_port = j["tcp_server_connection_port"].get<int>();
-            }
-            if (j.contains("tcp_broadcast_connection_port")) {
-                server.tcp_broadcast_connection_port = j["tcp_broadcast_connection_port"].get<int>();
-            }
-            if (j.contains("tcp_connection")) {
-                server.tcp_connection = j["tcp_connection"].get<bool>();
-            }
-
-            return server;
-        }
-
         nlohmann::json DatasetConfig::to_json() const {
             nlohmann::json json;
 
@@ -1900,116 +1815,6 @@ namespace lfs::core {
             }
 
             return dataset;
-        }
-
-        std::expected<BatchTrainingParameters, lfs::Error> read_batch_training_parameters_from_json(
-            const std::filesystem::path& path,
-            const BatchTrainingParameters& defaults) {
-            auto json_result = read_json_file(path);
-            if (!json_result) {
-                return std::unexpected(config_import_error(std::move(json_result.error()), path));
-            }
-
-            const auto& j = *json_result;
-            BatchTrainingParameters params = defaults;
-            params.config_file = path;
-
-            const auto fail = [&](std::string detail) {
-                return std::unexpected(config_import_error(std::move(detail), path));
-            };
-            // Training options only come through "args", parsed like the command line.
-            const auto read_args = [](const nlohmann::json& value, std::vector<std::string>& out) {
-                if (!value.is_array())
-                    return false;
-                for (const auto& arg : value) {
-                    if (!arg.is_string())
-                        return false;
-                    out.push_back(arg.get<std::string>());
-                }
-                return true;
-            };
-            const auto near_manifest = [&](const nlohmann::json& value) {
-                auto resolved = utf8_to_path(value.get<std::string>());
-                if (resolved.is_relative())
-                    return (lfs::core::native_fs::current_path() / path.parent_path() / resolved).lexically_normal();
-                return resolved;
-            };
-
-            const auto parse_job_item = [&](const nlohmann::json& job_json) -> std::expected<BatchJobItem, lfs::Error> {
-                if (!job_json.is_object())
-                    return fail("Batch job entry must be a JSON object");
-                static constexpr std::string_view job_keys[] = {"dataset", "name", "output", "config", "args"};
-                BatchJobItem item;
-                for (const auto& [key, value] : job_json.items()) {
-                    if (std::ranges::find(job_keys, key) == std::end(job_keys))
-                        return fail(std::format("Unknown batch job key \"{}\". Pass training options in \"args\"", key));
-                    if (key == "args" ? !read_args(value, item.extra_args) : !value.is_string())
-                        return fail(std::format("Batch job \"{}\" has the wrong type", key));
-                }
-                if (!job_json.contains("dataset"))
-                    return fail("Batch job is missing \"dataset\"");
-                if (job_json["dataset"].get<std::string>().empty())
-                    return fail("Batch job dataset must not be empty");
-                item.dataset_path = near_manifest(job_json["dataset"]);
-                if (job_json.contains("name"))
-                    item.name = job_json["name"].get<std::string>();
-                if (job_json.contains("output"))
-                    item.output_path = near_manifest(job_json["output"]);
-                if (job_json.contains("config"))
-                    item.config_file = near_manifest(job_json["config"]);
-                return item;
-            };
-            const auto read_jobs = [&](const nlohmann::json& jobs) -> std::expected<void, lfs::Error> {
-                for (const auto& item_json : jobs) {
-                    auto job = parse_job_item(item_json);
-                    if (!job)
-                        return std::unexpected(job.error());
-                    params.jobs.push_back(std::move(*job));
-                }
-                return {};
-            };
-
-            if (j.is_array()) {
-                if (auto read = read_jobs(j); !read)
-                    return std::unexpected(read.error());
-                return params;
-            }
-            if (!j.is_object())
-                return fail("Batch configuration must be a JSON object or array");
-
-            static constexpr std::string_view keys[] = {"args", "jobs", "output_dir", "summary_file", "report_file",
-                                                        "continue_on_failure", "recursive", "dry_run", "timeout_minutes"};
-            for (const auto& [key, value] : j.items()) {
-                if (std::ranges::find(keys, key) == std::end(keys))
-                    return fail(std::format("Unknown batch configuration key \"{}\". Pass training options in \"args\"", key));
-                const bool valid = key == "args"              ? read_args(value, params.shared_args)
-                                   : key == "jobs"            ? value.is_array()
-                                   : key == "timeout_minutes" ? value.is_number_integer() && value.get<int64_t>() >= 0 &&
-                                                                    value.get<int64_t>() <= std::numeric_limits<int>::max()
-                                   : key.ends_with("_dir") || key.ends_with("_file") ? value.is_string()
-                                                                                     : value.is_boolean();
-                if (!valid)
-                    return fail(std::format("Batch configuration \"{}\" has the wrong type", key));
-            }
-            if (j.contains("output_dir"))
-                params.output_dir = near_manifest(j["output_dir"]);
-            if (j.contains("continue_on_failure"))
-                params.continue_on_failure = j["continue_on_failure"].get<bool>();
-            if (j.contains("recursive"))
-                params.recursive = j["recursive"].get<bool>();
-            if (j.contains("dry_run"))
-                params.dry_run = j["dry_run"].get<bool>();
-            if (j.contains("timeout_minutes"))
-                params.timeout_minutes = static_cast<int>(j["timeout_minutes"].get<int64_t>());
-            if (j.contains("summary_file"))
-                params.summary_file = near_manifest(j["summary_file"]);
-            if (j.contains("report_file"))
-                params.report_file = near_manifest(j["report_file"]);
-            if (j.contains("jobs")) {
-                if (auto read = read_jobs(j["jobs"]); !read)
-                    return std::unexpected(read.error());
-            }
-            return params;
         }
 
     } // namespace param

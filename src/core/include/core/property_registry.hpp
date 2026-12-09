@@ -6,7 +6,6 @@
 
 #include "core/export.hpp"
 
-#include "animatable_property.hpp"
 #include "property_system.hpp"
 
 #include <cassert>
@@ -222,33 +221,6 @@ namespace lfs::core::prop {
                 });
             }
             return enum_prop_impl(member, id, name, default_val, std::move(enum_items), desc);
-        }
-
-        // AnimatableProperty<T> with undo/animation support
-        template <typename T>
-        PropertyGroupBuilder& animatable_prop(AnimatableProperty<T> StructT::*member,
-                                              const std::string& id,
-                                              const std::string& name,
-                                              const T& /*default_val*/,
-                                              const std::string& desc = "") {
-            PropertyMeta meta;
-            meta.id = id;
-            meta.name = name;
-            meta.description = desc;
-            meta.type = PropertyTraits<T>::type;
-            meta.flags = PROP_ANIMATABLE;
-
-            meta.getter = [member](const PropertyObjectRef& ref) -> std::any {
-                assert(ref.is_cpp() && "Cannot call C++ property getter with Python object");
-                return (static_cast<const StructT*>(ref.ptr)->*member).get();
-            };
-            meta.setter = [member](PropertyObjectRef& ref, const std::any& val) {
-                assert(ref.is_cpp() && "Cannot call C++ property setter with Python object");
-                (static_cast<StructT*>(ref.ptr)->*member) = std::any_cast<T>(val);
-            };
-
-            group_.properties.push_back(std::move(meta));
-            return *this;
         }
 
         PropertyGroupBuilder& vec3_prop(glm::vec3 StructT::*member,

@@ -2,6 +2,7 @@
  *
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
+#include "background_sh.hpp"
 #include "core/cuda_error.hpp"
 #include "core/skybox_sh_snapshot.hpp"
 #include "kernel_stream.hpp"
@@ -9,9 +10,99 @@
 #include "lfs/kernels/gut_regularization.cuh"
 #include "lfs/training/effective_rank.cuh"
 #include "lfs/training/opacity_regularization.cuh"
+#include "mask_preprocess.hpp"
 
 namespace lfs::training::kernels {
     namespace {
+        __device__ __forceinline__ bool is_point_outside_cropbox(
+            const GutSkyEligibilityInputs& inputs, const size_t splat_idx) {
+            if (!inputs.has_cropbox || inputs.means == nullptr)
+                return false;
+            const float mx = inputs.means[3 * splat_idx + 0];
+            const float my = inputs.means[3 * splat_idx + 1];
+            const float mz = inputs.means[3 * splat_idx + 2];
+            const float* r = inputs.model_to_cropbox_rows;
+            const float lx = r[0] * mx + r[1] * my + r[2] * mz + r[3];
+            const float ly = r[4] * mx + r[5] * my + r[6] * mz + r[7];
+            const float lz = r[8] * mx + r[9] * my + r[10] * mz + r[11];
+            return lx < inputs.crop_min[0] || lx > inputs.crop_max[0] ||
+                   ly < inputs.crop_min[1] || ly > inputs.crop_max[1] ||
+                   lz < inputs.crop_min[2] || lz > inputs.crop_max[2];
+        }
+
+        __device__ __forceinline__ bool pixel_is_semantic_sky(
+            const GutSkyEligibilityInputs& inputs, const size_t px_idx) {
+            if (inputs.mask_u8 != nullptr) {
+                const uint8_t v = inputs.mask_u8[px_idx];
+                if (inputs.mask_segment_and_ignore)
+                    return v >= 128 && v <= 250;
+                return v == 0;
+            }
+            if (inputs.mask_f32 != nullptr) {
+                const float v = inputs.mask_f32[px_idx];
+                if (inputs.mask_segment_and_ignore)
+                    return v >= kMaskSegmentMin && v <= kMaskKeepMin;
+                return v < 0.5f;
+            }
+            return false;
+        }
+
+        __global__ void capture_gut_sky_nullspace_eligibility_kernel(
+            const int32_t* __restrict__ radii,
+            const float* __restrict__ means2d,
+            const GutSkyEligibilityInputs inputs,
+            uint8_t* __restrict__ eligible_out,
+            const size_t count,
+            const int32_t* __restrict__ vis_gids) {
+            const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+            if (i >= count || radii[2 * i] <= 0 || radii[2 * i + 1] <= 0)
+                return;
+            const size_t dst = vis_gids != nullptr ? static_cast<size_t>(vis_gids[i]) : i;
+            const bool outside_cropbox = is_point_outside_cropbox(inputs, dst);
+            bool eligible = false;
+
+            const bool has_mask =
+                (inputs.mask_f32 != nullptr || inputs.mask_u8 != nullptr) &&
+                inputs.width > 0 && inputs.height > 0 && means2d != nullptr;
+            if (has_mask) {
+                const int px = min(max(static_cast<int>(floorf(means2d[2 * i + 0])), 0), inputs.width - 1);
+                const int py = min(max(static_cast<int>(floorf(means2d[2 * i + 1])), 0), inputs.height - 1);
+                const size_t px_idx = static_cast<size_t>(py) * static_cast<size_t>(inputs.width) +
+                                      static_cast<size_t>(px);
+                const bool sky_px =
+                    pixel_is_semantic_sky(inputs, px_idx) ||
+                    (inputs.sky_like_kept != nullptr && inputs.sky_like_kept[px_idx] != 0u);
+                eligible = sky_px || outside_cropbox;
+            } else {
+                eligible = true;
+                if (inputs.has_cropbox && !outside_cropbox) {
+                    eligible = false;
+                } else if (inputs.depth_prior != nullptr && inputs.depth_metric_exact &&
+                           inputs.depths != nullptr && means2d != nullptr &&
+                           inputs.width > 0 && inputs.height > 0 &&
+                           inputs.depth_width > 0 && inputs.depth_height > 0) {
+                    const int px = min(max(static_cast<int>(floorf(means2d[2 * i + 0])), 0), inputs.width - 1);
+                    const int py = min(max(static_cast<int>(floorf(means2d[2 * i + 1])), 0), inputs.height - 1);
+                    const int dx = min(inputs.depth_width - 1, max(0, (px * inputs.depth_width) / inputs.width));
+                    const int dy = min(inputs.depth_height - 1, max(0, (py * inputs.depth_height) / inputs.height));
+                    const float t = inputs.depth_prior[static_cast<size_t>(dy) *
+                                                           static_cast<size_t>(inputs.depth_width) +
+                                                       static_cast<size_t>(dx)];
+                    if (isfinite(t) && t >= 0.018f) {
+                        const float d_gt = inputs.depth_scale * t + inputs.depth_shift;
+                        const float d_splat = inputs.depths[i];
+                        if (isfinite(d_gt) && d_gt >= 0.05f && isfinite(d_splat) &&
+                            d_splat <= 1.25f * d_gt + 0.5f) {
+                            eligible = false;
+                        }
+                    }
+                }
+            }
+            if (eligible) {
+                eligible_out[dst] = 1u;
+            }
+        }
+
         __global__ void capture_gut_mip_compensation_kernel(
             const int32_t* radii, const float* compensation, float* view_compensation,
             const size_t n, const int32_t* vis_gids) {
@@ -60,7 +151,8 @@ namespace lfs::training::kernels {
                 }
             }
 
-            if (sky_null_active) {
+            if (sky_null_active &&
+                (sky_nullspace.eligible_mask == nullptr || sky_nullspace.eligible_mask[i] != 0u)) {
                 const float mx = sky_nullspace.means[i * 3 + 0];
                 const float my = sky_nullspace.means[i * 3 + 1];
                 const float mz = sky_nullspace.means[i * 3 + 2];
@@ -73,9 +165,28 @@ namespace lfs::training::kernels {
                     const float dx = dx_raw * inv_len;
                     const float dy = dy_raw * inv_len;
                     const float dz = dz_raw * inv_len;
-                    if (dx * sky_nullspace.sky_up_x + dy * sky_nullspace.sky_up_y +
-                            dz * sky_nullspace.sky_up_z >
-                        0.02f) {
+                    const float el_sin =
+                        dx * sky_nullspace.sky_up_x + dy * sky_nullspace.sky_up_y + dz * sky_nullspace.sky_up_z;
+                    bool in_sky_support = el_sin > 0.02f;
+                    if (in_sky_support && sky_nullspace.sky_support != nullptr) {
+                        constexpr float kPiF = 3.14159265358979323846f;
+                        const float el = asinf(fminf(fmaxf(el_sin, -1.0f), 1.0f));
+                        const float az = atan2f(
+                            dx * sky_nullspace.sky_e2_x + dy * sky_nullspace.sky_e2_y + dz * sky_nullspace.sky_e2_z,
+                            dx * sky_nullspace.sky_e1_x + dy * sky_nullspace.sky_e1_y + dz * sky_nullspace.sky_e1_z);
+                        const int iel = min(max(static_cast<int>(floorf(
+                                                    (el + 0.5f * kPiF) * (1.0f / kPiF) *
+                                                    static_cast<float>(kBackgroundShSkySupportElBins))),
+                                                0),
+                                            kBackgroundShSkySupportElBins - 1);
+                        const int iaz = min(max(static_cast<int>(floorf(
+                                                    (az + kPiF) * (0.5f / kPiF) *
+                                                    static_cast<float>(kBackgroundShSkySupportAzBins))),
+                                                0),
+                                            kBackgroundShSkySupportAzBins - 1);
+                        in_sky_support = sky_nullspace.sky_support[iel * kBackgroundShSkySupportAzBins + iaz] != 0u;
+                    }
+                    if (in_sky_support) {
                         float bg[3];
                         lfs::core::eval_skybox_sh_rgb_raw(
                             s_sky_coeffs, sky_nullspace.sky_sh_degree, dx, dy, dz, bg);
@@ -91,7 +202,9 @@ namespace lfs::training::kernels {
                             const float db = fminf(fmaxf(raw_b, 0.0f), 1.0f) - fminf(bg[2], 1.0f);
                             constexpr float kInvTwoSigmaSq = 1.0f / (2.0f * 0.12f * 0.12f);
                             const float match = expf(-(dr * dr + dg * dg + db * db) * kInvTwoSigmaSq);
-                            op_grad += sky_nullspace.weight * vis_w * match * (1.0f - opacity);
+                            const float op_factor =
+                                sky_nullspace.linear_opacity_grad ? (1.0f - opacity) : (opacity * (1.0f - opacity));
+                            op_grad += sky_nullspace.weight * vis_w * match * op_factor;
                         }
                     }
                 }
@@ -197,6 +310,18 @@ namespace lfs::training::kernels {
         LFS_CUDA_LAUNCH_CHECK(stream, "training.regularization.gut_opacity_mip");
     }
 
+    void capture_gut_sky_nullspace_eligibility(
+        const int32_t* radii, const float* means2d, const GutSkyEligibilityInputs& inputs,
+        uint8_t* eligible_out, const size_t count, cudaStream_t stream, const int32_t* vis_gids) {
+        stream = resolve_stream(stream);
+        if (count == 0 || !radii || !eligible_out)
+            return;
+        constexpr int kBlock = 256;
+        capture_gut_sky_nullspace_eligibility_kernel<<<(count + kBlock - 1) / kBlock, kBlock, 0, stream>>>(
+            radii, means2d, inputs, eligible_out, count, vis_gids);
+        LFS_CUDA_LAUNCH_CHECK(stream, "training.regularization.gut_sky_nullspace_eligibility");
+    }
+
     void launch_gut_visible_opacity_regularization(
         const float* opacity_raw, const float* coverage, const float* mip_compensation,
         float* opacity_grad, const size_t n, const float weight, const float inverse_image_area,
@@ -232,6 +357,7 @@ namespace lfs::training::kernels {
     namespace {
         constexpr float kSbSoftplusBeta = 6.931471805599453f; // 10 * ln(2)
         constexpr float kSbMinRawRgb = -0.75f;
+        constexpr float kSbMaxRawRgb = 1.25f;
 
         __device__ __forceinline__ float sb_softplus(const float x) {
             const float z = x * kSbSoftplusBeta;
@@ -274,6 +400,7 @@ namespace lfs::training::kernels {
             for (int l = 0; l < sb_lobes; ++l) {
                 const int off = l * 6;
                 float rgb[3] = {p[off + 0], p[off + 1], p[off + 2]};
+                const float lobe_beta = fminf(fmaxf(p[off + 5], min_beta), max_beta);
                 if (visible && (color_decay > 0.0f || chroma_decay > 0.0f)) {
                     float dev[3] = {0.0f, 0.0f, 0.0f};
                     if (chroma_decay > 0.0f) {
@@ -284,14 +411,15 @@ namespace lfs::training::kernels {
                         dev[1] = (2.0f * a1 - a0 - a2) * (1.0f / 3.0f);
                         dev[2] = (2.0f * a2 - a0 - a1) * (1.0f / 3.0f);
                     }
+                    const float eff_color_decay = color_decay * expf(-fmaxf(lobe_beta, 0.0f));
                     for (int c = 0; c < 3; ++c) {
-                        rgb[c] -= (color_decay + chroma_decay * dev[c]) * sb_softplus_deriv(rgb[c]);
+                        rgb[c] -= (eff_color_decay + chroma_decay * dev[c]) * sb_softplus_deriv(rgb[c]);
                     }
                 }
                 for (int c = 0; c < 3; ++c) {
-                    p[off + c] = fmaxf(rgb[c], kSbMinRawRgb);
+                    p[off + c] = fminf(fmaxf(rgb[c], kSbMinRawRgb), kSbMaxRawRgb);
                 }
-                p[off + 5] = fminf(fmaxf(p[off + 5], min_beta), max_beta);
+                p[off + 5] = lobe_beta;
             }
         }
     } // namespace

@@ -20,6 +20,27 @@ namespace lfs::training::kernels {
         float* opacity_loss_out = nullptr;
     };
 
+    struct GutSkyEligibilityInputs {
+        const float* means = nullptr;  // [N, 3]
+        const float* depths = nullptr; // [count] camera-space depth from gsplat_ctx->depths_ptr
+        int width = 0;
+        int height = 0;
+        const float* mask_f32 = nullptr;
+        const uint8_t* mask_u8 = nullptr;
+        bool mask_segment_and_ignore = false;
+        const uint8_t* sky_like_kept = nullptr; // [H, W], optional
+        const float* depth_prior = nullptr;     // [depth_height, depth_width], optional
+        int depth_width = 0;
+        int depth_height = 0;
+        bool depth_metric_exact = false;
+        float depth_scale = 0.0f;
+        float depth_shift = 0.0f;
+        bool has_cropbox = false; // non-inverse CropBox only
+        float model_to_cropbox_rows[12]{};
+        float crop_min[3]{};
+        float crop_max[3]{};
+    };
+
     struct GutSkyNullspaceRegularization {
         const float* means = nullptr;         // [N, 3]
         const float* sh0 = nullptr;           // [N, sh0_stride], first 3 floats are DC SH coeffs
@@ -31,6 +52,15 @@ namespace lfs::training::kernels {
         float sky_up_y = -1.0f;
         float sky_up_z = 0.0f;
         float weight = 0.0f;
+        const uint8_t* eligible_mask = nullptr; // [N], optional; 0 skips splat
+        const uint8_t* sky_support = nullptr;   // [32 * 64] UInt8, optional
+        float sky_e1_x = 1.0f;
+        float sky_e1_y = 0.0f;
+        float sky_e1_z = 0.0f;
+        float sky_e2_x = 0.0f;
+        float sky_e2_y = 0.0f;
+        float sky_e2_z = 1.0f;
+        bool linear_opacity_grad = false;
     };
 
     // The per-splat regularizers that FastGS folds into its fused Adam, for the GUT path, whose backward leaves
@@ -56,6 +86,11 @@ namespace lfs::training::kernels {
     void capture_gut_mip_compensation(
         const int32_t* radii, const float* compensation, float* view_compensation,
         size_t n, cudaStream_t stream, const int32_t* vis_gids = nullptr);
+
+    // Record per-splat sky-nullspace eligibility from 2D projection, masks, depth prior, and CropBox.
+    void capture_gut_sky_nullspace_eligibility(
+        const int32_t* radii, const float* means2d, const GutSkyEligibilityInputs& inputs,
+        uint8_t* eligible_out, size_t count, cudaStream_t stream, const int32_t* vis_gids = nullptr);
 
     // One update per camera after all tiles have contributed to the MRNF coverage row.
     void launch_gut_visible_opacity_regularization(

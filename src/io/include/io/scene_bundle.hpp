@@ -13,6 +13,7 @@
 #include <expected>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -20,7 +21,7 @@ namespace lfs::io {
 
     struct SceneBundle {
         static constexpr uint32_t kMagic = 0x31425347u; // "GSB1"
-        static constexpr uint32_t kVersion = 1u;
+        static constexpr uint32_t kVersion = 2u;
 
         enum Flags : uint32_t {
             kFlagHasCropbox = 1u << 0,
@@ -35,6 +36,7 @@ namespace lfs::io {
             kFlagHasMasks = 1u << 9,
             kFlagHasDepths = 1u << 10,
             kFlagHasNormals = 1u << 11,
+            kFlagHasSupervision = 1u << 12,
         };
 
         struct RsCamera {
@@ -55,11 +57,10 @@ namespace lfs::io {
         };
 
         uint32_t flags = 0;
-        uint32_t recommended_iterations = 0;
-        uint32_t recommended_max_cap = 0;
         uint32_t registered_images = 0;
         uint32_t selected_images = 0;
         uint64_t init_point_count = 0;
+        uint64_t geom_point_count = 0;
         std::array<double, 6> cropbox{};
         std::array<double, 3> cropbox_rotation{};
         std::vector<RsCamera> rs_cameras;
@@ -139,11 +140,10 @@ namespace lfs::io {
         if (!detail::read_pod_le(buf, off, payload_size, magic) || magic != SceneBundle::kMagic ||
             !detail::read_pod_le(buf, off, payload_size, version) || version != SceneBundle::kVersion ||
             !detail::read_pod_le(buf, off, payload_size, out.flags) ||
-            !detail::read_pod_le(buf, off, payload_size, out.recommended_iterations) ||
-            !detail::read_pod_le(buf, off, payload_size, out.recommended_max_cap) ||
             !detail::read_pod_le(buf, off, payload_size, out.registered_images) ||
             !detail::read_pod_le(buf, off, payload_size, out.selected_images) ||
-            !detail::read_pod_le(buf, off, payload_size, out.init_point_count)) {
+            !detail::read_pod_le(buf, off, payload_size, out.init_point_count) ||
+            !detail::read_pod_le(buf, off, payload_size, out.geom_point_count)) {
             return std::unexpected("Corrupt dataset metadata header");
         }
         for (double& v : out.cropbox) {
@@ -235,11 +235,10 @@ namespace lfs::io {
         detail::append_pod_le(buf, magic);
         detail::append_pod_le(buf, version);
         detail::append_pod_le(buf, bundle.flags);
-        detail::append_pod_le(buf, bundle.recommended_iterations);
-        detail::append_pod_le(buf, bundle.recommended_max_cap);
         detail::append_pod_le(buf, bundle.registered_images);
         detail::append_pod_le(buf, bundle.selected_images);
         detail::append_pod_le(buf, bundle.init_point_count);
+        detail::append_pod_le(buf, bundle.geom_point_count);
         for (double v : bundle.cropbox) {
             detail::append_pod_le(buf, v);
         }
@@ -298,5 +297,10 @@ namespace lfs::io {
         }
         return {};
     }
+
+    [[nodiscard]] std::expected<std::shared_ptr<const SceneBundle>, std::string>
+    read_scene_bundle_cached(const std::filesystem::path& path);
+
+    void clear_scene_bundle_cache();
 
 } // namespace lfs::io
