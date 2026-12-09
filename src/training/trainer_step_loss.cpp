@@ -464,7 +464,6 @@ namespace lfs::training {
                 const bool apply_solid_barrier =
                     mode == param::MaskMode::SegmentAndIgnore &&
                     opt_params.bg_mode == param::BackgroundMode::Skybox &&
-                    !(skybox_ && skybox_->is_closed_black()) &&
                     opt_params.mask_opacity_penalty_weight > 0.0f;
                 const float solid_scale =
                     apply_solid_barrier ? (0.1f * opt_params.mask_opacity_penalty_weight) : 0.0f;
@@ -2565,7 +2564,6 @@ namespace lfs::training {
                                 tile_error_map.mul_(mask_for_error);
 
                                 if (step_params.bg_mode == lfs::core::param::BackgroundMode::Skybox &&
-                                    !(skybox_ && skybox_->is_closed_black()) &&
                                     step_params.mask_opacity_penalty_weight > 0.0f &&
                                     output.alpha.is_valid()) {
                                     lfs::core::Tensor alpha_2d =
