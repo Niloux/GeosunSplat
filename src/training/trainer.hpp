@@ -407,14 +407,12 @@ namespace lfs::training {
         // The photometric mask the loss of a Segment or SegmentAndIgnore view reads; empty for the other modes.
         [[nodiscard]] std::optional<BackgroundSHMask> skybox_segment_mask(
             lfs::core::Camera& camera, const lfs::core::param::OptimizationParameters& opt);
-        // The learned sky behind `camera`. With a segment mask its kept pixels show the random background of
-        // `iteration` instead, which keeps the object from turning transparent.
+        // The learned sky behind `camera`. SegmentAndIgnore renders a unified physical skybox across
+        // the entire frame, while legacy Segment blends kept pixels with a random background.
         lfs::core::Tensor get_skybox_background_for_camera(
             const lfs::core::Camera& camera, int iteration,
             const BackgroundSHMask* mask,
-            float kept_bg_power = 1.0f,
-            const lfs::core::param::OptimizationParameters* step_params = nullptr,
-            const lfs::core::Tensor& target_image = {});
+            float kept_bg_power = 1.0f);
 
         // Protected method for processing a single training step
         struct TrainStepContext;
@@ -707,8 +705,8 @@ namespace lfs::training {
         // --bg-mode skybox: the learned sky and its reusable [3, H, W] renders for training and evaluation.
         std::unique_ptr<BackgroundSH> skybox_;
         lfs::core::Tensor skybox_bg_buffer_{};
-        lfs::core::Tensor skybox_sky_like_kept_mask_{};
-        bool skybox_sky_like_kept_valid_ = false;
+        lfs::core::Tensor legacy_solid_mask_{};
+        bool mask_solid_band_authored_ = false;
         lfs::core::Tensor eval_skybox_bg_buffer_{};
         lfs::core::Tensor skybox_black_bg_{};
         mutable std::mutex skybox_snapshot_mutex_;

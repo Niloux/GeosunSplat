@@ -37,6 +37,7 @@ namespace lfs::io {
             kFlagHasDepths = 1u << 10,
             kFlagHasNormals = 1u << 11,
             kFlagHasSupervision = 1u << 12,
+            kFlagHasSolidMaskBand = 1u << 13,
         };
 
         struct RsCamera {

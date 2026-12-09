@@ -52,7 +52,9 @@ namespace lfs::training::losses {
         float power,
         float scale,
         bool segment_and_ignore,
-        bool log_barrier = false);
+        bool log_barrier = false,
+        float solid_scale = 0.0f,
+        const lfs::core::Tensor& solid_override_mask = {});
 
     /// Fuse AlphaConsistent abs/sign + mean + grad (weight typically 10.0f).
     [[nodiscard]] MaskOpacityPenalty fuse_alpha_consistent(

@@ -7,6 +7,7 @@
 #include "core/assert.hpp"
 #include "core/cuda_error.hpp"
 #include "kernel_stream.hpp"
+#include "mask_preprocess.hpp"
 
 #include <algorithm>
 #include <cfloat>
@@ -117,7 +118,9 @@ namespace lfs::training::kernels {
             const float* __restrict__ surface_alpha,
             float* __restrict__ output,
             const bool keep_unrendered_in_roi,
-            const uint8_t* __restrict__ unrendered_exclude_mask) {
+            const uint8_t* __restrict__ unrendered_solid_u8,
+            const float* __restrict__ unrendered_solid_f32,
+            const bool solid_mask_is_band) {
             const size_t num_pixels = static_cast<size_t>(width) * height;
             for (size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
                  idx < num_pixels;
@@ -162,8 +165,16 @@ namespace lfs::training::kernels {
                     // keep full ROI weight while solid outside surfaces are damped.
                     const float alpha = surface_alpha[idx];
                     if (!(alpha >= kMinSurfaceAlpha)) {
-                        in_roi = keep_unrendered_in_roi &&
-                                 (!unrendered_exclude_mask || unrendered_exclude_mask[idx] == 0);
+                        if (!keep_unrendered_in_roi) {
+                            in_roi = false;
+                        } else if (unrendered_solid_f32 != nullptr) {
+                            in_roi = unrendered_solid_f32[idx] > kMaskSolidMin;
+                        } else if (unrendered_solid_u8 != nullptr) {
+                            in_roi = solid_mask_is_band ? (unrendered_solid_u8[idx] > kMaskSolidByteMin)
+                                                        : (unrendered_solid_u8[idx] != 0u);
+                        } else {
+                            in_roi = true;
+                        }
                     } else {
                         const float t = surface_depth[idx] / alpha;
                         const float3 p = make_float3(origin_in_box.x + t * direction_in_box.x,
@@ -309,7 +320,9 @@ namespace lfs::training::kernels {
         float* output,
         cudaStream_t stream,
         const bool keep_unrendered_in_roi,
-        const uint8_t* unrendered_exclude_mask) {
+        const uint8_t* unrendered_solid_u8,
+        const float* unrendered_solid_f32,
+        const bool solid_mask_is_band) {
         LFS_ASSERT_MSG(world_to_camera != nullptr, "ROI world-to-camera pointer must not be null");
         LFS_ASSERT_MSG(camera_position != nullptr, "ROI camera-position pointer must not be null");
         LFS_ASSERT_MSG(output != nullptr, "ROI output pointer must not be null");
@@ -343,7 +356,9 @@ namespace lfs::training::kernels {
             surface_alpha,
             output,
             keep_unrendered_in_roi,
-            unrendered_exclude_mask);
+            unrendered_solid_u8,
+            unrendered_solid_f32,
+            solid_mask_is_band);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.roi_weight_map");
     }
 

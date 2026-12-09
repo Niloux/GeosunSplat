@@ -343,81 +343,26 @@ namespace lfs::training {
                                                    !is_seg_ignore, true, is_seg_ignore);
         if (!mask.is_valid() || mask.numel() == 0)
             return std::nullopt;
-        const int min_dim = std::min(camera.image_width(), camera.image_height());
-        const int sky_boundary_radius = min_dim >= 128 ? std::clamp((min_dim + 160) / 320, 2, 6) : 0;
         return BackgroundSHMask{
             .mask = std::move(mask),
-            .segment_and_ignore = is_seg_ignore,
-            .sky_boundary_radius = sky_boundary_radius};
+            .segment_and_ignore = is_seg_ignore};
     }
 
     lfs::core::Tensor Trainer::get_skybox_background_for_camera(
         const lfs::core::Camera& camera, const int iteration,
         const BackgroundSHMask* mask,
-        const float kept_bg_power,
-        const lfs::core::param::OptimizationParameters* step_params,
-        const lfs::core::Tensor& target_image) {
+        const float kept_bg_power) {
         auto& skybox = ensure_skybox();
-        if (mask && mask->segment_and_ignore && target_image.is_valid()) {
+        if (mask && mask->segment_and_ignore) {
             skybox.render(camera, skybox_bg_buffer_);
-            lfs::core::Tensor expected_sky_photo;
-            if (step_params) {
-                const bool ppisp_on = ppisp_ && step_params->ppisp_active() &&
-                                      ppisp_->is_known_frame(camera.uid()) &&
-                                      ppisp_->is_known_camera(camera.camera_id());
-                const bool grid_on = bilateral_grid_ && step_params->bilateral_grid_active() &&
-                                     camera.uid() >= 0 && camera.uid() < bilateral_grid_->num_images();
-                const bool grid_active = grid_on &&
-                                         (!step_params->use_exposure_correction ||
-                                          iteration >= step_params->exposure_correction_grid_start_iter);
-                if (step_params->use_exposure_correction) {
-                    if (ppisp_on) {
-                        expected_sky_photo = ppisp_->apply(
-                            skybox_bg_buffer_, camera.camera_id(), camera.uid(), {}, !grid_active);
-                    }
-                    if (grid_active) {
-                        if (expected_sky_photo.is_valid())
-                            bilateral_grid_->apply_in_place(expected_sky_photo, camera.uid());
-                        else
-                            expected_sky_photo = bilateral_grid_->apply(skybox_bg_buffer_, camera.uid());
-                    }
-                } else {
-                    if (grid_on)
-                        expected_sky_photo = bilateral_grid_->apply(skybox_bg_buffer_, camera.uid());
-                    if (ppisp_on) {
-                        expected_sky_photo = ppisp_->apply(
-                            expected_sky_photo.is_valid() ? expected_sky_photo : skybox_bg_buffer_,
-                            camera.camera_id(), camera.uid());
-                    }
-                }
+            if (!mask_solid_band_authored_ && !skybox.is_closed_black()) {
+                skybox.build_lower_hemisphere_solid_mask(camera, *mask, legacy_solid_mask_, -0.05f);
+            } else {
+                legacy_solid_mask_ = {};
             }
-            const auto kept = get_random_background_for_camera(
-                camera.image_width(), camera.image_height(), iteration, kept_bg_power);
-            BackgroundSHDepthPrior depth_prior_desc;
-            if (pipelined_depth_.is_valid() && pipelined_depth_.numel() > 0 &&
-                pipelined_depth_.dtype() == lfs::core::DataType::Float32) {
-                depth_prior_desc.depth = pipelined_depth_;
-                if (pipelined_normal_.is_valid() && pipelined_normal_.numel() > 0 &&
-                    pipelined_normal_.dtype() == lfs::core::DataType::Float32 &&
-                    pipelined_normal_.ndim() == 3 && pipelined_normal_.shape()[0] == 3) {
-                    depth_prior_desc.normal = pipelined_normal_;
-                }
-                if (const auto anchor_it = depth_anchors_.find(camera.uid());
-                    anchor_it != depth_anchors_.end() && anchor_it->second.valid &&
-                    anchor_it->second.metric_exact) {
-                    depth_prior_desc.metric_ssi = true;
-                    depth_prior_desc.scale = anchor_it->second.scale;
-                    depth_prior_desc.shift = anchor_it->second.shift;
-                }
-            }
-            skybox.apply_kept_background(
-                camera, skybox_bg_buffer_, *mask, kept, target_image, expected_sky_photo,
-                0.18f, 0.02f, &skybox_sky_like_kept_mask_,
-                depth_prior_desc.depth.is_valid() ? &depth_prior_desc : nullptr);
-            skybox_sky_like_kept_valid_ = skybox_sky_like_kept_mask_.is_valid();
             return skybox_bg_buffer_;
         }
-        skybox_sky_like_kept_valid_ = false;
+        legacy_solid_mask_ = {};
         lfs::core::Tensor kept;
         if (mask)
             kept = get_random_background_for_camera(camera.image_width(), camera.image_height(), iteration, kept_bg_power);
@@ -448,7 +393,7 @@ namespace lfs::training {
                 lfs::core::Tensor bg_image;
                 std::optional<BackgroundSHMask> skybox_mask;
                 bool closed_black_skybox = false;
-                skybox_sky_like_kept_valid_ = false;
+                legacy_solid_mask_ = {};
                 if (step_params.bg_mode == lfs::core::param::BackgroundMode::Image) {
                     LFS_VRAM_SCOPE("train.background_image");
                     LOG_VRAM_DIFF("train.background_image");
@@ -471,8 +416,7 @@ namespace lfs::training {
                             // (which inflates dark cavity splats and outside-cropbox seals) and avoid
                             // allocating and rendering a full-resolution [3, H, W] sky buffer.
                             skybox_bg_buffer_ = {};
-                            skybox_sky_like_kept_mask_ = {};
-                            skybox_sky_like_kept_valid_ = false;
+                            legacy_solid_mask_ = {};
                             if (!skybox_black_bg_.is_valid()) {
                                 skybox_black_bg_ = lfs::core::Tensor::zeros(
                                     {3}, lfs::core::Device::CUDA, lfs::core::DataType::Float32);
@@ -483,8 +427,7 @@ namespace lfs::training {
                             const float kept_bg_power =
                                 skybox_mask ? random_bg_power_for_camera(*cam, gt_image, step_params) : 1.0f;
                             bg_image = get_skybox_background_for_camera(
-                                *cam, iter, skybox_mask ? &*skybox_mask : nullptr, kept_bg_power,
-                                &step_params, gt_image);
+                                *cam, iter, skybox_mask ? &*skybox_mask : nullptr, kept_bg_power);
                         }
                     }
                 }

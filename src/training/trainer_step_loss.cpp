@@ -460,6 +460,19 @@ namespace lfs::training {
                 // Fused: band remap + (1-mask)^power + mean/grad (single kernel).
                 const Tensor effective_opacity_roi =
                     opacity_roi_weight ? *opacity_roi_weight : roi_weight;
+                const bool apply_solid_barrier =
+                    mode == param::MaskMode::SegmentAndIgnore &&
+                    opt_params.bg_mode == param::BackgroundMode::Skybox &&
+                    !(skybox_ && skybox_->is_closed_black()) &&
+                    opt_params.mask_opacity_penalty_weight > 0.0f;
+                const float solid_scale =
+                    apply_solid_barrier ? (0.1f * opt_params.mask_opacity_penalty_weight) : 0.0f;
+                lfs::core::Tensor solid_override;
+                if (apply_solid_barrier && !mask_solid_band_authored_ &&
+                    legacy_solid_mask_.is_valid() && legacy_solid_mask_.shape() == mask_2d.shape()) {
+                    legacy_solid_mask_.sync_to_stream(lfs::core::getCurrentCUDAStream());
+                    solid_override = legacy_solid_mask_;
+                }
                 const auto penalty = losses::fuse_mask_opacity_penalty(
                     mask_preprocess_workspace_,
                     alpha_2d,
@@ -468,7 +481,9 @@ namespace lfs::training {
                     opt_params.mask_opacity_penalty_power,
                     opt_params.mask_opacity_penalty_weight,
                     mode == param::MaskMode::SegmentAndIgnore,
-                    opt_params.bg_mode == param::BackgroundMode::Skybox);
+                    opt_params.bg_mode == param::BackgroundMode::Skybox,
+                    solid_scale,
+                    solid_override);
                 grad_alpha = penalty.grad_alpha;
                 loss = loss + penalty.loss;
                 mask_regularization_loss = penalty.loss;
@@ -928,12 +943,13 @@ namespace lfs::training {
                     (step_params.mask_mode == lfs::core::param::MaskMode::Segment ||
                      step_params.mask_mode == lfs::core::param::MaskMode::SegmentAndIgnore) &&
                     (cam->has_mask() || (step_params.use_alpha_as_mask && cam->has_alpha()));
-                constexpr int kSegSkyNullStartIter = 1500;
-                constexpr int kSegSkyNullEndIter = 4500;
+                const int total_iters = std::max(1, static_cast<int>(step_params.resolved_total_iterations()));
+                const int seg_start = std::max(1, total_iters / 20);
+                const int seg_end = std::max(seg_start + 1, (total_iters * 3) / 20);
                 const float sky_null_ramp = has_segment_sky_mask
                                                 ? std::clamp(
-                                                      static_cast<float>(iter - kSegSkyNullStartIter) /
-                                                          (kSegSkyNullEndIter - kSegSkyNullStartIter),
+                                                      static_cast<float>(iter - seg_start) /
+                                                          static_cast<float>(seg_end - seg_start),
                                                       0.0f, 1.0f)
                                                 : vis_ramp;
                 const float gut_sky_nullspace_weight =
@@ -2244,14 +2260,63 @@ namespace lfs::training {
                                 step_params.mask_mode == lfs::core::param::MaskMode::SegmentAndIgnore) {
                                 // The pipelined loader returns normalized Float32 masks;
                                 // Camera masks retain their raw UInt8 band levels.
+                                const bool mask_is_byte =
+                                    mask_tile.dtype() == lfs::core::DataType::UInt8 ||
+                                    mask_tile.dtype() == lfs::core::DataType::Bool;
                                 const float keep_min =
-                                    (mask_tile.dtype() == lfs::core::DataType::UInt8 ||
-                                     mask_tile.dtype() == lfs::core::DataType::Bool)
-                                        ? 250.0f
+                                    mask_is_byte
+                                        ? static_cast<float>(lfs::training::kernels::kMaskKeepByteMin)
                                         : lfs::training::kernels::kMaskKeepMin;
                                 const auto mask_for_error =
                                     mask_tile.gt(keep_min).to(lfs::core::DataType::Float32);
                                 tile_error_map.mul_(mask_for_error);
+
+                                if (step_params.bg_mode == lfs::core::param::BackgroundMode::Skybox &&
+                                    !(skybox_ && skybox_->is_closed_black()) &&
+                                    step_params.mask_opacity_penalty_weight > 0.0f &&
+                                    output.alpha.is_valid()) {
+                                    lfs::core::Tensor alpha_2d =
+                                        (output.alpha.ndim() == 3 && output.alpha.shape()[0] == 1)
+                                            ? output.alpha.squeeze(0)
+                                            : output.alpha;
+                                    lfs::core::Tensor mask_2d =
+                                        (mask_tile.ndim() == 3 && mask_tile.shape()[0] == 1)
+                                            ? mask_tile.squeeze(0)
+                                            : mask_tile;
+                                    if (!tile_error_map.is_contiguous())
+                                        tile_error_map = tile_error_map.contiguous();
+                                    if (alpha_2d.ndim() == 2 && mask_2d.ndim() == 2 &&
+                                        alpha_2d.shape() == tile_error_map.shape() &&
+                                        mask_2d.shape() == tile_error_map.shape()) {
+                                        const cudaStream_t err_stream = tile_error_map.stream();
+                                        alpha_2d = alpha_2d.is_contiguous() ? alpha_2d : alpha_2d.contiguous();
+                                        mask_2d = mask_2d.is_contiguous() ? mask_2d : mask_2d.contiguous();
+                                        alpha_2d.sync_to_stream(err_stream);
+                                        mask_2d.sync_to_stream(err_stream);
+                                        const uint8_t* solid_override_ptr = nullptr;
+                                        if (!mask_solid_band_authored_ && legacy_solid_mask_.is_valid() &&
+                                            legacy_solid_mask_.shape() == tile_error_map.shape()) {
+                                            legacy_solid_mask_.sync_to_stream(err_stream);
+                                            solid_override_ptr = legacy_solid_mask_.ptr<uint8_t>();
+                                        }
+                                        constexpr float kSolidAlphaErrorBoost = 0.5f;
+                                        if (mask_2d.dtype() == lfs::core::DataType::Float32) {
+                                            lfs::training::kernels::launch_add_solid_alpha_error_f32(
+                                                alpha_2d.ptr<float>(), mask_2d.ptr<float>(), solid_override_ptr,
+                                                tile_error_map.ptr<float>(),
+                                                static_cast<int>(tile_error_map.shape()[0]),
+                                                static_cast<int>(tile_error_map.shape()[1]),
+                                                kSolidAlphaErrorBoost, err_stream);
+                                        } else {
+                                            lfs::training::kernels::launch_add_solid_alpha_error_u8(
+                                                alpha_2d.ptr<float>(), mask_2d.ptr<uint8_t>(), solid_override_ptr,
+                                                tile_error_map.ptr<float>(),
+                                                static_cast<int>(tile_error_map.shape()[0]),
+                                                static_cast<int>(tile_error_map.shape()[1]),
+                                                kSolidAlphaErrorBoost, err_stream);
+                                        }
+                                    }
+                                }
                             }
 
                             if (use_mask &&
@@ -2529,6 +2594,7 @@ namespace lfs::training {
                                             mask_contig.sync_to_stream(gsplat_ctx->stream);
                                             sky_elig.mask_segment_and_ignore =
                                                 step_params.mask_mode == lfs::core::param::MaskMode::SegmentAndIgnore;
+                                            sky_elig.mask_solid_band_authored = mask_solid_band_authored_;
                                             if (mask_contig.dtype() == lfs::core::DataType::Float32) {
                                                 sky_elig.mask_f32 = mask_contig.ptr<float>();
                                             } else if (mask_contig.dtype() == lfs::core::DataType::UInt8 ||
@@ -2536,15 +2602,6 @@ namespace lfs::training {
                                                 sky_elig.mask_u8 = mask_contig.ptr<uint8_t>();
                                             }
                                         }
-                                    }
-                                    if (skybox_sky_like_kept_valid_ && skybox_sky_like_kept_mask_.is_valid() &&
-                                        skybox_sky_like_kept_mask_.device() == lfs::core::Device::CUDA &&
-                                        skybox_sky_like_kept_mask_.dtype() == lfs::core::DataType::UInt8 &&
-                                        skybox_sky_like_kept_mask_.is_contiguous() &&
-                                        static_cast<int>(skybox_sky_like_kept_mask_.shape()[0]) == output.height &&
-                                        static_cast<int>(skybox_sky_like_kept_mask_.shape()[1]) == output.width) {
-                                        skybox_sky_like_kept_mask_.sync_to_stream(gsplat_ctx->stream);
-                                        sky_elig.sky_like_kept = skybox_sky_like_kept_mask_.ptr<uint8_t>();
                                     }
                                     lfs::core::Tensor depth_contig;
                                     if (sky_elig.mask_f32 == nullptr && sky_elig.mask_u8 == nullptr &&

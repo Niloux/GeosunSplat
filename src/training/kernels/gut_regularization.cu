@@ -35,7 +35,7 @@ namespace lfs::training::kernels {
             if (inputs.mask_u8 != nullptr) {
                 const uint8_t v = inputs.mask_u8[px_idx];
                 if (inputs.mask_segment_and_ignore)
-                    return v >= 128 && v <= 250;
+                    return v >= kMaskSegmentByteMin && v <= kMaskKeepByteMin;
                 return v == 0;
             }
             if (inputs.mask_f32 != nullptr) {
@@ -44,6 +44,17 @@ namespace lfs::training::kernels {
                     return v >= kMaskSegmentMin && v <= kMaskKeepMin;
                 return v < 0.5f;
             }
+            return false;
+        }
+
+        __device__ __forceinline__ bool pixel_is_solid_keep(
+            const GutSkyEligibilityInputs& inputs, const size_t px_idx) {
+            if (!inputs.mask_segment_and_ignore || !inputs.mask_solid_band_authored)
+                return false;
+            if (inputs.mask_u8 != nullptr)
+                return inputs.mask_u8[px_idx] > kMaskSolidByteMin;
+            if (inputs.mask_f32 != nullptr)
+                return inputs.mask_f32[px_idx] > kMaskSolidMin;
             return false;
         }
 
@@ -69,10 +80,9 @@ namespace lfs::training::kernels {
                 const int py = min(max(static_cast<int>(floorf(means2d[2 * i + 1])), 0), inputs.height - 1);
                 const size_t px_idx = static_cast<size_t>(py) * static_cast<size_t>(inputs.width) +
                                       static_cast<size_t>(px);
-                const bool sky_px =
-                    pixel_is_semantic_sky(inputs, px_idx) ||
-                    (inputs.sky_like_kept != nullptr && inputs.sky_like_kept[px_idx] != 0u);
-                eligible = sky_px || outside_cropbox;
+                const bool sky_px = pixel_is_semantic_sky(inputs, px_idx);
+                const bool solid_px = pixel_is_solid_keep(inputs, px_idx);
+                eligible = sky_px || (outside_cropbox && !solid_px);
             } else {
                 eligible = true;
                 if (inputs.has_cropbox && !outside_cropbox) {
@@ -188,8 +198,10 @@ namespace lfs::training::kernels {
                     }
                     if (in_sky_support) {
                         float bg[3];
-                        lfs::core::eval_skybox_sh_rgb_raw(
-                            s_sky_coeffs, sky_nullspace.sky_sh_degree, dx, dy, dz, bg);
+                        lfs::core::eval_skybox_rgb_raw(
+                            s_sky_coeffs, sky_nullspace.sky_sh_degree,
+                            sky_nullspace.sky_cubemap, sky_nullspace.sky_cubemap_res,
+                            dx, dy, dz, bg);
                         const float bg_norm2 = bg[0] * bg[0] + bg[1] * bg[1] + bg[2] * bg[2];
                         if (bg_norm2 > 0.02f) {
                             constexpr float kSh0 = 0.28209479177387814f;
@@ -203,7 +215,7 @@ namespace lfs::training::kernels {
                             constexpr float kInvTwoSigmaSq = 1.0f / (2.0f * 0.12f * 0.12f);
                             const float match = expf(-(dr * dr + dg * dg + db * db) * kInvTwoSigmaSq);
                             const float op_factor =
-                                sky_nullspace.linear_opacity_grad ? (1.0f - opacity) : (opacity * (1.0f - opacity));
+                                sky_nullspace.linear_opacity_grad ? opacity : (opacity * (1.0f - opacity));
                             op_grad += sky_nullspace.weight * vis_w * match * op_factor;
                         }
                     }

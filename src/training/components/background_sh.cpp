@@ -210,6 +210,7 @@ namespace lfs::training {
             std::vector<SkyMaskBinRecord> sky_mask_bins;
             std::vector<float> val_samples;
             bool valid = false;
+            bool has_transition_mask_band = false;
         };
 
         template <typename T>
@@ -307,6 +308,8 @@ namespace lfs::training {
                     const uint8_t mv = mask_u8 != nullptr ? mask_u8[px_idx] : 255;
                     if (mask_u8 != nullptr && mv < 128)
                         continue;
+                    if (mask_u8 != nullptr && mv > 160 && mv <= 224)
+                        summary.has_transition_mask_band = true;
                     const glm::dvec3 w = glm::normalize(glm::dvec3(
                         r_w2c[0] * cam_dir[0] + r_w2c[3] * cam_dir[1] + r_w2c[6] * cam_dir[2],
                         r_w2c[1] * cam_dir[0] + r_w2c[4] * cam_dir[1] + r_w2c[7] * cam_dir[2],
@@ -345,7 +348,7 @@ namespace lfs::training {
                         ++cnt_s[bidx];
                         sum_s[bidx] += rgb;
                     }
-                    if (mask_u8 != nullptr && mv <= 250) {
+                    if (mask_u8 != nullptr && mv <= 160) {
                         ++cnt_sky[bidx];
                         sum_sky[bidx] += rgb;
                         if (x >= 1 && x + 1 < width && y >= 1 && y + 1 < height) {
@@ -354,7 +357,7 @@ namespace lfs::training {
                                 for (int dx = -1; dx <= 1; ++dx) {
                                     const uint8_t nmv = mask_u8[static_cast<size_t>(y + dy) * static_cast<size_t>(width) +
                                                                 static_cast<size_t>(x + dx)];
-                                    if (nmv < 128 || nmv > 250) {
+                                    if (nmv < 128 || nmv > 160) {
                                         all_sky = false;
                                         break;
                                     }
@@ -485,6 +488,8 @@ namespace lfs::training {
             for (const auto& s : summaries) {
                 if (!s.valid)
                     continue;
+                if (s.has_transition_mask_band)
+                    result.summary.has_transition_mask_band = true;
                 ++result.summary.views_used;
                 val_samples.insert(val_samples.end(), s.val_samples.begin(), s.val_samples.end());
                 for (const int b : s.obs_bins)
@@ -851,8 +856,7 @@ namespace lfs::training {
             contiguous = m.is_contiguous() ? m : m.contiguous();
             contiguous.sync_to_stream(stream);
             kernels::BackgroundShMask result{
-                .segment_and_ignore = mask->segment_and_ignore,
-                .sky_boundary_radius = std::max(mask->sky_boundary_radius, 0)};
+                .segment_and_ignore = mask->segment_and_ignore};
             if (contiguous.dtype() == DataType::Float32)
                 result.mask_f32 = contiguous.ptr<float>();
             else
@@ -1264,144 +1268,27 @@ namespace lfs::training {
                                               use_cube ? cubemap_res_ : 0);
     }
 
-    void BackgroundSH::apply_kept_background(
+    void BackgroundSH::build_lower_hemisphere_solid_mask(
         const lfs::core::Camera& camera,
-        Tensor& sky_bg_inout,
         const BackgroundSHMask& mask,
-        const Tensor& kept_background,
-        const Tensor& target_image,
-        const Tensor& expected_sky_photo,
-        const float sky_match_rms_threshold,
-        const float sky_min_elevation_sin,
-        Tensor* sky_like_kept_out,
-        const BackgroundSHDepthPrior* depth_prior) const {
+        Tensor& out,
+        const float max_el_sin) const {
         const auto view = sky_camera(camera);
         const auto height = static_cast<size_t>(view.height);
         const auto width = static_cast<size_t>(view.width);
-        const lfs::core::TensorShape shape{3, height, width};
+        const lfs::core::TensorShape shape{height, width};
         const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
-        LFS_ASSERT_MSG(sky_bg_inout.is_valid() && sky_bg_inout.device() == Device::CUDA &&
-                           sky_bg_inout.shape() == shape && sky_bg_inout.dtype() == DataType::Float32 &&
-                           sky_bg_inout.is_contiguous(),
-                       "apply_kept_background needs a contiguous CUDA [3, H, W] Float32 sky buffer");
-        make_home(sky_bg_inout, stream);
+        if (!out.is_valid() || out.device() != Device::CUDA || out.shape() != shape ||
+            out.dtype() != DataType::UInt8 || !out.is_contiguous()) {
+            out = Tensor::empty(shape, Device::CUDA, DataType::UInt8);
+        }
+        make_home(out, stream);
         camera.world_view_transform().sync_to_stream(stream);
-
         Tensor mask_storage;
         const auto kernel_mask = sky_mask(&mask, height, width, mask_storage, stream);
-        Tensor kept;
-        if (kernel_mask.mask_f32 || kernel_mask.mask_u8) {
-            LFS_ASSERT_MSG(kept_background.is_valid() && kept_background.device() == Device::CUDA &&
-                               kept_background.shape() == shape && kept_background.dtype() == DataType::Float32,
-                           "a masked sky needs a CUDA [3, H, W] Float32 background for its kept pixels");
-            kept = contiguous_on(kept_background, stream);
-        }
-
-        Tensor target_storage;
-        Tensor expected_storage;
-        Tensor depth_storage;
-        Tensor normal_storage;
-        const auto frame = build_up_frame({up_axis_[0], up_axis_[1], up_axis_[2]});
-        kernels::BackgroundShSkyGate sky_gate{
-            .sky_e1 = {static_cast<float>(frame.e1.x), static_cast<float>(frame.e1.y), static_cast<float>(frame.e1.z)},
-            .sky_e2 = {static_cast<float>(frame.e2.x), static_cast<float>(frame.e2.y), static_cast<float>(frame.e2.z)},
-            .sky_up = {up_axis_[0], up_axis_[1], up_axis_[2]},
-            .min_elevation_sin = sky_min_elevation_sin,
-            .rms_threshold = sky_match_rms_threshold};
-
-        if (kernel_mask.mask_f32 != nullptr || kernel_mask.mask_u8 != nullptr) {
-            const int tile_size = std::max(16, std::min(view.width, view.height) / 64);
-            const int tile_w = (view.width + tile_size - 1) / tile_size;
-            const int tile_h = (view.height + tile_size - 1) / tile_size;
-            const lfs::core::TensorShape tile_shape{static_cast<size_t>(tile_h), static_cast<size_t>(tile_w)};
-            if (!sky_tile_mask_.is_valid() || sky_tile_mask_.device() != Device::CUDA ||
-                sky_tile_mask_.dtype() != DataType::UInt8 || sky_tile_mask_.shape() != tile_shape ||
-                !sky_tile_mask_.is_contiguous()) {
-                sky_tile_mask_ = Tensor::empty(tile_shape, Device::CUDA, DataType::UInt8);
-            }
-            make_home(sky_tile_mask_, stream);
-            kernels::launch_build_sky_tile_mask(
-                kernel_mask, view.width, view.height, tile_size, sky_tile_mask_.ptr<uint8_t>(), stream);
-            sky_gate.sky_tile_mask = sky_tile_mask_.ptr<uint8_t>();
-            sky_gate.sky_tile_size = tile_size;
-            sky_gate.sky_tile_width = tile_w;
-            sky_gate.sky_tile_height = tile_h;
-        }
-
-        if (sky_support_.is_valid() &&
-            sky_support_.device() == Device::CUDA &&
-            sky_support_.dtype() == DataType::UInt8 &&
-            sky_support_.is_contiguous() &&
-            sky_support_.shape() ==
-                lfs::core::TensorShape{static_cast<size_t>(kParallaxElBins), static_cast<size_t>(kParallaxAzBins)}) {
-            sky_support_.sync_to_stream(stream);
-            sky_gate.sky_support = sky_support_.ptr<uint8_t>();
-        }
-
-        if (depth_prior != nullptr && depth_prior->depth.is_valid() && depth_prior->depth.numel() > 0 &&
-            depth_prior->depth.dtype() == DataType::Float32) {
-            Tensor d = depth_prior->depth;
-            if (d.ndim() == 3 && d.shape()[0] == 1)
-                d = d.squeeze(0);
-            if (d.ndim() == 2 && d.shape()[0] > 0 && d.shape()[1] > 0) {
-                if (d.device() != Device::CUDA)
-                    d = d.cuda();
-                depth_storage = contiguous_on(d, stream);
-                sky_gate.depth_prior = depth_storage.ptr<float>();
-                sky_gate.depth_height = static_cast<int>(depth_storage.shape()[0]);
-                sky_gate.depth_width = static_cast<int>(depth_storage.shape()[1]);
-                sky_gate.depth_min_valid = depth_prior->metric_ssi ? 0.018f : 1e-6f;
-                sky_gate.depth_scale = depth_prior->scale;
-                sky_gate.depth_shift = depth_prior->shift;
-            }
-        }
-
-        if (depth_prior != nullptr && depth_prior->normal.is_valid() && depth_prior->normal.numel() > 0 &&
-            depth_prior->normal.dtype() == DataType::Float32 && depth_prior->normal.ndim() == 3 &&
-            depth_prior->normal.shape()[0] == 3 && depth_prior->normal.shape()[1] > 0 &&
-            depth_prior->normal.shape()[2] > 0) {
-            Tensor nrm = depth_prior->normal;
-            if (nrm.device() != Device::CUDA)
-                nrm = nrm.cuda();
-            normal_storage = contiguous_on(nrm, stream);
-            sky_gate.normal_prior = normal_storage.ptr<float>();
-            sky_gate.normal_height = static_cast<int>(normal_storage.shape()[1]);
-            sky_gate.normal_width = static_cast<int>(normal_storage.shape()[2]);
-        }
-
-        if (sky_like_kept_out != nullptr) {
-            const lfs::core::TensorShape mask_shape{height, width};
-            if (!sky_like_kept_out->is_valid() || sky_like_kept_out->device() != Device::CUDA ||
-                sky_like_kept_out->shape() != mask_shape || sky_like_kept_out->dtype() != DataType::UInt8 ||
-                !sky_like_kept_out->is_contiguous()) {
-                *sky_like_kept_out = Tensor::empty(mask_shape, Device::CUDA, DataType::UInt8);
-            }
-            make_home(*sky_like_kept_out, stream);
-            sky_gate.sky_like_kept_out = sky_like_kept_out->ptr<uint8_t>();
-        }
-
-        if (sky_match_rms_threshold > 0.0f && target_image.is_valid() &&
-            target_image.device() == Device::CUDA && target_image.ndim() == 3 &&
-            target_image.shape()[0] >= 3 && target_image.shape()[1] == height &&
-            target_image.shape()[2] == width &&
-            (target_image.dtype() == DataType::Float32 || target_image.dtype() == DataType::UInt8)) {
-            const Tensor rgb = target_image.shape()[0] == 3 ? target_image : target_image.slice(0, 0, 3);
-            target_storage = contiguous_on(rgb, stream);
-            if (target_storage.dtype() == DataType::Float32)
-                sky_gate.target_image_f32 = target_storage.ptr<float>();
-            else
-                sky_gate.target_image_u8 = target_storage.ptr<uint8_t>();
-        }
-
-        if (expected_sky_photo.is_valid() && expected_sky_photo.device() == Device::CUDA &&
-            expected_sky_photo.shape() == shape && expected_sky_photo.dtype() == DataType::Float32) {
-            expected_storage = contiguous_on(expected_sky_photo, stream);
-            sky_gate.expected_sky_photo = expected_storage.ptr<float>();
-        }
-
-        kernels::launch_background_sh_apply_kept_mask(
-            view, kernel_mask, kept.is_valid() ? kept.ptr<float>() : nullptr, sky_gate,
-            sky_bg_inout.ptr<float>(), stream);
+        kernels::launch_background_sh_lower_hemisphere_solid_mask(
+            view, kernel_mask, up_axis_[0], up_axis_[1], up_axis_[2], max_el_sin,
+            out.ptr<uint8_t>(), stream);
     }
 
     void BackgroundSH::backward(const lfs::core::Camera& camera, const Tensor& grad_image, const Tensor& alpha,
@@ -1577,7 +1464,6 @@ namespace lfs::training {
         up_axis_ = kDefaultUpAxis;
         y_sphere_ = build_sphere_floor_basis(degree_, up_axis_);
         sky_support_ = {};
-        sky_tile_mask_ = {};
         step_ = 0;
         closed_black_ = false;
     }

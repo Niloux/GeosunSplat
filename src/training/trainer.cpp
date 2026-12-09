@@ -703,8 +703,7 @@ namespace lfs::training {
         normal_target_grad_ = {};
         camera_mean_luma_.clear();
         skybox_bg_buffer_ = {};
-        skybox_sky_like_kept_mask_ = {};
-        skybox_sky_like_kept_valid_ = false;
+        legacy_solid_mask_ = {};
         eval_skybox_bg_buffer_ = {};
         skybox_black_bg_ = {};
         clearBackgroundImageCache();
@@ -829,8 +828,8 @@ namespace lfs::training {
         skybox_.reset();
         clear_skybox_snapshot();
         skybox_bg_buffer_ = {};
-        skybox_sky_like_kept_mask_ = {};
-        skybox_sky_like_kept_valid_ = false;
+        legacy_solid_mask_ = {};
+        mask_solid_band_authored_ = false;
         eval_skybox_bg_buffer_ = {};
         skybox_black_bg_ = {};
         ppisp_exif_exposure_mean_.reset();
@@ -2454,6 +2453,15 @@ namespace lfs::training {
 
             photometric_weights_.load(params_.dataset.data_path, train_dataset_->get_cameras());
 
+            mask_solid_band_authored_ = false;
+            if (!params_.dataset.data_path.empty()) {
+                if (const auto bundle = lfs::io::read_scene_bundle_cached(params_.dataset.data_path / "scene.dat");
+                    bundle && *bundle) {
+                    mask_solid_band_authored_ =
+                        ((*bundle)->flags & lfs::io::SceneBundle::kFlagHasSolidMaskBand) != 0;
+                }
+            }
+
             if (params_.optimization.bg_mode == lfs::core::param::BackgroundMode::Skybox) {
                 auto& sky = ensure_skybox();
                 if (!params_.resume_checkpoint.has_value() && train_dataset_) {
@@ -2463,12 +2471,13 @@ namespace lfs::training {
                             : (params_.optimization.mask_mode == lfs::core::param::MaskMode::Segment
                                    ? SkyPriorMaskMode::Segment
                                    : SkyPriorMaskMode::None);
-                    sky.fit_parallax_prior(
+                    const auto summary = sky.fit_parallax_prior(
                         train_dataset_->get_cameras(),
                         prior_mode,
                         params_.optimization.use_alpha_as_mask,
                         params_.optimization.invert_masks,
                         params_.optimization.mask_threshold);
+                    mask_solid_band_authored_ = mask_solid_band_authored_ || summary.has_transition_mask_band;
                 }
                 publish_skybox_snapshot();
             }
@@ -3069,8 +3078,8 @@ namespace lfs::training {
         skybox_.reset();
         clear_skybox_snapshot();
         skybox_bg_buffer_ = {};
-        skybox_sky_like_kept_mask_ = {};
-        skybox_sky_like_kept_valid_ = false;
+        legacy_solid_mask_ = {};
+        mask_solid_band_authored_ = false;
         eval_skybox_bg_buffer_ = {};
         skybox_black_bg_ = {};
         ppisp_exif_exposure_mean_.reset();
@@ -3205,12 +3214,13 @@ namespace lfs::training {
                     : (params.optimization.mask_mode == lfs::core::param::MaskMode::Segment
                            ? SkyPriorMaskMode::Segment
                            : SkyPriorMaskMode::None);
-            new_skybox->fit_parallax_prior(
+            const auto summary = new_skybox->fit_parallax_prior(
                 train_dataset_->get_cameras(),
                 prior_mode,
                 params.optimization.use_alpha_as_mask,
                 params.optimization.invert_masks,
                 params.optimization.mask_threshold);
+            mask_solid_band_authored_ = mask_solid_band_authored_ || summary.has_transition_mask_band;
         }
 
         // Metrics render under render_mutex_ shared and read background_ directly.
@@ -3231,8 +3241,7 @@ namespace lfs::training {
             publish_skybox_snapshot();
         } else {
             skybox_bg_buffer_ = {};
-            skybox_sky_like_kept_mask_ = {};
-            skybox_sky_like_kept_valid_ = false;
+            legacy_solid_mask_ = {};
             eval_skybox_bg_buffer_ = {};
         }
         const bool bg_mode_is_image =
@@ -4667,8 +4676,7 @@ namespace lfs::training {
             calibration_correction_.reset();
         if (params_.optimization.bg_mode != lfs::core::param::BackgroundMode::Skybox) {
             skybox_bg_buffer_ = {};
-            skybox_sky_like_kept_mask_ = {};
-            skybox_sky_like_kept_valid_ = false;
+            legacy_solid_mask_ = {};
             eval_skybox_bg_buffer_ = {};
             if (skybox_ && skybox_->step_count() > 0) {
                 publish_skybox_snapshot();

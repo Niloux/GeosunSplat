@@ -43,9 +43,9 @@ namespace lfs::training {
     }
 
     /// Classify a decoded mask to a UInt8 {0,1} keep mask.
-    /// UInt8/Bool carry authored 0..255 samples (keep = value > 250).
+    /// UInt8/Bool carry authored 0..255 samples (keep = value > 160).
     /// Float32 is the pipelined-loader domain [0,1] (keep = value > kMaskKeepMin).
-    /// Never compare normalized floats against 250.
+    /// Never compare normalized floats against 160.
     [[nodiscard]] lfs::core::Tensor classify_keep_mask_for_metrics(const lfs::core::Tensor& mask);
 
     /// Batch-eval mask loader used by MetricsEvaluator::load_eval_mask.

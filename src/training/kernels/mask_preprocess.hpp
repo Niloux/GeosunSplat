@@ -14,14 +14,21 @@ namespace lfs::training::kernels {
     /// the pipelined loader and by Camera::load_and_get_mask(binarize=false).
     /// UInt8 masks still carry 0..255 samples and are normalized by the fused kernels.
     ///
-    ///   value > 250       → keep    (photometric weight 1, no opacity penalty)
-    ///   128 ≤ value ≤ 250 → segment (opacity penalty, no photometric weight)
-    ///   value < 128       → ignore  (no loss at all)
+    ///   value > 224       → solid keep      (photometric weight 1, solid alpha→1 barrier)
+    ///   160 < value ≤ 224 → transition keep (photometric weight 1, no opacity penalty)
+    ///   128 ≤ value ≤ 160 → sky / segment   (opacity penalty→0, no photometric weight)
+    ///   value < 128       → ignore          (no loss at all)
     ///
     /// Midpoints between adjacent eight-bit levels preserve their classification
     /// despite floating-point error in the normalization by 255.
-    inline constexpr float kMaskKeepMin = 250.5f / 255.0f;
+    inline constexpr uint8_t kMaskSegmentByteMin = 128;
+    inline constexpr uint8_t kMaskKeepByteMin = 160;
+    inline constexpr uint8_t kMaskSolidByteMin = 224;
+    inline constexpr uint8_t kMaskTransitionByte = 192;
+    inline constexpr float kMaskKeepMin = 160.5f / 255.0f;
     inline constexpr float kMaskSegmentMin = 127.5f / 255.0f;
+    inline constexpr float kMaskSolidMin = 224.5f / 255.0f;
+    inline constexpr float kMaskTransitionValue = 192.0f / 255.0f;
 
     /// Photometric mask weight modes for the fused preprocess kernel.
     /// BinaryGt0: weight = (mask > 0)  — Segment / Ignore after binarize
@@ -86,9 +93,10 @@ namespace lfs::training::kernels {
     /// Fuse band remap + (1-mask)^power + opacity penalty loss/grad into one pass.
     /// When `log_barrier` is false, penalizes linear `alpha`; when true, applies a
     /// C1 clamped convex barrier `-log(1 - alpha)` (clamped at 1 - 0.05, max slope 20).
-    /// Writes grad_alpha[i] = effective_weight[i] * dval * (scale / n)
-    /// and loss_out[0] = mean(val * effective_weight) * scale
-    /// where effective_weight = penalty_weight * (roi or 1).
+    /// When `solid_scale > 0` in SegmentAndIgnore mode, also applies a symmetric
+    /// C1 clamped barrier `-log(alpha)` (clamped at 0.05, max slope -20) on solid keep
+    /// pixels (`> 224` or `solid_override_mask[i] != 0`).
+    /// Writes grad_alpha[i] and loss_out[0] (sum of sky + solid terms over n pixels).
     /// Uses two-stage block reduce via `reduce_temp` (≥ min(num_blocks, 1024) floats).
     void launch_fuse_mask_opacity_penalty_u8(
         const float* alpha,
@@ -103,7 +111,9 @@ namespace lfs::training::kernels {
         float scale,
         MaskOpacityMode mode,
         cudaStream_t stream = nullptr,
-        bool log_barrier = false);
+        bool log_barrier = false,
+        float solid_scale = 0.0f,
+        const uint8_t* solid_override_mask = nullptr);
 
     void launch_fuse_mask_opacity_penalty_f32(
         const float* alpha,
@@ -118,7 +128,31 @@ namespace lfs::training::kernels {
         float scale,
         MaskOpacityMode mode,
         cudaStream_t stream = nullptr,
-        bool log_barrier = false);
+        bool log_barrier = false,
+        float solid_scale = 0.0f,
+        const uint8_t* solid_override_mask = nullptr);
+
+    /// Add `boost * max(0, 1 - alpha)` onto `error_map` for solid keep pixels
+    /// (`> 224` or `solid_override_mask[i] != 0`) so alpha holes trigger MRNF densification.
+    void launch_add_solid_alpha_error_u8(
+        const float* alpha,
+        const uint8_t* mask,
+        const uint8_t* solid_override_mask, // nullable
+        float* error_map,
+        int H,
+        int W,
+        float boost,
+        cudaStream_t stream = nullptr);
+
+    void launch_add_solid_alpha_error_f32(
+        const float* alpha,
+        const float* mask,
+        const uint8_t* solid_override_mask, // nullable
+        float* error_map,
+        int H,
+        int W,
+        float boost,
+        cudaStream_t stream = nullptr);
 
     /// Fuse AlphaConsistent path: abs/sign of (alpha - mask_as_float), optional ROI,
     /// mean * weight → loss, grad_alpha = sign * (weight / n) * roi.

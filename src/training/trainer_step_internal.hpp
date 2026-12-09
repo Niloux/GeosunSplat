@@ -44,6 +44,7 @@
 #include "diagnostics/vram_profiler.hpp"
 #include "io/cache_image_loader.hpp"
 #include "io/filesystem_utils.hpp"
+#include "io/scene_bundle.hpp"
 #include "kernels/densification_kernels.hpp"
 #include "kernels/image_kernels.hpp"
 #include "las_prior_sidecar.hpp"
