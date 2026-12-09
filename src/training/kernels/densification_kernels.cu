@@ -923,6 +923,107 @@ namespace lfs::training::kernels {
     }
 
     namespace {
+        __global__ void accumulate_culled_front_screen_share_kernel(
+            const float* __restrict__ means,
+            const float* __restrict__ log_scales,
+            const float* __restrict__ raw_opacities,
+            const float* __restrict__ quats,
+            const float* __restrict__ viewmat,
+            const float* __restrict__ cam_pos,
+            const bool is_fisheye_or_wide,
+            const float tan_half_fov_x,
+            const float tan_half_fov_y,
+            const float limit,
+            float* __restrict__ shares,
+            const size_t n) {
+            const size_t dst = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+            if (dst >= n || shares[dst] >= 1.0f)
+                return;
+
+            const float sx = log_scales[dst * 3 + 0];
+            const float sy = log_scales[dst * 3 + 1];
+            const float sz = log_scales[dst * 3 + 2];
+            const float max_log = fmaxf(sx, fmaxf(sy, sz));
+
+            const float mx = means[dst * 3 + 0];
+            const float my = means[dst * 3 + 1];
+            const float mz = means[dst * 3 + 2];
+            const float cx = cam_pos[0];
+            const float cy = cam_pos[1];
+            const float cz = cam_pos[2];
+            const float dx = mx - cx;
+            const float dy = my - cy;
+            const float dz = mz - cz;
+            const float d2 = dx * dx + dy * dy + dz * dz;
+
+            constexpr float kMaxExtend = 3.33f;
+            const float k_ratio = (2.0f * limit) / (1.0f + limit * limit);
+            const float r_hi = expf(max_log) * kMaxExtend;
+            if (!(r_hi * r_hi > (k_ratio * k_ratio) * d2))
+                return;
+
+            if (quats != nullptr) {
+                const float q0 = quats[dst * 4 + 0];
+                const float q1 = quats[dst * 4 + 1];
+                const float q2 = quats[dst * 4 + 2];
+                const float q3 = quats[dst * 4 + 3];
+                const float qn2 = q0 * q0 + q1 * q1 + q2 * q2 + q3 * q3;
+                if (!(qn2 >= 1e-8f) || !isfinite(qn2))
+                    return;
+            }
+
+            const float raw_op = raw_opacities[dst];
+            if (1.0f / (1.0f + expf(-raw_op)) < (1.0f / 255.0f))
+                return;
+
+            const float zc = viewmat[8] * mx + viewmat[9] * my + viewmat[10] * mz + viewmat[11];
+            if (!(zc > 0.01f))
+                return;
+
+            if (!is_fisheye_or_wide) {
+                const float xc = viewmat[0] * mx + viewmat[1] * my + viewmat[2] * mz + viewmat[3];
+                const float yc = viewmat[4] * mx + viewmat[5] * my + viewmat[6] * mz + viewmat[7];
+                if (fabsf(xc) > zc * tan_half_fov_x * 1.15f ||
+                    fabsf(yc) > zc * tan_half_fov_y * 1.15f)
+                    return;
+            }
+
+            const float share = lfs::training::gaussian_screen_share(
+                mx, my, mz, cx, cy, cz, sx, sy, sz, raw_op);
+            if (share > limit) {
+                shares[dst] = fmaxf(shares[dst], share);
+            }
+        }
+    } // namespace
+
+    void launch_accumulate_culled_front_screen_share(
+        const float* means,
+        const float* log_scales,
+        const float* raw_opacities,
+        const float* quats,
+        const float* viewmat,
+        const float* cam_pos,
+        const bool is_fisheye_or_wide,
+        const float tan_half_fov_x,
+        const float tan_half_fov_y,
+        const float limit,
+        float* shares,
+        const size_t n,
+        cudaStream_t stream) {
+        if (n == 0 || !(limit > 0.0f) || !(limit < 1.0f) ||
+            means == nullptr || log_scales == nullptr || raw_opacities == nullptr ||
+            viewmat == nullptr || cam_pos == nullptr || shares == nullptr)
+            return;
+        stream = lfs::resolve_stream(stream);
+        constexpr int kBlock = 256;
+        const int blocks = static_cast<int>((n + kBlock - 1) / kBlock);
+        accumulate_culled_front_screen_share_kernel<<<blocks, kBlock, 0, stream>>>(
+            means, log_scales, raw_opacities, quats, viewmat, cam_pos,
+            is_fisheye_or_wide, tan_half_fov_x, tan_half_fov_y, limit, shares, n);
+        LFS_CUDA_LAUNCH_CHECK(stream, "training.densify.accumulate_culled_front_screen_share");
+    }
+
+    namespace {
         __global__ void clip_log_scale_by_screen_share_kernel(
             float* __restrict__ log_scales,
             const float* __restrict__ max_share,
@@ -938,13 +1039,17 @@ namespace lfs::training::kernels {
             const float share = max_share[i];
             if (!(share > limit))
                 return;
-            const float delta = fminf(logf(share / limit), logf(1.5f));
-            float scale[3] = {
-                log_scales[i * 3 + 0],
-                log_scales[i * 3 + 1],
-                log_scales[i * 3 + 2]};
-            const unsigned int axis = get_max_value_index(scale).x;
-            log_scales[i * 3 + axis] -= delta;
+            const float delta = fminf(logf(share / limit), logf(2.0f));
+            const float s0 = log_scales[i * 3 + 0];
+            const float s1 = log_scales[i * 3 + 1];
+            const float s2 = log_scales[i * 3 + 2];
+            const float cap_log = fmaxf(s0, fmaxf(s1, s2)) - delta;
+            if (s0 > cap_log)
+                log_scales[i * 3 + 0] = cap_log;
+            if (s1 > cap_log)
+                log_scales[i * 3 + 1] = cap_log;
+            if (s2 > cap_log)
+                log_scales[i * 3 + 2] = cap_log;
         }
     } // namespace
 
@@ -966,6 +1071,35 @@ namespace lfs::training::kernels {
         clip_log_scale_by_screen_share_kernel<<<blocks, kBlock, 0, stream>>>(
             log_scales, max_share, frozen_mask, frozen_n, limit, n);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.densify.clip_screen_share");
+    }
+
+    namespace {
+        __global__ void decay_screen_share_after_clip_kernel(
+            float* __restrict__ max_share,
+            const float limit,
+            const size_t n) {
+            const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+            if (i >= n)
+                return;
+            const float s = max_share[i];
+            max_share[i] = (s > 2.0f * limit) ? (0.5f * s) : 0.0f;
+        }
+    } // namespace
+
+    void launch_decay_screen_share_after_clip(
+        float* max_share,
+        const float limit,
+        const size_t n,
+        cudaStream_t stream) {
+        if (n == 0 || max_share == nullptr)
+            return;
+        stream = lfs::resolve_stream(stream);
+        const float safe_limit = (limit > 0.0f && limit < 1.0f) ? limit : 1.0f;
+        constexpr int kBlock = 256;
+        const int blocks = static_cast<int>((n + kBlock - 1) / kBlock);
+        decay_screen_share_after_clip_kernel<<<blocks, kBlock, 0, stream>>>(
+            max_share, safe_limit, n);
+        LFS_CUDA_LAUNCH_CHECK(stream, "training.densify.decay_screen_share");
     }
 
 } // namespace lfs::training::kernels

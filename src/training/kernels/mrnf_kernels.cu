@@ -932,4 +932,251 @@ namespace lfs::training::mrnf_strategy {
         LFS_CUDA_LAUNCH_CHECK(s, "training.mrnf.ray_depth_inherit");
     }
 
+    namespace {
+        constexpr int kFreeSpaceK = 10;
+        constexpr int kFreeSpaceThreads = 256;
+    } // namespace
+
+    __global__ void camera_kth_nearest_dist_kernel(
+        const float* __restrict__ cam_pos,
+        const int num_cams,
+        const float* __restrict__ points,
+        const size_t num_pts,
+        float* __restrict__ out_d10) {
+        const int cam_idx = blockIdx.x;
+        if (cam_idx >= num_cams)
+            return;
+
+        const float cx = cam_pos[cam_idx * 3 + 0];
+        const float cy = cam_pos[cam_idx * 3 + 1];
+        const float cz = cam_pos[cam_idx * 3 + 2];
+
+        float local_top[kFreeSpaceK];
+#pragma unroll
+        for (int k = 0; k < kFreeSpaceK; ++k)
+            local_top[k] = 1.0e30f;
+
+        for (size_t i = threadIdx.x; i < num_pts; i += blockDim.x) {
+            const float px = points[i * 3 + 0];
+            const float py = points[i * 3 + 1];
+            const float pz = points[i * 3 + 2];
+            if (!isfinite(px) || !isfinite(py) || !isfinite(pz))
+                continue;
+            const float dx = px - cx;
+            const float dy = py - cy;
+            const float dz = pz - cz;
+            const float d2 = dx * dx + dy * dy + dz * dz;
+            if (d2 <= 1.0e-6f || d2 >= local_top[kFreeSpaceK - 1])
+                continue;
+
+            int pos = kFreeSpaceK - 1;
+            while (pos > 0 && d2 < local_top[pos - 1]) {
+                local_top[pos] = local_top[pos - 1];
+                --pos;
+            }
+            local_top[pos] = d2;
+        }
+
+        __shared__ float s_top[kFreeSpaceThreads][kFreeSpaceK];
+#pragma unroll
+        for (int k = 0; k < kFreeSpaceK; ++k)
+            s_top[threadIdx.x][k] = local_top[k];
+        __syncthreads();
+
+        for (int stride = kFreeSpaceThreads >> 1; stride > 0; stride >>= 1) {
+            if (threadIdx.x < stride) {
+                float merged[kFreeSpaceK];
+                int a = 0;
+                int b = 0;
+                const float* __restrict__ lhs = s_top[threadIdx.x];
+                const float* __restrict__ rhs = s_top[threadIdx.x + stride];
+#pragma unroll
+                for (int k = 0; k < kFreeSpaceK; ++k) {
+                    if (lhs[a] <= rhs[b]) {
+                        merged[k] = lhs[a++];
+                    } else {
+                        merged[k] = rhs[b++];
+                    }
+                }
+#pragma unroll
+                for (int k = 0; k < kFreeSpaceK; ++k)
+                    s_top[threadIdx.x][k] = merged[k];
+            }
+            __syncthreads();
+        }
+
+        if (threadIdx.x == 0) {
+            const float d2 = s_top[0][kFreeSpaceK - 1];
+            out_d10[cam_idx] = (d2 < 1.0e29f) ? sqrtf(d2) : 0.0f;
+        }
+    }
+
+    __global__ void count_points_in_capsules_kernel(
+        const float* __restrict__ capsules,
+        const int num_capsules,
+        const float* __restrict__ points,
+        const size_t num_pts,
+        int* __restrict__ out_counts) {
+        const int cap_idx = blockIdx.x;
+        if (cap_idx >= num_capsules)
+            return;
+
+        const float ax = capsules[cap_idx * 8 + 0];
+        const float ay = capsules[cap_idx * 8 + 1];
+        const float az = capsules[cap_idx * 8 + 2];
+        const float r_sq = capsules[cap_idx * 8 + 3];
+        const float bx = capsules[cap_idx * 8 + 4];
+        const float by = capsules[cap_idx * 8 + 5];
+        const float bz = capsules[cap_idx * 8 + 6];
+        const float abx = bx - ax;
+        const float aby = by - ay;
+        const float abz = bz - az;
+        const float ab_len_sq = abx * abx + aby * aby + abz * abz;
+
+        int local_cnt = 0;
+        for (size_t i = threadIdx.x; i < num_pts; i += blockDim.x) {
+            const float px = points[i * 3 + 0];
+            const float py = points[i * 3 + 1];
+            const float pz = points[i * 3 + 2];
+            if (!isfinite(px) || !isfinite(py) || !isfinite(pz))
+                continue;
+            const float apx = px - ax;
+            const float apy = py - ay;
+            const float apz = pz - az;
+            float t = 0.0f;
+            if (ab_len_sq > 1.0e-12f) {
+                t = fminf(1.0f, fmaxf(0.0f, (apx * abx + apy * aby + apz * abz) / ab_len_sq));
+            }
+            const float dx = apx - t * abx;
+            const float dy = apy - t * aby;
+            const float dz = apz - t * abz;
+            if (dx * dx + dy * dy + dz * dz <= r_sq) {
+                ++local_cnt;
+            }
+        }
+
+        __shared__ int s_cnt[kFreeSpaceThreads];
+        s_cnt[threadIdx.x] = local_cnt;
+        __syncthreads();
+
+        for (int stride = kFreeSpaceThreads >> 1; stride > 0; stride >>= 1) {
+            if (threadIdx.x < stride)
+                s_cnt[threadIdx.x] += s_cnt[threadIdx.x + stride];
+            __syncthreads();
+        }
+        if (threadIdx.x == 0)
+            out_counts[cap_idx] = s_cnt[0];
+    }
+
+    __global__ void mark_camera_free_space_prune_kernel(
+        const float* __restrict__ means,
+        const float* __restrict__ capsules,
+        const int num_capsules,
+        const size_t num_splats,
+        bool* __restrict__ prune_mask) {
+        const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+        const bool active = i < num_splats && !prune_mask[i];
+        float px = 0.0f, py = 0.0f, pz = 0.0f;
+        if (active) {
+            px = means[i * 3 + 0];
+            py = means[i * 3 + 1];
+            pz = means[i * 3 + 2];
+        }
+        bool hit = false;
+
+        constexpr int kTile = 128;
+        __shared__ float4 s_a[kTile];
+        __shared__ float4 s_b[kTile];
+
+        for (int base = 0; base < num_capsules; base += kTile) {
+            const int count = min(kTile, num_capsules - base);
+            if (threadIdx.x < count) {
+                const int c = base + threadIdx.x;
+                s_a[threadIdx.x] = make_float4(
+                    capsules[c * 8 + 0], capsules[c * 8 + 1], capsules[c * 8 + 2], capsules[c * 8 + 3]);
+                s_b[threadIdx.x] = make_float4(
+                    capsules[c * 8 + 4], capsules[c * 8 + 5], capsules[c * 8 + 6], 0.0f);
+            }
+            __syncthreads();
+
+            if (active && !hit) {
+                for (int k = 0; k < count; ++k) {
+                    const float4 a = s_a[k];
+                    const float4 b = s_b[k];
+                    const float abx = b.x - a.x;
+                    const float aby = b.y - a.y;
+                    const float abz = b.z - a.z;
+                    const float ab_len_sq = abx * abx + aby * aby + abz * abz;
+                    const float apx = px - a.x;
+                    const float apy = py - a.y;
+                    const float apz = pz - a.z;
+                    float t = 0.0f;
+                    if (ab_len_sq > 1.0e-12f) {
+                        t = fminf(1.0f, fmaxf(0.0f, (apx * abx + apy * aby + apz * abz) / ab_len_sq));
+                    }
+                    const float dx = apx - t * abx;
+                    const float dy = apy - t * aby;
+                    const float dz = apz - t * abz;
+                    if (dx * dx + dy * dy + dz * dz <= a.w) {
+                        hit = true;
+                        break;
+                    }
+                }
+            }
+            __syncthreads();
+        }
+
+        if (active && hit)
+            prune_mask[i] = true;
+    }
+
+    void launch_camera_kth_nearest_dist(
+        const float* cam_pos,
+        const int num_cams,
+        const float* points,
+        const size_t num_pts,
+        float* out_d10,
+        void* stream) {
+        if (num_cams <= 0 || num_pts == 0)
+            return;
+        LFS_ASSERT(cam_pos != nullptr && points != nullptr && out_d10 != nullptr);
+        cudaStream_t s = resolve_stream(stream);
+        camera_kth_nearest_dist_kernel<<<num_cams, kFreeSpaceThreads, 0, s>>>(
+            cam_pos, num_cams, points, num_pts, out_d10);
+        LFS_CUDA_LAUNCH_CHECK(s, "training.mrnf.camera_kth_nearest_dist");
+    }
+
+    void launch_count_points_in_capsules(
+        const float* capsules,
+        const int num_capsules,
+        const float* points,
+        const size_t num_pts,
+        int* out_counts,
+        void* stream) {
+        if (num_capsules <= 0 || num_pts == 0)
+            return;
+        LFS_ASSERT(capsules != nullptr && points != nullptr && out_counts != nullptr);
+        cudaStream_t s = resolve_stream(stream);
+        count_points_in_capsules_kernel<<<num_capsules, kFreeSpaceThreads, 0, s>>>(
+            capsules, num_capsules, points, num_pts, out_counts);
+        LFS_CUDA_LAUNCH_CHECK(s, "training.mrnf.count_points_in_capsules");
+    }
+
+    void launch_mark_camera_free_space_prune(
+        const float* means,
+        const float* capsules,
+        const int num_capsules,
+        const size_t num_splats,
+        bool* prune_mask,
+        void* stream) {
+        if (num_capsules <= 0 || num_splats == 0)
+            return;
+        LFS_ASSERT(means != nullptr && capsules != nullptr && prune_mask != nullptr);
+        const int blocks = static_cast<int>((num_splats + kFreeSpaceThreads - 1) / kFreeSpaceThreads);
+        cudaStream_t s = resolve_stream(stream);
+        mark_camera_free_space_prune_kernel<<<blocks, kFreeSpaceThreads, 0, s>>>(
+            means, capsules, num_capsules, num_splats, prune_mask);
+        LFS_CUDA_LAUNCH_CHECK(s, "training.mrnf.mark_camera_free_space_prune");
+    }
+
 } // namespace lfs::training::mrnf_strategy

@@ -11,6 +11,7 @@ add_executable(geosunsplat_tests
     test_export_prepare.cpp
     test_micro_scene_e2e.cpp
     test_mrnf_fixes.cpp
+    test_phase1_photometric.cpp
     test_quick_wins.cpp
     test_skybox_boundary.cpp
     test_spherical_beta.cpp

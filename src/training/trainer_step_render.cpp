@@ -545,9 +545,13 @@ namespace lfs::training {
                                         step_params.use_depth_loss && step_params.depth_loss_weight > 0.f))))
                                         ? GsplatRenderMode::RGB_D_N
                                     : ((step_params.use_depth_loss && step_params.depth_loss_weight > 0.f) ||
-                                       roi_surface_weights)
-                                        ? GsplatRenderMode::RGB_D
-                                        : GsplatRenderMode::RGB,
+                                       roi_surface_weights ||
+                                       (step_params.use_exposure_correction &&
+                                        (camera_light_grid_ ||
+                                         (bilateral_grid_ &&
+                                          iter >= step_params.exposure_correction_grid_start_iter))))
+                                          ? GsplatRenderMode::RGB_D
+                                          : GsplatRenderMode::RGB,
                                     true, bg_tile, cull_weights, nullptr, cull_margin, sb_active_this_iter);
                                 if (!rasterize_result) {
                                     auto typed = lfs::from_legacy_expected<

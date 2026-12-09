@@ -1142,7 +1142,14 @@ namespace gsplat_lfs {
                         }
                         if constexpr (kHasRayDepth) {
                             if (fs_lim > 0.f && depth > 0.f && depth < fs_lim && fs_w > 0.f) {
-                                v_opacity_local += vis * fs_w;
+                                const int32_t vid_fs = id_batch[t];
+                                const int32_t g_fs = (vis_gids != nullptr) ? vis_gids[vid_fs] : vid_fs;
+                                const vec3 scale_phys = activated_scale(scales[g_fs]);
+                                const float s_mid = free_space_mid_scale(
+                                    scale_phys[0], scale_phys[1], scale_phys[2]);
+                                const float fs_eff = free_space_effective_weight(
+                                    depth, t_hit, fs_lim, fs_w, s_mid);
+                                v_opacity_local += vis * fs_eff;
                             }
                         }
                     }
@@ -1655,6 +1662,7 @@ namespace gsplat_lfs {
                 const int32_t g = (owns && vis_gids != nullptr) ? vis_gids[vid] : vid;
                 vec3 splat_pos_or_gro{0.f};
                 float opac = 0.f;
+                float fs_s_mid = 0.f;
                 float max_grayDist = -1.f;
                 mat3 Mt{1.f};
                 float rgb[kRegColors];
@@ -1670,6 +1678,9 @@ namespace gsplat_lfs {
                     if (opac >= (1.f / 255.f))
                         max_grayDist = 2.0f * __logf(255.0f * opac) + 1e-3f;
                     vec3 scale_init = activated_scale(scales[g]);
+                    if constexpr (kHasRayDepth && kExtraDepth) {
+                        fs_s_mid = free_space_mid_scale(scale_init[0], scale_init[1], scale_init[2]);
+                    }
                     if (dilations != nullptr)
                         scale_init = dilated_scale(scale_init, dilations[vid]);
                     const vec4 quat_init = quats[g];
@@ -1812,8 +1823,9 @@ namespace gsplat_lfs {
                                             }
                                         }
                                         const float2 fs = s_free[p];
-                                        if (fs.x > 0.f && depth > 0.f && depth < fs.x && fs.y > 0.f) {
-                                            v_opacity += vis * fs.y;
+                                        const float fs_eff = free_space_effective_weight(depth, t_hit, fs.x, fs.y, fs_s_mid);
+                                        if (fs_eff > 0.f) {
+                                            v_opacity += vis * fs_eff;
                                         }
                                     }
                                 }

@@ -1029,6 +1029,8 @@ namespace lfs::training {
             ctx.calc_compensations = calc_compensations;
             ctx.render_mode = render_mode;
             ctx.camera_model = camera_model;
+            ctx.tan_half_fov_x = 0.5f * static_cast<float>(full_image_width) / std::max(fx, 1.0e-3f);
+            ctx.tan_half_fov_y = 0.5f * static_cast<float>(full_image_height) / std::max(fy, 1.0e-3f);
             ctx.frame_id = frame_id;
             ctx.phase_arena = std::move(phase_arena);
             ctx.stream = fwd_stream;
@@ -1616,6 +1618,19 @@ namespace lfs::training {
                         ctx.radii_ptr, ctx.means.ptr<float>(), ctx.scales.ptr<float>(),
                         ctx.opacities.ptr<float>(), ctx.cam_position_ptr,
                         shares.ptr<float>(), share_n, stream, ctx.vis_gids_ptr);
+                }
+                const float ss_limit = optimizer.screen_share_limit();
+                if (ss_limit > 0.0f && ss_limit < 1.0f &&
+                    ctx.viewmat_ptr != nullptr && ctx.quats.is_valid()) {
+                    const bool is_wide =
+                        ctx.camera_model != ::CameraModelType::PINHOLE &&
+                        ctx.camera_model != ::CameraModelType::ORTHO;
+                    kernels::launch_accumulate_culled_front_screen_share(
+                        ctx.means.ptr<float>(), ctx.scales.ptr<float>(),
+                        ctx.opacities.ptr<float>(), ctx.quats.ptr<float>(),
+                        ctx.viewmat_ptr, ctx.cam_position_ptr,
+                        is_wide, ctx.tan_half_fov_x, ctx.tan_half_fov_y,
+                        ss_limit, shares.ptr<float>(), N, stream);
                 }
                 shares.set_stream(stream);
             }

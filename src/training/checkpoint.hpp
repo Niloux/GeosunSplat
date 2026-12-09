@@ -30,6 +30,7 @@ namespace lfs::training {
 
     class IStrategy;
     class BilateralGrid;
+    class CameraVeilingGlare;
     class PPISP;
     class PPISPControllerPool;
     class POPSpaController;
@@ -67,7 +68,9 @@ namespace lfs::training {
         const POPSpaController* popspa_controller = nullptr,
         const AdamOptimizer* popspa_optimizer = nullptr,
         const CalibrationCorrection* calibration_correction = nullptr,
-        const BackgroundSH* skybox = nullptr);
+        const BackgroundSH* skybox = nullptr,
+        const BilateralGrid* camera_light_grid = nullptr,
+        const CameraVeilingGlare* camera_veiling_glare = nullptr);
 
     /// True when the checkpoint carries a calibration correction field. Moves the read position of `source`.
     [[nodiscard]] bool checkpoint_has_calibration_correction(
@@ -94,7 +97,9 @@ namespace lfs::training {
         POPSpaController* popspa_controller = nullptr,
         AdamOptimizer* popspa_optimizer = nullptr,
         CalibrationCorrection* calibration_correction = nullptr,
-        BackgroundSH* skybox = nullptr);
+        BackgroundSH* skybox = nullptr,
+        BilateralGrid* camera_light_grid = nullptr,
+        CameraVeilingGlare* camera_veiling_glare = nullptr);
     using CheckpointLoadResult = decltype(load_checkpoint(
         std::filesystem::path{},
         std::declval<IStrategy&>(),
@@ -127,6 +132,8 @@ namespace lfs::training {
         POPSpaController* popspa_controller = nullptr,
         AdamOptimizer* popspa_optimizer = nullptr,
         CalibrationCorrection* calibration_correction = nullptr,
-        BackgroundSH* skybox = nullptr);
+        BackgroundSH* skybox = nullptr,
+        BilateralGrid* camera_light_grid = nullptr,
+        CameraVeilingGlare* camera_veiling_glare = nullptr);
 
 } // namespace lfs::training

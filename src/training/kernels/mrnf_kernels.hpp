@@ -317,4 +317,29 @@ namespace lfs::training::mrnf_strategy {
     // the reach of every other row, as in launch_mrnf_covered_factor.
     void launch_mrnf_retire_key(const float* peak, const float* raw_opacities, float dead_peak, size_t N, float* key,
                                 void* stream = nullptr);
+
+    // Camera-trajectory free-space envelope kernels.
+    void launch_camera_kth_nearest_dist(
+        const float* cam_pos,
+        int num_cams,
+        const float* points,
+        size_t num_pts,
+        float* out_d10,
+        void* stream = nullptr);
+
+    void launch_count_points_in_capsules(
+        const float* capsules,
+        int num_capsules,
+        const float* points,
+        size_t num_pts,
+        int* out_counts,
+        void* stream = nullptr);
+
+    void launch_mark_camera_free_space_prune(
+        const float* means,
+        const float* capsules,
+        int num_capsules,
+        size_t num_splats,
+        bool* prune_mask,
+        void* stream = nullptr);
 } // namespace lfs::training::mrnf_strategy

@@ -5,6 +5,7 @@
 #include "components/background_sh.hpp"
 #include "components/bilateral_grid.hpp"
 #include "components/calibration_correction.hpp"
+#include "components/camera_veiling_glare.hpp"
 #include "components/popspa_controller.hpp"
 #include "components/ppisp.hpp"
 #include "components/ppisp_controller_pool.hpp"
@@ -191,6 +192,9 @@ namespace lfs::training {
         constexpr uint32_t SKYBOX_BACKGROUND_TAG = 0x4C465342; // "LFSB"
         // Strategy state newer than its section follows in the same framing (IStrategy::has_trailing_state).
         constexpr uint32_t STRATEGY_STATE_TAG = 0x4C465347; // "LFSG"
+        // Per-physical-camera lighting and veiling-glare fields follow in the same trailing framing.
+        constexpr uint32_t CAMERA_LIGHT_GRID_TAG = 0x4C46434C;    // "LFCL"
+        constexpr uint32_t CAMERA_VEILING_GLARE_TAG = 0x4C465647; // "LFVG"
 
         // Writes tag, byte length and what `write` streams; readers skip blocks they do not know by the length.
         template <typename Write>
@@ -314,6 +318,31 @@ namespace lfs::training {
                 }
             }
             return snapshot;
+        }
+
+        template <typename Component, typename MakeEmpty>
+        std::unique_ptr<Component> read_trailing_component_block(
+            std::istream& file,
+            const uint64_t file_size,
+            const std::string_view label,
+            MakeEmpty&& make_empty) {
+            constexpr uint64_t kMaxAppearanceBlockBytes = 128ULL * 1024 * 1024;
+            uint64_t bytes = 0;
+            lfs::core::serialization_detail::read_exact(file, &bytes, sizeof(bytes), label);
+            const auto start = file.tellg();
+            if (start == std::streampos(-1) || bytes > kMaxAppearanceBlockBytes ||
+                bytes > file_size - static_cast<uint64_t>(std::streamoff(start))) {
+                throw std::runtime_error("block length is out of bounds");
+            }
+            std::string payload(static_cast<size_t>(bytes), '\0');
+            lfs::core::serialization_detail::read_exact(file, payload.data(), bytes, label);
+            std::istringstream block(std::move(payload), std::ios::binary);
+            auto parsed = make_empty();
+            parsed->deserialize(block);
+            if (block.tellg() != std::streampos(static_cast<std::streamoff>(bytes))) {
+                throw std::runtime_error("block length does not match its state");
+            }
+            return parsed;
         }
     } // namespace
 
@@ -529,7 +558,9 @@ namespace lfs::training {
         const POPSpaController* popspa_controller,
         const AdamOptimizer* popspa_optimizer,
         const CalibrationCorrection* calibration_correction,
-        const BackgroundSH* skybox) {
+        const BackgroundSH* skybox,
+        const BilateralGrid* camera_light_grid,
+        const CameraVeilingGlare* camera_veiling_glare) {
         try {
             if (iteration < 0) {
                 return checkpoint_stream_error(
@@ -723,6 +754,14 @@ namespace lfs::training {
                 write_trailing_block(destination, STRATEGY_STATE_TAG,
                                      [&](std::ostream& os) { strategy.serialize_trailing_state(os); });
             }
+            if (camera_light_grid) {
+                write_trailing_block(destination, CAMERA_LIGHT_GRID_TAG,
+                                     [&](std::ostream& os) { camera_light_grid->serialize(os); });
+            }
+            if (camera_veiling_glare) {
+                write_trailing_block(destination, CAMERA_VEILING_GLARE_TAG,
+                                     [&](std::ostream& os) { camera_veiling_glare->serialize(os); });
+            }
             const auto end_pos = destination.tellp();
             if (!destination ||
                 json_end == std::streampos(-1) ||
@@ -783,7 +822,9 @@ namespace lfs::training {
         POPSpaController* popspa_controller,
         AdamOptimizer* popspa_optimizer,
         CalibrationCorrection* calibration_correction,
-        BackgroundSH* skybox) {
+        BackgroundSH* skybox,
+        BilateralGrid* camera_light_grid,
+        CameraVeilingGlare* camera_veiling_glare) {
         std::ifstream file;
         if (!lfs::core::open_file_for_read(
                 path, std::ios::binary, file)) {
@@ -805,7 +846,8 @@ namespace lfs::training {
             ppisp, ppisp_controller_pool,
             std::move(tensor_allocator),
             lfs::core::path_to_utf8(path), nullptr,
-            popspa_controller, popspa_optimizer, calibration_correction, skybox);
+            popspa_controller, popspa_optimizer, calibration_correction, skybox,
+            camera_light_grid, camera_veiling_glare);
     }
 
     CheckpointLoadResult load_checkpoint(
@@ -822,7 +864,9 @@ namespace lfs::training {
         POPSpaController* popspa_controller,
         AdamOptimizer* popspa_optimizer,
         CalibrationCorrection* calibration_correction,
-        BackgroundSH* skybox) {
+        BackgroundSH* skybox,
+        BilateralGrid* camera_light_grid,
+        CameraVeilingGlare* camera_veiling_glare) {
         try {
             const auto load_started = std::chrono::steady_clock::now();
             if (bool(popspa_controller) != bool(popspa_optimizer))
@@ -1174,6 +1218,55 @@ namespace lfs::training {
                 }
             }
 
+            std::unique_ptr<BilateralGrid> loaded_camera_light_grid;
+            bool restored_camera_light_grid = false;
+            if (camera_light_grid) {
+                if (seek_trailing_block(file, header, file_size, CAMERA_LIGHT_GRID_TAG)) {
+                    try {
+                        auto parsed = read_trailing_component_block<BilateralGrid>(
+                            file, file_size, "camera light grid",
+                            []() { return std::make_unique<BilateralGrid>(1, 1, 1, 1, 1); });
+                        if (parsed->num_images() == camera_light_grid->num_images() &&
+                            parsed->parameterization() == camera_light_grid->parameterization()) {
+                            loaded_camera_light_grid = std::move(parsed);
+                            restored_camera_light_grid = true;
+                        } else {
+                            LOG_WARN("CameraLightGrid checkpoint camera count or parameterization differs; starting from identity");
+                        }
+                    } catch (const std::exception& error) {
+                        LOG_WARN("CameraLightGrid checkpoint block is damaged ({}); starting from identity", error.what());
+                    }
+                }
+                if (!loaded_camera_light_grid) {
+                    loaded_camera_light_grid = std::make_unique<BilateralGrid>(
+                        camera_light_grid->num_images(),
+                        camera_light_grid->grid_width(),
+                        camera_light_grid->grid_height(),
+                        camera_light_grid->grid_guidance(),
+                        std::max(1, static_cast<int>(loaded_params.optimization.iterations)),
+                        camera_light_grid->get_config(),
+                        camera_light_grid->parameterization());
+                }
+            }
+
+            std::unique_ptr<CameraVeilingGlare> loaded_camera_veiling_glare;
+            if (camera_veiling_glare &&
+                seek_trailing_block(file, header, file_size, CAMERA_VEILING_GLARE_TAG)) {
+                try {
+                    auto parsed = read_trailing_component_block<CameraVeilingGlare>(
+                        file, file_size, "camera veiling glare",
+                        []() { return std::make_unique<CameraVeilingGlare>(); });
+                    if (parsed->num_cameras() == camera_veiling_glare->num_cameras()) {
+                        loaded_camera_veiling_glare = std::move(parsed);
+                    } else {
+                        LOG_WARN("CameraVeilingGlare checkpoint camera count differs ({} vs {}); starting from zero",
+                                 parsed->num_cameras(), camera_veiling_glare->num_cameras());
+                    }
+                } catch (const std::exception& error) {
+                    LOG_WARN("CameraVeilingGlare checkpoint block is damaged ({}); starting from zero", error.what());
+                }
+            }
+
             const size_t max_cap = static_cast<size_t>(loaded_params.optimization.max_cap);
             if (max_cap > loaded_model.size()) {
                 LOG_DEBUG("Reserving capacity: {} (current: {})", max_cap, loaded_model.size());
@@ -1225,6 +1318,24 @@ namespace lfs::training {
                     LOG_INFO("Sky background restored (degree {}, step {})", skybox->degree(), skybox->step_count());
                 } else {
                     skybox->reset();
+                }
+            }
+            if (camera_light_grid && loaded_camera_light_grid) {
+                camera_light_grid->adopt_checkpoint_state(*loaded_camera_light_grid);
+                if (restored_camera_light_grid) {
+                    LOG_INFO("CameraLightGrid restored (step={}, lr={:.2e})",
+                             camera_light_grid->get_step(), camera_light_grid->get_lr());
+                } else {
+                    LOG_INFO("CameraLightGrid reset to identity (not present in checkpoint)");
+                }
+            }
+            if (camera_veiling_glare) {
+                if (loaded_camera_veiling_glare) {
+                    camera_veiling_glare->adopt_checkpoint_state(*loaded_camera_veiling_glare);
+                    LOG_INFO("CameraVeilingGlare restored ({} cameras)", camera_veiling_glare->num_cameras());
+                } else {
+                    camera_veiling_glare->reset();
+                    LOG_INFO("CameraVeilingGlare reset to zero (not present in checkpoint)");
                 }
             }
             if (popspa_controller && loaded_popspa) {

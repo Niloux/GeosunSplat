@@ -68,6 +68,7 @@ namespace lfs::training {
         float color_l2 = 0.0f;       // Per-frame L2 penalty on ZCA color latents
         bool train_vignetting = true; // When false, vignetting stays at zero/identity and is not stepped
         bool use_adagrad = false;    // When true, use unscheduled AdaGrad accumulator (exp_avg_sq_)
+        bool direct_frame_lr = false; // When true, per-frame Adam uses current_lr_ directly without the 0.02 cap
     };
 
     /// Full-width row band of a larger image: vignetting is evaluated in full-image

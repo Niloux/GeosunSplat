@@ -382,7 +382,7 @@ namespace lfs::core {
 
             // Combined per-photo exposure + residual grid (replaces standalone grid/PPISP)
             bool use_exposure_correction = false;
-            int exposure_correction_grid_start_iter = 1000;
+            int exposure_correction_grid_start_iter = 200;
 
             [[nodiscard]] bool bilateral_grid_active() const {
                 return use_bilateral_grid ||

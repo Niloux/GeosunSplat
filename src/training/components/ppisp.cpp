@@ -28,12 +28,13 @@ namespace lfs::training {
         constexpr uint32_t CHECKPOINT_MAGIC = 0x4C465050; // "LFPP"
         constexpr uint32_t CHECKPOINT_MIN_VERSION = 2;
         constexpr uint32_t CHECKPOINT_VERSION = 4;
-        constexpr uint32_t CONFIG_SCHEMA_VERSION = 5;
+        constexpr uint32_t CONFIG_SCHEMA_VERSION = 6;
         constexpr uint32_t CONFIG_SCHEMA_V1_BYTES = 76;
         constexpr uint32_t CONFIG_SCHEMA_V2_BYTES = 80;
         constexpr uint32_t CONFIG_SCHEMA_V3_BYTES = 92;
         constexpr uint32_t CONFIG_SCHEMA_V4_BYTES = 96;
         constexpr uint32_t CONFIG_SCHEMA_V5_BYTES = 100;
+        constexpr uint32_t CONFIG_SCHEMA_V6_BYTES = 104;
 
         struct LegacyConfigV2 {
             double lr;
@@ -57,7 +58,7 @@ namespace lfs::training {
             // Schema v1 is append-only. Bump the schema version and append fields;
             // payload size lets older readers skip the suffix and retain defaults.
             write_little_endian(os, CONFIG_SCHEMA_VERSION, "PPISP config schema");
-            write_little_endian(os, CONFIG_SCHEMA_V5_BYTES, "PPISP config size");
+            write_little_endian(os, CONFIG_SCHEMA_V6_BYTES, "PPISP config size");
             write_little_endian(os, config.lr, "PPISP config lr");
             write_little_endian(os, config.beta1, "PPISP config beta1");
             write_little_endian(os, config.beta2, "PPISP config beta2");
@@ -79,6 +80,8 @@ namespace lfs::training {
                                 "PPISP config train_vignetting");
             write_little_endian(os, static_cast<int32_t>(config.use_adagrad ? 1 : 0),
                                 "PPISP config use_adagrad");
+            write_little_endian(os, static_cast<int32_t>(config.direct_frame_lr ? 1 : 0),
+                                "PPISP config direct_frame_lr");
         }
 
         [[nodiscard]] PPISP::Config deserialize_config(std::istream& is) {
@@ -134,6 +137,12 @@ namespace lfs::training {
                     read_little_endian<int32_t>(is, "PPISP config use_adagrad");
                 config.use_adagrad = use_adagrad != 0;
                 consumed = CONFIG_SCHEMA_V5_BYTES;
+            }
+            if (payload_bytes >= CONFIG_SCHEMA_V6_BYTES) {
+                const int32_t direct_frame_lr =
+                    read_little_endian<int32_t>(is, "PPISP config direct_frame_lr");
+                config.direct_frame_lr = direct_frame_lr != 0;
+                consumed = CONFIG_SCHEMA_V6_BYTES;
             }
             config_serialization_detail::skip_bytes(
                 is, payload_bytes - consumed, "PPISP config");
@@ -1507,7 +1516,9 @@ namespace lfs::training {
             const float f_bc1_rcp = static_cast<float>(1.0 / (1.0 - std::pow(config_.beta1, fstep + 1)));
             const float f_bc2_sqrt_rcp = static_cast<float>(1.0 / std::sqrt(1.0 - std::pow(config_.beta2, fstep + 1)));
             const double frame_lr_scale = std::clamp(static_cast<double>(num_frames_) / 50.0, 1.0, 10.0);
-            const float frame_lr = static_cast<float>(std::min(0.02, current_lr_ * frame_lr_scale));
+            const float frame_lr = config_.direct_frame_lr
+                                       ? static_cast<float>(current_lr_)
+                                       : static_cast<float>(std::min(0.02, current_lr_ * frame_lr_scale));
             const size_t color_off = static_cast<size_t>(frame_idx) * 8;
             kernels::launch_ppisp_adam_update_batched(
                 {exposure_params_.ptr<float>() + frame_idx, exposure_exp_avg_.ptr<float>() + frame_idx,
@@ -1547,14 +1558,14 @@ namespace lfs::training {
             return;
         }
 
-        if (step_ <= config_.warmup_steps) {
+        if (config_.warmup_steps > 0 && step_ <= config_.warmup_steps) {
             const double progress = static_cast<double>(step_) / config_.warmup_steps;
             const double scale = config_.warmup_start_factor + (1.0 - config_.warmup_start_factor) * progress;
             current_lr_ = initial_lr_ * scale;
         } else {
-            const double gamma =
-                std::pow(config_.final_lr_factor, 1.0 / (total_iterations_ - config_.warmup_steps));
-            current_lr_ = initial_lr_ * std::pow(gamma, step_ - config_.warmup_steps);
+            const int decay_steps = std::max(1, total_iterations_ - config_.warmup_steps);
+            const double gamma = std::pow(config_.final_lr_factor, 1.0 / decay_steps);
+            current_lr_ = initial_lr_ * std::pow(gamma, std::max<int64_t>(0, step_ - config_.warmup_steps));
         }
     }
 

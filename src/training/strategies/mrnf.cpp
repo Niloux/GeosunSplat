@@ -631,6 +631,8 @@ namespace lfs::training {
         publish_vram_attribution();
         compute_bounds();
         refresh_camera_hull();
+        _camera_free_space_capsules = {};
+        build_camera_free_space_envelope();
         sync_ray_depth();
 
         cancel_blob_seeding();
@@ -642,6 +644,9 @@ namespace lfs::training {
     void MRNF::set_training_dataset(std::shared_ptr<CameraDataset> views) {
         _views = std::move(views);
         refresh_camera_hull();
+        if (_params && _splat_data && !_camera_free_space_capsules.is_valid()) {
+            build_camera_free_space_envelope();
+        }
     }
 
     lfs::core::Tensor MRNF::edge_score_scratch(const int iter) {
@@ -948,11 +953,45 @@ namespace lfs::training {
         const bool refining_this_iter = is_refining(iter);
         const bool degree_bump_due = (iter % _params->sh_degree_interval == 0);
 
+        const auto clip_and_decay_screen_share = [&]() {
+            const size_t n = static_cast<size_t>(_splat_data->size());
+            if (!_params || _params->colors_only || !screen_share_cap_active(_params->max_screen_share) ||
+                !_splat_data->_max_screen_share.is_valid() || _splat_data->_max_screen_share.numel() != n || n == 0) {
+                return;
+            }
+            LFS_CUDA_CHECK_MSG(cudaDeviceSynchronize(),
+                               "wait fused adam before polish screen-share clip");
+            auto& log_scales = _splat_data->scaling_raw();
+            const bool* frozen = nullptr;
+            size_t frozen_n = 0;
+            if (_optimizer) {
+                const auto& mask = _optimizer->frozen_mask();
+                if (mask.is_valid()) {
+                    frozen = mask.ptr<bool>();
+                    frozen_n = mask.numel();
+                }
+            }
+            kernels::launch_clip_log_scale_by_screen_share(
+                log_scales.ptr<float>(),
+                _splat_data->_max_screen_share.ptr<float>(),
+                frozen,
+                frozen_n,
+                _params->max_screen_share,
+                n);
+            kernels::launch_decay_screen_share_after_clip(
+                _splat_data->_max_screen_share.ptr<float>(),
+                _params->max_screen_share,
+                n);
+        };
+
         if (iter == static_cast<int>(_params->stop_refine)) {
+            clip_and_decay_screen_share();
             prune_at_step(iter, /*flush_peaks=*/true);
             _splat_data->_densification_info = Tensor::empty({0});
-            _splat_data->_max_screen_share = Tensor::empty({0});
-            publish_screen_share_cap(_optimizer.get(), *_splat_data, *_params);
+            if (iter >= static_cast<int>(_params->iterations)) {
+                _splat_data->_max_screen_share = Tensor::empty({0});
+                publish_screen_share_cap(_optimizer.get(), *_splat_data, *_params);
+            }
             _precomputed_edge_scores = Tensor();
             _edge_precompute_valid = false;
             reset_edge_accumulator();
@@ -979,9 +1018,24 @@ namespace lfs::training {
         }
 
         if (iter >= static_cast<int>(_params->stop_refine)) {
-            if (!_params->colors_only && iter == static_cast<int>(_params->iterations) &&
-                iter > static_cast<int>(_params->stop_refine)) {
-                prune_at_step(iter, /*flush_peaks=*/false);
+            if (iter > static_cast<int>(_params->stop_refine)) {
+                const bool final_iter = (iter == static_cast<int>(_params->iterations));
+                const bool polish_clip_due =
+                    final_iter ||
+                    (_params->refine_every > 0 &&
+                     (iter - static_cast<int>(_params->stop_refine)) %
+                             static_cast<int>(_params->refine_every) ==
+                         0);
+                if (polish_clip_due) {
+                    clip_and_decay_screen_share();
+                }
+                if (!_params->colors_only && final_iter) {
+                    prune_at_step(iter, /*flush_peaks=*/false);
+                }
+                if (final_iter) {
+                    _splat_data->_max_screen_share = Tensor::empty({0});
+                    publish_screen_share_cap(_optimizer.get(), *_splat_data, *_params);
+                }
             }
             // Still honor a late degree schedule after topology freeze (no-op
             // once at max). Metadata-only on q16.
@@ -1102,6 +1156,18 @@ namespace lfs::training {
                                               .logical_and(_renders >= MRNF_GHOST_MIN_RENDERS);
                 prune_mask = prune_mask.logical_or(dead_ghost);
             }
+        }
+
+        if (_camera_free_space_capsules.is_valid() &&
+            _camera_free_space_capsules.ndim() == 2 &&
+            _camera_free_space_capsules.shape()[0] > 0 &&
+            _splat_data->means().device() == Device::CUDA) {
+            mrnf_strategy::launch_mark_camera_free_space_prune(
+                _splat_data->means().ptr<float>(),
+                _camera_free_space_capsules.ptr<float>(),
+                static_cast<int>(_camera_free_space_capsules.shape()[0]),
+                n,
+                prune_mask.ptr<bool>());
         }
 
         Tensor active_mask;
@@ -1279,7 +1345,14 @@ namespace lfs::training {
         _splat_data->_densification_info.zero_();
         if (_splat_data->_max_screen_share.is_valid() &&
             _splat_data->_max_screen_share.numel() > 0) {
-            _splat_data->_max_screen_share.zero_();
+            if (_params && screen_share_cap_active(_params->max_screen_share)) {
+                kernels::launch_decay_screen_share_after_clip(
+                    _splat_data->_max_screen_share.ptr<float>(),
+                    _params->max_screen_share,
+                    _splat_data->_max_screen_share.numel());
+            } else {
+                _splat_data->_max_screen_share.zero_();
+            }
         }
 
         // q16 refine never expands; this commit is a safety net for IEEE-f16
@@ -1328,7 +1401,7 @@ namespace lfs::training {
         set_deleted_mask_rows(*_splat_data, _free_mask, indices, true);
 
         // A freed slot starts its peak rows afresh for the child that fills it.
-        for (auto* rows : {&_blend_peak, &_step_blend_peak, &_renders}) {
+        for (auto* rows : {&_blend_peak, &_step_blend_peak, &_renders, &_splat_data->_max_screen_share}) {
             if (rows->is_valid() && rows->numel() == static_cast<size_t>(_splat_data->size()))
                 rows->index_put_(indices, Tensor::zeros({static_cast<size_t>(indices.numel())}, rows->device()));
         }
@@ -1428,6 +1501,260 @@ namespace lfs::training {
         if (n > 0) {
             refresh_far_field_mask(n);
         }
+    }
+
+    void MRNF::build_camera_free_space_envelope() {
+        using namespace lfs::core;
+        _camera_free_space_capsules = {};
+        if (!_views || !_splat_data || _views->size() < 4 || _splat_data->size() < 64) {
+            return;
+        }
+        const auto& means = _splat_data->means();
+        if (!means.is_valid() || means.device() != Device::CUDA ||
+            means.ndim() != 2 || means.shape()[1] != 3) {
+            return;
+        }
+        const size_t num_pts = static_cast<size_t>(_splat_data->size());
+
+        std::vector<float> cam_positions;
+        const size_t n_cam = _views->size();
+        cam_positions.reserve(n_cam * 3);
+        for (size_t i = 0; i < n_cam; ++i) {
+            Camera* cam = _views->get_camera(i);
+            if (!cam)
+                continue;
+            auto pos = cam->cam_position().cpu().contiguous();
+            if (!pos.is_valid() || pos.numel() < 3)
+                continue;
+            const float* p = pos.ptr<float>();
+            if (!std::isfinite(p[0]) || !std::isfinite(p[1]) || !std::isfinite(p[2]))
+                continue;
+            cam_positions.push_back(p[0]);
+            cam_positions.push_back(p[1]);
+            cam_positions.push_back(p[2]);
+        }
+        const int num_cams = static_cast<int>(cam_positions.size() / 3);
+        if (num_cams < 4)
+            return;
+
+        const auto cam_pos_dev = Tensor::from_vector(
+            cam_positions, {static_cast<size_t>(num_cams), 3}, Device::CUDA);
+        auto d10_dev = Tensor::empty({static_cast<size_t>(num_cams)}, Device::CUDA, DataType::Float32);
+        mrnf_strategy::launch_camera_kth_nearest_dist(
+            cam_pos_dev.ptr<float>(), num_cams, means.ptr<float>(), num_pts, d10_dev.ptr<float>());
+        const auto d10_cpu = d10_dev.cpu().contiguous();
+        const float* d10 = d10_cpu.ptr<float>();
+
+        std::vector<float> pos_d10;
+        pos_d10.reserve(static_cast<size_t>(num_cams));
+        for (int k = 0; k < num_cams; ++k) {
+            if (std::isfinite(d10[k]) && d10[k] > 0.0f)
+                pos_d10.push_back(d10[k]);
+        }
+        if (pos_d10.empty())
+            return;
+        std::nth_element(pos_d10.begin(), pos_d10.begin() + pos_d10.size() / 2, pos_d10.end());
+        const float median_d10 = pos_d10[pos_d10.size() / 2];
+        if (!(median_d10 > 0.0f) || !std::isfinite(median_d10))
+            return;
+
+        struct KeptCam {
+            float x, y, z, r;
+        };
+        std::vector<KeptCam> kept;
+        kept.reserve(static_cast<size_t>(num_cams));
+        for (int k = 0; k < num_cams; ++k) {
+            if (!std::isfinite(d10[k]) || d10[k] <= 0.0f)
+                continue;
+            const float rk = std::min(0.55f * d10[k], 1.50f * median_d10);
+            if (!(rk > 1.0e-4f))
+                continue;
+            const float cx = cam_positions[static_cast<size_t>(k) * 3 + 0];
+            const float cy = cam_positions[static_cast<size_t>(k) * 3 + 1];
+            const float cz = cam_positions[static_cast<size_t>(k) * 3 + 2];
+            bool too_close = false;
+            for (const auto& prev : kept) {
+                const float dx = cx - prev.x;
+                const float dy = cy - prev.y;
+                const float dz = cz - prev.z;
+                const float min_sep = 0.25f * std::min(rk, prev.r);
+                if (dx * dx + dy * dy + dz * dz < min_sep * min_sep) {
+                    too_close = true;
+                    break;
+                }
+            }
+            if (!too_close)
+                kept.push_back({cx, cy, cz, rk});
+        }
+        if (kept.empty())
+            return;
+
+        std::vector<std::pair<int, int>> candidate_edges;
+        const int num_kept = static_cast<int>(kept.size());
+        for (int i = 0; i < num_kept; ++i) {
+            int j1 = -1;
+            float best_d2_1 = std::numeric_limits<float>::infinity();
+            float dir1[3] = {0.0f, 0.0f, 0.0f};
+            for (int j = 0; j < num_kept; ++j) {
+                if (j == i)
+                    continue;
+                const float dx = kept[j].x - kept[i].x;
+                const float dy = kept[j].y - kept[i].y;
+                const float dz = kept[j].z - kept[i].z;
+                const float d2 = dx * dx + dy * dy + dz * dz;
+                const float max_link = 4.0f * std::max(kept[i].r, kept[j].r);
+                if (d2 > 0.0f && d2 <= max_link * max_link && d2 < best_d2_1) {
+                    best_d2_1 = d2;
+                    j1 = j;
+                    const float inv_d = 1.0f / std::sqrt(d2);
+                    dir1[0] = dx * inv_d;
+                    dir1[1] = dy * inv_d;
+                    dir1[2] = dz * inv_d;
+                }
+            }
+            if (j1 >= 0) {
+                candidate_edges.emplace_back(std::min(i, j1), std::max(i, j1));
+                int j2 = -1;
+                float best_d2_2 = std::numeric_limits<float>::infinity();
+                for (int j = 0; j < num_kept; ++j) {
+                    if (j == i || j == j1)
+                        continue;
+                    const float dx = kept[j].x - kept[i].x;
+                    const float dy = kept[j].y - kept[i].y;
+                    const float dz = kept[j].z - kept[i].z;
+                    const float d2 = dx * dx + dy * dy + dz * dz;
+                    const float max_link = 4.0f * std::max(kept[i].r, kept[j].r);
+                    if (d2 > 0.0f && d2 <= max_link * max_link && d2 < best_d2_2) {
+                        const float inv_d = 1.0f / std::sqrt(d2);
+                        const float dot = (dx * inv_d) * dir1[0] + (dy * inv_d) * dir1[1] + (dz * inv_d) * dir1[2];
+                        if (dot < 0.0f) {
+                            best_d2_2 = d2;
+                            j2 = j;
+                        }
+                    }
+                }
+                if (j2 >= 0)
+                    candidate_edges.emplace_back(std::min(i, j2), std::max(i, j2));
+            }
+        }
+        std::sort(candidate_edges.begin(), candidate_edges.end());
+        candidate_edges.erase(std::unique(candidate_edges.begin(), candidate_edges.end()), candidate_edges.end());
+
+        std::vector<float> final_capsules;
+        std::vector<float> max_incident_cap_r(static_cast<size_t>(num_kept), 0.0f);
+        size_t accepted_links = 0;
+        if (!candidate_edges.empty()) {
+            std::vector<float> cand_data;
+            cand_data.reserve(candidate_edges.size() * 8);
+            for (const auto& [u, v] : candidate_edges) {
+                const float r_cap = std::min(kept[u].r, kept[v].r);
+                cand_data.push_back(kept[u].x);
+                cand_data.push_back(kept[u].y);
+                cand_data.push_back(kept[u].z);
+                cand_data.push_back(r_cap * r_cap);
+                cand_data.push_back(kept[v].x);
+                cand_data.push_back(kept[v].y);
+                cand_data.push_back(kept[v].z);
+                cand_data.push_back(0.0f);
+            }
+            const int num_cand = static_cast<int>(candidate_edges.size());
+            const auto cand_dev = Tensor::from_vector(
+                cand_data, {static_cast<size_t>(num_cand), 8}, Device::CUDA);
+            auto counts_dev = Tensor::empty({static_cast<size_t>(num_cand)}, Device::CUDA, DataType::Int32);
+            mrnf_strategy::launch_count_points_in_capsules(
+                cand_dev.ptr<float>(), num_cand, means.ptr<float>(), num_pts, counts_dev.ptr<int>());
+            const auto counts_cpu = counts_dev.cpu().contiguous();
+            const int* counts = counts_cpu.ptr<int>();
+            std::vector<int> fallback_edge_indices;
+            std::vector<float> fallback_data;
+            for (int c = 0; c < num_cand; ++c) {
+                if (counts[c] <= 4) {
+                    const int u = candidate_edges[static_cast<size_t>(c)].first;
+                    const int v = candidate_edges[static_cast<size_t>(c)].second;
+                    const float r_cap = std::min(kept[u].r, kept[v].r);
+                    max_incident_cap_r[static_cast<size_t>(u)] =
+                        std::max(max_incident_cap_r[static_cast<size_t>(u)], r_cap);
+                    max_incident_cap_r[static_cast<size_t>(v)] =
+                        std::max(max_incident_cap_r[static_cast<size_t>(v)], r_cap);
+                    final_capsules.insert(
+                        final_capsules.end(),
+                        cand_data.begin() + static_cast<ptrdiff_t>(c) * 8,
+                        cand_data.begin() + static_cast<ptrdiff_t>(c + 1) * 8);
+                    ++accepted_links;
+                } else {
+                    const int u = candidate_edges[static_cast<size_t>(c)].first;
+                    const int v = candidate_edges[static_cast<size_t>(c)].second;
+                    const float r_fb = 0.60f * std::min(kept[u].r, kept[v].r);
+                    if (r_fb > 1.0e-4f) {
+                        fallback_edge_indices.push_back(c);
+                        fallback_data.push_back(kept[u].x);
+                        fallback_data.push_back(kept[u].y);
+                        fallback_data.push_back(kept[u].z);
+                        fallback_data.push_back(r_fb * r_fb);
+                        fallback_data.push_back(kept[v].x);
+                        fallback_data.push_back(kept[v].y);
+                        fallback_data.push_back(kept[v].z);
+                        fallback_data.push_back(0.0f);
+                    }
+                }
+            }
+            if (!fallback_edge_indices.empty()) {
+                const int num_fb = static_cast<int>(fallback_edge_indices.size());
+                const auto fb_dev = Tensor::from_vector(
+                    fallback_data, {static_cast<size_t>(num_fb), 8}, Device::CUDA);
+                auto fb_counts_dev = Tensor::empty({static_cast<size_t>(num_fb)}, Device::CUDA, DataType::Int32);
+                mrnf_strategy::launch_count_points_in_capsules(
+                    fb_dev.ptr<float>(), num_fb, means.ptr<float>(), num_pts, fb_counts_dev.ptr<int>());
+                const auto fb_counts_cpu = fb_counts_dev.cpu().contiguous();
+                const int* fb_counts = fb_counts_cpu.ptr<int>();
+                for (int fi = 0; fi < num_fb; ++fi) {
+                    if (fb_counts[fi] <= 4) {
+                        const int c = fallback_edge_indices[static_cast<size_t>(fi)];
+                        const int u = candidate_edges[static_cast<size_t>(c)].first;
+                        const int v = candidate_edges[static_cast<size_t>(c)].second;
+                        const float r_fb = 0.60f * std::min(kept[u].r, kept[v].r);
+                        max_incident_cap_r[static_cast<size_t>(u)] =
+                            std::max(max_incident_cap_r[static_cast<size_t>(u)], r_fb);
+                        max_incident_cap_r[static_cast<size_t>(v)] =
+                            std::max(max_incident_cap_r[static_cast<size_t>(v)], r_fb);
+                        final_capsules.insert(
+                            final_capsules.end(),
+                            fallback_data.begin() + static_cast<ptrdiff_t>(fi) * 8,
+                            fallback_data.begin() + static_cast<ptrdiff_t>(fi + 1) * 8);
+                        ++accepted_links;
+                    }
+                }
+            }
+        }
+
+        for (int u = 0; u < num_kept; ++u) {
+            if (max_incident_cap_r[static_cast<size_t>(u)] + 1.0e-5f < kept[u].r) {
+                final_capsules.push_back(kept[u].x);
+                final_capsules.push_back(kept[u].y);
+                final_capsules.push_back(kept[u].z);
+                final_capsules.push_back(kept[u].r * kept[u].r);
+                final_capsules.push_back(kept[u].x);
+                final_capsules.push_back(kept[u].y);
+                final_capsules.push_back(kept[u].z);
+                final_capsules.push_back(0.0f);
+            }
+        }
+
+        const size_t total_capsules = final_capsules.size() / 8;
+        if (total_capsules == 0)
+            return;
+
+        _camera_free_space_capsules = Tensor::from_vector(
+            final_capsules, {total_capsules, 8}, Device::CUDA);
+
+        std::vector<float> kept_r;
+        kept_r.reserve(kept.size());
+        for (const auto& k : kept)
+            kept_r.push_back(k.r);
+        std::nth_element(kept_r.begin(), kept_r.begin() + kept_r.size() / 2, kept_r.end());
+        const float median_r = kept_r[kept_r.size() / 2];
+        LOG_INFO("MRNF camera free-space envelope: {} capsules ({} links, {} stations, median r={:.3f}m, median d10={:.3f}m)",
+                 total_capsules, accepted_links, kept.size(), median_r, median_d10);
     }
 
     void MRNF::refresh_far_field_mask(const size_t n) {
@@ -1580,11 +1907,16 @@ namespace lfs::training {
             auto raw_opacities = _splat_data->opacity_raw();
             if (raw_opacities.ndim() == 2 && raw_opacities.shape()[1] == 1)
                 raw_opacities = raw_opacities.squeeze(-1);
-            constexpr float kMinOversizeSplitLogit = -2.94443898f; // logit(0.05)
+            constexpr float kMinOversizeSplitLogit = -1.09861229f; // logit(0.25)
+            const float max_split_share = 2.0f * _params->max_screen_share;
             Tensor oversize_weights =
                 (_splat_data->_max_screen_share - _params->max_screen_share) *
                 (_splat_data->_max_screen_share > _params->max_screen_share).to(DataType::Float32);
             oversize_weights.masked_fill_(raw_opacities < kMinOversizeSplitLogit, 0.0f);
+            oversize_weights.masked_fill_(_splat_data->_max_screen_share > max_split_share, 0.0f);
+            if (_refine_weight_max.is_valid() && _refine_weight_max.numel() == n) {
+                oversize_weights.masked_fill_(_refine_weight_max <= 0.0f, 0.0f);
+            }
             if (active_mask.is_valid()) {
                 oversize_weights.masked_fill_(active_mask.logical_not(), 0.0f);
             }
@@ -3012,7 +3344,7 @@ namespace lfs::training {
 
     bool MRNF::screen_share_shrink_active(const int iter) const {
         return iter > 0 && _params && screen_share_cap_active(_params->max_screen_share) &&
-               iter < static_cast<int>(_params->stop_refine);
+               iter < static_cast<int>(_params->iterations);
     }
 
     void MRNF::step(int iter) {

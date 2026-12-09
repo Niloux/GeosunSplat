@@ -44,6 +44,7 @@ namespace lfs::training::kernels {
         const float* grid, const float* rgb, float* output,
         int L, int H, int W, int h, int w,
         const float* shared_offset,
+        const float* guidance_map = nullptr,
         cudaStream_t stream = nullptr);
 
     void launch_bilateral_grid_slice_backward_exposure_chroma(
@@ -51,12 +52,22 @@ namespace lfs::training::kernels {
         float* grad_grid, float* grad_rgb,
         int L, int H, int W, int h, int w,
         const float* shared_offset,
+        const float* guidance_map = nullptr,
+        cudaStream_t stream = nullptr);
+
+    void launch_bilateral_grid_slice_backward_exposure_chroma_rgb_only(
+        const float* grid, const float* rgb, const float* grad_output,
+        float* grad_rgb,
+        int L, int H, int W, int h, int w,
+        const float* shared_offset,
+        const float* guidance_map = nullptr,
         cudaStream_t stream = nullptr);
 
     void launch_bilateral_grid_slice_forward_exposure_chroma_chw(
         const float* grid, const float* rgb, float* output,
         int L, int H, int W, int h, int w,
         const float* shared_offset,
+        const float* guidance_map = nullptr,
         cudaStream_t stream = nullptr);
 
     void launch_bilateral_grid_slice_backward_exposure_chroma_chw(
@@ -64,6 +75,43 @@ namespace lfs::training::kernels {
         float* grad_grid, float* grad_rgb,
         int L, int H, int W, int h, int w,
         const float* shared_offset,
+        const float* guidance_map = nullptr,
+        cudaStream_t stream = nullptr);
+
+    void launch_bilateral_grid_slice_backward_exposure_chroma_chw_rgb_only(
+        const float* grid, const float* rgb, const float* grad_output,
+        float* grad_rgb,
+        int L, int H, int W, int h, int w,
+        const float* shared_offset,
+        const float* guidance_map = nullptr,
+        cudaStream_t stream = nullptr);
+
+    inline constexpr int kAutoDepthGuidanceReduceBlocks = 256;
+
+    void launch_build_metric_depth_guidance(
+        const float* target_depth,
+        const float* rendered_depth,
+        const float* rendered_alpha,
+        float* guidance_out,
+        int h, int w,
+        float anchor_scale,
+        float anchor_shift,
+        float log_lo,
+        float log_hi,
+        float fallback_depth,
+        cudaStream_t stream = nullptr);
+
+    void launch_build_auto_depth_guidance(
+        const float* rendered_depth,
+        const float* rendered_alpha,
+        const float* target_depth,
+        float anchor_scale,
+        float anchor_shift,
+        bool use_target_depth,
+        float* guidance_out,
+        float* reduce_buf,
+        float* bounds_buf,
+        int h, int w,
         cudaStream_t stream = nullptr);
 
     // Pre-privatisation scatter kernels, compiled for equivalence tests only.
@@ -106,6 +154,18 @@ namespace lfs::training::kernels {
     void launch_bilateral_grid_tv_backward(
         const float* grids, float grad_output, float* grad_grids,
         int N, int C, int L, int H, int W, int norm_n,
+        cudaStream_t stream = nullptr);
+
+    void launch_bilateral_grid_charbonnier_tv_forward(
+        const float* grids, float* tv_loss, float* temp_buffer,
+        int N, int C, int L, int H, int W, int norm_n,
+        float scale, float eps, float z_weight, float zero_prior_rel_weight,
+        cudaStream_t stream = nullptr);
+
+    void launch_bilateral_grid_charbonnier_tv_backward(
+        const float* grids, float grad_output, float* grad_grids,
+        int N, int C, int L, int H, int W, int norm_n,
+        float eps, float z_weight, float zero_prior_rel_weight,
         cudaStream_t stream = nullptr);
 
     // Utility kernels

@@ -33,11 +33,16 @@ namespace lfs::training {
     namespace {
         constexpr uint32_t CHECKPOINT_MAGIC = 0x4C464247; // "LFBG"
         constexpr uint32_t CHECKPOINT_MIN_VERSION = 1;
-        constexpr uint32_t CHECKPOINT_VERSION = 3;
-        constexpr uint32_t CONFIG_SCHEMA_VERSION = 3;
+        constexpr uint32_t CHECKPOINT_VERSION = 4;
+        constexpr uint32_t CONFIG_SCHEMA_VERSION = 4;
         constexpr uint32_t CONFIG_SCHEMA_V1_BYTES = 52;
         constexpr uint32_t CONFIG_SCHEMA_V2_BYTES = 56;
         constexpr uint32_t CONFIG_SCHEMA_V3_BYTES = 60;
+        constexpr uint32_t CONFIG_SCHEMA_V4_BYTES = 72;
+
+        constexpr float kCharbonnierTvScale = 0.015f;
+        constexpr float kCharbonnierTvEps = 0.05f;
+        constexpr float kCharbonnierTvZWeight = 0.5f;
 
         [[nodiscard]] bool is_known_parameterization(const int32_t value) {
             return value == static_cast<int32_t>(BilateralGridParameterization::Affine) ||
@@ -67,7 +72,7 @@ namespace lfs::training {
             // Schema is append-only. Bump the schema version and append fields;
             // payload size lets older readers skip the suffix and retain defaults.
             write_little_endian(os, CONFIG_SCHEMA_VERSION, "bilateral-grid config schema");
-            write_little_endian(os, CONFIG_SCHEMA_V3_BYTES, "bilateral-grid config size");
+            write_little_endian(os, CONFIG_SCHEMA_V4_BYTES, "bilateral-grid config size");
             write_little_endian(os, config.lr, "bilateral-grid config lr");
             write_little_endian(os, config.beta1, "bilateral-grid config beta1");
             write_little_endian(os, config.beta2, "bilateral-grid config beta2");
@@ -81,6 +86,12 @@ namespace lfs::training {
                                 "bilateral-grid config parameterization");
             write_little_endian(os, static_cast<int32_t>(config.use_adagrad ? 1 : 0),
                                 "bilateral-grid config use_adagrad");
+            write_little_endian(os, static_cast<int32_t>(config.per_image_adam ? 1 : 0),
+                                "bilateral-grid config per_image_adam");
+            write_little_endian(os, static_cast<int32_t>(config.charbonnier_tv ? 1 : 0),
+                                "bilateral-grid config charbonnier_tv");
+            write_little_endian(os, config.zero_prior_weight,
+                                "bilateral-grid config zero_prior_weight");
         }
 
         [[nodiscard]] DeserializedGridConfig deserialize_config(std::istream& is) {
@@ -127,6 +138,18 @@ namespace lfs::training {
                     read_little_endian<int32_t>(is, "bilateral-grid config use_adagrad");
                 parsed.config.use_adagrad = (use_adagrad != 0);
                 consumed = CONFIG_SCHEMA_V3_BYTES;
+            }
+            if (payload_bytes >= CONFIG_SCHEMA_V4_BYTES) {
+                const int32_t per_image_adam =
+                    read_little_endian<int32_t>(is, "bilateral-grid config per_image_adam");
+                const int32_t charbonnier_tv =
+                    read_little_endian<int32_t>(is, "bilateral-grid config charbonnier_tv");
+                const float zero_prior_weight =
+                    read_little_endian<float>(is, "bilateral-grid config zero_prior_weight");
+                parsed.config.per_image_adam = (per_image_adam != 0);
+                parsed.config.charbonnier_tv = (charbonnier_tv != 0);
+                parsed.config.zero_prior_weight = zero_prior_weight;
+                consumed = CONFIG_SCHEMA_V4_BYTES;
             }
             config_serialization_detail::skip_bytes(
                 is, payload_bytes - consumed, "bilateral-grid config");
@@ -183,7 +206,8 @@ namespace lfs::training {
                 !std::isfinite(config.beta2) || config.beta2 < 0.0 || config.beta2 >= 1.0 ||
                 !std::isfinite(config.eps) || config.eps <= 0.0 || config.warmup_steps < 0 ||
                 !std::isfinite(config.warmup_start_factor) || config.warmup_start_factor < 0.0 ||
-                !std::isfinite(config.final_lr_factor) || config.final_lr_factor <= 0.0) {
+                !std::isfinite(config.final_lr_factor) || config.final_lr_factor <= 0.0 ||
+                !std::isfinite(config.zero_prior_weight) || config.zero_prior_weight < 0.0f) {
                 throw std::invalid_argument("Invalid BilateralGrid optimizer configuration");
             }
 
@@ -234,6 +258,25 @@ namespace lfs::training {
                 .width = static_cast<int>(width),
             };
         }
+
+        [[nodiscard]] lfs::core::Tensor prepare_guidance_map(
+            const lfs::core::Tensor& guidance,
+            const ImageLayout& layout,
+            const std::string_view operation) {
+            if (!guidance.is_valid() || guidance.numel() == 0) {
+                return {};
+            }
+            if (guidance.device() != lfs::core::Device::CUDA ||
+                guidance.dtype() != lfs::core::DataType::Float32) {
+                throw std::invalid_argument(std::string(operation) + ": guidance map must be CUDA Float32");
+            }
+            if (guidance.ndim() != 2 ||
+                static_cast<int>(guidance.shape()[0]) != layout.height ||
+                static_cast<int>(guidance.shape()[1]) != layout.width) {
+                throw std::invalid_argument(std::string(operation) + ": guidance map shape must match image [H, W]");
+            }
+            return guidance.is_contiguous() ? guidance : guidance.contiguous();
+        }
     } // namespace
 
     BilateralGrid::BilateralGrid(int num_images, int grid_W, int grid_H, int grid_L,
@@ -283,6 +326,7 @@ namespace lfs::training {
         tv_loss_scalar_ = lfs::core::Tensor::zeros({1}, lfs::core::Device::CUDA);
 
         last_step_.assign(n, 0);
+        image_steps_.assign(n, 0);
 
         rebuild_identity_mean();
         // Every cell starts at the identity, so the dataset mean is the identity itself.
@@ -292,27 +336,32 @@ namespace lfs::training {
                   grid_W, grid_H, grid_L, num_images, channels_, config.lr);
     }
 
-    lfs::core::Tensor BilateralGrid::apply(const lfs::core::Tensor& rgb, int image_idx) {
+    lfs::core::Tensor BilateralGrid::apply(const lfs::core::Tensor& rgb, int image_idx,
+                                           const lfs::core::Tensor& guidance) {
         const ImageLayout layout = validate_image_tensor(rgb, "BilateralGrid::apply");
         const auto& shape = rgb.shape();
         auto output = layout.chw
                           ? lfs::core::Tensor::empty({3, shape[1], shape[2]}, lfs::core::Device::CUDA)
                           : lfs::core::Tensor::empty({shape[0], shape[1], 3}, lfs::core::Device::CUDA);
-        apply_into(rgb.contiguous(), output, image_idx);
+        apply_into(rgb.contiguous(), output, image_idx, guidance);
         return output;
     }
 
-    void BilateralGrid::apply_in_place(lfs::core::Tensor& rgb, int image_idx) {
+    void BilateralGrid::apply_in_place(lfs::core::Tensor& rgb, int image_idx,
+                                       const lfs::core::Tensor& guidance) {
         LFS_ASSERT(rgb.is_contiguous());
-        apply_into(rgb, rgb, image_idx);
+        apply_into(rgb, rgb, image_idx, guidance);
     }
 
-    void BilateralGrid::apply_into(const lfs::core::Tensor& rgb, lfs::core::Tensor& output, int image_idx) {
+    void BilateralGrid::apply_into(const lfs::core::Tensor& rgb, lfs::core::Tensor& output, int image_idx,
+                                   const lfs::core::Tensor& guidance) {
         if (image_idx < 0 || image_idx >= num_images_) {
             throw std::out_of_range("BilateralGrid::apply: image_idx out of range");
         }
 
         const ImageLayout layout = validate_image_tensor(rgb, "BilateralGrid::apply");
+        const auto guidance_map = prepare_guidance_map(guidance, layout, "BilateralGrid::apply");
+        const float* guidance_ptr = guidance_map.is_valid() ? guidance_map.ptr<float>() : nullptr;
         const float* grid_ptr = device_slice(resident_grids_, resident_slot(image_idx));
         const float* offset_ptr = shared_offset_.ptr<float>();
         assert(static_cast<int>(grids_.shape()[1]) == channels_);
@@ -323,7 +372,7 @@ namespace lfs::training {
                 kernels::launch_bilateral_grid_slice_forward_exposure_chroma_chw(
                     grid_ptr, rgb.ptr<float>(), output.ptr<float>(),
                     grid_guidance_, grid_height_, grid_width_, layout.height, layout.width,
-                    offset_ptr, stream);
+                    offset_ptr, guidance_ptr, stream);
             } else {
                 kernels::launch_bilateral_grid_slice_forward_chw(
                     grid_ptr, rgb.ptr<float>(), output.ptr<float>(),
@@ -337,7 +386,7 @@ namespace lfs::training {
             kernels::launch_bilateral_grid_slice_forward_exposure_chroma(
                 grid_ptr, rgb.ptr<float>(), output.ptr<float>(),
                 grid_guidance_, grid_height_, grid_width_, layout.height, layout.width,
-                offset_ptr, stream);
+                offset_ptr, guidance_ptr, stream);
         } else {
             kernels::launch_bilateral_grid_slice_forward(
                 grid_ptr, rgb.ptr<float>(), output.ptr<float>(),
@@ -348,27 +397,40 @@ namespace lfs::training {
 
     lfs::core::Tensor BilateralGrid::backward(const lfs::core::Tensor& rgb,
                                               const lfs::core::Tensor& grad_output,
-                                              int image_idx) {
+                                              int image_idx,
+                                              const lfs::core::Tensor& guidance) {
         const ImageLayout layout = validate_image_tensor(rgb, "BilateralGrid::backward");
         const auto& shape = rgb.shape();
         auto grad_rgb = layout.chw
                             ? lfs::core::Tensor::empty({3, shape[1], shape[2]}, lfs::core::Device::CUDA)
                             : lfs::core::Tensor::empty({shape[0], shape[1], 3}, lfs::core::Device::CUDA);
-        backward_into(rgb, grad_output.contiguous(), grad_rgb, image_idx);
+        backward_into(rgb, grad_output.contiguous(), grad_rgb, image_idx, guidance, true);
         return grad_rgb;
     }
 
-    void BilateralGrid::backward_in_place(const lfs::core::Tensor& rgb, lfs::core::Tensor& grad, int image_idx) {
+    void BilateralGrid::backward_in_place(const lfs::core::Tensor& rgb, lfs::core::Tensor& grad, int image_idx,
+                                          const lfs::core::Tensor& guidance) {
         LFS_ASSERT(grad.is_contiguous());
-        backward_into(rgb, grad, grad, image_idx);
+        backward_into(rgb, grad, grad, image_idx, guidance, true);
+    }
+
+    void BilateralGrid::backward_rgb_only_in_place(const lfs::core::Tensor& rgb, lfs::core::Tensor& grad, int image_idx,
+                                                   const lfs::core::Tensor& guidance) {
+        LFS_ASSERT(grad.is_contiguous());
+        backward_into(rgb, grad, grad, image_idx, guidance, false);
     }
 
     void BilateralGrid::backward_into(const lfs::core::Tensor& rgb,
                                       const lfs::core::Tensor& grad_output,
                                       lfs::core::Tensor& grad_rgb,
-                                      int image_idx) {
+                                      int image_idx,
+                                      const lfs::core::Tensor& guidance,
+                                      const bool accumulate_grid_grad) {
         if (image_idx < 0 || image_idx >= num_images_) {
             throw std::out_of_range("BilateralGrid::backward: image_idx out of range");
+        }
+        if (!accumulate_grid_grad && parameterization_ != BilateralGridParameterization::ExposureChroma) {
+            throw std::logic_error("BilateralGrid::backward_rgb_only_in_place is only supported for ExposureChroma");
         }
 
         const ImageLayout layout = validate_image_tensor(rgb, "BilateralGrid::backward");
@@ -376,6 +438,8 @@ namespace lfs::training {
         if (rgb.shape() != grad_output.shape() || layout.chw != grad_layout.chw)
             throw std::invalid_argument("BilateralGrid::backward: rgb and grad_output shapes must match");
 
+        const auto guidance_map = prepare_guidance_map(guidance, layout, "BilateralGrid::backward");
+        const float* guidance_ptr = guidance_map.is_valid() ? guidance_map.ptr<float>() : nullptr;
         const auto rgb_cont = rgb.contiguous();
         const float* grid_ptr = device_slice(resident_grids_, resident_slot(image_idx));
         const float* offset_ptr = shared_offset_.ptr<float>();
@@ -383,16 +447,26 @@ namespace lfs::training {
         assert(static_cast<int>(grids_.shape()[1]) == channels_);
 
         const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
-        LFS_CUDA_CHECK(cudaMemsetAsync(
-            grad_grid_ptr, 0, slice_elements() * sizeof(float), stream));
+        if (accumulate_grid_grad) {
+            LFS_CUDA_CHECK(cudaMemsetAsync(
+                grad_grid_ptr, 0, slice_elements() * sizeof(float), stream));
+        }
 
         if (layout.chw) {
             if (parameterization_ == BilateralGridParameterization::ExposureChroma) {
-                kernels::launch_bilateral_grid_slice_backward_exposure_chroma_chw(
-                    grid_ptr, rgb_cont.ptr<float>(), grad_output.ptr<float>(),
-                    grad_grid_ptr, grad_rgb.ptr<float>(),
-                    grid_guidance_, grid_height_, grid_width_, layout.height, layout.width,
-                    offset_ptr, stream);
+                if (accumulate_grid_grad) {
+                    kernels::launch_bilateral_grid_slice_backward_exposure_chroma_chw(
+                        grid_ptr, rgb_cont.ptr<float>(), grad_output.ptr<float>(),
+                        grad_grid_ptr, grad_rgb.ptr<float>(),
+                        grid_guidance_, grid_height_, grid_width_, layout.height, layout.width,
+                        offset_ptr, guidance_ptr, stream);
+                } else {
+                    kernels::launch_bilateral_grid_slice_backward_exposure_chroma_chw_rgb_only(
+                        grid_ptr, rgb_cont.ptr<float>(), grad_output.ptr<float>(),
+                        grad_rgb.ptr<float>(),
+                        grid_guidance_, grid_height_, grid_width_, layout.height, layout.width,
+                        offset_ptr, guidance_ptr, stream);
+                }
             } else {
                 kernels::launch_bilateral_grid_slice_backward_chw(
                     grid_ptr, rgb_cont.ptr<float>(), grad_output.ptr<float>(),
@@ -404,11 +478,19 @@ namespace lfs::training {
         }
 
         if (parameterization_ == BilateralGridParameterization::ExposureChroma) {
-            kernels::launch_bilateral_grid_slice_backward_exposure_chroma(
-                grid_ptr, rgb_cont.ptr<float>(), grad_output.ptr<float>(),
-                grad_grid_ptr, grad_rgb.ptr<float>(),
-                grid_guidance_, grid_height_, grid_width_, layout.height, layout.width,
-                offset_ptr, stream);
+            if (accumulate_grid_grad) {
+                kernels::launch_bilateral_grid_slice_backward_exposure_chroma(
+                    grid_ptr, rgb_cont.ptr<float>(), grad_output.ptr<float>(),
+                    grad_grid_ptr, grad_rgb.ptr<float>(),
+                    grid_guidance_, grid_height_, grid_width_, layout.height, layout.width,
+                    offset_ptr, guidance_ptr, stream);
+            } else {
+                kernels::launch_bilateral_grid_slice_backward_exposure_chroma_rgb_only(
+                    grid_ptr, rgb_cont.ptr<float>(), grad_output.ptr<float>(),
+                    grad_rgb.ptr<float>(),
+                    grid_guidance_, grid_height_, grid_width_, layout.height, layout.width,
+                    offset_ptr, guidance_ptr, stream);
+            }
         } else {
             kernels::launch_bilateral_grid_slice_backward(
                 grid_ptr, rgb_cont.ptr<float>(), grad_output.ptr<float>(),
@@ -437,11 +519,20 @@ namespace lfs::training {
         const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
         LFS_CUDA_CHECK(cudaMemsetAsync(
             tv_loss_scalar_.ptr<float>(), 0, sizeof(float), stream));
-        kernels::launch_bilateral_grid_tv_forward(
-            device_slice(resident_grids_, resident_slot(image_idx)), tv_loss_scalar_.ptr<float>(),
-            tv_temp_buffer_.ptr<float>(),
-            1, channels_, grid_guidance_, grid_height_, grid_width_,
-            1, stream);
+        if (config_.charbonnier_tv) {
+            const float zero_prior_rel = config_.zero_prior_weight / kCharbonnierTvScale;
+            kernels::launch_bilateral_grid_charbonnier_tv_forward(
+                device_slice(resident_grids_, resident_slot(image_idx)), tv_loss_scalar_.ptr<float>(),
+                tv_temp_buffer_.ptr<float>(),
+                1, channels_, grid_guidance_, grid_height_, grid_width_,
+                1, kCharbonnierTvScale, kCharbonnierTvEps, kCharbonnierTvZWeight, zero_prior_rel, stream);
+        } else {
+            kernels::launch_bilateral_grid_tv_forward(
+                device_slice(resident_grids_, resident_slot(image_idx)), tv_loss_scalar_.ptr<float>(),
+                tv_temp_buffer_.ptr<float>(),
+                1, channels_, grid_guidance_, grid_height_, grid_width_,
+                1, stream);
+        }
         return tv_loss_scalar_;
     }
 
@@ -459,10 +550,19 @@ namespace lfs::training {
             throw std::out_of_range("BilateralGrid::tv_backward: image_idx out of range");
         }
         const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
-        kernels::launch_bilateral_grid_tv_backward(
-            device_slice(resident_grids_, resident_slot(image_idx)), tv_weight, slice_grad_.ptr<float>(),
-            1, channels_, grid_guidance_, grid_height_, grid_width_,
-            1, stream);
+        if (config_.charbonnier_tv) {
+            const float zero_prior_rel = config_.zero_prior_weight / kCharbonnierTvScale;
+            kernels::launch_bilateral_grid_charbonnier_tv_backward(
+                device_slice(resident_grids_, resident_slot(image_idx)),
+                tv_weight * kCharbonnierTvScale, slice_grad_.ptr<float>(),
+                1, channels_, grid_guidance_, grid_height_, grid_width_,
+                1, kCharbonnierTvEps, kCharbonnierTvZWeight, zero_prior_rel, stream);
+        } else {
+            kernels::launch_bilateral_grid_tv_backward(
+                device_slice(resident_grids_, resident_slot(image_idx)), tv_weight, slice_grad_.ptr<float>(),
+                1, channels_, grid_guidance_, grid_height_, grid_width_,
+                1, stream);
+        }
     }
 
     void BilateralGrid::optimizer_step() {
@@ -493,6 +593,23 @@ namespace lfs::training {
             return;
         }
         float* const exp_avg = device_slice(resident_exp_avg_, slot);
+        if (config_.per_image_adam) {
+            if (image_steps_.size() != static_cast<size_t>(num_images_)) {
+                image_steps_.assign(static_cast<size_t>(num_images_), 0);
+            }
+            const int64_t t = ++image_steps_[static_cast<size_t>(image_idx)];
+            const float bc1_rcp = static_cast<float>(1.0 / (1.0 - std::pow(config_.beta1, static_cast<double>(t))));
+            const float bc2_sqrt_rcp = static_cast<float>(1.0 / std::sqrt(1.0 - std::pow(config_.beta2, static_cast<double>(t))));
+            kernels::launch_bilateral_grid_adam_update(
+                device_slice(resident_grids_, slot), exp_avg,
+                exp_avg_sq, slice_grad_.ptr<float>(),
+                static_cast<int>(slice_elements()),
+                static_cast<float>(current_lr_),
+                static_cast<float>(config_.beta1), static_cast<float>(config_.beta2),
+                bc1_rcp, bc2_sqrt_rcp, static_cast<float>(config_.eps), stream);
+            last_step_[static_cast<size_t>(image_idx)] = step_;
+            return;
+        }
         const int64_t K = step_ - last_step_[static_cast<size_t>(image_idx)];
         if (K > 1) {
             const double skipped = static_cast<double>(K - 1);
@@ -519,26 +636,30 @@ namespace lfs::training {
         tv_backward(tv_weight, image_idx);
         nvtxRangePop();
 
-        const auto mean_old = channel_mean_of_image(image_idx);
+        const bool skip_projection =
+            parameterization_ == BilateralGridParameterization::ExposureChroma && config_.charbonnier_tv;
+        const lfs::core::Tensor mean_old = skip_projection ? lfs::core::Tensor{} : channel_mean_of_image(image_idx);
 
         nvtxRangePush("bilateral_grid_adam");
         optimizer_step(image_idx);
         nvtxRangePop();
 
-        nvtxRangePush("bilateral_grid_project_mean");
-        if (parameterization_ == BilateralGridParameterization::ExposureChroma) {
-            project_image_with_old_mean(image_idx, mean_old);
-        } else {
-            const auto mean_new = channel_mean_of_image(image_idx);
-            const float spatial = static_cast<float>(
-                grid_guidance_ * grid_height_ * grid_width_);
-            const float inv_n_spatial = 1.0f / (static_cast<float>(num_images_) * spatial);
-            kernels::launch_bilateral_grid_update_shared_offset(
-                channel_sum_.ptr<float>(), shared_offset_.ptr<float>(),
-                identity_mean_.ptr<float>(), mean_old.ptr<float>(), mean_new.ptr<float>(),
-                channels_, spatial, inv_n_spatial, lfs::core::getCurrentCUDAStream());
+        if (!skip_projection) {
+            nvtxRangePush("bilateral_grid_project_mean");
+            if (parameterization_ == BilateralGridParameterization::ExposureChroma) {
+                project_image_with_old_mean(image_idx, mean_old);
+            } else {
+                const auto mean_new = channel_mean_of_image(image_idx);
+                const float spatial = static_cast<float>(
+                    grid_guidance_ * grid_height_ * grid_width_);
+                const float inv_n_spatial = 1.0f / (static_cast<float>(num_images_) * spatial);
+                kernels::launch_bilateral_grid_update_shared_offset(
+                    channel_sum_.ptr<float>(), shared_offset_.ptr<float>(),
+                    identity_mean_.ptr<float>(), mean_old.ptr<float>(), mean_new.ptr<float>(),
+                    channels_, spatial, inv_n_spatial, lfs::core::getCurrentCUDAStream());
+            }
+            nvtxRangePop();
         }
-        nvtxRangePop();
 
         zero_grad();
         scheduler_step();
@@ -557,14 +678,15 @@ namespace lfs::training {
             return;
         }
 
-        if (step_ <= config_.warmup_steps) {
+        if (config_.warmup_steps > 0 && step_ <= config_.warmup_steps) {
             const double progress = static_cast<double>(step_) / config_.warmup_steps;
             const double scale = config_.warmup_start_factor + (1.0 - config_.warmup_start_factor) * progress;
             current_lr_ = initial_lr_ * scale;
         } else {
+            const int decay_steps = std::max(1, total_iterations_ - config_.warmup_steps);
             const double gamma = std::pow(config_.final_lr_factor,
-                                          1.0 / (total_iterations_ - config_.warmup_steps));
-            current_lr_ = initial_lr_ * std::pow(gamma, step_ - config_.warmup_steps);
+                                          1.0 / decay_steps);
+            current_lr_ = initial_lr_ * std::pow(gamma, std::max<int64_t>(0, step_ - config_.warmup_steps));
         }
     }
 
@@ -739,6 +861,29 @@ namespace lfs::training {
         project_image_with_old_mean(image_idx, mean_old);
     }
 
+    void BilateralGrid::anchor_mid_depth_gauge(int image_idx) {
+        if (image_idx < 0 || image_idx >= num_images_) {
+            throw std::out_of_range("BilateralGrid::anchor_mid_depth_gauge: image_idx out of range");
+        }
+        const int slot = resident_slot(image_idx);
+        const size_t z_lo = static_cast<size_t>(grid_guidance_ / 4);
+        const size_t z_hi = std::max(z_lo + 1u, static_cast<size_t>(grid_guidance_ / 2));
+        const auto band_mean =
+            resident_grids_.slice(0, static_cast<size_t>(slot), static_cast<size_t>(slot + 1))
+                .squeeze(0)
+                .slice(1, z_lo, z_hi)
+                .flatten(1)
+                .mean(1)
+                .contiguous();
+        slots_[static_cast<size_t>(slot)].dirty = true;
+        kernels::launch_bilateral_grid_project_mean(
+            device_slice(resident_grids_, slot),
+            band_mean.ptr<float>(),
+            identity_mean_.ptr<float>(),
+            1, channels_, grid_guidance_, grid_height_, grid_width_, 1,
+            lfs::core::getCurrentCUDAStream());
+    }
+
     void BilateralGrid::project_image_with_old_mean(int image_idx, const lfs::core::Tensor& mean_old) {
         if (image_idx < 0 || image_idx >= num_images_) {
             throw std::out_of_range("BilateralGrid::project_image: image_idx out of range");
@@ -791,10 +936,40 @@ namespace lfs::training {
         return max_dev;
     }
 
-    void BilateralGrid::log_eval_diagnostics() const {
-        LOG_INFO("BilateralGrid drift: max_abs_channel_mean_deviation={:.6e} parameterization={}",
+    void BilateralGrid::log_eval_diagnostics(const char* label) const {
+        const char* tag = (label && *label) ? label : "BilateralGrid";
+        LOG_INFO("{} drift: max_abs_channel_mean_deviation={:.6e} parameterization={}",
+                 tag,
                  max_abs_channel_mean_deviation(),
                  bilateral_grid_parameterization_name(parameterization_));
+        if (parameterization_ != BilateralGridParameterization::ExposureChroma ||
+            !grids_.is_valid() || grids_.ndim() != 5 || grids_.shape()[1] < 1) {
+            return;
+        }
+        flush_resident();
+        const float offset0 =
+            (shared_offset_.is_valid() && shared_offset_.numel() >= 1)
+                ? shared_offset_.cpu().ptr<float>()[0]
+                : 0.0f;
+        const auto ch0_cpu = grids_.slice(1, 0, 1).cpu().contiguous();
+        const float* ptr = ch0_cpu.ptr<float>();
+        const size_t total = ch0_cpu.numel();
+        std::vector<float> vals;
+        vals.reserve(total);
+        for (size_t i = 0; i < total; ++i) {
+            const float v = ptr[i] + offset0;
+            if (std::isfinite(v))
+                vals.push_back(v);
+        }
+        if (vals.empty())
+            return;
+        std::sort(vals.begin(), vals.end());
+        const size_t n = vals.size();
+        const auto pct = [&](const double p) -> float {
+            return vals[static_cast<size_t>(p * static_cast<double>(n - 1))];
+        };
+        LOG_INFO("{} ch0 EV (n={}): min={:.3f} p05={:.3f} p50={:.3f} p95={:.3f} max={:.3f}",
+                 tag, n, vals.front(), pct(0.05), vals[(n - 1) / 2], pct(0.95), vals.back());
     }
 
     void BilateralGrid::serialize(std::ostream& os) const {
@@ -818,6 +993,10 @@ namespace lfs::training {
         const size_t last_step_bytes = last_step_.size() * sizeof(int64_t);
         os.write(reinterpret_cast<const char*>(last_step_.data()),
                  static_cast<std::streamsize>(last_step_bytes));
+        assert(image_steps_.size() == static_cast<size_t>(num_images_));
+        const size_t image_steps_bytes = image_steps_.size() * sizeof(int64_t);
+        os.write(reinterpret_cast<const char*>(image_steps_.data()),
+                 static_cast<std::streamsize>(image_steps_bytes));
     }
 
     void BilateralGrid::deserialize(std::istream& is) {
@@ -870,7 +1049,8 @@ namespace lfs::training {
             !std::isfinite(config.beta2) || config.beta2 < 0.0 || config.beta2 >= 1.0 ||
             !std::isfinite(config.eps) || config.eps <= 0.0 || config.warmup_steps < 0 ||
             !std::isfinite(config.warmup_start_factor) || config.warmup_start_factor < 0.0 ||
-            !std::isfinite(config.final_lr_factor) || config.final_lr_factor <= 0.0) {
+            !std::isfinite(config.final_lr_factor) || config.final_lr_factor <= 0.0 ||
+            !std::isfinite(config.zero_prior_weight) || config.zero_prior_weight < 0.0f) {
             throw std::runtime_error("Invalid BilateralGrid checkpoint state");
         }
 
@@ -900,6 +1080,17 @@ namespace lfs::training {
             for (const int64_t last : last_step) {
                 if (last < 0) {
                     throw std::runtime_error("Invalid BilateralGrid checkpoint last_step");
+                }
+            }
+        }
+        std::vector<int64_t> image_steps(static_cast<size_t>(num_images), 0);
+        if (version >= 4) {
+            lfs::core::serialization_detail::read_exact(
+                is, image_steps.data(), image_steps.size() * sizeof(int64_t),
+                "bilateral-grid image_steps");
+            for (const int64_t img_step : image_steps) {
+                if (img_step < 0) {
+                    throw std::runtime_error("Invalid BilateralGrid checkpoint image_steps");
                 }
             }
         }
@@ -944,9 +1135,14 @@ namespace lfs::training {
         tv_temp_buffer_ = std::move(tv_temp_buffer);
         tv_loss_scalar_ = std::move(tv_loss_scalar);
         last_step_ = std::move(last_step);
+        image_steps_ = std::move(image_steps);
         allocate_resident_slots();
         rebuild_identity_mean();
-        rebuild_projection_state();
+        if (parameterization_ == BilateralGridParameterization::ExposureChroma && config_.charbonnier_tv) {
+            set_projection_state(identity_mean_);
+        } else {
+            rebuild_projection_state();
+        }
     }
 
     void BilateralGrid::adopt_checkpoint_state(BilateralGrid& loaded) {
@@ -978,6 +1174,7 @@ namespace lfs::training {
         std::swap(config_, loaded.config_);
         std::swap(step_, loaded.step_);
         std::swap(last_step_, loaded.last_step_);
+        std::swap(image_steps_, loaded.image_steps_);
         std::swap(current_lr_, loaded.current_lr_);
         std::swap(initial_lr_, loaded.initial_lr_);
         std::swap(total_iterations_, loaded.total_iterations_);

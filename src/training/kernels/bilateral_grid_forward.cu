@@ -245,7 +245,8 @@ namespace lfs::training::kernels {
         float* output,
         const int L, const int H, const int W,
         const int h, const int w,
-        const float* __restrict__ shared_offset) {
+        const float* __restrict__ shared_offset,
+        const float* __restrict__ guidance_map) {
 
         const int idx = blockIdx.x * blockDim.x + threadIdx.x;
         if (idx >= h * w)
@@ -262,7 +263,13 @@ namespace lfs::training::kernels {
 
         const float x = w > 1 ? static_cast<float>(wi) / (w - 1) * (W - 1) : 0.0f;
         const float y = h > 1 ? static_cast<float>(hi) / (h - 1) * (H - 1) : 0.0f;
-        const float guidance = fminf(1.0f, fmaxf(0.0f, kC2G_r * sr + kC2G_g * sg + kC2G_b * sb));
+        float guidance;
+        if (guidance_map) {
+            const float g = guidance_map[idx];
+            guidance = isfinite(g) ? fminf(1.0f, fmaxf(0.0f, g)) : 0.5f;
+        } else {
+            guidance = fminf(1.0f, fmaxf(0.0f, kC2G_r * sr + kC2G_g * sg + kC2G_b * sb));
+        }
         const float z = guidance * (L - 1);
 
         const int x0 = floorf(x), y0 = floorf(y);
@@ -290,13 +297,14 @@ namespace lfs::training::kernels {
         const float* grid, const float* rgb, float* output,
         int L, int H, int W, int h, int w,
         const float* shared_offset,
+        const float* guidance_map,
         cudaStream_t stream) {
         assert(L > 0 && H > 0 && W > 0 && h > 0 && w > 0);
         stream = resolve_stream(stream);
 
         const int blocks = (h * w + BLOCK_SIZE - 1) / BLOCK_SIZE;
         bilateral_grid_slice_forward_exposure_chroma_kernel<<<blocks, BLOCK_SIZE, 0, stream>>>(
-            grid, rgb, output, L, H, W, h, w, shared_offset);
+            grid, rgb, output, L, H, W, h, w, shared_offset, guidance_map);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.bilateral.slice_forward_exposure_chroma");
     }
 
@@ -306,7 +314,8 @@ namespace lfs::training::kernels {
         float* output,
         const int L, const int H, const int W,
         const int h, const int w,
-        const float* __restrict__ shared_offset) {
+        const float* __restrict__ shared_offset,
+        const float* __restrict__ guidance_map) {
 
         const int idx = blockIdx.x * blockDim.x + threadIdx.x;
         const int hw = h * w;
@@ -322,7 +331,13 @@ namespace lfs::training::kernels {
 
         const float x = w > 1 ? static_cast<float>(wi) / (w - 1) * (W - 1) : 0.0f;
         const float y = h > 1 ? static_cast<float>(hi) / (h - 1) * (H - 1) : 0.0f;
-        const float guidance = fminf(1.0f, fmaxf(0.0f, kC2G_r * sr + kC2G_g * sg + kC2G_b * sb));
+        float guidance;
+        if (guidance_map) {
+            const float g = guidance_map[idx];
+            guidance = isfinite(g) ? fminf(1.0f, fmaxf(0.0f, g)) : 0.5f;
+        } else {
+            guidance = fminf(1.0f, fmaxf(0.0f, kC2G_r * sr + kC2G_g * sg + kC2G_b * sb));
+        }
         const float z = guidance * (L - 1);
 
         const int x0 = floorf(x), y0 = floorf(y);
@@ -350,14 +365,245 @@ namespace lfs::training::kernels {
         const float* grid, const float* rgb, float* output,
         int L, int H, int W, int h, int w,
         const float* shared_offset,
+        const float* guidance_map,
         cudaStream_t stream) {
         assert(L > 0 && H > 0 && W > 0 && h > 0 && w > 0);
         stream = resolve_stream(stream);
 
         const int blocks = (h * w + BLOCK_SIZE - 1) / BLOCK_SIZE;
         bilateral_grid_slice_forward_exposure_chroma_chw_kernel<<<blocks, BLOCK_SIZE, 0, stream>>>(
-            grid, rgb, output, L, H, W, h, w, shared_offset);
+            grid, rgb, output, L, H, W, h, w, shared_offset, guidance_map);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.bilateral.slice_forward_exposure_chroma_chw");
+    }
+
+    __device__ __forceinline__ bool resolve_depth_guidance_sample(
+        const int idx,
+        const float* __restrict__ target_depth,
+        const float* __restrict__ rendered_depth,
+        const float* __restrict__ rendered_alpha,
+        const float anchor_scale,
+        const float anchor_shift,
+        const bool use_target_depth,
+        float& depth_out) {
+        if (use_target_depth && target_depth) {
+            const float t = target_depth[idx];
+            if (t >= 0.02f && isfinite(t)) {
+                const float dt = anchor_scale * t + anchor_shift;
+                if (dt > 1.0e-3f && isfinite(dt)) {
+                    depth_out = dt;
+                    return true;
+                }
+            }
+        }
+        if (rendered_depth && rendered_alpha) {
+            const float a = rendered_alpha[idx];
+            const float dr = rendered_depth[idx];
+            if (a > 0.1f && dr > 0.0f && isfinite(a) && isfinite(dr)) {
+                const float rd = dr / a;
+                if (rd > 1.0e-3f && isfinite(rd)) {
+                    depth_out = rd;
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    __global__ void build_metric_depth_guidance_kernel(
+        const float* __restrict__ target_depth,
+        const float* __restrict__ rendered_depth,
+        const float* __restrict__ rendered_alpha,
+        float* __restrict__ guidance_out,
+        const int hw,
+        const float anchor_scale,
+        const float anchor_shift,
+        const float log_lo,
+        const float inv_log_span,
+        const float fallback_depth) {
+        const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+        if (idx >= hw)
+            return;
+        float d = fallback_depth;
+        resolve_depth_guidance_sample(
+            idx, target_depth, rendered_depth, rendered_alpha,
+            anchor_scale, anchor_shift, target_depth != nullptr, d);
+        d = fmaxf(d, 0.05f);
+        const float norm = (logf(d) - log_lo) * inv_log_span;
+        guidance_out[idx] = isfinite(norm) ? fminf(1.0f, fmaxf(0.0f, norm)) : 0.5f;
+    }
+
+    __global__ void auto_depth_stats_stage1_kernel(
+        const float* __restrict__ rendered_depth,
+        const float* __restrict__ rendered_alpha,
+        const float* __restrict__ target_depth,
+        const float anchor_scale,
+        const float anchor_shift,
+        const bool use_target_depth,
+        float* __restrict__ reduce_buf,
+        const int hw) {
+        __shared__ double s_cnt[BLOCK_SIZE];
+        __shared__ double s_sum[BLOCK_SIZE];
+        __shared__ double s_sq[BLOCK_SIZE];
+
+        double local_cnt = 0.0;
+        double local_sum = 0.0;
+        double local_sq = 0.0;
+        const int stride = gridDim.x * blockDim.x;
+        for (int idx = blockIdx.x * blockDim.x + threadIdx.x; idx < hw; idx += stride) {
+            float d = 0.0f;
+            if (resolve_depth_guidance_sample(
+                    idx, target_depth, rendered_depth, rendered_alpha,
+                    anchor_scale, anchor_shift, use_target_depth, d)) {
+                const double ld = static_cast<double>(logf(fmaxf(d, 0.05f)));
+                local_cnt += 1.0;
+                local_sum += ld;
+                local_sq += ld * ld;
+            }
+        }
+        s_cnt[threadIdx.x] = local_cnt;
+        s_sum[threadIdx.x] = local_sum;
+        s_sq[threadIdx.x] = local_sq;
+        __syncthreads();
+
+        for (int offset = BLOCK_SIZE >> 1; offset > 0; offset >>= 1) {
+            if (threadIdx.x < offset) {
+                s_cnt[threadIdx.x] += s_cnt[threadIdx.x + offset];
+                s_sum[threadIdx.x] += s_sum[threadIdx.x + offset];
+                s_sq[threadIdx.x] += s_sq[threadIdx.x + offset];
+            }
+            __syncthreads();
+        }
+        if (threadIdx.x == 0) {
+            reduce_buf[blockIdx.x * 3 + 0] = static_cast<float>(s_cnt[0]);
+            reduce_buf[blockIdx.x * 3 + 1] = static_cast<float>(s_sum[0]);
+            reduce_buf[blockIdx.x * 3 + 2] = static_cast<float>(s_sq[0]);
+        }
+    }
+
+    __global__ void auto_depth_stats_stage2_kernel(
+        const float* __restrict__ reduce_buf,
+        const int num_blocks,
+        float* __restrict__ bounds_buf) {
+        __shared__ double s_cnt[BLOCK_SIZE];
+        __shared__ double s_sum[BLOCK_SIZE];
+        __shared__ double s_sq[BLOCK_SIZE];
+
+        double cnt = 0.0, sum = 0.0, sq = 0.0;
+        for (int i = threadIdx.x; i < num_blocks; i += blockDim.x) {
+            cnt += static_cast<double>(reduce_buf[i * 3 + 0]);
+            sum += static_cast<double>(reduce_buf[i * 3 + 1]);
+            sq += static_cast<double>(reduce_buf[i * 3 + 2]);
+        }
+        s_cnt[threadIdx.x] = cnt;
+        s_sum[threadIdx.x] = sum;
+        s_sq[threadIdx.x] = sq;
+        __syncthreads();
+
+        for (int offset = BLOCK_SIZE >> 1; offset > 0; offset >>= 1) {
+            if (threadIdx.x < offset) {
+                s_cnt[threadIdx.x] += s_cnt[threadIdx.x + offset];
+                s_sum[threadIdx.x] += s_sum[threadIdx.x + offset];
+                s_sq[threadIdx.x] += s_sq[threadIdx.x + offset];
+            }
+            __syncthreads();
+        }
+        if (threadIdx.x == 0) {
+            if (s_cnt[0] >= 16.0) {
+                const double mean = s_sum[0] / s_cnt[0];
+                const double var = fmax(0.0, s_sq[0] / s_cnt[0] - mean * mean);
+                const double std_dev = sqrt(var);
+                const float lo = static_cast<float>(mean - 2.0 * std_dev);
+                const float hi = fmaxf(lo + 0.25f, static_cast<float>(mean + 2.0 * std_dev));
+                bounds_buf[0] = lo;
+                bounds_buf[1] = hi;
+            } else {
+                bounds_buf[0] = logf(0.5f);
+                bounds_buf[1] = logf(20.0f);
+            }
+        }
+    }
+
+    __global__ void build_auto_depth_guidance_kernel(
+        const float* __restrict__ rendered_depth,
+        const float* __restrict__ rendered_alpha,
+        const float* __restrict__ target_depth,
+        const float anchor_scale,
+        const float anchor_shift,
+        const bool use_target_depth,
+        const float* __restrict__ bounds_buf,
+        float* __restrict__ guidance_out,
+        const int hw) {
+        const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+        if (idx >= hw)
+            return;
+        float d = 0.0f;
+        if (!resolve_depth_guidance_sample(
+                idx, target_depth, rendered_depth, rendered_alpha,
+                anchor_scale, anchor_shift, use_target_depth, d)) {
+            guidance_out[idx] = 1.0f;
+            return;
+        }
+        const float lo = bounds_buf[0];
+        const float inv_span = 1.0f / fmaxf(bounds_buf[1] - lo, 0.25f);
+        const float norm = (logf(fmaxf(d, 0.05f)) - lo) * inv_span;
+        guidance_out[idx] = isfinite(norm) ? fminf(1.0f, fmaxf(0.0f, norm)) : 1.0f;
+    }
+
+    void launch_build_metric_depth_guidance(
+        const float* target_depth,
+        const float* rendered_depth,
+        const float* rendered_alpha,
+        float* guidance_out,
+        const int h,
+        const int w,
+        const float anchor_scale,
+        const float anchor_shift,
+        const float log_lo,
+        const float log_hi,
+        const float fallback_depth,
+        cudaStream_t stream) {
+        assert(h > 0 && w > 0);
+        stream = resolve_stream(stream);
+        const int hw = h * w;
+        const int blocks = (hw + BLOCK_SIZE - 1) / BLOCK_SIZE;
+        const float inv_log_span = 1.0f / fmaxf(log_hi - log_lo, 0.25f);
+        build_metric_depth_guidance_kernel<<<blocks, BLOCK_SIZE, 0, stream>>>(
+            target_depth, rendered_depth, rendered_alpha, guidance_out,
+            hw, anchor_scale, anchor_shift, log_lo, inv_log_span, fallback_depth);
+        LFS_CUDA_LAUNCH_CHECK(stream, "training.bilateral.build_metric_depth_guidance");
+    }
+
+    void launch_build_auto_depth_guidance(
+        const float* rendered_depth,
+        const float* rendered_alpha,
+        const float* target_depth,
+        const float anchor_scale,
+        const float anchor_shift,
+        const bool use_target_depth,
+        float* guidance_out,
+        float* reduce_buf,
+        float* bounds_buf,
+        const int h,
+        const int w,
+        cudaStream_t stream) {
+        assert(h > 0 && w > 0);
+        stream = resolve_stream(stream);
+        const int hw = h * w;
+        const int stat_blocks = min(kAutoDepthGuidanceReduceBlocks, max(1, (hw + BLOCK_SIZE - 1) / BLOCK_SIZE));
+        auto_depth_stats_stage1_kernel<<<stat_blocks, BLOCK_SIZE, 0, stream>>>(
+            rendered_depth, rendered_alpha, target_depth,
+            anchor_scale, anchor_shift, use_target_depth, reduce_buf, hw);
+        LFS_CUDA_LAUNCH_CHECK(stream, "training.bilateral.auto_depth_stats_stage1");
+
+        auto_depth_stats_stage2_kernel<<<1, BLOCK_SIZE, 0, stream>>>(
+            reduce_buf, stat_blocks, bounds_buf);
+        LFS_CUDA_LAUNCH_CHECK(stream, "training.bilateral.auto_depth_stats_stage2");
+
+        const int pix_blocks = (hw + BLOCK_SIZE - 1) / BLOCK_SIZE;
+        build_auto_depth_guidance_kernel<<<pix_blocks, BLOCK_SIZE, 0, stream>>>(
+            rendered_depth, rendered_alpha, target_depth,
+            anchor_scale, anchor_shift, use_target_depth, bounds_buf, guidance_out, hw);
+        LFS_CUDA_LAUNCH_CHECK(stream, "training.bilateral.build_auto_depth_guidance");
     }
 
 } // namespace lfs::training::kernels

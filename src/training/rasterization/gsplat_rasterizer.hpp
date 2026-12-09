@@ -119,6 +119,8 @@ namespace lfs::training {
         bool calc_compensations = false;
         GsplatRenderMode render_mode = GsplatRenderMode::RGB;
         CameraModelType camera_model = PINHOLE;
+        float tan_half_fov_x = 1.0f;
+        float tan_half_fov_y = 1.0f;
 
         // Memory arena frame ID (for releasing arena memory in backward)
         uint64_t frame_id = 0;

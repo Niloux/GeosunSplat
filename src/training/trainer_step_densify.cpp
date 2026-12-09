@@ -730,6 +730,36 @@ namespace lfs::training {
                             cam->uid(), step_params.normal_bilateral_grid_tv_weight, normal_grid_stream);
                     }
 
+                    if (!in_popspa && camera_light_grid_ && step_params.use_exposure_correction) {
+                        const int cam_light_slot = camera_light_slot_for(cam->camera_id());
+                        if (cam_light_slot >= 0) {
+                            current_phase = StepPhase::OptimizerCommit;
+                            LFS_VRAM_SCOPE("train.camera_light_grid.step");
+                            const float cam_tv_weight = 0.5f * step_params.tv_loss_weight;
+                            auto cam_tv_loss = camera_light_grid_->tv_loss_gpu(cam_light_slot) * cam_tv_weight;
+                            loss_tensor_gpu = loss_tensor_gpu + cam_tv_loss;
+                            accum_term(loss_breakdown.tv_reg, cam_tv_loss);
+                            camera_light_grid_->step_image(cam_light_slot, cam_tv_weight);
+                            camera_light_grid_->anchor_mid_depth_gauge(cam_light_slot);
+                            ++mutation_epoch_;
+                            persistent_commit = true;
+                        }
+                    }
+
+                    if (!in_popspa && camera_veiling_glare_ && step_params.use_exposure_correction &&
+                        iter >= camera_veiling_glare_start_iter()) {
+                        const int cam_light_slot = camera_light_slot_for(cam->camera_id());
+                        if (cam_light_slot >= 0) {
+                            current_phase = StepPhase::OptimizerCommit;
+                            LFS_VRAM_SCOPE("train.camera_veiling_glare.step");
+                            auto glare_reg_loss = camera_veiling_glare_->step_camera(cam_light_slot);
+                            loss_tensor_gpu = loss_tensor_gpu + glare_reg_loss;
+                            accum_term(loss_breakdown.tv_reg, glare_reg_loss);
+                            ++mutation_epoch_;
+                            persistent_commit = true;
+                        }
+                    }
+
                     if (!in_popspa && bilateral_grid_ && step_params.bilateral_grid_active()) {
                         const bool grid_active_this_iter =
                             !step_params.use_exposure_correction ||
@@ -789,6 +819,10 @@ namespace lfs::training {
                         ppisp_->zero_grad();
                     if (bilateral_grid_)
                         bilateral_grid_->zero_grad();
+                    if (camera_light_grid_)
+                        camera_light_grid_->zero_grad();
+                    if (camera_veiling_glare_)
+                        camera_veiling_glare_->zero_grad();
                 }
 
                 // Loss readback at intervals, async: enqueue the D2H into the
@@ -984,8 +1018,14 @@ namespace lfs::training {
                         if (ppisp_ && step_params.ppisp_active() && ppisp_->isFinalized()) {
                             ppisp_->log_eval_diagnostics();
                         }
+                        if (camera_light_grid_ && step_params.use_exposure_correction) {
+                            camera_light_grid_->log_eval_diagnostics("CameraLightGrid");
+                        }
+                        if (camera_veiling_glare_ && step_params.use_exposure_correction) {
+                            camera_veiling_glare_->log_eval_diagnostics();
+                        }
                         if (bilateral_grid_ && step_params.bilateral_grid_active()) {
-                            bilateral_grid_->log_eval_diagnostics();
+                            bilateral_grid_->log_eval_diagnostics("BilateralGrid");
                         }
                         if (!metrics.cancelled)
                             latest_evaluation_ = std::move(metrics);

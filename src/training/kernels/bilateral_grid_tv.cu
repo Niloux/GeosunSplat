@@ -226,4 +226,212 @@ namespace lfs::training::kernels {
         LFS_CUDA_LAUNCH_CHECK(stream, "training.bilateral.tv_backward");
     }
 
+    __device__ __forceinline__ float charbonnier(const float d, const float eps) {
+        return sqrtf(d * d + eps * eps) - eps;
+    }
+
+    __device__ __forceinline__ float charbonnier_grad(const float d, const float eps) {
+        return d / sqrtf(d * d + eps * eps);
+    }
+
+    constexpr float kLn2 = 0.6931471805599453f;
+    constexpr float kGainEvMin = -12.0f;
+    constexpr float kGainEvMax = 8.0f;
+
+    __device__ __forceinline__ float ev_to_tv_coord(const float ev) {
+        const float clamped = fminf(fmaxf(ev, kGainEvMin), kGainEvMax);
+        return (clamped <= 0.0f) ? (exp2f(clamped) - 1.0f) : (clamped * kLn2);
+    }
+
+    __device__ __forceinline__ float ev_to_tv_deriv(const float ev) {
+        if (ev <= kGainEvMin || ev >= kGainEvMax)
+            return 0.0f;
+        return (ev <= 0.0f) ? (exp2f(ev) * kLn2) : kLn2;
+    }
+
+    __global__ void bilateral_grid_charbonnier_tv_forward_stage1_kernel(
+        const float* __restrict__ grids,
+        float* __restrict__ partial_sums,
+        int N, int C, int L, int H, int W, int norm_n,
+        float scale, float eps, float z_weight, float zero_prior_rel_weight) {
+
+        int tid = blockIdx.x * blockDim.x + threadIdx.x;
+        int stride = gridDim.x * blockDim.x;
+        int total = N * L * H * W;
+
+        float local_sum = 0.0f;
+        const float inv_x = (W > 1) ? (1.0f / static_cast<float>(L * H * (W - 1))) : 0.0f;
+        const float inv_y = (H > 1) ? (1.0f / static_cast<float>(L * (H - 1) * W)) : 0.0f;
+        const float inv_z = (L > 1) ? (z_weight / static_cast<float>((L - 1) * H * W)) : 0.0f;
+        const float inv_0 = (zero_prior_rel_weight > 0.0f)
+                                ? (zero_prior_rel_weight / static_cast<float>(L * H * W))
+                                : 0.0f;
+
+        for (int idx = tid; idx < total; idx += stride) {
+            int tmp = idx;
+            int wi = tmp % W;
+            tmp /= W;
+            int hi = tmp % H;
+            tmp /= H;
+            int li = tmp % L;
+            tmp /= L;
+            int ni = tmp;
+
+            for (int ci = 0; ci < C; ++ci) {
+                int base = (ni * C + ci) * L * H * W;
+                int cell_idx = base + (li * H + hi) * W + wi;
+                const float raw_val = load_cs(&grids[cell_idx]);
+                const float val = (ci == 0) ? ev_to_tv_coord(raw_val) : raw_val;
+
+                if (W > 1 && wi > 0) {
+                    const float raw0 = load_cs(&grids[cell_idx - 1]);
+                    const float val0 = (ci == 0) ? ev_to_tv_coord(raw0) : raw0;
+                    local_sum += charbonnier(val - val0, eps) * inv_x;
+                }
+                if (H > 1 && hi > 0) {
+                    const float raw0 = load_cs(&grids[cell_idx - W]);
+                    const float val0 = (ci == 0) ? ev_to_tv_coord(raw0) : raw0;
+                    local_sum += charbonnier(val - val0, eps) * inv_y;
+                }
+                if (L > 1 && li > 0) {
+                    const float raw0 = load_cs(&grids[cell_idx - W * H]);
+                    const float val0 = (ci == 0) ? ev_to_tv_coord(raw0) : raw0;
+                    local_sum += charbonnier(val - val0, eps) * inv_z;
+                }
+                if (inv_0 > 0.0f) {
+                    local_sum += charbonnier(val, eps) * inv_0;
+                }
+            }
+        }
+
+        local_sum = (local_sum * scale) / static_cast<float>(C * norm_n);
+        local_sum = warp_ops::block_reduce_sum(local_sum);
+
+        if (threadIdx.x == 0) {
+            partial_sums[blockIdx.x] = local_sum;
+        }
+    }
+
+    __global__ void bilateral_grid_charbonnier_tv_backward_kernel(
+        const float* __restrict__ grids,
+        const float grad_output,
+        float* __restrict__ grad_grids,
+        int N, int C, int L, int H, int W, int norm_n,
+        float eps, float z_weight, float zero_prior_rel_weight) {
+
+        int wi = blockIdx.x * blockDim.x + threadIdx.x;
+        int hi = blockIdx.y * blockDim.y + threadIdx.y;
+        int idx = blockIdx.z * blockDim.z + threadIdx.z;
+        if (wi >= W || hi >= H || idx >= (N * L))
+            return;
+
+        int li = idx % L;
+        idx /= L;
+        int ni = idx;
+
+        const float s = grad_output / static_cast<float>(C * norm_n);
+        const float sx = (W > 1) ? (s / static_cast<float>(L * H * (W - 1))) : 0.0f;
+        const float sy = (H > 1) ? (s / static_cast<float>(L * (H - 1) * W)) : 0.0f;
+        const float sz = (L > 1) ? (s * z_weight / static_cast<float>((L - 1) * H * W)) : 0.0f;
+        const float s0 = (zero_prior_rel_weight > 0.0f)
+                             ? (s * zero_prior_rel_weight / static_cast<float>(L * H * W))
+                             : 0.0f;
+
+        for (int ci = 0; ci < C; ++ci) {
+            int cell_idx = (((ni * C + ci) * L + li) * H + hi) * W + wi;
+            float g_acc = 0.0f;
+            const float raw_val = load_ro(&grids[cell_idx]);
+            const float val = (ci == 0) ? ev_to_tv_coord(raw_val) : raw_val;
+
+            if (W > 1 && wi > 0) {
+                const float raw0 = load_ro(&grids[cell_idx - 1]);
+                const float val0 = (ci == 0) ? ev_to_tv_coord(raw0) : raw0;
+                g_acc += charbonnier_grad(val - val0, eps) * sx;
+            }
+            if (W > 1 && wi < W - 1) {
+                const float raw0 = load_ro(&grids[cell_idx + 1]);
+                const float val0 = (ci == 0) ? ev_to_tv_coord(raw0) : raw0;
+                g_acc += charbonnier_grad(val - val0, eps) * sx;
+            }
+            if (H > 1 && hi > 0) {
+                const float raw0 = load_ro(&grids[cell_idx - W]);
+                const float val0 = (ci == 0) ? ev_to_tv_coord(raw0) : raw0;
+                g_acc += charbonnier_grad(val - val0, eps) * sy;
+            }
+            if (H > 1 && hi < H - 1) {
+                const float raw0 = load_ro(&grids[cell_idx + W]);
+                const float val0 = (ci == 0) ? ev_to_tv_coord(raw0) : raw0;
+                g_acc += charbonnier_grad(val - val0, eps) * sy;
+            }
+            if (L > 1 && li > 0) {
+                const float raw0 = load_ro(&grids[cell_idx - W * H]);
+                const float val0 = (ci == 0) ? ev_to_tv_coord(raw0) : raw0;
+                g_acc += charbonnier_grad(val - val0, eps) * sz;
+            }
+            if (L > 1 && li < L - 1) {
+                const float raw0 = load_ro(&grids[cell_idx + W * H]);
+                const float val0 = (ci == 0) ? ev_to_tv_coord(raw0) : raw0;
+                g_acc += charbonnier_grad(val - val0, eps) * sz;
+            }
+            if (s0 > 0.0f) {
+                g_acc += charbonnier_grad(val, eps) * s0;
+            }
+
+            if (ci == 0) {
+                grad_grids[cell_idx] += g_acc * ev_to_tv_deriv(raw_val);
+            } else {
+                grad_grids[cell_idx] += g_acc;
+            }
+        }
+    }
+
+    void launch_bilateral_grid_charbonnier_tv_forward(
+        const float* grids,
+        float* tv_loss,
+        float* temp_buffer,
+        int N, int C, int L, int H, int W, int norm_n,
+        float scale, float eps, float z_weight, float zero_prior_rel_weight,
+        cudaStream_t stream) {
+        assert(N > 0 && C > 0 && L > 0 && H > 0 && W > 0);
+        stream = resolve_stream(stream);
+        if (norm_n <= 0)
+            norm_n = N;
+
+        const int threads = 256;
+        const int total = N * L * H * W;
+        const int num_blocks = min((total + threads - 1) / threads, 2048);
+
+        bilateral_grid_charbonnier_tv_forward_stage1_kernel<<<num_blocks, threads, 0, stream>>>(
+            grids, temp_buffer, N, C, L, H, W, norm_n, scale, eps, z_weight, zero_prior_rel_weight);
+        LFS_CUDA_LAUNCH_CHECK(stream, "training.bilateral.charbonnier_tv_forward_stage1");
+
+        bilateral_grid_tv_forward_stage2_kernel<<<1, threads, 0, stream>>>(
+            temp_buffer, tv_loss, num_blocks);
+        LFS_CUDA_LAUNCH_CHECK(stream, "training.bilateral.charbonnier_tv_forward_stage2");
+    }
+
+    void launch_bilateral_grid_charbonnier_tv_backward(
+        const float* grids,
+        float grad_output,
+        float* grad_grids,
+        int N, int C, int L, int H, int W, int norm_n,
+        float eps, float z_weight, float zero_prior_rel_weight,
+        cudaStream_t stream) {
+        assert(N > 0 && C > 0 && L > 0 && H > 0 && W > 0);
+        stream = resolve_stream(stream);
+        if (norm_n <= 0)
+            norm_n = N;
+
+        dim3 block(4, 4, 4);
+        dim3 grid_dim(
+            (W + block.x - 1) / block.x,
+            (H + block.y - 1) / block.y,
+            (N * L + block.z - 1) / block.z);
+
+        bilateral_grid_charbonnier_tv_backward_kernel<<<grid_dim, block, 0, stream>>>(
+            grids, grad_output, grad_grids, N, C, L, H, W, norm_n,
+            eps, z_weight, zero_prior_rel_weight);
+        LFS_CUDA_LAUNCH_CHECK(stream, "training.bilateral.charbonnier_tv_backward");
+    }
+
 } // namespace lfs::training::kernels

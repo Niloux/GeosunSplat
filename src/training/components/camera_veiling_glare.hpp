@@ -1,0 +1,73 @@
+/* SPDX-FileCopyrightText: 2026 Geosun
+ *
+ * SPDX-License-Identifier: GPL-3.0-or-later */
+
+#pragma once
+
+#include "core/tensor.hpp"
+#include <iosfwd>
+#include <vector>
+
+namespace lfs::training {
+
+    struct CameraVeilingGlareConfig {
+        int height = 32;
+        int width = 32;
+        double lr = 0.05;
+        double beta1 = 0.92;
+        double beta2 = 0.99;
+        double eps = 1e-6;
+        int warmup_steps = 0;
+        double final_lr_factor = 0.05;
+        float l1_weight = 0.38f;
+        float sparsity_tau = 0.06f;
+        float tv_weight = 0.04f;
+        float tv_eps = 1e-3f;
+        float max_val = 1.5f;
+    };
+
+    /// Per-physical-camera sparse non-negative additive veiling-glare field.
+    /// Absorbs camera-locked optical flare / sensor veiling glare before tone-mapping
+    /// while remaining pinned at strictly 0 on clean camera regions via L1 sparsity + projection.
+    class CameraVeilingGlare {
+    public:
+        using Config = CameraVeilingGlareConfig;
+
+        CameraVeilingGlare() = default;
+        CameraVeilingGlare(int num_cameras, int total_steps, Config config = {});
+
+        void apply_in_place(lfs::core::Tensor& rgb_chw, int cam_slot) const;
+        void backward(const lfs::core::Tensor& grad_rgb_chw, int cam_slot);
+        lfs::core::Tensor step_camera(int cam_slot);
+        void zero_grad();
+        void log_eval_diagnostics() const;
+
+        void serialize(std::ostream& os) const;
+        void deserialize(std::istream& is);
+        void adopt_checkpoint_state(CameraVeilingGlare& loaded) noexcept;
+        void reset();
+
+        [[nodiscard]] int num_cameras() const noexcept { return num_cameras_; }
+        [[nodiscard]] int height() const noexcept { return config_.height; }
+        [[nodiscard]] int width() const noexcept { return config_.width; }
+        [[nodiscard]] const Config& config() const noexcept { return config_; }
+        [[nodiscard]] const std::vector<int>& cam_steps() const noexcept { return cam_steps_; }
+        [[nodiscard]] lfs::core::Tensor& grid() noexcept { return grid_; }
+        [[nodiscard]] const lfs::core::Tensor& grid() const noexcept { return grid_; }
+        [[nodiscard]] lfs::core::Tensor& grad() noexcept { return grad_; }
+        [[nodiscard]] const lfs::core::Tensor& grad() const noexcept { return grad_; }
+
+    private:
+        int num_cameras_ = 0;
+        int total_steps_ = 0;
+        int slice_elems_ = 0;
+        Config config_;
+        lfs::core::Tensor grid_;
+        lfs::core::Tensor grad_;
+        lfs::core::Tensor exp_avg_;
+        lfs::core::Tensor exp_avg_sq_;
+        lfs::core::Tensor reg_loss_buf_;
+        std::vector<int> cam_steps_;
+    };
+
+} // namespace lfs::training

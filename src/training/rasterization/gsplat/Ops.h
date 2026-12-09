@@ -414,6 +414,55 @@ namespace gsplat_lfs {
         }
     };
 
+#ifdef __CUDACC__
+    __host__ __device__ __forceinline__
+#else
+    inline
+#endif
+    float free_space_mid_scale(const float sx, const float sy, const float sz) {
+        if (sx > sy) {
+            return (sy > sz) ? sy : ((sx > sz) ? sz : sx);
+        }
+        return (sx > sz) ? sx : ((sy > sz) ? sz : sy);
+    }
+
+#ifdef __CUDACC__
+    __host__ __device__ __forceinline__
+#else
+    inline
+#endif
+    float free_space_effective_weight(
+        const float depth,
+        const float ray_dist,
+        const float fs_lim,
+        const float fs_weight,
+        const float s_mid) {
+        if (!(fs_lim > 0.0f && depth > 0.0f && depth < fs_lim && fs_weight > 0.0f)) {
+            return 0.0f;
+        }
+        if (!(s_mid > 0.0f && ray_dist > 0.0f)) {
+            return fs_weight;
+        }
+        // Dimensionless projected angular half-width (radians): invariant to scene scale.
+        // Thin wires / cables / distant branches (s_mid / ray_dist <= 0.015 rad) keep 1x base weight;
+        // wide volumetric air floaters (>= 0.035 rad) ramp smoothly to full boost.
+        const float ang_mid = s_mid / ray_dist;
+        const float ang_t = (ang_mid - 0.015f) * (1.0f / 0.020f);
+        if (ang_t <= 0.0f) {
+            return fs_weight;
+        }
+        const float wide_gate = (ang_t >= 1.0f) ? 1.0f : ang_t;
+        // Dimensionless relative gap inside the conservative free-space boundary.
+        const float rel_gap = (fs_lim - depth) / fs_lim;
+        const float rel_t = (rel_gap - 0.12f) * (1.0f / 0.20f);
+        if (rel_t <= 0.0f) {
+            return fs_weight;
+        }
+        const float rel_gate = (rel_t >= 1.0f) ? 1.0f : rel_t;
+        constexpr float kWideAirMaxBoost = 9.0f;
+        return fs_weight * (1.0f + kWideAirMaxBoost * wide_gate * rel_gate);
+    }
+
     void rasterize_to_pixels_from_world_3dgs_bwd(
         // Gaussian parameters
         const float* means,       // [N, 3]

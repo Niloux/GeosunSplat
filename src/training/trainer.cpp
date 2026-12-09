@@ -742,6 +742,9 @@ namespace lfs::training {
         normal_consistency_scalar_ = {};
         normal_consistency_partials_ = {};
         normal_prior_depth_scalar_ = {};
+        bilateral_depth_guide_ = {};
+        bilateral_depth_reduce_buf_ = {};
+        bilateral_depth_bounds_buf_ = {};
         roi_weight_map_ = {};
         densification_ssim_workspace_ = {};
         densification_error_map_ = {};
@@ -820,6 +823,11 @@ namespace lfs::training {
         // Reset all components
         progress_.reset();
         bilateral_grid_.reset();
+        camera_light_grid_.reset();
+        camera_veiling_glare_.reset();
+        camera_light_slot_map_.clear();
+        global_depth_bounds_ready_ = false;
+        camera_light_depth_guide_ = {};
         normal_bilateral_grid_.reset();
         ppisp_.reset();
         ppisp_controller_pool_.reset();
@@ -1109,6 +1117,7 @@ namespace lfs::training {
 
         depth_anchors_.clear();
         depth_anchor_fit_attempted_ = false;
+        global_depth_bounds_ready_ = false;
         const auto configured_depth_prior = depth_prior_from_mode(params_.optimization.depth_loss_mode);
         resolved_depth_prior_ = configured_depth_prior;
         // Prefer a precomputed sidecar (written by `preprocess` or a prior run);
@@ -1412,6 +1421,7 @@ namespace lfs::training {
             }
         } else {
             depth_anchors_.clear();
+            global_depth_bounds_ready_ = false;
         }
         merge_metric_anchors();
 
@@ -1966,6 +1976,16 @@ namespace lfs::training {
                              name_of(ev_with_uid.back().second), ev_with_uid.back().first);
                 }
             }
+        }
+
+        if (camera_light_grid_) {
+            camera_light_grid_->log_eval_diagnostics("CameraLightGrid");
+        }
+        if (camera_veiling_glare_) {
+            camera_veiling_glare_->log_eval_diagnostics();
+        }
+        if (bilateral_grid_ && params_.optimization.bilateral_grid_active()) {
+            bilateral_grid_->log_eval_diagnostics("BilateralGrid");
         }
 
 #ifndef GSPLAT_DELIVERY_MODE
@@ -2694,6 +2714,16 @@ namespace lfs::training {
                 LOG_INFO("Starting from iteration: {}", current_iteration_.load());
             }
             if (evaluator_->is_enabled()) {
+        if (camera_light_grid_) {
+            camera_light_grid_->log_eval_diagnostics("CameraLightGrid");
+        }
+        if (camera_veiling_glare_) {
+            camera_veiling_glare_->log_eval_diagnostics();
+        }
+        if (bilateral_grid_ && params_.optimization.bilateral_grid_active()) {
+            bilateral_grid_->log_eval_diagnostics("BilateralGrid");
+        }
+
 #ifndef GSPLAT_DELIVERY_MODE
                 evaluator_->write_training_config(params_);
 #endif
@@ -3073,6 +3103,11 @@ namespace lfs::training {
         gradient_residual_workspace_ = {};
         strategy_.reset();
         bilateral_grid_.reset();
+        camera_light_grid_.reset();
+        camera_veiling_glare_.reset();
+        camera_light_slot_map_.clear();
+        global_depth_bounds_ready_ = false;
+        camera_light_depth_guide_ = {};
         normal_bilateral_grid_.reset();
         ppisp_.reset();
         ppisp_controller_pool_.reset();
@@ -3510,6 +3545,10 @@ namespace lfs::training {
                         ppisp_->zero_grad();
                     if (bilateral_grid_)
                         bilateral_grid_->zero_grad();
+                    if (camera_light_grid_)
+                        camera_light_grid_->zero_grad();
+                    if (camera_veiling_glare_)
+                        camera_veiling_glare_->zero_grad();
                 }
 
                 if (auto bg_res = execute_step_prepare_background(ctx); !bg_res) {
@@ -3776,6 +3815,16 @@ namespace lfs::training {
         loss_diag_window_ = {};
         sb_activation_logged_ = false;
         cropbox_bounds_logged_ = false;
+        if (camera_light_grid_) {
+            camera_light_grid_->log_eval_diagnostics("CameraLightGrid");
+        }
+        if (camera_veiling_glare_) {
+            camera_veiling_glare_->log_eval_diagnostics();
+        }
+        if (bilateral_grid_ && params_.optimization.bilateral_grid_active()) {
+            bilateral_grid_->log_eval_diagnostics("BilateralGrid");
+        }
+
 #ifndef GSPLAT_DELIVERY_MODE
         if (!params_.dataset.output_path.empty()) {
             std::error_code ec;
@@ -4258,6 +4307,10 @@ namespace lfs::training {
                         ppisp_->zero_grad();
                     if (bilateral_grid_)
                         bilateral_grid_->zero_grad();
+                    if (camera_light_grid_)
+                        camera_light_grid_->zero_grad();
+                    if (camera_veiling_glare_)
+                        camera_veiling_glare_->zero_grad();
                     if (repeat_iteration) {
                         LOG_WARN("Iteration {} ran out of VRAM ({} in a row); retrying it on another view", iter,
                                  oom_steps_in_a_row);
@@ -4663,7 +4716,8 @@ namespace lfs::training {
             ppisp_controller_pool_.get(),
             splat_tensor_allocator_, source_name, preloaded_model,
             restore_popspa ? &popspa_controller_ : nullptr,
-            restore_popspa ? popspa_optimizer_.get() : nullptr, calibration_correction_.get(), skybox_.get());
+            restore_popspa ? popspa_optimizer_.get() : nullptr, calibration_correction_.get(), skybox_.get(),
+            camera_light_grid_.get(), camera_veiling_glare_.get());
         if (!result) {
             return result;
         }
@@ -4676,6 +4730,11 @@ namespace lfs::training {
         adopt_legacy_view_uids();
         if (!params_.optimization.calibration_correction)
             calibration_correction_.reset();
+        if (!params_.optimization.use_exposure_correction) {
+            camera_light_grid_.reset();
+            camera_veiling_glare_.reset();
+            camera_light_slot_map_.clear();
+        }
         if (params_.optimization.bg_mode != lfs::core::param::BackgroundMode::Skybox) {
             skybox_bg_buffer_ = {};
             legacy_solid_mask_ = {};

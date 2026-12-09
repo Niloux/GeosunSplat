@@ -7,6 +7,7 @@
 #include "checkpoint.hpp"
 #include "components/background_sh.hpp"
 #include "components/bilateral_grid.hpp"
+#include "components/camera_veiling_glare.hpp"
 #include "components/capture_sessions.hpp"
 #include "components/corner_wedges.hpp"
 #include "components/popspa_controller.hpp"
@@ -305,6 +306,8 @@ namespace lfs::training {
         PPISPControllerPool* getPPISPControllerPool() const { return ppisp_controller_pool_.get(); }
         const CalibrationCorrection* getCalibrationCorrection() const { return calibration_correction_.get(); }
         const BilateralGrid* getBilateralGrid() const { return bilateral_grid_.get(); }
+        const BilateralGrid* getCameraLightGrid() const { return camera_light_grid_.get(); }
+        const CameraVeilingGlare* getCameraVeilingGlare() const { return camera_veiling_glare_.get(); }
         // The learned sky of --bg-mode skybox; null until a run uses that mode.
         const BackgroundSH* getSkybox() const { return skybox_.get(); }
         // Thread-safe host snapshot of the learned skybox coefficients for viewport rendering.
@@ -583,6 +586,9 @@ namespace lfs::training {
         void adopt_legacy_view_uids();
         lfs::Status initialize_calibration_correction();
         std::expected<void, std::string> initialize_bilateral_grid();
+        [[nodiscard]] int camera_light_slot_for(int camera_id) const;
+        [[nodiscard]] int camera_veiling_glare_start_iter() const;
+        void resolve_global_depth_bounds();
         std::expected<void, std::string> initialize_normal_bilateral_grid();
         std::expected<void, std::string> initialize_ppisp();
         std::expected<void, std::string> initialize_rolling_shutter(
@@ -730,6 +736,9 @@ namespace lfs::training {
 
         // Bilateral grid for appearance modeling (optional)
         std::unique_ptr<BilateralGrid> bilateral_grid_;
+        std::unique_ptr<BilateralGrid> camera_light_grid_;
+        std::unique_ptr<CameraVeilingGlare> camera_veiling_glare_;
+        std::unordered_map<int, int> camera_light_slot_map_;
         std::unique_ptr<class NormalBilateralGrid> normal_bilateral_grid_;
         core::Tensor normal_target_grad_;
 
@@ -799,6 +808,14 @@ namespace lfs::training {
         core::Tensor normal_consistency_scalar_;
         core::Tensor normal_consistency_partials_;
         core::Tensor normal_prior_depth_scalar_;
+        core::Tensor bilateral_depth_guide_;
+        core::Tensor bilateral_depth_reduce_buf_;
+        core::Tensor bilateral_depth_bounds_buf_;
+        core::Tensor camera_light_depth_guide_;
+        bool global_depth_bounds_ready_ = false;
+        float global_depth_log_lo_ = -1.6f;
+        float global_depth_log_hi_ = 2.3f;
+        float global_depth_max_d_ = 10.0f;
         core::Tensor roi_weight_map_;
         struct PhotoCornerWedges {
             int height = 0;
