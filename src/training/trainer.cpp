@@ -735,6 +735,7 @@ namespace lfs::training {
         normal_loss_grad_ = {};
         normal_loss_partials_ = {};
         depth_distortion_grad_ = {};
+        depth_distortion_s1_grad_ = {};
         median_depth_grad_ = {};
         free_space_limit_ = {};
         free_space_weight_ = {};
@@ -3056,6 +3057,7 @@ namespace lfs::training {
         normal_loss_grad_ = {};
         normal_loss_partials_ = {};
         depth_distortion_grad_ = {};
+        depth_distortion_s1_grad_ = {};
         median_depth_grad_ = {};
         free_space_limit_ = {};
         free_space_weight_ = {};

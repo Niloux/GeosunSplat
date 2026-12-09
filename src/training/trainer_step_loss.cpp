@@ -1290,6 +1290,7 @@ namespace lfs::training {
                         std::optional<RawGradientResidual> tile_raw_residual;
                         lfs::core::Tensor tile_grad_alpha;
                         lfs::core::Tensor tile_grad_depth;
+                        lfs::core::Tensor tile_grad_depth_value_only;
                         lfs::core::Tensor tile_grad_depth_sq;
                         lfs::core::Tensor tile_grad_median_depth;
                         lfs::core::Tensor tile_free_space_limit;
@@ -1304,6 +1305,8 @@ namespace lfs::training {
                         // Retain the photometric workspace view through all normal terms.
                         lfs::core::Tensor normal_terms_weight;
                         bool depth_grad_buffers_active = false;
+                        bool distortion_grad_buffers_active = false;
+                        const bool value_only_geom = step_params.value_only_geometry_grad;
                         const auto roi_weight_ptr_on_stream =
                             [&](const cudaStream_t stream) -> const float* {
                             if (!roi_weight.is_valid()) {
@@ -1346,7 +1349,9 @@ namespace lfs::training {
                             };
 
                         const auto merge_depth_grad_buffers = [&]() {
-                            if (!depth_grad_buffers_active) {
+                            const bool merge_alpha =
+                                value_only_geom ? distortion_grad_buffers_active : depth_grad_buffers_active;
+                            if (!merge_alpha) {
                                 return;
                             }
                             if (tile_grad_alpha.is_valid() && tile_grad_alpha.numel() > 0) {
@@ -1356,7 +1361,7 @@ namespace lfs::training {
                                 }
                                 depth_loss_grad_alpha_.add_(existing_alpha_grad);
                             }
-                            tile_grad_depth = depth_loss_grad_;
+                            tile_grad_depth = value_only_geom ? depth_distortion_s1_grad_ : depth_loss_grad_;
                             tile_grad_alpha = depth_loss_grad_alpha_;
                         };
 
@@ -2031,6 +2036,10 @@ namespace lfs::training {
                             }
                         }
 
+                        if (value_only_geom && depth_grad_buffers_active) {
+                            tile_grad_depth_value_only = depth_loss_grad_;
+                        }
+
                         if (gsplat_ctx && normal_supervision_started &&
                             step_params.depth_distortion_weight > 0.0f &&
                             output.depth_sq.is_valid() && output.depth_sq.numel() > 0) {
@@ -2067,7 +2076,31 @@ namespace lfs::training {
                             }
 
                             if (ramp_dist > 0.0f) {
-                                ensure_depth_grad_buffers(rendered_depth, distortion_stream, !depth_grad_buffers_active);
+                                float* dist_s1_grad_ptr = nullptr;
+                                if (value_only_geom) {
+                                    if (!depth_loss_grad_alpha_.is_valid() ||
+                                        depth_loss_grad_alpha_.shape() != rendered_depth.shape()) {
+                                        depth_loss_grad_alpha_ = lfs::core::Tensor::empty(
+                                            rendered_depth.shape(), lfs::core::Device::CUDA);
+                                    } else if (depth_grad_buffers_active) {
+                                        depth_loss_grad_alpha_.sync_to_stream(distortion_stream);
+                                    }
+                                    depth_loss_grad_alpha_.set_stream(distortion_stream);
+                                    depth_loss_grad_alpha_.zero_();
+                                    if (!depth_distortion_s1_grad_.is_valid() ||
+                                        depth_distortion_s1_grad_.shape() != rendered_depth.shape()) {
+                                        depth_distortion_s1_grad_ = lfs::core::Tensor::empty(
+                                            rendered_depth.shape(), lfs::core::Device::CUDA);
+                                    }
+                                    depth_distortion_s1_grad_.set_stream(distortion_stream);
+                                    depth_distortion_s1_grad_.zero_();
+                                    lfs::core::pin_operands({&depth_distortion_s1_grad_, &depth_loss_grad_alpha_});
+                                    dist_s1_grad_ptr = depth_distortion_s1_grad_.ptr<float>();
+                                    distortion_grad_buffers_active = true;
+                                } else {
+                                    ensure_depth_grad_buffers(rendered_depth, distortion_stream, !depth_grad_buffers_active);
+                                    dist_s1_grad_ptr = depth_loss_grad_.ptr<float>();
+                                }
                                 if (!depth_distortion_grad_.is_valid() ||
                                     depth_distortion_grad_.shape() != rendered_depth.shape()) {
                                     depth_distortion_grad_ = lfs::core::Tensor::empty(rendered_depth.shape(), lfs::core::Device::CUDA);
@@ -2110,7 +2143,7 @@ namespace lfs::training {
                                     rendered_depth.ptr<float>(),
                                     rendered_depth_sq.ptr<float>(),
                                     rendered_alpha.ptr<float>(),
-                                    depth_loss_grad_.ptr<float>(),
+                                    dist_s1_grad_ptr,
                                     depth_distortion_grad_.ptr<float>(),
                                     depth_loss_grad_alpha_.ptr<float>(),
                                     dist_w,
@@ -2665,7 +2698,9 @@ namespace lfs::training {
                                                           fuse_gut_shN ? iter : -1,
                                                           tile_grad_median_depth,
                                                           tile_free_space_limit,
-                                                          tile_free_space_weight);
+                                                          tile_free_space_weight,
+                                                          tile_grad_depth_value_only,
+                                                          value_only_geom);
                                 if (edge_weight_scoring_active_) {
                                     strategy_->on_edge_score_accumulated(iter);
                                 }

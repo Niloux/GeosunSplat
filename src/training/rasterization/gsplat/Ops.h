@@ -381,11 +381,15 @@ namespace gsplat_lfs {
     };
 
     struct ExtraDepthBwd {
-        const float* v_median_depth = nullptr;    // [C, H, W]
-        const int32_t* median_ids = nullptr;      // [C, H, W] isect_idx from forward (-1 if none)
-        const float* median_deltas = nullptr;     // [C, H, W] (d_m - d_{m-1}) from forward (0 if first splat)
-        const float* free_space_limit = nullptr;  // [C, H, W] conservative max empty-air depth (>0 active)
-        const float* free_space_weight = nullptr; // [C, H, W] per-pixel opacity suppression weight
+        const float* v_median_depth = nullptr;     // [C, H, W]
+        const int32_t* median_ids = nullptr;       // [C, H, W] isect_idx from forward (-1 if none)
+        const float* median_deltas = nullptr;      // [C, H, W] (d_m - d_{m-1}) from forward (0 if first splat)
+        const float* free_space_limit = nullptr;   // [C, H, W] conservative max empty-air depth (>0 active)
+        const float* free_space_weight = nullptr;  // [C, H, W] per-pixel opacity suppression weight
+        const float* v_depth_value_only = nullptr; // [C, H, W] depth gradient kept off opacity/transmittance
+        bool value_only_depth_channel = false;     // keep kDepthChannel off opacity/transmittance (ED/RGB_ED)
+        bool value_only_normal_grad = false;       // keep normal channels (4..6) off opacity/transmittance
+        bool value_only_median_alpha = false;      // keep median depth off opacity/transmittance
 
 #ifdef __CUDACC__
         __host__ __device__
@@ -400,7 +404,14 @@ namespace gsplat_lfs {
 #ifdef __CUDACC__
         __host__ __device__
 #endif
-        [[nodiscard]] bool enabled() const { return has_median() || has_free_space(); }
+        [[nodiscard]] bool has_value_only_depth() const { return v_depth_value_only != nullptr; }
+#ifdef __CUDACC__
+        __host__ __device__
+#endif
+        [[nodiscard]] bool enabled() const {
+            return has_median() || has_free_space() || has_value_only_depth() ||
+                   value_only_depth_channel || value_only_normal_grad || value_only_median_alpha;
+        }
     };
 
     void rasterize_to_pixels_from_world_3dgs_bwd(

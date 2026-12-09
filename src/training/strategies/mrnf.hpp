@@ -71,6 +71,7 @@ class MRNFStrategyTest_RayDepthStateFollowsItsSplats_Test;
 class MRNFStrategyTest_SparseEdgeScoreAccumulationMatchesDense_Test;
 class MRNFStrategyTest_SparseStepStatsFoldMatchesDenseAcrossSteps_Test;
 class MRNFStrategyTest_GrowthExchangeAndEdgeNormalization_Test;
+class MRNFStrategyTest_LargeViewCountScalesPeakHalfLifeAndDelaysRetirement_Test;
 
 namespace lfs::training {
 
@@ -186,6 +187,7 @@ namespace lfs::training {
         friend class ::MRNFStrategyTest_CheckpointRoundTripPreservesDensificationCycleStatsAndRenderedOnlyDecay_Test;
         friend class ::MRNFStrategyTest_DeadGhostRecyclingPrunesLowPeakGhostsAndSparesTwigsNewbornsAndWalls_Test;
         friend class ::MRNFStrategyTest_GrowthExchangeAndEdgeNormalization_Test;
+        friend class ::MRNFStrategyTest_LargeViewCountScalesPeakHalfLifeAndDelaysRetirement_Test;
 
         void clear_rendered_support(const lfs::core::Tensor& indices);
         // Frees rows the way refine() prunes them: free mask, deleted mask, zero
@@ -224,6 +226,8 @@ namespace lfs::training {
         void read_cycle_stats_state(std::istream& is);
         void flush_blend_peak_scale();
         void fold_blend_peak(bool clear_step_peak = true);
+        [[nodiscard]] double peak_half_life_steps() const;
+        [[nodiscard]] int min_retire_iter() const;
         void retire_lowest_reach(int iter, lfs::core::Tensor& prune_mask);
         // MRNF_RETIRE_SHARE x live at iter, tapering linearly from first_iter (the first refine at the
         // cap) to 0 at stop; 0 before the cap.

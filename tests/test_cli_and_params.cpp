@@ -349,4 +349,62 @@ namespace {
 #endif
     }
 
+    TEST(CliAndParamsTest, ValueOnlyGeometryGradCliAndJsonRoundTrip) {
+        EXPECT_TRUE(lfs::core::param::OptimizationParameters::mrnf_defaults().value_only_geometry_grad);
+
+        ScopedTempDir root("value_only_geom");
+        const auto data_dir = root.path / "dataset";
+        const auto out_dir = root.path / "output";
+        std::error_code ec;
+        fs::create_directories(data_dir, ec);
+
+        {
+            auto opt = lfs::core::param::OptimizationParameters::mrnf_defaults();
+            opt.value_only_geometry_grad = false;
+            nlohmann::json cfg;
+            cfg["optimization"] = opt.to_json();
+            std::ofstream ofs(data_dir / "trainer.json", std::ios::binary);
+            ofs << cfg.dump(2);
+        }
+
+        const std::string data_utf8 = lfs::core::path_to_utf8(data_dir);
+        const std::string out_utf8 = lfs::core::path_to_utf8(out_dir);
+
+        {
+            const char* argv[] = {"GeosunSplat.exe", "--headless", "-d", data_utf8.c_str(), "-o", out_utf8.c_str()};
+            auto res = lfs::app::parse_cli(6, argv, true);
+            ASSERT_TRUE(res.has_value()) << res.error();
+            ASSERT_TRUE(res->params != nullptr);
+            EXPECT_FALSE(res->params->optimization.value_only_geometry_grad);
+        }
+
+        {
+            const char* argv[] = {
+                "GeosunSplat.exe", "--headless", "-d", data_utf8.c_str(), "-o", out_utf8.c_str(),
+                "--value-only-geometry-grad"};
+            auto res = lfs::app::parse_cli(7, argv, true);
+            ASSERT_TRUE(res.has_value()) << res.error();
+            ASSERT_TRUE(res->params != nullptr);
+            EXPECT_TRUE(res->params->optimization.value_only_geometry_grad);
+        }
+
+        {
+            const char* argv[] = {
+                "GeosunSplat.exe", "--headless", "-d", data_utf8.c_str(), "-o", out_utf8.c_str(),
+                "--no-value-only-geometry-grad"};
+            auto res = lfs::app::parse_cli(7, argv, true);
+            ASSERT_TRUE(res.has_value()) << res.error();
+            ASSERT_TRUE(res->params != nullptr);
+            EXPECT_FALSE(res->params->optimization.value_only_geometry_grad);
+        }
+
+        {
+            const char* argv[] = {
+                "GeosunSplat.exe", "--headless", "-d", data_utf8.c_str(), "-o", out_utf8.c_str(),
+                "--value-only-geometry-grad", "--no-value-only-geometry-grad"};
+            auto res = lfs::app::parse_cli(8, argv, true);
+            EXPECT_FALSE(res.has_value());
+        }
+    }
+
 } // namespace

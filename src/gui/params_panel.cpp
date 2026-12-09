@@ -1116,6 +1116,7 @@ namespace lfs::gui {
                 {"深度畸变正则", "depth_distortion_weight", floatDiff(opt.depth_distortion_weight, def_opt.depth_distortion_weight)},
                 {"深度法线一致性", "normal_consistency_weight", floatDiff(opt.normal_consistency_weight, def_opt.normal_consistency_weight)},
                 {"压扁正则", "normal_flatten_weight", floatDiff(opt.normal_flatten_weight, def_opt.normal_flatten_weight)},
+                {"几何先验仅更新位置/旋转", "value_only_geometry_grad", opt.value_only_geometry_grad != def_opt.value_only_geometry_grad},
                 {"色彩方差权重", "color_variance_weight", floatDiff(opt.color_variance_weight, def_opt.color_variance_weight)},
                 {"色彩方差预热步", "color_variance_warmup_iters", opt.color_variance_warmup_iters != def_opt.color_variance_warmup_iters},
                 {"梯度损失权重", "gradient_loss_weight", floatDiff(opt.gradient_loss_weight, def_opt.gradient_loss_weight)},
@@ -1306,6 +1307,10 @@ namespace lfs::gui {
                     floatDiff(opt.normal_flatten_weight, def_opt.normal_flatten_weight),
                     [&]() { opt.normal_flatten_weight = def_opt.normal_flatten_weight; },
                     [&]() { ImGui::InputFloat("##normal_flatten_weight", &opt.normal_flatten_weight, 0.0f, 0.0f, "%.4f"); });
+            propRow("几何先验仅更新位置/旋转", "value_only_geometry_grad", "阻断外部深度/法向梯度进入不透明度以抑制雾化",
+                    opt.value_only_geometry_grad != def_opt.value_only_geometry_grad,
+                    [&]() { opt.value_only_geometry_grad = def_opt.value_only_geometry_grad; },
+                    [&]() { theme::toggleSwitch("##value_only_geometry_grad", &opt.value_only_geometry_grad); });
             propRow("色彩方差权重", "color_variance_weight", "SteadySplats 色彩方差惩罚权重 (0 为关闭)",
                     floatDiff(opt.color_variance_weight, def_opt.color_variance_weight),
                     [&]() { opt.color_variance_weight = def_opt.color_variance_weight; },

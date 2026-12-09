@@ -792,6 +792,7 @@ namespace lfs::training {
         core::Tensor normal_loss_grad_;
         core::Tensor normal_loss_partials_;
         core::Tensor depth_distortion_grad_;
+        core::Tensor depth_distortion_s1_grad_;
         core::Tensor median_depth_grad_;
         core::Tensor free_space_limit_;
         core::Tensor free_space_weight_;
