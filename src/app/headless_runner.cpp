@@ -369,12 +369,21 @@ namespace lfs::app {
             "usage:\n"
             "  GeosunSplat mesh <model.ply|model.sog|model.resume> -o <mesh.ply> -d <dataset> [options]\n"
             "\n"
-            "Renders the model, fuses the depth into a surface and writes a vertex-colored PLY.\n"
+            "Renders the model, fuses the depth into a surface, writes a vertex-colored PLY and,\n"
+            "unless --no-texture, bakes the photos into an OSGB model at --osgb.\n"
             "A .resume model needs no -d; a splat file does, for the camera poses and colors.\n"
             "\n"
             "options:\n"
             "  -d, --data-path DIR        COLMAP dataset the model was trained on\n"
             "  -o, --output mesh.ply      destination PLY\n"
+            "  --osgb DIR                 destination folder of the textured OSGB model; needed\n"
+            "                             while the texture bake is on (see --no-texture)\n"
+            "  --no-texture               write the PLY only, without baking a texture or OSGB\n"
+            "  --texel-size V             texel size on the surface; 0 derives it (default 0)\n"
+            "  --texture-size N           texture page side (default 4096)\n"
+            "  --lod-levels N             levels of detail per OSGB tile, 1-8 (default 6)\n"
+            "  --texture-sharpen V        unsharp mask amount on the pages (default 0.5)\n"
+            "  --keep-unobserved-faces    keep the faces no view colors\n"
             "  --method NAME              adaptive (default) or uniform\n"
             "  --voxel-size V             voxel size in scene units; 0 derives it (default 0)\n"
             "  --iso-threshold V          adaptive solid occupancy threshold, 0-1 (default 0.4)\n"
@@ -413,6 +422,7 @@ namespace lfs::app {
             lfs::core::SplatMeshSettings settings;
             std::string model;
             std::string output;
+            std::string osgb;
             std::vector<std::string> forwarded;
         };
 
@@ -445,9 +455,6 @@ namespace lfs::app {
                 error = "mesh: the model file comes first";
                 return false;
             }
-            // Tier A writes vertex colors only; the texture bake stays off.
-            options.settings.bake_texture = false;
-
             for (size_t i = 1; i < args.size(); ++i) {
                 std::string flag = args[i];
                 std::optional<std::string> inline_value;
@@ -529,8 +536,20 @@ namespace lfs::app {
                             throw std::invalid_argument("--method must be adaptive or uniform");
                     } else if (flag == "-o" || flag == "--output" || flag == "--output-path") {
                         options.output = value();
+                    } else if (flag == "--osgb") {
+                        options.osgb = value();
                     } else if (flag == "--no-texture") {
                         options.settings.bake_texture = false;
+                    } else if (flag == "--texel-size") {
+                        options.settings.texel_size = std::max(0.0f, std::stof(value()));
+                    } else if (flag == "--texture-size") {
+                        options.settings.texture_size = std::clamp(std::stoi(value()), 256, 8192);
+                    } else if (flag == "--lod-levels") {
+                        options.settings.lod_levels = std::clamp(std::stoi(value()), 1, 8);
+                    } else if (flag == "--texture-sharpen") {
+                        options.settings.texture_sharpen = std::max(0.0f, std::stof(value()));
+                    } else if (flag == "--keep-unobserved-faces") {
+                        options.settings.drop_unobserved_faces = false;
                     } else {
                         options.forwarded.push_back(args[i]);
                         if (inline_value)
@@ -546,6 +565,10 @@ namespace lfs::app {
                 error = "mesh needs -o <mesh.ply>";
                 return false;
             }
+            if (options.settings.bake_texture && options.osgb.empty()) {
+                error = "mesh: the texture bake needs --osgb <folder>; pass --no-texture for the PLY only";
+                return false;
+            }
             return true;
         }
 
@@ -555,6 +578,7 @@ namespace lfs::app {
 
         int run_headless_mesh(std::unique_ptr<lfs::core::param::TrainingParameters> params,
                               const lfs::core::SplatMeshSettings& settings,
+                              const std::filesystem::path& osgb_dir,
                               const bool checkpoint,
                               const int min_sm) {
             params->optimization.headless = true;
@@ -638,6 +662,15 @@ namespace lfs::app {
                      lfs::core::path_to_utf8(params->mesh_output), mesh->vertices.size(), mesh->faces.size(), mesh->views,
                      mesh->seconds_render + mesh->seconds_fusion + mesh->seconds_extract +
                          mesh->seconds_color + mesh->seconds_simplify);
+            if (mesh->tiled) {
+                size_t tiles = 0;
+                for (const auto& level : mesh->tiled->levels)
+                    if (level.level == 0)
+                        ++tiles;
+                lfs::training::write_splat_mesh_osgb(*mesh->tiled, osgb_dir);
+                LOG_INFO("OSGB model written to {} ({} tiles, {} level files)",
+                         lfs::core::path_to_utf8(osgb_dir), tiles, mesh->tiled->levels.size());
+            }
             trainer->shutdown();
             static_cast<void>(trainer.release());
             teardown_and_exit(0, true);
@@ -702,7 +735,10 @@ namespace lfs::app {
 
         params->mesh_settings = options.settings;
         params->mesh_output = output_absolute;
-        return run_headless_mesh(std::move(params), options.settings, checkpoint, min_sm);
+        const auto osgb_dir = options.osgb.empty()
+                                  ? std::filesystem::path{}
+                                  : std::filesystem::absolute(lfs::core::utf8_to_path(options.osgb));
+        return run_headless_mesh(std::move(params), options.settings, osgb_dir, checkpoint, min_sm);
     }
 
 } // namespace lfs::app

@@ -406,6 +406,8 @@ namespace lfs::app {
             standalone_splat_ = std::make_shared<lfs::core::SplatData>(std::move(*splat_res));
             if (auto ckpt_params = lfs::core::load_checkpoint_params(file); ckpt_params) {
                 params_ = std::move(*ckpt_params);
+                // The checkpoint is a training state, so starting training resumes it instead of training anew.
+                params_.resume_checkpoint = file;
             }
             standalone_path_ = file;
             {
@@ -594,6 +596,8 @@ namespace lfs::app {
                     out.standalone_splat = std::make_shared<lfs::core::SplatData>(std::move(*splat_res));
                     if (auto ckpt_params = lfs::core::load_checkpoint_params(file); ckpt_params) {
                         out.params = std::move(*ckpt_params);
+                        // The checkpoint is a training state, so starting training resumes it instead of training anew.
+                        out.params.resume_checkpoint = file;
                         out.update_params = true;
                     }
                     out.success = true;
@@ -829,6 +833,8 @@ namespace lfs::app {
             params_.dataset.output_path = lfs::core::param::default_dataset_output_path(params_.dataset.data_path);
         }
 
+        // A checkpoint holds the model itself, but the trainer still needs a model in the scene to build its
+        // strategy before it reads the checkpoint over it; the dataset's point cloud makes that stand-in.
         if (const auto res = lfs::training::initializeTrainingModel(params_, *scene_); !res) {
             error_out = res.error();
             LOG_ERROR("initializeTrainingModel failed: {}", error_out);
@@ -836,6 +842,7 @@ namespace lfs::app {
         }
 
         trainer_ = std::make_unique<lfs::training::Trainer>(*scene_);
+        // With resume_checkpoint set, initialize restores the training state from the file.
         if (const auto res = trainer_->initialize(params_); !res) {
             error_out = res.error();
             LOG_ERROR("Trainer::initialize failed: {}", error_out);

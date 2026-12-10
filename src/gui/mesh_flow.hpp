@@ -42,6 +42,8 @@ namespace lfs::gui {
         lfs::core::SplatMeshSettings settings_{};
         std::string output_path_;
         char output_buf_[1024]{};
+        std::string osgb_path_;
+        char osgb_buf_[1024]{};
 
         bool open_ = false;
         std::atomic<bool> active_{false};

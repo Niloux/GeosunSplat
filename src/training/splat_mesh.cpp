@@ -92,8 +92,12 @@ namespace lfs::training {
         constexpr int kBlendWidthPerRadius = 100;
         // The surface of a reduced level is within about 1.4 times its allowed error, and depth maps have their own.
         constexpr float kFaceErrorToTolerance = 2.f;
-        constexpr int kOsgbMaxLevels = 4;
+        constexpr int kOsgbMaxLevels = 8;
         constexpr int kOsgbMaxPage = 8192;
+        // The OSGB model is cut into a few large top-level tiles, each with its own linear chain of detail, so that a
+        // viewer pages whole tiles in and out instead of one big tree of tiny cells.
+        constexpr float kOsgbTileExtent = 250.f; // scene units
+        constexpr size_t kOsgbTileFaces = 1'000'000;
         // Sharper weights rest each vertex on fewer views and lost color on both test scenes.
         constexpr int kSimplifyThreads = 8;
         // What RAM use rises by from the end of fusion to its peak, as measured on an outdoor scene at
@@ -3552,7 +3556,9 @@ namespace lfs::training {
             // A coarse level lies as far from the surface as its faces were allowed to move.
             const auto tolerance_of = [&](const size_t face) { return face_view_tolerance(mesh, settings, face); };
 
-            // Batches of whole groups, counted in covered texels: about a fifth of the page texels on both test scenes.
+            // Batches of pages, counted in covered texels: a batch holds its own GPU buffers, so a group of pages larger
+            // than one batch is cut at a page boundary rather than kept whole, which with large tiles would hold the
+            // whole tile's pages at once.
             std::vector<size_t> covered(page_count);
             detail::parallel_for(page_count, kSimplifyThreads, [&](const size_t p) { covered[p] = rasterize_mesh_texels(mesh, p).pixels.size(); });
             struct Batch {
@@ -3562,16 +3568,15 @@ namespace lfs::training {
             std::vector<Batch> batches;
             size_t held = 0;
             for (const auto& [first, last] : page_groups) {
-                size_t texels = 0;
-                for (size_t p = first; p < last; ++p)
-                    texels += covered[p];
-                if (batches.empty() || held + texels > max_texels) {
-                    batches.push_back({.first_page = first, .last_page = last, .uses_view = std::vector<uint8_t>(views.size(), 0)});
-                    held = 0;
-                } else {
-                    batches.back().last_page = last;
+                for (size_t p = first; p < last; ++p) {
+                    if (batches.empty() || held + covered[p] > max_texels) {
+                        batches.push_back({.first_page = p, .last_page = p + 1, .uses_view = std::vector<uint8_t>(views.size(), 0)});
+                        held = 0;
+                    } else {
+                        batches.back().last_page = p + 1;
+                    }
+                    held += covered[p];
                 }
-                held += texels;
             }
             // Choosing views takes a pass over the photos; the batches, with the seams, about one more in all.
             const float pass_share = 1.f / 2.f;
@@ -5240,7 +5245,7 @@ namespace lfs::training {
                                                      [&](const float value) { core::reportProgress(stop, progress, .5f + .07f * value, stage("mesh.stage_unwrap", "Reading the photos")); });
                 gsd = vertex_gsd(mesh, choice.candidates, choice.labels, all_views, stop);
             }
-            mesh.tiled = std::make_shared<TiledMesh>(build_tiled_mesh(mesh, resolved.texel_size, std::min(resolved.texture_size, kOsgbMaxPage), levels, resolved.simplify_error, stop, 150'000, gsd));
+            mesh.tiled = std::make_shared<TiledMesh>(build_tiled_mesh(mesh, resolved.texel_size, std::min(resolved.texture_size, kOsgbMaxPage), levels, resolved.simplify_error, stop, kOsgbTileFaces, gsd, kOsgbTileExtent));
             mesh.seconds_unwrap = seconds_since(step);
             log_phase_mem("after_unwrap");
             log_mesh_ledger("after_unwrap", mesh.tiled->combined);

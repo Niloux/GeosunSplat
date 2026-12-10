@@ -236,18 +236,20 @@ namespace lfs::training {
     // Every level of every tile as one mesh, so that one pass over the photos bakes them all.
     struct TiledMesh {
         SplatMesh combined;
-        std::vector<TileLevel> levels;
+        std::vector<TileLevel> levels; // tile by tile, finest first within a tile
     };
-    // Splits the mesh into tiles of at most tile_faces, whose charts fit a page of max_page, and reduces each to up to
-    // max_levels of detail: each allows 4 times the surface deviation of the last and doubles the texel. Vertices that tiles
-    // share stay put on every level, so no cracks open between tiles. Reorders base.faces. Unwraps every level; baking remains.
+    // Splits the mesh into tiles of at most tile_faces and of a spread up to tile_extent, whose charts fit a page of
+    // max_page, and reduces each to up to max_levels of detail: each allows 4 times the surface deviation of the last and
+    // doubles the texel. Vertices that tiles share stay put on every level, so no cracks open between tiles. Reorders
+    // base.faces. Unwraps every level; baking remains. tile_extent 0 keeps the extent one page of unwrapping holds.
     // vertex_gsd, when given, is per vertex of base what one photo pixel covers there: a tile's texel then follows the
     // tenth of its vertices the photos hold the sharpest, clamped, instead of the size asked for.
-    [[nodiscard]] TiledMesh build_tiled_mesh(SplatMesh& base, float texel_size, int max_page, int max_levels, float finest_error, std::stop_token stop = {}, size_t tile_faces = 150'000, std::span<const float> vertex_gsd = {});
-    // Writes a model DasViewer opens: folder/metadata.xml and folder/Data/<tile>/<tile>.osgb, the coarsest level of a tile, with
-    // the next finer one paged in as the tile fills the screen.
+    [[nodiscard]] TiledMesh build_tiled_mesh(SplatMesh& base, float texel_size, int max_page, int max_levels, float finest_error, std::stop_token stop = {}, size_t tile_faces = 800'000, std::span<const float> vertex_gsd = {}, float tile_extent = 0.f);
     // A mesh from a PLY file, binary or text; polygons become fans. To bake a mesh made earlier or edited elsewhere.
     [[nodiscard]] SplatMesh read_splat_mesh_ply(const std::filesystem::path& path);
+    // Writes a model DasViewer opens: folder/metadata.xml, a root Model.osgb that names every top-level tile, and one
+    // folder per tile under folder/Data. Each tile pages its levels in as it fills the screen, one level at a time; a
+    // level is split into small files of a few texture pages each, so no single file is large.
     void write_splat_mesh_osgb(const TiledMesh& tiled, const std::filesystem::path& folder, const core::ProgressCallback& progress = {}, std::stop_token stop = {});
 
     [[nodiscard]] core::MeshData splat_mesh_to_mesh_data(const SplatMesh& mesh);

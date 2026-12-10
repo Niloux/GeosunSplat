@@ -142,6 +142,7 @@ set(TRAINING_NEW_SOURCES
         delaunay/Delaunay3D.cpp
         splat_mesh_texture.cpp
         splat_mesh_tiles.cpp
+        splat_mesh_osgb.cpp
         ${CMAKE_SOURCE_DIR}/external/xatlas/xatlas.cpp
         training_cropbox_mask.cpp
         trainer.cpp
@@ -182,6 +183,7 @@ target_include_directories(gsplat_training SYSTEM PRIVATE
 
 # Link dependencies
 find_package(meshoptimizer CONFIG REQUIRED)
+find_package(ZLIB REQUIRED)
 
 target_link_libraries(gsplat_training
     PUBLIC
@@ -194,6 +196,7 @@ target_link_libraries(gsplat_training
     PRIVATE
         gsplat_depth_anchor     # Shared depth-anchor fit + sidecar cache
         meshoptimizer::meshoptimizer
+        ZLIB::ZLIB              # OSGB scene compression
 )
 
 # Set C++ standard

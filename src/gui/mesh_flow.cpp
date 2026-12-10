@@ -29,9 +29,7 @@ namespace lfs::gui {
         constexpr const char* kDefaultMeshName = "mesh.ply";
     } // namespace
 
-    MeshFlow::MeshFlow() {
-        settings_.bake_texture = false;
-    }
+    MeshFlow::MeshFlow() = default;
 
     MeshFlow::~MeshFlow() {
         cancel();
@@ -78,10 +76,15 @@ namespace lfs::gui {
             ctx.showToast("先选择输出 PLY 路径", ImGui::GetTime(), ToastLevel::Warning);
             return;
         }
+        if (settings_.bake_texture && osgb_path_.empty()) {
+            ctx.showToast("先选择 OSGB 输出目录，或关闭纹理烘焙", ImGui::GetTime(), ToastLevel::Warning);
+            return;
+        }
 
         auto* ppisp = trainer->hasPPISP() ? trainer->getPPISP() : nullptr;
         const auto settings = settings_;
         const auto output = lfs::core::utf8_to_path(output_path_);
+        const auto osgb = lfs::core::utf8_to_path(osgb_path_);
 
         done_.store(false);
         ok_.store(false);
@@ -93,7 +96,7 @@ namespace lfs::gui {
         }
         active_.store(true);
 
-        worker_ = std::jthread([this, &model, cameras = std::move(cameras), ppisp, settings, output](
+        worker_ = std::jthread([this, &model, cameras = std::move(cameras), ppisp, settings, output, osgb](
                                    const std::stop_token stop) {
             // A fresh thread has no CUDA context current; without this every runtime call,
             // including the tensor pool's exit cleanup, fails with cudaErrorInitializationError.
@@ -116,9 +119,12 @@ namespace lfs::gui {
                 if (!output.parent_path().empty())
                     lfs::core::native_fs::create_directories(output.parent_path(), ec);
                 lfs::training::write_splat_mesh_ply(mesh, output);
+                if (settings.bake_texture && mesh.tiled)
+                    lfs::training::write_splat_mesh_osgb(*mesh.tiled, osgb, progress, stop);
                 {
                     std::scoped_lock lock(status_mutex_);
-                    status_ = std::format("完成：{} 顶点，{} 面", mesh.vertices.size(), mesh.faces.size());
+                    status_ = std::format("完成：{} 顶点，{} 面{}", mesh.vertices.size(), mesh.faces.size(),
+                                          settings.bake_texture ? "，已输出 OSGB" : "");
                 }
                 ok_.store(true);
             } catch (const std::exception& e) {
@@ -165,6 +171,7 @@ namespace lfs::gui {
             output_path_ = lfs::core::path_to_utf8(default_path);
         }
         std::snprintf(output_buf_, sizeof(output_buf_), "%s", output_path_.c_str());
+        std::snprintf(osgb_buf_, sizeof(osgb_buf_), "%s", osgb_path_.c_str());
 
         const float scale = std::max(1.0f, ctx.dpi_scale);
         ImGui::SetNextWindowSize(ImVec2(520.0f * scale, 720.0f * scale), ImGuiCond_FirstUseEver);
@@ -258,6 +265,25 @@ namespace lfs::gui {
             settings_.fill_hole_perimeter = std::max(0.0f, settings_.fill_hole_perimeter);
         }
 
+        if (ImGui::CollapsingHeader("纹理与 OSGB", ImGuiTreeNodeFlags_DefaultOpen)) {
+            ImGui::Checkbox("烘焙纹理并输出 OSGB", &settings_.bake_texture);
+            if (settings_.bake_texture) {
+                ImGui::InputFloat("纹素大小（0 = 自动）", &settings_.texel_size, 0.0f, 0.0f, "%.4f");
+                settings_.texel_size = std::max(0.0f, settings_.texel_size);
+                constexpr int kPageSizes[] = {1024, 2048, 4096, 8192};
+                const char* kPageNames[] = {"1024", "2048", "4096", "8192"};
+                int page = 2;
+                for (int i = 0; i < 4; ++i)
+                    if (settings_.texture_size == kPageSizes[i])
+                        page = i;
+                if (ImGui::Combo("纹理页大小", &page, kPageNames, IM_ARRAYSIZE(kPageNames)))
+                    settings_.texture_size = kPageSizes[page];
+                ImGui::SliderInt("LOD 层数", &settings_.lod_levels, 1, 8);
+                ImGui::SliderFloat("纹理锐化", &settings_.texture_sharpen, 0.0f, 1.0f, "%.2f");
+                ImGui::Checkbox("丢弃未观测面", &settings_.drop_unobserved_faces);
+            }
+        }
+
         ImGui::EndDisabled();
 
         ImGui::Spacing();
@@ -268,11 +294,24 @@ namespace lfs::gui {
         if (ImGui::InputText("##mesh_output", output_buf_, sizeof(output_buf_)))
             output_path_ = output_buf_;
         ImGui::SameLine();
-        if (ImGui::Button("浏览", ImVec2(browse_w, 0.0f))) {
+        if (ImGui::Button("浏览##ply", ImVec2(browse_w, 0.0f))) {
             if (auto dst = D3D11Host::pickSaveFile(
                     ctx.host.hwnd(), L"保存 Mesh", L"PLY Mesh (*.ply)", L"*.ply", L"ply", L"mesh.ply");
                 !dst.empty()) {
                 output_path_ = lfs::core::path_to_utf8(dst);
+            }
+        }
+
+        if (settings_.bake_texture) {
+            ImGui::Spacing();
+            ImGui::TextUnformatted("OSGB 输出目录");
+            ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - browse_w - ImGui::GetStyle().ItemSpacing.x);
+            if (ImGui::InputText("##osgb_output", osgb_buf_, sizeof(osgb_buf_)))
+                osgb_path_ = osgb_buf_;
+            ImGui::SameLine();
+            if (ImGui::Button("浏览##osgb", ImVec2(browse_w, 0.0f))) {
+                if (auto dst = D3D11Host::pickFolder(ctx.host.hwnd(), L"选择 OSGB 输出目录"); !dst.empty())
+                    osgb_path_ = lfs::core::path_to_utf8(dst);
             }
         }
 
@@ -287,10 +326,8 @@ namespace lfs::gui {
             if (ImGui::Button("开始生成", ImVec2(120.0f * scale, 0.0f)))
                 start(ctx);
             ImGui::SameLine();
-            if (ImGui::Button("恢复默认", ImVec2(120.0f * scale, 0.0f))) {
+            if (ImGui::Button("恢复默认", ImVec2(120.0f * scale, 0.0f)))
                 settings_ = lfs::core::SplatMeshSettings{};
-                settings_.bake_texture = false;
-            }
             ImGui::SameLine();
             if (ImGui::Button("关闭", ImVec2(90.0f * scale, 0.0f)))
                 open_ = false;

@@ -107,7 +107,7 @@ namespace lfs::core {
         // then stop turning into a patch per face, which a few-metre triangle makes visible; the chosen view still
         // supplies the fine detail. Off is the original composition.
         bool texture_cross_view_color = true;
-        int lod_levels = 4;            // levels of detail per OSGB tile; 1 writes the finest level only
+        int lod_levels = 6;            // levels of detail per OSGB tile; 1 writes the finest level only
         int texture_width = 0;         // render and photo width limit when baking; 0 = the photos' own
         std::string from_mesh;         // a PLY to bake instead of extracting the surface, UTF-8
         MeshFileFormat file_format = MeshFileFormat::Ply;

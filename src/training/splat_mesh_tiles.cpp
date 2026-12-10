@@ -34,6 +34,7 @@ namespace lfs::training {
         struct TileChunk {
             std::vector<SplatMesh> levels; // finest first
             std::vector<float> errors;     // surface deviation of each level from the finest
+            std::vector<std::vector<float>> level_gsds; // per level, what one photo pixel covers at its vertices
             std::array<float, 3> center{0.f, 0.f, 0.f};
             float radius = 0.f;
             float texel = 0.f; // level 0's; each level above doubles it
@@ -100,13 +101,15 @@ namespace lfs::training {
             return coarser;
         }
 
-        // Builds each tile's levels, handing every level to finish while the tile's thread still holds it. The
-        // atlas path unwraps in finish; the patch path keeps the geometry for its own packer.
-        template <class Finish>
+        // Builds each tile's levels. Unwrapping stays with the caller, level by level, so that the threads of one
+        // level do not compete with those of another tile.
         [[nodiscard]] std::vector<TileChunk> build_tile_chunks(SplatMesh& base, const float texel_size, const int max_page,
                                                                const int max_levels, const float finest_error, const std::stop_token stop,
-                                                               const size_t tile_faces, const std::span<const float> vertex_gsd, Finish finish) {
-            const float max_extent = kPieceShareOfPage * float(max_page) * texel_size;
+                                                               const size_t tile_faces, const float tile_extent,
+                                                               const std::span<const float> vertex_gsd) {
+            // A tile spreads no wider than tile_extent, so a model can be cut into a few large tiles instead of many small
+            // ones; without it, the extent keeps a chart of the tile within one page.
+            const float max_extent = tile_extent > 0.f ? tile_extent : kPieceShareOfPage * float(max_page) * texel_size;
             const auto ranges = split_mesh_into_pieces(base, tile_faces, max_extent, kTileThreads);
 
             // Vertices that tiles share stay put on every level, so that no level of a tile opens a crack against its neighbor.
@@ -124,6 +127,8 @@ namespace lfs::training {
 
             std::vector<TileChunk> tiles(ranges.size());
             detail::parallel_for(ranges.size(), kTileWorkThreads, [&](const size_t r) {
+                if (stop.stop_requested())
+                    throw core::OperationCancelled();
                 auto& tile = tiles[r];
                 SplatMesh finest;
                 std::vector<uint8_t> locks;
@@ -174,25 +179,27 @@ namespace lfs::training {
                     tile.errors.push_back(error);
                     level_gsds.push_back(std::move(coarser_gsds));
                 }
-                float texel = tile.texel;
-                for (size_t l = 0; l < tile.levels.size(); ++l) {
-                    if (stop.stop_requested())
-                        throw core::OperationCancelled();
-                    finish(tile.levels[l], texel, int(l), level_gsds[l]);
-                    texel *= 2.f;
-                }
+                tile.level_gsds = std::move(level_gsds);
             });
             return tiles;
         }
     } // namespace
 
     TiledMesh build_tiled_mesh(SplatMesh& base, const float texel_size, const int max_page, const int max_levels, const float finest_error,
-                               const std::stop_token stop, const size_t tile_faces, const std::span<const float> vertex_gsd) {
-        auto tiles = build_tile_chunks(base, texel_size, max_page, max_levels, finest_error, stop, tile_faces, vertex_gsd,
-                                       [&](SplatMesh& mesh, const float texel, const int level, const std::span<const float> gsds) {
-                                           compute_splat_mesh_normals(mesh);
-                                           unwrap_splat_mesh(mesh, texel, max_page, stop, 40'000, 1'000'000, gsds, level);
-                                       });
+                               const std::stop_token stop, const size_t tile_faces, const std::span<const float> vertex_gsd, const float tile_extent) {
+        auto tiles = build_tile_chunks(base, texel_size, max_page, max_levels, finest_error, stop, tile_faces, tile_extent, vertex_gsd);
+        // One level at a time: unwrapping already fills the machine with its own threads, and a level per tile run
+        // together would have them compete, which on large tiles cost several times the time.
+        for (auto& tile : tiles) {
+            float texel = tile.texel;
+            for (size_t l = 0; l < tile.levels.size(); ++l) {
+                if (stop.stop_requested())
+                    throw core::OperationCancelled();
+                compute_splat_mesh_normals(tile.levels[l]);
+                unwrap_splat_mesh(tile.levels[l], texel, max_page, stop, 40'000, 1'000'000, tile.level_gsds[l], int(l));
+                texel *= 2.f;
+            }
+        }
 
         TiledMesh tiled;
         auto& all = tiled.combined;
