@@ -102,7 +102,7 @@ endif()
 include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/VcpkgProfiles.cmake")
 gsplat_validate_vcpkg_profile()
 
-project(GeosunSplat VERSION 0.1.0 LANGUAGES CUDA CXX C)
+project(GeosunSplat VERSION 1.2.2 LANGUAGES CUDA CXX C)
 
 if(GSPLAT_ENABLE_GUI AND NOT WIN32)
     message(FATAL_ERROR "GSPLAT_ENABLE_GUI is only supported on Windows (Win32/D3D11)")
