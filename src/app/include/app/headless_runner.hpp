@@ -14,4 +14,8 @@ namespace lfs::app {
         std::unique_ptr<lfs::core::param::TrainingParameters> params,
         int min_sm);
 
+    /// `GeosunSplat mesh <model.ply|model.resume> -o <mesh.ply> ...`: extracts a mesh from a
+    /// trained splat model and writes a vertex-colored PLY.
+    int run_mesh_command(int argc, const char* const* argv, int min_sm);
+
 } // namespace lfs::app

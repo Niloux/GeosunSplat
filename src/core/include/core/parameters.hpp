@@ -9,6 +9,7 @@
 #include "core/image_sharpen.hpp"
 #include "core/mesh2splat.hpp"
 #include "core/path_utils.hpp"
+#include "core/splat_mesh_settings.hpp"
 
 #include <algorithm>
 #include <array>
@@ -681,6 +682,10 @@ namespace lfs::core {
             // True when the command line set any absolute step value; the GUI
             // image-count auto-scale then leaves that strategy untouched.
             bool cli_step_values_set = false;
+
+            // Splat -> mesh extraction. Unset keeps extraction disabled.
+            std::optional<SplatMeshSettings> mesh_settings = std::nullopt;
+            std::filesystem::path mesh_output;
 
             ExplicitTrainingOverrides overrides;
 

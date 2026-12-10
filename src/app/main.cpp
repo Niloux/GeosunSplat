@@ -4,6 +4,7 @@
 
 #include "app/cli_parser.hpp"
 #include "app/headless_runner.hpp"
+#include "app/partition_train_cli.hpp"
 #include "app/runtime_context.hpp"
 #include "core/crash_handler.hpp"
 #include "core/logger.hpp"
@@ -18,6 +19,7 @@
 
 #include <print>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -48,6 +50,13 @@ int main(int argc, char* argv[]) {
 #else
     constexpr bool gui_available = false;
 #endif
+
+    if (argc > 1 && std::string_view(argv[1]) == "partition-train") {
+        return lfs::app::run_partition_training(argc, argv);
+    }
+    if (argc > 1 && std::string_view(argv[1]) == "mesh") {
+        return lfs::app::run_mesh_command(argc, argv, GSPLAT_MIN_SM);
+    }
 
     auto cli_res = lfs::app::parse_cli(argc, argv, gui_available);
     if (!cli_res) {

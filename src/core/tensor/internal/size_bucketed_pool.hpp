@@ -66,6 +66,16 @@ namespace lfs::core {
             trim_cache();
         }
 
+        // Release a pooled block from any thread. A block released while the thread's CUDA
+        // state is already gone is parked and freed by the next call that has a context.
+        static void release_async(void* ptr, const size_t bytes, const cudaStream_t stream, const char* context) {
+            free_async_or_defer(ptr, bytes, stream, context);
+        }
+
+        static void retry_deferred_releases() {
+            retry_deferred_frees();
+        }
+
         static size_t get_bucket_size(size_t bytes) {
             if (bytes <= MIN_BUCKET_SIZE)
                 return MIN_BUCKET_SIZE;
@@ -144,6 +154,7 @@ namespace lfs::core {
 
         void* try_allocate_exact_cached(const size_t bytes, cudaStream_t stream = nullptr) {
             LFS_CUDA_BREADCRUMB_STREAM("tensor.exact_cache.allocate", stream);
+            retry_deferred_frees();
             ExactCachedBlock block{};
             bool found = false;
             {
@@ -335,14 +346,7 @@ namespace lfs::core {
                 const bool large_probationary_buffer =
                     bucket_size > budget / 2 && bucket.hits == 0 && bucket.misses < 2;
                 if (large_probationary_buffer) {
-                    const cudaError_t free_status = cudaFreeAsync(ptr, stream);
-                    if (free_status != cudaSuccess) {
-                        ensure_cuda_success(
-                            free_status, "cudaFreeAsync(size-bucket probationary block)",
-                            ::lfs::core::detail::format_cuda_safe("ptr={}, bytes={}, stream={}", ptr, bucket_size,
-                                                                  static_cast<void*>(stream)),
-                            LFS_SOURCE_SITE_CURRENT(), CudaFailureDisposition::LogOnlyNoLatch);
-                    }
+                    free_async_or_defer(ptr, bucket_size, stream, "cudaFreeAsync(size-bucket probationary block)");
                     publish_cache_bytes();
                     return true;
                 }
@@ -358,14 +362,8 @@ namespace lfs::core {
                         "tensor.bucket.evict", old.stream,
                         reinterpret_cast<uintptr_t>(old.ptr), bucket_size,
                         reinterpret_cast<uintptr_t>(old.stream));
-                    const cudaError_t free_status = cudaFreeAsync(old.ptr, old.stream);
-                    if (free_status != cudaSuccess) {
-                        ensure_cuda_success(
-                            free_status, "cudaFreeAsync(size-bucket entry eviction)",
-                            ::lfs::core::detail::format_cuda_safe("ptr={}, bytes={}, stream={}", old.ptr, bucket_size,
-                                                                  static_cast<void*>(old.stream)),
-                            LFS_SOURCE_SITE_CURRENT(), CudaFailureDisposition::LogOnlyNoLatch);
-                    }
+                    free_async_or_defer(old.ptr, bucket_size, old.stream,
+                                        "cudaFreeAsync(size-bucket entry eviction)");
                 }
 
                 bucket.cache.push_back({ptr, stream});
@@ -381,6 +379,7 @@ namespace lfs::core {
         }
 
         void* allocate(size_t bytes, cudaStream_t stream = nullptr) {
+            retry_deferred_frees();
             void* ptr = try_allocate_cached(bytes, stream);
             if (ptr)
                 return ptr;
@@ -412,14 +411,7 @@ namespace lfs::core {
                 return;
             if (!cache_free(ptr, bytes, stream)) {
                 retire_live_allocation(bytes);
-                const cudaError_t free_status = cudaFreeAsync(ptr, stream);
-                if (free_status != cudaSuccess) {
-                    ensure_cuda_success(
-                        free_status, "cudaFreeAsync(size-bucket uncached block)",
-                        ::lfs::core::detail::format_cuda_safe("ptr={}, bytes={}, stream={}", ptr, bytes,
-                                                              static_cast<void*>(stream)),
-                        LFS_SOURCE_SITE_CURRENT(), CudaFailureDisposition::LogOnlyNoLatch);
-                }
+                free_async_or_defer(ptr, bytes, stream, "cudaFreeAsync(size-bucket uncached block)");
             }
         }
 
@@ -468,15 +460,8 @@ namespace lfs::core {
                         "tensor.bucket.trim", block.stream,
                         reinterpret_cast<uintptr_t>(block.ptr), buckets_[i].bucket_size,
                         reinterpret_cast<uintptr_t>(block.stream));
-                    const cudaError_t free_status = cudaFreeAsync(block.ptr, block.stream);
-                    if (free_status != cudaSuccess) {
-                        ensure_cuda_success(
-                            free_status, "cudaFreeAsync(size-bucket cache trim)",
-                            ::lfs::core::detail::format_cuda_safe("ptr={}, bytes={}, stream={}", block.ptr,
-                                                                  buckets_[i].bucket_size,
-                                                                  static_cast<void*>(block.stream)),
-                            LFS_SOURCE_SITE_CURRENT(), CudaFailureDisposition::LogOnlyNoLatch);
-                    }
+                    free_async_or_defer(block.ptr, buckets_[i].bucket_size, block.stream,
+                                        "cudaFreeAsync(size-bucket cache trim)");
                 }
                 if (buckets_[i].cached_bytes > 0) {
                     bucket_bytes_cached_.fetch_sub(buckets_[i].cached_bytes, std::memory_order_relaxed);
@@ -531,14 +516,7 @@ namespace lfs::core {
                 LFS_CUDA_BREADCRUMB_STREAM_ARGS(
                     "tensor.bucket.trim", stream, reinterpret_cast<uintptr_t>(block.ptr), 0,
                     reinterpret_cast<uintptr_t>(stream));
-                const cudaError_t free_status = cudaFreeAsync(block.ptr, stream);
-                if (free_status != cudaSuccess) {
-                    ensure_cuda_success(
-                        free_status, "cudaFreeAsync(size-bucket cache trim)",
-                        ::lfs::core::detail::format_cuda_safe("ptr={}, stream={}", block.ptr,
-                                                              static_cast<void*>(stream)),
-                        LFS_SOURCE_SITE_CURRENT(), CudaFailureDisposition::LogOnlyNoLatch);
-                }
+                free_async_or_defer(block.ptr, 0, stream, "cudaFreeAsync(size-bucket cache trim)");
             }
         }
 
@@ -688,14 +666,8 @@ namespace lfs::core {
                     "tensor.bucket.budget_evict", victim.stream,
                     reinterpret_cast<uintptr_t>(victim.ptr), victim_size,
                     reinterpret_cast<uintptr_t>(victim.stream));
-                const cudaError_t free_status = cudaFreeAsync(victim.ptr, victim.stream);
-                if (free_status != cudaSuccess) {
-                    ensure_cuda_success(
-                        free_status, "cudaFreeAsync(size-bucket budget eviction)",
-                        ::lfs::core::detail::format_cuda_safe("ptr={}, bytes={}, stream={}", victim.ptr, victim_size,
-                                                              static_cast<void*>(victim.stream)),
-                        LFS_SOURCE_SITE_CURRENT(), CudaFailureDisposition::LogOnlyNoLatch);
-                }
+                free_async_or_defer(victim.ptr, victim_size, victim.stream,
+                                    "cudaFreeAsync(size-bucket budget eviction)");
             }
         }
 
@@ -704,15 +676,65 @@ namespace lfs::core {
             cudaStream_t stream = nullptr;
         };
 
-        static void free_exact_async(void* ptr, const size_t bytes, cudaStream_t stream, const char* context) {
-            const cudaError_t free_status = cudaFreeAsync(ptr, stream);
-            if (free_status != cudaSuccess) {
-                ensure_cuda_success(
-                    free_status, context,
-                    ::lfs::core::detail::format_cuda_safe("ptr={}, bytes={}, stream={}", ptr, bytes,
-                                                          static_cast<void*>(stream)),
-                    LFS_SOURCE_SITE_CURRENT(), CudaFailureDisposition::LogOnlyNoLatch);
+        // A short-lived decode thread (it exits through FreeLibraryAndExitThread) tears its
+        // CUDA state down before the tensors it touched are released. Freeing there fails with
+        // cudaErrorInitializationError, so park the block and release it on the next pool call
+        // that runs with a live context instead of reporting a false failure.
+        struct DeferredFree {
+            void* ptr = nullptr;
+            size_t bytes = 0;
+            cudaStream_t stream = nullptr;
+        };
+
+        static inline std::mutex deferred_mutex_;
+        static inline std::vector<DeferredFree> deferred_frees_;
+        static inline std::atomic<size_t> deferred_count_{0};
+
+        static void defer_free(void* ptr, const size_t bytes, const cudaStream_t stream) {
+            std::lock_guard<std::mutex> lock(deferred_mutex_);
+            deferred_frees_.push_back({ptr, bytes, stream});
+            deferred_count_.store(deferred_frees_.size(), std::memory_order_relaxed);
+        }
+
+        static void retry_deferred_frees() {
+            if (deferred_count_.load(std::memory_order_relaxed) == 0)
+                return;
+            std::vector<DeferredFree> pending;
+            {
+                std::lock_guard<std::mutex> lock(deferred_mutex_);
+                pending.swap(deferred_frees_);
+                deferred_count_.store(0, std::memory_order_relaxed);
             }
+            std::vector<DeferredFree> still;
+            for (const auto& block : pending) {
+                if (cudaFreeAsync(block.ptr, block.stream) != cudaSuccess)
+                    still.push_back(block);
+            }
+            if (!still.empty()) {
+                std::lock_guard<std::mutex> lock(deferred_mutex_);
+                deferred_frees_.insert(deferred_frees_.end(), still.begin(), still.end());
+                deferred_count_.store(deferred_frees_.size(), std::memory_order_relaxed);
+            }
+        }
+
+        static void free_async_or_defer(void* ptr, const size_t bytes, const cudaStream_t stream,
+                                        const char* context) {
+            const cudaError_t status = cudaFreeAsync(ptr, stream);
+            if (status == cudaSuccess)
+                return;
+            if (status == cudaErrorInitializationError) {
+                defer_free(ptr, bytes, stream);
+                return;
+            }
+            ensure_cuda_success(
+                status, context,
+                ::lfs::core::detail::format_cuda_safe("ptr={}, bytes={}, stream={}", ptr, bytes,
+                                                      static_cast<void*>(stream)),
+                LFS_SOURCE_SITE_CURRENT(), CudaFailureDisposition::LogOnlyNoLatch);
+        }
+
+        static void free_exact_async(void* ptr, const size_t bytes, cudaStream_t stream, const char* context) {
+            free_async_or_defer(ptr, bytes, stream, context);
         }
 
         struct ExactCachedBlock {

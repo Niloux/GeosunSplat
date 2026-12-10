@@ -249,6 +249,7 @@ namespace lfs::gui {
 
                 if (!running)
                     theme::pushPrimaryButtonColors();
+                ImGui::BeginDisabled(ctx.mesh_flow.active());
                 const char* primary_lbl = running ? "暂停" : (paused ? "继续训练" : "开始训练");
                 const auto primary_icon = running ? theme::IconType::Pause : theme::IconType::Play;
                 if (theme::iconTextButton(primary_lbl, primary_icon, ImVec2(primary_w, 0.0f))) {
@@ -258,6 +259,7 @@ namespace lfs::gui {
                         ctx.startTraining();
                     }
                 }
+                ImGui::EndDisabled();
                 if (!running)
                     theme::popButtonColors();
 
@@ -275,7 +277,7 @@ namespace lfs::gui {
 
                 ImGui::SameLine();
                 const bool can_reset = ctx.session.hasTrainer() || ctx.session.hasRenderableContent();
-                ImGui::BeginDisabled(!can_reset);
+                ImGui::BeginDisabled(!can_reset || ctx.mesh_flow.active());
                 if (theme::iconTextButton("重置", theme::IconType::Reset, ImVec2(rst_w, 0.0f))) {
                     if (running || paused || st.iteration > 0) {
                         request_reset_modal = true;
@@ -286,6 +288,24 @@ namespace lfs::gui {
                 if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal))
                     ImGui::SetTooltip("重置训练状态并重新加载数据集");
                 ImGui::EndDisabled();
+
+                ImGui::Spacing();
+                ImGui::BeginDisabled(ctx.partition_flow.active() || ctx.mesh_flow.active());
+                if (theme::iconTextButton("分块训练", theme::IconType::Layers, ImVec2(card_w, 0.0f))) {
+                    ctx.partition_flow.setOpen(true);
+                }
+                ImGui::EndDisabled();
+                if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal))
+                    ImGui::SetTooltip("把数据集按相机分区，逐块训练后合并；相机模型与 mask 保持不变");
+
+                ImGui::BeginDisabled(!ctx.session.hasSplats() || running || paused ||
+                                     ctx.partition_flow.active() || ctx.mesh_flow.active());
+                if (theme::iconTextButton("生成 Mesh", theme::IconType::Box, ImVec2(card_w, 0.0f))) {
+                    ctx.mesh_flow.setOpen(true);
+                }
+                ImGui::EndDisabled();
+                if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal))
+                    ImGui::SetTooltip("从当前模型提取表面，输出顶点色 PLY；生成期间视口暂停");
 
                 // 2x2 KPI Tile Grid
                 const float kpi_gap = ui_style.ItemSpacing.x * 0.75f;

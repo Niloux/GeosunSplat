@@ -538,6 +538,7 @@ add_subdirectory(src/core)        # Core module (lfs::core namespace)
 add_subdirectory(src/training)    # Training module (lfs::training namespace)
 add_subdirectory(src/io)          # I/O module (lfs::io namespace)
 add_subdirectory(src/geometry)    # Geometry utilities
+add_subdirectory(tools/partition) # Scene partition / per-part training helpers
 
 if(TARGET gsplat_core)
     add_dependencies(gsplat_core gsplat_git_version)

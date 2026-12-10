@@ -11,6 +11,7 @@ add_subdirectory(rasterization/gsplat)
 # LibTorch-free CUDA kernels
 set(GSPLAT_TRAINING_KERNEL_SOURCES
     kernels/loss_tensor_contract.cpp
+    kernels/adaptive_sample.cu
     kernels/camera_loss_heatmap.cu
     kernels/thin_structure.cu
     kernels/blob_seeding.cu
@@ -139,6 +140,12 @@ set(TRAINING_NEW_SOURCES
     metrics/metrics.cpp
         checkpoint.cpp
         progress.cpp
+        splat_mesh.cpp
+        delaunay/Delaunay3D.cpp
+        splat_mesh_texture.cpp
+        splat_mesh_tiles.cpp
+        splat_mesh_osgb.cpp
+        ${CMAKE_SOURCE_DIR}/external/xatlas/xatlas.cpp
         training_cropbox_mask.cpp
         trainer.cpp
         trainer_oom_policy.cpp
@@ -177,6 +184,9 @@ target_include_directories(gsplat_training SYSTEM PRIVATE
 )
 
 # Link dependencies
+find_package(meshoptimizer CONFIG REQUIRED)
+find_package(ZLIB REQUIRED)
+
 target_link_libraries(gsplat_training
     PUBLIC
         gsplat_core             # Depends on core module (SplatData, Tensor)
@@ -187,6 +197,8 @@ target_link_libraries(gsplat_training
         gsplat_raster_backend   # LibTorch-free gsplat rasterization backend
     PRIVATE
         gsplat_depth_anchor     # Shared depth-anchor fit + sidecar cache
+        meshoptimizer::meshoptimizer
+        ZLIB::ZLIB              # OSGB scene compression
 )
 
 # Set C++ standard
