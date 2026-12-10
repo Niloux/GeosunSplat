@@ -786,6 +786,8 @@ namespace lfs::app {
         }
         if (trainer_ && trainer_->is_paused()) {
             trainer_->request_resume();
+            speed_samples_.clear();
+            recent_iters_per_sec_ = 0.0;
             std::lock_guard<std::mutex> lk(state_mutex_);
             state_ = SessionState::Training;
             return true;
@@ -854,6 +856,8 @@ namespace lfs::app {
         loss_iters_.clear();
         loss_values_.clear();
         loss_ema_values_.clear();
+        speed_samples_.clear();
+        recent_iters_per_sec_ = 0.0;
         last_recorded_iter_ = -1;
         train_elapsed_sec_ = 0.0;
         training_render_dirty_.store(true);
@@ -893,10 +897,14 @@ namespace lfs::app {
         }
         if (trainer_->is_paused()) {
             trainer_->request_resume();
+            speed_samples_.clear();
+            recent_iters_per_sec_ = 0.0;
             std::lock_guard<std::mutex> lk(state_mutex_);
             state_ = SessionState::Training;
         } else if (trainer_->is_running()) {
             trainer_->request_pause();
+            speed_samples_.clear();
+            recent_iters_per_sec_ = 0.0;
             std::lock_guard<std::mutex> lk(state_mutex_);
             state_ = SessionState::Paused;
         }
@@ -922,6 +930,8 @@ namespace lfs::app {
         loss_iters_.clear();
         loss_values_.clear();
         loss_ema_values_.clear();
+        speed_samples_.clear();
+        recent_iters_per_sec_ = 0.0;
         last_recorded_iter_ = -1;
         train_elapsed_sec_ = 0.0;
 
@@ -969,6 +979,18 @@ namespace lfs::app {
             if (iter > last_recorded_iter_) {
                 last_recorded_iter_ = iter;
                 training_render_dirty_.store(true);
+                speed_samples_.emplace_back(train_elapsed_sec_, iter);
+                while (speed_samples_.size() > 2 &&
+                       (train_elapsed_sec_ - speed_samples_.front().first) > 5.0) {
+                    speed_samples_.pop_front();
+                }
+                if (speed_samples_.size() >= 2) {
+                    const double dt_win = speed_samples_.back().first - speed_samples_.front().first;
+                    const int di_win = speed_samples_.back().second - speed_samples_.front().second;
+                    if (dt_win >= 0.4 && di_win >= 2) {
+                        recent_iters_per_sec_ = static_cast<double>(di_win) / dt_win;
+                    }
+                }
                 if (iter > 0 && std::isfinite(loss)) {
                     loss_iters_.push_back(static_cast<float>(iter));
                     loss_values_.push_back(loss);
@@ -1012,6 +1034,7 @@ namespace lfs::app {
             st.last_error = last_error_;
         }
         st.elapsed_seconds = train_elapsed_sec_;
+        st.recent_iters_per_sec = recent_iters_per_sec_;
         if (trainer_) {
             st.iteration = trainer_->get_current_iteration();
             st.total_iterations = trainer_->get_total_iterations();

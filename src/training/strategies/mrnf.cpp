@@ -941,9 +941,12 @@ namespace lfs::training {
         }
     }
 
-    void MRNF::post_backward(int iter, RenderOutput& /*render_output*/) {
+    void MRNF::post_backward(int iter, RenderOutput& render_output) {
         LOG_TIMER("MRNF::post_backward");
         using namespace lfs::core;
+        _has_step_vis_gids = render_output.has_vis_gids;
+        _step_vis_gids_model_size = render_output.vis_gids_model_size;
+        _step_vis_gids = render_output.has_vis_gids ? render_output.vis_gids : Tensor{};
 
         // The only degree-bump site is post-commit when refining,
         // otherwise immediately. Same cadence as before — bump when
@@ -959,14 +962,16 @@ namespace lfs::training {
                 !_splat_data->_max_screen_share.is_valid() || _splat_data->_max_screen_share.numel() != n || n == 0) {
                 return;
             }
-            LFS_CUDA_CHECK_MSG(cudaDeviceSynchronize(),
-                               "wait fused adam before polish screen-share clip");
+            const cudaStream_t cur_stream = lfs::core::getCurrentCUDAStream();
             auto& log_scales = _splat_data->scaling_raw();
+            log_scales.sync_to_stream(cur_stream);
+            _splat_data->_max_screen_share.sync_to_stream(cur_stream);
             const bool* frozen = nullptr;
             size_t frozen_n = 0;
             if (_optimizer) {
                 const auto& mask = _optimizer->frozen_mask();
                 if (mask.is_valid()) {
+                    mask.sync_to_stream(cur_stream);
                     frozen = mask.ptr<bool>();
                     frozen_n = mask.numel();
                 }
@@ -977,11 +982,15 @@ namespace lfs::training {
                 frozen,
                 frozen_n,
                 _params->max_screen_share,
-                n);
+                n,
+                cur_stream);
             kernels::launch_decay_screen_share_after_clip(
                 _splat_data->_max_screen_share.ptr<float>(),
                 _params->max_screen_share,
-                n);
+                n,
+                cur_stream);
+            log_scales.set_stream(cur_stream);
+            _splat_data->_max_screen_share.set_stream(cur_stream);
         };
 
         if (iter == static_cast<int>(_params->stop_refine)) {
@@ -1010,6 +1019,10 @@ namespace lfs::training {
             _blend_peak = Tensor();
             _step_blend_peak = Tensor();
             _renders = Tensor();
+            _blend_peak_scale = 1.0;
+            _has_step_vis_gids = false;
+            _step_vis_gids = Tensor();
+            _step_vis_gids_model_size = 0;
             _topology_frozen = true;
             assert(!_refine_weight_max.is_valid());
             assert(_densify_n_scratch.resident_bytes() == 0);
@@ -1087,6 +1100,9 @@ namespace lfs::training {
 
     void MRNF::for_each_gaussian_row(const std::function<void(lfs::core::Tensor&)>& visit) {
         flush_blend_peak_scale();
+        _has_step_vis_gids = false;
+        _step_vis_gids = {};
+        _step_vis_gids_model_size = 0;
         for (auto* rows : {&_refine_weight_max, &_rendered_count, &_precomputed_edge_scores, &_edge_score_sum,
                            &_edge_view_counts, &_free_mask, &_exchange_importance_sum, &_exchange_birth,
                            &_exchange_view_count, &_exchange_window_views, &_far_field_mask,
@@ -1128,8 +1144,82 @@ namespace lfs::training {
         if (raw_opacities.ndim() == 2 && raw_opacities.shape()[1] == 1)
             raw_opacities = raw_opacities.squeeze(-1);
         const auto& log_scales = _splat_data->scaling_raw();
+        const auto& rotations = _splat_data->rotation_raw();
         assert(raw_opacities.numel() == n);
         assert(log_scales.shape()[0] == n && log_scales.shape()[1] == 3);
+
+        if (raw_opacities.device() == Device::CUDA && n > 0 &&
+            raw_opacities.is_contiguous() && rotations.is_contiguous() && log_scales.is_contiguous()) {
+            const cudaStream_t cur_stream = lfs::core::getCurrentCUDAStream();
+            const bool ghost_due = (iter >= MRNF_GHOST_PRUNE_START_ITER);
+            const bool ghost_unconditional =
+                ghost_due &&
+                (iter == static_cast<int>(_params->iterations) && iter > static_cast<int>(_params->stop_refine));
+            const bool ghost_by_peak =
+                ghost_due && !ghost_unconditional && peak_rows_on() &&
+                _blend_peak.is_valid() && _blend_peak.numel() == n &&
+                _renders.is_valid() && _renders.numel() == n;
+            if (ghost_by_peak) {
+                flush_blend_peak_scale();
+                _blend_peak.sync_to_stream(cur_stream);
+                _renders.sync_to_stream(cur_stream);
+            }
+            raw_opacities.sync_to_stream(cur_stream);
+            rotations.sync_to_stream(cur_stream);
+            log_scales.sync_to_stream(cur_stream);
+            const Tensor free_slice =
+                (_free_mask.is_valid() && _free_mask.numel() >= n) ? _free_mask.slice(0, 0, n) : Tensor();
+            if (free_slice.is_valid())
+                free_slice.sync_to_stream(cur_stream);
+            const Tensor frozen_mask = make_frozen_mask(*_splat_data, n, Device::CUDA);
+            if (frozen_mask.is_valid())
+                frozen_mask.sync_to_stream(cur_stream);
+
+            Tensor prune_mask = Tensor::empty({n}, Device::CUDA, DataType::Bool);
+            prune_mask.set_stream(cur_stream);
+            const bool* free_ptr = free_slice.is_valid() ? free_slice.ptr<bool>() : nullptr;
+            const bool* frozen_ptr = frozen_mask.is_valid() ? frozen_mask.ptr<bool>() : nullptr;
+            const size_t frozen_n = frozen_mask.is_valid() ? frozen_mask.numel() : 0;
+
+            mrnf_strategy::launch_build_mrnf_prune_mask(
+                raw_opacities.ptr<float>(),
+                rotations.ptr<float>(),
+                log_scales.ptr<float>(),
+                ghost_by_peak ? _blend_peak.ptr<float>() : nullptr,
+                ghost_by_peak ? _renders.ptr<float>() : nullptr,
+                free_ptr,
+                frozen_ptr,
+                frozen_n,
+                MRNF_RAW_OPACITY_PRUNE_THRESHOLD,
+                MRNF_LOG_MIN_SCALE_THRESHOLD,
+                ghost_unconditional,
+                ghost_by_peak,
+                MRNF_GHOST_RAW_OPACITY_THRESHOLD,
+                MRNF_GHOST_PEAK_THRESHOLD,
+                MRNF_GHOST_MIN_RENDERS,
+                n,
+                prune_mask.ptr<bool>(),
+                cur_stream);
+
+            if (_camera_free_space_capsules.is_valid() &&
+                _camera_free_space_capsules.ndim() == 2 &&
+                _camera_free_space_capsules.shape()[0] > 0 &&
+                _splat_data->means().device() == Device::CUDA) {
+                _splat_data->means().sync_to_stream(cur_stream);
+                _camera_free_space_capsules.sync_to_stream(cur_stream);
+                mrnf_strategy::launch_mark_camera_free_space_prune(
+                    _splat_data->means().ptr<float>(),
+                    _camera_free_space_capsules.ptr<float>(),
+                    static_cast<int>(_camera_free_space_capsules.shape()[0]),
+                    n,
+                    prune_mask.ptr<bool>(),
+                    cur_stream,
+                    free_ptr,
+                    frozen_ptr,
+                    frozen_n);
+            }
+            return prune_mask;
+        }
 
         auto scale_max = log_scales.max(1);
 
@@ -1148,8 +1238,8 @@ namespace lfs::training {
             if (iter == static_cast<int>(_params->iterations) && iter > static_cast<int>(_params->stop_refine)) {
                 prune_mask = prune_mask.logical_or(raw_opacities < MRNF_GHOST_RAW_OPACITY_THRESHOLD);
             } else if (peak_rows_on() &&
-                _blend_peak.is_valid() && _blend_peak.numel() == n &&
-                _renders.is_valid() && _renders.numel() == n) {
+                       _blend_peak.is_valid() && _blend_peak.numel() == n &&
+                       _renders.is_valid() && _renders.numel() == n) {
                 flush_blend_peak_scale();
                 const Tensor dead_ghost = (raw_opacities < MRNF_GHOST_RAW_OPACITY_THRESHOLD)
                                               .logical_and(_blend_peak < MRNF_GHOST_PEAK_THRESHOLD)
@@ -1190,6 +1280,9 @@ namespace lfs::training {
         // footprint instead of growing another OS chunk.
         SizeBucketedPool::instance().trim_exact_cache();
         flush_blend_peak_scale();
+        _has_step_vis_gids = false;
+        _step_vis_gids = {};
+        _step_vis_gids_model_size = 0;
         const cudaStream_t cur_stream = getCurrentCUDAStream();
         if (_refine_weight_max.is_valid())
             _refine_weight_max.sync_to_stream(cur_stream);
@@ -1211,8 +1304,13 @@ namespace lfs::training {
 
         if (_splat_data->_max_screen_share.is_valid() &&
             _splat_data->_max_screen_share.numel() > 0) {
-            LFS_CUDA_CHECK_MSG(cudaDeviceSynchronize(),
-                               "wait fused adam before screen-share mutate");
+            _splat_data->_max_screen_share.sync_to_stream(cur_stream);
+            if (_splat_data->scaling_raw().is_valid()) {
+                _splat_data->scaling_raw().sync_to_stream(cur_stream);
+            }
+            if (_optimizer && _optimizer->frozen_mask().is_valid()) {
+                _optimizer->frozen_mask().sync_to_stream(cur_stream);
+            }
         }
 
         if (_params && screen_share_cap_active(_params->max_screen_share) &&
@@ -1235,7 +1333,10 @@ namespace lfs::training {
                 frozen,
                 frozen_n,
                 _params->max_screen_share,
-                n);
+                n,
+                cur_stream);
+            log_scales.set_stream(cur_stream);
+            _splat_data->_max_screen_share.set_stream(cur_stream);
         }
 
         const auto& means = _splat_data->means();
@@ -3300,7 +3401,11 @@ namespace lfs::training {
             _optimizer->set_ray_depth({}, 0.0f);
             return;
         }
-        ensure_ray_depth_rows(static_cast<size_t>(_splat_data->size()));
+        // Defer allocation until an actual non-skipped ray-depth step runs so
+        // depth-supervised datasets never pay 211+ MB for an unused buffer.
+        if (_ray_depth_state.is_valid()) {
+            ensure_ray_depth_rows(static_cast<size_t>(_splat_data->size()));
+        }
     }
 
     // Sizes the rows to n (new rows unobserved) and hands them to the optimizer with the
@@ -3354,6 +3459,11 @@ namespace lfs::training {
                 publish_screen_share_cap(_optimizer.get(), *_splat_data, *_params,
                                          screen_share_shrink_active(iter) ? 1.f : 0.f);
             }
+            if (!_ray_depth_state.is_valid() && _params &&
+                _params->ray_depth_lr > 0.0f && _params->means_lr > 0.0f &&
+                _optimizer->will_run_ray_depth_step()) {
+                ensure_ray_depth_rows(static_cast<size_t>(_splat_data->size()));
+            }
             _optimizer->step(iter);
             _optimizer->zero_grad(iter);
             if (_step_blend_peak.is_valid() && _step_blend_peak.numel() > 0) {
@@ -3371,8 +3481,25 @@ namespace lfs::training {
                 if (_splat_data->has_spherical_beta() && _splat_data->sb_params().is_valid()) {
                     lfs::core::waitForCUDAStream(clear_stream, _splat_data->sb_params().stream());
                 }
-                _step_blend_peak.zero_();
+                const size_t peak_n = static_cast<size_t>(_step_blend_peak.numel());
+                if (_has_step_vis_gids && _step_vis_gids_model_size == peak_n &&
+                    _step_blend_peak.device() == lfs::core::Device::CUDA) {
+                    if (_step_vis_gids.is_valid() && _step_vis_gids.numel() > 0) {
+                        _step_vis_gids.sync_to_stream(clear_stream);
+                        mrnf_strategy::launch_zero_float_at_indices(
+                            _step_blend_peak.ptr<float>(),
+                            _step_vis_gids.ptr<int32_t>(),
+                            _step_vis_gids.numel(),
+                            peak_n,
+                            clear_stream);
+                    }
+                } else {
+                    _step_blend_peak.zero_();
+                }
             }
+            _has_step_vis_gids = false;
+            _step_vis_gids = {};
+            _step_vis_gids_model_size = 0;
 
             _mean_lr_unscaled *= _mean_lr_gamma;
             _scale_lr_current *= _scale_lr_gamma;
@@ -3414,6 +3541,9 @@ namespace lfs::training {
         if (n_remove == 0)
             return;
 
+        _has_step_vis_gids = false;
+        _step_vis_gids = {};
+        _step_vis_gids_model_size = 0;
         compact_splats(keep_mask);
         // q16 compact stays packed; this commit is only for a leftover float workspace.
         if (lfs::core::sh_value_quant::enabled() &&
@@ -3568,6 +3698,7 @@ namespace lfs::training {
             _blend_peak = std::move(blend_peak);
             _renders = std::move(renders);
             _step_blend_peak = std::move(step_blend_peak);
+            _blend_peak_scale = 1.0;
         }
         _retire_first_iter = static_cast<int>(retire_first_iter);
     }

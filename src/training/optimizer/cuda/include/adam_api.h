@@ -33,6 +33,7 @@ namespace fast_lfs::optimizer {
         int grad_stride = 0;
         float grad_scale = 1.0f;
         const std::int32_t* grad_index_map = nullptr; // optional global -> compact gradient row map (-1 = culled)
+        int grad_n_prims = -1; // optional bound when pooled grad stays at pre-growth row count
         // stochastic rounding seed (0 = round-to-nearest)
         std::uint32_t sr_seed = 0;
         // Per-256-splat-block lazy update tracking
@@ -118,7 +119,8 @@ namespace fast_lfs::optimizer {
         float screen_share_limit = 0.0f,
         float screen_share_penalty = 0.0f,
         std::uint32_t sr_seed = 0,
-        bool sb_comp_lr = false);
+        bool sb_comp_lr = false,
+        int grad_n_prims = -1);
 
     // One launch over a fixed-size value batch of contiguous joint params
     // (means/sh0/scale/rot/opa).
@@ -251,7 +253,8 @@ namespace fast_lfs::optimizer {
         bool flush_only,
         cudaStream_t stream = nullptr,
         std::uint32_t sr_seed = 0,
-        const std::int32_t* gid_to_vis = nullptr);
+        const std::int32_t* gid_to_vis = nullptr,
+        bool trust_blend_peak = false);
 
     // Joint (u,log_s) densify reset: encode true (m,v)=(0,0). Widens block
     // bounds to include 0 when needed and re-encodes the block.
@@ -275,6 +278,26 @@ namespace fast_lfs::optimizer {
         const int slots_per_primitive,
         const int bits,
         const int n_prims,
+        cudaStream_t stream = nullptr);
+
+    void joint_encode_zero_rows_range(
+        std::uint8_t* packed,
+        float* bounds,
+        int start_prim,
+        int end_prim,
+        int n_attr,
+        int bits,
+        int n_prims,
+        cudaStream_t stream = nullptr);
+
+    void joint_encode_zero_shN_range(
+        std::uint8_t* packed,
+        float* bounds,
+        int start_prim,
+        int end_prim,
+        int slots_per_primitive,
+        int bits,
+        int n_prims,
         cudaStream_t stream = nullptr);
 
     void fill_u16_at_indices(

@@ -36,6 +36,37 @@ namespace gsplat_lfs {
         return enabled;
     }
 
+    // Heavy-tile Split-K forward is opt-in (GSPLAT_GUT_SPLITK=1): during training,
+    // speculative chunk mapping weakens tile_keys32 contributor pruning and adds
+    // backward work that outweighs the forward savings once UT culling + 32-bit LPT
+    // ordering are active.
+    static bool use_splitk_forward_enabled() {
+        static const bool enabled = [] {
+            const char* value = std::getenv("GSPLAT_GUT_SPLITK");
+            return value != nullptr && value[0] == '1';
+        }();
+        return enabled;
+    }
+
+    static size_t splitk_scratch_budget_cap_bytes() {
+        int dev = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess) {
+            return 0;
+        }
+        cudaDeviceProp prop{};
+        if (cudaGetDeviceProperties(&prop, dev) != cudaSuccess) {
+            return 0;
+        }
+        constexpr size_t kGiB = size_t{1} << 30;
+        if (prop.totalGlobalMem >= 10ULL * kGiB) {
+            return size_t{16} << 20;
+        }
+        if (prop.totalGlobalMem >= 6ULL * kGiB) {
+            return size_t{6} << 20;
+        }
+        return 0;
+    }
+
     //=========================================================================
     // Forward rasterization dispatcher
     //=========================================================================
@@ -418,6 +449,31 @@ namespace gsplat_lfs {
             result.sub_tile_masks = batch.sub_tile_masks;
             result.tile_order = batch.tile_order;
             const uint32_t raster_n_isects = static_cast<uint32_t>(batch.n_sort);
+            void* splitk_scratch = nullptr;
+            size_t splitk_scratch_bytes = 0;
+            if (micro_ok && arena_hooks != nullptr && tile_size == 16u &&
+                raster_n_isects > 4096u && use_splitk_forward_enabled()) {
+                const size_t cap_bytes = splitk_scratch_budget_cap_bytes();
+                if (cap_bytes > 0) {
+                    const size_t n_tiles = static_cast<size_t>(tile_width) * tile_height;
+                    const size_t est_chunks = std::clamp<size_t>(
+                        raster_n_isects / 2048u + 16u, size_t{32}, size_t{1536});
+                    const size_t per_chunk =
+                        4u * 64u * (static_cast<size_t>(channels) + 3u) * sizeof(float) + 128u;
+                    const size_t want_bytes = std::min(
+                        cap_bytes,
+                        n_tiles + est_chunks * per_chunk + size_t{64 << 10});
+                    try {
+                        splitk_scratch = arena_hooks->allocate(want_bytes);
+                        if (splitk_scratch != nullptr) {
+                            splitk_scratch_bytes = want_bytes;
+                        }
+                    } catch (...) {
+                        splitk_scratch = nullptr;
+                        splitk_scratch_bytes = 0;
+                    }
+                }
+            }
             rasterize_to_pixels_from_world_3dgs_fwd(
                 means, quats, scaled_scales, result.colors, opacities,
                 render_backgrounds, render_bg_images, masks, result.compensations, result.dilations,
@@ -436,7 +492,9 @@ namespace gsplat_lfs {
                                 .prune_tile_keys32 = (use_keys32 && prune) ? batch.isect_keys32 : nullptr,
                                 .tile_sub_masks = tile_sub_masks,
                                 .unit_rays = cached_unit_rays,
-                                .tile_order = micro_ok ? batch.tile_order : nullptr},
+                                .tile_order = micro_ok ? batch.tile_order : nullptr,
+                                .splitk_scratch = splitk_scratch,
+                                .splitk_scratch_bytes = splitk_scratch_bytes},
                 median_ids, median_deltas, active_vis_gids, ring_width);
         };
 

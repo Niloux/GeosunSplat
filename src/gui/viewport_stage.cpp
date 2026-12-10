@@ -138,12 +138,19 @@ namespace lfs::gui {
                 if (ctx.session.consumeTrainingRenderDirty()) {
                     ctx.training_render_pending = true;
                 }
-                constexpr double kTrainingViewportIntervalSec = 0.25;
+                const double splat_interval =
+                    (ctx.stats.splat_count >= 5000000) ? 1.5 :
+                    (ctx.stats.splat_count >= 2000000) ? 0.75 : 0.35;
+                const double cost_interval =
+                    (ctx.last_render_ms > 0.0) ? std::clamp(ctx.last_render_ms * 0.04, 0.25, 3.0) : 0.25;
+                const double train_viewport_interval_sec = std::max(splat_interval, cost_interval);
                 const double now_sec = ImGui::GetTime();
                 const bool training_active = (ctx.stats.state == lfs::app::SessionState::Training);
                 const bool train_render_due =
                     ctx.training_render_pending &&
-                    (!training_active || (now_sec - ctx.last_train_viewport_render_sec) >= kTrainingViewportIntervalSec);
+                    (!training_active ||
+                     (!ctx.pause_viewport_during_training &&
+                      (now_sec - ctx.last_train_viewport_render_sec) >= train_viewport_interval_sec));
                 const bool minimized = (IsIconic(ctx.host.hwnd()) != 0);
 
                 if (!minimized && ctx.session.hasRenderableContent() &&

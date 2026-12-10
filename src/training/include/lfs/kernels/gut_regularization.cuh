@@ -98,7 +98,8 @@ namespace lfs::training::kernels {
     void launch_gut_visible_opacity_regularization(
         const float* opacity_raw, const float* coverage, const float* mip_compensation,
         float* opacity_grad, size_t n, float weight, float inverse_image_area, cudaStream_t stream,
-        const GutSkyNullspaceRegularization& sky_nullspace = {});
+        const GutSkyNullspaceRegularization& sky_nullspace = {},
+        const int32_t* vis_gids = nullptr, size_t vis_count = 0);
 
     // Post-step Spherical Beta constraint kernel: applies visible-only decoupled color decay
     // (p_rgb -= (color_decay + chroma_decay * (a_c - mean_a)) * d_softplus(p_rgb)), floors raw

@@ -627,7 +627,9 @@ namespace lfs::training {
         [[nodiscard]] lfs::io::PipelinedLoaderConfig tunePipelinedLoaderConfig(
             lfs::io::PipelinedLoaderConfig config,
             const std::shared_ptr<CameraDataset>& dataset,
-            const PipelinedAuxiliaryImageConfig& aux_config) {
+            const PipelinedAuxiliaryImageConfig& aux_config,
+            const bool uses_sidecars,
+            const size_t estimated_remaining_model_bytes = 0) {
             const auto estimate = estimatePipelineMemory(dataset, config, aux_config);
             if (estimate.max_slot_bytes == 0) {
                 config.decoder_pool_size = std::min(config.decoder_pool_size, config.jpeg_batch_size);
@@ -641,9 +643,9 @@ namespace lfs::training {
                 return config;
             }
 
-            constexpr size_t JPEG_HOT_OUTPUT_QUEUE_SIZE = 2;
+            constexpr size_t JPEG_HOT_OUTPUT_QUEUE_SIZE = 4;
             const float non_jpeg_ratio = dataset ? dataset->get_non_jpeg_ratio() : 0.0f;
-            if (non_jpeg_ratio <= NON_JPEG_THRESHOLD) {
+            if (!uses_sidecars && non_jpeg_ratio <= NON_JPEG_THRESHOLD) {
                 if (config.output_queue_size > JPEG_HOT_OUTPUT_QUEUE_SIZE) {
                     config.output_queue_size = JPEG_HOT_OUTPUT_QUEUE_SIZE;
                 }
@@ -652,15 +654,23 @@ namespace lfs::training {
                 }
             }
 
+            constexpr size_t kSafetyReserveBytes = 2ULL << 30;
+            const size_t reserved_for_training =
+                lfs::core::saturating_add(estimated_remaining_model_bytes, kSafetyReserveBytes);
+            const size_t post_model_free =
+                (free_bytes > reserved_for_training) ? (free_bytes - reserved_for_training) : 0;
+
             constexpr size_t MIN_PIPELINE_BUDGET_BYTES = 64ULL * 1024 * 1024;
-            constexpr size_t MAX_PIPELINE_BUDGET_BYTES = 128ULL * 1024 * 1024;
+            constexpr size_t MAX_PIPELINE_BUDGET_BYTES = 1024ULL * 1024 * 1024;
             const size_t target_pipeline_budget = std::max<size_t>(
                 1,
                 std::min(
-                    free_bytes / 2,
-                    std::clamp(free_bytes / 64, MIN_PIPELINE_BUDGET_BYTES, MAX_PIPELINE_BUDGET_BYTES)));
+                    free_bytes / 4,
+                    std::clamp(post_model_free / 16, MIN_PIPELINE_BUDGET_BYTES, MAX_PIPELINE_BUDGET_BYTES)));
 
-            config.prefetch_count = std::max<size_t>(1, config.prefetch_count);
+            const size_t max_ring_prefetch =
+                (lfs::io::DECODE_FRAME_RING_CAPACITY > 2) ? (lfs::io::DECODE_FRAME_RING_CAPACITY - 2) : 1;
+            config.prefetch_count = std::clamp<size_t>(config.prefetch_count, 1, max_ring_prefetch);
             const size_t recommended_prefetch = std::min(
                 config.prefetch_count,
                 std::max<size_t>(1, target_pipeline_budget / estimate.max_slot_bytes));
@@ -3893,9 +3903,9 @@ namespace lfs::training {
             // threads with zero GPU codec overhead; high-res/16-bit/sidecar
             // datasets keep nvImageCodec with a slim ring.
             lfs::io::PipelinedLoaderConfig pipelined_config;
-            pipelined_config.jpeg_batch_size = 2;
-            pipelined_config.prefetch_count = 3;
-            pipelined_config.output_queue_size = 1;
+            pipelined_config.jpeg_batch_size = 4;
+            pipelined_config.prefetch_count = 6;
+            pipelined_config.output_queue_size = 3;
             pipelined_config.io_threads = 2;
             pipelined_config.use_16bit_color = params_.dataset.loading_params.use_16bit_color;
             if (params_.dataset.loading_params.use_cpu_memory)
@@ -4083,9 +4093,8 @@ namespace lfs::training {
                              pipelined_config.prefetch_count,
                              SIDECAR_PREFETCH_COUNT);
                     pipelined_config.prefetch_count = SIDECAR_PREFETCH_COUNT;
-                    pipelined_config.jpeg_batch_size = std::min(
-                        pipelined_config.jpeg_batch_size,
-                        std::max<size_t>(1, pipelined_config.prefetch_count));
+                    pipelined_config.jpeg_batch_size = std::max<size_t>(pipelined_config.jpeg_batch_size, 6);
+                    pipelined_config.output_queue_size = std::max<size_t>(pipelined_config.output_queue_size, 4);
                 }
             }
 
@@ -4104,8 +4113,17 @@ namespace lfs::training {
                          pipelined_config.cold_process_threads);
             }
 
+            const size_t current_model_splats =
+                strategy_ ? static_cast<size_t>(std::max<int64_t>(0, strategy_->get_model().size())) : 0;
+            const size_t max_cap_splats =
+                params_.optimization.max_cap > 0 ? static_cast<size_t>(params_.optimization.max_cap) : 0;
+            const size_t remaining_splats =
+                (max_cap_splats > current_model_splats) ? (max_cap_splats - current_model_splats) : 0;
+            const size_t estimated_remaining_model_bytes = remaining_splats * size_t{768};
+
             pipelined_config = tunePipelinedLoaderConfig(
-                pipelined_config, train_dataset_, aux_pipeline_config);
+                pipelined_config, train_dataset_, aux_pipeline_config,
+                uses_sidecars, estimated_remaining_model_bytes);
             // Decoders warmed for another pool size (or unused on CPU-decode runs) would only hold VRAM.
             if (!pipelined_config.use_gpu_jpeg_decode ||
                 pipelined_config.decoder_pool_size != JPEG_HOT_DECODER_POOL_SIZE)

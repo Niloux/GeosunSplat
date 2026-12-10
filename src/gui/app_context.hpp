@@ -87,6 +87,7 @@ namespace lfs::gui {
         double last_render_ms = 0.0;
         double last_full_render_ms = 0.0;
         bool training_render_pending = false;
+        bool pause_viewport_during_training = false;
         double last_train_viewport_render_sec = -10.0;
         lfs::app::SessionState prev_session_state = lfs::app::SessionState::Idle;
         size_t loss_plot_src_count = 0;

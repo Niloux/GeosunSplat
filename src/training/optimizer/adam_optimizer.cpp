@@ -548,6 +548,7 @@ namespace lfs::training {
             e.grad = state.grad.ptr<float>();
             e.n_prims = static_cast<int>(state.size);
             e.n_attr = static_cast<int>(feature_dim);
+            e.grad_n_prims = static_cast<int>(state.grad.shape()[0]);
             e.lr = param_lr;
             e.bias_correction1_rcp = static_cast<float>(bias_correction1_rcp);
             e.bias_correction2_sqrt_rcp = static_cast<float>(bias_correction2_sqrt_rcp);
@@ -636,30 +637,27 @@ namespace lfs::training {
                 ray_depth_proposed = true;
             }
             bool any_lazy = false;
-            if (gut_cfg.blend_peak != nullptr && !ray_depth_proposed) {
+            if (gut_cfg.blend_peak != nullptr) {
+                const int check_grad = gut_cfg.trust_blend_peak_for_active ? 0 : 1;
                 for (int i = 0; i < n_entries; ++i) {
                     if (entries[i].step_count <= 100 || entries[i].lazy_step == nullptr) {
                         continue;
                     }
                     switch (entry_types[i]) {
                     case ParamType::Means:
-                    case ParamType::Rotation:
                     case ParamType::Scaling:
-                        entries[i].allow_lazy = 1;
-                        entries[i].check_grad_for_active = 1;
-                        any_lazy = true;
-                        break;
-                    case ParamType::Opacity:
-                        entries[i].allow_lazy = 1;
-                        entries[i].check_grad_for_active = 1;
-                        any_lazy = true;
-                        break;
-                    case ParamType::Sh0:
-                        if (gut_cfg.dc_weight == 0.0f) {
+                        if (!ray_depth_proposed) {
                             entries[i].allow_lazy = 1;
-                            entries[i].check_grad_for_active = 1;
+                            entries[i].check_grad_for_active = check_grad;
                             any_lazy = true;
                         }
+                        break;
+                    case ParamType::Rotation:
+                    case ParamType::Opacity:
+                    case ParamType::Sh0:
+                        entries[i].allow_lazy = 1;
+                        entries[i].check_grad_for_active = check_grad;
+                        any_lazy = true;
                         break;
                     default:
                         break;
@@ -986,11 +984,16 @@ namespace lfs::training {
             }
             auto& state = it->second;
             if (state.grad.is_valid() && state.grad.numel() > 0) {
-                LFS_ASSERT_MSG(state.size <= state.grad.shape()[0],
-                               std::format("AdamOptimizer::zero_grad: {} optimizer state has {} rows "
-                                           "but its grad buffer only {}",
-                                           name, state.size, state.grad.shape()[0]));
-                const size_t bytes = state.size * (state.grad.numel() / state.grad.shape()[0]) * sizeof(float);
+                const bool allow_short_pooled =
+                    (type == ParamType::SbParams || type == ParamType::Sh0);
+                if (!allow_short_pooled) {
+                    LFS_ASSERT_MSG(state.size <= state.grad.shape()[0],
+                                   std::format("AdamOptimizer::zero_grad: {} optimizer state has {} rows "
+                                               "but its grad buffer only {}",
+                                               name, state.size, state.grad.shape()[0]));
+                }
+                const size_t rows_to_zero = std::min(state.size, state.grad.shape()[0]);
+                const size_t bytes = rows_to_zero * (state.grad.numel() / state.grad.shape()[0]) * sizeof(float);
                 LFS_CUDA_CHECK(cudaMemsetAsync(state.grad.ptr<float>(), 0, bytes, state.grad.stream()));
             }
         }
@@ -1205,6 +1208,12 @@ namespace lfs::training {
 
         auto& state = states_[name];
         if (state.grad.is_valid() && state.grad.numel() > 0) {
+            if ((type == ParamType::SbParams || type == ParamType::Sh0) &&
+                param.is_valid() && param.ndim() > 0 &&
+                state.grad.shape()[0] < param.shape()[0]) {
+                grow_grad_rows(state.grad, name, state.grad.shape()[0],
+                               param.shape()[0], param.shape()[0], true);
+            }
             return;
         }
         if (type == ParamType::SbParams && (!param.is_valid() || param.numel() == 0)) {
@@ -1437,7 +1446,8 @@ namespace lfs::training {
                 share_limit,
                 share_penalty,
                 sr_seed,
-                type == ParamType::SbParams);
+                type == ParamType::SbParams,
+                static_cast<int>(state.grad.shape()[0]));
             param_live.set_stream(execution_stream);
             state.exp_avg.set_stream(execution_stream);
             state.joint_bounds.set_stream(execution_stream);
@@ -1654,7 +1664,7 @@ namespace lfs::training {
         entry.sr_seed = sr_seed;
         entry.lazy_step = state.lazy_step.is_valid() ? state.lazy_step.ptr<int32_t>() : nullptr;
         entry.step_count = static_cast<int>(state.step_count);
-        if (state.step_count > 100 && entry.lazy_step != nullptr && gut_sh0_dc_weight_ == 0.0f) {
+        if (state.step_count > 100 && entry.lazy_step != nullptr) {
             entry.allow_lazy = 1;
             entry.check_grad_for_active = (blend_peak == nullptr) ? 1 : 0;
             has_lazy_pending_ = true;
@@ -1713,7 +1723,8 @@ namespace lfs::training {
         const int color_stride,
         const float* blend_peak,
         const cudaStream_t execution_stream,
-        const int32_t* gid_to_vis) {
+        const int32_t* gid_to_vis,
+        const bool trust_blend_peak) {
         if (!can_fuse_gut_sb(iteration) || v_colors == nullptr || dirs == nullptr || color_stride < 3) {
             return false;
         }
@@ -1793,7 +1804,8 @@ namespace lfs::training {
             /*flush_only=*/false,
             execution_stream,
             sr_seed,
-            gid_to_vis);
+            gid_to_vis,
+            trust_blend_peak);
 
         param_live.set_stream(execution_stream);
         state.exp_avg.set_stream(execution_stream);
@@ -1952,6 +1964,7 @@ namespace lfs::training {
 
         if (state.is_joint()) {
             const bool pooled_grad = is_pooled_grad_param(type);
+            const bool defer_pooled_grad = (type == ParamType::SbParams || type == ParamType::Sh0);
             // Joint packed [N, C*bpc]: gather rows; grow bounds table for new N.
             const bool grad_has_capacity =
                 pooled_grad || !state.grad.is_valid() || state.grad.capacity() > 0;
@@ -1960,14 +1973,18 @@ namespace lfs::training {
                               (pooled_grad || !state.grad.is_valid() || new_size <= state.grad.capacity());
             if (fits) {
                 state.exp_avg.append_gather(indices);
-                grow_grad_rows(state.grad, name, state.size, new_size, new_size, pooled_grad);
+                if (!defer_pooled_grad) {
+                    grow_grad_rows(state.grad, name, state.size, new_size, new_size, pooled_grad);
+                }
             } else {
                 note_slow_path_grow("extend_state_by_gather(joint)", name);
                 state.exp_avg = lfs::core::Tensor::cat(
                     {state.exp_avg, state.exp_avg.index_select(0, indices)}, 0);
                 const size_t target_cap = compute_new_capacity(new_size, new_size);
                 state.exp_avg.reserve(target_cap);
-                grow_grad_rows(state.grad, name, state.size, new_size, target_cap, pooled_grad);
+                if (!defer_pooled_grad) {
+                    grow_grad_rows(state.grad, name, state.size, new_size, target_cap, pooled_grad);
+                }
             }
             // Bounds: grow-only to cover ceil(new_N/256); zero-init new blocks only.
             const size_t old_N = new_size - n_new;
@@ -2074,6 +2091,7 @@ namespace lfs::training {
 
         if (state.is_joint()) {
             const bool pooled_grad = is_pooled_grad_param(type);
+            const bool defer_pooled_grad = (type == ParamType::SbParams || type == ParamType::Sh0);
             const size_t packed_new_rows = type == ParamType::ShN
                                                ? state.exp_avg.shape()[0] + packed_growth
                                                : new_size;
@@ -2081,7 +2099,9 @@ namespace lfs::training {
                               packed_new_rows <= state.exp_avg.capacity() &&
                               (!state.grad.is_valid() || pooled_grad || new_size <= state.grad.capacity());
             if (fits) {
-                grow_grad_rows(state.grad, name, state.size, new_size, new_size, pooled_grad);
+                if (!defer_pooled_grad) {
+                    grow_grad_rows(state.grad, name, state.size, new_size, new_size, pooled_grad);
+                }
                 if (type == ParamType::ShN) {
                     state.exp_avg.append_zeros(packed_growth);
                 } else {
@@ -2110,7 +2130,9 @@ namespace lfs::training {
                 if (state.exp_avg.is_valid() && state.exp_avg.capacity() < packed_cap) {
                     state.exp_avg.reserve(packed_cap);
                 }
-                grow_grad_rows(state.grad, name, state.size, new_size, moment_cap, pooled_grad);
+                if (!defer_pooled_grad) {
+                    grow_grad_rows(state.grad, name, state.size, new_size, moment_cap, pooled_grad);
+                }
                 if (old_packed.is_valid() && old_packed.numel() > 0 &&
                     state.exp_avg.is_valid() && state.exp_avg.numel() > 0) {
                     const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
@@ -2147,26 +2169,18 @@ namespace lfs::training {
             if (n_new > 0 && prim_n >= n_new && state.exp_avg.is_valid() &&
                 state.joint_bounds.is_valid()) {
                 const size_t old_prims = prim_n - n_new;
-                std::vector<int64_t> new_idx(n_new);
-                for (size_t i = 0; i < n_new; ++i)
-                    new_idx[i] = static_cast<int64_t>(old_prims + i);
                 const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
-                int64_t* d_idx = nullptr;
-                const size_t idx_bytes = n_new * sizeof(int64_t);
-                LFS_CUDA_CHECK(cudaMallocAsync(&d_idx, idx_bytes, stream));
-                LFS_CUDA_CHECK(cudaMemcpyAsync(d_idx, new_idx.data(), idx_bytes,
-                                               cudaMemcpyHostToDevice, stream));
                 lfs::core::waitForCUDAStream(stream, state.exp_avg.stream());
                 lfs::core::waitForCUDAStream(stream, state.joint_bounds.stream());
                 if (type == ParamType::ShN) {
                     const int slots = static_cast<int>(lfs::core::sh_float4_slots_for_rest(
                         static_cast<uint32_t>(splat_data_.max_sh_coeffs_rest())));
                     if (slots > 0) {
-                        fast_lfs::optimizer::joint_encode_zero_shN_at_indices(
+                        fast_lfs::optimizer::joint_encode_zero_shN_range(
                             state.exp_avg.ptr<uint8_t>(),
                             state.joint_bounds.ptr<float>(),
-                            d_idx,
-                            static_cast<int>(n_new),
+                            static_cast<int>(old_prims),
+                            static_cast<int>(prim_n),
                             slots,
                             state.joint_bits,
                             static_cast<int>(prim_n),
@@ -2177,11 +2191,11 @@ namespace lfs::training {
                     const int row_bytes = static_cast<int>(tensor_row_size(state.exp_avg));
                     const int n_attr = bpc > 0 ? row_bytes / bpc : 0;
                     if (n_attr > 0) {
-                        fast_lfs::optimizer::joint_encode_zero_rows_at_indices(
+                        fast_lfs::optimizer::joint_encode_zero_rows_range(
                             state.exp_avg.ptr<uint8_t>(),
                             state.joint_bounds.ptr<float>(),
-                            d_idx,
-                            static_cast<int>(n_new),
+                            static_cast<int>(old_prims),
+                            static_cast<int>(prim_n),
                             n_attr,
                             state.joint_bits,
                             static_cast<int>(prim_n),
@@ -2190,7 +2204,6 @@ namespace lfs::training {
                 }
                 state.exp_avg.set_stream(stream);
                 state.joint_bounds.set_stream(stream);
-                LFS_CUDA_CHECK(cudaFreeAsync(d_idx, stream));
             }
             return;
         }
@@ -2478,25 +2491,17 @@ namespace lfs::training {
                     state.size = new_floats;
                     // Zero-encode new prim rows under (possibly non-zero) block bounds.
                     if (n_new > 0 && state.joint_bounds.is_valid()) {
-                        std::vector<int64_t> new_idx(n_new);
-                        for (size_t i = 0; i < n_new; ++i)
-                            new_idx[i] = static_cast<int64_t>(old_N + i);
                         const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
-                        int64_t* d_idx = nullptr;
-                        const size_t idx_bytes = n_new * sizeof(int64_t);
-                        LFS_CUDA_CHECK(cudaMallocAsync(&d_idx, idx_bytes, stream));
-                        LFS_CUDA_CHECK(cudaMemcpyAsync(d_idx, new_idx.data(), idx_bytes,
-                                                       cudaMemcpyHostToDevice, stream));
                         const int slots = static_cast<int>(
                             lfs::core::sh_float4_slots_for_rest(layout_rest));
                         if (slots > 0) {
                             lfs::core::waitForCUDAStream(stream, state.exp_avg.stream());
                             lfs::core::waitForCUDAStream(stream, state.joint_bounds.stream());
-                            fast_lfs::optimizer::joint_encode_zero_shN_at_indices(
+                            fast_lfs::optimizer::joint_encode_zero_shN_range(
                                 state.exp_avg.ptr<uint8_t>(),
                                 state.joint_bounds.ptr<float>(),
-                                d_idx,
-                                static_cast<int>(n_new),
+                                static_cast<int>(old_N),
+                                static_cast<int>(new_N),
                                 slots,
                                 state.joint_bits,
                                 static_cast<int>(new_N),
@@ -2504,7 +2509,6 @@ namespace lfs::training {
                             state.exp_avg.set_stream(stream);
                             state.joint_bounds.set_stream(stream);
                         }
-                        LFS_CUDA_CHECK(cudaFreeAsync(d_idx, stream));
                     }
                     LFS_DEBUG_ASSERT_MSG(state.capacity >= state.size,
                                          "add_new_params_gather(shN,joint): capacity < size");

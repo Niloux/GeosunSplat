@@ -317,80 +317,52 @@ namespace gsplat_lfs {
         max_set = smem;
     }
 
-    // Whether q(d) = a dx^2 + 2 b dx dy + c dy^2 <= level anywhere on the rectangle
-    // [x0, x1] x [y0, y1] (offsets from the ellipse centre). Off the centre the
-    // minimum of the convex quadratic lies on an edge.
-    __device__ __forceinline__ bool ellipse_overlaps_rect(
-        const float a, const float b, const float c, const float level,
-        const float x0, const float x1, const float y0, const float y1) {
-        if (x0 <= 0.f && x1 >= 0.f && y0 <= 0.f && y1 >= 0.f) {
-            return true;
-        }
-        auto q = [&](const float x, const float y) { return a * x * x + 2.f * b * x * y + c * y * y; };
-        auto on_column = [&](const float x) { return q(x, fminf(fmaxf(-b * x / c, y0), y1)); };
-        auto on_row = [&](const float y) { return q(fminf(fmaxf(-b * y / a, x0), x1), y); };
-        const float m = fminf(fminf(on_column(x0), on_column(x1)), fminf(on_row(y0), on_row(y1)));
-        return m <= level;
-    }
-
-    // Ellipse level of a projected splat for ellipse_overlaps_rect. It comes from the
-    // integer radii, ceil(extend * sqrt(cov)), so the ellipse contains the projection's
-    // opacity-aware one. False when the conic is degenerate and nothing may be culled.
-    __device__ __forceinline__ bool footprint_level(
-        const float a, const float b, const float c,
-        const float radius_x, const float radius_y, float& level) {
-        const float det = a * c - b * b;
-        if (!(a > 0.f && c > 0.f && det > 0.f)) {
-            return false;
-        }
-        level = fminf(radius_x * radius_x * det / c, radius_y * radius_y * det / a);
-        return true;
-    }
-
+    // Covariance-direct ellipse band cache for x^T M^-1 x <= 1 where M = [[s_xx, s_xy], [s_xy, s_yy]].
+    // Avoids determinant cancellation in inverse-covariance conics on extreme-aspect needle splats.
     struct EllipseBandCache {
-        float qa = 0.f;
-        float qb = 0.f;
-        float qc = 0.f;
-        float det = 0.f;
-        float inv_a = 0.f;
-        float a_level = 0.f;
-        float y_extent = 0.f;
-        float y_right = 0.f;
+        float hx = 0.f;      // sqrt(s_xx)
+        float hy = 0.f;      // sqrt(s_yy)
+        float ym = 0.f;      // y of rightmost point = clamp(s_xy / sqrt(s_xx), -hy, hy)
+        float inv_syy = 0.f; // 1 / s_yy
+        float slope = 0.f;   // s_xy / s_yy
+        float w2 = 0.f;      // max(s_xx - s_xy * slope, 0)
 
-        __device__ __forceinline__ void init(
-            const float a, const float b, const float c, const float level) {
-            qa = a;
-            qb = b;
-            qc = c;
-            det = a * c - b * b;
-            inv_a = 1.0f / a;
-            a_level = a * level;
-            y_extent = sqrtf(a_level / det);
-            y_right = -b * sqrtf(c * level / det) / c;
+        __device__ __forceinline__ bool init_cov(const float s_xx, const float s_xy, const float s_yy) {
+            if (!(s_xx > 0.f && s_yy > 0.f && isfinite(s_xx) && isfinite(s_xy) && isfinite(s_yy))) {
+                return false;
+            }
+            hx = sqrtf(s_xx);
+            hy = sqrtf(s_yy);
+            ym = fminf(fmaxf(s_xy * rsqrtf(s_xx), -hy), hy);
+            inv_syy = 1.0f / s_yy;
+            slope = s_xy * inv_syy;
+            w2 = fmaxf(s_xx - s_xy * slope, 0.0f);
+            return true;
         }
     };
 
-    // The x-interval [lo, hi] that q(d) <= level covers within the band y in [y0, y1]
+    // The x-interval [lo, hi] that x^T M^-1 x <= 1 covers within the band y in [y0, y1]
     // (offsets from the ellipse centre), or false when the band misses the ellipse.
-    // The extreme x of a band lies where the band meets the ellipse's x-extreme points.
     __device__ __forceinline__ bool ellipse_band_span_cached(
         const EllipseBandCache& ec, const float y0, const float y1, float& lo, float& hi) {
-        if (y1 < -ec.y_extent || y0 > ec.y_extent) {
+        if (y1 < -ec.hy || y0 > ec.hy) {
             return false;
         }
-        const float v_hi = fminf(fmaxf(ec.y_right, y0), y1);
-        const float v_lo = fminf(fmaxf(-ec.y_right, y0), y1);
-        hi = ec.inv_a * (-ec.qb * v_hi + sqrtf(fmaxf(ec.a_level - ec.det * v_hi * v_hi, 0.f)));
-        lo = ec.inv_a * (-ec.qb * v_lo - sqrtf(fmaxf(ec.a_level - ec.det * v_lo * v_lo, 0.f)));
+        const float v_hi = fminf(fmaxf(fminf(fmaxf(ec.ym, y0), y1), -ec.hy), ec.hy);
+        const float v_lo = fminf(fmaxf(fminf(fmaxf(-ec.ym, y0), y1), -ec.hy), ec.hy);
+        hi = ec.slope * v_hi + sqrtf(fmaxf(ec.w2 * (1.0f - v_hi * v_hi * ec.inv_syy), 0.0f));
+        lo = ec.slope * v_lo - sqrtf(fmaxf(ec.w2 * (1.0f - v_lo * v_lo * ec.inv_syy), 0.0f));
         return true;
     }
 
-    __device__ __forceinline__ bool ellipse_band_span(
-        const float a, const float b, const float c, const float level,
-        const float y0, const float y1, float& lo, float& hi) {
-        EllipseBandCache ec;
-        ec.init(a, b, c, level);
-        return ellipse_band_span_cached(ec, y0, y1, lo, hi);
+    __device__ __forceinline__ bool ellipse_overlaps_rect_cov(
+        const EllipseBandCache& ec,
+        const float x0, const float x1, const float y0, const float y1) {
+        float lo = 0.f, hi = 0.f;
+        if (!ellipse_band_span_cached(ec, y0, y1, lo, hi)) {
+            return false;
+        }
+        return hi >= x0 && lo <= x1;
     }
 
     // Whether projected element g's footprint ellipse may touch the square of side
@@ -398,19 +370,15 @@ namespace gsplat_lfs {
     // so they drop the same splats.
     __device__ __forceinline__ bool footprint_overlaps_square(
         const float* __restrict__ means2d, const float* __restrict__ conics,
-        const int32_t* __restrict__ radii, const int32_t g,
+        const int32_t* __restrict__ /*radii*/, const int32_t g,
         const float x0, const float y0, const float size) {
-        const float qa = conics[g * 3];
-        const float qb = conics[g * 3 + 1];
-        const float qc = conics[g * 3 + 2];
-        float level;
-        if (!footprint_level(qa, qb, qc, static_cast<float>(radii[g * 2]),
-                             static_cast<float>(radii[g * 2 + 1]), level)) {
+        EllipseBandCache ec;
+        if (!ec.init_cov(conics[g * 3], conics[g * 3 + 1], conics[g * 3 + 2])) {
             return true;
         }
         const float dx = x0 - means2d[g * 2];
         const float dy = y0 - means2d[g * 2 + 1];
-        return ellipse_overlaps_rect(qa, qb, qc, level, dx, dx + size, dy, dy + size);
+        return ellipse_overlaps_rect_cov(ec, dx, dx + size, dy, dy + size);
     }
 
 } // namespace gsplat_lfs

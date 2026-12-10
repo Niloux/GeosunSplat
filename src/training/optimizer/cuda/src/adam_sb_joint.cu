@@ -80,7 +80,8 @@ namespace fast_lfs::optimizer {
             const bool allow_lazy,
             const bool flush_only,
             const std::uint32_t sr_seed,
-            const std::int32_t* __restrict__ gid_to_vis) {
+            const std::int32_t* __restrict__ gid_to_vis,
+            const bool trust_blend_peak) {
             using C = lfs::training::joint_adam::DeviceCodec<BITS>;
             constexpr int kBS = lfs::training::joint_adam::kBlockSizeDevice;
             constexpr int kMaxAttr = MAX_LOBES * kSbParamsPerLobe;
@@ -93,8 +94,12 @@ namespace fast_lfs::optimizer {
             const int prim = bidx * kBS + static_cast<int>(threadIdx.x);
             const bool in_range = prim < n_prims;
             const int n_attr = sb_lobes * kSbParamsPerLobe;
-            const std::int32_t vid =
-                (!in_range) ? -1 : ((gid_to_vis != nullptr) ? gid_to_vis[prim] : prim);
+            const bool has_bp = (in_range && blend_peak != nullptr && blend_peak[prim] > 0.0f);
+            auto resolve_vid = [&]() -> std::int32_t {
+                if (!in_range)
+                    return -1;
+                return (gid_to_vis != nullptr) ? gid_to_vis[prim] : prim;
+            };
 
             const int last_step = (lazy_step != nullptr) ? lazy_step[bidx] : (step_count - 1);
             if (flush_only) {
@@ -104,19 +109,30 @@ namespace fast_lfs::optimizer {
             } else if (allow_lazy && lazy_step != nullptr) {
                 bool prim_active = false;
                 if (in_range) {
-                    if (vid >= 0 && v_colors != nullptr) {
-                        const float* const vc = v_colors + static_cast<int64_t>(vid) * color_stride;
-                        prim_active = (vc[0] != 0.0f || vc[1] != 0.0f || vc[2] != 0.0f);
-                    }
-                    if (!prim_active && (color_decay > 0.0f || chroma_decay > 0.0f) &&
-                        (blend_peak == nullptr || blend_peak[prim] > 0.0f)) {
-                        prim_active = true;
+                    if (trust_blend_peak && blend_peak != nullptr) {
+                        prim_active = has_bp;
+                    } else {
+                        if ((color_decay > 0.0f || chroma_decay > 0.0f) &&
+                            (blend_peak == nullptr || has_bp)) {
+                            prim_active = true;
+                        }
+                        if (!prim_active && v_colors != nullptr) {
+                            const std::int32_t vid_check = resolve_vid();
+                            if (vid_check >= 0) {
+                                const float* const vc = v_colors + static_cast<int64_t>(vid_check) * color_stride;
+                                prim_active = (vc[0] != 0.0f || vc[1] != 0.0f || vc[2] != 0.0f);
+                            }
+                        }
                     }
                 }
                 if (!__syncthreads_or(prim_active)) {
                     return;
                 }
             }
+
+            const int32_t vid = (!flush_only && !(trust_blend_peak && blend_peak != nullptr && !has_bp))
+                                    ? resolve_vid()
+                                    : -1;
 
             const int gap = (lazy_step != nullptr)
                                 ? max(0, flush_only ? (step_count - last_step) : ((step_count - 1) - last_step))
@@ -254,43 +270,49 @@ namespace fast_lfs::optimizer {
             const float beta2_comp = 1.0f - beta2;
 
             if (in_range) {
-                const bool visible = (blend_peak == nullptr || blend_peak[prim] > 0.0f);
+                const bool visible = (blend_peak == nullptr || has_bp);
                 const int64_t base_cell = static_cast<int64_t>(prim) * n_attr;
                 float lobe_orig_rgb[3] = {0.0f, 0.0f, 0.0f};
                 float lobe_rgb[3] = {0.0f, 0.0f, 0.0f};
-                bool lobe_dirty[3] = {false, false, false};
                 for (int i = 0; i < n_attr; ++i) {
                     const int64_t cell = base_cell + i;
                     const int comp = i % kSbParamsPerLobe;
                     const float comp_step_size = step_size * sb_comp_lr_mult(comp);
                     float2 mv = C::decode_g1g2(packed, cell, old_mm);
-                    bool p_dirty = false;
-                    const float orig_pval = sb_params[cell];
-                    float pval = orig_pval;
+                    float m = mv.x;
+                    float v = mv.y;
+
+                    float catchup_delta = 0.0f;
                     if (gap > 0) {
                         if (apply_step && mv.x != 0.0f) {
                             const float denom_c = sqrtf(mv.y) * bias_correction2_sqrt_rcp + eps;
-                            pval -= (comp_step_size * catchup_geom) * mv.x / denom_c;
-                            p_dirty = true;
+                            catchup_delta = (comp_step_size * catchup_geom) * mv.x / denom_c;
                         }
-                        mv.x *= catchup_b1;
-                        mv.y *= catchup_b2;
+                        m = mv.x * catchup_b1;
+                        v = mv.y * catchup_b2;
                     }
-                    float m = mv.x;
-                    float v = mv.y;
+
+                    float step_delta = 0.0f;
                     if (!flush_only && apply_step) {
                         const float grad = g_sb[i];
-                        m = beta1 * mv.x + beta1_comp * grad;
-                        v = beta2 * mv.y + beta2_comp * grad * grad;
-                        const float denom = sqrtf(v) * bias_correction2_sqrt_rcp + eps;
-                        pval -= comp_step_size * m / denom;
-                        p_dirty = true;
+                        m = beta1 * m + beta1_comp * grad;
+                        v = beta2 * v + beta2_comp * grad * grad;
+                        if (m != 0.0f) {
+                            const float denom = sqrtf(v) * bias_correction2_sqrt_rcp + eps;
+                            step_delta = comp_step_size * m / denom;
+                        }
                     }
-                    if (comp < 3) {
+
+                    if (comp == 3 || comp == 4) {
+                        const float total_delta = catchup_delta + step_delta;
+                        if (total_delta != 0.0f) {
+                            sb_params[cell] -= total_delta;
+                        }
+                    } else if (comp < 3) {
+                        const float orig_pval = sb_params[cell];
                         lobe_orig_rgb[comp] = orig_pval;
-                        lobe_rgb[comp] = pval;
-                        lobe_dirty[comp] = p_dirty;
-                        if (comp == 2 && (!flush_only || lobe_dirty[0] || lobe_dirty[1] || lobe_dirty[2])) {
+                        lobe_rgb[comp] = orig_pval - catchup_delta - step_delta;
+                        if (comp == 2) {
                             if (!flush_only && visible && (color_decay > 0.0f || chroma_decay > 0.0f)) {
                                 float dev[3] = {0.0f, 0.0f, 0.0f};
                                 if (chroma_decay > 0.0f) {
@@ -305,24 +327,21 @@ namespace fast_lfs::optimizer {
                                 const float eff_color_decay = color_decay * expf(-fmaxf(lobe_beta, 0.0f));
                                 for (int c = 0; c < 3; ++c) {
                                     lobe_rgb[c] -= (eff_color_decay + chroma_decay * dev[c]) * sb_softplus_deriv(lobe_rgb[c]);
-                                    lobe_dirty[c] = true;
                                 }
                             }
                             for (int c = 0; c < 3; ++c) {
                                 const float clamped = fminf(fmaxf(lobe_rgb[c], kSbMinRawRgb), kSbMaxRawRgb);
-                                if (clamped != lobe_orig_rgb[c] || lobe_dirty[c]) {
+                                if (clamped != lobe_orig_rgb[c]) {
                                     sb_params[cell - 2 + c] = clamped;
                                 }
                             }
                         }
-                    } else if (!flush_only || p_dirty) {
-                        if (comp == 5) {
-                            const float clamped = fminf(fmaxf(pval, min_beta), max_beta);
-                            if (clamped != orig_pval || p_dirty) {
-                                sb_params[cell] = clamped;
-                            }
-                        } else if (p_dirty) {
-                            sb_params[cell] = pval;
+                    } else { // comp == 5 (beta)
+                        const float orig_pval = sb_params[cell];
+                        const float pval = orig_pval - catchup_delta - step_delta;
+                        const float clamped = fminf(fmaxf(pval, min_beta), max_beta);
+                        if (clamped != orig_pval) {
+                            sb_params[cell] = clamped;
                         }
                     }
                     const float2 prim_us = C::g1g2_to_us(m, v);
@@ -407,7 +426,8 @@ namespace fast_lfs::optimizer {
         const bool flush_only,
         cudaStream_t stream,
         const std::uint32_t sr_seed,
-        const std::int32_t* gid_to_vis) {
+        const std::int32_t* gid_to_vis,
+        const bool trust_blend_peak) {
         if (n_prims <= 0 || sb_lobes <= 0) {
             return;
         }
@@ -455,7 +475,7 @@ namespace fast_lfs::optimizer {
                 n_prims, sb_lobes, lr, beta1, beta2, eps,
                 bias_correction1_rcp, bias_correction2_sqrt_rcp,
                 min_beta, max_beta, color_decay, chroma_decay, blend_peak,
-                step_count, allow_lazy, flush_only, sr_seed, gid_to_vis);
+                step_count, allow_lazy, flush_only, sr_seed, gid_to_vis, trust_blend_peak);
             LFS_CUDA_LAUNCH_CHECK(stream, "adam_step_sb_joint_from_color");
         };
 

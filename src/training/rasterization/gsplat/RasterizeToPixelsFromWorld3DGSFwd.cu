@@ -402,25 +402,18 @@ namespace gsplat_lfs {
         return k;
     }
 
-    template <uint32_t CDIM, bool kPerfectPinhole, bool kBatched, bool kMipFilter, bool kCachedRays = false,
-              bool kGlobalShutter = false>
-    __global__ void __launch_bounds__(kMicroThreads) rasterize_to_pixels_from_world_3dgs_fwd_micro_kernel(
-        const uint32_t C,
-        const vec3* __restrict__ means,
-        const vec4* __restrict__ quats,
-        const vec3* __restrict__ scales,
-        const float* __restrict__ colors,
-        const float* __restrict__ opacities,
-        const float* __restrict__ backgrounds,
-        const float* __restrict__ bg_images,
-        const bool* __restrict__ masks,
-        const float* __restrict__ compensations,
-        const float* __restrict__ dilations,
+    template <uint32_t CDIM, bool kPerfectPinhole, bool kCachedRays, bool kGlobalShutter>
+    __device__ __forceinline__ void resolve_micro_pixel_ray(
+        const uint32_t cid,
+        const uint32_t tr,
+        const uint32_t sub_x,
+        const uint32_t sub_y,
+        const uint32_t i,
+        const uint32_t j,
+        const int32_t pix_id,
+        const bool inside,
         const uint32_t image_width,
         const uint32_t image_height,
-        const uint32_t tile_size,
-        const uint32_t tile_width,
-        const uint32_t tile_height,
         const float* __restrict__ viewmats0,
         const float* __restrict__ viewmats1,
         const float* __restrict__ Ks,
@@ -429,96 +422,13 @@ namespace gsplat_lfs {
         const float* __restrict__ radial_coeffs,
         const float* __restrict__ tangential_coeffs,
         const float* __restrict__ thin_prism_coeffs,
-        const int32_t* __restrict__ tile_offsets,
-        const int32_t* __restrict__ flatten_ids,
-        float* __restrict__ render_colors,
-        float* __restrict__ render_alphas,
-        int32_t* __restrict__ last_ids,
-        const TileRange tiles,
-        float* __restrict__ median_depth,
-        const ScreenFootprint footprint,
-        int32_t* __restrict__ median_ids,
-        float* __restrict__ median_deltas,
-        const int32_t* __restrict__ vis_gids) {
-        const uint32_t subs = tile_size / kMicroSub;
-        uint32_t cid = 0, tile_id = 0, sub_bit = 0, sub_y = 0, sub_x = 0;
-        if (footprint.tile_order != nullptr) {
-            cid = blockIdx.y;
-            const uint32_t tile_rank = blockIdx.x / (subs * subs);
-            sub_bit = blockIdx.x % (subs * subs);
-            tile_id = static_cast<uint32_t>(footprint.tile_order[tile_rank]);
-            sub_y = (tile_id / tile_width) * subs + (sub_bit / subs);
-            sub_x = (tile_id % tile_width) * subs + (sub_bit % subs);
-        } else {
-            cid = blockIdx.x;
-            sub_y = blockIdx.y;
-            sub_x = blockIdx.z;
-            tile_id = (sub_y / subs) * tile_width + sub_x / subs;
-            sub_bit = (sub_y % subs) * subs + sub_x % subs;
-        }
-        if constexpr (kBatched) {
-            if (tile_id < tiles.begin || tile_id >= tiles.end)
-                return;
-        }
-        const uint32_t tr = threadIdx.x;
-        const uint32_t lane = tr & 31u;
-        const uint32_t warp = tr >> 5;
-        const uint32_t i = sub_y * kMicroSub + tr / kMicroSub;
-        const uint32_t j = sub_x * kMicroSub + tr % kMicroSub;
-
-        tile_offsets += cid * tile_height * tile_width;
-        render_colors += cid * image_height * image_width * CDIM;
-        render_alphas += cid * image_height * image_width;
-        last_ids += cid * image_height * image_width;
-        float* const median_out =
-            median_depth != nullptr ? median_depth + cid * image_height * image_width : nullptr;
-        int32_t* const median_ids_out =
-            median_ids != nullptr ? median_ids + cid * image_height * image_width : nullptr;
-        float* const median_deltas_out =
-            median_deltas != nullptr ? median_deltas + cid * image_height * image_width : nullptr;
-        if (backgrounds != nullptr) {
-            backgrounds += cid * CDIM;
-        }
-        if (bg_images != nullptr) {
-            bg_images += cid * 3u * image_height * image_width;
-        }
-        if (masks != nullptr) {
-            masks += cid * tile_height * tile_width;
-        }
-
-        const int32_t pix_id = i * image_width + j;
-        const bool inside = i < image_height && j < image_width;
-        const bool sub_culled =
-            (masks != nullptr && !masks[tile_id]) ||
-            (footprint.tile_sub_masks != nullptr && !((footprint.tile_sub_masks[tile_id] >> sub_bit) & 1u));
-        if (sub_culled) {
-            if (!inside)
-                return;
-#pragma unroll
-            for (uint32_t k = 0; k < CDIM; ++k) {
-                float bg_val = 0.0f;
-                if (bg_images != nullptr && k < 3u) {
-                    bg_val = bg_images[k * image_height * image_width + pix_id];
-                } else if (backgrounds != nullptr && k < 3u) {
-                    bg_val = backgrounds[k];
-                }
-                render_colors[chw_pix(k, pix_id, image_height, image_width)] = bg_val;
-            }
-            render_alphas[pix_id] = 0.0f;
-            last_ids[pix_id] = 0;
-            if (median_out != nullptr)
-                median_out[pix_id] = 0.0f;
-            if (median_ids_out != nullptr)
-                median_ids_out[pix_id] = -1;
-            if (median_deltas_out != nullptr)
-                median_deltas_out[pix_id] = 0.0f;
-            return;
-        }
-
-        vec3 ray_d{0.f};
-        vec3 ray_o{0.f};
-        float depth_scale = 1.0f;
-        bool valid_ray = false;
+        const float* __restrict__ unit_rays,
+        vec3& ray_o,
+        vec3& ray_d,
+        float& depth_scale,
+        bool& valid_ray) {
+        depth_scale = 1.0f;
+        valid_ray = false;
         if constexpr (kCachedRays) {
             __shared__ float3 s_ray_o[kMicroSub];
             __shared__ float s_R_inv[kMicroSub][9];
@@ -570,7 +480,7 @@ namespace gsplat_lfs {
             ray_o = {org3.x, org3.y, org3.z};
             if (inside) {
                 const float* const ur =
-                    footprint.unit_rays + (static_cast<size_t>(cid) * image_height * image_width + pix_id) * 3u;
+                    unit_rays + (static_cast<size_t>(cid) * image_height * image_width + pix_id) * 3u;
                 const float cx = ur[0];
                 const float cy = ur[1];
                 const float cz = ur[2];
@@ -594,6 +504,238 @@ namespace gsplat_lfs {
             depth_scale = (camera_model_type == CameraModelType::PINHOLE) ? ray.cam_ray_z : 1.0f;
             valid_ray = ray.valid_flag;
         }
+    }
+
+    template <uint32_t CDIM, uint32_t kSplatColors, uint32_t kSmemColors, bool kMipFilter, bool kGlobalShutter>
+    __device__ __forceinline__ uint32_t stage_micro_splat_batch(
+        int32_t& cursor,
+        const int32_t range_end,
+        const uint32_t tr,
+        const uint32_t lane,
+        const uint32_t warp,
+        const uint32_t sub_bit,
+        const float sub_x0,
+        const float sub_y0,
+        const vec3 ray_o,
+        const vec3* __restrict__ means,
+        const vec4* __restrict__ quats,
+        const vec3* __restrict__ scales,
+        const float* __restrict__ colors,
+        const float* __restrict__ opacities,
+        const float* __restrict__ compensations,
+        const float* __restrict__ dilations,
+        const int32_t* __restrict__ flatten_ids,
+        const int32_t* __restrict__ vis_gids,
+        const ScreenFootprint& footprint,
+        vec4* s_xyz_opacity,
+        mat3* s_iscl_rot,
+        float* s_rgbs,
+        int32_t* s_bin,
+        uint8_t* s_hit,
+        uint32_t* s_warp_count) {
+        uint32_t count = 0;
+        while (count + kMicroThreads <= kMicroStage && cursor < range_end) {
+            const int32_t gi = cursor + static_cast<int32_t>(tr);
+            int32_t g = 0;
+            bool keep = false;
+            if (gi < range_end) {
+                if (footprint.tile_keys32 != nullptr) {
+                    keep = (footprint.tile_keys32[gi] >> sub_bit) & 1u;
+                    if (keep)
+                        g = flatten_ids[gi];
+                } else if (footprint.tile_keys != nullptr) {
+                    keep = (static_cast<uint64_t>(footprint.tile_keys[gi]) >> sub_bit) & 1u;
+                    if (keep)
+                        g = flatten_ids[gi];
+                } else {
+                    g = flatten_ids[gi];
+                    keep = footprint_overlaps_square(footprint.means2d, footprint.conics,
+                                                     footprint.radii, g, sub_x0, sub_y0, kMicroSub);
+                }
+            }
+            const uint32_t ballot = __ballot_sync(0xffffffffu, keep);
+            if (lane == 0)
+                s_warp_count[warp] = __popc(ballot);
+            __syncthreads();
+            if (keep) {
+                const int32_t vid = g;
+                const int32_t g_global = (vis_gids != nullptr) ? vis_gids[vid] : vid;
+                const uint32_t slot = count + (warp != 0 ? s_warp_count[0] : 0u) +
+                                      __popc(ballot & ((1u << lane) - 1u));
+                s_bin[slot] = gi;
+                if (s_hit != nullptr)
+                    s_hit[slot] = 0;
+                const float3 xyz_f = load_float3(reinterpret_cast<const float*>(&means[g_global]));
+                float opacity = activated_opacity(opacities[g_global]);
+                vec3 scale = activated_scale(scales[g_global]);
+                if constexpr (kMipFilter) {
+                    opacity *= compensations[vid];
+                    scale = dilated_scale(scale, dilations[vid]);
+                }
+                const mat3 iscl_rot = inverse_scale_matrix(scale) * glm::transpose(quat_to_rotmat(quats[g_global]));
+                s_iscl_rot[slot] = iscl_rot;
+                if constexpr (kGlobalShutter) {
+                    const vec3 gro = iscl_rot * (ray_o - vec3{xyz_f.x, xyz_f.y, xyz_f.z});
+                    s_xyz_opacity[slot] = {gro.x, gro.y, gro.z, opacity};
+                } else {
+                    s_xyz_opacity[slot] = {xyz_f.x, xyz_f.y, xyz_f.z, opacity};
+                }
+#pragma unroll
+                for (uint32_t s = 0; s < kSplatColors; ++s) {
+                    s_rgbs[slot * kSmemColors + s] = colors[vid * CDIM + fwd_splat_channel<CDIM>(s)];
+                }
+            }
+            count += s_warp_count[0] + s_warp_count[1];
+            cursor += static_cast<int32_t>(kMicroThreads);
+            __syncthreads();
+        }
+        return count;
+    }
+
+    template <uint32_t CDIM>
+    __device__ __forceinline__ void write_sub_culled_pixel(
+        const uint32_t image_width,
+        const uint32_t image_height,
+        const int32_t pix_id,
+        const float* __restrict__ backgrounds,
+        const float* __restrict__ bg_images,
+        float* __restrict__ render_colors,
+        float* __restrict__ render_alphas,
+        int32_t* __restrict__ last_ids,
+        float* __restrict__ median_out,
+        int32_t* __restrict__ median_ids_out,
+        float* __restrict__ median_deltas_out) {
+#pragma unroll
+        for (uint32_t k = 0; k < CDIM; ++k) {
+            float bg_val = 0.0f;
+            if (bg_images != nullptr && k < 3u) {
+                bg_val = bg_images[k * image_height * image_width + pix_id];
+            } else if (backgrounds != nullptr && k < 3u) {
+                bg_val = backgrounds[k];
+            }
+            render_colors[chw_pix(k, pix_id, image_height, image_width)] = bg_val;
+        }
+        render_alphas[pix_id] = 0.0f;
+        last_ids[pix_id] = 0;
+        if (median_out != nullptr)
+            median_out[pix_id] = 0.0f;
+        if (median_ids_out != nullptr)
+            median_ids_out[pix_id] = -1;
+        if (median_deltas_out != nullptr)
+            median_deltas_out[pix_id] = 0.0f;
+    }
+
+    template <uint32_t CDIM, bool kPerfectPinhole, bool kBatched, bool kMipFilter, bool kCachedRays = false,
+              bool kGlobalShutter = false>
+    __global__ void __launch_bounds__(kMicroThreads) rasterize_to_pixels_from_world_3dgs_fwd_micro_kernel(
+        const uint32_t C,
+        const vec3* __restrict__ means,
+        const vec4* __restrict__ quats,
+        const vec3* __restrict__ scales,
+        const float* __restrict__ colors,
+        const float* __restrict__ opacities,
+        const float* __restrict__ backgrounds,
+        const float* __restrict__ bg_images,
+        const bool* __restrict__ masks,
+        const float* __restrict__ compensations,
+        const float* __restrict__ dilations,
+        const uint32_t image_width,
+        const uint32_t image_height,
+        const uint32_t tile_size,
+        const uint32_t tile_width,
+        const uint32_t tile_height,
+        const float* __restrict__ viewmats0,
+        const float* __restrict__ viewmats1,
+        const float* __restrict__ Ks,
+        const CameraModelType camera_model_type,
+        const ShutterType rs_type,
+        const float* __restrict__ radial_coeffs,
+        const float* __restrict__ tangential_coeffs,
+        const float* __restrict__ thin_prism_coeffs,
+        const int32_t* __restrict__ tile_offsets,
+        const int32_t* __restrict__ flatten_ids,
+        float* __restrict__ render_colors,
+        float* __restrict__ render_alphas,
+        int32_t* __restrict__ last_ids,
+        const TileRange tiles,
+        float* __restrict__ median_depth,
+        const ScreenFootprint footprint,
+        int32_t* __restrict__ median_ids,
+        float* __restrict__ median_deltas,
+        const int32_t* __restrict__ vis_gids,
+        const uint8_t* __restrict__ tile_is_split = nullptr) {
+        const uint32_t subs = tile_size / kMicroSub;
+        uint32_t cid = 0, tile_id = 0, sub_bit = 0, sub_y = 0, sub_x = 0;
+        if (footprint.tile_order != nullptr) {
+            cid = blockIdx.y;
+            const uint32_t tile_rank = blockIdx.x / (subs * subs);
+            sub_bit = blockIdx.x % (subs * subs);
+            tile_id = static_cast<uint32_t>(footprint.tile_order[tile_rank]);
+            sub_y = (tile_id / tile_width) * subs + (sub_bit / subs);
+            sub_x = (tile_id % tile_width) * subs + (sub_bit % subs);
+        } else {
+            cid = blockIdx.x;
+            sub_y = blockIdx.y;
+            sub_x = blockIdx.z;
+            tile_id = (sub_y / subs) * tile_width + sub_x / subs;
+            sub_bit = (sub_y % subs) * subs + sub_x % subs;
+        }
+        if (tile_is_split != nullptr && tile_is_split[tile_id] != 0u) {
+            return;
+        }
+        if constexpr (kBatched) {
+            if (tile_id < tiles.begin || tile_id >= tiles.end)
+                return;
+        }
+        const uint32_t tr = threadIdx.x;
+        const uint32_t lane = tr & 31u;
+        const uint32_t warp = tr >> 5;
+        const uint32_t i = sub_y * kMicroSub + tr / kMicroSub;
+        const uint32_t j = sub_x * kMicroSub + tr % kMicroSub;
+
+        tile_offsets += cid * tile_height * tile_width;
+        render_colors += cid * image_height * image_width * CDIM;
+        render_alphas += cid * image_height * image_width;
+        last_ids += cid * image_height * image_width;
+        float* const median_out =
+            median_depth != nullptr ? median_depth + cid * image_height * image_width : nullptr;
+        int32_t* const median_ids_out =
+            median_ids != nullptr ? median_ids + cid * image_height * image_width : nullptr;
+        float* const median_deltas_out =
+            median_deltas != nullptr ? median_deltas + cid * image_height * image_width : nullptr;
+        if (backgrounds != nullptr) {
+            backgrounds += cid * CDIM;
+        }
+        if (bg_images != nullptr) {
+            bg_images += cid * 3u * image_height * image_width;
+        }
+        if (masks != nullptr) {
+            masks += cid * tile_height * tile_width;
+        }
+
+        const int32_t pix_id = i * image_width + j;
+        const bool inside = i < image_height && j < image_width;
+        const bool sub_culled =
+            (masks != nullptr && !masks[tile_id]) ||
+            (footprint.tile_sub_masks != nullptr && !((footprint.tile_sub_masks[tile_id] >> sub_bit) & 1u));
+        if (sub_culled) {
+            if (!inside)
+                return;
+            write_sub_culled_pixel<CDIM>(
+                image_width, image_height, pix_id, backgrounds, bg_images,
+                render_colors, render_alphas, last_ids, median_out, median_ids_out, median_deltas_out);
+            return;
+        }
+
+        vec3 ray_d{0.f};
+        vec3 ray_o{0.f};
+        float depth_scale = 1.0f;
+        bool valid_ray = false;
+        resolve_micro_pixel_ray<CDIM, kPerfectPinhole, kCachedRays, kGlobalShutter>(
+            cid, tr, sub_x, sub_y, i, j, pix_id, inside, image_width, image_height,
+            viewmats0, viewmats1, Ks, camera_model_type, rs_type,
+            radial_coeffs, tangential_coeffs, thin_prism_coeffs, footprint.unit_rays,
+            ray_o, ray_d, depth_scale, valid_ray);
         constexpr bool kHasRayDepth = (CDIM == 1 || CDIM == 4 || CDIM == 8);
         constexpr uint32_t kDepthChannel = (CDIM == 1) ? 0u : 3u;
         constexpr bool kHasDepthSq = (CDIM == 8);
@@ -633,62 +775,11 @@ namespace gsplat_lfs {
             if (__syncthreads_count(done) >= kMicroThreads)
                 break;
 
-            uint32_t count = 0;
-            while (count + kMicroThreads <= kMicroStage && cursor < range_end) {
-                const int32_t gi = cursor + static_cast<int32_t>(tr);
-                int32_t g = 0;
-                bool keep = false;
-                if (gi < range_end) {
-                    if (footprint.tile_keys32 != nullptr) {
-                        keep = (footprint.tile_keys32[gi] >> sub_bit) & 1u;
-                        if (keep)
-                            g = flatten_ids[gi];
-                    } else if (footprint.tile_keys != nullptr) {
-                        keep = (static_cast<uint64_t>(footprint.tile_keys[gi]) >> sub_bit) & 1u;
-                        if (keep)
-                            g = flatten_ids[gi];
-                    } else {
-                        g = flatten_ids[gi];
-                        keep = footprint_overlaps_square(footprint.means2d, footprint.conics,
-                                                         footprint.radii, g, sub_x0, sub_y0, kMicroSub);
-                    }
-                }
-                const uint32_t ballot = __ballot_sync(0xffffffffu, keep);
-                if (lane == 0)
-                    s_warp_count[warp] = __popc(ballot);
-                __syncthreads();
-                if (keep) {
-                    const int32_t vid = g;
-                    const int32_t g_global = (vis_gids != nullptr) ? vis_gids[vid] : vid;
-                    const uint32_t slot = count + (warp != 0 ? s_warp_count[0] : 0u) +
-                                          __popc(ballot & ((1u << lane) - 1u));
-                    s_bin[slot] = gi;
-                    s_hit[slot] = 0;
-                    const float3 xyz_f = load_float3(reinterpret_cast<const float*>(&means[g_global]));
-                    float opacity = activated_opacity(opacities[g_global]);
-                    vec3 scale = activated_scale(scales[g_global]);
-                    if constexpr (kMipFilter) {
-                        opacity *= compensations[vid];
-                        scale = dilated_scale(scale, dilations[vid]);
-                    }
-                    const mat3 iscl_rot = inverse_scale_matrix(scale) * glm::transpose(quat_to_rotmat(quats[g_global]));
-                    s_iscl_rot[slot] = iscl_rot;
-                    if constexpr (kGlobalShutter) {
-                        const vec3 gro = iscl_rot * (ray_o - vec3{xyz_f.x, xyz_f.y, xyz_f.z});
-                        s_xyz_opacity[slot] = {gro.x, gro.y, gro.z, opacity};
-                    } else {
-                        s_xyz_opacity[slot] = {xyz_f.x, xyz_f.y, xyz_f.z, opacity};
-                    }
-#pragma unroll
-                    for (uint32_t s = 0; s < kSplatColors; ++s) {
-                        s_rgbs[slot * kSmemColors + s] = colors[vid * CDIM + fwd_splat_channel<CDIM>(s)];
-                    }
-                }
-                count += s_warp_count[0] + s_warp_count[1];
-                cursor += static_cast<int32_t>(kMicroThreads);
-                // The counts are reread above; the next round must not overwrite them early.
-                __syncthreads();
-            }
+            const uint32_t count = stage_micro_splat_batch<CDIM, kSplatColors, kSmemColors, kMipFilter, kGlobalShutter>(
+                cursor, range_end, tr, lane, warp, sub_bit, sub_x0, sub_y0, ray_o,
+                means, quats, scales, colors, opacities, compensations, dilations,
+                flatten_ids, vis_gids, footprint, s_xyz_opacity, s_iscl_rot, s_rgbs,
+                s_bin, s_hit, s_warp_count);
 
             for (uint32_t t = 0; t < count && !done; ++t) {
                 const float4 xyz_opac = load_float4(reinterpret_cast<const float*>(&s_xyz_opacity[t]));
@@ -796,6 +887,726 @@ namespace gsplat_lfs {
                 median_ids_out[pix_id] = median_id;
             if (median_deltas_out != nullptr)
                 median_deltas_out[pix_id] = median_delta;
+        }
+    }
+
+    // =========================================================================
+    // Heavy-Tile Split-K Forward (CDIM <= 8, C == 1, tile_size == 16)
+    // Splits tiles exceeding kSplitKThreshold splats into K depth chunks
+    // across all SMs, reduces via exact alpha-over associativity, and replays
+    // only the single cutoff/median boundary chunk when needed for bit-exactness.
+    // =========================================================================
+
+    constexpr uint32_t kSplitKThreshold = 4096u;
+    constexpr uint32_t kSplitKChunkSize = 2048u;
+    constexpr uint32_t kSplitKMaxChunksPerTile = 64u;
+    constexpr uint32_t kSplitKSubs = 4u; // (16 / 8) * (16 / 8)
+
+    struct SplitKHeavyTile {
+        int32_t tile_id;
+        int32_t range_start;
+        int32_t range_end;
+        int32_t chunk_base;
+        int32_t num_chunks;
+        int32_t chunk_stride;
+    };
+
+    struct SplitKWorkItem {
+        int32_t heavy_idx;
+        int32_t chunk_idx;
+    };
+
+    struct SplitKLayout {
+        uint32_t* d_counts = nullptr;      // [2]: total_chunks, heavy_count
+        uint8_t* tile_is_split = nullptr;  // [n_tiles]
+        SplitKHeavyTile* heavy_tiles = nullptr;
+        SplitKWorkItem* work_items = nullptr;
+        float* seg_colors = nullptr;       // [max_chunks * 4 * 64 * CDIM]
+        float* seg_T = nullptr;            // [max_chunks * 4 * 64]
+        float* seg_last_depth = nullptr;   // [max_chunks * 4 * 64]
+        int32_t* seg_last_bin = nullptr;   // [max_chunks * 4 * 64]
+        uint64_t* seg_sat_masks = nullptr; // [max_chunks * 4]
+        uint32_t max_heavy = 0;
+        uint32_t max_chunks = 0;
+    };
+
+    inline constexpr size_t splitk_align256(const size_t x) noexcept {
+        return (x + 255u) & ~size_t{255u};
+    }
+
+    inline bool build_splitk_layout(
+        void* scratch,
+        const size_t scratch_bytes,
+        const uint32_t n_tiles,
+        const uint32_t cdim,
+        SplitKLayout& out) noexcept {
+        if (scratch == nullptr || scratch_bytes == 0 || n_tiles == 0) {
+            return false;
+        }
+        const size_t hdr_bytes = splitk_align256(2u * sizeof(uint32_t)) +
+                                 splitk_align256(static_cast<size_t>(n_tiles) * sizeof(uint8_t));
+        if (scratch_bytes <= hdr_bytes) {
+            return false;
+        }
+        const size_t per_chunk_data =
+            kSplitKSubs * kMicroThreads * (cdim + 2u) * sizeof(float) +
+            kSplitKSubs * kMicroThreads * sizeof(int32_t) +
+            kSplitKSubs * sizeof(uint64_t) +
+            sizeof(SplitKWorkItem);
+        const size_t avail = scratch_bytes - hdr_bytes;
+        // Reserve ~1 heavy descriptor per 2 chunks (minimum 16 heavy slots when feasible).
+        const size_t per_chunk_with_heavy = per_chunk_data + sizeof(SplitKHeavyTile) / 2u + 8u;
+        const size_t raw_chunks = avail / per_chunk_with_heavy;
+        if (raw_chunks < 16u) {
+            return false;
+        }
+        uint32_t max_chunks = static_cast<uint32_t>(min(raw_chunks, size_t{4096u}));
+        uint32_t max_heavy = max(16u, min(n_tiles, max_chunks / 2u + 8u));
+
+        while (max_chunks >= 16u) {
+            const size_t total_needed =
+                hdr_bytes +
+                splitk_align256(static_cast<size_t>(max_heavy) * sizeof(SplitKHeavyTile)) +
+                splitk_align256(static_cast<size_t>(max_chunks) * sizeof(SplitKWorkItem)) +
+                splitk_align256(static_cast<size_t>(max_chunks) * kSplitKSubs * kMicroThreads * cdim * sizeof(float)) +
+                splitk_align256(static_cast<size_t>(max_chunks) * kSplitKSubs * kMicroThreads * sizeof(float)) +
+                splitk_align256(static_cast<size_t>(max_chunks) * kSplitKSubs * kMicroThreads * sizeof(float)) +
+                splitk_align256(static_cast<size_t>(max_chunks) * kSplitKSubs * kMicroThreads * sizeof(int32_t)) +
+                splitk_align256(static_cast<size_t>(max_chunks) * kSplitKSubs * sizeof(uint64_t));
+            if (total_needed <= scratch_bytes) {
+                auto* base = static_cast<uint8_t*>(scratch);
+                size_t off = 0;
+                out.d_counts = reinterpret_cast<uint32_t*>(base + off);
+                off += splitk_align256(2u * sizeof(uint32_t));
+                out.tile_is_split = base + off;
+                off += splitk_align256(static_cast<size_t>(n_tiles) * sizeof(uint8_t));
+                out.heavy_tiles = reinterpret_cast<SplitKHeavyTile*>(base + off);
+                off += splitk_align256(static_cast<size_t>(max_heavy) * sizeof(SplitKHeavyTile));
+                out.work_items = reinterpret_cast<SplitKWorkItem*>(base + off);
+                off += splitk_align256(static_cast<size_t>(max_chunks) * sizeof(SplitKWorkItem));
+                out.seg_colors = reinterpret_cast<float*>(base + off);
+                off += splitk_align256(static_cast<size_t>(max_chunks) * kSplitKSubs * kMicroThreads * cdim * sizeof(float));
+                out.seg_T = reinterpret_cast<float*>(base + off);
+                off += splitk_align256(static_cast<size_t>(max_chunks) * kSplitKSubs * kMicroThreads * sizeof(float));
+                out.seg_last_depth = reinterpret_cast<float*>(base + off);
+                off += splitk_align256(static_cast<size_t>(max_chunks) * kSplitKSubs * kMicroThreads * sizeof(float));
+                out.seg_last_bin = reinterpret_cast<int32_t*>(base + off);
+                off += splitk_align256(static_cast<size_t>(max_chunks) * kSplitKSubs * kMicroThreads * sizeof(int32_t));
+                out.seg_sat_masks = reinterpret_cast<uint64_t*>(base + off);
+                out.max_heavy = max_heavy;
+                out.max_chunks = max_chunks;
+                return true;
+            }
+            max_chunks = (max_chunks * 7u) / 8u;
+            max_heavy = max(16u, min(n_tiles, max_chunks / 2u + 8u));
+        }
+        return false;
+    }
+
+    __global__ void classify_splitk_tiles_kernel(
+        const uint32_t n_tiles,
+        const int32_t* __restrict__ tile_offsets,
+        const int32_t* __restrict__ tile_order,
+        const bool* __restrict__ masks,
+        const uint32_t* __restrict__ tile_sub_masks,
+        SplitKLayout layout) {
+        __shared__ int32_t s_tile_id[256];
+        __shared__ int32_t s_start[256];
+        __shared__ int32_t s_end[256];
+        __shared__ uint8_t s_heavy[256];
+        __shared__ uint32_t s_total_chunks;
+        __shared__ uint32_t s_heavy_count;
+        __shared__ uint32_t s_stop;
+
+        const uint32_t t = threadIdx.x;
+        if (t == 0u) {
+            s_total_chunks = 0u;
+            s_heavy_count = 0u;
+            s_stop = 0u;
+        }
+        __syncthreads();
+
+        for (uint32_t base = 0; base < n_tiles; base += 256u) {
+            const uint32_t rank = base + t;
+            uint8_t heavy = 0u;
+            int32_t tid = 0;
+            int32_t r0 = 0;
+            int32_t r1 = 0;
+            if (rank < n_tiles) {
+                tid = (tile_order != nullptr) ? tile_order[rank] : static_cast<int32_t>(rank);
+                r0 = tile_offsets[tid];
+                r1 = tile_offsets[tid + 1];
+                const int32_t cnt = r1 - r0;
+                const bool live_tile =
+                    (masks == nullptr || masks[tid]) &&
+                    (tile_sub_masks == nullptr || tile_sub_masks[tid] != 0u);
+                if (live_tile && cnt > static_cast<int32_t>(kSplitKThreshold)) {
+                    heavy = 1u;
+                }
+            }
+            s_tile_id[t] = tid;
+            s_start[t] = r0;
+            s_end[t] = r1;
+            s_heavy[t] = heavy;
+            if (!__syncthreads_or(heavy != 0u)) {
+                if (tile_order != nullptr)
+                    break;
+                continue;
+            }
+            if (t == 0u) {
+                const uint32_t limit = min(256u, n_tiles - base);
+                for (uint32_t k = 0u; k < limit; ++k) {
+                    if (!s_heavy[k])
+                        continue;
+                    if (s_heavy_count >= layout.max_heavy) {
+                        s_stop = 1u;
+                        break;
+                    }
+                    const int32_t cnt = s_end[k] - s_start[k];
+                    const uint32_t K = min(
+                        kSplitKMaxChunksPerTile,
+                        (static_cast<uint32_t>(cnt) + kSplitKChunkSize - 1u) / kSplitKChunkSize);
+                    if (K < 2u)
+                        continue;
+                    if (s_total_chunks + K > layout.max_chunks) {
+                        continue;
+                    }
+                    const uint32_t hi = s_heavy_count++;
+                    const uint32_t cb = s_total_chunks;
+                    const int32_t stride = (cnt + static_cast<int32_t>(K) - 1) / static_cast<int32_t>(K);
+                    layout.heavy_tiles[hi] = SplitKHeavyTile{
+                        s_tile_id[k], s_start[k], s_end[k],
+                        static_cast<int32_t>(cb), static_cast<int32_t>(K), stride};
+                    layout.tile_is_split[s_tile_id[k]] = 1u;
+                    for (uint32_t c = 0u; c < K; ++c) {
+                        layout.work_items[cb + c] = SplitKWorkItem{
+                            static_cast<int32_t>(hi), static_cast<int32_t>(c)};
+                    }
+                    s_total_chunks += K;
+                }
+            }
+            __syncthreads();
+            if (s_stop != 0u)
+                break;
+        }
+        if (t == 0u) {
+            layout.d_counts[0] = s_total_chunks;
+            layout.d_counts[1] = s_heavy_count;
+        }
+    }
+
+    template <uint32_t CDIM, bool kPerfectPinhole, bool kMipFilter, bool kCachedRays, bool kGlobalShutter>
+    __global__ void __launch_bounds__(kMicroThreads) rasterize_splitk_map_kernel(
+        const vec3* __restrict__ means,
+        const vec4* __restrict__ quats,
+        const vec3* __restrict__ scales,
+        const float* __restrict__ colors,
+        const float* __restrict__ opacities,
+        const bool* __restrict__ masks,
+        const float* __restrict__ compensations,
+        const float* __restrict__ dilations,
+        const uint32_t image_width,
+        const uint32_t image_height,
+        const uint32_t tile_size,
+        const uint32_t tile_width,
+        const float* __restrict__ viewmats0,
+        const float* __restrict__ viewmats1,
+        const float* __restrict__ Ks,
+        const CameraModelType camera_model_type,
+        const ShutterType rs_type,
+        const float* __restrict__ radial_coeffs,
+        const float* __restrict__ tangential_coeffs,
+        const float* __restrict__ thin_prism_coeffs,
+        const int32_t* __restrict__ flatten_ids,
+        const ScreenFootprint footprint,
+        const int32_t* __restrict__ vis_gids,
+        SplitKLayout layout) {
+        const uint32_t total_chunks = layout.d_counts[0];
+        if (blockIdx.x >= total_chunks)
+            return;
+
+        const uint32_t tr = threadIdx.x;
+        const uint32_t lane = tr & 31u;
+        const uint32_t warp = tr >> 5;
+        const uint32_t subs = tile_size / kMicroSub;
+        const uint32_t sub_bit = blockIdx.y;
+
+        constexpr bool kHasRayDepth = (CDIM == 1 || CDIM == 4 || CDIM == 8);
+        constexpr uint32_t kDepthChannel = (CDIM == 1) ? 0u : 3u;
+        constexpr bool kHasDepthSq = (CDIM == 8);
+        constexpr uint32_t kDepthSqChannel = 7u;
+        constexpr uint32_t kSplatColors = fwd_splat_color_count<CDIM>();
+        constexpr uint32_t kSmemColors = kSplatColors > 0u ? kSplatColors : 1u;
+
+        __shared__ vec4 s_xyz_opacity[kMicroStage];
+        __shared__ mat3 s_iscl_rot[kMicroStage];
+        __shared__ float s_rgbs[kMicroStage * kSmemColors];
+        __shared__ int32_t s_bin[kMicroStage];
+        __shared__ uint8_t s_hit[kMicroStage];
+        __shared__ uint32_t s_warp_count[kMicroThreads / 32];
+        __shared__ uint32_t s_sat_warp[2];
+        auto* const prune = reinterpret_cast<unsigned long long*>(footprint.prune_tile_keys);
+        uint32_t* const prune32 = footprint.prune_tile_keys32;
+
+        for (uint32_t wi = blockIdx.x; wi < total_chunks; wi += gridDim.x) {
+            const SplitKWorkItem item = layout.work_items[wi];
+            const SplitKHeavyTile ht = layout.heavy_tiles[item.heavy_idx];
+            const uint32_t tile_id = static_cast<uint32_t>(ht.tile_id);
+            const bool sub_culled =
+                (masks != nullptr && !masks[tile_id]) ||
+                (footprint.tile_sub_masks != nullptr && !((footprint.tile_sub_masks[tile_id] >> sub_bit) & 1u));
+            if (sub_culled)
+                continue;
+
+            const uint32_t sub_y = (tile_id / tile_width) * subs + (sub_bit / subs);
+            const uint32_t sub_x = (tile_id % tile_width) * subs + (sub_bit % subs);
+            const uint32_t i = sub_y * kMicroSub + tr / kMicroSub;
+            const uint32_t j = sub_x * kMicroSub + tr % kMicroSub;
+            const int32_t pix_id = static_cast<int32_t>(i * image_width + j);
+            const bool inside = i < image_height && j < image_width;
+
+            vec3 ray_d{0.f};
+            vec3 ray_o{0.f};
+            float depth_scale = 1.0f;
+            bool valid_ray = false;
+            resolve_micro_pixel_ray<CDIM, kPerfectPinhole, kCachedRays, kGlobalShutter>(
+                0u, tr, sub_x, sub_y, i, j, pix_id, inside, image_width, image_height,
+                viewmats0, viewmats1, Ks, camera_model_type, rs_type,
+                radial_coeffs, tangential_coeffs, thin_prism_coeffs, footprint.unit_rays,
+                ray_o, ray_d, depth_scale, valid_ray);
+
+            bool done = !inside || !valid_ray;
+            bool hit_sat = false;
+            int32_t cursor = ht.range_start + item.chunk_idx * ht.chunk_stride;
+            const int32_t seg_end = min(ht.range_end, cursor + ht.chunk_stride);
+            const float sub_x0 = static_cast<float>(sub_x * kMicroSub);
+            const float sub_y0 = static_cast<float>(sub_y * kMicroSub);
+
+            float T = 1.0f;
+            int32_t last_bin = -1;
+            float last_depth = 0.0f;
+            float pix_out[CDIM] = {0.f};
+
+            while (cursor < seg_end) {
+                if (__syncthreads_count(done) >= kMicroThreads)
+                    break;
+
+                const uint32_t count = stage_micro_splat_batch<CDIM, kSplatColors, kSmemColors, kMipFilter, kGlobalShutter>(
+                    cursor, seg_end, tr, lane, warp, sub_bit, sub_x0, sub_y0, ray_o,
+                    means, quats, scales, colors, opacities, compensations, dilations,
+                    flatten_ids, vis_gids, footprint, s_xyz_opacity, s_iscl_rot, s_rgbs,
+                    s_bin, s_hit, s_warp_count);
+
+                for (uint32_t t = 0; t < count && !done; ++t) {
+                    const float4 xyz_opac = load_float4(reinterpret_cast<const float*>(&s_xyz_opacity[t]));
+                    const mat3 iscl_rot = s_iscl_rot[t];
+                    const vec3 gro = kGlobalShutter
+                                         ? vec3{xyz_opac.x, xyz_opac.y, xyz_opac.z}
+                                         : iscl_rot * (ray_o - vec3{xyz_opac.x, xyz_opac.y, xyz_opac.z});
+                    vec3 grd_n;
+                    vec3 gcrod;
+                    float inv_grd_len = 0.0f;
+                    float grayDist = 0.0f;
+                    ray_gaussian_power(gro, iscl_rot * ray_d, grd_n, gcrod, inv_grd_len, grayDist);
+                    if (!(grayDist <= 11.09f))
+                        continue;
+
+                    const float alpha = min(0.999f, xyz_opac.w * __expf(-0.5f * grayDist));
+                    if (alpha < 1.f / 255.f)
+                        continue;
+
+                    const float next_T = T * (1.0f - alpha);
+                    if (next_T <= 1e-4f) {
+                        hit_sat = true;
+                        done = true;
+                        break;
+                    }
+                    float depth = 0.0f;
+                    if constexpr (kHasRayDepth) {
+                        const float t_hit = inv_grd_len > 0.0f ? (-glm::dot(grd_n, gro) * inv_grd_len) : 0.0f;
+                        depth = t_hit > 0.0f ? t_hit * depth_scale : 0.0f;
+                    }
+                    const float vis = alpha * T;
+#pragma unroll
+                    for (uint32_t k = 0; k < CDIM; ++k) {
+                        float c_val;
+                        if constexpr (kHasRayDepth) {
+                            if (k == kDepthChannel)
+                                c_val = depth;
+                            else if constexpr (kHasDepthSq) {
+                                if (k == kDepthSqChannel)
+                                    c_val = depth * depth;
+                                else
+                                    c_val = s_rgbs[t * kSmemColors + fwd_channel_to_slot<CDIM>(k)];
+                            } else {
+                                c_val = s_rgbs[t * kSmemColors + fwd_channel_to_slot<CDIM>(k)];
+                            }
+                        } else {
+                            c_val = s_rgbs[t * kSmemColors + k];
+                        }
+                        pix_out[k] += c_val * vis;
+                    }
+                    last_bin = s_bin[t];
+                    last_depth = kHasRayDepth ? depth : 0.0f;
+                    s_hit[t] = 1;
+                    T = next_T;
+                }
+
+                if (prune32 != nullptr || prune != nullptr) {
+                    __syncthreads();
+                    for (uint32_t t = tr; t < count; t += kMicroThreads) {
+                        if (!s_hit[t]) {
+                            if (prune32 != nullptr) {
+                                atomicAnd(&prune32[s_bin[t]], ~(1u << sub_bit));
+                            } else {
+                                atomicAnd(&prune[s_bin[t]], ~(1ull << sub_bit));
+                            }
+                        }
+                    }
+                }
+            }
+
+            const uint32_t slot_sub = wi * kSplitKSubs + sub_bit;
+            const uint32_t slot_px = slot_sub * kMicroThreads + tr;
+            const uint32_t sat_ballot = __ballot_sync(0xffffffffu, hit_sat);
+            if (lane == 0u)
+                s_sat_warp[warp] = sat_ballot;
+            __syncthreads();
+            if (tr == 0u) {
+                layout.seg_sat_masks[slot_sub] =
+                    static_cast<uint64_t>(s_sat_warp[0]) |
+                    (static_cast<uint64_t>(s_sat_warp[1]) << 32);
+            }
+#pragma unroll
+            for (uint32_t k = 0; k < CDIM; ++k) {
+                layout.seg_colors[slot_px * CDIM + k] = pix_out[k];
+            }
+            layout.seg_T[slot_px] = T;
+            layout.seg_last_depth[slot_px] = last_depth;
+            layout.seg_last_bin[slot_px] = last_bin;
+            __syncthreads();
+        }
+    }
+
+    template <uint32_t CDIM, bool kPerfectPinhole, bool kMipFilter, bool kCachedRays, bool kGlobalShutter>
+    __global__ void __launch_bounds__(kMicroThreads) rasterize_splitk_reduce_kernel(
+        const vec3* __restrict__ means,
+        const vec4* __restrict__ quats,
+        const vec3* __restrict__ scales,
+        const float* __restrict__ colors,
+        const float* __restrict__ opacities,
+        const float* __restrict__ backgrounds,
+        const float* __restrict__ bg_images,
+        const bool* __restrict__ masks,
+        const float* __restrict__ compensations,
+        const float* __restrict__ dilations,
+        const uint32_t image_width,
+        const uint32_t image_height,
+        const uint32_t tile_size,
+        const uint32_t tile_width,
+        const float* __restrict__ viewmats0,
+        const float* __restrict__ viewmats1,
+        const float* __restrict__ Ks,
+        const CameraModelType camera_model_type,
+        const ShutterType rs_type,
+        const float* __restrict__ radial_coeffs,
+        const float* __restrict__ tangential_coeffs,
+        const float* __restrict__ thin_prism_coeffs,
+        const int32_t* __restrict__ flatten_ids,
+        float* __restrict__ render_colors,
+        float* __restrict__ render_alphas,
+        int32_t* __restrict__ last_ids,
+        float* __restrict__ median_depth,
+        const ScreenFootprint footprint,
+        int32_t* __restrict__ median_ids,
+        float* __restrict__ median_deltas,
+        const int32_t* __restrict__ vis_gids,
+        SplitKLayout layout) {
+        const uint32_t n_heavy = layout.d_counts[1];
+        if (blockIdx.x >= n_heavy)
+            return;
+
+        const uint32_t tr = threadIdx.x;
+        const uint32_t lane = tr & 31u;
+        const uint32_t warp = tr >> 5;
+        const uint32_t subs = tile_size / kMicroSub;
+        const uint32_t sub_bit = blockIdx.y;
+
+        constexpr bool kHasRayDepth = (CDIM == 1 || CDIM == 4 || CDIM == 8);
+        constexpr uint32_t kDepthChannel = (CDIM == 1) ? 0u : 3u;
+        constexpr bool kHasDepthSq = (CDIM == 8);
+        constexpr uint32_t kDepthSqChannel = 7u;
+        constexpr uint32_t kSplatColors = fwd_splat_color_count<CDIM>();
+        constexpr uint32_t kSmemColors = kSplatColors > 0u ? kSplatColors : 1u;
+
+        __shared__ vec4 s_xyz_opacity[kMicroStage];
+        __shared__ mat3 s_iscl_rot[kMicroStage];
+        __shared__ float s_rgbs[kMicroStage * kSmemColors];
+        __shared__ int32_t s_bin[kMicroStage];
+        __shared__ uint32_t s_warp_count[kMicroThreads / 32];
+
+        for (uint32_t hi = blockIdx.x; hi < n_heavy; hi += gridDim.x) {
+            const SplitKHeavyTile ht = layout.heavy_tiles[hi];
+            const uint32_t tile_id = static_cast<uint32_t>(ht.tile_id);
+            const uint32_t sub_y = (tile_id / tile_width) * subs + (sub_bit / subs);
+            const uint32_t sub_x = (tile_id % tile_width) * subs + (sub_bit % subs);
+            const uint32_t i = sub_y * kMicroSub + tr / kMicroSub;
+            const uint32_t j = sub_x * kMicroSub + tr % kMicroSub;
+            const int32_t pix_id = static_cast<int32_t>(i * image_width + j);
+            const bool inside = i < image_height && j < image_width;
+
+            const bool sub_culled =
+                (masks != nullptr && !masks[tile_id]) ||
+                (footprint.tile_sub_masks != nullptr && !((footprint.tile_sub_masks[tile_id] >> sub_bit) & 1u));
+            if (sub_culled) {
+                if (inside) {
+                    write_sub_culled_pixel<CDIM>(
+                        image_width, image_height, pix_id, backgrounds, bg_images,
+                        render_colors, render_alphas, last_ids, median_depth, median_ids, median_deltas);
+                }
+                continue;
+            }
+
+            // Pass A: exact associative prefix merge across K chunks
+            float T = 1.0f;
+            uint32_t cur_idx = 0;
+            float median = 0.0f;
+            int32_t median_id = -1;
+            float median_delta = 0.0f;
+            float prev_depth = 0.0f;
+            bool has_prev_splat = false;
+            float pix_out[CDIM] = {0.f};
+
+            const bool want_median = (median_depth != nullptr || median_ids != nullptr);
+            int32_t median_chunk = -1;
+            float median_T_entry = 1.0f;
+            float median_prev_depth = 0.0f;
+            bool median_has_prev = false;
+
+            int32_t cutoff_chunk = -1;
+            float cutoff_T_entry = 1.0f;
+            uint32_t cutoff_cur_idx = 0;
+            float cutoff_pix_out[CDIM] = {0.f};
+
+            if (inside) {
+                for (int32_t s = 0; s < ht.num_chunks; ++s) {
+                    const uint32_t wi = static_cast<uint32_t>(ht.chunk_base + s);
+                    const uint32_t slot_sub = wi * kSplitKSubs + sub_bit;
+                    const uint32_t slot_px = slot_sub * kMicroThreads + tr;
+                    const float T_seg = layout.seg_T[slot_px];
+                    const bool sat_seg = ((layout.seg_sat_masks[slot_sub] >> tr) & 1ull) != 0ull;
+                    const float next_T_est = T * T_seg;
+
+                    if (want_median && median_chunk < 0 && T >= 0.5f && (sat_seg || next_T_est < 0.50001f)) {
+                        median_chunk = s;
+                        median_T_entry = T;
+                        median_prev_depth = prev_depth;
+                        median_has_prev = has_prev_splat;
+                    }
+                    if (sat_seg || next_T_est <= 1.00001e-4f) {
+                        cutoff_chunk = s;
+                        cutoff_T_entry = T;
+                        cutoff_cur_idx = cur_idx;
+#pragma unroll
+                        for (uint32_t k = 0; k < CDIM; ++k) {
+                            cutoff_pix_out[k] = pix_out[k];
+                        }
+                        break;
+                    }
+
+#pragma unroll
+                    for (uint32_t k = 0; k < CDIM; ++k) {
+                        pix_out[k] += T * layout.seg_colors[slot_px * CDIM + k];
+                    }
+                    T = next_T_est;
+                    const int32_t lb = layout.seg_last_bin[slot_px];
+                    if (lb >= 0) {
+                        cur_idx = static_cast<uint32_t>(lb);
+                        prev_depth = layout.seg_last_depth[slot_px];
+                        has_prev_splat = true;
+                    }
+                }
+            }
+
+            // Pass B: boundary-only exact replay (skipped when no pixel crosses 0.5 or 1e-4f)
+            const bool need_replay_any = __syncthreads_or(inside && (median_chunk >= 0 || cutoff_chunk >= 0));
+            if (need_replay_any) {
+                vec3 ray_d{0.f};
+                vec3 ray_o{0.f};
+                float depth_scale = 1.0f;
+                bool valid_ray = false;
+                resolve_micro_pixel_ray<CDIM, kPerfectPinhole, kCachedRays, kGlobalShutter>(
+                    0u, tr, sub_x, sub_y, i, j, pix_id, inside, image_width, image_height,
+                    viewmats0, viewmats1, Ks, camera_model_type, rs_type,
+                    radial_coeffs, tangential_coeffs, thin_prism_coeffs, footprint.unit_rays,
+                    ray_o, ray_d, depth_scale, valid_ray);
+
+                bool replay_cutoff = false;
+                bool replay_median = false;
+                float T_m = 1.0f;
+                float prev_d_m = 0.0f;
+                bool has_prev_m = false;
+                bool median_found = false;
+                bool cutoff_done = !inside || !valid_ray;
+                const float sub_x0 = static_cast<float>(sub_x * kMicroSub);
+                const float sub_y0 = static_cast<float>(sub_y * kMicroSub);
+
+                for (int32_t s = 0; s < ht.num_chunks; ++s) {
+                    if (inside && valid_ray) {
+                        if (s == median_chunk && !median_found) {
+                            replay_median = true;
+                            T_m = median_T_entry;
+                            prev_d_m = median_prev_depth;
+                            has_prev_m = median_has_prev;
+                        }
+                        if (s == cutoff_chunk) {
+                            replay_cutoff = true;
+                            T = cutoff_T_entry;
+                            cur_idx = cutoff_cur_idx;
+#pragma unroll
+                            for (uint32_t k = 0; k < CDIM; ++k) {
+                                pix_out[k] = cutoff_pix_out[k];
+                            }
+                        }
+                    }
+
+                    if (!__syncthreads_or((replay_cutoff && !cutoff_done) || (replay_median && !median_found && !replay_cutoff))) {
+                        continue;
+                    }
+
+                    int32_t cursor = ht.range_start + s * ht.chunk_stride;
+                    const int32_t seg_end = min(ht.range_end, cursor + ht.chunk_stride);
+                    while (cursor < seg_end) {
+                        const bool active_c = replay_cutoff && !cutoff_done;
+                        const bool active_m = replay_median && !median_found && !replay_cutoff;
+                        if (__syncthreads_count(!(active_c || active_m)) >= kMicroThreads)
+                            break;
+
+                        const uint32_t count = stage_micro_splat_batch<CDIM, kSplatColors, kSmemColors, kMipFilter, kGlobalShutter>(
+                            cursor, seg_end, tr, lane, warp, sub_bit, sub_x0, sub_y0, ray_o,
+                            means, quats, scales, colors, opacities, compensations, dilations,
+                            flatten_ids, vis_gids, footprint, s_xyz_opacity, s_iscl_rot, s_rgbs,
+                            s_bin, nullptr, s_warp_count);
+
+                        if (active_c || active_m) {
+                            float T_cur = active_c ? T : T_m;
+                            bool local_done = false;
+                            for (uint32_t t = 0; t < count && !local_done; ++t) {
+                                const float4 xyz_opac = load_float4(reinterpret_cast<const float*>(&s_xyz_opacity[t]));
+                                const mat3 iscl_rot = s_iscl_rot[t];
+                                const vec3 gro = kGlobalShutter
+                                                     ? vec3{xyz_opac.x, xyz_opac.y, xyz_opac.z}
+                                                     : iscl_rot * (ray_o - vec3{xyz_opac.x, xyz_opac.y, xyz_opac.z});
+                                vec3 grd_n;
+                                vec3 gcrod;
+                                float inv_grd_len = 0.0f;
+                                float grayDist = 0.0f;
+                                ray_gaussian_power(gro, iscl_rot * ray_d, grd_n, gcrod, inv_grd_len, grayDist);
+                                if (!(grayDist <= 11.09f))
+                                    continue;
+
+                                const float alpha = min(0.999f, xyz_opac.w * __expf(-0.5f * grayDist));
+                                if (alpha < 1.f / 255.f)
+                                    continue;
+
+                                const float next_T = T_cur * (1.0f - alpha);
+                                if (next_T <= 1e-4f) {
+                                    if (active_c)
+                                        cutoff_done = true;
+                                    if (replay_median)
+                                        median_found = true;
+                                    local_done = true;
+                                    break;
+                                }
+                                float depth = 0.0f;
+                                if constexpr (kHasRayDepth) {
+                                    const float t_hit = inv_grd_len > 0.0f ? (-glm::dot(grd_n, gro) * inv_grd_len) : 0.0f;
+                                    depth = t_hit > 0.0f ? t_hit * depth_scale : 0.0f;
+                                }
+                                const float splat_depth = kHasRayDepth ? depth : 0.0f;
+                                if (want_median && replay_median && !median_found && T_cur >= 0.5f && next_T < 0.5f) {
+                                    const float p_d = active_c ? prev_depth : prev_d_m;
+                                    const bool h_p = active_c ? has_prev_splat : has_prev_m;
+                                    if (kHasRayDepth && h_p) {
+                                        const float denom = fmaxf(-__logf(1.0f - alpha), 1e-6f);
+                                        const float w = fminf(fmaxf((__logf(T_cur) + 0.69314718056f) / denom, 0.0f), 1.0f);
+                                        median_delta = splat_depth - p_d;
+                                        median = p_d + w * median_delta;
+                                    } else {
+                                        median = splat_depth;
+                                        median_delta = 0.0f;
+                                    }
+                                    median_id = s_bin[t];
+                                    median_found = true;
+                                    if (!active_c) {
+                                        local_done = true;
+                                        break;
+                                    }
+                                }
+                                if (active_c) {
+                                    const float vis = alpha * T_cur;
+#pragma unroll
+                                    for (uint32_t k = 0; k < CDIM; ++k) {
+                                        float c_val;
+                                        if constexpr (kHasRayDepth) {
+                                            if (k == kDepthChannel)
+                                                c_val = depth;
+                                            else if constexpr (kHasDepthSq) {
+                                                if (k == kDepthSqChannel)
+                                                    c_val = depth * depth;
+                                                else
+                                                    c_val = s_rgbs[t * kSmemColors + fwd_channel_to_slot<CDIM>(k)];
+                                            } else {
+                                                c_val = s_rgbs[t * kSmemColors + fwd_channel_to_slot<CDIM>(k)];
+                                            }
+                                        } else {
+                                            c_val = s_rgbs[t * kSmemColors + k];
+                                        }
+                                        pix_out[k] += c_val * vis;
+                                    }
+                                    cur_idx = static_cast<uint32_t>(s_bin[t]);
+                                    prev_depth = splat_depth;
+                                    has_prev_splat = true;
+                                } else {
+                                    prev_d_m = splat_depth;
+                                    has_prev_m = true;
+                                }
+                                T_cur = next_T;
+                            }
+                            if (active_c) {
+                                T = T_cur;
+                            } else {
+                                T_m = T_cur;
+                            }
+                        }
+                    }
+                    if (replay_median && median_found)
+                        replay_median = false;
+                    if (replay_cutoff && cutoff_done)
+                        replay_cutoff = false;
+                }
+            }
+
+            if (inside) {
+                render_alphas[pix_id] = 1.0f - T;
+#pragma unroll
+                for (uint32_t k = 0; k < CDIM; ++k) {
+                    float bg_val = 0.0f;
+                    if (bg_images != nullptr && k < 3u) {
+                        bg_val = bg_images[k * image_height * image_width + pix_id];
+                    } else if (backgrounds != nullptr && k < 3u) {
+                        bg_val = backgrounds[k];
+                    }
+                    render_colors[chw_pix(k, pix_id, image_height, image_width)] = pix_out[k] + T * bg_val;
+                }
+                last_ids[pix_id] = static_cast<int32_t>(cur_idx);
+                if (median_depth != nullptr)
+                    median_depth[pix_id] = median;
+                if (median_ids != nullptr)
+                    median_ids[pix_id] = median_id;
+                if (median_deltas != nullptr)
+                    median_deltas[pix_id] = median_delta;
+            }
         }
     }
 
@@ -947,6 +1758,33 @@ namespace gsplat_lfs {
                         (footprint.tile_order != nullptr && C == 1 && !kBatched)
                             ? dim3{tile_height * tile_width * subs * subs, 1u, 1u}
                             : dim3{C, tile_height * subs, tile_width * subs};
+                    [[maybe_unused]] const uint32_t n_tiles = tile_height * tile_width;
+                    SplitKLayout splitk_layout{};
+                    const bool use_splitk = [&]() {
+                        if constexpr (CDIM == 3 || CDIM == 4 || CDIM == 8) {
+                            return C == 1 && !kBatched && tile_size == 16u &&
+                                   footprint.splitk_scratch != nullptr &&
+                                   build_splitk_layout(footprint.splitk_scratch, footprint.splitk_scratch_bytes,
+                                                       n_tiles, CDIM, splitk_layout);
+                        } else {
+                            return false;
+                        }
+                    }();
+                    if constexpr (CDIM == 3 || CDIM == 4 || CDIM == 8) {
+                        if (use_splitk) {
+                            LFS_CUDA_CHECK_MSG(
+                                cudaMemsetAsync(splitk_layout.d_counts, 0, 2u * sizeof(uint32_t), stream),
+                                "gsplat.splitk_zero_counts");
+                            LFS_CUDA_CHECK_MSG(
+                                cudaMemsetAsync(splitk_layout.tile_is_split, 0, n_tiles * sizeof(uint8_t), stream),
+                                "gsplat.splitk_zero_flags");
+                            classify_splitk_tiles_kernel<<<1, 256, 0, stream>>>(
+                                n_tiles, tile_offsets, footprint.tile_order, masks,
+                                footprint.tile_sub_masks, splitk_layout);
+                            LFS_CUDA_LAUNCH_CHECK(stream, "gsplat.classify_splitk_tiles");
+                        }
+                    }
+
                     auto launch_micro = [&](auto kernel) {
                         cudaFuncSetAttribute(kernel, cudaFuncAttributePreferredSharedMemoryCarveout,
                                              cudaSharedmemCarveoutMaxShared);
@@ -960,19 +1798,61 @@ namespace gsplat_lfs {
                             viewmats0, viewmats1, Ks, camera_model, rs_type,
                             radial_coeffs, tangential_coeffs, thin_prism_coeffs,
                             tile_offsets, flatten_ids, renders, alphas, last_ids,
-                            tiles, median_depth, footprint, median_ids, median_deltas, vis_gids);
+                            tiles, median_depth, footprint, median_ids, median_deltas, vis_gids,
+                            use_splitk ? splitk_layout.tile_is_split : nullptr);
                         LFS_CUDA_LAUNCH_CHECK(stream, "gsplat.rasterize_to_pixels_fwd_micro");
                     };
-                    if (global_shutter && perfect_pinhole)
+                    auto launch_splitk = [&]<bool kPerfectPin, bool kCached, bool kGlobalS>() {
+                        if constexpr (CDIM == 3 || CDIM == 4 || CDIM == 8) {
+                            if (!use_splitk)
+                                return;
+                            auto map_k = rasterize_splitk_map_kernel<CDIM, kPerfectPin, kMipFilter, kCached, kGlobalS>;
+                            auto red_k = rasterize_splitk_reduce_kernel<CDIM, kPerfectPin, kMipFilter, kCached, kGlobalS>;
+                            cudaFuncSetAttribute(map_k, cudaFuncAttributePreferredSharedMemoryCarveout,
+                                                 cudaSharedmemCarveoutMaxShared);
+                            cudaFuncSetAttribute(red_k, cudaFuncAttributePreferredSharedMemoryCarveout,
+                                                 cudaSharedmemCarveoutMaxShared);
+                            const dim3 map_grid(min(512u, splitk_layout.max_chunks), kSplitKSubs, 1u);
+                            const dim3 red_grid(min(256u, splitk_layout.max_heavy), kSplitKSubs, 1u);
+                            map_k<<<map_grid, kMicroThreads, 0, stream>>>(
+                                reinterpret_cast<const vec3*>(means),
+                                reinterpret_cast<const vec4*>(quats),
+                                reinterpret_cast<const vec3*>(scales),
+                                colors, opacities, masks, compensations, dilations,
+                                image_width, image_height, tile_size, tile_width,
+                                viewmats0, viewmats1, Ks, camera_model, rs_type,
+                                radial_coeffs, tangential_coeffs, thin_prism_coeffs,
+                                flatten_ids, footprint, vis_gids, splitk_layout);
+                            LFS_CUDA_LAUNCH_CHECK(stream, "gsplat.rasterize_splitk_map");
+                            red_k<<<red_grid, kMicroThreads, 0, stream>>>(
+                                reinterpret_cast<const vec3*>(means),
+                                reinterpret_cast<const vec4*>(quats),
+                                reinterpret_cast<const vec3*>(scales),
+                                colors, opacities, backgrounds, bg_images, masks, compensations, dilations,
+                                image_width, image_height, tile_size, tile_width,
+                                viewmats0, viewmats1, Ks, camera_model, rs_type,
+                                radial_coeffs, tangential_coeffs, thin_prism_coeffs,
+                                flatten_ids, renders, alphas, last_ids, median_depth,
+                                footprint, median_ids, median_deltas, vis_gids, splitk_layout);
+                            LFS_CUDA_LAUNCH_CHECK(stream, "gsplat.rasterize_splitk_reduce");
+                        }
+                    };
+                    if (global_shutter && perfect_pinhole) {
+                        launch_splitk.template operator()<true, false, true>();
                         launch_micro(rasterize_to_pixels_from_world_3dgs_fwd_micro_kernel<CDIM, true, kBatched, kMipFilter, false, true>);
-                    else if (!perfect_pinhole && footprint.unit_rays != nullptr &&
-                             camera_model != CameraModelType::PINHOLE && camera_model != CameraModelType::ORTHO) {
-                        if (global_shutter)
+                    } else if (!perfect_pinhole && footprint.unit_rays != nullptr &&
+                               camera_model != CameraModelType::PINHOLE && camera_model != CameraModelType::ORTHO) {
+                        if (global_shutter) {
+                            launch_splitk.template operator()<false, true, true>();
                             launch_micro(rasterize_to_pixels_from_world_3dgs_fwd_micro_kernel<CDIM, false, kBatched, kMipFilter, true, true>);
-                        else
+                        } else {
+                            launch_splitk.template operator()<false, true, false>();
                             launch_micro(rasterize_to_pixels_from_world_3dgs_fwd_micro_kernel<CDIM, false, kBatched, kMipFilter, true, false>);
-                    } else
+                        }
+                    } else {
+                        launch_splitk.template operator()<false, false, false>();
                         launch_micro(rasterize_to_pixels_from_world_3dgs_fwd_micro_kernel<CDIM, false, kBatched, kMipFilter, false, false>);
+                    }
                     return;
                 }
             }

@@ -136,6 +136,7 @@ namespace lfs::training {
             core::Tensor camera_rays;
             core::Tensor geometry_bg;
             core::Tensor tile_sub_masks;
+            core::Tensor vis_gids;
             std::unordered_map<int, CachedShutterWindowPose> shutter_poses;
             std::vector<UnitRayCacheEntry> unit_rays_cache;
             uint64_t unit_rays_clock = 0;
@@ -888,11 +889,35 @@ namespace lfs::training {
             // isect_ids / flatten_ids live in the frame's phase_arena prefix and
             // are released when arena.end_frame(...) finishes the frame.
 
+            const bool track_vis_gids = (C == 1 && N > 0 && tile_width == 0 && tile_height == 0 && vis_gids_ptr_out != nullptr);
+            core::Tensor step_vis_gids;
+            if (track_vis_gids && nnz > 0) {
+                auto& cached_vis = gsplat_thread_caches.vis_gids;
+                if (!cached_vis.is_valid() || cached_vis.numel() < nnz) {
+                    const size_t new_cap = std::max<size_t>(
+                        nnz, cached_vis.is_valid() ? (cached_vis.numel() * 5) / 4 : 0);
+                    cached_vis = core::Tensor::empty({new_cap}, core::Device::CUDA, core::DataType::Int32);
+                }
+                if (cached_vis.stream() != fwd_stream) {
+                    cached_vis.set_stream(fwd_stream);
+                }
+                LFS_CUDA_CHECK_MSG(
+                    cudaMemcpyAsync(cached_vis.ptr<int32_t>(), vis_gids_ptr_out,
+                                    static_cast<size_t>(nnz) * sizeof(int32_t),
+                                    cudaMemcpyDeviceToDevice, fwd_stream),
+                    "gsplat forward copy vis_gids");
+                step_vis_gids = cached_vis.slice(0, 0, nnz);
+                step_vis_gids.set_stream(fwd_stream);
+            }
+
             RenderOutput render_output;
             render_output.alpha = cached_alpha_chw;
             if (median_depth_tensor.is_valid()) {
                 render_output.median_depth = median_depth_tensor;
             }
+            render_output.vis_gids = std::move(step_vis_gids);
+            render_output.vis_gids_model_size = track_vis_gids ? static_cast<size_t>(N) : 0;
+            render_output.has_vis_gids = track_vis_gids;
 
             switch (render_mode) {
             case GsplatRenderMode::RGB:
@@ -1399,7 +1424,8 @@ namespace lfs::training {
                     if (fuse_sb) {
                         if (!optimizer.step_gut_fused_sb(
                                 fuse_shN_iteration, v_colors_ptr, dirs_ptr, v_means_ptr,
-                                static_cast<int>(color_stride), blend_peak_ptr, exec_stream, gid_to_vis)) {
+                                static_cast<int>(color_stride), blend_peak_ptr, exec_stream, gid_to_vis,
+                                /*trust_blend_peak=*/blend_peak_ptr != nullptr)) {
                             throw std::runtime_error("gsplat_rasterize_backward: fused sb step failed after can_fuse_gut_sb succeeded");
                         }
                     }
@@ -1664,6 +1690,7 @@ namespace lfs::training {
         gsplat_thread_caches.camera_rays = {};
         gsplat_thread_caches.geometry_bg = {};
         gsplat_thread_caches.tile_sub_masks = {};
+        gsplat_thread_caches.vis_gids = {};
         gsplat_thread_caches.unit_rays_cache.clear();
         gsplat_thread_caches.shutter_poses.clear();
         return !gsplat_thread_caches.K.is_valid() &&

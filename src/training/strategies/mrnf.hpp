@@ -371,6 +371,9 @@ namespace lfs::training {
         lfs::core::Tensor _step_blend_peak;                                     // [N] largest blend weight of this step (backward)
         lfs::core::Tensor _renders;                                             // [N] steps rendered since birth
         double _blend_peak_scale = 1.0;                                         // deferred global decay factor applied on flush
+        lfs::core::Tensor _step_vis_gids;                                       // [nnz] sorted unique visible splat ids of current step
+        size_t _step_vis_gids_model_size = 0;
+        bool _has_step_vis_gids = false;
         int _retire_first_iter = -1;                                            // first refine at the cap
         size_t _last_retired = 0;                                               // retirees of the current refine
         float _covered_log_size_floor = std::numeric_limits<float>::infinity(); // log of the keep-covered size floor

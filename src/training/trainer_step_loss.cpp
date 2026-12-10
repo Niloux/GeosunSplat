@@ -1237,6 +1237,7 @@ namespace lfs::training {
                         lfs::core::Tensor raw_loss_input;
                         lfs::core::Tensor depth_guide;
                         lfs::core::Tensor global_depth_guide;
+                        lfs::core::Tensor cached_fitted_target_depth;
                         if (exposure_correction && any_spatial_grid &&
                             output.image.is_valid() && output.image.ndim() == 3) {
                             const int guide_h = static_cast<int>(output.image.shape()[1]);
@@ -1306,6 +1307,8 @@ namespace lfs::training {
                                         static_cast<int>(guide_target_depth.shape()[0]) != guide_h ||
                                         static_cast<int>(guide_target_depth.shape()[1]) != guide_w) {
                                         guide_target_depth = {};
+                                    } else if (!fit) {
+                                        cached_fitted_target_depth = guide_target_depth;
                                     }
                                 }
                             }
@@ -1761,7 +1764,12 @@ namespace lfs::training {
 
                             lfs::core::Tensor target_depth;
                             bool depth_own_size = false;
-                            if (pipelined_depth_.is_valid() && pipelined_depth_.numel() > 0) {
+                            if (!fit && cached_fitted_target_depth.is_valid() &&
+                                output.depth.ndim() == 2 &&
+                                cached_fitted_target_depth.shape()[0] == output.depth.shape()[0] &&
+                                cached_fitted_target_depth.shape()[1] == output.depth.shape()[1]) {
+                                target_depth = cached_fitted_target_depth;
+                            } else if (pipelined_depth_.is_valid() && pipelined_depth_.numel() > 0) {
                                 target_depth = pipelined_depth_;
                                 depth_own_size = pipelined_depth_own_size_;
                             } else if (cam->has_depth()) {

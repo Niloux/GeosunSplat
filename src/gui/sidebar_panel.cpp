@@ -294,9 +294,11 @@ namespace lfs::gui {
                                                ? std::format("{:.5f}", st.loss)
                                                : "—";
                 const std::string splats_s = theme::formatCount(st.splat_count);
-                const double iters_per_sec = (st.elapsed_seconds > 0.5 && st.iteration > 0)
-                                                 ? (static_cast<double>(st.iteration) / st.elapsed_seconds)
-                                                 : 0.0;
+                const double avg_iters_per_sec = (st.elapsed_seconds > 0.5 && st.iteration > 0)
+                                                     ? (static_cast<double>(st.iteration) / st.elapsed_seconds)
+                                                     : 0.0;
+                const double iters_per_sec =
+                    (running && st.recent_iters_per_sec > 0.01) ? st.recent_iters_per_sec : avg_iters_per_sec;
                 const std::string speed_s = (iters_per_sec > 0.01)
                                                 ? std::format("{:.1f} it/s", iters_per_sec)
                                                 : "—";
@@ -311,8 +313,17 @@ namespace lfs::gui {
                 theme::kpiTile("高斯点数", splats_s.c_str(), ctx.fonts.mono, theme::colors::kTextPrimary, tile_w);
 
                 theme::kpiTile("训练速度", speed_s.c_str(), ctx.fonts.mono, theme::colors::kTextSecondary, tile_w);
+                if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal) && avg_iters_per_sec > 0.01) {
+                    ImGui::SetTooltip("实时 (5s 滑窗): %.1f it/s\n全程均值: %.1f it/s",
+                                      iters_per_sec, avg_iters_per_sec);
+                }
                 ImGui::SameLine(0.0f, kpi_gap);
                 theme::kpiTile("已耗时 / ETA", time_s.c_str(), ctx.fonts.mono, theme::colors::kTextSecondary, tile_w);
+
+                ImGui::Checkbox("训练时暂停实时预览", &ctx.pause_viewport_during_training);
+                if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal)) {
+                    ImGui::SetTooltip("暂停训练过程中的自动视口刷新（仍可手动拖动视角），在大场景下可避免预览光栅化拖慢训练");
+                }
 
                 if (st.last_eval.has_value()) {
                     if (ctx.fonts.mono)

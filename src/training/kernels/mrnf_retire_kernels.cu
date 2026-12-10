@@ -123,6 +123,91 @@ namespace lfs::training::mrnf_strategy {
         }
         LFS_CUDA_LAUNCH_CHECK(s, "training.mrnf.blend_peak_update");
     }
+
+    template <bool ClearStepPeak>
+    __global__ void blend_peak_update_sparse_kernel(
+        float* __restrict__ step_peak,
+        float* __restrict__ peak,
+        float* __restrict__ renders,
+        const float inv_scale,
+        const size_t N,
+        const int32_t* __restrict__ vis_gids,
+        const size_t vis_count,
+        float* __restrict__ rendered_count) {
+        const size_t tid = threadIdx.x + blockIdx.x * static_cast<size_t>(blockDim.x);
+        if (tid >= vis_count)
+            return;
+        const size_t idx = static_cast<size_t>(vis_gids[tid]);
+        if (idx >= N)
+            return;
+        const float step = step_peak[idx];
+        if constexpr (ClearStepPeak) {
+            if (step != 0.0f)
+                step_peak[idx] = 0.0f;
+        }
+        if (step > 0.0f) {
+            renders[idx] += 1.0f;
+            if (rendered_count)
+                rendered_count[idx] += 1.0f;
+            const float scaled = step * inv_scale;
+            if (scaled > peak[idx])
+                peak[idx] = scaled;
+        }
+    }
+
+    void launch_blend_peak_update_sparse(
+        float* step_peak,
+        float* peak,
+        float* renders,
+        const float inv_scale,
+        const size_t N,
+        const int32_t* vis_gids,
+        const size_t vis_count,
+        void* stream,
+        float* rendered_count,
+        const bool clear_step_peak) {
+        if (N == 0 || vis_count == 0 || vis_gids == nullptr)
+            return;
+        constexpr int threads = 256;
+        const int blocks = static_cast<int>((vis_count + threads - 1) / threads);
+        cudaStream_t s = resolve_stream(stream);
+        if (clear_step_peak) {
+            blend_peak_update_sparse_kernel<true><<<blocks, threads, 0, s>>>(
+                step_peak, peak, renders, inv_scale, N, vis_gids, vis_count, rendered_count);
+        } else {
+            blend_peak_update_sparse_kernel<false><<<blocks, threads, 0, s>>>(
+                step_peak, peak, renders, inv_scale, N, vis_gids, vis_count, rendered_count);
+        }
+        LFS_CUDA_LAUNCH_CHECK(s, "training.mrnf.blend_peak_update_sparse");
+    }
+
+    __global__ void zero_float_at_indices_kernel(
+        float* __restrict__ data,
+        const int32_t* __restrict__ indices,
+        const size_t count,
+        const size_t N) {
+        const size_t tid = threadIdx.x + blockIdx.x * static_cast<size_t>(blockDim.x);
+        if (tid >= count)
+            return;
+        const size_t idx = static_cast<size_t>(indices[tid]);
+        if (idx < N && data[idx] != 0.0f)
+            data[idx] = 0.0f;
+    }
+
+    void launch_zero_float_at_indices(
+        float* data,
+        const int32_t* indices,
+        const size_t count,
+        const size_t N,
+        void* stream) {
+        if (data == nullptr || indices == nullptr || count == 0 || N == 0)
+            return;
+        constexpr int threads = 256;
+        const int blocks = static_cast<int>((count + threads - 1) / threads);
+        cudaStream_t s = resolve_stream(stream);
+        zero_float_at_indices_kernel<<<blocks, threads, 0, s>>>(data, indices, count, N);
+        LFS_CUDA_LAUNCH_CHECK(s, "training.mrnf.zero_float_at_indices");
+    }
     __global__ void mrnf_covered_factor_kernel(
         const float* __restrict__ peak,
         const float* __restrict__ renders,

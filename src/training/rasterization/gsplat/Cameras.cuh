@@ -1364,11 +1364,10 @@ world_gaussian_to_image_gaussian_unscented_transform_shutter_pose(
         gaussian_world_rot);
 
     // Transform sigma points / compute approximation of output distribution via
-    // sample mean / covariance
+    // p_0-centered relative differences so weights_mean[0] / weights_covariance[0]
+    // cannot cancel against large image coordinates.
     bool valid = unscented_transform_parameters.require_all_sigma_points_valid;
     auto image_points = std::array<glm::fvec2, 2 * 3 + 1>{};
-    auto image_mean = glm::fvec2{0};
-    auto image_covariance = glm::fmat2{0};
     float mean_relative_time = -1.f;
 #pragma unroll
     for (auto i = 0u; i < std::size(image_points); ++i) {
@@ -1386,27 +1385,115 @@ world_gaussian_to_image_gaussian_unscented_transform_shutter_pose(
             valid &= point_valid; // all have to be valid
             if (!point_valid) {
                 // Early exit if invalid
-                return {image_mean, image_covariance, false};
+                return {glm::fvec2{0.f}, glm::fmat2{0.f}, false};
             }
         } else {
             valid |= point_valid; // any valid is sufficient
         }
         image_points[i] = {image_point.x, image_point.y};
-
-        image_mean += sigma_points.weights_mean[i] * image_points[i];
     }
 
     if (!valid) {
         // Early exit if invalid
-        return {image_mean, image_covariance, false};
+        return {glm::fvec2{0.f}, glm::fmat2{0.f}, false};
     }
 
+    const glm::fvec2 p0 = image_points[0];
+    glm::fvec2 d[7];
+    d[0] = glm::fvec2{0.f};
 #pragma unroll
-    for (auto i = 0u; i < std::size(image_points); ++i) {
-        auto const image_mean_vec = image_points[i] - image_mean;
-        image_covariance += sigma_points.weights_covariance[i] *
-                            glm::outerProduct(image_mean_vec, image_mean_vec);
+    for (auto i = 1u; i < std::size(image_points); ++i) {
+        d[i] = image_points[i] - p0;
     }
+
+    const float w = sigma_points.weights_mean[1];
+    const glm::fvec2 sum_pairs = (d[1] + d[4]) + (d[2] + d[5]) + (d[3] + d[6]);
+    const glm::fvec2 delta_mean = w * sum_pairs;
+    const glm::fvec2 image_mean = p0 + delta_mean;
+
+    glm::fmat2 image_covariance{0.f};
+#pragma unroll
+    for (auto i = 1u; i < std::size(image_points); ++i) {
+        image_covariance += w * glm::outerProduct(d[i], d[i]);
+    }
+    const float w_delta =
+        unscented_transform_parameters.beta -
+        unscented_transform_parameters.alpha * unscented_transform_parameters.alpha;
+    image_covariance += w_delta * glm::outerProduct(delta_mean, delta_mean);
+    const float cov_xy = 0.5f * (image_covariance[0][1] + image_covariance[1][0]);
+    image_covariance[0][1] = cov_xy;
+    image_covariance[1][0] = cov_xy;
 
     return {image_mean, image_covariance, valid};
+}
+
+template <class CameraModel>
+inline __device__ auto
+world_gaussian_to_image_gaussian_unscented_transform_from_p0(
+    CameraModel const& camera_model,
+    RollingShutterParameters const& rolling_shutter_parameters,
+    UnscentedTransformParameters const& unscented_transform_parameters,
+    glm::fvec3 const& gaussian_world_mean,
+    glm::fvec3 const& gaussian_world_scale,
+    glm::fquat const& gaussian_world_rot,
+    glm::fvec2 const& p0,
+    float mean_relative_time) -> ImageGaussianReturn {
+    size_t constexpr static D = 3;
+    auto const& alpha = unscented_transform_parameters.alpha;
+    auto const& kappa = unscented_transform_parameters.kappa;
+    auto const lambda = alpha * alpha * (D + kappa) - D;
+    auto const scale_factor = std::sqrt(D + lambda);
+    glm::fmat3 const R = glm::mat3_cast(gaussian_world_rot);
+
+    std::array<glm::fvec2, 2 * 3 + 1> image_points{};
+    image_points[0] = p0;
+
+#pragma unroll
+    for (auto i = 0u; i < D; ++i) {
+        auto const delta = scale_factor * gaussian_world_scale[i] * R[i];
+        auto const proj_pos = camera_model.template world_point_to_image_point_shutter_pose<>(
+            gaussian_world_mean + delta, rolling_shutter_parameters,
+            unscented_transform_parameters.in_image_margin_factor,
+            nullptr, mean_relative_time);
+        if (!proj_pos.valid_flag) {
+            return {glm::fvec2{0.f}, glm::fmat2{0.f}, false};
+        }
+        image_points[i + 1] = proj_pos.imagePoint;
+
+        auto const proj_neg = camera_model.template world_point_to_image_point_shutter_pose<>(
+            gaussian_world_mean - delta, rolling_shutter_parameters,
+            unscented_transform_parameters.in_image_margin_factor,
+            nullptr, mean_relative_time);
+        if (!proj_neg.valid_flag) {
+            return {glm::fvec2{0.f}, glm::fmat2{0.f}, false};
+        }
+        image_points[i + 1 + D] = proj_neg.imagePoint;
+    }
+
+    glm::fvec2 d[7];
+    d[0] = glm::fvec2{0.f};
+#pragma unroll
+    for (auto i = 1u; i < std::size(image_points); ++i) {
+        d[i] = image_points[i] - p0;
+    }
+
+    const float w = 1.f / (2.f * (D + lambda));
+    const glm::fvec2 sum_pairs = (d[1] + d[4]) + (d[2] + d[5]) + (d[3] + d[6]);
+    const glm::fvec2 delta_mean = w * sum_pairs;
+    const glm::fvec2 image_mean = p0 + delta_mean;
+
+    glm::fmat2 image_covariance{0.f};
+#pragma unroll
+    for (auto i = 1u; i < std::size(image_points); ++i) {
+        image_covariance += w * glm::outerProduct(d[i], d[i]);
+    }
+    const float w_delta =
+        unscented_transform_parameters.beta -
+        unscented_transform_parameters.alpha * unscented_transform_parameters.alpha;
+    image_covariance += w_delta * glm::outerProduct(delta_mean, delta_mean);
+    const float cov_xy = 0.5f * (image_covariance[0][1] + image_covariance[1][0]);
+    image_covariance[0][1] = cov_xy;
+    image_covariance[1][0] = cov_xy;
+
+    return {image_mean, image_covariance, true};
 }

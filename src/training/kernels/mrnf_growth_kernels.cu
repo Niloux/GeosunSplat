@@ -79,6 +79,52 @@ namespace lfs::training::mrnf_strategy {
         LFS_CUDA_LAUNCH_CHECK(s, "training.mrnf.fold_densification_error_view_sum_and_zero");
     }
 
+    __global__ void fold_densification_error_view_sum_and_zero_sparse_kernel(
+        float* __restrict__ refine_weight,
+        float* __restrict__ densification_info,
+        size_t N,
+        const int32_t* __restrict__ vis_gids,
+        size_t vis_count,
+        float* __restrict__ coverage_views) {
+
+        const size_t tid = threadIdx.x + blockIdx.x * static_cast<size_t>(blockDim.x);
+        if (tid >= vis_count)
+            return;
+        const size_t idx = static_cast<size_t>(vis_gids[tid]);
+        if (idx >= N)
+            return;
+
+        const float coverage = densification_info[idx];
+        if (coverage_views != nullptr && coverage > 0.0f)
+            coverage_views[idx] += 1.0f;
+        const float error = densification_info[N + idx];
+        const float s = error > 0.0f ? powf(error, REFINE_ERROR_COMPRESS_VIEW_POWER) : 0.0f;
+        refine_weight[idx] += s;
+        if (s > 0.0f)
+            densification_info[3 * N + idx] += 1.0f;
+        densification_info[2 * N + idx] += coverage;
+        densification_info[idx] = 0.0f;
+        densification_info[N + idx] = 0.0f;
+    }
+
+    void launch_fold_densification_error_view_sum_and_zero_sparse(
+        float* refine_weight,
+        float* densification_info,
+        size_t N,
+        const int32_t* vis_gids,
+        size_t vis_count,
+        float* coverage_views,
+        void* stream) {
+        if (N == 0 || vis_count == 0 || vis_gids == nullptr)
+            return;
+        constexpr int threads = 256;
+        const int blocks = static_cast<int>((vis_count + threads - 1) / threads);
+        cudaStream_t s = resolve_stream(stream);
+        fold_densification_error_view_sum_and_zero_sparse_kernel<<<blocks, threads, 0, s>>>(
+            refine_weight, densification_info, N, vis_gids, vis_count, coverage_views);
+        LFS_CUDA_LAUNCH_CHECK(s, "training.mrnf.fold_densification_error_view_sum_and_zero_sparse");
+    }
+
     __global__ void refine_error_view_mean_kernel(
         float* __restrict__ refine_weight,
         const float* __restrict__ densification_info,

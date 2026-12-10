@@ -1068,14 +1068,105 @@ namespace lfs::training::mrnf_strategy {
             out_counts[cap_idx] = s_cnt[0];
     }
 
+    __global__ void build_mrnf_prune_mask_kernel(
+        const float* __restrict__ raw_opacities,
+        const float* __restrict__ rotation_raw,
+        const float* __restrict__ log_scales,
+        const float* __restrict__ blend_peak,
+        const float* __restrict__ renders,
+        const bool* __restrict__ free_mask,
+        const bool* __restrict__ frozen_mask,
+        const size_t frozen_mask_size,
+        const float raw_opacity_thresh,
+        const float log_min_scale_thresh,
+        const bool prune_ghost_unconditional,
+        const bool prune_ghost_by_peak,
+        const float ghost_raw_opacity_thresh,
+        const float ghost_peak_thresh,
+        const float ghost_min_renders,
+        const size_t N,
+        bool* __restrict__ prune_mask_out) {
+        const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+        if (i >= N)
+            return;
+        if ((free_mask != nullptr && free_mask[i]) ||
+            (frozen_mask != nullptr && i < frozen_mask_size && frozen_mask[i])) {
+            prune_mask_out[i] = false;
+            return;
+        }
+        const float op = raw_opacities[i];
+        bool prune = (op < raw_opacity_thresh);
+        if (!prune) {
+            const float* const q = rotation_raw + i * 4;
+            prune = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3] < 1e-8f);
+        }
+        if (!prune) {
+            const float s0 = log_scales[i * 3 + 0];
+            const float s1 = log_scales[i * 3 + 1];
+            const float s2 = log_scales[i * 3 + 2];
+            prune = (fmaxf(s0, fmaxf(s1, s2)) < log_min_scale_thresh);
+        }
+        if (!prune && prune_ghost_unconditional) {
+            prune = (op < ghost_raw_opacity_thresh);
+        } else if (!prune && prune_ghost_by_peak && op < ghost_raw_opacity_thresh) {
+            prune = (blend_peak[i] < ghost_peak_thresh) && (renders[i] >= ghost_min_renders);
+        }
+        prune_mask_out[i] = prune;
+    }
+
+    void launch_build_mrnf_prune_mask(
+        const float* raw_opacities,
+        const float* rotation_raw,
+        const float* log_scales,
+        const float* blend_peak,
+        const float* renders,
+        const bool* free_mask,
+        const bool* frozen_mask,
+        const size_t frozen_mask_size,
+        const float raw_opacity_thresh,
+        const float log_min_scale_thresh,
+        const bool prune_ghost_unconditional,
+        const bool prune_ghost_by_peak,
+        const float ghost_raw_opacity_thresh,
+        const float ghost_peak_thresh,
+        const float ghost_min_renders,
+        const size_t N,
+        bool* prune_mask_out,
+        void* stream) {
+        if (N == 0)
+            return;
+        LFS_ASSERT(raw_opacities != nullptr && rotation_raw != nullptr && log_scales != nullptr &&
+                   prune_mask_out != nullptr);
+        if (prune_ghost_by_peak) {
+            LFS_ASSERT(blend_peak != nullptr && renders != nullptr);
+        }
+        constexpr int threads = 256;
+        const int blocks = static_cast<int>((N + threads - 1) / threads);
+        cudaStream_t s = resolve_stream(stream);
+        build_mrnf_prune_mask_kernel<<<blocks, threads, 0, s>>>(
+            raw_opacities, rotation_raw, log_scales, blend_peak, renders,
+            free_mask, frozen_mask, frozen_mask_size,
+            raw_opacity_thresh, log_min_scale_thresh,
+            prune_ghost_unconditional, prune_ghost_by_peak,
+            ghost_raw_opacity_thresh, ghost_peak_thresh, ghost_min_renders,
+            N, prune_mask_out);
+        LFS_CUDA_LAUNCH_CHECK(s, "training.mrnf.build_prune_mask");
+    }
+
     __global__ void mark_camera_free_space_prune_kernel(
         const float* __restrict__ means,
         const float* __restrict__ capsules,
         const int num_capsules,
         const size_t num_splats,
-        bool* __restrict__ prune_mask) {
+        bool* __restrict__ prune_mask,
+        const bool* __restrict__ free_mask,
+        const bool* __restrict__ frozen_mask,
+        const size_t frozen_mask_size) {
         const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-        const bool active = i < num_splats && !prune_mask[i];
+        const bool active =
+            i < num_splats && !prune_mask[i] &&
+            !(free_mask != nullptr && free_mask[i]) &&
+            !(frozen_mask != nullptr && i < frozen_mask_size && frozen_mask[i]);
         float px = 0.0f, py = 0.0f, pz = 0.0f;
         if (active) {
             px = means[i * 3 + 0];
@@ -1168,14 +1259,17 @@ namespace lfs::training::mrnf_strategy {
         const int num_capsules,
         const size_t num_splats,
         bool* prune_mask,
-        void* stream) {
+        void* stream,
+        const bool* free_mask,
+        const bool* frozen_mask,
+        const size_t frozen_mask_size) {
         if (num_capsules <= 0 || num_splats == 0)
             return;
         LFS_ASSERT(means != nullptr && capsules != nullptr && prune_mask != nullptr);
         const int blocks = static_cast<int>((num_splats + kFreeSpaceThreads - 1) / kFreeSpaceThreads);
         cudaStream_t s = resolve_stream(stream);
         mark_camera_free_space_prune_kernel<<<blocks, kFreeSpaceThreads, 0, s>>>(
-            means, capsules, num_capsules, num_splats, prune_mask);
+            means, capsules, num_capsules, num_splats, prune_mask, free_mask, frozen_mask, frozen_mask_size);
         LFS_CUDA_LAUNCH_CHECK(s, "training.mrnf.mark_camera_free_space_prune");
     }
 
