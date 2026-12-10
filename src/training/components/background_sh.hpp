@@ -42,15 +42,6 @@ namespace lfs::training {
     struct BackgroundSHMask {
         lfs::core::Tensor mask; // [H, W] or [1, H, W]: Float32 in [0, 1] or UInt8
         bool segment_and_ignore = false;
-        int sky_boundary_radius = 0;
-    };
-
-    struct BackgroundSHDepthPrior {
-        lfs::core::Tensor depth;  // [H_d, W_d] or [1, H_d, W_d] CUDA Float32
-        lfs::core::Tensor normal; // optional [3, H_n, W_n] CUDA Float32 CHW unit normals
-        bool metric_ssi = false;
-        float scale = 0.0f;
-        float shift = 0.0f;
     };
 
     enum class SkyPriorMaskMode : std::uint8_t {
@@ -86,6 +77,7 @@ namespace lfs::training {
         float stage1_sky_fraction = 0.0f;
         float stage2_sky_fraction = 0.0f;
         bool closed_scene = true;
+        bool has_transition_mask_band = false;
     };
 
     // Real spherical-harmonics skybox up to degree 3 (16 RGB coefficients) fitted with Adam.
@@ -144,17 +136,10 @@ namespace lfs::training {
                     const BackgroundSHMask* mask = nullptr,
                     const lfs::core::Tensor& kept_background = {}) const;
 
-        void apply_kept_background(
-            const lfs::core::Camera& camera,
-            lfs::core::Tensor& sky_bg_inout,
-            const BackgroundSHMask& mask,
-            const lfs::core::Tensor& kept_background,
-            const lfs::core::Tensor& target_image = {},
-            const lfs::core::Tensor& expected_sky_photo = {},
-            float sky_match_rms_threshold = 0.0f,
-            float sky_min_elevation_sin = 0.02f,
-            lfs::core::Tensor* sky_like_kept_out = nullptr,
-            const BackgroundSHDepthPrior* depth_prior = nullptr) const;
+        void build_lower_hemisphere_solid_mask(const lfs::core::Camera& camera,
+                                               const BackgroundSHMask& mask,
+                                               lfs::core::Tensor& out,
+                                               float max_el_sin = -0.05f) const;
 
         void backward(const lfs::core::Camera& camera, const lfs::core::Tensor& grad_image,
                       const lfs::core::Tensor& alpha, const BackgroundSHMask* mask = nullptr);
@@ -211,7 +196,6 @@ namespace lfs::training {
         lfs::core::Tensor cubemap_values_;
         lfs::core::Tensor cubemap_grad_;
         lfs::core::Tensor sky_support_;
-        mutable lfs::core::Tensor sky_tile_mask_;
         lfs::core::Tensor sky_obs_count_;
         std::uint64_t sky_obs_total_pixels_ = 0;
         bool has_sky_obs_gate_ = false;

@@ -122,12 +122,15 @@ namespace lfs::training::losses {
         const float power,
         const float scale,
         const bool segment_and_ignore,
-        const bool log_barrier) {
+        const bool log_barrier,
+        const float solid_scale,
+        const lfs::core::Tensor& solid_override_mask) {
         LFS_ASSERT_MSG(alpha.is_valid() && mask_raw.is_valid(), "opacity penalty inputs");
         LFS_ASSERT_MSG(alpha.dtype() == lfs::core::DataType::Float32, "alpha must be Float32");
         LFS_ASSERT_MSG(alpha.ndim() == 2 && mask_raw.ndim() == 2, "opacity penalty expects 2D");
         LFS_ASSERT_MSG(alpha.shape() == mask_raw.shape(), "alpha/mask shape mismatch");
         LFS_ASSERT_MSG(std::isfinite(scale) && scale >= 0.0f, "scale must be finite >= 0");
+        LFS_ASSERT_MSG(std::isfinite(solid_scale) && solid_scale >= 0.0f, "solid_scale must be finite >= 0");
         LFS_ASSERT_MSG(std::isfinite(power), "power must be finite");
 
         const auto [H, W] = hw2(alpha);
@@ -136,6 +139,17 @@ namespace lfs::training::losses {
                 roi_weight.dtype() == lfs::core::DataType::Float32 &&
                     roi_weight.shape() == alpha.shape(),
                 "ROI must match alpha");
+        }
+        const uint8_t* solid_ptr = nullptr;
+        if (solid_override_mask.is_valid() && solid_override_mask.numel() > 0) {
+            LFS_ASSERT_MSG(
+                solid_override_mask.device() == lfs::core::Device::CUDA &&
+                    solid_override_mask.dtype() == lfs::core::DataType::UInt8 &&
+                    solid_override_mask.ndim() == 2 &&
+                    solid_override_mask.shape() == alpha.shape() &&
+                    solid_override_mask.is_contiguous(),
+                "solid_override_mask must be contiguous CUDA UInt8 [H,W]");
+            solid_ptr = solid_override_mask.ptr<uint8_t>();
         }
 
         ws.ensure_size(H, W);
@@ -158,7 +172,9 @@ namespace lfs::training::losses {
                 scale,
                 mode,
                 nullptr,
-                log_barrier);
+                log_barrier,
+                solid_scale,
+                solid_ptr);
         } else {
             LFS_ASSERT_MSG(
                 mask_raw.dtype() == lfs::core::DataType::UInt8 ||
@@ -177,7 +193,9 @@ namespace lfs::training::losses {
                 scale,
                 mode,
                 nullptr,
-                log_barrier);
+                log_barrier,
+                solid_scale,
+                solid_ptr);
         }
 
         return MaskOpacityPenalty{

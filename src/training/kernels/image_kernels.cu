@@ -51,7 +51,7 @@ namespace lfs::training::kernels {
         if (mode == MaskPhotoMode::BinaryGt0)
             return value > 0;
         if constexpr (std::is_same_v<MaskT, uint8_t>)
-            return value > 250;
+            return value > kMaskKeepByteMin;
         else
             return value > kMaskKeepMin;
     }

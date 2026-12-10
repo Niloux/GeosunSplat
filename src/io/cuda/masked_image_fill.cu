@@ -39,7 +39,7 @@ namespace lfs::io {
                     value = __fsub_rn(1.f, value);
                 uint8_t state = 0;
                 if (high_band) {
-                    if (value > (250.5f / 255.0f))
+                    if (value > (160.5f / 255.0f))
                         state = 2;
                     else if (keep_segment_band && value >= (127.5f / 255.0f))
                         state = 1;

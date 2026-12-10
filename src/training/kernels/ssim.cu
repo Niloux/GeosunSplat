@@ -3484,6 +3484,7 @@ namespace lfs::training::kernels {
             const BlurTaps taps, const Partials sharp, Half4* __restrict__ blurred, float* __restrict__ ssim_map,
             float* __restrict__ cs_map, float* __restrict__ blend_map) {
             constexpr int E = SHARED_X + 2 * R; // the SSIM tile and the blur's reach
+            constexpr int kKeepWords = (E * E + 31) / 32;
             const BtBlock<Masked, MaskT> at(H, W, mask);
             const int b = blockIdx.z, num_pix = H * W, pix = at.index(threadIdx.y, threadIdx.x);
             const bool in_image = at.inside(threadIdx.y, threadIdx.x);
@@ -3491,6 +3492,7 @@ namespace lfs::training::kernels {
             __shared__ float photo[SHARED_Y][SHARED_X + 1];
             __shared__ float support[SHARED_Y][SHARED_X]; // n
             __shared__ float weights[SHARED_Y][SHARED_X]; // window weights (masked loss)
+            __shared__ uint32_t keep_bits[Masked ? kKeepWords : 1];
             __shared__ union {
                 float2 rows[E][SHARED_X];
                 MomentRows moments;
@@ -3514,11 +3516,29 @@ namespace lfs::training::kernels {
                 }
             }
             bool region_kept = true; // n = 1 when the blur's reach is all kept
-            for_region<E, E, -HALO - R, -HALO - R>([&](const int yy, const int xx) {
-                const bool keep = at.weight(yy, xx) > 0.f;
-                source[yy + HALO + R][xx + HALO + R] = make_float2(keep ? 1.f : 0.f, 0.f);
-                region_kept = region_kept && keep;
-            });
+            if constexpr (Masked) {
+                const int tid = threadIdx.y * BLOCK_X + threadIdx.x;
+                for (int i0 = 0; i0 < E * E; i0 += BT_THREADS) {
+                    const int i = i0 + tid;
+                    bool keep = false;
+                    if (i < E * E) {
+                        const int r = i / E, q = i % E;
+                        keep = at.weight(r - HALO - R, q - HALO - R) > 0.f;
+                        source[r][q] = make_float2(keep ? 1.f : 0.f, 0.f);
+                        region_kept = region_kept && keep;
+                    }
+                    const uint32_t bits = __ballot_sync(0xffffffffu, keep);
+                    if ((tid & 31) == 0 && i < E * E) {
+                        keep_bits[i >> 5] = bits;
+                    }
+                }
+            } else {
+                for_region<E, E, -HALO - R, -HALO - R>([&](const int yy, const int xx) {
+                    const bool keep = at.weight(yy, xx) > 0.f;
+                    source[yy + HALO + R][xx + HALO + R] = make_float2(keep ? 1.f : 0.f, 0.f);
+                    region_kept = region_kept && keep;
+                });
+            }
             const bool all_kept = __syncthreads_and(region_kept);
             if (!all_kept)
                 separable<2, R, 2, SHARED_Y, SHARED_X>(taps, source, s.rows, [&](const int r, const int q, const float(&a)[2]) {
@@ -3531,7 +3551,17 @@ namespace lfs::training::kernels {
                 __syncthreads();
                 for_region<E, E, -HALO - R, -HALO - R>([&](const int yy, const int xx) {
                     const int g = plane + at.index(yy, xx);
-                    source[yy + HALO + R][xx + HALO + R] = at.weight(yy, xx) > 0.f ? make_float2(xc[g], xr[g]) : make_float2(0.f, 0.f);
+                    const int r = yy + HALO + R, q = xx + HALO + R;
+                    bool keep = true;
+                    if constexpr (Masked) {
+                        if (!all_kept) {
+                            const int idx = r * E + q;
+                            keep = ((keep_bits[idx >> 5] >> (idx & 31)) & 1u) != 0u;
+                        }
+                    } else {
+                        keep = all_kept || at.inside(yy, xx);
+                    }
+                    source[r][q] = keep ? make_float2(xc[g], xr[g]) : make_float2(0.f, 0.f);
                 });
                 for_region<SHARED_Y, SHARED_X, -HALO, -HALO>([&](const int yy, const int xx) {
                     photo[yy + HALO][xx + HALO] = at.inside(yy, xx) ? pixel_value(y, plane + at.index(yy, xx)) : 0.f;
@@ -3597,6 +3627,7 @@ namespace lfs::training::kernels {
             const BlurTaps taps, const Partials sharp, const Half4* __restrict__ blurred, __half2* __restrict__ vu,
             float* __restrict__ out_c, float* __restrict__ out_r) {
             constexpr int F = BLOCK_X + 2 * R;
+            constexpr int kKeepWords = (F * F + 31) / 32;
             const BtBlock<Masked, MaskT> at(H, W, mask);
             const int b = blockIdx.z, num_pix = H * W, pix = at.index(threadIdx.y, threadIdx.x);
             const bool in_image = at.inside(threadIdx.y, threadIdx.x);
@@ -3618,6 +3649,18 @@ namespace lfs::training::kernels {
             __shared__ float4 conv[SHARED_Y][BLOCK_X];
             __shared__ float2 source[F][F + 1]; // keep raw, keep; or v, u
             __shared__ float2 rows[F][BLOCK_X];
+            __shared__ uint32_t keep_bits[(Masked && !Gradient) ? kKeepWords : 1];
+            if constexpr (Masked && !Gradient) {
+                const int tid = threadIdx.y * BLOCK_X + threadIdx.x;
+                for (int i0 = 0; i0 < F * F; i0 += BT_THREADS) {
+                    const int i = i0 + tid;
+                    const bool keep = i < F * F && at.weight(i / F - R, i % F - R) > 0.f;
+                    const uint32_t bits = __ballot_sync(0xffffffffu, keep);
+                    if ((tid & 31) == 0 && i < F * F) {
+                        keep_bits[i >> 5] = bits;
+                    }
+                }
+            }
             for (int c = 0; c < CH; ++c) {
                 const int plane = (b * CH + c) * num_pix;
                 __syncthreads();
@@ -3634,10 +3677,18 @@ namespace lfs::training::kernels {
                 });
                 for_region<F, F, -R, -R>([&](const int yy, const int xx) {
                     const int g = plane + at.index(yy, xx);
-                    if constexpr (Gradient)
+                    if constexpr (Gradient) {
                         source[yy + R][xx + R] = at.inside(yy, xx) ? __half22float2(vu[g]) : make_float2(0.f, 0.f);
-                    else
-                        source[yy + R][xx + R] = at.weight(yy, xx) > 0.f ? make_float2(xr[g], 1.f) : make_float2(0.f, 0.f);
+                    } else {
+                        bool keep;
+                        if constexpr (Masked) {
+                            const int idx = (yy + R) * F + (xx + R);
+                            keep = ((keep_bits[idx >> 5] >> (idx & 31)) & 1u) != 0u;
+                        } else {
+                            keep = at.inside(yy, xx);
+                        }
+                        source[yy + R][xx + R] = keep ? make_float2(xr[g], 1.f) : make_float2(0.f, 0.f);
+                    }
                 });
                 __syncthreads();
                 float m[4], t[2]; // W(partials), T(source) at this pixel

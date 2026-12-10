@@ -26,5 +26,6 @@ namespace gsplat_lfs {
                               const float* K, CameraModelType model, const float* radial,
                               const float* tangential, const float* thin_prism, cudaStream_t stream);
     void expected_depth_bwd(const float* depth_accum, const float* alpha,
-                            float* grad_depth, float* grad_alpha, uint32_t pixels, cudaStream_t stream);
+                            float* grad_depth, float* grad_alpha, uint32_t pixels, cudaStream_t stream,
+                            bool skip_alpha_grad = false);
 } // namespace gsplat_lfs

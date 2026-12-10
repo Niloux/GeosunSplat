@@ -7,14 +7,15 @@
 
 namespace gsplat_lfs {
     namespace {
-        __global__ void expected_depth_kernel(const float* depth, const float* alpha, float* gd, float* ga, uint32_t pixels) {
+        __global__ void expected_depth_kernel(const float* depth, const float* alpha, float* gd, float* ga, uint32_t pixels,
+                                              const bool skip_alpha_grad) {
             const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
             if (i >= pixels)
                 return;
             const float a = fmaxf(alpha[i], 1.e-10f);
             const float g = gd[i];
             gd[i] = g / a;
-            if (alpha[i] >= 1.e-10f)
+            if (!skip_alpha_grad && alpha[i] >= 1.e-10f)
                 ga[i] -= g * depth[i] / (a * a);
         }
         __global__ void rays_kernel(float* rays, uint32_t w, uint32_t h, const float* K,
@@ -122,10 +123,11 @@ namespace gsplat_lfs {
         rays_kernel<<<(w * h + 255) / 256, 256, 0, stream>>>(rays, w, h, K, model, radial, tangential, thin_prism);
         LFS_CUDA_LAUNCH_CHECK(stream, "gut.geometry.rays");
     }
-    void expected_depth_bwd(const float* depth, const float* alpha, float* gd, float* ga, uint32_t pixels, cudaStream_t stream) {
+    void expected_depth_bwd(const float* depth, const float* alpha, float* gd, float* ga, uint32_t pixels, cudaStream_t stream,
+                            const bool skip_alpha_grad) {
         if (!pixels)
             return;
-        expected_depth_kernel<<<(pixels + 255) / 256, 256, 0, stream>>>(depth, alpha, gd, ga, pixels);
+        expected_depth_kernel<<<(pixels + 255) / 256, 256, 0, stream>>>(depth, alpha, gd, ga, pixels, skip_alpha_grad);
         LFS_CUDA_LAUNCH_CHECK(stream, "gut.geometry.expected_depth");
     }
 } // namespace gsplat_lfs

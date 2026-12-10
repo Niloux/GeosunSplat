@@ -120,6 +120,8 @@ namespace lfs::training {
         bool calc_compensations = false;
         GsplatRenderMode render_mode = GsplatRenderMode::RGB;
         CameraModelType camera_model = PINHOLE;
+        float tan_half_fov_x = 1.0f;
+        float tan_half_fov_y = 1.0f;
 
         // Memory arena frame ID (for releasing arena memory in backward)
         uint64_t frame_id = 0;
@@ -201,7 +203,9 @@ namespace lfs::training {
         int fuse_shN_iteration = -1,
         const lfs::core::Tensor& grad_median_depth = {},
         const lfs::core::Tensor& free_space_limit = {},
-        const lfs::core::Tensor& free_space_weight = {});
+        const lfs::core::Tensor& free_space_weight = {},
+        const lfs::core::Tensor& grad_depth_value_only = {},
+        bool value_only_geometry_grad = false);
 
     // Release per-thread renderer caches before the owning CUDA stream is torn down.
     bool release_gsplat_rasterizer_thread_local_caches() noexcept;

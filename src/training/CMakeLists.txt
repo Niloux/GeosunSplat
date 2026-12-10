@@ -28,6 +28,7 @@ set(GSPLAT_TRAINING_KERNEL_SOURCES
     kernels/bilateral_grid_tv.cu
     kernels/normal_bilateral_grid.cu
     kernels/ppisp.cu
+    kernels/camera_veiling_glare.cu
     kernels/pruning_kernels.cu
     kernels/mcmc_kernels.cu
     kernels/mrnf_kernels.cu
@@ -118,6 +119,7 @@ set(TRAINING_NEW_SOURCES
     rasterization/pop_scores.cpp
     components/config_serialization.cpp
     components/bilateral_grid.cpp
+    components/camera_veiling_glare.cpp
     components/normal_bilateral_grid.cpp
     components/ppisp.cpp
     components/calibration_correction.cpp

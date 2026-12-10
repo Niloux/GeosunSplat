@@ -117,28 +117,101 @@ namespace lfs::training {
     }
 
     std::expected<void, std::string> Trainer::initialize_bilateral_grid() {
+        camera_light_grid_.reset();
+        camera_veiling_glare_.reset();
+        camera_light_slot_map_.clear();
+        global_depth_bounds_ready_ = false;
+        camera_light_depth_guide_ = {};
+
         if (!params_.optimization.bilateral_grid_active()) {
             return {};
         }
 
         try {
+            if (params_.optimization.use_exposure_correction && train_dataset_) {
+                std::vector<int> unique_cam_ids;
+                for (const auto& cam : train_dataset_->get_cameras()) {
+                    if (cam) {
+                        unique_cam_ids.push_back(cam->camera_id());
+                    }
+                }
+                std::sort(unique_cam_ids.begin(), unique_cam_ids.end());
+                unique_cam_ids.erase(std::unique(unique_cam_ids.begin(), unique_cam_ids.end()),
+                                     unique_cam_ids.end());
+                const int num_physical_cams = static_cast<int>(unique_cam_ids.size());
+                if (num_physical_cams >= 1 &&
+                    static_cast<size_t>(num_physical_cams) * 4 <= train_dataset_size_) {
+                    for (int i = 0; i < num_physical_cams; ++i) {
+                        camera_light_slot_map_[unique_cam_ids[static_cast<size_t>(i)]] = i;
+                    }
+                    BilateralGrid::Config cam_cfg;
+                    cam_cfg.use_adagrad = false;
+                    cam_cfg.per_image_adam = true;
+                    cam_cfg.charbonnier_tv = true;
+                    cam_cfg.zero_prior_weight = 0.006f;
+                    cam_cfg.beta1 = 0.7;
+                    cam_cfg.beta2 = 0.85;
+                    cam_cfg.eps = 1e-6;
+                    cam_cfg.warmup_steps = 0;
+                    cam_cfg.final_lr_factor = 0.05;
+                    cam_cfg.lr = std::clamp(0.04 * static_cast<double>(num_physical_cams), 0.05, 0.20);
+                    camera_light_grid_ = std::make_unique<BilateralGrid>(
+                        num_physical_cams,
+                        16, 16, 8,
+                        std::max(1, get_total_iterations()),
+                        cam_cfg,
+                        BilateralGridParameterization::ExposureChroma);
+                    LOG_INFO("Camera active-light grid initialized: 16x16x8 for {} physical cameras ({} train images, PerCameraAdam, lr={:.2e})",
+                             num_physical_cams, train_dataset_size_, cam_cfg.lr);
+
+                    CameraVeilingGlare::Config glare_cfg;
+                    glare_cfg.height = 32;
+                    glare_cfg.width = 32;
+                    glare_cfg.lr = std::clamp(0.025 * static_cast<double>(num_physical_cams), 0.04, 0.10);
+                    glare_cfg.beta1 = 0.92;
+                    glare_cfg.l1_weight = 0.38f;
+                    glare_cfg.sparsity_tau = 0.06f;
+                    glare_cfg.tv_weight = 0.04f;
+                    const int glare_start = camera_veiling_glare_start_iter();
+                    const int grid_start = params_.optimization.exposure_correction_grid_start_iter;
+                    const int gap_per_cam = std::max(1, (grid_start - glare_start) / std::max(1, num_physical_cams));
+                    glare_cfg.warmup_steps = std::clamp(gap_per_cam / 3, 4, 15);
+                    const int glare_schedule_iters = std::max(1, get_total_iterations() - glare_start);
+                    camera_veiling_glare_ = std::make_unique<CameraVeilingGlare>(
+                        num_physical_cams, glare_schedule_iters, glare_cfg);
+                    LOG_INFO("Camera veiling-glare field initialized: {}x{} for {} physical cameras (lr={:.2e}, warmup={}, start={}, l1={:.2f}, tau={:.2f}, tv={:.2f})",
+                             glare_cfg.width, glare_cfg.height, num_physical_cams,
+                             glare_cfg.lr, glare_cfg.warmup_steps, glare_start, glare_cfg.l1_weight,
+                             glare_cfg.sparsity_tau, glare_cfg.tv_weight);
+                }
+            }
+
             BilateralGrid::Config config;
-            config.use_adagrad = params_.optimization.use_exposure_correction;
-            config.lr = config.use_adagrad
-                            ? params_.optimization.bilateral_grid_adagrad_lr
-                            : params_.optimization.bilateral_grid_lr;
-            if (config.use_adagrad) {
+            int schedule_iters = get_total_iterations();
+            if (params_.optimization.use_exposure_correction) {
+                schedule_iters = std::max(
+                    1, get_total_iterations() - params_.optimization.exposure_correction_grid_start_iter);
+                const size_t n_train = std::max<size_t>(1, train_dataset_size_);
+                const double v_est =
+                    std::max(8.0, static_cast<double>(schedule_iters) / static_cast<double>(n_train));
+                config.use_adagrad = false;
+                config.per_image_adam = true;
+                config.charbonnier_tv = true;
+                config.zero_prior_weight = 0.003f;
+                config.beta1 = 0.7;
+                config.beta2 = 0.85;
+                config.eps = 1e-6;
                 config.warmup_steps = 0;
+                config.final_lr_factor = 0.05;
+                config.lr = std::clamp(0.45 * (50.0 / v_est), 0.05, 0.55);
+            } else {
+                config.use_adagrad = false;
+                config.lr = params_.optimization.bilateral_grid_lr;
             }
 
             const auto parameterization = params_.optimization.use_exposure_correction
                                               ? BilateralGridParameterization::ExposureChroma
                                               : BilateralGridParameterization::Affine;
-            int schedule_iters = get_total_iterations();
-            if (params_.optimization.use_exposure_correction) {
-                schedule_iters = std::max(
-                    1, get_total_iterations() - params_.optimization.exposure_correction_grid_start_iter);
-            }
 
             auto slots = camera_slot_count();
             if (!slots)
@@ -159,13 +232,75 @@ namespace lfs::training {
                      params_.optimization.bilateral_grid_W,
                      camera_slots,
                      train_dataset_size_,
-                     config.use_adagrad ? "AdaGrad" : "Adam",
+                     config.use_adagrad ? "AdaGrad" : (config.per_image_adam ? "PerImageAdam" : "Adam"),
                      config.lr);
 
             return {};
         } catch (const std::exception& e) {
             return std::unexpected(std::format("Failed to init bilateral grid: {}", e.what()));
         }
+    }
+
+    int Trainer::camera_light_slot_for(const int camera_id) const {
+        if (!camera_light_grid_) {
+            return -1;
+        }
+        const auto it = camera_light_slot_map_.find(camera_id);
+        return it != camera_light_slot_map_.end() ? it->second : -1;
+    }
+
+    int Trainer::camera_veiling_glare_start_iter() const {
+        const int grid_start = params_.optimization.exposure_correction_grid_start_iter;
+        return std::max(1, grid_start / 4);
+    }
+
+    void Trainer::resolve_global_depth_bounds() {
+        if (global_depth_bounds_ready_) {
+            return;
+        }
+        std::vector<float> min_ds;
+        std::vector<float> max_ds;
+        if (depth_anchor_fit_attempted_) {
+            min_ds.reserve(depth_anchors_.size());
+            max_ds.reserve(depth_anchors_.size());
+            for (const auto& [uid, anchor] : depth_anchors_) {
+                (void)uid;
+                if (!anchor.valid || !anchor.metric_exact ||
+                    !std::isfinite(anchor.scale) || !std::isfinite(anchor.shift) ||
+                    anchor.scale <= 0.0f) {
+                    continue;
+                }
+                const float min_d = std::max(0.05f, anchor.scale * 0.02f + anchor.shift);
+                const float max_d = std::max(min_d * 1.1f, anchor.scale * 1.0f + anchor.shift);
+                if (std::isfinite(min_d) && std::isfinite(max_d)) {
+                    min_ds.push_back(min_d);
+                    max_ds.push_back(max_d);
+                }
+            }
+        }
+        float d_lo = 0.2f;
+        float d_hi = 10.0f;
+        const bool used_metric = !min_ds.empty() && !max_ds.empty();
+        if (used_metric) {
+            std::sort(min_ds.begin(), min_ds.end());
+            std::sort(max_ds.begin(), max_ds.end());
+            const float p05_min = min_ds[static_cast<size_t>(0.05 * static_cast<double>(min_ds.size() - 1))];
+            const float p95_max = max_ds[static_cast<size_t>(0.95 * static_cast<double>(max_ds.size() - 1))];
+            d_lo = std::clamp(p05_min, 0.05f, 10.0f);
+            d_hi = std::max(d_lo * 2.5f, p95_max);
+        } else {
+            const float s = (strategy_ && strategy_->get_model().get_scene_scale() > 1.0e-3f)
+                                ? strategy_->get_model().get_scene_scale()
+                                : 2.0f;
+            d_lo = std::max(0.05f, 0.05f * s);
+            d_hi = std::max(d_lo * 4.0f, 3.0f * s);
+        }
+        global_depth_log_lo_ = std::log(d_lo);
+        global_depth_log_hi_ = std::log(d_hi);
+        global_depth_max_d_ = d_hi;
+        global_depth_bounds_ready_ = true;
+        LOG_INFO("Camera active-light global depth range: [{:.2f}m, {:.2f}m] ({})",
+                 d_lo, d_hi, used_metric ? "metric_anchors" : "scene_scale");
     }
 
     std::expected<void, std::string> Trainer::initialize_normal_bilateral_grid() {
@@ -300,10 +435,17 @@ namespace lfs::training {
             config.warmup_steps = params_.optimization.ppisp_warmup_steps;
             const bool exposure_correction = params_.optimization.use_exposure_correction;
             if (exposure_correction) {
-                config.use_adagrad = true;
-                config.lr = params_.optimization.ppisp_adagrad_lr;
+                const int n_frames = std::max(1, static_cast<int>(train_dataset_->get_cameras().size()));
+                const double v_est = std::max(
+                    8.0, static_cast<double>(std::max(1, get_total_iterations())) / static_cast<double>(n_frames));
+                config.use_adagrad = false;
+                config.direct_frame_lr = true;
+                config.beta1 = 0.7;
+                config.beta2 = 0.85;
+                config.eps = 1e-4;
+                config.lr = std::clamp(0.15 * (50.0 / v_est), 0.02, 0.25);
                 config.warmup_steps = 0;
-                config.final_lr_factor = 0.1;
+                config.final_lr_factor = 0.05;
                 config.train_crf = false;
                 config.train_vignetting = false;
                 config.exposure_mean = 0.0f;
@@ -335,7 +477,7 @@ namespace lfs::training {
 
             LOG_INFO("PPISP initialized: {} cameras (physical), {} frames, {}, lr={:.2e}, warmup={}, train_crf={}, train_vig={}",
                      ppisp_->num_cameras(), ppisp_->num_frames(),
-                     config.use_adagrad ? "AdaGrad" : "Adam",
+                     config.use_adagrad ? "AdaGrad" : (config.direct_frame_lr ? "PerFrameAdam" : "Adam"),
                      config.lr,
                      config.warmup_steps, config.train_crf, config.train_vignetting);
 

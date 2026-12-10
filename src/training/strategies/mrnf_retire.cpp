@@ -11,6 +11,7 @@
 #include "kernels/mrnf_kernels.hpp"
 #include "mrnf.hpp"
 #include "strategy_utils.hpp"
+#include "training/dataset.hpp"
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -39,6 +40,23 @@ namespace lfs::training {
 
     bool MRNF::peak_rows_on() const {
         return _params && !_topology_frozen;
+    }
+
+    double MRNF::peak_half_life_steps() const {
+        constexpr double kBaseHalfLife = static_cast<double>(MRNF_PEAK_HALF_LIFE_STEPS);
+        if (_views && _views->size() > 0) {
+            return std::max(kBaseHalfLife, 0.75 * static_cast<double>(_views->size()));
+        }
+        return kBaseHalfLife;
+    }
+
+    int MRNF::min_retire_iter() const {
+        if (_params && _views && _views->size() > 1000) {
+            const int half_epoch = static_cast<int>(_views->size() / 2);
+            const int quarter_grow = static_cast<int>(_params->grow_until_iter) / 4;
+            return std::max(0, std::min(half_epoch, quarter_grow));
+        }
+        return 0;
     }
 
     void MRNF::flush_blend_peak_scale() {
@@ -88,16 +106,17 @@ namespace lfs::training {
     }
 
     // After the backward: folds the step's peak into the running peak, which halves every
-    // MRNF_PEAK_HALF_LIFE_STEPS, and counts the step as a render where the splat was seen.
+    // peak_half_life_steps(), and counts the step as a render where the splat was seen.
     void MRNF::fold_blend_peak(const bool clear_step_peak) {
         flush_blend_peak_scale();
         const size_t n = static_cast<size_t>(_splat_data->size());
         if (n == 0 || _blend_peak.numel() != n || _step_blend_peak.numel() != n || _renders.numel() != n) {
             return;
         }
+        const float decay = static_cast<float>(std::pow(0.5, 1.0 / peak_half_life_steps()));
         mrnf_strategy::launch_blend_peak_update(_step_blend_peak.ptr<float>(), _blend_peak.ptr<float>(),
                                                 _renders.ptr<float>(),
-                                                std::pow(0.5f, 1.0f / MRNF_PEAK_HALF_LIFE_STEPS), n, nullptr,
+                                                decay, n, nullptr,
                                                 _params->gut && _params->opacity_decay_rendered_only
                                                     ? _rendered_count.ptr<float>()
                                                     : nullptr,
@@ -129,7 +148,7 @@ namespace lfs::training {
         using namespace lfs::core;
         const size_t n = static_cast<size_t>(_splat_data->size());
         const size_t active = active_count();
-        if (_retire_first_iter < 0 && at_cap(active)) {
+        if (_retire_first_iter < 0 && at_cap(active) && iter >= min_retire_iter()) {
             _retire_first_iter = iter;
         }
         const size_t natural = prune_mask.count_nonzero();

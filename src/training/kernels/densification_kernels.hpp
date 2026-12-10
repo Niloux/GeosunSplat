@@ -174,13 +174,39 @@ namespace lfs::training::kernels {
         cudaStream_t stream,
         const int32_t* vis_gids = nullptr);
 
-    /// Subtract min(log(share/limit), log(1.5)) from the longest log-scale axis
-    /// when share > limit. The other two axes are left unchanged.
+    /// Accumulate angular screen share for near-camera or wide-angle front-hemisphere
+    /// splats culled by GUT unscented sigma-point projection so giant close splats
+    /// cannot evade max_screen_share enforcement.
+    void launch_accumulate_culled_front_screen_share(
+        const float* means,
+        const float* log_scales,
+        const float* raw_opacities,
+        const float* quats,
+        const float* viewmat,
+        const float* cam_pos,
+        bool is_fisheye_or_wide,
+        float tan_half_fov_x,
+        float tan_half_fov_y,
+        float limit,
+        float* shares,
+        size_t n,
+        cudaStream_t stream = nullptr);
+
+    /// Clamp axes exceeding max_log - min(log(share/limit), log(2.0)) when share > limit,
+    /// shrinking both major axes on flat 2D pancakes while leaving thinner axes unchanged.
     void launch_clip_log_scale_by_screen_share(
         float* log_scales, // [N, 3]
         const float* max_share,
         const bool* frozen_mask,
         size_t frozen_n,
+        float limit,
+        size_t n,
+        cudaStream_t stream = nullptr);
+
+    /// Retain 0.5x residual max_share for severely oversized splats (> 2*limit) across
+    /// refine windows while clearing resolved entries to 0.
+    void launch_decay_screen_share_after_clip(
+        float* max_share,
         float limit,
         size_t n,
         cudaStream_t stream = nullptr);

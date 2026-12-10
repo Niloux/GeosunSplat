@@ -304,12 +304,39 @@ namespace lfs::training {
                             !cropbox_->inverse &&
                             step_params.mask_mode == lfs::core::param::MaskMode::SegmentAndIgnore &&
                             (cam->has_mask() || (step_params.use_alpha_as_mask && cam->has_alpha()));
-                        const uint8_t* unrendered_exclude_mask = nullptr;
-                        if (keep_unrendered_in_roi && skybox_sky_like_kept_valid_ &&
-                            skybox_sky_like_kept_mask_.is_valid() &&
-                            skybox_sky_like_kept_mask_.shape() == roi_shape) {
-                            skybox_sky_like_kept_mask_.sync_to_stream(roi_stream);
-                            unrendered_exclude_mask = skybox_sky_like_kept_mask_.ptr<uint8_t>();
+                        const uint8_t* unrendered_solid_u8 = nullptr;
+                        const float* unrendered_solid_f32 = nullptr;
+                        bool solid_mask_is_band = false;
+                        lfs::core::Tensor roi_solid_mask_contig;
+                        if (keep_unrendered_in_roi) {
+                            if (mask_solid_band_authored_ && ctx.skybox_mask &&
+                                ctx.skybox_mask->mask.is_valid() && ctx.skybox_mask->mask.numel() > 0 &&
+                                ctx.skybox_mask->mask.device() == lfs::core::Device::CUDA) {
+                                lfs::core::Tensor m2d =
+                                    (ctx.skybox_mask->mask.ndim() == 3 && ctx.skybox_mask->mask.shape()[0] == 1)
+                                        ? ctx.skybox_mask->mask.squeeze(0)
+                                        : ctx.skybox_mask->mask;
+                                if (m2d.ndim() == 2 && m2d.shape() == roi_shape) {
+                                    roi_solid_mask_contig = m2d.is_contiguous() ? m2d : m2d.contiguous();
+                                    roi_solid_mask_contig.sync_to_stream(roi_stream);
+                                    if (roi_solid_mask_contig.dtype() == lfs::core::DataType::Float32) {
+                                        unrendered_solid_f32 = roi_solid_mask_contig.ptr<float>();
+                                        solid_mask_is_band = true;
+                                    } else if (roi_solid_mask_contig.dtype() == lfs::core::DataType::UInt8 ||
+                                               roi_solid_mask_contig.dtype() == lfs::core::DataType::Bool) {
+                                        unrendered_solid_u8 = roi_solid_mask_contig.ptr<uint8_t>();
+                                        solid_mask_is_band = true;
+                                    }
+                                }
+                            } else if (!mask_solid_band_authored_ && legacy_solid_mask_.is_valid() &&
+                                       legacy_solid_mask_.device() == lfs::core::Device::CUDA &&
+                                       legacy_solid_mask_.dtype() == lfs::core::DataType::UInt8 &&
+                                       legacy_solid_mask_.is_contiguous() &&
+                                       legacy_solid_mask_.shape() == roi_shape) {
+                                legacy_solid_mask_.sync_to_stream(roi_stream);
+                                unrendered_solid_u8 = legacy_solid_mask_.ptr<uint8_t>();
+                                solid_mask_is_band = false;
+                            }
                         }
                         const auto launch_roi_map = [&](const float outside_weight, lfs::core::Tensor& map) {
                             if (!map.is_valid() || map.shape() != roi_shape)
@@ -337,7 +364,9 @@ namespace lfs::training {
                                 map.ptr<float>(),
                                 roi_stream,
                                 keep_unrendered_in_roi,
-                                unrendered_exclude_mask);
+                                unrendered_solid_u8,
+                                unrendered_solid_f32,
+                                solid_mask_is_band);
                             map.sync_to_stream(lfs::core::getCurrentCUDAStream());
                         };
                         const bool roi_surface_applied = roi_loss_weighting && roi_surface;
@@ -525,6 +554,16 @@ namespace lfs::training {
                                     const auto& sky_up = skybox_->up_axis();
                                     const auto sky_e1 = skybox_->sky_frame_e1();
                                     const auto sky_e2 = skybox_->sky_frame_e2();
+                                    const bool use_cube = skybox_->cubemap_res() > 0 &&
+                                                          !skybox_->is_closed_black() &&
+                                                          skybox_->cubemap_values().is_valid();
+                                    const float* cubemap_ptr = nullptr;
+                                    int cubemap_res = 0;
+                                    if (use_cube) {
+                                        skybox_->cubemap_values().sync_to_stream(stream);
+                                        cubemap_ptr = skybox_->cubemap_values().ptr<float>();
+                                        cubemap_res = skybox_->cubemap_res();
+                                    }
                                     sky_reg = {
                                         .means = model.means().ptr<float>(),
                                         .sh0 = sh0.ptr<float>(),
@@ -532,6 +571,8 @@ namespace lfs::training {
                                         .cam_position = cam->cam_position_ptr(),
                                         .sky_sh_coeffs = skybox_->values().ptr<float>(),
                                         .sky_sh_degree = skybox_->degree(),
+                                        .sky_cubemap = cubemap_ptr,
+                                        .sky_cubemap_res = cubemap_res,
                                         .sky_up_x = sky_up[0],
                                         .sky_up_y = sky_up[1],
                                         .sky_up_z = sky_up[2],
@@ -689,6 +730,36 @@ namespace lfs::training {
                             cam->uid(), step_params.normal_bilateral_grid_tv_weight, normal_grid_stream);
                     }
 
+                    if (!in_popspa && camera_light_grid_ && step_params.use_exposure_correction) {
+                        const int cam_light_slot = camera_light_slot_for(cam->camera_id());
+                        if (cam_light_slot >= 0) {
+                            current_phase = StepPhase::OptimizerCommit;
+                            LFS_VRAM_SCOPE("train.camera_light_grid.step");
+                            const float cam_tv_weight = 0.5f * step_params.tv_loss_weight;
+                            auto cam_tv_loss = camera_light_grid_->tv_loss_gpu(cam_light_slot) * cam_tv_weight;
+                            loss_tensor_gpu = loss_tensor_gpu + cam_tv_loss;
+                            accum_term(loss_breakdown.tv_reg, cam_tv_loss);
+                            camera_light_grid_->step_image(cam_light_slot, cam_tv_weight);
+                            camera_light_grid_->anchor_mid_depth_gauge(cam_light_slot);
+                            ++mutation_epoch_;
+                            persistent_commit = true;
+                        }
+                    }
+
+                    if (!in_popspa && camera_veiling_glare_ && step_params.use_exposure_correction &&
+                        iter >= camera_veiling_glare_start_iter()) {
+                        const int cam_light_slot = camera_light_slot_for(cam->camera_id());
+                        if (cam_light_slot >= 0) {
+                            current_phase = StepPhase::OptimizerCommit;
+                            LFS_VRAM_SCOPE("train.camera_veiling_glare.step");
+                            auto glare_reg_loss = camera_veiling_glare_->step_camera(cam_light_slot);
+                            loss_tensor_gpu = loss_tensor_gpu + glare_reg_loss;
+                            accum_term(loss_breakdown.tv_reg, glare_reg_loss);
+                            ++mutation_epoch_;
+                            persistent_commit = true;
+                        }
+                    }
+
                     if (!in_popspa && bilateral_grid_ && step_params.bilateral_grid_active()) {
                         const bool grid_active_this_iter =
                             !step_params.use_exposure_correction ||
@@ -748,6 +819,10 @@ namespace lfs::training {
                         ppisp_->zero_grad();
                     if (bilateral_grid_)
                         bilateral_grid_->zero_grad();
+                    if (camera_light_grid_)
+                        camera_light_grid_->zero_grad();
+                    if (camera_veiling_glare_)
+                        camera_veiling_glare_->zero_grad();
                 }
 
                 // Loss readback at intervals, async: enqueue the D2H into the
@@ -943,8 +1018,14 @@ namespace lfs::training {
                         if (ppisp_ && step_params.ppisp_active() && ppisp_->isFinalized()) {
                             ppisp_->log_eval_diagnostics();
                         }
+                        if (camera_light_grid_ && step_params.use_exposure_correction) {
+                            camera_light_grid_->log_eval_diagnostics("CameraLightGrid");
+                        }
+                        if (camera_veiling_glare_ && step_params.use_exposure_correction) {
+                            camera_veiling_glare_->log_eval_diagnostics();
+                        }
                         if (bilateral_grid_ && step_params.bilateral_grid_active()) {
-                            bilateral_grid_->log_eval_diagnostics();
+                            bilateral_grid_->log_eval_diagnostics("BilateralGrid");
                         }
                         if (!metrics.cancelled)
                             latest_evaluation_ = std::move(metrics);

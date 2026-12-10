@@ -47,8 +47,10 @@ namespace lfs::core {
         bool normalize_mask = false);
 
     // Nearest-neighbor resize for discrete 2D label masks [H, W] (uint8 or float32).
-    // When suppress_mixed_sky_keep is true, downsampled blocks mixing sky (128..250)
-    // and keep (>250) pixels are downgraded to Ignore (0.0f) for SegmentAndIgnore masks.
+    // When suppress_mixed_sky_keep is true, downsampled blocks mixing keep (>160)
+    // and sky (128..160) without ignore (<128) — or mixing solid (>224) and transition
+    // (161..224) — are mapped to Transition Keep (192/255), while blocks mixing ignore,
+    // keep, and sky are downgraded to Ignore (0.0f) for SegmentAndIgnore masks.
     LFS_CORE_API Tensor resize_mask_nearest(
         const Tensor& input,
         int output_h,

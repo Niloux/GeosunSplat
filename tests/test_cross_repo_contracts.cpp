@@ -86,7 +86,8 @@ namespace {
                    lfs::io::SceneBundle::kFlagHasRollingShutter |
                    lfs::io::SceneBundle::kFlagRsReadoutRows |
                    lfs::io::SceneBundle::kFlagHasBlurWeights |
-                   lfs::io::SceneBundle::kFlagHasSupervision;
+                   lfs::io::SceneBundle::kFlagHasSupervision |
+                   lfs::io::SceneBundle::kFlagHasSolidMaskBand;
         in.geom_point_count = 3500000;
         in.registered_images = 12;
         in.selected_images = 10;

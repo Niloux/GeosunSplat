@@ -40,6 +40,9 @@ namespace lfs::training {
         double warmup_start_factor = 0.01;
         double final_lr_factor = 0.01;
         bool use_adagrad = false;
+        bool per_image_adam = false;
+        bool charbonnier_tv = false;
+        float zero_prior_weight = 0.0f;
     };
 
     /// Bilateral grid for per-image appearance modeling with fused Adam optimizer
@@ -53,16 +56,23 @@ namespace lfs::training {
                           BilateralGridParameterization::Affine);
 
         /// Forward pass: apply color correction
-        lfs::core::Tensor apply(const lfs::core::Tensor& rgb, int image_idx);
+        lfs::core::Tensor apply(const lfs::core::Tensor& rgb, int image_idx,
+                                const lfs::core::Tensor& guidance = {});
         /// Forward pass that overwrites the contiguous rgb with its corrected colors.
-        void apply_in_place(lfs::core::Tensor& rgb, int image_idx);
+        void apply_in_place(lfs::core::Tensor& rgb, int image_idx,
+                            const lfs::core::Tensor& guidance = {});
 
         /// Backward pass: accumulate gradients (call optimizer_step after all backward calls)
         lfs::core::Tensor backward(const lfs::core::Tensor& rgb,
                                    const lfs::core::Tensor& grad_output,
-                                   int image_idx);
+                                   int image_idx,
+                                   const lfs::core::Tensor& guidance = {});
         /// Backward pass that overwrites the contiguous grad with the gradient with respect to rgb.
-        void backward_in_place(const lfs::core::Tensor& rgb, lfs::core::Tensor& grad, int image_idx);
+        void backward_in_place(const lfs::core::Tensor& rgb, lfs::core::Tensor& grad, int image_idx,
+                               const lfs::core::Tensor& guidance = {});
+        /// Backward pass computing only dL/drgb without accumulating into slice_grad_.
+        void backward_rgb_only_in_place(const lfs::core::Tensor& rgb, lfs::core::Tensor& grad, int image_idx,
+                                        const lfs::core::Tensor& guidance = {});
 
         /// Compute TV loss for regularization (returns GPU tensor for async accumulation)
         lfs::core::Tensor tv_loss_gpu();
@@ -90,9 +100,10 @@ namespace lfs::training {
         /// per_image==true: mean over (L, H, W) written in place.
         void project_mean(bool per_image);
         void project_image(int image_idx);
+        void anchor_mid_depth_gauge(int image_idx);
 
         [[nodiscard]] float max_abs_channel_mean_deviation() const;
-        void log_eval_diagnostics() const;
+        void log_eval_diagnostics(const char* label = "BilateralGrid") const;
 
         // Accessors
         int grid_width() const { return grid_width_; }
@@ -119,11 +130,14 @@ namespace lfs::training {
         void adopt_checkpoint_state(BilateralGrid& loaded);
 
     private:
-        void apply_into(const lfs::core::Tensor& rgb, lfs::core::Tensor& output, int image_idx);
+        void apply_into(const lfs::core::Tensor& rgb, lfs::core::Tensor& output, int image_idx,
+                        const lfs::core::Tensor& guidance);
         void backward_into(const lfs::core::Tensor& rgb,
                            const lfs::core::Tensor& grad_output,
                            lfs::core::Tensor& grad_rgb,
-                           int image_idx);
+                           int image_idx,
+                           const lfs::core::Tensor& guidance,
+                           bool accumulate_grid_grad = true);
         void compute_bias_corrections(float& bc1_rcp, float& bc2_sqrt_rcp) const {
             const double bc1 = 1.0 - std::pow(config_.beta1, step_ + 1);
             const double bc2 = 1.0 - std::pow(config_.beta2, step_ + 1);
@@ -180,6 +194,7 @@ namespace lfs::training {
         Config config_;
         int64_t step_ = 0;
         std::vector<int64_t> last_step_;
+        std::vector<int64_t> image_steps_;
         double current_lr_;
         double initial_lr_;
         int total_iterations_;

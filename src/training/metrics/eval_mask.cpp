@@ -128,7 +128,9 @@ namespace lfs::training {
         }
         if (mask.dtype() == lfs::core::DataType::UInt8 ||
             mask.dtype() == lfs::core::DataType::Bool) {
-            return mask.gt(250).to(lfs::core::DataType::UInt8).contiguous();
+            return mask.gt(lfs::training::kernels::kMaskKeepByteMin)
+                .to(lfs::core::DataType::UInt8)
+                .contiguous();
         }
         return mask.gt(lfs::training::kernels::kMaskKeepMin)
             .to(lfs::core::DataType::UInt8)

@@ -177,6 +177,7 @@ namespace lfs::training {
         // projected sizes while the strategy defers scale shrinkage.
         void set_collect_projected_screen_share(bool enabled) noexcept { collect_projected_screen_share_ = enabled; }
         [[nodiscard]] bool collect_projected_screen_share() const noexcept { return collect_projected_screen_share_; }
+        [[nodiscard]] float screen_share_limit() const noexcept { return screen_share_limit_; }
         [[nodiscard]] bool per_splat_mean_step() const noexcept { return per_splat_mean_step_; }
         [[nodiscard]] const bool* mean_step_far_mask() const noexcept {
             return mean_step_far_mask_;

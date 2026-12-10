@@ -95,28 +95,43 @@ namespace {
             const int x1 = min(max(static_cast<int>(ceilf(static_cast<float>(x + 1) * scale_x)), x0 + 1), sw);
             const int y0 = min(max(static_cast<int>(floorf(static_cast<float>(y) * scale_y)), 0), sh - 1);
             const int y1 = min(max(static_cast<int>(ceilf(static_cast<float>(y + 1) * scale_y)), y0 + 1), sh);
-            bool has_keep = false;
+            bool has_ignore = false;
             bool has_sky = false;
+            bool has_transition = false;
+            bool has_solid = false;
             for (int py = y0; py < y1; ++py) {
                 const size_t row = static_cast<size_t>(py) * static_cast<size_t>(sw);
                 for (int px = x0; px < x1; ++px) {
                     const T v = src[row + static_cast<size_t>(px)];
                     if constexpr (std::is_same_v<T, uint8_t>) {
-                        if (v > 250)
-                            has_keep = true;
+                        if (v > 224)
+                            has_solid = true;
+                        else if (v > 160)
+                            has_transition = true;
                         else if (v >= 128)
                             has_sky = true;
+                        else
+                            has_ignore = true;
                     } else {
-                        if (v > (250.5f / 255.0f))
-                            has_keep = true;
+                        if (v > (224.5f / 255.0f))
+                            has_solid = true;
+                        else if (v > (160.5f / 255.0f))
+                            has_transition = true;
                         else if (v >= (127.5f / 255.0f))
                             has_sky = true;
-                    }
-                    if (has_keep && has_sky) {
-                        dst[dst_idx] = 0.0f;
-                        return;
+                        else
+                            has_ignore = true;
                     }
                 }
+            }
+            const bool has_keep = has_transition || has_solid;
+            if (has_ignore && has_keep && has_sky) {
+                dst[dst_idx] = 0.0f;
+                return;
+            }
+            if (!has_ignore && ((has_keep && has_sky) || (has_solid && has_transition))) {
+                dst[dst_idx] = 192.0f / 255.0f;
+                return;
             }
         }
         const int sx = min(max(static_cast<int>(floorf((static_cast<float>(x) + 0.5f) * static_cast<float>(sw) / static_cast<float>(dw))), 0), sw - 1);

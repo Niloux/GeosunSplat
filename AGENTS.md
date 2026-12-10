@@ -5,15 +5,15 @@ This repository holds `GeosunSplat`, a native C++23/CUDA 3D Gaussian Splatting t
 ## Targets & Architecture
 
 - **`GeosunSplat.exe`** (Windows) / **`GeosunSplat`** (Linux) (`src/app/`, optional `src/gui/`): Unified desktop trainer & viewer and headless CLI executable. Built with `-DGSPLAT_ENABLE_GUI=ON` on Windows for the Win32 + Direct3D 11 + Dear ImGui + ImPlot GUI (`gsplat_gui`) using CUDA-D3D11 interop directly with the CUDA/gsplat rasterizer (`gsplat_raster_backend`), or with `-DGSPLAT_ENABLE_GUI=OFF` for a headless-only build (zero GUI dependencies).
-- **Workflow & Runtime Paths**: Direct `dataset (+ trainer.json) -> output (.ply / .sog / .resume)` workflow with no `.licht` project files and no global user directory (`%USERPROFILE%/.lichtfeld` removed). Logs resolve via `--log-file` -> `GSPLAT_LOG_DIR` -> `<output>/logs` -> `<exe_dir>/logs` -> console-only fallback.
+- **Workflow & Runtime Paths**: Direct `dataset (scene.dat + built-in tuned defaults, with optional --config JSON override) -> output (.ply / .sog / .resume)` workflow with no `.licht` project files and no global user directory (`%USERPROFILE%/.lichtfeld` removed). Logs resolve via `--log-file` -> `GSPLAT_LOG_DIR` -> `<output>/logs` -> `<exe_dir>/logs` -> console-only fallback.
 
 ## Module Map
 
-- `src/app/`: Unified executable entrypoint (`GeosunSplat`), CLI parser, runtime context, training session, and headless runner (`gsplat_app`).
+- `src/app/`: Unified executable entrypoint (`GeosunSplat`), CLI parser, multi-GPU selection (`--gpu` / `GSPLAT_GPU_DEVICE`), runtime context, training session, and headless runner (`gsplat_app`).
 - `src/gui/`: Win32/D3D11 host, Graphite Neutral theme, Spirula-style navigation camera, live training session, searchable parameters panel, and ImageCompare view (`gsplat_gui`, built when `GSPLAT_ENABLE_GUI=ON`).
 - `src/training/`: Trainer loop, strategies (`mrnf`, `mcmc`), losses, PPISP, CropBox mask, metrics (PSNR/SSIM/LPIPS), and exporters (PLY/SOG/checkpoint) (`gsplat_training`, `gsplat_training_kernels`, `gsplat_adam_cuda`, `gsplat_depth_anchor`, `gsplat_raster_backend`).
 - `src/io/`: Dataset loaders, nvImageCodec pipelined loader, checkpoints, PLY/SOG I/O (`gsplat_io`, `gsplat_io_cuda`).
-- `src/core/`: Tensor runtime, CUDA kernels, memory arena, LPIPS evaluation kernels, parameters, logger, runtime path resolution, crash handler (`gsplat_core`, `gsplat_core_cuda`, `gsplat_tensor_kernels`, `gsplat_nn_kernels`, `gsplat_logger`, `gsplat_event_bridge`).
+- `src/core/`: Tensor runtime, CUDA kernels, memory arena, LPIPS evaluation kernels, parameters, logger, runtime path resolution, crash handler (`gsplat_core`, `gsplat_core_cuda`, `gsplat_tensor_kernels`, `gsplat_nn_kernels`, `gsplat_logger`).
 - `src/geometry/`: `EuclideanTransform`, `BoundingBox`, and geometry utilities (`gsplat_geometry`).
 - `src/diagnostics/`: Structured diagnostic reporting (`gsplat_diagnostics`).
 - `cmake/vcpkg-overlays/`: Vendored vcpkg overlay ports referenced by `vcpkg-configuration.json`.

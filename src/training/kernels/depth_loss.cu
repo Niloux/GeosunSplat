@@ -1010,6 +1010,15 @@ namespace lfs::training::kernels {
         constexpr float kFreeSpaceAbsMarginM = 0.10f;
         constexpr float kFreeSpaceRelMargin = 0.06f;
         constexpr float kFreeSpaceMinLimitM = 0.15f;
+        constexpr float kFreeSpaceGrossRelRatio = 0.65f;
+        constexpr float kFreeSpaceGrossAbsGapM = 0.35f;
+        constexpr float kFreeSpaceMacroRelRatio = 0.75f;
+        constexpr float kFreeSpaceMacroAbsGapM = 0.85f;
+        constexpr float kFreeSpaceSmoothPatchRel = 0.25f;
+        constexpr float kFreeSpaceGrossAbsMarginM = 0.25f;
+        constexpr float kFreeSpaceGrossRelMargin = 0.15f;
+        constexpr float kFreeSpaceGrossWeightScale = 2.5f;
+        constexpr int kFreeSpaceCrossRadius = 5;
 
         __device__ __forceinline__ float deadband_huber_val(
             const float r,
@@ -1341,6 +1350,7 @@ namespace lfs::training::kernels {
             if (w > 0.0f && a > 0.0f && base_weight > 0.0f &&
                 x >= 2 && x + 2 < width && y >= 2 && y + 2 < height) {
                 float d_min = 1.0e30f;
+                float d_max = 0.0f;
                 bool all_valid = true;
                 for (int dy = -2; dy <= 2 && all_valid; ++dy) {
                     const int ny = y + dy;
@@ -1356,6 +1366,7 @@ namespace lfs::training::kernels {
                             break;
                         }
                         d_min = fminf(d_min, dn);
+                        d_max = fmaxf(d_max, dn);
                     }
                 }
                 if (all_valid) {
@@ -1364,18 +1375,56 @@ namespace lfs::training::kernels {
                     if constexpr (HasRayGrid) {
                         ray_len = ray_grid.ray_length(x, y);
                     }
+                    bool gross_air_violation = false;
+                    float d_med = 0.0f;
+                    bool has_d_med = false;
                     if (median_depth) {
-                        float d_med = median_depth[idx];
-                        if (d_med > kFreeSpaceMinLimitM && isfinite(d_med)) {
+                        const auto load_med_ray = [&](const int nx, const int ny, float& out) -> bool {
+                            float dm = median_depth[static_cast<size_t>(ny) * width + nx];
+                            if (!(dm > kFreeSpaceMinLimitM) || !isfinite(dm)) {
+                                return false;
+                            }
                             if constexpr (HasRayGrid) {
-                                if (ray_len > 0.0f) {
-                                    d_med *= ray_len;
+                                const float rl = ray_grid.ray_length(nx, ny);
+                                if (rl > 0.0f) {
+                                    dm *= rl;
                                 }
                             }
-                            d_ref = fminf(d_ref, d_med);
+                            out = dm;
+                            return true;
+                        };
+                        const auto is_gross_depth_gap = [&](const float dm) -> bool {
+                            const float gap = d_min - dm;
+                            return (dm < kFreeSpaceGrossRelRatio * d_min && gap > kFreeSpaceGrossAbsGapM) ||
+                                   (dm < kFreeSpaceMacroRelRatio * d_min && gap > kFreeSpaceMacroAbsGapM);
+                        };
+                        const auto is_gross_violation = [&](const int nx, const int ny) -> bool {
+                            float dm = 0.0f;
+                            return load_med_ray(nx, ny, dm) && is_gross_depth_gap(dm);
+                        };
+                        has_d_med = load_med_ray(x, y, d_med);
+                        const bool smooth_patch = (d_max - d_min) <= kFreeSpaceSmoothPatchRel * d_min;
+                        if (has_d_med && smooth_patch && is_gross_depth_gap(d_med) &&
+                            x >= kFreeSpaceCrossRadius && x + kFreeSpaceCrossRadius < width &&
+                            y >= kFreeSpaceCrossRadius && y + kFreeSpaceCrossRadius < height) {
+                            gross_air_violation =
+                                is_gross_violation(x - kFreeSpaceCrossRadius, y) &&
+                                is_gross_violation(x + kFreeSpaceCrossRadius, y) &&
+                                is_gross_violation(x, y - kFreeSpaceCrossRadius) &&
+                                is_gross_violation(x, y + kFreeSpaceCrossRadius);
                         }
                     }
-                    float d_free = d_ref - fmaxf(kFreeSpaceAbsMarginM, kFreeSpaceRelMargin * d_ref);
+                    float d_free = 0.0f;
+                    float w_scale = 1.0f;
+                    if (gross_air_violation) {
+                        d_free = d_min - fmaxf(kFreeSpaceGrossAbsMarginM, kFreeSpaceGrossRelMargin * d_min);
+                        w_scale = kFreeSpaceGrossWeightScale;
+                    } else {
+                        if (has_d_med) {
+                            d_ref = fminf(d_ref, d_med);
+                        }
+                        d_free = d_ref - fmaxf(kFreeSpaceAbsMarginM, kFreeSpaceRelMargin * d_ref);
+                    }
                     if constexpr (HasRayGrid) {
                         if (ray_len > 0.0f) {
                             d_free /= ray_len;
@@ -1383,7 +1432,7 @@ namespace lfs::training::kernels {
                     }
                     if (d_free > kFreeSpaceMinLimitM) {
                         limit_out = d_free;
-                        weight_out = base_weight * w;
+                        weight_out = base_weight * w * w_scale;
                     }
                 }
             }

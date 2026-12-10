@@ -379,6 +379,104 @@ namespace {
         }
     }
 
+    TEST(MicroSceneE2E, ClosedBlackIndoorAppliesSolidAlphaBarrier) {
+        ASSERT_TRUE(lfs::core::select_cuda_device(std::nullopt, 0).has_value());
+        lfs::app::install_image_loader(/*use_cpu_memory=*/true);
+
+        ScopedTempDir root("closed_black_solid_barrier");
+        const fs::path dataset_dir = root.path / "dataset";
+        const fs::path out_dir = root.path / "out";
+        std::error_code ec;
+        fs::create_directories(dataset_dir / "masks", ec);
+        fs::create_directories(out_dir, ec);
+        build_synthetic_colmap_dataset(dataset_dir);
+
+        constexpr int kW = 64;
+        constexpr int kH = 64;
+        constexpr int kBorder = 4;
+        constexpr int kNumViews = 6;
+        std::vector<uint8_t> mask_pixels(static_cast<size_t>(kW * kH), 255);
+        for (int y = 0; y < kH; ++y) {
+            for (int x = 0; x < kW; ++x) {
+                if (x < kBorder || x >= kW - kBorder || y < kBorder || y >= kH - kBorder)
+                    mask_pixels[static_cast<size_t>(y * kW + x)] = 0;
+            }
+        }
+        for (int v = 0; v < kNumViews; ++v) {
+            const fs::path mask_path = dataset_dir / "masks" / std::format("{:04d}.png", v);
+            ASSERT_TRUE(lfs::core::save_png(mask_path, mask_pixels.data(), kW, kH, 1, 8, 1));
+        }
+
+        {
+            auto bundle = lfs::io::read_scene_bundle(dataset_dir / "scene.dat");
+            ASSERT_TRUE(bundle.has_value()) << bundle.error();
+            bundle->flags = lfs::io::SceneBundle::kFlagHasMasks |
+                            lfs::io::SceneBundle::kFlagHasSolidMaskBand;
+            ASSERT_TRUE(lfs::io::write_scene_bundle(dataset_dir / "scene.dat", *bundle).has_value());
+        }
+
+        const auto loaded_bundle = lfs::io::read_scene_bundle_cached(dataset_dir / "scene.dat");
+        ASSERT_TRUE(loaded_bundle.has_value()) << loaded_bundle.error();
+
+        lfs::core::param::TrainingParameters params = lfs::app::default_training_parameters();
+        params.dataset.data_path = dataset_dir;
+        params.dataset.output_path = out_dir;
+        params.dataset.output_path_explicit = true;
+        params.dataset.images = "images";
+
+        lfs::io::ScenePolicyOptions policy_opts;
+        policy_opts.explicit_iterations = 10;
+        policy_opts.explicit_max_cap = 2000;
+        ASSERT_TRUE(lfs::io::apply_scene_bundle_policy(params, **loaded_bundle, policy_opts).has_value());
+
+        params.dataset.resize_factor = 1;
+        params.optimization.bg_mode = lfs::core::param::BackgroundMode::Skybox;
+        params.optimization.mask_mode = lfs::core::param::MaskMode::SegmentAndIgnore;
+        params.optimization.mask_opacity_penalty_weight = 1.0f;
+        params.optimization.use_error_map = true;
+        params.optimization.iterations = 10;
+        params.optimization.max_cap = 2000;
+        params.optimization.start_refine = 5;
+        params.optimization.stop_refine = 8;
+        params.optimization.refine_every = 2;
+        params.optimization.enable_eval = false;
+        params.optimization.headless = true;
+        params.optimization.use_bilateral_grid = false;
+        params.optimization.use_ppisp = false;
+        params.optimization.use_exposure_correction = false;
+        ASSERT_TRUE(lfs::app::normalize_loaded_training_parameters(params, /*apply_step_scaling=*/false).has_value());
+
+        lfs::core::Scene scene;
+        const auto load_res = lfs::training::loadTrainingDataIntoScene(params, scene);
+        ASSERT_TRUE(load_res.has_value()) << load_res.error();
+        const auto init_model = lfs::training::initializeTrainingModel(params, scene);
+        ASSERT_TRUE(init_model.has_value()) << init_model.error();
+
+        lfs::training::Trainer trainer(scene);
+        const auto init_res = trainer.initialize(params);
+        ASSERT_TRUE(init_res.has_value()) << init_res.error();
+        ASSERT_NE(trainer.getSkybox(), nullptr);
+        EXPECT_TRUE(trainer.getSkybox()->is_closed_black());
+
+        const auto status = trainer.train();
+        ASSERT_TRUE(status.has_value()) << status.error().detail();
+        EXPECT_EQ(trainer.get_current_iteration(), 10);
+        EXPECT_TRUE(std::isfinite(trainer.get_current_loss()));
+        trainer.shutdown();
+
+        std::ifstream diag_in(out_dir / "train_diagnostics.jsonl");
+        ASSERT_TRUE(diag_in.good());
+        std::string line, last_line;
+        while (std::getline(diag_in, line)) {
+            if (!line.empty())
+                last_line = std::move(line);
+        }
+        ASSERT_FALSE(last_line.empty());
+        const auto row = nlohmann::json::parse(last_line);
+        ASSERT_TRUE(row.contains("mask_reg"));
+        EXPECT_GT(row["mask_reg"].get<double>(), 1e-4);
+    }
+
     TEST(MicroSceneE2E, StandardAndDeliveryPolicyAndStepParity) {
         ScopedTempDir root("policy_parity");
         const fs::path data_dir = root.path / "dataset";

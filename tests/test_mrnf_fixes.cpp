@@ -2,9 +2,11 @@
  *
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
+#include "core/camera.hpp"
 #include "core/parameters.hpp"
 #include "core/splat_data.hpp"
 #include "core/tensor.hpp"
+#include "training/dataset.hpp"
 #include "training/strategies/mrnf.hpp"
 
 #include <cuda_runtime.h>
@@ -145,4 +147,49 @@ TEST(MRNFStrategyTest, GrowthExchangeAndEdgeNormalization) {
     EXPECT_GT(scores[3], scores[1]);
     EXPECT_GT(scores[0], 5.0f * scores[1]);
     EXPECT_GT(scores[0], 5.0f * scores[2]);
+}
+
+TEST(MRNFStrategyTest, LargeViewCountScalesPeakHalfLifeAndDelaysRetirement) {
+    using namespace lfs::core;
+    auto splats = make_test_splats(4);
+    lfs::training::MRNF mrnf(splats);
+
+    auto opt = param::OptimizationParameters::mrnf_defaults();
+    opt.grow_until_iter = 20000;
+    mrnf.initialize(opt);
+
+    // Without views or with <= 1000 views: baseline half-life 800 steps and zero retirement delay.
+    EXPECT_DOUBLE_EQ(mrnf.peak_half_life_steps(), 800.0);
+    EXPECT_EQ(mrnf.min_retire_iter(), 0);
+
+    auto make_views = [](const size_t count) {
+        std::vector<std::shared_ptr<Camera>> cams;
+        cams.reserve(count);
+        for (size_t i = 0; i < count; ++i) {
+            cams.push_back(std::make_shared<Camera>(
+                Tensor::eye(3, Device::CPU),
+                Tensor::zeros({3}, Device::CPU),
+                100.0f, 100.0f, 50.0f, 50.0f,
+                Tensor{}, Tensor{},
+                lfs::core::CameraModelType::PINHOLE,
+                "img_" + std::to_string(i) + ".png",
+                std::filesystem::path{"dummy_" + std::to_string(i) + ".png"},
+                std::filesystem::path{},
+                100, 100,
+                static_cast<int>(i),
+                0));
+        }
+        lfs::training::DatasetConfig ds_cfg;
+        return std::make_shared<lfs::training::CameraDataset>(
+            std::move(cams), ds_cfg, lfs::training::CameraDataset::Split::ALL);
+    };
+
+    mrnf.set_training_dataset(make_views(600));
+    EXPECT_DOUBLE_EQ(mrnf.peak_half_life_steps(), 800.0);
+    EXPECT_EQ(mrnf.min_retire_iter(), 0);
+
+    // Large capture (e.g. 1891 views): 0.75 * N_views half-life and retirement delayed past half an epoch.
+    mrnf.set_training_dataset(make_views(1891));
+    EXPECT_DOUBLE_EQ(mrnf.peak_half_life_steps(), 0.75 * 1891.0);
+    EXPECT_EQ(mrnf.min_retire_iter(), 945);
 }

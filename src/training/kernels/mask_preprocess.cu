@@ -46,7 +46,7 @@ namespace lfs::training::kernels {
                 // Comparing authored bytes avoids an unnecessary conversion and
                 // exactly matches the normalized domain at the band midpoints.
                 if constexpr (std::is_same_v<std::remove_cv_t<MaskT>, uint8_t>)
-                    return mask[idx] > 250 ? 1.0f : 0.0f;
+                    return mask[idx] > kMaskKeepByteMin ? 1.0f : 0.0f;
                 else
                     return mask[idx] > kMaskKeepMin ? 1.0f : 0.0f;
             }
@@ -67,13 +67,22 @@ namespace lfs::training::kernels {
             const MaskOpacityMode mode) {
             if (mode == MaskOpacityMode::SegmentAndIgnore) {
                 if constexpr (std::is_same_v<std::remove_cv_t<MaskT>, uint8_t>) {
-                    return mask[idx] >= 128 && mask[idx] <= 250 ? 1.0f : 0.0f;
+                    return mask[idx] >= kMaskSegmentByteMin && mask[idx] <= kMaskKeepByteMin ? 1.0f : 0.0f;
                 } else {
                     const float v = mask[idx];
                     return (v >= kMaskSegmentMin && v <= kMaskKeepMin) ? 1.0f : 0.0f;
                 }
             }
             return 1.0f - mask_as_float(mask, idx);
+        }
+
+        template <typename MaskT>
+        __device__ __forceinline__ bool is_solid_pixel(const MaskT* mask, const int idx) {
+            if constexpr (std::is_same_v<std::remove_cv_t<MaskT>, uint8_t>) {
+                return mask[idx] > kMaskSolidByteMin;
+            } else {
+                return mask[idx] > kMaskSolidMin;
+            }
         }
 
         template <typename MaskT>
@@ -113,41 +122,92 @@ namespace lfs::training::kernels {
             float* __restrict__ partial_sums,
             const int n,
             const float power,
-            const float grad_scale,
+            const float sky_scale,
+            const float solid_scale,
+            const uint8_t* __restrict__ solid_override_mask,
+            const float inv_n,
             const MaskOpacityMode mode,
             const bool log_barrier) {
             float local_sum = 0.0f;
             for (int idx = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
                  idx < n;
                  idx += blockDim.x * gridDim.x) {
-                float bg = opacity_bg(mask, idx, mode);
-                // pow(0, p)=0, pow(1,p)=1; soft masks use powf.
-                float pen = (bg <= 0.0f) ? 0.0f : ((bg >= 1.0f && power > 0.0f) ? 1.0f : powf(bg, power));
-                if (roi_weight != nullptr) {
-                    pen *= roi_weight[idx];
+                float grad = 0.0f;
+                float pixel_loss = 0.0f;
+                const float roi = roi_weight != nullptr ? roi_weight[idx] : 1.0f;
+
+                if (sky_scale > 0.0f) {
+                    const float bg = opacity_bg(mask, idx, mode);
+                    // pow(0, p)=0, pow(1,p)=1; soft masks use powf.
+                    float pen = (bg <= 0.0f) ? 0.0f : ((bg >= 1.0f && power > 0.0f) ? 1.0f : powf(bg, power));
+                    pen *= roi;
+                    float val = alpha[idx];
+                    float dval = 1.0f;
+                    if (log_barrier) {
+                        constexpr float kEps = 0.05f;
+                        constexpr float kCut = 1.0f - kEps;
+                        constexpr float kMaxSlope = 1.0f / kEps;
+                        const float a = fmaxf(val, 0.0f);
+                        if (a <= kCut) {
+                            const float one_minus_a = 1.0f - a;
+                            val = -logf(one_minus_a);
+                            dval = 1.0f / one_minus_a;
+                        } else {
+                            val = -logf(kEps) + (a - kCut) * kMaxSlope;
+                            dval = kMaxSlope;
+                        }
+                    }
+                    grad += pen * dval * (sky_scale * inv_n);
+                    pixel_loss += sky_scale * val * pen;
                 }
-                float val = alpha[idx];
-                float dval = 1.0f;
-                if (log_barrier) {
-                    constexpr float kEps = 0.05f;
-                    constexpr float kCut = 1.0f - kEps;
-                    constexpr float kMaxSlope = 1.0f / kEps;
-                    const float a = fmaxf(val, 0.0f);
-                    if (a <= kCut) {
-                        const float one_minus_a = 1.0f - a;
-                        val = -logf(one_minus_a);
-                        dval = 1.0f / one_minus_a;
-                    } else {
-                        val = -logf(kEps) + (a - kCut) * kMaxSlope;
-                        dval = kMaxSlope;
+
+                if (mode == MaskOpacityMode::SegmentAndIgnore && solid_scale > 0.0f) {
+                    const bool solid = solid_override_mask != nullptr
+                                           ? (solid_override_mask[idx] != 0u)
+                                           : is_solid_pixel(mask, idx);
+                    if (solid) {
+                        constexpr float kEps = 0.05f;
+                        constexpr float kMaxSlope = 1.0f / kEps;
+                        const float a = fminf(fmaxf(alpha[idx], 0.0f), 1.0f);
+                        float sval = 0.0f;
+                        float sdval = 0.0f;
+                        if (a >= kEps) {
+                            sval = -logf(a);
+                            sdval = -1.0f / a;
+                        } else {
+                            sval = -logf(kEps) + (kEps - a) * kMaxSlope;
+                            sdval = -kMaxSlope;
+                        }
+                        grad += roi * sdval * (solid_scale * inv_n);
+                        pixel_loss += solid_scale * sval * roi;
                     }
                 }
-                grad_alpha[idx] = pen * dval * grad_scale;
-                local_sum += val * pen;
+
+                grad_alpha[idx] = grad;
+                local_sum += pixel_loss;
             }
             local_sum = lfs::core::warp_ops::block_reduce_sum(local_sum);
             if (threadIdx.x == 0) {
                 partial_sums[blockIdx.x] = local_sum;
+            }
+        }
+
+        template <typename MaskT>
+        __global__ void add_solid_alpha_error_kernel(
+            const float* __restrict__ alpha,
+            const MaskT* __restrict__ mask,
+            const uint8_t* __restrict__ solid_override_mask,
+            float* __restrict__ error_map,
+            const int n,
+            const float boost) {
+            const int idx = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
+            if (idx >= n)
+                return;
+            const bool solid = solid_override_mask != nullptr
+                                   ? (solid_override_mask[idx] != 0u)
+                                   : is_solid_pixel(mask, idx);
+            if (solid) {
+                error_map[idx] += boost * fmaxf(0.0f, 1.0f - alpha[idx]);
             }
         }
 
@@ -248,26 +308,49 @@ namespace lfs::training::kernels {
             const float scale,
             const MaskOpacityMode mode,
             cudaStream_t stream,
-            const bool log_barrier) {
+            const bool log_barrier,
+            const float solid_scale,
+            const uint8_t* solid_override_mask) {
             stream = resolve_stream(stream);
             const int n = H * W;
             if (n <= 0) {
                 return;
             }
-            if (scale == 0.0f) {
+            const float eff_solid = mode == MaskOpacityMode::SegmentAndIgnore ? solid_scale : 0.0f;
+            if (scale == 0.0f && eff_solid == 0.0f) {
                 // Still zero grads for a clean steady state.
                 cudaMemsetAsync(grad_alpha, 0, static_cast<size_t>(n) * sizeof(float), stream);
                 cudaMemsetAsync(loss_out, 0, sizeof(float), stream);
                 return;
             }
             const int blocks = reduce_blocks(n);
-            const float grad_scale = scale / static_cast<float>(n);
+            const float inv_n = 1.0f / static_cast<float>(n);
             fuse_mask_opacity_penalty_kernel<MaskT><<<blocks, kBlock, 0, stream>>>(
-                alpha, mask, roi, grad_alpha, reduce_temp, n, power, grad_scale, mode, log_barrier);
+                alpha, mask, roi, grad_alpha, reduce_temp, n, power, scale, eff_solid,
+                solid_override_mask, inv_n, mode, log_barrier);
             LFS_CUDA_LAUNCH_CHECK(stream, "training.mask_preprocess.opacity_penalty");
             final_mean_scale_reduce_kernel<<<1, kBlock, 0, stream>>>(
-                reduce_temp, loss_out, blocks, scale, n);
+                reduce_temp, loss_out, blocks, 1.0f, n);
             LFS_CUDA_LAUNCH_CHECK(stream, "training.mask_preprocess.opacity_reduce");
+        }
+
+        template <typename MaskT>
+        void launch_solid_error(
+            const float* alpha,
+            const MaskT* mask,
+            const uint8_t* solid_override_mask,
+            float* error_map,
+            const int H,
+            const int W,
+            const float boost,
+            cudaStream_t stream) {
+            stream = resolve_stream(stream);
+            const int n = H * W;
+            if (n <= 0 || boost <= 0.0f)
+                return;
+            add_solid_alpha_error_kernel<MaskT><<<num_blocks_1d(n), kBlock, 0, stream>>>(
+                alpha, mask, solid_override_mask, error_map, n, boost);
+            LFS_CUDA_LAUNCH_CHECK(stream, "training.mask_preprocess.solid_alpha_error");
         }
 
         template <typename MaskT>
@@ -353,9 +436,11 @@ namespace lfs::training::kernels {
         const float scale,
         const MaskOpacityMode mode,
         cudaStream_t stream,
-        const bool log_barrier) {
+        const bool log_barrier,
+        const float solid_scale,
+        const uint8_t* solid_override_mask) {
         launch_opacity(alpha, mask, roi_weight, grad_alpha, reduce_temp, loss_out,
-                       H, W, power, scale, mode, stream, log_barrier);
+                       H, W, power, scale, mode, stream, log_barrier, solid_scale, solid_override_mask);
     }
 
     void launch_fuse_mask_opacity_penalty_f32(
@@ -371,9 +456,35 @@ namespace lfs::training::kernels {
         const float scale,
         const MaskOpacityMode mode,
         cudaStream_t stream,
-        const bool log_barrier) {
+        const bool log_barrier,
+        const float solid_scale,
+        const uint8_t* solid_override_mask) {
         launch_opacity(alpha, mask, roi_weight, grad_alpha, reduce_temp, loss_out,
-                       H, W, power, scale, mode, stream, log_barrier);
+                       H, W, power, scale, mode, stream, log_barrier, solid_scale, solid_override_mask);
+    }
+
+    void launch_add_solid_alpha_error_u8(
+        const float* alpha,
+        const uint8_t* mask,
+        const uint8_t* solid_override_mask,
+        float* error_map,
+        const int H,
+        const int W,
+        const float boost,
+        cudaStream_t stream) {
+        launch_solid_error(alpha, mask, solid_override_mask, error_map, H, W, boost, stream);
+    }
+
+    void launch_add_solid_alpha_error_f32(
+        const float* alpha,
+        const float* mask,
+        const uint8_t* solid_override_mask,
+        float* error_map,
+        const int H,
+        const int W,
+        const float boost,
+        cudaStream_t stream) {
+        launch_solid_error(alpha, mask, solid_override_mask, error_map, H, W, boost, stream);
     }
 
     void launch_fuse_alpha_consistent_u8(

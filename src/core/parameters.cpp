@@ -1381,7 +1381,7 @@ namespace lfs::core {
             p.opacity_reg = 0.005f;
             p.color_variance_weight = 0.05f;
             p.color_variance_warmup_iters = 1'500;
-            p.exposure_correction_grid_start_iter = 1'000;
+            p.exposure_correction_grid_start_iter = 200;
             p.crop_to_cropbox = true;
             p.cropbox_loss_weight = 0.05f;
             p.cropbox_growth_inside = 0.95f;

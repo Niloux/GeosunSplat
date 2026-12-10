@@ -487,6 +487,8 @@ namespace lfs::app {
             OptimizationCliBinding{"--normal-flatten-weight", "normal_flatten_weight", OptimizationCliParseType::Float},
             OptimizationCliBinding{"--normal-start-fraction", "normal_start_fraction", OptimizationCliParseType::Float},
             OptimizationCliBinding{"--normal-end-fraction", "normal_end_fraction", OptimizationCliParseType::Float},
+            OptimizationCliBinding{"--value-only-geometry-grad", "value_only_geometry_grad", OptimizationCliParseType::Bool},
+            OptimizationCliBinding{"--no-value-only-geometry-grad", "value_only_geometry_grad", OptimizationCliParseType::Bool, true},
             OptimizationCliBinding{"--ppisp-holdout-appearance", "ppisp_holdout_appearance", OptimizationCliParseType::Enum},
             OptimizationCliBinding{"--normal-loss-space", "normal_loss_space", OptimizationCliParseType::Enum},
             OptimizationCliBinding{"--enable-sparsity", "enable_sparsity", OptimizationCliParseType::Bool},
@@ -1415,6 +1417,14 @@ namespace lfs::app {
                 mask_group, "use_normal_bilateral_grid",
                 "Refine per-view normal priors with a coarse 8x8x4 bilateral grid",
                 {"use-normal-bilateral-grid"});
+            ::args::Flag value_only_geometry_grad(
+                mask_group, "value_only_geometry_grad",
+                optimization_cli_help("--value-only-geometry-grad"),
+                {"value-only-geometry-grad"});
+            ::args::Flag no_value_only_geometry_grad(
+                mask_group, "no_value_only_geometry_grad",
+                "Disable value-only geometry gradient isolation",
+                {"no-value-only-geometry-grad"});
             ::args::ValueFlag<float> normal_bilateral_grid_lr(
                 mask_group, "lr", "Learning rate for normal bilateral grid", {"normal-bilateral-grid-lr"});
             ::args::ValueFlag<float> normal_bilateral_grid_tv_weight(
@@ -1963,6 +1973,9 @@ namespace lfs::app {
             if (export_background && no_export_background) {
                 return std::unexpected("ERROR: --export-background and --no-export-background cannot be used together");
             }
+            if (value_only_geometry_grad && no_value_only_geometry_grad) {
+                return std::unexpected("ERROR: --value-only-geometry-grad and --no-value-only-geometry-grad cannot be used together");
+            }
             if (ppisp_holdout_appearance &&
                 !lfs::core::param::ppisp_holdout_appearance_from_string(::args::get(ppisp_holdout_appearance))) {
                 return std::unexpected("ERROR: --ppisp-holdout-appearance must be mean or nearest");
@@ -2378,6 +2391,8 @@ namespace lfs::app {
                 set_val(parsed_normal_loss_space, opt.normal_loss_space);
                 if (loss_sat_present) opt.loss_saturation_threshold = ::args::get(loss_saturation_threshold);
                 set_flag(bool(use_normal_bilateral_grid), opt.use_normal_bilateral_grid);
+                if (value_only_geometry_grad) opt.value_only_geometry_grad = true;
+                if (no_value_only_geometry_grad) opt.value_only_geometry_grad = false;
                 if (normal_bg_lr_present) opt.normal_bilateral_grid_lr = ::args::get(normal_bilateral_grid_lr);
                 if (normal_bg_tv_present) opt.normal_bilateral_grid_tv_weight = ::args::get(normal_bilateral_grid_tv_weight);
                 opt.bg_modulation = (opt.bg_mode == lfs::core::param::BackgroundMode::Modulation);
@@ -2544,6 +2559,7 @@ namespace lfs::app {
                 note_opt("normal_loss_space", parsed_normal_loss_space.has_value());
                 note_opt("loss_saturation_threshold", loss_sat_present);
                 note_opt("use_normal_bilateral_grid", bool(use_normal_bilateral_grid));
+                note_opt("value_only_geometry_grad", bool(value_only_geometry_grad) || bool(no_value_only_geometry_grad));
                 note_opt("normal_bilateral_grid_lr", normal_bg_lr_present);
                 note_opt("normal_bilateral_grid_tv_weight", normal_bg_tv_present);
 

@@ -28,7 +28,7 @@ namespace lfs::training::kernels {
         const float* mask_f32 = nullptr;
         const uint8_t* mask_u8 = nullptr;
         bool mask_segment_and_ignore = false;
-        const uint8_t* sky_like_kept = nullptr; // [H, W], optional
+        bool mask_solid_band_authored = false;
         const float* depth_prior = nullptr;     // [depth_height, depth_width], optional
         int depth_width = 0;
         int depth_height = 0;
@@ -48,6 +48,8 @@ namespace lfs::training::kernels {
         const float* cam_position = nullptr;  // [3] device pointer
         const float* sky_sh_coeffs = nullptr; // [K, 3] device pointer
         int sky_sh_degree = 3;
+        const float* sky_cubemap = nullptr; // [6, res, res, 3] device pointer, optional
+        int sky_cubemap_res = 0;
         float sky_up_x = 0.0f;
         float sky_up_y = -1.0f;
         float sky_up_z = 0.0f;

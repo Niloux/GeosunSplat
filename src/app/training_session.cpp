@@ -1326,7 +1326,9 @@ namespace lfs::app {
             nullptr,
             nullptr,
             trainer_->getCalibrationCorrection(),
-            trainer_->getSkybox());
+            trainer_->getSkybox(),
+            trainer_->getCameraLightGrid(),
+            trainer_->getCameraVeilingGlare());
         if (!res) {
             error_out = lfs::format_for_developer(res.error());
             return false;

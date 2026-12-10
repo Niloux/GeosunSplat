@@ -563,6 +563,11 @@ namespace lfs::core::param {
             .precision(3)
             .ui_step(0.01)
             .all_strategies()
+            .bool_prop(&OptimizationParameters::value_only_geometry_grad,
+                       "value_only_geometry_grad", "Value-Only Geometry Grad", d.value_only_geometry_grad,
+                       "Keep external depth and normal supervision gradients off opacity and transmittance to prevent prior-induced fog")
+            .flags(PROP_ADVANCED)
+            .all_strategies()
             .enum_prop(&OptimizationParameters::normal_loss_space,
                        "normal_loss_space", "Normal Loss Space", d.normal_loss_space,
                        {{"Auto", NormalLossSpace::Auto, "training.options.normal_loss_space.auto", "auto"},

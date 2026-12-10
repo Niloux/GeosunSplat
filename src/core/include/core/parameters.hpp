@@ -32,7 +32,7 @@ namespace lfs::core {
             None,             // No masking applied
             Segment,          // Soft penalty to enforce alpha→0 in masked areas
             Ignore,           // Completely ignore masked regions in loss
-            SegmentAndIgnore, // 3-band mask (0-255): value<128 ignore, 128<=value<=250 segment, value>250 keep
+            SegmentAndIgnore, // 4-band mask (0-255): <128 ignore, 128..160 sky, 161..224 transition keep, >224 solid keep
             AlphaConsistent   // Enforce exact alpha values from mask
         };
 
@@ -357,6 +357,7 @@ namespace lfs::core {
             float normal_flatten_weight = 0.0f;       // L1 on the smallest scale axis; off by default - it suppresses densification under the benchmark refine regime
             float normal_start_fraction = 0.08f;      // Start normal supervision at floor(fraction * total iterations)
             float normal_end_fraction = 1.0f;         // Active while iter < end_fraction * total; 1.0 means until the end
+            bool value_only_geometry_grad = true;     // Keep external depth/normal supervision gradients off opacity/transmittance
             NormalLossSpace normal_loss_space = NormalLossSpace::Auto;
             bool use_normal_bilateral_grid = false;
             float normal_bilateral_grid_lr = 1e-2f;
@@ -382,7 +383,7 @@ namespace lfs::core {
 
             // Combined per-photo exposure + residual grid (replaces standalone grid/PPISP)
             bool use_exposure_correction = false;
-            int exposure_correction_grid_start_iter = 1000;
+            int exposure_correction_grid_start_iter = 200;
 
             [[nodiscard]] bool bilateral_grid_active() const {
                 return use_bilateral_grid ||

@@ -1034,6 +1034,8 @@ namespace lfs::training {
             ctx.calc_compensations = calc_compensations;
             ctx.render_mode = render_mode;
             ctx.camera_model = camera_model;
+            ctx.tan_half_fov_x = 0.5f * static_cast<float>(full_image_width) / std::max(fx, 1.0e-3f);
+            ctx.tan_half_fov_y = 0.5f * static_cast<float>(full_image_height) / std::max(fy, 1.0e-3f);
             ctx.frame_id = frame_id;
             ctx.phase_arena = std::move(phase_arena);
             ctx.stream = fwd_stream;
@@ -1097,7 +1099,9 @@ namespace lfs::training {
         int fuse_shN_iteration,
         const core::Tensor& grad_median_depth,
         const core::Tensor& free_space_limit,
-        const core::Tensor& free_space_weight) {
+        const core::Tensor& free_space_weight,
+        const core::Tensor& grad_depth_value_only,
+        const bool value_only_geometry_grad) {
 
         // Get arena for temporary allocations
         auto& arena = core::GlobalArenaManager::instance().get_arena();
@@ -1120,7 +1124,7 @@ namespace lfs::training {
             // the saved forward context. Order every raw-pointer read explicitly.
             for (const auto* gradient :
                  {&grad_image, &grad_alpha, &grad_depth, &grad_normal, &grad_depth_sq,
-                  &grad_median_depth, &free_space_limit, &free_space_weight}) {
+                  &grad_median_depth, &free_space_limit, &free_space_weight, &grad_depth_value_only}) {
                 if (gradient->is_valid() && gradient->numel() > 0) {
                     gradient->sync_to_stream(stream);
                 }
@@ -1264,7 +1268,8 @@ namespace lfs::training {
                         }
                         const size_t depth_offset = channels == 1 ? 0 : 3ULL * H * W;
                         gsplat_lfs::expected_depth_bwd(ctx.render_colors_ptr + depth_offset, ctx.render_alphas_ptr,
-                                                       v_render_colors_ptr + depth_offset, v_render_alphas_ptr, H * W, stream);
+                                                       v_render_colors_ptr + depth_offset, v_render_alphas_ptr, H * W,
+                                                       stream, value_only_geometry_grad);
                     }
                 }
             }
@@ -1413,7 +1418,23 @@ namespace lfs::training {
                 };
             }
             gsplat_lfs::ExtraDepthBwd extra_depth{};
-            if (channels == 4 || channels == 8) {
+            if (channels == 1 || channels == 4 || channels == 8) {
+                if (expected_depth && value_only_geometry_grad) {
+                    extra_depth.value_only_depth_channel = true;
+                }
+                if (value_only_geometry_grad) {
+                    extra_depth.value_only_normal_grad = (channels == 8);
+                    extra_depth.value_only_median_alpha = true;
+                }
+                if (grad_depth_value_only.is_valid() && grad_depth_value_only.numel() > 0) {
+                    LFS_ASSERT_MSG(grad_depth_value_only.numel() == static_cast<size_t>(H) * W &&
+                                       grad_depth_value_only.is_contiguous() &&
+                                       grad_depth_value_only.device() == core::Device::CUDA &&
+                                       grad_depth_value_only.dtype() == core::DataType::Float32,
+                                   "GUT value-only depth gradient shape/type mismatch");
+                    core::pin_operands({&grad_depth_value_only});
+                    extra_depth.v_depth_value_only = grad_depth_value_only.ptr<float>();
+                }
                 if (ctx.median_ids_ptr != nullptr && grad_median_depth.is_valid() && grad_median_depth.numel() > 0) {
                     LFS_ASSERT_MSG(grad_median_depth.numel() == static_cast<size_t>(H) * W &&
                                        grad_median_depth.is_contiguous() &&
@@ -1602,6 +1623,19 @@ namespace lfs::training {
                         ctx.radii_ptr, ctx.means.ptr<float>(), ctx.scales.ptr<float>(),
                         ctx.opacities.ptr<float>(), ctx.cam_position_ptr,
                         shares.ptr<float>(), share_n, stream, ctx.vis_gids_ptr);
+                }
+                const float ss_limit = optimizer.screen_share_limit();
+                if (ss_limit > 0.0f && ss_limit < 1.0f &&
+                    ctx.viewmat_ptr != nullptr && ctx.quats.is_valid()) {
+                    const bool is_wide =
+                        ctx.camera_model != ::CameraModelType::PINHOLE &&
+                        ctx.camera_model != ::CameraModelType::ORTHO;
+                    kernels::launch_accumulate_culled_front_screen_share(
+                        ctx.means.ptr<float>(), ctx.scales.ptr<float>(),
+                        ctx.opacities.ptr<float>(), ctx.quats.ptr<float>(),
+                        ctx.viewmat_ptr, ctx.cam_position_ptr,
+                        is_wide, ctx.tan_half_fov_x, ctx.tan_half_fov_y,
+                        ss_limit, shares.ptr<float>(), N, stream);
                 }
                 shares.set_stream(stream);
             }
