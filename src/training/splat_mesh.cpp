@@ -94,10 +94,13 @@ namespace lfs::training {
         constexpr float kFaceErrorToTolerance = 2.f;
         constexpr int kOsgbMaxLevels = 8;
         constexpr int kOsgbMaxPage = 8192;
-        // The OSGB model is cut into a few large top-level tiles, each with its own linear chain of detail, so that a
-        // viewer pages whole tiles in and out instead of one big tree of tiny cells.
-        constexpr float kOsgbTileExtent = 250.f; // scene units
-        constexpr size_t kOsgbTileFaces = 1'000'000;
+        // The OSGB model is cut into cells of one fixed size, as the vendors of this format do, and each cell keeps the
+        // whole of its own ground at every level: the levels of a cell are that one cell simplified, chained coarsest to
+        // finest through one file each. A switch between levels therefore replaces exactly the ground it covered and
+        // cannot leave a hole, while a cell stays small enough that a viewer draws it from a file of a few megabytes
+        // instead of loading a whole quarter of the model for the piece in front of it.
+        constexpr float kOsgbTileExtent = 120.f; // scene units
+        constexpr size_t kOsgbTileFaces = 100'000;
         // Sharper weights rest each vertex on fewer views and lost color on both test scenes.
         constexpr int kSimplifyThreads = 8;
         // What RAM use rises by from the end of fusion to its peak, as measured on an outdoor scene at

@@ -595,11 +595,9 @@ namespace lfs::app {
                 LOG_ERROR("Failed to load training data: {}", result.error());
                 teardown_and_exit(1, false);
             }
-            if (!checkpoint) {
-                if (const auto result = lfs::training::initializeTrainingModel(*params, scene); !result) {
-                    LOG_ERROR("Failed to load the model: {}", result.error());
-                    teardown_and_exit(1, false);
-                }
+            if (const auto result = lfs::training::initializeTrainingModel(*params, scene); !result) {
+                LOG_ERROR("Failed to load the model: {}", result.error());
+                teardown_and_exit(1, false);
             }
 
             auto trainer = std::make_unique<lfs::training::Trainer>(scene);

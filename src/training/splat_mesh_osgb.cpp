@@ -7,11 +7,13 @@
 #include "splat_mesh.hpp"
 #include <algorithm>
 #include <cfloat>
+#include <cmath>
 #include <cstring>
 #include <format>
 #include <fstream>
 #include <map>
 #include <string_view>
+#include <utility>
 #include <vector>
 #include <zlib.h>
 
@@ -23,7 +25,7 @@ namespace lfs::training {
     namespace {
         using core::collisionError;
 
-        constexpr uint32_t kOsgVersion = 161; // OSG 3.6.5
+        constexpr uint32_t kOsgVersion = 160; // OSG 3.6.4, the version DasViewer is built with
         constexpr uint32_t kSceneFile = 1;
         constexpr uint32_t kBinaryBrackets = 4;
         constexpr uint32_t kUnspecifiedVariance = 2, kStaticVariance = 1;
@@ -67,6 +69,17 @@ namespace lfs::training {
                 const size_t at = brackets_.back();
                 brackets_.pop_back();
                 const uint64_t size = buffer_.size() - at;
+                std::memcpy(buffer_.data() + at, &size, sizeof(size));
+            }
+            // The children of a PagedLOD bracket their size as 32 bits, unlike the objects.
+            void open32() {
+                brackets_.push_back(buffer_.size());
+                u32(0);
+            }
+            void close32(const size_t extra = 0) {
+                const size_t at = brackets_.back();
+                brackets_.pop_back();
+                const auto size = static_cast<uint32_t>(buffer_.size() - at + extra);
                 std::memcpy(buffer_.data() + at, &size, sizeof(size));
             }
             [[nodiscard]] const std::vector<char>& data() const { return buffer_; }
@@ -165,6 +178,8 @@ namespace lfs::training {
         // megabytes however much detail a level carries.
         constexpr size_t kFragmentPages = 2;
         constexpr size_t kFragmentFaces = 50'000;
+        // The first number of the level ladder: the format's own models number their coarsest level L16.
+        constexpr int kOsgbLodBase = 16;
 
         struct Fragment {
             size_t first_page = 0, last_page = 0; // pages of the level, last exclusive
@@ -198,6 +213,24 @@ namespace lfs::training {
                 fragments.push_back(piece);
             }
             return fragments;
+        }
+
+        // The fragment's own place and size. A fragment is paged in and out on the distance to itself, not to its
+        // tile, so the near pieces of a tile switch first while the far ones keep their coarser level.
+        [[nodiscard]] std::pair<std::array<float, 3>, float> fragment_sphere(const SplatMesh& all, const Fragment& fragment) {
+            std::array<double, 3> low{DBL_MAX, DBL_MAX, DBL_MAX}, high{-DBL_MAX, -DBL_MAX, -DBL_MAX};
+            for (size_t f = fragment.first_face; f < fragment.last_face; ++f)
+                for (const auto vertex : all.faces[f]) {
+                    const auto& point = all.vertices[size_t(vertex)];
+                    for (int c = 0; c < 3; ++c) {
+                        low[size_t(c)] = std::min(low[size_t(c)], double(point[size_t(c)]));
+                        high[size_t(c)] = std::max(high[size_t(c)], double(point[size_t(c)]));
+                    }
+                }
+            std::array<float, 3> center{};
+            for (int c = 0; c < 3; ++c)
+                center[size_t(c)] = float(.5 * (low[size_t(c)] + high[size_t(c)]));
+            return {center, float(.5 * std::hypot(high[0] - low[0], high[1] - low[1], high[2] - low[2]))};
         }
 
         // One fragment of a level: its faces, one drawable per page, sharing the vertices the fragment's faces use.
@@ -449,43 +482,86 @@ namespace lfs::training {
                 throw failed();
         }
 
-        // One level of one tile as files: its fragments, and the next finer level, paged in as the tile fills the
-        // screen. The coarsest level's file is the tile's entry, which the model's root names.
-        void write_level_files(const TiledMesh& tiled, const std::filesystem::path& folder, const TileLevel& level,
-                               const size_t level_count, const std::string& name) {
-            const auto& all = tiled.combined;
-            const size_t label = level_count - 1 - level.level; // 0 at the coarsest level
-            const auto fragments = split_level_fragments(all, level);
-            std::vector<std::string> files;
-            files.reserve(fragments.size());
-            for (size_t i = 0; i < fragments.size(); ++i) {
-                const auto file = std::format("{}_L{}_{}.osgb", name, label, i);
-                OsgbStream scene;
-                ObjectIds ids;
-                write_fragment_geode(scene, ids, all, level, fragments[i], file.substr(0, file.size() - 5));
-                write_osgb_file(scene.data(), folder / core::utf8_to_path(file));
-                files.push_back(file);
-            }
-            // The fragments share the level's range, so a level appears and goes as one, file by file.
-            const float full_detail = 2.f * level.radius / level.texel;
-            const bool finer = level.level > 0;
+        // One level of one tile as one file: a PagedLOD whose inline children are all the level's fragments, and whose
+        // only file child is the next finer level. Every level file holds the whole surface of the tile, so a switch
+        // never leaves a hole: while the finer file is read, the coarser level stays drawn.
+        void write_level_file(const SplatMesh& all, const TileLevel& level, const std::filesystem::path& path,
+                              const std::vector<Fragment>& fragments, const std::string& stem,
+                              const std::string& next_file = {}) {
             OsgbStream scene;
             ObjectIds ids;
-            write_group(scene, ids, files.size() + (finer ? 1 : 0), [&] {
-                for (const auto& file : files)
-                    write_file_paged_lod(scene, ids, level.center, level.radius, file, 0.f, finer ? full_detail : FLT_MAX);
-                if (finer)
-                    write_file_paged_lod(scene, ids, level.center, level.radius, std::format("{}_L{}.osgb", name, label + 1), full_detail, FLT_MAX);
+            write_group(scene, ids, 1, [&] {
+                const float detail = 2.f * level.radius / level.texel;
+                const auto ranges = next_file.empty() ? 1u : 2u;
+                scene.text("osg::PagedLOD");
+                scene.open();
+                scene.u32(ids());
+                write_object_fields(scene);
+                write_node_fields(scene);
+                scene.flag(false); // state set
+                // osg::LOD
+                scene.u32(kCenterUserDefined);
+                scene.flag(true);
+                for (const float value : {level.center[0], level.center[1], level.center[2], level.radius})
+                    scene.f64(value);
+                scene.u32(kRangePixelSize);
+                scene.flag(true);
+                scene.u32(ranges);
+                scene.open();
+                scene.f32(0.f);
+                scene.f32(next_file.empty() ? FLT_MAX : detail);
+                if (!next_file.empty()) {
+                    scene.f32(detail);
+                    scene.f32(FLT_MAX);
+                }
+                scene.close();
+                // osg::PagedLOD
+                scene.flag(true);
+                scene.flag(false); // no database path: the file is found beside this one
+                scene.u32(0);      // children that cannot expire
+                scene.flag(false); // disable external paging
+                scene.flag(true);  // range data list
+                scene.u32(ranges);
+                scene.open();
+                scene.text(""); // the inline level
+                if (!next_file.empty())
+                    scene.text(next_file);
+                scene.close();
+                scene.u32(ranges);
+                scene.open();
+                for (uint32_t i = 0; i < ranges; ++i) {
+                    scene.f32(0.f); // priority offset
+                    scene.f32(1.f); // priority scale
+                }
+                scene.close();
+                // A PagedLOD holds one node per range, so the whole level goes in as one group.
+                scene.flag(true);
+                scene.u32(1);
+                scene.open();
+                write_group(scene, ids, fragments.size(), [&] {
+                    for (size_t i = 0; i < fragments.size(); ++i)
+                        write_fragment_geode(scene, ids, all, level, fragments[i], std::format("{}_n{}", stem, i));
+                });
+                scene.close();
+                scene.close();
             });
-            const auto file = label == 0 ? name + ".osgb" : std::format("{}_L{}.osgb", name, label);
-            write_osgb_file(scene.data(), folder / core::utf8_to_path(file));
+            write_osgb_file(scene.data(), path);
         }
 
         struct TileWrite {
             size_t finest = 0;          // into TiledMesh::levels
             std::string name;
+            std::string entry;          // the coarsest level's file, the one the model opens
             std::vector<size_t> levels; // into TiledMesh::levels, finest first
         };
+
+        // The name of one level's file: the coarsest level of every cell is the ladder's first number, as the format's
+        // own models number theirs, and each finer level takes the next number up. _00 is the one surface a level holds.
+        // A tile's folder also gets its coarsest level under the folder's own name, which is the entry DasViewer's
+        // folder import looks for; the numbered copy is what reads as a level ladder elsewhere.
+        [[nodiscard]] std::string level_file_name(const std::string& tile, const size_t index, const size_t count) {
+            return std::format("{}_L{:02}_00.osgb", tile, kOsgbLodBase + count - 1 - index);
+        }
 
         // The root the folder opens: one node per top-level tile, each paged in from its own folder. As DasViewer's
         // own models do, opening it draws every tile's coarse level before any detail arrives.
@@ -496,7 +572,7 @@ namespace lfs::training {
                 for (const auto& tile : tiles) {
                     const auto& level = tiled.levels[tile.finest];
                     write_file_paged_lod(scene, ids, level.center, level.radius,
-                                         std::format("Data/{}/{}.osgb", tile.name, tile.name), 0.f, FLT_MAX);
+                                         std::format("Data/{}/{}", tile.name, tile.entry), 0.f, FLT_MAX);
                 }
             });
             write_osgb_file(scene.data(), folder / "Model.osgb");
@@ -524,15 +600,32 @@ namespace lfs::training {
         for (auto& [tile, levels] : by_tile) {
             std::ranges::sort(levels, [&](const size_t a, const size_t b) { return tiled.levels[a].level < tiled.levels[b].level; });
             files += levels.size();
-            tiles.push_back({levels.front(), tile_name(tile), std::move(levels)});
+            const auto name = tile_name(tile);
+            TileWrite entry{levels.front(), name, name + ".osgb", std::move(levels)};
+            tiles.push_back(std::move(entry));
         }
         size_t done = 0;
         for (const auto& tile : tiles) {
             const auto tile_folder = data / core::utf8_to_path(tile.name);
             core::native_fs::create_directories(tile_folder);
-            for (const size_t index : tile.levels) {
+            const size_t level_count = tile.levels.size();
+            // Every level of the tile, finest first, split into fragments.
+            std::vector<std::vector<Fragment>> levels(level_count);
+            for (size_t j = 0; j < level_count; ++j)
+                levels[j] = split_level_fragments(tiled.combined, tiled.levels[tile.levels[j]]);
+            // Each level file holds a whole level and names the next finer one, so a switch replaces the surface all
+            // at once and cannot leave a gap where a fragment of the old level was left behind.
+            const auto level_file = [&](const size_t j) { return level_file_name(tile.name, j, level_count); };
+            for (size_t j = 0; j < level_count; ++j) {
                 core::reportProgress(stop, progress, float(done++) / float(files), std::string(core::collisionStage("mesh.stage_write", "Writing model")));
-                write_level_files(tiled, tile_folder, tiled.levels[index], tile.levels.size(), tile.name);
+                const auto name = level_file(j);
+                write_level_file(tiled.combined, tiled.levels[tile.levels[j]], tile_folder / core::utf8_to_path(name),
+                                 levels[j], name.substr(0, name.size() - 5), j > 0 ? level_file(j - 1) : std::string());
+                // DasViewer's own folder import takes the file named after the tile's folder as that tile's entry, so the
+                // coarsest level is written under that name as well; it names the same next level as its numbered copy.
+                if (j + 1 == level_count)
+                    core::native_fs::copy_file(tile_folder / core::utf8_to_path(name), tile_folder / core::utf8_to_path(tile.name + ".osgb"),
+                                               std::filesystem::copy_options::overwrite_existing);
             }
         }
         write_model_file(tiled, folder, tiles);

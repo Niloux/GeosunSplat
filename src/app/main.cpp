@@ -55,6 +55,7 @@ int main(int argc, char* argv[]) {
         return lfs::app::run_partition_training(argc, argv);
     }
     if (argc > 1 && std::string_view(argv[1]) == "mesh") {
+        lfs::core::Logger::get().init(lfs::core::LogLevel::Info);
         return lfs::app::run_mesh_command(argc, argv, GSPLAT_MIN_SM);
     }
 

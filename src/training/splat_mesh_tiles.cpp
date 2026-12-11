@@ -179,6 +179,17 @@ namespace lfs::training {
                     tile.errors.push_back(error);
                     level_gsds.push_back(std::move(coarser_gsds));
                 }
+                // Every cell carries the ladder's full count of levels, as the format's own models do: a cell whose
+                // surface stops reducing early repeats its coarsest mesh, which the unwrap of that level takes at the
+                // level's own texel in any case, so a switch to it only costs detail the photos no longer hold there.
+                const auto coarsest = tile.levels.back();
+                const auto coarsest_gsds = level_gsds.back();
+                const auto coarsest_error = tile.errors.back();
+                while (tile.levels.size() < size_t(max_levels)) {
+                    tile.levels.push_back(coarsest);
+                    tile.errors.push_back(coarsest_error);
+                    level_gsds.push_back(coarsest_gsds);
+                }
                 tile.level_gsds = std::move(level_gsds);
             });
             return tiles;

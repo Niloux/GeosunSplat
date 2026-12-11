@@ -58,7 +58,7 @@ namespace lfs::core {
         // Weight of the color term against the surface error when reducing faces. Colors keep faces where
         // they change; with a baked texture the vertex colors only fill texels no photo saw, so lowering
         // this trades their smoothness for fewer faces. 0 ignores color.
-        float simplify_color_weight = .2f;
+        float simplify_color_weight = .1f;
         // Collapses the vertices the simplify's pieces share, so that a cut through the surface no longer stays at the
         // density of the fused mesh next to faces that lost most of theirs. Off keeps the original seam untouched.
         bool simplify_seam_thinning = true;
