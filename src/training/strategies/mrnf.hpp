@@ -136,6 +136,7 @@ namespace lfs::training {
         lfs::core::Tensor edge_score_scratch(int iter) override;
         void on_edge_score_accumulated(int iter) override;
         lfs::core::Tensor blend_peak_scratch(int iter) override;
+        [[nodiscard]] BehindDistrustBuffers behind_distrust_buffers(int iter) override;
         // The shape regularisers act on rendered splats only.
         bool regularize_rendered_only() const override { return true; }
 
@@ -228,8 +229,12 @@ namespace lfs::training {
         // Active densification-cycle statistics preserved across checkpoint resume since trailing state v2.
         void write_cycle_stats_state(std::ostream& os) const;
         void read_cycle_stats_state(std::istream& is);
+        void write_behind_state(std::ostream& os) const;
+        void read_behind_state(std::istream& is);
         void flush_blend_peak_scale();
         void fold_blend_peak(bool clear_step_peak = true);
+        void ensure_behind_distrust_rows();
+        void fold_behind_distrust();
         [[nodiscard]] double peak_half_life_steps() const;
         [[nodiscard]] int min_retire_iter() const;
         void retire_lowest_reach(int iter, lfs::core::Tensor& prune_mask);
@@ -370,6 +375,12 @@ namespace lfs::training {
         lfs::core::Tensor _blend_peak;                                          // [N] running peak blend weight (scaled by _blend_peak_scale)
         lfs::core::Tensor _step_blend_peak;                                     // [N] largest blend weight of this step (backward)
         lfs::core::Tensor _renders;                                             // [N] steps rendered since birth
+        lfs::core::Tensor _behind_distrust;                                     // [N] multi-view behind-only ghost confidence in [0, 1]
+        lfs::core::Tensor _behind_front_ema;                                    // [N] EMA of per-view front blend mass (<= bk_lim)
+        lfs::core::Tensor _behind_back_ema;                                     // [N] EMA of per-view behind blend mass (> bk_lim)
+        lfs::core::Tensor _behind_obs_ema;                                      // [N] observation maturity in [0, 1]
+        lfs::core::Tensor _step_behind_front;                                   // [N] per-step front blend mass scratch
+        lfs::core::Tensor _step_behind_back;                                    // [N] per-step behind blend mass scratch
         double _blend_peak_scale = 1.0;                                         // deferred global decay factor applied on flush
         lfs::core::Tensor _step_vis_gids;                                       // [nnz] sorted unique visible splat ids of current step
         size_t _step_vis_gids_model_size = 0;

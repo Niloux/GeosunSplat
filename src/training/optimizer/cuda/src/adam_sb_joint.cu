@@ -324,9 +324,11 @@ namespace fast_lfs::optimizer {
                                     dev[2] = (2.0f * a2 - a0 - a1) * (1.0f / 3.0f);
                                 }
                                 const float lobe_beta = fminf(fmaxf(sb_params[cell + 3], min_beta), max_beta);
-                                const float eff_color_decay = color_decay * expf(-fmaxf(lobe_beta, 0.0f));
+                                const float pos_beta = fmaxf(lobe_beta, 0.0f);
+                                const float eff_color_decay = color_decay * expf(-pos_beta);
+                                const float eff_chroma_decay = chroma_decay * expf(-0.75f * pos_beta);
                                 for (int c = 0; c < 3; ++c) {
-                                    lobe_rgb[c] -= (eff_color_decay + chroma_decay * dev[c]) * sb_softplus_deriv(lobe_rgb[c]);
+                                    lobe_rgb[c] -= (eff_color_decay + eff_chroma_decay * dev[c]) * sb_softplus_deriv(lobe_rgb[c]);
                                 }
                             }
                             for (int c = 0; c < 3; ++c) {

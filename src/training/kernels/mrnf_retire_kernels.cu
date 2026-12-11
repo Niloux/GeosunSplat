@@ -297,4 +297,175 @@ namespace lfs::training::mrnf_strategy {
         LFS_CUDA_LAUNCH_CHECK(s, "training.mrnf.retire_key");
     }
 
+    __device__ __forceinline__ void apply_behind_evidence_row(
+        float* __restrict__ step_front,
+        float* __restrict__ step_back,
+        float* __restrict__ front_ema,
+        float* __restrict__ back_ema,
+        float* __restrict__ obs_ema,
+        float* __restrict__ distrust,
+        const float front_decay,
+        const float back_decay,
+        const float obs_decay,
+        const size_t g) {
+        const float sf = step_front[g];
+        const float sb = step_back[g];
+        if (sf == 0.0f && sb == 0.0f)
+            return;
+        step_front[g] = 0.0f;
+        step_back[g] = 0.0f;
+        const float stot = sf + sb;
+        if (!(stot > 1e-4f) || !isfinite(stot))
+            return;
+        const float mf = log1pf(fmaxf(sf, 0.0f));
+        const float mb = log1pf(fmaxf(sb, 0.0f));
+        const float fe = front_decay * front_ema[g] + (1.0f - front_decay) * mf;
+        const float be = back_decay * back_ema[g] + (1.0f - back_decay) * mb;
+        const float obs_w = fminf(stot * (1.0f / 0.05f), 1.0f);
+        const float oe = obs_ema[g] + (1.0f - obs_decay) * obs_w * (1.0f - obs_ema[g]);
+        front_ema[g] = fe;
+        back_ema[g] = be;
+        obs_ema[g] = oe;
+        const float denom = fe + be;
+        const float back_ratio = (denom > 1e-8f) ? (be / denom) : 0.0f;
+        const float ratio_gate = fminf(fmaxf((back_ratio - 0.70f) * (1.0f / 0.22f), 0.0f), 1.0f);
+        const float mature_gate = fminf(fmaxf((oe - 0.35f) * (1.0f / 0.45f), 0.0f), 1.0f);
+        distrust[g] = ratio_gate * mature_gate;
+    }
+
+    __global__ void behind_evidence_update_kernel(
+        float* __restrict__ step_front,
+        float* __restrict__ step_back,
+        float* __restrict__ front_ema,
+        float* __restrict__ back_ema,
+        float* __restrict__ obs_ema,
+        float* __restrict__ distrust,
+        const float front_decay,
+        const float back_decay,
+        const float obs_decay,
+        const size_t N) {
+        const size_t idx = threadIdx.x + blockIdx.x * static_cast<size_t>(blockDim.x);
+        if (idx >= N)
+            return;
+        apply_behind_evidence_row(
+            step_front, step_back, front_ema, back_ema, obs_ema, distrust,
+            front_decay, back_decay, obs_decay, idx);
+    }
+
+    __global__ void behind_evidence_update_sparse_kernel(
+        float* __restrict__ step_front,
+        float* __restrict__ step_back,
+        float* __restrict__ front_ema,
+        float* __restrict__ back_ema,
+        float* __restrict__ obs_ema,
+        float* __restrict__ distrust,
+        const float front_decay,
+        const float back_decay,
+        const float obs_decay,
+        const size_t N,
+        const int32_t* __restrict__ vis_gids,
+        const size_t vis_count) {
+        const size_t tid = threadIdx.x + blockIdx.x * static_cast<size_t>(blockDim.x);
+        if (tid >= vis_count)
+            return;
+        const int32_t g = vis_gids[tid];
+        if (g >= 0 && static_cast<size_t>(g) < N) {
+            apply_behind_evidence_row(
+                step_front, step_back, front_ema, back_ema, obs_ema, distrust,
+                front_decay, back_decay, obs_decay, static_cast<size_t>(g));
+        }
+    }
+
+    __global__ void mark_behind_ghost_prune_kernel(
+        const float* __restrict__ distrust,
+        const float* __restrict__ obs_ema,
+        const float min_distrust,
+        const float min_obs,
+        const size_t N,
+        const bool* __restrict__ free_mask,
+        const bool* __restrict__ frozen_mask,
+        const size_t frozen_mask_size,
+        bool* __restrict__ prune_mask) {
+        const size_t idx = threadIdx.x + blockIdx.x * static_cast<size_t>(blockDim.x);
+        if (idx >= N || prune_mask[idx])
+            return;
+        if ((free_mask && free_mask[idx]) ||
+            (frozen_mask && idx < frozen_mask_size && frozen_mask[idx])) {
+            return;
+        }
+        if (distrust[idx] >= min_distrust && obs_ema[idx] >= min_obs) {
+            prune_mask[idx] = true;
+        }
+    }
+
+    void launch_behind_evidence_update(
+        float* step_front,
+        float* step_back,
+        float* front_ema,
+        float* back_ema,
+        float* obs_ema,
+        float* distrust,
+        const float front_decay,
+        const float back_decay,
+        const float obs_decay,
+        const size_t N,
+        void* stream) {
+        if (N == 0)
+            return;
+        constexpr int threads = 256;
+        const int blocks = static_cast<int>((N + threads - 1) / threads);
+        cudaStream_t s = resolve_stream(stream);
+        behind_evidence_update_kernel<<<blocks, threads, 0, s>>>(
+            step_front, step_back, front_ema, back_ema, obs_ema, distrust,
+            front_decay, back_decay, obs_decay, N);
+        LFS_CUDA_LAUNCH_CHECK(s, "training.mrnf.behind_evidence_update");
+    }
+
+    void launch_behind_evidence_update_sparse(
+        float* step_front,
+        float* step_back,
+        float* front_ema,
+        float* back_ema,
+        float* obs_ema,
+        float* distrust,
+        const float front_decay,
+        const float back_decay,
+        const float obs_decay,
+        const size_t N,
+        const int32_t* vis_gids,
+        const size_t vis_count,
+        void* stream) {
+        if (N == 0 || vis_count == 0)
+            return;
+        constexpr int threads = 256;
+        const int blocks = static_cast<int>((vis_count + threads - 1) / threads);
+        cudaStream_t s = resolve_stream(stream);
+        behind_evidence_update_sparse_kernel<<<blocks, threads, 0, s>>>(
+            step_front, step_back, front_ema, back_ema, obs_ema, distrust,
+            front_decay, back_decay, obs_decay, N, vis_gids, vis_count);
+        LFS_CUDA_LAUNCH_CHECK(s, "training.mrnf.behind_evidence_update_sparse");
+    }
+
+    void launch_mark_behind_ghost_prune(
+        const float* distrust,
+        const float* obs_ema,
+        const float min_distrust,
+        const float min_obs,
+        const size_t num_splats,
+        bool* prune_mask,
+        void* stream,
+        const bool* free_mask,
+        const bool* frozen_mask,
+        const size_t frozen_mask_size) {
+        if (num_splats == 0 || !distrust || !obs_ema || !prune_mask)
+            return;
+        constexpr int threads = 256;
+        const int blocks = static_cast<int>((num_splats + threads - 1) / threads);
+        cudaStream_t s = resolve_stream(stream);
+        mark_behind_ghost_prune_kernel<<<blocks, threads, 0, s>>>(
+            distrust, obs_ema, min_distrust, min_obs, num_splats,
+            free_mask, frozen_mask, frozen_mask_size, prune_mask);
+        LFS_CUDA_LAUNCH_CHECK(s, "training.mrnf.mark_behind_ghost_prune");
+    }
+
 } // namespace lfs::training::mrnf_strategy

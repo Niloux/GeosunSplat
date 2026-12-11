@@ -101,10 +101,10 @@ namespace lfs::training::kernels {
         const GutSkyNullspaceRegularization& sky_nullspace = {},
         const int32_t* vis_gids = nullptr, size_t vis_count = 0);
 
-    // Post-step Spherical Beta constraint kernel: applies visible-only decoupled color decay
-    // (p_rgb -= (color_decay + chroma_decay * (a_c - mean_a)) * d_softplus(p_rgb)), floors raw
-    // RGB at -0.75 to prevent permanent float32 gradient death, and clamps sharpness beta into
-    // [min_beta, max_beta].
+    // Post-step Spherical Beta constraint kernel: applies visible-only beta-attenuated decoupled color
+    // and chroma decay (p_rgb -= (color_decay*exp(-beta_+) + chroma_decay*exp(-0.75*beta_+)*(a_c - mean_a))
+    // * d_softplus(p_rgb)), floors raw RGB at -0.75 to prevent permanent float32 gradient death, and
+    // clamps sharpness beta into [min_beta, max_beta].
     void launch_gut_sb_post_step(
         float* sb_params, // [N, sb_lobes * 6]
         size_t n,

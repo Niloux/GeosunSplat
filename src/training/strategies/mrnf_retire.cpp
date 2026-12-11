@@ -105,6 +105,106 @@ namespace lfs::training {
         return _step_blend_peak;
     }
 
+    void MRNF::ensure_behind_distrust_rows() {
+        using namespace lfs::core;
+        const size_t n = _splat_data ? static_cast<size_t>(_splat_data->size()) : 0;
+        if (n == 0 || !_params || !_params->gut ||
+            _splat_data->means().device() != Device::CUDA) {
+            _behind_distrust = {};
+            _behind_front_ema = {};
+            _behind_back_ema = {};
+            _behind_obs_ema = {};
+            _step_behind_front = {};
+            _step_behind_back = {};
+            return;
+        }
+        const size_t capacity = std::max(static_cast<size_t>(_splat_data->means().capacity()), n);
+        auto ensure_vec = [&](Tensor& row) {
+            if (!row.is_valid() || row.ndim() != 1 || row.dtype() != DataType::Float32 ||
+                row.device() != Device::CUDA || row.numel() > n) {
+                row = Tensor::zeros_direct({n}, capacity, Device::CUDA, DataType::Float32);
+            } else if (row.numel() < n) {
+                extend_splat_vector_with_zeros(row, n, capacity);
+            }
+        };
+        ensure_vec(_behind_distrust);
+        ensure_vec(_behind_front_ema);
+        ensure_vec(_behind_back_ema);
+        ensure_vec(_behind_obs_ema);
+        ensure_vec(_step_behind_front);
+        ensure_vec(_step_behind_back);
+    }
+
+    IStrategy::BehindDistrustBuffers MRNF::behind_distrust_buffers(const int /*iter*/) {
+        if (!_params || !_splat_data || _splat_data->size() == 0 || !_params->gut) {
+            return {};
+        }
+        ensure_behind_distrust_rows();
+        return {_behind_distrust, _step_behind_front, _step_behind_back};
+    }
+
+    void MRNF::fold_behind_distrust() {
+        if (!_splat_data)
+            return;
+        const size_t n = static_cast<size_t>(_splat_data->size());
+        if (n == 0 || !_behind_distrust.is_valid() || !_behind_front_ema.is_valid() ||
+            !_behind_back_ema.is_valid() || !_behind_obs_ema.is_valid() ||
+            !_step_behind_front.is_valid() || !_step_behind_back.is_valid() ||
+            _behind_distrust.numel() != n || _behind_front_ema.numel() != n ||
+            _behind_back_ema.numel() != n || _behind_obs_ema.numel() != n ||
+            _step_behind_front.numel() != n || _step_behind_back.numel() != n) {
+            return;
+        }
+        constexpr float kFrontDecay = 0.92f;
+        constexpr float kBackDecay = 0.92f;
+        constexpr float kObsDecay = 0.85f;
+        const cudaStream_t cur_stream = lfs::core::getCurrentCUDAStream();
+        _step_behind_front.sync_to_stream(cur_stream);
+        _step_behind_back.sync_to_stream(cur_stream);
+        _behind_front_ema.sync_to_stream(cur_stream);
+        _behind_back_ema.sync_to_stream(cur_stream);
+        _behind_obs_ema.sync_to_stream(cur_stream);
+        _behind_distrust.sync_to_stream(cur_stream);
+        if (_has_step_vis_gids && _step_vis_gids_model_size == n) {
+            if (_step_vis_gids.is_valid() && _step_vis_gids.numel() > 0) {
+                _step_vis_gids.sync_to_stream(cur_stream);
+                mrnf_strategy::launch_behind_evidence_update_sparse(
+                    _step_behind_front.ptr<float>(),
+                    _step_behind_back.ptr<float>(),
+                    _behind_front_ema.ptr<float>(),
+                    _behind_back_ema.ptr<float>(),
+                    _behind_obs_ema.ptr<float>(),
+                    _behind_distrust.ptr<float>(),
+                    kFrontDecay,
+                    kBackDecay,
+                    kObsDecay,
+                    n,
+                    _step_vis_gids.ptr<int32_t>(),
+                    _step_vis_gids.numel(),
+                    cur_stream);
+            }
+        } else {
+            mrnf_strategy::launch_behind_evidence_update(
+                _step_behind_front.ptr<float>(),
+                _step_behind_back.ptr<float>(),
+                _behind_front_ema.ptr<float>(),
+                _behind_back_ema.ptr<float>(),
+                _behind_obs_ema.ptr<float>(),
+                _behind_distrust.ptr<float>(),
+                kFrontDecay,
+                kBackDecay,
+                kObsDecay,
+                n,
+                cur_stream);
+        }
+        _behind_distrust.set_stream(cur_stream);
+        _behind_front_ema.set_stream(cur_stream);
+        _behind_back_ema.set_stream(cur_stream);
+        _behind_obs_ema.set_stream(cur_stream);
+        _step_behind_front.set_stream(cur_stream);
+        _step_behind_back.set_stream(cur_stream);
+    }
+
     // After the backward: folds the step's peak into the running peak, which halves every
     // peak_half_life_steps(), and counts the step as a render where the splat was seen.
     void MRNF::fold_blend_peak(const bool clear_step_peak) {

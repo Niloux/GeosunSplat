@@ -204,7 +204,12 @@ namespace lfs::training {
         const lfs::core::Tensor& free_space_limit = {},
         const lfs::core::Tensor& free_space_weight = {},
         const lfs::core::Tensor& grad_depth_value_only = {},
-        bool value_only_geometry_grad = false);
+        bool value_only_geometry_grad = false,
+        const lfs::core::Tensor& behind_surface_limit = {},
+        const lfs::core::Tensor& behind_surface_weight = {},
+        const lfs::core::Tensor& behind_distrust = {},
+        lfs::core::Tensor behind_step_front = {},
+        lfs::core::Tensor behind_step_back = {});
 
     // Release per-thread renderer caches before the owning CUDA stream is torn down.
     bool release_gsplat_rasterizer_thread_local_caches() noexcept;

@@ -749,6 +749,8 @@ namespace lfs::training {
         median_depth_grad_ = {};
         free_space_limit_ = {};
         free_space_weight_ = {};
+        behind_surface_limit_ = {};
+        behind_surface_weight_ = {};
         normal_consistency_scalar_ = {};
         normal_consistency_partials_ = {};
         normal_prior_depth_scalar_ = {};
@@ -3124,6 +3126,8 @@ namespace lfs::training {
         median_depth_grad_ = {};
         free_space_limit_ = {};
         free_space_weight_ = {};
+        behind_surface_limit_ = {};
+        behind_surface_weight_ = {};
         normal_consistency_scalar_ = {};
         normal_consistency_partials_ = {};
         normal_prior_depth_scalar_ = {};

@@ -93,9 +93,9 @@ namespace lfs::training::kernels {
     /// Fuse band remap + (1-mask)^power + opacity penalty loss/grad into one pass.
     /// When `log_barrier` is false, penalizes linear `alpha`; when true, applies a
     /// C1 clamped convex barrier `-log(1 - alpha)` (clamped at 1 - 0.05, max slope 20).
-    /// When `solid_scale > 0` in SegmentAndIgnore mode, also applies a symmetric
-    /// C1 clamped barrier `-log(alpha)` (clamped at 0.05, max slope -20) on solid keep
-    /// pixels (`> 224` or `solid_override_mask[i] != 0`).
+    /// When `solid_scale > 0` in SegmentAndIgnore mode, also applies a C1 clamped
+    /// deficit-only hinge barrier `-log(alpha) + 5.0 * max(0, 0.98 - alpha)^2`
+    /// (linearly clamped at 0.05) on solid keep pixels (`> 224` or `solid_override_mask[i] != 0`).
     /// Writes grad_alpha[i] and loss_out[0] (sum of sky + solid terms over n pixels).
     /// Uses two-stage block reduce via `reduce_temp` (≥ min(num_blocks, 1024) floats).
     void launch_fuse_mask_opacity_penalty_u8(
@@ -132,8 +132,8 @@ namespace lfs::training::kernels {
         float solid_scale = 0.0f,
         const uint8_t* solid_override_mask = nullptr);
 
-    /// Add `boost * max(0, 1 - alpha)` onto `error_map` for solid keep pixels
-    /// (`> 224` or `solid_override_mask[i] != 0`) so alpha holes trigger MRNF densification.
+    /// Add `boost * max(1 - alpha, solid 5x5 rim-diffused hole deficit)` onto `error_map` for
+    /// solid keep pixels (`> 224` or `solid_override_mask[i] != 0`) so alpha holes trigger MRNF densification.
     void launch_add_solid_alpha_error_u8(
         const float* alpha,
         const uint8_t* mask,

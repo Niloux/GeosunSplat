@@ -430,9 +430,11 @@ namespace lfs::training::kernels {
                         dev[1] = (2.0f * a1 - a0 - a2) * (1.0f / 3.0f);
                         dev[2] = (2.0f * a2 - a0 - a1) * (1.0f / 3.0f);
                     }
-                    const float eff_color_decay = color_decay * expf(-fmaxf(lobe_beta, 0.0f));
+                    const float pos_beta = fmaxf(lobe_beta, 0.0f);
+                    const float eff_color_decay = color_decay * expf(-pos_beta);
+                    const float eff_chroma_decay = chroma_decay * expf(-0.75f * pos_beta);
                     for (int c = 0; c < 3; ++c) {
-                        rgb[c] -= (eff_color_decay + chroma_decay * dev[c]) * sb_softplus_deriv(rgb[c]);
+                        rgb[c] -= (eff_color_decay + eff_chroma_decay * dev[c]) * sb_softplus_deriv(rgb[c]);
                     }
                 }
                 for (int c = 0; c < 3; ++c) {

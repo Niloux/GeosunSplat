@@ -805,6 +805,8 @@ namespace lfs::training {
         core::Tensor median_depth_grad_;
         core::Tensor free_space_limit_;
         core::Tensor free_space_weight_;
+        core::Tensor behind_surface_limit_;
+        core::Tensor behind_surface_weight_;
         core::Tensor normal_consistency_scalar_;
         core::Tensor normal_consistency_partials_;
         core::Tensor normal_prior_depth_scalar_;

@@ -149,6 +149,11 @@ namespace lfs::training {
         std::optional<float> eval_photo_gain_ev;
         std::optional<float> align_disp_p95_px;
         std::optional<float> solid255_alpha_lt05_frac;
+        std::optional<float> solid255_alpha_lt05_lower_frac;
+        std::optional<float> solid255_alpha_lt05_upper_frac;
+        std::optional<float> solid255_alpha_lt09_frac;
+        std::optional<float> solid255_alpha_lt09_lower_frac;
+        std::optional<float> solid255_alpha_lt09_upper_frac;
         std::optional<float> solid255_pixel_fraction;
         std::optional<float> sky128_alpha_gt01_frac;
         std::optional<float> sky128_pixel_fraction;
@@ -197,6 +202,11 @@ namespace lfs::training {
         std::optional<float> align_disp_p95_px;
         std::optional<float> solid255_alpha_lt05_frac;
         std::optional<float> solid255_alpha_lt05_worst5;
+        std::optional<float> solid255_alpha_lt05_lower_frac;
+        std::optional<float> solid255_alpha_lt05_upper_frac;
+        std::optional<float> solid255_alpha_lt09_frac;
+        std::optional<float> solid255_alpha_lt09_lower_frac;
+        std::optional<float> solid255_alpha_lt09_upper_frac;
         std::optional<float> solid255_pixel_fraction;
         std::optional<float> sky128_alpha_gt01_frac;
         std::optional<float> sky128_pixel_fraction;

@@ -380,12 +380,21 @@ namespace gsplat_lfs {
         }
     };
 
+    // Confirmed multi-view behind-only ghosts have their blend_peak capped at kBehindDeadBlendPeak
+    // so MRNF retire does not spare them as covered.
+    constexpr float kBehindDeadBlendPeak = 1.0e-4f;
+
     struct ExtraDepthBwd {
         const float* v_median_depth = nullptr;     // [C, H, W]
         const int32_t* median_ids = nullptr;       // [C, H, W] isect_idx from forward (-1 if none)
         const float* median_deltas = nullptr;      // [C, H, W] (d_m - d_{m-1}) from forward (0 if first splat)
         const float* free_space_limit = nullptr;   // [C, H, W] conservative max empty-air depth (>0 active)
         const float* free_space_weight = nullptr;  // [C, H, W] per-pixel opacity suppression weight
+        const float* behind_surface_limit = nullptr;  // [C, H, W] conservative min behind-surface depth (>0 active)
+        const float* behind_surface_weight = nullptr; // [C, H, W] per-pixel behind-surface penalty weight
+        const float* behind_distrust = nullptr;       // [N] precomputed ghost confidence in [0, 1] (nullptr => 1.0)
+        float* behind_step_front = nullptr;           // [N] per-step front-surface blend mass sum
+        float* behind_step_back = nullptr;            // [N] per-step behind-surface blend mass sum
         const float* v_depth_value_only = nullptr; // [C, H, W] depth gradient kept off opacity/transmittance
         bool value_only_depth_channel = false;     // keep kDepthChannel off opacity/transmittance (ED/RGB_ED)
         bool value_only_normal_grad = false;       // keep normal channels (4..6) off opacity/transmittance
@@ -404,12 +413,18 @@ namespace gsplat_lfs {
 #ifdef __CUDACC__
         __host__ __device__
 #endif
+        [[nodiscard]] bool has_behind_surface() const {
+            return behind_surface_limit != nullptr && behind_surface_weight != nullptr;
+        }
+#ifdef __CUDACC__
+        __host__ __device__
+#endif
         [[nodiscard]] bool has_value_only_depth() const { return v_depth_value_only != nullptr; }
 #ifdef __CUDACC__
         __host__ __device__
 #endif
         [[nodiscard]] bool enabled() const {
-            return has_median() || has_free_space() || has_value_only_depth() ||
+            return has_median() || has_free_space() || has_behind_surface() || has_value_only_depth() ||
                    value_only_depth_channel || value_only_normal_grad || value_only_median_alpha;
         }
     };

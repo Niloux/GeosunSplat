@@ -125,9 +125,9 @@ namespace {
         EXPECT_FLOAT_EQ(ga[0], 0.0f); // Ignore: 0
         EXPECT_NEAR(ga[1], (sky_scale / 4.0f) * (1.0f / (1.0f - 0.50f)), 1e-5f); // Sky: pushes alpha -> 0
         EXPECT_FLOAT_EQ(ga[2], 0.0f); // Transition Keep (192): no opacity barrier
-        EXPECT_NEAR(ga[3], -(solid_scale / 4.0f) * (1.0f / 0.25f), 1e-5f); // Solid Keep (255): pushes alpha -> 1
+        EXPECT_NEAR(ga[3], -(solid_scale / 4.0f) * (1.0f / 0.25f + 10.0f * (0.98f - 0.25f)), 1e-5f); // Solid Keep (255): pushes alpha -> 1
 
-        // Check clamping at alpha <= 0.05 (max slope -20) and solid_override_mask path.
+        // Check clamping at alpha <= 0.05 (max slope -20 minus hinge term) and solid_override_mask path.
         const auto alpha_low = Tensor::from_vector({0.01f, 0.01f, 0.01f, 0.01f}, {H, W}, Device::CUDA);
         const std::vector<uint8_t> legacy_mask_host{0, 128, 255, 255};
         const std::vector<uint8_t> override_host{0, 0, 0, 1};
@@ -138,7 +138,41 @@ namespace {
         cudaDeviceSynchronize();
         const auto ga_ov = pen_ov.grad_alpha.cpu().to_vector();
         EXPECT_FLOAT_EQ(ga_ov[2], 0.0f);
-        EXPECT_NEAR(ga_ov[3], -(solid_scale / 4.0f) * 20.0f, 1e-5f);
+        EXPECT_NEAR(ga_ov[3], -(solid_scale / 4.0f) * (20.0f + 10.0f * (0.98f - 0.01f)), 1e-5f);
+
+        // At alpha=0.99 (>= 0.98), hinge term is zero: pure -log(a) loss & -1/a gradient.
+        {
+            const auto a99 = Tensor::full({1, 1}, 0.99f, Device::CUDA);
+            const auto m_t = tensor_from_u8({255}, {1, 1});
+            const auto p99 = lfs::training::losses::fuse_mask_opacity_penalty(
+                ws, a99, m_t, Tensor{}, 1.0f, 0.0f, true, true, solid_scale);
+            cudaDeviceSynchronize();
+            EXPECT_NEAR(p99.loss.item(), -solid_scale * std::log(0.99f), 1e-6f);
+            EXPECT_NEAR(p99.grad_alpha.cpu().to_vector()[0], -solid_scale / 0.99f, 1e-5f);
+        }
+
+        // Finite-difference check for deficit-only hinge barrier at alpha=0.50 and alpha=0.85,
+        // and verify strictly stronger inward pull than pure -log(a).
+        for (const float a0 : {0.50f, 0.85f}) {
+            const auto a_t = Tensor::full({1, 1}, a0, Device::CUDA);
+            const auto m_t = tensor_from_u8({255}, {1, 1});
+            const auto p0 = lfs::training::losses::fuse_mask_opacity_penalty(
+                ws, a_t, m_t, Tensor{}, 1.0f, 0.0f, true, true, solid_scale);
+            cudaDeviceSynchronize();
+            const float analytic = p0.grad_alpha.cpu().to_vector()[0];
+            EXPECT_LT(analytic, -solid_scale / a0);
+            constexpr float kEps = 1e-3f;
+            const auto pp = lfs::training::losses::fuse_mask_opacity_penalty(
+                ws, Tensor::full({1, 1}, a0 + kEps, Device::CUDA), m_t, Tensor{}, 1.0f, 0.0f, true, true, solid_scale);
+            cudaDeviceSynchronize();
+            const float loss_p = pp.loss.item();
+            const auto pm = lfs::training::losses::fuse_mask_opacity_penalty(
+                ws, Tensor::full({1, 1}, a0 - kEps, Device::CUDA), m_t, Tensor{}, 1.0f, 0.0f, true, true, solid_scale);
+            cudaDeviceSynchronize();
+            const float loss_m = pm.loss.item();
+            const float fd = (loss_p - loss_m) / (2.0f * kEps);
+            EXPECT_NEAR(analytic, fd, 5e-4f);
+        }
     }
 
     TEST(SkyboxBoundaryTest, SolidAlphaErrorBoostsOnlySolidKeepPixels) {
@@ -159,6 +193,44 @@ namespace {
         EXPECT_FLOAT_EQ(err[1], 0.25f);
         EXPECT_FLOAT_EQ(err[2], 0.25f);
         EXPECT_NEAR(err[3], 0.25f + 0.5f * 0.8f, 1e-6f);
+    }
+
+    TEST(SkyboxBoundaryTest, SolidAlphaErrorDiffusesHoleToSolidRimOnly) {
+        using namespace lfs::core;
+        constexpr int H = 5;
+        constexpr int W = 7;
+        // Row 2 layout: [0]=0(ignore), [1]=128(sky), [2]=192(trans), [3]=255(alpha=1, 2px from hole),
+        // [4]=255(alpha=1, 1px from hole), [5]=255(alpha=0.0 hole), [6]=255(alpha=0.95 -> ndef<=0.15 ignored).
+        std::vector<uint8_t> mask_host(static_cast<size_t>(H * W), 255u);
+        std::vector<float> alpha_host(static_cast<size_t>(H * W), 1.0f);
+        for (int y = 0; y < H; ++y) {
+            mask_host[static_cast<size_t>(y * W + 0)] = 0u;
+            mask_host[static_cast<size_t>(y * W + 1)] = 128u;
+            mask_host[static_cast<size_t>(y * W + 2)] = 192u;
+            alpha_host[static_cast<size_t>(y * W + 0)] = 0.0f;
+            alpha_host[static_cast<size_t>(y * W + 1)] = 0.0f;
+            alpha_host[static_cast<size_t>(y * W + 2)] = 0.0f;
+        }
+        alpha_host[2 * W + 5] = 0.0f;  // solid hole at (5, 2)
+        alpha_host[2 * W + 6] = 0.95f; // shallow dip <= 0.15 should not diffuse further
+
+        const auto mask_u8 = tensor_from_u8(mask_host, {H, W});
+        const auto alpha = Tensor::from_vector(alpha_host, {H, W}, Device::CUDA);
+        auto error_map = Tensor::zeros({H, W}, Device::CUDA);
+
+        lfs::training::kernels::launch_add_solid_alpha_error_u8(
+            alpha.ptr<float>(), mask_u8.ptr<uint8_t>(), nullptr,
+            error_map.ptr<float>(), H, W, 0.5f, nullptr);
+        cudaDeviceSynchronize();
+
+        const auto err = error_map.cpu().to_vector();
+        EXPECT_FLOAT_EQ(err[2 * W + 0], 0.0f); // Ignore never receives solid error
+        EXPECT_FLOAT_EQ(err[2 * W + 1], 0.0f); // Sky never receives solid error
+        EXPECT_FLOAT_EQ(err[2 * W + 2], 0.0f); // Transition 192 never receives solid error
+        EXPECT_NEAR(err[2 * W + 3], 0.5f * 0.40f * 1.0f, 1e-6f); // 2px Chebyshev from solid hole
+        EXPECT_NEAR(err[2 * W + 4], 0.5f * 0.75f * 1.0f, 1e-6f); // 1px Chebyshev from solid hole
+        EXPECT_NEAR(err[2 * W + 5], 0.5f * 1.0f, 1e-6f);         // Hole center
+        EXPECT_NEAR(err[2 * W + 6], 0.5f * 0.75f * 1.0f, 1e-6f); // 1px from hole overrides own 0.05
     }
 
     TEST(SkyboxBoundaryTest, RoiWeightMapRetainsOnlyUnrenderedSolidHoles) {
