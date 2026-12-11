@@ -372,4 +372,90 @@ namespace {
         EXPECT_NEAR(grads[2], sky_reg.weight * (100.0f * inv_area) * 0.05f, 1e-4f);
     }
 
+    TEST(SkyboxBoundaryTest, FitParallaxPriorLocksClosedWhenAllSegmentMasksLackSkyBand) {
+        constexpr int kW = 32;
+        constexpr int kH = 32;
+        constexpr int kViews = 6;
+        constexpr double kPi = 3.14159265358979323846;
+
+        auto make_views = [&](const bool with_mask, const uint8_t upper_band_val) {
+            std::vector<lfs::training::ParallaxViewInput> views;
+            views.reserve(kViews);
+            for (int v = 0; v < kViews; ++v) {
+                const double a = 2.0 * kPi * static_cast<double>(v) / static_cast<double>(kViews);
+                lfs::training::ParallaxViewInput view;
+                view.rotation_w2c = {1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0};
+                view.cam_center = {2.0 * std::cos(a), 0.0, 2.0 * std::sin(a)};
+                view.fx = 16.0;
+                view.fy = 16.0;
+                view.cx = 16.0;
+                view.cy = 16.0;
+                view.model = static_cast<int>(lfs::core::CameraModelType::PINHOLE);
+                view.width = kW;
+                view.height = kH;
+                view.rgb_hwc.resize(static_cast<size_t>(kW) * static_cast<size_t>(kH) * 3u);
+                for (int y = 0; y < kH; ++y) {
+                    const float c = (y < 13) ? 0.95f : 0.20f;
+                    for (int x = 0; x < kW; ++x) {
+                        const size_t base = (static_cast<size_t>(y) * static_cast<size_t>(kW) +
+                                             static_cast<size_t>(x)) *
+                                            3u;
+                        view.rgb_hwc[base + 0] = c;
+                        view.rgb_hwc[base + 1] = c;
+                        view.rgb_hwc[base + 2] = c;
+                    }
+                }
+                if (with_mask) {
+                    view.mask_u8.assign(static_cast<size_t>(kW) * static_cast<size_t>(kH), 255u);
+                    for (int y = 0; y < kH; ++y) {
+                        for (int x = 0; x < kW; ++x) {
+                            const size_t idx = static_cast<size_t>(y) * static_cast<size_t>(kW) +
+                                               static_cast<size_t>(x);
+                            if (x == 0 || x == kW - 1 || y == 0 || y == kH - 1) {
+                                view.mask_u8[idx] = 0u;
+                            } else if (upper_band_val != 255u && y < 8) {
+                                view.mask_u8[idx] = upper_band_val;
+                            }
+                        }
+                    }
+                }
+                views.push_back(std::move(view));
+            }
+            return views;
+        };
+
+        lfs::training::BackgroundSHConfig cfg{};
+        cfg.cubemap_res = 0;
+
+        // 1. Unmasked views with bright upper hemisphere -> open via brightness parallax.
+        lfs::training::BackgroundSH sky_unmasked(3, cfg);
+        const auto sum1 = sky_unmasked.fit_parallax_prior_from_views(make_views(false, 255u));
+        EXPECT_FALSE(sum1.closed_scene);
+        EXPECT_FALSE(sky_unmasked.is_closed_black());
+
+        // 2. All views carry {0, 255} authored masks with zero sky (128) pixels -> lock closed.
+        lfs::training::BackgroundSH sky_nosky(3, cfg);
+        const auto sum2 = sky_nosky.fit_parallax_prior_from_views(make_views(true, 255u));
+        EXPECT_TRUE(sum2.closed_scene);
+        EXPECT_TRUE(sky_nosky.is_closed_black());
+
+        // 3. All views carry {0, 128, 255} masks with sky (128) band -> remain open.
+        lfs::training::BackgroundSH sky_masked(3, cfg);
+        const auto sum3 = sky_masked.fit_parallax_prior_from_views(make_views(true, 128u));
+        EXPECT_FALSE(sum3.closed_scene);
+        EXPECT_FALSE(sky_masked.is_closed_black());
+
+        // 4. All views carry {0, 192, 255} masks (transition band present, zero 128 pixels) -> remain open.
+        lfs::training::BackgroundSH sky_transition(3, cfg);
+        const auto sum4 = sky_transition.fit_parallax_prior_from_views(make_views(true, 192u));
+        EXPECT_FALSE(sum4.closed_scene);
+        EXPECT_FALSE(sky_transition.is_closed_black());
+
+        // 5. All views carry {0, 255} masks with allow_closed_without_sky_mask = false -> remain open.
+        lfs::training::BackgroundSH sky_disallowed(3, cfg);
+        const auto sum5 = sky_disallowed.fit_parallax_prior_from_views(make_views(true, 255u), false);
+        EXPECT_FALSE(sum5.closed_scene);
+        EXPECT_FALSE(sky_disallowed.is_closed_black());
+    }
+
 } // namespace

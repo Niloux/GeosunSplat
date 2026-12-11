@@ -129,8 +129,10 @@ namespace lfs::training {
                                               SkyPriorMaskMode mask_mode = SkyPriorMaskMode::None,
                                               bool use_alpha_as_mask = false,
                                               bool invert_masks = false,
-                                              float mask_threshold = 0.5f);
-        ParallaxFitSummary fit_parallax_prior_from_views(const std::vector<ParallaxViewInput>& views);
+                                              float mask_threshold = 0.5f,
+                                              bool allow_closed_without_sky_mask = true);
+        ParallaxFitSummary fit_parallax_prior_from_views(const std::vector<ParallaxViewInput>& views,
+                                                         bool allow_closed_without_sky_mask = true);
 
         void render(const lfs::core::Camera& camera, lfs::core::Tensor& out,
                     const BackgroundSHMask* mask = nullptr,

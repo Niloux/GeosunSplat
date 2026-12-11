@@ -2529,7 +2529,8 @@ namespace lfs::training {
                         prior_mode,
                         params_.optimization.use_alpha_as_mask,
                         params_.optimization.invert_masks,
-                        params_.optimization.mask_threshold);
+                        params_.optimization.mask_threshold,
+                        !mask_solid_band_authored_);
                     mask_solid_band_authored_ = mask_solid_band_authored_ || summary.has_transition_mask_band;
                 }
                 publish_skybox_snapshot();
@@ -3288,7 +3289,8 @@ namespace lfs::training {
                 prior_mode,
                 params.optimization.use_alpha_as_mask,
                 params.optimization.invert_masks,
-                params.optimization.mask_threshold);
+                params.optimization.mask_threshold,
+                !mask_solid_band_authored_);
             mask_solid_band_authored_ = mask_solid_band_authored_ || summary.has_transition_mask_band;
         }
 

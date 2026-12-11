@@ -211,6 +211,7 @@ namespace lfs::training {
             std::vector<float> val_samples;
             bool valid = false;
             bool has_transition_mask_band = false;
+            bool has_mask = false;
         };
 
         template <typename T>
@@ -268,6 +269,7 @@ namespace lfs::training {
             const uint8_t* mask_u8 = nullptr) {
             CameraBinSummary summary;
             summary.cam_center = cam_center;
+            summary.has_mask = (mask_u8 != nullptr);
             const bool needs_focal = model != sky::kModelOrtho && model != sky::kModelEquirectangular;
             if (width <= 0 || height <= 0 || !rgb_hwc || (needs_focal && (!(fx > 0.0) || !(fy > 0.0))))
                 return summary;
@@ -435,7 +437,8 @@ namespace lfs::training {
             const std::vector<CameraBinSummary>& summaries,
             const UpFrame& frame,
             const double r_orb,
-            const int degree) {
+            const int degree,
+            const bool allow_closed_without_sky_mask = true) {
             const int k_count = coefficient_count(degree);
             ParallaxFitSolveResult result;
             result.coeffs.assign(static_cast<size_t>(k_count * 3), 0.0f);
@@ -485,12 +488,15 @@ namespace lfs::training {
             std::array<glm::dvec3, kParallaxBins> sky_mask_sum{};
             size_t total_sky_mask_pixels = 0;
 
+            int masked_views = 0;
             for (const auto& s : summaries) {
                 if (!s.valid)
                     continue;
                 if (s.has_transition_mask_band)
                     result.summary.has_transition_mask_band = true;
                 ++result.summary.views_used;
+                if (s.has_mask)
+                    ++masked_views;
                 val_samples.insert(val_samples.end(), s.val_samples.begin(), s.val_samples.end());
                 for (const int b : s.obs_bins)
                     ++cam_cnt[static_cast<size_t>(b)];
@@ -611,6 +617,17 @@ namespace lfs::training {
                 result.summary.stage2_bins = fb_bins;
                 result.summary.stage2_sky_fraction = static_cast<float>(fb_omega / tot_omega);
                 result.summary.closed_scene = false;
+                result.used_sky_masks = true;
+                return result;
+            }
+            if (allow_closed_without_sky_mask &&
+                masked_views == result.summary.views_used &&
+                !result.summary.has_transition_mask_band) {
+                // All valid sampled views carry authored Segment/SegmentAndIgnore masks with
+                // zero sky (128) pixels and no outdoor 4-band signal. Lock closed so unmasked
+                // brightness parallax cannot hallucinate a frozen skybox that suppresses the
+                // upper-hemisphere solid barrier.
+                set_closed_scene();
                 result.used_sky_masks = true;
                 return result;
             }
@@ -907,7 +924,9 @@ namespace lfs::training {
         sky_obs_count_ = Tensor::zeros({1}, Device::CUDA, DataType::Int32);
     }
 
-    ParallaxFitSummary BackgroundSH::fit_parallax_prior_from_views(const std::vector<ParallaxViewInput>& views) {
+    ParallaxFitSummary BackgroundSH::fit_parallax_prior_from_views(
+        const std::vector<ParallaxViewInput>& views,
+        const bool allow_closed_without_sky_mask) {
         const auto t0 = std::chrono::steady_clock::now();
         std::vector<glm::dvec3> centers;
         glm::dvec3 mean_up(0.0);
@@ -943,7 +962,7 @@ namespace lfs::training {
                 v.rgb_hwc.data(), frame, mask_ptr);
         }
 
-        const auto solved = solve_parallax_bins(summaries, frame, r_orb, degree_);
+        const auto solved = solve_parallax_bins(summaries, frame, r_orb, degree_, allow_closed_without_sky_mask);
         const auto k = static_cast<size_t>(num_coeffs());
         std::vector<float> full_values(3 * k * 3, 0.0f);
         std::copy(solved.coeffs.begin(), solved.coeffs.end(), full_values.begin());
@@ -983,7 +1002,8 @@ namespace lfs::training {
         const SkyPriorMaskMode mask_mode,
         const bool use_alpha_as_mask,
         const bool invert_masks,
-        const float mask_threshold) {
+        const float mask_threshold,
+        const bool allow_closed_without_sky_mask) {
         const bool use_segment_sky_masks = mask_mode != SkyPriorMaskMode::None;
         struct CameraJob {
             std::filesystem::path image_path;
@@ -1182,7 +1202,7 @@ namespace lfs::training {
             for (auto& t : threads)
                 t.join();
         }
-        return fit_parallax_prior_from_views(decoded);
+        return fit_parallax_prior_from_views(decoded, allow_closed_without_sky_mask);
     }
 
     void BackgroundSH::render_snapshot(const lfs::core::SkyboxSHSnapshot& snapshot,
