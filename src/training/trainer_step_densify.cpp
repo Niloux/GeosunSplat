@@ -102,6 +102,27 @@ namespace lfs::training {
                 optimizer.set_crop_damping_mask({});
             return;
         }
+        if (!params_.optimization.pose_opt && !cropbox_->inverse) {
+            const auto& R = camera.R();
+            const auto& T = camera.T();
+            if (R.is_valid() && T.is_valid() && R.device() == lfs::core::Device::CPU &&
+                T.device() == lfs::core::Device::CPU && R.numel() >= 9 && T.numel() >= 3) {
+                const auto r = R.contiguous().to_vector();
+                const auto t = T.contiguous().to_vector();
+                const glm::vec3 centre(-(r[0] * t[0] + r[3] * t[1] + r[6] * t[2]),
+                                       -(r[1] * t[0] + r[4] * t[1] + r[7] * t[2]),
+                                       -(r[2] * t[0] + r[5] * t[1] + r[8] * t[2]));
+                const glm::vec3 cam_box = glm::vec3(cropbox_->world_to_cropbox * glm::vec4(centre, 1.0f));
+                if (std::isfinite(cam_box.x) && std::isfinite(cam_box.y) && std::isfinite(cam_box.z) &&
+                    cam_box.x >= cropbox_->min.x + 1e-4f && cam_box.x <= cropbox_->max.x - 1e-4f &&
+                    cam_box.y >= cropbox_->min.y + 1e-4f && cam_box.y <= cropbox_->max.y - 1e-4f &&
+                    cam_box.z >= cropbox_->min.z + 1e-4f && cam_box.z <= cropbox_->max.z - 1e-4f) {
+                    if (optimizer.crop_damping_mask().is_valid())
+                        optimizer.set_crop_damping_mask({});
+                    return;
+                }
+            }
+        }
         const auto means = model.get_means().contiguous();
         const auto scales = model.scaling_raw().contiguous();
         auto rejected = bool_rows(cropbox_view_reject_, n);
@@ -588,12 +609,26 @@ namespace lfs::training {
                                         .linear_opacity_grad = has_segment_sky_mask && eligible_ptr != nullptr,
                                     };
                                 }
-                                kernels::launch_gut_visible_opacity_regularization(
-                                    model.opacity_raw().ptr<float>(), coverage,
-                                    gut_view_compensation.is_valid() ? gut_view_compensation.ptr<float>() : nullptr,
-                                    opacity_grad.ptr<float>(), n, gut_visible_opacity_weight,
-                                    inv_image_area, stream, sky_reg);
-                                opacity_grad.set_stream(stream);
+                                const int32_t* vis_gids_ptr = nullptr;
+                                size_t vis_gids_count = 0;
+                                bool skip_empty_vis = false;
+                                if (r_output.has_vis_gids && r_output.vis_gids_model_size == static_cast<size_t>(n)) {
+                                    if (r_output.vis_gids.is_valid() && r_output.vis_gids.numel() > 0) {
+                                        r_output.vis_gids.sync_to_stream(stream);
+                                        vis_gids_ptr = r_output.vis_gids.ptr<int32_t>();
+                                        vis_gids_count = r_output.vis_gids.numel();
+                                    } else {
+                                        skip_empty_vis = true;
+                                    }
+                                }
+                                if (!skip_empty_vis) {
+                                    kernels::launch_gut_visible_opacity_regularization(
+                                        model.opacity_raw().ptr<float>(), coverage,
+                                        gut_view_compensation.is_valid() ? gut_view_compensation.ptr<float>() : nullptr,
+                                        opacity_grad.ptr<float>(), n, gut_visible_opacity_weight,
+                                        inv_image_area, stream, sky_reg, vis_gids_ptr, vis_gids_count);
+                                    opacity_grad.set_stream(stream);
+                                }
                             }
                         }
                         const float erank_weight = update_gaussians_this_iter ? step_params.erank_reg : 0.0f;
@@ -607,8 +642,13 @@ namespace lfs::training {
                         const bool can_fold_gut_reg =
                             update_gaussians_this_iter && !in_sparsification &&
                             !refining_this_step && !morton_due && !is_loss_readback_iteration(iter);
-                        if (n > 0 && (erank_weight > 0.0f || dc_weight > 0.0f || log_scale_weight > 0.0f ||
-                                      flatten_weight > 0.0f || gut_opacity_reg_weight > 0.0f)) {
+                        const bool has_gut_reg_weights =
+                            erank_weight > 0.0f || dc_weight > 0.0f || log_scale_weight > 0.0f ||
+                            flatten_weight > 0.0f || gut_opacity_reg_weight > 0.0f;
+                        const bool has_gut_lazy_peak =
+                            can_fold_gut_reg && gut_rendered_only &&
+                            blend_peak_rows.is_valid() && blend_peak_rows.numel() == static_cast<size_t>(n);
+                        if (n > 0 && (has_gut_reg_weights || has_gut_lazy_peak)) {
                             const float* blend_peak = gut_rendered_only ? blend_peak_rows.ptr<float>() : nullptr;
                             if (can_fold_gut_reg) {
                                 gaussian_optimizer.set_gut_regularization({
@@ -618,7 +658,8 @@ namespace lfs::training {
                                     .flatten_weight = flatten_weight,
                                     .dc_weight = dc_weight,
                                     .dc_max_rgb = cached_dc_max_rgb_,
-                                    .opacity_reg_weight = gut_opacity_reg_weight});
+                                    .opacity_reg_weight = gut_opacity_reg_weight,
+                                    .trust_blend_peak_for_active = gut_rendered_only && (blend_peak != nullptr)});
                             } else {
                                 const auto device_scalar = [](lfs::core::Tensor& t) -> lfs::core::Tensor {
                                     if (!t.is_valid())
@@ -891,7 +932,6 @@ namespace lfs::training {
                             ++mutation_epoch_;
                             persistent_commit = true;
                             post_backward_or_undo(iter, r_output, refine_undone);
-                            maybe_morton_reorder(iter, refining);
                         }
                         const bool fuse_gut_shN_here =
                             !in_popspa && !in_controller_phase &&
@@ -927,6 +967,10 @@ namespace lfs::training {
                                     nvtxRangePop();
                                 }
                             }
+                        }
+
+                        if (update_gaussians_this_iter && !in_sparsification) {
+                            maybe_morton_reorder(iter, refining);
                         }
 
                         const bool topology_changed =

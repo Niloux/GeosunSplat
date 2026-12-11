@@ -38,6 +38,9 @@ namespace gsplat_lfs {
         const float* unit_rays = nullptr;
         // Optional LPT work-order array (C == 1).
         const int32_t* tile_order = nullptr;
+        // Optional bounded arena scratch for Split-K heavy-tile forward (C == 1).
+        void* splitk_scratch = nullptr;
+        size_t splitk_scratch_bytes = 0;
         [[nodiscard]] bool valid() const { return means2d && conics && radii; }
     };
     struct TileBatch {

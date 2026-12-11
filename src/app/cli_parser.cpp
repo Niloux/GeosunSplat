@@ -1171,6 +1171,16 @@ namespace lfs::app {
                 optimization_cli_help("--morton-reorder-interval"), {"morton-reorder-interval"});
             ::args::ValueFlag<int> max_cap(
                 training_group, "max_cap", optimization_cli_help("--max-cap"), {"max-cap"});
+            ::args::ValueFlag<std::uint64_t> seed_flag(
+                training_group, "seed", "Deterministic training/MRNF seed", {"seed"});
+            ::args::Flag sync_blob_seeding_flag(
+                training_group, "sync_blob_seeding",
+                "Synchronously join blob seeding at refine boundaries for deterministic evaluation",
+                {"sync-blob-seeding"});
+            ::args::Flag full_budget_schedule_flag(
+                training_group, "full_budget_schedule",
+                "Lock scene_policy iteration and max_cap budget to full registered image count",
+                {"full-budget-schedule"});
             ::args::ValueFlag<float> min_opacity(
                 training_group, "min_opacity", optimization_cli_help("--min-opacity"), {"min-opacity"});
             ::args::ValueFlag<std::string> cropbox(
@@ -1303,6 +1313,10 @@ namespace lfs::app {
                 dataset_group, "images", "Images folder name", {"images"});
             ::args::ValueFlag<int> test_every(
                 dataset_group, "test_every", "Use every Nth image as test", {"test-every"});
+            ::args::ValueFlag<std::string> val_list_flag(
+                dataset_group, "path",
+                "Text file listing held-out validation image names (one per line)",
+                {"val-list"});
             ::args::MapFlag<std::string, int> resize_factor(
                 dataset_group, "resize_factor",
                 "Resize resolution by factor: auto, 1, 2, 4, 8 (default: auto)",
@@ -1504,6 +1518,18 @@ namespace lfs::app {
                 output_group, "eval_all", optimization_cli_help("--eval-all"), {"eval-all"});
             ::args::Flag eval_flip(
                 output_group, "eval_flip", optimization_cli_help("--eval-flip"), {"eval-flip"});
+            ::args::Flag eval_align_flag(
+                output_group, "eval_align",
+                "Score geometrically aligned renders even when calibration_correction is disabled",
+                {"eval-align"});
+            ::args::Flag eval_photo_align_flag(
+                output_group, "eval_photo_align",
+                "Also score 1-DoF exposure-aligned PSNR during evaluation",
+                {"eval-photo-align"});
+            ::args::ValueFlag<std::string> eval_only_model(
+                output_group, "model_path",
+                "Offline evaluation mode: score an exported .ply or .sog model without training",
+                {"eval-only"});
             ::args::Flag eval_green_infill(
                 output_group, "eval_green_infill",
                 optimization_cli_help("--eval-green-infill"), {"eval-green-infill"});
@@ -1802,9 +1828,19 @@ namespace lfs::app {
                 resolved_output_path = lfs::core::utf8_to_path(::args::get(output_path));
             }
 
-            const bool is_headless = !gui_available || out.invoked_as_headless_alias || bool(headless);
+            const bool is_eval_only = eval_only_model && !::args::get(eval_only_model).empty();
+            const bool is_headless =
+                !gui_available || out.invoked_as_headless_alias || bool(headless) || is_eval_only;
             if (is_headless && !resolved_view_path.empty()) {
                 return std::unexpected("--view cannot be used in headless mode");
+            }
+            if (is_eval_only) {
+                const auto model_path = absolute_input_path(::args::get(eval_only_model));
+                if (!lfs::core::native_fs::is_regular_file(model_path)) {
+                    return std::unexpected(std::format("ERROR: --eval-only model file does not exist: {}",
+                                                       lfs::core::path_to_utf8(model_path)));
+                }
+                params->eval_only_model_path = model_path;
             }
             if (is_headless && resolved_data_path.empty()) {
                 return std::unexpected(std::format(
@@ -2195,6 +2231,8 @@ namespace lfs::app {
                 const bool max_cap_present = cli_option_present({"--max-cap"});
                 const bool images_present = cli_option_present({"--images"});
                 const bool test_every_present = cli_option_present({"--test-every"});
+                const bool val_list_present = cli_option_present({"--val-list"});
+                const bool seed_present = cli_option_present({"--seed"});
                 const bool thin_structure_present = cli_option_present({"--thin-structure-weight"});
                 const bool late_lr_present = cli_option_present({"--late-lr-anneal"});
                 const bool grad_loss_present = cli_option_present({"--gradient-loss-weight"});
@@ -2248,8 +2286,19 @@ namespace lfs::app {
                 const bool output_name_present = cli_option_present({"--output-name"});
 
                 if (max_cap_present) opt.max_cap = ::args::get(max_cap);
+                if (seed_present) opt.seed = ::args::get(seed_flag);
+                if (sync_blob_seeding_flag) opt.sync_blob_seeding = true;
+                if (full_budget_schedule_flag) opt.full_budget_schedule = true;
                 if (images_present) ds.images = ::args::get(images_folder);
                 if (test_every_present) ds.test_every = ::args::get(test_every);
+                if (val_list_present) {
+                    const auto vpath = absolute_input_path(::args::get(val_list_flag));
+                    if (!lfs::core::native_fs::is_regular_file(vpath)) {
+                        return std::unexpected(std::format("ERROR: --val-list file does not exist: {}",
+                                                           lfs::core::path_to_utf8(vpath)));
+                    }
+                    ds.val_list_path = vpath;
+                }
                 if (thin_structure_present) opt.thin_structure_weight = ::args::get(thin_structure_weight);
                 if (late_lr_present) opt.late_lr_anneal = ::args::get(late_lr_anneal);
                 if (grad_loss_present) opt.gradient_loss_weight = ::args::get(gradient_loss_weight);
@@ -2315,10 +2364,12 @@ namespace lfs::app {
                 if (opt.ppisp_use_controller || opt.ppisp_freeze_from_sidecar) {
                     opt.use_ppisp = true;
                 }
-                set_flag(bool(enable_eval), opt.enable_eval);
+                set_flag(bool(enable_eval) || is_eval_only, opt.enable_eval);
                 set_flag(bool(eval_all), opt.eval_all);
                 set_flag(bool(eval_all), opt.enable_eval);
                 set_flag(bool(eval_flip), opt.eval_flip);
+                set_flag(bool(eval_align_flag), opt.eval_align);
+                set_flag(bool(eval_photo_align_flag), opt.eval_photo_align);
                 set_flag(bool(eval_green_infill), opt.eval_green_infill);
                 set_flag(bool(eval_green_infill), opt.enable_eval);
                 if (cli_option_present({"--eval-space"})) opt.eval_space = ::args::get(eval_space);
@@ -2424,6 +2475,7 @@ namespace lfs::app {
                         policy_opts.explicit_use_depth_loss = bool(use_depth_loss);
                         policy_opts.explicit_use_normal_loss = bool(use_normal_loss);
                         policy_opts.explicit_cropbox = bool(cropbox) || params->cropbox.has_value();
+                        policy_opts.lock_full_budget = opt.full_budget_schedule;
                         if (const auto res =
                                 lfs::io::apply_scene_bundle_policy(*params, **bundle, policy_opts);
                             !res) {
@@ -2450,6 +2502,7 @@ namespace lfs::app {
 
                 note_ds("images", images_present);
                 note_ds("test_every", test_every_present);
+                note_ds("val_list_path", val_list_present);
                 note_ds("timelapse_images", timelapse_images_present);
                 note_ds("timelapse_every", timelapse_every_present);
                 note_ds("output_name", output_name_present);
@@ -2509,9 +2562,14 @@ namespace lfs::app {
                 note_opt("ppisp_use_controller", bool(ppisp_controller));
                 note_opt("ppisp_freeze_from_sidecar", bool(ppisp_freeze_from_sidecar));
                 note_opt("ppisp_sidecar_path", ppisp_sidecar_present);
-                note_opt("enable_eval", bool(enable_eval) || bool(eval_all) || bool(eval_green_infill));
+                note_opt("enable_eval", bool(enable_eval) || bool(eval_all) || bool(eval_green_infill) || is_eval_only);
                 note_opt("eval_all", bool(eval_all));
                 note_opt("eval_flip", bool(eval_flip));
+                note_opt("eval_align", bool(eval_align_flag));
+                note_opt("eval_photo_align", bool(eval_photo_align_flag));
+                note_opt("full_budget_schedule", bool(full_budget_schedule_flag));
+                note_opt("seed", seed_present);
+                note_opt("sync_blob_seeding", bool(sync_blob_seeding_flag));
                 note_opt("eval_green_infill", bool(eval_green_infill));
                 note_opt("eval_space", cli_option_present({"--eval-space"}));
                 note_opt("eval_bit_depth", cli_option_present({"--eval-bit-depth"}));
@@ -2692,6 +2750,21 @@ namespace lfs::app {
             if (flag_given("--eval-flip") && !params->optimization.enable_eval) {
                 return std::unexpected("--eval-flip needs --eval or --eval-all; without them no evaluation runs");
             }
+            if (flag_given("--eval-align") && !params->optimization.enable_eval) {
+                return std::unexpected("--eval-align needs --eval, --eval-all, or --eval-only");
+            }
+            if (flag_given("--eval-photo-align") && !params->optimization.enable_eval) {
+                return std::unexpected("--eval-photo-align needs --eval, --eval-all, or --eval-only");
+            }
+            if (flag_given("--val-list") && !params->optimization.enable_eval) {
+                return std::unexpected("--val-list needs --eval or --eval-only");
+            }
+            if (flag_given("--val-list") && params->optimization.eval_all) {
+                return std::unexpected("--val-list selects held-out images and cannot be combined with --eval-all");
+            }
+            if (flag_given("--val-list") && flag_given("--test-every")) {
+                return std::unexpected("--val-list cannot be combined with --test-every");
+            }
             if (flag_given("--eval-mask-report") && !params->optimization.enable_eval) {
                 return std::unexpected("--eval-mask-report needs --eval or --eval-all; without them no evaluation runs");
             }
@@ -2709,7 +2782,8 @@ namespace lfs::app {
                 return std::unexpected("ERROR: " + err);
             }
 
-            out.mode = is_headless ? AppMode::HeadlessTrain : AppMode::Gui;
+            out.mode = is_eval_only ? AppMode::HeadlessEvalOnly
+                                    : (is_headless ? AppMode::HeadlessTrain : AppMode::Gui);
             out.data_path = params->dataset.data_path;
             out.config_path = resolved_config_path;
             out.view_path = resolved_view_path;

@@ -582,9 +582,7 @@ namespace lfs::training::morton {
         if (stream == nullptr) {
             stream = core::getCurrentCUDAStream();
         }
-        if (splat.means().stream() != stream) {
-            splat.means().set_stream(stream);
-        }
+        splat.means().sync_to_stream(stream);
 
         if (optimizer != nullptr) {
             optimizer->flush_lazy_steps();

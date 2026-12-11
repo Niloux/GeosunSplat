@@ -133,12 +133,8 @@ namespace lfs::app {
         return std::nullopt;
     }
 
-    void configure_lpips_preparer(lfs::training::Trainer& trainer,
-                                  const lfs::core::param::TrainingParameters& params) {
-        if (!params.optimization.enable_eval) {
-            return;
-        }
-        trainer.set_lpips_weights_preparer([]() -> std::optional<lfs::core::nn::WeightFile> {
+    std::function<std::optional<lfs::core::nn::WeightFile>()> make_lpips_weights_preparer() {
+        return []() -> std::optional<lfs::core::nn::WeightFile> {
             const auto path = lpips_weights_from_environment();
             if (!path) {
                 return std::nullopt;
@@ -149,7 +145,15 @@ namespace lfs::app {
             }
             LOG_WARN("LPIPS unavailable: {}", weights.error().detail());
             return std::nullopt;
-        });
+        };
+    }
+
+    void configure_lpips_preparer(lfs::training::Trainer& trainer,
+                                  const lfs::core::param::TrainingParameters& params) {
+        if (!params.optimization.enable_eval) {
+            return;
+        }
+        trainer.set_lpips_weights_preparer(make_lpips_weights_preparer());
     }
 
     lfs::core::param::TrainingParameters default_training_parameters() {

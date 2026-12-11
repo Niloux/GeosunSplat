@@ -108,12 +108,52 @@ namespace lfs::training {
     // After the backward: folds the step's peak into the running peak, which halves every
     // peak_half_life_steps(), and counts the step as a render where the splat was seen.
     void MRNF::fold_blend_peak(const bool clear_step_peak) {
-        flush_blend_peak_scale();
         const size_t n = static_cast<size_t>(_splat_data->size());
         if (n == 0 || _blend_peak.numel() != n || _step_blend_peak.numel() != n || _renders.numel() != n) {
             return;
         }
-        const float decay = static_cast<float>(std::pow(0.5, 1.0 / peak_half_life_steps()));
+        const double decay_d = std::pow(0.5, 1.0 / peak_half_life_steps());
+        if (_has_step_vis_gids && _step_vis_gids_model_size == n &&
+            _blend_peak.device() == lfs::core::Device::CUDA) {
+            if (_blend_peak_scale * decay_d < 1e-4) {
+                flush_blend_peak_scale();
+            }
+            _blend_peak_scale *= decay_d;
+            if (_step_vis_gids.is_valid() && _step_vis_gids.numel() > 0) {
+                const cudaStream_t cur_stream = lfs::core::getCurrentCUDAStream();
+                _step_vis_gids.sync_to_stream(cur_stream);
+                _step_blend_peak.sync_to_stream(cur_stream);
+                _blend_peak.sync_to_stream(cur_stream);
+                _renders.sync_to_stream(cur_stream);
+                float* rendered_count_ptr = nullptr;
+                if (_params->gut && _params->opacity_decay_rendered_only &&
+                    _rendered_count.is_valid() && _rendered_count.numel() == n) {
+                    _rendered_count.sync_to_stream(cur_stream);
+                    rendered_count_ptr = _rendered_count.ptr<float>();
+                }
+                const float inv_scale = static_cast<float>(1.0 / _blend_peak_scale);
+                mrnf_strategy::launch_blend_peak_update_sparse(
+                    _step_blend_peak.ptr<float>(),
+                    _blend_peak.ptr<float>(),
+                    _renders.ptr<float>(),
+                    inv_scale,
+                    n,
+                    _step_vis_gids.ptr<int32_t>(),
+                    _step_vis_gids.numel(),
+                    cur_stream,
+                    rendered_count_ptr,
+                    clear_step_peak);
+                _blend_peak.set_stream(cur_stream);
+                _renders.set_stream(cur_stream);
+                if (clear_step_peak)
+                    _step_blend_peak.set_stream(cur_stream);
+                if (rendered_count_ptr != nullptr)
+                    _rendered_count.set_stream(cur_stream);
+            }
+            return;
+        }
+        flush_blend_peak_scale();
+        const float decay = static_cast<float>(decay_d);
         mrnf_strategy::launch_blend_peak_update(_step_blend_peak.ptr<float>(), _blend_peak.ptr<float>(),
                                                 _renders.ptr<float>(),
                                                 decay, n, nullptr,

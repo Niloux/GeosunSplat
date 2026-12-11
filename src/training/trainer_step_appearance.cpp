@@ -331,17 +331,19 @@ namespace lfs::training {
         }
     }
 
-    std::expected<void, std::string> Trainer::initialize_rolling_shutter(
+    std::expected<void, std::string> attach_rolling_shutter_from_dataset(
+        const std::filesystem::path& data_path,
+        const bool undistort,
         const std::vector<std::shared_ptr<lfs::core::Camera>>& cameras) {
         clear_rolling_shutter(cameras);
-        auto table = read_rolling_shutter(params_.dataset.data_path);
+        auto table = read_rolling_shutter(data_path);
         if (!table) {
             return std::unexpected(table.error());
         }
         if (!*table) {
             return {};
         }
-        if (params_.optimization.undistort) {
+        if (undistort) {
             LOG_WARN("{} found but Undistort is enabled; undistorted images have no readout lines, "
                      "training treats them as global shutter",
                      ROLLING_SHUTTER_SIDECAR);
@@ -354,6 +356,12 @@ namespace lfs::training {
         LOG_INFO("Rolling shutter: {} cameras render with the {} readout motion from {}",
                  cameras.size(), (*table)->readout_rows ? "row" : "column", ROLLING_SHUTTER_SIDECAR);
         return {};
+    }
+
+    std::expected<void, std::string> Trainer::initialize_rolling_shutter(
+        const std::vector<std::shared_ptr<lfs::core::Camera>>& cameras) {
+        return attach_rolling_shutter_from_dataset(
+            params_.dataset.data_path, params_.optimization.undistort, cameras);
     }
 
     namespace trainer_detail {

@@ -167,7 +167,8 @@ namespace lfs::io {
         const size_t registered =
             bundle.registered_images > 0 ? static_cast<size_t>(bundle.registered_images) : bundle.images.size();
         size_t train_images = registered;
-        if (opt.holds_out_eval_images() && params.dataset.test_every > 1 && registered > 1) {
+        if (!options.lock_full_budget && !opt.full_budget_schedule &&
+            opt.holds_out_eval_images() && params.dataset.test_every > 1 && registered > 1) {
             const size_t step = static_cast<size_t>(params.dataset.test_every);
             train_images = std::max<size_t>(1, registered - (registered + step - 1) / step);
         }

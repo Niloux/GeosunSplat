@@ -160,6 +160,52 @@ namespace lfs::training {
         return std::move(loaded->mask);
     }
 
+    LoadedEvalMaskWithBands load_eval_mask_with_bands(
+        lfs::core::Camera* cam,
+        lfs::core::Tensor& gt_image,
+        const bool alpha_as_mask,
+        const MetricsMaskLoadConfig& config) {
+        if (cam == nullptr) {
+            return {};
+        }
+        if (cam->has_mask() && is_segment_and_ignore(config.mask_mode)) {
+            const bool cached_before = cam->has_cached_mask();
+            auto raw_mask = cam->load_and_get_mask(
+                config.resize_factor,
+                config.max_width,
+                config.invert_masks,
+                0.0f,
+                false,
+                config.apply_undistortion,
+                true);
+            if (!cached_before)
+                cam->release_cached_mask();
+            if (raw_mask.is_valid() && raw_mask.ndim() == 3 && raw_mask.shape()[0] == 1) {
+                raw_mask = raw_mask.squeeze(0).contiguous();
+            }
+            lfs::core::Tensor semantic_mask;
+            if (raw_mask.is_valid()) {
+                if (raw_mask.dtype() == lfs::core::DataType::UInt8 ||
+                    raw_mask.dtype() == lfs::core::DataType::Bool) {
+                    semantic_mask = raw_mask.to(lfs::core::DataType::UInt8).contiguous();
+                } else {
+                    semantic_mask = (raw_mask.to(lfs::core::DataType::Float32) * 255.0f + 0.5f)
+                                        .clamp(0.0f, 255.0f)
+                                        .to(lfs::core::DataType::UInt8)
+                                        .contiguous();
+                }
+            }
+            return {
+                .keep_mask = classify_keep_mask_for_metrics(raw_mask),
+                .semantic_mask = std::move(semantic_mask),
+            };
+        }
+        return {
+            .keep_mask = load_eval_mask(cam, gt_image, alpha_as_mask, config),
+            .semantic_mask = {},
+        };
+    }
+
     lfs::core::Tensor load_eval_mask_file(
         const lfs::core::Camera& camera,
         const std::filesystem::path& path,

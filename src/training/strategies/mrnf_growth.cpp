@@ -56,6 +56,30 @@ namespace lfs::training {
                 _exchange_window_views = Tensor::zeros({n}, _splat_data->means().device());
             coverage_views = _exchange_window_views.ptr<float>();
         }
+        if (_has_step_vis_gids && _step_vis_gids_model_size == n &&
+            _refine_weight_max.device() == Device::CUDA) {
+            if (_step_vis_gids.is_valid() && _step_vis_gids.numel() > 0) {
+                const cudaStream_t cur_stream = lfs::core::getCurrentCUDAStream();
+                _step_vis_gids.sync_to_stream(cur_stream);
+                _refine_weight_max.sync_to_stream(cur_stream);
+                _splat_data->_densification_info.sync_to_stream(cur_stream);
+                if (coverage_views != nullptr)
+                    _exchange_window_views.sync_to_stream(cur_stream);
+                mrnf_strategy::launch_fold_densification_error_view_sum_and_zero_sparse(
+                    _refine_weight_max.ptr<float>(),
+                    _splat_data->_densification_info.ptr<float>(),
+                    n,
+                    _step_vis_gids.ptr<int32_t>(),
+                    _step_vis_gids.numel(),
+                    coverage_views,
+                    cur_stream);
+                _refine_weight_max.set_stream(cur_stream);
+                _splat_data->_densification_info.set_stream(cur_stream);
+                if (coverage_views != nullptr)
+                    _exchange_window_views.set_stream(cur_stream);
+            }
+            return;
+        }
         mrnf_strategy::launch_fold_densification_error_view_sum_and_zero(
             _refine_weight_max.ptr<float>(),
             _splat_data->_densification_info.ptr<float>(),

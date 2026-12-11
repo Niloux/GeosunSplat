@@ -126,7 +126,8 @@ namespace lfs::training::kernels {
         __global__ void gut_visible_opacity_regularization_kernel(
             const float* opacity_raw, const float* coverage, const float* mip_compensation,
             float* opacity_grad, const size_t n, const float weight, const float inverse_image_area,
-            const GutSkyNullspaceRegularization sky_nullspace) {
+            const GutSkyNullspaceRegularization sky_nullspace,
+            const int32_t* __restrict__ vis_gids, const size_t work_n) {
             __shared__ float s_sky_coeffs[3 * lfs::core::kSkyboxShMaxCoeffs];
             const bool sky_null_active =
                 sky_nullspace.weight > 0.0f && sky_nullspace.sky_sh_coeffs != nullptr &&
@@ -145,7 +146,10 @@ namespace lfs::training::kernels {
                 __syncthreads();
             }
 
-            const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+            const size_t tid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+            if (tid >= work_n)
+                return;
+            const size_t i = vis_gids != nullptr ? static_cast<size_t>(vis_gids[tid]) : tid;
             if (i >= n || coverage[i] <= 0.0f)
                 return;
 
@@ -337,14 +341,17 @@ namespace lfs::training::kernels {
     void launch_gut_visible_opacity_regularization(
         const float* opacity_raw, const float* coverage, const float* mip_compensation,
         float* opacity_grad, const size_t n, const float weight, const float inverse_image_area,
-        cudaStream_t stream, const GutSkyNullspaceRegularization& sky_nullspace) {
+        cudaStream_t stream, const GutSkyNullspaceRegularization& sky_nullspace,
+        const int32_t* vis_gids, const size_t vis_count) {
         stream = resolve_stream(stream);
-        if (n == 0 || (weight <= 0.0f && sky_nullspace.weight <= 0.0f) || inverse_image_area <= 0.0f ||
+        const size_t work_n = (vis_gids != nullptr) ? vis_count : n;
+        if (n == 0 || work_n == 0 || (weight <= 0.0f && sky_nullspace.weight <= 0.0f) || inverse_image_area <= 0.0f ||
             !opacity_raw || !coverage || !opacity_grad)
             return;
         constexpr int kBlock = 256;
-        gut_visible_opacity_regularization_kernel<<<(n + kBlock - 1) / kBlock, kBlock, 0, stream>>>(
-            opacity_raw, coverage, mip_compensation, opacity_grad, n, weight, inverse_image_area, sky_nullspace);
+        gut_visible_opacity_regularization_kernel<<<(work_n + kBlock - 1) / kBlock, kBlock, 0, stream>>>(
+            opacity_raw, coverage, mip_compensation, opacity_grad, n, weight, inverse_image_area, sky_nullspace,
+            vis_gids, work_n);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.regularization.gut_visible_opacity");
     }
 

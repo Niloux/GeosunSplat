@@ -52,7 +52,8 @@ namespace fast_lfs::optimizer::kernels::adam {
         const float screen_share_limit,
         const float screen_share_penalty,
         const uint32_t sr_seed = 0u,
-        const bool sb_comp_lr = false) {
+        const bool sb_comp_lr = false,
+        const int grad_n_prims = -1) {
         using C = lfs::training::joint_adam::DeviceCodec<BITS>;
         constexpr float kInf = 1e30f;
         constexpr int kBS = lfs::training::joint_adam::kBlockSizeDevice;
@@ -112,7 +113,9 @@ namespace fast_lfs::optimizer::kernels::adam {
                 float m = mv.x;
                 float v = mv.y;
                 if (apply_step) {
-                    float grad = param_grad[static_cast<int64_t>(prim) * n_attr + i];
+                    float grad = (grad_n_prims < 0 || prim < grad_n_prims)
+                                     ? param_grad[static_cast<int64_t>(prim) * n_attr + i]
+                                     : 0.0f;
                     float hinge = 0.0f;
                     if (has_ss) {
                         hinge = lfs::training::screen_share_hinge_extra_grad(
@@ -224,39 +227,68 @@ namespace fast_lfs::optimizer::kernels::adam {
         const bool in_range = prim < n_prims;
 
         const int grad_stride = ent.grad_stride > 0 ? ent.grad_stride : n_attr;
-        const int32_t grad_row =
-            in_range ? ((ent.grad_index_map != nullptr) ? ent.grad_index_map[prim] : prim) : -1;
+        const bool has_bp = (in_range && gut_reg.blend_peak != nullptr && gut_reg.blend_peak[prim] > 0.0f);
+        auto resolve_grad_row = [&]() -> int32_t {
+            if (!in_range)
+                return -1;
+            const int32_t raw = (ent.grad_index_map != nullptr) ? ent.grad_index_map[prim] : prim;
+            return (raw >= 0 && (ent.grad_n_prims < 0 || raw < ent.grad_n_prims)) ? raw : -1;
+        };
         const int last_step = (ent.lazy_step != nullptr) ? ent.lazy_step[bidx] : (ent.step_count - 1);
         if (flush_only) {
             if (ent.lazy_step == nullptr || last_step >= ent.step_count) {
                 return;
             }
         } else if (ent.allow_lazy && ent.lazy_step != nullptr) {
-            bool prim_active = false;
+            bool prim_active = has_bp;
             if (in_range) {
-                if (ent.check_grad_for_active && param_grad != nullptr && grad_row >= 0) {
-#pragma unroll
-                    for (int i = 0; i < kMaxAttr; ++i) {
-                        if (i >= n_attr)
-                            break;
-                        if (param_grad[static_cast<int64_t>(grad_row) * grad_stride + i] != 0.0f) {
-                            prim_active = true;
-                        }
-                    }
-                }
-                if (!prim_active && gut_reg.blend_peak != nullptr) {
-                    prim_active = gut_reg.blend_peak[prim] > 0.0f;
-                }
                 if (!prim_active && ent.apply_screen_share && screen_share_penalty > 0.0f &&
                     screen_share_max != nullptr &&
                     prim < screen_share_n && screen_share_max[prim] > screen_share_limit) {
                     prim_active = true;
                 }
+                if (!prim_active && ent.check_grad_for_active && param_grad != nullptr) {
+                    const int32_t gr = resolve_grad_row();
+                    if (gr >= 0) {
+#pragma unroll
+                        for (int i = 0; i < kMaxAttr; ++i) {
+                            if (i >= n_attr)
+                                break;
+                            if (param_grad[static_cast<int64_t>(gr) * grad_stride + i] != 0.0f) {
+                                prim_active = true;
+                            }
+                        }
+                    }
+                }
             }
             if (!__syncthreads_or(prim_active)) {
-                return;
+                if (ent.apply_gut_dc_reg && n_attr == 3 && gut_reg.dc_weight > 0.0f) {
+                    bool dc_active = false;
+                    if (in_range) {
+                        constexpr float kSh0 = 0.28209479177387814f;
+                        const float lo_limit = -0.5f / kSh0;
+                        const float hi_limit = (fmaxf(gut_reg.dc_max_rgb, 1.0f) - 0.5f) / kSh0;
+                        const float v0 = param[3 * prim + 0];
+                        const float v1 = param[3 * prim + 1];
+                        const float v2 = param[3 * prim + 2];
+                        dc_active = (v0 > hi_limit || v0 < lo_limit ||
+                                     v1 > hi_limit || v1 < lo_limit ||
+                                     v2 > hi_limit || v2 < lo_limit);
+                    }
+                    if (!__syncthreads_or(dc_active)) {
+                        return;
+                    }
+                } else {
+                    return;
+                }
             }
         }
+
+        const bool skip_grad_read =
+            (ent.allow_lazy && !ent.check_grad_for_active && gut_reg.blend_peak != nullptr && !has_bp);
+        const int32_t grad_row = (!flush_only && param_grad != nullptr && !skip_grad_read)
+                                     ? resolve_grad_row()
+                                     : -1;
 
         const int gap = (ent.lazy_step != nullptr)
                             ? max(0, flush_only ? (ent.step_count - last_step) : ((ent.step_count - 1) - last_step))
@@ -332,7 +364,7 @@ namespace fast_lfs::optimizer::kernels::adam {
             }
             float extra_grad[3] = {0.0f, 0.0f, 0.0f};
             if (!flush_only && ent.apply_gut_scale_reg && n_attr == 3) {
-                const bool apply_shape = !gut_reg.blend_peak || gut_reg.blend_peak[prim] > 0.0f;
+                const bool apply_shape = (gut_reg.blend_peak == nullptr) || has_bp;
                 if (apply_shape) {
                     const float s0 = param[3 * prim + 0];
                     const float s1 = param[3 * prim + 1];
@@ -372,7 +404,7 @@ namespace fast_lfs::optimizer::kernels::adam {
                 }
             }
             if (!flush_only && ent.apply_gut_opacity_reg && n_attr == 1 && gut_reg.opacity_reg_weight > 0.0f) {
-                const bool apply_op = !gut_reg.blend_peak || gut_reg.blend_peak[prim] > 0.0f;
+                const bool apply_op = (gut_reg.blend_peak == nullptr) || has_bp;
                 if (apply_op) {
                     const float x = param[prim];
                     const float sig = 1.0f / (1.0f + expf(-x));
@@ -398,7 +430,7 @@ namespace fast_lfs::optimizer::kernels::adam {
                 float m = mv.x;
                 float v = mv.y;
                 if (!flush_only && param_grad != nullptr) {
-                    const float p_pre = param[cell];
+                    const float p_pre = ent.clamp_sh0_nonneg ? param[cell] : 0.0f;
                     float raw_grad = 0.0f;
                     if (grad_row >= 0) {
                         const int64_t grad_cell = static_cast<int64_t>(grad_row) * grad_stride + i;
@@ -427,8 +459,10 @@ namespace fast_lfs::optimizer::kernels::adam {
                         }
                         m = beta1 * mv.x + beta1_comp * (grad + hinge);
                         v = beta2 * mv.y + beta2_comp * grad * grad;
-                        const float denom = sqrtf(v) * bias_correction2_sqrt_rcp + eps;
-                        param[cell] -= step_size * m / denom;
+                        if (m != 0.0f) {
+                            const float denom = sqrtf(v) * bias_correction2_sqrt_rcp + eps;
+                            param[cell] -= step_size * m / denom;
+                        }
                     }
                 }
                 const float2 prim_us = C::g1g2_to_us(m, v);
@@ -690,6 +724,119 @@ namespace fast_lfs::optimizer::kernels::adam {
             const int64_t dst_cell = dst * n_attr + a;
             const float2 us = C::decode_us(packed, dst_cell, src_mm);
             C::encode_us(packed, dst_cell, us.x, us.y, dst_mm);
+        }
+    }
+
+    template <int BITS>
+    __global__ void joint_encode_zero_rows_range_cu(
+        uint8_t* packed,
+        float* bounds,
+        const int start_prim,
+        const int end_prim,
+        const int n_attr,
+        const int n_prims) {
+        using C = lfs::training::joint_adam::DeviceCodec<BITS>;
+        constexpr int kBS = lfs::training::joint_adam::kBlockSizeDevice;
+        const int bidx = (start_prim / kBS) + static_cast<int>(blockIdx.x);
+        const int t = static_cast<int>(threadIdx.x);
+        const int p = bidx * kBS + t;
+        if (bidx * kBS >= end_prim)
+            return;
+
+        __shared__ float4 sm_old;
+        __shared__ float4 sm_new;
+        if (t == 0) {
+            const float4 old_mm = *reinterpret_cast<const float4*>(bounds + 4 * bidx);
+            sm_old = old_mm;
+            sm_new = joint_expand_bounds_include_zero(old_mm);
+        }
+        __syncthreads();
+
+        const float4 old_mm = sm_old;
+        const float4 new_mm = sm_new;
+        if (old_mm.x == 0.0f && old_mm.y == 0.0f && old_mm.z == 0.0f && old_mm.w == 0.0f &&
+            joint_bounds_equal(old_mm, new_mm)) {
+            return;
+        }
+        const bool valid = p < n_prims;
+        const bool is_new = (p >= start_prim && p < end_prim);
+        if (valid && !is_new && !joint_bounds_equal(old_mm, new_mm)) {
+            for (int a = 0; a < n_attr; ++a) {
+                const int64_t cell = static_cast<int64_t>(p) * n_attr + a;
+                const float2 us = C::decode_us(packed, cell, old_mm);
+                C::encode_us(packed, cell, us.x, us.y, new_mm);
+            }
+        }
+        __syncthreads();
+        if (valid && is_new) {
+            for (int a = 0; a < n_attr; ++a) {
+                C::encode_us(packed, static_cast<int64_t>(p) * n_attr + a, 0.0f, 0.0f, new_mm);
+            }
+        }
+        if (t == 0) {
+            *reinterpret_cast<float4*>(bounds + 4 * bidx) = new_mm;
+        }
+    }
+
+    template <int BITS>
+    __global__ void joint_encode_zero_shN_range_cu(
+        uint8_t* packed,
+        float* bounds,
+        const int start_prim,
+        const int end_prim,
+        const int slots_per_primitive,
+        const int n_prims) {
+        using C = lfs::training::joint_adam::DeviceCodec<BITS>;
+        constexpr int kBS = lfs::training::joint_adam::kBlockSizeDevice;
+        constexpr uint32_t R = 32u;
+        const int bidx = (start_prim / kBS) + static_cast<int>(blockIdx.x);
+        const int t = static_cast<int>(threadIdx.x);
+        const int p = bidx * kBS + t;
+        if (bidx * kBS >= end_prim || slots_per_primitive <= 0)
+            return;
+
+        const uint32_t slots = static_cast<uint32_t>(slots_per_primitive);
+        auto sh_cell = [&](const uint32_t prim, const uint32_t k, const int c) -> int64_t {
+            const uint32_t slot = (prim / R) * (slots * R) + k * R + (prim % R);
+            return static_cast<int64_t>(slot) * 4 + c;
+        };
+
+        __shared__ float4 sm_old;
+        __shared__ float4 sm_new;
+        if (t == 0) {
+            const float4 old_mm = *reinterpret_cast<const float4*>(bounds + 4 * bidx);
+            sm_old = old_mm;
+            sm_new = joint_expand_bounds_include_zero(old_mm);
+        }
+        __syncthreads();
+
+        const float4 old_mm = sm_old;
+        const float4 new_mm = sm_new;
+        if (old_mm.x == 0.0f && old_mm.y == 0.0f && old_mm.z == 0.0f && old_mm.w == 0.0f &&
+            joint_bounds_equal(old_mm, new_mm)) {
+            return;
+        }
+        const bool valid = p < n_prims;
+        const bool is_new = (p >= start_prim && p < end_prim);
+        if (valid && !is_new && !joint_bounds_equal(old_mm, new_mm)) {
+            for (uint32_t k = 0; k < slots; ++k) {
+                for (int c = 0; c < 4; ++c) {
+                    const int64_t cell = sh_cell(static_cast<uint32_t>(p), k, c);
+                    const float2 us = C::decode_us(packed, cell, old_mm);
+                    C::encode_us(packed, cell, us.x, us.y, new_mm);
+                }
+            }
+        }
+        __syncthreads();
+        if (valid && is_new) {
+            for (uint32_t k = 0; k < slots; ++k) {
+                for (int c = 0; c < 4; ++c) {
+                    C::encode_us(packed, sh_cell(static_cast<uint32_t>(p), k, c), 0.0f, 0.0f, new_mm);
+                }
+            }
+        }
+        if (t == 0) {
+            *reinterpret_cast<float4*>(bounds + 4 * bidx) = new_mm;
         }
     }
 

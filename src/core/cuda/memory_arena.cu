@@ -2053,12 +2053,23 @@ namespace lfs::core {
             // the hysteresis count and resets the logical peak, exactly as
             // decommit_unused_memory() would; the device sync it needs before
             // unmapping is skipped then.
-            const auto would_decommit = [](const Arena& arena) {
+            bool vram_plentiful = false;
+            if (!release_all) {
+                size_t free_bytes = 0;
+                size_t total_bytes = 0;
+                if (cudaMemGetInfo(&free_bytes, &total_bytes) == cudaSuccess && total_bytes > 0) {
+                    const size_t min_comfortable_free = std::max<size_t>(2ULL << 30, total_bytes / 5);
+                    vram_plentiful = (free_bytes >= min_comfortable_free);
+                }
+            }
+            const auto would_decommit = [vram_plentiful](const Arena& arena) {
                 // Mirrors decommit_unused_memory()'s non-release decision after the
                 // boundary count advances. An external backing always takes the
                 // synchronized path: its peer high-water can change between checks.
                 if (arena.external_backing)
                     return true;
+                if (vram_plentiful)
+                    return false;
                 const size_t current_offset = arena.offset.load(std::memory_order_acquire);
                 if (arena.d_ptr == 0)
                     return current_offset == 0 && arena.fallback_buffer != nullptr && arena.owns_fallback_buffer;
@@ -2411,19 +2422,10 @@ namespace lfs::core {
             // Try to grow
             bool success = false;
             if (arena.d_ptr != 0) {
-                // VMM path
+                // VMM path: commit_more_memory only maps virgin physical pages at
+                // the tail of the virtual reservation without moving or unmapping
+                // any existing addresses, so no device-wide drain is needed.
                 success = commit_more_memory(arena, growth_needed);
-                // Synchronize after committing new memory to ensure no GPU kernels
-                // are still accessing old memory regions before we allow new allocations
-                if (success) {
-                    const cudaError_t sync_status = cudaDeviceSynchronize();
-                    if (sync_status != cudaSuccess) {
-                        ensure_cuda_success(
-                            sync_status, "cudaDeviceSynchronize(arena VMM growth)",
-                            detail::format_cuda_safe("growth_bytes={}, retry={}", growth_needed, retry),
-                            LFS_SOURCE_SITE_CURRENT(), CudaFailureDisposition::LogOnly);
-                    }
-                }
             } else {
                 // Traditional path: required_size is the measured total, with
                 // only the arena's 256-byte sub-allocation alignment applied.

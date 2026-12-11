@@ -28,6 +28,9 @@ namespace lfs::training {
         // target_image over the fixed background instead of a per-step one, for per-camera detectors
         lfs::core::Tensor stable_target_image;
         lfs::core::Camera* camera = nullptr; // Current training camera, when available
+        lfs::core::Tensor vis_gids;          // [nnz] Int32 unique sorted global splat indices surviving projection
+        size_t vis_gids_model_size = 0;      // Model N when vis_gids was built
+        bool has_vis_gids = false;           // Distinguishes empty view (has_vis_gids=true, nnz=0) from dense fallback
         int width = 0;
         int height = 0;
     };

@@ -31,6 +31,11 @@ namespace lfs::training {
         lfs::core::Tensor mask;
     };
 
+    struct LoadedEvalMaskWithBands {
+        lfs::core::Tensor keep_mask;
+        lfs::core::Tensor semantic_mask; // Optional UInt8 [H,W] raw 4-band values (255/192/128/0)
+    };
+
     [[nodiscard]] inline MetricsMaskLoadConfig metrics_mask_config_from(
         const lfs::core::param::TrainingParameters& params) {
         return {
@@ -51,6 +56,13 @@ namespace lfs::training {
     /// Batch-eval mask loader used by MetricsEvaluator::load_eval_mask.
     /// Sidecar (file or in-memory) wins over RGBA alpha.
     [[nodiscard]] lfs::core::Tensor load_eval_mask(
+        lfs::core::Camera* cam,
+        lfs::core::Tensor& gt_image,
+        bool alpha_as_mask,
+        const MetricsMaskLoadConfig& config);
+
+    /// Batch-eval mask loader returning both keep mask and (under SegmentAndIgnore) raw UInt8 4-band mask.
+    [[nodiscard]] LoadedEvalMaskWithBands load_eval_mask_with_bands(
         lfs::core::Camera* cam,
         lfs::core::Tensor& gt_image,
         bool alpha_as_mask,

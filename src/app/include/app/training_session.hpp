@@ -101,6 +101,7 @@ namespace lfs::app {
         float loss = 0.0f;
         int64_t splat_count = 0;
         double elapsed_seconds = 0.0;
+        double recent_iters_per_sec = 0.0;
         std::string last_error;
         bool has_skybox = false;
         bool has_ppisp = false;
@@ -274,6 +275,8 @@ namespace lfs::app {
         SessionState state_ = SessionState::Idle;
         std::string last_error_;
         double train_elapsed_sec_ = 0.0;
+        std::deque<std::pair<double, int>> speed_samples_;
+        double recent_iters_per_sec_ = 0.0;
 
         int last_recorded_iter_ = -1;
         std::vector<float> loss_iters_;

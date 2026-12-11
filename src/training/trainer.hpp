@@ -1127,4 +1127,11 @@ namespace lfs::training {
             return Trainer::classify_step_oom(step_error, failed);
         }
     };
+
+    void write_splat_model_health(
+        const lfs::core::SplatData& model,
+        const std::optional<TrainingCropBoxGeometry>& crop,
+        const std::filesystem::path& out_path,
+        int iteration,
+        const char* stage_label);
 } // namespace lfs::training

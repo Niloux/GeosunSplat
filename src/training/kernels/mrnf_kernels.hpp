@@ -213,6 +213,15 @@ namespace lfs::training::mrnf_strategy {
         float* coverage_views = nullptr,
         void* stream = nullptr);
 
+    void launch_fold_densification_error_view_sum_and_zero_sparse(
+        float* refine_weight,
+        float* densification_info,
+        size_t N,
+        const int32_t* vis_gids,
+        size_t vis_count,
+        float* coverage_views = nullptr,
+        void* stream = nullptr);
+
     // refine_weight = refine_weight / max(view count, 1), with the count in row 3.
     void launch_refine_error_view_mean(
         float* refine_weight,
@@ -293,6 +302,25 @@ namespace lfs::training::mrnf_strategy {
         float* rendered_count = nullptr,
         bool clear_step_peak = true);
 
+    void launch_blend_peak_update_sparse(
+        float* step_peak,
+        float* peak,
+        float* renders,
+        float inv_scale,
+        size_t N,
+        const int32_t* vis_gids,
+        size_t vis_count,
+        void* stream = nullptr,
+        float* rendered_count = nullptr,
+        bool clear_step_peak = true);
+
+    void launch_zero_float_at_indices(
+        float* data,
+        const int32_t* indices,
+        size_t count,
+        size_t N,
+        void* stream = nullptr);
+
     // Keep covered. A row's reach: for a row rendered at least grace times, clamp(peak / max(sigmoid(raw
     // opacity), 1e-6), 0, 1), the share of its opacity that reached a photo in its best recent view; 1 for the
     // others. factor: the reach for a kept row (reach < keep_reach and largest log-scale >= log_size_floor), 1 for
@@ -335,11 +363,34 @@ namespace lfs::training::mrnf_strategy {
         int* out_counts,
         void* stream = nullptr);
 
+    void launch_build_mrnf_prune_mask(
+        const float* raw_opacities,
+        const float* rotation_raw,
+        const float* log_scales,
+        const float* blend_peak,
+        const float* renders,
+        const bool* free_mask,
+        const bool* frozen_mask,
+        size_t frozen_mask_size,
+        float raw_opacity_thresh,
+        float log_min_scale_thresh,
+        bool prune_ghost_unconditional,
+        bool prune_ghost_by_peak,
+        float ghost_raw_opacity_thresh,
+        float ghost_peak_thresh,
+        float ghost_min_renders,
+        size_t N,
+        bool* prune_mask_out,
+        void* stream = nullptr);
+
     void launch_mark_camera_free_space_prune(
         const float* means,
         const float* capsules,
         int num_capsules,
         size_t num_splats,
         bool* prune_mask,
-        void* stream = nullptr);
+        void* stream = nullptr,
+        const bool* free_mask = nullptr,
+        const bool* frozen_mask = nullptr,
+        size_t frozen_mask_size = 0);
 } // namespace lfs::training::mrnf_strategy

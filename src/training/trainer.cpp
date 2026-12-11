@@ -627,7 +627,9 @@ namespace lfs::training {
         [[nodiscard]] lfs::io::PipelinedLoaderConfig tunePipelinedLoaderConfig(
             lfs::io::PipelinedLoaderConfig config,
             const std::shared_ptr<CameraDataset>& dataset,
-            const PipelinedAuxiliaryImageConfig& aux_config) {
+            const PipelinedAuxiliaryImageConfig& aux_config,
+            const bool uses_sidecars,
+            const size_t estimated_remaining_model_bytes = 0) {
             const auto estimate = estimatePipelineMemory(dataset, config, aux_config);
             if (estimate.max_slot_bytes == 0) {
                 config.decoder_pool_size = std::min(config.decoder_pool_size, config.jpeg_batch_size);
@@ -641,9 +643,9 @@ namespace lfs::training {
                 return config;
             }
 
-            constexpr size_t JPEG_HOT_OUTPUT_QUEUE_SIZE = 2;
+            constexpr size_t JPEG_HOT_OUTPUT_QUEUE_SIZE = 4;
             const float non_jpeg_ratio = dataset ? dataset->get_non_jpeg_ratio() : 0.0f;
-            if (non_jpeg_ratio <= NON_JPEG_THRESHOLD) {
+            if (!uses_sidecars && non_jpeg_ratio <= NON_JPEG_THRESHOLD) {
                 if (config.output_queue_size > JPEG_HOT_OUTPUT_QUEUE_SIZE) {
                     config.output_queue_size = JPEG_HOT_OUTPUT_QUEUE_SIZE;
                 }
@@ -652,15 +654,23 @@ namespace lfs::training {
                 }
             }
 
+            constexpr size_t kSafetyReserveBytes = 2ULL << 30;
+            const size_t reserved_for_training =
+                lfs::core::saturating_add(estimated_remaining_model_bytes, kSafetyReserveBytes);
+            const size_t post_model_free =
+                (free_bytes > reserved_for_training) ? (free_bytes - reserved_for_training) : 0;
+
             constexpr size_t MIN_PIPELINE_BUDGET_BYTES = 64ULL * 1024 * 1024;
-            constexpr size_t MAX_PIPELINE_BUDGET_BYTES = 128ULL * 1024 * 1024;
+            constexpr size_t MAX_PIPELINE_BUDGET_BYTES = 1024ULL * 1024 * 1024;
             const size_t target_pipeline_budget = std::max<size_t>(
                 1,
                 std::min(
-                    free_bytes / 2,
-                    std::clamp(free_bytes / 64, MIN_PIPELINE_BUDGET_BYTES, MAX_PIPELINE_BUDGET_BYTES)));
+                    free_bytes / 4,
+                    std::clamp(post_model_free / 16, MIN_PIPELINE_BUDGET_BYTES, MAX_PIPELINE_BUDGET_BYTES)));
 
-            config.prefetch_count = std::max<size_t>(1, config.prefetch_count);
+            const size_t max_ring_prefetch =
+                (lfs::io::DECODE_FRAME_RING_CAPACITY > 2) ? (lfs::io::DECODE_FRAME_RING_CAPACITY - 2) : 1;
+            config.prefetch_count = std::clamp<size_t>(config.prefetch_count, 1, max_ring_prefetch);
             const size_t recommended_prefetch = std::min(
                 config.prefetch_count,
                 std::max<size_t>(1, target_pipeline_budget / estimate.max_slot_bytes));
@@ -1687,13 +1697,13 @@ namespace lfs::training {
         return write_capture_sessions(params_.dataset.output_path / "sessions.tsv", capture_sessions());
     }
 
-    void Trainer::log_and_save_model_health(const std::filesystem::path& out_path,
-                                            const int iteration,
-                                            const char* const stage_label) const {
-        if (!strategy_)
-            return;
+    void write_splat_model_health(
+        const lfs::core::SplatData& model,
+        const std::optional<TrainingCropBoxGeometry>& crop,
+        const std::filesystem::path& out_path,
+        const int iteration,
+        const char* const stage_label) {
         try {
-            const auto& model = strategy_->get_model();
             const size_t n = static_cast<size_t>(model.size());
             if (n == 0)
                 return;
@@ -1708,7 +1718,7 @@ namespace lfs::training {
             }
 
             std::vector<uint8_t> outside_host;
-            if (const auto crop = current_cropbox()) {
+            if (crop) {
                 if (const auto mask = training_cropbox_crop_mask(model, *crop)) {
                     const auto out_u8 = mask->to(lfs::core::DataType::UInt8).cpu().contiguous();
                     if (out_u8.is_valid() && out_u8.numel() == n) {
@@ -1718,10 +1728,15 @@ namespace lfs::training {
                 }
             }
 
+            const auto means_cpu = model.means_raw().is_valid()
+                                       ? model.means_raw().to(lfs::core::DataType::Float32).cpu().contiguous()
+                                       : lfs::core::Tensor{};
             const auto opacity_cpu = model.opacity_raw().to(lfs::core::DataType::Float32).cpu().contiguous();
             const auto scaling_cpu = model.scaling_raw().to(lfs::core::DataType::Float32).cpu().contiguous();
+            const float* means_ptr = means_cpu.is_valid() ? means_cpu.ptr<float>() : nullptr;
             const float* opac_ptr = opacity_cpu.is_valid() ? opacity_cpu.ptr<float>() : nullptr;
             const float* scale_ptr = scaling_cpu.is_valid() ? scaling_cpu.ptr<float>() : nullptr;
+            const size_t means_stride = means_cpu.is_valid() && means_cpu.ndim() == 2 ? static_cast<size_t>(means_cpu.shape()[1]) : 3;
             const size_t opac_stride = opacity_cpu.ndim() == 2 ? static_cast<size_t>(opacity_cpu.shape()[1]) : 1;
             const size_t scale_stride = scaling_cpu.ndim() == 2 ? static_cast<size_t>(scaling_cpu.shape()[1]) : 3;
 
@@ -1737,11 +1752,14 @@ namespace lfs::training {
             size_t active_splats = 0;
             size_t deleted_splats = 0;
             size_t outside_cropbox = 0;
+            size_t means_non_finite = 0;
             size_t opac_non_finite = 0;
             size_t opac_lt_005 = 0;
             size_t opac_gt_095 = 0;
             size_t scale_non_finite = 0;
             size_t aspect_gt_20 = 0;
+            size_t giant_s1_gt_05m_op_gt_035 = 0;
+            size_t giant_s1_gt_10m = 0;
 
             for (size_t i = 0; i < n; ++i) {
                 if (!deleted_host.empty() && deleted_host[i] != 0) {
@@ -1752,6 +1770,15 @@ namespace lfs::training {
                 if (!outside_host.empty() && outside_host[i] != 0) {
                     ++outside_cropbox;
                 }
+                if (means_ptr && means_stride >= 3) {
+                    const float mx = means_ptr[i * means_stride + 0];
+                    const float my = means_ptr[i * means_stride + 1];
+                    const float mz = means_ptr[i * means_stride + 2];
+                    if (!std::isfinite(mx) || !std::isfinite(my) || !std::isfinite(mz)) {
+                        ++means_non_finite;
+                    }
+                }
+                std::optional<float> op_val;
                 if (opac_ptr) {
                     const float raw = opac_ptr[i * opac_stride];
                     if (!std::isfinite(raw)) {
@@ -1760,6 +1787,7 @@ namespace lfs::training {
                         const float op = raw >= 0.0f
                                              ? 1.0f / (1.0f + std::exp(-raw))
                                              : std::exp(raw) / (1.0f + std::exp(raw));
+                        op_val = op;
                         opacities.push_back(op);
                         if (op < 0.05f)
                             ++opac_lt_005;
@@ -1785,6 +1813,10 @@ namespace lfs::training {
                         aspect_vals.push_back(asp);
                         if (asp > 20.0f)
                             ++aspect_gt_20;
+                        if (smax > 1.0f)
+                            ++giant_s1_gt_10m;
+                        if (smax > 0.5f && op_val.value_or(0.0f) > 0.35f)
+                            ++giant_s1_gt_05m_op_gt_035;
                     }
                 }
             }
@@ -1824,10 +1856,13 @@ namespace lfs::training {
                 {"total_slots", n},
                 {"active_splats", active_splats},
                 {"deleted_splats", deleted_splats},
+                {"means_non_finite", means_non_finite},
                 {"cropbox_checked", !outside_host.empty()},
                 {"outside_cropbox", outside_cropbox},
                 {"inside_cropbox", !outside_host.empty() ? (active_splats - outside_cropbox) : active_splats},
                 {"outside_cropbox_pct", outside_pct},
+                {"giant_s1_gt_05m_op_gt_035", giant_s1_gt_05m_op_gt_035},
+                {"giant_s1_gt_10m", giant_s1_gt_10m},
                 {"opacity", {
                     {"non_finite", opac_non_finite},
                     {"min", op_min},
@@ -1854,12 +1889,14 @@ namespace lfs::training {
 
             LOG_INFO("[ModelHealth {} iter={}] active={}/{} (deleted={}), outside_cropbox={} ({:.1f}%) | "
                      "opacity p10={:.3f} p50={:.3f} p90={:.3f} (<0.05: {:.1f}%, >0.95: {:.1f}%, nan={}) | "
-                     "scale_max p50={:.4f} p95={:.4f} p99={:.4f} max={:.4f} | aspect p50={:.1f} p95={:.1f} (>20: {:.1f}%)",
+                     "scale_max p50={:.4f} p95={:.4f} p99={:.4f} max={:.4f} | aspect p50={:.1f} p95={:.1f} (>20: {:.1f}%) | "
+                     "giant(>0.5m&op>0.35={}, >1m={})",
                      stage_label ? stage_label : "", iteration,
                      active_splats, n, deleted_splats, outside_cropbox, outside_pct,
                      op_p10, op_p50, op_p90, lt005_pct, gt095_pct, opac_non_finite,
                      smax_p50, smax_p95, smax_p99, smax_max,
-                     asp_p50, asp_p95, asp20_pct);
+                     asp_p50, asp_p95, asp20_pct,
+                     giant_s1_gt_05m_op_gt_035, giant_s1_gt_10m);
 
             if (model.has_spherical_beta()) {
                 const int lobes = model.get_sb_lobes();
@@ -1932,6 +1969,14 @@ namespace lfs::training {
         } catch (const std::exception& e) {
             LOG_WARN("Failed to compute model health diagnostics: {}", e.what());
         }
+    }
+
+    void Trainer::log_and_save_model_health(const std::filesystem::path& out_path,
+                                            const int iteration,
+                                            const char* const stage_label) const {
+        if (!strategy_)
+            return;
+        write_splat_model_health(strategy_->get_model(), current_cropbox(), out_path, iteration, stage_label);
     }
 
     void Trainer::write_training_diagnostics_reports(const int terminal_iteration, const bool user_stopped) const {
@@ -2278,25 +2323,12 @@ namespace lfs::training {
                         "Scene has no cameras with image files available for training");
                 }
 
-                const bool hold_out = params.optimization.holds_out_eval_images();
                 if (params.overrides.has_dataset_key("test_every") ||
                     params.overrides.has_optimization_key("enable_eval") ||
-                    params.overrides.has_optimization_key("eval_all")) {
-                    std::sort(
-                        source_cameras.begin(), source_cameras.end(),
-                        [&](const auto& lhs, const auto& rhs) {
-                            if (hold_out && !params.resume_checkpoint && lhs->image_name() != rhs->image_name())
-                                return lhs->image_name() < rhs->image_name();
-                            return lhs->uid() < rhs->uid();
-                        });
-                    const int test_every = std::max(1, params.dataset.test_every);
-                    for (size_t i = 0; i < source_cameras.size(); ++i) {
-                        const bool is_val =
-                            hold_out &&
-                            (i % static_cast<size_t>(test_every)) == 0;
-                        source_cameras[i]->set_split(
-                            is_val ? lfs::core::CameraSplit::Eval
-                                   : lfs::core::CameraSplit::Train);
+                    params.overrides.has_optimization_key("eval_all") ||
+                    !params.dataset.val_list_path.empty()) {
+                    if (const auto split_res = assign_camera_train_val_splits(params, source_cameras); !split_res) {
+                        return std::unexpected(split_res.error());
                     }
                 }
 
@@ -2497,7 +2529,8 @@ namespace lfs::training {
                         prior_mode,
                         params_.optimization.use_alpha_as_mask,
                         params_.optimization.invert_masks,
-                        params_.optimization.mask_threshold);
+                        params_.optimization.mask_threshold,
+                        !mask_solid_band_authored_);
                     mask_solid_band_authored_ = mask_solid_band_authored_ || summary.has_transition_mask_band;
                 }
                 publish_skybox_snapshot();
@@ -3256,7 +3289,8 @@ namespace lfs::training {
                 prior_mode,
                 params.optimization.use_alpha_as_mask,
                 params.optimization.invert_masks,
-                params.optimization.mask_threshold);
+                params.optimization.mask_threshold,
+                !mask_solid_band_authored_);
             mask_solid_band_authored_ = mask_solid_band_authored_ || summary.has_transition_mask_band;
         }
 
@@ -3893,9 +3927,9 @@ namespace lfs::training {
             // threads with zero GPU codec overhead; high-res/16-bit/sidecar
             // datasets keep nvImageCodec with a slim ring.
             lfs::io::PipelinedLoaderConfig pipelined_config;
-            pipelined_config.jpeg_batch_size = 2;
-            pipelined_config.prefetch_count = 3;
-            pipelined_config.output_queue_size = 1;
+            pipelined_config.jpeg_batch_size = 4;
+            pipelined_config.prefetch_count = 6;
+            pipelined_config.output_queue_size = 3;
             pipelined_config.io_threads = 2;
             pipelined_config.use_16bit_color = params_.dataset.loading_params.use_16bit_color;
             if (params_.dataset.loading_params.use_cpu_memory)
@@ -4083,9 +4117,8 @@ namespace lfs::training {
                              pipelined_config.prefetch_count,
                              SIDECAR_PREFETCH_COUNT);
                     pipelined_config.prefetch_count = SIDECAR_PREFETCH_COUNT;
-                    pipelined_config.jpeg_batch_size = std::min(
-                        pipelined_config.jpeg_batch_size,
-                        std::max<size_t>(1, pipelined_config.prefetch_count));
+                    pipelined_config.jpeg_batch_size = std::max<size_t>(pipelined_config.jpeg_batch_size, 6);
+                    pipelined_config.output_queue_size = std::max<size_t>(pipelined_config.output_queue_size, 4);
                 }
             }
 
@@ -4104,8 +4137,17 @@ namespace lfs::training {
                          pipelined_config.cold_process_threads);
             }
 
+            const size_t current_model_splats =
+                strategy_ ? static_cast<size_t>(std::max<int64_t>(0, strategy_->get_model().size())) : 0;
+            const size_t max_cap_splats =
+                params_.optimization.max_cap > 0 ? static_cast<size_t>(params_.optimization.max_cap) : 0;
+            const size_t remaining_splats =
+                (max_cap_splats > current_model_splats) ? (max_cap_splats - current_model_splats) : 0;
+            const size_t estimated_remaining_model_bytes = remaining_splats * size_t{768};
+
             pipelined_config = tunePipelinedLoaderConfig(
-                pipelined_config, train_dataset_, aux_pipeline_config);
+                pipelined_config, train_dataset_, aux_pipeline_config,
+                uses_sidecars, estimated_remaining_model_bytes);
             // Decoders warmed for another pool size (or unused on CPU-decode runs) would only hold VRAM.
             if (!pipelined_config.use_gpu_jpeg_decode ||
                 pipelined_config.decoder_pool_size != JPEG_HOT_DECODER_POOL_SIZE)
@@ -4116,11 +4158,12 @@ namespace lfs::training {
             // replaying the same seeded permutations from the saved iteration
             // prevents sidecar losses from seeing a different camera sequence.
             constexpr std::uint64_t TRAINING_SAMPLER_SEED = 0x4c46535f73616d70ULL;
+            const std::uint64_t sampler_seed = params_.optimization.seed.value_or(TRAINING_SAMPLER_SEED);
             auto train_dataloader = create_infinite_pipelined_dataloader(
                 train_dataset_,
                 pipelined_config,
                 aux_pipeline_config,
-                TRAINING_SAMPLER_SEED,
+                sampler_seed,
                 static_cast<size_t>(next_iter - 1));
             auto active_image_loader_guard = makeScopeGuard([this]() {
                 clearActiveImageLoader();
@@ -4463,8 +4506,14 @@ namespace lfs::training {
                 "pre_crop");
         }
         if (!terminal_error && !user_stopped && params_.optimization.crop_to_cropbox) {
-            if (auto cropped = crop_to_training_cropbox(); !cropped)
+            if (auto cropped = crop_to_training_cropbox(); !cropped) {
                 append_terminal_error(std::move(cropped).error());
+            } else if (strategy_) {
+                log_and_save_model_health(
+                    params_.dataset.output_path.empty() ? std::filesystem::path{} : (params_.dataset.output_path / "model_health_post_crop.json"),
+                    terminal_iteration,
+                    "post_crop");
+            }
         }
         if (terminal_error) {
             LOG_ERROR("Training stopped at iteration {}: {}", terminal_iteration,

@@ -246,6 +246,13 @@ namespace lfs::training::kernels {
                 }
                 const float3 centre = transform_point(
                     model_to_cropbox, make_float3(means[3 * i], means[3 * i + 1], means[3 * i + 2]));
+                if (!inverse &&
+                    centre.x >= crop_min.x && centre.x <= crop_max.x &&
+                    centre.y >= crop_min.y && centre.y <= crop_max.y &&
+                    centre.z >= crop_min.z && centre.z <= crop_max.z) {
+                    rejected[i] = false;
+                    continue;
+                }
                 // Inverse boxes shrink instead, so the splats on their rim train with the outside.
                 const float margin = splat_margin(scaling_raw, i, margin_scale);
                 const bool sees = splat_sees_box(

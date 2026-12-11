@@ -937,17 +937,25 @@ namespace lfs::training::kernels {
             float* __restrict__ shares,
             const size_t n) {
             const size_t dst = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-            if (dst >= n || shares[dst] >= 1.0f)
+            if (dst >= n)
                 return;
-
-            const float sx = log_scales[dst * 3 + 0];
-            const float sy = log_scales[dst * 3 + 1];
-            const float sz = log_scales[dst * 3 + 2];
-            const float max_log = fmaxf(sx, fmaxf(sy, sz));
 
             const float mx = means[dst * 3 + 0];
             const float my = means[dst * 3 + 1];
             const float mz = means[dst * 3 + 2];
+
+            const float zc = viewmat[8] * mx + viewmat[9] * my + viewmat[10] * mz + viewmat[11];
+            if (!(zc > 0.01f))
+                return;
+
+            if (!is_fisheye_or_wide) {
+                const float xc = viewmat[0] * mx + viewmat[1] * my + viewmat[2] * mz + viewmat[3];
+                const float yc = viewmat[4] * mx + viewmat[5] * my + viewmat[6] * mz + viewmat[7];
+                if (fabsf(xc) > zc * tan_half_fov_x * 1.15f ||
+                    fabsf(yc) > zc * tan_half_fov_y * 1.15f)
+                    return;
+            }
+
             const float cx = cam_pos[0];
             const float cy = cam_pos[1];
             const float cz = cam_pos[2];
@@ -956,10 +964,18 @@ namespace lfs::training::kernels {
             const float dz = mz - cz;
             const float d2 = dx * dx + dy * dy + dz * dz;
 
+            const float sx = log_scales[dst * 3 + 0];
+            const float sy = log_scales[dst * 3 + 1];
+            const float sz = log_scales[dst * 3 + 2];
+            const float max_log = fmaxf(sx, fmaxf(sy, sz));
+
             constexpr float kMaxExtend = 3.33f;
             const float k_ratio = (2.0f * limit) / (1.0f + limit * limit);
             const float r_hi = expf(max_log) * kMaxExtend;
             if (!(r_hi * r_hi > (k_ratio * k_ratio) * d2))
+                return;
+
+            if (shares[dst] >= 1.0f)
                 return;
 
             if (quats != nullptr) {
@@ -975,18 +991,6 @@ namespace lfs::training::kernels {
             const float raw_op = raw_opacities[dst];
             if (1.0f / (1.0f + expf(-raw_op)) < (1.0f / 255.0f))
                 return;
-
-            const float zc = viewmat[8] * mx + viewmat[9] * my + viewmat[10] * mz + viewmat[11];
-            if (!(zc > 0.01f))
-                return;
-
-            if (!is_fisheye_or_wide) {
-                const float xc = viewmat[0] * mx + viewmat[1] * my + viewmat[2] * mz + viewmat[3];
-                const float yc = viewmat[4] * mx + viewmat[5] * my + viewmat[6] * mz + viewmat[7];
-                if (fabsf(xc) > zc * tan_half_fov_x * 1.15f ||
-                    fabsf(yc) > zc * tan_half_fov_y * 1.15f)
-                    return;
-            }
 
             const float share = lfs::training::gaussian_screen_share(
                 mx, my, mz, cx, cy, cz, sx, sy, sz, raw_op);

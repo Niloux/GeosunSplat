@@ -22,10 +22,6 @@ namespace gsplat_lfs {
         vec2 mean2d;
         uint2 tile_min;
         uint2 tile_max;
-        float qa = 0.f;
-        float qb = 0.f;
-        float qc = 0.f;
-        float level = 0.f;
         bool cull = false;
         EllipseBandCache band_cache;
         const uint32_t* live_subs = nullptr;
@@ -48,9 +44,9 @@ namespace gsplat_lfs {
             const float* __restrict__ conics,
             const uint32_t* __restrict__ tile_sub_masks,
             const bool enable_sub_masks) {
-            const float radius_x = radii[idx * 2];
-            const float radius_y = radii[idx * 2 + 1];
-            if (radius_x <= 0 || radius_y <= 0) {
+            const float radius_x = static_cast<float>(radii[idx * 2]);
+            const float radius_y = static_cast<float>(radii[idx * 2 + 1]);
+            if (radius_x <= 0.f || radius_y <= 0.f) {
                 return false;
             }
             tile_size = tile_size_in;
@@ -64,29 +60,26 @@ namespace gsplat_lfs {
                             : nullptr;
             mean2d = glm::make_vec2(means2d + 2 * idx);
 
-            const float tile_radius_x = radius_x / static_cast<float>(tile_size);
-            const float tile_radius_y = radius_y / static_cast<float>(tile_size);
-            const float tile_x = mean2d.x / static_cast<float>(tile_size);
-            const float tile_y = mean2d.y / static_cast<float>(tile_size);
+            if (conics != nullptr) {
+                cull = band_cache.init_cov(conics[idx * 3], conics[idx * 3 + 1], conics[idx * 3 + 2]);
+            }
 
-            tile_min.x = min(max(0, (uint32_t)floor(tile_x - tile_radius_x)), tile_width);
-            tile_min.y = min(max(0, (uint32_t)floor(tile_y - tile_radius_y)), tile_height_in);
-            tile_max.x = min(max(0, (uint32_t)ceil(tile_x + tile_radius_x)), tile_width);
-            tile_max.y = min(max(0, (uint32_t)ceil(tile_y + tile_radius_y)), tile_height_in);
+            const float eff_rx = cull ? band_cache.hx : radius_x;
+            const float eff_ry = cull ? band_cache.hy : radius_y;
+            const float inv_tile = 1.0f / static_cast<float>(tile_size);
+            const int32_t tmin_x = max(0, static_cast<int32_t>(floorf((mean2d.x - eff_rx) * inv_tile)));
+            const int32_t tmin_y = max(0, static_cast<int32_t>(floorf((mean2d.y - eff_ry) * inv_tile)));
+            const int32_t tmax_x = max(0, static_cast<int32_t>(ceilf((mean2d.x + eff_rx) * inv_tile)));
+            const int32_t tmax_y = max(0, static_cast<int32_t>(ceilf((mean2d.y + eff_ry) * inv_tile)));
+
+            tile_min.x = min(static_cast<uint32_t>(tmin_x), tile_width);
+            tile_min.y = min(static_cast<uint32_t>(tmin_y), tile_height_in);
+            tile_max.x = min(static_cast<uint32_t>(tmax_x), tile_width);
+            tile_max.y = min(static_cast<uint32_t>(tmax_y), tile_height_in);
 
             if constexpr (kBatched) {
                 tile_min.y = max(tile_min.y, tiles.begin / tile_width);
                 tile_max.y = min(tile_max.y, (tiles.end - 1) / tile_width + 1);
-            }
-
-            if (conics != nullptr) {
-                qa = conics[idx * 3];
-                qb = conics[idx * 3 + 1];
-                qc = conics[idx * 3 + 2];
-                cull = footprint_level(qa, qb, qc, radius_x, radius_y, level);
-                if (cull) {
-                    band_cache.init(qa, qb, qc, level);
-                }
             }
             return true;
         }
@@ -111,8 +104,8 @@ namespace gsplat_lfs {
             }
             const float x0 = static_cast<float>(tx * tile_size) - mean2d.x;
             const float y0 = static_cast<float>(ty * tile_size) - mean2d.y;
-            return ellipse_overlaps_rect(qa, qb, qc, level, x0, x0 + static_cast<float>(tile_size),
-                                         y0, y0 + static_cast<float>(tile_size));
+            return ellipse_overlaps_rect_cov(band_cache, x0, x0 + static_cast<float>(tile_size),
+                                             y0, y0 + static_cast<float>(tile_size));
         }
 
         __device__ uint32_t compute_single_tile_mask(const uint32_t row, const uint32_t col) const {
@@ -840,7 +833,7 @@ namespace gsplat_lfs {
         size_t ws = 0;
         LFS_CUDA_CHECK_MSG(
             cub::DeviceRadixSort::SortPairsDescending(
-                nullptr, ws, d_keys, d_values, n_tiles, 0, 16, stream),
+                nullptr, ws, d_keys, d_values, n_tiles, 0, 32, stream),
             "cub::DeviceRadixSort::SortPairsDescending (LPT tiles) workspace query");
         return ws;
     }
@@ -1034,7 +1027,7 @@ namespace gsplat_lfs {
         if (t >= n_tiles)
             return;
         const int32_t c = tile_offsets[t + 1] - tile_offsets[t];
-        keys[t] = static_cast<uint32_t>(c > 0 ? min(c, 65535) : 0);
+        keys[t] = static_cast<uint32_t>(c > 0 ? c : 0);
         vals[t] = static_cast<int32_t>(t);
     }
 
@@ -1060,7 +1053,7 @@ namespace gsplat_lfs {
             explicit_cub_ws, explicit_cub_ws_bytes,
             [&](void* workspace, size_t& workspace_bytes) {
                 return cub::DeviceRadixSort::SortPairsDescending(
-                    workspace, workspace_bytes, d_keys, d_values, n_tiles, 0, 16, stream);
+                    workspace, workspace_bytes, d_keys, d_values, n_tiles, 0, 32, stream);
             });
         return d_values.Current();
     }

@@ -100,6 +100,7 @@ namespace lfs::training {
         float dc_weight = 0.0f;
         float dc_max_rgb = 1.0f;
         float opacity_reg_weight = 0.0f;
+        bool trust_blend_peak_for_active = false;
     };
 
     class AdamOptimizer {
@@ -140,7 +141,8 @@ namespace lfs::training {
         bool step_gut_fused_sb(int iteration, const float* v_colors, const float* dirs,
                                float* v_means, int color_stride,
                                const float* blend_peak, cudaStream_t stream,
-                               const int32_t* gid_to_vis = nullptr);
+                               const int32_t* gid_to_vis = nullptr,
+                               bool trust_blend_peak = false);
         void set_gut_regularization(const GutRegularizationConfig& cfg) { gut_reg_ = cfg; }
         void set_sb_constraints(int start_iter, float min_beta, float color_reg = 0.0f,
                                 float chroma_reg = 0.0f) noexcept {
@@ -170,6 +172,9 @@ namespace lfs::training {
         // The next step's loss compares rendered depth with an external depth target, which a move along the
         // coordinate changes: that step leaves the coordinate and its statistics alone.
         void skip_ray_depth_step() noexcept { ray_depth_skip_ = true; }
+        [[nodiscard]] bool will_run_ray_depth_step() const noexcept {
+            return ray_depth_camera_ != nullptr && !ray_depth_skip_;
+        }
         [[nodiscard]] const lfs::core::Tensor& ray_depth_state() const noexcept { return ray_depth_state_; }
         void set_screen_share_cap(const float* max_share, int n, float limit, float penalty);
         void refresh_screen_share_buffer();
