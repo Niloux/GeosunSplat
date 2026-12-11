@@ -384,21 +384,16 @@ namespace lfs::app {
             "  --lod-levels N             levels of detail per OSGB tile, 1-8 (default 6)\n"
             "  --texture-sharpen V        unsharp mask amount on the pages (default 0.5)\n"
             "  --keep-unobserved-faces    keep the faces no view colors\n"
-            "  --method NAME              adaptive (default) or uniform\n"
             "  --voxel-size V             voxel size in scene units; 0 derives it (default 0)\n"
             "  --iso-threshold V          adaptive solid occupancy threshold, 0-1 (default 0.4)\n"
             "  --truncation V             half band around the surface; 0 derives it (default 0)\n"
-            "  --trunc-gradient V         widen the band by the local depth step (default 1.25)\n"
-            "  --trunc-cap V              cap of the widened band; 0 derives it (default 0)\n"
-            "  --block-voxels N           voxels per TSDF block (default 8)\n"
             "  --fill-holes V             close holes with a shorter rim; 0 derives it (default 0)\n"
             "  --ear-cut-holes N          ear-clip rims with fewer edges; 0 uses the fan (default 50)\n"
             "  --full-weight-range V      views beyond this count less; 0 weighs them equally (default 1)\n"
             "  --view-stride N            fuse every Nth view (default 1)\n"
             "  --color-stride N           vertex colors from every Nth view (default 2)\n"
-            "  --min-views N              views a voxel needs to count as observed (default 2)\n"
             "  --simplify-error V         surface deviation allowed when reducing faces; 0 derives it\n"
-            "  --simplify-color-weight V  color weight against surface error (default 0.2)\n"
+            "  --simplify-color-weight V  color weight against surface error (default 0.1)\n"
             "  --no-simplify-seam-thinning   keep the simplify piece seams untouched\n"
             "  --no-reproject-vertex-colors  keep the fused vertex colors after simplifying\n"
             "  --spurious-edge-factor V   drop faces with edges over the 95th percentile times V;\n"
@@ -482,18 +477,10 @@ namespace lfs::app {
                         options.settings.view_stride = std::max(1, std::stoi(value()));
                     } else if (flag == "--color-stride") {
                         options.settings.color_stride = std::max(1, std::stoi(value()));
-                    } else if (flag == "--min-views") {
-                        options.settings.min_views = std::max(1, std::stoi(value()));
                     } else if (flag == "--simplify-error") {
                         options.settings.simplify_error = std::stof(value());
                     } else if (flag == "--iso-threshold") {
                         options.settings.iso_threshold = std::clamp(std::stof(value()), 0.01f, 0.99f);
-                    } else if (flag == "--trunc-gradient") {
-                        options.settings.trunc_gradient = std::max(0.0f, std::stof(value()));
-                    } else if (flag == "--trunc-cap") {
-                        options.settings.trunc_cap = std::max(0.0f, std::stof(value()));
-                    } else if (flag == "--block-voxels") {
-                        options.settings.block_voxels = std::clamp(std::stoi(value()), 2, 32);
                     } else if (flag == "--ear-cut-holes") {
                         options.settings.ear_cut_holes = std::max(0, std::stoi(value()));
                     } else if (flag == "--simplify-color-weight") {
@@ -526,14 +513,6 @@ namespace lfs::app {
                         options.settings.max_width = std::max(1, std::stoi(value()));
                     } else if (flag == "--from-mesh") {
                         options.settings.from_mesh = value();
-                    } else if (flag == "--method") {
-                        const std::string method = value();
-                        if (method == "uniform")
-                            options.settings.surface_method = lfs::core::SurfaceMethod::Uniform;
-                        else if (method == "adaptive")
-                            options.settings.surface_method = lfs::core::SurfaceMethod::Adaptive;
-                        else
-                            throw std::invalid_argument("--method must be adaptive or uniform");
                     } else if (flag == "-o" || flag == "--output" || flag == "--output-path") {
                         options.output = value();
                     } else if (flag == "--osgb") {
@@ -642,8 +621,7 @@ namespace lfs::app {
                 const bool appearance_known = checkpoint && trainer->hasPPISP();
                 mesh = lfs::training::extract_splat_mesh(
                     trainer->get_strategy_mutable().get_model(), cameras, settings, {},
-                    progress, appearance_known ? trainer->getPPISP() : nullptr,
-                    params->mesh_output.parent_path());
+                    progress, appearance_known ? trainer->getPPISP() : nullptr);
             } catch (const std::exception& e) {
                 LOG_ERROR("Mesh extraction failed: {}", e.what());
                 trainer->shutdown();

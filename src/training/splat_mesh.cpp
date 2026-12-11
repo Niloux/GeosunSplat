@@ -22,7 +22,6 @@
 #include "core/collision_volume.hpp"
 #include "core/cuda/memory_arena.hpp"
 #include "core/host_metrics.hpp"
-#include "core/image_io.hpp"
 #include "core/image_loader.hpp"
 #include "core/logger.hpp"
 #include "core/memory_pressure.hpp"
@@ -33,7 +32,6 @@
 #include "core/tensor/internal/cub_workspace.hpp"
 #include "core/tensor/internal/cuda_stream_context.hpp"
 #include "diagnostics/vram_profiler.hpp"
-#include "rasterization/gsplat/GeometryFeatures.h"
 #include "rasterization/gsplat/TsdfFusion.h"
 #include "rasterization/gsplat_rasterizer.hpp"
 #include <algorithm>
@@ -69,16 +67,12 @@ namespace lfs::training {
         using core::Tensor;
         using Clock = std::chrono::steady_clock;
 
-        constexpr uint64_t kAxisStep[3] = {uint64_t{1}, uint64_t{1} << gsplat_lfs::kTsdfKeyBits,
-                                           uint64_t{1} << (2 * gsplat_lfs::kTsdfKeyBits)};
-        constexpr uint64_t kAxisMask = (uint64_t{1} << gsplat_lfs::kTsdfKeyBits) - 1;
         // The simplifier's single-precision quadrics lose a tolerance once a plane lies this many
         // tolerances from the corner of its piece: at 5 mm, 25 m beyond a 6 m crop keeps 39% of the
         // faces instead of 13%, and 100 m keeps 63%. Smaller pieces gain nothing and grow the seams.
         constexpr float kPieceExtentPerTolerance = 4000.f;
-        constexpr double kMeshShareOfFreeMemory = 0.8;
-        constexpr double kTsdfShareOfFreeMemory = 0.8;
         // The rest holds a depth map, a photo and its blurs at the bake width.
+
         constexpr double kTextureShareOfFreeMemory = 0.7;
         // A batch of pages holds 52 bytes per covered texel on the GPU, whatever the size of the scene, and each batch reads
         // the photos that see it once more. This takes an indoor scene in one batch and an outdoor one in 4, against 3 at
@@ -103,11 +97,6 @@ namespace lfs::training {
         constexpr size_t kOsgbTileFaces = 100'000;
         // Sharper weights rest each vertex on fewer views and lost color on both test scenes.
         constexpr int kSimplifyThreads = 8;
-        // What RAM use rises by from the end of fusion to its peak, as measured on an outdoor scene at
-        // 4 cm, 2 cm and 1 cm with a range limit and an indoor one at 2 cm (5.6M to 105M voxels): within
-        // 0.2 GB of 0.3 GB + 65 bytes per voxel. Faces per voxel stay within 1.5 to 1.8.
-        constexpr double kRamBaseBytes = 0.3 * (1ull << 30);
-        constexpr double kRamBytesPerVoxel = 65.;
         // The auto voxel is this fraction of one median splat spacing: slightly finer than the
         // point density so thin structures survive, without paying for sub-spacing voxels.
         constexpr float kAutoVoxelDetail = .65f;
@@ -115,8 +104,6 @@ namespace lfs::training {
         // the maximum the surface gets too coarse to be worth fusing.
         constexpr float kAutoVoxelSizeMin = .015f;
         constexpr float kAutoVoxelSizeMax = .2f;
-        // Automatic band cap, as a multiple of the truncation (a zero trunc_cap asks for this).
-        constexpr float kAutoTruncCapBands = 5.f;
         // Automatic simplify tolerance, as a fraction of the voxel: just under one voxel keeps the
         // voxel detail without paying for the faces that only differ within a voxel.
         constexpr float kAutoSimplifyVoxels = .9f;
@@ -246,16 +233,15 @@ namespace lfs::training {
         }
 
         void validate(const core::SplatMeshSettings& s) {
-            const bool ok = std::isfinite(s.voxel_size) && s.voxel_size >= 0 && s.block_voxels >= 2 && s.block_voxels <= 32 &&
+            const bool ok = std::isfinite(s.voxel_size) && s.voxel_size >= 0 &&
                             std::isfinite(s.truncation) && s.truncation >= 0 && std::isfinite(s.fill_hole_perimeter) &&
                             s.fill_hole_perimeter >= 0 && std::isfinite(s.full_weight_range) &&
-                            s.full_weight_range >= 0 && s.view_stride >= 1 && s.color_stride >= 1 && s.min_views >= 1 &&
-                            s.min_views <= 65535 && s.max_width >= 16 &&
+                            s.full_weight_range >= 0 && s.view_stride >= 1 && s.color_stride >= 1 &&
+                            s.max_width >= 16 &&
                             std::isfinite(s.simplify_error) && s.simplify_error >= 0 && std::isfinite(s.max_range) && s.max_range >= 0 &&
                             std::isfinite(s.simplify_color_weight) && s.simplify_color_weight >= 0 &&
-                            std::isfinite(s.trunc_gradient) && s.trunc_gradient >= 0 &&
                             std::isfinite(s.iso_threshold) && s.iso_threshold > 0.f && s.iso_threshold < 1.f &&
-                            std::isfinite(s.trunc_cap) && s.trunc_cap >= 0 && s.ear_cut_holes >= 0 &&
+                            s.ear_cut_holes >= 0 &&
                             std::isfinite(s.spurious_edge_factor) && s.spurious_edge_factor >= 0 &&
                             std::isfinite(s.spurious_component_factor) && s.spurious_component_factor >= 0 &&
                             s.remove_isolated_small_components >= 0 && s.isolated_component_max_faces >= 0 &&
@@ -360,19 +346,6 @@ namespace lfs::training {
             return std::isfinite(spacing) && spacing > 0.f ? spacing : fallback;
         }
 
-        // Fails now, rather than after minutes of extraction or in the page file.
-        void ram_preflight(const uint64_t voxels) {
-            const auto host = core::host_metrics::sample();
-            if (!host.ram_valid)
-                return;
-            const double needed = kRamBaseBytes + kRamBytesPerVoxel * double(voxels);
-            const double available = double(host.system_total_bytes - host.system_used_bytes);
-            LOG_INFO("Mesh: {} voxels need about {:.1f} GB of RAM, {:.1f} GB available", voxels, needed / (1ull << 30), available / (1ull << 30));
-            if (needed > available)
-                throw collisionError("mesh.ram", "Not enough RAM for the mesh; use a larger voxel size or a maximum range", ErrorCode::ResourceExhausted,
-                                     std::format("{:.1f} GB needed, {:.1f} GB available", needed / (1ull << 30), available / (1ull << 30)));
-        }
-
         // Pages stay in RAM at 3 bytes per page texel, of which covered texels fill most. A batch of them holds 16 bytes per
         // page texel while rasterizing and 23 per covered texel to bake. Unwrapping, choosing views and leveling add
         // about 100 bytes per face.
@@ -390,12 +363,6 @@ namespace lfs::training {
             if (needed > available)
                 throw collisionError("mesh.texture_ram", "Not enough RAM for the mesh texture; use a larger texel size", ErrorCode::ResourceExhausted,
                                      std::format("{:.1f} GB needed, {:.1f} GB available", needed / (1ull << 30), available / (1ull << 30)));
-        }
-
-        void device_buffer_preflight(const size_t bytes, const char* operation) {
-            if (!core::MemoryPressureCoordinator::instance().preflight({.operation = operation, .temporary_device_bytes = bytes}).ok)
-                throw collisionError("mesh.memory", "Not enough GPU memory for the mesh; free memory or use a larger voxel size",
-                                     ErrorCode::ResourceExhausted, std::format("{:.1f} GB", static_cast<double>(bytes) / (1 << 30)));
         }
 
         template <size_t N>
@@ -509,22 +476,6 @@ namespace lfs::training {
             return range / (per_radian * cosine);
         }
 
-        void camera_rays(const gsplat_lfs::TsdfView& view, float* rays, cudaStream_t stream) {
-            const float K[9] = {view.fx, 0.f, view.cx, 0.f, view.fy, view.cy, 0.f, 0.f, 1.f};
-            auto K_device = Tensor::from_vector(std::vector<float>(K, K + 9), {9}, Device::CUDA);
-            const bool radial = view.model == CameraModelType::FISHEYE || view.model == CameraModelType::THIN_PRISM_FISHEYE || view.has_distortion;
-            const bool tangential = view.model == CameraModelType::PINHOLE && view.has_distortion;
-            auto radial_device = Tensor::from_vector(std::vector<float>(view.radial, view.radial + 6), {6}, Device::CUDA);
-            auto tangential_device = Tensor::from_vector(std::vector<float>(view.tangential, view.tangential + 2), {2}, Device::CUDA);
-            auto prism_device = Tensor::from_vector(std::vector<float>(view.thin_prism, view.thin_prism + 4), {4}, Device::CUDA);
-            const bool prism = view.model == CameraModelType::THIN_PRISM_FISHEYE;
-            gsplat_lfs::geometry_camera_rays(rays, view.width, view.height, K_device.ptr<float>(), view.model,
-                                             radial ? radial_device.ptr<float>() : nullptr,
-                                             tangential ? tangential_device.ptr<float>() : nullptr,
-                                             prism ? prism_device.ptr<float>() : nullptr, stream);
-            LFS_ENSURE_CUDA_SUCCESS(cudaStreamSynchronize(stream), "Mesh camera rays");
-        }
-
         // Restores the cameras' image sizes however the extraction ends.
         struct CameraSizes {
             struct Saved {
@@ -537,342 +488,6 @@ namespace lfs::training {
                 for (const auto& s : saved)
                     s.camera->restore_image_dimensions(s.width, s.height, s.loaded);
             }
-        };
-
-        // Diagnostic only. With LFS_MESH_DUMP_DIR set, writes every depth map the fusion actually
-        // read as a colored image, plus the reasons collect dropped voxels. LFS_MESH_DUMP_RAW adds
-        // the 16-bit millimetre copies. Nothing here runs unless the variable is set, and the mesh
-        // never reads these files.
-        struct MeshDepthDump {
-            bool active = false;
-            bool raw = false;
-            std::filesystem::path vis_dir, raw_dir;
-            std::ofstream stats, rejects;
-            std::array<uint64_t, 5> reject_totals{};
-
-            void open(const std::filesystem::path& dir, const core::SplatMeshSettings& s, const size_t view_count,
-                      const float truncation) {
-                raw = std::getenv("LFS_MESH_DUMP_RAW") != nullptr;
-                std::error_code error;
-                vis_dir = dir / "vis";
-                std::filesystem::create_directories(vis_dir, error);
-                if (raw) {
-                    raw_dir = dir / "raw";
-                    std::filesystem::create_directories(raw_dir, error);
-                }
-                stats.open(core::native_fs::native_path(dir / "depth_stats.csv"), std::ios::trunc);
-                rejects.open(core::native_fs::native_path(dir / "collect_reject.csv"), std::ios::trunc);
-                active = stats.is_open() && rejects.is_open();
-                if (!active) {
-                    LOG_WARN("Mesh: could not write the depth dump under {}; continuing without it", core::path_to_utf8(dir));
-                    return;
-                }
-                stats << std::format(
-                    "# voxel={} block={} truncation={} full_weight_range={} max_range={} view_stride={} min_views={} max_width={} views={}\n"
-                    "index,uid,image,width,height,valid_pixels,valid_share,invalid_pixels,min_m,p05_m,p50_m,p95_m,max_m\n",
-                    s.voxel_size, s.block_voxels, truncation, s.full_weight_range, s.max_range, s.view_stride, s.min_views,
-                    s.max_width, view_count);
-                rejects << "considered,views_below_min,outside_band,no_sign_change,emitted,emitted_share\n";
-                LOG_INFO("Mesh: dumping the depth maps of {} views to {}", view_count, core::path_to_utf8(dir));
-            }
-
-            // 0 in the depth map is the rasterizer's "transmittance never fell below 0.5"; magenta in
-            // the image marks it, so those pixels stand out from the blue-to-red depth ramp.
-            void write(const size_t index, const int uid, const std::string& name, const uint32_t width, const uint32_t height,
-                       const std::vector<float>& depth) {
-                if (!active)
-                    return;
-                std::vector<float> valid;
-                valid.reserve(depth.size());
-                float lo = FLT_MAX, hi = -FLT_MAX;
-                for (const float d : depth)
-                    if (d > 0.f && std::isfinite(d)) {
-                        valid.push_back(d);
-                        lo = std::min(lo, d);
-                        hi = std::max(hi, d);
-                    }
-                if (valid.empty()) {
-                    lo = 0.f;
-                    hi = 0.f;
-                }
-                const auto order = [&](const double q) {
-                    const auto k = std::ptrdiff_t(q * double(valid.size() - 1));
-                    std::nth_element(valid.begin(), valid.begin() + k, valid.end());
-                    return valid[size_t(k)];
-                };
-                const float p05 = valid.empty() ? 0.f : order(.05);
-                const float p50 = valid.empty() ? 0.f : order(.50);
-                const float p95 = valid.empty() ? 0.f : order(.95);
-                std::string file = sanitize(name);
-                const auto dot = file.find_last_of('.');
-                if (dot != std::string::npos)
-                    file.erase(dot);
-                file = std::format("{:04d}_{}.png", index, file);
-                std::vector<uint8_t> rgb(depth.size() * 3);
-                const float span = std::max(p95 - p05, 1e-4f);
-                for (size_t i = 0; i < depth.size(); ++i) {
-                    uint8_t* pixel = rgb.data() + 3 * i;
-                    if (!(depth[i] > 0.f)) {
-                        pixel[0] = 255;
-                        pixel[1] = 0;
-                        pixel[2] = 255;
-                        continue;
-                    }
-                    jet(std::clamp((depth[i] - p05) / span, 0.f, 1.f), pixel);
-                }
-                if (!core::save_png(vis_dir / file, rgb.data(), int(width), int(height), 3, 8, 1))
-                    LOG_WARN("Mesh: could not write the depth image {}", core::path_to_utf8(vis_dir / file));
-                if (raw) {
-                    std::vector<uint16_t> millimetres(depth.size());
-                    for (size_t i = 0; i < depth.size(); ++i)
-                        millimetres[i] = static_cast<uint16_t>(std::clamp<long>(std::lround(double(depth[i]) * 1000.), 0, 65535));
-                    core::save_png(raw_dir / file, millimetres.data(), int(width), int(height), 1, 16, 1);
-                }
-                stats << std::format("{},{},{},{},{},{},{:.4f},{},{:.3f},{:.3f},{:.3f},{:.3f},{:.3f}\n", index, uid, file, width, height,
-                                     valid.size(), double(valid.size()) / double(width * height), depth.size() - valid.size(),
-                                     lo, p05, p50, p95, hi);
-            }
-
-            void add_reject(const std::array<uint64_t, 5>& counts) {
-                for (size_t i = 0; i < reject_totals.size(); ++i)
-                    reject_totals[i] += counts[i];
-            }
-
-            void finish() {
-                if (!active)
-                    return;
-                const uint64_t considered = reject_totals[0];
-                rejects << std::format("{},{},{},{},{},{:.6f}\n", considered, reject_totals[1], reject_totals[2], reject_totals[3],
-                                       reject_totals[4], considered > 0 ? double(reject_totals[4]) / double(considered) : 0.);
-                stats.close();
-                rejects.close();
-                active = false;
-            }
-
-        private:
-            static std::string sanitize(std::string name) {
-                for (char& c : name)
-                    if (c == '/' || c == '\\' || c == ':' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|')
-                        c = '_';
-                return name;
-            }
-
-            static void jet(const float t, uint8_t* rgb) {
-                const auto channel = [](const float x, const float offset) {
-                    return static_cast<uint8_t>(std::clamp(1.5f - std::abs(4.f * x - offset), 0.f, 1.f) * 255.f);
-                };
-                rgb[0] = channel(t, 3.f);
-                rgb[1] = channel(t, 2.f);
-                rgb[2] = channel(t, 1.f);
-            }
-        };
-
-        // Keeps the depth maps beside the mesh output instead of in RAM: one temp file, one view at a time.
-        // The touch and integrate passes need every view's depth, but fusion runs once per TSDF chunk and so
-        // reads each view back as often as there are chunks. Writes bypass the file cache where the volume
-        // allows it, so the pages do not come back as standby memory. A failed write stops the spill and
-        // leaves the remaining views in RAM; the views already spilled stay readable.
-        class DepthSpill {
-        public:
-            DepthSpill() = default;
-            DepthSpill(const DepthSpill&) = delete;
-            DepthSpill& operator=(const DepthSpill&) = delete;
-            ~DepthSpill() { close(); }
-
-            // Frees the file and its staging buffer now, so the disk space comes back as soon as fusion ends rather
-            // than when this object goes out of scope.
-            void close() {
-                if (!active_)
-                    return;
-                active_ = false;
-                release_stage();
-#if defined(_WIN32)
-                if (handle_ != INVALID_HANDLE_VALUE) {
-                    CloseHandle(handle_);
-                    handle_ = INVALID_HANDLE_VALUE;
-                }
-#else
-                if (fd_ >= 0) {
-                    ::close(fd_);
-                    fd_ = -1;
-                }
-                std::error_code error;
-                std::filesystem::remove(path_, error);
-#endif
-            }
-
-            [[nodiscard]] bool open(const std::filesystem::path& dir, const size_t view_count) {
-                if (dir.empty() || view_count == 0)
-                    return false;
-                std::error_code error;
-                core::native_fs::create_directories(dir, error);
-                directory_ = dir;
-                path_ = dir / "mesh_depth_spill.bin";
-                offsets_.assign(view_count, 0);
-                counts_.assign(view_count, 0);
-#if defined(_WIN32)
-                // Unbuffered I/O keeps the pages out of the standby list. Not every volume accepts it, so a
-                // plain buffered handle is the fallback.
-                handle_ = CreateFileW(core::native_fs::native_path(path_).c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
-                                      CREATE_ALWAYS, FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE | FILE_FLAG_NO_BUFFERING,
-                                      nullptr);
-                unbuffered_ = handle_ != INVALID_HANDLE_VALUE;
-                if (!unbuffered_)
-                    handle_ = CreateFileW(core::native_fs::native_path(path_).c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
-                                          CREATE_ALWAYS, FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
-                if (handle_ == INVALID_HANDLE_VALUE) {
-                    LOG_WARN("Mesh: cannot create the depth spill '{}' (error {})", core::path_to_utf8(path_),
-                             static_cast<unsigned long>(GetLastError()));
-                    return false;
-                }
-#else
-                fd_ = ::open(path_.c_str(), O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
-                if (fd_ < 0) {
-                    LOG_WARN("Mesh: cannot create the depth spill '{}'", core::path_to_utf8(path_));
-                    return false;
-                }
-#endif
-                active_ = true;
-                return true;
-            }
-
-            [[nodiscard]] bool active() const { return active_; }
-            [[nodiscard]] size_t read_bytes() const { return read_bytes_; }
-            [[nodiscard]] const std::filesystem::path& path() const { return path_; }
-
-            [[nodiscard]] bool write(const size_t index, const float* data, const size_t count) {
-                if (!active_ || !writing_ || index >= offsets_.size() || count == 0)
-                    return false;
-                // Checked as the file grows, so a nearly full output disk turns the spill off instead of
-                // failing the run in the middle of the render.
-                if ((index % 64) == 0) {
-                    std::error_code error;
-                    const auto space = std::filesystem::space(directory_, error);
-                    if (!error && space.available < kRoomNeeded) {
-                        writing_ = false;
-                        LOG_WARN("Mesh: depth spill stopped at view {}: {:.2f} GB free on the output disk", index,
-                                 static_cast<double>(space.available) / double(size_t{1} << 30));
-                        return false;
-                    }
-                }
-                const size_t bytes = count * sizeof(float);
-                const size_t offset = align_offset(cursor_);
-                if (!write_at(offset, bytes, data)) {
-                    writing_ = false;
-                    LOG_WARN("Mesh: depth spill write failed at view {}; keeping the rest of the depth maps in RAM", index);
-                    return false;
-                }
-                offsets_[index] = offset;
-                counts_[index] = count;
-                cursor_ = offset + bytes;
-                return true;
-            }
-
-            [[nodiscard]] bool read(const size_t index, float* data) {
-                if (!active_ || index >= counts_.size() || counts_[index] == 0)
-                    return false;
-                const size_t bytes = counts_[index] * sizeof(float);
-                if (!read_at(offsets_[index], bytes, data))
-                    return false;
-                read_bytes_ += bytes;
-                return true;
-            }
-
-        private:
-            static constexpr size_t kAlign = 64 * 1024;     // keeps offsets sector aligned for unbuffered I/O
-            static constexpr size_t kSector = 4 * 1024;     // unbuffered transfers must cover whole sectors
-            static constexpr size_t kMaxTransfer = size_t{1} << 30;
-            static constexpr size_t kRoomNeeded = size_t{1} << 30;
-
-            [[nodiscard]] static size_t align_offset(const size_t offset) {
-                return (offset + kAlign - 1) / kAlign * kAlign;
-            }
-
-            [[nodiscard]] static size_t pad_to_sector(const size_t bytes) {
-                return (bytes + kSector - 1) / kSector * kSector;
-            }
-
-            [[nodiscard]] bool ensure_stage(const size_t bytes) {
-                if (bytes <= stage_size_)
-                    return true;
-                release_stage();
-#if defined(_WIN32)
-                stage_ = static_cast<std::byte*>(_aligned_malloc(bytes, kSector));
-#else
-                stage_ = static_cast<std::byte*>(std::aligned_alloc(kSector, bytes));
-#endif
-                if (stage_ == nullptr)
-                    return false;
-                stage_size_ = bytes;
-                return true;
-            }
-
-            void release_stage() {
-                if (stage_ == nullptr)
-                    return;
-#if defined(_WIN32)
-                _aligned_free(stage_);
-#else
-                std::free(stage_);
-#endif
-                stage_ = nullptr;
-                stage_size_ = 0;
-            }
-
-            [[nodiscard]] bool write_at(const size_t offset, const size_t bytes, const void* data) {
-                const size_t padded = pad_to_sector(bytes);
-                if (padded > kMaxTransfer || !ensure_stage(padded))
-                    return false;
-                std::memcpy(stage_, data, bytes);
-#if defined(_WIN32)
-                LARGE_INTEGER pos;
-                pos.QuadPart = static_cast<LONGLONG>(offset);
-                if (!SetFilePointerEx(handle_, pos, nullptr, FILE_BEGIN))
-                    return false;
-                DWORD written = 0;
-                const auto chunk = static_cast<DWORD>(padded);
-                return WriteFile(handle_, stage_, chunk, &written, nullptr) && written == chunk;
-#else
-                return ::pwrite(fd_, stage_, padded, static_cast<off_t>(offset)) == static_cast<ssize_t>(padded);
-#endif
-            }
-
-            [[nodiscard]] bool read_at(const size_t offset, const size_t bytes, void* data) {
-                const size_t padded = pad_to_sector(bytes);
-                if (padded > kMaxTransfer || !ensure_stage(padded))
-                    return false;
-#if defined(_WIN32)
-                LARGE_INTEGER pos;
-                pos.QuadPart = static_cast<LONGLONG>(offset);
-                if (!SetFilePointerEx(handle_, pos, nullptr, FILE_BEGIN))
-                    return false;
-                DWORD got = 0;
-                const auto chunk = static_cast<DWORD>(padded);
-                if (!ReadFile(handle_, stage_, chunk, &got, nullptr) || got != chunk)
-                    return false;
-#else
-                if (::pread(fd_, stage_, padded, static_cast<off_t>(offset)) != static_cast<ssize_t>(padded))
-                    return false;
-#endif
-                std::memcpy(data, stage_, bytes);
-                return true;
-            }
-
-            std::filesystem::path directory_, path_;
-            std::vector<size_t> offsets_;
-            std::vector<size_t> counts_;
-            std::byte* stage_ = nullptr;
-            size_t stage_size_ = 0;
-            size_t cursor_ = 0;
-            size_t read_bytes_ = 0;
-            bool writing_ = true;
-            bool active_ = false;
-#if defined(_WIN32)
-            bool unbuffered_ = false;
-            HANDLE handle_ = INVALID_HANDLE_VALUE;
-#else
-            int fd_ = -1;
-#endif
         };
 
         // Masks as one bit per pixel, for renders that come back to a view: decoding one takes about as long as
@@ -983,259 +598,7 @@ namespace lfs::training {
             });
         }
 
-        struct Tsdf {
-            gsplat_lfs::TsdfGrid grid;
-            DeviceArray<uint64_t> keys;
-            DeviceArray<float> sum, weight, carve;
-            DeviceArray<uint16_t> views;
-            DeviceArray<uint32_t> near_blocks, near_count;
-            DeviceArray<float> raw_low, raw_high, low, high;
-            uint32_t block_count = 0;
-            size_t tiles = 0;
-        };
-
-        // Adds keys to a sorted unique set. Returns the new set; count is its size.
-        [[nodiscard]] DeviceArray<uint64_t> merge_unique_keys(const DeviceArray<uint64_t>& existing, const size_t existing_count,
-                                                              const DeviceArray<uint64_t>& added, size_t& count, cudaStream_t stream) {
-            const size_t total = existing_count + added.count;
-            DeviceArray<uint64_t> merged(total, stream), scratch(total, stream), counter(1, stream);
-            if (existing_count > 0)
-                LFS_CUDA_CHECK(cudaMemcpyAsync(merged.data(), existing.data(), existing_count * sizeof(uint64_t), cudaMemcpyDeviceToDevice, stream));
-            LFS_CUDA_CHECK(cudaMemcpyAsync(merged.data() + existing_count, added.data(), added.count * sizeof(uint64_t), cudaMemcpyDeviceToDevice, stream));
-            count = gsplat_lfs::tsdf_sort_unique(merged.data(), scratch.data(), total, counter.data(), stream);
-            return merged;
-        }
-
-        [[nodiscard]] size_t tsdf_block_bytes(const gsplat_lfs::TsdfGrid& grid) {
-            return size_t(grid.block) * grid.block * grid.block * 10 + 12;
-        }
-
-        // A run of whole block layers along z, the slowest axis of the sorted keys, with the
-        // layers next to it for the neighbors of its surface voxels.
-        struct TsdfChunk {
-            size_t first = 0, last = 0;           // blocks whose voxels this chunk reports
-            size_t held_first = 0, held_last = 0; // blocks it holds
-        };
-
-        [[nodiscard]] std::vector<TsdfChunk> plan_chunks(const std::vector<uint64_t>& keys, const size_t max_blocks) {
-            const auto layer_of = [](const uint64_t key) { return key >> (2 * gsplat_lfs::kTsdfKeyBits); };
-            std::vector<size_t> starts;
-            for (size_t b = 0; b < keys.size(); ++b)
-                if (b == 0 || layer_of(keys[b]) != layer_of(keys[b - 1]))
-                    starts.push_back(b);
-            starts.push_back(keys.size());
-            const size_t layers = starts.size() - 1;
-            std::vector<TsdfChunk> chunks;
-            for (size_t layer = 0; layer < layers;) {
-                const size_t held_first = starts[layer > 0 ? layer - 1 : 0];
-                size_t end = layer + 1;
-                const auto held_last = [&](const size_t after) { return starts[std::min(after + 1, layers)]; };
-                while (end < layers && held_last(end + 1) - held_first <= max_blocks)
-                    ++end;
-                if (held_last(end) - held_first > max_blocks)
-                    throw collisionError("mesh.memory", "Not enough GPU memory for the mesh; free memory or use a larger voxel size",
-                                         ErrorCode::ResourceExhausted, std::format("{} blocks in 3 layers, room for {}", held_last(end) - held_first, max_blocks));
-                chunks.push_back({starts[layer], starts[end], held_first, held_last(end)});
-                layer = end;
-            }
-            return chunks;
-        }
-
-        void allocate_tsdf(Tsdf& tsdf, DeviceArray<uint64_t> keys, const size_t count, cudaStream_t stream) {
-            const size_t voxels_per_block = size_t(tsdf.grid.block) * tsdf.grid.block * tsdf.grid.block;
-            const size_t voxels = core::checked_product(count, voxels_per_block, "TSDF voxels");
-            device_buffer_preflight(core::checked_product(count, tsdf_block_bytes(tsdf.grid), "TSDF bytes"), "Mesh TSDF");
-            tsdf.keys = std::move(keys);
-            tsdf.block_count = static_cast<uint32_t>(count);
-            tsdf.sum = DeviceArray<float>(voxels, stream, true);
-            tsdf.weight = DeviceArray<float>(voxels, stream, true);
-            tsdf.views = DeviceArray<uint16_t>(voxels, stream, true);
-            tsdf.carve = DeviceArray<float>(count, stream, true);
-            tsdf.near_blocks = DeviceArray<uint32_t>(count, stream);
-            tsdf.near_count = DeviceArray<uint32_t>(1, stream);
-        }
-
-        void integrate_view(Tsdf& tsdf, const gsplat_lfs::TsdfView& view, const Tensor& depth, cudaStream_t stream) {
-            const size_t tiles = size_t(gsplat_lfs::tsdf_tile_count(view.width)) * gsplat_lfs::tsdf_tile_count(view.height);
-            if (tiles != tsdf.tiles) {
-                tsdf.tiles = tiles;
-                for (auto* bounds : {&tsdf.raw_low, &tsdf.raw_high, &tsdf.low, &tsdf.high})
-                    *bounds = DeviceArray<float>(tiles, stream);
-            }
-            gsplat_lfs::tsdf_tile_bounds(depth.ptr<float>(), view.width, view.height, tsdf.raw_low.data(), tsdf.raw_high.data(),
-                                         tsdf.low.data(), tsdf.high.data(), stream);
-            const uint32_t near_count = gsplat_lfs::tsdf_classify_blocks(tsdf.keys.data(), tsdf.block_count, view, tsdf.grid,
-                                                                         tsdf.low.data(), tsdf.high.data(), tsdf.carve.data(),
-                                                                         tsdf.near_blocks.data(), tsdf.near_count.data(), stream);
-            gsplat_lfs::tsdf_integrate(tsdf.keys.data(), tsdf.near_blocks.data(), near_count, view, tsdf.grid, depth.ptr<float>(),
-                                       tsdf.sum.data(), tsdf.weight.data(), tsdf.views.data(), stream);
-        }
-
-        struct SparseVoxels {
-            std::vector<uint64_t> keys;
-            std::vector<float> tsdf;
-        };
-
-        // Appends a chunk's voxels, sorted. Chunks arrive in key order, so all of them stay sorted.
-        void collect_voxels(const Tsdf& tsdf, const uint32_t first_block, const uint32_t last_block, const uint32_t min_views, SparseVoxels& all,
-                            MeshDepthDump& dump, cudaStream_t stream) {
-            DeviceArray<uint64_t> counter(1, stream);
-            const bool tally = dump.active;
-            DeviceArray<uint64_t> reasons(tally ? 5 : 0, stream, true);
-            const auto collect = [&](uint64_t* keys, float* values, uint64_t* counts) {
-                return gsplat_lfs::tsdf_collect_voxels(tsdf.keys.data(), tsdf.block_count, first_block, last_block, tsdf.grid, tsdf.sum.data(),
-                                                       tsdf.weight.data(), tsdf.views.data(), tsdf.carve.data(),
-                                                       min_views, keys, values, counter.data(), stream, counts);
-            };
-            const uint64_t count = collect(nullptr, nullptr, tally ? reasons.data() : nullptr);
-            if (tally) {
-                std::array<uint64_t, 5> host{};
-                LFS_CUDA_CHECK(cudaMemcpyAsync(host.data(), reasons.data(), host.size() * sizeof(uint64_t), cudaMemcpyDeviceToHost, stream));
-                LFS_ENSURE_CUDA_SUCCESS(cudaStreamSynchronize(stream), "Mesh collect reasons");
-                dump.add_reject(host);
-            }
-            if (count == 0)
-                return;
-            device_buffer_preflight(count * 12, "Mesh voxels");
-            DeviceArray<uint64_t> keys(count, stream);
-            DeviceArray<float> values(count, stream);
-            (void)collect(keys.data(), values.data(), nullptr);
-            std::vector<uint64_t> host_keys(count);
-            std::vector<float> host_values(count);
-            LFS_CUDA_CHECK(cudaMemcpyAsync(host_keys.data(), keys.data(), count * sizeof(uint64_t), cudaMemcpyDeviceToHost, stream));
-            LFS_CUDA_CHECK(cudaMemcpyAsync(host_values.data(), values.data(), count * sizeof(float), cudaMemcpyDeviceToHost, stream));
-            LFS_ENSURE_CUDA_SUCCESS(cudaStreamSynchronize(stream), "Mesh voxel download");
-            std::vector<uint32_t> order(count);
-            std::iota(order.begin(), order.end(), 0u);
-            std::sort(order.begin(), order.end(), [&](const uint32_t a, const uint32_t b) { return host_keys[a] < host_keys[b]; });
-            const size_t base = all.keys.size();
-            all.keys.resize(base + count);
-            all.tsdf.resize(base + count);
-            for (size_t i = 0; i < count; ++i) {
-                all.keys[base + i] = host_keys[order[i]];
-                all.tsdf[base + i] = host_values[order[i]];
-            }
-        }
-
     } // namespace
-
-    void surface_nets(const std::span<const uint64_t> keys, const std::span<const float> tsdf, const float voxel, SplatMesh& mesh,
-                      const float max_step) {
-        // Calls found(a, b, axis) for each voxel pair along an axis where the surface crosses, in key order per axis.
-        const auto for_each_crossing = [&](const int axis, auto&& found) {
-            const uint64_t step = kAxisStep[axis];
-            // key + step is sorted too, so one walk finds every neighbor.
-            size_t other = 0;
-            for (size_t a = 0; a < keys.size(); ++a) {
-                const uint64_t target = keys[a] + step;
-                while (other < keys.size() && keys[other] < target)
-                    ++other;
-                if (other == keys.size())
-                    break;
-                if (keys[other] != target)
-                    continue;
-                const float va = tsdf[a], vb = tsdf[other];
-                // A jump from free space to the far end of the band is where two observations meet, not a surface.
-                // Grazing views steepen real crossings well past one voxel's share of the band, so this stays permissive.
-                if ((va < 0) == (vb < 0) || !(std::abs(va - vb) < max_step))
-                    continue;
-                found(a, va, vb);
-            }
-        };
-        // The cells around a crossing, in the order that faces it outward.
-        const auto cell_offsets = [](const int axis, uint64_t(&offsets)[4]) {
-            const uint64_t step_j = kAxisStep[(axis + 1) % 3], step_k = kAxisStep[(axis + 2) % 3];
-            offsets[0] = 0;
-            offsets[1] = step_j;
-            offsets[2] = step_j + step_k;
-            offsets[3] = step_k;
-        };
-
-        // Every cell touched, sorted and unique. A vertex per cell.
-        const auto crossing_start = Clock::now();
-        std::vector<uint64_t> cells;
-        size_t quad_count = 0;
-        // Reserve from the previous axis's quad count instead of letting the vector double: at 300M
-        // quads a reallocation briefly holds both buffers, which is most of the commit charge above
-        // the working set. The first axis guesses from the voxel count; the later ones are measured.
-        size_t expected_quads = keys.size() / 4;
-        for (int axis = 0; axis < 3; ++axis) {
-            const auto axis_start = Clock::now();
-            uint64_t offsets[4];
-            cell_offsets(axis, offsets);
-            const size_t before = cells.size();
-            cells.reserve(before + 4 * expected_quads);
-            for_each_crossing(axis, [&](const size_t a, float, float) {
-                for (const auto offset : offsets)
-                    cells.push_back(keys[a] - offset);
-                ++quad_count;
-            });
-            expected_quads = (cells.size() - before) / 4;
-            if (cells.size() != before) {
-                std::sort(cells.begin() + std::ptrdiff_t(before), cells.end());
-                std::inplace_merge(cells.begin(), cells.begin() + std::ptrdiff_t(before), cells.end());
-                cells.erase(std::unique(cells.begin(), cells.end()), cells.end());
-            }
-            LOG_INFO("Mesh: surface nets axis {} cells in {:.2f}s, {} cells, {} quads so far", axis,
-                     seconds_since(axis_start), cells.size(), quad_count);
-        }
-        cells.shrink_to_fit();
-        LOG_INFO("Mesh: surface nets crossings in {:.2f}s, {} cells from {} quads", seconds_since(crossing_start), cells.size(), quad_count);
-        if (cells.empty())
-            return;
-
-        const auto corners_start = Clock::now();
-        // Each vertex averages the crossings of its cell. The sums accumulate in place in
-        // mesh.vertices as floats: until the divide below that array holds un-normalized sums,
-        // not positions. This halves the temporary memory a separate double array would need.
-        mesh.vertices.assign(cells.size(), {0.f, 0.f, 0.f});
-        std::vector<uint8_t> crossings(cells.size(), 0);
-        mesh.faces.clear();
-        mesh.faces.reserve(quad_count * 2);
-        for (int axis = 0; axis < 3; ++axis) {
-            const auto axis_start = Clock::now();
-            uint64_t offsets[4];
-            cell_offsets(axis, offsets);
-            // The keys rise along the walk, so each corner's cell only moves forward.
-            size_t cursor[4] = {0, 0, 0, 0};
-            for_each_crossing(axis, [&](const size_t a, const float va, const float vb) {
-                float p[3] = {float(int64_t(keys[a] & kAxisMask) - gsplat_lfs::kTsdfKeyOffset),
-                              float(int64_t((keys[a] >> gsplat_lfs::kTsdfKeyBits) & kAxisMask) - gsplat_lfs::kTsdfKeyOffset),
-                              float(int64_t((keys[a] >> (2 * gsplat_lfs::kTsdfKeyBits)) & kAxisMask) - gsplat_lfs::kTsdfKeyOffset)};
-                p[axis] += va / (va - vb);
-                const float x = p[0] * voxel, y = p[1] * voxel, z = p[2] * voxel;
-                int32_t corner[4];
-                for (int c = 0; c < 4; ++c) {
-                    const uint64_t cell = keys[a] - offsets[c];
-                    while (cells[cursor[c]] < cell)
-                        ++cursor[c];
-                    const size_t vertex = cursor[c];
-                    corner[c] = static_cast<int32_t>(vertex);
-                    mesh.vertices[vertex][0] += x;
-                    mesh.vertices[vertex][1] += y;
-                    mesh.vertices[vertex][2] += z;
-                    ++crossings[vertex];
-                }
-                if (va >= 0)
-                    std::reverse(corner, corner + 4);
-                mesh.faces.push_back({corner[0], corner[1], corner[2]});
-                mesh.faces.push_back({corner[0], corner[2], corner[3]});
-            });
-            LOG_INFO("Mesh: surface nets axis {} corners in {:.2f}s, {} faces so far", axis,
-                     seconds_since(axis_start), mesh.faces.size());
-        }
-        cells = {};
-        for (size_t v = 0; v < mesh.vertices.size(); ++v) {
-            const float n = float(crossings[v]);
-            mesh.vertices[v][0] /= n;
-            mesh.vertices[v][1] /= n;
-            mesh.vertices[v][2] /= n;
-        }
-        mesh.raw_faces = mesh.faces.size();
-        LOG_INFO("Mesh: surface nets corners in {:.2f}s, {} vertices, {} faces", seconds_since(corners_start),
-                 mesh.vertices.size(), mesh.faces.size());
-        log_phase_mem("surface_nets_done");
-    }
 
     void remove_small_mesh_components(SplatMesh& mesh, const int min_faces) {
         std::vector<uint32_t> parent(mesh.vertices.size());
@@ -2053,7 +1416,7 @@ namespace lfs::training {
 
         // Degeneracy is relative to the mesh so that one threshold serves every scene scale. The
         // cross product is twice the triangle area, which makes 1e-9 of the extent squared about a
-        // tenth of a millimetre on a ten metre scene: noise, not the smallest surface nets triangle.
+        // tenth of a millimetre on a ten metre scene: noise, not the smallest triangle of the surface.
         size_t drop_degenerate_faces(SplatMesh& mesh) {
             const double extent = mesh_extent(mesh);
             const double epsilon = 1e-9 * extent * extent;
@@ -2487,8 +1850,8 @@ namespace lfs::training {
 
     // Drops connected components whose face count is below max_faces and whose every vertex sits
     // further than neighbor_radius from any vertex of a different component. Small components that
-    // stay close to the main mesh are left alone — they are almost always real patches the TSDF
-    // fusion just did not bridge. Only fragments that are both small AND isolated get removed.
+    // stay close to the main mesh are left alone — they are almost always real patches the sampling
+    // just did not bridge. Only fragments that are both small AND isolated get removed.
     size_t remove_isolated_small_mesh_components(SplatMesh& mesh, const int max_faces, const float neighbor_radius) {
         if (max_faces <= 0 || neighbor_radius <= 0.f || mesh.faces.empty())
             return 0;
@@ -2923,9 +2286,8 @@ namespace lfs::training {
         return total_moved;
     }
 
-    // A 2-ring Taubin position average, the same low-pass the uniform grid's surface nets gets for free
-    // by placing each vertex at the mean of its cell's edge crossings. The sparse Delaunay triangles
-    // carry millimetre height noise on an otherwise flat floor, and averaging a vertex over its two
+    // A 2-ring Taubin position average. The sparse Delaunay triangles carry millimetre height noise on an
+    // otherwise flat floor, and averaging a vertex over its two
     // rings is what takes that out; the lambda/mu pair keeps the average from shrinking the surface.
     // Boundary vertices stay put so open rims do not pull in, and a move is undone where it would flip
     // or flatten an incident face. A caller can disable the pass by passing iters 0.
@@ -4766,237 +4128,16 @@ namespace lfs::training {
         }
 
         void extract_surface(SplatMesh& mesh, core::SplatData& model, const std::span<core::Camera* const> views, const core::SplatMeshSettings& settings, cudaStream_t stream,
-                             const std::stop_token stop, const core::ProgressCallback& progress, const PPISP* appearance, const float geometry_share,
-                             const std::filesystem::path& scratch_dir) {
+                             const std::stop_token stop, const core::ProgressCallback& progress, const PPISP* appearance, const float geometry_share) {
             const auto stage = [](const std::string_view key, const char* diagnostic) { return std::string(core::collisionStage(key, diagnostic)); };
-            double seconds_touch = 0.;
-            // The stages after the surface is built time themselves from here, whichever path built it.
+            // The stages after the surface is built time themselves from here.
             auto step = Clock::now();
-            const bool adaptive = settings.surface_method == core::SurfaceMethod::Adaptive;
-            if (adaptive) {
-                adaptive_fill_surface(mesh, model, views, settings, stream, stop, progress, geometry_share);
-            } else {
-            // Widen the band to the local depth spacing where neighbouring pixels disagree, which is
-            // the one lever that reaches voxels no view ever touched. Defaults come from the settings;
-            // LFS_MESH_TRUNC_GRAD / LFS_MESH_TRUNC_CAP can still override them from the environment.
-            float trunc_gradient = settings.trunc_gradient, trunc_cap = settings.trunc_cap;
-            if (const char* text = std::getenv("LFS_MESH_TRUNC_GRAD"); text != nullptr && *text != '\0')
-                trunc_gradient = std::strtof(text, nullptr);
-            if (const char* text = std::getenv("LFS_MESH_TRUNC_CAP"); text != nullptr && *text != '\0')
-                trunc_cap = std::strtof(text, nullptr);
-            // A zero cap asks for the one that scales with the voxel grid: four bands keeps the cap above
-            // the truncation so the gradient still widens something, and keeps the block reach bounded.
-            if (!(trunc_cap > 0.f))
-                trunc_cap = kAutoTruncCapBands * settings.band();
-            Tsdf tsdf;
-            tsdf.grid = {.voxel = settings.voxel_size, .block = static_cast<uint32_t>(settings.block_voxels),
-                         .trunc = settings.band(), .trunc_gradient = trunc_gradient, .trunc_cap = trunc_cap,
-                         .full_weight_range = settings.full_weight_range, .max_range = settings.max_range};
-            mesh.voxel_size = settings.voxel_size;
-            mesh.truncation = tsdf.grid.trunc;
-            if (trunc_gradient > 0.f)
-                LOG_INFO("Mesh: band {} to {} by {} times the local depth step", tsdf.grid.trunc, tsdf.grid.trunc_cap, trunc_gradient);
-            const float block_extent = settings.voxel_size * static_cast<float>(settings.block_voxels);
-            const uint32_t touch_reach = static_cast<uint32_t>(std::max(1.f, std::ceil(gsplat_lfs::tsdf_widest_band(tsdf.grid) / block_extent)));
-
-            MeshDepthDump depth_dump;
-            if (const char* dir = std::getenv("LFS_MESH_DUMP_DIR"); dir != nullptr && *dir != '\0')
-                depth_dump.open(dir, settings, views.size(), tsdf.grid.trunc);
-
-            // Depth stays between the touch and the integrate passes, which need the block set first. The
-            // spill keeps it beside the mesh output instead of in RAM unless that file cannot be written.
-            DepthSpill spill;
-            std::vector<std::vector<float>> depths(views.size());
-            std::vector<float> depth_buffer;
-            if (!scratch_dir.empty()) {
-                if (spill.open(scratch_dir, views.size()))
-                    LOG_INFO("Mesh: {} depth maps spill to '{}'", views.size(), core::path_to_utf8(spill.path()));
-                else
-                    LOG_INFO("Mesh: keeping the depth maps in RAM");
-            }
-            step = Clock::now();
-            DeviceArray<uint64_t> block_keys;
-            Tensor rays;
-            size_t block_count = 0;
-            size_t touch_batches = 0, split_touch_views = 0;
-            for (size_t i = 0; i < views.size(); ++i) {
-                core::reportProgress(stop, progress, geometry_share * .5f * float(i) / views.size(), stage("mesh.stage_render", "Rendering depth"));
-                if (i > 0 && (i % 50 == 0 || i + 1 == views.size()))
-                    log_phase_mem(std::format("render_view_{}/{}", i, views.size()).c_str());
-                auto& camera = *views[i];
-                camera.load_image_size(1, settings.max_width);
-                const auto view = make_view(camera);
-                // Once touch has needed splitting, do not let idle render caches compete with the next
-                // view and the growing key set. The normal-memory path keeps those caches for speed.
-                if (split_touch_views > 0) {
-                    core::GlobalArenaManager::instance().get_arena().release_idle_for_pressure();
-                    core::Tensor::trim_memory_pool();
-                }
-                auto depth = render_median_depth(camera, model, settings, stream);
-                const auto touch_start = Clock::now();
-                const size_t pixels = size_t(view.width) * view.height;
-                if (!rays.is_valid() || rays.numel() != pixels * 3 || i == 0 || views[i - 1]->camera_id() != camera.camera_id()) {
-                    rays = Tensor::empty({pixels * 3}, Device::CUDA);
-                    rays.set_stream(stream);
-                    camera_rays(view, rays.ptr<float>(), stream);
-                }
-                const size_t samples = size_t((view.width + 1) / 2) * ((view.height + 1) / 2);
-                const size_t touch_stride = 2 * size_t(touch_reach) + 1;
-                size_t view_batches = 0;
-                for (size_t first_sample = 0; first_sample < samples;) {
-                    // Before this batch the existing keys, depth and rays are already resident. Budget
-                    // everything that joins them: added, merged, scratch, the counter and CUB's workspace.
-                    const auto room = core::MemoryPressureCoordinator::instance().preflight({.operation = "Mesh depth touch"});
-                    const size_t available = room.effective_free_bytes > room.required_peak_bytes
-                                                 ? room.effective_free_bytes - room.required_peak_bytes
-                                                 : 0;
-                    const size_t budget = size_t(double(available) * kMeshShareOfFreeMemory);
-                    size_t batch_samples = samples - first_sample;
-                    size_t added_count = 0, required = 0;
-                    for (;;) {
-                        added_count = core::checked_product(batch_samples, touch_stride, "Mesh touch keys");
-                        const size_t total = block_count + added_count;
-                        const size_t arrays = core::saturating_add(
-                            core::saturating_multiply(added_count, sizeof(uint64_t)),
-                            core::saturating_multiply(total, 2 * sizeof(uint64_t)));
-                        required = core::saturating_add(
-                            core::saturating_add(arrays, gsplat_lfs::tsdf_sort_unique_workspace_bytes(total, stream)),
-                            sizeof(uint64_t));
-                        if (required <= budget)
-                            break;
-                        if (batch_samples == 1)
-                            throw collisionError("mesh.memory", "Not enough GPU memory to merge TSDF block keys; free memory or use a larger voxel size",
-                                                 ErrorCode::ResourceExhausted,
-                                                 std::format("{} existing blocks, {:.1f} MiB available", block_count,
-                                                             static_cast<double>(available) / (1 << 20)));
-                        batch_samples = std::max<size_t>(1, batch_samples / 2);
-                    }
-                    if (batch_samples < samples)
-                        LOG_INFO("Mesh: touch view {}: {} samples + {} existing blocks, {:.2f} GiB temporary, {:.2f} GiB available",
-                                 i, batch_samples, block_count, static_cast<double>(required) / (1 << 30),
-                                 static_cast<double>(available) / (1 << 30));
-                    DeviceArray<uint64_t> added(added_count, stream);
-                    gsplat_lfs::tsdf_touch_keys_range(depth.ptr<float>(), rays.ptr<float>(), view, tsdf.grid, touch_reach,
-                                                      first_sample, batch_samples, added.data(), stream);
-                    block_keys = merge_unique_keys(block_keys, block_count, added, block_count, stream);
-                    first_sample += batch_samples;
-                    ++view_batches;
-                }
-                touch_batches += view_batches;
-                split_touch_views += view_batches > 1;
-                seconds_touch += seconds_since(touch_start);
-                if (spill.active()) {
-                    depth_buffer.resize(pixels);
-                    LFS_CUDA_CHECK(cudaMemcpyAsync(depth_buffer.data(), depth.ptr<float>(), pixels * sizeof(float), cudaMemcpyDeviceToHost, stream));
-                    LFS_ENSURE_CUDA_SUCCESS(cudaStreamSynchronize(stream), "Mesh depth download");
-                    depth_dump.write(i, camera.uid(), camera.image_name(), view.width, view.height, depth_buffer);
-                    // A view the spill could not take stays in RAM, so fusion still has every depth.
-                    if (!spill.write(i, depth_buffer.data(), pixels))
-                        depths[i] = depth_buffer;
-                } else {
-                    depths[i].resize(pixels);
-                    LFS_CUDA_CHECK(cudaMemcpyAsync(depths[i].data(), depth.ptr<float>(), pixels * sizeof(float), cudaMemcpyDeviceToHost, stream));
-                    LFS_ENSURE_CUDA_SUCCESS(cudaStreamSynchronize(stream), "Mesh depth download");
-                    depth_dump.write(i, camera.uid(), camera.image_name(), view.width, view.height, depths[i]);
-                }
-            }
-            rays = {};
-            mesh.seconds_render = seconds_since(step) - seconds_touch;
-            LOG_INFO("Mesh: rendering in {:.2f}s and depth touch in {:.2f}s over {} views, {} blocks",
-                     mesh.seconds_render, seconds_touch, views.size(), block_count);
-            if (split_touch_views > 0)
-                LOG_INFO("Mesh: adaptive depth touch split {} views into {} batches", split_touch_views, touch_batches);
-            log_phase_mem("after_render_and_touch");
-            if (block_count == 0)
-                throw collisionError("mesh.empty", "No surface was rendered from these cameras");
-            if (block_count > (size_t{1} << 31))
-                throw collisionError("mesh.memory", "Too many TSDF blocks; use a larger voxel size", ErrorCode::ResourceExhausted);
-
-            step = Clock::now();
-            mesh.blocks = block_count;
-            std::vector<uint64_t> host_blocks(block_count);
-            LFS_CUDA_CHECK(cudaMemcpyAsync(host_blocks.data(), block_keys.data(), block_count * sizeof(uint64_t), cudaMemcpyDeviceToHost, stream));
-            LFS_ENSURE_CUDA_SUCCESS(cudaStreamSynchronize(stream), "Mesh block download");
-            block_keys = {};
-            // What the renders left behind is the largest thing in the way of the TSDF.
-            core::GlobalArenaManager::instance().get_arena().release_idle_for_pressure();
-            core::Tensor::trim_memory_pool();
-            const auto room = core::MemoryPressureCoordinator::instance().preflight({.operation = "Mesh TSDF"});
-            const size_t available = room.effective_free_bytes > room.required_peak_bytes ? room.effective_free_bytes - room.required_peak_bytes : 0;
-            // The rest holds a depth map, the normals, the voxels on their way to RAM and whatever else runs on the GPU.
-            const size_t max_blocks = std::min(size_t(double(available) * kTsdfShareOfFreeMemory) / tsdf_block_bytes(tsdf.grid), size_t{1} << 31);
-            const auto chunks = plan_chunks(host_blocks, max_blocks);
-            LOG_INFO("Mesh: {} blocks, {:.2f} GB TSDF in {} chunks, {:.2f} GB free", block_count,
-                     static_cast<double>(block_count * tsdf_block_bytes(tsdf.grid)) / (1 << 30), chunks.size(), static_cast<double>(available) / (1 << 30));
-            SparseVoxels voxels;
-            const float view_steps = float(chunks.size()) * float(views.size());
-            for (size_t c = 0; c < chunks.size(); ++c) {
-                const auto& chunk = chunks[c];
-                {
-                    const auto grid = tsdf.grid;
-                    tsdf = {};
-                    tsdf.grid = grid;
-                }
-                core::Tensor::trim_memory_pool();
-                const size_t held = chunk.held_last - chunk.held_first;
-                DeviceArray<uint64_t> held_keys(held, stream);
-                LFS_CUDA_CHECK(cudaMemcpyAsync(held_keys.data(), host_blocks.data() + chunk.held_first, held * sizeof(uint64_t), cudaMemcpyHostToDevice, stream));
-                allocate_tsdf(tsdf, std::move(held_keys), held, stream);
-                log_phase_mem(std::format("tsdf_chunk_{}/{}_allocated", c + 1, chunks.size()).c_str());
-                for (size_t i = 0; i < views.size(); ++i) {
-                    core::reportProgress(stop, progress, geometry_share * (.5f + .3f * (float(c) * float(views.size()) + float(i)) / view_steps), stage("mesh.stage_fuse", "Fusing depth"));
-                    const auto view = make_view(*views[i]);
-                    auto depth = Tensor::empty({size_t(view.height), size_t(view.width)}, Device::CUDA);
-                    depth.set_stream(stream);
-                    // A view the spill took has an empty entry here; the rest were kept in RAM.
-                    const void* source = depths[i].data();
-                    if (depths[i].empty()) {
-                        depth_buffer.resize(size_t(view.height) * size_t(view.width));
-                        if (!spill.read(i, depth_buffer.data()))
-                            throw collisionError("mesh.spill", "Could not read back a depth map the mesh spilled to the output folder; check the disk it was written to",
-                                                 ErrorCode::ResourceExhausted);
-                        source = depth_buffer.data();
-                    }
-                    LFS_CUDA_CHECK(cudaMemcpyAsync(depth.ptr<float>(), source, depths[i].empty() ? depth_buffer.size() * sizeof(float) : depths[i].size() * sizeof(float), cudaMemcpyHostToDevice, stream));
-                    integrate_view(tsdf, view, depth, stream);
-                    LFS_ENSURE_CUDA_SUCCESS(cudaStreamSynchronize(stream), "Mesh fusion");
-                }
-                collect_voxels(tsdf, static_cast<uint32_t>(chunk.first - chunk.held_first), static_cast<uint32_t>(chunk.last - chunk.held_first),
-                               static_cast<uint32_t>(settings.min_views), voxels, depth_dump, stream);
-            }
-            depth_dump.finish();
-            host_blocks = {};
-            tsdf = {};
-            core::Tensor::trim_memory_pool();
-            mesh.seconds_fusion = seconds_since(step);
-            if (spill.read_bytes() > 0)
-                LOG_INFO("Mesh: depth spill read {:.2f} GB back from the output disk",
-                         static_cast<double>(spill.read_bytes()) / double(size_t{1} << 30));
-            // Fusion is the last reader: hand the disk space back before the texture bake.
-            spill.close();
-            log_phase_mem("after_fusion");
-            // Depths were only needed for TSDF integrate. Color rendering now produces depth on demand,
-            // so drop them before surface nets to avoid stacking ~15 GB with the band voxels.
-            depths = {};
-            ram_preflight(voxels.keys.size());
-
-            step = Clock::now();
-            core::reportProgress(stop, progress, geometry_share * .8f, stage("mesh.stage_extract", "Extracting surface"));
-            mesh.band_voxels = voxels.keys.size();
-            LOG_INFO("Mesh: extracting surface from {} voxels at voxel size {:.4f}", mesh.band_voxels, settings.voxel_size);
-            surface_nets(voxels.keys, voxels.tsdf, settings.voxel_size, mesh);
-            voxels = {};
-            LOG_INFO("Mesh: surface nets in {:.2f}s, {} vertices, {} faces", seconds_since(step), mesh.vertices.size(),
-                     mesh.faces.size());
-            if (mesh.faces.empty())
-                throw collisionError("mesh.empty", "No surface survived; lower the view count or use a larger voxel size");
-            }
+            adaptive_fill_surface(mesh, model, views, settings, stream, stop, progress, geometry_share);
             if (mesh.faces.empty())
                 throw collisionError("mesh.empty", "No surface survived; the adaptive sampler saw no surface");
-            // Every topology pass waits until simplification has spent the face budget. The raw surface
-            // nets mesh is an order of magnitude denser, and deleting its faces first leaves rims the
-            // simplifier has to keep at full resolution, which is what shows up as clusters of sub-voxel
-            // triangles. OpenMVS decimates before its later Clean calls for the same reason.
+            // Every topology pass waits until simplification has spent the face budget: deleting faces first
+            // leaves rims the simplifier has to keep at full resolution, which is what shows up as clusters
+            // of sub-voxel triangles. OpenMVS decimates before its later Clean calls for the same reason.
             auto sub = Clock::now();
             compute_splat_mesh_normals(mesh);
             LOG_INFO("Mesh: normals in {:.2f}s", seconds_since(sub));
@@ -5121,20 +4262,18 @@ namespace lfs::training {
                      isolated_dropped > 0 ? std::format(", {} from small isolated components", isolated_dropped) : std::string{});
             // The sparse Delaunay triangles jitter the surface by a few centimetres; the reference removes that
             // after cleanup with valence flips and a tangential relaxation, which keep the surface in place.
-            if (adaptive) {
-                constexpr int quality_iters = 3;
-                const auto quality = Clock::now();
-                const size_t moved = improve_splat_mesh_quality(mesh, quality_iters, kSimplifyThreads);
-                LOG_INFO("Mesh: quality pass moved {} vertices in {:.2f}s ({} iterations)", moved,
-                         seconds_since(quality), quality_iters);
-                // A 2-ring position average on top takes out the millimetre height noise the sparse
-                // Delaunay triangles leave on an otherwise flat floor.
-                constexpr int smooth_iters = 1;
-                const auto smooth = Clock::now();
-                const size_t smoothed = smooth_splat_mesh_positions(mesh, smooth_iters, kSimplifyThreads);
-                LOG_INFO("Mesh: 2-ring Taubin smoothing moved {} vertices in {:.2f}s ({} iterations)", smoothed,
-                         seconds_since(smooth), smooth_iters);
-            }
+            constexpr int quality_iters = 3;
+            const auto quality = Clock::now();
+            const size_t moved = improve_splat_mesh_quality(mesh, quality_iters, kSimplifyThreads);
+            LOG_INFO("Mesh: quality pass moved {} vertices in {:.2f}s ({} iterations)", moved,
+                     seconds_since(quality), quality_iters);
+            // A 2-ring position average on top takes out the millimetre height noise the sparse
+            // Delaunay triangles leave on an otherwise flat floor.
+            constexpr int smooth_iters = 1;
+            const auto smooth = Clock::now();
+            const size_t smoothed = smooth_splat_mesh_positions(mesh, smooth_iters, kSimplifyThreads);
+            LOG_INFO("Mesh: 2-ring Taubin smoothing moved {} vertices in {:.2f}s ({} iterations)", smoothed,
+                     seconds_since(smooth), smooth_iters);
             // The passes above delete faces the simplifier had counted, so the area it measured is stale.
             // The RAM preflight reads it; recomputing here keeps that estimate on the surface that is left.
             sub = Clock::now();
@@ -5159,7 +4298,7 @@ namespace lfs::training {
                      mesh.faces_removed_degenerate, mesh.faces_removed_spikes);
             core::reportProgress(stop, progress, geometry_share, stage("mesh.stage_simplify", "Reducing faces"));
             LOG_INFO("Mesh: render {:.2f}s, fusion {:.2f}s, extract {:.2f}s, color {:.2f}s, simplify {:.2f}s",
-                     mesh.seconds_render + seconds_touch, mesh.seconds_fusion, mesh.seconds_extract, mesh.seconds_color,
+                     mesh.seconds_render, mesh.seconds_fusion, mesh.seconds_extract, mesh.seconds_color,
                      mesh.seconds_simplify);
             log_phase_mem("mesh_done");
         }
@@ -5167,7 +4306,7 @@ namespace lfs::training {
 
     SplatMesh extract_splat_mesh(core::SplatData& model, const std::span<core::Camera* const> cameras,
                                  const core::SplatMeshSettings& settings, const std::stop_token stop, const core::ProgressCallback& progress,
-                                 const PPISP* appearance, const std::filesystem::path& scratch_dir) try {
+                                 const PPISP* appearance) try {
         validate(settings);
         log_phase_mem("mesh_start");
         const auto stage = [](const std::string_view key, const char* diagnostic) { return std::string(core::collisionStage(key, diagnostic)); };
@@ -5222,7 +4361,7 @@ namespace lfs::training {
                 sizes.saved.push_back({camera, camera->image_width(), camera->image_height(), camera->image_size_loaded()});
 
         if (settings.from_mesh.empty()) {
-            extract_surface(mesh, model, views, resolved, stream, stop, progress, appearance, geometry_share, scratch_dir);
+            extract_surface(mesh, model, views, resolved, stream, stop, progress, appearance, geometry_share);
         } else {
             core::reportProgress(stop, progress, 0.f, stage("mesh.stage_read", "Reading mesh"));
             auto read = read_splat_mesh_ply(core::utf8_to_path(settings.from_mesh));

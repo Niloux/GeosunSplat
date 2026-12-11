@@ -75,23 +75,16 @@ namespace lfs::training {
         double seconds_bake = 0.;
     };
 
-    // Renders transmittance median depth from the cameras, fuses it into a sparse TSDF, extracts
-    // the surface with naive surface nets and colors it from the photos, taken back through the
-    // model's trained appearance when there is one. Mesh is in model space.
+    // Renders the views into occupancy and depth, tetrahedralizes the splat centres and samples the
+    // views at those points to build the surface, then colors it from the photos, taken back through
+    // the model's trained appearance when there is one. Mesh is in model space.
     // Camera image sizes are changed while it runs and restored afterwards.
-    // scratch_dir, when given, holds the depth maps the fusion needs between the render and the
-    // integrate passes: one temp file there instead of several GB in RAM. Empty keeps them in RAM.
     [[nodiscard]] SplatMesh extract_splat_mesh(core::SplatData& model,
                                                std::span<core::Camera* const> cameras,
                                                const core::SplatMeshSettings& settings,
                                                std::stop_token stop = {}, const core::ProgressCallback& progress = {},
-                                               const PPISP* appearance = nullptr,
-                                               const std::filesystem::path& scratch_dir = {});
+                                               const PPISP* appearance = nullptr);
 
-    // Sorted sparse voxel keys (21 bits per axis, gsplat_lfs::kTsdfKeyOffset) and their TSDF
-    // values. Fills vertices and faces with outward-facing triangles.
-    void surface_nets(std::span<const uint64_t> keys, std::span<const float> tsdf, float voxel, SplatMesh& mesh,
-                      float max_step = 1.5f);
     // Removes connected components with fewer faces and the vertices they leave unused.
     void remove_small_mesh_components(SplatMesh& mesh, int min_faces);
     // Closes open boundaries. A rim shorter than max_perimeter scene units gets a fan around a new

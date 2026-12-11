@@ -112,7 +112,7 @@ namespace lfs::gui {
                         return !stop.stop_requested();
                     };
                 auto mesh = lfs::training::extract_splat_mesh(
-                    model, cameras, settings, stop, progress, ppisp, output.parent_path());
+                    model, cameras, settings, stop, progress, ppisp);
                 if (stop.stop_requested())
                     throw std::runtime_error("已取消");
                 std::error_code ec;
@@ -184,42 +184,21 @@ namespace lfs::gui {
         ImGui::BeginDisabled(running);
 
         if (ImGui::CollapsingHeader("表面提取", ImGuiTreeNodeFlags_DefaultOpen)) {
-            const char* methods[] = {"自适应（更贴合表面）", "均匀体素"};
-            int method = settings_.surface_method == lfs::core::SurfaceMethod::Uniform ? 1 : 0;
-            if (ImGui::Combo("表面方法", &method, methods, IM_ARRAYSIZE(methods)))
-                settings_.surface_method = method == 1 ? lfs::core::SurfaceMethod::Uniform
-                                                       : lfs::core::SurfaceMethod::Adaptive;
-
             ImGui::InputFloat("体素大小（0 = 自动）", &settings_.voxel_size, 0.0f, 0.0f, "%.4f");
             settings_.voxel_size = std::max(0.0f, settings_.voxel_size);
-            if (settings_.surface_method == lfs::core::SurfaceMethod::Adaptive) {
-                ImGui::SliderFloat("Iso 阈值", &settings_.iso_threshold, 0.1f, 0.9f, "%.2f");
-                ImGui::InputFloat("自适应带宽（像素）", &settings_.adaptive_band_pixels, 0.0f, 0.0f, "%.2f");
-                settings_.adaptive_band_pixels = std::max(0.0f, settings_.adaptive_band_pixels);
-            } else {
-                ImGui::InputInt("最少可见视图", &settings_.min_views);
-                settings_.min_views = std::clamp(settings_.min_views, 1, 65535);
-                ImGui::InputFloat("全权重范围（0 = 所有视图等权）", &settings_.full_weight_range, 0.0f, 0.0f,
-                                  "%.3f");
-                settings_.full_weight_range = std::max(0.0f, settings_.full_weight_range);
-            }
+            ImGui::SliderFloat("Iso 阈值", &settings_.iso_threshold, 0.1f, 0.9f, "%.2f");
+            ImGui::InputFloat("自适应带宽（像素）", &settings_.adaptive_band_pixels, 0.0f, 0.0f, "%.2f");
+            settings_.adaptive_band_pixels = std::max(0.0f, settings_.adaptive_band_pixels);
+            ImGui::InputFloat("全权重范围（0 = 所有视图等权）", &settings_.full_weight_range, 0.0f, 0.0f,
+                              "%.3f");
+            settings_.full_weight_range = std::max(0.0f, settings_.full_weight_range);
             ImGui::InputInt("视图步长", &settings_.view_stride);
             settings_.view_stride = std::max(1, settings_.view_stride);
 
             ImGui::Spacing();
             if (ImGui::TreeNode("高级融合参数")) {
-                if (settings_.surface_method == lfs::core::SurfaceMethod::Uniform) {
-                    ImGui::InputInt("块体素数", &settings_.block_voxels);
-                    settings_.block_voxels = std::clamp(settings_.block_voxels, 2, 32);
-                }
                 ImGui::InputInt("颜色步长", &settings_.color_stride);
                 settings_.color_stride = std::max(1, settings_.color_stride);
-                if (settings_.surface_method == lfs::core::SurfaceMethod::Uniform) {
-                    ImGui::InputFloat("截断梯度", &settings_.trunc_gradient, 0.0f, 0.0f, "%.2f");
-                    settings_.trunc_gradient = std::max(0.0f, settings_.trunc_gradient);
-                    ImGui::InputFloat("截断上限（0 = 自动）", &settings_.trunc_cap, 0.0f, 0.0f, "%.4f");
-                    settings_.trunc_cap = std::max(0.0f, settings_.trunc_cap);
-                }
                 ImGui::InputInt("图像宽度上限", &settings_.max_width);
                 settings_.max_width = std::max(16, settings_.max_width);
                 ImGui::TreePop();
