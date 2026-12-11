@@ -14,4 +14,10 @@ namespace lfs::app {
         std::unique_ptr<lfs::core::param::TrainingParameters> params,
         int min_sm);
 
+#ifndef GSPLAT_DELIVERY_MODE
+    int run_headless_eval_only(
+        std::unique_ptr<lfs::core::param::TrainingParameters> params,
+        int min_sm);
+#endif
+
 } // namespace lfs::app

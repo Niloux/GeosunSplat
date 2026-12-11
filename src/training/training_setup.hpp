@@ -198,4 +198,18 @@ namespace lfs::training {
         const lfs::core::param::TrainingParameters& params,
         lfs::core::Scene& scene,
         lfs::io::LoadResult&& load_result);
+
+    struct CameraSplitCounts {
+        size_t train_count = 0;
+        size_t val_count = 0;
+    };
+
+    [[nodiscard]] std::expected<CameraSplitCounts, std::string> assign_camera_train_val_splits(
+        const lfs::core::param::TrainingParameters& params,
+        std::vector<std::shared_ptr<lfs::core::Camera>>& cameras);
+
+    [[nodiscard]] std::expected<void, std::string> attach_rolling_shutter_from_dataset(
+        const std::filesystem::path& data_path,
+        bool undistort,
+        const std::vector<std::shared_ptr<lfs::core::Camera>>& cameras);
 } // namespace lfs::training

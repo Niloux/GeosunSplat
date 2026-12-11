@@ -115,6 +115,17 @@ namespace lfs::training {
         return "Mask";
     }
 
+    struct DiffuseEvalSummary {
+        float psnr = 0.0f;
+        float ssim = 0.0f;
+        std::optional<float> lpips;
+        std::optional<float> flip;
+        std::optional<float> psnr_aligned;
+        std::optional<float> ssim_aligned;
+        std::optional<float> lpips_aligned;
+        std::optional<float> psnr_photo_aligned;
+    };
+
     struct ViewMetrics {
         int index = 0;
         std::string image_name;
@@ -134,6 +145,20 @@ namespace lfs::training {
         std::optional<float> psnr_aligned;
         std::optional<float> ssim_aligned;
         std::optional<float> lpips_aligned;
+        std::optional<float> psnr_photo_aligned;
+        std::optional<float> eval_photo_gain_ev;
+        std::optional<float> align_disp_p95_px;
+        std::optional<float> solid255_alpha_lt05_frac;
+        std::optional<float> solid255_pixel_fraction;
+        std::optional<float> sky128_alpha_gt01_frac;
+        std::optional<float> sky128_pixel_fraction;
+        std::optional<float> depth_std_p50_m;
+        std::optional<float> depth_std_p90_m;
+        std::optional<float> depth_absrel;
+        std::optional<float> depth_absrel_median;
+        std::optional<float> normal_angle_deg;
+        std::optional<float> normal_flip_gt90_frac;
+        std::string eval_image_stem;
     };
 
     struct EvalMetrics {
@@ -167,6 +192,20 @@ namespace lfs::training {
         std::optional<float> psnr_aligned;
         std::optional<float> ssim_aligned;
         std::optional<float> lpips_aligned;
+        std::optional<float> psnr_photo_aligned;
+        std::optional<float> eval_photo_gain_ev_p50;
+        std::optional<float> align_disp_p95_px;
+        std::optional<float> solid255_alpha_lt05_frac;
+        std::optional<float> solid255_alpha_lt05_worst5;
+        std::optional<float> solid255_pixel_fraction;
+        std::optional<float> sky128_alpha_gt01_frac;
+        std::optional<float> sky128_pixel_fraction;
+        std::optional<float> depth_std_p50_m;
+        std::optional<float> depth_std_p90_m;
+        std::optional<float> depth_absrel_median;
+        std::optional<float> normal_flip_gt90_frac;
+        size_t lpips_skipped_views = 0;
+        std::optional<DiffuseEvalSummary> diffuse_summary;
         std::string alignment_summary;
 
         [[nodiscard]] std::string to_string() const {
@@ -281,6 +320,7 @@ namespace lfs::training {
     struct EvaluationViewInputs {
         lfs::core::Tensor gt_image;
         lfs::core::Tensor user_mask;
+        lfs::core::Tensor semantic_mask;
         int source_width = 0;
         int source_height = 0;
         int bit_depth = 8;
@@ -309,6 +349,7 @@ namespace lfs::training {
         // round their render once, after aligning it.
         lfs::core::Tensor unrounded_image;
         lfs::core::Tensor metric_mask;
+        lfs::core::Tensor semantic_mask;
         lfs::core::Tensor validity_mask; // [H,W] where the render warped to the source grid has a pixel
         EvaluationRenderGeometry render_geometry;
         bool validity_mask_applied = false;
@@ -377,6 +418,7 @@ namespace lfs::training {
         std::filesystem::path image_dir;                                   // Where images are saved; empty = <output>/eval_step_<iteration>
         std::array<std::string, 2> image_labels{"Ground Truth", "Render"}; // Captions in saved images, left first
         bool report_scores = true;                                         // False: only the caller sees the scores, not the report or the GUI
+        bool score_aligned_override = false;                               // Allow aligned scoring even when report_scores is false
     };
 
     [[nodiscard]] lfs::Error evaluation_error(std::string detail, lfs::core::SourceSite site);
@@ -406,6 +448,17 @@ namespace lfs::training {
         const std::filesystem::path& path, const lfs::core::Camera& camera,
         const lfs::core::param::TrainingParameters& params, bool undistort);
 
+    struct NormalMetricsSummary {
+        float mean_angle_deg = 0.0f;
+        float flip_gt90_frac = 0.0f;
+    };
+
+    [[nodiscard]] std::optional<NormalMetricsSummary> compute_normal_metrics(
+        const lfs::core::Tensor& rendered_normal,
+        const lfs::core::Tensor& prior_normal,
+        const lfs::core::Tensor& rendered_alpha,
+        const lfs::core::Tensor& eval_mask = {});
+
     [[nodiscard]] std::optional<float> mean_normal_angle_deg(
         const lfs::core::Tensor& rendered_normal,
         const lfs::core::Tensor& prior_normal,
@@ -421,6 +474,11 @@ namespace lfs::training {
     // before scoring, as the depth loss does.
     [[nodiscard]] std::optional<float> median_depth_absrel(
         const lfs::core::Tensor& rendered_depth,
+        const lfs::core::Tensor& rendered_alpha,
+        const std::vector<DepthAbsRelSample>& samples);
+
+    [[nodiscard]] std::optional<float> median_depth_absrel_direct(
+        const lfs::core::Tensor& median_depth,
         const lfs::core::Tensor& rendered_alpha,
         const std::vector<DepthAbsRelSample>& samples);
 

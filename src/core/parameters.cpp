@@ -168,6 +168,12 @@ namespace lfs::core {
                     return error;
                 if (auto error = check("bg_image_path", "string", [](const auto& value) { return value.is_string(); }))
                     return error;
+                if (auto error = check("seed", "non-negative integer", is_json_size_t))
+                    return error;
+                for (const auto key : {"sync_blob_seeding", "eval_align", "eval_photo_align", "full_budget_schedule"}) {
+                    if (auto error = check(key, "boolean", [](const auto& value) { return value.is_boolean(); }))
+                        return error;
+                }
 
                 const auto group = optimization_property_snapshot();
                 for (const auto& meta : group.properties) {
@@ -238,6 +244,8 @@ namespace lfs::core {
                 if (auto error = check("mask_threshold", "number", [](const auto& v) { return v.is_number(); }))
                     return error;
                 if (auto error = check("centralize_dataset", "string", [](const auto& v) { return v.is_string(); }))
+                    return error;
+                if (auto error = check("val_list_path", "string", [](const auto& v) { return v.is_string(); }))
                     return error;
                 if (auto error = check("loading_params", "object", [](const auto& v) { return v.is_object(); }))
                     return error;
@@ -448,6 +456,16 @@ namespace lfs::core {
                     params.bg_image_path =
                         utf8_to_path(json.at("bg_image_path").get<std::string>());
                 }
+                if (json.contains("seed"))
+                    params.seed = json.at("seed").get<std::uint64_t>();
+                if (json.contains("sync_blob_seeding"))
+                    params.sync_blob_seeding = json.at("sync_blob_seeding").get<bool>();
+                if (json.contains("eval_align"))
+                    params.eval_align = json.at("eval_align").get<bool>();
+                if (json.contains("eval_photo_align"))
+                    params.eval_photo_align = json.at("eval_photo_align").get<bool>();
+                if (json.contains("full_budget_schedule"))
+                    params.full_budget_schedule = json.at("full_budget_schedule").get<bool>();
 
                 if (json.contains("depth_loss_mode") &&
                     (params.depth_loss_mode == "pearson" ||
@@ -489,6 +507,8 @@ namespace lfs::core {
                     dataset.mask_threshold = j["mask_threshold"].get<float>();
                 if (j.contains("centralize_dataset"))
                     dataset.centralize_dataset = j["centralize_dataset"].get<std::string>();
+                if (j.contains("val_list_path"))
+                    dataset.val_list_path = utf8_to_path(j["val_list_path"].get<std::string>());
                 if (j.contains("loading_params") && j["loading_params"].is_object()) {
                     const auto& loading = j["loading_params"];
                     auto merged = dataset.loading_params.to_json();
@@ -914,6 +934,16 @@ namespace lfs::core {
             opt_json["bg_color"] = {bg_color[0], bg_color[1], bg_color[2]};
             if (!bg_image_path.empty())
                 opt_json["bg_image_path"] = path_to_utf8(bg_image_path);
+            if (seed.has_value())
+                opt_json["seed"] = *seed;
+            if (sync_blob_seeding)
+                opt_json["sync_blob_seeding"] = true;
+            if (eval_align)
+                opt_json["eval_align"] = true;
+            if (eval_photo_align)
+                opt_json["eval_photo_align"] = true;
+            if (full_budget_schedule)
+                opt_json["full_budget_schedule"] = true;
             if (!eval_mask.empty())
                 opt_json["eval_mask"] = normalize_eval_mask(eval_mask);
 
@@ -1769,6 +1799,8 @@ namespace lfs::core {
             json["invert_masks"] = invert_masks;
             json["mask_threshold"] = mask_threshold;
             json["centralize_dataset"] = centralize_dataset;
+            if (!val_list_path.empty())
+                json["val_list_path"] = path_to_utf8(val_list_path);
             if (!output_name.empty())
                 json["output_name"] = output_name;
 
@@ -1813,8 +1845,74 @@ namespace lfs::core {
             if (j.contains("centralize_dataset")) {
                 dataset.centralize_dataset = j["centralize_dataset"].get<std::string>();
             }
+            if (j.contains("val_list_path")) {
+                dataset.val_list_path = utf8_to_path(j["val_list_path"].get<std::string>());
+            }
 
             return dataset;
+        }
+
+        namespace {
+            std::string normalize_val_entry(std::string_view raw) {
+                while (!raw.empty() && (raw.front() == ' ' || raw.front() == '\t' || raw.front() == '\r' || raw.front() == '\n'))
+                    raw.remove_prefix(1);
+                while (!raw.empty() && (raw.back() == ' ' || raw.back() == '\t' || raw.back() == '\r' || raw.back() == '\n'))
+                    raw.remove_suffix(1);
+                std::string out(raw);
+                std::replace(out.begin(), out.end(), '\\', '/');
+                while (out.size() >= 2 && out[0] == '.' && out[1] == '/')
+                    out.erase(0, 2);
+                return out;
+            }
+
+            std::string strip_extension(std::string_view path_str) {
+                const auto slash = path_str.find_last_of('/');
+                const auto dot = path_str.find_last_of('.');
+                if (dot != std::string_view::npos && (slash == std::string_view::npos || dot > slash))
+                    return std::string(path_str.substr(0, dot));
+                return std::string(path_str);
+            }
+        } // namespace
+
+        std::expected<std::unordered_set<std::string>, std::string> load_val_image_name_set(
+            const std::filesystem::path& path) {
+            std::ifstream in;
+            if (!open_file_for_read(path, in)) {
+                return std::unexpected(std::format("Failed to open --val-list file '{}'", path_to_utf8(path)));
+            }
+            std::unordered_set<std::string> names;
+            std::string line;
+            while (std::getline(in, line)) {
+                const std::string trimmed = normalize_val_entry(line);
+                if (trimmed.empty() || trimmed[0] == '#')
+                    continue;
+                names.insert(trimmed);
+            }
+            if (names.empty()) {
+                return std::unexpected(std::format("--val-list file '{}' contains no image entries", path_to_utf8(path)));
+            }
+            return names;
+        }
+
+        bool is_image_in_val_list(const std::unordered_set<std::string>& val_set, const std::string_view image_name) {
+            const std::string norm = normalize_val_entry(image_name);
+            if (norm.empty())
+                return false;
+            if (val_set.contains(norm))
+                return true;
+            const std::string stem = strip_extension(norm);
+            if (val_set.contains(stem))
+                return true;
+            const auto slash = norm.find_last_of('/');
+            if (slash != std::string::npos) {
+                const std::string_view base(norm.data() + slash + 1, norm.size() - slash - 1);
+                if (val_set.contains(std::string(base)))
+                    return true;
+                const std::string base_stem = strip_extension(base);
+                if (val_set.contains(base_stem))
+                    return true;
+            }
+            return false;
         }
 
     } // namespace param

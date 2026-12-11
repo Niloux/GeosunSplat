@@ -83,6 +83,12 @@ int main(int argc, char* argv[]) {
         switch (cli.mode) {
         case lfs::app::AppMode::HeadlessTrain:
             return lfs::app::run_headless_training(std::move(cli.params), GSPLAT_MIN_SM);
+        case lfs::app::AppMode::HeadlessEvalOnly:
+#ifndef GSPLAT_DELIVERY_MODE
+            return lfs::app::run_headless_eval_only(std::move(cli.params), GSPLAT_MIN_SM);
+#else
+            return 1;
+#endif
         case lfs::app::AppMode::Gui: {
 #if defined(GSPLAT_ENABLE_GUI) && GSPLAT_ENABLE_GUI
             lfs::gui::GuiLaunchOptions opts;

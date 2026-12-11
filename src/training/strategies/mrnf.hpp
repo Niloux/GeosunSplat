@@ -375,6 +375,7 @@ namespace lfs::training {
         size_t _step_vis_gids_model_size = 0;
         bool _has_step_vis_gids = false;
         int _retire_first_iter = -1;                                            // first refine at the cap
+        int _cap_seed_step = 0;                                                 // deterministic counter for enforce_max_cap
         size_t _last_retired = 0;                                               // retirees of the current refine
         float _covered_log_size_floor = std::numeric_limits<float>::infinity(); // log of the keep-covered size floor
 

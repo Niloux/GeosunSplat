@@ -52,6 +52,20 @@ namespace lfs::training {
         constexpr float MRNF_LOG_MIN_SCALE_THRESHOLD = -23.0258509f; // log(1e-10)
         constexpr float MRNF_SH_C0 = 0.28209479177387814f;
 
+        [[nodiscard]] uint64_t derive_mrnf_seed(
+            const std::optional<uint64_t>& base_seed,
+            const int step,
+            const uint64_t salt) {
+            if (!base_seed.has_value()) {
+                return static_cast<uint64_t>(
+                    std::chrono::high_resolution_clock::now().time_since_epoch().count());
+            }
+            uint64_t x = *base_seed ^ (static_cast<uint64_t>(step) * 0x9e3779b97f4a7c15ULL) ^ salt;
+            x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+            x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+            return x ^ (x >> 31);
+        }
+
         [[nodiscard]] lfs::core::Tensor compact_bool_indices(
             const lfs::core::Tensor& mask, size_t count) {
             using namespace lfs::core;
@@ -1404,7 +1418,11 @@ namespace lfs::training {
         if (iter >= static_cast<int>(_params->grow_until_iter)) {
             cancel_blob_seeding();
         } else if (_blob_seeds.valid()) {
-            if (_blob_seeds.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+            const bool sync_join = _params->sync_blob_seeding;
+            if (sync_join) {
+                _blob_seeds.wait();
+            }
+            if (sync_join || _blob_seeds.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
                 _blob_seed_worker.join();
                 append_blob_seeds(_blob_seeds.get());
                 blob_seeds_appended = true;
@@ -1983,8 +2001,8 @@ namespace lfs::training {
         int n_grow = 0;
         lfs::core::Tensor above_threshold;
 
-        auto seed = static_cast<uint64_t>(
-            std::chrono::high_resolution_clock::now().time_since_epoch().count());
+        const uint64_t seed = derive_mrnf_seed(
+            _params ? _params->seed : std::nullopt, iter, 0x1111111111111111ULL);
 
         const auto edge_guidance = this->edge_guidance();
 
@@ -2829,8 +2847,8 @@ namespace lfs::training {
 
         const float lr_mean = static_cast<float>(_optimizer->get_param_lr(ParamType::Means));
 
-        auto seed = static_cast<uint64_t>(
-            std::chrono::high_resolution_clock::now().time_since_epoch().count());
+        const uint64_t seed = derive_mrnf_seed(
+            _params ? _params->seed : std::nullopt, iter, 0x2222222222222222ULL);
         const auto frozen_mask = make_frozen_mask(*_splat_data, n, _splat_data->means().device());
         auto vis = visibility_accumulator();
         if (vis.is_valid()) {
@@ -2900,8 +2918,8 @@ namespace lfs::training {
             opacities = opacities.squeeze(-1);
         opacities = apply_crop_damping_to_scores(*_optimizer, opacities);
 
-        auto seed = static_cast<uint64_t>(
-            std::chrono::high_resolution_clock::now().time_since_epoch().count());
+        const uint64_t seed = derive_mrnf_seed(
+            _params ? _params->seed : std::nullopt, _cap_seed_step++, 0x3333333333333333ULL);
 
         auto keep_mask = Tensor::zeros_bool({n}, opacities.device());
         const auto frozen_mask = make_frozen_mask(*_splat_data, n, opacities.device());

@@ -21,6 +21,7 @@ namespace lfs::io {
         bool explicit_use_depth_loss = false;
         bool explicit_use_normal_loss = false;
         bool explicit_cropbox = false;
+        bool lock_full_budget = false;
         std::optional<double> vram_gb_override;
     };
 

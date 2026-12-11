@@ -1042,27 +1042,15 @@ namespace lfs::training {
 
                 auto cameras = data.cameras;
                 const bool hold_out = params.optimization.holds_out_eval_images();
-                const int test_every = params.dataset.test_every;
-                if (hold_out && !params.resume_checkpoint) {
-                    std::sort(cameras.begin(), cameras.end(), [](const auto& lhs, const auto& rhs) {
-                        if (lhs->image_name() != rhs->image_name())
-                            return lhs->image_name() < rhs->image_name();
-                        return lhs->uid() < rhs->uid();
-                    });
+                const auto split_res = assign_camera_train_val_splits(params, cameras);
+                if (!split_res) {
+                    return std::unexpected(split_res.error());
                 }
-
-                size_t train_count = 0;
-                size_t val_count = 0;
+                const size_t train_count = split_res->train_count;
+                const size_t val_count = split_res->val_count;
                 size_t mask_count = 0;
-                for (size_t i = 0; i < cameras.size(); ++i) {
-                    const bool is_eval = hold_out && (i % test_every) == 0;
-                    cameras[i]->set_split(is_eval ? lfs::core::CameraSplit::Eval : lfs::core::CameraSplit::Train);
-                    if (is_eval) {
-                        val_count++;
-                    } else {
-                        train_count++;
-                    }
-                    if (cameras[i]->has_mask()) {
+                for (const auto& camera : cameras) {
+                    if (camera->has_mask()) {
                         mask_count++;
                     }
                 }
@@ -1075,7 +1063,7 @@ namespace lfs::training {
                     train_count);
 
                 for (size_t i = 0; i < cameras.size(); ++i) {
-                    if (!hold_out || (i % test_every) != 0) {
+                    if (cameras[i]->split() != lfs::core::CameraSplit::Eval) {
                         scene.addCamera(cameras[i]->image_name(), train_cameras_id, cameras[i]);
                     }
                 }
@@ -1087,7 +1075,7 @@ namespace lfs::training {
                         val_count);
 
                     for (size_t i = 0; i < cameras.size(); ++i) {
-                        if ((i % test_every) == 0) {
+                        if (cameras[i]->split() == lfs::core::CameraSplit::Eval) {
                             scene.addCamera(cameras[i]->image_name(), val_cameras_id, cameras[i]);
                         }
                     }
@@ -1517,21 +1505,15 @@ namespace lfs::training {
 
                 auto cameras = data.cameras;
                 const bool hold_out = params.optimization.holds_out_eval_images();
-                const int test_every = params.dataset.test_every;
-                if (hold_out && !params.resume_checkpoint) {
-                    std::sort(cameras.begin(), cameras.end(), [](const auto& lhs, const auto& rhs) {
-                        if (lhs->image_name() != rhs->image_name())
-                            return lhs->image_name() < rhs->image_name();
-                        return lhs->uid() < rhs->uid();
-                    });
+                const auto split_res = assign_camera_train_val_splits(params, cameras);
+                if (!split_res) {
+                    return std::unexpected(split_res.error());
                 }
-
-                size_t train_count = 0, val_count = 0, mask_count = 0;
-                for (size_t i = 0; i < cameras.size(); ++i) {
-                    const bool is_val = hold_out && (i % test_every) == 0;
-                    cameras[i]->set_split(is_val ? lfs::core::CameraSplit::Eval : lfs::core::CameraSplit::Train);
-                    is_val ? ++val_count : ++train_count;
-                    if (cameras[i]->has_mask())
+                const size_t train_count = split_res->train_count;
+                const size_t val_count = split_res->val_count;
+                size_t mask_count = 0;
+                for (const auto& camera : cameras) {
+                    if (camera->has_mask())
                         ++mask_count;
                 }
 
@@ -1540,7 +1522,7 @@ namespace lfs::training {
                     "Training", cameras_group_id, train_count);
 
                 for (size_t i = 0; i < cameras.size(); ++i) {
-                    if (!hold_out || (i % test_every) != 0) {
+                    if (cameras[i]->split() != lfs::core::CameraSplit::Eval) {
                         scene.addCamera(cameras[i]->image_name(), train_cameras_id, cameras[i]);
                     }
                 }
@@ -1549,7 +1531,7 @@ namespace lfs::training {
                     const auto val_cameras_id = scene.addCameraGroup(
                         "Validation", cameras_group_id, val_count);
                     for (size_t i = 0; i < cameras.size(); ++i) {
-                        if ((i % test_every) == 0) {
+                        if (cameras[i]->split() == lfs::core::CameraSplit::Eval) {
                             scene.addCamera(cameras[i]->image_name(), val_cameras_id, cameras[i]);
                         }
                     }
@@ -1874,6 +1856,62 @@ namespace lfs::training {
                 return write_final_splats(trainer, params, model, summary_out, stop_token);
             },
             /*apply_sb_strip=*/false);
+    }
+
+    std::expected<CameraSplitCounts, std::string> assign_camera_train_val_splits(
+        const lfs::core::param::TrainingParameters& params,
+        std::vector<std::shared_ptr<lfs::core::Camera>>& cameras) {
+        CameraSplitCounts counts;
+        const bool hold_out = params.optimization.holds_out_eval_images();
+        if (!hold_out) {
+            for (const auto& cam : cameras) {
+                cam->set_split(lfs::core::CameraSplit::Train);
+            }
+            counts.train_count = cameras.size();
+            return counts;
+        }
+        if (!params.dataset.val_list_path.empty()) {
+            auto val_set = lfs::core::param::load_val_image_name_set(params.dataset.val_list_path);
+            if (!val_set) {
+                return std::unexpected(val_set.error());
+            }
+            for (const auto& cam : cameras) {
+                const bool is_val = lfs::core::param::is_image_in_val_list(*val_set, cam->image_name());
+                cam->set_split(is_val ? lfs::core::CameraSplit::Eval : lfs::core::CameraSplit::Train);
+                if (is_val) {
+                    ++counts.val_count;
+                } else {
+                    ++counts.train_count;
+                }
+            }
+            if (counts.val_count == 0) {
+                return std::unexpected(std::format(
+                    "--val-list '{}' matched 0 cameras in dataset",
+                    lfs::core::path_to_utf8(params.dataset.val_list_path)));
+            }
+            if (counts.train_count == 0 && params.eval_only_model_path.empty()) {
+                return std::unexpected(std::format(
+                    "--val-list '{}' matched all cameras; no training cameras remain",
+                    lfs::core::path_to_utf8(params.dataset.val_list_path)));
+            }
+            return counts;
+        }
+        std::sort(cameras.begin(), cameras.end(), [&](const auto& lhs, const auto& rhs) {
+            if (!params.resume_checkpoint && lhs->image_name() != rhs->image_name())
+                return lhs->image_name() < rhs->image_name();
+            return lhs->uid() < rhs->uid();
+        });
+        const int test_every = std::max(1, params.dataset.test_every);
+        for (size_t i = 0; i < cameras.size(); ++i) {
+            const bool is_eval = (i % static_cast<size_t>(test_every)) == 0;
+            cameras[i]->set_split(is_eval ? lfs::core::CameraSplit::Eval : lfs::core::CameraSplit::Train);
+            if (is_eval) {
+                ++counts.val_count;
+            } else {
+                ++counts.train_count;
+            }
+        }
+        return counts;
     }
 
 } // namespace lfs::training

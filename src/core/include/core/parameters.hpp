@@ -20,6 +20,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <vector>
 
 #include <nlohmann/json_fwd.hpp>
@@ -322,6 +323,11 @@ namespace lfs::core {
             bool enable_eval = false;                          // Only evaluate when explicitly enabled
             bool eval_all = false;                             // Train on every image and evaluate all of them
             bool eval_flip = false;                            // Also compute FLIP and save its error maps
+            bool eval_align = false;                           // Score aligned render even when calibration_correction is off
+            bool eval_photo_align = false;                     // Also score 1-DoF exposure-aligned PSNR
+            bool full_budget_schedule = false;                 // Lock scene_policy budget to full registered image count
+            std::optional<std::uint64_t> seed = std::nullopt;  // Deterministic training/MRNF seed
+            bool sync_blob_seeding = false;                    // Synchronously join blob seeding at refine boundaries
             bool eval_green_infill = false;                    // Also score with opaque green filling the inside of a mesh, see eval_green_infill_mesh
             EvalSpace eval_space = EvalSpace::Distorted;       // Reference image space used for evaluation
             EvalBitDepth eval_bit_depth = EvalBitDepth::Auto;  // Grid the render is quantized to for evaluation
@@ -589,6 +595,7 @@ namespace lfs::core {
 
             // Dataset import option; persisted in training configs and project PRMS.
             std::string centralize_dataset = "off";
+            std::filesystem::path val_list_path = {};
 
             nlohmann::json to_json() const;
             static DatasetConfig from_json(const nlohmann::json& j);
@@ -630,6 +637,7 @@ namespace lfs::core {
             // Process-local startup flag.
             bool no_download = false;
             std::optional<int> gpu_device = std::nullopt;
+            std::filesystem::path eval_only_model_path = {};
 
             // Viewer mode: splat files to load (.ply, .sog, .resume)
             std::vector<std::filesystem::path> view_paths;
@@ -746,6 +754,13 @@ namespace lfs::core {
         LFS_CORE_API std::expected<void, std::string> save_training_parameters_to_json(
             const TrainingParameters& params,
             const std::filesystem::path& output_path);
+
+        // Validation image list helpers (--val-list)
+        LFS_CORE_API std::expected<std::unordered_set<std::string>, std::string> load_val_image_name_set(
+            const std::filesystem::path& path);
+        [[nodiscard]] LFS_CORE_API bool is_image_in_val_list(
+            const std::unordered_set<std::string>& val_set,
+            std::string_view image_name);
 
     } // namespace param
 } // namespace lfs::core

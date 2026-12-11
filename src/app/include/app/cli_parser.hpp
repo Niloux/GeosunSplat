@@ -18,6 +18,7 @@ namespace lfs::app {
         Help,
         Version,
         HeadlessTrain,
+        HeadlessEvalOnly,
         Gui,
     };
 

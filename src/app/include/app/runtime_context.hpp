@@ -4,11 +4,13 @@
 
 #pragma once
 
+#include "core/nn/weight_file.hpp"
 #include "core/parameters.hpp"
 
 #include <cstddef>
 #include <expected>
 #include <filesystem>
+#include <functional>
 #include <optional>
 #include <string>
 
@@ -38,6 +40,7 @@ namespace lfs::app {
     void install_image_loader(bool use_cpu_memory);
     void initialize_training_runtime();
     [[nodiscard]] std::optional<std::filesystem::path> lpips_weights_from_environment();
+    [[nodiscard]] std::function<std::optional<lfs::core::nn::WeightFile>()> make_lpips_weights_preparer();
     void configure_lpips_preparer(lfs::training::Trainer& trainer,
                                   const lfs::core::param::TrainingParameters& params);
     [[nodiscard]] lfs::core::param::TrainingParameters default_training_parameters();

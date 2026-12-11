@@ -8,6 +8,7 @@ add_executable(geosunsplat_tests
     test_cli_and_params.cpp
     test_core_smoke.cpp
     test_cross_repo_contracts.cpp
+    test_eval_rulers.cpp
     test_export_prepare.cpp
     test_micro_scene_e2e.cpp
     test_mrnf_fixes.cpp

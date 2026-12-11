@@ -730,8 +730,10 @@ namespace lfs::training {
                     mask_config.replace_gt_image = false;
                     const bool alpha_as_mask = params.optimization.use_alpha_as_mask &&
                                                camera.has_alpha();
-                    inputs.user_mask = lfs::training::load_eval_mask(
+                    auto loaded_bands = lfs::training::load_eval_mask_with_bands(
                         &camera, inputs.gt_image, alpha_as_mask, mask_config);
+                    inputs.user_mask = std::move(loaded_bands.keep_mask);
+                    inputs.semantic_mask = std::move(loaded_bands.semantic_mask);
                 }
                 if (params.optimization.mask_mode == lfs::core::param::MaskMode::None &&
                     params.optimization.use_alpha_as_mask && camera.has_alpha()) {
@@ -894,7 +896,8 @@ namespace lfs::training {
 
             // The render may finish on another stream; everything below runs on the caller's.
             for (const auto* produced : {&rendered->output.image, &rendered->raw_image, &rendered->output.alpha,
-                                         &rendered->output.depth, &rendered->output.normal}) {
+                                         &rendered->output.depth, &rendered->output.normal,
+                                         &rendered->output.median_depth, &rendered->output.depth_sq}) {
                 if (produced->is_valid())
                     produced->sync_to_stream(consumer);
             }
@@ -1052,8 +1055,10 @@ namespace lfs::training {
 
             if (rendered->raw_image.is_valid())
                 rendered->raw_image = rendered->raw_image.clamp(0.0f, 1.0f);
-            auto unrounded_image = params.optimization.calibration_correction ? rendered->output.image.clamp(0.0f, 1.0f)
-                                                                              : lfs::core::Tensor{};
+            const bool want_aligned =
+                params.optimization.calibration_correction || params.optimization.eval_align;
+            auto unrounded_image = want_aligned ? rendered->output.image.clamp(0.0f, 1.0f)
+                                                : lfs::core::Tensor{};
             rendered->output.image = image_for_metrics(rendered->output.image, inputs.bit_depth);
 
             assert(inputs.gt_image.ndim() == 3);
@@ -1082,12 +1087,14 @@ namespace lfs::training {
                 !render_camera->is_undistort_prepared() &&
                 render_camera->camera_model_type() != lfs::core::CameraModelType::EQUIRECTANGULAR &&
                 shutter_extent > 1;
+            auto semantic_mask = std::move(inputs.semantic_mask);
             return PreparedEvaluationView{
                 .inputs = std::move(inputs),
                 .output = std::move(rendered->output),
                 .raw_image = std::move(rendered->raw_image),
                 .unrounded_image = std::move(unrounded_image),
                 .metric_mask = std::move(metric_mask),
+                .semantic_mask = std::move(semantic_mask),
                 .validity_mask = std::move(validity_mask),
                 .render_geometry = geometry,
                 .validity_mask_applied = warp_to_distorted || corner_wedges.has_value(),
@@ -1102,10 +1109,11 @@ namespace lfs::training {
         }
     }
 
-    std::optional<float> mean_normal_angle_deg(
+    std::optional<NormalMetricsSummary> compute_normal_metrics(
         const lfs::core::Tensor& rendered_normal,
         const lfs::core::Tensor& prior_normal,
-        const lfs::core::Tensor& rendered_alpha) {
+        const lfs::core::Tensor& rendered_alpha,
+        const lfs::core::Tensor& eval_mask) {
         if (!rendered_normal.is_valid() || !prior_normal.is_valid() || !rendered_alpha.is_valid()) {
             return std::nullopt;
         }
@@ -1130,6 +1138,20 @@ namespace lfs::training {
             return std::nullopt;
         }
 
+        std::vector<uint8_t> mask_u8;
+        if (eval_mask.is_valid() && eval_mask.ndim() == 2 &&
+            eval_mask.shape()[0] == static_cast<size_t>(height) &&
+            eval_mask.shape()[1] == static_cast<size_t>(width)) {
+            const auto mask_cpu = (eval_mask.dtype() == lfs::core::DataType::UInt8 ||
+                                   eval_mask.dtype() == lfs::core::DataType::Bool)
+                                      ? eval_mask.to(lfs::core::DataType::UInt8).cpu().contiguous()
+                                      : eval_mask.gt(0.5f).to(lfs::core::DataType::UInt8).cpu().contiguous();
+            if (mask_cpu.is_valid() && mask_cpu.ptr<uint8_t>() != nullptr) {
+                const auto* p = mask_cpu.ptr<uint8_t>();
+                mask_u8.assign(p, p + static_cast<size_t>(height) * static_cast<size_t>(width));
+            }
+        }
+
         const auto rendered_cpu = rendered_normal.cpu().contiguous();
         const auto prior_cpu = prior_normal.cpu().contiguous();
         const auto alpha_cpu = alpha.cpu().contiguous();
@@ -1143,13 +1165,18 @@ namespace lfs::training {
         const float* const prior = prior_cpu.ptr<float>();
         const float* const alpha_ptr = alpha_cpu.ptr<float>();
         const size_t hw = static_cast<size_t>(height) * static_cast<size_t>(width);
+        const float min_alpha = std::max(0.5f, kernels::kNormalLossMinAlpha);
 
         double sum_deg = 0.0;
         size_t count = 0;
+        size_t flip_gt90 = 0;
         constexpr float kRad2Deg = 57.29577951308232f;
         for (size_t i = 0; i < hw; ++i) {
+            if (!mask_u8.empty() && mask_u8[i] == 0) {
+                continue;
+            }
             const float a = alpha_ptr[i];
-            if (!std::isfinite(a) || a <= kernels::kNormalLossMinAlpha) {
+            if (!std::isfinite(a) || a < min_alpha) {
                 continue;
             }
             const float tx = prior[i];
@@ -1170,73 +1197,107 @@ namespace lfs::training {
             }
             float cos_ang = (tx * nx + ty * ny + tz * nz) / (t_norm * n_norm);
             cos_ang = std::clamp(cos_ang, -1.0f, 1.0f);
+            if (cos_ang < 0.0f) {
+                ++flip_gt90;
+            }
             sum_deg += static_cast<double>(std::acos(cos_ang) * kRad2Deg);
             ++count;
         }
         if (count == 0) {
             return std::nullopt;
         }
-        return static_cast<float>(sum_deg / static_cast<double>(count));
+        return NormalMetricsSummary{
+            .mean_angle_deg = static_cast<float>(sum_deg / static_cast<double>(count)),
+            .flip_gt90_frac = static_cast<float>(static_cast<double>(flip_gt90) / static_cast<double>(count)),
+        };
     }
+
+    std::optional<float> mean_normal_angle_deg(
+        const lfs::core::Tensor& rendered_normal,
+        const lfs::core::Tensor& prior_normal,
+        const lfs::core::Tensor& rendered_alpha) {
+        const auto metrics = compute_normal_metrics(rendered_normal, prior_normal, rendered_alpha);
+        if (!metrics)
+            return std::nullopt;
+        return metrics->mean_angle_deg;
+    }
+
+    namespace {
+        std::optional<float> median_depth_absrel_impl(
+            const lfs::core::Tensor& rendered_depth,
+            const lfs::core::Tensor& rendered_alpha,
+            const std::vector<DepthAbsRelSample>& samples,
+            const bool divide_by_alpha,
+            const float min_alpha) {
+            if (!rendered_depth.is_valid() || !rendered_alpha.is_valid() || samples.empty()) {
+                return std::nullopt;
+            }
+            auto depth = squeeze_to_hw(rendered_depth);
+            auto alpha = squeeze_to_hw(rendered_alpha);
+            if (depth.ndim() != 2 || alpha.ndim() != 2 || depth.shape() != alpha.shape()) {
+                return std::nullopt;
+            }
+            const int height = static_cast<int>(depth.shape()[0]);
+            const int width = static_cast<int>(depth.shape()[1]);
+            if (height <= 0 || width <= 0) {
+                return std::nullopt;
+            }
+
+            const auto depth_cpu = depth.cpu().contiguous();
+            const auto alpha_cpu = alpha.cpu().contiguous();
+            if (depth_cpu.dtype() != lfs::core::DataType::Float32 || alpha_cpu.dtype() != lfs::core::DataType::Float32) {
+                return std::nullopt;
+            }
+            const float* const depth_ptr = depth_cpu.ptr<float>();
+            const float* const alpha_ptr = alpha_cpu.ptr<float>();
+
+            std::vector<float> errors;
+            errors.reserve(samples.size());
+            for (const auto& sample : samples) {
+                if (!std::isfinite(sample.true_depth) || sample.true_depth <= 1.0e-6f ||
+                    !std::isfinite(sample.u) || !std::isfinite(sample.v)) {
+                    continue;
+                }
+                if (sample.u < 0.0f || sample.v < 0.0f ||
+                    sample.u > static_cast<float>(width) ||
+                    sample.v > static_cast<float>(height)) {
+                    continue;
+                }
+                const float d_val = bilinear_sample_hw(depth_ptr, height, width, sample.u, sample.v);
+                const float a = bilinear_sample_hw(alpha_ptr, height, width, sample.u, sample.v);
+                if (!std::isfinite(d_val) || d_val <= 0.0f ||
+                    !std::isfinite(a) || a < min_alpha || a <= 0.0f) {
+                    continue;
+                }
+                const float rendered = divide_by_alpha ? (d_val / a) : d_val;
+                errors.push_back(std::abs(rendered - sample.true_depth) / sample.true_depth);
+            }
+            if (errors.empty()) {
+                return std::nullopt;
+            }
+            const size_t mid = errors.size() / 2;
+            std::nth_element(errors.begin(), errors.begin() + static_cast<std::ptrdiff_t>(mid), errors.end());
+            if (errors.size() % 2 == 0 && mid > 0) {
+                const float upper = errors[mid];
+                const float lower = *std::max_element(errors.begin(), errors.begin() + static_cast<std::ptrdiff_t>(mid));
+                return 0.5f * (lower + upper);
+            }
+            return errors[mid];
+        }
+    } // namespace
 
     std::optional<float> median_depth_absrel(
         const lfs::core::Tensor& rendered_depth,
         const lfs::core::Tensor& rendered_alpha,
         const std::vector<DepthAbsRelSample>& samples) {
-        if (!rendered_depth.is_valid() || !rendered_alpha.is_valid() || samples.empty()) {
-            return std::nullopt;
-        }
-        auto depth = squeeze_to_hw(rendered_depth);
-        auto alpha = squeeze_to_hw(rendered_alpha);
-        if (depth.ndim() != 2 || alpha.ndim() != 2 || depth.shape() != alpha.shape()) {
-            return std::nullopt;
-        }
-        const int height = static_cast<int>(depth.shape()[0]);
-        const int width = static_cast<int>(depth.shape()[1]);
-        if (height <= 0 || width <= 0) {
-            return std::nullopt;
-        }
+        return median_depth_absrel_impl(rendered_depth, rendered_alpha, samples, true, kernels::kDepthLossMinAlpha);
+    }
 
-        const auto depth_cpu = depth.cpu().contiguous();
-        const auto alpha_cpu = alpha.cpu().contiguous();
-        if (depth_cpu.dtype() != lfs::core::DataType::Float32 || alpha_cpu.dtype() != lfs::core::DataType::Float32) {
-            return std::nullopt;
-        }
-        const float* const depth_ptr = depth_cpu.ptr<float>();
-        const float* const alpha_ptr = alpha_cpu.ptr<float>();
-
-        std::vector<float> errors;
-        errors.reserve(samples.size());
-        for (const auto& sample : samples) {
-            if (!std::isfinite(sample.true_depth) || sample.true_depth <= 1.0e-6f ||
-                !std::isfinite(sample.u) || !std::isfinite(sample.v)) {
-                continue;
-            }
-            if (sample.u < 0.0f || sample.v < 0.0f ||
-                sample.u > static_cast<float>(width) ||
-                sample.v > static_cast<float>(height)) {
-                continue;
-            }
-            const float accumulated = bilinear_sample_hw(depth_ptr, height, width, sample.u, sample.v);
-            const float a = bilinear_sample_hw(alpha_ptr, height, width, sample.u, sample.v);
-            if (!std::isfinite(accumulated) || accumulated <= 0.0f ||
-                !std::isfinite(a) || a <= kernels::kDepthLossMinAlpha) {
-                continue;
-            }
-            const float rendered = accumulated / a;
-            errors.push_back(std::abs(rendered - sample.true_depth) / sample.true_depth);
-        }
-        if (errors.empty()) {
-            return std::nullopt;
-        }
-        const size_t mid = errors.size() / 2;
-        std::nth_element(errors.begin(), errors.begin() + static_cast<std::ptrdiff_t>(mid), errors.end());
-        if (errors.size() % 2 == 0 && mid > 0) {
-            const float upper = errors[mid];
-            const float lower = *std::max_element(errors.begin(), errors.begin() + static_cast<std::ptrdiff_t>(mid));
-            return 0.5f * (lower + upper);
-        }
-        return errors[mid];
+    std::optional<float> median_depth_absrel_direct(
+        const lfs::core::Tensor& median_depth,
+        const lfs::core::Tensor& rendered_alpha,
+        const std::vector<DepthAbsRelSample>& samples) {
+        return median_depth_absrel_impl(median_depth, rendered_alpha, samples, false, 0.5f);
     }
 
     // MetricsReporter Implementation
@@ -1318,6 +1379,34 @@ namespace lfs::training {
                 if (const auto& scores = view.sets[set])
                     entry[pixel_set_json_key(set)] = scores_of(*scores);
         }
+        if (view.psnr_photo_aligned)
+            entry["psnr_photo_aligned"] = json_metric(view.psnr_photo_aligned);
+        if (view.eval_photo_gain_ev)
+            entry["eval_photo_gain_ev"] = json_metric(view.eval_photo_gain_ev);
+        if (view.align_disp_p95_px)
+            entry["align_disp_p95_px"] = json_metric(view.align_disp_p95_px);
+        if (view.solid255_alpha_lt05_frac)
+            entry["solid255_alpha_lt05_frac"] = json_metric(view.solid255_alpha_lt05_frac);
+        if (view.solid255_pixel_fraction)
+            entry["solid255_pixel_fraction"] = json_metric(view.solid255_pixel_fraction);
+        if (view.sky128_alpha_gt01_frac)
+            entry["sky128_alpha_gt01_frac"] = json_metric(view.sky128_alpha_gt01_frac);
+        if (view.sky128_pixel_fraction)
+            entry["sky128_pixel_fraction"] = json_metric(view.sky128_pixel_fraction);
+        if (view.depth_std_p50_m)
+            entry["depth_std_p50_m"] = json_metric(view.depth_std_p50_m);
+        if (view.depth_std_p90_m)
+            entry["depth_std_p90_m"] = json_metric(view.depth_std_p90_m);
+        if (view.depth_absrel)
+            entry["depth_absrel"] = json_metric(view.depth_absrel);
+        if (view.depth_absrel_median)
+            entry["depth_absrel_median"] = json_metric(view.depth_absrel_median);
+        if (view.normal_angle_deg)
+            entry["normal_angle_deg"] = json_metric(view.normal_angle_deg);
+        if (view.normal_flip_gt90_frac)
+            entry["normal_flip_gt90_frac"] = json_metric(view.normal_flip_gt90_frac);
+        if (!view.eval_image_stem.empty())
+            entry["eval_image_stem"] = view.eval_image_stem;
 
         std::vector<nlohmann::json> evaluations;
         if (const auto existing = record.find("evaluations");
@@ -1494,9 +1583,10 @@ namespace lfs::training {
         _ssim_metric = std::make_unique<SSIM>(true); // apply_valid_padding = true
 
         // Report files go to the output folder; without one, results are only returned.
+        const bool want_aligned =
+            params.optimization.calibration_correction || params.optimization.eval_align;
         if (!params.dataset.output_path.empty())
-            _reporter = std::make_unique<MetricsReporter>(params.dataset.output_path,
-                                                          params.optimization.calibration_correction);
+            _reporter = std::make_unique<MetricsReporter>(params.dataset.output_path, want_aligned);
     }
 
     void MetricsEvaluator::write_training_config(const lfs::core::param::TrainingParameters& params) const {
@@ -1567,13 +1657,6 @@ namespace lfs::training {
                                            lfs::core::Tensor& background,
                                            lfs::io::PipelinedImageLoader* image_loader,
                                            std::function<bool()> on_view_boundary) {
-        bool render_normal = false;
-        for (size_t image_idx = 0; image_idx < val_dataset->size(); ++image_idx) {
-            if (val_dataset->get_camera(image_idx)->has_normal()) {
-                render_normal = true;
-                break;
-            }
-        }
         auto& splatData_mutable = const_cast<lfs::core::SplatData&>(splatData);
         const size_t noise_rows = noise_infill_rows(splatData);
         EvaluationViewSource source{.num_gaussians = static_cast<int>(splatData.size() - noise_rows)};
@@ -1588,7 +1671,7 @@ namespace lfs::training {
                 RenderOutput output = gsplat_rasterize(
                     render_camera, *rendered, background,
                     1.0f, _params.optimization.mip_filter,
-                    render_normal ? GsplatRenderMode::RGB_D_N : GsplatRenderMode::RGB_D,
+                    GsplatRenderMode::RGB_D_N,
                     true, enable_sb, bg_image);
                 auto raw_image = output.image;
                 if (appearance_ && output.image.is_valid())
@@ -1625,6 +1708,7 @@ namespace lfs::training {
                 enable_sb = false;
                 auto diffuse_source = source;
                 diffuse_source.report_scores = false;
+                diffuse_source.score_aligned_override = true;
                 diffuse_source.image_dir = _params.dataset.output_path / std::format("eval_step_{}_diffuse", iteration);
                 diffuse_source.image_labels[1] = "Render (Diffuse SH0)";
                 auto diffuse = evaluate_views(
@@ -1634,6 +1718,17 @@ namespace lfs::training {
                     LOG_INFO("[Eval Diffuse] Step {}: PSNR={:.4f}, SSIM={:.4f}{}",
                              iteration, diffuse.psnr, diffuse.ssim,
                              diffuse.lpips ? std::format(", LPIPS={:.4f}", *diffuse.lpips) : "");
+                    if (diffuse.valid) {
+                        metrics.diffuse_summary = DiffuseEvalSummary{
+                            .psnr = diffuse.psnr,
+                            .ssim = diffuse.ssim,
+                            .lpips = diffuse.lpips,
+                            .flip = diffuse.flip,
+                            .psnr_aligned = diffuse.psnr_aligned,
+                            .ssim_aligned = diffuse.ssim_aligned,
+                            .lpips_aligned = diffuse.lpips_aligned,
+                            .psnr_photo_aligned = diffuse.psnr_photo_aligned};
+                    }
                     if (_params.optimization.session_colors)
                         metrics.diffuse_export_views = std::move(diffuse.views);
                 }
@@ -1643,6 +1738,55 @@ namespace lfs::training {
             }
         }
         hidden_noise.reset();
+        const auto write_eval_summary = [&]() {
+            if (metrics.cancelled || !metrics.valid || _params.dataset.output_path.empty()) {
+                return;
+            }
+            nlohmann::json summary = {
+                {"iteration", metrics.iteration},
+                {"num_gaussians", metrics.num_gaussians},
+                {"evaluated_cameras", metrics.evaluated_cameras},
+                {"rolling_shutter_cameras", metrics.rolling_shutter_cameras},
+                {"lpips_skipped_views", metrics.lpips_skipped_views},
+                {"psnr", metrics.psnr},
+                {"ssim", metrics.ssim},
+                {"lpips", json_metric(metrics.lpips)},
+                {"flip", json_metric(metrics.flip)},
+                {"psnr_aligned", json_metric(metrics.psnr_aligned)},
+                {"ssim_aligned", json_metric(metrics.ssim_aligned)},
+                {"lpips_aligned", json_metric(metrics.lpips_aligned)},
+                {"psnr_photo_aligned", json_metric(metrics.psnr_photo_aligned)},
+                {"eval_photo_gain_ev_p50", json_metric(metrics.eval_photo_gain_ev_p50)},
+                {"align_disp_p95_px", json_metric(metrics.align_disp_p95_px)},
+                {"solid255_alpha_lt05_frac", json_metric(metrics.solid255_alpha_lt05_frac)},
+                {"solid255_alpha_lt05_worst5", json_metric(metrics.solid255_alpha_lt05_worst5)},
+                {"solid255_pixel_fraction", json_metric(metrics.solid255_pixel_fraction)},
+                {"sky128_alpha_gt01_frac", json_metric(metrics.sky128_alpha_gt01_frac)},
+                {"sky128_pixel_fraction", json_metric(metrics.sky128_pixel_fraction)},
+                {"depth_std_p50_m", json_metric(metrics.depth_std_p50_m)},
+                {"depth_std_p90_m", json_metric(metrics.depth_std_p90_m)},
+                {"depth_absrel", json_metric(metrics.depth_absrel)},
+                {"depth_absrel_median", json_metric(metrics.depth_absrel_median)},
+                {"normal_angle_deg", json_metric(metrics.normal_angle_deg)},
+                {"normal_flip_gt90_frac", json_metric(metrics.normal_flip_gt90_frac)},
+                {"bias", {metrics.bias_r, metrics.bias_g, metrics.bias_b}},
+                {"bias_corr", {metrics.bias_corr_r, metrics.bias_corr_g, metrics.bias_corr_b}},
+            };
+            if (metrics.diffuse_summary) {
+                summary["diffuse"] = {
+                    {"psnr", metrics.diffuse_summary->psnr},
+                    {"ssim", metrics.diffuse_summary->ssim},
+                    {"lpips", json_metric(metrics.diffuse_summary->lpips)},
+                    {"flip", json_metric(metrics.diffuse_summary->flip)},
+                    {"psnr_aligned", json_metric(metrics.diffuse_summary->psnr_aligned)},
+                    {"ssim_aligned", json_metric(metrics.diffuse_summary->ssim_aligned)},
+                    {"lpips_aligned", json_metric(metrics.diffuse_summary->lpips_aligned)},
+                    {"psnr_photo_aligned", json_metric(metrics.diffuse_summary->psnr_photo_aligned)},
+                };
+            }
+            write_json_file(_params.dataset.output_path / "eval_summary.json", summary);
+        };
+        write_eval_summary();
         if (!_params.optimization.eval_green_infill || metrics.cancelled)
             return metrics;
 
@@ -1705,7 +1849,11 @@ namespace lfs::training {
         result.num_gaussians = source.num_gaussians;
         result.iteration = iteration;
 
-        std::vector<float> psnr_values, ssim_values, lpips_values, flip_values, normal_values, depth_values;
+        std::vector<float> psnr_values, ssim_values, lpips_values, flip_values, normal_values, normal_flip_values;
+        std::vector<float> depth_values, depth_median_values;
+        std::vector<float> solid255_hole_values, solid255_frac_values, sky128_leak_values, sky128_frac_values;
+        std::vector<float> depth_std_p50_values, depth_std_p90_values;
+        std::vector<float> psnr_photo_aligned_values, photo_gain_ev_values, align_disp_p95_values;
         std::vector<float> bias_r_values, bias_g_values, bias_b_values;
         std::vector<float> bias_corr_r_values, bias_corr_g_values, bias_corr_b_values;
         const auto start_time = std::chrono::steady_clock::now();
@@ -1725,9 +1873,12 @@ namespace lfs::training {
         size_t skipped_images = 0;
         size_t evaluated_images = 0;
         size_t rolling_shutter_cameras = 0;
-        // With calibration correction, the headline pixels are also scored after aligning the render onto the
-        // photograph. Only those three scores see the aligned render; the green infill pass scores plain only.
-        const bool score_aligned = _params.optimization.calibration_correction && source.report_scores;
+        size_t lpips_skipped_views = 0;
+        // With calibration correction or --eval-align, the headline pixels are also scored after aligning the
+        // render onto the photograph. Only those scores see the aligned render; the green infill pass scores plain.
+        const bool score_aligned =
+            (_params.optimization.calibration_correction || _params.optimization.eval_align) &&
+            (source.report_scores || source.score_aligned_override);
         size_t aligned_images = 0;
         std::vector<float> displacement_lengths;
         std::vector<float> psnr_aligned_values, ssim_aligned_values, lpips_aligned_values;
@@ -1813,6 +1964,7 @@ namespace lfs::training {
 
             auto gt_image = prepared->inputs.gt_image;
             auto mask = prepared->metric_mask;
+            const auto semantic_mask = prepared->semantic_mask;
             auto r_output = std::move(prepared->output);
             auto render_raw = std::move(prepared->raw_image);
             const auto unrounded_render = std::move(prepared->unrounded_image);
@@ -1944,7 +2096,11 @@ namespace lfs::training {
                         _lpips_metric->estimated_peak_bytes(image_height, image_width, pixels.is_valid());
                     std::size_t free_bytes = 0;
                     std::size_t total_bytes = 0;
-                    const auto status = cudaMemGetInfo(&free_bytes, &total_bytes);
+                    auto status = cudaMemGetInfo(&free_bytes, &total_bytes);
+                    if (status == cudaSuccess && free_bytes < required) {
+                        lfs::core::Tensor::trim_memory_pool();
+                        status = cudaMemGetInfo(&free_bytes, &total_bytes);
+                    }
                     const bool lpips_preflight_ok = status == cudaSuccess && free_bytes >= required;
                     if (!lpips_preflight_ok && size_changed) {
                         const auto shortfall = required > free_bytes ? required - free_bytes : 0;
@@ -1998,6 +2154,8 @@ namespace lfs::training {
                 view.lpips = score_lpips(r_output.image, headline_pixels, true);
                 if (view.lpips)
                     lpips_values.push_back(*view.lpips);
+                else
+                    ++lpips_skipped_views;
                 for (auto& set : mask_sets) {
                     if (!set.metrics.skipped_reason.empty())
                         continue;
@@ -2039,6 +2197,26 @@ namespace lfs::training {
                         set.scores.flip.push_back(*set.metrics.flip);
                 }
             }
+            if (_params.optimization.eval_photo_align) {
+                try {
+                    const auto pred_f = image_as_float01(r_output.image).clamp(0.0f, 1.0f);
+                    const auto pred_m = headline_pixels.is_valid() ? mask_image(pred_f, headline_pixels) : pred_f;
+                    const auto gt_m = headline_pixels.is_valid() ? mask_image(gt_float, headline_pixels) : gt_float;
+                    const float num = (pred_m * gt_m).sum().item<float>();
+                    const float den = (pred_m * pred_m).sum().item<float>();
+                    const float gain = std::clamp(num / std::max(den, 1.0e-8f), 0.25f, 4.0f);
+                    const auto photo_aligned = image_for_metrics((pred_f * gain).clamp(0.0f, 1.0f), view.bit_depth);
+                    const float pa_psnr = _psnr_metric->compute(photo_aligned, gt_image, headline_pixels);
+                    if (std::isfinite(pa_psnr)) {
+                        view.psnr_photo_aligned = pa_psnr;
+                        view.eval_photo_gain_ev = std::log2(gain);
+                        psnr_photo_aligned_values.push_back(pa_psnr);
+                        photo_gain_ev_values.push_back(*view.eval_photo_gain_ev);
+                    }
+                } catch (const std::exception& e) {
+                    LOG_WARN("Eval: photo-aligned PSNR failed for camera '{}' ({})", cam->image_name(), e.what());
+                }
+            }
             if (score_aligned) {
                 try {
                     lfs::core::Tensor displacement;
@@ -2062,8 +2240,22 @@ namespace lfs::training {
                             lpips_aligned_values.push_back(*view.lpips_aligned);
                     }
                     const auto offsets = displacement.to_vector();
-                    for (size_t i = 0; i < offsets.size(); i += 2)
-                        displacement_lengths.push_back(std::hypot(offsets[i], offsets[i + 1]));
+                    std::vector<float> disp_mags;
+                    disp_mags.reserve(offsets.size() / 2);
+                    for (size_t i = 0; i + 1 < offsets.size(); i += 2) {
+                        const float d = std::hypot(offsets[i], offsets[i + 1]);
+                        displacement_lengths.push_back(d);
+                        disp_mags.push_back(d);
+                    }
+                    if (!disp_mags.empty()) {
+                        const size_t idx95 = static_cast<size_t>(
+                            0.95 * static_cast<double>(disp_mags.size() - 1));
+                        std::nth_element(disp_mags.begin(),
+                                         disp_mags.begin() + static_cast<std::ptrdiff_t>(idx95),
+                                         disp_mags.end());
+                        view.align_disp_p95_px = disp_mags[idx95];
+                        align_disp_p95_values.push_back(disp_mags[idx95]);
+                    }
                     aligned_images++;
                 } catch (const std::exception& e) {
                     LOG_WARN("Eval: camera '{}' has no aligned scores ({})", cam->image_name(), e.what());
@@ -2109,6 +2301,140 @@ namespace lfs::training {
             accumulate_bias(render_raw, bias_r_values, bias_g_values, bias_b_values);
             accumulate_bias(r_output.image, bias_corr_r_values, bias_corr_g_values, bias_corr_b_values);
 
+            if (r_output.alpha.is_valid()) {
+                try {
+                    const auto alpha_hw = squeeze_to_hw(r_output.alpha);
+                    if (alpha_hw.ndim() == 2 && alpha_hw.numel() > 0) {
+                        const int ah = static_cast<int>(alpha_hw.shape()[0]);
+                        const int aw = static_cast<int>(alpha_hw.shape()[1]);
+                        const size_t hw = static_cast<size_t>(ah) * static_cast<size_t>(aw);
+                        const auto alpha_cpu = alpha_hw.to(lfs::core::DataType::Float32).cpu().contiguous();
+                        const float* const alpha_ptr = alpha_cpu.ptr<float>();
+
+                        std::vector<uint8_t> sem_u8;
+                        if (semantic_mask.is_valid() && semantic_mask.ndim() == 2 &&
+                            static_cast<int>(semantic_mask.shape()[0]) == ah &&
+                            static_cast<int>(semantic_mask.shape()[1]) == aw) {
+                            const auto sem_cpu = semantic_mask.to(lfs::core::DataType::UInt8).cpu().contiguous();
+                            if (sem_cpu.is_valid() && sem_cpu.ptr<uint8_t>() != nullptr) {
+                                const auto* p = sem_cpu.ptr<uint8_t>();
+                                sem_u8.assign(p, p + hw);
+                            }
+                        }
+                        std::vector<uint8_t> keep_u8;
+                        if (headline_pixels.is_valid() && headline_pixels.ndim() == 2 &&
+                            static_cast<int>(headline_pixels.shape()[0]) == ah &&
+                            static_cast<int>(headline_pixels.shape()[1]) == aw) {
+                            const auto keep_cpu =
+                                (headline_pixels.dtype() == lfs::core::DataType::UInt8 ||
+                                 headline_pixels.dtype() == lfs::core::DataType::Bool)
+                                    ? headline_pixels.to(lfs::core::DataType::UInt8).cpu().contiguous()
+                                    : headline_pixels.gt(0.5f).to(lfs::core::DataType::UInt8).cpu().contiguous();
+                            if (keep_cpu.is_valid() && keep_cpu.ptr<uint8_t>() != nullptr) {
+                                const auto* p = keep_cpu.ptr<uint8_t>();
+                                keep_u8.assign(p, p + hw);
+                            }
+                        }
+
+                        if (!sem_u8.empty()) {
+                            size_t solid_total = 0, solid_holes = 0;
+                            size_t sky_total = 0, sky_leaks = 0;
+                            for (size_t i = 0; i < hw; ++i) {
+                                const uint8_t sv = sem_u8[i];
+                                const float a = alpha_ptr[i];
+                                if (sv > lfs::training::kernels::kMaskSolidByteMin) {
+                                    ++solid_total;
+                                    if (!std::isfinite(a) || a < 0.5f)
+                                        ++solid_holes;
+                                } else if (sv >= lfs::training::kernels::kMaskSegmentByteMin &&
+                                           sv <= lfs::training::kernels::kMaskKeepByteMin) {
+                                    ++sky_total;
+                                    if (std::isfinite(a) && a > 0.1f)
+                                        ++sky_leaks;
+                                }
+                            }
+                            view.solid255_pixel_fraction =
+                                static_cast<float>(solid_total) / static_cast<float>(hw);
+                            solid255_frac_values.push_back(*view.solid255_pixel_fraction);
+                            if (solid_total > 0) {
+                                view.solid255_alpha_lt05_frac =
+                                    static_cast<float>(solid_holes) / static_cast<float>(solid_total);
+                                solid255_hole_values.push_back(*view.solid255_alpha_lt05_frac);
+                            }
+                            view.sky128_pixel_fraction =
+                                static_cast<float>(sky_total) / static_cast<float>(hw);
+                            sky128_frac_values.push_back(*view.sky128_pixel_fraction);
+                            if (sky_total > 0) {
+                                view.sky128_alpha_gt01_frac =
+                                    static_cast<float>(sky_leaks) / static_cast<float>(sky_total);
+                                sky128_leak_values.push_back(*view.sky128_alpha_gt01_frac);
+                            }
+                        } else if (!keep_u8.empty()) {
+                            size_t keep_total = 0, keep_holes = 0;
+                            for (size_t i = 0; i < hw; ++i) {
+                                if (keep_u8[i] != 0) {
+                                    ++keep_total;
+                                    const float a = alpha_ptr[i];
+                                    if (!std::isfinite(a) || a < 0.5f)
+                                        ++keep_holes;
+                                }
+                            }
+                            view.solid255_pixel_fraction =
+                                static_cast<float>(keep_total) / static_cast<float>(hw);
+                            solid255_frac_values.push_back(*view.solid255_pixel_fraction);
+                            if (keep_total > 0) {
+                                view.solid255_alpha_lt05_frac =
+                                    static_cast<float>(keep_holes) / static_cast<float>(keep_total);
+                                solid255_hole_values.push_back(*view.solid255_alpha_lt05_frac);
+                            }
+                        }
+
+                        if (r_output.depth.is_valid() && r_output.depth_sq.is_valid()) {
+                            const auto d1_hw = squeeze_to_hw(r_output.depth);
+                            const auto d2_hw = squeeze_to_hw(r_output.depth_sq);
+                            if (d1_hw.ndim() == 2 && d2_hw.ndim() == 2 &&
+                                d1_hw.shape() == alpha_hw.shape() && d2_hw.shape() == alpha_hw.shape()) {
+                                const auto d1_cpu = d1_hw.to(lfs::core::DataType::Float32).cpu().contiguous();
+                                const auto d2_cpu = d2_hw.to(lfs::core::DataType::Float32).cpu().contiguous();
+                                const float* const d1_ptr = d1_cpu.ptr<float>();
+                                const float* const d2_ptr = d2_cpu.ptr<float>();
+                                std::vector<float> stds;
+                                stds.reserve(hw / 4);
+                                for (size_t i = 0; i < hw; ++i) {
+                                    if (!keep_u8.empty() && keep_u8[i] == 0)
+                                        continue;
+                                    const float a = alpha_ptr[i];
+                                    const float s1 = d1_ptr[i];
+                                    const float s2 = d2_ptr[i];
+                                    if (!std::isfinite(a) || a < 0.5f || !std::isfinite(s1) || !std::isfinite(s2) ||
+                                        s1 <= 0.0f) {
+                                        continue;
+                                    }
+                                    const float d_exp = s1 / a;
+                                    const float var = std::max(0.0f, s2 / a - d_exp * d_exp);
+                                    stds.push_back(std::sqrt(var));
+                                }
+                                if (!stds.empty()) {
+                                    const size_t i50 = stds.size() / 2;
+                                    std::nth_element(stds.begin(), stds.begin() + static_cast<std::ptrdiff_t>(i50),
+                                                     stds.end());
+                                    view.depth_std_p50_m = stds[i50];
+                                    const size_t i90 = static_cast<size_t>(
+                                        0.90 * static_cast<double>(stds.size() - 1));
+                                    std::nth_element(stds.begin(), stds.begin() + static_cast<std::ptrdiff_t>(i90),
+                                                     stds.end());
+                                    view.depth_std_p90_m = stds[i90];
+                                    depth_std_p50_values.push_back(*view.depth_std_p50_m);
+                                    depth_std_p90_values.push_back(*view.depth_std_p90_m);
+                                }
+                            }
+                        }
+                    }
+                } catch (const std::exception& e) {
+                    LOG_DEBUG("Eval: semantic/depth_std stats skipped for '{}': {}", cam->image_name(), e.what());
+                }
+            }
+
             if (cam->has_normal()) {
                 try {
                     if (!r_output.normal.is_valid() || r_output.normal.numel() == 0) {
@@ -2138,9 +2464,12 @@ namespace lfs::training {
                                 prior = lfs::core::lanczos_resize_float_chw(
                                     prior, render_h, render_w, 2, r_output.normal.stream());
                             }
-                            if (const auto angle = mean_normal_angle_deg(
-                                    r_output.normal, prior, r_output.alpha)) {
-                                normal_values.push_back(*angle);
+                            if (const auto nm = compute_normal_metrics(
+                                    r_output.normal, prior, r_output.alpha, headline_pixels)) {
+                                view.normal_angle_deg = nm->mean_angle_deg;
+                                view.normal_flip_gt90_frac = nm->flip_gt90_frac;
+                                normal_values.push_back(nm->mean_angle_deg);
+                                normal_flip_values.push_back(nm->flip_gt90_frac);
                             }
                             if (_params.optimization.enable_save_eval_images &&
                                 std::getenv("GSPLAT_EVAL_SAVE_NORMALS")) {
@@ -2196,16 +2525,38 @@ namespace lfs::training {
                         // render is sampled at the point's projection through its own camera.
                         std::vector<DepthAbsRelSample> samples;
                         samples.reserve(observations.size());
+                        const auto& shutter_motion = cam->rolling_shutter();
+                        const bool apply_rs = prepared->rolling_shutter_active && shutter_motion.has_value();
                         for (const auto& observation : observations) {
-                            const float z = R[6] * observation.x + R[7] * observation.y +
-                                            R[8] * observation.z + T[2];
-                            if (!std::isfinite(z) || z <= 1.0e-6f) {
+                            const float z0 = R[6] * observation.x + R[7] * observation.y +
+                                             R[8] * observation.z + T[2];
+                            if (!std::isfinite(z0) || z0 <= 1.0e-6f) {
                                 continue;
                             }
-                            const float x = R[0] * observation.x + R[1] * observation.y +
-                                            R[2] * observation.z + T[0];
-                            const float y = R[3] * observation.x + R[4] * observation.y +
-                                            R[5] * observation.z + T[1];
+                            const float x0 = R[0] * observation.x + R[1] * observation.y +
+                                             R[2] * observation.z + T[0];
+                            const float y0 = R[3] * observation.x + R[4] * observation.y +
+                                             R[5] * observation.z + T[1];
+                            float x = x0;
+                            float y = y0;
+                            float z = z0;
+                            if (apply_rs) {
+                                const float s = shutter_motion->readout_rows
+                                                    ? (observation.v / static_cast<float>(observation_height) - 0.5f)
+                                                    : (observation.u / static_cast<float>(observation_width) - 0.5f);
+                                const float dx = x0 - s * shutter_motion->displacement[0];
+                                const float dy = y0 - s * shutter_motion->displacement[1];
+                                const float dz = z0 - s * shutter_motion->displacement[2];
+                                const float rx = s * shutter_motion->rotation[0];
+                                const float ry = s * shutter_motion->rotation[1];
+                                const float rz = s * shutter_motion->rotation[2];
+                                x = dx + (ry * dz - rz * dy);
+                                y = dy + (rz * dx - rx * dz);
+                                z = dz + (rx * dy - ry * dx);
+                                if (!std::isfinite(z) || z <= 1.0e-6f) {
+                                    continue;
+                                }
+                            }
                             if (render_geometry.undistorted) {
                                 samples.push_back(DepthAbsRelSample{
                                     .u = render_geometry.fx * x / z + render_geometry.cx,
@@ -2219,7 +2570,17 @@ namespace lfs::training {
                                 .true_depth = radial_depth ? std::sqrt(x * x + y * y + z * z) : z});
                         }
                         if (const auto absrel = median_depth_absrel(depth, r_output.alpha, samples)) {
+                            view.depth_absrel = *absrel;
                             depth_values.push_back(*absrel);
+                        }
+                        if (r_output.median_depth.is_valid()) {
+                            const auto med_hw = squeeze_to_hw(r_output.median_depth);
+                            if (med_hw.ndim() == 2 && med_hw.shape() == depth.shape()) {
+                                if (const auto absrel_med = median_depth_absrel_direct(med_hw, r_output.alpha, samples)) {
+                                    view.depth_absrel_median = *absrel_med;
+                                    depth_median_values.push_back(*absrel_med);
+                                }
+                            }
                         }
                     }
                 }
@@ -2229,6 +2590,7 @@ namespace lfs::training {
 
             if (_params.optimization.enable_save_eval_images) {
                 const auto& stem = image_stems[image_idx];
+                view.eval_image_stem = stem;
                 auto stamp = _params.include_provenance ? lfs::core::make_provenance_stamp()
                                                         : lfs::core::make_minimal_provenance_stamp();
                 if (_params.include_provenance) {
@@ -2339,7 +2701,31 @@ namespace lfs::training {
             result.bias_corr_b = std::accumulate(bias_corr_b_values.begin(), bias_corr_b_values.end(), 0.0f) / n;
         }
         result.normal_angle_deg = mean_of_finite(normal_values);
+        result.normal_flip_gt90_frac = mean_of_finite(normal_flip_values);
         result.depth_absrel = mean_of_finite(depth_values);
+        result.depth_absrel_median = mean_of_finite(depth_median_values);
+        result.psnr_photo_aligned = mean_of_finite(psnr_photo_aligned_values);
+        if (!photo_gain_ev_values.empty()) {
+            std::ranges::sort(photo_gain_ev_values);
+            const size_t n = photo_gain_ev_values.size();
+            result.eval_photo_gain_ev_p50 =
+                0.5f * (photo_gain_ev_values[(n - 1) / 2] + photo_gain_ev_values[n / 2]);
+        }
+        result.align_disp_p95_px = mean_of_finite(align_disp_p95_values);
+        result.solid255_alpha_lt05_frac = mean_of_finite(solid255_hole_values);
+        if (!solid255_hole_values.empty()) {
+            auto sorted_holes = solid255_hole_values;
+            std::ranges::sort(sorted_holes, std::greater<float>{});
+            const size_t k = std::min<size_t>(5, sorted_holes.size());
+            const float sum_k = std::accumulate(sorted_holes.begin(), sorted_holes.begin() + static_cast<std::ptrdiff_t>(k), 0.0f);
+            result.solid255_alpha_lt05_worst5 = sum_k / static_cast<float>(k);
+        }
+        result.solid255_pixel_fraction = mean_of_finite(solid255_frac_values);
+        result.sky128_alpha_gt01_frac = mean_of_finite(sky128_leak_values);
+        result.sky128_pixel_fraction = mean_of_finite(sky128_frac_values);
+        result.depth_std_p50_m = mean_of_finite(depth_std_p50_values);
+        result.depth_std_p90_m = mean_of_finite(depth_std_p90_values);
+        result.lpips_skipped_views = lpips_skipped_views;
         const auto summarize = [](const MaskSetScores& scores) {
             MaskSetMetrics summary;
             if (!scores.psnr.empty()) {

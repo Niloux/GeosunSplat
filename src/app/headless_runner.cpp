@@ -10,10 +10,15 @@
 #include "core/logger.hpp"
 #include "core/path_utils.hpp"
 #include "core/scene.hpp"
+#include "core/splat_data.hpp"
 #include "core/tensor.hpp"
 #include "git_version.h"
+#include "io/loader.hpp"
 #include "product_identity.hpp"
+#include "training/dataset.hpp"
+#include "training/metrics/metrics.hpp"
 #include "training/trainer.hpp"
+#include "training/training_cropbox_mask.hpp"
 #include "training/training_setup.hpp"
 
 #include <nlohmann/json.hpp>
@@ -353,5 +358,155 @@ namespace lfs::app {
 
         teardown_and_exit(coordinator.interrupted() ? coordinator.interrupted_exit_code() : 0, true);
     }
+
+#ifndef GSPLAT_DELIVERY_MODE
+    int run_headless_eval_only(
+        std::unique_ptr<lfs::core::param::TrainingParameters> params,
+        const int min_sm) {
+        if (!params || params->dataset.data_path.empty() || params->eval_only_model_path.empty()) {
+            LOG_ERROR("Offline evaluation requires --data-path and --eval-only");
+            return 1;
+        }
+        if (params->dataset.output_path.empty()) {
+            LOG_ERROR("Offline evaluation requires --output-path");
+            return 1;
+        }
+        params->optimization.headless = true;
+        params->optimization.enable_eval = true;
+
+        LOG_INFO("{} {} ({}) [eval-only]", GSPLAT_PRODUCT_NAME, GIT_TAGGED_VERSION, GIT_COMMIT_HASH_SHORT);
+        LOG_INFO("Model: {}", lfs::core::path_to_utf8(params->eval_only_model_path));
+        LOG_INFO("Dataset: {}", lfs::core::path_to_utf8(params->dataset.data_path));
+
+        apply_process_tuning();
+        if (const auto gpu = preflight_gpu(min_sm, params->gpu_device); !gpu.ok) {
+            teardown_and_exit(1, false);
+        }
+
+        install_image_loader(params->dataset.loading_params.use_cpu_memory);
+        initialize_training_runtime();
+
+        lfs::core::Scene scene;
+        if (const auto result = lfs::training::loadTrainingDataIntoScene(*params, scene); !result) {
+            LOG_ERROR("Failed to load evaluation dataset: {}", result.error());
+            teardown_and_exit(1, false);
+        }
+
+        auto cameras = scene.getActiveCameras();
+        std::erase_if(cameras, [](const auto& cam) { return !cam || !cam->has_image(); });
+        std::vector<std::shared_ptr<lfs::core::Camera>> eval_cameras;
+        eval_cameras.reserve(cameras.size());
+        for (const auto& cam : cameras) {
+            if (params->optimization.eval_all || cam->split() == lfs::core::CameraSplit::Eval) {
+                eval_cameras.push_back(cam);
+            }
+        }
+        if (eval_cameras.empty()) {
+            LOG_ERROR("No evaluation cameras selected (check --eval-all / --val-list / --test-every)");
+            teardown_and_exit(1, false);
+        }
+        LOG_INFO("Offline evaluation cameras: {} / {}", eval_cameras.size(), cameras.size());
+
+        if (const auto rs = lfs::training::attach_rolling_shutter_from_dataset(
+                params->dataset.data_path, params->optimization.undistort, eval_cameras);
+            !rs) {
+            LOG_ERROR("Failed to attach rolling shutter metadata: {}", rs.error());
+            teardown_and_exit(1, false);
+        }
+
+        auto model_loader = lfs::io::Loader::create();
+        auto loaded_model = model_loader->load(params->eval_only_model_path);
+        if (!loaded_model) {
+            LOG_ERROR("Failed to load model '{}': {}",
+                      lfs::core::path_to_utf8(params->eval_only_model_path),
+                      loaded_model.error().format());
+            teardown_and_exit(1, false);
+        }
+        auto* splat_ptr = std::get_if<std::shared_ptr<lfs::core::SplatData>>(&loaded_model->data);
+        if (!splat_ptr || !*splat_ptr || (*splat_ptr)->size() == 0) {
+            LOG_ERROR("Loaded file '{}' is not a non-empty splat model",
+                      lfs::core::path_to_utf8(params->eval_only_model_path));
+            teardown_and_exit(1, false);
+        }
+
+        auto model_owned = ((*splat_ptr)->means_raw().device() == lfs::core::Device::CUDA)
+                               ? std::make_unique<lfs::core::SplatData>(std::move(**splat_ptr))
+                               : std::make_unique<lfs::core::SplatData>((*splat_ptr)->to(lfs::core::Device::CUDA));
+        const auto model_id = scene.addSplat("eval_model", std::move(model_owned));
+        if (model_id == lfs::core::NULL_NODE) {
+            LOG_ERROR("Failed to register evaluation model in scene");
+            teardown_and_exit(1, false);
+        }
+        scene.setTrainingModelNode(model_id);
+        if (params->cropbox.has_value()) {
+            if (const auto applied = lfs::training::applyTrainingCropBox(*params, scene); !applied) {
+                LOG_WARN("CropBox skipped during eval-only health check: {}", applied.error().user_message());
+            }
+        }
+        const auto* eval_splat = scene.getTrainingModel();
+        if (!eval_splat) {
+            LOG_ERROR("Evaluation model unavailable from scene");
+            teardown_and_exit(1, false);
+        }
+
+        const auto crop_geom = lfs::training::resolve_training_cropbox_geom(scene);
+        lfs::training::write_splat_model_health(
+            *eval_splat,
+            crop_geom,
+            params->dataset.output_path / "model_health.json",
+            0,
+            "eval_only");
+
+        lfs::training::DatasetConfig ds_cfg;
+        ds_cfg.resize_factor = params->dataset.resize_factor;
+        ds_cfg.max_width = params->dataset.max_width;
+        ds_cfg.test_every = params->dataset.test_every;
+        auto val_dataset = std::make_shared<lfs::training::CameraDataset>(
+            std::move(eval_cameras), ds_cfg, lfs::training::CameraDataset::Split::ALL);
+
+        lfs::training::MetricsEvaluator evaluator(*params);
+        evaluator.set_lpips_weights_preparer(make_lpips_weights_preparer());
+        const glm::vec3 origin = scene.getTrainingDataOrigin();
+        evaluator.set_training_origin({origin.x, origin.y, origin.z});
+
+        lfs::core::Camera::NormalPriorDecode normal_decode{};
+        switch (params->optimization.normal_loss_space) {
+        case lfs::core::param::NormalLossSpace::CameraOpenGL:
+            normal_decode.flip_yz = true;
+            break;
+        case lfs::core::param::NormalLossSpace::World:
+            normal_decode.world_space = true;
+            break;
+        case lfs::core::param::NormalLossSpace::Auto:
+        case lfs::core::param::NormalLossSpace::CameraOpenCV:
+            break;
+        }
+        evaluator.set_normal_prior_decode(normal_decode);
+
+        if (!params->optimization.eval_mask.empty()) {
+            auto installed = evaluator.install_eval_mask_source({origin.x, origin.y, origin.z});
+            if (!installed) {
+                LOG_ERROR("Failed to install eval mask: {}", installed.error().user_message());
+                teardown_and_exit(1, false);
+            }
+        }
+
+        const auto& bg_c = params->optimization.bg_color;
+        auto background = lfs::core::Tensor::from_vector(
+            std::vector<float>{bg_c[0], bg_c[1], bg_c[2]},
+            lfs::core::TensorShape({3}),
+            lfs::core::Device::CUDA);
+        auto image_loader = lfs::training::make_eval_image_loader(*params);
+        const auto metrics = evaluator.evaluate(0, *eval_splat, val_dataset, background, image_loader.get());
+        evaluator.save_report();
+
+        if (!metrics.valid || metrics.cancelled) {
+            LOG_ERROR("Offline evaluation produced no valid metrics");
+            teardown_and_exit(1, false);
+        }
+        LOG_INFO("Offline evaluation result: {}", metrics.to_string());
+        teardown_and_exit(0, true);
+    }
+#endif
 
 } // namespace lfs::app
