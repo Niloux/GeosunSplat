@@ -238,7 +238,8 @@ namespace lfs::gui {
 
         ImGui::PushStyleColor(ImGuiCol_ChildBg, theme::colors::kBgSurface);
         ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(pad_x, pad_y));
-        ImGui::BeginChild("##CompareToolbar", ImVec2(-1.0f, 0.0f), ImGuiChildFlags_AutoResizeY,
+        ImGui::BeginChild("##CompareToolbar", ImVec2(-1.0f, 0.0f),
+                          ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_AlwaysUseWindowPadding,
                           ImGuiWindowFlags_NoScrollbar);
         {
             const float row_w = ImGui::GetContentRegionAvail().x;
@@ -300,7 +301,7 @@ namespace lfs::gui {
             }
             const float preview_text_w = std::max(40.0f * dpi_scale, combo_w - ImGui::GetFrameHeight() - st.FramePadding.x * 2.0f);
             const std::string cur_preview = theme::elideMiddleUtf8(cur_full, preview_text_w, 0.65f);
-            const bool combo_open = ImGui::BeginCombo("##CmpCamName", cur_preview.c_str(), ImGuiComboFlags_HeightLarge);
+            const bool combo_open = theme::beginCombo("##CmpCamName", cur_preview.c_str(), ImGuiComboFlags_HeightLarge);
             if (!combo_open && ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort) &&
                 selected_cam_idx_ >= 0 && selected_cam_idx_ < n) {
                 const auto& c = cams[selected_cam_idx_];
@@ -349,9 +350,11 @@ namespace lfs::gui {
             }
 
             if (!stats_s.empty()) {
-                ImGui::AlignTextToFramePadding();
+                const float row_y = ImGui::GetCursorPosY();
+                const float row_h = ImGui::GetFrameHeight();
                 if (mono_font)
                     ImGui::PushFont(mono_font, theme::kFontSizeMono);
+                ImGui::SetCursorPosY(row_y + std::floor((row_h - ImGui::GetTextLineHeight()) * 0.5f + 0.5f));
                 ImGui::TextColored(theme::colors::kInfo, "%s", stats_s.c_str());
                 if (mono_font)
                     ImGui::PopFont();
@@ -407,7 +410,7 @@ namespace lfs::gui {
                 const float pw = 185.0f * dpi_scale;
                 placeNextOrWrap(pw);
                 ImGui::SetNextItemWidth(pw);
-                if (ImGui::BeginCombo("##CmpBlendPair", blendPairLabel(blend_pair_).c_str())) {
+                if (theme::beginCombo("##CmpBlendPair", blendPairLabel(blend_pair_).c_str())) {
                     for (int i = 0; i < static_cast<int>(BlendPair::Count); ++i) {
                         if (!isBlendPairAvailable(i, capture_))
                             continue;
@@ -456,7 +459,7 @@ namespace lfs::gui {
                 placeNextOrWrap(mw);
                 ImGui::SetNextItemWidth(mw);
                 constexpr const char* kMaskOpts[] = {"暗化遮罩", "不标记", "隐藏遮罩"};
-                if (ImGui::Combo("##CmpMaskShow", &mask_show_mode_, kMaskOpts, IM_ARRAYSIZE(kMaskOpts))) {
+                if (theme::combo("##CmpMaskShow", &mask_show_mode_, kMaskOpts, IM_ARRAYSIZE(kMaskOpts))) {
                     need_mask_reapply_ = true;
                 }
             }
@@ -472,7 +475,7 @@ namespace lfs::gui {
                 if (pillToggle("校准修正", &apply_calib_warp_))
                     needs_refresh_ = true;
                 if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
-                    ImGui::SetTooltip("对 GT 原图、Mask、深度与法线叠加训练学到的标定形变位移场（与训练 Loss 对齐口径一致）");
+                    ImGui::SetTooltip("对 GT 原图、Mask、深度与法线叠加训练学到的标定形变位移场 (与训练 Loss 对齐口径一致)");
                 }
             }
 

@@ -19,10 +19,10 @@ namespace lfs::gui::theme {
         ImFont* mono = nullptr;
     };
 
-    inline constexpr float kFontSizeTitle = 19.0f;
-    inline constexpr float kFontSizeBody = 14.5f;
-    inline constexpr float kFontSizeSmall = 12.5f;
-    inline constexpr float kFontSizeMono = 13.0f;
+    inline constexpr float kFontSizeTitle = 20.0f;
+    inline constexpr float kFontSizeBody = 14.0f;
+    inline constexpr float kFontSizeSmall = 12.0f;
+    inline constexpr float kFontSizeMono = 13.5f;
 
     namespace colors {
         // Obsidian-Graphite darkroom palette
@@ -36,8 +36,8 @@ namespace lfs::gui::theme {
         inline constexpr ImVec4 kHighlightTop{1.0f, 1.0f, 1.0f, 0.06f};
 
         inline constexpr ImVec4 kTextPrimary{0.941f, 0.949f, 0.961f, 1.0f};   // #F0F2F5
-        inline constexpr ImVec4 kTextSecondary{0.604f, 0.635f, 0.694f, 1.0f}; // #9AA2B1
-        inline constexpr ImVec4 kTextMuted{0.400f, 0.431f, 0.490f, 1.0f};     // #666E7D
+        inline constexpr ImVec4 kTextSecondary{0.635f, 0.667f, 0.725f, 1.0f}; // #A2AAB9
+        inline constexpr ImVec4 kTextMuted{0.486f, 0.522f, 0.592f, 1.0f};     // #7C8597
 
         inline constexpr ImVec4 kAccent{0.298f, 0.545f, 0.961f, 1.0f};        // #4C8BF5
         inline constexpr ImVec4 kAccentHover{0.384f, 0.608f, 0.973f, 1.0f};
@@ -121,6 +121,10 @@ namespace lfs::gui::theme {
     bool ghostDropdownButton(const char* label, IconType icon, bool active = false, const ImVec2& size = ImVec2(0.0f, 0.0f));
     bool windowControlButton(const char* id, IconType icon, const char* tooltip, float width, float height, bool is_close = false);
 
+    float fontBaselineDelta(ImFont* target_font, float target_size);
+    bool beginCombo(const char* label, const char* preview_value, ImGuiComboFlags flags = 0);
+    bool combo(const char* label, int* current_item, const char* const items[], int items_count);
+
     float segmentedToggleWidth(const char* const* labels, int count, float height = 0.0f);
     bool segmentedToggle(
         const char* id,
@@ -129,7 +133,8 @@ namespace lfs::gui::theme {
         int* current_idx,
         float height = 0.0f,
         const bool* enabled_flags = nullptr,
-        const char* const* disabled_tooltips = nullptr);
+        const char* const* disabled_tooltips = nullptr,
+        float total_width = 0.0f);
     float segmentedToggle2Width(const char* label_a, const char* label_b);
     bool segmentedToggle2(const char* id, const char* label_a, const char* label_b, int* current_idx);
 
@@ -144,7 +149,7 @@ namespace lfs::gui::theme {
         float height = 0.0f);
 
     bool toggleSwitch(const char* id, bool* value);
-    bool collapsingSection(const char* id, const char* title, bool default_open, bool force_open, int modified_count = 0);
+    bool collapsingSection(const char* id, const char* title, bool default_open, bool force_open, int modified_count = 0, bool show_top_divider = true);
     void slimProgressBar(float fraction, float height, bool animated_sheen = false);
     void kpiTile(const char* label, const char* value, ImFont* mono_font, const ImVec4& value_col, float width);
     std::string formatCount(int64_t n);

@@ -45,12 +45,10 @@ namespace lfs::gui {
                          ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoSavedSettings |
                          ImGuiWindowFlags_NoScrollbar);
 
-        // Top Sidebar Tab Switcher
+        // Top Sidebar Tab Switcher (full-width equal split)
         constexpr const char* kSidebarTabs[] = {"训练参数", "视口与场景"};
-        const float sb_tab_w = theme::segmentedToggleWidth(kSidebarTabs, 2);
         const float sb_avail_w = ImGui::GetContentRegionAvail().x;
-        ImGui::SetCursorPosX(ImGui::GetCursorPosX() + std::max(0.0f, (sb_avail_w - sb_tab_w) * 0.5f));
-        theme::segmentedToggle("##SidebarTab", kSidebarTabs, 2, &ctx.sidebar_tab);
+        theme::segmentedToggle("##SidebarTab", kSidebarTabs, 2, &ctx.sidebar_tab, 0.0f, nullptr, nullptr, sb_avail_w);
         ImGui::Spacing();
 
         const auto& st = ctx.stats;
@@ -62,7 +60,7 @@ namespace lfs::gui {
 
         float bottom_card_h = 0.0f;
         if (show_train_card) {
-            const float base_card_h = 304.0f * dpi_scale + (st.last_eval.has_value() ? 26.0f * dpi_scale : 0.0f);
+            const float base_card_h = 316.0f * dpi_scale + (st.last_eval.has_value() ? 26.0f * dpi_scale : 0.0f);
             bottom_card_h = std::min(base_card_h, std::max(170.0f * dpi_scale, body_h * 0.52f));
         } else if (show_model_card) {
             bottom_card_h = 128.0f * dpi_scale;
@@ -77,11 +75,13 @@ namespace lfs::gui {
             if (ctx.sidebar_tab == 0) {
                 auto& ds = ctx.session.params().dataset;
 
-                if (theme::collapsingSection("##SecDsOut", "数据集与输出", true, false)) {
+                if (theme::collapsingSection("##SecDsOut", "数据集与输出", true, false, 0, false)) {
                     ImGui::Spacing();
                     const std::string ds_utf8 = lfs::core::path_to_utf8(ds.data_path);
                     const bool has_ds_path = !ds.data_path.empty();
                     const float open_dir_sz = ImGui::GetFrameHeight();
+                    const float browse_w = std::max(54.0f * dpi_scale,
+                                                    ImGui::CalcTextSize("浏览").x + ui_style.FramePadding.x * 2.0f);
                     const float ds_row_y = ImGui::GetCursorScreenPos().y;
                     const float ds_row_right = ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x;
                     ImGui::AlignTextToFramePadding();
@@ -102,8 +102,21 @@ namespace lfs::gui {
                             openDirectoryInExplorer(ds.data_path);
                         }
                     } else {
+                        const float hint_avail = std::max(
+                            40.0f * dpi_scale,
+                            ImGui::GetContentRegionAvail().x - browse_w - ui_style.ItemSpacing.x);
+                        const std::string disp_hint = truncateUtf8ToWidth("未选择 (支持拖放目录)", hint_avail);
                         ImGui::AlignTextToFramePadding();
-                        ImGui::TextColored(theme::colors::kTextMuted, "未选择 (支持拖放目录)");
+                        ImGui::TextColored(theme::colors::kTextMuted, "%s", disp_hint.c_str());
+                        ImGui::SameLine(0.0f, 0.0f);
+                        ImGui::SetCursorScreenPos(ImVec2(ds_row_right - browse_w, ds_row_y));
+                        ImGui::BeginDisabled(load_st.active);
+                        if (ImGui::Button("浏览##PickDsDir", ImVec2(browse_w, 0.0f))) {
+                            ctx.openDataset(D3D11Host::pickFolder(ctx.host.hwnd(), L"选择 COLMAP 数据集目录"));
+                        }
+                        if (ImGui::IsItemHovered())
+                            ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+                        ImGui::EndDisabled();
                     }
 
                     ImGui::AlignTextToFramePadding();
@@ -111,13 +124,11 @@ namespace lfs::gui {
                     ImGui::SameLine();
                     std::string out_buf = lfs::core::path_to_utf8(ds.output_path);
                     out_buf.resize(512, '\0');
-                    const float browse_w = std::max(54.0f * dpi_scale,
-                                                    ImGui::CalcTextSize("浏览").x + ui_style.FramePadding.x * 2.0f);
                     std::error_code out_ec;
                     const bool has_out_dir = !ds.output_path.empty() && std::filesystem::exists(ds.output_path, out_ec);
                     const float out_open_reserve = has_out_dir ? (open_dir_sz + ui_style.ItemSpacing.x) : 0.0f;
                     ImGui::SetNextItemWidth(-(browse_w + ui_style.ItemSpacing.x + out_open_reserve));
-                    if (ImGui::InputTextWithHint("##OutputDir", "输出目录（留空则自动生成）", out_buf.data(), out_buf.size())) {
+                    if (ImGui::InputTextWithHint("##OutputDir", "输出目录 (留空则自动生成)", out_buf.data(), out_buf.size())) {
                         ds.output_path = lfs::core::utf8_to_path(out_buf.c_str());
                         ds.output_path_explicit = !ds.output_path.empty();
                     }
@@ -140,10 +151,12 @@ namespace lfs::gui {
                         }
                     }
 
+                    ImGui::AlignTextToFramePadding();
                     ImGui::TextColored(theme::colors::kTextSecondary,
                                        "相机: %d 训练 / %d 验证", ctx.session.trainCameraCount(), ctx.session.valCameraCount());
                     if (ctx.session.cropboxGeom().has_value()) {
                         ImGui::SameLine();
+                        ImGui::AlignTextToFramePadding();
                         ImGui::TextColored(theme::colors::kWarning, "  [Auto-CropBox]");
                     }
                 }
@@ -223,15 +236,18 @@ namespace lfs::gui {
             ImGui::BeginChild("##TrainingCard", ImVec2(-1.0f, -1.0f), ImGuiChildFlags_Borders);
             {
                 const float card_w = ImGui::GetContentRegionAvail().x;
+                const float hdr_y = ImGui::GetCursorPosY();
                 theme::statusBadge(stateLabel(st.state), stateColor(st.state));
 
                 const std::string step_str = (st.total_iterations > 0)
                                                  ? std::format("{} / {}", st.iteration, st.total_iterations)
                                                  : std::format("目标 {} 步", ctx.session.params().optimization.iterations);
+                const float mono_delta = ctx.fonts.mono ? theme::fontBaselineDelta(ctx.fonts.mono, theme::kFontSizeMono) : 0.0f;
                 if (ctx.fonts.mono)
                     ImGui::PushFont(ctx.fonts.mono, theme::kFontSizeMono);
                 const float step_w = ImGui::CalcTextSize(step_str.c_str()).x;
                 ImGui::SameLine(std::max(ImGui::GetCursorPosX() + 8.0f, card_w - step_w));
+                ImGui::SetCursorPosY(std::floor(hdr_y + mono_delta + 0.5f));
                 ImGui::TextColored(theme::colors::kTextSecondary, "%s", step_str.c_str());
                 if (ctx.fonts.mono)
                     ImGui::PopFont();
@@ -270,7 +286,7 @@ namespace lfs::gui {
                 }
                 ImGui::PopStyleColor(2);
                 if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal))
-                    ImGui::SetTooltip("停止训练（保留当前模型以便查看或导出）");
+                    ImGui::SetTooltip("停止训练 (保留当前模型以便查看或导出)");
                 ImGui::EndDisabled();
 
                 ImGui::SameLine();
@@ -322,7 +338,7 @@ namespace lfs::gui {
 
                 ImGui::Checkbox("训练时暂停实时预览", &ctx.pause_viewport_during_training);
                 if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal)) {
-                    ImGui::SetTooltip("暂停训练过程中的自动视口刷新（仍可手动拖动视角），在大场景下可避免预览光栅化拖慢训练");
+                    ImGui::SetTooltip("暂停训练过程中的自动视口刷新 (仍可手动拖动视角)，在大场景下可避免预览光栅化拖慢训练");
                 }
 
                 if (st.last_eval.has_value()) {

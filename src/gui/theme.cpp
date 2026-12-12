@@ -6,6 +6,9 @@
 
 #include "core/executable_path.hpp"
 
+#ifdef IMGUI_ENABLE_FREETYPE
+#include <imgui_freetype.h>
+#endif
 #include <imgui_internal.h>
 #include <implot.h>
 
@@ -25,6 +28,7 @@ namespace lfs::gui::theme {
         bool g_base_style_ready = false;
         float g_applied_dpi = 0.0f;
         float g_frame_dt = 1.0f / 60.0f;
+        Fonts g_fonts{};
 
         std::unordered_map<ImGuiID, float> g_anim_floats;
 
@@ -46,10 +50,15 @@ namespace lfs::gui::theme {
             const std::filesystem::path& primary_ttf,
             const std::filesystem::path& cjk_ttc,
             const float size_px,
+            const float cjk_size_scale,
+            const float cjk_y_offset,
             ImFont*& out_font) {
             ImFontConfig cfg;
             cfg.OversampleH = 2;
             cfg.OversampleV = 2;
+#ifdef IMGUI_ENABLE_FREETYPE
+            cfg.FontLoaderFlags = ImGuiFreeTypeLoaderFlags_LightHinting;
+#endif
             if (fileExists(primary_ttf)) {
                 out_font = io.Fonts->AddFontFromFileTTF(primary_ttf.string().c_str(), size_px, &cfg);
             }
@@ -63,8 +72,11 @@ namespace lfs::gui::theme {
                 cjk_cfg.OversampleH = 2;
                 cjk_cfg.OversampleV = 1;
                 cjk_cfg.FontNo = 0;
-                cjk_cfg.GlyphOffset = ImVec2(0.0f, 0.5f);
-                io.Fonts->AddFontFromFileTTF(cjk_ttc.string().c_str(), size_px, &cjk_cfg);
+                cjk_cfg.GlyphOffset = ImVec2(0.0f, cjk_y_offset);
+#ifdef IMGUI_ENABLE_FREETYPE
+                cjk_cfg.FontLoaderFlags = ImGuiFreeTypeLoaderFlags_LightHinting;
+#endif
+                io.Fonts->AddFontFromFileTTF(cjk_ttc.string().c_str(), size_px * cjk_size_scale, &cjk_cfg);
             }
         }
     } // namespace
@@ -84,20 +96,20 @@ namespace lfs::gui::theme {
         style = ImGuiStyle();
 
         style.WindowPadding = ImVec2(12.0f, 10.0f);
-        style.FramePadding = ImVec2(10.0f, 5.5f);
+        style.FramePadding = ImVec2(10.0f, 6.0f);
         style.CellPadding = ImVec2(6.0f, 4.0f);
         style.ItemSpacing = ImVec2(8.0f, 7.0f);
         style.ItemInnerSpacing = ImVec2(6.0f, 4.0f);
         style.IndentSpacing = 14.0f;
-        style.ScrollbarSize = 9.0f;
-        style.GrabMinSize = 10.0f;
+        style.ScrollbarSize = 7.0f;
+        style.GrabMinSize = 12.0f;
 
         style.WindowRounding = 0.0f;
         style.ChildRounding = 8.0f;
         style.FrameRounding = 6.0f;
         style.PopupRounding = 8.0f;
         style.ScrollbarRounding = 6.0f;
-        style.GrabRounding = 6.0f;
+        style.GrabRounding = 4.0f;
         style.TabRounding = 6.0f;
 
         style.WindowBorderSize = 0.0f;
@@ -125,12 +137,12 @@ namespace lfs::gui::theme {
         c[ImGuiCol_MenuBarBg] = colors::kBgSurface;
 
         c[ImGuiCol_ScrollbarBg] = ImVec4(0.0f, 0.0f, 0.0f, 0.0f);
-        c[ImGuiCol_ScrollbarGrab] = ImVec4(1.0f, 1.0f, 1.0f, 0.14f);
-        c[ImGuiCol_ScrollbarGrabHovered] = ImVec4(1.0f, 1.0f, 1.0f, 0.24f);
+        c[ImGuiCol_ScrollbarGrab] = ImVec4(1.0f, 1.0f, 1.0f, 0.09f);
+        c[ImGuiCol_ScrollbarGrabHovered] = ImVec4(1.0f, 1.0f, 1.0f, 0.22f);
         c[ImGuiCol_ScrollbarGrabActive] = colors::kAccent;
 
         c[ImGuiCol_CheckMark] = colors::kAccent;
-        c[ImGuiCol_SliderGrab] = ImVec4(0.55f, 0.60f, 0.68f, 1.0f);
+        c[ImGuiCol_SliderGrab] = ImVec4(0.46f, 0.51f, 0.60f, 0.85f);
         c[ImGuiCol_SliderGrabActive] = colors::kAccent;
 
         c[ImGuiCol_Button] = colors::kBgInteractive;
@@ -191,10 +203,11 @@ namespace lfs::gui::theme {
         const auto& cjk_reg = fileExists(cjk_reg_sys) ? cjk_reg_sys : cjk_fallback;
         const auto& cjk_bold = fileExists(cjk_bold_sys) ? cjk_bold_sys : cjk_reg;
 
-        loadMergedUiFont(io, fonts_dir / "Inter-Regular.ttf", cjk_reg, kFontSizeBody, fonts.ui_regular);
-        loadMergedUiFont(io, fonts_dir / "Inter-SemiBold.ttf", cjk_bold, kFontSizeBody, fonts.ui_semibold);
-        loadMergedUiFont(io, fonts_dir / "JetBrainsMono-Regular.ttf", cjk_reg, kFontSizeMono, fonts.mono);
+        loadMergedUiFont(io, fonts_dir / "Inter-Regular.ttf", cjk_reg, kFontSizeBody, 1.06f, -0.55f, fonts.ui_regular);
+        loadMergedUiFont(io, fonts_dir / "Inter-SemiBold.ttf", cjk_bold, kFontSizeBody, 1.06f, -0.55f, fonts.ui_semibold);
+        loadMergedUiFont(io, fonts_dir / "JetBrainsMono-Regular.ttf", cjk_reg, kFontSizeMono, 1.0f, -0.50f, fonts.mono);
 
+        g_fonts = fonts;
         io.FontDefault = fonts.ui_regular;
         return fonts;
     }
@@ -655,7 +668,7 @@ namespace lfs::gui::theme {
         const ImVec2 rmin = ImGui::GetItemRectMin();
         const ImVec2 rmax = ImGui::GetItemRectMax();
         const ImVec2 center((rmin.x + rmax.x) * 0.5f, (rmin.y + rmax.y) * 0.5f);
-        const ImU32 col = colors::u32(active ? colors::kAccent : (hovered ? colors::kTextPrimary : colors::kTextSecondary));
+        const ImU32 col = ImGui::GetColorU32(active ? colors::kAccent : (hovered ? colors::kTextPrimary : colors::kTextSecondary));
         drawIcon(ImGui::GetWindowDrawList(), icon, center, sz * 0.58f, col);
         ImGui::PopStyleColor(3);
         ImGui::PopStyleVar();
@@ -706,7 +719,7 @@ namespace lfs::gui::theme {
         ImDrawList* dl = ImGui::GetWindowDrawList();
         drawIcon(dl, icon, ImVec2(start_x + icon_sz * 0.5f, cy), icon_sz, col);
         if (text_sz.x > 0.0f) {
-            dl->AddText(ImVec2(start_x + icon_sz + gap, cy - text_sz.y * 0.5f), col, label, text_end);
+            dl->AddText(ImVec2(start_x + icon_sz + gap, std::floor(cy - text_sz.y * 0.5f + 0.5f)), col, label, text_end);
         }
         return clicked;
     }
@@ -769,12 +782,12 @@ namespace lfs::gui::theme {
         const float content_w = icon_sz + gap + text_sz.x + gap * 0.75f + chev_sz;
         const float start_x = rmin.x + std::max(pad_x, (rmax.x - rmin.x - content_w) * 0.5f);
         const ImU32 col = ImGui::GetColorU32(ImGuiCol_Text);
-        const ImU32 chev_col = colors::u32((active || hovered) ? colors::kTextPrimary : colors::kTextSecondary);
+        const ImU32 chev_col = ImGui::GetColorU32((active || hovered) ? colors::kTextPrimary : colors::kTextSecondary);
 
         ImDrawList* dl = ImGui::GetWindowDrawList();
         drawIcon(dl, icon, ImVec2(start_x + icon_sz * 0.5f, cy), icon_sz, col);
         if (text_sz.x > 0.0f) {
-            dl->AddText(ImVec2(start_x + icon_sz + gap, cy - text_sz.y * 0.5f), col, label, text_end);
+            dl->AddText(ImVec2(start_x + icon_sz + gap, std::floor(cy - text_sz.y * 0.5f + 0.5f)), col, label, text_end);
         }
         drawIcon(dl, IconType::ChevronDown,
                  ImVec2(start_x + icon_sz + gap + text_sz.x + gap * 0.75f + chev_sz * 0.5f, cy),
@@ -810,6 +823,101 @@ namespace lfs::gui::theme {
         return clicked;
     }
 
+    float fontBaselineDelta(ImFont* target_font, const float target_size) {
+        const ImFontBaked* cur = ImGui::GetFontBaked();
+        const float cur_ascent = cur ? cur->Ascent : 0.0f;
+        ImGui::PushFont(target_font, target_size);
+        const ImFontBaked* dst = ImGui::GetFontBaked();
+        const float dst_ascent = dst ? dst->Ascent : cur_ascent;
+        ImGui::PopFont();
+        return cur_ascent - dst_ascent;
+    }
+
+    bool beginCombo(const char* label, const char* preview_value, const ImGuiComboFlags flags) {
+        ImGuiWindow* parent_win = ImGui::GetCurrentWindow();
+        const bool parent_skipped = (!parent_win || parent_win->SkipItems);
+        ImDrawList* parent_dl = parent_win ? parent_win->DrawList : nullptr;
+        const ImGuiStyle& style = ImGui::GetStyle();
+        const ImVec2 rmin = ImGui::GetCursorScreenPos();
+        const char* label_end = ImGui::FindRenderedTextEnd(label);
+        const ImVec2 label_sz = ImGui::CalcTextSize(label, label_end, false);
+        const float frame_h = std::max(ImGui::GetFrameHeight(), label_sz.y + style.FramePadding.y * 2.0f);
+        const bool disabled = (ImGui::GetCurrentContext()->CurrentItemFlags & ImGuiItemFlags_Disabled) != 0;
+        ImFont* preview_font = ImGui::GetFont();
+        const float preview_font_size = ImGui::GetFontSize();
+        const float text_h = ImGui::GetTextLineHeight();
+        const ImU32 text_col = ImGui::GetColorU32(ImGuiCol_Text);
+        const ImU32 chev_col_idle = ImGui::GetColorU32(colors::kTextSecondary);
+        const ImU32 chev_col_hi = ImGui::GetColorU32(colors::kTextPrimary);
+
+        ImGuiComboFlags inner_flags = flags | ImGuiComboFlags_NoArrowButton;
+        float frame_w = 0.0f;
+        if (flags & ImGuiComboFlags_WidthFitPreview) {
+            const float preview_w = preview_value ? ImGui::CalcTextSize(preview_value, nullptr, false).x : 0.0f;
+            frame_w = preview_w + style.FramePadding.x * 2.0f + frame_h * 0.85f;
+            ImGui::SetNextItemWidth(frame_w);
+            inner_flags &= ~ImGuiComboFlags_WidthFitPreview;
+        } else {
+            frame_w = ImGui::CalcItemWidth();
+        }
+        const ImVec2 rmax(rmin.x + frame_w, rmin.y + frame_h);
+
+        const bool open = ImGui::BeginCombo(label, "", inner_flags);
+        if (parent_skipped)
+            return open;
+
+        const bool hovered = !open && !disabled && ImGui::IsItemHovered();
+        if (hovered)
+            ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+
+        if (parent_dl && frame_w > 0.0f && (open || ImGui::IsItemVisible())) {
+            const float chev_reserve = (frame_w > frame_h) ? (frame_h * 0.85f) : style.FramePadding.x;
+            const ImVec2 clip_min(rmin.x + style.FramePadding.x, rmin.y);
+            const ImVec2 clip_max(std::max(clip_min.x, rmax.x - chev_reserve), rmax.y);
+            if (preview_value && preview_value[0] != '\0' && !(flags & ImGuiComboFlags_NoPreview) && clip_max.x > clip_min.x) {
+                parent_dl->PushClipRect(clip_min, clip_max, true);
+                parent_dl->AddText(
+                    preview_font,
+                    preview_font_size,
+                    ImVec2(clip_min.x, std::floor(rmin.y + (frame_h - text_h) * 0.5f + 0.5f)),
+                    text_col,
+                    preview_value);
+                parent_dl->PopClipRect();
+            }
+            if (frame_w > frame_h) {
+                drawIcon(parent_dl, IconType::ChevronDown,
+                         ImVec2(rmax.x - frame_h * 0.44f, (rmin.y + rmax.y) * 0.5f),
+                         frame_h * 0.36f, (open || hovered) ? chev_col_hi : chev_col_idle);
+            }
+        }
+        return open;
+    }
+
+    bool combo(const char* label, int* current_item, const char* const items[], const int items_count) {
+        if (!current_item || !items || items_count <= 0)
+            return false;
+        const int clamped = std::clamp(*current_item, 0, items_count - 1);
+        const char* preview = items[clamped] ? items[clamped] : "";
+        bool changed = false;
+        if (beginCombo(label, preview, 0)) {
+            for (int i = 0; i < items_count; ++i) {
+                const bool is_sel = (*current_item == i);
+                if (ImGui::Selectable(items[i], is_sel)) {
+                    if (*current_item != i) {
+                        *current_item = i;
+                        changed = true;
+                    }
+                }
+                if (ImGui::IsItemHovered())
+                    ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+                if (is_sel)
+                    ImGui::SetItemDefaultFocus();
+            }
+            ImGui::EndCombo();
+        }
+        return changed;
+    }
+
     float segmentedToggleWidth(const char* const* labels, const int count, const float height) {
         if (!labels || count <= 0)
             return 0.0f;
@@ -833,9 +941,14 @@ namespace lfs::gui::theme {
         int* current_idx,
         const float height,
         const bool* enabled_flags,
-        const char* const* disabled_tooltips) {
+        const char* const* disabled_tooltips,
+        const float total_width) {
         if (!current_idx || !labels || count <= 0)
             return false;
+        ImGuiWindow* win = ImGui::GetCurrentWindow();
+        if (!win || win->SkipItems)
+            return false;
+        const bool parent_disabled = (ImGui::GetCurrentContext()->CurrentItemFlags & ImGuiItemFlags_Disabled) != 0;
         ImGui::PushID(id);
         bool changed = false;
 
@@ -850,34 +963,37 @@ namespace lfs::gui::theme {
         for (int i = 0; i < count; ++i) {
             max_txt = std::max(max_txt, ImGui::CalcTextSize(labels[i]).x);
         }
-        const float btn_w = max_txt + pad_x * 2.0f;
-        const float total_w = btn_w * static_cast<float>(count) + gap * static_cast<float>(count - 1) + track_pad * 2.0f;
+        const float natural_btn_w = max_txt + pad_x * 2.0f;
+        const float natural_total_w = natural_btn_w * static_cast<float>(count) + gap * static_cast<float>(count - 1) + track_pad * 2.0f;
+        const float total_w = (total_width > 0.0f) ? total_width : natural_total_w;
+        const float btn_w = std::max(12.0f, (total_w - track_pad * 2.0f - gap * static_cast<float>(count - 1)) / static_cast<float>(count));
 
         const ImVec2 track_min = ImGui::GetCursorScreenPos();
         const ImVec2 track_max(track_min.x + total_w, track_min.y + h);
         ImDrawList* dl = ImGui::GetWindowDrawList();
         const float track_rounding = style.FrameRounding + 1.5f;
-        dl->AddRectFilled(track_min, track_max, colors::u32(colors::kBgCanvas), track_rounding);
-        dl->AddRect(track_min, track_max, colors::u32(colors::kBorderSubtle), track_rounding, 0, 1.0f);
+        dl->AddRectFilled(track_min, track_max, ImGui::GetColorU32(colors::kBgCanvas), track_rounding);
+        dl->AddRect(track_min, track_max, ImGui::GetColorU32(colors::kBorderSubtle), track_rounding, 0, 1.0f);
 
         const int clamped_idx = std::clamp(*current_idx, 0, count - 1);
         const float anim_idx = stepAnimFloat(ImGui::GetID("##seg_anim"), static_cast<float>(clamped_idx), 20.0f);
         const float pill_x = track_min.x + track_pad + anim_idx * (btn_w + gap);
         const ImVec2 pill_min(pill_x, track_min.y + track_pad);
         const ImVec2 pill_max(pill_x + btn_w, track_min.y + track_pad + inner_h);
-        dl->AddRectFilled(pill_min, pill_max, colors::u32(colors::kBgInteractive), style.FrameRounding);
-        dl->AddRect(pill_min, pill_max, colors::u32(colors::kBorderStrong), style.FrameRounding, 0, 1.0f);
+        dl->AddRectFilled(pill_min, pill_max, ImGui::GetColorU32(colors::kBgInteractive), style.FrameRounding);
+        dl->AddRect(pill_min, pill_max, ImGui::GetColorU32(colors::kBorderStrong), style.FrameRounding, 0, 1.0f);
 
         ImGui::BeginGroup();
         for (int i = 0; i < count; ++i) {
             const float bx = track_min.x + track_pad + static_cast<float>(i) * (btn_w + gap);
             ImGui::SetCursorScreenPos(ImVec2(bx, track_min.y + track_pad));
             const bool sel = (clamped_idx == i);
-            const bool item_enabled = (!enabled_flags || enabled_flags[i]);
+            const bool seg_enabled = (!enabled_flags || enabled_flags[i]);
+            const bool interactive = !parent_disabled && seg_enabled;
             ImGui::PushID(i);
             const bool clicked = ImGui::InvisibleButton("##seg_btn", ImVec2(btn_w, inner_h));
             const bool hovered = ImGui::IsItemHovered();
-            if (item_enabled) {
+            if (interactive) {
                 if (hovered)
                     ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
                 if (clicked && *current_idx != i) {
@@ -887,18 +1003,24 @@ namespace lfs::gui::theme {
                 if (hovered && !sel) {
                     dl->AddRectFilled(ImVec2(bx, track_min.y + track_pad),
                                       ImVec2(bx + btn_w, track_min.y + track_pad + inner_h),
-                                      IM_COL32(255, 255, 255, 12), style.FrameRounding);
+                                      ImGui::GetColorU32(ImVec4(1.0f, 1.0f, 1.0f, 12.0f / 255.0f)), style.FrameRounding);
                 }
-            } else if (hovered && disabled_tooltips && disabled_tooltips[i] && disabled_tooltips[i][0] != '\0') {
+            } else if (!seg_enabled && hovered && disabled_tooltips && disabled_tooltips[i] && disabled_tooltips[i][0] != '\0') {
                 ImGui::SetTooltip("%s", disabled_tooltips[i]);
             }
+            const bool use_semibold = (sel && seg_enabled && g_fonts.ui_semibold != nullptr);
+            if (use_semibold)
+                ImGui::PushFont(g_fonts.ui_semibold, kFontSizeBody);
             const ImVec2 tsz = ImGui::CalcTextSize(labels[i]);
-            const ImVec4 txt_col = !item_enabled
+            const ImVec4 txt_col = !seg_enabled
                                        ? colors::kTextMuted
                                        : (sel ? colors::kTextPrimary
-                                              : (hovered ? colors::kTextPrimary : colors::kTextSecondary));
-            dl->AddText(ImVec2(bx + (btn_w - tsz.x) * 0.5f, track_min.y + track_pad + (inner_h - tsz.y) * 0.5f),
-                        colors::u32(txt_col), labels[i]);
+                                              : ((interactive && hovered) ? colors::kTextPrimary : colors::kTextSecondary));
+            dl->AddText(ImVec2(std::floor(bx + (btn_w - tsz.x) * 0.5f + 0.5f),
+                               std::floor(track_min.y + track_pad + (inner_h - tsz.y) * 0.5f + 0.5f)),
+                        ImGui::GetColorU32(txt_col), labels[i]);
+            if (use_semibold)
+                ImGui::PopFont();
             ImGui::PopID();
         }
         ImGui::SetCursorScreenPos(track_min);
@@ -1021,6 +1143,10 @@ namespace lfs::gui::theme {
     bool toggleSwitch(const char* id, bool* value) {
         if (!value)
             return false;
+        ImGuiWindow* win = ImGui::GetCurrentWindow();
+        if (!win || win->SkipItems)
+            return false;
+        const bool disabled = (ImGui::GetCurrentContext()->CurrentItemFlags & ImGuiItemFlags_Disabled) != 0;
         const float fh = ImGui::GetFrameHeight();
         const float h = std::max(16.0f, fh * 0.68f);
         const float w = h * 1.85f;
@@ -1029,10 +1155,10 @@ namespace lfs::gui::theme {
         const ImVec2 cur = ImGui::GetCursorScreenPos();
         ImGui::SetCursorScreenPos(ImVec2(cur.x, cur.y + pad_y));
         const bool clicked = ImGui::InvisibleButton(id, ImVec2(w, h));
-        const bool hovered = ImGui::IsItemHovered();
+        const bool hovered = !disabled && ImGui::IsItemHovered();
         if (hovered)
             ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
-        if (clicked)
+        if (clicked && !disabled)
             *value = !*value;
 
         const float t = stepAnimFloat(ImGui::GetID(id), *value ? 1.0f : 0.0f, 18.0f);
@@ -1041,30 +1167,33 @@ namespace lfs::gui::theme {
         const float r = h * 0.5f;
         ImDrawList* dl = ImGui::GetWindowDrawList();
 
-        const ImVec4 off_col = hovered ? colors::kBgInteractiveHover : colors::kBgInteractive;
+        const ImVec4 off_col = hovered ? colors::kBgInteractiveHover : ImVec4(0.165f, 0.184f, 0.227f, 1.0f);
         const ImVec4 on_col = hovered ? colors::kAccentHover : colors::kAccent;
         const ImVec4 track_col(
             off_col.x + (on_col.x - off_col.x) * t,
             off_col.y + (on_col.y - off_col.y) * t,
             off_col.z + (on_col.z - off_col.z) * t,
             1.0f);
-        dl->AddRectFilled(pmin, pmax, colors::u32(track_col), r);
-        dl->AddRect(pmin, pmax, colors::u32(*value ? colors::kAccentBorder : colors::kBorderSubtle), r, 0, 1.0f);
+        dl->AddRectFilled(pmin, pmax, ImGui::GetColorU32(track_col), r);
+        dl->AddRect(pmin, pmax, ImGui::GetColorU32(*value ? colors::kAccentBorder : colors::kBorderStrong), r, 0, 1.0f);
 
         const float knob_r = r - 2.5f;
         const float kx = pmin.x + r + t * (w - h);
         const float ky = pmin.y + r;
-        dl->AddCircleFilled(ImVec2(kx, ky + 0.5f), knob_r, IM_COL32(0, 0, 0, 55), 14);
-        dl->AddCircleFilled(ImVec2(kx, ky), knob_r, IM_COL32(244, 246, 250, 255), 14);
+        dl->AddCircleFilled(ImVec2(kx, ky + 0.5f), knob_r,
+                            ImGui::GetColorU32(ImVec4(0.0f, 0.0f, 0.0f, 55.0f / 255.0f)), 14);
+        dl->AddCircleFilled(ImVec2(kx, ky), knob_r,
+                            ImGui::GetColorU32(ImVec4(244.0f / 255.0f, 246.0f / 255.0f, 250.0f / 255.0f, 1.0f)), 14);
 
         // Restore cursor height to standard frame height for table/form row alignment.
         ImGui::SetCursorScreenPos(cur);
         ImGui::Dummy(ImVec2(w, fh));
-        return clicked;
+        return clicked && !disabled;
     }
 
     bool collapsingSection(
-        const char* id, const char* title, const bool default_open, const bool force_open, const int modified_count) {
+        const char* id, const char* title, const bool default_open, const bool force_open,
+        const int modified_count, const bool show_top_divider) {
         ImGuiStorage* storage = ImGui::GetStateStorage();
         const ImGuiID key = ImGui::GetID(id);
         bool open = storage->GetBool(key, default_open);
@@ -1076,6 +1205,13 @@ namespace lfs::gui::theme {
         const ImVec2 pmin = ImGui::GetCursorScreenPos();
         const ImVec2 pmax(pmin.x + w, pmin.y + h);
 
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        if (show_top_divider) {
+            dl->AddLine(ImVec2(pmin.x + 2.0f, pmin.y - 3.0f),
+                        ImVec2(pmax.x - 2.0f, pmin.y - 3.0f),
+                        colors::u32(colors::kBorderSubtle), 1.0f);
+        }
+
         ImGui::PushID(id);
         const bool clicked = ImGui::InvisibleButton("##sec_hdr", ImVec2(w, h));
         const bool hovered = ImGui::IsItemHovered();
@@ -1086,33 +1222,39 @@ namespace lfs::gui::theme {
             storage->SetBool(key, open);
         }
 
-        ImDrawList* dl = ImGui::GetWindowDrawList();
         const float rounding = ImGui::GetStyle().FrameRounding;
         if (hovered) {
             dl->AddRectFilled(pmin, pmax, IM_COL32(255, 255, 255, 14), rounding);
         }
 
         const float cy = (pmin.y + pmax.y) * 0.5f;
-        const float icon_sz = h * 0.44f;
-        const ImVec2 chev_c(pmin.x + 8.0f + icon_sz * 0.35f, cy);
+        const float icon_sz = h * 0.42f;
+        const ImVec2 chev_c(pmin.x + 4.0f + icon_sz * 0.35f, cy);
         drawIcon(dl, open ? IconType::ChevronDown : IconType::ChevronRight, chev_c, icon_sz,
                  colors::u32(hovered ? colors::kTextPrimary : colors::kTextSecondary));
 
+        if (g_fonts.ui_semibold)
+            ImGui::PushFont(g_fonts.ui_semibold, kFontSizeBody);
         const ImVec2 tsz = ImGui::CalcTextSize(title);
-        dl->AddText(ImVec2(pmin.x + 22.0f + icon_sz * 0.4f, cy - tsz.y * 0.5f),
+        dl->AddText(ImVec2(pmin.x + 18.0f + icon_sz * 0.35f, std::floor(cy - tsz.y * 0.5f + 0.5f)),
                     colors::u32(open ? colors::kTextPrimary : colors::kTextSecondary), title);
+        if (g_fonts.ui_semibold)
+            ImGui::PopFont();
 
         if (modified_count > 0) {
             char badge[16];
             std::snprintf(badge, sizeof(badge), "%d", modified_count);
+            ImGui::PushFont(nullptr, kFontSizeSmall);
             const ImVec2 bsz = ImGui::CalcTextSize(badge);
             const float bh = bsz.y + 4.0f;
             const float bw = std::max(bh, bsz.x + 10.0f);
             const ImVec2 bmin(pmax.x - bw - 6.0f, cy - bh * 0.5f);
             const ImVec2 bmax(pmax.x - 6.0f, cy + bh * 0.5f);
             dl->AddRectFilled(bmin, bmax, colors::u32(colors::kAccentMuted), bh * 0.5f);
-            dl->AddText(ImVec2(bmin.x + (bw - bsz.x) * 0.5f, cy - bsz.y * 0.5f),
+            dl->AddText(ImVec2(std::floor(bmin.x + (bw - bsz.x) * 0.5f + 0.5f),
+                               std::floor(cy - bsz.y * 0.5f + 0.5f)),
                         colors::u32(colors::kAccentHover), badge);
+            ImGui::PopFont();
         }
 
         ImGui::PopID();
@@ -1147,15 +1289,16 @@ namespace lfs::gui::theme {
     void kpiTile(
         const char* label, const char* value, ImFont* mono_font, const ImVec4& value_col, const float width) {
         const ImGuiStyle& st = ImGui::GetStyle();
-        const float pad_x = st.FramePadding.x * 0.85f;
-        const float pad_y = st.FramePadding.y * 0.75f;
+        const float pad_x = st.FramePadding.x * 0.9f;
+        const float pad_y = st.FramePadding.y * 0.8f;
+        constexpr float kKpiValueSize = 15.5f;
 
         ImGui::PushFont(nullptr, kFontSizeSmall);
         const float lbl_h = ImGui::GetTextLineHeight();
         ImGui::PopFont();
 
         if (mono_font)
-            ImGui::PushFont(mono_font, kFontSizeMono);
+            ImGui::PushFont(mono_font, kKpiValueSize);
         const float val_h = ImGui::GetTextLineHeight();
         const float max_text_w = std::max(8.0f, width - pad_x * 2.0f);
         const std::string disp_value = elideMiddleUtf8(value ? value : "", max_text_w, 0.55f);
@@ -1163,7 +1306,8 @@ namespace lfs::gui::theme {
         if (mono_font)
             ImGui::PopFont();
 
-        const float total_h = pad_y * 2.0f + lbl_h + val_h + 2.0f;
+        const float val_gap = 4.0f;
+        const float total_h = pad_y * 2.0f + lbl_h + val_gap + val_h;
         const ImVec2 pmin = ImGui::GetCursorScreenPos();
         const ImVec2 pmax(pmin.x + width, pmin.y + total_h);
         ImGui::Dummy(ImVec2(width, total_h));
@@ -1176,12 +1320,14 @@ namespace lfs::gui::theme {
 
         dl->PushClipRect(pmin, pmax, true);
         ImGui::PushFont(nullptr, kFontSizeSmall);
-        dl->AddText(ImVec2(pmin.x + pad_x, pmin.y + pad_y), colors::u32(colors::kTextMuted), label);
+        dl->AddText(ImVec2(pmin.x + pad_x, std::floor(pmin.y + pad_y + 0.5f)),
+                    colors::u32(colors::kTextMuted), label);
         ImGui::PopFont();
 
         if (mono_font)
-            ImGui::PushFont(mono_font, kFontSizeMono);
-        dl->AddText(ImVec2(pmin.x + pad_x, pmin.y + pad_y + lbl_h + 1.0f), colors::u32(value_col), disp_value.c_str());
+            ImGui::PushFont(mono_font, kKpiValueSize);
+        dl->AddText(ImVec2(pmin.x + pad_x, std::floor(pmin.y + pad_y + lbl_h + val_gap + 0.5f)),
+                    colors::u32(value_col), disp_value.c_str());
         if (mono_font)
             ImGui::PopFont();
         dl->PopClipRect();

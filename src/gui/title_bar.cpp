@@ -56,7 +56,7 @@ namespace lfs::gui {
 
             ImGui::SetCursorPos(ImVec2(top_bar_pad_x, bar_item_y));
             if (theme::ghostIconButton("##ToggleSidebar", theme::IconType::SidebarLeft,
-                                       "展开/收起侧边栏 (Ctrl+B)", ctx.sidebar_open)) {
+                                       "展开/收起侧边栏 (Ctrl+B)", false)) {
                 ctx.sidebar_open = !ctx.sidebar_open;
             }
             recordTitlebarItem();
@@ -134,16 +134,18 @@ namespace lfs::gui {
             recordTitlebarItem();
 
             ImGui::SetNextWindowPos(ImVec2(open_btn_min.x, open_btn_max.y + 4.0f * dpi_scale), ImGuiCond_Appearing);
+            ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(8.0f * dpi_scale, 8.0f * dpi_scale));
+            ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(10.0f * dpi_scale, 6.0f * dpi_scale));
             if (ImGui::BeginPopup("##OpenPopup")) {
-                if (ImGui::MenuItem("打开 COLMAP 数据集目录…")) {
+                if (ImGui::MenuItem("打开数据集", "COLMAP")) {
                     ctx.openDataset(D3D11Host::pickFolder(ctx.host.hwnd(), L"选择 COLMAP 数据集目录"));
                 }
-                if (ImGui::MenuItem("打开 3D 模型 (.ply / .sog / .resume)…")) {
+                if (ImGui::MenuItem("打开模型", ".ply / .sog / .resume")) {
                     ctx.openFile(D3D11Host::pickOpenFile(
                         ctx.host.hwnd(), L"打开 PLY / SOG / Checkpoint",
                         L"3DGS / PointCloud / Checkpoint", L"*.ply;*.sog;*.resume"));
                 }
-                if (ImGui::MenuItem("加载配置文件 (.json)…")) {
+                if (ImGui::MenuItem("打开配置文件", ".json")) {
                     ctx.openConfig(D3D11Host::pickOpenFile(
                         ctx.host.hwnd(), L"加载 trainer.json", L"JSON 配置文件 (*.json)", L"*.json"));
                 }
@@ -153,9 +155,8 @@ namespace lfs::gui {
                         const auto& r = ctx.ui_state.recent[ri];
                         const auto p = lfs::core::utf8_to_path(r.path);
                         const std::string name = lfs::core::path_to_utf8(p.filename().empty() ? p : p.filename());
-                        const std::string lbl = std::format("{}  {}##rec_{}",
-                                                            r.is_dataset ? "[数据集]" : "[模型]", name, ri);
-                        if (ImGui::MenuItem(lbl.c_str())) {
+                        const std::string lbl = std::format("{}##rec_{}", name, ri);
+                        if (ImGui::MenuItem(lbl.c_str(), r.is_dataset ? "数据集" : "模型")) {
                             if (r.is_dataset)
                                 ctx.openDataset(p);
                             else
@@ -168,6 +169,7 @@ namespace lfs::gui {
                 }
                 ImGui::EndPopup();
             }
+            ImGui::PopStyleVar(2);
 
             ImGui::SameLine();
             ImGui::SetCursorPosY(bar_item_y);
@@ -180,6 +182,8 @@ namespace lfs::gui {
             recordTitlebarItem();
 
             ImGui::SetNextWindowPos(ImVec2(export_btn_min.x, export_btn_max.y + 4.0f * dpi_scale), ImGuiCond_Appearing);
+            ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(8.0f * dpi_scale, 8.0f * dpi_scale));
+            ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(10.0f * dpi_scale, 6.0f * dpi_scale));
             if (ImGui::BeginPopup("##ExportPopup")) {
                 const bool can_splat = ctx.session.hasSplats() && !ctx.export_status.active && !ctx.loading_status.active;
                 const bool can_ckpt = ctx.session.hasTrainer() && !ctx.export_status.active && !ctx.loading_status.active;
@@ -188,13 +192,13 @@ namespace lfs::gui {
                                            : &ctx.viewport_tex;
                 const bool can_shot = (shot_tex != nullptr && shot_tex->valid());
 
-                if (ImGui::MenuItem("导出 PLY (.ply)", nullptr, false, can_splat)) {
+                if (ImGui::MenuItem("导出 PLY", ".ply", false, can_splat)) {
                     open_export_modal(ctx, 0);
                 }
-                if (ImGui::MenuItem("导出 SOG (.sog)", nullptr, false, can_splat)) {
+                if (ImGui::MenuItem("导出 SOG", ".sog", false, can_splat)) {
                     open_export_modal(ctx, 1);
                 }
-                if (ImGui::MenuItem("保存训练 Checkpoint (.resume)", nullptr, false, can_ckpt)) {
+                if (ImGui::MenuItem("保存 Checkpoint", ".resume", false, can_ckpt)) {
                     if (auto dst = D3D11Host::pickSaveFile(
                             ctx.host.hwnd(), L"保存训练 Checkpoint", L"Checkpoint (*.resume)", L"*.resume", L"resume", L"checkpoint.resume");
                         !dst.empty()) {
@@ -207,7 +211,7 @@ namespace lfs::gui {
                     }
                 }
                 ImGui::Separator();
-                if (ImGui::MenuItem("保存当前截图 (.png)", nullptr, false, can_shot)) {
+                if (ImGui::MenuItem("保存视口截图", ".png", false, can_shot)) {
                     if (auto dst = D3D11Host::pickSaveFile(
                             ctx.host.hwnd(), L"保存当前视口截图", L"PNG 图像 (*.png)", L"*.png", L"png", L"screenshot.png");
                         !dst.empty()) {
@@ -221,6 +225,7 @@ namespace lfs::gui {
                 }
                 ImGui::EndPopup();
             }
+            ImGui::PopStyleVar(2);
 
             ImGui::SameLine();
             ImGui::SetCursorPosY(bar_item_y);

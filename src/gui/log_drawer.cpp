@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <format>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace lfs::gui {
@@ -91,9 +92,9 @@ namespace lfs::gui {
             ctx.log_auto_scroll = true;
             ctx.last_log_scroll_y = 0.0f;
         }
-        ImGui::SameLine();
+        ImGui::SameLine(0.0f, 14.0f * dpi_scale);
         ImGui::AlignTextToFramePadding();
-        ImGui::TextColored(theme::colors::kTextSecondary,
+        ImGui::TextColored(theme::colors::kTextMuted,
                            "显示 %zu / %zu 条", filtered_indices.size(), logs.size());
 
         const float close_w = hdr_h;
@@ -120,9 +121,12 @@ namespace lfs::gui {
             }
         }
 
-        ImGui::Separator();
-
-        ImGui::BeginChild("##LogScroll", ImVec2(-1.0f, -1.0f));
+        ImGui::Spacing();
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, theme::colors::kBgCanvas);
+        ImGui::PushStyleColor(ImGuiCol_Border, theme::colors::kBorderSubtle);
+        ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 6.0f * dpi_scale);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10.0f * dpi_scale, 8.0f * dpi_scale));
+        ImGui::BeginChild("##LogScroll", ImVec2(-1.0f, -1.0f), ImGuiChildFlags_Borders);
         if (ctx.fonts.mono)
             ImGui::PushFont(ctx.fonts.mono, theme::kFontSizeMono);
         ImGuiListClipper clipper;
@@ -130,15 +134,65 @@ namespace lfs::gui {
         while (clipper.Step()) {
             for (int row = clipper.DisplayStart; row < clipper.DisplayEnd; ++row) {
                 const auto& entry = logs[filtered_indices[static_cast<size_t>(row)]];
-                ImVec4 col = theme::colors::kTextSecondary;
-                if (entry.level == lfs::core::LogLevel::Error || entry.level == lfs::core::LogLevel::Critical)
-                    col = theme::colors::kDanger;
-                else if (entry.level == lfs::core::LogLevel::Warn)
-                    col = theme::colors::kWarning;
-                else if (entry.level == lfs::core::LogLevel::Info)
-                    col = theme::colors::kTextPrimary;
+                ImVec4 body_col = theme::colors::kTextSecondary;
+                ImVec4 lvl_col = theme::colors::kTextMuted;
+                if (entry.level == lfs::core::LogLevel::Error || entry.level == lfs::core::LogLevel::Critical) {
+                    body_col = theme::colors::kDangerHover;
+                    lvl_col = theme::colors::kDanger;
+                } else if (entry.level == lfs::core::LogLevel::Warn) {
+                    body_col = theme::colors::kWarning;
+                    lvl_col = theme::colors::kWarning;
+                } else if (entry.level == lfs::core::LogLevel::Info) {
+                    body_col = theme::colors::kTextPrimary;
+                    lvl_col = ImVec4(theme::colors::kInfo.x, theme::colors::kInfo.y, theme::colors::kInfo.z, 0.85f);
+                }
                 ImGui::PushID(row);
-                ImGui::TextColored(col, "%s", entry.text.c_str());
+                const std::string_view sv(entry.text);
+                size_t pos = 0;
+                std::string_view ts_part;
+                std::string_view lvl_part;
+                if (sv.starts_with('[')) {
+                    if (const size_t ts_end = sv.find(']'); ts_end != std::string_view::npos) {
+                        ts_part = sv.substr(0, ts_end + 1);
+                        pos = ts_end + 1;
+                        while (pos < sv.size() && sv[pos] == ' ')
+                            ++pos;
+                        if (pos < sv.size() && sv[pos] == '[') {
+                            if (const size_t lvl_end = sv.find(']', pos); lvl_end != std::string_view::npos) {
+                                lvl_part = sv.substr(pos, lvl_end - pos + 1);
+                                pos = lvl_end + 1;
+                            } else {
+                                ts_part = {};
+                                pos = 0;
+                            }
+                        } else {
+                            ts_part = {};
+                            pos = 0;
+                        }
+                    }
+                }
+                ImGui::BeginGroup();
+                if (!ts_part.empty()) {
+                    ImGui::PushStyleColor(ImGuiCol_Text, theme::colors::kTextMuted);
+                    ImGui::TextUnformatted(ts_part.data(), ts_part.data() + ts_part.size());
+                    ImGui::PopStyleColor();
+                    ImGui::SameLine(0.0f, 0.0f);
+                    ImGui::PushStyleColor(ImGuiCol_Text, lvl_col);
+                    ImGui::TextUnformatted(" ");
+                    ImGui::SameLine(0.0f, 0.0f);
+                    ImGui::TextUnformatted(lvl_part.data(), lvl_part.data() + lvl_part.size());
+                    ImGui::PopStyleColor();
+                    ImGui::SameLine(0.0f, 0.0f);
+                    const std::string_view rest = sv.substr(pos);
+                    ImGui::PushStyleColor(ImGuiCol_Text, body_col);
+                    ImGui::TextUnformatted(rest.data(), rest.data() + rest.size());
+                    ImGui::PopStyleColor();
+                } else {
+                    ImGui::PushStyleColor(ImGuiCol_Text, body_col);
+                    ImGui::TextUnformatted(entry.text.c_str());
+                    ImGui::PopStyleColor();
+                }
+                ImGui::EndGroup();
                 if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
                     ImGui::SetClipboardText(entry.text.c_str());
                     ctx.showToast("已复制该行日志", ImGui::GetTime(), ToastLevel::Info);
@@ -171,6 +225,8 @@ namespace lfs::gui {
         if (ctx.fonts.mono)
             ImGui::PopFont();
         ImGui::EndChild();
+        ImGui::PopStyleVar(2);
+        ImGui::PopStyleColor(2);
         ImGui::GetWindowDrawList()->AddLine(
             ImVec2(vp->Pos.x, log_y),
             ImVec2(vp->Pos.x + vp->Size.x, log_y),

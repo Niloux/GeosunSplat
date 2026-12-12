@@ -243,19 +243,25 @@ namespace lfs::gui {
                     const ImVec2 card_pos(
                         rect_min.x + std::max(0.0f, (avail.x - card_w) * 0.5f),
                         rect_min.y + std::max(0.0f, (avail.y - est_h) * 0.48f));
+                    ImDrawList* stage_dl = ImGui::GetWindowDrawList();
                     ImGui::SetCursorScreenPos(card_pos);
-                    ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.078f, 0.086f, 0.106f, 0.86f));
+                    ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.078f, 0.086f, 0.106f, 0.90f));
                     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(28.0f * dpi_scale, 24.0f * dpi_scale));
                     ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 12.0f * dpi_scale);
                     ImGui::BeginChild("##EmptyOnboarding", ImVec2(card_w, 0.0f),
-                                      ImGuiChildFlags_AutoResizeY, ImGuiWindowFlags_NoScrollbar);
+                                      ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_AlwaysUseWindowPadding,
+                                      ImGuiWindowFlags_NoScrollbar);
                     {
                         const ImVec2 cmin = ImGui::GetWindowPos();
                         const ImVec2 cmax(cmin.x + ImGui::GetWindowWidth(), cmin.y + ImGui::GetWindowHeight());
-                        drawDashedRoundedRect(
-                            ImGui::GetWindowDrawList(), cmin, cmax,
-                            theme::colors::u32(theme::colors::kBorderStrong),
-                            12.0f * dpi_scale, 6.0f * dpi_scale, 5.0f * dpi_scale);
+                        const float card_r = 12.0f * dpi_scale;
+                        theme::drawFloatingShadow(stage_dl, cmin, cmax, card_r, dpi_scale);
+                        ImDrawList* card_dl = ImGui::GetWindowDrawList();
+                        card_dl->AddRect(cmin, cmax, theme::colors::u32(theme::colors::kBorderStrong), card_r, 0, 1.0f);
+                        card_dl->AddLine(
+                            ImVec2(cmin.x + card_r, cmin.y + 1.0f),
+                            ImVec2(cmax.x - card_r, cmin.y + 1.0f),
+                            theme::colors::u32(theme::colors::kHighlightTop), 1.0f);
 
                         const float start_inner_x = ImGui::GetCursorPosX();
                         const float inner_w = ImGui::GetContentRegionAvail().x;
@@ -275,7 +281,7 @@ namespace lfs::gui {
                         const ImVec2 logo_pos = ImGui::GetCursorScreenPos();
                         ImGui::Dummy(ImVec2(inner_w, logo_sz + 4.0f * dpi_scale));
                         theme::drawBrandLogo(
-                            ImGui::GetWindowDrawList(),
+                            card_dl,
                             ImVec2(logo_pos.x + inner_w * 0.5f, logo_pos.y + logo_sz * 0.5f),
                             logo_sz);
 
@@ -315,35 +321,81 @@ namespace lfs::gui {
 
                         if (!ctx.ui_state.recent.empty()) {
                             ImGui::Spacing();
+                            ImGui::Spacing();
                             ImGui::Separator();
                             ImGui::Spacing();
+                            ImGui::PushFont(nullptr, theme::kFontSizeSmall);
                             ImGui::TextColored(theme::colors::kTextMuted, "最近打开");
+                            ImGui::PopFont();
+                            ImGui::Spacing();
+
                             const size_t show_n = std::min<size_t>(4, ctx.ui_state.recent.size());
+                            const float row_h = 30.0f * dpi_scale;
+                            const float icon_sz = 14.0f * dpi_scale;
+                            const float row_round = 6.0f * dpi_scale;
+                            ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(ui_style.ItemSpacing.x, 2.0f * dpi_scale));
                             for (size_t ri = 0; ri < show_n; ++ri) {
                                 const auto& rec = ctx.ui_state.recent[ri];
                                 const auto p = lfs::core::utf8_to_path(rec.path);
                                 const std::string name = lfs::core::path_to_utf8(p.filename().empty() ? p : p.filename());
-                                const std::string item_lbl = std::format(
-                                    "{}  {}##onboard_rec_{}",
-                                    rec.is_dataset ? "[数据集]" : "[模型]  ",
-                                    name, ri);
-                                if (ImGui::Selectable(item_lbl.c_str())) {
+                                const char* tag = rec.is_dataset ? "数据集" : "模型";
+
+                                ImGui::PushID(static_cast<int>(ri));
+                                const ImVec2 rmin = ImGui::GetCursorScreenPos();
+                                const ImVec2 rmax(rmin.x + inner_w, rmin.y + row_h);
+                                const bool clicked = ImGui::InvisibleButton("##OnboardRec", ImVec2(inner_w, row_h));
+                                const bool hovered = ImGui::IsItemHovered();
+                                if (hovered) {
+                                    ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+                                    card_dl->AddRectFilled(rmin, rmax, IM_COL32(255, 255, 255, 14), row_round);
+                                }
+
+                                const float cy = (rmin.y + rmax.y) * 0.5f;
+                                theme::drawIcon(
+                                    card_dl,
+                                    rec.is_dataset ? theme::IconType::Folder : theme::IconType::Box,
+                                    ImVec2(rmin.x + 14.0f * dpi_scale, cy),
+                                    icon_sz,
+                                    theme::colors::u32(rec.is_dataset ? theme::colors::kAccent : theme::colors::kTextSecondary));
+
+                                ImGui::PushFont(nullptr, theme::kFontSizeSmall);
+                                const ImVec2 tag_sz = ImGui::CalcTextSize(tag);
+                                const float tag_x = rmax.x - 10.0f * dpi_scale - tag_sz.x;
+                                card_dl->AddText(
+                                    ImVec2(tag_x, std::floor(cy - tag_sz.y * 0.5f + 0.5f)),
+                                    theme::colors::u32(theme::colors::kTextMuted), tag);
+                                ImGui::PopFont();
+
+                                const float name_x = rmin.x + 32.0f * dpi_scale;
+                                const float max_name_w = std::max(40.0f * dpi_scale, tag_x - name_x - 12.0f * dpi_scale);
+                                const std::string disp_name = theme::elideMiddleUtf8(name, max_name_w, 0.65f);
+                                const ImVec2 name_sz = ImGui::CalcTextSize(disp_name.c_str());
+                                card_dl->AddText(
+                                    ImVec2(name_x, std::floor(cy - name_sz.y * 0.5f + 0.5f)),
+                                    theme::colors::u32(hovered ? theme::colors::kTextPrimary : theme::colors::kTextSecondary),
+                                    disp_name.c_str());
+
+                                if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort))
+                                    ImGui::SetTooltip("%s", rec.path.c_str());
+                                if (clicked) {
                                     if (rec.is_dataset)
                                         ctx.openDataset(p);
                                     else
                                         ctx.openFile(p);
                                 }
-                                if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort))
-                                    ImGui::SetTooltip("%s", rec.path.c_str());
+                                ImGui::PopID();
                             }
+                            ImGui::PopStyleVar();
                         }
 
                         ImGui::Spacing();
                         ImGui::Separator();
                         ImGui::Spacing();
+                        ImGui::PushFont(nullptr, theme::kFontSizeSmall);
                         centeredOrWrapped(
                             "左键旋转 · 中键平移 · 右键环视 (+滚轮调速) · WASD/QE 漫游 · H 归位",
                             theme::colors::kTextMuted);
+                        ImGui::PopFont();
 
                         onboard_card_h = ImGui::GetWindowHeight();
                     }
@@ -413,7 +465,7 @@ namespace lfs::gui {
                         ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(hud_pad_x, 5.0f * dpi_scale));
                         ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 7.0f * dpi_scale);
                         ImGui::BeginChild("##VpHud", ImVec2(0.0f, 0.0f),
-                                          ImGuiChildFlags_AutoResizeX | ImGuiChildFlags_AutoResizeY,
+                                          ImGuiChildFlags_AutoResizeX | ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_AlwaysUseWindowPadding,
                                           ImGuiWindowFlags_NoScrollbar);
                         {
                             theme::drawFloatingShadow(
@@ -452,7 +504,8 @@ namespace lfs::gui {
                         ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(sp_pad_x, sp_pad_y));
                         ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, round_r);
                         ImGui::BeginChild("##VpSpeedToast", ImVec2(sp_w, sp_h),
-                                          ImGuiChildFlags_None, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoInputs);
+                                          ImGuiChildFlags_AlwaysUseWindowPadding,
+                                          ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoInputs);
                         {
                             ImGui::GetWindowDrawList()->AddRect(
                                 sp_pos, ImVec2(sp_pos.x + sp_w, sp_pos.y + sp_h),
@@ -512,10 +565,10 @@ namespace lfs::gui {
                             if (ImGui::BeginPopup("##VpQuickPop")) {
                                 {
                                     constexpr const char* kLensModes[] = {
-                                        "透视 (Pinhole)", "匹配原相机", "鱼眼 (Fisheye)", "360° 全景"};
+                                        "透视 (Pinhole)", "匹配原相机", "鱼眼 (Fisheye)", "360° 全景 (Equirect)"};
                                     int lm = static_cast<int>(ctx.render_settings.lens_mode);
                                     ImGui::SetNextItemWidth(160.0f * dpi_scale);
-                                    if (ImGui::Combo("镜头模型", &lm, kLensModes, IM_ARRAYSIZE(kLensModes))) {
+                                    if (theme::combo("镜头模型", &lm, kLensModes, IM_ARRAYSIZE(kLensModes))) {
                                         ctx.render_settings.lens_mode = static_cast<ViewportLensMode>(lm);
                                         if (ctx.render_settings.lens_mode == ViewportLensMode::Pinhole) {
                                             ctx.nav.setVfovDeg(ctx.render_settings.vfov_deg);
@@ -543,7 +596,7 @@ namespace lfs::gui {
                                                                      ctx.viewport_bridge.standaloneWorldUp());
                                      int axis = static_cast<int>(current - std::begin(kUpDirections));
                                      ImGui::SetNextItemWidth(160.0f * dpi_scale);
-                                     if (ImGui::Combo("朝上方向", &axis, kUpLabels, IM_ARRAYSIZE(kUpLabels))) {
+                                     if (theme::combo("朝上方向", &axis, kUpLabels, IM_ARRAYSIZE(kUpLabels))) {
                                          ctx.viewport_bridge.setStandaloneWorldUp(kUpDirections[axis], ctx.nav);
                                      }
                                  }
@@ -553,10 +606,10 @@ namespace lfs::gui {
                                         ctx.nav.markDirty();
                                 } else if (ctx.render_settings.display_mode == DisplayMode::PointCloud) {
                                     if (ctx.session.hasSplats() && ctx.session.hasPointCloud()) {
-                                        constexpr const char* kPcSources[] = {"高斯中心", "初始点云"};
+                                        constexpr const char* kPcSources[] = {"高斯中心", "初始点云 (SfM/LAS)"};
                                         int pc_src = static_cast<int>(ctx.render_settings.point_cloud_source);
                                         ImGui::SetNextItemWidth(160.0f * dpi_scale);
-                                        if (ImGui::Combo("点云来源", &pc_src, kPcSources, IM_ARRAYSIZE(kPcSources))) {
+                                        if (theme::combo("点云来源", &pc_src, kPcSources, IM_ARRAYSIZE(kPcSources))) {
                                             ctx.render_settings.point_cloud_source = static_cast<PointCloudSource>(pc_src);
                                             ctx.nav.markDirty();
                                         }
@@ -575,7 +628,7 @@ namespace lfs::gui {
                                 if (ImGui::Checkbox("视口 MIP 滤波", &ctx.render_settings.mip_filter))
                                     ctx.nav.markDirty();
                                 ImGui::Checkbox("3D 坐标轴 Gizmo", &ctx.show_gizmo);
-                                ImGui::Checkbox("视口信息 HUD", &ctx.show_hud);
+                                ImGui::Checkbox("视口性能 HUD", &ctx.show_hud);
                                 ImGui::EndPopup();
                             }
                             (void)qp_min;
@@ -619,7 +672,7 @@ namespace lfs::gui {
                             9.0f * dpi_scale, dpi_scale);
 
                         ImGui::SetCursorPos(ImVec2(pad_x, pad_y));
-                        if (theme::iconButton("##PrevCam", theme::IconType::Prev, "上一张相机 [")) {
+                        if (theme::iconButton("##PrevCam", theme::IconType::Prev, "上一张相机 ([)")) {
                             ctx.nav.stepCamera(cams, -1, match_cam_fov);
                         }
                         ImGui::SameLine();
@@ -635,7 +688,7 @@ namespace lfs::gui {
                             preview = std::format("自由视角 (共 {} 个相机)", cams.size());
                         }
                         ImGui::SetNextItemWidth(combo_w);
-                        const bool vp_combo_open = ImGui::BeginCombo("##CamSelect", preview.c_str(), ImGuiComboFlags_HeightLarge);
+                        const bool vp_combo_open = theme::beginCombo("##CamSelect", preview.c_str(), ImGuiComboFlags_HeightLarge);
                         if (!vp_combo_open && ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort) &&
                             active_idx >= 0 && active_idx < static_cast<int>(cams.size())) {
                             const auto& c = cams[active_idx];
@@ -653,7 +706,7 @@ namespace lfs::gui {
                         }
 
                         ImGui::SameLine();
-                        if (theme::iconButton("##NextCam", theme::IconType::Next, "下一张相机 ]")) {
+                        if (theme::iconButton("##NextCam", theme::IconType::Next, "下一张相机 (])")) {
                             ctx.nav.stepCamera(cams, 1, match_cam_fov);
                         }
                         ImGui::SameLine();
@@ -680,7 +733,7 @@ namespace lfs::gui {
                 ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(22.0f * dpi_scale, 20.0f * dpi_scale));
                 ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 10.0f * dpi_scale);
                 ImGui::BeginChild("##AsyncLoadingCard", ImVec2(lcard_w, lcard_h),
-                                  ImGuiChildFlags_None, ImGuiWindowFlags_NoScrollbar);
+                                  ImGuiChildFlags_AlwaysUseWindowPadding, ImGuiWindowFlags_NoScrollbar);
                 {
                     theme::drawFloatingShadow(
                         ImGui::GetWindowDrawList(), lpos,
