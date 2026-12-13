@@ -28,7 +28,7 @@ namespace lfs::core {
         float overlap_scale = 1.15f;    // Tangent disc sigma in multiples of mean icosphere edge length
         float normal_thickness = 0.05f;   // Radial thickness as a fraction of tangent sigma
         float opacity = 0.90f;            // Soft-opaque discs for crack-free, seam-free blending
-        float min_elevation_sin = -0.20f; // Filter vertices to dot(u, up) >= min_elevation_sin (-1 keeps full sphere)
+        float min_elevation_sin = -0.35f; // Filter vertices to dot(u, up) >= min_elevation_sin (-1 keeps full sphere)
         Device device = Device::CUDA;     // Target tensor device
     };
 

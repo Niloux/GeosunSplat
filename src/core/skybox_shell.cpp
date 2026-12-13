@@ -167,7 +167,9 @@ namespace lfs::core {
                 for (int axis = 0; axis < 3; ++axis) {
                     for (size_t i = 0; i < pts.size(); ++i)
                         buf[i] = pts[i][axis];
-                    out_center[axis] = percentile(buf, 0.5);
+                    const float lo = percentile(buf, 0.001);
+                    const float hi = percentile(buf, 0.999);
+                    out_center[axis] = 0.5f * (lo + hi);
                 }
             }
             if (out_radius <= 0.0f) {
@@ -175,8 +177,8 @@ namespace lfs::core {
                     buf[i] = glm::length(pts[i] - out_center);
                 const float p995 = percentile(buf, 0.995);
                 const float p999 = percentile(buf, 0.999);
-                const float raw_radius = std::max({p995 * 2.5f, p999 * 1.35f,
-                                                   std::max(ref->get_scene_scale(), 0.0f) * 5.0f, kMinAutoRadius});
+                const float raw_radius = std::max({p995 * 2.0f, p999 * 1.30f,
+                                                   std::max(ref->get_scene_scale(), 0.0f) * 4.0f, kMinAutoRadius});
                 out_radius = std::clamp(raw_radius, kMinAutoRadius, kMaxAutoRadius);
             }
         }

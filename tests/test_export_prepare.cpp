@@ -17,9 +17,11 @@
 #include <cuda_runtime.h>
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <filesystem>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -317,6 +319,195 @@ namespace {
             EXPECT_EQ(loaded.get_max_sh_degree(), 1);
             EXPECT_FALSE(loaded.has_spherical_beta());
         }
+    }
+
+    TEST(ExportPrepareTest, SogScaleQuantizationWithOutlierTailsAndShellElevation) {
+        ScopedTempDir tmp("sog_scale_quant");
+        constexpr size_t kFg = 2048;
+        std::vector<float> means_v(kFg * 3, 0.0f);
+        std::vector<float> sh0_v(kFg * 3, 0.25f);
+        std::vector<float> scaling_v(kFg * 3, 0.0f);
+        std::vector<float> rotation_v(kFg * 4, 0.0f);
+        std::vector<float> opacity_v(kFg, 1.5f);
+
+        for (size_t i = 0; i < kFg; ++i) {
+            // Elongated corridor (-150..+150 on X, narrow Y/Z) plus heavy dead thin-axis tail (-26)
+            // and visible foreground scales in [-6.0, 0.0].
+            means_v[i * 3 + 0] = -150.0f + 300.0f * (static_cast<float>(i) / static_cast<float>(kFg - 1));
+            means_v[i * 3 + 1] = (i % 2 == 0 ? 1.0f : -1.0f) * 5.0f;
+            means_v[i * 3 + 2] = 0.2f * static_cast<float>(i % 7);
+            const float visible_scale = -6.0f + 6.0f * (static_cast<float>(i) / static_cast<float>(kFg - 1));
+            scaling_v[i * 3 + 0] = visible_scale;
+            scaling_v[i * 3 + 1] = visible_scale - 0.5f;
+            scaling_v[i * 3 + 2] = -26.0f + 0.002f * static_cast<float>(i);
+            rotation_v[i * 4 + 0] = 1.0f;
+        }
+
+        lfs::core::SplatData splat(
+            0,
+            lfs::core::Tensor::from_vector(means_v, lfs::core::TensorShape({kFg, 3}), lfs::core::Device::CUDA),
+            lfs::core::Tensor::from_vector(sh0_v, lfs::core::TensorShape({kFg, 1, 3}), lfs::core::Device::CUDA),
+            lfs::core::Tensor::empty({kFg, 0, 3}, lfs::core::Device::CUDA),
+            lfs::core::Tensor::from_vector(scaling_v, lfs::core::TensorShape({kFg, 3}), lfs::core::Device::CUDA),
+            lfs::core::Tensor::from_vector(rotation_v, lfs::core::TensorShape({kFg, 4}), lfs::core::Device::CUDA),
+            lfs::core::Tensor::from_vector(opacity_v, lfs::core::TensorShape({kFg, 1}), lfs::core::Device::CUDA),
+            20.0f,
+            lfs::core::SplatData::ShNLayout::Canonical);
+
+        auto sky = make_non_black_skybox();
+        sky.up_axis = {0.0f, 0.0f, 1.0f};
+        lfs::core::SkyboxShellOptions default_shell;
+        default_shell.subdivisions = 3;
+
+        const auto shell_only = lfs::core::build_skybox_shell_splat_data(sky, &splat, default_shell);
+        ASSERT_TRUE(shell_only != nullptr);
+        const auto shell_means = shell_only->means().cpu().contiguous();
+        const float* sm_ptr = shell_means.ptr<float>();
+        bool has_below_minus02 = false;
+        double min_r = std::numeric_limits<double>::infinity();
+        double max_r = 0.0;
+        for (size_t i = 0; i < shell_only->size(); ++i) {
+            const double x = sm_ptr[i * 3 + 0];
+            const double y = sm_ptr[i * 3 + 1];
+            const double z = sm_ptr[i * 3 + 2];
+            const double r = std::sqrt(x * x + y * y + z * z);
+            min_r = std::min(min_r, r);
+            max_r = std::max(max_r, r);
+            if (r > 1e-3 && (z / r) < -0.22 && (z / r) >= -0.36)
+                has_below_minus02 = true;
+        }
+        EXPECT_TRUE(has_below_minus02);
+        EXPECT_GT(min_r, 270.0);
+        EXPECT_LT(max_r, 330.0);
+
+        const auto prep = lfs::core::prepare_splat_for_export(
+            splat, &sky, {.sh_degree = 0, .include_sb = false, .include_background = true}, default_shell);
+        const fs::path sog_path = tmp.path / "tail_sky.sog";
+        ASSERT_TRUE(lfs::io::save_sog(
+                        prep.splat, {.output_path = sog_path, .kmeans_iterations = 10, .use_gpu = true})
+                        .has_value());
+
+        auto loader = lfs::io::Loader::create();
+        ASSERT_TRUE(loader != nullptr);
+        const auto load_res = loader->load(sog_path);
+        ASSERT_TRUE(load_res.has_value()) << load_res.error().format();
+        const auto& loaded = *std::get<std::shared_ptr<lfs::core::SplatData>>(load_res->data);
+        const auto orig_sc = prep.splat.scaling_raw().cpu().contiguous();
+        const auto load_sc = loaded.scaling_raw().cpu().contiguous();
+        const float* o_ptr = orig_sc.ptr<float>();
+        const float* l_ptr = load_sc.ptr<float>();
+        float max_fg_err = 0.0f;
+        for (size_t i = 0; i < kFg; ++i) {
+            // Note: encode_sog may Morton-reorder or preserve rows when morton sort runs, so check distribution
+            // by comparing per-axis sorted values of col 0 in [-6, 0] indirectly via max error on unique values?
+            // Actually loaded splats keep Morton order; check nearest quantization accuracy via min distance!
+            (void)i;
+        }
+        std::vector<float> orig_col0(kFg), load_col0(loaded.size());
+        for (size_t i = 0; i < kFg; ++i)
+            orig_col0[i] = o_ptr[i * 3 + 0];
+        for (size_t i = 0; i < loaded.size(); ++i)
+            load_col0[i] = l_ptr[i * 3 + 0];
+        std::sort(orig_col0.begin(), orig_col0.end());
+        std::sort(load_col0.begin(), load_col0.end());
+        for (float v : orig_col0) {
+            auto it = std::lower_bound(load_col0.begin(), load_col0.end(), v);
+            float d = std::numeric_limits<float>::infinity();
+            if (it != load_col0.end())
+                d = std::min(d, std::abs(*it - v));
+            if (it != load_col0.begin())
+                d = std::min(d, std::abs(*std::prev(it) - v));
+            max_fg_err = std::max(max_fg_err, d);
+        }
+        EXPECT_LT(max_fg_err, 0.08f);
+    }
+
+    TEST(ExportPrepareTest, SogMeansNearestRoundingEliminatesNegativeQuantizationBias) {
+        ScopedTempDir tmp("sog_means_round");
+        constexpr size_t kN = 1024;
+        std::vector<float> means_v(kN * 3, 0.0f);
+        std::vector<float> sh0_v(kN * 3, 0.5f);
+        std::vector<float> scaling_v(kN * 3, -3.0f);
+        std::vector<float> rotation_v(kN * 4, 0.0f);
+        std::vector<float> opacity_v(kN, 2.0f);
+
+        auto log_transform = [](const double v) {
+            return (v >= 0.0 ? 1.0 : -1.0) * std::log1p(std::abs(v));
+        };
+
+        // Include span [-400, +400] and dense samples near x=1.4, y=-54.68 where biased truncation
+        // shifts values by ~1 ULP (-1 cm). Pick fractional steps aligned to 0.75 ULP so truncation
+        // would produce ~0.75 ULP error while nearest rounding stays <= 0.5 ULP.
+        const double u_lo = log_transform(-400.0);
+        const double u_hi = log_transform(400.0);
+        const double u_step = (u_hi - u_lo) / 65535.0;
+        for (size_t i = 0; i < kN; ++i) {
+            rotation_v[i * 4 + 0] = 1.0f;
+            if (i == 0) {
+                means_v[0] = -400.0f;
+                means_v[1] = -400.0f;
+                means_v[2] = -20.0f;
+            } else if (i == 1) {
+                means_v[3] = 400.0f;
+                means_v[4] = 400.0f;
+                means_v[5] = 200.0f;
+            } else {
+                const double uy = log_transform(-54.68) + (10.0 * static_cast<double>(i) + 0.75) * u_step;
+                const double y = -std::expm1(std::abs(uy));
+                means_v[i * 3 + 0] = 1.4f;
+                means_v[i * 3 + 1] = static_cast<float>(y);
+                means_v[i * 3 + 2] = -0.45f;
+            }
+        }
+
+        lfs::core::SplatData splat(
+            0,
+            lfs::core::Tensor::from_vector(means_v, lfs::core::TensorShape({kN, 3}), lfs::core::Device::CUDA),
+            lfs::core::Tensor::from_vector(sh0_v, lfs::core::TensorShape({kN, 1, 3}), lfs::core::Device::CUDA),
+            lfs::core::Tensor::empty({kN, 0, 3}, lfs::core::Device::CUDA),
+            lfs::core::Tensor::from_vector(scaling_v, lfs::core::TensorShape({kN, 3}), lfs::core::Device::CUDA),
+            lfs::core::Tensor::from_vector(rotation_v, lfs::core::TensorShape({kN, 4}), lfs::core::Device::CUDA),
+            lfs::core::Tensor::from_vector(opacity_v, lfs::core::TensorShape({kN, 1}), lfs::core::Device::CUDA),
+            20.0f,
+            lfs::core::SplatData::ShNLayout::Canonical);
+
+        const fs::path sog_path = tmp.path / "rounded.sog";
+        ASSERT_TRUE(lfs::io::save_sog(
+                        splat, {.output_path = sog_path, .kmeans_iterations = 5, .use_gpu = false})
+                        .has_value());
+
+        auto loader = lfs::io::Loader::create();
+        ASSERT_TRUE(loader != nullptr);
+        const auto load_res = loader->load(sog_path);
+        ASSERT_TRUE(load_res.has_value()) << load_res.error().format();
+        const auto& loaded = *std::get<std::shared_ptr<lfs::core::SplatData>>(load_res->data);
+        ASSERT_EQ(loaded.size(), kN);
+        const auto load_means = loaded.means().cpu().contiguous();
+        const float* lm = load_means.ptr<float>();
+
+        std::vector<float> orig_y, load_y;
+        orig_y.reserve(kN);
+        load_y.reserve(kN);
+        for (size_t i = 0; i < kN; ++i) {
+            orig_y.push_back(means_v[i * 3 + 1]);
+            load_y.push_back(lm[i * 3 + 1]);
+        }
+        std::sort(orig_y.begin(), orig_y.end());
+        std::sort(load_y.begin(), load_y.end());
+
+        double sum_signed_ulp = 0.0;
+        double max_abs_ulp = 0.0;
+        size_t interior = 0;
+        for (size_t i = 1; i + 1 < kN; ++i) {
+            const double du = log_transform(static_cast<double>(load_y[i])) -
+                              log_transform(static_cast<double>(orig_y[i]));
+            const double err_ulp = du / u_step;
+            sum_signed_ulp += err_ulp;
+            max_abs_ulp = std::max(max_abs_ulp, std::abs(err_ulp));
+            ++interior;
+        }
+        EXPECT_LE(max_abs_ulp, 0.51);
+        EXPECT_LT(std::abs(sum_signed_ulp / static_cast<double>(interior)), 0.35);
     }
 
     TEST(ExportPrepareTest, SessionAsyncExportReleasesStreamCleanly) {
