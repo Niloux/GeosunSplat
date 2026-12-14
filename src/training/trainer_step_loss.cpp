@@ -1000,6 +1000,7 @@ namespace lfs::training {
                 lfs::core::Tensor behind_distrust_rows;
                 lfs::core::Tensor behind_step_front_rows;
                 lfs::core::Tensor behind_step_back_rows;
+                lfs::core::Tensor behind_step_confirm_rows;
                 if (!in_popspa && run_gut_gaussian_backward) {
                     blend_peak_rows = strategy_->blend_peak_scratch(iter);
                     if (blend_peak_rows.is_valid()) {
@@ -1012,22 +1013,34 @@ namespace lfs::training {
                             static_cast<float>(std::max(1, step_params.resolved_total_iterations())),
                         0.0f, 1.0f);
                     const auto behind_anchor_it = depth_anchors_.find(cam->uid());
+                    const bool behind_anchor_exact =
+                        behind_anchor_it != depth_anchors_.end() &&
+                        behind_anchor_it->second.valid &&
+                        behind_anchor_it->second.metric_exact;
                     const bool behind_metric_active =
                         normal_supervision_started &&
                         step_params.depth_distortion_weight > 0.0f &&
                         behind_progress >= behind_fs_start &&
-                        behind_anchor_it != depth_anchors_.end() &&
-                        behind_anchor_it->second.valid &&
-                        behind_anchor_it->second.metric_exact;
-                    if (behind_metric_active) {
+                        behind_anchor_exact;
+                    const bool behind_confirm_warmup_active =
+                        !behind_metric_active &&
+                        step_params.depth_distortion_weight > 0.0f &&
+                        behind_progress >= std::max(0.0f, behind_fs_start - 0.04f) &&
+                        behind_anchor_exact;
+                    if (behind_metric_active || behind_confirm_warmup_active) {
                         auto behind_bufs = strategy_->behind_distrust_buffers(iter);
-                        if (behind_bufs.distrust.is_valid() && behind_bufs.step_front.is_valid() &&
+                        if (behind_metric_active &&
+                            behind_bufs.distrust.is_valid() && behind_bufs.step_front.is_valid() &&
                             behind_bufs.step_back.is_valid()) {
                             behind_distrust_rows = std::move(behind_bufs.distrust);
                             behind_step_front_rows = std::move(behind_bufs.step_front);
                             behind_step_back_rows = std::move(behind_bufs.step_back);
                             behind_step_front_rows.zero_();
                             behind_step_back_rows.zero_();
+                        }
+                        if (behind_bufs.step_confirm.is_valid()) {
+                            behind_step_confirm_rows = std::move(behind_bufs.step_confirm);
+                            behind_step_confirm_rows.zero_();
                         }
                     }
                 }
@@ -1111,6 +1124,7 @@ namespace lfs::training {
         ctx.behind_distrust_rows = std::move(behind_distrust_rows);
         ctx.behind_step_front_rows = std::move(behind_step_front_rows);
         ctx.behind_step_back_rows = std::move(behind_step_back_rows);
+        ctx.behind_step_confirm_rows = std::move(behind_step_confirm_rows);
         ctx.edge_score_scratch = std::move(edge_score_scratch);
         ctx.edge_weight_map = std::move(edge_weight_map);
         ctx.fused_scale_reg_loss_gpu = std::move(fused_scale_reg_loss_gpu);
@@ -1213,6 +1227,7 @@ namespace lfs::training {
         const auto& behind_distrust_rows = ctx.behind_distrust_rows;
         const auto& behind_step_front_rows = ctx.behind_step_front_rows;
         const auto& behind_step_back_rows = ctx.behind_step_back_rows;
+        const auto& behind_step_confirm_rows = ctx.behind_step_confirm_rows;
         auto& gut_view_compensation = ctx.gut_view_compensation;
         auto& gut_sky_nullspace_eligible = ctx.gut_sky_nullspace_eligible;
         auto& color_variance = ctx.color_variance;
@@ -1591,6 +1606,7 @@ namespace lfs::training {
                         lfs::core::Tensor tile_free_space_weight;
                         lfs::core::Tensor tile_behind_surface_limit;
                         lfs::core::Tensor tile_behind_surface_weight;
+                        lfs::core::Tensor tile_prior_surface_depth;
                         lfs::core::Tensor tile_grad_normal;
                         lfs::core::Tensor adapted_target_depth;
                         const lfs::training::kernels::DepthAnchor* active_depth_anchor = nullptr;
@@ -2341,6 +2357,217 @@ namespace lfs::training {
                             tile_grad_depth_value_only = depth_loss_grad_;
                         }
 
+                        const bool prior_map_active =
+                            gsplat_ctx && run_gut_gaussian_backward && active_depth_anchor &&
+                            active_depth_anchor->metric_exact && adapted_target_depth.is_valid() &&
+                            adapted_target_depth.numel() > 0 && output.depth.is_valid() &&
+                            output.depth.numel() > 0 && output.alpha.is_valid() &&
+                            output.alpha.numel() > 0;
+                        if (prior_map_active) {
+                            lfs::core::Tensor map_rendered_depth = output.depth;
+                            if (map_rendered_depth.ndim() == 3 && map_rendered_depth.shape()[0] == 1) {
+                                map_rendered_depth = map_rendered_depth.squeeze(0);
+                            }
+                            if (!map_rendered_depth.is_contiguous()) {
+                                map_rendered_depth = map_rendered_depth.contiguous();
+                            }
+                            const cudaStream_t map_stream = map_rendered_depth.stream();
+                            const int map_w = static_cast<int>(map_rendered_depth.shape()[1]);
+                            const int map_h = static_cast<int>(map_rendered_depth.shape()[0]);
+                            const float* const map_pixel_weight = normal_weight_ptr_on_stream(map_stream);
+                            const float map_progress = std::clamp(
+                                static_cast<float>(iter) /
+                                    static_cast<float>(std::max(1, step_params.resolved_total_iterations())),
+                                0.0f, 1.0f);
+                            const float fs_start = std::min(step_params.normal_start_fraction, 0.08f);
+                            const bool free_behind_active =
+                                normal_supervision_started &&
+                                step_params.depth_distortion_weight > 0.0f &&
+                                map_progress >= fs_start;
+                            const float ramp_fs =
+                                free_behind_active ? std::clamp((map_progress - fs_start) / 0.12f, 0.0f, 1.0f) : 0.0f;
+                            const float free_weight =
+                                free_behind_active
+                                    ? (0.08f * std::min(step_params.depth_distortion_weight / 0.05f, 2.0f) *
+                                       ramp_fs)
+                                    : 0.0f;
+                            const float behind_weight =
+                                (free_behind_active && behind_distrust_rows.is_valid())
+                                    ? (0.80f * std::min(step_params.depth_distortion_weight / 0.05f, 2.0f) *
+                                       ramp_fs)
+                                    : 0.0f;
+
+                            adapted_target_depth.sync_to_stream(map_stream);
+                            if (!prior_surface_depth_.is_valid() ||
+                                prior_surface_depth_.shape() != map_rendered_depth.shape()) {
+                                prior_surface_depth_ = lfs::core::Tensor::empty(
+                                    map_rendered_depth.shape(), lfs::core::Device::CUDA);
+                            }
+                            prior_surface_depth_.set_stream(map_stream);
+
+                            float* free_limit_ptr = nullptr;
+                            float* free_weight_ptr = nullptr;
+                            if (free_weight > 0.0f) {
+                                if (!free_space_limit_.is_valid() ||
+                                    free_space_limit_.shape() != map_rendered_depth.shape()) {
+                                    free_space_limit_ = lfs::core::Tensor::empty(
+                                        map_rendered_depth.shape(), lfs::core::Device::CUDA);
+                                }
+                                free_space_limit_.set_stream(map_stream);
+                                if (!free_space_weight_.is_valid() ||
+                                    free_space_weight_.shape() != map_rendered_depth.shape()) {
+                                    free_space_weight_ = lfs::core::Tensor::empty(
+                                        map_rendered_depth.shape(), lfs::core::Device::CUDA);
+                                }
+                                free_space_weight_.set_stream(map_stream);
+                                lfs::core::pin_operands({&free_space_limit_, &free_space_weight_});
+                                free_limit_ptr = free_space_limit_.ptr<float>();
+                                free_weight_ptr = free_space_weight_.ptr<float>();
+                            }
+
+                            float* behind_limit_ptr = nullptr;
+                            float* behind_weight_ptr = nullptr;
+                            if (behind_weight > 0.0f) {
+                                if (!behind_surface_limit_.is_valid() ||
+                                    behind_surface_limit_.shape() != map_rendered_depth.shape()) {
+                                    behind_surface_limit_ = lfs::core::Tensor::empty(
+                                        map_rendered_depth.shape(), lfs::core::Device::CUDA);
+                                }
+                                behind_surface_limit_.set_stream(map_stream);
+                                if (!behind_surface_weight_.is_valid() ||
+                                    behind_surface_weight_.shape() != map_rendered_depth.shape()) {
+                                    behind_surface_weight_ = lfs::core::Tensor::empty(
+                                        map_rendered_depth.shape(), lfs::core::Device::CUDA);
+                                }
+                                behind_surface_weight_.set_stream(map_stream);
+                                lfs::core::pin_operands({&behind_surface_limit_, &behind_surface_weight_});
+                                behind_limit_ptr = behind_surface_limit_.ptr<float>();
+                                behind_weight_ptr = behind_surface_weight_.ptr<float>();
+                            }
+
+                            lfs::core::Tensor median_depth_tensor;
+                            const float* median_depth_ptr = nullptr;
+                            if ((free_weight > 0.0f || behind_weight > 0.0f) &&
+                                output.median_depth.is_valid() && output.median_depth.numel() > 0) {
+                                median_depth_tensor = output.median_depth;
+                                if (median_depth_tensor.ndim() == 3 && median_depth_tensor.shape()[0] == 1) {
+                                    median_depth_tensor = median_depth_tensor.squeeze(0);
+                                }
+                                if (!median_depth_tensor.is_contiguous()) {
+                                    median_depth_tensor = median_depth_tensor.contiguous();
+                                }
+                                median_depth_tensor.sync_to_stream(map_stream);
+                                lfs::core::pin_operands({&median_depth_tensor});
+                                median_depth_ptr = median_depth_tensor.ptr<float>();
+                            }
+
+                            const uint8_t* solid_mask_u8 = nullptr;
+                            const float* solid_mask_f32 = nullptr;
+                            const uint8_t* solid_override_u8 = nullptr;
+                            bool solid_mask_is_band = false;
+                            lfs::core::Tensor behind_mask_contig;
+                            lfs::core::Tensor behind_override_contig;
+                            if (use_mask &&
+                                step_params.mask_mode == lfs::core::param::MaskMode::SegmentAndIgnore) {
+                                if (mask_tile.is_valid() && mask_tile.numel() > 0 &&
+                                    mask_tile.device() == lfs::core::Device::CUDA) {
+                                    lfs::core::Tensor m2d =
+                                        (mask_tile.ndim() == 3 && mask_tile.shape()[0] == 1)
+                                            ? mask_tile.squeeze(0)
+                                            : mask_tile;
+                                    if (m2d.ndim() == 2 && m2d.shape() == map_rendered_depth.shape()) {
+                                        behind_mask_contig = m2d.is_contiguous() ? m2d : m2d.contiguous();
+                                        behind_mask_contig.sync_to_stream(map_stream);
+                                        lfs::core::pin_operands({&behind_mask_contig});
+                                        if (behind_mask_contig.dtype() == lfs::core::DataType::Float32) {
+                                            solid_mask_f32 = behind_mask_contig.ptr<float>();
+                                            solid_mask_is_band = true;
+                                        } else if (behind_mask_contig.dtype() == lfs::core::DataType::UInt8) {
+                                            solid_mask_u8 = behind_mask_contig.ptr<uint8_t>();
+                                            solid_mask_is_band = true;
+                                        } else if (behind_mask_contig.dtype() == lfs::core::DataType::Bool) {
+                                            solid_mask_u8 = behind_mask_contig.ptr<uint8_t>();
+                                            solid_mask_is_band = false;
+                                        }
+                                    }
+                                }
+                                if (!mask_solid_band_authored_ && legacy_solid_mask_.is_valid() &&
+                                    legacy_solid_mask_.device() == lfs::core::Device::CUDA &&
+                                    legacy_solid_mask_.dtype() == lfs::core::DataType::UInt8 &&
+                                    legacy_solid_mask_.shape() == map_rendered_depth.shape()) {
+                                    behind_override_contig = legacy_solid_mask_.is_contiguous()
+                                                                 ? legacy_solid_mask_
+                                                                 : legacy_solid_mask_.contiguous();
+                                    behind_override_contig.sync_to_stream(map_stream);
+                                    lfs::core::pin_operands({&behind_override_contig});
+                                    solid_override_u8 = behind_override_contig.ptr<uint8_t>();
+                                }
+                            }
+
+                            lfs::core::pin_operands({&adapted_target_depth, &prior_surface_depth_});
+                            lfs::training::kernels::launch_build_free_space_map(
+                                adapted_target_depth.ptr<float>(),
+                                map_w,
+                                map_h,
+                                active_depth_anchor->scale,
+                                active_depth_anchor->shift,
+                                free_weight,
+                                free_limit_ptr,
+                                free_weight_ptr,
+                                map_stream,
+                                map_pixel_weight,
+                                active_depth_ray_grid ? &*active_depth_ray_grid : nullptr,
+                                median_depth_ptr,
+                                behind_weight,
+                                behind_limit_ptr,
+                                behind_weight_ptr,
+                                solid_mask_u8,
+                                solid_mask_f32,
+                                solid_mask_is_band,
+                                solid_override_u8,
+                                prior_surface_depth_.ptr<float>());
+                            tile_prior_surface_depth = prior_surface_depth_;
+                            if (free_weight > 0.0f) {
+                                tile_free_space_limit = free_space_limit_;
+                                tile_free_space_weight = free_space_weight_;
+                            }
+                            if (behind_weight > 0.0f) {
+                                tile_behind_surface_limit = behind_surface_limit_;
+                                tile_behind_surface_weight = behind_surface_weight_;
+                            }
+                            if (grazing_surfel_prior_ && grazing_surfel_prior_->is_ready() &&
+                                (iter < 2 * grazing_surfel_start_iter_ || (iter % 4 == 0))) {
+                                const auto [gsp_fx, gsp_fy, gsp_cx, gsp_cy] = cam->get_intrinsics();
+                                if (gsplat_ctx->radial_cuda.is_valid())
+                                    gsplat_ctx->radial_cuda.sync_to_stream(map_stream);
+                                if (gsplat_ctx->tangential_cuda.is_valid())
+                                    gsplat_ctx->tangential_cuda.sync_to_stream(map_stream);
+                                if (gsplat_ctx->thin_prism_cuda.is_valid())
+                                    gsplat_ctx->thin_prism_cuda.sync_to_stream(map_stream);
+                                kernels::SurfelCameraObsParams obs{};
+                                obs.viewmat = gsplat_ctx->viewmat_ptr;
+                                obs.camera_model = static_cast<int>(gsplat_ctx->camera_model);
+                                obs.fx = gsp_fx;
+                                obs.fy = gsp_fy;
+                                obs.cx = gsp_cx;
+                                obs.cy = gsp_cy;
+                                obs.full_width = cam->image_width();
+                                obs.full_height = cam->image_height();
+                                obs.tile_x_offset = gsplat_ctx->render_tile_x_offset;
+                                obs.tile_y_offset = gsplat_ctx->render_tile_y_offset;
+                                obs.width = map_w;
+                                obs.height = map_h;
+                                obs.radial_ptr = gsplat_ctx->radial_ptr;
+                                obs.tangential_ptr = gsplat_ctx->tangential_ptr;
+                                obs.thin_prism_ptr = gsplat_ctx->thin_prism_ptr;
+                                obs.prior_surface_depth = prior_surface_depth_.ptr<float>();
+                                obs.mask_u8 = solid_mask_u8;
+                                obs.mask_f32 = solid_mask_f32;
+                                obs.mask_is_band = solid_mask_is_band;
+                                grazing_surfel_prior_->update_observability(obs, map_stream);
+                            }
+                        }
+
                         if (gsplat_ctx && normal_supervision_started &&
                             step_params.depth_distortion_weight > 0.0f &&
                             output.depth_sq.is_valid() && output.depth_sq.numel() > 0) {
@@ -2439,6 +2666,14 @@ namespace lfs::training {
                                     dist_anchor_shift = active_depth_anchor->shift;
                                 }
 
+                                const float* dist_behind_limit_ptr = nullptr;
+                                if (tile_behind_surface_limit.is_valid() &&
+                                    tile_behind_surface_limit.shape() == rendered_depth.shape()) {
+                                    tile_behind_surface_limit.sync_to_stream(distortion_stream);
+                                    lfs::core::pin_operands({&tile_behind_surface_limit});
+                                    dist_behind_limit_ptr = tile_behind_surface_limit.ptr<float>();
+                                }
+
                                 lfs::core::pin_operands({&rendered_depth, &rendered_depth_sq, &rendered_alpha});
                                 lfs::training::kernels::launch_depth_distortion_loss(
                                     rendered_depth.ptr<float>(),
@@ -2457,123 +2692,9 @@ namespace lfs::training {
                                     mm_weight_now,
                                     dist_target_ptr,
                                     dist_anchor_scale,
-                                    dist_anchor_shift);
+                                    dist_anchor_shift,
+                                    dist_behind_limit_ptr);
                                 tile_grad_depth_sq = depth_distortion_grad_;
-                            }
-
-                            const float fs_start = std::min(step_params.normal_start_fraction, 0.08f);
-                            if (active_depth_anchor && active_depth_anchor->metric_exact &&
-                                adapted_target_depth.is_valid() && adapted_target_depth.numel() > 0 &&
-                                progress >= fs_start) {
-                                const float ramp_fs = std::clamp((progress - fs_start) / 0.12f, 0.0f, 1.0f);
-                                const float free_weight =
-                                    0.08f * std::min(step_params.depth_distortion_weight / 0.05f, 2.0f) *
-                                    ramp_fs;
-                                const float behind_weight =
-                                    behind_distrust_rows.is_valid()
-                                        ? (0.80f * std::min(step_params.depth_distortion_weight / 0.05f, 2.0f) *
-                                           ramp_fs)
-                                        : 0.0f;
-                                if (free_weight > 0.0f || behind_weight > 0.0f) {
-                                    adapted_target_depth.sync_to_stream(distortion_stream);
-                                    if (!free_space_limit_.is_valid() ||
-                                        free_space_limit_.shape() != rendered_depth.shape()) {
-                                        free_space_limit_ = lfs::core::Tensor::empty(
-                                            rendered_depth.shape(), lfs::core::Device::CUDA);
-                                    }
-                                    free_space_limit_.set_stream(distortion_stream);
-                                    if (!free_space_weight_.is_valid() ||
-                                        free_space_weight_.shape() != rendered_depth.shape()) {
-                                        free_space_weight_ = lfs::core::Tensor::empty(
-                                            rendered_depth.shape(), lfs::core::Device::CUDA);
-                                    }
-                                    free_space_weight_.set_stream(distortion_stream);
-                                    if (!behind_surface_limit_.is_valid() ||
-                                        behind_surface_limit_.shape() != rendered_depth.shape()) {
-                                        behind_surface_limit_ = lfs::core::Tensor::empty(
-                                            rendered_depth.shape(), lfs::core::Device::CUDA);
-                                    }
-                                    behind_surface_limit_.set_stream(distortion_stream);
-                                    if (!behind_surface_weight_.is_valid() ||
-                                        behind_surface_weight_.shape() != rendered_depth.shape()) {
-                                        behind_surface_weight_ = lfs::core::Tensor::empty(
-                                            rendered_depth.shape(), lfs::core::Device::CUDA);
-                                    }
-                                    behind_surface_weight_.set_stream(distortion_stream);
-
-                                    const uint8_t* solid_mask_u8 = nullptr;
-                                    const float* solid_mask_f32 = nullptr;
-                                    const uint8_t* solid_override_u8 = nullptr;
-                                    bool solid_mask_is_band = false;
-                                    lfs::core::Tensor behind_mask_contig;
-                                    lfs::core::Tensor behind_override_contig;
-                                    if (use_mask &&
-                                        step_params.mask_mode == lfs::core::param::MaskMode::SegmentAndIgnore) {
-                                        if (mask_tile.is_valid() && mask_tile.numel() > 0 &&
-                                            mask_tile.device() == lfs::core::Device::CUDA) {
-                                            lfs::core::Tensor m2d =
-                                                (mask_tile.ndim() == 3 && mask_tile.shape()[0] == 1)
-                                                    ? mask_tile.squeeze(0)
-                                                    : mask_tile;
-                                            if (m2d.ndim() == 2 && m2d.shape() == rendered_depth.shape()) {
-                                                behind_mask_contig = m2d.is_contiguous() ? m2d : m2d.contiguous();
-                                                behind_mask_contig.sync_to_stream(distortion_stream);
-                                                lfs::core::pin_operands({&behind_mask_contig});
-                                                if (behind_mask_contig.dtype() == lfs::core::DataType::Float32) {
-                                                    solid_mask_f32 = behind_mask_contig.ptr<float>();
-                                                    solid_mask_is_band = true;
-                                                } else if (behind_mask_contig.dtype() == lfs::core::DataType::UInt8) {
-                                                    solid_mask_u8 = behind_mask_contig.ptr<uint8_t>();
-                                                    solid_mask_is_band = true;
-                                                } else if (behind_mask_contig.dtype() == lfs::core::DataType::Bool) {
-                                                    solid_mask_u8 = behind_mask_contig.ptr<uint8_t>();
-                                                    solid_mask_is_band = false;
-                                                }
-                                            }
-                                        }
-                                        if (!mask_solid_band_authored_ && legacy_solid_mask_.is_valid() &&
-                                            legacy_solid_mask_.device() == lfs::core::Device::CUDA &&
-                                            legacy_solid_mask_.dtype() == lfs::core::DataType::UInt8 &&
-                                            legacy_solid_mask_.shape() == rendered_depth.shape()) {
-                                            behind_override_contig = legacy_solid_mask_.is_contiguous()
-                                                                         ? legacy_solid_mask_
-                                                                         : legacy_solid_mask_.contiguous();
-                                            behind_override_contig.sync_to_stream(distortion_stream);
-                                            lfs::core::pin_operands({&behind_override_contig});
-                                            solid_override_u8 = behind_override_contig.ptr<uint8_t>();
-                                        }
-                                    }
-
-                                    lfs::core::pin_operands({&adapted_target_depth, &free_space_limit_, &free_space_weight_,
-                                                             &behind_surface_limit_, &behind_surface_weight_});
-                                    if (median_depth_tensor.is_valid()) {
-                                        lfs::core::pin_operands({&median_depth_tensor});
-                                    }
-                                    lfs::training::kernels::launch_build_free_space_map(
-                                        adapted_target_depth.ptr<float>(),
-                                        dist_w,
-                                        dist_h,
-                                        active_depth_anchor->scale,
-                                        active_depth_anchor->shift,
-                                        free_weight,
-                                        free_space_limit_.ptr<float>(),
-                                        free_space_weight_.ptr<float>(),
-                                        distortion_stream,
-                                        dist_pixel_weight,
-                                        active_depth_ray_grid ? &*active_depth_ray_grid : nullptr,
-                                        median_depth_ptr,
-                                        behind_weight,
-                                        behind_surface_limit_.ptr<float>(),
-                                        behind_surface_weight_.ptr<float>(),
-                                        solid_mask_u8,
-                                        solid_mask_f32,
-                                        solid_mask_is_band,
-                                        solid_override_u8);
-                                    tile_free_space_limit = free_space_limit_;
-                                    tile_free_space_weight = free_space_weight_;
-                                    tile_behind_surface_limit = behind_surface_limit_;
-                                    tile_behind_surface_weight = behind_surface_weight_;
-                                }
                             }
                         }
 
@@ -3149,7 +3270,9 @@ namespace lfs::training {
                                                           tile_behind_surface_weight,
                                                           behind_distrust_rows,
                                                           behind_step_front_rows,
-                                                          behind_step_back_rows);
+                                                          behind_step_back_rows,
+                                                          tile_prior_surface_depth,
+                                                          behind_step_confirm_rows);
                                 if (edge_weight_scoring_active_) {
                                     strategy_->on_edge_score_accumulated(iter);
                                 }

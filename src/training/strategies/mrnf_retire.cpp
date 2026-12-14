@@ -114,8 +114,10 @@ namespace lfs::training {
             _behind_front_ema = {};
             _behind_back_ema = {};
             _behind_obs_ema = {};
+            _behind_front_confirm = {};
             _step_behind_front = {};
             _step_behind_back = {};
+            _step_behind_confirm = {};
             return;
         }
         const size_t capacity = std::max(static_cast<size_t>(_splat_data->means().capacity()), n);
@@ -131,8 +133,10 @@ namespace lfs::training {
         ensure_vec(_behind_front_ema);
         ensure_vec(_behind_back_ema);
         ensure_vec(_behind_obs_ema);
+        ensure_vec(_behind_front_confirm);
         ensure_vec(_step_behind_front);
         ensure_vec(_step_behind_back);
+        ensure_vec(_step_behind_confirm);
     }
 
     IStrategy::BehindDistrustBuffers MRNF::behind_distrust_buffers(const int /*iter*/) {
@@ -140,7 +144,7 @@ namespace lfs::training {
             return {};
         }
         ensure_behind_distrust_rows();
-        return {_behind_distrust, _step_behind_front, _step_behind_back};
+        return {_behind_distrust, _step_behind_front, _step_behind_back, _step_behind_confirm};
     }
 
     void MRNF::fold_behind_distrust() {
@@ -149,10 +153,12 @@ namespace lfs::training {
         const size_t n = static_cast<size_t>(_splat_data->size());
         if (n == 0 || !_behind_distrust.is_valid() || !_behind_front_ema.is_valid() ||
             !_behind_back_ema.is_valid() || !_behind_obs_ema.is_valid() ||
-            !_step_behind_front.is_valid() || !_step_behind_back.is_valid() ||
+            !_behind_front_confirm.is_valid() || !_step_behind_front.is_valid() ||
+            !_step_behind_back.is_valid() || !_step_behind_confirm.is_valid() ||
             _behind_distrust.numel() != n || _behind_front_ema.numel() != n ||
             _behind_back_ema.numel() != n || _behind_obs_ema.numel() != n ||
-            _step_behind_front.numel() != n || _step_behind_back.numel() != n) {
+            _behind_front_confirm.numel() != n || _step_behind_front.numel() != n ||
+            _step_behind_back.numel() != n || _step_behind_confirm.numel() != n) {
             return;
         }
         constexpr float kFrontDecay = 0.92f;
@@ -161,9 +167,11 @@ namespace lfs::training {
         const cudaStream_t cur_stream = lfs::core::getCurrentCUDAStream();
         _step_behind_front.sync_to_stream(cur_stream);
         _step_behind_back.sync_to_stream(cur_stream);
+        _step_behind_confirm.sync_to_stream(cur_stream);
         _behind_front_ema.sync_to_stream(cur_stream);
         _behind_back_ema.sync_to_stream(cur_stream);
         _behind_obs_ema.sync_to_stream(cur_stream);
+        _behind_front_confirm.sync_to_stream(cur_stream);
         _behind_distrust.sync_to_stream(cur_stream);
         if (_has_step_vis_gids && _step_vis_gids_model_size == n) {
             if (_step_vis_gids.is_valid() && _step_vis_gids.numel() > 0) {
@@ -181,7 +189,9 @@ namespace lfs::training {
                     n,
                     _step_vis_gids.ptr<int32_t>(),
                     _step_vis_gids.numel(),
-                    cur_stream);
+                    cur_stream,
+                    _step_behind_confirm.ptr<float>(),
+                    _behind_front_confirm.ptr<float>());
             }
         } else {
             mrnf_strategy::launch_behind_evidence_update(
@@ -195,14 +205,18 @@ namespace lfs::training {
                 kBackDecay,
                 kObsDecay,
                 n,
-                cur_stream);
+                cur_stream,
+                _step_behind_confirm.ptr<float>(),
+                _behind_front_confirm.ptr<float>());
         }
         _behind_distrust.set_stream(cur_stream);
         _behind_front_ema.set_stream(cur_stream);
         _behind_back_ema.set_stream(cur_stream);
         _behind_obs_ema.set_stream(cur_stream);
+        _behind_front_confirm.set_stream(cur_stream);
         _step_behind_front.set_stream(cur_stream);
         _step_behind_back.set_stream(cur_stream);
+        _step_behind_confirm.set_stream(cur_stream);
     }
 
     // After the backward: folds the step's peak into the running peak, which halves every

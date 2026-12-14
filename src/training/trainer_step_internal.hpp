@@ -559,6 +559,7 @@ namespace lfs::training {
         lfs::core::Tensor behind_distrust_rows;
         lfs::core::Tensor behind_step_front_rows;
         lfs::core::Tensor behind_step_back_rows;
+        lfs::core::Tensor behind_step_confirm_rows;
         lfs::core::Tensor edge_score_scratch;
         lfs::core::Tensor edge_weight_map;
         lfs::core::Tensor fused_scale_reg_loss_gpu;

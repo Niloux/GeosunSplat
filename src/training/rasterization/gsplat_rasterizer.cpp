@@ -1127,7 +1127,9 @@ namespace lfs::training {
         const core::Tensor& behind_surface_weight,
         const core::Tensor& behind_distrust,
         core::Tensor behind_step_front,
-        core::Tensor behind_step_back) {
+        core::Tensor behind_step_back,
+        const core::Tensor& prior_surface_depth,
+        core::Tensor behind_step_confirm) {
 
         // Get arena for temporary allocations
         auto& arena = core::GlobalArenaManager::instance().get_arena();
@@ -1152,8 +1154,10 @@ namespace lfs::training {
                  {static_cast<const core::Tensor*>(&grad_image), &grad_alpha, &grad_depth, &grad_normal, &grad_depth_sq,
                   &grad_median_depth, &free_space_limit, &free_space_weight, &grad_depth_value_only,
                   &behind_surface_limit, &behind_surface_weight, &behind_distrust,
+                  &prior_surface_depth,
                   static_cast<const core::Tensor*>(&behind_step_front),
-                  static_cast<const core::Tensor*>(&behind_step_back)}) {
+                  static_cast<const core::Tensor*>(&behind_step_back),
+                  static_cast<const core::Tensor*>(&behind_step_confirm)}) {
                 if (gradient->is_valid() && gradient->numel() > 0) {
                     gradient->sync_to_stream(stream);
                 }
@@ -1527,6 +1531,36 @@ namespace lfs::training {
                         core::pin_operands({&behind_step_back});
                         behind_step_back.set_stream(stream);
                         extra_depth.behind_step_back = behind_step_back.ptr<float>();
+                    }
+                }
+                if (prior_surface_depth.is_valid() && prior_surface_depth.numel() > 0) {
+                    LFS_ASSERT_MSG(prior_surface_depth.numel() == static_cast<size_t>(H) * W &&
+                                       prior_surface_depth.dtype() == core::DataType::Float32 &&
+                                       prior_surface_depth.is_contiguous() &&
+                                       prior_surface_depth.device() == core::Device::CUDA,
+                                   "GUT prior_surface_depth shape/dtype/device mismatch");
+                    core::pin_operands({&prior_surface_depth});
+                    extra_depth.prior_surface_depth = prior_surface_depth.ptr<float>();
+                }
+                if (behind_step_confirm.is_valid() && behind_step_confirm.numel() > 0) {
+                    LFS_ASSERT_MSG(behind_step_confirm.numel() >= N &&
+                                       behind_step_confirm.dtype() == core::DataType::Float32 &&
+                                       behind_step_confirm.is_contiguous() &&
+                                       behind_step_confirm.device() == core::Device::CUDA,
+                                   "GUT behind_step_confirm shape/dtype/device mismatch");
+                    core::pin_operands({&behind_step_confirm});
+                    behind_step_confirm.set_stream(stream);
+                    extra_depth.behind_step_confirm = behind_step_confirm.ptr<float>();
+                }
+                if (extra_depth.has_prior_depth() || extra_depth.has_behind_surface()) {
+                    const auto& crop_roi = optimizer.crop_roi_rows();
+                    if (crop_roi.is_valid() && crop_roi.numel() >= N &&
+                        crop_roi.dtype() == core::DataType::Bool &&
+                        crop_roi.is_contiguous() &&
+                        crop_roi.device() == core::Device::CUDA) {
+                        const_cast<core::Tensor&>(crop_roi).sync_to_stream(stream);
+                        core::pin_operands({&crop_roi});
+                        extra_depth.in_roi_mask = crop_roi.ptr<bool>();
                     }
                 }
             }

@@ -1341,6 +1341,7 @@ namespace lfs::training::kernels {
             float* __restrict__ free_space_weight_out,
             float* __restrict__ behind_limit_out,
             float* __restrict__ behind_weight_out,
+            float* __restrict__ prior_depth_out,
             const uint8_t* __restrict__ solid_mask_u8,
             const float* __restrict__ solid_mask_f32,
             const bool solid_mask_is_band,
@@ -1361,13 +1362,18 @@ namespace lfs::training::kernels {
             float weight_out = 0.0f;
             float bk_limit_out = 0.0f;
             float bk_weight_out = 0.0f;
+            float prior_out = 0.0f;
             const int x = static_cast<int>(idx % width);
             const int y = static_cast<int>(idx / width);
             const float w = load_pixel_weight<Weighted>(pixel_weight, idx);
             const bool build_free = (free_space_limit_out != nullptr && free_space_weight_out != nullptr && base_weight > 0.0f);
             const bool build_behind = (behind_limit_out != nullptr && behind_weight_out != nullptr && behind_base_weight > 0.0f);
-            if (w > 0.0f && a > 0.0f && (build_free || build_behind) &&
-                x >= 2 && x + 2 < width && y >= 2 && y + 2 < height) {
+            const bool build_prior = (prior_depth_out != nullptr);
+            if (w > 0.0f && a > 0.0f && (build_free || build_behind || build_prior)) {
+                float ray_len = 1.0f;
+                if constexpr (HasRayGrid) {
+                    ray_len = ray_grid.ray_length(x, y);
+                }
                 const auto load_med_ray = [&](const int nx, const int ny, float& out) -> bool {
                     if (!median_depth) {
                         return false;
@@ -1388,8 +1394,8 @@ namespace lfs::training::kernels {
                 float d_med = 0.0f;
                 const bool has_d_med = load_med_ray(x, y, d_med);
                 bool solid_ok = true;
-                if (build_behind) {
-                    bool keep_ok = true;
+                bool keep_ok = true;
+                if (build_behind || build_prior) {
                     if (solid_mask_f32 != nullptr) {
                         const float m = solid_mask_f32[idx];
                         solid_ok = m > kMaskSolidMin;
@@ -1402,100 +1408,121 @@ namespace lfs::training::kernels {
                     if (solid_override_u8 != nullptr) {
                         solid_ok = (solid_override_u8[idx] != 0u);
                     }
-                    if (keep_ok && (median_depth == nullptr || has_d_med)) {
-                        bk_limit_out = -1.0f;
-                    }
                 }
-                float d_min = 1.0e30f;
-                float d_max = 0.0f;
-                bool all_valid = true;
-                for (int dy = -2; dy <= 2 && all_valid; ++dy) {
-                    const int ny = y + dy;
-                    for (int dx = -2; dx <= 2; ++dx) {
-                        const float tn = target_depth[static_cast<size_t>(ny) * width + (x + dx)];
-                        if (!(tn >= kMetricMinTargetCode) || !isfinite(tn)) {
-                            all_valid = false;
-                            break;
-                        }
-                        const float dn = a * tn + b;
-                        if (!(dn >= kMetricMinTargetDepth) || !isfinite(dn)) {
-                            all_valid = false;
-                            break;
-                        }
-                        d_min = fminf(d_min, dn);
-                        d_max = fmaxf(d_max, dn);
-                    }
-                }
-                if (all_valid) {
-                    float ray_len = 1.0f;
-                    if constexpr (HasRayGrid) {
-                        ray_len = ray_grid.ray_length(x, y);
-                    }
-                    if (build_free) {
-                        float d_ref = d_min;
-                        bool gross_air_violation = false;
-                        if (median_depth) {
-                            const auto is_gross_depth_gap = [&](const float dm) -> bool {
-                                const float gap = d_min - dm;
-                                return (dm < kFreeSpaceGrossRelRatio * d_min && gap > kFreeSpaceGrossAbsGapM) ||
-                                       (dm < kFreeSpaceMacroRelRatio * d_min && gap > kFreeSpaceMacroAbsGapM);
-                            };
-                            const auto is_gross_violation = [&](const int nx, const int ny) -> bool {
-                                float dm = 0.0f;
-                                return load_med_ray(nx, ny, dm) && is_gross_depth_gap(dm);
-                            };
-                            const bool smooth_patch = (d_max - d_min) <= kFreeSpaceSmoothPatchRel * d_min;
-                            if (has_d_med && smooth_patch && is_gross_depth_gap(d_med) &&
-                                x >= kFreeSpaceCrossRadius && x + kFreeSpaceCrossRadius < width &&
-                                y >= kFreeSpaceCrossRadius && y + kFreeSpaceCrossRadius < height) {
-                                gross_air_violation =
-                                    is_gross_violation(x - kFreeSpaceCrossRadius, y) &&
-                                    is_gross_violation(x + kFreeSpaceCrossRadius, y) &&
-                                    is_gross_violation(x, y - kFreeSpaceCrossRadius) &&
-                                    is_gross_violation(x, y + kFreeSpaceCrossRadius);
-                            }
-                        }
-                        float d_free = 0.0f;
-                        float w_scale = 1.0f;
-                        if (gross_air_violation) {
-                            d_free = d_min - fmaxf(kFreeSpaceGrossAbsMarginM, kFreeSpaceGrossRelMargin * d_min);
-                            w_scale = kFreeSpaceGrossWeightScale;
-                        } else {
-                            if (has_d_med) {
-                                d_ref = fminf(d_ref, d_med);
-                            }
-                            d_free = d_ref - fmaxf(kFreeSpaceAbsMarginM, kFreeSpaceRelMargin * d_ref);
-                        }
-                        if constexpr (HasRayGrid) {
-                            if (ray_len > 0.0f) {
-                                d_free /= ray_len;
-                            }
-                        }
-                        if (d_free > kFreeSpaceMinLimitM) {
-                            limit_out = d_free;
-                            weight_out = base_weight * w * w_scale;
-                        }
-                    }
-                    if (build_behind) {
-                        const bool behind_smooth = (d_max - d_min) <= kBehindSmoothPatchRel * d_min;
-                        const bool med_ok =
-                            (median_depth == nullptr) ||
-                            (has_d_med && d_med <= d_max + fmaxf(kBehindMedGlassAbsM, kBehindMedGlassRel * d_max));
-                        if (solid_ok && behind_smooth && med_ok) {
-                            const float d_med_capped =
-                                has_d_med
-                                    ? fminf(d_med, d_max + fmaxf(kBehindMedRefClampAbsM, kBehindMedRefClampRel * d_max))
-                                    : d_max;
-                            const float d_ref = fmaxf(d_max, d_med_capped);
-                            float d_back = d_ref + fmaxf(kBehindAbsMarginM, kBehindRelMargin * d_ref);
+                if (build_prior && keep_ok) {
+                    const float tc = target_depth[idx];
+                    if (tc >= kMetricMinTargetCode && isfinite(tc)) {
+                        float dc = a * tc + b;
+                        if (dc >= kMetricMinTargetDepth && isfinite(dc)) {
                             if constexpr (HasRayGrid) {
                                 if (ray_len > 0.0f) {
-                                    d_back /= ray_len;
+                                    dc /= ray_len;
                                 }
                             }
-                            if (d_back > kFreeSpaceMinLimitM) {
-                                bk_limit_out = d_back;
-                                bk_weight_out = behind_base_weight * w;
+                            if (dc > kFreeSpaceMinLimitM) {
+                                prior_out = solid_ok ? dc : -dc;
+                            }
+                        }
+                    }
+                }
+                if (build_behind && keep_ok && (median_depth == nullptr || has_d_med)) {
+                    bk_limit_out = -1.0f;
+                }
+                if ((build_free || build_behind) &&
+                    x >= 2 && x + 2 < width && y >= 2 && y + 2 < height) {
+                    float d_min = 1.0e30f;
+                    float d_max = 0.0f;
+                    bool all_valid = true;
+                    for (int dy = -2; dy <= 2 && all_valid; ++dy) {
+                        const int ny = y + dy;
+                        for (int dx = -2; dx <= 2; ++dx) {
+                            const float tn = target_depth[static_cast<size_t>(ny) * width + (x + dx)];
+                            if (!(tn >= kMetricMinTargetCode) || !isfinite(tn)) {
+                                all_valid = false;
+                                break;
+                            }
+                            const float dn = a * tn + b;
+                            if (!(dn >= kMetricMinTargetDepth) || !isfinite(dn)) {
+                                all_valid = false;
+                                break;
+                            }
+                            d_min = fminf(d_min, dn);
+                            d_max = fmaxf(d_max, dn);
+                        }
+                    }
+                    if (all_valid) {
+                        if (build_free) {
+                            float d_ref = d_min;
+                            bool gross_air_violation = false;
+                            if (median_depth) {
+                                const auto is_gross_depth_gap = [&](const float dm) -> bool {
+                                    const float gap = d_min - dm;
+                                    return (dm < kFreeSpaceGrossRelRatio * d_min && gap > kFreeSpaceGrossAbsGapM) ||
+                                           (dm < kFreeSpaceMacroRelRatio * d_min && gap > kFreeSpaceMacroAbsGapM);
+                                };
+                                const auto is_gross_violation = [&](const int nx, const int ny) -> bool {
+                                    float dm = 0.0f;
+                                    return load_med_ray(nx, ny, dm) && is_gross_depth_gap(dm);
+                                };
+                                const bool smooth_patch = (d_max - d_min) <= kFreeSpaceSmoothPatchRel * d_min;
+                                if (has_d_med && smooth_patch && is_gross_depth_gap(d_med) &&
+                                    x >= kFreeSpaceCrossRadius && x + kFreeSpaceCrossRadius < width &&
+                                    y >= kFreeSpaceCrossRadius && y + kFreeSpaceCrossRadius < height) {
+                                    gross_air_violation =
+                                        is_gross_violation(x - kFreeSpaceCrossRadius, y) &&
+                                        is_gross_violation(x + kFreeSpaceCrossRadius, y) &&
+                                        is_gross_violation(x, y - kFreeSpaceCrossRadius) &&
+                                        is_gross_violation(x, y + kFreeSpaceCrossRadius);
+                                }
+                            }
+                            float d_free = 0.0f;
+                            float w_scale = 1.0f;
+                            if (gross_air_violation) {
+                                d_free = d_min - fmaxf(kFreeSpaceGrossAbsMarginM, kFreeSpaceGrossRelMargin * d_min);
+                                w_scale = kFreeSpaceGrossWeightScale;
+                            } else {
+                                if (has_d_med) {
+                                    d_ref = fminf(d_ref, d_med);
+                                }
+                                d_free = d_ref - fmaxf(kFreeSpaceAbsMarginM, kFreeSpaceRelMargin * d_ref);
+                            }
+                            if constexpr (HasRayGrid) {
+                                if (ray_len > 0.0f) {
+                                    d_free /= ray_len;
+                                }
+                            }
+                            if (d_free > kFreeSpaceMinLimitM) {
+                                limit_out = d_free;
+                                weight_out = base_weight * w * w_scale;
+                            }
+                        }
+                        if (build_behind) {
+                            const bool behind_smooth = (d_max - d_min) <= kBehindSmoothPatchRel * d_min;
+                            const float med_glass_limit =
+                                d_max + fmaxf(kBehindMedGlassAbsM, kBehindMedGlassRel * d_max);
+                            const bool med_ok =
+                                (median_depth == nullptr) ||
+                                (has_d_med && d_med <= med_glass_limit);
+                            if (solid_ok && behind_smooth && has_d_med && !med_ok) {
+                                // Channel A sentinel: locally smooth SOLID prior bridged over see-through glass / wire mesh.
+                                // Never emitted on mask==192 (Transition Keep volumetric canopy).
+                                bk_limit_out = -2.0f;
+                            } else if (solid_ok && behind_smooth && med_ok) {
+                                const float d_med_capped =
+                                    has_d_med
+                                        ? fminf(d_med, d_max + fmaxf(kBehindMedRefClampAbsM, kBehindMedRefClampRel * d_max))
+                                        : d_max;
+                                const float d_ref = fmaxf(d_max, d_med_capped);
+                                float d_back = d_ref + fmaxf(kBehindAbsMarginM, kBehindRelMargin * d_ref);
+                                if constexpr (HasRayGrid) {
+                                    if (ray_len > 0.0f) {
+                                        d_back /= ray_len;
+                                    }
+                                }
+                                if (d_back > kFreeSpaceMinLimitM) {
+                                    bk_limit_out = d_back;
+                                    bk_weight_out = behind_base_weight * w;
+                                }
                             }
                         }
                     }
@@ -1512,6 +1539,9 @@ namespace lfs::training::kernels {
             }
             if (behind_weight_out != nullptr) {
                 behind_weight_out[idx] = bk_weight_out;
+            }
+            if (prior_depth_out != nullptr) {
+                prior_depth_out[idx] = prior_out;
             }
         }
     } // namespace
@@ -1696,7 +1726,8 @@ namespace lfs::training::kernels {
         const uint8_t* solid_mask_u8,
         const float* solid_mask_f32,
         const bool solid_mask_is_band,
-        const uint8_t* solid_override_u8) {
+        const uint8_t* solid_override_u8,
+        float* prior_depth_out) {
         stream = resolve_stream(stream);
         const size_t num_pixels = static_cast<size_t>(width) * height;
         if (num_pixels == 0) {
@@ -1710,29 +1741,29 @@ namespace lfs::training::kernels {
             if (ray_grid) {
                 build_free_space_map_kernel<true, true><<<blocks, kThreadsPerBlock, 0, stream>>>(
                     target_depth, pixel_weight, median_depth, free_space_limit_out, free_space_weight_out,
-                    behind_limit_out, behind_weight_out, solid_mask_u8, solid_mask_f32, solid_mask_is_band,
-                    solid_override_u8, width, height, anchor_scale, anchor_shift, base_weight,
-                    behind_base_weight, grid);
+                    behind_limit_out, behind_weight_out, prior_depth_out, solid_mask_u8, solid_mask_f32,
+                    solid_mask_is_band, solid_override_u8, width, height, anchor_scale, anchor_shift,
+                    base_weight, behind_base_weight, grid);
             } else {
                 build_free_space_map_kernel<true, false><<<blocks, kThreadsPerBlock, 0, stream>>>(
                     target_depth, pixel_weight, median_depth, free_space_limit_out, free_space_weight_out,
-                    behind_limit_out, behind_weight_out, solid_mask_u8, solid_mask_f32, solid_mask_is_band,
-                    solid_override_u8, width, height, anchor_scale, anchor_shift, base_weight,
-                    behind_base_weight, grid);
+                    behind_limit_out, behind_weight_out, prior_depth_out, solid_mask_u8, solid_mask_f32,
+                    solid_mask_is_band, solid_override_u8, width, height, anchor_scale, anchor_shift,
+                    base_weight, behind_base_weight, grid);
             }
         } else {
             if (ray_grid) {
                 build_free_space_map_kernel<false, true><<<blocks, kThreadsPerBlock, 0, stream>>>(
                     target_depth, nullptr, median_depth, free_space_limit_out, free_space_weight_out,
-                    behind_limit_out, behind_weight_out, solid_mask_u8, solid_mask_f32, solid_mask_is_band,
-                    solid_override_u8, width, height, anchor_scale, anchor_shift, base_weight,
-                    behind_base_weight, grid);
+                    behind_limit_out, behind_weight_out, prior_depth_out, solid_mask_u8, solid_mask_f32,
+                    solid_mask_is_band, solid_override_u8, width, height, anchor_scale, anchor_shift,
+                    base_weight, behind_base_weight, grid);
             } else {
                 build_free_space_map_kernel<false, false><<<blocks, kThreadsPerBlock, 0, stream>>>(
                     target_depth, nullptr, median_depth, free_space_limit_out, free_space_weight_out,
-                    behind_limit_out, behind_weight_out, solid_mask_u8, solid_mask_f32, solid_mask_is_band,
-                    solid_override_u8, width, height, anchor_scale, anchor_shift, base_weight,
-                    behind_base_weight, grid);
+                    behind_limit_out, behind_weight_out, prior_depth_out, solid_mask_u8, solid_mask_f32,
+                    solid_mask_is_band, solid_override_u8, width, height, anchor_scale, anchor_shift,
+                    base_weight, behind_base_weight, grid);
             }
         }
         LFS_CUDA_LAUNCH_CHECK(stream, "training.build_free_space_map");

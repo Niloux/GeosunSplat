@@ -914,8 +914,10 @@ namespace lfs::training {
             account_tensor("behind.front_ema", _behind_front_ema);
             account_tensor("behind.back_ema", _behind_back_ema);
             account_tensor("behind.obs_ema", _behind_obs_ema);
+            account_tensor("behind.front_confirm", _behind_front_confirm);
             account_tensor("behind.step_front", _step_behind_front);
             account_tensor("behind.step_back", _step_behind_back);
+            account_tensor("behind.step_confirm", _step_behind_confirm);
 
             _strategy_required_peak_bytes =
                 std::max(_strategy_required_peak_bytes, strategy_required);
@@ -1027,8 +1029,10 @@ namespace lfs::training {
                 _behind_front_ema = {};
                 _behind_back_ema = {};
                 _behind_obs_ema = {};
+                _behind_front_confirm = {};
                 _step_behind_front = {};
                 _step_behind_back = {};
+                _step_behind_confirm = {};
             }
             _precomputed_edge_scores = Tensor();
             _edge_precompute_valid = false;
@@ -1083,8 +1087,10 @@ namespace lfs::training {
                     _behind_front_ema = {};
                     _behind_back_ema = {};
                     _behind_obs_ema = {};
+                    _behind_front_confirm = {};
                     _step_behind_front = {};
                     _step_behind_back = {};
+                    _step_behind_confirm = {};
                 }
             }
             // Still honor a late degree schedule after topology freeze (no-op
@@ -1149,7 +1155,8 @@ namespace lfs::training {
                            &_exchange_view_count, &_exchange_window_views, &_far_field_mask,
                            &_ray_depth_state, &_blend_peak, &_step_blend_peak, &_renders,
                            &_behind_distrust, &_behind_front_ema, &_behind_back_ema, &_behind_obs_ema,
-                           &_step_behind_front, &_step_behind_back}) {
+                           &_behind_front_confirm, &_step_behind_front, &_step_behind_back,
+                           &_step_behind_confirm}) {
             visit(*rows);
         }
     }
@@ -1202,10 +1209,18 @@ namespace lfs::training {
                 ghost_due && !ghost_unconditional && peak_rows_on() &&
                 _blend_peak.is_valid() && _blend_peak.numel() == n &&
                 _renders.is_valid() && _renders.numel() == n;
+            const bool has_mature_birth =
+                _exchange_birth.is_valid() && _exchange_birth.numel() == n &&
+                _exchange_windows > exchange_warmup_windows();
+            const float mature_birth_cutoff =
+                has_mature_birth ? static_cast<float>(_exchange_windows - exchange_warmup_windows()) : 0.0f;
             if (ghost_by_peak) {
                 flush_blend_peak_scale();
                 _blend_peak.sync_to_stream(cur_stream);
                 _renders.sync_to_stream(cur_stream);
+                if (has_mature_birth) {
+                    _exchange_birth.sync_to_stream(cur_stream);
+                }
             }
             raw_opacities.sync_to_stream(cur_stream);
             rotations.sync_to_stream(cur_stream);
@@ -1242,7 +1257,9 @@ namespace lfs::training {
                 MRNF_GHOST_MIN_RENDERS,
                 n,
                 prune_mask.ptr<bool>(),
-                cur_stream);
+                cur_stream,
+                has_mature_birth ? _exchange_birth.ptr<float>() : nullptr,
+                mature_birth_cutoff);
 
             if (_camera_free_space_capsules.is_valid() &&
                 _camera_free_space_capsules.ndim() == 2 &&
@@ -1300,9 +1317,16 @@ namespace lfs::training {
                        _blend_peak.is_valid() && _blend_peak.numel() == n &&
                        _renders.is_valid() && _renders.numel() == n) {
                 flush_blend_peak_scale();
+                Tensor mature = (_renders >= MRNF_GHOST_MIN_RENDERS);
+                if (_exchange_birth.is_valid() && _exchange_birth.numel() == n &&
+                    _exchange_windows > exchange_warmup_windows()) {
+                    const float mature_birth_cutoff =
+                        static_cast<float>(_exchange_windows - exchange_warmup_windows());
+                    mature = mature.logical_or(_exchange_birth < mature_birth_cutoff);
+                }
                 const Tensor dead_ghost = (raw_opacities < MRNF_GHOST_RAW_OPACITY_THRESHOLD)
                                               .logical_and(_blend_peak < MRNF_GHOST_PEAK_THRESHOLD)
-                                              .logical_and(_renders >= MRNF_GHOST_MIN_RENDERS);
+                                              .logical_and(mature);
                 prune_mask = prune_mask.logical_or(dead_ghost);
             }
         }
@@ -1573,7 +1597,8 @@ namespace lfs::training {
         // A freed slot starts its peak rows afresh for the child that fills it.
         for (auto* rows : {&_blend_peak, &_step_blend_peak, &_renders, &_splat_data->_max_screen_share,
                            &_behind_distrust, &_behind_front_ema, &_behind_back_ema, &_behind_obs_ema,
-                           &_step_behind_front, &_step_behind_back}) {
+                           &_behind_front_confirm, &_step_behind_front, &_step_behind_back,
+                           &_step_behind_confirm}) {
             if (rows->is_valid() && rows->numel() == static_cast<size_t>(_splat_data->size()))
                 rows->index_put_(indices, Tensor::zeros({static_cast<size_t>(indices.numel())}, rows->device(), rows->dtype()));
         }
@@ -2845,7 +2870,8 @@ namespace lfs::training {
         flush_blend_peak_scale();
         for (auto* rows : {&_blend_peak, &_step_blend_peak, &_renders,
                            &_behind_distrust, &_behind_front_ema, &_behind_back_ema, &_behind_obs_ema,
-                           &_step_behind_front, &_step_behind_back}) {
+                           &_behind_front_confirm, &_step_behind_front, &_step_behind_back,
+                           &_step_behind_confirm}) {
             if (rows->is_valid() && rows->numel() == old_size)
                 compact(*rows);
             else
@@ -3659,7 +3685,7 @@ namespace lfs::training {
         constexpr uint32_t LFS_VERSION = 3;
         constexpr uint32_t LFS_MAX_VERSION = 4;
         // Later versions may append fields; a reader takes the ones it knows.
-        constexpr uint32_t TRAILING_STATE_VERSION = 3;
+        constexpr uint32_t TRAILING_STATE_VERSION = 4;
     } // namespace
 
     void MRNF::serialize(std::ostream& os) const {
@@ -3710,7 +3736,7 @@ namespace lfs::training {
         if (version >= 2)
             read_cycle_stats_state(is);
         if (version >= 3)
-            read_behind_state(is);
+            read_behind_state(is, version);
     }
 
     void MRNF::write_peak_state(std::ostream& os) const {
@@ -3869,9 +3895,10 @@ namespace lfs::training {
         write_vector(_behind_front_ema);
         write_vector(_behind_back_ema);
         write_vector(_behind_obs_ema);
+        write_vector(_behind_front_confirm);
     }
 
-    void MRNF::read_behind_state(std::istream& is) {
+    void MRNF::read_behind_state(std::istream& is, const uint32_t trailing_version) {
         const size_t model_size = _splat_data ? static_cast<size_t>(_splat_data->size()) : 0;
         const auto read_vector = [&](const char* label) -> lfs::core::Tensor {
             uint8_t present = 0;
@@ -3893,6 +3920,10 @@ namespace lfs::training {
         auto front_ema = read_vector("behind_front_ema");
         auto back_ema = read_vector("behind_back_ema");
         auto obs_ema = read_vector("behind_obs_ema");
+        lfs::core::Tensor front_confirm;
+        if (trailing_version >= 4) {
+            front_confirm = read_vector("behind_front_confirm");
+        }
 
         if (!_splat_data || model_size == 0 || !_params || !_params->gut ||
             _splat_data->means().device() != lfs::core::Device::CUDA) {
@@ -3911,10 +3942,18 @@ namespace lfs::training {
             place_vec(_behind_front_ema, front_ema);
             place_vec(_behind_back_ema, back_ema);
             place_vec(_behind_obs_ema, obs_ema);
+            if (front_confirm.is_valid()) {
+                place_vec(_behind_front_confirm, front_confirm);
+            } else {
+                reset_vector_buffer(_behind_front_confirm, model_size, dev, capacity);
+                _behind_front_confirm.zero_();
+            }
             reset_vector_buffer(_step_behind_front, model_size, dev, capacity);
             _step_behind_front.zero_();
             reset_vector_buffer(_step_behind_back, model_size, dev, capacity);
             _step_behind_back.zero_();
+            reset_vector_buffer(_step_behind_confirm, model_size, dev, capacity);
+            _step_behind_confirm.zero_();
         }
     }
 
@@ -3928,8 +3967,10 @@ namespace lfs::training {
         _behind_front_ema = lfs::core::Tensor();
         _behind_back_ema = lfs::core::Tensor();
         _behind_obs_ema = lfs::core::Tensor();
+        _behind_front_confirm = lfs::core::Tensor();
         _step_behind_front = lfs::core::Tensor();
         _step_behind_back = lfs::core::Tensor();
+        _step_behind_confirm = lfs::core::Tensor();
         _blend_peak_scale = 1.0;
         _retire_first_iter = -1;
         _edge_view_scores_clean = false;
@@ -4078,8 +4119,10 @@ namespace lfs::training {
         std::swap(_behind_front_ema, source._behind_front_ema);
         std::swap(_behind_back_ema, source._behind_back_ema);
         std::swap(_behind_obs_ema, source._behind_obs_ema);
+        std::swap(_behind_front_confirm, source._behind_front_confirm);
         std::swap(_step_behind_front, source._step_behind_front);
         std::swap(_step_behind_back, source._step_behind_back);
+        std::swap(_step_behind_confirm, source._step_behind_confirm);
         std::swap(_blend_peak_scale, source._blend_peak_scale);
         std::swap(_retire_first_iter, source._retire_first_iter);
         std::swap(_precomputed_edge_scores, source._precomputed_edge_scores);
@@ -4132,8 +4175,10 @@ namespace lfs::training {
             _behind_front_ema = {};
             _behind_back_ema = {};
             _behind_obs_ema = {};
+            _behind_front_confirm = {};
             _step_behind_front = {};
             _step_behind_back = {};
+            _step_behind_confirm = {};
             _retire_first_iter = -1;
         }
         if (_splat_data && (support_changed || renderer_changed)) {

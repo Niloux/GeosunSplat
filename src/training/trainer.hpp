@@ -10,6 +10,7 @@
 #include "components/camera_veiling_glare.hpp"
 #include "components/capture_sessions.hpp"
 #include "components/corner_wedges.hpp"
+#include "components/grazing_surfel_prior.hpp"
 #include "components/popspa_controller.hpp"
 #include "components/ppisp.hpp"
 #include "components/ppisp_controller_pool.hpp"
@@ -807,6 +808,7 @@ namespace lfs::training {
         core::Tensor free_space_weight_;
         core::Tensor behind_surface_limit_;
         core::Tensor behind_surface_weight_;
+        core::Tensor prior_surface_depth_;
         core::Tensor normal_consistency_scalar_;
         core::Tensor normal_consistency_partials_;
         core::Tensor normal_prior_depth_scalar_;
@@ -869,6 +871,10 @@ namespace lfs::training {
         core::Tensor densification_error_map_;
         core::Tensor gut_view_compensation_;
         core::Tensor gut_sky_nullspace_eligible_;
+        std::unique_ptr<GrazingSurfelPrior> grazing_surfel_prior_;
+        int grazing_surfel_start_iter_ = 0;
+        int grazing_surfel_last_count_iter_ = -1;
+        bool grazing_surfel_logged_active_ = false;
 
         // Reusable buffer for Sobel edge map (lfs edge-importance densification)
         core::Tensor edge_map_buffer_;

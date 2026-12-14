@@ -322,7 +322,8 @@ namespace lfs::training::mrnf_strategy {
         void* stream = nullptr);
 
     // Multi-view behind-surface continuous blend-mass evidence tracking:
-    // Accumulates front (depth <= bk_lim) vs behind (depth > bk_lim) blend-weight sums per view,
+    // Accumulates front (depth <= bk_lim) vs behind (depth > bk_lim) blend-weight sums per view
+    // plus unoccluded depth-matched front-surface confirmations (step_confirm / front_confirm),
     // maintains decayed EMAs + view-maturity obs_ema, and computes confidence distrust in [0, 1].
     void launch_behind_evidence_update(
         float* step_front,
@@ -335,7 +336,9 @@ namespace lfs::training::mrnf_strategy {
         float back_decay,
         float obs_decay,
         size_t N,
-        void* stream = nullptr);
+        void* stream = nullptr,
+        float* step_confirm = nullptr,
+        float* front_confirm = nullptr);
 
     void launch_behind_evidence_update_sparse(
         float* step_front,
@@ -350,7 +353,9 @@ namespace lfs::training::mrnf_strategy {
         size_t N,
         const int32_t* vis_gids,
         size_t vis_count,
-        void* stream = nullptr);
+        void* stream = nullptr,
+        float* step_confirm = nullptr,
+        float* front_confirm = nullptr);
 
     // Keep covered. A row's reach: for a row rendered at least grace times, clamp(peak / max(sigmoid(raw
     // opacity), 1e-6), 0, 1), the share of its opacity that reached a photo in its best recent view; 1 for the
@@ -412,7 +417,9 @@ namespace lfs::training::mrnf_strategy {
         float ghost_min_renders,
         size_t N,
         bool* prune_mask_out,
-        void* stream = nullptr);
+        void* stream = nullptr,
+        const float* exchange_birth = nullptr,
+        float mature_birth_cutoff = 0.0f);
 
     void launch_mark_camera_free_space_prune(
         const float* means,

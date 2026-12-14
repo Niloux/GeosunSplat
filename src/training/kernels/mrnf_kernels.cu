@@ -1084,6 +1084,8 @@ namespace lfs::training::mrnf_strategy {
         const float ghost_raw_opacity_thresh,
         const float ghost_peak_thresh,
         const float ghost_min_renders,
+        const float* __restrict__ exchange_birth,
+        const float mature_birth_cutoff,
         const size_t N,
         bool* __restrict__ prune_mask_out) {
         const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -1109,7 +1111,10 @@ namespace lfs::training::mrnf_strategy {
         if (!prune && prune_ghost_unconditional) {
             prune = (op < ghost_raw_opacity_thresh);
         } else if (!prune && prune_ghost_by_peak && op < ghost_raw_opacity_thresh) {
-            prune = (blend_peak[i] < ghost_peak_thresh) && (renders[i] >= ghost_min_renders);
+            const bool mature =
+                (renders[i] >= ghost_min_renders) ||
+                (exchange_birth != nullptr && exchange_birth[i] < mature_birth_cutoff);
+            prune = (blend_peak[i] < ghost_peak_thresh) && mature;
         }
         prune_mask_out[i] = prune;
     }
@@ -1132,7 +1137,9 @@ namespace lfs::training::mrnf_strategy {
         const float ghost_min_renders,
         const size_t N,
         bool* prune_mask_out,
-        void* stream) {
+        void* stream,
+        const float* exchange_birth,
+        const float mature_birth_cutoff) {
         if (N == 0)
             return;
         LFS_ASSERT(raw_opacities != nullptr && rotation_raw != nullptr && log_scales != nullptr &&
@@ -1149,6 +1156,7 @@ namespace lfs::training::mrnf_strategy {
             raw_opacity_thresh, log_min_scale_thresh,
             prune_ghost_unconditional, prune_ghost_by_peak,
             ghost_raw_opacity_thresh, ghost_peak_thresh, ghost_min_renders,
+            exchange_birth, mature_birth_cutoff,
             N, prune_mask_out);
         LFS_CUDA_LAUNCH_CHECK(s, "training.mrnf.build_prune_mask");
     }

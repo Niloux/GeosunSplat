@@ -300,9 +300,11 @@ namespace lfs::training::mrnf_strategy {
     __device__ __forceinline__ void apply_behind_evidence_row(
         float* __restrict__ step_front,
         float* __restrict__ step_back,
+        float* __restrict__ step_confirm,
         float* __restrict__ front_ema,
         float* __restrict__ back_ema,
         float* __restrict__ obs_ema,
+        float* __restrict__ front_confirm,
         float* __restrict__ distrust,
         const float front_decay,
         const float back_decay,
@@ -310,35 +312,62 @@ namespace lfs::training::mrnf_strategy {
         const size_t g) {
         const float sf = step_front[g];
         const float sb = step_back[g];
-        if (sf == 0.0f && sb == 0.0f)
+        const float sc = (step_confirm != nullptr) ? step_confirm[g] : 0.0f;
+        if (sf == 0.0f && sb == 0.0f && sc == 0.0f)
             return;
         step_front[g] = 0.0f;
         step_back[g] = 0.0f;
+        if (step_confirm != nullptr)
+            step_confirm[g] = 0.0f;
+
+        float fc = 0.0f;
+        if (front_confirm != nullptr) {
+            constexpr float kFrontConfirmMinStepMass = 0.08f;
+            constexpr float kFrontConfirmMax = 12.0f;
+            constexpr float kFrontConfirmBackDecay = 0.015f;
+            constexpr float kFrontConfirmMinDecayBackMass = 0.01f;
+            fc = front_confirm[g];
+            if (sc >= kFrontConfirmMinStepMass && sc >= sb && isfinite(sc)) {
+                fc = fminf(fc + 1.0f, kFrontConfirmMax);
+            } else if (sb >= kFrontConfirmMinDecayBackMass && isfinite(sb)) {
+                const float decay_w = fminf(sb * 10.0f, 1.0f);
+                fc = fmaxf(0.0f, fc - kFrontConfirmBackDecay * decay_w);
+            }
+            front_confirm[g] = fc;
+        }
+
         const float stot = sf + sb;
-        if (!(stot > 1e-4f) || !isfinite(stot))
-            return;
-        const float mf = log1pf(fmaxf(sf, 0.0f));
-        const float mb = log1pf(fmaxf(sb, 0.0f));
-        const float fe = front_decay * front_ema[g] + (1.0f - front_decay) * mf;
-        const float be = back_decay * back_ema[g] + (1.0f - back_decay) * mb;
-        const float obs_w = fminf(stot * (1.0f / 0.05f), 1.0f);
-        const float oe = obs_ema[g] + (1.0f - obs_decay) * obs_w * (1.0f - obs_ema[g]);
-        front_ema[g] = fe;
-        back_ema[g] = be;
-        obs_ema[g] = oe;
+        float fe = front_ema[g];
+        float be = back_ema[g];
+        float oe = obs_ema[g];
+        if (stot > 1e-4f && isfinite(stot)) {
+            const float mf = log1pf(fmaxf(sf, 0.0f));
+            const float mb = log1pf(fmaxf(sb, 0.0f));
+            fe = front_decay * fe + (1.0f - front_decay) * mf;
+            be = back_decay * be + (1.0f - back_decay) * mb;
+            const float obs_w = fminf(stot * (1.0f / 0.05f), 1.0f);
+            oe = oe + (1.0f - obs_decay) * obs_w * (1.0f - oe);
+            front_ema[g] = fe;
+            back_ema[g] = be;
+            obs_ema[g] = oe;
+        }
         const float denom = fe + be;
         const float back_ratio = (denom > 1e-8f) ? (be / denom) : 0.0f;
         const float ratio_gate = fminf(fmaxf((back_ratio - 0.70f) * (1.0f / 0.22f), 0.0f), 1.0f);
         const float mature_gate = fminf(fmaxf((oe - 0.35f) * (1.0f / 0.45f), 0.0f), 1.0f);
-        distrust[g] = ratio_gate * mature_gate;
+        const float confirm_veto =
+            (front_confirm != nullptr) ? fminf(fmaxf(2.0f - fc, 0.0f), 1.0f) : 1.0f;
+        distrust[g] = ratio_gate * mature_gate * confirm_veto;
     }
 
     __global__ void behind_evidence_update_kernel(
         float* __restrict__ step_front,
         float* __restrict__ step_back,
+        float* __restrict__ step_confirm,
         float* __restrict__ front_ema,
         float* __restrict__ back_ema,
         float* __restrict__ obs_ema,
+        float* __restrict__ front_confirm,
         float* __restrict__ distrust,
         const float front_decay,
         const float back_decay,
@@ -348,16 +377,18 @@ namespace lfs::training::mrnf_strategy {
         if (idx >= N)
             return;
         apply_behind_evidence_row(
-            step_front, step_back, front_ema, back_ema, obs_ema, distrust,
+            step_front, step_back, step_confirm, front_ema, back_ema, obs_ema, front_confirm, distrust,
             front_decay, back_decay, obs_decay, idx);
     }
 
     __global__ void behind_evidence_update_sparse_kernel(
         float* __restrict__ step_front,
         float* __restrict__ step_back,
+        float* __restrict__ step_confirm,
         float* __restrict__ front_ema,
         float* __restrict__ back_ema,
         float* __restrict__ obs_ema,
+        float* __restrict__ front_confirm,
         float* __restrict__ distrust,
         const float front_decay,
         const float back_decay,
@@ -371,7 +402,7 @@ namespace lfs::training::mrnf_strategy {
         const int32_t g = vis_gids[tid];
         if (g >= 0 && static_cast<size_t>(g) < N) {
             apply_behind_evidence_row(
-                step_front, step_back, front_ema, back_ema, obs_ema, distrust,
+                step_front, step_back, step_confirm, front_ema, back_ema, obs_ema, front_confirm, distrust,
                 front_decay, back_decay, obs_decay, static_cast<size_t>(g));
         }
     }
@@ -409,14 +440,16 @@ namespace lfs::training::mrnf_strategy {
         const float back_decay,
         const float obs_decay,
         const size_t N,
-        void* stream) {
+        void* stream,
+        float* step_confirm,
+        float* front_confirm) {
         if (N == 0)
             return;
         constexpr int threads = 256;
         const int blocks = static_cast<int>((N + threads - 1) / threads);
         cudaStream_t s = resolve_stream(stream);
         behind_evidence_update_kernel<<<blocks, threads, 0, s>>>(
-            step_front, step_back, front_ema, back_ema, obs_ema, distrust,
+            step_front, step_back, step_confirm, front_ema, back_ema, obs_ema, front_confirm, distrust,
             front_decay, back_decay, obs_decay, N);
         LFS_CUDA_LAUNCH_CHECK(s, "training.mrnf.behind_evidence_update");
     }
@@ -434,14 +467,16 @@ namespace lfs::training::mrnf_strategy {
         const size_t N,
         const int32_t* vis_gids,
         const size_t vis_count,
-        void* stream) {
+        void* stream,
+        float* step_confirm,
+        float* front_confirm) {
         if (N == 0 || vis_count == 0)
             return;
         constexpr int threads = 256;
         const int blocks = static_cast<int>((vis_count + threads - 1) / threads);
         cudaStream_t s = resolve_stream(stream);
         behind_evidence_update_sparse_kernel<<<blocks, threads, 0, s>>>(
-            step_front, step_back, front_ema, back_ema, obs_ema, distrust,
+            step_front, step_back, step_confirm, front_ema, back_ema, obs_ema, front_confirm, distrust,
             front_decay, back_decay, obs_decay, N, vis_gids, vis_count);
         LFS_CUDA_LAUNCH_CHECK(s, "training.mrnf.behind_evidence_update_sparse");
     }

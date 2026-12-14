@@ -189,7 +189,9 @@ namespace lfs::training::kernels {
     // clamped by optional rendered median_depth so solid surfaces closer than a deep-biased prior
     // are never eroded) and suppression weight, masking out any pixel whose 5x5 neighborhood
     // touches invalid target. Optionally emits symmetric behind-surface occlusion limits/weights
-    // gated by strict 5x5 surface smoothness and Solid Keep (>224) mask pixels.
+    // gated by strict 5x5 surface smoothness and Solid Keep (>224) mask pixels (-2.0 for !med_ok
+    // see-through/glass, -1.0 for !smooth or 192 transition), and per-pixel Keep (192+255) metric
+    // prior surface depth in ray-parameter units (prior_depth_out).
     void launch_build_free_space_map(
         const float* target_depth,
         int width,
@@ -209,6 +211,7 @@ namespace lfs::training::kernels {
         const uint8_t* solid_mask_u8 = nullptr,
         const float* solid_mask_f32 = nullptr,
         bool solid_mask_is_band = false,
-        const uint8_t* solid_override_u8 = nullptr);
+        const uint8_t* solid_override_u8 = nullptr,
+        float* prior_depth_out = nullptr);
 
 } // namespace lfs::training::kernels
