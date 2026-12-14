@@ -398,7 +398,7 @@ namespace lfs::app {
             "  --view-stride N            fuse every Nth view (default 1)\n"
             "  --color-stride N           vertex colors from every Nth view (default 2)\n"
             "  --simplify-error V         surface deviation allowed when reducing faces; 0 derives it\n"
-            "  --simplify-color-weight V  color weight against surface error (default 0.1)\n"
+            "  --simplify-color-weight V  color weight against surface error (default 0.2)\n"
             "  --no-simplify-seam-thinning   keep the simplify piece seams untouched\n"
             "  --no-reproject-vertex-colors  keep the fused vertex colors after simplifying\n"
             "  --spurious-edge-factor V   drop faces with edges over the 95th percentile times V;\n"
@@ -694,8 +694,9 @@ namespace lfs::app {
             params->resume_checkpoint = lfs::core::utf8_to_path(options.model);
             params->dataset.output_path = output_absolute.parent_path();
         } else {
+            // The model is handed in after parsing: the delivery build's restricted parser knows no --init.
             std::vector<std::string> training_args{
-                argv[0], "--headless", "--init", options.model,
+                argv[0], "--headless",
                 "-o", lfs::core::path_to_utf8(output_absolute.parent_path())};
             training_args.insert(training_args.end(), options.forwarded.begin(), options.forwarded.end());
             std::vector<const char*> training_argv;
@@ -712,6 +713,12 @@ namespace lfs::app {
                 return 1;
             }
             params = std::move(parsed->params);
+            const auto model_path = std::filesystem::absolute(lfs::core::utf8_to_path(options.model));
+            if (!lfs::core::native_fs::exists(model_path)) {
+                LOG_ERROR("The model file does not exist: {}", lfs::core::path_to_utf8(model_path));
+                return 1;
+            }
+            params->init_path = lfs::core::path_to_utf8(model_path);
         }
 
         params->mesh_settings = options.settings;

@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <bit>
 #include <cfloat>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <format>
@@ -201,13 +202,18 @@ namespace lfs::training {
         auto tiles = build_tile_chunks(base, texel_size, max_page, max_levels, finest_error, stop, tile_faces, tile_extent, vertex_gsd);
         // One level at a time: unwrapping already fills the machine with its own threads, and a level per tile run
         // together would have them compete, which on large tiles cost several times the time.
-        for (auto& tile : tiles) {
+        for (size_t t = 0; t < tiles.size(); ++t) {
+            auto& tile = tiles[t];
             float texel = tile.texel;
             for (size_t l = 0; l < tile.levels.size(); ++l) {
                 if (stop.stop_requested())
                     throw core::OperationCancelled();
                 compute_splat_mesh_normals(tile.levels[l]);
+                LOG_INFO("Mesh: tile {}/{} level {} of {}: unwrapping {} faces", t + 1, tiles.size(), l + 1, tile.levels.size(), tile.levels[l].faces.size());
+                const auto level_started = std::chrono::steady_clock::now();
                 unwrap_splat_mesh(tile.levels[l], texel, max_page, stop, 40'000, 1'000'000, tile.level_gsds[l], int(l));
+                LOG_INFO("Mesh: tile {}/{} level {}: unwrapped in {:.1f} s", t + 1, tiles.size(), l + 1,
+                         std::chrono::duration<double>(std::chrono::steady_clock::now() - level_started).count());
                 texel *= 2.f;
             }
         }
