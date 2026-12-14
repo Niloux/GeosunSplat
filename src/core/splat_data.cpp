@@ -2060,15 +2060,15 @@ namespace lfs::core {
         if (!_deleted.is_valid()) {
             return size();
         }
-        return size() - static_cast<unsigned long>(_deleted.sum_scalar());
+        return size() - static_cast<unsigned long>(_deleted.count_nonzero());
     }
 
     void SplatData::refresh_deleted_count() {
-        // sum_scalar() reduces + syncs, so this must run on the thread that owns the
+        // count_nonzero() reduces + syncs, so this must run on the thread that owns the
         // mask (the trainer), never the render thread. Re-deriving from the live mask
         // each call keeps the cache correct regardless of which path mutated _deleted.
         _deleted_count.store(
-            _deleted.is_valid() ? static_cast<std::size_t>(_deleted.sum_scalar()) : 0,
+            _deleted.is_valid() ? _deleted.count_nonzero() : 0,
             std::memory_order_relaxed);
     }
 
@@ -2212,20 +2212,24 @@ namespace lfs::core {
             return 0;
         }
 
-        const auto keep_mask = _deleted.logical_not();
-        const size_t new_size = static_cast<size_t>(keep_mask.sum_scalar());
+        // Use exact 64-bit count_nonzero() rather than FP32 sum_scalar(), which loses
+        // odd-integer precision above 2^24 (16,777,216) splats.
+        const size_t deleted_cnt = _deleted.count_nonzero();
 
         // Nothing to delete
-        if (new_size == old_size) {
+        if (deleted_cnt == 0) {
             clear_deleted();
             return 0;
         }
 
         // Would delete everything
-        if (new_size == 0) {
+        if (deleted_cnt >= old_size) {
             LOG_WARN("apply_deleted: would remove all gaussians, aborting");
             return 0;
         }
+
+        const size_t new_size = old_size - deleted_cnt;
+        const auto keep_mask = _deleted.logical_not();
 
         LOG_DEBUG("apply_deleted: filtering {} -> {} gaussians", old_size, new_size);
 
@@ -3045,7 +3049,7 @@ namespace lfs::core {
             if (deleted.is_valid()) {
                 auto deleted_bool = std::move(deleted).to(DataType::Bool);
                 result->_deleted_count.store(
-                    static_cast<size_t>(deleted_bool.sum_scalar()), std::memory_order_relaxed);
+                    deleted_bool.count_nonzero(), std::memory_order_relaxed);
                 result->_deleted = std::move(deleted_bool).cuda();
             }
             if (densification.is_valid() && densification.numel() > 0)
