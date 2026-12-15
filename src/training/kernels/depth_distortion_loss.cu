@@ -66,6 +66,7 @@ namespace lfs::training::kernels {
             const float* __restrict__ pixel_weight,
             const float* __restrict__ median_depth,
             const float* __restrict__ target_depth,
+            const float* __restrict__ behind_surface_limit,
             float* __restrict__ grad_s1,
             float* __restrict__ grad_s2,
             float* __restrict__ grad_alpha,
@@ -98,6 +99,10 @@ namespace lfs::training::kernels {
             const int x = static_cast<int>(idx % width);
             const int y = static_cast<int>(idx / width);
             if (target_depth_is_edge(target_depth, x, y, width, height, anchor_scale, anchor_shift)) {
+                return;
+            }
+            if (behind_surface_limit &&
+                behind_surface_limit[idx] < kDepthDistortionBehindGlassSentinel) {
                 return;
             }
 
@@ -152,7 +157,8 @@ namespace lfs::training::kernels {
         const float mean_median_weight,
         const float* target_depth,
         const float anchor_scale,
-        const float anchor_shift) {
+        const float anchor_shift,
+        const float* behind_surface_limit) {
         stream = resolve_stream(stream);
         const size_t num_pixels = static_cast<size_t>(width) * height;
         if (num_pixels == 0) {
@@ -165,6 +171,7 @@ namespace lfs::training::kernels {
             pixel_weight,
             median_depth,
             target_depth,
+            behind_surface_limit,
             grad_depth_accum,
             grad_depth_sq_accum,
             grad_alpha,

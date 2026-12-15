@@ -168,6 +168,8 @@ namespace lfs::training::kernels {
                     if (solid) {
                         constexpr float kEps = 0.05f;
                         constexpr float kMaxSlope = 1.0f / kEps;
+                        constexpr float kHingeAlpha = 0.98f;
+                        constexpr float kHingeWeight = 5.0f;
                         const float a = fminf(fmaxf(alpha[idx], 0.0f), 1.0f);
                         float sval = 0.0f;
                         float sdval = 0.0f;
@@ -177,6 +179,11 @@ namespace lfs::training::kernels {
                         } else {
                             sval = -logf(kEps) + (kEps - a) * kMaxSlope;
                             sdval = -kMaxSlope;
+                        }
+                        if (a < kHingeAlpha) {
+                            const float def = kHingeAlpha - a;
+                            sval += kHingeWeight * def * def;
+                            sdval += -2.0f * kHingeWeight * def;
                         }
                         grad += roi * sdval * (solid_scale * inv_n);
                         pixel_loss += solid_scale * sval * roi;
@@ -198,16 +205,45 @@ namespace lfs::training::kernels {
             const MaskT* __restrict__ mask,
             const uint8_t* __restrict__ solid_override_mask,
             float* __restrict__ error_map,
-            const int n,
+            const int H,
+            const int W,
             const float boost) {
+            const int n = H * W;
             const int idx = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
             if (idx >= n)
                 return;
-            const bool solid = solid_override_mask != nullptr
-                                   ? (solid_override_mask[idx] != 0u)
-                                   : is_solid_pixel(mask, idx);
-            if (solid) {
-                error_map[idx] += boost * fmaxf(0.0f, 1.0f - alpha[idx]);
+            const auto is_solid = [&](const int p) -> bool {
+                return solid_override_mask != nullptr
+                           ? (solid_override_mask[p] != 0u)
+                           : is_solid_pixel(mask, p);
+            };
+            if (!is_solid(idx))
+                return;
+            float eff_def = fmaxf(0.0f, 1.0f - alpha[idx]);
+            const int y = idx / W;
+            const int x = idx % W;
+            for (int dy = -2; dy <= 2; ++dy) {
+                const int ny = y + dy;
+                if (ny < 0 || ny >= H)
+                    continue;
+                for (int dx = -2; dx <= 2; ++dx) {
+                    if (dx == 0 && dy == 0)
+                        continue;
+                    const int nx = x + dx;
+                    if (nx < 0 || nx >= W)
+                        continue;
+                    const int nidx = ny * W + nx;
+                    if (!is_solid(nidx))
+                        continue;
+                    const float ndef = fmaxf(0.0f, 1.0f - alpha[nidx]);
+                    if (ndef > 0.15f) {
+                        const float w = (abs(dx) <= 1 && abs(dy) <= 1) ? 0.75f : 0.40f;
+                        eff_def = fmaxf(eff_def, w * ndef);
+                    }
+                }
+            }
+            if (eff_def > 0.0f) {
+                error_map[idx] += boost * eff_def;
             }
         }
 
@@ -349,7 +385,7 @@ namespace lfs::training::kernels {
             if (n <= 0 || boost <= 0.0f)
                 return;
             add_solid_alpha_error_kernel<MaskT><<<num_blocks_1d(n), kBlock, 0, stream>>>(
-                alpha, mask, solid_override_mask, error_map, n, boost);
+                alpha, mask, solid_override_mask, error_map, H, W, boost);
             LFS_CUDA_LAUNCH_CHECK(stream, "training.mask_preprocess.solid_alpha_error");
         }
 

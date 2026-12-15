@@ -222,8 +222,8 @@ namespace lfs::gui {
             ImGui::PopID();
 
             ImDrawList* dl = ImGui::GetWindowDrawList();
-            const float text_x = cell_pos.x + 6.0f * dpi_scale;
-            const float text_y = cell_pos.y + (fh - ImGui::GetTextLineHeight()) * 0.5f;
+            const float text_x = cell_pos.x + 8.0f * dpi_scale;
+            const float text_y = std::floor(cell_pos.y + (fh - ImGui::GetTextLineHeight()) * 0.5f + 0.5f);
             dl->PushClipRect(cell_pos, ImVec2(cell_pos.x + cell_w, cell_pos.y + fh), true);
             dl->AddText(ImVec2(text_x, text_y),
                         theme::colors::u32(label_hovered ? theme::colors::kTextPrimary : theme::colors::kTextSecondary),
@@ -323,7 +323,7 @@ namespace lfs::gui {
         }
         if (params.mrnf_iteration_warning().has_value()) {
             const std::string warn_text = std::format(
-                "MRNF 调度步数超出总迭代数（迭代 {}，生长截止 {}，加密截止 {}），训练结束前无法完成拓扑冻结与后期精修，建议开启「联动缩放调度」或调整步数缩放系数。",
+                "MRNF 调度步数超出总迭代数 (迭代 {}，生长截止 {}，加密截止 {})，训练结束前无法完成拓扑冻结与后期精修，建议开启「联动缩放调度」或调整步数缩放系数。",
                 opt.iterations, opt.grow_until_iter, opt.stop_refine);
             drawNoticeBanner(warn_text.c_str(), theme::colors::kWarning, IM_COL32(245, 165, 36, 26), dpi_scale);
         }
@@ -379,7 +379,7 @@ namespace lfs::gui {
             const float quick_rst_sz = fh * 0.78f;
             auto* dl = ImGui::GetWindowDrawList();
             if (indent_level > 0) {
-                const float rail_x = cell_pos.x + 7.0f * dpi_scale;
+                const float rail_x = cell_pos.x + 6.0f * dpi_scale;
                 const float pad_y = style.CellPadding.y;
                 dl->AddLine(
                     ImVec2(rail_x, cell_pos.y - pad_y),
@@ -388,7 +388,7 @@ namespace lfs::gui {
                     1.5f * dpi_scale);
             }
             if (is_modified) {
-                const float dot_x = cell_pos.x + (indent_level > 0 ? 13.0f : 3.0f) * dpi_scale;
+                const float dot_x = cell_pos.x + (indent_level > 0 ? 13.0f : 4.0f) * dpi_scale;
                 dl->AddCircleFilled(
                     ImVec2(dot_x, cell_pos.y + fh * 0.5f),
                     2.5f * dpi_scale,
@@ -427,12 +427,12 @@ namespace lfs::gui {
                 reset_btn_hovered = ImGui::IsItemHovered();
             }
 
-            const float text_x = cell_pos.x + (indent_level > 0 ? 20.0f : 9.0f) * dpi_scale;
+            const float text_x = cell_pos.x + (indent_level > 0 ? 21.0f : 11.0f) * dpi_scale;
             const float text_max_w = std::max(
                 16.0f,
                 cell_pos.x + cell_w - text_x - (draw_quick_reset ? (quick_rst_sz + 4.0f * dpi_scale) : 2.0f * dpi_scale));
             const std::string disp_lbl = theme::elideMiddleUtf8(cn_label, text_max_w, 0.55f);
-            const float text_y = cell_pos.y + (fh - ImGui::GetTextLineHeight()) * 0.5f;
+            const float text_y = std::floor(cell_pos.y + (fh - ImGui::GetTextLineHeight()) * 0.5f + 0.5f);
             dl->PushClipRect(cell_pos, ImVec2(cell_pos.x + cell_w, cell_pos.y + fh), true);
             dl->AddText(
                 ImVec2(text_x, text_y),
@@ -452,7 +452,7 @@ namespace lfs::gui {
                 }
                 if (is_modified) {
                     ImGui::Spacing();
-                    ImGui::TextColored(theme::colors::kAccentHover, "已修改（点击右侧重置图标或右键可恢复默认值）");
+                    ImGui::TextColored(theme::colors::kAccentHover, "已修改 (点击右侧重置图标或右键可恢复默认值)");
                 }
                 ImGui::PopTextWrapPos();
                 ImGui::EndTooltip();
@@ -479,6 +479,8 @@ namespace lfs::gui {
             int v = static_cast<int>(target);
             if (ImGui::DragInt(id, &v, drag_speed, min_v, 300000))
                 target = static_cast<size_t>(std::max(min_v, v));
+            if (ImGui::IsItemHovered())
+                ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
         };
 
         // -----------------------------------------------------------------
@@ -551,6 +553,8 @@ namespace lfs::gui {
                             iterations_draft_ = static_cast<int>(std::clamp<size_t>(opt.iterations, 100, 300000));
                         }
                         ImGui::DragInt("##iterations", &iterations_draft_, 200.0f, 100, 300000);
+                        if (ImGui::IsItemHovered())
+                            ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
                         if (ImGui::IsItemActivated()) {
                             editing_iterations_ = true;
                         }
@@ -572,7 +576,7 @@ namespace lfs::gui {
                     [&]() {
                         constexpr const char* kStrategies[] = {"mrnf", "mcmc"};
                         int strat_idx = (opt.strategy == "mcmc") ? 1 : 0;
-                        if (ImGui::Combo("##strategy", &strat_idx, kStrategies, IM_ARRAYSIZE(kStrategies))) {
+                        if (theme::segmentedToggle("##strategy", kStrategies, 2, &strat_idx, 0.0f, nullptr, nullptr, ImGui::GetContentRegionAvail().x)) {
                             opt.strategy = kStrategies[strat_idx];
                             if (opt.strategy == "mcmc") {
                                 const auto mcmc_def = lfs::core::param::OptimizationParameters::mcmc_defaults();
@@ -589,11 +593,17 @@ namespace lfs::gui {
                     [&]() {
                         if (ImGui::DragInt("##max_cap", &opt.max_cap, 25000.0f, 10000, 10000000))
                             opt.max_cap = std::max(10000, opt.max_cap);
+                        if (ImGui::IsItemHovered())
+                            ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
                     });
             propRow("SH 阶数", "sh_degree", "球谐函数最高阶数 (0~3)",
                     opt.sh_degree != def_opt.sh_degree,
                     [&]() { opt.sh_degree = def_opt.sh_degree; },
-                    [&]() { ImGui::SliderInt("##sh_degree", &opt.sh_degree, 0, 3); });
+                    [&]() {
+                        constexpr const char* kShOpts[] = {"0", "1", "2", "3"};
+                        opt.sh_degree = std::clamp(opt.sh_degree, 0, 3);
+                        theme::segmentedToggle("##sh_degree", kShOpts, 4, &opt.sh_degree, 0.0f, nullptr, nullptr, ImGui::GetContentRegionAvail().x);
+                    });
 
             using BgMode = lfs::core::param::BackgroundMode;
             static_assert(static_cast<int>(BgMode::SolidColor) == 0);
@@ -621,14 +631,14 @@ namespace lfs::gui {
                             "图像 (Image)",
                             "随机 (Random)",
                             "天空球 (Skybox)"};
-                        if (ImGui::Combo("##bg_mode", &bg_idx, kBgModes, IM_ARRAYSIZE(kBgModes))) {
+                        if (theme::combo("##bg_mode", &bg_idx, kBgModes, IM_ARRAYSIZE(kBgModes))) {
                             opt.bg_mode = static_cast<BgMode>(bg_idx);
                             sync_bg_state();
                         }
                     });
             if (opt.bg_mode == BgMode::SolidColor || show_conditional_matches) {
                 childRow("训练背景色", "bg_color",
-                         "纯色模式下的训练背景 RGB 颜色（不影响 3D 视口预览底色）",
+                         "纯色模式下的训练背景 RGB 颜色 (不影响 3D 视口预览底色)",
                          bg_color_mod,
                          [&]() { opt.bg_color = def_opt.bg_color; },
                          [&]() { ImGui::ColorEdit3("##opt_bg_color", opt.bg_color.data()); });
@@ -710,7 +720,7 @@ namespace lfs::gui {
                         if (ImGui::InputText("##images", buf, sizeof(buf)))
                             ds.images = buf;
                     });
-            propRow("图像缩放", "resize_factor", "图像降采样倍率（勾选「自动」则按 max_width 自动缩放）",
+            propRow("图像缩放", "resize_factor", "图像降采样倍率 (勾选「自动」则按 max_width 自动缩放)",
                     ds.resize_factor != def_ds.resize_factor,
                     [&]() { ds.resize_factor = def_ds.resize_factor; },
                     [&]() {
@@ -735,7 +745,7 @@ namespace lfs::gui {
                             idx = 1;
                         else if (ds.centralize_dataset == "by_cameras")
                             idx = 2;
-                        if (ImGui::Combo("##centralize_dataset", &idx, kCentLabels, IM_ARRAYSIZE(kCentLabels)))
+                        if (theme::combo("##centralize_dataset", &idx, kCentLabels, IM_ARRAYSIZE(kCentLabels)))
                             ds.centralize_dataset = kCentValues[idx];
                     });
             propRow("最小轨迹长度", "min_track_length", "过滤稀疏点云时的最小三角化视角数",
@@ -765,7 +775,7 @@ namespace lfs::gui {
                                  opt.init_extent = std::max(0.1f, opt.init_extent);
                          });
             }
-            propRow("16-bit 色彩管线", "use_16bit_color", "以 16-bit 精度加载训练图像（需图像源支持，显存开销翻倍）",
+            propRow("16-bit 色彩管线", "use_16bit_color", "以 16-bit 精度加载训练图像 (需图像源支持，显存开销翻倍)",
                     ds.loading_params.use_16bit_color != def_ds.loading_params.use_16bit_color,
                     [&]() { ds.loading_params.use_16bit_color = def_ds.loading_params.use_16bit_color; },
                     [&]() { theme::toggleSwitch("##use_16bit_color", &ds.loading_params.use_16bit_color); });
@@ -785,11 +795,11 @@ namespace lfs::gui {
                          [&]() {
                              constexpr const char* kKernels[] = {"USM", "Laplacian 4", "Laplacian 8"};
                              int idx = std::clamp(static_cast<int>(sharpen.kernel), 0, 2);
-                             if (ImGui::Combo("##sharpen_kernel", &idx, kKernels, IM_ARRAYSIZE(kKernels)))
+                             if (theme::combo("##sharpen_kernel", &idx, kKernels, IM_ARRAYSIZE(kKernels)))
                                  sharpen.kernel = static_cast<lfs::core::SharpenKernel>(idx);
                          });
                 if ((sharpen_active && sharpen_usm) || show_conditional_matches) {
-                    childRow("锐化半径", "sharpen_radius sharpen", "USM 高斯核标准差半径（输出像素）",
+                    childRow("锐化半径", "sharpen_radius sharpen", "USM 高斯核标准差半径 (输出像素)",
                              floatDiff(sharpen.radius, def_sharpen.radius),
                              [&]() { sharpen.radius = def_sharpen.radius; },
                              [&]() {
@@ -875,7 +885,7 @@ namespace lfs::gui {
                 nav_dirty_out = true;
             };
             propRow("外观校正模式", "use_exposure_correction use_ppisp use_bilateral_grid ppisp",
-                    "逐图曝光与色彩残差校正方式（由互斥下拉框统一控制，避免非法组合）",
+                    "逐图曝光与色彩残差校正方式 (由互斥下拉框统一控制，避免非法组合)",
                     appearance_mode_mod,
                     [&]() {
                         opt.use_exposure_correction = def_opt.use_exposure_correction;
@@ -896,7 +906,7 @@ namespace lfs::gui {
                             "独立双边网格",
                             "独立 PPISP + 双边网格"};
                         int app_idx = appearanceModeIndex(opt);
-                        if (ImGui::Combo("##appearance_mode", &app_idx, kAppModes, IM_ARRAYSIZE(kAppModes)))
+                        if (theme::combo("##appearance_mode", &app_idx, kAppModes, IM_ARRAYSIZE(kAppModes)))
                             apply_appearance_mode(app_idx);
                     });
             if (opt.use_exposure_correction || show_conditional_matches) {
@@ -943,12 +953,12 @@ namespace lfs::gui {
                          [&]() {
                              constexpr const char* kHoldout[] = {"均值 (mean)", "最近视角 (nearest)"};
                              int idx = std::clamp(static_cast<int>(opt.ppisp_holdout_appearance), 0, 1);
-                             if (ImGui::Combo("##ppisp_holdout_appearance", &idx, kHoldout, IM_ARRAYSIZE(kHoldout)))
+                             if (theme::combo("##ppisp_holdout_appearance", &idx, kHoldout, IM_ARRAYSIZE(kHoldout)))
                                  opt.ppisp_holdout_appearance = static_cast<lfs::core::param::PPISPHoldoutAppearance>(idx);
                          });
             }
             if (opt.use_ppisp || show_conditional_matches) {
-                childRow("PPISP 控制器", "ppisp_use_controller", "使用神经网络控制器从图像预测新视角曝光（仅独立 PPISP）",
+                childRow("PPISP 控制器", "ppisp_use_controller", "使用神经网络控制器从图像预测新视角曝光 (仅独立 PPISP)",
                          opt.ppisp_use_controller != def_opt.ppisp_use_controller,
                          [&]() { opt.ppisp_use_controller = def_opt.ppisp_use_controller; },
                          [&]() { theme::toggleSwitch("##ppisp_use_controller", &opt.ppisp_use_controller); });
@@ -958,7 +968,7 @@ namespace lfs::gui {
                              [&]() { opt.ppisp_controller_lr = def_opt.ppisp_controller_lr; },
                              [&]() { ImGui::InputFloat("##ppisp_controller_lr", &opt.ppisp_controller_lr, 0.0f, 0.0f, "%.5f"); });
                     childRow("控制器激活步", "ppisp_controller_activation_step",
-                             "开始蒸馏 PPISP 控制器的迭代步（自动 = 末期 5000 步）",
+                             "开始蒸馏 PPISP 控制器的迭代步 (自动 = 末期 5000 步)",
                              opt.ppisp_controller_activation_step != def_opt.ppisp_controller_activation_step,
                              [&]() { opt.ppisp_controller_activation_step = def_opt.ppisp_controller_activation_step; },
                              [&]() {
@@ -1038,7 +1048,7 @@ namespace lfs::gui {
                          floatDiff(opt.sb_color_reg, def_opt.sb_color_reg),
                          [&]() { opt.sb_color_reg = def_opt.sb_color_reg; },
                          [&]() { ImGui::InputFloat("##sb_color_reg", &opt.sb_color_reg, 0.0f, 0.0f, "%.5f"); });
-                childRow("SB 色度正则", "sb_chroma_reg", "抑制 SB 波瓣 RGB 通道分化（绿-品红伪影）的消色差惩罚权重",
+                childRow("SB 色度正则", "sb_chroma_reg", "抑制 SB 波瓣 RGB 通道分化 (绿-品红伪影) 的消色差惩罚权重",
                          floatDiff(opt.sb_chroma_reg, def_opt.sb_chroma_reg),
                          [&]() { opt.sb_chroma_reg = def_opt.sb_chroma_reg; },
                          [&]() { ImGui::InputFloat("##sb_chroma_reg", &opt.sb_chroma_reg, 0.0f, 0.0f, "%.5f"); });
@@ -1065,7 +1075,7 @@ namespace lfs::gui {
                     [&]() {
                         constexpr const char* kExportShOpts[] = {"自动 (跟随模型)", "SH 0", "SH 1", "SH 2", "SH 3"};
                         int idx = std::clamp(opt.export_sh_degree + 1, 0, 4);
-                        if (ImGui::Combo("##export_sh_degree", &idx, kExportShOpts, IM_ARRAYSIZE(kExportShOpts))) {
+                        if (theme::combo("##export_sh_degree", &idx, kExportShOpts, IM_ARRAYSIZE(kExportShOpts))) {
                             opt.export_sh_degree = idx - 1;
                         }
                     });
@@ -1135,7 +1145,7 @@ namespace lfs::gui {
                     [&]() {
                         constexpr const char* kMaskModes[] = {"None", "Segment", "Ignore", "SegmentAndIgnore", "AlphaConsistent"};
                         int mask_idx = std::clamp(static_cast<int>(opt.mask_mode), 0, 4);
-                        if (ImGui::Combo("##mask_mode", &mask_idx, kMaskModes, IM_ARRAYSIZE(kMaskModes)))
+                        if (theme::combo("##mask_mode", &mask_idx, kMaskModes, IM_ARRAYSIZE(kMaskModes)))
                             opt.mask_mode = static_cast<lfs::core::param::MaskMode>(mask_idx);
                     });
             if (mask_active || show_conditional_matches) {
@@ -1192,7 +1202,7 @@ namespace lfs::gui {
                                  idx = 1;
                              else if (opt.depth_loss_mode == "ssi-depth")
                                  idx = 2;
-                             if (ImGui::Combo("##depth_loss_mode", &idx, kDepthModes, IM_ARRAYSIZE(kDepthModes)))
+                             if (theme::combo("##depth_loss_mode", &idx, kDepthModes, IM_ARRAYSIZE(kDepthModes)))
                                  opt.depth_loss_mode = kDepthModes[idx];
                          });
                 childRow("自动生成深度图", "depth_auto_generate", "缺少深度图时使用 MoGe-2 自动生成",
@@ -1221,7 +1231,7 @@ namespace lfs::gui {
                          [&]() {
                              constexpr const char* kNormalSpaces[] = {"自动 (auto)", "camera-opencv", "camera-opengl", "world"};
                              int idx = std::clamp(static_cast<int>(opt.normal_loss_space), 0, 3);
-                             if (ImGui::Combo("##normal_loss_space", &idx, kNormalSpaces, IM_ARRAYSIZE(kNormalSpaces)))
+                             if (theme::combo("##normal_loss_space", &idx, kNormalSpaces, IM_ARRAYSIZE(kNormalSpaces)))
                                  opt.normal_loss_space = static_cast<lfs::core::param::NormalLossSpace>(idx);
                          });
                 childRow("法线起止进度", "normal_start_fraction normal_end_fraction",
@@ -1321,7 +1331,7 @@ namespace lfs::gui {
                          [&]() { opt.color_variance_warmup_iters = def_opt.color_variance_warmup_iters; },
                          [&]() { sizeField("##color_variance_warmup_iters", opt.color_variance_warmup_iters, 0, 50.0f); });
             }
-            propRow("梯度损失权重", "gradient_loss_weight", "高频图像梯度一致性损失权重（提升锐利边缘细节）",
+            propRow("梯度损失权重", "gradient_loss_weight", "高频图像梯度一致性损失权重 (提升锐利边缘细节)",
                     floatDiff(opt.gradient_loss_weight, def_opt.gradient_loss_weight),
                     [&]() { opt.gradient_loss_weight = def_opt.gradient_loss_weight; },
                     [&]() { ImGui::SliderFloat("##gradient_loss_weight", &opt.gradient_loss_weight, 0.0f, 8.0f, "%.2f"); });
@@ -1394,7 +1404,7 @@ namespace lfs::gui {
                     [&]() { opt.ray_depth_lr = def_opt.ray_depth_lr; },
                     [&]() { ImGui::InputFloat("##ray_depth_lr", &opt.ray_depth_lr, 0.0f, 0.0f, "%.4f"); });
             propRow("SH 学习率", "shs_lr",
-                    is_mrnf ? "球谐颜色系数的学习率（勾选「自动」时按 max_cap 自动缩放）" : "球谐颜色系数的学习率",
+                    is_mrnf ? "球谐颜色系数的学习率 (勾选「自动」时按 max_cap 自动缩放)" : "球谐颜色系数的学习率",
                     floatDiff(opt.shs_lr, def_opt.shs_lr),
                     [&]() { opt.shs_lr = def_opt.shs_lr; },
                     [&]() {
@@ -1485,7 +1495,7 @@ namespace lfs::gui {
                     [&]() { opt.morton_reorder_interval = def_opt.morton_reorder_interval; },
                     [&]() { sizeField("##morton_reorder_interval", opt.morton_reorder_interval, 0, 100.0f); });
             propRow("MRNF 增长率", "grow_fraction",
-                    is_mrnf ? "每次加密新增高斯点的比例（勾选「自动」时按 max_cap 自动推算）" : "每次加密新增高斯点的比例",
+                    is_mrnf ? "每次加密新增高斯点的比例 (勾选「自动」时按 max_cap 自动推算)" : "每次加密新增高斯点的比例",
                     floatDiff(opt.grow_fraction, def_opt.grow_fraction),
                     [&]() { opt.grow_fraction = def_opt.grow_fraction; },
                     [&]() {
@@ -1535,7 +1545,7 @@ namespace lfs::gui {
                          [&]() {
                              constexpr const char* kErrorMaps[] = {"SSIM (ssim)", "SSIM-CS (ssim_cs)"};
                              int idx = std::clamp(static_cast<int>(opt.densify_error_map), 0, 1);
-                             if (ImGui::Combo("##densify_error_map", &idx, kErrorMaps, IM_ARRAYSIZE(kErrorMaps)))
+                             if (theme::combo("##densify_error_map", &idx, kErrorMaps, IM_ARRAYSIZE(kErrorMaps)))
                                  opt.densify_error_map = static_cast<lfs::core::param::DensifyErrorMap>(idx);
                          });
             }
@@ -1636,7 +1646,7 @@ namespace lfs::gui {
                          [&]() {
                              constexpr const char* kEvalSpaces[] = {"畸变原图 (distorted)", "去畸变 (undistorted)"};
                              int idx = std::clamp(static_cast<int>(opt.eval_space), 0, 1);
-                             if (ImGui::Combo("##eval_space", &idx, kEvalSpaces, IM_ARRAYSIZE(kEvalSpaces)))
+                             if (theme::combo("##eval_space", &idx, kEvalSpaces, IM_ARRAYSIZE(kEvalSpaces)))
                                  opt.eval_space = static_cast<lfs::core::param::EvalSpace>(idx);
                          });
 
@@ -1650,7 +1660,7 @@ namespace lfs::gui {
                          [&]() {
                              constexpr const char* kBitDepths[] = {"自动 (auto)", "8-bit", "16-bit", "Float"};
                              int idx = std::clamp(static_cast<int>(opt.eval_bit_depth), 0, 3);
-                             if (ImGui::Combo("##eval_bit_depth", &idx, kBitDepths, IM_ARRAYSIZE(kBitDepths)))
+                             if (theme::combo("##eval_bit_depth", &idx, kBitDepths, IM_ARRAYSIZE(kBitDepths)))
                                  opt.eval_bit_depth = static_cast<lfs::core::param::EvalBitDepth>(idx);
                          });
                 childRow("计算 FLIP 误差", "eval_flip", "评估时同步计算 NVIDIA FLIP 感知误差并输出误差图",
@@ -1777,7 +1787,7 @@ namespace lfs::gui {
             ImGui::Spacing();
             ImGui::PushStyleColor(ImGuiCol_Text, theme::colors::kTextMuted);
             if (filtering) {
-                ImGui::TextWrapped("未找到匹配 \"%s\" 的参数%s", search_buf_, only_modified_ ? "（已开启「仅已改」）" : "");
+                ImGui::TextWrapped("未找到匹配 \"%s\" 的参数%s", search_buf_, only_modified_ ? " (已开启「仅已改」)" : "");
             } else {
                 ImGui::TextWrapped("当前所有参数均为默认值");
             }
@@ -1810,7 +1820,7 @@ namespace lfs::gui {
                 constexpr const char* kDispModes[] = {
                     "RGB", "深度图 (Turbo)", "法线图", "不透明度 (Alpha)", "环模式 (Rings)", "点云模式"};
                 int disp_idx = static_cast<int>(render_settings.display_mode);
-                if (ImGui::Combo("##display_mode", &disp_idx, kDispModes, IM_ARRAYSIZE(kDispModes))) {
+                if (theme::combo("##display_mode", &disp_idx, kDispModes, IM_ARRAYSIZE(kDispModes))) {
                     render_settings.display_mode = static_cast<DisplayMode>(disp_idx);
                     nav_dirty_out = true;
                 }
@@ -1830,24 +1840,26 @@ namespace lfs::gui {
             } else if (render_settings.display_mode == DisplayMode::PointCloud) {
                 if (has_splats && has_initial_point_cloud) {
                     drawSimpleRow("点云来源", "选择显示训练/加载的高斯中心点云或初始 SfM/LAS 点云", dpi_scale, [&]() {
-                        constexpr const char* kPcSources[] = {"高斯中心 (实时)", "初始点云 (SfM/LAS)"};
+                        constexpr const char* kPcSources[] = {"高斯中心", "初始点云 (SfM/LAS)"};
                         int pc_src = static_cast<int>(render_settings.point_cloud_source);
-                        if (ImGui::Combo("##point_cloud_source", &pc_src, kPcSources, IM_ARRAYSIZE(kPcSources))) {
+                        if (theme::combo("##point_cloud_source", &pc_src, kPcSources, IM_ARRAYSIZE(kPcSources))) {
                             render_settings.point_cloud_source = static_cast<PointCloudSource>(pc_src);
                             nav_dirty_out = true;
                         }
                     });
                 }
                 drawSimpleRow("点云像素半径", "点云模式下每个点的像素半径", dpi_scale, [&]() {
-                    if (ImGui::SliderInt("##point_radius", &render_settings.point_radius, 0, 3))
+                    constexpr const char* kRadOpts[] = {"0", "1", "2", "3"};
+                    render_settings.point_radius = std::clamp(render_settings.point_radius, 0, 3);
+                    if (theme::segmentedToggle("##point_radius", kRadOpts, 4, &render_settings.point_radius, 0.0f, nullptr, nullptr, ImGui::GetContentRegionAvail().x))
                         nav_dirty_out = true;
                 });
             }
             drawSimpleRow("镜头模型", "选择 3D 视口的投影模型：默认透视针孔、匹配原相机、等距鱼眼或 360° 全景", dpi_scale, [&]() {
                 constexpr const char* kLensModes[] = {
-                    "透视 (Pinhole)", "匹配原相机 (无拉伸)", "鱼眼 (等距)", "360° 全景 (Equirect)"};
+                    "透视 (Pinhole)", "匹配原相机", "鱼眼 (Fisheye)", "360° 全景 (Equirect)"};
                 int lm = static_cast<int>(render_settings.lens_mode);
-                if (ImGui::Combo("##lens_mode", &lm, kLensModes, IM_ARRAYSIZE(kLensModes))) {
+                if (theme::combo("##lens_mode", &lm, kLensModes, IM_ARRAYSIZE(kLensModes))) {
                     render_settings.lens_mode = static_cast<ViewportLensMode>(lm);
                     nav_dirty_out = true;
                 }

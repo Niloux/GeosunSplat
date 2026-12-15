@@ -1511,23 +1511,58 @@ namespace lfs::io {
             constexpr int K = 256;
             const size_t total_points = static_cast<size_t>(num_rows) * static_cast<size_t>(num_columns);
 
+            Cluster1dResult result;
+            if (total_points == 0) {
+                result.centroids.assign(K, 0.0f);
+                return result;
+            }
+
             float min_val = std::numeric_limits<float>::infinity();
             float max_val = -std::numeric_limits<float>::infinity();
             for (int col = 0; col < num_columns; ++col) {
                 for (int row = 0; row < num_rows; ++row) {
                     const float value = data[row * num_columns + col];
-                    min_val = std::min(min_val, value);
-                    max_val = std::max(max_val, value);
+                    if (std::isfinite(value)) {
+                        min_val = std::min(min_val, value);
+                        max_val = std::max(max_val, value);
+                    }
                 }
             }
 
-            std::vector<float> centroid_vals(K);
-            const float step = (K > 1) ? (max_val - min_val) / (K - 1) : 0.0f;
-            for (int i = 0; i < K; ++i) {
-                centroid_vals[i] = min_val + i * step;
+            if (!std::isfinite(min_val) || !std::isfinite(max_val)) {
+                min_val = 0.0f;
+                max_val = 0.0f;
             }
 
-            Cluster1dResult result;
+            std::vector<float> centroid_vals(K, min_val);
+            if (max_val > min_val) {
+                // Quantile initialization prevents extreme outliers (thin-axis tail or skybox shells)
+                // from stranding uniform bins in empty intervals and concentrates centroids on dense data.
+                constexpr size_t kMaxQuantileSamples = 65536;
+                const size_t stride = std::max<size_t>(1, total_points / kMaxQuantileSamples);
+                std::vector<float> samples;
+                samples.reserve(std::min(total_points, kMaxQuantileSamples));
+                for (size_t linear = 0; linear < total_points; linear += stride) {
+                    const float v = data[linear];
+                    if (std::isfinite(v))
+                        samples.push_back(v);
+                }
+                if (samples.size() >= 2) {
+                    std::sort(samples.begin(), samples.end());
+                    centroid_vals[0] = min_val;
+                    centroid_vals[K - 1] = max_val;
+                    for (int i = 1; i < K - 1; ++i) {
+                        const size_t idx =
+                            (static_cast<size_t>(i) * (samples.size() - 1)) / static_cast<size_t>(K - 1);
+                        centroid_vals[i] = std::clamp(samples[idx], min_val, max_val);
+                    }
+                } else {
+                    const float step = (max_val - min_val) / (K - 1);
+                    for (int i = 0; i < K; ++i)
+                        centroid_vals[i] = min_val + i * step;
+                }
+            }
+
             result.labels.assign(total_points, 0);
 
             struct LocalAccum {
@@ -2108,9 +2143,9 @@ namespace lfs::io {
                     const double z = 65535.0 * (log_transform(static_cast<double>(means_ptr[idx * 3 + 2])) - means_min_max[2][0]) /
                                      (means_min_max[2][1] - means_min_max[2][0]);
 
-                    const auto x16 = static_cast<uint16_t>(std::clamp(x, 0.0, 65535.0));
-                    const auto y16 = static_cast<uint16_t>(std::clamp(y, 0.0, 65535.0));
-                    const auto z16 = static_cast<uint16_t>(std::clamp(z, 0.0, 65535.0));
+                    const auto x16 = static_cast<uint16_t>(std::clamp(std::llround(x), 0LL, 65535LL));
+                    const auto y16 = static_cast<uint16_t>(std::clamp(std::llround(y), 0LL, 65535LL));
+                    const auto z16 = static_cast<uint16_t>(std::clamp(std::llround(z), 0LL, 65535LL));
 
                     means_l[i * 4 + 0] = x16 & 0xff;
                     means_l[i * 4 + 1] = y16 & 0xff;
@@ -2181,9 +2216,9 @@ namespace lfs::io {
                     static const int IDX_TABLE[4][3] = {{1, 2, 3}, {0, 2, 3}, {0, 1, 3}, {0, 1, 2}};
                     const int* other_idx = IDX_TABLE[max_comp];
 
-                    quats[i * 4 + 0] = static_cast<uint8_t>(255.0f * (q[other_idx[0]] * 0.5f + 0.5f));
-                    quats[i * 4 + 1] = static_cast<uint8_t>(255.0f * (q[other_idx[1]] * 0.5f + 0.5f));
-                    quats[i * 4 + 2] = static_cast<uint8_t>(255.0f * (q[other_idx[2]] * 0.5f + 0.5f));
+                    quats[i * 4 + 0] = static_cast<uint8_t>(std::clamp(std::lround(255.0f * (q[other_idx[0]] * 0.5f + 0.5f)), 0L, 255L));
+                    quats[i * 4 + 1] = static_cast<uint8_t>(std::clamp(std::lround(255.0f * (q[other_idx[1]] * 0.5f + 0.5f)), 0L, 255L));
+                    quats[i * 4 + 2] = static_cast<uint8_t>(std::clamp(std::lround(255.0f * (q[other_idx[2]] * 0.5f + 0.5f)), 0L, 255L));
                     quats[i * 4 + 3] = static_cast<uint8_t>(252 + max_comp);
                 }
             });
@@ -2238,7 +2273,7 @@ namespace lfs::io {
                     sh0_data[i * 4 + 1] = color_result.labels[1 * num_rows + idx];
                     sh0_data[i * 4 + 2] = color_result.labels[2 * num_rows + idx];
                     sh0_data[i * 4 + 3] = static_cast<uint8_t>(
-                        std::max(0.0, std::min(255.0, sigmoid(static_cast<double>(opacity_ptr[idx])) * 255.0)));
+                        std::clamp(std::lround(sigmoid(static_cast<double>(opacity_ptr[idx])) * 255.0), 0L, 255L));
                 }
             });
             pack_ms += milliseconds(sh0_pack_started, std::chrono::steady_clock::now());

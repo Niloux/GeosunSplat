@@ -197,7 +197,7 @@ namespace lfs::gui {
             if (ms.sb_lobes <= 0) {
                 ImGui::TextColored(theme::colors::kTextMuted, "当前模型不含 SB 系数");
             } else if (is_sog) {
-                ImGui::TextColored(theme::colors::kTextMuted, "仅 PLY 支持 SB（SOG v2 仅导出 SH）");
+                ImGui::TextColored(theme::colors::kTextMuted, "仅 PLY 支持 SB (SOG v2 仅导出 SH)");
             } else {
                 ImGui::TextColored(theme::colors::kTextSecondary, "保留全部 %d 个 Spherical Beta 瓣", ms.sb_lobes);
             }
@@ -246,7 +246,7 @@ namespace lfs::gui {
                 st.inline_error.clear();
             }
             ImGui::SameLine();
-            if (ImGui::Button("浏览...", ImVec2(browse_w, 0.0f))) {
+            if (ImGui::Button("浏览", ImVec2(browse_w, 0.0f))) {
                 const auto cur = lfs::core::utf8_to_path(st.path_buf);
                 const std::string cur_name = cur.filename().empty()
                                                  ? (is_sog ? "splat.sog" : "splat.ply")

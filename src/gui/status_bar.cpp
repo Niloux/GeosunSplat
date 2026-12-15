@@ -10,6 +10,7 @@
 #include <imgui.h>
 
 #include <algorithm>
+#include <cmath>
 #include <format>
 #include <string>
 
@@ -33,11 +34,14 @@ namespace lfs::gui {
                          ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoScrollbar |
                          ImGuiWindowFlags_NoSavedSettings);
         {
-            const char* log_lbl = ctx.log_drawer_open ? "隐藏日志" : "日志输出";
+            const char* log_lbl = ctx.log_drawer_open ? "隐藏日志" : "显示日志";
             const float btn_w = theme::iconTextButtonWidth(log_lbl, log_btn_h);
             const float log_btn_x = std::max(status_bar_pad_x, vp->Size.x - btn_w - status_bar_pad_x);
             const float info_clip_right_x = vp->Pos.x + std::max(status_bar_pad_x, log_btn_x - 14.0f * dpi_scale);
-            const float text_y = status_bar_pad_y + (log_btn_h - ImGui::GetTextLineHeight()) * 0.5f;
+            const float btn_y = std::floor((status_bar_h - log_btn_h) * 0.5f + 0.5f);
+            const float text_y = std::floor((status_bar_h - ImGui::GetTextLineHeight()) * 0.5f + 0.5f);
+            const float mono_delta = ctx.fonts.mono ? theme::fontBaselineDelta(ctx.fonts.mono, theme::kFontSizeMono) : 0.0f;
+            const float mono_y = std::floor(text_y + mono_delta + 0.5f);
 
             ImDrawList* dl = ImGui::GetWindowDrawList();
             dl->PushClipRect(ImVec2(vp->Pos.x, status_bar_y), ImVec2(info_clip_right_x, status_bar_y + status_bar_h), true);
@@ -45,7 +49,7 @@ namespace lfs::gui {
             ImGui::SetCursorPosY(text_y);
             ImGui::TextColored(theme::colors::kTextSecondary, "%s  ·  UI ", ctx.gpu_label.c_str());
             ImGui::SameLine(0.0f, 0.0f);
-            ImGui::SetCursorPosY(text_y);
+            ImGui::SetCursorPosY(mono_y);
             if (ctx.fonts.mono)
                 ImGui::PushFont(ctx.fonts.mono, theme::kFontSizeMono);
             ImGui::TextColored(theme::colors::kTextSecondary, "%.0f FPS", ImGui::GetIO().Framerate);
@@ -55,7 +59,7 @@ namespace lfs::gui {
             ImGui::SetCursorPosY(text_y);
             ImGui::TextColored(theme::colors::kTextSecondary, "  ·  高斯点数: ");
             ImGui::SameLine(0.0f, 0.0f);
-            ImGui::SetCursorPosY(text_y);
+            ImGui::SetCursorPosY(mono_y);
             if (ctx.fonts.mono)
                 ImGui::PushFont(ctx.fonts.mono, theme::kFontSizeMono);
             const std::string splat_fmt = theme::formatCount(ctx.stats.splat_count);
@@ -94,7 +98,7 @@ namespace lfs::gui {
 
             dl->PopClipRect();
 
-            ImGui::SetCursorPos(ImVec2(log_btn_x, status_bar_pad_y));
+            ImGui::SetCursorPos(ImVec2(log_btn_x, btn_y));
             if (theme::iconTextButton(log_lbl, theme::IconType::Terminal, ImVec2(btn_w, log_btn_h))) {
                 ctx.log_drawer_open = !ctx.log_drawer_open;
             }
@@ -139,9 +143,12 @@ namespace lfs::gui {
             if (ImGui::BeginTable("##TblShortcuts", 2, ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_RowBg)) {
                 ImGui::TableSetupColumn("Key", ImGuiTableColumnFlags_WidthFixed, 175.0f * dpi_scale);
                 ImGui::TableSetupColumn("Action", ImGuiTableColumnFlags_WidthFixed, 320.0f * dpi_scale);
+                const float mono_delta =
+                    ctx.fonts.mono ? std::floor(theme::fontBaselineDelta(ctx.fonts.mono, theme::kFontSizeMono) + 0.5f) : 0.0f;
                 auto row = [&](const char* k, const char* desc) {
                     ImGui::TableNextRow();
                     ImGui::TableSetColumnIndex(0);
+                    ImGui::SetCursorPosY(ImGui::GetCursorPosY() + mono_delta);
                     if (ctx.fonts.mono)
                         ImGui::PushFont(ctx.fonts.mono, theme::kFontSizeMono);
                     ImGui::TextColored(theme::colors::kAccentHover, "%s", k);

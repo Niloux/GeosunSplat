@@ -208,3 +208,44 @@ TEST(SphericalBetaTest, FusedSbJointWidthDecayCapAndComponentLrMultipliers) {
         EXPECT_NEAR(std::abs(p[5] - init[5]), 2.0f * kLr, 1e-5f);
     }
 }
+
+TEST(SphericalBetaTest, BetaAwareChromaDecayAndFusedParity) {
+    using namespace lfs::core;
+
+    // Row 0: broad colored lobe (beta = 0.25) -> retains strong chroma pull toward grey.
+    // Row 1: sharp colored lobe (beta = 2.50) -> exp(-0.75 * beta) attenuates chroma decay so saturated specular stays.
+    const std::vector<float> init = {
+        0.9f, -0.2f, -0.2f, 0.5f, 0.5f, 0.25f,
+        0.9f, -0.2f, -0.2f, 0.5f, 0.5f, 2.50f};
+    Tensor sb_post = Tensor::from_vector(init, {2, 6}, Device::CUDA);
+    Tensor sb_fused = Tensor::from_vector(init, {2, 6}, Device::CUDA);
+    Tensor packed = Tensor::zeros({2, 12}, Device::CUDA, DataType::UInt8);
+    Tensor bounds = Tensor::zeros({1, 4}, Device::CUDA);
+    Tensor v_colors = Tensor::zeros({2, 3}, Device::CUDA);
+    Tensor dirs = Tensor::from_vector({1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f}, {2, 3}, Device::CUDA);
+
+    constexpr float kColorDecay = 0.0f;
+    constexpr float kChromaDecay = 0.12f;
+    lfs::training::kernels::launch_gut_sb_post_step(
+        sb_post.ptr<float>(), 2u, 1, 0.0f, 4.0f, kColorDecay, kChromaDecay, nullptr, nullptr);
+    fast_lfs::optimizer::adam_step_sb_joint_from_color(
+        sb_fused.ptr<float>(), packed.ptr<uint8_t>(), bounds.ptr<float>(), nullptr,
+        v_colors.ptr<float>(), dirs.ptr<float>(), nullptr, 3,
+        nullptr, 0, 0.0f, nullptr, 0, 1.0f,
+        2, 1, 8, 0.0025f, 0.9f, 0.999f, 1e-15f,
+        1.0f / (1.0f - 0.9f), 1.0f / std::sqrt(1.0f - 0.999f),
+        0.0f, 4.0f, kColorDecay, kChromaDecay, nullptr, 1, false, false, nullptr, 0u, nullptr);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+    const auto post_v = sb_post.cpu().to_vector();
+    const auto fused_v = sb_fused.cpu().to_vector();
+    for (size_t i = 0; i < post_v.size(); ++i) {
+        EXPECT_NEAR(post_v[i], fused_v[i], 1e-5f);
+    }
+
+    const float broad_drop = init[0] - post_v[0];
+    const float sharp_drop = init[6] - post_v[6];
+    EXPECT_GT(broad_drop, 0.01f);
+    EXPECT_GT(sharp_drop, 0.0f);
+    EXPECT_NEAR(sharp_drop / broad_drop, std::exp(-0.75f * (2.50f - 0.25f)), 1e-4f);
+}

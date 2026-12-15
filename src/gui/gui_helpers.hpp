@@ -23,14 +23,6 @@ namespace lfs::gui {
     std::string formatDuration(double sec);
     bool containsCaseInsensitive(std::string_view haystack, std::string_view needle);
     std::string truncateUtf8ToWidth(const std::string& text, float max_width);
-    void drawDashedRoundedRect(
-        ImDrawList* dl,
-        ImVec2 rmin,
-        ImVec2 rmax,
-        ImU32 col,
-        float rounding,
-        float dash_len,
-        float gap_len);
     void detachOwnedConsoleIfExplorerLaunch();
     void openDirectoryInExplorer(const std::filesystem::path& dir);
     bool drawCameraPickerPopup(

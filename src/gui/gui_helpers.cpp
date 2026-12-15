@@ -116,31 +116,6 @@ namespace lfs::gui {
         return best_len > 0 ? (text.substr(0, best_len) + "...") : "";
     }
 
-    void drawDashedRoundedRect(
-        ImDrawList* dl, const ImVec2 rmin, const ImVec2 rmax,
-        const ImU32 col, const float rounding, const float dash_len, const float gap_len) {
-        if (!dl)
-            return;
-        auto drawDashedEdge = [&](const ImVec2 a, const ImVec2 b) {
-            const float dx = b.x - a.x;
-            const float dy = b.y - a.y;
-            const float len = std::sqrt(dx * dx + dy * dy);
-            if (len <= 1.0f)
-                return;
-            const float ux = dx / len;
-            const float uy = dy / len;
-            for (float d = 0.0f; d < len; d += dash_len + gap_len) {
-                const float d2 = std::min(len, d + dash_len);
-                dl->AddLine(ImVec2(a.x + ux * d, a.y + uy * d),
-                            ImVec2(a.x + ux * d2, a.y + uy * d2), col, 1.2f);
-            }
-        };
-        drawDashedEdge(ImVec2(rmin.x + rounding, rmin.y), ImVec2(rmax.x - rounding, rmin.y));
-        drawDashedEdge(ImVec2(rmin.x + rounding, rmax.y), ImVec2(rmax.x - rounding, rmax.y));
-        drawDashedEdge(ImVec2(rmin.x, rmin.y + rounding), ImVec2(rmin.x, rmax.y - rounding));
-        drawDashedEdge(ImVec2(rmax.x, rmin.y + rounding), ImVec2(rmax.x, rmax.y - rounding));
-    }
-
     void detachOwnedConsoleIfExplorerLaunch() {
         DWORD pids[2]{};
         if (GetConsoleProcessList(pids, 2) == 1 &&

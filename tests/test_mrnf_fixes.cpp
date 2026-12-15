@@ -193,3 +193,42 @@ TEST(MRNFStrategyTest, LargeViewCountScalesPeakHalfLifeAndDelaysRetirement) {
     EXPECT_DOUBLE_EQ(mrnf.peak_half_life_steps(), 0.75 * 1891.0);
     EXPECT_EQ(mrnf.min_retire_iter(), 945);
 }
+
+TEST(MRNFStrategyTest, DeadGhostPruningRecyclesMatureLowOpacityRegardlessOfRenders) {
+    using namespace lfs::core;
+    constexpr size_t N = 4;
+    auto splats = make_test_splats(N);
+    // Raw opacities:
+    //   row 0: op < 0.04 (-4.0 -> ~0.018), mature birth (0 < 8), low peak, low renders (5 < 30) -> PRUNE
+    //   row 1: op < 0.04 (-4.0 -> ~0.018), newborn birth (9 >= 8), low peak, low renders (5) -> SPARE
+    //   row 2: op ~ 0.60 (+0.40 -> ~0.599), mature birth (0 < 8), low peak, low renders (5) -> SPARE (occluded backing)
+    //   row 3: op < 0.04 (-4.0 -> ~0.018), mature birth (0 < 8), high peak (0.05), low renders (5) -> SPARE
+    splats.opacity_raw().copy_from(
+        Tensor::from_vector({-4.0f, -4.0f, 0.40f, -4.0f}, {N, 1}, Device::CUDA));
+
+    lfs::training::MRNF mrnf(splats);
+    auto opt = param::OptimizationParameters::mrnf_defaults();
+    opt.max_cap = 100;
+    opt.refine_every = 10;
+    opt.start_refine = 0;
+    opt.stop_refine = 10000;
+    opt.iterations = 20000;
+    opt.grow_until_iter = 8000;
+    mrnf.initialize(opt);
+
+    mrnf._exchange_windows = 10; // warmup == 2 -> mature cutoff == 8.0f
+    mrnf._exchange_birth = Tensor::from_vector({0.0f, 9.0f, 0.0f, 0.0f}, {N}, Device::CUDA);
+    mrnf._blend_peak = Tensor::from_vector({0.002f, 0.002f, 0.002f, 0.05f}, {N}, Device::CUDA);
+    mrnf._blend_peak_scale = 1.0;
+    mrnf._renders = Tensor::from_vector({5.0f, 5.0f, 5.0f, 5.0f}, {N}, Device::CUDA);
+
+    // Must run on CUDA fused path.
+    const Tensor mask_cuda = mrnf.build_prune_mask(5000);
+    ASSERT_TRUE(mask_cuda.is_valid());
+    const auto cuda_bits = mask_cuda.cpu().to_vector_bool();
+    ASSERT_EQ(cuda_bits.size(), N);
+    EXPECT_TRUE(cuda_bits[0]);
+    EXPECT_FALSE(cuda_bits[1]);
+    EXPECT_FALSE(cuda_bits[2]);
+    EXPECT_FALSE(cuda_bits[3]);
+}

@@ -94,8 +94,25 @@ namespace lfs::training {
         // Optional [N] row the backward raises to each splat's largest blend weight (alpha x T)
         // over the pixels of the view. Empty when not in use.
         virtual lfs::core::Tensor blend_peak_scratch(int /*iter*/) { return {}; }
+        // Optional [N] Float32 per-splat behind-surface ghost confidence in [0, 1]
+        // plus per-step Float32 front/behind blend mass scratch rows.
+        struct BehindDistrustBuffers {
+            lfs::core::Tensor distrust;
+            lfs::core::Tensor step_front;
+            lfs::core::Tensor step_back;
+            lfs::core::Tensor step_confirm;
+        };
+        [[nodiscard]] virtual BehindDistrustBuffers behind_distrust_buffers(int /*iter*/) {
+            return {};
+        }
         // The scale, rank and flatten regularizers skip splats that did not contribute to the view.
         virtual bool regularize_rendered_only() const { return false; }
+
+        // Optional [K, 8] (ax, ay, az, r_sq, bx, by, bz, 0) CUDA camera free-space capsules.
+        [[nodiscard]] virtual const lfs::core::Tensor& camera_free_space_capsules() const {
+            static const lfs::core::Tensor empty;
+            return empty;
+        }
     };
 
     class ICheckpointStateAdopter {

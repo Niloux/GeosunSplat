@@ -30,7 +30,9 @@
 #include "lfs/kernels/ssim.cuh"
 #include "mesh_mask_kernels.cuh"
 #include "training/components/calibration_correction.hpp"
+#include "training/kernels/background_sh_math.hpp"
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <chrono>
 #include <cmath>
@@ -1387,6 +1389,16 @@ namespace lfs::training {
             entry["align_disp_p95_px"] = json_metric(view.align_disp_p95_px);
         if (view.solid255_alpha_lt05_frac)
             entry["solid255_alpha_lt05_frac"] = json_metric(view.solid255_alpha_lt05_frac);
+        if (view.solid255_alpha_lt05_lower_frac)
+            entry["solid255_alpha_lt05_lower_frac"] = json_metric(view.solid255_alpha_lt05_lower_frac);
+        if (view.solid255_alpha_lt05_upper_frac)
+            entry["solid255_alpha_lt05_upper_frac"] = json_metric(view.solid255_alpha_lt05_upper_frac);
+        if (view.solid255_alpha_lt09_frac)
+            entry["solid255_alpha_lt09_frac"] = json_metric(view.solid255_alpha_lt09_frac);
+        if (view.solid255_alpha_lt09_lower_frac)
+            entry["solid255_alpha_lt09_lower_frac"] = json_metric(view.solid255_alpha_lt09_lower_frac);
+        if (view.solid255_alpha_lt09_upper_frac)
+            entry["solid255_alpha_lt09_upper_frac"] = json_metric(view.solid255_alpha_lt09_upper_frac);
         if (view.solid255_pixel_fraction)
             entry["solid255_pixel_fraction"] = json_metric(view.solid255_pixel_fraction);
         if (view.sky128_alpha_gt01_frac)
@@ -1760,6 +1772,11 @@ namespace lfs::training {
                 {"align_disp_p95_px", json_metric(metrics.align_disp_p95_px)},
                 {"solid255_alpha_lt05_frac", json_metric(metrics.solid255_alpha_lt05_frac)},
                 {"solid255_alpha_lt05_worst5", json_metric(metrics.solid255_alpha_lt05_worst5)},
+                {"solid255_alpha_lt05_lower_frac", json_metric(metrics.solid255_alpha_lt05_lower_frac)},
+                {"solid255_alpha_lt05_upper_frac", json_metric(metrics.solid255_alpha_lt05_upper_frac)},
+                {"solid255_alpha_lt09_frac", json_metric(metrics.solid255_alpha_lt09_frac)},
+                {"solid255_alpha_lt09_lower_frac", json_metric(metrics.solid255_alpha_lt09_lower_frac)},
+                {"solid255_alpha_lt09_upper_frac", json_metric(metrics.solid255_alpha_lt09_upper_frac)},
                 {"solid255_pixel_fraction", json_metric(metrics.solid255_pixel_fraction)},
                 {"sky128_alpha_gt01_frac", json_metric(metrics.sky128_alpha_gt01_frac)},
                 {"sky128_pixel_fraction", json_metric(metrics.sky128_pixel_fraction)},
@@ -1851,7 +1868,9 @@ namespace lfs::training {
 
         std::vector<float> psnr_values, ssim_values, lpips_values, flip_values, normal_values, normal_flip_values;
         std::vector<float> depth_values, depth_median_values;
-        std::vector<float> solid255_hole_values, solid255_frac_values, sky128_leak_values, sky128_frac_values;
+        std::vector<float> solid255_hole_values, solid255_hole_lower_values, solid255_hole_upper_values;
+        std::vector<float> solid255_lt09_values, solid255_lt09_lower_values, solid255_lt09_upper_values;
+        std::vector<float> solid255_frac_values, sky128_leak_values, sky128_frac_values;
         std::vector<float> depth_std_p50_values, depth_std_p90_values;
         std::vector<float> psnr_photo_aligned_values, photo_gain_ev_values, align_disp_p95_values;
         std::vector<float> bias_r_values, bias_g_values, bias_b_values;
@@ -1930,6 +1949,53 @@ namespace lfs::training {
         }
 
         result.views.reserve(val_dataset_size);
+        std::array<double, 3> world_up_sum{0.0, 0.0, 0.0};
+        for (size_t i = 0; i < val_dataset_size; ++i) {
+            const auto* c = val_dataset->get_camera(i);
+            if (!c || !c->R().is_valid() || c->R().numel() < 9)
+                continue;
+            const auto r_cpu = c->R().to(lfs::core::DataType::Float32).cpu().contiguous();
+            const float* r_ptr = r_cpu.ptr<float>();
+            world_up_sum[0] += -static_cast<double>(r_ptr[3]);
+            world_up_sum[1] += -static_cast<double>(r_ptr[4]);
+            world_up_sum[2] += -static_cast<double>(r_ptr[5]);
+        }
+        const double world_up_norm = std::sqrt(
+            world_up_sum[0] * world_up_sum[0] +
+            world_up_sum[1] * world_up_sum[1] +
+            world_up_sum[2] * world_up_sum[2]);
+        const std::array<double, 3> world_up =
+            (world_up_norm > 1e-8 && std::isfinite(world_up_norm))
+                ? std::array<double, 3>{world_up_sum[0] / world_up_norm,
+                                        world_up_sum[1] / world_up_norm,
+                                        world_up_sum[2] / world_up_norm}
+                : std::array<double, 3>{0.0, -1.0, 0.0};
+
+        struct HemiRayKey {
+            int model = 0;
+            int w = 0;
+            int h = 0;
+            double fx = 0.0;
+            double fy = 0.0;
+            double cx = 0.0;
+            double cy = 0.0;
+            bool has_distortion = false;
+            std::array<double, 6> radial{};
+            std::array<double, 4> tangential{};
+            bool operator==(const HemiRayKey& o) const {
+                return model == o.model && w == o.w && h == o.h &&
+                       fx == o.fx && fy == o.fy && cx == o.cx && cy == o.cy &&
+                       has_distortion == o.has_distortion &&
+                       radial == o.radial && tangential == o.tangential;
+            }
+        };
+        struct CachedHemiRays {
+            HemiRayKey key;
+            std::vector<float> rays;
+        };
+        constexpr size_t kMaxHemiRayCacheEntries = 8;
+        std::vector<CachedHemiRays> hemi_ray_cache;
+
         for (size_t image_idx = 0; image_idx < val_dataset_size; ++image_idx) {
             if (on_view_boundary && !on_view_boundary()) {
                 result.cancelled = true;
@@ -2336,30 +2402,172 @@ namespace lfs::training {
                             }
                         }
 
+                        const auto is_lower_hemisphere_setup = [&]() {
+                            struct HemiContext {
+                                bool active = false;
+                                const float* rays = nullptr;
+                                float ux = 0.0f;
+                                float uy = -1.0f;
+                                float uz = 0.0f;
+                            } hc;
+                            if (!cam->R().is_valid() || cam->R().numel() < 9 || aw <= 0 || ah <= 0)
+                                return hc;
+                            const auto r_cpu = cam->R().to(lfs::core::DataType::Float32).cpu().contiguous();
+                            const float* rp = r_cpu.ptr<float>();
+                            hc.ux = static_cast<float>(
+                                static_cast<double>(rp[0]) * world_up[0] +
+                                static_cast<double>(rp[1]) * world_up[1] +
+                                static_cast<double>(rp[2]) * world_up[2]);
+                            hc.uy = static_cast<float>(
+                                static_cast<double>(rp[3]) * world_up[0] +
+                                static_cast<double>(rp[4]) * world_up[1] +
+                                static_cast<double>(rp[5]) * world_up[2]);
+                            hc.uz = static_cast<float>(
+                                static_cast<double>(rp[6]) * world_up[0] +
+                                static_cast<double>(rp[7]) * world_up[1] +
+                                static_cast<double>(rp[8]) * world_up[2]);
+
+                            namespace sky = lfs::training::background_sh;
+                            HemiRayKey key;
+                            key.w = aw;
+                            key.h = ah;
+                            sky::CameraDistortion<double> dist{};
+                            const bool use_undist = render_geometry.undistorted && !distorted_coordinates;
+                            bool key_valid = false;
+                            if (use_undist && render_geometry.width > 0 && render_geometry.height > 0 &&
+                                render_geometry.fx > 0.0f && render_geometry.fy > 0.0f) {
+                                key.model = sky::kModelPinhole;
+                                key.fx = static_cast<double>(render_geometry.fx) * (static_cast<double>(aw) / render_geometry.width);
+                                key.fy = static_cast<double>(render_geometry.fy) * (static_cast<double>(ah) / render_geometry.height);
+                                key.cx = static_cast<double>(render_geometry.cx) * (static_cast<double>(aw) / render_geometry.width);
+                                key.cy = static_cast<double>(render_geometry.cy) * (static_cast<double>(ah) / render_geometry.height);
+                                key_valid = true;
+                            } else if (cam->camera_width() > 0 && cam->camera_height() > 0) {
+                                const auto cm = cam->camera_model_type();
+                                key.model = static_cast<int>(cm);
+                                key.fx = static_cast<double>(cam->focal_x()) * (static_cast<double>(aw) / cam->camera_width());
+                                key.fy = static_cast<double>(cam->focal_y()) * (static_cast<double>(ah) / cam->camera_height());
+                                key.cx = static_cast<double>(cam->center_x()) * (static_cast<double>(aw) / cam->camera_width());
+                                key.cy = static_cast<double>(cam->center_y()) * (static_cast<double>(ah) / cam->camera_height());
+                                auto load_dist = [](const lfs::core::Tensor& src, double* dst, const size_t max_n) {
+                                    if (!src.is_valid() || src.numel() == 0)
+                                        return false;
+                                    auto host = src.is_contiguous() ? src : src.contiguous();
+                                    if (host.device() != lfs::core::Device::CPU)
+                                        host = host.cpu();
+                                    if (host.dtype() != lfs::core::DataType::Float32)
+                                        host = host.to(lfs::core::DataType::Float32);
+                                    const size_t n = std::min(max_n, host.numel());
+                                    const float* p = host.ptr<float>();
+                                    bool nz = false;
+                                    for (size_t k = 0; k < n; ++k) {
+                                        if (std::isfinite(p[k]) && p[k] != 0.0f) {
+                                            dst[k] = static_cast<double>(p[k]);
+                                            nz = true;
+                                        }
+                                    }
+                                    return nz;
+                                };
+                                const bool is_fish = (key.model == sky::kModelFisheye || key.model == sky::kModelThinPrismFisheye);
+                                const bool has_r = load_dist(cam->radial_distortion(), dist.radial, is_fish ? 4u : 6u);
+                                const bool has_t = (key.model == sky::kModelFisheye)
+                                                       ? false
+                                                       : load_dist(cam->tangential_distortion(), dist.tangential,
+                                                                   key.model == sky::kModelThinPrismFisheye ? 4u : 2u);
+                                dist.has_distortion = has_r || has_t;
+                                key.has_distortion = dist.has_distortion;
+                                std::copy_n(dist.radial, 6, key.radial.begin());
+                                std::copy_n(dist.tangential, 4, key.tangential.begin());
+                                key_valid = (key.fx > 0.0 && key.fy > 0.0) || key.model == sky::kModelEquirectangular;
+                            }
+                            if (!key_valid)
+                                return hc;
+
+                            const std::vector<float>* cached_rays = nullptr;
+                            for (const auto& entry : hemi_ray_cache) {
+                                if (entry.key == key) {
+                                    cached_rays = &entry.rays;
+                                    break;
+                                }
+                            }
+                            if (!cached_rays) {
+                                if (hemi_ray_cache.size() >= kMaxHemiRayCacheEntries) {
+                                    hemi_ray_cache.clear();
+                                }
+                                auto& entry = hemi_ray_cache.emplace_back();
+                                entry.key = key;
+                                entry.rays.assign(static_cast<size_t>(aw) * static_cast<size_t>(ah) * 3u, 0.0f);
+                                for (int py = 0; py < ah; ++py) {
+                                    for (int px = 0; px < aw; ++px) {
+                                        double dir[3]{};
+                                        bool ok = true;
+                                        sky::camera_ray<double>(
+                                            key.model, px, py, aw, ah,
+                                            key.fx, key.fy, key.cx, key.cy, dist, dir, &ok);
+                                        if (ok) {
+                                            const size_t base =
+                                                (static_cast<size_t>(py) * static_cast<size_t>(aw) +
+                                                 static_cast<size_t>(px)) * 3u;
+                                            entry.rays[base + 0] = static_cast<float>(dir[0]);
+                                            entry.rays[base + 1] = static_cast<float>(dir[1]);
+                                            entry.rays[base + 2] = static_cast<float>(dir[2]);
+                                        }
+                                    }
+                                }
+                                cached_rays = &entry.rays;
+                            }
+                            hc.rays = cached_rays->data();
+                            hc.active = true;
+                            return hc;
+                        };
+                        const auto hemi = is_lower_hemisphere_setup();
+
+                        struct SolidAlphaStats {
+                            size_t total = 0, lt05 = 0, lt09 = 0;
+                            size_t low_total = 0, low_lt05 = 0, low_lt09 = 0;
+                            size_t up_total = 0, up_lt05 = 0, up_lt09 = 0;
+                        };
+                        SolidAlphaStats solid_stats;
+                        const auto record_solid = [&](const size_t i, const float a) {
+                            ++solid_stats.total;
+                            const bool lt05 = !std::isfinite(a) || a < 0.5f;
+                            const bool lt09 = !std::isfinite(a) || a < 0.9f;
+                            if (lt05)
+                                ++solid_stats.lt05;
+                            if (lt09)
+                                ++solid_stats.lt09;
+                            if (hemi.active) {
+                                const float* r = hemi.rays + 3u * i;
+                                if ((r[0] * hemi.ux + r[1] * hemi.uy + r[2] * hemi.uz) < 0.0f) {
+                                    ++solid_stats.low_total;
+                                    if (lt05)
+                                        ++solid_stats.low_lt05;
+                                    if (lt09)
+                                        ++solid_stats.low_lt09;
+                                } else {
+                                    ++solid_stats.up_total;
+                                    if (lt05)
+                                        ++solid_stats.up_lt05;
+                                    if (lt09)
+                                        ++solid_stats.up_lt09;
+                                }
+                            }
+                        };
+                        bool has_solid_domain = false;
                         if (!sem_u8.empty()) {
-                            size_t solid_total = 0, solid_holes = 0;
+                            has_solid_domain = true;
                             size_t sky_total = 0, sky_leaks = 0;
                             for (size_t i = 0; i < hw; ++i) {
                                 const uint8_t sv = sem_u8[i];
                                 const float a = alpha_ptr[i];
                                 if (sv > lfs::training::kernels::kMaskSolidByteMin) {
-                                    ++solid_total;
-                                    if (!std::isfinite(a) || a < 0.5f)
-                                        ++solid_holes;
+                                    record_solid(i, a);
                                 } else if (sv >= lfs::training::kernels::kMaskSegmentByteMin &&
                                            sv <= lfs::training::kernels::kMaskKeepByteMin) {
                                     ++sky_total;
                                     if (std::isfinite(a) && a > 0.1f)
                                         ++sky_leaks;
                                 }
-                            }
-                            view.solid255_pixel_fraction =
-                                static_cast<float>(solid_total) / static_cast<float>(hw);
-                            solid255_frac_values.push_back(*view.solid255_pixel_fraction);
-                            if (solid_total > 0) {
-                                view.solid255_alpha_lt05_frac =
-                                    static_cast<float>(solid_holes) / static_cast<float>(solid_total);
-                                solid255_hole_values.push_back(*view.solid255_alpha_lt05_frac);
                             }
                             view.sky128_pixel_fraction =
                                 static_cast<float>(sky_total) / static_cast<float>(hw);
@@ -2370,22 +2578,39 @@ namespace lfs::training {
                                 sky128_leak_values.push_back(*view.sky128_alpha_gt01_frac);
                             }
                         } else if (!keep_u8.empty()) {
-                            size_t keep_total = 0, keep_holes = 0;
+                            has_solid_domain = true;
                             for (size_t i = 0; i < hw; ++i) {
-                                if (keep_u8[i] != 0) {
-                                    ++keep_total;
-                                    const float a = alpha_ptr[i];
-                                    if (!std::isfinite(a) || a < 0.5f)
-                                        ++keep_holes;
-                                }
+                                if (keep_u8[i] != 0)
+                                    record_solid(i, alpha_ptr[i]);
                             }
+                        }
+                        if (has_solid_domain) {
                             view.solid255_pixel_fraction =
-                                static_cast<float>(keep_total) / static_cast<float>(hw);
+                                static_cast<float>(solid_stats.total) / static_cast<float>(hw);
                             solid255_frac_values.push_back(*view.solid255_pixel_fraction);
-                            if (keep_total > 0) {
+                            if (solid_stats.total > 0) {
                                 view.solid255_alpha_lt05_frac =
-                                    static_cast<float>(keep_holes) / static_cast<float>(keep_total);
+                                    static_cast<float>(solid_stats.lt05) / static_cast<float>(solid_stats.total);
                                 solid255_hole_values.push_back(*view.solid255_alpha_lt05_frac);
+                                view.solid255_alpha_lt09_frac =
+                                    static_cast<float>(solid_stats.lt09) / static_cast<float>(solid_stats.total);
+                                solid255_lt09_values.push_back(*view.solid255_alpha_lt09_frac);
+                            }
+                            if (solid_stats.low_total > 0) {
+                                view.solid255_alpha_lt05_lower_frac =
+                                    static_cast<float>(solid_stats.low_lt05) / static_cast<float>(solid_stats.low_total);
+                                solid255_hole_lower_values.push_back(*view.solid255_alpha_lt05_lower_frac);
+                                view.solid255_alpha_lt09_lower_frac =
+                                    static_cast<float>(solid_stats.low_lt09) / static_cast<float>(solid_stats.low_total);
+                                solid255_lt09_lower_values.push_back(*view.solid255_alpha_lt09_lower_frac);
+                            }
+                            if (solid_stats.up_total > 0) {
+                                view.solid255_alpha_lt05_upper_frac =
+                                    static_cast<float>(solid_stats.up_lt05) / static_cast<float>(solid_stats.up_total);
+                                solid255_hole_upper_values.push_back(*view.solid255_alpha_lt05_upper_frac);
+                                view.solid255_alpha_lt09_upper_frac =
+                                    static_cast<float>(solid_stats.up_lt09) / static_cast<float>(solid_stats.up_total);
+                                solid255_lt09_upper_values.push_back(*view.solid255_alpha_lt09_upper_frac);
                             }
                         }
 
@@ -2713,6 +2938,11 @@ namespace lfs::training {
         }
         result.align_disp_p95_px = mean_of_finite(align_disp_p95_values);
         result.solid255_alpha_lt05_frac = mean_of_finite(solid255_hole_values);
+        result.solid255_alpha_lt05_lower_frac = mean_of_finite(solid255_hole_lower_values);
+        result.solid255_alpha_lt05_upper_frac = mean_of_finite(solid255_hole_upper_values);
+        result.solid255_alpha_lt09_frac = mean_of_finite(solid255_lt09_values);
+        result.solid255_alpha_lt09_lower_frac = mean_of_finite(solid255_lt09_lower_values);
+        result.solid255_alpha_lt09_upper_frac = mean_of_finite(solid255_lt09_upper_values);
         if (!solid255_hole_values.empty()) {
             auto sorted_holes = solid255_hole_values;
             std::ranges::sort(sorted_holes, std::greater<float>{});

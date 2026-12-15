@@ -135,6 +135,32 @@ namespace lfs::gui {
         }
     } // namespace
 
+    namespace {
+        void addRadialGradientDisc(
+            ImDrawList* dl, const ImVec2 center, const float radius,
+            const ImU32 center_col, const ImU32 edge_col, const int segments = 48) {
+            if (!dl || radius <= 1.0f || segments < 3)
+                return;
+            const ImVec2 uv = ImGui::GetFontTexUvWhitePixel();
+            dl->PrimReserve(segments * 3, segments + 1);
+            const ImDrawIdx center_idx = static_cast<ImDrawIdx>(dl->_VtxCurrentIdx);
+            dl->PrimWriteVtx(center, uv, center_col);
+            for (int i = 0; i < segments; ++i) {
+                const float ang = (2.0f * kPi * static_cast<float>(i)) / static_cast<float>(segments);
+                dl->PrimWriteVtx(
+                    ImVec2(center.x + std::cos(ang) * radius, center.y + std::sin(ang) * radius),
+                    uv, edge_col);
+            }
+            for (int i = 0; i < segments; ++i) {
+                const ImDrawIdx a = static_cast<ImDrawIdx>(center_idx + 1 + i);
+                const ImDrawIdx b = static_cast<ImDrawIdx>(center_idx + 1 + ((i + 1) % segments));
+                dl->PrimWriteIdx(center_idx);
+                dl->PrimWriteIdx(a);
+                dl->PrimWriteIdx(b);
+            }
+        }
+    } // namespace
+
     void drawEmptyViewportBackdrop(
         ImDrawList* dl, const ImVec2 rect_min, const ImVec2 rect_max, const float dpi_scale) {
         if (!dl)
@@ -147,17 +173,21 @@ namespace lfs::gui {
         dl->PushClipRect(rect_min, rect_max, true);
 
         const ImVec2 center((rect_min.x + rect_max.x) * 0.5f, (rect_min.y + rect_max.y) * 0.48f);
-        const float glow_r = std::min(w, h) * 0.55f;
-        dl->AddCircleFilled(center, glow_r, IM_COL32(76, 139, 245, 9), 48);
-        dl->AddCircleFilled(center, glow_r * 0.55f, IM_COL32(76, 139, 245, 11), 40);
+        const float glow_r = std::min(w, h) * 0.62f;
+        addRadialGradientDisc(dl, center, glow_r, IM_COL32(76, 139, 245, 16), IM_COL32(76, 139, 245, 0), 56);
+        addRadialGradientDisc(dl, center, glow_r * 0.52f, IM_COL32(98, 155, 248, 10), IM_COL32(98, 155, 248, 0), 48);
 
         const float step = std::max(18.0f, 28.0f * dpi_scale);
-        const ImU32 dot_col = IM_COL32(255, 255, 255, 15);
+        const float max_dist = std::max(1.0f, std::sqrt(w * w + h * h) * 0.55f);
         const float start_x = rect_min.x + std::fmod(w * 0.5f, step);
         const float start_y = rect_min.y + std::fmod(h * 0.5f, step);
         for (float y = start_y; y < rect_max.y; y += step) {
+            const float dy = y - center.y;
             for (float x = start_x; x < rect_max.x; x += step) {
-                dl->AddRectFilled(ImVec2(x, y), ImVec2(x + 1.5f, y + 1.5f), dot_col);
+                const float dx = x - center.x;
+                const float t = std::clamp(std::sqrt(dx * dx + dy * dy) / max_dist, 0.0f, 1.0f);
+                const int alpha = static_cast<int>(std::lround(15.0f - 11.0f * t));
+                dl->AddRectFilled(ImVec2(x, y), ImVec2(x + 1.5f, y + 1.5f), IM_COL32(255, 255, 255, alpha));
             }
         }
 

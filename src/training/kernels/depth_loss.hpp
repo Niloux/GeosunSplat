@@ -188,7 +188,10 @@ namespace lfs::training::kernels {
     // Builds conservative per-pixel empty-air depth limit (5x5 local min minus max(10cm, 6%*d),
     // clamped by optional rendered median_depth so solid surfaces closer than a deep-biased prior
     // are never eroded) and suppression weight, masking out any pixel whose 5x5 neighborhood
-    // touches invalid target.
+    // touches invalid target. Optionally emits symmetric behind-surface occlusion limits/weights
+    // gated by strict 5x5 surface smoothness and Solid Keep (>224) mask pixels (-2.0 for !med_ok
+    // see-through/glass, -1.0 for !smooth or 192 transition), and per-pixel Keep (192+255) metric
+    // prior surface depth in ray-parameter units (prior_depth_out).
     void launch_build_free_space_map(
         const float* target_depth,
         int width,
@@ -201,6 +204,14 @@ namespace lfs::training::kernels {
         cudaStream_t stream = nullptr,
         const float* pixel_weight = nullptr,
         const DepthRayGrid* ray_grid = nullptr,
-        const float* median_depth = nullptr);
+        const float* median_depth = nullptr,
+        float behind_weight = 0.0f,
+        float* behind_limit_out = nullptr,
+        float* behind_weight_out = nullptr,
+        const uint8_t* solid_mask_u8 = nullptr,
+        const float* solid_mask_f32 = nullptr,
+        bool solid_mask_is_band = false,
+        const uint8_t* solid_override_u8 = nullptr,
+        float* prior_depth_out = nullptr);
 
 } // namespace lfs::training::kernels

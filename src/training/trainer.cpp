@@ -749,6 +749,8 @@ namespace lfs::training {
         median_depth_grad_ = {};
         free_space_limit_ = {};
         free_space_weight_ = {};
+        behind_surface_limit_ = {};
+        behind_surface_weight_ = {};
         normal_consistency_scalar_ = {};
         normal_consistency_partials_ = {};
         normal_prior_depth_scalar_ = {};
@@ -3124,6 +3126,8 @@ namespace lfs::training {
         median_depth_grad_ = {};
         free_space_limit_ = {};
         free_space_weight_ = {};
+        behind_surface_limit_ = {};
+        behind_surface_weight_ = {};
         normal_consistency_scalar_ = {};
         normal_consistency_partials_ = {};
         normal_prior_depth_scalar_ = {};
@@ -3969,6 +3973,10 @@ namespace lfs::training {
                 scene_->getAllCameras());
             if (!training_photographs)
                 return lfs::Status::failure(training_photographs.error());
+            grazing_surfel_prior_.reset();
+            grazing_surfel_start_iter_ = 0;
+            grazing_surfel_last_count_iter_ = -1;
+            grazing_surfel_logged_active_ = false;
             if (aux_pipeline_config.load_depths) {
                 size_t cameras_with_depth = 0;
                 for (const auto& cam : train_dataset_->get_cameras()) {
@@ -3989,6 +3997,29 @@ namespace lfs::training {
                     LOG_INFO("Depth maps available for {}/{} training cameras",
                              cameras_with_depth, train_dataset_->get_cameras().size());
                     fitDepthAnchors(cameras_with_depth);
+                    if (params_.optimization.gut && current_iteration_.load() == 0 && strategy_) {
+                        const bool has_exact_metric_anchor = std::ranges::any_of(
+                            depth_anchors_,
+                            [](const auto& entry) {
+                                return entry.second.valid && entry.second.metric_exact;
+                            });
+                        if (has_exact_metric_anchor) {
+                            const auto cropbox =
+                                scene_ ? resolve_training_cropbox_geom(*scene_) : std::nullopt;
+                            auto gsp = std::make_unique<GrazingSurfelPrior>();
+                            if (gsp->build_from_initial_points(
+                                    strategy_->get_model().means(),
+                                    cropbox,
+                                    strategy_->camera_free_space_capsules(),
+                                    0.25f) &&
+                                gsp->is_ready()) {
+                                grazing_surfel_prior_ = std::move(gsp);
+                                grazing_surfel_start_iter_ = std::clamp<int>(
+                                    static_cast<int>(train_dataset_->get_cameras().size()),
+                                    300, 1200);
+                            }
+                        }
+                    }
                 }
             }
             if (aux_pipeline_config.load_normals) {

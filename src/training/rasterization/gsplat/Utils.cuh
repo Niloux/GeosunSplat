@@ -162,7 +162,9 @@ namespace gsplat_lfs {
         vec4& v_quat,
         vec3& v_scale) {
         float w = quat[0], x = quat[1], y = quat[2], z = quat[3];
-        float sx = 1.0f / scale[0], sy = 1.0f / scale[1], sz = 1.0f / scale[2];
+        float sx = 1.0f / fmaxf(scale[0], 1e-12f);
+        float sy = 1.0f / fmaxf(scale[1], 1e-12f);
+        float sz = 1.0f / fmaxf(scale[2], 1e-12f);
 
         // M = R * S
         mat3 S = mat3(sx, 0.f, 0.f, 0.f, sy, 0.f, 0.f, 0.f, sz);
