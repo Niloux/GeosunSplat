@@ -106,6 +106,9 @@ namespace lfs::gui {
     void PartitionFlow::startPart(GuiAppContext& ctx, const std::size_t index) {
         part_index_ = index;
         const auto& part = run_.parts()[index];
+        // Start every part from the untouched user parameters so the previous
+        // part's scaled iteration count does not leak into this one.
+        ctx.session.params() = base_params_;
         run_.applyPartParameters(ctx.session.params(), part);
 
         std::string error;
@@ -122,9 +125,9 @@ namespace lfs::gui {
         ctx.compare_panel.resetResources();
 
         phase_ = Phase::Training;
-        status_message_ = std::format("正在训练第 {}/{} 块（{} 帧，{} 种子点，预算 {}）",
+        status_message_ = std::format("正在训练第 {}/{} 块（{} 帧，{} 迭代，{} 种子点，预算 {}）",
                                       index + 1, run_.parts().size(), part.frame_count,
-                                      part.seed_points, part.max_cap);
+                                      part.iterations, part.seed_points, part.max_cap);
     }
 
     void PartitionFlow::startMerge(GuiAppContext& ctx) {
@@ -249,6 +252,18 @@ namespace lfs::gui {
         settings_.parts = std::max(0, settings_.parts);
         ImGui::InputInt("每块最大图像数", &settings_.max_images);
         settings_.max_images = std::max(1, settings_.max_images);
+        ImGui::InputInt("每块最小图像数", &settings_.min_images);
+        settings_.min_images = std::clamp(settings_.min_images, 1, settings_.max_images);
+        ImGui::TextWrapped("每块迭代次数 = max(50 × 本块图像数, 总迭代 × 本块图像占比)，"
+                           "即 600 张=30000、300 张=15000；不足最小图像数的块会并入最近的相邻块。");
+        ImGui::TextWrapped("“每块最大图像数”是本块核心相机的硬上限，超出会继续二分；"
+                           "ring 借用相机不计入上限，所以每块文件夹里的照片数可能略多一些。");
+        ImGui::SliderFloat("区域外近处保留比例", &settings_.outside_near_fraction, 0.0f, 1.0f,
+                           "%.2f");
+        ImGui::SliderFloat("区域外远处保留比例", &settings_.outside_far_fraction, 0.0f, 1.0f,
+                           "%.2f");
+        ImGui::TextWrapped("本块区域内的 LAS 点全部保留，区域外按到本块区域的距离由近到远渐变"
+                           "抽稀：近处多、远处少，整场范围仍然保留。");
         ImGui::SliderFloat("高斯预算倍率", &settings_.budget_scale, 1.0f, 6.0f, "%.2f");
         int method = index_of(kMethods, 3, settings_.method);
         if (ImGui::Combo("分区方法", &method, kMethods, 3)) {
@@ -292,9 +307,9 @@ namespace lfs::gui {
                 for (const auto& part : run_.parts()) {
                     ImGui::PushID(part.index);
                     const bool current = running && part.index == static_cast<int>(part_index_);
-                    ImGui::Text("part_%03d  %d 帧  %lld 种子点  预算 %d", part.index,
-                                part.frame_count, static_cast<long long>(part.seed_points),
-                                part.max_cap);
+                    ImGui::Text("part_%03d  %d 帧  %d 迭代  %lld 种子点  预算 %d", part.index,
+                                part.frame_count, part.iterations,
+                                static_cast<long long>(part.seed_points), part.max_cap);
                     std::error_code ec;
                     if (!running && phase_ != Phase::Preparing &&
                         lfs::core::native_fs::is_regular_file(part.ply, ec)) {

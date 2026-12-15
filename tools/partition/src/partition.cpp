@@ -581,6 +581,75 @@ int absorb_tiny_parts(std::vector<int32_t>& home, std::vector<int32_t>& own,
     return renumber_parts(home, own);
 }
 
+// Hard cap on a part's core: a part owning more than `cap` cameras is
+// bisected along its widest spatial axis until every half fits. The cut near
+// the middle keeps `min_size` cameras on each side when the part is big
+// enough; below that the cap wins. Ring cameras are extra by definition and
+// never count towards the cap. `own` (ownership of the joint graph's patch
+// nodes) follows the split by nearest camera; it is null when point ownership
+// is recomputed from the final labels instead.
+int cap_part_cores(std::vector<int32_t>& home, std::vector<int32_t>* own,
+                   const std::vector<float>& centers, const Dataset& ds,
+                   const std::vector<int64_t>& pick, int64_t cap, int64_t min_size) {
+    if (cap <= 0) return 0;
+    int K = 0;
+    for (int32_t h : home) K = std::max(K, h + 1);
+    std::vector<std::vector<int32_t>> groups((size_t)K);
+    for (size_t i = 0; i < home.size(); i++)
+        if (home[(size_t)i] >= 0) groups[(size_t)home[(size_t)i]].push_back((int32_t)i);
+
+    for (size_t g = 0; g < groups.size(); g++) {
+        if ((int64_t)groups[(size_t)g].size() <= cap) continue;
+        std::vector<int32_t> cam = groups[(size_t)g];
+        // Widest axis of the part's cameras: cutting there keeps the halves
+        // contiguous instead of slicing across the capture path.
+        float lo[3] = {1e30f, 1e30f, 1e30f}, hi[3] = {-1e30f, -1e30f, -1e30f};
+        for (int32_t c : cam)
+            for (int r = 0; r < 3; r++) {
+                lo[r] = std::min(lo[r], centers[(size_t)c * 3 + r]);
+                hi[r] = std::max(hi[r], centers[(size_t)c * 3 + r]);
+            }
+        int axis = 0;
+        for (int r = 1; r < 3; r++)
+            if (hi[r] - lo[r] > hi[axis] - lo[axis]) axis = r;
+        std::stable_sort(cam.begin(), cam.end(), [&](int32_t a, int32_t b) {
+            const float x = centers[(size_t)a * 3 + axis], y = centers[(size_t)b * 3 + axis];
+            return x != y ? x < y : a < b;
+        });
+        const int64_t n = (int64_t)cam.size();
+        const int64_t at = n >= 2 * min_size ? min_size + (n - 2 * min_size) / 2 : n / 2;
+        std::vector<int32_t> other(cam.begin() + (std::ptrdiff_t)at, cam.end());
+        cam.resize((size_t)at);
+        groups[(size_t)g] = cam;
+        const int32_t fresh = (int32_t)groups.size();
+        for (int32_t c : other) home[(size_t)c] = fresh;
+
+        if (own) {
+            std::vector<float> pa((size_t)cam.size() * 3), pb((size_t)other.size() * 3);
+            for (size_t i = 0; i < cam.size(); i++)
+                for (int r = 0; r < 3; r++) pa[i * 3 + (size_t)r] = centers[(size_t)cam[i] * 3 + (size_t)r];
+            for (size_t i = 0; i < other.size(); i++)
+                for (int r = 0; r < 3; r++) pb[i * 3 + (size_t)r] = centers[(size_t)other[i] * 3 + (size_t)r];
+            const KdTree3 tree_a(pa.data(), (int64_t)cam.size());
+            const KdTree3 tree_b(pb.data(), (int64_t)other.size());
+            for (size_t j = 0; j < own->size(); j++) {
+                if ((*own)[j] != (int32_t)g) continue;
+                const int64_t i = pick[j];
+                const float q[3] = {(float)ds.xyz[(size_t)i * 3 + 0], (float)ds.xyz[(size_t)i * 3 + 1],
+                                    (float)ds.xyz[(size_t)i * 3 + 2]};
+                float da = 0, db = 0;
+                int32_t ia = -1, ib = -1;
+                tree_a.query(q, -1, 1, &da, &ia);
+                tree_b.query(q, -1, 1, &db, &ib);
+                if (ib >= 0 && (ia < 0 || db < da)) (*own)[j] = fresh;
+            }
+        }
+        groups.push_back(std::move(other));
+    }
+    std::vector<int32_t> unused;
+    return renumber_parts(home, own ? *own : unused);
+}
+
 void account_for_disconnected_parts(const part::graph::WeightedGraph& g,
                                     part::graph::LabelCutOptions& options) {
     if (!options.parts) return;
@@ -996,7 +1065,8 @@ ScenePartition partition_scene(const Dataset& ds, const Covisibility& cov,
     } else if (graph_cut) {
         const Visibility vis = visibility_of(ds, cov, pick, p.frame_centers, n_cam, cancel);
         stop_if(cancel);
-        const int64_t min_final = std::max<int64_t>(2, n_cam / 50);
+        const int64_t min_final = std::max<int64_t>(
+            {2, n_cam / 50, static_cast<int64_t>(std::max(0, opt.min_images))});
         int32_t n_patch = 0;
         const std::vector<int32_t> patch = patch_points(vis, n_patch);
         constexpr double kSmooth = 2.0;
@@ -1068,7 +1138,8 @@ ScenePartition partition_scene(const Dataset& ds, const Covisibility& cov,
         co.parts = opt.parts > 0 ? (size_t)opt.parts : 0;
         co.leaf_max = (double)std::max(1, opt.max_images);
         co.min_part = 2;
-        co.min_final = (size_t)std::max<int64_t>(2, n_cam / 50);
+        co.min_final = static_cast<size_t>(std::max<int64_t>(
+            {2, n_cam / 50, static_cast<int64_t>(std::max(0, opt.min_images))}));
         co.cancel = cancel;
         account_for_disconnected_parts(cov.cameras, co);
         p.frame_label = part::graph::cut_labels(cov.cameras, co);
@@ -1103,6 +1174,10 @@ ScenePartition partition_scene(const Dataset& ds, const Covisibility& cov,
                 if (pick_part >= 0) p.frame_label[(size_t)i] = pick_part;
             }
         }
+        if (n_real == 0) {
+            // The whole dataset is below the minimum part size: keep one part.
+            std::fill(p.frame_label.begin(), p.frame_label.end(), 0);
+        }
         std::vector<int64_t> count((size_t)n_parts, 0);
         for (int32_t l : p.frame_label) count[(size_t)l]++;
         std::vector<int> order((size_t)n_parts);
@@ -1115,6 +1190,20 @@ ScenePartition partition_scene(const Dataset& ds, const Covisibility& cov,
             if (count[(size_t)k] > 0) remap[(size_t)k] = next++;
         for (int32_t& l : p.frame_label) l = remap[(size_t)l];
         p.num_parts = next;
+    }
+    // max_images is a hard ceiling on a part's core cameras, whatever the cut
+    // above produced; rings still come on top of it.
+    if (opt.method != PartitionMethod::Voronoi && opt.max_images > 0) {
+        const int before = p.num_parts;
+        p.num_parts = cap_part_cores(p.frame_label, graph_cut ? &own : nullptr, p.frame_centers,
+                                     ds, pick, (int64_t)opt.max_images,
+                                     std::max<int64_t>(2, (int64_t)opt.min_images));
+        if (log && p.num_parts != before) {
+            char buf[160];
+            std::snprintf(buf, sizeof buf, "core cap %d cameras: %d parts became %d",
+                          opt.max_images, before, p.num_parts);
+            log(buf);
+        }
     }
     if (p.num_parts > 254) throw std::runtime_error("partition: more than 254 parts");
     stop_if(cancel);
@@ -1303,9 +1392,12 @@ Json make_options_json(const PartitionOptions& o) {
     add("method", str(partition_method_name(o.method)));
     add("parts", num(o.parts));
     add("max_images", num(o.max_images));
+    add("min_images", num(o.min_images));
     add("ring_fraction", num(o.ring_fraction));
     add("ring_min_points", num(o.ring_min_points));
     add("outside_seed_fraction", num(o.outside_seed_fraction));
+    add("outside_near_fraction", num(o.outside_near_fraction));
+    add("outside_far_fraction", num(o.outside_far_fraction));
     add("max_seeds", num(o.max_seeds));
     add("source", str(covisibility_source_name(o.source)));
     add("max_projected_points", num(o.max_projected_points));
@@ -1393,9 +1485,14 @@ ScenePartition read_partition(const std::string& json_path, std::string* dataset
     if (const Json* o = root.find("options"); o && o->is_object()) {
         p.options.parts = o->get_int("parts", 0);
         p.options.max_images = o->get_int("max_images", p.options.max_images);
+        p.options.min_images = o->get_int("min_images", p.options.min_images);
         p.options.ring_fraction = (float)o->get_double("ring_fraction", p.options.ring_fraction);
         p.options.outside_seed_fraction =
             (float)o->get_double("outside_seed_fraction", p.options.outside_seed_fraction);
+        p.options.outside_near_fraction =
+            (float)o->get_double("outside_near_fraction", p.options.outside_near_fraction);
+        p.options.outside_far_fraction =
+            (float)o->get_double("outside_far_fraction", p.options.outside_far_fraction);
         if (const Json* m = o->find("method"))
             partition_method_from_name(m->as_string(), p.options.method);
         p.options.ring_min_points = o->get_int("ring_min_points", p.options.ring_min_points);

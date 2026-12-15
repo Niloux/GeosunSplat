@@ -383,6 +383,7 @@ namespace lfs::app {
             "  -o, --output mesh.ply      destination PLY\n"
             "  --osgb DIR                 destination folder of the textured OSGB model; needed\n"
             "                             while the texture bake is on (see --no-texture)\n"
+            "  --progress-file FILE       JSONL stage events (stage_start, stage_done, completed)\n"
             "  --no-texture               write the PLY only, without baking a texture or OSGB\n"
             "  --texel-size V             texel size on the surface; 0 derives it (default 0)\n"
             "  --texture-size N           texture page side (default 4096)\n"
@@ -567,6 +568,7 @@ namespace lfs::app {
                               const int min_sm) {
             params->optimization.headless = true;
             apply_process_tuning();
+            ProgressReporter reporter(params->progress_file);
             if (const auto gpu = preflight_gpu(min_sm); !gpu.ok) {
                 LOG_ERROR("{}", gpu.error);
                 teardown_and_exit(1, false);
@@ -617,8 +619,28 @@ namespace lfs::app {
                 teardown_and_exit(1, false);
             }
 
-            const auto progress = [](const float value, const std::string& stage) {
-                LOG_INFO("Mesh: {:>5.1f}%  {}", static_cast<double>(value) * 100.0, stage);
+            std::string current_stage;
+            std::size_t stage_index = 0;
+            std::chrono::steady_clock::time_point stage_started_at{};
+            const auto close_stage = [&] {
+                if (current_stage.empty())
+                    return;
+                const auto seconds =
+                    std::chrono::duration<double>(std::chrono::steady_clock::now() - stage_started_at).count();
+                reporter.emit({{"type", "stage_done"}, {"stage", current_stage},
+                               {"stage_index", stage_index}, {"seconds", seconds}});
+                current_stage.clear();
+            };
+            const auto progress = [&](const float, const std::string& stage) {
+                if (stage == current_stage)
+                    return true;
+                close_stage();
+                current_stage = stage;
+                ++stage_index;
+                stage_started_at = std::chrono::steady_clock::now();
+                LOG_DELIVERY("Mesh: {}", stage);
+                reporter.emit(
+                    {{"type", "stage_start"}, {"stage", stage}, {"stage_index", stage_index}});
                 return true;
             };
             std::optional<lfs::training::SplatMesh> mesh;
@@ -629,29 +651,41 @@ namespace lfs::app {
                     progress, appearance_known ? trainer->getPPISP() : nullptr);
             } catch (const std::exception& e) {
                 LOG_ERROR("Mesh extraction failed: {}", e.what());
+                reporter.emit({{"type", "failed"}, {"stage", current_stage}, {"error", e.what()}});
                 trainer->shutdown();
                 static_cast<void>(trainer.release());
                 teardown_and_exit(1, false);
             }
+            close_stage();
 
             std::error_code ec;
             const auto parent = params->mesh_output.parent_path();
             if (!parent.empty())
                 lfs::core::native_fs::create_directories(parent, ec);
             lfs::training::write_splat_mesh_ply(*mesh, params->mesh_output);
-            LOG_INFO("Mesh written to {}: {} vertices, {} faces, {} views, {}s",
-                     lfs::core::path_to_utf8(params->mesh_output), mesh->vertices.size(), mesh->faces.size(), mesh->views,
-                     mesh->seconds_render + mesh->seconds_fusion + mesh->seconds_extract +
-                         mesh->seconds_color + mesh->seconds_simplify);
+            const auto seconds = mesh->seconds_render + mesh->seconds_fusion + mesh->seconds_extract +
+                                 mesh->seconds_color + mesh->seconds_simplify;
+            LOG_DELIVERY("Mesh written to {}: {} vertices, {} faces, {} views, {}s",
+                         lfs::core::path_to_utf8(params->mesh_output), mesh->vertices.size(), mesh->faces.size(),
+                         mesh->views, seconds);
+            size_t tiles = 0;
             if (mesh->tiled) {
-                size_t tiles = 0;
                 for (const auto& level : mesh->tiled->levels)
                     if (level.level == 0)
                         ++tiles;
                 lfs::training::write_splat_mesh_osgb(*mesh->tiled, osgb_dir);
-                LOG_INFO("OSGB model written to {} ({} tiles, {} level files)",
-                         lfs::core::path_to_utf8(osgb_dir), tiles, mesh->tiled->levels.size());
+                LOG_DELIVERY("OSGB model written to {} ({} tiles, {} level files)",
+                             lfs::core::path_to_utf8(osgb_dir), tiles, mesh->tiled->levels.size());
             }
+            reporter.emit({{"type", "completed"},
+                           {"output", lfs::core::path_to_utf8(params->mesh_output)},
+                           {"vertices", mesh->vertices.size()},
+                           {"faces", mesh->faces.size()},
+                           {"views", mesh->views},
+                           {"seconds", seconds},
+                           {"osgb", mesh->tiled ? lfs::core::path_to_utf8(osgb_dir) : std::string()},
+                           {"tiles", tiles},
+                           {"level_files", mesh->tiled ? mesh->tiled->levels.size() : 0}});
             trainer->shutdown();
             static_cast<void>(trainer.release());
             teardown_and_exit(0, true);

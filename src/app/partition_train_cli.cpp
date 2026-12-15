@@ -53,6 +53,9 @@ namespace lfs::app {
                 "executable and your training options, and merges the trained splats into\n"
                 "one PLY. Camera models, masks, depth/normal sidecars and the user mask\n"
                 "mode are kept unchanged; only the image list and seed points are subset.\n"
+                "Each part runs max(50 * part_images, iterations * part_images /\n"
+                "dataset_images): 600 images -> 30000, 300 images -> 15000. Parts below\n"
+                "--partition-min-images are absorbed into their nearest neighbour.\n"
                 "\n"
                 "training options (any normal training flag):\n"
                 "  -d, --data-path DIR     COLMAP dataset (sparse/0 + images/)\n"
@@ -61,7 +64,10 @@ namespace lfs::app {
                 "\n"
                 "partition options:\n"
                 "  --partition-parts N               fixed number of parts (0 = by max images)\n"
-                "  --partition-max-images N          images per part (default 600)\n"
+                "  --partition-max-images N          hard cap on a part's core images (default 600)\n"
+                "  --partition-min-images N          absorb parts below N core images (default 300)\n"
+                "  --partition-outside-near-fraction F  keep F of dense points near a part (default 0.5)\n"
+                "  --partition-outside-far-fraction F   keep F of dense points far from a part (default 0.1)\n"
                 "  --partition-budget-scale F        multiplier on each part's gaussian budget\n"
                 "  --partition-method NAME           viewgraph (default), graph, voronoi\n"
                 "  --partition-source NAME           auto, tracks, projection, proximity\n"
@@ -153,6 +159,13 @@ namespace lfs::app {
                         if (!parse_int(value, opt.run.parts)) { error = "invalid " + name; return false; }
                     } else if (name == "--partition-max-images") {
                         if (!parse_int(value, opt.run.max_images)) { error = "invalid " + name; return false; }
+                    } else if (name == "--partition-min-images") {
+                        if (!parse_int(value, opt.run.min_images)) { error = "invalid " + name; return false; }
+                    } else if (name == "--partition-outside-near-fraction") {
+                        if (!parse_float(value, opt.run.outside_near_fraction)) { error = "invalid " + name; return false; }
+                    } else if (name == "--partition-outside-far-fraction" ||
+                               name == "--partition-outside-seed-fraction") {
+                        if (!parse_float(value, opt.run.outside_far_fraction)) { error = "invalid " + name; return false; }
                     } else if (name == "--partition-budget-scale") {
                         if (!parse_float(value, opt.run.budget_scale)) { error = "invalid " + name; return false; }
                     } else if (name == "--partition-method") {
@@ -178,7 +191,12 @@ namespace lfs::app {
             return name == "-d" || name == "--data-path" || name == "-o" || name == "--output-path" ||
                    name == "--output" || name == "--export" || name == "--output-name" ||
                    name == "--config" || name == "--max-cap" || name == "--centralize" ||
-                   name == "--min-track-length";
+                   name == "--min-track-length" ||
+                   // The part config already carries the image-share scaled
+                   // iteration schedule; passing these again would overwrite it.
+                   name == "-i" || name == "--iter" || name == "--steps-scaler" ||
+                   name == "--sh-degree-interval" || name == "--morton-reorder-interval" ||
+                   name == "--color-variance-warmup-iters" || name == "--eval-steps";
         }
 
         bool is_dropped_flag(const std::string& name) {
@@ -446,8 +464,9 @@ namespace lfs::app {
             child.push_back("0");
             child.push_back("--no-export-background");
 
-            std::println("\n[partition] training part {}/{}: {}", i + 1, run.parts().size(),
-                         lfs::core::path_to_utf8(part.dataset));
+            std::println("\n[partition] training part {}/{}: {} (iterations={})", i + 1,
+                         run.parts().size(), lfs::core::path_to_utf8(part.dataset),
+                         part.iterations);
             std::fflush(stdout);
             if (const int code = run_child(executable, child); code != 0) {
                 std::println(stderr, "Error: part {} training exited with code {}", part.index, code);

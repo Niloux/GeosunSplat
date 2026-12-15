@@ -14,6 +14,10 @@ namespace lfs::core::host_metrics {
         std::size_t process_rss_bytes = 0;
         std::size_t system_total_bytes = 0;
         std::size_t system_used_bytes = 0;
+        // What the system can still promise to allocate: the commit limit against what is committed already. Physical
+        // memory running out only pages, while this running out fails an allocation.
+        std::size_t commit_limit_bytes = 0;
+        std::size_t commit_free_bytes = 0;
         bool ram_valid = false;
         float process_cpu_percent = -1.f;
         std::vector<float> per_core_cpu_percent;

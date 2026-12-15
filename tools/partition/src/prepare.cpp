@@ -2,9 +2,15 @@
 
 #include "json.h"
 #include "masks.h"
+#include "splat_merge.h"
 
+#include <algorithm>
+#include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <fstream>
+#include <string>
+#include <vector>
 
 namespace part {
 
@@ -78,11 +84,8 @@ void mirror_sidecar_folders(const fs::path& src_root, const fs::path& dst_root,
     }
 }
 
-// The dataset may ship a dense points3D.ply (e.g. laser-derived) that LichtFeld
-// prefers over the COLMAP sparse cloud at load time. Each part gets the full
-// cloud, hard-linked, so every part initializes with the exact same seed density
-// as a normal run. The merge clips to each part's true extent afterwards, so
-// duplicated seeds in the overlap never reach the output.
+// Fallback when the packed clouds cannot be sampled: every part gets the full
+// dense cloud, hard-linked, so training still runs like an unpartitioned run.
 void link_dense_ply(const fs::path& dataset_dir, const fs::path& parts_root,
                     const std::vector<int32_t>& alive_parts, bool copy) {
     fs::path source = dataset_dir / "sparse" / "0" / "points3D.ply";
@@ -105,8 +108,260 @@ void link_dense_ply(const fs::path& dataset_dir, const fs::path& parts_root,
     }
 }
 
-std::string mask_path_for(const std::string& masks_root, const std::string& image_name) {
-    std::string rel = image_name;
+// Coarse voxel field holding the distance from every cell to the part's own
+// sparse points, so dense seeds outside the part fade with distance.
+struct DistanceGrid {
+    int dim[3]{1, 1, 1};
+    double origin[3]{0.0, 0.0, 0.0};
+    double cell = 1.0;
+    std::vector<float> d;
+
+    float world_distance(const double q[3]) const {
+        int idx[3];
+        for (int a = 0; a < 3; a++) {
+            idx[a] = (int)std::floor((q[a] - origin[a]) / cell);
+            idx[a] = std::clamp(idx[a], 0, dim[a] - 1);
+        }
+        return d[((size_t)idx[2] * dim[1] + idx[1]) * dim[0] + idx[0]] * (float)cell;
+    }
+};
+
+DistanceGrid build_distance_grid(const Dataset& ds, const ScenePartition& p, int part,
+                                 const double lo[3], const double hi[3], double cell) {
+    DistanceGrid g;
+    g.cell = cell;
+    for (int a = 0; a < 3; a++) {
+        g.origin[a] = lo[a];
+        g.dim[a] = std::max(1, (int)std::ceil((hi[a] - lo[a]) / cell) + 1);
+    }
+    const size_t nx = (size_t)g.dim[0], ny = (size_t)g.dim[1], nz = (size_t)g.dim[2];
+    g.d.assign(nx * ny * nz, 1e9f);
+    const auto mark = [&](const double* q) {
+        int idx[3];
+        for (int a = 0; a < 3; a++) {
+            idx[a] = (int)std::floor((q[a] - g.origin[a]) / g.cell);
+            idx[a] = std::clamp(idx[a], 0, g.dim[a] - 1);
+        }
+        g.d[((size_t)idx[2] * ny + idx[1]) * nx + idx[0]] = 0.0f;
+    };
+    const int64_t n_pts = ds.num_points();
+    const auto& own = p.part_points[(size_t)part];
+    if (!own.empty()) {
+        for (int64_t idx : own)
+            if (idx >= 0 && idx < n_pts) mark(&ds.xyz[(size_t)idx * 3]);
+    } else {
+        for (int64_t i = 0; i < n_pts; i++)
+            if ((size_t)i < p.point_label.size() && p.point_label[(size_t)i] == part)
+                mark(&ds.xyz[(size_t)i * 3]);
+    }
+
+    struct Off { int dx, dy, dz; float w; };
+    std::vector<Off> offs;
+    for (int dz = -1; dz <= 1; dz++)
+        for (int dy = -1; dy <= 1; dy++)
+            for (int dx = -1; dx <= 1; dx++)
+                if (dx || dy || dz)
+                    offs.push_back({dx, dy, dz,
+                                    std::sqrt((float)(dx * dx + dy * dy + dz * dz))});
+    const auto sweep = [&](bool forward) {
+        for (int zi = 0; zi < g.dim[2]; zi++) {
+            const int z = forward ? zi : g.dim[2] - 1 - zi;
+            for (int yi = 0; yi < g.dim[1]; yi++) {
+                const int y = forward ? yi : g.dim[1] - 1 - yi;
+                for (int xi = 0; xi < g.dim[0]; xi++) {
+                    const int x = forward ? xi : g.dim[0] - 1 - xi;
+                    const size_t base = ((size_t)z * ny + y) * nx + x;
+                    float best = g.d[base];
+                    for (const Off& o : offs) {
+                        const int nx2 = x + o.dx, ny2 = y + o.dy, nz2 = z + o.dz;
+                        if (nx2 < 0 || ny2 < 0 || nz2 < 0 || nx2 >= g.dim[0] ||
+                            ny2 >= g.dim[1] || nz2 >= g.dim[2])
+                            continue;
+                        const float cand =
+                            g.d[((size_t)nz2 * ny + ny2) * nx + nx2] + o.w;
+                        best = std::min(best, cand);
+                    }
+                    g.d[base] = best;
+                }
+            }
+        }
+    };
+    sweep(true);
+    sweep(false);
+    return g;
+}
+
+// A part still spans the full scene, but its dense seed cloud is biased
+// towards its own region: points owned by the part are all kept, the rest fade
+// from outside_near_fraction near the region to outside_far_fraction far away.
+// Returns false when the source cannot be parsed, so the caller can fall back
+// to the shared full cloud.
+bool sample_dense_ply(const fs::path& source, const fs::path& parts_root,
+                      const std::vector<int32_t>& alive_parts, const ScenePartition& p,
+                      const Dataset& ds, const PartitionLog& log) {
+    if (!p.field || alive_parts.empty()) return false;
+
+    PlyLayout layout;
+    try {
+        layout = read_ply_header(u8s(source));
+    } catch (const std::exception& e) {
+        if (log) log(std::string("prepare: cannot sample dense seed cloud (") + e.what() + ")");
+        return false;
+    }
+    const auto find_prop = [&](const char* name) -> const PlyLayout::Property* {
+        for (const auto& prop : layout.properties)
+            if (prop.name == name) return &prop;
+        return nullptr;
+    };
+    const PlyLayout::Property* px = find_prop("x");
+    const PlyLayout::Property* py = find_prop("y");
+    const PlyLayout::Property* pz = find_prop("z");
+    if (!px || !py || !pz || layout.count <= 0 || layout.stride == 0) return false;
+
+    const auto scalar = [](const uint8_t* row, const PlyLayout::Property& prop) -> double {
+        switch (prop.type) {
+            case 0: { int8_t v; std::memcpy(&v, row + prop.offset, 1); return (double)v; }
+            case 1: return (double)row[prop.offset];
+            case 2: { int16_t v; std::memcpy(&v, row + prop.offset, 2); return (double)v; }
+            case 3: { uint16_t v; std::memcpy(&v, row + prop.offset, 2); return (double)v; }
+            case 4: { int32_t v; std::memcpy(&v, row + prop.offset, 4); return (double)v; }
+            case 5: { uint32_t v; std::memcpy(&v, row + prop.offset, 4); return (double)v; }
+            case 6: { float v; std::memcpy(&v, row + prop.offset, 4); return (double)v; }
+            case 7: { double v; std::memcpy(&v, row + prop.offset, 8); return v; }
+            default: return 0.0;
+        }
+    };
+
+    std::ifstream in(source, std::ios::binary);
+    if (!in) return false;
+    std::string header(layout.header_bytes, '\0');
+    in.read(header.data(), (std::streamsize)header.size());
+    if (!in) return false;
+
+    const int64_t n = layout.count;
+    std::vector<int32_t> labels((size_t)n, 0);
+    std::vector<uint8_t> row((size_t)layout.stride);
+
+    std::vector<int> slot_of((size_t)p.num_parts, -1);
+    for (size_t s = 0; s < alive_parts.size(); s++) {
+        const int k = alive_parts[s];
+        if (k >= 0 && k < p.num_parts) slot_of[(size_t)k] = (int)s;
+    }
+
+    double lo[3] = {1e300, 1e300, 1e300};
+    double hi[3] = {-1e300, -1e300, -1e300};
+    for (int64_t i = 0; i < ds.num_points(); i++)
+        for (int a = 0; a < 3; a++) {
+            const double v = ds.xyz[(size_t)i * 3 + a];
+            lo[a] = std::min(lo[a], v);
+            hi[a] = std::max(hi[a], v);
+        }
+    if (hi[0] < lo[0])
+        for (int a = 0; a < 3; a++) {
+            lo[a] = 0.0;
+            hi[a] = 1.0;
+        }
+    double ext[3], max_ext = 0.0, diag2 = 0.0;
+    for (int a = 0; a < 3; a++) {
+        ext[a] = hi[a] - lo[a];
+        max_ext = std::max(max_ext, ext[a]);
+        diag2 += ext[a] * ext[a];
+    }
+    const double cell = max_ext > 1e-9 ? max_ext / 96.0 : 1.0;
+    const double far_distance = std::max(std::sqrt(diag2) * 0.5, cell);
+    std::vector<DistanceGrid> grids;
+    grids.reserve(alive_parts.size());
+    for (size_t s = 0; s < alive_parts.size(); s++)
+        grids.push_back(build_distance_grid(ds, p, alive_parts[s], lo, hi, cell));
+
+    const float near_f = std::clamp(p.options.outside_near_fraction, 0.0f, 1.0f);
+    const float far_f = std::clamp(p.options.outside_far_fraction, 0.0f, 1.0f);
+    const auto outside_kept = [&](const int64_t i, const size_t slot, const double q[3]) {
+        const float d = grids[slot].world_distance(q);
+        const float t = (float)std::clamp((double)d / far_distance, 0.0, 1.0);
+        const float f = near_f + (far_f - near_f) * t;
+        const uint32_t keep = (uint32_t)std::llround(std::clamp(f, 0.0f, 1.0f) * 65536.0f);
+        const uint32_t h =
+            (uint32_t)i * 2654435761u ^ (((uint32_t)slot + 1u) * 2246822519u);
+        return (h >> 16) < keep;
+    };
+
+    std::vector<int64_t> counts(alive_parts.size(), 0);
+    in.clear();
+    in.seekg((std::streamoff)layout.header_bytes, std::ios::beg);
+    if (!in) return false;
+    for (int64_t i = 0; i < n; i++) {
+        in.read(reinterpret_cast<char*>(row.data()), (std::streamsize)row.size());
+        if (!in) return false;
+        const double q[3] = {scalar(row.data(), *px), scalar(row.data(), *py),
+                             scalar(row.data(), *pz)};
+        const int label = p.field->label(q);
+        labels[(size_t)i] = label;
+        const int owner = (label >= 0 && label < p.num_parts) ? slot_of[(size_t)label] : -1;
+        for (size_t s = 0; s < alive_parts.size(); s++)
+            if ((int)s == owner || outside_kept(i, s, q)) counts[s]++;
+    }
+
+    const size_t vertex_pos = header.find("element vertex");
+    const size_t vertex_end = vertex_pos == std::string::npos ? std::string::npos
+                                                              : header.find('\n', vertex_pos);
+    if (vertex_end == std::string::npos) return false;
+    const std::string head_prefix = header.substr(0, vertex_pos);
+    const std::string head_suffix = header.substr(vertex_end);
+    const bool crlf = vertex_end > vertex_pos && header[vertex_end - 1] == '\r';
+    const std::string eol = crlf ? "\r\n" : "\n";
+
+    std::error_code ec;
+    std::vector<std::ofstream> outs(alive_parts.size());
+    std::vector<fs::path> dests(alive_parts.size());
+    std::vector<fs::path> temps(alive_parts.size());
+    for (size_t s = 0; s < alive_parts.size(); s++) {
+        char name[32];
+        std::snprintf(name, sizeof name, "part_%03d", (int)alive_parts[s]);
+        const fs::path dir = parts_root / name / "sparse" / "0";
+        fs::create_directories(dir, ec);
+        // Never open the destination directly: a previous run hard-linked the
+        // dataset's points3D.ply here, and truncating it would destroy the
+        // original file. Write a temp file and replace the name afterwards.
+        dests[s] = dir / "points3D.ply";
+        temps[s] = dir / "points3D.ply.sampling.tmp";
+        fs::remove(temps[s], ec);
+        outs[s].open(temps[s], std::ios::binary | std::ios::trunc);
+        if (!outs[s]) return false;
+        outs[s] << head_prefix << "element vertex " << counts[s] << eol << head_suffix.substr(1);
+    }
+
+    in.clear();
+    in.seekg((std::streamoff)layout.header_bytes, std::ios::beg);
+    if (!in) return false;
+    for (int64_t i = 0; i < n; i++) {
+        in.read(reinterpret_cast<char*>(row.data()), (std::streamsize)row.size());
+        if (!in) return false;
+        const double q[3] = {scalar(row.data(), *px), scalar(row.data(), *py),
+                             scalar(row.data(), *pz)};
+        const int label = labels[(size_t)i];
+        const int owner = (label >= 0 && label < p.num_parts) ? slot_of[(size_t)label] : -1;
+        for (size_t s = 0; s < alive_parts.size(); s++)
+            if ((int)s == owner || outside_kept(i, s, q))
+                outs[s].write(reinterpret_cast<const char*>(row.data()),
+                              (std::streamsize)row.size());
+    }
+    for (size_t s = 0; s < outs.size(); s++) {
+        if (!outs[s]) return false;
+        outs[s].close();
+        if (!outs[s]) return false;
+        // Removing the old name only drops that hard link; the dataset file
+        // keeps its own link and is left untouched. Rename is same-volume
+        // because the temp file lives next to the destination.
+        fs::remove(dests[s], ec);
+        ec.clear();
+        fs::rename(temps[s], dests[s], ec);
+        if (ec) return false;
+    }
+    return true;
+}
+
+std::string mask_path_for(const std::string& masks_root, const std::string& image_name) {    std::string rel = image_name;
     for (char& c : rel)
         if (c == '\\') c = '/';
     const size_t slash = rel.find_last_of('/');
@@ -330,8 +585,32 @@ std::string prepare_parts(const std::string& json_path, const std::string& datas
         }
     }
 
-    // Every part seeds from the full dense cloud, like an unpartitioned run.
-    link_dense_ply(u8p(dataset_dir), u8p(parts_root), alive_parts, opt.copy_images);
+    // Every part still seeds across the full scene, but its own region keeps
+    // all dense points while the rest fades with distance from that region.
+    {
+        std::error_code ec;
+        fs::path source = u8p(dataset_dir) / "sparse" / "0" / "points3D.ply";
+        if (!fs::is_regular_file(source, ec)) {
+            source = u8p(dataset_dir) / "points3D.ply";
+        }
+        const float near_f = std::clamp(p.options.outside_near_fraction, 0.0f, 1.0f);
+        const float far_f = std::clamp(p.options.outside_far_fraction, 0.0f, 1.0f);
+        bool sampled = false;
+        if (alive_parts.size() > 1 && std::max(near_f, far_f) < 0.999f &&
+            fs::is_regular_file(source, ec)) {
+            sampled = sample_dense_ply(source, u8p(parts_root), alive_parts, p, ds, log);
+        }
+        if (!sampled) {
+            link_dense_ply(u8p(dataset_dir), u8p(parts_root), alive_parts, opt.copy_images);
+        } else if (log) {
+            char buf[160];
+            std::snprintf(buf, sizeof buf,
+                          "prepare: dense seeds keep 100%% of each region and fade outside "
+                          "from %.0f%% to %.0f%% by distance",
+                          100.0f * near_f, 100.0f * far_f);
+            log(buf);
+        }
+    }
     return parts_root;
 }
 

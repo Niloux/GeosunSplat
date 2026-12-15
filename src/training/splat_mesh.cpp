@@ -78,6 +78,9 @@ namespace lfs::training {
         // the photos that see it once more. This takes an indoor scene in one batch and an outdoor one in 4, against 3 at
         // 128M: 203 s against 209 s of baking, at 9.9 GB of GPU memory against 12.0.
         constexpr size_t kBakeBatchTexels = 80'000'000;
+        // A baked page is kept as JPEG 95 of the photo colors until it is written, about this many bytes per covered
+        // texel over a model such as ours; the decoded pages of the batch being baked are counted apart.
+        constexpr double kPageBytesPerTexel = 0.6;
         // Pages of a batch are composed this many covered texels at a time, 32 bytes each in RAM.
         constexpr size_t kComposeChunkTexels = 16'000'000;
         // Detail below this share of the image comes from the view chosen for the face, and only broader colors are leveled
@@ -346,23 +349,39 @@ namespace lfs::training {
             return std::isfinite(spacing) && spacing > 0.f ? spacing : fallback;
         }
 
-        // Pages stay in RAM at 3 bytes per page texel, of which covered texels fill most. A batch of them holds 16 bytes per
-        // page texel while rasterizing and 23 per covered texel to bake. Unwrapping, choosing views and leveling add
-        // about 100 bytes per face.
-        void texture_ram_preflight(const SplatMesh& mesh, const core::SplatMeshSettings& s) {
+        // The pages the unwrap packed hold every texel the bake fills, padding included, so this reads them instead of
+        // guessing from the surface area. A baked page is kept as JPEG 95 at about 0.6 bytes per texel, and only the
+        // pages of the batch being baked are decoded at once, 23 bytes per texel of that batch. Each thread holds one
+        // page at 16 bytes per texel while composing, and unwrapping, choosing views and leveling add about 100 bytes
+        // per face.
+        void texture_ram_preflight(const SplatMesh& mesh) {
             const auto host = core::host_metrics::sample();
-            if (!host.ram_valid)
+            if (!host.ram_valid || !mesh.tiled)
                 return;
-            const double page_texels = double(s.texture_size) * s.texture_size;
-            // Levels of detail add a quarter of the texels at each step, and about half the faces in all.
-            const double covered = 4. / 3. * 1.3 * mesh.area / (double(s.texel_size) * s.texel_size);
-            const double faces = 1.5 * double(mesh.faces.size());
-            const double needed = kSimplifyThreads * 16. * page_texels + 23. * std::min(covered, double(kBakeBatchTexels)) + 5. * covered + 100. * faces;
+            const auto& all = mesh.tiled->combined;
+            double covered = 0.;
+            double page_texels = 0.;
+            for (size_t p = 0; p + 1 < all.page_first_face.size(); ++p) {
+                const double texels = double(all.page_side(p)) * all.page_side(p);
+                covered += texels;
+                page_texels = std::max(page_texels, texels);
+            }
+            const double decoded = 23. * std::min(covered, double(kBakeBatchTexels));
+            const double needed = kSimplifyThreads * 16. * page_texels + decoded + kPageBytesPerTexel * covered + 100. * double(all.faces.size());
+            // The commit is what this fails against: no room there means an allocation that cannot be made, while
+            // physical memory that is short only sends pages to the page file. The commit keeps a tenth back for what
+            // the bake allocates outside this count.
             const double available = double(host.system_total_bytes - host.system_used_bytes);
-            LOG_INFO("Mesh: {:.0f}M texels need about {:.1f} GB of RAM, {:.1f} GB available", covered / 1e6, needed / (1ull << 30), available / (1ull << 30));
-            if (needed > available)
-                throw collisionError("mesh.texture_ram", "Not enough RAM for the mesh texture; use a larger texel size", ErrorCode::ResourceExhausted,
-                                     std::format("{:.1f} GB needed, {:.1f} GB available", needed / (1ull << 30), available / (1ull << 30)));
+            const bool commit_known = host.commit_limit_bytes != 0;
+            const double commit_free = double(host.commit_free_bytes);
+            LOG_INFO("Mesh: {:.0f}M texels in {} pages need about {:.1f} GB of RAM, {:.1f} GB free and {:.1f} GB of commit free",
+                     covered / 1e6, all.page_first_face.size() - 1, needed / (1ull << 30), available / (1ull << 30), commit_free / (1ull << 30));
+            if (commit_known && needed > commit_free * .9)
+                throw collisionError("mesh.texture_ram", "Not enough memory to commit for the mesh texture; use a larger texel size", ErrorCode::ResourceExhausted,
+                                     std::format("{:.1f} GB needed, {:.1f} GB of commit free", needed / (1ull << 30), commit_free / (1ull << 30)));
+            if (needed > available * 1.5)
+                LOG_WARN("Mesh: the texture needs {:.1f} GB but only {:.1f} GB of RAM is free; the bake will page",
+                         needed / (1ull << 30), available / (1ull << 30));
         }
 
         template <size_t N>
@@ -4371,7 +4390,6 @@ namespace lfs::training {
         }
         auto step = Clock::now();
         if (resolved.bake_texture) {
-            texture_ram_preflight(mesh, resolved);
             step = Clock::now();
             std::vector<core::Camera*> all_views;
             for (auto* camera : cameras)
@@ -4391,6 +4409,8 @@ namespace lfs::training {
             mesh.seconds_unwrap = seconds_since(step);
             log_phase_mem("after_unwrap");
             log_mesh_ledger("after_unwrap", mesh.tiled->combined);
+            // The pages are packed by now, so the texels the bake will fill are counted rather than guessed.
+            texture_ram_preflight(mesh);
             step = Clock::now();
             // The levels of a tile stay together, and tiles come in the order of the splits: neighbors in the list are neighbors in space.
             std::vector<std::pair<size_t, size_t>> page_groups;

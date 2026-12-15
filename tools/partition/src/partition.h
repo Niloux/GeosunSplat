@@ -28,10 +28,20 @@ bool partition_method_from_name(const std::string& s, PartitionMethod& out);
 struct PartitionOptions {
     PartitionMethod method = PartitionMethod::ViewGraph;
     int parts = 0;
+    // Hard ceiling on a part's core cameras: a bigger part is bisected again.
+    // Ring cameras are extra, so a part's image folder may hold more than this.
     int max_images = 600;
+    // Parts with fewer core cameras are absorbed by the nearest remaining
+    // part instead of being trained as their own model. 0 keeps the legacy
+    // heuristic (2 cameras / 2% of the dataset).
+    int min_images = 0;
     float ring_fraction = 0.1f;
     int ring_min_points = 20;
     float outside_seed_fraction = 0.2f;
+    // Dense seeds outside a part fade from near to far by distance to that
+    // part's own region.
+    float outside_near_fraction = 0.5f;
+    float outside_far_fraction = 0.1f;
     int max_seeds = 1000000;
     CovisibilitySource source = CovisibilitySource::Auto;
     int max_projected_points = 200000;

@@ -111,16 +111,26 @@ namespace lfs::core::host_metrics {
             std::string unit;
             std::uint64_t total_kib = 0;
             std::uint64_t available_kib = 0;
+            std::uint64_t commit_limit_kib = 0;
+            std::uint64_t committed_kib = 0;
             while (meminfo >> key >> value >> unit) {
                 if (key == "MemTotal:")
                     total_kib = value;
                 else if (key == "MemAvailable:")
                     available_kib = value;
+                else if (key == "CommitLimit:")
+                    commit_limit_kib = value;
+                else if (key == "Committed_AS:")
+                    committed_kib = value;
             }
             if (total_kib != 0 && available_kib <= total_kib) {
                 result.system_total_bytes = static_cast<std::size_t>(total_kib) * 1024;
                 result.system_used_bytes = static_cast<std::size_t>(total_kib - available_kib) * 1024;
                 result.ram_valid = true;
+            }
+            if (commit_limit_kib != 0) {
+                result.commit_limit_bytes = static_cast<std::size_t>(commit_limit_kib) * 1024;
+                result.commit_free_bytes = static_cast<std::size_t>(commit_limit_kib > committed_kib ? commit_limit_kib - committed_kib : 0) * 1024;
             }
         }
 #else
@@ -134,6 +144,8 @@ namespace lfs::core::host_metrics {
                 result.system_total_bytes = static_cast<std::size_t>(memory.ullTotalPhys);
                 result.system_used_bytes = result.system_total_bytes -
                                            static_cast<std::size_t>(memory.ullAvailPhys);
+                result.commit_limit_bytes = static_cast<std::size_t>(memory.ullTotalPageFile);
+                result.commit_free_bytes = static_cast<std::size_t>(memory.ullAvailPageFile);
                 result.ram_valid = true;
             }
         }

@@ -18,11 +18,21 @@ namespace lfs::app {
     // UI/CLI knobs for one partitioned training run.
     struct PartitionRunSettings {
         int parts = 0;                 // 0 = derive part count from max_images
+        // Hard ceiling on a part's core cameras; bigger parts are bisected
+        // again. Ring cameras come on top, so the per-part image folder can
+        // hold more images than this.
         int max_images = 600;
+        // Partitions whose core camera count is below this are absorbed into
+        // the nearest part instead of being trained separately.
+        int min_images = 300;
+        // Dense seeds outside a part fade from near to far by distance to the
+        // part's own region.
+        float outside_near_fraction = 0.5f;
+        float outside_far_fraction = 0.1f;
         // Each part's gaussian budget is max_cap * point share * budget_scale.
         // Parts carry overlap and unobserved regions the merge discards, so a
         // straight proportional split would under-allocate.
-        float budget_scale = 3.0f;
+        float budget_scale = 2.0f;
         std::string method = "viewgraph";  // viewgraph | graph | voronoi
         std::string source = "auto";       // auto | tracks | projection | proximity
         float ring_fraction = 0.1f;
@@ -41,6 +51,9 @@ namespace lfs::app {
         int max_cap = 0;                 // per-part gaussian budget
         int64_t seed_points = 0;
         int frame_count = 0;
+        // At least 50 iterations per image (30k at 600, 15k at 300) and at
+        // least the part's proportional share of the full-dataset budget.
+        int iterations = 0;
     };
 
     // Owns the scene partition and the prepared part datasets of one run.

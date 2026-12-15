@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <limits>
 #include <system_error>
 
 namespace lfs::app {
@@ -62,6 +63,7 @@ namespace lfs::app {
         const std::string images_folder =
             base.dataset.images.empty() ? std::string("images") : base.dataset.images;
 
+        int total_frames = 0;
         try {
             part::PartitionOptions options;
             if (!part::partition_method_from_name(settings.method, options.method)) {
@@ -73,7 +75,14 @@ namespace lfs::app {
                 return false;
             }
             options.parts = settings.parts;
-            options.max_images = settings.max_images;
+            options.max_images = std::max(1, settings.max_images);
+            options.min_images = std::clamp(settings.min_images, 0, options.max_images);
+            options.outside_seed_fraction =
+                std::clamp(settings.outside_far_fraction, 0.0f, 1.0f);
+            options.outside_near_fraction =
+                std::clamp(settings.outside_near_fraction, 0.0f, 1.0f);
+            options.outside_far_fraction =
+                std::clamp(settings.outside_far_fraction, 0.0f, 1.0f);
             options.ring_fraction = settings.ring_fraction;
             options.ring_min_points = settings.ring_min_points;
 
@@ -83,6 +92,7 @@ namespace lfs::app {
                 error = "数据集中没有找到 COLMAP 图像";
                 return false;
             }
+            total_frames = static_cast<int>(dataset.num_cameras);
 
             const part::Covisibility covisibility = part::build_covisibility(dataset, options, log);
             partition_ = part::partition_scene(dataset, covisibility, options, log);
@@ -111,6 +121,11 @@ namespace lfs::app {
             total_points += static_cast<int64_t>(points.size());
         }
 
+        // 600 images need 30k iterations (50 per image). A part also never
+        // gets less than its proportional share of the full-dataset budget.
+        constexpr double kIterationsPerImage = 50.0;
+        const size_t base_iterations = base.optimization.iterations;
+
         for (int k = 0; k < partition_.num_parts; ++k) {
             const std::filesystem::path dataset_dir = work_dir_ / "parts" / part_folder_name(k);
             if (!lfs::core::native_fs::is_directory(dataset_dir / "sparse" / "0", ec)) {
@@ -126,6 +141,23 @@ namespace lfs::app {
             if (k < static_cast<int>(partition_.part_points.size())) {
                 info.seed_points =
                     static_cast<int64_t>(partition_.part_points[static_cast<size_t>(k)].size());
+            }
+
+            info.iterations = static_cast<int>(std::min<size_t>(base_iterations,
+                                                               std::numeric_limits<int>::max()));
+            if (info.frame_count > 0) {
+                const size_t per_image = static_cast<size_t>(
+                    std::llround(kIterationsPerImage * static_cast<double>(info.frame_count)));
+                size_t target = per_image;
+                if (base_iterations > 0 && total_frames > 0) {
+                    const size_t proportional = static_cast<size_t>(
+                        std::llround(static_cast<double>(base_iterations) *
+                                     static_cast<double>(info.frame_count) /
+                                     static_cast<double>(total_frames)));
+                    target = std::max(target, proportional);
+                }
+                info.iterations = static_cast<int>(std::min<size_t>(
+                    target, std::numeric_limits<int>::max()));
             }
 
             info.max_cap = base.optimization.max_cap;
@@ -173,7 +205,45 @@ namespace lfs::app {
         // loader would fall back to the part's sparse points instead.
         params.dataset.min_track_length = 0;
 
+        // MRNF derives grow_fraction/shs_lr from max_cap. If the base values
+        // were auto-derived for the full-scene cap, recompute them for this
+        // part's smaller cap; explicit user values are left untouched.
+        const int base_cap = params.optimization.max_cap;
+        const auto nearly_equal = [](const float a, const float b) {
+            return std::abs(a - b) <= 1e-6f * std::max(1.0f, std::abs(b));
+        };
+        const float base_auto_grow =
+            lfs::core::param::OptimizationParameters::auto_mrnf_grow_fraction(base_cap);
+        const float base_auto_shs =
+            lfs::core::param::OptimizationParameters::auto_mrnf_shs_lr(base_cap);
+        const bool grow_was_auto =
+            params.optimization.grow_fraction < 0.0f ||
+            nearly_equal(params.optimization.grow_fraction, base_auto_grow);
+        const bool shs_was_auto =
+            params.optimization.shs_lr < 0.0f ||
+            nearly_equal(params.optimization.shs_lr, base_auto_shs);
+
         params.optimization.max_cap = part.max_cap;
+        if (grow_was_auto) {
+            params.optimization.grow_fraction =
+                lfs::core::param::OptimizationParameters::auto_mrnf_grow_fraction(part.max_cap);
+        }
+        if (shs_was_auto) {
+            params.optimization.shs_lr =
+                lfs::core::param::OptimizationParameters::auto_mrnf_shs_lr(part.max_cap);
+        }
+
+        // Bake the image-share iteration count into the whole schedule
+        // (refinement window, LR/SH steps, eval steps). Keep steps_scaler at 1
+        // so config/session code neither reapplies nor undoes the scaling.
+        if (part.iterations > 0) {
+            const size_t current = params.optimization.iterations;
+            if (current > 0 && static_cast<size_t>(part.iterations) != current) {
+                params.optimization.scale_steps(
+                    static_cast<float>(part.iterations) / static_cast<float>(current));
+            }
+            params.optimization.steps_scaler = 1.0f;
+        }
         // Per-part intermediate saves cost gigabytes and are not the result.
         params.optimization.save_steps.clear();
         // The merge only wants geometry; a skybox shell per part would be
