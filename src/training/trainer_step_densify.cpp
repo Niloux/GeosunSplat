@@ -738,9 +738,10 @@ namespace lfs::training {
                             if (!grazing_surfel_logged_active_) {
                                 const auto stats = grazing_surfel_prior_->observability_stats(gsp_stream);
                                 LOG_INFO("GrazingSurfelPrior active at iter {}: total={}, observed={}, "
-                                         "grazing(cos<0.35)={}, strong(cos<0.15)={}",
+                                         "grazing(cos<0.35)={}, strong(cos<0.15)={}, rejected={}",
                                          iter, stats.total_surfels, stats.observed_surfels,
-                                         stats.grazing_surfels, stats.strong_grazing_surfels);
+                                         stats.grazing_surfels, stats.strong_grazing_surfels,
+                                         stats.rejected_surfels);
                                 grazing_surfel_logged_active_ = true;
                             }
                             const float gsp_ramp = std::clamp(

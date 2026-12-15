@@ -68,6 +68,31 @@ namespace lfs::training::kernels {
             return true;
         }
 
+        __device__ __forceinline__ bool depth_patch_is_smooth(
+            const float* __restrict__ depth_map,
+            const int width,
+            const int height,
+            const int px,
+            const int py,
+            const float center_depth,
+            const float rel_tol,
+            const float abs_tol) noexcept {
+            if (depth_map == nullptr || px <= 0 || px + 1 >= width || py <= 0 || py + 1 >= height)
+                return false;
+            const float tol = rel_tol * center_depth + abs_tol;
+            for (int dy = -1; dy <= 1; ++dy) {
+                const int ny = py + dy;
+                for (int dx = -1; dx <= 1; ++dx) {
+                    if (dx == 0 && dy == 0)
+                        continue;
+                    const float dn = fabsf(depth_map[static_cast<size_t>(ny) * width + (px + dx)]);
+                    if (!(dn > 0.0f) || !isfinite(dn) || fabsf(dn - center_depth) > tol)
+                        return false;
+                }
+            }
+            return true;
+        }
+
         template <typename Model>
         __device__ __forceinline__ void update_obs_with_model(
             const Model& model,
@@ -77,6 +102,7 @@ namespace lfs::training::kernels {
             const float* __restrict__ normals,
             const SurfelCameraObsParams& cam,
             int32_t* __restrict__ fov_hits,
+            int32_t* __restrict__ free_rejects,
             float* __restrict__ max_cos_inc) noexcept {
             const float wx = centroids[3 * idx + 0];
             const float wy = centroids[3 * idx + 1];
@@ -115,22 +141,47 @@ namespace lfs::training::kernels {
                 return;
 
             const float d_surfel = (cam.camera_model == ::CameraModelType::PINHOLE) ? cz : r_len;
-            if (cam.prior_surface_depth != nullptr) {
-                const float d_prior = fabsf(cam.prior_surface_depth[pix_idx]);
-                if (!(d_prior > 0.0f) || !isfinite(d_prior))
-                    return;
-                const float tol = fmaxf(0.15f, 0.08f * d_prior);
-                if (fabsf(d_surfel - d_prior) > tol)
-                    return;
-            }
-
             // Camera-space normal = R * n_w; view vector toward camera = -p_cam / r_len.
             const float ncx = viewmat[0] * nx_w + viewmat[1] * ny_w + viewmat[2] * nz_w;
             const float ncy = viewmat[4] * nx_w + viewmat[5] * ny_w + viewmat[6] * nz_w;
             const float ncz = viewmat[8] * nx_w + viewmat[9] * ny_w + viewmat[10] * nz_w;
-            const float cos_inc = fabsf((-(cx * ncx + cy * ncy + cz * ncz)) / r_len);
-            atomicAdd(fov_hits + idx, 1);
-            atomicMaxNonNegFloat(max_cos_inc + idx, fminf(cos_inc, 1.0f));
+            const float cos_inc = fminf(fabsf((-(cx * ncx + cy * ncy + cz * ncz)) / r_len), 1.0f);
+
+            bool hit_by_prior = false;
+            bool rejected_by_prior = false;
+            if (cam.prior_surface_depth != nullptr) {
+                const float d_prior = fabsf(cam.prior_surface_depth[pix_idx]);
+                if (!(d_prior > 0.0f) || !isfinite(d_prior))
+                    return;
+                const float tol_hit = fmaxf(0.08f, 0.05f * d_prior);
+                const float tol_free = fmaxf(0.12f, 0.06f * d_surfel);
+                if (fabsf(d_surfel - d_prior) <= tol_hit) {
+                    atomicAdd(fov_hits + idx, 1);
+                    atomicMaxNonNegFloat(max_cos_inc + idx, cos_inc);
+                    hit_by_prior = true;
+                } else if (d_prior > d_surfel + tol_free) {
+                    if (free_rejects != nullptr && cos_inc >= 0.10f &&
+                        depth_patch_is_smooth(cam.prior_surface_depth, cam.width, cam.height,
+                                              px, py, d_prior, 0.10f, 0.08f)) {
+                        atomicAdd(free_rejects + idx, 1);
+                        rejected_by_prior = true;
+                    }
+                }
+            } else {
+                atomicAdd(fov_hits + idx, 1);
+                atomicMaxNonNegFloat(max_cos_inc + idx, cos_inc);
+            }
+
+            if (!hit_by_prior && !rejected_by_prior && free_rejects != nullptr &&
+                cam.rendered_median_depth != nullptr && cos_inc >= 0.15f &&
+                (cam.rendered_alpha == nullptr || cam.rendered_alpha[pix_idx] >= 0.85f)) {
+                const float d_med = cam.rendered_median_depth[pix_idx];
+                if (d_med > d_surfel + fmaxf(0.18f, 0.10f * d_surfel) && isfinite(d_med) &&
+                    depth_patch_is_smooth(cam.rendered_median_depth, cam.width, cam.height,
+                                          px, py, d_med, 0.10f, 0.08f)) {
+                    atomicAdd(free_rejects + idx, 1);
+                }
+            }
         }
 
         __global__ void update_surfel_observability_kernel(
@@ -139,6 +190,7 @@ namespace lfs::training::kernels {
             const float* __restrict__ normals,
             const SurfelCameraObsParams cam,
             int32_t* __restrict__ fov_hits,
+            int32_t* __restrict__ free_rejects,
             float* __restrict__ max_cos_inc) {
             const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
             if (idx >= num_surfels || cam.viewmat == nullptr || cam.width <= 0 || cam.height <= 0)
@@ -153,7 +205,7 @@ namespace lfs::training::kernels {
                 p.resolution = {res_w, res_h};
                 p.shutter_type = ShutterType::GLOBAL;
                 const EquirectangularCameraModel model(p);
-                update_obs_with_model(model, idx, cam.viewmat, centroids, normals, cam, fov_hits, max_cos_inc);
+                update_obs_with_model(model, idx, cam.viewmat, centroids, normals, cam, fov_hits, free_rejects, max_cos_inc);
                 break;
             }
             case ::CameraModelType::FISHEYE: {
@@ -167,7 +219,7 @@ namespace lfs::training::kernels {
                         p.radial_coeffs[k] = cam.radial_ptr[k];
                 }
                 const OpenCVFisheyeCameraModel<> model(p);
-                update_obs_with_model(model, idx, cam.viewmat, centroids, normals, cam, fov_hits, max_cos_inc);
+                update_obs_with_model(model, idx, cam.viewmat, centroids, normals, cam, fov_hits, free_rejects, max_cos_inc);
                 break;
             }
             case ::CameraModelType::THIN_PRISM_FISHEYE: {
@@ -185,7 +237,7 @@ namespace lfs::training::kernels {
                         p.thin_prism_coeffs[k] = cam.thin_prism_ptr[k];
                 }
                 const ThinPrismFisheyeCameraModel<> model(p);
-                update_obs_with_model(model, idx, cam.viewmat, centroids, normals, cam, fov_hits, max_cos_inc);
+                update_obs_with_model(model, idx, cam.viewmat, centroids, normals, cam, fov_hits, free_rejects, max_cos_inc);
                 break;
             }
             default: {
@@ -203,7 +255,7 @@ namespace lfs::training::kernels {
                         p.tangential_coeffs[k] = cam.tangential_ptr[k];
                 }
                 const OpenCVPinholeCameraModel<> model(p);
-                update_obs_with_model(model, idx, cam.viewmat, centroids, normals, cam, fov_hits, max_cos_inc);
+                update_obs_with_model(model, idx, cam.viewmat, centroids, normals, cam, fov_hits, free_rejects, max_cos_inc);
                 break;
             }
             }
@@ -336,9 +388,17 @@ namespace lfs::training::kernels {
             if (!(w_graze > 0.0f))
                 return;
 
+            float w_trust = 1.0f;
+            if (params.free_rejects != nullptr) {
+                w_trust = compute_surfel_trust_weight(
+                    params.fov_hits[best_s], params.free_rejects[best_s]);
+                if (!(w_trust > 0.0f))
+                    return;
+            }
+
             const float dp_scaled = best_dp / 0.04f;
             const float w_plane_gate = expf(-0.5f * dp_scaled * dp_scaled);
-            const float w_gate = params.ramp * w_graze * w_plane_gate * params.inv_pixels;
+            const float w_gate = params.ramp * w_graze * w_trust * w_plane_gate * params.inv_pixels;
             if (!(w_gate > 0.0f))
                 return;
 
@@ -460,6 +520,7 @@ namespace lfs::training::kernels {
         const float* normals,
         const SurfelCameraObsParams& cam,
         int32_t* fov_hits,
+        int32_t* free_rejects,
         float* max_cos_inc,
         cudaStream_t stream) {
         if (num_surfels == 0 || centroids == nullptr || normals == nullptr ||
@@ -470,7 +531,7 @@ namespace lfs::training::kernels {
         stream = resolve_stream(stream);
         const int blocks = static_cast<int>((num_surfels + kBlockSize - 1) / kBlockSize);
         update_surfel_observability_kernel<<<blocks, kBlockSize, 0, stream>>>(
-            num_surfels, centroids, normals, cam, fov_hits, max_cos_inc);
+            num_surfels, centroids, normals, cam, fov_hits, free_rejects, max_cos_inc);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.grazing_surfel.update_observability");
     }
 

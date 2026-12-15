@@ -381,6 +381,7 @@ namespace lfs::training {
         las_counts_ = Tensor::from_vector(counts_h, {M}, Device::CUDA);
         live_counts_ = las_counts_.clone();
         fov_hits_ = Tensor::from_vector(std::vector<int32_t>(M, 0), {M}, Device::CUDA);
+        free_rejects_ = Tensor::from_vector(std::vector<int32_t>(M, 0), {M}, Device::CUDA);
         max_cos_inc_ = Tensor::from_vector(std::vector<float>(M, 0.0f), {M}, Device::CUDA);
 
         const double ms = std::chrono::duration<double, std::milli>(
@@ -401,6 +402,7 @@ namespace lfs::training {
         centroids_.sync_to_stream(op_stream);
         normals_.sync_to_stream(op_stream);
         fov_hits_.sync_to_stream(op_stream);
+        free_rejects_.sync_to_stream(op_stream);
         max_cos_inc_.sync_to_stream(op_stream);
 
         kernels::launch_update_surfel_observability(
@@ -409,10 +411,12 @@ namespace lfs::training {
             normals_.ptr<float>(),
             cam,
             fov_hits_.ptr<int32_t>(),
+            free_rejects_.ptr<int32_t>(),
             max_cos_inc_.ptr<float>(),
             op_stream);
 
         fov_hits_.set_stream(op_stream);
+        free_rejects_.set_stream(op_stream);
         max_cos_inc_.set_stream(op_stream);
     }
 
@@ -513,6 +517,7 @@ namespace lfs::training {
         las_counts_.sync_to_stream(op_stream);
         live_counts_.sync_to_stream(op_stream);
         fov_hits_.sync_to_stream(op_stream);
+        free_rejects_.sync_to_stream(op_stream);
         max_cos_inc_.sync_to_stream(op_stream);
 
         means.sync_to_stream(op_stream);
@@ -530,6 +535,7 @@ namespace lfs::training {
         params.las_counts = las_counts_.ptr<int32_t>();
         params.live_counts = live_counts_.ptr<int32_t>();
         params.fov_hits = fov_hits_.ptr<int32_t>();
+        params.free_rejects = free_rejects_.is_valid() ? free_rejects_.ptr<int32_t>() : nullptr;
         params.max_cos_inc = max_cos_inc_.ptr<float>();
 
         params.means = means.ptr<float>();
@@ -605,20 +611,32 @@ namespace lfs::training {
         }
         if (stream) {
             fov_hits_.sync_to_stream(stream);
+            free_rejects_.sync_to_stream(stream);
             max_cos_inc_.sync_to_stream(stream);
         }
         const auto hits = fov_hits_.to_vector_int();
+        const auto rejects = free_rejects_.is_valid()
+                                 ? free_rejects_.to_vector_int()
+                                 : std::vector<int32_t>(hits.size(), 0);
         const auto cos_inc = max_cos_inc_.to_vector();
-        const size_t count = std::min(hits.size(), cos_inc.size());
+        const size_t count = std::min({hits.size(), rejects.size(), cos_inc.size()});
         for (size_t i = 0; i < count; ++i) {
             if (hits[i] > 0) {
                 ++stats.observed_surfels;
+                const float w_trust =
+                    kernels::compute_surfel_trust_weight(hits[i], rejects[i]);
+                if (w_trust < 0.1f) {
+                    ++stats.rejected_surfels;
+                    continue;
+                }
                 if (cos_inc[i] < 0.35f) {
                     ++stats.grazing_surfels;
                 }
                 if (cos_inc[i] < 0.15f) {
                     ++stats.strong_grazing_surfels;
                 }
+            } else if (rejects[i] > 0) {
+                ++stats.rejected_surfels;
             }
         }
         return stats;
@@ -635,6 +653,7 @@ namespace lfs::training {
         las_counts_ = {};
         live_counts_ = {};
         fov_hits_ = {};
+        free_rejects_ = {};
         max_cos_inc_ = {};
     }
 

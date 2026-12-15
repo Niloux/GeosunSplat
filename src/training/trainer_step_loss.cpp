@@ -2561,6 +2561,28 @@ namespace lfs::training {
                                 obs.tangential_ptr = gsplat_ctx->tangential_ptr;
                                 obs.thin_prism_ptr = gsplat_ctx->thin_prism_ptr;
                                 obs.prior_surface_depth = prior_surface_depth_.ptr<float>();
+                                lfs::core::Tensor map_rendered_alpha;
+                                const bool use_median_reject =
+                                    iter >= 3 * grazing_surfel_start_iter_ &&
+                                    median_depth_ptr != nullptr &&
+                                    median_depth_tensor.ndim() == 2 &&
+                                    median_depth_tensor.shape() == map_rendered_depth.shape();
+                                if (use_median_reject) {
+                                    map_rendered_alpha = output.alpha;
+                                    if (map_rendered_alpha.ndim() == 3 && map_rendered_alpha.shape()[0] == 1) {
+                                        map_rendered_alpha = map_rendered_alpha.squeeze(0);
+                                    }
+                                    if (!map_rendered_alpha.is_contiguous()) {
+                                        map_rendered_alpha = map_rendered_alpha.contiguous();
+                                    }
+                                    if (map_rendered_alpha.ndim() == 2 &&
+                                        map_rendered_alpha.shape() == map_rendered_depth.shape()) {
+                                        map_rendered_alpha.sync_to_stream(map_stream);
+                                        lfs::core::pin_operands({&map_rendered_alpha});
+                                        obs.rendered_median_depth = median_depth_ptr;
+                                        obs.rendered_alpha = map_rendered_alpha.ptr<float>();
+                                    }
+                                }
                                 obs.mask_u8 = solid_mask_u8;
                                 obs.mask_f32 = solid_mask_f32;
                                 obs.mask_is_band = solid_mask_is_band;
