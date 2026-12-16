@@ -51,11 +51,23 @@ namespace lfs::training::kernels {
         const float* radial_ptr = nullptr;     // [4 or 6] GPU
         const float* tangential_ptr = nullptr; // [2] GPU
         const float* thin_prism_ptr = nullptr; // [4] GPU
-        const float* prior_surface_depth = nullptr; // [height, width] GPU, nullable
+        const float* prior_surface_depth = nullptr;   // [height, width] GPU, nullable
+        const float* rendered_median_depth = nullptr; // [height, width] GPU, nullable
+        const float* rendered_alpha = nullptr;        // [height, width] GPU, nullable
         const uint8_t* mask_u8 = nullptr;           // [height, width] GPU, nullable
         const float* mask_f32 = nullptr;            // [height, width] GPU, nullable
         bool mask_is_band = false;
     };
+
+    [[nodiscard]] inline __host__ __device__ float compute_surfel_trust_weight(
+        const int32_t fov_hits, const int32_t free_rejects) noexcept {
+        const float h = static_cast<float>(fov_hits);
+        const float r = static_cast<float>(free_rejects);
+        const float p_trust = h / (h + 1.5f * r + 1.0f);
+        const float t = (p_trust - 0.35f) / 0.35f;
+        const float tc = t < 0.0f ? 0.0f : (t > 1.0f ? 1.0f : t);
+        return tc * tc * (3.0f - 2.0f * tc);
+    }
 
     struct GrazingSurfelRegParams {
         // Spatial hash table
@@ -70,6 +82,7 @@ namespace lfs::training::kernels {
         const int32_t* las_counts = nullptr;
         const int32_t* live_counts = nullptr;
         const int32_t* fov_hits = nullptr;
+        const int32_t* free_rejects = nullptr; // [M], nullable
         const float* max_cos_inc = nullptr;
 
         // Splat tensors [N]
@@ -116,6 +129,7 @@ namespace lfs::training::kernels {
         const float* normals,
         const SurfelCameraObsParams& cam,
         int32_t* fov_hits,
+        int32_t* free_rejects,
         float* max_cos_inc,
         cudaStream_t stream = nullptr);
 

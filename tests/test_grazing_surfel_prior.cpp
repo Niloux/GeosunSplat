@@ -274,6 +274,7 @@ TEST(GrazingSurfelPriorTest, ObservabilityRespectsMaskAndOcclusion) {
                        const Tensor& mask_f32) {
         const size_t m = centroids.shape()[0];
         Tensor hits = Tensor::from_vector(std::vector<int32_t>(m, 0), {m}, Device::CUDA);
+        Tensor rejects = Tensor::from_vector(std::vector<int32_t>(m, 0), {m}, Device::CUDA);
         Tensor max_cos = Tensor::from_vector(std::vector<float>(m, 0.0f), {m}, Device::CUDA);
         kernels::SurfelCameraObsParams obs{};
         obs.viewmat = identity_view.ptr<float>();
@@ -291,9 +292,9 @@ TEST(GrazingSurfelPriorTest, ObservabilityRespectsMaskAndOcclusion) {
         obs.mask_is_band = true;
         kernels::launch_update_surfel_observability(
             m, centroids.ptr<float>(), normals.ptr<float>(), obs,
-            hits.ptr<int32_t>(), max_cos.ptr<float>());
+            hits.ptr<int32_t>(), rejects.ptr<int32_t>(), max_cos.ptr<float>());
         EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
-        return std::pair{hits.cpu().to_vector_int(), max_cos.cpu().to_vector()};
+        return std::tuple{hits.cpu().to_vector_int(), rejects.cpu().to_vector_int(), max_cos.cpu().to_vector()};
     };
 
     // Pinhole: S0 at (0,0,2) normal (0,0,-1) => cos=1.0; S1 at (0,0,4) normal (0, 0.96, -0.28) => cos=0.28
@@ -302,33 +303,40 @@ TEST(GrazingSurfelPriorTest, ObservabilityRespectsMaskAndOcclusion) {
     const Tensor mask_keep = Tensor::full({kH, kW}, 1.0f, Device::CUDA, DataType::Float32);
     const Tensor mask_ignore = Tensor::full({kH, kW}, 0.0f, Device::CUDA, DataType::Float32);
 
-    // Unobstructed with prior depth matching S0 (2.0m): S0 updated (cos=1, fov_hits=1), S1 occluded -> fov_hits=0!
+    // Unobstructed with prior depth matching S0 (2.0m): S0 updated (cos=1, fov_hits=1), S1 foreground-occluded -> fov_hits=0, free_rejects=0!
     const Tensor d_front = Tensor::full({kH, kW}, 2.0f, Device::CUDA, DataType::Float32);
-    const auto [h_vis, c_vis] = run_obs(::CameraModelType::PINHOLE, c_pin, n_pin, d_front, mask_keep);
+    const auto [h_vis, r_vis, c_vis] = run_obs(::CameraModelType::PINHOLE, c_pin, n_pin, d_front, mask_keep);
     EXPECT_EQ(h_vis[0], 1);
+    EXPECT_EQ(r_vis[0], 0);
     EXPECT_NEAR(c_vis[0], 1.0f, 1e-4f);
     EXPECT_EQ(h_vis[1], 0);
+    EXPECT_EQ(r_vis[1], 0);
     EXPECT_FLOAT_EQ(c_vis[1], 0.0f);
 
     // Negative prior_surface_depth (-dc from mask==192 transition band) matches +dc via fabsf.
     const Tensor d_front_neg = Tensor::full({kH, kW}, -2.0f, Device::CUDA, DataType::Float32);
-    const auto [h_neg, c_neg] = run_obs(::CameraModelType::PINHOLE, c_pin, n_pin, d_front_neg, mask_keep);
+    const auto [h_neg, r_neg, c_neg] = run_obs(::CameraModelType::PINHOLE, c_pin, n_pin, d_front_neg, mask_keep);
     EXPECT_EQ(h_neg[0], 1);
+    EXPECT_EQ(r_neg[0], 0);
     EXPECT_NEAR(c_neg[0], 1.0f, 1e-4f);
     EXPECT_EQ(h_neg[1], 0);
+    EXPECT_EQ(r_neg[1], 0);
     EXPECT_FLOAT_EQ(c_neg[1], 0.0f);
 
-    // Mask == 0: ignored mask prevents BOTH fov_hits and cos_inc updates.
-    const auto [h_msk, c_msk] = run_obs(::CameraModelType::PINHOLE, c_pin, n_pin, d_front, mask_ignore);
+    // Mask == 0: ignored mask prevents fov_hits, free_rejects, and cos_inc updates.
+    const auto [h_msk, r_msk, c_msk] = run_obs(::CameraModelType::PINHOLE, c_pin, n_pin, d_front, mask_ignore);
     EXPECT_EQ(h_msk[0], 0);
+    EXPECT_EQ(r_msk[0], 0);
     EXPECT_FLOAT_EQ(c_msk[0], 0.0f);
 
-    // Occluded by closer foreground depth vs prior (4.0m vs 2.0m): S0 fails occlusion check -> fov_hits=0.
+    // Free-space penetration (prior 4.0m behind S0 at 2.0m): S0 gets fov_hits=0 AND free_rejects=1; S1 gets fov_hits=1!
     const Tensor d_far = Tensor::full({kH, kW}, 4.0f, Device::CUDA, DataType::Float32);
-    const auto [h_far, c_far] = run_obs(::CameraModelType::PINHOLE, c_pin, n_pin, d_far, mask_keep);
+    const auto [h_far, r_far, c_far] = run_obs(::CameraModelType::PINHOLE, c_pin, n_pin, d_far, mask_keep);
     EXPECT_EQ(h_far[0], 0);
+    EXPECT_EQ(r_far[0], 1);
     EXPECT_FLOAT_EQ(c_far[0], 0.0f);
     EXPECT_EQ(h_far[1], 1);
+    EXPECT_EQ(r_far[1], 0);
     EXPECT_NEAR(c_far[1], 0.28f, 1e-4f);
 
     // Fisheye camera: Euclidean ray distance & radial-angle check for off-axis grazing surfel (projects to u ~ 51.9 < 64).
@@ -336,8 +344,9 @@ TEST(GrazingSurfelPriorTest, ObservabilityRespectsMaskAndOcclusion) {
     const Tensor n_fish = Tensor::from_vector({0.0f, 0.9f, -0.43588989f}, {1, 3}, Device::CUDA);
     const float r_fish = std::sqrt(0.2f * 0.2f + 2.0f * 2.0f);
     const Tensor d_fish = Tensor::full({kH, kW}, r_fish, Device::CUDA, DataType::Float32);
-    const auto [h_fish, c_fish_out] = run_obs(::CameraModelType::FISHEYE, c_fish, n_fish, d_fish, mask_keep);
+    const auto [h_fish, r_fish_out, c_fish_out] = run_obs(::CameraModelType::FISHEYE, c_fish, n_fish, d_fish, mask_keep);
     EXPECT_EQ(h_fish[0], 1);
+    EXPECT_EQ(r_fish_out[0], 0);
     const float expected_cos = std::abs(2.0f * (-0.43588989f)) / r_fish;
     EXPECT_NEAR(c_fish_out[0], expected_cos, 1e-4f);
 }
@@ -587,4 +596,134 @@ TEST(GrazingSurfelPriorTest, AnalyticalGradientsMatchFiniteDifferences) {
     EXPECT_FLOAT_EQ(og_g[0], 0.0f);
     (void)mg_g;
     (void)qg_g;
+}
+
+TEST(GrazingSurfelPriorTest, FreeSpaceRejectionsSuppressGhostSurfelRegularization) {
+    constexpr float kVoxel = 0.25f;
+    const uint64_t key = kernels::pack_surfel_voxel_key(0, 0, 0);
+    std::vector<uint64_t> t_keys(16, kernels::kEmptySurfelKey);
+    std::vector<int32_t> t_vals(16, -1);
+    const uint32_t slot = kernels::hash_surfel_key(key) & 15u;
+    t_keys[slot] = key;
+    t_vals[slot] = 0;
+
+    Tensor t_keys_gpu = Tensor::empty({16}, Device::CUDA, DataType::Int64);
+    cudaMemcpy(t_keys_gpu.ptr<int64_t>(), t_keys.data(), 16 * sizeof(uint64_t), cudaMemcpyHostToDevice);
+    Tensor t_vals_gpu = Tensor::from_vector(t_vals, {16}, Device::CUDA);
+    Tensor centroids = Tensor::from_vector({0.1f, 0.1f, 0.1f}, {1, 3}, Device::CUDA);
+    Tensor normals = Tensor::from_vector({0.0f, 1.0f, 0.0f}, {1, 3}, Device::CUDA);
+    Tensor las_counts = Tensor::from_vector({20}, {1}, Device::CUDA);
+    Tensor live_counts = Tensor::from_vector({20}, {1}, Device::CUDA);
+    Tensor max_cos = Tensor::from_vector({0.12f}, {1}, Device::CUDA);
+
+    Tensor means = Tensor::from_vector({0.1f, 0.135f, 0.1f}, {1, 3}, Device::CUDA);
+    Tensor quats = Tensor::from_vector({1.0f, 0.0f, 0.0f, 0.0f}, {1, 4}, Device::CUDA);
+    Tensor log_scales = Tensor::from_vector({-3.0f, -5.0f, -3.5f}, {1, 3}, Device::CUDA);
+    Tensor op_raw = Tensor::from_vector({0.0f}, {1}, Device::CUDA); // op=0.5 < 0.78
+
+    auto run_trust = [&](const int32_t hits_v, const int32_t rejects_v) {
+        Tensor fov_hits = Tensor::from_vector({hits_v}, {1}, Device::CUDA);
+        Tensor free_rejects = Tensor::from_vector({rejects_v}, {1}, Device::CUDA);
+        Tensor mg = Tensor::zeros({1, 3}, Device::CUDA, DataType::Float32);
+        Tensor qg = Tensor::zeros({1, 4}, Device::CUDA, DataType::Float32);
+        Tensor sg = Tensor::zeros({1, 3}, Device::CUDA, DataType::Float32);
+        Tensor og = Tensor::zeros({1}, Device::CUDA, DataType::Float32);
+
+        kernels::GrazingSurfelRegParams p{};
+        p.table_keys = reinterpret_cast<const uint64_t*>(t_keys_gpu.ptr<int64_t>());
+        p.table_vals = t_vals_gpu.ptr<int32_t>();
+        p.table_mask = 15u;
+        p.voxel_size = kVoxel;
+        p.centroids = centroids.ptr<float>();
+        p.normals = normals.ptr<float>();
+        p.las_counts = las_counts.ptr<int32_t>();
+        p.live_counts = live_counts.ptr<int32_t>();
+        p.fov_hits = fov_hits.ptr<int32_t>();
+        p.free_rejects = free_rejects.ptr<int32_t>();
+        p.max_cos_inc = max_cos.ptr<float>();
+        p.means = means.ptr<float>();
+        p.quats = quats.ptr<float>();
+        p.log_scales = log_scales.ptr<float>();
+        p.opacity_raw = op_raw.ptr<float>();
+        p.num_splats = 1;
+        p.inv_pixels = 1.0f / 1000.0f;
+        p.ramp = 1.0f;
+        p.means_grad = mg.ptr<float>();
+        p.quats_grad = qg.ptr<float>();
+        p.scales_grad = sg.ptr<float>();
+        p.opacity_grad = og.ptr<float>();
+        kernels::launch_apply_grazing_surfel_regularization(p);
+        EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        return std::pair{mg.cpu().to_vector(), og.cpu().to_vector()};
+    };
+
+    // Ghost surfel: 2 grazing hits vs 15 free-space penetrations -> w_trust == 0 -> all gradients zero.
+    const auto [mg_ghost, og_ghost] = run_trust(2, 15);
+    EXPECT_FLOAT_EQ(og_ghost[0], 0.0f);
+    EXPECT_FLOAT_EQ(mg_ghost[1], 0.0f);
+
+    // Real grazing surfel: 10 hits, 0 rejections -> full opacity floor and plane tether gradients.
+    const auto [mg_real, og_real] = run_trust(10, 0);
+    EXPECT_LT(og_real[0], 0.0f);
+    EXPECT_GT(mg_real[1], 0.0f);
+}
+
+TEST(GrazingSurfelPriorTest, MedianDepthRejectionRespectsPriorHitAndAlphaGate) {
+    constexpr int kW = 64;
+    constexpr int kH = 64;
+    const Tensor identity_view = Tensor::from_vector({
+        1.f, 0.f, 0.f, 0.f,
+        0.f, 1.f, 0.f, 0.f,
+        0.f, 0.f, 1.f, 0.f,
+        0.f, 0.f, 0.f, 1.f
+    }, {4, 4}, Device::CUDA);
+
+    // Surfel at (0,0,2) with cos_inc = 0.28 (>= 0.15 required by median-depth rejector).
+    const Tensor c_pin = Tensor::from_vector({0.0f, 0.0f, 2.0f}, {1, 3}, Device::CUDA);
+    const Tensor n_pin = Tensor::from_vector({0.0f, 0.96f, -0.28f}, {1, 3}, Device::CUDA);
+
+    auto run_med = [&](const Tensor* d_prior, const Tensor& d_med, const Tensor* alpha) {
+        Tensor hits = Tensor::zeros({1}, Device::CUDA, DataType::Int32);
+        Tensor rejects = Tensor::zeros({1}, Device::CUDA, DataType::Int32);
+        Tensor max_cos = Tensor::zeros({1}, Device::CUDA, DataType::Float32);
+        kernels::SurfelCameraObsParams obs{};
+        obs.viewmat = identity_view.ptr<float>();
+        obs.camera_model = ::CameraModelType::PINHOLE;
+        obs.fx = 200.0f;
+        obs.fy = 200.0f;
+        obs.cx = 32.0f;
+        obs.cy = 32.0f;
+        obs.full_width = kW;
+        obs.full_height = kH;
+        obs.width = kW;
+        obs.height = kH;
+        obs.prior_surface_depth = d_prior ? d_prior->ptr<float>() : nullptr;
+        obs.rendered_median_depth = d_med.ptr<float>();
+        obs.rendered_alpha = alpha ? alpha->ptr<float>() : nullptr;
+        kernels::launch_update_surfel_observability(
+            1, c_pin.ptr<float>(), n_pin.ptr<float>(), obs,
+            hits.ptr<int32_t>(), rejects.ptr<int32_t>(), max_cos.ptr<float>());
+        EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        return std::pair{hits.cpu().to_vector_int()[0], rejects.cpu().to_vector_int()[0]};
+    };
+
+    const Tensor d_hit = Tensor::full({kH, kW}, 2.0f, Device::CUDA, DataType::Float32);
+    const Tensor d_med_far = Tensor::full({kH, kW}, 5.0f, Device::CUDA, DataType::Float32);
+    const Tensor alpha_low = Tensor::full({kH, kW}, 0.60f, Device::CUDA, DataType::Float32);
+    const Tensor alpha_hi = Tensor::full({kH, kW}, 0.90f, Device::CUDA, DataType::Float32);
+
+    // 1) When prior_surface_depth confirms the surfel hit (2.0m), deep rendered_median_depth (5.0m) must NOT false-reject.
+    const auto [h_prior_hit, r_prior_hit] = run_med(&d_hit, d_med_far, &alpha_hi);
+    EXPECT_EQ(h_prior_hit, 1);
+    EXPECT_EQ(r_prior_hit, 0);
+
+    // 2) Without prior hit, translucent hole (alpha < 0.85) must NOT increment free_rejects.
+    const auto [h_low_a, r_low_a] = run_med(nullptr, d_med_far, &alpha_low);
+    EXPECT_EQ(h_low_a, 1);
+    EXPECT_EQ(r_low_a, 0);
+
+    // 3) Without prior hit, opaque converged wall behind surfel (alpha >= 0.85) DOES reject drifted surfel.
+    const auto [h_hi_a, r_hi_a] = run_med(nullptr, d_med_far, &alpha_hi);
+    EXPECT_EQ(h_hi_a, 1);
+    EXPECT_EQ(r_hi_a, 1);
 }

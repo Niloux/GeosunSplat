@@ -21,6 +21,7 @@ namespace lfs::training {
         size_t observed_surfels = 0;
         size_t grazing_surfels = 0;
         size_t strong_grazing_surfels = 0;
+        size_t rejected_surfels = 0;
     };
 
     class GrazingSurfelPrior {
@@ -66,6 +67,7 @@ namespace lfs::training {
         [[nodiscard]] const core::Tensor& las_counts() const noexcept { return las_counts_; }
         [[nodiscard]] const core::Tensor& live_counts() const noexcept { return live_counts_; }
         [[nodiscard]] const core::Tensor& fov_hits() const noexcept { return fov_hits_; }
+        [[nodiscard]] const core::Tensor& free_rejects() const noexcept { return free_rejects_; }
         [[nodiscard]] const core::Tensor& max_cos_inc() const noexcept { return max_cos_inc_; }
         [[nodiscard]] const core::Tensor& table_keys() const noexcept { return table_keys_; }
         [[nodiscard]] const core::Tensor& table_vals() const noexcept { return table_vals_; }
@@ -83,6 +85,7 @@ namespace lfs::training {
         core::Tensor las_counts_;   // Int32 [M]
         core::Tensor live_counts_;  // Int32 [M]
         core::Tensor fov_hits_;     // Int32 [M]
+        core::Tensor free_rejects_; // Int32 [M]
         core::Tensor max_cos_inc_;  // Float32 [M]
     };
 
