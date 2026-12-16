@@ -240,9 +240,10 @@ namespace lfs::training {
     [[nodiscard]] TiledMesh build_tiled_mesh(SplatMesh& base, float texel_size, int max_page, int max_levels, float finest_error, std::stop_token stop = {}, size_t tile_faces = 800'000, std::span<const float> vertex_gsd = {}, float tile_extent = 0.f);
     // A mesh from a PLY file, binary or text; polygons become fans. To bake a mesh made earlier or edited elsewhere.
     [[nodiscard]] SplatMesh read_splat_mesh_ply(const std::filesystem::path& path);
-    // Writes a model DasViewer opens: folder/metadata.xml, a root Model.osgb that names every top-level tile, and one
+    // Writes a model DasViewer opens: a root Model.osgb that names every top-level tile, and one
     // folder per tile under folder/Data. Each tile pages its levels in as it fills the screen, one level at a time; a
-    // level is split into small files of a few texture pages each, so no single file is large.
+    // level is split into small files of a few texture pages each, so no single file is large. No metadata.xml is
+    // written; the SRS sidecar is the caller's to produce.
     void write_splat_mesh_osgb(const TiledMesh& tiled, const std::filesystem::path& folder, const core::ProgressCallback& progress = {}, std::stop_token stop = {});
 
     [[nodiscard]] core::MeshData splat_mesh_to_mesh_data(const SplatMesh& mesh);

@@ -37,14 +37,6 @@ namespace lfs::training {
         constexpr uint32_t kGlLequal = 0x0203, kGlLuminance = 0x1909;
         constexpr uint32_t kImageInlineFile = 1;
 
-        // DasViewer's own model layout. The model is in the dataset's local coordinates; this origin only gives it a place.
-        constexpr const char* kMetadata = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
-                                          "<ModelMetadata version=\"1\">\n"
-                                          "\t<SRS>ENU:31.0,121.0</SRS>\n"
-                                          "\t<SRSOrigin>0,0,0</SRSOrigin>\n"
-                                          "\t<Texture>\n\t\t<ColorSource>Visible</ColorSource>\n\t</Texture>\n"
-                                          "</ModelMetadata>\n";
-
         class OsgbStream {
         public:
             void bytes(const void* data, const size_t size) {
@@ -582,13 +574,6 @@ namespace lfs::training {
     void write_splat_mesh_osgb(const TiledMesh& tiled, const std::filesystem::path& folder, const core::ProgressCallback& progress, const std::stop_token stop) {
         const auto data = folder / "Data";
         core::native_fs::create_directories(data);
-        {
-            std::ofstream metadata(core::native_fs::native_path(folder / "metadata.xml"), std::ios::binary | std::ios::trunc);
-            metadata << kMetadata;
-            metadata.close();
-            if (!metadata)
-                throw collisionError("mesh.write_failed", "Could not write the mesh; check disk space and permissions", ErrorCode::Unavailable, core::path_to_utf8(folder));
-        }
         // The levels of a tile stay together, finest first; the tiles come in the order of the splits, so neighbors
         // in the list are neighbors in space.
         std::map<size_t, std::vector<size_t>> by_tile;
