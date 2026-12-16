@@ -639,7 +639,6 @@ namespace lfs::training {
         copy_scalar(kLossGradRes, breakdown.grad_res);
         copy_scalar(kLossDepth, breakdown.depth);
         copy_scalar(kLossNormal, breakdown.normal);
-        copy_scalar(kLossNormalDepth, breakdown.normal_depth);
         copy_scalar(kLossNormalCons, breakdown.normal_cons);
         copy_scalar(kLossColorVar, breakdown.color_var);
         copy_scalar(kLossScaleReg, breakdown.scale_reg);
@@ -694,7 +693,6 @@ namespace lfs::training {
         append_term("grad", kLossGradRes);
         append_term("depth", kLossDepth);
         append_term("norm", kLossNormal);
-        append_term("n_dep", kLossNormalDepth);
         append_term("n_cons", kLossNormalCons);
         append_term("cvar", kLossColorVar);
         append_term("mask", kLossMaskReg);
@@ -728,7 +726,6 @@ namespace lfs::training {
                     {"grad_res", avg(kLossGradRes)},
                     {"depth", avg(kLossDepth)},
                     {"normal", avg(kLossNormal)},
-                    {"normal_depth", avg(kLossNormalDepth)},
                     {"normal_cons", avg(kLossNormalCons)},
                     {"color_var", avg(kLossColorVar)},
                     {"scale_reg", avg(kLossScaleReg)},
@@ -1019,12 +1016,14 @@ namespace lfs::training {
                         behind_anchor_it->second.metric_exact;
                     const bool behind_metric_active =
                         normal_supervision_started &&
-                        step_params.depth_distortion_weight > 0.0f &&
+                        step_params.use_depth_loss &&
+                        step_params.depth_loss_weight > 0.0f &&
                         behind_progress >= behind_fs_start &&
                         behind_anchor_exact;
                     const bool behind_confirm_warmup_active =
                         !behind_metric_active &&
-                        step_params.depth_distortion_weight > 0.0f &&
+                        step_params.use_depth_loss &&
+                        step_params.depth_loss_weight > 0.0f &&
                         behind_progress >= std::max(0.0f, behind_fs_start - 0.04f) &&
                         behind_anchor_exact;
                     if (behind_metric_active || behind_confirm_warmup_active) {
@@ -2161,78 +2160,6 @@ namespace lfs::training {
                                         tile_loss = tile_loss + normal_loss_scalar_;
                                         accum_term(loss_breakdown.normal, normal_loss_scalar_);
                                     }
-
-                                    if (normal_loss_weight_now > 0.0f &&
-                                        output.depth.is_valid() &&
-                                        output.depth.numel() > 0 &&
-                                        cam->camera_width() > 0 && cam->camera_height() > 0 &&
-                                        (gsplat_ctx || (cam->focal_x() > 0.0f && cam->focal_y() > 0.0f))) {
-                                        lfs::core::Tensor rendered_depth = output.depth;
-                                        if (rendered_depth.ndim() == 3 && rendered_depth.shape()[0] == 1) {
-                                            rendered_depth = rendered_depth.squeeze(0);
-                                        }
-                                        if (!rendered_depth.is_contiguous()) {
-                                            rendered_depth = rendered_depth.contiguous();
-                                        }
-                                        const bool prior_depth_shapes_match =
-                                            rendered_depth.ndim() == 2 &&
-                                            rendered_alpha.ndim() == 2 &&
-                                            rendered_depth.shape()[0] == rendered_normal.shape()[1] &&
-                                            rendered_depth.shape()[1] == rendered_normal.shape()[2] &&
-                                            rendered_alpha.shape()[0] == rendered_normal.shape()[1] &&
-                                            rendered_alpha.shape()[1] == rendered_normal.shape()[2];
-                                        if (prior_depth_shapes_match) {
-                                            ensure_depth_grad_buffers(
-                                                rendered_depth, normal_stream, !depth_grad_buffers_active);
-
-                                            const size_t prior_depth_partials =
-                                                lfs::training::kernels::normal_consistency_partial_count(num_normal_pixels);
-                                            if (!normal_prior_depth_scalar_.is_valid()) {
-                                                normal_prior_depth_scalar_ =
-                                                    lfs::core::Tensor::zeros({1}, lfs::core::Device::CUDA);
-                                            }
-                                            normal_prior_depth_scalar_.set_stream(normal_stream);
-                                            if (!normal_consistency_partials_.is_valid() ||
-                                                normal_consistency_partials_.shape()[0] != prior_depth_partials) {
-                                                normal_consistency_partials_ =
-                                                    lfs::core::Tensor::empty({prior_depth_partials}, lfs::core::Device::CUDA);
-                                            }
-                                            normal_consistency_partials_.set_stream(normal_stream);
-
-                                            const float fx = cam->focal_x() * static_cast<float>(render_w) /
-                                                             static_cast<float>(cam->camera_width());
-                                            const float fy = cam->focal_y() * static_cast<float>(render_h) /
-                                                             static_cast<float>(cam->camera_height());
-                                            const float cx = cam->center_x() * static_cast<float>(render_w) /
-                                                             static_cast<float>(cam->camera_width());
-                                            const float cy = cam->center_y() * static_cast<float>(render_h) /
-                                                             static_cast<float>(cam->camera_height());
-
-                                            lfs::core::pin_operands({&target_normal, &rendered_depth, &rendered_alpha});
-                                            lfs::training::kernels::launch_normal_prior_depth_loss(
-                                                target_normal.ptr<float>(),
-                                                rendered_depth.ptr<float>(),
-                                                rendered_alpha.ptr<float>(),
-                                                depth_loss_grad_.ptr<float>(),
-                                                depth_loss_grad_alpha_.ptr<float>(),
-                                                normal_prior_depth_scalar_.ptr<float>(),
-                                                normal_consistency_partials_.ptr<float>(),
-                                                render_w,
-                                                render_h,
-                                                fx,
-                                                fy,
-                                                cx,
-                                                cy,
-                                                normal_loss_weight_now,
-                                                normal_stream,
-                                                normal_pixel_weight,
-                                                gsplat_ctx ? gsplat_ctx->camera_rays.ptr<float>() : nullptr,
-                                                gsplat_ctx && gsplat_ctx->camera_model == ::CameraModelType::EQUIRECTANGULAR);
-                                            tile_loss = tile_loss + normal_prior_depth_scalar_;
-                                            accum_term(loss_breakdown.normal_depth, normal_prior_depth_scalar_);
-                                            strategy_->get_optimizer().skip_ray_depth_step();
-                                        }
-                                    }
                                 } else {
                                     LOG_WARN("Skipping normal loss for '{}': rendered normal shape and target normal shape differ",
                                              cam->image_name());
@@ -2382,19 +2309,16 @@ namespace lfs::training {
                             const float fs_start = std::min(step_params.normal_start_fraction, 0.08f);
                             const bool free_behind_active =
                                 normal_supervision_started &&
-                                step_params.depth_distortion_weight > 0.0f &&
+                                step_params.use_depth_loss &&
+                                step_params.depth_loss_weight > 0.0f &&
                                 map_progress >= fs_start;
                             const float ramp_fs =
                                 free_behind_active ? std::clamp((map_progress - fs_start) / 0.12f, 0.0f, 1.0f) : 0.0f;
                             const float free_weight =
-                                free_behind_active
-                                    ? (0.08f * std::min(step_params.depth_distortion_weight / 0.05f, 2.0f) *
-                                       ramp_fs)
-                                    : 0.0f;
+                                free_behind_active ? (0.08f * ramp_fs) : 0.0f;
                             const float behind_weight =
                                 (free_behind_active && behind_distrust_rows.is_valid())
-                                    ? (0.80f * std::min(step_params.depth_distortion_weight / 0.05f, 2.0f) *
-                                       ramp_fs)
+                                    ? (0.80f * ramp_fs)
                                     : 0.0f;
 
                             adapted_target_depth.sync_to_stream(map_stream);

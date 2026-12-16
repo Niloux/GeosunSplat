@@ -407,4 +407,9 @@ namespace {
         }
     }
 
+    TEST(CliAndParamsTest, MaxScreenShareDefaultIs008) {
+        EXPECT_FLOAT_EQ(lfs::core::param::OptimizationParameters{}.max_screen_share, 0.08f);
+        EXPECT_FLOAT_EQ(lfs::core::param::OptimizationParameters::mrnf_defaults().max_screen_share, 0.08f);
+    }
+
 } // namespace

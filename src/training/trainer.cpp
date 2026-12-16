@@ -753,7 +753,6 @@ namespace lfs::training {
         behind_surface_weight_ = {};
         normal_consistency_scalar_ = {};
         normal_consistency_partials_ = {};
-        normal_prior_depth_scalar_ = {};
         bilateral_depth_guide_ = {};
         bilateral_depth_reduce_buf_ = {};
         bilateral_depth_bounds_buf_ = {};
@@ -3130,7 +3129,6 @@ namespace lfs::training {
         behind_surface_weight_ = {};
         normal_consistency_scalar_ = {};
         normal_consistency_partials_ = {};
-        normal_prior_depth_scalar_ = {};
         densification_ssim_workspace_ = {};
         densification_error_map_ = {};
         gut_view_compensation_ = {};

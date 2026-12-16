@@ -1065,23 +1065,27 @@ namespace gsplat_lfs {
                         const bool detach_behind_prior =
                             extra_depth.has_behind_surface() && is_behind_prior && splat_in_roi &&
                             ((T < kBehindPriorOccludedMaxT) || (bk_lim < kBehindGlassSentinel));
+                        const float d_prior_abs = kHasRayDepth ? fabsf(d_prior) : 0.f;
+                        const float front_tol =
+                            (kHasRayDepth && d_prior_abs > 0.f)
+                                ? fmaxf(kBehindFrontConfirmAbsTolM, kBehindFrontConfirmRelTol * d_prior_abs)
+                                : 0.f;
                         if (has_bk_pix) {
                             if (depth > bk_lim) {
                                 if (T >= kBehindEvidenceMinT) {
                                     bk_back_local = fac;
                                 }
-                            } else {
+                            } else if (!(d_prior > 0.f) || (depth <= d_prior + front_tol)) {
                                 bk_front_local = fac;
                             }
                         } else if (kHasRayDepth && bk_lim < kBehindGlassSentinel) {
-                            bk_front_local = fac;
+                            if (T >= kBehindFrontConfirmMinT) {
+                                bk_front_local = fac;
+                            }
                         } else if (kHasRayDepth && bk_lim < 0.f && !is_behind_prior) {
                             bk_front_local = fac;
                         }
-                        const float d_prior_abs = kHasRayDepth ? fabsf(d_prior) : 0.f;
                         if (kHasRayDepth && d_prior_abs > 0.f && T >= kBehindFrontConfirmMinT) {
-                            const float front_tol =
-                                fmaxf(kBehindFrontConfirmAbsTolM, kBehindFrontConfirmRelTol * d_prior_abs);
                             if (fabsf(depth - d_prior_abs) <= front_tol) {
                                 bk_confirm_local = fac;
                             }
@@ -1216,8 +1220,9 @@ namespace gsplat_lfs {
                                     if (bk_kill_scale > 0.f) {
                                         const float bk_eff = bk_w * bk_kill_scale;
                                         v_opacity_local += T * vis * bk_eff;
-                                        behind_buf += (0.4f * bk_eff) * fac;
                                     }
+                                    const float seal_scale = fmaxf(bk_kill_scale, kBehindFrontSealMinScale);
+                                    behind_buf += (0.4f * bk_w * seal_scale) * fac;
                                 } else if (in_front_surface_band && opac * vis <= 0.999f) {
                                     v_opacity_local += vis * (-behind_buf * ra);
                                 }
@@ -1958,23 +1963,27 @@ namespace gsplat_lfs {
                                             ? (d_prior_p + fmaxf(kBehindPriorAbsMarginM, kBehindPriorRelMargin * d_prior_p))
                                             : 0.f;
                                     is_behind_prior = (d_prior_p > 0.f) && (depth > d_prior_back);
+                                    const float d_prior_abs = fabsf(d_prior_p);
+                                    const float front_tol =
+                                        (d_prior_abs > 0.f)
+                                            ? fmaxf(kBehindFrontConfirmAbsTolM, kBehindFrontConfirmRelTol * d_prior_abs)
+                                            : 0.f;
                                     if (has_bk_pix) {
                                         if (depth > bk_chk.x) {
                                             if (T >= kBehindEvidenceMinT) {
                                                 bk_back_sum += fac;
                                             }
-                                        } else {
+                                        } else if (!(d_prior_p > 0.f) || (depth <= d_prior_p + front_tol)) {
                                             bk_front_sum += fac;
                                         }
                                     } else if (bk_chk.x < kBehindGlassSentinel) {
-                                        bk_front_sum += fac;
+                                        if (T >= kBehindFrontConfirmMinT) {
+                                            bk_front_sum += fac;
+                                        }
                                     } else if (bk_chk.x < 0.f && !is_behind_prior) {
                                         bk_front_sum += fac;
                                     }
-                                    const float d_prior_abs = fabsf(d_prior_p);
                                     if (d_prior_abs > 0.f && T >= kBehindFrontConfirmMinT) {
-                                        const float front_tol =
-                                            fmaxf(kBehindFrontConfirmAbsTolM, kBehindFrontConfirmRelTol * d_prior_abs);
                                         if (fabsf(depth - d_prior_abs) <= front_tol) {
                                             bk_confirm_sum += fac;
                                         }
@@ -2080,8 +2089,9 @@ namespace gsplat_lfs {
                                                 if (bk_kill_scale > 0.f) {
                                                     const float bk_eff = bk.y * bk_kill_scale;
                                                     v_opacity += T * vis * bk_eff;
-                                                    s_behind_buf[p] += (0.4f * bk_eff) * fac;
                                                 }
+                                                const float seal_scale = fmaxf(bk_kill_scale, kBehindFrontSealMinScale);
+                                                s_behind_buf[p] += (0.4f * bk.y * seal_scale) * fac;
                                             } else if (in_front_surface_band && opac * vis <= 0.999f) {
                                                 v_opacity += vis * (-s_behind_buf[p] * ra);
                                             }

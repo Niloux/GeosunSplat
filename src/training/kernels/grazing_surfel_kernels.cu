@@ -385,7 +385,8 @@ namespace lfs::training::kernels {
             const float denom_cos = fmaxf(params.cos_hi - params.cos_lo, 1.0e-4f);
             const float t_g = fminf(fmaxf((params.cos_hi - cos_inc) / denom_cos, 0.0f), 1.0f);
             const float w_graze = t_g * t_g * (3.0f - 2.0f * t_g);
-            if (!(w_graze > 0.0f))
+            const float w_thick_eff = fmaxf(w_graze, params.front_thick_scale);
+            if (!(w_graze > 0.0f) && !(w_thick_eff > 0.0f))
                 return;
 
             float w_trust = 1.0f;
@@ -398,8 +399,10 @@ namespace lfs::training::kernels {
 
             const float dp_scaled = best_dp / 0.04f;
             const float w_plane_gate = expf(-0.5f * dp_scaled * dp_scaled);
-            const float w_gate = params.ramp * w_graze * w_trust * w_plane_gate * params.inv_pixels;
-            if (!(w_gate > 0.0f))
+            const float w_base = params.ramp * w_trust * w_plane_gate * params.inv_pixels;
+            const float w_graze_gate = w_base * w_graze;
+            const float w_thick_gate = w_base * w_thick_eff;
+            if (!(w_graze_gate > 0.0f) && !(w_thick_gate > 0.0f))
                 return;
 
             const float* const q_raw = params.quats + 4 * g;
@@ -424,13 +427,13 @@ namespace lfs::training::kernels {
             const bool allow_cov_op = (s_max <= params.giant_s_max);
 
             // 1) Normal-axis thickness regularization with C1 floor (prevents Adam from crushing s_min).
-            if (params.w_thick > 0.0f) {
+            if (params.w_thick > 0.0f && w_thick_gate > 0.0f) {
                 const float sigma_n2 = s2[0] * u[0] * u[0] + s2[1] * u[1] * u[1] + s2[2] * u[2] * u[2];
                 const float sigma_n = sqrtf(fmaxf(sigma_n2, 0.0f));
                 if (sigma_n > params.sigma_n_floor) {
                     const float excess = sigma_n - params.sigma_n_floor;
                     const float denom_n = params.tau_n * params.tau_n + excess * excess;
-                    const float g_sn2 = (w_gate * params.w_thick * excess) / (2.0f * sigma_n * denom_n);
+                    const float g_sn2 = (w_thick_gate * params.w_thick * excess) / (2.0f * sigma_n * denom_n);
 #pragma unroll
                     for (int k = 0; k < 3; ++k) {
                         d_log_s[k] += 2.0f * g_sn2 * s2[k] * u[k] * u[k];
@@ -440,7 +443,7 @@ namespace lfs::training::kernels {
             }
 
             // 2) In-plane minor tangential radius floor: prevents 1D needle collapse without inflating giants.
-            if (params.w_cov > 0.0f && allow_cov_op) {
+            if (params.w_cov > 0.0f && w_graze_gate > 0.0f && allow_cov_op) {
                 const float max_n = fmaxf(fmaxf(fabsf(best_nx), fabsf(best_ny)), fabsf(best_nz));
                 const float area_v = (V * V) / fmaxf(max_n, 0.5f);
                 const int cnt = max(params.live_counts != nullptr ? params.live_counts[best_s] : 1, 1);
@@ -470,7 +473,7 @@ namespace lfs::training::kernels {
                     for (int k = 0; k < 3; ++k) {
                         const float db2_ds2 = 0.5f * dT[k] - (T_p * dT[k] - 2.0f * dD[k]) / (2.0f * delta);
                         const float dlogb_dlogs = fmaxf(0.0f, (s2[k] / b_perp2) * db2_ds2);
-                        d_log_s[k] += -(w_gate * params.w_cov) * gap * dlogb_dlogs;
+                        d_log_s[k] += -(w_graze_gate * params.w_cov) * gap * dlogb_dlogs;
                     }
                 }
             }
@@ -484,7 +487,7 @@ namespace lfs::training::kernels {
                 }
             }
 
-            if (params.quats_grad != nullptr && params.w_thick > 0.0f) {
+            if (params.quats_grad != nullptr && params.w_thick > 0.0f && w_thick_gate > 0.0f) {
                 gsplat_lfs::vec4 gq(0.0f);
                 gsplat_lfs::quat_to_rotmat_vjp(quat, gR, gq);
 #pragma unroll
@@ -496,16 +499,16 @@ namespace lfs::training::kernels {
             }
 
             // 3) One-sided opacity floor for live non-giant surface splats starved by grazing view angles.
-            if (params.opacity_grad != nullptr && params.w_op > 0.0f && allow_cov_op &&
+            if (params.opacity_grad != nullptr && params.w_op > 0.0f && w_graze_gate > 0.0f && allow_cov_op &&
                 op < params.op_floor) {
                 params.opacity_grad[g] +=
-                    -(w_gate * params.w_op) * (params.op_floor - op) * op * (1.0f - op);
+                    -(w_graze_gate * params.w_op) * (params.op_floor - op) * op * (1.0f - op);
             }
 
             // 4) Deadband plane tether (keeps flattened splats aligned within 15mm of LAS surfel plane).
-            if (params.means_grad != nullptr && params.w_plane > 0.0f && best_abs_dp > params.plane_deadband) {
+            if (params.means_grad != nullptr && params.w_plane > 0.0f && w_graze_gate > 0.0f && best_abs_dp > params.plane_deadband) {
                 const float err = copysignf(best_abs_dp - params.plane_deadband, best_dp);
-                const float coef = (w_gate * params.w_plane) * err;
+                const float coef = (w_graze_gate * params.w_plane) * err;
                 params.means_grad[3 * g + 0] += coef * best_nx;
                 params.means_grad[3 * g + 1] += coef * best_ny;
                 params.means_grad[3 * g + 2] += coef * best_nz;

@@ -441,14 +441,9 @@ namespace gsplat_lfs {
             radii[idx * 2 + 1] = (int32_t)radius_y;
             means2d[idx * 2] = mean2d.x;
             means2d[idx * 2 + 1] = mean2d.y;
-            float sort_depth = cull_depth;
-            if constexpr (kIsFisheye) {
-                // 1-homogeneous form of z^4 + (1/512)(x^2+y^2)^2: aligns front-hemisphere order
-                // with pinhole z_cam while staying strictly positive and radial-monotonic for >180 deg.
-                const float cz = mean_c.z / cull_depth;
-                const float s2 = fmaxf(1.0f - cz * cz, 0.0f);
-                sort_depth = cull_depth * sqrtf(sqrtf(cz * cz * cz * cz + (1.0f / 512.0f) * s2 * s2));
-            }
+            // Rotation-invariant radial distance to the camera center: eliminates
+            // view-rotation depth-sorting popping at wide FOV and unifies Pinhole/Fisheye order.
+            const float sort_depth = kIsPinhole ? glm::length(mean_c) : cull_depth;
             depths[idx] = sort_depth;
             conics[idx * 3] = foot_xx;
             conics[idx * 3 + 1] = foot_xy;

@@ -62,28 +62,4 @@ namespace lfs::training::kernels {
         const float* camera_rays = nullptr, // optional [H,W,3], Z or radial convention
         bool wrap_horizontal = false);
 
-    // Prior-supervised depth normals: alpha-weighted cosine between the prior
-    // normal map and the normal derived from rendered expected depth. Gradients
-    // flow only through n_depth into grad_depth_accum / grad_alpha.
-    // All grad buffers must be pre-initialized; this kernel accumulates.
-    void launch_normal_prior_depth_loss(
-        const float* prior_normal,         // [3*H*W] CHW prior normals
-        const float* rendered_depth_accum, // [H*W] accumulated depth
-        const float* rendered_alpha,       // [H*W]
-        float* grad_depth_accum,           // [H*W], accumulated into
-        float* grad_alpha,                 // [H*W], accumulated into
-        float* loss_out,                   // [1], written
-        float* partial_sums,               // [normal_consistency_partial_count(num_pixels)]
-        int width,
-        int height,
-        float fx,
-        float fy,
-        float cx,
-        float cy,
-        float weight,
-        cudaStream_t stream = nullptr,
-        const float* pixel_weight = nullptr,
-        const float* camera_rays = nullptr, // optional [H,W,3], Z or radial convention
-        bool wrap_horizontal = false);
-
 } // namespace lfs::training::kernels
