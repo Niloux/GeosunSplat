@@ -811,7 +811,6 @@ namespace lfs::training {
         core::Tensor prior_surface_depth_;
         core::Tensor normal_consistency_scalar_;
         core::Tensor normal_consistency_partials_;
-        core::Tensor normal_prior_depth_scalar_;
         core::Tensor bilateral_depth_guide_;
         core::Tensor bilateral_depth_reduce_buf_;
         core::Tensor bilateral_depth_bounds_buf_;
@@ -1012,16 +1011,15 @@ namespace lfs::training {
             kLossGradRes = 4,
             kLossDepth = 5,
             kLossNormal = 6,
-            kLossNormalDepth = 7,
-            kLossNormalCons = 8,
-            kLossColorVar = 9,
-            kLossScaleReg = 10,
-            kLossErankReg = 11,
-            kLossDcReg = 12,
-            kLossOpacityReg = 13,
-            kLossTvReg = 14,
-            kLossPpispReg = 15,
-            kLossSlotFloats = 16
+            kLossNormalCons = 7,
+            kLossColorVar = 8,
+            kLossScaleReg = 9,
+            kLossErankReg = 10,
+            kLossDcReg = 11,
+            kLossOpacityReg = 12,
+            kLossTvReg = 13,
+            kLossPpispReg = 14,
+            kLossSlotFloats = 15
         };
         struct LossBreakdownTensors {
             lfs::core::Tensor photo;
@@ -1029,7 +1027,6 @@ namespace lfs::training {
             lfs::core::Tensor grad_res;
             lfs::core::Tensor depth;
             lfs::core::Tensor normal;
-            lfs::core::Tensor normal_depth;
             lfs::core::Tensor normal_cons;
             lfs::core::Tensor color_var;
             lfs::core::Tensor scale_reg;

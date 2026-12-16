@@ -580,7 +580,17 @@ TEST(GrazingSurfelPriorTest, AnalyticalGradientsMatchFiniteDifferences) {
             EXPECT_FLOAT_EQ(v, 0.0f);
     };
     const glm::vec3 pos_out = pos_on + 0.035f * n_tilted;
-    expect_all_zero(run_kernel(pos_out, q_tilt, ls_aniso, 0.0f, 0.36f, 3, 4.f, 4.f, 5.f, 6.f));
+    // At cos_inc = 0.36 (> 0.35), grazing terms (w_plane, w_op) vanish while front_thick_scale keeps w_thick active.
+    {
+        const auto [mg_nf, qg_nf, sg_nf, og_nf] =
+            run_kernel(pos_out, q_tilt, ls_aniso, 0.0f, 0.36f, 3, 4.f, 4.f, 5.f, 6.f);
+        for (float v : mg_nf)
+            EXPECT_FLOAT_EQ(v, 0.0f);
+        for (float v : og_nf)
+            EXPECT_FLOAT_EQ(v, 0.0f);
+        EXPECT_GT(std::abs(qg_nf[0]) + std::abs(qg_nf[1]) + std::abs(qg_nf[2]) + std::abs(qg_nf[3]), 0.0f);
+        EXPECT_GT(std::abs(sg_nf[0]) + std::abs(sg_nf[1]) + std::abs(sg_nf[2]), 0.0f);
+    }
     expect_all_zero(run_kernel(pos_out, q_tilt, ls_aniso, 0.0f, 0.12f, 0, 4.f, 4.f, 5.f, 6.f));
     expect_all_zero(run_kernel(pos_out, q_tilt, ls_aniso, 0.0f, 0.12f, 3, 4.f, 4.f, 5.f, 6.f, true, false, 1.0f));
     expect_all_zero(run_kernel(pos_out, q_tilt, ls_aniso, 0.0f, 0.12f, 3, 4.f, 4.f, 5.f, 6.f, false, true, 1.0f));
@@ -726,4 +736,95 @@ TEST(GrazingSurfelPriorTest, MedianDepthRejectionRespectsPriorHitAndAlphaGate) {
     const auto [h_hi_a, r_hi_a] = run_med(nullptr, d_med_far, &alpha_hi);
     EXPECT_EQ(h_hi_a, 1);
     EXPECT_EQ(r_hi_a, 1);
+}
+
+TEST(GrazingSurfelPriorTest, FrontFacingSurfelAppliesOnlyThicknessAndSparesSmallDetails) {
+    constexpr float kVoxel = 0.25f;
+    const uint64_t key = kernels::pack_surfel_voxel_key(0, 0, 0);
+    std::vector<uint64_t> t_keys(16, kernels::kEmptySurfelKey);
+    std::vector<int32_t> t_vals(16, -1);
+    const uint32_t slot = kernels::hash_surfel_key(key) & 15u;
+    t_keys[slot] = key;
+    t_vals[slot] = 0;
+
+    Tensor t_keys_gpu = Tensor::empty({16}, Device::CUDA, DataType::Int64);
+    ASSERT_EQ(cudaMemcpy(t_keys_gpu.ptr<int64_t>(), t_keys.data(), 16 * sizeof(uint64_t), cudaMemcpyHostToDevice),
+              cudaSuccess);
+    const Tensor t_vals_gpu = Tensor::from_vector(t_vals, {16}, Device::CUDA);
+    const Tensor centroids = Tensor::from_vector({0.1f, 0.1f, 0.1f}, {1, 3}, Device::CUDA);
+    const Tensor normals = Tensor::from_vector({0.0f, 0.0f, 1.0f}, {1, 3}, Device::CUDA);
+    const Tensor counts = Tensor::from_vector({25}, {1}, Device::CUDA);
+    const Tensor fov_hits = Tensor::from_vector({10}, {1}, Device::CUDA);
+    const Tensor max_cos = Tensor::from_vector({0.90f}, {1}, Device::CUDA);
+
+    // Splat 0: wide thin disc tilted 45 deg off the Z-plane (s = [0.05, 0.05, 0.002])
+    // Splat 1: small isotropic detail splat (s = [0.003, 0.003, 0.003] <= sigma_n_floor=0.004)
+    const float c22 = std::cos(0.39269908f);
+    const float s22 = std::sin(0.39269908f);
+    const Tensor means = Tensor::from_vector({
+        0.1f, 0.1f, 0.135f, // 3.5 cm off plane (> plane_deadband = 2.0 cm)
+        0.1f, 0.1f, 0.135f
+    }, {2, 3}, Device::CUDA);
+    const Tensor quats = Tensor::from_vector({
+        c22, s22, 0.0f, 0.0f,
+        c22, s22, 0.0f, 0.0f
+    }, {2, 4}, Device::CUDA);
+    const Tensor log_scales = Tensor::from_vector({
+        std::log(0.05f), std::log(0.05f), std::log(0.002f),
+        std::log(0.003f), std::log(0.003f), std::log(0.003f)
+    }, {2, 3}, Device::CUDA);
+    const Tensor op_raw = Tensor::from_vector({0.0f, 0.0f}, {2}, Device::CUDA); // op = 0.5 < op_floor = 0.78
+
+    Tensor mg = Tensor::zeros({2, 3}, Device::CUDA);
+    Tensor qg = Tensor::zeros({2, 4}, Device::CUDA);
+    Tensor sg = Tensor::zeros({2, 3}, Device::CUDA);
+    Tensor og = Tensor::zeros({2}, Device::CUDA);
+
+    kernels::GrazingSurfelRegParams p{};
+    p.table_keys = reinterpret_cast<const uint64_t*>(t_keys_gpu.ptr<int64_t>());
+    p.table_vals = t_vals_gpu.ptr<int32_t>();
+    p.table_mask = 15u;
+    p.voxel_size = kVoxel;
+    p.centroids = centroids.ptr<float>();
+    p.normals = normals.ptr<float>();
+    p.las_counts = counts.ptr<int32_t>();
+    p.live_counts = counts.ptr<int32_t>();
+    p.fov_hits = fov_hits.ptr<int32_t>();
+    p.max_cos_inc = max_cos.ptr<float>();
+    p.means = means.ptr<float>();
+    p.quats = quats.ptr<float>();
+    p.log_scales = log_scales.ptr<float>();
+    p.opacity_raw = op_raw.ptr<float>();
+    p.num_splats = 2;
+    p.inv_pixels = 0.01f;
+    p.ramp = 1.0f;
+    p.means_grad = mg.ptr<float>();
+    p.quats_grad = qg.ptr<float>();
+    p.scales_grad = sg.ptr<float>();
+    p.opacity_grad = og.ptr<float>();
+
+    kernels::launch_apply_grazing_surfel_regularization(p);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+    const auto mg_v = mg.cpu().to_vector();
+    const auto qg_v = qg.cpu().to_vector();
+    const auto sg_v = sg.cpu().to_vector();
+    const auto og_v = og.cpu().to_vector();
+
+    // Tilted wide disc gets strong rotation & scale thickness regularization, zero plane/opacity grad.
+    EXPECT_GT(std::abs(qg_v[0]) + std::abs(qg_v[1]) + std::abs(qg_v[2]) + std::abs(qg_v[3]), 1e-4f);
+    EXPECT_GT(std::abs(sg_v[0]) + std::abs(sg_v[1]) + std::abs(sg_v[2]), 1e-4f);
+    for (int k = 0; k < 6; ++k) {
+        EXPECT_FLOAT_EQ(mg_v[k], 0.0f);
+    }
+    EXPECT_FLOAT_EQ(og_v[0], 0.0f);
+    EXPECT_FLOAT_EQ(og_v[1], 0.0f);
+
+    // Small 3mm detail splat stays strictly untouched (zero rotation and scale grads).
+    for (int k = 0; k < 4; ++k) {
+        EXPECT_FLOAT_EQ(qg_v[4 + k], 0.0f);
+    }
+    for (int k = 0; k < 3; ++k) {
+        EXPECT_FLOAT_EQ(sg_v[3 + k], 0.0f);
+    }
 }

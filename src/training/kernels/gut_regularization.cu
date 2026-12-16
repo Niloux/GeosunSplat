@@ -432,7 +432,7 @@ namespace lfs::training::kernels {
                     }
                     const float pos_beta = fmaxf(lobe_beta, 0.0f);
                     const float eff_color_decay = color_decay * expf(-pos_beta);
-                    const float eff_chroma_decay = chroma_decay * expf(-0.75f * pos_beta);
+                    const float eff_chroma_decay = chroma_decay;
                     for (int c = 0; c < 3; ++c) {
                         rgb[c] -= (eff_color_decay + eff_chroma_decay * dev[c]) * sb_softplus_deriv(rgb[c]);
                     }

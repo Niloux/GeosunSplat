@@ -307,7 +307,6 @@ namespace lfs::core {
             float vis_opacity_entropy_reg = 0.0f;
             float gut_vis_opacity_entropy_reg = 0.0f;
             float sky_nullspace_reg = 0.0f;
-            float depth_coherence_reg = 0.0f;
             float thin_structure_weight = 0.0f;
             float gradient_loss_weight = 0.0f;
             bool opacity_decay_rendered_only = false;
@@ -357,7 +356,7 @@ namespace lfs::core {
             bool use_normal_loss = false;             // Use dataset normal maps when available
             bool normal_auto_generate = false;        // Expect pre-generated normal priors from GeosunPre (MoGe-2 runtime removed)
             float normal_loss_weight = 0.005f;        // Prior normal supervision weight (sweep: free geometry; raise to ~0.1 when geometry is the product)
-            float normal_consistency_weight = 0.001f; // Depth-normal consistency weight
+            float normal_consistency_weight = 0.0f; // Depth-normal consistency weight
             float depth_distortion_weight = 0.0f;     // Spread of depth along each ray (--gut); 0 = off
             float normal_flatten_weight = 0.0f;       // L1 on the smallest scale axis; off by default - it suppresses densification under the benchmark refine regime
             float normal_start_fraction = 0.08f;      // Start normal supervision at floor(fraction * total iterations)
@@ -440,7 +439,7 @@ namespace lfs::core {
             bool use_error_map = true;
             DensifyErrorMap densify_error_map = DensifyErrorMap::SsimCs;
             // Dimensionless on-screen share cap. <=0 or >=1 disables the cap.
-            float max_screen_share = 0.3f;
+            float max_screen_share = 0.08f;
             float screen_share_penalty = 1.0f;
             bool use_edge_map = true;
             bool growth_exchange = true;

@@ -389,17 +389,21 @@ namespace gsplat_lfs {
     // T < kBehindPriorOccludedMaxT (0.25) or bk_lim < kBehindGlassSentinel (-1.5f, glass -2.0f).
     // Transition Keep (192) encodes d_prior < 0 so is_behind_prior is always false.
     constexpr float kBehindPriorOccludedMaxT = 0.25f;
-    // Minimum transmittance to count behind-surface ghost evidence (avoids starving occluded real surfaces).
-    constexpr float kBehindEvidenceMinT = 0.15f;
-    // Conservative back-of-prior margin: depth > d_prior + max(0.25m, 0.15*d_prior) is behind
+    // Minimum transmittance to count behind-surface ghost evidence (captures semi-visible
+    // behind-solid leakage down to T >= 0.02 while occluded real backing relies on front_confirm veto).
+    constexpr float kBehindEvidenceMinT = 0.02f;
+    // Minimum front-sealing scale when behind_distrust == 0 so leaking solid surfaces seal opaque
+    // instead of letting reflections pull median depth behind the surface.
+    constexpr float kBehindFrontSealMinScale = 0.50f;
+    // Conservative back-of-prior margin: depth > d_prior + max(0.08m, 0.05*d_prior) is behind
     // the single-view solid surface prior.
-    constexpr float kBehindPriorAbsMarginM = 0.25f;
-    constexpr float kBehindPriorRelMargin = 0.15f;
+    constexpr float kBehindPriorAbsMarginM = 0.08f;
+    constexpr float kBehindPriorRelMargin = 0.05f;
     // Channel B front-surface confirmation gate: unoccluded (T >= 0.50) splat whose depth agrees
-    // with fabsf(d_prior) within max(0.20m, 0.15*fabsf(d_prior)).
+    // with fabsf(d_prior) within max(0.05m, 0.03*fabsf(d_prior)).
     constexpr float kBehindFrontConfirmMinT = 0.50f;
-    constexpr float kBehindFrontConfirmAbsTolM = 0.20f;
-    constexpr float kBehindFrontConfirmRelTol = 0.15f;
+    constexpr float kBehindFrontConfirmAbsTolM = 0.05f;
+    constexpr float kBehindFrontConfirmRelTol = 0.03f;
     // Sentinels < kBehindGlassSentinel (-2.0f) encode !med_ok see-through / glass pixels (Channel A).
     constexpr float kBehindGlassSentinel = -1.5f;
 

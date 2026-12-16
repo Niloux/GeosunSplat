@@ -1122,7 +1122,6 @@ namespace lfs::gui {
                 {"DC 颜色正则", "dc_reg", floatDiff(opt.dc_reg, def_opt.dc_reg)},
                 {"SH 高阶正则", "sh_rest_reg", floatDiff(opt.sh_rest_reg, def_opt.sh_rest_reg)},
                 {"天空零空间正则", "sky_nullspace_reg", floatDiff(opt.sky_nullspace_reg, def_opt.sky_nullspace_reg)},
-                {"深度一致性正则", "depth_coherence_reg", floatDiff(opt.depth_coherence_reg, def_opt.depth_coherence_reg)},
                 {"深度畸变正则", "depth_distortion_weight", floatDiff(opt.depth_distortion_weight, def_opt.depth_distortion_weight)},
                 {"深度法线一致性", "normal_consistency_weight", floatDiff(opt.normal_consistency_weight, def_opt.normal_consistency_weight)},
                 {"压扁正则", "normal_flatten_weight", floatDiff(opt.normal_flatten_weight, def_opt.normal_flatten_weight)},
@@ -1301,10 +1300,6 @@ namespace lfs::gui {
                     floatDiff(opt.sky_nullspace_reg, def_opt.sky_nullspace_reg),
                     [&]() { opt.sky_nullspace_reg = def_opt.sky_nullspace_reg; },
                     [&]() { ImGui::InputFloat("##sky_nullspace_reg", &opt.sky_nullspace_reg, 0.0f, 0.0f, "%.4f"); });
-            propRow("深度一致性正则", "depth_coherence_reg", "平滑相邻像素渲染深度的空间一致性",
-                    floatDiff(opt.depth_coherence_reg, def_opt.depth_coherence_reg),
-                    [&]() { opt.depth_coherence_reg = def_opt.depth_coherence_reg; },
-                    [&]() { ImGui::InputFloat("##depth_coherence_reg", &opt.depth_coherence_reg, 0.0f, 0.0f, "%.4f"); });
             propRow("深度畸变正则", "depth_distortion_weight", "减少沿射线方向的多层半透明重影",
                     floatDiff(opt.depth_distortion_weight, def_opt.depth_distortion_weight),
                     [&]() { opt.depth_distortion_weight = def_opt.depth_distortion_weight; },

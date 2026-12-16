@@ -1023,10 +1023,8 @@ namespace lfs::training::kernels {
         constexpr float kBehindSmoothPatchRel = 0.12f;
         constexpr float kBehindMedGlassAbsM = 0.50f;
         constexpr float kBehindMedGlassRel = 0.35f;
-        constexpr float kBehindMedRefClampAbsM = 0.18f;
-        constexpr float kBehindMedRefClampRel = 0.12f;
-        constexpr float kBehindAbsMarginM = 0.16f;
-        constexpr float kBehindRelMargin = 0.10f;
+        constexpr float kBehindAbsMarginM = 0.06f;
+        constexpr float kBehindRelMargin = 0.035f;
 
         __device__ __forceinline__ float deadband_huber_val(
             const float r,
@@ -1409,7 +1407,8 @@ namespace lfs::training::kernels {
                         solid_ok = (solid_override_u8[idx] != 0u);
                     }
                 }
-                if (build_prior && keep_ok) {
+                bool has_valid_prior = false;
+                if ((build_behind || build_prior) && keep_ok) {
                     const float tc = target_depth[idx];
                     if (tc >= kMetricMinTargetCode && isfinite(tc)) {
                         float dc = a * tc + b;
@@ -1420,12 +1419,16 @@ namespace lfs::training::kernels {
                                 }
                             }
                             if (dc > kFreeSpaceMinLimitM) {
-                                prior_out = solid_ok ? dc : -dc;
+                                has_valid_prior = true;
+                                if (build_prior) {
+                                    prior_out = solid_ok ? dc : -dc;
+                                }
                             }
                         }
                     }
                 }
-                if (build_behind && keep_ok && (median_depth == nullptr || has_d_med)) {
+                if (build_behind && keep_ok && (!solid_ok || has_valid_prior) &&
+                    (median_depth == nullptr || has_d_med)) {
                     bk_limit_out = -1.0f;
                 }
                 if ((build_free || build_behind) &&
@@ -1508,12 +1511,7 @@ namespace lfs::training::kernels {
                                 // Never emitted on mask==192 (Transition Keep volumetric canopy).
                                 bk_limit_out = -2.0f;
                             } else if (solid_ok && behind_smooth && med_ok) {
-                                const float d_med_capped =
-                                    has_d_med
-                                        ? fminf(d_med, d_max + fmaxf(kBehindMedRefClampAbsM, kBehindMedRefClampRel * d_max))
-                                        : d_max;
-                                const float d_ref = fmaxf(d_max, d_med_capped);
-                                float d_back = d_ref + fmaxf(kBehindAbsMarginM, kBehindRelMargin * d_ref);
+                                float d_back = d_max + fmaxf(kBehindAbsMarginM, kBehindRelMargin * d_max);
                                 if constexpr (HasRayGrid) {
                                     if (ray_len > 0.0f) {
                                         d_back /= ray_len;

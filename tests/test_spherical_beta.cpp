@@ -212,8 +212,8 @@ TEST(SphericalBetaTest, FusedSbJointWidthDecayCapAndComponentLrMultipliers) {
 TEST(SphericalBetaTest, BetaAwareChromaDecayAndFusedParity) {
     using namespace lfs::core;
 
-    // Row 0: broad colored lobe (beta = 0.25) -> retains strong chroma pull toward grey.
-    // Row 1: sharp colored lobe (beta = 2.50) -> exp(-0.75 * beta) attenuates chroma decay so saturated specular stays.
+    // Both broad (beta = 0.25) and sharp (beta = 2.50) lobes receive full chroma decay so sharp lobes
+    // cannot bypass achromatic regularization to introduce view-dependent color tinting.
     const std::vector<float> init = {
         0.9f, -0.2f, -0.2f, 0.5f, 0.5f, 0.25f,
         0.9f, -0.2f, -0.2f, 0.5f, 0.5f, 2.50f};
@@ -246,6 +246,5 @@ TEST(SphericalBetaTest, BetaAwareChromaDecayAndFusedParity) {
     const float broad_drop = init[0] - post_v[0];
     const float sharp_drop = init[6] - post_v[6];
     EXPECT_GT(broad_drop, 0.01f);
-    EXPECT_GT(sharp_drop, 0.0f);
-    EXPECT_NEAR(sharp_drop / broad_drop, std::exp(-0.75f * (2.50f - 0.25f)), 1e-4f);
+    EXPECT_NEAR(sharp_drop / broad_drop, 1.0f, 1e-5f);
 }

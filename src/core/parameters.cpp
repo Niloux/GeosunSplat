@@ -1137,7 +1137,6 @@ namespace lfs::core {
                 std::pair{"vis_opacity_entropy_reg", vis_opacity_entropy_reg},
                 std::pair{"gut_vis_opacity_entropy_reg", gut_vis_opacity_entropy_reg},
                 std::pair{"sky_nullspace_reg", sky_nullspace_reg},
-                std::pair{"depth_coherence_reg", depth_coherence_reg},
                 std::pair{"mask_opacity_penalty_weight", mask_opacity_penalty_weight},
                 std::pair{"depth_loss_weight", depth_loss_weight},
                 std::pair{"bilateral_grid_lr", bilateral_grid_lr},
@@ -1374,7 +1373,7 @@ namespace lfs::core {
             p.scaling_lr_end = 5e-3f;
             p.late_lr_anneal = 0.3f;
             p.lambda_dssim = 0.22f;
-            p.max_screen_share = 0.30f;
+            p.max_screen_share = 0.08f;
             p.screen_share_penalty = 1.0f;
             p.means_lr = 2.17871e-5f;
             p.refine_every = 163;
@@ -1392,7 +1391,6 @@ namespace lfs::core {
             p.sb_min_beta = 0.25f;
             p.vis_opacity_entropy_reg = 0.9f;
             p.sky_nullspace_reg = 0.025f;
-            p.depth_coherence_reg = 0.05f;
             p.use_error_map = true;
             p.use_edge_map = true;
             p.growth_exchange = true;
@@ -1407,7 +1405,7 @@ namespace lfs::core {
             p.mask_mode = MaskMode::SegmentAndIgnore;
             p.use_depth_loss = true;
             p.use_normal_loss = true;
-            p.depth_distortion_weight = 0.05f;
+            p.depth_distortion_weight = 0.01f;
             p.opacity_reg = 0.005f;
             p.color_variance_weight = 0.05f;
             p.color_variance_warmup_iters = 1'500;

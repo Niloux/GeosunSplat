@@ -1264,10 +1264,6 @@ namespace lfs::app {
                 training_group, "weight",
                 "Sky-nullspace color-match opacity tie-breaker weight (MRNF default: 0.025, 0 disables)",
                 {"sky-nullspace-reg"});
-            ::args::ValueFlag<float> depth_coherence_reg(
-                training_group, "weight",
-                "Local truncated per-ray depth concentration weight (MRNF default: 0.05, 0 disables)",
-                {"depth-coherence-reg"});
             ::args::Flag no_edge_map(
                 training_group, "no_edge_map",
                 optimization_cli_help("--no-edge-map"), {"no-edge-map"});
@@ -2281,7 +2277,6 @@ namespace lfs::app {
                 const bool vis_opacity_present = cli_option_present({"--vis-opacity-entropy-reg"});
                 const bool gut_vis_opacity_present = cli_option_present({"--gut-vis-opacity-entropy-reg"});
                 const bool sky_nullspace_present = cli_option_present({"--sky-nullspace-reg"});
-                const bool depth_coherence_present = cli_option_present({"--depth-coherence-reg"});
                 const bool freeze_lr_present = cli_option_present({"--freeze-lr-scale"});
                 const bool output_name_present = cli_option_present({"--output-name"});
 
@@ -2410,7 +2405,6 @@ namespace lfs::app {
                 if (vis_opacity_present) opt.vis_opacity_entropy_reg = ::args::get(vis_opacity_entropy_reg);
                 if (gut_vis_opacity_present) opt.gut_vis_opacity_entropy_reg = ::args::get(gut_vis_opacity_entropy_reg);
                 if (sky_nullspace_present) opt.sky_nullspace_reg = ::args::get(sky_nullspace_reg);
-                if (depth_coherence_present) opt.depth_coherence_reg = ::args::get(depth_coherence_reg);
                 if (no_edge_map) opt.use_edge_map = false;
                 if (growth_exchange) opt.growth_exchange = true;
                 if (no_growth_exchange) opt.growth_exchange = false;
@@ -2518,7 +2512,6 @@ namespace lfs::app {
                 note_opt("vis_opacity_entropy_reg", vis_opacity_present);
                 note_opt("gut_vis_opacity_entropy_reg", gut_vis_opacity_present);
                 note_opt("sky_nullspace_reg", sky_nullspace_present);
-                note_opt("depth_coherence_reg", depth_coherence_present);
                 note_opt("opacity_decay_rendered_only",
                          bool(opacity_decay_rendered_only) || bool(no_opacity_decay_rendered_only));
                 note_opt("steps_scaler", steps_scaler_present);
@@ -2724,10 +2717,6 @@ namespace lfs::app {
             }
             if (const auto err = validate_cli_nonnegative("--sky-nullspace-reg", "sky_nullspace_reg",
                                                           params->optimization.sky_nullspace_reg)) {
-                return std::unexpected("ERROR: " + *err);
-            }
-            if (const auto err = validate_cli_nonnegative("--depth-coherence-reg", "depth_coherence_reg",
-                                                          params->optimization.depth_coherence_reg)) {
                 return std::unexpected("ERROR: " + *err);
             }
             if (flag_given("--max-screen-share") &&

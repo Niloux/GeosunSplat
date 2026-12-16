@@ -118,6 +118,7 @@ namespace lfs::training::kernels {
         float plane_deadband = 0.020f;
         float cos_hi = 0.35f;
         float cos_lo = 0.15f;
+        float front_thick_scale = 0.35f;
         float r_cov_min = 0.008f;
         float r_cov_max = 0.030f;
         float giant_s_max = 0.30f;

@@ -504,4 +504,83 @@ namespace {
         EXPECT_EQ(mrnf.get_optimizer().ray_depth_state().shape()[0], 32u);
     }
 
+    TEST(Phase1PerfTest, RadialSortDepthIsRotationInvariantForPinholeAndFisheye) {
+        if (!has_cuda_device()) {
+            GTEST_SKIP() << "CUDA device required";
+        }
+        using namespace lfs::core;
+
+        constexpr uint32_t kW = 160;
+        constexpr uint32_t kH = 160;
+        constexpr uint32_t kN = 2;
+
+        // Splat 0: front wall center at (0, 0, 2.50) -> r = 2.50m
+        // Splat 1: recessed upper wall at (0, -0.35, 2.60) -> r = hypot(0.35, 2.60) ≈ 2.62345m > 2.50m.
+        // Under a 35-deg downward camera pitch around the same camera center, z_cam inverts
+        // (1.929 < 2.048), whereas radial sort_depth must remain invariant and keep 0 < 1.
+        const float r0_expected = 2.50f;
+        const float r1_expected = std::hypot(0.35f, 2.60f);
+        const Tensor means = Tensor::from_vector(
+            {0.0f, 0.0f, 2.50f,
+             0.0f, -0.35f, 2.60f},
+            {kN, 3}, Device::CUDA);
+        const Tensor quats = Tensor::from_vector(
+            {1.0f, 0.0f, 0.0f, 0.0f,
+             1.0f, 0.0f, 0.0f, 0.0f},
+            {kN, 4}, Device::CUDA);
+        const Tensor scales = Tensor::from_vector(
+            {std::log(0.05f), std::log(0.05f), std::log(0.01f),
+             std::log(0.05f), std::log(0.05f), std::log(0.01f)},
+            {kN, 3}, Device::CUDA);
+        const Tensor opacities = Tensor::from_vector({2.0f, 2.0f}, {kN}, Device::CUDA);
+        const Tensor K = Tensor::from_vector(
+            {64.0f, 0.0f, 80.0f,
+             0.0f, 64.0f, 80.0f,
+             0.0f, 0.0f, 1.0f},
+            {3, 3}, Device::CUDA);
+
+        const float theta = 35.0f * 3.14159265358979323846f / 180.0f;
+        const float ct = std::cos(theta);
+        const float st = std::sin(theta);
+        const Tensor view_level = Tensor::eye(4, Device::CUDA);
+        const Tensor view_pitched = Tensor::from_vector(
+            {1.0f, 0.0f, 0.0f, 0.0f,
+             0.0f, ct, -st, 0.0f,
+             0.0f, st, ct, 0.0f,
+             0.0f, 0.0f, 0.0f, 1.0f},
+            {4, 4}, Device::CUDA);
+
+        Tensor radii = Tensor::zeros({kN, 2}, Device::CUDA, DataType::Int32);
+        Tensor means2d = Tensor::zeros({kN, 2}, Device::CUDA);
+        Tensor depths = Tensor::zeros({kN}, Device::CUDA);
+        Tensor conics = Tensor::zeros({kN, 3}, Device::CUDA);
+        UnscentedTransformParameters ut{};
+
+        for (const auto cam_type : {::CameraModelType::PINHOLE, ::CameraModelType::FISHEYE}) {
+            for (const Tensor* vm : {&view_level, &view_pitched}) {
+                radii.zero_();
+                depths.zero_();
+                gsplat_lfs::projection_ut_3dgs_fused(
+                    means.ptr<float>(), quats.ptr<float>(), scales.ptr<float>(), opacities.ptr<float>(),
+                    vm->ptr<float>(), nullptr, K.ptr<float>(),
+                    kN, 1u, kW, kH, 0.3f, 0.01f, 10000.0f, 0.0f,
+                    /*calc_compensations=*/false, cam_type, ut, ::ShutterType::GLOBAL,
+                    nullptr, nullptr, nullptr,
+                    radii.ptr<int32_t>(), means2d.ptr<float>(), depths.ptr<float>(),
+                    conics.ptr<float>(), nullptr, nullptr, nullptr, kN, nullptr);
+                ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+                const auto r_cpu = radii.cpu().to_vector_int();
+                const auto d_cpu = depths.cpu().to_vector();
+                EXPECT_GT(r_cpu[0], 0);
+                EXPECT_GT(r_cpu[1], 0);
+                EXPECT_GT(r_cpu[2], 0);
+                EXPECT_GT(r_cpu[3], 0);
+                EXPECT_NEAR(d_cpu[0], r0_expected, 1e-4f);
+                EXPECT_NEAR(d_cpu[1], r1_expected, 1e-4f);
+                EXPECT_LT(d_cpu[0], d_cpu[1]);
+            }
+        }
+    }
+
 } // namespace
