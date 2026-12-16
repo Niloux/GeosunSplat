@@ -3513,6 +3513,238 @@ TEST(Phase1PhotometricTest, BehindSurfaceTightConfirmAndGreyBandAbstain) {
     }
 }
 
+TEST(Phase1PhotometricTest, BehindSurfaceShallowMedianAnchorAndConfirmVetoBlock) {
+    using namespace lfs::core;
+    using namespace lfs::training;
+    using namespace lfs::training::kernels;
+
+    // 1) build_free_space_map with enable_shallow_median (symmetric slab for fs_lim + bk_lim):
+    {
+        constexpr int kW = 12;
+        constexpr int kH = 12;
+        const Tensor solid = Tensor::full({kH, kW}, uint8_t{255}, Device::CUDA, DataType::UInt8);
+        const Tensor transition = Tensor::full({kH, kW}, uint8_t{192}, Device::CUDA, DataType::UInt8);
+        const Tensor flat_target = Tensor::full({kH, kW}, 1.0f, Device::CUDA, DataType::Float32);
+        const Tensor smooth_med = Tensor::full({kH, kW}, 1.002f, Device::CUDA, DataType::Float32);
+        Tensor fs_lim = Tensor::zeros({kH, kW}, Device::CUDA, DataType::Float32);
+        Tensor fs_wt = Tensor::zeros({kH, kW}, Device::CUDA, DataType::Float32);
+        Tensor bk_lim = Tensor::zeros({kH, kW}, Device::CUDA, DataType::Float32);
+        Tensor bk_wt = Tensor::zeros({kH, kW}, Device::CUDA, DataType::Float32);
+
+        // 1a) enable_shallow_median=true tightens fs_lim 0.90f -> 1.002f - 0.015f = 0.987f and bk_lim 1.06f -> 1.014f.
+        launch_build_free_space_map(
+            flat_target.ptr<float>(), kW, kH, 1.0f, 0.0f, 0.08f,
+            fs_lim.ptr<float>(), fs_wt.ptr<float>(), nullptr, nullptr, nullptr, smooth_med.ptr<float>(),
+            0.5f, bk_lim.ptr<float>(), bk_wt.ptr<float>(),
+            solid.ptr<uint8_t>(), nullptr, true, nullptr, nullptr, true);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        EXPECT_NEAR(fs_lim.cpu().to_vector()[6 * kW + 6], 0.987f, 1e-4f);
+        EXPECT_NEAR(bk_lim.cpu().to_vector()[6 * kW + 6], 1.014f, 1e-4f);
+
+        // With DepthRayGrid, neighbor ray lengths enter d_med_min / d_med_max in ray-distance space before / ray_length(3, 3).
+        DepthRayGrid grid{32.0f, 32.0f, 6.0f, 6.0f};
+        launch_build_free_space_map(
+            flat_target.ptr<float>(), kW, kH, 1.0f, 0.0f, 0.08f,
+            fs_lim.ptr<float>(), fs_wt.ptr<float>(), nullptr, nullptr, &grid, smooth_med.ptr<float>(),
+            0.5f, bk_lim.ptr<float>(), bk_wt.ptr<float>(),
+            solid.ptr<uint8_t>(), nullptr, true, nullptr, nullptr, true);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        const float min_med_ray = 1.002f * std::min({grid.ray_length(3, 3), grid.ray_length(2, 3),
+                                                     grid.ray_length(4, 3), grid.ray_length(3, 2),
+                                                     grid.ray_length(3, 4)});
+        const float max_med_ray = 1.002f * std::max({grid.ray_length(3, 3), grid.ray_length(2, 3),
+                                                     grid.ray_length(4, 3), grid.ray_length(3, 2),
+                                                     grid.ray_length(3, 4)});
+        const float expected_fs_grid_lim = (min_med_ray - 0.015f) / grid.ray_length(3, 3);
+        const float expected_bk_grid_lim = (max_med_ray + 0.012f) / grid.ray_length(3, 3);
+        EXPECT_NEAR(fs_lim.cpu().to_vector()[3 * kW + 3], expected_fs_grid_lim, 1e-4f);
+        EXPECT_NEAR(bk_lim.cpu().to_vector()[3 * kW + 3], expected_bk_grid_lim, 1e-4f);
+
+        // 1b) enable_shallow_median=false keeps prior limits (0.90f and 1.06f).
+        launch_build_free_space_map(
+            flat_target.ptr<float>(), kW, kH, 1.0f, 0.0f, 0.08f,
+            fs_lim.ptr<float>(), fs_wt.ptr<float>(), nullptr, nullptr, nullptr, smooth_med.ptr<float>(),
+            0.5f, bk_lim.ptr<float>(), bk_wt.ptr<float>(),
+            solid.ptr<uint8_t>(), nullptr, true, nullptr, nullptr, false);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        EXPECT_NEAR(fs_lim.cpu().to_vector()[6 * kW + 6], 0.90f, 1e-4f);
+        EXPECT_NEAR(bk_lim.cpu().to_vector()[6 * kW + 6], 1.06f, 1e-4f);
+
+        // 1c) 1-pixel median floater dip (0.97f surrounded by 1.002f, delta 32mm > 15mm):
+        //     rejected by smoothness -> fs_lim stays conservative (0.97 - 0.10 = 0.87f), bk_lim stays 1.06f.
+        std::vector<float> spike_med_h(static_cast<size_t>(kW * kH), 1.002f);
+        spike_med_h[6 * kW + 6] = 0.97f;
+        const Tensor spike_med = Tensor::from_vector(spike_med_h, {kH, kW}, Device::CUDA);
+        launch_build_free_space_map(
+            flat_target.ptr<float>(), kW, kH, 1.0f, 0.0f, 0.08f,
+            fs_lim.ptr<float>(), fs_wt.ptr<float>(), nullptr, nullptr, nullptr, spike_med.ptr<float>(),
+            0.5f, bk_lim.ptr<float>(), bk_wt.ptr<float>(),
+            solid.ptr<uint8_t>(), nullptr, true, nullptr, nullptr, true);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        EXPECT_NEAR(fs_lim.cpu().to_vector()[6 * kW + 6], 0.87f, 1e-4f);
+        EXPECT_NEAR(bk_lim.cpu().to_vector()[6 * kW + 6], 1.06f, 1e-4f);
+
+        // 1d) Glossy-floor deep-pulled median (1.25f vs 1.0f prior): rejected by prior confirm gate -> 0.90f / 1.06f.
+        const Tensor deep_med = Tensor::full({kH, kW}, 1.25f, Device::CUDA, DataType::Float32);
+        launch_build_free_space_map(
+            flat_target.ptr<float>(), kW, kH, 1.0f, 0.0f, 0.08f,
+            fs_lim.ptr<float>(), fs_wt.ptr<float>(), nullptr, nullptr, nullptr, deep_med.ptr<float>(),
+            0.5f, bk_lim.ptr<float>(), bk_wt.ptr<float>(),
+            solid.ptr<uint8_t>(), nullptr, true, nullptr, nullptr, true);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        EXPECT_NEAR(fs_lim.cpu().to_vector()[6 * kW + 6], 0.90f, 1e-4f);
+        EXPECT_NEAR(bk_lim.cpu().to_vector()[6 * kW + 6], 1.06f, 1e-4f);
+
+        // 1e) Non-flat sloped patch (d_max - d_min = 0.08f on 1.0f base): passes behind_smooth (<=0.12)
+        //     but fails behind_flat (<=0.05) -> fs_lim stays 0.90f, bk_lim stays 1.14f.
+        std::vector<float> slope_h(static_cast<size_t>(kW * kH), 1.0f);
+        for (int y = 0; y < kH; ++y) {
+            for (int x = 0; x < kW; ++x) {
+                slope_h[static_cast<size_t>(y) * kW + x] = 1.0f + 0.02f * static_cast<float>(x - 4);
+                slope_h[static_cast<size_t>(y) * kW + x] = std::clamp(slope_h[static_cast<size_t>(y) * kW + x], 1.0f, 1.08f);
+            }
+        }
+        const Tensor slope_target = Tensor::from_vector(slope_h, {kH, kW}, Device::CUDA);
+        const Tensor slope_med = Tensor::from_vector(slope_h, {kH, kW}, Device::CUDA);
+        launch_build_free_space_map(
+            slope_target.ptr<float>(), kW, kH, 1.0f, 0.0f, 0.08f,
+            fs_lim.ptr<float>(), fs_wt.ptr<float>(), nullptr, nullptr, nullptr, slope_med.ptr<float>(),
+            0.5f, bk_lim.ptr<float>(), bk_wt.ptr<float>(),
+            solid.ptr<uint8_t>(), nullptr, true, nullptr, nullptr, true);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        // At (6, 6): 5x5 covers x in [4..8] -> d_min=1.00, d_max=1.08 -> 0.08 > 0.05 -> 0.90f / 1.14f.
+        EXPECT_NEAR(fs_lim.cpu().to_vector()[6 * kW + 6], 0.90f, 1e-4f);
+        EXPECT_NEAR(bk_lim.cpu().to_vector()[6 * kW + 6], 1.14f, 1e-4f);
+
+        // 1f) Glass (!med_ok, median=2.0f vs target=1.0f): fs_lim stays conservative 0.90f, bk_lim emits -2.0f.
+        const Tensor glass_med = Tensor::full({kH, kW}, 2.0f, Device::CUDA, DataType::Float32);
+        launch_build_free_space_map(
+            flat_target.ptr<float>(), kW, kH, 1.0f, 0.0f, 0.08f,
+            fs_lim.ptr<float>(), fs_wt.ptr<float>(), nullptr, nullptr, nullptr, glass_med.ptr<float>(),
+            0.5f, bk_lim.ptr<float>(), bk_wt.ptr<float>(),
+            solid.ptr<uint8_t>(), nullptr, true, nullptr, nullptr, true);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        EXPECT_NEAR(fs_lim.cpu().to_vector()[6 * kW + 6], 0.90f, 1e-4f);
+        EXPECT_FLOAT_EQ(bk_lim.cpu().to_vector()[6 * kW + 6], -2.0f);
+
+        // 1g) Transition Keep (mask=192): !solid_ok -> fs_lim stays conservative 0.90f, bk_lim stays -1.0f.
+        launch_build_free_space_map(
+            flat_target.ptr<float>(), kW, kH, 1.0f, 0.0f, 0.08f,
+            fs_lim.ptr<float>(), fs_wt.ptr<float>(), nullptr, nullptr, nullptr, smooth_med.ptr<float>(),
+            0.5f, bk_lim.ptr<float>(), bk_wt.ptr<float>(),
+            transition.ptr<uint8_t>(), nullptr, true, nullptr, nullptr, true);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        EXPECT_NEAR(fs_lim.cpu().to_vector()[6 * kW + 6], 0.90f, 1e-4f);
+        EXPECT_FLOAT_EQ(bk_lim.cpu().to_vector()[6 * kW + 6], -1.0f);
+    }
+
+    // 2) Dual-kernel (pixel + sub-tile) parity for shallow behind-surface bk_confirm block:
+    //    Front splat at z=1.000m (logit=-0.5f -> T_back ~ 0.62 >= 0.50),
+    //    Shallow behind splat at z=1.020m (inside 50mm front_tol of d_prior=1.000m, but > bk_lim=1.014m).
+    {
+        constexpr int kW = 16;
+        constexpr int kH = 16;
+        Camera cam(
+            Tensor::eye(3, Device::CPU),
+            Tensor::zeros({3}, Device::CPU),
+            32.0f, 32.0f, 8.0f, 8.0f,
+            Tensor{}, Tensor{},
+            lfs::core::CameraModelType::PINHOLE,
+            "shallow_confirm_block.png",
+            {}, {}, kW, kH, 0, 0);
+
+        const Tensor bg = Tensor::zeros({3}, Device::CUDA);
+        const Tensor zero_img = Tensor::zeros({3, kH, kW}, Device::CUDA);
+        const Tensor zero_alpha = Tensor::zeros({kH, kW}, Device::CUDA);
+        const Tensor zero_depth = Tensor::zeros({kH, kW}, Device::CUDA);
+        const Tensor zero_depth_sq = Tensor::zeros({kH, kW}, Device::CUDA);
+        const Tensor zero_normal = Tensor::zeros({3, kH, kW}, Device::CUDA);
+
+        SplatData splats(
+            0,
+            Tensor::from_vector({0.0f, 0.0f, 1.000f, 0.0f, 0.0f, 1.020f}, {2, 3}, Device::CUDA),
+            Tensor::zeros({2, 1, 3}, Device::CUDA),
+            Tensor::empty({2, 0, 3}, Device::CUDA),
+            Tensor::from_vector({-1.5f, -1.5f, -3.5f, -1.5f, -1.5f, -3.5f}, {2, 3}, Device::CUDA),
+            Tensor::from_vector({1.f, 0.f, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f}, {2, 4}, Device::CUDA),
+            Tensor::from_vector({-0.5f, 0.0f}, {2, 1}, Device::CUDA),
+            1.0f);
+        AdamOptimizer opt(splats, AdamConfig{});
+        opt.allocate_gradients();
+        opt.zero_grad(0);
+        auto fwd = gsplat_rasterize_forward(
+            cam, splats, const_cast<Tensor&>(bg), 0, 0, 0, 0, 1.0f, false, GsplatRenderMode::RGB_D_N, true);
+        ASSERT_TRUE(fwd.has_value());
+        const auto& ctx = fwd->second;
+
+        const Tensor prior_d = Tensor::full({kH, kW}, 1.000f, Device::CUDA, DataType::Float32);
+        const Tensor bk_lim = Tensor::full({kH, kW}, 1.014f, Device::CUDA, DataType::Float32);
+        const Tensor bk_wt = Tensor::full({kH, kW}, 0.01f, Device::CUDA, DataType::Float32);
+        const Tensor distrust = Tensor::zeros({2}, Device::CUDA, DataType::Float32);
+
+        Tensor sf_pix = Tensor::zeros({2}, Device::CUDA);
+        Tensor sb_pix = Tensor::zeros({2}, Device::CUDA);
+        Tensor sc_pix = Tensor::zeros({2}, Device::CUDA);
+        Tensor v_m = Tensor::zeros({2, 3}, Device::CUDA);
+        Tensor v_q = Tensor::zeros({2, 4}, Device::CUDA);
+        Tensor v_s = Tensor::zeros({2, 3}, Device::CUDA);
+        Tensor v_c = Tensor::zeros({2, ctx.channels}, Device::CUDA);
+        Tensor v_o = Tensor::zeros({2}, Device::CUDA);
+        gsplat_lfs::RenderGradPlanes gp{
+            zero_img.ptr<float>(), zero_depth.ptr<float>(), zero_normal.ptr<float>(), zero_depth_sq.ptr<float>()};
+        gsplat_lfs::ExtraDepthBwd ed{};
+        ed.behind_surface_limit = bk_lim.ptr<float>();
+        ed.behind_surface_weight = bk_wt.ptr<float>();
+        ed.behind_distrust = distrust.ptr<float>();
+        ed.behind_step_front = sf_pix.ptr<float>();
+        ed.behind_step_back = sb_pix.ptr<float>();
+        ed.behind_step_confirm = sc_pix.ptr<float>();
+        ed.prior_surface_depth = prior_d.ptr<float>();
+        gsplat_lfs::rasterize_to_pixels_from_world_3dgs_bwd(
+            ctx.means.ptr<float>(), ctx.quats.ptr<float>(), ctx.scales.ptr<float>(),
+            ctx.colors_ptr, ctx.opacities.ptr<float>(),
+            bg.ptr<float>(), nullptr, nullptr,
+            ctx.compensations_ptr, ctx.dilations_ptr,
+            1u, ctx.N, static_cast<uint32_t>(ctx.n_sort), ctx.channels,
+            ctx.image_width, ctx.image_height, ctx.tile_size,
+            ctx.viewmat_ptr, nullptr, ctx.K_ptr,
+            ctx.camera_model, ::UnscentedTransformParameters{}, ctx.shutter_type,
+            ctx.radial_ptr, ctx.tangential_ptr, ctx.thin_prism_ptr,
+            ctx.tile_offsets_ptr, ctx.flatten_ids_ptr,
+            ctx.render_alphas_ptr, ctx.last_ids_ptr,
+            nullptr, zero_alpha.ptr<float>(),
+            v_m.ptr<float>(), v_q.ptr<float>(), v_s.ptr<float>(),
+            v_c.ptr<float>(), v_o.ptr<float>(),
+            nullptr, nullptr, nullptr, nullptr, nullptr,
+            ctx.stream, gsplat_lfs::TileRange{}, gsplat_lfs::ScreenFootprint{},
+            {}, nullptr, gp, false, ed, ctx.vis_gids_ptr);
+
+        Tensor sf_sub = Tensor::zeros({2}, Device::CUDA);
+        Tensor sb_sub = Tensor::zeros({2}, Device::CUDA);
+        Tensor sc_sub = Tensor::zeros({2}, Device::CUDA);
+        gsplat_rasterize_backward(
+            fwd->second, zero_img, zero_alpha, splats, opt, {}, {}, {},
+            zero_depth, zero_normal, 0.f, {}, {}, zero_depth_sq, -1, Tensor{}, Tensor{}, Tensor{},
+            Tensor{}, true, bk_lim, bk_wt, distrust, sf_sub, sb_sub, prior_d, sc_sub);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+        const auto sc_p = sc_pix.cpu().to_vector();
+        const auto sb_p = sb_pix.cpu().to_vector();
+        const auto sc_s = sc_sub.cpu().to_vector();
+        const auto sb_s = sb_sub.cpu().to_vector();
+
+        EXPECT_GT(sc_p[0], 0.5f);
+        EXPECT_FLOAT_EQ(sb_p[0], 0.0f);
+        EXPECT_FLOAT_EQ(sc_p[1], 0.0f);
+        EXPECT_GT(sb_p[1], 0.3f);
+
+        EXPECT_NEAR(sc_s[0], sc_p[0], 1e-4f);
+        EXPECT_FLOAT_EQ(sb_s[0], 0.0f);
+        EXPECT_FLOAT_EQ(sc_s[1], 0.0f);
+        EXPECT_NEAR(sb_s[1], sb_p[1], 1e-4f);
+    }
+}
+
 TEST(Phase1PhotometricTest, CheckpointRoundTripPreservesCameraLightGridAndVeilingGlare) {
     using namespace lfs::core;
     using namespace lfs::training;

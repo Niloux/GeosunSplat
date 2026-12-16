@@ -1085,7 +1085,7 @@ namespace gsplat_lfs {
                         } else if (kHasRayDepth && bk_lim < 0.f && !is_behind_prior) {
                             bk_front_local = fac;
                         }
-                        if (kHasRayDepth && d_prior_abs > 0.f && T >= kBehindFrontConfirmMinT) {
+                        if (kHasRayDepth && d_prior_abs > 0.f && T >= kBehindFrontConfirmMinT && !is_behind_surface) {
                             if (fabsf(depth - d_prior_abs) <= front_tol) {
                                 bk_confirm_local = fac;
                             }
@@ -1983,7 +1983,7 @@ namespace gsplat_lfs {
                                     } else if (bk_chk.x < 0.f && !is_behind_prior) {
                                         bk_front_sum += fac;
                                     }
-                                    if (d_prior_abs > 0.f && T >= kBehindFrontConfirmMinT) {
+                                    if (d_prior_abs > 0.f && T >= kBehindFrontConfirmMinT && !is_behind_surface) {
                                         if (fabsf(depth - d_prior_abs) <= front_tol) {
                                             bk_confirm_sum += fac;
                                         }
