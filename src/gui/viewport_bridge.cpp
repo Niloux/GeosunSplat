@@ -1,240 +1,263 @@
-/* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
- *
- * SPDX-License-Identifier: GPL-3.0-or-later */
+/* Copyright (c) 2026 Geosun. All rights reserved. */
 
-#include "viewport_bridge.hpp"
+#include "gui/viewport_bridge.hpp"
 
-#include "core/image_io.hpp"
-#include "core/logger.hpp"
-#include "core/path_utils.hpp"
-#include "training/strategies/istrategy.hpp"
+#include "base/log.hpp"
+#include "base/platform.hpp"
 
 #include <glm/glm.hpp>
 
 #include <algorithm>
 #include <cmath>
 #include <shared_mutex>
+#include <vector>
 
-namespace lfs::gui {
+namespace geosun::splat::gui {
 
-    namespace {
-        void frameSplatModel(const lfs::core::SplatData& splat, NavCamera& nav) {
-            if (splat.size() <= 0 || !splat.means().is_valid())
-                return;
-            auto cpu_means = splat.means().to(lfs::core::Device::CPU).contiguous();
-            const float* pts = cpu_means.ptr<float>();
-            const int64_t n = splat.size();
-            const int64_t step = std::max<int64_t>(1, n / 4096);
+namespace {
 
-            std::vector<float> xs;
-            std::vector<float> ys;
-            std::vector<float> zs;
-            const size_t est = static_cast<size_t>((n + step - 1) / step);
-            xs.reserve(est);
-            ys.reserve(est);
-            zs.reserve(est);
+void frameSplatModel(const GaussianModel& splat, NavCamera& nav) {
+  if (splat.empty() || splat.means.empty()) return;
+  std::vector<float> cpu_means;
+  splat.means.download(cpu_means);
+  std::vector<uint8_t> cpu_free;
+  if (!splat.free_mask.empty()) {
+    splat.free_mask.download(cpu_free);
+  }
+  std::vector<float> cpu_opac;
+  if (!splat.logit_opacities.empty()) {
+    splat.logit_opacities.download(cpu_opac);
+  }
 
-            glm::vec3 raw_min(1e30f);
-            glm::vec3 raw_max(-1e30f);
-            for (int64_t i = 0; i < n; i += step) {
-                const float x = pts[i * 3 + 0];
-                const float y = pts[i * 3 + 1];
-                const float z = pts[i * 3 + 2];
-                if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z))
-                    continue;
-                xs.push_back(x);
-                ys.push_back(y);
-                zs.push_back(z);
-                const glm::vec3 p(x, y, z);
-                raw_min = glm::min(raw_min, p);
-                raw_max = glm::max(raw_max, p);
-            }
-            if (xs.empty())
-                return;
+  const size_t n = splat.count();
+  const size_t step = std::max<size_t>(1, n / 4096);
+  const bool has_free = (cpu_free.size() >= n);
+  const bool has_opac = (cpu_opac.size() >= n);
 
-            glm::vec3 min_pt = raw_min;
-            glm::vec3 max_pt = raw_max;
-            if (xs.size() >= 20) {
-                const size_t lo_idx = xs.size() / 20;
-                const size_t hi_idx = xs.size() - 1 - lo_idx;
-                auto pct = [&](std::vector<float>& v, const size_t k) {
-                    std::nth_element(v.begin(), v.begin() + k, v.end());
-                    return v[k];
-                };
-                const glm::vec3 p_min(pct(xs, lo_idx), pct(ys, lo_idx), pct(zs, lo_idx));
-                const glm::vec3 p_max(pct(xs, hi_idx), pct(ys, hi_idx), pct(zs, hi_idx));
-                if (glm::length(p_max - p_min) >= 1e-3f) {
-                    min_pt = p_min;
-                    max_pt = p_max;
-                }
-            }
-            nav.frameBounds(min_pt, max_pt);
-        }
-    } // namespace
-
-    void ViewportBridge::syncFromSession(const lfs::app::TrainingSession& session) {
-        cameras_.clear();
-        if (const auto* scene = session.scenePtr()) {
-            const auto all_cams = scene->getAllCameras();
-            if (!all_cams.empty()) {
-                cameras_.reserve(all_cams.size());
-                for (const auto& c : all_cams) {
-                    if (!c)
-                        continue;
-                    const bool is_val = (c->split() == lfs::core::CameraSplit::Eval);
-                    cameras_.push_back(NavCamera::fromCoreCamera(*c, static_cast<int>(cameras_.size()), is_val));
-                }
-                return;
-            }
-        }
-
-        const auto& standalone_cams = session.standaloneCameras();
-        if (!standalone_cams.empty()) {
-            cameras_.reserve(standalone_cams.size());
-            for (const auto& c : standalone_cams) {
-                if (!c)
-                    continue;
-                cameras_.push_back(NavCamera::fromCoreCamera(*c, static_cast<int>(cameras_.size()), false));
-            }
-        }
+  auto collect_samples = [&](bool filter_low_opacity,
+                             std::vector<float>& xs,
+                             std::vector<float>& ys,
+                             std::vector<float>& zs,
+                             glm::vec3& raw_min,
+                             glm::vec3& raw_max) {
+    xs.clear();
+    ys.clear();
+    zs.clear();
+    raw_min = glm::vec3(1e30f);
+    raw_max = glm::vec3(-1e30f);
+    for (size_t i = 0; i < n; i += step) {
+      if (has_free && cpu_free[i] != 0) continue;
+      if (filter_low_opacity && has_opac && cpu_opac[i] < -3.5f) continue;
+      const float x = cpu_means[i * 3 + 0];
+      const float y = cpu_means[i * 3 + 1];
+      const float z = cpu_means[i * 3 + 2];
+      if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) continue;
+      xs.push_back(x);
+      ys.push_back(y);
+      zs.push_back(z);
+      const glm::vec3 p(x, y, z);
+      raw_min = glm::min(raw_min, p);
+      raw_max = glm::max(raw_max, p);
     }
+  };
 
-    void ViewportBridge::syncRenderSettingsFromParams(
-        const lfs::core::param::TrainingParameters& params,
-        RenderSettings& settings) const {
-        settings.use_gut = true;
-        settings.show_skybox = (params.optimization.bg_mode == lfs::core::param::BackgroundMode::Skybox);
-        settings.enable_sb = (params.optimization.sb_lobes > 0);
-        settings.apply_ppisp = params.optimization.ppisp_active();
-        settings.mip_filter = params.optimization.mip_filter;
+  std::vector<float> xs, ys, zs;
+  const size_t est = (n + step - 1) / step;
+  xs.reserve(est);
+  ys.reserve(est);
+  zs.reserve(est);
+
+  glm::vec3 raw_min(1e30f);
+  glm::vec3 raw_max(-1e30f);
+  collect_samples(true, xs, ys, zs, raw_min, raw_max);
+  if (xs.size() < 32 && has_opac) {
+    std::vector<float> fb_xs, fb_ys, fb_zs;
+    glm::vec3 fb_min(1e30f), fb_max(-1e30f);
+    collect_samples(false, fb_xs, fb_ys, fb_zs, fb_min, fb_max);
+    if (fb_xs.size() > xs.size()) {
+      xs.swap(fb_xs);
+      ys.swap(fb_ys);
+      zs.swap(fb_zs);
+      raw_min = fb_min;
+      raw_max = fb_max;
     }
+  }
+  if (xs.empty()) return;
 
-    bool ViewportBridge::usesStandaloneWorldUp(const lfs::app::TrainingSession& session) const noexcept {
-        return cameras_.empty() && session.hasStandaloneFile() && session.hasRenderableContent();
+  glm::vec3 min_pt = raw_min;
+  glm::vec3 max_pt = raw_max;
+  if (xs.size() >= 25) {
+    const size_t lo_idx = (xs.size() * 2) / 25;
+    const size_t hi_idx = xs.size() - 1 - lo_idx;
+    auto pct = [&](std::vector<float>& v, size_t k) {
+      std::nth_element(v.begin(), v.begin() + k, v.end());
+      return v[k];
+    };
+    const glm::vec3 p_min(pct(xs, lo_idx), pct(ys, lo_idx), pct(zs, lo_idx));
+    const glm::vec3 p_max(pct(xs, hi_idx), pct(ys, hi_idx), pct(zs, hi_idx));
+    if (glm::length(p_max - p_min) >= 1e-3f) {
+      min_pt = p_min;
+      max_pt = p_max;
     }
+  }
+  nav.frameBounds(min_pt, max_pt);
+}
 
-    void ViewportBridge::setStandaloneWorldUp(const glm::vec3& up, NavCamera& nav) {
-        if (standalone_world_up_ == up)
-            return;
-        standalone_world_up_ = up;
-        nav.setWorldUp(up);
+}  // namespace
+
+void ViewportBridge::syncFromSession(const app::TrainingSession& session) {
+  cameras_.clear();
+  const auto& frames = session.frames();
+  const auto& cfg = session.config();
+  cameras_.reserve(frames.size());
+  for (size_t i = 0; i < frames.size(); ++i) {
+    const auto& f = frames[i];
+    const bool is_val = !cfg.eval_all && cfg.test_every > 1 &&
+                        (f.uid % static_cast<uint32_t>(cfg.test_every) == 0u);
+    cameras_.push_back(NavCamera::fromFrameMeta(f, static_cast<int>(i), is_val));
+  }
+}
+
+void ViewportBridge::syncRenderSettingsFromConfig(
+    const TrainConfig& cfg,
+    bool locked_closed_black,
+    RenderSettings& settings) const {
+  settings.show_skybox = cfg.use_skybox && !locked_closed_black;
+  settings.enable_sb = (cfg.sb_lobes > 0);
+  settings.apply_appearance = cfg.use_exposure_correction;
+}
+
+bool ViewportBridge::usesStandaloneWorldUp(const app::TrainingSession& session) const noexcept {
+  return cameras_.empty() && session.hasStandaloneFile() && session.hasRenderableContent();
+}
+
+void ViewportBridge::setStandaloneWorldUp(const glm::vec3& up, NavCamera& nav) {
+  if (standalone_world_up_ == up) return;
+  standalone_world_up_ = up;
+  nav.setWorldUp(up);
+}
+
+void ViewportBridge::resetStandaloneWorldUp(NavCamera& nav) {
+  setStandaloneWorldUp(kDefaultStandaloneWorldUp, nav);
+}
+
+void ViewportBridge::frameLoadedContent(
+    app::TrainingSession& session,
+    NavCamera& nav,
+    RenderSettings& settings) const {
+  if (!session.hasSplats() && session.hasPointCloud()) {
+    settings.display_mode = DisplayMode::PointCloud;
+  } else {
+    settings.display_mode = DisplayMode::RGB;
+  }
+  reframeContent(session, nav);
+}
+
+void ViewportBridge::reframeContent(app::TrainingSession& session, NavCamera& nav) const {
+  if (!cameras_.empty()) {
+    nav.setWorldUpFromCameras(cameras_);
+  } else if (usesStandaloneWorldUp(session)) {
+    nav.setWorldUp(standalone_world_up_);
+  } else {
+    nav.resetWorldUp();
+  }
+
+  std::shared_lock<std::shared_mutex> lock(session.modelMutex());
+  if (const auto* splat = session.standaloneSplatPtr(); splat != nullptr && !splat->empty()) {
+    frameSplatModel(*splat, nav);
+  } else if (const auto* trainer = session.trainerPtr()) {
+    std::shared_lock<std::shared_mutex> access_lock(trainer->model_access_mutex());
+    if (!trainer->model().empty()) {
+      if (trainer->stream() != nullptr) {
+        cudaStreamSynchronize(trainer->stream());
+      }
+      frameSplatModel(trainer->model(), nav);
+    } else if (!session.initialPointsXyz().empty()) {
+      nav.framePointCloud(session.initialPointsXyz());
+    } else {
+      nav.frameCameras(cameras_);
     }
+  } else if (!session.initialPointsXyz().empty()) {
+    nav.framePointCloud(session.initialPointsXyz());
+  } else {
+    nav.frameCameras(cameras_);
+  }
 
-    void ViewportBridge::resetStandaloneWorldUp(NavCamera& nav) {
-        setStandaloneWorldUp(kDefaultStandaloneWorldUp, nav);
+  nav.markDirty();
+}
+
+bool ViewportBridge::renderViewport(
+    app::TrainingSession& session,
+    CudaViewportRenderer& renderer,
+    ID3D11Device* d3d_device,
+    CudaD3D11Texture& target,
+    const NavCamera& nav,
+    int width,
+    int height,
+    const RenderSettings& settings,
+    std::string& error_out) const {
+  const CameraEntry* locked_cam = nullptr;
+  const int cam_idx = nav.lockedCameraIndex();
+  if (cam_idx >= 0 && cam_idx < static_cast<int>(cameras_.size())) {
+    locked_cam = &cameras_[cam_idx];
+  }
+
+  const auto& xyz = session.initialPointsXyz();
+  const auto& rgb = session.initialPointsRgb();
+  const bool has_initial_pc = !xyz.empty();
+  const bool want_initial_pc =
+      (settings.display_mode == DisplayMode::PointCloud) &&
+      has_initial_pc &&
+      (settings.point_cloud_source == PointCloudSource::Initial || !session.hasSplats());
+  if (want_initial_pc) {
+    return renderer.renderPointCloud(
+        d3d_device, target, xyz, rgb, nav, width, height, settings, error_out, locked_cam);
+  }
+
+  std::shared_lock<std::shared_mutex> lock(session.modelMutex());
+  if (const auto* trainer = session.trainerPtr()) {
+    const bool ok = renderer.renderTrainer(
+        d3d_device, target, *trainer, nav, locked_cam, width, height, settings, error_out);
+    if (!ok && has_initial_pc) {
+      return renderer.renderPointCloud(
+          d3d_device, target, xyz, rgb, nav, width, height, settings, error_out, locked_cam);
     }
+    return ok;
+  }
 
-    void ViewportBridge::frameLoadedContent(
-        const lfs::app::TrainingSession& session,
-        NavCamera& nav,
-        RenderSettings& settings) const {
-        if (!cameras_.empty()) {
-            nav.setWorldUpFromCameras(cameras_);
-        } else if (usesStandaloneWorldUp(session)) {
-            nav.setWorldUp(standalone_world_up_);
-        } else {
-            nav.resetWorldUp();
-        }
+  if (const auto* splat = session.standaloneSplatPtr(); splat != nullptr && !splat->empty()) {
+    return renderer.renderStandaloneSplat(
+        d3d_device, target, *splat, session.standaloneSkyboxPtr(),
+        nav, locked_cam, width, height, settings, error_out);
+  }
 
-        if (!session.hasSplats() && session.hasPointCloud()) {
-            settings.display_mode = DisplayMode::PointCloud;
-        } else {
-            settings.display_mode = DisplayMode::RGB;
-        }
+  if (has_initial_pc) {
+    return renderer.renderPointCloud(
+        d3d_device, target, xyz, rgb, nav, width, height, settings, error_out, locked_cam);
+  }
+  return false;
+}
 
-        if (const auto* splat = session.standaloneSplatPtr(); splat != nullptr && splat->size() > 0) {
-            frameSplatModel(*splat, nav);
-        } else if (const auto* trainer = session.trainerPtr()) {
-            std::shared_lock<std::shared_mutex> render_lock(trainer->getRenderMutex());
-            std::shared_lock<std::shared_mutex> access_lock(trainer->getModelAccessMutex());
-            const auto& mdl = trainer->get_strategy().get_model();
-            if (mdl.size() > 0) {
-                frameSplatModel(mdl, nav);
-            } else if (const auto* pc = session.initialPointCloudPtr(); pc != nullptr && pc->size() > 0) {
-                nav.framePointCloud(*pc);
-            } else {
-                nav.frameCameras(cameras_);
-            }
-        } else if (const auto* pc = session.initialPointCloudPtr(); pc != nullptr && pc->size() > 0) {
-            nav.framePointCloud(*pc);
-        } else {
-            nav.frameCameras(cameras_);
-        }
+bool ViewportBridge::saveScreenshotPng(
+    const CudaD3D11Texture& tex,
+    const std::filesystem::path& path,
+    std::string& error_out) const {
+  if (path.empty()) {
+    error_out = "截图保存路径为空";
+    return false;
+  }
+  std::vector<uint8_t> rgba;
+  int w = 0, h = 0;
+  if (!tex.readbackRgba8(rgba, w, h) || w <= 0 || h <= 0) {
+    error_out = "当前视口没有可保存的画面";
+    return false;
+  }
+  if (auto st = save_rgba8_png(path, rgba.data(), w, h); !st) {
+    error_out = st.error();
+    return false;
+  }
+  log::info("Saved screenshot {}x{} to {}", w, h, path_to_utf8(path));
+  return true;
+}
 
-        nav.markDirty();
-    }
-
-    bool ViewportBridge::renderViewport(
-        lfs::app::TrainingSession& session,
-        CudaViewportRenderer& renderer,
-        ID3D11Device* d3d_device,
-        CudaD3D11Texture& target,
-        const NavCamera& nav,
-        const int width,
-        const int height,
-        const RenderSettings& settings,
-        std::string& error_out) const {
-        const CameraEntry* locked_cam = nullptr;
-        const int cam_idx = nav.lockedCameraIndex();
-        if (cam_idx >= 0 && cam_idx < static_cast<int>(cameras_.size())) {
-            locked_cam = &cameras_[cam_idx];
-        }
-
-        const auto* pc = session.initialPointCloudPtr();
-        const bool has_initial_pc = (pc != nullptr && pc->size() > 0);
-        const bool want_initial_pc =
-            (settings.display_mode == DisplayMode::PointCloud) &&
-            has_initial_pc &&
-            (settings.point_cloud_source == PointCloudSource::Initial || !session.hasSplats());
-        if (want_initial_pc) {
-            return renderer.renderPointCloud(
-                d3d_device, target, *pc, nav, width, height, settings, error_out, locked_cam);
-        }
-
-        if (auto* trainer = session.trainerPtr()) {
-            const bool ok = renderer.renderTrainer(
-                d3d_device, target, *trainer, nav, locked_cam, width, height, settings, error_out);
-            if (!ok && pc && pc->size() > 0) {
-                return renderer.renderPointCloud(
-                    d3d_device, target, *pc, nav, width, height, settings, error_out, locked_cam);
-            }
-            return ok;
-        }
-
-        if (auto* splat = session.standaloneSplatPtr()) {
-            if (splat->size() > 0) {
-                return renderer.renderStandaloneSplat(
-                    d3d_device, target, *splat, nav, locked_cam, width, height, settings, error_out);
-            }
-        }
-
-        if (pc && pc->size() > 0) {
-            return renderer.renderPointCloud(
-                d3d_device, target, *pc, nav, width, height, settings, error_out, locked_cam);
-        }
-        return false;
-    }
-
-    bool ViewportBridge::saveScreenshotPng(
-        const CudaD3D11Texture& tex,
-        const std::filesystem::path& path,
-        std::string& error_out) const {
-        if (path.empty()) {
-            error_out = "截图保存路径为空";
-            return false;
-        }
-        std::vector<uint8_t> rgba;
-        int w = 0, h = 0;
-        if (!tex.readbackRgba8(rgba, w, h) || w <= 0 || h <= 0) {
-            error_out = "当前视口没有可保存的画面";
-            return false;
-        }
-        if (!lfs::core::save_png(path, rgba.data(), w, h, 4, 8, 6)) {
-            error_out = "保存 PNG 截图失败: " + lfs::core::path_to_utf8(path);
-            return false;
-        }
-        LOG_INFO("Saved screenshot {}x{} to {}", w, h, lfs::core::path_to_utf8(path));
-        return true;
-    }
-
-} // namespace lfs::gui
+}  // namespace geosun::splat::gui

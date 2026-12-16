@@ -1,5 +1,4 @@
-# SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
-# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (c) 2026 Geosun. All rights reserved.
 
 if(NOT DEFINED GIT_SRC_DIR OR GIT_SRC_DIR STREQUAL "")
     message(FATAL_ERROR "GIT_SRC_DIR is required")

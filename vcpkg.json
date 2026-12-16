@@ -1,95 +1,35 @@
 {
-  "builtin-baseline": "9eec002df1cd109f8f104cd966a763daf9751489",
+  "$schema": "https://raw.githubusercontent.com/microsoft/vcpkg-tool/main/docs/vcpkg.schema.json",
+  "name": "geosunsplat",
+  "version": "2.0.0",
   "dependencies": [
-    "args",
-    "fmt",
     "glm",
-    {
-      "name": "libarchive",
-      "default-features": false
-    },
     "libjpeg-turbo",
     "libpng",
     "libwebp",
     "nlohmann-json",
-    "spdlog",
-    "stb",
-    "tbb",
-    "tiff",
-    "xxhash",
     "zlib"
   ],
   "features": {
     "gui": {
-      "description": "Dependencies of the Win32/D3D11/ImGui GUI (GeosunSplat).",
+      "description": "Win32 / D3D11 + ImGui desktop trainer and viewer",
       "dependencies": [
         {
           "name": "imgui",
           "features": [
-            "win32-binding",
             "dx11-binding",
-            "docking-experimental",
-            "freetype"
-          ],
-          "platform": "windows"
+            "freetype",
+            "win32-binding"
+          ]
         },
-        {
-          "name": "implot",
-          "platform": "windows"
-        }
+        "implot"
       ]
     },
     "tests": {
-      "description": "Dependencies used only by the C++ test targets",
+      "description": "Unit and integration tests via GoogleTest",
       "dependencies": [
         "gtest"
       ]
     }
-  },
-  "overrides": [
-    {
-      "name": "args",
-      "version": "6.4.8"
-    },
-    {
-      "name": "glm",
-      "version": "1.0.3"
-    },
-    {
-      "name": "gtest",
-      "version": "1.17.0#2"
-    },
-    {
-      "name": "libarchive",
-      "version": "3.8.9"
-    },
-    {
-      "name": "libwebp",
-      "version": "1.6.0#2"
-    },
-    {
-      "name": "nlohmann-json",
-      "version": "3.12.0#2"
-    },
-    {
-      "name": "spdlog",
-      "version": "1.17.0"
-    },
-    {
-      "name": "tbb",
-      "version": "2022.3.0"
-    },
-    {
-      "name": "libjpeg-turbo",
-      "version": "3.1.4.1"
-    },
-    {
-      "name": "libpng",
-      "version": "1.6.59"
-    },
-    {
-      "name": "tiff",
-      "version": "4.7.2"
-    }
-  ]
+  }
 }

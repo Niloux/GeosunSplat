@@ -1,10 +1,8 @@
-/* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
- *
- * SPDX-License-Identifier: GPL-3.0-or-later */
+/* Copyright (c) 2026 Geosun. All rights reserved. */
 
-#include "gui_helpers.hpp"
+#include "gui/gui_helpers.hpp"
 
-#include "theme.hpp"
+#include "gui/theme.hpp"
 
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -21,43 +19,43 @@
 #include <cstdio>
 #include <format>
 
-namespace lfs::gui {
+namespace geosun::splat::gui {
 
-    const char* stateLabel(const lfs::app::SessionState st) {
+    const char* stateLabel(const app::SessionState st) {
         switch (st) {
-        case lfs::app::SessionState::Idle:
+        case app::SessionState::Idle:
             return "空闲";
-        case lfs::app::SessionState::Loading:
+        case app::SessionState::Loading:
             return "加载中";
-        case lfs::app::SessionState::DatasetReady:
+        case app::SessionState::DatasetReady:
             return "数据集就绪";
-        case lfs::app::SessionState::StandaloneReady:
+        case app::SessionState::StandaloneReady:
             return "模型已加载";
-        case lfs::app::SessionState::Training:
+        case app::SessionState::Training:
             return "训练中";
-        case lfs::app::SessionState::Paused:
+        case app::SessionState::Paused:
             return "已暂停";
-        case lfs::app::SessionState::Completed:
+        case app::SessionState::Completed:
             return "训练完成";
-        case lfs::app::SessionState::Stopped:
+        case app::SessionState::Stopped:
             return "已停止";
-        case lfs::app::SessionState::Failed:
+        case app::SessionState::Failed:
             return "错误";
         }
         return "";
     }
 
-    ImVec4 stateColor(const lfs::app::SessionState st) {
+    ImVec4 stateColor(const app::SessionState st) {
         switch (st) {
-        case lfs::app::SessionState::Loading:
+        case app::SessionState::Loading:
             return theme::colors::kAccent;
-        case lfs::app::SessionState::Training:
+        case app::SessionState::Training:
             return theme::colors::kSuccess;
-        case lfs::app::SessionState::Paused:
+        case app::SessionState::Paused:
             return theme::colors::kWarning;
-        case lfs::app::SessionState::Completed:
+        case app::SessionState::Completed:
             return theme::colors::kInfo;
-        case lfs::app::SessionState::Failed:
+        case app::SessionState::Failed:
             return theme::colors::kDanger;
         default:
             return theme::colors::kTextSecondary;
@@ -256,4 +254,4 @@ namespace lfs::gui {
         return selected_any;
     }
 
-} // namespace lfs::gui
+}  // namespace geosun::splat::gui

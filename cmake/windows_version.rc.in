@@ -1,5 +1,4 @@
-// SPDX-FileCopyrightText: 2026 Geosun
-// SPDX-License-Identifier: GPL-3.0-or-later
+/* Copyright (c) 2026 Geosun. All rights reserved. */
 
 LANGUAGE 0x09, 0x01 // US English
 

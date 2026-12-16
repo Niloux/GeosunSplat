@@ -1,12 +1,9 @@
-/* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
- *
- * SPDX-License-Identifier: GPL-3.0-or-later */
+/* Copyright (c) 2026 Geosun. All rights reserved. */
 
-#include "d3d11_host.hpp"
+#include "gui/d3d11_host.hpp"
 
-#include "core/cuda_device.hpp"
-#include "core/logger.hpp"
-#include "core/path_utils.hpp"
+#include "base/log.hpp"
+#include "base/platform.hpp"
 
 #include <cuda_d3d11_interop.h>
 #include <dwmapi.h>
@@ -35,7 +32,7 @@ extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg
 #define DWMWA_BORDER_COLOR 34
 #endif
 
-namespace lfs::gui {
+namespace geosun::splat::gui {
 
     namespace {
         constexpr wchar_t kWindowClassName[] = L"GeosunSplatWindowClass";
@@ -123,7 +120,7 @@ namespace lfs::gui {
         desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
 
         if (FAILED(device->CreateTexture2D(&desc, nullptr, &texture_))) {
-            LOG_ERROR("Failed to create D3D11 texture {}x{}", width, height);
+            log::error("Failed to create D3D11 texture {}x{}", width, height);
             reset();
             return false;
         }
@@ -133,14 +130,14 @@ namespace lfs::gui {
         srv_desc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
         srv_desc.Texture2D.MipLevels = 1;
         if (FAILED(device->CreateShaderResourceView(texture_.Get(), &srv_desc, &srv_))) {
-            LOG_ERROR("Failed to create D3D11 SRV {}x{}", width, height);
+            log::error("Failed to create D3D11 SRV {}x{}", width, height);
             reset();
             return false;
         }
 
         const size_t pixels = static_cast<size_t>(width) * static_cast<size_t>(height);
         if (const cudaError_t err = cudaMalloc(&d_staging_, pixels * sizeof(uchar4)); err != cudaSuccess) {
-            LOG_ERROR("cudaMalloc staging {}x{} failed: {}", width, height, cudaGetErrorString(err));
+            log::error("cudaMalloc staging {}x{} failed: {}", width, height, cudaGetErrorString(err));
             reset();
             return false;
         }
@@ -152,13 +149,13 @@ namespace lfs::gui {
             registered_ = true;
         } else {
             (void)cudaGetLastError();
-            LOG_WARN("cudaGraphicsD3D11RegisterResource failed ({}), using pinned host D3D11 fallback",
-                     cudaGetErrorString(err));
+            log::warn("cudaGraphicsD3D11RegisterResource failed ({}), using pinned host D3D11 fallback",
+                      cudaGetErrorString(err));
             cuda_res_ = nullptr;
             registered_ = false;
             if (const cudaError_t host_err = cudaMallocHost(&h_fallback_, pixels * sizeof(uchar4));
                 host_err != cudaSuccess) {
-                LOG_ERROR("cudaMallocHost fallback {}x{} failed: {}", width, height, cudaGetErrorString(host_err));
+                log::error("cudaMallocHost fallback {}x{} failed: {}", width, height, cudaGetErrorString(host_err));
                 reset();
                 return false;
             }
@@ -176,7 +173,7 @@ namespace lfs::gui {
 
         if (registered_ && cuda_res_) {
             if (const cudaError_t err = cudaGraphicsMapResources(1, &cuda_res_, stream); err != cudaSuccess) {
-                LOG_ERROR("cudaGraphicsMapResources failed: {}", cudaGetErrorString(err));
+                log::error("cudaGraphicsMapResources failed: {}", cudaGetErrorString(err));
                 return false;
             }
 
@@ -194,8 +191,8 @@ namespace lfs::gui {
 
             const cudaError_t unmap_err = cudaGraphicsUnmapResources(1, &cuda_res_, stream);
             if (arr_err != cudaSuccess || copy_err != cudaSuccess || unmap_err != cudaSuccess) {
-                LOG_ERROR("CUDA->D3D11 texture copy failed (arr={}, copy={}, unmap={})",
-                          cudaGetErrorString(arr_err), cudaGetErrorString(copy_err), cudaGetErrorString(unmap_err));
+                log::error("CUDA->D3D11 texture copy failed (arr={}, copy={}, unmap={})",
+                           cudaGetErrorString(arr_err), cudaGetErrorString(copy_err), cudaGetErrorString(unmap_err));
                 return false;
             }
             return true;
@@ -207,11 +204,11 @@ namespace lfs::gui {
         const size_t bytes = static_cast<size_t>(width_) * static_cast<size_t>(height_) * sizeof(uchar4);
         if (const cudaError_t err = cudaMemcpyAsync(h_fallback_, d_staging_, bytes, cudaMemcpyDeviceToHost, stream);
             err != cudaSuccess) {
-            LOG_ERROR("Pinned D3D11 fallback memcpy failed: {}", cudaGetErrorString(err));
+            log::error("Pinned D3D11 fallback memcpy failed: {}", cudaGetErrorString(err));
             return false;
         }
         if (const cudaError_t err = cudaStreamSynchronize(stream); err != cudaSuccess) {
-            LOG_ERROR("Pinned D3D11 fallback sync failed: {}", cudaGetErrorString(err));
+            log::error("Pinned D3D11 fallback sync failed: {}", cudaGetErrorString(err));
             return false;
         }
         fallback_ctx_->UpdateSubresource(texture_.Get(), 0, nullptr, h_fallback_, static_cast<UINT>(width_ * 4), 0);
@@ -268,7 +265,7 @@ namespace lfs::gui {
         out_rgba.resize(bytes);
         if (const cudaError_t err = cudaMemcpy(out_rgba.data(), d_staging_, bytes, cudaMemcpyDeviceToHost);
             err != cudaSuccess) {
-            LOG_ERROR("readbackRgba8 cudaMemcpy failed: {}", cudaGetErrorString(err));
+            log::error("readbackRgba8 cudaMemcpy failed: {}", cudaGetErrorString(err));
             return false;
         }
         out_w = width_;
@@ -301,7 +298,7 @@ namespace lfs::gui {
             wc_.hInstance, L"IDI_ICON1", IMAGE_ICON,
             GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON),
             LR_DEFAULTCOLOR | LR_SHARED));
-        wc_.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        wc_.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512));
         wc_.lpszClassName = kWindowClassName;
         RegisterClassExW(&wc_);
 
@@ -320,7 +317,7 @@ namespace lfs::gui {
             init_w, init_h,
             nullptr, nullptr, wc_.hInstance, this);
         if (!hwnd_) {
-            LOG_ERROR("CreateWindowExW failed");
+            log::error("CreateWindowExW failed");
             return false;
         }
 
@@ -355,7 +352,9 @@ namespace lfs::gui {
         ImPlot::CreateContext();
 
         ImGuiIO& io = ImGui::GetIO();
+#ifdef ImGuiConfigFlags_DockingEnable
         io.ConfigFlags |= ImGuiConfigFlags_DockingEnable;
+#endif
         io.IniFilename = nullptr; // Clean deterministic Graphite Neutral layout
 
         ImGui_ImplWin32_Init(hwnd_);
@@ -495,7 +494,10 @@ namespace lfs::gui {
     bool D3D11Host::createDeviceD3D() {
         Microsoft::WRL::ComPtr<IDXGIAdapter1> chosen_adapter;
         Microsoft::WRL::ComPtr<IDXGIFactory1> factory;
-        const int target_cuda_dev = lfs::core::active_cuda_device();
+        int target_cuda_dev = 0;
+        if (cudaGetDevice(&target_cuda_dev) != cudaSuccess) {
+            target_cuda_dev = 0;
+        }
         if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) {
             for (UINT i = 0;; ++i) {
                 Microsoft::WRL::ComPtr<IDXGIAdapter1> cand;
@@ -521,10 +523,10 @@ namespace lfs::gui {
         if (chosen_adapter) {
             DXGI_ADAPTER_DESC1 desc{};
             chosen_adapter->GetDesc1(&desc);
-            LOG_INFO("D3D11 selected CUDA-capable DXGI adapter: {}",
-                     lfs::core::wstring_to_utf8(desc.Description));
+            log::info("D3D11 selected CUDA-capable DXGI adapter: {}",
+                      wstring_to_utf8(desc.Description));
         } else {
-            LOG_WARN("No CUDA-matched DXGI adapter found, falling back to default D3D11 hardware adapter");
+            log::warn("No CUDA-matched DXGI adapter found, falling back to default D3D11 hardware adapter");
         }
 
         DXGI_SWAP_CHAIN_DESC sd{};
@@ -834,4 +836,4 @@ namespace lfs::gui {
         return result;
     }
 
-} // namespace lfs::gui
+}  // namespace geosun::splat::gui

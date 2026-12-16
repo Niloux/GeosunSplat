@@ -1,10 +1,8 @@
-/* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
- *
- * SPDX-License-Identifier: GPL-3.0-or-later */
+/* Copyright (c) 2026 Geosun. All rights reserved. */
 
-#include "nav_camera.hpp"
+#include "gui/nav_camera.hpp"
 
-#include "theme.hpp"
+#include "gui/theme.hpp"
 
 #include <glm/gtc/matrix_transform.hpp>
 
@@ -13,7 +11,7 @@
 #include <cmath>
 #include <cstring>
 
-namespace lfs::gui {
+namespace geosun::splat::gui {
 
     namespace {
         constexpr float kPi = 3.14159265358979323846f;
@@ -122,16 +120,6 @@ namespace lfs::gui {
             if (glm::dot(new_rot, current_rot) < 0.0f)
                 new_rot = -new_rot;
             return {new_rot, new_elev - elev};
-        }
-
-        std::vector<float> tensorToFloatVec(const lfs::core::Tensor& t) {
-            std::vector<float> out;
-            if (!t.is_valid() || t.numel() == 0)
-                return out;
-            auto cpu = t.to(lfs::core::Device::CPU).contiguous();
-            out.resize(cpu.numel());
-            std::memcpy(out.data(), cpu.ptr<float>(), cpu.numel() * sizeof(float));
-            return out;
         }
     } // namespace
 
@@ -320,7 +308,7 @@ namespace lfs::gui {
         const glm::vec3 center = 0.5f * (min_pt + max_pt);
         const float diag = std::max(glm::length(max_pt - min_pt), 1.0f);
         scene_extent_ = std::max(diag * 0.5f, 0.5f);
-        const float dist = diag * 1.15f;
+        const float dist = diag * 0.90f;
 
         target_ = center;
         orbit_dist_ = dist;
@@ -355,12 +343,11 @@ namespace lfs::gui {
         frameBounds(min_pt, max_pt);
     }
 
-    void NavCamera::framePointCloud(const lfs::core::PointCloud& pc) {
-        if (pc.size() <= 0 || !pc.means.is_valid())
+    void NavCamera::framePointCloud(std::span<const float> xyz) {
+        const int64_t n = static_cast<int64_t>(xyz.size() / 3);
+        if (n <= 0)
             return;
-        auto cpu_means = pc.means.to(lfs::core::Device::CPU).contiguous();
-        const float* pts = cpu_means.ptr<float>();
-        const int64_t n = pc.size();
+        const float* pts = xyz.data();
         const int64_t step = std::max<int64_t>(1, n / 4096);
 
         std::vector<float> xs;
@@ -419,7 +406,7 @@ namespace lfs::gui {
 
         glide_end_pos_ = cam.world_pos;
         glide_end_rot_ = cam.cam_to_world_rot;
-        if (match_camera_fov && cam.model_type == lfs::core::CameraModelType::PINHOLE) {
+        if (match_camera_fov && cam.model_id == 1) {
             glide_end_vfov_ = std::clamp(cam.vfov_deg, 20.0f, 120.0f);
         } else {
             glide_end_vfov_ = vfov_deg_;
@@ -853,28 +840,34 @@ namespace lfs::gui {
         const ImVec2 rect_max,
         const std::vector<CameraEntry>& cams,
         const bool show_frustums,
-        const std::optional<lfs::training::TrainingCropBoxGeometry>& cropbox,
+        const OrientedCropBox& cropbox,
         const bool show_cropbox,
         const int hovered_frustum_idx) const {
         if (!dl)
             return;
         dl->PushClipRect(rect_min, rect_max, true);
 
-        if (show_cropbox && cropbox.has_value()) {
-            const glm::mat4 c2w = glm::inverse(cropbox->world_to_cropbox);
-            const glm::vec3 mn = cropbox->min;
-            const glm::vec3 mx = cropbox->max;
+        if (show_cropbox && cropbox.enabled) {
+            const float hx = cropbox.half_extent[0];
+            const float hy = cropbox.half_extent[1];
+            const float hz = cropbox.half_extent[2];
+            const glm::vec3 center(cropbox.center[0], cropbox.center[1], cropbox.center[2]);
+            // R_world_to_box is row-major; columns of R^T are rows of R_world_to_box.
+            const glm::mat3 r_box_to_world(
+                glm::vec3(cropbox.R_world_to_box[0], cropbox.R_world_to_box[1], cropbox.R_world_to_box[2]),
+                glm::vec3(cropbox.R_world_to_box[3], cropbox.R_world_to_box[4], cropbox.R_world_to_box[5]),
+                glm::vec3(cropbox.R_world_to_box[6], cropbox.R_world_to_box[7], cropbox.R_world_to_box[8]));
             const glm::vec3 local_corners[8] = {
-                {mn.x, mn.y, mn.z}, {mx.x, mn.y, mn.z},
-                {mx.x, mx.y, mn.z}, {mn.x, mx.y, mn.z},
-                {mn.x, mn.y, mx.z}, {mx.x, mn.y, mx.z},
-                {mx.x, mx.y, mx.z}, {mn.x, mx.y, mx.z},
+                {-hx, -hy, -hz}, {hx, -hy, -hz},
+                {hx, hy, -hz},   {-hx, hy, -hz},
+                {-hx, -hy, hz},  {hx, -hy, hz},
+                {hx, hy, hz},    {-hx, hy, hz},
             };
             ImVec2 pts[8]{};
             bool vis[8]{};
             for (int i = 0; i < 8; ++i) {
-                const glm::vec4 wp = c2w * glm::vec4(local_corners[i], 1.0f);
-                vis[i] = projectWorldPoint(glm::vec3(wp), rect_min, rect_max, pts[i]);
+                const glm::vec3 wp = center + r_box_to_world * local_corners[i];
+                vis[i] = projectWorldPoint(wp, rect_min, rect_max, pts[i]);
             }
             constexpr int edges[12][2] = {
                 {0, 1}, {1, 2}, {2, 3}, {3, 0},
@@ -1059,33 +1052,28 @@ namespace lfs::gui {
         return mouse_inside;
     }
 
-    CameraEntry NavCamera::fromCoreCamera(const lfs::core::Camera& cam, const int index, const bool is_val) {
+    CameraEntry NavCamera::fromFrameMeta(const CameraFrameMeta& meta, const int index, const bool is_val) {
         CameraEntry e{};
-        e.uid = cam.uid();
+        e.uid = static_cast<int>(meta.uid);
         e.index = index;
-        e.name = cam.image_name();
-        e.image_path = cam.image_path();
-        e.mask_path = cam.mask_path();
+        e.name = meta.image_path;
+        e.image_path = std::filesystem::path(
+            std::u8string(reinterpret_cast<const char8_t*>(meta.image_path.data()),
+                          meta.image_path.size()));
         e.is_val = is_val;
-        e.model_type = cam.camera_model_type();
-        e.width = cam.camera_width() > 0 ? cam.camera_width() : cam.image_width();
-        e.height = cam.camera_height() > 0 ? cam.camera_height() : cam.image_height();
-        e.fx = cam.focal_x();
-        e.fy = cam.focal_y();
-        e.cx = cam.center_x();
-        e.cy = cam.center_y();
-        e.radial = tensorToFloatVec(cam.radial_distortion());
-        e.tangential = tensorToFloatVec(cam.tangential_distortion());
+        e.model_id = meta.model_id;
+        e.width = meta.width;
+        e.height = meta.height;
+        e.fx = meta.fx;
+        e.fy = meta.fy;
+        e.cx = meta.cx;
+        e.cy = meta.cy;
+        for (int i = 0; i < 4; ++i) e.dist[i] = meta.dist[i];
+        for (int i = 0; i < 9; ++i) e.r_w2c[i] = meta.R_w2c[i];
+        for (int i = 0; i < 3; ++i) e.t_w2c[i] = meta.t_w2c[i];
 
-        const auto r_cpu = cam.R().to(lfs::core::Device::CPU).contiguous();
-        const auto t_cpu = cam.T().to(lfs::core::Device::CPU).contiguous();
-        const float* rp = r_cpu.ptr<float>();
-        const float* tp = t_cpu.ptr<float>();
-        for (int i = 0; i < 9; ++i)
-            e.r_w2c[i] = rp[i];
-        for (int i = 0; i < 3; ++i)
-            e.t_w2c[i] = tp[i];
-
+        const float* rp = meta.R_w2c;
+        const float* tp = meta.t_w2c;
         // glm::mat3 constructor takes column vectors; transpose row-major W2C -> C2W directly!
         const glm::mat3 r_c2w(
             glm::vec3(rp[0], rp[1], rp[2]),
@@ -1102,4 +1090,4 @@ namespace lfs::gui {
         return e;
     }
 
-} // namespace lfs::gui
+}  // namespace geosun::splat::gui

@@ -1,196 +1,226 @@
-/* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
- *
- * SPDX-License-Identifier: GPL-3.0-or-later */
+/* Copyright (c) 2026 Geosun. All rights reserved. */
 
 #include "app/runtime_context.hpp"
-
-#include "core/crash_handler.hpp"
-#include "core/cuda_device.hpp"
-#include "core/cuda_error.hpp"
-#include "core/cuda_version.hpp"
-#include "core/environment.hpp"
-#include "core/image_loader.hpp"
-#include "core/logger.hpp"
-#include "core/nn/weight_file.hpp"
-#include "core/path_utils.hpp"
-#include "core/session_breadcrumb.hpp"
-#include "io/cache_image_loader.hpp"
-#include "training/trainer.hpp"
+#include "base/log.hpp"
+#include "base/platform.hpp"
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <format>
-#include <utility>
 
-#ifdef __GLIBC__
-#include <malloc.h>
-#endif
+namespace geosun::splat::app {
+namespace {
 
-namespace lfs::app {
+int scale_step(int val, double ratio, int min_v) {
+  return std::max(min_v, static_cast<int>(std::llround(static_cast<double>(val) * ratio)));
+}
 
-    std::string GpuPreflightResult::display_label() const {
-        const std::string& name = device_name.empty() ? std::string("CUDA GPU") : device_name;
-        const double gb = static_cast<double>(total_mem_bytes) / (1024.0 * 1024.0 * 1024.0);
-        return std::format("{} ({:.1f} GB)", name, gb);
-    }
+}  // namespace
 
-    void apply_process_tuning() {
+std::string GpuPreflightResult::display_label() const {
+  const std::string& name = device_name.empty() ? std::string("CUDA GPU") : device_name;
+  const double gb = static_cast<double>(total_mem_bytes) / (1024.0 * 1024.0 * 1024.0);
+  return std::format("{} ({:.1f} GB)", name, gb);
+}
+
+void apply_process_tuning() {
 #ifdef _WIN32
-        if (!lfs::core::environment::value("CUDA_MODULE_LOADING")) {
-            _putenv_s("CUDA_MODULE_LOADING", "LAZY");
-        }
+  if (!env_value("CUDA_MODULE_LOADING")) {
+    _putenv_s("CUDA_MODULE_LOADING", "LAZY");
+  }
 #else
-        setenv("CUDA_MODULE_LOADING", "LAZY", /*overwrite=*/0);
+  setenv("CUDA_MODULE_LOADING", "LAZY", 0);
 #endif
-#ifdef __GLIBC__
-        if (std::getenv("MALLOC_ARENA_MAX") == nullptr) {
-            (void)mallopt(M_ARENA_MAX, 4);
-        }
-#endif
+}
+
+GpuPreflightResult preflight_gpu(int min_sm, std::optional<int> requested_device) {
+  GpuPreflightResult res;
+  int count = 0;
+  const cudaError_t cnt_err = cudaGetDeviceCount(&count);
+  if (cnt_err != cudaSuccess || count <= 0) {
+    res.error = "No CUDA-capable GPU detected";
+    return res;
+  }
+
+  int chosen = 0;
+  if (requested_device.has_value()) {
+    if (*requested_device < 0 || *requested_device >= count) {
+      res.error = std::format("Requested GPU index {} out of range (0..{})",
+                              *requested_device, count - 1);
+      return res;
     }
-
-    void initialize_process_diagnostics() {
-        if (!lfs::core::Logger::get().is_ready()) {
-            lfs::core::Logger::get().init(lfs::core::LogLevel::Info);
+    chosen = *requested_device;
+  } else {
+    size_t best_mem = 0;
+    for (int i = 0; i < count; ++i) {
+      cudaDeviceProp prop{};
+      if (cudaGetDeviceProperties(&prop, i) == cudaSuccess) {
+        if (prop.totalGlobalMem > best_mem) {
+          best_mem = prop.totalGlobalMem;
+          chosen = i;
         }
-        lfs::core::install_crash_handlers();
-#ifndef GSPLAT_DELIVERY_MODE
-        lfs::core::record_session_start();
-#endif
-        lfs::core::initialize_cuda_diagnostics();
+      }
     }
+  }
 
-    GpuPreflightResult preflight_gpu(const int min_sm, const std::optional<int> requested_device) {
-        GpuPreflightResult result;
-        const auto info = lfs::core::check_cuda_version();
-        if (info.query_failed) {
-            LOG_WARN("Failed to query CUDA driver version");
-        } else {
-            LOG_INFO("CUDA driver version: {}.{}", info.major, info.minor);
-            if (!info.supported) {
-                result.error = std::format(
-                    "CUDA {}.{} is too old; requires CUDA 12.8 or newer (NVIDIA driver 570 or newer)",
-                    info.major, info.minor);
-                LOG_ERROR("{}", result.error);
-                return result;
-            }
-        }
+  cudaDeviceProp prop{};
+  if (const cudaError_t err = cudaGetDeviceProperties(&prop, chosen); err != cudaSuccess) {
+    res.error = std::string("cudaGetDeviceProperties failed: ") + cudaGetErrorString(err);
+    return res;
+  }
 
-        const auto dev_res = lfs::core::select_cuda_device(requested_device, min_sm);
-        if (!dev_res) {
-            result.error = dev_res.error().user_message();
-            if (result.error.empty()) {
-                result.error = lfs::format_for_developer(dev_res.error());
-            }
-            LOG_ERROR("{}", result.error);
-            return result;
-        }
+  const int sm = prop.major * 10 + prop.minor;
+  if (min_sm > 0 && sm < min_sm) {
+    res.error = std::format("GPU {} (SM {}.{}) is below required SM {}",
+                            prop.name, prop.major, prop.minor, min_sm);
+    return res;
+  }
 
-        result.device_id = dev_res->device_id;
-        result.device_name = dev_res->device_name;
-        result.total_mem_bytes = dev_res->total_mem_bytes;
-        result.sm_major = dev_res->sm_major;
-        result.sm_minor = dev_res->sm_minor;
+  if (const cudaError_t err = cudaSetDevice(chosen); err != cudaSuccess) {
+    res.error = std::string("cudaSetDevice failed: ") + cudaGetErrorString(err);
+    return res;
+  }
 
-        LOG_INFO("GPU [{}]: {} (SM {}.{}, {} MB)",
-                 dev_res->device_id,
-                 dev_res->device_name,
-                 dev_res->sm_major,
-                 dev_res->sm_minor,
-                 dev_res->total_mem_bytes / (1024 * 1024));
+  size_t free_b = 0;
+  size_t total_b = prop.totalGlobalMem;
+  if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
+    free_b = prop.totalGlobalMem;
+  }
 
-        result.ok = true;
-        return result;
+  res.ok = true;
+  res.device_id = chosen;
+  res.device_name = prop.name;
+  res.total_mem_bytes = total_b;
+  res.free_mem_bytes = free_b;
+  res.sm_major = prop.major;
+  res.sm_minor = prop.minor;
+
+  log::info("GPU [{}]: {} (SM {}.{}, {} MB VRAM)",
+            res.device_id, res.device_name, res.sm_major, res.sm_minor,
+            res.total_mem_bytes / (1024 * 1024));
+  return res;
+}
+
+void apply_iteration_schedule_scale(TrainConfig& cfg,
+                                    int base_iterations,
+                                    int target_iterations) {
+  cfg.iterations = std::max(1, target_iterations);
+  if (base_iterations <= 0 || target_iterations == base_iterations) return;
+
+  const double ratio = static_cast<double>(target_iterations) / static_cast<double>(base_iterations);
+  cfg.stop_refine = std::min(cfg.iterations, scale_step(cfg.stop_refine, ratio, 1));
+  if (cfg.iterations > 100 && cfg.stop_refine >= cfg.iterations) {
+    cfg.stop_refine = std::max(1, cfg.iterations - 50);
+  }
+  cfg.grow_until_iter = std::min(cfg.stop_refine, scale_step(cfg.grow_until_iter, ratio, 1));
+  cfg.morton_reorder_interval = std::max(0, scale_step(cfg.morton_reorder_interval, ratio, 50));
+  cfg.sb_start_iter = std::min(cfg.iterations, scale_step(cfg.sb_start_iter, ratio, 1));
+  cfg.exposure_grid_start_iter =
+      std::min(cfg.iterations, scale_step(cfg.exposure_grid_start_iter, ratio, 1));
+  cfg.color_variance_warmup =
+      std::min(cfg.iterations, scale_step(cfg.color_variance_warmup, ratio, 1));
+}
+
+Result<LoadedSceneBundle> load_scene_bundle_and_dataset(
+    const std::filesystem::path& data_dir,
+    const std::filesystem::path& config_path,
+    const CliConfigOverrides& overrides,
+    size_t gpu_total_vram_bytes,
+    size_t gpu_free_vram_bytes) {
+  std::error_code ec;
+  if (!std::filesystem::is_directory(data_dir, ec)) {
+    return make_error("Dataset directory does not exist: " + path_to_utf8(data_dir));
+  }
+
+  TrainConfig base_cfg{};
+  if (!config_path.empty()) {
+    auto cfg_res = load_train_config_file(config_path, base_cfg);
+    if (!cfg_res) return std::unexpected(cfg_res.error());
+    base_cfg = *cfg_res;
+  }
+
+  if (overrides.eval_all.has_value()) {
+    base_cfg.eval_all = *overrides.eval_all;
+  }
+  for (const auto& [flag, val] : overrides.raw_config_args) {
+    if (flag == "test_every" || flag == "--test-every") {
+      if (auto st = apply_train_config_cli_arg(base_cfg, flag, val); !st) {
+        return std::unexpected(st.error());
+      }
     }
+  }
 
-    void install_image_loader(const bool use_cpu_memory) {
-        lfs::io::CacheLoader::getInstance(use_cpu_memory);
-        lfs::core::set_image_loader([](const lfs::core::ImageLoadParams& p) {
-            return lfs::io::CacheLoader::getInstance().load_cached_image(
-                p.path,
-                {.resize_factor = p.resize_factor,
-                 .max_width = p.max_width,
-                 .cuda_stream = p.stream,
-                 .output_uint8 = p.output_uint8,
-                 .skip_blob_cache = p.skip_blob_cache,
-                 .mask_grayscale = p.mask_grayscale,
-                 .mask_nearest = p.mask_nearest});
-        });
+  LoadedSceneBundle out{};
+  const auto bundle_path = data_dir / "scene.dat";
+  geosun::SceneBundle bundle{};
+  const geosun::SceneBundle* bundle_ptr = nullptr;
+
+  if (std::filesystem::is_regular_file(bundle_path, ec)) {
+    std::string berr;
+    if (!geosun::TryReadSceneBundle(bundle_path, bundle, berr)) {
+      return make_error(berr);
     }
+    out.has_bundle = true;
+    bundle_ptr = &bundle;
 
-    void initialize_training_runtime() {
+    ScenePolicyResult pol = derive_scene_policy(
+        bundle, base_cfg, gpu_total_vram_bytes, gpu_free_vram_bytes);
+    out.config = pol.config;
+    out.cropbox = pol.cropbox;
+    out.locked_closed_black = pol.locked_closed_black;
+    out.has_supervision_pack = pol.has_supervision_pack;
+    if (out.has_supervision_pack) {
+      out.supervision_pack_path = data_dir / "supervision.pack";
     }
-
-    std::optional<std::filesystem::path> lpips_weights_from_environment() {
-        if (const auto path = lfs::core::environment::value("GEOSUN_LPIPS_WEIGHTS")) {
-            return lfs::core::utf8_to_path(*path);
-        }
-        if (const auto path = lfs::core::environment::value("GSPLAT_LPIPS_WEIGHTS")) {
-            return lfs::core::utf8_to_path(*path);
-        }
-        LOG_WARN("LPIPS unavailable: set GSPLAT_LPIPS_WEIGHTS or GEOSUN_LPIPS_WEIGHTS to the weights file");
-        return std::nullopt;
-    }
-
-    std::function<std::optional<lfs::core::nn::WeightFile>()> make_lpips_weights_preparer() {
-        return []() -> std::optional<lfs::core::nn::WeightFile> {
-            const auto path = lpips_weights_from_environment();
-            if (!path) {
-                return std::nullopt;
-            }
-            auto weights = lfs::core::nn::WeightFile::open(*path);
-            if (weights) {
-                return std::move(*weights);
-            }
-            LOG_WARN("LPIPS unavailable: {}", weights.error().detail());
-            return std::nullopt;
-        };
-    }
-
-    void configure_lpips_preparer(lfs::training::Trainer& trainer,
-                                  const lfs::core::param::TrainingParameters& params) {
-        if (!params.optimization.enable_eval) {
-            return;
-        }
-        trainer.set_lpips_weights_preparer(make_lpips_weights_preparer());
-    }
-
-    lfs::core::param::TrainingParameters default_training_parameters() {
-        lfs::core::param::TrainingParameters params;
-        params.optimization = lfs::core::param::OptimizationParameters::mrnf_defaults();
-        return params;
-    }
-
-    std::expected<void, std::string> normalize_loaded_training_parameters(
-        lfs::core::param::TrainingParameters& params,
-        const bool apply_step_scaling) {
-        if (apply_step_scaling) {
-            params.optimization.apply_step_scaling();
-        }
-        params.optimization.bg_modulation =
-            (params.optimization.bg_mode == lfs::core::param::BackgroundMode::Modulation);
-        params.dataset.invert_masks = params.optimization.invert_masks;
-        params.dataset.mask_threshold = params.optimization.mask_threshold;
-        if (const std::string err = params.validate(); !err.empty()) {
-            return std::unexpected(err);
-        }
-        params.cli_iterations_set = false;
-        params.cli_step_values_set = false;
-        return {};
-    }
-
-    [[noreturn]] void teardown_and_exit(const int exit_code, const bool clean_exit) {
-        lfs::core::teardown_gpu_before_exit();
-        lfs::core::Logger::get().flush();
-#ifndef GSPLAT_DELIVERY_MODE
-        if (clean_exit) {
-            lfs::core::mark_clean_exit();
-        }
+  } else {
+#ifdef GSPLAT_DELIVERY_MODE
+    return make_error("Missing required dataset metadata: scene.dat");
 #else
-        (void)clean_exit;
+    out.config = base_cfg;
+    out.config.use_mask = false;
+    out.config.use_depth_loss = false;
+    out.config.use_normal_loss = false;
+    out.config.crop_to_cropbox = false;
 #endif
-        lfs::core::flush_and_exit(exit_code);
-    }
+  }
 
-} // namespace lfs::app
+  for (const auto& [flag, val] : overrides.raw_config_args) {
+    if (auto st = apply_train_config_cli_arg(out.config, flag, val); !st) {
+      return std::unexpected(st.error());
+    }
+  }
+  if (overrides.iterations.has_value()) {
+    apply_iteration_schedule_scale(out.config, out.config.iterations, *overrides.iterations);
+  }
+  if (overrides.max_cap.has_value()) {
+    out.config.max_cap = *overrides.max_cap;
+  }
+  if (overrides.resize_factor.has_value()) {
+    out.config.resize_factor = *overrides.resize_factor;
+  }
+  if (overrides.eval_all.has_value()) {
+    out.config.eval_all = *overrides.eval_all;
+  }
+
+  if (auto st = validate_train_config(out.config); !st) {
+    return std::unexpected(st.error());
+  }
+
+  auto ds_res = load_colmap_dataset(data_dir, bundle_ptr);
+  if (!ds_res) return std::unexpected(ds_res.error());
+  out.dataset = std::move(*ds_res);
+
+  if (out.dataset.frames.empty()) {
+    return make_error("Dataset contains zero registered camera frames");
+  }
+  if (out.dataset.points_xyz.empty()) {
+    return make_error("Dataset contains zero initial 3D points");
+  }
+
+  return out;
+}
+
+}  // namespace geosun::splat::app

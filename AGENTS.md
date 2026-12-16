@@ -1,55 +1,46 @@
 # Agent Guide (`GeosunSplat`)
 
-This repository holds `GeosunSplat`, a native C++23/CUDA 3D Gaussian Splatting trainer and lightweight Win32/D3D11 GUI viewer derived from LichtFeld Studio.
+Copyright (c) 2026 Geosun. All rights reserved.
 
-## Targets & Architecture
-
-- **`GeosunSplat.exe`** (Windows) / **`GeosunSplat`** (Linux) (`src/app/`, optional `src/gui/`): Unified desktop trainer & viewer and headless CLI executable. Built with `-DGSPLAT_ENABLE_GUI=ON` on Windows for the Win32 + Direct3D 11 + Dear ImGui + ImPlot GUI (`gsplat_gui`) using CUDA-D3D11 interop directly with the CUDA/gsplat rasterizer (`gsplat_raster_backend`), or with `-DGSPLAT_ENABLE_GUI=OFF` for a headless-only build (zero GUI dependencies).
-- **Workflow & Runtime Paths**: Direct `dataset (scene.dat + built-in tuned defaults, with optional --config JSON override) -> output (.ply / .sog / .resume)` workflow with no `.licht` project files and no global user directory (`%USERPROFILE%/.lichtfeld` removed). Logs resolve via `--log-file` -> `GSPLAT_LOG_DIR` -> `<output>/logs` -> `<exe_dir>/logs` -> console-only fallback.
+`GeosunSplat` is a proprietary clean-room C++23 / CUDA 3D Gaussian Splatting (3DGUT) trainer and lightweight Win32 / D3D11 GUI viewer designed for `GeosunPre` `SceneBundle v3` / `supervision.pack` datasets.
 
 ## Module Map
 
-- `src/app/`: Unified executable entrypoint (`GeosunSplat`), CLI parser, multi-GPU selection (`--gpu` / `GSPLAT_GPU_DEVICE`), runtime context, training session, and headless runner (`gsplat_app`).
-- `src/gui/`: Win32/D3D11 host, Graphite Neutral theme, Spirula-style navigation camera, live training session, searchable parameters panel, and ImageCompare view (`gsplat_gui`, built when `GSPLAT_ENABLE_GUI=ON`).
-- `src/training/`: Trainer loop, strategies (`mrnf`, `mcmc`), losses, PPISP, CropBox mask, metrics (PSNR/SSIM/LPIPS), and exporters (PLY/SOG/checkpoint) (`gsplat_training`, `gsplat_training_kernels`, `gsplat_adam_cuda`, `gsplat_depth_anchor`, `gsplat_raster_backend`).
-- `src/io/`: Dataset loaders, nvImageCodec pipelined loader, checkpoints, PLY/SOG I/O (`gsplat_io`, `gsplat_io_cuda`).
-- `src/core/`: Tensor runtime, CUDA kernels, memory arena, LPIPS evaluation kernels, parameters, logger, runtime path resolution, crash handler (`gsplat_core`, `gsplat_core_cuda`, `gsplat_tensor_kernels`, `gsplat_nn_kernels`, `gsplat_logger`).
-- `src/geometry/`: `EuclideanTransform`, `BoundingBox`, and geometry utilities (`gsplat_geometry`).
-- `src/diagnostics/`: Structured diagnostic reporting (`gsplat_diagnostics`).
-- `cmake/vcpkg-overlays/`: Vendored vcpkg overlay ports referenced by `vcpkg-configuration.json`.
-- `tests/`: Minimal CTest/GTest regression suite (`geosunsplat_tests`, enabled with `-DGSPLAT_BUILD_TESTS=ON`).
+- `src/base/`: `Result<T>` / `Status`, `GSPLAT_CUDA_CHECK`, `GpuBuffer<T>` / `PinnedBuffer<T>`, CUDA VMM `PhaseArena`, thread-safe `geosun::splat::log`, Win32/UTF-8 platform & PNG screenshot helpers.
+- `src/model/`: `TrainConfig` (X-macro `train_config.def` + JSON), `CameraFrameMeta`, `OrientedCropBox`, `GaussianModel`, `SkyboxSH`.
+- `src/io/`: `scene_bundle.h`, `scene_policy.{hpp,cpp}`, `colmap_reader.{hpp,cpp}`, `nvjpeg_decoder.{hpp,cu}`, `frame_prefetcher.{hpp,cu}`, `ply_io.{hpp,cpp}`, `sog_io.{hpp,cu}`, `checkpoint_io.{hpp,cpp}`.
+- `src/engine/`:
+  - `raster/`: CUDA forward/backward 3DGUT tile rasterizer (`raster_api.hpp`, `raster_forward.cu`, `raster_backward.cu`).
+  - `appearance/`: `PhysicalAppearanceChain`.
+  - `losses/`: photometric (L1/D-SSIM/Sobel/thin-structure/color-variance), geometry (metric depth Huber, camera normal, distortion), `GrazingSurfelPrior`.
+  - `optim/`: fused `JointAdamOptimizer`.
+  - `density/`: `MrnfController` + Morton spatial reordering.
+  - `eval/`: `DiffuseEvaluator`.
+  - `trainer.{hpp,cpp}`: main training loop orchestrating Phase A (`PhaseArena` rasterize) and Phase B (appearance, losses, backward, Adam, MRNF).
+- `src/app/`: CLI parser (standard + `GSPLAT_DELIVERY_MODE=1` `gs_train`), `RuntimeContext` (`scene_bundle` -> `scene_policy` -> `ColmapReader`), `HeadlessRunner` (`train_progress.jsonl`, Win32 `--cancel-event`), and async `TrainingSession`.
+- `src/gui/`: Win32/D3D11 host, CUDA-D3D11 interop renderer, Spirula-style `NavCamera`, `ImageCompare`, 2-tier `ParamsPanel`, `ViewportStage`.
+- `tests/`: Unified GoogleTest/CTest suite (`geosunsplat_tests`: `test_base_io.cpp`, `test_raster.cpp`, `test_train.cpp`, `test_app_cli.cpp`).
 
-## Upstream Sync Note
+## Build & Verification (Windows x64)
 
-Internal C++ namespaces (`lfs::*`), export macros (`LFS_CORE_API`, etc.), and `src/` layouts are intentionally preserved alongside GPLv3/SPDX headers to keep cherry-picking upstream fixes low-conflict.
+Always initialize MSVC x64 and run `chcp 65001` with `-DENABLE_COMPILER_CACHE=OFF` so Ninja tracks `/showIncludes` dependencies cleanly on Chinese Windows.
 
-## Build & Smoke Verification (Windows)
-
-On Chinese Windows systems, initialize MSVC and switch the console code page to UTF-8 (`chcp 65001`) with compiler cache disabled so Ninja tracks `/showIncludes` header dependencies properly.
-
-- **Build GUI + run smoke test (`windows-release`)**:
+- **GUI + Headless (`windows-release`)**:
   ```cmd
   scripts\build-windows-release.cmd
-  ```
-  Or manually inside an MSVC x64 UTF-8 (`chcp 65001`) shell:
-  ```cmd
-  cmake --preset windows-release -DENABLE_COMPILER_CACHE=OFF
-  cmake --build build-windows-release --target GeosunSplat
   build-windows-release\GeosunSplat.exe --version
   build-windows-release\GeosunSplat.exe --headless --help
   ```
-
-- **Build Headless (`windows-headless`)**:
+- **Headless / Delivery (`windows-headless` / `windows-delivery`)**:
   ```cmd
-  cmake --preset windows-headless -DENABLE_COMPILER_CACHE=OFF
+  cmake --preset windows-headless
   cmake --build build-windows-headless --target GeosunSplat
-  build-windows-headless\GeosunSplat.exe --version
-  build-windows-headless\GeosunSplat.exe --headless --help
+  cmake --preset windows-delivery
+  cmake --build build-windows-delivery --target GeosunSplat
   ```
-
-- **Build & Run Tests**:
+- **Tests (`build-tests`)**:
   ```cmd
-  cmake --preset windows-headless -B build-tests -DGSPLAT_BUILD_TESTS=ON -DENABLE_COMPILER_CACHE=OFF
+  cmake --preset windows-headless -B build-tests -DGSPLAT_BUILD_TESTS=ON
   cmake --build build-tests --target geosunsplat_tests
   ctest --test-dir build-tests --output-on-failure
   ```

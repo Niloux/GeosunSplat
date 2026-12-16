@@ -1,0 +1,751 @@
+/* Copyright (c) 2026 Geosun. All rights reserved. */
+
+#include "base/gpu_buffer.hpp"
+#include "base/phase_arena.hpp"
+#include "base/result.hpp"
+#include "io/checkpoint_io.hpp"
+#include "io/colmap_reader.hpp"
+#include "io/frame_prefetcher.hpp"
+#include "io/nvjpeg_decoder.hpp"
+#include "io/ply_io.hpp"
+#include "io/scene_bundle.h"
+#include "io/scene_policy.hpp"
+#include "io/sog_io.hpp"
+#include "model/gaussian_model.hpp"
+#include "model/train_config.hpp"
+#include "model/types.hpp"
+
+#include <gtest/gtest.h>
+#include <turbojpeg.h>
+#include <zlib.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <vector>
+
+namespace geosun::splat {
+namespace {
+
+class TempDirGuard {
+ public:
+  explicit TempDirGuard(const std::filesystem::path& p) : path_(p) {
+    std::error_code ec;
+    std::filesystem::remove_all(path_, ec);
+    std::filesystem::create_directories(path_, ec);
+  }
+  ~TempDirGuard() {
+    std::error_code ec;
+    std::filesystem::remove_all(path_, ec);
+  }
+  const std::filesystem::path& path() const { return path_; }
+
+ private:
+  std::filesystem::path path_;
+};
+
+template <typename T>
+void append_le(std::vector<uint8_t>& buf, const T& val) {
+  const size_t off = buf.size();
+  buf.resize(off + sizeof(T));
+  std::memcpy(buf.data() + off, &val, sizeof(T));
+}
+
+uint64_t fnv1a_64_test(const uint8_t* data, size_t len) {
+  uint64_t h = 14695981039346656037ULL;
+  for (size_t i = 0; i < len; ++i) {
+    h ^= static_cast<uint64_t>(data[i]);
+    h *= 1099511628211ULL;
+  }
+  return h;
+}
+
+bool write_synthetic_jpeg(const std::filesystem::path& out_path,
+                          int width,
+                          int height,
+                          const std::vector<uint8_t>& rgb) {
+  std::error_code ec;
+  std::filesystem::create_directories(out_path.parent_path(), ec);
+  tjhandle tj = tjInitCompress();
+  if (!tj) return false;
+  unsigned char* jpeg_buf = nullptr;
+  unsigned long jpeg_size = 0;
+  const int rc = tjCompress2(tj, rgb.data(), width, 0, height, TJPF_RGB,
+                             &jpeg_buf, &jpeg_size, TJSAMP_444, 98, TJFLAG_FASTDCT);
+  if (rc != 0 || !jpeg_buf) {
+    tjDestroy(tj);
+    return false;
+  }
+  std::ofstream ofs(out_path, std::ios::binary | std::ios::trunc);
+  ofs.write(reinterpret_cast<const char*>(jpeg_buf), static_cast<std::streamsize>(jpeg_size));
+  const bool ok = static_cast<bool>(ofs);
+  tjFree(jpeg_buf);
+  tjDestroy(tj);
+  return ok;
+}
+
+// --- 1. Base layer tests ---
+
+TEST(BaseLayerTest, GpuAndPinnedBufferRoundTrip) {
+  GpuBuffer<float> gbuf;
+  EXPECT_TRUE(gbuf.empty());
+  std::vector<float> src{1.0f, 2.5f, -3.25f, 4.0f};
+  gbuf.upload(src);
+  EXPECT_EQ(gbuf.size(), 4u);
+  EXPECT_EQ(gbuf.bytes(), 16u);
+
+  std::vector<float> dst;
+  gbuf.download(dst);
+  EXPECT_EQ(dst, src);
+
+  gbuf.zero();
+  gbuf.download(dst);
+  EXPECT_EQ(dst, (std::vector<float>{0.0f, 0.0f, 0.0f, 0.0f}));
+
+  PinnedBuffer<uint16_t> pbuf;
+  pbuf.resize(8);
+  EXPECT_EQ(pbuf.size(), 8u);
+  pbuf.data()[3] = 4242;
+  EXPECT_EQ(pbuf.span()[3], 4242);
+}
+
+TEST(BaseLayerTest, PhaseArenaVmmAllocResetAndScratch) {
+  PhaseArena arena(size_t{256} << 20, size_t{4} << 20);
+  void* p1 = arena.allocate(1024, 256);
+  ASSERT_NE(p1, nullptr);
+  EXPECT_EQ(reinterpret_cast<uintptr_t>(p1) % 256u, 0u);
+
+  // Allocate across chunk boundary (> 4 MiB).
+  void* p2 = arena.allocate(size_t{6} << 20, 512);
+  ASSERT_NE(p2, nullptr);
+  EXPECT_EQ(reinterpret_cast<uintptr_t>(p2) % 512u, 0u);
+  EXPECT_EQ(cudaMemset(p2, 0xA5, size_t{6} << 20), cudaSuccess);
+  EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+  const size_t mapped_before = arena.mapped_bytes();
+  EXPECT_TRUE(arena.using_vmm());
+  EXPECT_GE(mapped_before, size_t{6} << 20);
+  EXPECT_GE(arena.peak_used_bytes(), size_t{6} << 20);
+
+  arena.reset();
+  EXPECT_EQ(arena.used_bytes(), 0u);
+  EXPECT_EQ(arena.mapped_bytes(), mapped_before);
+
+  auto scratch = arena.as_scratch_allocator();
+  ASSERT_NE(scratch.allocate, nullptr);
+  void* p3 = scratch.allocate(scratch.ctx, 1024, 256);
+  EXPECT_EQ(p3, p1);
+}
+
+// --- 2. Model tests ---
+
+TEST(TrainConfigTest, TunedDefaultsAndStrictJsonValidation) {
+  TrainConfig cfg;
+  EXPECT_EQ(cfg.iterations, 30000);
+  EXPECT_EQ(cfg.resize_factor, 2);
+  EXPECT_EQ(cfg.max_width, 3840);
+  EXPECT_EQ(cfg.test_every, 8);
+  EXPECT_EQ(cfg.max_cap, 3000000);
+  EXPECT_EQ(cfg.sh_degree, 0);
+  EXPECT_EQ(cfg.sb_lobes, 2);
+  EXPECT_FLOAT_EQ(cfg.sb_params_lr, 0.0025f);
+  EXPECT_EQ(cfg.sb_start_iter, 300);
+  EXPECT_FLOAT_EQ(cfg.sb_color_reg, 0.15f);
+  EXPECT_FLOAT_EQ(cfg.sb_chroma_reg, 0.6f);
+  EXPECT_FLOAT_EQ(cfg.sb_min_beta, 0.25f);
+  EXPECT_TRUE(cfg.sb_strip_on_export);
+  EXPECT_TRUE(cfg.use_skybox);
+  EXPECT_TRUE(cfg.use_mask);
+  EXPECT_TRUE(cfg.use_depth_loss);
+  EXPECT_FLOAT_EQ(cfg.depth_loss_weight, 2.0f);
+  EXPECT_TRUE(cfg.use_normal_loss);
+  EXPECT_FLOAT_EQ(cfg.normal_loss_weight, 0.005f);
+  EXPECT_FLOAT_EQ(cfg.depth_distortion_weight, 0.01f);
+  EXPECT_TRUE(cfg.value_only_geometry_grad);
+  EXPECT_TRUE(cfg.use_exposure_correction);
+  EXPECT_EQ(cfg.exposure_grid_start_iter, 200);
+  EXPECT_FLOAT_EQ(cfg.lambda_dssim, 0.22f);
+  EXPECT_FLOAT_EQ(cfg.gradient_loss_weight, 1.8f);
+  EXPECT_FLOAT_EQ(cfg.thin_structure_weight, 0.5f);
+  EXPECT_FLOAT_EQ(cfg.color_variance_weight, 0.05f);
+  EXPECT_EQ(cfg.color_variance_warmup, 1500);
+  EXPECT_FLOAT_EQ(cfg.opacity_reg, 0.005f);
+  EXPECT_FLOAT_EQ(cfg.scale_reg, 0.01f);
+  EXPECT_FLOAT_EQ(cfg.erank_reg, 0.001f);
+  EXPECT_FLOAT_EQ(cfg.dc_reg, 0.001f);
+  EXPECT_FLOAT_EQ(cfg.means_lr, 2.17871e-5f);
+  EXPECT_FLOAT_EQ(cfg.opacity_lr, 0.025f);
+  EXPECT_FLOAT_EQ(cfg.scale_lr, 0.00828016f);
+  EXPECT_FLOAT_EQ(cfg.quat_lr, 0.0015f);
+  EXPECT_FLOAT_EQ(cfg.max_screen_share, 0.08f);
+  EXPECT_EQ(cfg.refine_every, 163);
+  EXPECT_EQ(cfg.stop_refine, 28500);
+  EXPECT_EQ(cfg.grow_until_iter, 27500);
+  EXPECT_EQ(cfg.morton_reorder_interval, 1000);
+  EXPECT_TRUE(cfg.crop_to_cropbox);
+  EXPECT_FLOAT_EQ(cfg.cropbox_loss_weight, 0.05f);
+  EXPECT_FLOAT_EQ(cfg.cropbox_lr_scale, 0.1f);
+  EXPECT_FLOAT_EQ(cfg.cropbox_growth_inside, 0.95f);
+
+  // Verify calibration_correction is absent from specs and rejected by JSON parser.
+  for (const auto& s : train_config_specs()) {
+    EXPECT_NE(s.name, "calibration_correction");
+  }
+
+  cfg.iterations = 12345;
+  cfg.depth_loss_weight = 1.25f;
+  cfg.use_skybox = false;
+  const std::string json = train_config_to_json(cfg);
+  auto parsed = train_config_from_json(json);
+  ASSERT_TRUE(parsed.has_value()) << parsed.error();
+  EXPECT_EQ(*parsed, cfg);
+
+  EXPECT_FALSE(train_config_from_json(R"({"calibration_correction": true})").has_value());
+  EXPECT_FALSE(train_config_from_json(R"({"unknown_key": 1})").has_value());
+  EXPECT_FALSE(train_config_from_json(R"({"iterations": 12.5})").has_value());
+  EXPECT_FALSE(train_config_from_json(R"({"max_screen_share": 1.5})").has_value());
+  EXPECT_FALSE(train_config_from_json(R"({"sh_degree": 1})").has_value());
+
+  TrainConfig cli_cfg;
+  EXPECT_TRUE(apply_train_config_cli_arg(cli_cfg, "--iterations", "20000").has_value());
+  EXPECT_EQ(cli_cfg.iterations, 20000);
+  EXPECT_FALSE(apply_train_config_cli_arg(cli_cfg, "--calibration-correction", "true").has_value());
+}
+
+TEST(GaussianModelTest, InitFromPointsCompactAndSkyboxSH) {
+  std::vector<float> xyz;
+  std::vector<uint8_t> rgb;
+  for (int z = 0; z < 4; ++z) {
+    for (int y = 0; y < 4; ++y) {
+      for (int x = 0; x < 4; ++x) {
+        xyz.push_back(static_cast<float>(x) * 0.5f);
+        xyz.push_back(static_cast<float>(y) * 0.5f);
+        xyz.push_back(static_cast<float>(z) * 0.5f);
+        rgb.push_back(200);
+        rgb.push_back(120);
+        rgb.push_back(60);
+      }
+    }
+  }
+
+  GaussianModel model;
+  model.init_from_points(xyz, rgb, 2, 0.2f);
+  EXPECT_EQ(model.count(), 64u);
+  EXPECT_EQ(model.active_count(), 64u);
+  EXPECT_GT(model.scene_scale, 0.5f);
+
+  std::vector<float> h_scales;
+  model.log_scales.download(h_scales);
+  // Nearest neighbor distance on 0.5m grid is 0.5m -> log(0.5) ~ -0.693.
+  EXPECT_NEAR(std::exp(h_scales[0]), 0.5f, 0.15f);
+
+  // Mark half as deleted and compact.
+  std::vector<uint8_t> h_mask(64, 0);
+  for (size_t i = 0; i < 64; i += 2) h_mask[i] = 1;
+  model.free_mask.upload(h_mask);
+  EXPECT_EQ(model.active_count(), 32u);
+  model.compact_deleted();
+  EXPECT_EQ(model.count(), 32u);
+  EXPECT_EQ(model.active_count(), 32u);
+
+  // SkyboxSH closed black & active skybox gradient step.
+  SkyboxSH sky_black;
+  sky_black.init(true);
+  CameraFrameMeta cam;
+  cam.width = 16;
+  cam.height = 12;
+  cam.fx = cam.fy = 10.0f;
+  cam.cx = 8.0f;
+  cam.cy = 6.0f;
+  cam.model_id = 1;
+  GpuBuffer<float> d_bg;
+  d_bg.resize(3 * 16 * 12);
+  sky_black.render_camera_bg(cam, d_bg.data());
+  std::vector<float> h_bg;
+  d_bg.download(h_bg);
+  for (float v : h_bg) EXPECT_FLOAT_EQ(v, 0.0f);
+
+  SkyboxSH sky;
+  sky.init(false);
+  sky.render_camera_bg(cam, d_bg.data());
+  GpuBuffer<float> d_vbg;
+  std::vector<float> h_vbg(3 * 16 * 12, -0.01f);
+  d_vbg.upload(h_vbg);
+  sky.zero_grad();
+  sky.accumulate_grad(cam, d_vbg.data());
+  sky.step_adam(0.05f);
+  std::vector<float> h_c;
+  sky.coeffs.download(h_c);
+  EXPECT_GT(h_c[0], 0.0f);
+
+  std::vector<float> sm, sq, ss, so, sc;
+  sky.build_skybox_shell_splats(50.0f, 8, 16, sm, sq, ss, so, sc);
+  EXPECT_EQ(so.size(), 128u);
+}
+
+// --- 3. nvJPEG Chinese path + half-res GPU downscale test ---
+
+TEST(NvJpegDecoderTest, ChineseUnicodePathGpuDecodeAndHalfResDownscale) {
+  const auto base_dir = std::filesystem::temp_directory_path() / "geosun_test_nvjpeg";
+  TempDirGuard guard(base_dir);
+  const auto cn_dir = base_dir / std::filesystem::path(u8"测试中文路径_nvjpeg");
+  const auto jpg_path = cn_dir / std::filesystem::path(u8"测试图像_01.jpg");
+
+  constexpr int kW = 320;
+  constexpr int kH = 240;
+  std::vector<uint8_t> rgb(static_cast<size_t>(kW) * kH * 3);
+  for (int y = 0; y < kH; ++y) {
+    for (int x = 0; x < kW; ++x) {
+      const size_t idx = (static_cast<size_t>(y) * kW + x) * 3;
+      rgb[idx + 0] = static_cast<uint8_t>((x * 255) / (kW - 1));
+      rgb[idx + 1] = static_cast<uint8_t>((y * 255) / (kH - 1));
+      rgb[idx + 2] = 128;
+    }
+  }
+  ASSERT_TRUE(write_synthetic_jpeg(jpg_path, kW, kH, rgb));
+
+  NvJpegDecoder decoder;
+  auto res = decoder.decode_file(jpg_path, 2, 3840);
+  ASSERT_TRUE(res.has_value()) << res.error();
+  EXPECT_TRUE(res->used_nvjpeg) << "Expected hardware/GPU nvJPEG decode rather than CPU fallback";
+  EXPECT_EQ(res->src_width, kW);
+  EXPECT_EQ(res->src_height, kH);
+  EXPECT_EQ(res->width, kW / 2);
+  EXPECT_EQ(res->height, kH / 2);
+
+  std::vector<float> h_chw;
+  res->rgb_chw.download(h_chw);
+  const size_t plane = static_cast<size_t>(res->width) * res->height;
+  ASSERT_EQ(h_chw.size(), plane * 3);
+
+  // Spot check center pixel (x=80, y=60 in half-res -> ~0.5, 0.5, 0.5).
+  const size_t mid = static_cast<size_t>(60) * res->width + 80;
+  EXPECT_NEAR(h_chw[0 * plane + mid], 0.5f, 0.03f);
+  EXPECT_NEAR(h_chw[1 * plane + mid], 0.5f, 0.03f);
+  EXPECT_NEAR(h_chw[2 * plane + mid], 128.0f / 255.0f, 0.03f);
+}
+
+// --- 4. SceneBundle v3 + supervision.pack v1 + 2-bit MaskBand GPU priority downsampler ---
+
+TEST(SupervisionPackAndSceneBundleTest, RoundTripAndMaskPriorityDownsample) {
+  const auto root = std::filesystem::temp_directory_path() / "geosun_test_bundle";
+  TempDirGuard guard(root);
+  std::filesystem::create_directories(root / "images" / "L");
+  std::filesystem::create_directories(root / "sparse" / "0");
+
+  // 1. Write synthetic JPEG at 8x8.
+  constexpr int kImgW = 8;
+  constexpr int kImgH = 8;
+  std::vector<uint8_t> rgb(kImgW * kImgH * 3, 200);
+  const auto img_file = root / "images" / "L" / std::filesystem::path(u8"帧_001.JPG");
+  ASSERT_TRUE(write_synthetic_jpeg(img_file, kImgW, kImgH, rgb));
+
+  // 2. Build 8x8 2-bit MaskBand testing all four priority rules in 2x2 blocks:
+  // Ignore(0) > Sky(1) > Transition(2) > Solid(3)
+  // Block (0,0): {Ignore(0), Sky(1), Solid(3), Transition(2)} -> Ignore(0)
+  // Block (1,0): {Sky(1), Solid(3), Transition(2), Transition(2)} -> Sky(1)
+  // Block (2,0): {Solid(3), Solid(3), Solid(3), Solid(3)} -> Solid(3)
+  // Block (0,1): {Solid(3), Transition(2), Transition(2), Transition(2)} -> Transition(2)
+  // Block (1,1): {Transition(2), Transition(2), Transition(2), Transition(2)} -> Transition(2)
+  std::vector<uint8_t> mask_full(kImgW * kImgH, 2);  // default Transition(2)
+  auto set_px = [&](int x, int y, uint8_t b) { mask_full[y * kImgW + x] = b; };
+  // Top-left 2x2 of 8x8 (maps to (0,0) in 4x4)
+  set_px(0, 0, 0); set_px(1, 0, 1); set_px(0, 1, 3); set_px(1, 1, 2);
+  // Next 2x2 (maps to (1,0) in 4x4)
+  set_px(2, 0, 1); set_px(3, 0, 3); set_px(2, 1, 2); set_px(3, 1, 2);
+  // Pure Solid 2x2 (maps to (2,0) in 4x4)
+  set_px(4, 0, 3); set_px(5, 0, 3); set_px(4, 1, 3); set_px(5, 1, 3);
+  // Row 2, Col 0 2x2 (maps to (0,1) in 4x4)
+  set_px(0, 2, 3); set_px(1, 2, 2); set_px(0, 3, 2); set_px(1, 3, 2);
+
+  const size_t mask_packed_bytes = (mask_full.size() + 3) / 4;
+  std::vector<uint8_t> mask_packed(mask_packed_bytes, 0);
+  for (size_t i = 0; i < mask_full.size(); ++i) {
+    mask_packed[i >> 2] |= static_cast<uint8_t>((mask_full[i] & 0x3u) << ((i & 3u) * 2u));
+  }
+
+  // Supervision 4x4 depth_u16 & normal_oct16
+  constexpr int kSupW = 4;
+  constexpr int kSupH = 4;
+  std::vector<uint16_t> depth_u16(kSupW * kSupH);
+  std::vector<uint16_t> normal_oct16(kSupW * kSupH);
+  for (int i = 0; i < kSupW * kSupH; ++i) {
+    depth_u16[i] = static_cast<uint16_t>(1500 + i * 300);
+    normal_oct16[i] = static_cast<uint16_t>((128 + i) | ((120 - i) << 8));
+  }
+
+  // Pack uncompressed buffer: mask_packed + byte-shuffled depth + byte-shuffled normal.
+  std::vector<uint8_t> uncomp;
+  uncomp.insert(uncomp.end(), mask_packed.begin(), mask_packed.end());
+  for (uint16_t v : depth_u16) uncomp.push_back(static_cast<uint8_t>(v & 0xFFu));
+  for (uint16_t v : depth_u16) uncomp.push_back(static_cast<uint8_t>((v >> 8) & 0xFFu));
+  for (uint16_t v : normal_oct16) uncomp.push_back(static_cast<uint8_t>(v & 0xFFu));
+  for (uint16_t v : normal_oct16) uncomp.push_back(static_cast<uint8_t>((v >> 8) & 0xFFu));
+
+  uLongf comp_bound = compressBound(static_cast<uLong>(uncomp.size()));
+  std::vector<uint8_t> comp(comp_bound);
+  ASSERT_EQ(compress2(comp.data(), &comp_bound, uncomp.data(),
+                      static_cast<uLong>(uncomp.size()), Z_BEST_SPEED),
+            Z_OK);
+  comp.resize(comp_bound);
+
+  // Build supervision.pack v1
+  std::vector<uint8_t> pack_bytes;
+  append_le<uint32_t>(pack_bytes, 0x4B505347u);  // "GSPK"
+  append_le<uint32_t>(pack_bytes, 1u);
+  append_le<uint32_t>(pack_bytes, 1u);
+  append_le<uint32_t>(pack_bytes, 0u);
+
+  const uint64_t chunk_offset = pack_bytes.size();
+  const uint32_t chunk_bytes = static_cast<uint32_t>(28 + comp.size());
+  append_le<uint32_t>(pack_bytes, 0x4B435347u);  // "GSCK"
+  append_le<uint32_t>(pack_bytes, 1u);           // image_id
+  append_le<uint16_t>(pack_bytes, kImgW);
+  append_le<uint16_t>(pack_bytes, kImgH);
+  append_le<uint16_t>(pack_bytes, kSupW);
+  append_le<uint16_t>(pack_bytes, kSupH);
+  pack_bytes.push_back(0x07u);                   // channels: mask + depth + normal
+  pack_bytes.push_back(0x01u);                   // codec: byte_shuffle_zlib_lvl1
+  append_le<uint16_t>(pack_bytes, 0u);
+  append_le<uint32_t>(pack_bytes, static_cast<uint32_t>(uncomp.size()));
+  append_le<uint32_t>(pack_bytes, static_cast<uint32_t>(comp.size()));
+  pack_bytes.insert(pack_bytes.end(), comp.begin(), comp.end());
+
+  append_le<uint32_t>(pack_bytes, 1u);
+  append_le<uint32_t>(pack_bytes, 0x45505347u);  // "GSPE"
+  const uint64_t pack_hash = fnv1a_64_test(pack_bytes.data(), pack_bytes.size());
+  append_le<uint64_t>(pack_bytes, pack_hash);
+
+  const auto pack_path = root / "supervision.pack";
+  {
+    std::ofstream ofs(pack_path, std::ios::binary);
+    ofs.write(reinterpret_cast<const char*>(pack_bytes.data()),
+              static_cast<std::streamsize>(pack_bytes.size()));
+  }
+
+  // 3. Write COLMAP cameras.bin, images.bin, points3D.ply (27B).
+  {
+    std::vector<uint8_t> cams;
+    append_le<uint64_t>(cams, 1ULL);
+    append_le<int32_t>(cams, 1);
+    append_le<int32_t>(cams, 5);  // OPENCV_FISHEYE
+    append_le<uint64_t>(cams, kImgW);
+    append_le<uint64_t>(cams, kImgH);
+    const double params[8]{4.0, 4.0, 4.0, 4.0, 0.0, 0.0, 0.0, 0.0};
+    for (double p : params) append_le<double>(cams, p);
+    std::ofstream ofs(root / "sparse" / "0" / "cameras.bin", std::ios::binary);
+    ofs.write(reinterpret_cast<const char*>(cams.data()), static_cast<std::streamsize>(cams.size()));
+  }
+  {
+    std::vector<uint8_t> imgs;
+    append_le<uint64_t>(imgs, 1ULL);
+    append_le<uint32_t>(imgs, 1u);
+    const double q[4]{1.0, 0.0, 0.0, 0.0};
+    const double t[3]{0.0, 0.0, 0.0};
+    for (double v : q) append_le<double>(imgs, v);
+    for (double v : t) append_le<double>(imgs, v);
+    append_le<int32_t>(imgs, 1);
+    const std::string rel = reinterpret_cast<const char*>(u8"L/帧_001.JPG");
+    imgs.insert(imgs.end(), rel.begin(), rel.end());
+    imgs.push_back('\0');
+    append_le<uint64_t>(imgs, 0ULL);
+    std::ofstream ofs(root / "sparse" / "0" / "images.bin", std::ios::binary);
+    ofs.write(reinterpret_cast<const char*>(imgs.data()), static_cast<std::streamsize>(imgs.size()));
+  }
+  {
+    std::ofstream ofs(root / "sparse" / "0" / "points3D.ply", std::ios::binary);
+    ofs << "ply\nformat binary_little_endian 1.0\nelement vertex 2\n"
+        << "property float x\nproperty float y\nproperty float z\n"
+        << "property float nx\nproperty float ny\nproperty float nz\n"
+        << "property uchar red\nproperty uchar green\nproperty uchar blue\nend_header\n";
+    struct Pt27 { float x, y, z, nx, ny, nz; uint8_t r, g, b; };
+    static_assert(sizeof(Pt27) == 28 || true);
+    uint8_t row[27]{};
+    float xyz0[3]{0.0f, 0.0f, 1.0f};
+    std::memcpy(row, xyz0, 12);
+    row[24] = 255; row[25] = 10; row[26] = 20;
+    ofs.write(reinterpret_cast<const char*>(row), 27);
+    float xyz1[3]{1.0f, 0.0f, 1.0f};
+    std::memcpy(row, xyz1, 12);
+    row[24] = 10; row[25] = 255; row[26] = 30;
+    ofs.write(reinterpret_cast<const char*>(row), 27);
+  }
+
+  // 4. Write SceneBundle v3 (scene.dat)
+  geosun::SceneBundle sb;
+  sb.flags = geosun::SceneBundle::kFlagHasCropbox |
+             geosun::SceneBundle::kFlagHasCropboxRotation |
+             geosun::SceneBundle::kFlagHasMasks |
+             geosun::SceneBundle::kFlagHasDepths |
+             geosun::SceneBundle::kFlagHasNormals |
+             geosun::SceneBundle::kFlagHasSupervision |
+             geosun::SceneBundle::kFlagHasSolidMaskBand |
+             geosun::SceneBundle::kFlagHasSupervisionPack |
+             geosun::SceneBundle::kFlagNormalsOct16 |
+             geosun::SceneBundle::kFlagMasksBand2Bit;
+  sb.registered_images = 1;
+  sb.selected_images = 1;
+  sb.init_point_count = 2;
+  sb.geom_point_count = 200000;
+  sb.cropbox = {-5.0, -5.0, -2.0, 5.0, 5.0, 6.0};
+  sb.cropbox_rotation = {0.0, 0.0, 30.0};
+
+  geosun::SceneBundle::CameraRecord crec;
+  crec.camera_id = 1;
+  crec.model_id = 5;
+  crec.image_width = kImgW;
+  crec.image_height = kImgH;
+  crec.sup_width = kSupW;
+  crec.sup_height = kSupH;
+  crec.params = {4.0, 4.0, 4.0, 4.0, 0.0, 0.0, 0.0, 0.0};
+  sb.cameras.push_back(crec);
+
+  geosun::SceneBundle::ImageRecord irec;
+  irec.name = reinterpret_cast<const char*>(u8"L/帧_001.JPG");
+  irec.camera_id = 1;
+  irec.image_id = 1;
+  irec.blur_weight = 0.85f;
+  irec.depth_min_m = 0.5f;
+  irec.depth_max_m = 25.0f;
+  irec.pack_offset = chunk_offset;
+  irec.pack_bytes = chunk_bytes;
+  sb.images.push_back(irec);
+
+  geosun::WriteSceneBundle(root / "scene.dat", sb);
+
+  std::string sb_err;
+  geosun::SceneBundle sb_read;
+  ASSERT_TRUE(geosun::TryReadSceneBundle(root / "scene.dat", sb_read, sb_err)) << sb_err;
+  EXPECT_EQ(sb_read.flags, sb.flags);
+  EXPECT_EQ(sb_read.images.size(), 1u);
+  EXPECT_EQ(sb_read.images[0].pack_offset, chunk_offset);
+  EXPECT_EQ(sb_read.images[0].pack_bytes, chunk_bytes);
+
+  // 5. Scene policy + COLMAP load + FramePrefetcher round-trip
+  auto policy = derive_scene_policy_from_device(sb_read, TrainConfig{});
+  ASSERT_TRUE(policy.has_value()) << policy.error();
+  EXPECT_TRUE(policy->cropbox.enabled);
+  EXPECT_FALSE(policy->locked_closed_black);
+  EXPECT_TRUE(policy->has_supervision);
+
+  auto colmap = load_colmap_dataset(root, &sb_read);
+  ASSERT_TRUE(colmap.has_value()) << colmap.error();
+  ASSERT_EQ(colmap->frames.size(), 1u);
+  EXPECT_EQ(colmap->points_xyz.size(), 6u);
+  EXPECT_FLOAT_EQ(colmap->frames[0].blur_weight, 0.85f);
+  EXPECT_FLOAT_EQ(colmap->frames[0].depth_min_m, 0.5f);
+  EXPECT_FLOAT_EQ(colmap->frames[0].depth_max_m, 25.0f);
+
+  FramePrefetcher prefetcher;
+  PrefetcherOptions opts;
+  opts.resize_factor = 2;
+  opts.num_workers = 2;
+  opts.ring_slots = 2;
+  ASSERT_TRUE(prefetcher.open(colmap->frames, pack_path, opts).has_value());
+  uint32_t sched[1]{0};
+  prefetcher.enqueue_schedule(sched);
+
+  auto batch_res = prefetcher.next_frame_result();
+  ASSERT_TRUE(batch_res.has_value()) << batch_res.error();
+  const FrameBatchGpu& batch = *batch_res;
+  EXPECT_EQ(batch.width, 4);
+  EXPECT_EQ(batch.height, 4);
+  EXPECT_EQ(batch.sup_w, 4);
+  EXPECT_EQ(batch.sup_h, 4);
+  ASSERT_NE(batch.mask_band, nullptr);
+  ASSERT_NE(batch.depth_u16, nullptr);
+  ASSERT_NE(batch.normal_oct16, nullptr);
+
+  // Verify 2-bit MaskBand GPU priority downsampler output on 4x4 grid!
+  std::vector<uint8_t> got_mask(16);
+  EXPECT_EQ(cudaMemcpy(got_mask.data(), batch.mask_band, 16, cudaMemcpyDeviceToHost), cudaSuccess);
+  EXPECT_EQ(got_mask[0 * 4 + 0], static_cast<uint8_t>(MaskBand::Ignore));
+  EXPECT_EQ(got_mask[0 * 4 + 1], static_cast<uint8_t>(MaskBand::Sky));
+  EXPECT_EQ(got_mask[0 * 4 + 2], static_cast<uint8_t>(MaskBand::Solid));
+  EXPECT_EQ(got_mask[1 * 4 + 0], static_cast<uint8_t>(MaskBand::Transition));
+  EXPECT_EQ(got_mask[1 * 4 + 1], static_cast<uint8_t>(MaskBand::Transition));
+
+  // Verify depth & normal unshuffle round-trip bit-for-bit.
+  std::vector<uint16_t> got_depth(16), got_normal(16);
+  EXPECT_EQ(cudaMemcpy(got_depth.data(), batch.depth_u16, 32, cudaMemcpyDeviceToHost), cudaSuccess);
+  EXPECT_EQ(cudaMemcpy(got_normal.data(), batch.normal_oct16, 32, cudaMemcpyDeviceToHost), cudaSuccess);
+  EXPECT_EQ(got_depth, depth_u16);
+  EXPECT_EQ(got_normal, normal_oct16);
+  EXPECT_GT(prefetcher.cached_jpeg_bytes(), 0u);
+}
+
+TEST(FramePrefetcherTest, AsyncMultiSlotNonBlockingStreamAndInterleavedEval) {
+  const auto root = std::filesystem::temp_directory_path() / "geosun_test_async_prefetch";
+  TempDirGuard guard(root);
+
+  constexpr int kW = 16;
+  constexpr int kH = 16;
+  constexpr int kNumFrames = 4;
+  std::vector<CameraFrameMeta> frames(kNumFrames);
+  for (int i = 0; i < kNumFrames; ++i) {
+    const uint8_t r_val = static_cast<uint8_t>(40 + i * 50);
+    std::vector<uint8_t> rgb(static_cast<size_t>(kW) * kH * 3);
+    for (size_t p = 0; p < static_cast<size_t>(kW) * kH; ++p) {
+      rgb[p * 3 + 0] = r_val;
+      rgb[p * 3 + 1] = 100;
+      rgb[p * 3 + 2] = 180;
+    }
+    const auto p = root / ("frame_" + std::to_string(i) + ".jpg");
+    ASSERT_TRUE(write_synthetic_jpeg(p, kW, kH, rgb));
+    frames[i].uid = static_cast<uint32_t>(i);
+    frames[i].camera_id = 1;
+    frames[i].image_id = static_cast<uint32_t>(i + 1);
+    frames[i].width = kW;
+    frames[i].height = kH;
+    frames[i].image_path = p.string();
+  }
+
+  FramePrefetcher prefetcher;
+  PrefetcherOptions opts{};
+  opts.resize_factor = 2;
+  opts.num_workers = 2;
+  opts.ring_slots = 3;
+  ASSERT_TRUE(prefetcher.open(frames, {}, opts).has_value());
+
+  cudaStream_t consumer_stream = nullptr;
+  ASSERT_EQ(cudaStreamCreateWithFlags(&consumer_stream, cudaStreamNonBlocking), cudaSuccess);
+
+  const uint32_t sched[6] = {0, 1, 2, 3, 0, 1};
+  prefetcher.enqueue_schedule(sched);
+
+  auto check_batch = [&](const FrameBatchGpu& batch, uint32_t expected_uid) {
+    EXPECT_EQ(batch.uid, expected_uid);
+    EXPECT_EQ(batch.width, kW / 2);
+    EXPECT_EQ(batch.height, kH / 2);
+    const size_t plane = static_cast<size_t>(batch.width) * batch.height;
+    std::vector<float> host_rgb(3 * plane);
+    ASSERT_EQ(cudaMemcpyAsync(host_rgb.data(), batch.rgb_chw, host_rgb.size() * sizeof(float),
+                              cudaMemcpyDeviceToHost, consumer_stream),
+              cudaSuccess);
+    ASSERT_EQ(cudaStreamSynchronize(consumer_stream), cudaSuccess);
+    const float expected_r = static_cast<float>(40 + expected_uid * 50) / 255.0f;
+    EXPECT_NEAR(host_rgb[0], expected_r, 0.04f);
+    EXPECT_NEAR(host_rgb[plane], 100.0f / 255.0f, 0.04f);
+    EXPECT_NEAR(host_rgb[2 * plane], 180.0f / 255.0f, 0.04f);
+  };
+
+  for (int k = 0; k < 2; ++k) {
+    auto res = prefetcher.next_frame_result(consumer_stream);
+    ASSERT_TRUE(res.has_value()) << res.error();
+    check_batch(*res, sched[k]);
+  }
+
+  // Interleaved fetch_frame must use isolated eval_slot and not disturb scheduled ring frames.
+  auto eval_res = prefetcher.fetch_frame_result(3, consumer_stream);
+  ASSERT_TRUE(eval_res.has_value()) << eval_res.error();
+  check_batch(*eval_res, 3u);
+
+  for (int k = 2; k < 6; ++k) {
+    auto res = prefetcher.next_frame_result(consumer_stream);
+    ASSERT_TRUE(res.has_value()) << res.error();
+    check_batch(*res, sched[k]);
+  }
+
+  // Exhausted schedule returns clean error instead of blocking.
+  EXPECT_FALSE(prefetcher.next_frame_result(consumer_stream).has_value());
+
+  prefetcher.close();
+  EXPECT_EQ(cudaStreamDestroy(consumer_stream), cudaSuccess);
+}
+
+// --- 5. PLY, SOG (ZIP + WebP), and Checkpoint round-trip tests ---
+
+TEST(PlySogCheckpointTest, RoundTripAccuracyAndBackgroundExport) {
+  const auto dir = std::filesystem::temp_directory_path() / "geosun_test_exports";
+  TempDirGuard guard(dir);
+
+  constexpr size_t kN = 128;
+  std::vector<float> xyz(kN * 3);
+  std::vector<uint8_t> rgb(kN * 3);
+  for (size_t i = 0; i < kN; ++i) {
+    xyz[i * 3 + 0] = static_cast<float>(i % 8) * 0.4f - 1.4f;
+    xyz[i * 3 + 1] = static_cast<float>((i / 8) % 4) * 0.5f - 0.75f;
+    xyz[i * 3 + 2] = static_cast<float>(i / 32) * 0.6f + 0.5f;
+    rgb[i * 3 + 0] = static_cast<uint8_t>((i * 7) % 256);
+    rgb[i * 3 + 1] = static_cast<uint8_t>((i * 13 + 50) % 256);
+    rgb[i * 3 + 2] = static_cast<uint8_t>((i * 19 + 100) % 256);
+  }
+
+  GaussianModel model;
+  model.init_from_points(xyz, rgb, 2, 0.7f);
+  SkyboxSH sky;
+  sky.init(false);
+
+  // PLY round-trip
+  const auto ply_path = dir / "splats.ply";
+  ASSERT_TRUE(write_splat_ply(ply_path, model).has_value());
+  GaussianModel ply_loaded;
+  ASSERT_TRUE(read_splat_ply(ply_path, ply_loaded).has_value());
+  EXPECT_EQ(ply_loaded.count(), kN);
+
+  std::vector<float> m0, m1;
+  model.means.download(m0);
+  ply_loaded.means.download(m1);
+  for (size_t i = 0; i < m0.size(); ++i) {
+    EXPECT_FLOAT_EQ(m0[i], m1[i]);
+  }
+
+  // PLY with background
+  const auto ply_bg_path = dir / "splats_with_background.ply";
+  ASSERT_TRUE(write_splat_ply_with_background(ply_bg_path, model, sky, 25.0f, 8, 16).has_value());
+  GaussianModel ply_bg_loaded;
+  ASSERT_TRUE(read_splat_ply(ply_bg_path, ply_bg_loaded).has_value());
+  EXPECT_EQ(ply_bg_loaded.count(), kN + 128u);
+
+  // SOG round-trip (built-in ZIP STORE + CRC32 + libwebp + Morton + quantile codebooks)
+  const auto sog_path = dir / "splats.sog";
+  ASSERT_TRUE(write_sog(sog_path, model).has_value());
+  GaussianModel sog_loaded;
+  ASSERT_TRUE(read_sog(sog_path, sog_loaded).has_value());
+  EXPECT_EQ(sog_loaded.count(), kN);
+
+  std::vector<float> sm, ss, sq, sc;
+  sog_loaded.means.download(sm);
+  sog_loaded.log_scales.download(ss);
+  sog_loaded.quats.download(sq);
+  sog_loaded.sh0.download(sc);
+  for (size_t i = 0; i < kN; ++i) {
+    const float qn = std::sqrt(sq[i * 4 + 0] * sq[i * 4 + 0] + sq[i * 4 + 1] * sq[i * 4 + 1] +
+                               sq[i * 4 + 2] * sq[i * 4 + 2] + sq[i * 4 + 3] * sq[i * 4 + 3]);
+    EXPECT_NEAR(qn, 1.0f, 1e-2f);
+    EXPECT_TRUE(std::isfinite(sm[i * 3 + 0]));
+    EXPECT_TRUE(std::isfinite(ss[i * 3 + 0]));
+    EXPECT_TRUE(std::isfinite(sc[i * 3 + 0]));
+  }
+
+  // SOG with background
+  const auto sog_bg_path = dir / "splats_with_background.sog";
+  ASSERT_TRUE(write_sog_with_background(sog_bg_path, model, sky, 25.0f, 8, 16).has_value());
+  GaussianModel sog_bg_loaded;
+  ASSERT_TRUE(read_sog(sog_bg_path, sog_bg_loaded).has_value());
+  EXPECT_EQ(sog_bg_loaded.count(), kN + 128u);
+
+  // Checkpoint .gsckpt round-trip
+  TrainConfig cfg;
+  cfg.iterations = 18000;
+  OrientedCropBox box;
+  box.enabled = true;
+  box.center[0] = 1.5f;
+  box.half_extent[2] = 4.0f;
+  const auto ckpt_path = dir / "iter_1000.gsckpt";
+  ASSERT_TRUE(save_checkpoint(ckpt_path, 1000, cfg, box, model, sky).has_value());
+  auto ckpt_res = load_checkpoint(ckpt_path);
+  ASSERT_TRUE(ckpt_res.has_value()) << ckpt_res.error();
+  EXPECT_EQ(ckpt_res->iteration, 1000);
+  EXPECT_EQ(ckpt_res->config.iterations, 18000);
+  EXPECT_TRUE(ckpt_res->cropbox.enabled);
+  EXPECT_FLOAT_EQ(ckpt_res->cropbox.center[0], 1.5f);
+  EXPECT_EQ(ckpt_res->model.count(), kN);
+}
+
+}  // namespace
+}  // namespace geosun::splat

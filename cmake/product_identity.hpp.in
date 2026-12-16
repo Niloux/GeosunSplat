@@ -1,3 +1,4 @@
+/* Copyright (c) 2026 Geosun. All rights reserved. */
 #pragma once
 
 #define GSPLAT_PRODUCT_NAME "@GSPLAT_PRODUCT_NAME@"

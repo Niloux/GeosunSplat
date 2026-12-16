@@ -1,306 +1,290 @@
-/* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
- *
- * SPDX-License-Identifier: GPL-3.0-or-later */
-
+/* Copyright (c) 2026 Geosun. All rights reserved. */
 #pragma once
 
-#include "d3d11_host.hpp"
-
-#include "core/camera.hpp"
-#include "core/parameters.hpp"
-#include "core/point_cloud.hpp"
-#include "core/splat_data.hpp"
-#include "core/tensor.hpp"
-#include "training/components/background_sh.hpp"
+#include "gui/d3d11_host.hpp"
+#include "base/gpu_buffer.hpp"
+#include "base/phase_arena.hpp"
+#include "engine/eval/evaluator.hpp"
+#include "engine/raster/raster_api.hpp"
+#include "io/nvjpeg_decoder.hpp"
+#include "model/gaussian_model.hpp"
+#include "model/train_config.hpp"
+#include "model/types.hpp"
 
 #include <cuda_runtime.h>
 #include <d3d11.h>
 
 #include <array>
 #include <cstdint>
+#include <filesystem>
+#include <span>
 #include <string>
 
-namespace lfs::training {
-    class Trainer;
-    struct LasPriorSidecar;
+namespace geosun::splat {
+class Trainer;
 }
 
-namespace lfs::gui {
+namespace geosun::splat::gui {
 
-    class NavCamera;
-    struct CameraEntry;
+class NavCamera;
+struct CameraEntry;
 
-    enum class ViewportLensMode : int {
-        Pinhole = 0,
-        MatchCamera = 1,
-        Fisheye = 2,
-        Equirectangular = 3,
-    };
+enum class ViewportLensMode : int {
+  Pinhole = 0,
+  MatchCamera = 1,
+  Fisheye = 2,
+};
 
-    enum class DisplayMode : int {
-        RGB = 0,
-        Depth = 1,
-        Normal = 2,
-        Alpha = 3,
-        Rings = 4,
-        PointCloud = 5,
-    };
+enum class DisplayMode : int {
+  RGB = 0,
+  Depth = 1,
+  Normal = 2,
+  Alpha = 3,
+  PointCloud = 4,
+};
 
-    enum class PointCloudSource : int {
-        Gaussians = 0,
-        Initial = 1,
-    };
+enum class PointCloudSource : int {
+  Gaussians = 0,
+  Initial = 1,
+};
 
-    struct RenderSettings {
-        DisplayMode display_mode = DisplayMode::RGB;
-        ViewportLensMode lens_mode = ViewportLensMode::Pinhole;
-        std::array<float, 3> bg_rgb{0.043f, 0.047f, 0.059f};
-        bool show_skybox = true;
-        bool apply_ppisp = true;
-        bool use_gut = true;
-        bool enable_sb = true;
-        bool mip_filter = false;
-        float scaling_modifier = 1.0f;
-        float ring_width = 0.05f;
-        float vfov_deg = 90.0f;
-        float fisheye_fov_deg = 160.0f;
-        float depth_near = 0.2f;
-        float depth_far = 35.0f;
-        PointCloudSource point_cloud_source = PointCloudSource::Gaussians;
-        int point_radius = 1;
-        bool show_frustums = true;
-        bool show_cropbox = true;
-    };
+struct RenderSettings {
+  DisplayMode display_mode = DisplayMode::RGB;
+  ViewportLensMode lens_mode = ViewportLensMode::Pinhole;
+  std::array<float, 3> bg_rgb{0.043f, 0.047f, 0.059f};
+  bool show_skybox = true;
+  bool apply_appearance = true;
+  bool enable_sb = true;
+  bool mip_filter = false;
+  float vfov_deg = 60.0f;
+  float fisheye_fov_deg = 160.0f;
+  float depth_near = 0.2f;
+  float depth_far = 35.0f;
+  PointCloudSource point_cloud_source = PointCloudSource::Gaussians;
+  int point_radius = 1;
+  bool show_frustums = true;
+  bool show_cropbox = true;
+};
 
-    struct CompareCapture {
-        CudaD3D11Texture tex_gt;
-        CudaD3D11Texture tex_gt_depth;
-        CudaD3D11Texture tex_gt_normal;
-        CudaD3D11Texture tex_render;
-        CudaD3D11Texture tex_depth;
-        CudaD3D11Texture tex_normal;
-        CudaD3D11Texture tex_error;
+struct CompareCapture {
+  CudaD3D11Texture tex_gt;
+  CudaD3D11Texture tex_gt_depth;
+  CudaD3D11Texture tex_gt_normal;
+  CudaD3D11Texture tex_render;
+  CudaD3D11Texture tex_depth;
+  CudaD3D11Texture tex_normal;
+  CudaD3D11Texture tex_error;
 
-        bool valid = false;
-        bool has_render = false;
-        bool has_gt_depth = false;
-        bool has_gt_depth_metric = false;
-        bool has_gt_normal = false;
-        bool gt_depth_loaded = false;
-        bool gt_normal_loaded = false;
-        bool has_mask = false;
-        bool mask_three_band = false;
-        bool calib_warp_applied = false;
-        int width = 0;
-        int height = 0;
-        float psnr = 0.0f;
-        float mae_l1 = 0.0f;
-        float gt_depth_min_m = 0.0f;
-        float gt_depth_max_m = 0.0f;
-        float depth_vis_near = 0.2f;
-        float depth_vis_far = 35.0f;
-        int captured_uid = -1;
-        int captured_iter = -1;
-        int captured_resize_factor = 0;
-        int captured_max_width = 0;
-        int captured_mask_mode = -1;
-        bool captured_invert_masks = false;
-        float captured_mask_threshold = 0.5f;
+  bool valid = false;
+  bool has_render = false;
+  bool has_gt_depth = false;
+  bool has_gt_depth_metric = false;
+  bool has_gt_normal = false;
+  bool gt_depth_loaded = false;
+  bool gt_normal_loaded = false;
+  bool has_mask = false;
+  int width = 0;
+  int height = 0;
+  float psnr = 0.0f;
+  float mae_l1 = 0.0f;
+  float gt_depth_min_m = 0.0f;
+  float gt_depth_max_m = 0.0f;
+  float depth_vis_near = 0.2f;
+  float depth_vis_far = 35.0f;
+  int captured_uid = -1;
+  int captured_iter = -1;
+  int captured_resize_factor = 0;
+  int captured_max_width = 0;
 
-        lfs::core::Tensor gt_chw_cuda;
-        lfs::core::Tensor gt_depth_hw_cuda;
-        lfs::core::Tensor gt_normal_chw_cuda;
-        lfs::core::Tensor gt_warped_chw_cuda;
-        lfs::core::Tensor mask_warped_hw_cuda;
-        lfs::core::Tensor gt_depth_warped_hw_cuda;
-        lfs::core::Tensor gt_normal_warped_chw_cuda;
-        lfs::core::Tensor render_chw_cuda;
-        lfs::core::Tensor mask_hw_cuda;
-        lfs::core::Tensor depth_hw_cuda;
-        lfs::core::Tensor normal_chw_cuda;
-        lfs::core::Tensor alpha_hw_cuda;
+  GpuBuffer<float> gt_chw_cuda;
+  GpuBuffer<float> gt_depth_hw_cuda;
+  GpuBuffer<float> gt_normal_chw_cuda;
+  GpuBuffer<float> render_chw_cuda;
+  GpuBuffer<uint8_t> mask_band_hw_cuda;
+  GpuBuffer<float> depth_hw_cuda;
+  GpuBuffer<float> normal_chw_cuda;
+  GpuBuffer<float> alpha_hw_cuda;
 
-        void reset() {
-            tex_gt.reset();
-            tex_gt_depth.reset();
-            tex_gt_normal.reset();
-            tex_render.reset();
-            tex_depth.reset();
-            tex_normal.reset();
-            tex_error.reset();
-            gt_chw_cuda = lfs::core::Tensor();
-            gt_depth_hw_cuda = lfs::core::Tensor();
-            gt_normal_chw_cuda = lfs::core::Tensor();
-            gt_warped_chw_cuda = lfs::core::Tensor();
-            mask_warped_hw_cuda = lfs::core::Tensor();
-            gt_depth_warped_hw_cuda = lfs::core::Tensor();
-            gt_normal_warped_chw_cuda = lfs::core::Tensor();
-            render_chw_cuda = lfs::core::Tensor();
-            mask_hw_cuda = lfs::core::Tensor();
-            depth_hw_cuda = lfs::core::Tensor();
-            normal_chw_cuda = lfs::core::Tensor();
-            alpha_hw_cuda = lfs::core::Tensor();
-            valid = false;
-            has_render = false;
-            has_gt_depth = false;
-            has_gt_depth_metric = false;
-            has_gt_normal = false;
-            gt_depth_loaded = false;
-            gt_normal_loaded = false;
-            has_mask = false;
-            mask_three_band = false;
-            calib_warp_applied = false;
-            width = 0;
-            height = 0;
-            psnr = 0.0f;
-            mae_l1 = 0.0f;
-            gt_depth_min_m = 0.0f;
-            gt_depth_max_m = 0.0f;
-            depth_vis_near = 0.2f;
-            depth_vis_far = 35.0f;
-            captured_uid = -1;
-            captured_iter = -1;
-            captured_resize_factor = 0;
-            captured_max_width = 0;
-            captured_mask_mode = -1;
-            captured_invert_masks = false;
-            captured_mask_threshold = 0.5f;
-        }
-    };
+  void reset() {
+    tex_gt.reset();
+    tex_gt_depth.reset();
+    tex_gt_normal.reset();
+    tex_render.reset();
+    tex_depth.reset();
+    tex_normal.reset();
+    tex_error.reset();
+    gt_chw_cuda.clear();
+    gt_depth_hw_cuda.clear();
+    gt_normal_chw_cuda.clear();
+    render_chw_cuda.clear();
+    mask_band_hw_cuda.clear();
+    depth_hw_cuda.clear();
+    normal_chw_cuda.clear();
+    alpha_hw_cuda.clear();
+    valid = false;
+    has_render = false;
+    has_gt_depth = false;
+    has_gt_depth_metric = false;
+    has_gt_normal = false;
+    gt_depth_loaded = false;
+    gt_normal_loaded = false;
+    has_mask = false;
+    width = 0;
+    height = 0;
+    psnr = 0.0f;
+    mae_l1 = 0.0f;
+    gt_depth_min_m = 0.0f;
+    gt_depth_max_m = 0.0f;
+    depth_vis_near = 0.2f;
+    depth_vis_far = 35.0f;
+    captured_uid = -1;
+    captured_iter = -1;
+    captured_resize_factor = 0;
+    captured_max_width = 0;
+  }
+};
 
-    class CudaViewportRenderer {
-    public:
-        CudaViewportRenderer() = default;
-        ~CudaViewportRenderer();
+class CudaViewportRenderer {
+ public:
+  CudaViewportRenderer() = default;
+  ~CudaViewportRenderer();
 
-        CudaViewportRenderer(const CudaViewportRenderer&) = delete;
-        CudaViewportRenderer& operator=(const CudaViewportRenderer&) = delete;
+  CudaViewportRenderer(const CudaViewportRenderer&) = delete;
+  CudaViewportRenderer& operator=(const CudaViewportRenderer&) = delete;
 
-        bool initialize();
-        void shutdown();
+  bool initialize();
+  void shutdown();
 
-        // Render live training model using Trainer's stream/mutex handshake.
-        bool renderTrainer(
-            ID3D11Device* d3d_device,
-            CudaD3D11Texture& target,
-            lfs::training::Trainer& trainer,
-            const NavCamera& nav,
-            const CameraEntry* locked_cam,
-            int width,
-            int height,
-            const RenderSettings& settings,
-            std::string& error_out);
+  // Caller must hold shared lock on TrainingSession::modelMutex().
+  bool renderTrainer(
+      ID3D11Device* d3d_device,
+      CudaD3D11Texture& target,
+      const Trainer& trainer,
+      const NavCamera& nav,
+      const CameraEntry* locked_cam,
+      int width,
+      int height,
+      const RenderSettings& settings,
+      std::string& error_out);
 
-        // Render standalone SplatData (e.g., PLY/SOG/Checkpoint viewer).
-        bool renderStandaloneSplat(
-            ID3D11Device* d3d_device,
-            CudaD3D11Texture& target,
-            lfs::core::SplatData& splat,
-            const NavCamera& nav,
-            const CameraEntry* locked_cam,
-            int width,
-            int height,
-            const RenderSettings& settings,
-            std::string& error_out);
+  bool renderStandaloneSplat(
+      ID3D11Device* d3d_device,
+      CudaD3D11Texture& target,
+      const GaussianModel& splat,
+      const SkyboxSH* skybox,
+      const NavCamera& nav,
+      const CameraEntry* locked_cam,
+      int width,
+      int height,
+      const RenderSettings& settings,
+      std::string& error_out);
 
-        // Render initial or standalone PointCloud via CUDA z-buffer projection.
-        bool renderPointCloud(
-            ID3D11Device* d3d_device,
-            CudaD3D11Texture& target,
-            const lfs::core::PointCloud& pc,
-            const NavCamera& nav,
-            int width,
-            int height,
-            const RenderSettings& settings,
-            std::string& error_out,
-            const CameraEntry* locked_cam = nullptr);
+  bool renderPointCloud(
+      ID3D11Device* d3d_device,
+      CudaD3D11Texture& target,
+      std::span<const float> xyz,
+      std::span<const uint8_t> rgb,
+      const NavCamera& nav,
+      int width,
+      int height,
+      const RenderSettings& settings,
+      std::string& error_out,
+      const CameraEntry* locked_cam = nullptr);
 
-        // Render GT / Render / Depth / Normal / Error / Mask textures for ImageCompare.
-        // mask_show_mode: 0 = Dim excluded pixels, 1 = Unmarked raw RGB, 2 = Hide excluded pixels.
-        bool renderCameraCompare(
-            ID3D11Device* d3d_device,
-            CompareCapture& out,
-            lfs::core::Camera& gt_cam,
-            lfs::training::Trainer* trainer,
-            lfs::core::SplatData* standalone_splat,
-            const lfs::core::param::DatasetConfig& ds,
-            const lfs::core::param::OptimizationParameters& opt,
-            const lfs::training::LasPriorSidecar* prior_sidecar,
-            const RenderSettings& settings,
-            float error_gain,
-            int mask_show_mode,
-            bool apply_calib_warp,
-            bool reload_gt,
-            bool want_gt_depth,
-            bool want_gt_normal,
-            std::string& error_out);
+  // mask_show_mode: 0 = Dim excluded pixels, 1 = Unmarked raw RGB, 2 = Hide excluded pixels.
+  bool renderCameraCompare(
+      ID3D11Device* d3d_device,
+      CompareCapture& out,
+      const CameraFrameMeta& gt_cam,
+      int frame_idx,
+      int current_iter,
+      const Trainer* trainer,
+      const GaussianModel* standalone_splat,
+      const SkyboxSH* standalone_skybox,
+      const std::filesystem::path& supervision_pack_path,
+      const TrainConfig& cfg,
+      const RenderSettings& settings,
+      float error_gain,
+      int mask_show_mode,
+      bool reload_gt,
+      bool want_gt_depth,
+      bool want_gt_normal,
+      std::string& error_out);
 
-        // Re-tint GT, Render, Error, Depth, and Normal textures when mask display mode changes without re-rasterizing.
-        bool reapplyMaskOverlay(
-            ID3D11Device* d3d_device,
-            CompareCapture& cap,
-            int mask_show_mode,
-            float error_gain,
-            float depth_near,
-            float depth_far,
-            std::string& error_out);
+  bool reapplyMaskOverlay(
+      ID3D11Device* d3d_device,
+      CompareCapture& cap,
+      int mask_show_mode,
+      float error_gain,
+      float depth_near,
+      float depth_far,
+      std::string& error_out);
 
-        // Recompute Error Heatmap texture only when gain changes without re-rasterizing.
-        bool recomputeErrorHeatmap(
-            ID3D11Device* d3d_device,
-            CompareCapture& cap,
-            float error_gain,
-            int mask_show_mode,
-            std::string& error_out);
+  bool recomputeErrorHeatmap(
+      ID3D11Device* d3d_device,
+      CompareCapture& cap,
+      float error_gain,
+      int mask_show_mode,
+      std::string& error_out);
 
-        cudaStream_t stream() const noexcept { return viewer_stream_; }
+  cudaStream_t stream() const noexcept { return viewer_stream_; }
 
-    private:
-        bool renderSplatInternal(
-            ID3D11Device* d3d_device,
-            CudaD3D11Texture& target,
-            lfs::core::SplatData& model,
-            const lfs::training::Trainer* trainer,
-            const NavCamera& nav,
-            const CameraEntry* locked_cam,
-            int width,
-            int height,
-            const RenderSettings& settings,
-            std::string& error_out);
+ private:
+  bool renderSplatInternal(
+      ID3D11Device* d3d_device,
+      CudaD3D11Texture& target,
+      const GaussianModel& model,
+      const SkyboxSH* skybox,
+      const Trainer* trainer,
+      const NavCamera& nav,
+      const CameraEntry* locked_cam,
+      int width,
+      int height,
+      const RenderSettings& settings,
+      std::string& error_out);
 
-        lfs::core::Camera buildCamera(
-            const NavCamera& nav,
-            const CameraEntry* locked_cam,
-            int width,
-            int height,
-            const RenderSettings& settings) const;
+  CameraFrameMeta buildFrameMeta(
+      const NavCamera& nav,
+      const CameraEntry* locked_cam,
+      int width,
+      int height,
+      const RenderSettings& settings) const;
 
-        bool ensurePointCloudZBuffer(size_t hw);
-        bool ensurePointCloudCache(const lfs::core::PointCloud& pc, size_t hw);
-        bool renderSplatPointCloudInternal(
-            CudaD3D11Texture& target,
-            const lfs::core::SplatData& model,
-            const NavCamera& nav,
-            const CameraEntry* locked_cam,
-            int width,
-            int height,
-            const RenderSettings& settings,
-            std::string& error_out);
+  void ensureRenderBuffers(int width, int height);
+  bool ensurePointCloudZBuffer(size_t hw);
+  bool ensurePointCloudCache(std::span<const float> xyz, std::span<const uint8_t> rgb, size_t hw);
 
-        cudaStream_t viewer_stream_ = nullptr;
-        lfs::core::Tensor bg_color_;
-        lfs::core::Tensor bg_image_;
-        lfs::training::BackgroundSH::SkyboxSnapshotGpuCache skybox_cache_;
-        std::array<float, 3> cached_bg_rgb_{-1.0f, -1.0f, -1.0f};
+  bool renderSplatPointCloudInternal(
+      CudaD3D11Texture& target,
+      const GaussianModel& model,
+      const NavCamera& nav,
+      const CameraEntry* locked_cam,
+      int width,
+      int height,
+      const RenderSettings& settings,
+      std::string& error_out);
 
-        unsigned long long* d_pc_zbuffer_ = nullptr;
-        size_t pc_zbuffer_pixels_ = 0;
+  cudaStream_t viewer_stream_ = nullptr;
+  PhaseArena arena_;
+  NvJpegDecoder jpeg_decoder_;
+  DiffuseEvaluator evaluator_;
 
-        // Cached GPU copy of point cloud for fast viewport orbit without repeated H2D copies.
-        const lfs::core::PointCloud* cached_pc_ptr_ = nullptr;
-        int64_t cached_pc_size_ = 0;
-        lfs::core::Tensor cached_pc_means_cuda_;
-        lfs::core::Tensor cached_pc_colors_cuda_;
-    };
+  int render_w_ = 0;
+  int render_h_ = 0;
+  GpuBuffer<float> raw_rgb_buf_;
+  GpuBuffer<float> corrected_rgb_buf_;
+  GpuBuffer<float> alpha_buf_;
+  GpuBuffer<float> depth_buf_;
+  GpuBuffer<float> normal_buf_;
+  GpuBuffer<float> bg_rgb_buf_;
 
-} // namespace lfs::gui
+  unsigned long long* d_pc_zbuffer_ = nullptr;
+  size_t pc_zbuffer_pixels_ = 0;
+
+  const float* cached_pc_ptr_ = nullptr;
+  size_t cached_pc_count_ = 0;
+  GpuBuffer<float> cached_pc_means_cuda_;
+  GpuBuffer<uint8_t> cached_pc_colors_cuda_;
+};
+
+}  // namespace geosun::splat::gui

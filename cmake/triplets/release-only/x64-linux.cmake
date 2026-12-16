@@ -1,3 +1,4 @@
+# Copyright (c) 2026 Geosun. All rights reserved.
 # Native x64-linux linkage, with one dependency configuration.
 # Keep this recipe identical for Release and RelWithDebInfo consumers.
 set(VCPKG_TARGET_ARCHITECTURE x64)

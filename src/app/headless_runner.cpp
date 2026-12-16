@@ -1,512 +1,538 @@
-/* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
- *
- * SPDX-License-Identifier: GPL-3.0-or-later */
+/* Copyright (c) 2026 Geosun. All rights reserved. */
 
 #include "app/headless_runner.hpp"
 
 #include "app/headless_run_coordinator.hpp"
 #include "app/runtime_context.hpp"
-#include "core/error.hpp"
-#include "core/logger.hpp"
-#include "core/path_utils.hpp"
-#include "core/scene.hpp"
-#include "core/splat_data.hpp"
-#include "core/tensor.hpp"
-#include "git_version.h"
-#include "io/loader.hpp"
+#include "base/log.hpp"
+#include "base/platform.hpp"
+#include "engine/trainer.hpp"
+#include "io/checkpoint_io.hpp"
+#include "io/frame_prefetcher.hpp"
+#include "io/ply_io.hpp"
+#include "io/sog_io.hpp"
+#include "model/gaussian_model.hpp"
 #include "product_identity.hpp"
-#include "training/dataset.hpp"
-#include "training/metrics/metrics.hpp"
-#include "training/trainer.hpp"
-#include "training/training_cropbox_mask.hpp"
-#include "training/training_setup.hpp"
 
+#include <cuda_runtime.h>
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
 #include <atomic>
-#include <cctype>
 #include <chrono>
+#include <cmath>
+#include <filesystem>
 #include <fstream>
-#include <memory>
 #include <mutex>
 #include <string>
 #include <string_view>
-#include <utility>
+#include <vector>
 
-namespace lfs::app {
+namespace geosun::splat::app {
+namespace {
 
-    namespace {
+class ProgressReporter {
+ public:
+  explicit ProgressReporter(std::filesystem::path path) : path_(std::move(path)) {}
 
-        class ProgressReporter {
-        public:
-            explicit ProgressReporter(std::filesystem::path path) : path_(std::move(path)) {}
-
-            void emit(const nlohmann::json& payload) {
-                if (path_.empty()) {
-                    return;
-                }
-                std::lock_guard<std::mutex> lock(mutex_);
-                if (!dir_created_) {
-                    std::error_code ec;
-                    if (const auto parent = path_.parent_path(); !parent.empty()) {
-                        lfs::core::native_fs::create_directories(parent, ec);
-                    }
-                    dir_created_ = true;
-                }
-                std::ofstream out(path_, std::ios::app | std::ios::binary);
-                if (!out) {
-                    return;
-                }
-                const std::string line =
-                    payload.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace) + "\n";
-                out.write(line.data(), static_cast<std::streamsize>(line.size()));
-                out.flush();
-            }
-
-            void emit_throttled_progress(const int iter, const int total_iters) {
-                if (path_.empty()) {
-                    return;
-                }
-                const auto now = std::chrono::steady_clock::now();
-                const bool force = (iter <= 1 || iter >= total_iters);
-                if (!force && (now - last_progress_at_) < std::chrono::milliseconds(250)) {
-                    return;
-                }
-                last_progress_at_ = now;
-                emit({
-                    {"type", "progress"},
-                    {"stage", "training"},
-                    {"current_iteration", iter},
-                    {"total_iterations", total_iters},
-                });
-            }
-
-        private:
-            std::filesystem::path path_;
-            std::mutex mutex_;
-            bool dir_created_ = false;
-            std::chrono::steady_clock::time_point last_progress_at_{};
-        };
-
-        [[nodiscard]] const char* format_name(const lfs::core::param::OutputFormat fmt) noexcept {
-            switch (fmt) {
-            case lfs::core::param::OutputFormat::PLY: return "ply";
-            case lfs::core::param::OutputFormat::SOG: return "sog";
-            default: return "other";
-            }
-        }
-
-#ifdef GSPLAT_DELIVERY_MODE
-        [[nodiscard]] std::string classify_delivery_init_error(
-            const std::string_view base_msg,
-            const std::string_view detail) {
-            std::string lower;
-            lower.reserve(detail.size());
-            for (const unsigned char c : detail) {
-                lower.push_back(static_cast<char>(std::tolower(c)));
-            }
-            if (lower.find("out of memory") != std::string::npos ||
-                lower.find("memoryallocation") != std::string::npos ||
-                lower.find("cuda error: memory") != std::string::npos) {
-                return std::string(base_msg) + " (insufficient GPU memory)";
-            }
-            if (lower.find("corrupt") != std::string::npos ||
-                lower.find("checksum") != std::string::npos ||
-                lower.find("invalid dataset") != std::string::npos ||
-                lower.find("invalid magic") != std::string::npos) {
-                return std::string(base_msg) + " (invalid or corrupt dataset)";
-            }
-            if (lower.find("missing") != std::string::npos ||
-                lower.find("not found") != std::string::npos ||
-                lower.find("cannot open") != std::string::npos ||
-                lower.find("does not exist") != std::string::npos) {
-                return std::string(base_msg) + " (missing required file)";
-            }
-            return std::string(base_msg);
-        }
-#endif
-
-    } // namespace
-
-    int run_headless_training(
-        std::unique_ptr<lfs::core::param::TrainingParameters> params,
-        const int min_sm) {
-        if (!params || params->dataset.data_path.empty()) {
-            LOG_ERROR("Training requires --data-path");
-            return 1;
-        }
-        params->optimization.headless = true;
-        ProgressReporter progress(params->progress_file);
-
-#ifdef GSPLAT_DELIVERY_MODE
-        LOG_DELIVERY("{} started", GSPLAT_PRODUCT_NAME);
-#else
-        LOG_INFO("{} {} ({})", GSPLAT_PRODUCT_NAME, GIT_TAGGED_VERSION, GIT_COMMIT_HASH_SHORT);
-        if (!params->optimization.config_file.empty()) {
-            LOG_INFO("Using training config: {}", params->optimization.config_file);
-        }
-#endif
-        apply_process_tuning();
-        if (const auto gpu = preflight_gpu(min_sm, params->gpu_device); !gpu.ok) {
-            progress.emit({{"type", "failed"}, {"stage", "loading"}, {"error", gpu.error}});
-            teardown_and_exit(1, false);
-        }
-
-        install_image_loader(params->dataset.loading_params.use_cpu_memory);
-        initialize_training_runtime();
-
-        HeadlessRunCoordinator coordinator(params->cancel_event_name);
-        progress.emit({{"type", "stage"}, {"stage", "loading"}});
-
-        // Scene and trainer stay alive until flush_and_exit so CUDA allocations
-        // are torn down explicitly through teardown_and_exit().
-#ifdef GSPLAT_DELIVERY_MODE
-        LOG_DELIVERY("Loading scene");
-#endif
-        lfs::core::Scene scene;
-        if (const auto result = lfs::training::loadTrainingDataIntoScene(*params, scene); !result) {
-#ifdef GSPLAT_DELIVERY_MODE
-            const std::string err_msg = classify_delivery_init_error("Failed to load scene", result.error());
-            LOG_ERROR("{}", err_msg);
-            progress.emit({{"type", "failed"}, {"stage", "loading"}, {"error", err_msg}});
-#else
-            LOG_ERROR("Failed to load training data: {}", result.error());
-            progress.emit({{"type", "failed"}, {"stage", "loading"}, {"error", result.error()}});
-#endif
-            teardown_and_exit(1, false);
-        }
-        if (coordinator.interrupted()) {
-#ifdef GSPLAT_DELIVERY_MODE
-            LOG_DELIVERY("Cancelled during loading");
-#else
-            LOG_INFO("Training cancelled during scene loading");
-#endif
-            progress.emit({
-                {"type", "cancelled"},
-                {"stage", "loading"},
-                {"current_iteration", 0},
-                {"total_iterations", params->optimization.iterations},
-            });
-            teardown_and_exit(coordinator.interrupted_exit_code(), true);
-        }
-        if (const auto result = lfs::training::initializeTrainingModel(*params, scene); !result) {
-#ifdef GSPLAT_DELIVERY_MODE
-            const std::string err_msg = classify_delivery_init_error("Failed to initialize scene", result.error());
-            LOG_ERROR("{}", err_msg);
-            progress.emit({{"type", "failed"}, {"stage", "loading"}, {"error", err_msg}});
-#else
-            LOG_ERROR("Failed to initialize model: {}", result.error());
-            progress.emit({{"type", "failed"}, {"stage", "loading"}, {"error", result.error()}});
-#endif
-            teardown_and_exit(1, false);
-        }
-        if (coordinator.interrupted()) {
-#ifdef GSPLAT_DELIVERY_MODE
-            LOG_DELIVERY("Cancelled during initialization");
-#else
-            LOG_INFO("Training cancelled during model initialization");
-#endif
-            progress.emit({
-                {"type", "cancelled"},
-                {"stage", "loading"},
-                {"current_iteration", 0},
-                {"total_iterations", params->optimization.iterations},
-            });
-            teardown_and_exit(coordinator.interrupted_exit_code(), true);
-        }
-
-        auto trainer = std::make_unique<lfs::training::Trainer>(scene);
-        if (const auto result = trainer->initialize(*params); !result) {
-#ifdef GSPLAT_DELIVERY_MODE
-            const std::string err_msg = classify_delivery_init_error("Failed to initialize trainer", result.error());
-            LOG_ERROR("{}", err_msg);
-            progress.emit({{"type", "failed"}, {"stage", "loading"}, {"error", err_msg}});
-#else
-            LOG_ERROR("Failed to initialize trainer: {}", result.error());
-            progress.emit({{"type", "failed"}, {"stage", "loading"}, {"error", result.error()}});
-#endif
-            trainer->shutdown();
-            static_cast<void>(trainer.release());
-            teardown_and_exit(1, false);
-        }
-        configure_lpips_preparer(*trainer, *params);
-        lfs::core::Tensor::trim_memory_pool();
-
-#ifdef GSPLAT_DELIVERY_MODE
-        std::atomic<int> last_logged_bucket{-1};
-        trainer->set_progress_callback([&progress, &last_logged_bucket](const int iter, const int total_iters) {
-            progress.emit_throttled_progress(iter, total_iters);
-            if (total_iters > 0) {
-                const int pct = std::clamp(
-                    static_cast<int>((static_cast<long long>(iter) * 100LL) / total_iters),
-                    0, 100);
-                const int bucket = pct / 10;
-                int prev = last_logged_bucket.load(std::memory_order_relaxed);
-                while (bucket > prev &&
-                       !last_logged_bucket.compare_exchange_weak(prev, bucket, std::memory_order_relaxed)) {
-                }
-                if (bucket > prev) {
-                    LOG_DELIVERY("Progress: {}% ({}/{})", bucket * 10, iter, total_iters);
-                }
-            }
-        });
-        LOG_DELIVERY("Training started ({} iterations)", trainer->get_total_iterations());
-#else
-        trainer->set_progress_callback([&progress](const int iter, const int total_iters) {
-            progress.emit_throttled_progress(iter, total_iters);
-        });
-#endif
-        progress.emit({
-            {"type", "stage"},
-            {"stage", "training"},
-            {"current_iteration", trainer->get_current_iteration()},
-            {"total_iterations", trainer->get_total_iterations()},
-        });
-
-        if (const auto result = trainer->train(coordinator.stop_token()); !result) {
-#ifdef GSPLAT_DELIVERY_MODE
-            const std::string user_msg(result.error().user_message());
-            const std::string& err_msg = user_msg.empty() ? std::string("Training failed") : user_msg;
-            LOG_ERROR("{}", err_msg);
-#else
-            const std::string err_msg = lfs::format_for_developer(result.error());
-            LOG_ERROR("Training error: {}", err_msg);
-#endif
-            progress.emit({{"type", "failed"}, {"stage", "training"}, {"error", err_msg}});
-            trainer->shutdown();
-            static_cast<void>(trainer.release());
-            teardown_and_exit(1, false);
-        }
-
-        if (coordinator.interrupted() && params->skip_export_on_cancel) {
-            const int cur_iter = trainer->get_current_iteration();
-            const int total_iters = trainer->get_total_iterations();
-#ifdef GSPLAT_DELIVERY_MODE
-            LOG_DELIVERY("Cancelled ({}/{})", cur_iter, total_iters);
-#else
-            LOG_INFO("Training cancelled at iteration {}/{}; skipping final export", cur_iter, total_iters);
-#endif
-            progress.emit({
-                {"type", "cancelled"},
-                {"stage", "training"},
-                {"current_iteration", cur_iter},
-                {"total_iterations", total_iters},
-            });
-            trainer->shutdown();
-            static_cast<void>(trainer.release());
-            teardown_and_exit(coordinator.interrupted_exit_code(), true);
-        }
-
-        const int cur_export_iter = trainer->get_current_iteration();
-        const int total_export_iters = trainer->get_total_iterations();
-        progress.emit({
-            {"type", "stage"},
-            {"stage", "exporting"},
-            {"current_iteration", cur_export_iter},
-            {"total_iterations", total_export_iters},
-        });
-        lfs::training::ExportFinalSummary export_summary;
-        const auto exported = lfs::training::export_final_splats(
-            *trainer, *params, &export_summary, coordinator.stop_token());
-        trainer->shutdown();
-        static_cast<void>(trainer.release());
-        if (!exported) {
-            if (coordinator.interrupted()) {
-#ifdef GSPLAT_DELIVERY_MODE
-                LOG_DELIVERY("Cancelled during export ({}/{})", cur_export_iter, total_export_iters);
-#else
-                LOG_INFO("Export cancelled at iteration {}/{}", cur_export_iter, total_export_iters);
-#endif
-                progress.emit({
-                    {"type", "cancelled"},
-                    {"stage", "exporting"},
-                    {"current_iteration", cur_export_iter},
-                    {"total_iterations", total_export_iters},
-                });
-                teardown_and_exit(coordinator.interrupted_exit_code(), true);
-            }
-#ifdef GSPLAT_DELIVERY_MODE
-            const std::string user_msg(exported.error().user_message());
-            const std::string& err_msg = user_msg.empty() ? std::string("Export failed") : user_msg;
-#else
-            const std::string err_msg = lfs::format_for_developer(exported.error());
-#endif
-            LOG_ERROR("{}", err_msg);
-            progress.emit({{"type", "failed"}, {"stage", "exporting"}, {"error", err_msg}});
-            teardown_and_exit(1, false);
-        }
-#ifdef GSPLAT_DELIVERY_MODE
-        LOG_DELIVERY("Completed ({} files exported)", export_summary.files.size());
-#endif
-
-        nlohmann::json files_json = nlohmann::json::array();
-        for (const auto& f : export_summary.files) {
-            files_json.push_back({
-                {"format", format_name(f.format)},
-                {"with_background", f.with_background},
-                {"path", lfs::core::path_to_utf8(f.path)},
-                {"gaussians", f.gaussian_count},
-            });
-        }
-        progress.emit({
-            {"type", "completed"},
-            {"completed_iterations", export_summary.completed_iterations},
-            {"has_background", export_summary.has_background},
-            {"files", std::move(files_json)},
-        });
-
-        teardown_and_exit(coordinator.interrupted() ? coordinator.interrupted_exit_code() : 0, true);
+  void emit(const nlohmann::json& payload) {
+    if (path_.empty()) return;
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!dir_created_) {
+      std::error_code ec;
+      if (const auto parent = path_.parent_path(); !parent.empty()) {
+        std::filesystem::create_directories(parent, ec);
+      }
+      dir_created_ = true;
     }
+    std::ofstream out(path_, std::ios::app | std::ios::binary);
+    if (!out) return;
+    const std::string line =
+        payload.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace) + "\n";
+    out.write(line.data(), static_cast<std::streamsize>(line.size()));
+    out.flush();
+  }
+
+  void emit_throttled_progress(int iter, int total_iters) {
+    if (path_.empty()) return;
+    const auto now = std::chrono::steady_clock::now();
+    const bool force = (iter <= 1 || iter >= total_iters);
+    if (!force && (now - last_progress_at_) < std::chrono::milliseconds(250)) {
+      return;
+    }
+    last_progress_at_ = now;
+    emit({
+        {"type", "progress"},
+        {"stage", "training"},
+        {"current_iteration", iter},
+        {"total_iterations", total_iters},
+    });
+  }
+
+ private:
+  std::filesystem::path path_;
+  std::mutex mutex_;
+  bool dir_created_ = false;
+  std::chrono::steady_clock::time_point last_progress_at_{};
+};
+
+const char* export_format_name(ExportFormat fmt) noexcept {
+  return (fmt == ExportFormat::SOG) ? "sog" : "ply";
+}
+
+std::string sanitize_stem(std::string s) {
+  if (s.empty()) return "splats";
+  for (char& c : s) {
+    if (c == '\\' || c == '/' || c == ':' || c == '*' ||
+        c == '?' || c == '"' || c == '<' || c == '>' || c == '|') {
+      c = '_';
+    }
+  }
+  return s;
+}
+
+bool has_extension_ci(const std::filesystem::path& p, std::string_view ext) {
+  std::string s = path_to_utf8(p.extension());
+  for (char& c : s) {
+    c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  }
+  return s == ext;
+}
+
+}  // namespace
+
+int run_headless_training(const ParsedCli& cli, int min_sm) {
+  if (cli.data_path.empty()) {
+    log::error("Training requires --data-path");
+    return 1;
+  }
+
+  ProgressReporter progress(cli.progress_file);
+
+#ifdef GSPLAT_DELIVERY_MODE
+  log::delivery("{} started", GSPLAT_PRODUCT_NAME);
+#else
+  log::info("{} started (headless)", GSPLAT_PRODUCT_NAME);
+  if (!cli.config_path.empty()) {
+    log::info("Config override: {}", path_to_utf8(cli.config_path));
+  }
+#endif
+
+  apply_process_tuning();
+  const auto gpu = preflight_gpu(min_sm, cli.gpu_device);
+  if (!gpu.ok) {
+    log::error("{}", gpu.error);
+    progress.emit({{"type", "failed"}, {"stage", "loading"}, {"error", gpu.error}});
+    log::flush();
+    return 1;
+  }
+
+  HeadlessRunCoordinator coordinator(cli.cancel_event_name);
+  progress.emit({{"type", "stage"}, {"stage", "loading"}});
+#ifdef GSPLAT_DELIVERY_MODE
+  log::delivery("Loading scene");
+#endif
+
+  auto loaded_res = load_scene_bundle_and_dataset(
+      cli.data_path, cli.config_path, cli.overrides,
+      gpu.total_mem_bytes, gpu.free_mem_bytes);
+  if (!loaded_res) {
+    log::error("Failed to load scene: {}", loaded_res.error());
+    progress.emit({{"type", "failed"}, {"stage", "loading"}, {"error", loaded_res.error()}});
+    log::flush();
+    return 1;
+  }
+  auto loaded = std::move(*loaded_res);
+
+  if (coordinator.interrupted()) {
+    progress.emit({
+        {"type", "cancelled"},
+        {"stage", "loading"},
+        {"current_iteration", 0},
+        {"total_iterations", loaded.config.iterations},
+    });
+    log::flush();
+    return coordinator.interrupted_exit_code();
+  }
+
+  log::info("Scene policy: views={} (train_eval_every={}, eval_all={}), iters={}, max_cap={}, resize={}x, skybox={}, cropbox={}",
+            loaded.dataset.frames.size(),
+            loaded.config.test_every,
+            loaded.config.eval_all ? "true" : "false",
+            loaded.config.iterations,
+            loaded.config.max_cap,
+            loaded.config.resize_factor,
+            (loaded.config.use_skybox && !loaded.locked_closed_black) ? "active" : "closed",
+            loaded.cropbox.enabled ? "on" : "off");
+
+  GaussianModel initial_model;
+  initial_model.init_from_points(
+      loaded.dataset.points_xyz, loaded.dataset.points_rgb,
+      loaded.config.sb_lobes, 0.35f);
+
+  FramePrefetcher prefetcher;
+  PrefetcherOptions pf_opts{};
+  pf_opts.resize_factor = loaded.config.resize_factor;
+  pf_opts.max_width = loaded.config.max_width;
+  std::string pf_err;
+  if (!prefetcher.init(loaded.dataset.frames, loaded.supervision_pack_path, pf_opts, pf_err)) {
+    log::error("Failed to initialize frame prefetcher: {}", pf_err);
+    progress.emit({{"type", "failed"}, {"stage", "loading"}, {"error", pf_err}});
+    log::flush();
+    return 1;
+  }
+
+  Trainer trainer;
+  if (auto st = trainer.init(loaded.config, loaded.cropbox, std::move(loaded.dataset.frames),
+                             std::move(initial_model), loaded.locked_closed_black);
+      !st) {
+    log::error("Failed to initialize trainer: {}", st.error());
+    progress.emit({{"type", "failed"}, {"stage", "loading"}, {"error", st.error()}});
+    prefetcher.close();
+    log::flush();
+    return 1;
+  }
+
+  if (coordinator.interrupted()) {
+    progress.emit({
+        {"type", "cancelled"},
+        {"stage", "loading"},
+        {"current_iteration", 0},
+        {"total_iterations", loaded.config.iterations},
+    });
+    prefetcher.close();
+    log::flush();
+    return coordinator.interrupted_exit_code();
+  }
+
+  const int total_iters = loaded.config.iterations;
+  progress.emit({
+      {"type", "stage"},
+      {"stage", "training"},
+      {"current_iteration", 0},
+      {"total_iterations", total_iters},
+  });
+#ifdef GSPLAT_DELIVERY_MODE
+  log::delivery("Training started ({} iterations)", total_iters);
+#endif
+
+  const auto train_start = std::chrono::steady_clock::now();
+  std::atomic<int> completed_iters{0};
+  std::atomic<int> last_logged_bucket{-1};
+  std::atomic<bool> nan_detected{false};
+  std::string nan_error;
+  float last_loss = 0.0f;
+
+  TrainCallbacks callbacks{};
+  callbacks.should_stop = [&]() -> bool {
+    return coordinator.interrupted() || nan_detected.load(std::memory_order_acquire);
+  };
+  callbacks.on_step = [&](const TrainStepMetrics& m) {
+    const int cur = m.iter + 1;
+    completed_iters.store(cur, std::memory_order_release);
+    last_loss = m.total_loss;
+
+    if (!std::isfinite(m.total_loss)) {
+      nan_error = std::format("Non-finite total loss at iteration {}", cur);
+      nan_detected.store(true, std::memory_order_release);
+      return;
+    }
+
+    progress.emit_throttled_progress(cur, total_iters);
+
+    if (total_iters > 0) {
+      const int pct = std::clamp(
+          static_cast<int>((static_cast<long long>(cur) * 100LL) / total_iters), 0, 100);
+      const int bucket = pct / 10;
+      int prev = last_logged_bucket.load(std::memory_order_relaxed);
+      while (bucket > prev &&
+             !last_logged_bucket.compare_exchange_weak(prev, bucket, std::memory_order_relaxed)) {
+      }
+      if (bucket > prev) {
+#ifdef GSPLAT_DELIVERY_MODE
+        log::delivery("Progress: {}% ({}/{})", bucket * 10, cur, total_iters);
+#else
+        log::info("Iter {}/{} ({}%) | loss={:.4f} (photo={:.4f}, depth={:.4f}, norm={:.4f}) | splats={}",
+                  cur, total_iters, bucket * 10,
+                  m.total_loss, m.photometric_loss, m.depth_loss, m.normal_loss,
+                  m.active_splats);
+#endif
+      }
+    }
+  };
+
+  if (cli.enable_eval) {
+    callbacks.on_eval = [](int iter, const EvalSummary& ev) {
+      log::info("Eval @ iter {}: views={}, PSNR={:.4f} dB, SSIM={:.4f}, L1={:.4f}",
+                iter, ev.num_views, ev.mean_psnr, ev.mean_ssim, ev.mean_l1);
+    };
+  }
+
+  const int eval_interval = cli.enable_eval ? cli.eval_interval : 0;
+  auto run_res = trainer.run(prefetcher, callbacks, eval_interval, nullptr, cli.enable_eval);
+  [[maybe_unused]] const double train_seconds = std::chrono::duration<double>(
+      std::chrono::steady_clock::now() - train_start).count();
+
+  if (nan_detected.load(std::memory_order_acquire)) {
+    log::error("{}", nan_error);
+    progress.emit({{"type", "failed"}, {"stage", "training"}, {"error", nan_error}});
+    prefetcher.close();
+    log::flush();
+    return 1;
+  }
+  if (!run_res) {
+    log::error("Training failed: {}", run_res.error());
+    progress.emit({{"type", "failed"}, {"stage", "training"}, {"error", run_res.error()}});
+    prefetcher.close();
+    log::flush();
+    return 1;
+  }
+  GSPLAT_CUDA_CHECK(cudaDeviceSynchronize());
+
+  const int final_iters = completed_iters.load(std::memory_order_acquire);
+  if (coordinator.interrupted() && cli.skip_export_on_cancel) {
+#ifdef GSPLAT_DELIVERY_MODE
+    log::delivery("Cancelled ({}/{})", final_iters, total_iters);
+#else
+    log::info("Training cancelled at {}/{}; skipping export", final_iters, total_iters);
+#endif
+    progress.emit({
+        {"type", "cancelled"},
+        {"stage", "training"},
+        {"current_iteration", final_iters},
+        {"total_iterations", total_iters},
+    });
+    prefetcher.close();
+    log::flush();
+    return coordinator.interrupted_exit_code();
+  }
+
+  if (cli.enable_eval) {
+    log::info("Final Diffuse Eval: views={}, PSNR={:.4f} dB, SSIM={:.4f}, L1={:.4f}",
+              run_res->num_views, run_res->mean_psnr, run_res->mean_ssim, run_res->mean_l1);
+  }
+
+  progress.emit({
+      {"type", "stage"},
+      {"stage", "exporting"},
+      {"current_iteration", final_iters},
+      {"total_iterations", total_iters},
+  });
+
+  std::error_code dir_ec;
+  std::filesystem::create_directories(cli.output_path, dir_ec);
+  if (dir_ec) {
+    const std::string err = "Failed to create output directory: " + path_to_utf8(cli.output_path);
+    log::error("{}", err);
+    progress.emit({{"type", "failed"}, {"stage", "exporting"}, {"error", err}});
+    prefetcher.close();
+    log::flush();
+    return 1;
+  }
+
+  const std::string stem = sanitize_stem(cli.output_name);
+  const bool has_background = loaded.config.use_skybox && !trainer.skybox().locked_closed_black;
+  const uint64_t fg_count = static_cast<uint64_t>(trainer.model().active_count());
+  const uint64_t bg_shell_count = has_background ? uint64_t{32 * 64} : uint64_t{0};
+  const uint64_t bg_count = fg_count + bg_shell_count;
+
+  nlohmann::json files_json = nlohmann::json::array();
+  for (const ExportFormat fmt : cli.export_formats) {
+    const std::string ext = (fmt == ExportFormat::SOG) ? ".sog" : ".ply";
+    const std::filesystem::path fg_path = cli.output_path / utf8_to_path(stem + ext);
+    Status exp_st = (fmt == ExportFormat::SOG)
+                        ? write_sog(fg_path, trainer.model())
+                        : write_splat_ply(fg_path, trainer.model(), loaded.config.sb_strip_on_export);
+    if (!exp_st) {
+      log::error("Export failed ({}): {}", path_to_utf8(fg_path), exp_st.error());
+      progress.emit({{"type", "failed"}, {"stage", "exporting"}, {"error", exp_st.error()}});
+      prefetcher.close();
+      log::flush();
+      return 1;
+    }
+    files_json.push_back({
+        {"format", export_format_name(fmt)},
+        {"with_background", false},
+        {"path", path_to_utf8(fg_path)},
+        {"gaussians", fg_count},
+    });
+
+    if (cli.export_background_variants && has_background) {
+      const std::filesystem::path bg_path =
+          cli.output_path / utf8_to_path(stem + "_with_background" + ext);
+      Status bg_st = (fmt == ExportFormat::SOG)
+                         ? write_sog_with_background(bg_path, trainer.model(), trainer.skybox())
+                         : write_splat_ply_with_background(bg_path, trainer.model(), trainer.skybox());
+      if (!bg_st) {
+        log::error("Background export failed ({}): {}", path_to_utf8(bg_path), bg_st.error());
+        progress.emit({{"type", "failed"}, {"stage", "exporting"}, {"error", bg_st.error()}});
+        prefetcher.close();
+        log::flush();
+        return 1;
+      }
+      files_json.push_back({
+          {"format", export_format_name(fmt)},
+          {"with_background", true},
+          {"path", path_to_utf8(bg_path)},
+          {"gaussians", bg_count},
+      });
+    }
+  }
 
 #ifndef GSPLAT_DELIVERY_MODE
-    int run_headless_eval_only(
-        std::unique_ptr<lfs::core::param::TrainingParameters> params,
-        const int min_sm) {
-        if (!params || params->dataset.data_path.empty() || params->eval_only_model_path.empty()) {
-            LOG_ERROR("Offline evaluation requires --data-path and --eval-only");
-            return 1;
-        }
-        if (params->dataset.output_path.empty()) {
-            LOG_ERROR("Offline evaluation requires --output-path");
-            return 1;
-        }
-        params->optimization.headless = true;
-        params->optimization.enable_eval = true;
-
-        LOG_INFO("{} {} ({}) [eval-only]", GSPLAT_PRODUCT_NAME, GIT_TAGGED_VERSION, GIT_COMMIT_HASH_SHORT);
-        LOG_INFO("Model: {}", lfs::core::path_to_utf8(params->eval_only_model_path));
-        LOG_INFO("Dataset: {}", lfs::core::path_to_utf8(params->dataset.data_path));
-
-        apply_process_tuning();
-        if (const auto gpu = preflight_gpu(min_sm, params->gpu_device); !gpu.ok) {
-            teardown_and_exit(1, false);
-        }
-
-        install_image_loader(params->dataset.loading_params.use_cpu_memory);
-        initialize_training_runtime();
-
-        lfs::core::Scene scene;
-        if (const auto result = lfs::training::loadTrainingDataIntoScene(*params, scene); !result) {
-            LOG_ERROR("Failed to load evaluation dataset: {}", result.error());
-            teardown_and_exit(1, false);
-        }
-
-        auto cameras = scene.getActiveCameras();
-        std::erase_if(cameras, [](const auto& cam) { return !cam || !cam->has_image(); });
-        std::vector<std::shared_ptr<lfs::core::Camera>> eval_cameras;
-        eval_cameras.reserve(cameras.size());
-        for (const auto& cam : cameras) {
-            if (params->optimization.eval_all || cam->split() == lfs::core::CameraSplit::Eval) {
-                eval_cameras.push_back(cam);
-            }
-        }
-        if (eval_cameras.empty()) {
-            LOG_ERROR("No evaluation cameras selected (check --eval-all / --val-list / --test-every)");
-            teardown_and_exit(1, false);
-        }
-        LOG_INFO("Offline evaluation cameras: {} / {}", eval_cameras.size(), cameras.size());
-
-        if (const auto rs = lfs::training::attach_rolling_shutter_from_dataset(
-                params->dataset.data_path, params->optimization.undistort, eval_cameras);
-            !rs) {
-            LOG_ERROR("Failed to attach rolling shutter metadata: {}", rs.error());
-            teardown_and_exit(1, false);
-        }
-
-        auto model_loader = lfs::io::Loader::create();
-        auto loaded_model = model_loader->load(params->eval_only_model_path);
-        if (!loaded_model) {
-            LOG_ERROR("Failed to load model '{}': {}",
-                      lfs::core::path_to_utf8(params->eval_only_model_path),
-                      loaded_model.error().format());
-            teardown_and_exit(1, false);
-        }
-        auto* splat_ptr = std::get_if<std::shared_ptr<lfs::core::SplatData>>(&loaded_model->data);
-        if (!splat_ptr || !*splat_ptr || (*splat_ptr)->size() == 0) {
-            LOG_ERROR("Loaded file '{}' is not a non-empty splat model",
-                      lfs::core::path_to_utf8(params->eval_only_model_path));
-            teardown_and_exit(1, false);
-        }
-
-        auto model_owned = ((*splat_ptr)->means_raw().device() == lfs::core::Device::CUDA)
-                               ? std::make_unique<lfs::core::SplatData>(std::move(**splat_ptr))
-                               : std::make_unique<lfs::core::SplatData>((*splat_ptr)->to(lfs::core::Device::CUDA));
-        const auto model_id = scene.addSplat("eval_model", std::move(model_owned));
-        if (model_id == lfs::core::NULL_NODE) {
-            LOG_ERROR("Failed to register evaluation model in scene");
-            teardown_and_exit(1, false);
-        }
-        scene.setTrainingModelNode(model_id);
-        if (params->cropbox.has_value()) {
-            if (const auto applied = lfs::training::applyTrainingCropBox(*params, scene); !applied) {
-                LOG_WARN("CropBox skipped during eval-only health check: {}", applied.error().user_message());
-            }
-        }
-        const auto* eval_splat = scene.getTrainingModel();
-        if (!eval_splat) {
-            LOG_ERROR("Evaluation model unavailable from scene");
-            teardown_and_exit(1, false);
-        }
-
-        const auto crop_geom = lfs::training::resolve_training_cropbox_geom(scene);
-        lfs::training::write_splat_model_health(
-            *eval_splat,
-            crop_geom,
-            params->dataset.output_path / "model_health.json",
-            0,
-            "eval_only");
-
-        lfs::training::DatasetConfig ds_cfg;
-        ds_cfg.resize_factor = params->dataset.resize_factor;
-        ds_cfg.max_width = params->dataset.max_width;
-        ds_cfg.test_every = params->dataset.test_every;
-        auto val_dataset = std::make_shared<lfs::training::CameraDataset>(
-            std::move(eval_cameras), ds_cfg, lfs::training::CameraDataset::Split::ALL);
-
-        lfs::training::MetricsEvaluator evaluator(*params);
-        evaluator.set_lpips_weights_preparer(make_lpips_weights_preparer());
-        const glm::vec3 origin = scene.getTrainingDataOrigin();
-        evaluator.set_training_origin({origin.x, origin.y, origin.z});
-
-        lfs::core::Camera::NormalPriorDecode normal_decode{};
-        switch (params->optimization.normal_loss_space) {
-        case lfs::core::param::NormalLossSpace::CameraOpenGL:
-            normal_decode.flip_yz = true;
-            break;
-        case lfs::core::param::NormalLossSpace::World:
-            normal_decode.world_space = true;
-            break;
-        case lfs::core::param::NormalLossSpace::Auto:
-        case lfs::core::param::NormalLossSpace::CameraOpenCV:
-            break;
-        }
-        evaluator.set_normal_prior_decode(normal_decode);
-
-        if (!params->optimization.eval_mask.empty()) {
-            auto installed = evaluator.install_eval_mask_source({origin.x, origin.y, origin.z});
-            if (!installed) {
-                LOG_ERROR("Failed to install eval mask: {}", installed.error().user_message());
-                teardown_and_exit(1, false);
-            }
-        }
-
-        const auto& bg_c = params->optimization.bg_color;
-        auto background = lfs::core::Tensor::from_vector(
-            std::vector<float>{bg_c[0], bg_c[1], bg_c[2]},
-            lfs::core::TensorShape({3}),
-            lfs::core::Device::CUDA);
-        auto image_loader = lfs::training::make_eval_image_loader(*params);
-        const auto metrics = evaluator.evaluate(0, *eval_splat, val_dataset, background, image_loader.get());
-        evaluator.save_report();
-
-        if (!metrics.valid || metrics.cancelled) {
-            LOG_ERROR("Offline evaluation produced no valid metrics");
-            teardown_and_exit(1, false);
-        }
-        LOG_INFO("Offline evaluation result: {}", metrics.to_string());
-        teardown_and_exit(0, true);
+  if (cli.enable_eval) {
+    nlohmann::json ev_json = {
+        {"iterations", final_iters},
+        {"train_seconds", train_seconds},
+        {"active_gaussians", fg_count},
+        {"has_background", has_background},
+        {"last_loss", last_loss},
+        {"num_views", run_res->num_views},
+        {"eval_all", loaded.config.eval_all},
+        {"mean_psnr", run_res->mean_psnr},
+        {"mean_ssim", run_res->mean_ssim},
+        {"mean_l1", run_res->mean_l1},
+    };
+    std::ofstream ev_out(cli.output_path / "eval_summary.json", std::ios::binary | std::ios::trunc);
+    if (ev_out) {
+      const std::string dumped = ev_json.dump(2);
+      ev_out.write(dumped.data(), static_cast<std::streamsize>(dumped.size()));
     }
+  }
 #endif
 
-} // namespace lfs::app
+  progress.emit({
+      {"type", "completed"},
+      {"completed_iterations", static_cast<uint32_t>(final_iters)},
+      {"has_background", has_background},
+      {"files", files_json},
+  });
+
+#ifdef GSPLAT_DELIVERY_MODE
+  log::delivery("Training completed ({} iterations, {} gaussians)", final_iters, fg_count);
+#else
+  log::info("Completed {} iterations in {:.2f}s ({} active gaussians)",
+            final_iters, train_seconds, fg_count);
+#endif
+
+  prefetcher.close();
+  log::flush();
+  return 0;
+}
+
+int run_headless_eval_only(const ParsedCli& cli, int min_sm) {
+  if (cli.data_path.empty()) {
+    log::error("--eval-only requires --data-path");
+    return 1;
+  }
+
+  apply_process_tuning();
+  const auto gpu = preflight_gpu(min_sm, cli.gpu_device);
+  if (!gpu.ok) {
+    log::error("{}", gpu.error);
+    return 1;
+  }
+
+  auto loaded_res = load_scene_bundle_and_dataset(
+      cli.data_path, cli.config_path, cli.overrides,
+      gpu.total_mem_bytes, gpu.free_mem_bytes);
+  if (!loaded_res) {
+    log::error("Failed to load scene: {}", loaded_res.error());
+    return 1;
+  }
+  auto loaded = std::move(*loaded_res);
+
+  std::filesystem::path model_path =
+      !cli.checkpoint_path.empty() ? cli.checkpoint_path : cli.view_path;
+  if (model_path.empty() && !cli.output_path.empty()) {
+    for (const auto* cand : {"checkpoint.gsckpt", "splats.ply", "splats.sog"}) {
+      std::error_code ec;
+      const auto p = cli.output_path / cand;
+      if (std::filesystem::is_regular_file(p, ec)) {
+        model_path = p;
+        break;
+      }
+    }
+  }
+  if (model_path.empty()) {
+    log::error("--eval-only requires --checkpoint <path> or --view <path>");
+    return 1;
+  }
+
+  GaussianModel model;
+  SkyboxSH skybox;
+  skybox.init(loaded.locked_closed_black || !loaded.config.use_skybox);
+
+  if (has_extension_ci(model_path, ".gsckpt")) {
+    auto ckpt = load_checkpoint(model_path);
+    if (!ckpt) {
+      log::error("Failed to load checkpoint: {}", ckpt.error());
+      return 1;
+    }
+    model = std::move(ckpt->model);
+    skybox = std::move(ckpt->skybox);
+  } else if (has_extension_ci(model_path, ".sog")) {
+    if (auto st = read_sog(model_path, model, loaded.config.sb_lobes); !st) {
+      log::error("Failed to load SOG: {}", st.error());
+      return 1;
+    }
+  } else {
+    if (auto st = read_splat_ply(model_path, model, loaded.config.sb_lobes); !st) {
+      log::error("Failed to load PLY: {}", st.error());
+      return 1;
+    }
+  }
+
+  FramePrefetcher prefetcher;
+  PrefetcherOptions pf_opts{};
+  pf_opts.resize_factor = loaded.config.resize_factor;
+  pf_opts.max_width = loaded.config.max_width;
+  std::string pf_err;
+  if (!prefetcher.init(loaded.dataset.frames, loaded.supervision_pack_path, pf_opts, pf_err)) {
+    log::error("Failed to initialize frame prefetcher: {}", pf_err);
+    return 1;
+  }
+
+  PhaseArena arena;
+  DiffuseEvaluator evaluator;
+  double sum_psnr = 0.0, sum_ssim = 0.0, sum_l1 = 0.0;
+  int count = 0;
+
+  for (size_t i = 0; i < loaded.dataset.frames.size(); ++i) {
+    const auto& meta = loaded.dataset.frames[i];
+    const bool is_test =
+        (!loaded.config.eval_all && loaded.config.test_every > 1 &&
+         (meta.uid % static_cast<uint32_t>(loaded.config.test_every) == 0u));
+    if (!loaded.config.eval_all && loaded.config.test_every > 1 && !is_test) {
+      continue;
+    }
+
+    FrameBatchGpu batch{};
+    std::string ferr;
+    if (!prefetcher.fetch_frame(static_cast<uint32_t>(i), batch, ferr)) {
+      log::error("fetch_frame failed: {}", ferr);
+      prefetcher.close();
+      return 1;
+    }
+    const EvalViewMetrics m = evaluator.evaluate_view(
+        meta, batch, model,
+        (loaded.config.use_skybox && !skybox.locked_closed_black) ? &skybox : nullptr,
+        loaded.config.use_mask, arena);
+    sum_psnr += m.psnr;
+    sum_ssim += m.ssim;
+    sum_l1 += m.l1;
+    ++count;
+  }
+
+  const float mean_psnr = (count > 0) ? static_cast<float>(sum_psnr / count) : 0.0f;
+  const float mean_ssim = (count > 0) ? static_cast<float>(sum_ssim / count) : 0.0f;
+  const float mean_l1 = (count > 0) ? static_cast<float>(sum_l1 / count) : 0.0f;
+  log::info("Eval-only ({}): views={}, PSNR={:.4f} dB, SSIM={:.4f}, L1={:.4f}",
+            path_to_utf8(model_path), count, mean_psnr, mean_ssim, mean_l1);
+
+  prefetcher.close();
+  log::flush();
+  return 0;
+}
+
+}  // namespace geosun::splat::app

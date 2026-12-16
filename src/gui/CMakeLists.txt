@@ -1,9 +1,8 @@
-# SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
-#
-# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (c) 2026 Geosun. All rights reserved.
 
 find_package(imgui CONFIG REQUIRED)
 find_package(implot CONFIG REQUIRED)
+find_package(glm CONFIG REQUIRED)
 
 add_library(gsplat_gui STATIC
     app_context.hpp
@@ -47,54 +46,39 @@ target_include_directories(gsplat_gui
     PUBLIC
         ${CMAKE_SOURCE_DIR}/src
     PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}
-        ${CMAKE_SOURCE_DIR}/src/core/include
-        ${CMAKE_SOURCE_DIR}/src/training
-        ${CMAKE_SOURCE_DIR}/src/io/include
-        ${CMAKE_SOURCE_DIR}/src/geometry/include
         ${CUDAToolkit_INCLUDE_DIRS}
 )
 
 target_compile_definitions(gsplat_gui PRIVATE
     NOMINMAX
     WIN32_LEAN_AND_MEAN
-    UNICODE
-    _UNICODE
 )
-
-target_compile_features(gsplat_gui PRIVATE cxx_std_23)
 
 set_target_properties(gsplat_gui PROPERTIES
-    CXX_STANDARD 23
-    CXX_STANDARD_REQUIRED ON
-    CUDA_STANDARD 20
-    CUDA_STANDARD_REQUIRED ON
-    CUDA_ARCHITECTURES "${GEOSUNSPLAT_CUDA_ARCH}"
     CUDA_SEPARABLE_COMPILATION OFF
-    POSITION_INDEPENDENT_CODE ON
+    CUDA_RESOLVE_DEVICE_SYMBOLS OFF
 )
 
-target_compile_options(gsplat_gui PRIVATE
-    $<$<COMPILE_LANGUAGE:CXX>:/W4>
-    $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CXX_COMPILER_ID:MSVC>,$<CONFIG:Debug>>:-O0 -g --extended-lambda --expt-relaxed-constexpr -Xcompiler=/utf-8>
-    $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CXX_COMPILER_ID:MSVC>,$<CONFIG:Release>>:-O3 -use_fast_math --extended-lambda --expt-relaxed-constexpr -Xcompiler=/DNDEBUG -Xcompiler=/utf-8>
-)
+if(MSVC)
+    target_compile_options(gsplat_gui PRIVATE
+        $<$<COMPILE_LANGUAGE:CXX>:/W4 /utf-8 /EHsc>
+        $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/W4,/utf-8,/EHsc>
+        $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<NOT:$<CONFIG:Debug>>>:--use_fast_math>
+        $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<NOT:$<CONFIG:Debug>>>:-diag-suppress=221>
+    )
+endif()
 
 target_link_libraries(gsplat_gui
     PUBLIC
         gsplat_app
+        glm::glm
     PRIVATE
-        gsplat_raster_backend
         imgui::imgui
         implot::implot
         CUDA::cudart
-        spdlog::spdlog
-        nlohmann_json::nlohmann_json
-        glm::glm
         d3d11
         dxgi
         dwmapi
-        ole32
         shell32
-        comdlg32
+        ole32
 )

@@ -1,0 +1,204 @@
+/* Copyright (c) 2026 Geosun. All rights reserved. */
+#pragma once
+
+#include "base/gpu_buffer.hpp"
+#include "base/phase_arena.hpp"
+#include "base/result.hpp"
+#include "engine/appearance/physical_appearance_chain.hpp"
+#include "engine/density/mrnf_controller.hpp"
+#include "engine/eval/evaluator.hpp"
+#include "engine/losses/geometry_losses.hpp"
+#include "engine/losses/grazing_surfel_prior.hpp"
+#include "engine/losses/photometric_losses.hpp"
+#include "engine/optim/joint_adam_optimizer.hpp"
+#include "engine/raster/raster_api.hpp"
+#include "io/frame_prefetcher.hpp"
+#include "model/gaussian_model.hpp"
+#include "model/train_config.hpp"
+#include "model/types.hpp"
+
+#include <cuda_runtime.h>
+#include <array>
+#include <cstdint>
+#include <functional>
+#include <mutex>
+#include <shared_mutex>
+#include <unordered_map>
+#include <vector>
+
+namespace geosun::splat {
+
+struct TrainStepMetrics {
+  int iter = 0;
+  int active_splats = 0;
+  float total_loss = 0.0f;
+  float photometric_loss = 0.0f;
+  float depth_loss = 0.0f;
+  float normal_loss = 0.0f;
+  float distortion_loss = 0.0f;
+  float reg_loss = 0.0f;
+  bool refined = false;
+  bool reordered = false;
+};
+
+struct TrainCallbacks {
+  std::function<void(const TrainStepMetrics&)> on_step;
+  std::function<void(int iter, const EvalSummary&)> on_eval;
+  std::function<bool()> should_stop;
+};
+
+// Clean single-mainline 3DGUT + PhysicalAppearanceChain trainer driving:
+//   Phase A (PhaseArena rasterize_forward) -> Phase B (appearance + losses + backward + optim + MRNF).
+class Trainer {
+ public:
+  Trainer() = default;
+  ~Trainer();
+
+  Trainer(const Trainer&) = delete;
+  Trainer& operator=(const Trainer&) = delete;
+
+  Status init(const TrainConfig& cfg,
+              const OrientedCropBox& cropbox,
+              std::vector<CameraFrameMeta> frames,
+              GaussianModel initial_model,
+              bool locked_closed_black = false,
+              cudaStream_t stream = nullptr);
+
+  // Executes a single training iteration on the provided GPU frame batch.
+  Result<TrainStepMetrics> step_frame(int iter,
+                                      uint32_t frame_index,
+                                      const FrameBatchGpu& batch,
+                                      cudaStream_t stream = nullptr);
+
+  // Full training loop consuming FramePrefetcher.
+  Result<EvalSummary> run(FramePrefetcher& prefetcher,
+                          const TrainCallbacks& callbacks = {},
+                          int eval_interval = 5000,
+                          cudaStream_t stream = nullptr,
+                          bool run_final_eval = true);
+
+  // Deterministic diffuse evaluation on held-out test views (strips appearance & SB).
+  Result<EvalSummary> evaluate(FramePrefetcher& prefetcher,
+                               cudaStream_t stream = nullptr);
+
+  const TrainConfig& config() const noexcept { return cfg_; }
+  const OrientedCropBox& cropbox() const noexcept { return cropbox_; }
+  const GaussianModel& model() const noexcept { return model_; }
+  GaussianModel& mutable_model() noexcept { return model_; }
+  const SkyboxSH& skybox() const noexcept { return skybox_; }
+  const PhysicalAppearanceChain& appearance() const noexcept { return appearance_; }
+  const std::vector<uint32_t>& train_indices() const noexcept { return train_indices_; }
+  const std::vector<uint32_t>& eval_indices() const noexcept { return eval_indices_; }
+  cudaStream_t stream() const noexcept { return train_stream_; }
+  std::shared_mutex& model_access_mutex() const noexcept { return model_access_mutex_; }
+  void begin_model_read(cudaStream_t reader_stream) const;
+  void end_model_read(cudaStream_t reader_stream) const;
+  int lens_index_for_camera(int32_t camera_id) const noexcept {
+    const auto it = camera_to_lens_.find(camera_id);
+    return it != camera_to_lens_.end() ? it->second : 0;
+  }
+
+ private:
+  void ensure_frame_buffers(int width, int height, cudaStream_t stream);
+  void ensure_splat_buffers(int capacity, cudaStream_t stream);
+  void wait_for_model_readers(cudaStream_t writer_stream);
+  void wait_for_model_readers_host();
+  void record_params_ready(cudaStream_t stream);
+
+  TrainConfig cfg_{};
+  OrientedCropBox cropbox_{};
+  std::vector<CameraFrameMeta> frames_;
+  std::vector<uint32_t> train_indices_;
+  std::vector<uint32_t> eval_indices_;
+  std::unordered_map<int32_t, int> camera_to_lens_;
+
+  GaussianModel model_;
+  SkyboxSH skybox_;
+  PhaseArena arena_;
+
+  PhysicalAppearanceChain appearance_;
+  PhotometricLossRunner photo_loss_;
+  GeometryLossRunner geom_loss_;
+  GrazingSurfelPrior surfel_prior_;
+  JointAdamOptimizer optimizer_;
+  MrnfController mrnf_;
+  DiffuseEvaluator evaluator_;
+
+  // Reusable per-frame GPU buffers (sized to max observed W*H)
+  int buf_w_ = 0;
+  int buf_h_ = 0;
+  GpuBuffer<float> raw_rgb_;
+  GpuBuffer<float> corrected_rgb_;
+  GpuBuffer<float> spatially_lit_rgb_;
+  GpuBuffer<float> alpha_;
+  GpuBuffer<float> expected_depth_;
+  GpuBuffer<float> median_depth_;
+  GpuBuffer<float> depth_m2_;
+  GpuBuffer<float> normal_cam_;
+  GpuBuffer<float> bg_rgb_;
+
+  GpuBuffer<float> v_corrected_rgb_;
+  GpuBuffer<float> v_raw_rgb_;
+  GpuBuffer<float> v_alpha_;
+  GpuBuffer<float> v_expected_depth_coupled_;
+  GpuBuffer<float> v_expected_depth_value_only_;
+  GpuBuffer<float> v_depth_m2_;
+  GpuBuffer<float> v_normal_cam_value_only_;
+  GpuBuffer<float> v_bg_rgb_;
+  GpuBuffer<float> pixel_error_map_;
+  GpuBuffer<float> behind_surface_limit_;
+
+  // Reusable per-splat gradient & MRNF accumulators (sized to max_cap)
+  int splat_buf_cap_ = 0;
+  GpuBuffer<float> v_means_;
+  GpuBuffer<float> v_quats_;
+  GpuBuffer<float> v_log_scales_;
+  GpuBuffer<float> v_logit_opacities_;
+  GpuBuffer<float> v_sh0_;
+  GpuBuffer<float> v_sb_lobes_;
+
+  GpuBuffer<float> max_screen_share_accum_;
+  GpuBuffer<float> frame_screen_share_;
+  GpuBuffer<float> blend_peak_accum_;
+  GpuBuffer<uint32_t> rendered_count_accum_;
+  GpuBuffer<float> splat_error_accum_;
+  GpuBuffer<float> splat_weight_accum_;
+  GpuBuffer<float> behind_distrust_accum_;
+  GpuBuffer<float> front_confirm_accum_;
+  GpuBuffer<uint8_t> splat_touched_;
+  GpuBuffer<int> mrnf_reset_slots_;
+  GpuBuffer<int> mrnf_surfel_gather_;
+  GpuBuffer<int> mrnf_new_to_old_;
+
+  // Cached loss scalars (refreshed asynchronously via pinned memory + CUDA event)
+  PinnedBuffer<float> h_loss_scalars_;
+  cudaEvent_t ev_scalars_ready_ = nullptr;
+  bool scalars_in_flight_ = false;
+  float cached_photo_loss_ = 0.0f;
+  float cached_depth_loss_ = 0.0f;
+  float cached_normal_loss_ = 0.0f;
+  float cached_distortion_loss_ = 0.0f;
+  float cached_reg_loss_ = 0.0f;
+
+  // Periodic CUDA event timing (recorded only every 500 iterations)
+  cudaStream_t train_stream_ = nullptr;
+  mutable std::shared_mutex model_access_mutex_;
+  mutable std::mutex stream_sync_mutex_;
+  cudaEvent_t params_ready_event_ = nullptr;
+  bool params_ready_recorded_ = false;
+  static constexpr size_t kReaderDoneRing = 4;
+  std::array<cudaEvent_t, kReaderDoneRing> reader_done_events_{};
+  mutable uint32_t reader_done_head_ = 0;
+  mutable uint32_t reader_done_pending_ = 0;
+
+  bool events_ready_ = false;
+  cudaEvent_t ev_start_ = nullptr;
+  cudaEvent_t ev_raster_fwd_ = nullptr;
+  cudaEvent_t ev_app_fwd_ = nullptr;
+  cudaEvent_t ev_losses_ = nullptr;
+  cudaEvent_t ev_app_bwd_ = nullptr;
+  cudaEvent_t ev_raster_bwd_ = nullptr;
+  cudaEvent_t ev_opt_reg_ = nullptr;
+};
+
+}  // namespace geosun::splat

@@ -1,0 +1,298 @@
+/* Copyright (c) 2026 Geosun. All rights reserved. */
+#pragma once
+
+#include "app/cli_parser.hpp"
+#include "base/log.hpp"
+#include "engine/trainer.hpp"
+#include "io/colmap_reader.hpp"
+#include "io/frame_prefetcher.hpp"
+#include "model/gaussian_model.hpp"
+#include "model/train_config.hpp"
+#include "model/types.hpp"
+
+#include <atomic>
+#include <deque>
+#include <filesystem>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <shared_mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace geosun::splat::app {
+
+enum class SessionState : uint8_t {
+  Idle = 0,
+  Loading = 1,
+  DatasetReady = 2,
+  StandaloneReady = 3,
+  Training = 4,
+  Paused = 5,
+  Completed = 6,
+  Stopped = 7,
+  Failed = 8,
+};
+
+struct EvalResultSummary {
+  float psnr = 0.0f;
+  float ssim = 0.0f;
+  float l1 = 0.0f;
+  int num_views = 0;
+};
+
+struct ExportStatus {
+  bool active = false;
+  float progress = 0.0f;
+  std::string label;
+  std::string last_message;
+  bool last_error = false;
+};
+
+struct LoadingStatus {
+  bool active = false;
+  std::string title;
+  std::string stage;
+};
+
+struct LoadCompletion {
+  bool completed = false;
+  bool success = false;
+  bool is_dataset = false;
+  bool has_splats = false;
+  bool has_point_cloud = false;
+  bool params_updated = false;
+  bool config_auto_loaded = false;
+  std::filesystem::path path;
+  std::string error;
+};
+
+struct ModelSummary {
+  int64_t splat_count = 0;
+  int sh_degree = 0;
+  int sb_lobes = 0;
+  bool is_point_cloud = false;
+  bool has_skybox = false;
+  bool has_appearance = false;
+  std::string source_name;
+};
+
+struct ExportRequest {
+  ExportFormat format = ExportFormat::PLY;
+  std::filesystem::path path;
+  bool strip_sb = true;
+  bool include_background = true;
+};
+
+struct TrainingStats {
+  SessionState state = SessionState::Idle;
+  int iteration = 0;
+  int total_iterations = 0;
+  float loss = 0.0f;
+  int64_t splat_count = 0;
+  double elapsed_seconds = 0.0;
+  double recent_iters_per_sec = 0.0;
+  std::string last_error;
+  bool has_skybox = false;
+  bool has_appearance = false;
+  std::optional<EvalResultSummary> last_eval;
+};
+
+class TrainingSession {
+ public:
+  TrainingSession() = default;
+  ~TrainingSession();
+
+  TrainingSession(const TrainingSession&) = delete;
+  TrainingSession& operator=(const TrainingSession&) = delete;
+
+  bool initializeRuntime(std::string& error_out);
+  void shutdown();
+
+  bool loadConfigJson(const std::filesystem::path& path, std::string& error_out);
+  bool saveConfigJson(const std::filesystem::path& path, std::string& error_out) const;
+  void setLoadedConfigPath(const std::filesystem::path& path) { loaded_config_path_ = path; }
+
+  bool startLoadDatasetAsync(const std::filesystem::path& dir,
+                             std::string& error_out,
+                             bool auto_load_config = true);
+  bool startLoadStandaloneFileAsync(const std::filesystem::path& file, std::string& error_out);
+  LoadCompletion consumeCompletedLoad();
+  LoadingStatus loadingStatus() const;
+  bool isLoading() const;
+  bool isTraining() const noexcept;
+  bool needsDatasetReload() const noexcept;
+
+  bool startTraining(std::string& error_out);
+  void pauseTraining();
+  void stopTraining();
+  bool resetTraining(std::string& error_out);
+
+  void pollUpdates(double dt_seconds);
+
+  bool hasRenderableContent() const noexcept;
+  bool hasSplats() const noexcept;
+  bool hasPointCloud() const noexcept { return !points_xyz_.empty(); }
+  bool hasStandaloneFile() const noexcept { return !standalone_path_.empty(); }
+  bool hasTrainer() const noexcept { return has_trainer_.load(std::memory_order_acquire); }
+
+  std::shared_mutex& modelMutex() noexcept { return model_mutex_; }
+  Trainer* trainerPtr() noexcept { return trainer_.get(); }
+  const Trainer* trainerPtr() const noexcept { return trainer_.get(); }
+  GaussianModel* standaloneSplatPtr() noexcept { return standalone_model_.get(); }
+  const GaussianModel* standaloneSplatPtr() const noexcept { return standalone_model_.get(); }
+  const SkyboxSH* standaloneSkyboxPtr() const noexcept { return standalone_skybox_.get(); }
+
+  const std::vector<CameraFrameMeta>& frames() const noexcept { return frames_; }
+  const std::vector<float>& initialPointsXyz() const noexcept { return points_xyz_; }
+  const std::vector<uint8_t>& initialPointsRgb() const noexcept { return points_rgb_; }
+  const std::filesystem::path& supervisionPackPath() const noexcept { return supervision_pack_path_; }
+
+  bool startExport(const ExportRequest& request, std::string& error_out);
+  bool saveCheckpoint(const std::filesystem::path& path, std::string& error_out);
+  ExportStatus exportStatus() const;
+
+  TrainConfig& config() noexcept { return config_; }
+  const TrainConfig& config() const noexcept { return config_; }
+
+  const std::filesystem::path& dataPath() const noexcept { return data_path_; }
+  const std::filesystem::path& outputPath() const noexcept { return output_path_; }
+  bool outputPathExplicit() const noexcept { return output_path_explicit_; }
+  void setOutputPath(const std::filesystem::path& p, bool is_explicit) {
+    output_path_ = p;
+    output_path_explicit_ = is_explicit;
+  }
+  const std::string& outputName() const noexcept { return output_name_; }
+  void setOutputName(std::string name) { output_name_ = std::move(name); }
+
+  int trainCameraCount() const noexcept { return train_cam_count_; }
+  int valCameraCount() const noexcept { return val_cam_count_; }
+  const OrientedCropBox& cropbox() const noexcept { return cropbox_; }
+  bool lockedClosedBlack() const noexcept { return locked_closed_black_; }
+
+  TrainingStats stats() const;
+  ModelSummary modelSummary() const;
+  void clearError();
+  const std::vector<float>& lossIters() const noexcept { return loss_iters_; }
+  const std::vector<float>& lossValues() const noexcept { return loss_values_; }
+  const std::vector<float>& lossEmaValues() const noexcept { return loss_ema_values_; }
+  const std::deque<log::Entry>& logs() const noexcept { return log_lines_; }
+  void clearLogs();
+  bool consumeTrainingRenderDirty() noexcept { return training_render_dirty_.exchange(false); }
+
+  std::string sourceTitle() const;
+
+ private:
+  struct PendingLoadData {
+    bool ready = false;
+    bool success = false;
+    bool is_dataset = false;
+    std::filesystem::path source_path;
+    std::string error;
+
+    TrainConfig config;
+    OrientedCropBox cropbox{};
+    bool locked_closed_black = false;
+    std::filesystem::path supervision_pack_path;
+    std::vector<CameraFrameMeta> frames;
+    std::vector<float> points_xyz;
+    std::vector<uint8_t> points_rgb;
+    std::unique_ptr<GaussianModel> standalone_model;
+    std::unique_ptr<SkyboxSH> standalone_skybox;
+    int standalone_iter = 0;
+    int train_cam_count = 0;
+    int val_cam_count = 0;
+    bool update_config = false;
+  };
+
+  struct DatasetLoadFingerprint {
+    std::filesystem::path data_path;
+    int resize_factor = 2;
+    int max_width = 3840;
+    int test_every = 8;
+    bool eval_all = false;
+    bool operator==(const DatasetLoadFingerprint&) const = default;
+  };
+
+  DatasetLoadFingerprint captureFingerprint() const;
+  void joinTrainWorker();
+  void joinLoadWorker();
+  void clearLoadedScene();
+  static void countCameras(const std::vector<CameraFrameMeta>& frames,
+                           const TrainConfig& cfg,
+                           int& out_train,
+                           int& out_val);
+  bool copyModelSnapshot(GaussianModel& out_model,
+                         SkyboxSH& out_skybox,
+                         bool& out_has_skybox,
+                         std::string& error_out) const;
+
+  bool runtime_ready_ = false;
+  TrainConfig config_{};
+  OrientedCropBox cropbox_{};
+  bool locked_closed_black_ = false;
+
+  std::filesystem::path data_path_;
+  std::filesystem::path output_path_;
+  bool output_path_explicit_ = false;
+  std::string output_name_ = "splats";
+  std::filesystem::path loaded_config_path_;
+  std::filesystem::path standalone_path_;
+  std::filesystem::path supervision_pack_path_;
+
+  std::vector<CameraFrameMeta> frames_;
+  std::vector<float> points_xyz_;
+  std::vector<uint8_t> points_rgb_;
+  int train_cam_count_ = 0;
+  int val_cam_count_ = 0;
+  std::optional<DatasetLoadFingerprint> loaded_fingerprint_;
+
+  mutable std::shared_mutex model_mutex_;
+  std::unique_ptr<Trainer> trainer_;
+  std::unique_ptr<FramePrefetcher> prefetcher_;
+  std::unique_ptr<GaussianModel> standalone_model_;
+  std::unique_ptr<SkyboxSH> standalone_skybox_;
+  std::atomic<bool> has_splats_{false};
+  std::atomic<bool> has_trainer_{false};
+
+  std::jthread load_thread_;
+  mutable std::mutex load_mutex_;
+  LoadingStatus loading_status_;
+  std::optional<PendingLoadData> pending_load_;
+
+  std::jthread train_thread_;
+  std::atomic<bool> stop_requested_{false};
+  std::atomic<bool> pause_requested_{false};
+
+  std::jthread export_thread_;
+  mutable std::mutex export_mutex_;
+  ExportStatus export_status_;
+
+  mutable std::mutex state_mutex_;
+  SessionState state_ = SessionState::Idle;
+  int current_iter_ = 0;
+  int total_iters_ = 0;
+  float last_loss_ = 0.0f;
+  int64_t active_splats_ = 0;
+  int cached_sb_lobes_ = 0;
+  bool cached_has_skybox_ = false;
+  bool cached_is_point_cloud_ = false;
+  std::string last_error_;
+  double train_elapsed_sec_ = 0.0;
+  std::deque<std::pair<double, int>> speed_samples_;
+  double recent_iters_per_sec_ = 0.0;
+  std::optional<EvalResultSummary> last_eval_;
+
+  int last_recorded_iter_ = -1;
+  std::vector<float> loss_iters_;
+  std::vector<float> loss_values_;
+  std::vector<float> loss_ema_values_;
+  std::atomic<bool> training_render_dirty_{false};
+
+  uint64_t last_log_gen_ = 0;
+  std::deque<log::Entry> log_lines_;
+  static constexpr size_t kMaxLogLines = 1500;
+};
+
+}  // namespace geosun::splat::app

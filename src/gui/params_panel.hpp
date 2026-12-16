@@ -1,63 +1,63 @@
-/* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
- *
- * SPDX-License-Identifier: GPL-3.0-or-later */
-
+/* Copyright (c) 2026 Geosun. All rights reserved. */
 #pragma once
 
-#include "cuda_renderer.hpp"
+#include "gui/cuda_renderer.hpp"
+#include "model/train_config.hpp"
 
-#include "core/parameters.hpp"
-
-#include <filesystem>
 #include <functional>
+#include <vector>
 
-namespace lfs::gui {
+namespace geosun::splat::app {
+class TrainingSession;
+}
 
-    struct ParamsPanelCallbacks {
-        std::function<void()> on_save_json;
-        std::function<std::filesystem::path()> on_pick_bg_image;
-        std::function<std::filesystem::path()> on_pick_ppisp_sidecar;
-    };
+namespace geosun::splat::gui {
 
-    class ParamsPanel {
-    public:
-        void drawTrainingParams(
-            lfs::core::param::TrainingParameters& params,
-            RenderSettings& render_settings,
-            bool lock_training_params,
-            bool needs_dataset_reload,
-            float dpi_scale,
-            const ParamsPanelCallbacks& callbacks,
-            bool& nav_dirty_out);
+struct CameraEntry;
+class NavCamera;
+class ViewportBridge;
 
-        bool drawViewportParams(
-            RenderSettings& render_settings,
-            bool has_splats,
-            bool has_initial_point_cloud,
-            bool has_skybox,
-            bool has_ppisp,
-            bool has_cropbox,
-            bool& show_gizmo,
-            bool& show_hud,
-            float dpi_scale,
-            bool& nav_dirty_out);
+struct ParamsPanelCallbacks {
+  std::function<void()> on_load_json;
+  std::function<void()> on_save_json;
+};
 
-        void requestSearchFocus() noexcept { focus_search_requested_ = true; }
+class ParamsPanel {
+ public:
+  void drawTrainingParams(
+      TrainConfig& cfg,
+      RenderSettings& render_settings,
+      bool lock_training_params,
+      bool needs_dataset_reload,
+      bool locked_closed_black,
+      float dpi_scale,
+      const ParamsPanelCallbacks& callbacks,
+      bool& nav_dirty_out);
 
-    private:
-        char search_buf_[128]{};
-        char eval_steps_buf_[128]{};
-        char save_steps_buf_[128]{};
-        bool only_modified_ = false;
-        bool focus_search_requested_ = false;
-        bool steps_synced_ = false;
-        size_t last_eval_hash_ = 0;
-        size_t last_save_hash_ = 0;
-        bool link_schedule_to_iterations_ = true;
-        bool editing_iterations_ = false;
-        int iterations_draft_ = 30000;
-        bool editing_steps_scaler_ = false;
-        float steps_scaler_draft_ = 1.0f;
-    };
+  bool drawViewportParams(
+      RenderSettings& render_settings,
+      NavCamera& nav,
+      ViewportBridge& viewport_bridge,
+      app::TrainingSession& session,
+      const std::vector<CameraEntry>& cams,
+      bool has_splats,
+      bool has_initial_point_cloud,
+      bool has_skybox,
+      bool has_appearance,
+      bool has_cropbox,
+      bool& show_gizmo,
+      bool& show_hud,
+      float dpi_scale,
+      bool& nav_dirty_out);
 
-} // namespace lfs::gui
+  void requestSearchFocus() noexcept { focus_search_requested_ = true; }
+
+ private:
+  char search_buf_[128]{};
+  char cam_search_buf_[128]{};
+  bool only_modified_ = false;
+  bool focus_search_requested_ = false;
+  bool link_schedule_to_iterations_ = true;
+};
+
+}  // namespace geosun::splat::gui

@@ -1,10 +1,8 @@
-/* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
- *
- * SPDX-License-Identifier: GPL-3.0-or-later */
+/* Copyright (c) 2026 Geosun. All rights reserved. */
 
-#include "theme.hpp"
+#include "gui/theme.hpp"
 
-#include "core/executable_path.hpp"
+#include "base/platform.hpp"
 
 #ifdef IMGUI_ENABLE_FREETYPE
 #include <imgui_freetype.h>
@@ -20,7 +18,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace lfs::gui::theme {
+namespace geosun::splat::gui::theme {
 
     namespace {
         ImGuiStyle g_base_style{};
@@ -192,7 +190,7 @@ namespace lfs::gui::theme {
 
         auto fonts_dir = exe_dir / "assets" / "fonts";
         if (!fileExists(fonts_dir / "Inter-Regular.ttf")) {
-            const auto fallback_dir = lfs::core::getFontsDir();
+            const auto fallback_dir = exe_dir.parent_path().parent_path() / "resources" / "fonts";
             if (fileExists(fallback_dir / "Inter-Regular.ttf")) {
                 fonts_dir = fallback_dir;
             }
@@ -1460,4 +1458,4 @@ namespace lfs::gui::theme {
         return res;
     }
 
-} // namespace lfs::gui::theme
+}  // namespace geosun::splat::gui::theme

@@ -1,0 +1,68 @@
+/* Copyright (c) 2026 Geosun. All rights reserved. */
+// Single X-Macro table defining TrainConfig fields, tuned defaults, bounds, and CLI metadata.
+// Note: calibration_correction is intentionally absent.
+
+#ifndef GSPLAT_INT_FIELD
+#define GSPLAT_INT_FIELD(name, def, cli_flag, min_v, max_v, desc)
+#endif
+#ifndef GSPLAT_FLOAT_FIELD
+#define GSPLAT_FLOAT_FIELD(name, def, cli_flag, min_v, max_v, desc)
+#endif
+#ifndef GSPLAT_BOOL_FIELD
+#define GSPLAT_BOOL_FIELD(name, def, cli_flag, desc)
+#endif
+
+GSPLAT_INT_FIELD(iterations, 30000, "--iterations", 1, 500000, "Total optimization iterations")
+GSPLAT_INT_FIELD(resize_factor, 2, "--resize-factor", 1, 8, "Image downscale divisor (1, 2, 4)")
+GSPLAT_INT_FIELD(max_width, 3840, "--max-width", 64, 16384, "Maximum training image width in pixels")
+GSPLAT_INT_FIELD(test_every, 8, "--test-every", 1, 1000, "Hold out 1 of every N views for test split")
+GSPLAT_BOOL_FIELD(eval_all, false, "--eval-all", "Evaluate across all views without holdout")
+GSPLAT_INT_FIELD(seed, 42, "--seed", 0, 2147483647, "Deterministic PRNG seed")
+GSPLAT_INT_FIELD(max_cap, 3000000, "--max-cap", 1000, 20000000, "Maximum active Gaussian count")
+GSPLAT_INT_FIELD(sh_degree, 0, "--sh-degree", 0, 0, "Diffuse spherical harmonics degree")
+GSPLAT_INT_FIELD(sb_lobes, 2, "--sb-lobes", 0, 4, "Spherical Beta specular lobe count per splat")
+GSPLAT_FLOAT_FIELD(sb_params_lr, 0.0025f, "--sb-params-lr", 0.0f, 1.0f, "Learning rate for Spherical Beta parameters")
+GSPLAT_INT_FIELD(sb_start_iter, 300, "--sb-start-iter", 0, 500000, "Iteration to unlock Spherical Beta lobes")
+GSPLAT_FLOAT_FIELD(sb_color_reg, 0.15f, "--sb-color-reg", 0.0f, 100.0f, "L1 amplitude regularization on SB lobe RGB")
+GSPLAT_FLOAT_FIELD(sb_chroma_reg, 0.6f, "--sb-chroma-reg", 0.0f, 100.0f, "Chroma decay regularization on SB lobes")
+GSPLAT_FLOAT_FIELD(sb_min_beta, 0.25f, "--sb-min-beta", 0.01f, 100.0f, "Minimum SB sharpness beta floor")
+GSPLAT_BOOL_FIELD(sb_strip_on_export, true, "--sb-strip-on-export", "Strip SB specular lobes on asset export")
+GSPLAT_BOOL_FIELD(use_skybox, true, "--use-skybox", "Enable degree-3 spherical harmonics skybox")
+GSPLAT_BOOL_FIELD(use_mask, true, "--use-mask", "Enable 4-band semantic mask losses")
+GSPLAT_BOOL_FIELD(use_depth_loss, true, "--use-depth-loss", "Enable metric ray depth supervision")
+GSPLAT_FLOAT_FIELD(depth_loss_weight, 2.0f, "--depth-loss-weight", 0.0f, 100.0f, "Metric ray depth Huber loss weight")
+GSPLAT_BOOL_FIELD(use_normal_loss, true, "--use-normal-loss", "Enable OpenCV camera-space normal supervision")
+GSPLAT_FLOAT_FIELD(normal_loss_weight, 0.005f, "--normal-loss-weight", 0.0f, 100.0f, "Normal alignment loss weight")
+GSPLAT_FLOAT_FIELD(depth_distortion_weight, 0.01f, "--depth-distortion-weight", 0.0f, 100.0f, "Dimensionless depth distortion loss weight")
+GSPLAT_BOOL_FIELD(value_only_geometry_grad, true, "--value-only-geometry-grad", "Block external depth/normal gradient into alpha/opacity")
+GSPLAT_BOOL_FIELD(use_exposure_correction, true, "--use-exposure-correction", "Enable 4-stage physical appearance chain")
+GSPLAT_INT_FIELD(exposure_grid_start_iter, 200, "--exposure-grid-start-iter", 0, 500000, "Iteration to activate per-frame bilateral grid")
+GSPLAT_FLOAT_FIELD(lambda_dssim, 0.22f, "--lambda-dssim", 0.0f, 1.0f, "Blend weight for blur-tolerant SSIM loss")
+GSPLAT_FLOAT_FIELD(gradient_loss_weight, 1.8f, "--gradient-loss-weight", 0.0f, 100.0f, "Sobel spatial gradient residual weight")
+GSPLAT_FLOAT_FIELD(thin_structure_weight, 0.5f, "--thin-structure-weight", 0.0f, 100.0f, "Ridge thin-structure photometric weight")
+GSPLAT_FLOAT_FIELD(color_variance_weight, 0.05f, "--color-variance-weight", 0.0f, 100.0f, "Color variance regularization weight")
+GSPLAT_INT_FIELD(color_variance_warmup, 1500, "--color-variance-warmup", 0, 500000, "Warmup iterations before color variance loss")
+GSPLAT_FLOAT_FIELD(opacity_reg, 0.005f, "--opacity-reg", 0.0f, 10.0f, "Opacity sparsity regularization weight")
+GSPLAT_FLOAT_FIELD(scale_reg, 0.01f, "--scale-reg", 0.0f, 10.0f, "Gaussian scale regularization weight")
+GSPLAT_FLOAT_FIELD(erank_reg, 0.001f, "--erank-reg", 0.0f, 10.0f, "Effective-rank needle penalty weight")
+GSPLAT_FLOAT_FIELD(dc_reg, 0.001f, "--dc-reg", 0.0f, 10.0f, "SH0 DC regularization weight")
+GSPLAT_FLOAT_FIELD(max_screen_share, 0.08f, "--max-screen-share", 0.001f, 1.0f, "Max screen extent share hinge threshold")
+GSPLAT_INT_FIELD(refine_every, 163, "--refine-every", 1, 50000, "MRNF densification cadence in iterations")
+GSPLAT_INT_FIELD(stop_refine, 28500, "--stop-refine", 0, 500000, "Iteration to stop densification/retirement")
+GSPLAT_INT_FIELD(grow_until_iter, 27500, "--grow-until-iter", 0, 500000, "Iteration to stop growing splat budget")
+GSPLAT_INT_FIELD(morton_reorder_interval, 1000, "--morton-reorder-interval", 0, 500000, "Periodic Morton Z-order memory reorder interval")
+GSPLAT_BOOL_FIELD(crop_to_cropbox, true, "--crop-to-cropbox", "Enforce oriented ROI cropbox containment")
+GSPLAT_FLOAT_FIELD(cropbox_loss_weight, 0.05f, "--cropbox-loss-weight", 0.0f, 100.0f, "Outside-cropbox penalty weight")
+GSPLAT_FLOAT_FIELD(cropbox_lr_scale, 0.1f, "--cropbox-lr-scale", 0.0f, 1.0f, "LR damping factor outside cropbox")
+GSPLAT_FLOAT_FIELD(cropbox_growth_inside, 0.95f, "--cropbox-growth-inside", 0.0f, 1.0f, "Fraction of growth budget reserved inside cropbox")
+GSPLAT_FLOAT_FIELD(means_lr, 2.17871e-5f, "--means-lr", 0.0f, 1.0f, "Base learning rate for splat centers")
+GSPLAT_FLOAT_FIELD(sh0_lr, 0.0025f, "--sh0-lr", 0.0f, 1.0f, "Learning rate for SH0 diffuse albedo")
+GSPLAT_FLOAT_FIELD(opacity_lr, 0.025f, "--opacity-lr", 0.0f, 1.0f, "Learning rate for logit opacities")
+GSPLAT_FLOAT_FIELD(scale_lr, 0.00828016f, "--scale-lr", 0.0f, 1.0f, "Learning rate for log scales")
+GSPLAT_FLOAT_FIELD(quat_lr, 0.0015f, "--quat-lr", 0.0f, 1.0f, "Learning rate for rotation quaternions")
+GSPLAT_FLOAT_FIELD(skybox_lr, 0.005f, "--skybox-lr", 0.0f, 1.0f, "Learning rate for degree-3 skybox SH")
+GSPLAT_FLOAT_FIELD(exposure_lr, 0.01f, "--exposure-lr", 0.0f, 1.0f, "Learning rate for physical appearance parameters")
+
+#undef GSPLAT_INT_FIELD
+#undef GSPLAT_FLOAT_FIELD
+#undef GSPLAT_BOOL_FIELD

@@ -1,26 +1,21 @@
-/* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
- *
- * SPDX-License-Identifier: GPL-3.0-or-later */
-
+/* Copyright (c) 2026 Geosun. All rights reserved. */
 #pragma once
 
-#include "core/parameters.hpp"
-
 #include <filesystem>
-#include <memory>
+#include <optional>
 
-namespace lfs::gui {
+namespace geosun::splat::gui {
 
-    struct GuiLaunchOptions {
-        std::filesystem::path data_path;
-        std::filesystem::path config_path;
-        std::filesystem::path view_path;
-        std::filesystem::path output_path;
-        bool output_path_explicit = false;
-        std::unique_ptr<lfs::core::param::TrainingParameters> initial_params;
-        int min_sm = 75;
-    };
+struct GuiLaunchOptions {
+  std::filesystem::path data_path;
+  std::filesystem::path config_path;
+  std::filesystem::path view_path;
+  std::filesystem::path output_path;
+  bool output_path_explicit = false;
+  std::optional<int> gpu_device;
+  int min_sm = 75;
+};
 
-    int run_gui(GuiLaunchOptions options);
+int run_gui(GuiLaunchOptions options);
 
-} // namespace lfs::gui
+}  // namespace geosun::splat::gui

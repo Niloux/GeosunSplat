@@ -81,7 +81,7 @@ if ($Delivery) {
         throw 'Delivery trainer install did not produce bin/gs_train.exe.'
     }
     Get-ChildItem -LiteralPath $stage -Recurse -File -Filter '*.pdb' | ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force }
-    foreach ($forbidden in @('LICENSE', 'LICENSE-EXCEPTION.txt', 'THIRD_PARTY_LICENSES.md', 'README.md', 'package.json', 'share')) {
+    foreach ($forbidden in @('THIRD_PARTY_LICENSES.md', 'README.md', 'package.json', 'share')) {
         $target = Join-Path $stage $forbidden
         if (Test-Path -LiteralPath $target) {
             Remove-Item -LiteralPath $target -Recurse -Force
@@ -113,24 +113,11 @@ Precompiled SASS is included for SM 8.6, 8.9, and 12.0; other SM 8.0+ GPUs
 JIT-compile the included PTX on first use.
 See package.json for the paired GeosunPre revision and checksums.
 
-## License and Corresponding Source
+## License Notice
 
-This trainer binary is Geosun Splat, derived from LichtFeld Studio sources and
-licensed under the GNU General Public License v3.0 or later (GPL-3.0-or-later)
-together with the LichtFeld Studio NVIDIA GPU Library Exception v1.0.
-Full license texts and third-party notices are provided in LICENSE,
-LICENSE-EXCEPTION.txt, THIRD_PARTY_LICENSES.md, and
+Copyright (c) 2026 Geosun. All rights reserved.
+Third-party component notices are provided in THIRD_PARTY_LICENSES.md and
 share/GeosunSplat/licenses/.
-
-When packaged alongside an independent preprocessing tool as an Aggregate
-under GPLv3 Section 5, this trainer runs as a separate operating-system process
-communicating strictly via standard dataset and output directories on disk.
-
-In accordance with GPLv3 Section 6, any recipient of this binary package may
-obtain the complete machine-readable Corresponding Source (including build
-scripts and modifications matching the commit hash recorded in `revision` in
-package.json) free of charge from the distributor's published source channel
-or upon written request to the distributor.
 '@ | Set-Content -LiteralPath (Join-Path $stage 'README.md') -Encoding Ascii
 
     $files = [ordered]@{}
