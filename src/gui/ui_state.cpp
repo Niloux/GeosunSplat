@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cctype>
 #include <fstream>
+#include <iterator>
 #include <string>
 #include <system_error>
 
@@ -58,14 +59,11 @@ bool equalsCaseInsensitive(const std::string& a, const std::string& b) {
 
 }  // namespace
 
-UiState loadUiState() {
+UiState parseUiStateJson(std::string_view json_text) {
   UiState state;
   try {
-    const auto p = resolveLoadUiStatePath();
-    if (p.empty()) return state;
-    std::ifstream ifs(p, std::ios::binary);
-    if (!ifs.is_open()) return state;
-    const auto j = nlohmann::json::parse(ifs, nullptr, false);
+    if (json_text.empty()) return state;
+    const auto j = nlohmann::json::parse(json_text.begin(), json_text.end(), nullptr, false);
     if (j.is_discarded() || !j.is_object()) return state;
 
     if (j.contains("win_width") && j["win_width"].is_number_integer())
@@ -87,6 +85,10 @@ UiState loadUiState() {
       state.bottom_dock_tab = std::clamp(j["bottom_dock_tab"].get<int>(), 0, 2);
     if (j.contains("bottom_dock_open") && j["bottom_dock_open"].is_boolean())
       state.bottom_dock_open = j["bottom_dock_open"].get<bool>();
+    if (j.contains("lab_mode") && j["lab_mode"].is_boolean())
+      state.lab_mode = j["lab_mode"].get<bool>();
+    if (j.contains("inspector_open") && j["inspector_open"].is_boolean())
+      state.inspector_open = j["inspector_open"].get<bool>();
     if (j.contains("lab_param_page") && j["lab_param_page"].is_number_integer())
       state.lab_param_page = std::clamp(j["lab_param_page"].get<int>(), 0, 5);
     if (j.contains("ui_scale_multiplier") && j["ui_scale_multiplier"].is_number())
@@ -129,45 +131,65 @@ UiState loadUiState() {
       }
     }
   } catch (const std::exception& ex) {
-    log::warn("Failed to load UI state: {}", ex.what());
+    log::warn("Failed to parse UI state: {}", ex.what());
   }
   return state;
 }
 
+std::string serializeUiStateJson(const UiState& state) {
+  nlohmann::json j;
+  j["win_width"] = state.win_width;
+  j["win_height"] = state.win_height;
+  j["win_maximized"] = state.win_maximized;
+  j["left_outliner_width"] = state.left_outliner_width;
+  j["studio_inspector_width"] = state.studio_inspector_width;
+  j["lab_inspector_width"] = state.lab_inspector_width;
+  j["bottom_dock_height"] = state.bottom_dock_height;
+  j["bottom_dock_tab"] = state.bottom_dock_tab;
+  j["bottom_dock_open"] = state.bottom_dock_open;
+  j["lab_mode"] = state.lab_mode;
+  j["inspector_open"] = state.inspector_open;
+  j["lab_param_page"] = state.lab_param_page;
+  j["ui_scale_multiplier"] = state.ui_scale_multiplier;
+  j["run_save_log_and_config"] = state.run_persistence.save_log_and_config;
+  j["run_save_eval_summary"] = state.run_persistence.save_eval_summary;
+  j["run_save_checkpoint"] = state.run_persistence.save_checkpoint;
+  j["run_checkpoint_every"] = state.run_persistence.checkpoint_every;
+  j["run_auto_export_sog"] = state.run_persistence.auto_export_sog;
+  j["run_auto_export_ply"] = state.run_persistence.auto_export_ply;
+  j["run_export_background_variants"] = state.run_persistence.export_background_variants;
+  j["show_frustums"] = state.show_frustums;
+  j["show_cropbox"] = state.show_cropbox;
+  j["show_gizmo"] = state.show_gizmo;
+  j["show_hud"] = state.show_hud;
+
+  nlohmann::json rec = nlohmann::json::array();
+  const size_t count = std::min(state.recent.size(), kMaxRecentEntries);
+  for (size_t i = 0; i < count; ++i) {
+    rec.push_back({{"path", state.recent[i].path}, {"is_dataset", state.recent[i].is_dataset}});
+  }
+  j["recent"] = std::move(rec);
+
+  return j.dump(2);
+}
+
+UiState loadUiState() {
+  try {
+    const auto p = resolveLoadUiStatePath();
+    if (p.empty()) return UiState{};
+    std::ifstream ifs(p, std::ios::binary);
+    if (!ifs.is_open()) return UiState{};
+    std::string content((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    return parseUiStateJson(content);
+  } catch (const std::exception& ex) {
+    log::warn("Failed to load UI state: {}", ex.what());
+  }
+  return UiState{};
+}
+
 void saveUiState(const UiState& state) {
   try {
-    nlohmann::json j;
-    j["win_width"] = state.win_width;
-    j["win_height"] = state.win_height;
-    j["win_maximized"] = state.win_maximized;
-    j["left_outliner_width"] = state.left_outliner_width;
-    j["studio_inspector_width"] = state.studio_inspector_width;
-    j["lab_inspector_width"] = state.lab_inspector_width;
-    j["bottom_dock_height"] = state.bottom_dock_height;
-    j["bottom_dock_tab"] = state.bottom_dock_tab;
-    j["bottom_dock_open"] = state.bottom_dock_open;
-    j["lab_param_page"] = state.lab_param_page;
-    j["ui_scale_multiplier"] = state.ui_scale_multiplier;
-    j["run_save_log_and_config"] = state.run_persistence.save_log_and_config;
-    j["run_save_eval_summary"] = state.run_persistence.save_eval_summary;
-    j["run_save_checkpoint"] = state.run_persistence.save_checkpoint;
-    j["run_checkpoint_every"] = state.run_persistence.checkpoint_every;
-    j["run_auto_export_sog"] = state.run_persistence.auto_export_sog;
-    j["run_auto_export_ply"] = state.run_persistence.auto_export_ply;
-    j["run_export_background_variants"] = state.run_persistence.export_background_variants;
-    j["show_frustums"] = state.show_frustums;
-    j["show_cropbox"] = state.show_cropbox;
-    j["show_gizmo"] = state.show_gizmo;
-    j["show_hud"] = state.show_hud;
-
-    nlohmann::json rec = nlohmann::json::array();
-    const size_t count = std::min(state.recent.size(), kMaxRecentEntries);
-    for (size_t i = 0; i < count; ++i) {
-      rec.push_back({{"path", state.recent[i].path}, {"is_dataset", state.recent[i].is_dataset}});
-    }
-    j["recent"] = std::move(rec);
-
-    const std::string dumped = j.dump(2);
+    const std::string dumped = serializeUiStateJson(state);
     auto try_write = [&](const std::filesystem::path& target) -> bool {
       if (target.empty()) return false;
       std::error_code ec;

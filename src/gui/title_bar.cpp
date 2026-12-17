@@ -83,6 +83,7 @@ void draw_title_bar(
     if (ctx.fonts.ui_semibold) ImGui::PopFont();
 
     // Right group width pre-calculation
+    const bool is_ds = ctx.isDatasetScene();
     const bool has_cams = !ctx.viewport_bridge.cameras().empty();
     const bool show_center_tabs = loaded && has_cams;
     constexpr const char* kMainTabs[] = {"3D 视口", "图像对比"};
@@ -90,8 +91,8 @@ void draw_title_bar(
 
     const char* cmd_lbl = "Ctrl+K";
     const float cmd_w = theme::iconTextButtonWidth(cmd_lbl);
-    const char* lab_lbl = ctx.lab_mode ? "   研发专家态" : "研发模式";
-    const float lab_w = loaded ? (ImGui::CalcTextSize(lab_lbl).x + ui_style.FramePadding.x * 2.0f) : 0.0f;
+    constexpr const char* kModeTabs[] = {"工作室", "专家"};
+    const float mode_seg_w = is_ds ? theme::segmentedToggleWidth(kModeTabs, 2, item_h) : 0.0f;
     const float open_w = theme::ghostDropdownButtonWidth("打开");
     const float export_w = theme::ghostDropdownButtonWidth("导出");
     const int scale_pct = static_cast<int>(std::lround(ctx.ui_scale_multiplier * 100.0f));
@@ -101,7 +102,7 @@ void draw_title_bar(
     const float help_w = item_h;
 
     float right_group_w = cmd_w + ui_style.ItemSpacing.x +
-                          (loaded ? (lab_w + ui_style.ItemSpacing.x) : 0.0f) +
+                          (is_ds ? (mode_seg_w + ui_style.ItemSpacing.x) : 0.0f) +
                           open_w + ui_style.ItemSpacing.x +
                           export_w + ui_style.ItemSpacing.x +
                           scale_w + ui_style.ItemSpacing.x +
@@ -130,8 +131,9 @@ void draw_title_bar(
       if (ctx.stats.state == app::SessionState::Training || ctx.stats.state == app::SessionState::Paused) {
         live_s = std::format("{} / {}", ctx.stats.iteration, std::max(1, ctx.stats.total_iterations));
         if (ctx.fonts.mono) ImGui::PushFont(ctx.fonts.mono, theme::kFontSizeSmall);
+        else ImGui::PushFont(nullptr, theme::kFontSizeSmall);
         live_w = ImGui::CalcTextSize(live_s.c_str()).x + 20.0f * dpi;
-        if (ctx.fonts.mono) ImGui::PopFont();
+        ImGui::PopFont();
       }
       const bool show_live = (!live_s.empty() && avail_title_w > live_w + 64.0f * dpi);
       const std::string disp_title = truncateUtf8ToWidth(src_title, avail_title_w - (show_live ? live_w : 0.0f));
@@ -149,11 +151,12 @@ void draw_title_bar(
                                    : theme::colors::kWarning;
         ImGui::GetWindowDrawList()->AddCircleFilled(ImVec2(dp.x + 3.0f * dpi, cy), 3.0f * dpi, theme::colors::u32(dot_col), 10);
         ImGui::SetCursorPosX(ImGui::GetCursorPosX() + 10.0f * dpi);
-        ImGui::SetCursorPosY(bar_item_y);
         if (ctx.fonts.mono) ImGui::PushFont(ctx.fonts.mono, theme::kFontSizeSmall);
-        ImGui::AlignTextToFramePadding();
+        else ImGui::PushFont(nullptr, theme::kFontSizeSmall);
+        const float live_y = std::floor((top_bar_h - ImGui::GetTextLineHeight()) * 0.5f + 0.5f);
+        ImGui::SetCursorPosY(live_y);
         ImGui::TextColored(dot_col, "%s", live_s.c_str());
-        if (ctx.fonts.mono) ImGui::PopFont();
+        ImGui::PopFont();
       }
     }
 
@@ -179,42 +182,19 @@ void draw_title_bar(
     }
     recordTitlebarItem();
 
-    if (loaded) {
+    if (is_ds) {
       ImGui::SameLine();
       ImGui::SetCursorPosY(bar_item_y);
-      const bool was_lab = ctx.lab_mode;
-      if (was_lab) {
-        ImGui::PushStyleColor(ImGuiCol_Button, theme::colors::kAccentMuted);
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, theme::colors::kAccentMuted);
-        ImGui::PushStyleColor(ImGuiCol_Border, theme::colors::kAccentBorder);
-        ImGui::PushStyleColor(ImGuiCol_Text, theme::colors::kAccentHover);
-        ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 1.0f);
-      } else {
-        ImGui::PushStyleColor(ImGuiCol_Button, theme::colors::kBgElevated);
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, theme::colors::kBgInteractive);
-        ImGui::PushStyleColor(ImGuiCol_Border, theme::colors::kBorderSubtle);
-        ImGui::PushStyleColor(ImGuiCol_Text, theme::colors::kTextSecondary);
-        ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 1.0f);
-      }
-      if (ImGui::Button((std::string(lab_lbl) + "##TopLabToggle").c_str(), ImVec2(lab_w, 0.0f))) {
-        ctx.lab_mode = !ctx.lab_mode;
+      int mode_idx = ctx.lab_mode ? 1 : 0;
+      if (theme::segmentedToggle("##TopModeSeg", kModeTabs, 2, &mode_idx, item_h)) {
+        ctx.lab_mode = (mode_idx == 1);
         ctx.zen_mode = false;
         ctx.bottom_dock_open = ctx.lab_mode;
         if (ctx.lab_mode) ctx.inspector_open = true;
       }
-      if (ImGui::IsItemHovered()) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
       if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
-        ImGui::SetTooltip(was_lab ? "收起为工作室简洁模式 (Ctrl+E)" : "展开研发专家工作台 (Ctrl+E)");
+        ImGui::SetTooltip("切换 工作室 / 专家工作台 (Ctrl+E)");
       }
-      if (was_lab) {
-        const ImVec2 bmin = ImGui::GetItemRectMin();
-        const ImVec2 bmax = ImGui::GetItemRectMax();
-        ImGui::GetWindowDrawList()->AddCircleFilled(
-            ImVec2(bmin.x + 10.0f * dpi, (bmin.y + bmax.y) * 0.5f),
-            2.6f * dpi, theme::colors::u32(theme::colors::kAccent), 10);
-      }
-      ImGui::PopStyleVar();
-      ImGui::PopStyleColor(4);
       recordTitlebarItem();
     }
 

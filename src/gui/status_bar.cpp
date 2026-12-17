@@ -22,7 +22,6 @@ void draw_status_bar(GuiAppContext& ctx, float status_bar_y, float status_bar_h)
   const float dpi = ctx.dpi_scale;
   const float pad_x = 12.0f * dpi;
   const float pad_y = 3.0f * dpi;
-  const float btn_h = ImGui::GetTextLineHeight() + 5.0f * dpi;
   const ImU32 hairline_col = theme::colors::u32(theme::colors::kBorderSubtle);
 
   ImGui::SetNextWindowPos(ImVec2(vp->Pos.x, status_bar_y));
@@ -35,16 +34,29 @@ void draw_status_bar(GuiAppContext& ctx, float status_bar_y, float status_bar_h)
                    ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoScrollbar |
                    ImGuiWindowFlags_NoSavedSettings);
   {
-    const char* mode_lbl = ctx.lab_mode ? "研发专家模式 (Ctrl+E 收起)" : "工作室模式 (Ctrl+E 展开工作台)";
-    const float mode_w = ImGui::CalcTextSize(mode_lbl).x + 12.0f * dpi;
-    const float log_w = theme::iconTextButtonWidth("日志", btn_h);
     const bool loaded = ctx.hasLoadedScene();
-    const float right_total_w = (loaded ? (mode_w + 8.0f * dpi) : 0.0f) + log_w;
+    const bool is_ds = ctx.isDatasetScene();
+    const float btn_gap = 4.0f * dpi;
+
+    ImGui::PushFont(nullptr, theme::kFontSizeSmall);
+    const float small_btn_h = std::min(status_bar_h - 6.0f * dpi, ImGui::GetTextLineHeight() + 6.0f * dpi);
+    const float curves_w = is_ds ? theme::iconTextButtonWidth("曲线", small_btn_h) : 0.0f;
+    const float perf_w = is_ds ? theme::iconTextButtonWidth("性能", small_btn_h) : 0.0f;
+    const float log_w = theme::iconTextButtonWidth("日志", small_btn_h);
+    const float small_text_h = ImGui::GetTextLineHeight();
+    const float mono_delta = ctx.fonts.mono ? theme::fontBaselineDelta(ctx.fonts.mono, theme::kFontSizeSmall) : 0.0f;
+    ImGui::PopFont();
+
+    const float insp_w = loaded ? small_btn_h : 0.0f;
+    const float div_extra = loaded ? (10.0f * dpi) : 0.0f;
+    const float right_total_w =
+        (is_ds ? (curves_w + btn_gap + perf_w + btn_gap) : 0.0f) +
+        log_w +
+        (loaded ? (div_extra + insp_w) : 0.0f);
     const float right_start_x = std::max(pad_x, vp->Size.x - right_total_w - pad_x);
     const float clip_right = vp->Pos.x + std::max(pad_x, right_start_x - 14.0f * dpi);
-    const float btn_y = std::floor((status_bar_h - btn_h) * 0.5f + 0.5f);
-    const float text_y = std::floor((status_bar_h - ImGui::GetTextLineHeight()) * 0.5f + 0.5f);
-    const float mono_delta = ctx.fonts.mono ? theme::fontBaselineDelta(ctx.fonts.mono, theme::kFontSizeSmall) : 0.0f;
+    const float btn_y = std::floor((status_bar_h - small_btn_h) * 0.5f + 0.5f);
+    const float text_y = std::floor((status_bar_h - small_text_h) * 0.5f + 0.5f);
     const float mono_y = std::floor(text_y + mono_delta + 0.5f);
 
     ImDrawList* dl = ImGui::GetWindowDrawList();
@@ -72,66 +84,81 @@ void draw_status_bar(GuiAppContext& ctx, float status_bar_y, float status_bar_h)
     ImGui::TextColored(theme::colors::kTextMuted, "  ·  高斯 ");
     ImGui::SameLine(0.0f, 0.0f);
     ImGui::TextColored(theme::colors::kTextPrimary, "%s", splat_fmt.c_str());
-    ImGui::SameLine(0.0f, 0.0f);
-    ImGui::TextColored(theme::colors::kTextMuted, "  ·  UI %.0f FPS", ImGui::GetIO().Framerate);
+    if (loaded && ctx.last_render_w > 0 && ctx.last_render_ms > 0.05) {
+      const double vp_fps = 1000.0 / ctx.last_render_ms;
+      ImGui::SameLine(0.0f, 0.0f);
+      ImGui::TextColored(theme::colors::kTextMuted, "  ·  视口 %.1f ms (%.0f FPS)", ctx.last_render_ms, vp_fps);
+    }
     ImGui::PopFont();
 
     if (ctx.export_status.active) {
       ImGui::SameLine(0.0f, 16.0f * dpi);
       ImGui::SetCursorPosY(text_y);
+      ImGui::PushFont(nullptr, theme::kFontSizeSmall);
       const float avail_w = std::max(0.0f, right_start_x - ImGui::GetCursorPosX() - 12.0f * dpi);
       const std::string msg = std::format("{} ({:.0f}%)", ctx.export_status.label, ctx.export_status.progress * 100.0f);
       const std::string clipped = truncateUtf8ToWidth(msg, avail_w);
       if (!clipped.empty()) {
         ImGui::TextColored(theme::colors::kAccent, "%s", clipped.c_str());
       }
+      ImGui::PopFont();
     }
 
     dl->PopClipRect();
 
     float cur_rx = right_start_x;
-    if (loaded) {
+    auto drawDockToggle = [&](const char* lbl, theme::IconType icon, float w, int tab_idx, const char* tooltip) {
       ImGui::SetCursorPos(ImVec2(cur_rx, btn_y));
-      ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 0.0f);
-      ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0, 0, 0, 0));
-      ImGui::PushStyleColor(ImGuiCol_ButtonHovered, theme::colors::kBgInteractive);
-      ImGui::PushStyleColor(ImGuiCol_Text, ctx.lab_mode ? theme::colors::kAccent : theme::colors::kTextSecondary);
-      ImGui::PushFont(nullptr, theme::kFontSizeSmall);
-      if (ImGui::Button((std::string(mode_lbl) + "##SbModeBtn").c_str(), ImVec2(mode_w, btn_h))) {
-        ctx.lab_mode = !ctx.lab_mode;
-        ctx.zen_mode = false;
-        ctx.bottom_dock_open = ctx.lab_mode;
-        if (ctx.lab_mode) ctx.inspector_open = true;
+      const bool active = ctx.bottom_dock_open && !ctx.zen_mode && ctx.bottom_dock_tab == tab_idx;
+      if (theme::ghostIconTextButton(lbl, icon, ImVec2(w, small_btn_h), active)) {
+        if (active) {
+          ctx.bottom_dock_open = false;
+        } else {
+          ctx.bottom_dock_open = true;
+          ctx.zen_mode = false;
+          ctx.bottom_dock_tab = tab_idx;
+        }
       }
-      ImGui::PopFont();
-      if (ImGui::IsItemHovered()) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
-      ImGui::PopStyleColor(3);
-      ImGui::PopStyleVar();
-      cur_rx += mode_w + 8.0f * dpi;
-    }
+      if (tooltip && ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal)) {
+        ImGui::SetTooltip("%s", tooltip);
+      }
+      cur_rx += w + btn_gap;
+    };
 
-    ImGui::SetCursorPos(ImVec2(cur_rx, btn_y));
-    const bool logs_visible = ctx.bottom_dock_open && !ctx.zen_mode && ctx.bottom_dock_tab == 2;
-    if (theme::ghostIconTextButton("日志##SbLogBtn", theme::IconType::Terminal, ImVec2(log_w, btn_h),
-                                   logs_visible)) {
-      if (logs_visible) {
-        ctx.bottom_dock_open = false;
-      } else {
-        ctx.bottom_dock_open = true;
-        ctx.zen_mode = false;
-        ctx.bottom_dock_tab = 2;
-      }
+    ImGui::PushFont(nullptr, theme::kFontSizeSmall);
+    if (is_ds) {
+      drawDockToggle("曲线##SbCurvesBtn", theme::IconType::Chart, curves_w, 0, "展开/收起多维训练曲线");
+      drawDockToggle("性能##SbPerfBtn", theme::IconType::Cpu, perf_w, 1, "展开/收起硬件与渲染性能");
     }
-    if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal)) {
-      ImGui::SetTooltip("独立展开/收起底部实时日志 (`)");
-    }
-    if ((!ctx.bottom_dock_open || ctx.bottom_dock_tab != 2) && (ctx.has_unread_err || ctx.has_unread_warn)) {
+    drawDockToggle("日志##SbLogBtn", theme::IconType::Terminal, log_w, 2, "独立展开/收起底部实时日志 (`)");
+    if (!(ctx.bottom_dock_open && !ctx.zen_mode && ctx.bottom_dock_tab == 2) &&
+        (ctx.has_unread_err || ctx.has_unread_warn)) {
       const ImVec2 bmax = ImGui::GetItemRectMax();
       const ImVec2 bmin = ImGui::GetItemRectMin();
       const ImVec4 dot_col = ctx.has_unread_err ? theme::colors::kDanger : theme::colors::kWarning;
       ImGui::GetWindowDrawList()->AddCircleFilled(
           ImVec2(bmax.x - 4.0f * dpi, bmin.y + 4.0f * dpi),
           3.2f * dpi, theme::colors::u32(dot_col), 10);
+    }
+    ImGui::PopFont();
+
+    if (loaded) {
+      cur_rx += (div_extra - btn_gap);
+      const float div_x = vp->Pos.x + cur_rx - 5.0f * dpi;
+      dl->AddLine(
+          ImVec2(div_x, status_bar_y + 7.0f * dpi),
+          ImVec2(div_x, status_bar_y + status_bar_h - 7.0f * dpi),
+          hairline_col, 1.0f);
+      ImGui::SetCursorPos(ImVec2(cur_rx, btn_y));
+      if (theme::ghostIconButton(
+              "##SbInspectorBtn",
+              theme::IconType::SidebarRight,
+              "展开/收起右侧栏 (Ctrl+B)",
+              ctx.inspector_open && !ctx.zen_mode,
+              small_btn_h)) {
+        ctx.inspector_open = !ctx.inspector_open;
+        ctx.zen_mode = false;
+      }
     }
   }
   ImGui::GetWindowDrawList()->AddLine(
@@ -172,7 +199,7 @@ void draw_shortcuts_modal(GuiAppContext& ctx) {
         ImGui::TextWrapped("%s", desc);
       };
       row("Ctrl + K", "打开全局命令面板（搜索命令 / 相机 / 参数页）");
-      row("Ctrl + E", "切换 工作室简洁模式 / 研发专家工作台");
+      row("Ctrl + E", "切换 工作室模式 / 专家工作台");
       row("Ctrl + + / - / 0", "放大 / 缩小 / 重置界面缩放 (85% ~ 150%)");
       row("Z", "进入 / 退出纯净审片模式（全屏无 UI）");
       row("Space", "开始 / 暂停 / 继续训练");
@@ -183,8 +210,8 @@ void draw_shortcuts_modal(GuiAppContext& ctx) {
       row("左键拖拽", "围绕目标旋转视角（拖拽时浮层自动微淡化）");
       row("中键 / Shift+左键", "平移视口");
       row("WASD / QE", "第一人称漫游（Shift 加速 · Alt 慢速 · 右键+滚轮调速）");
-      row("Ctrl + B", "展开 / 收起右侧审查器");
-      row("Ctrl + F", "展开专家态并聚焦参数搜索框");
+      row("Ctrl + B", "展开 / 收起右侧栏");
+      row("Ctrl + F", "展开专家工作台并聚焦参数搜索框");
       row("` (反引号)", "独立展开 / 收起底部实时日志终端");
       row("F1  /  ?", "打开 / 关闭此快捷键速查表");
       ImGui::EndTable();

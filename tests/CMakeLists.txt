@@ -7,6 +7,7 @@ add_executable(geosunsplat_tests
     test_raster.cpp
     test_train.cpp
     test_app_cli.cpp
+    ${CMAKE_SOURCE_DIR}/src/gui/ui_state.cpp
 )
 
 target_include_directories(geosunsplat_tests PRIVATE

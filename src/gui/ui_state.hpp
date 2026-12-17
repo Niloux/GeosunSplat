@@ -5,6 +5,7 @@
 
 #include <filesystem>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace geosun::splat::gui {
@@ -25,6 +26,8 @@ struct UiState {
   float bottom_dock_height = 220.0f;
   int bottom_dock_tab = 0;   // 0 = Curves, 1 = Perf, 2 = Logs
   bool bottom_dock_open = false;
+  bool lab_mode = false;
+  bool inspector_open = true;
   int lab_param_page = 0;    // 0..5 vertical icon rail tab
   float ui_scale_multiplier = 1.0f;  // 0.85f .. 1.50f
 
@@ -38,6 +41,8 @@ struct UiState {
   std::vector<RecentEntry> recent;
 };
 
+UiState parseUiStateJson(std::string_view json_text);
+std::string serializeUiStateJson(const UiState& state);
 UiState loadUiState();
 void saveUiState(const UiState& state);
 void pushRecent(UiState& state, const std::filesystem::path& path, bool is_dataset);

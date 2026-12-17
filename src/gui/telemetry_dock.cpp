@@ -1167,10 +1167,8 @@ void drawLogsTab(GuiAppContext& ctx, float dpi) {
 void update_unread_logs(GuiAppContext& ctx) {
   const auto& logs = ctx.session.logs();
   const uint64_t total_seen_now = ctx.session.totalLogCount();
-  const bool is_ds = ctx.isDatasetScene();
-  const int effective_tab = is_ds ? ctx.bottom_dock_tab : 2;
   const bool viewing_logs =
-      ctx.bottom_dock_open && !ctx.zen_mode && effective_tab == 2 && ctx.bottom_anim > 0.01f;
+      ctx.bottom_dock_open && !ctx.zen_mode && ctx.bottom_dock_tab == 2 && ctx.bottom_anim > 0.01f;
   if (viewing_logs) {
     ctx.last_seen_log_total = total_seen_now;
     ctx.has_unread_warn = false;
@@ -1270,7 +1268,7 @@ void draw_telemetry_dock(
   ImGui::PopStyleColor();
 
   // Resizable top edge splitter
-  if (ctx.bottom_dock_open && !ctx.zen_mode) {
+  if (ctx.bottom_dock_open && !ctx.zen_mode && (is_ds || ctx.bottom_dock_tab == 2)) {
     const float split_h = 6.0f * dpi;
     ImGui::SetNextWindowPos(ImVec2(vp->Pos.x, dock_y - split_h * 0.5f));
     ImGui::SetNextWindowSize(ImVec2(vp->Size.x, split_h));

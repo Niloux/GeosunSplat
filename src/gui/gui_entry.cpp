@@ -143,9 +143,9 @@ int run_gui(GuiLaunchOptions options) {
   ctx.bottom_dock_open = ui_state.bottom_dock_open;
   ctx.lab_param_page = std::clamp(ui_state.lab_param_page, 0, 5);
   ctx.run_persistence = ui_state.run_persistence;
-  ctx.lab_mode = false;
+  ctx.lab_mode = ui_state.lab_mode;
   ctx.zen_mode = false;
-  ctx.inspector_open = true;
+  ctx.inspector_open = ui_state.inspector_open;
   render_settings.show_frustums = ui_state.show_frustums;
   render_settings.show_cropbox = ui_state.show_cropbox;
   ctx.show_gizmo = ui_state.show_gizmo;
@@ -235,13 +235,11 @@ int run_gui(GuiLaunchOptions options) {
             session.config(), session.lockedClosedBlack(), render_settings);
         viewport_bridge.frameLoadedContent(session, nav, render_settings);
         compare_panel.resetResources();
-        ctx.inspector_open = true;
         ctx.zen_mode = false;
         ctx.output_dir_confirmed_for_scene = session.outputPathExplicit();
         ctx.clearResumeCheckpoint(false);
         if (!load_done.is_dataset) {
           ctx.main_tab = 0;
-          ctx.lab_mode = false;
         }
         ctx.banner_error.clear();
         ctx.showToast(
@@ -342,7 +340,7 @@ int run_gui(GuiLaunchOptions options) {
         ctx.show_command_palette = true;
       }
       if (cur_io.KeyCtrl && !cur_io.KeyAlt && !cur_io.KeyShift && ImGui::IsKeyPressed(ImGuiKey_E) &&
-          ctx.hasLoadedScene()) {
+          ctx.isDatasetScene()) {
         ctx.lab_mode = !ctx.lab_mode;
         ctx.zen_mode = false;
         ctx.bottom_dock_open = ctx.lab_mode;
@@ -437,9 +435,10 @@ int run_gui(GuiLaunchOptions options) {
 
     const bool has_scene = ctx.hasLoadedScene();
     const bool is_ds = ctx.isDatasetScene();
-    const bool want_left = has_scene && ctx.lab_mode && !ctx.zen_mode && is_ds;
+    const bool effective_lab = is_ds && ctx.lab_mode;
+    const bool want_left = has_scene && effective_lab && !ctx.zen_mode;
     const bool want_right = has_scene && ctx.inspector_open && !ctx.zen_mode;
-    const bool want_bottom = !ctx.zen_mode && ctx.bottom_dock_open;
+    const bool want_bottom = !ctx.zen_mode && ctx.bottom_dock_open && (is_ds || ctx.bottom_dock_tab == 2);
 
     auto snap_anim = [](float v) {
       if (v < 0.002f) return 0.0f;
@@ -453,7 +452,7 @@ int run_gui(GuiLaunchOptions options) {
     const float max_left_w = std::max(160.0f * dpi, std::min(380.0f * dpi, vp->Size.x * 0.28f));
     const float min_left_w = std::min(220.0f * dpi, max_left_w);
     const float target_left_w = std::clamp(ctx.left_outliner_width * dpi, min_left_w, max_left_w);
-    const float right_base_w = (ctx.lab_mode && is_ds) ? ctx.lab_inspector_width : ctx.studio_inspector_width;
+    const float right_base_w = effective_lab ? ctx.lab_inspector_width : ctx.studio_inspector_width;
     const float max_right_w = std::max(200.0f * dpi, std::min(560.0f * dpi, vp->Size.x * 0.44f));
     const float min_right_w = std::min(290.0f * dpi, max_right_w);
     const float target_right_w = std::clamp(right_base_w * dpi, min_right_w, max_right_w);
@@ -501,6 +500,8 @@ int run_gui(GuiLaunchOptions options) {
   ctx.ui_state.bottom_dock_height = ctx.bottom_dock_height;
   ctx.ui_state.bottom_dock_tab = ctx.bottom_dock_tab;
   ctx.ui_state.bottom_dock_open = ctx.bottom_dock_open;
+  ctx.ui_state.lab_mode = ctx.lab_mode;
+  ctx.ui_state.inspector_open = ctx.inspector_open;
   ctx.ui_state.lab_param_page = ctx.lab_param_page;
   ctx.ui_state.ui_scale_multiplier = ctx.ui_scale_multiplier;
   ctx.ui_state.run_persistence = ctx.run_persistence;

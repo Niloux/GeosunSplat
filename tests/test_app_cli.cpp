@@ -7,6 +7,7 @@
 #include "app/training_session.hpp"
 #include "base/platform.hpp"
 #include "gui/telemetry_math.hpp"
+#include "gui/ui_state.hpp"
 #include "io/checkpoint_io.hpp"
 #include "io/scene_bundle.h"
 #include "io/scene_policy.hpp"
@@ -699,6 +700,30 @@ TEST(TelemetryMathTest, FormatsTicksSmoothsEmaAndComputesRobustAxisRanges) {
   ASSERT_TRUE(r_far.valid);
   EXPECT_FALSE(show_cap_far);
   EXPECT_LT(r_far.max_val, 1.0);
+}
+
+TEST(UiStateTest, PersistsWorkspaceLayoutAndDefaultsMissingLegacyFields) {
+  using namespace geosun::splat::gui;
+
+  // Legacy JSON without lab_mode / inspector_open must default safely.
+  const auto legacy = parseUiStateJson(R"({"bottom_dock_open": true, "bottom_dock_tab": 2})");
+  EXPECT_FALSE(legacy.lab_mode);
+  EXPECT_TRUE(legacy.inspector_open);
+  EXPECT_TRUE(legacy.bottom_dock_open);
+  EXPECT_EQ(legacy.bottom_dock_tab, 2);
+
+  // Full roundtrip preserves lab_mode = true and inspector_open = false.
+  UiState s{};
+  s.lab_mode = true;
+  s.inspector_open = false;
+  s.bottom_dock_open = true;
+  s.bottom_dock_tab = 1;
+  const std::string dumped = serializeUiStateJson(s);
+  const auto loaded = parseUiStateJson(dumped);
+  EXPECT_TRUE(loaded.lab_mode);
+  EXPECT_FALSE(loaded.inspector_open);
+  EXPECT_TRUE(loaded.bottom_dock_open);
+  EXPECT_EQ(loaded.bottom_dock_tab, 1);
 }
 #endif
 
