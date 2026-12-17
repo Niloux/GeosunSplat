@@ -38,6 +38,7 @@ add_library(gsplat_gui STATIC
     status_bar.cpp
     telemetry_dock.hpp
     telemetry_dock.cpp
+    telemetry_math.hpp
     theme.hpp
     theme.cpp
     title_bar.hpp

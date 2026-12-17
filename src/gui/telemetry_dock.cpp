@@ -2,9 +2,11 @@
 
 #include "gui/telemetry_dock.hpp"
 
+#include "app/training_session.hpp"
 #include "base/log.hpp"
 #include "gui/app_context.hpp"
 #include "gui/gui_helpers.hpp"
+#include "gui/telemetry_math.hpp"
 #include "gui/theme.hpp"
 
 #include <imgui.h>
@@ -12,7 +14,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <format>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -20,6 +24,8 @@
 namespace geosun::splat::gui {
 
 namespace {
+
+constexpr float kSubLossEmaAlpha = 0.15f;
 
 void refreshPlotCache(GuiAppContext& ctx) {
   const auto& iters = ctx.session.lossIters();
@@ -35,19 +41,31 @@ void refreshPlotCache(GuiAppContext& ctx) {
   constexpr size_t kMaxPts = 1200;
   const size_t n = iters.size();
   const float last_it = n > 0 ? iters.back() : 0.0f;
+  const bool has_sub = (photo.size() == n && depth.size() == n && normal.size() == n &&
+                        dist.size() == n && reg.size() == n && splats.size() == n);
+
+  if (n == 0 || raw.size() != n) {
+    ctx.plot_src_count = 0;
+    ctx.plot_last_iter = 0.0f;
+    ctx.plot_iters.clear();
+    ctx.plot_photo_ema.clear();
+    ctx.plot_depth_ema.clear();
+    ctx.plot_normal_ema.clear();
+    ctx.plot_distortion_ema.clear();
+    ctx.plot_reg_ema.clear();
+    return;
+  }
+
+  const bool same_source = (ctx.plot_src_count == n && ctx.plot_last_iter == last_it);
+  if (same_source && (n <= kMaxPts ? ctx.plot_iters.empty() : ctx.plot_iters.size() == kMaxPts)) {
+    if (!has_sub || ctx.plot_photo_ema.size() == (n <= kMaxPts ? n : kMaxPts)) {
+      return;
+    }
+  }
 
   const double now_sec = ImGui::GetTime();
-  if (n <= kMaxPts || raw.size() != n) {
-    ctx.plot_src_count = n;
-    ctx.plot_last_iter = last_it;
-    ctx.plot_last_refresh_sec = now_sec;
-    ctx.plot_iters.clear();
-    return;
-  }
-  if (ctx.plot_src_count == n && ctx.plot_last_iter == last_it && ctx.plot_iters.size() == kMaxPts) {
-    return;
-  }
-  if (ctx.stats.state == app::SessionState::Training &&
+  if (n > kMaxPts &&
+      ctx.stats.state == app::SessionState::Training &&
       ctx.plot_iters.size() == kMaxPts &&
       ctx.plot_src_count > kMaxPts &&
       (now_sec - ctx.plot_last_refresh_sec) < 0.20) {
@@ -57,10 +75,26 @@ void refreshPlotCache(GuiAppContext& ctx) {
   ctx.plot_src_count = n;
   ctx.plot_last_iter = last_it;
   ctx.plot_last_refresh_sec = now_sec;
-  const bool has_ema = (ema.size() == n);
-  const bool has_sub = (photo.size() == n && depth.size() == n && normal.size() == n &&
-                        dist.size() == n && reg.size() == n && splats.size() == n);
 
+  if (n <= kMaxPts) {
+    ctx.plot_iters.clear();
+    if (has_sub) {
+      telemetry::computeSeriesEma(photo, kSubLossEmaAlpha, ctx.plot_photo_ema);
+      telemetry::computeSeriesEma(depth, kSubLossEmaAlpha, ctx.plot_depth_ema);
+      telemetry::computeSeriesEma(normal, kSubLossEmaAlpha, ctx.plot_normal_ema);
+      telemetry::computeSeriesEma(dist, kSubLossEmaAlpha, ctx.plot_distortion_ema);
+      telemetry::computeSeriesEma(reg, kSubLossEmaAlpha, ctx.plot_reg_ema);
+    } else {
+      ctx.plot_photo_ema.clear();
+      ctx.plot_depth_ema.clear();
+      ctx.plot_normal_ema.clear();
+      ctx.plot_distortion_ema.clear();
+      ctx.plot_reg_ema.clear();
+    }
+    return;
+  }
+
+  const bool has_ema = (ema.size() == n);
   ctx.plot_iters.resize(kMaxPts);
   ctx.plot_loss_raw.resize(kMaxPts);
   ctx.plot_loss_ema.resize(has_ema ? kMaxPts : 0);
@@ -119,24 +153,209 @@ void refreshPlotCache(GuiAppContext& ctx) {
       ctx.plot_splats_m[b + 1] = static_cast<float>(ssp * inv);
     }
   }
+
+  if (has_sub) {
+    telemetry::computeSeriesEma(ctx.plot_photo, kSubLossEmaAlpha, ctx.plot_photo_ema);
+    telemetry::computeSeriesEma(ctx.plot_depth, kSubLossEmaAlpha, ctx.plot_depth_ema);
+    telemetry::computeSeriesEma(ctx.plot_normal, kSubLossEmaAlpha, ctx.plot_normal_ema);
+    telemetry::computeSeriesEma(ctx.plot_distortion, kSubLossEmaAlpha, ctx.plot_distortion_ema);
+    telemetry::computeSeriesEma(ctx.plot_reg, kSubLossEmaAlpha, ctx.plot_reg_ema);
+  } else {
+    ctx.plot_photo_ema.clear();
+    ctx.plot_depth_ema.clear();
+    ctx.plot_normal_ema.clear();
+    ctx.plot_distortion_ema.clear();
+    ctx.plot_reg_ema.clear();
+  }
+}
+
+// Scheme A: Render anti-aliased polylines, stairsteps, fills, and crosshairs directly via
+// ImPlot::PlotToPixels + ImDrawList::AddPolyline so Dear ImGui 1.93's native TexUvLines AA
+// pipeline is used (bypassing ImPlot 1.0's incompatible TexUvLines UV reader).
+
+void drawPlotPolylineAA(
+    ImDrawList* dl,
+    std::span<const float> xs,
+    std::span<const float> ys,
+    const ImVec4& color,
+    float thickness,
+    ImAxis y_axis = ImAxis_Y1) {
+  const size_t n = std::min(xs.size(), ys.size());
+  if (!dl || n == 0) return;
+
+  const ImU32 col = ImGui::ColorConvertFloat4ToU32(color);
+  std::vector<ImVec2> seg;
+  seg.reserve(n);
+  auto flush = [&]() {
+    if (seg.size() >= 2) {
+      dl->AddPolyline(seg.data(), static_cast<int>(seg.size()), col, ImDrawFlags_None, thickness);
+    } else if (seg.size() == 1) {
+      dl->AddCircleFilled(seg[0], std::max(1.5f, thickness * 1.1f), col, 12);
+    }
+    seg.clear();
+  };
+
+  for (size_t i = 0; i < n; ++i) {
+    if (!std::isfinite(xs[i]) || !std::isfinite(ys[i])) {
+      flush();
+      continue;
+    }
+    seg.push_back(ImPlot::PlotToPixels(static_cast<double>(xs[i]), static_cast<double>(ys[i]), ImAxis_X1, y_axis));
+  }
+  flush();
+}
+
+void drawPlotStairsAA(
+    ImDrawList* dl,
+    std::span<const float> xs,
+    std::span<const float> ys,
+    const ImVec4& color,
+    float thickness,
+    ImAxis y_axis = ImAxis_Y1) {
+  const size_t n = std::min(xs.size(), ys.size());
+  if (!dl || n == 0) return;
+
+  const ImU32 col = ImGui::ColorConvertFloat4ToU32(color);
+  std::vector<ImVec2> pts;
+  pts.reserve(n * 2);
+  bool have_prev = false;
+  ImVec2 prev_px{};
+  for (size_t i = 0; i < n; ++i) {
+    if (!std::isfinite(xs[i]) || !std::isfinite(ys[i])) {
+      if (pts.size() >= 2) {
+        dl->AddPolyline(pts.data(), static_cast<int>(pts.size()), col, ImDrawFlags_None, thickness);
+      }
+      pts.clear();
+      have_prev = false;
+      continue;
+    }
+    const ImVec2 cur_px =
+        ImPlot::PlotToPixels(static_cast<double>(xs[i]), static_cast<double>(ys[i]), ImAxis_X1, y_axis);
+    if (have_prev && std::abs(cur_px.y - prev_px.y) > 0.25f) {
+      pts.push_back(ImVec2(cur_px.x, prev_px.y));
+    }
+    pts.push_back(cur_px);
+    prev_px = cur_px;
+    have_prev = true;
+  }
+  if (pts.size() >= 2) {
+    dl->AddPolyline(pts.data(), static_cast<int>(pts.size()), col, ImDrawFlags_None, thickness);
+  } else if (pts.size() == 1) {
+    dl->AddCircleFilled(pts[0], std::max(1.5f, thickness * 1.1f), col, 12);
+  }
+}
+
+void drawPlotShadedArea(
+    ImDrawList* dl,
+    std::span<const float> xs,
+    std::span<const float> ys,
+    double y_base,
+    const ImVec4& color,
+    float alpha,
+    bool stairstep = false,
+    ImAxis y_axis = ImAxis_Y1) {
+  const size_t n = std::min(xs.size(), ys.size());
+  if (!dl || n < 2 || alpha <= 0.001f) return;
+
+  const float y_base_px = ImPlot::PlotToPixels(static_cast<double>(xs[0]), y_base, ImAxis_X1, y_axis).y;
+  const ImU32 fill_col = ImGui::ColorConvertFloat4ToU32(ImVec4(color.x, color.y, color.z, alpha));
+
+  bool have_prev = false;
+  ImVec2 prev_px{};
+  for (size_t i = 0; i < n; ++i) {
+    if (!std::isfinite(xs[i]) || !std::isfinite(ys[i])) {
+      have_prev = false;
+      continue;
+    }
+    const ImVec2 cur_px =
+        ImPlot::PlotToPixels(static_cast<double>(xs[i]), static_cast<double>(ys[i]), ImAxis_X1, y_axis);
+    if (have_prev && cur_px.x >= prev_px.x) {
+      if (stairstep) {
+        const ImVec2 top_r(cur_px.x, prev_px.y);
+        dl->AddQuadFilled(prev_px, top_r, ImVec2(cur_px.x, y_base_px), ImVec2(prev_px.x, y_base_px), fill_col);
+      } else {
+        dl->AddQuadFilled(prev_px, cur_px, ImVec2(cur_px.x, y_base_px), ImVec2(prev_px.x, y_base_px), fill_col);
+      }
+    }
+    prev_px = cur_px;
+    have_prev = true;
+  }
+}
+
+void drawPlotHLineDashed(
+    ImDrawList* dl,
+    double y_val,
+    const ImVec4& color,
+    float thickness,
+    float dpi,
+    ImAxis y_axis = ImAxis_Y1) {
+  if (!dl || !std::isfinite(y_val)) return;
+  const ImVec2 pmin = ImPlot::GetPlotPos();
+  const ImVec2 psz = ImPlot::GetPlotSize();
+  const ImPlotRect lim = ImPlot::GetPlotLimits(ImAxis_X1, y_axis);
+  if (y_val < lim.Y.Min || y_val > lim.Y.Max) return;
+
+  const float py = ImPlot::PlotToPixels(lim.X.Min, y_val, ImAxis_X1, y_axis).y;
+  const float dash = 5.0f * dpi;
+  const float gap = 4.0f * dpi;
+  const ImU32 col = ImGui::ColorConvertFloat4ToU32(color);
+  for (float x = pmin.x; x < pmin.x + psz.x; x += dash + gap) {
+    dl->AddLine(ImVec2(x, py), ImVec2(std::min(x + dash, pmin.x + psz.x), py), col, thickness);
+  }
+}
+
+void drawPlotCrosshairAndDot(
+    ImDrawList* dl,
+    double x_val,
+    double y_val,
+    const ImVec4& dot_color,
+    float dpi,
+    ImAxis y_axis = ImAxis_Y1) {
+  if (!dl || !std::isfinite(x_val) || !std::isfinite(y_val)) return;
+  const ImVec2 pmin = ImPlot::GetPlotPos();
+  const ImVec2 psz = ImPlot::GetPlotSize();
+  const ImVec2 pt = ImPlot::PlotToPixels(x_val, y_val, ImAxis_X1, y_axis);
+  dl->AddLine(ImVec2(pt.x, pmin.y), ImVec2(pt.x, pmin.y + psz.y), IM_COL32(255, 255, 255, 42), 1.0f);
+  dl->AddCircleFilled(pt, 4.8f * dpi, ImGui::ColorConvertFloat4ToU32(ImVec4(dot_color.x, dot_color.y, dot_color.z, 0.25f)), 16);
+  dl->AddCircleFilled(pt, 2.8f * dpi, ImGui::ColorConvertFloat4ToU32(dot_color), 16);
+  dl->AddCircle(pt, 2.8f * dpi, IM_COL32(13, 15, 17, 220), 16, 1.0f);
 }
 
 void drawSubToggleChip(const char* label, bool* val, const ImVec4& col, float dpi) {
   const bool on = *val;
+  const char* hash = std::strstr(label, "##");
+  const char* text_end = hash ? hash : (label + std::strlen(label));
   ImGui::PushFont(nullptr, theme::kFontSizeSmall);
-  const float w = ImGui::CalcTextSize(label).x + 10.0f * dpi;
+  const ImVec2 tsz = ImGui::CalcTextSize(label, text_end);
+  const float dot_r = 2.6f * dpi;
+  const float pad_x = 6.0f * dpi;
+  const float gap = 4.5f * dpi;
+  const float w = pad_x * 2.0f + dot_r * 2.0f + gap + tsz.x;
   const float h = ImGui::GetTextLineHeight() + 4.0f * dpi;
-  ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(5.0f * dpi, 2.0f * dpi));
-  ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 4.0f * dpi);
-  ImGui::PushStyleColor(ImGuiCol_Button, on ? ImVec4(col.x, col.y, col.z, 0.18f) : theme::colors::kBgElevated);
-  ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(col.x, col.y, col.z, 0.28f));
-  ImGui::PushStyleColor(ImGuiCol_Text, on ? col : theme::colors::kTextMuted);
-  if (ImGui::Button(label, ImVec2(w, h))) {
-    *val = !*val;
-  }
-  if (ImGui::IsItemHovered()) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
-  ImGui::PopStyleColor(3);
-  ImGui::PopStyleVar(2);
+
+  const ImVec2 pmin = ImGui::GetCursorScreenPos();
+  const ImVec2 pmax(pmin.x + w, pmin.y + h);
+  ImGui::PushID(label);
+  const bool clicked = ImGui::InvisibleButton("##chip", ImVec2(w, h));
+  const bool hovered = ImGui::IsItemHovered();
+  if (hovered) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+  if (clicked) *val = !*val;
+
+  ImDrawList* dl = ImGui::GetWindowDrawList();
+  const float r = 4.0f * dpi;
+  const ImVec4 bg = on ? ImVec4(col.x, col.y, col.z, hovered ? 0.24f : 0.16f)
+                       : (hovered ? theme::colors::kBgInteractive : theme::colors::kBgElevated);
+  const ImVec4 brd = on ? ImVec4(col.x, col.y, col.z, 0.42f) : theme::colors::kBorderSubtle;
+  dl->AddRectFilled(pmin, pmax, theme::colors::u32(bg), r);
+  dl->AddRect(pmin, pmax, theme::colors::u32(brd), r, 0, 1.0f);
+
+  const float cy = (pmin.y + pmax.y) * 0.5f;
+  const ImVec4 dot_col = on ? col : ImVec4(col.x, col.y, col.z, 0.45f);
+  dl->AddCircleFilled(ImVec2(pmin.x + pad_x + dot_r, cy), dot_r, theme::colors::u32(dot_col), 10);
+  dl->AddText(ImVec2(pmin.x + pad_x + dot_r * 2.0f + gap, std::floor(cy - tsz.y * 0.5f + 0.5f)),
+              theme::colors::u32(on ? theme::colors::kTextPrimary : theme::colors::kTextMuted),
+              label, text_end);
+  ImGui::PopID();
   ImGui::PopFont();
 }
 
@@ -148,22 +367,26 @@ void drawScheduleStrip(const GuiAppContext& ctx, float dpi, float right_reserve)
   struct RawNode {
     int iter = 0;
     std::string text;
+    std::string desc;
   };
   std::vector<RawNode> raw_nodes;
   if (cfg.sb_lobes > 0) {
-    raw_nodes.push_back({cfg.sb_start_iter, std::format("SB {}", cfg.sb_start_iter)});
+    raw_nodes.push_back({cfg.sb_start_iter, std::format("SB 解锁 {}", cfg.sb_start_iter), "Spherical Beta 镜面高光解锁"});
   }
   if (cfg.use_exposure_correction) {
-    raw_nodes.push_back({cfg.exposure_grid_start_iter, std::format("外观网格 {}", cfg.exposure_grid_start_iter)});
+    raw_nodes.push_back({cfg.exposure_grid_start_iter, std::format("外观网格 {}", cfg.exposure_grid_start_iter), "双边外观网格开启"});
   }
-  raw_nodes.push_back({cfg.grow_until_iter, std::format("停生长 {}", cfg.grow_until_iter)});
-  raw_nodes.push_back({cfg.stop_refine, std::format("停致密 {}", cfg.stop_refine)});
-  raw_nodes.push_back({total, std::format("终评 {}", total)});
+  raw_nodes.push_back({cfg.grow_until_iter, std::format("停生长 {}", cfg.grow_until_iter), "MRNF 停止新增高斯"});
+  raw_nodes.push_back({cfg.stop_refine, std::format("停致密 {}", cfg.stop_refine), "MRNF 停止全部致密化"});
+  raw_nodes.push_back({total, std::format("终评 {}", total), "最终验证与收尾"});
   std::stable_sort(raw_nodes.begin(), raw_nodes.end(),
                    [](const RawNode& a, const RawNode& b) { return a.iter < b.iter; });
 
   struct Node {
+    int iter = 0;
     std::string text;
+    std::string desc;
+    const char* status_lbl = "未到达";
     ImVec4 col;
   };
   std::vector<Node> nodes;
@@ -171,16 +394,25 @@ void drawScheduleStrip(const GuiAppContext& ctx, float dpi, float right_reserve)
   for (size_t i = 0; i < raw_nodes.size(); ++i) {
     const int step_it = raw_nodes[i].iter;
     ImVec4 col = theme::colors::kTextMuted;
+    const char* st_lbl = "未到达";
     if (cur > 0) {
       if (i + 1 < raw_nodes.size()) {
         const int next_it = raw_nodes[i + 1].iter;
-        if (cur >= next_it && cur >= step_it) col = theme::colors::kSuccess;
-        else if (cur >= step_it) col = theme::colors::kAccent;
+        if (cur >= next_it && cur >= step_it) {
+          col = theme::colors::kSuccess;
+          st_lbl = "已完成";
+        } else if (cur >= step_it) {
+          col = theme::colors::kAccent;
+          st_lbl = "进行中";
+        }
       } else {
-        if (cur >= step_it) col = theme::colors::kSuccess;
+        if (cur >= step_it) {
+          col = theme::colors::kSuccess;
+          st_lbl = "已完成";
+        }
       }
     }
-    nodes.push_back({raw_nodes[i].text, col});
+    nodes.push_back({step_it, raw_nodes[i].text, raw_nodes[i].desc, st_lbl, col});
   }
 
   if (ctx.fonts.mono) ImGui::PushFont(ctx.fonts.mono, theme::kFontSizeSmall);
@@ -196,6 +428,7 @@ void drawScheduleStrip(const GuiAppContext& ctx, float dpi, float right_reserve)
   const float right_x = ImGui::GetWindowContentRegionMax().x - right_reserve - total_w;
   if (right_x > ImGui::GetItemRectMax().x - ImGui::GetWindowPos().x + 16.0f * dpi) {
     ImGui::SameLine(right_x);
+    ImGui::BeginGroup();
     ImGui::AlignTextToFramePadding();
     for (size_t i = 0; i < nodes.size(); ++i) {
       if (i > 0) {
@@ -204,6 +437,14 @@ void drawScheduleStrip(const GuiAppContext& ctx, float dpi, float right_reserve)
         ImGui::SameLine(0.0f, 0.0f);
       }
       ImGui::TextColored(nodes[i].col, "%s", nodes[i].text.c_str());
+    }
+    ImGui::EndGroup();
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+      std::string tip = "训练日程节点";
+      for (const auto& nd : nodes) {
+        tip += std::format("\nIter {} · {} ({})", nd.iter, nd.desc, nd.status_lbl);
+      }
+      ImGui::SetTooltip("%s", tip.c_str());
     }
   }
   ImGui::PopFont();
@@ -216,11 +457,16 @@ void drawCurvesTab(GuiAppContext& ctx, float dpi) {
   const auto& iters = use_cache ? ctx.plot_iters : src_iters;
   const auto& raw = use_cache ? ctx.plot_loss_raw : ctx.session.lossValues();
   const auto& ema = use_cache ? ctx.plot_loss_ema : ctx.session.lossEmaValues();
-  const auto& photo = use_cache ? ctx.plot_photo : ctx.session.photoLossValues();
-  const auto& depth = use_cache ? ctx.plot_depth : ctx.session.depthLossValues();
-  const auto& normal = use_cache ? ctx.plot_normal : ctx.session.normalLossValues();
-  const auto& dist = use_cache ? ctx.plot_distortion : ctx.session.distortionLossValues();
-  const auto& reg = use_cache ? ctx.plot_reg : ctx.session.regLossValues();
+  const auto& photo_raw = use_cache ? ctx.plot_photo : ctx.session.photoLossValues();
+  const auto& depth_raw = use_cache ? ctx.plot_depth : ctx.session.depthLossValues();
+  const auto& normal_raw = use_cache ? ctx.plot_normal : ctx.session.normalLossValues();
+  const auto& dist_raw = use_cache ? ctx.plot_distortion : ctx.session.distortionLossValues();
+  const auto& reg_raw = use_cache ? ctx.plot_reg : ctx.session.regLossValues();
+  const auto& photo_ema = ctx.plot_photo_ema;
+  const auto& depth_ema = ctx.plot_depth_ema;
+  const auto& normal_ema = ctx.plot_normal_ema;
+  const auto& dist_ema = ctx.plot_distortion_ema;
+  const auto& reg_ema = ctx.plot_reg_ema;
   const auto& splats = use_cache ? ctx.plot_splats_m : ctx.session.splatCountValues();
   const auto& evals = ctx.session.evalHistory();
 
@@ -241,12 +487,31 @@ void drawCurvesTab(GuiAppContext& ctx, float dpi) {
     ImGui::PopStyleColor();
   };
 
+  constexpr ImPlotFlags kBasePlotFlags =
+      ImPlotFlags_NoLegend | ImPlotFlags_NoMenus | ImPlotFlags_NoBoxSelect | ImPlotFlags_NoMouseText;
+
   // Chart 1: Total & Sub Losses
   beginCard("##ChartLoss");
   {
     ImGui::PushFont(nullptr, theme::kFontSizeSmall);
-    ImGui::TextColored(theme::colors::kTextSecondary, "Loss 曲线");
+    const float hdr_y = ImGui::GetCursorPosY();
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextColored(theme::colors::kTextSecondary, "Loss");
+    ImGui::SameLine(0.0f, 6.0f * dpi);
+    {
+      const ImVec2 sw_pos = ImGui::GetCursorScreenPos();
+      const float cy = sw_pos.y + ImGui::GetTextLineHeight() * 0.5f + 2.0f * dpi;
+      ImGui::GetWindowDrawList()->AddLine(
+          ImVec2(sw_pos.x, cy), ImVec2(sw_pos.x + 10.0f * dpi, cy),
+          theme::colors::u32(theme::colors::kAccent), 2.0f * dpi);
+      ImGui::Dummy(ImVec2(12.0f * dpi, ImGui::GetTextLineHeight()));
+      ImGui::SameLine(0.0f, 3.0f * dpi);
+      ImGui::SetCursorPosY(hdr_y);
+      ImGui::AlignTextToFramePadding();
+      ImGui::TextColored(theme::colors::kTextMuted, "Total");
+    }
     ImGui::PopFont();
+
     ImGui::SameLine(0.0f, 6.0f * dpi);
     drawSubToggleChip("光度##sp", &ctx.plot_sub_photo, theme::colors::kTextPrimary, dpi);
     ImGui::SameLine(0.0f, 3.0f * dpi);
@@ -256,7 +521,14 @@ void drawCurvesTab(GuiAppContext& ctx, float dpi) {
     ImGui::SameLine(0.0f, 3.0f * dpi);
     drawSubToggleChip("畸变##sdi", &ctx.plot_sub_distortion, theme::colors::kWarning, dpi);
     ImGui::SameLine(0.0f, 3.0f * dpi);
-    drawSubToggleChip("正则##srg", &ctx.plot_sub_reg, theme::colors::kDanger, dpi);
+    const bool reg_has_neg = telemetry::hasNegativeFinite(reg_raw);
+    drawSubToggleChip(reg_has_neg && ctx.plot_sub_reg ? "正则(右轴)##srg" : "正则##srg",
+                      &ctx.plot_sub_reg, theme::colors::kDanger, dpi);
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+      ImGui::SetTooltip(reg_has_neg
+                            ? "正则项含负对数尺度，勾选时自动使用右侧副 Y 轴避免压扁主 Loss 曲线"
+                            : "显示几何与镜面正则项平滑曲线");
+    }
 
     if (iters.empty()) {
       const char* msg = "开始训练后显示 Loss 与分项曲线";
@@ -265,54 +537,100 @@ void drawCurvesTab(GuiAppContext& ctx, float dpi) {
       ImGui::SetCursorPos(ImVec2(ImGui::GetCursorPosX() + std::max(0.0f, (box.x - sz.x) * 0.5f),
                                  ImGui::GetCursorPosY() + std::max(0.0f, (box.y - sz.y) * 0.45f)));
       ImGui::TextColored(theme::colors::kTextMuted, "%s", msg);
-    } else if (ImPlot::BeginPlot("##DockLossPlot", ImVec2(-1.0f, -1.0f),
-                                 ImPlotFlags_NoLegend | ImPlotFlags_NoMenus | ImPlotFlags_NoBoxSelect)) {
-      ImPlot::SetupAxes(nullptr, nullptr, ImPlotAxisFlags_AutoFit | ImPlotAxisFlags_NoTickLabels, ImPlotAxisFlags_AutoFit);
-      const int cnt = static_cast<int>(iters.size());
-      if (ema.size() == iters.size()) {
-        ImPlotSpec shade;
-        shade.FillColor = theme::colors::kAccent;
-        shade.FillAlpha = 0.12f;
-        ImPlot::PlotShaded("Fill", iters.data(), ema.data(), cnt, 0.0, shade);
-      }
-      if (raw.size() == iters.size()) {
-        ImPlotSpec raw_s;
-        raw_s.LineColor = ImVec4(theme::colors::kAccent.x, theme::colors::kAccent.y, theme::colors::kAccent.z, 0.28f);
-        raw_s.LineWeight = 1.0f;
-        ImPlot::PlotLine("Raw", iters.data(), raw.data(), cnt, raw_s);
-      }
-      if (ema.size() == iters.size()) {
-        ImPlotSpec ema_s;
-        ema_s.LineColor = theme::colors::kAccent;
-        ema_s.LineWeight = 1.8f;
-        ImPlot::PlotLine("EMA", iters.data(), ema.data(), cnt, ema_s);
-      }
-      auto plot_sub = [&](bool on, const std::vector<float>& ys, const char* name, const ImVec4& col) {
-        if (on && ys.size() == iters.size()) {
-          ImPlotSpec sp;
-          sp.LineColor = ImVec4(col.x, col.y, col.z, 0.85f);
-          sp.LineWeight = 1.25f;
-          ImPlot::PlotLine(name, iters.data(), ys.data(), cnt, sp);
-        }
-      };
-      plot_sub(ctx.plot_sub_photo, photo, "Photo", theme::colors::kTextPrimary);
-      plot_sub(ctx.plot_sub_depth, depth, "Depth", theme::colors::kInfo);
-      plot_sub(ctx.plot_sub_normal, normal, "Normal", theme::colors::kSeriesViolet);
-      plot_sub(ctx.plot_sub_distortion, dist, "Dist", theme::colors::kWarning);
-      plot_sub(ctx.plot_sub_reg, reg, "Reg", theme::colors::kDanger);
+    } else if (ImPlot::BeginPlot("##DockLossPlot", ImVec2(-1.0f, -1.0f), kBasePlotFlags)) {
+      const size_t n = iters.size();
+      const bool has_ema = (ema.size() == n);
+      const bool has_sub_ema = (photo_ema.size() == n && depth_ema.size() == n && normal_ema.size() == n &&
+                                dist_ema.size() == n && reg_ema.size() == n);
+      const bool use_reg_y2 = ctx.plot_sub_reg && has_sub_ema && reg_has_neg;
 
-      if (ImPlot::IsPlotHovered() && cnt > 0) {
-        const ImPlotPoint mp = ImPlot::GetPlotMousePos();
-        const auto it = std::lower_bound(iters.begin(), iters.end(), static_cast<float>(mp.x));
-        size_t idx = std::min(static_cast<size_t>(std::distance(iters.begin(), it)), iters.size() - 1);
-        const float ema_v = idx < ema.size() ? ema[idx] : raw[idx];
-        if (photo.size() == iters.size()) {
-          ImGui::SetTooltip("步数 %.0f\nTotal %.5f (EMA %.5f)\n光度 %.5f · 深度 %.5f · 法向 %.5f",
-                            iters[idx], raw[idx], ema_v, photo[idx], depth[idx], normal[idx]);
-        } else {
-          ImGui::SetTooltip("步数 %.0f\nLoss %.5f (EMA %.5f)", iters[idx], raw[idx], ema_v);
+      const double x0 = static_cast<double>(iters.front());
+      const double x1 = std::max(x0 + 1.0, static_cast<double>(iters.back()));
+
+      telemetry::AxisRange y1_range = telemetry::computePaddedRange(
+          has_ema ? std::span<const float>(ema) : std::span<const float>(raw), 0.10, 0.01, 0.0);
+      if (raw.size() == n) {
+        y1_range = telemetry::mergeRanges(y1_range, telemetry::computePaddedRange(raw, 0.06, 0.01, 0.0));
+      }
+      if (has_sub_ema) {
+        if (ctx.plot_sub_photo) y1_range = telemetry::mergeRanges(y1_range, telemetry::computePaddedRange(photo_ema, 0.08, 0.005, 0.0));
+        if (ctx.plot_sub_depth) y1_range = telemetry::mergeRanges(y1_range, telemetry::computePaddedRange(depth_ema, 0.08, 0.005, 0.0));
+        if (ctx.plot_sub_normal) y1_range = telemetry::mergeRanges(y1_range, telemetry::computePaddedRange(normal_ema, 0.08, 0.005, 0.0));
+        if (ctx.plot_sub_distortion) y1_range = telemetry::mergeRanges(y1_range, telemetry::computePaddedRange(dist_ema, 0.08, 0.005, 0.0));
+        if (ctx.plot_sub_reg && !use_reg_y2) {
+          y1_range = telemetry::mergeRanges(y1_range, telemetry::computePaddedRange(reg_ema, 0.08, 0.005, 0.0));
         }
       }
+      if (!y1_range.valid) {
+        y1_range = telemetry::AxisRange{0.0, 1.0, true};
+      }
+
+      ImPlot::SetupAxis(ImAxis_X1, nullptr, ImPlotAxisFlags_NoHighlight);
+      ImPlot::SetupAxisFormat(ImAxis_X1, telemetry::formatIterTick);
+      ImPlot::SetupAxisLimits(ImAxis_X1, x0, x1, ImPlotCond_Always);
+
+      ImPlot::SetupAxis(ImAxis_Y1, nullptr, ImPlotAxisFlags_NoHighlight);
+      ImPlot::SetupAxisLimits(ImAxis_Y1, y1_range.min_val, y1_range.max_val, ImPlotCond_Always);
+
+      telemetry::AxisRange y2_range{};
+      if (use_reg_y2) {
+        y2_range = telemetry::computePaddedRange(reg_ema, 0.14, 0.005);
+        if (!y2_range.valid) y2_range = telemetry::AxisRange{-0.05, 0.01, true};
+        ImPlot::SetupAxis(ImAxis_Y2, nullptr, ImPlotAxisFlags_Opposite | ImPlotAxisFlags_NoGridLines | ImPlotAxisFlags_NoHighlight);
+        ImPlot::SetupAxisLimits(ImAxis_Y2, y2_range.min_val, y2_range.max_val, ImPlotCond_Always);
+      }
+
+      ImPlot::SetupFinish();
+      ImDrawList* dl = ImPlot::GetPlotDrawList();
+      ImPlot::PushPlotClipRect();
+      {
+        if (has_ema) {
+          drawPlotShadedArea(dl, iters, ema, y1_range.min_val, theme::colors::kAccent, 0.10f);
+        }
+        if (raw.size() == n) {
+          drawPlotPolylineAA(dl, iters, raw,
+                             ImVec4(theme::colors::kAccent.x, theme::colors::kAccent.y, theme::colors::kAccent.z, 0.24f),
+                             1.0f * dpi);
+        }
+        if (has_ema) {
+          drawPlotPolylineAA(dl, iters, ema, theme::colors::kAccent, 1.8f * dpi);
+        }
+        if (has_sub_ema) {
+          auto draw_sub = [&](bool on, const std::vector<float>& ys, const ImVec4& col, ImAxis axis = ImAxis_Y1) {
+            if (on && ys.size() == n) {
+              drawPlotPolylineAA(dl, iters, ys, ImVec4(col.x, col.y, col.z, 0.88f), 1.35f * dpi, axis);
+            }
+          };
+          draw_sub(ctx.plot_sub_photo, photo_ema, theme::colors::kTextPrimary);
+          draw_sub(ctx.plot_sub_depth, depth_ema, theme::colors::kInfo);
+          draw_sub(ctx.plot_sub_normal, normal_ema, theme::colors::kSeriesViolet);
+          draw_sub(ctx.plot_sub_distortion, dist_ema, theme::colors::kWarning);
+          if (use_reg_y2) {
+            drawPlotHLineDashed(dl, 0.0, ImVec4(theme::colors::kDanger.x, theme::colors::kDanger.y, theme::colors::kDanger.z, 0.28f), 1.0f, dpi, ImAxis_Y2);
+          }
+          draw_sub(ctx.plot_sub_reg, reg_ema, theme::colors::kDanger, use_reg_y2 ? ImAxis_Y2 : ImAxis_Y1);
+        }
+
+        if (ImPlot::IsPlotHovered() && n > 0) {
+          const ImPlotPoint mp = ImPlot::GetPlotMousePos(ImAxis_X1, ImAxis_Y1);
+          const auto it = std::lower_bound(iters.begin(), iters.end(), static_cast<float>(mp.x));
+          size_t idx = std::min(static_cast<size_t>(std::distance(iters.begin(), it)), n - 1);
+          if (idx > 0 && std::abs(iters[idx - 1] - static_cast<float>(mp.x)) < std::abs(iters[idx] - static_cast<float>(mp.x))) {
+            --idx;
+          }
+          const float ema_v = has_ema ? ema[idx] : raw[idx];
+          drawPlotCrosshairAndDot(dl, iters[idx], ema_v, theme::colors::kAccent, dpi);
+          if (photo_raw.size() == n) {
+            ImGui::SetTooltip(
+                "步数 %.0f\nTotal %.5f (EMA %.5f)\n光度 %.5f · 深度 %.5f · 法向 %.5f\n畸变 %.5f · 正则 %.5f",
+                iters[idx], raw[idx], ema_v, photo_raw[idx], depth_raw[idx], normal_raw[idx],
+                dist_raw[idx], reg_raw[idx]);
+          } else {
+            ImGui::SetTooltip("步数 %.0f\nLoss %.5f (EMA %.5f)", iters[idx], raw[idx], ema_v);
+          }
+        }
+      }
+      ImPlot::PopPlotClipRect();
       ImPlot::EndPlot();
     }
   }
@@ -323,47 +641,58 @@ void drawCurvesTab(GuiAppContext& ctx, float dpi) {
   // Chart 2: Eval Multi-Metric History (PSNR / FLIP / LPIPS / DISTS)
   beginCard("##ChartEval");
   {
-    static constexpr const char* kEvalTitles[] = {
-        "验证集 Eval PSNR (dB)",
-        "验证集 Eval FLIP ↓",
-        "验证集 Eval LPIPS ↓",
-        "验证集 Eval DISTS ↓",
+    bool any_flip = ctx.stats.last_eval.has_value() && ctx.stats.last_eval->has_flip;
+    bool any_perc = ctx.stats.last_eval.has_value() && ctx.stats.last_eval->has_perceptual;
+    for (const auto& pt : evals) {
+      if (pt.has_flip && std::isfinite(pt.flip_mean)) any_flip = true;
+      if (pt.has_perceptual && std::isfinite(pt.lpips) && std::isfinite(pt.dists)) any_perc = true;
+    }
+    const bool eval_enabled[4] = {true, any_flip, any_perc, any_perc};
+    constexpr const char* kEvalDisabledTips[4] = {
+        nullptr,
+        "当前训练未启用或尚未产出 FLIP 感知指标",
+        "当前训练未启用或尚未产出 LPIPS 感知指标",
+        "当前训练未启用或尚未产出 DISTS 感知指标",
     };
-    const int metric_sel = std::clamp(ctx.plot_eval_metric, 0, 3);
+    ctx.plot_eval_metric = std::clamp(ctx.plot_eval_metric, 0, 3);
+    if (!eval_enabled[ctx.plot_eval_metric]) {
+      ctx.plot_eval_metric = 0;
+    }
+
+    const int metric_sel = ctx.plot_eval_metric;
+    const ImVec4 metric_col = (metric_sel == 0) ? theme::colors::kInfo
+                              : (metric_sel == 1) ? theme::colors::kWarning
+                              : (metric_sel == 2) ? theme::colors::kSuccess
+                                                  : theme::colors::kAccent;
+
     ImGui::PushFont(nullptr, theme::kFontSizeSmall);
-    ImGui::TextColored(theme::colors::kTextSecondary, "%s", kEvalTitles[metric_sel]);
+    ImGui::TextColored(theme::colors::kTextSecondary, "验证集 Eval");
     ImGui::PopFont();
     if (ctx.stats.last_eval.has_value()) {
       const auto& le = *ctx.stats.last_eval;
-      std::string ev_s = std::format("{:.2f} dB", le.psnr);
-      if (le.has_flip) ev_s += std::format(" · FLIP {:.3f}", le.flip_mean);
-      if (le.has_perceptual) {
-        ev_s += std::format(" · LPIPS {:.3f} · DISTS {:.3f}", le.lpips, le.dists);
-      } else {
-        ev_s += std::format(" · SSIM {:.3f}", le.ssim);
+      std::string ev_s;
+      if (metric_sel == 0) ev_s = std::format("{:.2f} dB", le.psnr);
+      else if (metric_sel == 1 && le.has_flip) ev_s = std::format("FLIP {:.4f}", le.flip_mean);
+      else if (metric_sel == 2 && le.has_perceptual) ev_s = std::format("LPIPS {:.4f}", le.lpips);
+      else if (metric_sel == 3 && le.has_perceptual) ev_s = std::format("DISTS {:.4f}", le.dists);
+      if (!ev_s.empty()) {
+        if (ctx.fonts.mono) ImGui::PushFont(ctx.fonts.mono, theme::kFontSizeSmall);
+        else ImGui::PushFont(nullptr, theme::kFontSizeSmall);
+        const float ew = ImGui::CalcTextSize(ev_s.c_str()).x;
+        ImGui::SameLine(std::max(ImGui::GetCursorPosX() + 6.0f, ImGui::GetWindowContentRegionMax().x - ew));
+        ImGui::TextColored(metric_col, "%s", ev_s.c_str());
+        ImGui::PopFont();
       }
-      if (ctx.fonts.mono) ImGui::PushFont(ctx.fonts.mono, theme::kFontSizeSmall);
-      else ImGui::PushFont(nullptr, theme::kFontSizeSmall);
-      const float ew = ImGui::CalcTextSize(ev_s.c_str()).x;
-      ImGui::SameLine(std::max(ImGui::GetCursorPosX() + 6.0f, ImGui::GetWindowContentRegionMax().x - ew));
-      ImGui::TextColored(theme::colors::kInfo, "%s", ev_s.c_str());
-      ImGui::PopFont();
     }
 
-    // Compact metric switch chips
+    // Mutually exclusive segmented control for Eval metric
     {
-      auto drawEvalChip = [&](const char* lbl, int idx, const ImVec4& col) {
-        bool active = (ctx.plot_eval_metric == idx);
-        drawSubToggleChip(lbl, &active, col, dpi);
-        if (active) ctx.plot_eval_metric = idx;
-      };
-      drawEvalChip("PSNR", 0, theme::colors::kInfo);
-      ImGui::SameLine(0.0f, 3.0f * dpi);
-      drawEvalChip("FLIP", 1, theme::colors::kWarning);
-      ImGui::SameLine(0.0f, 3.0f * dpi);
-      drawEvalChip("LPIPS", 2, theme::colors::kSuccess);
-      ImGui::SameLine(0.0f, 3.0f * dpi);
-      drawEvalChip("DISTS", 3, theme::colors::kAccent);
+      constexpr const char* kMetricLbls[4] = {"PSNR", "FLIP", "LPIPS", "DISTS"};
+      ImGui::PushFont(nullptr, theme::kFontSizeSmall);
+      const float seg_h = ImGui::GetTextLineHeight() + 6.0f * dpi;
+      theme::segmentedToggle("##EvalMetricSeg", kMetricLbls, 4, &ctx.plot_eval_metric,
+                             seg_h, eval_enabled, kEvalDisabledTips, ImGui::GetContentRegionAvail().x);
+      ImGui::PopFont();
     }
 
     if (evals.empty()) {
@@ -373,12 +702,14 @@ void drawCurvesTab(GuiAppContext& ctx, float dpi) {
       ImGui::SetCursorPos(ImVec2(ImGui::GetCursorPosX() + std::max(0.0f, (box.x - sz.x) * 0.5f),
                                  ImGui::GetCursorPosY() + std::max(0.0f, (box.y - sz.y) * 0.45f)));
       ImGui::TextColored(theme::colors::kTextMuted, "%s", msg);
-    } else if (ImPlot::BeginPlot("##DockEvalPlot", ImVec2(-1.0f, -1.0f),
-                                 ImPlotFlags_NoLegend | ImPlotFlags_NoMenus | ImPlotFlags_NoBoxSelect)) {
+    } else if (ImPlot::BeginPlot("##DockEvalPlot", ImVec2(-1.0f, -1.0f), kBasePlotFlags)) {
       std::vector<float> ex, ey;
+      std::vector<size_t> orig_idx;
       ex.reserve(evals.size());
       ey.reserve(evals.size());
-      for (const auto& pt : evals) {
+      orig_idx.reserve(evals.size());
+      for (size_t i = 0; i < evals.size(); ++i) {
+        const auto& pt = evals[i];
         if (!std::isfinite(pt.iter)) continue;
         float val = pt.psnr;
         bool ok = std::isfinite(pt.psnr);
@@ -388,48 +719,100 @@ void drawCurvesTab(GuiAppContext& ctx, float dpi) {
         if (ok) {
           ex.push_back(pt.iter);
           ey.push_back(val);
+          orig_idx.push_back(i);
         }
       }
-      ImPlot::SetupAxes(nullptr, nullptr, ImPlotAxisFlags_AutoFit | ImPlotAxisFlags_NoTickLabels, ImPlotAxisFlags_AutoFit);
+
+      const double total_it = static_cast<double>(
+          std::max(1, ctx.stats.total_iterations > 0 ? ctx.stats.total_iterations : ctx.session.config().iterations));
+      double x0 = 0.0;
+      double x1 = total_it;
+      if (ex.size() >= 2) {
+        x0 = static_cast<double>(ex.front());
+        x1 = std::max(x0 + 1.0, static_cast<double>(ex.back()));
+        const double xpad = std::max(100.0, (x1 - x0) * 0.06);
+        x0 = std::max(0.0, x0 - xpad);
+        x1 += xpad;
+      } else if (ex.size() == 1) {
+        x0 = 0.0;
+        x1 = std::max(total_it, static_cast<double>(ex[0]) * 1.25);
+      }
+
+      const double min_half = (ctx.plot_eval_metric == 0) ? 1.5 : 0.05;
+      const std::optional<double> clamp_lo = (ctx.plot_eval_metric == 0) ? std::nullopt : std::optional<double>(0.0);
+      auto y_range = telemetry::computePaddedRange(ey, 0.14, min_half, clamp_lo);
+      if (!y_range.valid) {
+        y_range = (ctx.plot_eval_metric == 0) ? telemetry::AxisRange{15.0, 35.0, true}
+                                              : telemetry::AxisRange{0.0, 0.5, true};
+      }
+
+      ImPlot::SetupAxis(ImAxis_X1, nullptr, ImPlotAxisFlags_NoHighlight);
+      ImPlot::SetupAxisFormat(ImAxis_X1, telemetry::formatIterTick);
+      ImPlot::SetupAxisLimits(ImAxis_X1, x0, x1, ImPlotCond_Always);
+      ImPlot::SetupAxis(ImAxis_Y1, nullptr, ImPlotAxisFlags_NoHighlight);
+      ImPlot::SetupAxisLimits(ImAxis_Y1, y_range.min_val, y_range.max_val, ImPlotCond_Always);
+      ImPlot::SetupFinish();
+
+      ImDrawList* dl = ImPlot::GetPlotDrawList();
+      ImPlot::PushPlotClipRect();
       if (!ex.empty()) {
-        const ImVec4 line_col = (ctx.plot_eval_metric == 0) ? theme::colors::kInfo
-                                : (ctx.plot_eval_metric == 1) ? theme::colors::kWarning
-                                : (ctx.plot_eval_metric == 2) ? theme::colors::kSuccess
-                                                              : theme::colors::kAccent;
-        ImPlotSpec line_s;
-        line_s.LineColor = line_col;
-        line_s.LineWeight = 2.0f;
-        line_s.Marker = ImPlotMarker_Circle;
-        line_s.MarkerSize = 4.0f;
-        line_s.MarkerFillColor = line_col;
-        ImPlot::PlotLine("Eval", ex.data(), ey.data(), static_cast<int>(ex.size()), line_s);
+        if (ex.size() == 1) {
+          drawPlotHLineDashed(dl, ey[0], ImVec4(metric_col.x, metric_col.y, metric_col.z, 0.45f), 1.0f, dpi);
+          const ImVec2 pt = ImPlot::PlotToPixels(ex[0], ey[0], ImAxis_X1, ImAxis_Y1);
+          dl->AddCircleFilled(pt, 7.0f * dpi, ImGui::ColorConvertFloat4ToU32(ImVec4(metric_col.x, metric_col.y, metric_col.z, 0.22f)), 20);
+          dl->AddCircleFilled(pt, 4.0f * dpi, ImGui::ColorConvertFloat4ToU32(metric_col), 20);
+          dl->AddCircle(pt, 4.0f * dpi, IM_COL32(13, 15, 17, 230), 20, 1.2f);
+          const std::string lbl = (ctx.plot_eval_metric == 0)
+                                      ? std::format("{:.2f} dB", ey[0])
+                                      : std::format("{:.4f}", ey[0]);
+          if (ctx.fonts.mono) ImGui::PushFont(ctx.fonts.mono, theme::kFontSizeSmall);
+          else ImGui::PushFont(nullptr, theme::kFontSizeSmall);
+          const ImVec2 lsz = ImGui::CalcTextSize(lbl.c_str());
+          const ImVec2 pmax(ImPlot::GetPlotPos().x + ImPlot::GetPlotSize().x,
+                            ImPlot::GetPlotPos().y + ImPlot::GetPlotSize().y);
+          const float tx = (pt.x + 10.0f * dpi + lsz.x < pmax.x) ? (pt.x + 10.0f * dpi) : (pt.x - lsz.x - 10.0f * dpi);
+          const float ty = std::clamp(pt.y - lsz.y * 0.5f, ImPlot::GetPlotPos().y + 4.0f * dpi, pmax.y - lsz.y - 4.0f * dpi);
+          dl->AddText(ImVec2(tx, ty), ImGui::ColorConvertFloat4ToU32(metric_col), lbl.c_str());
+          ImGui::PopFont();
+        } else {
+          drawPlotShadedArea(dl, ex, ey, y_range.min_val, metric_col, 0.08f);
+          drawPlotPolylineAA(dl, ex, ey, metric_col, 2.0f * dpi);
+          for (size_t i = 0; i < ex.size(); ++i) {
+            const ImVec2 pt = ImPlot::PlotToPixels(ex[i], ey[i], ImAxis_X1, ImAxis_Y1);
+            dl->AddCircleFilled(pt, 3.6f * dpi, ImGui::ColorConvertFloat4ToU32(metric_col), 16);
+            dl->AddCircle(pt, 3.6f * dpi, IM_COL32(13, 15, 17, 230), 16, 1.1f);
+          }
+        }
+
+        if (ImPlot::IsPlotHovered()) {
+          const ImPlotPoint mp = ImPlot::GetPlotMousePos(ImAxis_X1, ImAxis_Y1);
+          size_t best_k = 0;
+          float best_d = 1e30f;
+          for (size_t k = 0; k < ex.size(); ++k) {
+            const float d = std::abs(ex[k] - static_cast<float>(mp.x));
+            if (d < best_d) { best_d = d; best_k = k; }
+          }
+          drawPlotCrosshairAndDot(dl, ex[best_k], ey[best_k], metric_col, dpi);
+          const auto& pt = evals[orig_idx[best_k]];
+          std::string tip = std::format(
+              "Iter {:.0f}\nPSNR {:.2f} dB · SSIM {:.4f} · L1 {:.4f}",
+              pt.iter, pt.psnr, pt.ssim, pt.l1);
+          if (pt.has_flip) {
+            tip += std::format("\nFLIP {:.4f} (p95 {:.4f})", pt.flip_mean, pt.flip_p95);
+          }
+          if (pt.has_perceptual) {
+            tip += std::format("\nLPIPS {:.4f} · DISTS {:.4f}", pt.lpips, pt.dists);
+          }
+          if (pt.has_depth || pt.has_alpha) {
+            tip += "\n";
+            if (pt.has_depth) tip += std::format("Depth MAE {:.4f} m", pt.depth_mae_m);
+            if (pt.has_depth && pt.has_alpha) tip += " · ";
+            if (pt.has_alpha) tip += std::format("Hole<95% {:.2f}%", pt.hole_ratio_95 * 100.0f);
+          }
+          ImGui::SetTooltip("%s", tip.c_str());
+        }
       }
-      if (ImPlot::IsPlotHovered()) {
-        const ImPlotPoint mp = ImPlot::GetPlotMousePos();
-        size_t best = 0;
-        float best_d = 1e30f;
-        for (size_t i = 0; i < evals.size(); ++i) {
-          const float d = std::abs(evals[i].iter - static_cast<float>(mp.x));
-          if (d < best_d) { best_d = d; best = i; }
-        }
-        const auto& pt = evals[best];
-        std::string tip = std::format(
-            "Iter {:.0f}\nPSNR {:.2f} dB · SSIM {:.4f} · L1 {:.4f}",
-            pt.iter, pt.psnr, pt.ssim, pt.l1);
-        if (pt.has_flip) {
-          tip += std::format("\nFLIP {:.4f} (p95 {:.4f})", pt.flip_mean, pt.flip_p95);
-        }
-        if (pt.has_perceptual) {
-          tip += std::format("\nLPIPS {:.4f} · DISTS {:.4f}", pt.lpips, pt.dists);
-        }
-        if (pt.has_depth || pt.has_alpha) {
-          tip += "\n";
-          if (pt.has_depth) tip += std::format("Depth MAE {:.4f} m", pt.depth_mae_m);
-          if (pt.has_depth && pt.has_alpha) tip += " · ";
-          if (pt.has_alpha) tip += std::format("Hole<95% {:.2f}%", pt.hole_ratio_95 * 100.0f);
-        }
-        ImGui::SetTooltip("%s", tip.c_str());
-      }
+      ImPlot::PopPlotClipRect();
       ImPlot::EndPlot();
     }
   }
@@ -437,15 +820,18 @@ void drawCurvesTab(GuiAppContext& ctx, float dpi) {
 
   ImGui::SameLine(0.0f, gap);
 
-  // Chart 3: Active Splats Growth (M)
+  // Chart 3: Active Splats Growth (MRNF)
   beginCard("##ChartSplats");
   {
     ImGui::PushFont(nullptr, theme::kFontSizeSmall);
-    ImGui::TextColored(theme::colors::kTextSecondary, "活跃高斯数 (MRNF)");
+    ImGui::TextColored(theme::colors::kTextSecondary, "活跃高斯 (MRNF)");
     ImGui::PopFont();
-    const std::string sp_s = std::format("{:.2f}M / {:.2f}M",
-                                         static_cast<double>(ctx.stats.splat_count) * 1.0e-6,
-                                         static_cast<double>(ctx.session.config().max_cap) * 1.0e-6);
+    const double cur_m = static_cast<double>(ctx.stats.splat_count) * 1.0e-6;
+    const double cap_m = static_cast<double>(ctx.session.config().max_cap) * 1.0e-6;
+    const int cap_pct = (cap_m > 1e-6) ? static_cast<int>(std::lround(std::clamp(cur_m / cap_m, 0.0, 9.99) * 100.0)) : 0;
+    const std::string sp_s = (cap_m > 1e-6)
+                                 ? std::format("{:.2f}M / {:.2f}M ({}%)", cur_m, cap_m, cap_pct)
+                                 : std::format("{:.2f}M", cur_m);
     if (ctx.fonts.mono) ImGui::PushFont(ctx.fonts.mono, theme::kFontSizeSmall);
     else ImGui::PushFont(nullptr, theme::kFontSizeSmall);
     const float sw = ImGui::CalcTextSize(sp_s.c_str()).x;
@@ -460,24 +846,60 @@ void drawCurvesTab(GuiAppContext& ctx, float dpi) {
       ImGui::SetCursorPos(ImVec2(ImGui::GetCursorPosX() + std::max(0.0f, (box.x - sz.x) * 0.5f),
                                  ImGui::GetCursorPosY() + std::max(0.0f, (box.y - sz.y) * 0.45f)));
       ImGui::TextColored(theme::colors::kTextMuted, "%s", msg);
-    } else if (ImPlot::BeginPlot("##DockSplatPlot", ImVec2(-1.0f, -1.0f),
-                                 ImPlotFlags_NoLegend | ImPlotFlags_NoMenus | ImPlotFlags_NoBoxSelect)) {
-      ImPlot::SetupAxes(nullptr, nullptr, ImPlotAxisFlags_AutoFit | ImPlotAxisFlags_NoTickLabels, ImPlotAxisFlags_AutoFit);
-      const int cnt = static_cast<int>(iters.size());
-      ImPlotSpec shade;
-      shade.FillColor = theme::colors::kSuccess;
-      shade.FillAlpha = 0.11f;
-      ImPlot::PlotShaded("SpFill", iters.data(), splats.data(), cnt, 0.0, shade);
-      ImPlotSpec line_s;
-      line_s.LineColor = theme::colors::kSuccess;
-      line_s.LineWeight = 1.8f;
-      ImPlot::PlotLine("SplatsM", iters.data(), splats.data(), cnt, line_s);
-      if (ImPlot::IsPlotHovered() && cnt > 0) {
-        const ImPlotPoint mp = ImPlot::GetPlotMousePos();
-        const auto it = std::lower_bound(iters.begin(), iters.end(), static_cast<float>(mp.x));
-        size_t idx = std::min(static_cast<size_t>(std::distance(iters.begin(), it)), iters.size() - 1);
-        ImGui::SetTooltip("步数 %.0f\n活跃高斯 %.3fM", iters[idx], splats[idx]);
+    } else if (ImPlot::BeginPlot("##DockSplatPlot", ImVec2(-1.0f, -1.0f), kBasePlotFlags)) {
+      const size_t n = iters.size();
+      const double x0 = static_cast<double>(iters.front());
+      const double x1 = std::max(x0 + 1.0, static_cast<double>(iters.back()));
+      bool show_cap_line = false;
+      auto y_range = telemetry::computeMrnfRange(splats, cap_m, show_cap_line);
+      if (!y_range.valid) {
+        y_range = telemetry::AxisRange{0.0, std::max(0.5, cap_m), true};
       }
+
+      ImPlot::SetupAxis(ImAxis_X1, nullptr, ImPlotAxisFlags_NoHighlight);
+      ImPlot::SetupAxisFormat(ImAxis_X1, telemetry::formatIterTick);
+      ImPlot::SetupAxisLimits(ImAxis_X1, x0, x1, ImPlotCond_Always);
+      ImPlot::SetupAxis(ImAxis_Y1, nullptr, ImPlotAxisFlags_NoHighlight);
+      ImPlot::SetupAxisFormat(ImAxis_Y1, "%.2fM");
+      ImPlot::SetupAxisLimits(ImAxis_Y1, y_range.min_val, y_range.max_val, ImPlotCond_Always);
+      ImPlot::SetupFinish();
+
+      ImDrawList* dl = ImPlot::GetPlotDrawList();
+      ImPlot::PushPlotClipRect();
+      {
+        drawPlotShadedArea(dl, iters, splats, y_range.min_val, theme::colors::kSuccess, 0.10f, true);
+        if (show_cap_line) {
+          drawPlotHLineDashed(dl, cap_m, ImVec4(1.0f, 1.0f, 1.0f, 0.25f), 1.0f, dpi);
+          const float cap_py = ImPlot::PlotToPixels(x0, cap_m, ImAxis_X1, ImAxis_Y1).y;
+          const std::string cap_lbl = std::format("上限 {:.2f}M", cap_m);
+          ImGui::PushFont(nullptr, theme::kFontSizeSmall);
+          const ImVec2 lsz = ImGui::CalcTextSize(cap_lbl.c_str());
+          const ImVec2 ppos = ImPlot::GetPlotPos();
+          const ImVec2 psz = ImPlot::GetPlotSize();
+          const float ly = (cap_py - lsz.y - 2.0f * dpi > ppos.y) ? (cap_py - lsz.y - 2.0f * dpi) : (cap_py + 2.0f * dpi);
+          dl->AddText(ImVec2(ppos.x + psz.x - lsz.x - 6.0f * dpi, ly),
+                      theme::colors::u32(theme::colors::kTextMuted), cap_lbl.c_str());
+          ImGui::PopFont();
+        }
+        drawPlotStairsAA(dl, iters, splats, theme::colors::kSuccess, 1.8f * dpi);
+
+        if (ImPlot::IsPlotHovered() && n > 0) {
+          const ImPlotPoint mp = ImPlot::GetPlotMousePos(ImAxis_X1, ImAxis_Y1);
+          const auto it = std::lower_bound(iters.begin(), iters.end(), static_cast<float>(mp.x));
+          size_t idx = std::min(static_cast<size_t>(std::distance(iters.begin(), it)), n - 1);
+          if (idx > 0 && std::abs(iters[idx - 1] - static_cast<float>(mp.x)) < std::abs(iters[idx] - static_cast<float>(mp.x))) {
+            --idx;
+          }
+          drawPlotCrosshairAndDot(dl, iters[idx], splats[idx], theme::colors::kSuccess, dpi);
+          if (cap_m > 1e-6) {
+            const double p = std::clamp(static_cast<double>(splats[idx]) / cap_m * 100.0, 0.0, 999.0);
+            ImGui::SetTooltip("步数 %.0f\n活跃高斯 %.3fM (%.1f%%)", iters[idx], splats[idx], p);
+          } else {
+            ImGui::SetTooltip("步数 %.0f\n活跃高斯 %.3fM", iters[idx], splats[idx]);
+          }
+        }
+      }
+      ImPlot::PopPlotClipRect();
       ImPlot::EndPlot();
     }
   }
@@ -491,34 +913,34 @@ void drawPerfTab(GuiAppContext& ctx, float dpi) {
   const float col_w = std::max(120.0f * dpi, (avail_w - gap * 3.0f) / 4.0f);
 
   const auto& st = ctx.stats;
-  const bool running = (st.state == app::SessionState::Training);
-  const double avg_ips = (st.elapsed_seconds > 0.5 && st.iteration > 0)
-                             ? (static_cast<double>(st.iteration) / st.elapsed_seconds)
-                             : 0.0;
-  const double cur_ips = (running && st.recent_iters_per_sec > 0.01) ? st.recent_iters_per_sec : avg_ips;
+  const auto timing = app::computeTrainingTiming(st);
   const double render_fps = (ctx.last_render_ms > 0.05) ? (1000.0 / ctx.last_render_ms) : 0.0;
+  const bool compact_h = avail_h < 130.0f * dpi;
 
   auto perfCard = [&](const char* id, const char* title, const std::string& value,
                       const ImVec4& val_col, const std::string& sub, float bar_frac = -1.0f) {
     ImGui::PushStyleColor(ImGuiCol_ChildBg, theme::colors::kBgCanvas);
     ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 5.0f * dpi);
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(12.0f * dpi, 10.0f * dpi));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding,
+                        ImVec2(11.0f * dpi, (compact_h ? 7.0f : 10.0f) * dpi));
     ImGui::BeginChild(id, ImVec2(col_w, avail_h), ImGuiChildFlags_Borders, ImGuiWindowFlags_NoScrollbar);
     {
       ImGui::PushFont(nullptr, theme::kFontSizeSmall);
       ImGui::TextColored(theme::colors::kTextSecondary, "%s", title);
       ImGui::PopFont();
-      ImGui::Spacing();
-      if (ctx.fonts.mono) ImGui::PushFont(ctx.fonts.mono, 18.5f);
-      ImGui::TextColored(val_col, "%s", value.c_str());
+      if (!compact_h) ImGui::Spacing();
+      if (ctx.fonts.mono) ImGui::PushFont(ctx.fonts.mono, compact_h ? 16.5f : 18.0f);
+      const std::string elided_val = theme::elideMiddleUtf8(value, ImGui::GetContentRegionAvail().x, 0.55f);
+      ImGui::TextColored(val_col, "%s", elided_val.c_str());
       if (ctx.fonts.mono) ImGui::PopFont();
       if (bar_frac >= 0.0f) {
-        ImGui::Spacing();
-        theme::slimProgressBar(bar_frac, 4.5f * dpi, false);
+        if (!compact_h) ImGui::Spacing();
+        theme::slimProgressBar(bar_frac, 4.0f * dpi, false);
       }
-      ImGui::Spacing();
+      if (!compact_h) ImGui::Spacing();
       ImGui::PushFont(nullptr, theme::kFontSizeSmall);
-      ImGui::TextColored(theme::colors::kTextMuted, "%s", sub.c_str());
+      const std::string elided_sub = truncateUtf8ToWidth(sub, ImGui::GetContentRegionAvail().x);
+      ImGui::TextColored(theme::colors::kTextMuted, "%s", elided_sub.c_str());
       ImGui::PopFont();
     }
     ImGui::EndChild();
@@ -537,8 +959,8 @@ void drawPerfTab(GuiAppContext& ctx, float dpi) {
            ctx.gpu_label, vram_frac);
 
   ImGui::SameLine(0.0f, gap);
-  const std::string ips_val = cur_ips > 0.01 ? std::format("{:.1f} it/s", cur_ips) : "—";
-  const std::string ips_sub = avg_ips > 0.01 ? std::format("全程均值 {:.1f} it/s", avg_ips) : "待启动训练";
+  const std::string ips_val = timing.effective_ips > 0.01 ? std::format("{:.1f} it/s", timing.effective_ips) : "—";
+  const std::string ips_sub = timing.avg_ips > 0.01 ? std::format("本轮均值 {:.1f} it/s", timing.avg_ips) : "待启动训练";
   perfCard("##PerfSpeed", "训练迭代速度", ips_val, theme::colors::kAccent, ips_sub);
 
   ImGui::SameLine(0.0f, gap);
@@ -552,15 +974,15 @@ void drawPerfTab(GuiAppContext& ctx, float dpi) {
   perfCard("##PerfRender", "3D 视口渲染性能", ren_val, theme::colors::kInfo, ren_sub);
 
   ImGui::SameLine(0.0f, gap);
-  std::string eta_s = "—";
-  if (running && cur_ips > 0.01 && st.total_iterations > st.iteration) {
-    eta_s = formatDuration(static_cast<double>(st.total_iterations - st.iteration) / cur_ips);
-  }
-  const std::string time_val = std::format("{} / {}", formatDuration(st.elapsed_seconds), eta_s);
+  const std::string elapsed_s = (st.elapsed_seconds > 0.0 || st.iteration > 0 || st.state == app::SessionState::Training)
+                                    ? formatDuration(st.elapsed_seconds)
+                                    : "—";
+  const std::string eta_s = timing.eta_seconds.has_value() ? formatDuration(*timing.eta_seconds) : "—";
+  const std::string time_val = std::format("{} / {}", elapsed_s, eta_s);
   const std::string cap_sub = std::format("高斯 {} / 上限 {}",
                                           theme::formatCount(st.splat_count),
                                           theme::formatCount(ctx.session.config().max_cap));
-  perfCard("##PerfTime", "已耗时 / 预计剩余", time_val, theme::colors::kTextPrimary, cap_sub);
+  perfCard("##PerfTime", "已运行 / 预计剩余", time_val, theme::colors::kTextPrimary, cap_sub);
 }
 
 void drawLogsTab(GuiAppContext& ctx, float dpi) {
@@ -745,8 +1167,10 @@ void drawLogsTab(GuiAppContext& ctx, float dpi) {
 void update_unread_logs(GuiAppContext& ctx) {
   const auto& logs = ctx.session.logs();
   const uint64_t total_seen_now = ctx.session.totalLogCount();
+  const bool is_ds = ctx.isDatasetScene();
+  const int effective_tab = is_ds ? ctx.bottom_dock_tab : 2;
   const bool viewing_logs =
-      ctx.bottom_dock_open && !ctx.zen_mode && ctx.bottom_dock_tab == 2 && ctx.bottom_anim > 0.01f;
+      ctx.bottom_dock_open && !ctx.zen_mode && effective_tab == 2 && ctx.bottom_anim > 0.01f;
   if (viewing_logs) {
     ctx.last_seen_log_total = total_seen_now;
     ctx.has_unread_warn = false;
@@ -781,6 +1205,9 @@ void draw_telemetry_dock(
 
   if (cur_dock_h <= 2.0f * dpi) return;
 
+  const bool is_ds = ctx.isDatasetScene();
+  int shown_tab = is_ds ? std::clamp(ctx.bottom_dock_tab, 0, 2) : 2;
+
   ImGui::SetNextWindowPos(ImVec2(vp->Pos.x, dock_y));
   ImGui::SetNextWindowSize(ImVec2(vp->Size.x, target_dock_h));
   ImGui::PushStyleColor(ImGuiCol_WindowBg, theme::colors::kBgSurfaceAlt);
@@ -792,10 +1219,20 @@ void draw_telemetry_dock(
                    ImGuiWindowFlags_NoScrollbar);
   {
     constexpr const char* kTabs[] = {"多维训练曲线", "硬件与渲染性能", "实时日志"};
+    const bool tab_enabled[3] = {is_ds, is_ds, true};
+    constexpr const char* kDisabledTips[3] = {
+        "打开数据集后可查看训练曲线",
+        "打开数据集后可查看训练性能遥测",
+        nullptr,
+    };
     const float tab_h = ImGui::GetFrameHeight() * 0.88f;
-    theme::segmentedToggle("##DockTabs", kTabs, 3, &ctx.bottom_dock_tab, tab_h);
+    if (theme::segmentedToggle("##DockTabs", kTabs, 3, &shown_tab, tab_h, tab_enabled, kDisabledTips)) {
+      if (is_ds) {
+        ctx.bottom_dock_tab = shown_tab;
+      }
+    }
 
-    if (ctx.bottom_dock_tab != 2 && (ctx.has_unread_err || ctx.has_unread_warn)) {
+    if (shown_tab != 2 && (ctx.has_unread_err || ctx.has_unread_warn)) {
       const ImVec2 rmax = ImGui::GetItemRectMax();
       const ImVec2 rmin = ImGui::GetItemRectMin();
       const ImVec4 dot_col = ctx.has_unread_err ? theme::colors::kDanger : theme::colors::kWarning;
@@ -806,19 +1243,19 @@ void draw_telemetry_dock(
 
     const float close_btn_sz = tab_h;
     const float close_reserve = close_btn_sz + 10.0f * dpi;
-    if (ctx.isDatasetScene()) {
+    if (is_ds) {
       drawScheduleStrip(ctx, dpi, close_reserve);
     }
 
     ImGui::SameLine(std::max(ImGui::GetCursorPosX() + 8.0f, ImGui::GetWindowContentRegionMax().x - close_btn_sz));
-    if (theme::ghostIconButton("##DockCloseBtn", theme::IconType::Close, "收起底部面板 (`)", false, close_btn_sz)) {
+    if (theme::ghostIconButton("##DockCloseBtn", theme::IconType::Close, "收起底部面板", false, close_btn_sz)) {
       ctx.bottom_dock_open = false;
     }
 
     ImGui::Spacing();
-    if (ctx.bottom_dock_tab == 0) {
+    if (shown_tab == 0) {
       drawCurvesTab(ctx, dpi);
-    } else if (ctx.bottom_dock_tab == 1) {
+    } else if (shown_tab == 1) {
       drawPerfTab(ctx, dpi);
     } else {
       drawLogsTab(ctx, dpi);

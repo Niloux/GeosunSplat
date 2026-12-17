@@ -6,6 +6,7 @@
 #include "app/runtime_context.hpp"
 #include "app/training_session.hpp"
 #include "base/platform.hpp"
+#include "gui/telemetry_math.hpp"
 #include "io/checkpoint_io.hpp"
 #include "io/scene_bundle.h"
 #include "io/scene_policy.hpp"
@@ -20,6 +21,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <string>
 #include <thread>
 #include <vector>
@@ -645,6 +647,58 @@ TEST(TrainingTimingMetricsTest, ComputesResumeSafeAverageSpeedAndEta) {
   EXPECT_FALSE(computeTrainingTiming(st).eta_seconds.has_value());
   st.state = SessionState::Completed;
   EXPECT_FALSE(computeTrainingTiming(st).eta_seconds.has_value());
+}
+
+TEST(TelemetryMathTest, FormatsTicksSmoothsEmaAndComputesRobustAxisRanges) {
+  using namespace geosun::splat::gui::telemetry;
+
+  char buf[32]{};
+  formatIterTick(500.0, buf, sizeof(buf), nullptr);
+  EXPECT_STREQ(buf, "500");
+  formatIterTick(5000.0, buf, sizeof(buf), nullptr);
+  EXPECT_STREQ(buf, "5k");
+  formatIterTick(1500.0, buf, sizeof(buf), nullptr);
+  EXPECT_STREQ(buf, "1.5k");
+
+  const std::vector<float> noisy = {1.0f, 0.0f, std::numeric_limits<float>::quiet_NaN(), 0.0f};
+  std::vector<float> ema;
+  computeSeriesEma(noisy, 0.25f, ema);
+  ASSERT_EQ(ema.size(), noisy.size());
+  EXPECT_FLOAT_EQ(ema[0], 1.0f);
+  EXPECT_FLOAT_EQ(ema[1], 0.75f);
+  EXPECT_FLOAT_EQ(ema[2], 0.75f);
+  EXPECT_FLOAT_EQ(ema[3], 0.5625f);
+
+  const std::vector<float> non_neg = {0.0f, 0.02f, std::numeric_limits<float>::infinity()};
+  const std::vector<float> with_neg = {0.0f, -0.03f, 0.01f};
+  EXPECT_FALSE(hasNegativeFinite(non_neg));
+  EXPECT_TRUE(hasNegativeFinite(with_neg));
+
+  const std::vector<float> single_psnr = {20.79f};
+  const auto r_single = computePaddedRange(single_psnr, 0.12, 1.5);
+  ASSERT_TRUE(r_single.valid);
+  EXPECT_NEAR(r_single.min_val, 19.29, 1e-4);
+  EXPECT_NEAR(r_single.max_val, 22.29, 1e-4);
+
+  const std::vector<float> pos_loss = {0.01f, 0.05f, std::numeric_limits<float>::quiet_NaN()};
+  const auto r_loss = computePaddedRange(pos_loss, 0.10, 0.01, 0.0);
+  ASSERT_TRUE(r_loss.valid);
+  EXPECT_GE(r_loss.min_val, 0.0);
+  EXPECT_GT(r_loss.max_val, 0.05);
+
+  const std::vector<float> mrnf = {1.90f, 2.10f, 2.45f};
+  bool show_cap = false;
+  const auto r_mrnf = computeMrnfRange(mrnf, 2.51, show_cap);
+  ASSERT_TRUE(r_mrnf.valid);
+  EXPECT_TRUE(show_cap);
+  EXPECT_GT(r_mrnf.min_val, 1.5);
+  EXPECT_GE(r_mrnf.max_val, 2.51);
+
+  bool show_cap_far = true;
+  const auto r_far = computeMrnfRange(std::vector<float>{0.50f, 0.70f}, 2.51, show_cap_far);
+  ASSERT_TRUE(r_far.valid);
+  EXPECT_FALSE(show_cap_far);
+  EXPECT_LT(r_far.max_val, 1.0);
 }
 #endif
 

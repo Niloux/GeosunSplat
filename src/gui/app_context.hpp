@@ -85,10 +85,10 @@ struct GuiAppContext {
   bool outliner_only_val = false;
   char outliner_cam_search[128]{};
 
-  // Multi-curve sub-loss series toggles
+  // Multi-curve sub-loss series toggles (default off for clean Total view)
   bool plot_sub_photo = false;
-  bool plot_sub_depth = true;
-  bool plot_sub_normal = true;
+  bool plot_sub_depth = false;
+  bool plot_sub_normal = false;
   bool plot_sub_distortion = false;
   bool plot_sub_reg = false;
   int plot_eval_metric = 0;  // 0 = PSNR, 1 = FLIP, 2 = LPIPS, 3 = DISTS
@@ -187,6 +187,11 @@ struct GuiAppContext {
   std::vector<float> plot_distortion;
   std::vector<float> plot_reg;
   std::vector<float> plot_splats_m;
+  std::vector<float> plot_photo_ema;
+  std::vector<float> plot_depth_ema;
+  std::vector<float> plot_normal_ema;
+  std::vector<float> plot_distortion_ema;
+  std::vector<float> plot_reg_ema;
 
   double vram_used_gb = 0.0;
   double vram_total_gb = 0.0;
