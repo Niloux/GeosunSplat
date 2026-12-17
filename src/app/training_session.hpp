@@ -223,6 +223,7 @@ class TrainingSession {
   ModelSummary modelSummary() const;
   const ScenePolicySummary& policySummary() const noexcept { return policy_summary_; }
   void clearError();
+  std::string consumePerceptualWarning();
   const std::vector<float>& lossIters() const noexcept { return loss_iters_; }
   const std::vector<float>& lossValues() const noexcept { return loss_values_; }
   const std::vector<float>& lossEmaValues() const noexcept { return loss_ema_values_; }
@@ -354,6 +355,7 @@ class TrainingSession {
   bool cached_has_skybox_ = false;
   bool cached_is_point_cloud_ = false;
   std::string last_error_;
+  std::string pending_perceptual_warning_;
   double train_elapsed_sec_ = 0.0;
   std::deque<std::pair<double, int>> speed_samples_;
   double recent_iters_per_sec_ = 0.0;

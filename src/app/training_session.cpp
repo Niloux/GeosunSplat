@@ -20,6 +20,7 @@
 #include <format>
 #include <numeric>
 #include <random>
+#include <utility>
 
 namespace geosun::splat::app {
 namespace {
@@ -171,6 +172,7 @@ void TrainingSession::clearLoadedScene() {
     last_eval_.reset();
     pending_eval_points_.clear();
     last_error_.clear();
+    pending_perceptual_warning_.clear();
   }
 }
 
@@ -280,6 +282,7 @@ bool TrainingSession::startLoadDatasetAsync(const std::filesystem::path& dir,
     std::lock_guard<std::mutex> st_lk(state_mutex_);
     state_ = SessionState::Loading;
     last_error_.clear();
+    pending_perceptual_warning_.clear();
   }
 
   load_thread_ = std::jthread([this, dir, cfg_override_path, base_cfg, auto_load_config](std::stop_token) {
@@ -371,6 +374,7 @@ bool TrainingSession::startLoadStandaloneFileAsync(const std::filesystem::path& 
     std::lock_guard<std::mutex> st_lk(state_mutex_);
     state_ = SessionState::Loading;
     last_error_.clear();
+    pending_perceptual_warning_.clear();
   }
 
   load_thread_ = std::jthread([this, file](std::stop_token) {
@@ -625,6 +629,7 @@ bool TrainingSession::startTraining(std::string& error_out) {
     last_eval_.reset();
     pending_eval_points_.clear();
     last_error_.clear();
+    pending_perceptual_warning_.clear();
   }
 
   const int val_cam_snap = val_cam_count_;
@@ -694,6 +699,9 @@ bool TrainingSession::startTraining(std::string& error_out) {
             if (auto pf_w = tr->preflight_eval_weights({}, false, eval_warn); !pf_w) {
               log::error("Perceptual eval weights invalid ({}); skipping LPIPS/DISTS in GUI session",
                          pf_w.error());
+              std::lock_guard<std::mutex> st_lk(state_mutex_);
+              pending_perceptual_warning_ =
+                  "感知评估权重校验失败，本次训练将跳过 LPIPS/DISTS（详情见日志）";
             } else if (!eval_warn.empty()) {
               log::warn("{}", eval_warn);
             }
@@ -1409,6 +1417,11 @@ ModelSummary TrainingSession::modelSummary() const {
 void TrainingSession::clearError() {
   std::lock_guard<std::mutex> lk(state_mutex_);
   last_error_.clear();
+}
+
+std::string TrainingSession::consumePerceptualWarning() {
+  std::lock_guard<std::mutex> lk(state_mutex_);
+  return std::exchange(pending_perceptual_warning_, {});
 }
 
 void TrainingSession::clearLogs() {

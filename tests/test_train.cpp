@@ -3,6 +3,7 @@
 #include "base/cuda_check.hpp"
 #include "base/gpu_buffer.hpp"
 #include "base/phase_arena.hpp"
+#include "base/platform.hpp"
 #include "engine/appearance/physical_appearance_chain.hpp"
 #include "engine/density/mrnf_controller.hpp"
 #include "engine/eval/eval_flip.hpp"
@@ -5914,10 +5915,14 @@ TEST(UnifiedEvalTest, EvaluatorPopulatesAllMetricsAndDatasetHelperMatchesPpisp) 
   PhaseArena arena(size_t{128} << 20);
   DiffuseEvaluator eval;
 
-  // Preflight: corrupt/missing explicit path fails; default probe succeeds (with or without .bin)
+  // Preflight: corrupt/missing explicit path (including non-ANSI Unicode) fails cleanly in UTF-8;
+  // default probe succeeds (with or without .bin)
   std::string warn;
-  EXPECT_FALSE(eval.preflight_perceptual_weights(
-      std::filesystem::temp_directory_path() / "definitely_missing_eval_w.bin", false, warn).has_value());
+  const auto missing_unicode =
+      std::filesystem::temp_directory_path() / utf8_to_path("缺失权重_测试_😀.bin");
+  const Status missing_st = eval.preflight_perceptual_weights(missing_unicode, false, warn);
+  EXPECT_FALSE(missing_st.has_value());
+  EXPECT_NE(missing_st.error().find("缺失权重_测试_😀.bin"), std::string::npos);
   ASSERT_TRUE(eval.preflight_perceptual_weights({}, false, warn).has_value());
 
   EvalOptions opts{};

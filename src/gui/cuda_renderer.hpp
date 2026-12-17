@@ -85,6 +85,7 @@ struct CompareCapture {
   bool gt_depth_loaded = false;
   bool gt_normal_loaded = false;
   bool has_mask = false;
+  bool captured_use_mask = false;
   int width = 0;
   int height = 0;
   float psnr = 0.0f;
@@ -136,6 +137,7 @@ struct CompareCapture {
     gt_depth_loaded = false;
     gt_normal_loaded = false;
     has_mask = false;
+    captured_use_mask = false;
     width = 0;
     height = 0;
     psnr = 0.0f;

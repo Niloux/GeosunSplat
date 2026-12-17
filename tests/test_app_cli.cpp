@@ -338,6 +338,7 @@ TEST(TrainingSessionTest, UnsupportedFileRejectedAndFailedDatasetDoesNotLeaveSta
   geosun::splat::log::warn("TrainingSessionTest monotonic log probe");
   session.pollUpdates(0.016);
   EXPECT_GE(session.totalLogCount(), 1u);
+  EXPECT_TRUE(session.consumePerceptualWarning().empty());
 }
 
 }  // namespace

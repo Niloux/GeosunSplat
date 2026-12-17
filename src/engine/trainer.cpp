@@ -1555,8 +1555,11 @@ Result<EvalSummary> Trainer::evaluate(FramePrefetcher& prefetcher, cudaStream_t 
       evaluator_, prefetcher, frames_, eval_indices_, train_indices_,
       model_, eval_sky, cfg_.use_mask, cfg_.use_exposure_correction,
       eval_exp_ev, eval_col_off, cfg_.sb_min_beta, opts, arena_, stream);
-  // Release VGG-16 GPU weights immediately after evaluation so training keeps zero persistent perceptual VRAM.
+  // Release VGG-16 GPU weights and trim transient VMM arena pages immediately after evaluation.
   evaluator_.release_perceptual_gpu();
+  GSPLAT_CUDA_CHECK(cudaStreamSynchronize(stream));
+  arena_.reset();
+  arena_.trim_excess(size_t(512) * 1024 * 1024);
   if (!res) {
     return std::unexpected(res.error());
   }

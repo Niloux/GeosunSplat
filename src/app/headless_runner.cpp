@@ -152,7 +152,9 @@ void append_eval_summary_json(nlohmann::json& j, const EvalSummary& ev) {
     j["mean_full_psnr"] = ev.mean_full_psnr;
     j["mean_full_ssim"] = ev.mean_full_ssim;
     j["mean_full_bias"] = ev.mean_full_bias;
-    j["mean_full_flip"] = ev.mean_full_flip;
+    if (ev.num_flip_views > 0) {
+      j["mean_full_flip"] = ev.mean_full_flip;
+    }
     if (ev.num_perceptual_views > 0) {
       j["mean_full_lpips"] = ev.mean_full_lpips;
       j["mean_full_dists"] = ev.mean_full_dists;

@@ -1121,11 +1121,13 @@ bool CudaViewportRenderer::renderCameraCompare(
 
   out.has_render = true;
 
+  out.captured_use_mask = out.has_mask && cfg.use_mask;
+
   float ssim_unused = 0.0f;
   evaluator_.compute_image_metrics(
       out.width, out.height, final_rgb, out.gt_chw_cuda.data(),
       out.has_mask ? out.mask_band_hw_cuda.data() : nullptr,
-      out.has_mask && cfg.use_mask,
+      out.captured_use_mask,
       out.psnr, ssim_unused, out.mae_l1, viewer_stream_);
 
   const float vis_near = out.has_gt_depth ? out.depth_vis_near : settings.depth_near;
@@ -1217,7 +1219,7 @@ bool CudaViewportRenderer::reapplyMaskOverlay(
         if (use_flip_error) {
           const FlipMetrics fm = compute_ldr_flip(
               cap.width, cap.height, cap.render_chw_cuda.data(), cap.gt_chw_cuda.data(),
-              mask_ptr, cap.has_mask, kDefaultFlipPpd, arena_, viewer_stream_, m, mask_show_mode);
+              mask_ptr, cap.captured_use_mask, kDefaultFlipPpd, arena_, viewer_stream_, m, mask_show_mode);
           cap.flip_mean = fm.flip_mean;
           cap.flip_p95 = fm.flip_p95;
           cap.has_flip = fm.has_flip;
@@ -1262,7 +1264,7 @@ bool CudaViewportRenderer::recomputeErrorHeatmap(
     const FlipMetrics fm = compute_ldr_flip(
         cap.width, cap.height,
         cap.render_chw_cuda.data(), cap.gt_chw_cuda.data(),
-        mask_ptr, cap.has_mask, kDefaultFlipPpd, arena_, viewer_stream_, m, mask_show_mode);
+        mask_ptr, cap.captured_use_mask, kDefaultFlipPpd, arena_, viewer_stream_, m, mask_show_mode);
     cap.flip_mean = fm.flip_mean;
     cap.flip_p95 = fm.flip_p95;
     cap.has_flip = fm.has_flip;

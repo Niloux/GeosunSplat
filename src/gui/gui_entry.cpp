@@ -264,6 +264,9 @@ int run_gui(GuiLaunchOptions options) {
     ctx.loading_status = session.loadingStatus();
 
     const double now_sec = ImGui::GetTime();
+    if (auto warn = session.consumePerceptualWarning(); !warn.empty()) {
+      ctx.showToast(warn, now_sec, ToastLevel::Warning);
+    }
     if (ctx.prev_export_active && !ctx.export_status.active && !ctx.export_status.last_message.empty()) {
       const std::filesystem::path action_dir =
           (!ctx.export_status.last_error && !ctx.export_status.last_path.empty())

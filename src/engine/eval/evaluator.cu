@@ -11,6 +11,9 @@
 #include <numeric>
 
 namespace geosun::splat {
+// Declared in base/platform.hpp (which pulls base/result.hpp requiring C++23).
+std::string path_to_utf8(const std::filesystem::path& p);
+
 namespace {
 
 __device__ __forceinline__ float clampf(float x, float lo, float hi) {
@@ -328,7 +331,7 @@ bool DiffuseEvaluator::preflight_perceptual_weights_checked(
       resolve_perceptual_weights_path(cli_override, delivery_mode);
   if (!res.found) {
     if (res.explicit_source) {
-      out_error = "Explicit perceptual eval weights not found: " + res.path.string();
+      out_error = "Explicit perceptual eval weights not found: " + path_to_utf8(res.path);
       return false;
     }
     if (!delivery_mode) {
