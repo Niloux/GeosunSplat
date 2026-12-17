@@ -113,6 +113,10 @@ namespace lfs::training {
         // Automatic texel size, as a fraction of the voxel: a quarter keeps the pages finer than the
         // surface the voxel resolved, which is what the photos can still add over the mesh itself.
         constexpr float kAutoTexelVoxels = .25f;
+        // A patch of surface no view sees is worth dropping once it spans this many voxels across: the square of that
+        // in area, so a region the photos missed goes while a lone face, which is a gap in the coverage of a surface
+        // they do see, stays and takes the vertex colors around it.
+        constexpr float kUnobservedPatchVoxels = 6.f;
         // Automatic hole perimeter, as a multiple of the voxel: a gap narrower than fifty voxels is
         // a sampling hole, while a wider one is surface no view ever fused.
         constexpr float kAutoHolePerimeterVoxels = 50.f;
@@ -1352,13 +1356,14 @@ namespace lfs::training {
             return 0;
         size_t filled = 0;
         size_t refused = 0;
+        const auto rims = [&] { return find_rim_loops(mesh); };
         // Ear first: it keeps the rim and the concave shape. A hole it cannot close stays open,
         // and the fan pass re-reads the boundary so it never fills a rim the ear faces already
         // consumed; a hole the ear closed only in part leaves a smaller rim for that pass.
         if (ear_cut_edges > 0)
-            filled += fill_rim_loops_by_ear(mesh, find_rim_loops(mesh), ear_cut_edges, max_edge, refused);
+            filled += fill_rim_loops_by_ear(mesh, rims(), ear_cut_edges, max_edge, refused);
         if (max_perimeter > 0.f)
-            filled += fill_rim_loops_by_fan(mesh, find_rim_loops(mesh), max_perimeter, max_edge, refused);
+            filled += fill_rim_loops_by_fan(mesh, rims(), max_perimeter, max_edge, refused);
         if (refused > 0)
             LOG_INFO("Mesh: left {} rims open, a long edge (> {:.3f}) or no span means topology damage rather than a gap",
                      refused, max_edge);
@@ -1867,240 +1872,248 @@ namespace lfs::training {
         return removed;
     }
 
-    // Drops connected components whose face count is below max_faces and whose every vertex sits
-    // further than neighbor_radius from any vertex of a different component. Small components that
-    // stay close to the main mesh are left alone — they are almost always real patches the sampling
-    // just did not bridge. Only fragments that are both small AND isolated get removed.
-    size_t remove_isolated_small_mesh_components(SplatMesh& mesh, const int max_faces, const float neighbor_radius) {
-        if (max_faces <= 0 || neighbor_radius <= 0.f || mesh.faces.empty())
-            return 0;
-
-        const size_t face_count = mesh.faces.size();
-        const size_t vertex_count = mesh.vertices.size();
-
-        // --- Phase 1: BFS label every face with its connected component ---
-        std::vector<std::vector<int32_t>> incident(vertex_count);
-        for (size_t f = 0; f < face_count; ++f)
-            for (const auto v : mesh.faces[f])
-                incident[v].push_back(static_cast<int32_t>(f));
-
-        std::vector<int32_t> face_label(face_count, -1);
-        std::vector<std::vector<uint32_t>> comp_faces;
-        std::vector<std::vector<uint32_t>> comp_vertices;
-
-        {
-            std::vector<int32_t> queue;
-            for (size_t start = 0; start < face_count; ++start) {
-                if (face_label[start] >= 0)
-                    continue;
-                const int32_t label = static_cast<int32_t>(comp_faces.size());
-                queue.clear();
-                comp_faces.push_back({});
-                comp_vertices.push_back({});
-                queue.push_back(static_cast<int32_t>(start));
-                face_label[start] = label;
-                while (!queue.empty()) {
-                    const auto face = queue.back();
-                    queue.pop_back();
-                    comp_faces.back().push_back(static_cast<uint32_t>(face));
-                    for (const auto v : mesh.faces[face]) {
-                        comp_vertices.back().push_back(static_cast<uint32_t>(v));
-                        for (const auto next : incident[v]) {
-                            if (face_label[next] < 0) {
-                                face_label[next] = label;
-                                queue.push_back(next);
-                            }
-                        }
-                    }
-                }
-                std::ranges::sort(comp_vertices.back());
-                comp_vertices.back().erase(std::ranges::unique(comp_vertices.back()).begin(), comp_vertices.back().end());
-            }
-        }
-
-        const int32_t num_comps = static_cast<int32_t>(comp_faces.size());
-        if (num_comps <= 1)
-            return 0;
-
-        // --- Phase 2: spatial hash, one bucket per neighbor_radius-wide cell ---
-        auto cell_index = [&](const float coord) { return static_cast<int64_t>(std::floor(coord / neighbor_radius)); };
-        auto cell_key = [](const int64_t cx, const int64_t cy, const int64_t cz) -> uint64_t {
-            // Morton-style hash with large primes — well-distributed, no collisions to worry about.
-            return static_cast<uint64_t>(cx) * 73856093ULL
-                 ^ static_cast<uint64_t>(cy) * 19349663ULL
-                 ^ static_cast<uint64_t>(cz) * 83492791ULL;
+    // Drops every component that is neither one of the pieces the scene is made of (a hundredth of the faces) nor big
+    // enough to be trusted: beside the main surface max_faces will do, while further than neighbor_radius away from
+    // it a component has to be a ten-thousandth of the faces to stay. Debris hugs what it broke off from, so a small
+    // piece out on its own is noise; the same size pressed against the surface is likely a patch the sampling did
+    // not bridge. Faces connect through shared edges, so a piece that only meets the surface at a point counts on
+    // its own, while a patch joined along an edge stays part of the surface whatever its size.
+    namespace {
+        // What one pass over the shared edges drops, and what the caller has to carry: where each face went, and the
+        // edges of the rims the drop opened, which are the holes the photos already have.
+        struct FaceDrop {
+            size_t small_components = 0, small_faces = 0;
+            size_t unseen_patches = 0, unseen_faces = 0;
+            size_t removed = 0;
         };
 
-        // bucket_key -> list of component labels that have a vertex in that bucket
-        std::unordered_map<uint64_t, std::vector<int32_t>> cell_comps;
-        cell_comps.reserve(comp_vertices.size());
-        for (int32_t comp = 0; comp < num_comps; ++comp) {
-            std::vector<uint64_t> seen_cells;
-            seen_cells.reserve(comp_vertices[comp].size());
-            for (const auto v : comp_vertices[comp]) {
-                const auto& p = mesh.vertices[v];
-                seen_cells.push_back(cell_key(cell_index(p[0]), cell_index(p[1]), cell_index(p[2])));
-            }
-            std::ranges::sort(seen_cells);
-            seen_cells.erase(std::ranges::unique(seen_cells).begin(), seen_cells.end());
-            for (const auto key : seen_cells)
-                cell_comps[key].push_back(comp);
-        }
+        // The two drops ask the same question of the same edges: a component is too small for where it lies, and a
+        // patch of the faces no view sees is a region the photos missed, which the bake could only fill with one flat
+        // color. Judged together, the edge list is built and walked once instead of twice.
+        FaceDrop drop_small_and_unseen_faces(SplatMesh& mesh, const std::span<const uint8_t> visible, const float min_area,
+                                             const size_t min_edges, const int max_faces, const float neighbor_radius) {
+            FaceDrop result;
+            const size_t face_count = mesh.faces.size();
+            const bool judge_small = max_faces > 0 && neighbor_radius > 0.f;
+            const bool judge_unseen = visible.size() == face_count;
+            if (face_count == 0 || (!judge_small && !judge_unseen))
+                return result;
+            const auto edges = sorted_edges(mesh);
+            const auto face_area = [&](const size_t face) {
+                const auto& a = mesh.vertices[size_t(mesh.faces[face][0])];
+                const auto& b = mesh.vertices[size_t(mesh.faces[face][1])];
+                const auto& c = mesh.vertices[size_t(mesh.faces[face][2])];
+                const double u[3] = {double(b[0]) - a[0], double(b[1]) - a[1], double(b[2]) - a[2]};
+                const double v[3] = {double(c[0]) - a[0], double(c[1]) - a[1], double(c[2]) - a[2]};
+                const double n[3] = {u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]};
+                return .5 * std::sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+            };
+            std::vector<uint8_t> drop(face_count, 0);
 
-        // --- Phase 3: a small component is isolated iff no vertex has a different-component neighbor ---
-        std::vector<char> drop_comp(num_comps, 0);
-        for (int32_t comp = 0; comp < num_comps; ++comp) {
-            if (comp_faces[comp].size() >= static_cast<size_t>(max_faces))
-                continue;
-            bool found_neighbor = false;
-            for (const auto v : comp_vertices[comp]) {
-                if (found_neighbor)
-                    break;
-                const auto& p = mesh.vertices[v];
-                const auto cx = cell_index(p[0]);
-                const auto cy = cell_index(p[1]);
-                const auto cz = cell_index(p[2]);
-                for (int64_t dx = -1; dx <= 1 && !found_neighbor; ++dx)
-                    for (int64_t dy = -1; dy <= 1 && !found_neighbor; ++dy)
-                        for (int64_t dz = -1; dz <= 1 && !found_neighbor; ++dz) {
-                            const auto it = cell_comps.find(cell_key(cx + dx, cy + dy, cz + dz));
-                            if (it == cell_comps.end())
-                                continue;
-                            for (const auto other : it->second)
-                                if (other != comp) { found_neighbor = true; break; }
-                        }
+            // --- the components too small for where they lie ---
+            std::vector<char> drop_comp;
+            if (judge_small) {
+                std::vector<int32_t> parent(face_count), weight(face_count, 1);
+                std::iota(parent.begin(), parent.end(), 0);
+                const auto find = [&](int32_t i) {
+                    while (parent[size_t(i)] != i) {
+                        parent[size_t(i)] = parent[size_t(parent[size_t(i)])];
+                        i = parent[size_t(i)];
+                    }
+                    return i;
+                };
+                // By weight: the edge list joins faces in whatever order it finds them, and a chain that only compresses
+                // on the way down turned the component count over nine million faces into minutes of pointer chasing.
+                const auto unite = [&](int32_t a, int32_t b) {
+                    a = find(a);
+                    b = find(b);
+                    if (a == b)
+                        return;
+                    if (weight[size_t(a)] < weight[size_t(b)])
+                        std::swap(a, b);
+                    parent[size_t(b)] = a;
+                    weight[size_t(a)] += weight[size_t(b)];
+                };
+                for (size_t e = 0; e + 1 < edges.size(); ++e)
+                    if (edges[e].first == edges[e + 1].first)
+                        unite(edges[e].second, edges[e + 1].second);
+                std::vector<size_t> comp_faces(face_count, 0);
+                for (size_t f = 0; f < face_count; ++f)
+                    ++comp_faces[size_t(find(static_cast<int32_t>(f)))];
+                const size_t main_faces = std::max<size_t>(1000, face_count / 100);
+                const size_t small_faces = std::max<size_t>(static_cast<size_t>(max_faces), face_count / 10000);
+                std::vector<char> is_main(face_count, 0);
+                drop_comp.assign(face_count, 0);
+                size_t largest = 0;
+                bool any_main = false;
+                for (size_t r = 0; r < face_count; ++r) {
+                    if (comp_faces[r] == 0)
+                        continue;
+                    if (comp_faces[r] >= main_faces) {
+                        is_main[r] = 1;
+                        any_main = true;
+                    }
+                    if (comp_faces[r] > comp_faces[largest])
+                        largest = r;
+                }
+                // A scene of nothing but small pieces keeps its largest one, so the whole mesh never goes.
+                if (!any_main && comp_faces[largest] > 0)
+                    is_main[largest] = 1;
+                for (size_t r = 0; r < face_count; ++r)
+                    if (comp_faces[r] > 0 && !is_main[r] && comp_faces[r] < small_faces)
+                        drop_comp[r] = 1;
+                // Beside the surface max_faces will do; further away a piece has to reach small_faces on its own.
+                const auto cell_index = [&](const float coordinate) { return static_cast<int64_t>(std::floor(coordinate / neighbor_radius)); };
+                const auto cell_key = [](const int64_t cx, const int64_t cy, const int64_t cz) -> uint64_t {
+                    return static_cast<uint64_t>(cx) * 73856093ULL ^ static_cast<uint64_t>(cy) * 19349663ULL ^ static_cast<uint64_t>(cz) * 83492791ULL;
+                };
+                std::unordered_map<uint64_t, char> main_cells;
+                main_cells.reserve(face_count / 4);
+                std::vector<uint8_t> seen_vertex(mesh.vertices.size(), 0);
+                for (size_t f = 0; f < face_count; ++f) {
+                    if (!is_main[size_t(find(static_cast<int32_t>(f)))])
+                        continue;
+                    for (const auto vertex : mesh.faces[f]) {
+                        if (seen_vertex[size_t(vertex)])
+                            continue;
+                        seen_vertex[size_t(vertex)] = 1;
+                        const auto& p = mesh.vertices[size_t(vertex)];
+                        main_cells.emplace(cell_key(cell_index(p[0]), cell_index(p[1]), cell_index(p[2])), 1);
+                    }
+                }
+                for (size_t f = 0; f < face_count; ++f) {
+                    const auto root = size_t(find(static_cast<int32_t>(f)));
+                    if (!drop_comp[root] || comp_faces[root] < static_cast<size_t>(max_faces))
+                        continue;
+                    for (const auto vertex : mesh.faces[f]) {
+                        const auto& p = mesh.vertices[size_t(vertex)];
+                        const auto cx = cell_index(p[0]), cy = cell_index(p[1]), cz = cell_index(p[2]);
+                        bool beside = false;
+                        for (int64_t dx = -1; dx <= 1 && !beside; ++dx)
+                            for (int64_t dy = -1; dy <= 1 && !beside; ++dy)
+                                for (int64_t dz = -1; dz <= 1 && !beside; ++dz)
+                                    beside = main_cells.contains(cell_key(cx + dx, cy + dy, cz + dz));
+                        if (beside)
+                            drop_comp[root] = 0; // it hugs the surface: the sampling did not bridge it, the photos did
+                    }
+                }
+                size_t dropped_beside = 0, dropped_apart = 0;
+                for (size_t r = 0; r < face_count; ++r) {
+                    if (!drop_comp[r])
+                        continue;
+                    if (comp_faces[r] >= static_cast<size_t>(max_faces))
+                        ++dropped_apart;
+                    else
+                        ++dropped_beside;
+                    result.small_components += 1;
+                    result.small_faces += comp_faces[r];
+                }
+                for (size_t f = 0; f < face_count; ++f)
+                    if (drop_comp[size_t(find(static_cast<int32_t>(f)))])
+                        drop[f] = 1;
+                if (result.small_components > 0)
+                    LOG_INFO("Mesh: dropped {} of {} faces from {} components ({} too small beside the surface, {} too small away from it); {} faces will do beside it, {} away",
+                             result.small_faces, face_count, result.small_components, dropped_beside, dropped_apart, max_faces, small_faces);
+                drop_comp.clear();
+                drop_comp.shrink_to_fit();
             }
-            if (!found_neighbor)
-                drop_comp[comp] = 1;
-        }
 
-        // --- Phase 4: delete faces of dropped components ---
-        size_t removed = 0;
-        std::vector<std::array<int32_t, 3>> kept;
-        kept.reserve(mesh.faces.size());
-        for (size_t f = 0; f < face_count; ++f) {
-            if (drop_comp[face_label[f]])
-                ++removed;
-            else
-                kept.push_back(mesh.faces[f]);
-        }
-        mesh.faces = std::move(kept);
-        if (removed > 0) {
+            // --- the patches of faces no view sees ---
+            if (judge_unseen) {
+                std::vector<int32_t> parent(face_count), weight(face_count, 1);
+                std::iota(parent.begin(), parent.end(), 0);
+                const auto find = [&](int32_t i) {
+                    while (parent[size_t(i)] != i) {
+                        parent[size_t(i)] = parent[size_t(parent[size_t(i)])];
+                        i = parent[size_t(i)];
+                    }
+                    return i;
+                };
+                const auto unite = [&](int32_t a, int32_t b) {
+                    a = find(a);
+                    b = find(b);
+                    if (a == b)
+                        return;
+                    if (weight[size_t(a)] < weight[size_t(b)])
+                        std::swap(a, b);
+                    parent[size_t(b)] = a;
+                    weight[size_t(a)] += weight[size_t(b)];
+                };
+                // Only the edges two unseen faces share join them: through a seen face they are two patches.
+                for (size_t e = 0; e + 1 < edges.size(); ++e)
+                    if (edges[e].first == edges[e + 1].first && !visible[size_t(edges[e].second)] && !visible[size_t(edges[e + 1].second)])
+                        unite(edges[e].second, edges[e + 1].second);
+                std::vector<double> patch_area(face_count, 0.);
+                std::vector<size_t> patch_edges(face_count, 0), patch_faces(face_count, 0);
+                size_t uncolored = 0;
+                for (size_t f = 0; f < face_count; ++f) {
+                    if (visible[f])
+                        continue;
+                    ++uncolored;
+                    const auto root = size_t(find(static_cast<int32_t>(f)));
+                    patch_area[root] += face_area(f);
+                    ++patch_faces[root];
+                }
+                // An edge counts once, at the patch that holds it: three per face would overstate a well connected one.
+                for (size_t e = 0; e < edges.size();) {
+                    size_t j = e;
+                    int32_t owner = -1;
+                    while (j < edges.size() && edges[j].first == edges[e].first) {
+                        if (!visible[size_t(edges[j].second)] && owner < 0)
+                            owner = edges[j].second;
+                        ++j;
+                    }
+                    if (owner >= 0)
+                        ++patch_edges[size_t(find(owner))];
+                    e = j;
+                }
+                std::vector<uint8_t> go(face_count, 0);
+                size_t kept_patches = 0, kept_faces = 0;
+                double dropped_area = 0., dropped_largest = 0., kept_largest = 0.;
+                for (size_t r = 0; r < face_count; ++r) {
+                    if (patch_faces[r] == 0 || find(static_cast<int32_t>(r)) != static_cast<int32_t>(r))
+                        continue;
+                    if (patch_area[r] >= double(min_area) && patch_edges[r] >= min_edges) {
+                        go[r] = 1;
+                        ++result.unseen_patches;
+                        result.unseen_faces += patch_faces[r];
+                        dropped_area += patch_area[r];
+                        dropped_largest = std::max(dropped_largest, patch_area[r]);
+                    } else {
+                        ++kept_patches;
+                        kept_faces += patch_faces[r];
+                        kept_largest = std::max(kept_largest, patch_area[r]);
+                    }
+                }
+                for (size_t f = 0; f < face_count; ++f)
+                    if (!visible[f] && go[size_t(find(static_cast<int32_t>(f)))])
+                        drop[f] = 1;
+                LOG_INFO("Mesh: {} of {} faces lie where no view's depth map holds them; {} patches of {} faces cover {:.4f} m2 and go (largest {:.4f} m2), "
+                         "{} patches of {} faces stay (largest {:.4f} m2); at least {:.4f} m2 over {} edges goes",
+                         uncolored, face_count, result.unseen_patches, result.unseen_faces, dropped_area, dropped_largest,
+                         kept_patches, kept_faces, kept_largest, min_area, min_edges);
+            }
+
+            result.removed = static_cast<size_t>(std::ranges::count(drop, 1));
+            if (result.removed == 0)
+                return result;
+            // The faces that stay keep their order, and the vertices they leave unused go with them.
+            std::vector<std::array<int32_t, 3>> kept;
+            kept.reserve(face_count - result.removed);
+            for (size_t f = 0; f < face_count; ++f) {
+                if (!drop[f])
+                    kept.push_back(mesh.faces[f]);
+            }
+            mesh.faces = std::move(kept);
             compact_mesh(mesh);
-            const int dropped = static_cast<int>(std::ranges::count(drop_comp, 1));
-            LOG_INFO("Mesh: dropped {} faces from {} small isolated components (< {} faces, isolated > {:.3f})",
-                     removed, dropped, max_faces, neighbor_radius);
+            return result;
         }
-        return removed;
+    } // namespace
+
+    size_t remove_isolated_small_mesh_components(SplatMesh& mesh, const int max_faces, const float neighbor_radius) {
+        return drop_small_and_unseen_faces(mesh, {}, 0.f, 0, max_faces, neighbor_radius).removed;
     }
 
-    // Marks the visible faces of small components that sit isolated from every other component, the same
-    // criteria the earlier cleanup uses. Runs after the bake, once the faces no photo colors are already
-    // hidden, so the surface a writer ships has no stray islands where the removed faces used to bridge.
-    // Marks rather than deletes: the pages already hold the faces' texels, and the page order must hold.
-    size_t hide_isolated_visible_components(SplatMesh& mesh, const int max_faces, const float neighbor_radius) {
-        if (max_faces <= 0 || neighbor_radius <= 0.f || mesh.face_hidden.empty() || mesh.faces.empty())
-            return 0;
-
-        const size_t face_count = mesh.faces.size();
-        const size_t vertex_count = mesh.vertices.size();
-
-        std::vector<std::vector<int32_t>> incident(vertex_count);
-        for (size_t f = 0; f < face_count; ++f) {
-            if (mesh.face_hidden[f])
-                continue;
-            for (const auto v : mesh.faces[f])
-                incident[v].push_back(static_cast<int32_t>(f));
-        }
-
-        std::vector<int32_t> face_label(face_count, -1);
-        std::vector<std::vector<uint32_t>> comp_faces, comp_vertices;
-        {
-            std::vector<int32_t> queue;
-            for (size_t start = 0; start < face_count; ++start) {
-                if (mesh.face_hidden[start] || face_label[start] >= 0)
-                    continue;
-                const int32_t label = static_cast<int32_t>(comp_faces.size());
-                queue.clear();
-                comp_faces.push_back({});
-                comp_vertices.push_back({});
-                queue.push_back(static_cast<int32_t>(start));
-                face_label[start] = label;
-                while (!queue.empty()) {
-                    const auto face = queue.back();
-                    queue.pop_back();
-                    comp_faces.back().push_back(static_cast<uint32_t>(face));
-                    for (const auto v : mesh.faces[face]) {
-                        comp_vertices.back().push_back(static_cast<uint32_t>(v));
-                        for (const auto next : incident[v])
-                            if (face_label[next] < 0) {
-                                face_label[next] = label;
-                                queue.push_back(next);
-                            }
-                    }
-                }
-                std::ranges::sort(comp_vertices.back());
-                comp_vertices.back().erase(std::ranges::unique(comp_vertices.back()).begin(), comp_vertices.back().end());
-            }
-        }
-
-        const int32_t num_comps = static_cast<int32_t>(comp_faces.size());
-        if (num_comps <= 1)
-            return 0;
-
-        auto cell_index = [&](const float coord) { return static_cast<int64_t>(std::floor(coord / neighbor_radius)); };
-        auto cell_key = [](const int64_t cx, const int64_t cy, const int64_t cz) -> uint64_t {
-            return static_cast<uint64_t>(cx) * 73856093ULL
-                 ^ static_cast<uint64_t>(cy) * 19349663ULL
-                 ^ static_cast<uint64_t>(cz) * 83492791ULL;
-        };
-        std::unordered_map<uint64_t, std::vector<int32_t>> cell_comps;
-        cell_comps.reserve(comp_vertices.size());
-        for (int32_t comp = 0; comp < num_comps; ++comp) {
-            std::vector<uint64_t> seen_cells;
-            seen_cells.reserve(comp_vertices[comp].size());
-            for (const auto v : comp_vertices[comp]) {
-                const auto& p = mesh.vertices[v];
-                seen_cells.push_back(cell_key(cell_index(p[0]), cell_index(p[1]), cell_index(p[2])));
-            }
-            std::ranges::sort(seen_cells);
-            seen_cells.erase(std::ranges::unique(seen_cells).begin(), seen_cells.end());
-            for (const auto key : seen_cells)
-                cell_comps[key].push_back(comp);
-        }
-
-        std::vector<char> drop_comp(num_comps, 0);
-        for (int32_t comp = 0; comp < num_comps; ++comp) {
-            if (comp_faces[comp].size() >= static_cast<size_t>(max_faces))
-                continue;
-            bool found_neighbor = false;
-            for (const auto v : comp_vertices[comp]) {
-                if (found_neighbor)
-                    break;
-                const auto& p = mesh.vertices[v];
-                const auto cx = cell_index(p[0]), cy = cell_index(p[1]), cz = cell_index(p[2]);
-                for (int64_t dx = -1; dx <= 1 && !found_neighbor; ++dx)
-                    for (int64_t dy = -1; dy <= 1 && !found_neighbor; ++dy)
-                        for (int64_t dz = -1; dz <= 1 && !found_neighbor; ++dz) {
-                            const auto it = cell_comps.find(cell_key(cx + dx, cy + dy, cz + dz));
-                            if (it == cell_comps.end())
-                                continue;
-                            for (const auto other : it->second)
-                                if (other != comp) { found_neighbor = true; break; }
-                        }
-            }
-            if (!found_neighbor)
-                drop_comp[comp] = 1;
-        }
-
-        size_t hidden = 0;
-        for (size_t f = 0; f < face_count; ++f)
-            if (!mesh.face_hidden[f] && drop_comp[face_label[f]]) {
-                mesh.face_hidden[f] = 1;
-                ++hidden;
-            }
-        return hidden;
-    }
 
     void compute_splat_mesh_normals(SplatMesh& mesh) {
         std::vector<std::array<double, 3>> sum(mesh.vertices.size(), {0., 0., 0.});
@@ -2793,6 +2806,7 @@ namespace lfs::training {
         // the candidates too, so the choice alone is not enough to carry.
         struct MeshFaceViews {
             std::vector<int32_t> labels;            // per face, the view that sets its detail, or -1
+            std::vector<uint8_t> visible;            // per face, 1 where some view's depth map holds a point of it
             FaceViewCandidates candidates;          // every face's best views and their scores
         };
 
@@ -2807,10 +2821,12 @@ namespace lfs::training {
             const auto face_count = static_cast<uint32_t>(mesh.faces.size());
             FaceViewCandidates candidates(face_count);
             MaskCache masks;
+            std::vector<uint8_t> seen(face_count, 0); // per face, 1 where any view's depth map holds a point of it
             {
                 DeviceArray<float> vertices(mesh.vertices.size() * 3, stream), scores(face_count, stream);
                 DeviceArray<int32_t> faces(size_t(face_count) * 3, stream);
                 DeviceArray<float> tolerances(face_count, stream);
+                DeviceArray<uint8_t> visible(face_count, stream);
                 {
                     std::vector<float> host_tolerances(face_count);
                     for (size_t f = 0; f < face_count; ++f)
@@ -2821,6 +2837,7 @@ namespace lfs::training {
                 LFS_CUDA_CHECK(cudaMemcpyAsync(vertices.data(), mesh.vertices.data(), mesh.vertices.size() * 3 * sizeof(float), cudaMemcpyHostToDevice, stream));
                 LFS_CUDA_CHECK(cudaMemcpyAsync(faces.data(), mesh.faces.data(), size_t(face_count) * 3 * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
                 std::vector<float> host(face_count);
+                std::vector<uint8_t> host_visible(face_count);
                 for (size_t i = 0; i < views.size(); ++i) {
                     report(float(i) / float(views.size()));
                     auto& camera = *views[i];
@@ -2829,10 +2846,13 @@ namespace lfs::training {
                     camera.load_image_size(1, settings.texture_width);
                     const auto view = make_view(camera);
                     auto depth = render_median_depth(camera, model, bake_settings, stream, &masks);
-                    gsplat_lfs::mesh_face_view_score(vertices.data(), faces.data(), face_count, view, depth.ptr<float>(), tolerances.data(), scores.data(), stream);
+                    gsplat_lfs::mesh_face_view_score(vertices.data(), faces.data(), face_count, view, depth.ptr<float>(), tolerances.data(), scores.data(), std::max(1, settings.unobserved_patch_points), visible.data(), stream);
                     LFS_CUDA_CHECK(cudaMemcpyAsync(host.data(), scores.data(), host.size() * sizeof(float), cudaMemcpyDeviceToHost, stream));
+                    LFS_CUDA_CHECK(cudaMemcpyAsync(host_visible.data(), visible.data(), host_visible.size(), cudaMemcpyDeviceToHost, stream));
                     LFS_ENSURE_CUDA_SUCCESS(cudaStreamSynchronize(stream), "Mesh face views");
                     candidates.add(static_cast<int32_t>(i), host);
+                    for (size_t f = 0; f < face_count; ++f)
+                        seen[f] |= host_visible[f];
                 }
             }
             LOG_INFO("Mesh: {} of {} views carry rolling shutter motion", std::ranges::count_if(views, [](const core::Camera* camera) { return camera->rolling_shutter().has_value(); }), views.size());
@@ -2847,7 +2867,7 @@ namespace lfs::training {
                 used.erase(std::unique(used.begin(), used.end()), used.end());
                 LOG_INFO("Mesh: {} views set the detail of {} of {} faces", used.size(), chosen, face_views.size());
             }
-            return {.labels = std::move(face_views), .candidates = std::move(candidates)};
+            return {.labels = std::move(face_views), .visible = std::move(seen), .candidates = std::move(candidates)};
         }
 
         // Per vertex, what one photo pixel covers on the faces around it, area weighted, from the view that sets each
@@ -3330,16 +3350,8 @@ namespace lfs::training {
                 size_t hidden = 0;
                 for (const uint8_t flag : mesh.face_hidden)
                     hidden += flag;
-                LOG_INFO("Mesh: {} of {} faces had no texel any photo colors ({:.1f}%), the writers skip them",
+                LOG_INFO("Mesh: {} of {} faces had no texel any photo colors ({:.1f}%)",
                          hidden, mesh.face_hidden.size(), 100. * double(hidden) / double(std::max<size_t>(mesh.face_hidden.size(), 1)));
-                // Hiding those faces can strand small colored islands where they used to bridge to the rest.
-                // Hide those too, by the same small-and-isolated rule the geometry cleanup uses.
-                if (settings.remove_isolated_small_components && settings.isolated_component_max_faces > 0 && settings.voxel_size > 0.f) {
-                    const size_t isolated = hide_isolated_visible_components(
-                        mesh, settings.isolated_component_max_faces, settings.isolated_component_neighbor_radius * settings.voxel_size);
-                    if (isolated > 0)
-                        LOG_INFO("Mesh: {} more faces hidden as small isolated components left by the unseen drop", isolated);
-                }
             }
         }
 
@@ -4146,8 +4158,10 @@ namespace lfs::training {
                      mesh.vertices.size(), mesh.faces.size(), capped, mesh.seconds_extract);
         }
 
-        void extract_surface(SplatMesh& mesh, core::SplatData& model, const std::span<core::Camera* const> views, const core::SplatMeshSettings& settings, cudaStream_t stream,
-                             const std::stop_token stop, const core::ProgressCallback& progress, const PPISP* appearance, const float geometry_share) {
+        void extract_surface(SplatMesh& mesh, core::SplatData& model, const std::span<core::Camera* const> views,
+                             const std::span<core::Camera* const> all_views, const core::SplatMeshSettings& settings, cudaStream_t stream,
+                             const std::stop_token stop, const core::ProgressCallback& progress, const PPISP* appearance, const float geometry_share,
+                             MeshFaceViews* chosen) {
             const auto stage = [](const std::string_view key, const char* diagnostic) { return std::string(core::collisionStage(key, diagnostic)); };
             // The stages after the surface is built time themselves from here.
             auto step = Clock::now();
@@ -4180,6 +4194,9 @@ namespace lfs::training {
                     auto& camera = *views[i];
                     if (!camera.has_image())
                         continue;
+                    // The photo and the view have to be one size: a stage that ran earlier may have loaded this camera
+                    // at another width, and make_view reads whatever the camera holds at this moment.
+                    camera.load_image_size(1, settings.max_width);
                     const auto view = make_view(camera);
                     auto photo = load_photo(camera, settings.max_width);
                     const size_t pixels = size_t(view.width) * view.height;
@@ -4263,17 +4280,51 @@ namespace lfs::training {
                 post_clean = clean_non_manifold_only(mesh);
                 mesh.faces_removed_degenerate += post_clean;
             }
+            // The last look at the surface before the levels are built, and it drops two things at once because both ask
+            // the same question of the same shared edges: the components too small for where they lie, and the patches
+            // of the faces no photo holds, which the bake could only fill with one flat color. It runs after the fills,
+            // so the holes a dropped patch opens are not closed again with that same flat color, and it runs on the
+            // finest mesh only, so every level is a reduction of the same cleaned surface and opens the same hole.
+            const bool judge_small = settings.remove_isolated_small_components && settings.isolated_component_max_faces > 0 &&
+                                     settings.voxel_size > 0.f;
+            const bool judge_unseen = settings.bake_texture && settings.drop_unobserved_faces && chosen != nullptr &&
+                                      settings.voxel_size > 0.f;
             size_t isolated_dropped = 0;
-            if (settings.remove_isolated_small_components && settings.isolated_component_max_faces > 0 && settings.voxel_size > 0.f) {
-                isolated_dropped = remove_isolated_small_mesh_components(
-                    mesh, settings.isolated_component_max_faces,
-                    settings.isolated_component_neighbor_radius * settings.voxel_size);
-                mesh.faces_removed_spurious += isolated_dropped;
+            bool choice_stale = false;
+            if (judge_small || judge_unseen) {
+                // The patch test asks the view choice which faces any depth map holds, so the choice is made here, on the
+                // mesh the drop is about to change; the caller then unwraps the reduced mesh with the same choice.
+                if (judge_unseen)
+                    *chosen = choose_mesh_face_views(mesh, model, all_views, settings, stream, [&](const float value) {
+                        core::reportProgress(stop, progress, geometry_share * (.97f + .03f * value), stage("mesh.stage_surface", "Reading the photos"));
+                    });
+                const float across = kUnobservedPatchVoxels * settings.voxel_size;
+                const float min_area = settings.unobserved_patch_area > 0.f ? settings.unobserved_patch_area : across * across;
+                auto dropped = drop_small_and_unseen_faces(
+                    mesh, judge_unseen ? std::span<const uint8_t>(chosen->visible) : std::span<const uint8_t>{},
+                    judge_unseen ? min_area : 0.f,
+                    judge_unseen ? static_cast<size_t>(std::max(settings.unobserved_patch_edges, 0)) : 0,
+                    judge_small ? settings.isolated_component_max_faces : 0,
+                    judge_small ? settings.isolated_component_neighbor_radius * settings.voxel_size : 0.f);
+                isolated_dropped = dropped.small_faces;
+                mesh.faces_removed_spurious += dropped.small_faces;
+                if (dropped.removed > 0) {
+                    // The faces are renumbered again by everything below, so the choice is made anew once the surface
+                    // has settled instead of being carried through them.
+                    choice_stale = judge_unseen;
+                    // The drop leaves the faces that hugged its rims jittered, so the light topology pass runs again and
+                    // the fill closes the gaps both of them open; the components that only the drop left on their own go
+                    // last, since nothing they take leaves a gap in the surface.
+                    if (settings.clean_non_manifold)
+                        mesh.faces_removed_degenerate += clean_non_manifold_only(mesh);
+                    mesh.holes_filled += fill_small_mesh_holes(mesh, settings.fill_hole_perimeter, settings.ear_cut_holes,
+                                                               kFillMaxEdgeVoxels * settings.voxel_size);
+                    if (judge_small)
+                        mesh.faces_removed_spurious += remove_isolated_small_mesh_components(
+                            mesh, settings.isolated_component_max_faces,
+                            settings.isolated_component_neighbor_radius * settings.voxel_size);
+                }
             }
-            // A final hole fill after the last cleanup passes: the non-manifold clean and the isolated
-            // component drop can leave small rims, and closing them here keeps the exported surface whole.
-            mesh.holes_filled += fill_small_mesh_holes(mesh, settings.fill_hole_perimeter, settings.ear_cut_holes,
-                                                       kFillMaxEdgeVoxels * settings.voxel_size);
             LOG_INFO("Mesh: cleanup in {:.2f}s, {} holes filled ({}), second topology {} faces dropped, {} non-manifold faces dropped{}",
                      seconds_since(sub), mesh.holes_filled,
                      settings.ear_cut_holes > 0 ? std::format("ear cut under {} edges, fan for the rest", settings.ear_cut_holes) : "fan",
@@ -4298,6 +4349,14 @@ namespace lfs::training {
             sub = Clock::now();
             compute_splat_mesh_normals(mesh);
             LOG_INFO("Mesh: surface after cleanup is {:.0f} m2, normals in {:.2f}s", mesh.area, seconds_since(sub));
+            // The drop, the clean, the fill and the component pass all rewrote the face list after the choice was made,
+            // and the fill added faces it never scored. Reading the photos once more over the surface that is left gives
+            // every face its own view again, which the unwrap and the gsd both read.
+            if (choice_stale && chosen != nullptr) {
+                *chosen = choose_mesh_face_views(mesh, model, all_views, settings, stream, [&](const float value) {
+                    core::reportProgress(stop, progress, geometry_share * (.97f + .03f * value), stage("mesh.stage_surface", "Reading the photos"));
+                });
+            }
             // The simplifier interpolates the colors and the seam thinning averages them, so the colors of the fused surface no longer describe the surface that is exported.
             // Depth is rendered on demand inside accumulate_colors, so there is no RAM cost to re-render it here.
             if (settings.reproject_vertex_colors) {
@@ -4379,8 +4438,17 @@ namespace lfs::training {
             if (camera)
                 sizes.saved.push_back({camera, camera->image_width(), camera->image_height(), camera->image_size_loaded()});
 
+        // The view that sets each face's detail. When the surface is extracted, the unseen-face drop needs it while the
+        // mesh is still whole and reduces the mesh itself, so the choice comes back out of that stage and the unwrap
+        // only uses it.
+        std::vector<core::Camera*> all_views;
+        for (auto* camera : cameras)
+            if (camera)
+                all_views.push_back(camera);
+        MeshFaceViews choice;
+
         if (settings.from_mesh.empty()) {
-            extract_surface(mesh, model, views, resolved, stream, stop, progress, appearance, geometry_share);
+            extract_surface(mesh, model, views, all_views, resolved, stream, stop, progress, appearance, geometry_share, &choice);
         } else {
             core::reportProgress(stop, progress, 0.f, stage("mesh.stage_read", "Reading mesh"));
             auto read = read_splat_mesh_ply(core::utf8_to_path(settings.from_mesh));
@@ -4391,20 +4459,15 @@ namespace lfs::training {
         auto step = Clock::now();
         if (resolved.bake_texture) {
             step = Clock::now();
-            std::vector<core::Camera*> all_views;
-            for (auto* camera : cameras)
-                if (camera)
-                    all_views.push_back(camera);
             core::reportProgress(stop, progress, .5f, stage("mesh.stage_unwrap", "Unwrapping"));
             const int levels = std::clamp(resolved.lod_levels, 1, kOsgbMaxLevels);
             // A tile's texel follows the photos that see it, so the choice needs them first: the view that sets each
-            // face's detail, then what one pixel of it covers there.
-            std::vector<float> gsd;
-            {
-                auto choice = choose_mesh_face_views(mesh, model, all_views, resolved, stream,
-                                                     [&](const float value) { core::reportProgress(stop, progress, .5f + .07f * value, stage("mesh.stage_unwrap", "Reading the photos")); });
-                gsd = vertex_gsd(mesh, choice.candidates, choice.labels, all_views, stop);
-            }
+            // face's detail, then what one pixel of it covers there. A mesh read from a file never went through the
+            // extraction stage, so its choice is made here; an extracted one already carries it.
+            if (choice.labels.empty())
+                choice = choose_mesh_face_views(mesh, model, all_views, resolved, stream,
+                                                [&](const float value) { core::reportProgress(stop, progress, .5f + .07f * value, stage("mesh.stage_unwrap", "Reading the photos")); });
+            const std::vector<float> gsd = vertex_gsd(mesh, choice.candidates, choice.labels, all_views, stop);
             mesh.tiled = std::make_shared<TiledMesh>(build_tiled_mesh(mesh, resolved.texel_size, std::min(resolved.texture_size, kOsgbMaxPage), levels, resolved.simplify_error, stop, kOsgbTileFaces, gsd, kOsgbTileExtent));
             mesh.seconds_unwrap = seconds_since(step);
             log_phase_mem("after_unwrap");

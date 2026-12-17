@@ -60,21 +60,46 @@ namespace lfs::core {
         // edge with three others and isolated vertices. It never reopens closed holes.
         bool clean_non_manifold = true;
         bool remove_spikes = true;     // drops vertices that hang off a single face, repeatedly
-        // After every topology pass and hole fill, drops connected components that are both small
-        // (under isolated_component_max_faces faces) and isolated from every other component by
-        // more than isolated_component_neighbor_radius voxel widths. Components that stay near the
-        // main mesh are left alone — they are likely real patches that just failed to fuse.
+        // After every topology pass and hole fill, drops every component that is neither a piece the scene
+        // is made of (a hundredth of the faces) nor large enough for where it lies: beside the surface,
+        // max(isolated_component_max_faces, a ten-thousandth of the faces) is enough; further away a piece
+        // has to be a ten-thousandth of the faces on its own. Debris hugs what it broke off from, so a
+        // small piece out on its own is noise, while the same size pressed against the surface is a patch
+        // the sampling did not bridge. Faces join through shared edges, so a piece meeting the surface
+        // only at a point counts on its own. Runs on the finest mesh, before the levels are built, so
+        // every level inherits the result, and shares one pass over the shared edges with
+        // drop_unobserved_faces; the pieces that drop leaves on their own are cleared by a second run
+        // after the fill that follows it.
         int remove_isolated_small_components = 1;
         int isolated_component_max_faces = 150;
-        float isolated_component_neighbor_radius = 8.f;
+        // How far a component may lie from the surface and still count as beside it, in voxels.
+        float isolated_component_neighbor_radius = 5.f;
         float max_range = 0.f;         // surfaces no view saw from closer are not meshed; 0 = no limit
         int max_width = 1600;          // render and photo width limit
         // Bakes the texture pages and writes the OSGB model beside the PLY; off keeps the vertex colors only.
         // Until this switch existed, a texel size of 0 meant "no texture"; it now asks for the automatic size.
         bool bake_texture = true;
-        // Drops the faces no view picks while baking, the ones that would bake to the unobserved fallback
-        // gray: they carry no photo detail and only add useless patches to the OSGB. Off keeps them.
+        // Drops the faces no photo sees where they join into a patch that covers at least unobserved_patch_area
+        // square scene units and holds at least unobserved_patch_edges edges, so that a region the photos missed does
+        // not ship as one flat fallback color. Both counts have to hold, which keeps a few large simplified triangles
+        // from cutting a hole wider than they cover; a lone unseen face is a gap in the coverage of a surface the
+        // photos do see, and keeps the vertex colors around it. Judged once on the finest mesh, together with
+        // remove_isolated_small_components in one pass over the shared edges, and after the hole fills so the hole it
+        // opens is not closed again; every level is reduced from the same cleaned surface. Off skips both the marking
+        // and the dropping.
         bool drop_unobserved_faces = true;
+        float unobserved_patch_area = .0f;    // square scene units of unobserved patch dropped; 0 derives it as (6 voxels)^2
+        // Distinct edges of the patch, shared ones counted once: about 1.5 per face. The area alone would take a few
+        // large triangles the simplify left over, which cover the ground without being a region, so a patch has to
+        // hold fifty edges, about 30 voxel-sized faces, before it goes.
+        int unobserved_patch_edges = 50;
+        // How many of the seven points on a face a view has to land on its depth map before the face counts as seen.
+        // One is the bake's own breadth, since it colors a texel from any corner whose depth matches, and it left 6.7%
+        // of the faces unseen where the bake, which also holds the texel's other three corners to the surface, could
+        // not color 31.2%: a face the photos only graze counts as seen. Two treats such a face as unseen, so the patch
+        // it belongs to drops instead of shipping as one flat color. Four is what the view score itself asks, and it
+        // drops surface the photos merely see at a slant, which the texture does carry.
+        int unobserved_patch_points = 3;
         float texel_size = 0.f;        // size of a texel on the surface; 0 derives it as a quarter of the voxel
         int texture_size = 4096;       // side of a texture page
         // Unsharp mask applied to every page before it is written, as OpenMVS does: out = in + amount * (in - blur).

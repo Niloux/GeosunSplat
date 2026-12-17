@@ -86,7 +86,7 @@ namespace gsplat_lfs {
         }
 
         __global__ void face_score_kernel(const float* vertices, const int32_t* faces, const uint32_t face_count, const TsdfView view, const float* depth,
-                                          const float* tolerances, float* score) {
+                                          const float* tolerances, float* score, const int min_points, uint8_t* visible) {
             const uint32_t first = (blockIdx.x * blockDim.x + threadIdx.x) * kVerticesPerThread;
             if (first >= face_count)
                 return;
@@ -107,22 +107,24 @@ namespace gsplat_lfs {
                     const float distance = glm::length(to_camera), area = glm::length(cross);
                     const float cosine = area > 0.f && distance > 0.f ? glm::dot(cross, to_camera) / (area * distance) : 0.f;
                     float result = 0.f;
-                    if (cosine > 0.f) {
-                        const glm::fvec3 points[7] = {a, b, c, .5f * (a + b), .5f * (b + c), .5f * (c + a), middle};
-                        int seen = 0;
-                        for (const auto& point : points) {
-                            const Pixel pixel = project(model, view, readout, point);
-                            if (!pixel.valid)
-                                continue;
-                            const float measured = depth[pixel.y * view.width + pixel.x];
-                            seen += measured > 0.f && fabsf(measured - pixel.range) < tolerances[f];
-                        }
-                        if (2 * seen >= 7) {
-                            const float share = static_cast<float>(seen) / 7.f;
-                            const float d = fmaxf(distance, kColorMinDistance);
-                            const float square = cosine * cosine;
-                            result = share * share * square * square * square / (d * d);
-                        }
+                    // The seven points are projected for the score and for the coverage test alike: the second only
+                    // asks that one of them lies on the depth map, the first that most do and that the face fronts it.
+                    const glm::fvec3 points[7] = {a, b, c, .5f * (a + b), .5f * (b + c), .5f * (c + a), middle};
+                    int seen = 0;
+                    for (const auto& point : points) {
+                        const Pixel pixel = project(model, view, readout, point);
+                        if (!pixel.valid)
+                            continue;
+                        const float measured = depth[pixel.y * view.width + pixel.x];
+                        seen += measured > 0.f && fabsf(measured - pixel.range) < tolerances[f];
+                    }
+                    if (visible)
+                        visible[f] = seen >= min_points ? 1 : 0;
+                    if (cosine > 0.f && 2 * seen >= 7) {
+                        const float share = static_cast<float>(seen) / 7.f;
+                        const float d = fmaxf(distance, kColorMinDistance);
+                        const float square = cosine * cosine;
+                        result = share * share * square * square * square / (d * d);
                     }
                     score[f] = result;
                 }
@@ -281,9 +283,9 @@ namespace gsplat_lfs {
     }
 
     void mesh_face_view_score(const float* vertices, const int32_t* faces, const uint32_t face_count, const TsdfView& view, const float* depth,
-                              const float* tolerances, float* score, cudaStream_t stream) {
+                              const float* tolerances, float* score, const int min_points, uint8_t* visible, cudaStream_t stream) {
         const uint64_t threads = (static_cast<uint64_t>(face_count) + kVerticesPerThread - 1) / kVerticesPerThread;
-        face_score_kernel<<<launch_blocks(threads), kThreads, 0, stream>>>(vertices, faces, face_count, view, depth, tolerances, score);
+        face_score_kernel<<<launch_blocks(threads), kThreads, 0, stream>>>(vertices, faces, face_count, view, depth, tolerances, score, min_points, visible);
         LFS_CUDA_LAUNCH_CHECK(stream, "mesh.face_score");
     }
 

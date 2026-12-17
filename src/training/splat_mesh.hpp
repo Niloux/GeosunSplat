@@ -37,8 +37,7 @@ namespace lfs::training {
         std::vector<float> page_texels;          // per page, when the texels differ; else every page is the level's texel
         std::vector<float> face_error;           // how far each face may lie from the surface, when faces differ
         std::vector<std::vector<uint8_t>> pages; // JPEG 95 of the page's RGB, sRGB as in the photos, as the writers embed it
-        // Per face, 1 where the bake found no texel any photo colors. The writers skip them so a surface the
-        // photos never saw does not ship as the fallback gray. Empty when the drop switch is off.
+        // Per face, 1 where the bake found no texel any photo colors, for the report. Empty when the bake is off.
         std::vector<uint8_t> face_hidden;
         int page_size = 0;
         [[nodiscard]] int page_side(const size_t page) const { return page_sizes.empty() ? page_size : page_sizes[page]; }
@@ -152,6 +151,7 @@ namespace lfs::training {
         static constexpr size_t kPerFace = 8;
         std::vector<float> scores; // kPerFace per face, best first, 0 where unused
         std::vector<int32_t> views;
+        FaceViewCandidates() = default;
         explicit FaceViewCandidates(const size_t faces) : scores(faces * kPerFace, 0.f), views(faces * kPerFace, -1) {}
         void add(int32_t view, std::span<const float> face_scores);
     };

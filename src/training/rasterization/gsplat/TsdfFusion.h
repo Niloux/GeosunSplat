@@ -49,8 +49,11 @@ namespace gsplat_lfs {
     // by that height times tan(angle), so a close oblique view slants what a farther square-on view keeps upright.
     // Faces are triangles of vertices [3 * V], facing outward by their winding.
     // tolerances [face_count] say how far from the depth map a point may lie and still count as on it.
+    // visible, when given, is 1 per face where at least min_points of those points land on the depth map, whatever the
+    // facing: that is the test the bake colors a texel by, widened or narrowed by the count, so it says which faces the
+    // photos cover, where score says which view shows one best.
     void mesh_face_view_score(const float* vertices, const int32_t* faces, uint32_t face_count, const TsdfView& view, const float* depth,
-                              const float* tolerances, float* score, cudaStream_t stream);
+                              const float* tolerances, float* score, int min_points, uint8_t* visible, cudaStream_t stream);
 
     // Adds this view to the texels at world positions texels [3 * count]; a texel needs all four pixels it
     // samples to lie on its surface. low_sum / low_weight is the mean of the blurred photo over views, each
