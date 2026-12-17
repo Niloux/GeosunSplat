@@ -52,9 +52,13 @@ T read_le(const uint8_t* p) noexcept {
   return val;
 }
 
-// Conservative priority order: Ignore(0) > Sky(1) > Transition(2) > Solid(3)
-__device__ constexpr uint8_t kMaskBandPriority[4] = {3, 2, 1, 0};
-
+// Layered downsampling policy for 2-bit MaskBand (0=Ignore, 1=Sky, 2=Transition, 3=Solid):
+//   - Any Ignore(0) in source footprint                      -> Ignore(0)
+//   - Mixed Sky(1) + Solid(3) (hard roofline / eave edge)    -> Ignore(0) (blocks cross-band sky bleed)
+//   - Mixed Sky(1) + Transition(2) (no Solid; 1-2px wires)   -> Transition(2) (preserves wires, no Skybox pollution)
+//   - Pure Sky(1)                                            -> Sky(1)
+//   - Any Transition(2) (pure or mixed with Solid(3))        -> Transition(2)
+//   - Pure Solid(3)                                          -> Solid(3)
 __global__ void downsample_mask_2bit_priority_kernel(const uint8_t* packed_2bit,
                                                      int src_w,
                                                      int src_h,
@@ -72,27 +76,34 @@ __global__ void downsample_mask_2bit_priority_kernel(const uint8_t* packed_2bit,
   ix1 = min(src_w - 1, max(ix0, ix1));
   iy1 = min(src_h - 1, max(iy0, iy1));
 
-  uint8_t best_band = 3;  // Solid (lowest priority = 0)
-  uint8_t best_prio = 0;
-
+  uint32_t seen = 0u;
   for (int iy = iy0; iy <= iy1; ++iy) {
     const size_t row_base = static_cast<size_t>(iy) * src_w;
     for (int ix = ix0; ix <= ix1; ++ix) {
       const size_t idx = row_base + static_cast<size_t>(ix);
       const uint8_t b = (packed_2bit[idx >> 2] >> ((idx & 3u) * 2u)) & 0x3u;
-      const uint8_t prio = kMaskBandPriority[b];
-      if (prio > best_prio) {
-        best_prio = prio;
-        best_band = b;
-        if (best_prio == 3) {
-          out_band[static_cast<size_t>(oy) * dst_w + ox] = best_band;
-          return;
-        }
+      if (b == 0u) {
+        out_band[static_cast<size_t>(oy) * dst_w + ox] = 0u;
+        return;
       }
+      seen |= (1u << b);
     }
   }
 
-  out_band[static_cast<size_t>(oy) * dst_w + ox] = best_band;
+  uint8_t out_val = 3u;  // Pure Solid(3)
+  if ((seen & (1u << 1)) != 0u) {
+    if ((seen & (1u << 3)) != 0u) {
+      out_val = 0u;  // Sky + Solid (+ optional Transition) -> Ignore
+    } else if ((seen & (1u << 2)) != 0u) {
+      out_val = 2u;  // Sky + Transition (no Solid) -> Transition
+    } else {
+      out_val = 1u;  // Pure Sky
+    }
+  } else if ((seen & (1u << 2)) != 0u) {
+    out_val = 2u;  // Transition (pure or with Solid)
+  }
+
+  out_band[static_cast<size_t>(oy) * dst_w + ox] = out_val;
 }
 
 void byte_unshuffle_u16(const uint8_t* src, size_t count, uint16_t* dst) noexcept {

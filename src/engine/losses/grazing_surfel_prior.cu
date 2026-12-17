@@ -93,19 +93,30 @@ __device__ __forceinline__ uint64_t hash_cell_3d(int32_t ix, int32_t iy, int32_t
   return (x << 42) | (y << 21) | z;
 }
 
+constexpr uint64_t kInvalidCellKey = 0xFFFFFFFFFFFFFFFFULL;
+
 __global__ void compute_cell_keys_kernel(
     int n, float inv_cell, const float* __restrict__ means,
+    const uint8_t* __restrict__ free_mask,
     uint64_t* __restrict__ keys, int* __restrict__ indices) {
   int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= n) return;
+  indices[i] = i;
+  if (free_mask != nullptr && free_mask[i] != 0u) {
+    keys[i] = kInvalidCellKey;
+    return;
+  }
   float px = means[i * 3 + 0];
   float py = means[i * 3 + 1];
   float pz = means[i * 3 + 2];
+  if (!isfinite(px) || !isfinite(py) || !isfinite(pz)) {
+    keys[i] = kInvalidCellKey;
+    return;
+  }
   int32_t ix = int32_t(floorf(px * inv_cell));
   int32_t iy = int32_t(floorf(py * inv_cell));
   int32_t iz = int32_t(floorf(pz * inv_cell));
   keys[i] = hash_cell_3d(ix, iy, iz);
-  indices[i] = i;
 }
 
 __device__ __forceinline__ int lower_bound_u64(const uint64_t* arr, int n, uint64_t key) {
@@ -113,6 +124,16 @@ __device__ __forceinline__ int lower_bound_u64(const uint64_t* arr, int n, uint6
   while (lo < hi) {
     int mid = lo + ((hi - lo) >> 1);
     if (arr[mid] < key) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+__device__ __forceinline__ int upper_bound_u64(const uint64_t* arr, int n, uint64_t key) {
+  int lo = 0, hi = n;
+  while (lo < hi) {
+    int mid = lo + ((hi - lo) >> 1);
+    if (arr[mid] <= key) lo = mid + 1;
     else hi = mid;
   }
   return lo;
@@ -172,75 +193,94 @@ __device__ __forceinline__ void jacobi_smallest_eigen_3x3(
 }
 
 __global__ void build_planar_surfels_kernel(
-    int n, float radius_m, float inv_cell,
-    const float* __restrict__ means,
-    const uint64_t* __restrict__ sorted_keys,
-    const int* __restrict__ sorted_indices,
+    int query_n, int ref_n, float radius_m, float inv_cell,
+    const float* __restrict__ query_means,
+    const uint8_t* __restrict__ query_free_mask,
+    const int* __restrict__ query_order,
+    const float* __restrict__ ref_means,
+    const uint64_t* __restrict__ ref_sorted_keys,
+    const int* __restrict__ ref_sorted_indices,
     uint8_t* __restrict__ has_surfel,
     float* __restrict__ surfel_anchors,
     float* __restrict__ surfel_normals) {
-  int i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i >= n) return;
+  int tid = blockIdx.x * blockDim.x + threadIdx.x;
+  if (tid >= query_n) return;
+  int i = (query_order != nullptr) ? query_order[tid] : tid;
 
-  float px = means[i * 3 + 0];
-  float py = means[i * 3 + 1];
-  float pz = means[i * 3 + 2];
+  float px = query_means[i * 3 + 0];
+  float py = query_means[i * 3 + 1];
+  float pz = query_means[i * 3 + 2];
+
+  if ((query_free_mask != nullptr && query_free_mask[i] != 0u) ||
+      !isfinite(px) || !isfinite(py) || !isfinite(pz)) {
+    has_surfel[i] = 0;
+    surfel_anchors[i * 3 + 0] = isfinite(px) ? px : 0.0f;
+    surfel_anchors[i * 3 + 1] = isfinite(py) ? py : 0.0f;
+    surfel_anchors[i * 3 + 2] = isfinite(pz) ? pz : 0.0f;
+    surfel_normals[i * 3 + 0] = 0.0f;
+    surfel_normals[i * 3 + 1] = 0.0f;
+    surfel_normals[i * 3 + 2] = 1.0f;
+    return;
+  }
+
   int32_t cx = int32_t(floorf(px * inv_cell));
   int32_t cy = int32_t(floorf(py * inv_cell));
   int32_t cz = int32_t(floorf(pz * inv_cell));
 
-  const float r2 = radius_m * radius_m;
-  float sx = 0.0f, sy = 0.0f, sz = 0.0f;
-  float sxx = 0.0f, sxy = 0.0f, sxz = 0.0f, syy = 0.0f, syz = 0.0f, szz = 0.0f;
+  // Un-truncated 27-cell shifted double-precision PCA (eliminates the single-voxel 128 cap
+  // that truncated 90-93% of dense real-scene LAS points and skewed corner/wall normals).
+  // Per-cell uniform stride only activates above 256 pts/cell (never on normal 2.5 cm LAS).
+  const double r2 = double(radius_m) * double(radius_m);
+  double sx = 0.0, sy = 0.0, sz = 0.0;
+  double sxx = 0.0, sxy = 0.0, sxz = 0.0, syy = 0.0, syz = 0.0, szz = 0.0;
   int cnt = 0;
 
-  constexpr int kMaxNbr = 128;
-  auto visit_cell = [&](int32_t cell_x, int32_t cell_y, int32_t cell_z) {
-    if (cnt >= kMaxNbr) return;
-    uint64_t key = hash_cell_3d(cell_x, cell_y, cell_z);
-    int pos = lower_bound_u64(sorted_keys, n, key);
-    while (pos < n && sorted_keys[pos] == key && cnt < kMaxNbr) {
-      int j = sorted_indices[pos++];
-      float ddx = means[j * 3 + 0] - px;
-      float ddy = means[j * 3 + 1] - py;
-      float ddz = means[j * 3 + 2] - pz;
-      if (ddx * ddx + ddy * ddy + ddz * ddz <= r2) {
-        sx += ddx; sy += ddy; sz += ddz;
-        sxx += ddx * ddx; sxy += ddx * ddy; sxz += ddx * ddz;
-        syy += ddy * ddy; syz += ddy * ddz; szz += ddz * ddz;
-        ++cnt;
-      }
-    }
-  };
-
-  visit_cell(cx, cy, cz);
-  for (int dz = -1; dz <= 1 && cnt < kMaxNbr; ++dz) {
-    for (int dy = -1; dy <= 1 && cnt < kMaxNbr; ++dy) {
-      for (int dx = -1; dx <= 1 && cnt < kMaxNbr; ++dx) {
-        if (dx == 0 && dy == 0 && dz == 0) continue;
-        visit_cell(cx + dx, cy + dy, cz + dz);
+  constexpr int kMaxSamplesPerCell = 256;
+  for (int dz = -1; dz <= 1; ++dz) {
+    for (int dy = -1; dy <= 1; ++dy) {
+      for (int dx = -1; dx <= 1; ++dx) {
+        const uint64_t key = hash_cell_3d(cx + dx, cy + dy, cz + dz);
+        const int pos0 = lower_bound_u64(ref_sorted_keys, ref_n, key);
+        if (pos0 >= ref_n || ref_sorted_keys[pos0] != key) continue;
+        const int pos1 = upper_bound_u64(ref_sorted_keys, ref_n, key);
+        const int cell_len = pos1 - pos0;
+        const int step = (cell_len > kMaxSamplesPerCell)
+                             ? ((cell_len + kMaxSamplesPerCell - 1) / kMaxSamplesPerCell)
+                             : 1;
+        for (int pos = pos0; pos < pos1; pos += step) {
+          const int j = ref_sorted_indices[pos];
+          const double ddx = double(ref_means[j * 3 + 0]) - double(px);
+          const double ddy = double(ref_means[j * 3 + 1]) - double(py);
+          const double ddz = double(ref_means[j * 3 + 2]) - double(pz);
+          if (ddx * ddx + ddy * ddy + ddz * ddz <= r2) {
+            sx += ddx; sy += ddy; sz += ddz;
+            sxx += ddx * ddx; sxy += ddx * ddy; sxz += ddx * ddz;
+            syy += ddy * ddy; syz += ddy * ddz; szz += ddz * ddz;
+            ++cnt;
+          }
+        }
       }
     }
   }
 
   if (cnt >= 6) {
-    float inv_c = 1.0f / float(cnt);
-    float mx = sx * inv_c, my = sy * inv_c, mz = sz * inv_c;
-    float c00 = sxx * inv_c - mx * mx;
-    float c01 = sxy * inv_c - mx * my;
-    float c02 = sxz * inv_c - mx * mz;
-    float c11 = syy * inv_c - my * my;
-    float c12 = syz * inv_c - my * mz;
-    float c22 = szz * inv_c - mz * mz;
+    const double inv_c = 1.0 / double(cnt);
+    const double mx = sx * inv_c, my = sy * inv_c, mz = sz * inv_c;
+    const float c00 = float(sxx * inv_c - mx * mx);
+    const float c01 = float(sxy * inv_c - mx * my);
+    const float c02 = float(sxz * inv_c - mx * mz);
+    const float c11 = float(syy * inv_c - my * my);
+    const float c12 = float(syz * inv_c - my * mz);
+    const float c22 = float(szz * inv_c - mz * mz);
 
     float l0, l1, l2, norm[3];
     jacobi_smallest_eigen_3x3(c00, c01, c02, c11, c12, c22, l0, l1, l2, norm);
 
     if (l1 > 1e-8f && l0 / l1 < 0.15f) {
       has_surfel[i] = 1;
-      surfel_anchors[i * 3 + 0] = px + mx;
-      surfel_anchors[i * 3 + 1] = py + my;
-      surfel_anchors[i * 3 + 2] = pz + mz;
+      surfel_anchors[i * 3 + 0] = float(double(px) + mx);
+      surfel_anchors[i * 3 + 1] = float(double(py) + my);
+      surfel_anchors[i * 3 + 2] = float(double(pz) + mz);
       surfel_normals[i * 3 + 0] = norm[0];
       surfel_normals[i * 3 + 1] = norm[1];
       surfel_normals[i * 3 + 2] = norm[2];
@@ -763,7 +803,9 @@ __global__ void sb_post_step_decay_kernel(
         dev[1] = (2.0f * amp[1] - amp[0] - amp[2]) * (1.0f / 3.0f);
         dev[2] = (2.0f * amp[2] - amp[0] - amp[1]) * (1.0f / 3.0f);
       }
-      const float eff_color_decay = color_decay * expf(-fmaxf(beta, 0.0f));
+      // Cap beta exemption floor at 0.25 (instead of exp(-beta) -> 0.018 at beta=4) so
+      // sharp specular lobes still pay meaningful L1 color decay and cannot steal diffuse albedo.
+      const float eff_color_decay = color_decay * fmaxf(expf(-0.5f * fmaxf(beta, 0.0f)), 0.25f);
       for (int c = 0; c < 3; ++c) {
         rgb[c] -= (eff_color_decay + chroma_decay * dev[c]) * da[c];
       }
@@ -863,6 +905,12 @@ __global__ void post_step_density_update_kernel(
   const bool touched = (buf.splat_touched == nullptr || buf.splat_touched[g] != 0u);
 
   if (active && touched) {
+    if (buf.frame_blend_weight != nullptr && buf.splat_weight_accum != nullptr) {
+      const float fbw = buf.frame_blend_weight[g];
+      if (fbw > 0.0f && isfinite(fbw)) {
+        buf.splat_weight_accum[g] += fbw;
+      }
+    }
     if (buf.frame_splat_error != nullptr && buf.splat_error_accum != nullptr) {
       const float fe = buf.frame_splat_error[g];
       if (fe > 0.0f && isfinite(fe)) {
@@ -1001,7 +1049,8 @@ void GrazingSurfelPrior::reset_view_memory(cudaStream_t stream) {
 }
 
 void GrazingSurfelPrior::init_from_points(
-    const float* means, int count, int capacity, float radius_m, cudaStream_t stream) {
+    const float* means, int count, int capacity, float radius_m, cudaStream_t stream,
+    const uint8_t* free_mask) {
   ensure_capacity(std::max(count, capacity), stream);
   has_surfel_.zero(stream);
   surfel_anchors_.zero(stream);
@@ -1018,7 +1067,7 @@ void GrazingSurfelPrior::init_from_points(
 
   float inv_cell = 1.0f / std::max(radius_m, 1e-3f);
   compute_cell_keys_kernel<<<(count + 255) / 256, 256, 0, stream>>>(
-      count, inv_cell, means, keys_in.data(), idx_in.data());
+      count, inv_cell, means, free_mask, keys_in.data(), idx_in.data());
 
   size_t temp_bytes = 0;
   cub::DeviceRadixSort::SortPairs(
@@ -1029,15 +1078,55 @@ void GrazingSurfelPrior::init_from_points(
       cub_tmp.data(), temp_bytes, keys_in.data(), keys_out.data(), idx_in.data(), idx_out.data(), count, 0, 64, stream);
 
   build_planar_surfels_kernel<<<(count + 255) / 256, 256, 0, stream>>>(
-      count, radius_m, inv_cell, means,
-      keys_out.data(), idx_out.data(),
+      count, count, radius_m, inv_cell,
+      means, free_mask, idx_out.data(),
+      means, keys_out.data(), idx_out.data(),
+      has_surfel_.data(), surfel_anchors_.data(), surfel_normals_.data());
+  GSPLAT_CUDA_CHECK(cudaGetLastError());
+  GSPLAT_CUDA_CHECK(cudaStreamSynchronize(stream));
+}
+
+void GrazingSurfelPrior::init_from_reference_points(
+    const float* query_means, int query_count, int capacity, const uint8_t* query_free_mask,
+    const float* ref_means, int ref_count, float radius_m, cudaStream_t stream) {
+  ensure_capacity(std::max(query_count, capacity), stream);
+  has_surfel_.zero(stream);
+  surfel_anchors_.zero(stream);
+  surfel_normals_.zero(stream);
+  max_cos_inc_.zero(stream);
+  if (query_count <= 0 || !query_means || ref_count <= 0 || !ref_means) return;
+
+  GpuBuffer<uint64_t> keys_in, keys_out;
+  GpuBuffer<int> idx_in, idx_out;
+  keys_in.resize(ref_count, stream);
+  keys_out.resize(ref_count, stream);
+  idx_in.resize(ref_count, stream);
+  idx_out.resize(ref_count, stream);
+
+  float inv_cell = 1.0f / std::max(radius_m, 1e-3f);
+  compute_cell_keys_kernel<<<(ref_count + 255) / 256, 256, 0, stream>>>(
+      ref_count, inv_cell, ref_means, nullptr, keys_in.data(), idx_in.data());
+
+  size_t temp_bytes = 0;
+  cub::DeviceRadixSort::SortPairs(
+      nullptr, temp_bytes, keys_in.data(), keys_out.data(), idx_in.data(), idx_out.data(), ref_count, 0, 64, stream);
+  GpuBuffer<uint8_t> cub_tmp;
+  cub_tmp.resize(std::max(temp_bytes, size_t(1)), stream);
+  cub::DeviceRadixSort::SortPairs(
+      cub_tmp.data(), temp_bytes, keys_in.data(), keys_out.data(), idx_in.data(), idx_out.data(), ref_count, 0, 64, stream);
+
+  build_planar_surfels_kernel<<<(query_count + 255) / 256, 256, 0, stream>>>(
+      query_count, ref_count, radius_m, inv_cell,
+      query_means, query_free_mask, nullptr,
+      ref_means, keys_out.data(), idx_out.data(),
       has_surfel_.data(), surfel_anchors_.data(), surfel_normals_.data());
   GSPLAT_CUDA_CHECK(cudaGetLastError());
   GSPLAT_CUDA_CHECK(cudaStreamSynchronize(stream));
 }
 
 void GrazingSurfelPrior::gather_from_indices(
-    const int* new_to_old, int new_count, cudaStream_t stream) {
+    const int* new_to_old, int new_count, cudaStream_t stream,
+    raster::ScratchAllocator scratch) {
   if (new_count < 0) return;
   if (new_count == 0) {
     if (capacity_ > 0) {
@@ -1049,30 +1138,73 @@ void GrazingSurfelPrior::gather_from_indices(
   if (!new_to_old) return;
   ensure_capacity(new_count, stream);
 
-  tmp_has_.resize(new_count, stream);
-  tmp_anchors_.resize(size_t(new_count) * 3, stream);
-  tmp_normals_.resize(size_t(new_count) * 3, stream);
-  tmp_cos_.resize(new_count, stream);
+  const size_t n = size_t(new_count);
+  uint8_t* tmp_has_ptr = nullptr;
+  float* tmp_anchors_ptr = nullptr;
+  float* tmp_normals_ptr = nullptr;
+  float* tmp_cos_ptr = nullptr;
+
+  GpuBuffer<uint8_t> tmp_has_local;
+  GpuBuffer<float> tmp_anchors_local;
+  GpuBuffer<float> tmp_normals_local;
+  GpuBuffer<float> tmp_cos_local;
+  bool used_local = false;
+
+  if (scratch.allocate != nullptr) {
+    tmp_has_ptr = static_cast<uint8_t*>(scratch.allocate(scratch.ctx, n * sizeof(uint8_t), 256));
+    if (tmp_has_ptr != nullptr) {
+      tmp_anchors_ptr = static_cast<float*>(scratch.allocate(scratch.ctx, n * 3u * sizeof(float), 256));
+    }
+    if (tmp_anchors_ptr != nullptr) {
+      tmp_normals_ptr = static_cast<float*>(scratch.allocate(scratch.ctx, n * 3u * sizeof(float), 256));
+    }
+    if (tmp_normals_ptr != nullptr) {
+      tmp_cos_ptr = static_cast<float*>(scratch.allocate(scratch.ctx, n * sizeof(float), 256));
+    }
+  }
+  if (!tmp_has_ptr) {
+    tmp_has_local.resize(n, stream);
+    tmp_has_ptr = tmp_has_local.data();
+    used_local = true;
+  }
+  if (!tmp_anchors_ptr) {
+    tmp_anchors_local.resize(n * 3u, stream);
+    tmp_anchors_ptr = tmp_anchors_local.data();
+    used_local = true;
+  }
+  if (!tmp_normals_ptr) {
+    tmp_normals_local.resize(n * 3u, stream);
+    tmp_normals_ptr = tmp_normals_local.data();
+    used_local = true;
+  }
+  if (!tmp_cos_ptr) {
+    tmp_cos_local.resize(n, stream);
+    tmp_cos_ptr = tmp_cos_local.data();
+    used_local = true;
+  }
 
   gather_surfels_kernel<<<(new_count + 255) / 256, 256, 0, stream>>>(
       new_count, new_to_old,
       has_surfel_.data(), surfel_anchors_.data(), surfel_normals_.data(), max_cos_inc_.data(),
-      tmp_has_.data(), tmp_anchors_.data(), tmp_normals_.data(), tmp_cos_.data());
+      tmp_has_ptr, tmp_anchors_ptr, tmp_normals_ptr, tmp_cos_ptr);
 
   GSPLAT_CUDA_CHECK(cudaMemcpyAsync(
-      has_surfel_.data(), tmp_has_.data(), new_count * sizeof(uint8_t), cudaMemcpyDeviceToDevice, stream));
+      has_surfel_.data(), tmp_has_ptr, n * sizeof(uint8_t), cudaMemcpyDeviceToDevice, stream));
   GSPLAT_CUDA_CHECK(cudaMemcpyAsync(
-      surfel_anchors_.data(), tmp_anchors_.data(), size_t(new_count) * 3 * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+      surfel_anchors_.data(), tmp_anchors_ptr, n * 3u * sizeof(float), cudaMemcpyDeviceToDevice, stream));
   GSPLAT_CUDA_CHECK(cudaMemcpyAsync(
-      surfel_normals_.data(), tmp_normals_.data(), size_t(new_count) * 3 * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+      surfel_normals_.data(), tmp_normals_ptr, n * 3u * sizeof(float), cudaMemcpyDeviceToDevice, stream));
   GSPLAT_CUDA_CHECK(cudaMemcpyAsync(
-      max_cos_inc_.data(), tmp_cos_.data(), size_t(new_count) * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+      max_cos_inc_.data(), tmp_cos_ptr, n * sizeof(float), cudaMemcpyDeviceToDevice, stream));
   if (capacity_ > new_count) {
     const size_t diff = size_t(capacity_ - new_count);
     GSPLAT_CUDA_CHECK(cudaMemsetAsync(has_surfel_.data() + new_count, 0, diff, stream));
     GSPLAT_CUDA_CHECK(cudaMemsetAsync(max_cos_inc_.data() + new_count, 0, diff * sizeof(float), stream));
   }
   GSPLAT_CUDA_CHECK(cudaGetLastError());
+  if (used_local) {
+    GSPLAT_CUDA_CHECK(cudaStreamSynchronize(stream));
+  }
 }
 
 void GrazingSurfelPrior::accumulate(

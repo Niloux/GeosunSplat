@@ -55,6 +55,7 @@ struct RasterSavedState {
     int visible_count = 0;
     int num_intersections = 0;
     const int32_t* vis_gids = nullptr; // [visible_count] compacted visible global splat IDs
+    bool mip_filter = false;
 };
 
 struct RasterForwardOut {
@@ -64,6 +65,8 @@ struct RasterForwardOut {
     float* median_depth = nullptr;
     float* depth_m2 = nullptr;
     float* normal_cam = nullptr;
+    // Zero-copy background buffer: when saved_for_bwd != nullptr and bg_is_image == true,
+    // caller must keep bg_rgb alive and immutable until rasterize_backward completes.
     const float* bg_rgb = nullptr;
     bool bg_is_image = false;
     float bg_solid[3] = {0.0f, 0.0f, 0.0f};
@@ -116,6 +119,8 @@ struct GaussianGradOut {
     uint8_t* splat_touched = nullptr;
     bool skip_dense_zero = false;           // Caller already owns zeroed N-buffers and clears vis_gids sparsely
 };
+
+float compute_fisheye_max_theta(const float dist[4]) noexcept;
 
 bool rasterize_forward(
     const CameraViewPod& cam,

@@ -314,6 +314,9 @@ EvalViewMetrics DiffuseEvaluator::evaluate_view(
   cam.cx = meta.cx * sx;
   cam.cy = meta.cy * sy;
   std::memcpy(cam.dist, meta.dist, sizeof(cam.dist));
+  cam.max_theta = (cam.model_id == 5)
+                      ? raster::compute_fisheye_max_theta(cam.dist)
+                      : 3.14159265358979323846f;
   std::memcpy(cam.R_w2c, meta.R_w2c, sizeof(cam.R_w2c));
   std::memcpy(cam.t_w2c, meta.t_w2c, sizeof(cam.t_w2c));
   cam.has_rolling_shutter = meta.has_rolling_shutter;

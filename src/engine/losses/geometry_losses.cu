@@ -29,6 +29,45 @@ __device__ __forceinline__ bool decode_depth_u16(
   return true;
 }
 
+// Edge-aware bilinear depth lookup for W != sup_W (eliminates zero-slope staircasing on slanted
+// surfaces when training resolution exceeds supervision resolution, without bleeding across edges).
+__device__ __forceinline__ bool sample_depth_bilinear_edge_aware(
+    int px, int py, int W, int H, int sup_W, int sup_H,
+    float d_min, float d_max, const uint16_t* depth_u16, float& out_d) {
+  if (!depth_u16 || sup_W <= 0 || sup_H <= 0 || W <= 0 || H <= 0) return false;
+  if (sup_W == W && sup_H == H) {
+    return decode_depth_u16(depth_u16[py * sup_W + px], d_min, d_max, out_d);
+  }
+  const float u = clampf((float(px) + 0.5f) * float(sup_W) / float(W) - 0.5f,
+                         0.0f, float(sup_W - 1));
+  const float v = clampf((float(py) + 0.5f) * float(sup_H) / float(H) - 0.5f,
+                         0.0f, float(sup_H - 1));
+  const int x0 = int(floorf(u));
+  const int y0 = int(floorf(v));
+  const int x1 = min(sup_W - 1, x0 + 1);
+  const int y1 = min(sup_H - 1, y0 + 1);
+  const float fx = u - float(x0);
+  const float fy = v - float(y0);
+
+  float d00 = 0.0f, d10 = 0.0f, d01 = 0.0f, d11 = 0.0f;
+  if (decode_depth_u16(depth_u16[y0 * sup_W + x0], d_min, d_max, d00) &&
+      decode_depth_u16(depth_u16[y0 * sup_W + x1], d_min, d_max, d10) &&
+      decode_depth_u16(depth_u16[y1 * sup_W + x0], d_min, d_max, d01) &&
+      decode_depth_u16(depth_u16[y1 * sup_W + x1], d_min, d_max, d11)) {
+    const float d_lo = fminf(fminf(d00, d10), fminf(d01, d11));
+    const float d_hi = fmaxf(fmaxf(d00, d10), fmaxf(d01, d11));
+    if ((d_hi - d_lo) <= fmaxf(0.05f, 0.05f * d_lo)) {
+      const float top = d00 + fx * (d10 - d00);
+      const float bot = d01 + fx * (d11 - d01);
+      out_d = top + fy * (bot - top);
+      return true;
+    }
+  }
+  const int sx = sup_coord(px, W, sup_W);
+  const int sy = sup_coord(py, H, sup_H);
+  return decode_depth_u16(depth_u16[sy * sup_W + sx], d_min, d_max, out_d);
+}
+
 __device__ __forceinline__ bool decode_oct16_normal(
     uint16_t code, float& nx, float& ny, float& nz) {
   if (code == 0u) return false;
@@ -170,12 +209,21 @@ __global__ void geometry_loss_kernel(
 
     // (a) Metric ray depth + boundary deadzone + free_space + behind_surface maps
     if (!is_ignore && !is_sky && depth_u16 && sup_W > 0 && sup_H > 0) {
-      d_gt_valid = decode_depth_u16(depth_u16[sy * sup_W + sx], d_min, d_max, d_gt);
-      if (d_gt_valid) {
-        float d_min_nbr = d_gt;
-        float d_max_nbr = d_gt;
+      float d_gt_nearest = 0.0f;
+      if (decode_depth_u16(depth_u16[sy * sup_W + sx], d_min, d_max, d_gt_nearest)) {
+        d_gt_valid = true;
+        float d_min_nbr = d_gt_nearest;
+        float d_max_nbr = d_gt_nearest;
         boundary_deadzone = is_boundary_deadzone(
-            sx, sy, sup_W, sup_H, d_gt, d_min, d_max, depth_u16, d_min_nbr, d_max_nbr);
+            sx, sy, sup_W, sup_H, d_gt_nearest, d_min, d_max, depth_u16, d_min_nbr, d_max_nbr);
+        d_gt = d_gt_nearest;
+        if (!boundary_deadzone) {
+          float d_interp = d_gt_nearest;
+          if (sample_depth_bilinear_edge_aware(
+                  x, y, W, H, sup_W, sup_H, d_min, d_max, depth_u16, d_interp)) {
+            d_gt = d_interp;
+          }
+        }
 
         // Tightened behind_surface and free_space limits
         float bk_prior = d_gt + fmaxf(0.08f, 0.05f * d_gt);
@@ -186,7 +234,7 @@ __global__ void geometry_loss_kernel(
           fs_lim = fmaxf(0.05f, d_min_nbr - fmaxf(0.05f, 0.05f * d_min_nbr));
         }
         if (!boundary_deadzone) {
-          d_prior_out = d_gt;
+          d_prior_out = is_solid ? d_gt : -d_gt;
         }
 
         if (cfg.use_depth_loss && cfg.depth_loss_weight > 0.0f && roi_w > 0.0f && a > 0.05f) {
@@ -254,10 +302,9 @@ __global__ void geometry_loss_kernel(
               }
               const float aq = alpha ? alpha[qidx] : 1.0f;
               if (aq <= 0.05f) continue;
-              const int sqx = sup_coord(qx, W, sup_W);
-              const int sqy = sup_coord(qy, H, sup_H);
               float d_gq = 0.0f;
-              if (!decode_depth_u16(depth_u16[sqy * sup_W + sqx], d_min, d_max, d_gq)) continue;
+              if (!sample_depth_bilinear_edge_aware(
+                      qx, qy, W, H, sup_W, sup_H, d_min, d_max, depth_u16, d_gq)) continue;
               if (fabsf(d_gq - d_gt) > fmaxf(0.05f, 0.05f * fminf(d_gt, d_gq))) continue;
 
               const float edq = expected_depth ? expected_depth[qidx] : 0.0f;
@@ -282,22 +329,24 @@ __global__ void geometry_loss_kernel(
             }
           }
 
-          // Free-space floater log penalty (ramped by ramp_fs)
-          const float front_tol = fmaxf(0.05f, 0.03f * d_gt);
-          const float d_fs = fmaxf(0.05f, d_gt - front_tol);
-          if (d_pred < d_fs && cfg.free_space_weight > 0.0f && ramp_fs > 0.0f) {
-            const float d_safe = fmaxf(d_pred, 1e-3f);
-            const float viol = logf(d_fs) - logf(d_safe);
-            const float w_fs =
-                0.25f * cfg.free_space_weight * cfg.depth_loss_weight * ramp_fs * roi_w * inv_hw;
-            l_fs += w_fs * viol;
-            if (d_pred > 1e-3f) {
-              const float g_dpred = -w_fs / d_safe;
-              if (cfg.value_only_geometry_grad) {
-                v_dv += g_dpred / a_safe;
-              } else {
-                v_dc += g_dpred / a_safe;
-                if (v_alpha) v_alpha[idx] += -g_dpred * (d_pred / a_safe);
+          // Free-space floater log penalty (ramped by ramp_fs; Solid & non-boundary only)
+          if (is_solid && !boundary_deadzone && cfg.free_space_weight > 0.0f && ramp_fs > 0.0f) {
+            const float front_tol = fmaxf(0.05f, 0.03f * d_gt);
+            const float d_fs = fmaxf(0.05f, d_gt - front_tol);
+            if (d_pred < d_fs) {
+              const float d_safe = fmaxf(d_pred, 1e-3f);
+              const float viol = logf(d_fs) - logf(d_safe);
+              const float w_fs =
+                  0.25f * cfg.free_space_weight * cfg.depth_loss_weight * ramp_fs * roi_w * inv_hw;
+              l_fs += w_fs * viol;
+              if (d_pred > 1e-3f) {
+                const float g_dpred = -w_fs / d_safe;
+                if (cfg.value_only_geometry_grad) {
+                  v_dv += g_dpred / a_safe;
+                } else {
+                  v_dc += g_dpred / a_safe;
+                  if (v_alpha) v_alpha[idx] += -g_dpred * (d_pred / a_safe);
+                }
               }
             }
           }

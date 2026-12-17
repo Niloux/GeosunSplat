@@ -1634,4 +1634,342 @@ TEST(RasterTest, ExactRemovalMarginalSensitivityAndTransitionAffinity) {
     }
 }
 
+TEST(RasterTest, SplitKCrossChunkTransmittanceAndPeakParity) {
+    LinearArena arena(256ULL << 20);
+    ASSERT_NE(arena.base, nullptr);
+
+    const int W = 32, H = 32;
+    const int P = W * H;
+    CameraViewPod cam{};
+    cam.model_id = 1;
+    cam.width = W;
+    cam.height = H;
+    cam.fx = 40.0f;
+    cam.fy = 40.0f;
+    // Pixel (16, 16) center ray is strictly (0, 0, 1) -> rho2 == 0 for splats at (0, 0, z).
+    cam.cx = 16.5f;
+    cam.cy = 16.5f;
+    cam.R_w2c[0] = cam.R_w2c[4] = cam.R_w2c[8] = 1.0f;
+    cam.near_plane = 0.05f;
+    cam.far_plane = 100.0f;
+
+    // 4600 splats all inside tile (1, 1) (pixels [16..31]x[16..31]) -> triggers Split-K across 3 chunks:
+    //   Chunk 0 [0..2047]:
+    //     [0..999]     1000 center splats at (0, 0, z), alpha = 0.005 -> T after chunk 0 ≈ 0.00665 > 1e-4
+    //     [1000..2047] 1048 corner splats at (0.55, 0.55, z) -> same tile (1,1), miss pixel (16,16)
+    //   Chunk 1 [2048..4095]:
+    //     2048 center splats at (0, 0, z), alpha = 0.005 -> crosses T < 1e-4 at local offset ~838 (global ~2886)
+    //   Chunk 2 [4096..4599]:
+    //     504 bright blue opaque splats (alpha = 0.5) at (0, 0, z) -> must NEVER contribute or write peak!
+    const int kC0Center = 1000;
+    const int kC0Corner = 1048;
+    const int kC1Center = 2048;
+    const int kC2Center = 504;
+    const int N = kC0Center + kC0Corner + kC1Center + kC2Center;  // 4600
+
+    HostGaussians hg;
+    hg.count = N;
+    hg.means.resize(N * 3);
+    hg.quats.resize(N * 4, 0.0f);
+    hg.log_scales.resize(N * 3);
+    hg.logit_opacities.resize(N);
+    hg.sh0.resize(N * 3);
+
+    constexpr float kShC0 = 0.28209479177387814f;
+    auto sh_of = [](float c) { return (c - 0.5f) / kShC0; };
+    const float logit_005 = std::log(0.005f / (1.0f - 0.005f));
+
+    for (int i = 0; i < N; ++i) {
+        hg.quats[i * 4 + 0] = 1.0f;
+        if (i < kC0Center) {
+            hg.means[i * 3 + 0] = 0.0f;
+            hg.means[i * 3 + 1] = 0.0f;
+            hg.means[i * 3 + 2] = 2.0f + 0.0002f * float(i);
+            hg.log_scales[i * 3 + 0] = std::log(0.01f);
+            hg.log_scales[i * 3 + 1] = std::log(0.01f);
+            hg.log_scales[i * 3 + 2] = std::log(0.005f);
+            hg.logit_opacities[i] = logit_005;
+            hg.sh0[i * 3 + 0] = sh_of(0.8f);
+            hg.sh0[i * 3 + 1] = sh_of(0.1f);
+            hg.sh0[i * 3 + 2] = sh_of(0.1f);
+        } else if (i < kC0Center + kC0Corner) {
+            const int j = i - kC0Center;
+            hg.means[i * 3 + 0] = 0.55f;
+            hg.means[i * 3 + 1] = 0.55f;
+            hg.means[i * 3 + 2] = 2.30f + 0.0002f * float(j);
+            hg.log_scales[i * 3 + 0] = std::log(0.02f);
+            hg.log_scales[i * 3 + 1] = std::log(0.02f);
+            hg.log_scales[i * 3 + 2] = std::log(0.005f);
+            hg.logit_opacities[i] = logit_005;
+            hg.sh0[i * 3 + 0] = sh_of(0.5f);
+            hg.sh0[i * 3 + 1] = sh_of(0.5f);
+            hg.sh0[i * 3 + 2] = sh_of(0.5f);
+        } else if (i < kC0Center + kC0Corner + kC1Center) {
+            const int j = i - (kC0Center + kC0Corner);
+            hg.means[i * 3 + 0] = 0.0f;
+            hg.means[i * 3 + 1] = 0.0f;
+            hg.means[i * 3 + 2] = 3.0f + 0.0003f * float(j);
+            hg.log_scales[i * 3 + 0] = std::log(0.01f);
+            hg.log_scales[i * 3 + 1] = std::log(0.01f);
+            hg.log_scales[i * 3 + 2] = std::log(0.005f);
+            hg.logit_opacities[i] = logit_005;
+            hg.sh0[i * 3 + 0] = sh_of(0.1f);
+            hg.sh0[i * 3 + 1] = sh_of(0.9f);
+            hg.sh0[i * 3 + 2] = sh_of(0.1f);
+        } else {
+            const int j = i - (kC0Center + kC0Corner + kC1Center);
+            hg.means[i * 3 + 0] = 0.0f;
+            hg.means[i * 3 + 1] = 0.0f;
+            hg.means[i * 3 + 2] = 5.0f + 0.001f * float(j);
+            hg.log_scales[i * 3 + 0] = std::log(0.01f);
+            hg.log_scales[i * 3 + 1] = std::log(0.01f);
+            hg.log_scales[i * 3 + 2] = std::log(0.005f);
+            hg.logit_opacities[i] = 0.0f;  // sigmoid = 0.5
+            hg.sh0[i * 3 + 0] = sh_of(0.0f);
+            hg.sh0[i * 3 + 1] = sh_of(0.0f);
+            hg.sh0[i * 3 + 2] = sh_of(1.0f);
+        }
+    }
+
+    // Analytical single-pass reference at center pixel (16, 16)
+    const double alpha_step = 1.0 / (1.0 + std::exp(-double(logit_005)));
+    double ref_T = 1.0;
+    double ref_r = 0.0, ref_g = 0.0, ref_b = 0.0, ref_a = 0.0, ref_d = 0.0, ref_m2 = 0.0;
+    double ref_med = 0.0;
+    int ref_stop_gid = -1;
+    std::vector<double> ref_peak(N, 0.0);
+    for (int i = 0; i < N; ++i) {
+        if (i >= kC0Center && i < kC0Center + kC0Corner) continue;
+        if (ref_T < 1e-4) break;
+        const double z = double(hg.means[i * 3 + 2]);
+        const double a_i = (i < kC0Center + kC0Corner + kC1Center) ? alpha_step : 0.5;
+        const double w_i = ref_T * a_i;
+        ref_peak[i] = w_i;
+        const double cr = (i < kC0Center) ? 0.8 : ((i < kC0Center + kC0Corner + kC1Center) ? 0.1 : 0.0);
+        const double cg = (i < kC0Center) ? 0.1 : ((i < kC0Center + kC0Corner + kC1Center) ? 0.9 : 0.0);
+        const double cb = (i < kC0Center) ? 0.1 : ((i < kC0Center + kC0Corner + kC1Center) ? 0.1 : 1.0);
+        ref_r += w_i * cr;
+        ref_g += w_i * cg;
+        ref_b += w_i * cb;
+        ref_a += w_i;
+        ref_d += w_i * z;
+        ref_m2 += w_i * z * z;
+        const double T_next = ref_T * (1.0 - a_i);
+        if (ref_med == 0.0 && ref_T > 0.5 && T_next <= 0.5) {
+            ref_med = z;
+        }
+        ref_T = T_next;
+        ref_stop_gid = i;
+    }
+    ASSERT_GT(ref_stop_gid, kC0Center + kC0Corner);
+    ASSERT_LT(ref_stop_gid, kC0Center + kC0Corner + kC1Center - 100);
+
+    DevGaussians dg;
+    dg.upload(hg);
+    DevBuf<float> out_rgb(3 * P), out_alpha(P), out_depth(P), out_med(P), out_m2(P), out_norm(3 * P);
+    DevBuf<float> out_peak(N);
+    CUDA_CHECK(cudaMemset(out_peak.ptr, 0, size_t(N) * sizeof(float)));
+
+    RasterForwardOut fout{};
+    fout.rgb = out_rgb.ptr;
+    fout.alpha = out_alpha.ptr;
+    fout.expected_depth = out_depth.ptr;
+    fout.median_depth = out_med.ptr;
+    fout.depth_m2 = out_m2.ptr;
+    fout.normal_cam = out_norm.ptr;
+    fout.blend_peak_accum = out_peak.ptr;
+    fout.bg_is_image = false;
+    fout.bg_solid[0] = 0.0f;
+    fout.bg_solid[1] = 0.0f;
+    fout.bg_solid[2] = 0.0f;
+
+    RasterSavedState saved{};
+    arena.reset();
+    ASSERT_TRUE(rasterize_forward(cam, dg.view(), arena.scratch(), fout, &saved, nullptr));
+    CUDA_CHECK(cudaDeviceSynchronize());
+
+    const auto h_rgb = out_rgb.download();
+    const auto h_a = out_alpha.download();
+    const auto h_d = out_depth.download();
+    const auto h_med = out_med.download();
+    const auto h_m2 = out_m2.download();
+    const auto h_peak = out_peak.download();
+
+    const int c_pix = 16 * W + 16;
+    EXPECT_NEAR(double(h_a[c_pix]), ref_a, 2e-4);
+    EXPECT_NEAR(double(h_rgb[0 * P + c_pix]), ref_r, 2e-4);
+    EXPECT_NEAR(double(h_rgb[1 * P + c_pix]), ref_g, 2e-4);
+    EXPECT_NEAR(double(h_rgb[2 * P + c_pix]), ref_b, 2e-4);
+    EXPECT_NEAR(double(h_d[c_pix]), ref_d, 1e-3);
+    EXPECT_NEAR(double(h_med[c_pix]), ref_med, 1e-3);
+    EXPECT_NEAR(double(h_m2[c_pix]), ref_m2, 3e-3);
+
+    // Peak weights match exact front-to-back transmittance; occluded tail & chunk 2 stay strictly 0!
+    EXPECT_NEAR(double(h_peak[0]), ref_peak[0], 1e-5);
+    EXPECT_NEAR(double(h_peak[kC0Center + kC0Corner]), ref_peak[kC0Center + kC0Corner], 1e-5);
+    for (int i = ref_stop_gid + 5; i < N; ++i) {
+        EXPECT_FLOAT_EQ(h_peak[i], 0.0f) << "occluded splat leaked peak at gid=" << i;
+    }
+
+    // Backward pass from Split-K saved state must also terminate at the global cutoff (zero grad on chunk 2).
+    std::vector<float> h_vrgb(3 * P, 0.0f);
+    h_vrgb[0 * P + c_pix] = 1.0f;
+    h_vrgb[1 * P + c_pix] = 1.0f;
+    h_vrgb[2 * P + c_pix] = 1.0f;
+    DevBuf<float> d_vrgb(3 * P), d_vop(N);
+    d_vrgb.upload(h_vrgb);
+
+    RasterBackwardIn bin{};
+    bin.v_rgb = d_vrgb.ptr;
+    GaussianGradOut bout{};
+    bout.v_logit_opacities = d_vop.ptr;
+    ASSERT_TRUE(rasterize_backward(cam, dg.view(), saved, arena.scratch(), bin, bout, nullptr));
+    CUDA_CHECK(cudaDeviceSynchronize());
+
+    const auto h_vop = d_vop.download();
+    EXPECT_TRUE(std::isfinite(h_vop[0]));
+    EXPECT_NE(h_vop[0], 0.0f);
+    for (int i = ref_stop_gid + 5; i < N; ++i) {
+        EXPECT_FLOAT_EQ(h_vop[i], 0.0f) << "occluded splat leaked backward grad at gid=" << i;
+    }
+}
+
+TEST(RasterTest, CameraSpaceUtLargeWorldCoordsAndRimCloseRange) {
+    LinearArena arena(64ULL << 20);
+    ASSERT_NE(arena.base, nullptr);
+
+    // 1. M1-1: Large world coordinates (~14 km) vs local origin must produce identical projection
+    //    for a thin 4 mm surfel (eliminates world-space FP32 UT sigma-point cancellation).
+    {
+        const int W = 32, H = 32;
+        const int P = W * H;
+        auto render_shifted = [&](float ox, float oy, float oz) {
+            CameraViewPod cam{};
+            cam.model_id = 5;
+            cam.width = W; cam.height = H;
+            cam.fx = 22.0f; cam.fy = 22.0f;
+            cam.cx = 16.5f; cam.cy = 16.5f;
+            cam.dist[0] = -0.02f; cam.dist[1] = -0.005f;
+            cam.max_theta = compute_fisheye_max_theta(cam.dist);
+            cam.R_w2c[0] = cam.R_w2c[4] = cam.R_w2c[8] = 1.0f;
+            cam.t_w2c[0] = -ox;
+            cam.t_w2c[1] = -oy;
+            cam.t_w2c[2] = -oz;
+            cam.near_plane = 0.05f;
+            cam.far_plane = 100.0f;
+
+            HostGaussians hg;
+            hg.count = 1;
+            hg.means = {ox + 0.15f, oy - 0.10f, oz + 2.0f};
+            // Tilted 30 deg thin 4 mm surfel
+            const float c = std::cos(0.26f), s = std::sin(0.26f);
+            hg.quats = {c, s, 0.0f, 0.0f};
+            hg.log_scales = {std::log(0.35f), std::log(0.35f), std::log(0.004f)};
+            hg.logit_opacities = {1.5f};
+            hg.sh0 = {0.5f, -0.2f, 0.3f};
+
+            DevGaussians dg;
+            dg.upload(hg);
+            DevBuf<float> rgb(3 * P), alpha(P), depth(P);
+            RasterForwardOut fout{};
+            fout.rgb = rgb.ptr;
+            fout.alpha = alpha.ptr;
+            fout.expected_depth = depth.ptr;
+
+            arena.reset();
+            EXPECT_TRUE(rasterize_forward(cam, dg.view(), arena.scratch(), fout, nullptr, nullptr));
+            EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+            return std::tuple{rgb.download(), alpha.download(), depth.download()};
+        };
+
+        auto [rgb_loc, a_loc, d_loc] = render_shifted(0.0f, 0.0f, 0.0f);
+        auto [rgb_far, a_far, d_far] = render_shifted(12000.0f, -8000.0f, 500.0f);
+
+        float max_a_diff = 0.0f;
+        float max_r_diff = 0.0f;
+        float sum_a = 0.0f;
+        for (int i = 0; i < P; ++i) {
+            sum_a += a_loc[i];
+            max_a_diff = std::max(max_a_diff, std::abs(a_loc[i] - a_far[i]));
+            max_r_diff = std::max(max_r_diff, std::abs(rgb_loc[i] - rgb_far[i]));
+        }
+        EXPECT_GT(sum_a, 5.0f);
+        EXPECT_LT(max_a_diff, 1e-3f);
+        EXPECT_LT(max_r_diff, 1e-3f);
+    }
+
+    // 2. M1-3: Wide-FOV rim splat (center inside max_theta, outer sigma point outside) &
+    //    close-range large splat straddling near plane must NOT be silently dropped.
+    {
+        const int W = 64, H = 64;
+        const int P = W * H;
+        CameraViewPod cam{};
+        cam.model_id = 5;
+        cam.width = W; cam.height = H;
+        cam.fx = 16.0f; cam.fy = 16.0f;
+        cam.cx = 32.0f; cam.cy = 32.0f;
+        cam.dist[0] = -0.05f; cam.dist[1] = -0.02f;
+        cam.max_theta = compute_fisheye_max_theta(cam.dist);
+        cam.R_w2c[0] = cam.R_w2c[4] = cam.R_w2c[8] = 1.0f;
+        cam.near_plane = 0.05f;
+        cam.far_plane = 100.0f;
+
+        // Splat 0: rim splat at theta = max_theta - 0.015 with radius 0.6 m (outer sigma exceeds max_theta!)
+        const float th_rim = cam.max_theta - 0.015f;
+        const float r_rim = 2.0f;
+        HostGaussians hg;
+        hg.count = 1;
+        hg.means = {r_rim * std::sin(th_rim), 0.0f, r_rim * std::cos(th_rim)};
+        hg.quats = {1.0f, 0.0f, 0.0f, 0.0f};
+        hg.log_scales = {std::log(0.6f), std::log(0.6f), std::log(0.6f)};
+        hg.logit_opacities = {2.0f};
+        hg.sh0 = {0.8f, 0.8f, 0.8f};
+
+        DevGaussians dg;
+        dg.upload(hg);
+        DevBuf<float> rgb(3 * P), alpha(P);
+        RasterForwardOut fout{};
+        fout.rgb = rgb.ptr;
+        fout.alpha = alpha.ptr;
+
+        arena.reset();
+        ASSERT_TRUE(rasterize_forward(cam, dg.view(), arena.scratch(), fout, nullptr, nullptr));
+        CUDA_CHECK(cudaDeviceSynchronize());
+        auto ha = alpha.download();
+        float sum_rim = 0.0f;
+        for (float v : ha) sum_rim += v;
+        EXPECT_GT(sum_rim, 1.0f);
+
+        // Splat 1: close-range large splat with r_bound > r_sort (skips 3D sphere-cone clamp!)
+        hg.means = {0.0f, 0.0f, 0.20f};
+        hg.log_scales = {std::log(2.5f), std::log(2.5f), std::log(0.15f)};
+        dg.upload(hg);
+        arena.reset();
+        ASSERT_TRUE(rasterize_forward(cam, dg.view(), arena.scratch(), fout, nullptr, nullptr));
+        CUDA_CHECK(cudaDeviceSynchronize());
+        ha = alpha.download();
+        float sum_close = 0.0f;
+        for (float v : ha) sum_close += v;
+        EXPECT_GT(sum_close, 100.0f);
+
+        // Splat 2: close-range anisotropic elongated splat (huge major-axis variance, thin minor axis).
+        // Eigenvalue clamping must cap only the major axis without crushing the minor axis!
+        CameraViewPod pin = cam;
+        pin.model_id = 1;
+        pin.fx = 48.0f;
+        pin.fy = 48.0f;
+        pin.max_theta = 0.0f;
+        hg.means = {0.0f, 0.0f, 0.25f};
+        hg.log_scales = {std::log(40.0f), std::log(0.03f), std::log(0.03f)};
+        dg.upload(hg);
+        arena.reset();
+        ASSERT_TRUE(rasterize_forward(pin, dg.view(), arena.scratch(), fout, nullptr, nullptr));
+        CUDA_CHECK(cudaDeviceSynchronize());
+        ha = alpha.download();
+        float sum_aniso = 0.0f;
+        for (float v : ha) sum_aniso += v;
+        EXPECT_GT(sum_aniso, 150.0f);
+    }
+}
+
 } // namespace

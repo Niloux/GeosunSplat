@@ -89,20 +89,20 @@ __device__ __forceinline__ bool ellipse_band_x_span(
     float y1_rel,
     float& x_lo_rel,
     float& x_hi_rel) {
-    const float det = e.cxx * e.cyy - e.cxy * e.cxy;
+    const float det = __fsub_rn(__fmul_rn(e.cxx, e.cyy), __fmul_rn(e.cxy, e.cxy));
     if (!(det > 1e-18f && e.cxx > 1e-18f && e.cyy > 1e-18f)) {
         return false;
     }
-    const float inv_cxx = 1.0f / e.cxx;
-    const float disc_coef = e.k_sigma_sq * e.cxx - det * 0.0f; // used for endpoint checks
+    const float inv_cxx = __fdiv_rn(1.0f, e.cxx);
+    const float k_cxx = __fmul_rn(e.cxx, e.k_sigma_sq);
 
     auto solve_x_at_y = [&](float y, float& xl, float& xh) -> bool {
-        const float term = e.cxx * e.k_sigma_sq - det * (y * y);
+        const float term = __fsub_rn(k_cxx, __fmul_rn(det, __fmul_rn(y, y)));
         if (term < 0.0f) return false;
-        const float r = sqrtf(term) * inv_cxx;
-        const float xc = -e.cxy * y * inv_cxx;
-        xl = xc - r;
-        xh = xc + r;
+        const float r = __fmul_rn(__fsqrt_rn(term), inv_cxx);
+        const float xc = __fmul_rn(__fmul_rn(-e.cxy, y), inv_cxx);
+        xl = __fsub_rn(xc, r);
+        xh = __fadd_rn(xc, r);
         return true;
     };
 
@@ -120,12 +120,9 @@ __device__ __forceinline__ bool ellipse_band_x_span(
         x_hi_rel = fmaxf(x_hi_rel, xh1);
         has_any = true;
     }
-    // Check global x extrema: achieved at y_ext = ± cxy * sqrt(k / det) * ... actually dy/dx = 0:
-    // min/max x occurs where d/dy(...) = 0 => cxx*x + cxy*y = 0 or at y_crit = -cxy * sqrt(k_sigma_sq * cxx / det) etc.
-    // Specifically on boundary Q(x,y)=K, extreme x has dQ/dy=0 => y = -(cxy/cyy)*x, so det/cyy * x^2 = K =>
-    // x_max = sqrt(K * cyy / det), achieved at y_xmax = -cxy * x_max / cyy = -(cxy / sqrt(det * cyy)) * sqrt(K * cyy)...
-    const float x_half = sqrtf(e.k_sigma_sq * e.cyy / det);
-    const float y_at_xmax = -(e.cxy / e.cyy) * x_half;
+    // Global x extrema on Q(x,y)=K occur at dQ/dy=0 => y = -(cxy/cyy)*x, x_half = sqrt(K * cyy / det).
+    const float x_half = __fsqrt_rn(__fdiv_rn(__fmul_rn(e.k_sigma_sq, e.cyy), det));
+    const float y_at_xmax = __fmul_rn(__fdiv_rn(-e.cxy, e.cyy), x_half);
     if (y_at_xmax >= y0_rel && y_at_xmax <= y1_rel) {
         x_hi_rel = fmaxf(x_hi_rel, x_half);
         has_any = true;
@@ -135,7 +132,6 @@ __device__ __forceinline__ bool ellipse_band_x_span(
         x_lo_rel = fminf(x_lo_rel, -x_half);
         has_any = true;
     }
-    (void)disc_coef;
     return has_any && (x_lo_rel <= x_hi_rel);
 }
 
@@ -160,6 +156,7 @@ struct alignas(16) SavedMeta {
     const PrecompSplat* precomp_splats;
     const int32_t* vis_gids;
     const uint32_t* tile_order;
+    const float* bg_rgb;
     uint32_t bg_is_image;
     float bg_solid[3];
     uint32_t mip_filter;
@@ -181,14 +178,12 @@ struct SavedLayout {
     size_t off_final_T = 0;
     size_t off_last_contrib = 0;
     size_t off_median_contrib = 0;
-    size_t off_bg_copy = 0;
     size_t total_bytes = 0;
 
     static SavedLayout compute(int width,
                                int height,
                                int visible_count,
-                               int num_intersections,
-                               bool bg_is_image) {
+                               int num_intersections) {
         SavedLayout l;
         const size_t num_tiles_x = size_t((width + kTileSize - 1) / kTileSize);
         const size_t num_tiles_y = size_t((height + kTileSize - 1) / kTileSize);
@@ -225,10 +220,6 @@ struct SavedLayout {
         l.off_median_contrib = cur;
         cur = align_up(cur + num_pixels * sizeof(int32_t), 256);
 
-        l.off_bg_copy = cur;
-        if (bg_is_image) {
-            cur = align_up(cur + num_pixels * 3 * sizeof(float), 256);
-        }
         l.total_bytes = cur;
         return l;
     }
@@ -294,13 +285,6 @@ struct SavedLayout {
     }
     const int32_t* median_contrib(const void* base) const {
         return reinterpret_cast<const int32_t*>(static_cast<const uint8_t*>(base) + off_median_contrib);
-    }
-
-    float* bg_copy(void* base) const {
-        return reinterpret_cast<float*>(static_cast<uint8_t*>(base) + off_bg_copy);
-    }
-    const float* bg_copy(const void* base) const {
-        return reinterpret_cast<const float*>(static_cast<const uint8_t*>(base) + off_bg_copy);
     }
 };
 

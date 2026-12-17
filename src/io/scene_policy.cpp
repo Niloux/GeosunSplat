@@ -88,19 +88,19 @@ ScenePolicyResult derive_scene_policy(const geosun::SceneBundle& bundle,
         scale_step(base_config.exposure_grid_start_iter, iter_scale, 50);
   }
 
-  // Compute max_cap from geometry density, views, and VRAM budget (~328 B/splat incl. Adam + MRNF + scratch).
-  constexpr size_t kReserveBytes = size_t{2048} << 20;      // Keep ~2 GiB of total VRAM for raster/framebuffers.
+  // Compute max_cap from geometry density, views, and VRAM budget (~572 B/splat steady-state -> 600 B/splat w/ margin).
+  constexpr size_t kReserveBytes = size_t{2560} << 20;      // Keep ~2.5 GiB of total VRAM for raster/arena/framebuffers.
   constexpr size_t kFreeReserveBytes = size_t{1024} << 20;  // Keep ~1 GiB free headroom when other apps hold VRAM.
-  constexpr size_t kBytesPerSplat = 328;
+  constexpr size_t kBytesPerSplat = 600;
   size_t vram_cap = static_cast<size_t>(base_config.max_cap);
   const size_t usable_total =
-      gpu_total_vram_bytes > kReserveBytes
+      gpu_total_vram_bytes > (2 * kReserveBytes)
           ? (gpu_total_vram_bytes - kReserveBytes)
           : (gpu_total_vram_bytes / 2);
   size_t usable_vram = usable_total;
   if (gpu_free_vram_bytes > 0) {
     const size_t usable_free =
-        gpu_free_vram_bytes > kFreeReserveBytes
+        gpu_free_vram_bytes > (2 * kFreeReserveBytes)
             ? (gpu_free_vram_bytes - kFreeReserveBytes)
             : (gpu_free_vram_bytes / 2);
     usable_vram = (usable_total > 0) ? std::min(usable_total, usable_free) : usable_free;

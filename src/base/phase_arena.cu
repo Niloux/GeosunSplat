@@ -222,11 +222,15 @@ void* PhaseArena::allocate(size_t bytes, size_t align) {
     const size_t aligned_offset = align_up(offset_, align);
     const size_t needed = aligned_offset + bytes;
     if (needed <= virtual_reserve_bytes_) {
-      if (needed > mapped_bytes_) {
-        size_t target_mapped = align_up(needed, chunk_bytes_);
-        target_mapped = std::min(target_mapped, virtual_reserve_bytes_);
-        target_mapped = align_up(target_mapped, granularity_);
-        const size_t map_size = target_mapped - mapped_bytes_;
+      while (needed > mapped_bytes_) {
+        size_t step_size = std::min(chunk_bytes_, virtual_reserve_bytes_ - mapped_bytes_);
+        step_size = align_up(step_size, granularity_);
+        if (mapped_bytes_ + step_size > virtual_reserve_bytes_) {
+          step_size = virtual_reserve_bytes_ - mapped_bytes_;
+        }
+        if (step_size == 0) {
+          return allocate_fallback(bytes, align);
+        }
 
         CUmemAllocationProp prop{};
         prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
@@ -234,13 +238,13 @@ void* PhaseArena::allocate(size_t bytes, size_t align) {
         prop.location.id = cu_device_;
 
         CUmemGenericAllocationHandle handle = 0;
-        CUresult res = cuMemCreate(&handle, map_size, &prop, 0);
+        CUresult res = cuMemCreate(&handle, step_size, &prop, 0);
         if (res != CUDA_SUCCESS) {
           return allocate_fallback(bytes, align);
         }
 
         const CUdeviceptr map_va = static_cast<CUdeviceptr>(va_base_ + mapped_bytes_);
-        res = cuMemMap(map_va, map_size, 0, handle, 0);
+        res = cuMemMap(map_va, step_size, 0, handle, 0);
         if (res != CUDA_SUCCESS) {
           cuMemRelease(handle);
           return allocate_fallback(bytes, align);
@@ -250,15 +254,15 @@ void* PhaseArena::allocate(size_t bytes, size_t align) {
         access.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
         access.location.id = cu_device_;
         access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
-        res = cuMemSetAccess(map_va, map_size, &access, 1);
+        res = cuMemSetAccess(map_va, step_size, &access, 1);
         if (res != CUDA_SUCCESS) {
-          cuMemUnmap(map_va, map_size);
+          cuMemUnmap(map_va, step_size);
           cuMemRelease(handle);
           return allocate_fallback(bytes, align);
         }
 
-        vmm_chunks_.push_back(VmmChunk{static_cast<uint64_t>(handle), mapped_bytes_, map_size});
-        mapped_bytes_ += map_size;
+        vmm_chunks_.push_back(VmmChunk{static_cast<uint64_t>(handle), mapped_bytes_, step_size});
+        mapped_bytes_ += step_size;
       }
 
       offset_ = needed;

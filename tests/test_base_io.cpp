@@ -346,23 +346,37 @@ TEST(SupervisionPackAndSceneBundleTest, RoundTripAndMaskPriorityDownsample) {
   const auto img_file = root / "images" / "L" / std::filesystem::path(u8"帧_001.JPG");
   ASSERT_TRUE(write_synthetic_jpeg(img_file, kImgW, kImgH, rgb));
 
-  // 2. Build 8x8 2-bit MaskBand testing all four priority rules in 2x2 blocks:
-  // Ignore(0) > Sky(1) > Transition(2) > Solid(3)
+  // 2. Build 8x8 2-bit MaskBand testing the layered 2x2 downsampling policy:
+  //    Any Ignore(0) -> Ignore(0)
+  //    Mixed Sky(1) + Solid(3) (+ optional Transition) -> Ignore(0)
+  //    Mixed Sky(1) + Transition(2) (no Solid) -> Transition(2)
+  //    Pure Sky(1) -> Sky(1)
+  //    Transition(2) (pure or with Solid) -> Transition(2)
+  //    Pure Solid(3) -> Solid(3)
   // Block (0,0): {Ignore(0), Sky(1), Solid(3), Transition(2)} -> Ignore(0)
-  // Block (1,0): {Sky(1), Solid(3), Transition(2), Transition(2)} -> Sky(1)
+  // Block (1,0): {Sky(1), Solid(3), Transition(2), Transition(2)} -> Ignore(0)
   // Block (2,0): {Solid(3), Solid(3), Solid(3), Solid(3)} -> Solid(3)
+  // Block (3,0): {Sky(1), Sky(1), Sky(1), Sky(1)} -> Sky(1)
   // Block (0,1): {Solid(3), Transition(2), Transition(2), Transition(2)} -> Transition(2)
   // Block (1,1): {Transition(2), Transition(2), Transition(2), Transition(2)} -> Transition(2)
+  // Block (2,1): {Sky(1), Transition(2), Transition(2), Transition(2)} -> Transition(2)
+  // Block (3,1): {Sky(1), Solid(3), Solid(3), Solid(3)} -> Ignore(0)
   std::vector<uint8_t> mask_full(kImgW * kImgH, 2);  // default Transition(2)
   auto set_px = [&](int x, int y, uint8_t b) { mask_full[y * kImgW + x] = b; };
-  // Top-left 2x2 of 8x8 (maps to (0,0) in 4x4)
+  // Block (0,0)
   set_px(0, 0, 0); set_px(1, 0, 1); set_px(0, 1, 3); set_px(1, 1, 2);
-  // Next 2x2 (maps to (1,0) in 4x4)
+  // Block (1,0): Sky + Solid + Transition -> Ignore
   set_px(2, 0, 1); set_px(3, 0, 3); set_px(2, 1, 2); set_px(3, 1, 2);
-  // Pure Solid 2x2 (maps to (2,0) in 4x4)
+  // Block (2,0): Pure Solid -> Solid
   set_px(4, 0, 3); set_px(5, 0, 3); set_px(4, 1, 3); set_px(5, 1, 3);
-  // Row 2, Col 0 2x2 (maps to (0,1) in 4x4)
+  // Block (3,0): Pure Sky -> Sky
+  set_px(6, 0, 1); set_px(7, 0, 1); set_px(6, 1, 1); set_px(7, 1, 1);
+  // Block (0,1): Solid + Transition -> Transition
   set_px(0, 2, 3); set_px(1, 2, 2); set_px(0, 3, 2); set_px(1, 3, 2);
+  // Block (2,1): Sky + Transition (thin wire against sky) -> Transition
+  set_px(4, 2, 1); set_px(5, 2, 2); set_px(4, 3, 2); set_px(5, 3, 2);
+  // Block (3,1): Sky + Solid (roofline edge) -> Ignore
+  set_px(6, 2, 1); set_px(7, 2, 3); set_px(6, 3, 3); set_px(7, 3, 3);
 
   const size_t mask_packed_bytes = (mask_full.size() + 3) / 4;
   std::vector<uint8_t> mask_packed(mask_packed_bytes, 0);
@@ -562,14 +576,17 @@ TEST(SupervisionPackAndSceneBundleTest, RoundTripAndMaskPriorityDownsample) {
   ASSERT_NE(batch.depth_u16, nullptr);
   ASSERT_NE(batch.normal_oct16, nullptr);
 
-  // Verify 2-bit MaskBand GPU priority downsampler output on 4x4 grid!
+  // Verify 2-bit MaskBand layered GPU downsampler output on 4x4 grid!
   std::vector<uint8_t> got_mask(16);
   EXPECT_EQ(cudaMemcpy(got_mask.data(), batch.mask_band, 16, cudaMemcpyDeviceToHost), cudaSuccess);
   EXPECT_EQ(got_mask[0 * 4 + 0], static_cast<uint8_t>(MaskBand::Ignore));
-  EXPECT_EQ(got_mask[0 * 4 + 1], static_cast<uint8_t>(MaskBand::Sky));
+  EXPECT_EQ(got_mask[0 * 4 + 1], static_cast<uint8_t>(MaskBand::Ignore));
   EXPECT_EQ(got_mask[0 * 4 + 2], static_cast<uint8_t>(MaskBand::Solid));
+  EXPECT_EQ(got_mask[0 * 4 + 3], static_cast<uint8_t>(MaskBand::Sky));
   EXPECT_EQ(got_mask[1 * 4 + 0], static_cast<uint8_t>(MaskBand::Transition));
   EXPECT_EQ(got_mask[1 * 4 + 1], static_cast<uint8_t>(MaskBand::Transition));
+  EXPECT_EQ(got_mask[1 * 4 + 2], static_cast<uint8_t>(MaskBand::Transition));
+  EXPECT_EQ(got_mask[1 * 4 + 3], static_cast<uint8_t>(MaskBand::Ignore));
 
   // Verify depth & normal unshuffle round-trip bit-for-bit.
   std::vector<uint16_t> got_depth(16), got_normal(16);

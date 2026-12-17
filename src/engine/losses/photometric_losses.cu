@@ -804,6 +804,13 @@ void PhotometricLossRunner::compute(
     GSPLAT_CUDA_CHECK(cudaMemsetAsync(out.v_alpha, 0, hw * sizeof(float), stream));
   }
 
+  raster::CameraViewPod cam = in.camera;
+  if (cam.model_id == 5 && cam.max_theta <= 0.0f) {
+    cam.max_theta = raster::detail::fisheye_max_theta(cam.dist);
+  } else if (cam.model_id != 5) {
+    cam.max_theta = raster::detail::kPi;
+  }
+
   dim3 block(16, 16);
   dim3 grid((in.width + 15) / 16, (in.height + 15) / 16);
 
@@ -812,7 +819,7 @@ void PhotometricLossRunner::compute(
       in.blur_weight, cfg.use_mask, in.bg_is_image,
       cfg.sky_opacity_weight, cfg.solid_alpha_weight,
       cfg.crop_to_cropbox, cfg.cropbox_loss_weight,
-      in.camera, in.cropbox,
+      cam, in.cropbox,
       in.mask_band, in.alpha, in.expected_depth,
       in.bg_rgb, in.gt_rgb, in.exposure_ev_ptr, in.color_offset_ptr,
       roi_weights_.data(), solid_hole_map_.data(),

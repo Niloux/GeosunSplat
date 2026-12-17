@@ -80,6 +80,7 @@ struct AppearanceForwardInput {
   const uint16_t* depth_u16 = nullptr;    // Optional GT supervision depth [sup_H, sup_W]
   int sup_width = 0;
   int sup_height = 0;
+  const uint8_t* mask_band = nullptr;     // Optional [H, W]; excludes Ignore/Sky from auto depth bounds
 };
 
 struct AppearanceForwardOutput {

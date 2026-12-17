@@ -439,40 +439,57 @@ __global__ void accumulate_skybox_grad_kernel(SkyboxCamParams cam,
   const int px = blockIdx.x * blockDim.x + threadIdx.x;
   const int py = blockIdx.y * blockDim.y + threadIdx.y;
 
-  float local_basis[16]{};
-  float local_v[3]{0.0f, 0.0f, 0.0f};
+  float g0 = 0.0f, g1 = 0.0f, g2 = 0.0f;
+  bool has_grad = false;
   if (px < cam.width && py < cam.height) {
-    float wx = 0.0f, wy = 0.0f, wz = 0.0f;
-    pixel_world_ray(px, py, cam, wx, wy, wz);
-    eval_sh_deg3(wx, wy, wz, local_basis);
-
     const size_t plane = static_cast<size_t>(cam.width) * cam.height;
     const size_t idx = static_cast<size_t>(py) * cam.width + px;
-
-    for (int c = 0; c < 3; ++c) {
-      float val = 0.5f;
-      const float* cc = coeffs + c * 16;
-      for (int k = 0; k < 16; ++k) {
-        val += cc[k] * local_basis[k];
-      }
-      if (val > 0.0f) {
-        local_v[c] = v_bg_rgb_chw[c * plane + idx];
-      }
-    }
+    g0 = v_bg_rgb_chw[0 * plane + idx];
+    g1 = v_bg_rgb_chw[1 * plane + idx];
+    g2 = v_bg_rgb_chw[2 * plane + idx];
+    has_grad = (g0 != 0.0f) || (g1 != 0.0f) || (g2 != 0.0f);
   }
 
-  const int lane = tid & 31;
+  // Warp-level early-exit: ~80% of foreground/Ignore pixels have zero skybox grad;
+  // skip Newton fisheye unproject, degree-3 SH evaluation, and all 240 warp shuffles.
+  const unsigned int grad_mask = __ballot_sync(0xFFFFFFFFu, has_grad);
+  if (grad_mask != 0u) {
+    float local_basis[16]{};
+    float local_v[3]{0.0f, 0.0f, 0.0f};
+    if (has_grad) {
+      float wx = 0.0f, wy = 0.0f, wz = 0.0f;
+      pixel_world_ray(px, py, cam, wx, wy, wz);
+      eval_sh_deg3(wx, wy, wz, local_basis);
+
+      const float raw_g[3] = {g0, g1, g2};
 #pragma unroll
-  for (int k = 0; k < 16; ++k) {
+      for (int c = 0; c < 3; ++c) {
+        if (raw_g[c] == 0.0f) continue;
+        float val = 0.5f;
+        const float* cc = coeffs + c * 16;
 #pragma unroll
-    for (int c = 0; c < 3; ++c) {
-      float sum = local_v[c] * local_basis[k];
-#pragma unroll
-      for (int offset = 16; offset > 0; offset >>= 1) {
-        sum += __shfl_down_sync(0xFFFFFFFFu, sum, offset);
+        for (int k = 0; k < 16; ++k) {
+          val += cc[k] * local_basis[k];
+        }
+        if (val > 0.0f) {
+          local_v[c] = raw_g[c];
+        }
       }
-      if (lane == 0 && sum != 0.0f) {
-        atomicAdd(&smem[c * 16 + k], sum);
+    }
+
+    const int lane = tid & 31;
+#pragma unroll
+    for (int k = 0; k < 16; ++k) {
+#pragma unroll
+      for (int c = 0; c < 3; ++c) {
+        float sum = local_v[c] * local_basis[k];
+#pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+          sum += __shfl_down_sync(0xFFFFFFFFu, sum, offset);
+        }
+        if (lane == 0 && sum != 0.0f) {
+          atomicAdd(&smem[c * 16 + k], sum);
+        }
       }
     }
   }

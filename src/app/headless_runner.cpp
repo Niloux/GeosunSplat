@@ -27,6 +27,7 @@
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <vector>
 
 namespace geosun::splat::app {
@@ -233,6 +234,71 @@ int run_headless_training(const ParsedCli& cli, int min_sm) {
       return 1;
     }
     init_locked_closed_black = ckpt_res->skybox.locked_closed_black;
+    // Restore checkpoint config & cropbox, then re-apply any explicit CLI overrides.
+    TrainConfig resumed_cfg = ckpt_res->config;
+    if (!cli.config_path.empty()) {
+      TrainConfig file_cfg{};
+      std::unordered_set<std::string> explicit_keys;
+      auto cfg_res = load_train_config_file(cli.config_path, file_cfg, &explicit_keys);
+      if (!cfg_res) {
+        log::error("Failed to reload config '{}' on resume: {}",
+                   path_to_utf8(cli.config_path), cfg_res.error());
+        progress.emit({{"type", "failed"}, {"stage", "loading"}, {"error", cfg_res.error()}});
+        log::flush();
+        return 1;
+      }
+      file_cfg = *cfg_res;
+      if (explicit_keys.contains("iterations")) {
+        apply_iteration_schedule_scale(resumed_cfg, resumed_cfg.iterations, file_cfg.iterations);
+      }
+#define GSPLAT_INT_FIELD(name, def, cli_flag, min_v, max_v, desc) \
+      if (explicit_keys.contains(#name)) resumed_cfg.name = file_cfg.name;
+#define GSPLAT_FLOAT_FIELD(name, def, cli_flag, min_v, max_v, desc) \
+      if (explicit_keys.contains(#name)) resumed_cfg.name = file_cfg.name;
+#define GSPLAT_BOOL_FIELD(name, def, cli_flag, desc) \
+      if (explicit_keys.contains(#name)) resumed_cfg.name = file_cfg.name;
+#include "model/train_config.def"
+    }
+    for (const auto& [flag, val] : cli.overrides.raw_config_args) {
+      if (auto st = apply_train_config_cli_arg(resumed_cfg, flag, val); !st) {
+        log::error("Invalid CLI override '{}' on resume: {}", flag, st.error());
+        progress.emit({{"type", "failed"}, {"stage", "loading"}, {"error", st.error()}});
+        log::flush();
+        return 1;
+      }
+    }
+    if (cli.overrides.iterations.has_value()) {
+      apply_iteration_schedule_scale(resumed_cfg, resumed_cfg.iterations, *cli.overrides.iterations);
+    }
+    if (cli.overrides.max_cap.has_value()) {
+      resumed_cfg.max_cap = *cli.overrides.max_cap;
+    }
+    if (cli.overrides.resize_factor.has_value()) {
+      resumed_cfg.resize_factor = *cli.overrides.resize_factor;
+    }
+    if (cli.overrides.eval_all.has_value()) {
+      resumed_cfg.eval_all = *cli.overrides.eval_all;
+    }
+    if (!loaded.has_masks) {
+      resumed_cfg.use_mask = false;
+    }
+    if (!loaded.has_depths) {
+      resumed_cfg.use_depth_loss = false;
+    }
+    if (!loaded.has_normals) {
+      resumed_cfg.use_normal_loss = false;
+    }
+    if (!ckpt_res->cropbox.enabled) {
+      resumed_cfg.crop_to_cropbox = false;
+    }
+    if (auto st = validate_train_config(resumed_cfg); !st) {
+      log::error("Invalid resumed config: {}", st.error());
+      progress.emit({{"type", "failed"}, {"stage", "loading"}, {"error", st.error()}});
+      log::flush();
+      return 1;
+    }
+    loaded.config = resumed_cfg;
+    loaded.cropbox = ckpt_res->cropbox;
     initial_model = std::move(ckpt_res->model);
     resume_ckpt = std::move(*ckpt_res);
   } else {
@@ -254,8 +320,11 @@ int run_headless_training(const ParsedCli& cli, int min_sm) {
   }
 
   Trainer trainer;
+  const std::vector<float>* ref_las_xyz =
+      resume_ckpt.has_value() ? &loaded.dataset.points_xyz : nullptr;
   if (auto st = trainer.init(loaded.config, loaded.cropbox, std::move(loaded.dataset.frames),
-                             std::move(initial_model), init_locked_closed_black);
+                             std::move(initial_model), init_locked_closed_black, nullptr,
+                             ref_las_xyz);
       !st) {
     log::error("Failed to initialize trainer: {}", st.error());
     progress.emit({{"type", "failed"}, {"stage", "loading"}, {"error", st.error()}});
@@ -612,9 +681,10 @@ int run_headless_eval_only(const ParsedCli& cli, int min_sm) {
 
   GaussianModel model;
   SkyboxSH skybox;
-  skybox.init(loaded.locked_closed_black || !loaded.config.use_skybox);
+  const bool is_checkpoint = has_extension_ci(model_path, ".gsckpt");
+  bool use_eval_skybox = false;
 
-  if (has_extension_ci(model_path, ".gsckpt")) {
+  if (is_checkpoint) {
     auto ckpt = load_checkpoint(model_path);
     if (!ckpt) {
       log::error("Failed to load checkpoint: {}", ckpt.error());
@@ -622,13 +692,16 @@ int run_headless_eval_only(const ParsedCli& cli, int min_sm) {
     }
     model = std::move(ckpt->model);
     skybox = std::move(ckpt->skybox);
+    use_eval_skybox = loaded.config.use_skybox && !skybox.locked_closed_black;
   } else if (has_extension_ci(model_path, ".sog")) {
-    if (auto st = read_sog(model_path, model, loaded.config.sb_lobes); !st) {
+    // Exported SOG is diffuse-only (no SB lobes or standalone SkyboxSH coefficients).
+    if (auto st = read_sog(model_path, model, 0); !st) {
       log::error("Failed to load SOG: {}", st.error());
       return 1;
     }
   } else {
-    if (auto st = read_splat_ply(model_path, model, loaded.config.sb_lobes); !st) {
+    // Exported PLY is diffuse-only (no SB lobes or standalone SkyboxSH coefficients).
+    if (auto st = read_splat_ply(model_path, model, 0); !st) {
       log::error("Failed to load PLY: {}", st.error());
       return 1;
     }
@@ -667,7 +740,7 @@ int run_headless_eval_only(const ParsedCli& cli, int min_sm) {
     }
     const EvalViewMetrics m = evaluator.evaluate_view(
         meta, batch, model,
-        (loaded.config.use_skybox && !skybox.locked_closed_black) ? &skybox : nullptr,
+        use_eval_skybox ? &skybox : nullptr,
         loaded.config.use_mask, arena, nullptr, nullptr, false, loaded.config.sb_min_beta);
     sum_psnr += m.psnr;
     sum_ssim += m.ssim;

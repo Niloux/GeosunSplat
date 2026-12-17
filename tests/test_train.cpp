@@ -12,6 +12,7 @@
 #include "engine/optim/joint_adam_optimizer.hpp"
 #include "engine/trainer.hpp"
 #include "app/training_session.hpp"
+#include "io/ply_io.hpp"
 #include "io/sog_io.hpp"
 
 #include <gtest/gtest.h>
@@ -2071,7 +2072,7 @@ TEST(RegressionTest, DiffuseEvaluatorExcludesSkyAndSogSkyboxPreservation) {
     EXPECT_GE(psnr, 99.0f);
   }
 
-  // 2. SOG with background preserves large skybox shell scales + antialias=true
+  // 2. SOG with background preserves large skybox shell scales + antialias=false (mip_filter=false)
   {
     const auto dir = std::filesystem::temp_directory_path() / "geosun_test_reg_sog";
     std::error_code ec;
@@ -2094,14 +2095,14 @@ TEST(RegressionTest, DiffuseEvaluatorExcludesSkyAndSogSkyboxPreservation) {
     const auto sog_bg_path = dir / "reg_with_bg.sog";
     ASSERT_TRUE(write_sog_with_background(sog_bg_path, model, sky, 80.0f, 16, 32).has_value());
 
-    // Check raw STORE archive contains "\"antialias\":true"
+    // Check raw STORE archive contains "\"antialias\":false"
     std::ifstream ifs(sog_bg_path, std::ios::binary | std::ios::ate);
     ASSERT_TRUE(ifs.good());
     const size_t fsz = size_t(ifs.tellg());
     ifs.seekg(0, std::ios::beg);
     std::string raw(fsz, '\0');
     ifs.read(raw.data(), std::streamsize(fsz));
-    EXPECT_NE(raw.find("\"antialias\":true"), std::string::npos);
+    EXPECT_NE(raw.find("\"antialias\":false"), std::string::npos);
 
     GaussianModel loaded;
     ASSERT_TRUE(read_sog(sog_bg_path, loaded).has_value());
@@ -2256,23 +2257,32 @@ TEST(OptimAndMrnfTest, MrnfSplitPreservesMidAxisAndOpacity) {
   ASSERT_EQ(stats.split_created, 1);
   ASSERT_EQ(mb.count, 2);
 
-  // Brush smooth covariance-aware split: k_max = 1/sqrt(2), r_j = s_j^2 / s_max^2, k_j = 1 - r_j*(1 - k_max)
-  // Opacity: 1 - (1 - 0.5)^{1/sqrt(2)}
-  std::vector<float> out_s, out_op;
+  // Strict Rank-1 covariance-preserving split along longest axis (k_max = 1/sqrt(2)):
+  //   axis 0 (longest): s_child = 0.40 / sqrt(2), |dl| = s_child -> s_child^2 + dl^2 == 0.40^2
+  //   axes 1 & 2 (mid & thin normal): preserved at 1.0x with zero displacement
+  //   Opacity: 1 - (1 - 0.5)^{1/sqrt(2)}
+  std::vector<float> out_m, out_s, out_op;
+  g_m.download(out_m);
   g_s.download(out_s);
   g_op.download(out_op);
   const float k_max = 1.0f / std::sqrt(2.0f);
   const float expected_op = 1.0f - std::pow(1.0f - 0.5f, k_max);
-  const float k0 = 1.0f - 1.0f * (1.0f - k_max);
-  const float k1 = 1.0f - (0.20f * 0.20f) / (0.40f * 0.40f) * (1.0f - k_max);
-  const float k2 = 1.0f - (0.02f * 0.02f) / (0.40f * 0.40f) * (1.0f - k_max);
   for (int idx : {0, 1}) {
-    EXPECT_NEAR(std::exp(out_s[idx * 3 + 0]), 0.40f * k0, 1e-4f);
-    EXPECT_NEAR(std::exp(out_s[idx * 3 + 1]), 0.20f * k1, 1e-4f);
-    EXPECT_NEAR(std::exp(out_s[idx * 3 + 2]), 0.02f * k2, 1e-4f); // Thin normal axis preserved (~0.999x)
+    EXPECT_NEAR(std::exp(out_s[idx * 3 + 0]), 0.40f * k_max, 1e-4f);
+    EXPECT_NEAR(std::exp(out_s[idx * 3 + 1]), 0.20f, 1e-4f);
+    EXPECT_NEAR(std::exp(out_s[idx * 3 + 2]), 0.02f, 1e-4f);
     const float got_op = 1.0f / (1.0f + std::exp(-out_op[idx]));
     EXPECT_NEAR(got_op, expected_op, 1e-4f);
   }
+  // Exact 2nd-moment & unimodal center density check along split axis X:
+  const float dx = 0.5f * std::abs(out_m[1 * 3 + 0] - out_m[0 * 3 + 0]);
+  const float s_child_x = std::exp(out_s[0 * 3 + 0]);
+  EXPECT_NEAR(s_child_x * s_child_x + dx * dx, 0.40f * 0.40f, 1e-4f);
+  EXPECT_LE(dx / s_child_x, 1.0f + 1e-4f);
+  EXPECT_NEAR(out_m[0 * 3 + 1], 0.0f, 1e-5f);
+  EXPECT_NEAR(out_m[1 * 3 + 1], 0.0f, 1e-5f);
+  EXPECT_NEAR(out_m[0 * 3 + 2], 2.0f, 1e-5f);
+  EXPECT_NEAR(out_m[1 * 3 + 2], 2.0f, 1e-5f);
 }
 
 TEST(TrainerEndToEndTest, ReaderDoneRingSaturationAndViewerAdmission) {
@@ -2654,16 +2664,14 @@ TEST(OptimAndMrnfTest, CosineExchangeTaperAndPlanarSurfelGate) {
   EXPECT_EQ(stats.exchanged_slots, 0);
   ASSERT_EQ(stats.split_created, 1);
 
-  // Unified Brush smooth covariance split (identical below cap and at cap, zero target_cap > 64 branching!)
+  // Unified strict Rank-1 split (identical below cap and at cap, zero target_cap > 64 branching!)
   std::vector<float> out_s, out_op;
   g_s.download(out_s);
   g_op.download(out_op);
   const float k_max = 1.0f / std::sqrt(2.0f);
-  const float k1 = 1.0f - (0.20f * 0.20f) / (0.40f * 0.40f) * (1.0f - k_max);
-  const float k2 = 1.0f - (0.02f * 0.02f) / (0.40f * 0.40f) * (1.0f - k_max);
   EXPECT_NEAR(std::exp(out_s[0]), 0.40f * k_max, 1e-4f);
-  EXPECT_NEAR(std::exp(out_s[1]), 0.20f * k1, 1e-4f);
-  EXPECT_NEAR(std::exp(out_s[2]), 0.02f * k2, 1e-4f);
+  EXPECT_NEAR(std::exp(out_s[1]), 0.20f, 1e-4f);
+  EXPECT_NEAR(std::exp(out_s[2]), 0.02f, 1e-4f);
   EXPECT_NEAR(1.0f / (1.0f + std::exp(-out_op[0])), 1.0f - std::pow(1.0f - 0.5f, k_max), 1e-4f);
 
   // 2) Planar Gaussian plane gate rejects splats far off the LAS surfel plane
@@ -3199,17 +3207,64 @@ TEST(AnchoredMrnfV2Test, SmoothCovSplitOversizeChannelAndCoplanarDisk) {
   std::vector<float> out_m, out_s;
   dm.download(out_m); ds.download(out_s);
   const float inv_s2 = 1.0f / std::sqrt(2.0f);
-  // Needle (0): X shrunk by 1/sqrt(2), Y/Z virtually unchanged (~0.997)
+
+  // Helper: verify unimodal center density >= exp(-0.5) & single-axis displacement for a parent/child pair.
+  auto find_child_for = [&](int parent_idx, float px, float py, float pz) -> int {
+    int best = -1;
+    float best_d2 = 1e9f;
+    for (int c = 3; c < mb.count; ++c) {
+      float mx = 0.5f * (out_m[parent_idx * 3 + 0] + out_m[c * 3 + 0]) - px;
+      float my = 0.5f * (out_m[parent_idx * 3 + 1] + out_m[c * 3 + 1]) - py;
+      float mz = 0.5f * (out_m[parent_idx * 3 + 2] + out_m[c * 3 + 2]) - pz;
+      float d2 = mx * mx + my * my + mz * mz;
+      if (d2 < best_d2) { best_d2 = d2; best = c; }
+    }
+    return best;
+  };
+
+  // Needle (0): strict Rank-1 split along X (1/sqrt(2)), Y/Z preserved at 1.0x, exact covariance!
+  const int c0 = find_child_for(0, 0.0f, 0.0f, 2.0f);
+  ASSERT_GE(c0, 3);
   EXPECT_NEAR(std::exp(out_s[0 * 3 + 0]), 0.40f * inv_s2, 1e-4f);
-  EXPECT_GT(std::exp(out_s[0 * 3 + 1]), 0.04f * 0.99f);
-  // Flat disk (1): X & Y shrunk symmetrically, thickness Z preserved > 99.9% AND coplanar at z = 2.0!
-  EXPECT_NEAR(std::exp(out_s[1 * 3 + 0]), 0.40f * inv_s2, 1e-4f);
-  EXPECT_NEAR(std::exp(out_s[1 * 3 + 1]), 0.40f * inv_s2, 1e-4f);
-  EXPECT_NEAR(std::exp(out_s[1 * 3 + 2]), 0.01f, 2e-5f);
-  EXPECT_NEAR(out_m[1 * 3 + 2], 2.0f, 5e-4f);
-  // Oversize splat (2): shrunk sharply by k_max = 0.35 while preserving thickness Z!
-  EXPECT_NEAR(std::exp(out_s[2 * 3 + 0]), 0.50f * 0.35f, 1e-4f);
-  EXPECT_NEAR(std::exp(out_s[2 * 3 + 2]), 0.02f, 2e-4f);
+  EXPECT_NEAR(std::exp(out_s[0 * 3 + 1]), 0.04f, 1e-4f);
+  EXPECT_NEAR(std::exp(out_s[0 * 3 + 2]), 0.04f, 1e-4f);
+  const float dl0 = 0.5f * std::abs(out_m[c0 * 3 + 0] - out_m[0 * 3 + 0]);
+  EXPECT_NEAR(dl0 * dl0 + std::exp(out_s[0 * 3 + 0]) * std::exp(out_s[0 * 3 + 0]), 0.40f * 0.40f, 1e-4f);
+  EXPECT_NEAR(out_m[c0 * 3 + 1], 0.0f, 1e-5f);
+
+  // Flat disk (1): single-axis Rank-1 split along one tangent axis (X or Y), exact covariance,
+  // zero shear, coplanar z == 2.0, and center density exp(-0.5 * (dl/s_child)^2) == exp(-0.5) ≈ 0.6065!
+  const int c1 = find_child_for(1, 1.0f, 0.0f, 2.0f);
+  ASSERT_GE(c1, 3);
+  const float s1x = std::exp(out_s[1 * 3 + 0]);
+  const float s1y = std::exp(out_s[1 * 3 + 1]);
+  const float s1z = std::exp(out_s[1 * 3 + 2]);
+  EXPECT_NEAR(std::min(s1x, s1y), 0.40f * inv_s2, 1e-4f);
+  EXPECT_NEAR(std::max(s1x, s1y), 0.40f, 1e-4f);
+  EXPECT_NEAR(s1z, 0.01f, 2e-5f);
+  EXPECT_NEAR(out_m[1 * 3 + 2], 2.0f, 1e-5f);
+  EXPECT_NEAR(out_m[c1 * 3 + 2], 2.0f, 1e-5f);
+  const float d1x = 0.5f * std::abs(out_m[c1 * 3 + 0] - out_m[1 * 3 + 0]);
+  const float d1y = 0.5f * std::abs(out_m[c1 * 3 + 1] - out_m[1 * 3 + 1]);
+  const float norm_d1_sq = (d1x / s1x) * (d1x / s1x) + (d1y / s1y) * (d1y / s1y);
+  EXPECT_NEAR(std::exp(-0.5f * norm_d1_sq), std::exp(-0.5f), 1e-3f);
+  EXPECT_NEAR(d1x * d1x + s1x * s1x, 0.40f * 0.40f, 1e-4f);
+  EXPECT_NEAR(d1y * d1y + s1y * s1y, 0.40f * 0.40f, 1e-4f);
+
+  // Oversize splat (2): single-axis k_max floored at 0.50 with |dl| <= s_child so center density
+  // stays >= exp(-0.5) (never tearing into disconnected islands!) while preserving thickness Z!
+  const int c2 = find_child_for(2, -1.0f, 0.0f, 2.0f);
+  ASSERT_GE(c2, 3);
+  const float s2x = std::exp(out_s[2 * 3 + 0]);
+  const float s2y = std::exp(out_s[2 * 3 + 1]);
+  const float s2z = std::exp(out_s[2 * 3 + 2]);
+  EXPECT_NEAR(std::min(s2x, s2y), 0.50f * 0.50f, 1e-4f);
+  EXPECT_NEAR(std::max(s2x, s2y), 0.50f, 1e-4f);
+  EXPECT_NEAR(s2z, 0.02f, 2e-4f);
+  const float d2x = 0.5f * std::abs(out_m[c2 * 3 + 0] - out_m[2 * 3 + 0]);
+  const float d2y = 0.5f * std::abs(out_m[c2 * 3 + 1] - out_m[2 * 3 + 1]);
+  const float norm_d2_sq = (d2x / s2x) * (d2x / s2x) + (d2y / s2y) * (d2y / s2y);
+  EXPECT_GE(std::exp(-0.5f * norm_d2_sq), std::exp(-0.5f) - 1e-3f);
 }
 
 TEST(AnchoredMrnfV2Test, AdaptiveD10CapsulesAndSemanticElongationTaming) {
@@ -4241,6 +4296,894 @@ TEST(TrainerEndToEndTest, ViewerSnapshotConcurrentMrnfMortonAndBlockingRelease) 
   EXPECT_EQ(trainer.viewer_snapshot_iter(), -1);
 
   GSPLAT_CUDA_CHECK(cudaStreamDestroy(viewer_stream));
+}
+
+TEST(RegressionTest, FirewallQuotientRuleParityTransitionSignAndFreeSpaceGuard) {
+  // Part 1 (N-1): Under active detach_behind_prior (Solid pixel, a >= 0.85, T_1 < 0.25,
+  // tau_1 > d_prior_back), coupled distortion + mean-median gradients MUST match exact
+  // central finite differences on both front wall and behind-wall ghost (no broken quotient
+  // rule sign flip!), while value-only external 2.5D depth/normal priors remain detached.
+  {
+    const int W = 16, H = 16;
+    const int hw = W * H;
+    const float d_min = 0.5f, d_max = 10.0f;
+
+    raster::CameraViewPod cam{};
+    cam.model_id = 1;
+    cam.width = W; cam.height = H;
+    cam.fx = 24.0f; cam.fy = 24.0f;
+    cam.cx = 8.0f; cam.cy = 8.0f;
+    cam.R_w2c[0] = cam.R_w2c[4] = cam.R_w2c[8] = 1.0f;
+    cam.near_plane = 0.05f; cam.far_plane = 100.0f;
+
+    // Splat 0: front wall at z=2.0m (opac ≈ 0.86 -> T_1 ≈ 0.14 < 0.25, total alpha ≈ 0.93 >= 0.85)
+    // Splat 1: behind-wall ghost at z=5.0m (opac = 0.50)
+    std::vector<float> h_means = {0.0f, 0.0f, 2.0f,  0.0f, 0.0f, 5.0f};
+    std::vector<float> h_quats = {1, 0, 0, 0,  1, 0, 0, 0};
+    std::vector<float> h_lscales = {
+        std::log(2.5f), std::log(2.5f), std::log(0.05f),
+        std::log(2.5f), std::log(2.5f), std::log(0.05f)};
+    std::vector<float> h_lopac = {1.85f, 0.0f};
+    std::vector<float> h_sh0(6, 0.3f);
+
+    GpuBuffer<float> d_means, d_quats, d_lscales, d_lopac, d_sh0;
+    d_means.upload(h_means);
+    d_quats.upload(h_quats);
+    d_lscales.upload(h_lscales);
+    d_lopac.upload(h_lopac);
+    d_sh0.upload(h_sh0);
+
+    std::vector<uint16_t> h_du16(hw, encode_depth_u16(2.0f, d_min, d_max));
+    std::vector<uint16_t> h_noct(hw, encode_oct16_normal(0.0f, 0.0f, -1.0f));
+    std::vector<uint8_t> h_mask(hw, static_cast<uint8_t>(MaskBand::Solid));
+    GpuBuffer<uint16_t> d_du16, d_noct;
+    GpuBuffer<uint8_t> d_mask;
+    d_du16.upload(h_du16);
+    d_noct.upload(h_noct);
+    d_mask.upload(h_mask);
+
+    GpuBuffer<float> d_rgb, d_a, d_ed, d_med, d_m2, d_nc;
+    GpuBuffer<float> d_va, d_vdc, d_vdvo, d_vmed, d_vdm2, d_vnc;
+    GpuBuffer<float> d_bkl, d_fsl, d_fsw, d_bkw, d_dprior;
+    GpuBuffer<float> d_vmeans, d_vopac;
+    d_rgb.resize(3 * hw); d_a.resize(hw); d_ed.resize(hw); d_med.resize(hw); d_m2.resize(hw); d_nc.resize(3 * hw);
+    d_va.resize(hw); d_vdc.resize(hw); d_vdvo.resize(hw); d_vmed.resize(hw); d_vdm2.resize(hw); d_vnc.resize(3 * hw);
+    d_bkl.resize(hw); d_fsl.resize(hw); d_fsw.resize(hw); d_bkw.resize(hw); d_dprior.resize(hw);
+    d_vmeans.resize(6); d_vopac.resize(2);
+
+    PhaseArena arena;
+    GeometryLossRunner geom_runner;
+
+    auto run_dist_loss = [&](const std::vector<float>& lopac_vec,
+                             std::vector<float>* out_vopac) -> float {
+      d_lopac.upload(lopac_vec);
+      raster::GaussianViewPod gpod{};
+      gpod.count = 2;
+      gpod.means = d_means.data();
+      gpod.quats = d_quats.data();
+      gpod.log_scales = d_lscales.data();
+      gpod.logit_opacities = d_lopac.data();
+      gpod.sh0 = d_sh0.data();
+
+      raster::RasterForwardOut fout{};
+      fout.rgb = d_rgb.data();
+      fout.alpha = d_a.data();
+      fout.expected_depth = d_ed.data();
+      fout.median_depth = d_med.data();
+      fout.depth_m2 = d_m2.data();
+      fout.normal_cam = d_nc.data();
+
+      raster::RasterSavedState saved{};
+      arena.reset();
+      EXPECT_TRUE(raster::rasterize_forward(cam, gpod, arena.as_scratch_allocator(), fout, &saved, nullptr));
+
+      GeometryLossConfig gcfg{};
+      gcfg.use_depth_loss = true;
+      gcfg.depth_loss_weight = 0.0f;       // Isolate distortion + mean-median quotient-rule terms
+      gcfg.free_space_weight = 0.0f;
+      gcfg.behind_surface_weight = 0.0f;   // Keep bk_lim > 0 for detach_behind_prior without direct opacity kill
+      gcfg.behind_start_iter = 0;
+      gcfg.use_normal_loss = false;
+      gcfg.depth_distortion_weight = 0.25f;
+      gcfg.distortion_alpha_floor = 0.50f;
+      gcfg.value_only_geometry_grad = true;
+      gcfg.use_mask = true;
+
+      GeometryLossInput gin{};
+      gin.iter = 100;
+      gin.width = W; gin.height = H;
+      gin.sup_width = W; gin.sup_height = H;
+      gin.depth_min_m = d_min; gin.depth_max_m = d_max;
+      gin.alpha = d_a.data();
+      gin.expected_depth = d_ed.data();
+      gin.median_depth = d_med.data();
+      gin.depth_m2 = d_m2.data();
+      gin.normal_cam = d_nc.data();
+      gin.mask_band = d_mask.data();
+      gin.depth_u16 = d_du16.data();
+      gin.normal_oct16 = d_noct.data();
+
+      d_va.zero();
+      GeometryLossOutput gout{};
+      gout.v_alpha = d_va.data();
+      gout.v_expected_depth_coupled = d_vdc.data();
+      gout.v_expected_depth_value_only = d_vdvo.data();
+      gout.v_median_depth = d_vmed.data();
+      gout.v_depth_m2 = d_vdm2.data();
+      gout.v_normal_cam_value_only = d_vnc.data();
+      gout.behind_surface_limit = d_bkl.data();
+      gout.free_space_limit = d_fsl.data();
+      gout.free_space_weight = d_fsw.data();
+      gout.behind_surface_weight = d_bkw.data();
+      gout.prior_surface_depth = d_dprior.data();
+      geom_runner.compute(gcfg, gin, gout);
+
+      if (out_vopac != nullptr) {
+        raster::RasterBackwardIn bin{};
+        bin.v_alpha = d_va.data();
+        bin.v_expected_depth_coupled = d_vdc.data();
+        bin.v_expected_depth_value_only = d_vdvo.data();
+        bin.v_median_depth = d_vmed.data();
+        bin.v_depth_m2 = d_vdm2.data();
+        bin.behind_surface_limit = d_bkl.data();
+        bin.behind_surface_weight = d_bkw.data();
+        bin.prior_surface_depth = d_dprior.data();
+
+        raster::GaussianGradOut bout{};
+        bout.v_means = d_vmeans.data();
+        bout.v_logit_opacities = d_vopac.data();
+        EXPECT_TRUE(raster::rasterize_backward(cam, gpod, saved, arena.as_scratch_allocator(), bin, bout, nullptr));
+        d_vopac.download(*out_vopac);
+      }
+      return gout.distortion_loss;
+    };
+
+    std::vector<float> analytic_vop;
+    const float base_loss = run_dist_loss(h_lopac, &analytic_vop);
+    ASSERT_GT(base_loss, 0.0f);
+
+    // Central finite difference on both front wall (0) and behind-wall ghost (1)
+    const float eps = 1e-3f;
+    for (int s = 0; s < 2; ++s) {
+      auto lp_vec = h_lopac;
+      auto lm_vec = h_lopac;
+      lp_vec[s] += eps;
+      lm_vec[s] -= eps;
+      const float fd = (run_dist_loss(lp_vec, nullptr) - run_dist_loss(lm_vec, nullptr)) / (2.0f * eps);
+      EXPECT_NEAR(analytic_vop[s], fd, std::max(5e-4f, 0.03f * std::abs(fd))) << "splat=" << s;
+    }
+    // Physical sign check: distortion + mean-median pushes ghost opacity DOWN (>0) and front wall UP (<0)!
+    EXPECT_LT(analytic_vop[0], 0.0f);
+    EXPECT_GT(analytic_vop[1], 0.0f);
+
+    // Verify external value-only depth/normal priors are still detached on Solid (bk_lim > 0),
+    // while NOT detached on low-alpha Solid (a < 0.85 -> bk_lim == 0) or Transition (d_prior < 0).
+    auto run_external_vmeans_z = [&](uint8_t band, float front_logit) -> float {
+      std::vector<uint8_t> m(hw, band);
+      d_mask.upload(m);
+      std::vector<float> lop = {front_logit, 0.0f};
+      d_lopac.upload(lop);
+
+      raster::GaussianViewPod gpod{};
+      gpod.count = 2;
+      gpod.means = d_means.data();
+      gpod.quats = d_quats.data();
+      gpod.log_scales = d_lscales.data();
+      gpod.logit_opacities = d_lopac.data();
+      gpod.sh0 = d_sh0.data();
+
+      raster::RasterForwardOut fout{};
+      fout.rgb = d_rgb.data();
+      fout.alpha = d_a.data();
+      fout.expected_depth = d_ed.data();
+      fout.median_depth = d_med.data();
+      fout.depth_m2 = d_m2.data();
+      fout.normal_cam = d_nc.data();
+
+      raster::RasterSavedState saved{};
+      arena.reset();
+      EXPECT_TRUE(raster::rasterize_forward(cam, gpod, arena.as_scratch_allocator(), fout, &saved, nullptr));
+
+      GeometryLossConfig gcfg{};
+      gcfg.use_depth_loss = true;
+      gcfg.depth_loss_weight = 2.0f;
+      gcfg.free_space_weight = 0.0f;
+      gcfg.behind_surface_weight = 0.0f;
+      gcfg.behind_start_iter = 0;
+      gcfg.use_normal_loss = true;
+      gcfg.normal_loss_weight = 0.1f;
+      gcfg.depth_distortion_weight = 0.0f;
+      gcfg.value_only_geometry_grad = true;
+      gcfg.use_mask = true;
+
+      GeometryLossInput gin{};
+      gin.iter = 100;
+      gin.width = W; gin.height = H;
+      gin.sup_width = W; gin.sup_height = H;
+      gin.depth_min_m = d_min; gin.depth_max_m = d_max;
+      gin.alpha = d_a.data();
+      gin.expected_depth = d_ed.data();
+      gin.median_depth = d_med.data();
+      gin.depth_m2 = d_m2.data();
+      gin.normal_cam = d_nc.data();
+      gin.mask_band = d_mask.data();
+      gin.depth_u16 = d_du16.data();
+      gin.normal_oct16 = d_noct.data();
+
+      d_va.zero();
+      GeometryLossOutput gout{};
+      gout.v_alpha = d_va.data();
+      gout.v_expected_depth_coupled = d_vdc.data();
+      gout.v_expected_depth_value_only = d_vdvo.data();
+      gout.v_median_depth = d_vmed.data();
+      gout.v_depth_m2 = d_vdm2.data();
+      gout.v_normal_cam_value_only = d_vnc.data();
+      gout.behind_surface_limit = d_bkl.data();
+      gout.free_space_limit = d_fsl.data();
+      gout.free_space_weight = d_fsw.data();
+      gout.behind_surface_weight = d_bkw.data();
+      gout.prior_surface_depth = d_dprior.data();
+      geom_runner.compute(gcfg, gin, gout);
+
+      raster::RasterBackwardIn bin{};
+      bin.v_alpha = d_va.data();
+      bin.v_expected_depth_coupled = d_vdc.data();
+      bin.v_expected_depth_value_only = d_vdvo.data();
+      bin.v_median_depth = d_vmed.data();
+      bin.v_depth_m2 = d_vdm2.data();
+      bin.v_normal_cam_value_only = d_vnc.data();
+      bin.behind_surface_limit = d_bkl.data();
+      bin.behind_surface_weight = d_bkw.data();
+      bin.prior_surface_depth = d_dprior.data();
+
+      raster::GaussianGradOut bout{};
+      bout.v_means = d_vmeans.data();
+      bout.v_logit_opacities = d_vopac.data();
+      EXPECT_TRUE(raster::rasterize_backward(cam, gpod, saved, arena.as_scratch_allocator(), bin, bout, nullptr));
+      std::vector<float> vm;
+      d_vmeans.download(vm);
+      return vm[1 * 3 + 2];
+    };
+
+    // Solid opaque wall (a >= 0.85, bk_lim > 0): external depth prior detached -> v_means_z[1] == 0
+    EXPECT_NEAR(run_external_vmeans_z(static_cast<uint8_t>(MaskBand::Solid), 1.85f), 0.0f, 1e-6f);
+    // Transition band (d_prior < 0, bk_lim == 0): external depth prior NOT detached -> non-zero
+    EXPECT_GT(std::abs(run_external_vmeans_z(static_cast<uint8_t>(MaskBand::Transition), 1.85f)), 1e-4f);
+    // Low-alpha Solid (a < 0.85 -> bk_lim == 0): pixel-level gate does NOT prematurely detach -> non-zero
+    EXPECT_GT(std::abs(run_external_vmeans_z(static_cast<uint8_t>(MaskBand::Solid), 0.2f)), 1e-4f);
+  }
+
+  // Part 2 (S-2 + S-5): Transition writes negative prior_surface_depth (-d_gt), and pixel-level
+  // free-space log penalty is strictly gated by (is_solid && !boundary_deadzone).
+  {
+    const int W = 16, H = 16;
+    const int hw = W * H;
+    const float d_min = 0.5f, d_max = 20.0f;
+
+    std::vector<float> h_a(hw, 0.9f);
+    std::vector<float> h_ed(hw, 0.9f * 1.5f);  // d_pred = 1.5m < d_fs
+    std::vector<uint16_t> h_du16(hw, encode_depth_u16(5.0f, d_min, d_max));
+    // Place a sharp depth jump on column x >= 12 so x=11 is a boundary_deadzone pixel
+    for (int y = 0; y < H; ++y) {
+      for (int x = 12; x < W; ++x) {
+        h_du16[y * W + x] = encode_depth_u16(16.0f, d_min, d_max);
+      }
+    }
+    std::vector<uint8_t> h_mask(hw, static_cast<uint8_t>(MaskBand::Solid));
+    // Left strip x < 5 is Transition
+    for (int y = 0; y < H; ++y) {
+      for (int x = 0; x < 5; ++x) {
+        h_mask[y * W + x] = static_cast<uint8_t>(MaskBand::Transition);
+      }
+    }
+
+    GpuBuffer<float> da, ded, dva, dvdc, dvdvo, dprior;
+    GpuBuffer<uint16_t> ddu;
+    GpuBuffer<uint8_t> dmask;
+    da.upload(h_a); ded.upload(h_ed); ddu.upload(h_du16); dmask.upload(h_mask);
+    dva.resize(hw); dvdc.resize(hw); dvdvo.resize(hw); dprior.resize(hw);
+
+    auto run_fs = [&](float fs_w, std::vector<float>& out_dvo, std::vector<float>& out_prior) -> float {
+      GeometryLossConfig cfg{};
+      cfg.use_depth_loss = true;
+      cfg.depth_loss_weight = 2.0f;
+      cfg.free_space_weight = fs_w;
+      cfg.behind_surface_weight = 0.0f;
+      cfg.use_normal_loss = false;
+      cfg.depth_distortion_weight = 0.0f;
+      cfg.value_only_geometry_grad = true;
+      cfg.use_mask = true;
+
+      GeometryLossInput in{};
+      in.width = W; in.height = H; in.sup_width = W; in.sup_height = H;
+      in.depth_min_m = d_min; in.depth_max_m = d_max;
+      in.alpha = da.data(); in.expected_depth = ded.data();
+      in.depth_u16 = ddu.data(); in.mask_band = dmask.data();
+
+      dva.zero();
+      GeometryLossOutput out{};
+      out.v_alpha = dva.data();
+      out.v_expected_depth_coupled = dvdc.data();
+      out.v_expected_depth_value_only = dvdvo.data();
+      out.prior_surface_depth = dprior.data();
+
+      GeometryLossRunner runner;
+      runner.compute(cfg, in, out);
+      dvdvo.download(out_dvo);
+      dprior.download(out_prior);
+      return out.free_space_loss;
+    };
+
+    std::vector<float> dvo_nofs, dvo_fs, prior_fs;
+    const float fs_loss_0 = run_fs(0.0f, dvo_nofs, prior_fs);
+    const float fs_loss_1 = run_fs(1.0f, dvo_fs, prior_fs);
+    EXPECT_FLOAT_EQ(fs_loss_0, 0.0f);
+    EXPECT_GT(fs_loss_1, 0.0f);
+
+    const int p_trans = 8 * W + 2;     // Transition interior
+    const int p_solid = 8 * W + 7;     // Solid interior
+    const int p_edge  = 8 * W + 11;    // Solid boundary_deadzone next to 5m -> 16m jump
+
+    // S-2: prior_surface_depth sign contract
+    EXPECT_LT(prior_fs[p_trans], -4.5f);
+    EXPECT_GT(prior_fs[p_solid], 4.5f);
+    EXPECT_FLOAT_EQ(prior_fs[p_edge], 0.0f);
+
+    // S-5: Free-space penalty affects Solid interior ONLY, never Transition or boundary_deadzone
+    EXPECT_LT(dvo_fs[p_solid], dvo_nofs[p_solid] - 1e-4f);
+    EXPECT_FLOAT_EQ(dvo_fs[p_trans], dvo_nofs[p_trans]);
+    EXPECT_FLOAT_EQ(dvo_fs[p_edge], 0.0f);
+    EXPECT_FLOAT_EQ(dvo_nofs[p_edge], 0.0f);
+  }
+}
+
+TEST(RegressionTest, EvalOnlyDiffuseExportParityAndFisheyeMaxTheta) {
+  // 1. C-1: raster::compute_fisheye_max_theta returns finite monotonic bound matching GPU auto-path
+  {
+    const float dist[4] = {-0.03f, -0.01f, 0.005f, -0.002f};
+    const float mt = raster::compute_fisheye_max_theta(dist);
+    EXPECT_TRUE(std::isfinite(mt));
+    EXPECT_GT(mt, 1.2f);
+    EXPECT_LT(mt, 3.14159265f);
+
+    const int W = 32, H = 32;
+    const int hw = W * H;
+    raster::CameraViewPod cam_auto{};
+    cam_auto.model_id = 5;
+    cam_auto.width = W; cam_auto.height = H;
+    cam_auto.fx = 12.0f; cam_auto.fy = 12.0f;
+    cam_auto.cx = 16.0f; cam_auto.cy = 16.0f;
+    std::memcpy(cam_auto.dist, dist, sizeof(dist));
+    cam_auto.max_theta = 0.0f;
+
+    raster::CameraViewPod cam_pre = cam_auto;
+    cam_pre.max_theta = mt;
+
+    OrientedCropBox box{};
+    box.enabled = true;
+    box.center[0] = 0.0f; box.center[1] = 0.0f; box.center[2] = 2.0f;
+    box.half_extent[0] = 1.0f; box.half_extent[1] = 1.0f; box.half_extent[2] = 1.0f;
+
+    std::vector<float> h_pred(3 * hw, 0.2f), h_gt(3 * hw, 0.7f);
+    std::vector<float> h_a(hw, 0.9f), h_ed(hw, 0.9f * 2.0f);
+    GpuBuffer<float> dp, dg, da, ded, dv1, dv2, dva;
+    dp.upload(h_pred); dg.upload(h_gt); da.upload(h_a); ded.upload(h_ed);
+    dv1.resize(3 * hw); dv2.resize(3 * hw); dva.resize(hw);
+
+    PhotometricLossConfig pcfg{};
+    pcfg.lambda_dssim = 0.0f; pcfg.gradient_loss_weight = 0.0f; pcfg.thin_structure_weight = 0.0f;
+    pcfg.use_mask = false; pcfg.crop_to_cropbox = true; pcfg.cropbox_loss_weight = 0.05f;
+
+    PhotometricLossInput pin{};
+    pin.width = W; pin.height = H;
+    pin.cropbox = box;
+    pin.corrected_rgb = dp.data(); pin.gt_rgb = dg.data();
+    pin.alpha = da.data(); pin.expected_depth = ded.data();
+
+    PhotometricLossRunner runner;
+    PhotometricLossOutput pout{};
+    pout.v_alpha = dva.data();
+
+    pin.camera = cam_auto; pout.v_corrected_rgb = dv1.data();
+    runner.compute(pcfg, pin, pout);
+    pin.camera = cam_pre; pout.v_corrected_rgb = dv2.data();
+    runner.compute(pcfg, pin, pout);
+
+    std::vector<float> g1, g2;
+    dv1.download(g1); dv2.download(g2);
+    for (size_t i = 0; i < g1.size(); ++i) {
+      EXPECT_FLOAT_EQ(g1[i], g2[i]);
+    }
+  }
+
+  // 2. E-1 + E-2: Upward-facing ceiling scene where zero-initialized sb_lobes=2 injects +0.20 white glow.
+  //    Loading exported PLY/SOG with num_sb_lobes=0 (as --eval-only now does) matches DiffuseEvaluator
+  //    in-memory Diffuse metrics within < 0.05 dB and has SOG meta["antialias"] == false.
+  {
+    const auto dir = std::filesystem::temp_directory_path() / "geosun_test_eval_parity";
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    std::filesystem::create_directories(dir, ec);
+
+    // Ceiling patch at z = +2.0m; camera at origin looking straight UP (+Z world => view dir +Z,
+    // maximizing zero-initialized SB lobe response exp(beta * (dot(v, +Z) - 1)) = 1.0!).
+    std::vector<float> xyz;
+    std::vector<uint8_t> rgb_u8;
+    for (int iy = -2; iy <= 2; ++iy) {
+      for (int ix = -2; ix <= 2; ++ix) {
+        xyz.push_back(float(ix) * 0.45f);
+        xyz.push_back(float(iy) * 0.45f);
+        xyz.push_back(2.0f);
+        rgb_u8.push_back(110);
+        rgb_u8.push_back(110);
+        rgb_u8.push_back(110);
+      }
+    }
+
+    GaussianModel orig;
+    orig.init_from_points(xyz, rgb_u8, 2, 0.98f);  // Trained model has sb_lobes = 2
+    // Ensure solid opaque ceiling coverage across the entire 32x32 viewport (alpha ~ 1.0)
+    std::vector<float> solid_scales(orig.count() * 3, std::log(0.85f));
+    orig.log_scales.upload(solid_scales);
+
+    const auto ply_path = dir / "ceiling.ply";
+    const auto sog_path = dir / "ceiling.sog";
+    ASSERT_TRUE(write_splat_ply(ply_path, orig).has_value());
+    ASSERT_TRUE(write_sog(sog_path, orig).has_value());
+
+    // Confirm SOG metadata declares antialias=false
+    {
+      std::ifstream ifs(sog_path, std::ios::binary | std::ios::ate);
+      ASSERT_TRUE(ifs.good());
+      const size_t fsz = size_t(ifs.tellg());
+      ifs.seekg(0, std::ios::beg);
+      std::string raw(fsz, '\0');
+      ifs.read(raw.data(), std::streamsize(fsz));
+      EXPECT_NE(raw.find("\"antialias\":false"), std::string::npos);
+    }
+
+    GaussianModel ply_no_sb, sog_no_sb, ply_buggy_sb;
+    ASSERT_TRUE(read_splat_ply(ply_path, ply_no_sb, 0).has_value());
+    ASSERT_TRUE(read_sog(sog_path, sog_no_sb, 0).has_value());
+    ASSERT_TRUE(read_splat_ply(ply_path, ply_buggy_sb, 2).has_value());
+    EXPECT_EQ(ply_no_sb.num_sb_lobes, 0);
+    EXPECT_EQ(sog_no_sb.num_sb_lobes, 0);
+
+    const int W = 32, H = 32;
+    const int hw = W * H;
+    CameraFrameMeta meta{};
+    meta.model_id = 1;
+    meta.width = W; meta.height = H;
+    meta.fx = 24.0f; meta.fy = 24.0f;
+    meta.cx = 16.0f; meta.cy = 16.0f;
+    // Camera at (0,0,0) looking toward +Z (identity R_w2c, t_w2c=0) -> ray dir is +Z!
+    meta.R_w2c[0] = meta.R_w2c[4] = meta.R_w2c[8] = 1.0f;
+
+    std::vector<float> h_gt(3 * hw, 110.0f / 255.0f);
+    std::vector<uint8_t> h_mask(hw, static_cast<uint8_t>(MaskBand::Solid));
+    GpuBuffer<float> d_gt;
+    GpuBuffer<uint8_t> d_mask;
+    d_gt.upload(h_gt);
+    d_mask.upload(h_mask);
+
+    FrameBatchGpu batch{};
+    batch.width = W; batch.height = H;
+    batch.rgb_chw = d_gt.data();
+    batch.mask_band = d_mask.data();
+
+    PhaseArena arena;
+    DiffuseEvaluator evaluator;
+    const EvalViewMetrics ref_diffuse =
+        evaluator.evaluate_view(meta, batch, orig, nullptr, true, arena, nullptr, nullptr, /*strip_sb=*/true);
+    const EvalViewMetrics ply_eval =
+        evaluator.evaluate_view(meta, batch, ply_no_sb, nullptr, true, arena, nullptr, nullptr, /*strip_sb=*/false);
+    const EvalViewMetrics sog_eval =
+        evaluator.evaluate_view(meta, batch, sog_no_sb, nullptr, true, arena, nullptr, nullptr, /*strip_sb=*/false);
+    const EvalViewMetrics buggy_eval =
+        evaluator.evaluate_view(meta, batch, ply_buggy_sb, nullptr, true, arena, nullptr, nullptr, /*strip_sb=*/false);
+
+    EXPECT_NEAR(ply_eval.psnr, ref_diffuse.psnr, 0.02f);
+    EXPECT_NEAR(sog_eval.psnr, ref_diffuse.psnr, 0.05f);
+    EXPECT_NEAR(ply_eval.raw_bias, ref_diffuse.raw_bias, 1e-3f);
+    // Sanity check that zero-initialized sb_lobes=2 genuinely caused strong positive brightening & PSNR drop
+    EXPECT_LT(buggy_eval.psnr, ply_eval.psnr - 3.0f);
+    EXPECT_GT(buggy_eval.raw_bias, ply_eval.raw_bias + 0.10f);
+
+    std::filesystem::remove_all(dir, ec);
+  }
+}
+
+TEST(RegressionTest, Wave1SlantedDepthBilinearSurfelDensePcaAndAppearanceGauge) {
+  // 1. S-1: Edge-aware bilinear depth lookup eliminates zero-slope staircasing on slanted planes
+  //    when W > sup_W (e.g. W=32 vs sup_W=16).
+  {
+    const int W = 32, H = 16;
+    const int sup_W = 16, sup_H = 16;
+    const int hw = W * H;
+    const float d_min = 0.5f, d_max = 10.0f;
+
+    // Continuous linear ramp along X: d(u) = 2.0 + 0.08 * u in [0, W)
+    auto ramp_depth = [](float x_center) { return 2.0f + 0.08f * x_center; };
+
+    std::vector<uint16_t> h_du16(sup_W * sup_H);
+    for (int sy = 0; sy < sup_H; ++sy) {
+      for (int sx = 0; sx < sup_W; ++sx) {
+        // Supervision texel center (sx + 0.5) maps to training x_center = (sx + 0.5) * (W / sup_W)
+        const float x_c = (float(sx) + 0.5f) * (float(W) / float(sup_W));
+        h_du16[sy * sup_W + sx] = encode_depth_u16(ramp_depth(x_c), d_min, d_max);
+      }
+    }
+
+    std::vector<float> h_a(hw, 0.95f), h_ed(hw);
+    for (int y = 0; y < H; ++y) {
+      for (int x = 0; x < W; ++x) {
+        h_ed[y * W + x] = 0.95f * ramp_depth(float(x) + 0.5f);
+      }
+    }
+    std::vector<uint8_t> h_mask(hw, static_cast<uint8_t>(MaskBand::Solid));
+
+    GpuBuffer<float> da, ded, dva, dvdc, dvdvo;
+    GpuBuffer<uint16_t> ddu;
+    GpuBuffer<uint8_t> dmask;
+    da.upload(h_a); ded.upload(h_ed); ddu.upload(h_du16); dmask.upload(h_mask);
+    dva.resize(hw); dvdc.resize(hw); dvdvo.resize(hw);
+    dva.zero();
+
+    GeometryLossConfig cfg{};
+    cfg.use_depth_loss = true;
+    cfg.depth_loss_weight = 2.0f;
+    cfg.free_space_weight = 0.0f;
+    cfg.behind_surface_weight = 0.0f;
+    cfg.use_normal_loss = false;
+    cfg.depth_distortion_weight = 0.0f;
+    cfg.value_only_geometry_grad = true;
+    cfg.use_mask = true;
+
+    GeometryLossInput in{};
+    in.width = W; in.height = H; in.sup_width = sup_W; in.sup_height = sup_H;
+    in.depth_min_m = d_min; in.depth_max_m = d_max;
+    in.alpha = da.data(); in.expected_depth = ded.data();
+    in.depth_u16 = ddu.data(); in.mask_band = dmask.data();
+
+    GeometryLossOutput out{};
+    out.v_alpha = dva.data();
+    out.v_expected_depth_coupled = dvdc.data();
+    out.v_expected_depth_value_only = dvdvo.data();
+
+    GeometryLossRunner runner;
+    runner.compute(cfg, in, out);
+
+    std::vector<float> h_dvo;
+    dvdvo.download(h_dvo);
+    // Exact slanted plane matches bilinear-interpolated supervision -> near-zero loss and gradient!
+    EXPECT_LT(out.depth_loss, 1e-5f);
+    for (int x = 4; x < W - 4; ++x) {
+      EXPECT_NEAR(h_dvo[8 * W + x], 0.0f, 1e-4f) << "staircasing bias at x=" << x;
+    }
+  }
+
+  // 2. P-1 + E-3: Dense >128 center-cell wall corner is rejected (all 27 cells visited),
+  //    dense pure plane recovers exact normal, and dead slots (free_mask=1) are excluded
+  //    from both GrazingSurfelPrior PCA and MrnfController d10 capsules.
+  {
+    std::vector<float> pts;
+    std::vector<uint8_t> free_mask;
+
+    // Group A (pure dense planar wall at z=0, centered at (5.0, 0.0, 0.0), >180 pts in one cell)
+    const int idx_plane_center = 0;
+    pts.insert(pts.end(), {5.05f, 0.05f, 0.0f});
+    free_mask.push_back(0u);
+    for (int ix = 0; ix < 14; ++ix) {
+      for (int iy = 0; iy < 14; ++iy) {
+        pts.insert(pts.end(), {5.0f + 0.015f * float(ix), 0.0f + 0.015f * float(iy), 0.0f});
+        free_mask.push_back(0u);
+      }
+    }
+
+    // Group B (wall corner at (0.05, 0.05, 0.0): >180 pts on z=0 inside cell (0,0,0) PLUS
+    //          perpendicular wall on x=0.18 in neighbor cell (0,0,0)/(+1,0,0) -> NOT planar!)
+    const int idx_corner = int(free_mask.size());
+    pts.insert(pts.end(), {0.10f, 0.10f, 0.0f});
+    free_mask.push_back(0u);
+    for (int ix = 0; ix < 14; ++ix) {
+      for (int iy = 0; iy < 14; ++iy) {
+        // 196 points inside cell (0,0,0) on z=0 (would saturate old kMaxNbr=128 in center cell alone!)
+        pts.insert(pts.end(), {0.01f + 0.014f * float(ix), 0.01f + 0.014f * float(iy), 0.0f});
+        free_mask.push_back(0u);
+      }
+    }
+    // Perpendicular wall at x = 0.26 (in neighbor cell +1 along X, within 0.25m radius of idx_corner!)
+    for (int iy = 0; iy < 10; ++iy) {
+      for (int iz = 1; iz <= 10; ++iz) {
+        pts.insert(pts.end(), {0.26f, 0.02f + 0.018f * float(iy), 0.016f * float(iz)});
+        free_mask.push_back(0u);
+      }
+    }
+
+    // Group C (dead pruned near-camera floaters right at camera origin (10, 0, 0) with free_mask=1)
+    const int idx_dead = int(free_mask.size());
+    for (int k = 0; k < 20; ++k) {
+      pts.insert(pts.end(), {10.0f + 0.001f * float(k), 0.0f, 0.0f});
+      free_mask.push_back(1u);
+    }
+
+    const int N = int(free_mask.size());
+    GpuBuffer<float> d_pts;
+    GpuBuffer<uint8_t> d_free;
+    d_pts.upload(pts);
+    d_free.upload(free_mask);
+
+    GrazingSurfelPrior surfel;
+    surfel.init_from_points(d_pts.data(), N, N, 0.25f, nullptr, d_free.data());
+    std::vector<uint8_t> has_s(N);
+    std::vector<float> norms(N * 3);
+    GSPLAT_CUDA_CHECK(cudaMemcpy(has_s.data(), surfel.has_surfel_data(), size_t(N), cudaMemcpyDeviceToHost));
+    GSPLAT_CUDA_CHECK(cudaMemcpy(norms.data(), surfel.surfel_normals_data(), size_t(N) * 3 * sizeof(float), cudaMemcpyDeviceToHost));
+
+    EXPECT_EQ(has_s[idx_plane_center], 1u);
+    EXPECT_GT(std::abs(norms[idx_plane_center * 3 + 2]), 0.999f);
+    EXPECT_EQ(has_s[idx_corner], 0u);  // Full 27-cell PCA sees perpendicular wall -> rejects corner!
+    EXPECT_EQ(has_s[idx_dead], 0u);    // Dead slot strictly excluded!
+
+    // MrnfController d10 capsule centered at (10, 0, 0) must ignore the 20 dead floaters (r_k stays 0.15m, NOT 0!)
+    MrnfController mrnf;
+    mrnf.init(N, N, 10, {10.0f, 0.0f, 0.0f, 10.5f, 0.0f, 0.0f}, d_pts.data(), 0.15f, nullptr, d_free.data());
+    // Active point inside (10.05, 0, 0) is pruned by capsule iff r_k stayed > 0.05m (would survive if dead slots collapsed r_k to 0).
+    // Verify indirectly by checking capsule radius via a fresh active floater at (10.02, 0, 0).
+    std::vector<float> m2 = {10.02f, 0.0f, 0.0f};
+    std::vector<float> q2 = {1.0f, 0.0f, 0.0f, 0.0f};
+    std::vector<float> s2 = {std::log(0.05f), std::log(0.05f), std::log(0.05f)};
+    std::vector<float> op2 = {1.0f};
+    std::vector<float> sh2 = {0.2f, 0.2f, 0.2f};
+    std::vector<uint8_t> f2 = {0u};
+    GpuBuffer<float> gm, gq, gs, gop, gsh;
+    GpuBuffer<uint8_t> gf;
+    gm.upload(m2); gq.upload(q2); gs.upload(s2); gop.upload(op2); gsh.upload(sh2); gf.upload(f2);
+    MrnfModelBuffers mb{};
+    mb.count = 1; mb.scene_scale = 5.0f;
+    mb.means = gm.data(); mb.quats = gq.data(); mb.log_scales = gs.data();
+    mb.logit_opacities = gop.data(); mb.sh0 = gsh.data(); mb.free_mask = gf.data();
+    MrnfConfig mcfg{};
+    mcfg.max_cap = N; mcfg.max_grow_per_step = 0;
+    GpuBuffer<int> rslots, smap;
+    MrnfRefineStats rstats = mrnf.refine(200, mcfg, OrientedCropBox{}, mb, rslots, smap);
+    EXPECT_EQ(rstats.pruned_capsule, 1);
+  }
+
+  // 3. A-1 + A-2 + N-5: Dynamic hard gauge slices follow z_ref_coord, bilat_auto_depth ignores
+  //    Sky/Ignore + rendered-depth noise, and SB color decay respects the 0.25 beta-exemption floor.
+  {
+    AppearanceConfig cfg{};
+    cfg.enabled = true;
+    cfg.grid_start_iter = 0;
+    cfg.glare_start_iter = 0;
+    // Choose [0.25, 10.0] with d_ref=2.0 -> z_ref_coord = ln(8)/ln(40) * 7 = 3.94 -> slices [3, 4] (NOT [2, 3]!)
+    cfg.d_min_light = 0.25f;
+    cfg.d_max_light = 10.0f;
+    cfg.d_ref_light = 2.0f;
+
+    PhysicalAppearanceChain chain;
+    chain.init(1, 1, cfg);
+    std::vector<float> h_v_light(AppearanceConfig::kLightGridSize, -0.05f);
+    for (int step = 0; step < 20; ++step) {
+      chain.zero_grads();
+      GSPLAT_CUDA_CHECK(cudaMemcpy(chain.v_light_grids_data(), h_v_light.data(),
+                                   h_v_light.size() * sizeof(float), cudaMemcpyHostToDevice));
+      chain.step(step, 0.05f, nullptr, -1, 0);
+    }
+    std::vector<float> h_light;
+    chain.download_light_grids(h_light);
+    constexpr int kPlane = AppearanceConfig::kLightGridX * AppearanceConfig::kLightGridY;
+    double sum34 = 0.0;
+    for (int z = 3; z < 5; ++z) {
+      for (int p = 0; p < kPlane; ++p) sum34 += h_light[z * kPlane + p];
+    }
+    EXPECT_NEAR(float(sum34 / double(2 * kPlane)), 0.0f, 1e-5f);
+
+    // N-5: SB color decay at sharp beta=6.0 must still decay meaningfully (floor 0.25 * color_decay)
+    std::vector<float> h_sb = {0.5f, 0.5f, 0.5f, 0.0f, 0.0f, 6.0f};
+    GpuBuffer<float> d_sb;
+    d_sb.upload(h_sb);
+    launch_sb_post_step_decay(1, 1, 500, 0, 0.10f, 0.0f, nullptr, 0, nullptr, nullptr, d_sb.data());
+    std::vector<float> h_sb_after;
+    d_sb.download(h_sb_after);
+    // At rgb=0.5, sb_softplus'(0.5) ≈ 0.97; with 0.25 floor, decay >= 0.024 (old exp(-6) gave 0.00024!)
+    EXPECT_LT(h_sb_after[0], 0.5f - 0.02f);
+  }
+}
+
+TEST(RegressionTest, Wave2FusedSbDecayWeightFoldSkyboxWarpSkipAndArenaScratch) {
+  // 1. Fused SB decay inside JointAdamOptimizer::step matches standalone launch_sb_post_step_decay bit-for-bit.
+  {
+    constexpr int N = 3;
+    constexpr int kLobes = 2;
+    constexpr int kSbDim = kLobes * 6;
+    std::vector<float> h_means = {0.0f, 0.0f, 1.0f, 1.0f, 0.0f, 1.0f, 2.0f, 0.0f, 1.0f};
+    std::vector<float> h_quats = {1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0};
+    std::vector<float> h_scales(N * 3, -2.0f);
+    std::vector<float> h_opac(N, 1.0f);
+    std::vector<float> h_sh0(N * 3, 0.2f);
+    // Splat 0: broad beta=0.0 + chromatic RGB, active weight>0
+    // Splat 1: sharp beta=4.0 + chromatic RGB, active weight>0 (tests 0.25 exemption floor)
+    // Splat 2: weight==0 -> decay skipped even though splat_touched==1
+    std::vector<float> h_sb_init = {
+        0.6f, 0.2f, 0.1f, 0.4f, 0.2f, 0.0f,  0.4f, 0.5f, 0.3f, 0.8f, 1.0f, 1.5f,
+        0.5f, 0.1f, 0.2f, 0.3f, 0.5f, 4.0f,  0.3f, 0.3f, 0.3f, 0.6f, 0.7f, 3.0f,
+        0.5f, 0.2f, 0.1f, 0.1f, 0.2f, 0.5f,  0.4f, 0.4f, 0.4f, 0.2f, 0.3f, 0.5f,
+    };
+    std::vector<float> h_vsb(N * kSbDim, 0.02f);
+    std::vector<float> h_zero3(N * 3, 0.0f), h_zero4(N * 4, 0.0f), h_zero1(N, 0.0f);
+    std::vector<uint8_t> h_free(N, 0u);
+    std::vector<uint8_t> h_touched = {1u, 1u, 1u};
+    std::vector<float> h_fbw = {0.75f, 0.40f, 0.0f};
+    std::vector<int32_t> h_vis = {0, 1, 2};
+
+    auto run_pair = [&](bool fused) {
+      GpuBuffer<float> dm, dq, ds, dop, dsh, dsb, dvm, dvq, dvs, dvop, dvsh, dvsb, dfbw;
+      GpuBuffer<uint8_t> dfree, dtouch;
+      GpuBuffer<int32_t> dvis;
+      dm.upload(h_means); dq.upload(h_quats); ds.upload(h_scales); dop.upload(h_opac);
+      dsh.upload(h_sh0); dsb.upload(h_sb_init);
+      dvm.upload(h_zero3); dvq.upload(h_zero4); dvs.upload(h_zero3);
+      dvop.upload(h_zero1); dvsh.upload(h_zero3); dvsb.upload(h_vsb);
+      dfbw.upload(h_fbw); dfree.upload(h_free); dtouch.upload(h_touched); dvis.upload(h_vis);
+
+      JointAdamOptimizer opt;
+      opt.init(N, kLobes);
+      OptimizerConfig ocfg{};
+      ocfg.sb_lr = 0.01f;
+      ocfg.sb_start_iter = 0;
+      ocfg.sb_min_beta = -2.0f;
+      ocfg.sb_color_decay = fused ? (0.01f * 0.15f) : 0.0f;
+      ocfg.sb_chroma_decay = fused ? (0.01f * 0.60f) : 0.0f;
+
+      OptimizerStepInput oin{};
+      oin.iter = 500; oin.max_iters = 10000; oin.count = N; oin.num_sb_lobes = kLobes;
+      oin.means = dm.data(); oin.quats = dq.data(); oin.log_scales = ds.data();
+      oin.logit_opacities = dop.data(); oin.sh0 = dsh.data(); oin.sb_lobes = dsb.data();
+      oin.v_means = dvm.data(); oin.v_quats = dvq.data(); oin.v_log_scales = dvs.data();
+      oin.v_logit_opacities = dvop.data(); oin.v_sh0 = dvsh.data(); oin.v_sb_lobes = dvsb.data();
+      oin.free_mask = dfree.data(); oin.splat_touched = dtouch.data();
+      oin.frame_blend_weight = dfbw.data();
+      oin.vis_gids = dvis.data(); oin.vis_count = N;
+      opt.step(ocfg, oin);
+      if (!fused) {
+        launch_sb_post_step_decay(
+            N, kLobes, 500, 0, 0.01f * 0.15f, 0.01f * 0.60f,
+            dvis.data(), N, dfree.data(), dfbw.data(), dsb.data());
+      }
+      std::vector<float> out;
+      dsb.download(out);
+      return out;
+    };
+
+    const auto sb_ref = run_pair(false);
+    const auto sb_fused = run_pair(true);
+    ASSERT_EQ(sb_ref.size(), sb_fused.size());
+    for (size_t i = 0; i < sb_ref.size(); ++i) {
+      EXPECT_NEAR(sb_fused[i], sb_ref[i], 1e-6f) << "idx=" << i;
+    }
+  }
+
+  // 2. Folded splat_weight_accum in launch_post_step_density_update + zeroing frame_blend_weight
+  {
+    constexpr int N = 4;
+    std::vector<uint8_t> h_free = {0u, 0u, 1u, 0u};
+    std::vector<uint8_t> h_touched = {1u, 0u, 1u, 1u};
+    std::vector<float> h_fbw = {1.25f, 2.50f, 3.00f, 0.50f};
+    std::vector<float> h_wacc = {10.0f, 20.0f, 30.0f, 40.0f};
+    std::vector<int32_t> h_vis = {0, 1, 2, 3};
+
+    GpuBuffer<uint8_t> dfree, dtouch;
+    GpuBuffer<float> dfbw, dwacc;
+    GpuBuffer<int32_t> dvis;
+    dfree.upload(h_free); dtouch.upload(h_touched); dfbw.upload(h_fbw); dwacc.upload(h_wacc); dvis.upload(h_vis);
+
+    PostStepDensityConfig pcfg{};
+    pcfg.iter = 10; pcfg.stop_refine = 100; pcfg.noise_gain = 0.0f;
+    PostStepDensityBuffers pbuf{};
+    pbuf.count = N; pbuf.vis_count = N; pbuf.vis_gids = dvis.data();
+    pbuf.free_mask = dfree.data(); pbuf.splat_touched = dtouch.data();
+    pbuf.frame_blend_weight = dfbw.data(); pbuf.splat_weight_accum = dwacc.data();
+    launch_post_step_density_update(pcfg, pbuf);
+
+    std::vector<float> out_acc, out_fbw;
+    dwacc.download(out_acc);
+    dfbw.download(out_fbw);
+    EXPECT_NEAR(out_acc[0], 11.25f, 1e-5f);  // active & touched -> folded
+    EXPECT_NEAR(out_acc[1], 20.00f, 1e-5f);  // untouched -> NOT folded
+    EXPECT_NEAR(out_acc[2], 30.00f, 1e-5f);  // free -> NOT folded
+    EXPECT_NEAR(out_acc[3], 40.50f, 1e-5f);  // active & touched -> folded
+    for (int i = 0; i < N; ++i) {
+      EXPECT_FLOAT_EQ(out_fbw[i], 0.0f);     // always cleared sparsely
+    }
+  }
+
+  // 3. SkyboxSH::accumulate_grad sparse-warp early-exit: zero v_bg -> exact 0; sparse sky patch -> matches dense
+  {
+    constexpr int W = 32, H = 32;
+    CameraFrameMeta cam{};
+    cam.width = W; cam.height = H;
+    cam.fx = 24.0f; cam.fy = 24.0f; cam.cx = 16.0f; cam.cy = 16.0f;
+    cam.model_id = 1;
+
+    SkyboxSH sky;
+    sky.init(false);
+
+    // 3a. All-zero v_bg_rgb must take warp early-exit and leave grad strictly zero
+    std::vector<float> h_zero_bg(3 * W * H, 0.0f);
+    GpuBuffer<float> d_vbg;
+    d_vbg.upload(h_zero_bg);
+    sky.zero_grad();
+    sky.accumulate_grad(cam, W, H, d_vbg.data());
+    std::vector<float> h_gzero;
+    sky.grads.download(h_gzero);
+    for (float v : h_gzero) {
+      EXPECT_FLOAT_EQ(v, 0.0f);
+    }
+
+    // 3b. Single non-zero pixel (x=3, y=2) vs CPU analytic SH grad (deg3, c0 = 0.28209479f)
+    std::vector<float> h_sparse_bg(3 * W * H, 0.0f);
+    const int px = 3, py = 2, pidx = py * W + px;
+    h_sparse_bg[0 * W * H + pidx] = 1.5f;
+    h_sparse_bg[1 * W * H + pidx] = -0.5f;
+    h_sparse_bg[2 * W * H + pidx] = 0.25f;
+    d_vbg.upload(h_sparse_bg);
+    sky.zero_grad();
+    sky.accumulate_grad(cam, W, H, d_vbg.data());
+    std::vector<float> h_gsparse;
+    sky.grads.download(h_gsparse);
+    // Layout is [3 * 16] (channel-major); coeff 0 has Y_00 = 0.28209479f and val > 0 -> active!
+    constexpr float kY00 = 0.28209479177387814f;
+    EXPECT_NEAR(h_gsparse[0 * 16 + 0], 1.5f * kY00, 1e-4f);
+    EXPECT_NEAR(h_gsparse[1 * 16 + 0], -0.5f * kY00, 1e-4f);
+    EXPECT_NEAR(h_gsparse[2 * 16 + 0], 0.25f * kY00, 1e-4f);
+  }
+
+  // 4. PhaseArena scratch reuse in JointAdamOptimizer::permute_state & GrazingSurfelPrior::gather_from_indices
+  {
+    constexpr int N = 16;
+    PhaseArena arena(size_t(16) * 1024 * 1024);
+    JointAdamOptimizer opt;
+    opt.init(N, 1);
+
+    std::vector<float> h_means(N * 3, 0.0f);
+    for (int i = 0; i < N; ++i) {
+      h_means[i * 3 + 0] = 0.05f * float(i % 4);
+      h_means[i * 3 + 1] = 0.05f * float(i / 4);
+      h_means[i * 3 + 2] = 0.0f;
+    }
+    GpuBuffer<float> d_means;
+    d_means.upload(h_means);
+
+    GrazingSurfelPrior surfel;
+    surfel.init_from_points(d_means.data(), N, N, 0.25f);
+    std::vector<float> anchors_before(N * 3);
+    GSPLAT_CUDA_CHECK(cudaMemcpy(
+        anchors_before.data(), surfel.surfel_anchors_data(), N * 3 * sizeof(float), cudaMemcpyDeviceToHost));
+
+    // Reverse permutation [N-1, N-2, ..., 0]
+    std::vector<int> h_perm(N);
+    for (int i = 0; i < N; ++i) h_perm[i] = N - 1 - i;
+    GpuBuffer<int> d_perm;
+    d_perm.upload(h_perm);
+
+    arena.reset();
+    opt.permute_state(d_perm.data(), N, nullptr, arena.as_scratch_allocator());
+    EXPECT_GT(arena.used_bytes(), 0u);
+    arena.reset();
+    surfel.gather_from_indices(d_perm.data(), N, nullptr, arena.as_scratch_allocator());
+    EXPECT_GT(arena.used_bytes(), 0u);
+    GSPLAT_CUDA_CHECK(cudaDeviceSynchronize());
+
+    std::vector<float> anchors_after(N * 3);
+    GSPLAT_CUDA_CHECK(cudaMemcpy(
+        anchors_after.data(), surfel.surfel_anchors_data(), N * 3 * sizeof(float), cudaMemcpyDeviceToHost));
+    for (int i = 0; i < N; ++i) {
+      EXPECT_FLOAT_EQ(anchors_after[i * 3 + 0], anchors_before[(N - 1 - i) * 3 + 0]);
+      EXPECT_FLOAT_EQ(anchors_after[i * 3 + 1], anchors_before[(N - 1 - i) * 3 + 1]);
+    }
+  }
 }
 
 }  // namespace

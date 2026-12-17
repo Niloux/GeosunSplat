@@ -199,7 +199,7 @@ __global__ void project_count_kernel(
     float u0 = 0.0f, v0 = 0.0f;
     f3 mean_c_s = mean_c0;
     float s_splat = 0.0f;
-    if (!project_world_point_rs(cam, mean_w, max_theta, u0, v0, 0.0f, &mean_c_s, &s_splat)) {
+    if (!project_cam0_point_rs(cam, mean_c0, max_theta, u0, v0, 0.0f, &mean_c_s, &s_splat, false)) {
         tile_counts[idx] = 0u;
         return;
     }
@@ -213,8 +213,17 @@ __global__ void project_count_kernel(
         return;
     }
 
-    // Standard 3DGUT UT: alpha = 0.10 first, fallback 0.05 on rim/singularity.
-    // Accumulate d_i = p_i - p_0 directly (zero stack arrays, cancellation-free PSD covar).
+    // Transform principal axes into reference camera space once (eliminates FP32
+    // cancellation on large world coordinates and saves 6-12 mat3 muls per splat).
+    f3 axis_c[3];
+    #pragma unroll
+    for (int k = 0; k < 3; ++k) {
+        const f3 col_w = {R_g.m[0 * 3 + k], R_g.m[1 * 3 + k], R_g.m[2 * 3 + k]};
+        axis_c[k] = s_eff[k] * mul_mat3(cam.R_w2c, col_w);
+    }
+
+    // Standard 3DGUT UT: alpha = 0.10 strict first; fallback alpha = 0.05 with soft
+    // fisheye rim clamping so valid FOV-rim splats do not flicker or pop out.
     constexpr float kAlphas[2] = {0.1f, 0.05f};
     bool ut_ok = false;
     float mu_u = u0;
@@ -226,18 +235,15 @@ __global__ void project_count_kernel(
     for (int a_idx = 0; a_idx < 2; ++a_idx) {
         const float alpha = kAlphas[a_idx];
         const float gamma = alpha * 1.7320508075688772f;
+        const bool soft_rim = (a_idx == 1 && cam.model_id == 5);
         float sum_dx = 0.0f, sum_dy = 0.0f;
         float sum_xx = 0.0f, sum_xy = 0.0f, sum_yy = 0.0f;
         bool all_ok = true;
         for (int k = 0; k < 3; ++k) {
-            const f3 axis = {
-                R_g.m[0 * 3 + k] * (gamma * s_eff[k]),
-                R_g.m[1 * 3 + k] * (gamma * s_eff[k]),
-                R_g.m[2 * 3 + k] * (gamma * s_eff[k])
-            };
+            const f3 dc = gamma * axis_c[k];
             float up = 0.0f, vp = 0.0f, un = 0.0f, vn = 0.0f;
-            if (!project_world_point_rs(cam, mean_w + axis, max_theta, up, vp, s_splat) ||
-                !project_world_point_rs(cam, mean_w - axis, max_theta, un, vn, s_splat)) {
+            if (!project_cam0_point_rs(cam, mean_c0 + dc, max_theta, up, vp, s_splat, nullptr, nullptr, soft_rim) ||
+                !project_cam0_point_rs(cam, mean_c0 - dc, max_theta, un, vn, s_splat, nullptr, nullptr, soft_rim)) {
                 all_ok = false;
                 break;
             }
@@ -272,25 +278,55 @@ __global__ void project_count_kernel(
         return;
     }
 
-    // Tight footprint matching 3DGUT unfiltered vs mip-filtered regime
-    float foot_xx = 0.0f, foot_xy = 0.0f, foot_yy = 0.0f;
+    // Tight footprint matching 3DGUT unfiltered vs mip-filtered regime.
+    // Cap 2x2 covariance eigenvalues individually BEFORE multiplying by k_sigma_sq so:
+    //  1) FP32 never overflows to +inf on extreme close-range splats, and
+    //  2) elongated splats bound only their major axis to 2*max(W,H) while preserving
+    //     their true minor-axis screen thickness (no isotropic crushing).
     const float k_sigma_sq = k_sigma * k_sigma;
+    const float max_screen_rad = 2.0f * float(max(cam.width, cam.height));
+    const float max_foot_var = max_screen_rad * max_screen_rad;
+    const float scale_mult = gaussians.mip_filter ? k_sigma_sq : (k_sigma_sq * 1.04f);
+    const float max_cov_var = max_foot_var / fmaxf(scale_mult, 1.0f);
+
+    float cxx_c = fmaxf(cov_xx, 0.0f);
+    float cyy_c = fmaxf(cov_yy, 0.0f);
+    const float max_xy_r = 0.999f * sqrtf(cxx_c) * sqrtf(cyy_c);
+    float cxy_c = fminf(fmaxf(cov_xy, -max_xy_r), max_xy_r);
+
+    const float half_tr = 0.5f * (cxx_c + cyy_c);
+    const float half_diff = 0.5f * (cxx_c - cyy_c);
+    const float disc = hypotf(half_diff, cxy_c);
+    const float lam1 = half_tr + disc;
+    if (!isfinite(lam1) || lam1 > max_cov_var) {
+        const float lam2 = fminf(fmaxf(half_tr - disc, 0.0f), max_cov_var);
+        float ex = 1.0f, ey = 0.0f;
+        if (isfinite(disc) && disc > 1e-12f) {
+            const float vx = (half_diff >= 0.0f) ? (half_diff + disc) : cxy_c;
+            const float vy = (half_diff >= 0.0f) ? cxy_c : (disc - half_diff);
+            const float vn = hypotf(vx, vy);
+            if (isfinite(vn) && vn > 1e-12f) {
+                ex = vx / vn;
+                ey = vy / vn;
+            }
+        }
+        const float dl = max_cov_var - lam2;
+        cxx_c = lam2 + dl * (ex * ex);
+        cxy_c = dl * (ex * ey);
+        cyy_c = lam2 + dl * (ey * ey);
+    }
+
+    float foot_xx = 0.0f, foot_xy = 0.0f, foot_yy = 0.0f;
     if (gaussians.mip_filter) {
         const float blur = 0.1f;
-        const float max_xy_r = 0.999f * sqrtf(fmaxf(cov_xx, 0.0f) * fmaxf(cov_yy, 0.0f));
-        const float c_xy = fminf(fmaxf(cov_xy, -max_xy_r), max_xy_r);
-        foot_xx = k_sigma_sq * (fmaxf(cov_xx, 0.0f) + blur);
-        foot_xy = k_sigma_sq * c_xy;
-        foot_yy = k_sigma_sq * (fmaxf(cov_yy, 0.0f) + blur);
+        foot_xx = scale_mult * (cxx_c + blur);
+        foot_xy = scale_mult * cxy_c;
+        foot_yy = scale_mult * (cyy_c + blur);
     } else {
-        constexpr float kUnfilteredRelScale = 1.04f;
         constexpr float kUnfilteredMarginVar = 0.08f * 0.08f;
-        const float s2 = k_sigma_sq * kUnfilteredRelScale;
-        const float max_xy_r = 0.999f * sqrtf(fmaxf(cov_xx, 0.0f) * fmaxf(cov_yy, 0.0f));
-        const float c_xy = fminf(fmaxf(cov_xy, -max_xy_r), max_xy_r);
-        foot_xx = s2 * fmaxf(cov_xx, 0.0f) + kUnfilteredMarginVar;
-        foot_xy = s2 * c_xy;
-        foot_yy = s2 * fmaxf(cov_yy, 0.0f) + kUnfilteredMarginVar;
+        foot_xx = scale_mult * cxx_c + kUnfilteredMarginVar;
+        foot_xy = scale_mult * cxy_c;
+        foot_yy = scale_mult * cyy_c + kUnfilteredMarginVar;
     }
 
     const float det = foot_xx * foot_yy - foot_xy * foot_xy;
@@ -742,6 +778,7 @@ __global__ void write_saved_meta_kernel(
     const PrecompSplat* precomp_splats,
     const int32_t* vis_gids,
     const uint32_t* tile_order,
+    const float* bg_rgb,
     uint32_t num_tiles,
     uint32_t visible_count,
     bool bg_is_image,
@@ -753,6 +790,7 @@ __global__ void write_saved_meta_kernel(
         meta->precomp_splats = precomp_splats;
         meta->vis_gids = vis_gids;
         meta->tile_order = tile_order;
+        meta->bg_rgb = bg_rgb;
         meta->bg_is_image = bg_is_image ? 1u : 0u;
         meta->bg_solid[0] = bg_r;
         meta->bg_solid[1] = bg_g;
@@ -800,18 +838,39 @@ __global__ void fill_empty_forward_kernel(
     if (median_contrib != nullptr) median_contrib[pix] = -1;
 }
 
-// Compact shared-memory forward splat (~80B vs 112B global; omits nc_cam/q_mip when unused)
-template <bool HasNormal, bool MipFilter>
-struct alignas(16) SharedFwdSplat {
+// Compact shared-memory forward splat (64B/76B/88B vs 112B global).
+// Omits unused q_mip/nc_cam and reuses surv_sid[j]/surv_off[j] already in SMEM.
+// On global-shutter frames, mean_w holds precomputed o_g = M * (cam_o_w - mean_w).
+struct alignas(4) SharedFwdSplatBase {
     float mean_w[3];
     float opac;
     float M[9];
     float rgb[3];
-    float q_mip[MipFilter ? 3 : 1];
-    float nc_cam[HasNormal ? 3 : 1];
-    int32_t vid;
-    int32_t orig_offset;
 };
+
+template <bool HasNormal, bool MipFilter>
+struct alignas(4) SharedFwdSplat : SharedFwdSplatBase {};
+
+template <>
+struct alignas(4) SharedFwdSplat<true, false> : SharedFwdSplatBase {
+    float nc_cam[3];
+};
+
+template <>
+struct alignas(4) SharedFwdSplat<false, true> : SharedFwdSplatBase {
+    float q_mip[3];
+};
+
+template <>
+struct alignas(4) SharedFwdSplat<true, true> : SharedFwdSplatBase {
+    float q_mip[3];
+    float nc_cam[3];
+};
+
+static_assert(sizeof(SharedFwdSplat<false, false>) == 64, "SharedFwdSplat<0,0> must be 64B");
+static_assert(sizeof(SharedFwdSplat<true, false>) == 76, "SharedFwdSplat<1,0> must be 76B");
+static_assert(sizeof(SharedFwdSplat<false, true>) == 76, "SharedFwdSplat<0,1> must be 76B");
+static_assert(sizeof(SharedFwdSplat<true, true>) == 88, "SharedFwdSplat<1,1> must be 88B");
 
 template <bool HasNormal, bool MipFilter, bool HasSplitK>
 __global__ void raster_forward_kernel(
@@ -859,10 +918,16 @@ __global__ void raster_forward_kernel(
     const uint32_t quad_bit = 1u << q;
     const bool pack_mask = (visible_count < (1 << 28));
 
-    f3 o_w = {0.0f, 0.0f, 0.0f};
+    const f3 t0_cam = make_f3(cam.t_w2c[0], cam.t_w2c[1], cam.t_w2c[2]);
+    const f3 cam_o_w = mul_mat3_t(cam.R_w2c, -t0_cam);
+    f3 o_w = cam_o_w;
     f3 d_w = {0.0f, 0.0f, 1.0f};
     if (inside) {
-        generate_pixel_ray(cam, x, y, o_w, d_w);
+        if (!cam.has_rolling_shutter) {
+            d_w = mul_mat3_t(cam.R_w2c, unproject_pixel_dir(cam, x, y));
+        } else {
+            generate_pixel_ray(cam, x, y, o_w, d_w);
+        }
     }
 
     __shared__ SharedFwdSplat<HasNormal, MipFilter> smem[kFwdBatchSize];
@@ -923,9 +988,20 @@ __global__ void raster_forward_kernel(
             const int32_t vid = surv_sid[tid];
             const PrecompSplat ps = precomp_splats[vid];
             auto& dst = smem[tid];
-            dst.mean_w[0] = ps.mean_w[0];
-            dst.mean_w[1] = ps.mean_w[1];
-            dst.mean_w[2] = ps.mean_w[2];
+            if (!cam.has_rolling_shutter) {
+                const f3 delta_o = {
+                    cam_o_w.x - ps.mean_w[0],
+                    cam_o_w.y - ps.mean_w[1],
+                    cam_o_w.z - ps.mean_w[2]
+                };
+                dst.mean_w[0] = ps.M[0] * delta_o.x + ps.M[1] * delta_o.y + ps.M[2] * delta_o.z;
+                dst.mean_w[1] = ps.M[3] * delta_o.x + ps.M[4] * delta_o.y + ps.M[5] * delta_o.z;
+                dst.mean_w[2] = ps.M[6] * delta_o.x + ps.M[7] * delta_o.y + ps.M[8] * delta_o.z;
+            } else {
+                dst.mean_w[0] = ps.mean_w[0];
+                dst.mean_w[1] = ps.mean_w[1];
+                dst.mean_w[2] = ps.mean_w[2];
+            }
             dst.opac = ps.opac;
             #pragma unroll
             for (int m = 0; m < 9; ++m) {
@@ -944,8 +1020,6 @@ __global__ void raster_forward_kernel(
                 dst.nc_cam[1] = ps.nc_cam[1];
                 dst.nc_cam[2] = ps.nc_cam[2];
             }
-            dst.vid = vid;
-            dst.orig_offset = surv_off[tid];
         }
         __syncthreads();
 
@@ -959,13 +1033,21 @@ __global__ void raster_forward_kernel(
             float w_hit = 0.0f;
 
             if (!done) {
-                const f3 mean_w = {s.mean_w[0], s.mean_w[1], s.mean_w[2]};
-                const f3 delta_o = o_w - mean_w;
-                const f3 o_g = {
-                    s.M[0] * delta_o.x + s.M[1] * delta_o.y + s.M[2] * delta_o.z,
-                    s.M[3] * delta_o.x + s.M[4] * delta_o.y + s.M[5] * delta_o.z,
-                    s.M[6] * delta_o.x + s.M[7] * delta_o.y + s.M[8] * delta_o.z
-                };
+                f3 o_g;
+                if (!cam.has_rolling_shutter) {
+                    o_g = {s.mean_w[0], s.mean_w[1], s.mean_w[2]};
+                } else {
+                    const f3 delta_o = {
+                        o_w.x - s.mean_w[0],
+                        o_w.y - s.mean_w[1],
+                        o_w.z - s.mean_w[2]
+                    };
+                    o_g = {
+                        s.M[0] * delta_o.x + s.M[1] * delta_o.y + s.M[2] * delta_o.z,
+                        s.M[3] * delta_o.x + s.M[4] * delta_o.y + s.M[5] * delta_o.z,
+                        s.M[6] * delta_o.x + s.M[7] * delta_o.y + s.M[8] * delta_o.z
+                    };
+                }
                 const f3 d_g = {
                     s.M[0] * d_w.x + s.M[1] * d_w.y + s.M[2] * d_w.z,
                     s.M[3] * d_w.x + s.M[4] * d_w.y + s.M[5] * d_w.z,
@@ -1010,12 +1092,13 @@ __global__ void raster_forward_kernel(
                                 accum_nz += w * s.nc_cam[2];
                             }
 
+                            const int32_t orig_off = surv_off[j];
                             if (T > 0.5f && T_next <= 0.5f) {
                                 median_depth = tau;
-                                median_contrib = s.orig_offset;
+                                median_contrib = orig_off;
                             }
 
-                            last_contrib = s.orig_offset;
+                            last_contrib = orig_off;
                             T = T_next;
                             if (T < kStopTransmittance) {
                                 done = true;
@@ -1028,7 +1111,7 @@ __global__ void raster_forward_kernel(
             if (need_accum) {
                 const unsigned int hit_mask = __ballot_sync(0xFFFFFFFFu, hit);
                 if (hit_mask != 0u) {
-                    const int32_t g_splat = vis_gids[s.vid];
+                    const int32_t g_splat = vis_gids[surv_sid[j]];
                     if (out.rendered_count_accum != nullptr && lane == 0) {
                         atomicAdd(&out.rendered_count_accum[g_splat], uint32_t(__popc(hit_mask)));
                     }
@@ -1074,11 +1157,18 @@ __global__ void raster_forward_kernel(
     if (median_contrib_out != nullptr) median_contrib_out[pix] = median_contrib;
 }
 
-struct SharedSplatRgbFast {
+struct alignas(4) SharedSplatRgbFastBase {
     float o_g[3];
     float opac;
     float M[9];
     float rgb[3];
+};
+
+template <bool kMipFilter>
+struct alignas(4) SharedSplatRgbFast : SharedSplatRgbFastBase {};
+
+template <>
+struct alignas(4) SharedSplatRgbFast<true> : SharedSplatRgbFastBase {
     float q_mip[3];
 };
 
@@ -1131,7 +1221,7 @@ __global__ void raster_forward_rgb_fast_kernel(
         d_w = mul_mat3_t(cam.R_w2c, d_cam);
     }
 
-    __shared__ SharedSplatRgbFast smem[kFwdBatchSize];
+    __shared__ SharedSplatRgbFast<kMipFilter> smem[kFwdBatchSize];
     __shared__ int32_t surv_sid[kFwdBatchSize];
     __shared__ uint32_t s_w_cnt[2];
 
@@ -1177,7 +1267,7 @@ __global__ void raster_forward_rgb_fast_kernel(
         if (uint32_t(tid) < surv_count) {
             const int32_t vid = surv_sid[tid];
             const PrecompSplat ps = precomp_splats[vid];
-            SharedSplatRgbFast& dst = smem[tid];
+            SharedSplatRgbFast<kMipFilter>& dst = smem[tid];
             const f3 delta_o = {
                 o_w.x - ps.mean_w[0],
                 o_w.y - ps.mean_w[1],
@@ -1208,7 +1298,7 @@ __global__ void raster_forward_rgb_fast_kernel(
             }
 
             if (!done) {
-                const SharedSplatRgbFast& s = smem[j];
+                const SharedSplatRgbFast<kMipFilter>& s = smem[j];
                 const f3 d_g = {
                     s.M[0] * d_w.x + s.M[1] * d_w.y + s.M[2] * d_w.z,
                     s.M[3] * d_w.x + s.M[4] * d_w.y + s.M[5] * d_w.z,
@@ -1304,10 +1394,16 @@ __global__ void raster_forward_splitk_chunk_kernel(
     const uint32_t c_start = item.range_start + item.chunk_idx * kSplitKChunkSize;
     const uint32_t c_end = min(item.range_end, c_start + kSplitKChunkSize);
 
-    f3 o_w = {0.0f, 0.0f, 0.0f};
+    const f3 t0_cam = make_f3(cam.t_w2c[0], cam.t_w2c[1], cam.t_w2c[2]);
+    const f3 cam_o_w = mul_mat3_t(cam.R_w2c, -t0_cam);
+    f3 o_w = cam_o_w;
     f3 d_w = {0.0f, 0.0f, 1.0f};
     if (inside) {
-        generate_pixel_ray(cam, x, y, o_w, d_w);
+        if (!cam.has_rolling_shutter) {
+            d_w = mul_mat3_t(cam.R_w2c, unproject_pixel_dir(cam, x, y));
+        } else {
+            generate_pixel_ray(cam, x, y, o_w, d_w);
+        }
     }
 
     __shared__ SharedFwdSplat<HasNormal, MipFilter> smem[kFwdBatchSize];
@@ -1361,9 +1457,20 @@ __global__ void raster_forward_splitk_chunk_kernel(
             const int32_t vid = surv_sid[tid];
             const PrecompSplat ps = precomp_splats[vid];
             auto& dst = smem[tid];
-            dst.mean_w[0] = ps.mean_w[0];
-            dst.mean_w[1] = ps.mean_w[1];
-            dst.mean_w[2] = ps.mean_w[2];
+            if (!cam.has_rolling_shutter) {
+                const f3 delta_o = {
+                    cam_o_w.x - ps.mean_w[0],
+                    cam_o_w.y - ps.mean_w[1],
+                    cam_o_w.z - ps.mean_w[2]
+                };
+                dst.mean_w[0] = ps.M[0] * delta_o.x + ps.M[1] * delta_o.y + ps.M[2] * delta_o.z;
+                dst.mean_w[1] = ps.M[3] * delta_o.x + ps.M[4] * delta_o.y + ps.M[5] * delta_o.z;
+                dst.mean_w[2] = ps.M[6] * delta_o.x + ps.M[7] * delta_o.y + ps.M[8] * delta_o.z;
+            } else {
+                dst.mean_w[0] = ps.mean_w[0];
+                dst.mean_w[1] = ps.mean_w[1];
+                dst.mean_w[2] = ps.mean_w[2];
+            }
             dst.opac = ps.opac;
             #pragma unroll
             for (int m = 0; m < 9; ++m) dst.M[m] = ps.M[m];
@@ -1380,8 +1487,6 @@ __global__ void raster_forward_splitk_chunk_kernel(
                 dst.nc_cam[1] = ps.nc_cam[1];
                 dst.nc_cam[2] = ps.nc_cam[2];
             }
-            dst.vid = vid;
-            dst.orig_offset = surv_off[tid];
         }
         __syncthreads();
 
@@ -1392,13 +1497,21 @@ __global__ void raster_forward_splitk_chunk_kernel(
             const auto& s = smem[j];
             bool hit = false;
             if (!done) {
-                const f3 mean_w = {s.mean_w[0], s.mean_w[1], s.mean_w[2]};
-                const f3 delta_o = o_w - mean_w;
-                const f3 o_g = {
-                    s.M[0] * delta_o.x + s.M[1] * delta_o.y + s.M[2] * delta_o.z,
-                    s.M[3] * delta_o.x + s.M[4] * delta_o.y + s.M[5] * delta_o.z,
-                    s.M[6] * delta_o.x + s.M[7] * delta_o.y + s.M[8] * delta_o.z
-                };
+                f3 o_g;
+                if (!cam.has_rolling_shutter) {
+                    o_g = {s.mean_w[0], s.mean_w[1], s.mean_w[2]};
+                } else {
+                    const f3 delta_o = {
+                        o_w.x - s.mean_w[0],
+                        o_w.y - s.mean_w[1],
+                        o_w.z - s.mean_w[2]
+                    };
+                    o_g = {
+                        s.M[0] * delta_o.x + s.M[1] * delta_o.y + s.M[2] * delta_o.z,
+                        s.M[3] * delta_o.x + s.M[4] * delta_o.y + s.M[5] * delta_o.z,
+                        s.M[6] * delta_o.x + s.M[7] * delta_o.y + s.M[8] * delta_o.z
+                    };
+                }
                 const f3 d_g = {
                     s.M[0] * d_w.x + s.M[1] * d_w.y + s.M[2] * d_w.z,
                     s.M[3] * d_w.x + s.M[4] * d_w.y + s.M[5] * d_w.z,
@@ -1435,7 +1548,7 @@ __global__ void raster_forward_splitk_chunk_kernel(
                                 accum_ny += w * s.nc_cam[1];
                                 accum_nz += w * s.nc_cam[2];
                             }
-                            last_c = s.orig_offset;
+                            last_c = surv_off[j];
                             T *= (1.0f - alpha);
                             if (T < kStopTransmittance) {
                                 done = true;
@@ -1447,7 +1560,7 @@ __global__ void raster_forward_splitk_chunk_kernel(
             if (rendered_count_accum != nullptr) {
                 const unsigned int hm = __ballot_sync(0xFFFFFFFFu, hit);
                 if (hm != 0u && lane == 0) {
-                    atomicAdd(&rendered_count_accum[vis_gids[s.vid]], uint32_t(__popc(hm)));
+                    atomicAdd(&rendered_count_accum[vis_gids[surv_sid[j]]], uint32_t(__popc(hm)));
                 }
             }
         }
@@ -1513,6 +1626,8 @@ __global__ void raster_forward_splitk_reduce_kernel(
     int32_t last_c = -1;
     int32_t median_chunk = -1;
     float T_before_med = 1.0f;
+    int32_t stop_chunk = -1;
+    float T_before_stop = 1.0f;
 
     if (inside) {
         for (uint32_t c = 0; c < ht.num_chunks; ++c) {
@@ -1522,13 +1637,23 @@ __global__ void raster_forward_splitk_reduce_kernel(
             const size_t mw = size_t(ht.chunk_base + c) * 4u + size_t(q);
             const size_t base = (mw * 64u + size_t(tid)) * 10u;
             const float seg_T = seg_data[base + 3];
+            const float T_after = T * seg_T;
+            if (median_chunk < 0 && T > 0.5f && T_after <= 0.5f) {
+                median_chunk = int32_t(c);
+                T_before_med = T;
+            }
+            // Chunks with c > 0 start from local T=1.0 and do not stop at global
+            // kStopTransmittance; defer exact accumulation of the single crossing
+            // boundary chunk to the replay loop below so final_T/last_c/accum match
+            // single-pass forward exactly.
+            if (c > 0u && T_after < kStopTransmittance) {
+                stop_chunk = int32_t(c);
+                T_before_stop = T;
+                break;
+            }
             const int32_t seg_lc = seg_last_contrib[mw * 64u + size_t(tid)];
             if (seg_lc >= 0) {
                 last_c = max(last_c, seg_lc);
-            }
-            if (median_chunk < 0 && T > 0.5f && (T * seg_T) <= 0.5f) {
-                median_chunk = int32_t(c);
-                T_before_med = T;
             }
             accum_r += T * seg_data[base + 0];
             accum_g += T * seg_data[base + 1];
@@ -1541,21 +1666,31 @@ __global__ void raster_forward_splitk_reduce_kernel(
                 accum_ny += T * seg_data[base + 8];
                 accum_nz += T * seg_data[base + 9];
             }
-            T *= seg_T;
+            T = T_after;
         }
     }
 
     float median_depth = 0.0f;
     int32_t median_contrib = -1;
 
-    // Exact median boundary chunk replay (at most <=1 chunk when median needed)
+    // Exact boundary chunk replay:
+    //  - stop_chunk: at most 1 chunk per pixel where c > 0 crosses kStopTransmittance
+    //  - median_chunk: at most 1 chunk per pixel when median is requested
+    //  - need_peak: front-to-back until T_peak_prefix < kStopTransmittance (O(C) prefix)
     const bool need_median = (out.median_depth != nullptr || median_contrib_out != nullptr);
     const bool need_peak = (out.blend_peak_accum != nullptr);
-    if (need_median || need_peak) {
-        f3 o_w = {0.0f, 0.0f, 0.0f};
+    const bool any_stop = (__syncthreads_or(inside && (stop_chunk >= 0)) != 0);
+    if (need_median || need_peak || any_stop) {
+        const f3 t0_cam = make_f3(cam.t_w2c[0], cam.t_w2c[1], cam.t_w2c[2]);
+        const f3 cam_o_w = mul_mat3_t(cam.R_w2c, -t0_cam);
+        f3 o_w = cam_o_w;
         f3 d_w = {0.0f, 0.0f, 1.0f};
         if (inside) {
-            generate_pixel_ray(cam, x, y, o_w, d_w);
+            if (!cam.has_rolling_shutter) {
+                d_w = mul_mat3_t(cam.R_w2c, unproject_pixel_dir(cam, x, y));
+            } else {
+                generate_pixel_ray(cam, x, y, o_w, d_w);
+            }
         }
         const uint32_t quad_bit = 1u << q;
         const bool pack_mask = (visible_count < (1 << 28));
@@ -1564,28 +1699,22 @@ __global__ void raster_forward_splitk_reduce_kernel(
         __shared__ int32_t surv_off[kFwdBatchSize];
         __shared__ uint32_t s_w_cnt[2];
 
-        const uint32_t replay_c_lo = 0u;
-        const uint32_t replay_c_hi = need_peak ? ht.num_chunks : 0u;
-        // If only median is needed, step through chunks having any thread with median_chunk == c
-        for (uint32_t c = (need_peak ? replay_c_lo : 0u);
-             c < (need_peak ? replay_c_hi : ht.num_chunks);
-             ++c) {
-            const bool pix_wants_c =
-                inside && (need_peak || (median_chunk == int32_t(c)));
+        float T_peak_prefix = 1.0f;
+        for (uint32_t c = 0u; c < ht.num_chunks; ++c) {
+            const bool stop_active_c = inside && (stop_chunk == int32_t(c));
+            const bool med_active_c = inside && need_median && (median_chunk == int32_t(c));
+            const bool peak_active_c = inside && need_peak && (T_peak_prefix >= kStopTransmittance);
+            const bool pix_wants_c = stop_active_c || med_active_c || peak_active_c;
             if (__syncthreads_or(pix_wants_c) == 0) {
                 continue;
             }
-            float T_run = need_peak
-                              ? (c == 0u ? 1.0f : [&]() {
-                                    float Tp = 1.0f;
-                                    for (uint32_t k = 0; k < c; ++k) {
-                                        const size_t mw = size_t(ht.chunk_base + k) * 4u + size_t(q);
-                                        Tp *= seg_data[(mw * 64u + size_t(tid)) * 10u + 3];
-                                    }
-                                    return Tp;
-                                }())
-                              : T_before_med;
-            bool done_r = !pix_wants_c;
+            float T_run = stop_active_c
+                              ? T_before_stop
+                              : (peak_active_c ? T_peak_prefix : T_before_med);
+            const bool started_below_half = (T_run <= 0.5f);
+            bool done_r = !pix_wants_c || (T_run < kStopTransmittance);
+            float med_fallback_tau = 0.0f;
+            int32_t med_fallback_off = -1;
 
             const uint32_t c_start = ht.range_start + c * kSplitKChunkSize;
             const uint32_t c_end = min(ht.range_end, c_start + kSplitKChunkSize);
@@ -1620,19 +1749,36 @@ __global__ void raster_forward_splitk_reduce_kernel(
                     const int32_t vid = surv_sid[tid];
                     const PrecompSplat ps = precomp_splats[vid];
                     auto& dst = smem[tid];
-                    dst.mean_w[0] = ps.mean_w[0];
-                    dst.mean_w[1] = ps.mean_w[1];
-                    dst.mean_w[2] = ps.mean_w[2];
+                    if (!cam.has_rolling_shutter) {
+                        const f3 delta_o = {
+                            cam_o_w.x - ps.mean_w[0],
+                            cam_o_w.y - ps.mean_w[1],
+                            cam_o_w.z - ps.mean_w[2]
+                        };
+                        dst.mean_w[0] = ps.M[0] * delta_o.x + ps.M[1] * delta_o.y + ps.M[2] * delta_o.z;
+                        dst.mean_w[1] = ps.M[3] * delta_o.x + ps.M[4] * delta_o.y + ps.M[5] * delta_o.z;
+                        dst.mean_w[2] = ps.M[6] * delta_o.x + ps.M[7] * delta_o.y + ps.M[8] * delta_o.z;
+                    } else {
+                        dst.mean_w[0] = ps.mean_w[0];
+                        dst.mean_w[1] = ps.mean_w[1];
+                        dst.mean_w[2] = ps.mean_w[2];
+                    }
                     dst.opac = ps.opac;
                     #pragma unroll
                     for (int m = 0; m < 9; ++m) dst.M[m] = ps.M[m];
+                    dst.rgb[0] = ps.rgb[0];
+                    dst.rgb[1] = ps.rgb[1];
+                    dst.rgb[2] = ps.rgb[2];
                     if constexpr (MipFilter) {
                         dst.q_mip[0] = ps.q_mip[0];
                         dst.q_mip[1] = ps.q_mip[1];
                         dst.q_mip[2] = ps.q_mip[2];
                     }
-                    dst.vid = vid;
-                    dst.orig_offset = surv_off[tid];
+                    if constexpr (HasNormal) {
+                        dst.nc_cam[0] = ps.nc_cam[0];
+                        dst.nc_cam[1] = ps.nc_cam[1];
+                        dst.nc_cam[2] = ps.nc_cam[2];
+                    }
                 }
                 __syncthreads();
 
@@ -1642,12 +1788,21 @@ __global__ void raster_forward_splitk_reduce_kernel(
                     bool hit = false;
                     float w_hit = 0.0f;
                     if (!done_r) {
-                        const f3 delta_o = o_w - make_f3(s.mean_w[0], s.mean_w[1], s.mean_w[2]);
-                        const f3 o_g = {
-                            s.M[0] * delta_o.x + s.M[1] * delta_o.y + s.M[2] * delta_o.z,
-                            s.M[3] * delta_o.x + s.M[4] * delta_o.y + s.M[5] * delta_o.z,
-                            s.M[6] * delta_o.x + s.M[7] * delta_o.y + s.M[8] * delta_o.z
-                        };
+                        f3 o_g;
+                        if (!cam.has_rolling_shutter) {
+                            o_g = {s.mean_w[0], s.mean_w[1], s.mean_w[2]};
+                        } else {
+                            const f3 delta_o = {
+                                o_w.x - s.mean_w[0],
+                                o_w.y - s.mean_w[1],
+                                o_w.z - s.mean_w[2]
+                            };
+                            o_g = {
+                                s.M[0] * delta_o.x + s.M[1] * delta_o.y + s.M[2] * delta_o.z,
+                                s.M[3] * delta_o.x + s.M[4] * delta_o.y + s.M[5] * delta_o.z,
+                                s.M[6] * delta_o.x + s.M[7] * delta_o.y + s.M[8] * delta_o.z
+                            };
+                        }
                         const f3 d_g = {
                             s.M[0] * d_w.x + s.M[1] * d_w.y + s.M[2] * d_w.z,
                             s.M[3] * d_w.x + s.M[4] * d_w.y + s.M[5] * d_w.z,
@@ -1671,11 +1826,34 @@ __global__ void raster_forward_splitk_reduce_kernel(
                                 if (alpha >= kMinAlpha) {
                                     hit = true;
                                     w_hit = T_run * alpha;
+                                    const int32_t orig_off = surv_off[j];
+                                    if (stop_active_c) {
+                                        accum_r += w_hit * s.rgb[0];
+                                        accum_g += w_hit * s.rgb[1];
+                                        accum_b += w_hit * s.rgb[2];
+                                        accum_alpha += w_hit;
+                                        accum_depth += w_hit * tau;
+                                        accum_depth_m2 += w_hit * tau * tau;
+                                        if constexpr (HasNormal) {
+                                            accum_nx += w_hit * s.nc_cam[0];
+                                            accum_ny += w_hit * s.nc_cam[1];
+                                            accum_nz += w_hit * s.nc_cam[2];
+                                        }
+                                        last_c = orig_off;
+                                    }
                                     const float T_next = T_run * (1.0f - alpha);
-                                    if (median_chunk == int32_t(c) && T_run > 0.5f && T_next <= 0.5f) {
-                                        median_depth = tau;
-                                        median_contrib = s.orig_offset;
-                                        if (!need_peak) done_r = true;
+                                    if (med_active_c) {
+                                        if (!started_below_half || med_fallback_off < 0) {
+                                            med_fallback_tau = tau;
+                                            med_fallback_off = orig_off;
+                                        }
+                                        if (T_run > 0.5f && T_next <= 0.5f) {
+                                            median_depth = tau;
+                                            median_contrib = orig_off;
+                                            if (!peak_active_c && !stop_active_c) {
+                                                done_r = true;
+                                            }
+                                        }
                                     }
                                     T_run = T_next;
                                     if (T_run < kStopTransmittance) done_r = true;
@@ -1684,19 +1862,30 @@ __global__ void raster_forward_splitk_reduce_kernel(
                         }
                     }
                     if (need_peak) {
-                        const unsigned int hm = __ballot_sync(0xFFFFFFFFu, hit);
+                        const bool peak_hit = peak_active_c && hit;
+                        const unsigned int hm = __ballot_sync(0xFFFFFFFFu, peak_hit);
                         if (hm != 0u) {
-                            float wm = hit ? w_hit : 0.0f;
+                            float wm = peak_hit ? w_hit : 0.0f;
                             for (int off = 16; off > 0; off >>= 1) {
                                 wm = fmaxf(wm, __shfl_down_sync(0xFFFFFFFFu, wm, off));
                             }
                             if (lane == 0 && wm > 0.0f) {
-                                atomicMaxFloat(&out.blend_peak_accum[vis_gids[s.vid]], wm);
+                                atomicMaxFloat(&out.blend_peak_accum[vis_gids[surv_sid[j]]], wm);
                             }
                         }
                     }
                 }
                 __syncthreads();
+            }
+            if (med_active_c && median_contrib < 0 && med_fallback_off >= 0) {
+                median_depth = med_fallback_tau;
+                median_contrib = med_fallback_off;
+            }
+            if (stop_active_c) {
+                T = T_run;
+            }
+            if (peak_active_c) {
+                T_peak_prefix = T_run;
             }
         }
     }
@@ -1744,11 +1933,43 @@ void launch_fwd_variant(
     float* final_T_out,
     int32_t* last_contrib_out,
     int32_t* median_contrib_out) {
+    static const bool configured = []() {
+        cudaFuncSetAttribute(
+            &raster_forward_kernel<HasNormal, MipFilter, HasSplitK>,
+            cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        return true;
+    }();
+    (void)configured;
     dim3 block(kMicroTile, kMicroTile);
     dim3 grid(num_micro_tiles);
     raster_forward_kernel<HasNormal, MipFilter, HasSplitK><<<grid, block, 0, stream>>>(
         cam, visible_count, num_tiles_x, tile_order, tile_ranges, sorted_ids, vis_gids,
         precomp_splats, out, final_T_out, last_contrib_out, median_contrib_out);
+}
+
+template <bool kMipFilter>
+void launch_fwd_rgb_fast(
+    uint32_t num_micro_tiles,
+    cudaStream_t stream,
+    const CameraViewPod& cam,
+    int visible_count,
+    int num_tiles_x,
+    const uint32_t* tile_order,
+    const uint32_t* tile_ranges,
+    const int32_t* sorted_ids,
+    const PrecompSplat* precomp_splats,
+    const RasterForwardOut& out) {
+    static const bool configured = []() {
+        cudaFuncSetAttribute(
+            &raster_forward_rgb_fast_kernel<kMipFilter, false>,
+            cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        return true;
+    }();
+    (void)configured;
+    dim3 block(kMicroTile, kMicroTile);
+    dim3 grid(num_micro_tiles);
+    raster_forward_rgb_fast_kernel<kMipFilter, false><<<grid, block, 0, stream>>>(
+        cam, visible_count, num_tiles_x, tile_order, tile_ranges, sorted_ids, precomp_splats, out);
 }
 
 template <bool HasNormal, bool MipFilter>
@@ -1770,6 +1991,16 @@ void launch_splitk_pair(
     float* final_T_out,
     int32_t* last_contrib_out,
     int32_t* median_contrib_out) {
+    static const bool configured = []() {
+        cudaFuncSetAttribute(
+            &raster_forward_splitk_chunk_kernel<HasNormal, MipFilter>,
+            cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        cudaFuncSetAttribute(
+            &raster_forward_splitk_reduce_kernel<HasNormal, MipFilter>,
+            cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        return true;
+    }();
+    (void)configured;
     dim3 block(kMicroTile, kMicroTile);
     raster_forward_splitk_chunk_kernel<HasNormal, MipFilter><<<dim3(total_chunks * 4u), block, 0, stream>>>(
         cam, visible_count, num_tiles_x, work_items, sorted_ids, vis_gids, precomp_splats,
@@ -1805,6 +2036,10 @@ void compute_fisheye_theta_bounds(const CameraViewPod& cam, float& max_theta_out
 
 } // namespace
 
+float compute_fisheye_max_theta(const float dist[4]) noexcept {
+    return fisheye_max_theta(dist);
+}
+
 bool rasterize_forward(
     const CameraViewPod& cam_in,
     const GaussianViewPod& gaussians,
@@ -1831,8 +2066,8 @@ bool rasterize_forward(
     const int num_tiles_x = (cam.width + kTileSize - 1) / kTileSize;
     const int num_tiles_y = (cam.height + kTileSize - 1) / kTileSize;
     const int num_tiles = num_tiles_x * num_tiles_y;
-    const size_t num_pixels = size_t(cam.width) * size_t(cam.height);
     const bool bg_is_image = out.bg_is_image && (out.bg_rgb != nullptr);
+    const float* bg_rgb_ptr = bg_is_image ? out.bg_rgb : nullptr;
 
     const bool is_inference = (saved_for_bwd == nullptr);
     const bool need_normal = !is_inference || (out.normal_cam != nullptr);
@@ -1842,20 +2077,16 @@ bool rasterize_forward(
         int32_t* last_contrib_out = nullptr;
         int32_t* median_contrib_out = nullptr;
         if (saved_for_bwd != nullptr) {
-            SavedLayout layout = SavedLayout::compute(cam.width, cam.height, 0, 0, bg_is_image);
+            SavedLayout layout = SavedLayout::compute(cam.width, cam.height, 0, 0);
             void* opaque = scratch.allocate(scratch.ctx, layout.total_bytes, 256);
             if (!opaque) {
                 return false;
             }
             write_saved_meta_kernel<<<1, 1, 0, stream>>>(
-                layout.meta(opaque), nullptr, nullptr, nullptr, uint32_t(num_tiles), 0u, bg_is_image,
+                layout.meta(opaque), nullptr, nullptr, nullptr, bg_rgb_ptr,
+                uint32_t(num_tiles), 0u, bg_is_image,
                 out.bg_solid[0], out.bg_solid[1], out.bg_solid[2],
                 gaussians.mip_filter);
-            if (bg_is_image) {
-                cudaMemcpyAsync(
-                    layout.bg_copy(opaque), out.bg_rgb,
-                    num_pixels * 3 * sizeof(float), cudaMemcpyDeviceToDevice, stream);
-            }
             final_T_out = layout.final_T(opaque);
             last_contrib_out = layout.last_contrib(opaque);
             median_contrib_out = layout.median_contrib(opaque);
@@ -1864,6 +2095,7 @@ bool rasterize_forward(
             saved_for_bwd->visible_count = 0;
             saved_for_bwd->num_intersections = 0;
             saved_for_bwd->vis_gids = nullptr;
+            saved_for_bwd->mip_filter = gaussians.mip_filter;
         }
         dim3 block(kTileSize, kTileSize);
         dim3 grid(num_tiles_x, num_tiles_y);
@@ -1942,7 +2174,7 @@ bool rasterize_forward(
     int32_t* median_contrib_out = nullptr;
 
     if (saved_for_bwd != nullptr) {
-        layout = SavedLayout::compute(cam.width, cam.height, visible_count, num_intersections, bg_is_image);
+        layout = SavedLayout::compute(cam.width, cam.height, visible_count, num_intersections);
         opaque = scratch.allocate(scratch.ctx, layout.total_bytes, 256);
         if (!opaque) {
             return false;
@@ -1957,17 +2189,10 @@ bool rasterize_forward(
         median_contrib_out = layout.median_contrib(opaque);
 
         write_saved_meta_kernel<<<1, 1, 0, stream>>>(
-            layout.meta(opaque), precomp_splats, vis_gids, tile_order,
+            layout.meta(opaque), precomp_splats, vis_gids, tile_order, bg_rgb_ptr,
             uint32_t(num_tiles), uint32_t(visible_count), bg_is_image,
             out.bg_solid[0], out.bg_solid[1], out.bg_solid[2],
             gaussians.mip_filter);
-        if (bg_is_image) {
-            if (cudaMemcpyAsync(
-                    layout.bg_copy(opaque), out.bg_rgb,
-                    num_pixels * 3 * sizeof(float), cudaMemcpyDeviceToDevice, stream) != cudaSuccess) {
-                return false;
-            }
-        }
     }
 
     if (num_intersections <= 0 || visible_count <= 0) {
@@ -1985,6 +2210,7 @@ bool rasterize_forward(
             saved_for_bwd->visible_count = 0;
             saved_for_bwd->num_intersections = 0;
             saved_for_bwd->vis_gids = nullptr;
+            saved_for_bwd->mip_filter = gaussians.mip_filter;
         }
         return cudaGetLastError() == cudaSuccess;
     }
@@ -2070,7 +2296,9 @@ bool rasterize_forward(
             0, 32, stream) != cudaSuccess) {
         return false;
     }
-    void* tile_sort_temp = scratch.allocate(scratch.ctx, std::max<size_t>(tile_sort_bytes, 16), 256);
+    void* tile_sort_temp = (tile_sort_bytes <= sort_temp_bytes)
+                               ? sort_temp
+                               : scratch.allocate(scratch.ctx, std::max<size_t>(tile_sort_bytes, 16), 256);
     if (!tile_sort_temp) {
         return false;
     }
@@ -2080,7 +2308,7 @@ bool rasterize_forward(
         return false;
     }
 
-    // Check heavy-tile Split-K eligibility only when intersections could exceed kSplitKThreshold
+    // Check heavy-tile Split-K eligibility only when a single tile can exceed kSplitKThreshold
     bool splitk_active = false;
     uint32_t n_heavy = 0u;
     uint32_t total_chunks = 0u;
@@ -2089,7 +2317,7 @@ bool rasterize_forward(
     float* seg_data = nullptr;
     int32_t* seg_last_contrib = nullptr;
 
-    if (uint32_t(num_intersections) > kSplitKThreshold) {
+    if (uint32_t(visible_count) > kSplitKThreshold && uint32_t(num_intersections) > kSplitKThreshold) {
         uint32_t* heavy_counts_dev = alloc_scratch<uint32_t>(scratch, 2);
         // Upper bound on heavy tiles: total intersections / kSplitKThreshold
         const uint32_t max_heavy_ub = std::min<uint32_t>(
@@ -2134,14 +2362,14 @@ bool rasterize_forward(
         out.rendered_count_accum == nullptr;
 
     if (use_rgb_fast) {
-        dim3 block(kMicroTile, kMicroTile);
-        dim3 grid(num_micro_tiles);
         if (gaussians.mip_filter) {
-            raster_forward_rgb_fast_kernel<true, false><<<grid, block, 0, stream>>>(
-                cam, visible_count, num_tiles_x, tile_order, tile_ranges, vals_out, precomp_splats, out);
+            launch_fwd_rgb_fast<true>(
+                num_micro_tiles, stream, cam, visible_count, num_tiles_x,
+                tile_order, tile_ranges, vals_out, precomp_splats, out);
         } else {
-            raster_forward_rgb_fast_kernel<false, false><<<grid, block, 0, stream>>>(
-                cam, visible_count, num_tiles_x, tile_order, tile_ranges, vals_out, precomp_splats, out);
+            launch_fwd_rgb_fast<false>(
+                num_micro_tiles, stream, cam, visible_count, num_tiles_x,
+                tile_order, tile_ranges, vals_out, precomp_splats, out);
         }
     } else {
         auto launch_main = [&](auto has_n, auto has_m, auto has_sk) {
@@ -2189,6 +2417,7 @@ bool rasterize_forward(
         saved_for_bwd->visible_count = visible_count;
         saved_for_bwd->num_intersections = num_intersections;
         saved_for_bwd->vis_gids = vis_gids;
+        saved_for_bwd->mip_filter = gaussians.mip_filter;
     }
     return true;
 }

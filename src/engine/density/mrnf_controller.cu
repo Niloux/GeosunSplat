@@ -100,6 +100,7 @@ __global__ void compute_capsule_d10_kernel(
     int num_points,
     float r_max,
     const float* __restrict__ init_means,
+    const uint8_t* __restrict__ init_free_mask,
     float* __restrict__ capsule_segs) {
   constexpr int kK = 10;
   __shared__ float s_top[256][kK];
@@ -129,9 +130,11 @@ __global__ void compute_capsule_d10_kernel(
   for (int k = 0; k < kK; ++k) top[k] = d2_cut;
 
   for (int p = tid; p < num_points; p += 256) {
+    if (init_free_mask != nullptr && init_free_mask[p] != 0u) continue;
     const float px = init_means[p * 3 + 0];
     const float py = init_means[p * 3 + 1];
     const float pz = init_means[p * 3 + 2];
+    if (!isfinite(px) || !isfinite(py) || !isfinite(pz)) continue;
     if (px < min_x || px > max_x || py < min_y || py > max_y || pz < min_z || pz > max_z) continue;
     const float d2 = dist_sq_point_segment(px, py, pz, ax, ay, az, bx, by, bz);
     if (d2 < top[kK - 1]) {
@@ -693,28 +696,39 @@ __global__ void smooth_cov_split_kernel(
       expf(clampf(ls[1], -12.0f, 6.0f)),
       expf(clampf(ls[2], -12.0f, 6.0f))};
   const float s_max = fmaxf(s[0], fmaxf(s[1], s[2]));
-  const float inv_smax2 = 1.0f / fmaxf(s_max * s_max, 1e-16f);
 
   constexpr float kInvSqrt2 = 0.7071067811865475f;
   float k_max = kInvSqrt2;
   if (max_screen_share_accum != nullptr && max_screen_share > 0.0f) {
     const float share = max_screen_share_accum[p];
     if (share > max_screen_share) {
-      k_max = clampf(max_screen_share / share, 0.35f, kInvSqrt2);
+      // Floor at 0.50 so single-axis oversize split stays <= 2:1 aspect and never creates islands.
+      k_max = clampf(max_screen_share / share, 0.50f, kInvSqrt2);
     }
   }
 
-  float kj[3];
-  float new_ls[3];
   const uint32_t h = hash_u32(uint32_t(p) * 747796405u ^ (uint32_t(iter) * 2891336453u) ^ 0x517CC1B7u);
-  const float signs[3] = {1.0f, (h & 1u) ? 1.0f : -1.0f, (h & 2u) ? 1.0f : -1.0f};
-  float dl[3];
+  // Strictly single-axis Rank-1 split along the longest principal axis (with deterministic
+  // hash tie-breaking for isotropic / coplanar disk ties within 2% of s_max).
+  int tied[3];
+  int n_tied = 0;
+  const float tie_thresh = 0.98f * s_max;
   for (int d = 0; d < 3; ++d) {
-    const float rj = (s[d] * s[d]) * inv_smax2;
-    kj[d] = clampf(1.0f - rj * (1.0f - k_max), 0.1f, 1.0f);
-    new_ls[d] = clampf(ls[d] + logf(kj[d]), -12.0f, 6.0f);
-    dl[d] = signs[d] * sqrtf(fmaxf(1.0f - kj[d] * kj[d], 0.0f)) * s[d];
+    if (s[d] >= tie_thresh) {
+      tied[n_tied++] = d;
+    }
   }
+  const int d_split = (n_tied > 1) ? tied[h % uint32_t(n_tied)] : tied[0];
+
+  float new_ls[3] = {ls[0], ls[1], ls[2]};
+  float dl[3] = {0.0f, 0.0f, 0.0f};
+  const float s_child = k_max * s[d_split];
+  new_ls[d_split] = clampf(ls[d_split] + logf(k_max), -12.0f, 6.0f);
+  // Exact 2nd-moment match dl = sqrt(1 - k^2) * s_parent for k = 1/sqrt(2), clamped to
+  // <= s_child so two children remain strictly unimodal at the parent center (density >= exp(-0.5)).
+  const float dl_exact = sqrtf(fmaxf(1.0f - k_max * k_max, 0.0f)) * s[d_split];
+  const float dl_mag = fminf(dl_exact, s_child);
+  dl[d_split] = (((h >> 2u) & 1u) ? 1.0f : -1.0f) * dl_mag;
 
   float qw = quats[p * 4 + 0];
   float qx = quats[p * 4 + 1];
@@ -925,10 +939,13 @@ __global__ void compute_active_aabb_kernel(
   int lmax[3] = {int(0x80000000), int(0x80000000), int(0x80000000)};
 
   if (i < count && (!free_mask || free_mask[i] == 0u)) {
-    for (int d = 0; d < 3; ++d) {
-      const int enc = float_to_ordered_int(means[i * 3 + d]);
-      lmin[d] = enc;
-      lmax[d] = enc;
+    const float mx = means[i * 3 + 0];
+    const float my = means[i * 3 + 1];
+    const float mz = means[i * 3 + 2];
+    if (isfinite(mx) && isfinite(my) && isfinite(mz)) {
+      lmin[0] = lmax[0] = float_to_ordered_int(mx);
+      lmin[1] = lmax[1] = float_to_ordered_int(my);
+      lmin[2] = lmax[2] = float_to_ordered_int(mz);
     }
   }
   for (int d = 0; d < 3; ++d) {
@@ -1048,7 +1065,9 @@ void MrnfController::init(
     const std::vector<float>& camera_centers_xyz,
     const float* init_means_dev,
     float max_capsule_radius_m,
-    cudaStream_t stream) {
+    cudaStream_t stream,
+    const uint8_t* init_free_mask_dev,
+    int init_means_count) {
   target_cap_ = std::max(max_cap, 1);
   capacity_ = std::max(target_cap_, std::max(initial_count, 1));
   num_views_ = std::max(num_views, 1);
@@ -1107,9 +1126,10 @@ void MrnfController::init(
   num_capsule_chunks_ = (num_capsules_ + kCapsuleChunk - 1) / kCapsuleChunk;
   if (num_capsules_ > 0) {
     capsule_segs_.upload(h_segs, stream);
-    if (init_means_dev != nullptr && initial_count > 0 && r_max > 0.0f) {
+    const int d10_count = (init_means_count >= 0) ? init_means_count : initial_count;
+    if (init_means_dev != nullptr && d10_count > 0 && r_max > 0.0f) {
       compute_capsule_d10_kernel<<<num_capsules_, 256, 0, stream>>>(
-          num_capsules_, initial_count, r_max, init_means_dev, capsule_segs_.data());
+          num_capsules_, d10_count, r_max, init_means_dev, init_free_mask_dev, capsule_segs_.data());
       GSPLAT_CUDA_CHECK(cudaGetLastError());
     }
     std::vector<float> h_aabbs(size_t(num_capsule_chunks_) * 6);
@@ -1627,6 +1647,7 @@ MrnfRefineStats MrnfController::refine(
   zero_f32(model.blend_peak_accum);
 
   GSPLAT_CUDA_CHECK(cudaGetLastError());
+  release_transient_scratch(stream);
   return stats;
 }
 
@@ -1820,6 +1841,7 @@ int MrnfController::morton_reorder(
   model.count = active_count;
   out_new_to_old.resize(active_count, stream);
   GSPLAT_CUDA_CHECK(cudaGetLastError());
+  release_transient_scratch(stream);
   return active_count;
 }
 
@@ -1869,6 +1891,32 @@ void MrnfController::download_trans_frac(std::vector<float>& out, int count, cud
         out.data(), trans_frac_ema_.data(), size_t(n) * sizeof(float), cudaMemcpyDeviceToHost, stream));
     GSPLAT_CUDA_CHECK(cudaStreamSynchronize(stream));
   }
+}
+
+void MrnfController::release_transient_scratch(cudaStream_t stream) {
+  GSPLAT_CUDA_CHECK(cudaStreamSynchronize(stream));
+  view_err_.free();
+  need_scores_.free();
+  keys_in_.free();
+  keys_out_.free();
+  idx_in_.free();
+  idx_out_.free();
+  inside_flags_.free();
+  flag_a_.free();
+  flag_b_.free();
+  sel_a_.free();
+  sel_b_.free();
+  free_slots_.free();
+  parents_.free();
+  targets_.free();
+  is_parent_flag_.free();
+  cub_tmp_.free();
+  morton_keys_in_.free();
+  morton_keys_out_.free();
+  gather_f32_.free();
+  gather_u8_.free();
+  gather_i32_.free();
+  gather_u32_.free();
 }
 
 }  // namespace geosun::splat

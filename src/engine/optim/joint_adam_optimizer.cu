@@ -10,8 +10,26 @@
 namespace geosun::splat {
 namespace {
 
+constexpr float kSbSoftplusBeta = 6.9314718f;  // 10 * ln(2)
+
 __device__ __forceinline__ float clampf(float x, float lo, float hi) {
   return fminf(fmaxf(x, lo), hi);
+}
+
+__device__ __forceinline__ float sb_softplus_opt(float x, float& out_deriv) {
+  const float bx = kSbSoftplusBeta * x;
+  if (bx > 20.0f) {
+    out_deriv = 1.0f;
+    return x;
+  }
+  if (bx < -20.0f) {
+    const float e = expf(bx);
+    out_deriv = e;
+    return e / kSbSoftplusBeta;
+  }
+  const float e = expf(bx);
+  out_deriv = e / (1.0f + e);
+  return log1pf(e) / kSbSoftplusBeta;
 }
 
 __device__ __forceinline__ bool point_in_cropbox(
@@ -70,6 +88,7 @@ __global__ void fused_sparse_adam_step_kernel(
     const uint8_t* __restrict__ splat_touched,
     const float* __restrict__ max_screen_share_accum,
     const float* __restrict__ frame_screen_share,
+    const float* __restrict__ frame_blend_weight,
     uint32_t* __restrict__ splat_steps,
     uint32_t* __restrict__ rendered_count_accum,
     float* __restrict__ means,  const float* __restrict__ v_means,  float* __restrict__ mm, float* __restrict__ vm,
@@ -221,27 +240,67 @@ __global__ void fused_sparse_adam_step_kernel(
   }
 
   // 6. Spherical Beta lobes with layered LR (rgb: 1x, theta/phi: 5x, beta: 2x)
+  //    + fused post-step color/chroma decay directly in registers (avoids separate vis_gids pass).
   if (update_sb && sb_dim > 0 && sb && msb && vsb) {
     const float min_b = fmaxf(-4.0f, cfg.sb_min_beta);
+    const bool apply_sb_decay =
+        (cfg.sb_color_decay > 0.0f || cfg.sb_chroma_decay > 0.0f) &&
+        (frame_blend_weight == nullptr || frame_blend_weight[i] > 0.0f);
     const size_t base = size_t(i) * size_t(sb_dim);
-    for (int d = 0; d < sb_dim; ++d) {
-      const int field = d % 6;
-      float lr_sb = cfg.sb_lr * late_lr_factor * lr_mult;
-      if (field == 3 || field == 4) {
-        lr_sb *= cfg.sb_dir_lr_mult;
-      } else if (field == 5) {
-        lr_sb *= cfg.sb_beta_lr_mult;
+    const int n_lobes = sb_dim / 6;
+    const float lr_rgb = cfg.sb_lr * late_lr_factor * lr_mult;
+    const float lr_dir = lr_rgb * cfg.sb_dir_lr_mult;
+    const float lr_beta = lr_rgb * cfg.sb_beta_lr_mult;
+    for (int l = 0; l < n_lobes; ++l) {
+      const size_t off = base + size_t(l) * 6u;
+      float rgb[3];
+#pragma unroll
+      for (int c = 0; c < 3; ++c) {
+        float val = sb[off + c];
+        const float g = v_sb ? v_sb[off + c] : 0.0f;
+        fp32_adam_update(val, g, msb[off + c], vsb[off + c],
+                         lr_rgb, cfg.beta1, cfg.beta2, cfg.eps, inv_bc1, inv_bc2);
+        rgb[c] = clampf(val, -0.75f, 1.25f);
       }
-      float val = sb[base + d];
-      const float g = v_sb ? v_sb[base + d] : 0.0f;
-      fp32_adam_update(val, g, msb[base + d], vsb[base + d],
-                       lr_sb, cfg.beta1, cfg.beta2, cfg.eps, inv_bc1, inv_bc2);
-      if (field < 3) {
-        val = clampf(val, -0.75f, 1.25f);
-      } else if (field == 5) {
-        val = clampf(val, min_b, 4.0f);
+#pragma unroll
+      for (int d = 3; d < 5; ++d) {
+        float val = sb[off + d];
+        const float g = v_sb ? v_sb[off + d] : 0.0f;
+        fp32_adam_update(val, g, msb[off + d], vsb[off + d],
+                         lr_dir, cfg.beta1, cfg.beta2, cfg.eps, inv_bc1, inv_bc2);
+        sb[off + d] = val;
       }
-      sb[base + d] = val;
+      float beta = sb[off + 5];
+      {
+        const float g = v_sb ? v_sb[off + 5] : 0.0f;
+        fp32_adam_update(beta, g, msb[off + 5], vsb[off + 5],
+                         lr_beta, cfg.beta1, cfg.beta2, cfg.eps, inv_bc1, inv_bc2);
+        beta = clampf(beta, min_b, 4.0f);
+      }
+      if (apply_sb_decay) {
+        float da[3], amp[3];
+#pragma unroll
+        for (int c = 0; c < 3; ++c) {
+          amp[c] = sb_softplus_opt(rgb[c], da[c]);
+        }
+        float dev[3] = {0.0f, 0.0f, 0.0f};
+        if (cfg.sb_chroma_decay > 0.0f) {
+          dev[0] = (2.0f * amp[0] - amp[1] - amp[2]) * (1.0f / 3.0f);
+          dev[1] = (2.0f * amp[1] - amp[0] - amp[2]) * (1.0f / 3.0f);
+          dev[2] = (2.0f * amp[2] - amp[0] - amp[1]) * (1.0f / 3.0f);
+        }
+        const float eff_color_decay =
+            cfg.sb_color_decay * fmaxf(expf(-0.5f * fmaxf(beta, 0.0f)), 0.25f);
+#pragma unroll
+        for (int c = 0; c < 3; ++c) {
+          rgb[c] = clampf(rgb[c] - (eff_color_decay + cfg.sb_chroma_decay * dev[c]) * da[c],
+                          -0.75f, 1.25f);
+        }
+      }
+      sb[off + 0] = rgb[0];
+      sb[off + 1] = rgb[1];
+      sb[off + 2] = rgb[2];
+      sb[off + 5] = beta;
     }
   }
 }
@@ -406,6 +465,7 @@ void JointAdamOptimizer::step(
       cfg, in.scene_scale,
       in.cam_pos[0], in.cam_pos[1], in.cam_pos[2], in.cropbox,
       in.vis_gids, in.free_mask, in.splat_touched, in.max_screen_share_accum, in.frame_screen_share,
+      in.frame_blend_weight,
       splat_steps_.data(), in.rendered_count_accum,
       in.means, in.v_means, m_means_.m.data(), m_means_.v.data(),
       in.quats, in.v_quats, m_quats_.m.data(), m_quats_.v.data(),
@@ -429,7 +489,8 @@ void JointAdamOptimizer::reset_slots(const int* slot_indices, int num_slots, cud
   GSPLAT_CUDA_CHECK(cudaGetLastError());
 }
 
-void JointAdamOptimizer::permute_state(const int* new_to_old, int new_count, cudaStream_t stream) {
+void JointAdamOptimizer::permute_state(
+    const int* new_to_old, int new_count, cudaStream_t stream, raster::ScratchAllocator scratch) {
   if (new_count < 0) return;
   if (new_count == 0) {
     splat_steps_.zero(stream);
@@ -444,11 +505,51 @@ void JointAdamOptimizer::permute_state(const int* new_to_old, int new_count, cud
   if (!new_to_old) return;
   ensure_capacity(new_count, stream);
 
-  tmp_steps_.resize(new_count, stream);
+  const int max_dim = std::max({3, 4, (num_sb_lobes_ > 0) ? (num_sb_lobes_ * 6) : 0});
+  const size_t max_elems = size_t(new_count) * size_t(max_dim);
+
+  // Use caller's PhaseArena scratch when available (zero permanent VRAM & zero sync);
+  // otherwise allocate transient buffers and sync before releasing them.
+  uint32_t* tmp_steps_ptr = nullptr;
+  float* tmp_m_ptr = nullptr;
+  float* tmp_v_ptr = nullptr;
+  GpuBuffer<uint32_t> owned_steps;
+  GpuBuffer<float> owned_m;
+  GpuBuffer<float> owned_v;
+  bool needs_sync_release = false;
+
+  if (scratch.allocate != nullptr) {
+    tmp_steps_ptr = static_cast<uint32_t*>(
+        scratch.allocate(scratch.ctx, size_t(new_count) * sizeof(uint32_t), 256));
+    if (tmp_steps_ptr != nullptr) {
+      tmp_m_ptr = static_cast<float*>(
+          scratch.allocate(scratch.ctx, max_elems * sizeof(float), 256));
+    }
+    if (tmp_m_ptr != nullptr) {
+      tmp_v_ptr = static_cast<float*>(
+          scratch.allocate(scratch.ctx, max_elems * sizeof(float), 256));
+    }
+  }
+  if (!tmp_steps_ptr) {
+    owned_steps.resize(size_t(new_count), stream);
+    tmp_steps_ptr = owned_steps.data();
+    needs_sync_release = true;
+  }
+  if (!tmp_m_ptr) {
+    owned_m.resize(max_elems, stream);
+    tmp_m_ptr = owned_m.data();
+    needs_sync_release = true;
+  }
+  if (!tmp_v_ptr) {
+    owned_v.resize(max_elems, stream);
+    tmp_v_ptr = owned_v.data();
+    needs_sync_release = true;
+  }
+
   permute_steps_kernel<<<(new_count + 255) / 256, 256, 0, stream>>>(
-      new_count, new_to_old, splat_steps_.data(), tmp_steps_.data());
+      new_count, new_to_old, splat_steps_.data(), tmp_steps_ptr);
   GSPLAT_CUDA_CHECK(cudaMemcpyAsync(
-      splat_steps_.data(), tmp_steps_.data(), size_t(new_count) * sizeof(uint32_t),
+      splat_steps_.data(), tmp_steps_ptr, size_t(new_count) * sizeof(uint32_t),
       cudaMemcpyDeviceToDevice, stream));
   if (capacity_ > new_count) {
     GSPLAT_CUDA_CHECK(cudaMemsetAsync(
@@ -458,16 +559,14 @@ void JointAdamOptimizer::permute_state(const int* new_to_old, int new_count, cud
   auto permute_pair = [&](MomentPair& mp) {
     if (mp.dim <= 0) return;
     const size_t active_elems = size_t(new_count) * size_t(mp.dim);
-    tmp_perm_m_.resize(active_elems, stream);
-    tmp_perm_v_.resize(active_elems, stream);
     const int grid = int((active_elems + 255) / 256);
     permute_fp32_pair_kernel<<<grid, 256, 0, stream>>>(
         new_count, mp.dim, new_to_old,
-        mp.m.data(), mp.v.data(), tmp_perm_m_.data(), tmp_perm_v_.data());
+        mp.m.data(), mp.v.data(), tmp_m_ptr, tmp_v_ptr);
     GSPLAT_CUDA_CHECK(cudaMemcpyAsync(
-        mp.m.data(), tmp_perm_m_.data(), active_elems * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+        mp.m.data(), tmp_m_ptr, active_elems * sizeof(float), cudaMemcpyDeviceToDevice, stream));
     GSPLAT_CUDA_CHECK(cudaMemcpyAsync(
-        mp.v.data(), tmp_perm_v_.data(), active_elems * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+        mp.v.data(), tmp_v_ptr, active_elems * sizeof(float), cudaMemcpyDeviceToDevice, stream));
     mp.zero_tail(new_count, capacity_, stream);
   };
 
@@ -478,6 +577,9 @@ void JointAdamOptimizer::permute_state(const int* new_to_old, int new_count, cud
   permute_pair(m_sh0_);
   permute_pair(m_sb_);
   GSPLAT_CUDA_CHECK(cudaGetLastError());
+  if (needs_sync_release) {
+    GSPLAT_CUDA_CHECK(cudaStreamSynchronize(stream));
+  }
 }
 
 void JointAdamOptimizer::download_steps(std::vector<uint32_t>& out, int count, cudaStream_t stream) const {

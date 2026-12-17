@@ -106,7 +106,9 @@ class MrnfController {
             const std::vector<float>& camera_centers_xyz,
             const float* init_means_dev = nullptr,
             float max_capsule_radius_m = 0.15f,
-            cudaStream_t stream = nullptr);
+            cudaStream_t stream = nullptr,
+            const uint8_t* init_free_mask_dev = nullptr,
+            int init_means_count = -1);
 
   // Executes one Anchored-MRNF v2 cycle according to `mode`.
   MrnfRefineStats refine(int iter,
@@ -144,6 +146,9 @@ class MrnfController {
   void download_peak_importance(std::vector<float>& out, int count, cudaStream_t stream = nullptr) const;
   void download_birth_iters(std::vector<int32_t>& out, int count, cudaStream_t stream = nullptr) const;
   void download_trans_frac(std::vector<float>& out, int count, cudaStream_t stream = nullptr) const;
+
+  // Frees O(N) transient refine/morton scratch (~101 B/splat) after synchronizing stream.
+  void release_transient_scratch(cudaStream_t stream = nullptr);
 
  private:
   int target_cap_ = 0;

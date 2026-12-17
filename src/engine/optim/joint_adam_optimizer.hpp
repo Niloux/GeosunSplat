@@ -2,6 +2,7 @@
 #pragma once
 
 #include "base/gpu_buffer.hpp"
+#include "engine/raster/raster_api.hpp"
 #include "io/checkpoint_state.hpp"
 #include "model/types.hpp"
 
@@ -27,6 +28,9 @@ struct OptimizerConfig {
   float sb_beta_lr_mult = 2.0f;
   int sb_start_iter = 300;
   float sb_min_beta = 0.25f;
+  // Optional fused post-step SB color/chroma decay (0.0f disables for isolated tests)
+  float sb_color_decay = 0.0f;
+  float sb_chroma_decay = 0.0f;
   int grow_until_iter = 27500;
   float late_lr_anneal = 0.3f;
 
@@ -65,6 +69,7 @@ struct OptimizerStepInput {
   const uint8_t* free_mask = nullptr;               // [N]
   const float* max_screen_share_accum = nullptr;    // [N], optional
   const float* frame_screen_share = nullptr;        // [N], current frame screen share
+  const float* frame_blend_weight = nullptr;        // [N], optional visibility gate for fused SB decay
   const uint8_t* splat_touched = nullptr;           // [N], optional visibility mask for fast early-exit
   const int32_t* vis_gids = nullptr;                // [vis_count], optional compact sparse visible list
   int vis_count = 0;
@@ -93,7 +98,12 @@ class JointAdamOptimizer {
 
   // Reorders optimizer state to match Morton Z-order permutation new_to_old[new_idx] = old_idx
   // and explicitly zeroes freed tail slots [new_count .. capacity_).
-  void permute_state(const int* new_to_old, int new_count, cudaStream_t stream = nullptr);
+  // When `scratch` is supplied (e.g. PhaseArena after reset), reuses transient arena memory
+  // without holding permanent ~100 B/splat scratch buffers.
+  void permute_state(const int* new_to_old,
+                     int new_count,
+                     cudaStream_t stream = nullptr,
+                     raster::ScratchAllocator scratch = {});
 
   int capacity() const noexcept { return capacity_; }
   int num_sb_lobes() const noexcept { return num_sb_lobes_; }
@@ -116,9 +126,6 @@ class JointAdamOptimizer {
   int capacity_ = 0;
   int num_sb_lobes_ = 2;
   GpuBuffer<uint32_t> splat_steps_;  // [cap]
-  GpuBuffer<uint32_t> tmp_steps_;
-  GpuBuffer<float> tmp_perm_m_;
-  GpuBuffer<float> tmp_perm_v_;
 
   MomentPair m_means_;
   MomentPair m_quats_;

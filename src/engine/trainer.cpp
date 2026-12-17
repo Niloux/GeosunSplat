@@ -38,6 +38,9 @@ raster::CameraViewPod build_raster_cam(const CameraFrameMeta& meta, int w, int h
   cam.cx = meta.cx * sx;
   cam.cy = meta.cy * sy;
   std::memcpy(cam.dist, meta.dist, sizeof(cam.dist));
+  cam.max_theta = (cam.model_id == 5)
+                      ? raster::compute_fisheye_max_theta(cam.dist)
+                      : 3.14159265358979323846f;
   std::memcpy(cam.R_w2c, meta.R_w2c, sizeof(cam.R_w2c));
   std::memcpy(cam.t_w2c, meta.t_w2c, sizeof(cam.t_w2c));
   cam.has_rolling_shutter = meta.has_rolling_shutter;
@@ -55,7 +58,8 @@ Status Trainer::init(
     std::vector<CameraFrameMeta> frames,
     GaussianModel initial_model,
     bool locked_closed_black,
-    cudaStream_t stream) {
+    cudaStream_t stream,
+    const std::vector<float>* reference_las_xyz) {
   if (auto st = validate_train_config(cfg); !st) {
     return st;
   }
@@ -207,26 +211,51 @@ Status Trainer::init(
   app_cfg.auto_lr = true;
   app_cfg.num_train_views = int(train_indices_.size());
   app_cfg.reference_lr = cfg_.exposure_lr;
-  float min_d_light = 1e9f;
-  float max_d_light = 0.0f;
+  // Use robust p5 / p95 quantiles across training frames so single-frame outliers
+  // (e.g. 0.05 m near floor or 56 m far leak) never collapse CameraLightGrid depth slices.
+  std::vector<float> valid_d_mins;
+  std::vector<float> valid_d_maxs;
+  valid_d_mins.reserve(train_indices_.size());
+  valid_d_maxs.reserve(train_indices_.size());
   for (uint32_t idx : train_indices_) {
     const auto& f = frames_[idx];
-    if (f.depth_min_m > 0.0f && f.depth_max_m > f.depth_min_m) {
-      min_d_light = std::min(min_d_light, f.depth_min_m);
-      max_d_light = std::max(max_d_light, f.depth_max_m);
+    if (f.depth_min_m > 0.0f && f.depth_max_m > f.depth_min_m &&
+        std::isfinite(f.depth_min_m) && std::isfinite(f.depth_max_m)) {
+      valid_d_mins.push_back(f.depth_min_m);
+      valid_d_maxs.push_back(f.depth_max_m);
     }
   }
-  if (max_d_light > min_d_light && min_d_light < 1e8f) {
-    app_cfg.d_min_light = std::clamp(min_d_light, 0.05f, 1.0f);
-    app_cfg.d_max_light = std::max(max_d_light, 10.0f);
+  if (!valid_d_mins.empty()) {
+    auto quantile_of = [](std::vector<float>& v, float q) -> float {
+      const size_t k = std::min(v.size() - 1, size_t(std::floor(q * float(v.size() - 1))));
+      std::nth_element(v.begin(), v.begin() + ptrdiff_t(k), v.end());
+      return v[k];
+    };
+    const float q05_min = quantile_of(valid_d_mins, 0.05f);
+    const float q95_max = quantile_of(valid_d_maxs, 0.95f);
+    app_cfg.d_min_light = std::clamp(q05_min, 0.25f, 2.0f);
+    app_cfg.d_max_light = std::max(q95_max, std::max(10.0f, app_cfg.d_min_light * 4.0f));
   }
   appearance_.init(int(frames_.size()), int(camera_to_lens_.size()), app_cfg, active_stream, &train_frame_mask);
 
-  surfel_prior_.init_from_points(
-      model_.means.data(), int(model_.count()), max_cap, 0.25f, active_stream);
-  optimizer_.init(max_cap, model_.num_sb_lobes, active_stream);
-  mrnf_.init(max_cap, int(model_.count()), int(train_indices_.size()),
-             cam_centers_xyz, model_.means.data(), 0.15f, active_stream);
+  if (reference_las_xyz != nullptr && reference_las_xyz->size() >= 3) {
+    const int ref_n = int(reference_las_xyz->size() / 3);
+    GpuBuffer<float> ref_pts_gpu;
+    ref_pts_gpu.upload(*reference_las_xyz, active_stream);
+    surfel_prior_.init_from_reference_points(
+        model_.means.data(), int(model_.count()), max_cap, model_.free_mask.data(),
+        ref_pts_gpu.data(), ref_n, 0.25f, active_stream);
+    optimizer_.init(max_cap, model_.num_sb_lobes, active_stream);
+    mrnf_.init(max_cap, int(model_.count()), int(train_indices_.size()),
+               cam_centers_xyz, ref_pts_gpu.data(), 0.15f, active_stream, nullptr, ref_n);
+    GSPLAT_CUDA_CHECK(cudaStreamSynchronize(active_stream));
+  } else {
+    surfel_prior_.init_from_points(
+        model_.means.data(), int(model_.count()), max_cap, 0.25f, active_stream, model_.free_mask.data());
+    optimizer_.init(max_cap, model_.num_sb_lobes, active_stream);
+    mrnf_.init(max_cap, int(model_.count()), int(train_indices_.size()),
+               cam_centers_xyz, model_.means.data(), 0.15f, active_stream, model_.free_mask.data());
+  }
 
   ensure_splat_buffers(max_cap, active_stream);
 
@@ -961,6 +990,7 @@ Result<TrainStepMetrics> Trainer::step_frame(
   app_in.depth_u16 = batch.depth_u16;
   app_in.sup_width = batch.sup_w;
   app_in.sup_height = batch.sup_h;
+  app_in.mask_band = cfg_.use_mask ? batch.mask_band : nullptr;
 
   AppearanceForwardOutput app_out{};
   app_out.corrected_rgb = corrected_rgb_.data();
@@ -1147,7 +1177,7 @@ Result<TrainStepMetrics> Trainer::step_frame(
   rgout.frame_marginal_sens = frame_marginal_sens_.data();
   rgout.frame_transition_weight = frame_transition_weight_.data();
   rgout.frame_fg_weight = frame_fg_weight_.data();
-  rgout.splat_weight_accum = splat_weight_accum_.data();
+  rgout.splat_weight_accum = nullptr;  // Folded from frame_blend_weight in post-step update (eliminates dual bwd atomicAdd)
   rgout.frame_blend_weight = frame_blend_weight_.data();
   rgout.behind_distrust_accum = behind_distrust_accum_.data();
   rgout.front_confirm_accum = front_confirm_accum_.data();
@@ -1245,6 +1275,7 @@ Result<TrainStepMetrics> Trainer::step_frame(
   TrainStepMetrics metrics{};
   metrics.iter = iter;
   metrics.active_splats = n_splats;
+  bool did_morton = false;
 
   {
     // Lock model_access_mutex_ only during in-place writes and topology updates;
@@ -1263,6 +1294,8 @@ Result<TrainStepMetrics> Trainer::step_frame(
       opt_cfg.sb_lr = cfg_.sb_params_lr;
       opt_cfg.sb_start_iter = cfg_.sb_start_iter;
       opt_cfg.sb_min_beta = cfg_.sb_min_beta;
+      opt_cfg.sb_color_decay = use_sb_now ? (cfg_.sb_params_lr * cfg_.sb_color_reg) : 0.0f;
+      opt_cfg.sb_chroma_decay = use_sb_now ? (cfg_.sb_params_lr * cfg_.sb_chroma_reg) : 0.0f;
       opt_cfg.grow_until_iter = cfg_.grow_until_iter;
       opt_cfg.max_screen_share = cfg_.max_screen_share;
       opt_cfg.cropbox_lr_scale = cfg_.cropbox_lr_scale;
@@ -1290,22 +1323,13 @@ Result<TrainStepMetrics> Trainer::step_frame(
       opt_in.free_mask = model_.free_mask.data();
       opt_in.max_screen_share_accum = max_screen_share_accum_.data();
       opt_in.frame_screen_share = frame_screen_share_.data();
+      opt_in.frame_blend_weight = frame_blend_weight_.data();
       opt_in.splat_touched = splat_touched_.data();
       opt_in.vis_gids = saved.vis_gids;
       opt_in.vis_count = saved.visible_count;
       opt_in.rendered_count_accum = rendered_count_accum_.data();
       optimizer_.step(opt_cfg, opt_in, stream);
       GSPLAT_CUDA_CHECK(cudaGetLastError());
-
-      if (use_sb_now) {
-        launch_sb_post_step_decay(
-            n_splats, model_.num_sb_lobes, iter, cfg_.sb_start_iter,
-            cfg_.sb_params_lr * cfg_.sb_color_reg,
-            cfg_.sb_params_lr * cfg_.sb_chroma_reg,
-            saved.vis_gids, saved.visible_count,
-            model_.free_mask.data(), frame_blend_weight_.data(),
-            model_.sb_lobes.data(), stream);
-      }
 
       PostStepDensityConfig pcfg{};
       pcfg.iter = iter;
@@ -1330,6 +1354,7 @@ Result<TrainStepMetrics> Trainer::step_frame(
       pbuf.frame_splat_error = frame_splat_error_.data();
       pbuf.frame_marginal_sens = frame_marginal_sens_.data();
       pbuf.frame_transition_weight = frame_transition_weight_.data();
+      pbuf.splat_weight_accum = splat_weight_accum_.data();
       pbuf.splat_error_accum = splat_error_accum_.data();
       pbuf.error_view_count_accum = error_view_count_accum_.data();
       pbuf.marginal_sens_accum = marginal_sens_accum_.data();
@@ -1413,7 +1438,10 @@ Result<TrainStepMetrics> Trainer::step_frame(
         optimizer_.reset_slots(mrnf_reset_slots_.data(), int(mrnf_reset_slots_.size()), stream);
       }
       if (!mrnf_surfel_gather_.empty()) {
-        surfel_prior_.gather_from_indices(mrnf_surfel_gather_.data(), int(mrnf_surfel_gather_.size()), stream);
+        arena_.reset();
+        surfel_prior_.gather_from_indices(
+            mrnf_surfel_gather_.data(), int(mrnf_surfel_gather_.size()),
+            stream, arena_.as_scratch_allocator());
       }
       metrics.refined = true;
       metrics.active_splats = rstats.active_count;
@@ -1455,9 +1483,14 @@ Result<TrainStepMetrics> Trainer::step_frame(
       }
       model_.resize(size_t(new_active), stream);
       if (new_active > 0 && !mrnf_new_to_old_.empty()) {
-        optimizer_.permute_state(mrnf_new_to_old_.data(), new_active, stream);
-        surfel_prior_.gather_from_indices(mrnf_new_to_old_.data(), new_active, stream);
+        arena_.reset();
+        optimizer_.permute_state(
+            mrnf_new_to_old_.data(), new_active, stream, arena_.as_scratch_allocator());
+        arena_.reset();
+        surfel_prior_.gather_from_indices(
+            mrnf_new_to_old_.data(), new_active, stream, arena_.as_scratch_allocator());
       }
+      did_morton = true;
       metrics.reordered = true;
       metrics.active_splats = new_active;
     }
@@ -1466,10 +1499,12 @@ Result<TrainStepMetrics> Trainer::step_frame(
   }
   maybe_publish_viewer_snapshot(iter, stream);
 
-  if (iter > 0 && (iter % 250 == 0)) {
+  if (did_morton ||
+      (cfg_.morton_reorder_interval == 0 && iter > 0 && (iter % 1000 == 0) &&
+       arena_.mapped_bytes() > size_t(512) * 1024 * 1024)) {
     GSPLAT_CUDA_CHECK(cudaStreamSynchronize(stream));
     arena_.reset();
-    arena_.trim_excess(size_t(128) * 1024 * 1024);
+    arena_.trim_excess(size_t(512) * 1024 * 1024);
   }
 
   if (do_profile) {
@@ -1867,11 +1902,17 @@ int Trainer::apply_cropbox_roi(cudaStream_t stream) {
   GSPLAT_CUDA_CHECK(cudaGetLastError());
   model_.resize(size_t(new_active), active_stream);
   if (new_active > 0 && !mrnf_new_to_old_.empty()) {
-    optimizer_.permute_state(mrnf_new_to_old_.data(), new_active, active_stream);
-    surfel_prior_.gather_from_indices(mrnf_new_to_old_.data(), new_active, active_stream);
+    arena_.reset();
+    optimizer_.permute_state(
+        mrnf_new_to_old_.data(), new_active, active_stream, arena_.as_scratch_allocator());
+    arena_.reset();
+    surfel_prior_.gather_from_indices(
+        mrnf_new_to_old_.data(), new_active, active_stream, arena_.as_scratch_allocator());
   }
   record_params_ready(active_stream);
   GSPLAT_CUDA_CHECK(cudaStreamSynchronize(active_stream));
+  arena_.reset();
+  arena_.trim_excess(size_t(512) * 1024 * 1024);
   release_viewer_snapshot_buffers();
   geosun::splat::log::info(
       "[MRNF CropROI] active: {} -> {} (removed {} outside cropbox)",

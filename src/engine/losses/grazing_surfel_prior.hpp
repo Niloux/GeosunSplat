@@ -2,6 +2,7 @@
 #pragma once
 
 #include "base/gpu_buffer.hpp"
+#include "engine/raster/raster_api.hpp"
 #include "model/types.hpp"
 
 #include <cuda_runtime.h>
@@ -97,16 +98,33 @@ class GrazingSurfelPrior {
   ~GrazingSurfelPrior() = default;
 
   // Builds 0.25 m planar LAS surfel anchors & normals from initial points on GPU.
+  // Optional free_mask (1=dead/free) excludes inactive slots from both queries and neighbor PCA.
   void init_from_points(const float* means,
                         int count,
                         int capacity,
                         float radius_m = 0.25f,
-                        cudaStream_t stream = nullptr);
+                        cudaStream_t stream = nullptr,
+                        const uint8_t* free_mask = nullptr);
+
+  // Builds planar surfel anchors & normals for `query_means[0..query_count)` against an
+  // immutable reference point cloud `ref_means[0..ref_count)` (e.g., original LAS on resume).
+  void init_from_reference_points(const float* query_means,
+                                  int query_count,
+                                  int capacity,
+                                  const uint8_t* query_free_mask,
+                                  const float* ref_means,
+                                  int ref_count,
+                                  float radius_m = 0.25f,
+                                  cudaStream_t stream = nullptr);
 
   void ensure_capacity(int capacity, cudaStream_t stream = nullptr);
 
   // Permutes or copies surfel anchors & view memory when MrnfController reorders/splits splats.
-  void gather_from_indices(const int* new_to_old, int new_count, cudaStream_t stream = nullptr);
+  // Reuses optional PhaseArena scratch when supplied (reclaims ~29 B/splat permanent VRAM).
+  void gather_from_indices(const int* new_to_old,
+                           int new_count,
+                           cudaStream_t stream = nullptr,
+                           raster::ScratchAllocator scratch = {});
 
   void reset_view_memory(cudaStream_t stream = nullptr);
 
@@ -130,10 +148,6 @@ class GrazingSurfelPrior {
   GpuBuffer<float> surfel_normals_;   // [cap * 3]
   GpuBuffer<float> max_cos_inc_;      // [cap]
   GpuBuffer<float> scalar_accum_;     // [3]: surfel, geom_reg, sb_reg
-  GpuBuffer<uint8_t> tmp_has_;
-  GpuBuffer<float> tmp_anchors_;
-  GpuBuffer<float> tmp_normals_;
-  GpuBuffer<float> tmp_cos_;
   PinnedBuffer<float> h_scalars_;     // [3]
 };
 
@@ -194,6 +208,7 @@ struct PostStepDensityBuffers {
   float* frame_transition_weight = nullptr;
 
   // Per-window accumulators (updated sparsely over vis_gids)
+  float* splat_weight_accum = nullptr;          // Optional: folds frame_blend_weight once per step (eliminates dual bwd atomicAdd)
   float* splat_error_accum = nullptr;
   uint32_t* error_view_count_accum = nullptr;
   float* marginal_sens_accum = nullptr;

@@ -71,20 +71,49 @@ __global__ void bilat_auto_depth_stage1_kernel(
     float d_min, float d_max,
     const float* __restrict__ expected_depth,
     const float* __restrict__ alpha,
+    const uint8_t* __restrict__ mask_band,
     float* __restrict__ reduce_buf) {
   __shared__ double s_cnt[256];
   __shared__ double s_sum[256];
   __shared__ double s_sq[256];
 
+  const bool has_sup_depth =
+      (depth_u16 != nullptr && sup_w > 0 && sup_h > 0 && d_max > d_min && d_max > 0.0f);
   double l_cnt = 0.0, l_sum = 0.0, l_sq = 0.0;
   const int hw = W * H;
   const int stride = gridDim.x * blockDim.x;
   for (int idx = blockIdx.x * blockDim.x + threadIdx.x; idx < hw; idx += stride) {
+    if (mask_band != nullptr) {
+      const uint8_t band = mask_band[idx];
+      if (band == static_cast<uint8_t>(MaskBand::Ignore) ||
+          band == static_cast<uint8_t>(MaskBand::Sky)) {
+        continue;
+      }
+    }
     const int x = idx % W;
     const int y = idx / W;
     float d = 0.0f;
-    if (resolve_bilat_depth_m(
-            x, y, W, H, depth_u16, sup_w, sup_h, d_min, d_max, expected_depth, alpha, d)) {
+    bool valid = false;
+    if (has_sup_depth) {
+      // Never silently fall back to noisy rendered depth when supervision depth is present
+      // (invalid q < 1311 pixels are OOB/sky/unsupervised and must be excluded).
+      const int sx = max(0, min(sup_w - 1, int((float(x) + 0.5f) * float(sup_w) / float(W))));
+      const int sy = max(0, min(sup_h - 1, int((float(y) + 0.5f) * float(sup_h) / float(H))));
+      const uint16_t q = depth_u16[sy * sup_w + sx];
+      if (q >= 1311u) {
+        const float t = clampf((float(q) / 65535.0f - 0.02f) / 0.98f, 0.0f, 1.0f);
+        d = d_min + t * (d_max - d_min);
+        valid = (d > 1e-3f && isfinite(d));
+      }
+    } else if (expected_depth && alpha) {
+      const float a = alpha[idx];
+      const float dr = expected_depth[idx];
+      if (a > 0.1f && dr > 0.0f && isfinite(a) && isfinite(dr)) {
+        d = dr / a;
+        valid = (d > 1e-3f && isfinite(d));
+      }
+    }
+    if (valid) {
       const double ld = double(logf(fmaxf(d, 0.05f)));
       l_cnt += 1.0;
       l_sum += ld;
@@ -1113,13 +1142,14 @@ __global__ void zero_mean_bilateral_slices_kernel(int num_slices, float* __restr
 
 __global__ void anchor_mid_depth_light_grid_kernel(
     int num_lenses,
+    int z_lo,
+    int z_hi,
     float light_ev_clamp,
     float* __restrict__ light_grids) {
   constexpr int kPlane = AppearanceConfig::kLightGridX * AppearanceConfig::kLightGridY;
   constexpr int kVol = kPlane * AppearanceConfig::kLightGridZ;
-  constexpr int kZLo = AppearanceConfig::kLightGridZ / 4;
-  constexpr int kZHi = (AppearanceConfig::kLightGridZ / 2 > kZLo + 1) ? (AppearanceConfig::kLightGridZ / 2) : (kZLo + 1);
-  constexpr int kBandCount = (kZHi - kZLo) * kPlane;
+  const int band_slices = max(1, z_hi - z_lo);
+  const int band_count = band_slices * kPlane;
 
   const int lens = blockIdx.x;
   if (lens >= num_lenses) return;
@@ -1128,8 +1158,8 @@ __global__ void anchor_mid_depth_light_grid_kernel(
   float* ptr = light_grids + size_t(lens) * size_t(kVol);
 
   float local = 0.0f;
-  for (int k = threadIdx.x; k < kBandCount; k += blockDim.x) {
-    local += ptr[kZLo * kPlane + k];
+  for (int k = threadIdx.x; k < band_count; k += blockDim.x) {
+    local += ptr[z_lo * kPlane + k];
   }
   s_sum[threadIdx.x] = local;
   __syncthreads();
@@ -1140,7 +1170,7 @@ __global__ void anchor_mid_depth_light_grid_kernel(
     }
     __syncthreads();
   }
-  const float mean = s_sum[0] / float(kBandCount);
+  const float mean = s_sum[0] / float(band_count);
 
   for (int i = threadIdx.x; i < kVol; i += blockDim.x) {
     ptr[i] = clampf(ptr[i] - mean, -light_ev_clamp, light_ev_clamp);
@@ -1302,7 +1332,7 @@ void PhysicalAppearanceChain::forward(
     bilat_auto_depth_stage1_kernel<<<kRedBlocks, 256, 0, stream>>>(
         in.width, in.height,
         in.depth_u16, in.sup_width, in.sup_height, in.depth_min_m, in.depth_max_m,
-        in.expected_depth, in.alpha, bilat_depth_reduce_.data());
+        in.expected_depth, in.alpha, in.mask_band, bilat_depth_reduce_.data());
     bilat_auto_depth_stage2_kernel<<<1, 256, 0, stream>>>(
         bilat_depth_reduce_.data(), kRedBlocks, bilat_depth_bounds_.data());
     bilat_bounds_ptr = bilat_depth_bounds_.data();
@@ -1642,13 +1672,25 @@ void PhysicalAppearanceChain::step(
 
 void PhysicalAppearanceChain::apply_gauge_projections(
     cudaStream_t stream, int active_frame, int active_lens) {
+  // Align hard-projected slices [z_lo, z_hi) directly with the soft anchor z_ref_coord
+  // computed from (d_min_light, d_max_light, d_ref_light) so they reinforce instead of fighting.
+  const float d_min_l = std::max(cfg_.d_min_light, 1e-3f);
+  const float d_max_l = std::max(cfg_.d_max_light, d_min_l * 1.1f);
+  const float z_ref_norm = std::clamp(
+      (std::log(std::max(cfg_.d_ref_light, d_min_l)) - std::log(d_min_l)) /
+          (std::log(d_max_l) - std::log(d_min_l)),
+      0.0f, 1.0f);
+  const float z_ref_coord = z_ref_norm * float(AppearanceConfig::kLightGridZ - 1);
+  const int z_lo = std::clamp(int(std::floor(z_ref_coord)), 0, AppearanceConfig::kLightGridZ - 2);
+  const int z_hi = z_lo + 2;
+
   if (active_lens >= 0 && active_lens < num_lenses_) {
     const size_t l_off = size_t(active_lens) * AppearanceConfig::kLightGridSize;
     anchor_mid_depth_light_grid_kernel<<<1, 256, 0, stream>>>(
-        1, cfg_.light_ev_clamp, light_grids_.data() + l_off);
+        1, z_lo, z_hi, cfg_.light_ev_clamp, light_grids_.data() + l_off);
   } else if (num_lenses_ > 0) {
     anchor_mid_depth_light_grid_kernel<<<num_lenses_, 256, 0, stream>>>(
-        num_lenses_, cfg_.light_ev_clamp, light_grids_.data());
+        num_lenses_, z_lo, z_hi, cfg_.light_ev_clamp, light_grids_.data());
   }
   zero_mean_frames_kernel<<<1, 256, 0, stream>>>(
       num_frames_, train_frame_mask_.data(), exposure_ev_.data(), color_offset_.data());

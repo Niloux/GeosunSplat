@@ -601,7 +601,7 @@ bool write_sog_from_arrays(const std::filesystem::path& path,
   nlohmann::ordered_json meta;
   meta["version"] = 2;
   meta["count"] = n;
-  meta["antialias"] = true;
+  meta["antialias"] = false;
   meta["means"] = {
       {"mins", {mins[0], mins[1], mins[2]}},
       {"maxs", {maxs[0], maxs[1], maxs[2]}},

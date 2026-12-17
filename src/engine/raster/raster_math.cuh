@@ -230,7 +230,8 @@ __host__ __device__ __forceinline__ bool project_camera_point(
     const f3& p_c,
     float max_theta,
     float& u,
-    float& v) {
+    float& v,
+    bool clamp_to_max_theta = false) {
     if (cam.model_id == 1) {
         if (p_c.z <= 1e-5f) {
             return false;
@@ -245,9 +246,12 @@ __host__ __device__ __forceinline__ bool project_camera_point(
     if (r <= 1e-6f) {
         return false;
     }
-    const float theta = atan2f(rxy, p_c.z);
+    float theta = atan2f(rxy, p_c.z);
     if (theta > max_theta) {
-        return false;
+        if (!clamp_to_max_theta) {
+            return false;
+        }
+        theta = max_theta;
     }
     float xd = 0.0f;
     float yd = 0.0f;
@@ -271,21 +275,21 @@ __host__ __device__ __forceinline__ bool project_camera_point(
     return isfinite(u) && isfinite(v);
 }
 
-// Fixed-point Rolling-Shutter projection: p(s) = Exp(s[w]_x)(R X_w + t - s * d)
-__host__ __device__ __forceinline__ bool project_world_point_rs(
+// Fixed-point Rolling-Shutter projection directly from reference camera-frame point p_c0 = R X_w + t
+__host__ __device__ __forceinline__ bool project_cam0_point_rs(
     const CameraViewPod& cam,
-    const f3& X_w,
+    const f3& p_c0,
     float max_theta,
     float& u,
     float& v,
     float s_init = 0.0f,
     f3* out_p_final = nullptr,
-    float* out_s = nullptr) {
-    const f3 p_c0 = mul_mat3(cam.R_w2c, X_w) + make_f3(cam.t_w2c[0], cam.t_w2c[1], cam.t_w2c[2]);
+    float* out_s = nullptr,
+    bool clamp_to_max_theta = false) {
     if (!cam.has_rolling_shutter) {
         if (out_p_final) *out_p_final = p_c0;
         if (out_s) *out_s = 0.0f;
-        return project_camera_point(cam, p_c0, max_theta, u, v);
+        return project_camera_point(cam, p_c0, max_theta, u, v, clamp_to_max_theta);
     }
 
     const f3 rs_w = make_f3(cam.rs_rot[0], cam.rs_rot[1], cam.rs_rot[2]);
@@ -293,13 +297,13 @@ __host__ __device__ __forceinline__ bool project_world_point_rs(
     float s = fminf(fmaxf(s_init, -0.5f), 0.5f);
     for (int iter = 0; iter < 4; ++iter) {
         const f3 p_s = so3_exp_vec(s * rs_w, p_c0 - s * rs_d);
-        if (!project_camera_point(cam, p_s, max_theta, u, v)) {
+        if (!project_camera_point(cam, p_s, max_theta, u, v, clamp_to_max_theta)) {
             if (iter == 0) {
                 // Rim points may rotate into FOV at one end of the readout window
                 bool recovered = false;
                 for (float s_try : {-0.45f, 0.45f}) {
                     const f3 p_try = so3_exp_vec(s_try * rs_w, p_c0 - s_try * rs_d);
-                    if (project_camera_point(cam, p_try, max_theta, u, v)) {
+                    if (project_camera_point(cam, p_try, max_theta, u, v, clamp_to_max_theta)) {
                         s = cam.rs_readout_rows
                                 ? ((v - 0.5f * float(cam.height)) / float(cam.height))
                                 : ((u - 0.5f * float(cam.width)) / float(cam.width));
@@ -320,7 +324,21 @@ __host__ __device__ __forceinline__ bool project_world_point_rs(
     const f3 p_final = so3_exp_vec(s * rs_w, p_c0 - s * rs_d);
     if (out_p_final) *out_p_final = p_final;
     if (out_s) *out_s = s;
-    return project_camera_point(cam, p_final, max_theta, u, v);
+    return project_camera_point(cam, p_final, max_theta, u, v, clamp_to_max_theta);
+}
+
+// Fixed-point Rolling-Shutter projection: p(s) = Exp(s[w]_x)(R X_w + t - s * d)
+__host__ __device__ __forceinline__ bool project_world_point_rs(
+    const CameraViewPod& cam,
+    const f3& X_w,
+    float max_theta,
+    float& u,
+    float& v,
+    float s_init = 0.0f,
+    f3* out_p_final = nullptr,
+    float* out_s = nullptr) {
+    const f3 p_c0 = mul_mat3(cam.R_w2c, X_w) + make_f3(cam.t_w2c[0], cam.t_w2c[1], cam.t_w2c[2]);
+    return project_cam0_point_rs(cam, p_c0, max_theta, u, v, s_init, out_p_final, out_s, false);
 }
 
 // Unproject pixel center (x + 0.5, y + 0.5) to local shutter camera-frame unit ray

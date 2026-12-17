@@ -65,7 +65,8 @@ class Trainer {
               std::vector<CameraFrameMeta> frames,
               GaussianModel initial_model,
               bool locked_closed_black = false,
-              cudaStream_t stream = nullptr);
+              cudaStream_t stream = nullptr,
+              const std::vector<float>* reference_las_xyz = nullptr);
 
   // Executes a single training iteration on the provided GPU frame batch.
   Result<TrainStepMetrics> step_frame(int iter,
