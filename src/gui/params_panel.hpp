@@ -36,6 +36,7 @@ struct ParamsPanelCallbacks {
   std::function<void()> on_open_output_dir;
   std::function<void()> on_open_run_settings;
   std::function<void()> on_camera_split_changed;
+  std::function<void()> on_reset_defaults;
 };
 
 class ParamsPanel {

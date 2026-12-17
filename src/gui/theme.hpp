@@ -60,7 +60,7 @@ inline ImU32 u32(const ImVec4& c) { return ImGui::ColorConvertFloat4ToU32(c); }
 
 enum class IconType {
   Folder, File, Play, Pause, Stop, Reset, Camera, Prev, Next, Home, Export,
-  Check, Terminal, SplitView, SidebarLeft, Search, Eye, WinMinimize, WinMaximize,
+  Check, Terminal, SplitView, SidebarLeft, SidebarRight, Save, Search, Eye, WinMinimize, WinMaximize,
   WinRestore, WinClose, ChevronDown, ChevronRight, Sliders, Layers, Box, Copy,
   Trash, Keyboard, CompareSplit, CompareGrid, CompareBlend, Info, Close, Locate,
   Sun, Sparkles, Chart, Shield, Command, Zen, Cpu,

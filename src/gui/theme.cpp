@@ -274,7 +274,9 @@ namespace geosun::splat::gui::theme {
             break;
         }
         case IconType::Stop: {
-            dl->AddRectFilled(ImVec2(c.x - r * 0.62f, c.y - r * 0.62f), ImVec2(c.x + r * 0.62f, c.y + r * 0.62f), col, 2.0f);
+            const float h = r * 0.68f;
+            const float rnd = std::min(1.2f, size * 0.08f);
+            dl->AddRectFilled(ImVec2(c.x - h, c.y - h), ImVec2(c.x + h, c.y + h), col, rnd);
             break;
         }
         case IconType::Reset: {
@@ -384,6 +386,24 @@ namespace geosun::splat::gui::theme {
         case IconType::SidebarLeft: {
             dl->AddRect(ImVec2(c.x - r, c.y - r * 0.74f), ImVec2(c.x + r, c.y + r * 0.74f), col, 2.5f, 0, t);
             dl->AddLine(ImVec2(c.x - r * 0.32f, c.y - r * 0.74f), ImVec2(c.x - r * 0.32f, c.y + r * 0.74f), col, t);
+            break;
+        }
+        case IconType::SidebarRight: {
+            dl->AddRect(ImVec2(c.x - r, c.y - r * 0.74f), ImVec2(c.x + r, c.y + r * 0.74f), col, 2.5f, 0, t);
+            dl->AddLine(ImVec2(c.x + r * 0.32f, c.y - r * 0.74f), ImVec2(c.x + r * 0.32f, c.y + r * 0.74f), col, t);
+            break;
+        }
+        case IconType::Save: {
+            const ImVec2 body[5] = {
+                {c.x - r * 0.80f, c.y - r * 0.82f},
+                {c.x + r * 0.42f, c.y - r * 0.82f},
+                {c.x + r * 0.80f, c.y - r * 0.44f},
+                {c.x + r * 0.80f, c.y + r * 0.82f},
+                {c.x - r * 0.80f, c.y + r * 0.82f},
+            };
+            dl->AddPolyline(body, 5, col, ImDrawFlags_Closed, t);
+            dl->AddRect(ImVec2(c.x - r * 0.44f, c.y - r * 0.82f), ImVec2(c.x + r * 0.24f, c.y - r * 0.26f), col, 0.0f, 0, t * 0.9f);
+            dl->AddRect(ImVec2(c.x - r * 0.46f, c.y + r * 0.14f), ImVec2(c.x + r * 0.46f, c.y + r * 0.82f), col, 0.0f, 0, t * 0.9f);
             break;
         }
         case IconType::Search: {
@@ -667,21 +687,24 @@ namespace geosun::splat::gui::theme {
     void drawFloatingShadow(ImDrawList* dl, const ImVec2 rmin, const ImVec2 rmax, const float rounding, const float dpi_scale) {
         if (!dl)
             return;
+        const float style_alpha = std::clamp(ImGui::GetStyle().Alpha, 0.0f, 1.0f);
         for (int i = 3; i >= 1; --i) {
             const float spread = static_cast<float>(i) * 2.5f * dpi_scale;
-            const int alpha = 30 - i * 7;
+            const int alpha = static_cast<int>(std::lround((30 - i * 7) * style_alpha));
+            if (alpha <= 0)
+                continue;
             dl->AddRectFilled(
                 ImVec2(rmin.x - spread * 0.5f, rmin.y - spread * 0.25f + static_cast<float>(i) * 1.5f * dpi_scale),
                 ImVec2(rmax.x + spread * 0.5f, rmax.y + spread * 0.85f + static_cast<float>(i) * 1.5f * dpi_scale),
                 IM_COL32(0, 0, 0, alpha),
                 rounding + spread * 0.4f);
         }
-        dl->AddRect(rmin, rmax, colors::u32(colors::kBorderStrong), rounding, 0, 1.0f);
+        dl->AddRect(rmin, rmax, ImGui::GetColorU32(colors::kBorderStrong), rounding, 0, 1.0f);
         if (rmax.x - rmin.x > rounding * 2.0f + 4.0f) {
             dl->AddLine(
                 ImVec2(rmin.x + rounding, rmin.y + 1.0f),
                 ImVec2(rmax.x - rounding, rmin.y + 1.0f),
-                colors::u32(colors::kHighlightTop), 1.0f);
+                ImGui::GetColorU32(colors::kHighlightTop), 1.0f);
         }
     }
 
@@ -764,7 +787,13 @@ namespace geosun::splat::gui::theme {
         if (open_) {
             const ImVec2 wmin = ImGui::GetWindowPos();
             const ImVec2 wmax(wmin.x + ImGui::GetWindowWidth(), wmin.y + ImGui::GetWindowHeight());
-            drawFloatingShadow(ImGui::GetBackgroundDrawList(), wmin, wmax, 8.0f * dpi, dpi);
+            const float r = 8.0f * dpi;
+            if (wmax.x - wmin.x > r * 2.0f + 4.0f) {
+                ImGui::GetWindowDrawList()->AddLine(
+                    ImVec2(wmin.x + r, wmin.y + 1.0f),
+                    ImVec2(wmax.x - r, wmin.y + 1.0f),
+                    colors::u32(colors::kHighlightTop), 1.0f);
+            }
         }
     }
 

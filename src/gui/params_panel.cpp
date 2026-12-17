@@ -318,7 +318,7 @@ bool ParamsPanel::drawLabInspectorPage(
       if (callbacks.on_load_json) callbacks.on_load_json();
     }
     ImGui::SameLine(0.0f, st.ItemSpacing.x * 0.5f);
-    if (theme::ghostIconButton("##LabSaveJson", theme::IconType::Check, "保存当前配置为 JSON", false, act_btn_sz)) {
+    if (theme::ghostIconButton("##LabSaveJson", theme::IconType::Save, "保存当前配置为 JSON", false, act_btn_sz)) {
       if (callbacks.on_save_json) callbacks.on_save_json();
     }
     ImGui::SameLine(0.0f, st.ItemSpacing.x * 0.5f);
@@ -329,6 +329,7 @@ bool ParamsPanel::drawLabInspectorPage(
       render_settings.apply_appearance = cfg.use_exposure_correction;
       render_settings.enable_sb = (cfg.sb_lobes > 0);
       if (callbacks.on_camera_split_changed) callbacks.on_camera_split_changed();
+      if (callbacks.on_reset_defaults) callbacks.on_reset_defaults();
       nav_dirty_out = true;
     }
     ImGui::EndDisabled();

@@ -69,7 +69,13 @@ void draw_command_palette(GuiAppContext& ctx) {
 
   const ImVec2 wmin = ImGui::GetWindowPos();
   const ImVec2 wmax(wmin.x + ImGui::GetWindowWidth(), wmin.y + ImGui::GetWindowHeight());
-  theme::drawFloatingShadow(ImGui::GetBackgroundDrawList(), wmin, wmax, 8.0f * dpi, dpi);
+  const float r = 8.0f * dpi;
+  if (wmax.x - wmin.x > r * 2.0f + 4.0f) {
+    ImGui::GetWindowDrawList()->AddLine(
+        ImVec2(wmin.x + r, wmin.y + 1.0f),
+        ImVec2(wmax.x - r, wmin.y + 1.0f),
+        theme::colors::u32(theme::colors::kHighlightTop), 1.0f);
+  }
 
   const float inner_w = ImGui::GetContentRegionAvail().x;
   const bool appearing = ImGui::IsWindowAppearing();
@@ -93,9 +99,9 @@ void draw_command_palette(GuiAppContext& ctx) {
   const bool has_cams = !ctx.viewport_bridge.cameras().empty();
   const bool is_ds = ctx.isDatasetScene();
 
-  if (loaded) {
+  if (is_ds) {
     all.push_back({
-        ctx.lab_mode ? "切换回工作室简洁模式" : "展开研发专家工作台",
+        ctx.lab_mode ? "切换到工作室模式" : "展开专家工作台",
         "模式", "Ctrl+E",
         [&ctx]() {
           ctx.lab_mode = !ctx.lab_mode;
@@ -103,12 +109,12 @@ void draw_command_palette(GuiAppContext& ctx) {
           ctx.bottom_dock_open = ctx.lab_mode;
           if (ctx.lab_mode) ctx.inspector_open = true;
         }});
-    if (ctx.session.hasRenderableContent() && !ctx.loading_status.active) {
-      all.push_back({
-          ctx.zen_mode ? "退出纯净审片模式" : "进入纯净审片模式 (隐藏全部 UI)",
-          "模式", "Z",
-          [&ctx]() { ctx.zen_mode = !ctx.zen_mode; if (ctx.zen_mode) ctx.main_tab = 0; }});
-    }
+  }
+  if (loaded && ctx.session.hasRenderableContent() && !ctx.loading_status.active) {
+    all.push_back({
+        ctx.zen_mode ? "退出纯净审片模式" : "进入纯净审片模式 (隐藏全部 UI)",
+        "模式", "Z",
+        [&ctx]() { ctx.zen_mode = !ctx.zen_mode; if (ctx.zen_mode) ctx.main_tab = 0; }});
   }
 
   if (has_cams) {
@@ -175,13 +181,11 @@ void draw_command_palette(GuiAppContext& ctx) {
     }});
   }
 
-  if (loaded) {
+  if (is_ds) {
     all.push_back({"底部遥测：多维训练曲线", "诊断", "", [&]() { ctx.bottom_dock_open = true; ctx.zen_mode = false; ctx.bottom_dock_tab = 0; }});
     all.push_back({"底部遥测：硬件与渲染性能", "诊断", "", [&]() { ctx.bottom_dock_open = true; ctx.zen_mode = false; ctx.bottom_dock_tab = 1; }});
-    all.push_back({"底部遥测：实时日志终端", "诊断", "`", [&]() { ctx.bottom_dock_open = true; ctx.zen_mode = false; ctx.bottom_dock_tab = 2; }});
-  } else {
-    all.push_back({"底部遥测：实时日志终端", "诊断", "`", [&]() { ctx.bottom_dock_open = true; ctx.zen_mode = false; ctx.bottom_dock_tab = 2; }});
   }
+  all.push_back({"底部遥测：实时日志终端", "诊断", "`", [&]() { ctx.bottom_dock_open = true; ctx.zen_mode = false; ctx.bottom_dock_tab = 2; }});
 
   all.push_back({"打开场景数据集 (SceneBundle / COLMAP)...", "文件", "", [&]() {
     ctx.openDataset(D3D11Host::pickFolder(ctx.host.hwnd(), L"选择 SceneBundle / COLMAP 数据集目录"));

@@ -459,19 +459,30 @@ void draw_start_train_modal(GuiAppContext& ctx) {
     ImGui::TableSetColumnIndex(0);
     theme::toggleSwitch("##OptCkpt", &p.save_checkpoint);
     ImGui::TableSetColumnIndex(1);
-    ImGui::AlignTextToFramePadding();
-    ImGui::TextUnformatted("自动保存检查点 (checkpoint.gsckpt)");
-    ImGui::BeginDisabled(!p.save_checkpoint);
-    ImGui::SameLine(0.0f, 12.0f * dpi);
-    ImGui::SetNextItemWidth(132.0f * dpi);
-    if (ImGui::DragInt("##OptCkptEvery", &p.checkpoint_every, 500.0f, 0, 500000,
-                       p.checkpoint_every > 0 ? "每 %d 步" : "仅完成/停止")) {
-      p.checkpoint_every = std::clamp(p.checkpoint_every, 0, 500000);
+    {
+      const char* ckpt_lbl = "自动保存检查点 (checkpoint.gsckpt)";
+      const float col_avail_w = ImGui::GetContentRegionAvail().x;
+      const float lbl_w = ImGui::CalcTextSize(ckpt_lbl).x;
+      const float drag_w = 132.0f * dpi;
+      const bool fits_inline = (lbl_w + 12.0f * dpi + drag_w <= col_avail_w);
+      ImGui::AlignTextToFramePadding();
+      if (fits_inline) {
+        ImGui::TextUnformatted(ckpt_lbl);
+        ImGui::SameLine(0.0f, 12.0f * dpi);
+      } else {
+        ImGui::TextWrapped("%s", ckpt_lbl);
+      }
+      ImGui::BeginDisabled(!p.save_checkpoint);
+      ImGui::SetNextItemWidth(fits_inline ? drag_w : std::min(168.0f * dpi, col_avail_w));
+      if (ImGui::DragInt("##OptCkptEvery", &p.checkpoint_every, 500.0f, 0, 500000,
+                         p.checkpoint_every > 0 ? "每 %d 步" : "仅完成/停止")) {
+        p.checkpoint_every = std::clamp(p.checkpoint_every, 0, 500000);
+      }
+      if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+        ImGui::SetTooltip("设为 0 表示仅在训练完成或手动停止时保存；正数表示每 N 步原子覆写一次");
+      }
+      ImGui::EndDisabled();
     }
-    if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
-      ImGui::SetTooltip("设为 0 表示仅在训练完成或手动停止时保存；正数表示每 N 步原子覆写一次");
-    }
-    ImGui::EndDisabled();
 
     ImGui::TableNextRow();
     ImGui::TableSetColumnIndex(0);

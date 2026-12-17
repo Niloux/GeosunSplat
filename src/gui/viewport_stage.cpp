@@ -749,8 +749,9 @@ void draw_center_stage(
             }
           }
           const double render_fps = (ctx.last_render_ms > 0.05) ? (1000.0 / ctx.last_render_ms) : 0.0;
+          const bool effective_lab = ctx.lab_mode && ctx.isDatasetScene();
           std::string hud_text;
-          if (!ctx.lab_mode) {
+          if (!effective_lab) {
             // Concise Studio HUD
             hud_text = (render_fps > 0.0)
                            ? std::format("{} · {:.0f} FPS", mode_lbl, render_fps)
@@ -762,26 +763,23 @@ void draw_center_stage(
             }
             if (scale < 0.99f) hud_text += " · Preview";
           } else {
-            // Full Lab HUD
-            std::string base_hud = (render_fps > 0.0)
-                                       ? std::format("{}x{} · {:.1f}ms ({:.0f} FPS) · {}",
-                                                     ctx.last_render_w, ctx.last_render_h, ctx.last_render_ms, render_fps, mode_lbl)
-                                       : std::format("{}x{} · {:.1f}ms · {}",
-                                                     ctx.last_render_w, ctx.last_render_h, ctx.last_render_ms, mode_lbl);
+            // Expert HUD (VRAM is permanently shown in the bottom status bar)
+            hud_text = (render_fps > 0.0)
+                           ? std::format("{}x{} · {:.1f}ms ({:.0f} FPS) · {}",
+                                         ctx.last_render_w, ctx.last_render_h, ctx.last_render_ms, render_fps, mode_lbl)
+                           : std::format("{}x{} · {:.1f}ms · {}",
+                                         ctx.last_render_w, ctx.last_render_h, ctx.last_render_ms, mode_lbl);
             if (ctx.render_settings.lens_mode == ViewportLensMode::MatchCamera) {
-              base_hud += " · 匹配相机";
+              hud_text += " · 匹配相机";
             } else if (ctx.render_settings.lens_mode == ViewportLensMode::Fisheye) {
-              base_hud += std::format(" · 鱼眼 {:.0f}°", ctx.render_settings.fisheye_fov_deg);
+              hud_text += std::format(" · 鱼眼 {:.0f}°", ctx.render_settings.fisheye_fov_deg);
             }
-            if (scale < 0.99f) base_hud += " · Preview";
-            hud_text = base_hud;
-            if (ctx.vram_total_gb > 0.0) {
-              hud_text += std::format(" · VRAM {:.1f}/{:.1f} GB", ctx.vram_used_gb, ctx.vram_total_gb);
-            }
+            if (scale < 0.99f) hud_text += " · Preview";
           }
 
           if (ctx.fonts.mono) ImGui::PushFont(ctx.fonts.mono, theme::kFontSizeMono);
           const float hud_pad_x = 10.0f * dpi_scale;
+          const float hud_pad_y = 5.0f * dpi_scale;
           const float full_w = ImGui::CalcTextSize(hud_text.c_str()).x + hud_pad_x * 2.0f;
           const float max_top_hud_w =
               show_toolbar ? std::max(0.0f, avail.x - tb_w - 36.0f * dpi_scale) : (avail.x - 24.0f * dpi_scale);
@@ -795,19 +793,23 @@ void draw_center_stage(
             }
           }
 
-          ImGui::SetCursorScreenPos(ImVec2(rect_min.x + 12.0f * dpi_scale, hud_y));
+          const ImVec2 hud_tsz = ImGui::CalcTextSize(hud_text.c_str());
+          const float hud_w = hud_tsz.x + hud_pad_x * 2.0f;
+          const float hud_h = hud_tsz.y + hud_pad_y * 2.0f;
+          const ImVec2 hmin(rect_min.x + 12.0f * dpi_scale, hud_y);
+          const ImVec2 hmax(hmin.x + hud_w, hmin.y + hud_h);
+          theme::drawFloatingShadow(dl, hmin, hmax, 7.0f * dpi_scale, dpi_scale);
+
+          ImGui::SetCursorScreenPos(hmin);
           ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.055f, 0.063f, 0.075f, 0.84f));
-          ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(hud_pad_x, 5.0f * dpi_scale));
+          ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(hud_pad_x, hud_pad_y));
           ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 7.0f * dpi_scale);
-          ImGui::BeginChild("##VpHud", ImVec2(0.0f, 0.0f),
-                            ImGuiChildFlags_AutoResizeX | ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_AlwaysUseWindowPadding,
+          ImGui::BeginChild("##VpHud", ImVec2(hud_w, hud_h),
+                            ImGuiChildFlags_AlwaysUseWindowPadding,
                             ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoInputs);
           {
-            const ImVec2 hmin = ImGui::GetWindowPos();
-            const ImVec2 hmax(hmin.x + ImGui::GetWindowWidth(), hmin.y + ImGui::GetWindowHeight());
-            theme::drawFloatingShadow(ImGui::GetWindowDrawList(), hmin, hmax, 7.0f * dpi_scale, dpi_scale);
             ImGui::GetWindowDrawList()->AddRect(
-                hmin, hmax, theme::colors::u32(theme::colors::kBorderStrong), 7.0f * dpi_scale, 0, 1.0f);
+                hmin, hmax, ImGui::GetColorU32(theme::colors::kBorderStrong), 7.0f * dpi_scale, 0, 1.0f);
             ImGui::TextColored(theme::colors::kTextSecondary, "%s", hud_text.c_str());
           }
           ImGui::EndChild();
@@ -817,6 +819,10 @@ void draw_center_stage(
         }
 
         if (show_toolbar) {
+          theme::drawFloatingShadow(
+              dl, tb_pos,
+              ImVec2(tb_pos.x + tb_w, tb_pos.y + tb_h),
+              8.0f * dpi_scale, dpi_scale);
           ImGui::SetCursorScreenPos(tb_pos);
           ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.055f, 0.063f, 0.075f, 0.88f));
           ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(tb_pad_x, tb_pad_y));
@@ -825,13 +831,9 @@ void draw_center_stage(
           ImGui::BeginChild("##VpToolbar", ImVec2(tb_w, tb_h), ImGuiChildFlags_None, ImGuiWindowFlags_NoScrollbar);
           {
             ImDrawList* tdl = ImGui::GetWindowDrawList();
-            theme::drawFloatingShadow(
-                tdl, tb_pos,
-                ImVec2(tb_pos.x + tb_w, tb_pos.y + tb_h),
-                8.0f * dpi_scale, dpi_scale);
             tdl->AddRect(
                 tb_pos, ImVec2(tb_pos.x + tb_w, tb_pos.y + tb_h),
-                theme::colors::u32(theme::colors::kBorderStrong), 8.0f * dpi_scale, 0, 1.0f);
+                ImGui::GetColorU32(theme::colors::kBorderStrong), 8.0f * dpi_scale, 0, 1.0f);
 
             ImGui::SetCursorPos(ImVec2(tb_pad_x, tb_pad_y));
             int dm = static_cast<int>(ctx.render_settings.display_mode);
@@ -1038,6 +1040,10 @@ void draw_center_stage(
             bar_w - pad_x * 2.0f - icon_w * 3.0f - ui_style.ItemSpacing.x * 3.0f);
 
         ImGui::PushStyleVar(ImGuiStyleVar_Alpha, ctx.viewport_overlay_alpha);
+        theme::drawFloatingShadow(
+            dl, bar_pos,
+            ImVec2(bar_pos.x + bar_w, bar_pos.y + bar_h),
+            9.0f * dpi_scale, dpi_scale);
         ImGui::SetCursorScreenPos(bar_pos);
         ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.067f, 0.075f, 0.086f, 0.90f));
         ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 9.0f * dpi_scale);
@@ -1045,13 +1051,9 @@ void draw_center_stage(
                           ImGuiChildFlags_None, ImGuiWindowFlags_NoScrollbar);
         {
           ImDrawList* bdl = ImGui::GetWindowDrawList();
-          theme::drawFloatingShadow(
-              bdl, bar_pos,
-              ImVec2(bar_pos.x + bar_w, bar_pos.y + bar_h),
-              9.0f * dpi_scale, dpi_scale);
           bdl->AddRect(
               bar_pos, ImVec2(bar_pos.x + bar_w, bar_pos.y + bar_h),
-              theme::colors::u32(theme::colors::kBorderStrong), 9.0f * dpi_scale, 0, 1.0f);
+              ImGui::GetColorU32(theme::colors::kBorderStrong), 9.0f * dpi_scale, 0, 1.0f);
 
           ImGui::SetCursorPos(ImVec2(pad_x, pad_y));
           if (theme::iconButton("##PrevCam", theme::IconType::Prev, "上一张相机 ([)")) {
@@ -1103,12 +1105,17 @@ void draw_center_stage(
     }
 
     if (load_st.active) {
-      ImGui::GetWindowDrawList()->AddRectFilled(rect_min, rect_max, IM_COL32(8, 10, 12, 178));
+      ImDrawList* stage_dl = ImGui::GetWindowDrawList();
+      stage_dl->AddRectFilled(rect_min, rect_max, IM_COL32(8, 10, 12, 178));
       const float lcard_w = std::min(400.0f * dpi_scale, avail.x - 32.0f * dpi_scale);
       const float lcard_h = std::max(156.0f * dpi_scale, ImGui::GetTextLineHeight() * 2.5f + 96.0f * dpi_scale);
       const ImVec2 lpos(
           rect_min.x + (avail.x - lcard_w) * 0.5f,
           rect_min.y + (avail.y - lcard_h) * 0.5f);
+      theme::drawFloatingShadow(
+          stage_dl, lpos,
+          ImVec2(lpos.x + lcard_w, lpos.y + lcard_h),
+          10.0f * dpi_scale, dpi_scale);
       ImGui::SetCursorScreenPos(lpos);
       ImGui::PushStyleColor(ImGuiCol_ChildBg, theme::colors::kBgSurface);
       ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(22.0f * dpi_scale, 20.0f * dpi_scale));
@@ -1117,10 +1124,6 @@ void draw_center_stage(
                         ImGuiChildFlags_AlwaysUseWindowPadding, ImGuiWindowFlags_NoScrollbar);
       {
         ImDrawList* ldl = ImGui::GetWindowDrawList();
-        theme::drawFloatingShadow(
-            ldl, lpos,
-            ImVec2(lpos.x + lcard_w, lpos.y + lcard_h),
-            10.0f * dpi_scale, dpi_scale);
         ldl->AddRect(lpos, ImVec2(lpos.x + lcard_w, lpos.y + lcard_h),
                      theme::colors::u32(theme::colors::kBorderStrong), 10.0f * dpi_scale, 0, 1.0f);
         const float inner_w = ImGui::GetContentRegionAvail().x;
@@ -1153,6 +1156,10 @@ void draw_center_stage(
     if (!active_err.empty()) {
       const float hdr_h = ImGui::GetFrameHeight() * 0.9f;
       const ImVec2 epos = err_pos;
+      theme::drawFloatingShadow(
+          ImGui::GetWindowDrawList(), epos,
+          ImVec2(epos.x + err_w, epos.y + err_h),
+          8.0f * dpi_scale, dpi_scale);
       ImGui::SetCursorScreenPos(epos);
       ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.16f, 0.065f, 0.075f, 0.96f));
       ImGui::PushStyleColor(ImGuiCol_Border, theme::colors::kDanger);
@@ -1161,10 +1168,6 @@ void draw_center_stage(
       ImGui::PushStyleVar(ImGuiStyleVar_ChildBorderSize, 1.0f);
       ImGui::BeginChild("##ErrToast", ImVec2(err_w, err_h), ImGuiChildFlags_Borders, ImGuiWindowFlags_NoScrollbar);
       {
-        theme::drawFloatingShadow(
-            ImGui::GetWindowDrawList(), epos,
-            ImVec2(epos.x + err_w, epos.y + err_h),
-            8.0f * dpi_scale, dpi_scale);
         ImGui::GetWindowDrawList()->AddRect(
             epos, ImVec2(epos.x + err_w, epos.y + err_h),
             theme::colors::u32(ImVec4(theme::colors::kDanger.x, theme::colors::kDanger.y, theme::colors::kDanger.z, 0.55f)),

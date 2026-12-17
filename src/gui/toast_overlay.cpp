@@ -74,7 +74,13 @@ void draw_toast_overlay(
       ImDrawList* dl = ImGui::GetWindowDrawList();
       const ImVec2 rmin(card_x, card_y);
       const ImVec2 rmax(card_x + toast_w, card_y + card_h);
-      theme::drawFloatingShadow(dl, rmin, rmax, rounding, dpi);
+      dl->AddRect(rmin, rmax, ImGui::GetColorU32(theme::colors::kBorderStrong), rounding, 0, 1.0f);
+      if (toast_w > rounding * 2.0f + 4.0f) {
+        dl->AddLine(
+            ImVec2(rmin.x + rounding, rmin.y + 1.0f),
+            ImVec2(rmax.x - rounding, rmin.y + 1.0f),
+            ImGui::GetColorU32(theme::colors::kHighlightTop), 1.0f);
+      }
       dl->AddRectFilled(
           ImVec2(rmin.x + 1.0f, rmin.y + 4.0f * dpi),
           ImVec2(rmin.x + 4.0f * dpi, rmax.y - 4.0f * dpi),
