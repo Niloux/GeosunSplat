@@ -5,6 +5,7 @@
 #include "base/phase_arena.hpp"
 #include "engine/appearance/physical_appearance_chain.hpp"
 #include "engine/density/mrnf_controller.hpp"
+#include "engine/eval/eval_flip.hpp"
 #include "engine/eval/eval_geom_alpha.hpp"
 #include "engine/eval/evaluator.hpp"
 #include "engine/losses/geometry_losses.hpp"
@@ -5341,6 +5342,229 @@ TEST(GeomAlphaMetricsTest, NonMatchingSupervisionResolutionAndAllMasked) {
   EXPECT_NEAR(gm_nodepth.alpha_mean, 0.80f, 1e-5f);
   EXPECT_NEAR(gm_nodepth.hole_ratio_95, 1.0f, 1e-5f);
   EXPECT_NEAR(gm_nodepth.hole_ratio_50, 0.0f, 1e-5f);
+}
+
+namespace {
+void make_synthetic_pair_cpp(int width, int height, int variant,
+                             std::vector<float>& ref, std::vector<float>& deg) {
+  const size_t hw = static_cast<size_t>(width) * static_cast<size_t>(height);
+  ref.assign(3 * hw, 0.0f);
+  deg.assign(3 * hw, 0.0f);
+  const float inv_w = 1.0f / std::max(float(width - 1), 1.0f);
+  const float inv_h = 1.0f / std::max(float(height - 1), 1.0f);
+  auto clamp01 = [](float v) { return std::min(std::max(v, 0.0f), 1.0f); };
+
+  if (variant == 0) {
+    for (int y = 0; y < height; ++y) {
+      const float v = float(y) * inv_h;
+      for (int x = 0; x < width; ++x) {
+        const float u = float(x) * inv_w;
+        float r = 0.5f + 0.35f * std::sin(6.2831853f * (1.5f * u + 0.5f * v)) + 0.15f * u;
+        float g = 0.5f + 0.35f * std::cos(6.2831853f * (0.75f * u - 1.25f * v));
+        float b = 0.2f + 0.6f * v + 0.15f * std::sin(12.5663706f * u * v);
+        if (x >= width / 4 && x < width / 2 && y >= height / 4 && y < height / 2) {
+          r = 0.85f; g = 0.25f; b = 0.15f;
+        }
+        const size_t idx = static_cast<size_t>(y) * width + x;
+        ref[0 * hw + idx] = clamp01(r);
+        ref[1 * hw + idx] = clamp01(g);
+        ref[2 * hw + idx] = clamp01(b);
+      }
+    }
+    for (int y = 0; y < height; ++y) {
+      for (int x = 0; x < width; ++x) {
+        const int sx = (x == 0) ? 0 : (x - 1);
+        const size_t idx = static_cast<size_t>(y) * width + x;
+        const size_t sidx = static_cast<size_t>(y) * width + sx;
+        const float noise = 0.06f * std::sin(0.9f * float(x) + 1.3f * float(y)) *
+                            std::cos(0.7f * float(x) - 1.1f * float(y));
+        deg[0 * hw + idx] = clamp01(ref[0 * hw + sidx] * 0.95f + 0.03f + noise);
+        deg[1 * hw + idx] = clamp01(ref[1 * hw + sidx] * 1.02f - 0.01f - 0.5f * noise);
+        deg[2 * hw + idx] = clamp01(ref[2 * hw + sidx] + 0.02f + 0.8f * noise);
+      }
+    }
+    return;
+  }
+
+  if (variant == 1) {
+    for (int y = 0; y < height; ++y) {
+      const float v = float(y) * inv_h;
+      for (int x = 0; x < width; ++x) {
+        const float u = float(x) * inv_w;
+        const float chk = float(((x / 8) + (y / 8)) & 1);
+        const float stripe = 0.5f + 0.5f * std::sin(0.35f * (float(x) + 2.0f * float(y)));
+        const size_t idx = static_cast<size_t>(y) * width + x;
+        ref[0 * hw + idx] = clamp01(0.15f + 0.70f * chk);
+        ref[1 * hw + idx] = clamp01(0.20f + 0.60f * stripe);
+        ref[2 * hw + idx] = clamp01(0.10f + 0.80f * (0.5f * u + 0.5f * (1.0f - v)));
+      }
+    }
+    for (int c = 0; c < 3; ++c) {
+      for (int y = 0; y < height; ++y) {
+        for (int x = 0; x < width; ++x) {
+          float acc = 0.0f;
+          for (int dy = -1; dy <= 1; ++dy) {
+            const int ny = std::clamp(y + dy, 0, height - 1);
+            for (int dx = -1; dx <= 1; ++dx) {
+              const int nx = std::clamp(x + dx, 0, width - 1);
+              acc += ref[static_cast<size_t>(c) * hw + static_cast<size_t>(ny) * width + nx];
+            }
+          }
+          const float b = acc / 9.0f;
+          deg[static_cast<size_t>(c) * hw + static_cast<size_t>(y) * width + x] =
+              clamp01(0.5f + 0.90f * (b - 0.5f));
+        }
+      }
+    }
+    return;
+  }
+
+  // variant == 2
+  for (int y = 0; y < height; ++y) {
+    const float v = float(y) * inv_h;
+    const float cy = v - 0.5f;
+    for (int x = 0; x < width; ++x) {
+      const float u = float(x) * inv_w;
+      const float cx = u - 0.5f;
+      const float rad = std::sqrt(cx * cx + cy * cy);
+      const float rings = 0.5f + 0.5f * std::cos(25.1327412f * rad);
+      const size_t idx = static_cast<size_t>(y) * width + x;
+      ref[0 * hw + idx] = clamp01(0.25f + 0.65f * rings * (1.0f - 0.4f * u));
+      ref[1 * hw + idx] = clamp01(0.15f + 0.70f * (0.5f + 0.5f * std::sin(18.8495559f * u)) * (0.4f + 0.6f * v));
+      ref[2 * hw + idx] = clamp01(0.80f - 0.60f * rad);
+    }
+  }
+  for (int c = 0; c < 3; ++c) {
+    for (int y = 0; y < height; ++y) {
+      for (int x = 0; x < width; ++x) {
+        float acc = 0.0f;
+        for (int dy = -1; dy <= 1; ++dy) {
+          const int ny = std::clamp(y + dy, 0, height - 1);
+          for (int dx = -1; dx <= 1; ++dx) {
+            const int nx = std::clamp(x + dx, 0, width - 1);
+            acc += ref[static_cast<size_t>(c) * hw + static_cast<size_t>(ny) * width + nx];
+          }
+        }
+        const float blur = acc / 9.0f;
+        const float pert = 0.05f * std::sin(0.5f * float(x) * 1.1f + 0.8f * float(y));
+        const size_t idx = static_cast<size_t>(c) * hw + static_cast<size_t>(y) * width + x;
+        deg[idx] = clamp01(0.65f * blur + 0.35f * ref[idx] + pert);
+      }
+    }
+  }
+}
+}  // namespace
+
+TEST(FlipMetricsTest, ZeroOnIdenticalAndMonotonicUnderDegradation) {
+  constexpr int W = 64, H = 64;
+  std::vector<float> h_ref, h_deg1;
+  make_synthetic_pair_cpp(W, H, 0, h_ref, h_deg1);
+  std::vector<float> h_deg2(h_ref.size());
+  for (size_t i = 0; i < h_ref.size(); ++i) {
+    h_deg2[i] = std::clamp(h_ref[i] + 2.5f * (h_deg1[i] - h_ref[i]), 0.0f, 1.0f);
+  }
+
+  GpuBuffer<float> d_ref, d_deg1, d_deg2;
+  d_ref.upload(h_ref);
+  d_deg1.upload(h_deg1);
+  d_deg2.upload(h_deg2);
+
+  PhaseArena arena(size_t{64} << 20);
+  const FlipMetrics m0 = compute_ldr_flip(W, H, d_ref.data(), d_ref.data(), nullptr, false, kDefaultFlipPpd, arena);
+  EXPECT_TRUE(m0.has_flip);
+  EXPECT_EQ(m0.valid_pixels, uint64_t(W * H));
+  EXPECT_NEAR(m0.flip_mean, 0.0f, 1e-6f);
+  EXPECT_NEAR(m0.flip_p95, 0.0f, 1e-3f);
+
+  const FlipMetrics m1 = compute_ldr_flip(W, H, d_deg1.data(), d_ref.data(), nullptr, false, kDefaultFlipPpd, arena);
+  const FlipMetrics m2 = compute_ldr_flip(W, H, d_deg2.data(), d_ref.data(), nullptr, false, kDefaultFlipPpd, arena);
+  EXPECT_TRUE(m1.has_flip);
+  EXPECT_TRUE(m2.has_flip);
+  EXPECT_GT(m1.flip_mean, 0.01f);
+  EXPECT_GT(m2.flip_mean, m1.flip_mean);
+  EXPECT_GT(m2.flip_p95, m1.flip_p95);
+}
+
+TEST(FlipMetricsTest, MaskIsolationAllMaskedAndMagmaOutput) {
+  constexpr int W = 64, H = 64;
+  constexpr int hw = W * H;
+  std::vector<float> h_ref, h_deg, h_deg_corrupt;
+  make_synthetic_pair_cpp(W, H, 0, h_ref, h_deg);
+  h_deg_corrupt = h_deg;
+
+  std::vector<uint8_t> h_mask(hw, static_cast<uint8_t>(MaskBand::Solid));
+  std::vector<uint8_t> h_all_ignore(hw, static_cast<uint8_t>(MaskBand::Ignore));
+  for (int y = 0; y < 16; ++y) {
+    for (int x = 0; x < W; ++x) {
+      const int idx = y * W + x;
+      h_mask[idx] = (y < 8) ? static_cast<uint8_t>(MaskBand::Ignore)
+                            : static_cast<uint8_t>(MaskBand::Sky);
+      h_deg_corrupt[0 * hw + idx] = 1.0f;
+      h_deg_corrupt[1 * hw + idx] = 0.0f;
+      h_deg_corrupt[2 * hw + idx] = 1.0f;
+    }
+  }
+
+  GpuBuffer<float> d_ref, d_deg, d_deg_c;
+  GpuBuffer<uint8_t> d_mask, d_all_ign;
+  GpuBuffer<uchar4> d_magma;
+  d_ref.upload(h_ref);
+  d_deg.upload(h_deg);
+  d_deg_c.upload(h_deg_corrupt);
+  d_mask.upload(h_mask);
+  d_all_ign.upload(h_all_ignore);
+  d_magma.resize(hw);
+
+  PhaseArena arena(size_t{64} << 20);
+  const FlipMetrics m_clean = compute_ldr_flip(W, H, d_deg.data(), d_ref.data(), d_mask.data(), true, kDefaultFlipPpd, arena);
+  const FlipMetrics m_corrupt = compute_ldr_flip(W, H, d_deg_c.data(), d_ref.data(), d_mask.data(), true, kDefaultFlipPpd, arena, nullptr, d_magma.data(), 2);
+  EXPECT_TRUE(m_clean.has_flip);
+  EXPECT_EQ(m_clean.valid_pixels, uint64_t(48 * 64));
+  EXPECT_NEAR(m_corrupt.flip_mean, m_clean.flip_mean, 1e-6f);
+  EXPECT_NEAR(m_corrupt.flip_p95, m_clean.flip_p95, 1e-6f);
+
+  std::vector<uchar4> h_magma;
+  d_magma.download(h_magma);
+  // Excluded region with mask_show_mode=2 (Hide excluded) -> neutral dark background, alpha=255
+  EXPECT_EQ(h_magma[0].w, 255u);
+  EXPECT_EQ(h_magma[0].x, h_magma[0].y);
+  // Valid region -> opaque Magma color
+  EXPECT_EQ(h_magma[32 * W + 32].w, 255u);
+
+  const FlipMetrics m_empty = compute_ldr_flip(W, H, d_deg.data(), d_ref.data(), d_all_ign.data(), true, kDefaultFlipPpd, arena);
+  EXPECT_FALSE(m_empty.has_flip);
+  EXPECT_EQ(m_empty.valid_pixels, 0u);
+  EXPECT_FLOAT_EQ(m_empty.flip_mean, 0.0f);
+  EXPECT_FLOAT_EQ(m_empty.flip_p95, 0.0f);
+}
+
+TEST(FlipMetricsTest, OfficialNvidiaFlipReferenceParity) {
+  struct GoldenCase {
+    const char* name;
+    int w;
+    int h;
+    int variant;
+    float ref_mean;
+    float ref_p95;
+  };
+  const GoldenCase cases[] = {
+      {"Pair0_128x128", 128, 128, 0, 0.138205f, 0.194661f},
+      {"Pair1_192x128", 192, 128, 1, 0.304224f, 0.377984f},
+      {"Pair2_131x97", 131, 97, 2, 0.119998f, 0.175999f},
+  };
+  PhaseArena arena(size_t{64} << 20);
+  for (const auto& tc : cases) {
+    std::vector<float> h_ref, h_deg;
+    make_synthetic_pair_cpp(tc.w, tc.h, tc.variant, h_ref, h_deg);
+    GpuBuffer<float> d_ref, d_deg;
+    d_ref.upload(h_ref);
+    d_deg.upload(h_deg);
+    const FlipMetrics m = compute_ldr_flip(
+        tc.w, tc.h, d_deg.data(), d_ref.data(), nullptr, false, kDefaultFlipPpd, arena);
+    EXPECT_TRUE(m.has_flip) << tc.name;
+    EXPECT_NEAR(m.flip_mean, tc.ref_mean, 1e-3f) << tc.name;
+    EXPECT_NEAR(m.flip_p95, tc.ref_p95, 3e-3f) << tc.name;
+  }
 }
 
 }  // namespace
