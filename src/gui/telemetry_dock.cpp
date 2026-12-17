@@ -188,7 +188,7 @@ void drawPlotPolylineAA(
   seg.reserve(n);
   auto flush = [&]() {
     if (seg.size() >= 2) {
-      dl->AddPolyline(seg.data(), static_cast<int>(seg.size()), col, ImDrawFlags_None, thickness);
+      dl->AddPolyline(seg.data(), static_cast<int>(seg.size()), col, thickness, ImDrawFlags_None);
     } else if (seg.size() == 1) {
       dl->AddCircleFilled(seg[0], std::max(1.5f, thickness * 1.1f), col, 12);
     }
@@ -223,7 +223,7 @@ void drawPlotStairsAA(
   for (size_t i = 0; i < n; ++i) {
     if (!std::isfinite(xs[i]) || !std::isfinite(ys[i])) {
       if (pts.size() >= 2) {
-        dl->AddPolyline(pts.data(), static_cast<int>(pts.size()), col, ImDrawFlags_None, thickness);
+        dl->AddPolyline(pts.data(), static_cast<int>(pts.size()), col, thickness, ImDrawFlags_None);
       }
       pts.clear();
       have_prev = false;
@@ -239,7 +239,7 @@ void drawPlotStairsAA(
     have_prev = true;
   }
   if (pts.size() >= 2) {
-    dl->AddPolyline(pts.data(), static_cast<int>(pts.size()), col, ImDrawFlags_None, thickness);
+    dl->AddPolyline(pts.data(), static_cast<int>(pts.size()), col, thickness, ImDrawFlags_None);
   } else if (pts.size() == 1) {
     dl->AddCircleFilled(pts[0], std::max(1.5f, thickness * 1.1f), col, 12);
   }
@@ -257,29 +257,62 @@ void drawPlotShadedArea(
   const size_t n = std::min(xs.size(), ys.size());
   if (!dl || n < 2 || alpha <= 0.001f) return;
 
-  const float y_base_px = ImPlot::PlotToPixels(static_cast<double>(xs[0]), y_base, ImAxis_X1, y_axis).y;
-  const ImU32 fill_col = ImGui::ColorConvertFloat4ToU32(ImVec4(color.x, color.y, color.z, alpha));
+  const float y_base_px = ImPlot::PlotToPixels(0.0, y_base, ImAxis_X1, y_axis).y;
+  const ImU32 col_top = ImGui::ColorConvertFloat4ToU32(ImVec4(color.x, color.y, color.z, alpha));
+  const ImU32 col_bot = ImGui::ColorConvertFloat4ToU32(ImVec4(color.x, color.y, color.z, 0.0f));
+  const ImVec2 uv = ImGui::GetFontTexUvWhitePixel();
+
+  std::vector<ImVec2> seg;
+  seg.reserve(stairstep ? (n * 2) : n);
+  auto flush = [&]() {
+    if (seg.size() >= 2) {
+      const int m = static_cast<int>(seg.size());
+      dl->PrimReserve((m - 1) * 6, m * 2);
+      const ImDrawIdx base_idx = static_cast<ImDrawIdx>(dl->_VtxCurrentIdx);
+      for (int i = 0; i < m; ++i) {
+        const float px = seg[static_cast<size_t>(i)].x;
+        const float py = std::min(seg[static_cast<size_t>(i)].y, y_base_px);
+        dl->PrimWriteVtx(ImVec2(px, py), uv, col_top);
+        dl->PrimWriteVtx(ImVec2(px, y_base_px), uv, col_bot);
+      }
+      for (int i = 0; i < m - 1; ++i) {
+        const ImDrawIdx t0 = static_cast<ImDrawIdx>(base_idx + i * 2);
+        const ImDrawIdx b0 = static_cast<ImDrawIdx>(t0 + 1);
+        const ImDrawIdx t1 = static_cast<ImDrawIdx>(t0 + 2);
+        const ImDrawIdx b1 = static_cast<ImDrawIdx>(t0 + 3);
+        dl->PrimWriteIdx(t0);
+        dl->PrimWriteIdx(t1);
+        dl->PrimWriteIdx(b1);
+        dl->PrimWriteIdx(t0);
+        dl->PrimWriteIdx(b1);
+        dl->PrimWriteIdx(b0);
+      }
+    }
+    seg.clear();
+  };
 
   bool have_prev = false;
   ImVec2 prev_px{};
   for (size_t i = 0; i < n; ++i) {
     if (!std::isfinite(xs[i]) || !std::isfinite(ys[i])) {
+      flush();
       have_prev = false;
       continue;
     }
     const ImVec2 cur_px =
         ImPlot::PlotToPixels(static_cast<double>(xs[i]), static_cast<double>(ys[i]), ImAxis_X1, y_axis);
-    if (have_prev && cur_px.x >= prev_px.x) {
-      if (stairstep) {
-        const ImVec2 top_r(cur_px.x, prev_px.y);
-        dl->AddQuadFilled(prev_px, top_r, ImVec2(cur_px.x, y_base_px), ImVec2(prev_px.x, y_base_px), fill_col);
-      } else {
-        dl->AddQuadFilled(prev_px, cur_px, ImVec2(cur_px.x, y_base_px), ImVec2(prev_px.x, y_base_px), fill_col);
-      }
+    if (have_prev && cur_px.x < prev_px.x) {
+      flush();
+      have_prev = false;
     }
+    if (stairstep && have_prev && std::abs(cur_px.y - prev_px.y) > 0.25f) {
+      seg.push_back(ImVec2(cur_px.x, prev_px.y));
+    }
+    seg.push_back(cur_px);
     prev_px = cur_px;
     have_prev = true;
   }
+  flush();
 }
 
 void drawPlotHLineDashed(
@@ -319,6 +352,15 @@ void drawPlotCrosshairAndDot(
   dl->AddCircleFilled(pt, 4.8f * dpi, ImGui::ColorConvertFloat4ToU32(ImVec4(dot_color.x, dot_color.y, dot_color.z, 0.25f)), 16);
   dl->AddCircleFilled(pt, 2.8f * dpi, ImGui::ColorConvertFloat4ToU32(dot_color), 16);
   dl->AddCircle(pt, 2.8f * dpi, IM_COL32(13, 15, 17, 220), 16, 1.0f);
+}
+
+float subToggleChipWidth(const char* label, float dpi) {
+  const char* hash = std::strstr(label, "##");
+  const char* text_end = hash ? hash : (label + std::strlen(label));
+  ImGui::PushFont(nullptr, theme::kFontSizeSmall);
+  const float text_w = ImGui::CalcTextSize(label, text_end).x;
+  ImGui::PopFont();
+  return (6.0f * 2.0f + 2.6f * 2.0f + 4.5f) * dpi + text_w;
 }
 
 void drawSubToggleChip(const char* label, bool* val, const ImVec4& col, float dpi) {
@@ -493,42 +535,52 @@ void drawCurvesTab(GuiAppContext& ctx, float dpi) {
   // Chart 1: Total & Sub Losses
   beginCard("##ChartLoss");
   {
+    const float right_edge_screen = ImGui::GetWindowPos().x + ImGui::GetWindowContentRegionMax().x;
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(ImGui::GetStyle().ItemSpacing.x, 3.0f * dpi));
     ImGui::PushFont(nullptr, theme::kFontSizeSmall);
     const float hdr_y = ImGui::GetCursorPosY();
-    ImGui::AlignTextToFramePadding();
+    const float text_off_y = 2.0f * dpi;
+    ImGui::SetCursorPosY(hdr_y + text_off_y);
     ImGui::TextColored(theme::colors::kTextSecondary, "Loss");
     ImGui::SameLine(0.0f, 6.0f * dpi);
     {
       const ImVec2 sw_pos = ImGui::GetCursorScreenPos();
-      const float cy = sw_pos.y + ImGui::GetTextLineHeight() * 0.5f + 2.0f * dpi;
+      const float cy = sw_pos.y + text_off_y + ImGui::GetTextLineHeight() * 0.5f;
       ImGui::GetWindowDrawList()->AddLine(
           ImVec2(sw_pos.x, cy), ImVec2(sw_pos.x + 10.0f * dpi, cy),
           theme::colors::u32(theme::colors::kAccent), 2.0f * dpi);
-      ImGui::Dummy(ImVec2(12.0f * dpi, ImGui::GetTextLineHeight()));
+      ImGui::Dummy(ImVec2(12.0f * dpi, ImGui::GetTextLineHeight() + 4.0f * dpi));
       ImGui::SameLine(0.0f, 3.0f * dpi);
-      ImGui::SetCursorPosY(hdr_y);
-      ImGui::AlignTextToFramePadding();
+      ImGui::SetCursorPosY(hdr_y + text_off_y);
       ImGui::TextColored(theme::colors::kTextMuted, "Total");
     }
     ImGui::PopFont();
 
-    ImGui::SameLine(0.0f, 6.0f * dpi);
-    drawSubToggleChip("光度##sp", &ctx.plot_sub_photo, theme::colors::kTextPrimary, dpi);
-    ImGui::SameLine(0.0f, 3.0f * dpi);
-    drawSubToggleChip("深度##sd", &ctx.plot_sub_depth, theme::colors::kInfo, dpi);
-    ImGui::SameLine(0.0f, 3.0f * dpi);
-    drawSubToggleChip("法向##sn", &ctx.plot_sub_normal, theme::colors::kSeriesViolet, dpi);
-    ImGui::SameLine(0.0f, 3.0f * dpi);
-    drawSubToggleChip("畸变##sdi", &ctx.plot_sub_distortion, theme::colors::kWarning, dpi);
-    ImGui::SameLine(0.0f, 3.0f * dpi);
+    const float chip_gap = 3.0f * dpi;
+    bool first_chip = true;
+    auto placeChip = [&](const char* lbl, bool* val, const ImVec4& col) {
+      const float w = subToggleChipWidth(lbl, dpi);
+      const float gap = first_chip ? (6.0f * dpi) : chip_gap;
+      if (ImGui::GetItemRectMax().x + gap + w <= right_edge_screen + 0.5f) {
+        ImGui::SameLine(0.0f, gap);
+      }
+      first_chip = false;
+      drawSubToggleChip(lbl, val, col, dpi);
+    };
+
+    placeChip("光度##sp", &ctx.plot_sub_photo, theme::colors::kTextPrimary);
+    placeChip("深度##sd", &ctx.plot_sub_depth, theme::colors::kInfo);
+    placeChip("法向##sn", &ctx.plot_sub_normal, theme::colors::kSeriesViolet);
+    placeChip("畸变##sdi", &ctx.plot_sub_distortion, theme::colors::kWarning);
     const bool reg_has_neg = telemetry::hasNegativeFinite(reg_raw);
-    drawSubToggleChip(reg_has_neg && ctx.plot_sub_reg ? "正则(右轴)##srg" : "正则##srg",
-                      &ctx.plot_sub_reg, theme::colors::kDanger, dpi);
+    placeChip(reg_has_neg && ctx.plot_sub_reg ? "正则(右轴)##srg" : "正则##srg",
+              &ctx.plot_sub_reg, theme::colors::kDanger);
     if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
       ImGui::SetTooltip(reg_has_neg
                             ? "正则项含负对数尺度，勾选时自动使用右侧副 Y 轴避免压扁主 Loss 曲线"
                             : "显示几何与镜面正则项平滑曲线");
     }
+    ImGui::PopStyleVar();
 
     if (iters.empty()) {
       const char* msg = "开始训练后显示 Loss 与分项曲线";
@@ -537,7 +589,9 @@ void drawCurvesTab(GuiAppContext& ctx, float dpi) {
       ImGui::SetCursorPos(ImVec2(ImGui::GetCursorPosX() + std::max(0.0f, (box.x - sz.x) * 0.5f),
                                  ImGui::GetCursorPosY() + std::max(0.0f, (box.y - sz.y) * 0.45f)));
       ImGui::TextColored(theme::colors::kTextMuted, "%s", msg);
-    } else if (ImPlot::BeginPlot("##DockLossPlot", ImVec2(-1.0f, -1.0f), kBasePlotFlags)) {
+    } else if (ImPlot::BeginPlot("##DockLossPlot",
+                                 ImVec2(-1.0f, std::max(56.0f * dpi, ImGui::GetContentRegionAvail().y)),
+                                 kBasePlotFlags)) {
       const size_t n = iters.size();
       const bool has_ema = (ema.size() == n);
       const bool has_sub_ema = (photo_ema.size() == n && depth_ema.size() == n && normal_ema.size() == n &&
@@ -576,8 +630,12 @@ void drawCurvesTab(GuiAppContext& ctx, float dpi) {
       if (use_reg_y2) {
         y2_range = telemetry::computePaddedRange(reg_ema, 0.14, 0.005);
         if (!y2_range.valid) y2_range = telemetry::AxisRange{-0.05, 0.01, true};
+        ImPlot::PushStyleColor(
+            ImPlotCol_AxisText,
+            ImVec4(theme::colors::kDanger.x, theme::colors::kDanger.y, theme::colors::kDanger.z, 0.72f));
         ImPlot::SetupAxis(ImAxis_Y2, nullptr, ImPlotAxisFlags_Opposite | ImPlotAxisFlags_NoGridLines | ImPlotAxisFlags_NoHighlight);
         ImPlot::SetupAxisLimits(ImAxis_Y2, y2_range.min_val, y2_range.max_val, ImPlotCond_Always);
+        ImPlot::PopStyleColor();
       }
 
       ImPlot::SetupFinish();
@@ -702,7 +760,9 @@ void drawCurvesTab(GuiAppContext& ctx, float dpi) {
       ImGui::SetCursorPos(ImVec2(ImGui::GetCursorPosX() + std::max(0.0f, (box.x - sz.x) * 0.5f),
                                  ImGui::GetCursorPosY() + std::max(0.0f, (box.y - sz.y) * 0.45f)));
       ImGui::TextColored(theme::colors::kTextMuted, "%s", msg);
-    } else if (ImPlot::BeginPlot("##DockEvalPlot", ImVec2(-1.0f, -1.0f), kBasePlotFlags)) {
+    } else if (ImPlot::BeginPlot("##DockEvalPlot",
+                                 ImVec2(-1.0f, std::max(56.0f * dpi, ImGui::GetContentRegionAvail().y)),
+                                 kBasePlotFlags)) {
       std::vector<float> ex, ey;
       std::vector<size_t> orig_idx;
       ex.reserve(evals.size());
@@ -846,7 +906,9 @@ void drawCurvesTab(GuiAppContext& ctx, float dpi) {
       ImGui::SetCursorPos(ImVec2(ImGui::GetCursorPosX() + std::max(0.0f, (box.x - sz.x) * 0.5f),
                                  ImGui::GetCursorPosY() + std::max(0.0f, (box.y - sz.y) * 0.45f)));
       ImGui::TextColored(theme::colors::kTextMuted, "%s", msg);
-    } else if (ImPlot::BeginPlot("##DockSplatPlot", ImVec2(-1.0f, -1.0f), kBasePlotFlags)) {
+    } else if (ImPlot::BeginPlot("##DockSplatPlot",
+                                 ImVec2(-1.0f, std::max(56.0f * dpi, ImGui::GetContentRegionAvail().y)),
+                                 kBasePlotFlags)) {
       const size_t n = iters.size();
       const double x0 = static_cast<double>(iters.front());
       const double x1 = std::max(x0 + 1.0, static_cast<double>(iters.back()));

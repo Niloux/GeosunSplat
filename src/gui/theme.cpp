@@ -174,6 +174,7 @@ namespace geosun::splat::gui::theme {
         ImPlotStyle& pstyle = ImPlot::GetStyle();
         pstyle.PlotPadding = ImVec2(4.0f, 6.0f);
         pstyle.LabelPadding = ImVec2(4.0f, 3.0f);
+        pstyle.PlotMinSize = ImVec2(80.0f, 56.0f);
         pstyle.Colors[ImPlotCol_PlotBg] = ImVec4(0.0f, 0.0f, 0.0f, 0.0f);
         pstyle.Colors[ImPlotCol_FrameBg] = ImVec4(0.0f, 0.0f, 0.0f, 0.0f);
         pstyle.Colors[ImPlotCol_PlotBorder] = colors::kBorderSubtle;
@@ -228,6 +229,7 @@ namespace geosun::splat::gui::theme {
             pstyle = g_base_plot_style;
             pstyle.PlotPadding = ImVec2(g_base_plot_style.PlotPadding.x * s, g_base_plot_style.PlotPadding.y * s);
             pstyle.LabelPadding = ImVec2(g_base_plot_style.LabelPadding.x * s, g_base_plot_style.LabelPadding.y * s);
+            pstyle.PlotMinSize = ImVec2(g_base_plot_style.PlotMinSize.x * s, g_base_plot_style.PlotMinSize.y * s);
             g_applied_dpi = s;
         }
     }
@@ -1233,7 +1235,7 @@ namespace geosun::splat::gui::theme {
             }
             const bool use_semibold = (sel && seg_enabled && g_fonts.ui_semibold != nullptr);
             if (use_semibold)
-                ImGui::PushFont(g_fonts.ui_semibold, kFontSizeBody);
+                ImGui::PushFont(g_fonts.ui_semibold, 0.0f);
             const ImVec2 tsz = ImGui::CalcTextSize(labels[i]);
             const ImVec4 txt_col = !seg_enabled
                                        ? colors::kTextMuted

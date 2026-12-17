@@ -225,6 +225,7 @@ struct GuiAppContext {
   bool launchTraining(const app::TrainingLaunchOptions& launch, std::string& error_out);
   bool startTraining();
   bool resetTraining();
+  void invalidatePlotCache();
   void clearViewportStateOnSceneReset();
   void syncCameraSplitFromConfig();
   void setUiScale(float multiplier);

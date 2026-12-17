@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <limits>
 #include <optional>
 #include <span>
 #include <vector>
@@ -51,7 +52,7 @@ inline void computeSeriesEma(std::span<const float> src, float alpha, std::vecto
       cur = initialized ? ((1.0f - a) * cur + a * v) : v;
       initialized = true;
     }
-    out[i] = initialized ? cur : 0.0f;
+    out[i] = initialized ? cur : std::numeric_limits<float>::quiet_NaN();
   }
 }
 

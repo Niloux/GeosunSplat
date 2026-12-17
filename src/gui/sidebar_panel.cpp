@@ -164,13 +164,17 @@ void drawStudioDatasetInspector(GuiAppContext& ctx, bool& request_reset_modal) {
 
   ImGui::PushFont(nullptr, theme::kFontSizeSmall);
   const float small_lh = ImGui::GetTextLineHeight();
-  float fin_h = 0.0f;
+  float fin_text_h = 0.0f;
   if (show_finalizing) {
     const float spin_slot = (5.2f * 2.0f + 7.0f) * dpi;
     const float wrap_w = std::max(60.0f * dpi, card_inner_w - spin_slot);
-    fin_h = std::max(small_lh, ImGui::CalcTextSize(st.finalizing_stage.c_str(), nullptr, false, wrap_w).y) +
-            style.ItemSpacing.y;
+    fin_text_h = std::max(small_lh, ImGui::CalcTextSize(st.finalizing_stage.c_str(), nullptr, false, wrap_w).y);
   }
+  ImGui::PopFont();
+
+  if (ctx.fonts.mono) ImGui::PushFont(ctx.fonts.mono, theme::kFontSizeSmall);
+  else ImGui::PushFont(nullptr, theme::kFontSizeSmall);
+  const float mono_small_lh = ImGui::GetTextLineHeight();
   ImGui::PopFont();
 
   if (ctx.fonts.mono) ImGui::PushFont(ctx.fonts.mono, 16.5f);
@@ -178,21 +182,26 @@ void drawStudioDatasetInspector(GuiAppContext& ctx, bool& request_reset_modal) {
   if (ctx.fonts.mono) ImGui::PopFont();
   const float strip_h = small_lh + 3.0f * dpi + kpi_val_lh + 4.0f * dpi;
 
-  float bottom_h = card_pad_y * 2.0f +
-                   ImGui::GetTextLineHeight() + style.ItemSpacing.y +
-                   10.0f * dpi + style.ItemSpacing.y * 1.5f +
-                   strip_h + style.ItemSpacing.y +
-                   ImGui::GetFrameHeight() + 8.0f * dpi;
+  const float item_sp = style.ItemSpacing.y;
+  const float frame_h = ImGui::GetFrameHeight();
+  const float row1_h = std::max(ImGui::GetTextLineHeight(), mono_small_lh + 1.0f * dpi);
+  float bottom_h = card_pad_y * 2.0f + 2.0f +
+                   row1_h + item_sp +
+                   10.0f * dpi + item_sp +
+                   item_sp +
+                   strip_h + item_sp +
+                   item_sp +
+                   frame_h + 2.0f * dpi;
   if (show_sub_line) {
-    bottom_h += small_lh + style.ItemSpacing.y * 0.6f;
+    bottom_h += mono_small_lh + item_sp;
   }
   if (show_finalizing) {
-    bottom_h += fin_h;
+    bottom_h += item_sp + fin_text_h + item_sp;
   }
   if (show_post_actions) {
-    bottom_h += ImGui::GetFrameHeight() + style.ItemSpacing.y * 1.6f;
+    bottom_h += item_sp * 2.0f + frame_h;
   }
-  const float scroll_h = std::max(90.0f, ImGui::GetContentRegionAvail().y - bottom_h - 8.0f * dpi);
+  const float scroll_h = std::max(90.0f, ImGui::GetContentRegionAvail().y - bottom_h - item_sp);
 
   ImGui::BeginChild("##StudioDsScroll", ImVec2(-1.0f, scroll_h), ImGuiChildFlags_None);
   {
@@ -615,8 +624,8 @@ void drawStudioStandaloneInspector(GuiAppContext& ctx) {
   const float dpi = ctx.dpi_scale;
   const auto ms = ctx.session.modelSummary();
   const auto& exp_st = ctx.export_status;
-  const float bottom_h = ImGui::GetFrameHeight() * 2.0f + style.ItemSpacing.y * 3.0f + 10.0f * dpi;
-  const float scroll_h = std::max(100.0f, ImGui::GetContentRegionAvail().y - bottom_h - 6.0f * dpi);
+  const float bottom_h = ImGui::GetFrameHeight() * 2.0f + style.ItemSpacing.y * 5.0f + 3.0f * dpi;
+  const float scroll_h = std::max(100.0f, ImGui::GetContentRegionAvail().y - bottom_h);
 
   ImGui::BeginChild("##StudioPlyScroll", ImVec2(-1.0f, scroll_h), ImGuiChildFlags_None);
   {
@@ -708,20 +717,28 @@ void drawLabInspectorWithRail(GuiAppContext& ctx, float body_y, float body_h, fl
     const float inner_w = std::max(100.0f * dpi, ImGui::GetContentRegionAvail().x);
     ImGui::PushFont(nullptr, theme::kFontSizeSmall);
     const float small_lh = ImGui::GetTextLineHeight();
-    float fin_h = 0.0f;
+    float fin_text_h = 0.0f;
     if (show_finalizing) {
       const float spin_slot = (5.2f * 2.0f + 7.0f) * dpi;
       const float wrap_w = std::max(60.0f * dpi, inner_w - spin_slot);
-      fin_h = std::max(small_lh, ImGui::CalcTextSize(st.finalizing_stage.c_str(), nullptr, false, wrap_w).y) +
-              style.ItemSpacing.y * 0.6f;
+      fin_text_h = std::max(small_lh, ImGui::CalcTextSize(st.finalizing_stage.c_str(), nullptr, false, wrap_w).y);
     }
     ImGui::PopFont();
 
-    float foot_h = ImGui::GetFrameHeight() + style.ItemSpacing.y + 8.0f * dpi;
+    if (ctx.fonts.mono) ImGui::PushFont(ctx.fonts.mono, theme::kFontSizeSmall);
+    else ImGui::PushFont(nullptr, theme::kFontSizeSmall);
+    const float mono_small_lh = ImGui::GetTextLineHeight();
+    ImGui::PopFont();
+
+    const float item_sp = style.ItemSpacing.y;
+    float foot_h = ImGui::GetFrameHeight() + item_sp * 3.0f + 1.0f + 2.0f * dpi;
     if (show_compact_status) {
-      foot_h += small_lh + style.ItemSpacing.y * 0.6f + 8.5f * dpi + style.ItemSpacing.y + fin_h;
+      foot_h += mono_small_lh + item_sp + 8.5f * dpi + item_sp + item_sp;
+      if (show_finalizing) {
+        foot_h += fin_text_h + item_sp;
+      }
     }
-    const float scroll_h = std::max(80.0f, ImGui::GetContentRegionAvail().y - foot_h - 4.0f * dpi);
+    const float scroll_h = std::max(80.0f, ImGui::GetContentRegionAvail().y - foot_h);
     ImGui::BeginChild("##LabPageScroll", ImVec2(-1.0f, scroll_h), ImGuiChildFlags_None);
     {
       const bool lock_core = (st.state == app::SessionState::Training ||

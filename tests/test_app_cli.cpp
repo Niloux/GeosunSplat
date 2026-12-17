@@ -648,6 +648,18 @@ TEST(TrainingTimingMetricsTest, ComputesResumeSafeAverageSpeedAndEta) {
   EXPECT_FALSE(computeTrainingTiming(st).eta_seconds.has_value());
   st.state = SessionState::Completed;
   EXPECT_FALSE(computeTrainingTiming(st).eta_seconds.has_value());
+
+  // Warmup guard: elapsed <= 0.5s with no recent speed sample must yield zero avg_ips and no ETA.
+  TrainingStats warm{};
+  warm.state = SessionState::Training;
+  warm.session_start_iter = 0;
+  warm.iteration = 10;
+  warm.total_iterations = 1000;
+  warm.elapsed_seconds = 0.25;
+  warm.recent_iters_per_sec = 0.0;
+  const auto m_warm = computeTrainingTiming(warm);
+  EXPECT_DOUBLE_EQ(m_warm.avg_ips, 0.0);
+  EXPECT_FALSE(m_warm.eta_seconds.has_value());
 }
 
 TEST(TelemetryMathTest, FormatsTicksSmoothsEmaAndComputesRobustAxisRanges) {
@@ -700,6 +712,29 @@ TEST(TelemetryMathTest, FormatsTicksSmoothsEmaAndComputesRobustAxisRanges) {
   ASSERT_TRUE(r_far.valid);
   EXPECT_FALSE(show_cap_far);
   EXPECT_LT(r_far.max_val, 1.0);
+
+  // Leading NaN must stay NaN (not synthetic 0.0f) so padded axis ranges ignore missing prefix samples.
+  const std::vector<float> leading_nan = {
+      std::numeric_limits<float>::quiet_NaN(), 2.0f, 4.0f};
+  std::vector<float> ema_lead;
+  computeSeriesEma(leading_nan, 0.5f, ema_lead);
+  ASSERT_EQ(ema_lead.size(), 3u);
+  EXPECT_TRUE(std::isnan(ema_lead[0]));
+  EXPECT_FLOAT_EQ(ema_lead[1], 2.0f);
+  EXPECT_FLOAT_EQ(ema_lead[2], 3.0f);
+  const auto r_lead = computePaddedRange(ema_lead, 0.10, 0.05);
+  ASSERT_TRUE(r_lead.valid);
+  EXPECT_GT(r_lead.min_val, 1.5);
+
+  // Empty and all-NaN series yield invalid AxisRange; mergeRanges propagates the valid operand.
+  const std::vector<float> empty_v;
+  const std::vector<float> all_nan = {std::numeric_limits<float>::quiet_NaN()};
+  EXPECT_FALSE(computePaddedRange(empty_v, 0.1, 0.1).valid);
+  EXPECT_FALSE(computePaddedRange(all_nan, 0.1, 0.1).valid);
+  const auto merged = mergeRanges(AxisRange{}, AxisRange{1.0, 2.0, true});
+  ASSERT_TRUE(merged.valid);
+  EXPECT_DOUBLE_EQ(merged.min_val, 1.0);
+  EXPECT_DOUBLE_EQ(merged.max_val, 2.0);
 }
 
 TEST(UiStateTest, PersistsWorkspaceLayoutAndDefaultsMissingLegacyFields) {

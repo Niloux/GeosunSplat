@@ -56,6 +56,26 @@ void GuiAppContext::executePendingSceneAction() {
   }
 }
 
+void GuiAppContext::invalidatePlotCache() {
+  plot_src_count = 0;
+  plot_last_iter = 0.0f;
+  plot_last_refresh_sec = -10.0;
+  plot_iters.clear();
+  plot_loss_raw.clear();
+  plot_loss_ema.clear();
+  plot_photo.clear();
+  plot_depth.clear();
+  plot_normal.clear();
+  plot_distortion.clear();
+  plot_reg.clear();
+  plot_splats_m.clear();
+  plot_photo_ema.clear();
+  plot_depth_ema.clear();
+  plot_normal_ema.clear();
+  plot_distortion_ema.clear();
+  plot_reg_ema.clear();
+}
+
 void GuiAppContext::clearViewportStateOnSceneReset() {
   viewport_bridge.clearCameras();
   viewport_tex.reset();
@@ -72,7 +92,7 @@ void GuiAppContext::clearViewportStateOnSceneReset() {
   last_snapshot_request_sec = -10.0;
   last_viewport_err_sec = -10.0;
   last_rendered_snapshot_iter = -1;
-  plot_last_refresh_sec = -10.0;
+  invalidatePlotCache();
   nav_render_pending = false;
   training_render_pending = false;
   main_tab = 0;
@@ -255,7 +275,7 @@ bool GuiAppContext::launchTraining(const app::TrainingLaunchOptions& launch, std
   last_snapshot_request_sec = -10.0;
   last_viewport_err_sec = -10.0;
   last_rendered_snapshot_iter = -1;
-  plot_last_refresh_sec = -10.0;
+  invalidatePlotCache();
   if (render_settings.display_mode == DisplayMode::PointCloud) {
     render_settings.display_mode = DisplayMode::RGB;
   }
@@ -288,7 +308,7 @@ bool GuiAppContext::resetTraining() {
   last_snapshot_request_sec = -10.0;
   last_viewport_err_sec = -10.0;
   last_rendered_snapshot_iter = -1;
-  plot_last_refresh_sec = -10.0;
+  invalidatePlotCache();
   if (!session.dataPath().empty()) {
     viewport_bridge.frameLoadedContent(session, nav, render_settings);
   }
