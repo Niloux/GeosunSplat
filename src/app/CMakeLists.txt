@@ -2,6 +2,7 @@
 
 set(_gsplat_app_sources
   cli_parser.cpp
+  run_artifacts.cpp
   runtime_context.cpp
   headless_runner.cpp
 )

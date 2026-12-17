@@ -2,13 +2,18 @@
 
 #include "app/cli_parser.hpp"
 #include "app/headless_run_coordinator.hpp"
+#include "app/run_artifacts.hpp"
 #include "app/runtime_context.hpp"
 #include "app/training_session.hpp"
+#include "base/platform.hpp"
+#include "io/checkpoint_io.hpp"
 #include "io/scene_bundle.h"
 #include "io/scene_policy.hpp"
+#include "model/gaussian_model.hpp"
 #include "model/train_config.hpp"
 
 #include <gtest/gtest.h>
+#include <nlohmann/json.hpp>
 
 #include <algorithm>
 #include <cstring>
@@ -340,6 +345,168 @@ TEST(TrainingSessionTest, UnsupportedFileRejectedAndFailedDatasetDoesNotLeaveSta
   EXPECT_GE(session.totalLogCount(), 1u);
   EXPECT_TRUE(session.consumePerceptualWarning().empty());
 }
+
+#ifndef GSPLAT_DELIVERY_MODE
+TEST(RunArtifactsTest, InspectsDirAndDetectsPeekedCheckpointWithUtf8Path) {
+  const auto root = std::filesystem::temp_directory_path() / "gsplat_run_artifacts_inspect_test";
+  std::error_code ec;
+  std::filesystem::remove_all(root, ec);
+
+  const auto missing = inspect_output_dir(root / utf8_to_path("不存在目录"));
+  EXPECT_FALSE(missing.dir_exists);
+  EXPECT_FALSE(missing.has_any_artifacts);
+
+  const auto dir = root / utf8_to_path("中文场景输出");
+  std::filesystem::create_directories(dir, ec);
+  { std::ofstream(dir / "train.log") << "log"; }
+  { std::ofstream(dir / "eval_summary.json") << "{}"; }
+  { std::ofstream(dir / "scene.sog") << "sog"; }
+
+  std::vector<float> xyz = {0.0f, 0.0f, 1.0f, 1.0f, 0.0f, 2.0f, -1.0f, 0.5f, 1.5f};
+  std::vector<uint8_t> rgb = {255, 0, 0, 0, 255, 0, 0, 0, 255};
+  GaussianModel model;
+  model.init_from_points(xyz, rgb, 1, 0.5f);
+  SkyboxSH sky;
+  sky.init(false);
+  TrainConfig cfg{};
+  cfg.iterations = 20000;
+  OrientedCropBox box{};
+  ASSERT_TRUE(save_checkpoint(dir / "checkpoint.gsckpt", 5000, cfg, box, model, sky).has_value());
+
+  const auto insp = inspect_output_dir(dir);
+  EXPECT_TRUE(insp.dir_exists);
+  EXPECT_TRUE(insp.has_log);
+  EXPECT_TRUE(insp.has_eval);
+  EXPECT_TRUE(insp.has_checkpoint);
+  EXPECT_TRUE(insp.has_models);
+  EXPECT_TRUE(insp.has_any_artifacts);
+  ASSERT_TRUE(insp.checkpoint_info.has_value());
+  EXPECT_EQ(insp.checkpoint_info->iteration, 5000);
+  EXPECT_EQ(insp.checkpoint_info->splat_count, 3u);
+
+  std::filesystem::remove_all(root, ec);
+}
+
+TEST(RunArtifactsTest, MakeTimestampedRunDirAvoidsNestingAndCollisions) {
+  const auto root = std::filesystem::temp_directory_path() / "gsplat_run_artifacts_ts_test";
+  std::error_code ec;
+  std::filesystem::remove_all(root, ec);
+  std::filesystem::create_directories(root, ec);
+
+  const auto d1 = make_timestamped_run_dir(root);
+  EXPECT_EQ(d1.parent_path(), root);
+  const std::string name1 = path_to_utf8(d1.filename());
+  EXPECT_TRUE(name1.starts_with("run_"));
+
+  std::filesystem::create_directories(d1, ec);
+  const auto d2 = make_timestamped_run_dir(d1);
+  EXPECT_EQ(d2.parent_path(), root);
+  EXPECT_NE(d2, d1);
+
+  std::filesystem::remove_all(root, ec);
+}
+
+TEST(RunArtifactsTest, CleanOverwriteRemovesOnlyKnownRunFilesAndPreservesResumeAndUnrelated) {
+  const auto dir = std::filesystem::temp_directory_path() / "gsplat_run_artifacts_clean_test";
+  std::error_code ec;
+  std::filesystem::remove_all(dir, ec);
+  std::filesystem::create_directories(dir, ec);
+
+  const auto write_dummy = [&](const char* name) {
+    std::ofstream ofs(dir / name, std::ios::binary);
+    ofs << "dummy";
+  };
+  write_dummy("train.log");
+  write_dummy("train_config.json");
+  write_dummy("eval_summary.json");
+  write_dummy("checkpoint.gsckpt");
+  write_dummy("scene.sog");
+  write_dummy("scene_with_background.sog");
+  write_dummy("unrelated_export.ply");
+  write_dummy("notes.txt");
+
+  auto st1 = clean_run_artifacts_for_overwrite(dir, "scene", dir / "checkpoint.gsckpt");
+  ASSERT_TRUE(st1.has_value()) << st1.error();
+  EXPECT_FALSE(std::filesystem::exists(dir / "train.log"));
+  EXPECT_FALSE(std::filesystem::exists(dir / "train_config.json"));
+  EXPECT_FALSE(std::filesystem::exists(dir / "eval_summary.json"));
+  EXPECT_FALSE(std::filesystem::exists(dir / "scene.sog"));
+  EXPECT_FALSE(std::filesystem::exists(dir / "scene_with_background.sog"));
+  EXPECT_TRUE(std::filesystem::exists(dir / "checkpoint.gsckpt"));
+  EXPECT_TRUE(std::filesystem::exists(dir / "unrelated_export.ply"));
+  EXPECT_TRUE(std::filesystem::exists(dir / "notes.txt"));
+
+  auto st2 = clean_run_artifacts_for_overwrite(dir, "scene");
+  ASSERT_TRUE(st2.has_value()) << st2.error();
+  EXPECT_FALSE(std::filesystem::exists(dir / "checkpoint.gsckpt"));
+  EXPECT_TRUE(std::filesystem::exists(dir / "unrelated_export.ply"));
+
+  std::filesystem::remove_all(dir, ec);
+}
+
+TEST(RunArtifactsTest, WriteAndReadEvalSummaryJsonPreservesHistoryAndHandlesCorruptInput) {
+  const auto dir = std::filesystem::temp_directory_path() / "gsplat_run_artifacts_eval_test";
+  std::error_code ec;
+  std::filesystem::remove_all(dir, ec);
+  std::filesystem::create_directories(dir, ec);
+
+  EvalSummary ev{};
+  ev.num_views = 2;
+  ev.mean_psnr = 29.5f;
+  ev.mean_ssim = 0.91f;
+  ev.mean_l1 = 0.021f;
+  ev.num_flip_views = 2;
+  ev.mean_flip = 0.075f;
+  ev.mean_flip_p95 = 0.14f;
+  decltype(ev.per_view)::value_type v0{};
+  v0.uid = 1;
+  v0.width = 640;
+  v0.height = 480;
+  v0.psnr = 29.5f;
+  ev.per_view.push_back(v0);
+
+  std::vector<EvalHistoryRecord> hist = {
+      EvalHistoryRecord{.iter = 5000, .mean_psnr = 26.2f, .mean_ssim = 0.85f, .mean_l1 = 0.032f},
+      EvalHistoryRecord{.iter = 10000, .mean_psnr = 29.5f, .mean_ssim = 0.91f, .mean_l1 = 0.021f,
+                        .mean_flip = 0.075f, .mean_flip_p95 = 0.14f, .has_flip = true},
+  };
+
+  const auto eval_path = dir / utf8_to_path("评估输出") / "eval_summary.json";
+  auto st = write_eval_summary_json(eval_path, 10000, 42.5, 123456, true, 0.019f, false,
+                                    ev, "in_progress", &hist);
+  ASSERT_TRUE(st.has_value()) << st.error();
+
+  {
+    std::ifstream ifs(eval_path, std::ios::binary);
+    const auto j = nlohmann::json::parse(ifs);
+    EXPECT_EQ(j["iterations"].get<int>(), 10000);
+    EXPECT_EQ(j["status"].get<std::string>(), "in_progress");
+    EXPECT_FLOAT_EQ(j["mean_psnr"].get<float>(), 29.5f);
+    ASSERT_TRUE(j.contains("per_view") && j["per_view"].is_array());
+    EXPECT_EQ(j["per_view"].size(), 1u);
+    ASSERT_TRUE(j.contains("history") && j["history"].is_array());
+    EXPECT_EQ(j["history"].size(), 2u);
+  }
+
+  std::string warn;
+  const auto filtered = read_eval_history_from_json(eval_path, 5000, &warn);
+  EXPECT_TRUE(warn.empty());
+  ASSERT_EQ(filtered.size(), 1u);
+  EXPECT_EQ(filtered[0].iter, 5000);
+  EXPECT_FLOAT_EQ(filtered[0].mean_psnr, 26.2f);
+
+  {
+    std::ofstream ofs(eval_path, std::ios::binary | std::ios::trunc);
+    ofs << "{corrupt json";
+  }
+  warn.clear();
+  const auto corrupt = read_eval_history_from_json(eval_path, 10000, &warn);
+  EXPECT_TRUE(corrupt.empty());
+  EXPECT_FALSE(warn.empty());
+
+  std::filesystem::remove_all(dir, ec);
+}
+#endif
 
 }  // namespace
 }  // namespace geosun::splat::app

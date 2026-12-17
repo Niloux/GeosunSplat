@@ -3,6 +3,7 @@
 #include "app/headless_runner.hpp"
 
 #include "app/headless_run_coordinator.hpp"
+#include "app/run_artifacts.hpp"
 #include "app/runtime_context.hpp"
 #include "base/log.hpp"
 #include "base/platform.hpp"
@@ -78,21 +79,6 @@ class ProgressReporter {
   std::chrono::steady_clock::time_point last_progress_at_{};
 };
 
-const char* export_format_name(ExportFormat fmt) noexcept {
-  return (fmt == ExportFormat::SOG) ? "sog" : "ply";
-}
-
-std::string sanitize_stem(std::string s) {
-  if (s.empty()) return "splats";
-  for (char& c : s) {
-    if (c == '\\' || c == '/' || c == ':' || c == '*' ||
-        c == '?' || c == '"' || c == '<' || c == '>' || c == '|') {
-      c = '_';
-    }
-  }
-  return s;
-}
-
 bool has_extension_ci(const std::filesystem::path& p, std::string_view ext) {
   std::string s = path_to_utf8(p.extension());
   for (char& c : s) {
@@ -100,169 +86,6 @@ bool has_extension_ci(const std::filesystem::path& p, std::string_view ext) {
   }
   return s == ext;
 }
-
-void log_eval_summary(std::string_view prefix, const EvalSummary& ev) {
-  std::string line1 = std::format(
-      "{}: views={}, {} PSNR={:.4f} dB, SSIM={:.4f}, L1={:.4f}, bias={:+.4f}",
-      prefix, ev.num_views, ev.used_ppisp_eval ? "Diffuse(PPISP)" : "Diffuse",
-      ev.mean_psnr, ev.mean_ssim, ev.mean_l1, ev.mean_bias);
-  if (ev.mean_full_psnr > 0.0f) {
-    line1 += std::format(" | Full PSNR={:.4f} dB, SSIM={:.4f}, bias={:+.4f}",
-                         ev.mean_full_psnr, ev.mean_full_ssim, ev.mean_full_bias);
-  }
-  line1 += std::format(" | Raw PSNR={:.4f} dB, PhotoAligned={:.4f} dB",
-                       ev.mean_raw_psnr, ev.mean_psnr_photo_aligned);
-  if (ev.num_flip_views > 0) {
-    line1 += std::format(" | FLIP={:.4f} (p95={:.4f})", ev.mean_flip, ev.mean_flip_p95);
-  }
-  if (ev.num_perceptual_views > 0) {
-    line1 += std::format(" | LPIPS={:.4f}, DISTS={:.4f}", ev.mean_lpips, ev.mean_dists);
-  }
-  log::info("{}", line1);
-
-  if (ev.num_alpha_views > 0 || ev.num_depth_views > 0) {
-    std::string line2 = std::format("{} [Geom/Alpha]:", prefix);
-    if (ev.num_alpha_views > 0) {
-      line2 += std::format(" Alpha={:.4f}, Hole<0.95={:.2f}%, Hole<0.50={:.2f}%",
-                           ev.mean_alpha, ev.mean_hole_ratio_95 * 100.0f, ev.mean_hole_ratio_50 * 100.0f);
-    }
-    if (ev.num_depth_views > 0) {
-      line2 += std::format(" | Depth(n={}) MAE={:.4f} m, AbsRel={:.4f}, RMSE={:.4f} m, FloaterGap={:.4f} m",
-                           ev.num_depth_views, ev.mean_depth_mae_m, ev.mean_depth_absrel,
-                           ev.mean_depth_rmse_m, ev.mean_depth_floater_gap_m);
-    }
-    log::info("{}", line2);
-  }
-}
-
-#ifndef GSPLAT_DELIVERY_MODE
-void append_eval_summary_json(nlohmann::json& j, const EvalSummary& ev) {
-  j["num_views"] = ev.num_views;
-  j["used_ppisp_eval"] = ev.used_ppisp_eval;
-  j["mean_psnr"] = ev.mean_psnr;
-  j["mean_ssim"] = ev.mean_ssim;
-  j["mean_l1"] = ev.mean_l1;
-  j["mean_bias"] = ev.mean_bias;
-  j["mean_raw_psnr"] = ev.mean_raw_psnr;
-  j["mean_raw_ssim"] = ev.mean_raw_ssim;
-  j["mean_raw_l1"] = ev.mean_raw_l1;
-  j["mean_raw_bias"] = ev.mean_raw_bias;
-  j["mean_psnr_photo_aligned"] = ev.mean_psnr_photo_aligned;
-  if (ev.mean_full_psnr > 0.0f) {
-    j["mean_full_psnr"] = ev.mean_full_psnr;
-    j["mean_full_ssim"] = ev.mean_full_ssim;
-    j["mean_full_bias"] = ev.mean_full_bias;
-    if (ev.num_flip_views > 0) {
-      j["mean_full_flip"] = ev.mean_full_flip;
-    }
-    if (ev.num_perceptual_views > 0) {
-      j["mean_full_lpips"] = ev.mean_full_lpips;
-      j["mean_full_dists"] = ev.mean_full_dists;
-    }
-  }
-  j["flip_ppd"] = ev.flip_ppd;
-  j["num_flip_views"] = ev.num_flip_views;
-  if (ev.num_flip_views > 0) {
-    j["mean_flip"] = ev.mean_flip;
-    j["mean_flip_p95"] = ev.mean_flip_p95;
-  }
-  j["perceptual_max_side"] = ev.perceptual_max_side;
-  j["perceptual_available"] = ev.perceptual_available;
-  j["num_perceptual_views"] = ev.num_perceptual_views;
-  if (ev.num_perceptual_views > 0) {
-    j["mean_lpips"] = ev.mean_lpips;
-    j["mean_dists"] = ev.mean_dists;
-  }
-  j["num_alpha_views"] = ev.num_alpha_views;
-  if (ev.num_alpha_views > 0) {
-    j["mean_alpha"] = ev.mean_alpha;
-    j["mean_hole_ratio_95"] = ev.mean_hole_ratio_95;
-    j["mean_hole_ratio_50"] = ev.mean_hole_ratio_50;
-  }
-  j["num_depth_views"] = ev.num_depth_views;
-  if (ev.num_depth_views > 0) {
-    j["mean_depth_mae_m"] = ev.mean_depth_mae_m;
-    j["mean_depth_absrel"] = ev.mean_depth_absrel;
-    j["mean_depth_rmse_m"] = ev.mean_depth_rmse_m;
-    j["mean_depth_floater_gap_m"] = ev.mean_depth_floater_gap_m;
-  }
-
-  nlohmann::json pv = nlohmann::json::array();
-  for (const auto& v : ev.per_view) {
-    nlohmann::json item = {
-        {"uid", v.uid},
-        {"width", v.width},
-        {"height", v.height},
-        {"psnr", v.psnr},
-        {"ssim", v.ssim},
-        {"l1", v.l1},
-        {"raw_psnr", v.raw_psnr},
-        {"psnr_photo_aligned", v.psnr_photo_aligned},
-    };
-    if (v.has_flip) {
-      item["flip_mean"] = v.flip_mean;
-      item["flip_p95"] = v.flip_p95;
-    }
-    if (v.has_perceptual) {
-      item["lpips"] = v.lpips;
-      item["dists"] = v.dists;
-    }
-    if (v.has_alpha) {
-      item["alpha_mean"] = v.alpha_mean;
-      item["hole_ratio_95"] = v.hole_ratio_95;
-      item["hole_ratio_50"] = v.hole_ratio_50;
-    }
-    if (v.has_depth) {
-      item["depth_mae_m"] = v.depth_mae_m;
-      item["depth_absrel"] = v.depth_absrel;
-      item["depth_rmse_m"] = v.depth_rmse_m;
-      item["depth_floater_gap_m"] = v.depth_floater_gap_m;
-      item["depth_valid_pixels"] = v.depth_valid_pixels;
-    }
-    pv.push_back(std::move(item));
-  }
-  j["per_view"] = std::move(pv);
-}
-#endif
-
-#ifndef GSPLAT_DELIVERY_MODE
-Status write_resumable_checkpoint_atomic(const std::filesystem::path& dst_path,
-                                         int iteration,
-                                         const TrainConfig& cfg,
-                                         const OrientedCropBox& cropbox,
-                                         const Trainer& trainer) {
-  std::error_code ec;
-  if (const auto parent = dst_path.parent_path(); !parent.empty()) {
-    std::filesystem::create_directories(parent, ec);
-    if (ec) {
-      return make_error("Failed to create checkpoint directory: " + path_to_utf8(parent));
-    }
-  }
-  const cudaStream_t s = trainer.stream();
-  if (s != nullptr) {
-    GSPLAT_CUDA_CHECK(cudaStreamSynchronize(s));
-  }
-  OptimizerStateSnapshot opt_snap;
-  AppearanceStateSnapshot app_snap;
-  trainer.export_checkpoint_states(opt_snap, app_snap, s);
-
-  std::filesystem::path tmp_path = dst_path;
-  tmp_path += ".tmp";
-  if (auto st = save_checkpoint(tmp_path, iteration, cfg, cropbox,
-                                trainer.model(), trainer.skybox(), s,
-                                &opt_snap, &app_snap);
-      !st) {
-    std::filesystem::remove(tmp_path, ec);
-    return st;
-  }
-  std::filesystem::rename(tmp_path, dst_path, ec);
-  if (ec) {
-    std::filesystem::remove(tmp_path, ec);
-    return make_error("Failed to finalize checkpoint file: " + path_to_utf8(dst_path));
-  }
-  return {};
-}
-#endif
 
 bool restore_checkpoint_config(const TrainConfig& ckpt_cfg,
                                const OrientedCropBox& ckpt_cropbox,
@@ -654,64 +477,33 @@ int run_headless_training(const ParsedCli& cli, int min_sm) {
       {"total_iterations", total_iters},
   });
 
-  std::error_code dir_ec;
-  std::filesystem::create_directories(cli.output_path, dir_ec);
-  if (dir_ec) {
-    const std::string err = "Failed to create output directory: " + path_to_utf8(cli.output_path);
-    log::error("{}", err);
-    progress.emit({{"type", "failed"}, {"stage", "exporting"}, {"error", err}});
+  const bool has_background = loaded.config.use_skybox && !trainer.skybox().locked_closed_black;
+  const uint64_t fg_count = static_cast<uint64_t>(trainer.model().active_count());
+
+  auto exported_res = export_model_artifacts(
+      cli.output_path,
+      cli.output_name,
+      cli.export_formats,
+      cli.export_background_variants,
+      loaded.config.sb_strip_on_export,
+      trainer.model(),
+      has_background ? &trainer.skybox() : nullptr);
+  if (!exported_res) {
+    log::error("{}", exported_res.error());
+    progress.emit({{"type", "failed"}, {"stage", "exporting"}, {"error", exported_res.error()}});
     prefetcher.close();
     log::flush();
     return 1;
   }
 
-  const std::string stem = sanitize_stem(cli.output_name);
-  const bool has_background = loaded.config.use_skybox && !trainer.skybox().locked_closed_black;
-  const uint64_t fg_count = static_cast<uint64_t>(trainer.model().active_count());
-  const uint64_t bg_shell_count = has_background ? uint64_t{32 * 64} : uint64_t{0};
-  const uint64_t bg_count = fg_count + bg_shell_count;
-
   nlohmann::json files_json = nlohmann::json::array();
-  for (const ExportFormat fmt : cli.export_formats) {
-    const std::string ext = (fmt == ExportFormat::SOG) ? ".sog" : ".ply";
-    const std::filesystem::path fg_path = cli.output_path / utf8_to_path(stem + ext);
-    Status exp_st = (fmt == ExportFormat::SOG)
-                        ? write_sog(fg_path, trainer.model())
-                        : write_splat_ply(fg_path, trainer.model(), loaded.config.sb_strip_on_export);
-    if (!exp_st) {
-      log::error("Export failed ({}): {}", path_to_utf8(fg_path), exp_st.error());
-      progress.emit({{"type", "failed"}, {"stage", "exporting"}, {"error", exp_st.error()}});
-      prefetcher.close();
-      log::flush();
-      return 1;
-    }
+  for (const auto& item : *exported_res) {
     files_json.push_back({
-        {"format", export_format_name(fmt)},
-        {"with_background", false},
-        {"path", path_to_utf8(fg_path)},
-        {"gaussians", fg_count},
+        {"format", export_format_name(item.format)},
+        {"with_background", item.with_background},
+        {"path", path_to_utf8(item.path)},
+        {"gaussians", item.gaussians},
     });
-
-    if (cli.export_background_variants && has_background) {
-      const std::filesystem::path bg_path =
-          cli.output_path / utf8_to_path(stem + "_with_background" + ext);
-      Status bg_st = (fmt == ExportFormat::SOG)
-                         ? write_sog_with_background(bg_path, trainer.model(), trainer.skybox())
-                         : write_splat_ply_with_background(bg_path, trainer.model(), trainer.skybox());
-      if (!bg_st) {
-        log::error("Background export failed ({}): {}", path_to_utf8(bg_path), bg_st.error());
-        progress.emit({{"type", "failed"}, {"stage", "exporting"}, {"error", bg_st.error()}});
-        prefetcher.close();
-        log::flush();
-        return 1;
-      }
-      files_json.push_back({
-          {"format", export_format_name(fmt)},
-          {"with_background", true},
-          {"path", path_to_utf8(bg_path)},
-          {"gaussians", bg_count},
-      });
-    }
   }
 
 #ifndef GSPLAT_DELIVERY_MODE
@@ -731,19 +523,12 @@ int run_headless_training(const ParsedCli& cli, int min_sm) {
   }
 
   if (cli.enable_eval) {
-    nlohmann::json ev_json = {
-        {"iterations", final_iters},
-        {"train_seconds", train_seconds},
-        {"active_gaussians", fg_count},
-        {"has_background", has_background},
-        {"last_loss", last_loss},
-        {"eval_all", loaded.config.eval_all},
-    };
-    append_eval_summary_json(ev_json, *run_res);
-    std::ofstream ev_out(cli.output_path / "eval_summary.json", std::ios::binary | std::ios::trunc);
-    if (ev_out) {
-      const std::string dumped = ev_json.dump(2);
-      ev_out.write(dumped.data(), static_cast<std::streamsize>(dumped.size()));
+    if (auto ev_st = write_eval_summary_json(
+            cli.output_path / "eval_summary.json",
+            final_iters, train_seconds, fg_count, has_background,
+            last_loss, loaded.config.eval_all, *run_res, "completed", nullptr);
+        !ev_st) {
+      log::warn("Failed writing eval_summary.json: {}", ev_st.error());
     }
   }
 #endif
