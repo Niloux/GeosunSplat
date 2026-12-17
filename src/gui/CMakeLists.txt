@@ -9,6 +9,8 @@ add_library(gsplat_gui STATIC
     app_context.cpp
     command_palette.hpp
     command_palette.cpp
+    confirm_modals.hpp
+    confirm_modals.cpp
     cuda_renderer.hpp
     cuda_renderer.cpp
     cuda_renderer_kernels.cu

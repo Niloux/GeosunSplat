@@ -8,6 +8,7 @@
 #include "base/platform.hpp"
 #include "gui/app_context.hpp"
 #include "gui/command_palette.hpp"
+#include "gui/confirm_modals.hpp"
 #include "gui/cuda_renderer.hpp"
 #include "gui/d3d11_host.hpp"
 #include "gui/export_modal.hpp"
@@ -171,7 +172,14 @@ int run_gui(GuiLaunchOptions options) {
       }
     }
     const bool replacing_scene = !dropped_dataset.empty() || !dropped_file.empty();
-    if (replacing_scene && !ctx.confirmReplaceUnexported()) {
+    if (replacing_scene && ctx.needsReplaceConfirm()) {
+      ctx.queueReplaceAction(GuiAppContext::PendingSceneAction{
+          .active = true,
+          .config_path = dropped_config,
+          .dataset_path = dropped_dataset,
+          .file_path = dropped_file,
+          .auto_load_config = dropped_config.empty(),
+      });
       return;
     }
     if (!dropped_config.empty()) {
@@ -193,30 +201,14 @@ int run_gui(GuiLaunchOptions options) {
   });
 
   host.setCloseCheckCallback([&]() -> bool {
+    if (ctx.confirmed_close) {
+      return true;
+    }
     const auto st = session.stats().state;
-    if (st == app::SessionState::Training || st == app::SessionState::Paused) {
-      const int ans = MessageBoxW(
-          host.hwnd(),
-          L"当前仍有训练正在运行，确定要停止训练并退出吗？",
-          L"确认退出",
-          MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2);
-      return ans == IDYES;
-    }
-    if (session.isExporting()) {
-      const int ans = MessageBoxW(
-          host.hwnd(),
-          L"当前正在导出模型，确定要中止并退出吗？",
-          L"确认退出",
-          MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2);
-      return ans == IDYES;
-    }
-    if (session.hasUnexportedResult()) {
-      const int ans = MessageBoxW(
-          host.hwnd(),
-          L"当前训练结果尚未导出，确定要直接退出吗？",
-          L"确认退出",
-          MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2);
-      return ans == IDYES;
+    if (st == app::SessionState::Training || st == app::SessionState::Paused ||
+        session.isExporting() || session.hasUnexportedResult()) {
+      ctx.show_close_confirm_modal = true;
+      return false;
     }
     return true;
   });
@@ -474,6 +466,7 @@ int run_gui(GuiLaunchOptions options) {
     }
     draw_toast_overlay(ctx, center_x + center_w, body_y + body_h);
     draw_export_modal(ctx);
+    draw_confirm_modals(ctx);
     draw_shortcuts_modal(ctx);
     draw_command_palette(ctx);
   });

@@ -509,7 +509,7 @@ void drawPerfTab(GuiAppContext& ctx, float dpi) {
       ImGui::TextColored(theme::colors::kTextSecondary, "%s", title);
       ImGui::PopFont();
       ImGui::Spacing();
-      if (ctx.fonts.mono) ImGui::PushFont(ctx.fonts.mono, 16.5f);
+      if (ctx.fonts.mono) ImGui::PushFont(ctx.fonts.mono, 18.5f);
       ImGui::TextColored(val_col, "%s", value.c_str());
       if (ctx.fonts.mono) ImGui::PopFont();
       if (bar_frac >= 0.0f) {

@@ -203,7 +203,9 @@ struct GuiAppContext {
     return !session.dataPath().empty() || session.hasTrainer();
   }
 
-  bool confirmReplaceUnexported() const;
+  bool needsReplaceConfirm() const noexcept;
+  void queueReplaceAction(PendingSceneAction action);
+  void executePendingSceneAction();
   void openDataset(const std::filesystem::path& dir, bool auto_load_config = true, bool skip_confirm = false);
   void openConfig(const std::filesystem::path& file);
   void openFile(const std::filesystem::path& file, bool skip_confirm = false);

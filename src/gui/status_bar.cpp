@@ -144,7 +144,6 @@ void draw_status_bar(GuiAppContext& ctx, float status_bar_y, float status_bar_h)
 }
 
 void draw_shortcuts_modal(GuiAppContext& ctx) {
-  const ImGuiViewport* vp = ImGui::GetMainViewport();
   const float dpi = ctx.dpi_scale;
 
   bool toggle_close = false;
@@ -156,11 +155,10 @@ void draw_shortcuts_modal(GuiAppContext& ctx) {
     }
     ctx.show_shortcuts_modal = false;
   }
-  ImGui::SetNextWindowPos(vp->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
-  if (ImGui::BeginPopupModal("快捷键速查##ShortcutsModal", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
-    if (ImGui::BeginTable("##TblShortcuts", 2, ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_RowBg)) {
-      ImGui::TableSetupColumn("Key", ImGuiTableColumnFlags_WidthFixed, 170.0f * dpi);
-      ImGui::TableSetupColumn("Action", ImGuiTableColumnFlags_WidthFixed, 340.0f * dpi);
+  if (theme::ModalScope modal("快捷键速查##ShortcutsModal", nullptr, 640.0f, dpi); modal) {
+    if (ImGui::BeginTable("##TblShortcuts", 2, ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_RowBg)) {
+      ImGui::TableSetupColumn("Key", ImGuiTableColumnFlags_WidthFixed, 185.0f * dpi);
+      ImGui::TableSetupColumn("Action", ImGuiTableColumnFlags_WidthStretch);
       const float mono_delta =
           ctx.fonts.mono ? std::floor(theme::fontBaselineDelta(ctx.fonts.mono, theme::kFontSizeMono) + 0.5f) : 0.0f;
       auto row = [&](const char* k, const char* desc) {
@@ -171,10 +169,11 @@ void draw_shortcuts_modal(GuiAppContext& ctx) {
         ImGui::TextColored(theme::colors::kAccentHover, "%s", k);
         if (ctx.fonts.mono) ImGui::PopFont();
         ImGui::TableSetColumnIndex(1);
-        ImGui::TextUnformatted(desc);
+        ImGui::TextWrapped("%s", desc);
       };
       row("Ctrl + K", "打开全局命令面板（搜索命令 / 相机 / 参数页）");
       row("Ctrl + E", "切换 工作室简洁模式 / 研发专家工作台");
+      row("Ctrl + + / - / 0", "放大 / 缩小 / 重置界面缩放 (85% ~ 150%)");
       row("Z", "进入 / 退出纯净审片模式（全屏无 UI）");
       row("Space", "开始 / 暂停 / 继续训练");
       row("Tab", "切换 3D 视口 / GT 图像对比");
@@ -186,19 +185,21 @@ void draw_shortcuts_modal(GuiAppContext& ctx) {
       row("WASD / QE", "第一人称漫游（Shift 加速 · Alt 慢速 · 右键+滚轮调速）");
       row("Ctrl + B", "展开 / 收起右侧审查器");
       row("Ctrl + F", "展开专家态并聚焦参数搜索框");
-      row("` (反引号)", "直达底部实时日志终端");
+      row("` (反引号)", "独立展开 / 收起底部实时日志终端");
       row("F1  /  ?", "打开 / 关闭此快捷键速查表");
       ImGui::EndTable();
     }
     ImGui::Spacing();
-    const float close_w = 108.0f * dpi;
+    ImGui::Separator();
+    ImGui::Spacing();
+    const float close_w = std::max(112.0f * dpi, ImGui::CalcTextSize("关闭").x + ImGui::GetStyle().FramePadding.x * 2.4f);
     ImGui::SetCursorPosX(ImGui::GetCursorPosX() + std::max(0.0f, (ImGui::GetContentRegionAvail().x - close_w) * 0.5f));
     if (ImGui::Button("关闭", ImVec2(close_w, 0.0f)) ||
         ImGui::IsKeyPressed(ImGuiKey_Escape) ||
         (!ImGui::IsWindowAppearing() && toggle_close)) {
       ImGui::CloseCurrentPopup();
     }
-    ImGui::EndPopup();
+    if (ImGui::IsItemHovered()) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
   }
 }
 

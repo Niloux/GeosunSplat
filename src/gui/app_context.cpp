@@ -26,23 +26,31 @@ bool isSupportedStandaloneFile(const std::filesystem::path& p) {
   return ext == ".ply" || ext == ".sog" || ext == ".gsckpt" || ext == ".resume";
 }
 
-bool confirmReplaceUnexportedIfNeeded(const GuiAppContext& ctx) {
-  if (!ctx.session.hasUnexportedResult() || ctx.session.isLoading() ||
-      ctx.session.isTraining() || ctx.session.isExporting()) {
-    return true;
-  }
-  const int ans = MessageBoxW(
-      ctx.host.hwnd(),
-      L"当前训练结果尚未导出，确定要打开新内容并放弃当前结果吗？",
-      L"确认替换当前结果",
-      MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2);
-  return ans == IDYES;
-}
-
 }  // namespace
 
-bool GuiAppContext::confirmReplaceUnexported() const {
-  return confirmReplaceUnexportedIfNeeded(*this);
+bool GuiAppContext::needsReplaceConfirm() const noexcept {
+  return session.hasUnexportedResult() && !session.isLoading() &&
+         !session.isTraining() && !session.isExporting();
+}
+
+void GuiAppContext::queueReplaceAction(PendingSceneAction action) {
+  pending_scene_action = std::move(action);
+  pending_scene_action.active = true;
+  show_replace_confirm_modal = true;
+}
+
+void GuiAppContext::executePendingSceneAction() {
+  if (!pending_scene_action.active) return;
+  PendingSceneAction act = std::move(pending_scene_action);
+  pending_scene_action = {};
+  if (!act.config_path.empty()) {
+    openConfig(act.config_path);
+  }
+  if (!act.dataset_path.empty()) {
+    openDataset(act.dataset_path, act.auto_load_config, true);
+  } else if (!act.file_path.empty()) {
+    openFile(act.file_path, true);
+  }
 }
 
 void GuiAppContext::clearViewportStateOnSceneReset() {
@@ -76,7 +84,14 @@ void GuiAppContext::syncCameraSplitFromConfig() {
 
 void GuiAppContext::openDataset(const std::filesystem::path& dir, bool auto_load_config, bool skip_confirm) {
   if (dir.empty()) return;
-  if (!skip_confirm && !confirmReplaceUnexportedIfNeeded(*this)) return;
+  if (!skip_confirm && needsReplaceConfirm()) {
+    queueReplaceAction(PendingSceneAction{
+        .active = true,
+        .dataset_path = dir,
+        .auto_load_config = auto_load_config,
+    });
+    return;
+  }
   std::string err;
   if (!session.startLoadDatasetAsync(dir, err, auto_load_config)) {
     banner_error = err;
@@ -113,7 +128,13 @@ void GuiAppContext::openFile(const std::filesystem::path& file, bool skip_confir
     banner_error = "不支持的文件格式（仅支持 .ply / .sog / .gsckpt / .resume）";
     return;
   }
-  if (!skip_confirm && !confirmReplaceUnexportedIfNeeded(*this)) return;
+  if (!skip_confirm && needsReplaceConfirm()) {
+    queueReplaceAction(PendingSceneAction{
+        .active = true,
+        .file_path = file,
+    });
+    return;
+  }
   std::string err;
   if (!session.startLoadStandaloneFileAsync(file, err)) {
     banner_error = err;

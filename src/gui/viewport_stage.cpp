@@ -97,7 +97,7 @@ void drawWelcomeLauncher(
       ImGui::SetCursorScreenPos(ImVec2(logo_pos.x, logo_pos.y + logo_sz + 18.0f * dpi_scale));
 
       // Interactive dashed drop zone
-      const float drop_h = 112.0f * dpi_scale;
+      const float drop_h = std::max(126.0f * dpi_scale, ImGui::GetTextLineHeight() * 4.5f + 56.0f * dpi_scale);
       const ImVec2 dmin = ImGui::GetCursorScreenPos();
       const ImVec2 dmax(dmin.x + col_w, dmin.y + drop_h);
       const bool drop_clicked = ImGui::InvisibleButton("##DropZoneClick", ImVec2(col_w, drop_h));
@@ -118,22 +118,26 @@ void drawWelcomeLauncher(
           6.0f * dpi_scale, 4.5f * dpi_scale, 1.0f);
 
       const float dcx = (dmin.x + dmax.x) * 0.5f;
+      const float icon_y = dmin.y + 30.0f * dpi_scale;
       theme::drawIcon(
           card_dl, theme::IconType::Folder,
-          ImVec2(dcx, dmin.y + 32.0f * dpi_scale),
-          22.0f * dpi_scale,
+          ImVec2(dcx, icon_y),
+          24.0f * dpi_scale,
           theme::colors::u32(drop_hov ? theme::colors::kAccent : theme::colors::kTextSecondary));
       const char* drop_main = "拖放数据集目录或模型文件至此窗口";
       const ImVec2 dm_sz = ImGui::CalcTextSize(drop_main);
+      const float dm_y = icon_y + 20.0f * dpi_scale;
       card_dl->AddText(
-          ImVec2(dcx - dm_sz.x * 0.5f, dmin.y + 54.0f * dpi_scale),
+          ImVec2(dcx - dm_sz.x * 0.5f, dm_y),
           theme::colors::u32(theme::colors::kTextPrimary), drop_main);
       ImGui::PushFont(nullptr, theme::kFontSizeSmall);
       const char* drop_sub = "支持 SceneBundle v3 / COLMAP 目录 · .ply / .sog / .gsckpt";
-      const ImVec2 ds_sz = ImGui::CalcTextSize(drop_sub);
+      const float sub_max_w = std::max(120.0f * dpi_scale, col_w - 20.0f * dpi_scale);
+      const ImVec2 ds_sz = ImGui::CalcTextSize(drop_sub, nullptr, false, sub_max_w);
       card_dl->AddText(
-          ImVec2(dcx - ds_sz.x * 0.5f, dmin.y + 76.0f * dpi_scale),
-          theme::colors::u32(theme::colors::kTextMuted), drop_sub);
+          ImGui::GetFont(), ImGui::GetFontSize(),
+          ImVec2(dcx - ds_sz.x * 0.5f, dm_y + dm_sz.y + 6.0f * dpi_scale),
+          theme::colors::u32(theme::colors::kTextMuted), drop_sub, nullptr, sub_max_w);
       ImGui::PopFont();
 
       if (drop_clicked) {
@@ -143,7 +147,7 @@ void drawWelcomeLauncher(
       ImGui::Dummy(ImVec2(0.0f, 10.0f * dpi_scale));
 
       // Primary + Secondary CTAs
-      const float btn_h = 34.0f * dpi_scale;
+      const float btn_h = std::max(38.0f * dpi_scale, ImGui::GetFrameHeight() + 8.0f * dpi_scale);
       const float gap = 8.0f * dpi_scale;
       const float primary_w = std::floor((col_w - gap) * 0.56f);
       const float secondary_w = col_w - gap - primary_w;
@@ -204,8 +208,12 @@ void drawWelcomeLauncher(
       }
 
       const size_t show_n = std::min<size_t>(5, ctx.ui_state.recent.size());
-      const float row_h = 44.0f * dpi_scale;
-      const float icon_sz = 15.0f * dpi_scale;
+      const float body_lh = ImGui::GetTextLineHeight();
+      ImGui::PushFont(nullptr, theme::kFontSizeSmall);
+      const float small_lh = ImGui::GetTextLineHeight();
+      ImGui::PopFont();
+      const float row_h = std::max(50.0f * dpi_scale, body_lh + small_lh + 18.0f * dpi_scale);
+      const float icon_sz = 16.0f * dpi_scale;
       const float row_round = 7.0f * dpi_scale;
       ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(ui_style.ItemSpacing.x, 4.0f * dpi_scale));
       for (size_t ri = 0; ri < show_n; ++ri) {
@@ -268,7 +276,7 @@ void drawWelcomeLauncher(
         const float max_path_w = std::max(40.0f * dpi_scale, rmax.x - text_x - 10.0f * dpi_scale);
         const std::string disp_dir = theme::elideMiddleUtf8(parent_dir, max_path_w, 0.35f);
         card_dl->AddText(
-            ImVec2(text_x, rmin.y + 24.0f * dpi_scale),
+            ImVec2(text_x, rmin.y + 9.0f * dpi_scale + body_lh),
             theme::colors::u32(theme::colors::kTextMuted),
             disp_dir.c_str());
         ImGui::PopFont();
@@ -854,12 +862,13 @@ void draw_center_stage(
             const ImVec2 qp_max = ImGui::GetItemRectMax();
             ImGui::SetNextWindowPos(ImVec2(qp_max.x, qp_max.y + 6.0f * dpi_scale),
                                     ImGuiCond_Appearing, ImVec2(1.0f, 0.0f));
-            if (ImGui::BeginPopup("##VpQuickPop")) {
+            if (theme::PopupScope pop("##VpQuickPop", dpi_scale); pop) {
+              const float ctrl_w = 184.0f * dpi_scale;
               {
                 constexpr const char* kLensModes[] = {
                     "透视 (Pinhole)", "匹配原相机", "鱼眼 (Fisheye)"};
                 int lm = static_cast<int>(ctx.render_settings.lens_mode);
-                ImGui::SetNextItemWidth(160.0f * dpi_scale);
+                ImGui::SetNextItemWidth(ctrl_w);
                 if (theme::combo("镜头模型", &lm, kLensModes, IM_ARRAYSIZE(kLensModes))) {
                   ctx.render_settings.lens_mode = static_cast<ViewportLensMode>(lm);
                   if (ctx.render_settings.lens_mode == ViewportLensMode::Pinhole) {
@@ -876,7 +885,7 @@ void draw_center_stage(
                       (ctx.render_settings.lens_mode == ViewportLensMode::MatchCamera &&
                        locked_cam != nullptr && !ctx.nav.isGliding());
                   ImGui::BeginDisabled(fov_locked_to_cam);
-                  ImGui::SetNextItemWidth(160.0f * dpi_scale);
+                  ImGui::SetNextItemWidth(ctrl_w);
                   if (ImGui::SliderFloat("视口 FOV", &ctx.render_settings.vfov_deg, 25.0f, 120.0f, "%.0f°")) {
                     ctx.nav.setVfovDeg(ctx.render_settings.vfov_deg);
                   }
@@ -885,7 +894,7 @@ void draw_center_stage(
                     ImGui::SetTooltip("已锁定原相机内参，拖动脱离相机后生效");
                   }
                 } else if (ctx.render_settings.lens_mode == ViewportLensMode::Fisheye) {
-                  ImGui::SetNextItemWidth(160.0f * dpi_scale);
+                  ImGui::SetNextItemWidth(ctrl_w);
                   if (ImGui::SliderFloat("鱼眼 FOV", &ctx.render_settings.fisheye_fov_deg, 60.0f, 210.0f, "%.0f°")) {
                     ctx.nav.markDirty();
                   }
@@ -900,7 +909,7 @@ void draw_center_stage(
                 int axis = (current != std::end(kUpDirections))
                                ? static_cast<int>(current - std::begin(kUpDirections))
                                : 4;
-                ImGui::SetNextItemWidth(160.0f * dpi_scale);
+                ImGui::SetNextItemWidth(ctrl_w);
                 if (theme::combo("朝上方向", &axis, kUpLabels, IM_ARRAYSIZE(kUpLabels))) {
                   ctx.viewport_bridge.setStandaloneWorldUp(kUpDirections[axis], ctx.nav);
                 }
@@ -909,19 +918,20 @@ void draw_center_stage(
                 if (ctx.session.hasSplats() && ctx.session.hasPointCloud()) {
                   constexpr const char* kPcSources[] = {"高斯中心", "初始点云 (SfM/LAS)"};
                   int pc_src = static_cast<int>(ctx.render_settings.point_cloud_source);
-                  ImGui::SetNextItemWidth(160.0f * dpi_scale);
+                  ImGui::SetNextItemWidth(ctrl_w);
                   if (theme::combo("点云来源", &pc_src, kPcSources, IM_ARRAYSIZE(kPcSources))) {
                     ctx.render_settings.point_cloud_source = static_cast<PointCloudSource>(pc_src);
                     ctx.nav.markDirty();
                   }
                 }
-                ImGui::SetNextItemWidth(160.0f * dpi_scale);
+                ImGui::SetNextItemWidth(ctrl_w);
                 if (ImGui::SliderInt("点云像素半径", &ctx.render_settings.point_radius, 0, 3))
                   ctx.nav.markDirty();
               }
+              ImGui::Spacing();
               if (ImGui::BeginTable("##QpToggles", 2, ImGuiTableFlags_SizingStretchProp)) {
                 ImGui::TableSetupColumn("Label", ImGuiTableColumnFlags_WidthStretch, 0.72f);
-                ImGui::TableSetupColumn("Ctrl", ImGuiTableColumnFlags_WidthFixed, 42.0f * dpi_scale);
+                ImGui::TableSetupColumn("Ctrl", ImGuiTableColumnFlags_WidthFixed, 48.0f * dpi_scale);
                 auto qp_toggle = [&](const char* lbl, const char* tid, bool* val, bool mark_nav) {
                   ImGui::TableNextRow();
                   ImGui::TableNextColumn();
@@ -940,7 +950,6 @@ void draw_center_stage(
                 qp_toggle("视口性能 HUD", "##QpHud", &ctx.show_hud, false);
                 ImGui::EndTable();
               }
-              ImGui::EndPopup();
             }
 
             ImGui::SameLine();
@@ -1095,8 +1104,8 @@ void draw_center_stage(
 
     if (load_st.active) {
       ImGui::GetWindowDrawList()->AddRectFilled(rect_min, rect_max, IM_COL32(8, 10, 12, 178));
-      const float lcard_w = std::min(360.0f * dpi_scale, avail.x - 32.0f * dpi_scale);
-      const float lcard_h = 136.0f * dpi_scale;
+      const float lcard_w = std::min(400.0f * dpi_scale, avail.x - 32.0f * dpi_scale);
+      const float lcard_h = std::max(156.0f * dpi_scale, ImGui::GetTextLineHeight() * 2.5f + 96.0f * dpi_scale);
       const ImVec2 lpos(
           rect_min.x + (avail.x - lcard_w) * 0.5f,
           rect_min.y + (avail.y - lcard_h) * 0.5f);

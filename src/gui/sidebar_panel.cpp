@@ -702,7 +702,6 @@ void draw_sidebar_panel(
     float cur_right_w,
     float target_right_w) {
   const ImGuiViewport* vp = ImGui::GetMainViewport();
-  const ImGuiStyle& ui_style = ImGui::GetStyle();
   const float dpi = ctx.dpi_scale;
   const ImU32 hairline_col = theme::colors::u32(theme::colors::kBorderSubtle);
 
@@ -731,28 +730,7 @@ void draw_sidebar_panel(
   }
 
   if (request_reset_modal) {
-    ImGui::OpenPopup("确认重置训练##ConfirmReset");
-  }
-  ImGui::SetNextWindowPos(vp->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
-  if (ImGui::BeginPopupModal("确认重置训练##ConfirmReset", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
-    const auto& st = ctx.stats;
-    ImGui::TextWrapped("确定要重置当前训练吗？\n当前已完成 %d / %d 步训练，重置后进度将被清空。",
-                       st.iteration, st.total_iterations);
-    ImGui::Spacing();
-    const float modal_btn_w = 108.0f * dpi;
-    const float total_btns_w = modal_btn_w * 2.0f + ui_style.ItemSpacing.x;
-    ImGui::SetCursorPosX(ImGui::GetCursorPosX() + std::max(0.0f, ImGui::GetContentRegionAvail().x - total_btns_w));
-    if (ImGui::Button("取消", ImVec2(modal_btn_w, 0.0f)) || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
-      ImGui::CloseCurrentPopup();
-    }
-    ImGui::SameLine();
-    theme::pushDangerButtonColors();
-    if (ImGui::Button("确认重置", ImVec2(modal_btn_w, 0.0f))) {
-      ctx.resetTraining();
-      ImGui::CloseCurrentPopup();
-    }
-    theme::popButtonColors();
-    ImGui::EndPopup();
+    ctx.show_reset_confirm_modal = true;
   }
 
   ImGui::GetWindowDrawList()->AddLine(

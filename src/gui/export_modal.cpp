@@ -55,7 +55,9 @@ std::filesystem::path default_export_path(
     const app::ModelSummary& ms,
     int format_idx) {
   std::filesystem::path dir;
-  if (!ctx.session.outputPath().empty()) {
+  if (const auto last_run = ctx.session.lastRunOutputDir(); !last_run.empty()) {
+    dir = last_run;
+  } else if (!ctx.session.outputPath().empty()) {
     dir = ctx.session.outputPath();
   } else if (!ctx.session.dataPath().empty()) {
     dir = ctx.session.dataPath();
@@ -115,13 +117,10 @@ void draw_export_modal(GuiAppContext& ctx) {
     st.open_requested = false;
   }
 
-  const ImGuiViewport* vp = ImGui::GetMainViewport();
-  ImGui::SetNextWindowPos(vp->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
   const float dpi = ctx.dpi_scale;
-  ImGui::SetNextWindowSize(ImVec2(540.0f * dpi, 0.0f), ImGuiCond_Appearing);
-
   bool modal_open = true;
-  if (!ImGui::BeginPopupModal("导出 3DGS 模型##ExportModal", &modal_open, ImGuiWindowFlags_AlwaysAutoResize)) {
+  theme::ModalScope modal("导出 3DGS 模型##ExportModal", &modal_open, 600.0f, dpi);
+  if (!modal) {
     return;
   }
 
@@ -144,11 +143,30 @@ void draw_export_modal(GuiAppContext& ctx) {
   theme::kpiTile("预估体积", est_s.c_str(), ctx.fonts.mono, theme::colors::kAccent, tile_w);
 
   ImGui::Spacing();
-  ImGui::Spacing();
 
-  // 2. Two Visual Format Cards (PLY vs SOG)
+  // 2. Two Visual Format Cards (PLY vs SOG) — dynamic wrapped height so text never overflows
+  constexpr const char* kPlyTitle = "标准 PLY (.ply)";
+  constexpr const char* kPlyDesc = "全精度 SH0 通用格式，兼容主流 3DGS 查看器";
+  constexpr const char* kSogTitle = "压缩 SOG (.sog)";
+  constexpr const char* kSogDesc = "体积缩小约 8x，适合网页与交付分发";
+
   const float card_w = (avail_w - kpi_gap) * 0.5f;
-  const float card_h = 62.0f * dpi;
+  const float card_pad_x = 13.0f * dpi;
+  const float card_pad_y = 11.0f * dpi;
+  const float card_inner_w = std::max(80.0f * dpi, card_w - card_pad_x * 2.0f);
+
+  if (ctx.fonts.ui_semibold) ImGui::PushFont(ctx.fonts.ui_semibold, theme::kFontSizeBody);
+  const float title_h = ImGui::GetTextLineHeight();
+  if (ctx.fonts.ui_semibold) ImGui::PopFont();
+
+  ImGui::PushFont(nullptr, theme::kFontSizeSmall);
+  const float desc_h_ply = ImGui::CalcTextSize(kPlyDesc, nullptr, false, card_inner_w).y;
+  const float desc_h_sog = ImGui::CalcTextSize(kSogDesc, nullptr, false, card_inner_w).y;
+  ImGui::PopFont();
+
+  const float title_desc_gap = 6.0f * dpi;
+  const float card_h = std::max(76.0f * dpi, card_pad_y * 2.0f + title_h + title_desc_gap + std::max(desc_h_ply, desc_h_sog));
+
   auto drawFormatCard = [&](const char* id, const char* title, const char* desc, int idx) {
     const bool sel = (st.format_idx == idx);
     const ImVec2 pmin = ImGui::GetCursorScreenPos();
@@ -157,23 +175,29 @@ void draw_export_modal(GuiAppContext& ctx) {
     const bool hovered = ImGui::IsItemHovered();
     if (hovered) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
     ImDrawList* dl = ImGui::GetWindowDrawList();
-    const float r = 6.0f * dpi;
+    const float r = 7.0f * dpi;
     dl->AddRectFilled(pmin, pmax,
                       theme::colors::u32(sel ? theme::colors::kAccentMuted
-                                             : (hovered ? theme::colors::kBgElevated : theme::colors::kBgCanvas)),
+                                             : (hovered ? theme::colors::kBgInteractive : theme::colors::kBgCanvas)),
                       r);
     dl->AddRect(pmin, pmax,
                 theme::colors::u32(sel ? theme::colors::kAccentBorder
                                        : (hovered ? theme::colors::kBorderStrong : theme::colors::kBorderSubtle)),
                 r, 0, 1.0f);
+
+    dl->PushClipRect(pmin, pmax, true);
     if (ctx.fonts.ui_semibold) ImGui::PushFont(ctx.fonts.ui_semibold, theme::kFontSizeBody);
-    dl->AddText(ImVec2(pmin.x + 12.0f * dpi, pmin.y + 10.0f * dpi),
-                theme::colors::u32(theme::colors::kTextPrimary), title);
+    dl->AddText(ImGui::GetFont(), ImGui::GetFontSize(),
+                ImVec2(pmin.x + card_pad_x, pmin.y + card_pad_y),
+                theme::colors::u32(theme::colors::kTextPrimary), title, nullptr, card_inner_w);
     if (ctx.fonts.ui_semibold) ImGui::PopFont();
+
     ImGui::PushFont(nullptr, theme::kFontSizeSmall);
-    dl->AddText(ImVec2(pmin.x + 12.0f * dpi, pmin.y + 34.0f * dpi),
-                theme::colors::u32(theme::colors::kTextSecondary), desc);
+    dl->AddText(ImGui::GetFont(), ImGui::GetFontSize(),
+                ImVec2(pmin.x + card_pad_x, pmin.y + card_pad_y + title_h + title_desc_gap),
+                theme::colors::u32(theme::colors::kTextSecondary), desc, nullptr, card_inner_w);
     ImGui::PopFont();
+    dl->PopClipRect();
 
     if (clicked && st.format_idx != idx) {
       st.format_idx = idx;
@@ -184,15 +208,14 @@ void draw_export_modal(GuiAppContext& ctx) {
       st.inline_error.clear();
     }
   };
-  drawFormatCard("##FmtCardPly", "标准 PLY (.ply)", "全精度 SH0 通用格式，兼容主流 3DGS 查看器", 0);
+  drawFormatCard("##FmtCardPly", kPlyTitle, kPlyDesc, 0);
   ImGui::SameLine(0.0f, kpi_gap);
-  drawFormatCard("##FmtCardSog", "压缩 SOG (.sog)", "体积缩小约 8x，适合网页与交付分发", 1);
+  drawFormatCard("##FmtCardSog", kSogTitle, kSogDesc, 1);
 
-  ImGui::Spacing();
   ImGui::Spacing();
 
   // 3. Export Switches & Path
-  const float label_col_w = 96.0f * dpi;
+  const float label_col_w = 104.0f * dpi;
   if (ImGui::BeginTable("##TblExportModal", 2, ImGuiTableFlags_SizingStretchProp)) {
     ImGui::TableSetupColumn("Label", ImGuiTableColumnFlags_WidthFixed, label_col_w);
     ImGui::TableSetupColumn("Control", ImGuiTableColumnFlags_WidthStretch);
@@ -203,11 +226,13 @@ void draw_export_modal(GuiAppContext& ctx) {
     ImGui::TextColored(theme::colors::kTextSecondary, "光照格式");
     ImGui::TableSetColumnIndex(1);
     ImGui::AlignTextToFramePadding();
+    ImGui::PushStyleColor(ImGuiCol_Text, theme::colors::kTextMuted);
     if (ms.sb_lobes > 0) {
-      ImGui::TextColored(theme::colors::kTextMuted, "PLY / SOG 固定导出标准 SH0 (完整 SB 请保存 .gsckpt)");
+      ImGui::TextWrapped("PLY / SOG 固定导出标准 SH0 (完整 SB 请保存 .gsckpt)");
     } else {
-      ImGui::TextColored(theme::colors::kTextMuted, "标准 SH0 漫反射");
+      ImGui::TextWrapped("标准 SH0 漫反射");
     }
+    ImGui::PopStyleColor();
 
     ImGui::TableNextRow();
     ImGui::TableSetColumnIndex(0);
@@ -222,19 +247,17 @@ void draw_export_modal(GuiAppContext& ctx) {
     ImGui::EndDisabled();
     ImGui::SameLine();
     ImGui::AlignTextToFramePadding();
-    if (ms.has_skybox) {
-      ImGui::TextColored(theme::colors::kTextSecondary, "包含远景天空球高斯基元");
-    } else {
-      ImGui::TextColored(theme::colors::kTextMuted, "当前场景无天空背景");
-    }
+    ImGui::PushStyleColor(ImGuiCol_Text, ms.has_skybox ? theme::colors::kTextSecondary : theme::colors::kTextMuted);
+    ImGui::TextWrapped("%s", ms.has_skybox ? "包含远景天空球高斯基元" : "当前场景无天空背景");
+    ImGui::PopStyleColor();
 
     ImGui::TableNextRow();
     ImGui::TableSetColumnIndex(0);
     ImGui::AlignTextToFramePadding();
     ImGui::TextColored(theme::colors::kTextSecondary, "保存路径");
     ImGui::TableSetColumnIndex(1);
-    const float browse_w = 78.0f * dpi;
-    const float input_w = std::max(180.0f * dpi, ImGui::GetContentRegionAvail().x - browse_w - style.ItemSpacing.x);
+    const float browse_w = std::max(78.0f * dpi, ImGui::CalcTextSize("浏览").x + style.FramePadding.x * 2.2f);
+    const float input_w = std::max(160.0f * dpi, ImGui::GetContentRegionAvail().x - browse_w - style.ItemSpacing.x);
     ImGui::SetNextItemWidth(input_w);
     if (ImGui::InputText("##ExportPath", st.path_buf, sizeof(st.path_buf))) {
       st.inline_error.clear();
@@ -266,7 +289,9 @@ void draw_export_modal(GuiAppContext& ctx) {
 
   if (!st.inline_error.empty()) {
     ImGui::Spacing();
-    ImGui::TextColored(theme::colors::kDanger, "%s", st.inline_error.c_str());
+    ImGui::PushStyleColor(ImGuiCol_Text, theme::colors::kDanger);
+    ImGui::TextWrapped("%s", st.inline_error.c_str());
+    ImGui::PopStyleColor();
   }
 
   ImGui::Spacing();
@@ -275,16 +300,19 @@ void draw_export_modal(GuiAppContext& ctx) {
 
   const bool is_training = (ctx.stats.state == app::SessionState::Training);
   if (is_training) {
-    ImGui::TextColored(theme::colors::kWarning, "训练进行中，请先暂停或停止训练后再导出。");
+    ImGui::PushStyleColor(ImGuiCol_Text, theme::colors::kWarning);
+    ImGui::TextWrapped("训练进行中，请先暂停或停止训练后再导出。");
+    ImGui::PopStyleColor();
     ImGui::Spacing();
   }
 
-  const float btn_w = 110.0f * dpi;
+  const float btn_w = std::max(114.0f * dpi, ImGui::CalcTextSize("开始导出").x + style.FramePadding.x * 2.4f);
   const float total_btns_w = btn_w * 2.0f + style.ItemSpacing.x;
   ImGui::SetCursorPosX(ImGui::GetCursorPosX() + std::max(0.0f, ImGui::GetContentRegionAvail().x - total_btns_w));
   if (ImGui::Button("取消", ImVec2(btn_w, 0.0f)) || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
     ImGui::CloseCurrentPopup();
   }
+  if (ImGui::IsItemHovered()) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
   ImGui::SameLine();
 
   const bool can_export = ctx.session.hasSplats() && !is_training && !ctx.export_status.active && !ctx.loading_status.active;
@@ -313,10 +341,9 @@ void draw_export_modal(GuiAppContext& ctx) {
       }
     }
   }
+  if (ImGui::IsItemHovered()) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
   theme::popButtonColors();
   ImGui::EndDisabled();
-
-  ImGui::EndPopup();
 }
 
 }  // namespace geosun::splat::gui
