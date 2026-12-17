@@ -506,6 +506,58 @@ TEST(RunArtifactsTest, WriteAndReadEvalSummaryJsonPreservesHistoryAndHandlesCorr
 
   std::filesystem::remove_all(dir, ec);
 }
+
+TEST(TrainingSessionTest, ValidateResumeIterationsAndConfigRestoreAndSceneReset) {
+  std::string err;
+  EXPECT_FALSE(TrainingSession::validateResumeIterations(5000, 5000, err));
+  EXPECT_FALSE(err.empty());
+  err.clear();
+  EXPECT_FALSE(TrainingSession::validateResumeIterations(5000, 3000, err));
+  EXPECT_FALSE(err.empty());
+  err.clear();
+  EXPECT_TRUE(TrainingSession::validateResumeIterations(5000, 10000, err));
+
+  TrainingSession session;
+  const auto cli_dir = std::filesystem::temp_directory_path() / "gsplat_cli_out_once";
+  session.setInitialCliOutputPath(cli_dir);
+  EXPECT_EQ(session.outputPath(), cli_dir);
+  EXPECT_TRUE(session.outputPathExplicit());
+  EXPECT_FALSE(session.consumeRunCompletion().completed);
+
+  CheckpointHeaderInfo info{};
+  info.version = 2;
+  info.iteration = 8000;
+  info.splat_count = 1000;
+  info.num_sb_lobes = 2;
+  info.config.iterations = 25000;
+  info.config.test_every = 6;
+  info.config.sb_lobes = 1;  // deliberately out of sync with model num_sb_lobes
+  auto restore_st = session.restoreConfigFromCheckpointHeader(info);
+  ASSERT_TRUE(restore_st.has_value()) << restore_st.error();
+  EXPECT_EQ(session.config().iterations, 25000);
+  EXPECT_EQ(session.config().test_every, 6);
+  EXPECT_EQ(session.config().sb_lobes, 2);  // synced from checkpoint header num_sb_lobes
+
+  TrainingLaunchOptions empty_launch{};
+  err.clear();
+  EXPECT_FALSE(session.startTraining(empty_launch, err));
+  EXPECT_FALSE(err.empty());
+
+  // After switching to another dataset load (even if invalid), sticky explicit output path must clear.
+  const auto bad_dir = std::filesystem::temp_directory_path() / "gsplat_nonexistent_reset_test";
+  std::error_code ec;
+  std::filesystem::remove_all(bad_dir, ec);
+  session.setOutputPath(cli_dir, true);
+  err.clear();
+  ASSERT_TRUE(session.startLoadDatasetAsync(bad_dir, err, true)) << err;
+  for (int i = 0; i < 200; ++i) {
+    if (session.consumeCompletedLoad().completed) break;
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  EXPECT_TRUE(session.outputPath().empty());
+  EXPECT_FALSE(session.outputPathExplicit());
+  EXPECT_TRUE(session.lastRunOutputDir().empty());
+}
 #endif
 
 }  // namespace

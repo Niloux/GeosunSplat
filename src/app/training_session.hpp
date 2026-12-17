@@ -2,8 +2,10 @@
 #pragma once
 
 #include "app/cli_parser.hpp"
+#include "app/run_artifacts.hpp"
 #include "base/log.hpp"
 #include "engine/trainer.hpp"
+#include "io/checkpoint_io.hpp"
 #include "io/colmap_reader.hpp"
 #include "io/frame_prefetcher.hpp"
 #include "model/gaussian_model.hpp"
@@ -127,6 +129,26 @@ struct ExportRequest {
   bool include_background = true;
 };
 
+struct TrainingLaunchOptions {
+  std::filesystem::path output_dir;
+  RunPersistenceOptions persistence{};
+  std::filesystem::path resume_checkpoint_path;
+  bool append_log = false;
+  bool clean_existing_before_start = false;
+};
+
+struct RunCompletionSummary {
+  bool completed = false;
+  SessionState end_state = SessionState::Idle;
+  int final_iter = 0;
+  int total_iters = 0;
+  std::filesystem::path output_dir;
+  std::filesystem::path checkpoint_path;
+  std::filesystem::path eval_summary_path;
+  std::vector<std::filesystem::path> exported_files;
+  std::vector<std::string> warnings;
+};
+
 struct TrainingStats {
   SessionState state = SessionState::Idle;
   int iteration = 0;
@@ -136,6 +158,7 @@ struct TrainingStats {
   double elapsed_seconds = 0.0;
   double recent_iters_per_sec = 0.0;
   std::string last_error;
+  std::string finalizing_stage;
   bool has_skybox = false;
   bool has_appearance = false;
   std::optional<EvalResultSummary> last_eval;
@@ -170,10 +193,15 @@ class TrainingSession {
   }
   bool needsDatasetReload() const noexcept;
 
+  static bool validateResumeIterations(int checkpoint_iter, int target_iterations, std::string& error_out);
+  Status restoreConfigFromCheckpointHeader(const CheckpointHeaderInfo& info);
+
   bool startTraining(std::string& error_out);
+  bool startTraining(const TrainingLaunchOptions& launch, std::string& error_out);
   void pauseTraining();
   void stopTraining();
   bool resetTraining(std::string& error_out);
+  RunCompletionSummary consumeRunCompletion();
 
   void pollUpdates(double dt_seconds);
 
@@ -206,10 +234,18 @@ class TrainingSession {
   const std::filesystem::path& dataPath() const noexcept { return data_path_; }
   const std::filesystem::path& outputPath() const noexcept { return output_path_; }
   bool outputPathExplicit() const noexcept { return output_path_explicit_; }
+  void setInitialCliOutputPath(const std::filesystem::path& p) {
+    pending_cli_output_path_ = p;
+    output_path_ = p;
+    output_path_explicit_ = !p.empty();
+  }
   void setOutputPath(const std::filesystem::path& p, bool is_explicit) {
+    pending_cli_output_path_.clear();
     output_path_ = p;
     output_path_explicit_ = is_explicit;
   }
+  std::filesystem::path lastRunOutputDir() const;
+  std::filesystem::path lastSavedCheckpointPath() const;
   const std::string& outputName() const noexcept { return output_name_; }
   void setOutputName(std::string name) { output_name_ = std::move(name); }
 
@@ -302,6 +338,7 @@ class TrainingSession {
   ScenePolicySummary policy_summary_{};
 
   std::filesystem::path data_path_;
+  std::filesystem::path pending_cli_output_path_;
   std::filesystem::path output_path_;
   bool output_path_explicit_ = false;
   std::string output_name_ = "splats";
@@ -355,7 +392,11 @@ class TrainingSession {
   bool cached_has_skybox_ = false;
   bool cached_is_point_cloud_ = false;
   std::string last_error_;
+  std::string finalizing_stage_;
   std::string pending_perceptual_warning_;
+  std::filesystem::path last_run_output_dir_;
+  std::filesystem::path last_saved_checkpoint_path_;
+  std::optional<RunCompletionSummary> pending_run_completion_;
   double train_elapsed_sec_ = 0.0;
   std::deque<std::pair<double, int>> speed_samples_;
   double recent_iters_per_sec_ = 0.0;

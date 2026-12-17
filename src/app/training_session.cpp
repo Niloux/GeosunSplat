@@ -60,6 +60,54 @@ size_t estimate_model_gpu_bytes(const GaussianModel& m) noexcept {
          m.free_mask.bytes();
 }
 
+EvalHistoryRecord eval_summary_to_record(int iter, const EvalSummary& ev) {
+  return EvalHistoryRecord{
+      .iter = iter,
+      .mean_psnr = ev.mean_psnr,
+      .mean_ssim = ev.mean_ssim,
+      .mean_l1 = ev.mean_l1,
+      .mean_flip = ev.mean_flip,
+      .mean_flip_p95 = ev.mean_flip_p95,
+      .has_flip = ev.num_flip_views > 0,
+      .mean_lpips = ev.mean_lpips,
+      .mean_dists = ev.mean_dists,
+      .has_perceptual = ev.num_perceptual_views > 0,
+      .mean_depth_mae_m = ev.mean_depth_mae_m,
+      .has_depth = ev.num_depth_views > 0,
+      .mean_hole_ratio_95 = ev.mean_hole_ratio_95,
+      .has_alpha = ev.num_alpha_views > 0,
+  };
+}
+
+EvalHistoryPoint eval_record_to_point(const EvalHistoryRecord& rec) {
+  return EvalHistoryPoint{
+      .iter = static_cast<float>(rec.iter),
+      .psnr = rec.mean_psnr,
+      .ssim = rec.mean_ssim,
+      .l1 = rec.mean_l1,
+      .flip_mean = rec.mean_flip,
+      .flip_p95 = rec.mean_flip_p95,
+      .has_flip = rec.has_flip,
+      .lpips = rec.mean_lpips,
+      .dists = rec.mean_dists,
+      .has_perceptual = rec.has_perceptual,
+      .depth_mae_m = rec.mean_depth_mae_m,
+      .has_depth = rec.has_depth,
+      .hole_ratio_95 = rec.mean_hole_ratio_95,
+      .has_alpha = rec.has_alpha,
+  };
+}
+
+struct ScopedRunLogFile {
+  bool attached = false;
+  ~ScopedRunLogFile() {
+    if (attached) {
+      log::flush();
+      log::close_log_file();
+    }
+  }
+};
+
 }  // namespace
 
 TrainingSession::~TrainingSession() {
@@ -127,9 +175,9 @@ void TrainingSession::clearLoadedScene() {
   has_unexported_result_.store(false, std::memory_order_release);
   policy_defaults_ = TrainConfig{};
   data_path_.clear();
-  if (!output_path_explicit_) {
-    output_path_.clear();
-  }
+  output_path_.clear();
+  output_path_explicit_ = false;
+  output_name_ = "splats";
   standalone_path_.clear();
   supervision_pack_path_.clear();
   frames_.clear();
@@ -172,7 +220,11 @@ void TrainingSession::clearLoadedScene() {
     last_eval_.reset();
     pending_eval_points_.clear();
     last_error_.clear();
+    finalizing_stage_.clear();
     pending_perceptual_warning_.clear();
+    last_run_output_dir_.clear();
+    last_saved_checkpoint_path_.clear();
+    pending_run_completion_.reset();
   }
 }
 
@@ -455,7 +507,11 @@ LoadCompletion TrainingSession::consumeCompletedLoad() {
 
   if (done->is_dataset) {
     data_path_ = done->source_path;
-    if (!output_path_explicit_ || output_path_.empty()) {
+    output_name_ = sanitize_output_stem(path_to_utf8(data_path_.filename()));
+    if (!pending_cli_output_path_.empty()) {
+      output_path_ = std::exchange(pending_cli_output_path_, {});
+      output_path_explicit_ = true;
+    } else {
       output_path_ = data_path_ / "output";
       output_path_explicit_ = false;
     }
@@ -553,7 +609,48 @@ bool TrainingSession::needsDatasetReload() const noexcept {
   return captureFingerprint() != *loaded_fingerprint_;
 }
 
+bool TrainingSession::validateResumeIterations(
+    int checkpoint_iter, int target_iterations, std::string& error_out) {
+  if (checkpoint_iter < 0) {
+    error_out = "检查点迭代步数无效";
+    return false;
+  }
+  if (target_iterations <= checkpoint_iter) {
+    error_out = std::format(
+        "目标总步数 ({}) 必须大于检查点当前步数 ({}) 才能继续训练",
+        target_iterations, checkpoint_iter);
+    return false;
+  }
+  return true;
+}
+
+Status TrainingSession::restoreConfigFromCheckpointHeader(const CheckpointHeaderInfo& info) {
+  TrainConfig restored = info.config;
+  restored.sb_lobes = std::max(0, info.num_sb_lobes);
+  if (policy_summary_.has_bundle) {
+    if (!policy_summary_.has_masks) restored.use_mask = false;
+    if (!policy_summary_.has_depths) restored.use_depth_loss = false;
+    if (!policy_summary_.has_normals) restored.use_normal_loss = false;
+    if (!info.cropbox.enabled) restored.crop_to_cropbox = false;
+  }
+  if (locked_closed_black_) {
+    restored.use_skybox = false;
+  }
+  if (auto st = validate_train_config(restored); !st) {
+    return make_error("检查点配置校验失败: " + st.error());
+  }
+  config_ = restored;
+  refreshCameraCounts();
+  return {};
+}
+
 bool TrainingSession::startTraining(std::string& error_out) {
+  TrainingLaunchOptions launch{};
+  launch.output_dir = !output_path_.empty() ? output_path_ : (data_path_ / "output");
+  return startTraining(launch, error_out);
+}
+
+bool TrainingSession::startTraining(const TrainingLaunchOptions& launch, std::string& error_out) {
   if (isLoading()) {
     error_out = "Dataset load still in progress";
     return false;
@@ -570,12 +667,51 @@ bool TrainingSession::startTraining(std::string& error_out) {
     error_out = "No dataset loaded";
     return false;
   }
+  if (launch.output_dir.empty()) {
+    error_out = "输出目录不能为空，请先选择保存路径";
+    return false;
+  }
+
+  std::optional<CheckpointHeaderInfo> prechecked_ckpt;
+  if (!launch.resume_checkpoint_path.empty()) {
+    auto info_res = peek_checkpoint_info(launch.resume_checkpoint_path);
+    if (!info_res) {
+      error_out = "无法读取续训检查点: " + info_res.error();
+      return false;
+    }
+    if (!validateResumeIterations(info_res->iteration, config_.iterations, error_out)) {
+      return false;
+    }
+    config_.sb_lobes = std::max(0, info_res->num_sb_lobes);
+    prechecked_ckpt = std::move(*info_res);
+  }
+
   if (auto st = validate_train_config(config_); !st) {
     error_out = st.error();
     return false;
   }
 
+  std::error_code dir_ec;
+  std::filesystem::create_directories(launch.output_dir, dir_ec);
+  if (dir_ec) {
+    error_out = "无法创建输出目录: " + path_to_utf8(launch.output_dir);
+    return false;
+  }
+
+  if (launch.clean_existing_before_start) {
+    if (auto clean_st = clean_run_artifacts_for_overwrite(
+            launch.output_dir, output_name_, launch.resume_checkpoint_path);
+        !clean_st) {
+      error_out = "清理旧产物失败: " + clean_st.error();
+      return false;
+    }
+  }
+
   joinTrainWorker();
+
+  output_path_ = launch.output_dir;
+  output_path_explicit_ = true;
+  pending_cli_output_path_.clear();
 
   const TrainConfig cfg_snap = config_;
   const OrientedCropBox cropbox_snap = cropbox_;
@@ -584,7 +720,16 @@ bool TrainingSession::startTraining(std::string& error_out) {
   const std::vector<uint8_t> pts_rgb_snap = points_rgb_;
   const std::filesystem::path pack_path_snap = supervision_pack_path_;
   const bool locked_black_snap = locked_closed_black_;
-  const int64_t initial_pts_count = static_cast<int64_t>(pts_xyz_snap.size() / 3);
+  const ScenePolicySummary policy_snap = policy_summary_;
+  const std::filesystem::path out_dir_snap = launch.output_dir;
+  const std::string output_stem_snap = sanitize_output_stem(output_name_);
+  const RunPersistenceOptions persist_snap = launch.persistence;
+  const std::filesystem::path resume_path_snap = launch.resume_checkpoint_path;
+  const bool append_log_snap = launch.append_log;
+  const int64_t initial_pts_count = prechecked_ckpt
+                                        ? static_cast<int64_t>(prechecked_ckpt->splat_count)
+                                        : static_cast<int64_t>(pts_xyz_snap.size() / 3);
+  const int initial_iter = prechecked_ckpt ? prechecked_ckpt->iteration : 0;
 
   countCameras(frames_snap, cfg_snap, train_cam_count_, val_cam_count_);
   loaded_fingerprint_ = captureFingerprint();
@@ -598,7 +743,7 @@ bool TrainingSession::startTraining(std::string& error_out) {
   reg_loss_values_.clear();
   splat_count_values_.clear();
   eval_history_.clear();
-  last_recorded_iter_ = -1;
+  last_recorded_iter_ = initial_iter - 1;
   stop_requested_.store(false, std::memory_order_release);
   pause_requested_.store(false, std::memory_order_release);
   has_trainer_.store(false, std::memory_order_release);
@@ -606,12 +751,15 @@ bool TrainingSession::startTraining(std::string& error_out) {
 
   {
     std::lock_guard<std::mutex> lk(load_mutex_);
-    loading_status_ = LoadingStatus{true, "正在初始化训练...", path_to_utf8(data_path_)};
+    loading_status_ = LoadingStatus{
+        true,
+        resume_path_snap.empty() ? "正在初始化训练..." : "正在从检查点恢复训练...",
+        path_to_utf8(out_dir_snap)};
   }
   {
     std::lock_guard<std::mutex> st_lk(state_mutex_);
     state_ = SessionState::Training;
-    current_iter_ = 0;
+    current_iter_ = initial_iter;
     total_iters_ = cfg_snap.iterations;
     last_loss_ = 0.0f;
     last_photo_loss_ = 0.0f;
@@ -622,14 +770,18 @@ bool TrainingSession::startTraining(std::string& error_out) {
     active_splats_ = initial_pts_count;
     cached_sb_lobes_ = cfg_snap.sb_lobes;
     cached_has_skybox_ = cfg_snap.use_skybox && !locked_black_snap;
-    cached_is_point_cloud_ = (initial_pts_count > 0);
+    cached_is_point_cloud_ = (resume_path_snap.empty() && initial_pts_count > 0);
     train_elapsed_sec_ = 0.0;
     recent_iters_per_sec_ = 0.0;
     speed_samples_.clear();
     last_eval_.reset();
     pending_eval_points_.clear();
     last_error_.clear();
+    finalizing_stage_.clear();
     pending_perceptual_warning_.clear();
+    last_run_output_dir_ = out_dir_snap;
+    last_saved_checkpoint_path_.clear();
+    pending_run_completion_.reset();
   }
 
   const int val_cam_snap = val_cam_count_;
@@ -640,7 +792,16 @@ bool TrainingSession::startTraining(std::string& error_out) {
 
   train_thread_ = std::jthread(
       [this, cfg_snap, cropbox_snap, frames_snap, pts_xyz_snap, pts_rgb_snap,
-       pack_path_snap, locked_black_snap, val_cam_snap](std::stop_token st) {
+       pack_path_snap, locked_black_snap, policy_snap, out_dir_snap, output_stem_snap,
+       persist_snap, resume_path_snap, append_log_snap, val_cam_snap](std::stop_token st) {
+        ScopedRunLogFile run_log_guard{};
+        std::vector<std::string> run_warnings;
+
+        auto set_finalizing = [&](std::string stage) {
+          std::lock_guard<std::mutex> st_lk(state_mutex_);
+          finalizing_stage_ = std::move(stage);
+        };
+
         auto fail_init = [&](const std::string& msg) {
           {
             std::lock_guard<std::mutex> lk(load_mutex_);
@@ -649,6 +810,7 @@ bool TrainingSession::startTraining(std::string& error_out) {
           {
             std::lock_guard<std::mutex> st_lk(state_mutex_);
             train_loop_paused_ = false;
+            finalizing_stage_.clear();
             state_ = SessionState::Failed;
             last_error_ = msg;
           }
@@ -657,10 +819,65 @@ bool TrainingSession::startTraining(std::string& error_out) {
         };
 
         try {
+          if (persist_snap.save_log_and_config) {
+            std::string log_err;
+            if (log::set_log_file(out_dir_snap / "train.log", !append_log_snap, &log_err)) {
+              run_log_guard.attached = true;
+            } else {
+              log::warn("Failed to attach run log file: {}", log_err);
+              run_warnings.push_back("日志落盘初始化失败: " + log_err);
+            }
+          }
+
+          TrainConfig run_cfg = cfg_snap;
+          OrientedCropBox run_cropbox = cropbox_snap;
+          bool run_locked_black = locked_black_snap;
+
+          std::optional<CheckpointData> resume_ckpt;
+          GaussianModel init_model;
+          if (!resume_path_snap.empty()) {
+            auto ckpt_res = load_checkpoint(resume_path_snap);
+            if (!ckpt_res) {
+              fail_init("加载检查点失败: " + ckpt_res.error());
+              return;
+            }
+            if (ckpt_res->model.empty()) {
+              fail_init("检查点不包含有效高斯基元");
+              return;
+            }
+            std::string iter_err;
+            if (!validateResumeIterations(ckpt_res->iteration, run_cfg.iterations, iter_err)) {
+              fail_init(iter_err);
+              return;
+            }
+            run_cfg.sb_lobes = std::max(0, ckpt_res->model.num_sb_lobes);
+            run_cropbox = ckpt_res->cropbox;
+            run_locked_black = ckpt_res->skybox.locked_closed_black;
+            if (policy_snap.has_bundle) {
+              if (!policy_snap.has_masks) run_cfg.use_mask = false;
+              if (!policy_snap.has_depths) run_cfg.use_depth_loss = false;
+              if (!policy_snap.has_normals) run_cfg.use_normal_loss = false;
+            }
+            if (!run_cropbox.enabled) {
+              run_cfg.crop_to_cropbox = false;
+            }
+            if (run_locked_black) {
+              run_cfg.use_skybox = false;
+            }
+            if (auto cfg_st = validate_train_config(run_cfg); !cfg_st) {
+              fail_init("续训配置校验失败: " + cfg_st.error());
+              return;
+            }
+            init_model = std::move(ckpt_res->model);
+            resume_ckpt = std::move(*ckpt_res);
+          } else {
+            init_model.init_from_points(pts_xyz_snap, pts_rgb_snap, run_cfg.sb_lobes, 0.50f);
+          }
+
           auto pf = std::make_unique<FramePrefetcher>();
           PrefetcherOptions pf_opts{};
-          pf_opts.resize_factor = cfg_snap.resize_factor;
-          pf_opts.max_width = cfg_snap.max_width;
+          pf_opts.resize_factor = run_cfg.resize_factor;
+          pf_opts.max_width = run_cfg.max_width;
           std::string pf_err;
           if (!pf->init(frames_snap, pack_path_snap, pf_opts, pf_err)) {
             fail_init(pf_err);
@@ -682,17 +899,47 @@ bool TrainingSession::startTraining(std::string& error_out) {
             return;
           }
 
-          GaussianModel init_model;
-          init_model.init_from_points(pts_xyz_snap, pts_rgb_snap, cfg_snap.sb_lobes, 0.50f);
-
           auto tr = std::make_unique<Trainer>();
+          const std::vector<float>* ref_las_xyz =
+              resume_ckpt.has_value() ? &pts_xyz_snap : nullptr;
           if (auto init_st = tr->init(
-                  cfg_snap, cropbox_snap, frames_snap, std::move(init_model), locked_black_snap);
+                  run_cfg, run_cropbox, frames_snap, std::move(init_model),
+                  run_locked_black, nullptr, ref_las_xyz);
               !init_st) {
             pf->close();
             fail_init(init_st.error());
             return;
           }
+
+          int start_iter = 0;
+          if (resume_ckpt.has_value()) {
+            if (auto res_st = tr->restore_from_checkpoint(*resume_ckpt); !res_st) {
+              pf->close();
+              fail_init("恢复检查点状态失败: " + res_st.error());
+              return;
+            }
+            start_iter = tr->start_iteration();
+            log::info("Resuming GUI training from '{}': iter {}/{}, {} splats, optimizer={}, appearance={}",
+                      path_to_utf8(resume_path_snap), start_iter, run_cfg.iterations,
+                      tr->model().active_count(),
+                      resume_ckpt->has_optimizer_state ? "restored" : "fresh",
+                      resume_ckpt->has_appearance_state ? "restored" : "fresh");
+            resume_ckpt.reset();
+          }
+
+          if (persist_snap.save_log_and_config) {
+            if (auto cfg_save = save_train_config_file(out_dir_snap / "train_config.json", run_cfg);
+                !cfg_save) {
+              log::warn("Failed writing train_config.json: {}", cfg_save.error());
+              run_warnings.push_back("保存参数快照失败: " + cfg_save.error());
+            }
+          }
+          log::info("GUI training started -> output='{}' (views={}, eval_every={}, eval_all={}, iters={}, max_cap={}, resize={}x, skybox={}, cropbox={})",
+                    path_to_utf8(out_dir_snap), frames_snap.size(), run_cfg.test_every,
+                    run_cfg.eval_all ? "true" : "false", run_cfg.iterations, run_cfg.max_cap,
+                    run_cfg.resize_factor,
+                    (run_cfg.use_skybox && !run_locked_black) ? "active" : "closed",
+                    run_cropbox.enabled ? "on" : "off");
 
           {
             std::string eval_warn;
@@ -707,6 +954,16 @@ bool TrainingSession::startTraining(std::string& error_out) {
             }
           }
 
+          std::vector<EvalHistoryRecord> eval_records;
+          if (!resume_path_snap.empty() && append_log_snap && persist_snap.save_eval_summary) {
+            std::string hist_warn;
+            eval_records = read_eval_history_from_json(
+                out_dir_snap / "eval_summary.json", start_iter, &hist_warn);
+            if (!hist_warn.empty()) {
+              log::warn("{}", hist_warn);
+            }
+          }
+
           {
             std::unique_lock<std::shared_mutex> mlk(model_mutex_);
             standalone_model_.reset();
@@ -715,9 +972,9 @@ bool TrainingSession::startTraining(std::string& error_out) {
             prefetcher_ = std::move(pf);
           }
 
-          const int64_t init_splats = static_cast<int64_t>(trainer_->model().count());
+          const int64_t init_splats = static_cast<int64_t>(trainer_->model().active_count());
           const int init_sb = trainer_->model().num_sb_lobes;
-          const bool init_sky = cfg_snap.use_skybox && !trainer_->skybox().locked_closed_black;
+          const bool init_sky = run_cfg.use_skybox && !trainer_->skybox().locked_closed_black;
           has_trainer_.store(true, std::memory_order_release);
           has_splats_.store(init_splats > 0, std::memory_order_release);
           training_render_dirty_.store(true, std::memory_order_release);
@@ -727,30 +984,59 @@ bool TrainingSession::startTraining(std::string& error_out) {
           }
           {
             std::lock_guard<std::mutex> st_lk(state_mutex_);
+            current_iter_ = start_iter;
             active_splats_ = init_splats;
             cached_sb_lobes_ = init_sb;
             cached_has_skybox_ = init_sky;
             cached_is_point_cloud_ = false;
             train_elapsed_sec_ = 0.0;
             speed_samples_.clear();
+            if (!eval_records.empty()) {
+              for (const auto& rec : eval_records) {
+                pending_eval_points_.push_back(eval_record_to_point(rec));
+              }
+              const auto& back = eval_records.back();
+              last_eval_ = EvalResultSummary{
+                  back.mean_psnr, back.mean_ssim, back.mean_l1, val_cam_snap,
+                  back.mean_flip, back.mean_flip_p95, back.has_flip,
+                  back.mean_lpips, back.mean_dists, back.has_perceptual,
+                  back.mean_depth_mae_m, back.has_depth,
+                  back.mean_hole_ratio_95, back.has_alpha};
+            }
           }
 
-          std::mt19937 rng(static_cast<uint32_t>(cfg_snap.seed));
+          std::mt19937 rng(static_cast<uint32_t>(run_cfg.seed));
           std::vector<uint32_t> epoch = trainer_->train_indices();
           std::vector<uint32_t> schedule;
-          schedule.reserve(static_cast<size_t>(cfg_snap.iterations));
-          for (int it = 0; it < cfg_snap.iterations; ++it) {
+          schedule.reserve(static_cast<size_t>(run_cfg.iterations));
+          for (int it = 0; it < run_cfg.iterations; ++it) {
             const size_t pos = static_cast<size_t>(it) % epoch.size();
             if (pos == 0) std::shuffle(epoch.begin(), epoch.end(), rng);
             schedule.push_back(epoch[pos]);
           }
-          prefetcher_->enqueue_schedule(schedule);
+          if (start_iter < run_cfg.iterations) {
+            std::vector<uint32_t> remaining(schedule.begin() + start_iter, schedule.end());
+            prefetcher_->enqueue_schedule(remaining);
+          }
 
           bool failed = false;
           std::string fail_msg;
+          const auto run_wall_start = std::chrono::steady_clock::now();
+          int last_logged_bucket =
+              (run_cfg.iterations > 0 && start_iter > 0)
+                  ? (std::clamp(static_cast<int>((static_cast<long long>(start_iter) * 100LL) /
+                                                 run_cfg.iterations),
+                                0, 100) /
+                     10)
+                  : -1;
+          float latest_loss_val = 0.0f;
+          int latest_completed_iter = start_iter;
+          std::filesystem::path saved_ckpt_path;
+          std::filesystem::path saved_eval_path;
+          std::vector<std::filesystem::path> exported_paths;
 
           const cudaStream_t tr_stream = trainer_->stream();
-          for (int it = 0; it < cfg_snap.iterations; ++it) {
+          for (int it = start_iter; it < run_cfg.iterations; ++it) {
             if (pause_requested_.load(std::memory_order_acquire) &&
                 !stop_requested_.load(std::memory_order_acquire) &&
                 !st.stop_requested()) {
@@ -804,11 +1090,15 @@ bool TrainingSession::startTraining(std::string& error_out) {
               break;
             }
 
+            const int completed_it = it + 1;
+            latest_completed_iter = completed_it;
+            latest_loss_val = metrics.total_loss;
+
             has_splats_.store(metrics.active_splats > 0, std::memory_order_release);
             training_render_dirty_.store(true, std::memory_order_release);
             {
               std::lock_guard<std::mutex> st_lk(state_mutex_);
-              current_iter_ = it + 1;
+              current_iter_ = completed_it;
               last_loss_ = metrics.total_loss;
               last_photo_loss_ = metrics.photometric_loss;
               last_depth_loss_ = metrics.depth_loss;
@@ -818,33 +1108,46 @@ bool TrainingSession::startTraining(std::string& error_out) {
               active_splats_ = metrics.active_splats;
             }
 
-            const int completed_it = it + 1;
-            if (completed_it < cfg_snap.iterations && val_cam_snap > 0 &&
+            if (run_cfg.iterations > 0) {
+              const int pct = std::clamp(
+                  static_cast<int>((static_cast<long long>(completed_it) * 100LL) / run_cfg.iterations),
+                  0, 100);
+              const int bucket = pct / 10;
+              if (bucket > last_logged_bucket) {
+                last_logged_bucket = bucket;
+                log::info("Iter {}/{} ({}%) | loss={:.4f} (photo={:.4f}, depth={:.4f}, norm={:.4f}) | splats={}",
+                          completed_it, run_cfg.iterations, bucket * 10,
+                          metrics.total_loss, metrics.photometric_loss,
+                          metrics.depth_loss, metrics.normal_loss, metrics.active_splats);
+              }
+            }
+
+            if (completed_it < run_cfg.iterations && val_cam_snap > 0 &&
                 (completed_it % 5000 == 0)) {
               GSPLAT_CUDA_CHECK(cudaStreamSynchronize(tr_stream));
               std::shared_lock<std::shared_mutex> access_lk(trainer_->model_access_mutex());
               auto ev_res = trainer_->evaluate(*prefetcher_, tr_stream);
               GSPLAT_CUDA_CHECK(cudaStreamSynchronize(tr_stream));
               if (ev_res) {
-                std::string ev_msg = std::format(
-                    "Eval @ iter {}: views={}, PSNR={:.4f} dB, SSIM={:.4f}, L1={:.4f}",
-                    completed_it, ev_res->num_views, ev_res->mean_psnr,
-                    ev_res->mean_ssim, ev_res->mean_l1);
-                if (ev_res->num_flip_views > 0) {
-                  ev_msg += std::format(", FLIP={:.4f}(p95={:.4f})",
-                                        ev_res->mean_flip, ev_res->mean_flip_p95);
+                log_eval_summary(std::format("Eval @ iter {}", completed_it), *ev_res);
+                const auto rec = eval_summary_to_record(completed_it, *ev_res);
+                eval_records.push_back(rec);
+                if (persist_snap.save_eval_summary) {
+                  const double wall_sec = std::chrono::duration<double>(
+                                              std::chrono::steady_clock::now() - run_wall_start)
+                                              .count();
+                  const auto dst = out_dir_snap / "eval_summary.json";
+                  if (auto ev_st = write_eval_summary_json(
+                          dst, completed_it, wall_sec,
+                          static_cast<uint64_t>(metrics.active_splats), init_sky,
+                          latest_loss_val, run_cfg.eval_all, *ev_res, "in_progress", &eval_records);
+                      !ev_st) {
+                    log::warn("Failed updating eval_summary.json @ iter {}: {}", completed_it, ev_st.error());
+                    run_warnings.push_back("写入阶段 Eval 报告失败: " + ev_st.error());
+                  } else {
+                    saved_eval_path = dst;
+                  }
                 }
-                if (ev_res->num_perceptual_views > 0) {
-                  ev_msg += std::format(", LPIPS={:.4f}, DISTS={:.4f}",
-                                        ev_res->mean_lpips, ev_res->mean_dists);
-                }
-                if (ev_res->num_depth_views > 0) {
-                  ev_msg += std::format(", DepthMAE={:.4f}m", ev_res->mean_depth_mae_m);
-                }
-                if (ev_res->num_alpha_views > 0) {
-                  ev_msg += std::format(", Hole<95%={:.2f}%", ev_res->mean_hole_ratio_95 * 100.0f);
-                }
-                log::info("{}", ev_msg);
                 std::lock_guard<std::mutex> st_lk(state_mutex_);
                 last_eval_ = EvalResultSummary{
                     ev_res->mean_psnr, ev_res->mean_ssim, ev_res->mean_l1, ev_res->num_views,
@@ -852,44 +1155,65 @@ bool TrainingSession::startTraining(std::string& error_out) {
                     ev_res->mean_lpips, ev_res->mean_dists, ev_res->num_perceptual_views > 0,
                     ev_res->mean_depth_mae_m, ev_res->num_depth_views > 0,
                     ev_res->mean_hole_ratio_95, ev_res->num_alpha_views > 0};
-                pending_eval_points_.push_back(EvalHistoryPoint{
-                    static_cast<float>(completed_it), ev_res->mean_psnr,
-                    ev_res->mean_ssim, ev_res->mean_l1,
-                    ev_res->mean_flip, ev_res->mean_flip_p95, ev_res->num_flip_views > 0,
-                    ev_res->mean_lpips, ev_res->mean_dists, ev_res->num_perceptual_views > 0,
-                    ev_res->mean_depth_mae_m, ev_res->num_depth_views > 0,
-                    ev_res->mean_hole_ratio_95, ev_res->num_alpha_views > 0});
+                pending_eval_points_.push_back(eval_record_to_point(rec));
               }
+            }
+
+            if (persist_snap.save_checkpoint && persist_snap.checkpoint_every > 0 &&
+                completed_it < run_cfg.iterations &&
+                (completed_it % persist_snap.checkpoint_every == 0)) {
+              set_finalizing(std::format("正在保存检查点 (Iter {})...", completed_it));
+              const auto ckpt_dst = out_dir_snap / "checkpoint.gsckpt";
+              std::shared_lock<std::shared_mutex> access_lk(trainer_->model_access_mutex());
+              if (auto ckpt_st = write_resumable_checkpoint_atomic(
+                      ckpt_dst, completed_it, trainer_->config(), trainer_->cropbox(), *trainer_);
+                  !ckpt_st) {
+                log::warn("Periodic checkpoint save failed at iter {}: {}", completed_it, ckpt_st.error());
+                run_warnings.push_back(std::format("第 {} 步定期检查点保存失败: {}", completed_it, ckpt_st.error()));
+              } else {
+                saved_ckpt_path = ckpt_dst;
+                {
+                  std::lock_guard<std::mutex> st_lk(state_mutex_);
+                  last_saved_checkpoint_path_ = ckpt_dst;
+                }
+                log::info("Saved checkpoint at iter {} -> {}", completed_it, path_to_utf8(ckpt_dst));
+              }
+              set_finalizing({});
             }
           }
 
-          if (!failed && !stop_requested_.load(std::memory_order_acquire) && !st.stop_requested()) {
+          const bool stopped_early =
+              stop_requested_.load(std::memory_order_acquire) || st.stop_requested();
+          bool auto_exported_any = false;
+
+          if (!failed && !stopped_early) {
             GSPLAT_CUDA_CHECK(cudaStreamSynchronize(tr_stream));
             trainer_->release_viewer_snapshot_buffers();
+            const double wall_sec = std::chrono::duration<double>(
+                                        std::chrono::steady_clock::now() - run_wall_start)
+                                        .count();
             {
+              set_finalizing("正在运行最终评估...");
               std::shared_lock<std::shared_mutex> access_lk(trainer_->model_access_mutex());
               auto ev_res = trainer_->evaluate(*prefetcher_, tr_stream);
               GSPLAT_CUDA_CHECK(cudaStreamSynchronize(tr_stream));
               if (ev_res) {
-                std::string ev_msg = std::format(
-                    "Eval @ iter {}: views={}, PSNR={:.4f} dB, SSIM={:.4f}, L1={:.4f}",
-                    cfg_snap.iterations, ev_res->num_views, ev_res->mean_psnr,
-                    ev_res->mean_ssim, ev_res->mean_l1);
-                if (ev_res->num_flip_views > 0) {
-                  ev_msg += std::format(", FLIP={:.4f}(p95={:.4f})",
-                                        ev_res->mean_flip, ev_res->mean_flip_p95);
+                log_eval_summary("Final Eval", *ev_res);
+                const auto rec = eval_summary_to_record(run_cfg.iterations, *ev_res);
+                eval_records.push_back(rec);
+                if (persist_snap.save_eval_summary) {
+                  const auto dst = out_dir_snap / "eval_summary.json";
+                  if (auto ev_st = write_eval_summary_json(
+                          dst, run_cfg.iterations, wall_sec,
+                          static_cast<uint64_t>(trainer_->model().active_count()), init_sky,
+                          latest_loss_val, run_cfg.eval_all, *ev_res, "completed", &eval_records);
+                      !ev_st) {
+                    log::warn("Failed writing final eval_summary.json: {}", ev_st.error());
+                    run_warnings.push_back("写入最终 Eval 报告失败: " + ev_st.error());
+                  } else {
+                    saved_eval_path = dst;
+                  }
                 }
-                if (ev_res->num_perceptual_views > 0) {
-                  ev_msg += std::format(", LPIPS={:.4f}, DISTS={:.4f}",
-                                        ev_res->mean_lpips, ev_res->mean_dists);
-                }
-                if (ev_res->num_depth_views > 0) {
-                  ev_msg += std::format(", DepthMAE={:.4f}m", ev_res->mean_depth_mae_m);
-                }
-                if (ev_res->num_alpha_views > 0) {
-                  ev_msg += std::format(", Hole<95%={:.2f}%", ev_res->mean_hole_ratio_95 * 100.0f);
-                }
-                log::info("{}", ev_msg);
                 std::lock_guard<std::mutex> st_lk(state_mutex_);
                 last_eval_ = EvalResultSummary{
                     ev_res->mean_psnr, ev_res->mean_ssim, ev_res->mean_l1, ev_res->num_views,
@@ -897,13 +1221,7 @@ bool TrainingSession::startTraining(std::string& error_out) {
                     ev_res->mean_lpips, ev_res->mean_dists, ev_res->num_perceptual_views > 0,
                     ev_res->mean_depth_mae_m, ev_res->num_depth_views > 0,
                     ev_res->mean_hole_ratio_95, ev_res->num_alpha_views > 0};
-                pending_eval_points_.push_back(EvalHistoryPoint{
-                    static_cast<float>(cfg_snap.iterations), ev_res->mean_psnr,
-                    ev_res->mean_ssim, ev_res->mean_l1,
-                    ev_res->mean_flip, ev_res->mean_flip_p95, ev_res->num_flip_views > 0,
-                    ev_res->mean_lpips, ev_res->mean_dists, ev_res->num_perceptual_views > 0,
-                    ev_res->mean_depth_mae_m, ev_res->num_depth_views > 0,
-                    ev_res->mean_hole_ratio_95, ev_res->num_alpha_views > 0});
+                pending_eval_points_.push_back(eval_record_to_point(rec));
               }
             }
             if (trainer_->config().crop_to_cropbox && trainer_->cropbox().enabled) {
@@ -914,31 +1232,122 @@ bool TrainingSession::startTraining(std::string& error_out) {
               std::lock_guard<std::mutex> st_lk(state_mutex_);
               active_splats_ = cropped_active;
             }
+            if (persist_snap.save_checkpoint) {
+              set_finalizing("正在保存最终检查点...");
+              const auto ckpt_dst = out_dir_snap / "checkpoint.gsckpt";
+              std::shared_lock<std::shared_mutex> access_lk(trainer_->model_access_mutex());
+              if (auto ckpt_st = write_resumable_checkpoint_atomic(
+                      ckpt_dst, latest_completed_iter, trainer_->config(), trainer_->cropbox(), *trainer_);
+                  !ckpt_st) {
+                log::warn("Final checkpoint save failed: {}", ckpt_st.error());
+                run_warnings.push_back("最终检查点保存失败: " + ckpt_st.error());
+              } else {
+                saved_ckpt_path = ckpt_dst;
+                {
+                  std::lock_guard<std::mutex> st_lk(state_mutex_);
+                  last_saved_checkpoint_path_ = ckpt_dst;
+                }
+                log::info("Saved final checkpoint ({} iters) -> {}",
+                          latest_completed_iter, path_to_utf8(ckpt_dst));
+              }
+            }
+            std::vector<ExportFormat> auto_formats;
+            if (persist_snap.auto_export_sog) auto_formats.push_back(ExportFormat::SOG);
+            if (persist_snap.auto_export_ply) auto_formats.push_back(ExportFormat::PLY);
+            if (!auto_formats.empty()) {
+              set_finalizing("正在自动导出成品模型...");
+              std::shared_lock<std::shared_mutex> access_lk(trainer_->model_access_mutex());
+              GSPLAT_CUDA_CHECK(cudaStreamSynchronize(tr_stream));
+              const bool has_bg =
+                  trainer_->config().use_skybox && !trainer_->skybox().locked_closed_black;
+              auto exp_res = export_model_artifacts(
+                  out_dir_snap, output_stem_snap, auto_formats,
+                  persist_snap.export_background_variants,
+                  trainer_->config().sb_strip_on_export,
+                  trainer_->model(),
+                  has_bg ? &trainer_->skybox() : nullptr);
+              if (!exp_res) {
+                log::error("Auto-export failed: {}", exp_res.error());
+                run_warnings.push_back("自动导出失败: " + exp_res.error());
+              } else {
+                for (const auto& item : *exp_res) {
+                  exported_paths.push_back(item.path);
+                  log::info("Auto-exported {} -> {} ({} gaussians)",
+                            export_format_name(item.format), path_to_utf8(item.path), item.gaussians);
+                }
+                auto_exported_any = !exported_paths.empty();
+              }
+            }
+            set_finalizing({});
           } else {
             (void)cudaStreamSynchronize(tr_stream);
             (void)cudaGetLastError();
             trainer_->release_viewer_snapshot_buffers();
+            if (!failed && stopped_early && latest_completed_iter > start_iter &&
+                persist_snap.save_checkpoint) {
+              set_finalizing("正在保存中断检查点...");
+              const auto ckpt_dst = out_dir_snap / "checkpoint.gsckpt";
+              std::shared_lock<std::shared_mutex> access_lk(trainer_->model_access_mutex());
+              if (auto ckpt_st = write_resumable_checkpoint_atomic(
+                      ckpt_dst, latest_completed_iter, trainer_->config(), trainer_->cropbox(), *trainer_);
+                  !ckpt_st) {
+                log::warn("Stop checkpoint save failed: {}", ckpt_st.error());
+                run_warnings.push_back("停止时保存检查点失败: " + ckpt_st.error());
+              } else {
+                saved_ckpt_path = ckpt_dst;
+                {
+                  std::lock_guard<std::mutex> st_lk(state_mutex_);
+                  last_saved_checkpoint_path_ = ckpt_dst;
+                }
+                log::info("Saved checkpoint on stop (iter {}) -> {}",
+                          latest_completed_iter, path_to_utf8(ckpt_dst));
+              }
+              set_finalizing({});
+            }
           }
 
           {
             std::lock_guard<std::mutex> st_lk(state_mutex_);
             train_loop_paused_ = false;
+            finalizing_stage_.clear();
             if (failed) {
               state_ = SessionState::Failed;
               last_error_ = fail_msg;
               log::error("Training error: {}", fail_msg);
-            } else if (stop_requested_.load(std::memory_order_acquire) || st.stop_requested()) {
+            } else if (stopped_early) {
               state_ = SessionState::Stopped;
               if (current_iter_ > 0) {
                 has_unexported_result_.store(true, std::memory_order_release);
               }
               log::info("Training stopped at iteration {}", current_iter_);
+              pending_run_completion_ = RunCompletionSummary{
+                  .completed = true,
+                  .end_state = SessionState::Stopped,
+                  .final_iter = current_iter_,
+                  .total_iters = run_cfg.iterations,
+                  .output_dir = out_dir_snap,
+                  .checkpoint_path = saved_ckpt_path,
+                  .eval_summary_path = saved_eval_path,
+                  .exported_files = {},
+                  .warnings = std::move(run_warnings),
+              };
             } else {
               state_ = SessionState::Completed;
               if (current_iter_ > 0) {
-                has_unexported_result_.store(true, std::memory_order_release);
+                has_unexported_result_.store(!auto_exported_any, std::memory_order_release);
               }
               log::info("Training completed ({} iterations)", current_iter_);
+              pending_run_completion_ = RunCompletionSummary{
+                  .completed = true,
+                  .end_state = SessionState::Completed,
+                  .final_iter = current_iter_,
+                  .total_iters = run_cfg.iterations,
+                  .output_dir = out_dir_snap,
+                  .checkpoint_path = saved_ckpt_path,
+                  .eval_summary_path = saved_eval_path,
+                  .exported_files = std::move(exported_paths),
+                  .warnings = std::move(run_warnings),
+              };
             }
             training_render_dirty_.store(true, std::memory_order_release);
           }
@@ -961,6 +1370,7 @@ bool TrainingSession::startTraining(std::string& error_out) {
           {
             std::lock_guard<std::mutex> st_lk(state_mutex_);
             train_loop_paused_ = false;
+            finalizing_stage_.clear();
             state_ = SessionState::Failed;
             last_error_ = e.what();
             training_render_dirty_.store(true, std::memory_order_release);
@@ -975,6 +1385,7 @@ bool TrainingSession::startTraining(std::string& error_out) {
           {
             std::lock_guard<std::mutex> st_lk(state_mutex_);
             train_loop_paused_ = false;
+            finalizing_stage_.clear();
             state_ = SessionState::Failed;
             last_error_ = "Unknown training worker exception";
             training_render_dirty_.store(true, std::memory_order_release);
@@ -985,6 +1396,26 @@ bool TrainingSession::startTraining(std::string& error_out) {
       });
 
   return true;
+}
+
+RunCompletionSummary TrainingSession::consumeRunCompletion() {
+  std::lock_guard<std::mutex> st_lk(state_mutex_);
+  if (!pending_run_completion_.has_value()) {
+    return {};
+  }
+  RunCompletionSummary out = std::move(*pending_run_completion_);
+  pending_run_completion_.reset();
+  return out;
+}
+
+std::filesystem::path TrainingSession::lastRunOutputDir() const {
+  std::lock_guard<std::mutex> st_lk(state_mutex_);
+  return last_run_output_dir_;
+}
+
+std::filesystem::path TrainingSession::lastSavedCheckpointPath() const {
+  std::lock_guard<std::mutex> st_lk(state_mutex_);
+  return last_saved_checkpoint_path_;
 }
 
 void TrainingSession::pauseTraining() {
@@ -1067,6 +1498,8 @@ bool TrainingSession::resetTraining(std::string& error_out) {
     last_eval_.reset();
     pending_eval_points_.clear();
     last_error_.clear();
+    finalizing_stage_.clear();
+    pending_run_completion_.reset();
     state_ = frames_.empty()
                  ? (standalone_model_ ? SessionState::StandaloneReady : SessionState::Idle)
                  : SessionState::DatasetReady;
@@ -1393,6 +1826,7 @@ TrainingStats TrainingSession::stats() const {
       .elapsed_seconds = train_elapsed_sec_,
       .recent_iters_per_sec = recent_iters_per_sec_,
       .last_error = last_error_,
+      .finalizing_stage = finalizing_stage_,
       .has_skybox = config_.use_skybox && !locked_closed_black_,
       .has_appearance = config_.use_exposure_correction,
       .last_eval = last_eval_,
