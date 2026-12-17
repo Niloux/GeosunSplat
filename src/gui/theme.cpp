@@ -96,12 +96,12 @@ namespace geosun::splat::gui::theme {
         style = ImGuiStyle();
 
         style.WindowPadding = ImVec2(12.0f, 10.0f);
-        style.FramePadding = ImVec2(9.0f, 5.5f);
-        style.CellPadding = ImVec2(6.0f, 4.0f);
-        style.ItemSpacing = ImVec2(8.0f, 7.0f);
+        style.FramePadding = ImVec2(10.0f, 6.0f);
+        style.CellPadding = ImVec2(7.0f, 5.0f);
+        style.ItemSpacing = ImVec2(8.0f, 8.0f);
         style.ItemInnerSpacing = ImVec2(6.0f, 4.0f);
         style.IndentSpacing = 14.0f;
-        style.ScrollbarSize = 6.5f;
+        style.ScrollbarSize = 8.0f;
         style.GrabMinSize = 12.0f;
 
         style.WindowRounding = 0.0f;
@@ -213,7 +213,7 @@ namespace geosun::splat::gui::theme {
     }
 
     void applyDpiScale(const float dpi_scale) {
-        const float s = std::clamp(dpi_scale, 0.85f, 2.5f);
+        const float s = std::clamp(dpi_scale, 0.85f, 3.0f);
         if (!g_base_style_ready) {
             ImGui::GetStyle().FontScaleMain = s;
             return;
@@ -696,6 +696,86 @@ namespace geosun::splat::gui::theme {
         dl->PathStroke(col, 0, thickness);
     }
 
+    ModalScope::ModalScope(
+        const char* popup_id,
+        bool* p_open,
+        const float preferred_width,
+        const float dpi_scale,
+        const ImGuiWindowFlags extra_flags) {
+        const ImGuiViewport* vp = ImGui::GetMainViewport();
+        const float dpi = std::max(0.85f, dpi_scale);
+        const float max_w = std::max(320.0f * dpi, vp->Size.x * 0.90f);
+        const float target_w = std::min(preferred_width * dpi, max_w);
+        const float max_h = std::max(260.0f * dpi, vp->Size.y * 0.88f);
+
+        ImGui::SetNextWindowPos(vp->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+        ImGui::SetNextWindowSizeConstraints(ImVec2(target_w, 0.0f), ImVec2(target_w, max_h));
+
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(22.0f * dpi, 18.0f * dpi));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 10.0f * dpi);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 1.0f);
+        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(10.0f * dpi, 9.0f * dpi));
+        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(10.0f * dpi, 6.0f * dpi));
+        ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, ImVec2(8.0f * dpi, 6.0f * dpi));
+
+        ImGui::PushStyleColor(ImGuiCol_WindowBg, colors::kBgElevated);
+        ImGui::PushStyleColor(ImGuiCol_PopupBg, colors::kBgElevated);
+        ImGui::PushStyleColor(ImGuiCol_TitleBg, colors::kBgSurface);
+        ImGui::PushStyleColor(ImGuiCol_TitleBgActive, colors::kBgSurface);
+        ImGui::PushStyleColor(ImGuiCol_Border, colors::kBorderStrong);
+
+        const ImGuiWindowFlags flags =
+            ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings |
+            ImGuiWindowFlags_NoCollapse | extra_flags;
+        open_ = ImGui::BeginPopupModal(popup_id, p_open, flags);
+        if (open_) {
+            const ImVec2 wmin = ImGui::GetWindowPos();
+            const ImVec2 wmax(wmin.x + ImGui::GetWindowWidth(), wmin.y + ImGui::GetWindowHeight());
+            const float r = 10.0f * dpi;
+            if (wmax.x - wmin.x > r * 2.0f + 4.0f) {
+                ImGui::GetWindowDrawList()->AddLine(
+                    ImVec2(wmin.x + r, wmin.y + 1.0f),
+                    ImVec2(wmax.x - r, wmin.y + 1.0f),
+                    colors::u32(colors::kHighlightTop), 1.0f);
+            }
+        }
+    }
+
+    ModalScope::~ModalScope() {
+        if (open_) {
+            ImGui::EndPopup();
+        }
+        ImGui::PopStyleColor(5);
+        ImGui::PopStyleVar(6);
+    }
+
+    PopupScope::PopupScope(const char* popup_id, const float dpi_scale, const ImGuiWindowFlags flags) {
+        const float dpi = std::max(0.85f, dpi_scale);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(12.0f * dpi, 10.0f * dpi));
+        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(8.0f * dpi, 7.0f * dpi));
+        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(10.0f * dpi, 6.0f * dpi));
+        ImGui::PushStyleVar(ImGuiStyleVar_PopupRounding, 8.0f * dpi);
+        ImGui::PushStyleVar(ImGuiStyleVar_PopupBorderSize, 1.0f);
+
+        ImGui::PushStyleColor(ImGuiCol_PopupBg, colors::kBgElevated);
+        ImGui::PushStyleColor(ImGuiCol_Border, colors::kBorderStrong);
+
+        open_ = ImGui::BeginPopup(popup_id, flags);
+        if (open_) {
+            const ImVec2 wmin = ImGui::GetWindowPos();
+            const ImVec2 wmax(wmin.x + ImGui::GetWindowWidth(), wmin.y + ImGui::GetWindowHeight());
+            drawFloatingShadow(ImGui::GetBackgroundDrawList(), wmin, wmax, 8.0f * dpi, dpi);
+        }
+    }
+
+    PopupScope::~PopupScope() {
+        if (open_) {
+            ImGui::EndPopup();
+        }
+        ImGui::PopStyleColor(2);
+        ImGui::PopStyleVar(5);
+    }
+
     void pushPrimaryButtonColors() {
         ImGui::PushStyleColor(ImGuiCol_Button, colors::kAccent);
         ImGui::PushStyleColor(ImGuiCol_ButtonHovered, colors::kAccentHover);
@@ -960,7 +1040,15 @@ namespace geosun::splat::gui::theme {
         }
         const ImVec2 rmax(rmin.x + frame_w, rmin.y + frame_h);
 
+        const float s = std::max(0.85f, style.FontScaleMain);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10.0f * s, 8.0f * s));
+        ImGui::PushStyleVar(ImGuiStyleVar_PopupRounding, 8.0f * s);
+        ImGui::PushStyleVar(ImGuiStyleVar_PopupBorderSize, 1.0f);
+        ImGui::PushStyleColor(ImGuiCol_PopupBg, colors::kBgElevated);
+        ImGui::PushStyleColor(ImGuiCol_Border, colors::kBorderStrong);
         const bool open = ImGui::BeginCombo(label, "", inner_flags);
+        ImGui::PopStyleColor(2);
+        ImGui::PopStyleVar(3);
         if (parent_skipped)
             return open;
 
@@ -1456,7 +1544,7 @@ namespace geosun::splat::gui::theme {
         const ImGuiStyle& st = ImGui::GetStyle();
         const float pad_x = st.FramePadding.x * 0.9f;
         const float pad_y = st.FramePadding.y * 0.8f;
-        constexpr float kKpiValueSize = 15.5f;
+        constexpr float kKpiValueSize = 17.5f;
 
         ImGui::PushFont(nullptr, kFontSizeSmall);
         const float lbl_h = ImGui::GetTextLineHeight();

@@ -784,16 +784,16 @@ void draw_sidebar_panel(
           col, 2.0f * dpi);
     }
     const bool use_lab_w = ctx.lab_mode && ctx.isDatasetScene();
-    const float max_right_w_logical = std::max(260.0f, std::min(520.0f, (vp->Size.x * 0.44f) / dpi));
+    const float max_right_w_logical = std::max(290.0f, std::min(560.0f, (vp->Size.x * 0.44f) / dpi));
     if (hov && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
-      if (use_lab_w) ctx.lab_inspector_width = 338.0f;
-      else ctx.studio_inspector_width = 292.0f;
+      if (use_lab_w) ctx.lab_inspector_width = 380.0f;
+      else ctx.studio_inspector_width = 332.0f;
     } else if (act) {
       const float dx = ImGui::GetIO().MouseDelta.x / dpi;
       if (use_lab_w) {
-        ctx.lab_inspector_width = std::clamp(ctx.lab_inspector_width - dx, std::min(300.0f, max_right_w_logical), max_right_w_logical);
+        ctx.lab_inspector_width = std::clamp(ctx.lab_inspector_width - dx, std::min(330.0f, max_right_w_logical), max_right_w_logical);
       } else {
-        ctx.studio_inspector_width = std::clamp(ctx.studio_inspector_width - dx, 260.0f, std::min(420.0f, max_right_w_logical));
+        ctx.studio_inspector_width = std::clamp(ctx.studio_inspector_width - dx, 290.0f, std::min(460.0f, max_right_w_logical));
       }
     }
     ImGui::End();

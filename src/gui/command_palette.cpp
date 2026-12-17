@@ -46,7 +46,7 @@ void draw_command_palette(GuiAppContext& ctx) {
 
   const ImGuiViewport* vp = ImGui::GetMainViewport();
   const float dpi = ctx.dpi_scale;
-  const float modal_w = std::min(520.0f * dpi, vp->Size.x - 32.0f * dpi);
+  const float modal_w = std::min(580.0f * dpi, vp->Size.x - 32.0f * dpi);
 
   ImGui::SetNextWindowPos(
       ImVec2(vp->Pos.x + (vp->Size.x - modal_w) * 0.5f, vp->Pos.y + 72.0f * dpi),
@@ -211,7 +211,9 @@ void draw_command_palette(GuiAppContext& ctx) {
     }});
   }
 
-  all.push_back({"切换界面缩放比例 (90% / 100% / 115%)", "界面", "", [&]() { ctx.cycleUiScale(); }});
+  all.push_back({"放大界面缩放", "界面", "Ctrl++", [&]() { ctx.stepUiScale(1); }});
+  all.push_back({"缩小界面缩放", "界面", "Ctrl+-", [&]() { ctx.stepUiScale(-1); }});
+  all.push_back({"重置界面缩放 (100%)", "界面", "Ctrl+0", [&]() { ctx.resetUiScale(); }});
   all.push_back({"打开快捷键速查表", "帮助", "F1", [&]() { ctx.show_shortcuts_modal = true; }});
 
   // Append recent projects
@@ -289,7 +291,8 @@ void draw_command_palette(GuiAppContext& ctx) {
   }
 
   ImGui::Spacing();
-  const float list_h = std::min(310.0f * dpi, std::max(60.0f * dpi, static_cast<float>(hits.size()) * 30.0f * dpi + 8.0f * dpi));
+  const float row_h = std::max(32.0f * dpi, ImGui::GetTextLineHeight() + 12.0f * dpi);
+  const float list_h = std::min(340.0f * dpi, std::max(64.0f * dpi, static_cast<float>(hits.size()) * (row_h + 2.0f * dpi) + 8.0f * dpi));
   ImGui::BeginChild("##CmdPalList", ImVec2(inner_w, list_h), ImGuiChildFlags_None);
   {
     if (hits.empty()) {
@@ -298,7 +301,6 @@ void draw_command_palette(GuiAppContext& ctx) {
       ImGui::SetCursorPosX(std::max(0.0f, (inner_w - ImGui::CalcTextSize(msg).x) * 0.5f));
       ImGui::TextColored(theme::colors::kTextMuted, "%s", msg);
     } else {
-      const float row_h = 28.0f * dpi;
       const float rounding = 5.0f * dpi;
       const ImVec2 mouse_delta = ImGui::GetIO().MouseDelta;
       const bool mouse_moved = (mouse_delta.x != 0.0f || mouse_delta.y != 0.0f);

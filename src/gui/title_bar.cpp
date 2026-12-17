@@ -96,7 +96,8 @@ void draw_title_bar(
     const float export_w = theme::ghostDropdownButtonWidth("导出");
     const int scale_pct = static_cast<int>(std::lround(ctx.ui_scale_multiplier * 100.0f));
     const std::string scale_lbl = std::format("{}%", scale_pct);
-    const float scale_w = ImGui::CalcTextSize(scale_lbl.c_str()).x + ui_style.FramePadding.x * 1.4f;
+    const float scale_chev_w = 12.0f * dpi;
+    const float scale_w = ImGui::CalcTextSize(scale_lbl.c_str()).x + ui_style.FramePadding.x * 1.4f + scale_chev_w;
     const float help_w = item_h;
 
     float right_group_w = cmd_w + ui_style.ItemSpacing.x +
@@ -228,9 +229,7 @@ void draw_title_bar(
     recordTitlebarItem();
 
     ImGui::SetNextWindowPos(ImVec2(open_btn_min.x, open_btn_max.y + 4.0f * dpi), ImGuiCond_Appearing);
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(8.0f * dpi, 8.0f * dpi));
-    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(10.0f * dpi, 6.0f * dpi));
-    if (ImGui::BeginPopup("##OpenPopup")) {
+    if (theme::PopupScope pop("##OpenPopup", dpi); pop) {
       if (ImGui::MenuItem("打开数据集", "SceneBundle / COLMAP")) {
         ctx.openDataset(D3D11Host::pickFolder(ctx.host.hwnd(), L"选择 SceneBundle / COLMAP 数据集目录"));
       }
@@ -260,9 +259,7 @@ void draw_title_bar(
         }
         ImGui::EndMenu();
       }
-      ImGui::EndPopup();
     }
-    ImGui::PopStyleVar(2);
 
     // Export Dropdown
     ImGui::SameLine();
@@ -276,9 +273,7 @@ void draw_title_bar(
     recordTitlebarItem();
 
     ImGui::SetNextWindowPos(ImVec2(export_btn_min.x, export_btn_max.y + 4.0f * dpi), ImGuiCond_Appearing);
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(8.0f * dpi, 8.0f * dpi));
-    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(10.0f * dpi, 6.0f * dpi));
-    if (ImGui::BeginPopup("##ExportPopup")) {
+    if (theme::PopupScope pop("##ExportPopup", dpi); pop) {
       const bool can_splat = ctx.session.hasSplats() && !ctx.export_status.active && !ctx.loading_status.active;
       const bool can_ckpt = ctx.session.hasTrainer() && !ctx.export_status.active && !ctx.loading_status.active;
       const auto* shot_tex = (ctx.main_tab == 1 && ctx.compare_panel.primaryExportTexture())
@@ -317,29 +312,64 @@ void draw_title_bar(
           }
         }
       }
-      ImGui::EndPopup();
     }
-    ImGui::PopStyleVar(2);
 
-    // UI Scale Cycle Button
+    // UI Scale Dropdown Button
     ImGui::SameLine();
     ImGui::SetCursorPosY(bar_item_y);
-    ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 0.0f);
-    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0, 0, 0, 0));
+    const bool scale_popup_open = ImGui::IsPopupOpen("##UiScalePopup");
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, scale_popup_open ? 1.0f : 0.0f);
+    ImGui::PushStyleColor(ImGuiCol_Button, scale_popup_open ? theme::colors::kBgInteractive : ImVec4(0, 0, 0, 0));
     ImGui::PushStyleColor(ImGuiCol_ButtonHovered, theme::colors::kBgInteractive);
-    ImGui::PushStyleColor(ImGuiCol_Text, theme::colors::kTextMuted);
-    if (ctx.fonts.mono) ImGui::PushFont(ctx.fonts.mono, theme::kFontSizeSmall);
-    if (ImGui::Button((scale_lbl + "##UiScaleBtn").c_str(), ImVec2(scale_w, item_h))) {
-      ctx.cycleUiScale();
+    ImGui::PushStyleColor(ImGuiCol_Border, theme::colors::kBorderStrong);
+    ImGui::PushStyleColor(ImGuiCol_Text, scale_popup_open ? theme::colors::kTextPrimary : theme::colors::kTextSecondary);
+    const ImVec2 sb_min = ImGui::GetCursorScreenPos();
+    if (ImGui::Button("##UiScaleBtn", ImVec2(scale_w, item_h))) {
+      ImGui::OpenPopup("##UiScalePopup");
     }
-    if (ctx.fonts.mono) ImGui::PopFont();
-    if (ImGui::IsItemHovered()) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+    const ImVec2 sb_max = ImGui::GetItemRectMax();
+    const bool sb_hov = ImGui::IsItemHovered();
+    if (sb_hov) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
     if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
-      ImGui::SetTooltip("点击循环切换界面缩放 (90%% / 100%% / 115%%)");
+      ImGui::SetTooltip("调整界面缩放比例 (Ctrl++ / Ctrl+- / Ctrl+0)");
     }
-    ImGui::PopStyleColor(3);
+    {
+      ImDrawList* dl = ImGui::GetWindowDrawList();
+      if (ctx.fonts.mono) ImGui::PushFont(ctx.fonts.mono, theme::kFontSizeSmall);
+      else ImGui::PushFont(nullptr, theme::kFontSizeSmall);
+      const ImVec2 tsz = ImGui::CalcTextSize(scale_lbl.c_str());
+      const float tx = sb_min.x + ui_style.FramePadding.x * 0.7f;
+      const float ty = std::floor((sb_min.y + sb_max.y - tsz.y) * 0.5f + 0.5f);
+      dl->AddText(ImVec2(tx, ty),
+                  theme::colors::u32((scale_popup_open || sb_hov) ? theme::colors::kTextPrimary : theme::colors::kTextSecondary),
+                  scale_lbl.c_str());
+      ImGui::PopFont();
+      theme::drawIcon(
+          dl, theme::IconType::ChevronDown,
+          ImVec2(sb_max.x - 8.5f * dpi, (sb_min.y + sb_max.y) * 0.5f),
+          8.5f * dpi,
+          theme::colors::u32((scale_popup_open || sb_hov) ? theme::colors::kTextPrimary : theme::colors::kTextMuted));
+    }
+    ImGui::PopStyleColor(4);
     ImGui::PopStyleVar();
     recordTitlebarItem();
+
+    ImGui::SetNextWindowPos(ImVec2(sb_max.x, sb_max.y + 4.0f * dpi), ImGuiCond_Appearing, ImVec2(1.0f, 0.0f));
+    if (theme::PopupScope pop("##UiScalePopup", dpi); pop) {
+      for (const float preset : kUiScalePresets) {
+        const int pct = static_cast<int>(std::lround(preset * 100.0f));
+        const bool selected = std::abs(ctx.ui_scale_multiplier - preset) < 0.01f;
+        const std::string item_lbl = (pct == 100) ? "100%  (默认)" : std::format("{}%", pct);
+        const char* shortcut = (pct == 100) ? "Ctrl+0" : nullptr;
+        if (ImGui::MenuItem(item_lbl.c_str(), shortcut, selected)) {
+          ctx.setUiScale(preset);
+        }
+      }
+      ImGui::Separator();
+      ImGui::PushFont(nullptr, theme::kFontSizeSmall);
+      ImGui::TextColored(theme::colors::kTextMuted, "快捷键: Ctrl++ / Ctrl+- / Ctrl+0");
+      ImGui::PopFont();
+    }
 
     // Shortcuts Help
     ImGui::SameLine();

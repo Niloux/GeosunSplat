@@ -76,19 +76,36 @@ UiState loadUiState() {
       state.win_maximized = j["win_maximized"].get<bool>();
 
     if (j.contains("left_outliner_width") && j["left_outliner_width"].is_number())
-      state.left_outliner_width = std::clamp(j["left_outliner_width"].get<float>(), 200.0f, 360.0f);
+      state.left_outliner_width = std::clamp(j["left_outliner_width"].get<float>(), 220.0f, 380.0f);
     if (j.contains("studio_inspector_width") && j["studio_inspector_width"].is_number())
-      state.studio_inspector_width = std::clamp(j["studio_inspector_width"].get<float>(), 260.0f, 420.0f);
+      state.studio_inspector_width = std::clamp(j["studio_inspector_width"].get<float>(), 290.0f, 460.0f);
     if (j.contains("lab_inspector_width") && j["lab_inspector_width"].is_number())
-      state.lab_inspector_width = std::clamp(j["lab_inspector_width"].get<float>(), 300.0f, 520.0f);
+      state.lab_inspector_width = std::clamp(j["lab_inspector_width"].get<float>(), 330.0f, 560.0f);
     if (j.contains("bottom_dock_height") && j["bottom_dock_height"].is_number())
-      state.bottom_dock_height = std::clamp(j["bottom_dock_height"].get<float>(), 140.0f, 440.0f);
+      state.bottom_dock_height = std::clamp(j["bottom_dock_height"].get<float>(), 160.0f, 460.0f);
     if (j.contains("bottom_dock_tab") && j["bottom_dock_tab"].is_number_integer())
       state.bottom_dock_tab = std::clamp(j["bottom_dock_tab"].get<int>(), 0, 2);
+    if (j.contains("bottom_dock_open") && j["bottom_dock_open"].is_boolean())
+      state.bottom_dock_open = j["bottom_dock_open"].get<bool>();
     if (j.contains("lab_param_page") && j["lab_param_page"].is_number_integer())
       state.lab_param_page = std::clamp(j["lab_param_page"].get<int>(), 0, 5);
     if (j.contains("ui_scale_multiplier") && j["ui_scale_multiplier"].is_number())
-      state.ui_scale_multiplier = std::clamp(j["ui_scale_multiplier"].get<float>(), 0.85f, 1.30f);
+      state.ui_scale_multiplier = std::clamp(j["ui_scale_multiplier"].get<float>(), 0.85f, 1.50f);
+
+    if (j.contains("run_save_log_and_config") && j["run_save_log_and_config"].is_boolean())
+      state.run_persistence.save_log_and_config = j["run_save_log_and_config"].get<bool>();
+    if (j.contains("run_save_eval_summary") && j["run_save_eval_summary"].is_boolean())
+      state.run_persistence.save_eval_summary = j["run_save_eval_summary"].get<bool>();
+    if (j.contains("run_save_checkpoint") && j["run_save_checkpoint"].is_boolean())
+      state.run_persistence.save_checkpoint = j["run_save_checkpoint"].get<bool>();
+    if (j.contains("run_checkpoint_every") && j["run_checkpoint_every"].is_number_integer())
+      state.run_persistence.checkpoint_every = std::clamp(j["run_checkpoint_every"].get<int>(), 0, 500000);
+    if (j.contains("run_auto_export_sog") && j["run_auto_export_sog"].is_boolean())
+      state.run_persistence.auto_export_sog = j["run_auto_export_sog"].get<bool>();
+    if (j.contains("run_auto_export_ply") && j["run_auto_export_ply"].is_boolean())
+      state.run_persistence.auto_export_ply = j["run_auto_export_ply"].get<bool>();
+    if (j.contains("run_export_background_variants") && j["run_export_background_variants"].is_boolean())
+      state.run_persistence.export_background_variants = j["run_export_background_variants"].get<bool>();
 
     if (j.contains("show_frustums") && j["show_frustums"].is_boolean())
       state.show_frustums = j["show_frustums"].get<bool>();
@@ -128,8 +145,16 @@ void saveUiState(const UiState& state) {
     j["lab_inspector_width"] = state.lab_inspector_width;
     j["bottom_dock_height"] = state.bottom_dock_height;
     j["bottom_dock_tab"] = state.bottom_dock_tab;
+    j["bottom_dock_open"] = state.bottom_dock_open;
     j["lab_param_page"] = state.lab_param_page;
     j["ui_scale_multiplier"] = state.ui_scale_multiplier;
+    j["run_save_log_and_config"] = state.run_persistence.save_log_and_config;
+    j["run_save_eval_summary"] = state.run_persistence.save_eval_summary;
+    j["run_save_checkpoint"] = state.run_persistence.save_checkpoint;
+    j["run_checkpoint_every"] = state.run_persistence.checkpoint_every;
+    j["run_auto_export_sog"] = state.run_persistence.auto_export_sog;
+    j["run_auto_export_ply"] = state.run_persistence.auto_export_ply;
+    j["run_export_background_variants"] = state.run_persistence.export_background_variants;
     j["show_frustums"] = state.show_frustums;
     j["show_cropbox"] = state.show_cropbox;
     j["show_gizmo"] = state.show_gizmo;

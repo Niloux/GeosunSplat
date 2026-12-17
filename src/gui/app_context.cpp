@@ -174,16 +174,44 @@ bool GuiAppContext::resetTraining() {
   return true;
 }
 
-void GuiAppContext::cycleUiScale() {
-  if (ui_scale_multiplier < 0.95f) {
-    ui_scale_multiplier = 1.0f;
-  } else if (ui_scale_multiplier < 1.08f) {
-    ui_scale_multiplier = 1.15f;
-  } else {
-    ui_scale_multiplier = 0.90f;
-  }
+void GuiAppContext::setUiScale(float multiplier) {
+  const float clamped = std::clamp(multiplier, kUiScalePresets.front(), kUiScalePresets.back());
+  if (std::abs(clamped - ui_scale_multiplier) < 1e-3f) return;
+  ui_scale_multiplier = clamped;
   const int pct = static_cast<int>(std::lround(ui_scale_multiplier * 100.0f));
   showToast(std::format("界面缩放已切换至 {}%", pct), ImGui::GetTime(), ToastLevel::Info);
+}
+
+void GuiAppContext::stepUiScale(int delta) {
+  int nearest = 0;
+  float best_dist = 1e9f;
+  for (int i = 0; i < static_cast<int>(kUiScalePresets.size()); ++i) {
+    const float d = std::abs(kUiScalePresets[static_cast<size_t>(i)] - ui_scale_multiplier);
+    if (d < best_dist) {
+      best_dist = d;
+      nearest = i;
+    }
+  }
+  const int next = std::clamp(nearest + delta, 0, static_cast<int>(kUiScalePresets.size()) - 1);
+  setUiScale(kUiScalePresets[static_cast<size_t>(next)]);
+}
+
+void GuiAppContext::resetUiScale() {
+  setUiScale(1.0f);
+}
+
+void GuiAppContext::cycleUiScale() {
+  int nearest = 0;
+  float best_dist = 1e9f;
+  for (int i = 0; i < static_cast<int>(kUiScalePresets.size()); ++i) {
+    const float d = std::abs(kUiScalePresets[static_cast<size_t>(i)] - ui_scale_multiplier);
+    if (d < best_dist) {
+      best_dist = d;
+      nearest = i;
+    }
+  }
+  const int next = (nearest + 1) % static_cast<int>(kUiScalePresets.size());
+  setUiScale(kUiScalePresets[static_cast<size_t>(next)]);
 }
 
 void GuiAppContext::showToast(

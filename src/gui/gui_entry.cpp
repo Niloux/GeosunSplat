@@ -79,7 +79,7 @@ int run_gui(GuiLaunchOptions options) {
 
   float applied_dpi_scale = 0.0f;
   auto sync_dpi_scale = [&](float target_dpi) {
-    target_dpi = std::clamp(target_dpi, 0.85f, 2.5f);
+    target_dpi = std::clamp(target_dpi, 0.85f, 3.0f);
     if (std::abs(target_dpi - applied_dpi_scale) > 0.01f) {
       if (applied_dpi_scale > 0.0f) {
         ImGui::GetStyle() = ImGuiStyle{};
@@ -103,7 +103,7 @@ int run_gui(GuiLaunchOptions options) {
     }
   }
   if (!options.output_path.empty()) {
-    session.setOutputPath(options.output_path, options.output_path_explicit);
+    session.setInitialCliOutputPath(options.output_path);
   }
 
   ViewportBridge viewport_bridge;
@@ -132,13 +132,15 @@ int run_gui(GuiLaunchOptions options) {
       .compare_panel = compare_panel,
       .gpu_label = gpu_label,
   };
-  ctx.ui_scale_multiplier = std::clamp(ui_state.ui_scale_multiplier, 0.85f, 1.30f);
+  ctx.ui_scale_multiplier = std::clamp(ui_state.ui_scale_multiplier, 0.85f, 1.50f);
   ctx.left_outliner_width = ui_state.left_outliner_width;
   ctx.studio_inspector_width = ui_state.studio_inspector_width;
   ctx.lab_inspector_width = ui_state.lab_inspector_width;
   ctx.bottom_dock_height = ui_state.bottom_dock_height;
   ctx.bottom_dock_tab = std::clamp(ui_state.bottom_dock_tab, 0, 2);
+  ctx.bottom_dock_open = ui_state.bottom_dock_open;
   ctx.lab_param_page = std::clamp(ui_state.lab_param_page, 0, 5);
+  ctx.run_persistence = ui_state.run_persistence;
   ctx.lab_mode = false;
   ctx.zen_mode = false;
   ctx.inspector_open = true;
@@ -339,6 +341,15 @@ int run_gui(GuiLaunchOptions options) {
         ctx.inspector_open = true;
         params_panel.requestSearchFocus();
       }
+      if (cur_io.KeyCtrl && !cur_io.KeyAlt && !cur_io.KeySuper) {
+        if (ImGui::IsKeyPressed(ImGuiKey_Equal) || ImGui::IsKeyPressed(ImGuiKey_KeypadAdd)) {
+          ctx.stepUiScale(1);
+        } else if (ImGui::IsKeyPressed(ImGuiKey_Minus) || ImGui::IsKeyPressed(ImGuiKey_KeypadSubtract)) {
+          ctx.stepUiScale(-1);
+        } else if (ImGui::IsKeyPressed(ImGuiKey_0) || ImGui::IsKeyPressed(ImGuiKey_Keypad0)) {
+          ctx.resetUiScale();
+        }
+      }
 
       const bool no_mods = !cur_io.KeyCtrl && !cur_io.KeyAlt && !cur_io.KeySuper;
       const bool no_mods_or_shift = no_mods && !cur_io.KeyShift;
@@ -408,8 +419,8 @@ int run_gui(GuiLaunchOptions options) {
 
     const ImGuiViewport* vp = ImGui::GetMainViewport();
     const float dpi = ctx.dpi_scale;
-    const float top_bar_h = ctx.zen_mode ? 0.0f : (42.0f * dpi);
-    const float status_bar_h = ctx.zen_mode ? 0.0f : (26.0f * dpi);
+    const float top_bar_h = ctx.zen_mode ? 0.0f : std::max(46.0f * dpi, ImGui::GetFrameHeight() + 14.0f * dpi);
+    const float status_bar_h = ctx.zen_mode ? 0.0f : std::max(30.0f * dpi, ImGui::GetTextLineHeight() + 12.0f * dpi);
 
     const bool has_scene = ctx.hasLoadedScene();
     const bool is_ds = ctx.isDatasetScene();
@@ -426,15 +437,15 @@ int run_gui(GuiLaunchOptions options) {
     ctx.right_anim = snap_anim(theme::smoothDamp(ctx.right_anim, want_right ? 1.0f : 0.0f, 16.0f, dt));
     ctx.bottom_anim = snap_anim(theme::smoothDamp(ctx.bottom_anim, want_bottom ? 1.0f : 0.0f, 16.0f, dt));
 
-    const float max_left_w = std::max(140.0f * dpi, std::min(360.0f * dpi, vp->Size.x * 0.28f));
-    const float min_left_w = std::min(200.0f * dpi, max_left_w);
+    const float max_left_w = std::max(160.0f * dpi, std::min(380.0f * dpi, vp->Size.x * 0.28f));
+    const float min_left_w = std::min(220.0f * dpi, max_left_w);
     const float target_left_w = std::clamp(ctx.left_outliner_width * dpi, min_left_w, max_left_w);
     const float right_base_w = (ctx.lab_mode && is_ds) ? ctx.lab_inspector_width : ctx.studio_inspector_width;
-    const float max_right_w = std::max(180.0f * dpi, std::min(520.0f * dpi, vp->Size.x * 0.44f));
-    const float min_right_w = std::min(260.0f * dpi, max_right_w);
+    const float max_right_w = std::max(200.0f * dpi, std::min(560.0f * dpi, vp->Size.x * 0.44f));
+    const float min_right_w = std::min(290.0f * dpi, max_right_w);
     const float target_right_w = std::clamp(right_base_w * dpi, min_right_w, max_right_w);
-    const float max_dock_h = std::max(140.0f * dpi, (vp->Size.y - top_bar_h - status_bar_h) * 0.45f);
-    const float target_bottom_h = std::clamp(ctx.bottom_dock_height * dpi, 140.0f * dpi, max_dock_h);
+    const float max_dock_h = std::max(160.0f * dpi, (vp->Size.y - top_bar_h - status_bar_h) * 0.45f);
+    const float target_bottom_h = std::clamp(ctx.bottom_dock_height * dpi, 160.0f * dpi, max_dock_h);
 
     const float cur_left_w = target_left_w * ctx.left_anim;
     const float cur_right_w = target_right_w * ctx.right_anim;
@@ -474,8 +485,10 @@ int run_gui(GuiLaunchOptions options) {
   ctx.ui_state.lab_inspector_width = ctx.lab_inspector_width;
   ctx.ui_state.bottom_dock_height = ctx.bottom_dock_height;
   ctx.ui_state.bottom_dock_tab = ctx.bottom_dock_tab;
+  ctx.ui_state.bottom_dock_open = ctx.bottom_dock_open;
   ctx.ui_state.lab_param_page = ctx.lab_param_page;
   ctx.ui_state.ui_scale_multiplier = ctx.ui_scale_multiplier;
+  ctx.ui_state.run_persistence = ctx.run_persistence;
   ctx.ui_state.show_frustums = render_settings.show_frustums;
   ctx.ui_state.show_cropbox = render_settings.show_cropbox;
   ctx.ui_state.show_gizmo = ctx.show_gizmo;

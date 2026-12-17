@@ -305,10 +305,10 @@ void draw_outliner_panel(
           col, 2.0f * dpi);
     }
     if (hov && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
-      ctx.left_outliner_width = 232.0f;
+      ctx.left_outliner_width = 252.0f;
     } else if (act) {
-      const float max_w = std::max(200.0f, std::min(360.0f, (vp->Size.x * 0.28f) / dpi));
-      ctx.left_outliner_width = std::clamp(ctx.left_outliner_width + ImGui::GetIO().MouseDelta.x / dpi, 200.0f, max_w);
+      const float max_w = std::max(220.0f, std::min(380.0f, (vp->Size.x * 0.28f) / dpi));
+      ctx.left_outliner_width = std::clamp(ctx.left_outliner_width + ImGui::GetIO().MouseDelta.x / dpi, 220.0f, max_w);
     }
     ImGui::End();
     ImGui::PopStyleVar();

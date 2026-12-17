@@ -16,10 +16,10 @@ struct Fonts {
   ImFont* mono = nullptr;
 };
 
-inline constexpr float kFontSizeTitle = 19.0f;
-inline constexpr float kFontSizeBody = 14.0f;
-inline constexpr float kFontSizeSmall = 12.0f;
-inline constexpr float kFontSizeMono = 13.0f;
+inline constexpr float kFontSizeTitle = 22.0f;
+inline constexpr float kFontSizeBody = 16.0f;
+inline constexpr float kFontSizeSmall = 13.5f;
+inline constexpr float kFontSizeMono = 14.5f;
 
 namespace colors {
 // Optical Neutral Darkroom × LiDAR Mineral Cyan (Restrained)
@@ -83,6 +83,38 @@ void drawIcon(ImDrawList* dl, IconType icon, ImVec2 center, float size, ImU32 co
 void drawBrandLogo(ImDrawList* dl, ImVec2 center, float size);
 void drawFloatingShadow(ImDrawList* dl, ImVec2 rmin, ImVec2 rmax, float rounding, float dpi_scale);
 void drawSpinner(ImDrawList* dl, ImVec2 center, float radius, float thickness, double time_sec, ImU32 col);
+
+class ModalScope {
+ public:
+  ModalScope(const char* popup_id,
+             bool* p_open,
+             float preferred_width,
+             float dpi_scale,
+             ImGuiWindowFlags extra_flags = 0);
+  ~ModalScope();
+
+  ModalScope(const ModalScope&) = delete;
+  ModalScope& operator=(const ModalScope&) = delete;
+
+  explicit operator bool() const noexcept { return open_; }
+
+ private:
+  bool open_ = false;
+};
+
+class PopupScope {
+ public:
+  PopupScope(const char* popup_id, float dpi_scale, ImGuiWindowFlags flags = 0);
+  ~PopupScope();
+
+  PopupScope(const PopupScope&) = delete;
+  PopupScope& operator=(const PopupScope&) = delete;
+
+  explicit operator bool() const noexcept { return open_; }
+
+ private:
+  bool open_ = false;
+};
 
 void pushPrimaryButtonColors();
 void pushRestrainedCtaColors();

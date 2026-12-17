@@ -836,10 +836,10 @@ void draw_telemetry_dock(
           col, 2.0f * dpi);
     }
     if (hov && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
-      ctx.bottom_dock_height = 196.0f;
+      ctx.bottom_dock_height = 220.0f;
     } else if (act) {
-      const float max_h = std::max(140.0f, ((vp->Size.y - 68.0f * dpi) * 0.45f) / dpi);
-      ctx.bottom_dock_height = std::clamp(ctx.bottom_dock_height - ImGui::GetIO().MouseDelta.y / dpi, 140.0f, max_h);
+      const float max_h = std::max(160.0f, ((vp->Size.y - 76.0f * dpi) * 0.45f) / dpi);
+      ctx.bottom_dock_height = std::clamp(ctx.bottom_dock_height - ImGui::GetIO().MouseDelta.y / dpi, 160.0f, max_h);
     }
     ImGui::End();
     ImGui::PopStyleVar();

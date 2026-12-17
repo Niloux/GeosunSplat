@@ -1,7 +1,9 @@
 /* Copyright (c) 2026 Geosun. All rights reserved. */
 #pragma once
 
+#include "app/run_artifacts.hpp"
 #include "app/training_session.hpp"
+#include "io/checkpoint_io.hpp"
 #include "gui/cuda_renderer.hpp"
 #include "gui/d3d11_host.hpp"
 #include "gui/image_compare.hpp"
@@ -11,13 +13,18 @@
 #include "gui/ui_state.hpp"
 #include "gui/viewport_bridge.hpp"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <vector>
 
 namespace geosun::splat::gui {
+
+inline constexpr std::array<float, 6> kUiScalePresets = {
+    0.85f, 1.00f, 1.15f, 1.25f, 1.40f, 1.50f};
 
 enum class ToastLevel {
   Info,
@@ -60,10 +67,11 @@ struct GuiAppContext {
   bool lab_mode = false;
   bool zen_mode = false;
   bool inspector_open = true;
-  float left_outliner_width = 232.0f;
-  float studio_inspector_width = 292.0f;
-  float lab_inspector_width = 338.0f;
-  float bottom_dock_height = 196.0f;
+  bool bottom_dock_open = false;
+  float left_outliner_width = 252.0f;
+  float studio_inspector_width = 332.0f;
+  float lab_inspector_width = 380.0f;
+  float bottom_dock_height = 220.0f;
 
   float left_anim = 0.0f;
   float right_anim = 0.0f;
@@ -99,7 +107,40 @@ struct GuiAppContext {
   bool show_hud = true;
   bool show_shortcuts_modal = false;
   bool show_command_palette = false;
+  bool show_reset_confirm_modal = false;
+  bool show_close_confirm_modal = false;
+  bool show_replace_confirm_modal = false;
+  bool closing_after_stop = false;
+  bool confirmed_close = false;
   bool gizmo_click_captured = false;
+
+  // Run Persistence & Checkpoint Resume State
+  app::RunPersistenceOptions run_persistence{};
+  bool output_dir_confirmed_for_scene = false;
+  std::filesystem::path resume_ckpt_path;
+  std::optional<CheckpointHeaderInfo> resume_ckpt_info;
+  std::optional<TrainConfig> pre_resume_config_backup;
+
+  struct PendingSceneAction {
+    bool active = false;
+    std::filesystem::path config_path;
+    std::filesystem::path dataset_path;
+    std::filesystem::path file_path;
+    bool auto_load_config = true;
+  } pending_scene_action{};
+
+  struct StartTrainModalState {
+    bool open_requested = false;
+    bool settings_only = false;
+    char output_dir_buf[1024]{};
+    std::filesystem::path inspected_dir;
+    app::OutputDirInspection inspection{};
+    int conflict_action = 0;  // 0 = NewTimestampSubdir, 1 = ResumeExistingCkpt, 2 = Overwrite
+    std::filesystem::path preview_timestamp_dir;
+    std::filesystem::path draft_resume_ckpt_path;
+    std::optional<CheckpointHeaderInfo> draft_resume_ckpt_info;
+    std::string inline_error;
+  } start_train_modal{};
 
   struct ExportModalState {
     bool open_requested = false;
@@ -170,6 +211,9 @@ struct GuiAppContext {
   bool resetTraining();
   void clearViewportStateOnSceneReset();
   void syncCameraSplitFromConfig();
+  void setUiScale(float multiplier);
+  void stepUiScale(int delta);
+  void resetUiScale();
   void cycleUiScale();
   void showToast(
       const std::string& message,
