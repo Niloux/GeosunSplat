@@ -45,10 +45,169 @@ struct SplitKHeavyTile {
     uint32_t chunk_base;
 };
 
+// Precompute per-tile world-space center ray & 4 conservative outward frustum planes ONCE per frame.
+__global__ void precompute_tile_frustums_kernel(
+    const CameraViewPod cam,
+    int num_tiles_x,
+    int num_tiles,
+    TileFrustum* __restrict__ tile_frustums) {
+    const int tile_id = blockIdx.x * blockDim.x + threadIdx.x;
+    if (tile_id >= num_tiles) {
+        return;
+    }
+    const int tx = tile_id % num_tiles_x;
+    const int ty = tile_id / num_tiles_x;
+
+    const float u0 = float(tx * kTileSize);
+    const float u1 = float(min((tx + 1) * kTileSize, cam.width));
+    const float v0 = float(ty * kTileSize);
+    const float v1 = float(min((ty + 1) * kTileSize, cam.height));
+    const float um = 0.5f * (u0 + u1);
+    const float vm = 0.5f * (v0 + v1);
+
+    const float sample_u[9] = {um, u0, u1, u1, u0, um, u1, um, u0};
+    const float sample_v[9] = {vm, v0, v0, v1, v1, v0, vm, v1, vm};
+
+    f3 o[9];
+    f3 d[9];
+    #pragma unroll
+    for (int k = 0; k < 9; ++k) {
+        generate_uv_ray(cam, sample_u[k], sample_v[k], o[k], d[k]);
+        const float dl = len3(d[k]);
+        if (dl > 1e-8f) {
+            d[k] = d[k] * (1.0f / dl);
+        }
+    }
+
+    const f3 o_c = o[0];
+    const f3 d_c = d[0];
+    float rs_pad = 0.0f;
+    float min_dc = 1.0f;
+    #pragma unroll
+    for (int k = 1; k < 9; ++k) {
+        min_dc = fminf(min_dc, dot3(d_c, d[k]));
+        if (cam.has_rolling_shutter) {
+            rs_pad = fmaxf(rs_pad, len3(o[k] - o_c));
+        }
+    }
+    if (cam.has_rolling_shutter) {
+        rs_pad += 1e-5f;
+    }
+
+    TileFrustum tf{};
+    tf.o_w[0] = o_c.x;
+    tf.o_w[1] = o_c.y;
+    tf.o_w[2] = o_c.z;
+    tf.rs_origin_pad = rs_pad;
+    tf.d_w[0] = d_c.x;
+    tf.d_w[1] = d_c.y;
+    tf.d_w[2] = d_c.z;
+    tf.valid_mask = 0u;
+
+    constexpr int kEdgeA[4] = {1, 2, 3, 4};
+    constexpr int kEdgeB[4] = {2, 3, 4, 1};
+    const float curv_margin =
+        (cam.model_id == 5) ? fmaxf(2e-3f, 0.15f * (1.0f - min_dc)) : 1e-4f;
+
+    if (min_dc > 0.25f) {
+        #pragma unroll
+        for (int m = 0; m < 4; ++m) {
+            f3 n = cross3(d[kEdgeA[m]], d[kEdgeB[m]]);
+            const float nl = len3(n);
+            if (!(nl > 1e-7f) || !isfinite(nl)) {
+                continue;
+            }
+            n = n * (1.0f / nl);
+            if (dot3(n, d_c) > 0.0f) {
+                n = -n;
+            }
+            float max_dot = -1.0f;
+            #pragma unroll
+            for (int k = 0; k < 9; ++k) {
+                max_dot = fmaxf(max_dot, dot3(n, d[k]));
+            }
+            if (max_dot > -curv_margin) {
+                const float alpha = (max_dot + curv_margin) / fmaxf(min_dc, 0.25f);
+                n = n - alpha * d_c;
+                const float nl2 = len3(n);
+                if (!(nl2 > 1e-7f) || !isfinite(nl2)) {
+                    continue;
+                }
+                n = n * (1.0f / nl2);
+            }
+            bool all_inside = true;
+            #pragma unroll
+            for (int k = 0; k < 9; ++k) {
+                if (dot3(n, d[k]) > 1e-5f) {
+                    all_inside = false;
+                }
+            }
+            if (all_inside && isfinite(n.x) && isfinite(n.y) && isfinite(n.z)) {
+                tf.planes[m][0] = n.x;
+                tf.planes[m][1] = n.y;
+                tf.planes[m][2] = n.z;
+                tf.valid_mask |= (1u << m);
+            }
+        }
+    }
+
+    tile_frustums[tile_id] = tf;
+}
+
+// Conservative pixel-space AABB for a fisheye angular sector {r in [r_lo, r_hi], |phi - phi0| <= dphi}.
+__device__ __forceinline__ void fisheye_sector_pixel_aabb(
+    const CameraViewPod& cam,
+    float r_lo,
+    float r_hi,
+    float cos_p0,
+    float sin_p0,
+    float sin_dphi,
+    int& px_min,
+    int& px_max,
+    int& py_min,
+    int& py_max) {
+    if (sin_dphi >= 0.999f) {
+        const float ex = cam.fx * r_hi + 2.5f;
+        const float ey = cam.fy * r_hi + 2.5f;
+        px_min = max(0, int(floorf(cam.cx - ex)));
+        px_max = min(cam.width - 1, int(ceilf(cam.cx + ex)));
+        py_min = max(0, int(floorf(cam.cy - ey)));
+        py_max = min(cam.height - 1, int(ceilf(cam.cy + ey)));
+        return;
+    }
+    const float cos_dphi = sqrtf(fmaxf(0.0f, 1.0f - sin_dphi * sin_dphi));
+    const float cp_p = cos_p0 * cos_dphi - sin_p0 * sin_dphi;
+    const float sp_p = sin_p0 * cos_dphi + cos_p0 * sin_dphi;
+    const float cp_m = cos_p0 * cos_dphi + sin_p0 * sin_dphi;
+    const float sp_m = sin_p0 * cos_dphi - cos_p0 * sin_dphi;
+
+    float x_lo = fminf(fminf(r_lo * cos_p0, r_hi * cos_p0),
+                       fminf(fminf(r_lo * cp_p, r_hi * cp_p), fminf(r_lo * cp_m, r_hi * cp_m)));
+    float x_hi = fmaxf(fmaxf(r_lo * cos_p0, r_hi * cos_p0),
+                       fmaxf(fmaxf(r_lo * cp_p, r_hi * cp_p), fmaxf(r_lo * cp_m, r_hi * cp_m)));
+    float y_lo = fminf(fminf(r_lo * sin_p0, r_hi * sin_p0),
+                       fminf(fminf(r_lo * sp_p, r_hi * sp_p), fminf(r_lo * sp_m, r_hi * sp_m)));
+    float y_hi = fmaxf(fmaxf(r_lo * sin_p0, r_hi * sin_p0),
+                       fmaxf(fmaxf(r_lo * sp_p, r_hi * sp_p), fmaxf(r_lo * sp_m, r_hi * sp_m)));
+
+    // Check cardinal directions (0, +pi/2, pi, -pi/2) inside sector |angle(dir, p0)| <= dphi
+    if (cos_p0 >= cos_dphi) x_hi = fmaxf(x_hi, r_hi);
+    if (-cos_p0 >= cos_dphi) x_lo = fminf(x_lo, -r_hi);
+    if (sin_p0 >= cos_dphi) y_hi = fmaxf(y_hi, r_hi);
+    if (-sin_p0 >= cos_dphi) y_lo = fminf(y_lo, -r_hi);
+
+    px_min = max(0, int(floorf(cam.cx + cam.fx * x_lo - 2.5f)));
+    px_max = min(cam.width - 1, int(ceilf(cam.cx + cam.fx * x_hi + 2.5f)));
+    py_min = max(0, int(floorf(cam.cy + cam.fy * y_lo - 2.5f)));
+    py_max = min(cam.height - 1, int(ceilf(cam.cy + cam.fy * y_hi + 2.5f)));
+}
+
 __global__ void project_count_kernel(
     const CameraViewPod cam,
     const GaussianViewPod gaussians,
     float sensor_max_theta,
+    int num_tiles_x,
+    const TileFrustum* __restrict__ tile_frustums,
     uint32_t* __restrict__ tile_counts,
     TileBbox* __restrict__ tile_bboxes,
     TileEllipse* __restrict__ tile_ellipses,
@@ -93,6 +252,7 @@ __global__ void project_count_kernel(
     };
     float s_raw[3];
     float max_scale = 0.0f;
+    #pragma unroll
     for (int k = 0; k < 3; ++k) {
         s_raw[k] = fmaxf(expf(ls[k]), kMinScale);
         max_scale = fmaxf(max_scale, s_raw[k]);
@@ -127,7 +287,7 @@ __global__ void project_count_kernel(
          sensor_max_theta + rs_ang_pad +
              asinf(fminf((r_gauss + rs_trans_pad) / fmaxf(r_sort0, 1e-6f), 1.0f)));
 
-    // Record max_screen_share_accum / frame_screen_share BEFORE opac_eff_max culling
+    // Record max_screen_share_accum / frame_screen_share BEFORE opac_eff culling
     if (max_screen_share_accum != nullptr || frame_screen_share != nullptr) {
         const bool is_front_or_fisheye =
             (cam.model_id == 1) ? (mean_c0.z > -(r_gauss + rs_trans_pad)) : in_fisheye_fov;
@@ -155,34 +315,29 @@ __global__ void project_count_kernel(
         return;
     }
 
-    float s_eff[3];
-    float c_mip_max = 1.0f;
-    if (gaussians.mip_filter) {
-        const float f_avg = fmaxf(sqrtf(fabsf(cam.fx * cam.fy)), 1.0f);
-        const float v_mip = kMipFilterVar * ((r_sort0 * r_sort0) / (f_avg * f_avg));
-        float r_ratio[3];
-        for (int k = 0; k < 3; ++k) {
-            const float sr2 = s_raw[k] * s_raw[k];
-            const float se2 = sr2 + v_mip;
-            s_eff[k] = sqrtf(se2);
-            r_ratio[k] = sr2 / se2;
-        }
-        const float q0 = r_ratio[1] * r_ratio[2];
-        const float q1 = r_ratio[0] * r_ratio[2];
-        const float q2 = r_ratio[0] * r_ratio[1];
-        c_mip_max = sqrtf(fmaxf(q0, fmaxf(q1, q2)));
-    } else {
-        for (int k = 0; k < 3; ++k) {
-            s_eff[k] = s_raw[k];
+    const float max_theta = cam.max_theta;
+    float u0 = 0.0f, v0 = 0.0f;
+    f3 mean_c_s = mean_c0;
+    float s_splat = 0.0f;
+    bool rim_clamped_center = false;
+    if (!project_cam0_point_rs(cam, mean_c0, max_theta, u0, v0, 0.0f, &mean_c_s, &s_splat, false)) {
+        if (cam.model_id == 5 && gaussians.conservative_bounds &&
+            project_cam0_point_rs(cam, mean_c0, max_theta, u0, v0, 0.0f, &mean_c_s, &s_splat, true)) {
+            rim_clamped_center = true;
+        } else {
+            tile_counts[idx] = 0u;
+            return;
         }
     }
-
-    const float opac_eff_max = opac * c_mip_max;
-    if (!(opac_eff_max >= kMinAlpha) || !isfinite(opac_eff_max)) {
+    const float r_sort = len3(mean_c_s);
+    if (!(r_sort > cam.near_plane && r_sort < cam.far_plane)) {
         tile_counts[idx] = 0u;
         return;
     }
-    const float k_sigma = sqrtf(2.0f * logf(fmaxf(255.0f * opac_eff_max, 1.0f)));
+    if (cam.model_id == 1 && !(mean_c_s.z > cam.near_plane)) {
+        tile_counts[idx] = 0u;
+        return;
+    }
 
     const float q_raw[4] = {
         gaussians.quats[idx * 4 + 0],
@@ -195,244 +350,305 @@ __global__ void project_count_kernel(
     m3 R_g;
     quat_to_rotmat(q_raw, q_norm, inv_qn, R_g);
 
-    const float max_theta = cam.max_theta;
-    float u0 = 0.0f, v0 = 0.0f;
-    f3 mean_c_s = mean_c0;
-    float s_splat = 0.0f;
-    if (!project_cam0_point_rs(cam, mean_c0, max_theta, u0, v0, 0.0f, &mean_c_s, &s_splat, false)) {
-        tile_counts[idx] = 0u;
-        return;
-    }
-    const float r_sort = len3(mean_c_s);
-    if (!(r_sort > cam.near_plane && r_sort < cam.far_plane)) {
-        tile_counts[idx] = 0u;
-        return;
-    }
-    if (cam.model_id == 1 && !(mean_c_s.z > cam.near_plane)) {
-        tile_counts[idx] = 0u;
-        return;
-    }
-
-    // Transform principal axes into reference camera space once (eliminates FP32
-    // cancellation on large world coordinates and saves 6-12 mat3 muls per splat).
-    f3 axis_c[3];
-    #pragma unroll
-    for (int k = 0; k < 3; ++k) {
-        const f3 col_w = {R_g.m[0 * 3 + k], R_g.m[1 * 3 + k], R_g.m[2 * 3 + k]};
-        axis_c[k] = s_eff[k] * mul_mat3(cam.R_w2c, col_w);
-    }
-
-    // Standard 3DGUT UT: alpha = 0.10 strict first; fallback alpha = 0.05 with soft
-    // fisheye rim clamping so valid FOV-rim splats do not flicker or pop out.
-    constexpr float kAlphas[2] = {0.1f, 0.05f};
-    bool ut_ok = false;
-    float mu_u = u0;
-    float mu_v = v0;
-    float cov_xx = 0.0f;
-    float cov_xy = 0.0f;
-    float cov_yy = 0.0f;
-
-    for (int a_idx = 0; a_idx < 2; ++a_idx) {
-        const float alpha = kAlphas[a_idx];
-        const float gamma = alpha * 1.7320508075688772f;
-        const bool soft_rim = (a_idx == 1 && cam.model_id == 5);
-        float sum_dx = 0.0f, sum_dy = 0.0f;
-        float sum_xx = 0.0f, sum_xy = 0.0f, sum_yy = 0.0f;
-        bool all_ok = true;
-        for (int k = 0; k < 3; ++k) {
-            const f3 dc = gamma * axis_c[k];
-            float up = 0.0f, vp = 0.0f, un = 0.0f, vn = 0.0f;
-            if (!project_cam0_point_rs(cam, mean_c0 + dc, max_theta, up, vp, s_splat, nullptr, nullptr, soft_rim) ||
-                !project_cam0_point_rs(cam, mean_c0 - dc, max_theta, un, vn, s_splat, nullptr, nullptr, soft_rim)) {
-                all_ok = false;
-                break;
-            }
-            const float dxp = up - u0, dyp = vp - v0;
-            const float dxn = un - u0, dyn = vn - v0;
-            sum_dx += dxp + dxn;
-            sum_dy += dyp + dyn;
-            sum_xx += dxp * dxp + dxn * dxn;
-            sum_xy += dxp * dyp + dxn * dyn;
-            sum_yy += dyp * dyp + dyn * dyn;
-        }
-        if (all_ok) {
-            const float w = 1.0f / (6.0f * alpha * alpha);
-            const float dmx = w * sum_dx;
-            const float dmy = w * sum_dy;
-            const float w_delta = 2.0f - alpha * alpha;
-            mu_u = u0 + dmx;
-            mu_v = v0 + dmy;
-            cov_xx = w * sum_xx + w_delta * dmx * dmx;
-            cov_xy = w * sum_xy + w_delta * dmx * dmy;
-            cov_yy = w * sum_yy + w_delta * dmy * dmy;
-            ut_ok = isfinite(mu_u) && isfinite(mu_v) &&
-                    isfinite(cov_xx) && isfinite(cov_xy) && isfinite(cov_yy);
-            if (ut_ok) {
-                break;
-            }
-        }
-    }
-
-    if (!ut_ok) {
-        tile_counts[idx] = 0u;
-        return;
-    }
-
-    // Tight footprint matching 3DGUT unfiltered vs mip-filtered regime.
-    // Cap 2x2 covariance eigenvalues individually BEFORE multiplying by k_sigma_sq so:
-    //  1) FP32 never overflows to +inf on extreme close-range splats, and
-    //  2) elongated splats bound only their major axis to 2*max(W,H) while preserving
-    //     their true minor-axis screen thickness (no isotropic crushing).
-    const float k_sigma_sq = k_sigma * k_sigma;
-    const float max_screen_rad = 2.0f * float(max(cam.width, cam.height));
-    const float max_foot_var = max_screen_rad * max_screen_rad;
-    const float scale_mult = gaussians.mip_filter ? k_sigma_sq : (k_sigma_sq * 1.04f);
-    const float max_cov_var = max_foot_var / fmaxf(scale_mult, 1.0f);
-
-    float cxx_c = fmaxf(cov_xx, 0.0f);
-    float cyy_c = fmaxf(cov_yy, 0.0f);
-    const float max_xy_r = 0.999f * sqrtf(cxx_c) * sqrtf(cyy_c);
-    float cxy_c = fminf(fmaxf(cov_xy, -max_xy_r), max_xy_r);
-
-    const float half_tr = 0.5f * (cxx_c + cyy_c);
-    const float half_diff = 0.5f * (cxx_c - cyy_c);
-    const float disc = hypotf(half_diff, cxy_c);
-    const float lam1 = half_tr + disc;
-    if (!isfinite(lam1) || lam1 > max_cov_var) {
-        const float lam2 = fminf(fmaxf(half_tr - disc, 0.0f), max_cov_var);
-        float ex = 1.0f, ey = 0.0f;
-        if (isfinite(disc) && disc > 1e-12f) {
-            const float vx = (half_diff >= 0.0f) ? (half_diff + disc) : cxy_c;
-            const float vy = (half_diff >= 0.0f) ? cxy_c : (disc - half_diff);
-            const float vn = hypotf(vx, vy);
-            if (isfinite(vn) && vn > 1e-12f) {
-                ex = vx / vn;
-                ey = vy / vn;
-            }
-        }
-        const float dl = max_cov_var - lam2;
-        cxx_c = lam2 + dl * (ex * ex);
-        cxy_c = dl * (ex * ey);
-        cyy_c = lam2 + dl * (ey * ey);
-    }
-
-    float foot_xx = 0.0f, foot_xy = 0.0f, foot_yy = 0.0f;
+    Sym3d C6_d{};
+    float m_iv = 1.0f;
+    float f_max_eig = 0.0f;
     if (gaussians.mip_filter) {
-        const float blur = 0.1f;
-        foot_xx = scale_mult * (cxx_c + blur);
-        foot_xy = scale_mult * cxy_c;
-        foot_yy = scale_mult * (cyy_c + blur);
+        compute_calibrated_mip_cov_and_scale(cam, mean_c_s, s_splat, R_g, s_raw, C6_d, m_iv, f_max_eig);
     } else {
-        constexpr float kUnfilteredMarginVar = 0.08f * 0.08f;
-        foot_xx = scale_mult * cxx_c + kUnfilteredMarginVar;
-        foot_xy = scale_mult * cxy_c;
-        foot_yy = scale_mult * cyy_c + kUnfilteredMarginVar;
+        C6_d = compute_raw_world_cov6(R_g, s_raw);
     }
-
-    const float det = foot_xx * foot_yy - foot_xy * foot_xy;
-    if (!isfinite(det) || det <= 1e-12f) {
-        tile_counts[idx] = 0u;
-        return;
-    }
-    const float inv_det = 1.0f / det;
-
-    // Ellipse represented in unit quadratic form: cxx*dx^2 + 2*cxy*dx*dy + cyy*dy^2 <= 1.0
-    TileEllipse ellipse{
-        mu_u,
-        mu_v,
-        foot_yy * inv_det,
-        -foot_xy * inv_det,
-        foot_xx * inv_det,
-        1.0f
+    const Sym3f cov6_f{
+        float(C6_d.c0), float(C6_d.c1), float(C6_d.c2),
+        float(C6_d.c3), float(C6_d.c4), float(C6_d.c5)
     };
-    if (!(ellipse.cxx > 1e-18f && ellipse.cyy > 1e-18f &&
-          isfinite(ellipse.cxx) && isfinite(ellipse.cxy) && isfinite(ellipse.cyy))) {
+
+    const float opac_eff = opac * m_iv;
+    if (!(opac_eff >= kMinAlpha) || !isfinite(opac_eff)) {
         tile_counts[idx] = 0u;
         return;
     }
+    const float k_sigma = sqrtf(2.0f * logf(fmaxf(255.0f * opac_eff, 1.0f)));
+    const float s_eff_max = gaussians.mip_filter
+                                ? sqrtf(max_scale * max_scale + fmaxf(f_max_eig, 0.0f))
+                                : max_scale;
+    const float r_bound = k_sigma * s_eff_max + rs_trans_pad;
 
-    const float ext_x = sqrtf(fmaxf(foot_xx, 0.0f));
-    const float ext_y = sqrtf(fmaxf(foot_yy, 0.0f));
+    TileEllipse ellipse{};
+    int px_min = 0, px_max = -1, py_min = 0, py_max = -1;
+    bool use_sector_fallback = rim_clamped_center;
 
-    // Pixel centers hit test: j + 0.5 in [mu_u - ext_x, mu_u + ext_x]
-    int px_min = max(0, int(ceilf(mu_u - ext_x - 0.5f)));
-    int px_max = min(cam.width - 1, int(floorf(mu_u + ext_x - 0.5f)));
-    int py_min = max(0, int(ceilf(mu_v - ext_y - 0.5f)));
-    int py_max = min(cam.height - 1, int(floorf(mu_v + ext_y - 0.5f)));
-
-    // 3D sphere-cone angular radius bound (clips UT distortion blow-up without ruining diagonal ellipses)
-    const float s_eff_max = fmaxf(s_eff[0], fmaxf(s_eff[1], s_eff[2]));
-    float r_bound = k_sigma * s_eff_max;
-    float rs_ang_pad_cone = 0.0f;
-    if (cam.has_rolling_shutter) {
-        const float rs_t_len = sqrtf(
-            cam.rs_trans[0] * cam.rs_trans[0] +
-            cam.rs_trans[1] * cam.rs_trans[1] +
-            cam.rs_trans[2] * cam.rs_trans[2]);
-        const float rs_r_len = sqrtf(
-            cam.rs_rot[0] * cam.rs_rot[0] +
-            cam.rs_rot[1] * cam.rs_rot[1] +
-            cam.rs_rot[2] * cam.rs_rot[2]);
-        r_bound += 0.65f * rs_t_len;
-        rs_ang_pad_cone = 0.65f * rs_r_len;
-    }
-
-    if (cam.model_id == 5 && r_bound < r_sort * 0.999f) {
-        const float rxy = sqrtf(mean_c_s.x * mean_c_s.x + mean_c_s.y * mean_c_s.y);
-        const float theta = atan2f(rxy, mean_c_s.z);
-        const float delta_theta = asinf(fminf(r_bound / r_sort, 0.999f)) + rs_ang_pad_cone;
-        const float theta_hi = fminf(theta + delta_theta, max_theta);
-        const float theta_lo = fmaxf(theta - delta_theta, 0.0f);
-        const float r_d0 = fisheye_theta_d(fminf(theta, max_theta), cam.dist);
-        const float r_hi = fisheye_theta_d(theta_hi, cam.dist);
-        const float r_lo = fisheye_theta_d(theta_lo, cam.dist);
-        float max_d_norm = 0.0f;
-        if (theta <= delta_theta || theta + delta_theta >= kPi - 1e-3f) {
-            max_d_norm = r_hi + r_d0;
-        } else {
-            const float sin_dphi = fminf(1.0f, sinf(delta_theta) / fmaxf(sinf(theta), 1e-6f));
-            const float cos_dphi = sqrtf(fmaxf(0.0f, 1.0f - sin_dphi * sin_dphi));
-            const float d_hi_sq = fmaxf(0.0f, r_hi * r_hi + r_d0 * r_d0 - 2.0f * r_hi * r_d0 * cos_dphi);
-            const float d_lo_sq = fmaxf(0.0f, r_lo * r_lo + r_d0 * r_d0 - 2.0f * r_lo * r_d0 * cos_dphi);
-            max_d_norm = sqrtf(fmaxf(d_hi_sq, d_lo_sq));
+    if (!use_sector_fallback) {
+        // Transform principal axes into reference camera space once (eliminates FP32
+        // cancellation on large world coordinates and saves 6-12 mat3 muls per splat).
+        // Use raw scales s_raw here: calibrated Mip adds exact pixel-space blur = gamma below.
+        f3 axis_c[3];
+        #pragma unroll
+        for (int k = 0; k < 3; ++k) {
+            const f3 col_w = {R_g.m[0 * 3 + k], R_g.m[1 * 3 + k], R_g.m[2 * 3 + k]};
+            axis_c[k] = s_raw[k] * mul_mat3(cam.R_w2c, col_w);
         }
-        const float cone_ext_x = cam.fx * max_d_norm + 2.5f;
-        const float cone_ext_y = cam.fy * max_d_norm + 2.5f;
-        if (isfinite(cone_ext_x) && isfinite(cone_ext_y)) {
-            const int c_px_min = max(0, int(floorf(u0 - cone_ext_x)));
-            const int c_px_max = min(cam.width - 1, int(ceilf(u0 + cone_ext_x)));
-            const int c_py_min = max(0, int(floorf(v0 - cone_ext_y)));
-            const int c_py_max = min(cam.height - 1, int(ceilf(v0 + cone_ext_y)));
-            // Keep tight intersection WITHOUT overwriting thin ellipse shape unless UT blew up
-            if (ext_x > cone_ext_x * 2.0f && ext_y > cone_ext_y * 2.0f) {
-                const float rx_c = fmaxf(cone_ext_x, 1.0f);
-                const float ry_c = fmaxf(cone_ext_y, 1.0f);
-                ellipse = TileEllipse{
-                    u0, v0, 1.0f / (rx_c * rx_c), 0.0f, 1.0f / (ry_c * ry_c), 1.0f
-                };
-                px_min = c_px_min;
-                px_max = c_px_max;
-                py_min = c_py_min;
-                py_max = c_py_max;
-            } else {
-                px_min = max(px_min, c_px_min);
-                px_max = min(px_max, c_px_max);
-                py_min = max(py_min, c_py_min);
-                py_max = min(py_max, c_py_max);
+
+        // Standard 3DGUT UT: alpha = 0.10 strict first; fallback alpha = 0.05 with soft
+        // fisheye rim clamping so valid FOV-rim splats do not flicker or pop out.
+        constexpr float kAlphas[2] = {0.1f, 0.05f};
+        bool ut_ok = false;
+        float mu_u = u0;
+        float mu_v = v0;
+        float cov_xx = 0.0f;
+        float cov_xy = 0.0f;
+        float cov_yy = 0.0f;
+
+        for (int a_idx = 0; a_idx < 2; ++a_idx) {
+            const float alpha = kAlphas[a_idx];
+            const float gamma = alpha * 1.7320508075688772f;
+            const bool soft_rim = (a_idx == 1 && cam.model_id == 5);
+            float sum_dx = 0.0f, sum_dy = 0.0f;
+            float sum_xx = 0.0f, sum_xy = 0.0f, sum_yy = 0.0f;
+            bool all_ok = true;
+            for (int k = 0; k < 3; ++k) {
+                const f3 dc = gamma * axis_c[k];
+                float up = 0.0f, vp = 0.0f, un = 0.0f, vn = 0.0f;
+                if (!project_cam0_point_rs(cam, mean_c0 + dc, max_theta, up, vp, s_splat, nullptr, nullptr, soft_rim) ||
+                    !project_cam0_point_rs(cam, mean_c0 - dc, max_theta, un, vn, s_splat, nullptr, nullptr, soft_rim)) {
+                    all_ok = false;
+                    break;
+                }
+                const float dxp = up - u0, dyp = vp - v0;
+                const float dxn = un - u0, dyn = vn - v0;
+                sum_dx += dxp + dxn;
+                sum_dy += dyp + dyn;
+                sum_xx += dxp * dxp + dxn * dxn;
+                sum_xy += dxp * dyp + dxn * dyn;
+                sum_yy += dyp * dyp + dyn * dyn;
+            }
+            if (all_ok) {
+                const float w = 1.0f / (6.0f * alpha * alpha);
+                const float dmx = w * sum_dx;
+                const float dmy = w * sum_dy;
+                const float w_delta = 2.0f - alpha * alpha;
+                mu_u = u0 + dmx;
+                mu_v = v0 + dmy;
+                cov_xx = w * sum_xx + w_delta * dmx * dmx;
+                cov_xy = w * sum_xy + w_delta * dmx * dmy;
+                cov_yy = w * sum_yy + w_delta * dmy * dmy;
+                ut_ok = isfinite(mu_u) && isfinite(mu_v) &&
+                        isfinite(cov_xx) && isfinite(cov_xy) && isfinite(cov_yy);
+                if (ut_ok) {
+                    break;
+                }
             }
         }
-    } else if (cam.model_id == 1 && mean_c_s.z > r_bound * 1.05f) {
-        const float z_min = mean_c_s.z - r_bound;
-        const float tan_x = fabsf(mean_c_s.x / mean_c_s.z);
-        const float tan_y = fabsf(mean_c_s.y / mean_c_s.z);
-        const float cone_ext_x = cam.fx * (r_bound / z_min) * (1.0f + tan_x) + 2.5f;
-        const float cone_ext_y = cam.fy * (r_bound / z_min) * (1.0f + tan_y) + 2.5f;
-        if (isfinite(cone_ext_x) && isfinite(cone_ext_y)) {
-            px_min = max(px_min, max(0, int(floorf(u0 - cone_ext_x))));
-            px_max = min(px_max, min(cam.width - 1, int(ceilf(u0 + cone_ext_x))));
-            py_min = max(py_min, max(0, int(floorf(v0 - cone_ext_y))));
-            py_max = min(py_max, min(cam.height - 1, int(ceilf(v0 + cone_ext_y))));
+
+        if (!ut_ok) {
+            if (cam.model_id == 5 && gaussians.conservative_bounds) {
+                use_sector_fallback = true;
+            } else {
+                tile_counts[idx] = 0u;
+                return;
+            }
+        } else {
+            // Tight footprint matching 3DGUT unfiltered vs calibrated mip-filtered regime.
+            // Cap 2x2 covariance eigenvalues individually BEFORE multiplying by k_sigma_sq so:
+            //  1) FP32 never overflows to +inf on extreme close-range splats, and
+            //  2) elongated splats bound only their major axis to 2*max(W,H) while preserving
+            //     their true minor-axis screen thickness (no isotropic crushing).
+            const float k_sigma_sq = k_sigma * k_sigma;
+            const float max_screen_rad = 2.0f * float(max(cam.width, cam.height));
+            const float max_foot_var = max_screen_rad * max_screen_rad;
+            const float scale_mult = gaussians.mip_filter ? k_sigma_sq : (k_sigma_sq * 1.04f);
+            const float max_cov_var = max_foot_var / fmaxf(scale_mult, 1.0f);
+
+            float cxx_c = fmaxf(cov_xx, 0.0f);
+            float cyy_c = fmaxf(cov_yy, 0.0f);
+            const float max_xy_r = 0.999f * sqrtf(cxx_c) * sqrtf(cyy_c);
+            float cxy_c = fminf(fmaxf(cov_xy, -max_xy_r), max_xy_r);
+
+            const float half_tr = 0.5f * (cxx_c + cyy_c);
+            const float half_diff = 0.5f * (cxx_c - cyy_c);
+            const float disc = hypotf(half_diff, cxy_c);
+            const float lam1 = half_tr + disc;
+            if (!isfinite(lam1) || lam1 > max_cov_var) {
+                const float lam2 = fminf(fmaxf(half_tr - disc, 0.0f), max_cov_var);
+                float ex = 1.0f, ey = 0.0f;
+                if (isfinite(disc) && disc > 1e-12f) {
+                    const float vx = (half_diff >= 0.0f) ? (half_diff + disc) : cxy_c;
+                    const float vy = (half_diff >= 0.0f) ? cxy_c : (disc - half_diff);
+                    const float vn = hypotf(vx, vy);
+                    if (isfinite(vn) && vn > 1e-12f) {
+                        ex = vx / vn;
+                        ey = vy / vn;
+                    }
+                }
+                const float dl = max_cov_var - lam2;
+                cxx_c = lam2 + dl * (ex * ex);
+                cxy_c = dl * (ex * ey);
+                cyy_c = lam2 + dl * (ey * ey);
+            }
+
+            float foot_xx = 0.0f, foot_xy = 0.0f, foot_yy = 0.0f;
+            if (gaussians.mip_filter) {
+                const float blur = kMipFilterVar;
+                foot_xx = scale_mult * (cxx_c + blur);
+                foot_xy = scale_mult * cxy_c;
+                foot_yy = scale_mult * (cyy_c + blur);
+            } else {
+                constexpr float kUnfilteredMarginVar = 0.08f * 0.08f;
+                foot_xx = scale_mult * cxx_c + kUnfilteredMarginVar;
+                foot_xy = scale_mult * cxy_c;
+                foot_yy = scale_mult * cyy_c + kUnfilteredMarginVar;
+            }
+
+            // Module 3B: Fisheye 2nd-order radial curvature + banana-arc sagitta pad
+            if (cam.model_id == 5 && gaussians.conservative_bounds) {
+                const float rxy_s = hypotf(mean_c_s.x, mean_c_s.y);
+                const float theta_s = atan2f(rxy_s, mean_c_s.z);
+                const float dtheta_eff = fminf(
+                    (r_bound < r_sort * 0.999f) ? asinf(r_bound / r_sort) : 0.5f,
+                    0.5f);
+                const float t_clamped = fminf(theta_s, max_theta);
+                const float ddt = fabsf(fisheye_ddtheta_d(t_clamped, cam.dist));
+                const float td = fisheye_theta_d(t_clamped, cam.dist);
+                const float sin_dphi = (theta_s > 1e-4f)
+                                           ? fminf(1.0f, sinf(dtheta_eff) / fmaxf(sinf(theta_s), 1e-4f))
+                                           : 0.0f;
+                const float one_m_cos_dphi = 1.0f - sqrtf(fmaxf(0.0f, 1.0f - sin_dphi * sin_dphi));
+                const float f_avg = fmaxf(sqrtf(fabsf(cam.fx * cam.fy)), 1.0f);
+                const float curv_raw = f_avg * (0.5f * ddt * dtheta_eff * dtheta_eff + td * one_m_cos_dphi);
+                const float max_ext = fmaxf(sqrtf(fmaxf(foot_xx, 0.0f)), sqrtf(fmaxf(foot_yy, 0.0f)));
+                const float curv_px = fminf(curv_raw, 0.25f * max_ext + 1.5f);
+                if (isfinite(curv_px) && curv_px > 0.0f) {
+                    const float c2 = curv_px * curv_px;
+                    foot_xx += c2;
+                    foot_yy += c2;
+                }
+            }
+
+            const float det = foot_xx * foot_yy - foot_xy * foot_xy;
+            if (!isfinite(det) || det <= 1e-12f) {
+                tile_counts[idx] = 0u;
+                return;
+            }
+            const float inv_det = 1.0f / det;
+
+            // Ellipse represented in unit quadratic form: cxx*dx^2 + 2*cxy*dx*dy + cyy*dy^2 <= 1.0
+            ellipse = TileEllipse{
+                mu_u,
+                mu_v,
+                foot_yy * inv_det,
+                -foot_xy * inv_det,
+                foot_xx * inv_det,
+                1.0f
+            };
+            if (!(ellipse.cxx > 1e-18f && ellipse.cyy > 1e-18f &&
+                  isfinite(ellipse.cxx) && isfinite(ellipse.cxy) && isfinite(ellipse.cyy))) {
+                tile_counts[idx] = 0u;
+                return;
+            }
+
+            const float ext_x = sqrtf(fmaxf(foot_xx, 0.0f));
+            const float ext_y = sqrtf(fmaxf(foot_yy, 0.0f));
+
+            // Pixel centers hit test: j + 0.5 in [mu_u - ext_x, mu_u + ext_x]
+            px_min = max(0, int(ceilf(mu_u - ext_x - 0.5f)));
+            px_max = min(cam.width - 1, int(floorf(mu_u + ext_x - 0.5f)));
+            py_min = max(0, int(ceilf(mu_v - ext_y - 0.5f)));
+            py_max = min(cam.height - 1, int(floorf(mu_v + ext_y - 0.5f)));
+
+            // 3D sphere-cone angular radius bound (clips UT distortion blow-up without ruining diagonal ellipses)
+            if (cam.model_id == 5 && r_bound < r_sort * 0.999f) {
+                const float rxy = sqrtf(mean_c_s.x * mean_c_s.x + mean_c_s.y * mean_c_s.y);
+                const float theta = atan2f(rxy, mean_c_s.z);
+                const float delta_theta = asinf(fminf(r_bound / r_sort, 0.999f)) + rs_ang_pad;
+                const float theta_hi = fminf(theta + delta_theta, max_theta);
+                const float theta_lo = fmaxf(theta - delta_theta, 0.0f);
+                const float r_d0 = fisheye_theta_d(fminf(theta, max_theta), cam.dist);
+                const float r_hi = fisheye_theta_d(theta_hi, cam.dist);
+                const float r_lo = fisheye_theta_d(theta_lo, cam.dist);
+                float max_d_norm = 0.0f;
+                if (theta <= delta_theta || theta + delta_theta >= kPi - 1e-3f) {
+                    max_d_norm = r_hi + r_d0;
+                } else {
+                    const float sin_dphi = fminf(1.0f, sinf(delta_theta) / fmaxf(sinf(theta), 1e-6f));
+                    const float cos_dphi = sqrtf(fmaxf(0.0f, 1.0f - sin_dphi * sin_dphi));
+                    const float d_hi_sq = fmaxf(0.0f, r_hi * r_hi + r_d0 * r_d0 - 2.0f * r_hi * r_d0 * cos_dphi);
+                    const float d_lo_sq = fmaxf(0.0f, r_lo * r_lo + r_d0 * r_d0 - 2.0f * r_lo * r_d0 * cos_dphi);
+                    max_d_norm = sqrtf(fmaxf(d_hi_sq, d_lo_sq));
+                }
+                const float cone_ext_x = cam.fx * max_d_norm + 2.5f;
+                const float cone_ext_y = cam.fy * max_d_norm + 2.5f;
+                if (isfinite(cone_ext_x) && isfinite(cone_ext_y)) {
+                    const int c_px_min = max(0, int(floorf(u0 - cone_ext_x)));
+                    const int c_px_max = min(cam.width - 1, int(ceilf(u0 + cone_ext_x)));
+                    const int c_py_min = max(0, int(floorf(v0 - cone_ext_y)));
+                    const int c_py_max = min(cam.height - 1, int(ceilf(v0 + cone_ext_y)));
+                    if (ext_x > cone_ext_x * 2.0f && ext_y > cone_ext_y * 2.0f) {
+                        const float rx_c = fmaxf(cone_ext_x, 1.0f);
+                        const float ry_c = fmaxf(cone_ext_y, 1.0f);
+                        ellipse = TileEllipse{
+                            u0, v0, 1.0f / (rx_c * rx_c), 0.0f, 1.0f / (ry_c * ry_c), 1.0f
+                        };
+                        px_min = c_px_min;
+                        px_max = c_px_max;
+                        py_min = c_py_min;
+                        py_max = c_py_max;
+                    } else {
+                        px_min = max(px_min, c_px_min);
+                        px_max = min(px_max, c_px_max);
+                        py_min = max(py_min, c_py_min);
+                        py_max = min(py_max, c_py_max);
+                    }
+                }
+            } else if (cam.model_id == 1 && mean_c_s.z > r_bound * 1.05f) {
+                const float z_min = mean_c_s.z - r_bound;
+                const float tan_x = fabsf(mean_c_s.x / mean_c_s.z);
+                const float tan_y = fabsf(mean_c_s.y / mean_c_s.z);
+                const float cone_ext_x = cam.fx * (r_bound / z_min) * (1.0f + tan_x) + 2.5f;
+                const float cone_ext_y = cam.fy * (r_bound / z_min) * (1.0f + tan_y) + 2.5f;
+                if (isfinite(cone_ext_x) && isfinite(cone_ext_y)) {
+                    px_min = max(px_min, max(0, int(floorf(u0 - cone_ext_x))));
+                    px_max = min(px_max, min(cam.width - 1, int(ceilf(u0 + cone_ext_x))));
+                    py_min = max(py_min, max(0, int(floorf(v0 - cone_ext_y))));
+                    py_max = min(py_max, min(cam.height - 1, int(ceilf(v0 + cone_ext_y))));
+                }
+            }
         }
+    }
+
+    if (use_sector_fallback) {
+        // Module 3A: Conservative fisheye angular-sector bounding box when center is past max_theta or UT failed.
+        const float rxy_s = hypotf(mean_c_s.x, mean_c_s.y);
+        const float theta_s = atan2f(rxy_s, mean_c_s.z);
+        const float delta_theta = (r_bound < r_sort * 0.999f)
+                                      ? (asinf(fminf(r_bound / r_sort, 0.999f)) + rs_ang_pad)
+                                      : kPi;
+        const float theta_lo = fmaxf(theta_s - delta_theta, 0.0f);
+        if (theta_lo > sensor_max_theta) {
+            tile_counts[idx] = 0u;
+            return;
+        }
+        const float r_lo = fisheye_theta_d(fminf(theta_lo, max_theta), cam.dist);
+        const float r_hi = fisheye_theta_d(fminf(theta_s + delta_theta, max_theta), cam.dist);
+        const float cos_p0 = (rxy_s > 1e-6f) ? (mean_c_s.x / rxy_s) : 1.0f;
+        const float sin_p0 = (rxy_s > 1e-6f) ? (mean_c_s.y / rxy_s) : 0.0f;
+        const float sin_dphi = (theta_s <= delta_theta || theta_s + delta_theta >= kPi - 1e-3f)
+                                   ? 1.0f
+                                   : fminf(1.0f, sinf(delta_theta) / fmaxf(sinf(theta_s), 1e-6f));
+        fisheye_sector_pixel_aabb(cam, r_lo, r_hi, cos_p0, sin_p0, sin_dphi, px_min, px_max, py_min, py_max);
+        if (px_min > px_max || py_min > py_max) {
+            tile_counts[idx] = 0u;
+            return;
+        }
+        // Enclosing axis-aligned ellipse covering the entire AABB rectangle (factor sqrt(2) encloses corners)
+        const float cx_box = 0.5f * float(px_min + px_max + 1);
+        const float cy_box = 0.5f * float(py_min + py_max + 1);
+        const float rx_box = fmaxf(0.75f * float(px_max - px_min + 1) + 2.0f, 1.0f);
+        const float ry_box = fmaxf(0.75f * float(py_max - py_min + 1) + 2.0f, 1.0f);
+        ellipse = TileEllipse{
+            cx_box, cy_box,
+            1.0f / (rx_box * rx_box), 0.0f, 1.0f / (ry_box * ry_box),
+            1.0f
+        };
     }
 
     if (px_min > px_max || py_min > py_max) {
@@ -445,7 +661,12 @@ __global__ void project_count_kernel(
     const int ty_min = py_min / kTileSize;
     const int ty_max = py_max / kTileSize + 1;
 
-    // Analytic row-span tile counting: skips O(tiles^2) corner dead space
+    const bool check_frustum =
+        gaussians.conservative_bounds && (tile_frustums != nullptr) &&
+        ((tx_max - tx_min) * (ty_max - ty_min) > 1);
+    const float k_sigma_frustum = k_sigma * 1.02f;
+
+    // Analytic row-span tile counting + optional 4-plane 3D ellipsoid-frustum culling
     uint32_t count_tiles = 0u;
     for (int ty = ty_min; ty < ty_max; ++ty) {
         const float y0_rel = float(ty * kTileSize) - ellipse.mu_v;
@@ -458,6 +679,12 @@ __global__ void project_count_kernel(
         const int row_tx_max = min(tx_max, int(floorf((ellipse.mu_u + x_hi_rel) / float(kTileSize))) + 1);
         for (int tx = row_tx_min; tx < row_tx_max; ++tx) {
             if (compute_quad_mask(ellipse, tx, ty) != 0u) {
+                if (check_frustum) {
+                    const uint32_t tile_id = uint32_t(ty) * uint32_t(num_tiles_x) + uint32_t(tx);
+                    if (!ellipsoid_intersects_tile_frustum(tile_frustums[tile_id], mean_w, cov6_f, k_sigma_frustum)) {
+                        continue;
+                    }
+                }
                 ++count_tiles;
             }
         }
@@ -497,6 +724,7 @@ __global__ void bake_vis_splats_and_emit_keys_kernel(
     const CameraViewPod cam,
     const GaussianViewPod gaussians,
     bool need_normal,
+    const TileFrustum* __restrict__ tile_frustums,
     const int32_t* __restrict__ vis_gids,
     const uint32_t* __restrict__ tile_offsets,
     const uint32_t* __restrict__ tile_counts,
@@ -513,7 +741,7 @@ __global__ void bake_vis_splats_and_emit_keys_kernel(
     }
     const int g = vis_gids[vid];
 
-    // 1) Precompute PrecompSplat[vid] ONCE per visible splat (incl. SH0 + Spherical Beta baking)
+    // 1) Precompute PrecompSplat[vid] ONCE per visible splat (incl. SH0 + SB + calibrated Mip baking)
     const f3 mean_w = {
         gaussians.means[g * 3 + 0],
         gaussians.means[g * 3 + 1],
@@ -530,34 +758,21 @@ __global__ void bake_vis_splats_and_emit_keys_kernel(
         const f3 sd = make_f3(s_splat * cam.rs_trans[0], s_splat * cam.rs_trans[1], s_splat * cam.rs_trans[2]);
         mean_c_s = so3_exp_vec(sw, mean_c_s - sd);
     }
-    const float r_sort_c0 = len3(mul_mat3(cam.R_w2c, mean_w) + t0);
 
     const float ls[3] = {
         gaussians.log_scales[g * 3 + 0],
         gaussians.log_scales[g * 3 + 1],
         gaussians.log_scales[g * 3 + 2]
     };
-    float s_raw[3], s_inv[3];
-    float q_mip[3] = {1.0f, 1.0f, 1.0f};
-    if (gaussians.mip_filter) {
-        const float f_avg = fmaxf(sqrtf(fabsf(cam.fx * cam.fy)), 1.0f);
-        const float v_mip = kMipFilterVar * ((r_sort_c0 * r_sort_c0) / (f_avg * f_avg));
-        float r_ratio[3];
-        for (int k = 0; k < 3; ++k) {
-            s_raw[k] = fmaxf(expf(ls[k]), kMinScale);
-            const float sr2 = s_raw[k] * s_raw[k];
-            const float se2 = sr2 + v_mip;
-            s_inv[k] = fminf(rsqrtf(se2), kMaxInvScale);
-            r_ratio[k] = sr2 / se2;
-        }
-        q_mip[0] = r_ratio[1] * r_ratio[2];
-        q_mip[1] = r_ratio[0] * r_ratio[2];
-        q_mip[2] = r_ratio[0] * r_ratio[1];
-    } else {
-        for (int k = 0; k < 3; ++k) {
-            s_raw[k] = fmaxf(expf(ls[k]), kMinScale);
-            s_inv[k] = fminf(1.0f / s_raw[k], kMaxInvScale);
-        }
+    float s_raw[3];
+    float max_scale = 0.0f;
+    #pragma unroll
+    for (int k = 0; k < 3; ++k) {
+        s_raw[k] = fmaxf(expf(ls[k]), kMinScale);
+        max_scale = fmaxf(max_scale, s_raw[k]);
+    }
+    if (!isfinite(max_scale)) {
+        max_scale = 1e6f;
     }
 
     const float q_raw[4] = {
@@ -571,25 +786,38 @@ __global__ void bake_vis_splats_and_emit_keys_kernel(
     m3 R_g;
     quat_to_rotmat(q_raw, q_norm, inv_qn, R_g);
 
-    PrecompSplat ps{};
-    ps.mean_w[0] = mean_w.x;
-    ps.mean_w[1] = mean_w.y;
-    ps.mean_w[2] = mean_w.z;
-    ps.opac = opac;
-    for (int k = 0; k < 3; ++k) {
-        ps.M[k * 3 + 0] = s_inv[k] * R_g.m[0 * 3 + k];
-        ps.M[k * 3 + 1] = s_inv[k] * R_g.m[1 * 3 + k];
-        ps.M[k * 3 + 2] = s_inv[k] * R_g.m[2 * 3 + k];
+    Sym3d C6_d{};
+    float m_iv = 1.0f;
+    float f_max_eig = 0.0f;
+    float M0 = 0.0f, M1 = 0.0f, M2 = 0.0f;
+    float M3 = 0.0f, M4 = 0.0f, M5 = 0.0f;
+    float M6 = 0.0f, M7 = 0.0f, M8 = 0.0f;
+
+    if (gaussians.mip_filter) {
+        compute_calibrated_mip_cov_and_scale(cam, mean_c_s, s_splat, R_g, s_raw, C6_d, m_iv, f_max_eig);
+        chol_inv_sym3(C6_d, M0, M1, M2, M3, M4, M5, M6, M7, M8);
+    } else {
+        C6_d = compute_raw_world_cov6(R_g, s_raw);
+        const float si0 = fminf(1.0f / s_raw[0], kMaxInvScale);
+        const float si1 = fminf(1.0f / s_raw[1], kMaxInvScale);
+        const float si2 = fminf(1.0f / s_raw[2], kMaxInvScale);
+        M0 = si0 * R_g.m[0]; M1 = si0 * R_g.m[3]; M2 = si0 * R_g.m[6];
+        M3 = si1 * R_g.m[1]; M4 = si1 * R_g.m[4]; M5 = si1 * R_g.m[7];
+        M6 = si2 * R_g.m[2]; M7 = si2 * R_g.m[5]; M8 = si2 * R_g.m[8];
     }
-    ps.rs_s = s_splat;
+    const Sym3f cov6_f{
+        float(C6_d.c0), float(C6_d.c1), float(C6_d.c2),
+        float(C6_d.c3), float(C6_d.c4), float(C6_d.c5)
+    };
+    const float opac_eff = opac * m_iv;
 
     // View-dependent color: max(sh0 * C0 + 0.5, 0) + Spherical Beta specular lobes
+    const f3 cam_o_w = mul_mat3_t(cam.R_w2c, -t0);
     float cr = fmaxf(gaussians.sh0[g * 3 + 0] * kShC0 + 0.5f, 0.0f);
     float cg = fmaxf(gaussians.sh0[g * 3 + 1] * kShC0 + 0.5f, 0.0f);
     float cb = fmaxf(gaussians.sh0[g * 3 + 2] * kShC0 + 0.5f, 0.0f);
     if (gaussians.num_sb_lobes > 0 && gaussians.sb_lobes != nullptr) {
-        const f3 cam_o = mul_mat3_t(cam.R_w2c, -t0);
-        const f3 diff_cam = mean_w - cam_o;
+        const f3 diff_cam = mean_w - cam_o_w;
         const float dist_sq = dot3(diff_cam, diff_cam);
         if (dist_sq > 1e-12f) {
             const float inv_dist = rsqrtf(dist_sq);
@@ -617,40 +845,78 @@ __global__ void bake_vis_splats_and_emit_keys_kernel(
             }
         }
     }
-    ps.rgb[0] = cr;
-    ps.rgb[1] = cg;
-    ps.rgb[2] = cb;
-    ps.q_mip[0] = q_mip[0];
-    ps.q_mip[1] = q_mip[1];
-    ps.q_mip[2] = q_mip[2];
 
+    float k_min_f = 0.0f;
+    float flip_sign = 1.0f;
+    f3 nc = {0.0f, 0.0f, 0.0f};
     if (need_normal) {
         int k_min = 0;
-        float flip_sign = 1.0f;
-        f3 nc;
         compute_normal_cam(cam, R_g, ls, mean_c_s, s_splat, k_min, flip_sign, nc);
-        ps.k_min_f = float(k_min);
-        ps.flip_sign = flip_sign;
-        ps.nc_cam[0] = nc.x;
-        ps.nc_cam[1] = nc.y;
-        ps.nc_cam[2] = nc.z;
-    } else {
-        ps.k_min_f = 0.0f;
-        ps.flip_sign = 1.0f;
-        ps.nc_cam[0] = 0.0f;
-        ps.nc_cam[1] = 0.0f;
-        ps.nc_cam[2] = 0.0f;
+        k_min_f = float(k_min);
     }
-    precomp_splats[vid] = ps;
+
+    PrecompSplat& dst_ps = precomp_splats[vid];
+    dst_ps.mean_w[0] = mean_w.x;
+    dst_ps.mean_w[1] = mean_w.y;
+    dst_ps.mean_w[2] = mean_w.z;
+    dst_ps.opac = opac_eff;
+    dst_ps.M[0] = M0; dst_ps.M[1] = M1; dst_ps.M[2] = M2;
+    dst_ps.M[3] = M3; dst_ps.M[4] = M4; dst_ps.M[5] = M5;
+    dst_ps.M[6] = M6; dst_ps.M[7] = M7; dst_ps.M[8] = M8;
+    dst_ps.rs_s = s_splat;
+    dst_ps.rgb[0] = cr;
+    dst_ps.rgb[1] = cg;
+    dst_ps.rgb[2] = cb;
+    dst_ps.flip_sign = flip_sign;
+    dst_ps.nc_cam[0] = nc.x;
+    dst_ps.nc_cam[1] = nc.y;
+    dst_ps.nc_cam[2] = nc.z;
+    dst_ps.k_min_f = k_min_f;
+    dst_ps.mip_scale = m_iv;
+    dst_ps._pad = 0u;
 
     // 2) Emit (tile_id | depth_bits, quad_mask | vid) using exact analytic row-span
+    //    + matching 4-plane 3D frustum culling + optional Per-Tile exact ray depth tau_tile.
     const uint32_t n = tile_counts[g];
     const TileBbox bb = tile_bboxes[g];
     const TileEllipse ellipse = tile_ellipses[g];
-    const uint32_t depth_bits = __float_as_uint(sort_depths[g]);
+    const float r_sort = sort_depths[g];
+    const uint32_t r_sort_bits = __float_as_uint(r_sort);
     uint32_t cur = tile_offsets[g];
     const uint32_t end_cur = cur + n;
     const bool pack_mask = (visible_count < (1 << 28));
+
+    const float k_sigma = sqrtf(2.0f * logf(fmaxf(255.0f * opac_eff, 1.0f)));
+    const float s_eff_max = gaussians.mip_filter
+                                ? sqrtf(max_scale * max_scale + fmaxf(f_max_eig, 0.0f))
+                                : max_scale;
+    float rs_trans_pad = 0.0f;
+    if (cam.has_rolling_shutter) {
+        rs_trans_pad = 0.65f * sqrtf(
+            cam.rs_trans[0] * cam.rs_trans[0] +
+            cam.rs_trans[1] * cam.rs_trans[1] +
+            cam.rs_trans[2] * cam.rs_trans[2]);
+    }
+    const float r_bound = k_sigma * s_eff_max + rs_trans_pad;
+    const float tau_lo = fmaxf(cam.near_plane, r_sort - r_bound);
+    const float tau_hi = fmaxf(tau_lo, r_sort + r_bound);
+
+    const bool check_frustum =
+        gaussians.conservative_bounds && (tile_frustums != nullptr) &&
+        ((int(bb.tx_max) - int(bb.tx_min)) * (int(bb.ty_max) - int(bb.ty_min)) > 1);
+    const float k_sigma_frustum = k_sigma * 1.02f;
+    const bool use_tile_ray_sort = gaussians.tile_ray_sort && (tile_frustums != nullptr);
+
+    // Precompute global-shutter o_g = M * (cam_o_w - mean_w) ONCE outside the tile loop
+    f3 o_g_gs = {0.0f, 0.0f, 0.0f};
+    if (use_tile_ray_sort && !cam.has_rolling_shutter) {
+        const f3 delta_o = cam_o_w - mean_w;
+        o_g_gs = {
+            M0 * delta_o.x + M1 * delta_o.y + M2 * delta_o.z,
+            M3 * delta_o.x + M4 * delta_o.y + M5 * delta_o.z,
+            M6 * delta_o.x + M7 * delta_o.y + M8 * delta_o.z
+        };
+    }
 
     for (uint16_t ty = bb.ty_min; ty < bb.ty_max; ++ty) {
         const float y0_rel = float(ty * kTileSize) - ellipse.mu_v;
@@ -665,6 +931,45 @@ __global__ void bake_vis_splats_and_emit_keys_kernel(
             const uint32_t qm = compute_quad_mask(ellipse, tx, int(ty));
             if (qm != 0u && cur < end_cur) {
                 const uint32_t tile_id = uint32_t(ty) * uint32_t(num_tiles_x) + uint32_t(tx);
+                if (check_frustum) {
+                    if (!ellipsoid_intersects_tile_frustum(tile_frustums[tile_id], mean_w, cov6_f, k_sigma_frustum)) {
+                        continue;
+                    }
+                }
+                uint32_t depth_bits = r_sort_bits;
+                if (use_tile_ray_sort) {
+                    const TileFrustum& tf = tile_frustums[tile_id];
+                    f3 o_g = o_g_gs;
+                    if (cam.has_rolling_shutter) {
+                        const f3 delta_o = {
+                            tf.o_w[0] - mean_w.x,
+                            tf.o_w[1] - mean_w.y,
+                            tf.o_w[2] - mean_w.z
+                        };
+                        o_g = {
+                            M0 * delta_o.x + M1 * delta_o.y + M2 * delta_o.z,
+                            M3 * delta_o.x + M4 * delta_o.y + M5 * delta_o.z,
+                            M6 * delta_o.x + M7 * delta_o.y + M8 * delta_o.z
+                        };
+                    }
+                    const f3 d_g = {
+                        M0 * tf.d_w[0] + M1 * tf.d_w[1] + M2 * tf.d_w[2],
+                        M3 * tf.d_w[0] + M4 * tf.d_w[1] + M5 * tf.d_w[2],
+                        M6 * tf.d_w[0] + M7 * tf.d_w[1] + M8 * tf.d_w[2]
+                    };
+                    const float a = fmaxf(dot3(d_g, d_g), kMinRaySq);
+                    const float tau_raw = -dot3(o_g, d_g) / a;
+                    float tau_sort = tau_raw;
+                    if (!isfinite(tau_sort) || tau_sort <= 0.0f) {
+                        const float tau_proj =
+                            (mean_w.x - tf.o_w[0]) * tf.d_w[0] +
+                            (mean_w.y - tf.o_w[1]) * tf.d_w[1] +
+                            (mean_w.z - tf.o_w[2]) * tf.d_w[2];
+                        tau_sort = isfinite(tau_proj) ? tau_proj : r_sort;
+                    }
+                    tau_sort = fminf(fmaxf(tau_sort, tau_lo), tau_hi);
+                    depth_bits = __float_as_uint(tau_sort);
+                }
                 keys_out[cur] = (uint64_t(tile_id) << 32) | uint64_t(depth_bits);
                 vals_out[cur] = pack_mask ? int32_t((qm << 28) | uint32_t(vid)) : int32_t(vid);
                 ++cur;
@@ -838,8 +1143,8 @@ __global__ void fill_empty_forward_kernel(
     if (median_contrib != nullptr) median_contrib[pix] = -1;
 }
 
-// Compact shared-memory forward splat (64B/76B/88B vs 112B global).
-// Omits unused q_mip/nc_cam and reuses surv_sid[j]/surv_off[j] already in SMEM.
+// Compact shared-memory forward splat (64B/76B vs 96B global).
+// Calibrated Mip precision & opacity are folded directly into ps.M and ps.opac, so zero q_mip SMEM is needed.
 // On global-shutter frames, mean_w holds precomputed o_g = M * (cam_o_w - mean_w).
 struct alignas(4) SharedFwdSplatBase {
     float mean_w[3];
@@ -848,31 +1153,18 @@ struct alignas(4) SharedFwdSplatBase {
     float rgb[3];
 };
 
-template <bool HasNormal, bool MipFilter>
+template <bool HasNormal>
 struct alignas(4) SharedFwdSplat : SharedFwdSplatBase {};
 
 template <>
-struct alignas(4) SharedFwdSplat<true, false> : SharedFwdSplatBase {
+struct alignas(4) SharedFwdSplat<true> : SharedFwdSplatBase {
     float nc_cam[3];
 };
 
-template <>
-struct alignas(4) SharedFwdSplat<false, true> : SharedFwdSplatBase {
-    float q_mip[3];
-};
+static_assert(sizeof(SharedFwdSplat<false>) == 64, "SharedFwdSplat<0> must be 64B");
+static_assert(sizeof(SharedFwdSplat<true>) == 76, "SharedFwdSplat<1> must be 76B");
 
-template <>
-struct alignas(4) SharedFwdSplat<true, true> : SharedFwdSplatBase {
-    float q_mip[3];
-    float nc_cam[3];
-};
-
-static_assert(sizeof(SharedFwdSplat<false, false>) == 64, "SharedFwdSplat<0,0> must be 64B");
-static_assert(sizeof(SharedFwdSplat<true, false>) == 76, "SharedFwdSplat<1,0> must be 76B");
-static_assert(sizeof(SharedFwdSplat<false, true>) == 76, "SharedFwdSplat<0,1> must be 76B");
-static_assert(sizeof(SharedFwdSplat<true, true>) == 88, "SharedFwdSplat<1,1> must be 88B");
-
-template <bool HasNormal, bool MipFilter, bool HasSplitK>
+template <bool HasNormal, bool HasSplitK>
 __global__ void raster_forward_kernel(
     const CameraViewPod cam,
     int visible_count,
@@ -930,7 +1222,7 @@ __global__ void raster_forward_kernel(
         }
     }
 
-    __shared__ SharedFwdSplat<HasNormal, MipFilter> smem[kFwdBatchSize];
+    __shared__ SharedFwdSplat<HasNormal> smem[kFwdBatchSize];
     __shared__ int32_t surv_sid[kFwdBatchSize];
     __shared__ int32_t surv_off[kFwdBatchSize];
     __shared__ uint32_t s_w_cnt[2];
@@ -1010,11 +1302,6 @@ __global__ void raster_forward_kernel(
             dst.rgb[0] = ps.rgb[0];
             dst.rgb[1] = ps.rgb[1];
             dst.rgb[2] = ps.rgb[2];
-            if constexpr (MipFilter) {
-                dst.q_mip[0] = ps.q_mip[0];
-                dst.q_mip[1] = ps.q_mip[1];
-                dst.q_mip[2] = ps.q_mip[2];
-            }
             if constexpr (HasNormal) {
                 dst.nc_cam[0] = ps.nc_cam[0];
                 dst.nc_cam[1] = ps.nc_cam[1];
@@ -1063,16 +1350,7 @@ __global__ void raster_forward_kernel(
                     const float rho2 = dot3(x_g, x_g);
                     if (rho2 <= 11.10f) {
                         const float gauss_w = expf(-0.5f * rho2);
-
-                        float c_mip = 1.0f;
-                        if constexpr (MipFilter) {
-                            const float N_mip = s.q_mip[0] * (d_g.x * d_g.x) +
-                                                s.q_mip[1] * (d_g.y * d_g.y) +
-                                                s.q_mip[2] * (d_g.z * d_g.z);
-                            c_mip = sqrtf(fmaxf(N_mip, 1e-30f) / fmaxf(a_raw, 1e-30f));
-                        }
-
-                        const float alpha = fminf(kMaxAlpha, s.opac * c_mip * gauss_w);
+                        const float alpha = fminf(kMaxAlpha, s.opac * gauss_w);
                         if (alpha >= kMinAlpha) {
                             const float w = T * alpha;
                             const float T_next = T * (1.0f - alpha);
@@ -1157,22 +1435,16 @@ __global__ void raster_forward_kernel(
     if (median_contrib_out != nullptr) median_contrib_out[pix] = median_contrib;
 }
 
-struct alignas(4) SharedSplatRgbFastBase {
+struct alignas(4) SharedSplatRgbFast {
     float o_g[3];
     float opac;
     float M[9];
     float rgb[3];
 };
 
-template <bool kMipFilter>
-struct alignas(4) SharedSplatRgbFast : SharedSplatRgbFastBase {};
+static_assert(sizeof(SharedSplatRgbFast) == 64, "SharedSplatRgbFast must be 64B");
 
-template <>
-struct alignas(4) SharedSplatRgbFast<true> : SharedSplatRgbFastBase {
-    float q_mip[3];
-};
-
-template <bool kMipFilter, bool HasSplitK>
+template <bool HasSplitK>
 __global__ void raster_forward_rgb_fast_kernel(
     const CameraViewPod cam,
     int visible_count,
@@ -1221,7 +1493,7 @@ __global__ void raster_forward_rgb_fast_kernel(
         d_w = mul_mat3_t(cam.R_w2c, d_cam);
     }
 
-    __shared__ SharedSplatRgbFast<kMipFilter> smem[kFwdBatchSize];
+    __shared__ SharedSplatRgbFast smem[kFwdBatchSize];
     __shared__ int32_t surv_sid[kFwdBatchSize];
     __shared__ uint32_t s_w_cnt[2];
 
@@ -1267,7 +1539,7 @@ __global__ void raster_forward_rgb_fast_kernel(
         if (uint32_t(tid) < surv_count) {
             const int32_t vid = surv_sid[tid];
             const PrecompSplat ps = precomp_splats[vid];
-            SharedSplatRgbFast<kMipFilter>& dst = smem[tid];
+            SharedSplatRgbFast& dst = smem[tid];
             const f3 delta_o = {
                 o_w.x - ps.mean_w[0],
                 o_w.y - ps.mean_w[1],
@@ -1284,11 +1556,6 @@ __global__ void raster_forward_rgb_fast_kernel(
             dst.rgb[0] = ps.rgb[0];
             dst.rgb[1] = ps.rgb[1];
             dst.rgb[2] = ps.rgb[2];
-            if constexpr (kMipFilter) {
-                dst.q_mip[0] = ps.q_mip[0];
-                dst.q_mip[1] = ps.q_mip[1];
-                dst.q_mip[2] = ps.q_mip[2];
-            }
         }
         __syncthreads();
 
@@ -1298,7 +1565,7 @@ __global__ void raster_forward_rgb_fast_kernel(
             }
 
             if (!done) {
-                const SharedSplatRgbFast<kMipFilter>& s = smem[j];
+                const SharedSplatRgbFast& s = smem[j];
                 const f3 d_g = {
                     s.M[0] * d_w.x + s.M[1] * d_w.y + s.M[2] * d_w.z,
                     s.M[3] * d_w.x + s.M[4] * d_w.y + s.M[5] * d_w.z,
@@ -1315,16 +1582,7 @@ __global__ void raster_forward_rgb_fast_kernel(
                     const float rho2 = xg * xg + yg * yg + zg * zg;
                     if (rho2 <= 11.10f) {
                         const float gauss_w = expf(-0.5f * rho2);
-
-                        float c_mip = 1.0f;
-                        if constexpr (kMipFilter) {
-                            const float N_mip = s.q_mip[0] * (d_g.x * d_g.x) +
-                                                s.q_mip[1] * (d_g.y * d_g.y) +
-                                                s.q_mip[2] * (d_g.z * d_g.z);
-                            c_mip = sqrtf(fmaxf(N_mip, 1e-30f) / fmaxf(a_raw, 1e-30f));
-                        }
-
-                        const float alpha = fminf(kMaxAlpha, s.opac * c_mip * gauss_w);
+                        const float alpha = fminf(kMaxAlpha, s.opac * gauss_w);
                         if (alpha >= kMinAlpha) {
                             const float w = T * alpha;
                             accum_r += w * s.rgb[0];
@@ -1356,7 +1614,7 @@ __global__ void raster_forward_rgb_fast_kernel(
 
 // Heavy-tile Split-K chunk pass: 11 floats/pixel/micro-tile chunk:
 // [rgb(3), T(1), alpha(1), depth(1), depth_m2(1), normal(3), last_contrib_f/int]
-template <bool HasNormal, bool MipFilter>
+template <bool HasNormal>
 __global__ void raster_forward_splitk_chunk_kernel(
     const CameraViewPod cam,
     int visible_count,
@@ -1406,7 +1664,7 @@ __global__ void raster_forward_splitk_chunk_kernel(
         }
     }
 
-    __shared__ SharedFwdSplat<HasNormal, MipFilter> smem[kFwdBatchSize];
+    __shared__ SharedFwdSplat<HasNormal> smem[kFwdBatchSize];
     __shared__ int32_t surv_sid[kFwdBatchSize];
     __shared__ int32_t surv_off[kFwdBatchSize];
     __shared__ uint32_t s_w_cnt[2];
@@ -1477,11 +1735,6 @@ __global__ void raster_forward_splitk_chunk_kernel(
             dst.rgb[0] = ps.rgb[0];
             dst.rgb[1] = ps.rgb[1];
             dst.rgb[2] = ps.rgb[2];
-            if constexpr (MipFilter) {
-                dst.q_mip[0] = ps.q_mip[0];
-                dst.q_mip[1] = ps.q_mip[1];
-                dst.q_mip[2] = ps.q_mip[2];
-            }
             if constexpr (HasNormal) {
                 dst.nc_cam[0] = ps.nc_cam[0];
                 dst.nc_cam[1] = ps.nc_cam[1];
@@ -1526,14 +1779,7 @@ __global__ void raster_forward_splitk_chunk_kernel(
                     const float rho2 = dot3(x_g, x_g);
                     if (rho2 <= 11.10f) {
                         const float gauss_w = expf(-0.5f * rho2);
-                        float c_mip = 1.0f;
-                        if constexpr (MipFilter) {
-                            const float N_mip = s.q_mip[0] * (d_g.x * d_g.x) +
-                                                s.q_mip[1] * (d_g.y * d_g.y) +
-                                                s.q_mip[2] * (d_g.z * d_g.z);
-                            c_mip = sqrtf(fmaxf(N_mip, 1e-30f) / fmaxf(a_raw, 1e-30f));
-                        }
-                        const float alpha = fminf(kMaxAlpha, s.opac * c_mip * gauss_w);
+                        const float alpha = fminf(kMaxAlpha, s.opac * gauss_w);
                         if (alpha >= kMinAlpha) {
                             const float w = T * alpha;
                             hit = true;
@@ -1581,7 +1827,7 @@ __global__ void raster_forward_splitk_chunk_kernel(
     seg_last_contrib[size_t(micro_work) * 64u + size_t(tid)] = last_c;
 }
 
-template <bool HasNormal, bool MipFilter>
+template <bool HasNormal>
 __global__ void raster_forward_splitk_reduce_kernel(
     const CameraViewPod cam,
     int visible_count,
@@ -1694,7 +1940,7 @@ __global__ void raster_forward_splitk_reduce_kernel(
         }
         const uint32_t quad_bit = 1u << q;
         const bool pack_mask = (visible_count < (1 << 28));
-        __shared__ SharedFwdSplat<HasNormal, MipFilter> smem[kFwdBatchSize];
+        __shared__ SharedFwdSplat<HasNormal> smem[kFwdBatchSize];
         __shared__ int32_t surv_sid[kFwdBatchSize];
         __shared__ int32_t surv_off[kFwdBatchSize];
         __shared__ uint32_t s_w_cnt[2];
@@ -1769,11 +2015,6 @@ __global__ void raster_forward_splitk_reduce_kernel(
                     dst.rgb[0] = ps.rgb[0];
                     dst.rgb[1] = ps.rgb[1];
                     dst.rgb[2] = ps.rgb[2];
-                    if constexpr (MipFilter) {
-                        dst.q_mip[0] = ps.q_mip[0];
-                        dst.q_mip[1] = ps.q_mip[1];
-                        dst.q_mip[2] = ps.q_mip[2];
-                    }
                     if constexpr (HasNormal) {
                         dst.nc_cam[0] = ps.nc_cam[0];
                         dst.nc_cam[1] = ps.nc_cam[1];
@@ -1815,14 +2056,7 @@ __global__ void raster_forward_splitk_reduce_kernel(
                             const f3 x_g = o_g + tau * d_g;
                             const float rho2 = dot3(x_g, x_g);
                             if (rho2 <= 11.10f) {
-                                float c_mip = 1.0f;
-                                if constexpr (MipFilter) {
-                                    const float N_mip = s.q_mip[0] * (d_g.x * d_g.x) +
-                                                        s.q_mip[1] * (d_g.y * d_g.y) +
-                                                        s.q_mip[2] * (d_g.z * d_g.z);
-                                    c_mip = sqrtf(fmaxf(N_mip, 1e-30f) / fmaxf(a_raw, 1e-30f));
-                                }
-                                const float alpha = fminf(kMaxAlpha, s.opac * c_mip * expf(-0.5f * rho2));
+                                const float alpha = fminf(kMaxAlpha, s.opac * expf(-0.5f * rho2));
                                 if (alpha >= kMinAlpha) {
                                     hit = true;
                                     w_hit = T_run * alpha;
@@ -1917,7 +2151,7 @@ __global__ void raster_forward_splitk_reduce_kernel(
     if (median_contrib_out != nullptr) median_contrib_out[pix] = median_contrib;
 }
 
-template <bool HasNormal, bool MipFilter, bool HasSplitK>
+template <bool HasNormal, bool HasSplitK>
 void launch_fwd_variant(
     uint32_t num_micro_tiles,
     cudaStream_t stream,
@@ -1935,19 +2169,18 @@ void launch_fwd_variant(
     int32_t* median_contrib_out) {
     static const bool configured = []() {
         cudaFuncSetAttribute(
-            &raster_forward_kernel<HasNormal, MipFilter, HasSplitK>,
+            &raster_forward_kernel<HasNormal, HasSplitK>,
             cudaFuncAttributePreferredSharedMemoryCarveout, 100);
         return true;
     }();
     (void)configured;
     dim3 block(kMicroTile, kMicroTile);
     dim3 grid(num_micro_tiles);
-    raster_forward_kernel<HasNormal, MipFilter, HasSplitK><<<grid, block, 0, stream>>>(
+    raster_forward_kernel<HasNormal, HasSplitK><<<grid, block, 0, stream>>>(
         cam, visible_count, num_tiles_x, tile_order, tile_ranges, sorted_ids, vis_gids,
         precomp_splats, out, final_T_out, last_contrib_out, median_contrib_out);
 }
 
-template <bool kMipFilter>
 void launch_fwd_rgb_fast(
     uint32_t num_micro_tiles,
     cudaStream_t stream,
@@ -1961,18 +2194,18 @@ void launch_fwd_rgb_fast(
     const RasterForwardOut& out) {
     static const bool configured = []() {
         cudaFuncSetAttribute(
-            &raster_forward_rgb_fast_kernel<kMipFilter, false>,
+            &raster_forward_rgb_fast_kernel<false>,
             cudaFuncAttributePreferredSharedMemoryCarveout, 100);
         return true;
     }();
     (void)configured;
     dim3 block(kMicroTile, kMicroTile);
     dim3 grid(num_micro_tiles);
-    raster_forward_rgb_fast_kernel<kMipFilter, false><<<grid, block, 0, stream>>>(
+    raster_forward_rgb_fast_kernel<false><<<grid, block, 0, stream>>>(
         cam, visible_count, num_tiles_x, tile_order, tile_ranges, sorted_ids, precomp_splats, out);
 }
 
-template <bool HasNormal, bool MipFilter>
+template <bool HasNormal>
 void launch_splitk_pair(
     uint32_t total_chunks,
     uint32_t n_heavy,
@@ -1993,19 +2226,19 @@ void launch_splitk_pair(
     int32_t* median_contrib_out) {
     static const bool configured = []() {
         cudaFuncSetAttribute(
-            &raster_forward_splitk_chunk_kernel<HasNormal, MipFilter>,
+            &raster_forward_splitk_chunk_kernel<HasNormal>,
             cudaFuncAttributePreferredSharedMemoryCarveout, 100);
         cudaFuncSetAttribute(
-            &raster_forward_splitk_reduce_kernel<HasNormal, MipFilter>,
+            &raster_forward_splitk_reduce_kernel<HasNormal>,
             cudaFuncAttributePreferredSharedMemoryCarveout, 100);
         return true;
     }();
     (void)configured;
     dim3 block(kMicroTile, kMicroTile);
-    raster_forward_splitk_chunk_kernel<HasNormal, MipFilter><<<dim3(total_chunks * 4u), block, 0, stream>>>(
+    raster_forward_splitk_chunk_kernel<HasNormal><<<dim3(total_chunks * 4u), block, 0, stream>>>(
         cam, visible_count, num_tiles_x, work_items, sorted_ids, vis_gids, precomp_splats,
         out.rendered_count_accum, seg_data, seg_last_contrib);
-    raster_forward_splitk_reduce_kernel<HasNormal, MipFilter><<<dim3(n_heavy * 4u), block, 0, stream>>>(
+    raster_forward_splitk_reduce_kernel<HasNormal><<<dim3(n_heavy * 4u), block, 0, stream>>>(
         cam, visible_count, num_tiles_x, heavy_tiles, sorted_ids, vis_gids, precomp_splats,
         seg_data, seg_last_contrib, out, final_T_out, last_contrib_out, median_contrib_out);
 }
@@ -2105,6 +2338,8 @@ bool rasterize_forward(
     }
 
     const int N = gaussians.count;
+    const bool need_tile_frustums = gaussians.tile_ray_sort || gaussians.conservative_bounds;
+    TileFrustum* tile_frustums = need_tile_frustums ? alloc_scratch<TileFrustum>(scratch, size_t(num_tiles)) : nullptr;
     uint32_t* tile_counts = alloc_scratch<uint32_t>(scratch, size_t(N) + 1);
     uint32_t* tile_offsets = alloc_scratch<uint32_t>(scratch, size_t(N) + 1);
     uint32_t* vis_offsets = alloc_scratch<uint32_t>(scratch, size_t(N) + 1);
@@ -2112,9 +2347,18 @@ bool rasterize_forward(
     TileEllipse* tile_ellipses = alloc_scratch<TileEllipse>(scratch, size_t(N));
     float* sort_depths = alloc_scratch<float>(scratch, size_t(N));
     float* rs_s_buf = cam.has_rolling_shutter ? alloc_scratch<float>(scratch, size_t(N)) : nullptr;
-    if (!tile_counts || !tile_offsets || !vis_offsets || !tile_bboxes ||
-        !tile_ellipses || !sort_depths || (cam.has_rolling_shutter && !rs_s_buf)) {
+    if ((need_tile_frustums && !tile_frustums) || !tile_counts || !tile_offsets || !vis_offsets ||
+        !tile_bboxes || !tile_ellipses || !sort_depths || (cam.has_rolling_shutter && !rs_s_buf)) {
         return false;
+    }
+
+    if (need_tile_frustums) {
+        const int tf_blocks = (num_tiles + 255) / 256;
+        precompute_tile_frustums_kernel<<<tf_blocks, 256, 0, stream>>>(
+            cam, num_tiles_x, num_tiles, tile_frustums);
+        if (cudaGetLastError() != cudaSuccess) {
+            return false;
+        }
     }
 
     if (cudaMemsetAsync(tile_counts + N, 0, sizeof(uint32_t), stream) != cudaSuccess) {
@@ -2123,7 +2367,7 @@ bool rasterize_forward(
 
     const int proj_blocks = (N + 255) / 256;
     project_count_kernel<<<proj_blocks, 256, 0, stream>>>(
-        cam, gaussians, sensor_max_theta,
+        cam, gaussians, sensor_max_theta, num_tiles_x, tile_frustums,
         tile_counts, tile_bboxes, tile_ellipses, sort_depths, rs_s_buf,
         out.max_screen_share_accum, out.frame_screen_share);
     if (cudaGetLastError() != cudaSuccess) {
@@ -2239,7 +2483,7 @@ bool rasterize_forward(
     const int vis_blocks = (visible_count + 255) / 256;
     bake_vis_splats_and_emit_keys_kernel<<<vis_blocks, 256, 0, stream>>>(
         visible_count, num_tiles_x, uint32_t(num_tiles),
-        cam, gaussians, need_normal, vis_gids,
+        cam, gaussians, need_normal, tile_frustums, vis_gids,
         tile_offsets, tile_counts, tile_bboxes, tile_ellipses, sort_depths, rs_s_buf,
         precomp_splats, keys_in, vals_in);
     if (cudaGetLastError() != cudaSuccess) {
@@ -2362,26 +2606,19 @@ bool rasterize_forward(
         out.rendered_count_accum == nullptr;
 
     if (use_rgb_fast) {
-        if (gaussians.mip_filter) {
-            launch_fwd_rgb_fast<true>(
-                num_micro_tiles, stream, cam, visible_count, num_tiles_x,
-                tile_order, tile_ranges, vals_out, precomp_splats, out);
-        } else {
-            launch_fwd_rgb_fast<false>(
-                num_micro_tiles, stream, cam, visible_count, num_tiles_x,
-                tile_order, tile_ranges, vals_out, precomp_splats, out);
-        }
+        launch_fwd_rgb_fast(
+            num_micro_tiles, stream, cam, visible_count, num_tiles_x,
+            tile_order, tile_ranges, vals_out, precomp_splats, out);
     } else {
-        auto launch_main = [&](auto has_n, auto has_m, auto has_sk) {
+        auto launch_main = [&](auto has_n, auto has_sk) {
             constexpr bool kN = decltype(has_n)::value;
-            constexpr bool kM = decltype(has_m)::value;
             constexpr bool kSK = decltype(has_sk)::value;
-            launch_fwd_variant<kN, kM, kSK>(
+            launch_fwd_variant<kN, kSK>(
                 num_micro_tiles, stream, cam, visible_count, num_tiles_x,
                 tile_order, tile_ranges, vals_out, vis_gids, precomp_splats, out,
                 final_T_out, last_contrib_out, median_contrib_out);
             if constexpr (kSK) {
-                launch_splitk_pair<kN, kM>(
+                launch_splitk_pair<kN>(
                     total_chunks, n_heavy, stream, cam, visible_count, num_tiles_x,
                     heavy_tiles, work_items, vals_out, vis_gids, precomp_splats,
                     seg_data, seg_last_contrib, out, final_T_out, last_contrib_out, median_contrib_out);
@@ -2389,21 +2626,11 @@ bool rasterize_forward(
         };
 
         if (need_normal) {
-            if (gaussians.mip_filter) {
-                if (splitk_active) launch_main(std::true_type{}, std::true_type{}, std::true_type{});
-                else launch_main(std::true_type{}, std::true_type{}, std::false_type{});
-            } else {
-                if (splitk_active) launch_main(std::true_type{}, std::false_type{}, std::true_type{});
-                else launch_main(std::true_type{}, std::false_type{}, std::false_type{});
-            }
+            if (splitk_active) launch_main(std::true_type{}, std::true_type{});
+            else launch_main(std::true_type{}, std::false_type{});
         } else {
-            if (gaussians.mip_filter) {
-                if (splitk_active) launch_main(std::false_type{}, std::true_type{}, std::true_type{});
-                else launch_main(std::false_type{}, std::true_type{}, std::false_type{});
-            } else {
-                if (splitk_active) launch_main(std::false_type{}, std::false_type{}, std::true_type{});
-                else launch_main(std::false_type{}, std::false_type{}, std::false_type{});
-            }
+            if (splitk_active) launch_main(std::false_type{}, std::true_type{});
+            else launch_main(std::false_type{}, std::false_type{});
         }
     }
 

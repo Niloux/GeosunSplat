@@ -56,6 +56,8 @@ struct RenderSettings {
   bool apply_appearance = true;
   bool enable_sb = true;
   bool mip_filter = false;
+  bool tile_ray_sort = true;
+  bool conservative_bounds = true;
   float vfov_deg = 90.0f;
   float fisheye_fov_deg = 160.0f;
   float depth_near = 0.2f;

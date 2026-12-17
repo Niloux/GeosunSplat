@@ -167,6 +167,9 @@ TEST(TrainConfigTest, TunedDefaultsAndStrictJsonValidation) {
   EXPECT_FLOAT_EQ(cfg.normal_loss_weight, 0.005f);
   EXPECT_FLOAT_EQ(cfg.depth_distortion_weight, 0.01f);
   EXPECT_TRUE(cfg.value_only_geometry_grad);
+  EXPECT_FALSE(cfg.use_mip_filter);
+  EXPECT_TRUE(cfg.raster_tile_ray_sort);
+  EXPECT_TRUE(cfg.raster_conservative_bounds);
   EXPECT_TRUE(cfg.use_exposure_correction);
   EXPECT_EQ(cfg.exposure_grid_start_iter, 200);
   EXPECT_FLOAT_EQ(cfg.lambda_dssim, 0.22f);
@@ -200,6 +203,9 @@ TEST(TrainConfigTest, TunedDefaultsAndStrictJsonValidation) {
   cfg.iterations = 12345;
   cfg.depth_loss_weight = 1.25f;
   cfg.use_skybox = false;
+  cfg.use_mip_filter = true;
+  cfg.raster_tile_ray_sort = false;
+  cfg.raster_conservative_bounds = false;
   const std::string json = train_config_to_json(cfg);
   auto parsed = train_config_from_json(json);
   ASSERT_TRUE(parsed.has_value()) << parsed.error();

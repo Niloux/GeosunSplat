@@ -47,6 +47,8 @@ struct GaussianViewPod {
     float sb_min_beta = 0.25f;
     const uint8_t* free_mask = nullptr;
     bool mip_filter = false;
+    bool tile_ray_sort = true;
+    bool conservative_bounds = true;
 };
 
 struct RasterSavedState {

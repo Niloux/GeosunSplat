@@ -416,7 +416,6 @@ __global__ void __launch_bounds__(32, (MipFilter || (HasNormal && HasExtraDepth)
             float M0 = 0.0f, M1 = 0.0f, M2 = 0.0f;
             float M3 = 0.0f, M4 = 0.0f, M5 = 0.0f;
             float M6 = 0.0f, M7 = 0.0f, M8 = 0.0f;
-            float q_mip0 = 1.0f, q_mip1 = 1.0f, q_mip2 = 1.0f;
             float c_r = 0.0f, c_g = 0.0f, c_b = 0.0f;
             float fs_s_mid = 0.0f;
             float bk_kill_scale = 0.0f;
@@ -448,11 +447,6 @@ __global__ void __launch_bounds__(32, (MipFilter || (HasNormal && HasExtraDepth)
                 c_r = ps.rgb[0];
                 c_g = ps.rgb[1];
                 c_b = ps.rgb[2];
-                if constexpr (MipFilter) {
-                    q_mip0 = ps.q_mip[0];
-                    q_mip1 = ps.q_mip[1];
-                    q_mip2 = ps.q_mip[2];
-                }
 
                 if constexpr (HasExtraDepth) {
                     if (has_free_space) {
@@ -477,8 +471,8 @@ __global__ void __launch_bounds__(32, (MipFilter || (HasNormal && HasExtraDepth)
             float G_M3 = 0.0f, G_M4 = 0.0f, G_M5 = 0.0f;
             float G_M6 = 0.0f, G_M7 = 0.0f, G_M8 = 0.0f;
             float g_ml0 = 0.0f, g_ml1 = 0.0f, g_ml2 = 0.0f;
-            float g_q_mip0 = 0.0f, g_q_mip1 = 0.0f, g_q_mip2 = 0.0f;
-            float g_logit_opac = 0.0f;
+            float g_opac_photo = 0.0f;
+            float g_opac_dir = 0.0f;
             float g_vc0 = 0.0f, g_vc1 = 0.0f, g_vc2 = 0.0f;
             float g_err = 0.0f, g_w = 0.0f, g_behind = 0.0f, g_front = 0.0f, g_blend_peak = 0.0f;
             float g_sens = 0.0f, g_trans = 0.0f, g_fg_w = 0.0f;
@@ -525,15 +519,7 @@ __global__ void __launch_bounds__(32, (MipFilter || (HasNormal && HasExtraDepth)
                         const float rho2 = xgx * xgx + xgy * xgy + xgz * xgz;
                         if (rho2 <= 11.10f) {
                             const float gauss_w = expf(-0.5f * rho2);
-
-                            float c_mip = 1.0f;
-                            float N_mip = a_raw;
-                            if constexpr (MipFilter) {
-                                N_mip = q_mip0 * (dgx * dgx) + q_mip1 * (dgy * dgy) + q_mip2 * (dgz * dgz);
-                                c_mip = sqrtf(fmaxf(N_mip, 1e-30f) / fmaxf(a_raw, 1e-30f));
-                            }
-
-                            const float raw_alpha = opac * c_mip * gauss_w;
+                            const float raw_alpha = opac * gauss_w;
                             const float alpha = fminf(kMaxAlpha, raw_alpha);
 
                             if (alpha >= kMinAlpha) {
@@ -646,11 +632,11 @@ __global__ void __launch_bounds__(32, (MipFilter || (HasNormal && HasExtraDepth)
                                 }
 
                                 const float v_raw_alpha = (raw_alpha < kMaxAlpha) ? v_alpha : 0.0f;
-                                g_logit_opac += (v_raw_alpha * c_mip * gauss_w + g_opac_direct * c_mip) *
-                                                opac * (1.0f - opac);
+                                g_opac_photo += v_raw_alpha * gauss_w;
+                                g_opac_dir += g_opac_direct;
 
                                 if (v_raw_alpha != 0.0f || v_tau != 0.0f) {
-                                    const float v_gauss_w = v_raw_alpha * opac * c_mip;
+                                    const float v_gauss_w = v_raw_alpha * opac;
                                     const float v_rho2 = -0.5f * gauss_w * v_gauss_w;
 
                                     const float inv_a = 1.0f / a;
@@ -661,23 +647,9 @@ __global__ void __launch_bounds__(32, (MipFilter || (HasNormal && HasExtraDepth)
                                     const float vogy = two_vrho2 * xgy - v_tau_over_a * dgy;
                                     const float vogz = two_vrho2 * xgz - v_tau_over_a * dgz;
 
-                                    float vdgx = two_vrho2 * tau * xgx - v_tau_over_a * (xgx + tau * dgx);
-                                    float vdgy = two_vrho2 * tau * xgy - v_tau_over_a * (xgy + tau * dgy);
-                                    float vdgz = two_vrho2 * tau * xgz - v_tau_over_a * (xgz + tau * dgz);
-
-                                    if constexpr (MipFilter) {
-                                        const float v_c_mip = v_raw_alpha * opac * gauss_w;
-                                        const float N_safe = fmaxf(N_mip, 1e-30f);
-                                        const float a_safe = fmaxf(a_raw, 1e-30f);
-                                        const float dL_dN = (N_mip > 1e-30f) ? (0.5f * c_mip * v_c_mip / N_safe) : 0.0f;
-                                        const float dL_da = (a_raw > 1e-30f) ? (-0.5f * c_mip * v_c_mip / a_safe) : 0.0f;
-                                        vdgx += 2.0f * (dL_dN * q_mip0 + dL_da) * dgx;
-                                        vdgy += 2.0f * (dL_dN * q_mip1 + dL_da) * dgy;
-                                        vdgz += 2.0f * (dL_dN * q_mip2 + dL_da) * dgz;
-                                        g_q_mip0 += dL_dN * (dgx * dgx);
-                                        g_q_mip1 += dL_dN * (dgy * dgy);
-                                        g_q_mip2 += dL_dN * (dgz * dgz);
-                                    }
+                                    const float vdgx = two_vrho2 * tau * xgx - v_tau_over_a * (xgx + tau * dgx);
+                                    const float vdgy = two_vrho2 * tau * xgy - v_tau_over_a * (xgy + tau * dgy);
+                                    const float vdgz = two_vrho2 * tau * xgz - v_tau_over_a * (xgz + tau * dgz);
 
                                     g_ml0 += vogx;
                                     g_ml1 += vogy;
@@ -793,67 +765,187 @@ __global__ void __launch_bounds__(32, (MipFilter || (HasNormal && HasExtraDepth)
                     gaussians.log_scales[g * 3 + 1],
                     gaussians.log_scales[g * 3 + 2]
                 };
-                f3 mc0 = {0.0f, 0.0f, 0.0f};
-                float inv_f_avg2 = 0.0f;
-                float v_mip = 0.0f;
-                if constexpr (MipFilter) {
-                    const float f_avg = fmaxf(sqrtf(fabsf(cam.fx * cam.fy)), 1.0f);
-                    inv_f_avg2 = 1.0f / (f_avg * f_avg);
-                    mc0 = mul_mat3(cam.R_w2c, make_f3(mw0, mw1, mw2)) + t0_cam;
-                    v_mip = kMipFilterVar * dot3(mc0, mc0) * inv_f_avg2;
-                }
 
-                float s_raw[3], s_eff[3], s_inv[3];
+                float s_raw[3];
                 bool above_min_scale[3];
+                #pragma unroll
                 for (int k = 0; k < 3; ++k) {
                     const float exp_ls = expf(ls[k]);
                     above_min_scale[k] = (exp_ls > kMinScale);
                     s_raw[k] = fmaxf(exp_ls, kMinScale);
-                    s_eff[k] = MipFilter ? sqrtf(s_raw[k] * s_raw[k] + v_mip) : s_raw[k];
-                    s_inv[k] = fminf(1.0f / s_eff[k], kMaxInvScale);
                 }
 
-                const float v_s_inv[3] = {
-                    G_M0 * R_g.m[0] + G_M1 * R_g.m[3] + G_M2 * R_g.m[6],
-                    G_M3 * R_g.m[1] + G_M4 * R_g.m[4] + G_M5 * R_g.m[7],
-                    G_M6 * R_g.m[2] + G_M7 * R_g.m[5] + G_M8 * R_g.m[8]
-                };
-
+                float g_logit_opac = 0.0f;
                 float g_ls[3] = {0.0f, 0.0f, 0.0f};
+                float GR0 = 0.0f, GR1 = 0.0f, GR2 = 0.0f;
+                float GR3 = 0.0f, GR4 = 0.0f, GR5 = 0.0f;
+                float GR6 = 0.0f, GR7 = 0.0f, GR8 = 0.0f;
+
                 if constexpr (!MipFilter) {
+                    g_logit_opac = (g_opac_photo + g_opac_dir) * opac * (1.0f - opac);
+                    float s_inv[3];
+                    #pragma unroll
                     for (int k = 0; k < 3; ++k) {
-                        const bool active_k = above_min_scale[k] && ((1.0f / s_eff[k]) <= kMaxInvScale);
+                        s_inv[k] = fminf(1.0f / s_raw[k], kMaxInvScale);
+                    }
+                    const float v_s_inv[3] = {
+                        G_M0 * R_g.m[0] + G_M1 * R_g.m[3] + G_M2 * R_g.m[6],
+                        G_M3 * R_g.m[1] + G_M4 * R_g.m[4] + G_M5 * R_g.m[7],
+                        G_M6 * R_g.m[2] + G_M7 * R_g.m[5] + G_M8 * R_g.m[8]
+                    };
+                    #pragma unroll
+                    for (int k = 0; k < 3; ++k) {
+                        const bool active_k = above_min_scale[k] && ((1.0f / s_raw[k]) <= kMaxInvScale);
                         g_ls[k] = active_k ? (-v_s_inv[k] * s_inv[k]) : 0.0f;
                     }
+                    // Register-scalar G_R[m*3 + k] (eliminates stack spill!)
+                    GR0 = G_M0 * s_inv[0]; GR1 = G_M3 * s_inv[1]; GR2 = G_M6 * s_inv[2];
+                    GR3 = G_M1 * s_inv[0]; GR4 = G_M4 * s_inv[1]; GR5 = G_M7 * s_inv[2];
+                    GR6 = G_M2 * s_inv[0]; GR7 = G_M5 * s_inv[1]; GR8 = G_M8 * s_inv[2];
                 } else {
-                    const float dlnr[3] = {
-                        q_mip1 * g_q_mip1 + q_mip2 * g_q_mip2,
-                        q_mip0 * g_q_mip0 + q_mip2 * g_q_mip2,
-                        q_mip0 * g_q_mip0 + q_mip1 * g_q_mip1
-                    };
-                    float v_vmip = 0.0f;
-                    for (int k = 0; k < 3; ++k) {
-                        const float sr2 = s_raw[k] * s_raw[k];
-                        const float si = s_inv[k];
-                        const bool within_inv_cap = (1.0f / s_eff[k]) <= kMaxInvScale;
-                        const float v_si_term = within_inv_cap ? (-0.5f * v_s_inv[k] * (si * si * si)) : 0.0f;
-                        const float v_ek_sq = v_si_term - dlnr[k] * (si * si);
-                        v_vmip += v_ek_sq;
-                        if (above_min_scale[k]) {
-                            g_ls[k] = 2.0f * sr2 * v_ek_sq + 2.0f * dlnr[k];
+                    // Calibrated transverse Mip VJP (J_w, F_w detached wrt mean to prevent spurious depth pull):
+                    //   C_w = Sigma_w + F_w,  M^T M = Q = C_w^-1,  opac_eff = opac_raw * m_iv
+                    const float opac_raw = sigmoidf(gaussians.logit_opacities[g]);
+                    const float m_iv = ps_post.mip_scale;
+                    g_logit_opac = (g_opac_photo + g_opac_dir) * m_iv * opac_raw * (1.0f - opac_raw);
+
+                    // 1) G_C = -0.25 * (H * Q + (H * Q)^T), where H = M^T * G_M and Q = M^T * M
+                    double gc0 = 0.0, gc1 = 0.0, gc2 = 0.0, gc3 = 0.0, gc4 = 0.0, gc5 = 0.0;
+                    {
+                        const double dm0 = double(M0), dm1 = double(M1), dm2 = double(M2);
+                        const double dm3 = double(M3), dm4 = double(M4), dm5 = double(M5);
+                        const double dm6 = double(M6), dm7 = double(M7), dm8 = double(M8);
+                        const double gm0 = double(G_M0), gm1 = double(G_M1), gm2 = double(G_M2);
+                        const double gm3 = double(G_M3), gm4 = double(G_M4), gm5 = double(G_M5);
+                        const double gm6 = double(G_M6), gm7 = double(G_M7), gm8 = double(G_M8);
+
+                        const double h00 = dm0 * gm0 + dm3 * gm3 + dm6 * gm6;
+                        const double h01 = dm0 * gm1 + dm3 * gm4 + dm6 * gm7;
+                        const double h02 = dm0 * gm2 + dm3 * gm5 + dm6 * gm8;
+                        const double h10 = dm1 * gm0 + dm4 * gm3 + dm7 * gm6;
+                        const double h11 = dm1 * gm1 + dm4 * gm4 + dm7 * gm7;
+                        const double h12 = dm1 * gm2 + dm4 * gm5 + dm7 * gm8;
+                        const double h20 = dm2 * gm0 + dm5 * gm3 + dm8 * gm6;
+                        const double h21 = dm2 * gm1 + dm5 * gm4 + dm8 * gm7;
+                        const double h22 = dm2 * gm2 + dm5 * gm5 + dm8 * gm8;
+
+                        const double q00 = dm0 * dm0 + dm3 * dm3 + dm6 * dm6;
+                        const double q01 = dm0 * dm1 + dm3 * dm4 + dm6 * dm7;
+                        const double q02 = dm0 * dm2 + dm3 * dm5 + dm6 * dm8;
+                        const double q11 = dm1 * dm1 + dm4 * dm4 + dm7 * dm7;
+                        const double q12 = dm1 * dm2 + dm4 * dm5 + dm7 * dm8;
+                        const double q22 = dm2 * dm2 + dm5 * dm5 + dm8 * dm8;
+
+                        const double p00 = h00 * q00 + h01 * q01 + h02 * q02;
+                        const double p01 = h00 * q01 + h01 * q11 + h02 * q12;
+                        const double p02 = h00 * q02 + h01 * q12 + h02 * q22;
+                        const double p10 = h10 * q00 + h11 * q01 + h12 * q02;
+                        const double p11 = h10 * q01 + h11 * q11 + h12 * q12;
+                        const double p12 = h10 * q02 + h11 * q12 + h12 * q22;
+                        const double p20 = h20 * q00 + h21 * q01 + h22 * q02;
+                        const double p21 = h20 * q01 + h21 * q11 + h22 * q12;
+                        const double p22 = h20 * q02 + h21 * q12 + h22 * q22;
+
+                        gc0 = -0.5 * p00;
+                        gc1 = -0.25 * (p01 + p10);
+                        gc2 = -0.25 * (p02 + p20);
+                        gc3 = -0.5 * p11;
+                        gc4 = -0.25 * (p12 + p21);
+                        gc5 = -0.5 * p22;
+                    }
+
+                    // 2) Add G_Sigma^(m) = J_w^T * G_S * J_w from m_iv = sqrt(det(S) / det(S + gamma*I))
+                    if (g_opac_photo != 0.0f) {
+                        f3 mc_s = mul_mat3(cam.R_w2c, make_f3(mw0, mw1, mw2)) + t0_cam;
+                        const float rs_s = ps_post.rs_s;
+                        if (cam.has_rolling_shutter && rs_s != 0.0f) {
+                            const f3 sw = make_f3(rs_s * cam.rs_rot[0], rs_s * cam.rs_rot[1], rs_s * cam.rs_rot[2]);
+                            const f3 sd = make_f3(rs_s * cam.rs_trans[0], rs_s * cam.rs_trans[1], rs_s * cam.rs_trans[2]);
+                            mc_s = so3_exp_vec(sw, mc_s - sd);
+                        }
+                        MipJac Jw{};
+                        if (compute_calibrated_mip_jacobian<false>(cam, mc_s, rs_s, Jw)) {
+                            double S00 = 0.0, S01 = 0.0, S11 = 0.0;
+                            #pragma unroll
+                            for (int k = 0; k < 3; ++k) {
+                                const double sk = double(s_raw[k]);
+                                const double rx = double(R_g.m[0 * 3 + k]) * sk;
+                                const double ry = double(R_g.m[1 * 3 + k]) * sk;
+                                const double rz = double(R_g.m[2 * 3 + k]) * sk;
+                                const double a = Jw.a0 * rx + Jw.a1 * ry + Jw.a2 * rz;
+                                const double b = Jw.b0 * rx + Jw.b1 * ry + Jw.b2 * rz;
+                                S00 += a * a;
+                                S01 += a * b;
+                                S11 += b * b;
+                            }
+                            const double g_var = double(kMipFilterVar);
+                            const double det_S = S00 * S11 - S01 * S01;
+                            const double Se00 = S00 + g_var;
+                            const double Se11 = S11 + g_var;
+                            const double det_Se = Se00 * Se11 - S01 * S01;
+                            if (det_S > 1e-18 && det_Se > 1e-18) {
+                                const double inv_detS = 1.0 / det_S;
+                                const double inv_detSe = 1.0 / det_Se;
+                                const double m_d = sqrt(fmin(fmax(det_S * inv_detSe, 0.0), 1.0));
+                                const double coeff = 0.5 * double(g_opac_photo) * double(opac_raw) * m_d;
+                                const double gs00 = coeff * (S11 * inv_detS - Se11 * inv_detSe);
+                                const double gs01 = coeff * (-S01 * inv_detS + S01 * inv_detSe);
+                                const double gs11 = coeff * (S00 * inv_detS - Se00 * inv_detSe);
+
+                                const double a0 = Jw.a0, a1 = Jw.a1, a2 = Jw.a2;
+                                const double b0 = Jw.b0, b1 = Jw.b1, b2 = Jw.b2;
+                                const double t00 = gs00 * a0 + gs01 * b0;
+                                const double t10 = gs01 * a0 + gs11 * b0;
+                                const double t01 = gs00 * a1 + gs01 * b1;
+                                const double t11 = gs01 * a1 + gs11 * b1;
+                                const double t02 = gs00 * a2 + gs01 * b2;
+                                const double t12 = gs01 * a2 + gs11 * b2;
+
+                                gc0 += a0 * t00 + b0 * t10;
+                                gc1 += a0 * t01 + b0 * t11;
+                                gc2 += a0 * t02 + b0 * t12;
+                                gc3 += a1 * t01 + b1 * t11;
+                                gc4 += a1 * t02 + b1 * t12;
+                                gc5 += a2 * t02 + b2 * t12;
+                            }
                         }
                     }
-                    const float scale_vmip = 2.0f * kMipFilterVar * v_vmip * inv_f_avg2;
-                    const f3 v_mean_mip = mul_mat3_t(cam.R_w2c, scale_vmip * mc0);
-                    g_mean0 += v_mean_mip.x;
-                    g_mean1 += v_mean_mip.y;
-                    g_mean2 += v_mean_mip.z;
-                }
 
-                // Register-scalar G_R[m*3 + k] (eliminates stack spill!)
-                float GR0 = G_M0 * s_inv[0], GR1 = G_M3 * s_inv[1], GR2 = G_M6 * s_inv[2];
-                float GR3 = G_M1 * s_inv[0], GR4 = G_M4 * s_inv[1], GR5 = G_M7 * s_inv[2];
-                float GR6 = G_M2 * s_inv[0], GR7 = G_M5 * s_inv[1], GR8 = G_M8 * s_inv[2];
+                    // 3) Pull back symmetric G_Sigma = G_C + G_Sigma^(m) to log_scales & G_R
+                    {
+                        const double two_s0 = 2.0 * double(s_raw[0]) * double(s_raw[0]);
+                        const double r00 = double(R_g.m[0]), r10 = double(R_g.m[3]), r20 = double(R_g.m[6]);
+                        const double w00 = gc0 * r00 + gc1 * r10 + gc2 * r20;
+                        const double w10 = gc1 * r00 + gc3 * r10 + gc4 * r20;
+                        const double w20 = gc2 * r00 + gc4 * r10 + gc5 * r20;
+                        g_ls[0] = above_min_scale[0] ? float(two_s0 * (r00 * w00 + r10 * w10 + r20 * w20)) : 0.0f;
+                        GR0 = float(two_s0 * w00);
+                        GR3 = float(two_s0 * w10);
+                        GR6 = float(two_s0 * w20);
+                    }
+                    {
+                        const double two_s1 = 2.0 * double(s_raw[1]) * double(s_raw[1]);
+                        const double r01 = double(R_g.m[1]), r11 = double(R_g.m[4]), r21 = double(R_g.m[7]);
+                        const double w01 = gc0 * r01 + gc1 * r11 + gc2 * r21;
+                        const double w11 = gc1 * r01 + gc3 * r11 + gc4 * r21;
+                        const double w21 = gc2 * r01 + gc4 * r11 + gc5 * r21;
+                        g_ls[1] = above_min_scale[1] ? float(two_s1 * (r01 * w01 + r11 * w11 + r21 * w21)) : 0.0f;
+                        GR1 = float(two_s1 * w01);
+                        GR4 = float(two_s1 * w11);
+                        GR7 = float(two_s1 * w21);
+                    }
+                    {
+                        const double two_s2 = 2.0 * double(s_raw[2]) * double(s_raw[2]);
+                        const double r02 = double(R_g.m[2]), r12 = double(R_g.m[5]), r22 = double(R_g.m[8]);
+                        const double w02 = gc0 * r02 + gc1 * r12 + gc2 * r22;
+                        const double w12 = gc1 * r02 + gc3 * r12 + gc4 * r22;
+                        const double w22 = gc2 * r02 + gc4 * r12 + gc5 * r22;
+                        g_ls[2] = above_min_scale[2] ? float(two_s2 * (r02 * w02 + r12 * w12 + r22 * w22)) : 0.0f;
+                        GR2 = float(two_s2 * w02);
+                        GR5 = float(two_s2 * w12);
+                        GR8 = float(two_s2 * w22);
+                    }
+                }
 
                 if constexpr (HasNormal) {
                     const int k_min = int(ps_post.k_min_f + 0.5f);

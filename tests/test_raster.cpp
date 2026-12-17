@@ -101,6 +101,8 @@ struct HostGaussians {
     int num_sb_lobes = 0;
     float sb_min_beta = 0.25f;
     bool mip_filter = false;
+    bool tile_ray_sort = true;
+    bool conservative_bounds = true;
     std::vector<float> means;
     std::vector<float> quats;
     std::vector<float> log_scales;
@@ -117,6 +119,8 @@ struct DevGaussians {
     int num_sb_lobes = 0;
     float sb_min_beta = 0.25f;
     bool mip_filter = false;
+    bool tile_ray_sort = true;
+    bool conservative_bounds = true;
     bool has_free_mask = false;
 
     void upload(const HostGaussians& h) {
@@ -124,6 +128,8 @@ struct DevGaussians {
         num_sb_lobes = h.num_sb_lobes;
         sb_min_beta = h.sb_min_beta;
         mip_filter = h.mip_filter;
+        tile_ray_sort = h.tile_ray_sort;
+        conservative_bounds = h.conservative_bounds;
         means.upload(h.means);
         quats.upload(h.quats);
         log_scales.upload(h.log_scales);
@@ -147,6 +153,8 @@ struct DevGaussians {
         v.sb_min_beta = sb_min_beta;
         v.free_mask = has_free_mask ? free_mask.ptr : nullptr;
         v.mip_filter = mip_filter;
+        v.tile_ray_sort = tile_ray_sort;
+        v.conservative_bounds = conservative_bounds;
         return v;
     }
 };
@@ -240,8 +248,10 @@ TEST(RasterTest, RotationInvariantRadialSortPinholeAndFisheye) {
     // Better: Splat 0 at (0.0, 0.0, 3.00) -> r = 3.000, z = 3.00
     //         Splat 1 at (1.8, 0.0, 2.50) -> r = sqrt(3.24 + 6.25) = 3.0806 > 3.00, EVEN THOUGH z = 2.50 < 3.00!
     // Give Splat 1 a wide enough scale in X so it overlaps the optical axis (0,0,z) ray too!
+    // Legacy global radial-center sort contract (tile_ray_sort = false)
     HostGaussians hg;
     hg.count = 2;
+    hg.tile_ray_sort = false;
     hg.means = {
         0.0f, 0.0f, 3.00f,
         1.8f, 0.0f, 2.50f
@@ -691,8 +701,9 @@ TEST(RasterTest, CentralFiniteDifferenceGradientParity) {
         EXPECT_NEAR(double(an_bg[pix_idx]), fd, 2e-3);
     }
 
-    // Also test mip_filter=true finite-difference gradient parity!
-    // Nudge splats 0 & 1 off kMinAlpha=1/255 discontinuous boundary pixels for smooth central FD.
+    // Also test calibrated transverse mip_filter=true finite-difference gradient parity!
+    // (J_w, F_w are intentionally detached wrt means per GOFish Sec. 4.2 to avoid spurious along-ray depth pull;
+    //  log_scales, quats, and logit_opacities must match central FD exactly.)
     const float orig_m0 = setup.hg.means[0];
     const float orig_m3 = setup.hg.means[3];
     setup.hg.means[0] = -0.33f;
@@ -705,7 +716,8 @@ TEST(RasterTest, CentralFiniteDifferenceGradientParity) {
     ASSERT_TRUE(rasterize_backward(setup.cam, dg.view(), saved, arena.scratch(), bwd_in, bwd_out, nullptr));
     CUDA_CHECK(cudaDeviceSynchronize());
     check_fd_field(arena, setup, setup.hg.log_scales, g_ls.download(), 2.5e-4f, 1e-2f, 2e-2f, "mip_log_scales");
-    check_fd_field(arena, setup, setup.hg.means, g_means.download(), 2.5e-4f, 1e-2f, 2e-2f, "mip_means");
+    check_fd_field(arena, setup, setup.hg.quats, g_quats.download(), 2.5e-4f, 1e-2f, 2e-2f, "mip_quats");
+    check_fd_field(arena, setup, setup.hg.logit_opacities, g_opac.download(), 2.5e-4f, 1e-2f, 2e-2f, "mip_logit_opacities");
     setup.hg.mip_filter = false;
     setup.hg.means[0] = orig_m0;
     setup.hg.means[3] = orig_m3;
@@ -1969,6 +1981,575 @@ TEST(RasterTest, CameraSpaceUtLargeWorldCoordsAndRimCloseRange) {
         float sum_aniso = 0.0f;
         for (float v : ha) sum_aniso += v;
         EXPECT_GT(sum_aniso, 150.0f);
+    }
+}
+
+TEST(RasterTest, TileRaySortFixesGrazingInversionAndIsRotationInvariant) {
+    LinearArena arena;
+    ASSERT_NE(arena.base, nullptr);
+
+    // Same 2-splat grazing configuration as RotationInvariantRadialSortPinholeAndFisheye:
+    //   Splat 0 (Red):  mean (0.0, 0.0, 3.00) -> r_center = 3.000, ray tau along (0,0,1) = 3.00
+    //   Splat 1 (Blue): mean (1.8, 0.0, 2.50), wide in X (2.5m) -> r_center = 3.081 > 3.00,
+    //                   BUT physically in FRONT along (0,0,1) at ray tau = 2.50 < 3.00!
+    // With tile_ray_sort = true, Blue MUST composite in front of Red across ALL rotations.
+    HostGaussians hg;
+    hg.count = 2;
+    hg.tile_ray_sort = true;
+    hg.means = {
+        0.0f, 0.0f, 3.00f,
+        1.8f, 0.0f, 2.50f
+    };
+    hg.quats = {
+        1.0f, 0.0f, 0.0f, 0.0f,
+        1.0f, 0.0f, 0.0f, 0.0f
+    };
+    hg.log_scales = {
+        std::log(0.8f), std::log(0.8f), std::log(0.2f),
+        std::log(2.5f), std::log(0.8f), std::log(0.2f)
+    };
+    hg.logit_opacities = {2.0f, 2.0f};
+    const float hi = (1.0f - 0.5f) / 0.28209479f;
+    const float lo = (0.0f - 0.5f) / 0.28209479f;
+    hg.sh0 = {
+        hi, lo, lo, // Red (physically behind at tau=3.00)
+        lo, lo, hi  // Blue (physically in front at tau=2.50)
+    };
+
+    DevGaussians dg;
+    dg.upload(hg);
+
+    const int W = 64, H = 64;
+    DevBuf<float> rgb(3 * W * H), alpha(W * H), depth(W * H);
+
+    std::vector<Mat3> rotations = {
+        {{1, 0, 0, 0, 1, 0, 0, 0, 1}},
+        rot_y(0.25f),
+        mul_mat3(rot_x(0.20f), rot_y(-0.30f))
+    };
+
+    for (uint8_t model_id : {uint8_t(1), uint8_t(5)}) {
+        for (size_t ri = 0; ri < rotations.size(); ++ri) {
+            CameraViewPod cam{};
+            cam.model_id = model_id;
+            cam.width = W;
+            cam.height = H;
+            cam.fx = 60.0f;
+            cam.fy = 60.0f;
+            cam.cx = 32.0f;
+            cam.cy = 32.0f;
+            std::memcpy(cam.R_w2c, rotations[ri].m, sizeof(cam.R_w2c));
+            cam.near_plane = 0.05f;
+            cam.far_plane = 100.0f;
+            if (model_id == 5 && ri == 2) {
+                cam.dist[0] = -0.06f;
+                cam.has_rolling_shutter = true;
+                cam.rs_rot[1] = 0.02f;
+                cam.rs_trans[0] = 0.03f;
+            }
+
+            float u = 0.0f, v = 0.0f, d = 0.0f;
+            const float target[3] = {0.0f, 0.0f, 2.50f};
+            project_rs_fisheye_host(cam, target, u, v, d);
+            const int px = std::clamp(int(std::floor(u)), 0, W - 1);
+            const int py = std::clamp(int(std::floor(v)), 0, H - 1);
+
+            RasterForwardOut out{};
+            out.rgb = rgb.ptr;
+            out.alpha = alpha.ptr;
+            out.expected_depth = depth.ptr;
+
+            arena.reset();
+            ASSERT_TRUE(rasterize_forward(cam, dg.view(), arena.scratch(), out, nullptr, nullptr));
+            CUDA_CHECK(cudaDeviceSynchronize());
+
+            auto h_rgb = rgb.download();
+            auto h_depth = depth.download();
+            const int pix = py * W + px;
+            const float r_val = h_rgb[0 * W * H + pix];
+            const float b_val = h_rgb[2 * W * H + pix];
+
+            EXPECT_GT(b_val, 0.55f) << "model=" << int(model_id) << " rot=" << ri;
+            EXPECT_GT(b_val, r_val * 2.0f) << "model=" << int(model_id) << " rot=" << ri;
+            EXPECT_LT(h_depth[pix], 2.75f) << "model=" << int(model_id) << " rot=" << ri;
+        }
+    }
+}
+
+TEST(RasterTest, CalibratedFisheyeMipAnisotropyZeroDepthThickeningAndFdParity) {
+    LinearArena arena;
+    ASSERT_NE(arena.base, nullptr);
+
+    // 1. Anisotropic 160-deg fisheye rim attenuation:
+    //    At theta = 70 deg with barrel distortion, radial pixel footprint != tangential pixel footprint.
+    //    Rotating a thin needle between radial and tangential orientations must yield distinct peak alphas.
+    {
+        const int W = 128, H = 128;
+        const int P = W * H;
+        CameraViewPod cam{};
+        cam.model_id = 5;
+        cam.width = W; cam.height = H;
+        cam.fx = 48.0f; cam.fy = 48.0f;
+        cam.cx = 64.0f; cam.cy = 64.0f;
+        cam.dist[0] = -0.12f;
+        cam.dist[1] = -0.02f;
+        cam.near_plane = 0.05f;
+        cam.far_plane = 100.0f;
+
+        const float theta = 1.22f; // ~70 deg
+        const float dist = 4.0f;
+        // Local frame at (dist*sin(theta), 0, dist*cos(theta)):
+        //   e_rad = (cos(theta), 0, -sin(theta)), e_tan = (0, 1, 0), e_ray = (sin(theta), 0, cos(theta)).
+        // Rotate splat X-axis onto e_rad (quat rot_y(+theta)):
+        const float half_t = 0.5f * theta;
+        auto run_needle = [&](float sx, float sy, float sz) {
+            HostGaussians hg;
+            hg.count = 1;
+            hg.mip_filter = true;
+            hg.means = {dist * std::sin(theta), 0.0f, dist * std::cos(theta)};
+            hg.quats = {std::cos(half_t), 0.0f, std::sin(half_t), 0.0f};
+            hg.log_scales = {std::log(sx), std::log(sy), std::log(sz)};
+            hg.logit_opacities = {6.0f};
+            hg.sh0 = {1.0f, 1.0f, 1.0f};
+
+            DevGaussians dg;
+            dg.upload(hg);
+            DevBuf<float> out_alpha(P);
+            RasterForwardOut fout{};
+            fout.alpha = out_alpha.ptr;
+            arena.reset();
+            EXPECT_TRUE(rasterize_forward(cam, dg.view(), arena.scratch(), fout, nullptr, nullptr));
+            EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+            auto ha = out_alpha.download();
+            float mx = 0.0f;
+            for (float a : ha) mx = std::max(mx, a);
+            return mx;
+        };
+
+        // Needle elongated along e_rad vs elongated along e_tan (thin along the orthogonal pixel axis)
+        const float peak_rad_long = run_needle(0.45f, 0.015f, 0.05f);
+        const float peak_tan_long = run_needle(0.015f, 0.45f, 0.05f);
+        EXPECT_GT(peak_rad_long, 0.05f);
+        EXPECT_GT(peak_tan_long, 0.05f);
+        // Radial pixel footprint is wider than tangential at theta=70 deg with barrel distortion,
+        // so thinning along radial (peak_tan_long) attenuates MORE than thinning along tangential (peak_rad_long).
+        EXPECT_GT(peak_rad_long, peak_tan_long * 1.15f);
+    }
+
+    // 2. Zero depth thickening along viewing ray + zero spurious along-ray mean pull:
+    {
+        const int W = 32, H = 32;
+        const int P = W * H;
+        CameraViewPod cam{};
+        cam.model_id = 5;
+        cam.width = W; cam.height = H;
+        cam.fx = 40.0f; cam.fy = 40.0f;
+        cam.cx = 16.0f; cam.cy = 16.0f;
+        cam.dist[0] = -0.05f;
+        cam.near_plane = 0.05f;
+        cam.far_plane = 100.0f;
+
+        HostGaussians hg;
+        hg.count = 1;
+        hg.means = {0.0f, 0.0f, 3.0f};
+        hg.quats = {1.0f, 0.0f, 0.0f, 0.0f};
+        hg.log_scales = {std::log(0.25f), std::log(0.25f), std::log(0.0005f)}; // 0.5 mm razor-thin surfel
+        hg.logit_opacities = {2.0f};
+        hg.sh0 = {0.5f, 0.5f, 0.5f};
+
+        auto eval_depth = [&](bool mip) {
+            hg.mip_filter = mip;
+            DevGaussians dg;
+            dg.upload(hg);
+            DevBuf<float> d_exp(P), d_alpha(P);
+            RasterForwardOut fout{};
+            fout.expected_depth = d_exp.ptr;
+            fout.alpha = d_alpha.ptr;
+            arena.reset();
+            EXPECT_TRUE(rasterize_forward(cam, dg.view(), arena.scratch(), fout, nullptr, nullptr));
+            EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+            auto he = d_exp.download();
+            auto ha = d_alpha.download();
+            const int c = 16 * W + 16;
+            return he[c] / std::max(ha[c], 1e-6f);
+        };
+        const float d_nomip = eval_depth(false);
+        const float d_mip = eval_depth(true);
+        EXPECT_NEAR(d_nomip, 3.0f, 1e-3f);
+        EXPECT_NEAR(d_mip, d_nomip, 1e-4f);
+
+        // Verify detached J_w/F_w produces ZERO spurious along-ray Z gradient on the exact center ray
+        // (where rho^2 == 0 identically for all z; old coupled Mip pulled z via dm_iv/dz != 0).
+        CameraViewPod cam_center = cam;
+        cam_center.cx = 16.5f;
+        cam_center.cy = 16.5f;
+        hg.mip_filter = true;
+        hg.log_scales = {std::log(0.02f), std::log(0.02f), std::log(0.02f)};
+        DevGaussians dg;
+        dg.upload(hg);
+        DevBuf<float> out_rgb(3 * P), v_rgb(3 * P), g_means(3);
+        std::vector<float> h_vrgb(3 * P, 0.0f);
+        const int c_pix = 16 * W + 16;
+        h_vrgb[0 * P + c_pix] = 1.0f;
+        h_vrgb[1 * P + c_pix] = 1.0f;
+        h_vrgb[2 * P + c_pix] = 1.0f;
+        v_rgb.upload(h_vrgb);
+        RasterForwardOut fout{};
+        fout.rgb = out_rgb.ptr;
+        RasterSavedState saved{};
+        arena.reset();
+        ASSERT_TRUE(rasterize_forward(cam_center, dg.view(), arena.scratch(), fout, &saved, nullptr));
+        RasterBackwardIn bin{};
+        bin.v_rgb = v_rgb.ptr;
+        GaussianGradOut bout{};
+        bout.v_means = g_means.ptr;
+        ASSERT_TRUE(rasterize_backward(cam_center, dg.view(), saved, arena.scratch(), bin, bout, nullptr));
+        CUDA_CHECK(cudaDeviceSynchronize());
+        auto gm = g_means.download();
+        EXPECT_NEAR(gm[0], 0.0f, 1e-6f);
+        EXPECT_NEAR(gm[1], 0.0f, 1e-6f);
+        EXPECT_NEAR(gm[2], 0.0f, 1e-6f);
+    }
+
+    // 3. Off-axis (~60 deg) distorted fisheye + rolling shutter central FD parity for calibrated Mip:
+    {
+        const int W = 48, H = 48;
+        const int P = W * H;
+        BackwardTestSetup setup;
+        setup.cam.model_id = 5;
+        setup.cam.width = W; setup.cam.height = H;
+        setup.cam.fx = 16.0f; setup.cam.fy = 16.0f;
+        setup.cam.cx = 24.0f; setup.cam.cy = 24.0f;
+        setup.cam.dist[0] = -0.08f;
+        setup.cam.dist[1] = -0.01f;
+        setup.cam.has_rolling_shutter = true;
+        setup.cam.rs_readout_rows = true;
+        setup.cam.rs_rot[0] = 0.04f;
+        setup.cam.rs_rot[1] = -0.03f;
+        setup.cam.rs_trans[0] = 0.05f;
+        setup.cam.rs_trans[1] = -0.04f;
+        setup.cam.near_plane = 0.05f;
+        setup.cam.far_plane = 100.0f;
+
+        setup.hg.count = 1;
+        setup.hg.mip_filter = true;
+        setup.hg.tile_ray_sort = true;
+        setup.hg.conservative_bounds = true;
+        setup.hg.means = {1.90f, 0.15f, 1.10f}; // theta ~ 60 deg
+        setup.hg.quats = {0.88f, 0.25f, -0.30f, 0.27f};
+        setup.hg.log_scales = {std::log(0.40f), std::log(0.22f), std::log(0.14f)};
+        setup.hg.logit_opacities = {0.2f};
+        setup.hg.sh0 = {0.4f, -0.2f, 0.6f};
+
+        setup.bg_rgb.assign(3 * P, 0.15f);
+        setup.v_rgb.resize(3 * P);
+        setup.v_alpha.resize(P);
+        setup.v_depth_coupled.resize(P);
+        for (int i = 0; i < 3 * P; ++i) setup.v_rgb[i] = 0.4f * std::cos(0.13f * float(i)) + 0.35f;
+        for (int i = 0; i < P; ++i) {
+            setup.v_alpha[i] = 0.3f * std::sin(0.09f * float(i));
+            setup.v_depth_coupled[i] = 0.2f * std::cos(0.11f * float(i));
+        }
+
+        DevGaussians dg;
+        dg.upload(setup.hg);
+        DevBuf<float> d_bg(3 * P), out_rgb(3 * P), out_alpha(P), out_dc(P);
+        d_bg.upload(setup.bg_rgb);
+        RasterForwardOut fout{};
+        fout.rgb = out_rgb.ptr;
+        fout.alpha = out_alpha.ptr;
+        fout.expected_depth = out_dc.ptr;
+        fout.bg_is_image = true;
+        fout.bg_rgb = d_bg.ptr;
+
+        arena.reset();
+        RasterSavedState saved{};
+        ASSERT_TRUE(rasterize_forward(setup.cam, dg.view(), arena.scratch(), fout, &saved, nullptr));
+        ASSERT_EQ(saved.visible_count, 1);
+
+        DevBuf<float> d_vrgb(3 * P), d_va(P), d_vdc(P);
+        d_vrgb.upload(setup.v_rgb);
+        d_va.upload(setup.v_alpha);
+        d_vdc.upload(setup.v_depth_coupled);
+        DevBuf<float> g_quats(4), g_ls(3), g_opac(1);
+        RasterBackwardIn bin{};
+        bin.v_rgb = d_vrgb.ptr;
+        bin.v_alpha = d_va.ptr;
+        bin.v_expected_depth_coupled = d_vdc.ptr;
+        GaussianGradOut bout{};
+        bout.v_quats = g_quats.ptr;
+        bout.v_log_scales = g_ls.ptr;
+        bout.v_logit_opacities = g_opac.ptr;
+
+        ASSERT_TRUE(rasterize_backward(setup.cam, dg.view(), saved, arena.scratch(), bin, bout, nullptr));
+        CUDA_CHECK(cudaDeviceSynchronize());
+
+        check_fd_field(arena, setup, setup.hg.log_scales, g_ls.download(), 2.5e-4f, 1e-2f, 2.5e-2f, "rim_mip_ls");
+        check_fd_field(arena, setup, setup.hg.quats, g_quats.download(), 2.5e-4f, 1e-2f, 2.5e-2f, "rim_mip_quats");
+        check_fd_field(arena, setup, setup.hg.logit_opacities, g_opac.download(), 2.5e-4f, 1e-2f, 2.5e-2f, "rim_mip_opac");
+    }
+}
+
+TEST(RasterTest, ConservativeRimCenterOutsideMaxThetaAndFrustumCulling) {
+    LinearArena arena;
+    ASSERT_NE(arena.base, nullptr);
+
+    // 1. Center strictly past max_theta while k_sigma support overlaps valid rim pixels:
+    //    conservative_bounds=false drops it (visible_count=0); conservative_bounds=true recovers it cleanly.
+    {
+        const int W = 64, H = 64;
+        const int P = W * H;
+        CameraViewPod cam{};
+        cam.model_id = 5;
+        cam.width = W; cam.height = H;
+        cam.fx = 16.0f; cam.fy = 16.0f;
+        cam.cx = 32.0f; cam.cy = 32.0f;
+        cam.dist[0] = -0.05f;
+        cam.dist[1] = -0.02f;
+        cam.max_theta = compute_fisheye_max_theta(cam.dist);
+        cam.near_plane = 0.05f;
+        cam.far_plane = 100.0f;
+
+        const float th_out = cam.max_theta + 0.06f; // Strictly outside max_theta!
+        const float r_rim = 2.0f;
+        HostGaussians hg;
+        hg.count = 1;
+        hg.means = {r_rim * std::sin(th_out), 0.0f, r_rim * std::cos(th_out)};
+        hg.quats = {1.0f, 0.0f, 0.0f, 0.0f};
+        hg.log_scales = {std::log(0.45f), std::log(0.45f), std::log(0.45f)};
+        hg.logit_opacities = {2.0f};
+        hg.sh0 = {0.8f, 0.8f, 0.8f};
+
+        DevBuf<float> out_alpha(P);
+        RasterForwardOut fout{};
+        fout.alpha = out_alpha.ptr;
+
+        hg.conservative_bounds = false;
+        DevGaussians dg_off;
+        dg_off.upload(hg);
+        RasterSavedState saved_off{};
+        arena.reset();
+        ASSERT_TRUE(rasterize_forward(cam, dg_off.view(), arena.scratch(), fout, &saved_off, nullptr));
+        CUDA_CHECK(cudaDeviceSynchronize());
+        EXPECT_EQ(saved_off.visible_count, 0);
+
+        hg.conservative_bounds = true;
+        DevGaussians dg_on;
+        dg_on.upload(hg);
+        RasterSavedState saved_on{};
+        arena.reset();
+        ASSERT_TRUE(rasterize_forward(cam, dg_on.view(), arena.scratch(), fout, &saved_on, nullptr));
+        CUDA_CHECK(cudaDeviceSynchronize());
+        EXPECT_EQ(saved_on.visible_count, 1);
+        auto ha = out_alpha.download();
+        float sum_a = 0.0f;
+        for (float v : ha) sum_a += v;
+        EXPECT_GT(sum_a, 5.0f);
+    }
+
+    // 2. 4-plane 3D ellipsoid-frustum culling preserves exact pixel parity on oblique multi-tile fisheye + RS splat:
+    {
+        const int W = 256, H = 256;
+        const int P = W * H;
+        CameraViewPod cam{};
+        cam.model_id = 5;
+        cam.width = W; cam.height = H;
+        cam.fx = 85.0f; cam.fy = 85.0f;
+        cam.cx = 128.0f; cam.cy = 128.0f;
+        cam.dist[0] = -0.08f;
+        cam.dist[1] = 0.01f;
+        cam.has_rolling_shutter = true;
+        cam.rs_readout_rows = true;
+        cam.rs_rot[0] = 0.03f;
+        cam.rs_rot[1] = -0.02f;
+        cam.rs_trans[0] = 0.04f;
+        cam.near_plane = 0.05f;
+        cam.far_plane = 100.0f;
+
+        HostGaussians hg;
+        hg.count = 1;
+        hg.means = {1.8f, 0.9f, 1.4f}; // theta ~ 55 deg
+        hg.quats = {0.82f, 0.35f, -0.32f, 0.32f};
+        hg.log_scales = {std::log(0.65f), std::log(0.18f), std::log(0.005f)}; // Elongated 5mm thin surfel
+        hg.logit_opacities = {2.5f};
+        hg.sh0 = {0.9f, 0.2f, -0.3f};
+
+        DevBuf<float> rgb_off(3 * P), alpha_off(P), rgb_on(3 * P), alpha_on(P);
+
+        hg.conservative_bounds = false;
+        DevGaussians dg_off;
+        dg_off.upload(hg);
+        RasterForwardOut fout_off{};
+        fout_off.rgb = rgb_off.ptr;
+        fout_off.alpha = alpha_off.ptr;
+        RasterSavedState saved_off{};
+        arena.reset();
+        ASSERT_TRUE(rasterize_forward(cam, dg_off.view(), arena.scratch(), fout_off, &saved_off, nullptr));
+
+        hg.conservative_bounds = true;
+        DevGaussians dg_on;
+        dg_on.upload(hg);
+        RasterForwardOut fout_on{};
+        fout_on.rgb = rgb_on.ptr;
+        fout_on.alpha = alpha_on.ptr;
+        RasterSavedState saved_on{};
+        arena.reset();
+        ASSERT_TRUE(rasterize_forward(cam, dg_on.view(), arena.scratch(), fout_on, &saved_on, nullptr));
+        CUDA_CHECK(cudaDeviceSynchronize());
+
+        EXPECT_EQ(saved_on.visible_count, 1);
+        EXPECT_GT(saved_on.num_intersections, 0);
+
+        auto ha_off = alpha_off.download();
+        auto ha_on = alpha_on.download();
+        auto hr_off = rgb_off.download();
+        auto hr_on = rgb_on.download();
+        float sum_a = 0.0f;
+        for (int i = 0; i < P; ++i) {
+            sum_a += ha_on[i];
+            // Conservative bounds must never drop any valid pixel hit rendered by unculled UT
+            EXPECT_GE(ha_on[i] + 1e-5f, ha_off[i]) << "missed hit at pixel " << i;
+        }
+        for (int i = 0; i < 3 * P; ++i) {
+            EXPECT_TRUE(std::isfinite(hr_on[i]));
+        }
+        EXPECT_GT(sum_a, 20.0f);
+    }
+}
+
+TEST(RasterTest, RgbFastAndSplitKParityWith3dgutV2) {
+    LinearArena arena(256ULL << 20);
+    ASSERT_NE(arena.base, nullptr);
+
+    // 1. RGB-fast matches full forward with ALL 3DGUT 2.0 flags enabled (mip + tile_ray_sort + conservative_bounds)
+    {
+        const int W = 128, H = 96;
+        const int P = W * H;
+        CameraViewPod cam{};
+        cam.model_id = 5;
+        cam.width = W; cam.height = H;
+        cam.fx = 48.0f; cam.fy = 48.0f;
+        cam.cx = 64.0f; cam.cy = 48.0f;
+        cam.dist[0] = -0.07f;
+        cam.dist[1] = 0.01f;
+        cam.near_plane = 0.05f;
+        cam.far_plane = 100.0f;
+
+        HostGaussians hg;
+        hg.count = 4;
+        hg.mip_filter = true;
+        hg.tile_ray_sort = true;
+        hg.conservative_bounds = true;
+        hg.means = {
+            -0.3f, -0.1f, 2.2f,
+             0.5f,  0.2f, 2.5f,
+             1.2f, -0.3f, 2.1f,
+            -0.8f,  0.4f, 3.0f
+        };
+        hg.quats = {
+            0.9f, 0.2f, -0.2f, 0.3f,
+            0.8f, -0.3f, 0.4f, 0.2f,
+            0.95f, 0.1f, 0.2f, -0.2f,
+            0.85f, -0.2f, -0.3f, 0.3f
+        };
+        hg.log_scales = {
+            std::log(0.35f), std::log(0.15f), std::log(0.05f),
+            std::log(0.45f), std::log(0.25f), std::log(0.08f),
+            std::log(0.25f), std::log(0.10f), std::log(0.02f),
+            std::log(0.50f), std::log(0.30f), std::log(0.12f)
+        };
+        hg.logit_opacities = {1.2f, 0.8f, 1.5f, 0.4f};
+        hg.sh0 = {
+            0.8f, -0.2f, 0.1f,
+            -0.3f, 0.7f, 0.2f,
+            0.2f, 0.3f, 0.9f,
+            0.6f, 0.5f, -0.4f
+        };
+
+        DevGaussians dg;
+        dg.upload(hg);
+        DevBuf<float> rgb_fast(3 * P), rgb_full(3 * P), alpha_full(P);
+
+        RasterForwardOut fout_fast{};
+        fout_fast.rgb = rgb_fast.ptr;
+        arena.reset();
+        ASSERT_TRUE(rasterize_forward(cam, dg.view(), arena.scratch(), fout_fast, nullptr, nullptr));
+
+        RasterForwardOut fout_full{};
+        fout_full.rgb = rgb_full.ptr;
+        fout_full.alpha = alpha_full.ptr;
+        arena.reset();
+        ASSERT_TRUE(rasterize_forward(cam, dg.view(), arena.scratch(), fout_full, nullptr, nullptr));
+        CUDA_CHECK(cudaDeviceSynchronize());
+
+        auto hf = rgb_fast.download();
+        auto hu = rgb_full.download();
+        float max_diff = 0.0f;
+        for (int i = 0; i < 3 * P; ++i) {
+            max_diff = std::max(max_diff, std::abs(hf[i] - hu[i]));
+        }
+        EXPECT_LT(max_diff, 1e-5f);
+    }
+
+    // 2. Heavy-tile Split-K (> 4096 splats) runs cleanly with mip_filter + tile_ray_sort + conservative_bounds:
+    {
+        const int W = 32, H = 32;
+        const int P = W * H;
+        const int N = 4500;
+        CameraViewPod cam{};
+        cam.model_id = 5;
+        cam.width = W; cam.height = H;
+        cam.fx = 28.0f; cam.fy = 28.0f;
+        cam.cx = 16.0f; cam.cy = 16.0f;
+        cam.dist[0] = -0.05f;
+        cam.near_plane = 0.05f;
+        cam.far_plane = 100.0f;
+
+        HostGaussians hg;
+        hg.count = N;
+        hg.mip_filter = true;
+        hg.tile_ray_sort = true;
+        hg.conservative_bounds = true;
+        hg.means.resize(3 * N);
+        hg.quats.resize(4 * N);
+        hg.log_scales.resize(3 * N);
+        hg.logit_opacities.resize(N);
+        hg.sh0.resize(3 * N);
+        for (int i = 0; i < N; ++i) {
+            hg.means[3 * i + 0] = 0.05f * std::sin(float(i) * 0.17f);
+            hg.means[3 * i + 1] = 0.05f * std::cos(float(i) * 0.13f);
+            hg.means[3 * i + 2] = 1.5f + 0.002f * float(i);
+            hg.quats[4 * i + 0] = 1.0f;
+            hg.quats[4 * i + 1] = hg.quats[4 * i + 2] = hg.quats[4 * i + 3] = 0.0f;
+            hg.log_scales[3 * i + 0] = std::log(0.25f);
+            hg.log_scales[3 * i + 1] = std::log(0.25f);
+            hg.log_scales[3 * i + 2] = std::log(0.05f);
+            hg.logit_opacities[i] = -5.0f; // low per-splat opacity so hundreds contribute across chunks
+            hg.sh0[3 * i + 0] = 0.5f;
+            hg.sh0[3 * i + 1] = 0.2f;
+            hg.sh0[3 * i + 2] = -0.1f;
+        }
+
+        DevGaussians dg;
+        dg.upload(hg);
+        DevBuf<float> rgb(3 * P), alpha(P), depth(P), med_d(P);
+        RasterForwardOut fout{};
+        fout.rgb = rgb.ptr;
+        fout.alpha = alpha.ptr;
+        fout.expected_depth = depth.ptr;
+        fout.median_depth = med_d.ptr;
+        RasterSavedState saved{};
+        arena.reset();
+        ASSERT_TRUE(rasterize_forward(cam, dg.view(), arena.scratch(), fout, &saved, nullptr));
+        CUDA_CHECK(cudaDeviceSynchronize());
+
+        EXPECT_EQ(saved.visible_count, N);
+        auto ha = alpha.download();
+        auto hd = depth.download();
+        const int c = 16 * W + 16;
+        EXPECT_GT(ha[c], 0.9f);
+        EXPECT_TRUE(std::isfinite(hd[c]));
+        EXPECT_GT(hd[c], 1.4f);
     }
 }
 

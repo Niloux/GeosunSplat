@@ -2,6 +2,7 @@
 #pragma once
 
 #include "raster_api.hpp"
+#include "raster_math.cuh"
 
 #include <cmath>
 #include <cstddef>
@@ -27,21 +28,72 @@ struct TileEllipse {
     float k_sigma_sq;
 };
 
-// Stored per VISIBLE splat [0..visible_count-1], 112 bytes (7 x float4).
+// Precomputed per-tile world-space center ray & 4 conservative outward frustum planes (80B = 5 x float4).
+// Shared by Per-Tile exact ray-peak depth sorting (Module 1) and 3D ellipsoid-frustum culling (Module 3).
+struct alignas(16) TileFrustum {
+    float o_w[3];
+    float rs_origin_pad;
+    float d_w[3];
+    uint32_t valid_mask; // bit m (0..3) = 1 iff planes[m] is a valid outward separating plane
+    float planes[4][3];
+};
+
+static_assert(sizeof(TileFrustum) == 80, "TileFrustum must be 80 bytes (5 x float4)");
+
+// Stored per VISIBLE splat [0..visible_count-1], 96 bytes (6 x float4).
 struct alignas(16) PrecompSplat {
     float mean_w[3];
-    float opac;
-    float M[9];       // Row-major M[k*3 + m] = s_inv[k] * R_g[m*3 + k]
+    float opac;       // Effective opacity: sigmoid(logit_opac) * mip_scale
+    float M[9];       // Row-major 3x3 precision factor (M^T M = C_w^-1)
     float rs_s;       // Splat readout-line shutter coordinate s in [-0.5, 0.5]
     float rgb[3];     // Baked view-dependent color (fmaxf(sh0_raw, 0) + SB sum)
     float flip_sign;  // +1 or -1 for camera-facing normal
-    float q_mip[3];   // {r1*r2, r0*r2, r0*r1}
-    float k_min_f;    // float(argmin(log_scales))
     float nc_cam[3];  // camera-facing unit normal in readout-line OpenCV camera space
+    float k_min_f;    // float(argmin(log_scales))
+    float mip_scale;  // Calibrated transverse Mip energy scalar m_iv (1.0 when !mip_filter)
     uint32_t _pad;
 };
 
-static_assert(sizeof(PrecompSplat) == 112, "PrecompSplat must be 112 bytes (7 x float4)");
+static_assert(sizeof(PrecompSplat) == 96, "PrecompSplat must be 96 bytes (6 x float4)");
+
+// Conservative 4-plane 3D ellipsoid-frustum support test (zero matrix inverse; safe for ultra-thin surfels).
+// Rejects tile only when the entire k_sigma-ellipsoid lies strictly outside one of the 4 tile frustum planes.
+__device__ __forceinline__ bool ellipsoid_intersects_tile_frustum(
+    const TileFrustum& tf,
+    const f3& mean_w,
+    const Sym3f& cov,
+    float k_sigma) {
+    if (tf.valid_mask == 0u) {
+        return true;
+    }
+    const float dx = mean_w.x - tf.o_w[0];
+    const float dy = mean_w.y - tf.o_w[1];
+    const float dz = mean_w.z - tf.o_w[2];
+    const float c0 = cov.c0, c1 = cov.c1, c2 = cov.c2;
+    const float c3 = cov.c3, c4 = cov.c4, c5 = cov.c5;
+    const float rs_pad = tf.rs_origin_pad;
+    #pragma unroll
+    for (int m = 0; m < 4; ++m) {
+        if ((tf.valid_mask & (1u << m)) == 0u) {
+            continue;
+        }
+        const float nx = tf.planes[m][0];
+        const float ny = tf.planes[m][1];
+        const float nz = tf.planes[m][2];
+        const float dist = nx * dx + ny * dy + nz * dz;
+        if (dist > rs_pad) {
+            const float q =
+                nx * (c0 * nx + c1 * ny + c2 * nz) +
+                ny * (c1 * nx + c3 * ny + c4 * nz) +
+                nz * (c2 * nx + c4 * ny + c5 * nz);
+            const float rad = k_sigma * sqrtf(fmaxf(q, 0.0f));
+            if (dist - rad > rs_pad) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
 
 __device__ __forceinline__ bool tile_intersects_box(
     const TileEllipse& e,

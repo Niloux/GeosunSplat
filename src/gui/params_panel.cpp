@@ -209,6 +209,9 @@ int ParamsPanel::countModifiedOnPage(
              floatModified(cfg.erank_reg, defaults.erank_reg) +
              floatModified(cfg.dc_reg, defaults.dc_reg) +
              floatModified(cfg.max_screen_share, defaults.max_screen_share) +
+             (cfg.use_mip_filter != defaults.use_mip_filter) +
+             (cfg.raster_tile_ray_sort != defaults.raster_tile_ray_sort) +
+             (cfg.raster_conservative_bounds != defaults.raster_conservative_bounds) +
              floatModified(cfg.means_lr, defaults.means_lr) +
              floatModified(cfg.sh0_lr, defaults.sh0_lr) +
              floatModified(cfg.opacity_lr, defaults.opacity_lr) +
@@ -699,6 +702,12 @@ bool ParamsPanel::drawLabInspectorPage(
       float_row("有效秩细针惩罚", "--erank-reg", cfg.erank_reg, defaults.erank_reg, 0.0f, 5.0f, 0.0002f, "%.5f", "抑制退化细针状高斯椭圆。");
       float_row("DC 颜色正则", "--dc-reg", cfg.dc_reg, defaults.dc_reg, 0.0f, 5.0f, 0.0002f, "%.5f", "SH0 直流颜色正则。");
       float_row("最大屏幕占比", "--max-screen-share", cfg.max_screen_share, defaults.max_screen_share, 0.001f, 1.0f, 0.005f, "%.3f", "单个高斯覆盖屏幕比例上限阈值。");
+      bool_row("3DGUT 标定 Mip 滤波", "--use-mip-filter", cfg.use_mip_filter, defaults.use_mip_filter,
+               "启用 GOFish 鱼眼/针孔雅可比标定 2D 横向抗锯齿滤波（零深度吹厚）。");
+      bool_row("Per-Tile 射线深度排序", "--raster-tile-ray-sort", cfg.raster_tile_ray_sort, defaults.raster_tile_ray_sort,
+               "按每个 Tile 中心精确射线交点 tau 排序，抑制斜视角扁平高斯排序倒挂。");
+      bool_row("保守边缘与 3D 视锥剔除", "--raster-conservative-bounds", cfg.raster_conservative_bounds, defaults.raster_conservative_bounds,
+               "恢复中心越界鱼眼边缘高斯，补充曲率余量并用 4 平面 3D 椭球视锥剔除空 Tile。");
       ImGui::EndTable();
     }
 
@@ -933,7 +942,9 @@ bool ParamsPanel::drawViewportParams(
     if (has_skybox) toggle_row("天空盒背景", "vp_sky", render_settings.show_skybox, true);
     if (has_splats) {
       toggle_row("SB 镜面高光", "vp_sb", render_settings.enable_sb, true);
-      toggle_row("3DGUT Mip 抗锯齿", "vp_mip", render_settings.mip_filter, true);
+      toggle_row("3DGUT 标定 Mip 抗锯齿", "vp_mip", render_settings.mip_filter, true);
+      toggle_row("Per-Tile 射线排序", "vp_tile_ray_sort", render_settings.tile_ray_sort, true);
+      toggle_row("保守边缘与 3D 视锥剔除", "vp_cons_bounds", render_settings.conservative_bounds, true);
     }
     if (has_appearance) toggle_row("对比外观校正", "vp_app", render_settings.apply_appearance, true);
     if (!cams.empty()) toggle_row("相机视锥线框", "vp_frust", render_settings.show_frustums, true);

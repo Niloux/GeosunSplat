@@ -454,7 +454,9 @@ EvalViewMetrics DiffuseEvaluator::evaluate_view(
   gpod.num_sb_lobes = strip_sb ? 0 : model.num_sb_lobes;
   gpod.sb_min_beta = sb_min_beta;
   gpod.free_mask = model.free_mask.data();
-  gpod.mip_filter = false;
+  gpod.mip_filter = opts.mip_filter;
+  gpod.tile_ray_sort = opts.tile_ray_sort;
+  gpod.conservative_bounds = opts.conservative_bounds;
 
   raster::RasterForwardOut fout{};
   fout.rgb = render_rgb_.data();
