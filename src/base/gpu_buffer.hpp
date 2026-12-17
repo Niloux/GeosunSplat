@@ -66,6 +66,38 @@ class GpuBuffer {
     size_ = n;
   }
 
+  void resize_discard(size_t n) {
+    if (n > capacity_) {
+      free();
+      T* new_ptr = nullptr;
+      GSPLAT_CUDA_CHECK(cudaMalloc(reinterpret_cast<void**>(&new_ptr), n * sizeof(T)));
+      ptr_ = new_ptr;
+      capacity_ = n;
+    }
+    size_ = n;
+  }
+
+  bool try_reserve_discard(size_t cap) noexcept {
+    if (cap <= capacity_) {
+      size_ = 0;
+      return true;
+    }
+    free();
+    if (cap == 0) {
+      return true;
+    }
+    T* new_ptr = nullptr;
+    const cudaError_t err = cudaMalloc(reinterpret_cast<void**>(&new_ptr), cap * sizeof(T));
+    if (err != cudaSuccess) {
+      (void)cudaGetLastError();
+      return false;
+    }
+    ptr_ = new_ptr;
+    capacity_ = cap;
+    size_ = 0;
+    return true;
+  }
+
   void zero(cudaStream_t stream = nullptr) {
     if (ptr_ != nullptr && size_ > 0) {
       GSPLAT_CUDA_CHECK(cudaMemsetAsync(ptr_, 0, size_ * sizeof(T), stream));

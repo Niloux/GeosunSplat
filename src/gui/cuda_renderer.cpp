@@ -126,6 +126,29 @@ struct ModelReadScope {
   ModelReadScope& operator=(const ModelReadScope&) = delete;
 };
 
+struct ViewerSnapshotScope {
+  const Trainer* trainer = nullptr;
+  cudaStream_t stream = nullptr;
+  int slot_idx = -1;
+  const Trainer::ViewerSnapshot* snapshot = nullptr;
+
+  ViewerSnapshotScope(const Trainer* tr, cudaStream_t s)
+      : trainer(tr), stream(s) {
+    if (trainer != nullptr) {
+      snapshot = trainer->acquire_viewer_snapshot(slot_idx);
+    }
+  }
+
+  ~ViewerSnapshotScope() {
+    if (trainer != nullptr && slot_idx >= 0) {
+      trainer->release_viewer_snapshot(slot_idx, stream);
+    }
+  }
+
+  ViewerSnapshotScope(const ViewerSnapshotScope&) = delete;
+  ViewerSnapshotScope& operator=(const ViewerSnapshotScope&) = delete;
+};
+
 raster::CameraViewPod makeCameraViewPod(const CameraFrameMeta& meta, int width, int height) {
   raster::CameraViewPod pod{};
   pod.model_id = (meta.model_id == 1) ? uint8_t{1} : uint8_t{5};
@@ -199,20 +222,30 @@ bool CudaViewportRenderer::initialize() {
   if (!viewer_stream_) {
     int least_pri = 0;
     int greatest_pri = 0;
-    cudaError_t err = cudaDeviceGetStreamPriorityRange(&least_pri, &greatest_pri);
-    if (err == cudaSuccess) {
+    cudaError_t err = cudaSuccess;
+    if (cudaDeviceGetStreamPriorityRange(&least_pri, &greatest_pri) == cudaSuccess &&
+        least_pri != greatest_pri) {
       err = cudaStreamCreateWithPriority(&viewer_stream_, cudaStreamNonBlocking, greatest_pri);
-      if (err != cudaSuccess) {
-        (void)cudaGetLastError();
-        err = cudaStreamCreateWithFlags(&viewer_stream_, cudaStreamNonBlocking);
-      }
     } else {
       (void)cudaGetLastError();
       err = cudaStreamCreateWithFlags(&viewer_stream_, cudaStreamNonBlocking);
     }
     if (err != cudaSuccess) {
+      (void)cudaGetLastError();
       viewer_stream_ = nullptr;
       return false;
+    }
+  }
+  if (!ev_gpu_start_) {
+    if (cudaEventCreate(&ev_gpu_start_) != cudaSuccess) {
+      (void)cudaGetLastError();
+      ev_gpu_start_ = nullptr;
+    }
+  }
+  if (!ev_gpu_end_) {
+    if (cudaEventCreate(&ev_gpu_end_) != cudaSuccess) {
+      (void)cudaGetLastError();
+      ev_gpu_end_ = nullptr;
     }
   }
   return true;
@@ -222,15 +255,22 @@ void CudaViewportRenderer::shutdown() {
   if (viewer_stream_) {
     cudaStreamSynchronize(viewer_stream_);
   }
+  if (ev_gpu_start_) {
+    cudaEventDestroy(ev_gpu_start_);
+    ev_gpu_start_ = nullptr;
+  }
+  if (ev_gpu_end_) {
+    cudaEventDestroy(ev_gpu_end_);
+    ev_gpu_end_ = nullptr;
+  }
+  gpu_timing_active_ = false;
+  last_gpu_render_ms_ = 0.0;
   if (d_pc_zbuffer_) {
     cudaFree(d_pc_zbuffer_);
     d_pc_zbuffer_ = nullptr;
     pc_zbuffer_pixels_ = 0;
   }
-  cached_pc_means_cuda_.free();
-  cached_pc_colors_cuda_.free();
-  cached_pc_ptr_ = nullptr;
-  cached_pc_count_ = 0;
+  invalidatePointCloudCache();
 
   raw_rgb_buf_.free();
   corrected_rgb_buf_.free();
@@ -240,6 +280,8 @@ void CudaViewportRenderer::shutdown() {
   bg_rgb_buf_.free();
   render_w_ = 0;
   render_h_ = 0;
+  render_cap_w_ = 0;
+  render_cap_h_ = 0;
 
   arena_.release();
 
@@ -249,36 +291,71 @@ void CudaViewportRenderer::shutdown() {
   }
 }
 
-void CudaViewportRenderer::ensureRenderBuffers(int width, int height) {
-  if (width == render_w_ && height == render_h_) {
-    return;
+void CudaViewportRenderer::invalidatePointCloudCache() noexcept {
+  cached_pc_means_cuda_.free();
+  cached_pc_colors_cuda_.free();
+  cached_pc_ptr_ = nullptr;
+  cached_pc_count_ = 0;
+}
+
+bool CudaViewportRenderer::ensureRenderBuffers(int width, int height) {
+  if (width <= render_cap_w_ && height <= render_cap_h_ && render_cap_w_ > 0 && render_cap_h_ > 0) {
+    render_w_ = width;
+    render_h_ = height;
+    return true;
   }
-  const size_t hw = static_cast<size_t>(width) * static_cast<size_t>(height);
-  raw_rgb_buf_.resize(hw * 3, viewer_stream_);
-  corrected_rgb_buf_.resize(hw * 3, viewer_stream_);
-  alpha_buf_.resize(hw, viewer_stream_);
-  depth_buf_.resize(hw, viewer_stream_);
-  normal_buf_.resize(hw * 3, viewer_stream_);
-  bg_rgb_buf_.resize(hw * 3, viewer_stream_);
+  auto bucket128 = [](const int v) { return ((v + 127) / 128) * 128; };
+  const int alloc_w = std::max(bucket128(width), render_cap_w_);
+  const int alloc_h = std::max(bucket128(height), render_cap_h_);
+  const size_t cap_hw = static_cast<size_t>(alloc_w) * static_cast<size_t>(alloc_h);
+  if (!raw_rgb_buf_.try_reserve_discard(cap_hw * 3) ||
+      !corrected_rgb_buf_.try_reserve_discard(cap_hw * 3) ||
+      !alpha_buf_.try_reserve_discard(cap_hw) ||
+      !depth_buf_.try_reserve_discard(cap_hw) ||
+      !normal_buf_.try_reserve_discard(cap_hw * 3) ||
+      !bg_rgb_buf_.try_reserve_discard(cap_hw * 3)) {
+    raw_rgb_buf_.free();
+    corrected_rgb_buf_.free();
+    alpha_buf_.free();
+    depth_buf_.free();
+    normal_buf_.free();
+    bg_rgb_buf_.free();
+    render_cap_w_ = 0;
+    render_cap_h_ = 0;
+    render_w_ = 0;
+    render_h_ = 0;
+    return false;
+  }
+  raw_rgb_buf_.resize_discard(cap_hw * 3);
+  corrected_rgb_buf_.resize_discard(cap_hw * 3);
+  alpha_buf_.resize_discard(cap_hw);
+  depth_buf_.resize_discard(cap_hw);
+  normal_buf_.resize_discard(cap_hw * 3);
+  bg_rgb_buf_.resize_discard(cap_hw * 3);
+  render_cap_w_ = alloc_w;
+  render_cap_h_ = alloc_h;
   render_w_ = width;
   render_h_ = height;
+  return true;
 }
 
 bool CudaViewportRenderer::ensurePointCloudZBuffer(size_t hw) {
   if (d_pc_zbuffer_ && pc_zbuffer_pixels_ >= hw) {
     return true;
   }
+  const size_t alloc_hw = std::max(hw, pc_zbuffer_pixels_ + pc_zbuffer_pixels_ / 4);
   if (d_pc_zbuffer_) {
     cudaFree(d_pc_zbuffer_);
     d_pc_zbuffer_ = nullptr;
     pc_zbuffer_pixels_ = 0;
   }
-  const cudaError_t err = cudaMalloc(&d_pc_zbuffer_, hw * sizeof(unsigned long long));
+  const cudaError_t err = cudaMalloc(&d_pc_zbuffer_, alloc_hw * sizeof(unsigned long long));
   if (err != cudaSuccess) {
+    (void)cudaGetLastError();
     d_pc_zbuffer_ = nullptr;
     return false;
   }
-  pc_zbuffer_pixels_ = hw;
+  pc_zbuffer_pixels_ = alloc_hw;
   return true;
 }
 
@@ -366,7 +443,12 @@ bool CudaViewportRenderer::renderTrainer(
     int width,
     int height,
     const RenderSettings& settings,
-    std::string& error_out) {
+    std::string& error_out,
+    bool prefer_snapshot,
+    int* out_snapshot_iter) {
+  if (out_snapshot_iter != nullptr) {
+    *out_snapshot_iter = -1;
+  }
   if (!viewer_stream_ && !initialize()) {
     error_out = "初始化 CUDA 视口流失败";
     return false;
@@ -385,26 +467,55 @@ bool CudaViewportRenderer::renderTrainer(
       return false;
     }
   } else {
-    ensureRenderBuffers(width, height);
+    if (!ensureRenderBuffers(width, height)) {
+      error_out = "显存不足，分配视口渲染缓冲失败";
+      return false;
+    }
   }
 
   bool ok = false;
   bool use_corrected_rgb = false;
-  {
+  bool used_snapshot = false;
+  int used_snap_iter = -1;
+  gpu_timing_active_ = false;
+  if (prefer_snapshot) {
+    ViewerSnapshotScope snap_scope(&trainer, viewer_stream_);
+    if (snap_scope.snapshot != nullptr && !snap_scope.snapshot->model.empty()) {
+      used_snap_iter = snap_scope.snapshot->iter;
+      if (ev_gpu_start_ && ev_gpu_end_) {
+        gpu_timing_active_ = (cudaEventRecord(ev_gpu_start_, viewer_stream_) == cudaSuccess);
+      }
+      ok = enqueueSplatModelWork(
+          target, snap_scope.snapshot->model, &snap_scope.snapshot->skybox, nullptr,
+          nav, locked_cam, width, height, settings, use_corrected_rgb, error_out);
+      used_snapshot = true;
+    }
+  }
+  if (!used_snapshot) {
     ModelReadScope read_scope(&trainer, viewer_stream_);
     const GaussianModel& model = trainer.model();
     if (model.empty()) {
       error_out = "模型当前没有高斯点";
       return false;
     }
+    if (ev_gpu_start_ && ev_gpu_end_) {
+      gpu_timing_active_ = (cudaEventRecord(ev_gpu_start_, viewer_stream_) == cudaSuccess);
+    }
     ok = enqueueSplatModelWork(
         target, model, &trainer.skybox(), &trainer,
         nav, locked_cam, width, height, settings, use_corrected_rgb, error_out);
   }
   if (!ok) {
+    gpu_timing_active_ = false;
     return false;
   }
-  return finalizeSplatToTarget(target, width, height, settings, use_corrected_rgb, error_out);
+  if (!finalizeSplatToTarget(target, width, height, settings, use_corrected_rgb, error_out)) {
+    return false;
+  }
+  if (out_snapshot_iter != nullptr && used_snapshot) {
+    *out_snapshot_iter = used_snap_iter;
+  }
+  return true;
 }
 
 bool CudaViewportRenderer::renderStandaloneSplat(
@@ -440,13 +551,21 @@ bool CudaViewportRenderer::renderStandaloneSplat(
       return false;
     }
   } else {
-    ensureRenderBuffers(width, height);
+    if (!ensureRenderBuffers(width, height)) {
+      error_out = "显存不足，分配视口渲染缓冲失败";
+      return false;
+    }
   }
 
   bool use_corrected_rgb = false;
+  gpu_timing_active_ = false;
+  if (ev_gpu_start_ && ev_gpu_end_) {
+    gpu_timing_active_ = (cudaEventRecord(ev_gpu_start_, viewer_stream_) == cudaSuccess);
+  }
   if (!enqueueSplatModelWork(
           target, splat, skybox, nullptr,
           nav, locked_cam, width, height, settings, use_corrected_rgb, error_out)) {
+    gpu_timing_active_ = false;
     return false;
   }
   return finalizeSplatToTarget(target, width, height, settings, use_corrected_rgb, error_out);
@@ -617,13 +736,22 @@ bool CudaViewportRenderer::finalizeSplatToTarget(
     }
   }
 
+  if (gpu_timing_active_ && ev_gpu_end_) {
+    (void)cudaEventRecord(ev_gpu_end_, viewer_stream_);
+  }
   if (!target.uploadFromStaging(viewer_stream_)) {
+    gpu_timing_active_ = false;
+    error_out = "上传 D3D11 视口纹理失败";
     return false;
   }
-  if (const cudaError_t err = cudaStreamSynchronize(viewer_stream_); err != cudaSuccess) {
-    error_out = cudaGetErrorString(err);
-    return false;
+  if (gpu_timing_active_ && ev_gpu_start_ && ev_gpu_end_) {
+    float elapsed_ms = 0.0f;
+    if (cudaEventElapsedTime(&elapsed_ms, ev_gpu_start_, ev_gpu_end_) == cudaSuccess &&
+        std::isfinite(elapsed_ms) && elapsed_ms >= 0.0f) {
+      last_gpu_render_ms_ = static_cast<double>(elapsed_ms);
+    }
   }
+  gpu_timing_active_ = false;
   return true;
 }
 
@@ -665,6 +793,11 @@ bool CudaViewportRenderer::renderPointCloud(
     return false;
   }
 
+  gpu_timing_active_ = false;
+  if (ev_gpu_start_ && ev_gpu_end_) {
+    gpu_timing_active_ = (cudaEventRecord(ev_gpu_start_, viewer_stream_) == cudaSuccess);
+  }
+
   cuda_kernels::launch_point_cloud_splat(
       cached_pc_means_cuda_.data(),
       cached_pc_colors_cuda_.empty() ? nullptr : cached_pc_colors_cuda_.data(),
@@ -684,13 +817,22 @@ bool CudaViewportRenderer::renderPointCloud(
       mapped,
       viewer_stream_);
 
+  if (gpu_timing_active_ && ev_gpu_end_) {
+    (void)cudaEventRecord(ev_gpu_end_, viewer_stream_);
+  }
   if (!target.uploadFromStaging(viewer_stream_)) {
+    gpu_timing_active_ = false;
+    error_out = "上传 D3D11 点云纹理失败";
     return false;
   }
-  if (const cudaError_t err = cudaStreamSynchronize(viewer_stream_); err != cudaSuccess) {
-    error_out = cudaGetErrorString(err);
-    return false;
+  if (gpu_timing_active_ && ev_gpu_start_ && ev_gpu_end_) {
+    float elapsed_ms = 0.0f;
+    if (cudaEventElapsedTime(&elapsed_ms, ev_gpu_start_, ev_gpu_end_) == cudaSuccess &&
+        std::isfinite(elapsed_ms) && elapsed_ms >= 0.0f) {
+      last_gpu_render_ms_ = static_cast<double>(elapsed_ms);
+    }
   }
+  gpu_timing_active_ = false;
   return true;
 }
 
@@ -752,6 +894,12 @@ bool CudaViewportRenderer::renderCameraCompare(
           geosun::TryReadSupervisionChunk(
               pack_in, gt_cam.pack_offset, gt_cam.pack_bytes, cached_chunk, sup_err)) {
         has_cached_chunk = true;
+        out.gt_depth_available =
+            ((cached_chunk.channels & geosun::kPackChannelDepth) != 0) &&
+            cached_chunk.sup_w > 0 && cached_chunk.sup_h > 0 && !cached_chunk.depth_u16.empty();
+        out.gt_normal_available =
+            ((cached_chunk.channels & geosun::kPackChannelNormal) != 0) &&
+            cached_chunk.sup_w > 0 && cached_chunk.sup_h > 0 && !cached_chunk.normal_oct16.empty();
         if ((cached_chunk.channels & geosun::kPackChannelMask) != 0 &&
             !cached_chunk.mask_packed.empty()) {
           const auto mask_host = unpackAndResizeMask(cached_chunk, out.width, out.height);
@@ -887,11 +1035,18 @@ bool CudaViewportRenderer::renderCameraCompare(
   }
 
   const size_t hw = static_cast<size_t>(out.width) * static_cast<size_t>(out.height);
-  ensureRenderBuffers(out.width, out.height);
-  out.render_chw_cuda.resize(hw * 3, viewer_stream_);
-  out.depth_hw_cuda.resize(hw, viewer_stream_);
-  out.normal_chw_cuda.resize(hw * 3, viewer_stream_);
-  out.alpha_hw_cuda.resize(hw, viewer_stream_);
+  if (!ensureRenderBuffers(out.width, out.height) ||
+      !out.render_chw_cuda.try_reserve_discard(hw * 3) ||
+      !out.depth_hw_cuda.try_reserve_discard(hw) ||
+      !out.normal_chw_cuda.try_reserve_discard(hw * 3) ||
+      !out.alpha_hw_cuda.try_reserve_discard(hw)) {
+    error_out = "显存不足，分配对比渲染缓冲失败";
+    return false;
+  }
+  out.render_chw_cuda.resize_discard(hw * 3);
+  out.depth_hw_cuda.resize_discard(hw);
+  out.normal_chw_cuda.resize_discard(hw * 3);
+  out.alpha_hw_cuda.resize_discard(hw);
 
   const float* final_rgb = raw_rgb_buf_.data();
   bool has_model = false;

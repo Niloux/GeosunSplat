@@ -24,6 +24,7 @@
 #include <filesystem>
 #include <fstream>
 #include <numeric>
+#include <random>
 #include <shared_mutex>
 #include <thread>
 #include <vector>
@@ -3824,6 +3825,422 @@ TEST(TrainerEndToEndTest, ZeroVisibleSplatsFrameSkipsDenseFallbackAndPreservesPa
   for (size_t i = 0; i < ls0.size(); ++i) EXPECT_FLOAT_EQ(ls1[i], ls0[i]);
   for (size_t i = 0; i < sh0_0.size(); ++i) EXPECT_FLOAT_EQ(sh0_1[i], sh0_0[i]);
   for (size_t i = 0; i < op0.size(); ++i) EXPECT_FLOAT_EQ(op1[i], op0[i]);
+}
+
+TEST(TrainerEndToEndTest, ConcurrentViewerInteractionPreservesTrainingThroughput) {
+  const int W = 512, H = 512;
+  const int hw = W * H;
+  const int N = 40000;
+
+  std::vector<float> pts(size_t(N) * 3);
+  std::vector<uint8_t> cols(size_t(N) * 3, 140);
+  std::mt19937 rng(42);
+  std::uniform_real_distribution<float> xy(-1.8f, 1.8f);
+  std::uniform_real_distribution<float> z(2.0f, 5.0f);
+  for (int i = 0; i < N; ++i) {
+    pts[size_t(i) * 3 + 0] = xy(rng);
+    pts[size_t(i) * 3 + 1] = xy(rng);
+    pts[size_t(i) * 3 + 2] = z(rng);
+  }
+
+  CameraFrameMeta cam{};
+  cam.uid = 1;
+  cam.camera_id = 1;
+  cam.image_id = 1;
+  cam.width = W;
+  cam.height = H;
+  cam.model_id = 1;
+  cam.fx = 360.0f;
+  cam.fy = 360.0f;
+  cam.cx = 256.0f;
+  cam.cy = 256.0f;
+
+  TrainConfig cfg{};
+  cfg.iterations = 200;
+  cfg.max_cap = N + 1000;
+  cfg.refine_every = 1000;
+  cfg.stop_refine = 1000;
+  cfg.morton_reorder_interval = 1000;
+  cfg.use_skybox = false;
+  cfg.use_mask = false;
+  cfg.use_depth_loss = false;
+  cfg.use_normal_loss = false;
+  cfg.use_exposure_correction = false;
+  cfg.sb_lobes = 0;
+
+  GaussianModel gm;
+  gm.init_from_points(pts, cols, 0, 0.5f);
+  Trainer trainer;
+  ASSERT_TRUE(trainer.init(cfg, OrientedCropBox{}, {cam}, std::move(gm), true).has_value());
+
+  std::vector<float> h_gt(size_t(3) * hw, 0.5f);
+  GpuBuffer<float> d_gt;
+  d_gt.upload(h_gt);
+  FrameBatchGpu batch{};
+  batch.uid = 1;
+  batch.camera_id = 1;
+  batch.width = W;
+  batch.height = H;
+  batch.rgb_chw = d_gt.data();
+
+  // Warmup
+  for (int it = 0; it < 5; ++it) {
+    ASSERT_TRUE(trainer.step_frame(it, 0, batch, trainer.stream()).has_value());
+  }
+  GSPLAT_CUDA_CHECK(cudaStreamSynchronize(trainer.stream()));
+
+  // Baseline: 25 steps without viewer
+  constexpr int kSteps = 25;
+  const auto base_t0 = std::chrono::steady_clock::now();
+  for (int it = 5; it < 5 + kSteps; ++it) {
+    ASSERT_TRUE(trainer.step_frame(it, 0, batch, trainer.stream()).has_value());
+  }
+  GSPLAT_CUDA_CHECK(cudaStreamSynchronize(trainer.stream()));
+  const double base_ms = std::chrono::duration<double, std::milli>(
+                             std::chrono::steady_clock::now() - base_t0)
+                             .count();
+
+  // Concurrent viewer rendering from decoupled async ViewerSnapshot at ~60Hz on a high-priority stream
+  trainer.request_viewer_snapshot();
+  ASSERT_TRUE(trainer.step_frame(5 + kSteps, 0, batch, trainer.stream()).has_value());
+  GSPLAT_CUDA_CHECK(cudaStreamSynchronize(trainer.stream()));
+  ASSERT_TRUE(trainer.has_viewer_snapshot());
+
+  int least_pri = 0;
+  int greatest_pri = 0;
+  cudaStream_t viewer_stream = nullptr;
+  if (cudaDeviceGetStreamPriorityRange(&least_pri, &greatest_pri) == cudaSuccess &&
+      least_pri != greatest_pri) {
+    ASSERT_EQ(cudaStreamCreateWithPriority(&viewer_stream, cudaStreamNonBlocking, greatest_pri), cudaSuccess);
+  } else {
+    ASSERT_EQ(cudaStreamCreateWithFlags(&viewer_stream, cudaStreamNonBlocking), cudaSuccess);
+  }
+  PhaseArena viewer_arena;
+  const int vW = 256, vH = 256;
+  GpuBuffer<float> v_rgb;
+  v_rgb.resize_discard(size_t(3) * vW * vH);
+
+  std::atomic<bool> stop_viewer{false};
+  std::atomic<int> viewer_frames{0};
+  std::vector<double> viewer_lat_ms;
+  std::thread viewer_thread([&]() {
+    raster::CameraViewPod vcam{};
+    vcam.model_id = 1;
+    vcam.width = vW;
+    vcam.height = vH;
+    vcam.fx = 180.0f;
+    vcam.fy = 180.0f;
+    vcam.cx = 128.0f;
+    vcam.cy = 128.0f;
+    vcam.R_w2c[0] = 1.0f;
+    vcam.R_w2c[4] = 1.0f;
+    vcam.R_w2c[8] = 1.0f;
+    vcam.near_plane = 0.05f;
+    vcam.far_plane = 1e4f;
+
+    auto next_tick = std::chrono::steady_clock::now();
+    auto last_snap_req = next_tick;
+    while (!stop_viewer.load(std::memory_order_acquire)) {
+      const auto ft0 = std::chrono::steady_clock::now();
+      if (std::chrono::duration<double>(ft0 - last_snap_req).count() >= 0.10) {
+        trainer.request_viewer_snapshot();
+        last_snap_req = ft0;
+      }
+      int slot_idx = -1;
+      if (const auto* snap = trainer.acquire_viewer_snapshot(slot_idx)) {
+        const auto& mdl = snap->model;
+        raster::GaussianViewPod gpod{};
+        gpod.count = int(mdl.count());
+        gpod.means = mdl.means.data();
+        gpod.quats = mdl.quats.data();
+        gpod.log_scales = mdl.log_scales.data();
+        gpod.logit_opacities = mdl.logit_opacities.data();
+        gpod.sh0 = mdl.sh0.data();
+        gpod.free_mask = mdl.free_mask.data();
+        raster::RasterForwardOut rout{};
+        rout.rgb = v_rgb.data();
+        viewer_arena.reset();
+        (void)raster::rasterize_forward(
+            vcam, gpod, viewer_arena.as_scratch_allocator(), rout, nullptr, viewer_stream);
+        trainer.release_viewer_snapshot(slot_idx, viewer_stream);
+      }
+      GSPLAT_CUDA_CHECK(cudaStreamSynchronize(viewer_stream));
+      const auto ft1 = std::chrono::steady_clock::now();
+      viewer_lat_ms.push_back(std::chrono::duration<double, std::milli>(ft1 - ft0).count());
+      viewer_frames.fetch_add(1, std::memory_order_relaxed);
+      next_tick += std::chrono::milliseconds(16);
+      if (next_tick > ft1) {
+        std::this_thread::sleep_until(next_tick);
+      } else {
+        next_tick = ft1;
+      }
+    }
+  });
+
+  // Let viewer spin up 2 frames before timing
+  while (viewer_frames.load(std::memory_order_relaxed) < 2) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+
+  const auto conc_t0 = std::chrono::steady_clock::now();
+  for (int it = 6 + kSteps; it < 6 + 2 * kSteps; ++it) {
+    ASSERT_TRUE(trainer.step_frame(it, 0, batch, trainer.stream()).has_value());
+  }
+  GSPLAT_CUDA_CHECK(cudaStreamSynchronize(trainer.stream()));
+  const double conc_ms = std::chrono::duration<double, std::milli>(
+                             std::chrono::steady_clock::now() - conc_t0)
+                             .count();
+
+  stop_viewer.store(true, std::memory_order_release);
+  viewer_thread.join();
+  trainer.release_viewer_snapshot_buffers();
+  GSPLAT_CUDA_CHECK(cudaStreamDestroy(viewer_stream));
+
+  ASSERT_FALSE(viewer_lat_ms.empty());
+  std::sort(viewer_lat_ms.begin(), viewer_lat_ms.end());
+  const double p95_ms = viewer_lat_ms[(viewer_lat_ms.size() * 95) / 100];
+  const double slowdown = conc_ms / std::max(base_ms, 1.0);
+  RecordProperty("baseline_ms", std::to_string(base_ms));
+  RecordProperty("concurrent_ms", std::to_string(conc_ms));
+  RecordProperty("slowdown_ratio", std::to_string(slowdown));
+  RecordProperty("viewer_frames", std::to_string(viewer_frames.load()));
+  RecordProperty("viewer_p95_ms", std::to_string(p95_ms));
+  // Preserve BOTH fast training AND responsive 60Hz interactive viewer latency.
+  EXPECT_LT(slowdown, 1.40) << "baseline_ms=" << base_ms
+                            << ", concurrent_ms=" << conc_ms
+                            << ", viewer_frames=" << viewer_frames.load();
+  EXPECT_LT(p95_ms, 16.0) << "viewer p95 latency exceeded 60Hz frame budget: " << p95_ms << " ms";
+}
+
+TEST(TrainerEndToEndTest, ViewerSnapshotAsyncLifecycleAndDoubleBuffer) {
+  const int W = 128, H = 96;
+  const int hw = W * H;
+  const int N = 2048;
+
+  std::vector<float> pts(size_t(N) * 3);
+  std::vector<uint8_t> cols(size_t(N) * 3, 180);
+  std::mt19937 rng(7);
+  std::uniform_real_distribution<float> xy(-1.0f, 1.0f);
+  std::uniform_real_distribution<float> z(2.0f, 5.0f);
+  for (int i = 0; i < N; ++i) {
+    pts[size_t(i) * 3 + 0] = xy(rng);
+    pts[size_t(i) * 3 + 1] = xy(rng);
+    pts[size_t(i) * 3 + 2] = z(rng);
+  }
+
+  CameraFrameMeta cam{};
+  cam.uid = 1;
+  cam.camera_id = 1;
+  cam.image_id = 1;
+  cam.width = W;
+  cam.height = H;
+  cam.model_id = 1;
+  cam.fx = 100.0f;
+  cam.fy = 100.0f;
+  cam.cx = 64.0f;
+  cam.cy = 48.0f;
+
+  TrainConfig cfg{};
+  cfg.iterations = 20;
+  cfg.max_cap = N + 512;
+  cfg.refine_every = 100;
+  cfg.stop_refine = 100;
+  cfg.morton_reorder_interval = 100;
+  cfg.use_skybox = true;
+  cfg.use_mask = false;
+  cfg.use_depth_loss = false;
+  cfg.use_normal_loss = false;
+  cfg.use_exposure_correction = false;
+  cfg.sb_lobes = 2;
+
+  GaussianModel gm;
+  gm.init_from_points(pts, cols, 2, 0.5f);
+  Trainer trainer;
+  ASSERT_TRUE(trainer.init(cfg, OrientedCropBox{}, {cam}, std::move(gm), false).has_value());
+
+  std::vector<float> h_gt(size_t(3) * hw, 0.4f);
+  GpuBuffer<float> d_gt;
+  d_gt.upload(h_gt);
+  FrameBatchGpu batch{};
+  batch.uid = 1;
+  batch.camera_id = 1;
+  batch.width = W;
+  batch.height = H;
+  batch.rgb_chw = d_gt.data();
+
+  // Headless step without request does not allocate snapshot buffers.
+  ASSERT_TRUE(trainer.step_frame(0, 0, batch, trainer.stream()).has_value());
+  GSPLAT_CUDA_CHECK(cudaStreamSynchronize(trainer.stream()));
+  EXPECT_FALSE(trainer.has_viewer_snapshot());
+  EXPECT_EQ(trainer.viewer_snapshot_iter(), -1);
+
+  // Request first snapshot -> published to slot 0 with diffuse-only fields + skybox.
+  trainer.request_viewer_snapshot();
+  ASSERT_TRUE(trainer.step_frame(1, 0, batch, trainer.stream()).has_value());
+  GSPLAT_CUDA_CHECK(cudaStreamSynchronize(trainer.stream()));
+  EXPECT_TRUE(trainer.has_viewer_snapshot());
+  EXPECT_EQ(trainer.viewer_snapshot_iter(), 1);
+
+  int slot0 = -1;
+  const auto* snap0 = trainer.acquire_viewer_snapshot(slot0);
+  ASSERT_NE(snap0, nullptr);
+  EXPECT_GE(slot0, 0);
+  EXPECT_EQ(snap0->iter, 1);
+  EXPECT_EQ(snap0->model.count(), size_t(N));
+  EXPECT_EQ(snap0->model.num_sb_lobes, 0);
+  EXPECT_FALSE(snap0->skybox.locked_closed_black);
+
+  // While viewer holds slot0, trainer publishes the next requested snapshot to the alternate slot
+  // without stalling or overwriting slot0.
+  trainer.request_viewer_snapshot();
+  ASSERT_TRUE(trainer.step_frame(2, 0, batch, trainer.stream()).has_value());
+  GSPLAT_CUDA_CHECK(cudaStreamSynchronize(trainer.stream()));
+  EXPECT_EQ(snap0->iter, 1);
+
+  cudaStream_t reader_stream = nullptr;
+  ASSERT_EQ(cudaStreamCreateWithFlags(&reader_stream, cudaStreamNonBlocking), cudaSuccess);
+  trainer.release_viewer_snapshot(slot0, reader_stream);
+
+  int slot1 = -1;
+  const auto* snap1 = trainer.acquire_viewer_snapshot(slot1);
+  ASSERT_NE(snap1, nullptr);
+  EXPECT_NE(slot1, slot0);
+  EXPECT_EQ(snap1->iter, 2);
+  EXPECT_EQ(snap1->model.count(), size_t(N));
+  trainer.release_viewer_snapshot(slot1, reader_stream);
+  GSPLAT_CUDA_CHECK(cudaStreamSynchronize(reader_stream));
+  GSPLAT_CUDA_CHECK(cudaStreamDestroy(reader_stream));
+
+  // Explicit buffer release frees snapshot VRAM cleanly.
+  trainer.release_viewer_snapshot_buffers();
+  EXPECT_FALSE(trainer.has_viewer_snapshot());
+  EXPECT_EQ(trainer.viewer_snapshot_iter(), -1);
+}
+
+TEST(TrainerEndToEndTest, ViewerSnapshotConcurrentMrnfMortonAndBlockingRelease) {
+  const int W = 96, H = 72;
+  const int hw = W * H;
+  const int N = 1024;
+
+  std::vector<float> pts(size_t(N) * 3);
+  std::vector<uint8_t> cols(size_t(N) * 3, 175);
+  std::mt19937 rng(19);
+  std::uniform_real_distribution<float> xy(-1.0f, 1.0f);
+  std::uniform_real_distribution<float> z(2.0f, 5.0f);
+  for (int i = 0; i < N; ++i) {
+    pts[size_t(i) * 3 + 0] = xy(rng);
+    pts[size_t(i) * 3 + 1] = xy(rng);
+    pts[size_t(i) * 3 + 2] = z(rng);
+  }
+
+  CameraFrameMeta cam{};
+  cam.uid = 1;
+  cam.camera_id = 1;
+  cam.image_id = 1;
+  cam.width = W;
+  cam.height = H;
+  cam.model_id = 1;
+  cam.fx = 80.0f;
+  cam.fy = 80.0f;
+  cam.cx = 48.0f;
+  cam.cy = 36.0f;
+
+  TrainConfig cfg{};
+  cfg.iterations = 24;
+  cfg.max_cap = N * 4;
+  cfg.refine_every = 3;
+  cfg.grow_until_iter = 18;
+  cfg.stop_refine = 20;
+  cfg.morton_reorder_interval = 6;
+  cfg.use_skybox = true;
+  cfg.use_mask = false;
+  cfg.use_depth_loss = false;
+  cfg.use_normal_loss = false;
+  cfg.use_exposure_correction = false;
+  cfg.sb_lobes = 0;
+
+  GaussianModel gm;
+  gm.init_from_points(pts, cols, 0, 0.5f);
+  Trainer trainer;
+  ASSERT_TRUE(trainer.init(cfg, OrientedCropBox{}, {cam}, std::move(gm), false).has_value());
+
+  std::vector<float> h_gt(size_t(3) * hw, 0.45f);
+  GpuBuffer<float> d_gt;
+  d_gt.upload(h_gt);
+  FrameBatchGpu batch{};
+  batch.uid = 1;
+  batch.camera_id = 1;
+  batch.width = W;
+  batch.height = H;
+  batch.rgb_chw = d_gt.data();
+
+  cudaStream_t viewer_stream = nullptr;
+  ASSERT_EQ(cudaStreamCreateWithFlags(&viewer_stream, cudaStreamNonBlocking), cudaSuccess);
+  GpuBuffer<float> scratch_means;
+  scratch_means.reserve(size_t(cfg.max_cap) * 3);
+
+  std::atomic<bool> stop_reader{false};
+  std::atomic<int> reader_reads{0};
+  std::atomic<bool> reader_bad_count{false};
+
+  std::thread reader([&]() {
+    while (!stop_reader.load(std::memory_order_acquire)) {
+      int slot = -1;
+      if (const auto* snap = trainer.acquire_viewer_snapshot(slot)) {
+        const size_t cnt = snap->model.count();
+        if (cnt == 0 || cnt > size_t(cfg.max_cap)) {
+          reader_bad_count.store(true, std::memory_order_release);
+        } else {
+          // Async D2D read WITHOUT host sync before release to exercise read_done CUDA event tracking.
+          (void)cudaMemcpyAsync(
+              scratch_means.data(), snap->model.means.data(),
+              cnt * 3 * sizeof(float), cudaMemcpyDeviceToDevice, viewer_stream);
+          reader_reads.fetch_add(1, std::memory_order_relaxed);
+        }
+        trainer.release_viewer_snapshot(slot, viewer_stream);
+      }
+      std::this_thread::yield();
+    }
+  });
+
+  for (int it = 0; it < cfg.iterations; ++it) {
+    if (it % 2 == 0) {
+      trainer.request_viewer_snapshot();
+    }
+    auto res = trainer.step_frame(it, 0, batch, trainer.stream());
+    ASSERT_TRUE(res.has_value()) << res.error();
+  }
+  GSPLAT_CUDA_CHECK(cudaStreamSynchronize(trainer.stream()));
+
+  stop_reader.store(true, std::memory_order_release);
+  reader.join();
+  GSPLAT_CUDA_CHECK(cudaStreamSynchronize(viewer_stream));
+  EXPECT_FALSE(reader_bad_count.load());
+  EXPECT_GT(reader_reads.load(), 0);
+
+  // Verify release_viewer_snapshot_buffers() waits cleanly for an active reader holding a slot,
+  // and that stream 0 (nullptr) release works without error.
+  trainer.request_viewer_snapshot();
+  ASSERT_TRUE(trainer.step_frame(cfg.iterations, 0, batch, trainer.stream()).has_value());
+  GSPLAT_CUDA_CHECK(cudaStreamSynchronize(trainer.stream()));
+  ASSERT_TRUE(trainer.has_viewer_snapshot());
+
+  int held_slot = -1;
+  const auto* held_snap = trainer.acquire_viewer_snapshot(held_slot);
+  ASSERT_NE(held_snap, nullptr);
+  std::atomic<bool> holder_released{false};
+  std::thread delayed_release([&]() {
+    std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    holder_released.store(true, std::memory_order_release);
+    trainer.release_viewer_snapshot(held_slot, nullptr);  // stream 0
+  });
+  trainer.release_viewer_snapshot_buffers();
+  EXPECT_TRUE(holder_released.load(std::memory_order_acquire));
+  delayed_release.join();
+  EXPECT_FALSE(trainer.has_viewer_snapshot());
+  EXPECT_EQ(trainer.viewer_snapshot_iter(), -1);
+
+  GSPLAT_CUDA_CHECK(cudaStreamDestroy(viewer_stream));
 }
 
 }  // namespace

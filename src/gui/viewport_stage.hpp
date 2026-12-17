@@ -5,6 +5,11 @@ namespace geosun::splat::gui {
 
 struct GuiAppContext;
 
-void draw_center_stage(GuiAppContext& ctx, float body_y, float body_h, float cur_sidebar_w);
+void draw_center_stage(
+    GuiAppContext& ctx,
+    float center_x,
+    float body_y,
+    float center_w,
+    float body_h);
 
 }  // namespace geosun::splat::gui

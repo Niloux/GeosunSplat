@@ -3,6 +3,7 @@
 #include "app/cli_parser.hpp"
 #include "app/headless_run_coordinator.hpp"
 #include "app/runtime_context.hpp"
+#include "app/training_session.hpp"
 #include "io/scene_bundle.h"
 #include "io/scene_policy.hpp"
 #include "model/train_config.hpp"
@@ -15,6 +16,7 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace geosun::splat::app {
@@ -284,6 +286,41 @@ TEST(RuntimeContextTest, Win32CancelEventStopCoordination) {
   HeadlessRunCoordinator coord("");
   EXPECT_FALSE(coord.interrupted());
 #endif
+}
+
+TEST(TrainingSessionTest, UnsupportedFileRejectedAndFailedDatasetDoesNotLeaveStalePath) {
+  TrainingSession session;
+  std::string err;
+
+  // Unsupported extension must fail immediately without entering loading state.
+  EXPECT_FALSE(session.startLoadStandaloneFileAsync(std::filesystem::path("notes.txt"), err));
+  EXPECT_FALSE(err.empty());
+  EXPECT_FALSE(session.isLoading());
+  EXPECT_EQ(session.stats().state, SessionState::Idle);
+
+  // Loading an invalid dataset directory must fail cleanly and NOT leave dataPath() populated.
+  const auto bad_dir = std::filesystem::temp_directory_path() / "gsplat_nonexistent_bad_dataset_dir";
+  std::error_code ec;
+  std::filesystem::remove_all(bad_dir, ec);
+  err.clear();
+  ASSERT_TRUE(session.startLoadDatasetAsync(bad_dir, err, true)) << err;
+  LoadCompletion done;
+  for (int i = 0; i < 200; ++i) {
+    done = session.consumeCompletedLoad();
+    if (done.completed) break;
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  ASSERT_TRUE(done.completed);
+  EXPECT_FALSE(done.success);
+  EXPECT_TRUE(session.dataPath().empty());
+  EXPECT_EQ(session.stats().state, SessionState::Failed);
+
+  // Monotonic log counter tracks total emitted entries even after pollUpdates drains logs.
+  session.clearLogs();
+  EXPECT_EQ(session.totalLogCount(), 0u);
+  geosun::splat::log::warn("TrainingSessionTest monotonic log probe");
+  session.pollUpdates(0.016);
+  EXPECT_GE(session.totalLogCount(), 1u);
 }
 
 }  // namespace

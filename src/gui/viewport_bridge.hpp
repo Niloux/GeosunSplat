@@ -16,6 +16,7 @@ namespace geosun::splat::gui {
 class ViewportBridge {
  public:
   void syncFromSession(const app::TrainingSession& session);
+  void clearCameras() noexcept { cameras_.clear(); }
   void syncRenderSettingsFromConfig(
       const TrainConfig& cfg,
       bool locked_closed_black,
@@ -24,7 +25,8 @@ class ViewportBridge {
       app::TrainingSession& session,
       NavCamera& nav,
       RenderSettings& settings) const;
-  void reframeContent(app::TrainingSession& session, NavCamera& nav) const;
+  void reframeContent(app::TrainingSession& session, NavCamera& nav,
+                      cudaStream_t read_stream = nullptr) const;
   bool usesStandaloneWorldUp(const app::TrainingSession& session) const noexcept;
   glm::vec3 standaloneWorldUp() const noexcept { return standalone_world_up_; }
   void setStandaloneWorldUp(const glm::vec3& up, NavCamera& nav);
@@ -39,7 +41,9 @@ class ViewportBridge {
       int width,
       int height,
       const RenderSettings& settings,
-      std::string& error_out) const;
+      std::string& error_out,
+      bool prefer_snapshot = false,
+      int* out_snapshot_iter = nullptr) const;
 
   bool saveScreenshotPng(
       const CudaD3D11Texture& tex,

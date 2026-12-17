@@ -7,6 +7,8 @@ find_package(glm CONFIG REQUIRED)
 add_library(gsplat_gui STATIC
     app_context.hpp
     app_context.cpp
+    command_palette.hpp
+    command_palette.cpp
     cuda_renderer.hpp
     cuda_renderer.cpp
     cuda_renderer_kernels.cu
@@ -20,20 +22,24 @@ add_library(gsplat_gui STATIC
     gui_helpers.cpp
     image_compare.hpp
     image_compare.cpp
-    log_drawer.hpp
-    log_drawer.cpp
     nav_camera.hpp
     nav_camera.cpp
+    outliner_panel.hpp
+    outliner_panel.cpp
     params_panel.hpp
     params_panel.cpp
     sidebar_panel.hpp
     sidebar_panel.cpp
     status_bar.hpp
     status_bar.cpp
+    telemetry_dock.hpp
+    telemetry_dock.cpp
     theme.hpp
     theme.cpp
     title_bar.hpp
     title_bar.cpp
+    toast_overlay.hpp
+    toast_overlay.cpp
     ui_state.hpp
     ui_state.cpp
     viewport_bridge.hpp

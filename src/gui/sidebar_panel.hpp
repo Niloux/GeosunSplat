@@ -9,7 +9,7 @@ void draw_sidebar_panel(
     GuiAppContext& ctx,
     float body_y,
     float body_h,
-    float cur_sidebar_w,
-    float target_sidebar_w);
+    float cur_right_w,
+    float target_right_w);
 
 }  // namespace geosun::splat::gui

@@ -54,10 +54,18 @@ class CudaD3D11Texture {
   int textureWidth() const noexcept { return tex_width_; }
   int textureHeight() const noexcept { return tex_height_; }
   float uvMaxX() const noexcept {
-    return (tex_width_ > 0) ? (static_cast<float>(width_) / static_cast<float>(tex_width_)) : 1.0f;
+    if (tex_width_ <= 0) return 1.0f;
+    if (width_ < tex_width_ && width_ > 1) {
+      return (static_cast<float>(width_) - 0.5f) / static_cast<float>(tex_width_);
+    }
+    return static_cast<float>(width_) / static_cast<float>(tex_width_);
   }
   float uvMaxY() const noexcept {
-    return (tex_height_ > 0) ? (static_cast<float>(height_) / static_cast<float>(tex_height_)) : 1.0f;
+    if (tex_height_ <= 0) return 1.0f;
+    if (height_ < tex_height_ && height_ > 1) {
+      return (static_cast<float>(height_) - 0.5f) / static_cast<float>(tex_height_);
+    }
+    return static_cast<float>(height_) / static_cast<float>(tex_height_);
   }
   uint64_t allocationCount() const noexcept { return alloc_count_; }
   bool valid() const noexcept { return srv_ != nullptr && width_ > 0 && height_ > 0; }
@@ -70,17 +78,16 @@ class CudaD3D11Texture {
   uint64_t alloc_count_ = 0;
   Microsoft::WRL::ComPtr<ID3D11Texture2D> texture_;
   Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> srv_;
-  Microsoft::WRL::ComPtr<ID3D11DeviceContext> fallback_ctx_;
-  cudaGraphicsResource_t cuda_res_ = nullptr;
+  Microsoft::WRL::ComPtr<ID3D11DeviceContext> d3d_ctx_;
   uchar4* d_staging_ = nullptr;
-  uchar4* h_fallback_ = nullptr;
+  uchar4* h_pinned_ = nullptr;
   size_t staging_pixels_ = 0;
-  bool registered_ = false;
 };
 
 class D3D11Host {
  public:
   using DropCallback = std::function<void(const std::vector<std::filesystem::path>&)>;
+  using PreFrameCallback = std::function<void(float dpi_scale)>;
   using FrameCallback = std::function<void(float dt_seconds, float dpi_scale)>;
   using MinimizedTickCallback = std::function<void(float dt_seconds)>;
   using CloseCheckCallback = std::function<bool()>;
@@ -96,6 +103,7 @@ class D3D11Host {
   int run(const FrameCallback& on_frame);
 
   void setDropCallback(DropCallback cb) { on_drop_ = std::move(cb); }
+  void setPreFrameCallback(PreFrameCallback cb) { on_pre_frame_ = std::move(cb); }
   void setMinimizedTickCallback(MinimizedTickCallback cb) { on_minimized_tick_ = std::move(cb); }
   void setCloseCheckCallback(CloseCheckCallback cb) { on_close_check_ = std::move(cb); }
   void requestClose();
@@ -130,9 +138,14 @@ class D3D11Host {
   void createRenderTarget();
   void cleanupRenderTarget();
   void resizeSwapChain(UINT width, UINT height);
+  void captureWindowPlacement() noexcept;
 
   HWND hwnd_ = nullptr;
   WNDCLASSEXW wc_{};
+  bool class_registered_ = false;
+  int cached_restored_w_ = 0;
+  int cached_restored_h_ = 0;
+  bool cached_maximized_ = false;
   Microsoft::WRL::ComPtr<ID3D11Device> device_;
   Microsoft::WRL::ComPtr<ID3D11DeviceContext> context_;
   Microsoft::WRL::ComPtr<IDXGISwapChain> swap_chain_;
@@ -148,6 +161,7 @@ class D3D11Host {
   bool imgui_initialized_ = false;
 
   DropCallback on_drop_;
+  PreFrameCallback on_pre_frame_;
   MinimizedTickCallback on_minimized_tick_;
   CloseCheckCallback on_close_check_;
 

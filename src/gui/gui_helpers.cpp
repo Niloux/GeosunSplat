@@ -155,7 +155,9 @@ namespace geosun::splat::gui {
             if (only_val && !cams[i].is_val)
                 continue;
             ++total_pool;
-            if (filter_buf && filter_buf[0] != '\0' && !containsCaseInsensitive(cams[i].name, filter_buf))
+            if (filter_buf && filter_buf[0] != '\0' &&
+                !containsCaseInsensitive(cams[i].name, filter_buf) &&
+                !containsCaseInsensitive(std::to_string(i), filter_buf))
                 continue;
             hits.push_back(i);
         }

@@ -11,6 +11,7 @@
 #include "model/types.hpp"
 
 #include <atomic>
+#include <condition_variable>
 #include <deque>
 #include <filesystem>
 #include <memory>
@@ -42,11 +43,32 @@ struct EvalResultSummary {
   int num_views = 0;
 };
 
+struct EvalHistoryPoint {
+  float iter = 0.0f;
+  float psnr = 0.0f;
+  float ssim = 0.0f;
+  float l1 = 0.0f;
+};
+
+struct ScenePolicySummary {
+  bool has_bundle = false;
+  bool has_masks = false;
+  bool has_depths = false;
+  bool has_normals = false;
+  bool has_supervision_pack = false;
+  bool has_rolling_shutter = false;
+  bool locked_closed_black = false;
+  bool cropbox_enabled = false;
+  float cropbox_size[3] = {0.0f, 0.0f, 0.0f};
+  int64_t initial_points = 0;
+};
+
 struct ExportStatus {
   bool active = false;
   float progress = 0.0f;
   std::string label;
   std::string last_message;
+  std::filesystem::path last_path;
   bool last_error = false;
 };
 
@@ -173,16 +195,26 @@ class TrainingSession {
 
   int trainCameraCount() const noexcept { return train_cam_count_; }
   int valCameraCount() const noexcept { return val_cam_count_; }
+  void refreshCameraCounts();
   const OrientedCropBox& cropbox() const noexcept { return cropbox_; }
   bool lockedClosedBlack() const noexcept { return locked_closed_black_; }
 
   TrainingStats stats() const;
   ModelSummary modelSummary() const;
+  const ScenePolicySummary& policySummary() const noexcept { return policy_summary_; }
   void clearError();
   const std::vector<float>& lossIters() const noexcept { return loss_iters_; }
   const std::vector<float>& lossValues() const noexcept { return loss_values_; }
   const std::vector<float>& lossEmaValues() const noexcept { return loss_ema_values_; }
+  const std::vector<float>& photoLossValues() const noexcept { return photo_loss_values_; }
+  const std::vector<float>& depthLossValues() const noexcept { return depth_loss_values_; }
+  const std::vector<float>& normalLossValues() const noexcept { return normal_loss_values_; }
+  const std::vector<float>& distortionLossValues() const noexcept { return distortion_loss_values_; }
+  const std::vector<float>& regLossValues() const noexcept { return reg_loss_values_; }
+  const std::vector<float>& splatCountValues() const noexcept { return splat_count_values_; }
+  const std::vector<EvalHistoryPoint>& evalHistory() const noexcept { return eval_history_; }
   const std::deque<log::Entry>& logs() const noexcept { return log_lines_; }
+  uint64_t totalLogCount() const noexcept { return total_log_count_; }
   void clearLogs();
   bool consumeTrainingRenderDirty() noexcept { return training_render_dirty_.exchange(false); }
 
@@ -200,6 +232,12 @@ class TrainingSession {
     TrainConfig policy_config;
     OrientedCropBox cropbox{};
     bool locked_closed_black = false;
+    bool has_bundle = false;
+    bool has_masks = false;
+    bool has_depths = false;
+    bool has_normals = false;
+    bool has_supervision_pack = false;
+    bool has_rolling_shutter = false;
     std::filesystem::path supervision_pack_path;
     std::vector<CameraFrameMeta> frames;
     std::vector<float> points_xyz;
@@ -240,6 +278,7 @@ class TrainingSession {
   TrainConfig policy_defaults_{};
   OrientedCropBox cropbox_{};
   bool locked_closed_black_ = false;
+  ScenePolicySummary policy_summary_{};
 
   std::filesystem::path data_path_;
   std::filesystem::path output_path_;
@@ -279,10 +318,17 @@ class TrainingSession {
   std::atomic<bool> has_unexported_result_{false};
 
   mutable std::mutex state_mutex_;
+  std::condition_variable pause_cv_;
+  bool train_loop_paused_ = false;
   SessionState state_ = SessionState::Idle;
   int current_iter_ = 0;
   int total_iters_ = 0;
   float last_loss_ = 0.0f;
+  float last_photo_loss_ = 0.0f;
+  float last_depth_loss_ = 0.0f;
+  float last_normal_loss_ = 0.0f;
+  float last_distortion_loss_ = 0.0f;
+  float last_reg_loss_ = 0.0f;
   int64_t active_splats_ = 0;
   int cached_sb_lobes_ = 0;
   bool cached_has_skybox_ = false;
@@ -292,14 +338,23 @@ class TrainingSession {
   std::deque<std::pair<double, int>> speed_samples_;
   double recent_iters_per_sec_ = 0.0;
   std::optional<EvalResultSummary> last_eval_;
+  std::vector<EvalHistoryPoint> pending_eval_points_;
 
   int last_recorded_iter_ = -1;
   std::vector<float> loss_iters_;
   std::vector<float> loss_values_;
   std::vector<float> loss_ema_values_;
+  std::vector<float> photo_loss_values_;
+  std::vector<float> depth_loss_values_;
+  std::vector<float> normal_loss_values_;
+  std::vector<float> distortion_loss_values_;
+  std::vector<float> reg_loss_values_;
+  std::vector<float> splat_count_values_;
+  std::vector<EvalHistoryPoint> eval_history_;
   std::atomic<bool> training_render_dirty_{false};
 
   uint64_t last_log_gen_ = 0;
+  uint64_t total_log_count_ = 0;
   std::deque<log::Entry> log_lines_;
   static constexpr size_t kMaxLogLines = 1500;
 };

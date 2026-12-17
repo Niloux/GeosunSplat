@@ -96,21 +96,21 @@ namespace geosun::splat::gui::theme {
         style = ImGuiStyle();
 
         style.WindowPadding = ImVec2(12.0f, 10.0f);
-        style.FramePadding = ImVec2(10.0f, 6.0f);
+        style.FramePadding = ImVec2(9.0f, 5.5f);
         style.CellPadding = ImVec2(6.0f, 4.0f);
         style.ItemSpacing = ImVec2(8.0f, 7.0f);
         style.ItemInnerSpacing = ImVec2(6.0f, 4.0f);
         style.IndentSpacing = 14.0f;
-        style.ScrollbarSize = 7.0f;
+        style.ScrollbarSize = 6.5f;
         style.GrabMinSize = 12.0f;
 
         style.WindowRounding = 0.0f;
-        style.ChildRounding = 8.0f;
-        style.FrameRounding = 6.0f;
-        style.PopupRounding = 8.0f;
-        style.ScrollbarRounding = 6.0f;
+        style.ChildRounding = 6.0f;
+        style.FrameRounding = 5.0f;
+        style.PopupRounding = 6.0f;
+        style.ScrollbarRounding = 5.0f;
         style.GrabRounding = 4.0f;
-        style.TabRounding = 6.0f;
+        style.TabRounding = 5.0f;
 
         style.WindowBorderSize = 0.0f;
         style.ChildBorderSize = 0.0f;
@@ -142,12 +142,12 @@ namespace geosun::splat::gui::theme {
         c[ImGuiCol_ScrollbarGrabActive] = colors::kAccent;
 
         c[ImGuiCol_CheckMark] = colors::kAccent;
-        c[ImGuiCol_SliderGrab] = ImVec4(0.46f, 0.51f, 0.60f, 0.85f);
+        c[ImGuiCol_SliderGrab] = ImVec4(0.45f, 0.48f, 0.52f, 0.85f);
         c[ImGuiCol_SliderGrabActive] = colors::kAccent;
 
         c[ImGuiCol_Button] = colors::kBgInteractive;
         c[ImGuiCol_ButtonHovered] = colors::kBgInteractiveHover;
-        c[ImGuiCol_ButtonActive] = ImVec4(0.21f, 0.24f, 0.29f, 1.0f);
+        c[ImGuiCol_ButtonActive] = ImVec4(0.22f, 0.24f, 0.27f, 1.0f);
 
         c[ImGuiCol_Header] = colors::kBgElevated;
         c[ImGuiCol_HeaderHovered] = colors::kBgInteractive;
@@ -169,7 +169,7 @@ namespace geosun::splat::gui::theme {
         c[ImGuiCol_PlotHistogram] = colors::kAccent;
         c[ImGuiCol_TextSelectedBg] = colors::kAccentMuted;
         c[ImGuiCol_NavHighlight] = colors::kAccentBorder;
-        c[ImGuiCol_ModalWindowDimBg] = ImVec4(0.02f, 0.025f, 0.035f, 0.70f);
+        c[ImGuiCol_ModalWindowDimBg] = ImVec4(0.02f, 0.022f, 0.026f, 0.68f);
 
         ImPlotStyle& pstyle = ImPlot::GetStyle();
         pstyle.PlotPadding = ImVec2(4.0f, 6.0f);
@@ -569,23 +569,99 @@ namespace geosun::splat::gui::theme {
             dl->AddLine(ImVec2(c.x, c.y + r * 0.40f), ImVec2(c.x, c.y + r * 0.92f), col, t);
             break;
         }
+        case IconType::Sun: {
+            dl->AddCircle(c, r * 0.42f, col, 16, t);
+            for (int k = 0; k < 8; ++k) {
+                const float a = static_cast<float>(k) * 0.78539816f;
+                const float ca = std::cos(a);
+                const float sa = std::sin(a);
+                dl->AddLine(ImVec2(c.x + ca * r * 0.64f, c.y + sa * r * 0.64f),
+                            ImVec2(c.x + ca * r * 0.92f, c.y + sa * r * 0.92f), col, t);
+            }
+            break;
+        }
+        case IconType::Sparkles: {
+            dl->AddCircleFilled(ImVec2(c.x - r * 0.46f, c.y - r * 0.36f), r * 0.22f, col, 10);
+            dl->AddCircleFilled(ImVec2(c.x + r * 0.46f, c.y - r * 0.26f), r * 0.28f, col, 12);
+            dl->AddCircleFilled(ImVec2(c.x - r * 0.02f, c.y + r * 0.46f), r * 0.32f, col, 12);
+            break;
+        }
+        case IconType::Chart: {
+            const ImVec2 pts[4] = {
+                {c.x - r * 0.85f, c.y + r * 0.55f},
+                {c.x - r * 0.25f, c.y - r * 0.12f},
+                {c.x + r * 0.22f, c.y + r * 0.22f},
+                {c.x + r * 0.85f, c.y - r * 0.62f},
+            };
+            dl->AddPolyline(pts, 4, col, 0, t);
+            break;
+        }
+        case IconType::Shield: {
+            const ImVec2 hex[6] = {
+                {c.x, c.y - r * 0.90f},
+                {c.x + r * 0.80f, c.y - r * 0.45f},
+                {c.x + r * 0.80f, c.y + r * 0.45f},
+                {c.x, c.y + r * 0.90f},
+                {c.x - r * 0.80f, c.y + r * 0.45f},
+                {c.x - r * 0.80f, c.y - r * 0.45f},
+            };
+            dl->AddPolyline(hex, 6, col, ImDrawFlags_Closed, t);
+            dl->AddLine(ImVec2(c.x, c.y), ImVec2(c.x, c.y + r * 0.88f), col, t);
+            break;
+        }
+        case IconType::Command: {
+            const float d = r * 0.34f;
+            const float cr = r * 0.26f;
+            dl->AddRect(ImVec2(c.x - d, c.y - d), ImVec2(c.x + d, c.y + d), col, 0.0f, 0, t);
+            dl->AddCircle(ImVec2(c.x - d - cr * 0.6f, c.y - d - cr * 0.6f), cr, col, 12, t);
+            dl->AddCircle(ImVec2(c.x + d + cr * 0.6f, c.y - d - cr * 0.6f), cr, col, 12, t);
+            dl->AddCircle(ImVec2(c.x - d - cr * 0.6f, c.y + d + cr * 0.6f), cr, col, 12, t);
+            dl->AddCircle(ImVec2(c.x + d + cr * 0.6f, c.y + d + cr * 0.6f), cr, col, 12, t);
+            break;
+        }
+        case IconType::Zen: {
+            const float arm = r * 0.42f;
+            dl->AddLine(ImVec2(c.x - r * 0.82f, c.y - r * 0.82f), ImVec2(c.x - r * 0.82f + arm, c.y - r * 0.82f), col, t);
+            dl->AddLine(ImVec2(c.x - r * 0.82f, c.y - r * 0.82f), ImVec2(c.x - r * 0.82f, c.y - r * 0.82f + arm), col, t);
+            dl->AddLine(ImVec2(c.x + r * 0.82f, c.y - r * 0.82f), ImVec2(c.x + r * 0.82f - arm, c.y - r * 0.82f), col, t);
+            dl->AddLine(ImVec2(c.x + r * 0.82f, c.y - r * 0.82f), ImVec2(c.x + r * 0.82f, c.y - r * 0.82f + arm), col, t);
+            dl->AddLine(ImVec2(c.x - r * 0.82f, c.y + r * 0.82f), ImVec2(c.x - r * 0.82f + arm, c.y + r * 0.82f), col, t);
+            dl->AddLine(ImVec2(c.x - r * 0.82f, c.y + r * 0.82f), ImVec2(c.x - r * 0.82f, c.y + r * 0.82f - arm), col, t);
+            dl->AddLine(ImVec2(c.x + r * 0.82f, c.y + r * 0.82f), ImVec2(c.x + r * 0.82f - arm, c.y + r * 0.82f), col, t);
+            dl->AddLine(ImVec2(c.x + r * 0.82f, c.y + r * 0.82f), ImVec2(c.x + r * 0.82f, c.y + r * 0.82f - arm), col, t);
+            break;
+        }
+        case IconType::Cpu: {
+            const float b = r * 0.55f;
+            dl->AddRect(ImVec2(c.x - b, c.y - b), ImVec2(c.x + b, c.y + b), col, 2.0f, 0, t);
+            dl->AddRectFilled(ImVec2(c.x - b * 0.38f, c.y - b * 0.38f), ImVec2(c.x + b * 0.38f, c.y + b * 0.38f), col, 1.0f);
+            dl->AddLine(ImVec2(c.x - b * 0.4f, c.y - r * 0.88f), ImVec2(c.x - b * 0.4f, c.y - b), col, t);
+            dl->AddLine(ImVec2(c.x + b * 0.4f, c.y - r * 0.88f), ImVec2(c.x + b * 0.4f, c.y - b), col, t);
+            dl->AddLine(ImVec2(c.x - b * 0.4f, c.y + b), ImVec2(c.x - b * 0.4f, c.y + r * 0.88f), col, t);
+            dl->AddLine(ImVec2(c.x + b * 0.4f, c.y + b), ImVec2(c.x + b * 0.4f, c.y + r * 0.88f), col, t);
+            dl->AddLine(ImVec2(c.x - r * 0.88f, c.y), ImVec2(c.x - b, c.y), col, t);
+            dl->AddLine(ImVec2(c.x + b, c.y), ImVec2(c.x + r * 0.88f, c.y), col, t);
+            break;
+        }
         }
     }
 
     void drawBrandLogo(ImDrawList* dl, const ImVec2 c, const float size) {
         if (!dl)
             return;
-        const float r = size * 0.45f;
-        const ImVec2 top(c.x, c.y - r);
-        const ImVec2 right(c.x + r * 0.92f, c.y + r * 0.58f);
-        const ImVec2 left(c.x - r * 0.92f, c.y + r * 0.58f);
-        const ImVec2 inner(c.x, c.y + r * 0.10f);
-
-        // Faceted optical prism emblem
-        dl->AddTriangleFilled(top, right, inner, colors::u32(colors::kAccent));
-        dl->AddTriangleFilled(top, inner, left, colors::u32(colors::kAccentHover));
-        dl->AddTriangleFilled(left, inner, right, colors::u32(ImVec4(0.16f, 0.35f, 0.72f, 1.0f)));
-        dl->AddCircleFilled(inner, r * 0.22f, IM_COL32(240, 244, 250, 235), 14);
+        const float r = size * 0.46f;
+        const float t = std::max(1.5f, size * 0.088f);
+        const ImVec2 hex[6] = {
+            {c.x, c.y - r},
+            {c.x + r * 0.866f, c.y - r * 0.5f},
+            {c.x + r * 0.866f, c.y + r * 0.5f},
+            {c.x, c.y + r},
+            {c.x - r * 0.866f, c.y + r * 0.5f},
+            {c.x - r * 0.866f, c.y - r * 0.5f},
+        };
+        dl->AddConvexPolyFilled(hex, 6, colors::u32(colors::kAccentMuted));
+        dl->AddPolyline(hex, 6, colors::u32(colors::kAccent), ImDrawFlags_Closed, t);
+        dl->AddCircleFilled(c, r * 0.28f, colors::u32(colors::kTextPrimary), 16);
     }
 
     void drawFloatingShadow(ImDrawList* dl, const ImVec2 rmin, const ImVec2 rmax, const float rounding, const float dpi_scale) {
@@ -593,7 +669,7 @@ namespace geosun::splat::gui::theme {
             return;
         for (int i = 3; i >= 1; --i) {
             const float spread = static_cast<float>(i) * 2.5f * dpi_scale;
-            const int alpha = 28 - i * 6;
+            const int alpha = 30 - i * 7;
             dl->AddRectFilled(
                 ImVec2(rmin.x - spread * 0.5f, rmin.y - spread * 0.25f + static_cast<float>(i) * 1.5f * dpi_scale),
                 ImVec2(rmax.x + spread * 0.5f, rmax.y + spread * 0.85f + static_cast<float>(i) * 1.5f * dpi_scale),
@@ -601,6 +677,12 @@ namespace geosun::splat::gui::theme {
                 rounding + spread * 0.4f);
         }
         dl->AddRect(rmin, rmax, colors::u32(colors::kBorderStrong), rounding, 0, 1.0f);
+        if (rmax.x - rmin.x > rounding * 2.0f + 4.0f) {
+            dl->AddLine(
+                ImVec2(rmin.x + rounding, rmin.y + 1.0f),
+                ImVec2(rmax.x - rounding, rmin.y + 1.0f),
+                colors::u32(colors::kHighlightTop), 1.0f);
+        }
     }
 
     void drawSpinner(ImDrawList* dl, const ImVec2 c, const float radius, const float thickness, const double time_sec, const ImU32 col) {
@@ -618,16 +700,32 @@ namespace geosun::splat::gui::theme {
         ImGui::PushStyleColor(ImGuiCol_Button, colors::kAccent);
         ImGui::PushStyleColor(ImGuiCol_ButtonHovered, colors::kAccentHover);
         ImGui::PushStyleColor(ImGuiCol_ButtonActive, colors::kAccentActive);
+        ImGui::PushStyleColor(ImGuiCol_Text, colors::kAccentFg);
+    }
+
+    void pushRestrainedCtaColors() {
+        ImGui::PushStyleColor(ImGuiCol_Button, colors::kBgInteractive);
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, colors::kBgInteractiveHover);
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive, colors::kBgSegmentActive);
+        ImGui::PushStyleColor(ImGuiCol_Border, colors::kAccentBorder);
+        ImGui::PushStyleColor(ImGuiCol_Text, colors::kTextPrimary);
+        ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 1.0f);
     }
 
     void pushDangerButtonColors() {
         ImGui::PushStyleColor(ImGuiCol_Button, colors::kDanger);
         ImGui::PushStyleColor(ImGuiCol_ButtonHovered, colors::kDangerHover);
         ImGui::PushStyleColor(ImGuiCol_ButtonActive, colors::kDangerActive);
+        ImGui::PushStyleColor(ImGuiCol_Text, colors::kTextPrimary);
     }
 
     void popButtonColors() {
-        ImGui::PopStyleColor(3);
+        ImGui::PopStyleColor(4);
+    }
+
+    void popRestrainedCtaColors() {
+        ImGui::PopStyleVar(1);
+        ImGui::PopStyleColor(5);
     }
 
     bool iconButton(const char* id, const IconType icon, const char* tooltip, const bool active, const float size) {
@@ -975,19 +1073,27 @@ namespace geosun::splat::gui::theme {
         dl->AddRectFilled(track_min, track_max, ImGui::GetColorU32(colors::kBgCanvas), track_rounding);
         dl->AddRect(track_min, track_max, ImGui::GetColorU32(colors::kBorderSubtle), track_rounding, 0, 1.0f);
 
-        const int clamped_idx = std::clamp(*current_idx, 0, count - 1);
+        const bool has_valid_sel = (*current_idx >= 0 && *current_idx < count);
+        const int clamped_idx = has_valid_sel ? *current_idx : 0;
         const float anim_idx = stepAnimFloat(ImGui::GetID("##seg_anim"), static_cast<float>(clamped_idx), 20.0f);
-        const float pill_x = track_min.x + track_pad + anim_idx * (btn_w + gap);
-        const ImVec2 pill_min(pill_x, track_min.y + track_pad);
-        const ImVec2 pill_max(pill_x + btn_w, track_min.y + track_pad + inner_h);
-        dl->AddRectFilled(pill_min, pill_max, ImGui::GetColorU32(colors::kBgInteractive), style.FrameRounding);
-        dl->AddRect(pill_min, pill_max, ImGui::GetColorU32(colors::kBorderStrong), style.FrameRounding, 0, 1.0f);
+        if (has_valid_sel) {
+            const float pill_x = track_min.x + track_pad + anim_idx * (btn_w + gap);
+            const ImVec2 pill_min(pill_x, track_min.y + track_pad);
+            const ImVec2 pill_max(pill_x + btn_w, track_min.y + track_pad + inner_h);
+            dl->AddRectFilled(pill_min, pill_max, ImGui::GetColorU32(colors::kBgSegmentActive), style.FrameRounding);
+            dl->AddRect(pill_min, pill_max, ImGui::GetColorU32(colors::kBorderStrong), style.FrameRounding, 0, 1.0f);
+            if (pill_max.x - pill_min.x > style.FrameRounding * 2.0f + 2.0f) {
+                dl->AddLine(ImVec2(pill_min.x + style.FrameRounding, pill_min.y + 1.0f),
+                            ImVec2(pill_max.x - style.FrameRounding, pill_min.y + 1.0f),
+                            ImGui::GetColorU32(colors::kHighlightTop), 1.0f);
+            }
+        }
 
         ImGui::BeginGroup();
         for (int i = 0; i < count; ++i) {
             const float bx = track_min.x + track_pad + static_cast<float>(i) * (btn_w + gap);
             ImGui::SetCursorScreenPos(ImVec2(bx, track_min.y + track_pad));
-            const bool sel = (clamped_idx == i);
+            const bool sel = has_valid_sel && (*current_idx == i);
             const bool seg_enabled = (!enabled_flags || enabled_flags[i]);
             const bool interactive = !parent_disabled && seg_enabled;
             ImGui::PushID(i);
@@ -1167,8 +1273,8 @@ namespace geosun::splat::gui::theme {
         const float r = h * 0.5f;
         ImDrawList* dl = ImGui::GetWindowDrawList();
 
-        const ImVec4 off_col = hovered ? colors::kBgInteractiveHover : ImVec4(0.165f, 0.184f, 0.227f, 1.0f);
-        const ImVec4 on_col = hovered ? colors::kAccentHover : colors::kAccent;
+        const ImVec4 off_col = hovered ? colors::kBgInteractiveHover : colors::kBgInteractive;
+        const ImVec4 on_col = hovered ? colors::kAccentActive : colors::kSwitchOnBg;
         const ImVec4 track_col(
             off_col.x + (on_col.x - off_col.x) * t,
             off_col.y + (on_col.y - off_col.y) * t,
@@ -1183,7 +1289,7 @@ namespace geosun::splat::gui::theme {
         dl->AddCircleFilled(ImVec2(kx, ky + 0.5f), knob_r,
                             ImGui::GetColorU32(ImVec4(0.0f, 0.0f, 0.0f, 55.0f / 255.0f)), 14);
         dl->AddCircleFilled(ImVec2(kx, ky), knob_r,
-                            ImGui::GetColorU32(ImVec4(244.0f / 255.0f, 246.0f / 255.0f, 250.0f / 255.0f, 1.0f)), 14);
+                            ImGui::GetColorU32(*value ? colors::kTextPrimary : colors::kTextSecondary), 14);
 
         // Restore cursor height to standard frame height for table/form row alignment.
         ImGui::SetCursorScreenPos(cur);
@@ -1283,6 +1389,65 @@ namespace geosun::splat::gui::theme {
                     dl->AddRectFilled(ImVec2(sx0, pmin.y), ImVec2(sx1, pmax.y), IM_COL32(255, 255, 255, 55), r);
                 }
             }
+        }
+    }
+
+    void milestoneProgressBar(
+        const float fraction,
+        const float height,
+        const bool animated_sheen,
+        const MilestoneTick* ticks,
+        const int tick_count,
+        const float dpi_scale) {
+        const float frac = std::clamp(fraction, 0.0f, 1.0f);
+        const float w = std::max(24.0f, ImGui::GetContentRegionAvail().x);
+        const float tick_ext = 2.5f * dpi_scale;
+        const float total_h = height + tick_ext * 2.0f;
+        const ImVec2 box_min = ImGui::GetCursorScreenPos();
+        const ImVec2 pmin(box_min.x, box_min.y + tick_ext);
+        const ImVec2 pmax(box_min.x + w, pmin.y + height);
+        ImGui::Dummy(ImVec2(w, total_h));
+
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        const float r = height * 0.5f;
+        dl->AddRectFilled(pmin, pmax, colors::u32(colors::kBgInteractive), r);
+        if (frac > 0.002f) {
+            const float fill_w = std::max(height, w * frac);
+            const ImVec2 fmax(pmin.x + fill_w, pmax.y);
+            dl->AddRectFilled(pmin, fmax, colors::u32(colors::kAccent), r);
+            if (animated_sheen && fill_w > height * 2.0f) {
+                const float phase = static_cast<float>(std::fmod(ImGui::GetTime() * 0.85, 1.4)) - 0.2f;
+                const float sx0 = std::clamp(pmin.x + fill_w * phase, pmin.x, fmax.x);
+                const float sx1 = std::clamp(sx0 + fill_w * 0.22f, pmin.x, fmax.x);
+                if (sx1 - sx0 > 2.0f) {
+                    dl->AddRectFilled(ImVec2(sx0, pmin.y), ImVec2(sx1, pmax.y), IM_COL32(255, 255, 255, 55), r);
+                }
+            }
+        }
+
+        const bool bar_hovered = ImGui::IsItemHovered();
+        const ImVec2 mouse = ImGui::GetMousePos();
+        const char* hovered_tip = nullptr;
+        float best_dist = 8.0f * dpi_scale;
+        for (int i = 0; i < tick_count; ++i) {
+            if (!ticks) break;
+            const float tf = std::clamp(ticks[i].fraction, 0.01f, 0.99f);
+            const float tx = pmin.x + w * tf;
+            const ImU32 tcol = ticks[i].reached ? colors::u32(colors::kSuccess) : IM_COL32(255, 255, 255, 90);
+            dl->AddRectFilled(
+                ImVec2(tx - 1.2f * dpi_scale, box_min.y),
+                ImVec2(tx + 1.2f * dpi_scale, box_min.y + total_h),
+                tcol, 1.0f * dpi_scale);
+            if (bar_hovered && ticks[i].label) {
+                const float d = std::abs(mouse.x - tx);
+                if (d < best_dist) {
+                    best_dist = d;
+                    hovered_tip = ticks[i].label;
+                }
+            }
+        }
+        if (hovered_tip) {
+            ImGui::SetTooltip("%s", hovered_tip);
         }
     }
 

@@ -34,6 +34,10 @@ struct LoadedSceneBundle {
   OrientedCropBox cropbox;
   bool locked_closed_black = false;
   bool has_bundle = false;
+  bool has_masks = false;
+  bool has_depths = false;
+  bool has_normals = false;
+  bool has_rolling_shutter = false;
   bool has_supervision_pack = false;
   std::filesystem::path supervision_pack_path;
   ColmapDataset dataset;

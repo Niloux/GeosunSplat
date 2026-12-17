@@ -4,7 +4,6 @@
 #include "base/gpu_buffer.hpp"
 #include "base/phase_arena.hpp"
 #include "base/result.hpp"
-#include "base/viewer_admission.hpp"
 #include "engine/appearance/physical_appearance_chain.hpp"
 #include "engine/density/mrnf_controller.hpp"
 #include "engine/eval/evaluator.hpp"
@@ -95,6 +94,12 @@ class Trainer {
                                  cudaStream_t stream = nullptr);
   int start_iteration() const noexcept { return start_iter_; }
 
+  struct ViewerSnapshot {
+    GaussianModel model;  // diffuse-only copy (num_sb_lobes == 0)
+    SkyboxSH skybox;      // coeffs only + locked_closed_black
+    int iter = -1;
+  };
+
   const TrainConfig& config() const noexcept { return cfg_; }
   const OrientedCropBox& cropbox() const noexcept { return cropbox_; }
   const GaussianModel& model() const noexcept { return model_; }
@@ -110,19 +115,39 @@ class Trainer {
   void prepare_viewer_read() const;
   void notify_viewer_acquired() const;
   void cancel_viewer_wait() const;
+
+  // Decoupled async GPU snapshot for lock-free interactive viewing during training.
+  // Headless training never allocates snapshot memory unless request_viewer_snapshot() is called.
+  void request_viewer_snapshot() const noexcept;
+  bool has_viewer_snapshot() const noexcept;
+  int viewer_snapshot_iter() const noexcept;
+  const ViewerSnapshot* acquire_viewer_snapshot(int& out_slot_idx) const;
+  void release_viewer_snapshot(int slot_idx, cudaStream_t reader_stream) const;
+  void release_viewer_snapshot_buffers();
   int lens_index_for_camera(int32_t camera_id) const noexcept {
     const auto it = camera_to_lens_.find(camera_id);
     return it != camera_to_lens_.end() ? it->second : 0;
   }
 
  private:
+  struct ViewerSnapshotSlot {
+    ViewerSnapshot snap;
+    cudaEvent_t write_done = nullptr;
+    cudaEvent_t read_done = nullptr;
+    bool write_in_flight = false;
+    bool read_recorded = false;
+  };
+
   void ensure_frame_buffers(int width, int height, cudaStream_t stream);
   void ensure_splat_buffers(int capacity, cudaStream_t stream);
   MrnfModelBuffers build_mrnf_model_buffers();
   void wait_for_model_readers(cudaStream_t writer_stream);
   void wait_for_model_readers_host();
   void record_params_ready(cudaStream_t stream);
-  void pace_for_viewer_if_needed();
+  void poll_snapshot_write_locked() const noexcept;
+  void maybe_publish_viewer_snapshot(int iter, cudaStream_t stream);
+  bool ensure_snapshot_slot_capacity(ViewerSnapshotSlot& slot, size_t n);
+  static void free_snapshot_slot_buffers(ViewerSnapshotSlot& slot) noexcept;
 
   TrainConfig cfg_{};
   OrientedCropBox cropbox_{};
@@ -223,20 +248,24 @@ class Trainer {
   cudaStream_t train_stream_ = nullptr;
   mutable std::shared_mutex model_access_mutex_;
   mutable std::mutex stream_sync_mutex_;
-  mutable std::atomic<bool> viewer_active_{false};
-  mutable std::mutex admission_mutex_;
-  mutable std::condition_variable admission_cv_;
-  mutable ViewerAdmission viewer_admission_{};
-  mutable uint32_t viewer_waiters_{0};
-  uint32_t steps_owed_{0};
-  double ema_step_ms_{15.0};
-  bool stop_admission_{false};
+  mutable std::atomic<uint32_t> viewer_waiters_{0};
   cudaEvent_t params_ready_event_ = nullptr;
   bool params_ready_recorded_ = false;
   static constexpr size_t kReaderDoneRing = 8;
   std::array<cudaEvent_t, kReaderDoneRing> reader_done_events_{};
   mutable uint32_t reader_done_head_ = 0;
   mutable uint32_t reader_done_pending_ = 0;
+
+  mutable std::mutex snapshot_mutex_;
+  mutable std::condition_variable snapshot_read_cv_;
+  mutable std::array<ViewerSnapshotSlot, 2> snapshot_slots_{};
+  mutable int snapshot_front_idx_ = -1;
+  mutable int snapshot_write_idx_ = -1;
+  mutable int snapshot_active_read_idx_ = -1;
+  mutable std::atomic<bool> snapshot_requested_{false};
+  mutable std::atomic<bool> snapshot_write_in_flight_{false};
+  mutable std::atomic<bool> snapshot_available_{false};
+  mutable std::atomic<int> snapshot_front_iter_{-1};
 
   bool events_ready_ = false;
   cudaEvent_t ev_start_ = nullptr;

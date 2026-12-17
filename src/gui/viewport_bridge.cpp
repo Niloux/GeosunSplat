@@ -17,23 +17,33 @@ namespace geosun::splat::gui {
 
 namespace {
 
-void frameSplatModel(const GaussianModel& splat, NavCamera& nav) {
-  if (splat.empty() || splat.means.empty()) return;
-  std::vector<float> cpu_means;
-  splat.means.download(cpu_means);
-  std::vector<uint8_t> cpu_free;
-  if (!splat.free_mask.empty()) {
-    splat.free_mask.download(cpu_free);
-  }
-  std::vector<float> cpu_opac;
-  if (!splat.logit_opacities.empty()) {
-    splat.logit_opacities.download(cpu_opac);
-  }
+struct SplatSampleDownload {
+  std::vector<float> means;
+  std::vector<uint8_t> free_mask;
+  std::vector<float> opacities;
+  size_t count = 0;
+};
 
-  const size_t n = splat.count();
+SplatSampleDownload downloadSplatForFraming(const GaussianModel& splat, cudaStream_t stream = nullptr) {
+  SplatSampleDownload out{};
+  if (splat.empty() || splat.means.empty()) return out;
+  out.count = splat.count();
+  splat.means.download(out.means, stream);
+  if (!splat.free_mask.empty()) {
+    splat.free_mask.download(out.free_mask, stream);
+  }
+  if (!splat.logit_opacities.empty()) {
+    splat.logit_opacities.download(out.opacities, stream);
+  }
+  return out;
+}
+
+void frameDownloadedSplat(const SplatSampleDownload& dl, NavCamera& nav) {
+  const size_t n = dl.count;
+  if (n == 0 || dl.means.size() < n * 3) return;
   const size_t step = std::max<size_t>(1, n / 4096);
-  const bool has_free = (cpu_free.size() >= n);
-  const bool has_opac = (cpu_opac.size() >= n);
+  const bool has_free = (dl.free_mask.size() >= n);
+  const bool has_opac = (dl.opacities.size() >= n);
 
   auto collect_samples = [&](bool filter_low_opacity,
                              std::vector<float>& xs,
@@ -47,11 +57,11 @@ void frameSplatModel(const GaussianModel& splat, NavCamera& nav) {
     raw_min = glm::vec3(1e30f);
     raw_max = glm::vec3(-1e30f);
     for (size_t i = 0; i < n; i += step) {
-      if (has_free && cpu_free[i] != 0) continue;
-      if (filter_low_opacity && has_opac && cpu_opac[i] < -3.5f) continue;
-      const float x = cpu_means[i * 3 + 0];
-      const float y = cpu_means[i * 3 + 1];
-      const float z = cpu_means[i * 3 + 2];
+      if (has_free && dl.free_mask[i] != 0) continue;
+      if (filter_low_opacity && has_opac && dl.opacities[i] < -3.5f) continue;
+      const float x = dl.means[i * 3 + 0];
+      const float y = dl.means[i * 3 + 1];
+      const float z = dl.means[i * 3 + 2];
       if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) continue;
       xs.push_back(x);
       ys.push_back(y);
@@ -104,6 +114,20 @@ void frameSplatModel(const GaussianModel& splat, NavCamera& nav) {
   nav.frameBounds(min_pt, max_pt);
 }
 
+void frameSplatModel(const GaussianModel& splat, NavCamera& nav, cudaStream_t stream = nullptr) {
+  frameDownloadedSplat(downloadSplatForFraming(splat, stream), nav);
+}
+
+struct OwnedCudaStream {
+  cudaStream_t handle = nullptr;
+  ~OwnedCudaStream() {
+    if (handle != nullptr) {
+      (void)cudaStreamSynchronize(handle);
+      (void)cudaStreamDestroy(handle);
+    }
+  }
+};
+
 }  // namespace
 
 void ViewportBridge::syncFromSession(const app::TrainingSession& session) {
@@ -154,7 +178,8 @@ void ViewportBridge::frameLoadedContent(
   reframeContent(session, nav);
 }
 
-void ViewportBridge::reframeContent(app::TrainingSession& session, NavCamera& nav) const {
+void ViewportBridge::reframeContent(
+    app::TrainingSession& session, NavCamera& nav, cudaStream_t read_stream) const {
   if (!cameras_.empty()) {
     nav.setWorldUpFromCameras(cameras_);
   } else if (usesStandaloneWorldUp(session)) {
@@ -165,14 +190,57 @@ void ViewportBridge::reframeContent(app::TrainingSession& session, NavCamera& na
 
   std::shared_lock<std::shared_mutex> lock(session.modelMutex());
   if (const auto* splat = session.standaloneSplatPtr(); splat != nullptr && !splat->empty()) {
-    frameSplatModel(*splat, nav);
+    frameSplatModel(*splat, nav, read_stream);
   } else if (const auto* trainer = session.trainerPtr()) {
-    std::shared_lock<std::shared_mutex> access_lock(trainer->model_access_mutex());
-    if (!trainer->model().empty()) {
-      if (trainer->stream() != nullptr) {
-        cudaStreamSynchronize(trainer->stream());
+    OwnedCudaStream owned_stream{};
+    cudaStream_t dl_stream = read_stream;
+    if (dl_stream == nullptr) {
+      if (cudaStreamCreateWithFlags(&owned_stream.handle, cudaStreamNonBlocking) == cudaSuccess) {
+        dl_stream = owned_stream.handle;
+      } else {
+        (void)cudaGetLastError();
       }
-      frameSplatModel(trainer->model(), nav);
+    }
+    SplatSampleDownload dl{};
+    bool framed_from_snap = false;
+    {
+      int snap_slot = -1;
+      if (const auto* snap = trainer->acquire_viewer_snapshot(snap_slot);
+          snap != nullptr && !snap->model.empty()) {
+        try {
+          dl = downloadSplatForFraming(snap->model, dl_stream);
+          framed_from_snap = (dl.count > 0);
+        } catch (...) {
+          trainer->release_viewer_snapshot(snap_slot, dl_stream);
+          throw;
+        }
+        trainer->release_viewer_snapshot(snap_slot, dl_stream);
+      }
+    }
+    if (!framed_from_snap) {
+      trainer->prepare_viewer_read();
+      std::shared_lock<std::shared_mutex> access_lock;
+      try {
+        access_lock = std::shared_lock<std::shared_mutex>(trainer->model_access_mutex());
+      } catch (...) {
+        trainer->cancel_viewer_wait();
+        throw;
+      }
+      trainer->notify_viewer_acquired();
+      if (!trainer->model().empty()) {
+        trainer->begin_model_read(dl_stream);
+        try {
+          dl = downloadSplatForFraming(trainer->model(), dl_stream);
+        } catch (...) {
+          trainer->end_model_read(dl_stream);
+          throw;
+        }
+        trainer->end_model_read(dl_stream);
+      }
+      access_lock.unlock();
+    }
+    if (dl.count > 0) {
+      frameDownloadedSplat(dl, nav);
     } else if (!session.initialPointsXyz().empty()) {
       nav.framePointCloud(session.initialPointsXyz());
     } else {
@@ -196,7 +264,12 @@ bool ViewportBridge::renderViewport(
     int width,
     int height,
     const RenderSettings& settings,
-    std::string& error_out) const {
+    std::string& error_out,
+    bool prefer_snapshot,
+    int* out_snapshot_iter) const {
+  if (out_snapshot_iter != nullptr) {
+    *out_snapshot_iter = -1;
+  }
   const CameraEntry* locked_cam = nullptr;
   const int cam_idx = nav.lockedCameraIndex();
   if (cam_idx >= 0 && cam_idx < static_cast<int>(cameras_.size())) {
@@ -218,8 +291,12 @@ bool ViewportBridge::renderViewport(
   std::shared_lock<std::shared_mutex> lock(session.modelMutex());
   if (const auto* trainer = session.trainerPtr()) {
     const bool ok = renderer.renderTrainer(
-        d3d_device, target, *trainer, nav, locked_cam, width, height, settings, error_out);
+        d3d_device, target, *trainer, nav, locked_cam, width, height, settings, error_out,
+        prefer_snapshot, out_snapshot_iter);
     if (!ok && has_initial_pc) {
+      if (out_snapshot_iter != nullptr) {
+        *out_snapshot_iter = -1;
+      }
       return renderer.renderPointCloud(
           d3d_device, target, xyz, rgb, nav, width, height, settings, error_out, locked_cam);
     }

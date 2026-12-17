@@ -12,6 +12,7 @@
 #include <limits>
 #include <numeric>
 #include <random>
+#include <thread>
 
 namespace geosun::splat {
 namespace {
@@ -77,11 +78,10 @@ Status Trainer::init(
   if (train_stream_ == nullptr) {
     int least_pri = 0;
     int greatest_pri = 0;
-    if (cudaDeviceGetStreamPriorityRange(&least_pri, &greatest_pri) == cudaSuccess) {
-      if (cudaStreamCreateWithPriority(&train_stream_, cudaStreamNonBlocking, least_pri) != cudaSuccess) {
-        (void)cudaGetLastError();
-        GSPLAT_CUDA_CHECK(cudaStreamCreateWithFlags(&train_stream_, cudaStreamNonBlocking));
-      }
+    if (cudaDeviceGetStreamPriorityRange(&least_pri, &greatest_pri) == cudaSuccess &&
+        least_pri != greatest_pri) {
+      GSPLAT_CUDA_CHECK(
+          cudaStreamCreateWithPriority(&train_stream_, cudaStreamNonBlocking, least_pri));
     } else {
       (void)cudaGetLastError();
       GSPLAT_CUDA_CHECK(cudaStreamCreateWithFlags(&train_stream_, cudaStreamNonBlocking));
@@ -100,6 +100,19 @@ Status Trainer::init(
   params_ready_recorded_ = false;
   reader_done_head_ = 0;
   reader_done_pending_ = 0;
+
+  release_viewer_snapshot_buffers();
+  {
+    std::lock_guard<std::mutex> snap_lk(snapshot_mutex_);
+    for (auto& slot : snapshot_slots_) {
+      if (slot.write_done == nullptr) {
+        GSPLAT_CUDA_CHECK(cudaEventCreateWithFlags(&slot.write_done, cudaEventDisableTiming));
+      }
+      if (slot.read_done == nullptr) {
+        GSPLAT_CUDA_CHECK(cudaEventCreateWithFlags(&slot.read_done, cudaEventDisableTiming));
+      }
+    }
+  }
 
   const int max_cap = std::max(cfg_.max_cap, int(model_.count()));
   model_.reserve(size_t(max_cap), active_stream);
@@ -242,28 +255,29 @@ Status Trainer::init(
     events_ready_ = true;
   }
   record_params_ready(active_stream);
-  {
-    std::lock_guard<std::mutex> lk(admission_mutex_);
-    viewer_admission_ = ViewerAdmission{};
-    viewer_waiters_ = 0;
-    steps_owed_ = 0;
-    ema_step_ms_ = 15.0;
-    stop_admission_ = false;
-  }
-  viewer_active_.store(false, std::memory_order_release);
+  viewer_waiters_.store(0u, std::memory_order_release);
   return {};
 }
 
 Trainer::~Trainer() {
-  {
-    std::lock_guard<std::mutex> lk(admission_mutex_);
-    stop_admission_ = true;
-  }
-  admission_cv_.notify_all();
-  wait_for_model_readers_host();
   if (train_stream_ != nullptr) {
-    cudaStreamSynchronize(train_stream_);
+    (void)cudaStreamSynchronize(train_stream_);
   }
+  release_viewer_snapshot_buffers();
+  {
+    std::lock_guard<std::mutex> snap_lk(snapshot_mutex_);
+    for (auto& slot : snapshot_slots_) {
+      if (slot.write_done != nullptr) {
+        cudaEventDestroy(slot.write_done);
+        slot.write_done = nullptr;
+      }
+      if (slot.read_done != nullptr) {
+        cudaEventDestroy(slot.read_done);
+        slot.read_done = nullptr;
+      }
+    }
+  }
+  wait_for_model_readers_host();
   {
     std::lock_guard<std::mutex> lock(stream_sync_mutex_);
     if (params_ready_event_ != nullptr) {
@@ -361,54 +375,321 @@ void Trainer::record_params_ready(cudaStream_t stream) {
 }
 
 void Trainer::prepare_viewer_read() const {
-  std::lock_guard<std::mutex> lock(admission_mutex_);
-  viewer_admission_.prepare(ViewerAdmission::Clock::now());
-  ++viewer_waiters_;
-  viewer_active_.store(true, std::memory_order_release);
+  viewer_waiters_.fetch_add(1u, std::memory_order_acq_rel);
 }
 
 void Trainer::notify_viewer_acquired() const {
-  std::lock_guard<std::mutex> lock(admission_mutex_);
-  if (viewer_waiters_ > 0) --viewer_waiters_;
-  viewer_admission_.acquired(ViewerAdmission::Clock::now());
-  admission_cv_.notify_all();
+  uint32_t cur = viewer_waiters_.load(std::memory_order_acquire);
+  while (cur > 0u && !viewer_waiters_.compare_exchange_weak(
+                         cur, cur - 1u, std::memory_order_acq_rel, std::memory_order_acquire)) {
+  }
 }
 
 void Trainer::cancel_viewer_wait() const {
-  std::lock_guard<std::mutex> lock(admission_mutex_);
-  if (viewer_waiters_ > 0) --viewer_waiters_;
-  admission_cv_.notify_all();
+  notify_viewer_acquired();
 }
 
-void Trainer::pace_for_viewer_if_needed() {
-  if (!viewer_active_.load(std::memory_order_acquire)) {
+void Trainer::request_viewer_snapshot() const noexcept {
+  snapshot_requested_.store(true, std::memory_order_release);
+}
+
+void Trainer::poll_snapshot_write_locked() const noexcept {
+  if (snapshot_write_idx_ < 0) {
+    snapshot_write_in_flight_.store(false, std::memory_order_release);
     return;
   }
-  std::unique_lock<std::mutex> lock(admission_mutex_);
-  const auto wait_start = ViewerAdmission::Clock::now();
-  for (;;) {
-    if (stop_admission_) break;
-    const auto now = ViewerAdmission::Clock::now();
-    if (viewer_waiters_ == 0 && (now - wait_start) >= std::chrono::milliseconds(50)) {
-      steps_owed_ = std::max<uint32_t>(steps_owed_, 1u);
-    }
-    if (viewer_waiters_ == 0 &&
-        (!viewer_admission_.predicted(now) ||
-         viewer_admission_.admits(now, ema_step_ms_, steps_owed_))) {
-      if (steps_owed_ > 0) {
-        --steps_owed_;
-      }
-      if (viewer_waiters_ == 0 && now >= viewer_admission_.expires()) {
-        viewer_active_.store(false, std::memory_order_release);
-      }
-      break;
-    }
-    const auto max_wait = (viewer_waiters_ > 0)
-                              ? std::chrono::milliseconds(15)
-                              : ViewerAdmission::grace;
-    const auto deadline = std::min(now + max_wait, viewer_admission_.expires());
-    admission_cv_.wait_until(lock, deadline);
+  auto& ws = snapshot_slots_[size_t(snapshot_write_idx_)];
+  if (!ws.write_in_flight || ws.write_done == nullptr) {
+    snapshot_write_idx_ = -1;
+    snapshot_write_in_flight_.store(false, std::memory_order_release);
+    return;
   }
+  const cudaError_t q = cudaEventQuery(ws.write_done);
+  if (q == cudaSuccess) {
+    ws.write_in_flight = false;
+    snapshot_front_idx_ = snapshot_write_idx_;
+    snapshot_write_idx_ = -1;
+    snapshot_write_in_flight_.store(false, std::memory_order_release);
+    snapshot_available_.store(!ws.snap.model.empty(), std::memory_order_release);
+    snapshot_front_iter_.store(ws.snap.iter, std::memory_order_release);
+  } else if (q != cudaErrorNotReady) {
+    (void)cudaGetLastError();
+    ws.write_in_flight = false;
+    snapshot_write_idx_ = -1;
+    snapshot_write_in_flight_.store(false, std::memory_order_release);
+  }
+}
+
+bool Trainer::has_viewer_snapshot() const noexcept {
+  if (snapshot_write_in_flight_.load(std::memory_order_acquire)) {
+    std::lock_guard<std::mutex> lk(snapshot_mutex_);
+    poll_snapshot_write_locked();
+  }
+  return snapshot_available_.load(std::memory_order_acquire);
+}
+
+int Trainer::viewer_snapshot_iter() const noexcept {
+  if (snapshot_write_in_flight_.load(std::memory_order_acquire)) {
+    std::lock_guard<std::mutex> lk(snapshot_mutex_);
+    poll_snapshot_write_locked();
+  }
+  if (!snapshot_available_.load(std::memory_order_acquire)) {
+    return -1;
+  }
+  return snapshot_front_iter_.load(std::memory_order_acquire);
+}
+
+const Trainer::ViewerSnapshot* Trainer::acquire_viewer_snapshot(int& out_slot_idx) const {
+  out_slot_idx = -1;
+  std::lock_guard<std::mutex> lk(snapshot_mutex_);
+  poll_snapshot_write_locked();
+  if (snapshot_front_idx_ < 0 || snapshot_active_read_idx_ >= 0) {
+    return nullptr;
+  }
+  auto& front = snapshot_slots_[size_t(snapshot_front_idx_)];
+  if (front.snap.model.empty()) {
+    return nullptr;
+  }
+  snapshot_active_read_idx_ = snapshot_front_idx_;
+  out_slot_idx = snapshot_front_idx_;
+  return &front.snap;
+}
+
+void Trainer::release_viewer_snapshot(int slot_idx, cudaStream_t reader_stream) const {
+  bool notify = false;
+  {
+    std::lock_guard<std::mutex> lk(snapshot_mutex_);
+    if (slot_idx >= 0 && slot_idx < int(snapshot_slots_.size()) &&
+        snapshot_active_read_idx_ == slot_idx) {
+      auto& rs = snapshot_slots_[size_t(slot_idx)];
+      if (rs.read_done != nullptr) {
+        if (cudaEventRecord(rs.read_done, reader_stream) == cudaSuccess) {
+          rs.read_recorded = true;
+        } else {
+          (void)cudaGetLastError();
+          (void)cudaStreamSynchronize(reader_stream);
+          rs.read_recorded = false;
+        }
+      } else {
+        (void)cudaStreamSynchronize(reader_stream);
+      }
+      snapshot_active_read_idx_ = -1;
+      notify = true;
+    }
+  }
+  if (notify) {
+    snapshot_read_cv_.notify_all();
+  }
+}
+
+void Trainer::free_snapshot_slot_buffers(ViewerSnapshotSlot& slot) noexcept {
+  slot.snap.model.means.free();
+  slot.snap.model.quats.free();
+  slot.snap.model.log_scales.free();
+  slot.snap.model.logit_opacities.free();
+  slot.snap.model.sh0.free();
+  slot.snap.model.sb_lobes.free();
+  slot.snap.model.free_mask.free();
+  slot.snap.model.num_sb_lobes = 0;
+  slot.snap.skybox.coeffs.free();
+  slot.snap.skybox.locked_closed_black = true;
+  slot.snap.iter = -1;
+  slot.write_in_flight = false;
+  slot.read_recorded = false;
+}
+
+void Trainer::release_viewer_snapshot_buffers() {
+  std::unique_lock<std::mutex> lk(snapshot_mutex_);
+  snapshot_requested_.store(false, std::memory_order_release);
+  snapshot_write_in_flight_.store(false, std::memory_order_release);
+  snapshot_available_.store(false, std::memory_order_release);
+  snapshot_front_iter_.store(-1, std::memory_order_release);
+  snapshot_front_idx_ = -1;
+  snapshot_write_idx_ = -1;
+  snapshot_read_cv_.wait(lk, [&]() { return snapshot_active_read_idx_ < 0; });
+  for (auto& slot : snapshot_slots_) {
+    if (slot.write_in_flight && slot.write_done != nullptr) {
+      (void)cudaEventSynchronize(slot.write_done);
+    }
+    if (slot.read_recorded && slot.read_done != nullptr) {
+      (void)cudaEventSynchronize(slot.read_done);
+    }
+    free_snapshot_slot_buffers(slot);
+  }
+}
+
+bool Trainer::ensure_snapshot_slot_capacity(ViewerSnapshotSlot& slot, size_t n) {
+  if (n == 0) {
+    return false;
+  }
+  auto& m = slot.snap.model;
+  const size_t cur_cap = m.logit_opacities.capacity();
+  if (cur_cap < n) {
+    size_t target_cap = n + n / 4 + 4096;
+    if (cfg_.max_cap > 0 && size_t(cfg_.max_cap) >= n) {
+      target_cap = std::min(target_cap, size_t(cfg_.max_cap));
+    }
+    constexpr size_t kBytesPerSplat = (3 + 4 + 3 + 1 + 3) * sizeof(float) + sizeof(uint8_t);
+    const size_t cur_bytes = cur_cap * kBytesPerSplat;
+    const size_t new_bytes = target_cap * kBytesPerSplat;
+    const size_t extra_bytes = (new_bytes > cur_bytes) ? (new_bytes - cur_bytes) : 0;
+    constexpr size_t kVramSafetyMarginBytes = size_t(384) * 1024 * 1024;
+    size_t free_b = 0;
+    size_t total_b = 0;
+    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
+      (void)cudaGetLastError();
+      return false;
+    }
+    if (free_b < extra_bytes + kVramSafetyMarginBytes) {
+      return false;
+    }
+    if (!m.means.try_reserve_discard(target_cap * 3) ||
+        !m.quats.try_reserve_discard(target_cap * 4) ||
+        !m.log_scales.try_reserve_discard(target_cap * 3) ||
+        !m.logit_opacities.try_reserve_discard(target_cap) ||
+        !m.sh0.try_reserve_discard(target_cap * 3) ||
+        !m.free_mask.try_reserve_discard(target_cap)) {
+      free_snapshot_slot_buffers(slot);
+      return false;
+    }
+  }
+  const size_t sky_elems = size_t(SkyboxSH::kBasisCount) * 3;
+  if (slot.snap.skybox.coeffs.capacity() < sky_elems) {
+    if (!slot.snap.skybox.coeffs.try_reserve_discard(sky_elems)) {
+      free_snapshot_slot_buffers(slot);
+      return false;
+    }
+  }
+  m.means.resize_discard(n * 3);
+  m.quats.resize_discard(n * 4);
+  m.log_scales.resize_discard(n * 3);
+  m.logit_opacities.resize_discard(n);
+  m.sh0.resize_discard(n * 3);
+  m.free_mask.resize_discard(n);
+  m.sb_lobes.clear();
+  m.num_sb_lobes = 0;
+  m.scene_scale = model_.scene_scale;
+  return true;
+}
+
+void Trainer::maybe_publish_viewer_snapshot(int iter, cudaStream_t stream) {
+  const bool req = snapshot_requested_.load(std::memory_order_acquire);
+  const bool in_flight = snapshot_write_in_flight_.load(std::memory_order_acquire);
+  if (!req && !in_flight) {
+    return;
+  }
+
+  std::unique_lock<std::mutex> lk(snapshot_mutex_, std::try_to_lock);
+  if (!lk.owns_lock()) {
+    return;
+  }
+
+  poll_snapshot_write_locked();
+  if (!req || snapshot_write_idx_ >= 0) {
+    return;
+  }
+
+  auto invalidate_front = [&]() {
+    snapshot_front_idx_ = -1;
+    snapshot_available_.store(false, std::memory_order_release);
+    snapshot_front_iter_.store(-1, std::memory_order_release);
+  };
+
+  const size_t n = model_.count();
+  if (n == 0) {
+    invalidate_front();
+    snapshot_requested_.store(false, std::memory_order_release);
+    return;
+  }
+
+  auto slot_reader_ready = [&](int idx) -> bool {
+    if (idx == snapshot_active_read_idx_) {
+      return false;
+    }
+    auto& s = snapshot_slots_[size_t(idx)];
+    if (!s.read_recorded || s.read_done == nullptr) {
+      return true;
+    }
+    const cudaError_t rq = cudaEventQuery(s.read_done);
+    if (rq == cudaSuccess) {
+      s.read_recorded = false;
+      return true;
+    }
+    if (rq != cudaErrorNotReady) {
+      (void)cudaGetLastError();
+      s.read_recorded = false;
+      return true;
+    }
+    return false;
+  };
+
+  int dst_idx = (snapshot_front_idx_ == 0) ? 1 : 0;
+  if (!slot_reader_ready(dst_idx)) {
+    return;  // Viewer GPU kernels still using target slot; retry next step with zero stall.
+  }
+  if (!ensure_snapshot_slot_capacity(snapshot_slots_[size_t(dst_idx)], n)) {
+    // Reclaim undersized dead buffers in dst_idx before trying low-VRAM single-slot reuse.
+    free_snapshot_slot_buffers(snapshot_slots_[size_t(dst_idx)]);
+    const int alt_idx = 1 - dst_idx;
+    if (snapshot_front_idx_ == alt_idx) {
+      if (!slot_reader_ready(alt_idx)) {
+        return;  // Front slot currently read by viewer; retry single-slot fallback next step.
+      }
+      invalidate_front();
+      if (ensure_snapshot_slot_capacity(snapshot_slots_[size_t(alt_idx)], n)) {
+        dst_idx = alt_idx;
+      } else {
+        free_snapshot_slot_buffers(snapshot_slots_[size_t(alt_idx)]);
+        snapshot_requested_.store(false, std::memory_order_release);
+        return;
+      }
+    } else {
+      snapshot_requested_.store(false, std::memory_order_release);
+      return;
+    }
+  }
+
+  auto& dst = snapshot_slots_[size_t(dst_idx)];
+  auto& dm = dst.snap.model;
+  const bool copy_ok =
+      cudaMemcpyAsync(dm.means.data(), model_.means.data(), n * 3 * sizeof(float),
+                      cudaMemcpyDeviceToDevice, stream) == cudaSuccess &&
+      cudaMemcpyAsync(dm.quats.data(), model_.quats.data(), n * 4 * sizeof(float),
+                      cudaMemcpyDeviceToDevice, stream) == cudaSuccess &&
+      cudaMemcpyAsync(dm.log_scales.data(), model_.log_scales.data(), n * 3 * sizeof(float),
+                      cudaMemcpyDeviceToDevice, stream) == cudaSuccess &&
+      cudaMemcpyAsync(dm.logit_opacities.data(), model_.logit_opacities.data(), n * sizeof(float),
+                      cudaMemcpyDeviceToDevice, stream) == cudaSuccess &&
+      cudaMemcpyAsync(dm.sh0.data(), model_.sh0.data(), n * 3 * sizeof(float),
+                      cudaMemcpyDeviceToDevice, stream) == cudaSuccess &&
+      cudaMemcpyAsync(dm.free_mask.data(), model_.free_mask.data(), n * sizeof(uint8_t),
+                      cudaMemcpyDeviceToDevice, stream) == cudaSuccess;
+
+  bool sky_ok = true;
+  if (copy_ok) {
+    if (!skybox_.locked_closed_black && !skybox_.coeffs.empty()) {
+      dst.snap.skybox.coeffs.resize_discard(skybox_.coeffs.size());
+      sky_ok = (cudaMemcpyAsync(dst.snap.skybox.coeffs.data(), skybox_.coeffs.data(),
+                                skybox_.coeffs.bytes(), cudaMemcpyDeviceToDevice, stream) == cudaSuccess);
+      dst.snap.skybox.locked_closed_black = !sky_ok;
+    } else {
+      dst.snap.skybox.coeffs.clear();
+      dst.snap.skybox.locked_closed_black = true;
+    }
+  }
+
+  if (!copy_ok || !sky_ok || dst.write_done == nullptr ||
+      cudaEventRecord(dst.write_done, stream) != cudaSuccess) {
+    (void)cudaGetLastError();
+    snapshot_requested_.store(false, std::memory_order_release);
+    return;
+  }
+
+  dst.snap.iter = iter;
+  dst.write_in_flight = true;
+  snapshot_write_idx_ = dst_idx;
+  snapshot_write_in_flight_.store(true, std::memory_order_release);
+  snapshot_requested_.store(false, std::memory_order_release);
 }
 
 void Trainer::ensure_frame_buffers(int width, int height, cudaStream_t stream) {
@@ -544,8 +825,9 @@ Result<TrainStepMetrics> Trainer::step_frame(
   }
 
   stream = (stream != nullptr) ? stream : train_stream_;
-  pace_for_viewer_if_needed();
-  const auto step_t0 = ViewerAdmission::Clock::now();
+  if (viewer_waiters_.load(std::memory_order_acquire) > 0u) {
+    std::this_thread::yield();
+  }
 
   ensure_frame_buffers(batch.width, batch.height, stream);
   const int cap = std::max(cfg_.max_cap, int(model_.count()));
@@ -1182,6 +1464,7 @@ Result<TrainStepMetrics> Trainer::step_frame(
 
     record_params_ready(stream);
   }
+  maybe_publish_viewer_snapshot(iter, stream);
 
   if (iter > 0 && (iter % 250 == 0)) {
     GSPLAT_CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -1218,15 +1501,6 @@ Result<TrainStepMetrics> Trainer::step_frame(
   metrics.reg_loss = cached_reg_loss_;
   metrics.total_loss = metrics.photometric_loss + metrics.depth_loss + metrics.normal_loss +
                        metrics.distortion_loss + metrics.reg_loss;
-
-  if (viewer_active_.load(std::memory_order_relaxed)) {
-    const double step_ms = std::chrono::duration<double, std::milli>(
-                               ViewerAdmission::Clock::now() - step_t0)
-                               .count();
-    const double clamped_ms = std::clamp(step_ms, 0.5, 200.0);
-    std::lock_guard<std::mutex> lock(admission_mutex_);
-    ema_step_ms_ = 0.85 * ema_step_ms_ + 0.15 * clamped_ms;
-  }
 
   return metrics;
 }
@@ -1576,6 +1850,7 @@ Status Trainer::restore_from_checkpoint(
   splat_touched_.zero(active_stream);
   record_params_ready(active_stream);
   GSPLAT_CUDA_CHECK(cudaStreamSynchronize(active_stream));
+  release_viewer_snapshot_buffers();
   return {};
 }
 
@@ -1597,6 +1872,7 @@ int Trainer::apply_cropbox_roi(cudaStream_t stream) {
   }
   record_params_ready(active_stream);
   GSPLAT_CUDA_CHECK(cudaStreamSynchronize(active_stream));
+  release_viewer_snapshot_buffers();
   geosun::splat::log::info(
       "[MRNF CropROI] active: {} -> {} (removed {} outside cropbox)",
       before_slots, new_active, std::max(0, before_slots - new_active));

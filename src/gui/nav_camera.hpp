@@ -52,7 +52,7 @@ class NavCamera {
  public:
   NavCamera();
 
-  void resetHome();
+  void resetHome(std::optional<float> target_vfov = std::nullopt);
   void setWorldUp(const glm::vec3& up);
   void setWorldUpFromCameras(const std::vector<CameraEntry>& cams);
   void resetWorldUp() noexcept;
@@ -69,13 +69,17 @@ class NavCamera {
   int lockedCameraIndex() const noexcept { return locked_camera_idx_; }
   bool isGliding() const noexcept { return gliding_; }
   bool isMouseDragging() const noexcept { return mouse_dragging_; }
-  bool isInteracting() const noexcept { return interacting_ || gliding_ || zoom_damping_ || hasMomentum(); }
+  bool isInteracting() const noexcept {
+    return interacting_ || mouse_dragging_ || gliding_ || zoom_damping_ || hasMomentum();
+  }
   bool showSpeedToast() const noexcept { return speed_toast_timer_ > 0.0f; }
   float speedToastRemaining() const noexcept { return speed_toast_timer_; }
   bool consumeDirty() noexcept;
   void markDirty() noexcept { dirty_ = true; }
 
-  float renderScale(float dt_seconds, double last_full_render_ms);
+  float renderScale(float dt_seconds, double last_full_render_ms,
+                    bool training_active = false, int64_t splat_count = 0,
+                    float viewport_w = 0.0f, float viewport_h = 0.0f);
   void handleInput(bool viewport_hovered, bool viewport_active, bool viewport_focused, ImVec2 viewport_size, float dt_seconds);
   void update(float dt_seconds);
 

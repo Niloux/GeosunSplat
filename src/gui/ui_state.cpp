@@ -74,14 +74,22 @@ UiState loadUiState() {
       state.win_height = std::clamp(j["win_height"].get<int>(), 540, 4320);
     if (j.contains("win_maximized") && j["win_maximized"].is_boolean())
       state.win_maximized = j["win_maximized"].get<bool>();
-    if (j.contains("sidebar_open") && j["sidebar_open"].is_boolean())
-      state.sidebar_open = j["sidebar_open"].get<bool>();
-    if (j.contains("sidebar_width") && j["sidebar_width"].is_number())
-      state.sidebar_width = std::clamp(j["sidebar_width"].get<float>(), 280.0f, 500.0f);
-    if (j.contains("log_drawer_open") && j["log_drawer_open"].is_boolean())
-      state.log_drawer_open = j["log_drawer_open"].get<bool>();
-    if (j.contains("log_drawer_height") && j["log_drawer_height"].is_number())
-      state.log_drawer_height = std::clamp(j["log_drawer_height"].get<float>(), 110.0f, 420.0f);
+
+    if (j.contains("left_outliner_width") && j["left_outliner_width"].is_number())
+      state.left_outliner_width = std::clamp(j["left_outliner_width"].get<float>(), 200.0f, 360.0f);
+    if (j.contains("studio_inspector_width") && j["studio_inspector_width"].is_number())
+      state.studio_inspector_width = std::clamp(j["studio_inspector_width"].get<float>(), 260.0f, 420.0f);
+    if (j.contains("lab_inspector_width") && j["lab_inspector_width"].is_number())
+      state.lab_inspector_width = std::clamp(j["lab_inspector_width"].get<float>(), 300.0f, 520.0f);
+    if (j.contains("bottom_dock_height") && j["bottom_dock_height"].is_number())
+      state.bottom_dock_height = std::clamp(j["bottom_dock_height"].get<float>(), 140.0f, 440.0f);
+    if (j.contains("bottom_dock_tab") && j["bottom_dock_tab"].is_number_integer())
+      state.bottom_dock_tab = std::clamp(j["bottom_dock_tab"].get<int>(), 0, 2);
+    if (j.contains("lab_param_page") && j["lab_param_page"].is_number_integer())
+      state.lab_param_page = std::clamp(j["lab_param_page"].get<int>(), 0, 5);
+    if (j.contains("ui_scale_multiplier") && j["ui_scale_multiplier"].is_number())
+      state.ui_scale_multiplier = std::clamp(j["ui_scale_multiplier"].get<float>(), 0.85f, 1.30f);
+
     if (j.contains("show_frustums") && j["show_frustums"].is_boolean())
       state.show_frustums = j["show_frustums"].get<bool>();
     if (j.contains("show_cropbox") && j["show_cropbox"].is_boolean())
@@ -115,10 +123,13 @@ void saveUiState(const UiState& state) {
     j["win_width"] = state.win_width;
     j["win_height"] = state.win_height;
     j["win_maximized"] = state.win_maximized;
-    j["sidebar_open"] = state.sidebar_open;
-    j["sidebar_width"] = state.sidebar_width;
-    j["log_drawer_open"] = state.log_drawer_open;
-    j["log_drawer_height"] = state.log_drawer_height;
+    j["left_outliner_width"] = state.left_outliner_width;
+    j["studio_inspector_width"] = state.studio_inspector_width;
+    j["lab_inspector_width"] = state.lab_inspector_width;
+    j["bottom_dock_height"] = state.bottom_dock_height;
+    j["bottom_dock_tab"] = state.bottom_dock_tab;
+    j["lab_param_page"] = state.lab_param_page;
+    j["ui_scale_multiplier"] = state.ui_scale_multiplier;
     j["show_frustums"] = state.show_frustums;
     j["show_cropbox"] = state.show_cropbox;
     j["show_gizmo"] = state.show_gizmo;

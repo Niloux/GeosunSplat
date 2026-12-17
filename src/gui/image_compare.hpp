@@ -122,6 +122,7 @@ class ImageComparePanel {
   bool need_error_recompute_ = false;
   double last_auto_refresh_sec_ = 0.0;
   int last_seen_iter_ = -1;
+  int failed_uid_ = -1;
 };
 
 }  // namespace geosun::splat::gui

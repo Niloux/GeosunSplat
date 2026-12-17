@@ -77,12 +77,21 @@ bool TrainingSession::initializeRuntime(std::string& error_out) {
 }
 
 void TrainingSession::joinTrainWorker() {
-  stop_requested_.store(true, std::memory_order_release);
-  pause_requested_.store(false, std::memory_order_release);
+  {
+    std::lock_guard<std::mutex> st_lk(state_mutex_);
+    stop_requested_.store(true, std::memory_order_release);
+    pause_requested_.store(false, std::memory_order_release);
+  }
+  pause_cv_.notify_all();
   if (train_thread_.joinable()) {
     train_thread_.request_stop();
     train_thread_.join();
   }
+  {
+    std::lock_guard<std::mutex> st_lk(state_mutex_);
+    train_loop_paused_ = false;
+  }
+  pause_cv_.notify_all();
 }
 
 void TrainingSession::joinLoadWorker() {
@@ -116,6 +125,10 @@ void TrainingSession::clearLoadedScene() {
   has_splats_.store(false, std::memory_order_release);
   has_unexported_result_.store(false, std::memory_order_release);
   policy_defaults_ = TrainConfig{};
+  data_path_.clear();
+  if (!output_path_explicit_) {
+    output_path_.clear();
+  }
   standalone_path_.clear();
   supervision_pack_path_.clear();
   frames_.clear();
@@ -123,18 +136,31 @@ void TrainingSession::clearLoadedScene() {
   points_rgb_.clear();
   cropbox_ = OrientedCropBox{};
   locked_closed_black_ = false;
+  policy_summary_ = ScenePolicySummary{};
   loaded_fingerprint_.reset();
   train_cam_count_ = 0;
   val_cam_count_ = 0;
   loss_iters_.clear();
   loss_values_.clear();
   loss_ema_values_.clear();
+  photo_loss_values_.clear();
+  depth_loss_values_.clear();
+  normal_loss_values_.clear();
+  distortion_loss_values_.clear();
+  reg_loss_values_.clear();
+  splat_count_values_.clear();
+  eval_history_.clear();
   last_recorded_iter_ = -1;
   {
     std::lock_guard<std::mutex> st_lk(state_mutex_);
     current_iter_ = 0;
     total_iters_ = 0;
     last_loss_ = 0.0f;
+    last_photo_loss_ = 0.0f;
+    last_depth_loss_ = 0.0f;
+    last_normal_loss_ = 0.0f;
+    last_distortion_loss_ = 0.0f;
+    last_reg_loss_ = 0.0f;
     active_splats_ = 0;
     cached_sb_lobes_ = 0;
     cached_has_skybox_ = false;
@@ -143,6 +169,7 @@ void TrainingSession::clearLoadedScene() {
     recent_iters_per_sec_ = 0.0;
     speed_samples_.clear();
     last_eval_.reset();
+    pending_eval_points_.clear();
     last_error_.clear();
   }
 }
@@ -168,6 +195,15 @@ void TrainingSession::countCameras(const std::vector<CameraFrameMeta>& frames,
   }
 }
 
+void TrainingSession::refreshCameraCounts() {
+  if (frames_.empty()) {
+    train_cam_count_ = 0;
+    val_cam_count_ = 0;
+    return;
+  }
+  countCameras(frames_, config_, train_cam_count_, val_cam_count_);
+}
+
 TrainingSession::DatasetLoadFingerprint TrainingSession::captureFingerprint() const {
   return DatasetLoadFingerprint{
       .data_path = data_path_,
@@ -186,6 +222,15 @@ bool TrainingSession::loadConfigJson(const std::filesystem::path& path, std::str
     return false;
   }
   config_ = *res;
+  if (policy_summary_.has_bundle) {
+    if (!policy_summary_.has_masks) config_.use_mask = false;
+    if (!policy_summary_.has_depths) config_.use_depth_loss = false;
+    if (!policy_summary_.has_normals) config_.use_normal_loss = false;
+    if (!cropbox_.enabled) config_.crop_to_cropbox = false;
+  }
+  if (locked_closed_black_) {
+    config_.use_skybox = false;
+  }
   loaded_config_path_ = path;
   log::info("Loaded training config: {}", path_to_utf8(path));
   return true;
@@ -223,12 +268,6 @@ bool TrainingSession::startLoadDatasetAsync(const std::filesystem::path& dir,
   joinLoadWorker();
   clearLoadedScene();
 
-  data_path_ = dir;
-  if (!output_path_explicit_ || output_path_.empty()) {
-    output_path_ = dir / "output";
-    output_path_explicit_ = false;
-  }
-
   const TrainConfig base_cfg = auto_load_config ? TrainConfig{} : config_;
   const std::filesystem::path cfg_override_path = auto_load_config ? std::filesystem::path{} : loaded_config_path_;
 
@@ -248,7 +287,7 @@ bool TrainingSession::startLoadDatasetAsync(const std::filesystem::path& dir,
     res.ready = true;
     res.is_dataset = true;
     res.source_path = dir;
-    res.update_config = auto_load_config;
+    res.update_config = true;
 
     size_t free_b = 0, total_b = 0;
     if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
@@ -257,7 +296,7 @@ bool TrainingSession::startLoadDatasetAsync(const std::filesystem::path& dir,
     }
 
     CliConfigOverrides ov;
-    if (!auto_load_config) {
+    if (!auto_load_config && cfg_override_path.empty()) {
       ov.iterations = base_cfg.iterations;
       ov.max_cap = base_cfg.max_cap;
       ov.resize_factor = base_cfg.resize_factor;
@@ -275,6 +314,12 @@ bool TrainingSession::startLoadDatasetAsync(const std::filesystem::path& dir,
       res.policy_config = loaded->policy_config;
       res.cropbox = loaded->cropbox;
       res.locked_closed_black = loaded->locked_closed_black;
+      res.has_bundle = loaded->has_bundle;
+      res.has_masks = loaded->has_masks;
+      res.has_depths = loaded->has_depths;
+      res.has_normals = loaded->has_normals;
+      res.has_supervision_pack = loaded->has_supervision_pack;
+      res.has_rolling_shutter = loaded->has_rolling_shutter;
       res.supervision_pack_path = loaded->supervision_pack_path;
       res.frames = std::move(loaded->dataset.frames);
       res.points_xyz = std::move(loaded->dataset.points_xyz);
@@ -293,6 +338,12 @@ bool TrainingSession::startLoadStandaloneFileAsync(const std::filesystem::path& 
                                                    std::string& error_out) {
   if (file.empty()) {
     error_out = "File path is empty";
+    return false;
+  }
+  const std::string ext_check = to_lower_ascii(path_to_utf8(file.extension()));
+  if (ext_check != ".ply" && ext_check != ".sog" &&
+      ext_check != ".gsckpt" && ext_check != ".resume") {
+    error_out = "不支持的文件格式（仅支持 .ply / .sog / .gsckpt / .resume）";
     return false;
   }
   if (isLoading()) {
@@ -400,6 +451,10 @@ LoadCompletion TrainingSession::consumeCompletedLoad() {
 
   if (done->is_dataset) {
     data_path_ = done->source_path;
+    if (!output_path_explicit_ || output_path_.empty()) {
+      output_path_ = data_path_ / "output";
+      output_path_explicit_ = false;
+    }
     policy_defaults_ = done->policy_config;
     supervision_pack_path_ = done->supervision_pack_path;
     frames_ = std::move(done->frames);
@@ -407,6 +462,22 @@ LoadCompletion TrainingSession::consumeCompletedLoad() {
     points_rgb_ = std::move(done->points_rgb);
     train_cam_count_ = done->train_cam_count;
     val_cam_count_ = done->val_cam_count;
+    policy_summary_ = ScenePolicySummary{
+        .has_bundle = done->has_bundle,
+        .has_masks = done->has_masks,
+        .has_depths = done->has_depths,
+        .has_normals = done->has_normals,
+        .has_supervision_pack = done->has_supervision_pack,
+        .has_rolling_shutter = done->has_rolling_shutter,
+        .locked_closed_black = done->locked_closed_black,
+        .cropbox_enabled = cropbox_.enabled,
+        .cropbox_size = {
+            cropbox_.half_extent[0] * 2.0f,
+            cropbox_.half_extent[1] * 2.0f,
+            cropbox_.half_extent[2] * 2.0f,
+        },
+        .initial_points = static_cast<int64_t>(points_xyz_.size() / 3),
+    };
     loaded_fingerprint_ = captureFingerprint();
 
     has_trainer_.store(false, std::memory_order_release);
@@ -512,9 +583,17 @@ bool TrainingSession::startTraining(std::string& error_out) {
   const int64_t initial_pts_count = static_cast<int64_t>(pts_xyz_snap.size() / 3);
 
   countCameras(frames_snap, cfg_snap, train_cam_count_, val_cam_count_);
+  loaded_fingerprint_ = captureFingerprint();
   loss_iters_.clear();
   loss_values_.clear();
   loss_ema_values_.clear();
+  photo_loss_values_.clear();
+  depth_loss_values_.clear();
+  normal_loss_values_.clear();
+  distortion_loss_values_.clear();
+  reg_loss_values_.clear();
+  splat_count_values_.clear();
+  eval_history_.clear();
   last_recorded_iter_ = -1;
   stop_requested_.store(false, std::memory_order_release);
   pause_requested_.store(false, std::memory_order_release);
@@ -531,6 +610,11 @@ bool TrainingSession::startTraining(std::string& error_out) {
     current_iter_ = 0;
     total_iters_ = cfg_snap.iterations;
     last_loss_ = 0.0f;
+    last_photo_loss_ = 0.0f;
+    last_depth_loss_ = 0.0f;
+    last_normal_loss_ = 0.0f;
+    last_distortion_loss_ = 0.0f;
+    last_reg_loss_ = 0.0f;
     active_splats_ = initial_pts_count;
     cached_sb_lobes_ = cfg_snap.sb_lobes;
     cached_has_skybox_ = cfg_snap.use_skybox && !locked_black_snap;
@@ -539,205 +623,299 @@ bool TrainingSession::startTraining(std::string& error_out) {
     recent_iters_per_sec_ = 0.0;
     speed_samples_.clear();
     last_eval_.reset();
+    pending_eval_points_.clear();
     last_error_.clear();
+  }
+
+  const int val_cam_snap = val_cam_count_;
+  {
+    std::lock_guard<std::mutex> st_lk(state_mutex_);
+    train_loop_paused_ = false;
   }
 
   train_thread_ = std::jthread(
       [this, cfg_snap, cropbox_snap, frames_snap, pts_xyz_snap, pts_rgb_snap,
-       pack_path_snap, locked_black_snap](std::stop_token st) {
+       pack_path_snap, locked_black_snap, val_cam_snap](std::stop_token st) {
         auto fail_init = [&](const std::string& msg) {
           {
             std::lock_guard<std::mutex> lk(load_mutex_);
             loading_status_.active = false;
           }
-          std::lock_guard<std::mutex> st_lk(state_mutex_);
-          state_ = SessionState::Failed;
-          last_error_ = msg;
+          {
+            std::lock_guard<std::mutex> st_lk(state_mutex_);
+            train_loop_paused_ = false;
+            state_ = SessionState::Failed;
+            last_error_ = msg;
+          }
+          pause_cv_.notify_all();
           log::error("Training initialization failed: {}", msg);
         };
 
-        auto pf = std::make_unique<FramePrefetcher>();
-        PrefetcherOptions pf_opts{};
-        pf_opts.resize_factor = cfg_snap.resize_factor;
-        pf_opts.max_width = cfg_snap.max_width;
-        std::string pf_err;
-        if (!pf->init(frames_snap, pack_path_snap, pf_opts, pf_err)) {
-          fail_init(pf_err);
-          return;
-        }
+        try {
+          auto pf = std::make_unique<FramePrefetcher>();
+          PrefetcherOptions pf_opts{};
+          pf_opts.resize_factor = cfg_snap.resize_factor;
+          pf_opts.max_width = cfg_snap.max_width;
+          std::string pf_err;
+          if (!pf->init(frames_snap, pack_path_snap, pf_opts, pf_err)) {
+            fail_init(pf_err);
+            return;
+          }
 
-        if (stop_requested_.load(std::memory_order_acquire) || st.stop_requested()) {
-          pf->close();
+          if (stop_requested_.load(std::memory_order_acquire) || st.stop_requested()) {
+            pf->close();
+            {
+              std::lock_guard<std::mutex> lk(load_mutex_);
+              loading_status_.active = false;
+            }
+            {
+              std::lock_guard<std::mutex> st_lk(state_mutex_);
+              train_loop_paused_ = false;
+              state_ = SessionState::Stopped;
+            }
+            pause_cv_.notify_all();
+            return;
+          }
+
+          GaussianModel init_model;
+          init_model.init_from_points(pts_xyz_snap, pts_rgb_snap, cfg_snap.sb_lobes, 0.50f);
+
+          auto tr = std::make_unique<Trainer>();
+          if (auto init_st = tr->init(
+                  cfg_snap, cropbox_snap, frames_snap, std::move(init_model), locked_black_snap);
+              !init_st) {
+            pf->close();
+            fail_init(init_st.error());
+            return;
+          }
+
+          {
+            std::unique_lock<std::shared_mutex> mlk(model_mutex_);
+            standalone_model_.reset();
+            standalone_skybox_.reset();
+            trainer_ = std::move(tr);
+            prefetcher_ = std::move(pf);
+          }
+
+          const int64_t init_splats = static_cast<int64_t>(trainer_->model().count());
+          const int init_sb = trainer_->model().num_sb_lobes;
+          const bool init_sky = cfg_snap.use_skybox && !trainer_->skybox().locked_closed_black;
+          has_trainer_.store(true, std::memory_order_release);
+          has_splats_.store(init_splats > 0, std::memory_order_release);
+          training_render_dirty_.store(true, std::memory_order_release);
           {
             std::lock_guard<std::mutex> lk(load_mutex_);
             loading_status_.active = false;
           }
-          std::lock_guard<std::mutex> st_lk(state_mutex_);
-          state_ = SessionState::Stopped;
-          return;
-        }
-
-        GaussianModel init_model;
-        init_model.init_from_points(pts_xyz_snap, pts_rgb_snap, cfg_snap.sb_lobes, 0.50f);
-
-        auto tr = std::make_unique<Trainer>();
-        if (auto init_st = tr->init(
-                cfg_snap, cropbox_snap, frames_snap, std::move(init_model), locked_black_snap);
-            !init_st) {
-          pf->close();
-          fail_init(init_st.error());
-          return;
-        }
-
-        {
-          std::unique_lock<std::shared_mutex> mlk(model_mutex_);
-          standalone_model_.reset();
-          standalone_skybox_.reset();
-          trainer_ = std::move(tr);
-          prefetcher_ = std::move(pf);
-        }
-
-        const int64_t init_splats = static_cast<int64_t>(trainer_->model().count());
-        const int init_sb = trainer_->model().num_sb_lobes;
-        const bool init_sky = cfg_snap.use_skybox && !trainer_->skybox().locked_closed_black;
-        has_trainer_.store(true, std::memory_order_release);
-        has_splats_.store(init_splats > 0, std::memory_order_release);
-        training_render_dirty_.store(true, std::memory_order_release);
-        {
-          std::lock_guard<std::mutex> lk(load_mutex_);
-          loading_status_.active = false;
-        }
-        {
-          std::lock_guard<std::mutex> st_lk(state_mutex_);
-          active_splats_ = init_splats;
-          cached_sb_lobes_ = init_sb;
-          cached_has_skybox_ = init_sky;
-          cached_is_point_cloud_ = false;
-          train_elapsed_sec_ = 0.0;
-          speed_samples_.clear();
-        }
-
-        std::mt19937 rng(static_cast<uint32_t>(cfg_snap.seed));
-        std::vector<uint32_t> epoch = trainer_->train_indices();
-        std::vector<uint32_t> schedule;
-        schedule.reserve(static_cast<size_t>(cfg_snap.iterations));
-        for (int it = 0; it < cfg_snap.iterations; ++it) {
-          const size_t pos = static_cast<size_t>(it) % epoch.size();
-          if (pos == 0) std::shuffle(epoch.begin(), epoch.end(), rng);
-          schedule.push_back(epoch[pos]);
-        }
-        prefetcher_->enqueue_schedule(schedule);
-
-        bool failed = false;
-        std::string fail_msg;
-
-        const cudaStream_t tr_stream = trainer_->stream();
-        for (int it = 0; it < cfg_snap.iterations; ++it) {
-          while (pause_requested_.load(std::memory_order_acquire) &&
-                 !stop_requested_.load(std::memory_order_acquire) &&
-                 !st.stop_requested()) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(16));
-          }
-          if (stop_requested_.load(std::memory_order_acquire) || st.stop_requested()) {
-            break;
-          }
-
-          FrameBatchGpu batch{};
-          std::string ferr;
-          if (!prefetcher_->next_frame(batch, ferr, tr_stream)) {
-            failed = true;
-            fail_msg = "next_frame failed: " + ferr;
-            break;
-          }
-
-          auto step_res = trainer_->step_frame(it, schedule[static_cast<size_t>(it)], batch, tr_stream);
-          if (!step_res) {
-            GSPLAT_CUDA_CHECK(cudaStreamSynchronize(tr_stream));
-            failed = true;
-            fail_msg = step_res.error();
-            break;
-          }
-          const TrainStepMetrics metrics = *step_res;
-
-          if (!std::isfinite(metrics.total_loss)) {
-            failed = true;
-            fail_msg = std::format("Non-finite loss at iteration {}", it + 1);
-            break;
-          }
-
-          has_splats_.store(metrics.active_splats > 0, std::memory_order_release);
-          training_render_dirty_.store(true, std::memory_order_release);
           {
             std::lock_guard<std::mutex> st_lk(state_mutex_);
-            current_iter_ = it + 1;
-            last_loss_ = metrics.total_loss;
-            active_splats_ = metrics.active_splats;
+            active_splats_ = init_splats;
+            cached_sb_lobes_ = init_sb;
+            cached_has_skybox_ = init_sky;
+            cached_is_point_cloud_ = false;
+            train_elapsed_sec_ = 0.0;
+            speed_samples_.clear();
           }
 
-          const int completed_it = it + 1;
-          if (completed_it < cfg_snap.iterations && val_cam_count_ > 0 &&
-              (completed_it % 5000 == 0)) {
-            GSPLAT_CUDA_CHECK(cudaStreamSynchronize(tr_stream));
-            std::shared_lock<std::shared_mutex> access_lk(trainer_->model_access_mutex());
-            auto ev_res = trainer_->evaluate(*prefetcher_, tr_stream);
-            GSPLAT_CUDA_CHECK(cudaStreamSynchronize(tr_stream));
-            if (ev_res) {
-              log::info("Eval @ iter {}: views={}, PSNR={:.4f} dB, SSIM={:.4f}, L1={:.4f}",
-                        completed_it, ev_res->num_views, ev_res->mean_psnr,
-                        ev_res->mean_ssim, ev_res->mean_l1);
-              std::lock_guard<std::mutex> st_lk(state_mutex_);
-              last_eval_ = EvalResultSummary{
-                  ev_res->mean_psnr, ev_res->mean_ssim, ev_res->mean_l1, ev_res->num_views};
-            }
+          std::mt19937 rng(static_cast<uint32_t>(cfg_snap.seed));
+          std::vector<uint32_t> epoch = trainer_->train_indices();
+          std::vector<uint32_t> schedule;
+          schedule.reserve(static_cast<size_t>(cfg_snap.iterations));
+          for (int it = 0; it < cfg_snap.iterations; ++it) {
+            const size_t pos = static_cast<size_t>(it) % epoch.size();
+            if (pos == 0) std::shuffle(epoch.begin(), epoch.end(), rng);
+            schedule.push_back(epoch[pos]);
           }
-        }
+          prefetcher_->enqueue_schedule(schedule);
 
-        if (!failed && !stop_requested_.load(std::memory_order_acquire) && !st.stop_requested()) {
-          GSPLAT_CUDA_CHECK(cudaStreamSynchronize(tr_stream));
-          {
-            std::shared_lock<std::shared_mutex> access_lk(trainer_->model_access_mutex());
-            auto ev_res = trainer_->evaluate(*prefetcher_, tr_stream);
-            GSPLAT_CUDA_CHECK(cudaStreamSynchronize(tr_stream));
-            if (ev_res) {
-              log::info("Eval @ iter {}: views={}, PSNR={:.4f} dB, SSIM={:.4f}, L1={:.4f}",
-                        cfg_snap.iterations, ev_res->num_views, ev_res->mean_psnr,
-                        ev_res->mean_ssim, ev_res->mean_l1);
-              std::lock_guard<std::mutex> st_lk(state_mutex_);
-              last_eval_ = EvalResultSummary{
-                  ev_res->mean_psnr, ev_res->mean_ssim, ev_res->mean_l1, ev_res->num_views};
+          bool failed = false;
+          std::string fail_msg;
+
+          const cudaStream_t tr_stream = trainer_->stream();
+          for (int it = 0; it < cfg_snap.iterations; ++it) {
+            if (pause_requested_.load(std::memory_order_acquire) &&
+                !stop_requested_.load(std::memory_order_acquire) &&
+                !st.stop_requested()) {
+              const cudaError_t sync_err = cudaStreamSynchronize(tr_stream);
+              if (sync_err != cudaSuccess) {
+                (void)cudaGetLastError();
+                failed = true;
+                fail_msg = std::string("CUDA stream error before pause: ") + cudaGetErrorString(sync_err);
+                break;
+              }
+              trainer_->release_viewer_snapshot_buffers();
+              training_render_dirty_.store(true, std::memory_order_release);
+              {
+                std::unique_lock<std::mutex> st_lk(state_mutex_);
+                train_loop_paused_ = true;
+                pause_cv_.notify_all();
+                pause_cv_.wait(st_lk, [&]() {
+                  return !pause_requested_.load(std::memory_order_acquire) ||
+                         stop_requested_.load(std::memory_order_acquire) ||
+                         st.stop_requested();
+                });
+                train_loop_paused_ = false;
+                pause_cv_.notify_all();
+              }
             }
-          }
-          if (trainer_->config().crop_to_cropbox && trainer_->cropbox().enabled) {
-            const int cropped_active = trainer_->apply_cropbox_roi(tr_stream);
-            GSPLAT_CUDA_CHECK(cudaStreamSynchronize(tr_stream));
-            has_splats_.store(cropped_active > 0, std::memory_order_release);
+            if (stop_requested_.load(std::memory_order_acquire) || st.stop_requested()) {
+              break;
+            }
+
+            FrameBatchGpu batch{};
+            std::string ferr;
+            if (!prefetcher_->next_frame(batch, ferr, tr_stream)) {
+              failed = true;
+              fail_msg = "next_frame failed: " + ferr;
+              break;
+            }
+
+            auto step_res = trainer_->step_frame(it, schedule[static_cast<size_t>(it)], batch, tr_stream);
+            if (!step_res) {
+              (void)cudaStreamSynchronize(tr_stream);
+              (void)cudaGetLastError();
+              failed = true;
+              fail_msg = step_res.error();
+              break;
+            }
+            const TrainStepMetrics metrics = *step_res;
+
+            if (!std::isfinite(metrics.total_loss)) {
+              failed = true;
+              fail_msg = std::format("Non-finite loss at iteration {}", it + 1);
+              break;
+            }
+
+            has_splats_.store(metrics.active_splats > 0, std::memory_order_release);
             training_render_dirty_.store(true, std::memory_order_release);
-            std::lock_guard<std::mutex> st_lk(state_mutex_);
-            active_splats_ = cropped_active;
-          }
-        } else {
-          GSPLAT_CUDA_CHECK(cudaStreamSynchronize(tr_stream));
-        }
+            {
+              std::lock_guard<std::mutex> st_lk(state_mutex_);
+              current_iter_ = it + 1;
+              last_loss_ = metrics.total_loss;
+              last_photo_loss_ = metrics.photometric_loss;
+              last_depth_loss_ = metrics.depth_loss;
+              last_normal_loss_ = metrics.normal_loss;
+              last_distortion_loss_ = metrics.distortion_loss;
+              last_reg_loss_ = metrics.reg_loss;
+              active_splats_ = metrics.active_splats;
+            }
 
-        std::lock_guard<std::mutex> st_lk(state_mutex_);
-        if (failed) {
-          state_ = SessionState::Failed;
-          last_error_ = fail_msg;
-          log::error("Training error: {}", fail_msg);
-        } else if (stop_requested_.load(std::memory_order_acquire) || st.stop_requested()) {
-          state_ = SessionState::Stopped;
-          if (current_iter_ > 0) {
-            has_unexported_result_.store(true, std::memory_order_release);
+            const int completed_it = it + 1;
+            if (completed_it < cfg_snap.iterations && val_cam_snap > 0 &&
+                (completed_it % 5000 == 0)) {
+              GSPLAT_CUDA_CHECK(cudaStreamSynchronize(tr_stream));
+              std::shared_lock<std::shared_mutex> access_lk(trainer_->model_access_mutex());
+              auto ev_res = trainer_->evaluate(*prefetcher_, tr_stream);
+              GSPLAT_CUDA_CHECK(cudaStreamSynchronize(tr_stream));
+              if (ev_res) {
+                log::info("Eval @ iter {}: views={}, PSNR={:.4f} dB, SSIM={:.4f}, L1={:.4f}",
+                          completed_it, ev_res->num_views, ev_res->mean_psnr,
+                          ev_res->mean_ssim, ev_res->mean_l1);
+                std::lock_guard<std::mutex> st_lk(state_mutex_);
+                last_eval_ = EvalResultSummary{
+                    ev_res->mean_psnr, ev_res->mean_ssim, ev_res->mean_l1, ev_res->num_views};
+                pending_eval_points_.push_back(EvalHistoryPoint{
+                    static_cast<float>(completed_it), ev_res->mean_psnr,
+                    ev_res->mean_ssim, ev_res->mean_l1});
+              }
+            }
           }
-          log::info("Training stopped at iteration {}", current_iter_);
-        } else {
-          state_ = SessionState::Completed;
-          if (current_iter_ > 0) {
-            has_unexported_result_.store(true, std::memory_order_release);
+
+          if (!failed && !stop_requested_.load(std::memory_order_acquire) && !st.stop_requested()) {
+            GSPLAT_CUDA_CHECK(cudaStreamSynchronize(tr_stream));
+            trainer_->release_viewer_snapshot_buffers();
+            {
+              std::shared_lock<std::shared_mutex> access_lk(trainer_->model_access_mutex());
+              auto ev_res = trainer_->evaluate(*prefetcher_, tr_stream);
+              GSPLAT_CUDA_CHECK(cudaStreamSynchronize(tr_stream));
+              if (ev_res) {
+                log::info("Eval @ iter {}: views={}, PSNR={:.4f} dB, SSIM={:.4f}, L1={:.4f}",
+                          cfg_snap.iterations, ev_res->num_views, ev_res->mean_psnr,
+                          ev_res->mean_ssim, ev_res->mean_l1);
+                std::lock_guard<std::mutex> st_lk(state_mutex_);
+                last_eval_ = EvalResultSummary{
+                    ev_res->mean_psnr, ev_res->mean_ssim, ev_res->mean_l1, ev_res->num_views};
+                pending_eval_points_.push_back(EvalHistoryPoint{
+                    static_cast<float>(cfg_snap.iterations), ev_res->mean_psnr,
+                    ev_res->mean_ssim, ev_res->mean_l1});
+              }
+            }
+            if (trainer_->config().crop_to_cropbox && trainer_->cropbox().enabled) {
+              const int cropped_active = trainer_->apply_cropbox_roi(tr_stream);
+              GSPLAT_CUDA_CHECK(cudaStreamSynchronize(tr_stream));
+              has_splats_.store(cropped_active > 0, std::memory_order_release);
+              training_render_dirty_.store(true, std::memory_order_release);
+              std::lock_guard<std::mutex> st_lk(state_mutex_);
+              active_splats_ = cropped_active;
+            }
+          } else {
+            (void)cudaStreamSynchronize(tr_stream);
+            (void)cudaGetLastError();
+            trainer_->release_viewer_snapshot_buffers();
           }
-          log::info("Training completed ({} iterations)", current_iter_);
+
+          {
+            std::lock_guard<std::mutex> st_lk(state_mutex_);
+            train_loop_paused_ = false;
+            if (failed) {
+              state_ = SessionState::Failed;
+              last_error_ = fail_msg;
+              log::error("Training error: {}", fail_msg);
+            } else if (stop_requested_.load(std::memory_order_acquire) || st.stop_requested()) {
+              state_ = SessionState::Stopped;
+              if (current_iter_ > 0) {
+                has_unexported_result_.store(true, std::memory_order_release);
+              }
+              log::info("Training stopped at iteration {}", current_iter_);
+            } else {
+              state_ = SessionState::Completed;
+              if (current_iter_ > 0) {
+                has_unexported_result_.store(true, std::memory_order_release);
+              }
+              log::info("Training completed ({} iterations)", current_iter_);
+            }
+            training_render_dirty_.store(true, std::memory_order_release);
+          }
+          pause_cv_.notify_all();
+        } catch (const std::exception& e) {
+          {
+            std::shared_lock<std::shared_mutex> mlk(model_mutex_);
+            if (trainer_) {
+              if (trainer_->stream() != nullptr) {
+                (void)cudaStreamSynchronize(trainer_->stream());
+              }
+              (void)cudaGetLastError();
+              trainer_->release_viewer_snapshot_buffers();
+            }
+          }
+          {
+            std::lock_guard<std::mutex> lk(load_mutex_);
+            loading_status_.active = false;
+          }
+          {
+            std::lock_guard<std::mutex> st_lk(state_mutex_);
+            train_loop_paused_ = false;
+            state_ = SessionState::Failed;
+            last_error_ = e.what();
+            training_render_dirty_.store(true, std::memory_order_release);
+          }
+          pause_cv_.notify_all();
+          log::error("Training worker exception: {}", e.what());
+        } catch (...) {
+          {
+            std::lock_guard<std::mutex> lk(load_mutex_);
+            loading_status_.active = false;
+          }
+          {
+            std::lock_guard<std::mutex> st_lk(state_mutex_);
+            train_loop_paused_ = false;
+            state_ = SessionState::Failed;
+            last_error_ = "Unknown training worker exception";
+            training_render_dirty_.store(true, std::memory_order_release);
+          }
+          pause_cv_.notify_all();
+          log::error("Training worker encountered an unknown exception");
         }
-        training_render_dirty_.store(true, std::memory_order_release);
       });
 
   return true;
@@ -751,19 +929,26 @@ void TrainingSession::pauseTraining() {
       return;
     }
   }
-  std::lock_guard<std::mutex> st_lk(state_mutex_);
-  if (state_ == SessionState::Training) {
-    pause_requested_.store(true, std::memory_order_release);
-    state_ = SessionState::Paused;
-  } else if (state_ == SessionState::Paused) {
-    pause_requested_.store(false, std::memory_order_release);
-    state_ = SessionState::Training;
+  {
+    std::lock_guard<std::mutex> st_lk(state_mutex_);
+    if (state_ == SessionState::Training) {
+      pause_requested_.store(true, std::memory_order_release);
+      state_ = SessionState::Paused;
+    } else if (state_ == SessionState::Paused) {
+      pause_requested_.store(false, std::memory_order_release);
+      state_ = SessionState::Training;
+    }
   }
+  pause_cv_.notify_all();
 }
 
 void TrainingSession::stopTraining() {
-  stop_requested_.store(true, std::memory_order_release);
-  pause_requested_.store(false, std::memory_order_release);
+  {
+    std::lock_guard<std::mutex> st_lk(state_mutex_);
+    stop_requested_.store(true, std::memory_order_release);
+    pause_requested_.store(false, std::memory_order_release);
+  }
+  pause_cv_.notify_all();
 }
 
 bool TrainingSession::resetTraining(std::string& error_out) {
@@ -787,12 +972,24 @@ bool TrainingSession::resetTraining(std::string& error_out) {
   loss_iters_.clear();
   loss_values_.clear();
   loss_ema_values_.clear();
+  photo_loss_values_.clear();
+  depth_loss_values_.clear();
+  normal_loss_values_.clear();
+  distortion_loss_values_.clear();
+  reg_loss_values_.clear();
+  splat_count_values_.clear();
+  eval_history_.clear();
   last_recorded_iter_ = -1;
   {
     std::lock_guard<std::mutex> st_lk(state_mutex_);
     current_iter_ = 0;
     total_iters_ = config_.iterations;
     last_loss_ = 0.0f;
+    last_photo_loss_ = 0.0f;
+    last_depth_loss_ = 0.0f;
+    last_normal_loss_ = 0.0f;
+    last_distortion_loss_ = 0.0f;
+    last_reg_loss_ = 0.0f;
     active_splats_ = has_standalone ? static_cast<int64_t>(standalone_model_->count())
                                     : static_cast<int64_t>(points_xyz_.size() / 3);
     cached_sb_lobes_ = standalone_model_ ? standalone_model_->num_sb_lobes : 0;
@@ -802,6 +999,7 @@ bool TrainingSession::resetTraining(std::string& error_out) {
     recent_iters_per_sec_ = 0.0;
     speed_samples_.clear();
     last_eval_.reset();
+    pending_eval_points_.clear();
     last_error_.clear();
     state_ = frames_.empty()
                  ? (standalone_model_ ? SessionState::StandaloneReady : SessionState::Idle)
@@ -819,6 +1017,7 @@ void TrainingSession::pollUpdates(double dt_seconds) {
   }
   for (auto& entry : fresh_logs) {
     log_lines_.push_back(std::move(entry));
+    ++total_log_count_;
     while (log_lines_.size() > kMaxLogLines) {
       log_lines_.pop_front();
     }
@@ -840,13 +1039,23 @@ void TrainingSession::pollUpdates(double dt_seconds) {
         recent_iters_per_sec_ = static_cast<double>(di) / dt;
       }
     }
-    if (current_iter_ > last_recorded_iter_ && std::isfinite(last_loss_)) {
+    if (current_iter_ > 0 && current_iter_ > last_recorded_iter_ && std::isfinite(last_loss_)) {
       last_recorded_iter_ = current_iter_;
       loss_iters_.push_back(static_cast<float>(current_iter_));
       loss_values_.push_back(last_loss_);
       const float prev_ema = loss_ema_values_.empty() ? last_loss_ : loss_ema_values_.back();
       loss_ema_values_.push_back(0.95f * prev_ema + 0.05f * last_loss_);
+      photo_loss_values_.push_back(std::isfinite(last_photo_loss_) ? last_photo_loss_ : 0.0f);
+      depth_loss_values_.push_back(std::isfinite(last_depth_loss_) ? last_depth_loss_ : 0.0f);
+      normal_loss_values_.push_back(std::isfinite(last_normal_loss_) ? last_normal_loss_ : 0.0f);
+      distortion_loss_values_.push_back(std::isfinite(last_distortion_loss_) ? last_distortion_loss_ : 0.0f);
+      reg_loss_values_.push_back(std::isfinite(last_reg_loss_) ? last_reg_loss_ : 0.0f);
+      splat_count_values_.push_back(static_cast<float>(active_splats_) * 1.0e-6f);
     }
+  }
+  if (!pending_eval_points_.empty()) {
+    eval_history_.insert(eval_history_.end(), pending_eval_points_.begin(), pending_eval_points_.end());
+    pending_eval_points_.clear();
   }
 }
 
@@ -866,19 +1075,22 @@ bool TrainingSession::copyModelSnapshot(GaussianModel& out_model,
   std::shared_lock<std::shared_mutex> access_lk;
   const GaussianModel* src_m = nullptr;
   const SkyboxSH* src_s = nullptr;
-  if (trainer_ && trainer_->model().count() > 0) {
+  if (trainer_) {
     access_lk = std::shared_lock<std::shared_mutex>(trainer_->model_access_mutex());
-    if (trainer_->stream() != nullptr) {
-      cudaStreamSynchronize(trainer_->stream());
+    if (trainer_->model().count() > 0) {
+      if (trainer_->stream() != nullptr) {
+        cudaStreamSynchronize(trainer_->stream());
+      }
+      src_m = &trainer_->model();
+      src_s = &trainer_->skybox();
+      out_has_skybox = trainer_->config().use_skybox && !src_s->locked_closed_black;
     }
-    src_m = &trainer_->model();
-    src_s = &trainer_->skybox();
-    out_has_skybox = config_.use_skybox && !src_s->locked_closed_black;
   } else if (standalone_model_ && standalone_model_->count() > 0) {
     src_m = standalone_model_.get();
     src_s = standalone_skybox_.get();
     out_has_skybox = (src_s != nullptr && !src_s->locked_closed_black);
-  } else {
+  }
+  if (src_m == nullptr) {
     error_out = "No splat model available";
     return false;
   }
@@ -927,7 +1139,12 @@ bool TrainingSession::startExport(const ExportRequest& request, std::string& err
 
   SessionState cur_state = SessionState::Idle;
   {
-    std::lock_guard<std::mutex> st_lk(state_mutex_);
+    std::unique_lock<std::mutex> st_lk(state_mutex_);
+    if (state_ == SessionState::Paused && !train_loop_paused_) {
+      pause_cv_.wait(st_lk, [&]() {
+        return train_loop_paused_ || state_ != SessionState::Paused;
+      });
+    }
     cur_state = state_;
   }
   const bool active_stepping = (cur_state == SessionState::Training);
@@ -937,10 +1154,13 @@ bool TrainingSession::startExport(const ExportRequest& request, std::string& err
   size_t needed_vram = 0;
   {
     std::shared_lock<std::shared_mutex> lk(model_mutex_);
-    if (trainer_ && trainer_->model().count() > 0) {
-      has_model = true;
-      has_skybox = config_.use_skybox && !trainer_->skybox().locked_closed_black;
-      needed_vram = estimate_model_gpu_bytes(trainer_->model());
+    if (trainer_) {
+      std::shared_lock<std::shared_mutex> access_lk(trainer_->model_access_mutex());
+      if (trainer_->model().count() > 0) {
+        has_model = true;
+        has_skybox = trainer_->config().use_skybox && !trainer_->skybox().locked_closed_black;
+        needed_vram = estimate_model_gpu_bytes(trainer_->model());
+      }
     } else if (standalone_model_ && standalone_model_->count() > 0) {
       has_model = true;
       has_skybox = (standalone_skybox_ != nullptr && !standalone_skybox_->locked_closed_black);
@@ -976,7 +1196,7 @@ bool TrainingSession::startExport(const ExportRequest& request, std::string& err
     export_status_ = ExportStatus{
         true, 0.1f,
         request.format == ExportFormat::SOG ? "正在导出 SOG..." : "正在导出 PLY...",
-        "", false};
+        "", request.path, false};
   }
 
   const bool with_bg = request.include_background && has_skybox;
@@ -995,13 +1215,15 @@ bool TrainingSession::startExport(const ExportRequest& request, std::string& err
       std::shared_lock<std::shared_mutex> access_lk;
       const GaussianModel* src_m = nullptr;
       const SkyboxSH* src_s = nullptr;
-      if (trainer_ && trainer_->model().count() > 0) {
+      if (trainer_) {
         access_lk = std::shared_lock<std::shared_mutex>(trainer_->model_access_mutex());
-        if (trainer_->stream() != nullptr) {
-          cudaStreamSynchronize(trainer_->stream());
+        if (trainer_->model().count() > 0) {
+          if (trainer_->stream() != nullptr) {
+            cudaStreamSynchronize(trainer_->stream());
+          }
+          src_m = &trainer_->model();
+          src_s = &trainer_->skybox();
         }
-        src_m = &trainer_->model();
-        src_s = &trainer_->skybox();
       } else if (standalone_model_ && standalone_model_->count() > 0) {
         src_m = standalone_model_.get();
         src_s = standalone_skybox_.get();
@@ -1028,6 +1250,7 @@ bool TrainingSession::startExport(const ExportRequest& request, std::string& err
     export_status_.active = false;
     export_status_.progress = st ? 1.0f : 0.0f;
     export_status_.last_error = !st;
+    export_status_.last_path = st ? request.path : std::filesystem::path{};
     export_status_.last_message =
         st ? ("导出成功: " + path_to_utf8(request.path)) : ("导出失败: " + st.error());
   });
@@ -1035,11 +1258,27 @@ bool TrainingSession::startExport(const ExportRequest& request, std::string& err
 }
 
 bool TrainingSession::saveCheckpoint(const std::filesystem::path& path, std::string& error_out) {
+  {
+    std::unique_lock<std::mutex> st_lk(state_mutex_);
+    if (state_ == SessionState::Paused && !train_loop_paused_) {
+      pause_cv_.wait(st_lk, [&]() {
+        return train_loop_paused_ || state_ != SessionState::Paused;
+      });
+    }
+    if (state_ == SessionState::Training) {
+      error_out = "请先暂停或停止训练后再保存 Checkpoint";
+      return false;
+    }
+  }
   std::shared_lock<std::shared_mutex> lk(model_mutex_);
   const int cur_it = stats().iteration;
   Status st;
-  if (trainer_ && trainer_->model().count() > 0) {
+  if (trainer_) {
     std::shared_lock<std::shared_mutex> access_lk(trainer_->model_access_mutex());
+    if (trainer_->model().count() == 0) {
+      error_out = "No splat model available";
+      return false;
+    }
     const cudaStream_t tr_stream = trainer_->stream();
     if (tr_stream != nullptr) {
       cudaStreamSynchronize(tr_stream);
@@ -1047,7 +1286,7 @@ bool TrainingSession::saveCheckpoint(const std::filesystem::path& path, std::str
     OptimizerStateSnapshot opt_snap;
     AppearanceStateSnapshot app_snap;
     trainer_->export_checkpoint_states(opt_snap, app_snap, tr_stream);
-    st = save_checkpoint(path, cur_it, config_, cropbox_,
+    st = save_checkpoint(path, cur_it, trainer_->config(), trainer_->cropbox(),
                          trainer_->model(), trainer_->skybox(), tr_stream,
                          &opt_snap, &app_snap);
   } else if (standalone_model_ && standalone_model_->count() > 0) {
@@ -1078,10 +1317,11 @@ ExportStatus TrainingSession::exportStatus() const {
 
 TrainingStats TrainingSession::stats() const {
   std::lock_guard<std::mutex> lk(state_mutex_);
+  const int eff_total = (state_ == SessionState::DatasetReady) ? config_.iterations : total_iters_;
   return TrainingStats{
       .state = state_,
       .iteration = current_iter_,
-      .total_iterations = total_iters_,
+      .total_iterations = eff_total,
       .loss = last_loss_,
       .splat_count = active_splats_,
       .elapsed_seconds = train_elapsed_sec_,
@@ -1116,6 +1356,7 @@ void TrainingSession::clearError() {
 void TrainingSession::clearLogs() {
   log::clear_history();
   log_lines_.clear();
+  total_log_count_ = 0;
   bool dummy_reset = false;
   (void)log::fetch_since(last_log_gen_, dummy_reset);
 }

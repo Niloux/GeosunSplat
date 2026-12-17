@@ -175,6 +175,10 @@ Result<LoadedSceneBundle> load_scene_bundle_and_dataset(
     out.config = pol.config;
     out.cropbox = pol.cropbox;
     out.locked_closed_black = pol.locked_closed_black;
+    out.has_masks = pol.has_masks;
+    out.has_depths = pol.has_depths;
+    out.has_normals = pol.has_normals;
+    out.has_rolling_shutter = pol.has_rolling_shutter;
     out.has_supervision_pack = pol.has_supervision_pack;
     if (out.has_supervision_pack) {
       out.supervision_pack_path = data_dir / "supervision.pack";

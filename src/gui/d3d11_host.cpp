@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <utility>
 
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
@@ -55,12 +56,10 @@ namespace geosun::splat::gui {
           alloc_count_(std::exchange(other.alloc_count_, 0)),
           texture_(std::move(other.texture_)),
           srv_(std::move(other.srv_)),
-          fallback_ctx_(std::move(other.fallback_ctx_)),
-          cuda_res_(std::exchange(other.cuda_res_, nullptr)),
+          d3d_ctx_(std::move(other.d3d_ctx_)),
           d_staging_(std::exchange(other.d_staging_, nullptr)),
-          h_fallback_(std::exchange(other.h_fallback_, nullptr)),
-          staging_pixels_(std::exchange(other.staging_pixels_, 0)),
-          registered_(std::exchange(other.registered_, false)) {}
+          h_pinned_(std::exchange(other.h_pinned_, nullptr)),
+          staging_pixels_(std::exchange(other.staging_pixels_, 0)) {}
 
     CudaD3D11Texture& CudaD3D11Texture::operator=(CudaD3D11Texture&& other) noexcept {
         if (this != &other) {
@@ -72,32 +71,25 @@ namespace geosun::splat::gui {
             alloc_count_ = std::exchange(other.alloc_count_, 0);
             texture_ = std::move(other.texture_);
             srv_ = std::move(other.srv_);
-            fallback_ctx_ = std::move(other.fallback_ctx_);
-            cuda_res_ = std::exchange(other.cuda_res_, nullptr);
+            d3d_ctx_ = std::move(other.d3d_ctx_);
             d_staging_ = std::exchange(other.d_staging_, nullptr);
-            h_fallback_ = std::exchange(other.h_fallback_, nullptr);
+            h_pinned_ = std::exchange(other.h_pinned_, nullptr);
             staging_pixels_ = std::exchange(other.staging_pixels_, 0);
-            registered_ = std::exchange(other.registered_, false);
         }
         return *this;
     }
 
     void CudaD3D11Texture::reset() {
-        if (registered_ && cuda_res_ != nullptr) {
-            cudaGraphicsUnregisterResource(cuda_res_);
-            cuda_res_ = nullptr;
-            registered_ = false;
-        }
         if (d_staging_ != nullptr) {
             cudaFree(d_staging_);
             d_staging_ = nullptr;
             staging_pixels_ = 0;
         }
-        if (h_fallback_ != nullptr) {
-            cudaFreeHost(h_fallback_);
-            h_fallback_ = nullptr;
+        if (h_pinned_ != nullptr) {
+            cudaFreeHost(h_pinned_);
+            h_pinned_ = nullptr;
         }
-        fallback_ctx_.Reset();
+        d3d_ctx_.Reset();
         srv_.Reset();
         texture_.Reset();
         width_ = 0;
@@ -109,15 +101,16 @@ namespace geosun::splat::gui {
     bool CudaD3D11Texture::ensureSize(ID3D11Device* device, const int width, const int height) {
         if (!device || width <= 0 || height <= 0)
             return false;
-        if (width <= tex_width_ && height <= tex_height_ && texture_ && srv_ && d_staging_ &&
-            (registered_ || h_fallback_ != nullptr)) {
+        if (width <= tex_width_ && height <= tex_height_ && texture_ && srv_ && d3d_ctx_ &&
+            d_staging_ != nullptr && h_pinned_ != nullptr) {
             width_ = width;
             height_ = height;
             return true;
         }
 
-        const int alloc_w = std::max(width, tex_width_);
-        const int alloc_h = std::max(height, tex_height_);
+        auto bucket128 = [](const int v) { return ((v + 127) / 128) * 128; };
+        const int alloc_w = std::max(bucket128(width), tex_width_);
+        const int alloc_h = std::max(bucket128(height), tex_height_);
         reset();
         ++alloc_count_;
 
@@ -129,11 +122,12 @@ namespace geosun::splat::gui {
         desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
         desc.SampleDesc.Count = 1;
         desc.SampleDesc.Quality = 0;
-        desc.Usage = D3D11_USAGE_DEFAULT;
+        desc.Usage = D3D11_USAGE_DYNAMIC;
         desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
 
         if (FAILED(device->CreateTexture2D(&desc, nullptr, &texture_))) {
-            log::error("Failed to create D3D11 texture {}x{}", alloc_w, alloc_h);
+            log::error("Failed to create D3D11 dynamic texture {}x{}", alloc_w, alloc_h);
             reset();
             return false;
         }
@@ -154,26 +148,14 @@ namespace geosun::splat::gui {
             reset();
             return false;
         }
-        staging_pixels_ = pixels;
-
-        if (const cudaError_t err = cudaGraphicsD3D11RegisterResource(
-                &cuda_res_, texture_.Get(), cudaGraphicsRegisterFlagsNone);
-            err == cudaSuccess) {
-            registered_ = true;
-        } else {
-            (void)cudaGetLastError();
-            log::warn("cudaGraphicsD3D11RegisterResource failed ({}), using pinned host D3D11 fallback",
-                      cudaGetErrorString(err));
-            cuda_res_ = nullptr;
-            registered_ = false;
-            if (const cudaError_t host_err = cudaMallocHost(&h_fallback_, pixels * sizeof(uchar4));
-                host_err != cudaSuccess) {
-                log::error("cudaMallocHost fallback {}x{} failed: {}", alloc_w, alloc_h, cudaGetErrorString(host_err));
-                reset();
-                return false;
-            }
-            device->GetImmediateContext(&fallback_ctx_);
+        if (const cudaError_t host_err = cudaMallocHost(&h_pinned_, pixels * sizeof(uchar4));
+            host_err != cudaSuccess) {
+            log::error("cudaMallocHost pinned {}x{} failed: {}", alloc_w, alloc_h, cudaGetErrorString(host_err));
+            reset();
+            return false;
         }
+        staging_pixels_ = pixels;
+        device->GetImmediateContext(&d3d_ctx_);
 
         tex_width_ = alloc_w;
         tex_height_ = alloc_h;
@@ -183,51 +165,41 @@ namespace geosun::splat::gui {
     }
 
     bool CudaD3D11Texture::uploadFromStaging(cudaStream_t stream) {
-        if (!d_staging_ || width_ <= 0 || height_ <= 0)
+        if (!d_staging_ || !h_pinned_ || !d3d_ctx_ || !texture_ || width_ <= 0 || height_ <= 0)
             return false;
 
-        if (registered_ && cuda_res_) {
-            if (const cudaError_t err = cudaGraphicsMapResources(1, &cuda_res_, stream); err != cudaSuccess) {
-                log::error("cudaGraphicsMapResources failed: {}", cudaGetErrorString(err));
-                return false;
-            }
-
-            cudaArray_t array = nullptr;
-            const cudaError_t arr_err = cudaGraphicsSubResourceGetMappedArray(&array, cuda_res_, 0, 0);
-            cudaError_t copy_err = cudaSuccess;
-            if (arr_err == cudaSuccess && array != nullptr) {
-                const size_t pitch = static_cast<size_t>(width_) * sizeof(uchar4);
-                copy_err = cudaMemcpy2DToArrayAsync(
-                    array, 0, 0,
-                    d_staging_, pitch,
-                    pitch, static_cast<size_t>(height_),
-                    cudaMemcpyDeviceToDevice, stream);
-            }
-
-            const cudaError_t unmap_err = cudaGraphicsUnmapResources(1, &cuda_res_, stream);
-            if (arr_err != cudaSuccess || copy_err != cudaSuccess || unmap_err != cudaSuccess) {
-                log::error("CUDA->D3D11 texture copy failed (arr={}, copy={}, unmap={})",
-                           cudaGetErrorString(arr_err), cudaGetErrorString(copy_err), cudaGetErrorString(unmap_err));
-                return false;
-            }
-            return true;
-        }
-
-        if (!h_fallback_ || !fallback_ctx_ || !texture_)
-            return false;
-
-        const size_t bytes = static_cast<size_t>(width_) * static_cast<size_t>(height_) * sizeof(uchar4);
-        if (const cudaError_t err = cudaMemcpyAsync(h_fallback_, d_staging_, bytes, cudaMemcpyDeviceToHost, stream);
+        // Avoid cudaGraphicsMapResources/UnmapResources WDDM cross-engine fence stalls during
+        // concurrent CUDA training: transfer RGBA8 via async PCIe DMA to pinned host memory and
+        // rename the dynamic D3D11 texture with D3D11_MAP_WRITE_DISCARD.
+        const size_t row_bytes = static_cast<size_t>(width_) * sizeof(uchar4);
+        const size_t bytes = row_bytes * static_cast<size_t>(height_);
+        if (const cudaError_t err = cudaMemcpyAsync(h_pinned_, d_staging_, bytes, cudaMemcpyDeviceToHost, stream);
             err != cudaSuccess) {
-            log::error("Pinned D3D11 fallback memcpy failed: {}", cudaGetErrorString(err));
+            log::error("Pinned D3D11 staging D2H memcpy failed: {}", cudaGetErrorString(err));
             return false;
         }
         if (const cudaError_t err = cudaStreamSynchronize(stream); err != cudaSuccess) {
-            log::error("Pinned D3D11 fallback sync failed: {}", cudaGetErrorString(err));
+            log::error("Pinned D3D11 staging sync failed: {}", cudaGetErrorString(err));
             return false;
         }
-        const D3D11_BOX box{0, 0, 0, static_cast<UINT>(width_), static_cast<UINT>(height_), 1};
-        fallback_ctx_->UpdateSubresource(texture_.Get(), 0, &box, h_fallback_, static_cast<UINT>(width_ * 4), 0);
+
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (FAILED(d3d_ctx_->Map(texture_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)) || !mapped.pData) {
+            log::error("D3D11 Map(WRITE_DISCARD) failed for {}x{}", width_, height_);
+            return false;
+        }
+        auto* dst = static_cast<uint8_t*>(mapped.pData);
+        const auto* src = reinterpret_cast<const uint8_t*>(h_pinned_);
+        if (mapped.RowPitch == row_bytes) {
+            std::memcpy(dst, src, bytes);
+        } else {
+            for (int y = 0; y < height_; ++y) {
+                std::memcpy(dst + static_cast<size_t>(y) * mapped.RowPitch,
+                            src + static_cast<size_t>(y) * row_bytes,
+                            row_bytes);
+            }
+        }
+        d3d_ctx_->Unmap(texture_.Get(), 0);
         return true;
     }
 
@@ -235,7 +207,7 @@ namespace geosun::splat::gui {
         if (!device || !rgba || width <= 0 || height <= 0)
             return false;
 
-        if (width > tex_width_ || height > tex_height_ || !texture_ || !srv_) {
+        if (width > tex_width_ || height > tex_height_ || !texture_ || !srv_ || !d3d_ctx_) {
             const int alloc_w = std::max(width, tex_width_);
             const int alloc_h = std::max(height, tex_height_);
             reset();
@@ -247,8 +219,9 @@ namespace geosun::splat::gui {
             desc.ArraySize = 1;
             desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
             desc.SampleDesc.Count = 1;
-            desc.Usage = D3D11_USAGE_DEFAULT;
+            desc.Usage = D3D11_USAGE_DYNAMIC;
             desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
 
             if (FAILED(device->CreateTexture2D(&desc, nullptr, &texture_))) {
                 reset();
@@ -262,16 +235,29 @@ namespace geosun::splat::gui {
                 reset();
                 return false;
             }
+            device->GetImmediateContext(&d3d_ctx_);
             tex_width_ = alloc_w;
             tex_height_ = alloc_h;
         }
 
         width_ = width;
         height_ = height;
-        Microsoft::WRL::ComPtr<ID3D11DeviceContext> ctx;
-        device->GetImmediateContext(&ctx);
-        const D3D11_BOX box{0, 0, 0, static_cast<UINT>(width), static_cast<UINT>(height), 1};
-        ctx->UpdateSubresource(texture_.Get(), 0, &box, rgba, static_cast<UINT>(width * 4), 0);
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (FAILED(d3d_ctx_->Map(texture_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)) || !mapped.pData) {
+            return false;
+        }
+        const size_t row_bytes = static_cast<size_t>(width) * 4u;
+        auto* dst = static_cast<uint8_t*>(mapped.pData);
+        if (mapped.RowPitch == row_bytes) {
+            std::memcpy(dst, rgba, row_bytes * static_cast<size_t>(height));
+        } else {
+            for (int y = 0; y < height; ++y) {
+                std::memcpy(dst + static_cast<size_t>(y) * mapped.RowPitch,
+                            rgba + static_cast<size_t>(y) * row_bytes,
+                            row_bytes);
+            }
+        }
+        d3d_ctx_->Unmap(texture_.Get(), 0);
         return true;
     }
 
@@ -317,7 +303,7 @@ namespace geosun::splat::gui {
             LR_DEFAULTCOLOR | LR_SHARED));
         wc_.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512));
         wc_.lpszClassName = kWindowClassName;
-        RegisterClassExW(&wc_);
+        class_registered_ = (RegisterClassExW(&wc_) != 0);
 
         const float main_scale = ImGui_ImplWin32_GetDpiScaleForMonitor(
             MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY));
@@ -355,7 +341,10 @@ namespace geosun::splat::gui {
             cleanupDeviceD3D();
             DestroyWindow(hwnd_);
             hwnd_ = nullptr;
-            UnregisterClassW(kWindowClassName, wc_.hInstance);
+            if (class_registered_) {
+                UnregisterClassW(kWindowClassName, wc_.hInstance);
+                class_registered_ = false;
+            }
             return false;
         }
 
@@ -390,9 +379,13 @@ namespace geosun::splat::gui {
         }
         cleanupDeviceD3D();
         if (hwnd_) {
+            captureWindowPlacement();
             DestroyWindow(hwnd_);
             hwnd_ = nullptr;
+        }
+        if (class_registered_) {
             UnregisterClassW(kWindowClassName, wc_.hInstance);
+            class_registered_ = false;
         }
         if (com_initialized_) {
             CoUninitialize();
@@ -415,23 +408,51 @@ namespace geosun::splat::gui {
             ShowWindow(hwnd_, IsZoomed(hwnd_) ? SW_RESTORE : SW_MAXIMIZE);
     }
 
-    bool D3D11Host::isMaximized() const noexcept {
-        return hwnd_ != nullptr && IsZoomed(hwnd_) != FALSE;
-    }
-
-    void D3D11Host::windowRestoredSize(int& w, int& h) const noexcept {
-        if (!hwnd_)
+    void D3D11Host::captureWindowPlacement() noexcept {
+        if (!hwnd_ || !IsWindow(hwnd_))
             return;
         WINDOWPLACEMENT wp{};
         wp.length = sizeof(WINDOWPLACEMENT);
         if (GetWindowPlacement(hwnd_, &wp)) {
+            cached_maximized_ =
+                (wp.showCmd == SW_SHOWMAXIMIZED) ||
+                (wp.showCmd == SW_SHOWMINIMIZED && (wp.flags & WPF_RESTORETOMAXIMIZED) != 0);
             const float s = std::max(0.5f, dpi_scale_);
             const int rw = static_cast<int>(std::lround(static_cast<float>(wp.rcNormalPosition.right - wp.rcNormalPosition.left) / s));
             const int rh = static_cast<int>(std::lround(static_cast<float>(wp.rcNormalPosition.bottom - wp.rcNormalPosition.top) / s));
             if (rw >= 640 && rh >= 480) {
-                w = rw;
-                h = rh;
+                cached_restored_w_ = rw;
+                cached_restored_h_ = rh;
             }
+        } else {
+            cached_maximized_ = (IsZoomed(hwnd_) != FALSE);
+        }
+    }
+
+    bool D3D11Host::isMaximized() const noexcept {
+        if (hwnd_ != nullptr && IsWindow(hwnd_))
+            return IsZoomed(hwnd_) != FALSE;
+        return cached_maximized_;
+    }
+
+    void D3D11Host::windowRestoredSize(int& w, int& h) const noexcept {
+        if (hwnd_ != nullptr && IsWindow(hwnd_)) {
+            WINDOWPLACEMENT wp{};
+            wp.length = sizeof(WINDOWPLACEMENT);
+            if (GetWindowPlacement(hwnd_, &wp)) {
+                const float s = std::max(0.5f, dpi_scale_);
+                const int rw = static_cast<int>(std::lround(static_cast<float>(wp.rcNormalPosition.right - wp.rcNormalPosition.left) / s));
+                const int rh = static_cast<int>(std::lround(static_cast<float>(wp.rcNormalPosition.bottom - wp.rcNormalPosition.top) / s));
+                if (rw >= 640 && rh >= 480) {
+                    w = rw;
+                    h = rh;
+                    return;
+                }
+            }
+        }
+        if (cached_restored_w_ >= 640 && cached_restored_h_ >= 480) {
+            w = cached_restored_w_;
+            h = cached_restored_h_;
         }
     }
 
@@ -487,6 +508,9 @@ namespace geosun::splat::gui {
                 std::chrono::duration<float>(now - last_time).count(), 1.0e-4f, 0.25f);
             last_time = now;
 
+            if (on_pre_frame_)
+                on_pre_frame_(dpi_scale_);
+
             ImGui_ImplDX11_NewFrame();
             ImGui_ImplWin32_NewFrame();
             ImGui::NewFrame();
@@ -495,11 +519,13 @@ namespace geosun::splat::gui {
                 on_frame(dt, dpi_scale_);
 
             ImGui::Render();
-            const float clear_rgba[4] = {0.043f, 0.047f, 0.059f, 1.0f}; // #0B0C0F
-            ID3D11RenderTargetView* rtv_ptr = rtv_.Get();
-            context_->OMSetRenderTargets(1, &rtv_ptr, nullptr);
-            context_->ClearRenderTargetView(rtv_ptr, clear_rgba);
-            ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
+            const float clear_rgba[4] = {0.051f, 0.059f, 0.067f, 1.0f}; // #0D0F11
+            if (rtv_) {
+                ID3D11RenderTargetView* rtv_ptr = rtv_.Get();
+                context_->OMSetRenderTargets(1, &rtv_ptr, nullptr);
+                context_->ClearRenderTargetView(rtv_ptr, clear_rgba);
+                ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
+            }
 
             const HRESULT hr = swap_chain_->Present(vsync_ ? 1 : 0, 0);
             swap_chain_occluded_ = (hr == DXGI_STATUS_OCCLUDED);
@@ -580,6 +606,11 @@ namespace geosun::splat::gui {
         if (FAILED(hr))
             return false;
 
+        Microsoft::WRL::ComPtr<IDXGIDevice1> dxgi_dev;
+        if (SUCCEEDED(device_.As(&dxgi_dev)) && dxgi_dev) {
+            dxgi_dev->SetMaximumFrameLatency(1);
+        }
+
         D3D11_SAMPLER_DESC samp_desc{};
         samp_desc.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
         samp_desc.AddressU = D3D11_TEXTURE_ADDRESS_CLAMP;
@@ -613,11 +644,14 @@ namespace geosun::splat::gui {
     }
 
     void D3D11Host::resizeSwapChain(const UINT width, const UINT height) {
-        if (!swap_chain_)
+        if (!swap_chain_ || width == 0 || height == 0)
             return;
         cleanupRenderTarget();
-        swap_chain_->ResizeBuffers(0, width, height, DXGI_FORMAT_UNKNOWN, 0);
-        createRenderTarget();
+        if (SUCCEEDED(swap_chain_->ResizeBuffers(0, width, height, DXGI_FORMAT_UNKNOWN, 0))) {
+            createRenderTarget();
+        } else {
+            log::warn("DXGI ResizeBuffers({}x{}) failed", width, height);
+        }
     }
 
     LRESULT CALLBACK D3D11Host::wndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
@@ -721,8 +755,8 @@ namespace geosun::splat::gui {
             return 0;
         }
         case WM_DROPFILES: {
+            auto drop = reinterpret_cast<HDROP>(wparam);
             if (on_drop_) {
-                auto drop = reinterpret_cast<HDROP>(wparam);
                 const UINT count = DragQueryFileW(drop, 0xFFFFFFFF, nullptr, 0);
                 std::vector<std::filesystem::path> paths;
                 paths.reserve(count);
@@ -736,6 +770,8 @@ namespace geosun::splat::gui {
                 }
                 DragFinish(drop);
                 on_drop_(paths);
+            } else {
+                DragFinish(drop);
             }
             return 0;
         }
@@ -746,9 +782,11 @@ namespace geosun::splat::gui {
         case WM_CLOSE:
             if (on_close_check_ && !on_close_check_())
                 return 0;
+            captureWindowPlacement();
             DestroyWindow(hwnd);
             return 0;
         case WM_DESTROY:
+            hwnd_ = nullptr;
             PostQuitMessage(0);
             return 0;
         default:

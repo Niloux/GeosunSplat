@@ -77,6 +77,8 @@ struct CompareCapture {
 
   bool valid = false;
   bool has_render = false;
+  bool gt_depth_available = false;
+  bool gt_normal_available = false;
   bool has_gt_depth = false;
   bool has_gt_depth_metric = false;
   bool has_gt_normal = false;
@@ -123,6 +125,8 @@ struct CompareCapture {
     alpha_hw_cuda.clear();
     valid = false;
     has_render = false;
+    gt_depth_available = false;
+    gt_normal_available = false;
     has_gt_depth = false;
     has_gt_depth_metric = false;
     has_gt_normal = false;
@@ -165,7 +169,9 @@ class CudaViewportRenderer {
       int width,
       int height,
       const RenderSettings& settings,
-      std::string& error_out);
+      std::string& error_out,
+      bool prefer_snapshot = false,
+      int* out_snapshot_iter = nullptr);
 
   bool renderStandaloneSplat(
       ID3D11Device* d3d_device,
@@ -228,6 +234,8 @@ class CudaViewportRenderer {
       std::string& error_out);
 
   cudaStream_t stream() const noexcept { return viewer_stream_; }
+  double lastGpuRenderMs() const noexcept { return last_gpu_render_ms_; }
+  void invalidatePointCloudCache() noexcept;
 
  private:
   bool enqueueSplatModelWork(
@@ -258,17 +266,23 @@ class CudaViewportRenderer {
       int height,
       const RenderSettings& settings) const;
 
-  void ensureRenderBuffers(int width, int height);
+  bool ensureRenderBuffers(int width, int height);
   bool ensurePointCloudZBuffer(size_t hw);
   bool ensurePointCloudCache(std::span<const float> xyz, std::span<const uint8_t> rgb, size_t hw);
 
   cudaStream_t viewer_stream_ = nullptr;
+  cudaEvent_t ev_gpu_start_ = nullptr;
+  cudaEvent_t ev_gpu_end_ = nullptr;
+  bool gpu_timing_active_ = false;
+  double last_gpu_render_ms_ = 0.0;
   PhaseArena arena_;
   NvJpegDecoder jpeg_decoder_;
   DiffuseEvaluator evaluator_;
 
   int render_w_ = 0;
   int render_h_ = 0;
+  int render_cap_w_ = 0;
+  int render_cap_h_ = 0;
   GpuBuffer<float> raw_rgb_buf_;
   GpuBuffer<float> corrected_rgb_buf_;
   GpuBuffer<float> alpha_buf_;

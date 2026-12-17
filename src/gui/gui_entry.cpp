@@ -7,18 +7,21 @@
 #include "base/log.hpp"
 #include "base/platform.hpp"
 #include "gui/app_context.hpp"
+#include "gui/command_palette.hpp"
 #include "gui/cuda_renderer.hpp"
 #include "gui/d3d11_host.hpp"
 #include "gui/export_modal.hpp"
 #include "gui/gui_helpers.hpp"
 #include "gui/image_compare.hpp"
-#include "gui/log_drawer.hpp"
 #include "gui/nav_camera.hpp"
+#include "gui/outliner_panel.hpp"
 #include "gui/params_panel.hpp"
 #include "gui/sidebar_panel.hpp"
 #include "gui/status_bar.hpp"
+#include "gui/telemetry_dock.hpp"
 #include "gui/theme.hpp"
 #include "gui/title_bar.hpp"
+#include "gui/toast_overlay.hpp"
 #include "gui/ui_state.hpp"
 #include "gui/viewport_bridge.hpp"
 #include "gui/viewport_stage.hpp"
@@ -28,6 +31,7 @@
 #include <imgui_impl_dx11.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <filesystem>
 #include <format>
@@ -75,19 +79,17 @@ int run_gui(GuiLaunchOptions options) {
 
   float applied_dpi_scale = 0.0f;
   auto sync_dpi_scale = [&](float target_dpi) {
-    target_dpi = std::clamp(target_dpi, 1.0f, 2.5f);
+    target_dpi = std::clamp(target_dpi, 0.85f, 2.5f);
     if (std::abs(target_dpi - applied_dpi_scale) > 0.01f) {
       if (applied_dpi_scale > 0.0f) {
         ImGui::GetStyle() = ImGuiStyle{};
         theme::applyGraphiteStyle();
       }
       theme::applyDpiScale(target_dpi);
-      ImGui_ImplDX11_InvalidateDeviceObjects();
-      ImGui_ImplDX11_CreateDeviceObjects();
       applied_dpi_scale = target_dpi;
     }
   };
-  sync_dpi_scale(host.dpiScale());
+  sync_dpi_scale(host.dpiScale() * ui_state.ui_scale_multiplier);
 
   std::string err;
   app::TrainingSession session;
@@ -130,27 +132,58 @@ int run_gui(GuiLaunchOptions options) {
       .compare_panel = compare_panel,
       .gpu_label = gpu_label,
   };
-  ctx.sidebar_open = ui_state.sidebar_open;
-  ctx.sidebar_width = ui_state.sidebar_width;
-  ctx.sidebar_anim = ui_state.sidebar_open ? 1.0f : 0.0f;
-  ctx.log_drawer_open = ui_state.log_drawer_open;
-  ctx.log_drawer_height = ui_state.log_drawer_height;
+  ctx.ui_scale_multiplier = std::clamp(ui_state.ui_scale_multiplier, 0.85f, 1.30f);
+  ctx.left_outliner_width = ui_state.left_outliner_width;
+  ctx.studio_inspector_width = ui_state.studio_inspector_width;
+  ctx.lab_inspector_width = ui_state.lab_inspector_width;
+  ctx.bottom_dock_height = ui_state.bottom_dock_height;
+  ctx.bottom_dock_tab = std::clamp(ui_state.bottom_dock_tab, 0, 2);
+  ctx.lab_param_page = std::clamp(ui_state.lab_param_page, 0, 5);
+  ctx.lab_mode = false;
+  ctx.zen_mode = false;
+  ctx.inspector_open = true;
   render_settings.show_frustums = ui_state.show_frustums;
   render_settings.show_cropbox = ui_state.show_cropbox;
   ctx.show_gizmo = ui_state.show_gizmo;
   ctx.show_hud = ui_state.show_hud;
 
   host.setDropCallback([&](const std::vector<std::filesystem::path>& paths) {
+    auto lower_ext = [](const std::filesystem::path& p) {
+      std::string ext = path_to_utf8(p.extension());
+      for (char& c : ext) {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+      }
+      return ext;
+    };
+    std::filesystem::path dropped_config;
+    std::filesystem::path dropped_dataset;
+    std::filesystem::path dropped_file;
     for (const auto& dropped : paths) {
       std::error_code ec;
       if (std::filesystem::is_directory(dropped, ec)) {
-        ctx.openDataset(dropped, true);
-      } else if (dropped.extension() == ".json") {
-        ctx.openConfig(dropped);
+        if (dropped_dataset.empty()) dropped_dataset = dropped;
+      } else if (lower_ext(dropped) == ".json") {
+        if (dropped_config.empty()) dropped_config = dropped;
       } else {
-        ctx.openFile(dropped);
+        if (dropped_file.empty()) dropped_file = dropped;
       }
     }
+    const bool replacing_scene = !dropped_dataset.empty() || !dropped_file.empty();
+    if (replacing_scene && !ctx.confirmReplaceUnexported()) {
+      return;
+    }
+    if (!dropped_config.empty()) {
+      ctx.openConfig(dropped_config);
+    }
+    if (!dropped_dataset.empty()) {
+      ctx.openDataset(dropped_dataset, dropped_config.empty(), true);
+    } else if (!dropped_file.empty()) {
+      ctx.openFile(dropped_file, true);
+    }
+  });
+
+  host.setPreFrameCallback([&](float host_dpi_scale) {
+    sync_dpi_scale(host_dpi_scale * ctx.ui_scale_multiplier);
   });
 
   host.setMinimizedTickCallback([&](float dt) {
@@ -192,8 +225,7 @@ int run_gui(GuiLaunchOptions options) {
     ctx.openFile(options.view_path);
   }
 
-  host.run([&](float dt, float dpi_scale) {
-    sync_dpi_scale(dpi_scale);
+  host.run([&](float dt, float /*host_dpi_scale*/) {
     ctx.frame_dt = dt;
     ctx.dpi_scale = applied_dpi_scale;
 
@@ -208,13 +240,22 @@ int run_gui(GuiLaunchOptions options) {
             session.config(), session.lockedClosedBlack(), render_settings);
         viewport_bridge.frameLoadedContent(session, nav, render_settings);
         compare_panel.resetResources();
-        ctx.sidebar_tab = load_done.is_dataset ? 0 : 1;
+        ctx.inspector_open = true;
+        ctx.zen_mode = false;
         if (!load_done.is_dataset) {
           ctx.main_tab = 0;
+          ctx.lab_mode = false;
         }
         ctx.banner_error.clear();
-      } else if (!load_done.error.empty()) {
-        ctx.banner_error = load_done.error;
+        ctx.showToast(
+            std::format("已加载{}: {}", load_done.is_dataset ? "数据集" : "模型", session.sourceTitle()),
+            ImGui::GetTime(),
+            ToastLevel::Info);
+      } else {
+        ctx.clearViewportStateOnSceneReset();
+        if (!load_done.error.empty()) {
+          ctx.banner_error = load_done.error;
+        }
       }
     }
 
@@ -224,13 +265,17 @@ int run_gui(GuiLaunchOptions options) {
 
     const double now_sec = ImGui::GetTime();
     if (ctx.prev_export_active && !ctx.export_status.active && !ctx.export_status.last_message.empty()) {
-      ctx.showToast(ctx.export_status.last_message, now_sec,
-                    ctx.export_status.last_error ? ToastLevel::Error : ToastLevel::Success);
+      const std::filesystem::path action_dir =
+          (!ctx.export_status.last_error && !ctx.export_status.last_path.empty())
+              ? ctx.export_status.last_path.parent_path()
+              : std::filesystem::path{};
+      ctx.showToast(
+          ctx.export_status.last_message,
+          now_sec,
+          ctx.export_status.last_error ? ToastLevel::Error : ToastLevel::Success,
+          action_dir);
     }
     ctx.prev_export_active = ctx.export_status.active;
-    if (!ctx.export_toast.empty() && now_sec >= ctx.export_toast_expire_sec) {
-      ctx.export_toast.clear();
-    }
 
     if (now_sec - ctx.last_vram_poll_sec >= 1.0) {
       size_t free_b = 0, total_b = 0;
@@ -263,36 +308,72 @@ int run_gui(GuiLaunchOptions options) {
 
     const ImGuiIO& cur_io = ImGui::GetIO();
     const bool any_popup = ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId);
-    if (!cur_io.WantTextInput && !any_popup) {
-      if (cur_io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_B)) {
-        ctx.sidebar_open = !ctx.sidebar_open;
-      }
-      if (cur_io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_F)) {
-        ctx.sidebar_open = true;
-        ctx.sidebar_tab = 0;
-        params_panel.requestSearchFocus();
-      }
-      if (ImGui::IsKeyPressed(ImGuiKey_F1) ||
-          (cur_io.KeyShift && ImGui::IsKeyPressed(ImGuiKey_Slash))) {
+    const bool shortcuts_open = ImGui::IsPopupOpen("快捷键速查##ShortcutsModal");
+    if (!cur_io.WantTextInput && (!any_popup || shortcuts_open)) {
+      if ((!cur_io.KeyCtrl && !cur_io.KeyAlt && !cur_io.KeySuper && ImGui::IsKeyPressed(ImGuiKey_F1)) ||
+          (!cur_io.KeyCtrl && !cur_io.KeyAlt && !cur_io.KeySuper && cur_io.KeyShift && ImGui::IsKeyPressed(ImGuiKey_Slash))) {
         ctx.show_shortcuts_modal = true;
       }
-      if (!ImGui::IsAnyItemActive()) {
-        if (ImGui::IsKeyPressed(ImGuiKey_GraveAccent)) {
-          ctx.log_drawer_open = !ctx.log_drawer_open;
+    }
+    if (!cur_io.WantTextInput && !any_popup) {
+      if (cur_io.KeyCtrl && !cur_io.KeyAlt && !cur_io.KeyShift && ImGui::IsKeyPressed(ImGuiKey_K)) {
+        ctx.show_command_palette = true;
+      }
+      if (cur_io.KeyCtrl && !cur_io.KeyAlt && !cur_io.KeyShift && ImGui::IsKeyPressed(ImGuiKey_E) &&
+          ctx.hasLoadedScene()) {
+        ctx.lab_mode = !ctx.lab_mode;
+        ctx.zen_mode = false;
+        if (ctx.lab_mode) ctx.inspector_open = true;
+      }
+      if (cur_io.KeyCtrl && !cur_io.KeyAlt && !cur_io.KeyShift && ImGui::IsKeyPressed(ImGuiKey_B) &&
+          ctx.hasLoadedScene() && !ctx.zen_mode) {
+        ctx.inspector_open = !ctx.inspector_open;
+      }
+      if (cur_io.KeyCtrl && !cur_io.KeyAlt && !cur_io.KeyShift && ImGui::IsKeyPressed(ImGuiKey_F) &&
+          ctx.isDatasetScene()) {
+        ctx.lab_mode = true;
+        ctx.zen_mode = false;
+        ctx.inspector_open = true;
+        params_panel.requestSearchFocus();
+      }
+
+      const bool no_mods = !cur_io.KeyCtrl && !cur_io.KeyAlt && !cur_io.KeySuper;
+      const bool no_mods_or_shift = no_mods && !cur_io.KeyShift;
+      if (no_mods && !ImGui::IsAnyItemActive()) {
+        if (no_mods_or_shift && ImGui::IsKeyPressed(ImGuiKey_Z) &&
+            ctx.session.hasRenderableContent() && !ctx.loading_status.active) {
+          ctx.zen_mode = !ctx.zen_mode;
+          if (ctx.zen_mode) ctx.main_tab = 0;
         }
-        if (ImGui::IsKeyPressed(ImGuiKey_Tab) && !viewport_bridge.cameras().empty()) {
+        if (no_mods_or_shift && ImGui::IsKeyPressed(ImGuiKey_Escape) && ctx.zen_mode) {
+          ctx.zen_mode = false;
+        }
+        if (no_mods_or_shift && ImGui::IsKeyPressed(ImGuiKey_GraveAccent)) {
+          if (ctx.lab_mode && ctx.bottom_dock_tab == 2) {
+            ctx.lab_mode = false;
+          } else {
+            ctx.lab_mode = true;
+            ctx.zen_mode = false;
+            ctx.bottom_dock_tab = 2;
+          }
+        }
+        if (no_mods_or_shift && !ctx.zen_mode && ImGui::IsKeyPressed(ImGuiKey_Tab) &&
+            !viewport_bridge.cameras().empty()) {
           ctx.main_tab = (ctx.main_tab == 0) ? 1 : 0;
         }
-        if (ImGui::IsKeyPressed(ImGuiKey_Space) &&
-            (!session.dataPath().empty() || session.hasTrainer())) {
-          if (ctx.stats.state == app::SessionState::Training ||
-              ctx.stats.state == app::SessionState::Paused) {
+        if (no_mods_or_shift && ImGui::IsKeyPressed(ImGuiKey_Space) &&
+            !ctx.loading_status.active && ctx.isDatasetScene()) {
+          if (ctx.stats.state == app::SessionState::Training) {
             session.pauseTraining();
-          } else {
+          } else if (ctx.stats.state == app::SessionState::Paused) {
+            if (!ctx.export_status.active) {
+              session.pauseTraining();
+            }
+          } else if (!ctx.export_status.active) {
             ctx.startTraining();
           }
         }
-        if (ctx.main_tab == 0) {
+        if (no_mods_or_shift && ctx.main_tab == 0 && !ctx.loading_status.active) {
           if (ImGui::IsKeyPressed(ImGuiKey_1)) { render_settings.display_mode = DisplayMode::RGB; nav.markDirty(); }
           if (ImGui::IsKeyPressed(ImGuiKey_2)) { render_settings.display_mode = DisplayMode::Depth; nav.markDirty(); }
           if (ImGui::IsKeyPressed(ImGuiKey_3)) { render_settings.display_mode = DisplayMode::Normal; nav.markDirty(); }
@@ -308,46 +389,90 @@ int run_gui(GuiLaunchOptions options) {
     ctx.prev_main_tab = ctx.main_tab;
 
     if (ctx.stats.state != ctx.prev_session_state) {
-      if (ctx.stats.state == app::SessionState::Completed ||
+      if (ctx.stats.state == app::SessionState::Paused ||
+          ctx.stats.state == app::SessionState::Completed ||
           ctx.stats.state == app::SessionState::Stopped) {
         nav.markDirty();
         compare_panel.markDirty();
+        if (ctx.stats.state == app::SessionState::Completed) {
+          ctx.showToast(
+              std::format("训练完成 ({} / {} 步)", ctx.stats.iteration, ctx.stats.total_iterations),
+              now_sec, ToastLevel::Success);
+        }
       }
       ctx.prev_session_state = ctx.stats.state;
     }
 
     const ImGuiViewport* vp = ImGui::GetMainViewport();
     const float dpi = ctx.dpi_scale;
-    const float top_bar_h = 44.0f * dpi;
-    const float status_bar_h = 28.0f * dpi;
+    const float top_bar_h = ctx.zen_mode ? 0.0f : (42.0f * dpi);
+    const float status_bar_h = ctx.zen_mode ? 0.0f : (26.0f * dpi);
 
-    ctx.sidebar_anim = theme::smoothDamp(ctx.sidebar_anim, ctx.sidebar_open ? 1.0f : 0.0f, 16.0f, dt);
-    const float target_sidebar_w = std::clamp(ctx.sidebar_width * dpi, 280.0f * dpi, vp->Size.x * 0.55f);
-    const float cur_sidebar_w = target_sidebar_w * ctx.sidebar_anim;
+    const bool has_scene = ctx.hasLoadedScene();
+    const bool is_ds = ctx.isDatasetScene();
+    const bool want_left = has_scene && ctx.lab_mode && !ctx.zen_mode && is_ds;
+    const bool want_right = has_scene && ctx.inspector_open && !ctx.zen_mode;
+    const bool want_bottom = !ctx.zen_mode && ctx.lab_mode && (has_scene || ctx.bottom_dock_tab == 2);
 
-    const float max_log_h = std::max(110.0f * dpi, (vp->Size.y - top_bar_h - status_bar_h) * 0.5f);
-    const float actual_log_h = ctx.log_drawer_open ? std::clamp(ctx.log_drawer_height * dpi, 110.0f * dpi, max_log_h) : 0.0f;
+    auto snap_anim = [](float v) {
+      if (v < 0.002f) return 0.0f;
+      if (v > 0.998f) return 1.0f;
+      return v;
+    };
+    ctx.left_anim = snap_anim(theme::smoothDamp(ctx.left_anim, want_left ? 1.0f : 0.0f, 16.0f, dt));
+    ctx.right_anim = snap_anim(theme::smoothDamp(ctx.right_anim, want_right ? 1.0f : 0.0f, 16.0f, dt));
+    ctx.bottom_anim = snap_anim(theme::smoothDamp(ctx.bottom_anim, want_bottom ? 1.0f : 0.0f, 16.0f, dt));
+
+    const float max_left_w = std::max(140.0f * dpi, std::min(360.0f * dpi, vp->Size.x * 0.28f));
+    const float min_left_w = std::min(200.0f * dpi, max_left_w);
+    const float target_left_w = std::clamp(ctx.left_outliner_width * dpi, min_left_w, max_left_w);
+    const float right_base_w = (ctx.lab_mode && is_ds) ? ctx.lab_inspector_width : ctx.studio_inspector_width;
+    const float max_right_w = std::max(180.0f * dpi, std::min(520.0f * dpi, vp->Size.x * 0.44f));
+    const float min_right_w = std::min(260.0f * dpi, max_right_w);
+    const float target_right_w = std::clamp(right_base_w * dpi, min_right_w, max_right_w);
+    const float max_dock_h = std::max(140.0f * dpi, (vp->Size.y - top_bar_h - status_bar_h) * 0.45f);
+    const float target_bottom_h = std::clamp(ctx.bottom_dock_height * dpi, 140.0f * dpi, max_dock_h);
+
+    const float cur_left_w = target_left_w * ctx.left_anim;
+    const float cur_right_w = target_right_w * ctx.right_anim;
+    const float cur_bottom_h = target_bottom_h * ctx.bottom_anim;
+
     const float body_y = vp->Pos.y + top_bar_h;
-    const float body_h = std::max(120.0f, vp->Size.y - top_bar_h - status_bar_h - actual_log_h);
+    const float body_h = std::max(120.0f, vp->Size.y - top_bar_h - status_bar_h - cur_bottom_h);
+    const float dock_y = body_y + body_h;
     const float status_bar_y = vp->Pos.y + vp->Size.y - status_bar_h;
+    const float center_x = vp->Pos.x + cur_left_w;
+    const float center_w = std::max(120.0f, vp->Size.x - cur_left_w - cur_right_w);
 
-    draw_title_bar(ctx, top_bar_h, cur_sidebar_w);
-    draw_sidebar_panel(ctx, body_y, body_h, cur_sidebar_w, target_sidebar_w);
-    draw_center_stage(ctx, body_y, body_h, cur_sidebar_w);
-    if (ctx.log_drawer_open) {
-      draw_log_drawer(ctx, body_y, body_h, actual_log_h);
+    draw_title_bar(ctx, top_bar_h, cur_left_w, cur_right_w);
+    if (cur_left_w >= 4.0f) {
+      draw_outliner_panel(ctx, body_y, body_h, cur_left_w, target_left_w);
     }
-    draw_status_bar(ctx, status_bar_y, status_bar_h);
+    draw_center_stage(ctx, center_x, body_y, center_w, body_h);
+    if (cur_right_w >= 4.0f) {
+      draw_sidebar_panel(ctx, body_y, body_h, cur_right_w, target_right_w);
+    }
+    if (cur_bottom_h >= 4.0f) {
+      draw_telemetry_dock(ctx, dock_y, cur_bottom_h, target_bottom_h);
+    }
+    if (!ctx.zen_mode) {
+      draw_status_bar(ctx, status_bar_y, status_bar_h);
+    }
+    draw_toast_overlay(ctx, center_x + center_w, body_y + body_h);
     draw_export_modal(ctx);
     draw_shortcuts_modal(ctx);
+    draw_command_palette(ctx);
   });
 
   host.windowRestoredSize(ctx.ui_state.win_width, ctx.ui_state.win_height);
   ctx.ui_state.win_maximized = host.isMaximized();
-  ctx.ui_state.sidebar_open = ctx.sidebar_open;
-  ctx.ui_state.sidebar_width = ctx.sidebar_width;
-  ctx.ui_state.log_drawer_open = ctx.log_drawer_open;
-  ctx.ui_state.log_drawer_height = ctx.log_drawer_height;
+  ctx.ui_state.left_outliner_width = ctx.left_outliner_width;
+  ctx.ui_state.studio_inspector_width = ctx.studio_inspector_width;
+  ctx.ui_state.lab_inspector_width = ctx.lab_inspector_width;
+  ctx.ui_state.bottom_dock_height = ctx.bottom_dock_height;
+  ctx.ui_state.bottom_dock_tab = ctx.bottom_dock_tab;
+  ctx.ui_state.lab_param_page = ctx.lab_param_page;
+  ctx.ui_state.ui_scale_multiplier = ctx.ui_scale_multiplier;
   ctx.ui_state.show_frustums = render_settings.show_frustums;
   ctx.ui_state.show_cropbox = render_settings.show_cropbox;
   ctx.ui_state.show_gizmo = ctx.show_gizmo;

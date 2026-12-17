@@ -46,8 +46,8 @@ bool isBlendPairAvailable(int pair, const CompareCapture& cap) {
     case 2:
     case 3:
     case 4: return cap.has_render;
-    case 5: return cap.has_gt_depth && cap.has_render;
-    case 6: return cap.has_gt_normal && cap.has_render;
+    case 5: return (cap.gt_depth_loaded ? cap.has_gt_depth : cap.gt_depth_available) && cap.has_render;
+    case 6: return (cap.gt_normal_loaded ? cap.has_gt_normal : cap.gt_normal_available) && cap.has_render;
     default: return false;
   }
 }
@@ -67,10 +67,87 @@ void drawCornerBadge(
   const float bh = tsz.y + pad_y * 2.0f;
   const ImVec2 rmin(align_right ? (pos.x - bw) : pos.x, pos.y);
   const ImVec2 rmax(rmin.x + bw, rmin.y + bh);
-  dl->AddRectFilled(rmin, rmax, IM_COL32(11, 12, 15, 200), 5.0f * dpi_scale);
+  dl->AddRectFilled(rmin, rmax, IM_COL32(13, 15, 17, 212), 5.0f * dpi_scale);
   dl->AddRect(rmin, rmax, theme::colors::u32(theme::colors::kBorderStrong), 5.0f * dpi_scale, 0, 1.0f);
   dl->AddText(ImVec2(rmin.x + pad_x, rmin.y + pad_y),
               theme::colors::u32(theme::colors::kTextPrimary), text);
+  ImGui::PopFont();
+}
+
+ImU32 evalTurboColorU32(float x) {
+  x = std::clamp(x, 0.0f, 1.0f);
+  const float x2 = x * x;
+  const float x3 = x2 * x;
+  const float x4 = x2 * x2;
+  const float x5 = x4 * x;
+  const float r = std::clamp(
+      0.13572138f + 4.61539260f * x - 42.66032258f * x2 +
+      132.13108234f * x3 - 152.94239396f * x4 + 59.28637943f * x5, 0.0f, 1.0f);
+  const float g = std::clamp(
+      0.09140261f + 2.19418839f * x + 4.84296658f * x2 -
+      14.18503333f * x3 + 4.27729857f * x4 + 2.82956604f * x5, 0.0f, 1.0f);
+  const float b = std::clamp(
+      0.10667330f + 12.64194608f * x - 60.58204836f * x2 +
+      110.36276771f * x3 - 89.90310912f * x4 + 27.34824973f * x5, 0.0f, 1.0f);
+  return IM_COL32(
+      static_cast<int>(std::lround(r * 255.0f)),
+      static_cast<int>(std::lround(g * 255.0f)),
+      static_cast<int>(std::lround(b * 255.0f)),
+      255);
+}
+
+void drawErrorColorbarLegend(
+    ImDrawList* dl,
+    ImVec2 bottom_right,
+    float error_gain,
+    float dpi_scale,
+    ImFont* mono_font) {
+  if (!dl) return;
+  const float max_l1 = 1.0f / std::max(error_gain, 0.1f);
+  const std::string max_lbl = std::format("{:.2f}+", max_l1);
+  const std::string mid_lbl = std::format("{:.2f}", max_l1 * 0.5f);
+  const float pad_x = 10.0f * dpi_scale;
+  const float pad_y = 6.0f * dpi_scale;
+  const float bar_w = 136.0f * dpi_scale;
+  const float bar_h = 7.0f * dpi_scale;
+  const float card_w = bar_w + pad_x * 2.0f;
+  const float card_h = 40.0f * dpi_scale;
+  const ImVec2 rmin(bottom_right.x - card_w, bottom_right.y - card_h);
+  const ImVec2 rmax = bottom_right;
+
+  dl->AddRectFilled(rmin, rmax, IM_COL32(13, 15, 17, 224), 7.0f * dpi_scale);
+  dl->AddRect(rmin, rmax, theme::colors::u32(theme::colors::kBorderStrong), 7.0f * dpi_scale, 0, 1.0f);
+
+  ImGui::PushFont(nullptr, theme::kFontSizeSmall);
+  dl->AddText(ImVec2(rmin.x + pad_x, rmin.y + pad_y - 1.0f * dpi_scale),
+              theme::colors::u32(theme::colors::kTextSecondary), "L1 误差色阶 (Turbo)");
+  ImGui::PopFont();
+
+  const ImVec2 bmin(rmin.x + pad_x, rmin.y + 19.0f * dpi_scale);
+  const ImVec2 bmax(bmin.x + bar_w, bmin.y + bar_h);
+  constexpr int kSteps = 16;
+  const float seg_w = bar_w / static_cast<float>(kSteps);
+  for (int i = 0; i < kSteps; ++i) {
+    const float t0 = static_cast<float>(i) / static_cast<float>(kSteps);
+    const float t1 = static_cast<float>(i + 1) / static_cast<float>(kSteps);
+    const ImU32 c0 = evalTurboColorU32(t0);
+    const ImU32 c1 = evalTurboColorU32(t1);
+    dl->AddRectFilledMultiColor(
+        ImVec2(bmin.x + i * seg_w, bmin.y),
+        ImVec2(bmin.x + (i + 1) * seg_w + 0.5f, bmax.y),
+        c0, c1, c1, c0);
+  }
+  dl->AddRect(bmin, bmax, theme::colors::u32(theme::colors::kBorderSubtle), 2.0f * dpi_scale, 0, 1.0f);
+
+  if (mono_font) ImGui::PushFont(mono_font, theme::kFontSizeSmall);
+  else ImGui::PushFont(nullptr, theme::kFontSizeSmall);
+  const float ty = bmax.y + 2.0f * dpi_scale;
+  const ImU32 tick_col = theme::colors::u32(theme::colors::kTextMuted);
+  dl->AddText(ImVec2(bmin.x, ty), tick_col, "0.00");
+  const float mid_w = ImGui::CalcTextSize(mid_lbl.c_str()).x;
+  dl->AddText(ImVec2(bmin.x + (bar_w - mid_w) * 0.5f, ty), tick_col, mid_lbl.c_str());
+  const float max_w = ImGui::CalcTextSize(max_lbl.c_str()).x;
+  dl->AddText(ImVec2(bmax.x - max_w, ty), tick_col, max_lbl.c_str());
   ImGui::PopFont();
 }
 
@@ -157,6 +234,7 @@ void ImageComparePanel::syncCameraIndex(int index) noexcept {
     selected_cam_idx_ = index;
     need_gt_reload_ = true;
     needs_refresh_ = true;
+    failed_uid_ = -1;
   }
 }
 
@@ -165,6 +243,7 @@ void ImageComparePanel::selectCamera(int new_idx) {
     selected_cam_idx_ = new_idx;
     need_gt_reload_ = true;
     needs_refresh_ = true;
+    failed_uid_ = -1;
   }
 }
 
@@ -172,6 +251,10 @@ void ImageComparePanel::resetResources() {
   capture_.reset();
   needs_refresh_ = true;
   need_gt_reload_ = true;
+  failed_uid_ = -1;
+  dragging_ = false;
+  dragging_wipe_ = false;
+  blend_playing_ = false;
 }
 
 void ImageComparePanel::resetZoom() noexcept {
@@ -256,7 +339,19 @@ void ImageComparePanel::drawToolbar(
     const float slider_w = 105.0f * dpi_scale;
     ImGui::SetNextItemWidth(slider_w);
     if (ImGui::SliderInt("##CamIdxSlider", &one_based, 1, std::max(n, 1), fmt)) {
-      selectCamera(std::clamp(one_based - 1, 0, std::max(0, n - 1)));
+      int target = std::clamp(one_based - 1, 0, std::max(0, n - 1));
+      if (only_val_ && session.valCameraCount() > 0 && n > 0 && !cams[target].is_val) {
+        const int dir = (target >= selected_cam_idx_) ? 1 : -1;
+        int snapped = target;
+        for (int tries = 0; tries < n; ++tries) {
+          snapped = (snapped + dir + n) % n;
+          if (cams[snapped].is_val) {
+            target = snapped;
+            break;
+          }
+        }
+      }
+      selectCamera(target);
     }
 
     constexpr const char* kModes[] = {"并排", "卷帘", "融合"};
@@ -356,8 +451,10 @@ void ImageComparePanel::drawToolbar(
       on_jump_to_3d(selected_cam_idx_);
     }
     if (on_jump_to_3d) ImGui::SameLine();
-    if (theme::iconButton("##CmpRefresh", theme::IconType::Reset, "立即刷新渲染对比"))
+    if (theme::iconButton("##CmpRefresh", theme::IconType::Reset, "立即刷新渲染对比")) {
+      failed_uid_ = -1;
       needs_refresh_ = true;
+    }
     ImGui::SameLine();
     ImGui::BeginDisabled(pause_auto_refresh);
     theme::toggleSwitch("##CmpAuto", &auto_follow_training_);
@@ -382,6 +479,12 @@ void ImageComparePanel::drawToolbar(
       }
     };
 
+    if (mode_ != CompareMode::SplitWipe) {
+      dragging_wipe_ = false;
+    }
+    if (mode_ != CompareMode::Blend) {
+      blend_playing_ = false;
+    }
     if (!isBlendPairAvailable(blend_pair_, capture_)) {
       blend_pair_ = static_cast<int>(BlendPair::GtVsRender);
     }
@@ -390,13 +493,13 @@ void ImageComparePanel::drawToolbar(
       pillToggle("误差图", &show_error_);
       placeNextOrWrap(pillToggleWidth("深度图"));
       pillToggle("深度图", &show_depth_);
-      if (capture_.has_gt_depth) {
+      if (capture_.gt_depth_available || capture_.has_gt_depth) {
         placeNextOrWrap(pillToggleWidth("GT 深度"));
         pillToggle("GT 深度", &show_gt_depth_);
       }
       placeNextOrWrap(pillToggleWidth("法线图"));
       pillToggle("法线图", &show_normal_);
-      if (capture_.has_gt_normal) {
+      if (capture_.gt_normal_available || capture_.has_gt_normal) {
         placeNextOrWrap(pillToggleWidth("GT 法线"));
         pillToggle("GT 法线", &show_gt_normal_);
       }
@@ -407,8 +510,12 @@ void ImageComparePanel::drawToolbar(
       if (theme::beginCombo("##CmpBlendPair", blendPairLabel(blend_pair_).c_str())) {
         for (int i = 0; i < static_cast<int>(BlendPair::Count); ++i) {
           if (!isBlendPairAvailable(i, capture_)) continue;
-          if (ImGui::Selectable(blendPairLabel(i).c_str(), i == blend_pair_))
-            blend_pair_ = i;
+          if (ImGui::Selectable(blendPairLabel(i).c_str(), i == blend_pair_)) {
+            if (blend_pair_ != i) {
+              blend_pair_ = i;
+              blend_phase_ = blend_amount_[blend_pair_] / 100.0f;
+            }
+          }
         }
         ImGui::EndCombo();
       }
@@ -617,22 +724,24 @@ void ImageComparePanel::drawPane(
 
       dl->PushClipRect(org, org_max, true);
       dl->AddLine(ImVec2(active_split_x, org.y), ImVec2(active_split_x, org_max.y),
-                  IM_COL32(0, 0, 0, 120), 4.0f);
+                  IM_COL32(0, 0, 0, 145), 4.0f);
       dl->AddLine(ImVec2(active_split_x, org.y), ImVec2(active_split_x, org_max.y),
-                  IM_COL32(240, 244, 250, 235), 1.6f);
+                  theme::colors::u32((near_handle || dragging_wipe_) ? theme::colors::kAccentHover
+                                                                     : theme::colors::kAccent),
+                  1.8f);
 
       const ImVec2 hcenter(active_split_x, org.y + vh * 0.5f);
       const float hr = 13.0f * dpi_scale;
-      dl->AddCircleFilled(ImVec2(hcenter.x, hcenter.y + 1.0f), hr, IM_COL32(0, 0, 0, 110), 24);
-      dl->AddCircleFilled(hcenter, hr, theme::colors::u32(theme::colors::kBgElevated), 24);
+      dl->AddCircleFilled(ImVec2(hcenter.x, hcenter.y + 1.0f), hr, IM_COL32(0, 0, 0, 130), 24);
+      dl->AddCircleFilled(hcenter, hr, theme::colors::u32(theme::colors::kBgSurface), 24);
       dl->AddCircle(hcenter, hr,
-                    (near_handle || dragging_wipe_) ? theme::colors::u32(theme::colors::kAccentHover)
-                                                    : IM_COL32(240, 244, 250, 220),
-                    24, 1.5f);
+                    theme::colors::u32((near_handle || dragging_wipe_) ? theme::colors::kAccentHover
+                                                                       : theme::colors::kAccent),
+                    24, 1.75f);
       theme::drawIcon(dl, theme::IconType::Prev, ImVec2(hcenter.x - 4.0f * dpi_scale, hcenter.y),
-                      9.0f * dpi_scale, theme::colors::u32(theme::colors::kTextPrimary));
+                      9.0f * dpi_scale, theme::colors::u32(theme::colors::kAccentHover));
       theme::drawIcon(dl, theme::IconType::Next, ImVec2(hcenter.x + 4.0f * dpi_scale, hcenter.y),
-                      9.0f * dpi_scale, theme::colors::u32(theme::colors::kTextPrimary));
+                      9.0f * dpi_scale, theme::colors::u32(theme::colors::kAccentHover));
       dl->PopClipRect();
 
       drawCornerBadge(dl, ImVec2(org.x + 10.0f * dpi_scale, org.y + 10.0f * dpi_scale), caption, dpi_scale);
@@ -711,7 +820,9 @@ void ImageComparePanel::draw(
   {
     drawToolbar(session, cams, render_settings, dpi_scale, mono_font, on_jump_to_3d, pause_auto_refresh);
 
-    if (!ImGui::GetIO().WantTextInput &&
+    const ImGuiIO& cmp_io = ImGui::GetIO();
+    const bool cmp_no_mods = !cmp_io.KeyCtrl && !cmp_io.KeyAlt && !cmp_io.KeySuper;
+    if (cmp_no_mods && !cmp_io.WantTextInput && !ImGui::IsAnyItemActive() &&
         !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId) &&
         (ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows) ||
          ImGui::IsWindowFocused(ImGuiFocusedFlags_ChildWindows))) {
@@ -746,18 +857,20 @@ void ImageComparePanel::draw(
                                     ? show_gt_normal_
                                     : (blend_pair_ == static_cast<int>(BlendPair::GtNormalVsRenderNormal));
 
-    if (capture_.captured_uid != cur_cam.uid) {
+    if (capture_.captured_uid != cur_cam.uid && failed_uid_ != cur_cam.uid) {
       need_gt_reload_ = true;
       needs_refresh_ = true;
     }
-    if ((want_gt_depth && !capture_.gt_depth_loaded) ||
-        (want_gt_normal && !capture_.gt_normal_loaded)) {
+    if (failed_uid_ != cur_cam.uid &&
+        ((want_gt_depth && !capture_.gt_depth_loaded) ||
+         (want_gt_normal && !capture_.gt_normal_loaded))) {
       needs_refresh_ = true;
     }
 
     const auto st = session.stats();
     const bool is_training = (st.state == app::SessionState::Training);
     if (auto_follow_training_ && !pause_auto_refresh && is_training &&
+        failed_uid_ != cur_cam.uid &&
         st.iteration > last_seen_iter_ &&
         (current_time_sec - last_auto_refresh_sec_) >= 1.5) {
       needs_refresh_ = true;
@@ -809,20 +922,27 @@ void ImageComparePanel::draw(
         need_error_recompute_ = false;
         last_seen_iter_ = st.iteration;
         last_auto_refresh_sec_ = current_time_sec;
-      } else if (!err.empty()) {
-        error_out = err;
+        failed_uid_ = -1;
+      } else {
+        if (!err.empty()) {
+          error_out = err;
+        }
+        failed_uid_ = cur_cam.uid;
+        last_auto_refresh_sec_ = current_time_sec;
         needs_refresh_ = false;
       }
     } else {
       if (need_mask_reapply_) {
         std::string err;
+        const float vis_near = capture_.has_gt_depth ? capture_.depth_vis_near : render_settings.depth_near;
+        const float vis_far = capture_.has_gt_depth ? capture_.depth_vis_far : render_settings.depth_far;
         renderer.reapplyMaskOverlay(
             d3d_device,
             capture_,
             mask_show_mode_,
             error_gain_,
-            render_settings.depth_near,
-            render_settings.depth_far,
+            vis_near,
+            vis_far,
             err);
         need_mask_reapply_ = false;
       }
@@ -867,7 +987,11 @@ void ImageComparePanel::draw(
     if (!capture_.valid || capture_.captured_uid != cur_cam.uid ||
         capture_.width <= 0 || capture_.height <= 0) {
       ImGui::SetCursorPos(ImVec2(24.0f * dpi_scale, ImGui::GetCursorPosY() + 24.0f * dpi_scale));
-      ImGui::TextColored(theme::colors::kTextSecondary, "正在准备对比图像...");
+      if (failed_uid_ == cur_cam.uid) {
+        ImGui::TextColored(theme::colors::kWarning, "无法加载此相机的对比图像，请检查错误信息或点击刷新重试。");
+      } else {
+        ImGui::TextColored(theme::colors::kTextSecondary, "正在准备对比图像...");
+      }
     } else if (mode_ == CompareMode::SplitWipe || mode_ == CompareMode::Blend) {
       if (!isBlendPairAvailable(blend_pair_, capture_)) {
         blend_pair_ = static_cast<int>(BlendPair::GtVsRender);
@@ -962,22 +1086,59 @@ void ImageComparePanel::draw(
       handleViewInput(allow_canvas_pan);
     }
 
+    const bool showing_error_heatmap =
+        capture_.valid && capture_.has_render &&
+        ((mode_ == CompareMode::Separate && show_error_) ||
+         (mode_ != CompareMode::Separate &&
+          (blend_pair_ == static_cast<int>(BlendPair::GtVsError) ||
+           blend_pair_ == static_cast<int>(BlendPair::RenderVsError))));
+    if (showing_error_heatmap) {
+      const ImVec2 root_min = ImGui::GetWindowPos();
+      const ImVec2 root_sz = ImGui::GetWindowSize();
+      const float bottom_y = (zoom_ > 1.01f)
+                                 ? (zbtn_pos.y - 8.0f * dpi_scale)
+                                 : (root_min.y + root_sz.y - 14.0f * dpi_scale);
+      const float leg_w = 156.0f * dpi_scale;
+      const float leg_h = 40.0f * dpi_scale;
+      const ImVec2 leg_br(root_min.x + root_sz.x - 16.0f * dpi_scale, bottom_y);
+      const ImVec2 leg_pos(leg_br.x - leg_w, leg_br.y - leg_h);
+      ImGui::SetCursorScreenPos(leg_pos);
+      ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
+      ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
+      if (ImGui::BeginChild("##CmpErrLegend", ImVec2(leg_w, leg_h), ImGuiChildFlags_None,
+                            ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoInputs)) {
+        drawErrorColorbarLegend(
+            ImGui::GetWindowDrawList(), leg_br, error_gain_, dpi_scale, mono_font);
+      }
+      ImGui::EndChild();
+      ImGui::PopStyleVar();
+      ImGui::PopStyleColor();
+    }
+
     if (zoom_ > 1.01f) {
       ImGui::SetCursorScreenPos(zbtn_pos);
-      ImGui::PushStyleColor(ImGuiCol_Button, IM_COL32(15, 17, 22, 215));
-      ImGui::PushStyleColor(ImGuiCol_ButtonHovered, theme::colors::kBgInteractive);
-      ImGui::PushStyleColor(ImGuiCol_Text, theme::colors::kTextPrimary);
-      ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 1.0f);
-      ImGui::PushStyleColor(ImGuiCol_Border, theme::colors::kBorderStrong);
-      if (mono_font) ImGui::PushFont(mono_font, theme::kFontSizeMono);
-      if (ImGui::Button(zbuf, zbtn_sz)) {
-        resetZoom();
+      ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
+      ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
+      if (ImGui::BeginChild("##CmpZoomReset", zbtn_sz, ImGuiChildFlags_None,
+                            ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse)) {
+        ImGui::PushStyleColor(ImGuiCol_Button, IM_COL32(13, 15, 17, 224));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, theme::colors::kBgInteractive);
+        ImGui::PushStyleColor(ImGuiCol_Text, theme::colors::kTextPrimary);
+        ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 1.0f);
+        ImGui::PushStyleColor(ImGuiCol_Border, theme::colors::kBorderStrong);
+        if (mono_font) ImGui::PushFont(mono_font, theme::kFontSizeMono);
+        if (ImGui::Button(zbuf, zbtn_sz)) {
+          resetZoom();
+        }
+        if (ImGui::IsItemHovered())
+          ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+        if (mono_font) ImGui::PopFont();
+        ImGui::PopStyleColor(4);
+        ImGui::PopStyleVar();
       }
-      if (ImGui::IsItemHovered())
-        ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
-      if (mono_font) ImGui::PopFont();
-      ImGui::PopStyleColor(4);
+      ImGui::EndChild();
       ImGui::PopStyleVar();
+      ImGui::PopStyleColor();
     }
   }
   ImGui::EndChild();

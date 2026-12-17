@@ -162,8 +162,8 @@ namespace geosun::splat::gui {
 
         const ImVec2 center((rect_min.x + rect_max.x) * 0.5f, (rect_min.y + rect_max.y) * 0.48f);
         const float glow_r = std::min(w, h) * 0.62f;
-        addRadialGradientDisc(dl, center, glow_r, IM_COL32(76, 139, 245, 16), IM_COL32(76, 139, 245, 0), 56);
-        addRadialGradientDisc(dl, center, glow_r * 0.52f, IM_COL32(98, 155, 248, 10), IM_COL32(98, 155, 248, 0), 48);
+        addRadialGradientDisc(dl, center, glow_r, IM_COL32(43, 184, 200, 12), IM_COL32(43, 184, 200, 0), 56);
+        addRadialGradientDisc(dl, center, glow_r * 0.52f, IM_COL32(58, 198, 214, 7), IM_COL32(58, 198, 214, 0), 48);
 
         const float step = std::max(18.0f, 28.0f * dpi_scale);
         const float max_dist = std::max(1.0f, std::sqrt(w * w + h * h) * 0.55f);
@@ -284,7 +284,7 @@ namespace geosun::splat::gui {
         updateOrbitTargetFromLook();
     }
 
-    void NavCamera::resetHome() {
+    void NavCamera::resetHome(const std::optional<float> target_vfov) {
         gliding_ = true;
         zoom_damping_ = false;
         clearMomentum();
@@ -294,7 +294,9 @@ namespace geosun::splat::gui {
         glide_start_vfov_ = vfov_deg_;
         glide_end_pos_ = home_pos_;
         glide_end_rot_ = home_rot_;
-        glide_end_vfov_ = vfov_deg_;
+        glide_end_vfov_ = target_vfov.has_value()
+                              ? std::clamp(*target_vfov, 20.0f, 120.0f)
+                              : home_vfov_;
         if (glm::dot(glide_start_rot_, glide_end_rot_) < 0.0f)
             glide_end_rot_ = -glide_end_rot_;
         target_ = home_target_;
@@ -472,7 +474,40 @@ namespace geosun::splat::gui {
         return was;
     }
 
-    float NavCamera::renderScale(const float dt_seconds, const double last_full_render_ms) {
+    float NavCamera::renderScale(
+        const float dt_seconds,
+        const double last_full_render_ms,
+        const bool training_active,
+        const int64_t splat_count,
+        const float viewport_w,
+        const float viewport_h) {
+        if (training_active) {
+            float train_preview_scale =
+                (splat_count >= 2500000) ? 0.45f :
+                (splat_count >= 1000000) ? 0.55f : 0.65f;
+            if (viewport_w > 1.0f && viewport_h > 1.0f) {
+                const float pixel_budget =
+                    (splat_count >= 2500000) ? 320000.0f :
+                    (splat_count >= 1000000) ? 420000.0f : 560000.0f;
+                const float avail_px = viewport_w * viewport_h;
+                train_preview_scale = std::clamp(std::sqrt(pixel_budget / avail_px), 0.35f, 0.75f);
+            }
+            if (isInteracting()) {
+                idle_timer_ = 0.0f;
+                if (std::abs(current_scale_ - train_preview_scale) > 0.02f) {
+                    current_scale_ = train_preview_scale;
+                    dirty_ = true;
+                }
+                return current_scale_;
+            }
+            idle_timer_ += dt_seconds;
+            if (idle_timer_ >= 0.20f && current_scale_ < 1.0f) {
+                current_scale_ = 1.0f;
+                dirty_ = true;
+            }
+            return current_scale_;
+        }
+
         const bool fast_gpu = (last_full_render_ms <= 20.0);
         if (fast_gpu) {
             if (current_scale_ != 1.0f) {
@@ -608,6 +643,8 @@ namespace geosun::splat::gui {
         mouse_dragging_ = false;
 
         if (!viewport_hovered && !viewport_active && !viewport_focused) {
+            drag_accum_px_ = 0.0f;
+            drag_engaged_ = false;
             return;
         }
 
@@ -617,7 +654,9 @@ namespace geosun::splat::gui {
         const ImVec2 delta = io.MouseDelta;
         const bool moved = (std::abs(delta.x) > 0.01f || std::abs(delta.y) > 0.01f);
         const bool can_drag = viewport_active;
-        const bool any_btn = can_drag && (lmb || mmb || rmb);
+        const bool active_drag_mode =
+            (lmb && !io.KeyShift && !io.KeyCtrl) || mmb || (lmb && io.KeyShift) || rmb;
+        const bool any_btn = can_drag && active_drag_mode;
         if (!any_btn) {
             drag_accum_px_ = 0.0f;
             drag_engaged_ = false;
@@ -639,11 +678,11 @@ namespace geosun::splat::gui {
             dirty_ = true;
         }
 
-        if (viewport_hovered && io.MouseWheel != 0.0f) {
+        if ((viewport_hovered || (viewport_active && rmb)) && io.MouseWheel != 0.0f) {
             if (rmb) {
                 move_speed_ = std::clamp(move_speed_ * std::pow(1.18f, io.MouseWheel), 0.05f, 200.0f);
                 speed_toast_timer_ = 1.6f;
-            } else {
+            } else if (viewport_hovered) {
                 gliding_ = false;
                 locked_camera_idx_ = -1;
                 orbit_vel_yaw_ = 0.0f;
@@ -717,7 +756,7 @@ namespace geosun::splat::gui {
             }
         }
 
-        if ((viewport_hovered || viewport_focused) && !io.WantTextInput) {
+        if ((viewport_hovered || viewport_focused) && !io.WantTextInput && !io.KeyCtrl && !io.KeySuper) {
             glm::vec3 move(0.0f);
             if (ImGui::IsKeyDown(ImGuiKey_W))
                 move += forwardVec();
@@ -1005,8 +1044,9 @@ namespace geosun::splat::gui {
         int hovered_tip = -1;
         const float hit_r_sq = std::pow(10.0f * dpi_scale, 2.0f);
         if (allow_click && mouse_inside) {
+            // Iterate front-to-back (tips are sorted back-to-front) so overlapping axes hit the frontmost tip.
             float best_d2 = hit_r_sq;
-            for (int i = 0; i < static_cast<int>(tips.size()); ++i) {
+            for (int i = static_cast<int>(tips.size()) - 1; i >= 0; --i) {
                 const float dx = mouse.x - tips[i].screen.x;
                 const float dy = mouse.y - tips[i].screen.y;
                 const float d2 = dx * dx + dy * dy;
