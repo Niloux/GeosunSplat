@@ -205,6 +205,7 @@ __device__ __forceinline__ float sobel_y(const float* img, int W, int H, int c, 
 __global__ void l1_and_error_map_kernel(
     int W, int H,
     float l1_weight,
+    float err_l1_weight,
     float thin_structure_weight,
     float solid_hole_boost,
     const float* __restrict__ pred_rgb,
@@ -304,7 +305,7 @@ __global__ void l1_and_error_map_kernel(
         hole_bonus = solid_hole_boost * max_hole;
       }
       pixel_error_map[idx] =
-          w * ((err_sum / 3.0f) * ridge_boost + 0.05f * (lit_contrast / 3.0f) + hole_bonus);
+          w * (err_l1_weight * (err_sum / 3.0f) * ridge_boost + 0.05f * (lit_contrast / 3.0f) + hole_bonus);
     }
   }
 
@@ -485,6 +486,7 @@ __global__ void ssim_forward_pass_kernel(
     int W, int H,
     float ssim_weight,
     float blur_weight,
+    float ssim_cs_error_weight,
     const float* __restrict__ pred_rgb,
     const float* __restrict__ gt_rgb,
     const float* __restrict__ roi_weights,
@@ -493,6 +495,7 @@ __global__ void ssim_forward_pass_kernel(
     float* __restrict__ d_cs_mux_buf,   // [3, H, W] (SSIM-CS mean partial)
     float* __restrict__ d_ex2_buf,      // [3, H, W]
     float* __restrict__ d_exy_buf,      // [3, H, W]
+    float* __restrict__ pixel_error_map,
     float* __restrict__ scalar_accum) {
   __shared__ uint32_t s_mask_bits[kSsimTile];
   __shared__ float s_pred[kSsimTile][kSsimTile];
@@ -620,6 +623,14 @@ __global__ void ssim_forward_pass_kernel(
         const float ssim = (A * B) / (C * D);
         const float w_pix = ssim_weight * roi_weights[idx] / (3.0f * norm_pix);
         local_loss = w_pix * (1.0f - ssim);
+
+        if (pixel_error_map != nullptr && ssim_cs_error_weight > 0.0f) {
+          const float cs_err = clampf(1.0f - B / fmaxf(D, 1e-8f), 0.0f, 1.0f);
+          const float add_v = (ssim_cs_error_weight / 3.0f) * roi_weights[idx] * cs_err;
+          if (add_v > 0.0f) {
+            atomicAdd(&pixel_error_map[idx], add_v);
+          }
+        }
 
         const float inv_cd = 1.0f / (C * D);
         const float d_ssim_dA = B * inv_cd;
@@ -808,9 +819,11 @@ void PhotometricLossRunner::compute(
       out.v_alpha, out.v_bg_rgb, valid_count_dev_.data(), scalar_ptr);
 
   const float l1_weight = std::max(0.0f, 1.0f - cfg.lambda_dssim);
+  const float eff_cs_err_w = (cfg.lambda_dssim > 0.0f) ? std::clamp(cfg.ssim_cs_error_weight, 0.0f, 1.0f) : 0.0f;
+  const float err_l1_weight = 1.0f - eff_cs_err_w;
   l1_and_error_map_kernel<<<grid, block, 0, stream>>>(
       in.width, in.height,
-      l1_weight, cfg.thin_structure_weight, cfg.solid_hole_boost,
+      l1_weight, err_l1_weight, cfg.thin_structure_weight, cfg.solid_hole_boost,
       in.corrected_rgb, in.gt_rgb,
       roi_weights_.data(), solid_hole_map_.data(), valid_count_dev_.data(),
       out.v_corrected_rgb, out.pixel_error_map, scalar_ptr);
@@ -840,9 +853,9 @@ void PhotometricLossRunner::compute(
 
     ssim_forward_pass_kernel<<<ssim_grid, ssim_block, 0, stream>>>(
         in.width, in.height,
-        cfg.lambda_dssim, in.blur_weight,
+        cfg.lambda_dssim, in.blur_weight, eff_cs_err_w,
         lit_rgb, in.gt_rgb, roi_weights_.data(), valid_count_dev_.data(),
-        d_app_mux, d_cs_mux, d_ex2, d_exy, scalar_ptr);
+        d_app_mux, d_cs_mux, d_ex2, d_exy, out.pixel_error_map, scalar_ptr);
 
     ssim_backward_gather_kernel<<<ssim_grid, ssim_block, 0, stream>>>(
         in.width, in.height,

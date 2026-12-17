@@ -15,6 +15,7 @@
 #include "io/sog_io.hpp"
 
 #include <gtest/gtest.h>
+#include <turbojpeg.h>
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -987,13 +988,14 @@ TEST(OptimAndMrnfTest, OptimizerFeaturesAndMrnfExchangeMortonParity) {
   MrnfController mrnf;
   std::vector<float> cam_centers = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.1f};
   mrnf.init(4, n_init, 4000, cam_centers);
-  EXPECT_NEAR(mrnf.view_scaled_half_life(), 3000.0f, 1e-3f);  // max(800, 0.75 * 4000)
-  EXPECT_EQ(mrnf.delayed_retirement_iters(), 3000);
+  EXPECT_NEAR(mrnf.view_scaled_half_life(), 6000.0f, 1e-3f);  // max(800, 1.5 * 4000)
+  EXPECT_EQ(mrnf.delayed_retirement_iters(), 4000);            // max(500, 4000)
 
   // Test max_cap exchange with 4 active splats at max_cap = 4
   MrnfController mrnf_ex;
-  mrnf_ex.init(4, 4, 100, cam_centers);  // delay = 800
+  mrnf_ex.init(4, 4, 100, cam_centers);  // half_life = 800, grace = 500
   EXPECT_NEAR(mrnf_ex.view_scaled_half_life(), 800.0f, 1e-3f);
+  EXPECT_EQ(mrnf_ex.delayed_retirement_iters(), 500);
 
   std::vector<float> ex_means = {
       0.0f, 0.0f, 2.0f,    // 0: high error split parent
@@ -1035,7 +1037,6 @@ TEST(OptimAndMrnfTest, OptimizerFeaturesAndMrnfExchangeMortonParity) {
   MrnfConfig mcfg{};
   mcfg.max_cap = 4;
   mcfg.refine_every = 100;
-  mcfg.split_error_thresh = 0.05f;
   mcfg.camera_capsule_radius_m = 0.15f;
 
   GpuBuffer<int> reset_slots, surfel_map;
@@ -1863,9 +1864,9 @@ TEST(RegressionTest, MrnfSafeCameraCapsulesBehindGuardAndParallelSplit) {
   std::vector<float> opac(N, 1.0f), sh0(N * 3, 0.3f);
   std::vector<uint8_t> free_mask(N, 0);
   std::vector<float> err = {0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 1.0f};
-  std::vector<float> w = {1.0f, 1.0f, 1.0f, 1.0f, 1e-3f, 1.0f};
-  std::vector<float> bd = {0.0f, 0.0f, 0.8f, 0.8f, 0.0f, 0.0f};
-  std::vector<float> fc = {0.0f, 0.0f, 0.0f, 0.6f, 0.0f, 0.0f};
+  std::vector<float> w = {1.0f, 1.0f, 2.0f, 2.0f, 1e-3f, 1.0f};
+  std::vector<float> bd = {0.0f, 0.0f, 2.0f, 2.0f, 0.0f, 0.0f};   // log1p(2.0) = 1.099 >= 1.0
+  std::vector<float> fc = {0.0f, 0.0f, 0.0f, 1.5f, 0.0f, 0.0f};   // splat 3 protected by front_confirm
   std::vector<float> bp = {0.5f, 0.5f, 0.5f, 0.5f, 1e-4f, 0.5f};
   std::vector<uint32_t> rc(N, 5u);
 
@@ -1891,7 +1892,6 @@ TEST(RegressionTest, MrnfSafeCameraCapsulesBehindGuardAndParallelSplit) {
   cfg.max_cap = N;
   cfg.refine_every = 100;
   cfg.behind_start_iter = 1000;
-  cfg.split_error_thresh = 0.05f;
   cfg.camera_capsule_radius_m = 0.15f;
 
   OrientedCropBox box{};
@@ -1904,21 +1904,21 @@ TEST(RegressionTest, MrnfSafeCameraCapsulesBehindGuardAndParallelSplit) {
   // Before behind_start_iter: splat 0 pruned by capsule, splat 1 midpoint survives, splat 2 & 3 survive!
   MrnfRefineStats s1 = mrnf.refine(500, cfg, box, mb, reset_slots, surfel_map);
   EXPECT_EQ(s1.pruned_capsule, 1);
-  EXPECT_EQ(s1.pruned_dead_ghosts, 0);
+  EXPECT_EQ(s1.pruned_behind, 0);
   std::vector<uint8_t> hf;
   gf.download(hf);
   EXPECT_EQ(hf[0], 0u);  // Refilled by split from slot 3 or 5
   EXPECT_EQ(hf[1], 0u);  // Midpoint survived!
 
-  // Re-upload parameters & accumulators and run at iter = 1200 >= behind_start_iter:
-  // splat 0 pruned by capsule, splat 2 pruned as ghost, splat 3 protected!
+  // Re-upload parameters & accumulators and run at iter = 1200 >= behind_start_iter + refine_every:
+  // splat 0 pruned by capsule, splat 2 pruned as confirmed behind ghost, splat 3 protected!
   gm.upload(means); gs.upload(scales); gop.upload(opac);
   gf.upload(free_mask); gerr.upload(err); gw.upload(w); gbd.upload(bd); gfc.upload(fc);
   gbp.upload(bp); grc.upload(rc);
   mb.count = N;
   MrnfRefineStats s2 = mrnf.refine(1200, cfg, box, mb, reset_slots, surfel_map);
   EXPECT_EQ(s2.pruned_capsule, 1);
-  EXPECT_EQ(s2.pruned_dead_ghosts, 1);  // Only splat 2!
+  EXPECT_EQ(s2.pruned_behind, 1);  // Only splat 2!
   EXPECT_GE(s2.split_created, 2);
   std::vector<int> h_resets;
   reset_slots.download(h_resets);
@@ -2247,21 +2247,28 @@ TEST(OptimAndMrnfTest, MrnfSplitPreservesMidAxisAndOpacity) {
   MrnfConfig mcfg{};
   mcfg.max_cap = 4;
   mcfg.refine_every = 100;
-  mcfg.split_error_thresh = 0.05f;
+  mcfg.opacity_decay = 0.0f;
+  mcfg.scale_decay = 0.0f;
 
   GpuBuffer<int> reset_slots, surfel_map;
   MrnfRefineStats stats = mrnf.refine(200, mcfg, OrientedCropBox{}, mb, reset_slots, surfel_map);
   ASSERT_EQ(stats.split_created, 1);
   ASSERT_EQ(mb.count, 2);
 
+  // Brush smooth covariance-aware split: k_max = 1/sqrt(2), r_j = s_j^2 / s_max^2, k_j = 1 - r_j*(1 - k_max)
+  // Opacity: 1 - (1 - 0.5)^{1/sqrt(2)}
   std::vector<float> out_s, out_op;
   g_s.download(out_s);
   g_op.download(out_op);
-  const float expected_op = 1.0f - std::sqrt(1.0f - 0.5f);
+  const float k_max = 1.0f / std::sqrt(2.0f);
+  const float expected_op = 1.0f - std::pow(1.0f - 0.5f, k_max);
+  const float k0 = 1.0f - 1.0f * (1.0f - k_max);
+  const float k1 = 1.0f - (0.20f * 0.20f) / (0.40f * 0.40f) * (1.0f - k_max);
+  const float k2 = 1.0f - (0.02f * 0.02f) / (0.40f * 0.40f) * (1.0f - k_max);
   for (int idx : {0, 1}) {
-    EXPECT_NEAR(std::exp(out_s[idx * 3 + 0]), 0.40f * 0.7f, 1e-4f);  // k_max * 0.7
-    EXPECT_NEAR(std::exp(out_s[idx * 3 + 1]), 0.20f, 1e-4f);         // k_mid unchanged
-    EXPECT_NEAR(std::exp(out_s[idx * 3 + 2]), 0.02f * 0.7f, 1e-4f);  // k_min * 0.7
+    EXPECT_NEAR(std::exp(out_s[idx * 3 + 0]), 0.40f * k0, 1e-4f);
+    EXPECT_NEAR(std::exp(out_s[idx * 3 + 1]), 0.20f * k1, 1e-4f);
+    EXPECT_NEAR(std::exp(out_s[idx * 3 + 2]), 0.02f * k2, 1e-4f); // Thin normal axis preserved (~0.999x)
     const float got_op = 1.0f / (1.0f + std::exp(-out_op[idx]));
     EXPECT_NEAR(got_op, expected_op, 1e-4f);
   }
@@ -2637,23 +2644,26 @@ TEST(OptimAndMrnfTest, CosineExchangeTaperAndPlanarSurfelGate) {
   MrnfConfig mcfg{};
   mcfg.max_cap = cap;
   mcfg.refine_every = 100;
-  mcfg.split_error_thresh = 0.05f;
   mcfg.opacity_decay = 0.0f;
   mcfg.scale_decay = 0.0f;
-  mcfg.means_noise_weight = 0.0f;
 
   GpuBuffer<int> reset_slots, surfel_map;
   MrnfRefineStats stats = mrnf.refine(2000, mcfg, OrientedCropBox{}, mb, reset_slots, surfel_map);
-  EXPECT_EQ(stats.retired_low_peak, 0);
+  EXPECT_EQ(stats.retired_dead_zone, 0);
+  EXPECT_EQ(stats.exchanged_slots, 0);
   ASSERT_EQ(stats.split_created, 1);
 
+  // Unified Brush smooth covariance split (identical below cap and at cap, zero target_cap > 64 branching!)
   std::vector<float> out_s, out_op;
   g_s.download(out_s);
   g_op.download(out_op);
-  EXPECT_NEAR(std::exp(out_s[0]), 0.40f * 0.5f, 1e-4f);
-  EXPECT_NEAR(std::exp(out_s[1]), 0.20f * 0.85f, 1e-4f);
-  EXPECT_NEAR(std::exp(out_s[2]), 0.02f * 0.85f, 1e-4f);
-  EXPECT_NEAR(1.0f / (1.0f + std::exp(-out_op[0])), 0.6f * 0.5f, 1e-4f);
+  const float k_max = 1.0f / std::sqrt(2.0f);
+  const float k1 = 1.0f - (0.20f * 0.20f) / (0.40f * 0.40f) * (1.0f - k_max);
+  const float k2 = 1.0f - (0.02f * 0.02f) / (0.40f * 0.40f) * (1.0f - k_max);
+  EXPECT_NEAR(std::exp(out_s[0]), 0.40f * k_max, 1e-4f);
+  EXPECT_NEAR(std::exp(out_s[1]), 0.20f * k1, 1e-4f);
+  EXPECT_NEAR(std::exp(out_s[2]), 0.02f * k2, 1e-4f);
+  EXPECT_NEAR(1.0f / (1.0f + std::exp(-out_op[0])), 1.0f - std::pow(1.0f - 0.5f, k_max), 1e-4f);
 
   // 2) Planar Gaussian plane gate rejects splats far off the LAS surfel plane
   const int NS = 7;
@@ -2815,6 +2825,559 @@ TEST(LossesAndPriorsTest, SsimLuminanceContrastDecouplingAndBalancedSplit) {
   EXPECT_EQ(eval_r, 1);
 }
 
+TEST(LossesAndPriorsTest, SsimCsInjectsStructuralErrorIntoPixelErrorMap) {
+  const int W = 32, H = 32;
+  const int hw = W * H;
+  std::vector<float> h_gt(3 * hw, 0.5f), h_pred(3 * hw, 0.5f), h_alpha(hw, 1.0f);
+  std::vector<uint8_t> h_mask(hw, static_cast<uint8_t>(MaskBand::Solid));
+
+  // Right half has high-frequency checkerboard around mean 0.5 in GT, flat 0.5 in pred -> large 1 - B/D.
+  // Bottom-right quadrant is split between Sky and Ignore -> must remain 0 in pixel_error_map.
+  for (int y = 0; y < H; ++y) {
+    for (int x = 0; x < W; ++x) {
+      const int idx = y * W + x;
+      if (x >= W / 2) {
+        const float delta = (((x + y) & 1) == 0) ? 0.25f : -0.25f;
+        for (int c = 0; c < 3; ++c) h_gt[c * hw + idx] = 0.5f + delta;
+        if (y >= H / 2) {
+          h_mask[idx] = static_cast<uint8_t>(
+              (x < 3 * W / 4) ? MaskBand::Sky : MaskBand::Ignore);
+        }
+      }
+    }
+  }
+
+  GpuBuffer<float> d_gt, d_pred, d_alpha, d_vc0, d_vs0, d_err0, d_vc1, d_vs1, d_err1;
+  GpuBuffer<uint8_t> d_mask;
+  d_gt.upload(h_gt); d_pred.upload(h_pred); d_alpha.upload(h_alpha); d_mask.upload(h_mask);
+  d_vc0.resize(3 * hw); d_vs0.resize(3 * hw); d_err0.resize(hw);
+  d_vc1.resize(3 * hw); d_vs1.resize(3 * hw); d_err1.resize(hw);
+
+  PhotometricLossRunner runner;
+  PhotometricLossConfig cfg{};
+  cfg.lambda_dssim = 0.22f;
+  cfg.gradient_loss_weight = 0.0f;
+  cfg.thin_structure_weight = 0.0f;
+  cfg.use_mask = true;
+  cfg.crop_to_cropbox = false;
+
+  PhotometricLossInput in{};
+  in.iter = 500; in.width = W; in.height = H; in.blur_weight = 1.0f;
+  in.corrected_rgb = d_pred.data(); in.gt_rgb = d_gt.data();
+  in.alpha = d_alpha.data(); in.mask_band = d_mask.data(); in.bg_is_image = false;
+
+  cfg.ssim_cs_error_weight = 0.0f;
+  PhotometricLossOutput out0{};
+  out0.v_corrected_rgb = d_vc0.data();
+  out0.v_spatially_lit_rgb = d_vs0.data();
+  out0.pixel_error_map = d_err0.data();
+  runner.compute(cfg, in, out0);
+
+  cfg.ssim_cs_error_weight = 0.22f;
+  PhotometricLossOutput out1{};
+  out1.v_corrected_rgb = d_vc1.data();
+  out1.v_spatially_lit_rgb = d_vs1.data();
+  out1.pixel_error_map = d_err1.data();
+  runner.compute(cfg, in, out1);
+
+  std::vector<float> err0, err1, vc0, vc1;
+  d_err0.download(err0); d_err1.download(err1);
+  d_vc0.download(vc0); d_vc1.download(vc1);
+
+  const int solid_tex = (H / 4) * W + (3 * W / 4);
+  const int solid_flat = (H / 4) * W + (W / 4);
+  const int sky_pix = (3 * H / 4) * W + (5 * W / 8);
+  const int ign_pix = (3 * H / 4) * W + (7 * W / 8);
+
+  EXPECT_GT(err1[solid_tex] - err0[solid_tex], 0.10f);
+  EXPECT_NEAR(err1[solid_flat], err0[solid_flat], 1e-6f);
+  EXPECT_EQ(err1[sky_pix], 0.0f);
+  EXPECT_EQ(err1[ign_pix], 0.0f);
+  EXPECT_FLOAT_EQ(out0.ssim_loss, out1.ssim_loss);
+  for (int i = 0; i < 3 * hw; ++i) {
+    EXPECT_FLOAT_EQ(vc0[size_t(i)], vc1[size_t(i)]);
+  }
+}
+
+TEST(LossesAndPriorsTest, UnifiedBehindFirewallAndSparsePostStepDensityUpdate) {
+  // 1) Monotonic cross-window behind-distrust firewall:
+  //    splat 0: edge splat occluded once (b_ema=0.05, f_ema=0.0, obs_ema=2.5) -> 0.0
+  //    splat 1: front-confirmed (b_ema=1.5, f_ema=1.0, obs_ema=2.5) -> 0.0
+  //    splat 2: soft-kill ghost (b_ema=1.4, f_ema=0.1, obs_ema=2.0 -> r_eff=0.70) -> (0.70-0.50)/0.35 ≈ 0.5714
+  //    splat 3: confirmed ghost (b_ema=2.0, f_ema=0.05, obs_ema=2.2 -> r_eff=0.909) -> 1.0
+  const int N = 4;
+  std::vector<float> h_means = {
+      0.0f, 0.0f, 2.0f,
+      0.2f, 0.0f, 2.0f,
+      0.4f, 0.0f, 2.0f,
+      0.6f, 0.0f, 2.0f};
+  std::vector<float> h_bema = {0.05f, 1.5f, 1.4f, 2.0f};
+  std::vector<float> h_fema = {0.0f, 1.0f, 0.1f, 0.05f};
+  std::vector<float> h_oema = {2.5f, 2.5f, 2.0f, 2.2f};
+  std::vector<float> h_zero(N, 0.0f);
+  std::vector<int32_t> h_vis = {0, 1, 2, 3};
+
+  GpuBuffer<float> dm, dbema, dfema, doema, dz, d_out_bd;
+  GpuBuffer<int32_t> dvis;
+  GpuBuffer<uint8_t> d_in_roi;
+  dm.upload(h_means); dbema.upload(h_bema); dfema.upload(h_fema); doema.upload(h_oema);
+  dz.upload(h_zero); dvis.upload(h_vis);
+  d_out_bd.resize(N); d_in_roi.resize(N);
+
+  launch_prepare_behind_firewall(
+      N, dvis.data(), N, dm.data(),
+      dz.data(), dz.data(), dz.data(),
+      OrientedCropBox{}, d_out_bd.data(), d_in_roi.data(),
+      dbema.data(), dfema.data(), doema.data());
+
+  std::vector<float> out_bd;
+  d_out_bd.download(out_bd);
+  EXPECT_FLOAT_EQ(out_bd[0], 0.0f);
+  EXPECT_FLOAT_EQ(out_bd[1], 0.0f);
+  EXPECT_NEAR(out_bd[2], (0.70f - 0.50f) / 0.35f, 1e-3f);
+  EXPECT_LT(out_bd[2], 0.75f);
+  EXPECT_FLOAT_EQ(out_bd[3], 1.0f);
+
+  // 2) Sparse O(N_vis) post-step density update: e^0.2 folding, sens/trans accumulation,
+  //    visibility & (1-o)^150 gated linear-sigma noise, and per-frame scratch zeroing.
+  std::vector<float> h_quats(N * 4, 0.0f);
+  for (int i = 0; i < N; ++i) h_quats[i * 4 + 0] = 1.0f;
+  std::vector<float> h_scales(N * 3, std::log(0.20f));
+  std::vector<float> h_opac = {-5.3f, 0.0f, -5.3f, -5.3f}; // 0,2,3: op≈0.005; 1: op=0.5 (locked!)
+  std::vector<uint8_t> h_free(N, 0u);
+  std::vector<uint8_t> h_touched = {1u, 1u, 0u, 1u}; // splat 2 untouched; splat 3 outside vis_gids!
+  std::vector<int32_t> h_vis3 = {0, 1, 2};           // only first 3 visible
+
+  std::vector<float> h_fshare = {0.1f, 0.1f, 0.1f, 0.1f};
+  std::vector<float> h_fbw = {0.8f, 0.8f, 0.0f, 0.8f};
+  std::vector<float> h_ffgw = {0.5f, 0.5f, 0.0f, 0.5f};
+  std::vector<float> h_ferr = {0.16f, 0.04f, 0.0f, 0.25f};
+  std::vector<float> h_fsens = {0.4f, 1.2f, 0.0f, 0.9f};
+  std::vector<float> h_ftrans = {0.3f, 0.0f, 0.0f, 0.2f};
+
+  GpuBuffer<float> dq, ds, dop, dfsh, dfbw, dffgw, dferr, dfsens, dftrans;
+  GpuBuffer<float> derr_acc, dsens_acc, dtr_acc, dtr_tot_acc;
+  GpuBuffer<uint32_t> derr_vc, dsens_vc;
+  GpuBuffer<uint8_t> dfree, dtouch;
+  GpuBuffer<int32_t> dvis3;
+  dq.upload(h_quats); ds.upload(h_scales); dop.upload(h_opac);
+  dfree.upload(h_free); dtouch.upload(h_touched); dvis3.upload(h_vis3);
+  dfsh.upload(h_fshare); dfbw.upload(h_fbw); dffgw.upload(h_ffgw);
+  dferr.upload(h_ferr); dfsens.upload(h_fsens); dftrans.upload(h_ftrans);
+  derr_acc.resize(N); derr_acc.zero();
+  dsens_acc.resize(N); dsens_acc.zero();
+  dtr_acc.resize(N); dtr_acc.zero();
+  dtr_tot_acc.resize(N); dtr_tot_acc.zero();
+  derr_vc.resize(N); derr_vc.zero();
+  dsens_vc.resize(N); dsens_vc.zero();
+
+  PostStepDensityConfig pcfg{};
+  pcfg.iter = 100;
+  pcfg.stop_refine = 10000;
+  pcfg.seed = 42u;
+  pcfg.noise_gain = 0.25f;
+
+  PostStepDensityBuffers pbuf{};
+  pbuf.count = N;
+  pbuf.vis_count = 3;
+  pbuf.vis_gids = dvis3.data();
+  pbuf.free_mask = dfree.data();
+  pbuf.splat_touched = dtouch.data();
+  pbuf.quats = dq.data();
+  pbuf.log_scales = ds.data();
+  pbuf.logit_opacities = dop.data();
+  pbuf.means = dm.data();
+  pbuf.frame_screen_share = dfsh.data();
+  pbuf.frame_blend_weight = dfbw.data();
+  pbuf.frame_fg_weight = dffgw.data();
+  pbuf.frame_splat_error = dferr.data();
+  pbuf.frame_marginal_sens = dfsens.data();
+  pbuf.frame_transition_weight = dftrans.data();
+  pbuf.splat_error_accum = derr_acc.data();
+  pbuf.error_view_count_accum = derr_vc.data();
+  pbuf.marginal_sens_accum = dsens_acc.data();
+  pbuf.sens_view_count_accum = dsens_vc.data();
+  pbuf.transition_weight_accum = dtr_acc.data();
+  pbuf.transition_total_weight_accum = dtr_tot_acc.data();
+
+  launch_post_step_density_update(pcfg, pbuf);
+
+  std::vector<float> m_after, err_a, sens_a, tr_a, tr_tot_a, fsh_a, ferr_a, fsens_a;
+  std::vector<uint32_t> err_vc, sens_vc;
+  dm.download(m_after);
+  derr_acc.download(err_a); dsens_acc.download(sens_a);
+  dtr_acc.download(tr_a); dtr_tot_acc.download(tr_tot_a);
+  derr_vc.download(err_vc); dsens_vc.download(sens_vc);
+  dfsh.download(fsh_a); dferr.download(ferr_a); dfsens.download(fsens_a);
+
+  EXPECT_NEAR(err_a[0], std::pow(0.16f, 0.2f), 1e-5f);
+  EXPECT_EQ(err_vc[0], 1u);
+  EXPECT_NEAR(sens_a[0], 0.4f, 1e-5f);
+  EXPECT_EQ(sens_vc[0], 1u);
+  EXPECT_NEAR(tr_a[0], 0.3f, 1e-5f);
+  EXPECT_NEAR(tr_tot_a[0], 0.5f, 1e-5f);
+
+  // Splat 0 (visible, op≈0.005): moved non-zero and strictly within 0.5*s_max = 0.10 per axis
+  float disp0_max = std::max({std::abs(m_after[0] - h_means[0]),
+                              std::abs(m_after[1] - h_means[1]),
+                              std::abs(m_after[2] - h_means[2])});
+  EXPECT_GT(disp0_max, 1e-6f);
+  EXPECT_LE(disp0_max, 0.10f + 1e-5f);
+
+  // Splat 1 (visible, op=0.5): locked to 0 displacement!
+  for (int d = 0; d < 3; ++d) {
+    EXPECT_FLOAT_EQ(m_after[1 * 3 + d], h_means[1 * 3 + d]);
+  }
+  // Splat 2 (untouched) & Splat 3 (not in vis_gids): zero displacement & zero accumulation!
+  for (int d = 0; d < 3; ++d) {
+    EXPECT_FLOAT_EQ(m_after[2 * 3 + d], h_means[2 * 3 + d]);
+    EXPECT_FLOAT_EQ(m_after[3 * 3 + d], h_means[3 * 3 + d]);
+  }
+  EXPECT_EQ(sens_vc[2], 0u);
+  EXPECT_EQ(sens_vc[3], 0u);
+
+  // Per-frame scratch cleared for vis_gids [0..2]
+  for (int i = 0; i < 3; ++i) {
+    EXPECT_FLOAT_EQ(fsh_a[i], 0.0f);
+    EXPECT_FLOAT_EQ(ferr_a[i], 0.0f);
+    EXPECT_FLOAT_EQ(fsens_a[i], 0.0f);
+  }
+
+  // Late iteration (iter >= 0.85 * stop_refine): noise annealed to strictly 0 even for op=0.005!
+  dm.upload(h_means);
+  dtouch.upload(h_touched);
+  pcfg.iter = 8500;
+  launch_post_step_density_update(pcfg, pbuf);
+  dm.download(m_after);
+  for (int d = 0; d < 3; ++d) {
+    EXPECT_FLOAT_EQ(m_after[0 * 3 + d], h_means[0 * 3 + d]);
+  }
+}
+
+TEST(AnchoredMrnfV2Test, AtCapNoDeadlockAndExact1To1LowSensExchange) {
+  // At target_cap = 200 (all 200 active, past warmup & grace):
+  //   0..4   : 5 transparent dead splats -> hard-pruned
+  //   5..44  : 40 low-sensitivity redundant wall splats (sens = 0.001)
+  //   45..189: 145 high-sensitivity keepers (sens = 10.0)
+  //   190..199: 10 high-error split parents (sens = 10.0, err = 1.0)
+  // Expect: 5 dead pruned + EXACTLY 5 lowest-sensitivity splats exchanged (1-to-1 with 10 parents),
+  // zero hemorrhage (active_count stays 200), zero high-sensitivity keepers touched!
+  const int N = 200;
+  std::vector<float> h_means(N * 3, 0.0f);
+  std::vector<float> h_quats(N * 4, 0.0f);
+  std::vector<float> h_scales(N * 3, std::log(0.10f));
+  std::vector<float> h_opac(N, 2.0f);
+  std::vector<float> h_sh0(N * 3, 0.3f);
+  std::vector<uint8_t> h_free(N, 0u);
+  std::vector<float> h_err(N, 0.0f);
+  std::vector<uint32_t> h_err_vc(N, 0u);
+  std::vector<float> h_sens(N, 10.0f);
+  std::vector<uint32_t> h_sens_vc(N, 10u);
+  std::vector<float> h_bp(N, 0.8f);
+  std::vector<uint32_t> h_rc(N, 10u);
+
+  for (int i = 0; i < N; ++i) {
+    h_means[i * 3 + 0] = 2.0f + 0.02f * float(i);
+    h_means[i * 3 + 2] = 3.0f;
+    h_quats[i * 4 + 0] = 1.0f;
+    if (i < 5) h_opac[i] = -8.0f;
+    else if (i < 45) h_sens[i] = 0.001f + 0.0001f * float(i - 5);
+    else if (i >= 190) { h_err[i] = 1.0f; h_err_vc[i] = 5u; }
+  }
+
+  GpuBuffer<float> dm, dq, ds, dop, dsh, derr, dsens, dbp;
+  GpuBuffer<uint32_t> derr_vc, dsens_vc, drc;
+  GpuBuffer<uint8_t> dfree;
+  dm.upload(h_means); dq.upload(h_quats); ds.upload(h_scales);
+  dop.upload(h_opac); dsh.upload(h_sh0); dfree.upload(h_free);
+  derr.upload(h_err); derr_vc.upload(h_err_vc);
+  dsens.upload(h_sens); dsens_vc.upload(h_sens_vc);
+  dbp.upload(h_bp); drc.upload(h_rc);
+
+  MrnfController mrnf;
+  mrnf.init(N, N, 100, {0.0f, 0.0f, 0.0f});
+
+  MrnfModelBuffers mb{};
+  mb.count = N; mb.num_sb_lobes = 0; mb.scene_scale = 10.0f;
+  mb.means = dm.data(); mb.quats = dq.data(); mb.log_scales = ds.data();
+  mb.logit_opacities = dop.data(); mb.sh0 = dsh.data(); mb.free_mask = dfree.data();
+  mb.splat_error_accum = derr.data(); mb.error_view_count_accum = derr_vc.data();
+  mb.marginal_sens_accum = dsens.data(); mb.sens_view_count_accum = dsens_vc.data();
+  mb.blend_peak_accum = dbp.data(); mb.rendered_count_accum = drc.data();
+
+  MrnfConfig cfg{};
+  cfg.max_cap = N;
+  cfg.refine_every = 100;
+  cfg.grow_until_iter = 27500;
+  cfg.stop_refine = 28500;
+  cfg.reclaim_step_cap = 0.10f; // Allow up to 20 if needed, to prove 1-to-1 caps at 5 instead!
+  cfg.reclaim_max_fraction = 0.10f;
+  cfg.opacity_decay = 0.0f;
+  cfg.scale_decay = 0.0f;
+
+  GpuBuffer<int> reset_slots, surfel_map;
+  MrnfRefineStats st = mrnf.refine(2000, cfg, OrientedCropBox{}, mb, reset_slots, surfel_map);
+  EXPECT_TRUE(st.at_cap);
+  EXPECT_EQ(st.pruned_dead, 5);
+  EXPECT_EQ(st.exchanged_slots, 5);   // Exact 1-to-1 deficit: 10 parents - 5 dead slots = 5 victims!
+  EXPECT_EQ(st.split_created, 10);
+  EXPECT_EQ(st.active_count, N);      // Zero hemorrhage!
+
+  // Verify the 5 lowest-sensitivity slots (5..9) were chosen and high-sensitivity keepers (45..189) untouched!
+  std::vector<int> h_resets;
+  reset_slots.download(h_resets);
+  std::vector<uint8_t> touched_reset(N, 0u);
+  for (int s : h_resets) {
+    if (s >= 0 && s < N) touched_reset[size_t(s)] = 1u;
+  }
+  for (int i = 5; i < 10; ++i) EXPECT_EQ(touched_reset[size_t(i)], 1u) << "low sens victim " << i;
+  for (int i = 45; i < 190; ++i) EXPECT_EQ(touched_reset[size_t(i)], 0u) << "high sens keeper " << i;
+}
+
+TEST(AnchoredMrnfV2Test, SmoothCovSplitOversizeChannelAndCoplanarDisk) {
+  const int cap = 8;
+  // 3 active splats:
+  //   0: needle (0.40, 0.04, 0.04), normal screen share
+  //   1: co-planar thin surfel disk (0.40, 0.40, 0.01) at z=2.0, normal screen share
+  //   2: oversized splat (0.50, 0.50, 0.02), max_screen_share = 0.24 > 0.08 -> Channel A!
+  std::vector<float> h_means(cap * 3, 0.0f);
+  h_means[0 * 3 + 2] = 2.0f;
+  h_means[1 * 3 + 0] = 1.0f; h_means[1 * 3 + 2] = 2.0f;
+  h_means[2 * 3 + 0] = -1.0f; h_means[2 * 3 + 2] = 2.0f;
+
+  std::vector<float> h_quats(cap * 4, 0.0f);
+  for (int i = 0; i < cap; ++i) h_quats[i * 4 + 0] = 1.0f;
+  std::vector<float> h_scales(cap * 3, std::log(0.1f));
+  h_scales[0 * 3 + 0] = std::log(0.40f); h_scales[0 * 3 + 1] = std::log(0.04f); h_scales[0 * 3 + 2] = std::log(0.04f);
+  h_scales[1 * 3 + 0] = std::log(0.40f); h_scales[1 * 3 + 1] = std::log(0.40f); h_scales[1 * 3 + 2] = std::log(0.01f);
+  h_scales[2 * 3 + 0] = std::log(0.50f); h_scales[2 * 3 + 1] = std::log(0.50f); h_scales[2 * 3 + 2] = std::log(0.02f);
+
+  std::vector<float> h_opac(cap, 0.0f); // op = 0.5
+  std::vector<float> h_sh0(cap * 3, 0.3f);
+  std::vector<uint8_t> h_free(cap, 1u);
+  h_free[0] = h_free[1] = h_free[2] = 0u;
+  std::vector<float> h_err(cap, 0.0f);
+  h_err[0] = 1.0f; h_err[1] = 1.0f; h_err[2] = 0.01f;
+  std::vector<uint32_t> h_err_vc(cap, 0u);
+  h_err_vc[0] = 5u; h_err_vc[1] = 5u; h_err_vc[2] = 5u;
+  std::vector<float> h_share(cap, 0.01f);
+  h_share[2] = 0.24f; // 3x max_screen_share -> k_max = clamp(0.08/0.24, 0.35, 0.7071) = 0.35!
+  std::vector<uint32_t> h_rc(cap, 5u);
+
+  GpuBuffer<float> dm, dq, ds, dop, dsh, derr, dshare;
+  GpuBuffer<uint32_t> derr_vc, drc;
+  GpuBuffer<uint8_t> dfree;
+  dm.upload(h_means); dq.upload(h_quats); ds.upload(h_scales); dop.upload(h_opac);
+  dsh.upload(h_sh0); dfree.upload(h_free); derr.upload(h_err); derr_vc.upload(h_err_vc);
+  dshare.upload(h_share); drc.upload(h_rc);
+
+  MrnfController mrnf;
+  mrnf.init(cap, 3, 100, {0.0f, 0.0f, 0.0f});
+
+  MrnfModelBuffers mb{};
+  mb.count = 3; mb.num_sb_lobes = 0; mb.scene_scale = 10.0f;
+  mb.means = dm.data(); mb.quats = dq.data(); mb.log_scales = ds.data();
+  mb.logit_opacities = dop.data(); mb.sh0 = dsh.data(); mb.free_mask = dfree.data();
+  mb.splat_error_accum = derr.data(); mb.error_view_count_accum = derr_vc.data();
+  mb.max_screen_share_accum = dshare.data(); mb.rendered_count_accum = drc.data();
+
+  MrnfConfig cfg{};
+  cfg.max_cap = cap;
+  cfg.max_grow_per_step = 3;
+  cfg.max_screen_share = 0.08f;
+  cfg.oversize_split_fraction = 0.40f; // Ensures at least 1 oversize slot in 3 splits
+  cfg.opacity_decay = 0.0f;
+  cfg.scale_decay = 0.0f;
+
+  GpuBuffer<int> reset_slots, surfel_map;
+  MrnfRefineStats st = mrnf.refine(200, cfg, OrientedCropBox{}, mb, reset_slots, surfel_map);
+  ASSERT_EQ(st.split_oversize, 1);
+  ASSERT_EQ(st.split_need, 2);
+  ASSERT_EQ(st.split_created, 3);
+
+  std::vector<float> out_m, out_s;
+  dm.download(out_m); ds.download(out_s);
+  const float inv_s2 = 1.0f / std::sqrt(2.0f);
+  // Needle (0): X shrunk by 1/sqrt(2), Y/Z virtually unchanged (~0.997)
+  EXPECT_NEAR(std::exp(out_s[0 * 3 + 0]), 0.40f * inv_s2, 1e-4f);
+  EXPECT_GT(std::exp(out_s[0 * 3 + 1]), 0.04f * 0.99f);
+  // Flat disk (1): X & Y shrunk symmetrically, thickness Z preserved > 99.9% AND coplanar at z = 2.0!
+  EXPECT_NEAR(std::exp(out_s[1 * 3 + 0]), 0.40f * inv_s2, 1e-4f);
+  EXPECT_NEAR(std::exp(out_s[1 * 3 + 1]), 0.40f * inv_s2, 1e-4f);
+  EXPECT_NEAR(std::exp(out_s[1 * 3 + 2]), 0.01f, 2e-5f);
+  EXPECT_NEAR(out_m[1 * 3 + 2], 2.0f, 5e-4f);
+  // Oversize splat (2): shrunk sharply by k_max = 0.35 while preserving thickness Z!
+  EXPECT_NEAR(std::exp(out_s[2 * 3 + 0]), 0.50f * 0.35f, 1e-4f);
+  EXPECT_NEAR(std::exp(out_s[2 * 3 + 2]), 0.02f, 2e-4f);
+}
+
+TEST(AnchoredMrnfV2Test, AdaptiveD10CapsulesAndSemanticElongationTaming) {
+  // 1) Adaptive d10 capsules:
+  //    Segment 0 at (0,0,0)->(0,0,0.2): 12 dense wall points at x=0.05m -> d10 ≈ 0.05 < 0.06 -> capsule DISABLED!
+  //    Segment 1 at (5,0,0)->(5,0,0.2): open corridor (nearest wall 1.0m away) -> r = 0.15m -> floater at 0.05m PRUNED!
+  std::vector<float> h_means;
+  // 12 wall points 0.05m from segment 0
+  for (int i = 0; i < 12; ++i) {
+    h_means.insert(h_means.end(), {0.05f, -0.02f + 0.004f * float(i), 0.05f + 0.01f * float(i)});
+  }
+  // 1 floater 0.05m from segment 1 (index 12)
+  h_means.insert(h_means.end(), {5.05f, 0.0f, 0.10f});
+  // 2 needles far from cameras (indices 13, 14): both 30:1 aspect ratio
+  //   13: Solid (trans_frac = 0.0) -> clamped to <= 6.0x
+  //   14: Transition wire (trans_frac = 1.0) -> clamped to <= 18.0x (> 10.0x!)
+  h_means.insert(h_means.end(), {10.0f, 0.0f, 5.0f});
+  h_means.insert(h_means.end(), {11.0f, 0.0f, 5.0f});
+  const int N = int(h_means.size() / 3);
+
+  std::vector<float> h_quats(N * 4, 0.0f);
+  for (int i = 0; i < N; ++i) h_quats[i * 4 + 0] = 1.0f;
+  std::vector<float> h_scales(N * 3, std::log(0.05f));
+  for (int idx : {13, 14}) {
+    h_scales[idx * 3 + 0] = std::log(0.30f); // 30:1 ratio over 0.01m
+    h_scales[idx * 3 + 1] = std::log(0.01f);
+    h_scales[idx * 3 + 2] = std::log(0.005f);
+  }
+  std::vector<float> h_opac(N, 2.0f), h_sh0(N * 3, 0.3f);
+  std::vector<uint8_t> h_free(N, 0u);
+  std::vector<uint32_t> h_rc(N, 10u);
+  std::vector<float> h_tw(N, 0.0f), h_tfgw(N, 1.0f);
+  h_tw[14] = 1.0f; // 100% Transition affinity on splat 14
+
+  GpuBuffer<float> dm, dq, ds, dop, dsh, dtw, dtfgw;
+  GpuBuffer<uint8_t> dfree;
+  GpuBuffer<uint32_t> drc;
+  dm.upload(h_means); dq.upload(h_quats); ds.upload(h_scales); dop.upload(h_opac);
+  dsh.upload(h_sh0); dfree.upload(h_free); drc.upload(h_rc);
+  dtw.upload(h_tw); dtfgw.upload(h_tfgw);
+
+  // Two disconnected segments (>2m apart)
+  std::vector<float> cams = {
+      0.0f, 0.0f, 0.0f,
+      0.0f, 0.0f, 0.2f,
+      5.0f, 0.0f, 0.0f,
+      5.0f, 0.0f, 0.2f};
+  MrnfController mrnf;
+  mrnf.init(N, N, 100, cams, dm.data(), 0.15f);
+
+  MrnfModelBuffers mb{};
+  mb.count = N; mb.num_sb_lobes = 0; mb.scene_scale = 20.0f;
+  mb.means = dm.data(); mb.quats = dq.data(); mb.log_scales = ds.data();
+  mb.logit_opacities = dop.data(); mb.sh0 = dsh.data(); mb.free_mask = dfree.data();
+  mb.rendered_count_accum = drc.data();
+  mb.transition_weight_accum = dtw.data();
+  mb.transition_total_weight_accum = dtfgw.data();
+
+  MrnfConfig cfg{};
+  cfg.max_cap = N;
+  cfg.refine_every = 100;
+  cfg.camera_capsule_radius_m = 0.15f;
+  cfg.solid_elongation_ratio = 6.0f;
+  cfg.transition_elongation_ratio = 18.0f;
+  cfg.opacity_decay = 0.0f;
+  cfg.scale_decay = 0.0f;
+
+  GpuBuffer<int> reset_slots, surfel_map;
+  // Run multiple windows so trans_frac_ema converges near 1.0 on splat 14
+  for (int w = 0; w < 6; ++w) {
+    dtw.upload(h_tw);
+    dtfgw.upload(h_tfgw);
+    drc.upload(h_rc);
+    if (w == 5) ds.upload(h_scales); // Fresh 30:1 needles to verify exact clamp ceiling!
+    MrnfRefineStats st = mrnf.refine((w + 1) * 100, cfg, OrientedCropBox{}, mb, reset_slots, surfel_map);
+    if (w == 0) {
+      EXPECT_EQ(st.pruned_capsule, 1); // ONLY open-corridor floater (12) pruned; 12 near-wall points survive!
+    }
+    if (w == 5) {
+      EXPECT_GE(st.clamped_needles, 2);
+    }
+  }
+
+  std::vector<uint8_t> out_f;
+  std::vector<float> out_s;
+  dfree.download(out_f);
+  ds.download(out_s);
+  for (int i = 0; i < 12; ++i) EXPECT_EQ(out_f[size_t(i)], 0u) << "wall point " << i;
+  EXPECT_EQ(out_f[12], 1u); // Open-corridor floater pruned!
+
+  const float ratio_solid = std::exp(out_s[13 * 3 + 0] - out_s[13 * 3 + 1]);
+  const float ratio_trans = std::exp(out_s[14 * 3 + 0] - out_s[14 * 3 + 1]);
+  EXPECT_LE(ratio_solid, 6.01f);
+  EXPECT_GT(ratio_trans, 12.0f); // Smoothly relaxed toward 18.0 for Transition wire!
+  EXPECT_LE(ratio_trans, 18.01f);
+}
+
+TEST(AnchoredMrnfV2Test, LifecycleCleanupCropToRoiAndMortonFullStateParity) {
+  const int cap = 8;
+  // 5 splats:
+  //   0: healthy keeper inside ROI
+  //   1: mature ghost (op=0.02, peak=0.01, renders>=30) -> pruned at iter >= 3000
+  //   2: stale unrendered -> pruned once unrendered_streak >= 2000
+  //   3: healthy keeper OUTSIDE ROI -> survives CleanupOnly/FinalCleanup, removed by crop_to_roi!
+  //   4: transparent dead -> pruned immediately
+  std::vector<float> h_means = {
+      0.1f, 0.1f, 2.0f,
+      0.2f, 0.1f, 2.0f,
+      0.3f, 0.1f, 2.0f,
+      8.0f, 0.0f, 2.0f,
+      0.4f, 0.1f, 2.0f,
+      0, 0, 0, 0, 0, 0, 0, 0, 0};
+  std::vector<float> h_quats(cap * 4, 0.0f);
+  for (int i = 0; i < cap; ++i) h_quats[i * 4 + 0] = 1.0f;
+  std::vector<float> h_scales(cap * 3, std::log(0.10f));
+  std::vector<float> h_opac = {2.0f, -3.9f, 2.0f, 2.0f, -8.0f, 0.0f, 0.0f, 0.0f}; // op[1]≈0.02
+  std::vector<float> h_sh0(cap * 3, 0.3f);
+  std::vector<uint8_t> h_free = {0, 0, 0, 0, 0, 1, 1, 1};
+  std::vector<uint32_t> h_rc = {35u, 35u, 0u, 35u, 5u, 0u, 0u, 0u};
+  std::vector<float> h_bp = {0.8f, 0.01f, 0.0f, 0.8f, 0.0f, 0.0f, 0.0f, 0.0f};
+  std::vector<float> h_err = {1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+
+  GpuBuffer<float> dm, dq, ds, dop, dsh, dbp, derr;
+  GpuBuffer<uint8_t> dfree;
+  GpuBuffer<uint32_t> drc;
+  dm.upload(h_means); dq.upload(h_quats); ds.upload(h_scales); dop.upload(h_opac);
+  dsh.upload(h_sh0); dfree.upload(h_free); drc.upload(h_rc); dbp.upload(h_bp); derr.upload(h_err);
+
+  MrnfController mrnf;
+  mrnf.init(cap, 5, 100, {0.0f, 0.0f, 0.0f});
+
+  MrnfModelBuffers mb{};
+  mb.count = 5; mb.num_sb_lobes = 0; mb.scene_scale = 20.0f;
+  mb.means = dm.data(); mb.quats = dq.data(); mb.log_scales = ds.data();
+  mb.logit_opacities = dop.data(); mb.sh0 = dsh.data(); mb.free_mask = dfree.data();
+  mb.rendered_count_accum = drc.data(); mb.blend_peak_accum = dbp.data(); mb.splat_error_accum = derr.data();
+
+  MrnfConfig cfg{};
+  cfg.max_cap = cap;
+  cfg.refine_every = 2000;
+  cfg.total_iterations = 30000;
+  cfg.stop_refine = 28500;
+  cfg.opacity_decay = 0.0f;
+  cfg.scale_decay = 0.0f;
+
+  OrientedCropBox box{};
+  box.enabled = true;
+  box.center[2] = 2.0f;
+  box.half_extent[0] = 2.0f; box.half_extent[1] = 2.0f; box.half_extent[2] = 2.0f;
+
+  GpuBuffer<int> reset_slots, surfel_map;
+  // First step ages peak_blend_ & unrendered_streak; CleanupOnly must NOT split even though err > 0!
+  mrnf.refine(2000, cfg, box, mb, reset_slots, surfel_map, nullptr, MrnfRefineMode::CleanupOnly);
+  drc.upload(h_rc); dbp.upload(h_bp); derr.upload(h_err);
+  MrnfRefineStats st = mrnf.refine(4000, cfg, box, mb, reset_slots, surfel_map, nullptr, MrnfRefineMode::CleanupOnly);
+  EXPECT_EQ(st.split_created, 0);
+  EXPECT_EQ(st.pruned_ghost, 1);  // splat 1 pruned once peak decayed < 0.04 & iter >= 3000
+  EXPECT_EQ(st.active_count, 2);  // splat 0 and splat 3 remain!
+
+  // Crop to ROI compacts & removes splat 3 (x=8.0 outside half_extent=2.0), leaving only splat 0!
+  GpuBuffer<int> new_to_old;
+  int remaining = mrnf.crop_to_roi(box, mb, new_to_old);
+  EXPECT_EQ(remaining, 1);
+  EXPECT_EQ(mb.count, 1);
+  std::vector<float> final_m;
+  dm.download(final_m);
+  EXPECT_NEAR(final_m[0], 0.1f, 1e-5f);
+}
+
 TEST(TrainerTest, CheckpointV2SaveAndResumeContinuity) {
   constexpr int W = 32, H = 32;
   std::vector<float> pts;
@@ -2947,6 +3510,320 @@ TEST(TrainerTest, CheckpointV2SaveAndResumeContinuity) {
   for (size_t i = 0; i < base_sh0.size(); ++i) {
     EXPECT_NEAR(base_sh0[i], resumed_sh0[i], 1e-4f);
   }
+}
+
+TEST(TrainerEndToEndTest, StopRefineFinalCleanupPostEvalCropAndCheckpointGrace) {
+  // Part A: Trainer::run triggers Full (iter=4), CleanupOnly+Morton (iter=stop_refine=8),
+  // FinalCleanup+Morton (iter=11) preserving outside splats for evaluate(), and post-eval crop_to_roi!
+  const auto root = std::filesystem::temp_directory_path() / "gsplat_test_mrnf_v2_lifecycle";
+  std::error_code ec;
+  std::filesystem::remove_all(root, ec);
+  std::filesystem::create_directories(root, ec);
+
+  auto write_jpeg = [](const std::filesystem::path& out_path, int w, int h,
+                       uint8_t r, uint8_t g, uint8_t b) -> bool {
+    std::vector<uint8_t> rgb(size_t(w) * size_t(h) * 3u);
+    for (size_t p = 0; p < size_t(w) * size_t(h); ++p) {
+      rgb[p * 3 + 0] = r;
+      rgb[p * 3 + 1] = g;
+      rgb[p * 3 + 2] = b;
+    }
+    tjhandle tj = tjInitCompress();
+    if (!tj) return false;
+    unsigned char* jpeg_buf = nullptr;
+    unsigned long jpeg_size = 0;
+    const int rc = tjCompress2(tj, rgb.data(), w, 0, h, TJPF_RGB,
+                               &jpeg_buf, &jpeg_size, TJSAMP_444, 98, TJFLAG_FASTDCT);
+    if (rc != 0 || !jpeg_buf) {
+      tjDestroy(tj);
+      return false;
+    }
+    std::ofstream ofs(out_path, std::ios::binary | std::ios::trunc);
+    ofs.write(reinterpret_cast<const char*>(jpeg_buf), static_cast<std::streamsize>(jpeg_size));
+    const bool ok = static_cast<bool>(ofs);
+    tjFree(jpeg_buf);
+    tjDestroy(tj);
+    return ok;
+  };
+
+  constexpr int W = 32, H = 32;
+  std::vector<CameraFrameMeta> frames(2);
+  for (int i = 0; i < 2; ++i) {
+    const auto img_p = root / ("view_" + std::to_string(i) + ".jpg");
+    ASSERT_TRUE(write_jpeg(img_p, W, H, 140, 150, 160));
+    auto& f = frames[i];
+    f.uid = uint32_t(i);
+    f.image_id = uint32_t(i + 1);
+    f.camera_id = i + 1;  // Two distinct lenses to also exercise per-lens capsule breaks
+    f.width = W;
+    f.height = H;
+    f.fx = 28.0f;
+    f.fy = 28.0f;
+    f.cx = 16.0f;
+    f.cy = 16.0f;
+    f.model_id = 1;
+    f.R_w2c[0] = f.R_w2c[4] = f.R_w2c[8] = 1.0f;
+    f.t_w2c[0] = (i == 0) ? -0.15f : 0.15f;
+    f.t_w2c[2] = 0.0f;
+    f.image_path = img_p.string();
+  }
+
+  // 6 healthy splats inside ROI, 3 healthy splats outside ROI, 1 dead transparent splat inside ROI
+  std::vector<float> pts = {
+      -0.2f, -0.2f, 3.0f,  0.2f, -0.2f, 3.0f,  -0.2f,  0.2f, 3.0f,
+       0.2f,  0.2f, 3.0f,  0.0f,  0.0f, 2.8f,   0.1f, -0.1f, 3.2f,
+       5.0f,  0.0f, 3.0f,  5.5f,  0.0f, 3.0f,   6.0f,  0.0f, 3.0f,
+       0.0f,  0.1f, 3.0f};
+  std::vector<uint8_t> cols(pts.size(), 150);
+
+  GaussianModel gm;
+  gm.init_from_points(pts, cols, 0, 0.8f);
+  gm.scene_scale = 10.0f;
+  // Make splat 9 transparent dead (op < 1/255)
+  {
+    std::vector<float> h_op;
+    gm.logit_opacities.download(h_op);
+    h_op[9] = -10.0f;
+    gm.logit_opacities.upload(h_op);
+  }
+
+  OrientedCropBox box{};
+  box.enabled = true;
+  box.center[0] = 0.0f; box.center[1] = 0.0f; box.center[2] = 3.0f;
+  box.half_extent[0] = 1.0f; box.half_extent[1] = 1.0f; box.half_extent[2] = 1.0f;
+
+  TrainConfig cfg{};
+  cfg.iterations = 12;
+  cfg.refine_every = 4;
+  cfg.stop_refine = 8;
+  cfg.grow_until_iter = 8;
+  cfg.morton_reorder_interval = 100;  // Disable periodic reorder so only stop_refine & final_iter trigger it!
+  cfg.max_cap = 1000;
+  cfg.crop_to_cropbox = true;
+  cfg.cropbox_loss_weight = 0.0f;  // Keep outside splats genuinely outside until final post-eval crop!
+  cfg.use_skybox = false;
+  cfg.use_mask = false;
+  cfg.use_depth_loss = false;
+  cfg.use_normal_loss = false;
+  cfg.use_exposure_correction = false;
+  cfg.eval_all = true;
+  cfg.resize_factor = 1;
+  cfg.sb_lobes = 0;
+
+  FramePrefetcher prefetcher;
+  PrefetcherOptions pf_opts{};
+  pf_opts.resize_factor = 1;
+  pf_opts.num_workers = 1;
+  pf_opts.ring_slots = 2;
+  ASSERT_TRUE(prefetcher.open(frames, {}, pf_opts).has_value());
+
+  Trainer trainer;
+  ASSERT_TRUE(trainer.init(cfg, box, frames, std::move(gm), true).has_value());
+
+  bool saw_full_4 = false;
+  bool saw_cleanup_8 = false;
+  bool saw_final_11 = false;
+  int active_at_11 = 0;
+  TrainCallbacks cbs{};
+  cbs.on_step = [&](const TrainStepMetrics& m) {
+    if (m.iter == 4) saw_full_4 = m.refined;
+    if (m.iter == 8) saw_cleanup_8 = (m.refined && m.reordered);
+    if (m.iter == 11) {
+      saw_final_11 = (m.refined && m.reordered);
+      active_at_11 = m.active_splats;
+    }
+  };
+
+  auto run_res = trainer.run(prefetcher, cbs, 0, nullptr, /*run_final_eval=*/true);
+  prefetcher.close();
+  std::filesystem::remove_all(root, ec);
+
+  ASSERT_TRUE(run_res.has_value()) << run_res.error();
+  EXPECT_EQ(run_res->num_views, 2);
+  EXPECT_TRUE(saw_full_4);
+  EXPECT_TRUE(saw_cleanup_8);
+  EXPECT_TRUE(saw_final_11);
+
+  // After run() finishes, post-eval crop_to_roi must have removed all 3 outside splats!
+  const int post_crop_count = int(trainer.model().count());
+  EXPECT_GT(post_crop_count, 0);
+  EXPECT_LT(post_crop_count, active_at_11);  // Outside splats survived through FinalCleanup & evaluate(), then cropped!
+
+  std::vector<float> final_m;
+  std::vector<uint8_t> final_f;
+  trainer.model().means.download(final_m);
+  trainer.model().free_mask.download(final_f);
+  for (int i = 0; i < post_crop_count; ++i) {
+    EXPECT_EQ(final_f[size_t(i)], 0u);
+    EXPECT_LE(std::abs(final_m[i * 3 + 0] - box.center[0]), box.half_extent[0] + 1e-4f);
+    EXPECT_LE(std::abs(final_m[i * 3 + 1] - box.center[1]), box.half_extent[1] + 1e-4f);
+    EXPECT_LE(std::abs(final_m[i * 3 + 2] - box.center[2]), box.half_extent[2] + 1e-4f);
+  }
+
+  // Part B: Checkpoint resume grace protection (Review Focus #3)
+  // Restoring an at-cap converged model at iter=2000 right before a refine step must NOT evict
+  // converged splats as zero-sensitivity victims before sensitivity EMAs have re-populated.
+  constexpr int kCap = 1000;
+  std::vector<float> c_pts;
+  std::vector<uint8_t> c_col(kCap * 3, 180);
+  for (int i = 0; i < kCap; ++i) {
+    float row = float(i / 40) - 12.0f;
+    float col_i = float(i % 40) - 19.5f;
+    c_pts.push_back(col_i * 0.04f);
+    c_pts.push_back(row * 0.04f);
+    c_pts.push_back(3.0f);
+  }
+  GaussianModel gm_ckpt;
+  gm_ckpt.init_from_points(c_pts, c_col, 0, 0.85f);
+  gm_ckpt.scene_scale = 10.0f;
+
+  TrainConfig rcfg{};
+  rcfg.iterations = 2100;
+  rcfg.max_cap = kCap;
+  rcfg.refine_every = 4;
+  rcfg.stop_refine = 2080;
+  rcfg.grow_until_iter = 2080;
+  rcfg.morton_reorder_interval = 0;  // Disable periodic reorder at iter=2000 so slot indices stay 1:1
+  rcfg.use_skybox = false;
+  rcfg.use_mask = false;
+  rcfg.use_depth_loss = false;
+  rcfg.use_normal_loss = false;
+  rcfg.use_exposure_correction = false;
+  rcfg.sb_lobes = 0;
+  // Zero LRs so any parameter change across iter=2004 refine proves an unwanted living-victim exchange!
+  rcfg.means_lr = 0.0f;
+  rcfg.quat_lr = 0.0f;
+  rcfg.scale_lr = 0.0f;
+  rcfg.opacity_lr = 0.0f;
+  rcfg.sh0_lr = 0.0f;
+
+  std::vector<float> orig_c_means;
+  gm_ckpt.means.download(orig_c_means);
+
+  // Save checkpoint at iter=2000 and restore into a fresh Trainer
+  SkyboxSH dummy_sky;
+  dummy_sky.init(true);
+  const auto ckpt_p = std::filesystem::temp_directory_path() / "gsplat_test_mrnf_grace.gsckpt";
+  std::filesystem::remove(ckpt_p, ec);
+  ASSERT_TRUE(save_checkpoint(ckpt_p, 2000, rcfg, OrientedCropBox{}, gm_ckpt, dummy_sky).has_value());
+  auto loaded = load_checkpoint(ckpt_p);
+  std::filesystem::remove(ckpt_p, ec);
+  ASSERT_TRUE(loaded.has_value()) << loaded.error();
+
+  Trainer resumed;
+  ASSERT_TRUE(resumed.init(rcfg, OrientedCropBox{}, frames, std::move(loaded->model), true).has_value());
+  ASSERT_TRUE(resumed.restore_from_checkpoint(*loaded).has_value());
+  EXPECT_EQ(resumed.start_iteration(), 2000);
+
+  // Step the resumed Trainer through iter 2000..2004 (hitting at-cap refine at 2004) with contrasting GT.
+  // Because restore_from_checkpoint must call mrnf_.on_checkpoint_restore(2000, kCap),
+  // all 40 converged splats receive newborn grace and ZERO living victims may be evicted/split!
+  GpuBuffer<float> d_gt;
+  std::vector<float> h_gt(size_t(3) * W * H, 0.1f);
+  d_gt.upload(h_gt);
+  FrameBatchGpu fbatch{};
+  fbatch.width = W; fbatch.height = H; fbatch.rgb_chw = d_gt.data();
+  for (int it = 2000; it <= 2004; ++it) {
+    auto sr = resumed.step_frame(it, uint32_t(it % 2), fbatch);
+    ASSERT_TRUE(sr.has_value()) << sr.error();
+    if (it == 2004) {
+      EXPECT_TRUE(sr->refined);
+      EXPECT_EQ(sr->active_splats, kCap);
+    }
+  }
+  GSPLAT_CUDA_CHECK(cudaStreamSynchronize(resumed.stream()));
+  EXPECT_EQ(resumed.model().active_count(), size_t(kCap));
+  std::vector<float> after_c_means;
+  resumed.model().means.download(after_c_means);
+  ASSERT_EQ(after_c_means.size(), orig_c_means.size());
+  for (size_t i = 0; i < orig_c_means.size(); ++i) {
+    EXPECT_FLOAT_EQ(after_c_means[i], orig_c_means[i]) << "converged splat evicted/split at idx " << (i / 3);
+  }
+}
+
+TEST(TrainerEndToEndTest, ZeroVisibleSplatsFrameSkipsDenseFallbackAndPreservesParams) {
+  // Reproduces the exact pre-cull frame_screen_share + visible_count==0 hazard:
+  // Step 0 (cam 0) renders a large splat leaving non-zero gradients in v_* buffers.
+  // Step 1 (cam 1) places the camera just past the splat center (mean_c0.z = -0.4 > -r_gauss),
+  // so project_count_kernel writes frame_screen_share=1.0 > 0.08 before culling to visible_count==0.
+  // Trainer::step_frame must NOT fall back to dense O(N) surfel/Adam/post-step kernels!
+  constexpr int W = 32, H = 32;
+  std::vector<CameraFrameMeta> frames(2);
+  for (int i = 0; i < 2; ++i) {
+    auto& f = frames[i];
+    f.uid = uint32_t(i);
+    f.image_id = uint32_t(i + 1);
+    f.camera_id = 1;
+    f.width = W;
+    f.height = H;
+    f.fx = 28.0f;
+    f.fy = 28.0f;
+    f.cx = 16.0f;
+    f.cy = 16.0f;
+    f.model_id = 1;
+    f.R_w2c[0] = f.R_w2c[4] = f.R_w2c[8] = 1.0f;
+    f.t_w2c[2] = (i == 0) ? 0.0f : -2.4f;  // cam 0 at z=0 sees splat at z=2; cam 1 at z=2.4 has splat at z_c=-0.4
+    f.image_path = "zero_vis_" + std::to_string(i) + ".jpg";
+  }
+
+  std::vector<float> pts = {0.0f, 0.0f, 2.0f};
+  std::vector<uint8_t> cols = {200, 120, 80};
+  GaussianModel gm;
+  gm.init_from_points(pts, cols, 0, 0.8f);
+  gm.scene_scale = 5.0f;
+  // Make splat large enough that r_gauss ≈ 1.3m > 0.4m (triggers pre-cull share=1.0 on cam 1!)
+  std::vector<float> big_ls = {std::log(0.4f), std::log(0.4f), std::log(0.4f)};
+  gm.log_scales.upload(big_ls);
+
+  TrainConfig cfg{};
+  cfg.iterations = 10;
+  cfg.max_cap = 1000;
+  cfg.refine_every = 100;
+  cfg.morton_reorder_interval = 100;
+  cfg.use_skybox = false;
+  cfg.use_mask = false;
+  cfg.use_depth_loss = false;
+  cfg.use_normal_loss = false;
+  cfg.use_exposure_correction = false;
+  cfg.sb_lobes = 0;
+
+  Trainer trainer;
+  ASSERT_TRUE(trainer.init(cfg, OrientedCropBox{}, frames, std::move(gm), true).has_value());
+
+  GpuBuffer<float> d_gt;
+  std::vector<float> h_gt(size_t(3) * W * H, 0.25f);
+  d_gt.upload(h_gt);
+  FrameBatchGpu batch{};
+  batch.width = W;
+  batch.height = H;
+  batch.rgb_chw = d_gt.data();
+
+  // Step 0 on cam 0 (visible): populates non-zero gradients in v_*
+  auto r0 = trainer.step_frame(0, 0, batch);
+  ASSERT_TRUE(r0.has_value()) << r0.error();
+  GSPLAT_CUDA_CHECK(cudaStreamSynchronize(trainer.stream()));
+
+  std::vector<float> m0, ls0, sh0_0, op0;
+  trainer.model().means.download(m0);
+  trainer.model().log_scales.download(ls0);
+  trainer.model().sh0.download(sh0_0);
+  trainer.model().logit_opacities.download(op0);
+
+  // Step 1 on cam 1 (visible_count == 0): must leave ALL splat parameters untouched!
+  auto r1 = trainer.step_frame(1, 1, batch);
+  ASSERT_TRUE(r1.has_value()) << r1.error();
+  GSPLAT_CUDA_CHECK(cudaStreamSynchronize(trainer.stream()));
+
+  std::vector<float> m1, ls1, sh0_1, op1;
+  trainer.model().means.download(m1);
+  trainer.model().log_scales.download(ls1);
+  trainer.model().sh0.download(sh0_1);
+  trainer.model().logit_opacities.download(op1);
+
+  for (size_t i = 0; i < m0.size(); ++i) EXPECT_FLOAT_EQ(m1[i], m0[i]);
+  for (size_t i = 0; i < ls0.size(); ++i) EXPECT_FLOAT_EQ(ls1[i], ls0[i]);
+  for (size_t i = 0; i < sh0_0.size(); ++i) EXPECT_FLOAT_EQ(sh0_1[i], sh0_0[i]);
+  for (size_t i = 0; i < op0.size(); ++i) EXPECT_FLOAT_EQ(op1[i], op0[i]);
 }
 
 }  // namespace

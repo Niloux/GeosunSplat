@@ -18,7 +18,7 @@ using namespace detail;
 
 constexpr int kMicroTile = 8;
 constexpr int kMaxMicroPixels = 64;
-constexpr int kMaxSurvBwd = 96;
+constexpr int kMaxSurvBwd = 64;
 constexpr float kVjpClamp = 1e6f;
 
 __device__ __forceinline__ float safe_clamp_grad(float g) {
@@ -61,7 +61,9 @@ struct BackwardSmemBase {
     int32_t pix_last_c[kMaxMicroPixels];
     int32_t pix_med_c[kMaxMicroPixels];
     float pix_T[kMaxMicroPixels];
+    float pix_T_final[kMaxMicroPixels];
     float pix_S[kMaxMicroPixels];
+    float pix_A_after[kMaxMicroPixels][3];
     float pix_v_rgb[kMaxMicroPixels][3];
     float pix_v_alpha[kMaxMicroPixels];
     float pix_v_dc[kMaxMicroPixels];
@@ -81,6 +83,9 @@ struct BackwardSmemBase {
 struct BackwardSmemWithNormal : BackwardSmemBase {
     float pix_v_nc[kMaxMicroPixels][3];
 };
+
+static_assert(sizeof(BackwardSmemWithNormal) <= 8448,
+              "BackwardSmemWithNormal must fit 12 blocks/SM in 100 KiB shared memory");
 
 template <bool HasNormal, bool HasExtraDepth>
 __global__ void __launch_bounds__(32, 12) raster_backward_kernel(
@@ -129,10 +134,19 @@ __global__ void __launch_bounds__(32, 12) raster_backward_kernel(
     const bool has_behind =
         (grad_in.behind_surface_limit != nullptr && grad_in.behind_surface_weight != nullptr);
     const bool need_front_any = (grad_out.front_confirm_accum != nullptr);
+    const bool need_sens = (grad_out.frame_marginal_sens != nullptr);
+    const bool need_trans = (grad_out.frame_transition_weight != nullptr);
+    const bool need_fg_w = (grad_out.frame_fg_weight != nullptr);
+    const bool need_fg_stats = need_sens || need_trans || need_fg_w;
+    const float hole_sens_w = fmaxf(grad_in.hole_sens_weight, 0.0f);
+    float* const err_out_ptr =
+        (grad_out.frame_splat_error != nullptr) ? grad_out.frame_splat_error : grad_out.splat_error_accum;
 
     // Step A: Write v_bg_rgb and compact ONLY supervised active pixels in this 8x8 sub-tile
     int n_active = 0;
     int32_t subtile_max_last = -1;
+    uint64_t fg_mask_bits = 0ull;
+    uint64_t trans_mask_bits = 0ull;
 
     for (int pass = 0; pass < 2; ++pass) {
         const int sub_tid = pass * 32 + int(lane);
@@ -163,8 +177,15 @@ __global__ void __launch_bounds__(32, 12) raster_backward_kernel(
         float err_p = 0.0f;
         float fs_lim = 0.0f, fs_w = 0.0f, bk_lim = 0.0f, bk_w = 0.0f, d_prior = 0.0f;
         bool has_pix_sup = false;
+        bool pix_is_fg = false;
+        bool pix_is_trans = false;
 
         if (inside && last_c >= 0) {
+            // MaskBand encoding: 0=Ignore, 1=Sky, 2=Transition, 3=Solid (nullptr => all Solid)
+            const uint8_t band = (grad_in.mask_band != nullptr) ? grad_in.mask_band[pix] : 3u;
+            pix_is_fg = (band == 3u || band == 2u);
+            pix_is_trans = (band == 2u);
+
             va = grad_in.v_alpha ? grad_in.v_alpha[pix] : 0.0f;
             vdc = grad_in.v_expected_depth_coupled ? grad_in.v_expected_depth_coupled[pix] : 0.0f;
             vdvo = grad_in.v_expected_depth_value_only ? grad_in.v_expected_depth_value_only[pix] : 0.0f;
@@ -175,7 +196,7 @@ __global__ void __launch_bounds__(32, 12) raster_backward_kernel(
                 vnc1 = grad_in.v_normal_cam_value_only[1 * plane + pix];
                 vnc2 = grad_in.v_normal_cam_value_only[2 * plane + pix];
             }
-            err_p = (grad_out.splat_error_accum != nullptr && grad_in.pixel_error_map != nullptr)
+            err_p = (err_out_ptr != nullptr && grad_in.pixel_error_map != nullptr)
                         ? grad_in.pixel_error_map[pix]
                         : 0.0f;
             if constexpr (HasExtraDepth) {
@@ -190,12 +211,13 @@ __global__ void __launch_bounds__(32, 12) raster_backward_kernel(
                 bk_lim = grad_in.behind_surface_limit ? grad_in.behind_surface_limit[pix] : 0.0f;
             }
 
-            // Skip completely unsupervised / Ignore-mask pixels (zero grad & zero error & zero prior)
+            // Skip completely unsupervised / Ignore-mask pixels (keep converged foreground pixels active for sensitivity)
             has_pix_sup =
                 (v_rgb0 != 0.0f) || (v_rgb1 != 0.0f) || (v_rgb2 != 0.0f) ||
                 (va != 0.0f) || (vdc != 0.0f) || (vdvo != 0.0f) || (vmed != 0.0f) || (vdm2 != 0.0f) ||
                 (vnc0 != 0.0f) || (vnc1 != 0.0f) || (vnc2 != 0.0f) ||
                 (err_p > 0.0f) ||
+                (need_fg_stats && pix_is_fg) ||
                 (fs_lim > 0.0f && fs_w != 0.0f) ||
                 (bk_lim != 0.0f) ||
                 (d_prior != 0.0f && need_front_any);
@@ -203,8 +225,9 @@ __global__ void __launch_bounds__(32, 12) raster_backward_kernel(
 
         const bool is_active = inside && (last_c >= 0) && has_pix_sup;
         const unsigned int act_mask = __ballot_sync(0xFFFFFFFFu, is_active);
+        int dst = -1;
         if (is_active) {
-            const int dst = n_active + __popc(act_mask & ((1u << lane) - 1u));
+            dst = n_active + __popc(act_mask & ((1u << lane) - 1u));
             f3 o_w, d_w;
             generate_pixel_ray(cam, x, y, o_w, d_w);
             smem.pix_o_w[dst][0] = o_w.x;
@@ -217,6 +240,7 @@ __global__ void __launch_bounds__(32, 12) raster_backward_kernel(
             smem.pix_last_c[dst] = last_c;
             smem.pix_med_c[dst] = median_contrib_buf[pix];
             smem.pix_T[dst] = T_final;
+            smem.pix_T_final[dst] = T_final;
 
             float bg_r = meta->bg_solid[0];
             float bg_g = meta->bg_solid[1];
@@ -227,6 +251,9 @@ __global__ void __launch_bounds__(32, 12) raster_backward_kernel(
                 bg_b = bg_copy_buf[2 * plane + pix];
             }
             smem.pix_S[dst] = T_final * (v_rgb0 * bg_r + v_rgb1 * bg_g + v_rgb2 * bg_b);
+            smem.pix_A_after[dst][0] = T_final * bg_r;
+            smem.pix_A_after[dst][1] = T_final * bg_g;
+            smem.pix_A_after[dst][2] = T_final * bg_b;
 
             smem.pix_v_rgb[dst][0] = v_rgb0;
             smem.pix_v_rgb[dst][1] = v_rgb1;
@@ -250,6 +277,14 @@ __global__ void __launch_bounds__(32, 12) raster_backward_kernel(
             smem.pix_d_prior[dst] = d_prior;
             smem.pix_behind_buf[dst] = 0.0f;
         }
+        uint64_t fg_bit = (is_active && pix_is_fg) ? (1ull << uint32_t(dst)) : 0ull;
+        uint64_t tr_bit = (is_active && pix_is_trans) ? (1ull << uint32_t(dst)) : 0ull;
+        for (int off = 16; off > 0; off >>= 1) {
+            fg_bit |= __shfl_xor_sync(0xFFFFFFFFu, fg_bit, off);
+            tr_bit |= __shfl_xor_sync(0xFFFFFFFFu, tr_bit, off);
+        }
+        fg_mask_bits |= fg_bit;
+        trans_mask_bits |= tr_bit;
         n_active += __popc(act_mask);
 
         int32_t local_last = is_active ? last_c : -1;
@@ -258,6 +293,7 @@ __global__ void __launch_bounds__(32, 12) raster_backward_kernel(
         }
         subtile_max_last = max(subtile_max_last, local_last);
     }
+    __syncwarp(0xFFFFFFFFu);
 
     if (n_active == 0 || subtile_max_last < 0) {
         return;
@@ -276,7 +312,7 @@ __global__ void __launch_bounds__(32, 12) raster_backward_kernel(
     const bool need_ls = (grad_out.v_log_scales != nullptr);
     const bool need_opac = (grad_out.v_logit_opacities != nullptr);
     const bool need_color_vis = (v_color_vis != nullptr);
-    const bool need_err = (grad_out.splat_error_accum != nullptr && grad_in.pixel_error_map != nullptr);
+    const bool need_err = (err_out_ptr != nullptr && grad_in.pixel_error_map != nullptr);
     const bool need_w = (grad_out.splat_weight_accum != nullptr);
     const bool need_frame_w = (grad_out.frame_blend_weight != nullptr);
     const bool need_behind = (grad_out.behind_distrust_accum != nullptr && grad_in.behind_surface_limit != nullptr);
@@ -398,6 +434,7 @@ __global__ void __launch_bounds__(32, 12) raster_backward_kernel(
             float g_opac_direct = 0.0f;
             float g_vc0 = 0.0f, g_vc1 = 0.0f, g_vc2 = 0.0f;
             float g_err = 0.0f, g_w = 0.0f, g_behind = 0.0f, g_front = 0.0f, g_blend_peak = 0.0f;
+            float g_sens = 0.0f, g_trans = 0.0f, g_fg_w = 0.0f;
             float g_vnc0 = 0.0f, g_vnc1 = 0.0f, g_vnc2 = 0.0f;
 
             const int t_begin = p_lo;
@@ -607,6 +644,34 @@ __global__ void __launch_bounds__(32, 12) raster_backward_kernel(
                                     g_err += w_i * smem.pix_err[p];
                                     g_w += w_i;
                                 }
+                                if (need_fg_stats) {
+                                    const bool p_fg = ((fg_mask_bits >> uint32_t(p)) & 1ull) != 0ull;
+                                    const bool p_trans = ((trans_mask_bits >> uint32_t(p)) & 1ull) != 0ull;
+                                    if (need_sens) {
+                                        const float inv_oma = 1.0f / one_m_alpha;
+                                        const float a0 = smem.pix_A_after[p][0];
+                                        const float a1 = smem.pix_A_after[p][1];
+                                        const float a2 = smem.pix_A_after[p][2];
+                                        if (p_fg && !suppress_ghost_meta) {
+                                            const float dc0 = alpha * (T_i * c_r - a0 * inv_oma);
+                                            const float dc1 = alpha * (T_i * c_g - a1 * inv_oma);
+                                            const float dc2 = alpha * (T_i * c_b - a2 * inv_oma);
+                                            const float dt = alpha * smem.pix_T_final[p] * inv_oma;
+                                            g_sens += ((dc0 * dc0 + dc1 * dc1 + dc2 * dc2) * (1.0f / 3.0f) +
+                                                       hole_sens_w * dt * dt) *
+                                                      T_i;
+                                        }
+                                        smem.pix_A_after[p][0] = a0 + w_i * c_r;
+                                        smem.pix_A_after[p][1] = a1 + w_i * c_g;
+                                        smem.pix_A_after[p][2] = a2 + w_i * c_b;
+                                    }
+                                    if (p_fg && !suppress_ghost_meta) {
+                                        g_fg_w += w_i;
+                                        if (p_trans) {
+                                            g_trans += w_i;
+                                        }
+                                    }
+                                }
                                 const float bp_step = suppress_ghost_meta ? kBehindDeadBlendPeak : w_i;
                                 g_blend_peak = fmaxf(g_blend_peak, bp_step);
                             }
@@ -739,13 +804,22 @@ __global__ void __launch_bounds__(32, 12) raster_backward_kernel(
                     flush_atomic(&v_color_vis[vid * 3 + 2], g_vc2);
                 }
                 if (need_err) {
-                    flush_atomic(&grad_out.splat_error_accum[g], g_err);
+                    flush_atomic(&err_out_ptr[g], g_err);
                 }
                 if (need_w) {
                     flush_atomic(&grad_out.splat_weight_accum[g], g_w);
                 }
                 if (need_frame_w && g_w > 0.0f) {
                     flush_atomic(&grad_out.frame_blend_weight[g], g_w);
+                }
+                if (need_sens && g_sens > 0.0f) {
+                    flush_atomic(&grad_out.frame_marginal_sens[g], g_sens);
+                }
+                if (need_trans && g_trans > 0.0f) {
+                    flush_atomic(&grad_out.frame_transition_weight[g], g_trans);
+                }
+                if (need_fg_w && g_fg_w > 0.0f) {
+                    flush_atomic(&grad_out.frame_fg_weight[g], g_fg_w);
                 }
                 if (need_behind && g_behind > 0.0f) {
                     flush_atomic(&grad_out.behind_distrust_accum[g], g_behind);
@@ -960,6 +1034,18 @@ __global__ void zero_vis_grads_kernel(
   if (grad_out.frame_blend_weight) {
     grad_out.frame_blend_weight[g] = 0.0f;
   }
+  if (grad_out.frame_splat_error) {
+    grad_out.frame_splat_error[g] = 0.0f;
+  }
+  if (grad_out.frame_marginal_sens) {
+    grad_out.frame_marginal_sens[g] = 0.0f;
+  }
+  if (grad_out.frame_transition_weight) {
+    grad_out.frame_transition_weight[g] = 0.0f;
+  }
+  if (grad_out.frame_fg_weight) {
+    grad_out.frame_fg_weight[g] = 0.0f;
+  }
 }
 
 } // namespace
@@ -1000,6 +1086,10 @@ bool rasterize_backward(
         }
         if (grad_out.splat_touched && cudaMemsetAsync(grad_out.splat_touched, 0, size_t(N), stream) != cudaSuccess) return false;
         if (grad_out.frame_blend_weight && cudaMemsetAsync(grad_out.frame_blend_weight, 0, size_t(N) * sizeof(float), stream) != cudaSuccess) return false;
+        if (grad_out.frame_splat_error && cudaMemsetAsync(grad_out.frame_splat_error, 0, size_t(N) * sizeof(float), stream) != cudaSuccess) return false;
+        if (grad_out.frame_marginal_sens && cudaMemsetAsync(grad_out.frame_marginal_sens, 0, size_t(N) * sizeof(float), stream) != cudaSuccess) return false;
+        if (grad_out.frame_transition_weight && cudaMemsetAsync(grad_out.frame_transition_weight, 0, size_t(N) * sizeof(float), stream) != cudaSuccess) return false;
+        if (grad_out.frame_fg_weight && cudaMemsetAsync(grad_out.frame_fg_weight, 0, size_t(N) * sizeof(float), stream) != cudaSuccess) return false;
     }
 
     const int num_tiles_x = (cam.width + kTileSize - 1) / kTileSize;

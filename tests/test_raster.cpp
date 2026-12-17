@@ -1476,4 +1476,162 @@ TEST(RasterTest, FreeSpaceAndBehindSurfaceOpacityKill) {
     EXPECT_NEAR(h_vm[2 * 3 + 2], 0.0f, 1e-6f);
 }
 
+TEST(RasterTest, ExactRemovalMarginalSensitivityAndTransitionAffinity) {
+    LinearArena arena;
+    ASSERT_NE(arena.base, nullptr);
+
+    const int W = 64, H = 64;
+    const int P = W * H;
+    CameraViewPod cam{};
+    cam.model_id = 1;
+    cam.width = W;
+    cam.height = H;
+    cam.fx = 64.0f;
+    cam.fy = 64.0f;
+    cam.cx = 32.0f;
+    cam.cy = 32.0f;
+    cam.near_plane = 0.05f;
+    cam.far_plane = 100.0f;
+
+    const float hi = (1.0f - 0.5f) / 0.28209479f;
+    const float lo = (0.0f - 0.5f) / 0.28209479f;
+
+    // 5 splats across 4 non-overlapping quadrants:
+    //  0: TL stacked front white (Solid, black bg)
+    //  1: TL stacked back white  (Solid, identical behind splat 0)
+    //  2: TR single-layer black  (Solid, black bg, ZERO v_rgb & ZERO err -> converged/saturated wall)
+    //  3: BL thin dark wire      (Transition core + Sky surround, bright bg)
+    //  4: BR sky floater         (pure Sky pixels, bright bg)
+    HostGaussians hg;
+    hg.count = 5;
+    hg.means = {
+        -0.75f, -0.75f, 3.00f,
+        -0.75f, -0.75f, 3.05f,
+         0.75f, -0.75f, 3.00f,
+        -0.75f,  0.75f, 3.00f,
+         0.75f,  0.75f, 3.00f
+    };
+    hg.quats = {
+        1, 0, 0, 0,
+        1, 0, 0, 0,
+        1, 0, 0, 0,
+        1, 0, 0, 0,
+        1, 0, 0, 0
+    };
+    const float ls = std::log(0.16f);
+    const float ls_wall = std::log(0.28f);
+    hg.log_scales = {
+        ls_wall, ls_wall, std::log(0.02f), // Front opaque white wall covering back splat 1
+        ls, ls, std::log(0.02f),           // Redundant white back splat hidden behind wall 0
+        ls, ls, std::log(0.02f),           // Single-layer converged black wall
+        ls, ls, std::log(0.02f),           // High-contrast dark wire in Transition
+        ls, ls, std::log(0.02f)            // Sky floater
+    };
+    hg.logit_opacities = {2.2f, 2.2f, 2.2f, 2.2f, 2.2f}; // ~0.90 opacity each
+    hg.sh0 = {
+        hi, hi, hi,
+        hi, hi, hi,
+        lo, lo, lo,
+        lo, lo, lo,
+        lo, lo, lo
+    };
+
+    DevGaussians dg;
+    dg.upload(hg);
+
+    std::vector<float> h_bg(3 * P, 0.0f);
+    std::vector<uint8_t> h_mask(P, 3u); // Solid = 3, Transition = 2, Sky = 1, Ignore = 0
+    for (int y = 0; y < H; ++y) {
+        for (int x = 0; x < W; ++x) {
+            const int pix = y * W + x;
+            if (y >= H / 2) {
+                for (int c = 0; c < 3; ++c) h_bg[c * P + pix] = 0.9f;
+                if (x < W / 2) {
+                    const int dx = x - 16;
+                    const int dy = y - 48;
+                    h_mask[pix] = (dx * dx + dy * dy <= 16) ? 2u : 1u; // Transition core + Sky surround
+                } else {
+                    h_mask[pix] = 1u; // Pure Sky
+                }
+            }
+        }
+    }
+
+    DevBuf<float> d_bg(3 * P), out_rgb(3 * P), out_alpha(P);
+    DevBuf<uint8_t> d_mask(P);
+    d_bg.upload(h_bg);
+    d_mask.upload(h_mask);
+
+    RasterForwardOut fout{};
+    fout.rgb = out_rgb.ptr;
+    fout.alpha = out_alpha.ptr;
+    fout.bg_is_image = true;
+    fout.bg_rgb = d_bg.ptr;
+
+    RasterSavedState saved{};
+    arena.reset();
+    ASSERT_TRUE(rasterize_forward(cam, dg.view(), arena.scratch(), fout, &saved, nullptr));
+
+    // Deliberately pass ZERO v_rgb and ZERO pixel_error_map on foreground to verify converged walls still accumulate
+    // sensitivity, while Sky pixels receive positive v_alpha (matching PhotometricLossRunner) so Sky rays run backward.
+    std::vector<float> h_valpha(P, 0.0f);
+    for (int pix = 0; pix < P; ++pix) {
+        if (h_mask[pix] == 1u) h_valpha[pix] = 0.01f;
+    }
+    DevBuf<float> d_vrgb(3 * P), d_valpha(P);
+    d_valpha.upload(h_valpha);
+    DevBuf<float> d_ferr(5), d_fsens(5), d_ftrans(5), d_ffgw(5), d_fw(5);
+    RasterBackwardIn bin{};
+    bin.v_rgb = d_vrgb.ptr;
+    bin.v_alpha = d_valpha.ptr;
+    bin.mask_band = d_mask.ptr;
+    bin.hole_sens_weight = 1.0f;
+
+    GaussianGradOut bout{};
+    bout.frame_splat_error = d_ferr.ptr;
+    bout.frame_marginal_sens = d_fsens.ptr;
+    bout.frame_transition_weight = d_ftrans.ptr;
+    bout.frame_fg_weight = d_ffgw.ptr;
+    bout.frame_blend_weight = d_fw.ptr;
+
+    ASSERT_TRUE(rasterize_backward(cam, dg.view(), saved, arena.scratch(), bin, bout, nullptr));
+    CUDA_CHECK(cudaDeviceSynchronize());
+
+    const auto sens = d_fsens.download();
+    const auto trans = d_ftrans.download();
+    const auto fgw = d_ffgw.download();
+    const auto fw = d_fw.download();
+
+    // 1. Front-transmittance symmetry breaking: front stacked layer > 2.2x back layer
+    EXPECT_GT(sens[0], 2.2f * sens[1]);
+    // 2. Single-layer converged/black wall (v_rgb==0, err==0) protected by hole sensitivity >> stacked back layer
+    EXPECT_GT(sens[2], 5.0f * sens[1]);
+    // 3. High-contrast wire over bright background >> stacked back layer
+    EXPECT_GT(sens[3], 5.0f * sens[1]);
+    // 4. Transition affinity undiluted by surrounding Sky pixels (fw includes Sky, fgw excludes Sky)
+    EXPECT_GT(trans[3], 0.0f);
+    EXPECT_GT(fgw[3], 0.0f);
+    EXPECT_GT(fw[3], fgw[3]); // Footprint genuinely spilled onto adjacent Sky pixels
+    EXPECT_NEAR(trans[3] / fgw[3], 1.0f, 1e-4f);
+    EXPECT_FLOAT_EQ(trans[0], 0.0f);
+    EXPECT_FLOAT_EQ(trans[2], 0.0f);
+    // 5. Sky floater gets strictly 0 foreground sensitivity and 0 foreground weight
+    EXPECT_FLOAT_EQ(sens[4], 0.0f);
+    EXPECT_FLOAT_EQ(fgw[4], 0.0f);
+
+    // 6. Unmasked run (mask_band == nullptr): defaults to Solid, zero transition weight, finite positive sens for all
+    bin.mask_band = nullptr;
+    ASSERT_TRUE(rasterize_backward(cam, dg.view(), saved, arena.scratch(), bin, bout, nullptr));
+    CUDA_CHECK(cudaDeviceSynchronize());
+    const auto sens_unmasked = d_fsens.download();
+    const auto trans_unmasked = d_ftrans.download();
+    const auto fgw_unmasked = d_ffgw.download();
+    for (int i = 0; i < 5; ++i) {
+        EXPECT_TRUE(std::isfinite(sens_unmasked[i]));
+        EXPECT_GT(sens_unmasked[i], 0.0f) << "splat=" << i;
+        EXPECT_FLOAT_EQ(trans_unmasked[i], 0.0f) << "splat=" << i;
+        EXPECT_GT(fgw_unmasked[i], 0.0f) << "splat=" << i;
+    }
+}
+
 } // namespace

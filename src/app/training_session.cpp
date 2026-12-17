@@ -694,16 +694,26 @@ bool TrainingSession::startTraining(std::string& error_out) {
 
         if (!failed && !stop_requested_.load(std::memory_order_acquire) && !st.stop_requested()) {
           GSPLAT_CUDA_CHECK(cudaStreamSynchronize(tr_stream));
-          std::shared_lock<std::shared_mutex> access_lk(trainer_->model_access_mutex());
-          auto ev_res = trainer_->evaluate(*prefetcher_, tr_stream);
-          GSPLAT_CUDA_CHECK(cudaStreamSynchronize(tr_stream));
-          if (ev_res) {
-            log::info("Eval @ iter {}: views={}, PSNR={:.4f} dB, SSIM={:.4f}, L1={:.4f}",
-                      cfg_snap.iterations, ev_res->num_views, ev_res->mean_psnr,
-                      ev_res->mean_ssim, ev_res->mean_l1);
+          {
+            std::shared_lock<std::shared_mutex> access_lk(trainer_->model_access_mutex());
+            auto ev_res = trainer_->evaluate(*prefetcher_, tr_stream);
+            GSPLAT_CUDA_CHECK(cudaStreamSynchronize(tr_stream));
+            if (ev_res) {
+              log::info("Eval @ iter {}: views={}, PSNR={:.4f} dB, SSIM={:.4f}, L1={:.4f}",
+                        cfg_snap.iterations, ev_res->num_views, ev_res->mean_psnr,
+                        ev_res->mean_ssim, ev_res->mean_l1);
+              std::lock_guard<std::mutex> st_lk(state_mutex_);
+              last_eval_ = EvalResultSummary{
+                  ev_res->mean_psnr, ev_res->mean_ssim, ev_res->mean_l1, ev_res->num_views};
+            }
+          }
+          if (trainer_->config().crop_to_cropbox && trainer_->cropbox().enabled) {
+            const int cropped_active = trainer_->apply_cropbox_roi(tr_stream);
+            GSPLAT_CUDA_CHECK(cudaStreamSynchronize(tr_stream));
+            has_splats_.store(cropped_active > 0, std::memory_order_release);
+            training_render_dirty_.store(true, std::memory_order_release);
             std::lock_guard<std::mutex> st_lk(state_mutex_);
-            last_eval_ = EvalResultSummary{
-                ev_res->mean_psnr, ev_res->mean_ssim, ev_res->mean_l1, ev_res->num_views};
+            active_splats_ = cropped_active;
           }
         } else {
           GSPLAT_CUDA_CHECK(cudaStreamSynchronize(tr_stream));

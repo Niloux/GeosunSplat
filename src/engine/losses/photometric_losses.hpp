@@ -19,6 +19,7 @@ struct PhotometricLossConfig {
   float sky_opacity_weight = 1.0f;
   float solid_alpha_weight = 0.10f;
   float solid_hole_boost = 0.5f;
+  float ssim_cs_error_weight = 0.22f;
   bool crop_to_cropbox = true;
   float cropbox_loss_weight = 0.05f;
   bool download_scalars = true;

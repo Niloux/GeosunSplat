@@ -347,6 +347,7 @@ __global__ void splat_regularizers_kernel(
     const float* __restrict__ max_screen_share_accum,
     const float* __restrict__ frame_screen_share,
     const float* __restrict__ behind_distrust_accum,
+    const float* __restrict__ behind_distrust,
     const float* __restrict__ splat_weight_accum,
     const float* __restrict__ frame_blend_weight,
     const uint8_t* __restrict__ splat_touched,
@@ -556,10 +557,15 @@ __global__ void splat_regularizers_kernel(
               : 1.0f;
       if (is_touched && cfg.use_surfel_prior && cfg.grazing_weight > 0.0f && quats &&
           iter >= cfg.surfel_start_iter && surfel_ramp > 0.0f) {
-        const float w_acc = splat_weight_accum ? splat_weight_accum[i] : 0.0f;
-        const float distrust_ratio =
-            (behind_distrust_accum && w_acc > 0.25f) ? (behind_distrust_accum[i] / w_acc) : 0.0f;
-        const float trust_weight = 1.0f - clampf((distrust_ratio - 0.50f) / 0.50f, 0.0f, 1.0f);
+        float trust_weight = 1.0f;
+        if (behind_distrust != nullptr) {
+          trust_weight = 1.0f - clampf(behind_distrust[i], 0.0f, 1.0f);
+        } else {
+          const float w_acc = splat_weight_accum ? splat_weight_accum[i] : 0.0f;
+          const float distrust_ratio =
+              (behind_distrust_accum && w_acc > 0.25f) ? (behind_distrust_accum[i] / w_acc) : 0.0f;
+          trust_weight = 1.0f - clampf((distrust_ratio - 0.50f) / 0.50f, 0.0f, 1.0f);
+        }
 
         const bool has_s = (has_surfel && has_surfel[i] != 0 && surfel_normals && surfel_anchors);
         if (trust_weight > 0.0f && (!cfg.surfel_require_planar || has_s)) {
@@ -769,6 +775,32 @@ __global__ void sb_post_step_decay_kernel(
   }
 }
 
+__device__ __forceinline__ uint32_t pcg_hash_u32(uint32_t v) {
+  uint32_t state = v * 747796405u + 2891336453u;
+  uint32_t word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+  return (word >> 22u) ^ word;
+}
+
+__device__ __forceinline__ float next_uniform01(uint32_t& h) {
+  h = pcg_hash_u32(h);
+  return fminf(fmaxf(float(h) * (1.0f / 4294967296.0f), 1e-7f), 1.0f - 1e-7f);
+}
+
+__device__ __forceinline__ bool point_in_cropbox_reg(
+    float px, float py, float pz, const OrientedCropBox& box) {
+  if (!box.enabled) return true;
+  const float rx = px - box.center[0];
+  const float ry = py - box.center[1];
+  const float rz = pz - box.center[2];
+  for (int a = 0; a < 3; ++a) {
+    const float p = box.R_world_to_box[a * 3 + 0] * rx +
+                    box.R_world_to_box[a * 3 + 1] * ry +
+                    box.R_world_to_box[a * 3 + 2] * rz;
+    if (fabsf(p) > box.half_extent[a]) return false;
+  }
+  return true;
+}
+
 __global__ void prepare_behind_firewall_kernel(
     int count,
     int work_n,
@@ -777,6 +809,9 @@ __global__ void prepare_behind_firewall_kernel(
     const float* __restrict__ behind_distrust_accum,
     const float* __restrict__ front_confirm_accum,
     const float* __restrict__ splat_weight_accum,
+    const float* __restrict__ behind_ema,
+    const float* __restrict__ front_ema,
+    const float* __restrict__ obs_ema,
     OrientedCropBox box,
     float* __restrict__ out_behind_distrust,
     uint8_t* __restrict__ out_in_roi_mask) {
@@ -786,34 +821,142 @@ __global__ void prepare_behind_firewall_kernel(
   if (g < 0 || g >= count) return;
 
   if (out_behind_distrust != nullptr) {
-    const float w_acc = splat_weight_accum ? splat_weight_accum[g] : 0.0f;
-    const float bd_acc = behind_distrust_accum ? behind_distrust_accum[g] : 0.0f;
-    const float fc_acc = front_confirm_accum ? front_confirm_accum[g] : 0.0f;
+    const float bd_acc = behind_distrust_accum ? fmaxf(behind_distrust_accum[g], 0.0f) : 0.0f;
+    const float fc_acc = front_confirm_accum ? fmaxf(front_confirm_accum[g], 0.0f) : 0.0f;
+    const float w_acc = splat_weight_accum ? fmaxf(splat_weight_accum[g], 0.0f) : 0.0f;
+
+    const float b_tot = (behind_ema ? fmaxf(behind_ema[g], 0.0f) : 0.0f) + log1pf(bd_acc);
+    const float f_tot = (front_ema ? fmaxf(front_ema[g], 0.0f) : 0.0f) + log1pf(fc_acc);
+    const float w_tot = (obs_ema ? fmaxf(obs_ema[g], 0.0f) : 0.0f) + log1pf(w_acc);
+
     float distrust = 0.0f;
-    if (w_acc > 0.25f && fc_acc < 0.5f * bd_acc) {
-      const float ratio = bd_acc / fmaxf(w_acc, 1e-4f);
-      distrust = clampf((ratio - 0.50f) / 0.50f, 0.0f, 1.0f);
+    if (b_tot >= 0.5f && w_tot >= 0.5f && f_tot < 0.5f * b_tot) {
+      const float r_obs = b_tot / fmaxf(w_tot, 1e-4f);
+      const float r_fr = b_tot / fmaxf(b_tot + f_tot, 1e-4f);
+      const float r_eff = fminf(r_obs, r_fr);
+      distrust = clampf((r_eff - 0.50f) / 0.35f, 0.0f, 1.0f);
     }
     out_behind_distrust[g] = distrust;
   }
   if (out_in_roi_mask != nullptr) {
-    bool in_roi = true;
-    if (box.enabled && means != nullptr) {
-      const float rx = means[g * 3 + 0] - box.center[0];
-      const float ry = means[g * 3 + 1] - box.center[1];
-      const float rz = means[g * 3 + 2] - box.center[2];
-      for (int a = 0; a < 3; ++a) {
-        const float p = box.R_world_to_box[a * 3 + 0] * rx +
-                        box.R_world_to_box[a * 3 + 1] * ry +
-                        box.R_world_to_box[a * 3 + 2] * rz;
-        if (fabsf(p) > box.half_extent[a]) {
-          in_roi = false;
-          break;
+    const bool in_roi =
+        (!box.enabled || means == nullptr)
+            ? true
+            : point_in_cropbox_reg(means[g * 3 + 0], means[g * 3 + 1], means[g * 3 + 2], box);
+    out_in_roi_mask[g] = in_roi ? 1u : 0u;
+  }
+}
+
+__global__ void post_step_density_update_kernel(
+    int work_n,
+    float noise_eff_gain,
+    int iter,
+    uint32_t seed,
+    OrientedCropBox box,
+    PostStepDensityBuffers buf) {
+  const int t = blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= work_n) return;
+  const int g = buf.vis_gids ? buf.vis_gids[t] : t;
+  if (g < 0 || g >= buf.count) return;
+
+  const bool active = (buf.free_mask == nullptr || buf.free_mask[g] == 0u);
+  const bool touched = (buf.splat_touched == nullptr || buf.splat_touched[g] != 0u);
+
+  if (active && touched) {
+    if (buf.frame_splat_error != nullptr && buf.splat_error_accum != nullptr) {
+      const float fe = buf.frame_splat_error[g];
+      if (fe > 0.0f && isfinite(fe)) {
+        buf.splat_error_accum[g] += powf(fe, 0.2f);
+        if (buf.error_view_count_accum != nullptr) {
+          buf.error_view_count_accum[g] += 1u;
         }
       }
     }
-    out_in_roi_mask[g] = in_roi ? 1u : 0u;
+    if (buf.frame_marginal_sens != nullptr && buf.marginal_sens_accum != nullptr) {
+      const float fs = buf.frame_marginal_sens[g];
+      if (fs >= 0.0f && isfinite(fs)) {
+        buf.marginal_sens_accum[g] += fs;
+      }
+    }
+    if (buf.sens_view_count_accum != nullptr) {
+      buf.sens_view_count_accum[g] += 1u;
+    }
+    if (buf.frame_transition_weight != nullptr && buf.transition_weight_accum != nullptr) {
+      const float ft = buf.frame_transition_weight[g];
+      if (ft > 0.0f && isfinite(ft)) {
+        buf.transition_weight_accum[g] += ft;
+      }
+    }
+    if (buf.frame_fg_weight != nullptr && buf.transition_total_weight_accum != nullptr) {
+      const float ffg = buf.frame_fg_weight[g];
+      if (ffg > 0.0f && isfinite(ffg)) {
+        buf.transition_total_weight_accum[g] += ffg;
+      }
+    }
+
+    // Visibility- & opacity-gated linear-sigma exploration noise (fast-path skips >=95% opaque LAS splats)
+    if (noise_eff_gain > 0.0f && buf.means != nullptr && buf.log_scales != nullptr &&
+        buf.quats != nullptr && buf.logit_opacities != nullptr) {
+      const float lop = buf.logit_opacities[g];
+      const float op = 1.0f / (1.0f + expf(-lop));
+      const float gate = powf(fmaxf(1.0f - op, 0.0f), 150.0f);
+      const float scale_mult = noise_eff_gain * gate;
+      if (scale_mult >= 1e-7f) {
+        const float s0 = expf(clampf(buf.log_scales[g * 3 + 0], -12.0f, 6.0f));
+        const float s1 = expf(clampf(buf.log_scales[g * 3 + 1], -12.0f, 6.0f));
+        const float s2 = expf(clampf(buf.log_scales[g * 3 + 2], -12.0f, 6.0f));
+        const float s_max = fmaxf(s0, fmaxf(s1, s2));
+        const float max_step = 0.5f * s_max;
+
+        uint32_t h = uint32_t(g) * 747796405u ^ (uint32_t(iter) * 2891336453u) ^ (seed * 2246822519u + 17u);
+        const float u1 = next_uniform01(h);
+        const float u2 = next_uniform01(h);
+        const float u3 = next_uniform01(h);
+        const float u4 = next_uniform01(h);
+        constexpr float kTwoPi = 6.28318530717958647692f;
+        const float r0 = sqrtf(-2.0f * logf(u1));
+        const float r1 = sqrtf(-2.0f * logf(u3));
+        const float dl0 = clampf(r0 * cosf(kTwoPi * u2) * s0 * scale_mult, -max_step, max_step);
+        const float dl1 = clampf(r0 * sinf(kTwoPi * u2) * s1 * scale_mult, -max_step, max_step);
+        const float dl2 = clampf(r1 * cosf(kTwoPi * u4) * s2 * scale_mult, -max_step, max_step);
+
+        float qw = buf.quats[g * 4 + 0];
+        float qx = buf.quats[g * 4 + 1];
+        float qy = buf.quats[g * 4 + 2];
+        float qz = buf.quats[g * 4 + 3];
+        const float inv_qn = rsqrtf(qw * qw + qx * qx + qy * qy + qz * qz + 1e-12f);
+        qw *= inv_qn; qx *= inv_qn; qy *= inv_qn; qz *= inv_qn;
+
+        float c0[3], c1[3], c2[3];
+        quat_basis_column(qw, qx, qy, qz, 0, c0);
+        quat_basis_column(qw, qx, qy, qz, 1, c1);
+        quat_basis_column(qw, qx, qy, qz, 2, c2);
+
+        const float ox = buf.means[g * 3 + 0];
+        const float oy = buf.means[g * 3 + 1];
+        const float oz = buf.means[g * 3 + 2];
+        const float nx = ox + c0[0] * dl0 + c1[0] * dl1 + c2[0] * dl2;
+        const float ny = oy + c0[1] * dl0 + c1[1] * dl1 + c2[1] * dl2;
+        const float nz = oz + c0[2] * dl0 + c1[2] * dl1 + c2[2] * dl2;
+
+        if (!box.enabled || !point_in_cropbox_reg(ox, oy, oz, box) ||
+            point_in_cropbox_reg(nx, ny, nz, box)) {
+          buf.means[g * 3 + 0] = nx;
+          buf.means[g * 3 + 1] = ny;
+          buf.means[g * 3 + 2] = nz;
+        }
+      }
+    }
   }
+
+  // Clear per-frame sparse scratch for this visible splat
+  if (buf.frame_screen_share != nullptr) buf.frame_screen_share[g] = 0.0f;
+  if (buf.splat_touched != nullptr) buf.splat_touched[g] = 0u;
+  if (buf.frame_blend_weight != nullptr) buf.frame_blend_weight[g] = 0.0f;
+  if (buf.frame_fg_weight != nullptr) buf.frame_fg_weight[g] = 0.0f;
+  if (buf.frame_splat_error != nullptr) buf.frame_splat_error[g] = 0.0f;
+  if (buf.frame_marginal_sens != nullptr) buf.frame_marginal_sens[g] = 0.0f;
+  if (buf.frame_transition_weight != nullptr) buf.frame_transition_weight[g] = 0.0f;
 }
 
 __global__ void clear_vis_frame_state_kernel(
@@ -975,7 +1118,7 @@ void GrazingSurfelPrior::accumulate(
       in.vis_gids,
       in.means, in.quats, in.log_scales, in.logit_opacities, in.sh0, in.sb_lobes,
       in.free_mask, in.max_screen_share_accum, in.frame_screen_share,
-      in.behind_distrust_accum, in.splat_weight_accum, in.frame_blend_weight, in.splat_touched,
+      in.behind_distrust_accum, in.behind_distrust, in.splat_weight_accum, in.frame_blend_weight, in.splat_touched,
       hs_ptr, sa_ptr, sn_ptr, cos_ptr, in.sky_sh_coeffs_dev,
       grad_out.v_means, grad_out.v_quats, grad_out.v_log_scales,
       grad_out.v_logit_opacities, grad_out.v_sh0, grad_out.v_sb_lobes,
@@ -1031,13 +1174,35 @@ void launch_prepare_behind_firewall(
     const OrientedCropBox& cropbox,
     float* out_behind_distrust,
     uint8_t* out_in_roi_mask,
+    const float* behind_ema,
+    const float* front_ema,
+    const float* obs_ema,
     cudaStream_t stream) {
   if (count <= 0) return;
   const int work_n = vis_gids ? vis_count : count;
   if (work_n <= 0) return;
   prepare_behind_firewall_kernel<<<(work_n + 255) / 256, 256, 0, stream>>>(
       count, work_n, vis_gids, means, behind_distrust_accum, front_confirm_accum,
-      splat_weight_accum, cropbox, out_behind_distrust, out_in_roi_mask);
+      splat_weight_accum, behind_ema, front_ema, obs_ema, cropbox,
+      out_behind_distrust, out_in_roi_mask);
+  GSPLAT_CUDA_CHECK(cudaGetLastError());
+}
+
+void launch_post_step_density_update(
+    const PostStepDensityConfig& cfg,
+    const PostStepDensityBuffers& buf,
+    cudaStream_t stream) {
+  if (buf.count <= 0) return;
+  const int work_n = buf.vis_gids ? buf.vis_count : buf.count;
+  if (work_n <= 0) return;
+  const int noise_stop = std::max(1, int(std::floor(0.85f * float(std::max(cfg.stop_refine, 0)))));
+  float eff_gain = 0.0f;
+  if (cfg.noise_gain > 0.0f && cfg.stop_refine > 0 && cfg.iter < noise_stop) {
+    const float taper = std::clamp(1.0f - float(cfg.iter) / float(noise_stop), 0.0f, 1.0f);
+    eff_gain = cfg.noise_gain * taper;
+  }
+  post_step_density_update_kernel<<<(work_n + 255) / 256, 256, 0, stream>>>(
+      work_n, eff_gain, cfg.iter, cfg.seed, cfg.cropbox, buf);
   GSPLAT_CUDA_CHECK(cudaGetLastError());
 }
 

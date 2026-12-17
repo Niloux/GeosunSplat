@@ -85,6 +85,9 @@ class Trainer {
   Result<EvalSummary> evaluate(FramePrefetcher& prefetcher,
                                cudaStream_t stream = nullptr);
 
+  // Post-eval oriented cropbox ROI pruning & compaction (syncs model, optimizer, surfel prior).
+  int apply_cropbox_roi(cudaStream_t stream = nullptr);
+
   void export_checkpoint_states(OptimizerStateSnapshot& opt_out,
                                 AppearanceStateSnapshot& app_out,
                                 cudaStream_t stream = nullptr) const;
@@ -115,6 +118,7 @@ class Trainer {
  private:
   void ensure_frame_buffers(int width, int height, cudaStream_t stream);
   void ensure_splat_buffers(int capacity, cudaStream_t stream);
+  MrnfModelBuffers build_mrnf_model_buffers();
   void wait_for_model_readers(cudaStream_t writer_stream);
   void wait_for_model_readers_host();
   void record_params_ready(cudaStream_t stream);
@@ -183,8 +187,17 @@ class Trainer {
   GpuBuffer<float> blend_peak_accum_;
   GpuBuffer<uint32_t> rendered_count_accum_;
   GpuBuffer<float> splat_error_accum_;
+  GpuBuffer<uint32_t> error_view_count_accum_;
+  GpuBuffer<float> marginal_sens_accum_;
+  GpuBuffer<uint32_t> sens_view_count_accum_;
+  GpuBuffer<float> transition_weight_accum_;
+  GpuBuffer<float> transition_total_weight_accum_;
   GpuBuffer<float> splat_weight_accum_;
   GpuBuffer<float> frame_blend_weight_;
+  GpuBuffer<float> frame_splat_error_;
+  GpuBuffer<float> frame_marginal_sens_;
+  GpuBuffer<float> frame_transition_weight_;
+  GpuBuffer<float> frame_fg_weight_;
   GpuBuffer<float> behind_distrust_accum_;
   GpuBuffer<float> front_confirm_accum_;
   GpuBuffer<float> behind_distrust_;

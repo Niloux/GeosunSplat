@@ -35,7 +35,7 @@ struct SplatRegularizerConfig {
   float sky_nullspace_reg = 0.0f;            // Trainer sets 0.025f when skybox active
   int sky_sh_degree = 3;
   float max_screen_share = 0.08f;
-  float max_screen_share_weight = 0.05f;
+  float max_screen_share_weight = 0.0f;  // Deduplicated: flat-preserving hinge lives in JointAdamOptimizer
 
   // Spherical Beta (SB) color & full-beta chroma decay
   int sb_lobes = 2;
@@ -68,6 +68,7 @@ struct SplatRegularizerInput {
   const float* max_screen_share_accum = nullptr; // [N]
   const float* frame_screen_share = nullptr;     // [N], current frame screen share
   const float* behind_distrust_accum = nullptr;  // [N]
+  const float* behind_distrust = nullptr;        // [N] precomputed cross-window distrust in [0,1] (optional)
   const float* splat_weight_accum = nullptr;     // [N]
   const float* frame_blend_weight = nullptr;     // [N] (single-frame coverage, cleared each step)
   const uint8_t* splat_touched = nullptr;        // [N] (1=touched by current frame)
@@ -160,7 +161,50 @@ void launch_prepare_behind_firewall(int count,
                                     const OrientedCropBox& cropbox,
                                     float* out_behind_distrust,
                                     uint8_t* out_in_roi_mask,
+                                    const float* behind_ema = nullptr,
+                                    const float* front_ema = nullptr,
+                                    const float* obs_ema = nullptr,
                                     cudaStream_t stream = nullptr);
+
+struct PostStepDensityConfig {
+  int iter = 0;
+  int stop_refine = 28500;
+  uint32_t seed = 42u;
+  float noise_gain = 0.25f;
+  OrientedCropBox cropbox{};
+};
+
+struct PostStepDensityBuffers {
+  int count = 0;
+  int vis_count = 0;
+  const int32_t* vis_gids = nullptr;
+  const uint8_t* free_mask = nullptr;
+  uint8_t* splat_touched = nullptr;
+  const float* quats = nullptr;
+  const float* log_scales = nullptr;
+  const float* logit_opacities = nullptr;
+  float* means = nullptr;
+
+  // Per-frame scratch (read, folded, then zeroed sparsely over vis_gids)
+  float* frame_screen_share = nullptr;
+  float* frame_blend_weight = nullptr;
+  float* frame_fg_weight = nullptr;
+  float* frame_splat_error = nullptr;
+  float* frame_marginal_sens = nullptr;
+  float* frame_transition_weight = nullptr;
+
+  // Per-window accumulators (updated sparsely over vis_gids)
+  float* splat_error_accum = nullptr;
+  uint32_t* error_view_count_accum = nullptr;
+  float* marginal_sens_accum = nullptr;
+  uint32_t* sens_view_count_accum = nullptr;
+  float* transition_weight_accum = nullptr;
+  float* transition_total_weight_accum = nullptr;
+};
+
+void launch_post_step_density_update(const PostStepDensityConfig& cfg,
+                                     const PostStepDensityBuffers& buf,
+                                     cudaStream_t stream = nullptr);
 
 void launch_clear_vis_frame_state(int count,
                                   const int32_t* vis_gids,
