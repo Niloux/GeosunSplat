@@ -490,4 +490,80 @@ void JointAdamOptimizer::download_steps(std::vector<uint32_t>& out, int count, c
   }
 }
 
+void JointAdamOptimizer::export_state(
+    int count, OptimizerStateSnapshot& out, cudaStream_t stream) const {
+  const int n = std::clamp(count, 0, capacity_);
+  out.num_sb_lobes = num_sb_lobes_;
+  out.splat_steps.resize(size_t(n));
+  if (n > 0) {
+    GSPLAT_CUDA_CHECK(cudaMemcpyAsync(
+        out.splat_steps.data(), splat_steps_.data(), size_t(n) * sizeof(uint32_t),
+        cudaMemcpyDeviceToHost, stream));
+  }
+  auto copy_pair = [&](const MomentPair& mp, int dim, std::vector<float>& hm, std::vector<float>& hv) {
+    const size_t elems = size_t(n) * size_t(dim);
+    hm.resize(elems);
+    hv.resize(elems);
+    if (elems > 0) {
+      GSPLAT_CUDA_CHECK(cudaMemcpyAsync(
+          hm.data(), mp.m.data(), elems * sizeof(float), cudaMemcpyDeviceToHost, stream));
+      GSPLAT_CUDA_CHECK(cudaMemcpyAsync(
+          hv.data(), mp.v.data(), elems * sizeof(float), cudaMemcpyDeviceToHost, stream));
+    }
+  };
+  copy_pair(m_means_, 3, out.m_means, out.v_means);
+  copy_pair(m_quats_, 4, out.m_quats, out.v_quats);
+  copy_pair(m_scales_, 3, out.m_scales, out.v_scales);
+  copy_pair(m_opac_, 1, out.m_opac, out.v_opac);
+  copy_pair(m_sh0_, 3, out.m_sh0, out.v_sh0);
+  copy_pair(m_sb_, num_sb_lobes_ * 6, out.m_sb, out.v_sb);
+  GSPLAT_CUDA_CHECK(cudaStreamSynchronize(stream));
+}
+
+bool JointAdamOptimizer::import_state(const OptimizerStateSnapshot& in, cudaStream_t stream) {
+  if (in.num_sb_lobes != num_sb_lobes_) return false;
+  const size_t n = in.splat_steps.size();
+  const size_t sb_dim = size_t(std::max(0, num_sb_lobes_)) * 6u;
+  if (in.m_means.size() != n * 3u || in.v_means.size() != n * 3u ||
+      in.m_quats.size() != n * 4u || in.v_quats.size() != n * 4u ||
+      in.m_scales.size() != n * 3u || in.v_scales.size() != n * 3u ||
+      in.m_opac.size() != n || in.v_opac.size() != n ||
+      in.m_sh0.size() != n * 3u || in.v_sh0.size() != n * 3u ||
+      in.m_sb.size() != n * sb_dim || in.v_sb.size() != n * sb_dim) {
+    return false;
+  }
+  ensure_capacity(std::max(int(n), 1), stream);
+  splat_steps_.zero(stream);
+  m_means_.zero(stream);
+  m_quats_.zero(stream);
+  m_scales_.zero(stream);
+  m_opac_.zero(stream);
+  m_sh0_.zero(stream);
+  if (num_sb_lobes_ > 0) m_sb_.zero(stream);
+
+  if (n > 0) {
+    GSPLAT_CUDA_CHECK(cudaMemcpyAsync(
+        splat_steps_.data(), in.splat_steps.data(), n * sizeof(uint32_t),
+        cudaMemcpyHostToDevice, stream));
+    auto upload_pair = [&](MomentPair& mp, const std::vector<float>& hm, const std::vector<float>& hv) {
+      if (!hm.empty()) {
+        GSPLAT_CUDA_CHECK(cudaMemcpyAsync(
+            mp.m.data(), hm.data(), hm.size() * sizeof(float), cudaMemcpyHostToDevice, stream));
+        GSPLAT_CUDA_CHECK(cudaMemcpyAsync(
+            mp.v.data(), hv.data(), hv.size() * sizeof(float), cudaMemcpyHostToDevice, stream));
+      }
+    };
+    upload_pair(m_means_, in.m_means, in.v_means);
+    upload_pair(m_quats_, in.m_quats, in.v_quats);
+    upload_pair(m_scales_, in.m_scales, in.v_scales);
+    upload_pair(m_opac_, in.m_opac, in.v_opac);
+    upload_pair(m_sh0_, in.m_sh0, in.v_sh0);
+    if (num_sb_lobes_ > 0) {
+      upload_pair(m_sb_, in.m_sb, in.v_sb);
+    }
+  }
+  GSPLAT_CUDA_CHECK(cudaStreamSynchronize(stream));
+  return true;
+}
+
 }  // namespace geosun::splat

@@ -4,6 +4,7 @@
 
 #include "base/log.hpp"
 #include "base/platform.hpp"
+#include "io/scene_policy.hpp"
 
 #include <glm/glm.hpp>
 
@@ -109,12 +110,12 @@ void ViewportBridge::syncFromSession(const app::TrainingSession& session) {
   cameras_.clear();
   const auto& frames = session.frames();
   const auto& cfg = session.config();
+  const std::vector<uint8_t> is_eval =
+      compute_eval_split_mask(frames, cfg.test_every, cfg.eval_all);
   cameras_.reserve(frames.size());
   for (size_t i = 0; i < frames.size(); ++i) {
     const auto& f = frames[i];
-    const bool is_val = !cfg.eval_all && cfg.test_every > 1 &&
-                        (f.uid % static_cast<uint32_t>(cfg.test_every) == 0u);
-    cameras_.push_back(NavCamera::fromFrameMeta(f, static_cast<int>(i), is_val));
+    cameras_.push_back(NavCamera::fromFrameMeta(f, static_cast<int>(i), is_eval[i] != 0u));
   }
 }
 

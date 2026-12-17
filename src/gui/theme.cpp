@@ -58,7 +58,8 @@ namespace geosun::splat::gui::theme {
             cfg.FontLoaderFlags = ImGuiFreeTypeLoaderFlags_LightHinting;
 #endif
             if (fileExists(primary_ttf)) {
-                out_font = io.Fonts->AddFontFromFileTTF(primary_ttf.string().c_str(), size_px, &cfg);
+                const std::string primary_utf8 = path_to_utf8(primary_ttf);
+                out_font = io.Fonts->AddFontFromFileTTF(primary_utf8.c_str(), size_px, &cfg);
             }
             if (!out_font) {
                 cfg.SizePixels = size_px;
@@ -74,7 +75,8 @@ namespace geosun::splat::gui::theme {
 #ifdef IMGUI_ENABLE_FREETYPE
                 cjk_cfg.FontLoaderFlags = ImGuiFreeTypeLoaderFlags_LightHinting;
 #endif
-                io.Fonts->AddFontFromFileTTF(cjk_ttc.string().c_str(), size_px * cjk_size_scale, &cjk_cfg);
+                const std::string cjk_utf8 = path_to_utf8(cjk_ttc);
+                io.Fonts->AddFontFromFileTTF(cjk_utf8.c_str(), size_px * cjk_size_scale, &cjk_cfg);
             }
         }
     } // namespace

@@ -40,8 +40,6 @@ GSPLAT_INT_FIELD(exposure_grid_start_iter, 200, "--exposure-grid-start-iter", 0,
 GSPLAT_FLOAT_FIELD(lambda_dssim, 0.22f, "--lambda-dssim", 0.0f, 1.0f, "Blend weight for blur-tolerant SSIM loss")
 GSPLAT_FLOAT_FIELD(gradient_loss_weight, 1.8f, "--gradient-loss-weight", 0.0f, 100.0f, "Sobel spatial gradient residual weight")
 GSPLAT_FLOAT_FIELD(thin_structure_weight, 0.5f, "--thin-structure-weight", 0.0f, 100.0f, "Ridge thin-structure photometric weight")
-GSPLAT_FLOAT_FIELD(color_variance_weight, 0.05f, "--color-variance-weight", 0.0f, 100.0f, "Color variance regularization weight")
-GSPLAT_INT_FIELD(color_variance_warmup, 1500, "--color-variance-warmup", 0, 500000, "Warmup iterations before color variance loss")
 GSPLAT_FLOAT_FIELD(opacity_reg, 0.005f, "--opacity-reg", 0.0f, 10.0f, "Opacity sparsity regularization weight")
 GSPLAT_FLOAT_FIELD(scale_reg, 0.01f, "--scale-reg", 0.0f, 10.0f, "Gaussian scale regularization weight")
 GSPLAT_FLOAT_FIELD(erank_reg, 0.001f, "--erank-reg", 0.0f, 10.0f, "Effective-rank needle penalty weight")

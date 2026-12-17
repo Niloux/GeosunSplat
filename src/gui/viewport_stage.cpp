@@ -75,7 +75,8 @@ void draw_center_stage(
               ctx.main_tab = 0;
               ctx.nav.jumpToCamera(cams[idx], idx, match_cam_fov);
             }
-          });
+          },
+          ctx.pause_viewport_during_training);
       ctx.nav.update(ctx.frame_dt);
     } else {
       ImGui::InvisibleButton("##ViewportCanvas", avail,

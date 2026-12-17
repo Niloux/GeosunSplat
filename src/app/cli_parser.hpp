@@ -47,6 +47,8 @@ struct ParsedCli {
   std::filesystem::path config_path;
   std::filesystem::path view_path;
   std::filesystem::path checkpoint_path;
+  std::filesystem::path save_checkpoint_path;
+  int checkpoint_every = 0;
 
   std::vector<ExportFormat> export_formats;
   bool export_background_variants = false;

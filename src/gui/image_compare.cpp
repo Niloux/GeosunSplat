@@ -225,7 +225,8 @@ void ImageComparePanel::drawToolbar(
     const RenderSettings& /*render_settings*/,
     float dpi_scale,
     ImFont* mono_font,
-    const std::function<void(int)>& on_jump_to_3d) {
+    const std::function<void(int)>& on_jump_to_3d,
+    bool pause_auto_refresh) {
   const int n = static_cast<int>(cams.size());
   const ImGuiStyle& st = ImGui::GetStyle();
   const float pad_x = 12.0f * dpi_scale;
@@ -358,10 +359,15 @@ void ImageComparePanel::drawToolbar(
     if (theme::iconButton("##CmpRefresh", theme::IconType::Reset, "立即刷新渲染对比"))
       needs_refresh_ = true;
     ImGui::SameLine();
+    ImGui::BeginDisabled(pause_auto_refresh);
     theme::toggleSwitch("##CmpAuto", &auto_follow_training_);
     ImGui::SameLine(0.0f, 4.0f * dpi_scale);
     ImGui::AlignTextToFramePadding();
     ImGui::TextColored(theme::colors::kTextSecondary, "自动");
+    ImGui::EndDisabled();
+    if (pause_auto_refresh && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+      ImGui::SetTooltip("已开启“训练期间暂停视口预览”，仅手动刷新生效");
+    }
 
     const float row_right = start_x + row_w;
     bool row2_started = false;
@@ -686,7 +692,8 @@ void ImageComparePanel::draw(
     double current_time_sec,
     std::string& error_out,
     ImFont* mono_font,
-    const std::function<void(int)>& on_jump_to_3d) {
+    const std::function<void(int)>& on_jump_to_3d,
+    bool pause_auto_refresh) {
   if (cams.empty()) {
     ImGui::SetCursorPos(ImVec2(28.0f * dpi_scale, 28.0f * dpi_scale));
     ImGui::TextColored(theme::colors::kTextSecondary,
@@ -702,7 +709,7 @@ void ImageComparePanel::draw(
   ImGui::BeginChild("##ImageCompareRoot", ImVec2(-1.0f, -1.0f), ImGuiChildFlags_None,
                     ImGuiWindowFlags_NoScrollbar);
   {
-    drawToolbar(session, cams, render_settings, dpi_scale, mono_font, on_jump_to_3d);
+    drawToolbar(session, cams, render_settings, dpi_scale, mono_font, on_jump_to_3d, pause_auto_refresh);
 
     if (!ImGui::GetIO().WantTextInput &&
         !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId) &&
@@ -750,7 +757,8 @@ void ImageComparePanel::draw(
 
     const auto st = session.stats();
     const bool is_training = (st.state == app::SessionState::Training);
-    if (auto_follow_training_ && is_training && st.iteration > last_seen_iter_ &&
+    if (auto_follow_training_ && !pause_auto_refresh && is_training &&
+        st.iteration > last_seen_iter_ &&
         (current_time_sec - last_auto_refresh_sec_) >= 1.5) {
       needs_refresh_ = true;
     }

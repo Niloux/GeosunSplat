@@ -42,12 +42,45 @@ __device__ __forceinline__ float sb_softplus(float x, float& d_out_dx) {
 __device__ __forceinline__ void eval_skybox_sh_dir(
     const float* coeffs, int degree, float dx, float dy, float dz, float rgb[3]) {
   // SkyboxSH::coeffs is channel-major [3][16]: channel c at coeffs[c * 16 + k].
+  // Matches eval_sh_deg3 in gaussian_model.cu bit-for-bit.
+  constexpr float C1 = 0.4886025119029199f;
+  constexpr float C2_0 = 1.0925484305920792f;
+  constexpr float C2_1 = -1.0925484305920792f;
+  constexpr float C2_2 = 0.31539156525252005f;
+  constexpr float C2_3 = -1.0925484305920792f;
+  constexpr float C2_4 = 0.5462742152960396f;
+  constexpr float C3_0 = -0.5900435899266435f;
+  constexpr float C3_1 = 2.890611442640554f;
+  constexpr float C3_2 = -0.4570457994644658f;
+  constexpr float C3_3 = 0.3731763325901154f;
+  constexpr float C3_4 = -0.4570457994644658f;
+  constexpr float C3_5 = 1.445305721320277f;
+  constexpr float C3_6 = -0.5900435899266435f;
+
+  const float xx = dx * dx, yy = dy * dy, zz = dz * dz;
+  const float xy = dx * dy, yz = dy * dz, xz = dx * dz;
+
   for (int c = 0; c < 3; ++c) {
     const float* cc = coeffs + c * 16;
     float val = 0.5f + kSh0C0 * cc[0];
     if (degree >= 1) {
-      constexpr float c1 = 0.4886025119029199f;
-      val += c1 * (-dy * cc[1] + dz * cc[2] - dx * cc[3]);
+      val += C1 * (-dy * cc[1] + dz * cc[2] - dx * cc[3]);
+    }
+    if (degree >= 2) {
+      val += (C2_0 * xy) * cc[4]
+           + (C2_1 * yz) * cc[5]
+           + (C2_2 * (2.0f * zz - xx - yy)) * cc[6]
+           + (C2_3 * xz) * cc[7]
+           + (C2_4 * (xx - yy)) * cc[8];
+    }
+    if (degree >= 3) {
+      val += (C3_0 * dy * (3.0f * xx - yy)) * cc[9]
+           + (C3_1 * xy * dz) * cc[10]
+           + (C3_2 * dy * (4.0f * zz - xx - yy)) * cc[11]
+           + (C3_3 * dz * (2.0f * zz - 3.0f * xx - 3.0f * yy)) * cc[12]
+           + (C3_4 * dx * (4.0f * zz - xx - yy)) * cc[13]
+           + (C3_5 * dz * (xx - yy)) * cc[14]
+           + (C3_6 * dx * (xx - 3.0f * yy)) * cc[15];
     }
     rgb[c] = fmaxf(0.0f, val);
   }
@@ -469,7 +502,9 @@ __global__ void splat_regularizers_kernel(
           }
         }
 
-        // Per-splat out-of-gamut hinge (master:gut_regularization.cu with dynamic dc_max_rgb)
+        // Per-splat out-of-gamut hinge (master:gut_regularization.cu with dynamic dc_max_rgb).
+        // Note: gradient uses per-splat strength (unscaled by inv_n) so gamut clamp stays
+        // effective at 1M+ splats, while l_geom accumulates the 1/N mean for scalar logging.
         if (cfg.dc_reg > 0.0f && sh0 && v_sh0) {
           constexpr float kLoLimit = -0.5f / kSh0C0;
           const float kHiLimit = (fmaxf(cfg.dc_max_rgb, 1.0f) - 0.5f) / kSh0C0;

@@ -3,11 +3,14 @@
 #include "app/cli_parser.hpp"
 #include "app/headless_run_coordinator.hpp"
 #include "app/runtime_context.hpp"
+#include "io/scene_bundle.h"
+#include "io/scene_policy.hpp"
 #include "model/train_config.hpp"
 
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <cstring>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -84,6 +87,31 @@ TEST(CliParserTest, RejectsUnknownFlag) {
   EXPECT_FALSE(res.has_value());
 }
 
+TEST(CliParserTest, ParsesCheckpointResumeAndPeriodicFlags) {
+  {
+    const char* argv[] = {
+        "GeosunSplat.exe", "--headless",
+        "-d", "C:/data/scene",
+        "--checkpoint", "C:/data/scene/out/prev.gsckpt",
+        "--save-checkpoint", "C:/data/scene/out/final.gsckpt",
+        "--checkpoint-every", "2500",
+    };
+    auto res = parse_cli(10, argv, true);
+    ASSERT_TRUE(res.has_value()) << res.error();
+    EXPECT_EQ(res->mode, AppMode::HeadlessTrain);
+    EXPECT_FALSE(res->checkpoint_path.empty());
+    EXPECT_FALSE(res->save_checkpoint_path.empty());
+    EXPECT_EQ(res->checkpoint_every, 2500);
+  }
+  {
+    const char* argv[] = {"GeosunSplat.exe", "C:/models/autosave.resume"};
+    auto res = parse_cli(2, argv, true);
+    ASSERT_TRUE(res.has_value()) << res.error();
+    EXPECT_EQ(res->mode, AppMode::Gui);
+    EXPECT_FALSE(res->view_path.empty());
+  }
+}
+
 TEST(RuntimeContextTest, IterationScheduleScalesProportionally) {
   TrainConfig cfg{};
   const int base_iters = cfg.iterations;
@@ -121,6 +149,118 @@ TEST(RuntimeContextTest, ConfigJsonRoundTripAndOverride) {
   auto applied = apply_train_config_cli_arg(*loaded, "use_depth_loss", "false");
   ASSERT_TRUE(applied.has_value()) << applied.error();
   EXPECT_FALSE(loaded->use_depth_loss);
+}
+
+TEST(RuntimeContextTest, ConfigExplicitFieldsSurvivePolicyAndMaxCapSyncsSh0Lr) {
+  const auto root = std::filesystem::temp_directory_path() / "gsplat_test_runtime_policy_override";
+  std::error_code ec;
+  std::filesystem::remove_all(root, ec);
+  std::filesystem::create_directories(root / "sparse" / "0", ec);
+
+  auto append_le = [](std::vector<uint8_t>& buf, auto val) {
+    const size_t pos = buf.size();
+    buf.resize(pos + sizeof(val));
+    std::memcpy(buf.data() + pos, &val, sizeof(val));
+  };
+
+  {
+    std::vector<uint8_t> cams;
+    append_le(cams, uint64_t{1});
+    append_le(cams, uint32_t{1});
+    append_le(cams, int32_t{1});  // PINHOLE
+    append_le(cams, uint64_t{16});
+    append_le(cams, uint64_t{16});
+    for (double p : {16.0, 16.0, 8.0, 8.0}) append_le(cams, p);
+    std::ofstream ofs(root / "sparse" / "0" / "cameras.bin", std::ios::binary);
+    ofs.write(reinterpret_cast<const char*>(cams.data()), static_cast<std::streamsize>(cams.size()));
+  }
+  {
+    std::vector<uint8_t> imgs;
+    append_le(imgs, uint64_t{1});
+    append_le(imgs, uint32_t{1});
+    for (double q : {1.0, 0.0, 0.0, 0.0}) append_le(imgs, q);
+    for (double t : {0.0, 0.0, 2.0}) append_le(imgs, t);
+    append_le(imgs, int32_t{1});
+    const std::string rel = "img_0001.jpg";
+    imgs.insert(imgs.end(), rel.begin(), rel.end());
+    imgs.push_back('\0');
+    append_le(imgs, uint64_t{0});
+    std::ofstream ofs(root / "sparse" / "0" / "images.bin", std::ios::binary);
+    ofs.write(reinterpret_cast<const char*>(imgs.data()), static_cast<std::streamsize>(imgs.size()));
+  }
+  {
+    std::ofstream ofs(root / "sparse" / "0" / "points3D.ply", std::ios::binary);
+    ofs << "ply\nformat binary_little_endian 1.0\nelement vertex 1\n"
+        << "property float x\nproperty float y\nproperty float z\n"
+        << "property float nx\nproperty float ny\nproperty float nz\n"
+        << "property uchar red\nproperty uchar green\nproperty uchar blue\nend_header\n";
+    uint8_t row[27]{};
+    float xyz[3]{0.0f, 0.0f, 1.0f};
+    std::memcpy(row, xyz, 12);
+    row[24] = 200; row[25] = 180; row[26] = 160;
+    ofs.write(reinterpret_cast<const char*>(row), 27);
+  }
+
+  geosun::SceneBundle sb{};
+  sb.flags = geosun::SceneBundle::kFlagHasMasks |
+             geosun::SceneBundle::kFlagHasSupervision |
+             geosun::SceneBundle::kFlagHasDepths |
+             geosun::SceneBundle::kFlagHasNormals;
+  sb.registered_images = 100;
+  sb.selected_images = 100;
+  sb.init_point_count = 50000;
+  sb.geom_point_count = 100000;
+  geosun::SceneBundle::CameraRecord crec{};
+  crec.camera_id = 1;
+  crec.model_id = 1;
+  crec.image_width = 16;
+  crec.image_height = 16;
+  crec.params = {16.0, 16.0, 8.0, 8.0};
+  sb.cameras.push_back(crec);
+  geosun::SceneBundle::ImageRecord irec{};
+  irec.name = "img_0001.jpg";
+  irec.camera_id = 1;
+  irec.image_id = 1;
+  sb.images.push_back(irec);
+  geosun::WriteSceneBundle(root / "scene.dat", sb);
+
+  const auto cfg_path = root / "override.json";
+  {
+    std::ofstream ofs(cfg_path, std::ios::binary);
+    ofs << R"({"iterations": 12000, "max_cap": 1600000, "use_depth_loss": false})";
+  }
+
+  const size_t total_24g = size_t{24} << 30;
+  const size_t free_20g = size_t{20} << 30;
+  {
+    auto res = load_scene_bundle_and_dataset(root, cfg_path, CliConfigOverrides{}, total_24g, free_20g);
+    ASSERT_TRUE(res.has_value()) << res.error();
+    EXPECT_EQ(res->config.iterations, 12000);
+    EXPECT_NE(res->policy_config.iterations, 12000);
+    EXPECT_EQ(res->config.max_cap, 1600000);
+    EXPECT_FALSE(res->config.use_depth_loss);
+    EXPECT_TRUE(res->policy_config.use_depth_loss);
+    EXPECT_FLOAT_EQ(res->config.sh0_lr, compute_policy_sh0_lr(1600000));
+  }
+  {
+    CliConfigOverrides ov{};
+    ov.max_cap = 4000000;
+    auto res = load_scene_bundle_and_dataset(root, {}, ov, total_24g, free_20g);
+    ASSERT_TRUE(res.has_value()) << res.error();
+    EXPECT_EQ(res->config.max_cap, 4000000);
+    EXPECT_FLOAT_EQ(res->config.sh0_lr, compute_policy_sh0_lr(4000000));
+  }
+  {
+    CliConfigOverrides ov{};
+    ov.max_cap = 4000000;
+    ov.raw_config_args.emplace_back("--sh0-lr", "0.004");
+    auto res = load_scene_bundle_and_dataset(root, {}, ov, total_24g, free_20g);
+    ASSERT_TRUE(res.has_value()) << res.error();
+    EXPECT_EQ(res->config.max_cap, 4000000);
+    EXPECT_FLOAT_EQ(res->config.sh0_lr, 0.004f);
+  }
+
+  std::filesystem::remove_all(root, ec);
 }
 
 TEST(RuntimeContextTest, Win32CancelEventStopCoordination) {

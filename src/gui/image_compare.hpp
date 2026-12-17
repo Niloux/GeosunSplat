@@ -31,7 +31,8 @@ class ImageComparePanel {
       double current_time_sec,
       std::string& error_out,
       ImFont* mono_font = nullptr,
-      const std::function<void(int)>& on_jump_to_3d = nullptr);
+      const std::function<void(int)>& on_jump_to_3d = nullptr,
+      bool pause_auto_refresh = false);
 
   const CudaD3D11Texture* primaryExportTexture() const;
 
@@ -62,7 +63,8 @@ class ImageComparePanel {
       const RenderSettings& render_settings,
       float dpi_scale,
       ImFont* mono_font,
-      const std::function<void(int)>& on_jump_to_3d);
+      const std::function<void(int)>& on_jump_to_3d,
+      bool pause_auto_refresh);
   void drawPane(
       ID3D11SamplerState* point_sampler,
       const CudaD3D11Texture* base,

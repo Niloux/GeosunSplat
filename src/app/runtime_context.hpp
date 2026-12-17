@@ -30,6 +30,7 @@ struct GpuPreflightResult {
 
 struct LoadedSceneBundle {
   TrainConfig config;
+  TrainConfig policy_config;
   OrientedCropBox cropbox;
   bool locked_closed_black = false;
   bool has_bundle = false;

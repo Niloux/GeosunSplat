@@ -42,7 +42,7 @@ $cache = Get-Content -Raw -LiteralPath (Join-Path $build 'CMakeCache.txt')
 if ($cache -notmatch '(?m)^GSPLAT_ENABLE_GUI:BOOL=OFF\r?$' -or
     $cache -notmatch '(?m)^CMAKE_BUILD_TYPE:STRING=Release\r?$' -or
     $cache -notmatch '(?m)^CMAKE_CUDA_ARCHITECTURES:STRING=(80-virtual(;[0-9]+-real)*)\r?$') {
-    throw 'Build the windows-release preset with -DGSPLAT_ENABLE_GUI=OFF, BUILD_CUDA_PTX_ONLY=ON, and BUILD_CUDA_MIN_SM=80 first.'
+    throw 'Build the windows-headless or windows-delivery preset with -DGSPLAT_ENABLE_GUI=OFF and -DGEOSUNSPLAT_CUDA_ARCH="80-virtual;86-real;89-real;120-real" first.'
 }
 if ($Delivery) {
     if ($cache -notmatch '(?m)^GSPLAT_DELIVERY_MODE:BOOL=ON\r?$') {
@@ -104,7 +104,7 @@ directory as input and choose a separate output directory.
 
 Wait for the process to exit. Exit code 0 indicates success. Keep the package
 directory layout so the trainer can locate its DLLs and image codecs.
-Use an ASCII-only path for the extracted package to enable GPU JPEG decoding.
+UTF-8 / Unicode installation and dataset paths are natively supported.
 
 This package targets Windows x64 with an NVIDIA GPU of compute capability 8.0
 or newer, at least 12 GB VRAM (16 GB+ recommended), and a driver that supports

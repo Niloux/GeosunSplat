@@ -171,8 +171,6 @@ TEST(TrainConfigTest, TunedDefaultsAndStrictJsonValidation) {
   EXPECT_FLOAT_EQ(cfg.lambda_dssim, 0.22f);
   EXPECT_FLOAT_EQ(cfg.gradient_loss_weight, 1.8f);
   EXPECT_FLOAT_EQ(cfg.thin_structure_weight, 0.5f);
-  EXPECT_FLOAT_EQ(cfg.color_variance_weight, 0.05f);
-  EXPECT_EQ(cfg.color_variance_warmup, 1500);
   EXPECT_FLOAT_EQ(cfg.opacity_reg, 0.005f);
   EXPECT_FLOAT_EQ(cfg.scale_reg, 0.01f);
   EXPECT_FLOAT_EQ(cfg.erank_reg, 0.001f);
@@ -191,9 +189,11 @@ TEST(TrainConfigTest, TunedDefaultsAndStrictJsonValidation) {
   EXPECT_FLOAT_EQ(cfg.cropbox_lr_scale, 0.1f);
   EXPECT_FLOAT_EQ(cfg.cropbox_growth_inside, 0.95f);
 
-  // Verify calibration_correction is absent from specs and rejected by JSON parser.
+  // Verify deprecated/dead parameters are absent from specs and rejected by JSON parser.
   for (const auto& s : train_config_specs()) {
     EXPECT_NE(s.name, "calibration_correction");
+    EXPECT_NE(s.name, "color_variance_weight");
+    EXPECT_NE(s.name, "color_variance_warmup");
   }
 
   cfg.iterations = 12345;
@@ -205,6 +205,8 @@ TEST(TrainConfigTest, TunedDefaultsAndStrictJsonValidation) {
   EXPECT_EQ(*parsed, cfg);
 
   EXPECT_FALSE(train_config_from_json(R"({"calibration_correction": true})").has_value());
+  EXPECT_FALSE(train_config_from_json(R"({"color_variance_weight": 0.05})").has_value());
+  EXPECT_FALSE(train_config_from_json(R"({"color_variance_warmup": 1500})").has_value());
   EXPECT_FALSE(train_config_from_json(R"({"unknown_key": 1})").has_value());
   EXPECT_FALSE(train_config_from_json(R"({"iterations": 12.5})").has_value());
   EXPECT_FALSE(train_config_from_json(R"({"max_screen_share": 1.5})").has_value());
@@ -588,6 +590,40 @@ TEST(SupervisionPackAndSceneBundleTest, RoundTripAndMaskPriorityDownsample) {
   EXPECT_EQ(got_depth2, depth_u16);
   EXPECT_EQ(got_normal2, normal_oct16);
   EXPECT_EQ(prefetcher.cached_jpeg_bytes(), first_epoch_cache_bytes);
+
+  // Declaring a missing supervision.pack must fail fast instead of silently dropping supervision.
+  FramePrefetcher missing_pack_pf;
+  std::string missing_err;
+  EXPECT_FALSE(missing_pack_pf.init(colmap->frames, root / "missing_supervision.pack", opts, missing_err));
+  EXPECT_NE(missing_err.find("Required supervision pack not found"), std::string::npos);
+}
+
+TEST(ScenePolicyTest, FreeVramClampsCapAndEvalSplitMatchesOrder) {
+  geosun::SceneBundle sb{};
+  sb.registered_images = 600;
+  sb.init_point_count = 2000000;
+  sb.geom_point_count = 2500000;
+  const size_t total_24g = size_t{24} << 30;
+  const size_t free_tight = size_t{1536} << 20;  // 1.5 GiB free -> ~0.5 GiB usable -> ~1.92M splats
+
+  const auto tight = derive_scene_policy(sb, TrainConfig{}, total_24g, free_tight);
+  const auto unknown_free = derive_scene_policy(sb, TrainConfig{}, total_24g, 0);
+  EXPECT_LT(tight.config.max_cap, unknown_free.config.max_cap);
+  EXPECT_GT(tight.config.max_cap, 100000);
+  EXPECT_FLOAT_EQ(tight.config.sh0_lr, compute_policy_sh0_lr(tight.config.max_cap));
+
+  std::vector<CameraFrameMeta> frames(8);
+  for (int i = 0; i < 8; ++i) {
+    frames[i].uid = static_cast<uint32_t>(i);
+    frames[i].image_path = (i % 2 == 0) ? ("R/" + std::to_string(i)) : ("L/" + std::to_string(i));
+  }
+  const auto mask = compute_eval_split_mask(frames, 4, false);
+  // Sorted paths: L/1 (rank 0 -> eval), L/3, L/5, L/7, R/0 (rank 4 -> eval), R/2, R/4, R/6
+  EXPECT_EQ(mask[1], 1u);
+  EXPECT_EQ(mask[0], 1u);
+  int eval_cnt = 0;
+  for (uint8_t v : mask) eval_cnt += (v != 0u);
+  EXPECT_EQ(eval_cnt, 2);
 }
 
 TEST(FramePrefetcherTest, AsyncMultiSlotNonBlockingStreamAndInterleavedEval) {
@@ -741,15 +777,61 @@ TEST(PlySogCheckpointTest, RoundTripAccuracyAndBackgroundExport) {
   ASSERT_TRUE(read_sog(sog_bg_path, sog_bg_loaded).has_value());
   EXPECT_EQ(sog_bg_loaded.count(), kN + 128u);
 
-  // Checkpoint .gsckpt round-trip
+  // Checkpoint .gsckpt v2 round-trip (with optimizer + appearance state)
   TrainConfig cfg;
   cfg.iterations = 18000;
   OrientedCropBox box;
   box.enabled = true;
   box.center[0] = 1.5f;
   box.half_extent[2] = 4.0f;
+  OptimizerStateSnapshot opt_snap{};
+  opt_snap.num_sb_lobes = model.num_sb_lobes;
+  opt_snap.splat_steps.assign(kN, 1000u);
+  opt_snap.m_means.assign(kN * 3, 0.125f);
+  opt_snap.v_means.assign(kN * 3, 0.25f);
+  opt_snap.m_quats.assign(kN * 4, 0.05f);
+  opt_snap.v_quats.assign(kN * 4, 0.06f);
+  opt_snap.m_scales.assign(kN * 3, 0.07f);
+  opt_snap.v_scales.assign(kN * 3, 0.08f);
+  opt_snap.m_opac.assign(kN, 0.09f);
+  opt_snap.v_opac.assign(kN, 0.10f);
+  opt_snap.m_sh0.assign(kN * 3, 0.11f);
+  opt_snap.v_sh0.assign(kN * 3, 0.12f);
+  if (model.num_sb_lobes > 0) {
+    opt_snap.m_sb.assign(kN * static_cast<size_t>(model.num_sb_lobes) * 6, 0.13f);
+    opt_snap.v_sb.assign(kN * static_cast<size_t>(model.num_sb_lobes) * 6, 0.14f);
+  }
+  AppearanceStateSnapshot app_snap{};
+  app_snap.num_frames = 4;
+  app_snap.num_lenses = 2;
+  app_snap.adam_step = 999;
+  app_snap.bilat_global_step = 700;
+  app_snap.glare_global_step = 850;
+  app_snap.frame_steps.assign(4, 250);
+  app_snap.bilat_steps.assign(4, 175);
+  app_snap.lens_steps.assign(2, 500);
+  app_snap.glare_steps.assign(2, 425);
+  const size_t n_light = size_t(2) * AppearanceStateSnapshot::kLightGridSize;
+  app_snap.light_grids.assign(n_light, 0.04f);
+  app_snap.m_light.assign(n_light, 0.001f);
+  app_snap.v_light.assign(n_light, 0.002f);
+  const size_t n_bilat = size_t(4) * AppearanceStateSnapshot::kBilatGridSliceSize;
+  app_snap.bilateral_grids.assign(n_bilat, 0.25f);
+  app_snap.m_bilat.assign(n_bilat, 0.01f);
+  app_snap.v_bilat.assign(n_bilat, 0.02f);
+  const size_t n_glare = size_t(2) * AppearanceStateSnapshot::kGlareGridSize;
+  app_snap.glare_grids.assign(n_glare, 0.03f);
+  app_snap.m_glare.assign(n_glare, 0.001f);
+  app_snap.v_glare.assign(n_glare, 0.002f);
+  app_snap.exposure_ev.assign(4, 0.05f);
+  app_snap.m_exp.assign(4, 0.01f);
+  app_snap.v_exp.assign(4, 0.02f);
+  app_snap.color_offset.assign(12, 0.02f);
+  app_snap.m_col.assign(12, 0.003f);
+  app_snap.v_col.assign(12, 0.004f);
+
   const auto ckpt_path = dir / "iter_1000.gsckpt";
-  ASSERT_TRUE(save_checkpoint(ckpt_path, 1000, cfg, box, model, sky).has_value());
+  ASSERT_TRUE(save_checkpoint(ckpt_path, 1000, cfg, box, model, sky, nullptr, &opt_snap, &app_snap).has_value());
   auto ckpt_res = load_checkpoint(ckpt_path);
   ASSERT_TRUE(ckpt_res.has_value()) << ckpt_res.error();
   EXPECT_EQ(ckpt_res->iteration, 1000);
@@ -757,6 +839,17 @@ TEST(PlySogCheckpointTest, RoundTripAccuracyAndBackgroundExport) {
   EXPECT_TRUE(ckpt_res->cropbox.enabled);
   EXPECT_FLOAT_EQ(ckpt_res->cropbox.center[0], 1.5f);
   EXPECT_EQ(ckpt_res->model.count(), kN);
+  ASSERT_TRUE(ckpt_res->has_optimizer_state);
+  ASSERT_EQ(ckpt_res->optimizer.splat_steps.size(), kN);
+  EXPECT_EQ(ckpt_res->optimizer.splat_steps[0], 1000u);
+  EXPECT_EQ(ckpt_res->optimizer.m_means.size(), kN * 3);
+  EXPECT_FLOAT_EQ(ckpt_res->optimizer.m_means[0], 0.125f);
+  ASSERT_TRUE(ckpt_res->has_appearance_state);
+  EXPECT_EQ(ckpt_res->appearance.adam_step, 999);
+  EXPECT_EQ(ckpt_res->appearance.bilat_global_step, 700);
+  EXPECT_EQ(ckpt_res->appearance.glare_global_step, 850);
+  EXPECT_FLOAT_EQ(ckpt_res->appearance.exposure_ev[0], 0.05f);
+  EXPECT_FLOAT_EQ(ckpt_res->appearance.bilateral_grids[0], 0.25f);
 }
 
 }  // namespace

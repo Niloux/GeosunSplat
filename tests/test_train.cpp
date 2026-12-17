@@ -596,8 +596,6 @@ TEST(LossesAndPriorsTest, MaskBandAndPhotometricGradients) {
   cfg.solid_hole_boost = 2.0f;
   cfg.sky_opacity_weight = 0.10f;
   cfg.solid_alpha_weight = 0.05f;
-  cfg.color_variance_weight = 0.05f;
-  cfg.color_variance_warmup = 100;
   cfg.use_mask = true;
   cfg.crop_to_cropbox = false;
 
@@ -607,7 +605,6 @@ TEST(LossesAndPriorsTest, MaskBandAndPhotometricGradients) {
   in.height = H;
   in.blur_weight = 1.0f;
   in.corrected_rgb = d_pred.data();
-  in.spatially_lit_rgb = d_pred.data();
   in.gt_rgb = d_gt.data();
   in.alpha = d_alpha.data();
   in.expected_depth = d_depth.data();
@@ -1961,7 +1958,7 @@ TEST(RegressionTest, WideAngleFisheyeCropboxSkyClosedAndCoupledFreeSpaceFD) {
 
     PhotometricLossConfig cfg{};
     cfg.lambda_dssim = 0.0f; cfg.gradient_loss_weight = 0.0f;
-    cfg.thin_structure_weight = 0.0f; cfg.color_variance_weight = 0.0f;
+    cfg.thin_structure_weight = 0.0f;
     cfg.use_mask = true; cfg.crop_to_cropbox = true; cfg.cropbox_loss_weight = 0.01f;
 
     PhotometricLossInput in{};
@@ -2507,6 +2504,82 @@ TEST(PhysicalAppearanceChainTest, AutoLrMatchesMasterScaleAndEliminatesExposureS
   EXPECT_FLOAT_EQ(h_vr[0], 1.0f);
 }
 
+TEST(PhysicalAppearanceChainTest, DisabledBackwardPreservesZeroRawAndBackgroundGrads) {
+  const int W = 2, H = 2;
+  const int hw = W * H;
+
+  AppearanceConfig cfg{};
+  cfg.enabled = false;
+  PhysicalAppearanceChain chain;
+  chain.init(1, 1, cfg);
+
+  // Pixel 0: empty hole over bright skybox bg (raw == T_bg * bg -> diff_fg == 0)
+  // Pixel 1: pure black opaque splat (raw == 0, alpha == 1 -> diff_fg == 0)
+  // Pixel 2: Sky mask -> must zero gradient
+  // Pixel 3: Ignore mask -> must zero gradient
+  std::vector<float> h_bg(3 * hw, 0.8f);
+  std::vector<float> h_raw(3 * hw, 0.0f);
+  for (int c = 0; c < 3; ++c) {
+    h_raw[c * hw + 0] = 0.8f;  // alpha=0, raw == bg
+    h_raw[c * hw + 1] = 0.0f;  // alpha=1, black splat
+    h_raw[c * hw + 2] = 0.5f;
+    h_raw[c * hw + 3] = 0.5f;
+  }
+  std::vector<float> h_alpha = {0.0f, 1.0f, 0.2f, 0.9f};
+  std::vector<uint8_t> h_mask = {
+      static_cast<uint8_t>(MaskBand::Solid),
+      static_cast<uint8_t>(MaskBand::Transition),
+      static_cast<uint8_t>(MaskBand::Sky),
+      static_cast<uint8_t>(MaskBand::Ignore),
+  };
+  std::vector<float> h_vc(3 * hw, 0.0f), h_vs(3 * hw, 0.0f);
+  for (int c = 0; c < 3; ++c) {
+    for (int p = 0; p < hw; ++p) {
+      h_vc[c * hw + p] = 0.25f * float(c + 1);
+      h_vs[c * hw + p] = -0.10f * float(p + 1);
+    }
+  }
+
+  GpuBuffer<float> d_raw, d_alpha, d_bg, d_vc, d_vs, d_vraw;
+  GpuBuffer<uint8_t> d_mask;
+  d_raw.upload(h_raw);
+  d_alpha.upload(h_alpha);
+  d_bg.upload(h_bg);
+  d_vc.upload(h_vc);
+  d_vs.upload(h_vs);
+  d_mask.upload(h_mask);
+  d_vraw.resize(3 * hw);
+  d_vraw.zero();
+
+  AppearanceBackwardInput abi{};
+  abi.width = W;
+  abi.height = H;
+  abi.raw_rgb = d_raw.data();
+  abi.alpha = d_alpha.data();
+  abi.bg_rgb = d_bg.data();
+  abi.bg_is_image = true;
+  abi.mask_band = d_mask.data();
+  abi.v_corrected_rgb = d_vc.data();
+  abi.v_spatially_lit_rgb = d_vs.data();
+
+  AppearanceBackwardOutput abo{};
+  abo.v_raw_rgb = d_vraw.data();
+
+  chain.backward(abi, abo);
+  GSPLAT_CUDA_CHECK(cudaDeviceSynchronize());
+
+  std::vector<float> h_vraw;
+  d_vraw.download(h_vraw);
+  for (int c = 0; c < 3; ++c) {
+    // Solid (p=0, empty over bg) and Transition (p=1, black splat) MUST keep vc + vs
+    EXPECT_NEAR(h_vraw[c * hw + 0], h_vc[c * hw + 0] + h_vs[c * hw + 0], 1e-6f);
+    EXPECT_NEAR(h_vraw[c * hw + 1], h_vc[c * hw + 1] + h_vs[c * hw + 1], 1e-6f);
+    // Sky (p=2) and Ignore (p=3) MUST be zeroed
+    EXPECT_FLOAT_EQ(h_vraw[c * hw + 2], 0.0f);
+    EXPECT_FLOAT_EQ(h_vraw[c * hw + 3], 0.0f);
+  }
+}
+
 TEST(OptimAndMrnfTest, CosineExchangeTaperAndPlanarSurfelGate) {
   // 1) Real-scene MRNF (max_cap > 64) below cap: (0.5x max, 0.85x mid/min, 0.6*op) & skips retire_low_peak
   const int cap = 128;
@@ -2671,13 +2744,12 @@ TEST(LossesAndPriorsTest, SsimLuminanceContrastDecouplingAndBalancedSplit) {
   cfg.lambda_dssim = 0.22f;
   cfg.gradient_loss_weight = 0.0f;
   cfg.thin_structure_weight = 0.0f;
-  cfg.color_variance_weight = 0.0f;
   cfg.use_mask = false;
   cfg.crop_to_cropbox = false;
 
   PhotometricLossInput in{};
   in.iter = 500; in.width = W; in.height = H; in.blur_weight = 1.0f;
-  in.corrected_rgb = d_pred.data(); in.spatially_lit_rgb = d_pred.data(); in.gt_rgb = d_gt.data();
+  in.corrected_rgb = d_pred.data(); in.gt_rgb = d_gt.data();
 
   PhotometricLossOutput out_dec{};
   out_dec.v_corrected_rgb = d_v_corr.data();
@@ -2741,6 +2813,140 @@ TEST(LossesAndPriorsTest, SsimLuminanceContrastDecouplingAndBalancedSplit) {
   }
   EXPECT_EQ(eval_l, 1);
   EXPECT_EQ(eval_r, 1);
+}
+
+TEST(TrainerTest, CheckpointV2SaveAndResumeContinuity) {
+  constexpr int W = 32, H = 32;
+  std::vector<float> pts;
+  std::vector<uint8_t> col;
+  for (int i = 0; i < 64; ++i) {
+    const float a = float(i) * 0.1f;
+    pts.push_back(0.4f * std::cos(a));
+    pts.push_back(0.4f * std::sin(a));
+    pts.push_back(0.1f * std::sin(a * 2.0f));
+    col.push_back(static_cast<uint8_t>(80 + (i * 3) % 150));
+    col.push_back(static_cast<uint8_t>(100 + (i * 5) % 120));
+    col.push_back(static_cast<uint8_t>(120 + (i * 7) % 110));
+  }
+
+  std::vector<CameraFrameMeta> frames(2);
+  for (int i = 0; i < 2; ++i) {
+    auto& f = frames[i];
+    f.uid = uint32_t(i);
+    f.image_id = uint32_t(i + 1);
+    f.camera_id = 1;
+    f.width = W;
+    f.height = H;
+    f.fx = 28.0f;
+    f.fy = 28.0f;
+    f.cx = 16.0f;
+    f.cy = 16.0f;
+    f.model_id = 1;
+    f.R_w2c[0] = f.R_w2c[4] = f.R_w2c[8] = 1.0f;
+    f.t_w2c[0] = (i == 0) ? -0.2f : 0.2f;
+    f.t_w2c[2] = 2.5f;
+    f.image_path = "view_" + std::to_string(i) + ".jpg";
+  }
+
+  GpuBuffer<float> d_gt;
+  std::vector<float> h_gt(size_t(3) * W * H, 0.55f);
+  d_gt.upload(h_gt);
+  FrameBatchGpu batch{};
+  batch.width = W;
+  batch.height = H;
+  batch.rgb_chw = d_gt.data();
+
+  TrainConfig cfg{};
+  cfg.iterations = 6;
+  cfg.max_cap = 1000;
+  cfg.eval_all = true;
+  cfg.use_mask = false;
+  cfg.use_depth_loss = false;
+  cfg.use_normal_loss = false;
+  cfg.use_skybox = true;
+  cfg.use_exposure_correction = true;
+  cfg.exposure_grid_start_iter = 2;
+  cfg.stop_refine = 100;
+  cfg.grow_until_iter = 100;
+  cfg.refine_every = 100;
+  cfg.morton_reorder_interval = 100;
+
+  // Baseline uninterrupted run for 6 steps
+  GaussianModel gm_base;
+  gm_base.init_from_points(pts, col, cfg.sb_lobes, 0.5f);
+  Trainer base_trainer;
+  {
+    auto st = base_trainer.init(cfg, OrientedCropBox{}, frames, std::move(gm_base), false);
+    ASSERT_TRUE(st.has_value()) << st.error();
+  }
+  for (int it = 0; it < 6; ++it) {
+    auto r = base_trainer.step_frame(it, uint32_t(it % 2), batch);
+    ASSERT_TRUE(r.has_value()) << r.error();
+    EXPECT_TRUE(std::isfinite(r->total_loss));
+  }
+  GSPLAT_CUDA_CHECK(cudaStreamSynchronize(base_trainer.stream()));
+
+  // Split run: 3 steps -> save v2 checkpoint -> reload & restore -> 3 remaining steps
+  GaussianModel gm_a;
+  gm_a.init_from_points(pts, col, cfg.sb_lobes, 0.5f);
+  Trainer trainer_a;
+  ASSERT_TRUE(trainer_a.init(cfg, OrientedCropBox{}, frames, std::move(gm_a), false));
+  for (int it = 0; it < 3; ++it) {
+    auto r = trainer_a.step_frame(it, uint32_t(it % 2), batch);
+    ASSERT_TRUE(r.has_value()) << r.error();
+  }
+  GSPLAT_CUDA_CHECK(cudaStreamSynchronize(trainer_a.stream()));
+
+  OptimizerStateSnapshot opt_snap;
+  AppearanceStateSnapshot app_snap;
+  trainer_a.export_checkpoint_states(opt_snap, app_snap, trainer_a.stream());
+  EXPECT_EQ(opt_snap.splat_steps.size(), trainer_a.model().count());
+  ASSERT_EQ(app_snap.lens_steps.size(), 1u);
+  ASSERT_EQ(app_snap.frame_steps.size(), 2u);
+  EXPECT_EQ(app_snap.lens_steps[0], 3);
+  EXPECT_EQ(app_snap.frame_steps[0], 2);
+  EXPECT_EQ(app_snap.frame_steps[1], 1);
+  EXPECT_EQ(app_snap.bilat_steps[0], 1);
+  EXPECT_EQ(app_snap.glare_steps[0], 2);
+
+  const auto ckpt_path = std::filesystem::temp_directory_path() / "gsplat_resume_parity_test.gsckpt";
+  std::error_code ec;
+  std::filesystem::remove(ckpt_path, ec);
+  ASSERT_TRUE(save_checkpoint(ckpt_path, 3, cfg, OrientedCropBox{},
+                              trainer_a.model(), trainer_a.skybox(),
+                              trainer_a.stream(), &opt_snap, &app_snap).has_value());
+
+  auto loaded = load_checkpoint(ckpt_path);
+  std::filesystem::remove(ckpt_path, ec);
+  ASSERT_TRUE(loaded.has_value()) << loaded.error();
+  EXPECT_TRUE(loaded->has_optimizer_state);
+  EXPECT_TRUE(loaded->has_appearance_state);
+
+  Trainer trainer_b;
+  ASSERT_TRUE(trainer_b.init(cfg, loaded->cropbox, frames, std::move(loaded->model),
+                             loaded->skybox.locked_closed_black));
+  ASSERT_TRUE(trainer_b.restore_from_checkpoint(*loaded).has_value());
+  EXPECT_EQ(trainer_b.start_iteration(), 3);
+
+  for (int it = trainer_b.start_iteration(); it < 6; ++it) {
+    auto r = trainer_b.step_frame(it, uint32_t(it % 2), batch);
+    ASSERT_TRUE(r.has_value()) << r.error();
+    EXPECT_TRUE(std::isfinite(r->total_loss));
+  }
+  GSPLAT_CUDA_CHECK(cudaStreamSynchronize(trainer_b.stream()));
+
+  std::vector<float> base_means, resumed_means, base_sh0, resumed_sh0;
+  base_trainer.model().means.download(base_means);
+  trainer_b.model().means.download(resumed_means);
+  base_trainer.model().sh0.download(base_sh0);
+  trainer_b.model().sh0.download(resumed_sh0);
+  ASSERT_EQ(base_means.size(), resumed_means.size());
+  for (size_t i = 0; i < base_means.size(); ++i) {
+    EXPECT_NEAR(base_means[i], resumed_means[i], 1e-4f);
+  }
+  for (size_t i = 0; i < base_sh0.size(); ++i) {
+    EXPECT_NEAR(base_sh0[i], resumed_sh0[i], 1e-4f);
+  }
 }
 
 }  // namespace

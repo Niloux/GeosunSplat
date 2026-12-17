@@ -152,7 +152,9 @@ bool write_zip_store(const std::filesystem::path& path,
   {
     std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
     if (!ofs) {
-      out_error = "Failed to open temp SOG archive: " + tmp.string();
+      const auto u8 = tmp.u8string();
+      out_error = "Failed to open temp SOG archive: " +
+                  std::string(reinterpret_cast<const char*>(u8.data()), u8.size());
       return false;
     }
     ofs.write(reinterpret_cast<const char*>(archive.data()),
@@ -187,7 +189,9 @@ bool read_zip_store(const std::filesystem::path& path,
                     std::string& out_error) {
   std::ifstream ifs(path, std::ios::binary | std::ios::ate);
   if (!ifs) {
-    out_error = "Failed to open SOG file: " + path.string();
+    const auto u8 = path.u8string();
+    out_error = "Failed to open SOG file: " +
+                std::string(reinterpret_cast<const char*>(u8.data()), u8.size());
     return false;
   }
   const std::streamoff sz = ifs.tellg();

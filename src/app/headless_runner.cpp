@@ -10,6 +10,7 @@
 #include "io/checkpoint_io.hpp"
 #include "io/frame_prefetcher.hpp"
 #include "io/ply_io.hpp"
+#include "io/scene_policy.hpp"
 #include "io/sog_io.hpp"
 #include "model/gaussian_model.hpp"
 #include "product_identity.hpp"
@@ -99,6 +100,45 @@ bool has_extension_ci(const std::filesystem::path& p, std::string_view ext) {
   return s == ext;
 }
 
+#ifndef GSPLAT_DELIVERY_MODE
+Status write_resumable_checkpoint_atomic(const std::filesystem::path& dst_path,
+                                         int iteration,
+                                         const TrainConfig& cfg,
+                                         const OrientedCropBox& cropbox,
+                                         const Trainer& trainer) {
+  std::error_code ec;
+  if (const auto parent = dst_path.parent_path(); !parent.empty()) {
+    std::filesystem::create_directories(parent, ec);
+    if (ec) {
+      return make_error("Failed to create checkpoint directory: " + path_to_utf8(parent));
+    }
+  }
+  const cudaStream_t s = trainer.stream();
+  if (s != nullptr) {
+    GSPLAT_CUDA_CHECK(cudaStreamSynchronize(s));
+  }
+  OptimizerStateSnapshot opt_snap;
+  AppearanceStateSnapshot app_snap;
+  trainer.export_checkpoint_states(opt_snap, app_snap, s);
+
+  std::filesystem::path tmp_path = dst_path;
+  tmp_path += ".tmp";
+  if (auto st = save_checkpoint(tmp_path, iteration, cfg, cropbox,
+                                trainer.model(), trainer.skybox(), s,
+                                &opt_snap, &app_snap);
+      !st) {
+    std::filesystem::remove(tmp_path, ec);
+    return st;
+  }
+  std::filesystem::rename(tmp_path, dst_path, ec);
+  if (ec) {
+    std::filesystem::remove(tmp_path, ec);
+    return make_error("Failed to finalize checkpoint file: " + path_to_utf8(dst_path));
+  }
+  return {};
+}
+#endif
+
 }  // namespace
 
 int run_headless_training(const ParsedCli& cli, int min_sm) {
@@ -155,6 +195,13 @@ int run_headless_training(const ParsedCli& cli, int min_sm) {
     return coordinator.interrupted_exit_code();
   }
 
+#ifdef GSPLAT_DELIVERY_MODE
+  log::delivery("Scene loaded ({} views, {} iterations, max_cap={})",
+                loaded.dataset.frames.size(),
+                loaded.config.iterations,
+                loaded.config.max_cap);
+#endif
+
   log::info("Scene policy: views={} (train_eval_every={}, eval_all={}), iters={}, max_cap={}, resize={}x, skybox={}, cropbox={}",
             loaded.dataset.frames.size(),
             loaded.config.test_every,
@@ -165,10 +212,34 @@ int run_headless_training(const ParsedCli& cli, int min_sm) {
             (loaded.config.use_skybox && !loaded.locked_closed_black) ? "active" : "closed",
             loaded.cropbox.enabled ? "on" : "off");
 
+  std::optional<CheckpointData> resume_ckpt;
   GaussianModel initial_model;
-  initial_model.init_from_points(
-      loaded.dataset.points_xyz, loaded.dataset.points_rgb,
-      loaded.config.sb_lobes, 0.50f);
+  bool init_locked_closed_black = loaded.locked_closed_black;
+  if (!cli.checkpoint_path.empty()) {
+    auto ckpt_res = load_checkpoint(cli.checkpoint_path);
+    if (!ckpt_res) {
+      log::error("Failed to load resume checkpoint '{}': {}",
+                 path_to_utf8(cli.checkpoint_path), ckpt_res.error());
+      progress.emit({{"type", "failed"}, {"stage", "loading"}, {"error", ckpt_res.error()}});
+      log::flush();
+      return 1;
+    }
+    if (ckpt_res->model.empty()) {
+      const std::string err = "Resume checkpoint contains zero gaussians: " +
+                              path_to_utf8(cli.checkpoint_path);
+      log::error("{}", err);
+      progress.emit({{"type", "failed"}, {"stage", "loading"}, {"error", err}});
+      log::flush();
+      return 1;
+    }
+    init_locked_closed_black = ckpt_res->skybox.locked_closed_black;
+    initial_model = std::move(ckpt_res->model);
+    resume_ckpt = std::move(*ckpt_res);
+  } else {
+    initial_model.init_from_points(
+        loaded.dataset.points_xyz, loaded.dataset.points_rgb,
+        loaded.config.sb_lobes, 0.50f);
+  }
 
   FramePrefetcher prefetcher;
   PrefetcherOptions pf_opts{};
@@ -184,7 +255,7 @@ int run_headless_training(const ParsedCli& cli, int min_sm) {
 
   Trainer trainer;
   if (auto st = trainer.init(loaded.config, loaded.cropbox, std::move(loaded.dataset.frames),
-                             std::move(initial_model), loaded.locked_closed_black);
+                             std::move(initial_model), init_locked_closed_black);
       !st) {
     log::error("Failed to initialize trainer: {}", st.error());
     progress.emit({{"type", "failed"}, {"stage", "loading"}, {"error", st.error()}});
@@ -193,11 +264,30 @@ int run_headless_training(const ParsedCli& cli, int min_sm) {
     return 1;
   }
 
+  if (resume_ckpt.has_value()) {
+    if (auto st = trainer.restore_from_checkpoint(*resume_ckpt); !st) {
+      log::error("Failed to restore checkpoint state: {}", st.error());
+      progress.emit({{"type", "failed"}, {"stage", "loading"}, {"error", st.error()}});
+      prefetcher.close();
+      log::flush();
+      return 1;
+    }
+    log::info("Resuming from checkpoint '{}': iter {}/{}, {} splats, optimizer={}, appearance={}",
+              path_to_utf8(cli.checkpoint_path),
+              trainer.start_iteration(),
+              loaded.config.iterations,
+              trainer.model().active_count(),
+              resume_ckpt->has_optimizer_state ? "restored" : "fresh",
+              resume_ckpt->has_appearance_state ? "restored" : "fresh");
+    resume_ckpt.reset();
+  }
+
+  const int start_iter = trainer.start_iteration();
   if (coordinator.interrupted()) {
     progress.emit({
         {"type", "cancelled"},
         {"stage", "loading"},
-        {"current_iteration", 0},
+        {"current_iteration", start_iter},
         {"total_iterations", loaded.config.iterations},
     });
     prefetcher.close();
@@ -209,7 +299,7 @@ int run_headless_training(const ParsedCli& cli, int min_sm) {
   progress.emit({
       {"type", "stage"},
       {"stage", "training"},
-      {"current_iteration", 0},
+      {"current_iteration", start_iter},
       {"total_iterations", total_iters},
   });
 #ifdef GSPLAT_DELIVERY_MODE
@@ -217,8 +307,14 @@ int run_headless_training(const ParsedCli& cli, int min_sm) {
 #endif
 
   const auto train_start = std::chrono::steady_clock::now();
-  std::atomic<int> completed_iters{0};
-  std::atomic<int> last_logged_bucket{-1};
+  std::atomic<int> completed_iters{start_iter};
+  const int initial_bucket =
+      (total_iters > 0 && start_iter > 0)
+          ? (std::clamp(static_cast<int>((static_cast<long long>(start_iter) * 100LL) / total_iters),
+                        0, 100) /
+             10)
+          : -1;
+  std::atomic<int> last_logged_bucket{initial_bucket};
   std::atomic<bool> nan_detected{false};
   std::string nan_error;
   float last_loss = 0.0f;
@@ -259,6 +355,21 @@ int run_headless_training(const ParsedCli& cli, int min_sm) {
 #endif
       }
     }
+
+#ifndef GSPLAT_DELIVERY_MODE
+    if (cli.checkpoint_every > 0 && (cur % cli.checkpoint_every == 0) && cur < total_iters) {
+      const std::filesystem::path periodic_ckpt =
+          !cli.save_checkpoint_path.empty() ? cli.save_checkpoint_path
+                                            : (cli.output_path / "checkpoint.gsckpt");
+      if (auto st = write_resumable_checkpoint_atomic(
+              periodic_ckpt, cur, loaded.config, loaded.cropbox, trainer);
+          !st) {
+        log::warn("Periodic checkpoint save failed at iter {}: {}", cur, st.error());
+      } else {
+        log::info("Saved checkpoint at iter {} -> {}", cur, path_to_utf8(periodic_ckpt));
+      }
+    }
+#endif
   };
 
   if (cli.enable_eval) {
@@ -281,7 +392,7 @@ int run_headless_training(const ParsedCli& cli, int min_sm) {
 
   const int eval_interval = cli.enable_eval ? cli.eval_interval : 0;
   auto run_res = trainer.run(prefetcher, callbacks, eval_interval, nullptr, cli.enable_eval);
-  [[maybe_unused]] const double train_seconds = std::chrono::duration<double>(
+  const double train_seconds = std::chrono::duration<double>(
       std::chrono::steady_clock::now() - train_start).count();
 
   if (nan_detected.load(std::memory_order_acquire)) {
@@ -404,6 +515,21 @@ int run_headless_training(const ParsedCli& cli, int min_sm) {
   }
 
 #ifndef GSPLAT_DELIVERY_MODE
+  if (!cli.save_checkpoint_path.empty()) {
+    if (auto ckpt_st = write_resumable_checkpoint_atomic(
+            cli.save_checkpoint_path, final_iters, loaded.config, loaded.cropbox, trainer);
+        !ckpt_st) {
+      log::error("Checkpoint save failed ({}): {}",
+                 path_to_utf8(cli.save_checkpoint_path), ckpt_st.error());
+      progress.emit({{"type", "failed"}, {"stage", "exporting"}, {"error", ckpt_st.error()}});
+      prefetcher.close();
+      log::flush();
+      return 1;
+    }
+    log::info("Saved final checkpoint ({} iters) -> {}",
+              final_iters, path_to_utf8(cli.save_checkpoint_path));
+  }
+
   if (cli.enable_eval) {
     nlohmann::json ev_json = {
         {"iterations", final_iters},
@@ -433,7 +559,8 @@ int run_headless_training(const ParsedCli& cli, int min_sm) {
   });
 
 #ifdef GSPLAT_DELIVERY_MODE
-  log::delivery("Training completed ({} iterations, {} gaussians)", final_iters, fg_count);
+  log::delivery("Training completed ({} iterations, {} gaussians, {:.1f}s)",
+                final_iters, fg_count, train_seconds);
 #else
   log::info("Completed {} iterations in {:.2f}s ({} active gaussians)",
             final_iters, train_seconds, fg_count);
@@ -522,12 +649,12 @@ int run_headless_eval_only(const ParsedCli& cli, int min_sm) {
   double sum_psnr = 0.0, sum_ssim = 0.0, sum_l1 = 0.0;
   int count = 0;
 
+  const std::vector<uint8_t> is_eval =
+      compute_eval_split_mask(loaded.dataset.frames, loaded.config.test_every, loaded.config.eval_all);
+
   for (size_t i = 0; i < loaded.dataset.frames.size(); ++i) {
     const auto& meta = loaded.dataset.frames[i];
-    const bool is_test =
-        (!loaded.config.eval_all && loaded.config.test_every > 1 &&
-         (meta.uid % static_cast<uint32_t>(loaded.config.test_every) == 0u));
-    if (!loaded.config.eval_all && loaded.config.test_every > 1 && !is_test) {
+    if (!loaded.config.eval_all && loaded.config.test_every > 1 && !is_eval[i]) {
       continue;
     }
 
@@ -541,7 +668,7 @@ int run_headless_eval_only(const ParsedCli& cli, int min_sm) {
     const EvalViewMetrics m = evaluator.evaluate_view(
         meta, batch, model,
         (loaded.config.use_skybox && !skybox.locked_closed_black) ? &skybox : nullptr,
-        loaded.config.use_mask, arena);
+        loaded.config.use_mask, arena, nullptr, nullptr, false, loaded.config.sb_min_beta);
     sum_psnr += m.psnr;
     sum_ssim += m.ssim;
     sum_l1 += m.l1;

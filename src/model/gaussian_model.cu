@@ -496,6 +496,7 @@ __global__ void skybox_adam_step_kernel(float* coeffs,
   const int idx = threadIdx.x;
   if (idx >= 48) return;
   const float g = grads[idx];
+  if (!isfinite(g)) return;
   const float m = beta1 * exp_avg[idx] + (1.0f - beta1) * g;
   const float v = beta2 * exp_avg_sq[idx] + (1.0f - beta2) * g * g;
   exp_avg[idx] = m;

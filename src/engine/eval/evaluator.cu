@@ -291,7 +291,8 @@ EvalViewMetrics DiffuseEvaluator::evaluate_view(
     PhaseArena& arena,
     cudaStream_t stream,
     const EvalAppearanceOverride* ppisp_override,
-    bool strip_sb) {
+    bool strip_sb,
+    float sb_min_beta) {
   EvalViewMetrics res{};
   res.uid = meta.uid;
   res.width = batch.width;
@@ -330,7 +331,7 @@ EvalViewMetrics DiffuseEvaluator::evaluate_view(
   gpod.sh0 = model.sh0.data();
   gpod.sb_lobes = strip_sb ? nullptr : model.sb_lobes.data();
   gpod.num_sb_lobes = strip_sb ? 0 : model.num_sb_lobes;
-  gpod.sb_min_beta = 0.25f;
+  gpod.sb_min_beta = sb_min_beta;
   gpod.free_mask = model.free_mask.data();
   gpod.mip_filter = false;
 

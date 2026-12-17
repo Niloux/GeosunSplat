@@ -208,7 +208,6 @@ __global__ void l1_and_error_map_kernel(
     float thin_structure_weight,
     float solid_hole_boost,
     const float* __restrict__ pred_rgb,
-    const float* __restrict__ spatially_lit_rgb,
     const float* __restrict__ gt_rgb,
     const float* __restrict__ roi_weights,
     const float* __restrict__ solid_hole_map,
@@ -274,12 +273,12 @@ __global__ void l1_and_error_map_kernel(
       local_l1 += w_eff * (denom - 1e-4f);
       v_pred_rgb[c * hw + idx] += w_eff * (diff / denom);
 
-      if (pixel_error_map && spatially_lit_rgb && x > 0 && x + 1 < W && y > 0 && y + 1 < H) {
-        float lap = fabsf(4.0f * spatially_lit_rgb[c * hw + idx] -
-                          spatially_lit_rgb[c * hw + (y * W + x - 1)] -
-                          spatially_lit_rgb[c * hw + (y * W + x + 1)] -
-                          spatially_lit_rgb[c * hw + ((y - 1) * W + x)] -
-                          spatially_lit_rgb[c * hw + ((y + 1) * W + x)]);
+      if (pixel_error_map && x > 0 && x + 1 < W && y > 0 && y + 1 < H) {
+        float lap = fabsf(4.0f * pred_rgb[c * hw + idx] -
+                          pred_rgb[c * hw + (y * W + x - 1)] -
+                          pred_rgb[c * hw + (y * W + x + 1)] -
+                          pred_rgb[c * hw + ((y - 1) * W + x)] -
+                          pred_rgb[c * hw + ((y + 1) * W + x)]);
         lit_contrast += lap;
       }
     }
@@ -762,145 +761,6 @@ __global__ void ssim_backward_gather_kernel(
   }
 }
 
-__global__ void color_variance_loss_kernel(
-    int W, int H,
-    float weight,
-    const float* __restrict__ pred_rgb,
-    const float* __restrict__ gt_rgb,
-    const float* __restrict__ roi_weights,
-    const float* __restrict__ valid_count_dev,
-    float* __restrict__ v_pred_rgb,
-    float* __restrict__ scalar_accum) {
-  constexpr int kTileIn = 20;   // [-2 .. 17]
-  constexpr int kTileMid = 18;  // [-1 .. 16] patch centers
-
-  __shared__ float s_pred[kTileIn][kTileIn];
-  __shared__ float s_gt[kTileIn][kTileIn];
-  __shared__ float s_roi[kTileIn][kTileIn];
-  __shared__ float s_scale[kTileMid][kTileMid];
-  __shared__ float s_mp[kTileMid][kTileMid];
-  __shared__ float s_loss[kTileMid][kTileMid];
-  __shared__ float s_cvar[256];
-
-  const int c = blockIdx.z;
-  const int bx = blockIdx.x * 16;
-  const int by = blockIdx.y * 16;
-  const int tid = threadIdx.y * 16 + threadIdx.x;
-  const int hw = W * H;
-  const float norm_pix = valid_count_dev ? fmaxf(*valid_count_dev, 1.0f) : float(hw);
-  const float inv_norm = 1.0f / (3.0f * norm_pix);
-
-  for (int i = tid; i < kTileIn * kTileIn; i += 256) {
-    const int iy = i / kTileIn;
-    const int ix = i % kTileIn;
-    const int gx = bx + ix - 2;
-    const int gy = by + iy - 2;
-    if (gx >= 0 && gx < W && gy >= 0 && gy < H) {
-      const int idx = gy * W + gx;
-      s_pred[iy][ix] = pred_rgb[c * hw + idx];
-      s_gt[iy][ix] = gt_rgb[c * hw + idx];
-      s_roi[iy][ix] = roi_weights[idx];
-    } else {
-      s_pred[iy][ix] = 0.0f;
-      s_gt[iy][ix] = 0.0f;
-      s_roi[iy][ix] = 0.0f;
-    }
-  }
-  __syncthreads();
-
-  for (int i = tid; i < kTileMid * kTileMid; i += 256) {
-    const int py_l = i / kTileMid;
-    const int px_l = i % kTileMid;
-    const int px = bx + px_l - 1;
-    const int py = by + py_l - 1;
-
-    float scale_v = 0.0f;
-    float mp_v = 0.0f;
-    float loss_v = 0.0f;
-    if (px > 0 && px < W - 1 && py > 0 && py < H - 1) {
-      const int cy = py_l + 1;
-      const int cx = px_l + 1;
-      bool valid = true;
-      for (int oy = -1; oy <= 1 && valid; ++oy) {
-        for (int ox = -1; ox <= 1; ++ox) {
-          if (s_roi[cy + oy][cx + ox] <= 0.0f) {
-            valid = false;
-            break;
-          }
-        }
-      }
-      if (valid) {
-        float mp = 0.0f, mg = 0.0f;
-        for (int oy = -1; oy <= 1; ++oy) {
-          for (int ox = -1; ox <= 1; ++ox) {
-            mp += s_pred[cy + oy][cx + ox];
-            mg += s_gt[cy + oy][cx + ox];
-          }
-        }
-        mp /= 9.0f;
-        mg /= 9.0f;
-        float vp = 0.0f, vg = 0.0f;
-        for (int oy = -1; oy <= 1; ++oy) {
-          for (int ox = -1; ox <= 1; ++ox) {
-            const float dp = s_pred[cy + oy][cx + ox] - mp;
-            const float dg = s_gt[cy + oy][cx + ox] - mg;
-            vp += dp * dp;
-            vg += dg * dg;
-          }
-        }
-        vp /= 9.0f;
-        vg /= 9.0f;
-        const float deficit = fmaxf(0.0f, vg - vp);
-        if (deficit > 0.0f) {
-          const float w_eff = weight * s_roi[cy][cx] * inv_norm;
-          loss_v = w_eff * deficit * deficit;
-          scale_v = w_eff * (-2.0f * deficit) * (2.0f / 9.0f);
-          mp_v = mp;
-        }
-      }
-    }
-    s_scale[py_l][px_l] = scale_v;
-    s_mp[py_l][px_l] = mp_v;
-    s_loss[py_l][px_l] = loss_v;
-  }
-  __syncthreads();
-
-  const int x = bx + threadIdx.x;
-  const int y = by + threadIdx.y;
-  float local_loss = 0.0f;
-  if (x < W && y < H) {
-    const int cy_l = threadIdx.y + 1;
-    const int cx_l = threadIdx.x + 1;
-    local_loss = s_loss[cy_l][cx_l];
-    const float p_xy = s_pred[threadIdx.y + 2][threadIdx.x + 2];
-
-    float acc_g = 0.0f;
-#pragma unroll
-    for (int py_l = cy_l - 1; py_l <= cy_l + 1; ++py_l) {
-#pragma unroll
-      for (int px_l = cx_l - 1; px_l <= cx_l + 1; ++px_l) {
-        const float sc = s_scale[py_l][px_l];
-        if (sc != 0.0f) {
-          acc_g += sc * (p_xy - s_mp[py_l][px_l]);
-        }
-      }
-    }
-    v_pred_rgb[c * hw + (y * W + x)] += acc_g;
-  }
-
-  if (scalar_accum) {
-    s_cvar[tid] = local_loss;
-    __syncthreads();
-    for (int stride = 128; stride > 0; stride >>= 1) {
-      if (tid < stride) s_cvar[tid] += s_cvar[tid + stride];
-      __syncthreads();
-    }
-    if (tid == 0 && s_cvar[0] != 0.0f) {
-      atomicAdd(&scalar_accum[4], s_cvar[0]);
-    }
-  }
-}
-
 }  // namespace
 
 void PhotometricLossRunner::compute(
@@ -920,7 +780,7 @@ void PhotometricLossRunner::compute(
 
   const bool record_scalars = cfg.download_scalars || (cfg.async_scalar_dst != nullptr);
   if (record_scalars) {
-    scalar_accum_.resize(5, stream);
+    scalar_accum_.resize(4, stream);
     scalar_accum_.zero(stream);
   }
   float* scalar_ptr = record_scalars ? scalar_accum_.data() : nullptr;
@@ -951,7 +811,7 @@ void PhotometricLossRunner::compute(
   l1_and_error_map_kernel<<<grid, block, 0, stream>>>(
       in.width, in.height,
       l1_weight, cfg.thin_structure_weight, cfg.solid_hole_boost,
-      in.corrected_rgb, in.corrected_rgb, in.gt_rgb,
+      in.corrected_rgb, in.gt_rgb,
       roi_weights_.data(), solid_hole_map_.data(), valid_count_dev_.data(),
       out.v_corrected_rgb, out.pixel_error_map, scalar_ptr);
 
@@ -990,33 +850,23 @@ void PhotometricLossRunner::compute(
         d_app_mux, d_cs_mux, d_ex2, d_exy, out.v_corrected_rgb, v_lit_rgb);
   }
 
-  if (cfg.color_variance_weight > 0.0f && in.iter >= cfg.color_variance_warmup) {
-    dim3 cvar_grid((in.width + 15) / 16, (in.height + 15) / 16, 3);
-    color_variance_loss_kernel<<<cvar_grid, block, 0, stream>>>(
-        in.width, in.height,
-        cfg.color_variance_weight,
-        in.corrected_rgb, in.gt_rgb, roi_weights_.data(), valid_count_dev_.data(),
-        out.v_corrected_rgb, scalar_ptr);
-  }
-
   GSPLAT_CUDA_CHECK(cudaGetLastError());
 
   if (cfg.async_scalar_dst != nullptr) {
     GSPLAT_CUDA_CHECK(cudaMemcpyAsync(
-        cfg.async_scalar_dst, scalar_accum_.data(), 5 * sizeof(float),
+        cfg.async_scalar_dst, scalar_accum_.data(), 4 * sizeof(float),
         cudaMemcpyDeviceToHost, stream));
   } else if (cfg.download_scalars) {
-    h_scalars_.resize(5);
+    h_scalars_.resize(4);
     GSPLAT_CUDA_CHECK(cudaMemcpyAsync(
-        h_scalars_.data(), scalar_accum_.data(), 5 * sizeof(float),
+        h_scalars_.data(), scalar_accum_.data(), 4 * sizeof(float),
         cudaMemcpyDeviceToHost, stream));
     GSPLAT_CUDA_CHECK(cudaStreamSynchronize(stream));
     out.l1_loss = h_scalars_.data()[0];
     out.ssim_loss = h_scalars_.data()[1];
     out.grad_loss = h_scalars_.data()[2];
     out.mask_loss = h_scalars_.data()[3];
-    out.color_var_loss = h_scalars_.data()[4];
-    out.total_loss = out.l1_loss + out.ssim_loss + out.grad_loss + out.mask_loss + out.color_var_loss;
+    out.total_loss = out.l1_loss + out.ssim_loss + out.grad_loss + out.mask_loss;
   }
 }
 

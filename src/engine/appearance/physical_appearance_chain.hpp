@@ -2,6 +2,7 @@
 #pragma once
 
 #include "base/gpu_buffer.hpp"
+#include "io/checkpoint_state.hpp"
 
 #include <cuda_runtime.h>
 #include <cstdint>
@@ -206,6 +207,9 @@ class PhysicalAppearanceChain {
   void download_light_grids(std::vector<float>& out, cudaStream_t stream = nullptr) const;
   void download_bilateral_grids(std::vector<float>& out, cudaStream_t stream = nullptr) const;
   void download_glare_grids(std::vector<float>& out, cudaStream_t stream = nullptr) const;
+
+  void export_state(AppearanceStateSnapshot& out, cudaStream_t stream = nullptr) const;
+  bool import_state(const AppearanceStateSnapshot& in, cudaStream_t stream = nullptr);
 
  private:
   AppearanceConfig cfg_{};

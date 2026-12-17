@@ -48,7 +48,6 @@ void rescaleSchedule(TrainConfig& cfg, int old_iters, int new_iters) {
   scale_step(cfg.refine_every, 10);
   scale_step(cfg.sb_start_iter, 10);
   scale_step(cfg.exposure_grid_start_iter, 10);
-  scale_step(cfg.color_variance_warmup, 50);
 }
 
 bool matchFilter(
@@ -123,6 +122,7 @@ void drawPropertyControl(
 
 void ParamsPanel::drawTrainingParams(
     TrainConfig& cfg,
+    const TrainConfig& defaults,
     RenderSettings& render_settings,
     bool lock_training_params,
     bool needs_dataset_reload,
@@ -130,7 +130,6 @@ void ParamsPanel::drawTrainingParams(
     float dpi_scale,
     const ParamsPanelCallbacks& callbacks,
     bool& nav_dirty_out) {
-  const TrainConfig defaults{};
   const ImGuiStyle& st = ImGui::GetStyle();
   const float avail_w = ImGui::GetContentRegionAvail().x;
   const float only_mod_w = std::max(46.0f * dpi_scale, ImGui::CalcTextSize("仅改").x + st.FramePadding.x * 2.0f);
@@ -184,7 +183,7 @@ void ParamsPanel::drawTrainingParams(
     ImGui::TextColored(theme::colors::kWarning, "训练进行中：结构参数已锁定，停止或重置后可修改。");
   }
   if (needs_dataset_reload) {
-    ImGui::TextColored(theme::colors::kWarning, "分辨率或评估划分已更改，下次启动或重载数据集时生效。");
+    ImGui::TextColored(theme::colors::kWarning, "分辨率或评估划分已更改，下次开始训练时生效。");
   }
 
   const std::string_view query(search_buf_);
@@ -286,7 +285,7 @@ void ParamsPanel::drawTrainingParams(
       }
       const bool rf_mod = (cfg.resize_factor != defaults.resize_factor);
       if (matchFilter("图像缩放因子 resize_factor", "--resize-factor", query, only_modified_, rf_mod)) {
-        drawPropertyLabel("图像缩放因子", "训练图像下采样倍率（修改后需重载数据集）。", rf_mod, dpi_scale);
+        drawPropertyLabel("图像缩放因子", "训练图像下采样倍率（修改后下次开始训练时生效）。", rf_mod, dpi_scale);
         drawPropertyControl(
             "resize_factor", rf_mod, lock_training_params, true,
             [&]() {
@@ -416,8 +415,6 @@ void ParamsPanel::drawTrainingParams(
       floatModified(cfg.lambda_dssim, defaults.lambda_dssim) +
       floatModified(cfg.gradient_loss_weight, defaults.gradient_loss_weight) +
       floatModified(cfg.thin_structure_weight, defaults.thin_structure_weight) +
-      floatModified(cfg.color_variance_weight, defaults.color_variance_weight) +
-      (cfg.color_variance_warmup != defaults.color_variance_warmup) +
       (cfg.use_mask != defaults.use_mask) + (cfg.use_depth_loss != defaults.use_depth_loss) +
       floatModified(cfg.depth_loss_weight, defaults.depth_loss_weight) +
       (cfg.use_normal_loss != defaults.use_normal_loss) +
@@ -429,8 +426,6 @@ void ParamsPanel::drawTrainingParams(
       float_row("D-SSIM 权重", "--lambda-dssim", cfg.lambda_dssim, defaults.lambda_dssim, 0.0f, 1.0f, 0.01f, "%.3f", "结构相似性损失混合比例。");
       float_row("Sobel 梯度权重", "--gradient-loss-weight", cfg.gradient_loss_weight, defaults.gradient_loss_weight, 0.0f, 50.0f, 0.05f, "%.3f", "边缘空间梯度残差损失权重。");
       float_row("细结构增强权重", "--thin-structure-weight", cfg.thin_structure_weight, defaults.thin_structure_weight, 0.0f, 50.0f, 0.05f, "%.3f", "线缆/细杆等脊线特征加强权重。");
-      float_row("颜色方差权重", "--color-variance-weight", cfg.color_variance_weight, defaults.color_variance_weight, 0.0f, 10.0f, 0.005f, "%.4f", "局部色差方差抑制权重。");
-      int_row("方差预热步数", "--color-variance-warmup", cfg.color_variance_warmup, defaults.color_variance_warmup, 0, 500000, 50.0f, "颜色方差正则生效前预热步数。");
       bool_row("4-Band 语义掩码", "--use-mask", cfg.use_mask, defaults.use_mask, "启用 Ignore/Sky/Transition/Solid 四段掩码。");
       bool_row("启用深度监督", "--use-depth-loss", cfg.use_depth_loss, defaults.use_depth_loss, "启用激光雷达度量深度 Huber 监督。");
       float_row("深度损失权重", "--depth-loss-weight", cfg.depth_loss_weight, defaults.depth_loss_weight, 0.0f, 100.0f, 0.05f, "%.3f", "度量深度 Huber 损失权重。");

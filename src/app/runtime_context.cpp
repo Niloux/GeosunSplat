@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <format>
+#include <unordered_set>
 
 namespace geosun::splat::app {
 namespace {
@@ -120,8 +121,6 @@ void apply_iteration_schedule_scale(TrainConfig& cfg,
   cfg.sb_start_iter = std::min(cfg.iterations, scale_step(cfg.sb_start_iter, ratio, 1));
   cfg.exposure_grid_start_iter =
       std::min(cfg.iterations, scale_step(cfg.exposure_grid_start_iter, ratio, 1));
-  cfg.color_variance_warmup =
-      std::min(cfg.iterations, scale_step(cfg.color_variance_warmup, ratio, 1));
 }
 
 Result<LoadedSceneBundle> load_scene_bundle_and_dataset(
@@ -136,18 +135,22 @@ Result<LoadedSceneBundle> load_scene_bundle_and_dataset(
   }
 
   TrainConfig base_cfg{};
+  std::unordered_set<std::string> config_explicit_keys;
   if (!config_path.empty()) {
-    auto cfg_res = load_train_config_file(config_path, base_cfg);
+    auto cfg_res = load_train_config_file(config_path, base_cfg, &config_explicit_keys);
     if (!cfg_res) return std::unexpected(cfg_res.error());
     base_cfg = *cfg_res;
   }
 
+  TrainConfig policy_input{};
+  policy_input.eval_all = base_cfg.eval_all;
+  policy_input.test_every = base_cfg.test_every;
   if (overrides.eval_all.has_value()) {
-    base_cfg.eval_all = *overrides.eval_all;
+    policy_input.eval_all = *overrides.eval_all;
   }
   for (const auto& [flag, val] : overrides.raw_config_args) {
     if (flag == "test_every" || flag == "--test-every") {
-      if (auto st = apply_train_config_cli_arg(base_cfg, flag, val); !st) {
+      if (auto st = apply_train_config_cli_arg(policy_input, flag, val); !st) {
         return std::unexpected(st.error());
       }
     }
@@ -167,7 +170,8 @@ Result<LoadedSceneBundle> load_scene_bundle_and_dataset(
     bundle_ptr = &bundle;
 
     ScenePolicyResult pol = derive_scene_policy(
-        bundle, base_cfg, gpu_total_vram_bytes, gpu_free_vram_bytes);
+        bundle, policy_input, gpu_total_vram_bytes, gpu_free_vram_bytes);
+    out.policy_config = pol.config;
     out.config = pol.config;
     out.cropbox = pol.cropbox;
     out.locked_closed_black = pol.locked_closed_black;
@@ -175,10 +179,38 @@ Result<LoadedSceneBundle> load_scene_bundle_and_dataset(
     if (out.has_supervision_pack) {
       out.supervision_pack_path = data_dir / "supervision.pack";
     }
+
+    if (!config_explicit_keys.empty()) {
+      if (config_explicit_keys.contains("iterations")) {
+        apply_iteration_schedule_scale(out.config, out.config.iterations, base_cfg.iterations);
+      }
+#define GSPLAT_INT_FIELD(name, def, cli_flag, min_v, max_v, desc) \
+      if (config_explicit_keys.contains(#name)) out.config.name = base_cfg.name;
+#define GSPLAT_FLOAT_FIELD(name, def, cli_flag, min_v, max_v, desc) \
+      if (config_explicit_keys.contains(#name)) out.config.name = base_cfg.name;
+#define GSPLAT_BOOL_FIELD(name, def, cli_flag, desc) \
+      if (config_explicit_keys.contains(#name)) out.config.name = base_cfg.name;
+#include "model/train_config.def"
+
+      // Keep modality safety gates when the scene bundle physically lacks those channels.
+      if (!pol.has_masks) out.config.use_mask = false;
+      if (!pol.has_depths) out.config.use_depth_loss = false;
+      if (!pol.has_normals) out.config.use_normal_loss = false;
+      if (!pol.cropbox.enabled) out.config.crop_to_cropbox = false;
+
+      if (config_explicit_keys.contains("max_cap") && !config_explicit_keys.contains("sh0_lr")) {
+        out.config.sh0_lr = compute_policy_sh0_lr(out.config.max_cap);
+      }
+    }
   } else {
 #ifdef GSPLAT_DELIVERY_MODE
     return make_error("Missing required dataset metadata: scene.dat");
 #else
+    out.policy_config = TrainConfig{};
+    out.policy_config.use_mask = false;
+    out.policy_config.use_depth_loss = false;
+    out.policy_config.use_normal_loss = false;
+    out.policy_config.crop_to_cropbox = false;
     out.config = base_cfg;
     out.config.use_mask = false;
     out.config.use_depth_loss = false;
@@ -187,9 +219,17 @@ Result<LoadedSceneBundle> load_scene_bundle_and_dataset(
 #endif
   }
 
+  bool sh0_lr_explicit = config_explicit_keys.contains("sh0_lr");
+  bool max_cap_cli_overridden = false;
   for (const auto& [flag, val] : overrides.raw_config_args) {
     if (auto st = apply_train_config_cli_arg(out.config, flag, val); !st) {
       return std::unexpected(st.error());
+    }
+    if (flag == "sh0_lr" || flag == "--sh0-lr") {
+      sh0_lr_explicit = true;
+    }
+    if (flag == "max_cap" || flag == "--max-cap") {
+      max_cap_cli_overridden = true;
     }
   }
   if (overrides.iterations.has_value()) {
@@ -197,6 +237,10 @@ Result<LoadedSceneBundle> load_scene_bundle_and_dataset(
   }
   if (overrides.max_cap.has_value()) {
     out.config.max_cap = *overrides.max_cap;
+    max_cap_cli_overridden = true;
+  }
+  if (out.has_bundle && max_cap_cli_overridden && !sh0_lr_explicit) {
+    out.config.sh0_lr = compute_policy_sh0_lr(out.config.max_cap);
   }
   if (overrides.resize_factor.has_value()) {
     out.config.resize_factor = *overrides.resize_factor;

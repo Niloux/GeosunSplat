@@ -63,7 +63,7 @@ int main(int argc, char* argv[]) {
 
   const auto log_path = geosun::splat::resolve_log_file_path(
       cli.log_file,
-      cli.output_path_explicit ? cli.output_path : std::filesystem::path{},
+      cli.output_path,
       GSPLAT_LOG_FILENAME);
 #ifdef GSPLAT_DELIVERY_MODE
   constexpr bool delivery_mode = true;

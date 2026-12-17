@@ -69,7 +69,7 @@ target_link_libraries(GeosunSplat PRIVATE
 )
 
 target_compile_definitions(GeosunSplat PRIVATE
-  GSPLAT_MIN_SM=${GSPLAT_RUNTIME_MIN_SM}
+  GSPLAT_MIN_SM=${GSPLAT_MIN_SM}
   $<$<BOOL:${GSPLAT_ENABLE_GUI}>:GSPLAT_ENABLE_GUI=1>
   $<$<PLATFORM_ID:Windows>:NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE>
 )

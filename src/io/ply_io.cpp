@@ -1,6 +1,7 @@
 /* Copyright (c) 2026 Geosun. All rights reserved. */
 
 #include "io/ply_io.hpp"
+#include "base/platform.hpp"
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -37,7 +38,7 @@ Status atomic_write_binary_file(const std::filesystem::path& path,
   {
     std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
     if (!ofs) {
-      return make_error("Failed to create temp PLY file: " + tmp.string());
+      return make_error("Failed to create temp PLY file: " + path_to_utf8(tmp));
     }
     ofs.write(header.data(), static_cast<std::streamsize>(header.size()));
     if (!payload.empty()) {
@@ -46,7 +47,7 @@ Status atomic_write_binary_file(const std::filesystem::path& path,
     }
     ofs.flush();
     if (!ofs) {
-      return make_error("Failed writing PLY payload: " + tmp.string());
+      return make_error("Failed writing PLY payload: " + path_to_utf8(tmp));
     }
   }
 
@@ -193,7 +194,7 @@ Status read_splat_ply(const std::filesystem::path& path,
                       cudaStream_t stream) {
   std::ifstream ifs(path, std::ios::binary);
   if (!ifs) {
-    return make_error("Failed to open PLY file: " + path.string());
+    return make_error("Failed to open PLY file: " + path_to_utf8(path));
   }
 
   bool is_binary_le = false;

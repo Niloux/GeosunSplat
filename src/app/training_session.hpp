@@ -121,7 +121,11 @@ class TrainingSession {
   LoadCompletion consumeCompletedLoad();
   LoadingStatus loadingStatus() const;
   bool isLoading() const;
+  bool isExporting() const;
   bool isTraining() const noexcept;
+  bool hasUnexportedResult() const noexcept {
+    return has_unexported_result_.load(std::memory_order_acquire);
+  }
   bool needsDatasetReload() const noexcept;
 
   bool startTraining(std::string& error_out);
@@ -155,6 +159,7 @@ class TrainingSession {
 
   TrainConfig& config() noexcept { return config_; }
   const TrainConfig& config() const noexcept { return config_; }
+  const TrainConfig& policyDefaults() const noexcept { return policy_defaults_; }
 
   const std::filesystem::path& dataPath() const noexcept { return data_path_; }
   const std::filesystem::path& outputPath() const noexcept { return output_path_; }
@@ -192,6 +197,7 @@ class TrainingSession {
     std::string error;
 
     TrainConfig config;
+    TrainConfig policy_config;
     OrientedCropBox cropbox{};
     bool locked_closed_black = false;
     std::filesystem::path supervision_pack_path;
@@ -218,6 +224,7 @@ class TrainingSession {
   DatasetLoadFingerprint captureFingerprint() const;
   void joinTrainWorker();
   void joinLoadWorker();
+  void joinExportWorker();
   void clearLoadedScene();
   static void countCameras(const std::vector<CameraFrameMeta>& frames,
                            const TrainConfig& cfg,
@@ -230,6 +237,7 @@ class TrainingSession {
 
   bool runtime_ready_ = false;
   TrainConfig config_{};
+  TrainConfig policy_defaults_{};
   OrientedCropBox cropbox_{};
   bool locked_closed_black_ = false;
 
@@ -268,6 +276,7 @@ class TrainingSession {
   std::jthread export_thread_;
   mutable std::mutex export_mutex_;
   ExportStatus export_status_;
+  std::atomic<bool> has_unexported_result_{false};
 
   mutable std::mutex state_mutex_;
   SessionState state_ = SessionState::Idle;

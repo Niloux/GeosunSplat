@@ -1,6 +1,7 @@
 /* Copyright (c) 2026 Geosun. All rights reserved. */
 
 #include "model/train_config.hpp"
+#include "base/platform.hpp"
 
 #include <nlohmann/json.hpp>
 
@@ -68,7 +69,10 @@ std::string train_config_to_json(const TrainConfig& cfg, int indent) {
   return j.dump(indent);
 }
 
-Result<TrainConfig> train_config_from_json(std::string_view json_text, const TrainConfig& base) {
+Result<TrainConfig> train_config_from_json(
+    std::string_view json_text,
+    const TrainConfig& base,
+    std::unordered_set<std::string>* out_explicit_keys) {
   nlohmann::json j;
   try {
     j = nlohmann::json::parse(json_text.begin(), json_text.end());
@@ -80,6 +84,10 @@ Result<TrainConfig> train_config_from_json(std::string_view json_text, const Tra
   }
 
   TrainConfig out = base;
+  std::unordered_set<std::string> explicit_keys;
+  if (out_explicit_keys != nullptr) {
+    explicit_keys.reserve(j.size());
+  }
   for (const auto& [key, val] : j.items()) {
     bool matched = false;
 #define GSPLAT_INT_FIELD(name, def, cli_flag, min_v, max_v, desc)                       \
@@ -120,36 +128,44 @@ Result<TrainConfig> train_config_from_json(std::string_view json_text, const Tra
       (void)matched;
       return make_error("Unknown TrainConfig field: '" + key + "'");
     }
+    if (out_explicit_keys != nullptr) {
+      explicit_keys.insert(key);
+    }
   }
 
   if (auto st = validate_train_config(out); !st) {
     return std::unexpected(st.error());
   }
+  if (out_explicit_keys != nullptr) {
+    *out_explicit_keys = std::move(explicit_keys);
+  }
   return out;
 }
 
-Result<TrainConfig> load_train_config_file(const std::filesystem::path& path,
-                                           const TrainConfig& base) {
+Result<TrainConfig> load_train_config_file(
+    const std::filesystem::path& path,
+    const TrainConfig& base,
+    std::unordered_set<std::string>* out_explicit_keys) {
   std::ifstream ifs(path, std::ios::binary);
   if (!ifs) {
-    return make_error("Failed to open TrainConfig file: " + path.string());
+    return make_error("Failed to open TrainConfig file: " + path_to_utf8(path));
   }
   std::ostringstream oss;
   oss << ifs.rdbuf();
-  return train_config_from_json(oss.str(), base);
+  return train_config_from_json(oss.str(), base, out_explicit_keys);
 }
 
 Status save_train_config_file(const std::filesystem::path& path, const TrainConfig& cfg) {
   if (auto st = validate_train_config(cfg); !st) return st;
   std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
   if (!ofs) {
-    return make_error("Failed to write TrainConfig file: " + path.string());
+    return make_error("Failed to write TrainConfig file: " + path_to_utf8(path));
   }
   const std::string dumped = train_config_to_json(cfg, 2);
   ofs.write(dumped.data(), static_cast<std::streamsize>(dumped.size()));
   ofs.put('\n');
   if (!ofs) {
-    return make_error("I/O error writing TrainConfig file: " + path.string());
+    return make_error("I/O error writing TrainConfig file: " + path_to_utf8(path));
   }
   return {};
 }

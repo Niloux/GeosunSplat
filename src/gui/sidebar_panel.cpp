@@ -170,6 +170,7 @@ void draw_sidebar_panel(
       bool params_nav_dirty = false;
       ctx.params_panel.drawTrainingParams(
           ctx.session.config(),
+          ctx.session.policyDefaults(),
           ctx.render_settings,
           lock_core,
           ctx.session.needsDatasetReload(),
@@ -261,6 +262,8 @@ void draw_sidebar_panel(
       const float rst_w = std::max(60.0f * dpi_scale, theme::iconTextButtonWidth("重置"));
       const float primary_w = std::max(68.0f * dpi_scale, card_w - stop_w - rst_w - ui_style.ItemSpacing.x * 2.0f);
 
+      const bool primary_disabled = exp_st.active && !running;
+      ImGui::BeginDisabled(primary_disabled);
       if (!running) theme::pushPrimaryButtonColors();
       const char* primary_lbl = running ? "暂停" : (paused ? "继续训练" : "开始训练");
       const auto primary_icon = running ? theme::IconType::Pause : theme::IconType::Play;
@@ -272,6 +275,7 @@ void draw_sidebar_panel(
         }
       }
       if (!running) theme::popButtonColors();
+      ImGui::EndDisabled();
 
       ImGui::SameLine();
       ImGui::BeginDisabled(!running && !paused);
@@ -286,7 +290,8 @@ void draw_sidebar_panel(
       ImGui::EndDisabled();
 
       ImGui::SameLine();
-      const bool can_reset = ctx.session.hasTrainer() || ctx.session.hasRenderableContent();
+      const bool can_reset =
+          !exp_st.active && (ctx.session.hasTrainer() || ctx.session.hasRenderableContent());
       ImGui::BeginDisabled(!can_reset);
       if (theme::iconTextButton("重置", theme::IconType::Reset, ImVec2(rst_w, 0.0f))) {
         if (running || paused || st.iteration > 0) {

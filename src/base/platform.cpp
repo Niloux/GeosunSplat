@@ -134,6 +134,11 @@ std::filesystem::path resolve_log_file_path(const std::filesystem::path& explici
     const auto dir = exe / "logs";
     if (is_dir_writable(dir)) return dir / fname;
   }
+  if (const auto local_app_data = env_value("LOCALAPPDATA");
+      local_app_data && !local_app_data->empty()) {
+    const auto dir = utf8_to_path(*local_app_data) / "GeosunSplat" / "logs";
+    if (is_dir_writable(dir)) return dir / fname;
+  }
   return {};
 }
 

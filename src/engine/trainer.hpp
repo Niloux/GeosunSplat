@@ -13,6 +13,7 @@
 #include "engine/losses/photometric_losses.hpp"
 #include "engine/optim/joint_adam_optimizer.hpp"
 #include "engine/raster/raster_api.hpp"
+#include "io/checkpoint_io.hpp"
 #include "io/frame_prefetcher.hpp"
 #include "model/gaussian_model.hpp"
 #include "model/train_config.hpp"
@@ -84,6 +85,13 @@ class Trainer {
   Result<EvalSummary> evaluate(FramePrefetcher& prefetcher,
                                cudaStream_t stream = nullptr);
 
+  void export_checkpoint_states(OptimizerStateSnapshot& opt_out,
+                                AppearanceStateSnapshot& app_out,
+                                cudaStream_t stream = nullptr) const;
+  Status restore_from_checkpoint(const CheckpointData& ckpt,
+                                 cudaStream_t stream = nullptr);
+  int start_iteration() const noexcept { return start_iter_; }
+
   const TrainConfig& config() const noexcept { return cfg_; }
   const OrientedCropBox& cropbox() const noexcept { return cropbox_; }
   const GaussianModel& model() const noexcept { return model_; }
@@ -137,7 +145,6 @@ class Trainer {
   int buf_h_ = 0;
   GpuBuffer<float> raw_rgb_;
   GpuBuffer<float> corrected_rgb_;
-  GpuBuffer<float> spatially_lit_rgb_;
   GpuBuffer<float> alpha_;
   GpuBuffer<float> expected_depth_;
   GpuBuffer<float> median_depth_;
@@ -197,6 +204,7 @@ class Trainer {
   float cached_distortion_loss_ = 0.0f;
   float cached_reg_loss_ = 0.0f;
   float cached_dc_max_rgb_ = 1.0f;
+  int start_iter_ = 0;
 
   // Periodic CUDA event timing (recorded only every 500 iterations)
   cudaStream_t train_stream_ = nullptr;

@@ -7,6 +7,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 
 namespace geosun::splat {
 
@@ -38,10 +39,14 @@ std::span<const ConfigFieldSpec> train_config_specs() noexcept;
 
 Status validate_train_config(const TrainConfig& cfg);
 std::string train_config_to_json(const TrainConfig& cfg, int indent = 2);
-Result<TrainConfig> train_config_from_json(std::string_view json_text,
-                                           const TrainConfig& base = TrainConfig{});
-Result<TrainConfig> load_train_config_file(const std::filesystem::path& path,
-                                           const TrainConfig& base = TrainConfig{});
+Result<TrainConfig> train_config_from_json(
+    std::string_view json_text,
+    const TrainConfig& base = TrainConfig{},
+    std::unordered_set<std::string>* out_explicit_keys = nullptr);
+Result<TrainConfig> load_train_config_file(
+    const std::filesystem::path& path,
+    const TrainConfig& base = TrainConfig{},
+    std::unordered_set<std::string>* out_explicit_keys = nullptr);
 Status save_train_config_file(const std::filesystem::path& path, const TrainConfig& cfg);
 Status apply_train_config_cli_arg(TrainConfig& cfg,
                                   std::string_view key_or_flag,

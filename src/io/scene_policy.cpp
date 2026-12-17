@@ -5,6 +5,7 @@
 #include <cuda_runtime.h>
 #include <algorithm>
 #include <cmath>
+#include <numeric>
 
 namespace geosun::splat {
 
@@ -23,6 +24,34 @@ int scale_step(int step, double factor, int min_val = 1) {
 }
 
 }  // namespace
+
+float compute_policy_sh0_lr(int max_cap) noexcept {
+  return static_cast<float>(
+      0.005 * std::sqrt(1000000.0 / std::max(1000000.0, static_cast<double>(max_cap))));
+}
+
+std::vector<uint8_t> compute_eval_split_mask(const std::vector<CameraFrameMeta>& frames,
+                                             int test_every,
+                                             bool eval_all) {
+  std::vector<uint8_t> is_eval(frames.size(), 0u);
+  if (frames.empty() || eval_all || test_every <= 1) {
+    return is_eval;
+  }
+  std::vector<uint32_t> order(frames.size());
+  std::iota(order.begin(), order.end(), 0u);
+  std::sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) {
+    if (frames[a].image_path != frames[b].image_path) {
+      return frames[a].image_path < frames[b].image_path;
+    }
+    return frames[a].uid < frames[b].uid;
+  });
+  for (size_t rank = 0; rank < order.size(); ++rank) {
+    if (rank % static_cast<size_t>(test_every) == 0u) {
+      is_eval[order[rank]] = 1u;
+    }
+  }
+  return is_eval;
+}
 
 ScenePolicyResult derive_scene_policy(const geosun::SceneBundle& bundle,
                                       const TrainConfig& base_config,
@@ -57,18 +86,25 @@ ScenePolicyResult derive_scene_policy(const geosun::SceneBundle& bundle,
     res.config.sb_start_iter = scale_step(base_config.sb_start_iter, iter_scale, 50);
     res.config.exposure_grid_start_iter =
         scale_step(base_config.exposure_grid_start_iter, iter_scale, 50);
-    res.config.color_variance_warmup =
-        scale_step(base_config.color_variance_warmup, iter_scale, 100);
   }
 
   // Compute max_cap from geometry density, views, and VRAM budget (~280 B/splat incl. Adam + scratch).
-  constexpr size_t kReserveBytes = size_t{2048} << 20;  // Keep ~2 GiB for raster/framebuffers.
+  constexpr size_t kReserveBytes = size_t{2048} << 20;      // Keep ~2 GiB of total VRAM for raster/framebuffers.
+  constexpr size_t kFreeReserveBytes = size_t{1024} << 20;  // Keep ~1 GiB free headroom when other apps hold VRAM.
   constexpr size_t kBytesPerSplat = 280;
   size_t vram_cap = static_cast<size_t>(base_config.max_cap);
-  const size_t usable_vram =
+  const size_t usable_total =
       gpu_total_vram_bytes > kReserveBytes
           ? (gpu_total_vram_bytes - kReserveBytes)
           : (gpu_total_vram_bytes / 2);
+  size_t usable_vram = usable_total;
+  if (gpu_free_vram_bytes > 0) {
+    const size_t usable_free =
+        gpu_free_vram_bytes > kFreeReserveBytes
+            ? (gpu_free_vram_bytes - kFreeReserveBytes)
+            : (gpu_free_vram_bytes / 2);
+    usable_vram = (usable_total > 0) ? std::min(usable_total, usable_free) : usable_free;
+  }
   if (usable_vram > 0) {
     vram_cap = std::max<size_t>(100000, usable_vram / kBytesPerSplat);
   }
@@ -89,27 +125,26 @@ ScenePolicyResult derive_scene_policy(const geosun::SceneBundle& bundle,
       std::clamp<size_t>(std::min({static_cast<size_t>(base_config.max_cap), vram_cap, scene_cap}),
                          1000, 20000000));
   if (std::abs(base_config.sh0_lr - 0.0025f) < 1e-7f) {
-    res.config.sh0_lr = static_cast<float>(
-        0.005 * std::sqrt(1000000.0 / std::max(1000000.0, static_cast<double>(res.config.max_cap))));
+    res.config.sh0_lr = compute_policy_sh0_lr(res.config.max_cap);
   }
 
   // Gate mask, supervision, and skybox from SceneBundle v3 flags.
   const uint32_t f = bundle.flags;
   res.has_masks = (f & geosun::SceneBundle::kFlagHasMasks) != 0;
   const bool has_sup = (f & geosun::SceneBundle::kFlagHasSupervision) != 0;
-  const bool has_depths = has_sup && ((f & geosun::SceneBundle::kFlagHasDepths) != 0);
-  const bool has_normals = has_sup && ((f & geosun::SceneBundle::kFlagHasNormals) != 0);
-  res.has_supervision = has_depths && has_normals;
+  res.has_depths = has_sup && ((f & geosun::SceneBundle::kFlagHasDepths) != 0);
+  res.has_normals = has_sup && ((f & geosun::SceneBundle::kFlagHasNormals) != 0);
+  res.has_supervision = res.has_depths && res.has_normals;
   res.has_supervision_pack = (f & geosun::SceneBundle::kFlagHasSupervisionPack) != 0;
   res.has_rolling_shutter = (f & geosun::SceneBundle::kFlagHasRollingShutter) != 0;
 
   if (!res.has_masks) {
     res.config.use_mask = false;
   }
-  if (!has_depths) {
+  if (!res.has_depths) {
     res.config.use_depth_loss = false;
   }
-  if (!has_normals) {
+  if (!res.has_normals) {
     res.config.use_normal_loss = false;
   }
 

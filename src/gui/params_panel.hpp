@@ -26,6 +26,7 @@ class ParamsPanel {
  public:
   void drawTrainingParams(
       TrainConfig& cfg,
+      const TrainConfig& defaults,
       RenderSettings& render_settings,
       bool lock_training_params,
       bool needs_dataset_reload,

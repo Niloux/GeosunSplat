@@ -4,6 +4,7 @@
 
 #include "base/cuda_check.hpp"
 #include "base/log.hpp"
+#include "io/scene_policy.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -129,25 +130,15 @@ Status Trainer::init(
     cam_centers_xyz.push_back(c[2]);
   }
 
-  std::vector<uint32_t> split_order(frames_.size());
-  std::iota(split_order.begin(), split_order.end(), 0u);
-  std::sort(split_order.begin(), split_order.end(), [&](uint32_t a, uint32_t b) {
-    if (frames_[a].image_path != frames_[b].image_path) {
-      return frames_[a].image_path < frames_[b].image_path;
-    }
-    return frames_[a].uid < frames_[b].uid;
-  });
-  for (size_t rank = 0; rank < split_order.size(); ++rank) {
-    const uint32_t idx = split_order[rank];
-    const bool is_test = (!cfg_.eval_all && cfg_.test_every > 1 && (rank % size_t(cfg_.test_every) == 0u));
-    if (is_test) {
+  const std::vector<uint8_t> is_eval =
+      compute_eval_split_mask(frames_, cfg_.test_every, cfg_.eval_all);
+  for (uint32_t idx = 0; idx < uint32_t(frames_.size()); ++idx) {
+    if (is_eval[idx]) {
       eval_indices_.push_back(idx);
     } else {
       train_indices_.push_back(idx);
     }
   }
-  std::sort(train_indices_.begin(), train_indices_.end());
-  std::sort(eval_indices_.begin(), eval_indices_.end());
   const double up_norm = std::sqrt(up_sum[0] * up_sum[0] + up_sum[1] * up_sum[1] + up_sum[2] * up_sum[2]);
   if (up_norm > 1e-6) {
     sky_up_[0] = float(up_sum[0] / up_norm);
@@ -203,7 +194,7 @@ Status Trainer::init(
 
   ensure_splat_buffers(max_cap, active_stream);
 
-  h_loss_scalars_.resize(12);
+  h_loss_scalars_.resize(11);
   std::memset(h_loss_scalars_.data(), 0, h_loss_scalars_.bytes());
   if (ev_scalars_ready_ == nullptr) {
     GSPLAT_CUDA_CHECK(cudaEventCreateWithFlags(&ev_scalars_ready_, cudaEventDisableTiming));
@@ -215,6 +206,7 @@ Status Trainer::init(
   cached_distortion_loss_ = 0.0f;
   cached_reg_loss_ = 0.0f;
   cached_dc_max_rgb_ = 1.0f;
+  start_iter_ = 0;
 
   if (!events_ready_) {
     GSPLAT_CUDA_CHECK(cudaEventCreate(&ev_start_));
@@ -404,7 +396,6 @@ void Trainer::ensure_frame_buffers(int width, int height, cudaStream_t stream) {
 
   raw_rgb_.resize(3 * hw, stream);
   corrected_rgb_.resize(3 * hw, stream);
-  spatially_lit_rgb_.resize(3 * hw, stream);
   alpha_.resize(hw, stream);
   expected_depth_.resize(hw, stream);
   median_depth_.resize(hw, stream);
@@ -550,11 +541,11 @@ Result<TrainStepMetrics> Trainer::step_frame(
 
   auto harvest_loss_scalars = [&]() {
     const float* s = h_loss_scalars_.data();
-    cached_photo_loss_ = s[0] + s[1] + s[2] + s[3] + s[4];
-    cached_depth_loss_ = s[5] + s[6];
-    cached_normal_loss_ = s[7];
-    cached_distortion_loss_ = s[8];
-    cached_reg_loss_ = s[9] + s[10] + s[11];
+    cached_photo_loss_ = s[0] + s[1] + s[2] + s[3];
+    cached_depth_loss_ = s[4] + s[5];
+    cached_normal_loss_ = s[6];
+    cached_distortion_loss_ = s[7];
+    cached_reg_loss_ = s[8] + s[9] + s[10];
   };
 
   if (scalars_in_flight_) {
@@ -623,7 +614,7 @@ Result<TrainStepMetrics> Trainer::step_frame(
 
   AppearanceForwardOutput app_out{};
   app_out.corrected_rgb = corrected_rgb_.data();
-  app_out.spatially_lit_rgb = spatially_lit_rgb_.data();
+  app_out.spatially_lit_rgb = nullptr;
   appearance_.forward(app_in, app_out, stream);
   if (do_profile) {
     GSPLAT_CUDA_CHECK(cudaEventRecord(ev_app_fwd_, stream));
@@ -639,9 +630,6 @@ Result<TrainStepMetrics> Trainer::step_frame(
   const int grad_start = std::max(100, (2000 * std::max(cfg_.iterations, 1)) / 20000);
   photo_cfg.grad_loss_start_iter = (cfg_.iterations >= 1000) ? grad_start : 0;
   photo_cfg.thin_structure_weight = cfg_.thin_structure_weight;
-  // Image-space 3x3 variance-deficit booster conflicts with master's in-rasterizer ray variance regularizer.
-  photo_cfg.color_variance_weight = 0.0f;
-  photo_cfg.color_variance_warmup = cfg_.color_variance_warmup;
   photo_cfg.use_mask = cfg_.use_mask;
   photo_cfg.crop_to_cropbox = cfg_.crop_to_cropbox;
   photo_cfg.cropbox_loss_weight = cfg_.cropbox_loss_weight;
@@ -656,7 +644,6 @@ Result<TrainStepMetrics> Trainer::step_frame(
   photo_in.camera = cam;
   photo_in.cropbox = cropbox_;
   photo_in.corrected_rgb = corrected_rgb_.data();
-  photo_in.spatially_lit_rgb = spatially_lit_rgb_.data();
   photo_in.gt_rgb = batch.rgb_chw;
   photo_in.bg_rgb = bg_is_image ? bg_rgb_.data() : nullptr;
   photo_in.exposure_ev_ptr =
@@ -694,7 +681,7 @@ Result<TrainStepMetrics> Trainer::step_frame(
   geom_cfg.free_space_ramp_iters = std::max(1, int(std::ceil(0.12f * float(cfg_.iterations))));
   geom_cfg.behind_start_iter = behind_start;
   geom_cfg.download_scalars = false;
-  geom_cfg.async_scalar_dst = sample_scalars ? (h_loss_scalars_.data() + 5) : nullptr;
+  geom_cfg.async_scalar_dst = sample_scalars ? (h_loss_scalars_.data() + 4) : nullptr;
 
   GeometryLossInput geom_in{};
   geom_in.iter = iter;
@@ -852,11 +839,11 @@ Result<TrainStepMetrics> Trainer::step_frame(
   reg_cfg.crop_to_cropbox = cfg_.crop_to_cropbox;
   reg_cfg.cropbox_loss_weight = cfg_.cropbox_loss_weight;
   reg_cfg.download_scalars = false;
-  reg_cfg.async_scalar_dst = (sample_scalars && n_splats > 0) ? (h_loss_scalars_.data() + 9) : nullptr;
+  reg_cfg.async_scalar_dst = (sample_scalars && n_splats > 0) ? (h_loss_scalars_.data() + 8) : nullptr;
   if (sample_scalars && n_splats <= 0) {
+    h_loss_scalars_.data()[8] = 0.0f;
     h_loss_scalars_.data()[9] = 0.0f;
     h_loss_scalars_.data()[10] = 0.0f;
-    h_loss_scalars_.data()[11] = 0.0f;
   }
 
   SplatRegularizerInput reg_in{};
@@ -1078,6 +1065,8 @@ Result<TrainStepMetrics> Trainer::step_frame(
   }
 
   if (iter > 0 && (iter % 250 == 0)) {
+    GSPLAT_CUDA_CHECK(cudaStreamSynchronize(stream));
+    arena_.reset();
     arena_.trim_excess(size_t(128) * 1024 * 1024);
   }
 
@@ -1213,7 +1202,7 @@ Result<EvalSummary> Trainer::evaluate(FramePrefetcher& prefetcher, cudaStream_t 
     const EvalAppearanceOverride ov = build_eval_override(idx);
     EvalViewMetrics m = evaluator_.evaluate_view(
         frames_[idx], batch, model_, eval_sky,
-        cfg_.use_mask, arena_, stream, ov.active ? &ov : nullptr, true);
+        cfg_.use_mask, arena_, stream, ov.active ? &ov : nullptr, true, cfg_.sb_min_beta);
     sum_psnr += m.psnr;
     sum_ssim += m.ssim;
     sum_l1 += m.l1;
@@ -1226,7 +1215,7 @@ Result<EvalSummary> Trainer::evaluate(FramePrefetcher& prefetcher, cudaStream_t 
     if (model_.num_sb_lobes > 0) {
       EvalViewMetrics mf = evaluator_.evaluate_view(
           frames_[idx], batch, model_, eval_sky,
-          cfg_.use_mask, arena_, stream, ov.active ? &ov : nullptr, false);
+          cfg_.use_mask, arena_, stream, ov.active ? &ov : nullptr, false, cfg_.sb_min_beta);
       sum_full_psnr += mf.psnr;
       sum_full_ssim += mf.ssim;
       sum_full_bias += mf.bias;
@@ -1394,6 +1383,60 @@ Result<EvalSummary> Trainer::evaluate(FramePrefetcher& prefetcher, cudaStream_t 
   return summary;
 }
 
+void Trainer::export_checkpoint_states(
+    OptimizerStateSnapshot& opt_out,
+    AppearanceStateSnapshot& app_out,
+    cudaStream_t stream) const {
+  const cudaStream_t active_stream = (stream != nullptr) ? stream : train_stream_;
+  optimizer_.export_state(int(model_.count()), opt_out, active_stream);
+  appearance_.export_state(app_out, active_stream);
+}
+
+Status Trainer::restore_from_checkpoint(
+    const CheckpointData& ckpt,
+    cudaStream_t stream) {
+  const cudaStream_t active_stream = (stream != nullptr) ? stream : train_stream_;
+  if (ckpt.skybox.coeffs.size() == 48) {
+    std::vector<float> h_c, h_m, h_v;
+    ckpt.skybox.coeffs.download(h_c, active_stream);
+    ckpt.skybox.exp_avg.download(h_m, active_stream);
+    ckpt.skybox.exp_avg_sq.download(h_v, active_stream);
+    skybox_.adam_step = ckpt.skybox.adam_step;
+    skybox_.coeffs.upload(h_c, active_stream);
+    skybox_.exp_avg.upload(h_m, active_stream);
+    skybox_.exp_avg_sq.upload(h_v, active_stream);
+  }
+  if (ckpt.has_optimizer_state) {
+    if (!optimizer_.import_state(ckpt.optimizer, active_stream)) {
+      return make_error("Checkpoint optimizer state does not match model dimensions or sb_lobes");
+    }
+  }
+  if (ckpt.has_appearance_state) {
+    if (!appearance_.import_state(ckpt.appearance, active_stream)) {
+      return make_error(
+          "Checkpoint appearance state (frames=" + std::to_string(ckpt.appearance.num_frames) +
+          ", lenses=" + std::to_string(ckpt.appearance.num_lenses) +
+          ") does not match dataset (frames=" + std::to_string(appearance_.num_frames()) +
+          ", lenses=" + std::to_string(appearance_.num_lenses()) + ")");
+    }
+    if (cfg_.use_exposure_correction) {
+      std::vector<float> h_exp;
+      appearance_.download_exposure_ev(h_exp, active_stream);
+      float min_exp = 0.0f;
+      for (uint32_t tidx : train_indices_) {
+        if (tidx < h_exp.size() && std::isfinite(h_exp[tidx])) {
+          min_exp = std::min(min_exp, h_exp[tidx]);
+        }
+      }
+      cached_dc_max_rgb_ = std::clamp(std::exp2(-min_exp) * 1.15f, 1.0f, 8.0f);
+    }
+  }
+  start_iter_ = std::max(0, ckpt.iteration);
+  record_params_ready(active_stream);
+  GSPLAT_CUDA_CHECK(cudaStreamSynchronize(active_stream));
+  return {};
+}
+
 Result<EvalSummary> Trainer::run(
     FramePrefetcher& prefetcher,
     const TrainCallbacks& callbacks,
@@ -1401,6 +1444,7 @@ Result<EvalSummary> Trainer::run(
     cudaStream_t stream,
     bool run_final_eval) {
   const cudaStream_t active_stream = (stream != nullptr) ? stream : train_stream_;
+  const int begin_iter = std::clamp(start_iter_, 0, cfg_.iterations);
   std::mt19937 rng(uint32_t(cfg_.seed));
   std::vector<uint32_t> epoch = train_indices_;
   std::vector<uint32_t> schedule;
@@ -1412,10 +1456,13 @@ Result<EvalSummary> Trainer::run(
     }
     schedule.push_back(epoch[pos]);
   }
-  prefetcher.enqueue_schedule(schedule);
+  if (begin_iter < cfg_.iterations) {
+    std::vector<uint32_t> remaining(schedule.begin() + begin_iter, schedule.end());
+    prefetcher.enqueue_schedule(remaining);
+  }
 
   bool stopped = false;
-  for (int it = 0; it < cfg_.iterations; ++it) {
+  for (int it = begin_iter; it < cfg_.iterations; ++it) {
     if (callbacks.should_stop && callbacks.should_stop()) {
       stopped = true;
       break;

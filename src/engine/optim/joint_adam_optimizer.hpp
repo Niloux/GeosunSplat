@@ -2,6 +2,7 @@
 #pragma once
 
 #include "base/gpu_buffer.hpp"
+#include "io/checkpoint_state.hpp"
 #include "model/types.hpp"
 
 #include <cuda_runtime.h>
@@ -98,6 +99,8 @@ class JointAdamOptimizer {
   int num_sb_lobes() const noexcept { return num_sb_lobes_; }
 
   void download_steps(std::vector<uint32_t>& out, int count, cudaStream_t stream = nullptr) const;
+  void export_state(int count, OptimizerStateSnapshot& out, cudaStream_t stream = nullptr) const;
+  bool import_state(const OptimizerStateSnapshot& in, cudaStream_t stream = nullptr);
 
  private:
   struct MomentPair {

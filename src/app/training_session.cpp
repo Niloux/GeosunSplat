@@ -53,6 +53,12 @@ bool clone_gpu_buffer_u8(const GpuBuffer<uint8_t>& src, GpuBuffer<uint8_t>& dst,
   return true;
 }
 
+size_t estimate_model_gpu_bytes(const GaussianModel& m) noexcept {
+  return m.means.bytes() + m.quats.bytes() + m.log_scales.bytes() +
+         m.logit_opacities.bytes() + m.sh0.bytes() + m.sb_lobes.bytes() +
+         m.free_mask.bytes();
+}
+
 }  // namespace
 
 TrainingSession::~TrainingSession() {
@@ -86,8 +92,16 @@ void TrainingSession::joinLoadWorker() {
   }
 }
 
+void TrainingSession::joinExportWorker() {
+  if (export_thread_.joinable()) {
+    export_thread_.request_stop();
+    export_thread_.join();
+  }
+}
+
 void TrainingSession::clearLoadedScene() {
   joinTrainWorker();
+  joinExportWorker();
   {
     std::unique_lock<std::shared_mutex> lk(model_mutex_);
     if (prefetcher_) {
@@ -100,6 +114,8 @@ void TrainingSession::clearLoadedScene() {
   }
   has_trainer_.store(false, std::memory_order_release);
   has_splats_.store(false, std::memory_order_release);
+  has_unexported_result_.store(false, std::memory_order_release);
+  policy_defaults_ = TrainConfig{};
   standalone_path_.clear();
   supervision_pack_path_.clear();
   frames_.clear();
@@ -134,10 +150,7 @@ void TrainingSession::clearLoadedScene() {
 void TrainingSession::shutdown() {
   joinLoadWorker();
   joinTrainWorker();
-  if (export_thread_.joinable()) {
-    export_thread_.request_stop();
-    export_thread_.join();
-  }
+  joinExportWorker();
   clearLoadedScene();
 }
 
@@ -147,11 +160,10 @@ void TrainingSession::countCameras(const std::vector<CameraFrameMeta>& frames,
                                    int& out_val) {
   out_train = 0;
   out_val = 0;
-  for (const auto& f : frames) {
-    const bool is_val =
-        (!cfg.eval_all && cfg.test_every > 1 &&
-         (f.uid % static_cast<uint32_t>(cfg.test_every) == 0u));
-    if (is_val) ++out_val;
+  const std::vector<uint8_t> is_eval =
+      compute_eval_split_mask(frames, cfg.test_every, cfg.eval_all);
+  for (uint8_t ev : is_eval) {
+    if (ev) ++out_val;
     else ++out_train;
   }
 }
@@ -201,6 +213,10 @@ bool TrainingSession::startLoadDatasetAsync(const std::filesystem::path& dir,
   }
   if (isTraining()) {
     error_out = "Stop active training before loading another dataset";
+    return false;
+  }
+  if (isExporting()) {
+    error_out = "Wait for active export to finish before loading another dataset";
     return false;
   }
 
@@ -256,6 +272,7 @@ bool TrainingSession::startLoadDatasetAsync(const std::filesystem::path& dir,
     } else {
       res.success = true;
       res.config = loaded->config;
+      res.policy_config = loaded->policy_config;
       res.cropbox = loaded->cropbox;
       res.locked_closed_black = loaded->locked_closed_black;
       res.supervision_pack_path = loaded->supervision_pack_path;
@@ -284,6 +301,10 @@ bool TrainingSession::startLoadStandaloneFileAsync(const std::filesystem::path& 
   }
   if (isTraining()) {
     error_out = "Stop active training before opening a file";
+    return false;
+  }
+  if (isExporting()) {
+    error_out = "Wait for active export to finish before opening a file";
     return false;
   }
 
@@ -379,6 +400,7 @@ LoadCompletion TrainingSession::consumeCompletedLoad() {
 
   if (done->is_dataset) {
     data_path_ = done->source_path;
+    policy_defaults_ = done->policy_config;
     supervision_pack_path_ = done->supervision_pack_path;
     frames_ = std::move(done->frames);
     points_xyz_ = std::move(done->points_xyz);
@@ -441,6 +463,11 @@ bool TrainingSession::isLoading() const {
   return loading_status_.active;
 }
 
+bool TrainingSession::isExporting() const {
+  std::lock_guard<std::mutex> lk(export_mutex_);
+  return export_status_.active;
+}
+
 bool TrainingSession::isTraining() const noexcept {
   std::lock_guard<std::mutex> lk(state_mutex_);
   return state_ == SessionState::Training || state_ == SessionState::Paused;
@@ -458,6 +485,10 @@ bool TrainingSession::startTraining(std::string& error_out) {
   }
   if (isTraining()) {
     error_out = "Training is already running";
+    return false;
+  }
+  if (isExporting()) {
+    error_out = "Wait for active export to finish before starting training";
     return false;
   }
   if (frames_.empty() || points_xyz_.empty()) {
@@ -488,6 +519,7 @@ bool TrainingSession::startTraining(std::string& error_out) {
   stop_requested_.store(false, std::memory_order_release);
   pause_requested_.store(false, std::memory_order_release);
   has_trainer_.store(false, std::memory_order_release);
+  has_unexported_result_.store(false, std::memory_order_release);
 
   {
     std::lock_guard<std::mutex> lk(load_mutex_);
@@ -684,9 +716,15 @@ bool TrainingSession::startTraining(std::string& error_out) {
           log::error("Training error: {}", fail_msg);
         } else if (stop_requested_.load(std::memory_order_acquire) || st.stop_requested()) {
           state_ = SessionState::Stopped;
+          if (current_iter_ > 0) {
+            has_unexported_result_.store(true, std::memory_order_release);
+          }
           log::info("Training stopped at iteration {}", current_iter_);
         } else {
           state_ = SessionState::Completed;
+          if (current_iter_ > 0) {
+            has_unexported_result_.store(true, std::memory_order_release);
+          }
           log::info("Training completed ({} iterations)", current_iter_);
         }
         training_render_dirty_.store(true, std::memory_order_release);
@@ -696,6 +734,13 @@ bool TrainingSession::startTraining(std::string& error_out) {
 }
 
 void TrainingSession::pauseTraining() {
+  if (isExporting()) {
+    std::lock_guard<std::mutex> st_lk(state_mutex_);
+    if (state_ == SessionState::Paused) {
+      log::warn("Export is in progress; wait for export to finish before resuming training");
+      return;
+    }
+  }
   std::lock_guard<std::mutex> st_lk(state_mutex_);
   if (state_ == SessionState::Training) {
     pause_requested_.store(true, std::memory_order_release);
@@ -712,7 +757,10 @@ void TrainingSession::stopTraining() {
 }
 
 bool TrainingSession::resetTraining(std::string& error_out) {
-  (void)error_out;
+  if (isExporting()) {
+    error_out = "Export is in progress; wait for export to finish before resetting";
+    return false;
+  }
   joinTrainWorker();
   {
     std::unique_lock<std::shared_mutex> mlk(model_mutex_);
@@ -725,6 +773,7 @@ bool TrainingSession::resetTraining(std::string& error_out) {
   const bool has_standalone = (standalone_model_ && standalone_model_->count() > 0);
   has_trainer_.store(false, std::memory_order_release);
   has_splats_.store(has_standalone, std::memory_order_release);
+  has_unexported_result_.store(false, std::memory_order_release);
   loss_iters_.clear();
   loss_values_.clear();
   loss_ema_values_.clear();
@@ -866,16 +915,51 @@ bool TrainingSession::startExport(const ExportRequest& request, std::string& err
     return false;
   }
 
-  auto snap_model = std::make_shared<GaussianModel>();
-  auto snap_skybox = std::make_shared<SkyboxSH>();
+  SessionState cur_state = SessionState::Idle;
+  {
+    std::lock_guard<std::mutex> st_lk(state_mutex_);
+    cur_state = state_;
+  }
+  const bool active_stepping = (cur_state == SessionState::Training);
+
+  bool has_model = false;
   bool has_skybox = false;
-  if (!copyModelSnapshot(*snap_model, *snap_skybox, has_skybox, error_out)) {
+  size_t needed_vram = 0;
+  {
+    std::shared_lock<std::shared_mutex> lk(model_mutex_);
+    if (trainer_ && trainer_->model().count() > 0) {
+      has_model = true;
+      has_skybox = config_.use_skybox && !trainer_->skybox().locked_closed_black;
+      needed_vram = estimate_model_gpu_bytes(trainer_->model());
+    } else if (standalone_model_ && standalone_model_->count() > 0) {
+      has_model = true;
+      has_skybox = (standalone_skybox_ != nullptr && !standalone_skybox_->locked_closed_black);
+      needed_vram = estimate_model_gpu_bytes(*standalone_model_);
+    }
+  }
+  if (!has_model) {
+    error_out = "No splat model available";
     return false;
   }
 
-  if (export_thread_.joinable()) {
-    export_thread_.join();
+  std::shared_ptr<GaussianModel> snap_model;
+  std::shared_ptr<SkyboxSH> snap_skybox;
+  if (active_stepping) {
+    size_t free_b = 0, total_b = 0;
+    constexpr size_t kExportVramHeadroom = size_t{256} << 20;
+    if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess &&
+        free_b <= needed_vram + kExportVramHeadroom) {
+      error_out = "显存不足，请先暂停训练后再导出";
+      return false;
+    }
+    snap_model = std::make_shared<GaussianModel>();
+    snap_skybox = std::make_shared<SkyboxSH>();
+    if (!copyModelSnapshot(*snap_model, *snap_skybox, has_skybox, error_out)) {
+      return false;
+    }
   }
+
+  joinExportWorker();
 
   {
     std::lock_guard<std::mutex> lk(export_mutex_);
@@ -888,14 +972,48 @@ bool TrainingSession::startExport(const ExportRequest& request, std::string& err
   const bool with_bg = request.include_background && has_skybox;
   export_thread_ = std::jthread([this, request, snap_model, snap_skybox, with_bg](std::stop_token) {
     Status st;
-    if (request.format == ExportFormat::SOG) {
-      st = with_bg ? write_sog_with_background(request.path, *snap_model, *snap_skybox)
-                   : write_sog(request.path, *snap_model);
+    if (snap_model) {
+      if (request.format == ExportFormat::SOG) {
+        st = with_bg ? write_sog_with_background(request.path, *snap_model, *snap_skybox)
+                     : write_sog(request.path, *snap_model);
+      } else {
+        st = with_bg ? write_splat_ply_with_background(request.path, *snap_model, *snap_skybox)
+                     : write_splat_ply(request.path, *snap_model, request.strip_sb);
+      }
     } else {
-      st = with_bg ? write_splat_ply_with_background(request.path, *snap_model, *snap_skybox)
-                   : write_splat_ply(request.path, *snap_model, request.strip_sb);
+      std::shared_lock<std::shared_mutex> lk(model_mutex_);
+      std::shared_lock<std::shared_mutex> access_lk;
+      const GaussianModel* src_m = nullptr;
+      const SkyboxSH* src_s = nullptr;
+      if (trainer_ && trainer_->model().count() > 0) {
+        access_lk = std::shared_lock<std::shared_mutex>(trainer_->model_access_mutex());
+        if (trainer_->stream() != nullptr) {
+          cudaStreamSynchronize(trainer_->stream());
+        }
+        src_m = &trainer_->model();
+        src_s = &trainer_->skybox();
+      } else if (standalone_model_ && standalone_model_->count() > 0) {
+        src_m = standalone_model_.get();
+        src_s = standalone_skybox_.get();
+      }
+
+      if (src_m == nullptr) {
+        st = make_error("No splat model available");
+      } else {
+        const bool use_bg = with_bg && (src_s != nullptr) && !src_s->locked_closed_black;
+        if (request.format == ExportFormat::SOG) {
+          st = use_bg ? write_sog_with_background(request.path, *src_m, *src_s)
+                      : write_sog(request.path, *src_m);
+        } else {
+          st = use_bg ? write_splat_ply_with_background(request.path, *src_m, *src_s)
+                      : write_splat_ply(request.path, *src_m, request.strip_sb);
+        }
+      }
     }
 
+    if (st) {
+      has_unexported_result_.store(false, std::memory_order_release);
+    }
     std::lock_guard<std::mutex> lk(export_mutex_);
     export_status_.active = false;
     export_status_.progress = st ? 1.0f : 0.0f;
@@ -907,17 +1025,39 @@ bool TrainingSession::startExport(const ExportRequest& request, std::string& err
 }
 
 bool TrainingSession::saveCheckpoint(const std::filesystem::path& path, std::string& error_out) {
-  GaussianModel snap_model;
-  SkyboxSH snap_skybox;
-  bool has_sky = false;
-  if (!copyModelSnapshot(snap_model, snap_skybox, has_sky, error_out)) {
+  std::shared_lock<std::shared_mutex> lk(model_mutex_);
+  const int cur_it = stats().iteration;
+  Status st;
+  if (trainer_ && trainer_->model().count() > 0) {
+    std::shared_lock<std::shared_mutex> access_lk(trainer_->model_access_mutex());
+    const cudaStream_t tr_stream = trainer_->stream();
+    if (tr_stream != nullptr) {
+      cudaStreamSynchronize(tr_stream);
+    }
+    OptimizerStateSnapshot opt_snap;
+    AppearanceStateSnapshot app_snap;
+    trainer_->export_checkpoint_states(opt_snap, app_snap, tr_stream);
+    st = save_checkpoint(path, cur_it, config_, cropbox_,
+                         trainer_->model(), trainer_->skybox(), tr_stream,
+                         &opt_snap, &app_snap);
+  } else if (standalone_model_ && standalone_model_->count() > 0) {
+    SkyboxSH fallback_sky;
+    const SkyboxSH* sky_ptr = standalone_skybox_.get();
+    if (sky_ptr == nullptr) {
+      fallback_sky.init(true);
+      sky_ptr = &fallback_sky;
+    }
+    st = save_checkpoint(path, cur_it, config_, cropbox_, *standalone_model_, *sky_ptr);
+  } else {
+    error_out = "No splat model available";
     return false;
   }
-  const int cur_it = stats().iteration;
-  if (auto st = save_checkpoint(path, cur_it, config_, cropbox_, snap_model, snap_skybox); !st) {
+
+  if (!st) {
     error_out = st.error();
     return false;
   }
+  has_unexported_result_.store(false, std::memory_order_release);
   return true;
 }
 

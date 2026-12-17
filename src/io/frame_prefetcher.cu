@@ -765,7 +765,14 @@ bool FramePrefetcher::init(std::vector<CameraFrameMeta> frames,
   impl_->eval_consumer_stream = nullptr;
   impl_->eval_slot_in_use = false;
 
-  if (!supervision_pack_path.empty() && std::filesystem::exists(supervision_pack_path)) {
+  if (!supervision_pack_path.empty()) {
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(supervision_pack_path, ec)) {
+      const auto u8 = supervision_pack_path.u8string();
+      out_error = "Required supervision pack not found: " +
+                  std::string(reinterpret_cast<const char*>(u8.data()), u8.size());
+      return false;
+    }
     if (!impl_->pack_file.open(supervision_pack_path, out_error)) {
       return false;
     }

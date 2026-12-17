@@ -18,10 +18,31 @@ namespace {
 
 constexpr size_t kMaxRecentEntries = 6;
 
-std::filesystem::path uiStatePath() {
+std::filesystem::path portableUiStatePath() {
   const auto exe_dir = executable_dir();
   if (exe_dir.empty()) return {};
   return exe_dir / "ui_state.json";
+}
+
+std::filesystem::path appDataUiStatePath() {
+  if (const auto local_app_data = env_value("LOCALAPPDATA");
+      local_app_data && !local_app_data->empty()) {
+    return utf8_to_path(*local_app_data) / "GeosunSplat" / "ui_state.json";
+  }
+  return {};
+}
+
+std::filesystem::path resolveLoadUiStatePath() {
+  std::error_code ec;
+  if (const auto portable = portableUiStatePath();
+      !portable.empty() && std::filesystem::is_regular_file(portable, ec)) {
+    return portable;
+  }
+  if (const auto fallback = appDataUiStatePath();
+      !fallback.empty() && std::filesystem::is_regular_file(fallback, ec)) {
+    return fallback;
+  }
+  return {};
 }
 
 bool equalsCaseInsensitive(const std::string& a, const std::string& b) {
@@ -40,10 +61,8 @@ bool equalsCaseInsensitive(const std::string& a, const std::string& b) {
 UiState loadUiState() {
   UiState state;
   try {
-    const auto p = uiStatePath();
+    const auto p = resolveLoadUiStatePath();
     if (p.empty()) return state;
-    std::error_code ec;
-    if (!std::filesystem::exists(p, ec)) return state;
     std::ifstream ifs(p, std::ios::binary);
     if (!ifs.is_open()) return state;
     const auto j = nlohmann::json::parse(ifs, nullptr, false);
@@ -92,12 +111,6 @@ UiState loadUiState() {
 
 void saveUiState(const UiState& state) {
   try {
-    const auto p = uiStatePath();
-    if (p.empty()) return;
-    std::error_code ec;
-    if (!p.parent_path().empty()) {
-      std::filesystem::create_directories(p.parent_path(), ec);
-    }
     nlohmann::json j;
     j["win_width"] = state.win_width;
     j["win_height"] = state.win_height;
@@ -118,9 +131,22 @@ void saveUiState(const UiState& state) {
     }
     j["recent"] = std::move(rec);
 
-    std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
-    if (ofs.is_open()) {
-      ofs << j.dump(2);
+    const std::string dumped = j.dump(2);
+    auto try_write = [&](const std::filesystem::path& target) -> bool {
+      if (target.empty()) return false;
+      std::error_code ec;
+      if (!target.parent_path().empty()) {
+        std::filesystem::create_directories(target.parent_path(), ec);
+        if (ec) return false;
+      }
+      std::ofstream ofs(target, std::ios::binary | std::ios::trunc);
+      if (!ofs.is_open()) return false;
+      ofs.write(dumped.data(), static_cast<std::streamsize>(dumped.size()));
+      return static_cast<bool>(ofs);
+    };
+
+    if (!try_write(portableUiStatePath())) {
+      (void)try_write(appDataUiStatePath());
     }
   } catch (const std::exception& ex) {
     log::warn("Failed to save UI state: {}", ex.what());

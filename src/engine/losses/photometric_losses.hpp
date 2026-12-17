@@ -15,8 +15,6 @@ struct PhotometricLossConfig {
   float gradient_loss_weight = 1.8f;
   int grad_loss_start_iter = 0;  // Default 0 for unit tests; Trainer sets 200
   float thin_structure_weight = 0.5f;
-  float color_variance_weight = 0.05f;
-  int color_variance_warmup = 1500;
   bool use_mask = true;
   float sky_opacity_weight = 1.0f;
   float solid_alpha_weight = 0.10f;
@@ -24,7 +22,7 @@ struct PhotometricLossConfig {
   bool crop_to_cropbox = true;
   float cropbox_loss_weight = 0.05f;
   bool download_scalars = true;
-  float* async_scalar_dst = nullptr;  // Optional pinned [5] host dst; skips sync when set
+  float* async_scalar_dst = nullptr;  // Optional pinned [4] host dst; skips sync when set
 };
 
 struct PhotometricLossInput {
@@ -36,7 +34,6 @@ struct PhotometricLossInput {
   OrientedCropBox cropbox{};
 
   const float* corrected_rgb = nullptr;      // [3, H, W]
-  const float* spatially_lit_rgb = nullptr;  // [3, H, W], optional stop-grad buffer for SSIM/Sobel
   const float* gt_rgb = nullptr;             // [3, H, W]
   const float* bg_rgb = nullptr;             // [3, H, W], optional skybox render for MaskBand::Sky L1
   const float* exposure_ev_ptr = nullptr;    // Optional device [1] for Skybox GT exposure inversion
@@ -58,7 +55,6 @@ struct PhotometricLossOutput {
   float ssim_loss = 0.0f;
   float grad_loss = 0.0f;
   float mask_loss = 0.0f;
-  float color_var_loss = 0.0f;
 };
 
 class PhotometricLossRunner {
@@ -68,7 +64,7 @@ class PhotometricLossRunner {
 
   // Computes Blur-Tolerant SSIM (with 1-bit/pixel shared-memory mask cache),
   // L1, luminance Sobel gradient residual, ridge thin-structure weight, blur_weight,
-  // OrientedCropBox ROI pixel weight, color variance loss, and 4-band MaskBand
+  // OrientedCropBox ROI pixel weight, and 4-band MaskBand
   // penalties + 5x5 solid hole boost to MRNF pixel_error_map.
   void compute(const PhotometricLossConfig& cfg,
                const PhotometricLossInput& in,
@@ -82,8 +78,8 @@ class PhotometricLossRunner {
   GpuBuffer<float> solid_hole_map_;
   GpuBuffer<float> ssim_scratch_;    // [12, H, W] for d_app_mux, d_cs_mux, d_ex2, d_exy
   GpuBuffer<float> valid_count_dev_; // [1]: count of foreground non-Ignore/non-Sky pixels
-  GpuBuffer<float> scalar_accum_;    // [5]: l1, ssim, grad, mask, cvar
-  PinnedBuffer<float> h_scalars_;    // [5]
+  GpuBuffer<float> scalar_accum_;    // [4]: l1, ssim, grad, mask
+  PinnedBuffer<float> h_scalars_;    // [4]
 };
 
 }  // namespace geosun::splat

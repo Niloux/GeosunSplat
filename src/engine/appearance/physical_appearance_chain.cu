@@ -700,6 +700,36 @@ __global__ void appearance_backward_kernel(
   }
 }
 
+__global__ void appearance_disabled_backward_kernel(
+    int W, int H,
+    const uint8_t* __restrict__ mask_band,
+    const float* __restrict__ v_corrected_rgb,
+    const float* __restrict__ v_spatially_lit_rgb,
+    float* __restrict__ v_raw_rgb) {
+  const int x = blockIdx.x * blockDim.x + threadIdx.x;
+  const int y = blockIdx.y * blockDim.y + threadIdx.y;
+  if (x >= W || y >= H) return;
+
+  const int idx = y * W + x;
+  const int hw = W * H;
+  const bool masked_out =
+      (mask_band != nullptr) &&
+      (mask_band[idx] == uint8_t(MaskBand::Ignore) || mask_band[idx] == uint8_t(MaskBand::Sky));
+  if (masked_out) {
+    v_raw_rgb[0 * hw + idx] = 0.0f;
+    v_raw_rgb[1 * hw + idx] = 0.0f;
+    v_raw_rgb[2 * hw + idx] = 0.0f;
+    return;
+  }
+
+#pragma unroll
+  for (int c = 0; c < 3; ++c) {
+    const float vc = v_corrected_rgb[c * hw + idx];
+    const float vs = v_spatially_lit_rgb ? v_spatially_lit_rgb[c * hw + idx] : 0.0f;
+    v_raw_rgb[c * hw + idx] = vc + vs;
+  }
+}
+
 __global__ void light_grid_reg_kernel(
     int num_lenses,
     const float* __restrict__ light_grids,
@@ -946,6 +976,7 @@ __global__ void adam_update_kernel(
   int idx = blockIdx.x * blockDim.x + threadIdx.x;
   if (idx >= n) return;
   float g = grads[idx];
+  if (!isfinite(g)) return;
   float mi = beta1 * m[idx] + (1.0f - beta1) * g;
   float vi = beta2 * v[idx] + (1.0f - beta2) * g * g;
   m[idx] = mi;
@@ -966,6 +997,7 @@ __global__ void adam_prox_glare_kernel(
   constexpr float kInvGlareCells = 1.0f / float(AppearanceConfig::kGlareGridSize);
   float p_cur = fmaxf(params[idx], 0.0f);
   float g = grads[idx];
+  if (!isfinite(g)) return;
   // Apply reweighted L1 sparsity penalty BEFORE Adam normalization so only genuine
   // photometric residuals exceeding the threshold can open a glare cell.
   if (l1_weight > 0.0f) {
@@ -1299,24 +1331,19 @@ void PhysicalAppearanceChain::backward(
 
   if (!cfg_.enabled) {
     if (out.v_raw_rgb) {
-      const size_t n = size_t(3) * size_t(in.width) * size_t(in.height);
-      const size_t bytes = n * sizeof(float);
-      GSPLAT_CUDA_CHECK(cudaMemcpyAsync(out.v_raw_rgb, in.v_corrected_rgb, bytes, cudaMemcpyDeviceToDevice, stream));
-      if (in.v_spatially_lit_rgb) {
-        // Fallback elementwise add via simple launch if decoupled grad passed when appearance disabled
-        appearance_backward_kernel<<<dim3((in.width + 15) / 16, (in.height + 15) / 16), dim3(16, 16), 0, stream>>>(
+      if (!in.v_spatially_lit_rgb && !in.mask_band) {
+        const size_t bytes = size_t(3) * size_t(in.width) * size_t(in.height) * sizeof(float);
+        GSPLAT_CUDA_CHECK(cudaMemcpyAsync(
+            out.v_raw_rgb, in.v_corrected_rgb, bytes, cudaMemcpyDeviceToDevice, stream));
+      } else {
+        dim3 block(16, 16);
+        dim3 grid((in.width + 15) / 16, (in.height + 15) / 16);
+        appearance_disabled_backward_kernel<<<grid, block, 0, stream>>>(
             in.width, in.height,
-            in.raw_rgb, in.alpha, in.expected_depth,
-            in.bg_rgb, in.bg_is_image, in.bg_solid[0], in.bg_solid[1], in.bg_solid[2],
-            nullptr, nullptr, nullptr,
-            nullptr, nullptr,
-            0.0f, 1.0f, 0.0f, 1.0f,
-            nullptr, 0, 0, 0.0f, 0.0f, nullptr,
-            false,
             in.mask_band,
             in.v_corrected_rgb, in.v_spatially_lit_rgb,
-            out.v_raw_rgb, nullptr, nullptr, nullptr,
-            nullptr, nullptr, nullptr, nullptr, nullptr);
+            out.v_raw_rgb);
+        GSPLAT_CUDA_CHECK(cudaGetLastError());
       }
     }
     return;
@@ -1651,6 +1678,82 @@ void PhysicalAppearanceChain::download_bilateral_grids(std::vector<float>& out, 
 }
 void PhysicalAppearanceChain::download_glare_grids(std::vector<float>& out, cudaStream_t stream) const {
   glare_grids_.download(out, stream);
+}
+
+void PhysicalAppearanceChain::export_state(
+    AppearanceStateSnapshot& out, cudaStream_t stream) const {
+  out.num_frames = num_frames_;
+  out.num_lenses = num_lenses_;
+  out.adam_step = adam_step_;
+  out.bilat_global_step = bilat_global_step_;
+  out.glare_global_step = glare_global_step_;
+  out.frame_steps.assign(frame_steps_.begin(), frame_steps_.end());
+  out.bilat_steps.assign(bilat_steps_.begin(), bilat_steps_.end());
+  out.lens_steps.assign(lens_steps_.begin(), lens_steps_.end());
+  out.glare_steps.assign(glare_steps_.begin(), glare_steps_.end());
+
+  light_grids_.download(out.light_grids, stream);
+  m_light_.download(out.m_light, stream);
+  v_light_.download(out.v_light, stream);
+  bilateral_grids_.download(out.bilateral_grids, stream);
+  m_bilat_.download(out.m_bilat, stream);
+  v_bilat_.download(out.v_bilat, stream);
+  glare_grids_.download(out.glare_grids, stream);
+  m_glare_.download(out.m_glare, stream);
+  v_glare_.download(out.v_glare, stream);
+  exposure_ev_.download(out.exposure_ev, stream);
+  m_exp_.download(out.m_exp, stream);
+  v_exp_.download(out.v_exp, stream);
+  color_offset_.download(out.color_offset, stream);
+  m_col_.download(out.m_col, stream);
+  v_col_.download(out.v_col, stream);
+  GSPLAT_CUDA_CHECK(cudaStreamSynchronize(stream));
+}
+
+bool PhysicalAppearanceChain::import_state(
+    const AppearanceStateSnapshot& in, cudaStream_t stream) {
+  if (in.num_frames != num_frames_ || in.num_lenses != num_lenses_) return false;
+  const size_t nf = size_t(num_frames_);
+  const size_t nl = size_t(num_lenses_);
+  const size_t light_n = nl * AppearanceConfig::kLightGridSize;
+  const size_t bilat_n = nf * AppearanceConfig::kBilatGridSliceSize;
+  const size_t glare_n = nl * AppearanceConfig::kGlareGridSize;
+  if (in.frame_steps.size() != nf || in.bilat_steps.size() != nf ||
+      in.lens_steps.size() != nl || in.glare_steps.size() != nl ||
+      in.light_grids.size() != light_n || in.m_light.size() != light_n || in.v_light.size() != light_n ||
+      in.bilateral_grids.size() != bilat_n || in.m_bilat.size() != bilat_n || in.v_bilat.size() != bilat_n ||
+      in.glare_grids.size() != glare_n || in.m_glare.size() != glare_n || in.v_glare.size() != glare_n ||
+      in.exposure_ev.size() != nf || in.m_exp.size() != nf || in.v_exp.size() != nf ||
+      in.color_offset.size() != nf * 3u || in.m_col.size() != nf * 3u || in.v_col.size() != nf * 3u) {
+    return false;
+  }
+
+  adam_step_ = in.adam_step;
+  bilat_global_step_ = in.bilat_global_step;
+  glare_global_step_ = in.glare_global_step;
+  frame_steps_.assign(in.frame_steps.begin(), in.frame_steps.end());
+  bilat_steps_.assign(in.bilat_steps.begin(), in.bilat_steps.end());
+  lens_steps_.assign(in.lens_steps.begin(), in.lens_steps.end());
+  glare_steps_.assign(in.glare_steps.begin(), in.glare_steps.end());
+
+  light_grids_.upload(in.light_grids, stream);
+  m_light_.upload(in.m_light, stream);
+  v_light_.upload(in.v_light, stream);
+  bilateral_grids_.upload(in.bilateral_grids, stream);
+  m_bilat_.upload(in.m_bilat, stream);
+  v_bilat_.upload(in.v_bilat, stream);
+  glare_grids_.upload(in.glare_grids, stream);
+  m_glare_.upload(in.m_glare, stream);
+  v_glare_.upload(in.v_glare, stream);
+  exposure_ev_.upload(in.exposure_ev, stream);
+  m_exp_.upload(in.m_exp, stream);
+  v_exp_.upload(in.v_exp, stream);
+  color_offset_.upload(in.color_offset, stream);
+  m_col_.upload(in.m_col, stream);
+  v_col_.upload(in.v_col, stream);
+  zero_grads(stream);
+  GSPLAT_CUDA_CHECK(cudaStreamSynchronize(stream));
+  return true;
 }
 
 }  // namespace geosun::splat

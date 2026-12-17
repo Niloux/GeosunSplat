@@ -117,7 +117,9 @@ std::string build_help_text(bool gui_available) {
   help +=
       "  --eval-only                    Evaluate an existing model/checkpoint without training\n"
       "  --config <path>                Override JSON config file\n"
-      "  --checkpoint <path>            Checkpoint (.gsckpt) or model (.ply/.sog) path\n"
+      "  --checkpoint <path>            Resume training from .gsckpt or evaluate .gsckpt/.ply/.sog\n"
+      "  --save-checkpoint <path>       Save resumable .gsckpt v2 checkpoint after training\n"
+      "  --checkpoint-every <n>         Periodically save resumable .gsckpt every N iterations\n"
       "  --log-file <path>              Log output file path\n"
       "  --log-level <level>            trace|debug|info|warn|error|critical|off\n";
 #endif
@@ -308,6 +310,28 @@ Result<ParsedCli> parse_cli(int argc, const char* const* argv, bool gui_availabl
       else out.view_path = p;
       continue;
     }
+    if (flag == "--save-checkpoint") {
+      auto v = consume_val();
+      if (!v) return std::unexpected(v.error());
+#ifdef GSPLAT_DELIVERY_MODE
+      return make_error("--save-checkpoint is not supported in delivery builds");
+#else
+      out.save_checkpoint_path = resolve_abs_path(std::string(*v));
+      continue;
+#endif
+    }
+    if (flag == "--checkpoint-every") {
+      auto v = consume_val();
+      if (!v) return std::unexpected(v.error());
+#ifdef GSPLAT_DELIVERY_MODE
+      return make_error("--checkpoint-every is not supported in delivery builds");
+#else
+      auto iv = parse_int_bounded(flag, *v, 0, 500000);
+      if (!iv) return std::unexpected(iv.error());
+      out.checkpoint_every = *iv;
+      continue;
+#endif
+    }
     if (flag == "--log-file") {
       auto v = consume_val();
       if (!v) return std::unexpected(v.error());
@@ -346,7 +370,7 @@ Result<ParsedCli> parse_cli(int argc, const char* const* argv, bool gui_availabl
     } else if (has_extension_ci(p, ".json")) {
       if (out.config_path.empty()) out.config_path = p;
     } else if (has_extension_ci(p, ".ply") || has_extension_ci(p, ".sog") ||
-               has_extension_ci(p, ".gsckpt")) {
+               has_extension_ci(p, ".gsckpt") || has_extension_ci(p, ".resume")) {
       if (out.view_path.empty()) out.view_path = p;
     } else if (out.data_path.empty()) {
       out.data_path = p;

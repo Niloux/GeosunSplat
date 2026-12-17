@@ -8,7 +8,10 @@ option(GSPLAT_DELIVERY_MODE "Build OEM delivery trainer binary (gs_train)" OFF)
 option(ENABLE_COMPILER_CACHE "Use ccache/sccache if installed" OFF)
 
 set(GSPLAT_MIN_SM "80" CACHE STRING "Minimum supported CUDA SM compute capability")
-set(GSPLAT_RUNTIME_MIN_SM "75" CACHE STRING "Minimum CUDA SM checked at runtime")
+if(NOT DEFINED GEOSUNSPLAT_CUDA_ARCH OR "${GEOSUNSPLAT_CUDA_ARCH}" STREQUAL "")
+    set(GEOSUNSPLAT_CUDA_ARCH "80-virtual;86-real;89-real;120-real" CACHE STRING "Target CUDA architectures" FORCE)
+endif()
+set(CMAKE_CUDA_ARCHITECTURES "${GEOSUNSPLAT_CUDA_ARCH}" CACHE STRING "Target CUDA architectures" FORCE)
 
 if(NOT WIN32)
     set(GSPLAT_ENABLE_GUI OFF CACHE BOOL "GUI only supported on Windows D3D11" FORCE)
@@ -35,11 +38,6 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_CUDA_STANDARD 20)
 set(CMAKE_CUDA_STANDARD_REQUIRED ON)
 set(CMAKE_CUDA_RUNTIME_LIBRARY Shared)
-
-if(NOT DEFINED GEOSUNSPLAT_CUDA_ARCH OR "${GEOSUNSPLAT_CUDA_ARCH}" STREQUAL "")
-    set(GEOSUNSPLAT_CUDA_ARCH "86;89;120" CACHE STRING "Target CUDA architectures" FORCE)
-endif()
-set(CMAKE_CUDA_ARCHITECTURES "${GEOSUNSPLAT_CUDA_ARCH}")
 
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/SelectFastLinker.cmake)
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/DeveloperOptions.cmake)

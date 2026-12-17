@@ -167,6 +167,22 @@ int run_gui(GuiLaunchOptions options) {
           MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2);
       return ans == IDYES;
     }
+    if (session.isExporting()) {
+      const int ans = MessageBoxW(
+          host.hwnd(),
+          L"当前正在导出模型，确定要中止并退出吗？",
+          L"确认退出",
+          MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2);
+      return ans == IDYES;
+    }
+    if (session.hasUnexportedResult()) {
+      const int ans = MessageBoxW(
+          host.hwnd(),
+          L"当前训练结果尚未导出，确定要直接退出吗？",
+          L"确认退出",
+          MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2);
+      return ans == IDYES;
+    }
     return true;
   });
 

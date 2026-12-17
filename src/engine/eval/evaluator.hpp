@@ -69,7 +69,8 @@ class DiffuseEvaluator {
                                 PhaseArena& arena,
                                 cudaStream_t stream = nullptr,
                                 const EvalAppearanceOverride* ppisp_override = nullptr,
-                                bool strip_sb = true);
+                                bool strip_sb = true,
+                                float sb_min_beta = 0.25f);
 
   // Computes PSNR, SSIM, L1, and optional bias / photo-aligned PSNR directly on two GPU [3, H, W] buffers.
   void compute_image_metrics(int width,

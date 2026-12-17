@@ -2,6 +2,7 @@
 
 #include "io/checkpoint_io.hpp"
 #include "base/cuda_check.hpp"
+#include "base/platform.hpp"
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -23,7 +24,10 @@ namespace geosun::splat {
 namespace {
 
 constexpr uint32_t kCkptMagic = 0x504B4347u;  // "GCKP"
-constexpr uint32_t kCkptVersion = 1u;
+constexpr uint32_t kCkptVersionV1 = 1u;
+constexpr uint32_t kCkptVersion = 2u;
+constexpr uint8_t kCkptFlagOptimizer = 1u << 0;
+constexpr uint8_t kCkptFlagAppearance = 1u << 1;
 
 uint64_t fnv1a_64(const uint8_t* data, size_t size) noexcept {
   uint64_t h = 14695981039346656037ULL;
@@ -81,7 +85,9 @@ Status save_checkpoint(const std::filesystem::path& path,
                        const OrientedCropBox& cropbox,
                        const GaussianModel& model,
                        const SkyboxSH& skybox,
-                       cudaStream_t stream) {
+                       cudaStream_t stream,
+                       const OptimizerStateSnapshot* optimizer,
+                       const AppearanceStateSnapshot* appearance) {
   std::vector<float> h_means, h_quats, h_scales, h_opac, h_sh0, h_sb;
   std::vector<uint8_t> h_free;
   model.means.download(h_means, stream);
@@ -102,10 +108,50 @@ Status save_checkpoint(const std::filesystem::path& path,
 
   const std::string cfg_json = train_config_to_json(config, 0);
   const uint64_t splat_count = static_cast<uint64_t>(model.count());
+  const size_t n = static_cast<size_t>(splat_count);
+  const size_t sb_dim = static_cast<size_t>(std::max(0, model.num_sb_lobes)) * 6u;
   const uint32_t cfg_len = static_cast<uint32_t>(cfg_json.size());
 
+  uint8_t state_flags = 0u;
+  if (optimizer != nullptr) {
+    if (optimizer->num_sb_lobes != model.num_sb_lobes ||
+        optimizer->splat_steps.size() != n ||
+        optimizer->m_means.size() != n * 3u || optimizer->v_means.size() != n * 3u ||
+        optimizer->m_quats.size() != n * 4u || optimizer->v_quats.size() != n * 4u ||
+        optimizer->m_scales.size() != n * 3u || optimizer->v_scales.size() != n * 3u ||
+        optimizer->m_opac.size() != n || optimizer->v_opac.size() != n ||
+        optimizer->m_sh0.size() != n * 3u || optimizer->v_sh0.size() != n * 3u ||
+        optimizer->m_sb.size() != n * sb_dim || optimizer->v_sb.size() != n * sb_dim) {
+      return make_error("OptimizerStateSnapshot dimensions do not match GaussianModel");
+    }
+    state_flags |= kCkptFlagOptimizer;
+  }
+  if (appearance != nullptr) {
+    const size_t nf = static_cast<size_t>(std::max(0, appearance->num_frames));
+    const size_t nl = static_cast<size_t>(std::max(0, appearance->num_lenses));
+    const size_t light_n = nl * AppearanceStateSnapshot::kLightGridSize;
+    const size_t bilat_n = nf * AppearanceStateSnapshot::kBilatGridSliceSize;
+    const size_t glare_n = nl * AppearanceStateSnapshot::kGlareGridSize;
+    if (appearance->num_frames <= 0 || appearance->num_lenses <= 0 ||
+        appearance->frame_steps.size() != nf || appearance->bilat_steps.size() != nf ||
+        appearance->lens_steps.size() != nl || appearance->glare_steps.size() != nl ||
+        appearance->light_grids.size() != light_n || appearance->m_light.size() != light_n ||
+        appearance->v_light.size() != light_n ||
+        appearance->bilateral_grids.size() != bilat_n || appearance->m_bilat.size() != bilat_n ||
+        appearance->v_bilat.size() != bilat_n ||
+        appearance->glare_grids.size() != glare_n || appearance->m_glare.size() != glare_n ||
+        appearance->v_glare.size() != glare_n ||
+        appearance->exposure_ev.size() != nf || appearance->m_exp.size() != nf ||
+        appearance->v_exp.size() != nf ||
+        appearance->color_offset.size() != nf * 3u || appearance->m_col.size() != nf * 3u ||
+        appearance->v_col.size() != nf * 3u) {
+      return make_error("AppearanceStateSnapshot dimensions are inconsistent");
+    }
+    state_flags |= kCkptFlagAppearance;
+  }
+
   std::vector<uint8_t> buf;
-  buf.reserve(4096 + cfg_len + splat_count * 100);
+  buf.reserve(4096 + cfg_len + splat_count * (optimizer ? 300u : 100u));
 
   append_pod(buf, kCkptMagic);
   append_pod(buf, kCkptVersion);
@@ -136,6 +182,49 @@ Status save_checkpoint(const std::filesystem::path& path,
   append_vec(buf, h_sb);
   append_vec(buf, h_free);
 
+  append_pod(buf, state_flags);
+  if ((state_flags & kCkptFlagOptimizer) != 0u) {
+    append_vec(buf, optimizer->splat_steps);
+    append_vec(buf, optimizer->m_means);
+    append_vec(buf, optimizer->v_means);
+    append_vec(buf, optimizer->m_quats);
+    append_vec(buf, optimizer->v_quats);
+    append_vec(buf, optimizer->m_scales);
+    append_vec(buf, optimizer->v_scales);
+    append_vec(buf, optimizer->m_opac);
+    append_vec(buf, optimizer->v_opac);
+    append_vec(buf, optimizer->m_sh0);
+    append_vec(buf, optimizer->v_sh0);
+    append_vec(buf, optimizer->m_sb);
+    append_vec(buf, optimizer->v_sb);
+  }
+  if ((state_flags & kCkptFlagAppearance) != 0u) {
+    append_pod(buf, appearance->num_frames);
+    append_pod(buf, appearance->num_lenses);
+    append_pod(buf, appearance->adam_step);
+    append_pod(buf, appearance->bilat_global_step);
+    append_pod(buf, appearance->glare_global_step);
+    append_vec(buf, appearance->frame_steps);
+    append_vec(buf, appearance->bilat_steps);
+    append_vec(buf, appearance->lens_steps);
+    append_vec(buf, appearance->glare_steps);
+    append_vec(buf, appearance->light_grids);
+    append_vec(buf, appearance->m_light);
+    append_vec(buf, appearance->v_light);
+    append_vec(buf, appearance->bilateral_grids);
+    append_vec(buf, appearance->m_bilat);
+    append_vec(buf, appearance->v_bilat);
+    append_vec(buf, appearance->glare_grids);
+    append_vec(buf, appearance->m_glare);
+    append_vec(buf, appearance->v_glare);
+    append_vec(buf, appearance->exposure_ev);
+    append_vec(buf, appearance->m_exp);
+    append_vec(buf, appearance->v_exp);
+    append_vec(buf, appearance->color_offset);
+    append_vec(buf, appearance->m_col);
+    append_vec(buf, appearance->v_col);
+  }
+
   const uint64_t checksum = fnv1a_64(buf.data(), buf.size());
   append_pod(buf, checksum);
 
@@ -148,7 +237,7 @@ Status save_checkpoint(const std::filesystem::path& path,
   {
     std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
     if (!ofs) {
-      return make_error("Failed to create temp checkpoint: " + tmp.string());
+      return make_error("Failed to create temp checkpoint: " + path_to_utf8(tmp));
     }
     ofs.write(reinterpret_cast<const char*>(buf.data()),
               static_cast<std::streamsize>(buf.size()));
@@ -178,7 +267,7 @@ Result<CheckpointData> load_checkpoint(const std::filesystem::path& path,
                                        cudaStream_t stream) {
   std::ifstream ifs(path, std::ios::binary | std::ios::ate);
   if (!ifs) {
-    return make_error("Failed to open checkpoint: " + path.string());
+    return make_error("Failed to open checkpoint: " + path_to_utf8(path));
   }
   const std::streamoff sz = ifs.tellg();
   if (sz < 64) {
@@ -207,7 +296,7 @@ Result<CheckpointData> load_checkpoint(const std::filesystem::path& path,
       !read_pod(buf, off, limit, num_sb_lobes) || !read_pod(buf, off, limit, splat_count)) {
     return make_error("Truncated checkpoint header");
   }
-  if (magic != kCkptMagic || version != kCkptVersion) {
+  if (magic != kCkptMagic || (version != kCkptVersionV1 && version != kCkptVersion)) {
     return make_error("Unsupported checkpoint magic or version");
   }
 
@@ -255,6 +344,7 @@ Result<CheckpointData> load_checkpoint(const std::filesystem::path& path,
   out.skybox.exp_avg_sq.upload(h_sky_v, stream);
 
   const size_t n = static_cast<size_t>(splat_count);
+  const size_t sb_dim = static_cast<size_t>(std::max(0, num_sb_lobes)) * 6u;
   std::vector<float> h_means, h_quats, h_scales, h_opac, h_sh0, h_sb;
   std::vector<uint8_t> h_free;
   if (!read_vec(buf, off, limit, n * 3, h_means) ||
@@ -262,9 +352,73 @@ Result<CheckpointData> load_checkpoint(const std::filesystem::path& path,
       !read_vec(buf, off, limit, n * 3, h_scales) ||
       !read_vec(buf, off, limit, n, h_opac) ||
       !read_vec(buf, off, limit, n * 3, h_sh0) ||
-      !read_vec(buf, off, limit, n * static_cast<size_t>(num_sb_lobes) * 6, h_sb) ||
+      !read_vec(buf, off, limit, n * sb_dim, h_sb) ||
       !read_vec(buf, off, limit, n, h_free)) {
     return make_error("Truncated checkpoint splat arrays");
+  }
+
+  if (version >= kCkptVersion) {
+    uint8_t state_flags = 0u;
+    if (!read_pod(buf, off, limit, state_flags)) {
+      return make_error("Truncated checkpoint state flags");
+    }
+    if ((state_flags & kCkptFlagOptimizer) != 0u) {
+      out.has_optimizer_state = true;
+      out.optimizer.num_sb_lobes = num_sb_lobes;
+      if (!read_vec(buf, off, limit, n, out.optimizer.splat_steps) ||
+          !read_vec(buf, off, limit, n * 3u, out.optimizer.m_means) ||
+          !read_vec(buf, off, limit, n * 3u, out.optimizer.v_means) ||
+          !read_vec(buf, off, limit, n * 4u, out.optimizer.m_quats) ||
+          !read_vec(buf, off, limit, n * 4u, out.optimizer.v_quats) ||
+          !read_vec(buf, off, limit, n * 3u, out.optimizer.m_scales) ||
+          !read_vec(buf, off, limit, n * 3u, out.optimizer.v_scales) ||
+          !read_vec(buf, off, limit, n, out.optimizer.m_opac) ||
+          !read_vec(buf, off, limit, n, out.optimizer.v_opac) ||
+          !read_vec(buf, off, limit, n * 3u, out.optimizer.m_sh0) ||
+          !read_vec(buf, off, limit, n * 3u, out.optimizer.v_sh0) ||
+          !read_vec(buf, off, limit, n * sb_dim, out.optimizer.m_sb) ||
+          !read_vec(buf, off, limit, n * sb_dim, out.optimizer.v_sb)) {
+        return make_error("Truncated checkpoint optimizer state");
+      }
+    }
+    if ((state_flags & kCkptFlagAppearance) != 0u) {
+      out.has_appearance_state = true;
+      auto& a = out.appearance;
+      if (!read_pod(buf, off, limit, a.num_frames) ||
+          !read_pod(buf, off, limit, a.num_lenses) ||
+          !read_pod(buf, off, limit, a.adam_step) ||
+          !read_pod(buf, off, limit, a.bilat_global_step) ||
+          !read_pod(buf, off, limit, a.glare_global_step) ||
+          a.num_frames <= 0 || a.num_lenses <= 0) {
+        return make_error("Truncated or invalid checkpoint appearance header");
+      }
+      const size_t nf = static_cast<size_t>(a.num_frames);
+      const size_t nl = static_cast<size_t>(a.num_lenses);
+      const size_t light_n = nl * AppearanceStateSnapshot::kLightGridSize;
+      const size_t bilat_n = nf * AppearanceStateSnapshot::kBilatGridSliceSize;
+      const size_t glare_n = nl * AppearanceStateSnapshot::kGlareGridSize;
+      if (!read_vec(buf, off, limit, nf, a.frame_steps) ||
+          !read_vec(buf, off, limit, nf, a.bilat_steps) ||
+          !read_vec(buf, off, limit, nl, a.lens_steps) ||
+          !read_vec(buf, off, limit, nl, a.glare_steps) ||
+          !read_vec(buf, off, limit, light_n, a.light_grids) ||
+          !read_vec(buf, off, limit, light_n, a.m_light) ||
+          !read_vec(buf, off, limit, light_n, a.v_light) ||
+          !read_vec(buf, off, limit, bilat_n, a.bilateral_grids) ||
+          !read_vec(buf, off, limit, bilat_n, a.m_bilat) ||
+          !read_vec(buf, off, limit, bilat_n, a.v_bilat) ||
+          !read_vec(buf, off, limit, glare_n, a.glare_grids) ||
+          !read_vec(buf, off, limit, glare_n, a.m_glare) ||
+          !read_vec(buf, off, limit, glare_n, a.v_glare) ||
+          !read_vec(buf, off, limit, nf, a.exposure_ev) ||
+          !read_vec(buf, off, limit, nf, a.m_exp) ||
+          !read_vec(buf, off, limit, nf, a.v_exp) ||
+          !read_vec(buf, off, limit, nf * 3u, a.color_offset) ||
+          !read_vec(buf, off, limit, nf * 3u, a.m_col) ||
+          !read_vec(buf, off, limit, nf * 3u, a.v_col)) {
+        return make_error("Truncated checkpoint appearance state");
+      }
+    }
   }
   if (off != limit) {
     return make_error("Unexpected trailing bytes in checkpoint");
