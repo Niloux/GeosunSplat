@@ -28,6 +28,10 @@ struct Entry {
 void init(Level level = Level::Info,
           const std::filesystem::path& log_file = {},
           bool delivery_mode = false);
+bool set_log_file(const std::filesystem::path& log_file,
+                  bool truncate = true,
+                  std::string* error_out = nullptr);
+void close_log_file();
 void set_level(Level level) noexcept;
 Level level() noexcept;
 void set_delivery_mode(bool enabled) noexcept;

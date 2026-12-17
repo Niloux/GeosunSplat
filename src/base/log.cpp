@@ -1,6 +1,7 @@
 /* Copyright (c) 2026 Geosun. All rights reserved. */
 
 #include "base/log.hpp"
+#include "base/platform.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -113,6 +114,46 @@ void init(Level lvl, const std::filesystem::path& log_file, bool delivery_mode) 
       std::filesystem::create_directories(log_file.parent_path(), ec);
     }
     st.file.open(log_file, std::ios::app | std::ios::binary);
+  }
+}
+
+bool set_log_file(const std::filesystem::path& log_file, bool truncate, std::string* error_out) {
+  auto& st = state();
+  std::lock_guard<std::mutex> lock(st.mutex);
+  if (st.file.is_open()) {
+    st.file.flush();
+    st.file.close();
+  }
+  if (log_file.empty()) {
+    return true;
+  }
+  std::error_code ec;
+  if (log_file.has_parent_path()) {
+    std::filesystem::create_directories(log_file.parent_path(), ec);
+    if (ec) {
+      if (error_out) {
+        *error_out = "Failed to create log directory: " + path_to_utf8(log_file.parent_path());
+      }
+      return false;
+    }
+  }
+  const auto mode = std::ios::binary | (truncate ? std::ios::trunc : std::ios::app);
+  st.file.open(log_file, mode);
+  if (!st.file.is_open()) {
+    if (error_out) {
+      *error_out = "Failed to open log file: " + path_to_utf8(log_file);
+    }
+    return false;
+  }
+  return true;
+}
+
+void close_log_file() {
+  auto& st = state();
+  std::lock_guard<std::mutex> lock(st.mutex);
+  if (st.file.is_open()) {
+    st.file.flush();
+    st.file.close();
   }
 }
 

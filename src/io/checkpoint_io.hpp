@@ -14,6 +14,16 @@
 
 namespace geosun::splat {
 
+struct CheckpointHeaderInfo {
+  uint32_t version = 0;
+  int iteration = 0;
+  uint64_t splat_count = 0;
+  int num_sb_lobes = 0;
+  float scene_scale = 1.0f;
+  OrientedCropBox cropbox{};
+  TrainConfig config{};
+};
+
 struct CheckpointData {
   int iteration = 0;
   TrainConfig config;
@@ -35,6 +45,8 @@ Status save_checkpoint(const std::filesystem::path& path,
                        cudaStream_t stream = nullptr,
                        const OptimizerStateSnapshot* optimizer = nullptr,
                        const AppearanceStateSnapshot* appearance = nullptr);
+
+Result<CheckpointHeaderInfo> peek_checkpoint_info(const std::filesystem::path& path);
 
 Result<CheckpointData> load_checkpoint(const std::filesystem::path& path,
                                        cudaStream_t stream = nullptr);

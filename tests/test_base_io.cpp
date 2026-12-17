@@ -1,6 +1,8 @@
 /* Copyright (c) 2026 Geosun. All rights reserved. */
 
 #include "base/gpu_buffer.hpp"
+#include "base/log.hpp"
+#include "base/platform.hpp"
 #include "base/phase_arena.hpp"
 #include "base/result.hpp"
 #include "base/sha256.hpp"
@@ -898,6 +900,110 @@ TEST(Sha256Test, NistStandardVectors) {
   const Sha256Digest streamed = h.finalize();
   EXPECT_EQ(streamed, single);
   EXPECT_EQ(sha256_hex(streamed).size(), 64u);
+}
+
+TEST(BaseLayerTest, LogSetAndCloseFilePreservesHistoryAndSupportsUtf8Path) {
+  TempDirGuard tmp(std::filesystem::temp_directory_path() / "gsplat_log_attach_test");
+  const auto log_path = tmp.path() / utf8_to_path("测试日志目录") / "train.log";
+
+  log::clear_history();
+  log::init(log::Level::Info);
+  log::info("before-attach-marker");
+
+  std::string err;
+  ASSERT_TRUE(log::set_log_file(log_path, true, &err)) << err;
+  log::info("line-one-marker");
+  log::close_log_file();
+  log::info("after-detach-marker");
+
+  auto read_all = [](const std::filesystem::path& p) {
+    std::ifstream ifs(p, std::ios::binary);
+    return std::string((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+  };
+
+  const std::string c1 = read_all(log_path);
+  EXPECT_NE(c1.find("line-one-marker"), std::string::npos);
+  EXPECT_EQ(c1.find("before-attach-marker"), std::string::npos);
+  EXPECT_EQ(c1.find("after-detach-marker"), std::string::npos);
+
+  const auto snap = log::snapshot();
+  bool saw_before = false, saw_one = false, saw_after = false;
+  for (const auto& e : snap) {
+    if (e.text.find("before-attach-marker") != std::string::npos) saw_before = true;
+    if (e.text.find("line-one-marker") != std::string::npos) saw_one = true;
+    if (e.text.find("after-detach-marker") != std::string::npos) saw_after = true;
+  }
+  EXPECT_TRUE(saw_before);
+  EXPECT_TRUE(saw_one);
+  EXPECT_TRUE(saw_after);
+
+  ASSERT_TRUE(log::set_log_file(log_path, false, &err)) << err;
+  log::info("line-two-marker");
+  log::close_log_file();
+  const std::string c2 = read_all(log_path);
+  EXPECT_NE(c2.find("line-one-marker"), std::string::npos);
+  EXPECT_NE(c2.find("line-two-marker"), std::string::npos);
+
+  ASSERT_TRUE(log::set_log_file(log_path, true, &err)) << err;
+  log::info("line-three-marker");
+  log::close_log_file();
+  const std::string c3 = read_all(log_path);
+  EXPECT_EQ(c3.find("line-one-marker"), std::string::npos);
+  EXPECT_NE(c3.find("line-three-marker"), std::string::npos);
+}
+
+TEST(IoLayerTest, PeekCheckpointInfoReadsHeaderAndRejectsCorruptFiles) {
+  TempDirGuard tmp(std::filesystem::temp_directory_path() / "gsplat_ckpt_peek_test");
+  const auto ckpt_path = tmp.path() / utf8_to_path("中文目录") / utf8_to_path("检查点.gsckpt");
+
+  std::vector<float> xyz = {0.0f, 0.0f, 1.0f, 1.0f, 0.0f, 2.0f, -1.0f, 0.5f, 1.5f};
+  std::vector<uint8_t> rgb = {255, 0, 0, 0, 255, 0, 0, 0, 255};
+  GaussianModel model;
+  model.init_from_points(xyz, rgb, 2, 0.5f);
+  SkyboxSH sky;
+  sky.init(false);
+  TrainConfig cfg{};
+  cfg.iterations = 12345;
+  cfg.test_every = 7;
+  cfg.sb_lobes = 2;
+  OrientedCropBox box{};
+  box.enabled = true;
+  box.center[0] = 1.0f;
+  box.center[1] = 2.0f;
+  box.center[2] = 3.0f;
+  box.half_extent[0] = 4.0f;
+  box.half_extent[1] = 5.0f;
+  box.half_extent[2] = 6.0f;
+
+  ASSERT_TRUE(save_checkpoint(ckpt_path, 4500, cfg, box, model, sky).has_value());
+
+  auto info = peek_checkpoint_info(ckpt_path);
+  ASSERT_TRUE(info.has_value()) << info.error();
+  EXPECT_EQ(info->version, 2u);
+  EXPECT_EQ(info->iteration, 4500);
+  EXPECT_EQ(info->splat_count, 3u);
+  EXPECT_EQ(info->num_sb_lobes, 2);
+  EXPECT_TRUE(info->cropbox.enabled);
+  EXPECT_FLOAT_EQ(info->cropbox.center[0], 1.0f);
+  EXPECT_FLOAT_EQ(info->cropbox.center[2], 3.0f);
+  EXPECT_EQ(info->config.iterations, 12345);
+  EXPECT_EQ(info->config.test_every, 7);
+  EXPECT_EQ(info->config.sb_lobes, 2);
+
+  const auto bad_magic = tmp.path() / "bad_magic.gsckpt";
+  {
+    std::ofstream ofs(bad_magic, std::ios::binary);
+    std::string garbage(128, 'X');
+    ofs.write(garbage.data(), static_cast<std::streamsize>(garbage.size()));
+  }
+  EXPECT_FALSE(peek_checkpoint_info(bad_magic).has_value());
+
+  const auto truncated = tmp.path() / "truncated.gsckpt";
+  {
+    std::ofstream ofs(truncated, std::ios::binary);
+    ofs.write("GCKP", 4);
+  }
+  EXPECT_FALSE(peek_checkpoint_info(truncated).has_value());
 }
 
 }  // namespace

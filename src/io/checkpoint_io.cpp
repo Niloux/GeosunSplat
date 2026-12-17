@@ -263,6 +263,89 @@ Status save_checkpoint(const std::filesystem::path& path,
   return {};
 }
 
+Result<CheckpointHeaderInfo> peek_checkpoint_info(const std::filesystem::path& path) {
+  std::ifstream ifs(path, std::ios::binary | std::ios::ate);
+  if (!ifs) {
+    return make_error("Failed to open checkpoint: " + path_to_utf8(path));
+  }
+  const std::streamoff sz = ifs.tellg();
+  if (sz < 64) {
+    return make_error("Checkpoint file too small");
+  }
+  const uint64_t file_size = static_cast<uint64_t>(sz);
+  ifs.seekg(0, std::ios::beg);
+
+  constexpr size_t kFixedHeaderBytes =
+      sizeof(uint32_t) * 2 + sizeof(int32_t) * 2 + sizeof(float) + sizeof(uint64_t) +
+      sizeof(uint8_t) + sizeof(float) * (3 + 3 + 9) + sizeof(uint32_t);
+  if (file_size < kFixedHeaderBytes + sizeof(uint64_t)) {
+    return make_error("Truncated checkpoint header");
+  }
+
+  std::vector<uint8_t> hdr(kFixedHeaderBytes);
+  if (!ifs.read(reinterpret_cast<char*>(hdr.data()), static_cast<std::streamsize>(hdr.size()))) {
+    return make_error("Failed reading checkpoint header");
+  }
+
+  size_t off = 0;
+  uint32_t magic = 0, version = 0;
+  int32_t iter = 0, num_sb_lobes = 0;
+  float scene_scale = 1.0f;
+  uint64_t splat_count = 0;
+  if (!read_pod(hdr, off, hdr.size(), magic) || !read_pod(hdr, off, hdr.size(), version) ||
+      !read_pod(hdr, off, hdr.size(), iter) || !read_pod(hdr, off, hdr.size(), scene_scale) ||
+      !read_pod(hdr, off, hdr.size(), num_sb_lobes) || !read_pod(hdr, off, hdr.size(), splat_count)) {
+    return make_error("Truncated checkpoint header");
+  }
+  if (magic != kCkptMagic || (version != kCkptVersionV1 && version != kCkptVersion)) {
+    return make_error("Unsupported checkpoint magic or version");
+  }
+  if (iter < 0 || num_sb_lobes < 0) {
+    return make_error("Invalid checkpoint header values");
+  }
+
+  CheckpointHeaderInfo out{};
+  out.version = version;
+  out.iteration = iter;
+  out.splat_count = splat_count;
+  out.num_sb_lobes = num_sb_lobes;
+  out.scene_scale = scene_scale;
+
+  uint8_t crop_en = 0;
+  if (!read_pod(hdr, off, hdr.size(), crop_en)) return make_error("Truncated cropbox");
+  out.cropbox.enabled = (crop_en != 0);
+  for (float& v : out.cropbox.center) {
+    if (!read_pod(hdr, off, hdr.size(), v)) return make_error("Truncated cropbox center");
+  }
+  for (float& v : out.cropbox.half_extent) {
+    if (!read_pod(hdr, off, hdr.size(), v)) return make_error("Truncated cropbox extent");
+  }
+  for (float& v : out.cropbox.R_world_to_box) {
+    if (!read_pod(hdr, off, hdr.size(), v)) return make_error("Truncated cropbox rot");
+  }
+
+  uint32_t cfg_len = 0;
+  if (!read_pod(hdr, off, hdr.size(), cfg_len)) {
+    return make_error("Truncated checkpoint config length");
+  }
+  constexpr uint32_t kMaxConfigBytes = 4u * 1024u * 1024u;
+  const uint64_t payload_limit = file_size - sizeof(uint64_t);
+  if (cfg_len > kMaxConfigBytes || static_cast<uint64_t>(kFixedHeaderBytes) + cfg_len > payload_limit) {
+    return make_error("Truncated or oversized checkpoint config");
+  }
+
+  std::string cfg_json(cfg_len, '\0');
+  if (cfg_len > 0 && !ifs.read(cfg_json.data(), static_cast<std::streamsize>(cfg_len))) {
+    return make_error("Failed reading checkpoint config");
+  }
+  auto cfg_res = train_config_from_json(cfg_json);
+  if (!cfg_res) {
+    return std::unexpected(cfg_res.error());
+  }
+  out.config = *cfg_res;
+  return out;
+}
+
 Result<CheckpointData> load_checkpoint(const std::filesystem::path& path,
                                        cudaStream_t stream) {
   std::ifstream ifs(path, std::ios::binary | std::ios::ate);
