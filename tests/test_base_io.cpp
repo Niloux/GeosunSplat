@@ -3,6 +3,7 @@
 #include "base/gpu_buffer.hpp"
 #include "base/phase_arena.hpp"
 #include "base/result.hpp"
+#include "base/sha256.hpp"
 #include "io/checkpoint_io.hpp"
 #include "io/colmap_reader.hpp"
 #include "io/frame_prefetcher.hpp"
@@ -867,6 +868,30 @@ TEST(PlySogCheckpointTest, RoundTripAccuracyAndBackgroundExport) {
   EXPECT_EQ(ckpt_res->appearance.glare_global_step, 850);
   EXPECT_FLOAT_EQ(ckpt_res->appearance.exposure_ev[0], 0.05f);
   EXPECT_FLOAT_EQ(ckpt_res->appearance.bilateral_grids[0], 0.25f);
+}
+
+TEST(Sha256Test, NistStandardVectors) {
+  EXPECT_EQ(sha256_hex(sha256_bytes("", 0)),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+  EXPECT_EQ(sha256_hex(sha256_bytes("abc", 3)),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+
+  std::vector<uint8_t> buf(1024);
+  for (size_t i = 0; i < buf.size(); ++i) {
+    buf[i] = static_cast<uint8_t>((i * 37u + 13u) & 0xFFu);
+  }
+  const Sha256Digest single = sha256_bytes(buf.data(), buf.size());
+  Sha256Hasher h;
+  const size_t chunks[] = {1, 7, 63, 64, 129, 255, 505};
+  size_t off = 0;
+  for (size_t c : chunks) {
+    h.update(buf.data() + off, c);
+    off += c;
+  }
+  ASSERT_EQ(off, buf.size());
+  const Sha256Digest streamed = h.finalize();
+  EXPECT_EQ(streamed, single);
+  EXPECT_EQ(sha256_hex(streamed).size(), 64u);
 }
 
 }  // namespace

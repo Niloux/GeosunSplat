@@ -110,6 +110,7 @@ add_library(gsplat_base STATIC
     src/base/log.cpp
     src/base/platform.cpp
     src/base/phase_arena.cu
+    src/base/sha256.cpp
 )
 target_include_directories(gsplat_base PUBLIC "${GSPLAT_SRC_DIR}")
 target_link_libraries(gsplat_base PUBLIC

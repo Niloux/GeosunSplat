@@ -62,3 +62,6 @@ tasks/
 # USD generated files
 lib/
 generatedSchema.usda
+
+# Local perceptual evaluation weights (generated once by tools/export_perceptual_weights.py)
+resources/weights/*.bin
