@@ -162,6 +162,20 @@ class DiffuseEvaluator {
   bool has_perceptual_weights() const noexcept { return perceptual_.is_preflighted(); }
   void release_perceptual_gpu() noexcept { perceptual_.release_gpu(); }
 
+  bool evaluate_view_checked(const CameraFrameMeta& meta,
+                             const FrameBatchGpu& batch,
+                             const GaussianModel& model,
+                             const SkyboxSH* skybox,
+                             bool use_mask,
+                             PhaseArena& arena,
+                             EvalViewMetrics& out_metrics,
+                             std::string& out_error,
+                             cudaStream_t stream = nullptr,
+                             const EvalAppearanceOverride* ppisp_override = nullptr,
+                             bool strip_sb = true,
+                             float sb_min_beta = 0.25f,
+                             const EvalOptions& opts = EvalOptions{});
+
   EvalViewMetrics evaluate_view(const CameraFrameMeta& meta,
                                 const FrameBatchGpu& batch,
                                 const GaussianModel& model,

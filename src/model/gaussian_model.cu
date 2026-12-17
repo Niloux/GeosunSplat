@@ -471,7 +471,7 @@ __global__ void accumulate_skybox_grad_kernel(SkyboxCamParams cam,
         for (int k = 0; k < 16; ++k) {
           val += cc[k] * local_basis[k];
         }
-        if (val > 0.0f) {
+        if (val > 0.0f || raw_g[c] < 0.0f) {
           local_v[c] = raw_g[c];
         }
       }

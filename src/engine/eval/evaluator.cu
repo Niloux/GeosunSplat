@@ -244,6 +244,19 @@ EvalAppearanceOverride interpolate_eval_appearance_with_sorted(
     const std::vector<float>& col_off) {
   EvalAppearanceOverride ov{};
   if (frame_idx >= frames.size() || exp_ev.empty()) return ov;
+  // When evaluating a training frame directly (e.g., --eval-all / test_every<=1),
+  // use its own learned exposure and color offset instead of interpolating neighbors.
+  if (frame_idx < is_train_frame.size() && is_train_frame[frame_idx] != 0 &&
+      size_t(frame_idx) < exp_ev.size()) {
+    ov.active = true;
+    ov.exposure_ev = exp_ev[size_t(frame_idx)];
+    if (col_off.size() >= size_t(frame_idx + 1u) * 3u) {
+      for (int c = 0; c < 3; ++c) {
+        ov.color_offset[c] = col_off[size_t(frame_idx) * 3u + size_t(c)];
+      }
+    }
+    return ov;
+  }
   const int target_cam = frames[frame_idx].camera_id;
   auto interp_in_group = [&](bool match_camera) -> bool {
     int pos = -1;
@@ -396,23 +409,26 @@ void DiffuseEvaluator::compute_image_metrics(
   }
 }
 
-EvalViewMetrics DiffuseEvaluator::evaluate_view(
+bool DiffuseEvaluator::evaluate_view_checked(
     const CameraFrameMeta& meta,
     const FrameBatchGpu& batch,
     const GaussianModel& model,
     const SkyboxSH* skybox,
     bool use_mask,
     PhaseArena& arena,
+    EvalViewMetrics& res,
+    std::string& out_error,
     cudaStream_t stream,
     const EvalAppearanceOverride* ppisp_override,
     bool strip_sb,
     float sb_min_beta,
     const EvalOptions& opts) {
-  EvalViewMetrics res{};
+  res = EvalViewMetrics{};
+  out_error.clear();
   res.uid = meta.uid;
   res.width = batch.width;
   res.height = batch.height;
-  if (batch.width <= 0 || batch.height <= 0 || model.empty()) return res;
+  if (batch.width <= 0 || batch.height <= 0 || model.empty()) return true;
 
   const size_t hw = size_t(batch.width) * size_t(batch.height);
   render_rgb_.resize(3 * hw, stream);
@@ -486,7 +502,15 @@ EvalViewMetrics DiffuseEvaluator::evaluate_view(
   }
 
   arena.reset();
-  raster::rasterize_forward(cam, gpod, arena.as_scratch_allocator(), fout, nullptr, stream);
+  if (!raster::rasterize_forward(cam, gpod, arena.as_scratch_allocator(), fout, nullptr, stream)) {
+    const cudaError_t err = cudaPeekAtLastError();
+    out_error = "evaluate_view rasterize_forward failed (uid=" + std::to_string(meta.uid) +
+                ", model_id=" + std::to_string(cam.model_id) +
+                ", W=" + std::to_string(cam.width) + ", H=" + std::to_string(cam.height) +
+                ", N=" + std::to_string(gpod.count) +
+                ", cuda=" + cudaGetErrorName(err) + ")";
+    return false;
+  }
 
   // Foreground alpha/holes & metric depth errors (from raster outputs before arena reuse)
   if (opts.compute_geom_alpha) {
@@ -563,6 +587,27 @@ EvalViewMetrics DiffuseEvaluator::evaluate_view(
     }
   }
 
+  return true;
+}
+
+EvalViewMetrics DiffuseEvaluator::evaluate_view(
+    const CameraFrameMeta& meta,
+    const FrameBatchGpu& batch,
+    const GaussianModel& model,
+    const SkyboxSH* skybox,
+    bool use_mask,
+    PhaseArena& arena,
+    cudaStream_t stream,
+    const EvalAppearanceOverride* ppisp_override,
+    bool strip_sb,
+    float sb_min_beta,
+    const EvalOptions& opts) {
+  EvalViewMetrics res{};
+  std::string err;
+  if (!evaluate_view_checked(meta, batch, model, skybox, use_mask, arena, res, err,
+                             stream, ppisp_override, strip_sb, sb_min_beta, opts)) {
+    log::error("{}", err);
+  }
   return res;
 }
 
@@ -635,9 +680,12 @@ bool evaluate_dataset_views_checked(
           idx, frames, is_train_frame, sorted_all, exp_ev, col_off);
     }
 
-    const EvalViewMetrics m = evaluator.evaluate_view(
-        frames[idx], batch, model, skybox, use_mask, arena, stream,
-        ov.active ? &ov : nullptr, /*strip_sb=*/true, sb_min_beta, opts);
+    EvalViewMetrics m{};
+    if (!evaluator.evaluate_view_checked(
+            frames[idx], batch, model, skybox, use_mask, arena, m, out_error, stream,
+            ov.active ? &ov : nullptr, /*strip_sb=*/true, sb_min_beta, opts)) {
+      return false;
+    }
 
     sum_psnr += m.psnr;
     sum_ssim += m.ssim;
@@ -674,9 +722,12 @@ bool evaluate_dataset_views_checked(
     }
 
     if (model.num_sb_lobes > 0) {
-      const EvalViewMetrics mf = evaluator.evaluate_view(
-          frames[idx], batch, model, skybox, use_mask, arena, stream,
-          ov.active ? &ov : nullptr, /*strip_sb=*/false, sb_min_beta, full_opts);
+      EvalViewMetrics mf{};
+      if (!evaluator.evaluate_view_checked(
+              frames[idx], batch, model, skybox, use_mask, arena, mf, out_error, stream,
+              ov.active ? &ov : nullptr, /*strip_sb=*/false, sb_min_beta, full_opts)) {
+        return false;
+      }
       sum_full_psnr += mf.psnr;
       sum_full_ssim += mf.ssim;
       sum_full_bias += mf.bias;

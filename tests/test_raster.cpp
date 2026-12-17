@@ -2553,4 +2553,76 @@ TEST(RasterTest, RgbFastAndSplitKParityWith3dgutV2) {
     }
 }
 
+TEST(RasterBackwardTest, ZeroInitializedSh0AllowsBrighteningGradient) {
+    constexpr int W = 16, H = 16;
+    constexpr int P = W * H;
+    constexpr float kShC0 = 0.28209479177387814f;
+
+    CameraViewPod cam{};
+    cam.model_id = 1;
+    cam.width = W;
+    cam.height = H;
+    cam.fx = 16.0f;
+    cam.fy = 16.0f;
+    cam.cx = 8.0f;
+    cam.cy = 8.0f;
+    cam.near_plane = 0.05f;
+    cam.far_plane = 100.0f;
+
+    HostGaussians hg;
+    hg.count = 1;
+    hg.means = {0.0f, 0.0f, 2.0f};
+    hg.quats = {1.0f, 0.0f, 0.0f, 0.0f};
+    hg.log_scales = {std::log(0.5f), std::log(0.5f), std::log(0.1f)};
+    hg.logit_opacities = {2.0f};
+    // Exact init_from_points value for rgb == 0 (sh0 * kShC0 + 0.5f <= 0 in FP32)
+    const float black_sh0 = -0.5f / kShC0;
+    hg.sh0 = {black_sh0, black_sh0, black_sh0};
+
+    DevGaussians dg;
+    dg.upload(hg);
+    LinearArena arena(16ull * 1024ull * 1024ull);
+
+    DevBuf<float> rgb(3 * P), alpha(P);
+    RasterForwardOut fout{};
+    fout.rgb = rgb.ptr;
+    fout.alpha = alpha.ptr;
+    RasterSavedState saved{};
+    arena.reset();
+    ASSERT_TRUE(rasterize_forward(cam, dg.view(), arena.scratch(), fout, &saved, nullptr));
+    ASSERT_EQ(saved.visible_count, 1);
+
+    // 1) Negative v_rgb (loss wants brighter): gradient must flow to sh0
+    {
+        DevBuf<float> v_rgb(3 * P), v_sh0(3);
+        v_rgb.upload(std::vector<float>(3 * P, -1.0f));
+        RasterBackwardIn bin{};
+        bin.v_rgb = v_rgb.ptr;
+        GaussianGradOut gout{};
+        gout.v_sh0 = v_sh0.ptr;
+        ASSERT_TRUE(rasterize_backward(cam, dg.view(), saved, arena.scratch(), bin, gout, nullptr));
+        CUDA_CHECK(cudaDeviceSynchronize());
+        auto g_sh0 = v_sh0.download();
+        for (int c = 0; c < 3; ++c) {
+            EXPECT_LT(g_sh0[c], -1e-3f) << "channel " << c;
+        }
+    }
+
+    // 2) Positive v_rgb (loss wants darker below 0): gradient stays clamped at 0
+    {
+        DevBuf<float> v_rgb(3 * P), v_sh0(3);
+        v_rgb.upload(std::vector<float>(3 * P, +1.0f));
+        RasterBackwardIn bin{};
+        bin.v_rgb = v_rgb.ptr;
+        GaussianGradOut gout{};
+        gout.v_sh0 = v_sh0.ptr;
+        ASSERT_TRUE(rasterize_backward(cam, dg.view(), saved, arena.scratch(), bin, gout, nullptr));
+        CUDA_CHECK(cudaDeviceSynchronize());
+        auto g_sh0 = v_sh0.download();
+        for (int c = 0; c < 3; ++c) {
+            EXPECT_FLOAT_EQ(g_sh0[c], 0.0f) << "channel " << c;
+        }
+    }
+}
+
 } // namespace

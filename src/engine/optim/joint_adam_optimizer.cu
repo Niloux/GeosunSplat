@@ -108,43 +108,55 @@ __global__ void fused_sparse_adam_step_kernel(
   const float excess_share = fmaxf(0.0f, share - cfg.max_screen_share);
   const bool do_hinge = (cfg.max_screen_share > 0.0f && excess_share > 0.0f);
 
-  bool do_step = false;
+  bool do_adam = false;
   if (splat_touched != nullptr) {
     const bool touched = (splat_touched[i] != 0);
     if (touched && rendered_count_accum != nullptr) {
       rendered_count_accum[i] += 1u;
     }
-    do_step = touched || do_hinge;
+    do_adam = touched;
   } else {
     if (v_means) {
-      do_step |= (v_means[i * 3 + 0] != 0.0f || v_means[i * 3 + 1] != 0.0f || v_means[i * 3 + 2] != 0.0f);
+      do_adam |= (v_means[i * 3 + 0] != 0.0f || v_means[i * 3 + 1] != 0.0f || v_means[i * 3 + 2] != 0.0f);
     }
-    if (!do_step && v_quats) {
-      do_step |= (v_quats[i * 4 + 0] != 0.0f || v_quats[i * 4 + 1] != 0.0f ||
+    if (!do_adam && v_quats) {
+      do_adam |= (v_quats[i * 4 + 0] != 0.0f || v_quats[i * 4 + 1] != 0.0f ||
                   v_quats[i * 4 + 2] != 0.0f || v_quats[i * 4 + 3] != 0.0f);
     }
-    if (!do_step && v_scales) {
-      do_step |= (v_scales[i * 3 + 0] != 0.0f || v_scales[i * 3 + 1] != 0.0f || v_scales[i * 3 + 2] != 0.0f);
+    if (!do_adam && v_scales) {
+      do_adam |= (v_scales[i * 3 + 0] != 0.0f || v_scales[i * 3 + 1] != 0.0f || v_scales[i * 3 + 2] != 0.0f);
     }
-    if (!do_step && v_opac) {
-      do_step |= (v_opac[i] != 0.0f);
+    if (!do_adam && v_opac) {
+      do_adam |= (v_opac[i] != 0.0f);
     }
-    if (!do_step && v_sh0) {
-      do_step |= (v_sh0[i * 3 + 0] != 0.0f || v_sh0[i * 3 + 1] != 0.0f || v_sh0[i * 3 + 2] != 0.0f);
+    if (!do_adam && v_sh0) {
+      do_adam |= (v_sh0[i * 3 + 0] != 0.0f || v_sh0[i * 3 + 1] != 0.0f || v_sh0[i * 3 + 2] != 0.0f);
     }
-    if (!do_step && update_sb && v_sb && sb_dim > 0) {
+    if (!do_adam && update_sb && v_sb && sb_dim > 0) {
       const float* g_sb = v_sb + size_t(i) * size_t(sb_dim);
       for (int d = 0; d < sb_dim; ++d) {
         if (g_sb[d] != 0.0f) {
-          do_step = true;
+          do_adam = true;
           break;
         }
       }
     }
-    do_step |= do_hinge;
   }
 
-  if (!do_step) return;
+  if (!do_adam) {
+    // Untouched/occluded splats exceeding max_screen_share receive ONLY the axis-weighted
+    // scale hinge without incrementing splat_steps or coasting stale Adam momentum.
+    if (do_hinge && scales) {
+      const float hinge_shrink = cfg.screen_share_hinge_lr * excess_share;
+      const float ls_max = fmaxf(scales[i * 3 + 0], fmaxf(scales[i * 3 + 1], scales[i * 3 + 2]));
+      for (int d = 0; d < 3; ++d) {
+        const float ls = scales[i * 3 + d];
+        const float axis_w = expf(2.0f * (ls - ls_max));
+        scales[i * 3 + d] = clampf(ls - hinge_shrink * axis_w, -12.0f, 6.0f);
+      }
+    }
+    return;
+  }
 
   const uint32_t t = splat_steps[i] + 1u;
   splat_steps[i] = t;
@@ -227,15 +239,18 @@ __global__ void fused_sparse_adam_step_kernel(
     opac[i] = clampf(op, -10.0f, 10.0f);
   }
 
-  // 5. SH0 diffuse color (lower bound >= -1.75 prevents negative RGB color-shift collapse)
+  // 5. SH0 diffuse color (lower bound >= -1.75 prevents negative RGB color-shift collapse;
+  //    upper bound matches max dc_max_rgb = 8.0 in SH0 coordinates so dark-frame HDR albedo isn't clipped)
   if (sh0 && mc && vc) {
+    constexpr float kSh0C0 = 0.28209479177387814f;
+    constexpr float kMaxSh0 = (8.0f - 0.5f) / kSh0C0;
     const float lr_sh = cfg.sh0_lr * late_lr_factor * lr_mult;
     for (int d = 0; d < 3; ++d) {
       float val = sh0[i * 3 + d];
       const float g = v_sh0 ? v_sh0[i * 3 + d] : 0.0f;
       fp32_adam_update(val, g, mc[i * 3 + d], vc[i * 3 + d],
                        lr_sh, cfg.beta1, cfg.beta2, cfg.eps, inv_bc1, inv_bc2);
-      sh0[i * 3 + d] = clampf(val, -1.75f, 8.0f);
+      sh0[i * 3 + d] = clampf(val, -1.75f, kMaxSh0);
     }
   }
 

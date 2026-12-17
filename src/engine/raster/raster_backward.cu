@@ -1061,9 +1061,9 @@ __global__ void eval_vis_colors_bwd_kernel(
 
     const int g = vis_gids[vid];
     if (v_sh0 != nullptr) {
-        if ((gaussians.sh0[g * 3 + 0] * kShC0 + 0.5f) > 0.0f) v_sh0[g * 3 + 0] += vc0 * kShC0;
-        if ((gaussians.sh0[g * 3 + 1] * kShC0 + 0.5f) > 0.0f) v_sh0[g * 3 + 1] += vc1 * kShC0;
-        if ((gaussians.sh0[g * 3 + 2] * kShC0 + 0.5f) > 0.0f) v_sh0[g * 3 + 2] += vc2 * kShC0;
+        if ((gaussians.sh0[g * 3 + 0] * kShC0 + 0.5f) > 0.0f || vc0 < 0.0f) v_sh0[g * 3 + 0] += vc0 * kShC0;
+        if ((gaussians.sh0[g * 3 + 1] * kShC0 + 0.5f) > 0.0f || vc1 < 0.0f) v_sh0[g * 3 + 1] += vc1 * kShC0;
+        if ((gaussians.sh0[g * 3 + 2] * kShC0 + 0.5f) > 0.0f || vc2 < 0.0f) v_sh0[g * 3 + 2] += vc2 * kShC0;
     }
 
     if (gaussians.num_sb_lobes <= 0 || gaussians.sb_lobes == nullptr) {

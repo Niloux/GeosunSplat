@@ -96,8 +96,6 @@ struct RasterBackwardIn {
     const uint8_t* in_roi_mask = nullptr;         // [N] optional cropbox ROI mask (nullptr => all in ROI)
     const uint8_t* mask_band = nullptr;           // [H * W] MaskBand (0=Ignore, 1=Sky, 2=Transition, 3=Solid; nullptr => Solid)
     float hole_sens_weight = 1.0f;                // Weight on alpha-hole exposure term (Delta T_final)^2 in marginal sens
-    bool value_only_depth_channel = true;
-    bool value_only_normal_grad = true;
 };
 
 struct GaussianGradOut {

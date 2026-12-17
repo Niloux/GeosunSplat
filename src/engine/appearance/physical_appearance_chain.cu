@@ -657,11 +657,15 @@ __global__ void appearance_backward_kernel(
         v_ev_bilat[c] = v_post * fg_c * gain_tot * kLn2;
       }
 
+      // Subgradient boundary recovery: allow brightening gradient (v_lit_scene < 0)
+      // when foreground is at/near zero (including FP32 raw - T_bg*bg cancellation).
+      const float fg_grad_active =
+          (diff_fg > 0.0f || (diff_fg >= -1e-6f && v_lit_scene < 0.0f)) ? 1.0f : 0.0f;
       if (v_raw_rgb) {
-        v_raw_rgb[c * hw + idx] = v_lit_scene * gain_tot * fg_active;
+        v_raw_rgb[c * hw + idx] = v_lit_scene * gain_tot * fg_grad_active;
       }
 
-      float bg_factor = 1.0f - fg_active * gain_tot;
+      float bg_factor = 1.0f - fg_grad_active * gain_tot;
       v_alpha_total += v_lit_scene * bg_c[c] * bg_factor * dT_da;
 
       float v_bg_c = v_lit_scene * T_bg * bg_factor;
@@ -1046,6 +1050,7 @@ __global__ void adam_prox_glare_kernel(
 __global__ void zero_mean_frames_kernel(
     int num_frames,
     const uint8_t* __restrict__ train_mask,
+    float col_clamp,
     float* __restrict__ exposure_ev,
     float* __restrict__ color_offset) {
   if (num_frames <= 0) return;
@@ -1104,9 +1109,9 @@ __global__ void zero_mean_frames_kernel(
       float c2 = color_offset[f * 3 + 2] - mean_c2;
       // Also keep per-frame chromaticity zero-sum orthogonal to scalar exposure_ev.
       float cm = (c0 + c1 + c2) / 3.0f;
-      color_offset[f * 3 + 0] = clampf(c0 - cm, -4.0f, 4.0f);
-      color_offset[f * 3 + 1] = clampf(c1 - cm, -4.0f, 4.0f);
-      color_offset[f * 3 + 2] = clampf(c2 - cm, -4.0f, 4.0f);
+      color_offset[f * 3 + 0] = clampf(c0 - cm, -col_clamp, col_clamp);
+      color_offset[f * 3 + 1] = clampf(c1 - cm, -col_clamp, col_clamp);
+      color_offset[f * 3 + 2] = clampf(c2 - cm, -col_clamp, col_clamp);
     }
   }
 }
@@ -1692,8 +1697,9 @@ void PhysicalAppearanceChain::apply_gauge_projections(
     anchor_mid_depth_light_grid_kernel<<<num_lenses_, 256, 0, stream>>>(
         num_lenses_, z_lo, z_hi, cfg_.light_ev_clamp, light_grids_.data());
   }
+  const float col_clamp = cfg_.auto_lr ? 0.5f : 4.0f;
   zero_mean_frames_kernel<<<1, 256, 0, stream>>>(
-      num_frames_, train_frame_mask_.data(), exposure_ev_.data(), color_offset_.data());
+      num_frames_, train_frame_mask_.data(), col_clamp, exposure_ev_.data(), color_offset_.data());
   if (active_frame >= 0 && active_frame < num_frames_) {
     const size_t b_off = size_t(active_frame) * AppearanceConfig::kBilatGridSliceSize;
     zero_mean_bilateral_slices_kernel<<<3, 256, 0, stream>>>(
