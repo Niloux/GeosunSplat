@@ -184,6 +184,7 @@ add_library(gsplat_train STATIC
     src/engine/losses/grazing_surfel_prior.cu
     src/engine/optim/joint_adam_optimizer.cu
     src/engine/density/mrnf_controller.cu
+    src/engine/eval/eval_geom_alpha.cu
     src/engine/eval/evaluator.cu
     src/engine/trainer.cpp
 )

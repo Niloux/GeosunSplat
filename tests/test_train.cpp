@@ -5,6 +5,7 @@
 #include "base/phase_arena.hpp"
 #include "engine/appearance/physical_appearance_chain.hpp"
 #include "engine/density/mrnf_controller.hpp"
+#include "engine/eval/eval_geom_alpha.hpp"
 #include "engine/eval/evaluator.hpp"
 #include "engine/losses/geometry_losses.hpp"
 #include "engine/losses/grazing_surfel_prior.hpp"
@@ -5184,6 +5185,162 @@ TEST(RegressionTest, Wave2FusedSbDecayWeightFoldSkyboxWarpSkipAndArenaScratch) {
       EXPECT_FLOAT_EQ(anchors_after[i * 3 + 1], anchors_before[(N - 1 - i) * 3 + 1]);
     }
   }
+}
+
+TEST(GeomAlphaMetricsTest, AnalyticalHolesDepthAndFloaterGap) {
+  constexpr int W = 16, H = 16;
+  constexpr int hw = W * H;
+  constexpr float d_min = 0.5f, d_max = 20.5f;
+
+  std::vector<uint8_t> h_mask(hw, static_cast<uint8_t>(MaskBand::Solid));
+  std::vector<uint16_t> h_du16(hw, 0u);
+  std::vector<float> h_alpha(hw, 0.98f);
+  std::vector<float> h_med(hw, 10.0f);
+  std::vector<float> h_exp(hw, 0.98f * 10.0f);
+
+  for (int y = 0; y < H; ++y) {
+    const float d_gt = (y <= 10) ? 10.0f : 15.0f;
+    const uint16_t q = encode_depth_u16(d_gt, d_min, d_max);
+    for (int x = 0; x < W; ++x) {
+      const int idx = y * W + x;
+      h_du16[idx] = q;
+      h_med[idx] = d_gt;
+      h_exp[idx] = 0.98f * d_gt;
+
+      if (y == 0) {
+        h_mask[idx] = static_cast<uint8_t>(MaskBand::Ignore);
+        h_alpha[idx] = 0.0f;
+        h_med[idx] = 99.0f;
+      } else if (y == 1) {
+        h_mask[idx] = static_cast<uint8_t>(MaskBand::Sky);
+        h_alpha[idx] = 0.0f;
+        h_med[idx] = 99.0f;
+      } else if (y == 2) {
+        h_mask[idx] = static_cast<uint8_t>(MaskBand::Transition);
+        h_alpha[idx] = 0.1f;
+        h_med[idx] = 99.0f;
+      } else if (y == 3 && x >= 1 && x <= 14) {
+        // Hard holes: counted in hole_50 & hole_95, excluded from depth stats
+        h_alpha[idx] = 0.25f;
+        h_med[idx] = 0.0f;
+        h_exp[idx] = 0.0f;
+      } else if (y == 4 && x >= 1 && x <= 14) {
+        // Clean semi-transparent surface: expected_depth = alpha * 10 -> floater gap MUST be 0
+        h_alpha[idx] = 0.60f;
+        h_med[idx] = 10.0f;
+        h_exp[idx] = 0.60f * 10.0f;
+      } else if (y == 5 && x >= 1 && x <= 14) {
+        // Near floater + 0.5m depth error
+        h_alpha[idx] = 0.90f;
+        h_med[idx] = 10.5f;
+        h_exp[idx] = 0.90f * 7.5f;
+      } else if (y == 10 || y == 11) {
+        // Depth-jump deadzone rows: corrupt depth must be excluded
+        h_med[idx] = 99.0f;
+        h_exp[idx] = 0.98f * 99.0f;
+      }
+    }
+  }
+
+  GpuBuffer<float> d_a, d_exp, d_med;
+  GpuBuffer<uint8_t> d_mask;
+  GpuBuffer<uint16_t> d_u16;
+  GpuBuffer<double> d_accum;
+  d_a.upload(h_alpha);
+  d_exp.upload(h_exp);
+  d_med.upload(h_med);
+  d_mask.upload(h_mask);
+  d_u16.upload(h_du16);
+
+  const GeomAlphaMetrics gm = compute_geom_alpha_metrics(
+      W, H, d_a.data(), d_exp.data(), d_med.data(), d_mask.data(), true,
+      W, H, d_u16.data(), d_min, d_max, d_accum, nullptr);
+
+  // Solid pixels: rows 3..15 -> 13 * 16 = 208
+  // Hole<0.50: 14 pixels (row 3, cols 1..14)
+  // Hole<0.95: 42 pixels (rows 3,4,5, cols 1..14)
+  // Valid depth pixels: (rows 4..9 + rows 12..14) * cols 1..14 = 9 * 14 = 126
+  const double expected_alpha_mean =
+      (14.0 * 0.25 + 14.0 * 0.60 + 14.0 * 0.90 + (208.0 - 42.0) * 0.98) / 208.0;
+  EXPECT_TRUE(gm.has_alpha);
+  EXPECT_NEAR(gm.alpha_mean, static_cast<float>(expected_alpha_mean), 1e-4f);
+  EXPECT_NEAR(gm.hole_ratio_50, 14.0f / 208.0f, 1e-5f);
+  EXPECT_NEAR(gm.hole_ratio_95, 42.0f / 208.0f, 1e-5f);
+
+  EXPECT_TRUE(gm.has_depth);
+  EXPECT_EQ(gm.depth_valid_pixels, 126u);
+  // Only row 5 (14 pixels) has depth error 0.5m (absrel 0.05) and floater gap 3.0m
+  EXPECT_NEAR(gm.depth_mae_m, (14.0f * 0.5f) / 126.0f, 2e-3f);
+  EXPECT_NEAR(gm.depth_absrel, (14.0f * 0.05f) / 126.0f, 2e-4f);
+  EXPECT_NEAR(gm.depth_rmse_m, std::sqrt((14.0f * 0.25f) / 126.0f), 2e-3f);
+  EXPECT_NEAR(gm.depth_floater_gap_m, (14.0f * 3.0f) / 126.0f, 1e-4f);
+}
+
+TEST(GeomAlphaMetricsTest, NonMatchingSupervisionResolutionAndAllMasked) {
+  constexpr int W = 32, H = 16;
+  constexpr int sup_W = 16, sup_H = 16;
+  constexpr int hw = W * H;
+  constexpr float d_min = 0.5f, d_max = 10.0f;
+
+  auto ramp_depth = [](float x_center) { return 2.5f + 0.04f * x_center; };
+  std::vector<uint16_t> h_du16(sup_W * sup_H);
+  for (int sy = 0; sy < sup_H; ++sy) {
+    for (int sx = 0; sx < sup_W; ++sx) {
+      const float xc = (float(sx) + 0.5f) * (float(W) / float(sup_W));
+      h_du16[sy * sup_W + sx] = encode_depth_u16(ramp_depth(xc), d_min, d_max);
+    }
+  }
+  std::vector<float> h_alpha(hw, 0.80f), h_med(hw), h_exp(hw);
+  for (int y = 0; y < H; ++y) {
+    for (int x = 0; x < W; ++x) {
+      const float d = ramp_depth(float(x) + 0.5f);
+      h_med[y * W + x] = d;
+      h_exp[y * W + x] = 0.80f * d;
+    }
+  }
+  std::vector<uint8_t> h_solid(hw, static_cast<uint8_t>(MaskBand::Solid));
+  std::vector<uint8_t> h_sky(hw, static_cast<uint8_t>(MaskBand::Sky));
+
+  GpuBuffer<float> d_a, d_med, d_exp;
+  GpuBuffer<uint16_t> d_u16;
+  GpuBuffer<uint8_t> d_solid, d_sky;
+  GpuBuffer<double> d_accum;
+  d_a.upload(h_alpha);
+  d_med.upload(h_med);
+  d_exp.upload(h_exp);
+  d_u16.upload(h_du16);
+  d_solid.upload(h_solid);
+  d_sky.upload(h_sky);
+
+  // 1. Slanted plane at W != sup_W: near-zero MAE & floater gap
+  const GeomAlphaMetrics gm_ramp = compute_geom_alpha_metrics(
+      W, H, d_a.data(), d_exp.data(), d_med.data(), d_solid.data(), true,
+      sup_W, sup_H, d_u16.data(), d_min, d_max, d_accum, nullptr);
+  EXPECT_TRUE(gm_ramp.has_alpha);
+  EXPECT_TRUE(gm_ramp.has_depth);
+  EXPECT_GT(gm_ramp.depth_valid_pixels, 0u);
+  EXPECT_LT(gm_ramp.depth_mae_m, 2e-3f);
+  EXPECT_LT(gm_ramp.depth_floater_gap_m, 1e-4f);
+
+  // 2. All-Sky masked frame: no NaN/Inf, has_alpha = false, has_depth = false
+  const GeomAlphaMetrics gm_sky = compute_geom_alpha_metrics(
+      W, H, d_a.data(), d_exp.data(), d_med.data(), d_sky.data(), true,
+      sup_W, sup_H, d_u16.data(), d_min, d_max, d_accum, nullptr);
+  EXPECT_FALSE(gm_sky.has_alpha);
+  EXPECT_FALSE(gm_sky.has_depth);
+  EXPECT_EQ(gm_sky.depth_valid_pixels, 0u);
+  EXPECT_FLOAT_EQ(gm_sky.alpha_mean, 0.0f);
+  EXPECT_FLOAT_EQ(gm_sky.depth_mae_m, 0.0f);
+
+  // 3. Missing depth_u16: alpha valid, depth unavailable
+  const GeomAlphaMetrics gm_nodepth = compute_geom_alpha_metrics(
+      W, H, d_a.data(), d_exp.data(), d_med.data(), d_solid.data(), true,
+      0, 0, nullptr, 0.0f, 0.0f, d_accum, nullptr);
+  EXPECT_TRUE(gm_nodepth.has_alpha);
+  EXPECT_FALSE(gm_nodepth.has_depth);
+  EXPECT_NEAR(gm_nodepth.alpha_mean, 0.80f, 1e-5f);
+  EXPECT_NEAR(gm_nodepth.hole_ratio_95, 1.0f, 1e-5f);
+  EXPECT_NEAR(gm_nodepth.hole_ratio_50, 0.0f, 1e-5f);
 }
 
 }  // namespace
