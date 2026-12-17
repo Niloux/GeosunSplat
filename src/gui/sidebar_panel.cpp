@@ -154,20 +154,28 @@ void drawStudioDatasetInspector(GuiAppContext& ctx, bool& request_reset_modal) {
       (st.state == app::SessionState::Completed || st.state == app::SessionState::Stopped) &&
       !last_run_dir.empty();
   const bool show_finalizing = !st.finalizing_stage.empty();
-  const bool show_sub_line = (st.iteration > 0 || running || paused);
+  const bool has_progress =
+      (st.iteration > 0 || running || paused || st.elapsed_seconds > 0.0 || st.last_eval.has_value());
 
-  // Dynamically measure bottom training panel height so 140%~150% zoom & wrapped text never clip
-  const float panel_inner_w = std::max(140.0f * dpi, ImGui::GetContentRegionAvail().x);
-  const float card_pad_x = 11.0f * dpi;
-  const float card_pad_y = 11.0f * dpi;
-  const float card_inner_w = std::max(100.0f * dpi, panel_inner_w - card_pad_x * 2.0f);
+  // Measure full-bleed docked training footer with exact zero-implicit-spacing accounting
+  const float footer_pad_x = 14.0f * dpi;
+  const float footer_pad_top = 11.0f * dpi;
+  const float footer_pad_bot = 12.0f * dpi;
+  const float panel_w = std::max(160.0f * dpi, ImGui::GetContentRegionAvail().x);
+  const float footer_inner_w = std::max(100.0f * dpi, panel_w - footer_pad_x * 2.0f);
+
+  const float body_lh = ImGui::GetTextLineHeight();
+  const float frame_h = ImGui::GetFrameHeight();
+  const ImVec2 base_item_spacing = style.ItemSpacing;
 
   ImGui::PushFont(nullptr, theme::kFontSizeSmall);
   const float small_lh = ImGui::GetTextLineHeight();
+  const float mono_small_delta =
+      ctx.fonts.mono ? theme::fontBaselineDelta(ctx.fonts.mono, theme::kFontSizeSmall) : 0.0f;
   float fin_text_h = 0.0f;
   if (show_finalizing) {
     const float spin_slot = (5.2f * 2.0f + 7.0f) * dpi;
-    const float wrap_w = std::max(60.0f * dpi, card_inner_w - spin_slot);
+    const float wrap_w = std::max(60.0f * dpi, footer_inner_w - spin_slot);
     fin_text_h = std::max(small_lh, ImGui::CalcTextSize(st.finalizing_stage.c_str(), nullptr, false, wrap_w).y);
   }
   ImGui::PopFont();
@@ -177,33 +185,35 @@ void drawStudioDatasetInspector(GuiAppContext& ctx, bool& request_reset_modal) {
   const float mono_small_lh = ImGui::GetTextLineHeight();
   ImGui::PopFont();
 
-  if (ctx.fonts.mono) ImGui::PushFont(ctx.fonts.mono, 16.5f);
-  const float kpi_val_lh = ImGui::GetTextLineHeight();
-  if (ctx.fonts.mono) ImGui::PopFont();
-  const float strip_h = small_lh + 3.0f * dpi + kpi_val_lh + 4.0f * dpi;
+  if (ctx.fonts.mono) ImGui::PushFont(ctx.fonts.mono, 17.0f);
+  else ImGui::PushFont(nullptr, 17.0f);
+  const float pct_lh = ImGui::GetTextLineHeight();
+  ImGui::PopFont();
 
-  const float item_sp = style.ItemSpacing.y;
-  const float frame_h = ImGui::GetFrameHeight();
-  const float row1_h = std::max(ImGui::GetTextLineHeight(), mono_small_lh + 1.0f * dpi);
-  float bottom_h = card_pad_y * 2.0f + 2.0f +
-                   row1_h + item_sp +
-                   10.0f * dpi + item_sp +
-                   item_sp +
-                   strip_h + item_sp +
-                   item_sp +
-                   frame_h + 2.0f * dpi;
-  if (show_sub_line) {
-    bottom_h += mono_small_lh + item_sp;
+  const float row1_h = std::max(body_lh, has_progress ? pct_lh : mono_small_lh);
+  const float bar_h = 5.5f * dpi + 5.0f * dpi;
+  const float kv_row_h = std::max(small_lh, mono_small_lh);
+  const float kv_row_gap = 6.0f * dpi;
+  const float kv_grid_h = kv_row_h * 2.0f + kv_row_gap;
+  const float divider_band_h = 17.0f * dpi;
+
+  float footer_h = footer_pad_top + row1_h + 7.0f * dpi + bar_h + 11.0f * dpi + frame_h + footer_pad_bot + 2.0f * dpi;
+  if (has_progress) {
+    footer_h += 4.0f * dpi + mono_small_lh + divider_band_h + kv_grid_h;
   }
   if (show_finalizing) {
-    bottom_h += item_sp + fin_text_h + item_sp;
+    footer_h += 8.0f * dpi + fin_text_h;
   }
   if (show_post_actions) {
-    bottom_h += item_sp * 2.0f + frame_h;
+    footer_h += 7.0f * dpi + frame_h;
   }
-  const float scroll_h = std::max(90.0f, ImGui::GetContentRegionAvail().y - bottom_h - item_sp);
 
-  ImGui::BeginChild("##StudioDsScroll", ImVec2(-1.0f, scroll_h), ImGuiChildFlags_None);
+  const float scroll_h = std::max(90.0f, ImGui::GetContentRegionAvail().y - footer_h);
+
+  ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(base_item_spacing.x, 0.0f));
+  ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(footer_pad_x, 12.0f * dpi));
+  ImGui::BeginChild("##StudioDsScroll", ImVec2(-1.0f, scroll_h), ImGuiChildFlags_AlwaysUseWindowPadding);
+  ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, base_item_spacing);
   {
     // 1. Input Scene Summary (flat, zero nested border box)
     {
@@ -468,130 +478,205 @@ void drawStudioDatasetInspector(GuiAppContext& ctx, bool& request_reset_modal) {
     }
     ImGui::EndDisabled();
   }
+  ImGui::PopStyleVar();
   ImGui::EndChild();
+  ImGui::PopStyleVar();
 
-  // Bottom Studio Training Status & Primary Controls (flat, zero nested KPI boxes)
-  ImGui::PushStyleColor(ImGuiCol_ChildBg, theme::colors::kBgElevated);
-  ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 6.0f * dpi);
-  ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(card_pad_x, card_pad_y));
-  ImGui::BeginChild("##StudioTrainCard", ImVec2(-1.0f, -1.0f), ImGuiChildFlags_Borders, ImGuiWindowFlags_NoScrollbar);
+  // Bottom Studio Training Footer: full-bleed docked surface + anchored progress + precision 2x2 KV grid
+  const ImVec4 kFooterBg{0.098f, 0.108f, 0.124f, 1.0f};  // #191B20 subtle surface lift above kBgSurface
+  ImGui::PushStyleColor(ImGuiCol_ChildBg, kFooterBg);
+  ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 0.0f);
+  ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(footer_pad_x, footer_pad_top));
+  ImGui::BeginChild("##StudioTrainFooter", ImVec2(-1.0f, -1.0f),
+                    ImGuiChildFlags_AlwaysUseWindowPadding, ImGuiWindowFlags_NoScrollbar);
   {
-    const float card_w = ImGui::GetContentRegionAvail().x;
-    const float hdr_y = ImGui::GetCursorPosY();
-    theme::statusBadge(stateLabel(st.state), stateColor(st.state));
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const ImVec2 fpos = ImGui::GetWindowPos();
+    const ImVec2 fsz = ImGui::GetWindowSize();
+    dl->AddLine(ImVec2(fpos.x, fpos.y + 0.5f), ImVec2(fpos.x + fsz.x, fpos.y + 0.5f),
+                theme::colors::u32(theme::colors::kBorderStrong), 1.0f);
+    dl->AddLine(ImVec2(fpos.x + 0.5f, fpos.y), ImVec2(fpos.x + 0.5f, fpos.y + fsz.y),
+                theme::colors::u32(theme::colors::kBorderSubtle), 1.0f);
 
+    const float card_w = ImGui::GetContentRegionAvail().x;
     const int total_it = std::max(1, st.total_iterations > 0 ? st.total_iterations : cfg.iterations);
     const int pct = std::clamp(
         static_cast<int>((static_cast<long long>(st.iteration) * 100LL) / static_cast<long long>(total_it)),
         0, 100);
-    const std::string step_str = (st.iteration > 0 || running || paused)
-                                     ? std::format("{} / {} ({}%)", theme::formatCount(st.iteration),
-                                                   theme::formatCount(total_it), pct)
-                                     : std::format("目标 {} 步", theme::formatCount(total_it));
-    if (ctx.fonts.mono) ImGui::PushFont(ctx.fonts.mono, theme::kFontSizeSmall);
-    else ImGui::PushFont(nullptr, theme::kFontSizeSmall);
-    const float step_w = ImGui::CalcTextSize(step_str.c_str()).x;
-    ImGui::SameLine(std::max(ImGui::GetCursorPosX() + 6.0f, ImGui::GetWindowContentRegionMax().x - step_w));
-    ImGui::SetCursorPosY(hdr_y + 1.0f * dpi);
-    ImGui::TextColored(theme::colors::kTextSecondary, "%s", step_str.c_str());
-    ImGui::PopFont();
 
-    const float progress = std::clamp(static_cast<float>(st.iteration) / static_cast<float>(total_it), 0.0f, 1.0f);
-    std::vector<theme::MilestoneTick> ticks;
-    std::vector<std::string> tick_labels;
-    buildMilestoneTicks(cfg, st.iteration, total_it, ticks, tick_labels);
-    theme::milestoneProgressBar(progress, 5.0f * dpi, running, ticks.data(), static_cast<int>(ticks.size()), dpi);
-
-    ImGui::Spacing();
-
-    // Flat 3-column typographic telemetry strip (Eval/Loss | Elapsed | ETA)
+    // Row 1: Status badge (left) + hero percentage or target steps (right)
     {
-      const ImVec2 strip_min = ImGui::GetCursorScreenPos();
-      const float col_w = card_w / 3.0f;
-      ImDrawList* dl = ImGui::GetWindowDrawList();
-      const ImU32 div_col = theme::colors::u32(theme::colors::kBorderSubtle);
+      const float r1_y = ImGui::GetCursorPosY();
+      ImGui::SetCursorPosY(r1_y + std::floor((row1_h - body_lh) * 0.5f + 0.5f));
+      theme::statusBadge(stateLabel(st.state), stateColor(st.state));
+      const float r1_left_end_x = ImGui::GetItemRectMax().x - ImGui::GetWindowPos().x;
 
-      const bool has_elapsed = (st.elapsed_seconds > 0.0 || running || paused || st.iteration > 0);
-      const std::string elapsed_s = has_elapsed ? formatDuration(st.elapsed_seconds) : "—";
-      const std::string eta_s = timing.eta_seconds.has_value() ? formatDuration(*timing.eta_seconds) : "—";
-
-      const char* col1_lbl = st.last_eval.has_value() ? "Eval PSNR" : "当前 Loss";
-      const ImVec4 col1_col = st.last_eval.has_value() ? theme::colors::kInfo : theme::colors::kTextPrimary;
-      const std::string col1_val = st.last_eval.has_value()
-                                       ? std::format("{:.2f} dB", st.last_eval->psnr)
-                                       : ((st.iteration > 0 && std::isfinite(st.loss))
-                                              ? std::format("{:.4f}", st.loss)
-                                              : "—");
-
-      auto drawMetricCol = [&](int idx, const char* lbl, const std::string& val, const ImVec4& val_col) {
-        const float x0 = strip_min.x + static_cast<float>(idx) * col_w;
-        const float pad_l = (idx == 0) ? 0.0f : (8.0f * dpi);
-        const float pad_r = (idx == 2) ? 0.0f : (6.0f * dpi);
-        const float avail_col_w = std::max(24.0f, col_w - pad_l - pad_r);
-        if (idx > 0) {
-          dl->AddLine(ImVec2(x0, strip_min.y + 2.0f * dpi),
-                      ImVec2(x0, strip_min.y + strip_h - 2.0f * dpi), div_col, 1.0f);
-        }
-        ImGui::PushFont(nullptr, theme::kFontSizeSmall);
-        dl->AddText(ImVec2(x0 + pad_l, strip_min.y), theme::colors::u32(theme::colors::kTextMuted), lbl);
+      if (has_progress) {
+        const std::string pct_s = std::format("{}%", pct);
+        const ImVec4 pct_col = running
+                                   ? theme::colors::kTextPrimary
+                                   : (st.state == app::SessionState::Completed ? theme::colors::kSuccess
+                                                                               : theme::colors::kTextSecondary);
+        if (ctx.fonts.mono) ImGui::PushFont(ctx.fonts.mono, 17.0f);
+        else ImGui::PushFont(nullptr, 17.0f);
+        const float pw = ImGui::CalcTextSize(pct_s.c_str()).x;
+        ImGui::SameLine(std::max(r1_left_end_x + 6.0f * dpi, ImGui::GetWindowContentRegionMax().x - pw));
+        ImGui::SetCursorPosY(r1_y + std::floor((row1_h - pct_lh) * 0.5f + 0.5f));
+        ImGui::TextColored(pct_col, "%s", pct_s.c_str());
         ImGui::PopFont();
-
-        if (ctx.fonts.mono) ImGui::PushFont(ctx.fonts.mono, 16.5f);
-        const std::string elided = theme::elideMiddleUtf8(val, avail_col_w, 0.55f);
-        dl->AddText(ImVec2(x0 + pad_l, strip_min.y + small_lh + 3.0f * dpi),
-                    theme::colors::u32(val_col), elided.c_str());
-        if (ctx.fonts.mono) ImGui::PopFont();
-      };
-
-      drawMetricCol(0, col1_lbl, col1_val, col1_col);
-      drawMetricCol(1, "已运行", elapsed_s, theme::colors::kTextPrimary);
-      drawMetricCol(2, "预计剩余", eta_s, running ? theme::colors::kTextPrimary : theme::colors::kTextMuted);
-
-      ImGui::Dummy(ImVec2(card_w, strip_h));
-      if (st.last_eval.has_value() && ImGui::IsItemHovered()) {
-        const auto& le = *st.last_eval;
-        std::string tip = std::format("SSIM {:.4f} · L1 {:.4f}", le.ssim, le.l1);
-        if (le.has_flip) tip += std::format("\nFLIP {:.4f} (p95 {:.4f})", le.flip_mean, le.flip_p95);
-        if (le.has_perceptual) tip += std::format("\nLPIPS {:.4f} · DISTS {:.4f}", le.lpips, le.dists);
-        if (le.has_depth) tip += std::format("\nDepth MAE {:.4f} m", le.depth_mae_m);
-        if (le.has_alpha) tip += std::format("\nHole<95% {:.2f}%", le.hole_ratio_95 * 100.0f);
-        if (st.iteration > 0 && std::isfinite(st.loss)) {
-          tip += std::format("\n当前 Loss {:.5f}", st.loss);
-        }
-        ImGui::SetTooltip("%s", tip.c_str());
+      } else {
+        const std::string tgt_s = std::format("目标 {} 步", theme::formatCount(total_it));
+        if (ctx.fonts.mono) ImGui::PushFont(ctx.fonts.mono, theme::kFontSizeSmall);
+        else ImGui::PushFont(nullptr, theme::kFontSizeSmall);
+        const float tw = ImGui::CalcTextSize(tgt_s.c_str()).x;
+        ImGui::SameLine(std::max(r1_left_end_x + 6.0f * dpi, ImGui::GetWindowContentRegionMax().x - tw));
+        ImGui::SetCursorPosY(r1_y + std::floor((row1_h - mono_small_lh) * 0.5f + 0.5f));
+        ImGui::TextColored(theme::colors::kTextSecondary, "%s", tgt_s.c_str());
+        ImGui::PopFont();
       }
+      ImGui::SetCursorPosY(r1_y + row1_h);
     }
 
-    if (show_sub_line) {
-      if (ctx.fonts.mono) ImGui::PushFont(ctx.fonts.mono, theme::kFontSizeSmall);
-      else ImGui::PushFont(nullptr, theme::kFontSizeSmall);
-      std::string sub_s;
-      if (st.iteration > 0 && std::isfinite(st.loss)) {
-        sub_s = std::format("Loss {:.4f}", st.loss);
+    // Row 2: Milestone progress bar
+    ImGui::Dummy(ImVec2(0.0f, 7.0f * dpi));
+    {
+      const float progress = std::clamp(static_cast<float>(st.iteration) / static_cast<float>(total_it), 0.0f, 1.0f);
+      std::vector<theme::MilestoneTick> ticks;
+      std::vector<std::string> tick_labels;
+      buildMilestoneTicks(cfg, st.iteration, total_it, ticks, tick_labels);
+      theme::milestoneProgressBar(progress, 5.5f * dpi, running, ticks.data(), static_cast<int>(ticks.size()), dpi);
+    }
+
+    if (has_progress) {
+      // Row 3: Progress caption directly anchored below bar (steps left, speed right)
+      ImGui::Dummy(ImVec2(0.0f, 4.0f * dpi));
+      {
+        const float r3_y = ImGui::GetCursorPosY();
+        const std::string step_s = std::format("{} / {} 步", theme::formatCount(st.iteration),
+                                               theme::formatCount(total_it));
+        if (ctx.fonts.mono) ImGui::PushFont(ctx.fonts.mono, theme::kFontSizeSmall);
+        else ImGui::PushFont(nullptr, theme::kFontSizeSmall);
+        ImGui::TextColored(theme::colors::kTextSecondary, "%s", step_s.c_str());
+        const float r3_left_end_x = ImGui::GetItemRectMax().x - ImGui::GetWindowPos().x;
+
+        std::string spd_s;
+        if (timing.effective_ips > 0.01) {
+          spd_s = std::format("{:.1f} it/s", timing.effective_ips);
+        } else if (running) {
+          spd_s = "热身中...";
+        }
+        if (!spd_s.empty()) {
+          const float sw = ImGui::CalcTextSize(spd_s.c_str()).x;
+          ImGui::SameLine(std::max(r3_left_end_x + 6.0f * dpi, ImGui::GetWindowContentRegionMax().x - sw));
+          ImGui::TextColored(theme::colors::kTextMuted, "%s", spd_s.c_str());
+        }
+        ImGui::PopFont();
+        ImGui::SetCursorPosY(r3_y + mono_small_lh);
       }
-      if (timing.effective_ips > 0.01) {
-        if (!sub_s.empty()) sub_s += "  ·  ";
-        sub_s += std::format("{:.1f} it/s", timing.effective_ips);
-      } else if (sub_s.empty()) {
-        sub_s = "正在热身迭代...";
+
+      // Subtle inner hairline between progress section and 2x2 metrics grid
+      {
+        const ImVec2 dmin = ImGui::GetCursorScreenPos();
+        const float line_y = std::floor(dmin.y + divider_band_h * 0.5f) + 0.5f;
+        dl->AddLine(ImVec2(dmin.x, line_y), ImVec2(dmin.x + card_w, line_y),
+                    theme::colors::u32(theme::colors::kBorderSubtle), 1.0f);
+        ImGui::Dummy(ImVec2(card_w, divider_band_h));
       }
-      ImGui::TextColored(theme::colors::kTextMuted, "%s", sub_s.c_str());
-      ImGui::PopFont();
+
+      // Row 4: Precision 2x2 key-value grid (Quality on left | Timing on right)
+      {
+        const ImVec2 grid_min = ImGui::GetCursorScreenPos();
+        const float mid_x = std::floor(grid_min.x + card_w * 0.5f) + 0.5f;
+        const float col_pad = 10.0f * dpi;
+        const float left_x0 = grid_min.x;
+        const float left_x1 = mid_x - col_pad;
+        const float right_x0 = mid_x + col_pad;
+        const float right_x1 = grid_min.x + card_w;
+        const float row0_y = grid_min.y;
+        const float row1_y = grid_min.y + kv_row_h + kv_row_gap;
+
+        dl->AddLine(ImVec2(mid_x, grid_min.y + 1.0f * dpi),
+                    ImVec2(mid_x, grid_min.y + kv_grid_h - 1.0f * dpi),
+                    theme::colors::u32(theme::colors::kBorderSubtle), 1.0f);
+
+        const std::string psnr_val = st.last_eval.has_value()
+                                         ? std::format("{:.2f} dB", st.last_eval->psnr)
+                                         : "—";
+        const std::string loss_val = (st.iteration > 0 && std::isfinite(st.loss))
+                                         ? std::format("{:.4f}", st.loss)
+                                         : "—";
+        const std::string elapsed_val = formatDuration(st.elapsed_seconds);
+        const std::string eta_val = timing.eta_seconds.has_value()
+                                        ? formatDuration(*timing.eta_seconds)
+                                        : "—";
+
+        auto drawKvCell = [&](float x0, float x1, float y, const char* lbl, const char* short_lbl,
+                              const std::string& val, const ImVec4& val_col) {
+          const float cell_w = std::max(40.0f, x1 - x0);
+          if (ctx.fonts.mono) ImGui::PushFont(ctx.fonts.mono, theme::kFontSizeSmall);
+          else ImGui::PushFont(nullptr, theme::kFontSizeSmall);
+          const float vw = ImGui::CalcTextSize(val.c_str()).x;
+          ImGui::PopFont();
+
+          ImGui::PushFont(nullptr, theme::kFontSizeSmall);
+          const char* use_lbl = lbl;
+          float lw = ImGui::CalcTextSize(use_lbl).x;
+          if (short_lbl && lw + vw + 6.0f * dpi > cell_w) {
+            use_lbl = short_lbl;
+            lw = ImGui::CalcTextSize(use_lbl).x;
+          }
+          const float lbl_y = std::floor(y + (kv_row_h - small_lh) * 0.5f + 0.5f);
+          dl->AddText(ImVec2(x0, lbl_y), theme::colors::u32(theme::colors::kTextMuted), use_lbl);
+          ImGui::PopFont();
+
+          if (ctx.fonts.mono) ImGui::PushFont(ctx.fonts.mono, theme::kFontSizeSmall);
+          else ImGui::PushFont(nullptr, theme::kFontSizeSmall);
+          const float max_val_w = std::max(24.0f, cell_w - lw - 4.0f * dpi);
+          const std::string disp_val = theme::elideMiddleUtf8(val, max_val_w, 0.55f);
+          const float disp_vw = ImGui::CalcTextSize(disp_val.c_str()).x;
+          const float val_y = std::floor(lbl_y + mono_small_delta + 0.5f);
+          dl->AddText(ImVec2(std::max(x0 + lw + 4.0f * dpi, x1 - disp_vw), val_y),
+                      theme::colors::u32(val_col), disp_val.c_str());
+          ImGui::PopFont();
+        };
+
+        drawKvCell(left_x0, left_x1, row0_y, "Eval PSNR", "PSNR", psnr_val,
+                   st.last_eval.has_value() ? theme::colors::kInfo : theme::colors::kTextMuted);
+        drawKvCell(left_x0, left_x1, row1_y, "当前 Loss", "Loss", loss_val,
+                   (st.iteration > 0 && std::isfinite(st.loss)) ? theme::colors::kTextPrimary : theme::colors::kTextMuted);
+        drawKvCell(right_x0, right_x1, row0_y, "已运行", nullptr, elapsed_val, theme::colors::kTextPrimary);
+        drawKvCell(right_x0, right_x1, row1_y, "预计剩余", "剩余", eta_val,
+                   (running && timing.eta_seconds.has_value()) ? theme::colors::kTextPrimary : theme::colors::kTextMuted);
+
+        ImGui::Dummy(ImVec2(card_w, kv_grid_h));
+        if (st.last_eval.has_value() && ImGui::IsItemHovered()) {
+          const auto& le = *st.last_eval;
+          std::string tip = std::format("SSIM {:.4f} · L1 {:.4f}", le.ssim, le.l1);
+          if (le.has_flip) tip += std::format("\nFLIP {:.4f} (p95 {:.4f})", le.flip_mean, le.flip_p95);
+          if (le.has_perceptual) tip += std::format("\nLPIPS {:.4f} · DISTS {:.4f}", le.lpips, le.dists);
+          if (le.has_depth) tip += std::format("\nDepth MAE {:.4f} m", le.depth_mae_m);
+          if (le.has_alpha) tip += std::format("\nHole<95% {:.2f}%", le.hole_ratio_95 * 100.0f);
+          if (st.iteration > 0 && std::isfinite(st.loss)) {
+            tip += std::format("\n当前 Loss {:.5f}", st.loss);
+          }
+          ImGui::SetTooltip("%s", tip.c_str());
+        }
+      }
     }
 
     if (show_finalizing) {
-      ImGui::Spacing();
+      ImGui::Dummy(ImVec2(0.0f, 8.0f * dpi));
       drawInlineFinalizingRow(st.finalizing_stage, dpi);
     }
 
-    ImGui::Spacing();
+    ImGui::Dummy(ImVec2(0.0f, 11.0f * dpi));
     drawTrainActionRow(ctx, card_w, false, request_reset_modal);
 
     if (show_post_actions) {
-      ImGui::Spacing();
+      ImGui::Dummy(ImVec2(0.0f, 7.0f * dpi));
       const bool has_ckpt_resume = !saved_ckpt.empty();
       const int n_btns = has_ckpt_resume ? 3 : 2;
-      const float q_gap = style.ItemSpacing.x * 0.7f;
+      const float q_gap = base_item_spacing.x * 0.7f;
       const float q_w = std::max(54.0f * dpi, (card_w - q_gap * static_cast<float>(n_btns - 1)) / static_cast<float>(n_btns));
 
       if (theme::iconTextButton("输出目录##PostOpenOut", theme::IconType::Folder, ImVec2(q_w, 0.0f))) {
@@ -615,7 +700,7 @@ void drawStudioDatasetInspector(GuiAppContext& ctx, bool& request_reset_modal) {
     }
   }
   ImGui::EndChild();
-  ImGui::PopStyleVar(2);
+  ImGui::PopStyleVar(3);
   ImGui::PopStyleColor();
 }
 
@@ -1026,6 +1111,7 @@ void draw_sidebar_panel(
   if (cur_right_w <= 2.0f * dpi) return;
 
   const bool effective_lab = ctx.lab_mode && ctx.isDatasetScene();
+  const bool full_bleed_sidebar = effective_lab || ctx.isDatasetScene();
   const float panel_x = vp->Pos.x + vp->Size.x - cur_right_w;
   ImGui::SetNextWindowPos(ImVec2(panel_x, body_y));
   ImGui::SetNextWindowSize(ImVec2(target_right_w, body_h));
@@ -1033,7 +1119,7 @@ void draw_sidebar_panel(
   ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
   ImGui::PushStyleVar(
       ImGuiStyleVar_WindowPadding,
-      effective_lab ? ImVec2(0.0f, 0.0f) : ImVec2(12.0f * dpi, 11.0f * dpi));
+      full_bleed_sidebar ? ImVec2(0.0f, 0.0f) : ImVec2(12.0f * dpi, 11.0f * dpi));
   ImGui::Begin("##RightInspector", nullptr,
                ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
                    ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoSavedSettings |
