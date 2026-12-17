@@ -3,10 +3,12 @@
 #include "engine/losses/grazing_surfel_prior.hpp"
 
 #include "base/cuda_check.hpp"
+#include "engine/raster/raster_math.cuh"
 
-#include <cub/cub.cuh>
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <unordered_map>
 #include <vector>
 
 namespace geosun::splat {
@@ -19,8 +21,99 @@ constexpr float kSbMaxRawRgb = 12.0f;
 constexpr float kSbMinBeta = -4.0f;
 constexpr float kSbMaxBeta = 6.0f;
 
-__device__ __forceinline__ float clampf(float x, float lo, float hi) {
+constexpr uint64_t kEmptySurfelKey = ~uint64_t{0};
+constexpr int64_t kSurfelCoordBias = 1048576;  // 1 << 20: covers +-1,048,575 voxels (~+-262 km at 0.25m)
+
+__host__ __device__ __forceinline__ float clampf(float x, float lo, float hi) {
   return fminf(fmaxf(x, lo), hi);
+}
+
+__host__ __device__ __forceinline__ uint64_t pack_surfel_voxel_key(
+    int64_t ix, int64_t iy, int64_t iz) noexcept {
+  if (ix < -kSurfelCoordBias || ix >= kSurfelCoordBias ||
+      iy < -kSurfelCoordBias || iy >= kSurfelCoordBias ||
+      iz < -kSurfelCoordBias || iz >= kSurfelCoordBias) {
+    return kEmptySurfelKey;
+  }
+  const uint64_t ux = static_cast<uint64_t>(ix + kSurfelCoordBias) & 0x1FFFFFULL;
+  const uint64_t uy = static_cast<uint64_t>(iy + kSurfelCoordBias) & 0x1FFFFFULL;
+  const uint64_t uz = static_cast<uint64_t>(iz + kSurfelCoordBias) & 0x1FFFFFULL;
+  return ux | (uy << 21) | (uz << 42);
+}
+
+__host__ __device__ __forceinline__ uint32_t hash_surfel_key(uint64_t key) noexcept {
+  key ^= key >> 30;
+  key *= 0xbf58476d1ce4e5b9ULL;
+  key ^= key >> 27;
+  key *= 0x94d049bb133111ebULL;
+  key ^= key >> 31;
+  return static_cast<uint32_t>(key ^ (key >> 32));
+}
+
+__host__ __device__ __forceinline__ float compute_surfel_trust_weight(
+    int32_t fov_hits, int32_t free_rejects) noexcept {
+  const float h = static_cast<float>(fov_hits);
+  const float r = static_cast<float>(free_rejects);
+  const float p_trust = h / (h + 1.5f * r + 1.0f);
+  const float t = (p_trust - 0.35f) / 0.35f;
+  const float tc = t < 0.0f ? 0.0f : (t > 1.0f ? 1.0f : t);
+  return tc * tc * (3.0f - 2.0f * tc);
+}
+
+__device__ __forceinline__ int32_t lookup_surfel_slot(
+    const uint64_t* __restrict__ table_keys,
+    const int32_t* __restrict__ table_vals,
+    uint32_t table_mask,
+    int64_t ix,
+    int64_t iy,
+    int64_t iz) noexcept {
+  const uint64_t key = pack_surfel_voxel_key(ix, iy, iz);
+  if (key == kEmptySurfelKey || table_keys == nullptr || table_vals == nullptr) {
+    return -1;
+  }
+  uint32_t slot = hash_surfel_key(key) & table_mask;
+  for (uint32_t probe = 0; probe <= table_mask; ++probe) {
+    const uint64_t k = table_keys[slot];
+    if (k == key) return table_vals[slot];
+    if (k == kEmptySurfelKey) return -1;
+    slot = (slot + 1u) & table_mask;
+  }
+  return -1;
+}
+
+__device__ __forceinline__ bool coord_to_voxel(
+    float c, float inv_v, float offset, int64_t& out_idx) noexcept {
+  if (!isfinite(c)) return false;
+  const float v = floorf(c * inv_v + offset);
+  if (!isfinite(v) || fabsf(v) >= float(kSurfelCoordBias - 2)) return false;
+  out_idx = static_cast<int64_t>(v);
+  return true;
+}
+
+__device__ __forceinline__ bool depth_patch_is_smooth(
+    const float* __restrict__ depth_map,
+    int width,
+    int height,
+    int px,
+    int py,
+    float center_depth,
+    float rel_tol,
+    float abs_tol) noexcept {
+  if (depth_map == nullptr || px <= 0 || px + 1 >= width || py <= 0 || py + 1 >= height) {
+    return false;
+  }
+  const float tol = rel_tol * center_depth + abs_tol;
+  for (int dy = -1; dy <= 1; ++dy) {
+    const int ny = py + dy;
+    for (int dx = -1; dx <= 1; ++dx) {
+      if (dx == 0 && dy == 0) continue;
+      const float dn = fabsf(depth_map[size_t(ny) * size_t(width) + size_t(px + dx)]);
+      if (!(dn > 0.0f) || !isfinite(dn) || fabsf(dn - center_depth) > tol) {
+        return false;
+      }
+    }
+  }
+  return true;
 }
 
 __device__ __forceinline__ float sb_softplus(float x, float& d_out_dx) {
@@ -41,8 +134,6 @@ __device__ __forceinline__ float sb_softplus(float x, float& d_out_dx) {
 
 __device__ __forceinline__ void eval_skybox_sh_dir(
     const float* coeffs, int degree, float dx, float dy, float dz, float rgb[3]) {
-  // SkyboxSH::coeffs is channel-major [3][16]: channel c at coeffs[c * 16 + k].
-  // Matches eval_sh_deg3 in gaussian_model.cu bit-for-bit.
   constexpr float C1 = 0.4886025119029199f;
   constexpr float C2_0 = 1.0925484305920792f;
   constexpr float C2_1 = -1.0925484305920792f;
@@ -86,246 +177,108 @@ __device__ __forceinline__ void eval_skybox_sh_dir(
   }
 }
 
-__device__ __forceinline__ uint64_t hash_cell_3d(int32_t ix, int32_t iy, int32_t iz) {
-  uint64_t x = static_cast<uint64_t>(ix + (1 << 20)) & 0x1FFFFFULL;
-  uint64_t y = static_cast<uint64_t>(iy + (1 << 20)) & 0x1FFFFFULL;
-  uint64_t z = static_cast<uint64_t>(iz + (1 << 20)) & 0x1FFFFFULL;
-  return (x << 42) | (y << 21) | z;
-}
-
-constexpr uint64_t kInvalidCellKey = 0xFFFFFFFFFFFFFFFFULL;
-
-__global__ void compute_cell_keys_kernel(
-    int n, float inv_cell, const float* __restrict__ means,
-    const uint8_t* __restrict__ free_mask,
-    uint64_t* __restrict__ keys, int* __restrict__ indices) {
-  int i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i >= n) return;
-  indices[i] = i;
-  if (free_mask != nullptr && free_mask[i] != 0u) {
-    keys[i] = kInvalidCellKey;
-    return;
-  }
-  float px = means[i * 3 + 0];
-  float py = means[i * 3 + 1];
-  float pz = means[i * 3 + 2];
-  if (!isfinite(px) || !isfinite(py) || !isfinite(pz)) {
-    keys[i] = kInvalidCellKey;
-    return;
-  }
-  int32_t ix = int32_t(floorf(px * inv_cell));
-  int32_t iy = int32_t(floorf(py * inv_cell));
-  int32_t iz = int32_t(floorf(pz * inv_cell));
-  keys[i] = hash_cell_3d(ix, iy, iz);
-}
-
-__device__ __forceinline__ int lower_bound_u64(const uint64_t* arr, int n, uint64_t key) {
-  int lo = 0, hi = n;
-  while (lo < hi) {
-    int mid = lo + ((hi - lo) >> 1);
-    if (arr[mid] < key) lo = mid + 1;
-    else hi = mid;
-  }
-  return lo;
-}
-
-__device__ __forceinline__ int upper_bound_u64(const uint64_t* arr, int n, uint64_t key) {
-  int lo = 0, hi = n;
-  while (lo < hi) {
-    int mid = lo + ((hi - lo) >> 1);
-    if (arr[mid] <= key) lo = mid + 1;
-    else hi = mid;
-  }
-  return lo;
-}
-
-__device__ __forceinline__ void jacobi_smallest_eigen_3x3(
-    float m00, float m01, float m02, float m11, float m12, float m22,
-    float& l0, float& l1, float& l2, float n_out[3]) {
-  float A[3][3] = {{m00, m01, m02}, {m01, m11, m12}, {m02, m12, m22}};
-  float V[3][3] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}};
-
-  for (int sweep = 0; sweep < 6; ++sweep) {
-    for (int p = 0; p < 2; ++p) {
-      for (int q = p + 1; q < 3; ++q) {
-        float apq = A[p][q];
-        if (fabsf(apq) < 1e-10f) continue;
-        float tau = (A[q][q] - A[p][p]) / (2.0f * apq);
-        float t = (tau >= 0.0f) ? (1.0f / (tau + sqrtf(1.0f + tau * tau)))
-                                : (-1.0f / (-tau + sqrtf(1.0f + tau * tau)));
-        float c = rsqrtf(1.0f + t * t);
-        float s = t * c;
-        float app = A[p][p] - t * apq;
-        float aqq = A[q][q] + t * apq;
-        A[p][p] = app;
-        A[q][q] = aqq;
-        A[p][q] = 0.0f;
-        A[q][p] = 0.0f;
-        for (int r = 0; r < 3; ++r) {
-          if (r != p && r != q) {
-            float arp = A[r][p];
-            float arq = A[r][q];
-            A[r][p] = A[p][r] = c * arp - s * arq;
-            A[r][q] = A[q][r] = s * arp + c * arq;
-          }
-          float vrp = V[r][p];
-          float vrq = V[r][q];
-          V[r][p] = c * vrp - s * vrq;
-          V[r][q] = s * vrp + c * vrq;
-        }
-      }
-    }
-  }
-
-  float e[3] = {A[0][0], A[1][1], A[2][2]};
-  int ord[3] = {0, 1, 2};
-  if (e[ord[1]] < e[ord[0]]) { int tmp = ord[0]; ord[0] = ord[1]; ord[1] = tmp; }
-  if (e[ord[2]] < e[ord[1]]) { int tmp = ord[1]; ord[1] = ord[2]; ord[2] = tmp; }
-  if (e[ord[1]] < e[ord[0]]) { int tmp = ord[0]; ord[0] = ord[1]; ord[1] = tmp; }
-
-  l0 = e[ord[0]];
-  l1 = e[ord[1]];
-  l2 = e[ord[2]];
-  int k0 = ord[0];
-  n_out[0] = V[0][k0];
-  n_out[1] = V[1][k0];
-  n_out[2] = V[2][k0];
-}
-
-__global__ void build_planar_surfels_kernel(
-    int query_n, int ref_n, float radius_m, float inv_cell,
-    const float* __restrict__ query_means,
-    const uint8_t* __restrict__ query_free_mask,
-    const int* __restrict__ query_order,
-    const float* __restrict__ ref_means,
-    const uint64_t* __restrict__ ref_sorted_keys,
-    const int* __restrict__ ref_sorted_indices,
-    uint8_t* __restrict__ has_surfel,
-    float* __restrict__ surfel_anchors,
-    float* __restrict__ surfel_normals) {
-  int tid = blockIdx.x * blockDim.x + threadIdx.x;
-  if (tid >= query_n) return;
-  int i = (query_order != nullptr) ? query_order[tid] : tid;
-
-  float px = query_means[i * 3 + 0];
-  float py = query_means[i * 3 + 1];
-  float pz = query_means[i * 3 + 2];
-
-  if ((query_free_mask != nullptr && query_free_mask[i] != 0u) ||
-      !isfinite(px) || !isfinite(py) || !isfinite(pz)) {
-    has_surfel[i] = 0;
-    surfel_anchors[i * 3 + 0] = isfinite(px) ? px : 0.0f;
-    surfel_anchors[i * 3 + 1] = isfinite(py) ? py : 0.0f;
-    surfel_anchors[i * 3 + 2] = isfinite(pz) ? pz : 0.0f;
-    surfel_normals[i * 3 + 0] = 0.0f;
-    surfel_normals[i * 3 + 1] = 0.0f;
-    surfel_normals[i * 3 + 2] = 1.0f;
-    return;
-  }
-
-  int32_t cx = int32_t(floorf(px * inv_cell));
-  int32_t cy = int32_t(floorf(py * inv_cell));
-  int32_t cz = int32_t(floorf(pz * inv_cell));
-
-  // Un-truncated 27-cell shifted double-precision PCA (eliminates the single-voxel 128 cap
-  // that truncated 90-93% of dense real-scene LAS points and skewed corner/wall normals).
-  // Per-cell uniform stride only activates above 256 pts/cell (never on normal 2.5 cm LAS).
-  const double r2 = double(radius_m) * double(radius_m);
+struct VoxelAccum {
+  double p0x = 0.0, p0y = 0.0, p0z = 0.0;
   double sx = 0.0, sy = 0.0, sz = 0.0;
-  double sxx = 0.0, sxy = 0.0, sxz = 0.0, syy = 0.0, syz = 0.0, szz = 0.0;
-  int cnt = 0;
+  double sxx = 0.0, sxy = 0.0, sxz = 0.0;
+  double syy = 0.0, syz = 0.0, szz = 0.0;
+  int32_t count = 0;
+};
 
-  constexpr int kMaxSamplesPerCell = 256;
-  for (int dz = -1; dz <= 1; ++dz) {
-    for (int dy = -1; dy <= 1; ++dy) {
-      for (int dx = -1; dx <= 1; ++dx) {
-        const uint64_t key = hash_cell_3d(cx + dx, cy + dy, cz + dz);
-        const int pos0 = lower_bound_u64(ref_sorted_keys, ref_n, key);
-        if (pos0 >= ref_n || ref_sorted_keys[pos0] != key) continue;
-        const int pos1 = upper_bound_u64(ref_sorted_keys, ref_n, key);
-        const int cell_len = pos1 - pos0;
-        const int step = (cell_len > kMaxSamplesPerCell)
-                             ? ((cell_len + kMaxSamplesPerCell - 1) / kMaxSamplesPerCell)
-                             : 1;
-        for (int pos = pos0; pos < pos1; pos += step) {
-          const int j = ref_sorted_indices[pos];
-          const double ddx = double(ref_means[j * 3 + 0]) - double(px);
-          const double ddy = double(ref_means[j * 3 + 1]) - double(py);
-          const double ddz = double(ref_means[j * 3 + 2]) - double(pz);
-          if (ddx * ddx + ddy * ddy + ddz * ddz <= r2) {
-            sx += ddx; sy += ddy; sz += ddz;
-            sxx += ddx * ddx; sxy += ddx * ddy; sxz += ddx * ddz;
-            syy += ddy * ddy; syz += ddy * ddz; szz += ddz * ddz;
-            ++cnt;
-          }
-        }
-      }
+// 3x3 symmetric FP64 Jacobi eigensolver; outputs sorted eigenvalues (l0 <= l1 <= l2) and columns in V.
+void jacobi_eigen_3x3_host(
+    double A[3][3],
+    std::array<double, 3>& evals,
+    double V[3][3]) noexcept {
+  for (int r = 0; r < 3; ++r) {
+    for (int c = 0; c < 3; ++c) {
+      V[r][c] = (r == c) ? 1.0 : 0.0;
     }
   }
 
-  if (cnt >= 6) {
-    const double inv_c = 1.0 / double(cnt);
-    const double mx = sx * inv_c, my = sy * inv_c, mz = sz * inv_c;
-    const float c00 = float(sxx * inv_c - mx * mx);
-    const float c01 = float(sxy * inv_c - mx * my);
-    const float c02 = float(sxz * inv_c - mx * mz);
-    const float c11 = float(syy * inv_c - my * my);
-    const float c12 = float(syz * inv_c - my * mz);
-    const float c22 = float(szz * inv_c - mz * mz);
+  constexpr int kMaxIter = 48;
+  for (int iter = 0; iter < kMaxIter; ++iter) {
+    int p = 0, q = 1;
+    double max_off = std::abs(A[0][1]);
+    if (std::abs(A[0][2]) > max_off) {
+      max_off = std::abs(A[0][2]);
+      p = 0; q = 2;
+    }
+    if (std::abs(A[1][2]) > max_off) {
+      max_off = std::abs(A[1][2]);
+      p = 1; q = 2;
+    }
+    if (max_off < 1.0e-15) break;
 
-    float l0, l1, l2, norm[3];
-    jacobi_smallest_eigen_3x3(c00, c01, c02, c11, c12, c22, l0, l1, l2, norm);
+    const double app = A[p][p];
+    const double aqq = A[q][q];
+    const double apq = A[p][q];
+    const double tau = (aqq - app) / (2.0 * apq);
+    const double t = (tau >= 0.0)
+                         ? (1.0 / (tau + std::sqrt(1.0 + tau * tau)))
+                         : (-1.0 / (-tau + std::sqrt(1.0 + tau * tau)));
+    const double c = 1.0 / std::sqrt(1.0 + t * t);
+    const double s = t * c;
 
-    if (l1 > 1e-8f && l0 / l1 < 0.15f) {
-      has_surfel[i] = 1;
-      surfel_anchors[i * 3 + 0] = float(double(px) + mx);
-      surfel_anchors[i * 3 + 1] = float(double(py) + my);
-      surfel_anchors[i * 3 + 2] = float(double(pz) + mz);
-      surfel_normals[i * 3 + 0] = norm[0];
-      surfel_normals[i * 3 + 1] = norm[1];
-      surfel_normals[i * 3 + 2] = norm[2];
-      return;
+    A[p][p] = app - t * apq;
+    A[q][q] = aqq + t * apq;
+    A[p][q] = 0.0;
+    A[q][p] = 0.0;
+
+    const int r = 3 - p - q;
+    const double arp = A[r][p];
+    const double arq = A[r][q];
+    A[r][p] = c * arp - s * arq;
+    A[p][r] = A[r][p];
+    A[r][q] = s * arp + c * arq;
+    A[q][r] = A[r][q];
+
+    for (int i = 0; i < 3; ++i) {
+      const double vip = V[i][p];
+      const double viq = V[i][q];
+      V[i][p] = c * vip - s * viq;
+      V[i][q] = s * vip + c * viq;
     }
   }
 
-  has_surfel[i] = 0;
-  surfel_anchors[i * 3 + 0] = px;
-  surfel_anchors[i * 3 + 1] = py;
-  surfel_anchors[i * 3 + 2] = pz;
-  surfel_normals[i * 3 + 0] = 0.0f;
-  surfel_normals[i * 3 + 1] = 0.0f;
-  surfel_normals[i * 3 + 2] = 1.0f;
+  std::array<int, 3> order = {0, 1, 2};
+  const std::array<double, 3> raw_evals = {
+      std::max(0.0, A[0][0]),
+      std::max(0.0, A[1][1]),
+      std::max(0.0, A[2][2]),
+  };
+  std::sort(order.begin(), order.end(), [&](int a, int b) {
+    return raw_evals[size_t(a)] < raw_evals[size_t(b)];
+  });
+
+  double V_sorted[3][3]{};
+  for (int col = 0; col < 3; ++col) {
+    const int src = order[size_t(col)];
+    evals[size_t(col)] = raw_evals[size_t(src)];
+    for (int row = 0; row < 3; ++row) {
+      V_sorted[row][col] = V[row][src];
+    }
+  }
+  for (int row = 0; row < 3; ++row) {
+    for (int col = 0; col < 3; ++col) {
+      V[row][col] = V_sorted[row][col];
+    }
+  }
 }
 
-__global__ void gather_surfels_kernel(
-    int new_count,
-    const int* __restrict__ new_to_old,
-    const uint8_t* __restrict__ old_has,
-    const float* __restrict__ old_anchors,
-    const float* __restrict__ old_normals,
-    const float* __restrict__ old_cos,
-    uint8_t* __restrict__ new_has,
-    float* __restrict__ new_anchors,
-    float* __restrict__ new_normals,
-    float* __restrict__ new_cos) {
-  int i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i >= new_count) return;
-  int src = new_to_old[i];
-  if (src >= 0) {
-    new_has[i] = old_has[src];
-    new_cos[i] = old_cos[src];
-    for (int k = 0; k < 3; ++k) {
-      new_anchors[i * 3 + k] = old_anchors[src * 3 + k];
-      new_normals[i * 3 + k] = old_normals[src * 3 + k];
-    }
-  } else {
-    new_has[i] = 0;
-    new_cos[i] = 0.0f;
-    for (int k = 0; k < 3; ++k) {
-      new_anchors[i * 3 + k] = 0.0f;
-      new_normals[i * 3 + k] = 0.0f;
-    }
+__host__ __device__ __forceinline__ bool point_in_cropbox_reg(
+    float px, float py, float pz, const OrientedCropBox& box) {
+  if (!box.enabled) return true;
+  const float rx = px - box.center[0];
+  const float ry = py - box.center[1];
+  const float rz = pz - box.center[2];
+  for (int a = 0; a < 3; ++a) {
+    const float p = box.R_world_to_box[a * 3 + 0] * rx +
+                    box.R_world_to_box[a * 3 + 1] * ry +
+                    box.R_world_to_box[a * 3 + 2] * rz;
+    if (fabsf(p) > box.half_extent[a]) return false;
   }
+  return true;
 }
 
 __device__ __forceinline__ void quat_basis_column(
@@ -365,14 +318,178 @@ __device__ __forceinline__ void vjp_quat_basis_column(
   }
 }
 
+struct SurfelTablePod {
+  const uint64_t* table_keys = nullptr;
+  const int32_t* table_vals = nullptr;
+  uint32_t table_mask = 0;
+  float voxel_size = 0.25f;
+  const float* centroids = nullptr;
+  const float* normals = nullptr;
+  const int32_t* live_counts = nullptr;
+  const int32_t* fov_hits = nullptr;
+  const int32_t* free_rejects = nullptr;
+  const float* max_cos_inc = nullptr;
+  bool has_observability = false;
+};
+
+__global__ void update_surfel_observability_kernel(
+    int num_surfels,
+    const float* __restrict__ centroids,
+    const float* __restrict__ normals,
+    SurfelObservabilityInput obs,
+    float max_theta,
+    int32_t* __restrict__ fov_hits,
+    int32_t* __restrict__ free_rejects,
+    float* __restrict__ max_cos_inc) {
+  const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx >= num_surfels || obs.cam.width <= 0 || obs.cam.height <= 0) return;
+
+  using namespace raster::detail;
+  const f3 w = {centroids[idx * 3 + 0], centroids[idx * 3 + 1], centroids[idx * 3 + 2]};
+  const f3 n_w = {normals[idx * 3 + 0], normals[idx * 3 + 1], normals[idx * 3 + 2]};
+
+  const f3 t0 = make_f3(obs.cam.t_w2c[0], obs.cam.t_w2c[1], obs.cam.t_w2c[2]);
+  const f3 p_c0 = mul_mat3(obs.cam.R_w2c, w) + t0;
+
+  float u = 0.0f, v = 0.0f;
+  f3 p_s{};
+  float s_shutter = 0.0f;
+  if (!project_cam0_point_rs(obs.cam, p_c0, max_theta, u, v, 0.0f, &p_s, &s_shutter, false)) {
+    return;
+  }
+
+  const float r_len = sqrtf(p_s.x * p_s.x + p_s.y * p_s.y + p_s.z * p_s.z);
+  if (!(r_len > 0.1f) || !isfinite(r_len)) return;
+  if (obs.cam.model_id == 1 && !(p_s.z > 0.1f)) return;
+
+  if (!isfinite(u) || !isfinite(v) ||
+      u < 0.0f || u >= float(obs.cam.width) ||
+      v < 0.0f || v >= float(obs.cam.height)) {
+    return;
+  }
+
+  const int px = min(max(int(floorf(u)), 0), obs.cam.width - 1);
+  const int py = min(max(int(floorf(v)), 0), obs.cam.height - 1);
+  const size_t pix_idx = size_t(py) * size_t(obs.cam.width) + size_t(px);
+
+  if (obs.mask_band != nullptr) {
+    const uint8_t band = obs.mask_band[pix_idx];
+    if (band < static_cast<uint8_t>(MaskBand::Transition)) return;
+  }
+
+  // Metric ray distance matches 3DGUT rasterizer expected_depth / median_depth / GeosunPre depth_u16.
+  const float d_surfel = r_len;
+
+  // Rotate TRUE LAS surfel normal into readout-line camera frame; view vector toward camera = -p_s / r_len.
+  f3 n_c = mul_mat3(obs.cam.R_w2c, n_w);
+  if (obs.cam.has_rolling_shutter && s_shutter != 0.0f) {
+    const f3 sw = make_f3(s_shutter * obs.cam.rs_rot[0],
+                          s_shutter * obs.cam.rs_rot[1],
+                          s_shutter * obs.cam.rs_rot[2]);
+    n_c = so3_exp_vec(sw, n_c);
+  }
+  const float cos_inc = fminf(fabsf(-(p_s.x * n_c.x + p_s.y * n_c.y + p_s.z * n_c.z) / r_len), 1.0f);
+
+  bool hit_by_prior = false;
+  bool rejected_by_prior = false;
+  if (obs.prior_surface_depth != nullptr) {
+    const float d_prior_raw = obs.prior_surface_depth[pix_idx];
+    const float d_prior = fabsf(d_prior_raw);
+    if (d_prior > 0.0f && isfinite(d_prior)) {
+      const float tol_hit = fmaxf(0.08f, 0.05f * d_prior);
+      const float tol_free = fmaxf(0.12f, 0.06f * d_surfel);
+      if (fabsf(d_surfel - d_prior) <= tol_hit) {
+        fov_hits[idx] += 1;
+        if (isfinite(cos_inc) && cos_inc > max_cos_inc[idx]) {
+          max_cos_inc[idx] = cos_inc;
+        }
+        hit_by_prior = true;
+      } else if (d_prior_raw > 0.0f && d_prior > d_surfel + tol_free) {
+        // Only Solid (+d_prior_raw) may reject foreground surfels via prior free-space;
+        // Transition (-d_prior_raw, e.g. glass/foliage/wire) must not reject LAS surfels.
+        if (cos_inc >= 0.10f &&
+            depth_patch_is_smooth(obs.prior_surface_depth, obs.cam.width, obs.cam.height,
+                                  px, py, d_prior, 0.10f, 0.08f)) {
+          free_rejects[idx] += 1;
+          rejected_by_prior = true;
+        }
+      }
+    }
+  }
+
+  bool rejected_by_median = false;
+  if (!hit_by_prior && !rejected_by_prior && obs.use_median_reject &&
+      obs.rendered_median_depth != nullptr && cos_inc >= 0.15f &&
+      (obs.rendered_alpha == nullptr || obs.rendered_alpha[pix_idx] >= 0.85f)) {
+    const float d_med = obs.rendered_median_depth[pix_idx];
+    if (d_med > d_surfel + fmaxf(0.18f, 0.10f * d_surfel) && isfinite(d_med) &&
+        depth_patch_is_smooth(obs.rendered_median_depth, obs.cam.width, obs.cam.height,
+                              px, py, d_med, 0.10f, 0.08f)) {
+      free_rejects[idx] += 1;
+      rejected_by_median = true;
+    }
+  }
+
+  // Depthless mode: only count an observation hit when median-depth free-space did not reject it.
+  if (obs.prior_surface_depth == nullptr && !rejected_by_median) {
+    fov_hits[idx] += 1;
+    if (isfinite(cos_inc) && cos_inc > max_cos_inc[idx]) {
+      max_cos_inc[idx] = cos_inc;
+    }
+  }
+}
+
+__global__ void count_surfel_splats_kernel(
+    const uint64_t* __restrict__ table_keys,
+    const int32_t* __restrict__ table_vals,
+    uint32_t table_mask,
+    float voxel_size,
+    const float* __restrict__ centroids,
+    const float* __restrict__ normals,
+    int num_splats,
+    const float* __restrict__ means,
+    const float* __restrict__ logit_opacities,
+    const uint8_t* __restrict__ free_mask,
+    int32_t* __restrict__ live_counts) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= num_splats) return;
+  if (free_mask != nullptr && free_mask[i] != 0u) return;
+
+  const float op = 1.0f / (1.0f + expf(-logit_opacities[i]));
+  if (!(op >= 0.05f)) return;
+
+  const float inv_v = 1.0f / voxel_size;
+  const float mx = means[i * 3 + 0];
+  const float my = means[i * 3 + 1];
+  const float mz = means[i * 3 + 2];
+  int64_t ix = 0, iy = 0, iz = 0;
+  if (!coord_to_voxel(mx, inv_v, 0.0f, ix) ||
+      !coord_to_voxel(my, inv_v, 0.0f, iy) ||
+      !coord_to_voxel(mz, inv_v, 0.0f, iz)) {
+    return;
+  }
+  const int32_t slot = lookup_surfel_slot(table_keys, table_vals, table_mask, ix, iy, iz);
+  if (slot < 0) return;
+
+  const float dx = mx - centroids[slot * 3 + 0];
+  const float dy = my - centroids[slot * 3 + 1];
+  const float dz = mz - centroids[slot * 3 + 2];
+  const float d_perp = dx * normals[slot * 3 + 0] +
+                       dy * normals[slot * 3 + 1] +
+                       dz * normals[slot * 3 + 2];
+  if (fabsf(d_perp) < 0.10f) {
+    atomicAdd(live_counts + slot, 1);
+  }
+}
+
 __global__ void splat_regularizers_kernel(
     int N,
     int work_n,
     int image_pixels,
     int iter,
     float scale_decay,
-    bool update_view_memory,
     SplatRegularizerConfig cfg,
+    SurfelTablePod surfel_tbl,
     float cam_x, float cam_y, float cam_z,
     float sky_up_x, float sky_up_y, float sky_up_z,
     OrientedCropBox box,
@@ -391,10 +508,6 @@ __global__ void splat_regularizers_kernel(
     const float* __restrict__ splat_weight_accum,
     const float* __restrict__ frame_blend_weight,
     const uint8_t* __restrict__ splat_touched,
-    const uint8_t* __restrict__ has_surfel,
-    const float* __restrict__ surfel_anchors,
-    const float* __restrict__ surfel_normals,
-    float* __restrict__ max_cos_inc,
     const float* __restrict__ sky_sh_coeffs_dev,
     float* __restrict__ v_means,
     float* __restrict__ v_quats,
@@ -459,6 +572,69 @@ __global__ void splat_regularizers_kernel(
         }
       }
 
+      const float surfel_ramp =
+          (cfg.surfel_ramp_iters > 0)
+              ? clampf(float(iter - cfg.surfel_start_iter) / float(cfg.surfel_ramp_iters), 0.0f, 1.0f)
+              : 1.0f;
+      const bool need_surfel_prior =
+          is_touched && cfg.use_surfel_prior && cfg.grazing_scale > 0.0f &&
+          quats != nullptr && iter >= cfg.surfel_start_iter && surfel_ramp > 0.0f &&
+          op > cfg.surfel_op_min_active;
+      const bool need_sky_nullspace =
+          is_touched && cfg.sky_nullspace_reg > 0.0f && sky_sh_coeffs_dev != nullptr &&
+          sh0 != nullptr && v_logit_opacities != nullptr && w_frame_src != nullptr &&
+          image_pixels > 0 && (!box.enabled || outside_cropbox);
+      const bool need_sky_shield = need_sky_nullspace && (!box.enabled || !cfg.crop_to_cropbox);
+
+      int32_t best_s = -1;
+      float best_abs_dp = 0.10f;
+      float best_dp = 0.0f;
+      float best_cx = 0.0f, best_cy = 0.0f, best_cz = 0.0f;
+      float best_nx = 0.0f, best_ny = 0.0f, best_nz = 0.0f;
+      if ((need_surfel_prior || need_sky_shield) &&
+          surfel_tbl.table_keys != nullptr && surfel_tbl.table_vals != nullptr) {
+        const float V = surfel_tbl.voxel_size;
+        const float inv_V = 1.0f / V;
+        int64_t bx = 0, by = 0, bz = 0;
+        if (coord_to_voxel(mx, inv_V, -0.5f, bx) &&
+            coord_to_voxel(my, inv_V, -0.5f, by) &&
+            coord_to_voxel(mz, inv_V, -0.5f, bz)) {
+          const float max_tang_sq = V * V;
+          for (int dz = 0; dz <= 1; ++dz) {
+            for (int dy = 0; dy <= 1; ++dy) {
+              for (int dx = 0; dx <= 1; ++dx) {
+                const int32_t sv = lookup_surfel_slot(
+                    surfel_tbl.table_keys, surfel_tbl.table_vals, surfel_tbl.table_mask,
+                    bx + dx, by + dy, bz + dz);
+                if (sv < 0) continue;
+                const float scx = surfel_tbl.centroids[sv * 3 + 0];
+                const float scy = surfel_tbl.centroids[sv * 3 + 1];
+                const float scz = surfel_tbl.centroids[sv * 3 + 2];
+                const float snx = surfel_tbl.normals[sv * 3 + 0];
+                const float sny = surfel_tbl.normals[sv * 3 + 1];
+                const float snz = surfel_tbl.normals[sv * 3 + 2];
+                const float vx = mx - scx;
+                const float vy = my - scy;
+                const float vz = mz - scz;
+                const float dp = vx * snx + vy * sny + vz * snz;
+                const float abs_dp = fabsf(dp);
+                if (!(abs_dp < best_abs_dp)) continue;
+                const float tx = vx - dp * snx;
+                const float ty = vy - dp * sny;
+                const float tz = vz - dp * snz;
+                if (tx * tx + ty * ty + tz * tz < max_tang_sq) {
+                  best_s = sv;
+                  best_abs_dp = abs_dp;
+                  best_dp = dp;
+                  best_cx = scx; best_cy = scy; best_cz = scz;
+                  best_nx = snx; best_ny = sny; best_nz = snz;
+                }
+              }
+            }
+          }
+        }
+      }
+
       if (is_touched) {
         if (cfg.opacity_reg > 0.0f && v_logit_opacities) {
           const float w_op = cfg.opacity_reg * inv_n;
@@ -467,7 +643,6 @@ __global__ void splat_regularizers_kernel(
           v_logit_opacities[i] += w_op * op_deriv;
         }
 
-        // Visible opacity entropy regularization (uses single-frame blend weight when provided)
         if (cfg.visible_opacity_entropy_reg > 0.0f && v_logit_opacities &&
             w_frame_src && image_pixels > 0) {
           const float blend_w = w_frame_src[i] * w_pix;
@@ -480,10 +655,14 @@ __global__ void splat_regularizers_kernel(
           }
         }
 
-        // Sky nullspace regularization: push translucent sky-colored above-horizon outside-cropbox non-surfel splats transparent
-        if (cfg.sky_nullspace_reg > 0.0f && sky_sh_coeffs_dev && sh0 && v_logit_opacities &&
-            w_frame_src && image_pixels > 0 && (!box.enabled || outside_cropbox) &&
-            !(has_surfel && has_surfel[i] != 0)) {
+        // Sky nullspace regularization: push translucent sky-colored above-horizon outside-cropbox
+        // splats transparent, while shielding real planar LAS walls when cropbox is disabled.
+        const bool shielded_by_las_plane =
+            need_sky_shield && best_s >= 0 &&
+            !(surfel_tbl.has_observability && surfel_tbl.free_rejects != nullptr &&
+              surfel_tbl.free_rejects[best_s] > 0 &&
+              compute_surfel_trust_weight(surfel_tbl.fov_hits[best_s], surfel_tbl.free_rejects[best_s]) <= 0.0f);
+        if (need_sky_nullspace && !shielded_by_las_plane) {
           const float vis_w = w_frame_src[i] * w_pix;
           if (vis_w > 0.0f) {
             const float dx_r = mx - cam_x, dy_r = my - cam_y, dz_r = mz - cam_z;
@@ -510,7 +689,7 @@ __global__ void splat_regularizers_kernel(
         }
 
         if (cfg.scale_reg > 0.0f) {
-          constexpr float kLogScaleRegFloor = -27.631021f;  // log(1e-12f), master:gut_regularization.cu
+          constexpr float kLogScaleRegFloor = -27.631021f;  // log(1e-12f)
           const float w_sc = (cfg.scale_reg * scale_decay / 3.0f) * inv_n;
           for (int k = 0; k < 3; ++k) {
             l_geom += w_sc * fmaxf(ls[k], kLogScaleRegFloor);
@@ -543,9 +722,7 @@ __global__ void splat_regularizers_kernel(
           }
         }
 
-        // Per-splat out-of-gamut hinge (master:gut_regularization.cu with dynamic dc_max_rgb).
-        // Note: gradient uses per-splat strength (unscaled by inv_n) so gamut clamp stays
-        // effective at 1M+ splats, while l_geom accumulates the 1/N mean for scalar logging.
+        // Per-splat out-of-gamut hinge (dynamic dc_max_rgb)
         if (cfg.dc_reg > 0.0f && sh0 && v_sh0) {
           constexpr float kLoLimit = -0.5f / kSh0C0;
           const float kHiLimit = (fmaxf(cfg.dc_max_rgb, 1.0f) - 0.5f) / kSh0C0;
@@ -590,128 +767,182 @@ __global__ void splat_regularizers_kernel(
         }
       }
 
-      // 2. GrazingSurfelPrior (0.25 m planar LAS surfels) with inv_pixels & multi-view max_cos_inc
-      const float surfel_ramp =
-          (cfg.surfel_ramp_iters > 0)
-              ? clampf(float(iter - cfg.surfel_start_iter) / float(cfg.surfel_ramp_iters), 0.0f, 1.0f)
-              : 1.0f;
-      if (is_touched && cfg.use_surfel_prior && cfg.grazing_weight > 0.0f && quats &&
-          iter >= cfg.surfel_start_iter && surfel_ramp > 0.0f) {
-        float trust_weight = 1.0f;
-        if (behind_distrust != nullptr) {
-          trust_weight = 1.0f - clampf(behind_distrust[i], 0.0f, 1.0f);
-        } else {
-          const float w_acc = splat_weight_accum ? splat_weight_accum[i] : 0.0f;
-          const float distrust_ratio =
-              (behind_distrust_accum && w_acc > 0.25f) ? (behind_distrust_accum[i] / w_acc) : 0.0f;
-          trust_weight = 1.0f - clampf((distrust_ratio - 0.50f) / 0.50f, 0.0f, 1.0f);
-        }
-
-        const bool has_s = (has_surfel && has_surfel[i] != 0 && surfel_normals && surfel_anchors);
-        if (trust_weight > 0.0f && (!cfg.surfel_require_planar || has_s)) {
-          const int k_min = (s[0] <= s[1] && s[0] <= s[2]) ? 0 : ((s[1] <= s[2]) ? 1 : 2);
-          const int k_max = (s[0] >= s[1] && s[0] >= s[2]) ? 0 : ((s[1] >= s[2]) ? 1 : 2);
-
-          float qw = quats[i * 4 + 0], qx = quats[i * 4 + 1], qy = quats[i * 4 + 2], qz = quats[i * 4 + 3];
-          const float inv_qn = rsqrtf(qw * qw + qx * qx + qy * qy + qz * qz + 1e-12f);
-          qw *= inv_qn; qx *= inv_qn; qy *= inv_qn; qz *= inv_qn;
-
-          float n_i[3];
-          quat_basis_column(qw, qx, qy, qz, k_min, n_i);
-
-          const float vx = cam_x - mx, vy = cam_y - my, vz = cam_z - mz;
-          const float inv_v = rsqrtf(vx * vx + vy * vy + vz * vz + 1e-12f);
-          const float cos_view = fabsf((vx * n_i[0] + vy * n_i[1] + vz * n_i[2]) * inv_v);
-          float cos_eff = cos_view;
-          if (max_cos_inc) {
-            cos_eff = fmaxf(cos_view, max_cos_inc[i]);
-            if (update_view_memory) {
-              max_cos_inc[i] = fmaxf(max_cos_inc[i] * 0.995f, cos_view);
-            }
-          }
-          const bool is_grazing = (cos_eff < cfg.grazing_cos_thresh);
-          const float angle_scale = is_grazing ? 1.0f : cfg.front_thick_scale;
-
-          float ns[3] = {0.0f, 0.0f, 0.0f};
-          float plane_d = 0.0f;
-          float plane_gate = 1.0f;
-          if (has_s) {
-            ns[0] = surfel_normals[i * 3 + 0];
-            ns[1] = surfel_normals[i * 3 + 1];
-            ns[2] = surfel_normals[i * 3 + 2];
-            const float ax = surfel_anchors[i * 3 + 0];
-            const float ay = surfel_anchors[i * 3 + 1];
-            const float az = surfel_anchors[i * 3 + 2];
-            plane_d = (mx - ax) * ns[0] + (my - ay) * ns[1] + (mz - az) * ns[2];
-            if (cfg.surfel_require_planar) {
-              const float pd_norm = plane_d / 0.04f;
-              plane_gate = expf(-0.5f * pd_norm * pd_norm);
-            }
-          }
-
-          const float w_base = cfg.grazing_weight * surfel_ramp * trust_weight * plane_gate * w_pix;
-
-          // Term 1: Normal-axis thickness with 4 mm safety floor
-          const float s_min = s[k_min];
-          const float thick_excess = fmaxf(0.0f, s_min - cfg.thickness_floor_m);
-          if (thick_excess > 0.0f && s[k_max] > cfg.thickness_floor_m) {
-            constexpr float kTauN = 0.10f;
-            const float w_t = w_base * angle_scale;
-            const float u_t = thick_excess / kTauN;
-            l_surfel += 0.5f * w_t * log1pf(u_t * u_t);
-            if (v_log_scales) {
-              v_log_scales[i * 3 + k_min] +=
-                  w_t * (thick_excess / (kTauN * kTauN + thick_excess * thick_excess)) * s_min;
-            }
-          }
-
-          // Terms 2 & 3: Local 0.25 m planar LAS surfel normal alignment & planar offset
-          if (has_s) {
-            const float dot_ns = n_i[0] * ns[0] + n_i[1] * ns[1] + n_i[2] * ns[2];
-            const float sign_ns = (dot_ns >= 0.0f) ? 1.0f : -1.0f;
-            const float align_err = 1.0f - fabsf(dot_ns);
-            const float w_n = w_base * angle_scale;
-            l_surfel += w_n * align_err;
-            if (v_quats) {
-              const float v_ni[3] = {-w_n * sign_ns * ns[0], -w_n * sign_ns * ns[1], -w_n * sign_ns * ns[2]};
-              float v_q_norm[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-              vjp_quat_basis_column(qw, qx, qy, qz, k_min, v_ni, v_q_norm);
-              const float dot_qv =
-                  v_q_norm[0] * qw + v_q_norm[1] * qx + v_q_norm[2] * qy + v_q_norm[3] * qz;
-              v_quats[i * 4 + 0] += (v_q_norm[0] - dot_qv * qw) * inv_qn;
-              v_quats[i * 4 + 1] += (v_q_norm[1] - dot_qv * qx) * inv_qn;
-              v_quats[i * 4 + 2] += (v_q_norm[2] - dot_qv * qy) * inv_qn;
-              v_quats[i * 4 + 3] += (v_q_norm[3] - dot_qv * qz) * inv_qn;
-            }
-
-            if (is_grazing && v_means) {
-              constexpr float kTauP = 0.10f;
-              const float u_p = plane_d / kTauP;
-              l_surfel += 0.5f * w_base * log1pf(u_p * u_p);
-              const float g_p = w_base * (plane_d / (kTauP * kTauP + plane_d * plane_d));
-              v_means[i * 3 + 0] += g_p * ns[0];
-              v_means[i * 3 + 1] += g_p * ns[1];
-              v_means[i * 3 + 2] += g_p * ns[2];
-            }
-          }
-
-          // Term 4: Grazing tangent cap & opacity floor (pull op UP toward 0.78, never kill surfels)
-          if (is_grazing) {
-            const float tang_excess = fmaxf(0.0f, s[k_max] - cfg.surfel_radius_m);
-            if (tang_excess > 0.0f) {
-              constexpr float kTauT = 0.20f;
-              const float u_g = tang_excess / kTauT;
-              l_surfel += 0.5f * w_base * log1pf(u_g * u_g);
-              if (v_log_scales) {
-                v_log_scales[i * 3 + k_max] +=
-                    w_base * (tang_excess / (kTauT * kTauT + tang_excess * tang_excess)) * s[k_max];
+      // 2. Voxel-based GrazingSurfelPrior (0.25 m planar LAS surfels, 2x2x2 dual-grid lookup)
+      if (need_surfel_prior && best_s >= 0) {
+        const float V = surfel_tbl.voxel_size;
+        {
+          bool obs_ok = true;
+          float cos_inc = 0.0f;
+          float surfel_trust = 1.0f;
+          if (surfel_tbl.has_observability) {
+            const int32_t hits = surfel_tbl.fov_hits[best_s];
+            if (hits <= 0) {
+              obs_ok = false;
+            } else {
+              cos_inc = surfel_tbl.max_cos_inc[best_s];
+              if (surfel_tbl.free_rejects != nullptr) {
+                surfel_trust = compute_surfel_trust_weight(hits, surfel_tbl.free_rejects[best_s]);
               }
             }
-            if (has_s && v_logit_opacities && op > 0.08f && op < cfg.grazing_op_floor) {
-              const float def = cfg.grazing_op_floor - op;
-              const float w_op = cfg.grazing_op_weight * w_base;
-              l_surfel += 0.5f * w_op * def * def;
-              v_logit_opacities[i] += -w_op * def * dop_dlop;
+          } else {
+            // Single-frame isolated fallback (e.g. unit tests without update_observability):
+            // ALWAYS uses the TRUE LAS surfel normal (best_n), NEVER the splat's own tilted normal.
+            const float rx = cam_x - best_cx;
+            const float ry = cam_y - best_cy;
+            const float rz = cam_z - best_cz;
+            const float inv_r = rsqrtf(rx * rx + ry * ry + rz * rz + 1e-12f);
+            cos_inc = fminf(fabsf((rx * best_nx + ry * best_ny + rz * best_nz) * inv_r), 1.0f);
+          }
+
+          float splat_trust = 1.0f;
+          if (behind_distrust != nullptr) {
+            splat_trust = 1.0f - clampf(behind_distrust[i], 0.0f, 1.0f);
+          } else {
+            const float w_acc = splat_weight_accum ? splat_weight_accum[i] : 0.0f;
+            const float distrust_ratio =
+                (behind_distrust_accum && w_acc > 0.25f) ? (behind_distrust_accum[i] / w_acc) : 0.0f;
+            splat_trust = 1.0f - clampf((distrust_ratio - 0.50f) / 0.50f, 0.0f, 1.0f);
+          }
+          const float w_trust = surfel_trust * splat_trust;
+
+          if (obs_ok && w_trust > 0.0f) {
+            const float denom_cos = fmaxf(cfg.grazing_cos_hi - cfg.grazing_cos_lo, 1e-4f);
+            const float t_g = clampf((cfg.grazing_cos_hi - cos_inc) / denom_cos, 0.0f, 1.0f);
+            const float w_graze = t_g * t_g * (3.0f - 2.0f * t_g);
+            const float w_thick_eff = fmaxf(w_graze, cfg.front_thick_scale);
+
+            const float dp_scaled = best_dp / 0.04f;
+            const float w_plane_gate = expf(-0.5f * dp_scaled * dp_scaled);
+            const float w_base = cfg.grazing_scale * surfel_ramp * w_trust * w_plane_gate * w_pix;
+            const float w_graze_gate = w_base * w_graze;
+            const float w_thick_gate = w_base * w_thick_eff;
+
+            if (w_graze_gate > 0.0f || w_thick_gate > 0.0f) {
+              float qw = quats[i * 4 + 0];
+              float qx = quats[i * 4 + 1];
+              float qy = quats[i * 4 + 2];
+              float qz = quats[i * 4 + 3];
+              const float inv_qn = rsqrtf(qw * qw + qx * qx + qy * qy + qz * qz + 1e-12f);
+              qw *= inv_qn; qx *= inv_qn; qy *= inv_qn; qz *= inv_qn;
+
+              float s_arr[3];
+              float s2[3];
+              float u[3];
+              float R_cols[3][3];
+#pragma unroll
+              for (int k = 0; k < 3; ++k) {
+                const float lsc = clampf(ls[k], -12.0f, 2.0f);
+                s_arr[k] = expf(lsc);
+                s2[k] = s_arr[k] * s_arr[k];
+                quat_basis_column(qw, qx, qy, qz, k, R_cols[k]);
+                u[k] = R_cols[k][0] * best_nx + R_cols[k][1] * best_ny + R_cols[k][2] * best_nz;
+              }
+
+              float d_log_s[3] = {0.0f, 0.0f, 0.0f};
+              float v_q_norm[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+              const float s_max = fmaxf(fmaxf(s_arr[0], s_arr[1]), s_arr[2]);
+              const bool allow_cov_op = (s_max <= cfg.surfel_giant_s_max);
+
+              // Term 1: Projected normal-axis thickness sigma_n = sqrt(sum_k s_k^2 (r_k . n_v)^2)
+              // with C1 4 mm floor (flattens tilted long axes onto LAS plane without crushing s_min).
+              if (cfg.surfel_w_thick > 0.0f && w_thick_gate > 0.0f) {
+                const float sigma_n2 = s2[0] * u[0] * u[0] + s2[1] * u[1] * u[1] + s2[2] * u[2] * u[2];
+                const float sigma_n = sqrtf(fmaxf(sigma_n2, 0.0f));
+                if (sigma_n > cfg.thickness_floor_m) {
+                  const float excess = sigma_n - cfg.thickness_floor_m;
+                  const float tau_sq = cfg.surfel_tau_n * cfg.surfel_tau_n;
+                  const float denom_n = tau_sq + excess * excess;
+                  l_surfel += 0.5f * w_thick_gate * cfg.surfel_w_thick * log1pf((excess * excess) / tau_sq);
+                  const float g_sn2 = (w_thick_gate * cfg.surfel_w_thick * excess) / (2.0f * sigma_n * denom_n);
+#pragma unroll
+                  for (int k = 0; k < 3; ++k) {
+                    const bool scale_in_bounds = (ls[k] > -12.0f && ls[k] < 2.0f);
+                    if (scale_in_bounds) {
+                      d_log_s[k] += 2.0f * g_sn2 * s2[k] * u[k] * u[k];
+                    }
+                    if (v_quats != nullptr) {
+                      const float coeff_r = 2.0f * g_sn2 * s2[k] * u[k];
+                      const float v_rk[3] = {coeff_r * best_nx, coeff_r * best_ny, coeff_r * best_nz};
+                      vjp_quat_basis_column(qw, qx, qy, qz, k, v_rk, v_q_norm);
+                    }
+                  }
+                }
+              }
+
+              // Term 2: Grazing in-plane minor tangential radius floor b_perp >= r_cov
+              // (prevents 1D needle/thin-strip shrinkage holes in grazing corridors).
+              if (cfg.surfel_w_cov > 0.0f && w_graze_gate > 0.0f && allow_cov_op) {
+                const float max_n = fmaxf(fmaxf(fabsf(best_nx), fabsf(best_ny)), fabsf(best_nz));
+                const float area_v = (V * V) / fmaxf(max_n, 0.5f);
+                const int cnt = max(surfel_tbl.live_counts != nullptr ? surfel_tbl.live_counts[best_s] : 1, 1);
+                const float h_eff = sqrtf(area_v / float(cnt));
+                const float r_cov = clampf(0.50f * h_eff, cfg.surfel_r_cov_min, cfg.surfel_r_cov_max);
+
+                const float T_p = s2[0] * (1.0f - u[0] * u[0]) +
+                                  s2[1] * (1.0f - u[1] * u[1]) +
+                                  s2[2] * (1.0f - u[2] * u[2]);
+                const float D_p = s2[1] * s2[2] * u[0] * u[0] +
+                                  s2[0] * s2[2] * u[1] * u[1] +
+                                  s2[0] * s2[1] * u[2] * u[2];
+                const float eps = 1e-4f * fmaxf(T_p, 1e-8f);
+                const float disc = fmaxf(0.0f, T_p * T_p - 4.0f * D_p);
+                const float delta = sqrtf(disc + eps * eps);
+                const float b_perp2 = (2.0f * D_p) / fmaxf(T_p + delta, 1e-12f);
+
+                if (b_perp2 > 1e-12f && b_perp2 < r_cov * r_cov) {
+                  const float gap = fminf(logf(r_cov) - 0.5f * logf(b_perp2), 2.5f);
+                  l_surfel += 0.5f * w_graze_gate * cfg.surfel_w_cov * gap * gap;
+                  const float dT[3] = {1.0f - u[0] * u[0], 1.0f - u[1] * u[1], 1.0f - u[2] * u[2]};
+                  const float dD[3] = {
+                      s2[1] * u[2] * u[2] + s2[2] * u[1] * u[1],
+                      s2[0] * u[2] * u[2] + s2[2] * u[0] * u[0],
+                      s2[0] * u[1] * u[1] + s2[1] * u[0] * u[0],
+                  };
+#pragma unroll
+                  for (int k = 0; k < 3; ++k) {
+                    const float db2_ds2 = (dD[k] - b_perp2 * dT[k]) / delta;
+                    const float dlogb_dlogs = clampf((s2[k] / b_perp2) * db2_ds2, 0.0f, 1.0f);
+                    d_log_s[k] += -(w_graze_gate * cfg.surfel_w_cov) * gap * dlogb_dlogs;
+                  }
+                }
+              }
+
+              if (v_log_scales != nullptr) {
+#pragma unroll
+                for (int k = 0; k < 3; ++k) {
+                  if (d_log_s[k] != 0.0f) {
+                    v_log_scales[i * 3 + k] += d_log_s[k];
+                  }
+                }
+              }
+
+              if (v_quats != nullptr && cfg.surfel_w_thick > 0.0f && w_thick_gate > 0.0f) {
+                const float dot_qv =
+                    v_q_norm[0] * qw + v_q_norm[1] * qx + v_q_norm[2] * qy + v_q_norm[3] * qz;
+                v_quats[i * 4 + 0] += (v_q_norm[0] - dot_qv * qw) * inv_qn;
+                v_quats[i * 4 + 1] += (v_q_norm[1] - dot_qv * qx) * inv_qn;
+                v_quats[i * 4 + 2] += (v_q_norm[2] - dot_qv * qy) * inv_qn;
+                v_quats[i * 4 + 3] += (v_q_norm[3] - dot_qv * qz) * inv_qn;
+              }
+
+              // Term 3: One-sided grazing opacity floor
+              if (v_logit_opacities != nullptr && cfg.surfel_w_op > 0.0f && w_graze_gate > 0.0f &&
+                  allow_cov_op && op < cfg.grazing_op_floor) {
+                const float def = cfg.grazing_op_floor - op;
+                l_surfel += 0.5f * w_graze_gate * cfg.surfel_w_op * def * def;
+                v_logit_opacities[i] += -(w_graze_gate * cfg.surfel_w_op) * def * dop_dlop;
+              }
+
+              // Term 4: Deadband plane tether (keeps grazing surfels anchored within 20 mm of LAS plane)
+              if (v_means != nullptr && cfg.surfel_w_plane > 0.0f && w_graze_gate > 0.0f &&
+                  best_abs_dp > cfg.surfel_plane_deadband) {
+                const float err = copysignf(best_abs_dp - cfg.surfel_plane_deadband, best_dp);
+                l_surfel += 0.5f * w_graze_gate * cfg.surfel_w_plane * err * err;
+                const float coef = (w_graze_gate * cfg.surfel_w_plane) * err;
+                v_means[i * 3 + 0] += coef * best_nx;
+                v_means[i * 3 + 1] += coef * best_ny;
+                v_means[i * 3 + 2] += coef * best_nz;
+              }
             }
           }
         }
@@ -803,8 +1034,6 @@ __global__ void sb_post_step_decay_kernel(
         dev[1] = (2.0f * amp[1] - amp[0] - amp[2]) * (1.0f / 3.0f);
         dev[2] = (2.0f * amp[2] - amp[0] - amp[1]) * (1.0f / 3.0f);
       }
-      // Cap beta exemption floor at 0.25 (instead of exp(-beta) -> 0.018 at beta=4) so
-      // sharp specular lobes still pay meaningful L1 color decay and cannot steal diffuse albedo.
       const float eff_color_decay = color_decay * fmaxf(expf(-0.5f * fmaxf(beta, 0.0f)), 0.25f);
       for (int c = 0; c < 3; ++c) {
         rgb[c] -= (eff_color_decay + chroma_decay * dev[c]) * da[c];
@@ -826,21 +1055,6 @@ __device__ __forceinline__ uint32_t pcg_hash_u32(uint32_t v) {
 __device__ __forceinline__ float next_uniform01(uint32_t& h) {
   h = pcg_hash_u32(h);
   return fminf(fmaxf(float(h) * (1.0f / 4294967296.0f), 1e-7f), 1.0f - 1e-7f);
-}
-
-__device__ __forceinline__ bool point_in_cropbox_reg(
-    float px, float py, float pz, const OrientedCropBox& box) {
-  if (!box.enabled) return true;
-  const float rx = px - box.center[0];
-  const float ry = py - box.center[1];
-  const float rz = pz - box.center[2];
-  for (int a = 0; a < 3; ++a) {
-    const float p = box.R_world_to_box[a * 3 + 0] * rx +
-                    box.R_world_to_box[a * 3 + 1] * ry +
-                    box.R_world_to_box[a * 3 + 2] * rz;
-    if (fabsf(p) > box.half_extent[a]) return false;
-  }
-  return true;
 }
 
 __global__ void prepare_behind_firewall_kernel(
@@ -942,7 +1156,6 @@ __global__ void post_step_density_update_kernel(
       }
     }
 
-    // Visibility- & opacity-gated linear-sigma exploration noise (fast-path skips >=95% opaque LAS splats)
     if (noise_eff_gain > 0.0f && buf.means != nullptr && buf.log_scales != nullptr &&
         buf.quats != nullptr && buf.logit_opacities != nullptr) {
       const float lop = buf.logit_opacities[g];
@@ -997,7 +1210,6 @@ __global__ void post_step_density_update_kernel(
     }
   }
 
-  // Clear per-frame sparse scratch for this visible splat
   if (buf.frame_screen_share != nullptr) buf.frame_screen_share[g] = 0.0f;
   if (buf.splat_touched != nullptr) buf.splat_touched[g] = 0u;
   if (buf.frame_blend_weight != nullptr) buf.frame_blend_weight[g] = 0.0f;
@@ -1025,186 +1237,267 @@ __global__ void clear_vis_frame_state_kernel(
 
 }  // namespace
 
-void GrazingSurfelPrior::ensure_capacity(int capacity, cudaStream_t stream) {
-  if (capacity <= capacity_) return;
-  const int old_cap = capacity_;
-  has_surfel_.resize(capacity, stream);
-  surfel_anchors_.resize(size_t(capacity) * 3, stream);
-  surfel_normals_.resize(size_t(capacity) * 3, stream);
-  max_cos_inc_.resize(capacity, stream);
-  if (capacity > old_cap) {
-    const size_t diff = size_t(capacity - old_cap);
-    GSPLAT_CUDA_CHECK(cudaMemsetAsync(has_surfel_.data() + old_cap, 0, diff, stream));
-    GSPLAT_CUDA_CHECK(cudaMemsetAsync(surfel_anchors_.data() + size_t(old_cap) * 3, 0, diff * 3 * sizeof(float), stream));
-    GSPLAT_CUDA_CHECK(cudaMemsetAsync(surfel_normals_.data() + size_t(old_cap) * 3, 0, diff * 3 * sizeof(float), stream));
-    GSPLAT_CUDA_CHECK(cudaMemsetAsync(max_cos_inc_.data() + old_cap, 0, diff * sizeof(float), stream));
-  }
-  capacity_ = capacity;
+void GrazingSurfelPrior::reset() {
+  num_surfels_ = 0;
+  table_mask_ = 0;
+  voxel_size_ = 0.25f;
+  obs_updates_ = 0;
+  table_keys_.free();
+  table_vals_.free();
+  centroids_.free();
+  normals_.free();
+  live_counts_.free();
+  fov_hits_.free();
+  free_rejects_.free();
+  max_cos_inc_.free();
 }
 
-void GrazingSurfelPrior::reset_view_memory(cudaStream_t stream) {
-  if (capacity_ > 0) {
+bool GrazingSurfelPrior::build_from_points(
+    const float* ref_means_dev,
+    int ref_count,
+    float voxel_size,
+    cudaStream_t stream,
+    const uint8_t* ref_free_mask_dev,
+    const OrientedCropBox* cropbox) {
+  reset();
+  if (!(voxel_size > 0.0f) || !std::isfinite(voxel_size) ||
+      ref_count <= 0 || ref_means_dev == nullptr) {
+    return false;
+  }
+
+  std::vector<float> h_pts(size_t(ref_count) * 3u);
+  GSPLAT_CUDA_CHECK(cudaMemcpyAsync(
+      h_pts.data(), ref_means_dev, h_pts.size() * sizeof(float),
+      cudaMemcpyDeviceToHost, stream));
+  std::vector<uint8_t> h_free;
+  if (ref_free_mask_dev != nullptr) {
+    h_free.resize(size_t(ref_count));
+    GSPLAT_CUDA_CHECK(cudaMemcpyAsync(
+        h_free.data(), ref_free_mask_dev, h_free.size() * sizeof(uint8_t),
+        cudaMemcpyDeviceToHost, stream));
+  }
+  GSPLAT_CUDA_CHECK(cudaStreamSynchronize(stream));
+
+  const double inv_v = 1.0 / double(voxel_size);
+  std::unordered_map<uint64_t, VoxelAccum> voxels;
+  voxels.reserve(std::min<size_t>(size_t(ref_count) / 8u + 1u, 262144u));
+
+  const bool use_box = (cropbox != nullptr && cropbox->enabled);
+  for (int i = 0; i < ref_count; ++i) {
+    if (!h_free.empty() && h_free[size_t(i)] != 0u) continue;
+    const float fx = h_pts[size_t(i) * 3u + 0u];
+    const float fy = h_pts[size_t(i) * 3u + 1u];
+    const float fz = h_pts[size_t(i) * 3u + 2u];
+    if (!std::isfinite(fx) || !std::isfinite(fy) || !std::isfinite(fz)) continue;
+    if (use_box && !point_in_cropbox_reg(fx, fy, fz, *cropbox)) continue;
+
+    const double px = double(fx);
+    const double py = double(fy);
+    const double pz = double(fz);
+    const double vx = std::floor(px * inv_v);
+    const double vy = std::floor(py * inv_v);
+    const double vz = std::floor(pz * inv_v);
+    if (!std::isfinite(vx) || !std::isfinite(vy) || !std::isfinite(vz) ||
+        std::abs(vx) >= double(kSurfelCoordBias - 2) ||
+        std::abs(vy) >= double(kSurfelCoordBias - 2) ||
+        std::abs(vz) >= double(kSurfelCoordBias - 2)) {
+      continue;
+    }
+    const int64_t ix = static_cast<int64_t>(vx);
+    const int64_t iy = static_cast<int64_t>(vy);
+    const int64_t iz = static_cast<int64_t>(vz);
+    const uint64_t key = pack_surfel_voxel_key(ix, iy, iz);
+    if (key == kEmptySurfelKey) continue;
+
+    auto [it, inserted] = voxels.try_emplace(key);
+    VoxelAccum& acc = it->second;
+    if (inserted) {
+      acc.p0x = px; acc.p0y = py; acc.p0z = pz;
+    }
+    const double dx = px - acc.p0x;
+    const double dy = py - acc.p0y;
+    const double dz = pz - acc.p0z;
+    acc.sx += dx; acc.sy += dy; acc.sz += dz;
+    acc.sxx += dx * dx; acc.sxy += dx * dy; acc.sxz += dx * dz;
+    acc.syy += dy * dy; acc.syz += dy * dz; acc.szz += dz * dz;
+    ++acc.count;
+  }
+
+  std::vector<uint64_t> accepted_keys;
+  std::vector<float> centroids_h;
+  std::vector<float> normals_h;
+  std::vector<int32_t> counts_h;
+
+  for (const auto& [key, acc] : voxels) {
+    if (acc.count < 5) continue;
+    const double inv_n = 1.0 / double(acc.count);
+    const double mx = acc.sx * inv_n;
+    const double my = acc.sy * inv_n;
+    const double mz = acc.sz * inv_n;
+
+    double cov[3][3] = {
+        {acc.sxx * inv_n - mx * mx, acc.sxy * inv_n - mx * my, acc.sxz * inv_n - mx * mz},
+        {acc.sxy * inv_n - mx * my, acc.syy * inv_n - my * my, acc.syz * inv_n - my * mz},
+        {acc.sxz * inv_n - mx * mz, acc.syz * inv_n - my * mz, acc.szz * inv_n - mz * mz},
+    };
+
+    std::array<double, 3> evals{};
+    double V[3][3]{};
+    jacobi_eigen_3x3_host(cov, evals, V);
+
+    const double l0 = evals[0];
+    const double l1 = evals[1];
+    const double l2 = evals[2];
+    if (!(l1 > 1.0e-8) || !(l2 > 1.0e-8)) continue;
+    if ((l0 / l1) >= 0.04 || (l1 / l2) <= 0.25 || std::sqrt(l1) < 0.015) continue;
+
+    double nx = V[0][0];
+    double ny = V[1][0];
+    double nz = V[2][0];
+    const double n_len = std::sqrt(nx * nx + ny * ny + nz * nz);
+    if (!(n_len > 1.0e-12) || !std::isfinite(n_len)) continue;
+    nx /= n_len; ny /= n_len; nz /= n_len;
+
+    double dom = nx;
+    if (std::abs(ny) > std::abs(dom)) dom = ny;
+    if (std::abs(nz) > std::abs(dom)) dom = nz;
+    if (dom < 0.0) {
+      nx = -nx; ny = -ny; nz = -nz;
+    }
+
+    accepted_keys.push_back(key);
+    centroids_h.push_back(float(acc.p0x + mx));
+    centroids_h.push_back(float(acc.p0y + my));
+    centroids_h.push_back(float(acc.p0z + mz));
+    normals_h.push_back(float(nx));
+    normals_h.push_back(float(ny));
+    normals_h.push_back(float(nz));
+    counts_h.push_back(acc.count);
+  }
+
+  if (accepted_keys.empty()) {
+    return false;
+  }
+
+  const size_t M = accepted_keys.size();
+  size_t table_size = 16;
+  while (table_size < M * 2u) {
+    table_size <<= 1u;
+  }
+  const uint32_t mask = static_cast<uint32_t>(table_size - 1u);
+
+  std::vector<uint64_t> keys_table(table_size, kEmptySurfelKey);
+  std::vector<int32_t> vals_table(table_size, -1);
+  for (size_t s = 0; s < M; ++s) {
+    const uint64_t key = accepted_keys[s];
+    uint32_t slot = hash_surfel_key(key) & mask;
+    while (vals_table[slot] >= 0) {
+      slot = (slot + 1u) & mask;
+    }
+    keys_table[slot] = key;
+    vals_table[slot] = static_cast<int32_t>(s);
+  }
+
+  num_surfels_ = M;
+  table_mask_ = mask;
+  voxel_size_ = voxel_size;
+  obs_updates_ = 0;
+
+  table_keys_.upload(keys_table, stream);
+  table_vals_.upload(vals_table, stream);
+  centroids_.upload(centroids_h, stream);
+  normals_.upload(normals_h, stream);
+  live_counts_.upload(counts_h, stream);
+  fov_hits_.resize(M, stream);
+  fov_hits_.zero(stream);
+  free_rejects_.resize(M, stream);
+  free_rejects_.zero(stream);
+  max_cos_inc_.resize(M, stream);
+  max_cos_inc_.zero(stream);
+  GSPLAT_CUDA_CHECK(cudaStreamSynchronize(stream));
+  return true;
+}
+
+void GrazingSurfelPrior::update_observability(
+    const SurfelObservabilityInput& obs,
+    cudaStream_t stream) {
+  if (!is_ready() || obs.cam.width <= 0 || obs.cam.height <= 0) return;
+
+  const float max_theta =
+      (obs.cam.model_id == 5)
+          ? ((obs.cam.max_theta > 0.0f) ? obs.cam.max_theta : raster::detail::fisheye_max_theta(obs.cam.dist))
+          : raster::detail::kPi;
+
+  const int M = static_cast<int>(num_surfels_);
+  update_surfel_observability_kernel<<<(M + 255) / 256, 256, 0, stream>>>(
+      M, centroids_.data(), normals_.data(), obs, max_theta,
+      fov_hits_.data(), free_rejects_.data(), max_cos_inc_.data());
+  GSPLAT_CUDA_CHECK(cudaGetLastError());
+  ++obs_updates_;
+}
+
+void GrazingSurfelPrior::refresh_live_counts(
+    const float* means_dev,
+    const float* logit_opacities_dev,
+    const uint8_t* free_mask_dev,
+    int count,
+    cudaStream_t stream) {
+  if (!is_ready()) return;
+  live_counts_.zero(stream);
+  if (count <= 0 || means_dev == nullptr || logit_opacities_dev == nullptr) return;
+
+  count_surfel_splats_kernel<<<(count + 255) / 256, 256, 0, stream>>>(
+      table_keys_.data(), table_vals_.data(), table_mask_, voxel_size_,
+      centroids_.data(), normals_.data(),
+      count, means_dev, logit_opacities_dev, free_mask_dev, live_counts_.data());
+  GSPLAT_CUDA_CHECK(cudaGetLastError());
+}
+
+void GrazingSurfelPrior::reset_observability(cudaStream_t stream) {
+  obs_updates_ = 0;
+  if (num_surfels_ > 0) {
+    fov_hits_.zero(stream);
+    free_rejects_.zero(stream);
     max_cos_inc_.zero(stream);
   }
 }
 
-void GrazingSurfelPrior::init_from_points(
-    const float* means, int count, int capacity, float radius_m, cudaStream_t stream,
-    const uint8_t* free_mask) {
-  ensure_capacity(std::max(count, capacity), stream);
-  has_surfel_.zero(stream);
-  surfel_anchors_.zero(stream);
-  surfel_normals_.zero(stream);
-  max_cos_inc_.zero(stream);
-  if (count <= 0 || !means) return;
+GrazingSurfelStats GrazingSurfelPrior::query_stats(cudaStream_t stream) const {
+  GrazingSurfelStats st{};
+  st.total_surfels = num_surfels_;
+  if (num_surfels_ == 0) return st;
 
-  GpuBuffer<uint64_t> keys_in, keys_out;
-  GpuBuffer<int> idx_in, idx_out;
-  keys_in.resize(count, stream);
-  keys_out.resize(count, stream);
-  idx_in.resize(count, stream);
-  idx_out.resize(count, stream);
-
-  float inv_cell = 1.0f / std::max(radius_m, 1e-3f);
-  compute_cell_keys_kernel<<<(count + 255) / 256, 256, 0, stream>>>(
-      count, inv_cell, means, free_mask, keys_in.data(), idx_in.data());
-
-  size_t temp_bytes = 0;
-  cub::DeviceRadixSort::SortPairs(
-      nullptr, temp_bytes, keys_in.data(), keys_out.data(), idx_in.data(), idx_out.data(), count, 0, 64, stream);
-  GpuBuffer<uint8_t> cub_tmp;
-  cub_tmp.resize(std::max(temp_bytes, size_t(1)), stream);
-  cub::DeviceRadixSort::SortPairs(
-      cub_tmp.data(), temp_bytes, keys_in.data(), keys_out.data(), idx_in.data(), idx_out.data(), count, 0, 64, stream);
-
-  build_planar_surfels_kernel<<<(count + 255) / 256, 256, 0, stream>>>(
-      count, count, radius_m, inv_cell,
-      means, free_mask, idx_out.data(),
-      means, keys_out.data(), idx_out.data(),
-      has_surfel_.data(), surfel_anchors_.data(), surfel_normals_.data());
-  GSPLAT_CUDA_CHECK(cudaGetLastError());
+  std::vector<int32_t> h_hits, h_rej;
+  std::vector<float> h_cos;
+  fov_hits_.download(h_hits, stream);
+  free_rejects_.download(h_rej, stream);
+  max_cos_inc_.download(h_cos, stream);
   GSPLAT_CUDA_CHECK(cudaStreamSynchronize(stream));
+
+  for (size_t i = 0; i < num_surfels_; ++i) {
+    if (h_hits[i] > 0) {
+      ++st.observed_surfels;
+      if (h_cos[i] < 0.35f) ++st.grazing_surfels;
+      if (h_cos[i] < 0.15f) ++st.strong_grazing_surfels;
+    }
+    if (compute_surfel_trust_weight(h_hits[i], h_rej[i]) < 0.5f && h_rej[i] > 0) {
+      ++st.rejected_surfels;
+    }
+  }
+  return st;
 }
 
-void GrazingSurfelPrior::init_from_reference_points(
-    const float* query_means, int query_count, int capacity, const uint8_t* query_free_mask,
-    const float* ref_means, int ref_count, float radius_m, cudaStream_t stream) {
-  ensure_capacity(std::max(query_count, capacity), stream);
-  has_surfel_.zero(stream);
-  surfel_anchors_.zero(stream);
-  surfel_normals_.zero(stream);
-  max_cos_inc_.zero(stream);
-  if (query_count <= 0 || !query_means || ref_count <= 0 || !ref_means) return;
-
-  GpuBuffer<uint64_t> keys_in, keys_out;
-  GpuBuffer<int> idx_in, idx_out;
-  keys_in.resize(ref_count, stream);
-  keys_out.resize(ref_count, stream);
-  idx_in.resize(ref_count, stream);
-  idx_out.resize(ref_count, stream);
-
-  float inv_cell = 1.0f / std::max(radius_m, 1e-3f);
-  compute_cell_keys_kernel<<<(ref_count + 255) / 256, 256, 0, stream>>>(
-      ref_count, inv_cell, ref_means, nullptr, keys_in.data(), idx_in.data());
-
-  size_t temp_bytes = 0;
-  cub::DeviceRadixSort::SortPairs(
-      nullptr, temp_bytes, keys_in.data(), keys_out.data(), idx_in.data(), idx_out.data(), ref_count, 0, 64, stream);
-  GpuBuffer<uint8_t> cub_tmp;
-  cub_tmp.resize(std::max(temp_bytes, size_t(1)), stream);
-  cub::DeviceRadixSort::SortPairs(
-      cub_tmp.data(), temp_bytes, keys_in.data(), keys_out.data(), idx_in.data(), idx_out.data(), ref_count, 0, 64, stream);
-
-  build_planar_surfels_kernel<<<(query_count + 255) / 256, 256, 0, stream>>>(
-      query_count, ref_count, radius_m, inv_cell,
-      query_means, query_free_mask, nullptr,
-      ref_means, keys_out.data(), idx_out.data(),
-      has_surfel_.data(), surfel_anchors_.data(), surfel_normals_.data());
-  GSPLAT_CUDA_CHECK(cudaGetLastError());
+bool GrazingSurfelPrior::download_surfels(
+    std::vector<float>& out_centroids,
+    std::vector<float>& out_normals,
+    cudaStream_t stream) const {
+  out_centroids.clear();
+  out_normals.clear();
+  if (num_surfels_ == 0) return false;
+  centroids_.download(out_centroids, stream);
+  normals_.download(out_normals, stream);
   GSPLAT_CUDA_CHECK(cudaStreamSynchronize(stream));
-}
-
-void GrazingSurfelPrior::gather_from_indices(
-    const int* new_to_old, int new_count, cudaStream_t stream,
-    raster::ScratchAllocator scratch) {
-  if (new_count < 0) return;
-  if (new_count == 0) {
-    if (capacity_ > 0) {
-      GSPLAT_CUDA_CHECK(cudaMemsetAsync(has_surfel_.data(), 0, size_t(capacity_), stream));
-      max_cos_inc_.zero(stream);
-    }
-    return;
-  }
-  if (!new_to_old) return;
-  ensure_capacity(new_count, stream);
-
-  const size_t n = size_t(new_count);
-  uint8_t* tmp_has_ptr = nullptr;
-  float* tmp_anchors_ptr = nullptr;
-  float* tmp_normals_ptr = nullptr;
-  float* tmp_cos_ptr = nullptr;
-
-  GpuBuffer<uint8_t> tmp_has_local;
-  GpuBuffer<float> tmp_anchors_local;
-  GpuBuffer<float> tmp_normals_local;
-  GpuBuffer<float> tmp_cos_local;
-  bool used_local = false;
-
-  if (scratch.allocate != nullptr) {
-    tmp_has_ptr = static_cast<uint8_t*>(scratch.allocate(scratch.ctx, n * sizeof(uint8_t), 256));
-    if (tmp_has_ptr != nullptr) {
-      tmp_anchors_ptr = static_cast<float*>(scratch.allocate(scratch.ctx, n * 3u * sizeof(float), 256));
-    }
-    if (tmp_anchors_ptr != nullptr) {
-      tmp_normals_ptr = static_cast<float*>(scratch.allocate(scratch.ctx, n * 3u * sizeof(float), 256));
-    }
-    if (tmp_normals_ptr != nullptr) {
-      tmp_cos_ptr = static_cast<float*>(scratch.allocate(scratch.ctx, n * sizeof(float), 256));
-    }
-  }
-  if (!tmp_has_ptr) {
-    tmp_has_local.resize(n, stream);
-    tmp_has_ptr = tmp_has_local.data();
-    used_local = true;
-  }
-  if (!tmp_anchors_ptr) {
-    tmp_anchors_local.resize(n * 3u, stream);
-    tmp_anchors_ptr = tmp_anchors_local.data();
-    used_local = true;
-  }
-  if (!tmp_normals_ptr) {
-    tmp_normals_local.resize(n * 3u, stream);
-    tmp_normals_ptr = tmp_normals_local.data();
-    used_local = true;
-  }
-  if (!tmp_cos_ptr) {
-    tmp_cos_local.resize(n, stream);
-    tmp_cos_ptr = tmp_cos_local.data();
-    used_local = true;
-  }
-
-  gather_surfels_kernel<<<(new_count + 255) / 256, 256, 0, stream>>>(
-      new_count, new_to_old,
-      has_surfel_.data(), surfel_anchors_.data(), surfel_normals_.data(), max_cos_inc_.data(),
-      tmp_has_ptr, tmp_anchors_ptr, tmp_normals_ptr, tmp_cos_ptr);
-
-  GSPLAT_CUDA_CHECK(cudaMemcpyAsync(
-      has_surfel_.data(), tmp_has_ptr, n * sizeof(uint8_t), cudaMemcpyDeviceToDevice, stream));
-  GSPLAT_CUDA_CHECK(cudaMemcpyAsync(
-      surfel_anchors_.data(), tmp_anchors_ptr, n * 3u * sizeof(float), cudaMemcpyDeviceToDevice, stream));
-  GSPLAT_CUDA_CHECK(cudaMemcpyAsync(
-      surfel_normals_.data(), tmp_normals_ptr, n * 3u * sizeof(float), cudaMemcpyDeviceToDevice, stream));
-  GSPLAT_CUDA_CHECK(cudaMemcpyAsync(
-      max_cos_inc_.data(), tmp_cos_ptr, n * sizeof(float), cudaMemcpyDeviceToDevice, stream));
-  if (capacity_ > new_count) {
-    const size_t diff = size_t(capacity_ - new_count);
-    GSPLAT_CUDA_CHECK(cudaMemsetAsync(has_surfel_.data() + new_count, 0, diff, stream));
-    GSPLAT_CUDA_CHECK(cudaMemsetAsync(max_cos_inc_.data() + new_count, 0, diff * sizeof(float), stream));
-  }
-  GSPLAT_CUDA_CHECK(cudaGetLastError());
-  if (used_local) {
-    GSPLAT_CUDA_CHECK(cudaStreamSynchronize(stream));
-  }
+  return true;
 }
 
 void GrazingSurfelPrior::accumulate(
@@ -1236,22 +1529,31 @@ void GrazingSurfelPrior::accumulate(
   const float scale_decay =
       (cfg.total_iterations > 0) ? (1.4f * std::pow(std::max(1.0f - t_prog, 0.0f), 0.4f)) : 1.0f;
 
-  const bool has_cap = (in.count <= capacity_);
-  const uint8_t* hs_ptr = has_cap ? has_surfel_.data() : nullptr;
-  const float* sa_ptr = has_cap ? surfel_anchors_.data() : nullptr;
-  const float* sn_ptr = has_cap ? surfel_normals_.data() : nullptr;
-  float* cos_ptr = has_cap ? max_cos_inc_.data() : nullptr;
+  SurfelTablePod tbl{};
+  if (is_ready()) {
+    tbl.table_keys = table_keys_.data();
+    tbl.table_vals = table_vals_.data();
+    tbl.table_mask = table_mask_;
+    tbl.voxel_size = voxel_size_;
+    tbl.centroids = centroids_.data();
+    tbl.normals = normals_.data();
+    tbl.live_counts = live_counts_.data();
+    tbl.fov_hits = fov_hits_.data();
+    tbl.free_rejects = free_rejects_.data();
+    tbl.max_cos_inc = max_cos_inc_.data();
+    tbl.has_observability = (obs_updates_ > 0);
+  }
 
   splat_regularizers_kernel<<<(work_n + 255) / 256, 256, 0, stream>>>(
-      in.count, work_n, in.image_pixels, in.iter, scale_decay, in.update_view_memory, cfg,
+      in.count, work_n, in.image_pixels, in.iter, scale_decay, cfg, tbl,
       in.cam_pos[0], in.cam_pos[1], in.cam_pos[2],
       in.sky_up[0], in.sky_up[1], in.sky_up[2],
       in.cropbox,
       in.vis_gids,
       in.means, in.quats, in.log_scales, in.logit_opacities, in.sh0, in.sb_lobes,
       in.free_mask, in.max_screen_share_accum, in.frame_screen_share,
-      in.behind_distrust_accum, in.behind_distrust, in.splat_weight_accum, in.frame_blend_weight, in.splat_touched,
-      hs_ptr, sa_ptr, sn_ptr, cos_ptr, in.sky_sh_coeffs_dev,
+      in.behind_distrust_accum, in.behind_distrust, in.splat_weight_accum, in.frame_blend_weight,
+      in.splat_touched, in.sky_sh_coeffs_dev,
       grad_out.v_means, grad_out.v_quats, grad_out.v_log_scales,
       grad_out.v_logit_opacities, grad_out.v_sh0, grad_out.v_sb_lobes,
       record_scalars ? scalar_accum_.data() : nullptr);

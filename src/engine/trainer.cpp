@@ -242,20 +242,30 @@ Status Trainer::init(
     const int ref_n = int(reference_las_xyz->size() / 3);
     GpuBuffer<float> ref_pts_gpu;
     ref_pts_gpu.upload(*reference_las_xyz, active_stream);
-    surfel_prior_.init_from_reference_points(
-        model_.means.data(), int(model_.count()), max_cap, model_.free_mask.data(),
-        ref_pts_gpu.data(), ref_n, 0.25f, active_stream);
+    surfel_prior_.build_from_points(
+        ref_pts_gpu.data(), ref_n, 0.25f, active_stream, nullptr,
+        (cfg_.crop_to_cropbox && cropbox_.enabled) ? &cropbox_ : nullptr);
     optimizer_.init(max_cap, model_.num_sb_lobes, active_stream);
     mrnf_.init(max_cap, int(model_.count()), int(train_indices_.size()),
                cam_centers_xyz, ref_pts_gpu.data(), 0.15f, active_stream, nullptr, ref_n);
     GSPLAT_CUDA_CHECK(cudaStreamSynchronize(active_stream));
   } else {
-    surfel_prior_.init_from_points(
-        model_.means.data(), int(model_.count()), max_cap, 0.25f, active_stream, model_.free_mask.data());
+    surfel_prior_.build_from_points(
+        model_.means.data(), int(model_.count()), 0.25f, active_stream, model_.free_mask.data(),
+        (cfg_.crop_to_cropbox && cropbox_.enabled) ? &cropbox_ : nullptr);
     optimizer_.init(max_cap, model_.num_sb_lobes, active_stream);
     mrnf_.init(max_cap, int(model_.count()), int(train_indices_.size()),
                cam_centers_xyz, model_.means.data(), 0.15f, active_stream, model_.free_mask.data());
   }
+  if (surfel_prior_.is_ready()) {
+    surfel_prior_.refresh_live_counts(
+        model_.means.data(), model_.logit_opacities.data(), model_.free_mask.data(),
+        int(model_.count()), active_stream);
+    geosun::splat::log::info(
+        "[GrazingSurfelPrior] built {} planar LAS voxel surfels (voxel={:.2f} m)",
+        surfel_prior_.num_surfels(), surfel_prior_.voxel_size());
+  }
+  surfel_stats_logged_ = false;
 
   ensure_splat_buffers(max_cap, active_stream);
 
@@ -1079,6 +1089,7 @@ Result<TrainStepMetrics> Trainer::step_frame(
   geom_in.depth_m2 = depth_m2_.data();
   geom_in.normal_cam = normal_cam_.data();
   geom_in.roi_weight = photo_loss_.roi_weights_dev();
+  geom_in.valid_count_dev = photo_loss_.valid_count_dev();
   geom_in.mask_band = batch.mask_band;
   geom_in.depth_u16 = batch.depth_u16;
   geom_in.normal_oct16 = batch.normal_oct16;
@@ -1097,6 +1108,38 @@ Result<TrainStepMetrics> Trainer::step_frame(
   geom_out.prior_surface_depth = prior_surface_depth_.data();
   geom_loss_.compute(geom_cfg, geom_in, geom_out, stream);
   GSPLAT_CUDA_CHECK(cudaGetLastError());
+
+  const int base_surfel_start =
+      (cfg_.iterations >= 2000) ? std::clamp(int(train_indices_.size()), 300, 1200) : 0;
+  const int surfel_start = start_iter_ + base_surfel_start;
+  if (surfel_prior_.is_ready() &&
+      (iter < surfel_start + std::max(base_surfel_start, 32) || (iter % 4 == 0))) {
+    SurfelObservabilityInput obs{};
+    obs.cam = cam;
+    const bool has_valid_prior_depth =
+        batch.depth_u16 != nullptr && batch.sup_w > 0 && batch.sup_h > 0 &&
+        batch.depth_max_m > batch.depth_min_m && batch.depth_max_m > 0.0f;
+    obs.prior_surface_depth = has_valid_prior_depth ? prior_surface_depth_.data() : nullptr;
+    obs.rendered_median_depth = median_depth_.data();
+    obs.rendered_alpha = alpha_.data();
+    obs.mask_band = cfg_.use_mask ? batch.mask_band : nullptr;
+    obs.use_median_reject =
+        (cfg_.iterations >= 2000 && iter >= surfel_start + 2 * base_surfel_start);
+    surfel_prior_.update_observability(obs, stream);
+  }
+  if (surfel_prior_.is_ready() && !surfel_stats_logged_ &&
+      cfg_.iterations >= 2000 && iter >= surfel_start) {
+    surfel_prior_.refresh_live_counts(
+        model_.means.data(), model_.logit_opacities.data(), model_.free_mask.data(),
+        n_splats, stream);
+    const GrazingSurfelStats st = surfel_prior_.query_stats(stream);
+    geosun::splat::log::info(
+        "[GrazingSurfelPrior iter={}] total={}, observed={}, grazing(cos<0.35)={}, "
+        "strong(cos<0.15)={}, rejected={}",
+        iter, st.total_surfels, st.observed_surfels, st.grazing_surfels,
+        st.strong_grazing_surfels, st.rejected_surfels);
+    surfel_stats_logged_ = true;
+  }
   if (do_profile) {
     GSPLAT_CUDA_CHECK(cudaEventRecord(ev_losses_, stream));
   }
@@ -1208,11 +1251,9 @@ Result<TrainStepMetrics> Trainer::step_frame(
   }
 
   if (has_visible_splats && n_splats > 0) {
-    const int surfel_start = std::clamp(int(train_indices_.size()), 300, 1200);
     SplatRegularizerConfig reg_cfg{};
     reg_cfg.use_surfel_prior = true;
-    reg_cfg.surfel_require_planar = true;
-    reg_cfg.surfel_start_iter = (cfg_.iterations >= 2000) ? surfel_start : 0;
+    reg_cfg.surfel_start_iter = surfel_start;
     reg_cfg.surfel_ramp_iters = (cfg_.iterations >= 2000) ? 1000 : 0;
     reg_cfg.total_iterations = cfg_.iterations;
     reg_cfg.opacity_reg = cfg_.opacity_reg;
@@ -1256,7 +1297,6 @@ Result<TrainStepMetrics> Trainer::step_frame(
     reg_in.splat_touched = splat_touched_.data();
     reg_in.vis_gids = saved.vis_gids;
     reg_in.vis_count = saved.visible_count;
-    reg_in.update_view_memory = true;
     reg_in.sky_sh_coeffs_dev = bg_is_image ? skybox_.coeffs.data() : nullptr;
 
     SplatRegularizerGradOut reg_out{};
@@ -1430,7 +1470,7 @@ Result<TrainStepMetrics> Trainer::step_frame(
 
       MrnfModelBuffers mbuf = build_mrnf_model_buffers();
       MrnfRefineStats rstats = mrnf_.refine(
-          iter, mcfg, cropbox_, mbuf, mrnf_reset_slots_, mrnf_surfel_gather_, stream, refine_mode);
+          iter, mcfg, cropbox_, mbuf, mrnf_reset_slots_, stream, refine_mode);
       GSPLAT_CUDA_CHECK(cudaGetLastError());
       if (size_t(mbuf.count) > model_.capacity()) {
         wait_for_model_readers_host();
@@ -1439,11 +1479,10 @@ Result<TrainStepMetrics> Trainer::step_frame(
       if (!mrnf_reset_slots_.empty()) {
         optimizer_.reset_slots(mrnf_reset_slots_.data(), int(mrnf_reset_slots_.size()), stream);
       }
-      if (!mrnf_surfel_gather_.empty()) {
-        arena_.reset();
-        surfel_prior_.gather_from_indices(
-            mrnf_surfel_gather_.data(), int(mrnf_surfel_gather_.size()),
-            stream, arena_.as_scratch_allocator());
+      if (surfel_prior_.is_ready()) {
+        surfel_prior_.refresh_live_counts(
+            model_.means.data(), model_.logit_opacities.data(), model_.free_mask.data(),
+            int(model_.count()), stream);
       }
       metrics.refined = true;
       metrics.active_splats = rstats.active_count;
@@ -1487,9 +1526,6 @@ Result<TrainStepMetrics> Trainer::step_frame(
       if (new_active > 0 && !mrnf_new_to_old_.empty()) {
         arena_.reset();
         optimizer_.permute_state(
-            mrnf_new_to_old_.data(), new_active, stream, arena_.as_scratch_allocator());
-        arena_.reset();
-        surfel_prior_.gather_from_indices(
             mrnf_new_to_old_.data(), new_active, stream, arena_.as_scratch_allocator());
       }
       did_morton = true;
@@ -1766,6 +1802,13 @@ Status Trainer::restore_from_checkpoint(
   // Reset transient MRNF EMAs & grant newborn grace so resumed converged splats are never
   // evicted as zero-sensitivity victims before sensitivity EMAs re-populate.
   mrnf_.on_checkpoint_restore(start_iter_, int(model_.count()), active_stream);
+  if (surfel_prior_.is_ready()) {
+    surfel_prior_.reset_observability(active_stream);
+    surfel_prior_.refresh_live_counts(
+        model_.means.data(), model_.logit_opacities.data(), model_.free_mask.data(),
+        int(model_.count()), active_stream);
+  }
+  surfel_stats_logged_ = false;
   max_screen_share_accum_.zero(active_stream);
   frame_screen_share_.zero(active_stream);
   blend_peak_accum_.zero(active_stream);
@@ -1808,9 +1851,11 @@ int Trainer::apply_cropbox_roi(cudaStream_t stream) {
     arena_.reset();
     optimizer_.permute_state(
         mrnf_new_to_old_.data(), new_active, active_stream, arena_.as_scratch_allocator());
-    arena_.reset();
-    surfel_prior_.gather_from_indices(
-        mrnf_new_to_old_.data(), new_active, active_stream, arena_.as_scratch_allocator());
+  }
+  if (surfel_prior_.is_ready()) {
+    surfel_prior_.refresh_live_counts(
+        model_.means.data(), model_.logit_opacities.data(), model_.free_mask.data(),
+        int(model_.count()), active_stream);
   }
   record_params_ready(active_stream);
   GSPLAT_CUDA_CHECK(cudaStreamSynchronize(active_stream));

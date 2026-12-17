@@ -237,8 +237,8 @@ class Trainer {
   GpuBuffer<uint8_t> in_roi_mask_;
   GpuBuffer<uint8_t> splat_touched_;
   GpuBuffer<int> mrnf_reset_slots_;
-  GpuBuffer<int> mrnf_surfel_gather_;
   GpuBuffer<int> mrnf_new_to_old_;
+  bool surfel_stats_logged_ = false;
 
   // Cached loss scalars (refreshed asynchronously via pinned memory + CUDA event)
   PinnedBuffer<float> h_loss_scalars_;

@@ -116,12 +116,11 @@ class MrnfController {
                          const OrientedCropBox& cropbox,
                          MrnfModelBuffers& model,
                          GpuBuffer<int>& out_reset_slots,
-                         GpuBuffer<int>& out_surfel_gather_map,
                          cudaStream_t stream = nullptr,
                          MrnfRefineMode mode = MrnfRefineMode::Full);
 
   // Periodic 63-bit Morton Z-order reorder: compacts active splats to [0 .. active_count)
-  // and permutes all 9 persistent MRNF states + all non-null accumulators in lockstep.
+  // and permutes all 10 persistent MRNF states + all non-null accumulators in lockstep.
   int morton_reorder(MrnfModelBuffers& model,
                      GpuBuffer<int>& out_new_to_old,
                      cudaStream_t stream = nullptr);
@@ -161,10 +160,11 @@ class MrnfController {
   GpuBuffer<float> capsule_segs_;
   GpuBuffer<float> capsule_chunk_aabbs_;  // [num_capsule_chunks_ * 6] (already padded by chunk max radius)
 
-  // 9 persistent per-splat state buffers (36 B/splat)
+  // 10 persistent per-splat state buffers (40 B/splat)
   GpuBuffer<float> peak_blend_;       // [capacity_]
   GpuBuffer<float> sens_ema_;         // [capacity_]
   GpuBuffer<float> sens_views_ema_;   // [capacity_]
+  GpuBuffer<float> area_ema_;         // [capacity_] linear EMA of splat_weight_accum (effective pixel area)
   GpuBuffer<float> behind_ema_;       // [capacity_]
   GpuBuffer<float> front_ema_;        // [capacity_]
   GpuBuffer<float> obs_ema_;          // [capacity_]

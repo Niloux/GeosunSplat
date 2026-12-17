@@ -6,24 +6,33 @@
 #include "model/types.hpp"
 
 #include <cuda_runtime.h>
+#include <cstddef>
 #include <cstdint>
+#include <vector>
 
 namespace geosun::splat {
 
 struct SplatRegularizerConfig {
-  // GrazingSurfelPrior (0.25 m planar LAS surfels)
+  // GrazingSurfelPrior (0.25 m planar LAS voxel surfels, master physics parity)
   bool use_surfel_prior = true;
-  bool surfel_require_planar = false;
   int surfel_start_iter = 0;
   int surfel_ramp_iters = 0;
-  float surfel_radius_m = 0.25f;
-  float grazing_cos_thresh = 0.35f;
-  float front_thick_scale = 0.35f;
-  float thickness_floor_m = 0.004f;  // 4 mm safety floor
-  float grazing_weight = 0.02f;
-  float grazing_op_floor = 0.78f;    // Pull grazing surfels up toward 0.78 opacity
-  float grazing_op_weight = 0.25f;
-  float free_space_trust_thresh = 0.25f;
+  float grazing_scale = 1.0f;           // Global scale multiplier on surfel prior terms
+  float surfel_w_thick = 4.0f;          // Projected normal-axis thickness & flattening torque
+  float surfel_w_cov = 4.0f;            // Grazing in-plane minor tangential radius floor
+  float surfel_w_op = 5.0f;             // Grazing one-sided opacity floor
+  float surfel_w_plane = 6.0f;          // Grazing deadband plane tether
+  float surfel_tau_n = 0.010f;          // 10 mm Cauchy scale on projected sigma_n
+  float thickness_floor_m = 0.004f;     // 4 mm C1 safety floor on projected sigma_n
+  float grazing_op_floor = 0.78f;       // Pull grazing surfels up toward 0.78 opacity
+  float surfel_op_min_active = 0.08f;   // Ignore near-transparent splats
+  float surfel_plane_deadband = 0.020f; // 20 mm deadband on planar tether
+  float grazing_cos_hi = 0.35f;         // Smoothstep upper cos(inc) threshold
+  float grazing_cos_lo = 0.15f;         // Smoothstep lower cos(inc) threshold
+  float front_thick_scale = 0.35f;      // Full-angle thickness/alignment weight fraction
+  float surfel_r_cov_min = 0.008f;      // 8 mm lower clamp on in-plane minor radius floor
+  float surfel_r_cov_max = 0.030f;      // 30 mm upper clamp on in-plane minor radius floor
+  float surfel_giant_s_max = 0.30f;     // Exclude giant floaters (> 30 cm) from cov/op floor
 
   // Splat geometry & color regularizers
   int total_iterations = 0;  // 0 = constant weight for unit tests; Trainer sets cfg_.total_iterations
@@ -32,8 +41,8 @@ struct SplatRegularizerConfig {
   float erank_reg = 0.001f;
   float dc_reg = 0.001f;
   float dc_max_rgb = 1.0f;
-  float visible_opacity_entropy_reg = 0.0f;  // Trainer sets 0.9f when enabled
-  float sky_nullspace_reg = 0.0f;            // Trainer sets 0.025f when skybox active
+  float visible_opacity_entropy_reg = 0.0f;  // Trainer sets 0.0f on 3DGUT
+  float sky_nullspace_reg = 0.0f;            // Trainer sets 0.025f * ramp when skybox active
   int sky_sh_degree = 3;
   float max_screen_share = 0.08f;
   float max_screen_share_weight = 0.0f;  // Deduplicated: flat-preserving hinge lives in JointAdamOptimizer
@@ -75,7 +84,6 @@ struct SplatRegularizerInput {
   const uint8_t* splat_touched = nullptr;        // [N] (1=touched by current frame)
   const int32_t* vis_gids = nullptr;             // Optional sparse visible list [vis_count]
   int vis_count = 0;
-  bool update_view_memory = false;               // Updates per-splat multi-view max_cos_inc
   const float* sky_sh_coeffs_dev = nullptr;      // Optional [((deg+1)^2)*3] device skybox SH
 };
 
@@ -92,63 +100,88 @@ struct SplatRegularizerGradOut {
   float sb_reg_loss = 0.0f;
 };
 
+struct SurfelObservabilityInput {
+  raster::CameraViewPod cam{};
+  const float* prior_surface_depth = nullptr;    // [H, W] signed (+ Solid, - Transition, 0 invalid), optional
+  const float* rendered_median_depth = nullptr;  // [H, W] optional
+  const float* rendered_alpha = nullptr;         // [H, W] optional
+  const uint8_t* mask_band = nullptr;            // [H, W] MaskBand (0=Ignore, 1=Sky, 2=Trans, 3=Solid), optional
+  bool use_median_reject = false;
+};
+
+struct GrazingSurfelStats {
+  size_t total_surfels = 0;
+  size_t observed_surfels = 0;
+  size_t grazing_surfels = 0;
+  size_t strong_grazing_surfels = 0;
+  size_t rejected_surfels = 0;
+};
+
 class GrazingSurfelPrior {
  public:
   GrazingSurfelPrior() = default;
   ~GrazingSurfelPrior() = default;
 
-  // Builds 0.25 m planar LAS surfel anchors & normals from initial points on GPU.
-  // Optional free_mask (1=dead/free) excludes inactive slots from both queries and neighbor PCA.
-  void init_from_points(const float* means,
-                        int count,
-                        int capacity,
-                        float radius_m = 0.25f,
-                        cudaStream_t stream = nullptr,
-                        const uint8_t* free_mask = nullptr);
+  // Builds an immutable 3D spatial hash table of planar LAS surfels (voxel_size = 0.25 m)
+  // from reference points on device. Excludes inactive (free_mask != 0) and non-planar voxels.
+  bool build_from_points(const float* ref_means_dev,
+                         int ref_count,
+                         float voxel_size = 0.25f,
+                         cudaStream_t stream = nullptr,
+                         const uint8_t* ref_free_mask_dev = nullptr,
+                         const OrientedCropBox* cropbox = nullptr);
 
-  // Builds planar surfel anchors & normals for `query_means[0..query_count)` against an
-  // immutable reference point cloud `ref_means[0..ref_count)` (e.g., original LAS on resume).
-  void init_from_reference_points(const float* query_means,
-                                  int query_count,
-                                  int capacity,
-                                  const uint8_t* query_free_mask,
-                                  const float* ref_means,
-                                  int ref_count,
-                                  float radius_m = 0.25f,
-                                  cudaStream_t stream = nullptr);
+  // Projects each LAS surfel centroid into the training camera (Pinhole/Fisheye + SO(3) RS)
+  // using its TRUE LAS normal to update per-surfel fov_hits, free_rejects, and max_cos_inc.
+  void update_observability(const SurfelObservabilityInput& obs,
+                            cudaStream_t stream = nullptr);
 
-  void ensure_capacity(int capacity, cudaStream_t stream = nullptr);
+  // Counts live active splats within +-10 cm of each LAS surfel plane for in-plane coverage r_cov.
+  void refresh_live_counts(const float* means_dev,
+                           const float* logit_opacities_dev,
+                           const uint8_t* free_mask_dev,
+                           int count,
+                           cudaStream_t stream = nullptr);
 
-  // Permutes or copies surfel anchors & view memory when MrnfController reorders/splits splats.
-  // Reuses optional PhaseArena scratch when supplied (reclaims ~29 B/splat permanent VRAM).
-  void gather_from_indices(const int* new_to_old,
-                           int new_count,
-                           cudaStream_t stream = nullptr,
-                           raster::ScratchAllocator scratch = {});
+  void reset_observability(cudaStream_t stream = nullptr);
+  void reset();
 
-  void reset_view_memory(cudaStream_t stream = nullptr);
-
-  // Accumulates GrazingSurfelPrior (4 grazing terms + front_thick_scale=0.35 full-angle
-  // thickness/normal alignment with 4 mm floor & free-space trust guard) AND
-  // scale/opacity/entropy/sky_nullspace/erank_reg/dc_reg/max_screen_share/SB decay into grad_out.
+  // Accumulates GrazingSurfelPrior (2x2x2 dual-grid lookup: projected sigma_n thickness/rotation
+  // alignment with 4 mm floor & front_thick_scale=0.35, grazing in-plane minor tangential radius
+  // floor b_perp >= r_cov, grazing opacity floor, grazing 20 mm deadband plane tether) AND
+  // scale/opacity/entropy/sky_nullspace/erank_reg/dc_reg/max_screen_share/SB regularizers.
   void accumulate(const SplatRegularizerConfig& cfg,
                   const SplatRegularizerInput& in,
                   SplatRegularizerGradOut& grad_out,
                   cudaStream_t stream = nullptr);
 
-  int capacity() const noexcept { return capacity_; }
-  const uint8_t* has_surfel_data() const noexcept { return has_surfel_.data(); }
-  const float* surfel_normals_data() const noexcept { return surfel_normals_.data(); }
-  const float* surfel_anchors_data() const noexcept { return surfel_anchors_.data(); }
+  GrazingSurfelStats query_stats(cudaStream_t stream = nullptr) const;
+  bool download_surfels(std::vector<float>& out_centroids,
+                        std::vector<float>& out_normals,
+                        cudaStream_t stream = nullptr) const;
+
+  bool is_ready() const noexcept { return num_surfels_ > 0; }
+  size_t num_surfels() const noexcept { return num_surfels_; }
+  float voxel_size() const noexcept { return voxel_size_; }
+  bool has_observability() const noexcept { return obs_updates_ > 0; }
 
  private:
-  int capacity_ = 0;
-  GpuBuffer<uint8_t> has_surfel_;     // [cap]
-  GpuBuffer<float> surfel_anchors_;   // [cap * 3]
-  GpuBuffer<float> surfel_normals_;   // [cap * 3]
-  GpuBuffer<float> max_cos_inc_;      // [cap]
-  GpuBuffer<float> scalar_accum_;     // [3]: surfel, geom_reg, sb_reg
-  PinnedBuffer<float> h_scalars_;     // [3]
+  size_t num_surfels_ = 0;
+  uint32_t table_mask_ = 0;
+  float voxel_size_ = 0.25f;
+  uint64_t obs_updates_ = 0;
+
+  GpuBuffer<uint64_t> table_keys_;   // [T]
+  GpuBuffer<int32_t> table_vals_;    // [T] (-1 if empty)
+  GpuBuffer<float> centroids_;       // [M * 3]
+  GpuBuffer<float> normals_;         // [M * 3]
+  GpuBuffer<int32_t> live_counts_;   // [M]
+  GpuBuffer<int32_t> fov_hits_;      // [M]
+  GpuBuffer<int32_t> free_rejects_;  // [M]
+  GpuBuffer<float> max_cos_inc_;     // [M]
+
+  GpuBuffer<float> scalar_accum_;    // [3]: surfel, geom_reg, sb_reg
+  PinnedBuffer<float> h_scalars_;    // [3]
 };
 
 // Post-step multiplicative Spherical Beta color & chroma decay (master:gut_regularization.cu).
@@ -208,7 +241,7 @@ struct PostStepDensityBuffers {
   float* frame_transition_weight = nullptr;
 
   // Per-window accumulators (updated sparsely over vis_gids)
-  float* splat_weight_accum = nullptr;          // Optional: folds frame_blend_weight once per step (eliminates dual bwd atomicAdd)
+  float* splat_weight_accum = nullptr;          // Optional: folds frame_blend_weight once per step
   float* splat_error_accum = nullptr;
   uint32_t* error_view_count_accum = nullptr;
   float* marginal_sens_accum = nullptr;

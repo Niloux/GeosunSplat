@@ -73,6 +73,7 @@ class PhotometricLossRunner {
                cudaStream_t stream = nullptr);
 
   const float* roi_weights_dev() const { return roi_weights_.data(); }
+  const float* valid_count_dev() const { return valid_count_dev_.data(); }
 
  private:
   GpuBuffer<float> roi_weights_;

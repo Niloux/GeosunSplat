@@ -50,6 +50,7 @@ struct GeometryLossInput {
   const float* depth_m2 = nullptr;          // [H, W]
   const float* normal_cam = nullptr;        // [3, H, W]
   const float* roi_weight = nullptr;        // [H, W] optional
+  const float* valid_count_dev = nullptr;   // [1] optional foreground pixel count (fallback: W * H)
   const uint8_t* mask_band = nullptr;       // [H, W]
   const uint16_t* depth_u16 = nullptr;      // [sup_H, sup_W]
   const uint16_t* normal_oct16 = nullptr;   // [sup_H, sup_W]

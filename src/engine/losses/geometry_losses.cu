@@ -153,6 +153,7 @@ __global__ void geometry_loss_kernel(
     const float* __restrict__ depth_m2,
     const float* __restrict__ normal_cam,
     const float* __restrict__ roi_weight,
+    const float* __restrict__ valid_count_dev,
     const uint8_t* __restrict__ mask_band,
     const uint16_t* __restrict__ depth_u16,
     const uint16_t* __restrict__ normal_oct16,
@@ -181,7 +182,8 @@ __global__ void geometry_loss_kernel(
   if (x < W && y < H) {
     const int idx = y * W + x;
     const int hw = W * H;
-    const float inv_hw = 1.0f / float(hw);
+    const float inv_norm =
+        (valid_count_dev != nullptr) ? (1.0f / fmaxf(*valid_count_dev, 1.0f)) : (1.0f / float(hw));
 
     float v_dc = 0.0f;
     float v_dv = 0.0f;
@@ -240,7 +242,7 @@ __global__ void geometry_loss_kernel(
         if (cfg.use_depth_loss && cfg.depth_loss_weight > 0.0f && roi_w > 0.0f && a > 0.05f) {
           const float a_safe = fmaxf(a, 1e-4f);
           const float d_pred = ed / a_safe;
-          const float base_w = cfg.depth_loss_weight * metric_decay * roi_w * inv_hw;
+          const float base_w = cfg.depth_loss_weight * metric_decay * roi_w * inv_norm;
 
           // Scale-invariant log-depth deadband Huber (kappa = 0.05) on expected depth
           if (!boundary_deadzone) {
@@ -314,7 +316,7 @@ __global__ void geometry_loss_kernel(
               const float l_edge = huber_loss_grad(e_pq, 0.05f, g_edge);
               const float q_roi = roi_weight ? roi_weight[qidx] : 1.0f;
               const float w_e = 0.5f * 0.08f * cfg.depth_loss_weight * metric_decay *
-                                (0.5f * (roi_w + q_roi)) * inv_hw;
+                                (0.5f * (roi_w + q_roi)) * inv_norm;
               // Split undirected edge energy 0.5 each endpoint; full dE/d(log_dp) locally
               l_depth += w_e * l_edge;
               if (d_pred > 1e-3f) {
@@ -337,7 +339,7 @@ __global__ void geometry_loss_kernel(
               const float d_safe = fmaxf(d_pred, 1e-3f);
               const float viol = logf(d_fs) - logf(d_safe);
               const float w_fs =
-                  0.25f * cfg.free_space_weight * cfg.depth_loss_weight * ramp_fs * roi_w * inv_hw;
+                  0.25f * cfg.free_space_weight * cfg.depth_loss_weight * ramp_fs * roi_w * inv_norm;
               l_fs += w_fs * viol;
               if (d_pred > 1e-3f) {
                 const float g_dpred = -w_fs / d_safe;
@@ -356,7 +358,7 @@ __global__ void geometry_loss_kernel(
               cfg.behind_surface_weight > 0.0f && ramp_fs > 0.0f) {
             const float seal_scale = fmaxf(cfg.front_seal_min_scale, 0.50f);
             const float deficit = 1.0f - a;
-            const float w_seal = seal_scale * cfg.behind_surface_weight * ramp_fs * roi_w * inv_hw;
+            const float w_seal = seal_scale * cfg.behind_surface_weight * ramp_fs * roi_w * inv_norm;
             l_fs += 0.5f * w_seal * deficit * deficit;
             if (v_alpha) {
               v_alpha[idx] += -w_seal * deficit;
@@ -383,7 +385,7 @@ __global__ void geometry_loss_kernel(
           float ny = py * inv_len;
           float nz = pz * inv_len;
           float dot_ng = nx * gx + ny * gy + nz * gz;
-          float w_n = cfg.normal_loss_weight * roi_w * inv_hw;
+          float w_n = cfg.normal_loss_weight * roi_w * inv_norm;
           l_norm = w_n * (1.0f - dot_ng);
 
           v_n0 = -w_n * (gx - dot_ng * nx) * inv_len;
@@ -404,7 +406,7 @@ __global__ void geometry_loss_kernel(
       const float sat_s = fmaxf(cfg.distortion_saturation, 1e-4f);
       const float sat = (sat_s * ratio) / (sat_s + ratio);
       const float dsat_dratio = (sat_s / (sat_s + ratio)) * (sat_s / (sat_s + ratio));
-      const float w_dist = 6.0f * cfg.depth_distortion_weight * ramp_fs * roi_w * inv_hw;
+      const float w_dist = 6.0f * cfg.depth_distortion_weight * ramp_fs * roi_w * inv_norm;
       l_dist += w_dist * sat;
 
       if (num > 0.0f) {
@@ -424,7 +426,7 @@ __global__ void geometry_loss_kernel(
           const float d_mean = ed / a;
           const float sigma = fmaxf(0.05f * dm, 0.02f);
           const float u = (d_mean - dm) / sigma;
-          const float w_mm = 1.5f * cfg.depth_distortion_weight * ramp_fs * roi_w * inv_hw;
+          const float w_mm = 1.5f * cfg.depth_distortion_weight * ramp_fs * roi_w * inv_norm;
           const float log_t = log1pf(u * u);
           l_dist += w_mm * log_t;
           const float dloss_du = w_mm * (2.0f * u) / (1.0f + u * u);
@@ -449,11 +451,11 @@ __global__ void geometry_loss_kernel(
         (a >= 0.85f) && (iter >= cfg.behind_start_iter);
     const float fs_w_eff =
         (is_solid && !boundary_deadzone && d_gt_valid && cfg.free_space_weight > 0.0f && ramp_fs > 0.0f)
-            ? (cfg.free_space_weight * ramp_fs * roi_w * inv_hw)
+            ? (cfg.free_space_weight * ramp_fs * roi_w * inv_norm)
             : 0.0f;
     const float bk_w_eff =
         (emit_behind && cfg.behind_surface_weight > 0.0f && ramp_fs > 0.0f)
-            ? (cfg.behind_surface_weight * ramp_fs * roi_w * inv_hw)
+            ? (cfg.behind_surface_weight * ramp_fs * roi_w * inv_norm)
             : 0.0f;
 
     if (behind_surface_limit) {
@@ -536,7 +538,7 @@ void GeometryLossRunner::compute(
       ramp_fs,
       cfg,
       in.alpha, in.expected_depth, in.median_depth, in.depth_m2, in.normal_cam,
-      in.roi_weight, in.mask_band, in.depth_u16, in.normal_oct16,
+      in.roi_weight, in.valid_count_dev, in.mask_band, in.depth_u16, in.normal_oct16,
       out.v_alpha, out.v_expected_depth_coupled, out.v_expected_depth_value_only,
       out.v_median_depth, out.v_depth_m2, out.v_normal_cam_value_only,
       out.behind_surface_limit, out.free_space_limit,

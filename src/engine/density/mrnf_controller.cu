@@ -191,11 +191,6 @@ __global__ void fill_i32_kernel(int n, int32_t val, int32_t* __restrict__ out) {
   if (i < n) out[i] = val;
 }
 
-__global__ void iota_kernel(int n, int* __restrict__ out) {
-  const int i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i < n) out[i] = i;
-}
-
 // Phase 1 + Phase 2: cross-window V-scaled EMA updates & universal hard pruning
 __global__ void update_state_and_hard_prune_kernel(
     int count,
@@ -234,6 +229,7 @@ __global__ void update_state_and_hard_prune_kernel(
     float* __restrict__ peak_blend,
     float* __restrict__ sens_ema,
     float* __restrict__ sens_views_ema,
+    float* __restrict__ area_ema,
     float* __restrict__ behind_ema,
     float* __restrict__ front_ema,
     float* __restrict__ obs_ema,
@@ -332,10 +328,15 @@ __global__ void update_state_and_hard_prune_kernel(
 
   const float s_acc = marginal_sens_accum ? fmaxf(marginal_sens_accum[i], 0.0f) : 0.0f;
   const uint32_t s_vc = sens_view_count_accum ? sens_view_count_accum[i] : r_cnt;
+  const float area_w_acc = transition_total_weight_accum
+      ? fmaxf(transition_total_weight_accum[i], 0.0f)
+      : w_acc;
   const float s_ema = sens_ema[i] * decay_ema + s_acc;
   const float sv_ema = sens_views_ema[i] * decay_ema + float(s_vc);
+  const float a_ema = area_ema[i] * decay_ema + area_w_acc;
   sens_ema[i] = s_ema;
   sens_views_ema[i] = sv_ema;
+  area_ema[i] = a_ema;
 
   const float bd_acc = behind_distrust_accum ? fmaxf(behind_distrust_accum[i], 0.0f) : 0.0f;
   const float fc_acc = front_confirm_accum ? fmaxf(front_confirm_accum[i], 0.0f) : 0.0f;
@@ -593,7 +594,9 @@ __global__ void compute_dead_zone_keys_kernel(
   out_keys[i] = (past_grace && pb < 0.01f) ? pb : FLT_MAX;
 }
 
-// Phase 4b: Unified marginal-sensitivity victim keys for exact 1:1 matched exchange
+// Phase 4b: Unified area-capped visibility + marginal-sensitivity victim keys for 1:1 exchange.
+// Protects primary single-layer surfaces (high peak_blend & effective area, even on uniform low-texture
+// grazing tiles where dc ~ 0 and T_fin ~ 0) while harvesting buried/occluded or over-split sub-pixel splats.
 __global__ void compute_exchange_victim_keys_kernel(
     int count,
     int iter,
@@ -602,8 +605,10 @@ __global__ void compute_exchange_victim_keys_kernel(
     const uint8_t* __restrict__ free_mask,
     const uint8_t* __restrict__ is_parent_flag,
     const float* __restrict__ need_scores,
+    const float* __restrict__ peak_blend,
     const float* __restrict__ sens_ema,
     const float* __restrict__ sens_views_ema,
+    const float* __restrict__ area_ema,
     const int32_t* __restrict__ birth_iter,
     const uint32_t* __restrict__ visit_state,
     float* __restrict__ out_keys,
@@ -618,11 +623,15 @@ __global__ void compute_exchange_victim_keys_kernel(
   }
   const uint32_t renders = visit_state[i] & 0xFFFFu;
   const bool past_grace = ((iter - birth_iter[i]) >= grace_iters) || (renders >= 30u);
-  if (!past_grace || need_scores[i] >= 4.0f) {
+  if (!past_grace || need_scores[i] >= 1.0f) {
     out_keys[i] = FLT_MAX;
     return;
   }
-  out_keys[i] = sens_ema[i] / fmaxf(sens_views_ema[i], k_views);
+  const float denom = fmaxf(sens_views_ema[i], k_views);
+  const float mean_sens = fmaxf(sens_ema[i] / denom, 0.0f);
+  const float mean_area = fmaxf(area_ema[i] / denom, 0.0f);
+  const float cov_score = peak_blend[i] * sqrtf(fminf(mean_area, 2.0f));
+  out_keys[i] = cov_score + sqrtf(mean_sens);
 }
 
 __global__ void mark_lt_flag_kernel(
@@ -675,6 +684,7 @@ __global__ void smooth_cov_split_kernel(
     float* __restrict__ peak_blend,
     float* __restrict__ sens_ema,
     float* __restrict__ sens_views_ema,
+    float* __restrict__ area_ema,
     float* __restrict__ behind_ema,
     float* __restrict__ front_ema,
     float* __restrict__ obs_ema,
@@ -782,12 +792,14 @@ __global__ void smooth_cov_split_kernel(
 
   free_mask[t] = 0u;
 
-  // Update 9 persistent MRNF state entries per Spec §5.5.1
+  // Update 10 persistent MRNF state entries
   peak_blend[p] *= (op_new / fmaxf(op_old, 1e-4f));
   peak_blend[t] = op_new;
   sens_ema[p] *= 0.5f;
   sens_ema[t] = 0.0f;
   sens_views_ema[t] = 0.0f;
+  area_ema[p] *= 0.5f;
+  area_ema[t] = 0.0f;
   behind_ema[t] = 0.0f;
   front_ema[t] = 0.0f;
   obs_ema[t] = 0.0f;
@@ -799,17 +811,6 @@ __global__ void smooth_cov_split_kernel(
 
   out_reset_slots[k * 2 + 0] = p;
   out_reset_slots[k * 2 + 1] = t;
-}
-
-__global__ void build_surfel_gather_map_kernel(
-    int split_cnt,
-    const int* __restrict__ parents,
-    const int* __restrict__ targets,
-    int* __restrict__ surfel_gather_map) {
-  const int k = blockIdx.x * blockDim.x + threadIdx.x;
-  if (k < split_cnt) {
-    surfel_gather_map[targets[k]] = parents[k];
-  }
 }
 
 // Phase 5: Rendered-only solid-relieved decay + screen-share longest-axis backstop + continuous needle taming
@@ -1163,10 +1164,11 @@ void MrnfController::init(
     capsule_chunk_aabbs_.free();
   }
 
-  // Allocate & initialize 9 persistent per-splat state buffers (36 B/splat)
+  // Allocate & initialize 10 persistent per-splat state buffers (40 B/splat)
   peak_blend_.resize(capacity_, stream);
   sens_ema_.resize(capacity_, stream);
   sens_views_ema_.resize(capacity_, stream);
+  area_ema_.resize(capacity_, stream);
   behind_ema_.resize(capacity_, stream);
   front_ema_.resize(capacity_, stream);
   obs_ema_.resize(capacity_, stream);
@@ -1181,6 +1183,7 @@ void MrnfController::init(
   }
   sens_ema_.zero(stream);
   sens_views_ema_.zero(stream);
+  area_ema_.zero(stream);
   behind_ema_.zero(stream);
   front_ema_.zero(stream);
   obs_ema_.zero(stream);
@@ -1198,6 +1201,7 @@ void MrnfController::on_checkpoint_restore(int restored_iter, int count, cudaStr
   peak_blend_.zero(stream);
   sens_ema_.zero(stream);
   sens_views_ema_.zero(stream);
+  area_ema_.zero(stream);
   behind_ema_.zero(stream);
   front_ema_.zero(stream);
   obs_ema_.zero(stream);
@@ -1218,12 +1222,10 @@ MrnfRefineStats MrnfController::refine(
     const OrientedCropBox& cropbox,
     MrnfModelBuffers& model,
     GpuBuffer<int>& out_reset_slots,
-    GpuBuffer<int>& out_surfel_gather_map,
     cudaStream_t stream,
     MrnfRefineMode mode) {
   MrnfRefineStats stats{};
   out_reset_slots.clear();
-  out_surfel_gather_map.clear();
 
   if (model.count <= 0) return stats;
   if (mode == MrnfRefineMode::Full && iter >= cfg.stop_refine) return stats;
@@ -1244,7 +1246,7 @@ MrnfRefineStats MrnfController::refine(
   }
   const int stale_steps = std::max(2000, 2 * num_views_);
   const int exchange_warmup = std::max(3 * dt_steps, num_views_);
-  const float k_views = float(std::clamp(int(std::lround(0.05 * double(num_views_))), 1, 12));
+  const float k_views = float(std::clamp(int(std::lround(0.01 * double(num_views_))), 1, 4));
 
   h_int_scratch_.resize(16);
   h_f32_scratch_.resize(4);
@@ -1280,7 +1282,7 @@ MrnfRefineStats MrnfController::refine(
       model.transition_weight_accum, model.transition_total_weight_accum,
       model.splat_weight_accum, model.behind_distrust_accum, model.front_confirm_accum,
       model.blend_peak_accum, model.rendered_count_accum,
-      peak_blend_.data(), sens_ema_.data(), sens_views_ema_.data(),
+      peak_blend_.data(), sens_ema_.data(), sens_views_ema_.data(), area_ema_.data(),
       behind_ema_.data(), front_ema_.data(), obs_ema_.data(), trans_frac_ema_.data(),
       birth_iter_.data(), visit_state_.data(),
       view_err_.data(), inside_flags_.data(),
@@ -1527,8 +1529,9 @@ MrnfRefineStats MrnfController::refine(
       if (n_exchange_cap > 0) {
         compute_exchange_victim_keys_kernel<<<blocks, 256, 0, stream>>>(
             n, iter, grace_iters, k_views, model.free_mask, is_parent_flag_.data(),
-            need_scores_.data(), sens_ema_.data(), sens_views_ema_.data(),
-            birth_iter_.data(), visit_state_.data(), keys_in_.data(), idx_in_.data());
+            need_scores_.data(), peak_blend_.data(), sens_ema_.data(), sens_views_ema_.data(),
+            area_ema_.data(), birth_iter_.data(), visit_state_.data(),
+            keys_in_.data(), idx_in_.data());
 
         size_t tmp_bytes = 0;
         cub::DeviceRadixSort::SortPairs(
@@ -1577,7 +1580,7 @@ MrnfRefineStats MrnfController::refine(
           parents_.data(), free_slots_.data(), model.max_screen_share_accum,
           model.means, model.quats, model.log_scales, model.logit_opacities,
           model.sh0, model.sb_lobes, model.free_mask,
-          peak_blend_.data(), sens_ema_.data(), sens_views_ema_.data(),
+          peak_blend_.data(), sens_ema_.data(), sens_views_ema_.data(), area_ema_.data(),
           behind_ema_.data(), front_ema_.data(), obs_ema_.data(), trans_frac_ema_.data(),
           birth_iter_.data(), visit_state_.data(),
           targets_.data(), out_reset_slots.data());
@@ -1588,12 +1591,6 @@ MrnfRefineStats MrnfController::refine(
       stats.split_created = n_exec;
       stats.split_oversize = std::min(n_oversize, n_exec);
       stats.split_need = n_exec - stats.split_oversize;
-
-      out_surfel_gather_map.resize(new_total_count, stream);
-      iota_kernel<<<(new_total_count + 255) / 256, 256, 0, stream>>>(
-          new_total_count, out_surfel_gather_map.data());
-      build_surfel_gather_map_kernel<<<(n_exec + 255) / 256, 256, 0, stream>>>(
-          n_exec, parents_.data(), targets_.data(), out_surfel_gather_map.data());
     }
 
     // =========================================================================
@@ -1725,7 +1722,7 @@ int MrnfController::morton_reorder(
       cub_tmp_.data(), temp_bytes, morton_keys_in_.data(), morton_keys_out_.data(),
       idx_in_.data(), out_new_to_old.data(), n, 0, 64, stream);
 
-  // 4. Gather all SOA buffers + 9 persistent MRNF states + all accumulators
+  // 4. Gather all SOA buffers + 10 persistent MRNF states + all accumulators
   const int sb_dim = model.num_sb_lobes * 6;
   const int zero_end = std::max(capacity_, n);
   gather_f32_.resize(size_t(n) * 4u, stream);
@@ -1813,10 +1810,11 @@ int MrnfController::morton_reorder(
         cudaMemcpyDeviceToDevice, stream));
   }
 
-  // Permute & zero-tail all 9 persistent MRNF state buffers
+  // Permute & zero-tail all 10 persistent MRNF state buffers
   permute_and_zero_f32(peak_blend_.data());
   permute_and_zero_f32(sens_ema_.data());
   permute_and_zero_f32(sens_views_ema_.data());
+  permute_and_zero_f32(area_ema_.data());
   permute_and_zero_f32(behind_ema_.data());
   permute_and_zero_f32(front_ema_.data());
   permute_and_zero_f32(obs_ema_.data());
