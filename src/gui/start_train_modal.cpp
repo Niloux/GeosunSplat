@@ -71,6 +71,27 @@ std::string summarize_existing_artifacts(const app::OutputDirInspection& insp) {
   return out;
 }
 
+void rollback_modal_state(GuiAppContext& ctx) {
+  auto& st = ctx.start_train_modal;
+  const bool training_locked = (ctx.stats.state == app::SessionState::Training ||
+                                ctx.stats.state == app::SessionState::Paused);
+  ctx.run_persistence = st.persistence_backup;
+  if (!training_locked) {
+    ctx.resume_ckpt_path = st.resume_path_backup;
+    ctx.resume_ckpt_info = st.resume_info_backup;
+    ctx.pre_resume_config_backup = st.pre_resume_config_backup_snap;
+    if (st.config_backup.has_value()) {
+      ctx.session.config() = *st.config_backup;
+      ctx.viewport_bridge.syncRenderSettingsFromConfig(
+          ctx.session.config(), ctx.session.lockedClosedBlack(), ctx.render_settings);
+      ctx.syncCameraSplitFromConfig();
+      ctx.nav.markDirty();
+    }
+  }
+  st.conflict_attached_resume = false;
+  st.was_open = false;
+}
+
 }  // namespace
 
 void open_start_train_modal(
@@ -79,7 +100,16 @@ void open_start_train_modal(
     const std::filesystem::path& prefill_resume_ckpt) {
   auto& st = ctx.start_train_modal;
   st.settings_only = settings_only;
+  st.was_open = false;
   st.inline_error.clear();
+
+  // Snapshot full editable state before opening so Cancel / Esc / X restores cleanly
+  st.conflict_attached_resume = false;
+  st.persistence_backup = ctx.run_persistence;
+  st.resume_path_backup = ctx.resume_ckpt_path;
+  st.resume_info_backup = ctx.resume_ckpt_info;
+  st.pre_resume_config_backup_snap = ctx.pre_resume_config_backup;
+  st.config_backup = ctx.session.config();
 
   std::filesystem::path initial_dir = ctx.session.outputPath();
   if (initial_dir.empty() && !ctx.session.dataPath().empty()) {
@@ -91,17 +121,11 @@ void open_start_train_modal(
   write_path_buf(st.output_dir_buf, initial_dir);
   refresh_dir_inspection(ctx);
 
-  // Track state before opening so Cancel can restore cleanly
-  st.had_resume_before_open = !ctx.resume_ckpt_path.empty();
-  st.conflict_attached_resume = false;
-  st.persistence_backup = ctx.run_persistence;
-
   if (!prefill_resume_ckpt.empty()) {
     std::string err;
     if (ctx.setResumeCheckpoint(prefill_resume_ckpt, err)) {
       if (st.inspection.has_any_artifacts && st.inspection.checkpoint_info.has_value()) {
         st.conflict_action = 1;
-        st.conflict_attached_resume = !st.had_resume_before_open;
       }
     } else {
       st.inline_error = err;
@@ -134,14 +158,14 @@ void draw_start_train_modal(GuiAppContext& ctx) {
   bool modal_open = true;
   theme::ModalScope modal(kPopupId, &modal_open, 620.0f, dpi);
   if (!modal) {
+    if (st.was_open) {
+      rollback_modal_state(ctx);
+    }
     return;
   }
+  st.was_open = true;
   if (!modal_open) {
-    ctx.run_persistence = st.persistence_backup;
-    if (!st.had_resume_before_open && !ctx.resume_ckpt_path.empty()) {
-      ctx.clearResumeCheckpoint(true);
-    }
-    st.conflict_attached_resume = false;
+    rollback_modal_state(ctx);
     ImGui::CloseCurrentPopup();
     return;
   }
@@ -210,65 +234,88 @@ void draw_start_train_modal(GuiAppContext& ctx) {
       ImGui::PopStyleColor();
       ImGui::PopFont();
 
-      ImGui::Spacing();
-      const int prev_action = st.conflict_action;
-      if (ImGui::RadioButton("新建时间戳子目录（推荐，互不覆盖）", &st.conflict_action, 0)) {
-        if (prev_action == 1) {
-          ctx.clearResumeCheckpoint(true);
-          st.conflict_attached_resume = false;
-        }
-        st.inline_error.clear();
-      }
-      if (st.conflict_action == 0 && !st.preview_timestamp_dir.empty()) {
-        ImGui::Indent(24.0f * dpi);
-        ImGui::PushFont(ctx.fonts.mono ? ctx.fonts.mono : nullptr, theme::kFontSizeSmall);
+      if (st.settings_only) {
+        ImGui::Spacing();
+        ImGui::PushFont(nullptr, theme::kFontSizeSmall);
         ImGui::PushStyleColor(ImGuiCol_Text, theme::colors::kTextMuted);
-        ImGui::TextWrapped("实际保存至: %s", path_to_utf8(st.preview_timestamp_dir).c_str());
+        ImGui::TextWrapped("开始训练时将提示选择新建时间戳子目录、从检查点续训或覆盖当前目录。");
         ImGui::PopStyleColor();
         ImGui::PopFont();
-        ImGui::Unindent(24.0f * dpi);
-      }
-
-      if (st.inspection.checkpoint_info.has_value()) {
-        const auto& ci = *st.inspection.checkpoint_info;
-        const std::string res_lbl = std::format(
-            "从该目录检查点续训 (Iter {} · {} 高斯)",
-            ci.iteration, theme::formatCount(static_cast<int64_t>(ci.splat_count)));
-        if (ImGui::RadioButton(res_lbl.c_str(), &st.conflict_action, 1)) {
-          std::string err;
-          if (!ctx.setResumeCheckpoint(st.inspection.checkpoint_path, err)) {
-            st.inline_error = err;
-          } else {
-            st.conflict_attached_resume = true;
-            st.inline_error.clear();
+        if (st.inspection.checkpoint_info.has_value()) {
+          ImGui::Spacing();
+          const auto& ci = *st.inspection.checkpoint_info;
+          const std::string load_lbl = std::format("载入该目录检查点续训 (Iter {})##SettingsLoadCkpt", ci.iteration);
+          if (ImGui::Button(load_lbl.c_str())) {
+            std::string err;
+            if (!ctx.setResumeCheckpoint(st.inspection.checkpoint_path, err)) {
+              st.inline_error = err;
+            } else {
+              st.conflict_attached_resume = false;
+              st.inline_error.clear();
+            }
           }
+          if (ImGui::IsItemHovered()) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
         }
-        if (st.conflict_action == 1) {
+      } else {
+        ImGui::Spacing();
+        if (ImGui::RadioButton("新建时间戳子目录（推荐，互不覆盖）", &st.conflict_action, 0)) {
+          if (st.conflict_attached_resume) {
+            ctx.clearResumeCheckpoint(true);
+            st.conflict_attached_resume = false;
+          }
+          st.inline_error.clear();
+        }
+        if (st.conflict_action == 0 && !st.preview_timestamp_dir.empty()) {
           ImGui::Indent(24.0f * dpi);
-          ImGui::PushFont(nullptr, theme::kFontSizeSmall);
-          ImGui::PushStyleColor(ImGuiCol_Text, theme::colors::kInfo);
-          ImGui::TextWrapped("已自动还原检查点参数与验证划分，将在原目录追加日志并延续 Eval 历史。");
+          ImGui::PushFont(ctx.fonts.mono ? ctx.fonts.mono : nullptr, theme::kFontSizeSmall);
+          ImGui::PushStyleColor(ImGuiCol_Text, theme::colors::kTextMuted);
+          ImGui::TextWrapped("实际保存至: %s", path_to_utf8(st.preview_timestamp_dir).c_str());
           ImGui::PopStyleColor();
           ImGui::PopFont();
           ImGui::Unindent(24.0f * dpi);
         }
-      }
 
-      if (ImGui::RadioButton("覆盖当前目录（清理该目录旧运行产物）", &st.conflict_action, 2)) {
-        if (prev_action == 1) {
-          ctx.clearResumeCheckpoint(true);
-          st.conflict_attached_resume = false;
+        if (st.inspection.checkpoint_info.has_value()) {
+          const auto& ci = *st.inspection.checkpoint_info;
+          const std::string res_lbl = std::format(
+              "从该目录检查点续训 (Iter {} · {} 高斯)",
+              ci.iteration, theme::formatCount(static_cast<int64_t>(ci.splat_count)));
+          if (ImGui::RadioButton(res_lbl.c_str(), &st.conflict_action, 1)) {
+            std::string err;
+            if (!ctx.setResumeCheckpoint(st.inspection.checkpoint_path, err)) {
+              st.inline_error = err;
+            } else {
+              st.conflict_attached_resume = true;
+              st.inline_error.clear();
+            }
+          }
+          if (st.conflict_action == 1) {
+            ImGui::Indent(24.0f * dpi);
+            ImGui::PushFont(nullptr, theme::kFontSizeSmall);
+            ImGui::PushStyleColor(ImGuiCol_Text, theme::colors::kInfo);
+            ImGui::TextWrapped("已自动还原检查点参数与验证划分，将在原目录追加日志并延续 Eval 历史。");
+            ImGui::PopStyleColor();
+            ImGui::PopFont();
+            ImGui::Unindent(24.0f * dpi);
+          }
         }
-        st.inline_error.clear();
-      }
-      if (st.conflict_action == 2) {
-        ImGui::Indent(24.0f * dpi);
-        ImGui::PushFont(nullptr, theme::kFontSizeSmall);
-        ImGui::PushStyleColor(ImGuiCol_Text, theme::colors::kDangerHover);
-        ImGui::TextWrapped("将清理旧的 train.log / train_config.json / eval_summary.json / checkpoint.gsckpt 与同名导出文件（保留其他无关文件）。");
-        ImGui::PopStyleColor();
-        ImGui::PopFont();
-        ImGui::Unindent(24.0f * dpi);
+
+        if (ImGui::RadioButton("覆盖当前目录（清理该目录旧运行产物）", &st.conflict_action, 2)) {
+          if (st.conflict_attached_resume) {
+            ctx.clearResumeCheckpoint(true);
+            st.conflict_attached_resume = false;
+          }
+          st.inline_error.clear();
+        }
+        if (st.conflict_action == 2) {
+          ImGui::Indent(24.0f * dpi);
+          ImGui::PushFont(nullptr, theme::kFontSizeSmall);
+          ImGui::PushStyleColor(ImGuiCol_Text, theme::colors::kDangerHover);
+          ImGui::TextWrapped("将清理旧的 train.log / train_config.json / eval_summary.json / checkpoint.gsckpt 与同名导出文件（保留其他无关文件）。");
+          ImGui::PopStyleColor();
+          ImGui::PopFont();
+          ImGui::Unindent(24.0f * dpi);
+        }
       }
     }
     ImGui::EndChild();
@@ -473,11 +520,7 @@ void draw_start_train_modal(GuiAppContext& ctx) {
 
   ImGui::SetCursorPosX(ImGui::GetCursorPosX() + std::max(0.0f, ImGui::GetContentRegionAvail().x - total_w));
   if (ImGui::Button("取消##StartCancel", ImVec2(cancel_w, 0.0f)) || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
-    ctx.run_persistence = st.persistence_backup;
-    if (!st.had_resume_before_open && !ctx.resume_ckpt_path.empty()) {
-      ctx.clearResumeCheckpoint(true);
-    }
-    st.conflict_attached_resume = false;
+    rollback_modal_state(ctx);
     ImGui::CloseCurrentPopup();
   }
   if (ImGui::IsItemHovered()) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
@@ -493,6 +536,8 @@ void draw_start_train_modal(GuiAppContext& ctx) {
         ctx.session.setOutputPath(cur_dir, true);
         ctx.output_dir_confirmed_for_scene = true;
       }
+      st.conflict_attached_resume = false;
+      st.was_open = false;
       ImGui::CloseCurrentPopup();
     } else {
       std::filesystem::path target_dir = cur_dir;
@@ -516,6 +561,8 @@ void draw_start_train_modal(GuiAppContext& ctx) {
       };
       std::string err;
       if (ctx.launchTraining(launch, err)) {
+        st.conflict_attached_resume = false;
+        st.was_open = false;
         ImGui::CloseCurrentPopup();
       } else {
         st.inline_error = err;

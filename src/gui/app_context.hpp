@@ -131,10 +131,14 @@ struct GuiAppContext {
 
   struct StartTrainModalState {
     bool open_requested = false;
+    bool was_open = false;
     bool settings_only = false;
-    bool had_resume_before_open = false;
     bool conflict_attached_resume = false;
     app::RunPersistenceOptions persistence_backup{};
+    std::filesystem::path resume_path_backup;
+    std::optional<CheckpointHeaderInfo> resume_info_backup;
+    std::optional<TrainConfig> pre_resume_config_backup_snap;
+    std::optional<TrainConfig> config_backup;
     char output_dir_buf[1024]{};
     std::filesystem::path inspected_dir;
     app::OutputDirInspection inspection{};

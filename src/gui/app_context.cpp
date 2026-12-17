@@ -162,12 +162,13 @@ bool GuiAppContext::setResumeCheckpoint(
     error_out = "无法读取检查点: " + info_res.error();
     return false;
   }
-  if (!pre_resume_config_backup.has_value()) {
-    pre_resume_config_backup = session.config();
-  }
+  const TrainConfig before_cfg = session.config();
   if (auto st = session.restoreConfigFromCheckpointHeader(*info_res); !st) {
     error_out = st.error();
     return false;
+  }
+  if (!pre_resume_config_backup.has_value()) {
+    pre_resume_config_backup = before_cfg;
   }
   resume_ckpt_path = ckpt_path;
   resume_ckpt_info = *info_res;
@@ -240,6 +241,8 @@ bool GuiAppContext::launchTraining(const app::TrainingLaunchOptions& launch, std
   }
   banner_error.clear();
   output_dir_confirmed_for_scene = true;
+  resume_ckpt_path.clear();
+  resume_ckpt_info.reset();
   pre_resume_config_backup.reset();
   viewport_bridge.syncFromSession(session);
   viewport_bridge.syncRenderSettingsFromConfig(
@@ -271,6 +274,9 @@ bool GuiAppContext::resetTraining() {
     return false;
   }
   banner_error.clear();
+  resume_ckpt_path.clear();
+  resume_ckpt_info.reset();
+  pre_resume_config_backup.reset();
   viewport_bridge.syncFromSession(session);
   viewport_bridge.syncRenderSettingsFromConfig(
       session.config(), session.lockedClosedBlack(), render_settings);

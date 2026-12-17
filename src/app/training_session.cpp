@@ -491,6 +491,7 @@ LoadCompletion TrainingSession::consumeCompletedLoad() {
   out.path = done->source_path;
 
   if (!done->success) {
+    pending_cli_output_path_.clear();
     out.error = done->error;
     std::lock_guard<std::mutex> st_lk(state_mutex_);
     state_ = SessionState::Failed;
@@ -1156,6 +1157,10 @@ bool TrainingSession::startTraining(const TrainingLaunchOptions& launch, std::st
                     ev_res->mean_depth_mae_m, ev_res->num_depth_views > 0,
                     ev_res->mean_hole_ratio_95, ev_res->num_alpha_views > 0};
                 pending_eval_points_.push_back(eval_record_to_point(rec));
+              } else {
+                log::warn("Periodic eval failed at iter {}: {}", completed_it, ev_res.error());
+                run_warnings.push_back(
+                    std::format("第 {} 步阶段 Eval 失败: {}", completed_it, ev_res.error()));
               }
             }
 
@@ -1222,6 +1227,9 @@ bool TrainingSession::startTraining(const TrainingLaunchOptions& launch, std::st
                     ev_res->mean_depth_mae_m, ev_res->num_depth_views > 0,
                     ev_res->mean_hole_ratio_95, ev_res->num_alpha_views > 0};
                 pending_eval_points_.push_back(eval_record_to_point(rec));
+              } else {
+                log::warn("Final eval failed: {}", ev_res.error());
+                run_warnings.push_back("最终 Eval 失败: " + ev_res.error());
               }
             }
             if (trainer_->config().crop_to_cropbox && trainer_->cropbox().enabled) {

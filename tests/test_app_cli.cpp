@@ -403,6 +403,12 @@ TEST(RunArtifactsTest, MakeTimestampedRunDirAvoidsNestingAndCollisions) {
   EXPECT_EQ(d2.parent_path(), root);
   EXPECT_NE(d2, d1);
 
+  // Relative single-segment run_* path must stay at sibling level (empty parent), never nested
+  const auto rel_run = std::filesystem::path("run_20261217_120000");
+  const auto d_rel = make_timestamped_run_dir(rel_run);
+  EXPECT_TRUE(d_rel.parent_path().empty()) << path_to_utf8(d_rel);
+  EXPECT_TRUE(path_to_utf8(d_rel.filename()).starts_with("run_"));
+
   std::filesystem::remove_all(root, ec);
 }
 
@@ -422,6 +428,8 @@ TEST(RunArtifactsTest, CleanOverwriteRemovesOnlyKnownRunFilesAndPreservesResumeA
   write_dummy("checkpoint.gsckpt");
   write_dummy("scene.sog");
   write_dummy("scene_with_background.sog");
+  write_dummy("scene.ply");
+  write_dummy("scene_with_background.ply");
   write_dummy("unrelated_export.ply");
   write_dummy("notes.txt");
 
@@ -432,6 +440,8 @@ TEST(RunArtifactsTest, CleanOverwriteRemovesOnlyKnownRunFilesAndPreservesResumeA
   EXPECT_FALSE(std::filesystem::exists(dir / "eval_summary.json"));
   EXPECT_FALSE(std::filesystem::exists(dir / "scene.sog"));
   EXPECT_FALSE(std::filesystem::exists(dir / "scene_with_background.sog"));
+  EXPECT_FALSE(std::filesystem::exists(dir / "scene.ply"));
+  EXPECT_FALSE(std::filesystem::exists(dir / "scene_with_background.ply"));
   EXPECT_TRUE(std::filesystem::exists(dir / "checkpoint.gsckpt"));
   EXPECT_TRUE(std::filesystem::exists(dir / "unrelated_export.ply"));
   EXPECT_TRUE(std::filesystem::exists(dir / "notes.txt"));
@@ -494,6 +504,21 @@ TEST(RunArtifactsTest, WriteAndReadEvalSummaryJsonPreservesHistoryAndHandlesCorr
   ASSERT_EQ(filtered.size(), 1u);
   EXPECT_EQ(filtered[0].iter, 5000);
   EXPECT_FLOAT_EQ(filtered[0].mean_psnr, 26.2f);
+
+  // Legacy eval_summary.json without "history" array falls back to single-point record
+  {
+    const auto legacy_path = dir / "legacy_eval_summary.json";
+    auto legacy_st = write_eval_summary_json(legacy_path, 7000, 30.0, 99999, false, 0.025f, false,
+                                             ev, {}, nullptr);
+    ASSERT_TRUE(legacy_st.has_value()) << legacy_st.error();
+    warn.clear();
+    const auto legacy_hist = read_eval_history_from_json(legacy_path, 10000, &warn);
+    EXPECT_TRUE(warn.empty());
+    ASSERT_EQ(legacy_hist.size(), 1u);
+    EXPECT_EQ(legacy_hist[0].iter, 7000);
+    EXPECT_FLOAT_EQ(legacy_hist[0].mean_psnr, 29.5f);
+    EXPECT_TRUE(legacy_hist[0].has_flip);
+  }
 
   {
     std::ofstream ofs(eval_path, std::ios::binary | std::ios::trunc);

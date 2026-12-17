@@ -280,7 +280,7 @@ std::filesystem::path make_timestamped_run_dir(const std::filesystem::path& base
   }
   if (!root.empty()) {
     const std::string leaf = path_to_utf8(root.filename());
-    if (is_timestamped_run_dirname(leaf) && root.has_parent_path()) {
+    if (is_timestamped_run_dirname(leaf)) {
       root = root.parent_path();
     }
   }
