@@ -583,6 +583,69 @@ TEST(TrainingSessionTest, ValidateResumeIterationsAndConfigRestoreAndSceneReset)
   EXPECT_FALSE(session.outputPathExplicit());
   EXPECT_TRUE(session.lastRunOutputDir().empty());
 }
+
+TEST(TrainingClockTrackerTest, TracksWallClockAcrossStallsPausesAndEvalFreezes) {
+  TrainingClockTracker clk;
+  clk.reset(5000);
+  clk.start(100.0);
+
+  clk.sampleProgress(100.5, 5025, true);
+  clk.sampleProgress(101.0, 5050, true);
+  EXPECT_NEAR(clk.elapsedSeconds(101.0), 1.0, 1e-6);
+  EXPECT_NEAR(clk.recentItersPerSec(), 50.0, 1e-3);
+
+  // Entering non-stepping stage (Eval / checkpoint save) for 5s keeps elapsed running
+  // while freezing recent_iters_per_sec at last valid rate (50 it/s).
+  clk.sampleProgress(103.5, 5050, false);
+  clk.sampleProgress(106.0, 5050, false);
+  EXPECT_NEAR(clk.elapsedSeconds(106.0), 6.0, 1e-6);
+  EXPECT_NEAR(clk.recentItersPerSec(), 50.0, 1e-3);
+
+  // Immediately exiting non-stepping stage (< 0.35s warmup) must preserve 50 it/s instead of spiking/zeroing.
+  clk.sampleProgress(106.1, 5055, true);
+  EXPECT_NEAR(clk.recentItersPerSec(), 50.0, 1e-3);
+
+  // Once >= 0.35s of fresh stepping elapses, speed updates cleanly to the new rate (40 it/s).
+  clk.sampleProgress(106.6, 5075, true);
+  EXPECT_NEAR(clk.recentItersPerSec(), 40.0, 1e-3);
+
+  // Pausing for 10.0s must freeze elapsed time completely.
+  clk.pause(107.0);
+  EXPECT_NEAR(clk.elapsedSeconds(107.0), 7.0, 1e-6);
+  EXPECT_NEAR(clk.elapsedSeconds(117.0), 7.0, 1e-6);
+
+  // Resuming continues accumulating from 7.0s.
+  clk.start(117.0);
+  EXPECT_NEAR(clk.elapsedSeconds(120.0), 10.0, 1e-6);
+  EXPECT_EQ(clk.sessionStartIter(), 5000);
+}
+
+TEST(TrainingTimingMetricsTest, ComputesResumeSafeAverageSpeedAndEta) {
+  TrainingStats st{};
+  st.state = SessionState::Training;
+  st.session_start_iter = 5000;
+  st.iteration = 5050;
+  st.total_iterations = 10050;
+  st.elapsed_seconds = 1.0;
+  st.recent_iters_per_sec = 0.0;
+
+  const auto m1 = computeTrainingTiming(st);
+  EXPECT_NEAR(m1.avg_ips, 50.0, 1e-6);
+  EXPECT_NEAR(m1.effective_ips, 50.0, 1e-6);
+  ASSERT_TRUE(m1.eta_seconds.has_value());
+  EXPECT_NEAR(*m1.eta_seconds, 100.0, 1e-6);
+
+  st.recent_iters_per_sec = 25.0;
+  const auto m2 = computeTrainingTiming(st);
+  EXPECT_NEAR(m2.effective_ips, 25.0, 1e-6);
+  ASSERT_TRUE(m2.eta_seconds.has_value());
+  EXPECT_NEAR(*m2.eta_seconds, 200.0, 1e-6);
+
+  st.state = SessionState::Paused;
+  EXPECT_FALSE(computeTrainingTiming(st).eta_seconds.has_value());
+  st.state = SessionState::Completed;
+  EXPECT_FALSE(computeTrainingTiming(st).eta_seconds.has_value());
+}
 #endif
 
 }  // namespace

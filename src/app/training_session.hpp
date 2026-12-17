@@ -151,6 +151,7 @@ struct RunCompletionSummary {
 
 struct TrainingStats {
   SessionState state = SessionState::Idle;
+  int session_start_iter = 0;
   int iteration = 0;
   int total_iterations = 0;
   float loss = 0.0f;
@@ -162,6 +163,34 @@ struct TrainingStats {
   bool has_skybox = false;
   bool has_appearance = false;
   std::optional<EvalResultSummary> last_eval;
+};
+
+struct TrainingTimingMetrics {
+  double avg_ips = 0.0;
+  double effective_ips = 0.0;
+  std::optional<double> eta_seconds;
+};
+
+TrainingTimingMetrics computeTrainingTiming(const TrainingStats& stats) noexcept;
+
+class TrainingClockTracker {
+ public:
+  void reset(int start_iter = 0) noexcept;
+  void start(double now_sec) noexcept;
+  void pause(double now_sec) noexcept;
+  double elapsedSeconds(double now_sec) const noexcept;
+  int sessionStartIter() const noexcept { return session_start_iter_; }
+  double recentItersPerSec() const noexcept { return recent_iters_per_sec_; }
+  void sampleProgress(double now_sec, int current_iter, bool actively_stepping);
+
+ private:
+  double accum_sec_ = 0.0;
+  bool clock_running_ = false;
+  double run_start_sec_ = 0.0;
+  int session_start_iter_ = 0;
+  double recent_iters_per_sec_ = 0.0;
+  bool prev_stepping_ = false;
+  std::deque<std::pair<double, int>> speed_samples_;
 };
 
 class TrainingSession {
@@ -397,9 +426,7 @@ class TrainingSession {
   std::filesystem::path last_run_output_dir_;
   std::filesystem::path last_saved_checkpoint_path_;
   std::optional<RunCompletionSummary> pending_run_completion_;
-  double train_elapsed_sec_ = 0.0;
-  std::deque<std::pair<double, int>> speed_samples_;
-  double recent_iters_per_sec_ = 0.0;
+  TrainingClockTracker clock_tracker_;
   std::optional<EvalResultSummary> last_eval_;
   std::vector<EvalHistoryPoint> pending_eval_points_;
 

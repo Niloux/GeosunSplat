@@ -25,6 +25,10 @@
 namespace geosun::splat::app {
 namespace {
 
+double steadyNowSec() noexcept {
+  return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
 std::string to_lower_ascii(std::string s) {
   for (char& c : s) {
     c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
@@ -214,9 +218,7 @@ void TrainingSession::clearLoadedScene() {
     cached_sb_lobes_ = 0;
     cached_has_skybox_ = false;
     cached_is_point_cloud_ = false;
-    train_elapsed_sec_ = 0.0;
-    recent_iters_per_sec_ = 0.0;
-    speed_samples_.clear();
+    clock_tracker_.reset(0);
     last_eval_.reset();
     pending_eval_points_.clear();
     last_error_.clear();
@@ -772,9 +774,7 @@ bool TrainingSession::startTraining(const TrainingLaunchOptions& launch, std::st
     cached_sb_lobes_ = cfg_snap.sb_lobes;
     cached_has_skybox_ = cfg_snap.use_skybox && !locked_black_snap;
     cached_is_point_cloud_ = (resume_path_snap.empty() && initial_pts_count > 0);
-    train_elapsed_sec_ = 0.0;
-    recent_iters_per_sec_ = 0.0;
-    speed_samples_.clear();
+    clock_tracker_.reset(initial_iter);
     last_eval_.reset();
     pending_eval_points_.clear();
     last_error_.clear();
@@ -990,8 +990,10 @@ bool TrainingSession::startTraining(const TrainingLaunchOptions& launch, std::st
             cached_sb_lobes_ = init_sb;
             cached_has_skybox_ = init_sky;
             cached_is_point_cloud_ = false;
-            train_elapsed_sec_ = 0.0;
-            speed_samples_.clear();
+            clock_tracker_.reset(start_iter);
+            if (state_ == SessionState::Training) {
+              clock_tracker_.start(steadyNowSec());
+            }
             if (!eval_records.empty()) {
               for (const auto& rec : eval_records) {
                 pending_eval_points_.push_back(eval_record_to_point(rec));
@@ -1125,6 +1127,7 @@ bool TrainingSession::startTraining(const TrainingLaunchOptions& launch, std::st
 
             if (completed_it < run_cfg.iterations && val_cam_snap > 0 &&
                 (completed_it % 5000 == 0)) {
+              set_finalizing(std::format("正在评估验证集 (Iter {})...", completed_it));
               GSPLAT_CUDA_CHECK(cudaStreamSynchronize(tr_stream));
               std::shared_lock<std::shared_mutex> access_lk(trainer_->model_access_mutex());
               auto ev_res = trainer_->evaluate(*prefetcher_, tr_stream);
@@ -1162,6 +1165,7 @@ bool TrainingSession::startTraining(const TrainingLaunchOptions& launch, std::st
                 run_warnings.push_back(
                     std::format("第 {} 步阶段 Eval 失败: {}", completed_it, ev_res.error()));
               }
+              set_finalizing({});
             }
 
             if (persist_snap.save_checkpoint && persist_snap.checkpoint_every > 0 &&
@@ -1316,6 +1320,7 @@ bool TrainingSession::startTraining(const TrainingLaunchOptions& launch, std::st
 
           {
             std::lock_guard<std::mutex> st_lk(state_mutex_);
+            clock_tracker_.pause(steadyNowSec());
             train_loop_paused_ = false;
             finalizing_stage_.clear();
             if (failed) {
@@ -1377,6 +1382,7 @@ bool TrainingSession::startTraining(const TrainingLaunchOptions& launch, std::st
           }
           {
             std::lock_guard<std::mutex> st_lk(state_mutex_);
+            clock_tracker_.pause(steadyNowSec());
             train_loop_paused_ = false;
             finalizing_stage_.clear();
             state_ = SessionState::Failed;
@@ -1392,6 +1398,7 @@ bool TrainingSession::startTraining(const TrainingLaunchOptions& launch, std::st
           }
           {
             std::lock_guard<std::mutex> st_lk(state_mutex_);
+            clock_tracker_.pause(steadyNowSec());
             train_loop_paused_ = false;
             finalizing_stage_.clear();
             state_ = SessionState::Failed;
@@ -1438,9 +1445,13 @@ void TrainingSession::pauseTraining() {
     std::lock_guard<std::mutex> st_lk(state_mutex_);
     if (state_ == SessionState::Training) {
       pause_requested_.store(true, std::memory_order_release);
+      clock_tracker_.pause(steadyNowSec());
       state_ = SessionState::Paused;
     } else if (state_ == SessionState::Paused) {
       pause_requested_.store(false, std::memory_order_release);
+      if (!isLoading()) {
+        clock_tracker_.start(steadyNowSec());
+      }
       state_ = SessionState::Training;
     }
   }
@@ -1500,9 +1511,7 @@ bool TrainingSession::resetTraining(std::string& error_out) {
     cached_sb_lobes_ = standalone_model_ ? standalone_model_->num_sb_lobes : 0;
     cached_has_skybox_ = standalone_skybox_ && !standalone_skybox_->locked_closed_black;
     cached_is_point_cloud_ = (!standalone_model_ && !points_xyz_.empty());
-    train_elapsed_sec_ = 0.0;
-    recent_iters_per_sec_ = 0.0;
-    speed_samples_.clear();
+    clock_tracker_.reset(0);
     last_eval_.reset();
     pending_eval_points_.clear();
     last_error_.clear();
@@ -1515,7 +1524,7 @@ bool TrainingSession::resetTraining(std::string& error_out) {
   return true;
 }
 
-void TrainingSession::pollUpdates(double dt_seconds) {
+void TrainingSession::pollUpdates(double /*dt_seconds*/) {
   // Incrementally drain newly emitted log entries
   bool log_reset = false;
   auto fresh_logs = log::fetch_since(last_log_gen_, log_reset);
@@ -1531,21 +1540,10 @@ void TrainingSession::pollUpdates(double dt_seconds) {
   }
 
   const bool busy_loading = isLoading();
+  const double now_sec = steadyNowSec();
   std::lock_guard<std::mutex> st_lk(state_mutex_);
   if (state_ == SessionState::Training && !busy_loading) {
-    train_elapsed_sec_ += std::max(0.0, dt_seconds);
-    speed_samples_.emplace_back(train_elapsed_sec_, current_iter_);
-    while (speed_samples_.size() > 2 &&
-           (train_elapsed_sec_ - speed_samples_.front().first) > 3.0) {
-      speed_samples_.pop_front();
-    }
-    if (speed_samples_.size() >= 2) {
-      const double dt = speed_samples_.back().first - speed_samples_.front().first;
-      const int di = speed_samples_.back().second - speed_samples_.front().second;
-      if (dt > 0.05 && di >= 0) {
-        recent_iters_per_sec_ = static_cast<double>(di) / dt;
-      }
-    }
+    clock_tracker_.sampleProgress(now_sec, current_iter_, finalizing_stage_.empty());
     if (current_iter_ > 0 && current_iter_ > last_recorded_iter_ && std::isfinite(last_loss_)) {
       last_recorded_iter_ = current_iter_;
       loss_iters_.push_back(static_cast<float>(current_iter_));
@@ -1822,17 +1820,88 @@ ExportStatus TrainingSession::exportStatus() const {
   return export_status_;
 }
 
+TrainingTimingMetrics computeTrainingTiming(const TrainingStats& stats) noexcept {
+  TrainingTimingMetrics out{};
+  const int run_iters = std::max(0, stats.iteration - stats.session_start_iter);
+  if (stats.elapsed_seconds > 0.5 && run_iters > 0) {
+    out.avg_ips = static_cast<double>(run_iters) / stats.elapsed_seconds;
+  }
+  const bool running = (stats.state == SessionState::Training);
+  out.effective_ips = (running && stats.recent_iters_per_sec > 0.01) ? stats.recent_iters_per_sec : out.avg_ips;
+  if (running && out.effective_ips > 0.01 && stats.total_iterations > stats.iteration) {
+    out.eta_seconds = static_cast<double>(stats.total_iterations - stats.iteration) / out.effective_ips;
+  }
+  return out;
+}
+
+void TrainingClockTracker::reset(const int start_iter) noexcept {
+  accum_sec_ = 0.0;
+  clock_running_ = false;
+  run_start_sec_ = 0.0;
+  session_start_iter_ = std::max(0, start_iter);
+  recent_iters_per_sec_ = 0.0;
+  prev_stepping_ = false;
+  speed_samples_.clear();
+}
+
+void TrainingClockTracker::start(const double now_sec) noexcept {
+  if (!clock_running_) {
+    run_start_sec_ = now_sec;
+    clock_running_ = true;
+  }
+}
+
+void TrainingClockTracker::pause(const double now_sec) noexcept {
+  if (clock_running_) {
+    accum_sec_ += std::max(0.0, now_sec - run_start_sec_);
+    clock_running_ = false;
+  }
+  speed_samples_.clear();
+  prev_stepping_ = false;
+}
+
+double TrainingClockTracker::elapsedSeconds(const double now_sec) const noexcept {
+  return accum_sec_ + (clock_running_ ? std::max(0.0, now_sec - run_start_sec_) : 0.0);
+}
+
+void TrainingClockTracker::sampleProgress(
+    const double now_sec,
+    const int current_iter,
+    const bool actively_stepping) {
+  if (!actively_stepping) {
+    prev_stepping_ = false;
+    return;
+  }
+  if (!prev_stepping_) {
+    speed_samples_.clear();
+    prev_stepping_ = true;
+  }
+  const double elapsed = elapsedSeconds(now_sec);
+  speed_samples_.emplace_back(elapsed, current_iter);
+  while (speed_samples_.size() > 2 && (elapsed - speed_samples_.front().first) > 3.0) {
+    speed_samples_.pop_front();
+  }
+  if (speed_samples_.size() >= 2) {
+    const double dt = speed_samples_.back().first - speed_samples_.front().first;
+    const int di = speed_samples_.back().second - speed_samples_.front().second;
+    if (dt >= 0.35 && di > 0) {
+      recent_iters_per_sec_ = static_cast<double>(di) / dt;
+    }
+  }
+}
+
 TrainingStats TrainingSession::stats() const {
   std::lock_guard<std::mutex> lk(state_mutex_);
   const int eff_total = (state_ == SessionState::DatasetReady) ? config_.iterations : total_iters_;
   return TrainingStats{
       .state = state_,
+      .session_start_iter = clock_tracker_.sessionStartIter(),
       .iteration = current_iter_,
       .total_iterations = eff_total,
       .loss = last_loss_,
       .splat_count = active_splats_,
-      .elapsed_seconds = train_elapsed_sec_,
-      .recent_iters_per_sec = recent_iters_per_sec_,
+      .elapsed_seconds = clock_tracker_.elapsedSeconds(steadyNowSec()),
+      .recent_iters_per_sec = clock_tracker_.recentItersPerSec(),
       .last_error = last_error_,
       .finalizing_stage = finalizing_stage_,
       .has_skybox = config_.use_skybox && !locked_closed_black_,
