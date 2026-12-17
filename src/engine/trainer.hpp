@@ -81,6 +81,13 @@ class Trainer {
                           cudaStream_t stream = nullptr,
                           bool run_final_eval = true);
 
+  // Host-only startup preflight for perceptual VGG-16 eval weights (zero GPU allocation).
+  Status preflight_eval_weights(const std::filesystem::path& cli_override,
+                                bool delivery_mode,
+                                std::string& out_warning) {
+    return evaluator_.preflight_perceptual_weights(cli_override, delivery_mode, out_warning);
+  }
+
   // Deterministic diffuse evaluation on held-out test views (strips appearance & SB).
   Result<EvalSummary> evaluate(FramePrefetcher& prefetcher,
                                cudaStream_t stream = nullptr);

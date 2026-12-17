@@ -116,6 +116,7 @@ std::string build_help_text(bool gui_available) {
 #ifndef GSPLAT_DELIVERY_MODE
   help +=
       "  --eval-only                    Evaluate an existing model/checkpoint without training\n"
+      "  --eval-weights <path>          Override perceptual_vgg16_fp16.bin path for LPIPS/DISTS\n"
       "  --config <path>                Override JSON config file\n"
       "  --checkpoint <path>            Resume training from .gsckpt or evaluate .gsckpt/.ply/.sog\n"
       "  --save-checkpoint <path>       Save resumable .gsckpt v2 checkpoint after training\n"
@@ -291,6 +292,16 @@ Result<ParsedCli> parse_cli(int argc, const char* const* argv, bool gui_availabl
       if (!iv) return std::unexpected(iv.error());
       out.gpu_device = *iv;
       continue;
+    }
+    if (flag == "--eval-weights") {
+      auto v = consume_val();
+      if (!v) return std::unexpected(v.error());
+#ifdef GSPLAT_DELIVERY_MODE
+      return make_error("--eval-weights is not supported in delivery builds");
+#else
+      out.eval_weights_path = resolve_abs_path(std::string(*v));
+      continue;
+#endif
     }
     if (flag == "--config") {
       auto v = consume_val();

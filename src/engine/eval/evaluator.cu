@@ -3,10 +3,12 @@
 #include "engine/eval/evaluator.hpp"
 
 #include "base/cuda_check.hpp"
+#include "base/log.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <numeric>
 
 namespace geosun::splat {
 namespace {
@@ -230,7 +232,116 @@ __global__ void apply_eval_ppisp_kernel(
   }
 }
 
+EvalAppearanceOverride interpolate_eval_appearance_with_sorted(
+    uint32_t frame_idx,
+    const std::vector<CameraFrameMeta>& frames,
+    const std::vector<uint8_t>& is_train_frame,
+    const std::vector<uint32_t>& sorted_all,
+    const std::vector<float>& exp_ev,
+    const std::vector<float>& col_off) {
+  EvalAppearanceOverride ov{};
+  if (frame_idx >= frames.size() || exp_ev.empty()) return ov;
+  const int target_cam = frames[frame_idx].camera_id;
+  auto interp_in_group = [&](bool match_camera) -> bool {
+    int pos = -1;
+    std::vector<uint32_t> group;
+    group.reserve(sorted_all.size());
+    for (uint32_t i : sorted_all) {
+      if (match_camera && frames[i].camera_id != target_cam) continue;
+      if (i == frame_idx) pos = int(group.size());
+      group.push_back(i);
+    }
+    if (pos < 0 || group.empty()) return false;
+    int left = -1;
+    for (int p = pos - 1; p >= 0; --p) {
+      if (is_train_frame[group[size_t(p)]] != 0) {
+        left = p;
+        break;
+      }
+    }
+    int right = -1;
+    for (int p = pos + 1; p < int(group.size()); ++p) {
+      if (is_train_frame[group[size_t(p)]] != 0) {
+        right = p;
+        break;
+      }
+    }
+    if (left < 0 && right < 0) return false;
+    const int a = (left < 0) ? right : left;
+    const int b = (right < 0) ? left : right;
+    const uint32_t fa = group[size_t(a)];
+    const uint32_t fb = group[size_t(b)];
+    if (size_t(std::max(fa, fb)) >= exp_ev.size()) return false;
+    const float frac = (a == b) ? 0.0f : (float(pos - a) / float(b - a));
+    ov.active = true;
+    ov.exposure_ev = (1.0f - frac) * exp_ev[size_t(fa)] + frac * exp_ev[size_t(fb)];
+    if (col_off.size() >= size_t(std::max(fa, fb) + 1u) * 3u) {
+      for (int c = 0; c < 3; ++c) {
+        ov.color_offset[c] = (1.0f - frac) * col_off[size_t(fa) * 3u + size_t(c)] +
+                             frac * col_off[size_t(fb) * 3u + size_t(c)];
+      }
+    }
+    return true;
+  };
+  if (!interp_in_group(true)) {
+    (void)interp_in_group(false);
+  }
+  return ov;
+}
+
 }  // namespace
+
+EvalAppearanceOverride interpolate_eval_appearance_override(
+    uint32_t frame_idx,
+    const std::vector<CameraFrameMeta>& frames,
+    const std::vector<uint32_t>& train_indices,
+    const std::vector<float>& exp_ev,
+    const std::vector<float>& col_off) {
+  if (train_indices.empty() || exp_ev.empty() || frame_idx >= frames.size()) {
+    return EvalAppearanceOverride{};
+  }
+  std::vector<uint8_t> is_train_frame(frames.size(), 0);
+  for (uint32_t tidx : train_indices) {
+    if (tidx < is_train_frame.size()) is_train_frame[tidx] = 1;
+  }
+  std::vector<uint32_t> sorted_all(frames.size());
+  std::iota(sorted_all.begin(), sorted_all.end(), 0u);
+  std::sort(sorted_all.begin(), sorted_all.end(), [&](uint32_t a, uint32_t b) {
+    if (frames[a].image_path != frames[b].image_path) {
+      return frames[a].image_path < frames[b].image_path;
+    }
+    return frames[a].uid < frames[b].uid;
+  });
+  return interpolate_eval_appearance_with_sorted(
+      frame_idx, frames, is_train_frame, sorted_all, exp_ev, col_off);
+}
+
+bool DiffuseEvaluator::preflight_perceptual_weights_checked(
+    const std::filesystem::path& cli_override,
+    bool delivery_mode,
+    std::string& out_warning,
+    std::string& out_error) {
+  out_warning.clear();
+  out_error.clear();
+
+  const PerceptualWeightResolution res =
+      resolve_perceptual_weights_path(cli_override, delivery_mode);
+  if (!res.found) {
+    if (res.explicit_source) {
+      out_error = "Explicit perceptual eval weights not found: " + res.path.string();
+      return false;
+    }
+    if (!delivery_mode) {
+      out_warning = "Perceptual weights (perceptual_vgg16_fp16.bin) not found; skipping LPIPS/DISTS";
+    }
+    return true;
+  }
+
+  if (!perceptual_.preflight_file(res.path, out_error)) {
+    return false;
+  }
+  return true;
+}
 
 void DiffuseEvaluator::compute_image_metrics(
     int width, int height,
@@ -292,7 +403,8 @@ EvalViewMetrics DiffuseEvaluator::evaluate_view(
     cudaStream_t stream,
     const EvalAppearanceOverride* ppisp_override,
     bool strip_sb,
-    float sb_min_beta) {
+    float sb_min_beta,
+    const EvalOptions& opts) {
   EvalViewMetrics res{};
   res.uid = meta.uid;
   res.width = batch.width;
@@ -302,6 +414,10 @@ EvalViewMetrics DiffuseEvaluator::evaluate_view(
   const size_t hw = size_t(batch.width) * size_t(batch.height);
   render_rgb_.resize(3 * hw, stream);
   render_alpha_.resize(hw, stream);
+  if (opts.compute_geom_alpha) {
+    render_expected_depth_.resize(hw, stream);
+    render_median_depth_.resize(hw, stream);
+  }
 
   raster::CameraViewPod cam{};
   cam.model_id = meta.model_id;
@@ -324,7 +440,6 @@ EvalViewMetrics DiffuseEvaluator::evaluate_view(
   std::memcpy(cam.rs_rot, meta.rs_rot, sizeof(cam.rs_rot));
   std::memcpy(cam.rs_trans, meta.rs_trans, sizeof(cam.rs_trans));
 
-  // Conditionally strip SB specular lobes (strip_sb=true for Diffuse, false for Full)
   raster::GaussianViewPod gpod{};
   gpod.count = int(model.count());
   gpod.means = model.means.data();
@@ -341,6 +456,10 @@ EvalViewMetrics DiffuseEvaluator::evaluate_view(
   raster::RasterForwardOut fout{};
   fout.rgb = render_rgb_.data();
   fout.alpha = render_alpha_.data();
+  if (opts.compute_geom_alpha) {
+    fout.expected_depth = render_expected_depth_.data();
+    fout.median_depth = render_median_depth_.data();
+  }
 
   if (skybox && !skybox->locked_closed_black) {
     bg_rgb_.resize(3 * hw, stream);
@@ -364,12 +483,33 @@ EvalViewMetrics DiffuseEvaluator::evaluate_view(
   arena.reset();
   raster::rasterize_forward(cam, gpod, arena.as_scratch_allocator(), fout, nullptr, stream);
 
-  // Raw diffuse metrics (0 EV, no SB lobes, no grids) + photo-aligned PSNR
+  // Foreground alpha/holes & metric depth errors (from raster outputs before arena reuse)
+  if (opts.compute_geom_alpha) {
+    const GeomAlphaMetrics gm = compute_geom_alpha_metrics(
+        batch.width, batch.height,
+        render_alpha_.data(), render_expected_depth_.data(), render_median_depth_.data(),
+        batch.mask_band, use_mask,
+        batch.sup_w, batch.sup_h, batch.depth_u16, batch.depth_min_m, batch.depth_max_m,
+        geom_accum_, stream);
+    res.alpha_mean = gm.alpha_mean;
+    res.hole_ratio_95 = gm.hole_ratio_95;
+    res.hole_ratio_50 = gm.hole_ratio_50;
+    res.has_alpha = gm.has_alpha;
+    res.depth_mae_m = gm.depth_mae_m;
+    res.depth_absrel = gm.depth_absrel;
+    res.depth_rmse_m = gm.depth_rmse_m;
+    res.depth_floater_gap_m = gm.depth_floater_gap_m;
+    res.depth_valid_pixels = gm.depth_valid_pixels;
+    res.has_depth = gm.has_depth;
+  }
+
+  // Raw diffuse metrics (0 EV) + photo-aligned PSNR
   compute_image_metrics(
       batch.width, batch.height,
       render_rgb_.data(), batch.rgb_chw, batch.mask_band, use_mask,
       res.raw_psnr, res.raw_ssim, res.raw_l1, stream, &res.raw_bias, &res.psnr_photo_aligned);
 
+  const float* perceptual_rgb = render_rgb_.data();
   if (ppisp_override != nullptr && ppisp_override->active) {
     corrected_rgb_.resize(3 * hw, stream);
     dim3 block(16, 16);
@@ -386,6 +526,7 @@ EvalViewMetrics DiffuseEvaluator::evaluate_view(
         batch.width, batch.height,
         corrected_rgb_.data(), batch.rgb_chw, batch.mask_band, use_mask,
         res.psnr, res.ssim, res.l1, stream, &res.bias, nullptr);
+    perceptual_rgb = corrected_rgb_.data();
   } else {
     res.psnr = res.raw_psnr;
     res.ssim = res.raw_ssim;
@@ -393,7 +534,205 @@ EvalViewMetrics DiffuseEvaluator::evaluate_view(
     res.bias = res.raw_bias;
   }
 
+  // Perceptual metrics on PPISP-aligned render (when active) or raw render
+  if (opts.compute_flip) {
+    const FlipMetrics fm = compute_ldr_flip(
+        batch.width, batch.height, perceptual_rgb, batch.rgb_chw,
+        batch.mask_band, use_mask, opts.flip_ppd, arena, stream);
+    res.flip_mean = fm.flip_mean;
+    res.flip_p95 = fm.flip_p95;
+    res.has_flip = fm.has_flip;
+  }
+
+  if (opts.compute_perceptual && perceptual_.is_preflighted()) {
+    PerceptualMetrics pm{};
+    std::string perr;
+    if (perceptual_.evaluate_checked(
+            batch.width, batch.height, perceptual_rgb, batch.rgb_chw,
+            batch.mask_band, use_mask, opts.perceptual_max_side, arena, pm, perr, stream)) {
+      res.lpips = pm.lpips;
+      res.dists = pm.dists;
+      res.has_perceptual = pm.has_perceptual;
+    } else {
+      log::warn("Perceptual evaluation failed on view {}: {}", meta.uid, perr);
+    }
+  }
+
   return res;
+}
+
+bool evaluate_dataset_views_checked(
+    DiffuseEvaluator& evaluator,
+    FramePrefetcher& prefetcher,
+    const std::vector<CameraFrameMeta>& frames,
+    const std::vector<uint32_t>& eval_indices,
+    const std::vector<uint32_t>& train_indices,
+    const GaussianModel& model,
+    const SkyboxSH* skybox,
+    bool use_mask,
+    bool use_exposure_correction,
+    const std::vector<float>& exp_ev,
+    const std::vector<float>& col_off,
+    float sb_min_beta,
+    const EvalOptions& opts,
+    PhaseArena& arena,
+    EvalSummary& summary,
+    std::string& out_error,
+    cudaStream_t stream) {
+  summary = EvalSummary{};
+  out_error.clear();
+  summary.used_ppisp_eval = use_exposure_correction && !exp_ev.empty() && !train_indices.empty();
+  summary.flip_ppd = opts.flip_ppd;
+  summary.perceptual_max_side = opts.perceptual_max_side;
+  summary.perceptual_available = opts.compute_perceptual && evaluator.has_perceptual_weights();
+
+  std::vector<uint8_t> is_train_frame(frames.size(), 0);
+  for (uint32_t tidx : train_indices) {
+    if (tidx < is_train_frame.size()) is_train_frame[tidx] = 1;
+  }
+  std::vector<uint32_t> sorted_all(frames.size());
+  std::iota(sorted_all.begin(), sorted_all.end(), 0u);
+  std::sort(sorted_all.begin(), sorted_all.end(), [&](uint32_t a, uint32_t b) {
+    if (frames[a].image_path != frames[b].image_path) {
+      return frames[a].image_path < frames[b].image_path;
+    }
+    return frames[a].uid < frames[b].uid;
+  });
+
+  double sum_psnr = 0.0, sum_ssim = 0.0, sum_l1 = 0.0, sum_bias = 0.0;
+  double sum_raw_psnr = 0.0, sum_raw_ssim = 0.0, sum_raw_l1 = 0.0, sum_raw_bias = 0.0;
+  double sum_pa_psnr = 0.0;
+  double sum_full_psnr = 0.0, sum_full_ssim = 0.0, sum_full_bias = 0.0;
+  double sum_full_flip = 0.0, sum_full_lpips = 0.0, sum_full_dists = 0.0;
+  int full_flip_views = 0, full_percep_views = 0;
+
+  double sum_flip = 0.0, sum_flip_p95 = 0.0;
+  double sum_lpips = 0.0, sum_dists = 0.0;
+  double sum_alpha = 0.0, sum_h95 = 0.0, sum_h50 = 0.0;
+  double sum_dmae = 0.0, sum_dabs = 0.0, sum_drmse = 0.0, sum_dgap = 0.0;
+
+  EvalOptions full_opts = opts;
+  full_opts.compute_geom_alpha = false;  // Geometry & alpha do not change with SB specular lobes
+
+  summary.per_view.reserve(eval_indices.size());
+  for (uint32_t idx : eval_indices) {
+    if (idx >= frames.size()) continue;
+    FrameBatchGpu batch{};
+    std::string ferr;
+    if (!prefetcher.fetch_frame(idx, batch, ferr, stream)) {
+      out_error = "evaluate fetch_frame failed: " + ferr;
+      return false;
+    }
+
+    EvalAppearanceOverride ov{};
+    if (summary.used_ppisp_eval) {
+      ov = interpolate_eval_appearance_with_sorted(
+          idx, frames, is_train_frame, sorted_all, exp_ev, col_off);
+    }
+
+    const EvalViewMetrics m = evaluator.evaluate_view(
+        frames[idx], batch, model, skybox, use_mask, arena, stream,
+        ov.active ? &ov : nullptr, /*strip_sb=*/true, sb_min_beta, opts);
+
+    sum_psnr += m.psnr;
+    sum_ssim += m.ssim;
+    sum_l1 += m.l1;
+    sum_bias += m.bias;
+    sum_raw_psnr += m.raw_psnr;
+    sum_raw_ssim += m.raw_ssim;
+    sum_raw_l1 += m.raw_l1;
+    sum_raw_bias += m.raw_bias;
+    sum_pa_psnr += m.psnr_photo_aligned;
+
+    if (m.has_flip) {
+      sum_flip += m.flip_mean;
+      sum_flip_p95 += m.flip_p95;
+      ++summary.num_flip_views;
+    }
+    if (m.has_perceptual) {
+      sum_lpips += m.lpips;
+      sum_dists += m.dists;
+      ++summary.num_perceptual_views;
+    }
+    if (m.has_alpha) {
+      sum_alpha += m.alpha_mean;
+      sum_h95 += m.hole_ratio_95;
+      sum_h50 += m.hole_ratio_50;
+      ++summary.num_alpha_views;
+    }
+    if (m.has_depth) {
+      sum_dmae += m.depth_mae_m;
+      sum_dabs += m.depth_absrel;
+      sum_drmse += m.depth_rmse_m;
+      sum_dgap += m.depth_floater_gap_m;
+      ++summary.num_depth_views;
+    }
+
+    if (model.num_sb_lobes > 0) {
+      const EvalViewMetrics mf = evaluator.evaluate_view(
+          frames[idx], batch, model, skybox, use_mask, arena, stream,
+          ov.active ? &ov : nullptr, /*strip_sb=*/false, sb_min_beta, full_opts);
+      sum_full_psnr += mf.psnr;
+      sum_full_ssim += mf.ssim;
+      sum_full_bias += mf.bias;
+      if (mf.has_flip) {
+        sum_full_flip += mf.flip_mean;
+        ++full_flip_views;
+      }
+      if (mf.has_perceptual) {
+        sum_full_lpips += mf.lpips;
+        sum_full_dists += mf.dists;
+        ++full_percep_views;
+      }
+    }
+
+    summary.per_view.push_back(m);
+  }
+
+  summary.num_views = int(summary.per_view.size());
+  if (summary.num_views > 0) {
+    const double n = double(summary.num_views);
+    summary.mean_psnr = float(sum_psnr / n);
+    summary.mean_ssim = float(sum_ssim / n);
+    summary.mean_l1 = float(sum_l1 / n);
+    summary.mean_bias = float(sum_bias / n);
+    summary.mean_raw_psnr = float(sum_raw_psnr / n);
+    summary.mean_raw_ssim = float(sum_raw_ssim / n);
+    summary.mean_raw_l1 = float(sum_raw_l1 / n);
+    summary.mean_raw_bias = float(sum_raw_bias / n);
+    summary.mean_psnr_photo_aligned = float(sum_pa_psnr / n);
+    if (model.num_sb_lobes > 0) {
+      summary.mean_full_psnr = float(sum_full_psnr / n);
+      summary.mean_full_ssim = float(sum_full_ssim / n);
+      summary.mean_full_bias = float(sum_full_bias / n);
+      if (full_flip_views > 0) summary.mean_full_flip = float(sum_full_flip / full_flip_views);
+      if (full_percep_views > 0) {
+        summary.mean_full_lpips = float(sum_full_lpips / full_percep_views);
+        summary.mean_full_dists = float(sum_full_dists / full_percep_views);
+      }
+    }
+  }
+  if (summary.num_flip_views > 0) {
+    summary.mean_flip = float(sum_flip / summary.num_flip_views);
+    summary.mean_flip_p95 = float(sum_flip_p95 / summary.num_flip_views);
+  }
+  if (summary.num_perceptual_views > 0) {
+    summary.mean_lpips = float(sum_lpips / summary.num_perceptual_views);
+    summary.mean_dists = float(sum_dists / summary.num_perceptual_views);
+  }
+  if (summary.num_alpha_views > 0) {
+    summary.mean_alpha = float(sum_alpha / summary.num_alpha_views);
+    summary.mean_hole_ratio_95 = float(sum_h95 / summary.num_alpha_views);
+    summary.mean_hole_ratio_50 = float(sum_h50 / summary.num_alpha_views);
+  }
+  if (summary.num_depth_views > 0) {
+    summary.mean_depth_mae_m = float(sum_dmae / summary.num_depth_views);
+    summary.mean_depth_absrel = float(sum_dabs / summary.num_depth_views);
+    summary.mean_depth_rmse_m = float(sum_drmse / summary.num_depth_views);
+    summary.mean_depth_floater_gap_m = float(sum_dgap / summary.num_depth_views);
+  }
+
+  return true;
 }
 
 }  // namespace geosun::splat

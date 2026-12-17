@@ -60,6 +60,7 @@ struct ParsedCli {
   bool enable_eval = false;
   bool eval_only = false;
   int eval_interval = 5000;
+  std::filesystem::path eval_weights_path;
 
   log::Level log_level = log::Level::Info;
   std::filesystem::path log_file;

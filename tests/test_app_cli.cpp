@@ -89,6 +89,23 @@ TEST(CliParserTest, RejectsUnknownFlag) {
   EXPECT_FALSE(res.has_value());
 }
 
+TEST(CliParserTest, ParsesEvalWeightsFlag) {
+  const char* argv[] = {
+      "GeosunSplat.exe", "--headless",
+      "-d", "C:/data/scene",
+      "--enable-eval",
+      "--eval-weights", "C:/weights/perceptual_vgg16_fp16.bin",
+  };
+  auto res = parse_cli(7, argv, true);
+#ifdef GSPLAT_DELIVERY_MODE
+  EXPECT_FALSE(res.has_value());
+#else
+  ASSERT_TRUE(res.has_value()) << res.error();
+  EXPECT_FALSE(res->eval_weights_path.empty());
+  EXPECT_EQ(res->eval_weights_path.filename(), "perceptual_vgg16_fp16.bin");
+#endif
+}
+
 TEST(CliParserTest, ParsesCheckpointResumeAndPeriodicFlags) {
   {
     const char* argv[] = {

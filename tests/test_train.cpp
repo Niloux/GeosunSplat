@@ -14,9 +14,12 @@
 #include "engine/losses/photometric_losses.hpp"
 #include "engine/optim/joint_adam_optimizer.hpp"
 #include "engine/trainer.hpp"
+#include "app/headless_runner.hpp"
 #include "app/training_session.hpp"
 #include "io/ply_io.hpp"
+#include "io/scene_bundle.h"
 #include "io/sog_io.hpp"
+#include <nlohmann/json.hpp>
 
 #include <gtest/gtest.h>
 #include <turbojpeg.h>
@@ -5758,6 +5761,295 @@ TEST(VggPerceptualTest, ParityMaskingOddSizesAndDownsample) {
     EXPECT_LT(rd->dists, 1.0f);
     eval.release_gpu();
   }
+}
+
+TEST(UnifiedEvalTest, EvaluatorPopulatesAllMetricsAndDatasetHelperMatchesPpisp) {
+  // Build a tiny 1-splat pinhole scene at z=2.0 with known depth & appearance exposure offset
+  constexpr int W = 64, H = 64;
+  constexpr int hw = W * H;
+  std::vector<float> xyz = {0.0f, 0.0f, 2.0f};
+  std::vector<uint8_t> rgb = {160u, 120u, 80u};
+  GaussianModel model;
+  model.init_from_points(xyz, rgb, 0, 0.9f);
+  std::vector<float> log_scales = {std::log(2.0f), std::log(2.0f), std::log(0.05f)};
+  model.log_scales.upload(log_scales);
+
+  CameraFrameMeta meta{};
+  meta.uid = 7u;
+  meta.camera_id = 1;
+  meta.model_id = 1;
+  meta.width = W;
+  meta.height = H;
+  meta.fx = 48.0f;
+  meta.fy = 48.0f;
+  meta.cx = 32.0f;
+  meta.cy = 32.0f;
+  meta.R_w2c[0] = meta.R_w2c[4] = meta.R_w2c[8] = 1.0f;
+
+  std::vector<float> h_gt(3 * hw);
+  for (int i = 0; i < hw; ++i) {
+    h_gt[0 * hw + i] = 160.0f / 255.0f;
+    h_gt[1 * hw + i] = 120.0f / 255.0f;
+    h_gt[2 * hw + i] = 80.0f / 255.0f;
+  }
+  std::vector<uint8_t> h_mask(hw, static_cast<uint8_t>(MaskBand::Solid));
+  std::vector<uint16_t> h_du16(hw);
+  for (int y = 0; y < H; ++y) {
+    for (int x = 0; x < W; ++x) {
+      const float dx = (float(x) + 0.5f - meta.cx) / meta.fx;
+      const float dy = (float(y) + 0.5f - meta.cy) / meta.fy;
+      // 3DGUT ray distance to planar splat at z = 2.0
+      const float ray_dist = 2.0f * std::sqrt(1.0f + dx * dx + dy * dy);
+      h_du16[y * W + x] = encode_depth_u16(ray_dist, 0.5f, 10.0f);
+    }
+  }
+
+  GpuBuffer<float> d_gt;
+  GpuBuffer<uint8_t> d_mask;
+  GpuBuffer<uint16_t> d_du16;
+  d_gt.upload(h_gt);
+  d_mask.upload(h_mask);
+  d_du16.upload(h_du16);
+
+  FrameBatchGpu batch{};
+  batch.uid = meta.uid;
+  batch.camera_id = meta.camera_id;
+  batch.width = W;
+  batch.height = H;
+  batch.rgb_chw = d_gt.data();
+  batch.mask_band = d_mask.data();
+  batch.sup_w = W;
+  batch.sup_h = H;
+  batch.depth_u16 = d_du16.data();
+  batch.depth_min_m = 0.5f;
+  batch.depth_max_m = 10.0f;
+
+  PhaseArena arena(size_t{128} << 20);
+  DiffuseEvaluator eval;
+
+  // Preflight: corrupt/missing explicit path fails; default probe succeeds (with or without .bin)
+  std::string warn;
+  EXPECT_FALSE(eval.preflight_perceptual_weights(
+      std::filesystem::temp_directory_path() / "definitely_missing_eval_w.bin", false, warn).has_value());
+  ASSERT_TRUE(eval.preflight_perceptual_weights({}, false, warn).has_value());
+
+  EvalOptions opts{};
+  const EvalViewMetrics m = eval.evaluate_view(
+      meta, batch, model, nullptr, true, arena, nullptr, nullptr, true, 0.25f, opts);
+  EXPECT_TRUE(m.has_alpha);
+  EXPECT_GT(m.alpha_mean, 0.5f);
+  EXPECT_TRUE(m.has_depth);
+  EXPECT_GT(m.depth_valid_pixels, 0u);
+  EXPECT_LT(m.depth_mae_m, 0.2f);
+  EXPECT_TRUE(m.has_flip);
+  EXPECT_GE(m.flip_mean, 0.0f);
+  EXPECT_LE(m.flip_mean, 1.0f);
+  EXPECT_GE(m.flip_p95, m.flip_mean);
+  if (eval.has_perceptual_weights()) {
+    EXPECT_TRUE(m.has_perceptual);
+    EXPECT_GE(m.lpips, 0.0f);
+    EXPECT_GE(m.dists, 0.0f);
+  }
+
+  // Skipping geom/alpha leaves has_alpha=false, has_depth=false
+  EvalOptions no_geom = opts;
+  no_geom.compute_geom_alpha = false;
+  const EvalViewMetrics m_ng = eval.evaluate_view(
+      meta, batch, model, nullptr, true, arena, nullptr, nullptr, true, 0.25f, no_geom);
+  EXPECT_FALSE(m_ng.has_alpha);
+  EXPECT_FALSE(m_ng.has_depth);
+  EXPECT_TRUE(m_ng.has_flip);
+
+  // Verify PPISP neighbor interpolation helper matches expected midpoint between train frames 0 and 2
+  std::vector<CameraFrameMeta> frames(3, meta);
+  frames[0].uid = 0; frames[0].image_path = "cam1/0000.jpg";
+  frames[1].uid = 1; frames[1].image_path = "cam1/0001.jpg";
+  frames[2].uid = 2; frames[2].image_path = "cam1/0002.jpg";
+  const std::vector<uint32_t> train_idx = {0u, 2u};
+  const std::vector<float> exp_ev = {-0.4f, 0.0f, +0.6f};
+  const std::vector<float> col_off = {
+      0.10f, 0.20f, 0.30f,
+      0.00f, 0.00f, 0.00f,
+      0.30f, 0.00f, -0.10f,
+  };
+  const EvalAppearanceOverride ov = interpolate_eval_appearance_override(
+      1u, frames, train_idx, exp_ev, col_off);
+  EXPECT_TRUE(ov.active);
+  EXPECT_NEAR(ov.exposure_ev, 0.1f, 1e-6f);
+  EXPECT_NEAR(ov.color_offset[0], 0.20f, 1e-6f);
+  EXPECT_NEAR(ov.color_offset[1], 0.10f, 1e-6f);
+  EXPECT_NEAR(ov.color_offset[2], 0.10f, 1e-6f);
+
+  eval.release_perceptual_gpu();
+}
+
+TEST(UnifiedEvalTest, EvalOnlyCheckpointMatchesPpispAndPreservesEvalSummaryJson) {
+  const auto root = std::filesystem::temp_directory_path() / "geosun_test_eval_only_ckpt";
+  std::error_code ec;
+  std::filesystem::remove_all(root, ec);
+  std::filesystem::create_directories(root / "sparse" / "0", ec);
+  std::filesystem::create_directories(root / "images", ec);
+  std::filesystem::create_directories(root / "out", ec);
+
+  constexpr int W = 32, H = 32;
+  auto write_jpg = [&](const std::filesystem::path& p, uint8_t r, uint8_t g, uint8_t b) {
+    std::vector<uint8_t> rgb(size_t(W) * H * 3);
+    for (size_t i = 0; i < size_t(W) * H; ++i) {
+      rgb[i * 3 + 0] = r; rgb[i * 3 + 1] = g; rgb[i * 3 + 2] = b;
+    }
+    tjhandle tj = tjInitCompress();
+    ASSERT_NE(tj, nullptr);
+    unsigned char* buf = nullptr;
+    unsigned long sz = 0;
+    ASSERT_EQ(tjCompress2(tj, rgb.data(), W, 0, H, TJPF_RGB, &buf, &sz, TJSAMP_444, 98, 0), 0);
+    std::ofstream ofs(p, std::ios::binary);
+    ofs.write(reinterpret_cast<const char*>(buf), static_cast<std::streamsize>(sz));
+    tjFree(buf);
+    tjDestroy(tj);
+  };
+  write_jpg(root / "images" / "img_0.jpg", 120, 120, 120);
+  write_jpg(root / "images" / "img_1.jpg", 120, 120, 120);
+
+  auto append_le = [](std::vector<uint8_t>& buf, auto val) {
+    const size_t pos = buf.size();
+    buf.resize(pos + sizeof(val));
+    std::memcpy(buf.data() + pos, &val, sizeof(val));
+  };
+  {
+    std::vector<uint8_t> cams;
+    append_le(cams, uint64_t{1});
+    append_le(cams, uint32_t{1});
+    append_le(cams, int32_t{1});  // PINHOLE
+    append_le(cams, uint64_t{W});
+    append_le(cams, uint64_t{H});
+    for (double p : {24.0, 24.0, 16.0, 16.0}) append_le(cams, p);
+    std::ofstream ofs(root / "sparse" / "0" / "cameras.bin", std::ios::binary);
+    ofs.write(reinterpret_cast<const char*>(cams.data()), static_cast<std::streamsize>(cams.size()));
+  }
+  {
+    std::vector<uint8_t> imgs;
+    append_le(imgs, uint64_t{2});
+    for (int i = 0; i < 2; ++i) {
+      append_le(imgs, uint32_t(i + 1));
+      for (double q : {1.0, 0.0, 0.0, 0.0}) append_le(imgs, q);
+      for (double t : {0.0, 0.0, 0.0}) append_le(imgs, t);
+      append_le(imgs, int32_t{1});
+      const std::string rel = "img_" + std::to_string(i) + ".jpg";
+      imgs.insert(imgs.end(), rel.begin(), rel.end());
+      imgs.push_back('\0');
+      append_le(imgs, uint64_t{0});
+    }
+    std::ofstream ofs(root / "sparse" / "0" / "images.bin", std::ios::binary);
+    ofs.write(reinterpret_cast<const char*>(imgs.data()), static_cast<std::streamsize>(imgs.size()));
+  }
+  {
+    std::ofstream ofs(root / "sparse" / "0" / "points3D.ply", std::ios::binary);
+    ofs << "ply\nformat binary_little_endian 1.0\nelement vertex 1\n"
+        << "property float x\nproperty float y\nproperty float z\n"
+        << "property float nx\nproperty float ny\nproperty float nz\n"
+        << "property uchar red\nproperty uchar green\nproperty uchar blue\nend_header\n";
+    uint8_t row[27]{};
+    float xyz[3]{0.0f, 0.0f, 2.0f};
+    std::memcpy(row, xyz, 12);
+    row[24] = 60; row[25] = 60; row[26] = 60;
+    ofs.write(reinterpret_cast<const char*>(row), 27);
+  }
+  geosun::SceneBundle sb{};
+  sb.registered_images = 2;
+  sb.selected_images = 2;
+  sb.init_point_count = 1;
+  sb.geom_point_count = 1;
+  geosun::SceneBundle::CameraRecord crec{};
+  crec.camera_id = 1; crec.model_id = 1; crec.image_width = W; crec.image_height = H;
+  crec.params = {24.0, 24.0, 16.0, 16.0};
+  sb.cameras.push_back(crec);
+  for (int i = 0; i < 2; ++i) {
+    geosun::SceneBundle::ImageRecord irec{};
+    irec.name = "img_" + std::to_string(i) + ".jpg";
+    irec.camera_id = 1;
+    irec.image_id = uint32_t(i + 1);
+    sb.images.push_back(irec);
+  }
+  geosun::WriteSceneBundle(root / "scene.dat", sb);
+
+  // Build checkpoint with dark diffuse splat (60/255) and +1.0 EV appearance offset (brings 60->120)
+  std::vector<float> xyz = {0.0f, 0.0f, 2.0f};
+  std::vector<uint8_t> rgb = {60u, 60u, 60u};
+  GaussianModel model;
+  model.init_from_points(xyz, rgb, 0, 0.95f);
+  std::vector<float> log_scales = {std::log(3.0f), std::log(3.0f), std::log(0.05f)};
+  model.log_scales.upload(log_scales);
+  SkyboxSH sky;
+  sky.init(true);
+  TrainConfig cfg{};
+  cfg.use_exposure_correction = true;
+  cfg.use_skybox = false;
+  cfg.use_mask = false;
+  cfg.resize_factor = 1;
+  cfg.test_every = 2;
+  OrientedCropBox box{};
+  AppearanceStateSnapshot app_snap{};
+  app_snap.num_frames = 2;
+  app_snap.num_lenses = 1;
+  app_snap.frame_steps.assign(2, 10);
+  app_snap.bilat_steps.assign(2, 10);
+  app_snap.lens_steps.assign(1, 10);
+  app_snap.glare_steps.assign(1, 10);
+  app_snap.light_grids.assign(AppearanceStateSnapshot::kLightGridSize, 0.0f);
+  app_snap.m_light.assign(AppearanceStateSnapshot::kLightGridSize, 0.0f);
+  app_snap.v_light.assign(AppearanceStateSnapshot::kLightGridSize, 0.0f);
+  app_snap.bilateral_grids.assign(2 * AppearanceStateSnapshot::kBilatGridSliceSize, 0.0f);
+  app_snap.m_bilat.assign(2 * AppearanceStateSnapshot::kBilatGridSliceSize, 0.0f);
+  app_snap.v_bilat.assign(2 * AppearanceStateSnapshot::kBilatGridSliceSize, 0.0f);
+  app_snap.glare_grids.assign(AppearanceStateSnapshot::kGlareGridSize, 0.0f);
+  app_snap.m_glare.assign(AppearanceStateSnapshot::kGlareGridSize, 0.0f);
+  app_snap.v_glare.assign(AppearanceStateSnapshot::kGlareGridSize, 0.0f);
+  app_snap.exposure_ev = {1.0f, 1.0f};
+  app_snap.m_exp.assign(2, 0.0f);
+  app_snap.v_exp.assign(2, 0.0f);
+  app_snap.color_offset.assign(6, 0.0f);
+  app_snap.m_col.assign(6, 0.0f);
+  app_snap.v_col.assign(6, 0.0f);
+
+  const auto ckpt_path = root / "out" / "checkpoint.gsckpt";
+  ASSERT_TRUE(save_checkpoint(ckpt_path, 100, cfg, box, model, sky, nullptr, nullptr, &app_snap).has_value());
+
+  // Place a sentinel eval_summary.json in out/ to prove --eval-only does NOT overwrite it
+  const auto train_summary_path = root / "out" / "eval_summary.json";
+  {
+    std::ofstream sentinel(train_summary_path, std::ios::binary);
+    sentinel << R"({"sentinel": "preserve_me"})";
+  }
+
+  app::ParsedCli cli{};
+  cli.mode = app::AppMode::HeadlessEvalOnly;
+  cli.headless = true;
+  cli.eval_only = true;
+  cli.data_path = root;
+  cli.output_path = root / "out";
+  cli.overrides.resize_factor = 1;
+  EXPECT_EQ(app::run_headless_eval_only(cli, 80), 0);
+
+  // Verify original eval_summary.json untouched
+  {
+    std::ifstream ifs(train_summary_path);
+    const auto orig_j = nlohmann::json::parse(ifs);
+    EXPECT_EQ(orig_j.value("sentinel", ""), "preserve_me");
+  }
+  // Verify eval_only_summary.json exists, used PPISP (+1.0 EV -> PSNR >> raw_psnr), and has new fields
+  const auto eval_only_path = root / "out" / "eval_only_summary.json";
+  ASSERT_TRUE(std::filesystem::is_regular_file(eval_only_path));
+  {
+    std::ifstream ifs(eval_only_path);
+    const auto ev_j = nlohmann::json::parse(ifs);
+    EXPECT_TRUE(ev_j.value("used_ppisp_eval", false));
+    EXPECT_GT(ev_j.value("mean_psnr", 0.0f), ev_j.value("mean_raw_psnr", 0.0f) + 6.0f);
+    EXPECT_TRUE(ev_j.contains("mean_flip"));
+    EXPECT_TRUE(ev_j.contains("mean_alpha"));
+    EXPECT_TRUE(ev_j.contains("per_view"));
+  }
+
+  std::filesystem::remove_all(root, ec);
 }
 
 }  // namespace

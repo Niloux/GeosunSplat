@@ -1542,8 +1542,6 @@ Result<TrainStepMetrics> Trainer::step_frame(
 
 Result<EvalSummary> Trainer::evaluate(FramePrefetcher& prefetcher, cudaStream_t stream) {
   stream = (stream != nullptr) ? stream : train_stream_;
-  EvalSummary summary{};
-  summary.used_ppisp_eval = cfg_.use_exposure_correction;
 
   std::vector<float> eval_exp_ev, eval_col_off;
   if (cfg_.use_exposure_correction) {
@@ -1551,122 +1549,19 @@ Result<EvalSummary> Trainer::evaluate(FramePrefetcher& prefetcher, cudaStream_t 
     appearance_.download_color_offset(eval_col_off, stream);
   }
 
-  std::vector<uint8_t> is_train_frame(frames_.size(), 0);
-  for (uint32_t tidx : train_indices_) {
-    if (tidx < is_train_frame.size()) is_train_frame[tidx] = 1;
-  }
-  std::vector<uint32_t> sorted_all(frames_.size());
-  std::iota(sorted_all.begin(), sorted_all.end(), 0u);
-  std::sort(sorted_all.begin(), sorted_all.end(), [&](uint32_t a, uint32_t b) {
-    if (frames_[a].image_path != frames_[b].image_path) {
-      return frames_[a].image_path < frames_[b].image_path;
-    }
-    return frames_[a].uid < frames_[b].uid;
-  });
-
-  auto build_eval_override = [&](uint32_t frame_idx) -> EvalAppearanceOverride {
-    EvalAppearanceOverride ov{};
-    if (!cfg_.use_exposure_correction || train_indices_.empty() || eval_exp_ev.empty()) {
-      return ov;
-    }
-    const int target_cam = frames_[frame_idx].camera_id;
-    auto interp_in_group = [&](bool match_camera) -> bool {
-      int pos = -1;
-      std::vector<uint32_t> group;
-      group.reserve(sorted_all.size());
-      for (uint32_t i : sorted_all) {
-        if (match_camera && frames_[i].camera_id != target_cam) continue;
-        if (i == frame_idx) pos = int(group.size());
-        group.push_back(i);
-      }
-      if (pos < 0 || group.empty()) return false;
-      int left = -1;
-      for (int p = pos - 1; p >= 0; --p) {
-        if (is_train_frame[group[size_t(p)]] != 0) {
-          left = p;
-          break;
-        }
-      }
-      int right = -1;
-      for (int p = pos + 1; p < int(group.size()); ++p) {
-        if (is_train_frame[group[size_t(p)]] != 0) {
-          right = p;
-          break;
-        }
-      }
-      if (left < 0 && right < 0) return false;
-      const int a = (left < 0) ? right : left;
-      const int b = (right < 0) ? left : right;
-      const uint32_t fa = group[size_t(a)];
-      const uint32_t fb = group[size_t(b)];
-      const float frac = (a == b) ? 0.0f : (float(pos - a) / float(b - a));
-      ov.active = true;
-      ov.exposure_ev = (1.0f - frac) * eval_exp_ev[size_t(fa)] + frac * eval_exp_ev[size_t(fb)];
-      if (eval_col_off.size() >= size_t(std::max(fa, fb) + 1u) * 3u) {
-        for (int c = 0; c < 3; ++c) {
-          ov.color_offset[c] = (1.0f - frac) * eval_col_off[size_t(fa) * 3u + size_t(c)] +
-                               frac * eval_col_off[size_t(fb) * 3u + size_t(c)];
-        }
-      }
-      return true;
-    };
-    if (!interp_in_group(true)) {
-      (void)interp_in_group(false);
-    }
-    return ov;
-  };
-
-  double sum_psnr = 0.0, sum_ssim = 0.0, sum_l1 = 0.0, sum_bias = 0.0;
-  double sum_raw_psnr = 0.0, sum_raw_ssim = 0.0, sum_raw_l1 = 0.0, sum_raw_bias = 0.0;
-  double sum_pa_psnr = 0.0;
-  double sum_full_psnr = 0.0, sum_full_ssim = 0.0, sum_full_bias = 0.0;
   const SkyboxSH* eval_sky = (cfg_.use_skybox && !skybox_.locked_closed_black) ? &skybox_ : nullptr;
-  for (uint32_t idx : eval_indices_) {
-    FrameBatchGpu batch{};
-    std::string err;
-    if (!prefetcher.fetch_frame(idx, batch, err, stream)) {
-      return make_error("evaluate fetch_frame failed: " + err);
-    }
-    const EvalAppearanceOverride ov = build_eval_override(idx);
-    EvalViewMetrics m = evaluator_.evaluate_view(
-        frames_[idx], batch, model_, eval_sky,
-        cfg_.use_mask, arena_, stream, ov.active ? &ov : nullptr, true, cfg_.sb_min_beta);
-    sum_psnr += m.psnr;
-    sum_ssim += m.ssim;
-    sum_l1 += m.l1;
-    sum_bias += m.bias;
-    sum_raw_psnr += m.raw_psnr;
-    sum_raw_ssim += m.raw_ssim;
-    sum_raw_l1 += m.raw_l1;
-    sum_raw_bias += m.raw_bias;
-    sum_pa_psnr += m.psnr_photo_aligned;
-    if (model_.num_sb_lobes > 0) {
-      EvalViewMetrics mf = evaluator_.evaluate_view(
-          frames_[idx], batch, model_, eval_sky,
-          cfg_.use_mask, arena_, stream, ov.active ? &ov : nullptr, false, cfg_.sb_min_beta);
-      sum_full_psnr += mf.psnr;
-      sum_full_ssim += mf.ssim;
-      sum_full_bias += mf.bias;
-    }
-    summary.per_view.push_back(m);
+  EvalOptions opts{};
+  auto res = evaluate_dataset_views(
+      evaluator_, prefetcher, frames_, eval_indices_, train_indices_,
+      model_, eval_sky, cfg_.use_mask, cfg_.use_exposure_correction,
+      eval_exp_ev, eval_col_off, cfg_.sb_min_beta, opts, arena_, stream);
+  // Release VGG-16 GPU weights immediately after evaluation so training keeps zero persistent perceptual VRAM.
+  evaluator_.release_perceptual_gpu();
+  if (!res) {
+    return std::unexpected(res.error());
   }
-  summary.num_views = int(summary.per_view.size());
-  if (summary.num_views > 0) {
-    summary.mean_psnr = float(sum_psnr / summary.num_views);
-    summary.mean_ssim = float(sum_ssim / summary.num_views);
-    summary.mean_l1 = float(sum_l1 / summary.num_views);
-    summary.mean_bias = float(sum_bias / summary.num_views);
-    summary.mean_raw_psnr = float(sum_raw_psnr / summary.num_views);
-    summary.mean_raw_ssim = float(sum_raw_ssim / summary.num_views);
-    summary.mean_raw_l1 = float(sum_raw_l1 / summary.num_views);
-    summary.mean_raw_bias = float(sum_raw_bias / summary.num_views);
-    summary.mean_psnr_photo_aligned = float(sum_pa_psnr / summary.num_views);
-    if (model_.num_sb_lobes > 0) {
-      summary.mean_full_psnr = float(sum_full_psnr / summary.num_views);
-      summary.mean_full_ssim = float(sum_full_ssim / summary.num_views);
-      summary.mean_full_bias = float(sum_full_bias / summary.num_views);
-    }
-  }
+  EvalSummary summary = std::move(*res);
+  summary.used_ppisp_eval = cfg_.use_exposure_correction;
   if (cfg_.use_exposure_correction) {
     std::vector<float> exp_ev, col_off, lgrid, glare, bilat;
     appearance_.download_exposure_ev(exp_ev, stream);

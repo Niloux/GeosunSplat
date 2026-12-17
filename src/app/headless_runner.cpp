@@ -101,6 +101,128 @@ bool has_extension_ci(const std::filesystem::path& p, std::string_view ext) {
   return s == ext;
 }
 
+void log_eval_summary(std::string_view prefix, const EvalSummary& ev) {
+  std::string line1 = std::format(
+      "{}: views={}, {} PSNR={:.4f} dB, SSIM={:.4f}, L1={:.4f}, bias={:+.4f}",
+      prefix, ev.num_views, ev.used_ppisp_eval ? "Diffuse(PPISP)" : "Diffuse",
+      ev.mean_psnr, ev.mean_ssim, ev.mean_l1, ev.mean_bias);
+  if (ev.mean_full_psnr > 0.0f) {
+    line1 += std::format(" | Full PSNR={:.4f} dB, SSIM={:.4f}, bias={:+.4f}",
+                         ev.mean_full_psnr, ev.mean_full_ssim, ev.mean_full_bias);
+  }
+  line1 += std::format(" | Raw PSNR={:.4f} dB, PhotoAligned={:.4f} dB",
+                       ev.mean_raw_psnr, ev.mean_psnr_photo_aligned);
+  if (ev.num_flip_views > 0) {
+    line1 += std::format(" | FLIP={:.4f} (p95={:.4f})", ev.mean_flip, ev.mean_flip_p95);
+  }
+  if (ev.num_perceptual_views > 0) {
+    line1 += std::format(" | LPIPS={:.4f}, DISTS={:.4f}", ev.mean_lpips, ev.mean_dists);
+  }
+  log::info("{}", line1);
+
+  if (ev.num_alpha_views > 0 || ev.num_depth_views > 0) {
+    std::string line2 = std::format("{} [Geom/Alpha]:", prefix);
+    if (ev.num_alpha_views > 0) {
+      line2 += std::format(" Alpha={:.4f}, Hole<0.95={:.2f}%, Hole<0.50={:.2f}%",
+                           ev.mean_alpha, ev.mean_hole_ratio_95 * 100.0f, ev.mean_hole_ratio_50 * 100.0f);
+    }
+    if (ev.num_depth_views > 0) {
+      line2 += std::format(" | Depth(n={}) MAE={:.4f} m, AbsRel={:.4f}, RMSE={:.4f} m, FloaterGap={:.4f} m",
+                           ev.num_depth_views, ev.mean_depth_mae_m, ev.mean_depth_absrel,
+                           ev.mean_depth_rmse_m, ev.mean_depth_floater_gap_m);
+    }
+    log::info("{}", line2);
+  }
+}
+
+#ifndef GSPLAT_DELIVERY_MODE
+void append_eval_summary_json(nlohmann::json& j, const EvalSummary& ev) {
+  j["num_views"] = ev.num_views;
+  j["used_ppisp_eval"] = ev.used_ppisp_eval;
+  j["mean_psnr"] = ev.mean_psnr;
+  j["mean_ssim"] = ev.mean_ssim;
+  j["mean_l1"] = ev.mean_l1;
+  j["mean_bias"] = ev.mean_bias;
+  j["mean_raw_psnr"] = ev.mean_raw_psnr;
+  j["mean_raw_ssim"] = ev.mean_raw_ssim;
+  j["mean_raw_l1"] = ev.mean_raw_l1;
+  j["mean_raw_bias"] = ev.mean_raw_bias;
+  j["mean_psnr_photo_aligned"] = ev.mean_psnr_photo_aligned;
+  if (ev.mean_full_psnr > 0.0f) {
+    j["mean_full_psnr"] = ev.mean_full_psnr;
+    j["mean_full_ssim"] = ev.mean_full_ssim;
+    j["mean_full_bias"] = ev.mean_full_bias;
+    j["mean_full_flip"] = ev.mean_full_flip;
+    if (ev.num_perceptual_views > 0) {
+      j["mean_full_lpips"] = ev.mean_full_lpips;
+      j["mean_full_dists"] = ev.mean_full_dists;
+    }
+  }
+  j["flip_ppd"] = ev.flip_ppd;
+  j["num_flip_views"] = ev.num_flip_views;
+  if (ev.num_flip_views > 0) {
+    j["mean_flip"] = ev.mean_flip;
+    j["mean_flip_p95"] = ev.mean_flip_p95;
+  }
+  j["perceptual_max_side"] = ev.perceptual_max_side;
+  j["perceptual_available"] = ev.perceptual_available;
+  j["num_perceptual_views"] = ev.num_perceptual_views;
+  if (ev.num_perceptual_views > 0) {
+    j["mean_lpips"] = ev.mean_lpips;
+    j["mean_dists"] = ev.mean_dists;
+  }
+  j["num_alpha_views"] = ev.num_alpha_views;
+  if (ev.num_alpha_views > 0) {
+    j["mean_alpha"] = ev.mean_alpha;
+    j["mean_hole_ratio_95"] = ev.mean_hole_ratio_95;
+    j["mean_hole_ratio_50"] = ev.mean_hole_ratio_50;
+  }
+  j["num_depth_views"] = ev.num_depth_views;
+  if (ev.num_depth_views > 0) {
+    j["mean_depth_mae_m"] = ev.mean_depth_mae_m;
+    j["mean_depth_absrel"] = ev.mean_depth_absrel;
+    j["mean_depth_rmse_m"] = ev.mean_depth_rmse_m;
+    j["mean_depth_floater_gap_m"] = ev.mean_depth_floater_gap_m;
+  }
+
+  nlohmann::json pv = nlohmann::json::array();
+  for (const auto& v : ev.per_view) {
+    nlohmann::json item = {
+        {"uid", v.uid},
+        {"width", v.width},
+        {"height", v.height},
+        {"psnr", v.psnr},
+        {"ssim", v.ssim},
+        {"l1", v.l1},
+        {"raw_psnr", v.raw_psnr},
+        {"psnr_photo_aligned", v.psnr_photo_aligned},
+    };
+    if (v.has_flip) {
+      item["flip_mean"] = v.flip_mean;
+      item["flip_p95"] = v.flip_p95;
+    }
+    if (v.has_perceptual) {
+      item["lpips"] = v.lpips;
+      item["dists"] = v.dists;
+    }
+    if (v.has_alpha) {
+      item["alpha_mean"] = v.alpha_mean;
+      item["hole_ratio_95"] = v.hole_ratio_95;
+      item["hole_ratio_50"] = v.hole_ratio_50;
+    }
+    if (v.has_depth) {
+      item["depth_mae_m"] = v.depth_mae_m;
+      item["depth_absrel"] = v.depth_absrel;
+      item["depth_rmse_m"] = v.depth_rmse_m;
+      item["depth_floater_gap_m"] = v.depth_floater_gap_m;
+      item["depth_valid_pixels"] = v.depth_valid_pixels;
+    }
+    pv.push_back(std::move(item));
+  }
+  j["per_view"] = std::move(pv);
+}
+#endif
+
 #ifndef GSPLAT_DELIVERY_MODE
 Status write_resumable_checkpoint_atomic(const std::filesystem::path& dst_path,
                                          int iteration,
@@ -351,6 +473,26 @@ int run_headless_training(const ParsedCli& cli, int min_sm) {
     resume_ckpt.reset();
   }
 
+  if (cli.enable_eval) {
+#ifdef GSPLAT_DELIVERY_MODE
+    constexpr bool kDeliveryMode = true;
+#else
+    constexpr bool kDeliveryMode = false;
+#endif
+    std::string eval_warn;
+    if (auto st = trainer.preflight_eval_weights(cli.eval_weights_path, kDeliveryMode, eval_warn);
+        !st) {
+      log::error("Perceptual eval weights preflight failed: {}", st.error());
+      progress.emit({{"type", "failed"}, {"stage", "loading"}, {"error", st.error()}});
+      prefetcher.close();
+      log::flush();
+      return 1;
+    }
+    if (!eval_warn.empty()) {
+      log::warn("{}", eval_warn);
+    }
+  }
+
   const int start_iter = trainer.start_iteration();
   if (coordinator.interrupted()) {
     progress.emit({
@@ -443,19 +585,7 @@ int run_headless_training(const ParsedCli& cli, int min_sm) {
 
   if (cli.enable_eval) {
     callbacks.on_eval = [](int iter, const EvalSummary& ev) {
-      if (ev.mean_full_psnr > 0.0f) {
-        log::info("Eval @ iter {}: views={}, Diffuse(PPISP) PSNR={:.4f} dB, SSIM={:.4f}, L1={:.4f}, bias={:+.4f} | "
-                  "Full(PPISP) PSNR={:.4f} dB, SSIM={:.4f}, bias={:+.4f} | "
-                  "Raw PSNR={:.4f} dB, SSIM={:.4f}, bias={:+.4f} | PhotoAligned PSNR={:.4f} dB",
-                  iter, ev.num_views, ev.mean_psnr, ev.mean_ssim, ev.mean_l1, ev.mean_bias,
-                  ev.mean_full_psnr, ev.mean_full_ssim, ev.mean_full_bias,
-                  ev.mean_raw_psnr, ev.mean_raw_ssim, ev.mean_raw_bias, ev.mean_psnr_photo_aligned);
-      } else {
-        log::info("Eval @ iter {}: views={}, Diffuse(PPISP) PSNR={:.4f} dB, SSIM={:.4f}, L1={:.4f}, bias={:+.4f} | "
-                  "Raw PSNR={:.4f} dB, SSIM={:.4f}, bias={:+.4f} | PhotoAligned PSNR={:.4f} dB",
-                  iter, ev.num_views, ev.mean_psnr, ev.mean_ssim, ev.mean_l1, ev.mean_bias,
-                  ev.mean_raw_psnr, ev.mean_raw_ssim, ev.mean_raw_bias, ev.mean_psnr_photo_aligned);
-      }
+      log_eval_summary(std::format("Eval @ iter {}", iter), ev);
     };
   }
 
@@ -499,21 +629,7 @@ int run_headless_training(const ParsedCli& cli, int min_sm) {
   }
 
   if (cli.enable_eval) {
-    if (run_res->mean_full_psnr > 0.0f) {
-      log::info("Final Diffuse Eval: views={}, Diffuse(PPISP) PSNR={:.4f} dB, SSIM={:.4f}, L1={:.4f}, bias={:+.4f} | "
-                "Full(PPISP) PSNR={:.4f} dB, SSIM={:.4f}, bias={:+.4f} | "
-                "Raw PSNR={:.4f} dB, SSIM={:.4f}, bias={:+.4f} | PhotoAligned PSNR={:.4f} dB",
-                run_res->num_views, run_res->mean_psnr, run_res->mean_ssim, run_res->mean_l1, run_res->mean_bias,
-                run_res->mean_full_psnr, run_res->mean_full_ssim, run_res->mean_full_bias,
-                run_res->mean_raw_psnr, run_res->mean_raw_ssim, run_res->mean_raw_bias,
-                run_res->mean_psnr_photo_aligned);
-    } else {
-      log::info("Final Diffuse Eval: views={}, Diffuse(PPISP) PSNR={:.4f} dB, SSIM={:.4f}, L1={:.4f}, bias={:+.4f} | "
-                "Raw PSNR={:.4f} dB, SSIM={:.4f}, bias={:+.4f} | PhotoAligned PSNR={:.4f} dB",
-                run_res->num_views, run_res->mean_psnr, run_res->mean_ssim, run_res->mean_l1, run_res->mean_bias,
-                run_res->mean_raw_psnr, run_res->mean_raw_ssim, run_res->mean_raw_bias,
-                run_res->mean_psnr_photo_aligned);
-    }
+    log_eval_summary("Final Eval", *run_res);
   }
 
   progress.emit({
@@ -606,12 +722,9 @@ int run_headless_training(const ParsedCli& cli, int min_sm) {
         {"active_gaussians", fg_count},
         {"has_background", has_background},
         {"last_loss", last_loss},
-        {"num_views", run_res->num_views},
         {"eval_all", loaded.config.eval_all},
-        {"mean_psnr", run_res->mean_psnr},
-        {"mean_ssim", run_res->mean_ssim},
-        {"mean_l1", run_res->mean_l1},
     };
+    append_eval_summary_json(ev_json, *run_res);
     std::ofstream ev_out(cli.output_path / "eval_summary.json", std::ios::binary | std::ios::trunc);
     if (ev_out) {
       const std::string dumped = ev_json.dump(2);
@@ -683,6 +796,9 @@ int run_headless_eval_only(const ParsedCli& cli, int min_sm) {
   SkyboxSH skybox;
   const bool is_checkpoint = has_extension_ci(model_path, ".gsckpt");
   bool use_eval_skybox = false;
+  bool use_ppisp_eval = false;
+  std::vector<float> ckpt_exp_ev;
+  std::vector<float> ckpt_col_off;
 
   if (is_checkpoint) {
     auto ckpt = load_checkpoint(model_path);
@@ -693,6 +809,12 @@ int run_headless_eval_only(const ParsedCli& cli, int min_sm) {
     model = std::move(ckpt->model);
     skybox = std::move(ckpt->skybox);
     use_eval_skybox = loaded.config.use_skybox && !skybox.locked_closed_black;
+    if (loaded.config.use_exposure_correction && ckpt->has_appearance_state &&
+        !ckpt->appearance.exposure_ev.empty()) {
+      use_ppisp_eval = true;
+      ckpt_exp_ev = std::move(ckpt->appearance.exposure_ev);
+      ckpt_col_off = std::move(ckpt->appearance.color_offset);
+    }
   } else if (has_extension_ci(model_path, ".sog")) {
     // Exported SOG is diffuse-only (no SB lobes or standalone SkyboxSH coefficients).
     if (auto st = read_sog(model_path, model, 0); !st) {
@@ -707,6 +829,20 @@ int run_headless_eval_only(const ParsedCli& cli, int min_sm) {
     }
   }
 
+  DiffuseEvaluator evaluator;
+  {
+    std::string eval_warn;
+    if (auto st = evaluator.preflight_perceptual_weights(cli.eval_weights_path, false, eval_warn);
+        !st) {
+      log::error("Perceptual eval weights preflight failed: {}", st.error());
+      log::flush();
+      return 1;
+    }
+    if (!eval_warn.empty()) {
+      log::warn("{}", eval_warn);
+    }
+  }
+
   FramePrefetcher prefetcher;
   PrefetcherOptions pf_opts{};
   pf_opts.resize_factor = loaded.config.resize_factor;
@@ -717,42 +853,60 @@ int run_headless_eval_only(const ParsedCli& cli, int min_sm) {
     return 1;
   }
 
-  PhaseArena arena;
-  DiffuseEvaluator evaluator;
-  double sum_psnr = 0.0, sum_ssim = 0.0, sum_l1 = 0.0;
-  int count = 0;
-
   const std::vector<uint8_t> is_eval =
       compute_eval_split_mask(loaded.dataset.frames, loaded.config.test_every, loaded.config.eval_all);
-
+  std::vector<uint32_t> eval_indices;
+  std::vector<uint32_t> train_indices;
+  eval_indices.reserve(loaded.dataset.frames.size());
+  train_indices.reserve(loaded.dataset.frames.size());
   for (size_t i = 0; i < loaded.dataset.frames.size(); ++i) {
-    const auto& meta = loaded.dataset.frames[i];
-    if (!loaded.config.eval_all && loaded.config.test_every > 1 && !is_eval[i]) {
-      continue;
+    if (loaded.config.eval_all || loaded.config.test_every <= 1 || is_eval[i]) {
+      eval_indices.push_back(static_cast<uint32_t>(i));
     }
-
-    FrameBatchGpu batch{};
-    std::string ferr;
-    if (!prefetcher.fetch_frame(static_cast<uint32_t>(i), batch, ferr)) {
-      log::error("fetch_frame failed: {}", ferr);
-      prefetcher.close();
-      return 1;
+    if (loaded.config.eval_all || loaded.config.test_every <= 1 || !is_eval[i]) {
+      train_indices.push_back(static_cast<uint32_t>(i));
     }
-    const EvalViewMetrics m = evaluator.evaluate_view(
-        meta, batch, model,
-        use_eval_skybox ? &skybox : nullptr,
-        loaded.config.use_mask, arena, nullptr, nullptr, false, loaded.config.sb_min_beta);
-    sum_psnr += m.psnr;
-    sum_ssim += m.ssim;
-    sum_l1 += m.l1;
-    ++count;
   }
 
-  const float mean_psnr = (count > 0) ? static_cast<float>(sum_psnr / count) : 0.0f;
-  const float mean_ssim = (count > 0) ? static_cast<float>(sum_ssim / count) : 0.0f;
-  const float mean_l1 = (count > 0) ? static_cast<float>(sum_l1 / count) : 0.0f;
-  log::info("Eval-only ({}): views={}, PSNR={:.4f} dB, SSIM={:.4f}, L1={:.4f}",
-            path_to_utf8(model_path), count, mean_psnr, mean_ssim, mean_l1);
+  PhaseArena arena;
+  EvalOptions eval_opts{};
+  auto ev_res = evaluate_dataset_views(
+      evaluator, prefetcher, loaded.dataset.frames, eval_indices, train_indices,
+      model, use_eval_skybox ? &skybox : nullptr,
+      loaded.config.use_mask, use_ppisp_eval, ckpt_exp_ev, ckpt_col_off,
+      loaded.config.sb_min_beta, eval_opts, arena, nullptr);
+  evaluator.release_perceptual_gpu();
+  if (!ev_res) {
+    log::error("Eval-only failed: {}", ev_res.error());
+    prefetcher.close();
+    log::flush();
+    return 1;
+  }
+
+  log_eval_summary(std::format("Eval-only ({})", path_to_utf8(model_path)), *ev_res);
+
+#ifndef GSPLAT_DELIVERY_MODE
+  if (!cli.output_path.empty()) {
+    std::error_code dir_ec;
+    std::filesystem::create_directories(cli.output_path, dir_ec);
+    if (!dir_ec) {
+      nlohmann::json ev_json = {
+          {"model_path", path_to_utf8(model_path)},
+          {"eval_all", loaded.config.eval_all},
+          {"active_gaussians", static_cast<uint64_t>(model.active_count())},
+          {"has_background", use_eval_skybox},
+      };
+      append_eval_summary_json(ev_json, *ev_res);
+      const auto out_file = cli.output_path / "eval_only_summary.json";
+      std::ofstream ev_out(out_file, std::ios::binary | std::ios::trunc);
+      if (ev_out) {
+        const std::string dumped = ev_json.dump(2);
+        ev_out.write(dumped.data(), static_cast<std::streamsize>(dumped.size()));
+        log::info("Wrote eval-only summary -> {}", path_to_utf8(out_file));
+      }
+    }
+  }
+#endif
 
   prefetcher.close();
   log::flush();
