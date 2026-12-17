@@ -597,13 +597,15 @@ void ImageComparePanel::drawPane(
       const float active_split_x = org.x + vw * wipe_pos_;
       dl->PushClipRect(org, ImVec2(active_split_x, org_max.y), true);
       if (use_point) dl->AddCallback(setPointSamplerCallback, point_sampler);
-      dl->AddImage(reinterpret_cast<ImTextureID>(base->imguiTexId()), p0, p1);
+      dl->AddImage(reinterpret_cast<ImTextureID>(base->imguiTexId()), p0, p1,
+                   ImVec2(0, 0), ImVec2(base->uvMaxX(), base->uvMaxY()));
       if (use_point) dl->AddCallback(ImDrawCallback_ResetRenderState, nullptr);
       dl->PopClipRect();
 
       dl->PushClipRect(ImVec2(active_split_x, org.y), org_max, true);
       if (use_point) dl->AddCallback(setPointSamplerCallback, point_sampler);
-      dl->AddImage(reinterpret_cast<ImTextureID>(overlay->imguiTexId()), p0, p1);
+      dl->AddImage(reinterpret_cast<ImTextureID>(overlay->imguiTexId()), p0, p1,
+                   ImVec2(0, 0), ImVec2(overlay->uvMaxX(), overlay->uvMaxY()));
       if (use_point) dl->AddCallback(ImDrawCallback_ResetRenderState, nullptr);
       dl->PopClipRect();
 
@@ -636,12 +638,14 @@ void ImageComparePanel::drawPane(
       dl->PushClipRect(org, org_max, true);
       if (use_point) dl->AddCallback(setPointSamplerCallback, point_sampler);
       if (!overlay || opacity < 1.0f) {
-        dl->AddImage(reinterpret_cast<ImTextureID>(base->imguiTexId()), p0, p1);
+        dl->AddImage(reinterpret_cast<ImTextureID>(base->imguiTexId()), p0, p1,
+                     ImVec2(0, 0), ImVec2(base->uvMaxX(), base->uvMaxY()));
       }
       if (overlay && overlay->valid() && opacity > 0.0f) {
         const int alpha_u8 = std::clamp(static_cast<int>(std::lround(opacity * 255.0f)), 0, 255);
         dl->AddImage(reinterpret_cast<ImTextureID>(overlay->imguiTexId()), p0, p1,
-                     ImVec2(0, 0), ImVec2(1, 1), IM_COL32(255, 255, 255, alpha_u8));
+                     ImVec2(0, 0), ImVec2(overlay->uvMaxX(), overlay->uvMaxY()),
+                     IM_COL32(255, 255, 255, alpha_u8));
       }
       if (use_point) dl->AddCallback(ImDrawCallback_ResetRenderState, nullptr);
       dl->PopClipRect();

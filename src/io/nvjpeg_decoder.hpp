@@ -44,6 +44,7 @@ class NvJpegDecoder {
  public:
   struct DecodeContext {
     void* nvjpeg_state = nullptr;
+    void* tj_handle = nullptr;
     GpuBuffer<uint8_t> scratch_u8;
     PinnedBuffer<uint8_t> host_rgb;
 

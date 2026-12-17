@@ -16,6 +16,8 @@
 
 #include <gtest/gtest.h>
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
@@ -442,6 +444,108 @@ TEST(PhysicalAppearanceChainTest, GlareResidualGatingAndFarZeroEvAnchor) {
   }
 }
 
+TEST(PhysicalAppearanceChainTest, MidDepthHardGaugeAnchorPreventsLightDrift) {
+  AppearanceConfig cfg{};
+  cfg.enabled = true;
+  cfg.grid_start_iter = 0;
+  cfg.glare_start_iter = 0;
+
+  PhysicalAppearanceChain chain;
+  chain.init(1, 2, cfg);
+
+  // Inject uniform negative gradient across all light_grid cells (would push EV positive without hard anchor)
+  std::vector<float> h_v_light(2 * AppearanceConfig::kLightGridSize, -0.05f);
+  for (int step = 0; step < 30; ++step) {
+    chain.zero_grads();
+    GSPLAT_CUDA_CHECK(cudaMemcpy(chain.v_light_grids_data(), h_v_light.data(),
+                                 h_v_light.size() * sizeof(float), cudaMemcpyHostToDevice));
+    chain.step(step, 0.05f, nullptr, -1, 0);
+  }
+
+  std::vector<float> h_light;
+  chain.download_light_grids(h_light);
+  constexpr int kPlane = AppearanceConfig::kLightGridX * AppearanceConfig::kLightGridY;
+  double mid_sum = 0.0;
+  int mid_cnt = 0;
+  for (int z = AppearanceConfig::kLightGridZ / 4; z < AppearanceConfig::kLightGridZ / 2; ++z) {
+    for (int p = 0; p < kPlane; ++p) {
+      mid_sum += h_light[z * kPlane + p];
+      ++mid_cnt;
+    }
+  }
+  EXPECT_NEAR(float(mid_sum / double(mid_cnt)), 0.0f, 1e-5f);
+}
+
+TEST(PhysicalAppearanceChainTest, DecoupledStructuralGradStopGradOnAppearance) {
+  const int W = 8, H = 8;
+  const int hw = W * H;
+
+  AppearanceConfig cfg{};
+  cfg.enabled = true;
+  cfg.grid_start_iter = 0;
+  cfg.glare_start_iter = 0;
+
+  PhysicalAppearanceChain chain;
+  chain.init(1, 1, cfg);
+
+  // Set non-trivial exposure_ev = +0.5 and light_grid = +0.5 EV so exp_scale = sqrt(2), gain_tot = sqrt(2)
+  float exp_val = 0.5f;
+  std::vector<float> h_light(AppearanceConfig::kLightGridSize, 0.5f);
+  GSPLAT_CUDA_CHECK(cudaMemcpy(chain.exposure_ev_data(), &exp_val, sizeof(float), cudaMemcpyHostToDevice));
+  GSPLAT_CUDA_CHECK(cudaMemcpy(chain.light_grids_data(), h_light.data(),
+                               h_light.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+  std::vector<float> h_raw(3 * hw, 0.4f), h_alpha(hw, 1.0f), h_depth(hw, 2.0f);
+  std::vector<float> h_v_corr(3 * hw, 0.0f), h_v_spat(3 * hw, 0.25f);
+  GpuBuffer<float> d_raw, d_alpha, d_depth, d_v_corr, d_v_spat, d_v_raw;
+  d_raw.upload(h_raw);
+  d_alpha.upload(h_alpha);
+  d_depth.upload(h_depth);
+  d_v_corr.upload(h_v_corr);
+  d_v_spat.upload(h_v_spat);
+  d_v_raw.resize(3 * hw);
+
+  chain.zero_grads();
+  AppearanceBackwardInput bin{};
+  bin.frame_idx = 0;
+  bin.lens_idx = 0;
+  bin.iter = 100;
+  bin.width = W;
+  bin.height = H;
+  bin.depth_min_m = 0.25f;
+  bin.depth_max_m = 64.0f;
+  bin.raw_rgb = d_raw.data();
+  bin.alpha = d_alpha.data();
+  bin.expected_depth = d_depth.data();
+  bin.v_corrected_rgb = d_v_corr.data();
+  bin.v_spatially_lit_rgb = d_v_spat.data();
+
+  AppearanceBackwardOutput bout{};
+  bout.v_raw_rgb = d_v_raw.data();
+  chain.backward(bin, bout);
+
+  float g_exp = 99.0f;
+  float g_col[3] = {99.0f, 99.0f, 99.0f};
+  std::vector<float> g_light(AppearanceConfig::kLightGridSize, 99.0f);
+  std::vector<float> g_bilat(AppearanceConfig::kBilatGridSliceSize, 99.0f);
+  std::vector<float> g_glare(AppearanceConfig::kGlareGridSize, 99.0f);
+  std::vector<float> g_raw;
+  GSPLAT_CUDA_CHECK(cudaMemcpy(&g_exp, chain.v_exposure_ev_data(), sizeof(float), cudaMemcpyDeviceToHost));
+  GSPLAT_CUDA_CHECK(cudaMemcpy(g_col, chain.v_color_offset_data(), 3 * sizeof(float), cudaMemcpyDeviceToHost));
+  GSPLAT_CUDA_CHECK(cudaMemcpy(g_light.data(), chain.v_light_grids_data(), g_light.size() * sizeof(float), cudaMemcpyDeviceToHost));
+  GSPLAT_CUDA_CHECK(cudaMemcpy(g_bilat.data(), chain.v_bilateral_grids_data(), g_bilat.size() * sizeof(float), cudaMemcpyDeviceToHost));
+  GSPLAT_CUDA_CHECK(cudaMemcpy(g_glare.data(), chain.v_glare_grids_data(), g_glare.size() * sizeof(float), cudaMemcpyDeviceToHost));
+  d_v_raw.download(g_raw);
+
+  EXPECT_FLOAT_EQ(g_exp, 0.0f);
+  for (int c = 0; c < 3; ++c) EXPECT_FLOAT_EQ(g_col[c], 0.0f);
+  for (float v : g_light) EXPECT_FLOAT_EQ(v, 0.0f);
+  for (float v : g_bilat) EXPECT_FLOAT_EQ(v, 0.0f);
+  for (float v : g_glare) EXPECT_FLOAT_EQ(v, 0.0f);
+  // v_raw = v_spat * exp2(0.5) * exp2(0.5) = 0.25 * 2 = 0.5
+  EXPECT_NEAR(g_raw[0], 0.5f, 1e-4f);
+}
+
 // ============================================================================
 // 3. 4-band MaskBand + octahedral normal + metric depth/behind_surface tests
 // ============================================================================
@@ -489,6 +593,9 @@ TEST(LossesAndPriorsTest, MaskBandAndPhotometricGradients) {
   cfg.lambda_dssim = 0.22f;
   cfg.gradient_loss_weight = 1.8f;
   cfg.thin_structure_weight = 0.5f;
+  cfg.solid_hole_boost = 2.0f;
+  cfg.sky_opacity_weight = 0.10f;
+  cfg.solid_alpha_weight = 0.05f;
   cfg.color_variance_weight = 0.05f;
   cfg.color_variance_warmup = 100;
   cfg.use_mask = true;
@@ -965,7 +1072,7 @@ TEST(OptimAndMrnfTest, VisibilityGatedRegularizerAndInvisibleEarlyExit) {
     scales[i * 3 + 2] = std::log(0.01f);
   }
   std::vector<float> opacs(N, 1.0f);
-  std::vector<float> sh0(N * 3, 0.5f);
+  std::vector<float> sh0(N * 3, 2.5f);  // Out of [0,1] gamut so dc_reg hinge activates on touched splats
   std::vector<float> sb(N * 6, 0.0f);
   for (int i = 0; i < N; ++i) {
     sb[i * 6 + 0] = 1.0f;   // R amp != mean -> non-zero chroma gradient when touched
@@ -1093,11 +1200,11 @@ TEST(OptimAndMrnfTest, VisibilityGatedRegularizerAndInvisibleEarlyExit) {
   std::vector<float> sh_after, op_after;
   dsh.download(sh_after);
   dop.download(op_after);
-  EXPECT_NE(sh_after[0], 0.5f);
+  EXPECT_NE(sh_after[0], 2.5f);
   EXPECT_NE(op_after[0], 1.0f);
   for (int i = 1; i < N; ++i) {
     EXPECT_EQ(op_after[i], 1.0f);
-    for (int d = 0; d < 3; ++d) EXPECT_EQ(sh_after[i * 3 + d], 0.5f);
+    for (int d = 0; d < 3; ++d) EXPECT_EQ(sh_after[i * 3 + d], 2.5f);
   }
 }
 
@@ -2016,6 +2123,624 @@ TEST(RegressionTest, DiffuseEvaluatorExcludesSkyAndSogSkyboxPreservation) {
 
     std::filesystem::remove_all(dir, ec);
   }
+}
+
+TEST(LossesAndPriorsTest, GrazingSurfelOpacityTermSign) {
+  // 6 coplanar points on z = 0 forming a valid LAS surfel neighborhood so has_surfel[0] == 1
+  const int N = 6;
+  std::vector<float> means = {
+      0.0f, 0.0f, 0.0f,
+      0.05f, 0.0f, 0.0f,
+      -0.05f, 0.0f, 0.0f,
+      0.0f, 0.05f, 0.0f,
+      0.0f, -0.05f, 0.0f,
+      0.05f, 0.05f, 0.0f};
+  std::vector<float> quats(N * 4, 0.0f);
+  std::vector<float> scales(N * 3, 0.0f);
+  for (int i = 0; i < N; ++i) {
+    quats[i * 4 + 0] = 1.0f;
+    scales[i * 3 + 0] = std::log(0.10f);
+    scales[i * 3 + 1] = std::log(0.10f);
+    scales[i * 3 + 2] = std::log(0.002f);
+  }
+  std::vector<float> opacs(N, -2.0f);  // sigmoid(-2) ~ 0.119 < 0.78
+  std::vector<float> sh0(N * 3, 0.0f);
+  std::vector<float> sb(N * 12, 0.0f);
+
+  GpuBuffer<float> dm, dq, ds, dop, dsh, dsb;
+  GpuBuffer<float> vm, vq, vs, vop, vsh, vsb;
+  dm.upload(means); dq.upload(quats); ds.upload(scales); dop.upload(opacs); dsh.upload(sh0); dsb.upload(sb);
+  vm.resize(N * 3); vm.zero();
+  vq.resize(N * 4); vq.zero();
+  vs.resize(N * 3); vs.zero();
+  vop.resize(N); vop.zero();
+  vsh.resize(N * 3); vsh.zero();
+  vsb.resize(N * 12); vsb.zero();
+
+  GrazingSurfelPrior surfel;
+  surfel.init_from_points(dm.data(), N, N, 0.25f);
+
+  SplatRegularizerConfig rcfg{};
+  rcfg.scale_reg = 0.0f;
+  rcfg.opacity_reg = 0.0f;
+  rcfg.dc_reg = 0.0f;
+  rcfg.erank_reg = 0.0f;
+  rcfg.grazing_weight = 1.0f;
+  rcfg.sb_color_reg = 0.0f;
+  rcfg.sb_chroma_reg = 0.0f;
+
+  SplatRegularizerInput rin{};
+  rin.iter = 500;
+  rin.count = N;
+  rin.cam_pos[0] = 2.0f;
+  rin.cam_pos[1] = 0.0f;
+  rin.cam_pos[2] = 0.05f;
+  rin.means = dm.data();
+  rin.quats = dq.data();
+  rin.log_scales = ds.data();
+  rin.logit_opacities = dop.data();
+  rin.sh0 = dsh.data();
+  rin.sb_lobes = dsb.data();
+
+  SplatRegularizerGradOut rout{};
+  rout.v_means = vm.data();
+  rout.v_quats = vq.data();
+  rout.v_log_scales = vs.data();
+  rout.v_logit_opacities = vop.data();
+  rout.v_sh0 = vsh.data();
+  rout.v_sb_lobes = vsb.data();
+
+  surfel.accumulate(rcfg, rin, rout);
+
+  std::vector<float> h_vop;
+  vop.download(h_vop);
+  // Negative grad on logit_opacities pushes opacity UP toward 0.78 during Adam descent!
+  EXPECT_LT(h_vop[0], -1e-4f);
+}
+
+TEST(OptimAndMrnfTest, MrnfSplitPreservesMidAxisAndOpacity) {
+  const int cap = 4;
+  std::vector<float> cam_centers = {0.0f, 0.0f, 0.0f};
+  MrnfController mrnf;
+  mrnf.init(cap, 1, 100, cam_centers);
+
+  std::vector<float> means(cap * 3, 0.0f);
+  means[2] = 2.0f;
+  // Distinct scales: k_max=0 (0.40), k_mid=1 (0.20), k_min=2 (0.02)
+  std::vector<float> scales(cap * 3, 0.0f);
+  scales[0] = std::log(0.40f);
+  scales[1] = std::log(0.20f);
+  scales[2] = std::log(0.02f);
+  std::vector<float> quats(cap * 4, 0.0f);
+  for (int i = 0; i < cap; ++i) quats[i * 4 + 0] = 1.0f;
+  std::vector<float> opacs(cap, 0.0f);  // parent sigmoid(0) = 0.5
+  std::vector<float> sh0(cap * 3, 0.3f);
+  std::vector<uint8_t> free_mask(cap, 1u);
+  free_mask[0] = 0u;
+  std::vector<float> err(cap, 0.0f);
+  err[0] = 1.0f;
+  std::vector<float> w(cap, 0.0f);
+  w[0] = 1.0f;
+  std::vector<uint32_t> rcnt(cap, 0u);
+  rcnt[0] = 10u;
+
+  GpuBuffer<float> g_m, g_q, g_s, g_op, g_sh, g_err, g_w, g_bd;
+  GpuBuffer<uint8_t> g_f;
+  GpuBuffer<uint32_t> g_rc;
+  g_m.upload(means); g_q.upload(quats); g_s.upload(scales);
+  g_op.upload(opacs); g_sh.upload(sh0); g_f.upload(free_mask);
+  g_err.upload(err); g_w.upload(w); g_rc.upload(rcnt);
+  g_bd.resize(cap); g_bd.zero();
+
+  MrnfModelBuffers mb{};
+  mb.count = 1;
+  mb.num_sb_lobes = 0;
+  mb.scene_scale = 2.0f;
+  mb.means = g_m.data();
+  mb.quats = g_q.data();
+  mb.log_scales = g_s.data();
+  mb.logit_opacities = g_op.data();
+  mb.sh0 = g_sh.data();
+  mb.free_mask = g_f.data();
+  mb.splat_error_accum = g_err.data();
+  mb.splat_weight_accum = g_w.data();
+  mb.behind_distrust_accum = g_bd.data();
+  mb.rendered_count_accum = g_rc.data();
+
+  MrnfConfig mcfg{};
+  mcfg.max_cap = 4;
+  mcfg.refine_every = 100;
+  mcfg.split_error_thresh = 0.05f;
+
+  GpuBuffer<int> reset_slots, surfel_map;
+  MrnfRefineStats stats = mrnf.refine(200, mcfg, OrientedCropBox{}, mb, reset_slots, surfel_map);
+  ASSERT_EQ(stats.split_created, 1);
+  ASSERT_EQ(mb.count, 2);
+
+  std::vector<float> out_s, out_op;
+  g_s.download(out_s);
+  g_op.download(out_op);
+  const float expected_op = 1.0f - std::sqrt(1.0f - 0.5f);
+  for (int idx : {0, 1}) {
+    EXPECT_NEAR(std::exp(out_s[idx * 3 + 0]), 0.40f * 0.7f, 1e-4f);  // k_max * 0.7
+    EXPECT_NEAR(std::exp(out_s[idx * 3 + 1]), 0.20f, 1e-4f);         // k_mid unchanged
+    EXPECT_NEAR(std::exp(out_s[idx * 3 + 2]), 0.02f * 0.7f, 1e-4f);  // k_min * 0.7
+    const float got_op = 1.0f / (1.0f + std::exp(-out_op[idx]));
+    EXPECT_NEAR(got_op, expected_op, 1e-4f);
+  }
+}
+
+TEST(TrainerEndToEndTest, ReaderDoneRingSaturationAndViewerAdmission) {
+  const int W = 32, H = 32;
+  const int hw = W * H;
+
+  TrainConfig cfg{};
+  cfg.iterations = 12;
+  cfg.use_skybox = true;
+  cfg.use_mask = false;
+  cfg.use_depth_loss = false;
+  cfg.use_normal_loss = false;
+  cfg.use_exposure_correction = false;
+  cfg.max_cap = 1000;
+
+  std::vector<float> pts = {0.0f, 0.0f, 2.5f, 0.2f, -0.1f, 2.8f, -0.2f, 0.2f, 3.0f};
+  std::vector<uint8_t> cols(pts.size(), 160);
+  GaussianModel model;
+  model.init_from_points(pts, cols, 0, 0.5f);
+
+  CameraFrameMeta cam{};
+  cam.uid = 1;
+  cam.camera_id = 1;
+  cam.image_id = 1;
+  cam.width = W;
+  cam.height = H;
+  cam.model_id = 1;
+  cam.fx = 32.0f;
+  cam.fy = 32.0f;
+  cam.cx = 16.0f;
+  cam.cy = 16.0f;
+
+  Trainer trainer;
+  ASSERT_TRUE(trainer.init(cfg, OrientedCropBox{}, {cam}, std::move(model), false).has_value());
+
+  std::vector<float> h_gt(3 * hw, 0.5f);
+  GpuBuffer<float> d_gt;
+  d_gt.upload(h_gt);
+  FrameBatchGpu batch{};
+  batch.uid = 1;
+  batch.camera_id = 1;
+  batch.width = W;
+  batch.height = H;
+  batch.rgb_chw = d_gt.data();
+
+  cudaStream_t viewer_stream = nullptr;
+  ASSERT_EQ(cudaStreamCreateWithFlags(&viewer_stream, cudaStreamNonBlocking), cudaSuccess);
+
+  // Saturate kReaderDoneRing=8 consecutively (>8 reads without an intervening step)
+  for (int i = 0; i < 16; ++i) {
+    std::shared_lock<std::shared_mutex> access_lk(trainer.model_access_mutex());
+    trainer.begin_model_read(viewer_stream);
+    trainer.end_model_read(viewer_stream);
+  }
+
+  // Concurrent ViewerAdmission prepare/acquire + model_access_mutex reads during step_frame loop
+  std::atomic<bool> stop_viewer{false};
+  std::thread viewer_thread([&]() {
+    while (!stop_viewer.load(std::memory_order_acquire)) {
+      trainer.prepare_viewer_read();
+      {
+        std::shared_lock<std::shared_mutex> access_lk(trainer.model_access_mutex());
+        trainer.notify_viewer_acquired();
+        trainer.begin_model_read(viewer_stream);
+        trainer.end_model_read(viewer_stream);
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(4));
+    }
+  });
+
+  for (int it = 0; it < cfg.iterations; ++it) {
+    auto res = trainer.step_frame(it, 0, batch, trainer.stream());
+    ASSERT_TRUE(res.has_value()) << res.error();
+    EXPECT_TRUE(std::isfinite(res->total_loss));
+  }
+  stop_viewer.store(true, std::memory_order_release);
+  viewer_thread.join();
+
+  GSPLAT_CUDA_CHECK(cudaStreamSynchronize(trainer.stream()));
+  GSPLAT_CUDA_CHECK(cudaStreamSynchronize(viewer_stream));
+  GSPLAT_CUDA_CHECK(cudaStreamDestroy(viewer_stream));
+}
+
+TEST(PhysicalAppearanceChainTest, AutoLrMatchesMasterScaleAndEliminatesExposureSwing) {
+  PhysicalAppearanceChain chain;
+  AppearanceConfig cfg{};
+  cfg.enabled = true;
+  cfg.auto_lr = true;
+  cfg.num_train_views = 200;
+  cfg.total_iterations = 20000;
+  cfg.reference_lr = 0.002f;
+  cfg.grid_start_iter = 200;
+  cfg.glare_start_iter = 50;
+  cfg.light_smooth_weight = 0.0f;
+  cfg.light_l2_weight = 0.0f;
+  cfg.light_depth_smooth_weight = 0.0f;
+  cfg.bilateral_smooth_weight = 0.0f;
+  cfg.bilateral_zero_prior_weight = 0.0f;
+  cfg.glare_tv_weight = 0.0f;
+
+  // Frame 3 is eval (train_mask = 0); Frames 0..2 are train (train_mask = 1)
+  const std::vector<uint8_t> train_mask = {1u, 1u, 1u, 0u};
+  chain.init(4, 2, cfg, nullptr, &train_mask);
+
+  // Inject +1 gradient on frame 0 exposure and spatially varying gradient within each bilateral channel slice
+  const std::vector<float> h_exp_grad = {-1.0f, 1.0f, 0.0f, 0.0f};
+  std::vector<float> h_bilat_f0(AppearanceConfig::kBilatGridSliceSize);
+  std::vector<float> h_bilat_f1(AppearanceConfig::kBilatGridSliceSize);
+  constexpr int kChannelVol =
+      AppearanceConfig::kBilatGridX * AppearanceConfig::kBilatGridY * AppearanceConfig::kBilatGridZ;
+  for (int i = 0; i < AppearanceConfig::kBilatGridSliceSize; ++i) {
+    const bool first_half = ((i % kChannelVol) < (kChannelVol / 2));
+    h_bilat_f0[size_t(i)] = first_half ? -1.0f : 1.0f;
+    h_bilat_f1[size_t(i)] = first_half ? 1.0f : -1.0f;
+  }
+
+  for (int step = 0; step < 2; ++step) {
+    const int fidx = (step == 0) ? 0 : 1;
+    chain.zero_grads();
+    GSPLAT_CUDA_CHECK(cudaMemcpy(
+        chain.v_exposure_ev_data() + fidx, &h_exp_grad[fidx], sizeof(float), cudaMemcpyHostToDevice));
+    GSPLAT_CUDA_CHECK(cudaMemcpy(
+        chain.v_bilateral_grids_data() + size_t(fidx) * AppearanceConfig::kBilatGridSliceSize,
+        (fidx == 0) ? h_bilat_f0.data() : h_bilat_f1.data(),
+        AppearanceConfig::kBilatGridSliceSize * sizeof(float),
+        cudaMemcpyHostToDevice));
+    chain.step(250 + step, 0.002f, nullptr, fidx, 0);
+  }
+  GSPLAT_CUDA_CHECK(cudaDeviceSynchronize());
+
+  std::vector<float> h_exp, h_bilat;
+  chain.download_exposure_ev(h_exp);
+  chain.download_bilateral_grids(h_bilat);
+  ASSERT_EQ(h_exp.size(), 4u);
+  // Master auto_lr uses lr_exp ~= 0.15 * 0.5 ~= 0.075 (NOT 0.002), and zero-mean gauge holds across train frames
+  EXPECT_GT(h_exp[0], 0.03f);
+  EXPECT_LT(h_exp[1], -0.03f);
+  EXPECT_NEAR(h_exp[0] + h_exp[1] + h_exp[2], 0.0f, 1e-5f);
+  EXPECT_GT(h_bilat[0], 0.03f);
+  EXPECT_LT(h_bilat[AppearanceConfig::kBilatGridSliceSize - 1], -0.03f);
+
+  // Per-frame bilateral grid slice must stay strictly zero-mean even when auto_lr = true
+  constexpr int kBilatVol =
+      AppearanceConfig::kBilatGridX * AppearanceConfig::kBilatGridY * AppearanceConfig::kBilatGridZ;
+  for (int ch = 0; ch < 3; ++ch) {
+    double slice_sum = 0.0;
+    for (int j = 0; j < kBilatVol; ++j) {
+      slice_sum += h_bilat[size_t(ch * kBilatVol + j)];
+    }
+    EXPECT_NEAR(slice_sum / double(kBilatVol), 0.0, 1e-4);
+  }
+
+  // Unconditional mid-depth light_grid anchor prevents negative mid-depth drift too
+  std::vector<float> h_lgrad(AppearanceConfig::kLightGridSize, 1.0f);  // Positive grad pushes light_ev negative
+  chain.zero_grads();
+  GSPLAT_CUDA_CHECK(cudaMemcpy(
+      chain.v_light_grids_data(), h_lgrad.data(),
+      AppearanceConfig::kLightGridSize * sizeof(float), cudaMemcpyHostToDevice));
+  chain.step(252, 0.002f, nullptr, 0, 0);
+  std::vector<float> h_light;
+  chain.download_light_grids(h_light);
+  constexpr int kPlane = AppearanceConfig::kLightGridX * AppearanceConfig::kLightGridY;
+  double mid_sum = 0.0;
+  for (int z = AppearanceConfig::kLightGridZ / 4; z < AppearanceConfig::kLightGridZ / 2; ++z) {
+    for (int p = 0; p < kPlane; ++p) {
+      mid_sum += h_light[size_t(z * kPlane + p)];
+    }
+  }
+  EXPECT_NEAR(mid_sum / double((AppearanceConfig::kLightGridZ / 2 - AppearanceConfig::kLightGridZ / 4) * kPlane), 0.0, 1e-4);
+
+  // Verify Charbonnier TV + chroma reg + dynamic dc_max_rgb + EvalAppearanceOverride run cleanly
+  cfg.bilateral_tv_weight = 10.0f;
+  cfg.bilateral_chroma_weight = 0.05f;
+  PhysicalAppearanceChain charb_chain;
+  charb_chain.init(4, 2, cfg, nullptr, &train_mask);
+  GSPLAT_CUDA_CHECK(cudaMemcpy(
+      charb_chain.v_bilateral_grids_data(), h_bilat_f0.data(),
+      AppearanceConfig::kBilatGridSliceSize * sizeof(float), cudaMemcpyHostToDevice));
+  charb_chain.step(260, 0.002f, nullptr, 0, 0);
+  std::vector<float> h_charb;
+  charb_chain.download_bilateral_grids(h_charb);
+  EXPECT_TRUE(std::isfinite(h_charb[0]));
+
+  // Verify EvalAppearanceOverride + PhotoAligned PSNR match known exposure shift
+  const int W = 32, H = 32;
+  const int hw = W * H;
+  std::vector<float> pred(3 * hw, 0.25f), gt(3 * hw, 0.50f);
+  GpuBuffer<float> d_pred, d_gt, d_corr;
+  d_pred.upload(pred); d_gt.upload(gt);
+  float raw_psnr = 0.0f, raw_ssim = 0.0f, raw_l1 = 0.0f, raw_bias = 0.0f, pa_psnr = 0.0f;
+  DiffuseEvaluator ev;
+  ev.compute_image_metrics(W, H, d_pred.data(), d_gt.data(), nullptr, false,
+                           raw_psnr, raw_ssim, raw_l1, nullptr, &raw_bias, &pa_psnr);
+  EXPECT_NEAR(raw_bias, -0.25f, 1e-4f);
+  EXPECT_GT(pa_psnr, 50.0f);
+
+  // Verify clamp_output=true clamps forward [0,1] and blocks out-of-range saturation gradients
+  cfg.clamp_output = true;
+  PhysicalAppearanceChain clamp_chain;
+  clamp_chain.init(1, 1, cfg);
+  std::vector<float> over_raw(3 * 4, 2.0f);
+  std::vector<float> ones_a(4, 1.0f);
+  std::vector<float> neg_grad(3 * 4, -1.0f);
+  std::vector<float> pos_grad(3 * 4, 1.0f);
+  GpuBuffer<float> d_over, d_a, d_out, d_vg, d_vraw;
+  d_over.upload(over_raw);
+  d_a.upload(ones_a);
+  d_out.resize(3 * 4);
+  d_vraw.resize(3 * 4);
+  AppearanceForwardInput afi{};
+  afi.width = 2; afi.height = 2; afi.raw_rgb = d_over.data(); afi.alpha = d_a.data();
+  AppearanceForwardOutput afo{};
+  afo.corrected_rgb = d_out.data();
+  clamp_chain.forward(afi, afo);
+  std::vector<float> h_clamped;
+  d_out.download(h_clamped);
+  EXPECT_FLOAT_EQ(h_clamped[0], 1.0f);
+
+  // Gradient -1.0 at out_raw=2.0 >= 1.0 pushes further >1 -> blocked to 0
+  d_vg.upload(neg_grad);
+  AppearanceBackwardInput abi{};
+  abi.width = 2; abi.height = 2; abi.raw_rgb = d_over.data(); abi.alpha = d_a.data();
+  abi.v_corrected_rgb = d_vg.data();
+  AppearanceBackwardOutput abo{};
+  abo.v_raw_rgb = d_vraw.data();
+  clamp_chain.zero_grads();
+  clamp_chain.backward(abi, abo);
+  std::vector<float> h_vr;
+  d_vraw.download(h_vr);
+  EXPECT_FLOAT_EQ(h_vr[0], 0.0f);
+
+  // Gradient +1.0 restores below 1 -> passes through
+  d_vg.upload(pos_grad);
+  clamp_chain.zero_grads();
+  clamp_chain.backward(abi, abo);
+  d_vraw.download(h_vr);
+  EXPECT_FLOAT_EQ(h_vr[0], 1.0f);
+}
+
+TEST(OptimAndMrnfTest, CosineExchangeTaperAndPlanarSurfelGate) {
+  // 1) Real-scene MRNF (max_cap > 64) below cap: (0.5x max, 0.85x mid/min, 0.6*op) & skips retire_low_peak
+  const int cap = 128;
+  const std::vector<float> cam_centers = {0.0f, 0.0f, 0.0f};
+  MrnfController mrnf;
+  mrnf.init(cap, 4, 100, cam_centers);
+
+  std::vector<float> means(cap * 3, 0.0f);
+  means[2] = 2.0f;
+  means[1 * 3 + 2] = 2.5f;
+  std::vector<float> scales(cap * 3, std::log(0.10f));
+  scales[0] = std::log(0.40f);
+  scales[1] = std::log(0.20f);
+  scales[2] = std::log(0.02f);
+  std::vector<float> quats(cap * 4, 0.0f);
+  for (int i = 0; i < cap; ++i) quats[i * 4 + 0] = 1.0f;
+  std::vector<float> opacs(cap, 0.0f);  // parent 0 sigmoid(0) = 0.5
+  opacs[1] = 1.0f;
+  std::vector<float> sh0(cap * 3, 0.3f);
+  std::vector<uint8_t> free_mask(cap, 1u);
+  free_mask[0] = 0u;
+  free_mask[1] = 0u;
+  std::vector<float> err(cap, 0.0f);
+  err[0] = 1.0f;
+  std::vector<float> w(cap, 0.0f);
+  w[0] = 1.0f;
+  w[1] = 1e-6f;  // Low peak on splat 1 -> MUST NOT retire below cap!
+  std::vector<float> bp(cap, 0.0f);
+  std::vector<uint32_t> rcnt(cap, 10u);
+
+  GpuBuffer<float> g_m, g_q, g_s, g_op, g_sh, g_err, g_w, g_bd, g_bp;
+  GpuBuffer<uint8_t> g_f;
+  GpuBuffer<uint32_t> g_rc;
+  g_m.upload(means); g_q.upload(quats); g_s.upload(scales);
+  g_op.upload(opacs); g_sh.upload(sh0); g_f.upload(free_mask);
+  g_err.upload(err); g_w.upload(w); g_bp.upload(bp); g_rc.upload(rcnt);
+  g_bd.resize(cap); g_bd.zero();
+
+  MrnfModelBuffers mb{};
+  mb.count = 2;
+  mb.num_sb_lobes = 0;
+  mb.scene_scale = 2.0f;
+  mb.means = g_m.data();
+  mb.quats = g_q.data();
+  mb.log_scales = g_s.data();
+  mb.logit_opacities = g_op.data();
+  mb.sh0 = g_sh.data();
+  mb.free_mask = g_f.data();
+  mb.splat_error_accum = g_err.data();
+  mb.splat_weight_accum = g_w.data();
+  mb.behind_distrust_accum = g_bd.data();
+  mb.blend_peak_accum = g_bp.data();
+  mb.rendered_count_accum = g_rc.data();
+
+  MrnfConfig mcfg{};
+  mcfg.max_cap = cap;
+  mcfg.refine_every = 100;
+  mcfg.split_error_thresh = 0.05f;
+  mcfg.opacity_decay = 0.0f;
+  mcfg.scale_decay = 0.0f;
+  mcfg.means_noise_weight = 0.0f;
+
+  GpuBuffer<int> reset_slots, surfel_map;
+  MrnfRefineStats stats = mrnf.refine(2000, mcfg, OrientedCropBox{}, mb, reset_slots, surfel_map);
+  EXPECT_EQ(stats.retired_low_peak, 0);
+  ASSERT_EQ(stats.split_created, 1);
+
+  std::vector<float> out_s, out_op;
+  g_s.download(out_s);
+  g_op.download(out_op);
+  EXPECT_NEAR(std::exp(out_s[0]), 0.40f * 0.5f, 1e-4f);
+  EXPECT_NEAR(std::exp(out_s[1]), 0.20f * 0.85f, 1e-4f);
+  EXPECT_NEAR(std::exp(out_s[2]), 0.02f * 0.85f, 1e-4f);
+  EXPECT_NEAR(1.0f / (1.0f + std::exp(-out_op[0])), 0.6f * 0.5f, 1e-4f);
+
+  // 2) Planar Gaussian plane gate rejects splats far off the LAS surfel plane
+  const int NS = 7;
+  std::vector<float> sm = {
+      0.0f, 0.0f, 0.0f,
+      0.04f, 0.0f, 0.0f,
+      -0.04f, 0.0f, 0.0f,
+      0.0f, 0.04f, 0.0f,
+      0.0f, -0.04f, 0.0f,
+      0.04f, 0.04f, 0.0f,
+      0.02f, 0.02f, 0.0f};
+  std::vector<float> sq(NS * 4, 0.0f), ss(NS * 3, 0.0f), sop(NS, 0.5f), ssh(NS * 3, 0.0f);
+  for (int i = 0; i < NS; ++i) {
+    sq[i * 4 + 0] = 1.0f;
+    ss[i * 3 + 0] = std::log(0.10f);
+    ss[i * 3 + 1] = std::log(0.10f);
+    ss[i * 3 + 2] = std::log(0.05f);
+  }
+  GpuBuffer<float> dsm, dsq, dss, dsop, dssh, dv_s;
+  dsm.upload(sm); dsq.upload(sq); dss.upload(ss); dsop.upload(sop); dssh.upload(ssh);
+  dv_s.resize(NS * 3); dv_s.zero();
+
+  GrazingSurfelPrior gsp;
+  gsp.init_from_points(dsm.data(), NS, NS, 0.25f);
+  // Move splat 6 25 cm off its initialized z=0 surfel plane
+  sm[6 * 3 + 2] = 0.25f;
+  dsm.upload(sm);
+
+  SplatRegularizerConfig rcfg{};
+  rcfg.use_surfel_prior = true;
+  rcfg.surfel_require_planar = true;
+  rcfg.surfel_start_iter = 0;
+  rcfg.surfel_ramp_iters = 0;
+  rcfg.opacity_reg = 0.0f;
+  rcfg.scale_reg = 0.0f;
+  rcfg.erank_reg = 0.0f;
+  rcfg.dc_reg = 0.0f;
+  rcfg.max_screen_share_weight = 0.0f;
+  rcfg.sb_lobes = 0;
+
+  SplatRegularizerInput rin{};
+  rin.iter = 500;
+  rin.count = NS;
+  rin.image_pixels = 1000;
+  rin.cam_pos[0] = 2.0f; rin.cam_pos[2] = 0.1f;
+  rin.means = dsm.data();
+  rin.quats = dsq.data();
+  rin.log_scales = dss.data();
+  rin.logit_opacities = dsop.data();
+  rin.sh0 = dssh.data();
+  GpuBuffer<uint8_t> stouch;
+  stouch.resize(NS);
+  std::vector<uint8_t> htouch(NS, 1u);
+  stouch.upload(htouch);
+  rin.splat_touched = stouch.data();
+
+  SplatRegularizerGradOut rout{};
+  rout.v_log_scales = dv_s.data();
+  gsp.accumulate(rcfg, rin, rout);
+
+  std::vector<float> h_vs;
+  dv_s.download(h_vs);
+  // Splat 0 is on z=0 plane and has surfel gradient; Splat 6 (25 cm off) gets ~0 gradient
+  EXPECT_GT(std::abs(h_vs[0 * 3 + 2]), 1e-6f);
+  EXPECT_NEAR(h_vs[6 * 3 + 2], 0.0f, 1e-8f);
+}
+
+TEST(LossesAndPriorsTest, SsimLuminanceContrastDecouplingAndBalancedSplit) {
+  // 1) Verify SSIM-L goes to v_corrected_rgb while SSIM-CS goes to v_spatially_lit_rgb
+  const int W = 24, H = 24;
+  const int hw = W * H;
+  std::vector<float> h_gt(3 * hw), h_pred(3 * hw);
+  for (int y = 0; y < H; ++y) {
+    for (int x = 0; x < W; ++x) {
+      const float base = 0.25f + 0.35f * (0.5f + 0.5f * std::sin(float(x) * 0.4f) * std::cos(float(y) * 0.3f));
+      for (int c = 0; c < 3; ++c) {
+        h_gt[c * hw + y * W + x] = base;
+        h_pred[c * hw + y * W + x] = std::min(1.0f, base + 0.15f);  // Pure brightness shift -> 0 contrast error
+      }
+    }
+  }
+  GpuBuffer<float> d_gt, d_pred, d_v_corr, d_v_spat, d_v_coupled;
+  d_gt.upload(h_gt); d_pred.upload(h_pred);
+  d_v_corr.resize(3 * hw); d_v_spat.resize(3 * hw); d_v_coupled.resize(3 * hw);
+
+  PhotometricLossRunner runner;
+  PhotometricLossConfig cfg{};
+  cfg.lambda_dssim = 0.22f;
+  cfg.gradient_loss_weight = 0.0f;
+  cfg.thin_structure_weight = 0.0f;
+  cfg.color_variance_weight = 0.0f;
+  cfg.use_mask = false;
+  cfg.crop_to_cropbox = false;
+
+  PhotometricLossInput in{};
+  in.iter = 500; in.width = W; in.height = H; in.blur_weight = 1.0f;
+  in.corrected_rgb = d_pred.data(); in.spatially_lit_rgb = d_pred.data(); in.gt_rgb = d_gt.data();
+
+  PhotometricLossOutput out_dec{};
+  out_dec.v_corrected_rgb = d_v_corr.data();
+  out_dec.v_spatially_lit_rgb = d_v_spat.data();
+  runner.compute(cfg, in, out_dec);
+
+  PhotometricLossOutput out_coup{};
+  out_coup.v_corrected_rgb = d_v_coupled.data();
+  out_coup.v_spatially_lit_rgb = nullptr;
+  runner.compute(cfg, in, out_coup);
+
+  std::vector<float> h_vc, h_vs, h_vk;
+  d_v_corr.download(h_vc); d_v_spat.download(h_vs); d_v_coupled.download(h_vk);
+
+  const int cidx = (H / 2) * W + (W / 2);
+  // Pure luminance shift sends SSIM-L to v_corrected_rgb (> 0 since pred > gt) and ~0 SSIM-CS to v_spatially_lit_rgb
+  EXPECT_GT(h_vc[cidx], 1e-6f);
+  EXPECT_NEAR(h_vs[cidx], 0.0f, 1e-6f);
+  // Sum of decoupled SSIM-L + SSIM-CS + L1 equals coupled gradient everywhere
+  for (int i = 0; i < 3 * hw; ++i) {
+    EXPECT_NEAR(h_vc[size_t(i)] + h_vs[size_t(i)], h_vk[size_t(i)], 1e-6f);
+  }
+
+  // 2) Verify image_path-sorted test_every split balances interleaved L/R cameras
+  TrainConfig tcfg{};
+  tcfg.iterations = 100;
+  tcfg.max_cap = 1000;
+  tcfg.test_every = 8;
+  tcfg.eval_all = false;
+  tcfg.use_mask = false;
+  tcfg.use_depth_loss = false;
+  tcfg.use_normal_loss = false;
+
+  std::vector<CameraFrameMeta> frames;
+  frames.reserve(16);
+  for (int k = 0; k < 8; ++k) {
+    // Interleaved R (cam 2), L (cam 1) exactly like COLMAP images.bin in dual-fisheye captures
+    for (int cam_id : {2, 1}) {
+      CameraFrameMeta f{};
+      f.uid = uint32_t(frames.size());
+      f.image_id = f.uid + 1u;
+      f.camera_id = cam_id;
+      f.width = 16; f.height = 16; f.fx = 16.0f; f.fy = 16.0f; f.cx = 8.0f; f.cy = 8.0f;
+      f.model_id = 1;
+      f.R_w2c[0] = f.R_w2c[4] = f.R_w2c[8] = 1.0f;
+      f.t_w2c[2] = 3.0f;
+      f.image_path = std::string(cam_id == 1 ? "L/img_" : "R/img_") + (k < 10 ? "0" : "") + std::to_string(k) + ".jpg";
+      frames.push_back(f);
+    }
+  }
+  GaussianModel gm;
+  std::vector<float> pts(18, 0.0f);
+  std::vector<uint8_t> col(18, 128u);
+  gm.init_from_points(pts, col, 0);
+  Trainer trainer;
+  ASSERT_TRUE(trainer.init(tcfg, OrientedCropBox{}, frames, std::move(gm), true));
+  int eval_l = 0, eval_r = 0;
+  for (uint32_t idx : trainer.eval_indices()) {
+    if (frames[idx].camera_id == 1) ++eval_l;
+    if (frames[idx].camera_id == 2) ++eval_r;
+  }
+  EXPECT_EQ(eval_l, 1);
+  EXPECT_EQ(eval_r, 1);
 }
 
 }  // namespace

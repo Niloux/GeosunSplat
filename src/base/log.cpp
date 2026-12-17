@@ -16,13 +16,20 @@ namespace {
 
 constexpr size_t kMaxHistory = 2000;
 
+struct SeqEntry {
+  uint64_t seq = 0;
+  Entry entry;
+};
+
 struct LogState {
   std::mutex mutex;
   std::atomic<Level> min_level{Level::Info};
   std::atomic<bool> delivery_mode{false};
   std::atomic<uint64_t> gen{0};
   std::ofstream file;
-  std::deque<Entry> history;
+  std::deque<SeqEntry> history;
+  uint64_t next_seq = 1;
+  uint64_t reset_seq = 0;
 };
 
 LogState& state() {
@@ -70,7 +77,7 @@ void write_internal(Level lvl, std::string_view message, bool force_console) {
   if (st.history.size() >= kMaxHistory) {
     st.history.pop_front();
   }
-  st.history.push_back(Entry{lvl, line});
+  st.history.push_back(SeqEntry{st.next_seq++, Entry{lvl, line}});
   st.gen.fetch_add(1, std::memory_order_release);
 
   const bool delivery = st.delivery_mode.load(std::memory_order_relaxed);
@@ -167,13 +174,37 @@ uint64_t generation() noexcept {
 std::vector<Entry> snapshot() {
   auto& st = state();
   std::lock_guard<std::mutex> lock(st.mutex);
-  return {st.history.begin(), st.history.end()};
+  std::vector<Entry> out;
+  out.reserve(st.history.size());
+  for (const auto& item : st.history) {
+    out.push_back(item.entry);
+  }
+  return out;
+}
+
+std::vector<Entry> fetch_since(uint64_t& cursor, bool& out_reset) {
+  auto& st = state();
+  std::lock_guard<std::mutex> lock(st.mutex);
+  out_reset = (cursor < st.reset_seq) ||
+              (!st.history.empty() && cursor + 1 < st.history.front().seq);
+  if (out_reset) {
+    cursor = st.reset_seq;
+  }
+  std::vector<Entry> out;
+  for (const auto& item : st.history) {
+    if (item.seq > cursor) {
+      out.push_back(item.entry);
+      cursor = item.seq;
+    }
+  }
+  return out;
 }
 
 void clear_history() {
   auto& st = state();
   std::lock_guard<std::mutex> lock(st.mutex);
   st.history.clear();
+  st.reset_seq = st.next_seq++;
   st.gen.fetch_add(1, std::memory_order_release);
 }
 

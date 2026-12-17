@@ -15,10 +15,23 @@ constexpr float kMinScale = 1e-6f;
 constexpr float kMaxInvScale = 1e6f;
 constexpr float kMinRaySq = 1e-12f;
 constexpr float kMinAlpha = 1.0f / 255.0f;
-constexpr float kMaxAlpha = 0.99f;
+constexpr float kMaxAlpha = 0.999f;
 constexpr float kStopTransmittance = 1e-4f;
-constexpr float kMipFilterVar = 0.3f;
+constexpr float kMipFilterVar = 0.1f;
 constexpr float kPi = 3.14159265358979323846f;
+constexpr int kMaxSbLobes = 4;
+
+// Behind-surface / free-space supervision constants (Phase 1-v8 contract)
+constexpr float kBehindDeadBlendPeak = 1.0e-4f;
+constexpr float kBehindPriorOccludedMaxT = 0.25f;
+constexpr float kBehindEvidenceMinT = 0.02f;
+constexpr float kBehindFrontSealMinScale = 0.50f;
+constexpr float kBehindPriorAbsMarginM = 0.08f;
+constexpr float kBehindPriorRelMargin = 0.05f;
+constexpr float kBehindFrontConfirmMinT = 0.50f;
+constexpr float kBehindFrontConfirmAbsTolM = 0.05f;
+constexpr float kBehindFrontConfirmRelTol = 0.03f;
+constexpr float kBehindGlassSentinel = -1.5f;
 
 struct f3 {
     float x, y, z;
@@ -264,27 +277,49 @@ __host__ __device__ __forceinline__ bool project_world_point_rs(
     const f3& X_w,
     float max_theta,
     float& u,
-    float& v) {
+    float& v,
+    float s_init = 0.0f,
+    f3* out_p_final = nullptr,
+    float* out_s = nullptr) {
     const f3 p_c0 = mul_mat3(cam.R_w2c, X_w) + make_f3(cam.t_w2c[0], cam.t_w2c[1], cam.t_w2c[2]);
     if (!cam.has_rolling_shutter) {
+        if (out_p_final) *out_p_final = p_c0;
+        if (out_s) *out_s = 0.0f;
         return project_camera_point(cam, p_c0, max_theta, u, v);
     }
 
     const f3 rs_w = make_f3(cam.rs_rot[0], cam.rs_rot[1], cam.rs_rot[2]);
     const f3 rs_d = make_f3(cam.rs_trans[0], cam.rs_trans[1], cam.rs_trans[2]);
-    float s = 0.0f;
+    float s = fminf(fmaxf(s_init, -0.5f), 0.5f);
     for (int iter = 0; iter < 4; ++iter) {
-        const f3 shifted = p_c0 - s * rs_d;
-        const f3 p_s = so3_exp_vec(s * rs_w, shifted);
+        const f3 p_s = so3_exp_vec(s * rs_w, p_c0 - s * rs_d);
         if (!project_camera_point(cam, p_s, max_theta, u, v)) {
+            if (iter == 0) {
+                // Rim points may rotate into FOV at one end of the readout window
+                bool recovered = false;
+                for (float s_try : {-0.45f, 0.45f}) {
+                    const f3 p_try = so3_exp_vec(s_try * rs_w, p_c0 - s_try * rs_d);
+                    if (project_camera_point(cam, p_try, max_theta, u, v)) {
+                        s = cam.rs_readout_rows
+                                ? ((v - 0.5f * float(cam.height)) / float(cam.height))
+                                : ((u - 0.5f * float(cam.width)) / float(cam.width));
+                        s = fminf(fmaxf(s, -0.5f), 0.5f);
+                        recovered = true;
+                        break;
+                    }
+                }
+                if (recovered) continue;
+            }
             return false;
         }
         s = cam.rs_readout_rows
                 ? ((v - 0.5f * float(cam.height)) / float(cam.height))
                 : ((u - 0.5f * float(cam.width)) / float(cam.width));
-        s = fminf(fmaxf(s, -0.65f), 0.65f);
+        s = fminf(fmaxf(s, -0.5f), 0.5f);
     }
     const f3 p_final = so3_exp_vec(s * rs_w, p_c0 - s * rs_d);
+    if (out_p_final) *out_p_final = p_final;
+    if (out_s) *out_s = s;
     return project_camera_point(cam, p_final, max_theta, u, v);
 }
 
@@ -308,7 +343,7 @@ __host__ __device__ __forceinline__ f3 unproject_pixel_dir(
         const float inv_len = rsqrtf(xn * xn + yn * yn + 1.0f);
         return {xn * inv_len, yn * inv_len, inv_len};
     }
-    const float max_theta = fisheye_max_theta(cam.dist);
+    const float max_theta = (cam.max_theta > 0.0f) ? cam.max_theta : fisheye_max_theta(cam.dist);
     float theta = fminf(theta_d, max_theta);
     for (int iter = 0; iter < 10; ++iter) {
         const float f = fisheye_theta_d(theta, cam.dist) - theta_d;
@@ -365,83 +400,13 @@ __device__ __forceinline__ float sb_softplus_deriv(float x) {
     return sigmoidf(x * kSbSoftplusBeta);
 }
 
-// Effective scales and 3D mip filter attenuation
-__device__ __forceinline__ void compute_effective_scales(
-    const CameraViewPod& cam,
-    const float log_scales[3],
-    const f3& mean_w,
-    const m3& R_g,
-    const f3& d_w,
-    bool mip_filter,
-    float s_raw[3],
-    float s_eff[3],
-    float s_inv[3],
-    float& c_mip,
-    float& v_mip) {
-    for (int k = 0; k < 3; ++k) {
-        s_raw[k] = fmaxf(expf(log_scales[k]), kMinScale);
-    }
-    if (!mip_filter) {
-        v_mip = 0.0f;
-        c_mip = 1.0f;
-        for (int k = 0; k < 3; ++k) {
-            s_eff[k] = s_raw[k];
-            s_inv[k] = fminf(1.0f / s_eff[k], kMaxInvScale);
-        }
-        return;
-    }
-
-    const f3 mc = mul_mat3(cam.R_w2c, mean_w) + make_f3(cam.t_w2c[0], cam.t_w2c[1], cam.t_w2c[2]);
-    const float r2 = dot3(mc, mc);
-    const float f_avg = fmaxf(sqrtf(fabsf(cam.fx * cam.fy)), 1.0f);
-    v_mip = kMipFilterVar * (r2 / (f_avg * f_avg));
-
-    for (int k = 0; k < 3; ++k) {
-        s_eff[k] = sqrtf(s_raw[k] * s_raw[k] + v_mip);
-        s_inv[k] = fminf(1.0f / s_eff[k], kMaxInvScale);
-    }
-
-    const f3 p_d = {
-        R_g.m[0] * d_w.x + R_g.m[3] * d_w.y + R_g.m[6] * d_w.z,
-        R_g.m[1] * d_w.x + R_g.m[4] * d_w.y + R_g.m[7] * d_w.z,
-        R_g.m[2] * d_w.x + R_g.m[5] * d_w.y + R_g.m[8] * d_w.z
-    };
-    const float s0_sq = s_raw[0] * s_raw[0];
-    const float s1_sq = s_raw[1] * s_raw[1];
-    const float s2_sq = s_raw[2] * s_raw[2];
-    const float e0_sq = s_eff[0] * s_eff[0];
-    const float e1_sq = s_eff[1] * s_eff[1];
-    const float e2_sq = s_eff[2] * s_eff[2];
-
-    const float det_raw = s0_sq * s1_sq * p_d.z * p_d.z +
-                          s0_sq * s2_sq * p_d.y * p_d.y +
-                          s1_sq * s2_sq * p_d.x * p_d.x;
-    const float det_eff = e0_sq * e1_sq * p_d.z * p_d.z +
-                          e0_sq * e2_sq * p_d.y * p_d.y +
-                          e1_sq * e2_sq * p_d.x * p_d.x;
-    c_mip = sqrtf(fmaxf(det_raw, 1e-30f) / fmaxf(det_eff, 1e-30f));
-}
-
-// Fast mip attenuation when per-splat s_raw_sq & s_eff_sq are already precomputed
-__device__ __forceinline__ float compute_mip_atten_precomp(
-    const float s_raw_sq[3],
-    const float s_eff_sq[3],
-    const f3& p_d) {
-    const float det_raw = s_raw_sq[0] * s_raw_sq[1] * p_d.z * p_d.z +
-                          s_raw_sq[0] * s_raw_sq[2] * p_d.y * p_d.y +
-                          s_raw_sq[1] * s_raw_sq[2] * p_d.x * p_d.x;
-    const float det_eff = s_eff_sq[0] * s_eff_sq[1] * p_d.z * p_d.z +
-                          s_eff_sq[0] * s_eff_sq[2] * p_d.y * p_d.y +
-                          s_eff_sq[1] * s_eff_sq[2] * p_d.x * p_d.x;
-    return sqrtf(fmaxf(det_raw, 1e-30f) / fmaxf(det_eff, 1e-30f));
-}
-
-// Compute camera-facing unit normal in OpenCV camera space (#12)
+// Compute camera-facing unit normal in OpenCV camera space (rotated into readout-line frame s)
 __device__ __forceinline__ void compute_normal_cam(
     const CameraViewPod& cam,
     const m3& R_g,
     const float log_scales[3],
-    const f3& mean_cam,
+    const f3& mean_cam_s,
+    float s_shutter,
     int& k_min,
     float& flip_sign,
     f3& n_cam) {
@@ -451,7 +416,13 @@ __device__ __forceinline__ void compute_normal_cam(
 
     const f3 n_w = {R_g.m[0 * 3 + k_min], R_g.m[1 * 3 + k_min], R_g.m[2 * 3 + k_min]};
     f3 nc = mul_mat3(cam.R_w2c, n_w);
-    if (dot3(nc, mean_cam) > 0.0f) {
+    if (cam.has_rolling_shutter && s_shutter != 0.0f) {
+        const f3 sw = make_f3(s_shutter * cam.rs_rot[0],
+                              s_shutter * cam.rs_rot[1],
+                              s_shutter * cam.rs_rot[2]);
+        nc = so3_exp_vec(sw, nc);
+    }
+    if (dot3(nc, mean_cam_s) > 0.0f) {
         flip_sign = -1.0f;
         nc = -nc;
     } else {
@@ -460,17 +431,56 @@ __device__ __forceinline__ void compute_normal_cam(
     n_cam = nc;
 }
 
-__device__ __forceinline__ float warp_reduce_sum(float val) {
-    for (int offset = 16; offset > 0; offset >>= 1) {
-        val += __shfl_down_sync(0xFFFFFFFFu, val, offset);
+__host__ __device__ __forceinline__ float free_space_mid_scale(
+    float sx, float sy, float sz) {
+    if (sx > sy) {
+        return (sy > sz) ? sy : ((sx > sz) ? sz : sx);
     }
-    return val;
+    return (sx > sz) ? sx : ((sy > sz) ? sz : sy);
+}
+
+__host__ __device__ __forceinline__ float free_space_effective_weight(
+    float depth,
+    float ray_dist,
+    float fs_lim,
+    float fs_weight,
+    float s_mid) {
+    if (!(fs_lim > 0.0f && depth > 0.0f && depth < fs_lim && fs_weight > 0.0f)) {
+        return 0.0f;
+    }
+    if (!(s_mid > 0.0f && ray_dist > 0.0f)) {
+        return fs_weight;
+    }
+    const float ang_mid = s_mid / ray_dist;
+    const float ang_t = (ang_mid - 0.015f) * (1.0f / 0.020f);
+    if (ang_t <= 0.0f) {
+        return fs_weight;
+    }
+    const float wide_gate = (ang_t >= 1.0f) ? 1.0f : ang_t;
+    const float rel_gap = (fs_lim - depth) / fs_lim;
+    const float rel_t = (rel_gap - 0.12f) * (1.0f / 0.20f);
+    if (rel_t <= 0.0f) {
+        return fs_weight;
+    }
+    const float rel_gate = (rel_t >= 1.0f) ? 1.0f : rel_t;
+    constexpr float kWideAirMaxBoost = 9.0f;
+    return fs_weight * (1.0f + kWideAirMaxBoost * wide_gate * rel_gate);
 }
 
 __device__ __forceinline__ void atomicMaxFloat(float* addr, float val) {
+    if (!(val > 0.0f) || !isfinite(val)) {
+        return;
+    }
     unsigned int* addr_u = reinterpret_cast<unsigned int*>(addr);
     unsigned int val_u = __float_as_uint(val);
-    atomicMax(addr_u, val_u);
+    unsigned int old_u = *addr_u;
+    while (val_u > old_u) {
+        const unsigned int prev = atomicCAS(addr_u, old_u, val_u);
+        if (prev == old_u) {
+            break;
+        }
+        old_u = prev;
+    }
 }
 
 } // namespace geosun::splat::raster::detail

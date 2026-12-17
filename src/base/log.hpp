@@ -40,6 +40,7 @@ void write_delivery(std::string_view message);
 
 uint64_t generation() noexcept;
 std::vector<Entry> snapshot();
+std::vector<Entry> fetch_since(uint64_t& cursor, bool& out_reset);
 void clear_history();
 
 template <typename... Args>

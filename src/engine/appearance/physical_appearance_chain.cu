@@ -3,6 +3,7 @@
 #include "engine/appearance/physical_appearance_chain.hpp"
 
 #include "base/cuda_check.hpp"
+#include "model/types.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -11,9 +12,12 @@ namespace geosun::splat {
 namespace {
 
 constexpr float kLn2 = 0.6931471805599453f;
-constexpr float kAdamBeta1 = 0.9f;
-constexpr float kAdamBeta2 = 0.999f;
-constexpr float kAdamEps = 1e-8f;
+constexpr float kAdamBeta1 = 0.7f;
+constexpr float kAdamBeta2 = 0.85f;
+constexpr float kGlareBeta1 = 0.92f;
+constexpr float kGlareBeta2 = 0.999f;
+constexpr float kExposureAdamEps = 1e-4f;
+constexpr float kGridAdamEps = 1e-6f;
 
 __device__ __forceinline__ float clampf(float x, float lo, float hi) {
   return fminf(fmaxf(x, lo), hi);
@@ -22,6 +26,133 @@ __device__ __forceinline__ float clampf(float x, float lo, float hi) {
 __device__ __forceinline__ float compute_log_depth_norm(float d_fg, float log_d_min, float inv_log_span) {
   float ld = logf(fmaxf(d_fg, 1e-4f));
   return clampf((ld - log_d_min) * inv_log_span, 0.0f, 1.0f);
+}
+
+__device__ __forceinline__ bool resolve_bilat_depth_m(
+    int x, int y, int W, int H,
+    const uint16_t* __restrict__ depth_u16,
+    int sup_w, int sup_h,
+    float d_min, float d_max,
+    const float* __restrict__ expected_depth,
+    const float* __restrict__ alpha,
+    float& out_d) {
+  if (depth_u16 && sup_w > 0 && sup_h > 0 && d_max > d_min && d_max > 0.0f) {
+    const int sx = max(0, min(sup_w - 1, int((float(x) + 0.5f) * float(sup_w) / float(W))));
+    const int sy = max(0, min(sup_h - 1, int((float(y) + 0.5f) * float(sup_h) / float(H))));
+    const uint16_t q = depth_u16[sy * sup_w + sx];
+    if (q >= 1311u) {
+      const float t = clampf((float(q) / 65535.0f - 0.02f) / 0.98f, 0.0f, 1.0f);
+      const float d = d_min + t * (d_max - d_min);
+      if (d > 1e-3f && isfinite(d)) {
+        out_d = d;
+        return true;
+      }
+    }
+  }
+  if (expected_depth && alpha) {
+    const int idx = y * W + x;
+    const float a = alpha[idx];
+    const float dr = expected_depth[idx];
+    if (a > 0.1f && dr > 0.0f && isfinite(a) && isfinite(dr)) {
+      const float rd = dr / a;
+      if (rd > 1e-3f && isfinite(rd)) {
+        out_d = rd;
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+__global__ void bilat_auto_depth_stage1_kernel(
+    int W, int H,
+    const uint16_t* __restrict__ depth_u16,
+    int sup_w, int sup_h,
+    float d_min, float d_max,
+    const float* __restrict__ expected_depth,
+    const float* __restrict__ alpha,
+    float* __restrict__ reduce_buf) {
+  __shared__ double s_cnt[256];
+  __shared__ double s_sum[256];
+  __shared__ double s_sq[256];
+
+  double l_cnt = 0.0, l_sum = 0.0, l_sq = 0.0;
+  const int hw = W * H;
+  const int stride = gridDim.x * blockDim.x;
+  for (int idx = blockIdx.x * blockDim.x + threadIdx.x; idx < hw; idx += stride) {
+    const int x = idx % W;
+    const int y = idx / W;
+    float d = 0.0f;
+    if (resolve_bilat_depth_m(
+            x, y, W, H, depth_u16, sup_w, sup_h, d_min, d_max, expected_depth, alpha, d)) {
+      const double ld = double(logf(fmaxf(d, 0.05f)));
+      l_cnt += 1.0;
+      l_sum += ld;
+      l_sq += ld * ld;
+    }
+  }
+  s_cnt[threadIdx.x] = l_cnt;
+  s_sum[threadIdx.x] = l_sum;
+  s_sq[threadIdx.x] = l_sq;
+  __syncthreads();
+
+  for (int offset = 128; offset > 0; offset >>= 1) {
+    if (threadIdx.x < offset) {
+      s_cnt[threadIdx.x] += s_cnt[threadIdx.x + offset];
+      s_sum[threadIdx.x] += s_sum[threadIdx.x + offset];
+      s_sq[threadIdx.x] += s_sq[threadIdx.x + offset];
+    }
+    __syncthreads();
+  }
+  if (threadIdx.x == 0) {
+    reduce_buf[blockIdx.x * 3 + 0] = float(s_cnt[0]);
+    reduce_buf[blockIdx.x * 3 + 1] = float(s_sum[0]);
+    reduce_buf[blockIdx.x * 3 + 2] = float(s_sq[0]);
+  }
+}
+
+__global__ void bilat_auto_depth_stage2_kernel(
+    const float* __restrict__ reduce_buf,
+    int num_blocks,
+    float* __restrict__ bounds_out) {
+  __shared__ double s_cnt[256];
+  __shared__ double s_sum[256];
+  __shared__ double s_sq[256];
+
+  double cnt = 0.0, sum = 0.0, sq = 0.0;
+  for (int i = threadIdx.x; i < num_blocks; i += blockDim.x) {
+    cnt += double(reduce_buf[i * 3 + 0]);
+    sum += double(reduce_buf[i * 3 + 1]);
+    sq += double(reduce_buf[i * 3 + 2]);
+  }
+  s_cnt[threadIdx.x] = cnt;
+  s_sum[threadIdx.x] = sum;
+  s_sq[threadIdx.x] = sq;
+  __syncthreads();
+
+  for (int offset = 128; offset > 0; offset >>= 1) {
+    if (threadIdx.x < offset) {
+      s_cnt[threadIdx.x] += s_cnt[threadIdx.x + offset];
+      s_sum[threadIdx.x] += s_sum[threadIdx.x + offset];
+      s_sq[threadIdx.x] += s_sq[threadIdx.x + offset];
+    }
+    __syncthreads();
+  }
+  if (threadIdx.x == 0) {
+    if (s_cnt[0] >= 16.0) {
+      const double mean = s_sum[0] / s_cnt[0];
+      const double var = fmax(0.0, s_sq[0] / s_cnt[0] - mean * mean);
+      const float std_dev = float(sqrt(var));
+      const float lo = float(mean) - 2.0f * std_dev;
+      const float span = fmaxf(4.0f * std_dev, 0.25f);
+      bounds_out[0] = lo;
+      bounds_out[1] = 1.0f / span;
+    } else {
+      const float lo = logf(0.5f);
+      bounds_out[0] = lo;
+      bounds_out[1] = 1.0f / (logf(20.0f) - lo);
+    }
+  }
 }
 
 __device__ __forceinline__ float sample_trilinear(
@@ -222,6 +353,11 @@ __global__ void appearance_forward_kernel(
     const float* __restrict__ color_offset_ptr,
     float log_d_min_light, float inv_log_span_light,
     float log_d_min_frame, float inv_log_span_frame,
+    const uint16_t* __restrict__ depth_u16,
+    int sup_w, int sup_h,
+    float d_min_frame, float d_max_frame,
+    const float* __restrict__ bilat_depth_bounds,
+    bool clamp_output,
     float* __restrict__ corrected_rgb,
     float* __restrict__ spatially_lit_rgb) {
   int x = blockIdx.x * blockDim.x + threadIdx.x;
@@ -248,15 +384,29 @@ __global__ void appearance_forward_kernel(
   if (light_grid || bilat_grid) {
     float d_raw = expected_depth ? expected_depth[idx] : 1.0f;
     float d_fg = fmaxf(d_raw / fmaxf(a, 1e-4f), 1e-4f);
+    float d_resolved = 0.0f;
+    const bool has_resolved = resolve_bilat_depth_m(
+        x, y, W, H, depth_u16, sup_w, sup_h, d_min_frame, d_max_frame,
+        expected_depth, alpha, d_resolved);
     if (light_grid) {
-      z_light = compute_log_depth_norm(d_fg, log_d_min_light, inv_log_span_light);
+      const float d_l = (depth_u16 && has_resolved) ? d_resolved : d_fg;
+      z_light = compute_log_depth_norm(d_l, log_d_min_light, inv_log_span_light);
       float ev_l = sample_trilinear(
           light_grid, AppearanceConfig::kLightGridX, AppearanceConfig::kLightGridY,
           AppearanceConfig::kLightGridZ, u, v, z_light);
       gain_light = exp2f(clampf(ev_l, -8.0f, 8.0f));
     }
     if (bilat_grid) {
-      z_bilat = compute_log_depth_norm(d_fg, log_d_min_frame, inv_log_span_frame);
+      if (bilat_depth_bounds) {
+        if (has_resolved) {
+          const float norm = (logf(fmaxf(d_resolved, 0.05f)) - bilat_depth_bounds[0]) * bilat_depth_bounds[1];
+          z_bilat = isfinite(norm) ? clampf(norm, 0.0f, 1.0f) : 1.0f;
+        } else {
+          z_bilat = 1.0f;
+        }
+      } else {
+        z_bilat = compute_log_depth_norm(d_fg, log_d_min_frame, inv_log_span_frame);
+      }
     }
   }
 
@@ -297,7 +447,8 @@ __global__ void appearance_forward_kernel(
     }
 
     float exp_scale = exp2f(clampf(exposure_ev + col_off[c], -8.0f, 8.0f));
-    corrected_rgb[c * hw + idx] = (lit_c + glare_c) * exp_scale;
+    const float out_raw = (lit_c + glare_c) * exp_scale;
+    corrected_rgb[c * hw + idx] = clamp_output ? clampf(out_raw, 0.0f, 1.0f) : out_raw;
   }
 }
 
@@ -316,7 +467,14 @@ __global__ void appearance_backward_kernel(
     const float* __restrict__ color_offset_ptr,
     float log_d_min_light, float inv_log_span_light,
     float log_d_min_frame, float inv_log_span_frame,
+    const uint16_t* __restrict__ depth_u16,
+    int sup_w, int sup_h,
+    float d_min_frame, float d_max_frame,
+    const float* __restrict__ bilat_depth_bounds,
+    bool clamp_output,
+    const uint8_t* __restrict__ mask_band,
     const float* __restrict__ v_corrected_rgb,
+    const float* __restrict__ v_spatially_lit_rgb,
     float* __restrict__ v_raw_rgb,
     float* __restrict__ v_alpha_accum,
     float* __restrict__ v_bg_rgb_accum,
@@ -368,8 +526,13 @@ __global__ void appearance_backward_kernel(
     if (light_grid || bilat_grid) {
       float d_raw = expected_depth ? expected_depth[idx] : 1.0f;
       float d_fg = fmaxf(d_raw / fmaxf(a, 1e-4f), 1e-4f);
+      float d_resolved = 0.0f;
+      const bool has_resolved = resolve_bilat_depth_m(
+          x, y, W, H, depth_u16, sup_w, sup_h, d_min_frame, d_max_frame,
+          expected_depth, alpha, d_resolved);
       if (light_grid) {
-        z_light = compute_log_depth_norm(d_fg, log_d_min_light, inv_log_span_light);
+        const float d_l = (depth_u16 && has_resolved) ? d_resolved : d_fg;
+        z_light = compute_log_depth_norm(d_l, log_d_min_light, inv_log_span_light);
         float ev_l = sample_trilinear(
             light_grid, AppearanceConfig::kLightGridX, AppearanceConfig::kLightGridY,
             AppearanceConfig::kLightGridZ, u, v, z_light);
@@ -377,7 +540,16 @@ __global__ void appearance_backward_kernel(
         gain_light = exp2f(ev_l_clamped);
       }
       if (bilat_grid) {
-        z_bilat = compute_log_depth_norm(d_fg, log_d_min_frame, inv_log_span_frame);
+        if (bilat_depth_bounds) {
+          if (has_resolved) {
+            const float norm = (logf(fmaxf(d_resolved, 0.05f)) - bilat_depth_bounds[0]) * bilat_depth_bounds[1];
+            z_bilat = isfinite(norm) ? clampf(norm, 0.0f, 1.0f) : 1.0f;
+          } else {
+            z_bilat = 1.0f;
+          }
+        } else {
+          z_bilat = compute_log_depth_norm(d_fg, log_d_min_frame, inv_log_span_frame);
+        }
       }
     }
 
@@ -385,6 +557,10 @@ __global__ void appearance_backward_kernel(
         bg_is_image && bg_rgb ? bg_rgb[0 * hw + idx] : bg_solid0,
         bg_is_image && bg_rgb ? bg_rgb[1 * hw + idx] : bg_solid1,
         bg_is_image && bg_rgb ? bg_rgb[2 * hw + idx] : bg_solid2};
+
+    const bool masked_out =
+        (mask_band != nullptr) &&
+        (mask_band[idx] == uint8_t(MaskBand::Ignore) || mask_band[idx] == uint8_t(MaskBand::Sky));
 
     float v_alpha_total = 0.0f;
 
@@ -421,40 +597,49 @@ __global__ void appearance_backward_kernel(
       float exp_arg = exposure_ev + col_off[c];
       float exp_scale = exp2f(clampf(exp_arg, -8.0f, 8.0f));
       float post_glare = lit_c + glare_c;
+      const float out_raw = post_glare * exp_scale;
 
-      float v_corr = v_corrected_rgb[c * hw + idx];
+      float v_corr = masked_out ? 0.0f : v_corrected_rgb[c * hw + idx];
+      float v_spat = (!masked_out && v_spatially_lit_rgb) ? v_spatially_lit_rgb[c * hw + idx] : 0.0f;
+      if (clamp_output) {
+        if ((out_raw <= 0.0f && v_corr > 0.0f) || (out_raw >= 1.0f && v_corr < 0.0f)) v_corr = 0.0f;
+        if ((out_raw <= 0.0f && v_spat > 0.0f) || (out_raw >= 1.0f && v_spat < 0.0f)) v_spat = 0.0f;
+      }
       float v_post = v_corr * exp_scale;
 
-      if (exp_arg > -8.0f && exp_arg < 8.0f) {
+      if (!masked_out && exp_arg > -8.0f && exp_arg < 8.0f) {
         float v_exp_c = v_corr * post_glare * exp_scale * kLn2;
         local_v_exp += v_exp_c;
         local_v_col[c] += v_exp_c;
       }
 
-      if (glare_grid && v_glare_grid && ((glare_raw > 0.0f) || (glare_raw >= 0.0f && v_post < 0.0f))) {
+      if (!masked_out && glare_grid && v_glare_grid &&
+          ((glare_raw > 0.0f) || (glare_raw >= 0.0f && v_post < 0.0f))) {
         v_glare_val[c] = v_post;
       }
 
-      float v_lit = v_post;
-      if (light_grid && v_light_grid && fg_c > 0.0f && ev_l_clamped > -8.0f && ev_l_clamped < 8.0f) {
-        v_ev_light_total += v_lit * fg_c * gain_tot * kLn2;
+      // Decoupled SSIM/Sobel (v_spat) is stop-grad on ALL appearance fields (master parity);
+      // it flows only through exp_scale into scene raw_rgb, alpha, and skybox.
+      const float v_lit_scene = v_post + v_spat * exp_scale;
+      if (!masked_out && light_grid && v_light_grid && fg_c > 0.0f && ev_l_clamped > -8.0f && ev_l_clamped < 8.0f) {
+        v_ev_light_total += v_post * fg_c * gain_tot * kLn2;
       }
-      if (bilat_grid && v_bilat_grid && fg_c > 0.0f && ev_b > -6.0f && ev_b < 6.0f) {
-        v_ev_bilat[c] = v_lit * fg_c * gain_tot * kLn2;
+      if (!masked_out && bilat_grid && v_bilat_grid && fg_c > 0.0f && ev_b > -6.0f && ev_b < 6.0f) {
+        v_ev_bilat[c] = v_post * fg_c * gain_tot * kLn2;
       }
 
       if (v_raw_rgb) {
-        v_raw_rgb[c * hw + idx] = v_lit * gain_tot * fg_active;
+        v_raw_rgb[c * hw + idx] = v_lit_scene * gain_tot * fg_active;
       }
 
       float bg_factor = 1.0f - fg_active * gain_tot;
-      v_alpha_total += v_lit * bg_c[c] * bg_factor * dT_da;
+      v_alpha_total += v_lit_scene * bg_c[c] * bg_factor * dT_da;
 
-      float v_bg_c = v_lit * T_bg * bg_factor;
+      float v_bg_c = v_lit_scene * T_bg * bg_factor;
       if (bg_is_image && v_bg_rgb_accum) {
-        v_bg_rgb_accum[c * hw + idx] += v_bg_c;
+        if (v_bg_c != 0.0f) v_bg_rgb_accum[c * hw + idx] += v_bg_c;
       } else if (!bg_is_image && v_bg_solid_dev) {
-        atomicAdd(&v_bg_solid_dev[c], v_bg_c);
+        if (v_bg_c != 0.0f) atomicAdd(&v_bg_solid_dev[c], v_bg_c);
       }
     }
 
@@ -636,11 +821,92 @@ __global__ void glare_reg_kernel(
   v_glare_grids[idx] += (2.0f * tv_weight / float(kArea)) * grad;
 }
 
+__device__ __forceinline__ float charbonnier_grad(float d, float eps) {
+  return d * rsqrtf(d * d + eps * eps);
+}
+
+__device__ __forceinline__ float ev_to_tv_coord(float ev) {
+  constexpr float kGainEvMin = -12.0f;
+  constexpr float kGainEvMax = 8.0f;
+  const float clamped = clampf(ev, kGainEvMin, kGainEvMax);
+  return (clamped <= 0.0f) ? (exp2f(clamped) - 1.0f) : (clamped * kLn2);
+}
+
+__device__ __forceinline__ float ev_to_tv_deriv(float ev) {
+  if (ev <= -12.0f || ev >= 8.0f) return 0.0f;
+  return (ev <= 0.0f) ? (exp2f(ev) * kLn2) : kLn2;
+}
+
+__global__ void bilateral_charbonnier_tv_reg_kernel(
+    int num_frames,
+    const float* __restrict__ bilat_grids,
+    float* __restrict__ v_bilat_grids,
+    float tv_weight,
+    float zero_prior_weight,
+    float chroma_weight) {
+  constexpr int NX = AppearanceConfig::kBilatGridX;
+  constexpr int NY = AppearanceConfig::kBilatGridY;
+  constexpr int NZ = AppearanceConfig::kBilatGridZ;
+  constexpr int kVol = NX * NY * NZ;
+  constexpr float kCharbScale = 0.015f;
+  constexpr float kEps = 0.05f;
+  constexpr float kZWeight = 0.5f;
+
+  const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+  const int total = num_frames * 3 * kVol;
+  if (idx >= total) return;
+
+  const int slice = idx / kVol;
+  const int frame = slice / 3;
+  const int rem = idx % kVol;
+  const int z = rem / (NX * NY);
+  const int yx = rem % (NX * NY);
+  const int y = yx / NX;
+  const int x = yx % NX;
+
+  const float s = (tv_weight * kCharbScale) / 3.0f;
+  const float sx = s / float(NZ * NY * (NX - 1));
+  const float sy = s / float(NZ * (NY - 1) * NX);
+  const float sz = (s * kZWeight) / float((NZ - 1) * NY * NX);
+  const float s0 = (s * (zero_prior_weight / kCharbScale)) / float(kVol);
+
+  const float* g = bilat_grids + slice * kVol;
+  const float raw_val = g[rem];
+  const float val = ev_to_tv_coord(raw_val);
+  float g_acc = 0.0f;
+  if (x + 1 < NX) g_acc += charbonnier_grad(val - ev_to_tv_coord(g[(z * NY + y) * NX + (x + 1)]), kEps) * sx;
+  if (x > 0) g_acc += charbonnier_grad(val - ev_to_tv_coord(g[(z * NY + y) * NX + (x - 1)]), kEps) * sx;
+  if (y + 1 < NY) g_acc += charbonnier_grad(val - ev_to_tv_coord(g[(z * NY + (y + 1)) * NX + x]), kEps) * sy;
+  if (y > 0) g_acc += charbonnier_grad(val - ev_to_tv_coord(g[(z * NY + (y - 1)) * NX + x]), kEps) * sy;
+  if (z + 1 < NZ) g_acc += charbonnier_grad(val - ev_to_tv_coord(g[((z + 1) * NY + y) * NX + x]), kEps) * sz;
+  if (z > 0) g_acc += charbonnier_grad(val - ev_to_tv_coord(g[((z - 1) * NY + y) * NX + x]), kEps) * sz;
+  if (s0 > 0.0f) g_acc += charbonnier_grad(val, kEps) * s0;
+
+  float total_grad = g_acc * ev_to_tv_deriv(raw_val);
+  if (chroma_weight > 0.0f) {
+    const int ch = slice % 3;
+    const float* fb = bilat_grids + size_t(frame) * AppearanceConfig::kBilatGridSliceSize;
+    const float r = fb[0 * kVol + rem];
+    const float gv = fb[1 * kVol + rem];
+    const float b = fb[2 * kVol + rem];
+    const float mean_c = (r + gv + b) * (1.0f / 3.0f);
+    const float dr = charbonnier_grad(r - mean_c, kEps);
+    const float dg = charbonnier_grad(gv - mean_c, kEps);
+    const float db = charbonnier_grad(b - mean_c, kEps);
+    const float dm = (dr + dg + db) * (1.0f / 3.0f);
+    const float dc = (ch == 0) ? dr : ((ch == 1) ? dg : db);
+    const float s_chroma = (chroma_weight / 3.0f) / float(kVol);
+    total_grad += s_chroma * (dc - dm);
+  }
+  v_bilat_grids[idx] += total_grad;
+}
+
 __global__ void bilateral_smooth_reg_kernel(
     int num_frames,
     const float* __restrict__ bilat_grids,
     float* __restrict__ v_bilat_grids,
-    float smooth_weight) {
+    float smooth_weight,
+    float zero_prior_weight) {
   constexpr int NX = AppearanceConfig::kBilatGridX;
   constexpr int NY = AppearanceConfig::kBilatGridY;
   constexpr int NZ = AppearanceConfig::kBilatGridZ;
@@ -667,30 +933,34 @@ __global__ void bilateral_smooth_reg_kernel(
   if (z + 1 < NZ) grad += (val - g[((z + 1) * NY + y) * NX + x]);
   if (z > 0) grad += (val - g[((z - 1) * NY + y) * NX + x]);
 
-  v_bilat_grids[idx] += (2.0f * smooth_weight / float(kVol)) * grad;
+  const float g_smooth = (2.0f * smooth_weight / float(kVol)) * grad;
+  const float g_zero = (2.0f * zero_prior_weight / float(kVol)) * val;
+  v_bilat_grids[idx] += g_smooth + g_zero;
 }
 
 __global__ void adam_update_kernel(
     int n, float* __restrict__ params, const float* __restrict__ grads,
     float* __restrict__ m, float* __restrict__ v,
-    float lr, float bc1, float bc2, float clamp_lo, float clamp_hi) {
+    float lr, float beta1, float beta2, float eps,
+    float bc1, float bc2, float clamp_lo, float clamp_hi) {
   int idx = blockIdx.x * blockDim.x + threadIdx.x;
   if (idx >= n) return;
   float g = grads[idx];
-  float mi = kAdamBeta1 * m[idx] + (1.0f - kAdamBeta1) * g;
-  float vi = kAdamBeta2 * v[idx] + (1.0f - kAdamBeta2) * g * g;
+  float mi = beta1 * m[idx] + (1.0f - beta1) * g;
+  float vi = beta2 * v[idx] + (1.0f - beta2) * g * g;
   m[idx] = mi;
   v[idx] = vi;
   float m_hat = mi / bc1;
   float v_hat = vi / bc2;
-  float p = params[idx] - lr * m_hat / (sqrtf(v_hat) + kAdamEps);
+  float p = params[idx] - lr * m_hat / (sqrtf(v_hat) + eps);
   params[idx] = clampf(p, clamp_lo, clamp_hi);
 }
 
 __global__ void adam_prox_glare_kernel(
     int n, float* __restrict__ params, const float* __restrict__ grads,
     float* __restrict__ m, float* __restrict__ v,
-    float lr, float bc1, float bc2, float l1_weight, float tau) {
+    float lr, float beta1, float beta2, float eps,
+    float bc1, float bc2, float l1_weight, float tau, float glare_max_val) {
   int idx = blockIdx.x * blockDim.x + threadIdx.x;
   if (idx >= n) return;
   constexpr float kInvGlareCells = 1.0f / float(AppearanceConfig::kGlareGridSize);
@@ -701,15 +971,15 @@ __global__ void adam_prox_glare_kernel(
   if (l1_weight > 0.0f) {
     g += (l1_weight * kInvGlareCells) / (1.0f + p_cur / fmaxf(tau, 1e-4f));
   }
-  float mi = kAdamBeta1 * m[idx] + (1.0f - kAdamBeta1) * g;
-  float vi = kAdamBeta2 * v[idx] + (1.0f - kAdamBeta2) * g * g;
+  float mi = beta1 * m[idx] + (1.0f - beta1) * g;
+  float vi = beta2 * v[idx] + (1.0f - beta2) * g * g;
   m[idx] = mi;
   v[idx] = vi;
   float m_hat = mi / bc1;
   float v_hat = vi / bc2;
 
-  float p_new = p_cur - lr * m_hat / (sqrtf(v_hat) + kAdamEps);
-  params[idx] = clampf(p_new, 0.0f, 4.0f);
+  float p_new = p_cur - lr * m_hat / (sqrtf(v_hat) + eps);
+  params[idx] = clampf(p_new, 0.0f, glare_max_val);
 }
 
 __global__ void zero_mean_frames_kernel(
@@ -809,6 +1079,42 @@ __global__ void zero_mean_bilateral_slices_kernel(int num_slices, float* __restr
   }
 }
 
+__global__ void anchor_mid_depth_light_grid_kernel(
+    int num_lenses,
+    float light_ev_clamp,
+    float* __restrict__ light_grids) {
+  constexpr int kPlane = AppearanceConfig::kLightGridX * AppearanceConfig::kLightGridY;
+  constexpr int kVol = kPlane * AppearanceConfig::kLightGridZ;
+  constexpr int kZLo = AppearanceConfig::kLightGridZ / 4;
+  constexpr int kZHi = (AppearanceConfig::kLightGridZ / 2 > kZLo + 1) ? (AppearanceConfig::kLightGridZ / 2) : (kZLo + 1);
+  constexpr int kBandCount = (kZHi - kZLo) * kPlane;
+
+  const int lens = blockIdx.x;
+  if (lens >= num_lenses) return;
+
+  __shared__ float s_sum[256];
+  float* ptr = light_grids + size_t(lens) * size_t(kVol);
+
+  float local = 0.0f;
+  for (int k = threadIdx.x; k < kBandCount; k += blockDim.x) {
+    local += ptr[kZLo * kPlane + k];
+  }
+  s_sum[threadIdx.x] = local;
+  __syncthreads();
+
+  for (int stride = 128; stride > 0; stride >>= 1) {
+    if (threadIdx.x < stride) {
+      s_sum[threadIdx.x] += s_sum[threadIdx.x + stride];
+    }
+    __syncthreads();
+  }
+  const float mean = s_sum[0] / float(kBandCount);
+
+  for (int i = threadIdx.x; i < kVol; i += blockDim.x) {
+    ptr[i] = clampf(ptr[i] - mean, -light_ev_clamp, light_ev_clamp);
+  }
+}
+
 }  // namespace
 
 void PhysicalAppearanceChain::init(
@@ -821,8 +1127,12 @@ void PhysicalAppearanceChain::init(
   num_frames_ = std::max(num_frames, 1);
   num_lenses_ = std::max(num_lenses, 1);
   adam_step_ = 0;
+  bilat_global_step_ = 0;
+  glare_global_step_ = 0;
   frame_steps_.assign(size_t(num_frames_), 0);
+  bilat_steps_.assign(size_t(num_frames_), 0);
   lens_steps_.assign(size_t(num_lenses_), 0);
+  glare_steps_.assign(size_t(num_lenses_), 0);
 
   std::vector<uint8_t> h_mask(size_t(num_frames_), 1);
   if (train_frame_mask != nullptr && !train_frame_mask->empty()) {
@@ -877,6 +1187,9 @@ void PhysicalAppearanceChain::init(
   v_exp_.zero(stream);
   m_col_.zero(stream);
   v_col_.zero(stream);
+
+  bilat_depth_reduce_.resize(128 * 3, stream);
+  bilat_depth_bounds_.resize(2, stream);
 
   zero_grads(stream);
 }
@@ -949,6 +1262,20 @@ void PhysicalAppearanceChain::forward(
                                ? (glare_grids_.data() + size_t(l) * AppearanceConfig::kGlareGridSize)
                                : nullptr;
 
+  const float* bilat_bounds_ptr = nullptr;
+  if (cfg_.auto_lr && bilat_ptr != nullptr) {
+    constexpr int kRedBlocks = 128;
+    bilat_depth_reduce_.resize(kRedBlocks * 3, stream);
+    bilat_depth_bounds_.resize(2, stream);
+    bilat_auto_depth_stage1_kernel<<<kRedBlocks, 256, 0, stream>>>(
+        in.width, in.height,
+        in.depth_u16, in.sup_width, in.sup_height, in.depth_min_m, in.depth_max_m,
+        in.expected_depth, in.alpha, bilat_depth_reduce_.data());
+    bilat_auto_depth_stage2_kernel<<<1, 256, 0, stream>>>(
+        bilat_depth_reduce_.data(), kRedBlocks, bilat_depth_bounds_.data());
+    bilat_bounds_ptr = bilat_depth_bounds_.data();
+  }
+
   dim3 block(16, 16);
   dim3 grid((in.width + 15) / 16, (in.height + 15) / 16);
   appearance_forward_kernel<<<grid, block, 0, stream>>>(
@@ -958,6 +1285,8 @@ void PhysicalAppearanceChain::forward(
       light_ptr, bilat_ptr, glare_ptr,
       exposure_ev_.data() + f, color_offset_.data() + size_t(f) * 3,
       log_d_min_l, inv_span_l, log_d_min_f, inv_span_f,
+      in.depth_u16, in.sup_width, in.sup_height, in.depth_min_m, in.depth_max_m, bilat_bounds_ptr,
+      cfg_.clamp_output,
       out.corrected_rgb, out.spatially_lit_rgb);
   GSPLAT_CUDA_CHECK(cudaGetLastError());
 }
@@ -970,8 +1299,25 @@ void PhysicalAppearanceChain::backward(
 
   if (!cfg_.enabled) {
     if (out.v_raw_rgb) {
-      const size_t bytes = size_t(3) * size_t(in.width) * size_t(in.height) * sizeof(float);
+      const size_t n = size_t(3) * size_t(in.width) * size_t(in.height);
+      const size_t bytes = n * sizeof(float);
       GSPLAT_CUDA_CHECK(cudaMemcpyAsync(out.v_raw_rgb, in.v_corrected_rgb, bytes, cudaMemcpyDeviceToDevice, stream));
+      if (in.v_spatially_lit_rgb) {
+        // Fallback elementwise add via simple launch if decoupled grad passed when appearance disabled
+        appearance_backward_kernel<<<dim3((in.width + 15) / 16, (in.height + 15) / 16), dim3(16, 16), 0, stream>>>(
+            in.width, in.height,
+            in.raw_rgb, in.alpha, in.expected_depth,
+            in.bg_rgb, in.bg_is_image, in.bg_solid[0], in.bg_solid[1], in.bg_solid[2],
+            nullptr, nullptr, nullptr,
+            nullptr, nullptr,
+            0.0f, 1.0f, 0.0f, 1.0f,
+            nullptr, 0, 0, 0.0f, 0.0f, nullptr,
+            false,
+            in.mask_band,
+            in.v_corrected_rgb, in.v_spatially_lit_rgb,
+            out.v_raw_rgb, nullptr, nullptr, nullptr,
+            nullptr, nullptr, nullptr, nullptr, nullptr);
+      }
     }
     return;
   }
@@ -1005,6 +1351,11 @@ void PhysicalAppearanceChain::backward(
                            ? (v_glare_grids_.data() + size_t(l) * AppearanceConfig::kGlareGridSize)
                            : nullptr;
 
+  const float* bilat_bounds_ptr =
+      (cfg_.auto_lr && bilat_ptr != nullptr && bilat_depth_bounds_.size() >= 2)
+          ? bilat_depth_bounds_.data()
+          : nullptr;
+
   dim3 block(16, 16);
   dim3 grid((in.width + 15) / 16, (in.height + 15) / 16);
   appearance_backward_kernel<<<grid, block, 0, stream>>>(
@@ -1014,7 +1365,11 @@ void PhysicalAppearanceChain::backward(
       light_ptr, bilat_ptr, glare_ptr,
       exposure_ev_.data() + f, color_offset_.data() + size_t(f) * 3,
       log_d_min_l, inv_span_l, log_d_min_f, inv_span_f,
+      in.depth_u16, in.sup_width, in.sup_height, in.depth_min_m, in.depth_max_m, bilat_bounds_ptr,
+      cfg_.clamp_output,
+      in.mask_band,
       in.v_corrected_rgb,
+      in.v_spatially_lit_rgb,
       out.v_raw_rgb, out.v_alpha_accum, out.v_bg_rgb_accum, out.v_bg_solid_dev,
       v_light_ptr, v_bilat_ptr, v_glare_ptr,
       v_exposure_ev_.data() + f,
@@ -1063,17 +1418,31 @@ void PhysicalAppearanceChain::accumulate_regularizers(
     GSPLAT_CUDA_CHECK(cudaGetLastError());
   }
 
-  if (iter >= cfg_.grid_start_iter && cfg_.bilateral_smooth_weight > 0.0f) {
-    if (active_frame >= 0 && active_frame < num_frames_) {
+  if (iter >= cfg_.grid_start_iter &&
+      (cfg_.bilateral_smooth_weight > 0.0f || cfg_.bilateral_zero_prior_weight > 0.0f ||
+       (cfg_.auto_lr && (cfg_.bilateral_tv_weight > 0.0f || cfg_.bilateral_chroma_weight > 0.0f)))) {
+    if (cfg_.auto_lr) {
+      if (active_frame >= 0 && active_frame < num_frames_) {
+        const size_t b_off = size_t(active_frame) * AppearanceConfig::kBilatGridSliceSize;
+        bilateral_charbonnier_tv_reg_kernel<<<(AppearanceConfig::kBilatGridSliceSize + 255) / 256, 256, 0, stream>>>(
+            1, bilateral_grids_.data() + b_off, v_bilateral_grids_.data() + b_off,
+            cfg_.bilateral_tv_weight, cfg_.bilateral_zero_prior_weight, cfg_.bilateral_chroma_weight);
+      } else {
+        int total_bilat = num_frames_ * AppearanceConfig::kBilatGridSliceSize;
+        bilateral_charbonnier_tv_reg_kernel<<<(total_bilat + 255) / 256, 256, 0, stream>>>(
+            num_frames_, bilateral_grids_.data(), v_bilateral_grids_.data(),
+            cfg_.bilateral_tv_weight, cfg_.bilateral_zero_prior_weight, cfg_.bilateral_chroma_weight);
+      }
+    } else if (active_frame >= 0 && active_frame < num_frames_) {
       const size_t b_off = size_t(active_frame) * AppearanceConfig::kBilatGridSliceSize;
       bilateral_smooth_reg_kernel<<<(AppearanceConfig::kBilatGridSliceSize + 255) / 256, 256, 0, stream>>>(
           1, bilateral_grids_.data() + b_off, v_bilateral_grids_.data() + b_off,
-          cfg_.bilateral_smooth_weight);
+          cfg_.bilateral_smooth_weight, cfg_.bilateral_zero_prior_weight);
     } else {
       int total_bilat = num_frames_ * AppearanceConfig::kBilatGridSliceSize;
       bilateral_smooth_reg_kernel<<<(total_bilat + 255) / 256, 256, 0, stream>>>(
           num_frames_, bilateral_grids_.data(), v_bilateral_grids_.data(),
-          cfg_.bilateral_smooth_weight);
+          cfg_.bilateral_smooth_weight, cfg_.bilateral_zero_prior_weight);
     }
     GSPLAT_CUDA_CHECK(cudaGetLastError());
   }
@@ -1085,6 +1454,12 @@ void PhysicalAppearanceChain::step(
 
   accumulate_regularizers(iter, stream, active_frame, active_lens);
 
+  float lr_exp = lr;
+  float lr_light = lr;
+  float lr_bilat = lr;
+  float lr_glare = lr * cfg_.glare_lr_scale;
+
+  // Compute component step counters first so glare warmup can track per-camera steps.
   int step_lens = 1;
   if (active_lens >= 0 && active_lens < num_lenses_) {
     step_lens = ++lens_steps_[size_t(active_lens)];
@@ -1103,74 +1478,151 @@ void PhysicalAppearanceChain::step(
   const float bc1_f = 1.0f - std::pow(kAdamBeta1, float(step_frame));
   const float bc2_f = 1.0f - std::pow(kAdamBeta2, float(step_frame));
 
+  const bool run_bilat = (iter >= cfg_.grid_start_iter);
+  const bool run_glare = (iter >= cfg_.glare_start_iter);
+
+  int step_bilat = 1;
+  if (run_bilat) {
+    if (active_frame >= 0 && active_frame < num_frames_) {
+      step_bilat = ++bilat_steps_[size_t(active_frame)];
+    } else {
+      step_bilat = ++bilat_global_step_;
+    }
+  }
+  const float bc1_b = 1.0f - std::pow(kAdamBeta1, float(std::max(1, step_bilat)));
+  const float bc2_b = 1.0f - std::pow(kAdamBeta2, float(std::max(1, step_bilat)));
+
+  int step_glare = 1;
+  if (run_glare) {
+    if (active_lens >= 0 && active_lens < num_lenses_) {
+      step_glare = ++glare_steps_[size_t(active_lens)];
+    } else {
+      step_glare = ++glare_global_step_;
+    }
+  }
+  const float bc1_g = 1.0f - std::pow(kGlareBeta1, float(std::max(1, step_glare)));
+  const float bc2_g = 1.0f - std::pow(kGlareBeta2, float(std::max(1, step_glare)));
+
+  if (cfg_.auto_lr) {
+    const int total = std::max(cfg_.total_iterations, 1);
+    const float n_train = float(std::max(cfg_.num_train_views, 1));
+    const float lr_scale = (cfg_.reference_lr > 0.0f) ? (lr / cfg_.reference_lr) : 1.0f;
+
+    const float v_est_exp = std::max(8.0f, float(total) / n_train);
+    const float base_exp = std::clamp(0.15f * (50.0f / v_est_exp), 0.02f, 0.25f) * lr_scale;
+    const float t_exp = std::clamp(float(iter) / float(total), 0.0f, 1.0f);
+    lr_exp = base_exp * std::pow(0.05f, t_exp);
+
+    const float base_light = std::clamp(0.04f * float(num_lenses_), 0.05f, 0.20f) * lr_scale;
+    lr_light = base_light * std::pow(0.05f, t_exp);
+
+    const int bilat_sched = std::max(1, total - cfg_.grid_start_iter);
+    const float v_est_bilat = std::max(8.0f, float(bilat_sched) / n_train);
+    const float base_bilat = std::clamp(0.15f * (50.0f / v_est_bilat), 0.02f, 0.20f) * lr_scale;
+    const float t_bilat = std::clamp(float(std::max(0, iter - cfg_.grid_start_iter)) / float(bilat_sched), 0.0f, 1.0f);
+    lr_bilat = base_bilat * std::pow(0.05f, t_bilat);
+
+    const int glare_sched = std::max(1, total - cfg_.glare_start_iter);
+    const int gap_per_cam = std::max(1, (cfg_.grid_start_iter - cfg_.glare_start_iter) / std::max(1, num_lenses_));
+    const int glare_warmup = std::clamp(gap_per_cam / 3, 4, 15);
+    const float glare_warm = std::min(1.0f, float(std::max(1, step_glare)) / float(glare_warmup));
+    const float base_glare = std::clamp(0.025f * float(num_lenses_), 0.04f, 0.10f) * lr_scale;
+    const float t_glare = std::clamp(float(std::max(0, iter - cfg_.glare_start_iter)) / float(glare_sched), 0.0f, 1.0f);
+    lr_glare = base_glare * glare_warm * std::pow(0.05f, t_glare);
+  } else if (cfg_.total_iterations > 0) {
+    const int total = std::max(cfg_.total_iterations, 1);
+    const float t = std::clamp(float(iter) / float(total), 0.0f, 1.0f);
+    const int warmup = std::min(500, std::max(1, total / 10));
+    const float warm = (iter < warmup) ? std::max(float(iter + 1) / float(warmup), 0.05f) : 1.0f;
+    lr_exp = lr * warm * std::pow(0.05f, t);
+    lr_light = lr * warm * std::pow(0.05f, t);
+    lr_bilat = lr * warm * std::pow(0.05f, t);
+    lr_glare = lr_light * cfg_.glare_lr_scale;
+  }
+
+  const float lclamp = cfg_.light_ev_clamp;
   if (active_lens >= 0 && active_lens < num_lenses_) {
     const size_t l_off = size_t(active_lens) * AppearanceConfig::kLightGridSize;
     constexpr int nl = AppearanceConfig::kLightGridSize;
     adam_update_kernel<<<(nl + 255) / 256, 256, 0, stream>>>(
         nl, light_grids_.data() + l_off, v_light_grids_.data() + l_off,
         m_light_.data() + l_off, v_light_.data() + l_off,
-        lr, bc1_l, bc2_l, -8.0f, 8.0f);
-    if (iter >= cfg_.glare_start_iter) {
+        lr_light, kAdamBeta1, kAdamBeta2, kGridAdamEps, bc1_l, bc2_l, -lclamp, lclamp);
+    if (run_glare) {
       const size_t g_off = size_t(active_lens) * AppearanceConfig::kGlareGridSize;
       constexpr int ng = AppearanceConfig::kGlareGridSize;
       adam_prox_glare_kernel<<<(ng + 255) / 256, 256, 0, stream>>>(
           ng, glare_grids_.data() + g_off, v_glare_grids_.data() + g_off,
           m_glare_.data() + g_off, v_glare_.data() + g_off,
-          lr, bc1_l, bc2_l, cfg_.glare_l1, cfg_.glare_tau);
+          lr_glare, kGlareBeta1, kGlareBeta2, kGridAdamEps, bc1_g, bc2_g,
+          cfg_.glare_l1, cfg_.glare_tau, cfg_.glare_max_val);
     }
   } else {
     int nl = int(light_grids_.size());
     adam_update_kernel<<<(nl + 255) / 256, 256, 0, stream>>>(
         nl, light_grids_.data(), v_light_grids_.data(), m_light_.data(), v_light_.data(),
-        lr, bc1_l, bc2_l, -8.0f, 8.0f);
-    if (iter >= cfg_.glare_start_iter) {
+        lr_light, kAdamBeta1, kAdamBeta2, kGridAdamEps, bc1_l, bc2_l, -lclamp, lclamp);
+    if (run_glare) {
       int ng = int(glare_grids_.size());
       adam_prox_glare_kernel<<<(ng + 255) / 256, 256, 0, stream>>>(
           ng, glare_grids_.data(), v_glare_grids_.data(), m_glare_.data(), v_glare_.data(),
-          lr, bc1_l, bc2_l, cfg_.glare_l1, cfg_.glare_tau);
+          lr_glare, kGlareBeta1, kGlareBeta2, kGridAdamEps, bc1_g, bc2_g,
+          cfg_.glare_l1, cfg_.glare_tau, cfg_.glare_max_val);
     }
   }
 
+  const float bclamp = cfg_.bilateral_ev_clamp;
+  const float lr_col = cfg_.auto_lr ? (lr_exp * 0.25f) : lr_exp;
+  const float col_clamp = cfg_.auto_lr ? 0.5f : 4.0f;
   if (active_frame >= 0 && active_frame < num_frames_) {
-    if (iter >= cfg_.grid_start_iter) {
+    if (run_bilat) {
       const size_t b_off = size_t(active_frame) * AppearanceConfig::kBilatGridSliceSize;
       constexpr int nb = AppearanceConfig::kBilatGridSliceSize;
       adam_update_kernel<<<(nb + 255) / 256, 256, 0, stream>>>(
           nb, bilateral_grids_.data() + b_off, v_bilateral_grids_.data() + b_off,
           m_bilat_.data() + b_off, v_bilat_.data() + b_off,
-          lr, bc1_f, bc2_f, -6.0f, 6.0f);
+          lr_bilat, kAdamBeta1, kAdamBeta2, kGridAdamEps, bc1_b, bc2_b, -bclamp, bclamp);
     }
     adam_update_kernel<<<1, 1, 0, stream>>>(
         1, exposure_ev_.data() + active_frame, v_exposure_ev_.data() + active_frame,
         m_exp_.data() + active_frame, v_exp_.data() + active_frame,
-        lr, bc1_f, bc2_f, -6.0f, 6.0f);
+        lr_exp, kAdamBeta1, kAdamBeta2, kExposureAdamEps, bc1_f, bc2_f, -6.0f, 6.0f);
     const size_t c_off = size_t(active_frame) * 3;
     adam_update_kernel<<<1, 3, 0, stream>>>(
         3, color_offset_.data() + c_off, v_color_offset_.data() + c_off,
         m_col_.data() + c_off, v_col_.data() + c_off,
-        lr, bc1_f, bc2_f, -4.0f, 4.0f);
+        lr_col, kAdamBeta1, kAdamBeta2, kExposureAdamEps, bc1_f, bc2_f, -col_clamp, col_clamp);
   } else {
-    if (iter >= cfg_.grid_start_iter) {
+    if (run_bilat) {
       int nb = int(bilateral_grids_.size());
       adam_update_kernel<<<(nb + 255) / 256, 256, 0, stream>>>(
           nb, bilateral_grids_.data(), v_bilateral_grids_.data(), m_bilat_.data(), v_bilat_.data(),
-          lr, bc1_f, bc2_f, -6.0f, 6.0f);
+          lr_bilat, kAdamBeta1, kAdamBeta2, kGridAdamEps, bc1_b, bc2_b, -bclamp, bclamp);
     }
     int ne = int(exposure_ev_.size());
     adam_update_kernel<<<(ne + 255) / 256, 256, 0, stream>>>(
         ne, exposure_ev_.data(), v_exposure_ev_.data(), m_exp_.data(), v_exp_.data(),
-        lr, bc1_f, bc2_f, -6.0f, 6.0f);
+        lr_exp, kAdamBeta1, kAdamBeta2, kExposureAdamEps, bc1_f, bc2_f, -6.0f, 6.0f);
     int nc = int(color_offset_.size());
     adam_update_kernel<<<(nc + 255) / 256, 256, 0, stream>>>(
         nc, color_offset_.data(), v_color_offset_.data(), m_col_.data(), v_col_.data(),
-        lr, bc1_f, bc2_f, -4.0f, 4.0f);
+        lr_col, kAdamBeta1, kAdamBeta2, kExposureAdamEps, bc1_f, bc2_f, -col_clamp, col_clamp);
   }
   GSPLAT_CUDA_CHECK(cudaGetLastError());
 
-  apply_gauge_projections(stream, active_frame);
+  apply_gauge_projections(stream, active_frame, active_lens);
 }
 
-void PhysicalAppearanceChain::apply_gauge_projections(cudaStream_t stream, int active_frame) {
+void PhysicalAppearanceChain::apply_gauge_projections(
+    cudaStream_t stream, int active_frame, int active_lens) {
+  if (active_lens >= 0 && active_lens < num_lenses_) {
+    const size_t l_off = size_t(active_lens) * AppearanceConfig::kLightGridSize;
+    anchor_mid_depth_light_grid_kernel<<<1, 256, 0, stream>>>(
+        1, cfg_.light_ev_clamp, light_grids_.data() + l_off);
+  } else if (num_lenses_ > 0) {
+    anchor_mid_depth_light_grid_kernel<<<num_lenses_, 256, 0, stream>>>(
+        num_lenses_, cfg_.light_ev_clamp, light_grids_.data());
+  }
   zero_mean_frames_kernel<<<1, 256, 0, stream>>>(
       num_frames_, train_frame_mask_.data(), exposure_ev_.data(), color_offset_.data());
   if (active_frame >= 0 && active_frame < num_frames_) {

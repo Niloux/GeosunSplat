@@ -408,7 +408,7 @@ struct FramePrefetcher::Impl {
   struct PreparedCpuItem {
     uint32_t frame_idx = 0;
     std::shared_ptr<const std::vector<uint8_t>> jpeg_bytes;
-    DecodedPackCpu pack;
+    std::shared_ptr<const DecodedPackCpu> pack;
     bool ok = false;
     std::string error;
   };
@@ -425,9 +425,10 @@ struct FramePrefetcher::Impl {
   cudaStream_t eval_consumer_stream = nullptr;
   bool eval_slot_in_use = false;
 
-  // Bounded RAM JPEG blob cache.
+  // Bounded RAM JPEG & decoded supervision pack cache.
   std::mutex cache_mutex;
   std::unordered_map<uint32_t, std::shared_ptr<const std::vector<uint8_t>>> jpeg_cache;
+  std::unordered_map<uint32_t, std::shared_ptr<const DecodedPackCpu>> pack_cache;
   std::atomic<size_t> cached_bytes{0};
 
   // Worker pool for background disk + zlib + byte-unshuffle preparation,
@@ -498,6 +499,7 @@ struct FramePrefetcher::Impl {
     {
       std::lock_guard<std::mutex> lk(cache_mutex);
       jpeg_cache.clear();
+      pack_cache.clear();
       cached_bytes.store(0);
     }
   }
@@ -533,6 +535,43 @@ struct FramePrefetcher::Impl {
     return true;
   }
 
+  static size_t decoded_pack_bytes(const DecodedPackCpu& p) noexcept {
+    return p.mask_packed.size() + p.depth_u16.size() * sizeof(uint16_t) +
+           p.normal_oct16.size() * sizeof(uint16_t);
+  }
+
+  bool load_pack_cached(uint32_t frame_idx,
+                        std::shared_ptr<const DecodedPackCpu>& out_pack,
+                        std::vector<uint8_t>& inflate_scratch,
+                        std::string& out_error) {
+    {
+      std::lock_guard<std::mutex> lk(cache_mutex);
+      if (auto it = pack_cache.find(frame_idx); it != pack_cache.end()) {
+        out_pack = it->second;
+        return true;
+      }
+    }
+
+    const auto& meta = frames[frame_idx];
+    auto decoded = std::make_shared<DecodedPackCpu>();
+    if (!decode_supervision_chunk(pack_file, meta.pack_offset, meta.pack_bytes,
+                                  meta.image_id, *decoded, inflate_scratch, out_error)) {
+      return false;
+    }
+
+    const size_t byte_len = decoded_pack_bytes(*decoded);
+    if (byte_len <= options.ram_cache_bytes) {
+      std::lock_guard<std::mutex> lk(cache_mutex);
+      if (!pack_cache.contains(frame_idx) &&
+          cached_bytes.load() + byte_len <= options.ram_cache_bytes) {
+        cached_bytes.fetch_add(byte_len);
+        pack_cache.emplace(frame_idx, decoded);
+      }
+    }
+    out_pack = std::move(decoded);
+    return true;
+  }
+
   void prepare_cpu_item(uint32_t frame_idx,
                         PreparedCpuItem& item,
                         std::vector<uint8_t>& inflate_scratch) {
@@ -542,13 +581,11 @@ struct FramePrefetcher::Impl {
       item.error = "Frame index out of range";
       return;
     }
-    const auto& meta = frames[frame_idx];
     if (!load_jpeg_cached(frame_idx, item.jpeg_bytes, item.error)) {
       item.ok = false;
       return;
     }
-    if (!decode_supervision_chunk(pack_file, meta.pack_offset, meta.pack_bytes,
-                                  meta.image_id, item.pack, inflate_scratch, item.error)) {
+    if (!load_pack_cached(frame_idx, item.pack, inflate_scratch, item.error)) {
       item.ok = false;
       return;
     }
@@ -617,10 +654,13 @@ struct FramePrefetcher::Impl {
     const uint16_t* depth_ptr = nullptr;
     const uint16_t* normal_ptr = nullptr;
 
-    if (item.pack.has_mask && !item.pack.mask_packed.empty()) {
-      slot.h_mask_packed.resize(item.pack.mask_packed.size());
-      std::memcpy(slot.h_mask_packed.data(), item.pack.mask_packed.data(),
-                  item.pack.mask_packed.size());
+    const DecodedPackCpu empty_pack{};
+    const DecodedPackCpu& pack = (item.pack != nullptr) ? *item.pack : empty_pack;
+
+    if (pack.has_mask && !pack.mask_packed.empty()) {
+      slot.h_mask_packed.resize(pack.mask_packed.size());
+      std::memcpy(slot.h_mask_packed.data(), pack.mask_packed.data(),
+                  pack.mask_packed.size());
       slot.d_mask_packed.resize(slot.h_mask_packed.size(), slot.stream);
       GSPLAT_CUDA_CHECK(cudaMemcpyAsync(
           slot.d_mask_packed.data(), slot.h_mask_packed.data(),
@@ -628,15 +668,15 @@ struct FramePrefetcher::Impl {
 
       slot.d_mask_band.resize(static_cast<size_t>(dst_w) * dst_h, slot.stream);
       launch_downsample_mask_2bit_priority(
-          slot.d_mask_packed.data(), item.pack.mask_w, item.pack.mask_h,
+          slot.d_mask_packed.data(), pack.mask_w, pack.mask_h,
           slot.d_mask_band.data(), dst_w, dst_h, slot.stream);
       mask_ptr = slot.d_mask_band.data();
     }
 
-    if (item.pack.has_depth && !item.pack.depth_u16.empty()) {
-      slot.h_depth_u16.resize(item.pack.depth_u16.size());
-      std::memcpy(slot.h_depth_u16.data(), item.pack.depth_u16.data(),
-                  item.pack.depth_u16.size() * sizeof(uint16_t));
+    if (pack.has_depth && !pack.depth_u16.empty()) {
+      slot.h_depth_u16.resize(pack.depth_u16.size());
+      std::memcpy(slot.h_depth_u16.data(), pack.depth_u16.data(),
+                  pack.depth_u16.size() * sizeof(uint16_t));
       slot.d_depth_u16.resize(slot.h_depth_u16.size(), slot.stream);
       GSPLAT_CUDA_CHECK(cudaMemcpyAsync(
           slot.d_depth_u16.data(), slot.h_depth_u16.data(),
@@ -644,10 +684,10 @@ struct FramePrefetcher::Impl {
       depth_ptr = slot.d_depth_u16.data();
     }
 
-    if (item.pack.has_normal && !item.pack.normal_oct16.empty()) {
-      slot.h_normal_oct16.resize(item.pack.normal_oct16.size());
-      std::memcpy(slot.h_normal_oct16.data(), item.pack.normal_oct16.data(),
-                  item.pack.normal_oct16.size() * sizeof(uint16_t));
+    if (pack.has_normal && !pack.normal_oct16.empty()) {
+      slot.h_normal_oct16.resize(pack.normal_oct16.size());
+      std::memcpy(slot.h_normal_oct16.data(), pack.normal_oct16.data(),
+                  pack.normal_oct16.size() * sizeof(uint16_t));
       slot.d_normal_oct16.resize(slot.h_normal_oct16.size(), slot.stream);
       GSPLAT_CUDA_CHECK(cudaMemcpyAsync(
           slot.d_normal_oct16.data(), slot.h_normal_oct16.data(),
@@ -664,8 +704,8 @@ struct FramePrefetcher::Impl {
     slot.batch_meta.height = dst_h;
     slot.batch_meta.rgb_chw = slot.d_image.rgb_chw.data();
     slot.batch_meta.mask_band = mask_ptr;
-    slot.batch_meta.sup_w = item.pack.sup_w;
-    slot.batch_meta.sup_h = item.pack.sup_h;
+    slot.batch_meta.sup_w = pack.sup_w;
+    slot.batch_meta.sup_h = pack.sup_h;
     slot.batch_meta.depth_u16 = depth_ptr;
     slot.batch_meta.normal_oct16 = normal_ptr;
     slot.batch_meta.depth_min_m = meta.depth_min_m;

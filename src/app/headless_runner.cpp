@@ -168,7 +168,7 @@ int run_headless_training(const ParsedCli& cli, int min_sm) {
   GaussianModel initial_model;
   initial_model.init_from_points(
       loaded.dataset.points_xyz, loaded.dataset.points_rgb,
-      loaded.config.sb_lobes, 0.35f);
+      loaded.config.sb_lobes, 0.50f);
 
   FramePrefetcher prefetcher;
   PrefetcherOptions pf_opts{};
@@ -263,8 +263,19 @@ int run_headless_training(const ParsedCli& cli, int min_sm) {
 
   if (cli.enable_eval) {
     callbacks.on_eval = [](int iter, const EvalSummary& ev) {
-      log::info("Eval @ iter {}: views={}, PSNR={:.4f} dB, SSIM={:.4f}, L1={:.4f}",
-                iter, ev.num_views, ev.mean_psnr, ev.mean_ssim, ev.mean_l1);
+      if (ev.mean_full_psnr > 0.0f) {
+        log::info("Eval @ iter {}: views={}, Diffuse(PPISP) PSNR={:.4f} dB, SSIM={:.4f}, L1={:.4f}, bias={:+.4f} | "
+                  "Full(PPISP) PSNR={:.4f} dB, SSIM={:.4f}, bias={:+.4f} | "
+                  "Raw PSNR={:.4f} dB, SSIM={:.4f}, bias={:+.4f} | PhotoAligned PSNR={:.4f} dB",
+                  iter, ev.num_views, ev.mean_psnr, ev.mean_ssim, ev.mean_l1, ev.mean_bias,
+                  ev.mean_full_psnr, ev.mean_full_ssim, ev.mean_full_bias,
+                  ev.mean_raw_psnr, ev.mean_raw_ssim, ev.mean_raw_bias, ev.mean_psnr_photo_aligned);
+      } else {
+        log::info("Eval @ iter {}: views={}, Diffuse(PPISP) PSNR={:.4f} dB, SSIM={:.4f}, L1={:.4f}, bias={:+.4f} | "
+                  "Raw PSNR={:.4f} dB, SSIM={:.4f}, bias={:+.4f} | PhotoAligned PSNR={:.4f} dB",
+                  iter, ev.num_views, ev.mean_psnr, ev.mean_ssim, ev.mean_l1, ev.mean_bias,
+                  ev.mean_raw_psnr, ev.mean_raw_ssim, ev.mean_raw_bias, ev.mean_psnr_photo_aligned);
+      }
     };
   }
 
@@ -308,8 +319,21 @@ int run_headless_training(const ParsedCli& cli, int min_sm) {
   }
 
   if (cli.enable_eval) {
-    log::info("Final Diffuse Eval: views={}, PSNR={:.4f} dB, SSIM={:.4f}, L1={:.4f}",
-              run_res->num_views, run_res->mean_psnr, run_res->mean_ssim, run_res->mean_l1);
+    if (run_res->mean_full_psnr > 0.0f) {
+      log::info("Final Diffuse Eval: views={}, Diffuse(PPISP) PSNR={:.4f} dB, SSIM={:.4f}, L1={:.4f}, bias={:+.4f} | "
+                "Full(PPISP) PSNR={:.4f} dB, SSIM={:.4f}, bias={:+.4f} | "
+                "Raw PSNR={:.4f} dB, SSIM={:.4f}, bias={:+.4f} | PhotoAligned PSNR={:.4f} dB",
+                run_res->num_views, run_res->mean_psnr, run_res->mean_ssim, run_res->mean_l1, run_res->mean_bias,
+                run_res->mean_full_psnr, run_res->mean_full_ssim, run_res->mean_full_bias,
+                run_res->mean_raw_psnr, run_res->mean_raw_ssim, run_res->mean_raw_bias,
+                run_res->mean_psnr_photo_aligned);
+    } else {
+      log::info("Final Diffuse Eval: views={}, Diffuse(PPISP) PSNR={:.4f} dB, SSIM={:.4f}, L1={:.4f}, bias={:+.4f} | "
+                "Raw PSNR={:.4f} dB, SSIM={:.4f}, bias={:+.4f} | PhotoAligned PSNR={:.4f} dB",
+                run_res->num_views, run_res->mean_psnr, run_res->mean_ssim, run_res->mean_l1, run_res->mean_bias,
+                run_res->mean_raw_psnr, run_res->mean_raw_ssim, run_res->mean_raw_bias,
+                run_res->mean_psnr_photo_aligned);
+    }
   }
 
   progress.emit({

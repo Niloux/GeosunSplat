@@ -119,8 +119,17 @@ void draw_sidebar_panel(
         ImGui::SameLine();
         std::string out_buf = path_to_utf8(output_path);
         out_buf.resize(512, '\0');
-        std::error_code out_ec;
-        const bool has_out_dir = !output_path.empty() && std::filesystem::exists(output_path, out_ec);
+        static std::filesystem::path cached_out_path;
+        static double cached_out_check_sec = -10.0;
+        static bool cached_out_exists = false;
+        const double now_chk_sec = ImGui::GetTime();
+        if (output_path != cached_out_path || (now_chk_sec - cached_out_check_sec) >= 1.0) {
+          cached_out_path = output_path;
+          cached_out_check_sec = now_chk_sec;
+          std::error_code out_ec;
+          cached_out_exists = !output_path.empty() && std::filesystem::exists(output_path, out_ec);
+        }
+        const bool has_out_dir = cached_out_exists;
         const float out_open_reserve = has_out_dir ? (open_dir_sz + ui_style.ItemSpacing.x) : 0.0f;
         ImGui::SetNextItemWidth(-(browse_w + ui_style.ItemSpacing.x + out_open_reserve));
         if (ImGui::InputTextWithHint("##OutputDir", "输出目录 (留空则自动生成)", out_buf.data(), out_buf.size())) {

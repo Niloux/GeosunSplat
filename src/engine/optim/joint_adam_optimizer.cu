@@ -55,13 +55,17 @@ __device__ __forceinline__ void fp32_adam_update(
 
 __global__ void fused_sparse_adam_step_kernel(
     int N,
+    int work_n,
     int sb_dim,
     bool update_sb,
     float means_lr_sched,
+    float scales_lr_sched,
+    float late_lr_factor,
     OptimizerConfig cfg,
     float scene_scale,
     float cam_x, float cam_y, float cam_z,
     OrientedCropBox box,
+    const int32_t* __restrict__ vis_gids,
     const uint8_t* __restrict__ free_mask,
     const uint8_t* __restrict__ splat_touched,
     const float* __restrict__ max_screen_share_accum,
@@ -74,8 +78,10 @@ __global__ void fused_sparse_adam_step_kernel(
     float* __restrict__ opac,   const float* __restrict__ v_opac,   float* __restrict__ mo, float* __restrict__ vo,
     float* __restrict__ sh0,    const float* __restrict__ v_sh0,    float* __restrict__ mc, float* __restrict__ vc,
     float* __restrict__ sb,     const float* __restrict__ v_sb,     float* __restrict__ msb, float* __restrict__ vsb) {
-  const int i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i >= N) return;
+  const int t_idx = blockIdx.x * blockDim.x + threadIdx.x;
+  if (t_idx >= work_n) return;
+  const int i = vis_gids ? vis_gids[t_idx] : t_idx;
+  if (i < 0 || i >= N) return;
   if (free_mask && free_mask[i] != 0) return;
 
   const float* share_src = frame_screen_share ? frame_screen_share : max_screen_share_accum;
@@ -178,16 +184,18 @@ __global__ void fused_sparse_adam_step_kernel(
     quats[i * 4 + 3] = qv[3] * inv_n;
   }
 
-  // 3. Log scales (+ screen share hinge shrink)
+  // 3. Log scales (+ axis-weighted screen share hinge shrink so thickness axis isn't crushed)
   if (scales && ms && vs) {
-    const float lr_s = cfg.scales_lr * lr_mult;
+    const float lr_s = scales_lr_sched * lr_mult;
     const float hinge_shrink = cfg.screen_share_hinge_lr * excess_share;
+    const float ls_max = fmaxf(scales[i * 3 + 0], fmaxf(scales[i * 3 + 1], scales[i * 3 + 2]));
     for (int d = 0; d < 3; ++d) {
       float ls = scales[i * 3 + d];
       const float g = v_scales ? v_scales[i * 3 + d] : 0.0f;
       fp32_adam_update(ls, g, ms[i * 3 + d], vs[i * 3 + d],
                        lr_s, cfg.beta1, cfg.beta2, cfg.eps, inv_bc1, inv_bc2);
-      scales[i * 3 + d] = clampf(ls - hinge_shrink, -12.0f, 6.0f);
+      const float axis_w = (hinge_shrink > 0.0f) ? expf(2.0f * (scales[i * 3 + d] - ls_max)) : 0.0f;
+      scales[i * 3 + d] = clampf(ls - hinge_shrink * axis_w, -12.0f, 6.0f);
     }
   }
 
@@ -196,19 +204,19 @@ __global__ void fused_sparse_adam_step_kernel(
     float op = opac[i];
     const float g = v_opac ? v_opac[i] : 0.0f;
     fp32_adam_update(op, g, mo[i], vo[i],
-                     cfg.opacity_lr * lr_mult, cfg.beta1, cfg.beta2, cfg.eps, inv_bc1, inv_bc2);
+                     cfg.opacity_lr * late_lr_factor * lr_mult, cfg.beta1, cfg.beta2, cfg.eps, inv_bc1, inv_bc2);
     opac[i] = clampf(op, -10.0f, 10.0f);
   }
 
-  // 5. SH0 diffuse color
+  // 5. SH0 diffuse color (lower bound >= -1.75 prevents negative RGB color-shift collapse)
   if (sh0 && mc && vc) {
-    const float lr_sh = cfg.sh0_lr * lr_mult;
+    const float lr_sh = cfg.sh0_lr * late_lr_factor * lr_mult;
     for (int d = 0; d < 3; ++d) {
       float val = sh0[i * 3 + d];
       const float g = v_sh0 ? v_sh0[i * 3 + d] : 0.0f;
       fp32_adam_update(val, g, mc[i * 3 + d], vc[i * 3 + d],
                        lr_sh, cfg.beta1, cfg.beta2, cfg.eps, inv_bc1, inv_bc2);
-      sh0[i * 3 + d] = clampf(val, -4.0f, 8.0f);
+      sh0[i * 3 + d] = clampf(val, -1.75f, 8.0f);
     }
   }
 
@@ -218,7 +226,7 @@ __global__ void fused_sparse_adam_step_kernel(
     const size_t base = size_t(i) * size_t(sb_dim);
     for (int d = 0; d < sb_dim; ++d) {
       const int field = d % 6;
-      float lr_sb = cfg.sb_lr * lr_mult;
+      float lr_sb = cfg.sb_lr * late_lr_factor * lr_mult;
       if (field == 3 || field == 4) {
         lr_sb *= cfg.sb_dir_lr_mult;
       } else if (field == 5) {
@@ -373,20 +381,31 @@ void JointAdamOptimizer::ensure_capacity(int capacity, cudaStream_t stream) {
 void JointAdamOptimizer::step(
     const OptimizerConfig& cfg, const OptimizerStepInput& in, cudaStream_t stream) {
   if (in.count <= 0) return;
+  const int work_n = in.vis_gids ? in.vis_count : in.count;
+  if (work_n <= 0) return;
   ensure_capacity(in.count, stream);
 
   const int sb_dim = in.num_sb_lobes * 6;
   const bool update_sb = (in.iter >= cfg.sb_start_iter) && (sb_dim > 0) && (in.sb_lobes != nullptr);
-  const int blocks = (in.count + kBlockSize - 1) / kBlockSize;
+  const int blocks = (work_n + kBlockSize - 1) / kBlockSize;
 
   const float progress = std::clamp(float(in.iter) / float(std::max(in.max_iters, 1)), 0.0f, 1.0f);
   const float means_lr_sched = cfg.means_lr * std::pow(std::max(cfg.Means_lr_final_mult, 1e-4f), progress) *
                                std::max(in.scene_scale, 1e-3f);
+  const float scales_lr_sched = cfg.scales_lr * std::pow(0.60385f, progress);
+  float late_lr_factor = 1.0f;
+  if (in.iter >= cfg.grow_until_iter && in.max_iters > cfg.grow_until_iter &&
+      cfg.late_lr_anneal > 0.0f && cfg.late_lr_anneal < 1.0f) {
+    const float lp = std::clamp(
+        float(in.iter - cfg.grow_until_iter) / float(in.max_iters - cfg.grow_until_iter), 0.0f, 1.0f);
+    late_lr_factor = std::pow(cfg.late_lr_anneal, lp);
+  }
 
   fused_sparse_adam_step_kernel<<<blocks, kBlockSize, 0, stream>>>(
-      in.count, sb_dim, update_sb, means_lr_sched, cfg, in.scene_scale,
+      in.count, work_n, sb_dim, update_sb, means_lr_sched, scales_lr_sched, late_lr_factor,
+      cfg, in.scene_scale,
       in.cam_pos[0], in.cam_pos[1], in.cam_pos[2], in.cropbox,
-      in.free_mask, in.splat_touched, in.max_screen_share_accum, in.frame_screen_share,
+      in.vis_gids, in.free_mask, in.splat_touched, in.max_screen_share_accum, in.frame_screen_share,
       splat_steps_.data(), in.rendered_count_accum,
       in.means, in.v_means, m_means_.m.data(), m_means_.v.data(),
       in.quats, in.v_quats, m_quats_.m.data(), m_quats_.v.data(),

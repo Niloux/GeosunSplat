@@ -26,6 +26,8 @@ struct OptimizerConfig {
   float sb_beta_lr_mult = 2.0f;
   int sb_start_iter = 300;
   float sb_min_beta = 0.25f;
+  int grow_until_iter = 27500;
+  float late_lr_anneal = 0.3f;
 
   // Bounded ray_depth step & max_screen_share hinge & cropbox damping
   float max_ray_step_frac = 0.05f;     // max displacement <= frac * max(dist_to_cam, 0.25*scene_scale)
@@ -63,6 +65,8 @@ struct OptimizerStepInput {
   const float* max_screen_share_accum = nullptr;    // [N], optional
   const float* frame_screen_share = nullptr;        // [N], current frame screen share
   const uint8_t* splat_touched = nullptr;           // [N], optional visibility mask for fast early-exit
+  const int32_t* vis_gids = nullptr;                // [vis_count], optional compact sparse visible list
+  int vis_count = 0;
   uint32_t* rendered_count_accum = nullptr;         // [N], optional per-view hit counter (+= 1 when touched)
 };
 

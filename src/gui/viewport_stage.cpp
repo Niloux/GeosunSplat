@@ -207,7 +207,12 @@ void draw_center_stage(
 
       ImDrawList* dl = ImGui::GetWindowDrawList();
       if (ctx.viewport_tex.valid() && ctx.session.hasRenderableContent()) {
-        dl->AddImage(reinterpret_cast<ImTextureID>(ctx.viewport_tex.imguiTexId()), rect_min, rect_max);
+        dl->AddImage(
+            reinterpret_cast<ImTextureID>(ctx.viewport_tex.imguiTexId()),
+            rect_min,
+            rect_max,
+            ImVec2(0.0f, 0.0f),
+            ImVec2(ctx.viewport_tex.uvMaxX(), ctx.viewport_tex.uvMaxY()));
       } else {
         drawEmptyViewportBackdrop(dl, rect_min, rect_max, dpi_scale);
       }

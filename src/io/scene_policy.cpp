@@ -88,6 +88,10 @@ ScenePolicyResult derive_scene_policy(const geosun::SceneBundle& bundle,
   res.config.max_cap = static_cast<int>(
       std::clamp<size_t>(std::min({static_cast<size_t>(base_config.max_cap), vram_cap, scene_cap}),
                          1000, 20000000));
+  if (std::abs(base_config.sh0_lr - 0.0025f) < 1e-7f) {
+    res.config.sh0_lr = static_cast<float>(
+        0.005 * std::sqrt(1000000.0 / std::max(1000000.0, static_cast<double>(res.config.max_cap))));
+  }
 
   // Gate mask, supervision, and skybox from SceneBundle v3 flags.
   const uint32_t f = bundle.flags;

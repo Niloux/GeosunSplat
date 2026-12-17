@@ -61,7 +61,7 @@ GSPLAT_FLOAT_FIELD(opacity_lr, 0.025f, "--opacity-lr", 0.0f, 1.0f, "Learning rat
 GSPLAT_FLOAT_FIELD(scale_lr, 0.00828016f, "--scale-lr", 0.0f, 1.0f, "Learning rate for log scales")
 GSPLAT_FLOAT_FIELD(quat_lr, 0.0015f, "--quat-lr", 0.0f, 1.0f, "Learning rate for rotation quaternions")
 GSPLAT_FLOAT_FIELD(skybox_lr, 0.005f, "--skybox-lr", 0.0f, 1.0f, "Learning rate for degree-3 skybox SH")
-GSPLAT_FLOAT_FIELD(exposure_lr, 0.01f, "--exposure-lr", 0.0f, 1.0f, "Learning rate for physical appearance parameters")
+GSPLAT_FLOAT_FIELD(exposure_lr, 0.002f, "--exposure-lr", 0.0f, 1.0f, "Learning rate for physical appearance parameters")
 
 #undef GSPLAT_INT_FIELD
 #undef GSPLAT_FLOAT_FIELD

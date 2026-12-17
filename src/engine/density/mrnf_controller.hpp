@@ -11,6 +11,7 @@
 namespace geosun::splat {
 
 struct MrnfConfig {
+  int total_iterations = 30000;
   int max_cap = 3000000;
   int refine_every = 163;
   int stop_refine = 28500;
@@ -22,8 +23,8 @@ struct MrnfConfig {
   float min_split_scale = 1e-4f;
   float min_split_weight = 0.02f;
   float min_split_opacity = 0.10f;
-  float min_opacity = 0.005f;
-  float distrust_ratio_thresh = 0.35f;
+  float min_opacity = 1.0f / 255.0f;
+  float distrust_ratio_thresh = 0.85f;
   float max_world_scale_frac = 0.25f;
   float min_peak_importance = 1e-4f;
   float max_exchange_importance = 0.015f;
@@ -32,6 +33,12 @@ struct MrnfConfig {
   float camera_capsule_radius_m = 0.15f;
   float cropbox_growth_inside = 0.95f;
   int behind_start_iter = 0;
+
+  // Post-refine decay & exploration noise (restored from master)
+  float opacity_decay = 0.004f;
+  float scale_decay = 0.002f;
+  float means_noise_weight = 50.0f;
+  float current_means_lr = 0.0f;  // Trainer passes scheduled means_lr * scene_scale
 };
 
 struct MrnfModelBuffers {
@@ -112,6 +119,7 @@ class MrnfController {
   int target_cap_ = 0;
   int capacity_ = 0;
   int num_views_ = 1;
+  int exchange_windows_ = 0;
   int num_capsules_ = 0;
   int num_capsule_chunks_ = 0;
 
@@ -122,6 +130,7 @@ class MrnfController {
 
   // Persistent scratch buffers for refine() and morton_reorder() (eliminates cudaMalloc/cudaFree spikes).
   GpuBuffer<float> split_scores_;
+  GpuBuffer<float> gumbel_scores_;
   GpuBuffer<float> sorted_split_scores_;
   GpuBuffer<int> split_indices_;
   GpuBuffer<int> sorted_split_indices_;

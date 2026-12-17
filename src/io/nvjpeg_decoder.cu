@@ -274,6 +274,10 @@ void NvJpegDecoder::destroy_context(DecodeContext& ctx) noexcept {
     nvjpegJpegStateDestroy(static_cast<nvjpegJpegState_t>(ctx.nvjpeg_state));
     ctx.nvjpeg_state = nullptr;
   }
+  if (ctx.tj_handle != nullptr) {
+    tjDestroy(static_cast<tjhandle>(ctx.tj_handle));
+    ctx.tj_handle = nullptr;
+  }
   ctx.scratch_u8.free();
   ctx.host_rgb.free();
 }
@@ -345,18 +349,20 @@ bool NvJpegDecoder::decode_memory_async(std::span<const uint8_t> jpeg_bytes,
   }
 
   // Fallback to libjpeg-turbo CPU decode + pinned H2D + GPU anti-aliased downscale.
-  tjhandle tj = tjInitDecompress();
-  if (tj == nullptr) {
-    out_error = "tjInitDecompress failed";
-    return false;
+  if (ctx.tj_handle == nullptr) {
+    ctx.tj_handle = tjInitDecompress();
+    if (ctx.tj_handle == nullptr) {
+      out_error = "tjInitDecompress failed";
+      return false;
+    }
   }
+  tjhandle tj = static_cast<tjhandle>(ctx.tj_handle);
 
   int src_w = 0, src_h = 0, subsamp = 0, colorspace = 0;
   if (tjDecompressHeader3(tj, jpeg_bytes.data(), static_cast<unsigned long>(jpeg_bytes.size()),
                           &src_w, &src_h, &subsamp, &colorspace) != 0 ||
       src_w <= 0 || src_h <= 0) {
     out_error = std::string("libjpeg-turbo header error: ") + tjGetErrorStr2(tj);
-    tjDestroy(tj);
     return false;
   }
 
@@ -365,10 +371,8 @@ bool NvJpegDecoder::decode_memory_async(std::span<const uint8_t> jpeg_bytes,
   if (tjDecompress2(tj, jpeg_bytes.data(), static_cast<unsigned long>(jpeg_bytes.size()),
                     ctx.host_rgb.data(), src_w, src_w * 3, src_h, TJPF_RGB, 0) != 0) {
     out_error = std::string("libjpeg-turbo decode error: ") + tjGetErrorStr2(tj);
-    tjDestroy(tj);
     return false;
   }
-  tjDestroy(tj);
 
   const auto [dst_w, dst_h] = compute_target_dims(src_w, src_h, resize_factor, max_width);
   ctx.scratch_u8.resize(rgb_bytes, stream);

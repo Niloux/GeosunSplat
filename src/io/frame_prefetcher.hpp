@@ -43,10 +43,10 @@ struct FrameBatchGpu {
 struct PrefetcherOptions {
   int resize_factor = 2;
   int max_width = 3840;
-  size_t ram_cache_bytes = size_t{2} << 30;
+  size_t ram_cache_bytes = size_t{4} << 30;
   int num_workers = 4;
   int ring_slots = 4;
-  bool verify_pack_checksum = true;
+  bool verify_pack_checksum = false;
 };
 
 class MappedFile {

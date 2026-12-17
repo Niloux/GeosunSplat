@@ -14,6 +14,12 @@ __device__ __forceinline__ float clampf(float x, float lo, float hi) {
   return fminf(fmaxf(x, lo), hi);
 }
 
+__device__ __forceinline__ int sup_coord(int px, int dim, int sup_dim) {
+  if (sup_dim <= 0 || dim <= 0) return 0;
+  int s = int((float(px) + 0.5f) * float(sup_dim) / float(dim));
+  return max(0, min(sup_dim - 1, s));
+}
+
 __device__ __forceinline__ bool decode_depth_u16(
     uint16_t q, float d_min, float d_max, float& out_d) {
   if (q < 1311u || d_max <= d_min || d_max <= 0.0f) return false;
@@ -46,25 +52,82 @@ __device__ __forceinline__ bool decode_oct16_normal(
   return true;
 }
 
+__device__ __forceinline__ float huber_loss_grad(float err, float kappa, float& out_grad) {
+  float a = fabsf(err);
+  if (a <= kappa) {
+    out_grad = err;
+    return 0.5f * err * err;
+  }
+  out_grad = kappa * (err >= 0.0f ? 1.0f : -1.0f);
+  return kappa * (a - 0.5f * kappa);
+}
+
+__device__ __forceinline__ bool is_boundary_deadzone(
+    int sx, int sy, int sup_W, int sup_H,
+    float d_gt, float d_min, float d_max,
+    const uint16_t* depth_u16,
+    float& out_d_min_nbr, float& out_d_max_nbr) {
+  bool deadzone = false;
+  float mn = d_gt;
+  float mx = d_gt;
+  const float edge_tol = fmaxf(0.05f, 0.05f * d_gt);
+  for (int oy = -1; oy <= 1; ++oy) {
+    int ny = sy + oy;
+    if (ny < 0 || ny >= sup_H) {
+      deadzone = true;
+      continue;
+    }
+    for (int ox = -1; ox <= 1; ++ox) {
+      int nx = sx + ox;
+      if (nx < 0 || nx >= sup_W) {
+        deadzone = true;
+        continue;
+      }
+      float d_n = 0.0f;
+      if (!decode_depth_u16(depth_u16[ny * sup_W + nx], d_min, d_max, d_n)) {
+        deadzone = true;
+      } else {
+        mn = fminf(mn, d_n);
+        mx = fmaxf(mx, d_n);
+        if (fabsf(d_n - d_gt) > edge_tol) {
+          deadzone = true;
+        }
+      }
+    }
+  }
+  out_d_min_nbr = mn;
+  out_d_max_nbr = mx;
+  return deadzone;
+}
+
 __global__ void geometry_loss_kernel(
     int iter,
     int W, int H,
     int sup_W, int sup_H,
     float d_min, float d_max,
+    float metric_decay,
+    float ramp_fs,
     GeometryLossConfig cfg,
     const float* __restrict__ alpha,
     const float* __restrict__ expected_depth,
+    const float* __restrict__ median_depth,
     const float* __restrict__ depth_m2,
     const float* __restrict__ normal_cam,
+    const float* __restrict__ roi_weight,
     const uint8_t* __restrict__ mask_band,
     const uint16_t* __restrict__ depth_u16,
     const uint16_t* __restrict__ normal_oct16,
     float* __restrict__ v_alpha,
     float* __restrict__ v_depth_coupled,
     float* __restrict__ v_depth_value_only,
+    float* __restrict__ v_median_depth,
     float* __restrict__ v_depth_m2,
     float* __restrict__ v_normal_cam_value_only,
     float* __restrict__ behind_surface_limit,
+    float* __restrict__ free_space_limit,
+    float* __restrict__ free_space_weight_map,
+    float* __restrict__ behind_surface_weight_map,
+    float* __restrict__ prior_surface_depth,
     float* __restrict__ scalar_accum) {
   __shared__ float s_l[4][256];
   int tid = threadIdx.y * blockDim.x + threadIdx.x;
@@ -83,101 +146,168 @@ __global__ void geometry_loss_kernel(
 
     float v_dc = 0.0f;
     float v_dv = 0.0f;
+    float v_med = 0.0f;
     float v_dm2 = 0.0f;
     float v_n0 = 0.0f, v_n1 = 0.0f, v_n2 = 0.0f;
     float bk_lim = 0.0f;
+    float fs_lim = 0.0f;
+    float d_prior_out = 0.0f;
     bool boundary_deadzone = false;
+    bool d_gt_valid = false;
+    float d_gt = 0.0f;
 
     uint8_t band = (cfg.use_mask && mask_band) ? mask_band[idx] : static_cast<uint8_t>(MaskBand::Solid);
-    bool is_ignore = (band == static_cast<uint8_t>(MaskBand::Ignore));
-    bool is_sky = (band == static_cast<uint8_t>(MaskBand::Sky));
-    bool is_solid = (band == static_cast<uint8_t>(MaskBand::Solid));
+    const bool is_ignore = (band == static_cast<uint8_t>(MaskBand::Ignore));
+    const bool is_sky = (band == static_cast<uint8_t>(MaskBand::Sky));
+    const bool is_solid = (band == static_cast<uint8_t>(MaskBand::Solid));
 
-    float a = alpha ? alpha[idx] : 1.0f;
-    float ed = expected_depth ? expected_depth[idx] : 0.0f;
+    const float a = alpha ? alpha[idx] : 1.0f;
+    const float ed = expected_depth ? expected_depth[idx] : 0.0f;
+    const float roi_w = roi_weight ? roi_weight[idx] : 1.0f;
 
-    int sx = (sup_W > 0) ? min(sup_W - 1, (x * sup_W) / W) : 0;
-    int sy = (sup_H > 0) ? min(sup_H - 1, (y * sup_H) / H) : 0;
+    const int sx = sup_coord(x, W, sup_W);
+    const int sy = sup_coord(y, H, sup_H);
 
-    // (a) Metric ray depth + boundary deadzone + free_space + behind_surface firewall
-    if (!is_ignore && !is_sky && cfg.use_depth_loss && cfg.depth_loss_weight > 0.0f &&
-        depth_u16 && sup_W > 0 && sup_H > 0) {
-      float d_gt = 0.0f;
-      if (decode_depth_u16(depth_u16[sy * sup_W + sx], d_min, d_max, d_gt)) {
-        // Inspect 3x3 supervision neighborhood for boundary deadzone & d_max anchor.
+    // (a) Metric ray depth + boundary deadzone + free_space + behind_surface maps
+    if (!is_ignore && !is_sky && depth_u16 && sup_W > 0 && sup_H > 0) {
+      d_gt_valid = decode_depth_u16(depth_u16[sy * sup_W + sx], d_min, d_max, d_gt);
+      if (d_gt_valid) {
+        float d_min_nbr = d_gt;
         float d_max_nbr = d_gt;
-        float edge_tol = fmaxf(0.05f, 0.05f * d_gt);
-        for (int oy = -1; oy <= 1; ++oy) {
-          int ny = sy + oy;
-          if (ny < 0 || ny >= sup_H) {
-            boundary_deadzone = true;
-            continue;
-          }
-          for (int ox = -1; ox <= 1; ++ox) {
-            int nx = sx + ox;
-            if (nx < 0 || nx >= sup_W) {
-              boundary_deadzone = true;
-              continue;
-            }
-            float d_n = 0.0f;
-            if (!decode_depth_u16(depth_u16[ny * sup_W + nx], d_min, d_max, d_n)) {
-              boundary_deadzone = true;
-            } else {
-              d_max_nbr = fmaxf(d_max_nbr, d_n);
-              if (fabsf(d_n - d_gt) > edge_tol) {
-                boundary_deadzone = true;
-              }
-            }
-          }
-        }
+        boundary_deadzone = is_boundary_deadzone(
+            sx, sy, sup_W, sup_H, d_gt, d_min, d_max, depth_u16, d_min_nbr, d_max_nbr);
 
-        // Tightened behind_surface tolerance anchored to d_prior & neighborhood d_max.
+        // Tightened behind_surface and free_space limits
         float bk_prior = d_gt + fmaxf(0.08f, 0.05f * d_gt);
         float bk_nbr = d_max_nbr + fmaxf(0.06f, 0.035f * d_max_nbr);
         bk_lim = fmaxf(bk_prior, bk_nbr);
 
-        if (a > 0.05f) {
-          float a_safe = fmaxf(a, 1e-4f);
-          float d_pred = ed / a_safe;
+        if (is_solid && !boundary_deadzone) {
+          fs_lim = fmaxf(0.05f, d_min_nbr - fmaxf(0.05f, 0.05f * d_min_nbr));
+        }
+        if (!boundary_deadzone) {
+          d_prior_out = d_gt;
+        }
 
-          // Boundary-deadzone Huber metric ray depth
+        if (cfg.use_depth_loss && cfg.depth_loss_weight > 0.0f && roi_w > 0.0f && a > 0.05f) {
+          const float a_safe = fmaxf(a, 1e-4f);
+          const float d_pred = ed / a_safe;
+          const float base_w = cfg.depth_loss_weight * metric_decay * roi_w * inv_hw;
+
+          // Scale-invariant log-depth deadband Huber (kappa = 0.05) on expected depth
           if (!boundary_deadzone) {
-            float err = d_pred - d_gt;
-            float delta = fmaxf(0.05f, 0.02f * d_gt);
-            float abs_err = fabsf(err);
-            float w_d = cfg.depth_loss_weight * inv_hw;
-            float huber_val = (abs_err <= delta) ? (0.5f * err * err) : (delta * (abs_err - 0.5f * delta));
-            float huber_grad = (abs_err <= delta) ? err : (delta * (err >= 0.0f ? 1.0f : -1.0f));
-            l_depth += w_d * huber_val;
+            const float d_safe = fmaxf(d_pred, 1e-3f);
+            const float err = logf(d_safe) - logf(fmaxf(d_gt, 1e-3f));
+            const float deadband = fmaxf(0.015f / fmaxf(d_gt, 0.25f), 0.008f);
+            float err_db = 0.0f;
+            if (err > deadband) err_db = err - deadband;
+            else if (err < -deadband) err_db = err + deadband;
 
-            float g_dpred = w_d * huber_grad;
-            if (cfg.value_only_geometry_grad) {
-              v_dv += g_dpred / a_safe;
-            } else {
-              v_dc += g_dpred / a_safe;
-              if (v_alpha) v_alpha[idx] += -g_dpred * (d_pred / a_safe);
+            if (err_db != 0.0f) {
+              float h_grad = 0.0f;
+              const float h_val = huber_loss_grad(err_db, 0.05f, h_grad);
+              const float w_exp = 0.10f * base_w;
+              l_depth += w_exp * h_val;
+              const float g_dpred = (d_pred > 1e-3f) ? (w_exp * h_grad / d_safe) : 0.0f;
+              if (cfg.value_only_geometry_grad) {
+                v_dv += g_dpred / a_safe;
+              } else {
+                v_dc += g_dpred / a_safe;
+                if (v_alpha) v_alpha[idx] += -g_dpred * (d_pred / a_safe);
+              }
+            }
+
+            // Median depth loss (w_med = 0.08 * w * decay after normal_start_iter when alpha > 0.5)
+            if (median_depth && iter >= cfg.normal_start_iter && a > 0.50f) {
+              const float dm_raw = median_depth[idx];
+              if (dm_raw > 1e-3f) {
+                const float err_m = logf(dm_raw) - logf(fmaxf(d_gt, 1e-3f));
+                float err_mdb = 0.0f;
+                if (err_m > deadband) err_mdb = err_m - deadband;
+                else if (err_m < -deadband) err_mdb = err_m + deadband;
+                if (err_mdb != 0.0f) {
+                  float hm_grad = 0.0f;
+                  const float hm_val = huber_loss_grad(err_mdb, 0.05f, hm_grad);
+                  const float w_med = 0.08f * base_w;
+                  l_depth += w_med * hm_val;
+                  v_med += w_med * hm_grad / dm_raw;
+                }
+              }
+            }
+
+            // Symmetric 4-neighbor log-depth gradient consistency (edge-aware)
+            const int dx_n[4] = {1, -1, 0, 0};
+            const int dy_n[4] = {0, 0, 1, -1};
+            const float log_dp = logf(d_safe);
+            const float log_gp = logf(fmaxf(d_gt, 1e-3f));
+            for (int k = 0; k < 4; ++k) {
+              const int qx = x + dx_n[k];
+              const int qy = y + dy_n[k];
+              if (qx < 0 || qx >= W || qy < 0 || qy >= H) continue;
+              const int qidx = qy * W + qx;
+              if (cfg.use_mask && mask_band) {
+                const uint8_t qb = mask_band[qidx];
+                if (qb == static_cast<uint8_t>(MaskBand::Ignore) ||
+                    qb == static_cast<uint8_t>(MaskBand::Sky)) {
+                  continue;
+                }
+              }
+              const float aq = alpha ? alpha[qidx] : 1.0f;
+              if (aq <= 0.05f) continue;
+              const int sqx = sup_coord(qx, W, sup_W);
+              const int sqy = sup_coord(qy, H, sup_H);
+              float d_gq = 0.0f;
+              if (!decode_depth_u16(depth_u16[sqy * sup_W + sqx], d_min, d_max, d_gq)) continue;
+              if (fabsf(d_gq - d_gt) > fmaxf(0.05f, 0.05f * fminf(d_gt, d_gq))) continue;
+
+              const float edq = expected_depth ? expected_depth[qidx] : 0.0f;
+              const float dq = edq / fmaxf(aq, 1e-4f);
+              const float e_pq = (log_dp - logf(fmaxf(dq, 1e-3f))) - (log_gp - logf(fmaxf(d_gq, 1e-3f)));
+              float g_edge = 0.0f;
+              const float l_edge = huber_loss_grad(e_pq, 0.05f, g_edge);
+              const float q_roi = roi_weight ? roi_weight[qidx] : 1.0f;
+              const float w_e = 0.5f * 0.08f * cfg.depth_loss_weight * metric_decay *
+                                (0.5f * (roi_w + q_roi)) * inv_hw;
+              // Split undirected edge energy 0.5 each endpoint; full dE/d(log_dp) locally
+              l_depth += w_e * l_edge;
+              if (d_pred > 1e-3f) {
+                const float g_dpred_e = (2.0f * w_e) * g_edge / d_safe;
+                if (cfg.value_only_geometry_grad) {
+                  v_dv += g_dpred_e / a_safe;
+                } else {
+                  v_dc += g_dpred_e / a_safe;
+                  if (v_alpha) v_alpha[idx] += -g_dpred_e * (d_pred / a_safe);
+                }
+              }
             }
           }
 
-          // Free-space penalty: foreground floater strictly in front of d_gt - front_tol
-          float front_tol = fmaxf(0.05f, 0.03f * d_gt);
-          float front_viol = (d_gt - front_tol) - d_pred;
-          if (front_viol > 0.0f && cfg.free_space_weight > 0.0f) {
-            float w_fs = cfg.free_space_weight * cfg.depth_loss_weight * inv_hw;
-            l_fs += w_fs * front_viol;
-            if (cfg.value_only_geometry_grad) {
-              v_dv += -w_fs / a_safe;
-            } else {
-              v_dc += -w_fs / a_safe;
-              if (v_alpha) v_alpha[idx] += w_fs * (d_pred / a_safe);
+          // Free-space floater log penalty (ramped by ramp_fs)
+          const float front_tol = fmaxf(0.05f, 0.03f * d_gt);
+          const float d_fs = fmaxf(0.05f, d_gt - front_tol);
+          if (d_pred < d_fs && cfg.free_space_weight > 0.0f && ramp_fs > 0.0f) {
+            const float d_safe = fmaxf(d_pred, 1e-3f);
+            const float viol = logf(d_fs) - logf(d_safe);
+            const float w_fs =
+                0.25f * cfg.free_space_weight * cfg.depth_loss_weight * ramp_fs * roi_w * inv_hw;
+            l_fs += w_fs * viol;
+            if (d_pred > 1e-3f) {
+              const float g_dpred = -w_fs / d_safe;
+              if (cfg.value_only_geometry_grad) {
+                v_dv += g_dpred / a_safe;
+              } else {
+                v_dc += g_dpred / a_safe;
+                if (v_alpha) v_alpha[idx] += -g_dpred * (d_pred / a_safe);
+              }
             }
           }
 
-          // Tightened behind_surface firewall: front_seal_min_scale = 0.50 opacity seal boost
-          if (is_solid && d_pred > bk_lim && a < 0.98f && cfg.behind_surface_weight > 0.0f) {
-            float seal_scale = fmaxf(cfg.front_seal_min_scale, 0.50f);
-            float deficit = 1.0f - a;
-            float w_seal = seal_scale * cfg.behind_surface_weight * inv_hw;
+          // Tightened behind_surface firewall: front_seal opacity boost
+          if (is_solid && !boundary_deadzone && d_pred > bk_lim && a < 0.98f &&
+              cfg.behind_surface_weight > 0.0f && ramp_fs > 0.0f) {
+            const float seal_scale = fmaxf(cfg.front_seal_min_scale, 0.50f);
+            const float deficit = 1.0f - a;
+            const float w_seal = seal_scale * cfg.behind_surface_weight * ramp_fs * roi_w * inv_hw;
             l_fs += 0.5f * w_seal * deficit * deficit;
             if (v_alpha) {
               v_alpha[idx] += -w_seal * deficit;
@@ -187,9 +317,11 @@ __global__ void geometry_loss_kernel(
       }
     }
 
-    // (c) OpenCV camera-space normal loss (value-only gradient into v_normal_cam_value_only)
-    if (!is_ignore && !is_sky && cfg.use_normal_loss && cfg.normal_loss_weight > 0.0f &&
-        normal_cam && normal_oct16 && sup_W > 0 && sup_H > 0 && a > 0.05f) {
+    // (c) Gated OpenCV camera-space normal loss (iter >= normal_start_iter, alpha >= 0.50, !boundary_deadzone)
+    if (!is_ignore && !is_sky && !boundary_deadzone &&
+        iter >= cfg.normal_start_iter &&
+        cfg.use_normal_loss && cfg.normal_loss_weight > 0.0f && roi_w > 0.0f &&
+        normal_cam && normal_oct16 && sup_W > 0 && sup_H > 0 && a >= 0.50f) {
       float gx, gy, gz;
       if (decode_oct16_normal(normal_oct16[sy * sup_W + sx], gx, gy, gz)) {
         float px = normal_cam[0 * hw + idx];
@@ -202,10 +334,9 @@ __global__ void geometry_loss_kernel(
           float ny = py * inv_len;
           float nz = pz * inv_len;
           float dot_ng = nx * gx + ny * gy + nz * gz;
-          float w_n = cfg.normal_loss_weight * inv_hw;
+          float w_n = cfg.normal_loss_weight * roi_w * inv_hw;
           l_norm = w_n * (1.0f - dot_ng);
 
-          // d(1 - dot(n_hat, g)) / d(p) = -(g - dot(n_hat, g) * n_hat) / ||p||
           v_n0 = -w_n * (gx - dot_ng * nx) * inv_len;
           v_n1 = -w_n * (gy - dot_ng * ny) * inv_len;
           v_n2 = -w_n * (gz - dot_ng * nz) * inv_len;
@@ -213,35 +344,80 @@ __global__ void geometry_loss_kernel(
       }
     }
 
-    // (d) Lightweight dimensionless depth distortion:
-    //   D_dimless = (depth_m2 * alpha - expected_depth^2) / (expected_depth^2 + 1e-4 * alpha^2)
-    // Coupled gradients go into v_expected_depth_coupled, v_depth_m2, and v_alpha.
-    if (!is_ignore && !is_sky && cfg.depth_distortion_weight > 0.0f &&
-        depth_m2 && expected_depth && a > 0.05f && ed > 1e-3f) {
-      float m2 = depth_m2[idx];
-      float num = fmaxf(0.0f, m2 * a - ed * ed);
-      float den = ed * ed + 1e-4f * a * a;
-      float ratio = num / den;
-      float w_dist = cfg.depth_distortion_weight * inv_hw;
-      l_dist = w_dist * ratio;
+    // (d) Edge-masked, alpha-floored, saturated depth distortion + mean-median consistency
+    if (!is_ignore && !is_sky && !boundary_deadzone &&
+        cfg.depth_distortion_weight > 0.0f && roi_w > 0.0f && ramp_fs > 0.0f &&
+        depth_m2 && expected_depth && a >= cfg.distortion_alpha_floor && ed > 1e-3f) {
+      const float m2 = depth_m2[idx];
+      const float num = fmaxf(0.0f, m2 * a - ed * ed);
+      const float den = ed * ed + 1e-4f * a * a;
+      const float ratio = num / den;
+      const float sat_s = fmaxf(cfg.distortion_saturation, 1e-4f);
+      const float sat = (sat_s * ratio) / (sat_s + ratio);
+      const float dsat_dratio = (sat_s / (sat_s + ratio)) * (sat_s / (sat_s + ratio));
+      const float w_dist = 6.0f * cfg.depth_distortion_weight * ramp_fs * roi_w * inv_hw;
+      l_dist += w_dist * sat;
 
       if (num > 0.0f) {
-        v_dm2 += w_dist * (a / den);
-        // d(num/den)/d(ed) = (-2*ed*den - num*(2*ed)) / den^2 = -2*ed*(den + num)/den^2
-        float inv_den2 = 1.0f / (den * den);
-        v_dc += w_dist * (-2.0f * ed * (den + num) * inv_den2);
-        // d(num/den)/d(a) = (m2*den - num*(2e-4*a)) / den^2
+        const float w_eff = w_dist * dsat_dratio;
+        v_dm2 += w_eff * (a / den);
+        const float inv_den2 = 1.0f / (den * den);
+        v_dc += w_eff * (-2.0f * ed * (den + num) * inv_den2);
         if (v_alpha) {
-          v_alpha[idx] += w_dist * ((m2 * den - num * (2e-4f * a)) * inv_den2);
+          v_alpha[idx] += w_eff * ((m2 * den - num * (2e-4f * a)) * inv_den2);
+        }
+      }
+
+      // Mean-median ray consistency
+      if (median_depth) {
+        const float dm = median_depth[idx];
+        if (dm > 1e-3f) {
+          const float d_mean = ed / a;
+          const float sigma = fmaxf(0.05f * dm, 0.02f);
+          const float u = (d_mean - dm) / sigma;
+          const float w_mm = 1.5f * cfg.depth_distortion_weight * ramp_fs * roi_w * inv_hw;
+          const float log_t = log1pf(u * u);
+          l_dist += w_mm * log_t;
+          const float dloss_du = w_mm * (2.0f * u) / (1.0f + u * u);
+          const float dloss_dmean = dloss_du / sigma;
+          v_dc += dloss_dmean / a;
+          if (v_alpha) {
+            v_alpha[idx] += -dloss_dmean * (d_mean / a);
+          }
+          // du/ddm = (-1/sigma) - (d_mean - dm) * (0.05/sigma^2) when 0.05*dm > 0.02
+          const float dsigma_ddm = (0.05f * dm > 0.02f) ? 0.05f : 0.0f;
+          const float du_ddm = (-1.0f / sigma) - u * (dsigma_ddm / sigma);
+          v_med += dloss_du * du_ddm;
         }
       }
     }
 
+    const bool is_glass_sentinel =
+        is_solid && !boundary_deadzone && d_gt_valid && (iter >= cfg.behind_start_iter) &&
+        (median_depth != nullptr && median_depth[idx] > bk_lim);
     const bool emit_behind =
-        is_solid && !boundary_deadzone && (a >= 0.85f) && (iter >= cfg.behind_start_iter);
-    if (behind_surface_limit) behind_surface_limit[idx] = emit_behind ? bk_lim : 0.0f;
+        is_solid && !boundary_deadzone && d_gt_valid && !is_glass_sentinel &&
+        (a >= 0.85f) && (iter >= cfg.behind_start_iter);
+    const float fs_w_eff =
+        (is_solid && !boundary_deadzone && d_gt_valid && cfg.free_space_weight > 0.0f && ramp_fs > 0.0f)
+            ? (cfg.free_space_weight * ramp_fs * roi_w * inv_hw)
+            : 0.0f;
+    const float bk_w_eff =
+        (emit_behind && cfg.behind_surface_weight > 0.0f && ramp_fs > 0.0f)
+            ? (cfg.behind_surface_weight * ramp_fs * roi_w * inv_hw)
+            : 0.0f;
+
+    if (behind_surface_limit) {
+      behind_surface_limit[idx] = is_glass_sentinel ? -2.0f : (emit_behind ? bk_lim : 0.0f);
+    }
+    if (free_space_limit) free_space_limit[idx] = fs_lim;
+    if (free_space_weight_map) free_space_weight_map[idx] = fs_w_eff;
+    if (behind_surface_weight_map) behind_surface_weight_map[idx] = bk_w_eff;
+    if (prior_surface_depth) prior_surface_depth[idx] = d_prior_out;
+
     if (v_depth_coupled) v_depth_coupled[idx] = v_dc;
     if (v_depth_value_only) v_depth_value_only[idx] = v_dv;
+    if (v_median_depth) v_median_depth[idx] = v_med;
     if (v_depth_m2) v_depth_m2[idx] = v_dm2;
     if (v_normal_cam_value_only) {
       v_normal_cam_value_only[0 * hw + idx] = v_n0;
@@ -250,21 +426,23 @@ __global__ void geometry_loss_kernel(
     }
   }
 
-  s_l[0][tid] = l_depth;
-  s_l[1][tid] = l_fs;
-  s_l[2][tid] = l_norm;
-  s_l[3][tid] = l_dist;
-  __syncthreads();
-
-  for (int stride = 128; stride > 0; stride >>= 1) {
-    if (tid < stride) {
-      for (int k = 0; k < 4; ++k) s_l[k][tid] += s_l[k][tid + stride];
-    }
+  if (scalar_accum) {
+    s_l[0][tid] = l_depth;
+    s_l[1][tid] = l_fs;
+    s_l[2][tid] = l_norm;
+    s_l[3][tid] = l_dist;
     __syncthreads();
-  }
-  if (tid == 0 && scalar_accum) {
-    for (int k = 0; k < 4; ++k) {
-      if (s_l[k][0] != 0.0f) atomicAdd(&scalar_accum[k], s_l[k][0]);
+
+    for (int stride = 128; stride > 0; stride >>= 1) {
+      if (tid < stride) {
+        for (int k = 0; k < 4; ++k) s_l[k][tid] += s_l[k][tid + stride];
+      }
+      __syncthreads();
+    }
+    if (tid == 0) {
+      for (int k = 0; k < 4; ++k) {
+        if (s_l[k][0] != 0.0f) atomicAdd(&scalar_accum[k], s_l[k][0]);
+      }
     }
   }
 }
@@ -277,6 +455,20 @@ void GeometryLossRunner::compute(
     GeometryLossOutput& out,
     cudaStream_t stream) {
   if (in.width <= 0 || in.height <= 0) return;
+
+  const float progress = (cfg.total_iterations > 0)
+                             ? std::min(1.0f, std::max(0.0f, float(in.iter) / float(cfg.total_iterations)))
+                             : 0.0f;
+  const float metric_decay = std::pow(0.05f, progress);
+  float ramp_fs = 1.0f;
+  if (in.iter < cfg.free_space_start_iter) {
+    ramp_fs = 0.0f;
+  } else if (cfg.free_space_ramp_iters > 0) {
+    ramp_fs = std::min(1.0f, std::max(0.0f, float(in.iter - cfg.free_space_start_iter) / float(cfg.free_space_ramp_iters)));
+  }
+
+  out.effective_free_space_weight = cfg.free_space_weight * ramp_fs;
+  out.effective_behind_surface_weight = cfg.behind_surface_weight * ramp_fs;
 
   const bool record_scalars = cfg.download_scalars || (cfg.async_scalar_dst != nullptr);
   if (record_scalars) {
@@ -291,11 +483,15 @@ void GeometryLossRunner::compute(
       in.width, in.height,
       in.sup_width, in.sup_height,
       in.depth_min_m, in.depth_max_m,
+      metric_decay,
+      ramp_fs,
       cfg,
-      in.alpha, in.expected_depth, in.depth_m2, in.normal_cam,
-      in.mask_band, in.depth_u16, in.normal_oct16,
+      in.alpha, in.expected_depth, in.median_depth, in.depth_m2, in.normal_cam,
+      in.roi_weight, in.mask_band, in.depth_u16, in.normal_oct16,
       out.v_alpha, out.v_expected_depth_coupled, out.v_expected_depth_value_only,
-      out.v_depth_m2, out.v_normal_cam_value_only, out.behind_surface_limit,
+      out.v_median_depth, out.v_depth_m2, out.v_normal_cam_value_only,
+      out.behind_surface_limit, out.free_space_limit,
+      out.free_space_weight, out.behind_surface_weight, out.prior_surface_depth,
       record_scalars ? scalar_accum_.data() : nullptr);
   GSPLAT_CUDA_CHECK(cudaGetLastError());
 

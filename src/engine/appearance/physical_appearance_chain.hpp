@@ -25,8 +25,13 @@ struct AppearanceConfig {
   static constexpr int kGlareGridSize = 3 * kGlareGridW * kGlareGridH;  // 3072
 
   bool enabled = true;
+  bool clamp_output = false;
   int grid_start_iter = 200;
   int glare_start_iter = 50;  // Defaults to grid_start_iter / 4
+  int total_iterations = 0;   // 0 = constant lr for unit tests; Trainer sets cfg_.total_iterations
+  float glare_lr_scale = 0.5f;  // Glare lr relative to exposure/grid lr (0.002 * 0.5 = 0.001)
+  float glare_max_val = 1.5f;
+  float light_ev_clamp = 6.0f;
 
   // Global-log-depth CameraLightGrid depth span & working distance anchor (~1.5 - 2.5 m).
   float d_min_light = 0.25f;
@@ -46,7 +51,14 @@ struct AppearanceConfig {
   float light_l2_weight = 0.00005f;
   float light_depth_smooth_weight = 0.0001f;
   float bilateral_smooth_weight = 0.05f;
+  float bilateral_zero_prior_weight = 0.01f;
+  float bilateral_tv_weight = 10.0f;
+  float bilateral_chroma_weight = 0.15f;
+  float bilateral_ev_clamp = 1.0f;
   float glare_tv_weight = 0.04f;
+  bool auto_lr = false;
+  int num_train_views = 1;
+  float reference_lr = 0.002f;
 };
 
 struct AppearanceForwardInput {
@@ -64,6 +76,9 @@ struct AppearanceForwardInput {
   const float* bg_rgb = nullptr;          // [3, H, W] if bg_is_image
   bool bg_is_image = false;
   float bg_solid[3] = {0.0f, 0.0f, 0.0f};
+  const uint16_t* depth_u16 = nullptr;    // Optional GT supervision depth [sup_H, sup_W]
+  int sup_width = 0;
+  int sup_height = 0;
 };
 
 struct AppearanceForwardOutput {
@@ -86,8 +101,13 @@ struct AppearanceBackwardInput {
   const float* bg_rgb = nullptr;          // [3, H, W] if bg_is_image
   bool bg_is_image = false;
   float bg_solid[3] = {0.0f, 0.0f, 0.0f};
+  const uint16_t* depth_u16 = nullptr;    // Optional GT supervision depth [sup_H, sup_W]
+  int sup_width = 0;
+  int sup_height = 0;
 
-  const float* v_corrected_rgb = nullptr;  // [3, H, W]
+  const uint8_t* mask_band = nullptr;          // [H, W] optional; excludes Sky/Ignore from appearance grids
+  const float* v_corrected_rgb = nullptr;      // [3, H, W]
+  const float* v_spatially_lit_rgb = nullptr;  // [3, H, W] optional decoupled SSIM/Sobel grad
 };
 
 struct AppearanceBackwardOutput {
@@ -152,7 +172,9 @@ class PhysicalAppearanceChain {
             int active_lens = -1);
 
   // Explicit gauge-projection entry point (useful for tests or manual perturbation resets).
-  void apply_gauge_projections(cudaStream_t stream = nullptr, int active_frame = -1);
+  void apply_gauge_projections(cudaStream_t stream = nullptr,
+                               int active_frame = -1,
+                               int active_lens = -1);
 
   int num_frames() const noexcept { return num_frames_; }
   int num_lenses() const noexcept { return num_lenses_; }
@@ -190,8 +212,12 @@ class PhysicalAppearanceChain {
   int num_frames_ = 0;
   int num_lenses_ = 0;
   int adam_step_ = 0;
+  int bilat_global_step_ = 0;
+  int glare_global_step_ = 0;
   std::vector<int> frame_steps_;
+  std::vector<int> bilat_steps_;
   std::vector<int> lens_steps_;
+  std::vector<int> glare_steps_;
   GpuBuffer<uint8_t> train_frame_mask_;
 
   // Parameters
@@ -214,6 +240,10 @@ class PhysicalAppearanceChain {
   GpuBuffer<float> m_glare_, v_glare_;
   GpuBuffer<float> m_exp_, v_exp_;
   GpuBuffer<float> m_col_, v_col_;
+
+  // Scratch for per-frame auto depth bounds [mean-2*std, 1/max(4*std, 0.25)]
+  mutable GpuBuffer<float> bilat_depth_reduce_;
+  mutable GpuBuffer<float> bilat_depth_bounds_;
 };
 
 }  // namespace geosun::splat

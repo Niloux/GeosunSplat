@@ -240,8 +240,8 @@ TEST(GaussianModelTest, InitFromPointsCompactAndSkyboxSH) {
 
   std::vector<float> h_scales;
   model.log_scales.download(h_scales);
-  // Nearest neighbor distance on 0.5m grid is 0.5m -> log(0.5) ~ -0.693.
-  EXPECT_NEAR(std::exp(h_scales[0]), 0.5f, 0.15f);
+  // Initial scale follows master:initial_scales.cu: 0.25 * (d0 + d1) on 0.5m grid = 0.25m.
+  EXPECT_NEAR(std::exp(h_scales[0]), 0.25f, 0.05f);
 
   // Mark half as deleted and compact.
   std::vector<uint8_t> h_mask(64, 0);
@@ -575,7 +575,19 @@ TEST(SupervisionPackAndSceneBundleTest, RoundTripAndMaskPriorityDownsample) {
   EXPECT_EQ(cudaMemcpy(got_normal.data(), batch.normal_oct16, 32, cudaMemcpyDeviceToHost), cudaSuccess);
   EXPECT_EQ(got_depth, depth_u16);
   EXPECT_EQ(got_normal, normal_oct16);
-  EXPECT_GT(prefetcher.cached_jpeg_bytes(), 0u);
+  const size_t first_epoch_cache_bytes = prefetcher.cached_jpeg_bytes();
+  EXPECT_GT(first_epoch_cache_bytes, 0u);
+
+  // Epoch 2 hit against DecodedPackCpu RAM cache: must reproduce identical outputs without cache growth.
+  prefetcher.enqueue_schedule(sched);
+  auto batch_res2 = prefetcher.next_frame_result();
+  ASSERT_TRUE(batch_res2.has_value()) << batch_res2.error();
+  std::vector<uint16_t> got_depth2(16), got_normal2(16);
+  EXPECT_EQ(cudaMemcpy(got_depth2.data(), batch_res2->depth_u16, 32, cudaMemcpyDeviceToHost), cudaSuccess);
+  EXPECT_EQ(cudaMemcpy(got_normal2.data(), batch_res2->normal_oct16, 32, cudaMemcpyDeviceToHost), cudaSuccess);
+  EXPECT_EQ(got_depth2, depth_u16);
+  EXPECT_EQ(got_normal2, normal_oct16);
+  EXPECT_EQ(prefetcher.cached_jpeg_bytes(), first_epoch_cache_bytes);
 }
 
 TEST(FramePrefetcherTest, AsyncMultiSlotNonBlockingStreamAndInterleavedEval) {

@@ -56,7 +56,7 @@ struct RenderSettings {
   bool apply_appearance = true;
   bool enable_sb = true;
   bool mip_filter = false;
-  float vfov_deg = 60.0f;
+  float vfov_deg = 90.0f;
   float fisheye_fov_deg = 160.0f;
   float depth_near = 0.2f;
   float depth_far = 35.0f;
@@ -230,8 +230,7 @@ class CudaViewportRenderer {
   cudaStream_t stream() const noexcept { return viewer_stream_; }
 
  private:
-  bool renderSplatInternal(
-      ID3D11Device* d3d_device,
+  bool enqueueSplatModelWork(
       CudaD3D11Texture& target,
       const GaussianModel& model,
       const SkyboxSH* skybox,
@@ -241,6 +240,15 @@ class CudaViewportRenderer {
       int width,
       int height,
       const RenderSettings& settings,
+      bool& use_corrected_rgb_out,
+      std::string& error_out);
+
+  bool finalizeSplatToTarget(
+      CudaD3D11Texture& target,
+      int width,
+      int height,
+      const RenderSettings& settings,
+      bool use_corrected_rgb,
       std::string& error_out);
 
   CameraFrameMeta buildFrameMeta(
@@ -253,16 +261,6 @@ class CudaViewportRenderer {
   void ensureRenderBuffers(int width, int height);
   bool ensurePointCloudZBuffer(size_t hw);
   bool ensurePointCloudCache(std::span<const float> xyz, std::span<const uint8_t> rgb, size_t hw);
-
-  bool renderSplatPointCloudInternal(
-      CudaD3D11Texture& target,
-      const GaussianModel& model,
-      const NavCamera& nav,
-      const CameraEntry* locked_cam,
-      int width,
-      int height,
-      const RenderSettings& settings,
-      std::string& error_out);
 
   cudaStream_t viewer_stream_ = nullptr;
   PhaseArena arena_;

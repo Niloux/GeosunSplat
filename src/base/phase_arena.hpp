@@ -34,6 +34,7 @@ class PhaseArena {
   void reset() noexcept;
   void* allocate(size_t bytes, size_t align = 256);
   void release() noexcept;
+  void trim_excess(size_t keep_mapped_bytes) noexcept;
 
   raster::ScratchAllocator as_scratch_allocator() noexcept;
 

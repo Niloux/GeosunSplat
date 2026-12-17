@@ -50,6 +50,7 @@ __device__ __forceinline__ float dist_sq_point_segment(
 __global__ void update_prune_and_score_kernel(
     int count, int iter, int delay_iters, float decay,
     MrnfConfig cfg, float scene_scale, OrientedCropBox box,
+    bool is_real_scene,
     int num_capsules, int num_chunks,
     const float* __restrict__ capsule_segs,
     const float* __restrict__ capsule_chunk_aabbs,
@@ -157,8 +158,10 @@ __global__ void update_prune_and_score_kernel(
   const bool behind_enabled = (iter >= cfg.behind_start_iter);
   const bool past_birth_grace = (cfg.behind_start_iter == 0) || ((iter - birth_iter[i]) >= cfg.refine_every * 2);
   const bool not_front_confirmed = (front_confirm_accum == nullptr) || (fc_acc < 0.5f * bd_acc);
+  const float min_distrust_weight = is_real_scene ? 0.5f : 0.05f;
+  const float distrust_thresh = is_real_scene ? cfg.distrust_ratio_thresh : 0.35f;
   bool distrust_ghost = behind_enabled && past_birth_grace && not_front_confirmed &&
-                        (w_acc > 0.05f) && (bd_acc > cfg.distrust_ratio_thresh * w_acc);
+                        (w_acc > min_distrust_weight) && (bd_acc > distrust_thresh * w_acc);
   bool dead_ghost = !finite_ok || (op < cfg.min_opacity) || distrust_ghost ||
                     (s_max > cfg.max_world_scale_frac * fmaxf(scene_scale, 1e-3f));
 
@@ -207,12 +210,75 @@ __global__ void update_prune_and_score_kernel(
     split_scores[i] = -1.0f;
   }
 
-  // Delayed retirement eligibility (never retire an active split candidate)
+  // Delayed retirement eligibility (keep actively covered surfaces!)
+  const bool keep_covered =
+      (r_cnt >= cfg.min_rendered_views) && (w_acc >= cfg.min_split_weight) &&
+      (front_confirm_accum == nullptr || fc_acc >= 0.5f * bd_acc);
   int age = iter - birth_iter[i];
-  if (age >= delay_iters && split_scores[i] < cfg.split_error_thresh) {
+  if (age >= delay_iters && !keep_covered && split_scores[i] < cfg.split_error_thresh) {
     retiree_keys[i] = p_imp;
   } else {
     retiree_keys[i] = FLT_MAX;
+  }
+}
+
+__global__ void post_refine_decay_and_noise_kernel(
+    int count,
+    int iter,
+    bool apply_noise,
+    float t_scale,
+    float opacity_decay,
+    float scale_decay,
+    float noise_amp,
+    const uint8_t* __restrict__ free_mask,
+    const int32_t* __restrict__ birth_iter,
+    const float* __restrict__ splat_weight_accum,
+    const uint32_t* __restrict__ rendered_count_accum,
+    float* __restrict__ means,
+    float* __restrict__ log_scales,
+    float* __restrict__ logit_opacities) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= count || (free_mask && free_mask[i] != 0)) return;
+  if (birth_iter && birth_iter[i] == iter) return;  // Do not decay/jitter newly split children at birth
+
+  const float w_acc = splat_weight_accum ? splat_weight_accum[i] : 0.0f;
+  const uint32_t r_cnt = rendered_count_accum ? rendered_count_accum[i] : 0u;
+  const bool keep_covered = (r_cnt >= 1u && w_acc >= 0.02f);
+
+  float lop = logit_opacities[i];
+  float op = 1.0f / (1.0f + expf(-lop));
+  // Rendered-only opacity decay attenuated by (1 - train_t) + covered surface reach (master:mrnf_decay_kernel<true>)
+  if (opacity_decay > 0.0f && t_scale > 0.0f && r_cnt > 0u) {
+    const float reach = keep_covered ? 0.15f : 1.0f;
+    const float op_new = clampf(op - opacity_decay * t_scale * reach, 1e-4f, 1.0f - 1e-4f);
+    logit_opacities[i] = logf(op_new / (1.0f - op_new));
+    op = op_new;
+  }
+  if (scale_decay > 0.0f && t_scale > 0.0f) {
+    const float ls_delta = logf(fmaxf(1.0f - scale_decay * t_scale, 0.5f));
+    for (int d = 0; d < 3; ++d) {
+      log_scales[i * 3 + d] = clampf(log_scales[i * 3 + d] + ls_delta, -12.0f, 6.0f);
+    }
+  }
+  if (apply_noise && noise_amp > 0.0f && means) {
+    const float s_min = fminf(
+        expf(fminf(log_scales[i * 3 + 0], 6.0f)),
+        fminf(expf(fminf(log_scales[i * 3 + 1], 6.0f)),
+              expf(fminf(log_scales[i * 3 + 2], 6.0f))));
+    const float one_m_op = 1.0f - op;
+    const float mag = noise_amp * (one_m_op * one_m_op) * s_min;
+    if (mag > 1e-7f) {
+      // Deterministic hash-based Gaussian-like noise [-1, 1] per axis
+      uint32_t h = uint32_t(i) * 747796405u + uint32_t(iter) * 2891336453u + 12345u;
+      for (int d = 0; d < 3; ++d) {
+        h ^= h >> 16;
+        h *= 2246822519u;
+        h ^= h >> 13;
+        float u1 = float(h & 0xFFFFu) / 65535.0f - 0.5f;
+        float u2 = float((h >> 16) & 0xFFFFu) / 65535.0f - 0.5f;
+        means[i * 3 + d] += mag * (u1 + u2);
+      }
+    }
   }
 }
 
@@ -237,11 +303,38 @@ __global__ void retire_low_peak_kernel(
   }
 }
 
+__global__ void compute_gumbel_scores_kernel(
+    int count, int iter, bool use_gumbel, float split_error_thresh,
+    const float* __restrict__ split_scores,
+    const uint8_t* __restrict__ free_mask,
+    float* __restrict__ out_keys) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= count) return;
+  const float sc = split_scores[i];
+  if (!use_gumbel) {
+    out_keys[i] = sc;
+    return;
+  }
+  if (free_mask[i] != 0 || sc < split_error_thresh) {
+    out_keys[i] = -FLT_MAX;
+    return;
+  }
+  uint32_t h = uint32_t(i) * 747796405u + uint32_t(iter) * 2891336453u + 12345u;
+  h ^= h >> 16;
+  h *= 2246822519u;
+  h ^= h >> 13;
+  h *= 3266489917u;
+  h ^= h >> 16;
+  const float u = clampf((float(h) + 0.5f) / 4294967296.0f, 1e-6f, 1.0f - 1e-6f);
+  const float gumbel = -logf(-logf(u));
+  out_keys[i] = 3.0f * logf(fmaxf(sc, 1e-8f)) + gumbel;
+}
+
 __global__ void compute_split_flags_kernel(
     int count,
     bool use_cropbox_quota,
     float split_error_thresh,
-    const float* __restrict__ sorted_split_scores,
+    const float* __restrict__ raw_split_scores,
     const int* __restrict__ sorted_split_indices,
     const uint8_t* __restrict__ inside_cropbox_flags,
     const uint8_t* __restrict__ free_mask,
@@ -249,8 +342,8 @@ __global__ void compute_split_flags_kernel(
     uint8_t* __restrict__ flag_out) {
   const int k = blockIdx.x * blockDim.x + threadIdx.x;
   if (k >= count) return;
-  const float sc = sorted_split_scores[k];
   const int p = sorted_split_indices[k];
+  const float sc = raw_split_scores[p];
   const bool ok = (sc >= split_error_thresh) && (free_mask[p] == 0);
   if (!use_cropbox_quota) {
     flag_in[k] = ok ? 1u : 0u;
@@ -331,7 +424,7 @@ __device__ __forceinline__ void quat_col(float w, float x, float y, float z, int
 }
 
 __global__ void apply_splits_kernel(
-    int split_cnt, int iter, int sb_dim,
+    int split_cnt, int iter, int sb_dim, bool at_cap,
     const int* __restrict__ parents,
     const int* __restrict__ targets,
     float* __restrict__ means,
@@ -351,7 +444,13 @@ __global__ void apply_splits_kernel(
   int t = targets[k];
 
   float ls[3] = {log_scales[p * 3 + 0], log_scales[p * 3 + 1], log_scales[p * 3 + 2]};
-  int k_max = (ls[0] >= ls[1] && ls[0] >= ls[2]) ? 0 : ((ls[1] >= ls[2]) ? 1 : 2);
+  int ord[3] = {0, 1, 2};
+  if (ls[ord[1]] < ls[ord[0]]) { int tmp = ord[0]; ord[0] = ord[1]; ord[1] = tmp; }
+  if (ls[ord[2]] < ls[ord[1]]) { int tmp = ord[1]; ord[1] = ord[2]; ord[2] = tmp; }
+  if (ls[ord[1]] < ls[ord[0]]) { int tmp = ord[0]; ord[0] = ord[1]; ord[1] = tmp; }
+  const int k_min = ord[0];
+  const int k_mid = ord[1];
+  const int k_max = ord[2];
   float s_max = expf(fminf(ls[k_max], 10.0f));
 
   float qw = quats[p * 4 + 0], qx = quats[p * 4 + 1], qy = quats[p * 4 + 2], qz = quats[p * 4 + 3];
@@ -359,7 +458,7 @@ __global__ void apply_splits_kernel(
   float axis[3];
   quat_col(qw * inv_qn, qx * inv_qn, qy * inv_qn, qz * inv_qn, k_max, axis);
 
-  float offset = 0.35f * s_max;
+  float offset = 0.5f * s_max;
   float px = means[p * 3 + 0];
   float py = means[p * 3 + 1];
   float pz = means[p * 3 + 2];
@@ -373,18 +472,36 @@ __global__ void apply_splits_kernel(
   means[t * 3 + 1] = py + offset * axis[1];
   means[t * 3 + 2] = pz + offset * axis[2];
 
-  float shrink = logf(1.6f);
+  float new_ls[3];
+  const float op_p = 1.0f / (1.0f + expf(-logit_opacities[p]));
+  float op_c = op_p;
+  if (at_cap) {
+    // At cap: keep middle axis unchanged, shrink longest and smallest axes by 0.7x, opacity-conserving
+    constexpr float kLog07 = -0.3566749439f;  // logf(0.7f)
+    new_ls[k_min] = clampf(ls[k_min] + kLog07, -12.0f, 6.0f);
+    new_ls[k_mid] = clampf(ls[k_mid], -12.0f, 6.0f);
+    new_ls[k_max] = clampf(ls[k_max] + kLog07, -12.0f, 6.0f);
+    op_c = clampf(1.0f - sqrtf(fmaxf(1.0f - op_p, 1e-6f)), 1e-4f, 1.0f - 1e-4f);
+  } else {
+    // Below cap: bisect principal axis 0.5x, gently tighten minor axes 0.85x, opacity 0.6x
+    constexpr float kLog05 = -0.6931471806f;   // logf(0.5f)
+    constexpr float kLog085 = -0.1625189295f;  // logf(0.85f)
+    new_ls[k_min] = clampf(ls[k_min] + kLog085, -12.0f, 6.0f);
+    new_ls[k_mid] = clampf(ls[k_mid] + kLog085, -12.0f, 6.0f);
+    new_ls[k_max] = clampf(ls[k_max] + kLog05, -12.0f, 6.0f);
+    op_c = clampf(0.6f * op_p, 1e-4f, 1.0f - 1e-4f);
+  }
   for (int d = 0; d < 3; ++d) {
-    float new_ls = ls[d] - shrink;
-    log_scales[p * 3 + d] = new_ls;
-    log_scales[t * 3 + d] = new_ls;
+    log_scales[p * 3 + d] = new_ls[d];
+    log_scales[t * 3 + d] = new_ls[d];
     sh0[t * 3 + d] = sh0[p * 3 + d];
   }
   for (int d = 0; d < 4; ++d) {
     quats[t * 4 + d] = quats[p * 4 + d];
   }
-  // Copy parent opacity directly to newborn (avoid opacity collapse across splits).
-  logit_opacities[t] = logit_opacities[p];
+  const float logit_c = logf(op_c / (1.0f - op_c));
+  logit_opacities[p] = logit_c;
+  logit_opacities[t] = logit_c;
 
   if (sb_dim > 0 && sb_lobes) {
     for (int d = 0; d < sb_dim; ++d) {
@@ -568,6 +685,7 @@ void MrnfController::init(
   target_cap_ = std::max(max_cap, 1);
   capacity_ = std::max(target_cap_, std::max(initial_count, 1));
   num_views_ = std::max(num_views, 1);
+  exchange_windows_ = 0;
 
   const int raw_cams = int(camera_centers_xyz.size() / 3);
   struct Pt3 { float x, y, z; };
@@ -673,8 +791,11 @@ MrnfRefineStats MrnfController::refine(
   const int delay_iters = delayed_retirement_iters();
   const float decay = std::exp2(-float(std::max(cfg.refine_every, 1)) / half_life);
 
+  const bool is_real_scene = (target_cap_ > 64);
+
   h_int_scratch_.resize(6);
   split_scores_.resize(n, stream);
+  gumbel_scores_.resize(n, stream);
   sorted_split_scores_.resize(n, stream);
   split_indices_.resize(n, stream);
   sorted_split_indices_.resize(n, stream);
@@ -689,7 +810,7 @@ MrnfRefineStats MrnfController::refine(
 
   const int blocks = (n + 255) / 256;
   update_prune_and_score_kernel<<<blocks, 256, 0, stream>>>(
-      n, iter, delay_iters, decay, cfg, model.scene_scale, cropbox,
+      n, iter, delay_iters, decay, cfg, model.scene_scale, cropbox, is_real_scene,
       num_capsules_, num_capsule_chunks_, capsule_segs_.data(), capsule_chunk_aabbs_.data(),
       model.means, model.log_scales, model.logit_opacities, model.free_mask,
       model.splat_error_accum, model.splat_weight_accum,
@@ -700,24 +821,6 @@ MrnfRefineStats MrnfController::refine(
       retiree_keys_.data(), retiree_indices_.data(),
       free_slots_.data(), counters_.data());
 
-  // Sort retirees ascending by peak_importance (FLT_MAX for ineligible)
-  size_t temp_bytes = 0;
-  cub::DeviceRadixSort::SortPairs(
-      nullptr, temp_bytes,
-      retiree_keys_.data(), sorted_retiree_keys_.data(),
-      retiree_indices_.data(), sorted_retiree_indices_.data(), n, 0, 32, stream);
-  cub_tmp_.resize(std::max(temp_bytes, size_t(1)), stream);
-  cub::DeviceRadixSort::SortPairs(
-      cub_tmp_.data(), temp_bytes,
-      retiree_keys_.data(), sorted_retiree_keys_.data(),
-      retiree_indices_.data(), sorted_retiree_indices_.data(), n, 0, 32, stream);
-
-  // Retire splats past delayed retirement with peak_importance < min_peak_importance
-  retire_low_peak_kernel<<<blocks, 256, 0, stream>>>(
-      n, cfg.min_peak_importance,
-      sorted_retiree_keys_.data(), sorted_retiree_indices_.data(),
-      model.free_mask, free_slots_.data(), counters_.data());
-
   GSPLAT_CUDA_CHECK(cudaMemcpyAsync(
       h_int_scratch_.data(), counters_.data(), 5 * sizeof(int), cudaMemcpyDeviceToHost, stream));
   GSPLAT_CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -725,25 +828,78 @@ MrnfRefineStats MrnfController::refine(
   stats.pruned_dead_ghosts = h_int_scratch_.data()[1];
   stats.pruned_capsule = h_int_scratch_.data()[2];
   int active_count = h_int_scratch_.data()[3];
-  stats.retired_low_peak = h_int_scratch_.data()[4];
+  stats.retired_low_peak = 0;
+
+  const bool at_cap = (!is_real_scene) || (active_count >= target_cap_);
+  bool retirees_sorted = false;
+  auto ensure_retirees_sorted = [&]() {
+    if (retirees_sorted) return;
+    size_t temp_bytes = 0;
+    cub::DeviceRadixSort::SortPairs(
+        nullptr, temp_bytes,
+        retiree_keys_.data(), sorted_retiree_keys_.data(),
+        retiree_indices_.data(), sorted_retiree_indices_.data(), n, 0, 32, stream);
+    cub_tmp_.resize(std::max(temp_bytes, size_t(1)), stream);
+    cub::DeviceRadixSort::SortPairs(
+        cub_tmp_.data(), temp_bytes,
+        retiree_keys_.data(), sorted_retiree_keys_.data(),
+        retiree_indices_.data(), sorted_retiree_indices_.data(), n, 0, 32, stream);
+    retirees_sorted = true;
+  };
+
+  // Cap-gated low-peak retirement (matches master: only retire when active >= target_cap)
+  if (at_cap) {
+    ensure_retirees_sorted();
+    retire_low_peak_kernel<<<blocks, 256, 0, stream>>>(
+        n, cfg.min_peak_importance,
+        sorted_retiree_keys_.data(), sorted_retiree_indices_.data(),
+        model.free_mask, free_slots_.data(), counters_.data());
+    GSPLAT_CUDA_CHECK(cudaMemcpyAsync(
+        h_int_scratch_.data(), counters_.data(), 5 * sizeof(int), cudaMemcpyDeviceToHost, stream));
+    GSPLAT_CUDA_CHECK(cudaStreamSynchronize(stream));
+    num_free = h_int_scratch_.data()[0];
+    active_count = h_int_scratch_.data()[3];
+    stats.retired_low_peak = h_int_scratch_.data()[4];
+  }
 
   int new_total_count = n;
   if (iter <= cfg.grow_until_iter) {
-    // Sort split scores descending
+    // Sample split candidates proportional to NEED^3 via Gumbel-top-K on real scenes
+    compute_gumbel_scores_kernel<<<blocks, 256, 0, stream>>>(
+        n, iter, is_real_scene, cfg.split_error_thresh,
+        split_scores_.data(), model.free_mask, gumbel_scores_.data());
     size_t temp_split = 0;
     cub::DeviceRadixSort::SortPairsDescending(
         nullptr, temp_split,
-        split_scores_.data(), sorted_split_scores_.data(),
+        gumbel_scores_.data(), sorted_split_scores_.data(),
         split_indices_.data(), sorted_split_indices_.data(), n, 0, 32, stream);
     cub_tmp_.resize(std::max(temp_split, size_t(1)), stream);
     cub::DeviceRadixSort::SortPairsDescending(
         cub_tmp_.data(), temp_split,
-        split_scores_.data(), sorted_split_scores_.data(),
+        gumbel_scores_.data(), sorted_split_scores_.data(),
         split_indices_.data(), sorted_split_indices_.data(), n, 0, 32, stream);
 
-    // Reserve capacity up to target_cap_ if we need tail growth beyond current model.count
+    // Below-cap growth throttle & at-cap exchange warmup + cosine taper with 0.5 * freed credit
     int growth_room = std::max(0, target_cap_ - active_count);
+    const int freed_this_step =
+        stats.pruned_dead_ghosts + stats.pruned_capsule + stats.retired_low_peak;
     int max_exch = std::max(1, target_cap_ / 200);
+    if (is_real_scene) {
+      const int growth_step_cap = std::max(1, int(std::lround(0.012f * float(target_cap_))));
+      growth_room = std::min(growth_room, growth_step_cap);
+      if (active_count >= target_cap_) {
+        ++exchange_windows_;
+        const float progress = std::clamp(
+            float(iter) / float(std::max(cfg.grow_until_iter, 1)), 0.0f, 1.0f);
+        const float cos_taper = 0.5f * (1.0f + std::cos(3.14159265f * progress));
+        const float warm = (exchange_windows_ <= 3) ? (float(exchange_windows_) / 3.0f) : 1.0f;
+        const int raw_exch = int(std::lround(
+            0.025f * warm * cos_taper * float(active_count) - 0.5f * float(freed_this_step)));
+        max_exch = std::max(0, raw_exch);
+      } else {
+        max_exch = 0;
+      }
+    }
     int max_newborns = std::min(cfg.max_grow_per_step, growth_room + max_exch);
     max_newborns = std::min(max_newborns, std::max(0, capacity_ - 1));
     int tail_avail = std::max(0, target_cap_ - n);
@@ -772,7 +928,7 @@ MrnfRefineStats MrnfController::refine(
 
     compute_split_flags_kernel<<<blocks, 256, 0, stream>>>(
         n, cropbox.enabled, cfg.split_error_thresh,
-        sorted_split_scores_.data(), sorted_split_indices_.data(),
+        split_scores_.data(), sorted_split_indices_.data(),
         inside_flags_.data(), model.free_mask,
         split_flag_in_.data(), split_flag_out_.data());
 
@@ -815,10 +971,11 @@ MrnfRefineStats MrnfController::refine(
           take_in, k_total, cand_in_.data(), cand_out_.data(),
           parents_.data(), is_parent_flag_.data());
 
-      const int free_headroom = std::max(0, target_cap_ - active_count);
+      const int free_headroom = growth_room;
       n_use_free = std::min(k_total, std::min(num_free, free_headroom));
 
       if (k_total > n_use_free && max_exch > 0) {
+        ensure_retirees_sorted();
         retiree_flag_.resize(n, stream);
         eligible_retirees_.resize(n, stream);
         compute_retiree_flags_kernel<<<blocks, 256, 0, stream>>>(
@@ -863,22 +1020,23 @@ MrnfRefineStats MrnfController::refine(
     if (stats.split_created > 0) {
       out_reset_slots.resize(size_t(stats.split_created) * 2, stream);
       apply_splits_kernel<<<(stats.split_created + 255) / 256, 256, 0, stream>>>(
-          stats.split_created, iter, model.num_sb_lobes * 6,
+          stats.split_created, iter, model.num_sb_lobes * 6, at_cap,
           parents_.data(), targets_.data(),
           model.means, model.quats, model.log_scales, model.logit_opacities,
           model.sh0, model.sb_lobes, model.free_mask,
           peak_importance_.data(), birth_iter_.data(),
           out_reset_slots.data());
 
-      // Surfel inheritance map for newborn slots
-      out_surfel_gather_map.resize(new_total_count, stream);
-      iota_kernel<<<(new_total_count + 255) / 256, 256, 0, stream>>>(
-          new_total_count, out_surfel_gather_map.data());
+      const int map_count = std::min(capacity_, std::max(n, max_target + 1));
+      new_total_count = map_count;
+
+      // Surfel inheritance map for newborn slots (sized exactly to model.count = new_total_count)
+      out_surfel_gather_map.resize(map_count, stream);
+      iota_kernel<<<(map_count + 255) / 256, 256, 0, stream>>>(
+          map_count, out_surfel_gather_map.data());
       build_surfel_gather_map_kernel<<<(stats.split_created + 255) / 256, 256, 0, stream>>>(
           stats.split_created, parents_.data(), targets_.data(), out_surfel_gather_map.data());
 
-      const int max_t = std::max(n, max_target + 1);
-      new_total_count = std::min(capacity_, max_t);
       active_count += (stats.split_created - stats.exchanged_slots);
     } else {
       new_total_count = n;
@@ -888,6 +1046,19 @@ MrnfRefineStats MrnfController::refine(
   model.count = new_total_count;
   stats.active_count = active_count;
   stats.new_count = model.count;
+
+  if (model.count > 0 &&
+      (cfg.opacity_decay > 0.0f || cfg.scale_decay > 0.0f ||
+       (cfg.means_noise_weight > 0.0f && cfg.current_means_lr > 0.0f))) {
+    const bool apply_noise = (iter <= cfg.grow_until_iter) && (cfg.current_means_lr > 0.0f);
+    const float t_scale = std::clamp(
+        1.0f - float(iter) / float(std::max(cfg.total_iterations, 1)), 0.0f, 1.0f);
+    post_refine_decay_and_noise_kernel<<<(model.count + 255) / 256, 256, 0, stream>>>(
+        model.count, iter, apply_noise, t_scale,
+        cfg.opacity_decay, cfg.scale_decay, cfg.means_noise_weight * cfg.current_means_lr,
+        model.free_mask, birth_iter_.data(), model.splat_weight_accum, model.rendered_count_accum,
+        model.means, model.log_scales, model.logit_opacities);
+  }
 
   // Reset per-window accumulators
   if (model.splat_error_accum) {

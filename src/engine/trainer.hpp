@@ -4,6 +4,7 @@
 #include "base/gpu_buffer.hpp"
 #include "base/phase_arena.hpp"
 #include "base/result.hpp"
+#include "base/viewer_admission.hpp"
 #include "engine/appearance/physical_appearance_chain.hpp"
 #include "engine/density/mrnf_controller.hpp"
 #include "engine/eval/evaluator.hpp"
@@ -19,6 +20,8 @@
 
 #include <cuda_runtime.h>
 #include <array>
+#include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <mutex>
@@ -93,6 +96,9 @@ class Trainer {
   std::shared_mutex& model_access_mutex() const noexcept { return model_access_mutex_; }
   void begin_model_read(cudaStream_t reader_stream) const;
   void end_model_read(cudaStream_t reader_stream) const;
+  void prepare_viewer_read() const;
+  void notify_viewer_acquired() const;
+  void cancel_viewer_wait() const;
   int lens_index_for_camera(int32_t camera_id) const noexcept {
     const auto it = camera_to_lens_.find(camera_id);
     return it != camera_to_lens_.end() ? it->second : 0;
@@ -104,6 +110,7 @@ class Trainer {
   void wait_for_model_readers(cudaStream_t writer_stream);
   void wait_for_model_readers_host();
   void record_params_ready(cudaStream_t stream);
+  void pace_for_viewer_if_needed();
 
   TrainConfig cfg_{};
   OrientedCropBox cropbox_{};
@@ -111,6 +118,7 @@ class Trainer {
   std::vector<uint32_t> train_indices_;
   std::vector<uint32_t> eval_indices_;
   std::unordered_map<int32_t, int> camera_to_lens_;
+  float sky_up_[3] = {0.0f, -1.0f, 0.0f};
 
   GaussianModel model_;
   SkyboxSH skybox_;
@@ -138,15 +146,21 @@ class Trainer {
   GpuBuffer<float> bg_rgb_;
 
   GpuBuffer<float> v_corrected_rgb_;
+  GpuBuffer<float> v_spatially_lit_rgb_;
   GpuBuffer<float> v_raw_rgb_;
   GpuBuffer<float> v_alpha_;
   GpuBuffer<float> v_expected_depth_coupled_;
   GpuBuffer<float> v_expected_depth_value_only_;
+  GpuBuffer<float> v_median_depth_;
   GpuBuffer<float> v_depth_m2_;
   GpuBuffer<float> v_normal_cam_value_only_;
   GpuBuffer<float> v_bg_rgb_;
   GpuBuffer<float> pixel_error_map_;
   GpuBuffer<float> behind_surface_limit_;
+  GpuBuffer<float> free_space_limit_;
+  GpuBuffer<float> free_space_weight_;
+  GpuBuffer<float> behind_surface_weight_;
+  GpuBuffer<float> prior_surface_depth_;
 
   // Reusable per-splat gradient & MRNF accumulators (sized to max_cap)
   int splat_buf_cap_ = 0;
@@ -163,8 +177,11 @@ class Trainer {
   GpuBuffer<uint32_t> rendered_count_accum_;
   GpuBuffer<float> splat_error_accum_;
   GpuBuffer<float> splat_weight_accum_;
+  GpuBuffer<float> frame_blend_weight_;
   GpuBuffer<float> behind_distrust_accum_;
   GpuBuffer<float> front_confirm_accum_;
+  GpuBuffer<float> behind_distrust_;
+  GpuBuffer<uint8_t> in_roi_mask_;
   GpuBuffer<uint8_t> splat_touched_;
   GpuBuffer<int> mrnf_reset_slots_;
   GpuBuffer<int> mrnf_surfel_gather_;
@@ -179,14 +196,23 @@ class Trainer {
   float cached_normal_loss_ = 0.0f;
   float cached_distortion_loss_ = 0.0f;
   float cached_reg_loss_ = 0.0f;
+  float cached_dc_max_rgb_ = 1.0f;
 
   // Periodic CUDA event timing (recorded only every 500 iterations)
   cudaStream_t train_stream_ = nullptr;
   mutable std::shared_mutex model_access_mutex_;
   mutable std::mutex stream_sync_mutex_;
+  mutable std::atomic<bool> viewer_active_{false};
+  mutable std::mutex admission_mutex_;
+  mutable std::condition_variable admission_cv_;
+  mutable ViewerAdmission viewer_admission_{};
+  mutable uint32_t viewer_waiters_{0};
+  uint32_t steps_owed_{0};
+  double ema_step_ms_{15.0};
+  bool stop_admission_{false};
   cudaEvent_t params_ready_event_ = nullptr;
   bool params_ready_recorded_ = false;
-  static constexpr size_t kReaderDoneRing = 4;
+  static constexpr size_t kReaderDoneRing = 8;
   std::array<cudaEvent_t, kReaderDoneRing> reader_done_events_{};
   mutable uint32_t reader_done_head_ = 0;
   mutable uint32_t reader_done_pending_ = 0;

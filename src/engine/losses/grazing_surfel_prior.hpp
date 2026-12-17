@@ -12,18 +12,28 @@ namespace geosun::splat {
 struct SplatRegularizerConfig {
   // GrazingSurfelPrior (0.25 m planar LAS surfels)
   bool use_surfel_prior = true;
+  bool surfel_require_planar = false;
+  int surfel_start_iter = 0;
+  int surfel_ramp_iters = 0;
   float surfel_radius_m = 0.25f;
   float grazing_cos_thresh = 0.35f;
   float front_thick_scale = 0.35f;
   float thickness_floor_m = 0.004f;  // 4 mm safety floor
   float grazing_weight = 0.02f;
+  float grazing_op_floor = 0.78f;    // Pull grazing surfels up toward 0.78 opacity
+  float grazing_op_weight = 0.25f;
   float free_space_trust_thresh = 0.25f;
 
   // Splat geometry & color regularizers
+  int total_iterations = 0;  // 0 = constant weight for unit tests; Trainer sets cfg_.total_iterations
   float opacity_reg = 0.005f;
   float scale_reg = 0.01f;
   float erank_reg = 0.001f;
   float dc_reg = 0.001f;
+  float dc_max_rgb = 1.0f;
+  float visible_opacity_entropy_reg = 0.0f;  // Trainer sets 0.9f when enabled
+  float sky_nullspace_reg = 0.0f;            // Trainer sets 0.025f when skybox active
+  int sky_sh_degree = 3;
   float max_screen_share = 0.08f;
   float max_screen_share_weight = 0.05f;
 
@@ -43,7 +53,9 @@ struct SplatRegularizerConfig {
 struct SplatRegularizerInput {
   int iter = 0;
   int count = 0;
+  int image_pixels = 0;  // W * H (0 = fallback to count for isolated unit tests)
   float cam_pos[3] = {0.0f, 0.0f, 0.0f};
+  float sky_up[3] = {0.0f, -1.0f, 0.0f};
   OrientedCropBox cropbox{};
 
   const float* means = nullptr;                  // [N * 3]
@@ -57,7 +69,12 @@ struct SplatRegularizerInput {
   const float* frame_screen_share = nullptr;     // [N], current frame screen share
   const float* behind_distrust_accum = nullptr;  // [N]
   const float* splat_weight_accum = nullptr;     // [N]
+  const float* frame_blend_weight = nullptr;     // [N] (single-frame coverage, cleared each step)
   const uint8_t* splat_touched = nullptr;        // [N] (1=touched by current frame)
+  const int32_t* vis_gids = nullptr;             // Optional sparse visible list [vis_count]
+  int vis_count = 0;
+  bool update_view_memory = false;               // Updates per-splat multi-view max_cos_inc
+  const float* sky_sh_coeffs_dev = nullptr;      // Optional [((deg+1)^2)*3] device skybox SH
 };
 
 struct SplatRegularizerGradOut {
@@ -87,12 +104,14 @@ class GrazingSurfelPrior {
 
   void ensure_capacity(int capacity, cudaStream_t stream = nullptr);
 
-  // Permutes or copies surfel anchors when MrnfController reorders/splits splats.
+  // Permutes or copies surfel anchors & view memory when MrnfController reorders/splits splats.
   void gather_from_indices(const int* new_to_old, int new_count, cudaStream_t stream = nullptr);
+
+  void reset_view_memory(cudaStream_t stream = nullptr);
 
   // Accumulates GrazingSurfelPrior (4 grazing terms + front_thick_scale=0.35 full-angle
   // thickness/normal alignment with 4 mm floor & free-space trust guard) AND
-  // scale/opacity/erank_reg/dc_reg/max_screen_share/SB L1+chroma decay into grad_out.
+  // scale/opacity/entropy/sky_nullspace/erank_reg/dc_reg/max_screen_share/SB decay into grad_out.
   void accumulate(const SplatRegularizerConfig& cfg,
                   const SplatRegularizerInput& in,
                   SplatRegularizerGradOut& grad_out,
@@ -108,11 +127,47 @@ class GrazingSurfelPrior {
   GpuBuffer<uint8_t> has_surfel_;     // [cap]
   GpuBuffer<float> surfel_anchors_;   // [cap * 3]
   GpuBuffer<float> surfel_normals_;   // [cap * 3]
+  GpuBuffer<float> max_cos_inc_;      // [cap]
   GpuBuffer<float> scalar_accum_;     // [3]: surfel, geom_reg, sb_reg
   GpuBuffer<uint8_t> tmp_has_;
   GpuBuffer<float> tmp_anchors_;
   GpuBuffer<float> tmp_normals_;
+  GpuBuffer<float> tmp_cos_;
   PinnedBuffer<float> h_scalars_;     // [3]
 };
+
+// Post-step multiplicative Spherical Beta color & chroma decay (master:gut_regularization.cu).
+void launch_sb_post_step_decay(int count,
+                               int num_sb_lobes,
+                               int iter,
+                               int sb_start_iter,
+                               float color_decay,
+                               float chroma_decay,
+                               const int32_t* vis_gids,
+                               int vis_count,
+                               const uint8_t* free_mask,
+                               const float* splat_weight_accum,
+                               float* sb_lobes,
+                               cudaStream_t stream = nullptr);
+
+void launch_prepare_behind_firewall(int count,
+                                    const int32_t* vis_gids,
+                                    int vis_count,
+                                    const float* means,
+                                    const float* behind_distrust_accum,
+                                    const float* front_confirm_accum,
+                                    const float* splat_weight_accum,
+                                    const OrientedCropBox& cropbox,
+                                    float* out_behind_distrust,
+                                    uint8_t* out_in_roi_mask,
+                                    cudaStream_t stream = nullptr);
+
+void launch_clear_vis_frame_state(int count,
+                                  const int32_t* vis_gids,
+                                  int vis_count,
+                                  float* frame_screen_share,
+                                  uint8_t* splat_touched,
+                                  float* frame_blend_weight = nullptr,
+                                  cudaStream_t stream = nullptr);
 
 }  // namespace geosun::splat

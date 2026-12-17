@@ -155,23 +155,52 @@ void PhaseArena::release() noexcept {
   use_vmm_ = false;
 }
 
+void PhaseArena::trim_excess(size_t keep_mapped_bytes) noexcept {
+  // Never trim while active allocations are in flight (caller must call after reset()).
+  if (offset_ > 0 || fallback_used_bytes() > 0) {
+    return;
+  }
+  while (!fallback_slabs_.empty() && mapped_bytes() > keep_mapped_bytes) {
+    if (fallback_slabs_.back().ptr != nullptr) {
+      cudaFree(fallback_slabs_.back().ptr);
+    }
+    fallback_slabs_.pop_back();
+  }
+  fallback_idx_ = 0;
+
+  if (use_vmm_ && va_base_ != 0 && vmm_chunks_.size() > 1) {
+    while (vmm_chunks_.size() > 1 && mapped_bytes_ - vmm_chunks_.back().size >= keep_mapped_bytes) {
+      const auto chunk = vmm_chunks_.back();
+      cuMemUnmap(static_cast<CUdeviceptr>(va_base_ + chunk.offset), chunk.size);
+      if (chunk.handle != 0) {
+        cuMemRelease(static_cast<CUmemGenericAllocationHandle>(chunk.handle));
+      }
+      mapped_bytes_ -= chunk.size;
+      vmm_chunks_.pop_back();
+    }
+  }
+}
+
 void* PhaseArena::allocate_fallback(size_t bytes, size_t align) {
-  while (fallback_idx_ < fallback_slabs_.size()) {
-    auto& slab = fallback_slabs_[fallback_idx_];
+  for (size_t i = 0; i < fallback_slabs_.size(); ++i) {
+    auto& slab = fallback_slabs_[i];
     const uintptr_t base = reinterpret_cast<uintptr_t>(slab.ptr);
     const uintptr_t aligned_addr = align_up(base + slab.offset, align);
     const size_t new_offset = static_cast<size_t>(aligned_addr - base) + bytes;
     if (new_offset <= slab.size) {
       slab.offset = new_offset;
+      fallback_idx_ = i;
       peak_used_bytes_ = std::max(peak_used_bytes_, used_bytes());
       return reinterpret_cast<void*>(aligned_addr);
     }
-    ++fallback_idx_;
   }
 
   const size_t slab_size = std::max(chunk_bytes_, bytes + align);
   void* ptr = nullptr;
-  GSPLAT_CUDA_CHECK(cudaMalloc(&ptr, slab_size));
+  if (cudaMalloc(&ptr, slab_size) != cudaSuccess || ptr == nullptr) {
+    (void)cudaGetLastError();
+    return nullptr;
+  }
   const uintptr_t base = reinterpret_cast<uintptr_t>(ptr);
   const uintptr_t aligned_addr = align_up(base, align);
   const size_t used = static_cast<size_t>(aligned_addr - base) + bytes;

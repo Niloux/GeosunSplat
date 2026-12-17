@@ -692,9 +692,11 @@ TEST(RasterTest, CentralFiniteDifferenceGradientParity) {
     }
 
     // Also test mip_filter=true finite-difference gradient parity!
-    // Nudge splat 1 off the kMinAlpha=1/255 discontinuous boundary pixel for smooth central FD.
+    // Nudge splats 0 & 1 off kMinAlpha=1/255 discontinuous boundary pixels for smooth central FD.
+    const float orig_m0 = setup.hg.means[0];
     const float orig_m3 = setup.hg.means[3];
-    setup.hg.means[3] = -0.24f;
+    setup.hg.means[0] = -0.33f;
+    setup.hg.means[3] = -0.22f;
     setup.hg.mip_filter = true;
     dg.upload(setup.hg);
     CUDA_CHECK(cudaMemset(g_bg.ptr, 0, 3 * P * sizeof(float)));
@@ -705,6 +707,7 @@ TEST(RasterTest, CentralFiniteDifferenceGradientParity) {
     check_fd_field(arena, setup, setup.hg.log_scales, g_ls.download(), 2.5e-4f, 1e-2f, 2e-2f, "mip_log_scales");
     check_fd_field(arena, setup, setup.hg.means, g_means.download(), 2.5e-4f, 1e-2f, 2e-2f, "mip_means");
     setup.hg.mip_filter = false;
+    setup.hg.means[0] = orig_m0;
     setup.hg.means[3] = orig_m3;
 }
 
@@ -724,13 +727,13 @@ TEST(RasterTest, ValueOnlyDepthAndNormalZeroOpacityGradAndMatchFD) {
     setup.cam.cx = 15.5f;
     setup.cam.cy = 15.5f;
 
-    // Use large scales + saturated logit_opacity = 12.0 so raw_alpha > 0.99 across center 2x2
-    // (alpha is clamped at 0.99 => w_i = 0.99 is constant wrt means/quats/scales, isolating value-only FD!)
+    // Use large scales + saturated logit_opacity = 12.0 so raw_alpha > 0.999 across center 2x2
+    // (alpha is clamped at 0.999 => w_i = 0.999 is constant wrt means/quats/scales, isolating value-only FD!)
     setup.hg.count = 1;
     setup.hg.means = {0.0f, 0.0f, 2.5f};
     setup.hg.quats = {0.90f, 0.25f, -0.20f, 0.30f};
     // Distinct scales so argmin(log_scales) = axis 2 is smooth
-    setup.hg.log_scales = {std::log(2.2f), std::log(1.8f), std::log(0.6f)};
+    setup.hg.log_scales = {std::log(3.6f), std::log(3.0f), std::log(1.0f)};
     setup.hg.logit_opacities = {12.0f};
     setup.hg.sh0 = {0.0f, 0.0f, 0.0f};
 
@@ -1186,7 +1189,7 @@ TEST(RasterTest, MipFilterSqrtEnergyAndFisheyeBehindCameraAndBehindFirewall) {
 
         // At center ray (d_g along z), det_raw / det_eff = (s0^2 / (s0^2 + v_mip))^2
         // Expected c_mip = sqrt(det_raw / det_eff) = s0^2 / (s0^2 + v_mip)
-        const float v_mip = 0.3f * 25.0f / (40.0f * 40.0f);
+        const float v_mip = 0.1f * 25.0f / (40.0f * 40.0f);
         const float ratio = (s0 * s0) / (s0 * s0 + v_mip);
         // Check peak pixel alpha matches ~ratio * exp(-0.5 * r^2) (much closer to ratio than sqrt(ratio))
         EXPECT_GT(max_a, 0.01f);
@@ -1294,13 +1297,183 @@ TEST(RasterTest, MipFilterSqrtEnergyAndFisheyeBehindCameraAndBehindFirewall) {
         EXPECT_GT(h_vsh[0], 0.0f);
         EXPECT_GT(h_bp[0], 0.4f);
 
-        // Behind splat (1) behind bk_lim with T_1 < 0.85 -> color firewall zeros v_sh0!
+        // Behind splat (1) behind bk_lim with T_1 < 0.85 -> records behind_distrust & 0 front_confirm,
+        // while keeping sh0 color active (Phase 1-v8 firewall) and detaching depth/normal behind prior!
         EXPECT_GT(h_bd[1], 1.0f);
         EXPECT_FLOAT_EQ(h_fc[1], 0.0f);
-        EXPECT_FLOAT_EQ(h_vsh[3], 0.0f);
-        EXPECT_FLOAT_EQ(h_vsh[4], 0.0f);
-        EXPECT_FLOAT_EQ(h_vsh[5], 0.0f);
+        EXPECT_GT(h_vsh[3], 0.0f);
     }
+}
+
+TEST(RasterTest, SplitKHeavyTileMatchesStandardForward) {
+    LinearArena arena(256ULL << 20);
+    ASSERT_NE(arena.base, nullptr);
+
+    const int W = 32, H = 32;
+    CameraViewPod cam{};
+    cam.model_id = 1;
+    cam.width = W;
+    cam.height = H;
+    cam.fx = 40.0f;
+    cam.fy = 40.0f;
+    cam.cx = 16.0f;
+    cam.cy = 16.0f;
+    cam.R_w2c[0] = cam.R_w2c[4] = cam.R_w2c[8] = 1.0f;
+    cam.near_plane = 0.05f;
+    cam.far_plane = 100.0f;
+
+    // 4500 splats all overlapping center pixel (16, 16) in tile (1,1) (> 4096 triggers Split-K!)
+    const int N = 4500;
+    HostGaussians hg;
+    hg.count = N;
+    hg.means.resize(N * 3);
+    hg.quats.resize(N * 4, 0.0f);
+    hg.log_scales.resize(N * 3, std::log(0.15f));
+    hg.logit_opacities.resize(N, -5.2933048f); // sigmoid = 0.005 > kMinAlpha(1/255)
+    hg.sh0.resize(N * 3);
+
+    constexpr float kShC0 = 0.28209479177387814f;
+    const float sh_front = (0.8f - 0.5f) / kShC0;
+    const float sh_back = (0.2f - 0.5f) / kShC0;
+    for (int i = 0; i < N; ++i) {
+        const bool is_front = (i < N / 2);
+        const float z = is_front ? (2.0f + 0.0001f * float(i)) : (4.0f + 0.0001f * float(i - N / 2));
+        hg.means[i * 3 + 0] = 0.0f;
+        hg.means[i * 3 + 1] = 0.0f;
+        hg.means[i * 3 + 2] = z;
+        hg.quats[i * 4 + 0] = 1.0f;
+        const float sh = is_front ? sh_front : sh_back;
+        hg.sh0[i * 3 + 0] = sh;
+        hg.sh0[i * 3 + 1] = 0.0f;
+        hg.sh0[i * 3 + 2] = -sh;
+    }
+
+    DevGaussians dg;
+    dg.upload(hg);
+    const int P = W * H;
+    DevBuf<float> out_rgb(3 * P), out_alpha(P), out_depth(P);
+    RasterForwardOut fout{};
+    fout.rgb = out_rgb.ptr;
+    fout.alpha = out_alpha.ptr;
+    fout.expected_depth = out_depth.ptr;
+    fout.bg_is_image = false;
+    fout.bg_solid[0] = 0.1f;
+    fout.bg_solid[1] = 0.2f;
+    fout.bg_solid[2] = 0.3f;
+
+    arena.reset();
+    ASSERT_TRUE(rasterize_forward(cam, dg.view(), arena.scratch(), fout, nullptr, nullptr));
+    CUDA_CHECK(cudaDeviceSynchronize());
+
+    const auto h_rgb = out_rgb.download();
+    const auto h_alpha = out_alpha.download();
+    const auto h_depth = out_depth.download();
+    const int c_pix = 16 * W + 16;
+
+    // Analytical alpha & RGB from front-to-back compositing across 4500 splats with alpha=0.005
+    const double a = 1.0 / (1.0 + std::exp(5.2933048));
+    const double T_mid = std::pow(1.0 - a, N / 2);
+    const double T_end = std::pow(1.0 - a, N);
+    const double exp_alpha = 1.0 - T_end;
+    const double exp_r = 0.8 * (1.0 - T_mid) + 0.2 * (T_mid - T_end) + 0.1 * T_end;
+    EXPECT_NEAR(double(h_alpha[c_pix]), exp_alpha, 1e-3);
+    EXPECT_NEAR(double(h_rgb[c_pix]), exp_r, 1e-3);
+    EXPECT_TRUE(std::isfinite(h_depth[c_pix]));
+    EXPECT_GT(h_depth[c_pix], 2.0f);
+    EXPECT_LT(h_depth[c_pix], 3.0f);
+}
+
+TEST(RasterTest, FreeSpaceAndBehindSurfaceOpacityKill) {
+    LinearArena arena;
+    ASSERT_NE(arena.base, nullptr);
+
+    const int W = 16, H = 16;
+    const int P = W * H;
+    CameraViewPod cam{};
+    cam.model_id = 1;
+    cam.width = W;
+    cam.height = H;
+    cam.fx = 20.0f;
+    cam.fy = 20.0f;
+    cam.cx = 8.0f;
+    cam.cy = 8.0f;
+    cam.R_w2c[0] = cam.R_w2c[4] = cam.R_w2c[8] = 1.0f;
+    cam.near_plane = 0.05f;
+    cam.far_plane = 100.0f;
+
+    HostGaussians hg;
+    hg.count = 3;
+    // Splat 0: free-space floater (z=1.0 < fs_lim=2.0)
+    // Splat 1: solid surface (z=2.5)
+    // Splat 2: behind-surface ghost (z=5.0 > bk_lim=3.0)
+    hg.means = {
+        0.0f, 0.0f, 1.0f,
+        0.0f, 0.0f, 2.5f,
+        0.0f, 0.0f, 5.0f
+    };
+    hg.quats = {
+        1, 0, 0, 0,
+        1, 0, 0, 0,
+        1, 0, 0, 0
+    };
+    hg.log_scales = {
+        std::log(0.4f), std::log(0.4f), std::log(0.1f),
+        std::log(2.0f), std::log(2.0f), std::log(0.1f),
+        std::log(0.2f), std::log(0.2f), std::log(0.1f)
+    };
+    hg.logit_opacities = {-1.0f, 2.5f, 0.0f};
+    hg.sh0 = std::vector<float>(9, 0.2f);
+
+    DevGaussians dg;
+    dg.upload(hg);
+    DevBuf<float> out_rgb(3 * P), out_depth(P), out_norm(3 * P);
+    RasterForwardOut fout{};
+    fout.rgb = out_rgb.ptr;
+    fout.expected_depth = out_depth.ptr;
+    fout.normal_cam = out_norm.ptr;
+    RasterSavedState saved{};
+    arena.reset();
+    ASSERT_TRUE(rasterize_forward(cam, dg.view(), arena.scratch(), fout, &saved, nullptr));
+
+    std::vector<float> h_vdepth_vo(P, 1.0f), h_vnorm_vo(3 * P, 0.5f);
+    std::vector<float> h_fs_lim(P, 2.0f), h_fs_w(P, 1.0f);
+    std::vector<float> h_bk_lim(P, 3.0f), h_bk_w(P, 1.0f);
+    std::vector<float> h_d_prior(P, 2.5f);
+    DevBuf<float> d_vd(P), d_vn(3 * P), d_fsl(P), d_fsw(P), d_bkl(P), d_bkw(P), d_dp(P);
+    d_vd.upload(h_vdepth_vo);
+    d_vn.upload(h_vnorm_vo);
+    d_fsl.upload(h_fs_lim);
+    d_fsw.upload(h_fs_w);
+    d_bkl.upload(h_bk_lim);
+    d_bkw.upload(h_bk_w);
+    d_dp.upload(h_d_prior);
+
+    DevBuf<float> v_means(9), v_opac(3);
+    RasterBackwardIn bin{};
+    bin.v_expected_depth_value_only = d_vd.ptr;
+    bin.v_normal_cam_value_only = d_vn.ptr;
+    bin.free_space_limit = d_fsl.ptr;
+    bin.free_space_weight = d_fsw.ptr;
+    bin.behind_surface_limit = d_bkl.ptr;
+    bin.behind_surface_weight = d_bkw.ptr;
+    bin.prior_surface_depth = d_dp.ptr;
+
+    GaussianGradOut bout{};
+    bout.v_means = v_means.ptr;
+    bout.v_logit_opacities = v_opac.ptr;
+
+    ASSERT_TRUE(rasterize_backward(cam, dg.view(), saved, arena.scratch(), bin, bout, nullptr));
+    CUDA_CHECK(cudaDeviceSynchronize());
+
+    const auto h_vop = v_opac.download();
+    const auto h_vm = v_means.download();
+    // Splat 0 (free-space) & Splat 2 (behind-surface) both receive positive opacity kill gradients.
+    EXPECT_GT(h_vop[0], 0.0f);
+    EXPECT_GT(h_vop[2], 0.0f);
+    // Splat 2 is behind bk_lim -> value-only depth/normal gradients are detached to zero!
+    EXPECT_NEAR(h_vm[2 * 3 + 0], 0.0f, 1e-6f);
+    EXPECT_NEAR(h_vm[2 * 3 + 1], 0.0f, 1e-6f);
+    EXPECT_NEAR(h_vm[2 * 3 + 2], 0.0f, 1e-6f);
 }
 
 } // namespace

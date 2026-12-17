@@ -40,13 +40,14 @@ class GaussianModel {
   void init_from_points(std::span<const float> xyz,
                         std::span<const uint8_t> rgb,
                         int sb_lobes_per_splat = 2,
-                        float init_opacity = 0.1f,
+                        float init_opacity = 0.50f,
                         cudaStream_t stream = nullptr);
 
   static std::vector<float> compute_initial_log_scales(std::span<const float> xyz,
                                                        float min_scale = 1e-4f,
                                                        float max_scale = 10.0f);
   static float compute_point_cloud_scale(std::span<const float> xyz);
+  static float compute_camera_extent(std::span<const CameraFrameMeta> frames);
 };
 
 class SkyboxSH {

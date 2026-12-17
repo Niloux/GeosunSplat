@@ -51,11 +51,23 @@ class CudaD3D11Texture {
   void* imguiTexId() const noexcept { return reinterpret_cast<void*>(srv_.Get()); }
   int width() const noexcept { return width_; }
   int height() const noexcept { return height_; }
+  int textureWidth() const noexcept { return tex_width_; }
+  int textureHeight() const noexcept { return tex_height_; }
+  float uvMaxX() const noexcept {
+    return (tex_width_ > 0) ? (static_cast<float>(width_) / static_cast<float>(tex_width_)) : 1.0f;
+  }
+  float uvMaxY() const noexcept {
+    return (tex_height_ > 0) ? (static_cast<float>(height_) / static_cast<float>(tex_height_)) : 1.0f;
+  }
+  uint64_t allocationCount() const noexcept { return alloc_count_; }
   bool valid() const noexcept { return srv_ != nullptr && width_ > 0 && height_ > 0; }
 
  private:
   int width_ = 0;
   int height_ = 0;
+  int tex_width_ = 0;
+  int tex_height_ = 0;
+  uint64_t alloc_count_ = 0;
   Microsoft::WRL::ComPtr<ID3D11Texture2D> texture_;
   Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> srv_;
   Microsoft::WRL::ComPtr<ID3D11DeviceContext> fallback_ctx_;

@@ -308,7 +308,7 @@ namespace geosun::splat::gui {
         const glm::vec3 center = 0.5f * (min_pt + max_pt);
         const float diag = std::max(glm::length(max_pt - min_pt), 1.0f);
         scene_extent_ = std::max(diag * 0.5f, 0.5f);
-        const float dist = diag * 0.90f;
+        const float dist = diag * 1.15f;
 
         target_ = center;
         orbit_dist_ = dist;
@@ -1055,8 +1055,17 @@ namespace geosun::splat::gui {
     CameraEntry NavCamera::fromFrameMeta(const CameraFrameMeta& meta, const int index, const bool is_val) {
         CameraEntry e{};
         e.uid = static_cast<int>(meta.uid);
+        e.camera_id = meta.camera_id;
         e.index = index;
-        e.name = meta.image_path;
+        std::string norm_path = meta.image_path;
+        std::replace(norm_path.begin(), norm_path.end(), '\\', '/');
+        if (const size_t pos = norm_path.rfind("/images/"); pos != std::string::npos) {
+            e.name = norm_path.substr(pos + 8);
+        } else if (const size_t slash = norm_path.rfind('/'); slash != std::string::npos) {
+            e.name = norm_path.substr(slash + 1);
+        } else {
+            e.name = meta.image_path;
+        }
         e.image_path = std::filesystem::path(
             std::u8string(reinterpret_cast<const char8_t*>(meta.image_path.data()),
                           meta.image_path.size()));

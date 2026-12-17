@@ -22,6 +22,7 @@ struct CameraViewPod {
     float cx = 0.0f;
     float cy = 0.0f;
     float dist[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float max_theta = 0.0f; // precomputed monotonic fisheye domain (<= 0 => auto-compute on host)
     float R_w2c[9] = {1.0f, 0.0f, 0.0f,
                       0.0f, 1.0f, 0.0f,
                       0.0f, 0.0f, 1.0f};
@@ -53,6 +54,7 @@ struct RasterSavedState {
     size_t opaque_bytes = 0;
     int visible_count = 0;
     int num_intersections = 0;
+    const int32_t* vis_gids = nullptr; // [visible_count] compacted visible global splat IDs
 };
 
 struct RasterForwardOut {
@@ -80,7 +82,15 @@ struct RasterBackwardIn {
     const float* v_depth_m2 = nullptr;
     const float* v_normal_cam_value_only = nullptr;
     const float* pixel_error_map = nullptr;
-    const float* behind_surface_limit = nullptr;
+    const float* free_space_limit = nullptr;      // [H * W] >0 max empty air depth along ray
+    const float* free_space_weight = nullptr;     // [H * W] per-pixel free-space suppression weight
+    const float* behind_surface_limit = nullptr;  // [H * W] >0 behind kill, -2 glass, -1 opaque edge/192
+    const float* behind_surface_weight = nullptr; // [H * W] per-pixel behind-surface kill weight
+    const float* prior_surface_depth = nullptr;   // [H * W] >0 solid prior depth, <0 Transition 192 (-dc)
+    const float* behind_distrust = nullptr;       // [N] per-splat ghost confidence in [0,1] (nullptr => 1.0)
+    const uint8_t* in_roi_mask = nullptr;         // [N] optional cropbox ROI mask (nullptr => all in ROI)
+    bool value_only_depth_channel = true;
+    bool value_only_normal_grad = true;
 };
 
 struct GaussianGradOut {
@@ -93,10 +103,12 @@ struct GaussianGradOut {
     float* v_bg_rgb = nullptr;              // Accumulating (+=): caller must zero before bwd chain
     float* splat_error_accum = nullptr;
     float* splat_weight_accum = nullptr;
+    float* frame_blend_weight = nullptr;    // Per-frame blend weight sum (cleared each step)
     float* behind_distrust_accum = nullptr;
-    float* front_confirm_accum = nullptr;   // Optional: weight accumulated at tau <= behind_surface_limit (T_i >= 0.02)
-    float* blend_peak_accum = nullptr;      // Optional: max w_i = alpha_i * T_i per splat computed in backward
+    float* front_confirm_accum = nullptr;   // Weight accumulated matching |tau - |d_prior|| <= tol (T_i >= 0.50)
+    float* blend_peak_accum = nullptr;      // Max w_i = alpha_i * T_i per splat computed in backward
     uint8_t* splat_touched = nullptr;
+    bool skip_dense_zero = false;           // Caller already owns zeroed N-buffers and clears vis_gids sparsely
 };
 
 bool rasterize_forward(

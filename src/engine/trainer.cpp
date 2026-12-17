@@ -67,6 +67,10 @@ Status Trainer::init(
   cropbox_ = cropbox;
   frames_ = std::move(frames);
   model_ = std::move(initial_model);
+  const float cam_ext = GaussianModel::compute_camera_extent(frames_);
+  if (cam_ext > 1e-3f) {
+    model_.scene_scale = std::max(model_.scene_scale, cam_ext);
+  }
 
   if (train_stream_ == nullptr) {
     int least_pri = 0;
@@ -98,12 +102,13 @@ Status Trainer::init(
   const int max_cap = std::max(cfg_.max_cap, int(model_.count()));
   model_.reserve(size_t(max_cap), active_stream);
 
-  // Partition train/eval splits deterministically
+  // Partition train/eval splits deterministically along image_path order (balances interleaved cameras)
   train_indices_.clear();
   eval_indices_.clear();
   camera_to_lens_.clear();
   std::vector<float> cam_centers_xyz;
   cam_centers_xyz.reserve(frames_.size() * 3);
+  double up_sum[3] = {0.0, 0.0, 0.0};
 
   for (uint32_t i = 0; i < uint32_t(frames_.size()); ++i) {
     const auto& f = frames_[i];
@@ -112,18 +117,46 @@ Status Trainer::init(
       camera_to_lens_[f.camera_id] = lens_idx;
     }
 
+    // World-space camera up vector: -R^T * [0, 1, 0]^T = (-R[3], -R[4], -R[5])
+    up_sum[0] += -double(f.R_w2c[3]);
+    up_sum[1] += -double(f.R_w2c[4]);
+    up_sum[2] += -double(f.R_w2c[5]);
+
     float c[3];
     compute_camera_center(f, c);
     cam_centers_xyz.push_back(c[0]);
     cam_centers_xyz.push_back(c[1]);
     cam_centers_xyz.push_back(c[2]);
+  }
 
-    bool is_test = (!cfg_.eval_all && cfg_.test_every > 1 && (f.uid % uint32_t(cfg_.test_every) == 0u));
-    if (is_test) {
-      eval_indices_.push_back(i);
-    } else {
-      train_indices_.push_back(i);
+  std::vector<uint32_t> split_order(frames_.size());
+  std::iota(split_order.begin(), split_order.end(), 0u);
+  std::sort(split_order.begin(), split_order.end(), [&](uint32_t a, uint32_t b) {
+    if (frames_[a].image_path != frames_[b].image_path) {
+      return frames_[a].image_path < frames_[b].image_path;
     }
+    return frames_[a].uid < frames_[b].uid;
+  });
+  for (size_t rank = 0; rank < split_order.size(); ++rank) {
+    const uint32_t idx = split_order[rank];
+    const bool is_test = (!cfg_.eval_all && cfg_.test_every > 1 && (rank % size_t(cfg_.test_every) == 0u));
+    if (is_test) {
+      eval_indices_.push_back(idx);
+    } else {
+      train_indices_.push_back(idx);
+    }
+  }
+  std::sort(train_indices_.begin(), train_indices_.end());
+  std::sort(eval_indices_.begin(), eval_indices_.end());
+  const double up_norm = std::sqrt(up_sum[0] * up_sum[0] + up_sum[1] * up_sum[1] + up_sum[2] * up_sum[2]);
+  if (up_norm > 1e-6) {
+    sky_up_[0] = float(up_sum[0] / up_norm);
+    sky_up_[1] = float(up_sum[1] / up_norm);
+    sky_up_[2] = float(up_sum[2] / up_norm);
+  } else {
+    sky_up_[0] = 0.0f;
+    sky_up_[1] = -1.0f;
+    sky_up_[2] = 0.0f;
   }
   if (train_indices_.empty()) {
     train_indices_.push_back(0);
@@ -141,8 +174,26 @@ Status Trainer::init(
 
   AppearanceConfig app_cfg{};
   app_cfg.enabled = cfg_.use_exposure_correction;
+  app_cfg.clamp_output = true;
   app_cfg.grid_start_iter = cfg_.exposure_grid_start_iter;
-  app_cfg.glare_start_iter = cfg_.exposure_grid_start_iter / 4;
+  app_cfg.glare_start_iter = std::max(1, cfg_.exposure_grid_start_iter / 4);
+  app_cfg.total_iterations = cfg_.iterations;
+  app_cfg.auto_lr = true;
+  app_cfg.num_train_views = int(train_indices_.size());
+  app_cfg.reference_lr = cfg_.exposure_lr;
+  float min_d_light = 1e9f;
+  float max_d_light = 0.0f;
+  for (uint32_t idx : train_indices_) {
+    const auto& f = frames_[idx];
+    if (f.depth_min_m > 0.0f && f.depth_max_m > f.depth_min_m) {
+      min_d_light = std::min(min_d_light, f.depth_min_m);
+      max_d_light = std::max(max_d_light, f.depth_max_m);
+    }
+  }
+  if (max_d_light > min_d_light && min_d_light < 1e8f) {
+    app_cfg.d_min_light = std::clamp(min_d_light, 0.05f, 1.0f);
+    app_cfg.d_max_light = std::max(max_d_light, 10.0f);
+  }
   appearance_.init(int(frames_.size()), int(camera_to_lens_.size()), app_cfg, active_stream, &train_frame_mask);
 
   surfel_prior_.init_from_points(
@@ -163,6 +214,7 @@ Status Trainer::init(
   cached_normal_loss_ = 0.0f;
   cached_distortion_loss_ = 0.0f;
   cached_reg_loss_ = 0.0f;
+  cached_dc_max_rgb_ = 1.0f;
 
   if (!events_ready_) {
     GSPLAT_CUDA_CHECK(cudaEventCreate(&ev_start_));
@@ -175,10 +227,24 @@ Status Trainer::init(
     events_ready_ = true;
   }
   record_params_ready(active_stream);
+  {
+    std::lock_guard<std::mutex> lk(admission_mutex_);
+    viewer_admission_ = ViewerAdmission{};
+    viewer_waiters_ = 0;
+    steps_owed_ = 0;
+    ema_step_ms_ = 15.0;
+    stop_admission_ = false;
+  }
+  viewer_active_.store(false, std::memory_order_release);
   return {};
 }
 
 Trainer::~Trainer() {
+  {
+    std::lock_guard<std::mutex> lk(admission_mutex_);
+    stop_admission_ = true;
+  }
+  admission_cv_.notify_all();
   wait_for_model_readers_host();
   if (train_stream_ != nullptr) {
     cudaStreamSynchronize(train_stream_);
@@ -229,15 +295,20 @@ void Trainer::begin_model_read(cudaStream_t reader_stream) const {
 
 void Trainer::end_model_read(cudaStream_t reader_stream) const {
   std::lock_guard<std::mutex> lock(stream_sync_mutex_);
+  if (reader_done_pending_ >= uint32_t(kReaderDoneRing)) {
+    cudaEvent_t ev_oldest = reader_done_events_[reader_done_head_];
+    if (ev_oldest != nullptr) {
+      (void)cudaEventSynchronize(ev_oldest);
+    }
+  } else {
+    ++reader_done_pending_;
+  }
   cudaEvent_t slot = reader_done_events_[reader_done_head_];
   if (slot == nullptr) {
     return;
   }
   GSPLAT_CUDA_CHECK(cudaEventRecord(slot, reader_stream));
   reader_done_head_ = (reader_done_head_ + 1u) % uint32_t(kReaderDoneRing);
-  if (reader_done_pending_ < uint32_t(kReaderDoneRing)) {
-    ++reader_done_pending_;
-  }
 }
 
 void Trainer::wait_for_model_readers(cudaStream_t writer_stream) {
@@ -274,6 +345,57 @@ void Trainer::record_params_ready(cudaStream_t stream) {
   }
 }
 
+void Trainer::prepare_viewer_read() const {
+  std::lock_guard<std::mutex> lock(admission_mutex_);
+  viewer_admission_.prepare(ViewerAdmission::Clock::now());
+  ++viewer_waiters_;
+  viewer_active_.store(true, std::memory_order_release);
+}
+
+void Trainer::notify_viewer_acquired() const {
+  std::lock_guard<std::mutex> lock(admission_mutex_);
+  if (viewer_waiters_ > 0) --viewer_waiters_;
+  viewer_admission_.acquired(ViewerAdmission::Clock::now());
+  admission_cv_.notify_all();
+}
+
+void Trainer::cancel_viewer_wait() const {
+  std::lock_guard<std::mutex> lock(admission_mutex_);
+  if (viewer_waiters_ > 0) --viewer_waiters_;
+  admission_cv_.notify_all();
+}
+
+void Trainer::pace_for_viewer_if_needed() {
+  if (!viewer_active_.load(std::memory_order_acquire)) {
+    return;
+  }
+  std::unique_lock<std::mutex> lock(admission_mutex_);
+  const auto wait_start = ViewerAdmission::Clock::now();
+  for (;;) {
+    if (stop_admission_) break;
+    const auto now = ViewerAdmission::Clock::now();
+    if (viewer_waiters_ == 0 && (now - wait_start) >= std::chrono::milliseconds(50)) {
+      steps_owed_ = std::max<uint32_t>(steps_owed_, 1u);
+    }
+    if (viewer_waiters_ == 0 &&
+        (!viewer_admission_.predicted(now) ||
+         viewer_admission_.admits(now, ema_step_ms_, steps_owed_))) {
+      if (steps_owed_ > 0) {
+        --steps_owed_;
+      }
+      if (viewer_waiters_ == 0 && now >= viewer_admission_.expires()) {
+        viewer_active_.store(false, std::memory_order_release);
+      }
+      break;
+    }
+    const auto max_wait = (viewer_waiters_ > 0)
+                              ? std::chrono::milliseconds(15)
+                              : ViewerAdmission::grace;
+    const auto deadline = std::min(now + max_wait, viewer_admission_.expires());
+    admission_cv_.wait_until(lock, deadline);
+  }
+}
+
 void Trainer::ensure_frame_buffers(int width, int height, cudaStream_t stream) {
   if (width <= buf_w_ && height <= buf_h_) return;
   buf_w_ = std::max(buf_w_, width);
@@ -291,15 +413,21 @@ void Trainer::ensure_frame_buffers(int width, int height, cudaStream_t stream) {
   bg_rgb_.resize(3 * hw, stream);
 
   v_corrected_rgb_.resize(3 * hw, stream);
+  v_spatially_lit_rgb_.resize(3 * hw, stream);
   v_raw_rgb_.resize(3 * hw, stream);
   v_alpha_.resize(hw, stream);
   v_expected_depth_coupled_.resize(hw, stream);
   v_expected_depth_value_only_.resize(hw, stream);
+  v_median_depth_.resize(hw, stream);
   v_depth_m2_.resize(hw, stream);
   v_normal_cam_value_only_.resize(3 * hw, stream);
   v_bg_rgb_.resize(3 * hw, stream);
   pixel_error_map_.resize(hw, stream);
   behind_surface_limit_.resize(hw, stream);
+  free_space_limit_.resize(hw, stream);
+  free_space_weight_.resize(hw, stream);
+  behind_surface_weight_.resize(hw, stream);
+  prior_surface_depth_.resize(hw, stream);
 }
 
 void Trainer::ensure_splat_buffers(int capacity, cudaStream_t stream) {
@@ -313,6 +441,12 @@ void Trainer::ensure_splat_buffers(int capacity, cudaStream_t stream) {
   v_logit_opacities_.resize(size_t(capacity), stream);
   v_sh0_.resize(size_t(capacity) * 3, stream);
   v_sb_lobes_.resize(size_t(capacity) * std::max(sb_dim, 1), stream);
+  v_means_.zero(stream);
+  v_quats_.zero(stream);
+  v_log_scales_.zero(stream);
+  v_logit_opacities_.zero(stream);
+  v_sh0_.zero(stream);
+  v_sb_lobes_.zero(stream);
 
   max_screen_share_accum_.resize(capacity, stream);
   frame_screen_share_.resize(capacity, stream);
@@ -320,8 +454,11 @@ void Trainer::ensure_splat_buffers(int capacity, cudaStream_t stream) {
   rendered_count_accum_.resize(capacity, stream);
   splat_error_accum_.resize(capacity, stream);
   splat_weight_accum_.resize(capacity, stream);
+  frame_blend_weight_.resize(capacity, stream);
   behind_distrust_accum_.resize(capacity, stream);
   front_confirm_accum_.resize(capacity, stream);
+  behind_distrust_.resize(capacity, stream);
+  in_roi_mask_.resize(capacity, stream);
   splat_touched_.resize(capacity, stream);
 
   max_screen_share_accum_.zero(stream);
@@ -330,8 +467,11 @@ void Trainer::ensure_splat_buffers(int capacity, cudaStream_t stream) {
   rendered_count_accum_.zero(stream);
   splat_error_accum_.zero(stream);
   splat_weight_accum_.zero(stream);
+  frame_blend_weight_.zero(stream);
   behind_distrust_accum_.zero(stream);
   front_confirm_accum_.zero(stream);
+  behind_distrust_.zero(stream);
+  in_roi_mask_.zero(stream);
   splat_touched_.zero(stream);
 }
 
@@ -345,6 +485,8 @@ Result<TrainStepMetrics> Trainer::step_frame(
   }
 
   stream = (stream != nullptr) ? stream : train_stream_;
+  pace_for_viewer_if_needed();
+  const auto step_t0 = ViewerAdmission::Clock::now();
 
   ensure_frame_buffers(batch.width, batch.height, stream);
   const int cap = std::max(cfg_.max_cap, int(model_.count()));
@@ -371,7 +513,7 @@ Result<TrainStepMetrics> Trainer::step_frame(
   gpod.num_sb_lobes = use_sb_now ? model_.num_sb_lobes : 0;
   gpod.sb_min_beta = cfg_.sb_min_beta;
   gpod.free_mask = model_.free_mask.data();
-  gpod.mip_filter = true;
+  gpod.mip_filter = false;
 
   // =========================================================================
   // Phase A: Rasterize Forward using PhaseArena scratch
@@ -387,13 +529,6 @@ Result<TrainStepMetrics> Trainer::step_frame(
     scaled_meta.cy = cam.cy;
     skybox_.render_camera_bg(scaled_meta, W, H, bg_rgb_.data(), stream);
     GSPLAT_CUDA_CHECK(cudaGetLastError());
-  }
-
-  if (n_splats > 0) {
-    GSPLAT_CUDA_CHECK(cudaMemsetAsync(
-        frame_screen_share_.data(), 0, size_t(n_splats) * sizeof(float), stream));
-    GSPLAT_CUDA_CHECK(cudaMemsetAsync(
-        splat_touched_.data(), 0, size_t(n_splats) * sizeof(uint8_t), stream));
   }
 
   raster::RasterForwardOut fout{};
@@ -433,6 +568,19 @@ Result<TrainStepMetrics> Trainer::step_frame(
   }
 
   const bool do_profile = events_ready_ && (iter == 100 || iter == 250 || (iter > 0 && iter % 500 == 0));
+  if (cfg_.use_exposure_correction &&
+      (iter == 100 || iter == 500 ||
+       (cfg_.refine_every > 0 && iter > 0 && (iter % cfg_.refine_every == 0)))) {
+    std::vector<float> h_exp;
+    appearance_.download_exposure_ev(h_exp, stream);
+    float min_exp = 0.0f;
+    for (uint32_t tidx : train_indices_) {
+      if (tidx < h_exp.size() && std::isfinite(h_exp[tidx])) {
+        min_exp = std::min(min_exp, h_exp[tidx]);
+      }
+    }
+    cached_dc_max_rgb_ = std::clamp(std::exp2(-min_exp) * 1.15f, 1.0f, 8.0f);
+  }
   const bool sample_scalars = !scalars_in_flight_ &&
                               ((iter <= 1) || (iter % 20 == 0) || (iter + 1 >= cfg_.iterations));
   if (do_profile) {
@@ -469,6 +617,9 @@ Result<TrainStepMetrics> Trainer::step_frame(
   app_in.expected_depth = expected_depth_.data();
   app_in.bg_rgb = bg_is_image ? bg_rgb_.data() : nullptr;
   app_in.bg_is_image = bg_is_image;
+  app_in.depth_u16 = batch.depth_u16;
+  app_in.sup_width = batch.sup_w;
+  app_in.sup_height = batch.sup_h;
 
   AppearanceForwardOutput app_out{};
   app_out.corrected_rgb = corrected_rgb_.data();
@@ -478,11 +629,18 @@ Result<TrainStepMetrics> Trainer::step_frame(
     GSPLAT_CUDA_CHECK(cudaEventRecord(ev_app_fwd_, stream));
   }
 
+  if (bg_is_image) {
+    GSPLAT_CUDA_CHECK(cudaMemsetAsync(v_bg_rgb_.data(), 0, 3 * hw * sizeof(float), stream));
+  }
+
   PhotometricLossConfig photo_cfg{};
   photo_cfg.lambda_dssim = cfg_.lambda_dssim;
   photo_cfg.gradient_loss_weight = cfg_.gradient_loss_weight;
+  const int grad_start = std::max(100, (2000 * std::max(cfg_.iterations, 1)) / 20000);
+  photo_cfg.grad_loss_start_iter = (cfg_.iterations >= 1000) ? grad_start : 0;
   photo_cfg.thin_structure_weight = cfg_.thin_structure_weight;
-  photo_cfg.color_variance_weight = cfg_.color_variance_weight;
+  // Image-space 3x3 variance-deficit booster conflicts with master's in-rasterizer ray variance regularizer.
+  photo_cfg.color_variance_weight = 0.0f;
   photo_cfg.color_variance_warmup = cfg_.color_variance_warmup;
   photo_cfg.use_mask = cfg_.use_mask;
   photo_cfg.crop_to_cropbox = cfg_.crop_to_cropbox;
@@ -500,6 +658,11 @@ Result<TrainStepMetrics> Trainer::step_frame(
   photo_in.corrected_rgb = corrected_rgb_.data();
   photo_in.spatially_lit_rgb = spatially_lit_rgb_.data();
   photo_in.gt_rgb = batch.rgb_chw;
+  photo_in.bg_rgb = bg_is_image ? bg_rgb_.data() : nullptr;
+  photo_in.exposure_ev_ptr =
+      cfg_.use_exposure_correction ? (appearance_.exposure_ev_data() + frame_index) : nullptr;
+  photo_in.color_offset_ptr =
+      cfg_.use_exposure_correction ? (appearance_.color_offset_data() + size_t(frame_index) * 3) : nullptr;
   photo_in.alpha = alpha_.data();
   photo_in.expected_depth = expected_depth_.data();
   photo_in.mask_band = batch.mask_band;
@@ -507,13 +670,15 @@ Result<TrainStepMetrics> Trainer::step_frame(
 
   PhotometricLossOutput photo_out{};
   photo_out.v_corrected_rgb = v_corrected_rgb_.data();
+  photo_out.v_spatially_lit_rgb = v_spatially_lit_rgb_.data();
   photo_out.v_alpha = v_alpha_.data();
+  photo_out.v_bg_rgb = bg_is_image ? v_bg_rgb_.data() : nullptr;
   photo_out.pixel_error_map = pixel_error_map_.data();
   photo_loss_.compute(photo_cfg, photo_in, photo_out, stream);
   GSPLAT_CUDA_CHECK(cudaGetLastError());
 
-  const int behind_start =
-      (cfg_.iterations >= 2000) ? std::min(1000, std::max(0, cfg_.stop_refine / 6)) : 0;
+  const int fs_start = int(std::floor(0.08f * float(cfg_.iterations)));
+  const int behind_start = fs_start;
 
   GeometryLossConfig geom_cfg{};
   geom_cfg.use_depth_loss = cfg_.use_depth_loss;
@@ -523,6 +688,10 @@ Result<TrainStepMetrics> Trainer::step_frame(
   geom_cfg.depth_distortion_weight = cfg_.depth_distortion_weight;
   geom_cfg.value_only_geometry_grad = cfg_.value_only_geometry_grad;
   geom_cfg.use_mask = cfg_.use_mask;
+  geom_cfg.total_iterations = cfg_.iterations;
+  geom_cfg.normal_start_iter = fs_start;
+  geom_cfg.free_space_start_iter = fs_start;
+  geom_cfg.free_space_ramp_iters = std::max(1, int(std::ceil(0.12f * float(cfg_.iterations))));
   geom_cfg.behind_start_iter = behind_start;
   geom_cfg.download_scalars = false;
   geom_cfg.async_scalar_dst = sample_scalars ? (h_loss_scalars_.data() + 5) : nullptr;
@@ -537,8 +706,10 @@ Result<TrainStepMetrics> Trainer::step_frame(
   geom_in.depth_max_m = batch.depth_max_m;
   geom_in.alpha = alpha_.data();
   geom_in.expected_depth = expected_depth_.data();
+  geom_in.median_depth = median_depth_.data();
   geom_in.depth_m2 = depth_m2_.data();
   geom_in.normal_cam = normal_cam_.data();
+  geom_in.roi_weight = photo_loss_.roi_weights_dev();
   geom_in.mask_band = batch.mask_band;
   geom_in.depth_u16 = batch.depth_u16;
   geom_in.normal_oct16 = batch.normal_oct16;
@@ -547,17 +718,18 @@ Result<TrainStepMetrics> Trainer::step_frame(
   geom_out.v_alpha = v_alpha_.data();
   geom_out.v_expected_depth_coupled = v_expected_depth_coupled_.data();
   geom_out.v_expected_depth_value_only = v_expected_depth_value_only_.data();
+  geom_out.v_median_depth = v_median_depth_.data();
   geom_out.v_depth_m2 = v_depth_m2_.data();
   geom_out.v_normal_cam_value_only = v_normal_cam_value_only_.data();
   geom_out.behind_surface_limit = behind_surface_limit_.data();
+  geom_out.free_space_limit = free_space_limit_.data();
+  geom_out.free_space_weight = free_space_weight_.data();
+  geom_out.behind_surface_weight = behind_surface_weight_.data();
+  geom_out.prior_surface_depth = prior_surface_depth_.data();
   geom_loss_.compute(geom_cfg, geom_in, geom_out, stream);
   GSPLAT_CUDA_CHECK(cudaGetLastError());
   if (do_profile) {
     GSPLAT_CUDA_CHECK(cudaEventRecord(ev_losses_, stream));
-  }
-
-  if (bg_is_image) {
-    GSPLAT_CUDA_CHECK(cudaMemsetAsync(v_bg_rgb_.data(), 0, 3 * hw * sizeof(float), stream));
   }
 
   appearance_.zero_grads(stream, int(frame_index), lens_idx);
@@ -574,7 +746,12 @@ Result<TrainStepMetrics> Trainer::step_frame(
   app_bin.expected_depth = expected_depth_.data();
   app_bin.bg_rgb = bg_is_image ? bg_rgb_.data() : nullptr;
   app_bin.bg_is_image = bg_is_image;
+  app_bin.depth_u16 = batch.depth_u16;
+  app_bin.sup_width = batch.sup_w;
+  app_bin.sup_height = batch.sup_h;
+  app_bin.mask_band = cfg_.use_mask ? batch.mask_band : nullptr;
   app_bin.v_corrected_rgb = v_corrected_rgb_.data();
+  app_bin.v_spatially_lit_rgb = v_spatially_lit_rgb_.data();
 
   AppearanceBackwardOutput app_bout{};
   app_bout.v_raw_rgb = v_raw_rgb_.data();
@@ -585,15 +762,37 @@ Result<TrainStepMetrics> Trainer::step_frame(
     GSPLAT_CUDA_CHECK(cudaEventRecord(ev_app_bwd_, stream));
   }
 
+  const bool use_firewall_maps =
+      (geom_out.effective_free_space_weight > 0.0f || geom_out.effective_behind_surface_weight > 0.0f);
+  if (saved.visible_count > 0 && saved.vis_gids != nullptr &&
+      (use_firewall_maps || cropbox_.enabled)) {
+    launch_prepare_behind_firewall(
+        n_splats, saved.vis_gids, saved.visible_count,
+        model_.means.data(),
+        behind_distrust_accum_.data(), front_confirm_accum_.data(), splat_weight_accum_.data(),
+        cropbox_, behind_distrust_.data(), in_roi_mask_.data(), stream);
+  }
+
   raster::RasterBackwardIn rbin{};
   rbin.v_rgb = v_raw_rgb_.data();
   rbin.v_alpha = v_alpha_.data();
   rbin.v_expected_depth_coupled = v_expected_depth_coupled_.data();
   rbin.v_expected_depth_value_only = v_expected_depth_value_only_.data();
+  rbin.v_median_depth = v_median_depth_.data();
   rbin.v_depth_m2 = v_depth_m2_.data();
   rbin.v_normal_cam_value_only = v_normal_cam_value_only_.data();
   rbin.pixel_error_map = pixel_error_map_.data();
+  rbin.free_space_limit =
+      (geom_out.effective_free_space_weight > 0.0f) ? free_space_limit_.data() : nullptr;
+  rbin.free_space_weight =
+      (geom_out.effective_free_space_weight > 0.0f) ? free_space_weight_.data() : nullptr;
   rbin.behind_surface_limit = behind_surface_limit_.data();
+  rbin.behind_surface_weight =
+      (geom_out.effective_behind_surface_weight > 0.0f) ? behind_surface_weight_.data() : nullptr;
+  rbin.prior_surface_depth = prior_surface_depth_.data();
+  rbin.behind_distrust =
+      (geom_out.effective_behind_surface_weight > 0.0f) ? behind_distrust_.data() : nullptr;
+  rbin.in_roi_mask = cropbox_.enabled ? in_roi_mask_.data() : nullptr;
 
   raster::GaussianGradOut rgout{};
   rgout.v_means = v_means_.data();
@@ -605,10 +804,12 @@ Result<TrainStepMetrics> Trainer::step_frame(
   rgout.v_bg_rgb = bg_is_image ? v_bg_rgb_.data() : nullptr;
   rgout.splat_error_accum = splat_error_accum_.data();
   rgout.splat_weight_accum = splat_weight_accum_.data();
+  rgout.frame_blend_weight = frame_blend_weight_.data();
   rgout.behind_distrust_accum = behind_distrust_accum_.data();
   rgout.front_confirm_accum = front_confirm_accum_.data();
   rgout.blend_peak_accum = blend_peak_accum_.data();
   rgout.splat_touched = splat_touched_.data();
+  rgout.skip_dense_zero = true;
 
   if (!raster::rasterize_backward(cam, gpod, saved, arena_.as_scratch_allocator(), rbin, rgout, stream)) {
     return make_error("rasterize_backward failed");
@@ -621,16 +822,33 @@ Result<TrainStepMetrics> Trainer::step_frame(
   float cam_pos[3];
   compute_camera_center(meta, cam_pos);
 
+  float sky_null_weight = 0.0f;
+  if (bg_is_image && iter < cfg_.stop_refine) {
+    const int seg_start = std::max(1, cfg_.iterations / 20);
+    const int seg_end = std::max(seg_start + 1, (cfg_.iterations * 3) / 20);
+    const float ramp = std::clamp(float(iter - seg_start) / float(seg_end - seg_start), 0.0f, 1.0f);
+    sky_null_weight = 0.025f * ramp;
+  }
+
+  const int surfel_start = std::clamp(int(train_indices_.size()), 300, 1200);
   SplatRegularizerConfig reg_cfg{};
+  reg_cfg.use_surfel_prior = true;
+  reg_cfg.surfel_require_planar = true;
+  reg_cfg.surfel_start_iter = (cfg_.iterations >= 2000) ? surfel_start : 0;
+  reg_cfg.surfel_ramp_iters = (cfg_.iterations >= 2000) ? 1000 : 0;
+  reg_cfg.total_iterations = cfg_.iterations;
   reg_cfg.opacity_reg = cfg_.opacity_reg;
   reg_cfg.scale_reg = cfg_.scale_reg;
   reg_cfg.erank_reg = cfg_.erank_reg;
   reg_cfg.dc_reg = cfg_.dc_reg;
+  reg_cfg.dc_max_rgb = cfg_.use_exposure_correction ? cached_dc_max_rgb_ : 1.0f;
+  reg_cfg.visible_opacity_entropy_reg = 0.0f;  // Disabled on 3DGUT (master: gut_vis_opacity_entropy_reg = 0.0f)
+  reg_cfg.sky_nullspace_reg = sky_null_weight;
   reg_cfg.max_screen_share = cfg_.max_screen_share;
   reg_cfg.sb_lobes = model_.num_sb_lobes;
   reg_cfg.sb_start_iter = cfg_.sb_start_iter;
-  reg_cfg.sb_color_reg = cfg_.sb_color_reg;
-  reg_cfg.sb_chroma_reg = cfg_.sb_chroma_reg;
+  reg_cfg.sb_color_reg = 0.0f;   // Handled via post-step decay kernel (master parity)
+  reg_cfg.sb_chroma_reg = 0.0f;  // Handled via post-step decay kernel (master parity)
   reg_cfg.crop_to_cropbox = cfg_.crop_to_cropbox;
   reg_cfg.cropbox_loss_weight = cfg_.cropbox_loss_weight;
   reg_cfg.download_scalars = false;
@@ -644,7 +862,9 @@ Result<TrainStepMetrics> Trainer::step_frame(
   SplatRegularizerInput reg_in{};
   reg_in.iter = iter;
   reg_in.count = n_splats;
+  reg_in.image_pixels = int(hw);
   std::memcpy(reg_in.cam_pos, cam_pos, sizeof(cam_pos));
+  std::memcpy(reg_in.sky_up, sky_up_, sizeof(sky_up_));
   reg_in.cropbox = cropbox_;
   reg_in.means = model_.means.data();
   reg_in.quats = model_.quats.data();
@@ -657,7 +877,12 @@ Result<TrainStepMetrics> Trainer::step_frame(
   reg_in.frame_screen_share = frame_screen_share_.data();
   reg_in.behind_distrust_accum = behind_distrust_accum_.data();
   reg_in.splat_weight_accum = splat_weight_accum_.data();
+  reg_in.frame_blend_weight = frame_blend_weight_.data();
   reg_in.splat_touched = splat_touched_.data();
+  reg_in.vis_gids = saved.vis_gids;
+  reg_in.vis_count = saved.visible_count;
+  reg_in.update_view_memory = true;
+  reg_in.sky_sh_coeffs_dev = bg_is_image ? skybox_.coeffs.data() : nullptr;
 
   SplatRegularizerGradOut reg_out{};
   reg_out.v_means = v_means_.data();
@@ -689,6 +914,7 @@ Result<TrainStepMetrics> Trainer::step_frame(
     opt_cfg.sb_lr = cfg_.sb_params_lr;
     opt_cfg.sb_start_iter = cfg_.sb_start_iter;
     opt_cfg.sb_min_beta = cfg_.sb_min_beta;
+    opt_cfg.grow_until_iter = cfg_.grow_until_iter;
     opt_cfg.max_screen_share = cfg_.max_screen_share;
     opt_cfg.cropbox_lr_scale = cfg_.cropbox_lr_scale;
 
@@ -716,9 +942,24 @@ Result<TrainStepMetrics> Trainer::step_frame(
     opt_in.max_screen_share_accum = max_screen_share_accum_.data();
     opt_in.frame_screen_share = frame_screen_share_.data();
     opt_in.splat_touched = splat_touched_.data();
+    opt_in.vis_gids = saved.vis_gids;
+    opt_in.vis_count = saved.visible_count;
     opt_in.rendered_count_accum = rendered_count_accum_.data();
     optimizer_.step(opt_cfg, opt_in, stream);
     GSPLAT_CUDA_CHECK(cudaGetLastError());
+
+    if (use_sb_now) {
+      launch_sb_post_step_decay(
+          n_splats, model_.num_sb_lobes, iter, cfg_.sb_start_iter,
+          cfg_.sb_params_lr * cfg_.sb_color_reg,
+          cfg_.sb_params_lr * cfg_.sb_chroma_reg,
+          saved.vis_gids, saved.visible_count,
+          model_.free_mask.data(), frame_blend_weight_.data(),
+          model_.sb_lobes.data(), stream);
+    }
+    launch_clear_vis_frame_state(
+        n_splats, saved.vis_gids, saved.visible_count,
+        frame_screen_share_.data(), splat_touched_.data(), frame_blend_weight_.data(), stream);
 
     appearance_.step(iter, cfg_.exposure_lr, stream, int(frame_index), lens_idx);
     GSPLAT_CUDA_CHECK(cudaGetLastError());
@@ -750,6 +991,7 @@ Result<TrainStepMetrics> Trainer::step_frame(
     // Periodic MRNF densification / pruning / exchange
     if (iter > 0 && cfg_.refine_every > 0 && (iter % cfg_.refine_every == 0) && iter < cfg_.stop_refine) {
       MrnfConfig mcfg{};
+      mcfg.total_iterations = cfg_.iterations;
       mcfg.max_cap = cfg_.max_cap;
       mcfg.refine_every = cfg_.refine_every;
       mcfg.stop_refine = cfg_.stop_refine;
@@ -757,6 +999,9 @@ Result<TrainStepMetrics> Trainer::step_frame(
       mcfg.morton_reorder_interval = cfg_.morton_reorder_interval;
       mcfg.cropbox_growth_inside = cfg_.cropbox_growth_inside;
       mcfg.behind_start_iter = behind_start;
+      const float progress = std::clamp(float(iter) / float(std::max(cfg_.iterations, 1)), 0.0f, 1.0f);
+      mcfg.current_means_lr =
+          cfg_.means_lr * std::pow(0.00917974f, progress) * std::max(model_.scene_scale, 1e-3f);
 
       MrnfModelBuffers mbuf{};
       mbuf.count = int(model_.count());
@@ -832,6 +1077,10 @@ Result<TrainStepMetrics> Trainer::step_frame(
     record_params_ready(stream);
   }
 
+  if (iter > 0 && (iter % 250 == 0)) {
+    arena_.trim_excess(size_t(128) * 1024 * 1024);
+  }
+
   if (do_profile) {
     GSPLAT_CUDA_CHECK(cudaEventSynchronize(ev_opt_reg_));
     float ms_total = 0.0f, ms_rf = 0.0f, ms_af = 0.0f, ms_l = 0.0f, ms_ab = 0.0f, ms_rb = 0.0f, ms_opt = 0.0f;
@@ -862,26 +1111,126 @@ Result<TrainStepMetrics> Trainer::step_frame(
   metrics.total_loss = metrics.photometric_loss + metrics.depth_loss + metrics.normal_loss +
                        metrics.distortion_loss + metrics.reg_loss;
 
+  if (viewer_active_.load(std::memory_order_relaxed)) {
+    const double step_ms = std::chrono::duration<double, std::milli>(
+                               ViewerAdmission::Clock::now() - step_t0)
+                               .count();
+    const double clamped_ms = std::clamp(step_ms, 0.5, 200.0);
+    std::lock_guard<std::mutex> lock(admission_mutex_);
+    ema_step_ms_ = 0.85 * ema_step_ms_ + 0.15 * clamped_ms;
+  }
+
   return metrics;
 }
 
 Result<EvalSummary> Trainer::evaluate(FramePrefetcher& prefetcher, cudaStream_t stream) {
   stream = (stream != nullptr) ? stream : train_stream_;
   EvalSummary summary{};
-  double sum_psnr = 0.0, sum_ssim = 0.0, sum_l1 = 0.0;
+  summary.used_ppisp_eval = cfg_.use_exposure_correction;
+
+  std::vector<float> eval_exp_ev, eval_col_off;
+  if (cfg_.use_exposure_correction) {
+    appearance_.download_exposure_ev(eval_exp_ev, stream);
+    appearance_.download_color_offset(eval_col_off, stream);
+  }
+
+  std::vector<uint8_t> is_train_frame(frames_.size(), 0);
+  for (uint32_t tidx : train_indices_) {
+    if (tidx < is_train_frame.size()) is_train_frame[tidx] = 1;
+  }
+  std::vector<uint32_t> sorted_all(frames_.size());
+  std::iota(sorted_all.begin(), sorted_all.end(), 0u);
+  std::sort(sorted_all.begin(), sorted_all.end(), [&](uint32_t a, uint32_t b) {
+    if (frames_[a].image_path != frames_[b].image_path) {
+      return frames_[a].image_path < frames_[b].image_path;
+    }
+    return frames_[a].uid < frames_[b].uid;
+  });
+
+  auto build_eval_override = [&](uint32_t frame_idx) -> EvalAppearanceOverride {
+    EvalAppearanceOverride ov{};
+    if (!cfg_.use_exposure_correction || train_indices_.empty() || eval_exp_ev.empty()) {
+      return ov;
+    }
+    const int target_cam = frames_[frame_idx].camera_id;
+    auto interp_in_group = [&](bool match_camera) -> bool {
+      int pos = -1;
+      std::vector<uint32_t> group;
+      group.reserve(sorted_all.size());
+      for (uint32_t i : sorted_all) {
+        if (match_camera && frames_[i].camera_id != target_cam) continue;
+        if (i == frame_idx) pos = int(group.size());
+        group.push_back(i);
+      }
+      if (pos < 0 || group.empty()) return false;
+      int left = -1;
+      for (int p = pos - 1; p >= 0; --p) {
+        if (is_train_frame[group[size_t(p)]] != 0) {
+          left = p;
+          break;
+        }
+      }
+      int right = -1;
+      for (int p = pos + 1; p < int(group.size()); ++p) {
+        if (is_train_frame[group[size_t(p)]] != 0) {
+          right = p;
+          break;
+        }
+      }
+      if (left < 0 && right < 0) return false;
+      const int a = (left < 0) ? right : left;
+      const int b = (right < 0) ? left : right;
+      const uint32_t fa = group[size_t(a)];
+      const uint32_t fb = group[size_t(b)];
+      const float frac = (a == b) ? 0.0f : (float(pos - a) / float(b - a));
+      ov.active = true;
+      ov.exposure_ev = (1.0f - frac) * eval_exp_ev[size_t(fa)] + frac * eval_exp_ev[size_t(fb)];
+      if (eval_col_off.size() >= size_t(std::max(fa, fb) + 1u) * 3u) {
+        for (int c = 0; c < 3; ++c) {
+          ov.color_offset[c] = (1.0f - frac) * eval_col_off[size_t(fa) * 3u + size_t(c)] +
+                               frac * eval_col_off[size_t(fb) * 3u + size_t(c)];
+        }
+      }
+      return true;
+    };
+    if (!interp_in_group(true)) {
+      (void)interp_in_group(false);
+    }
+    return ov;
+  };
+
+  double sum_psnr = 0.0, sum_ssim = 0.0, sum_l1 = 0.0, sum_bias = 0.0;
+  double sum_raw_psnr = 0.0, sum_raw_ssim = 0.0, sum_raw_l1 = 0.0, sum_raw_bias = 0.0;
+  double sum_pa_psnr = 0.0;
+  double sum_full_psnr = 0.0, sum_full_ssim = 0.0, sum_full_bias = 0.0;
+  const SkyboxSH* eval_sky = (cfg_.use_skybox && !skybox_.locked_closed_black) ? &skybox_ : nullptr;
   for (uint32_t idx : eval_indices_) {
     FrameBatchGpu batch{};
     std::string err;
     if (!prefetcher.fetch_frame(idx, batch, err, stream)) {
       return make_error("evaluate fetch_frame failed: " + err);
     }
+    const EvalAppearanceOverride ov = build_eval_override(idx);
     EvalViewMetrics m = evaluator_.evaluate_view(
-        frames_[idx], batch, model_,
-        (cfg_.use_skybox && !skybox_.locked_closed_black) ? &skybox_ : nullptr,
-        cfg_.use_mask, arena_, stream);
+        frames_[idx], batch, model_, eval_sky,
+        cfg_.use_mask, arena_, stream, ov.active ? &ov : nullptr, true);
     sum_psnr += m.psnr;
     sum_ssim += m.ssim;
     sum_l1 += m.l1;
+    sum_bias += m.bias;
+    sum_raw_psnr += m.raw_psnr;
+    sum_raw_ssim += m.raw_ssim;
+    sum_raw_l1 += m.raw_l1;
+    sum_raw_bias += m.raw_bias;
+    sum_pa_psnr += m.psnr_photo_aligned;
+    if (model_.num_sb_lobes > 0) {
+      EvalViewMetrics mf = evaluator_.evaluate_view(
+          frames_[idx], batch, model_, eval_sky,
+          cfg_.use_mask, arena_, stream, ov.active ? &ov : nullptr, false);
+      sum_full_psnr += mf.psnr;
+      sum_full_ssim += mf.ssim;
+      sum_full_bias += mf.bias;
+    }
     summary.per_view.push_back(m);
   }
   summary.num_views = int(summary.per_view.size());
@@ -889,6 +1238,158 @@ Result<EvalSummary> Trainer::evaluate(FramePrefetcher& prefetcher, cudaStream_t 
     summary.mean_psnr = float(sum_psnr / summary.num_views);
     summary.mean_ssim = float(sum_ssim / summary.num_views);
     summary.mean_l1 = float(sum_l1 / summary.num_views);
+    summary.mean_bias = float(sum_bias / summary.num_views);
+    summary.mean_raw_psnr = float(sum_raw_psnr / summary.num_views);
+    summary.mean_raw_ssim = float(sum_raw_ssim / summary.num_views);
+    summary.mean_raw_l1 = float(sum_raw_l1 / summary.num_views);
+    summary.mean_raw_bias = float(sum_raw_bias / summary.num_views);
+    summary.mean_psnr_photo_aligned = float(sum_pa_psnr / summary.num_views);
+    if (model_.num_sb_lobes > 0) {
+      summary.mean_full_psnr = float(sum_full_psnr / summary.num_views);
+      summary.mean_full_ssim = float(sum_full_ssim / summary.num_views);
+      summary.mean_full_bias = float(sum_full_bias / summary.num_views);
+    }
+  }
+  if (cfg_.use_exposure_correction) {
+    std::vector<float> exp_ev, col_off, lgrid, glare, bilat;
+    appearance_.download_exposure_ev(exp_ev, stream);
+    appearance_.download_color_offset(col_off, stream);
+    appearance_.download_light_grids(lgrid, stream);
+    appearance_.download_glare_grids(glare, stream);
+    appearance_.download_bilateral_grids(bilat, stream);
+
+    double exp_sum = 0.0, exp_sq = 0.0;
+    float exp_max = 0.0f;
+    for (float v : exp_ev) {
+      exp_sum += v;
+      exp_sq += double(v) * double(v);
+      exp_max = std::max(exp_max, std::abs(v));
+    }
+    const double exp_n = std::max<double>(double(exp_ev.size()), 1.0);
+    const double exp_mean = exp_sum / exp_n;
+    const double exp_std = std::sqrt(std::max(0.0, exp_sq / exp_n - exp_mean * exp_mean));
+
+    double lg_mid_sum = 0.0, lg_far_sum = 0.0;
+    size_t lg_mid_cnt = 0, lg_far_cnt = 0;
+    float lg_min = 0.0f, lg_max = 0.0f;
+    const int n_lenses = appearance_.num_lenses();
+    constexpr int kPlane = AppearanceConfig::kLightGridX * AppearanceConfig::kLightGridY;
+    constexpr int kVol = kPlane * AppearanceConfig::kLightGridZ;
+    for (int l = 0; l < n_lenses; ++l) {
+      for (int z = 0; z < AppearanceConfig::kLightGridZ; ++z) {
+        for (int p = 0; p < kPlane; ++p) {
+          const float v = lgrid[size_t(l) * kVol + size_t(z) * kPlane + size_t(p)];
+          lg_min = std::min(lg_min, v);
+          lg_max = std::max(lg_max, v);
+          if (z >= 2 && z < 4) {
+            lg_mid_sum += v;
+            ++lg_mid_cnt;
+          } else if (z >= 5) {
+            lg_far_sum += v;
+            ++lg_far_cnt;
+          }
+        }
+      }
+    }
+
+    double gl_sum = 0.0;
+    size_t gl_act = 0;
+    float gl_max = 0.0f;
+    for (float v : glare) {
+      gl_sum += v;
+      if (v > 1e-3f) ++gl_act;
+      gl_max = std::max(gl_max, v);
+    }
+    double bilat_sum = 0.0;
+    float bilat_max = 0.0f;
+    for (float v : bilat) {
+      bilat_sum += v;
+      bilat_max = std::max(bilat_max, std::abs(v));
+    }
+    const double bilat_mean = bilat.empty() ? 0.0 : (bilat_sum / double(bilat.size()));
+    float col_max = 0.0f;
+    for (float v : col_off) col_max = std::max(col_max, std::abs(v));
+
+    geosun::splat::log::info(
+        "[Diag Appearance] exp_ev(mean={:+.4f}, std={:.4f}, max={:.4f}) | col_max={:.4f} | "
+        "light_ev(mid={:+.4f}, far={:+.4f}, range=[{:+.3f},{:+.3f}]) | "
+        "glare(act={:.1f}%, mean={:.4f}, max={:.4f}) | bilat(mean={:+.4f}, max_abs={:.4f})",
+        exp_mean, exp_std, exp_max, col_max,
+        lg_mid_cnt ? lg_mid_sum / double(lg_mid_cnt) : 0.0,
+        lg_far_cnt ? lg_far_sum / double(lg_far_cnt) : 0.0,
+        lg_min, lg_max,
+        glare.empty() ? 0.0 : (100.0 * double(gl_act) / double(glare.size())),
+        glare.empty() ? 0.0 : (gl_sum / double(glare.size())),
+        gl_max, bilat_mean, bilat_max);
+  }
+  {
+    const size_t n_slots = model_.count();
+    std::vector<uint8_t> h_free;
+    std::vector<float> h_lop, h_ls, h_sh0, h_sb;
+    if (n_slots > 0) {
+      model_.free_mask.download(h_free, stream);
+      model_.logit_opacities.download(h_lop, stream);
+      model_.log_scales.download(h_ls, stream);
+      model_.sh0.download(h_sh0, stream);
+      if (model_.num_sb_lobes > 0) {
+        model_.sb_lobes.download(h_sb, stream);
+      }
+      GSPLAT_CUDA_CHECK(cudaStreamSynchronize(stream));
+    }
+    size_t act = 0, op_tiny = 0;
+    double op_sum = 0.0, sh0_rgb_sum = 0.0;
+    std::vector<float> smax_vals;
+    smax_vals.reserve(n_slots);
+    constexpr float kC0 = 0.28209479177387814f;
+    for (size_t i = 0; i < n_slots; ++i) {
+      if (h_free[i] != 0) continue;
+      ++act;
+      const float op = 1.0f / (1.0f + std::exp(-h_lop[i]));
+      op_sum += op;
+      if (op < 0.01f) ++op_tiny;
+      const float s_max = std::exp(std::min(
+          10.0f, std::max({h_ls[i * 3 + 0], h_ls[i * 3 + 1], h_ls[i * 3 + 2]})));
+      smax_vals.push_back(s_max);
+      const float r = kC0 * h_sh0[i * 3 + 0] + 0.5f;
+      const float g = kC0 * h_sh0[i * 3 + 1] + 0.5f;
+      const float b = kC0 * h_sh0[i * 3 + 2] + 0.5f;
+      sh0_rgb_sum += (r + g + b) / 3.0;
+    }
+    float smax_p99 = 0.0f, smax_max = 0.0f;
+    if (!smax_vals.empty()) {
+      const size_t p99_idx = std::min(smax_vals.size() - 1, (smax_vals.size() * 99) / 100);
+      std::nth_element(smax_vals.begin(), smax_vals.begin() + ptrdiff_t(p99_idx), smax_vals.end());
+      smax_p99 = smax_vals[p99_idx];
+      smax_max = *std::max_element(smax_vals.begin(), smax_vals.end());
+    }
+    double sb_amp_sum = 0.0;
+    size_t sb_elem_cnt = 0;
+    if (model_.num_sb_lobes > 0 && !h_sb.empty()) {
+      const size_t stride = size_t(model_.num_sb_lobes) * 6;
+      constexpr float kSbSoftplusBeta = 6.931471805599453f;
+      for (size_t i = 0; i < n_slots; ++i) {
+        if (h_free[i] != 0) continue;
+        for (int l = 0; l < model_.num_sb_lobes; ++l) {
+          for (int c = 0; c < 3; ++c) {
+            const float x = h_sb[i * stride + size_t(l) * 6 + size_t(c)];
+            const float z = x * kSbSoftplusBeta;
+            const float amp = (z > 20.0f) ? x : (std::log1p(std::exp(z)) / kSbSoftplusBeta);
+            sb_amp_sum += amp;
+            ++sb_elem_cnt;
+          }
+        }
+      }
+    }
+    geosun::splat::log::info(
+        "[Diag Model] active={}, op<0.01={:.1f}%, op_mean={:.3f}, sh0_rgb_mean={:.4f}, "
+        "smax_p99={:.4f}, smax_max={:.4f}, sb_amp_mean={:.5f}, dc_max_rgb={:.2f}",
+        act,
+        act ? (100.0 * double(op_tiny) / double(act)) : 0.0,
+        act ? (op_sum / double(act)) : 0.0,
+        act ? (sh0_rgb_sum / double(act)) : 0.0,
+        smax_p99, smax_max,
+        sb_elem_cnt ? (sb_amp_sum / double(sb_elem_cnt)) : 0.0,
+        cached_dc_max_rgb_);
   }
   return summary;
 }

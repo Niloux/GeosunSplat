@@ -19,6 +19,7 @@ namespace geosun::splat::gui {
 
 struct CameraEntry {
   int uid = -1;
+  int camera_id = 0;
   int index = 0;
   std::string name;
   std::filesystem::path image_path;
@@ -140,7 +141,7 @@ class NavCamera {
   float target_orbit_dist_ = 4.2f;
   glm::vec3 zoom_pivot_pending_{0.0f};
   bool zoom_damping_ = false;
-  float vfov_deg_ = 60.0f;
+  float vfov_deg_ = 90.0f;
   float move_speed_ = 4.0f;
   float speed_toast_timer_ = 0.0f;
 

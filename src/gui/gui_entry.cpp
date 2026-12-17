@@ -30,6 +30,7 @@
 #include <algorithm>
 #include <cmath>
 #include <filesystem>
+#include <format>
 #include <string>
 
 namespace geosun::splat::gui {
@@ -156,6 +157,19 @@ int run_gui(GuiLaunchOptions options) {
     session.pollUpdates(static_cast<double>(dt));
   });
 
+  host.setCloseCheckCallback([&]() -> bool {
+    const auto st = session.stats().state;
+    if (st == app::SessionState::Training || st == app::SessionState::Paused) {
+      const int ans = MessageBoxW(
+          host.hwnd(),
+          L"当前仍有训练正在运行，确定要停止训练并退出吗？",
+          L"确认退出",
+          MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2);
+      return ans == IDYES;
+    }
+    return true;
+  });
+
   if (!options.data_path.empty()) {
     ctx.openDataset(options.data_path, options.config_path.empty());
   } else if (!options.view_path.empty()) {
@@ -213,7 +227,16 @@ int run_gui(GuiLaunchOptions options) {
     }
 
     const std::string src_title = session.sourceTitle();
-    const std::string desired_title = src_title.empty() ? "Geosun Splat" : (src_title + " - Geosun Splat");
+    std::string desired_title = src_title.empty() ? "Geosun Splat" : (src_title + " - Geosun Splat");
+    if ((ctx.stats.state == app::SessionState::Training ||
+         ctx.stats.state == app::SessionState::Paused) &&
+        ctx.stats.total_iterations > 0) {
+      const int pct = std::clamp(
+          static_cast<int>((static_cast<long long>(ctx.stats.iteration) * 100LL) /
+                           static_cast<long long>(ctx.stats.total_iterations)),
+          0, 100);
+      desired_title = std::format("[{}%] {}", pct, desired_title);
+    }
     if (desired_title != ctx.last_window_title) {
       host.setTitle(utf8_to_wstring(desired_title));
       ctx.last_window_title = desired_title;
@@ -233,31 +256,33 @@ int run_gui(GuiLaunchOptions options) {
         ctx.sidebar_tab = 0;
         params_panel.requestSearchFocus();
       }
-      if (ImGui::IsKeyPressed(ImGuiKey_GraveAccent)) {
-        ctx.log_drawer_open = !ctx.log_drawer_open;
-      }
       if (ImGui::IsKeyPressed(ImGuiKey_F1) ||
           (cur_io.KeyShift && ImGui::IsKeyPressed(ImGuiKey_Slash))) {
         ctx.show_shortcuts_modal = true;
       }
-      if (ImGui::IsKeyPressed(ImGuiKey_Tab) && !viewport_bridge.cameras().empty()) {
-        ctx.main_tab = (ctx.main_tab == 0) ? 1 : 0;
-      }
-      if (ImGui::IsKeyPressed(ImGuiKey_Space) &&
-          (!session.dataPath().empty() || session.hasTrainer())) {
-        if (ctx.stats.state == app::SessionState::Training ||
-            ctx.stats.state == app::SessionState::Paused) {
-          session.pauseTraining();
-        } else {
-          ctx.startTraining();
+      if (!ImGui::IsAnyItemActive()) {
+        if (ImGui::IsKeyPressed(ImGuiKey_GraveAccent)) {
+          ctx.log_drawer_open = !ctx.log_drawer_open;
         }
-      }
-      if (ctx.main_tab == 0) {
-        if (ImGui::IsKeyPressed(ImGuiKey_1)) { render_settings.display_mode = DisplayMode::RGB; nav.markDirty(); }
-        if (ImGui::IsKeyPressed(ImGuiKey_2)) { render_settings.display_mode = DisplayMode::Depth; nav.markDirty(); }
-        if (ImGui::IsKeyPressed(ImGuiKey_3)) { render_settings.display_mode = DisplayMode::Normal; nav.markDirty(); }
-        if (ImGui::IsKeyPressed(ImGuiKey_4)) { render_settings.display_mode = DisplayMode::Alpha; nav.markDirty(); }
-        if (ImGui::IsKeyPressed(ImGuiKey_5)) { render_settings.display_mode = DisplayMode::PointCloud; nav.markDirty(); }
+        if (ImGui::IsKeyPressed(ImGuiKey_Tab) && !viewport_bridge.cameras().empty()) {
+          ctx.main_tab = (ctx.main_tab == 0) ? 1 : 0;
+        }
+        if (ImGui::IsKeyPressed(ImGuiKey_Space) &&
+            (!session.dataPath().empty() || session.hasTrainer())) {
+          if (ctx.stats.state == app::SessionState::Training ||
+              ctx.stats.state == app::SessionState::Paused) {
+            session.pauseTraining();
+          } else {
+            ctx.startTraining();
+          }
+        }
+        if (ctx.main_tab == 0) {
+          if (ImGui::IsKeyPressed(ImGuiKey_1)) { render_settings.display_mode = DisplayMode::RGB; nav.markDirty(); }
+          if (ImGui::IsKeyPressed(ImGuiKey_2)) { render_settings.display_mode = DisplayMode::Depth; nav.markDirty(); }
+          if (ImGui::IsKeyPressed(ImGuiKey_3)) { render_settings.display_mode = DisplayMode::Normal; nav.markDirty(); }
+          if (ImGui::IsKeyPressed(ImGuiKey_4)) { render_settings.display_mode = DisplayMode::Alpha; nav.markDirty(); }
+          if (ImGui::IsKeyPressed(ImGuiKey_5)) { render_settings.display_mode = DisplayMode::PointCloud; nav.markDirty(); }
+        }
       }
     }
 

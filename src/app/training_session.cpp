@@ -471,59 +471,38 @@ bool TrainingSession::startTraining(std::string& error_out) {
 
   joinTrainWorker();
 
-  auto pf = std::make_unique<FramePrefetcher>();
-  PrefetcherOptions pf_opts{};
-  pf_opts.resize_factor = config_.resize_factor;
-  pf_opts.max_width = config_.max_width;
-  std::string pf_err;
-  if (!pf->init(frames_, supervision_pack_path_, pf_opts, pf_err)) {
-    error_out = pf_err;
-    return false;
-  }
+  const TrainConfig cfg_snap = config_;
+  const OrientedCropBox cropbox_snap = cropbox_;
+  const std::vector<CameraFrameMeta> frames_snap = frames_;
+  const std::vector<float> pts_xyz_snap = points_xyz_;
+  const std::vector<uint8_t> pts_rgb_snap = points_rgb_;
+  const std::filesystem::path pack_path_snap = supervision_pack_path_;
+  const bool locked_black_snap = locked_closed_black_;
+  const int64_t initial_pts_count = static_cast<int64_t>(pts_xyz_snap.size() / 3);
 
-  GaussianModel init_model;
-  init_model.init_from_points(points_xyz_, points_rgb_, config_.sb_lobes, 0.35f);
-
-  auto tr = std::make_unique<Trainer>();
-  if (auto st = tr->init(config_, cropbox_, frames_, std::move(init_model), locked_closed_black_);
-      !st) {
-    error_out = st.error();
-    pf->close();
-    return false;
-  }
-
-  {
-    std::unique_lock<std::shared_mutex> mlk(model_mutex_);
-    standalone_model_.reset();
-    standalone_skybox_.reset();
-    trainer_ = std::move(tr);
-    prefetcher_ = std::move(pf);
-  }
-
-  const int64_t init_splats = static_cast<int64_t>(trainer_->model().count());
-  const int init_sb = trainer_->model().num_sb_lobes;
-  const bool init_sky = config_.use_skybox && !trainer_->skybox().locked_closed_black;
-  has_trainer_.store(true, std::memory_order_release);
-  has_splats_.store(init_splats > 0, std::memory_order_release);
-
-  countCameras(frames_, config_, train_cam_count_, val_cam_count_);
+  countCameras(frames_snap, cfg_snap, train_cam_count_, val_cam_count_);
   loss_iters_.clear();
   loss_values_.clear();
   loss_ema_values_.clear();
   last_recorded_iter_ = -1;
   stop_requested_.store(false, std::memory_order_release);
   pause_requested_.store(false, std::memory_order_release);
+  has_trainer_.store(false, std::memory_order_release);
 
+  {
+    std::lock_guard<std::mutex> lk(load_mutex_);
+    loading_status_ = LoadingStatus{true, "正在初始化训练...", path_to_utf8(data_path_)};
+  }
   {
     std::lock_guard<std::mutex> st_lk(state_mutex_);
     state_ = SessionState::Training;
     current_iter_ = 0;
-    total_iters_ = config_.iterations;
+    total_iters_ = cfg_snap.iterations;
     last_loss_ = 0.0f;
-    active_splats_ = init_splats;
-    cached_sb_lobes_ = init_sb;
-    cached_has_skybox_ = init_sky;
-    cached_is_point_cloud_ = false;
+    active_splats_ = initial_pts_count;
+    cached_sb_lobes_ = cfg_snap.sb_lobes;
+    cached_has_skybox_ = cfg_snap.use_skybox && !locked_black_snap;
+    cached_is_point_cloud_ = (initial_pts_count > 0);
     train_elapsed_sec_ = 0.0;
     recent_iters_per_sec_ = 0.0;
     speed_samples_.clear();
@@ -531,94 +510,187 @@ bool TrainingSession::startTraining(std::string& error_out) {
     last_error_.clear();
   }
 
-  train_thread_ = std::jthread([this](std::stop_token st) {
-    const TrainConfig cfg_snap = trainer_->config();
-    std::mt19937 rng(static_cast<uint32_t>(cfg_snap.seed));
-    std::vector<uint32_t> epoch = trainer_->train_indices();
-    std::vector<uint32_t> schedule;
-    schedule.reserve(static_cast<size_t>(cfg_snap.iterations));
-    for (int it = 0; it < cfg_snap.iterations; ++it) {
-      const size_t pos = static_cast<size_t>(it) % epoch.size();
-      if (pos == 0) std::shuffle(epoch.begin(), epoch.end(), rng);
-      schedule.push_back(epoch[pos]);
-    }
-    prefetcher_->enqueue_schedule(schedule);
+  train_thread_ = std::jthread(
+      [this, cfg_snap, cropbox_snap, frames_snap, pts_xyz_snap, pts_rgb_snap,
+       pack_path_snap, locked_black_snap](std::stop_token st) {
+        auto fail_init = [&](const std::string& msg) {
+          {
+            std::lock_guard<std::mutex> lk(load_mutex_);
+            loading_status_.active = false;
+          }
+          std::lock_guard<std::mutex> st_lk(state_mutex_);
+          state_ = SessionState::Failed;
+          last_error_ = msg;
+          log::error("Training initialization failed: {}", msg);
+        };
 
-    bool failed = false;
-    std::string fail_msg;
+        auto pf = std::make_unique<FramePrefetcher>();
+        PrefetcherOptions pf_opts{};
+        pf_opts.resize_factor = cfg_snap.resize_factor;
+        pf_opts.max_width = cfg_snap.max_width;
+        std::string pf_err;
+        if (!pf->init(frames_snap, pack_path_snap, pf_opts, pf_err)) {
+          fail_init(pf_err);
+          return;
+        }
 
-    const cudaStream_t tr_stream = trainer_->stream();
-    for (int it = 0; it < cfg_snap.iterations; ++it) {
-      while (pause_requested_.load(std::memory_order_acquire) &&
-             !stop_requested_.load(std::memory_order_acquire) &&
-             !st.stop_requested()) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(16));
-      }
-      if (stop_requested_.load(std::memory_order_acquire) || st.stop_requested()) {
-        break;
-      }
+        if (stop_requested_.load(std::memory_order_acquire) || st.stop_requested()) {
+          pf->close();
+          {
+            std::lock_guard<std::mutex> lk(load_mutex_);
+            loading_status_.active = false;
+          }
+          std::lock_guard<std::mutex> st_lk(state_mutex_);
+          state_ = SessionState::Stopped;
+          return;
+        }
 
-      FrameBatchGpu batch{};
-      std::string ferr;
-      if (!prefetcher_->next_frame(batch, ferr, tr_stream)) {
-        failed = true;
-        fail_msg = "next_frame failed: " + ferr;
-        break;
-      }
+        GaussianModel init_model;
+        init_model.init_from_points(pts_xyz_snap, pts_rgb_snap, cfg_snap.sb_lobes, 0.50f);
 
-      auto step_res = trainer_->step_frame(it, schedule[static_cast<size_t>(it)], batch, tr_stream);
-      if (!step_res) {
-        GSPLAT_CUDA_CHECK(cudaStreamSynchronize(tr_stream));
-        failed = true;
-        fail_msg = step_res.error();
-        break;
-      }
-      const TrainStepMetrics metrics = *step_res;
+        auto tr = std::make_unique<Trainer>();
+        if (auto init_st = tr->init(
+                cfg_snap, cropbox_snap, frames_snap, std::move(init_model), locked_black_snap);
+            !init_st) {
+          pf->close();
+          fail_init(init_st.error());
+          return;
+        }
 
-      if (!std::isfinite(metrics.total_loss)) {
-        failed = true;
-        fail_msg = std::format("Non-finite loss at iteration {}", it + 1);
-        break;
-      }
+        {
+          std::unique_lock<std::shared_mutex> mlk(model_mutex_);
+          standalone_model_.reset();
+          standalone_skybox_.reset();
+          trainer_ = std::move(tr);
+          prefetcher_ = std::move(pf);
+        }
 
-      has_splats_.store(metrics.active_splats > 0, std::memory_order_release);
-      training_render_dirty_.store(true, std::memory_order_release);
-      {
+        const int64_t init_splats = static_cast<int64_t>(trainer_->model().count());
+        const int init_sb = trainer_->model().num_sb_lobes;
+        const bool init_sky = cfg_snap.use_skybox && !trainer_->skybox().locked_closed_black;
+        has_trainer_.store(true, std::memory_order_release);
+        has_splats_.store(init_splats > 0, std::memory_order_release);
+        training_render_dirty_.store(true, std::memory_order_release);
+        {
+          std::lock_guard<std::mutex> lk(load_mutex_);
+          loading_status_.active = false;
+        }
+        {
+          std::lock_guard<std::mutex> st_lk(state_mutex_);
+          active_splats_ = init_splats;
+          cached_sb_lobes_ = init_sb;
+          cached_has_skybox_ = init_sky;
+          cached_is_point_cloud_ = false;
+          train_elapsed_sec_ = 0.0;
+          speed_samples_.clear();
+        }
+
+        std::mt19937 rng(static_cast<uint32_t>(cfg_snap.seed));
+        std::vector<uint32_t> epoch = trainer_->train_indices();
+        std::vector<uint32_t> schedule;
+        schedule.reserve(static_cast<size_t>(cfg_snap.iterations));
+        for (int it = 0; it < cfg_snap.iterations; ++it) {
+          const size_t pos = static_cast<size_t>(it) % epoch.size();
+          if (pos == 0) std::shuffle(epoch.begin(), epoch.end(), rng);
+          schedule.push_back(epoch[pos]);
+        }
+        prefetcher_->enqueue_schedule(schedule);
+
+        bool failed = false;
+        std::string fail_msg;
+
+        const cudaStream_t tr_stream = trainer_->stream();
+        for (int it = 0; it < cfg_snap.iterations; ++it) {
+          while (pause_requested_.load(std::memory_order_acquire) &&
+                 !stop_requested_.load(std::memory_order_acquire) &&
+                 !st.stop_requested()) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(16));
+          }
+          if (stop_requested_.load(std::memory_order_acquire) || st.stop_requested()) {
+            break;
+          }
+
+          FrameBatchGpu batch{};
+          std::string ferr;
+          if (!prefetcher_->next_frame(batch, ferr, tr_stream)) {
+            failed = true;
+            fail_msg = "next_frame failed: " + ferr;
+            break;
+          }
+
+          auto step_res = trainer_->step_frame(it, schedule[static_cast<size_t>(it)], batch, tr_stream);
+          if (!step_res) {
+            GSPLAT_CUDA_CHECK(cudaStreamSynchronize(tr_stream));
+            failed = true;
+            fail_msg = step_res.error();
+            break;
+          }
+          const TrainStepMetrics metrics = *step_res;
+
+          if (!std::isfinite(metrics.total_loss)) {
+            failed = true;
+            fail_msg = std::format("Non-finite loss at iteration {}", it + 1);
+            break;
+          }
+
+          has_splats_.store(metrics.active_splats > 0, std::memory_order_release);
+          training_render_dirty_.store(true, std::memory_order_release);
+          {
+            std::lock_guard<std::mutex> st_lk(state_mutex_);
+            current_iter_ = it + 1;
+            last_loss_ = metrics.total_loss;
+            active_splats_ = metrics.active_splats;
+          }
+
+          const int completed_it = it + 1;
+          if (completed_it < cfg_snap.iterations && val_cam_count_ > 0 &&
+              (completed_it % 5000 == 0)) {
+            GSPLAT_CUDA_CHECK(cudaStreamSynchronize(tr_stream));
+            std::shared_lock<std::shared_mutex> access_lk(trainer_->model_access_mutex());
+            auto ev_res = trainer_->evaluate(*prefetcher_, tr_stream);
+            GSPLAT_CUDA_CHECK(cudaStreamSynchronize(tr_stream));
+            if (ev_res) {
+              log::info("Eval @ iter {}: views={}, PSNR={:.4f} dB, SSIM={:.4f}, L1={:.4f}",
+                        completed_it, ev_res->num_views, ev_res->mean_psnr,
+                        ev_res->mean_ssim, ev_res->mean_l1);
+              std::lock_guard<std::mutex> st_lk(state_mutex_);
+              last_eval_ = EvalResultSummary{
+                  ev_res->mean_psnr, ev_res->mean_ssim, ev_res->mean_l1, ev_res->num_views};
+            }
+          }
+        }
+
+        if (!failed && !stop_requested_.load(std::memory_order_acquire) && !st.stop_requested()) {
+          GSPLAT_CUDA_CHECK(cudaStreamSynchronize(tr_stream));
+          std::shared_lock<std::shared_mutex> access_lk(trainer_->model_access_mutex());
+          auto ev_res = trainer_->evaluate(*prefetcher_, tr_stream);
+          GSPLAT_CUDA_CHECK(cudaStreamSynchronize(tr_stream));
+          if (ev_res) {
+            log::info("Eval @ iter {}: views={}, PSNR={:.4f} dB, SSIM={:.4f}, L1={:.4f}",
+                      cfg_snap.iterations, ev_res->num_views, ev_res->mean_psnr,
+                      ev_res->mean_ssim, ev_res->mean_l1);
+            std::lock_guard<std::mutex> st_lk(state_mutex_);
+            last_eval_ = EvalResultSummary{
+                ev_res->mean_psnr, ev_res->mean_ssim, ev_res->mean_l1, ev_res->num_views};
+          }
+        } else {
+          GSPLAT_CUDA_CHECK(cudaStreamSynchronize(tr_stream));
+        }
+
         std::lock_guard<std::mutex> st_lk(state_mutex_);
-        current_iter_ = it + 1;
-        last_loss_ = metrics.total_loss;
-        active_splats_ = metrics.active_splats;
-      }
-    }
-
-    if (!failed && !stop_requested_.load(std::memory_order_acquire) && !st.stop_requested()) {
-      GSPLAT_CUDA_CHECK(cudaStreamSynchronize(tr_stream));
-      std::shared_lock<std::shared_mutex> access_lk(trainer_->model_access_mutex());
-      auto ev_res = trainer_->evaluate(*prefetcher_, tr_stream);
-      GSPLAT_CUDA_CHECK(cudaStreamSynchronize(tr_stream));
-      if (ev_res) {
-        std::lock_guard<std::mutex> st_lk(state_mutex_);
-        last_eval_ = EvalResultSummary{
-            ev_res->mean_psnr, ev_res->mean_ssim, ev_res->mean_l1, ev_res->num_views};
-      }
-    } else {
-      GSPLAT_CUDA_CHECK(cudaStreamSynchronize(tr_stream));
-    }
-
-    std::lock_guard<std::mutex> st_lk(state_mutex_);
-    if (failed) {
-      state_ = SessionState::Failed;
-      last_error_ = fail_msg;
-      log::error("Training error: {}", fail_msg);
-    } else if (stop_requested_.load(std::memory_order_acquire) || st.stop_requested()) {
-      state_ = SessionState::Stopped;
-      log::info("Training stopped at iteration {}", current_iter_);
-    } else {
-      state_ = SessionState::Completed;
-      log::info("Training completed ({} iterations)", current_iter_);
-    }
-    training_render_dirty_.store(true, std::memory_order_release);
-  });
+        if (failed) {
+          state_ = SessionState::Failed;
+          last_error_ = fail_msg;
+          log::error("Training error: {}", fail_msg);
+        } else if (stop_requested_.load(std::memory_order_acquire) || st.stop_requested()) {
+          state_ = SessionState::Stopped;
+          log::info("Training stopped at iteration {}", current_iter_);
+        } else {
+          state_ = SessionState::Completed;
+          log::info("Training completed ({} iterations)", current_iter_);
+        }
+        training_render_dirty_.store(true, std::memory_order_release);
+      });
 
   return true;
 }
@@ -680,19 +752,22 @@ bool TrainingSession::resetTraining(std::string& error_out) {
 }
 
 void TrainingSession::pollUpdates(double dt_seconds) {
-  // Drain new log entries
-  const uint64_t gen = log::generation();
-  if (gen != last_log_gen_) {
-    last_log_gen_ = gen;
-    auto snap = log::snapshot();
-    log_lines_.assign(snap.begin(), snap.end());
+  // Incrementally drain newly emitted log entries
+  bool log_reset = false;
+  auto fresh_logs = log::fetch_since(last_log_gen_, log_reset);
+  if (log_reset) {
+    log_lines_.clear();
+  }
+  for (auto& entry : fresh_logs) {
+    log_lines_.push_back(std::move(entry));
     while (log_lines_.size() > kMaxLogLines) {
       log_lines_.pop_front();
     }
   }
 
+  const bool busy_loading = isLoading();
   std::lock_guard<std::mutex> st_lk(state_mutex_);
-  if (state_ == SessionState::Training) {
+  if (state_ == SessionState::Training && !busy_loading) {
     train_elapsed_sec_ += std::max(0.0, dt_seconds);
     speed_samples_.emplace_back(train_elapsed_sec_, current_iter_);
     while (speed_samples_.size() > 2 &&
@@ -891,7 +966,8 @@ void TrainingSession::clearError() {
 void TrainingSession::clearLogs() {
   log::clear_history();
   log_lines_.clear();
-  last_log_gen_ = log::generation();
+  bool dummy_reset = false;
+  (void)log::fetch_since(last_log_gen_, dummy_reset);
 }
 
 std::string TrainingSession::sourceTitle() const {

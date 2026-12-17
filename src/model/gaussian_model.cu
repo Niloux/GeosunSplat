@@ -218,6 +218,7 @@ struct SkyboxCamParams {
   float cx;
   float cy;
   float dist[4];
+  float max_theta;
   uint8_t model_id;
   float R_w2c[9];
   bool has_rolling_shutter;
@@ -295,7 +296,7 @@ __device__ inline void so3_exp_transpose_apply(const float w[3],
   oz = vz * c + cz * s + kz * kdotv * (1.0f - c);
 }
 
-__device__ inline float skybox_fisheye_max_theta(const float dist[4]) {
+__host__ __device__ inline float skybox_fisheye_max_theta(const float dist[4]) {
   constexpr float kMax = 3.1315927f;
   auto theta_d = [&](float t) {
     const float t2 = t * t;
@@ -347,7 +348,7 @@ __device__ inline void pixel_world_ray(int px,
       ry = v;
       rz = 1.0f;
     } else {
-      const float max_theta = skybox_fisheye_max_theta(cam.dist);
+      const float max_theta = (cam.max_theta > 0.0f) ? cam.max_theta : skybox_fisheye_max_theta(cam.dist);
       float theta = fminf(theta_d, max_theta);
       for (int iter = 0; iter < 8; ++iter) {
         const float t2 = theta * theta;
@@ -515,6 +516,7 @@ SkyboxCamParams make_skybox_cam(const CameraFrameMeta& cam, int width, int heigh
   p.cx = cam.cx * sx;
   p.cy = cam.cy * sy;
   for (int i = 0; i < 4; ++i) p.dist[i] = cam.dist[i];
+  p.max_theta = (cam.model_id == 5) ? skybox_fisheye_max_theta(p.dist) : 3.1315927f;
   p.model_id = cam.model_id;
   for (int i = 0; i < 9; ++i) p.R_w2c[i] = cam.R_w2c[i];
   p.has_rolling_shutter = cam.has_rolling_shutter;
@@ -664,16 +666,21 @@ std::vector<float> GaussianModel::compute_initial_log_scales(std::span<const flo
     for (size_t i = begin; i < end; ++i) {
       float d2[3];
       tree.knn3(static_cast<uint32_t>(i), d2);
-      float sum = 0.0f;
+      float d_list[3];
       int cnt = 0;
       for (int k = 0; k < 3; ++k) {
         if (std::isfinite(d2[k])) {
-          sum += d2[k];
-          ++cnt;
+          d_list[cnt++] = std::sqrt(std::max(d2[k], 0.0f));
         }
       }
-      const float mean_d = (cnt > 0) ? std::sqrt(sum / static_cast<float>(cnt)) : 0.05f;
-      const float log_s = std::log(std::clamp(mean_d, min_scale, max_scale));
+      float s0 = 0.05f;
+      if (cnt >= 2) {
+        std::sort(d_list, d_list + cnt);
+        s0 = std::max(0.25f * (d_list[0] + d_list[1]), 1e-3f);
+      } else if (cnt == 1) {
+        s0 = std::max(0.5f * d_list[0], 1e-3f);
+      }
+      const float log_s = std::log(std::clamp(s0, min_scale, max_scale));
       out[i * 3 + 0] = log_s;
       out[i * 3 + 1] = log_s;
       out[i * 3 + 2] = log_s;
@@ -723,6 +730,42 @@ float GaussianModel::compute_point_cloud_scale(std::span<const float> xyz) {
   const size_t idx95 = std::min(n - 1, static_cast<size_t>(0.95 * static_cast<double>(n)));
   std::nth_element(radii.begin(), radii.begin() + idx95, radii.end());
   return std::max(0.1f, radii[idx95] * 1.1f);
+}
+
+float GaussianModel::compute_camera_extent(std::span<const CameraFrameMeta> frames) {
+  if (frames.size() < 2) return 1.0f;
+  std::vector<double> cx(frames.size()), cy(frames.size()), cz(frames.size());
+  double mx = 0.0, my = 0.0, mz = 0.0;
+  for (size_t i = 0; i < frames.size(); ++i) {
+    const auto& f = frames[i];
+    const double x = -(double(f.R_w2c[0]) * f.t_w2c[0] +
+                       double(f.R_w2c[3]) * f.t_w2c[1] +
+                       double(f.R_w2c[6]) * f.t_w2c[2]);
+    const double y = -(double(f.R_w2c[1]) * f.t_w2c[0] +
+                       double(f.R_w2c[4]) * f.t_w2c[1] +
+                       double(f.R_w2c[7]) * f.t_w2c[2]);
+    const double z = -(double(f.R_w2c[2]) * f.t_w2c[0] +
+                       double(f.R_w2c[5]) * f.t_w2c[1] +
+                       double(f.R_w2c[8]) * f.t_w2c[2]);
+    cx[i] = x;
+    cy[i] = y;
+    cz[i] = z;
+    mx += x;
+    my += y;
+    mz += z;
+  }
+  const double inv_n = 1.0 / static_cast<double>(frames.size());
+  mx *= inv_n;
+  my *= inv_n;
+  mz *= inv_n;
+  double max_d = 0.0;
+  for (size_t i = 0; i < frames.size(); ++i) {
+    const double dx = cx[i] - mx;
+    const double dy = cy[i] - my;
+    const double dz = cz[i] - mz;
+    max_d = std::max(max_d, std::sqrt(dx * dx + dy * dy + dz * dz));
+  }
+  return std::max(1.0f, static_cast<float>(max_d * 1.1));
 }
 
 void GaussianModel::init_from_points(std::span<const float> xyz,
@@ -777,9 +820,9 @@ void GaussianModel::init_from_points(std::span<const float> xyz,
       for (size_t i = 0; i < n; ++i) {
         float* dst =
             h_sb.data() + (i * static_cast<size_t>(num_sb_lobes) + static_cast<size_t>(l)) * 6;
-        dst[0] = -0.7f;
-        dst[1] = -0.7f;
-        dst[2] = -0.7f;
+        dst[0] = -0.25f;
+        dst[1] = -0.25f;
+        dst[2] = -0.25f;
         dst[3] = theta;
         dst[4] = phi;
         dst[5] = 0.5f;

@@ -50,6 +50,9 @@ namespace geosun::splat::gui {
     CudaD3D11Texture::CudaD3D11Texture(CudaD3D11Texture&& other) noexcept
         : width_(std::exchange(other.width_, 0)),
           height_(std::exchange(other.height_, 0)),
+          tex_width_(std::exchange(other.tex_width_, 0)),
+          tex_height_(std::exchange(other.tex_height_, 0)),
+          alloc_count_(std::exchange(other.alloc_count_, 0)),
           texture_(std::move(other.texture_)),
           srv_(std::move(other.srv_)),
           fallback_ctx_(std::move(other.fallback_ctx_)),
@@ -64,6 +67,9 @@ namespace geosun::splat::gui {
             reset();
             width_ = std::exchange(other.width_, 0);
             height_ = std::exchange(other.height_, 0);
+            tex_width_ = std::exchange(other.tex_width_, 0);
+            tex_height_ = std::exchange(other.tex_height_, 0);
+            alloc_count_ = std::exchange(other.alloc_count_, 0);
             texture_ = std::move(other.texture_);
             srv_ = std::move(other.srv_);
             fallback_ctx_ = std::move(other.fallback_ctx_);
@@ -96,21 +102,28 @@ namespace geosun::splat::gui {
         texture_.Reset();
         width_ = 0;
         height_ = 0;
+        tex_width_ = 0;
+        tex_height_ = 0;
     }
 
     bool CudaD3D11Texture::ensureSize(ID3D11Device* device, const int width, const int height) {
         if (!device || width <= 0 || height <= 0)
             return false;
-        if (width == width_ && height == height_ && texture_ && srv_ && d_staging_ &&
+        if (width <= tex_width_ && height <= tex_height_ && texture_ && srv_ && d_staging_ &&
             (registered_ || h_fallback_ != nullptr)) {
+            width_ = width;
+            height_ = height;
             return true;
         }
 
+        const int alloc_w = std::max(width, tex_width_);
+        const int alloc_h = std::max(height, tex_height_);
         reset();
+        ++alloc_count_;
 
         D3D11_TEXTURE2D_DESC desc{};
-        desc.Width = static_cast<UINT>(width);
-        desc.Height = static_cast<UINT>(height);
+        desc.Width = static_cast<UINT>(alloc_w);
+        desc.Height = static_cast<UINT>(alloc_h);
         desc.MipLevels = 1;
         desc.ArraySize = 1;
         desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -120,7 +133,7 @@ namespace geosun::splat::gui {
         desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
 
         if (FAILED(device->CreateTexture2D(&desc, nullptr, &texture_))) {
-            log::error("Failed to create D3D11 texture {}x{}", width, height);
+            log::error("Failed to create D3D11 texture {}x{}", alloc_w, alloc_h);
             reset();
             return false;
         }
@@ -130,14 +143,14 @@ namespace geosun::splat::gui {
         srv_desc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
         srv_desc.Texture2D.MipLevels = 1;
         if (FAILED(device->CreateShaderResourceView(texture_.Get(), &srv_desc, &srv_))) {
-            log::error("Failed to create D3D11 SRV {}x{}", width, height);
+            log::error("Failed to create D3D11 SRV {}x{}", alloc_w, alloc_h);
             reset();
             return false;
         }
 
-        const size_t pixels = static_cast<size_t>(width) * static_cast<size_t>(height);
+        const size_t pixels = static_cast<size_t>(alloc_w) * static_cast<size_t>(alloc_h);
         if (const cudaError_t err = cudaMalloc(&d_staging_, pixels * sizeof(uchar4)); err != cudaSuccess) {
-            log::error("cudaMalloc staging {}x{} failed: {}", width, height, cudaGetErrorString(err));
+            log::error("cudaMalloc staging {}x{} failed: {}", alloc_w, alloc_h, cudaGetErrorString(err));
             reset();
             return false;
         }
@@ -155,13 +168,15 @@ namespace geosun::splat::gui {
             registered_ = false;
             if (const cudaError_t host_err = cudaMallocHost(&h_fallback_, pixels * sizeof(uchar4));
                 host_err != cudaSuccess) {
-                log::error("cudaMallocHost fallback {}x{} failed: {}", width, height, cudaGetErrorString(host_err));
+                log::error("cudaMallocHost fallback {}x{} failed: {}", alloc_w, alloc_h, cudaGetErrorString(host_err));
                 reset();
                 return false;
             }
             device->GetImmediateContext(&fallback_ctx_);
         }
 
+        tex_width_ = alloc_w;
+        tex_height_ = alloc_h;
         width_ = width;
         height_ = height;
         return true;
@@ -211,7 +226,8 @@ namespace geosun::splat::gui {
             log::error("Pinned D3D11 fallback sync failed: {}", cudaGetErrorString(err));
             return false;
         }
-        fallback_ctx_->UpdateSubresource(texture_.Get(), 0, nullptr, h_fallback_, static_cast<UINT>(width_ * 4), 0);
+        const D3D11_BOX box{0, 0, 0, static_cast<UINT>(width_), static_cast<UINT>(height_), 1};
+        fallback_ctx_->UpdateSubresource(texture_.Get(), 0, &box, h_fallback_, static_cast<UINT>(width_ * 4), 0);
         return true;
     }
 
@@ -219,11 +235,14 @@ namespace geosun::splat::gui {
         if (!device || !rgba || width <= 0 || height <= 0)
             return false;
 
-        if (width != width_ || height != height_ || !texture_ || !srv_) {
+        if (width > tex_width_ || height > tex_height_ || !texture_ || !srv_) {
+            const int alloc_w = std::max(width, tex_width_);
+            const int alloc_h = std::max(height, tex_height_);
             reset();
+            ++alloc_count_;
             D3D11_TEXTURE2D_DESC desc{};
-            desc.Width = static_cast<UINT>(width);
-            desc.Height = static_cast<UINT>(height);
+            desc.Width = static_cast<UINT>(alloc_w);
+            desc.Height = static_cast<UINT>(alloc_h);
             desc.MipLevels = 1;
             desc.ArraySize = 1;
             desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -231,11 +250,7 @@ namespace geosun::splat::gui {
             desc.Usage = D3D11_USAGE_DEFAULT;
             desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
 
-            D3D11_SUBRESOURCE_DATA init_data{};
-            init_data.pSysMem = rgba;
-            init_data.SysMemPitch = static_cast<UINT>(width * 4);
-
-            if (FAILED(device->CreateTexture2D(&desc, &init_data, &texture_))) {
+            if (FAILED(device->CreateTexture2D(&desc, nullptr, &texture_))) {
                 reset();
                 return false;
             }
@@ -247,14 +262,16 @@ namespace geosun::splat::gui {
                 reset();
                 return false;
             }
-            width_ = width;
-            height_ = height;
-            return true;
+            tex_width_ = alloc_w;
+            tex_height_ = alloc_h;
         }
 
+        width_ = width;
+        height_ = height;
         Microsoft::WRL::ComPtr<ID3D11DeviceContext> ctx;
         device->GetImmediateContext(&ctx);
-        ctx->UpdateSubresource(texture_.Get(), 0, nullptr, rgba, static_cast<UINT>(width * 4), 0);
+        const D3D11_BOX box{0, 0, 0, static_cast<UINT>(width), static_cast<UINT>(height), 1};
+        ctx->UpdateSubresource(texture_.Get(), 0, &box, rgba, static_cast<UINT>(width * 4), 0);
         return true;
     }
 
