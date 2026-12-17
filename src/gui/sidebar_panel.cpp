@@ -91,6 +91,49 @@ void drawTrainActionRow(
   ImGui::EndDisabled();
 }
 
+void drawInlineFinalizingRow(const std::string& text, float dpi) {
+  const float spin_r = 5.2f * dpi;
+  const float spin_slot = spin_r * 2.0f + 7.0f * dpi;
+  ImGui::PushFont(nullptr, theme::kFontSizeSmall);
+  const float lh = ImGui::GetTextLineHeight();
+  const ImVec2 p0 = ImGui::GetCursorScreenPos();
+  theme::drawSpinner(
+      ImGui::GetWindowDrawList(),
+      ImVec2(p0.x + spin_r + 1.0f * dpi, p0.y + lh * 0.5f),
+      spin_r, std::max(1.5f, 1.6f * dpi), ImGui::GetTime(),
+      theme::colors::u32(theme::colors::kAccentHover));
+  ImGui::SetCursorPosX(ImGui::GetCursorPosX() + spin_slot);
+  ImGui::PushStyleColor(ImGuiCol_Text, theme::colors::kAccentHover);
+  ImGui::TextWrapped("%s", text.c_str());
+  ImGui::PopStyleColor();
+  ImGui::PopFont();
+}
+
+void buildMilestoneTicks(
+    const TrainConfig& cfg,
+    int cur_iter,
+    int total_it,
+    std::vector<theme::MilestoneTick>& ticks,
+    std::vector<std::string>& tick_labels) {
+  ticks.clear();
+  tick_labels.clear();
+  tick_labels.reserve(4);
+  auto add_tick = [&](int iter_val, const char* name) {
+    if (iter_val > 0 && iter_val < total_it) {
+      tick_labels.push_back(std::format("{} (Iter {})", name, iter_val));
+      ticks.push_back(theme::MilestoneTick{
+          static_cast<float>(iter_val) / static_cast<float>(total_it),
+          tick_labels.back().c_str(),
+          cur_iter >= iter_val && cur_iter > 0,
+      });
+    }
+  };
+  if (cfg.sb_lobes > 0) add_tick(cfg.sb_start_iter, "SB 解锁");
+  if (cfg.use_exposure_correction) add_tick(cfg.exposure_grid_start_iter, "外观网格");
+  add_tick(cfg.grow_until_iter, "停生长");
+  add_tick(cfg.stop_refine, "停致密");
+}
+
 void drawStudioDatasetInspector(GuiAppContext& ctx, bool& request_reset_modal) {
   const ImGuiStyle& style = ImGui::GetStyle();
   const float dpi = ctx.dpi_scale;
@@ -101,6 +144,9 @@ void drawStudioDatasetInspector(GuiAppContext& ctx, bool& request_reset_modal) {
   const bool lock_core = (st.state == app::SessionState::Training ||
                           st.state == app::SessionState::Paused ||
                           load_st.active);
+  const bool running = (st.state == app::SessionState::Training);
+  const bool paused = (st.state == app::SessionState::Paused);
+  const auto timing = app::computeTrainingTiming(st);
 
   const auto last_run_dir = ctx.session.lastRunOutputDir();
   const auto saved_ckpt = ctx.session.lastSavedCheckpointPath();
@@ -108,32 +154,49 @@ void drawStudioDatasetInspector(GuiAppContext& ctx, bool& request_reset_modal) {
       (st.state == app::SessionState::Completed || st.state == app::SessionState::Stopped) &&
       !last_run_dir.empty();
   const bool show_finalizing = !st.finalizing_stage.empty();
+  const bool show_sub_line = (st.iteration > 0 || running || paused);
 
-  // Dynamically measure bottom training card height so 16px / 150% zoom never clips controls
+  // Dynamically measure bottom training panel height so 140%~150% zoom & wrapped text never clip
+  const float panel_inner_w = std::max(140.0f * dpi, ImGui::GetContentRegionAvail().x);
+  const float card_pad_x = 11.0f * dpi;
+  const float card_pad_y = 11.0f * dpi;
+  const float card_inner_w = std::max(100.0f * dpi, panel_inner_w - card_pad_x * 2.0f);
+
   ImGui::PushFont(nullptr, theme::kFontSizeSmall);
   const float small_lh = ImGui::GetTextLineHeight();
+  float fin_h = 0.0f;
+  if (show_finalizing) {
+    const float spin_slot = (5.2f * 2.0f + 7.0f) * dpi;
+    const float wrap_w = std::max(60.0f * dpi, card_inner_w - spin_slot);
+    fin_h = std::max(small_lh, ImGui::CalcTextSize(st.finalizing_stage.c_str(), nullptr, false, wrap_w).y) +
+            style.ItemSpacing.y;
+  }
   ImGui::PopFont();
-  if (ctx.fonts.mono) ImGui::PushFont(ctx.fonts.mono, 17.5f);
+
+  if (ctx.fonts.mono) ImGui::PushFont(ctx.fonts.mono, 16.5f);
   const float kpi_val_lh = ImGui::GetTextLineHeight();
   if (ctx.fonts.mono) ImGui::PopFont();
-  const float kpi_h = style.FramePadding.y * 1.6f + small_lh + 4.0f + kpi_val_lh;
-  const float card_pad_y = 11.0f * dpi;
+  const float strip_h = small_lh + 3.0f * dpi + kpi_val_lh + 4.0f * dpi;
+
   float bottom_h = card_pad_y * 2.0f +
                    ImGui::GetTextLineHeight() + style.ItemSpacing.y +
-                   6.0f * dpi + style.ItemSpacing.y * 2.0f +
-                   kpi_h + style.ItemSpacing.y * 2.0f +
+                   10.0f * dpi + style.ItemSpacing.y * 1.5f +
+                   strip_h + style.ItemSpacing.y +
                    ImGui::GetFrameHeight() + 8.0f * dpi;
+  if (show_sub_line) {
+    bottom_h += small_lh + style.ItemSpacing.y * 0.6f;
+  }
   if (show_finalizing) {
-    bottom_h += small_lh + style.ItemSpacing.y;
+    bottom_h += fin_h;
   }
   if (show_post_actions) {
     bottom_h += ImGui::GetFrameHeight() + style.ItemSpacing.y * 1.6f;
   }
-  const float scroll_h = std::max(100.0f, ImGui::GetContentRegionAvail().y - bottom_h - 8.0f * dpi);
+  const float scroll_h = std::max(90.0f, ImGui::GetContentRegionAvail().y - bottom_h - 8.0f * dpi);
 
   ImGui::BeginChild("##StudioDsScroll", ImVec2(-1.0f, scroll_h), ImGuiChildFlags_None);
   {
-    // 1. Input Scene Summary Card
+    // 1. Input Scene Summary (flat, zero nested border box)
     {
       if (ctx.fonts.ui_semibold) ImGui::PushFont(ctx.fonts.ui_semibold, theme::kFontSizeBody);
       ImGui::AlignTextToFramePadding();
@@ -149,34 +212,25 @@ void drawStudioDatasetInspector(GuiAppContext& ctx, bool& request_reset_modal) {
         }
       }
 
-      ImGui::PushStyleColor(ImGuiCol_ChildBg, theme::colors::kBgCanvas);
-      ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 5.0f * dpi);
-      ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10.0f * dpi, 8.0f * dpi));
-      ImGui::BeginChild("##StudioSceneBox", ImVec2(-1.0f, 0.0f),
-                        ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_Borders,
-                        ImGuiWindowFlags_NoScrollbar);
-      {
-        const std::string title = ctx.session.sourceTitle();
-        const float box_w = ImGui::GetContentRegionAvail().x;
-        ImGui::TextUnformatted(theme::elideMiddleUtf8(title, box_w, 0.65f).c_str());
-        if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort) && !data_path.empty()) {
-          ImGui::SetTooltip("%s", path_to_utf8(data_path).c_str());
-        }
-        ImGui::PushFont(nullptr, theme::kFontSizeSmall);
-        std::string meta = std::format("{} 训练 · {} 验证", ctx.session.trainCameraCount(), ctx.session.valCameraCount());
-        if (ctx.session.cropbox().enabled) meta += " · ROI";
-        if (ctx.session.lockedClosedBlack()) meta += " · 闭黑";
-        ImGui::TextColored(theme::colors::kTextMuted, "%s", meta.c_str());
-        ImGui::PopFont();
+      const std::string title = ctx.session.sourceTitle();
+      const float box_w = ImGui::GetContentRegionAvail().x;
+      ImGui::TextUnformatted(theme::elideMiddleUtf8(title, box_w, 0.65f).c_str());
+      if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort) && !data_path.empty()) {
+        ImGui::SetTooltip("%s", path_to_utf8(data_path).c_str());
       }
-      ImGui::EndChild();
-      ImGui::PopStyleVar(2);
-      ImGui::PopStyleColor();
+      ImGui::PushFont(nullptr, theme::kFontSizeSmall);
+      std::string meta = std::format("{} 训练 · {} 验证", ctx.session.trainCameraCount(), ctx.session.valCameraCount());
+      if (ctx.session.cropbox().enabled) meta += " · ROI";
+      if (ctx.session.lockedClosedBlack()) meta += " · 闭黑";
+      ImGui::TextColored(theme::colors::kTextMuted, "%s", meta.c_str());
+      ImGui::PopFont();
     }
 
     ImGui::Spacing();
+    ImGui::Separator();
+    ImGui::Spacing();
 
-    // 1.5 Persistent Output Directory & Persistence Card
+    // 1.5 Persistent Output Directory & Persistence (flat, zero nested border box)
     {
       const std::filesystem::path disp_out = ctx.session.outputPath();
       std::error_code out_ec;
@@ -200,78 +254,66 @@ void drawStudioDatasetInspector(GuiAppContext& ctx, bool& request_reset_modal) {
         open_start_train_modal(ctx, true);
       }
 
-      ImGui::PushStyleColor(ImGuiCol_ChildBg, theme::colors::kBgCanvas);
-      ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 5.0f * dpi);
-      ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10.0f * dpi, 8.0f * dpi));
-      ImGui::BeginChild("##StudioOutBox", ImVec2(-1.0f, 0.0f),
-                        ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_Borders,
-                        ImGuiWindowFlags_NoScrollbar);
-      {
-        const float box_w = ImGui::GetContentRegionAvail().x;
-        const float pick_w = std::max(52.0f * dpi, ImGui::CalcTextSize("选择").x + style.FramePadding.x * 1.4f);
-        const float path_w = std::max(60.0f * dpi, box_w - pick_w - style.ItemSpacing.x);
-        const std::string out_utf8 = path_to_utf8(disp_out);
-        const std::string shown = out_utf8.empty() ? "首次启动时确认" : theme::elideMiddleUtf8(out_utf8, path_w, 0.55f);
+      const float box_w = ImGui::GetContentRegionAvail().x;
+      const float pick_w = std::max(52.0f * dpi, ImGui::CalcTextSize("选择").x + style.FramePadding.x * 1.4f);
+      const float path_w = std::max(60.0f * dpi, box_w - pick_w - style.ItemSpacing.x);
+      const std::string out_utf8 = path_to_utf8(disp_out);
+      const std::string shown = out_utf8.empty() ? "首次启动时确认" : theme::elideMiddleUtf8(out_utf8, path_w, 0.55f);
 
-        ImGui::AlignTextToFramePadding();
-        ImGui::TextColored(ctx.output_dir_confirmed_for_scene ? theme::colors::kTextPrimary : theme::colors::kTextSecondary,
-                           "%s", shown.c_str());
-        if (!out_utf8.empty() && ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
-          ImGui::SetTooltip("%s", out_utf8.c_str());
-        }
-
-        ImGui::SameLine(std::max(ImGui::GetCursorPosX() + 4.0f, ImGui::GetWindowContentRegionMax().x - pick_w));
-        ImGui::BeginDisabled(lock_core);
-        if (ImGui::Button("选择##StudioPickOut", ImVec2(pick_w, 0.0f))) {
-          if (auto picked = D3D11Host::pickFolder(ctx.host.hwnd(), L"选择训练输出目录"); !picked.empty()) {
-            ctx.session.setOutputPath(picked, true);
-            ctx.output_dir_confirmed_for_scene = true;
-          }
-        }
-        if (ImGui::IsItemHovered()) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
-        ImGui::EndDisabled();
-
-        // Compact auto-save summary
-        const auto& rp = ctx.run_persistence;
-        std::vector<std::string> tags;
-        if (rp.save_log_and_config) tags.emplace_back("日志");
-        if (rp.save_eval_summary) tags.emplace_back("Eval");
-        if (rp.save_checkpoint) {
-          tags.push_back(rp.checkpoint_every > 0 ? std::format("每{}步检查点", rp.checkpoint_every) : "检查点");
-        }
-        if (rp.auto_export_sog) tags.emplace_back("SOG");
-        if (rp.auto_export_ply) tags.emplace_back("PLY");
-        std::string tag_line = tags.empty() ? "未开启自动留存" : "自动留存: ";
-        for (size_t i = 0; i < tags.size(); ++i) {
-          if (i > 0) tag_line += " · ";
-          tag_line += tags[i];
-        }
-        ImGui::PushFont(nullptr, theme::kFontSizeSmall);
-        ImGui::PushStyleColor(ImGuiCol_Text, theme::colors::kTextMuted);
-        ImGui::TextWrapped("%s", tag_line.c_str());
-        ImGui::PopStyleColor();
-
-        if (!ctx.resume_ckpt_path.empty() && ctx.resume_ckpt_info.has_value()) {
-          ImGui::Spacing();
-          const float clr_sz = ImGui::GetTextLineHeight() + 4.0f * dpi;
-          const std::string res_s = std::format(
-              "续训起点: Iter {} ({})",
-              ctx.resume_ckpt_info->iteration,
-              path_to_utf8(ctx.resume_ckpt_path.filename()));
-          ImGui::TextColored(theme::colors::kAccentHover, "%s",
-                             theme::elideMiddleUtf8(res_s, std::max(60.0f * dpi, box_w - clr_sz - 6.0f * dpi), 0.55f).c_str());
-          if (!lock_core) {
-            ImGui::SameLine(std::max(ImGui::GetCursorPosX() + 4.0f, ImGui::GetWindowContentRegionMax().x - clr_sz));
-            if (theme::ghostIconButton("##StudioClrResume", theme::IconType::Close, "清除续训检查点", false, clr_sz)) {
-              ctx.clearResumeCheckpoint(true);
-            }
-          }
-        }
-        ImGui::PopFont();
+      ImGui::AlignTextToFramePadding();
+      ImGui::TextColored(ctx.output_dir_confirmed_for_scene ? theme::colors::kTextPrimary : theme::colors::kTextSecondary,
+                         "%s", shown.c_str());
+      if (!out_utf8.empty() && ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+        ImGui::SetTooltip("%s", out_utf8.c_str());
       }
-      ImGui::EndChild();
-      ImGui::PopStyleVar(2);
+
+      ImGui::SameLine(std::max(ImGui::GetCursorPosX() + 4.0f, ImGui::GetWindowContentRegionMax().x - pick_w));
+      ImGui::BeginDisabled(lock_core);
+      if (ImGui::Button("选择##StudioPickOut", ImVec2(pick_w, 0.0f))) {
+        if (auto picked = D3D11Host::pickFolder(ctx.host.hwnd(), L"选择训练输出目录"); !picked.empty()) {
+          ctx.session.setOutputPath(picked, true);
+          ctx.output_dir_confirmed_for_scene = true;
+        }
+      }
+      if (ImGui::IsItemHovered()) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+      ImGui::EndDisabled();
+
+      const auto& rp = ctx.run_persistence;
+      std::vector<std::string> tags;
+      if (rp.save_log_and_config) tags.emplace_back("日志");
+      if (rp.save_eval_summary) tags.emplace_back("Eval");
+      if (rp.save_checkpoint) {
+        tags.push_back(rp.checkpoint_every > 0 ? std::format("每{}步检查点", rp.checkpoint_every) : "检查点");
+      }
+      if (rp.auto_export_sog) tags.emplace_back("SOG");
+      if (rp.auto_export_ply) tags.emplace_back("PLY");
+      std::string tag_line = tags.empty() ? "未开启自动留存" : "自动留存: ";
+      for (size_t i = 0; i < tags.size(); ++i) {
+        if (i > 0) tag_line += " · ";
+        tag_line += tags[i];
+      }
+      ImGui::PushFont(nullptr, theme::kFontSizeSmall);
+      ImGui::PushStyleColor(ImGuiCol_Text, theme::colors::kTextMuted);
+      ImGui::TextWrapped("%s", tag_line.c_str());
       ImGui::PopStyleColor();
+
+      if (!ctx.resume_ckpt_path.empty() && ctx.resume_ckpt_info.has_value()) {
+        ImGui::Spacing();
+        const float clr_sz = ImGui::GetTextLineHeight() + 4.0f * dpi;
+        const std::string res_s = std::format(
+            "续训起点: Iter {} ({})",
+            ctx.resume_ckpt_info->iteration,
+            path_to_utf8(ctx.resume_ckpt_path.filename()));
+        ImGui::TextColored(theme::colors::kAccentHover, "%s",
+                           theme::elideMiddleUtf8(res_s, std::max(60.0f * dpi, box_w - clr_sz - 6.0f * dpi), 0.55f).c_str());
+        if (!lock_core) {
+          ImGui::SameLine(std::max(ImGui::GetCursorPosX() + 4.0f, ImGui::GetWindowContentRegionMax().x - clr_sz));
+          if (theme::ghostIconButton("##StudioClrResume", theme::IconType::Close, "清除续训检查点", false, clr_sz)) {
+            ctx.clearResumeCheckpoint(true);
+          }
+        }
+      }
+      ImGui::PopFont();
     }
 
     ImGui::Spacing();
@@ -416,26 +458,13 @@ void drawStudioDatasetInspector(GuiAppContext& ctx, bool& request_reset_modal) {
       }
     }
     ImGui::EndDisabled();
-
-    ImGui::Spacing();
-    ImGui::Spacing();
-
-    // 4. One-click expand Lab Workbench
-    theme::pushRestrainedCtaColors();
-    if (theme::iconTextButton("展开研发专家工作台 (Ctrl+E)##GoLab", theme::IconType::Sliders,
-                              ImVec2(ImGui::GetContentRegionAvail().x, 0.0f))) {
-      ctx.lab_mode = true;
-      ctx.inspector_open = true;
-      ctx.bottom_dock_open = true;
-    }
-    theme::popRestrainedCtaColors();
   }
   ImGui::EndChild();
 
-  // Bottom Studio Training Status & Primary Controls Card
+  // Bottom Studio Training Status & Primary Controls (flat, zero nested KPI boxes)
   ImGui::PushStyleColor(ImGuiCol_ChildBg, theme::colors::kBgElevated);
   ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 6.0f * dpi);
-  ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(11.0f * dpi, card_pad_y));
+  ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(card_pad_x, card_pad_y));
   ImGui::BeginChild("##StudioTrainCard", ImVec2(-1.0f, -1.0f), ImGuiChildFlags_Borders, ImGuiWindowFlags_NoScrollbar);
   {
     const float card_w = ImGui::GetContentRegionAvail().x;
@@ -443,78 +472,107 @@ void drawStudioDatasetInspector(GuiAppContext& ctx, bool& request_reset_modal) {
     theme::statusBadge(stateLabel(st.state), stateColor(st.state));
 
     const int total_it = std::max(1, st.total_iterations > 0 ? st.total_iterations : cfg.iterations);
-    const std::string step_str = (st.iteration > 0 || st.state == app::SessionState::Training)
-                                     ? std::format("{} / {}", st.iteration, total_it)
-                                     : std::format("目标 {} 步", total_it);
-    if (ctx.fonts.mono) ImGui::PushFont(ctx.fonts.mono, theme::kFontSizeMono);
+    const int pct = std::clamp(
+        static_cast<int>((static_cast<long long>(st.iteration) * 100LL) / static_cast<long long>(total_it)),
+        0, 100);
+    const std::string step_str = (st.iteration > 0 || running || paused)
+                                     ? std::format("{} / {} ({}%)", theme::formatCount(st.iteration),
+                                                   theme::formatCount(total_it), pct)
+                                     : std::format("目标 {} 步", theme::formatCount(total_it));
+    if (ctx.fonts.mono) ImGui::PushFont(ctx.fonts.mono, theme::kFontSizeSmall);
+    else ImGui::PushFont(nullptr, theme::kFontSizeSmall);
     const float step_w = ImGui::CalcTextSize(step_str.c_str()).x;
     ImGui::SameLine(std::max(ImGui::GetCursorPosX() + 6.0f, ImGui::GetWindowContentRegionMax().x - step_w));
-    ImGui::SetCursorPosY(hdr_y);
+    ImGui::SetCursorPosY(hdr_y + 1.0f * dpi);
     ImGui::TextColored(theme::colors::kTextSecondary, "%s", step_str.c_str());
-    if (ctx.fonts.mono) ImGui::PopFont();
+    ImGui::PopFont();
 
     const float progress = std::clamp(static_cast<float>(st.iteration) / static_cast<float>(total_it), 0.0f, 1.0f);
-    const bool running = (st.state == app::SessionState::Training);
-
-    // Schedule Milestone Ticks on progress bar
     std::vector<theme::MilestoneTick> ticks;
     std::vector<std::string> tick_labels;
-    tick_labels.reserve(4);
-    auto add_tick = [&](int iter_val, const char* name) {
-      if (iter_val > 0 && iter_val < total_it) {
-        tick_labels.push_back(std::format("{} (Iter {})", name, iter_val));
-        ticks.push_back(theme::MilestoneTick{
-            static_cast<float>(iter_val) / static_cast<float>(total_it),
-            tick_labels.back().c_str(),
-            st.iteration >= iter_val && st.iteration > 0,
-        });
-      }
-    };
-    if (cfg.sb_lobes > 0) add_tick(cfg.sb_start_iter, "SB 高光解锁");
-    if (cfg.use_exposure_correction) add_tick(cfg.exposure_grid_start_iter, "双边外观网格开启");
-    add_tick(cfg.grow_until_iter, "停止生长");
-    add_tick(cfg.stop_refine, "停止致密化");
+    buildMilestoneTicks(cfg, st.iteration, total_it, ticks, tick_labels);
     theme::milestoneProgressBar(progress, 5.0f * dpi, running, ticks.data(), static_cast<int>(ticks.size()), dpi);
 
     ImGui::Spacing();
-    const float kpi_gap = style.ItemSpacing.x * 0.75f;
-    const float tile_w = (card_w - kpi_gap) * 0.5f;
 
-    const double avg_ips = (st.elapsed_seconds > 0.5 && st.iteration > 0)
-                               ? (static_cast<double>(st.iteration) / st.elapsed_seconds)
-                               : 0.0;
-    const double cur_ips = (running && st.recent_iters_per_sec > 0.01) ? st.recent_iters_per_sec : avg_ips;
-    std::string eta_s = formatDuration(st.elapsed_seconds);
-    if (running && cur_ips > 0.01 && total_it > st.iteration) {
-      eta_s = formatDuration(static_cast<double>(total_it - st.iteration) / cur_ips);
-    }
+    // Flat 3-column typographic telemetry strip (Eval/Loss | Elapsed | ETA)
+    {
+      const ImVec2 strip_min = ImGui::GetCursorScreenPos();
+      const float col_w = card_w / 3.0f;
+      ImDrawList* dl = ImGui::GetWindowDrawList();
+      const ImU32 div_col = theme::colors::u32(theme::colors::kBorderSubtle);
 
-    if (st.last_eval.has_value()) {
-      const auto& le = *st.last_eval;
-      const std::string psnr_s = std::format("{:.2f} dB", le.psnr);
-      theme::kpiTile("Eval PSNR", psnr_s.c_str(), ctx.fonts.mono, theme::colors::kInfo, tile_w);
-      if (ImGui::IsItemHovered()) {
+      const bool has_elapsed = (st.elapsed_seconds > 0.0 || running || paused || st.iteration > 0);
+      const std::string elapsed_s = has_elapsed ? formatDuration(st.elapsed_seconds) : "—";
+      const std::string eta_s = timing.eta_seconds.has_value() ? formatDuration(*timing.eta_seconds) : "—";
+
+      const char* col1_lbl = st.last_eval.has_value() ? "Eval PSNR" : "当前 Loss";
+      const ImVec4 col1_col = st.last_eval.has_value() ? theme::colors::kInfo : theme::colors::kTextPrimary;
+      const std::string col1_val = st.last_eval.has_value()
+                                       ? std::format("{:.2f} dB", st.last_eval->psnr)
+                                       : ((st.iteration > 0 && std::isfinite(st.loss))
+                                              ? std::format("{:.4f}", st.loss)
+                                              : "—");
+
+      auto drawMetricCol = [&](int idx, const char* lbl, const std::string& val, const ImVec4& val_col) {
+        const float x0 = strip_min.x + static_cast<float>(idx) * col_w;
+        const float pad_l = (idx == 0) ? 0.0f : (8.0f * dpi);
+        const float pad_r = (idx == 2) ? 0.0f : (6.0f * dpi);
+        const float avail_col_w = std::max(24.0f, col_w - pad_l - pad_r);
+        if (idx > 0) {
+          dl->AddLine(ImVec2(x0, strip_min.y + 2.0f * dpi),
+                      ImVec2(x0, strip_min.y + strip_h - 2.0f * dpi), div_col, 1.0f);
+        }
+        ImGui::PushFont(nullptr, theme::kFontSizeSmall);
+        dl->AddText(ImVec2(x0 + pad_l, strip_min.y), theme::colors::u32(theme::colors::kTextMuted), lbl);
+        ImGui::PopFont();
+
+        if (ctx.fonts.mono) ImGui::PushFont(ctx.fonts.mono, 16.5f);
+        const std::string elided = theme::elideMiddleUtf8(val, avail_col_w, 0.55f);
+        dl->AddText(ImVec2(x0 + pad_l, strip_min.y + small_lh + 3.0f * dpi),
+                    theme::colors::u32(val_col), elided.c_str());
+        if (ctx.fonts.mono) ImGui::PopFont();
+      };
+
+      drawMetricCol(0, col1_lbl, col1_val, col1_col);
+      drawMetricCol(1, "已运行", elapsed_s, theme::colors::kTextPrimary);
+      drawMetricCol(2, "预计剩余", eta_s, running ? theme::colors::kTextPrimary : theme::colors::kTextMuted);
+
+      ImGui::Dummy(ImVec2(card_w, strip_h));
+      if (st.last_eval.has_value() && ImGui::IsItemHovered()) {
+        const auto& le = *st.last_eval;
         std::string tip = std::format("SSIM {:.4f} · L1 {:.4f}", le.ssim, le.l1);
         if (le.has_flip) tip += std::format("\nFLIP {:.4f} (p95 {:.4f})", le.flip_mean, le.flip_p95);
         if (le.has_perceptual) tip += std::format("\nLPIPS {:.4f} · DISTS {:.4f}", le.lpips, le.dists);
         if (le.has_depth) tip += std::format("\nDepth MAE {:.4f} m", le.depth_mae_m);
         if (le.has_alpha) tip += std::format("\nHole<95% {:.2f}%", le.hole_ratio_95 * 100.0f);
+        if (st.iteration > 0 && std::isfinite(st.loss)) {
+          tip += std::format("\n当前 Loss {:.5f}", st.loss);
+        }
         ImGui::SetTooltip("%s", tip.c_str());
       }
-    } else {
-      const std::string loss_s = (st.iteration > 0 && std::isfinite(st.loss))
-                                     ? std::format("{:.5f}", st.loss)
-                                     : "—";
-      theme::kpiTile("当前 Loss", loss_s.c_str(), ctx.fonts.mono, theme::colors::kTextPrimary, tile_w);
     }
-    ImGui::SameLine(0.0f, kpi_gap);
-    theme::kpiTile(running ? "预计剩余" : "已耗时", eta_s.c_str(), ctx.fonts.mono, theme::colors::kTextPrimary, tile_w);
+
+    if (show_sub_line) {
+      if (ctx.fonts.mono) ImGui::PushFont(ctx.fonts.mono, theme::kFontSizeSmall);
+      else ImGui::PushFont(nullptr, theme::kFontSizeSmall);
+      std::string sub_s;
+      if (st.iteration > 0 && std::isfinite(st.loss)) {
+        sub_s = std::format("Loss {:.4f}", st.loss);
+      }
+      if (timing.effective_ips > 0.01) {
+        if (!sub_s.empty()) sub_s += "  ·  ";
+        sub_s += std::format("{:.1f} it/s", timing.effective_ips);
+      } else if (sub_s.empty()) {
+        sub_s = "正在热身迭代...";
+      }
+      ImGui::TextColored(theme::colors::kTextMuted, "%s", sub_s.c_str());
+      ImGui::PopFont();
+    }
 
     if (show_finalizing) {
       ImGui::Spacing();
-      ImGui::PushFont(nullptr, theme::kFontSizeSmall);
-      ImGui::TextColored(theme::colors::kAccentHover, "%s", st.finalizing_stage.c_str());
-      ImGui::PopFont();
+      drawInlineFinalizingRow(st.finalizing_stage, dpi);
     }
 
     ImGui::Spacing();
@@ -553,11 +611,12 @@ void drawStudioDatasetInspector(GuiAppContext& ctx, bool& request_reset_modal) {
 }
 
 void drawStudioStandaloneInspector(GuiAppContext& ctx) {
+  const ImGuiStyle& style = ImGui::GetStyle();
   const float dpi = ctx.dpi_scale;
   const auto ms = ctx.session.modelSummary();
   const auto& exp_st = ctx.export_status;
-  const float bottom_h = 92.0f * dpi;
-  const float scroll_h = std::max(100.0f, ImGui::GetContentRegionAvail().y - bottom_h - 8.0f * dpi);
+  const float bottom_h = ImGui::GetFrameHeight() * 2.0f + style.ItemSpacing.y * 3.0f + 10.0f * dpi;
+  const float scroll_h = std::max(100.0f, ImGui::GetContentRegionAvail().y - bottom_h - 6.0f * dpi);
 
   ImGui::BeginChild("##StudioPlyScroll", ImVec2(-1.0f, scroll_h), ImGuiChildFlags_None);
   {
@@ -567,7 +626,7 @@ void drawStudioStandaloneInspector(GuiAppContext& ctx) {
     ImGui::Spacing();
 
     const float avail_w = ImGui::GetContentRegionAvail().x;
-    const float kpi_gap = ImGui::GetStyle().ItemSpacing.x * 0.75f;
+    const float kpi_gap = style.ItemSpacing.x * 0.75f;
     const float tile_w = (avail_w - kpi_gap) * 0.5f;
     const std::string cnt_s = theme::formatCount(ms.splat_count);
     const std::string sh_s = ms.is_point_cloud ? "RGB 点云" : std::format("SH{} · SB {}", ms.sh_degree, ms.sb_lobes);
@@ -633,13 +692,36 @@ void drawLabInspectorWithRail(GuiAppContext& ctx, float body_y, float body_h, fl
   const auto& load_st = ctx.loading_status;
   const bool is_ds = ctx.isDatasetScene();
 
-  // Left side of right inspector: Active short page + compact bottom controls
+  // Left side of right inspector: Active short page + compact bottom status & controls
+  const ImGuiStyle& style = ImGui::GetStyle();
+  const bool running = (st.state == app::SessionState::Training);
+  const bool paused = (st.state == app::SessionState::Paused);
+  const bool show_finalizing = !st.finalizing_stage.empty();
+  const bool show_compact_status =
+      is_ds && (running || paused || st.state == app::SessionState::Completed ||
+                st.state == app::SessionState::Stopped || show_finalizing);
+
   ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(11.0f * dpi, 9.0f * dpi));
   ImGui::BeginChild("##LabInspectorBody", ImVec2(content_w, body_h),
                     ImGuiChildFlags_AlwaysUseWindowPadding, ImGuiWindowFlags_NoScrollbar);
   {
-    const float foot_h = is_ds ? (46.0f * dpi) : (46.0f * dpi);
-    const float scroll_h = std::max(80.0f, ImGui::GetContentRegionAvail().y - foot_h - 6.0f * dpi);
+    const float inner_w = std::max(100.0f * dpi, ImGui::GetContentRegionAvail().x);
+    ImGui::PushFont(nullptr, theme::kFontSizeSmall);
+    const float small_lh = ImGui::GetTextLineHeight();
+    float fin_h = 0.0f;
+    if (show_finalizing) {
+      const float spin_slot = (5.2f * 2.0f + 7.0f) * dpi;
+      const float wrap_w = std::max(60.0f * dpi, inner_w - spin_slot);
+      fin_h = std::max(small_lh, ImGui::CalcTextSize(st.finalizing_stage.c_str(), nullptr, false, wrap_w).y) +
+              style.ItemSpacing.y * 0.6f;
+    }
+    ImGui::PopFont();
+
+    float foot_h = ImGui::GetFrameHeight() + style.ItemSpacing.y + 8.0f * dpi;
+    if (show_compact_status) {
+      foot_h += small_lh + style.ItemSpacing.y * 0.6f + 8.5f * dpi + style.ItemSpacing.y + fin_h;
+    }
+    const float scroll_h = std::max(80.0f, ImGui::GetContentRegionAvail().y - foot_h - 4.0f * dpi);
     ImGui::BeginChild("##LabPageScroll", ImVec2(-1.0f, scroll_h), ImGuiChildFlags_None);
     {
       const bool lock_core = (st.state == app::SessionState::Training ||
@@ -723,6 +805,9 @@ void drawLabInspectorWithRail(GuiAppContext& ctx, float body_y, float body_h, fl
                 .on_camera_split_changed = [&]() {
                   ctx.syncCameraSplitFromConfig();
                 },
+                .on_reset_defaults = [&]() {
+                  ctx.showToast("已恢复全部参数为 Policy 默认值", ImGui::GetTime(), ToastLevel::Info);
+                },
             },
             nav_dirty);
       }
@@ -743,6 +828,53 @@ void drawLabInspectorWithRail(GuiAppContext& ctx, float body_y, float body_h, fl
     ImGui::Spacing();
     const float row_w = ImGui::GetContentRegionAvail().x;
     if (is_ds) {
+      if (show_compact_status) {
+        const auto& cfg = ctx.session.config();
+        const int total_it = std::max(1, st.total_iterations > 0 ? st.total_iterations : cfg.iterations);
+        const auto timing = app::computeTrainingTiming(st);
+
+        ImGui::BeginGroup();
+        {
+          if (ctx.fonts.mono) ImGui::PushFont(ctx.fonts.mono, theme::kFontSizeSmall);
+          else ImGui::PushFont(nullptr, theme::kFontSizeSmall);
+          const float lh = ImGui::GetTextLineHeight();
+          const ImVec2 p0 = ImGui::GetCursorScreenPos();
+          const float dot_r = 3.2f * dpi;
+          ImGui::GetWindowDrawList()->AddCircleFilled(
+              ImVec2(p0.x + dot_r + 1.0f, p0.y + lh * 0.5f),
+              dot_r, theme::colors::u32(stateColor(st.state)), 10);
+          ImGui::SetCursorPosX(ImGui::GetCursorPosX() + dot_r * 2.0f + 6.0f * dpi);
+          const std::string step_s = std::format("{} / {}", theme::formatCount(st.iteration), theme::formatCount(total_it));
+          ImGui::TextColored(theme::colors::kTextPrimary, "%s", step_s.c_str());
+
+          const std::string time_s = timing.eta_seconds.has_value()
+                                         ? std::format("已运行 {} · 剩余 {}", formatDuration(st.elapsed_seconds),
+                                                       formatDuration(*timing.eta_seconds))
+                                         : std::format("已运行 {}", formatDuration(st.elapsed_seconds));
+          const float tw = ImGui::CalcTextSize(time_s.c_str()).x;
+          ImGui::SameLine(std::max(ImGui::GetCursorPosX() + 6.0f, ImGui::GetWindowContentRegionMax().x - tw));
+          ImGui::TextColored(theme::colors::kTextSecondary, "%s", time_s.c_str());
+          ImGui::PopFont();
+
+          const float progress = std::clamp(static_cast<float>(st.iteration) / static_cast<float>(total_it), 0.0f, 1.0f);
+          std::vector<theme::MilestoneTick> ticks;
+          std::vector<std::string> tick_labels;
+          buildMilestoneTicks(cfg, st.iteration, total_it, ticks, tick_labels);
+          theme::milestoneProgressBar(progress, 3.5f * dpi, running, ticks.data(), static_cast<int>(ticks.size()), dpi);
+        }
+        ImGui::EndGroup();
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+          std::string tip = std::format("状态: {}", stateLabel(st.state));
+          if (timing.effective_ips > 0.01) tip += std::format(" · {:.1f} it/s", timing.effective_ips);
+          if (st.iteration > 0 && std::isfinite(st.loss)) tip += std::format("\nLoss {:.5f}", st.loss);
+          if (st.last_eval.has_value()) tip += std::format("\nEval PSNR {:.2f} dB", st.last_eval->psnr);
+          ImGui::SetTooltip("%s", tip.c_str());
+        }
+        if (show_finalizing) {
+          drawInlineFinalizingRow(st.finalizing_stage, dpi);
+        }
+        ImGui::Spacing();
+      }
       drawTrainActionRow(ctx, row_w, true, request_reset_modal);
     } else {
       const float half_w = (row_w - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
@@ -876,6 +1008,7 @@ void draw_sidebar_panel(
 
   if (cur_right_w <= 2.0f * dpi) return;
 
+  const bool effective_lab = ctx.lab_mode && ctx.isDatasetScene();
   const float panel_x = vp->Pos.x + vp->Size.x - cur_right_w;
   ImGui::SetNextWindowPos(ImVec2(panel_x, body_y));
   ImGui::SetNextWindowSize(ImVec2(target_right_w, body_h));
@@ -883,14 +1016,14 @@ void draw_sidebar_panel(
   ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
   ImGui::PushStyleVar(
       ImGuiStyleVar_WindowPadding,
-      ctx.lab_mode ? ImVec2(0.0f, 0.0f) : ImVec2(12.0f * dpi, 11.0f * dpi));
+      effective_lab ? ImVec2(0.0f, 0.0f) : ImVec2(12.0f * dpi, 11.0f * dpi));
   ImGui::Begin("##RightInspector", nullptr,
                ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
                    ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoSavedSettings |
                    ImGuiWindowFlags_NoScrollbar);
 
   bool request_reset_modal = false;
-  if (ctx.lab_mode) {
+  if (effective_lab) {
     drawLabInspectorWithRail(ctx, body_y, body_h, target_right_w, request_reset_modal);
   } else if (ctx.isDatasetScene()) {
     drawStudioDatasetInspector(ctx, request_reset_modal);
