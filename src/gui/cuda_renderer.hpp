@@ -89,6 +89,9 @@ struct CompareCapture {
   int height = 0;
   float psnr = 0.0f;
   float mae_l1 = 0.0f;
+  float flip_mean = 0.0f;
+  float flip_p95 = 0.0f;
+  bool has_flip = false;
   float gt_depth_min_m = 0.0f;
   float gt_depth_max_m = 0.0f;
   float depth_vis_near = 0.2f;
@@ -137,6 +140,9 @@ struct CompareCapture {
     height = 0;
     psnr = 0.0f;
     mae_l1 = 0.0f;
+    flip_mean = 0.0f;
+    flip_p95 = 0.0f;
+    has_flip = false;
     gt_depth_min_m = 0.0f;
     gt_depth_max_m = 0.0f;
     depth_vis_near = 0.2f;
@@ -215,7 +221,8 @@ class CudaViewportRenderer {
       bool reload_gt,
       bool want_gt_depth,
       bool want_gt_normal,
-      std::string& error_out);
+      std::string& error_out,
+      bool use_flip_error = false);
 
   bool reapplyMaskOverlay(
       ID3D11Device* d3d_device,
@@ -224,14 +231,16 @@ class CudaViewportRenderer {
       float error_gain,
       float depth_near,
       float depth_far,
-      std::string& error_out);
+      std::string& error_out,
+      bool use_flip_error = false);
 
   bool recomputeErrorHeatmap(
       ID3D11Device* d3d_device,
       CompareCapture& cap,
       float error_gain,
       int mask_show_mode,
-      std::string& error_out);
+      std::string& error_out,
+      bool use_flip_error = false);
 
   cudaStream_t stream() const noexcept { return viewer_stream_; }
   double lastGpuRenderMs() const noexcept { return last_gpu_render_ms_; }

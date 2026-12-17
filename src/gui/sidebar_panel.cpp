@@ -362,8 +362,17 @@ void drawStudioDatasetInspector(GuiAppContext& ctx, bool& request_reset_modal) {
     }
 
     if (st.last_eval.has_value()) {
-      const std::string psnr_s = std::format("{:.2f} dB", st.last_eval->psnr);
+      const auto& le = *st.last_eval;
+      const std::string psnr_s = std::format("{:.2f} dB", le.psnr);
       theme::kpiTile("Eval PSNR", psnr_s.c_str(), ctx.fonts.mono, theme::colors::kInfo, tile_w);
+      if (ImGui::IsItemHovered()) {
+        std::string tip = std::format("SSIM {:.4f} · L1 {:.4f}", le.ssim, le.l1);
+        if (le.has_flip) tip += std::format("\nFLIP {:.4f} (p95 {:.4f})", le.flip_mean, le.flip_p95);
+        if (le.has_perceptual) tip += std::format("\nLPIPS {:.4f} · DISTS {:.4f}", le.lpips, le.dists);
+        if (le.has_depth) tip += std::format("\nDepth MAE {:.4f} m", le.depth_mae_m);
+        if (le.has_alpha) tip += std::format("\nHole<95% {:.2f}%", le.hole_ratio_95 * 100.0f);
+        ImGui::SetTooltip("%s", tip.c_str());
+      }
     } else {
       const std::string loss_s = (st.iteration > 0 && std::isfinite(st.loss))
                                      ? std::format("{:.5f}", st.loss)

@@ -41,6 +41,16 @@ struct EvalResultSummary {
   float ssim = 0.0f;
   float l1 = 0.0f;
   int num_views = 0;
+  float flip_mean = 0.0f;
+  float flip_p95 = 0.0f;
+  bool has_flip = false;
+  float lpips = 0.0f;
+  float dists = 0.0f;
+  bool has_perceptual = false;
+  float depth_mae_m = 0.0f;
+  bool has_depth = false;
+  float hole_ratio_95 = 0.0f;
+  bool has_alpha = false;
 };
 
 struct EvalHistoryPoint {
@@ -48,6 +58,16 @@ struct EvalHistoryPoint {
   float psnr = 0.0f;
   float ssim = 0.0f;
   float l1 = 0.0f;
+  float flip_mean = 0.0f;
+  float flip_p95 = 0.0f;
+  bool has_flip = false;
+  float lpips = 0.0f;
+  float dists = 0.0f;
+  bool has_perceptual = false;
+  float depth_mae_m = 0.0f;
+  bool has_depth = false;
+  float hole_ratio_95 = 0.0f;
+  bool has_alpha = false;
 };
 
 struct ScenePolicySummary {

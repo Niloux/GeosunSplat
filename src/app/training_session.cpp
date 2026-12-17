@@ -690,6 +690,16 @@ bool TrainingSession::startTraining(std::string& error_out) {
           }
 
           {
+            std::string eval_warn;
+            if (auto pf_w = tr->preflight_eval_weights({}, false, eval_warn); !pf_w) {
+              log::error("Perceptual eval weights invalid ({}); skipping LPIPS/DISTS in GUI session",
+                         pf_w.error());
+            } else if (!eval_warn.empty()) {
+              log::warn("{}", eval_warn);
+            }
+          }
+
+          {
             std::unique_lock<std::shared_mutex> mlk(model_mutex_);
             standalone_model_.reset();
             standalone_skybox_.reset();
@@ -808,15 +818,39 @@ bool TrainingSession::startTraining(std::string& error_out) {
               auto ev_res = trainer_->evaluate(*prefetcher_, tr_stream);
               GSPLAT_CUDA_CHECK(cudaStreamSynchronize(tr_stream));
               if (ev_res) {
-                log::info("Eval @ iter {}: views={}, PSNR={:.4f} dB, SSIM={:.4f}, L1={:.4f}",
-                          completed_it, ev_res->num_views, ev_res->mean_psnr,
-                          ev_res->mean_ssim, ev_res->mean_l1);
+                std::string ev_msg = std::format(
+                    "Eval @ iter {}: views={}, PSNR={:.4f} dB, SSIM={:.4f}, L1={:.4f}",
+                    completed_it, ev_res->num_views, ev_res->mean_psnr,
+                    ev_res->mean_ssim, ev_res->mean_l1);
+                if (ev_res->num_flip_views > 0) {
+                  ev_msg += std::format(", FLIP={:.4f}(p95={:.4f})",
+                                        ev_res->mean_flip, ev_res->mean_flip_p95);
+                }
+                if (ev_res->num_perceptual_views > 0) {
+                  ev_msg += std::format(", LPIPS={:.4f}, DISTS={:.4f}",
+                                        ev_res->mean_lpips, ev_res->mean_dists);
+                }
+                if (ev_res->num_depth_views > 0) {
+                  ev_msg += std::format(", DepthMAE={:.4f}m", ev_res->mean_depth_mae_m);
+                }
+                if (ev_res->num_alpha_views > 0) {
+                  ev_msg += std::format(", Hole<95%={:.2f}%", ev_res->mean_hole_ratio_95 * 100.0f);
+                }
+                log::info("{}", ev_msg);
                 std::lock_guard<std::mutex> st_lk(state_mutex_);
                 last_eval_ = EvalResultSummary{
-                    ev_res->mean_psnr, ev_res->mean_ssim, ev_res->mean_l1, ev_res->num_views};
+                    ev_res->mean_psnr, ev_res->mean_ssim, ev_res->mean_l1, ev_res->num_views,
+                    ev_res->mean_flip, ev_res->mean_flip_p95, ev_res->num_flip_views > 0,
+                    ev_res->mean_lpips, ev_res->mean_dists, ev_res->num_perceptual_views > 0,
+                    ev_res->mean_depth_mae_m, ev_res->num_depth_views > 0,
+                    ev_res->mean_hole_ratio_95, ev_res->num_alpha_views > 0};
                 pending_eval_points_.push_back(EvalHistoryPoint{
                     static_cast<float>(completed_it), ev_res->mean_psnr,
-                    ev_res->mean_ssim, ev_res->mean_l1});
+                    ev_res->mean_ssim, ev_res->mean_l1,
+                    ev_res->mean_flip, ev_res->mean_flip_p95, ev_res->num_flip_views > 0,
+                    ev_res->mean_lpips, ev_res->mean_dists, ev_res->num_perceptual_views > 0,
+                    ev_res->mean_depth_mae_m, ev_res->num_depth_views > 0,
+                    ev_res->mean_hole_ratio_95, ev_res->num_alpha_views > 0});
               }
             }
           }
@@ -829,15 +863,39 @@ bool TrainingSession::startTraining(std::string& error_out) {
               auto ev_res = trainer_->evaluate(*prefetcher_, tr_stream);
               GSPLAT_CUDA_CHECK(cudaStreamSynchronize(tr_stream));
               if (ev_res) {
-                log::info("Eval @ iter {}: views={}, PSNR={:.4f} dB, SSIM={:.4f}, L1={:.4f}",
-                          cfg_snap.iterations, ev_res->num_views, ev_res->mean_psnr,
-                          ev_res->mean_ssim, ev_res->mean_l1);
+                std::string ev_msg = std::format(
+                    "Eval @ iter {}: views={}, PSNR={:.4f} dB, SSIM={:.4f}, L1={:.4f}",
+                    cfg_snap.iterations, ev_res->num_views, ev_res->mean_psnr,
+                    ev_res->mean_ssim, ev_res->mean_l1);
+                if (ev_res->num_flip_views > 0) {
+                  ev_msg += std::format(", FLIP={:.4f}(p95={:.4f})",
+                                        ev_res->mean_flip, ev_res->mean_flip_p95);
+                }
+                if (ev_res->num_perceptual_views > 0) {
+                  ev_msg += std::format(", LPIPS={:.4f}, DISTS={:.4f}",
+                                        ev_res->mean_lpips, ev_res->mean_dists);
+                }
+                if (ev_res->num_depth_views > 0) {
+                  ev_msg += std::format(", DepthMAE={:.4f}m", ev_res->mean_depth_mae_m);
+                }
+                if (ev_res->num_alpha_views > 0) {
+                  ev_msg += std::format(", Hole<95%={:.2f}%", ev_res->mean_hole_ratio_95 * 100.0f);
+                }
+                log::info("{}", ev_msg);
                 std::lock_guard<std::mutex> st_lk(state_mutex_);
                 last_eval_ = EvalResultSummary{
-                    ev_res->mean_psnr, ev_res->mean_ssim, ev_res->mean_l1, ev_res->num_views};
+                    ev_res->mean_psnr, ev_res->mean_ssim, ev_res->mean_l1, ev_res->num_views,
+                    ev_res->mean_flip, ev_res->mean_flip_p95, ev_res->num_flip_views > 0,
+                    ev_res->mean_lpips, ev_res->mean_dists, ev_res->num_perceptual_views > 0,
+                    ev_res->mean_depth_mae_m, ev_res->num_depth_views > 0,
+                    ev_res->mean_hole_ratio_95, ev_res->num_alpha_views > 0};
                 pending_eval_points_.push_back(EvalHistoryPoint{
                     static_cast<float>(cfg_snap.iterations), ev_res->mean_psnr,
-                    ev_res->mean_ssim, ev_res->mean_l1});
+                    ev_res->mean_ssim, ev_res->mean_l1,
+                    ev_res->mean_flip, ev_res->mean_flip_p95, ev_res->num_flip_views > 0,
+                    ev_res->mean_lpips, ev_res->mean_dists, ev_res->num_perceptual_views > 0,
+                    ev_res->mean_depth_mae_m, ev_res->num_depth_views > 0,
+                    ev_res->mean_hole_ratio_95, ev_res->num_alpha_views > 0});
               }
             }
             if (trainer_->config().crop_to_cropbox && trainer_->cropbox().enabled) {

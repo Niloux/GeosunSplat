@@ -853,7 +853,8 @@ bool CudaViewportRenderer::renderCameraCompare(
     bool reload_gt,
     bool want_gt_depth,
     bool want_gt_normal,
-    std::string& error_out) {
+    std::string& error_out,
+    bool use_flip_error) {
   if (!viewer_stream_ && !initialize()) {
     error_out = "初始化 CUDA 视口流失败";
     return false;
@@ -1130,7 +1131,7 @@ bool CudaViewportRenderer::renderCameraCompare(
   const float vis_near = out.has_gt_depth ? out.depth_vis_near : settings.depth_near;
   const float vis_far = out.has_gt_depth ? out.depth_vis_far : settings.depth_far;
 
-  if (!reapplyMaskOverlay(d3d_device, out, mask_show_mode, error_gain, vis_near, vis_far, error_out)) {
+  if (!reapplyMaskOverlay(d3d_device, out, mask_show_mode, error_gain, vis_near, vis_far, error_out, use_flip_error)) {
     return false;
   }
   return true;
@@ -1143,7 +1144,8 @@ bool CudaViewportRenderer::reapplyMaskOverlay(
     float error_gain,
     float depth_near,
     float depth_far,
-    std::string& error_out) {
+    std::string& error_out,
+    bool use_flip_error) {
   if (!cap.valid || cap.width <= 0 || cap.height <= 0) {
     return false;
   }
@@ -1212,9 +1214,18 @@ bool CudaViewportRenderer::reapplyMaskOverlay(
     if (cap.tex_error.ensureSize(d3d_device, cap.width, cap.height)) {
       uchar4* m = cap.tex_error.deviceStagingPtr();
       if (m) {
-        cuda_kernels::launch_error_heatmap_rgba8(
-            cap.render_chw_cuda.data(), cap.gt_chw_cuda.data(), mask_ptr, m,
-            cap.width, cap.height, error_gain, mask_show_mode, viewer_stream_);
+        if (use_flip_error) {
+          const FlipMetrics fm = compute_ldr_flip(
+              cap.width, cap.height, cap.render_chw_cuda.data(), cap.gt_chw_cuda.data(),
+              mask_ptr, cap.has_mask, kDefaultFlipPpd, arena_, viewer_stream_, m, mask_show_mode);
+          cap.flip_mean = fm.flip_mean;
+          cap.flip_p95 = fm.flip_p95;
+          cap.has_flip = fm.has_flip;
+        } else {
+          cuda_kernels::launch_error_heatmap_rgba8(
+              cap.render_chw_cuda.data(), cap.gt_chw_cuda.data(), mask_ptr, m,
+              cap.width, cap.height, error_gain, mask_show_mode, viewer_stream_);
+        }
         cap.tex_error.uploadFromStaging(viewer_stream_);
       }
     }
@@ -1232,7 +1243,8 @@ bool CudaViewportRenderer::recomputeErrorHeatmap(
     CompareCapture& cap,
     float error_gain,
     int mask_show_mode,
-    std::string& error_out) {
+    std::string& error_out,
+    bool use_flip_error) {
   if (!cap.valid || !cap.has_render || cap.render_chw_cuda.empty() || cap.gt_chw_cuda.empty()) {
     return false;
   }
@@ -1245,16 +1257,27 @@ bool CudaViewportRenderer::recomputeErrorHeatmap(
     error_out = "误差热图纹理暂存缓冲无效";
     return false;
   }
-  cuda_kernels::launch_error_heatmap_rgba8(
-      cap.render_chw_cuda.data(),
-      cap.gt_chw_cuda.data(),
-      cap.has_mask ? cap.mask_band_hw_cuda.data() : nullptr,
-      m,
-      cap.width,
-      cap.height,
-      error_gain,
-      mask_show_mode,
-      viewer_stream_);
+  const uint8_t* mask_ptr = cap.has_mask ? cap.mask_band_hw_cuda.data() : nullptr;
+  if (use_flip_error) {
+    const FlipMetrics fm = compute_ldr_flip(
+        cap.width, cap.height,
+        cap.render_chw_cuda.data(), cap.gt_chw_cuda.data(),
+        mask_ptr, cap.has_mask, kDefaultFlipPpd, arena_, viewer_stream_, m, mask_show_mode);
+    cap.flip_mean = fm.flip_mean;
+    cap.flip_p95 = fm.flip_p95;
+    cap.has_flip = fm.has_flip;
+  } else {
+    cuda_kernels::launch_error_heatmap_rgba8(
+        cap.render_chw_cuda.data(),
+        cap.gt_chw_cuda.data(),
+        mask_ptr,
+        m,
+        cap.width,
+        cap.height,
+        error_gain,
+        mask_show_mode,
+        viewer_stream_);
+  }
   if (!cap.tex_error.uploadFromStaging(viewer_stream_)) {
     return false;
   }

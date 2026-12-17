@@ -43,6 +43,11 @@ class ImageComparePanel {
     Blend = 2,
   };
 
+  enum class ErrorMapMode : int {
+    L1 = 0,
+    Flip = 1,
+  };
+
   enum class BlendPair : int {
     GtVsRender = 0,
     GtVsError = 1,
@@ -113,6 +118,7 @@ class ImageComparePanel {
   int selected_cam_idx_ = 0;
   bool only_val_ = false;
   bool auto_follow_training_ = true;
+  ErrorMapMode error_mode_ = ErrorMapMode::L1;
   float error_gain_ = 4.0f;
   char cam_filter_[128]{};
 

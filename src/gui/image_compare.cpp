@@ -96,16 +96,42 @@ ImU32 evalTurboColorU32(float x) {
       255);
 }
 
+ImU32 evalMagmaColorU32(float x) {
+  static constexpr float kAnchors[17][3] = {
+      {0.001462f, 0.000466f, 0.013866f}, {0.049999f, 0.032272f, 0.163625f},
+      {0.145735f, 0.066086f, 0.349017f}, {0.264729f, 0.062699f, 0.464821f},
+      {0.380929f, 0.092065f, 0.501571f}, {0.494877f, 0.135675f, 0.507904f},
+      {0.610667f, 0.180151f, 0.498115f}, {0.727939f, 0.221644f, 0.470829f},
+      {0.838443f, 0.273809f, 0.422096f}, {0.927521f, 0.351513f, 0.371238f},
+      {0.976511f, 0.453953f, 0.353277f}, {0.994222f, 0.567517f, 0.388735f},
+      {0.996341f, 0.680523f, 0.458611f}, {0.995131f, 0.790505f, 0.553541f},
+      {0.992202f, 0.896524f, 0.659472f}, {0.987053f, 0.991438f, 0.749504f},
+      {0.987053f, 0.991438f, 0.749504f},
+  };
+  const float t = std::clamp(x, 0.0f, 1.0f) * 15.0f;
+  const int i0 = std::clamp(static_cast<int>(std::floor(t)), 0, 15);
+  const float f = t - static_cast<float>(i0);
+  const float r = kAnchors[i0][0] + f * (kAnchors[i0 + 1][0] - kAnchors[i0][0]);
+  const float g = kAnchors[i0][1] + f * (kAnchors[i0 + 1][1] - kAnchors[i0][1]);
+  const float b = kAnchors[i0][2] + f * (kAnchors[i0 + 1][2] - kAnchors[i0][2]);
+  return IM_COL32(
+      static_cast<int>(std::lround(r * 255.0f)),
+      static_cast<int>(std::lround(g * 255.0f)),
+      static_cast<int>(std::lround(b * 255.0f)),
+      255);
+}
+
 void drawErrorColorbarLegend(
     ImDrawList* dl,
     ImVec2 bottom_right,
     float error_gain,
+    bool is_flip,
     float dpi_scale,
     ImFont* mono_font) {
   if (!dl) return;
   const float max_l1 = 1.0f / std::max(error_gain, 0.1f);
-  const std::string max_lbl = std::format("{:.2f}+", max_l1);
-  const std::string mid_lbl = std::format("{:.2f}", max_l1 * 0.5f);
+  const std::string max_lbl = is_flip ? std::string("1.00") : std::format("{:.2f}+", max_l1);
+  const std::string mid_lbl = is_flip ? std::string("0.50") : std::format("{:.2f}", max_l1 * 0.5f);
   const float pad_x = 10.0f * dpi_scale;
   const float pad_y = 6.0f * dpi_scale;
   const float bar_w = 136.0f * dpi_scale;
@@ -120,7 +146,8 @@ void drawErrorColorbarLegend(
 
   ImGui::PushFont(nullptr, theme::kFontSizeSmall);
   dl->AddText(ImVec2(rmin.x + pad_x, rmin.y + pad_y - 1.0f * dpi_scale),
-              theme::colors::u32(theme::colors::kTextSecondary), "L1 误差色阶 (Turbo)");
+              theme::colors::u32(theme::colors::kTextSecondary),
+              is_flip ? "FLIP 感知误差 (Magma)" : "L1 误差色阶 (Turbo)");
   ImGui::PopFont();
 
   const ImVec2 bmin(rmin.x + pad_x, rmin.y + 19.0f * dpi_scale);
@@ -130,8 +157,8 @@ void drawErrorColorbarLegend(
   for (int i = 0; i < kSteps; ++i) {
     const float t0 = static_cast<float>(i) / static_cast<float>(kSteps);
     const float t1 = static_cast<float>(i + 1) / static_cast<float>(kSteps);
-    const ImU32 c0 = evalTurboColorU32(t0);
-    const ImU32 c1 = evalTurboColorU32(t1);
+    const ImU32 c0 = is_flip ? evalMagmaColorU32(t0) : evalTurboColorU32(t0);
+    const ImU32 c1 = is_flip ? evalMagmaColorU32(t1) : evalTurboColorU32(t1);
     dl->AddRectFilledMultiColor(
         ImVec2(bmin.x + i * seg_w, bmin.y),
         ImVec2(bmin.x + (i + 1) * seg_w + 0.5f, bmax.y),
@@ -574,11 +601,21 @@ void ImageComparePanel::drawToolbar(
                               : (blend_pair_ == static_cast<int>(BlendPair::GtVsError) ||
                                  blend_pair_ == static_cast<int>(BlendPair::RenderVsError));
     if (uses_err) {
-      const float gw = 105.0f * dpi_scale;
-      placeNextOrWrap(gw);
-      ImGui::SetNextItemWidth(gw);
-      if (ImGui::SliderFloat("##CmpGain", &error_gain_, 1.0f, 10.0f, "增益 %.1fx"))
+      constexpr const char* kErrModes[] = {"L1", "FLIP"};
+      const float emw = 88.0f * dpi_scale;
+      placeNextOrWrap(emw);
+      int err_idx = static_cast<int>(error_mode_);
+      if (theme::segmentedToggle("##CmpErrMode", kErrModes, 2, &err_idx)) {
+        error_mode_ = static_cast<ErrorMapMode>(err_idx);
         need_error_recompute_ = true;
+      }
+      if (error_mode_ == ErrorMapMode::L1) {
+        const float gw = 105.0f * dpi_scale;
+        placeNextOrWrap(gw);
+        ImGui::SetNextItemWidth(gw);
+        if (ImGui::SliderFloat("##CmpGain", &error_gain_, 1.0f, 10.0f, "增益 %.1fx"))
+          need_error_recompute_ = true;
+      }
     }
   }
   ImGui::EndChild();
@@ -915,7 +952,8 @@ void ImageComparePanel::draw(
               need_gt_reload_,
               want_gt_depth,
               want_gt_normal,
-              err)) {
+              err,
+              error_mode_ == ErrorMapMode::Flip)) {
         need_gt_reload_ = false;
         needs_refresh_ = false;
         need_mask_reapply_ = false;
@@ -943,12 +981,15 @@ void ImageComparePanel::draw(
             error_gain_,
             vis_near,
             vis_far,
-            err);
+            err,
+            error_mode_ == ErrorMapMode::Flip);
         need_mask_reapply_ = false;
       }
       if (need_error_recompute_) {
         std::string err;
-        renderer.recomputeErrorHeatmap(d3d_device, capture_, error_gain_, mask_show_mode_, err);
+        renderer.recomputeErrorHeatmap(
+            d3d_device, capture_, error_gain_, mask_show_mode_, err,
+            error_mode_ == ErrorMapMode::Flip);
         need_error_recompute_ = false;
       }
     }
@@ -1040,8 +1081,13 @@ void ImageComparePanel::draw(
       std::vector<PaneSpec> panes;
       panes.push_back({&capture_.tex_gt, "##PaneGT", "GT 原图"});
       panes.push_back({capture_.has_render ? &capture_.tex_render : nullptr, "##PaneRender", "Render 渲染"});
-      if (show_error_ && capture_.has_render)
-        panes.push_back({&capture_.tex_error, "##PaneError", "误差热图 (L1)"});
+      if (show_error_ && capture_.has_render) {
+        const std::string err_cap =
+            (error_mode_ == ErrorMapMode::Flip && capture_.has_flip)
+                ? std::format("误差热图 (FLIP {:.3f} · p95 {:.3f})", capture_.flip_mean, capture_.flip_p95)
+                : std::string(error_mode_ == ErrorMapMode::Flip ? "误差热图 (FLIP)" : "误差热图 (L1)");
+        panes.push_back({&capture_.tex_error, "##PaneError", err_cap});
+      }
       if (show_gt_depth_ && capture_.has_gt_depth) {
         const std::string gt_d_cap = capture_.has_gt_depth_metric
                                          ? std::format("GT 深度 ({:.1f}-{:.1f}m)", capture_.gt_depth_min_m, capture_.gt_depth_max_m)
@@ -1108,7 +1154,8 @@ void ImageComparePanel::draw(
       if (ImGui::BeginChild("##CmpErrLegend", ImVec2(leg_w, leg_h), ImGuiChildFlags_None,
                             ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoInputs)) {
         drawErrorColorbarLegend(
-            ImGui::GetWindowDrawList(), leg_br, error_gain_, dpi_scale, mono_font);
+            ImGui::GetWindowDrawList(), leg_br, error_gain_,
+            error_mode_ == ErrorMapMode::Flip, dpi_scale, mono_font);
       }
       ImGui::EndChild();
       ImGui::PopStyleVar();

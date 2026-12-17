@@ -83,6 +83,7 @@ struct GuiAppContext {
   bool plot_sub_normal = true;
   bool plot_sub_distortion = false;
   bool plot_sub_reg = false;
+  int plot_eval_metric = 0;  // 0 = PSNR, 1 = FLIP, 2 = LPIPS, 3 = DISTS
 
   // Log tab state (merged in bottom telemetry dock)
   int log_filter_level = 0;  // 0 = All, 1 = Warn, 2 = Error

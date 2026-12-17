@@ -320,15 +320,28 @@ void drawCurvesTab(GuiAppContext& ctx, float dpi) {
 
   ImGui::SameLine(0.0f, gap);
 
-  // Chart 2: Eval PSNR / SSIM History
+  // Chart 2: Eval Multi-Metric History (PSNR / FLIP / LPIPS / DISTS)
   beginCard("##ChartEval");
   {
+    static constexpr const char* kEvalTitles[] = {
+        "验证集 Eval PSNR (dB)",
+        "验证集 Eval FLIP ↓",
+        "验证集 Eval LPIPS ↓",
+        "验证集 Eval DISTS ↓",
+    };
+    const int metric_sel = std::clamp(ctx.plot_eval_metric, 0, 3);
     ImGui::PushFont(nullptr, theme::kFontSizeSmall);
-    ImGui::TextColored(theme::colors::kTextSecondary, "验证集 Eval PSNR (dB)");
+    ImGui::TextColored(theme::colors::kTextSecondary, "%s", kEvalTitles[metric_sel]);
     ImGui::PopFont();
     if (ctx.stats.last_eval.has_value()) {
-      const std::string ev_s = std::format("{:.2f} dB · SSIM {:.3f}",
-                                           ctx.stats.last_eval->psnr, ctx.stats.last_eval->ssim);
+      const auto& le = *ctx.stats.last_eval;
+      std::string ev_s = std::format("{:.2f} dB", le.psnr);
+      if (le.has_flip) ev_s += std::format(" · FLIP {:.3f}", le.flip_mean);
+      if (le.has_perceptual) {
+        ev_s += std::format(" · LPIPS {:.3f} · DISTS {:.3f}", le.lpips, le.dists);
+      } else {
+        ev_s += std::format(" · SSIM {:.3f}", le.ssim);
+      }
       if (ctx.fonts.mono) ImGui::PushFont(ctx.fonts.mono, theme::kFontSizeSmall);
       else ImGui::PushFont(nullptr, theme::kFontSizeSmall);
       const float ew = ImGui::CalcTextSize(ev_s.c_str()).x;
@@ -336,6 +349,23 @@ void drawCurvesTab(GuiAppContext& ctx, float dpi) {
       ImGui::TextColored(theme::colors::kInfo, "%s", ev_s.c_str());
       ImGui::PopFont();
     }
+
+    // Compact metric switch chips
+    {
+      auto drawEvalChip = [&](const char* lbl, int idx, const ImVec4& col) {
+        bool active = (ctx.plot_eval_metric == idx);
+        drawSubToggleChip(lbl, &active, col, dpi);
+        if (active) ctx.plot_eval_metric = idx;
+      };
+      drawEvalChip("PSNR", 0, theme::colors::kInfo);
+      ImGui::SameLine(0.0f, 3.0f * dpi);
+      drawEvalChip("FLIP", 1, theme::colors::kWarning);
+      ImGui::SameLine(0.0f, 3.0f * dpi);
+      drawEvalChip("LPIPS", 2, theme::colors::kSuccess);
+      ImGui::SameLine(0.0f, 3.0f * dpi);
+      drawEvalChip("DISTS", 3, theme::colors::kAccent);
+    }
+
     if (evals.empty()) {
       const char* msg = "每 5,000 步与结束时记录 Eval 趋势";
       const ImVec2 sz = ImGui::CalcTextSize(msg);
@@ -349,20 +379,30 @@ void drawCurvesTab(GuiAppContext& ctx, float dpi) {
       ex.reserve(evals.size());
       ey.reserve(evals.size());
       for (const auto& pt : evals) {
-        if (std::isfinite(pt.iter) && std::isfinite(pt.psnr)) {
+        if (!std::isfinite(pt.iter)) continue;
+        float val = pt.psnr;
+        bool ok = std::isfinite(pt.psnr);
+        if (ctx.plot_eval_metric == 1) { val = pt.flip_mean; ok = pt.has_flip && std::isfinite(val); }
+        else if (ctx.plot_eval_metric == 2) { val = pt.lpips; ok = pt.has_perceptual && std::isfinite(val); }
+        else if (ctx.plot_eval_metric == 3) { val = pt.dists; ok = pt.has_perceptual && std::isfinite(val); }
+        if (ok) {
           ex.push_back(pt.iter);
-          ey.push_back(pt.psnr);
+          ey.push_back(val);
         }
       }
       ImPlot::SetupAxes(nullptr, nullptr, ImPlotAxisFlags_AutoFit | ImPlotAxisFlags_NoTickLabels, ImPlotAxisFlags_AutoFit);
       if (!ex.empty()) {
+        const ImVec4 line_col = (ctx.plot_eval_metric == 0) ? theme::colors::kInfo
+                                : (ctx.plot_eval_metric == 1) ? theme::colors::kWarning
+                                : (ctx.plot_eval_metric == 2) ? theme::colors::kSuccess
+                                                              : theme::colors::kAccent;
         ImPlotSpec line_s;
-        line_s.LineColor = theme::colors::kInfo;
+        line_s.LineColor = line_col;
         line_s.LineWeight = 2.0f;
         line_s.Marker = ImPlotMarker_Circle;
         line_s.MarkerSize = 4.0f;
-        line_s.MarkerFillColor = theme::colors::kInfo;
-        ImPlot::PlotLine("PSNR", ex.data(), ey.data(), static_cast<int>(ex.size()), line_s);
+        line_s.MarkerFillColor = line_col;
+        ImPlot::PlotLine("Eval", ex.data(), ey.data(), static_cast<int>(ex.size()), line_s);
       }
       if (ImPlot::IsPlotHovered()) {
         const ImPlotPoint mp = ImPlot::GetPlotMousePos();
@@ -372,8 +412,23 @@ void drawCurvesTab(GuiAppContext& ctx, float dpi) {
           const float d = std::abs(evals[i].iter - static_cast<float>(mp.x));
           if (d < best_d) { best_d = d; best = i; }
         }
-        ImGui::SetTooltip("Iter %.0f\nPSNR %.2f dB · SSIM %.4f · L1 %.4f",
-                          evals[best].iter, evals[best].psnr, evals[best].ssim, evals[best].l1);
+        const auto& pt = evals[best];
+        std::string tip = std::format(
+            "Iter {:.0f}\nPSNR {:.2f} dB · SSIM {:.4f} · L1 {:.4f}",
+            pt.iter, pt.psnr, pt.ssim, pt.l1);
+        if (pt.has_flip) {
+          tip += std::format("\nFLIP {:.4f} (p95 {:.4f})", pt.flip_mean, pt.flip_p95);
+        }
+        if (pt.has_perceptual) {
+          tip += std::format("\nLPIPS {:.4f} · DISTS {:.4f}", pt.lpips, pt.dists);
+        }
+        if (pt.has_depth || pt.has_alpha) {
+          tip += "\n";
+          if (pt.has_depth) tip += std::format("Depth MAE {:.4f} m", pt.depth_mae_m);
+          if (pt.has_depth && pt.has_alpha) tip += " · ";
+          if (pt.has_alpha) tip += std::format("Hole<95% {:.2f}%", pt.hole_ratio_95 * 100.0f);
+        }
+        ImGui::SetTooltip("%s", tip.c_str());
       }
       ImPlot::EndPlot();
     }
