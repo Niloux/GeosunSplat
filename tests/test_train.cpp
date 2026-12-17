@@ -7,6 +7,7 @@
 #include "engine/density/mrnf_controller.hpp"
 #include "engine/eval/eval_flip.hpp"
 #include "engine/eval/eval_geom_alpha.hpp"
+#include "engine/eval/eval_vgg_perceptual.hpp"
 #include "engine/eval/evaluator.hpp"
 #include "engine/losses/geometry_losses.hpp"
 #include "engine/losses/grazing_surfel_prior.hpp"
@@ -5564,6 +5565,198 @@ TEST(FlipMetricsTest, OfficialNvidiaFlipReferenceParity) {
     EXPECT_TRUE(m.has_flip) << tc.name;
     EXPECT_NEAR(m.flip_mean, tc.ref_mean, 1e-3f) << tc.name;
     EXPECT_NEAR(m.flip_p95, tc.ref_p95, 3e-3f) << tc.name;
+  }
+}
+
+TEST(VggPerceptualTest, PreflightRejectsCorruptAndMissingFiles) {
+  const auto dir = std::filesystem::temp_directory_path() / "geosun_test_vgg_preflight";
+  std::error_code ec;
+  std::filesystem::remove_all(dir, ec);
+  std::filesystem::create_directories(dir, ec);
+
+  VggPerceptualEvaluator eval;
+  // 1. Missing explicit override
+  const auto missing_path = dir / "does_not_exist.bin";
+  const PerceptualWeightResolution res_missing = resolve_perceptual_weights_path(missing_path);
+  EXPECT_TRUE(res_missing.explicit_source);
+  EXPECT_FALSE(res_missing.found);
+  EXPECT_FALSE(eval.preflight(missing_path).has_value());
+
+  // 2. Bad magic header
+  {
+    const auto bad_magic = dir / "bad_magic.bin";
+    std::ofstream f(bad_magic, std::ios::binary);
+    std::vector<uint8_t> buf(128, 0u);
+    std::memcpy(buf.data(), "BADMAGIC", 8);
+    f.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+    f.close();
+    const auto st = eval.preflight(bad_magic);
+    EXPECT_FALSE(st.has_value());
+  }
+
+  // 3. Valid magic + version + exact expected payload size, but 1 flipped bit -> SHA-256 mismatch
+  {
+    const auto bad_sha = dir / "bad_sha.bin";
+    const uint64_t expected_payload = VggPerceptualEvaluator::expected_payload_bytes();
+    ASSERT_GT(expected_payload, 1000000u);
+    std::vector<uint8_t> header(64, 0u);
+    std::memcpy(header.data(), "GSPRCP01", 8);
+    const uint32_t ver = 1u;
+    const uint32_t flags = 1u;
+    std::memcpy(header.data() + 8, &ver, 4);
+    std::memcpy(header.data() + 12, &flags, 4);
+    std::memcpy(header.data() + 16, &expected_payload, 8);
+    // All-zero sha256 does not match all-zero payload SHA-256
+    std::ofstream f(bad_sha, std::ios::binary);
+    f.write(reinterpret_cast<const char*>(header.data()), 64);
+    std::vector<uint8_t> zeros(65536, 0u);
+    uint64_t rem = expected_payload;
+    while (rem > 0) {
+      const size_t chunk = static_cast<size_t>(std::min<uint64_t>(rem, zeros.size()));
+      f.write(reinterpret_cast<const char*>(zeros.data()), static_cast<std::streamsize>(chunk));
+      rem -= chunk;
+    }
+    f.close();
+    const auto st = eval.preflight(bad_sha);
+    ASSERT_FALSE(st.has_value());
+    EXPECT_NE(st.error().find("SHA-256"), std::string::npos);
+  }
+
+  // 4. Truncated file with valid magic -> size mismatch error
+  {
+    const auto trunc_path = dir / "truncated.bin";
+    std::vector<uint8_t> header(64, 0u);
+    std::memcpy(header.data(), "GSPRCP01", 8);
+    const uint32_t ver = 1u;
+    const uint64_t payload_sz = 128u;
+    std::memcpy(header.data() + 8, &ver, 4);
+    std::memcpy(header.data() + 16, &payload_sz, 8);
+    std::ofstream f(trunc_path, std::ios::binary);
+    f.write(reinterpret_cast<const char*>(header.data()), 64);
+    f.close();
+    EXPECT_FALSE(eval.preflight(trunc_path).has_value());
+  }
+
+  std::filesystem::remove_all(dir, ec);
+}
+
+TEST(VggPerceptualTest, ParityMaskingOddSizesAndDownsample) {
+  const PerceptualWeightResolution res = resolve_perceptual_weights_path();
+  if (!res.found) {
+    GTEST_SKIP() << "perceptual_vgg16_fp16.bin not present; skipping VGG-16 LPIPS/DISTS parity tests";
+  }
+
+  VggPerceptualEvaluator eval;
+  const Status pf = eval.preflight(res.path);
+  ASSERT_TRUE(pf.has_value()) << pf.error();
+  EXPECT_TRUE(eval.is_preflighted());
+
+  PhaseArena arena(size_t{256} << 20);
+
+  // 1. Official PyTorch LPIPS (net='vgg') & DISTS_pytorch parity on 3 deterministic pairs
+  struct GoldenCase {
+    const char* name;
+    int w;
+    int h;
+    int variant;
+    float ref_lpips;
+    float ref_dists;
+  };
+  const GoldenCase cases[] = {
+      {"Pair0_128x128", 128, 128, 0, 0.153517f, 0.176844f},
+      {"Pair1_192x128", 192, 128, 1, 0.176304f, 0.213214f},
+      {"Pair2_131x97", 131, 97, 2, 0.325462f, 0.355861f},
+  };
+  for (const auto& tc : cases) {
+    std::vector<float> h_ref, h_deg;
+    make_synthetic_pair_cpp(tc.w, tc.h, tc.variant, h_ref, h_deg);
+    GpuBuffer<float> d_ref, d_deg;
+    d_ref.upload(h_ref);
+    d_deg.upload(h_deg);
+
+    const auto r = eval.evaluate(
+        tc.w, tc.h, d_deg.data(), d_ref.data(), nullptr, false, kDefaultPerceptualMaxSide, arena);
+    ASSERT_TRUE(r.has_value()) << tc.name << ": " << r.error();
+    EXPECT_TRUE(r->has_perceptual) << tc.name;
+    EXPECT_NEAR(r->lpips, tc.ref_lpips, 2e-3f) << tc.name;
+    EXPECT_NEAR(r->dists, tc.ref_dists, 2e-3f) << tc.name;
+  }
+
+  // 2. Identical image -> ~0; monotonicity; mask isolation; all-masked -> has_perceptual=false
+  {
+    constexpr int W = 128, H = 128;
+    constexpr int hw = W * H;
+    std::vector<float> h_ref, h_deg1, h_deg2, h_deg_corrupt;
+    make_synthetic_pair_cpp(W, H, 0, h_ref, h_deg1);
+    h_deg2.resize(h_ref.size());
+    for (size_t i = 0; i < h_ref.size(); ++i) {
+      h_deg2[i] = std::clamp(h_ref[i] + 2.5f * (h_deg1[i] - h_ref[i]), 0.0f, 1.0f);
+    }
+    h_deg_corrupt = h_deg1;
+    std::vector<uint8_t> h_mask(hw, static_cast<uint8_t>(MaskBand::Solid));
+    std::vector<uint8_t> h_all_ign(hw, static_cast<uint8_t>(MaskBand::Ignore));
+    for (int y = 0; y < 24; ++y) {
+      for (int x = 0; x < W; ++x) {
+        const int idx = y * W + x;
+        h_mask[idx] = static_cast<uint8_t>(MaskBand::Ignore);
+        h_deg_corrupt[0 * hw + idx] = 1.0f;
+        h_deg_corrupt[1 * hw + idx] = 0.0f;
+        h_deg_corrupt[2 * hw + idx] = 1.0f;
+      }
+    }
+
+    GpuBuffer<float> d_ref, d_deg1, d_deg2, d_deg_c;
+    GpuBuffer<uint8_t> d_mask, d_all_ign;
+    d_ref.upload(h_ref);
+    d_deg1.upload(h_deg1);
+    d_deg2.upload(h_deg2);
+    d_deg_c.upload(h_deg_corrupt);
+    d_mask.upload(h_mask);
+    d_all_ign.upload(h_all_ign);
+
+    const auto r0 = eval.evaluate(W, H, d_ref.data(), d_ref.data(), nullptr, false, kDefaultPerceptualMaxSide, arena);
+    ASSERT_TRUE(r0.has_value()) << r0.error();
+    EXPECT_TRUE(r0->has_perceptual);
+    EXPECT_LT(r0->lpips, 1e-5f);
+    EXPECT_LT(r0->dists, 1e-5f);
+
+    const auto r1 = eval.evaluate(W, H, d_deg1.data(), d_ref.data(), nullptr, false, kDefaultPerceptualMaxSide, arena);
+    const auto r2 = eval.evaluate(W, H, d_deg2.data(), d_ref.data(), nullptr, false, kDefaultPerceptualMaxSide, arena);
+    ASSERT_TRUE(r1.has_value() && r2.has_value());
+    EXPECT_GT(r2->lpips, r1->lpips);
+    EXPECT_GT(r2->dists, r1->dists);
+
+    const auto rm_clean = eval.evaluate(W, H, d_deg1.data(), d_ref.data(), d_mask.data(), true, kDefaultPerceptualMaxSide, arena);
+    const auto rm_corrupt = eval.evaluate(W, H, d_deg_c.data(), d_ref.data(), d_mask.data(), true, kDefaultPerceptualMaxSide, arena);
+    ASSERT_TRUE(rm_clean.has_value() && rm_corrupt.has_value());
+    EXPECT_NEAR(rm_corrupt->lpips, rm_clean->lpips, 1e-4f);
+    EXPECT_NEAR(rm_corrupt->dists, rm_clean->dists, 1e-4f);
+
+    const auto r_empty = eval.evaluate(W, H, d_deg1.data(), d_ref.data(), d_all_ign.data(), true, kDefaultPerceptualMaxSide, arena);
+    ASSERT_TRUE(r_empty.has_value()) << r_empty.error();
+    EXPECT_FALSE(r_empty->has_perceptual);
+    EXPECT_FLOAT_EQ(r_empty->lpips, 0.0f);
+    EXPECT_FLOAT_EQ(r_empty->dists, 0.0f);
+  }
+
+  // 3. Downsampling path (max(W, H) > max_side) + release_gpu() & lazy reload
+  {
+    eval.release_gpu();
+    constexpr int W = 640, H = 480;
+    std::vector<float> h_ref, h_deg;
+    make_synthetic_pair_cpp(W, H, 1, h_ref, h_deg);
+    GpuBuffer<float> d_ref, d_deg;
+    d_ref.upload(h_ref);
+    d_deg.upload(h_deg);
+
+    const auto rd = eval.evaluate(W, H, d_deg.data(), d_ref.data(), nullptr, false, /*max_side=*/256, arena);
+    ASSERT_TRUE(rd.has_value()) << rd.error();
+    EXPECT_TRUE(rd->has_perceptual);
+    EXPECT_GT(rd->lpips, 0.01f);
+    EXPECT_LT(rd->lpips, 1.0f);
+    EXPECT_GT(rd->dists, 0.01f);
+    EXPECT_LT(rd->dists, 1.0f);
+    eval.release_gpu();
   }
 }
 

@@ -69,6 +69,18 @@ function(gsplat_deploy_runtime_deps)
             COMMENT "Copying UI fonts for ${ARG_TARGET}"
         )
     endif()
+
+    set(_eval_weights_src "${CMAKE_SOURCE_DIR}/resources/weights/perceptual_vgg16_fp16.bin")
+    if(GSPLAT_DEPLOY_EVAL_WEIGHTS AND NOT GSPLAT_DELIVERY_MODE AND EXISTS "${_eval_weights_src}")
+        add_custom_command(TARGET ${ARG_TARGET} POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E make_directory
+                "$<TARGET_FILE_DIR:${ARG_TARGET}>/assets/weights"
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${_eval_weights_src}"
+                "$<TARGET_FILE_DIR:${ARG_TARGET}>/assets/weights/perceptual_vgg16_fp16.bin"
+            COMMENT "Copying perceptual eval weights for ${ARG_TARGET}"
+        )
+    endif()
 endfunction()
 
 function(gsplat_install_runtime)
@@ -121,6 +133,14 @@ function(gsplat_install_runtime)
     endif()
 
     if(NOT GSPLAT_DELIVERY_MODE)
+        set(_eval_weights_install_src "${CMAKE_SOURCE_DIR}/resources/weights/perceptual_vgg16_fp16.bin")
+        if(GSPLAT_DEPLOY_EVAL_WEIGHTS AND EXISTS "${_eval_weights_install_src}")
+            install(FILES
+                "${_eval_weights_install_src}"
+                DESTINATION "${CMAKE_INSTALL_BINDIR}/assets/weights"
+                COMPONENT ${ARG_COMPONENT}
+            )
+        endif()
         install(FILES
             "${CMAKE_SOURCE_DIR}/THIRD_PARTY_LICENSES.md"
             DESTINATION "."

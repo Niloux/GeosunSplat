@@ -5,7 +5,12 @@ cmake_minimum_required(VERSION 3.24)
 option(GSPLAT_ENABLE_GUI "Build the Win32/D3D11 ImGui desktop trainer and viewer" ON)
 option(GSPLAT_BUILD_TESTS "Build the geosunsplat_tests CTest suite" OFF)
 option(GSPLAT_DELIVERY_MODE "Build OEM delivery trainer binary (gs_train)" OFF)
+option(GSPLAT_DEPLOY_EVAL_WEIGHTS "Deploy perceptual VGG-16 eval weights alongside non-delivery binaries" ON)
 option(ENABLE_COMPILER_CACHE "Use ccache/sccache if installed" OFF)
+
+if(GSPLAT_DELIVERY_MODE)
+    set(GSPLAT_DEPLOY_EVAL_WEIGHTS OFF CACHE BOOL "Never deploy perceptual weights in OEM delivery mode" FORCE)
+endif()
 
 set(GSPLAT_MIN_SM "80" CACHE STRING "Minimum supported CUDA SM compute capability")
 if(NOT DEFINED GEOSUNSPLAT_CUDA_ARCH OR "${GEOSUNSPLAT_CUDA_ARCH}" STREQUAL "")
@@ -186,6 +191,7 @@ add_library(gsplat_train STATIC
     src/engine/density/mrnf_controller.cu
     src/engine/eval/eval_flip.cu
     src/engine/eval/eval_geom_alpha.cu
+    src/engine/eval/eval_vgg_perceptual.cu
     src/engine/eval/evaluator.cu
     src/engine/trainer.cpp
 )
