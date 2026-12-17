@@ -132,13 +132,14 @@ struct GuiAppContext {
   struct StartTrainModalState {
     bool open_requested = false;
     bool settings_only = false;
+    bool had_resume_before_open = false;
+    bool conflict_attached_resume = false;
+    app::RunPersistenceOptions persistence_backup{};
     char output_dir_buf[1024]{};
     std::filesystem::path inspected_dir;
     app::OutputDirInspection inspection{};
     int conflict_action = 0;  // 0 = NewTimestampSubdir, 1 = ResumeExistingCkpt, 2 = Overwrite
     std::filesystem::path preview_timestamp_dir;
-    std::filesystem::path draft_resume_ckpt_path;
-    std::optional<CheckpointHeaderInfo> draft_resume_ckpt_info;
     std::string inline_error;
   } start_train_modal{};
 
@@ -209,6 +210,10 @@ struct GuiAppContext {
   void openDataset(const std::filesystem::path& dir, bool auto_load_config = true, bool skip_confirm = false);
   void openConfig(const std::filesystem::path& file);
   void openFile(const std::filesystem::path& file, bool skip_confirm = false);
+  bool setResumeCheckpoint(const std::filesystem::path& ckpt_path, std::string& error_out);
+  void clearResumeCheckpoint(bool restore_prior_config = true);
+  bool requestStartTraining();
+  bool launchTraining(const app::TrainingLaunchOptions& launch, std::string& error_out);
   bool startTraining();
   bool resetTraining();
   void clearViewportStateOnSceneReset();

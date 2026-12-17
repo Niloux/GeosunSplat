@@ -6,6 +6,7 @@
 #include "gui/app_context.hpp"
 #include "gui/export_modal.hpp"
 #include "gui/gui_helpers.hpp"
+#include "gui/start_train_modal.hpp"
 #include "gui/theme.hpp"
 
 #include <imgui.h>
@@ -99,6 +100,7 @@ void draw_command_palette(GuiAppContext& ctx) {
         [&ctx]() {
           ctx.lab_mode = !ctx.lab_mode;
           ctx.zen_mode = false;
+          ctx.bottom_dock_open = ctx.lab_mode;
           if (ctx.lab_mode) ctx.inspector_open = true;
         }});
     if (ctx.session.hasRenderableContent() && !ctx.loading_status.active) {
@@ -144,6 +146,9 @@ void draw_command_palette(GuiAppContext& ctx) {
     if (running || paused) {
       all.push_back({"停止训练 (保留当前模型)", "训练", "", [&ctx]() { ctx.session.stopTraining(); }});
     }
+    all.push_back({"配置训练输出路径、自动留存与断点续训...", "训练", "", [&ctx]() {
+      open_start_train_modal(ctx, true);
+    }});
 
     constexpr const char* kPageNames[] = {
         "参数页：运行与数据",
@@ -171,9 +176,11 @@ void draw_command_palette(GuiAppContext& ctx) {
   }
 
   if (loaded) {
-    all.push_back({"底部遥测：多维训练曲线", "诊断", "", [&]() { ctx.lab_mode = true; ctx.zen_mode = false; ctx.bottom_dock_tab = 0; }});
-    all.push_back({"底部遥测：硬件与渲染性能", "诊断", "", [&]() { ctx.lab_mode = true; ctx.zen_mode = false; ctx.bottom_dock_tab = 1; }});
-    all.push_back({"底部遥测：实时日志终端", "诊断", "`", [&]() { ctx.lab_mode = true; ctx.zen_mode = false; ctx.bottom_dock_tab = 2; }});
+    all.push_back({"底部遥测：多维训练曲线", "诊断", "", [&]() { ctx.bottom_dock_open = true; ctx.zen_mode = false; ctx.bottom_dock_tab = 0; }});
+    all.push_back({"底部遥测：硬件与渲染性能", "诊断", "", [&]() { ctx.bottom_dock_open = true; ctx.zen_mode = false; ctx.bottom_dock_tab = 1; }});
+    all.push_back({"底部遥测：实时日志终端", "诊断", "`", [&]() { ctx.bottom_dock_open = true; ctx.zen_mode = false; ctx.bottom_dock_tab = 2; }});
+  } else {
+    all.push_back({"底部遥测：实时日志终端", "诊断", "`", [&]() { ctx.bottom_dock_open = true; ctx.zen_mode = false; ctx.bottom_dock_tab = 2; }});
   }
 
   all.push_back({"打开场景数据集 (SceneBundle / COLMAP)...", "文件", "", [&]() {

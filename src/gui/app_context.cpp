@@ -2,7 +2,10 @@
 
 #include "gui/app_context.hpp"
 
+#include "app/run_artifacts.hpp"
 #include "base/platform.hpp"
+#include "gui/start_train_modal.hpp"
+#include "io/checkpoint_io.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -74,6 +77,10 @@ void GuiAppContext::clearViewportStateOnSceneReset() {
   training_render_pending = false;
   main_tab = 0;
   zen_mode = false;
+  output_dir_confirmed_for_scene = false;
+  resume_ckpt_path.clear();
+  resume_ckpt_info.reset();
+  pre_resume_config_backup.reset();
 }
 
 void GuiAppContext::syncCameraSplitFromConfig() {
@@ -144,13 +151,96 @@ void GuiAppContext::openFile(const std::filesystem::path& file, bool skip_confir
   }
 }
 
-bool GuiAppContext::startTraining() {
-  std::string err;
-  if (!session.startTraining(err)) {
-    banner_error = err;
+bool GuiAppContext::setResumeCheckpoint(
+    const std::filesystem::path& ckpt_path, std::string& error_out) {
+  if (ckpt_path.empty()) {
+    error_out = "检查点路径为空";
+    return false;
+  }
+  auto info_res = peek_checkpoint_info(ckpt_path);
+  if (!info_res) {
+    error_out = "无法读取检查点: " + info_res.error();
+    return false;
+  }
+  if (!pre_resume_config_backup.has_value()) {
+    pre_resume_config_backup = session.config();
+  }
+  if (auto st = session.restoreConfigFromCheckpointHeader(*info_res); !st) {
+    error_out = st.error();
+    return false;
+  }
+  resume_ckpt_path = ckpt_path;
+  resume_ckpt_info = *info_res;
+  viewport_bridge.syncRenderSettingsFromConfig(
+      session.config(), session.lockedClosedBlack(), render_settings);
+  syncCameraSplitFromConfig();
+  nav.markDirty();
+  return true;
+}
+
+void GuiAppContext::clearResumeCheckpoint(bool restore_prior_config) {
+  if (restore_prior_config && pre_resume_config_backup.has_value()) {
+    session.config() = *pre_resume_config_backup;
+    viewport_bridge.syncRenderSettingsFromConfig(
+        session.config(), session.lockedClosedBlack(), render_settings);
+    syncCameraSplitFromConfig();
+    nav.markDirty();
+  }
+  resume_ckpt_path.clear();
+  resume_ckpt_info.reset();
+  pre_resume_config_backup.reset();
+}
+
+bool GuiAppContext::requestStartTraining() {
+  if (session.isLoading() || session.isTraining() || session.isExporting()) {
+    return false;
+  }
+  if (!isDatasetScene()) {
+    banner_error = "请先打开数据集后再开始训练";
+    return false;
+  }
+  std::filesystem::path target_dir = session.outputPath();
+  if (target_dir.empty() && !session.dataPath().empty()) {
+    target_dir = session.dataPath() / "output";
+  }
+
+  const auto insp = app::inspect_output_dir(target_dir);
+  bool resume_valid = true;
+  if (!resume_ckpt_path.empty()) {
+    if (!resume_ckpt_info.has_value() ||
+        session.config().iterations <= resume_ckpt_info->iteration) {
+      resume_valid = false;
+    }
+  }
+
+  if (output_dir_confirmed_for_scene && !target_dir.empty() && !insp.has_any_artifacts && resume_valid) {
+    app::TrainingLaunchOptions launch{
+        .output_dir = target_dir,
+        .persistence = run_persistence,
+        .resume_checkpoint_path = resume_ckpt_path,
+        .append_log = false,
+        .clean_existing_before_start = false,
+    };
+    std::string err;
+    if (!launchTraining(launch, err)) {
+      banner_error = err;
+      return false;
+    }
+    return true;
+  }
+
+  open_start_train_modal(*this, false, resume_ckpt_path);
+  return false;
+}
+
+bool GuiAppContext::launchTraining(const app::TrainingLaunchOptions& launch, std::string& error_out) {
+  if (!session.startTraining(launch, error_out)) {
+    banner_error = error_out;
     return false;
   }
   banner_error.clear();
+  output_dir_confirmed_for_scene = true;
+  pre_resume_config_backup.reset();
   viewport_bridge.syncFromSession(session);
   viewport_bridge.syncRenderSettingsFromConfig(
       session.config(), session.lockedClosedBlack(), render_settings);
@@ -168,6 +258,10 @@ bool GuiAppContext::startTraining() {
   }
   nav.markDirty();
   return true;
+}
+
+bool GuiAppContext::startTraining() {
+  return requestStartTraining();
 }
 
 bool GuiAppContext::resetTraining() {

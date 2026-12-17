@@ -199,6 +199,7 @@ void draw_title_bar(
       if (ImGui::Button((std::string(lab_lbl) + "##TopLabToggle").c_str(), ImVec2(lab_w, 0.0f))) {
         ctx.lab_mode = !ctx.lab_mode;
         ctx.zen_mode = false;
+        ctx.bottom_dock_open = ctx.lab_mode;
         if (ctx.lab_mode) ctx.inspector_open = true;
       }
       if (ImGui::IsItemHovered()) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);

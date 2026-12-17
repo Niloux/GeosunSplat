@@ -18,6 +18,7 @@
 #include "gui/outliner_panel.hpp"
 #include "gui/params_panel.hpp"
 #include "gui/sidebar_panel.hpp"
+#include "gui/start_train_modal.hpp"
 #include "gui/status_bar.hpp"
 #include "gui/telemetry_dock.hpp"
 #include "gui/theme.hpp"
@@ -236,6 +237,8 @@ int run_gui(GuiLaunchOptions options) {
         compare_panel.resetResources();
         ctx.inspector_open = true;
         ctx.zen_mode = false;
+        ctx.output_dir_confirmed_for_scene = session.outputPathExplicit();
+        ctx.clearResumeCheckpoint(false);
         if (!load_done.is_dataset) {
           ctx.main_tab = 0;
           ctx.lab_mode = false;
@@ -260,6 +263,28 @@ int run_gui(GuiLaunchOptions options) {
     const double now_sec = ImGui::GetTime();
     if (auto warn = session.consumePerceptualWarning(); !warn.empty()) {
       ctx.showToast(warn, now_sec, ToastLevel::Warning);
+    }
+    if (const auto run_done = session.consumeRunCompletion(); run_done.completed) {
+      std::string msg;
+      ToastLevel lvl = run_done.warnings.empty() ? ToastLevel::Success : ToastLevel::Warning;
+      if (run_done.end_state == app::SessionState::Completed) {
+        msg = std::format("训练完成 ({} / {} 步)", run_done.final_iter, run_done.total_iters);
+        if (!run_done.exported_files.empty()) {
+          msg += std::format(" · 已自动导出 {} 个模型文件", run_done.exported_files.size());
+        } else if (!run_done.checkpoint_path.empty()) {
+          msg += " · 已保存检查点与报告";
+        }
+      } else {
+        msg = std::format("训练已停止 (Iter {})", run_done.final_iter);
+        if (!run_done.checkpoint_path.empty()) {
+          msg += " · 已自动保存检查点";
+        }
+        lvl = run_done.warnings.empty() ? ToastLevel::Info : ToastLevel::Warning;
+      }
+      if (!run_done.warnings.empty()) {
+        msg += std::format("（{} 项落盘警告，详见日志）", run_done.warnings.size());
+      }
+      ctx.showToast(msg, now_sec, lvl, run_done.output_dir);
     }
     if (ctx.prev_export_active && !ctx.export_status.active && !ctx.export_status.last_message.empty()) {
       const std::filesystem::path action_dir =
@@ -320,6 +345,7 @@ int run_gui(GuiLaunchOptions options) {
           ctx.hasLoadedScene()) {
         ctx.lab_mode = !ctx.lab_mode;
         ctx.zen_mode = false;
+        ctx.bottom_dock_open = ctx.lab_mode;
         if (ctx.lab_mode) ctx.inspector_open = true;
       }
       if (cur_io.KeyCtrl && !cur_io.KeyAlt && !cur_io.KeyShift && ImGui::IsKeyPressed(ImGuiKey_B) &&
@@ -355,10 +381,10 @@ int run_gui(GuiLaunchOptions options) {
           ctx.zen_mode = false;
         }
         if (no_mods_or_shift && ImGui::IsKeyPressed(ImGuiKey_GraveAccent)) {
-          if (ctx.lab_mode && ctx.bottom_dock_tab == 2) {
-            ctx.lab_mode = false;
+          if (ctx.bottom_dock_open && ctx.bottom_dock_tab == 2) {
+            ctx.bottom_dock_open = false;
           } else {
-            ctx.lab_mode = true;
+            ctx.bottom_dock_open = true;
             ctx.zen_mode = false;
             ctx.bottom_dock_tab = 2;
           }
@@ -400,11 +426,6 @@ int run_gui(GuiLaunchOptions options) {
           ctx.stats.state == app::SessionState::Stopped) {
         nav.markDirty();
         compare_panel.markDirty();
-        if (ctx.stats.state == app::SessionState::Completed) {
-          ctx.showToast(
-              std::format("训练完成 ({} / {} 步)", ctx.stats.iteration, ctx.stats.total_iterations),
-              now_sec, ToastLevel::Success);
-        }
       }
       ctx.prev_session_state = ctx.stats.state;
     }
@@ -418,7 +439,7 @@ int run_gui(GuiLaunchOptions options) {
     const bool is_ds = ctx.isDatasetScene();
     const bool want_left = has_scene && ctx.lab_mode && !ctx.zen_mode && is_ds;
     const bool want_right = has_scene && ctx.inspector_open && !ctx.zen_mode;
-    const bool want_bottom = !ctx.zen_mode && ctx.lab_mode && (has_scene || ctx.bottom_dock_tab == 2);
+    const bool want_bottom = !ctx.zen_mode && ctx.bottom_dock_open;
 
     auto snap_anim = [](float v) {
       if (v < 0.002f) return 0.0f;
@@ -466,6 +487,7 @@ int run_gui(GuiLaunchOptions options) {
     }
     draw_toast_overlay(ctx, center_x + center_w, body_y + body_h);
     draw_export_modal(ctx);
+    draw_start_train_modal(ctx);
     draw_confirm_modals(ctx);
     draw_shortcuts_modal(ctx);
     draw_command_palette(ctx);

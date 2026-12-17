@@ -434,13 +434,29 @@ bool ParamsPanel::drawLabInspectorPage(
       const float reserve = browse_w + st.ItemSpacing.x + (has_out ? (open_sz + st.ItemSpacing.x) : 0.0f);
 
       ImGui::PushFont(nullptr, theme::kFontSizeSmall);
+      ImGui::AlignTextToFramePadding();
       ImGui::TextColored(theme::colors::kTextMuted, "输出目录");
       ImGui::PopFont();
+      if (callbacks.on_open_run_settings) {
+        const char* set_lbl = "留存与续训...";
+        ImGui::PushFont(nullptr, theme::kFontSizeSmall);
+        const float sw = ImGui::CalcTextSize(set_lbl).x + st.FramePadding.x * 1.4f;
+        const float sh = ImGui::GetTextLineHeight() + 4.0f * dpi_scale;
+        ImGui::SameLine(std::max(ImGui::GetCursorPosX() + 6.0f, ImGui::GetWindowContentRegionMax().x - sw));
+        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(st.FramePadding.x * 0.7f, 2.0f * dpi_scale));
+        if (ImGui::Button((std::string(set_lbl) + "##LabRunSettings").c_str(), ImVec2(sw, sh))) {
+          callbacks.on_open_run_settings();
+        }
+        if (ImGui::IsItemHovered()) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+        ImGui::PopStyleVar();
+        ImGui::PopFont();
+      }
       ImGui::BeginDisabled(lock_training_params);
       ImGui::SetNextItemWidth(std::max(80.0f * dpi_scale, avail_w - reserve));
-      if (ImGui::InputTextWithHint("##LabOutDir", "留空自动生成", out_buf.data(), out_buf.size())) {
+      if (ImGui::InputTextWithHint("##LabOutDir", "选择或输入输出路径", out_buf.data(), out_buf.size())) {
         const auto typed = utf8_to_path(out_buf.c_str());
         session.setOutputPath(typed, !typed.empty());
+        if (callbacks.on_output_dir_edited) callbacks.on_output_dir_edited(typed);
         cached_out_dir_check_sec_ = -10.0;
       }
       ImGui::SameLine();

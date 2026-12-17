@@ -32,7 +32,9 @@ struct ParamsPanelCallbacks {
   std::function<void()> on_load_json;
   std::function<void()> on_save_json;
   std::function<void()> on_pick_output_dir;
+  std::function<void(const std::filesystem::path&)> on_output_dir_edited;
   std::function<void()> on_open_output_dir;
+  std::function<void()> on_open_run_settings;
   std::function<void()> on_camera_split_changed;
 };
 

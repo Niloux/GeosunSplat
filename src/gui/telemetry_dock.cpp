@@ -140,7 +140,7 @@ void drawSubToggleChip(const char* label, bool* val, const ImVec4& col, float dp
   ImGui::PopFont();
 }
 
-void drawScheduleStrip(const GuiAppContext& ctx, float dpi) {
+void drawScheduleStrip(const GuiAppContext& ctx, float dpi, float right_reserve) {
   const auto& cfg = ctx.session.config();
   const int cur = ctx.stats.iteration;
   const int total = std::max(1, ctx.stats.total_iterations > 0 ? ctx.stats.total_iterations : cfg.iterations);
@@ -193,7 +193,7 @@ void drawScheduleStrip(const GuiAppContext& ctx, float dpi) {
     if (i + 1 < nodes.size()) total_w += sep_w;
   }
 
-  const float right_x = ImGui::GetWindowContentRegionMax().x - total_w;
+  const float right_x = ImGui::GetWindowContentRegionMax().x - right_reserve - total_w;
   if (right_x > ImGui::GetItemRectMax().x - ImGui::GetWindowPos().x + 16.0f * dpi) {
     ImGui::SameLine(right_x);
     ImGui::AlignTextToFramePadding();
@@ -611,6 +611,16 @@ void drawLogsTab(GuiAppContext& ctx, float dpi) {
     ctx.has_unread_warn = false;
     ctx.has_unread_err = false;
   }
+  const auto log_run_dir = ctx.session.lastRunOutputDir();
+  if (!log_run_dir.empty()) {
+    ImGui::SameLine();
+    if (theme::iconTextButton("日志目录##LogOpenDir", theme::IconType::Folder, ImVec2(0.0f, hdr_h))) {
+      openDirectoryInExplorer(log_run_dir);
+    }
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+      ImGui::SetTooltip("在资源管理器打开 train.log 所在目录");
+    }
+  }
   ImGui::SameLine(0.0f, 12.0f * dpi);
   ImGui::PushFont(nullptr, theme::kFontSizeSmall);
   ImGui::AlignTextToFramePadding();
@@ -736,7 +746,7 @@ void update_unread_logs(GuiAppContext& ctx) {
   const auto& logs = ctx.session.logs();
   const uint64_t total_seen_now = ctx.session.totalLogCount();
   const bool viewing_logs =
-      ctx.lab_mode && !ctx.zen_mode && ctx.bottom_dock_tab == 2 && ctx.bottom_anim > 0.01f;
+      ctx.bottom_dock_open && !ctx.zen_mode && ctx.bottom_dock_tab == 2 && ctx.bottom_anim > 0.01f;
   if (viewing_logs) {
     ctx.last_seen_log_total = total_seen_now;
     ctx.has_unread_warn = false;
@@ -794,8 +804,15 @@ void draw_telemetry_dock(
           3.2f * dpi, theme::colors::u32(dot_col), 10);
     }
 
+    const float close_btn_sz = tab_h;
+    const float close_reserve = close_btn_sz + 10.0f * dpi;
     if (ctx.isDatasetScene()) {
-      drawScheduleStrip(ctx, dpi);
+      drawScheduleStrip(ctx, dpi, close_reserve);
+    }
+
+    ImGui::SameLine(std::max(ImGui::GetCursorPosX() + 8.0f, ImGui::GetWindowContentRegionMax().x - close_btn_sz));
+    if (theme::ghostIconButton("##DockCloseBtn", theme::IconType::Close, "收起底部面板 (`)", false, close_btn_sz)) {
+      ctx.bottom_dock_open = false;
     }
 
     ImGui::Spacing();
@@ -816,7 +833,7 @@ void draw_telemetry_dock(
   ImGui::PopStyleColor();
 
   // Resizable top edge splitter
-  if (ctx.lab_mode && !ctx.zen_mode) {
+  if (ctx.bottom_dock_open && !ctx.zen_mode) {
     const float split_h = 6.0f * dpi;
     ImGui::SetNextWindowPos(ImVec2(vp->Pos.x, dock_y - split_h * 0.5f));
     ImGui::SetNextWindowSize(ImVec2(vp->Size.x, split_h));

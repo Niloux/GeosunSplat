@@ -100,6 +100,7 @@ void draw_status_bar(GuiAppContext& ctx, float status_bar_y, float status_bar_h)
       if (ImGui::Button((std::string(mode_lbl) + "##SbModeBtn").c_str(), ImVec2(mode_w, btn_h))) {
         ctx.lab_mode = !ctx.lab_mode;
         ctx.zen_mode = false;
+        ctx.bottom_dock_open = ctx.lab_mode;
         if (ctx.lab_mode) ctx.inspector_open = true;
       }
       ImGui::PopFont();
@@ -110,22 +111,21 @@ void draw_status_bar(GuiAppContext& ctx, float status_bar_y, float status_bar_h)
     }
 
     ImGui::SetCursorPos(ImVec2(cur_rx, btn_y));
-    const bool logs_visible = ctx.lab_mode && !ctx.zen_mode && ctx.bottom_dock_tab == 2;
+    const bool logs_visible = ctx.bottom_dock_open && !ctx.zen_mode && ctx.bottom_dock_tab == 2;
     if (theme::ghostIconTextButton("日志##SbLogBtn", theme::IconType::Terminal, ImVec2(log_w, btn_h),
                                    logs_visible)) {
       if (logs_visible) {
-        if (loaded) ctx.bottom_dock_tab = 0;
-        else ctx.lab_mode = false;
+        ctx.bottom_dock_open = false;
       } else {
-        ctx.lab_mode = true;
+        ctx.bottom_dock_open = true;
         ctx.zen_mode = false;
         ctx.bottom_dock_tab = 2;
       }
     }
     if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal)) {
-      ImGui::SetTooltip("打开/切换实时日志终端 (`)");
+      ImGui::SetTooltip("独立展开/收起底部实时日志 (`)");
     }
-    if ((!ctx.lab_mode || ctx.bottom_dock_tab != 2) && (ctx.has_unread_err || ctx.has_unread_warn)) {
+    if ((!ctx.bottom_dock_open || ctx.bottom_dock_tab != 2) && (ctx.has_unread_err || ctx.has_unread_warn)) {
       const ImVec2 bmax = ImGui::GetItemRectMax();
       const ImVec2 bmin = ImGui::GetItemRectMin();
       const ImVec4 dot_col = ctx.has_unread_err ? theme::colors::kDanger : theme::colors::kWarning;

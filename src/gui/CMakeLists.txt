@@ -32,6 +32,8 @@ add_library(gsplat_gui STATIC
     params_panel.cpp
     sidebar_panel.hpp
     sidebar_panel.cpp
+    start_train_modal.hpp
+    start_train_modal.cpp
     status_bar.hpp
     status_bar.cpp
     telemetry_dock.hpp

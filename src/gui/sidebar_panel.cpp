@@ -6,6 +6,7 @@
 #include "gui/app_context.hpp"
 #include "gui/export_modal.hpp"
 #include "gui/gui_helpers.hpp"
+#include "gui/start_train_modal.hpp"
 #include "gui/theme.hpp"
 
 #include <imgui.h>
@@ -101,7 +102,33 @@ void drawStudioDatasetInspector(GuiAppContext& ctx, bool& request_reset_modal) {
                           st.state == app::SessionState::Paused ||
                           load_st.active);
 
-  const float bottom_h = 192.0f * dpi;
+  const auto last_run_dir = ctx.session.lastRunOutputDir();
+  const auto saved_ckpt = ctx.session.lastSavedCheckpointPath();
+  const bool show_post_actions =
+      (st.state == app::SessionState::Completed || st.state == app::SessionState::Stopped) &&
+      !last_run_dir.empty();
+  const bool show_finalizing = !st.finalizing_stage.empty();
+
+  // Dynamically measure bottom training card height so 16px / 150% zoom never clips controls
+  ImGui::PushFont(nullptr, theme::kFontSizeSmall);
+  const float small_lh = ImGui::GetTextLineHeight();
+  ImGui::PopFont();
+  if (ctx.fonts.mono) ImGui::PushFont(ctx.fonts.mono, 17.5f);
+  const float kpi_val_lh = ImGui::GetTextLineHeight();
+  if (ctx.fonts.mono) ImGui::PopFont();
+  const float kpi_h = style.FramePadding.y * 1.6f + small_lh + 4.0f + kpi_val_lh;
+  const float card_pad_y = 11.0f * dpi;
+  float bottom_h = card_pad_y * 2.0f +
+                   ImGui::GetTextLineHeight() + style.ItemSpacing.y +
+                   6.0f * dpi + style.ItemSpacing.y * 2.0f +
+                   kpi_h + style.ItemSpacing.y * 2.0f +
+                   ImGui::GetFrameHeight() + 8.0f * dpi;
+  if (show_finalizing) {
+    bottom_h += small_lh + style.ItemSpacing.y;
+  }
+  if (show_post_actions) {
+    bottom_h += ImGui::GetFrameHeight() + style.ItemSpacing.y * 1.6f;
+  }
   const float scroll_h = std::max(100.0f, ImGui::GetContentRegionAvail().y - bottom_h - 8.0f * dpi);
 
   ImGui::BeginChild("##StudioDsScroll", ImVec2(-1.0f, scroll_h), ImGuiChildFlags_None);
@@ -140,6 +167,106 @@ void drawStudioDatasetInspector(GuiAppContext& ctx, bool& request_reset_modal) {
         if (ctx.session.cropbox().enabled) meta += " · ROI";
         if (ctx.session.lockedClosedBlack()) meta += " · 闭黑";
         ImGui::TextColored(theme::colors::kTextMuted, "%s", meta.c_str());
+        ImGui::PopFont();
+      }
+      ImGui::EndChild();
+      ImGui::PopStyleVar(2);
+      ImGui::PopStyleColor();
+    }
+
+    ImGui::Spacing();
+
+    // 1.5 Persistent Output Directory & Persistence Card
+    {
+      const std::filesystem::path disp_out = ctx.session.outputPath();
+      std::error_code out_ec;
+      const bool out_exists = !disp_out.empty() && std::filesystem::exists(disp_out, out_ec);
+
+      if (ctx.fonts.ui_semibold) ImGui::PushFont(ctx.fonts.ui_semibold, theme::kFontSizeBody);
+      ImGui::AlignTextToFramePadding();
+      ImGui::TextUnformatted("输出与留存");
+      if (ctx.fonts.ui_semibold) ImGui::PopFont();
+
+      const float btn_sz = ImGui::GetFrameHeight() * 0.85f;
+      const float right_group = btn_sz * (out_exists ? 2.0f : 1.0f) + (out_exists ? style.ItemSpacing.x * 0.5f : 0.0f);
+      ImGui::SameLine(std::max(ImGui::GetCursorPosX() + 8.0f, ImGui::GetWindowContentRegionMax().x - right_group));
+      if (out_exists) {
+        if (theme::ghostIconButton("##StudioOpenOut", theme::IconType::Folder, "在资源管理器打开输出目录", false, btn_sz)) {
+          openDirectoryInExplorer(disp_out);
+        }
+        ImGui::SameLine(0.0f, style.ItemSpacing.x * 0.5f);
+      }
+      if (theme::ghostIconButton("##StudioRunOpts", theme::IconType::Sliders, "配置输出路径、自动留存与断点续训", false, btn_sz)) {
+        open_start_train_modal(ctx, true);
+      }
+
+      ImGui::PushStyleColor(ImGuiCol_ChildBg, theme::colors::kBgCanvas);
+      ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 5.0f * dpi);
+      ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10.0f * dpi, 8.0f * dpi));
+      ImGui::BeginChild("##StudioOutBox", ImVec2(-1.0f, 0.0f),
+                        ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_Borders,
+                        ImGuiWindowFlags_NoScrollbar);
+      {
+        const float box_w = ImGui::GetContentRegionAvail().x;
+        const float pick_w = std::max(52.0f * dpi, ImGui::CalcTextSize("选择").x + style.FramePadding.x * 1.4f);
+        const float path_w = std::max(60.0f * dpi, box_w - pick_w - style.ItemSpacing.x);
+        const std::string out_utf8 = path_to_utf8(disp_out);
+        const std::string shown = out_utf8.empty() ? "首次启动时确认" : theme::elideMiddleUtf8(out_utf8, path_w, 0.55f);
+
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextColored(ctx.output_dir_confirmed_for_scene ? theme::colors::kTextPrimary : theme::colors::kTextSecondary,
+                           "%s", shown.c_str());
+        if (!out_utf8.empty() && ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+          ImGui::SetTooltip("%s", out_utf8.c_str());
+        }
+
+        ImGui::SameLine(std::max(ImGui::GetCursorPosX() + 4.0f, ImGui::GetWindowContentRegionMax().x - pick_w));
+        ImGui::BeginDisabled(lock_core);
+        if (ImGui::Button("选择##StudioPickOut", ImVec2(pick_w, 0.0f))) {
+          if (auto picked = D3D11Host::pickFolder(ctx.host.hwnd(), L"选择训练输出目录"); !picked.empty()) {
+            ctx.session.setOutputPath(picked, true);
+            ctx.output_dir_confirmed_for_scene = true;
+          }
+        }
+        if (ImGui::IsItemHovered()) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+        ImGui::EndDisabled();
+
+        // Compact auto-save summary
+        const auto& rp = ctx.run_persistence;
+        std::vector<std::string> tags;
+        if (rp.save_log_and_config) tags.emplace_back("日志");
+        if (rp.save_eval_summary) tags.emplace_back("Eval");
+        if (rp.save_checkpoint) {
+          tags.push_back(rp.checkpoint_every > 0 ? std::format("每{}步检查点", rp.checkpoint_every) : "检查点");
+        }
+        if (rp.auto_export_sog) tags.emplace_back("SOG");
+        if (rp.auto_export_ply) tags.emplace_back("PLY");
+        std::string tag_line = tags.empty() ? "未开启自动留存" : "自动留存: ";
+        for (size_t i = 0; i < tags.size(); ++i) {
+          if (i > 0) tag_line += " · ";
+          tag_line += tags[i];
+        }
+        ImGui::PushFont(nullptr, theme::kFontSizeSmall);
+        ImGui::PushStyleColor(ImGuiCol_Text, theme::colors::kTextMuted);
+        ImGui::TextWrapped("%s", tag_line.c_str());
+        ImGui::PopStyleColor();
+
+        if (!ctx.resume_ckpt_path.empty() && ctx.resume_ckpt_info.has_value()) {
+          ImGui::Spacing();
+          const float clr_sz = ImGui::GetTextLineHeight() + 4.0f * dpi;
+          const std::string res_s = std::format(
+              "续训起点: Iter {} ({})",
+              ctx.resume_ckpt_info->iteration,
+              path_to_utf8(ctx.resume_ckpt_path.filename()));
+          ImGui::TextColored(theme::colors::kAccentHover, "%s",
+                             theme::elideMiddleUtf8(res_s, std::max(60.0f * dpi, box_w - clr_sz - 6.0f * dpi), 0.55f).c_str());
+          if (!lock_core) {
+            ImGui::SameLine(std::max(ImGui::GetCursorPosX() + 4.0f, ImGui::GetWindowContentRegionMax().x - clr_sz));
+            if (theme::ghostIconButton("##StudioClrResume", theme::IconType::Close, "清除续训检查点", false, clr_sz)) {
+              ctx.clearResumeCheckpoint(true);
+            }
+          }
+        }
         ImGui::PopFont();
       }
       ImGui::EndChild();
@@ -299,6 +426,7 @@ void drawStudioDatasetInspector(GuiAppContext& ctx, bool& request_reset_modal) {
                               ImVec2(ImGui::GetContentRegionAvail().x, 0.0f))) {
       ctx.lab_mode = true;
       ctx.inspector_open = true;
+      ctx.bottom_dock_open = true;
     }
     theme::popRestrainedCtaColors();
   }
@@ -307,7 +435,7 @@ void drawStudioDatasetInspector(GuiAppContext& ctx, bool& request_reset_modal) {
   // Bottom Studio Training Status & Primary Controls Card
   ImGui::PushStyleColor(ImGuiCol_ChildBg, theme::colors::kBgElevated);
   ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 6.0f * dpi);
-  ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(11.0f * dpi, 10.0f * dpi));
+  ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(11.0f * dpi, card_pad_y));
   ImGui::BeginChild("##StudioTrainCard", ImVec2(-1.0f, -1.0f), ImGuiChildFlags_Borders, ImGuiWindowFlags_NoScrollbar);
   {
     const float card_w = ImGui::GetContentRegionAvail().x;
@@ -382,8 +510,42 @@ void drawStudioDatasetInspector(GuiAppContext& ctx, bool& request_reset_modal) {
     ImGui::SameLine(0.0f, kpi_gap);
     theme::kpiTile(running ? "预计剩余" : "已耗时", eta_s.c_str(), ctx.fonts.mono, theme::colors::kTextPrimary, tile_w);
 
+    if (show_finalizing) {
+      ImGui::Spacing();
+      ImGui::PushFont(nullptr, theme::kFontSizeSmall);
+      ImGui::TextColored(theme::colors::kAccentHover, "%s", st.finalizing_stage.c_str());
+      ImGui::PopFont();
+    }
+
     ImGui::Spacing();
     drawTrainActionRow(ctx, card_w, false, request_reset_modal);
+
+    if (show_post_actions) {
+      ImGui::Spacing();
+      const bool has_ckpt_resume = !saved_ckpt.empty();
+      const int n_btns = has_ckpt_resume ? 3 : 2;
+      const float q_gap = style.ItemSpacing.x * 0.7f;
+      const float q_w = std::max(54.0f * dpi, (card_w - q_gap * static_cast<float>(n_btns - 1)) / static_cast<float>(n_btns));
+
+      if (theme::iconTextButton("输出目录##PostOpenOut", theme::IconType::Folder, ImVec2(q_w, 0.0f))) {
+        openDirectoryInExplorer(last_run_dir);
+      }
+      ImGui::SameLine(0.0f, q_gap);
+      ImGui::BeginDisabled(!ctx.session.hasSplats() || ctx.export_status.active);
+      if (theme::iconTextButton("导出##PostExport", theme::IconType::Export, ImVec2(q_w, 0.0f))) {
+        open_export_modal(ctx, 1);
+      }
+      ImGui::EndDisabled();
+      if (has_ckpt_resume) {
+        ImGui::SameLine(0.0f, q_gap);
+        if (theme::iconTextButton("续训##PostResume", theme::IconType::Play, ImVec2(q_w, 0.0f))) {
+          open_start_train_modal(ctx, false, saved_ckpt);
+        }
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+          ImGui::SetTooltip("从已保存的检查点继续训练");
+        }
+      }
+    }
   }
   ImGui::EndChild();
   ImGui::PopStyleVar(2);
@@ -546,10 +708,17 @@ void drawLabInspectorWithRail(GuiAppContext& ctx, float body_y, float body_h, fl
                 .on_pick_output_dir = [&]() {
                   if (auto p = D3D11Host::pickFolder(ctx.host.hwnd(), L"选择输出目录"); !p.empty()) {
                     ctx.session.setOutputPath(p, true);
+                    ctx.output_dir_confirmed_for_scene = true;
                   }
+                },
+                .on_output_dir_edited = [&](const std::filesystem::path& typed) {
+                  ctx.output_dir_confirmed_for_scene = !typed.empty();
                 },
                 .on_open_output_dir = [&]() {
                   openDirectoryInExplorer(ctx.session.outputPath());
+                },
+                .on_open_run_settings = [&]() {
+                  open_start_train_modal(ctx, true);
                 },
                 .on_camera_split_changed = [&]() {
                   ctx.syncCameraSplitFromConfig();
