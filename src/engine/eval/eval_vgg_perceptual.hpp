@@ -55,6 +55,7 @@ class VggPerceptualEvaluator {
 
   bool ensure_loaded_gpu_checked(cudaStream_t stream, std::string& out_error);
   void release_gpu() noexcept;
+  size_t gpu_weight_bytes() const noexcept;
 
   bool evaluate_checked(
       int width,

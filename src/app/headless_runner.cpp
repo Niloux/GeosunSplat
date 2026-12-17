@@ -262,6 +262,72 @@ Status write_resumable_checkpoint_atomic(const std::filesystem::path& dst_path,
 }
 #endif
 
+bool restore_checkpoint_config(const TrainConfig& ckpt_cfg,
+                               const OrientedCropBox& ckpt_cropbox,
+                               const ParsedCli& cli,
+                               const LoadedSceneBundle& loaded,
+                               TrainConfig& out_cfg,
+                               std::string& out_error) {
+  TrainConfig restored = ckpt_cfg;
+  if (!cli.config_path.empty()) {
+    TrainConfig file_cfg{};
+    std::unordered_set<std::string> explicit_keys;
+    auto cfg_res = load_train_config_file(cli.config_path, file_cfg, &explicit_keys);
+    if (!cfg_res) {
+      out_error = "Failed to reload config '" + path_to_utf8(cli.config_path) +
+                  "' on checkpoint load: " + cfg_res.error();
+      return false;
+    }
+    file_cfg = *cfg_res;
+    if (explicit_keys.contains("iterations")) {
+      apply_iteration_schedule_scale(restored, restored.iterations, file_cfg.iterations);
+    }
+#define GSPLAT_INT_FIELD(name, def, cli_flag, min_v, max_v, desc) \
+    if (explicit_keys.contains(#name)) restored.name = file_cfg.name;
+#define GSPLAT_FLOAT_FIELD(name, def, cli_flag, min_v, max_v, desc) \
+    if (explicit_keys.contains(#name)) restored.name = file_cfg.name;
+#define GSPLAT_BOOL_FIELD(name, def, cli_flag, desc) \
+    if (explicit_keys.contains(#name)) restored.name = file_cfg.name;
+#include "model/train_config.def"
+  }
+  for (const auto& [flag, val] : cli.overrides.raw_config_args) {
+    if (auto st = apply_train_config_cli_arg(restored, flag, val); !st) {
+      out_error = "Invalid CLI override '" + flag + "' on checkpoint load: " + st.error();
+      return false;
+    }
+  }
+  if (cli.overrides.iterations.has_value()) {
+    apply_iteration_schedule_scale(restored, restored.iterations, *cli.overrides.iterations);
+  }
+  if (cli.overrides.max_cap.has_value()) {
+    restored.max_cap = *cli.overrides.max_cap;
+  }
+  if (cli.overrides.resize_factor.has_value()) {
+    restored.resize_factor = *cli.overrides.resize_factor;
+  }
+  if (cli.overrides.eval_all.has_value()) {
+    restored.eval_all = *cli.overrides.eval_all;
+  }
+  if (!loaded.has_masks) {
+    restored.use_mask = false;
+  }
+  if (!loaded.has_depths) {
+    restored.use_depth_loss = false;
+  }
+  if (!loaded.has_normals) {
+    restored.use_normal_loss = false;
+  }
+  if (!ckpt_cropbox.enabled) {
+    restored.crop_to_cropbox = false;
+  }
+  if (auto st = validate_train_config(restored); !st) {
+    out_error = "Invalid restored checkpoint config: " + st.error();
+    return false;
+  }
+  out_cfg = restored;
+  return true;
+}
+
 }  // namespace
 
 int run_headless_training(const ParsedCli& cli, int min_sm) {
@@ -357,65 +423,12 @@ int run_headless_training(const ParsedCli& cli, int min_sm) {
     }
     init_locked_closed_black = ckpt_res->skybox.locked_closed_black;
     // Restore checkpoint config & cropbox, then re-apply any explicit CLI overrides.
-    TrainConfig resumed_cfg = ckpt_res->config;
-    if (!cli.config_path.empty()) {
-      TrainConfig file_cfg{};
-      std::unordered_set<std::string> explicit_keys;
-      auto cfg_res = load_train_config_file(cli.config_path, file_cfg, &explicit_keys);
-      if (!cfg_res) {
-        log::error("Failed to reload config '{}' on resume: {}",
-                   path_to_utf8(cli.config_path), cfg_res.error());
-        progress.emit({{"type", "failed"}, {"stage", "loading"}, {"error", cfg_res.error()}});
-        log::flush();
-        return 1;
-      }
-      file_cfg = *cfg_res;
-      if (explicit_keys.contains("iterations")) {
-        apply_iteration_schedule_scale(resumed_cfg, resumed_cfg.iterations, file_cfg.iterations);
-      }
-#define GSPLAT_INT_FIELD(name, def, cli_flag, min_v, max_v, desc) \
-      if (explicit_keys.contains(#name)) resumed_cfg.name = file_cfg.name;
-#define GSPLAT_FLOAT_FIELD(name, def, cli_flag, min_v, max_v, desc) \
-      if (explicit_keys.contains(#name)) resumed_cfg.name = file_cfg.name;
-#define GSPLAT_BOOL_FIELD(name, def, cli_flag, desc) \
-      if (explicit_keys.contains(#name)) resumed_cfg.name = file_cfg.name;
-#include "model/train_config.def"
-    }
-    for (const auto& [flag, val] : cli.overrides.raw_config_args) {
-      if (auto st = apply_train_config_cli_arg(resumed_cfg, flag, val); !st) {
-        log::error("Invalid CLI override '{}' on resume: {}", flag, st.error());
-        progress.emit({{"type", "failed"}, {"stage", "loading"}, {"error", st.error()}});
-        log::flush();
-        return 1;
-      }
-    }
-    if (cli.overrides.iterations.has_value()) {
-      apply_iteration_schedule_scale(resumed_cfg, resumed_cfg.iterations, *cli.overrides.iterations);
-    }
-    if (cli.overrides.max_cap.has_value()) {
-      resumed_cfg.max_cap = *cli.overrides.max_cap;
-    }
-    if (cli.overrides.resize_factor.has_value()) {
-      resumed_cfg.resize_factor = *cli.overrides.resize_factor;
-    }
-    if (cli.overrides.eval_all.has_value()) {
-      resumed_cfg.eval_all = *cli.overrides.eval_all;
-    }
-    if (!loaded.has_masks) {
-      resumed_cfg.use_mask = false;
-    }
-    if (!loaded.has_depths) {
-      resumed_cfg.use_depth_loss = false;
-    }
-    if (!loaded.has_normals) {
-      resumed_cfg.use_normal_loss = false;
-    }
-    if (!ckpt_res->cropbox.enabled) {
-      resumed_cfg.crop_to_cropbox = false;
-    }
-    if (auto st = validate_train_config(resumed_cfg); !st) {
-      log::error("Invalid resumed config: {}", st.error());
-      progress.emit({{"type", "failed"}, {"stage", "loading"}, {"error", st.error()}});
+    TrainConfig resumed_cfg{};
+    std::string cfg_err;
+    if (!restore_checkpoint_config(ckpt_res->config, ckpt_res->cropbox, cli, loaded, resumed_cfg,
+                                   cfg_err)) {
+      log::error("{}", cfg_err);
+      progress.emit({{"type", "failed"}, {"stage", "loading"}, {"error", cfg_err}});
       log::flush();
       return 1;
     }
@@ -806,6 +819,14 @@ int run_headless_eval_only(const ParsedCli& cli, int min_sm) {
       log::error("Failed to load checkpoint: {}", ckpt.error());
       return 1;
     }
+    TrainConfig eval_cfg{};
+    std::string cfg_err;
+    if (!restore_checkpoint_config(ckpt->config, ckpt->cropbox, cli, loaded, eval_cfg, cfg_err)) {
+      log::error("{}", cfg_err);
+      return 1;
+    }
+    loaded.config = eval_cfg;
+    loaded.cropbox = ckpt->cropbox;
     model = std::move(ckpt->model);
     skybox = std::move(ckpt->skybox);
     use_eval_skybox = loaded.config.use_skybox && !skybox.locked_closed_black;
@@ -866,6 +887,9 @@ int run_headless_eval_only(const ParsedCli& cli, int min_sm) {
     if (loaded.config.eval_all || loaded.config.test_every <= 1 || !is_eval[i]) {
       train_indices.push_back(static_cast<uint32_t>(i));
     }
+  }
+  if (eval_indices.empty()) {
+    eval_indices = train_indices;
   }
 
   PhaseArena arena;

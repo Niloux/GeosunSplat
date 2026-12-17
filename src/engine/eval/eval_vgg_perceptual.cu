@@ -249,8 +249,8 @@ __global__ void conv3x3_wmma_nhwc_kernel(
   const int warp_m = warp_id >> 1;    // 0..1
   const int warp_n = warp_id & 1;     // 0..1
 
-  const int bm_base = blockIdx.y * kBM;
-  const int bn_base = blockIdx.x * kBN;
+  const int bm_base = blockIdx.x * kBM;
+  const int bn_base = blockIdx.y * kBN;
   const int hw = W * H;
 
   wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc0, acc1;
@@ -792,12 +792,23 @@ bool VggPerceptualEvaluator::ensure_loaded_gpu_checked(cudaStream_t stream, std:
 
 void VggPerceptualEvaluator::release_gpu() noexcept {
   if (!impl_) return;
-  for (auto& w : impl_->conv_w) w.clear();
-  for (auto& b : impl_->conv_b) b.clear();
-  impl_->lpips_lin.clear();
-  impl_->dists_alpha.clear();
-  impl_->dists_beta.clear();
+  for (auto& w : impl_->conv_w) w.free();
+  for (auto& b : impl_->conv_b) b.free();
+  impl_->lpips_lin.free();
+  impl_->dists_alpha.free();
+  impl_->dists_beta.free();
   impl_->gpu_loaded = false;
+}
+
+size_t VggPerceptualEvaluator::gpu_weight_bytes() const noexcept {
+  if (!impl_) return 0u;
+  size_t bytes = 0u;
+  for (const auto& w : impl_->conv_w) bytes += w.capacity() * sizeof(__half);
+  for (const auto& b : impl_->conv_b) bytes += b.capacity() * sizeof(float);
+  bytes += impl_->lpips_lin.capacity() * sizeof(float);
+  bytes += impl_->dists_alpha.capacity() * sizeof(float);
+  bytes += impl_->dists_beta.capacity() * sizeof(float);
+  return bytes;
 }
 
 bool VggPerceptualEvaluator::evaluate_checked(
@@ -814,7 +825,8 @@ bool VggPerceptualEvaluator::evaluate_checked(
     cudaStream_t stream) {
   out = PerceptualMetrics{};
   out_error.clear();
-  if (width <= 0 || height <= 0 || !pred_rgb_chw || !gt_rgb_chw) return true;
+  // VGG-16 LPIPS performs 4x floor-2x2 MaxPool stages, requiring >= 16 px on both axes.
+  if (width < 16 || height < 16 || !pred_rgb_chw || !gt_rgb_chw) return true;
   if (!ensure_loaded_gpu_checked(stream, out_error)) {
     return false;
   }
@@ -826,6 +838,7 @@ bool VggPerceptualEvaluator::evaluate_checked(
     ew = std::max(32, (static_cast<int>(std::floor(double(width) * scale)) / 2) * 2);
     eh = std::max(32, (static_cast<int>(std::floor(double(height) * scale)) / 2) * 2);
   }
+  if (ew < 16 || eh < 16) return true;
   const size_t ehw = size_t(ew) * size_t(eh);
 
   arena.reset();
@@ -906,7 +919,7 @@ bool VggPerceptualEvaluator::evaluate_checked(
   auto run_conv = [&](int layer_idx, int w, int h, const __half* in_h, __half* out_h) {
     const int cin = kVggLayers[layer_idx].cin;
     const int cout = kVggLayers[layer_idx].cout;
-    const dim3 grid((cout + 63) / 64, (w * h + 31) / 32);
+    const dim3 grid((w * h + 31) / 32, (cout + 63) / 64);
     conv3x3_wmma_nhwc_kernel<<<grid, 128, 0, stream>>>(
         w, h, cin, cout, in_h, impl_->conv_w[size_t(layer_idx)].data(),
         impl_->conv_b[size_t(layer_idx)].data(), out_h);

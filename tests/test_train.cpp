@@ -5763,6 +5763,93 @@ TEST(VggPerceptualTest, ParityMaskingOddSizesAndDownsample) {
   }
 }
 
+TEST(VggPerceptualTest, ReleaseGpuFreesDeviceWeightAllocations) {
+  const PerceptualWeightResolution res = resolve_perceptual_weights_path();
+  if (!res.found) {
+    GTEST_SKIP() << "perceptual_vgg16_fp16.bin not present; skipping GPU weight release test";
+  }
+
+  VggPerceptualEvaluator eval;
+  ASSERT_TRUE(eval.preflight(res.path).has_value());
+  EXPECT_EQ(eval.gpu_weight_bytes(), 0u);
+
+  constexpr int W = 64, H = 64;
+  std::vector<float> h_ref, h_deg;
+  make_synthetic_pair_cpp(W, H, 0, h_ref, h_deg);
+  GpuBuffer<float> d_ref, d_deg;
+  d_ref.upload(h_ref);
+  d_deg.upload(h_deg);
+  PhaseArena arena(size_t{128} << 20);
+
+  const auto r1 = eval.evaluate(W, H, d_deg.data(), d_ref.data(), nullptr, false, kDefaultPerceptualMaxSide, arena);
+  ASSERT_TRUE(r1.has_value()) << r1.error();
+  EXPECT_TRUE(r1->has_perceptual);
+  EXPECT_GT(eval.gpu_weight_bytes(), size_t{25} << 20);
+
+  eval.release_gpu();
+  EXPECT_EQ(eval.gpu_weight_bytes(), 0u);
+
+  // Lazy reload after free must still produce identical metrics
+  const auto r2 = eval.evaluate(W, H, d_deg.data(), d_ref.data(), nullptr, false, kDefaultPerceptualMaxSide, arena);
+  ASSERT_TRUE(r2.has_value()) << r2.error();
+  EXPECT_NEAR(r2->lpips, r1->lpips, 1e-5f);
+  EXPECT_NEAR(r2->dists, r1->dists, 1e-5f);
+  eval.release_gpu();
+  EXPECT_EQ(eval.gpu_weight_bytes(), 0u);
+}
+
+TEST(VggPerceptualTest, TinyAndNarrowDimsBelow16SkipSafely) {
+  const PerceptualWeightResolution res = resolve_perceptual_weights_path();
+  if (!res.found) {
+    GTEST_SKIP() << "perceptual_vgg16_fp16.bin not present; skipping tiny-dim guard test";
+  }
+
+  VggPerceptualEvaluator eval;
+  ASSERT_TRUE(eval.preflight(res.path).has_value());
+  PhaseArena arena(size_t{64} << 20);
+
+  const std::pair<int, int> tiny_dims[] = {{128, 3}, {3, 128}, {8, 8}, {15, 32}, {1, 1}};
+  for (const auto [w, h] : tiny_dims) {
+    const size_t hw = size_t(w) * size_t(h);
+    std::vector<float> h_img(3 * hw, 0.5f);
+    GpuBuffer<float> d_img;
+    d_img.upload(h_img);
+    const auto r = eval.evaluate(w, h, d_img.data(), d_img.data(), nullptr, false, kDefaultPerceptualMaxSide, arena);
+    ASSERT_TRUE(r.has_value()) << w << "x" << h << ": " << r.error();
+    EXPECT_FALSE(r->has_perceptual) << w << "x" << h;
+    EXPECT_FLOAT_EQ(r->lpips, 0.0f) << w << "x" << h;
+    EXPECT_FLOAT_EQ(r->dists, 0.0f) << w << "x" << h;
+  }
+  GSPLAT_CUDA_CHECK(cudaDeviceSynchronize());
+  eval.release_gpu();
+}
+
+TEST(VggPerceptualTest, Square1536DoesNotOverflowGridY) {
+  const PerceptualWeightResolution res = resolve_perceptual_weights_path();
+  if (!res.found) {
+    GTEST_SKIP() << "perceptual_vgg16_fp16.bin not present; skipping 1536x1536 grid test";
+  }
+
+  VggPerceptualEvaluator eval;
+  ASSERT_TRUE(eval.preflight(res.path).has_value());
+
+  constexpr int W = 1536, H = 1536;
+  const size_t hw = size_t(W) * size_t(H);
+  std::vector<float> h_ref(3 * hw, 0.4f);
+  std::vector<float> h_deg(3 * hw, 0.6f);
+  GpuBuffer<float> d_ref, d_deg;
+  d_ref.upload(h_ref);
+  d_deg.upload(h_deg);
+  PhaseArena arena(size_t{2} << 30);
+
+  const auto r = eval.evaluate(W, H, d_deg.data(), d_ref.data(), nullptr, false, kDefaultPerceptualMaxSide, arena);
+  ASSERT_TRUE(r.has_value()) << r.error();
+  EXPECT_TRUE(r->has_perceptual);
+  EXPECT_GT(r->lpips, 0.0f);
+  EXPECT_GT(r->dists, 0.0f);
+  eval.release_gpu();
+}
+
 TEST(UnifiedEvalTest, EvaluatorPopulatesAllMetricsAndDatasetHelperMatchesPpisp) {
   // Build a tiny 1-splat pinhole scene at z=2.0 with known depth & appearance exposure offset
   constexpr int W = 64, H = 64;
@@ -6027,7 +6114,7 @@ TEST(UnifiedEvalTest, EvalOnlyCheckpointMatchesPpispAndPreservesEvalSummaryJson)
   cli.eval_only = true;
   cli.data_path = root;
   cli.output_path = root / "out";
-  cli.overrides.resize_factor = 1;
+  // Intentionally do NOT set cli.overrides.resize_factor: must be restored from ckpt->config
   EXPECT_EQ(app::run_headless_eval_only(cli, 80), 0);
 
   // Verify original eval_summary.json untouched
@@ -6047,6 +6134,47 @@ TEST(UnifiedEvalTest, EvalOnlyCheckpointMatchesPpispAndPreservesEvalSummaryJson)
     EXPECT_TRUE(ev_j.contains("mean_flip"));
     EXPECT_TRUE(ev_j.contains("mean_alpha"));
     EXPECT_TRUE(ev_j.contains("per_view"));
+  }
+
+  // Second checkpoint: non-default training config (use_exposure_correction=false, eval_all=true),
+  // even with non-zero exposure_ev stored in checkpoint appearance snapshot.
+  // --eval-only without CLI overrides must restore ckpt->config exactly.
+  {
+    TrainConfig cfg_no_exp = cfg;
+    cfg_no_exp.use_exposure_correction = false;
+    cfg_no_exp.eval_all = true;
+    const auto ckpt_no_exp = root / "out" / "checkpoint_no_exp.gsckpt";
+    ASSERT_TRUE(save_checkpoint(ckpt_no_exp, 100, cfg_no_exp, box, model, sky, nullptr, nullptr, &app_snap).has_value());
+
+    app::ParsedCli cli2{};
+    cli2.mode = app::AppMode::HeadlessEvalOnly;
+    cli2.headless = true;
+    cli2.eval_only = true;
+    cli2.data_path = root;
+    cli2.checkpoint_path = ckpt_no_exp;
+    cli2.output_path = root / "out_no_exp";
+    EXPECT_EQ(app::run_headless_eval_only(cli2, 80), 0);
+
+    const auto ev_no_exp_path = root / "out_no_exp" / "eval_only_summary.json";
+    ASSERT_TRUE(std::filesystem::is_regular_file(ev_no_exp_path));
+    std::ifstream ifs(ev_no_exp_path);
+    const auto ev_j = nlohmann::json::parse(ifs);
+    EXPECT_TRUE(ev_j.value("eval_all", false));
+    EXPECT_FALSE(ev_j.value("used_ppisp_eval", true));
+    ASSERT_TRUE(ev_j.contains("per_view"));
+    EXPECT_EQ(ev_j["per_view"].size(), 2u);
+    EXPECT_NEAR(ev_j.value("mean_psnr", -1.0f), ev_j.value("mean_raw_psnr", -2.0f), 1e-4f);
+
+    // Explicit CLI override (--eval-all=false via override) must still override ckpt->config
+    app::ParsedCli cli3 = cli2;
+    cli3.overrides.eval_all = false;
+    cli3.output_path = root / "out_override";
+    EXPECT_EQ(app::run_headless_eval_only(cli3, 80), 0);
+    std::ifstream ifs3(root / "out_override" / "eval_only_summary.json");
+    const auto ev_j3 = nlohmann::json::parse(ifs3);
+    EXPECT_FALSE(ev_j3.value("eval_all", true));
+    ASSERT_TRUE(ev_j3.contains("per_view"));
+    EXPECT_EQ(ev_j3["per_view"].size(), 1u);
   }
 
   std::filesystem::remove_all(root, ec);
