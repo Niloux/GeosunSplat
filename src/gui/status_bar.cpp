@@ -41,7 +41,7 @@ void draw_status_bar(GuiAppContext& ctx, float status_bar_y, float status_bar_h)
     ImGui::PushFont(nullptr, theme::kFontSizeSmall);
     const float small_btn_h = std::min(status_bar_h - 6.0f * dpi, ImGui::GetTextLineHeight() + 6.0f * dpi);
     const float curves_w = is_ds ? theme::iconTextButtonWidth("曲线", small_btn_h) : 0.0f;
-    const float perf_w = is_ds ? theme::iconTextButtonWidth("性能", small_btn_h) : 0.0f;
+    const float perf_w = loaded ? theme::iconTextButtonWidth("性能", small_btn_h) : 0.0f;
     const float log_w = theme::iconTextButtonWidth("日志", small_btn_h);
     const float small_text_h = ImGui::GetTextLineHeight();
     const float mono_delta = ctx.fonts.mono ? theme::fontBaselineDelta(ctx.fonts.mono, theme::kFontSizeSmall) : 0.0f;
@@ -50,7 +50,8 @@ void draw_status_bar(GuiAppContext& ctx, float status_bar_y, float status_bar_h)
     const float insp_w = loaded ? small_btn_h : 0.0f;
     const float div_extra = loaded ? (10.0f * dpi) : 0.0f;
     const float right_total_w =
-        (is_ds ? (curves_w + btn_gap + perf_w + btn_gap) : 0.0f) +
+        (is_ds ? (curves_w + btn_gap) : 0.0f) +
+        (loaded ? (perf_w + btn_gap) : 0.0f) +
         log_w +
         (loaded ? (div_extra + insp_w) : 0.0f);
     const float right_start_x = std::max(pad_x, vp->Size.x - right_total_w - pad_x);
@@ -68,11 +69,66 @@ void draw_status_bar(GuiAppContext& ctx, float status_bar_y, float status_bar_h)
     ImGui::PopFont();
 
     if (ctx.vram_total_gb > 0.1) {
+      constexpr double kInvGiB = 1.0 / (1024.0 * 1024.0 * 1024.0);
+      const auto& vb = ctx.vram_breakdown;
       ImGui::SameLine(0.0f, 0.0f);
       ImGui::SetCursorPosY(mono_y);
       if (ctx.fonts.mono) ImGui::PushFont(ctx.fonts.mono, theme::kFontSizeSmall);
       else ImGui::PushFont(nullptr, theme::kFontSizeSmall);
-      ImGui::TextColored(theme::colors::kTextMuted, "  ·  VRAM %.1f/%.1f GB", ctx.vram_used_gb, ctx.vram_total_gb);
+
+      ImGui::BeginGroup();
+      if (vb.valid && vb.dxgi_valid) {
+        const double proc_gb = static_cast<double>(vb.process_used_bytes) * kInvGiB;
+        const double dev_gb = static_cast<double>(vb.device_used_bytes) * kInvGiB;
+        const double tot_gb = static_cast<double>(vb.device_total_bytes) * kInvGiB;
+        const double budget_gb = static_cast<double>(vb.process_budget_bytes) * kInvGiB;
+        const bool vram_warn = (budget_gb > 0.1) ? (proc_gb / budget_gb > 0.88) : (dev_gb / tot_gb > 0.88);
+        ImGui::TextColored(theme::colors::kTextMuted, "  ·  VRAM ");
+        ImGui::SameLine(0.0f, 0.0f);
+        ImGui::TextColored(vram_warn ? theme::colors::kWarning : theme::colors::kTextPrimary,
+                           "%.1fG", proc_gb);
+        ImGui::SameLine(0.0f, 0.0f);
+        if (vp->Size.x >= 1120.0f * dpi) {
+          ImGui::TextColored(theme::colors::kTextMuted, " (整卡 %.1f/%.1fG)", dev_gb, tot_gb);
+        } else {
+          ImGui::TextColored(theme::colors::kTextMuted, "/%.1fG", tot_gb);
+        }
+      } else {
+        ImGui::TextColored(theme::colors::kTextMuted, "  ·  VRAM %.1f/%.1f GB", ctx.vram_used_gb, ctx.vram_total_gb);
+      }
+      ImGui::EndGroup();
+
+      if (ImGui::IsItemHovered()) {
+        if (loaded) {
+          ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+        }
+        if (vb.valid) {
+          const double proc_gb = static_cast<double>(vb.process_used_bytes) * kInvGiB;
+          const double other_gb = static_cast<double>(vb.other_process_bytes) * kInvGiB;
+          const double dev_gb = static_cast<double>(vb.device_used_bytes) * kInvGiB;
+          const double tot_gb = static_cast<double>(vb.device_total_bytes) * kInvGiB;
+          const double budget_gb = static_cast<double>(vb.process_budget_bytes) * kInvGiB;
+          std::string tip = std::format("本进程 (GeosunSplat): {:.2f} GB", proc_gb);
+          if (vb.dxgi_valid && budget_gb > 0.1) {
+            tip += std::format(" / 预算 {:.1f} GB", budget_gb);
+          }
+          tip += std::format("\n其他进程显存: {:.2f} GB\n整卡已用: {:.2f} / {:.1f} GB",
+                             other_gb, dev_gb, tot_gb);
+          if (loaded) {
+            tip += "\n点击展开「硬件与渲染性能」显存剖析";
+          }
+          ImGui::SetTooltip("%s", tip.c_str());
+        }
+      }
+      if (loaded && ImGui::IsItemClicked(ImGuiMouseButton_Left)) {
+        if (ctx.bottom_dock_open && !ctx.zen_mode && ctx.bottom_dock_tab == 1) {
+          ctx.bottom_dock_open = false;
+        } else {
+          ctx.bottom_dock_open = true;
+          ctx.zen_mode = false;
+          ctx.bottom_dock_tab = 1;
+        }
+      }
       ImGui::PopFont();
     }
 
@@ -128,6 +184,8 @@ void draw_status_bar(GuiAppContext& ctx, float status_bar_y, float status_bar_h)
     ImGui::PushFont(nullptr, theme::kFontSizeSmall);
     if (is_ds) {
       drawDockToggle("曲线##SbCurvesBtn", theme::IconType::Chart, curves_w, 0, "展开/收起多维训练曲线");
+    }
+    if (loaded) {
       drawDockToggle("性能##SbPerfBtn", theme::IconType::Cpu, perf_w, 1, "展开/收起硬件与渲染性能");
     }
     drawDockToggle("日志##SbLogBtn", theme::IconType::Terminal, log_w, 2, "独立展开/收起底部实时日志 (`)");

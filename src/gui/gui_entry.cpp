@@ -517,7 +517,8 @@ int run_gui(GuiLaunchOptions options) {
     const bool effective_lab = is_ds && ctx.lab_mode;
     const bool want_left = has_scene && effective_lab && !ctx.zen_mode;
     const bool want_right = has_scene && ctx.inspector_open && !ctx.zen_mode;
-    const bool want_bottom = !ctx.zen_mode && ctx.bottom_dock_open && (is_ds || ctx.bottom_dock_tab == 2);
+    const bool want_bottom = !ctx.zen_mode && ctx.bottom_dock_open &&
+                             (is_ds || ctx.bottom_dock_tab == 2 || (has_scene && ctx.bottom_dock_tab == 1));
 
     auto snap_anim = [](float v) {
       if (v < 0.002f) return 0.0f;

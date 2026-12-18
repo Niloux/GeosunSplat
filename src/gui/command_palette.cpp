@@ -183,6 +183,8 @@ void draw_command_palette(GuiAppContext& ctx) {
 
   if (is_ds) {
     all.push_back({"底部遥测：多维训练曲线", "诊断", "", [&]() { ctx.bottom_dock_open = true; ctx.zen_mode = false; ctx.bottom_dock_tab = 0; }});
+  }
+  if (loaded) {
     all.push_back({"底部遥测：硬件与渲染性能", "诊断", "", [&]() { ctx.bottom_dock_open = true; ctx.zen_mode = false; ctx.bottom_dock_tab = 1; }});
   }
   all.push_back({"底部遥测：实时日志终端", "诊断", "`", [&]() { ctx.bottom_dock_open = true; ctx.zen_mode = false; ctx.bottom_dock_tab = 2; }});

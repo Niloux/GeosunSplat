@@ -13,6 +13,7 @@
 #include <implot.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <format>
@@ -405,6 +406,12 @@ void drawScheduleStrip(const GuiAppContext& ctx, float dpi, float right_reserve)
   const auto& cfg = ctx.session.config();
   const int cur = ctx.stats.iteration;
   const int total = std::max(1, ctx.stats.total_iterations > 0 ? ctx.stats.total_iterations : cfg.iterations);
+  const bool active_or_finished =
+      ctx.stats.state == app::SessionState::Training ||
+      ctx.stats.state == app::SessionState::Paused ||
+      ctx.stats.state == app::SessionState::Completed ||
+      ctx.stats.state == app::SessionState::Stopped;
+  const bool eval_on = active_or_finished ? ctx.stats.eval_enabled : ctx.run_persistence.enable_eval;
 
   struct RawNode {
     int iter = 0;
@@ -420,7 +427,11 @@ void drawScheduleStrip(const GuiAppContext& ctx, float dpi, float right_reserve)
   }
   raw_nodes.push_back({cfg.grow_until_iter, std::format("停生长 {}", cfg.grow_until_iter), "MRNF 停止新增高斯"});
   raw_nodes.push_back({cfg.stop_refine, std::format("停致密 {}", cfg.stop_refine), "MRNF 停止全部致密化"});
-  raw_nodes.push_back({total, std::format("终评 {}", total), "最终验证与收尾"});
+  if (eval_on) {
+    raw_nodes.push_back({total, std::format("终评 {}", total), "最终验证与收尾"});
+  } else {
+    raw_nodes.push_back({total, std::format("结束 {}", total), "训练收尾与导出"});
+  }
   std::stable_sort(raw_nodes.begin(), raw_nodes.end(),
                    [](const RawNode& a, const RawNode& b) { return a.iter < b.iter; });
 
@@ -754,12 +765,27 @@ void drawCurvesTab(GuiAppContext& ctx, float dpi) {
     }
 
     if (evals.empty()) {
-      const char* msg = "每 5,000 步与结束时记录 Eval 趋势";
-      const ImVec2 sz = ImGui::CalcTextSize(msg);
+      const bool active_or_finished =
+          ctx.stats.state == app::SessionState::Training ||
+          ctx.stats.state == app::SessionState::Paused ||
+          ctx.stats.state == app::SessionState::Completed ||
+          ctx.stats.state == app::SessionState::Stopped;
+      const bool eval_on = active_or_finished ? ctx.stats.eval_enabled : ctx.run_persistence.enable_eval;
+      const int eval_iv = active_or_finished ? ctx.stats.eval_interval : ctx.run_persistence.eval_interval;
+      std::string msg;
+      if (!eval_on) {
+        msg = "当前已跳过自动评估（训练后可手动评估）";
+      } else if (eval_iv <= 0) {
+        msg = "将在训练结束时记录最终 Eval 指标";
+      } else {
+        msg = std::format("每 {} 步与结束时记录 Eval 趋势", theme::formatCount(eval_iv));
+      }
       const ImVec2 box = ImGui::GetContentRegionAvail();
+      const std::string disp = truncateUtf8ToWidth(msg, std::max(40.0f, box.x - 8.0f * dpi));
+      const ImVec2 sz = ImGui::CalcTextSize(disp.c_str());
       ImGui::SetCursorPos(ImVec2(ImGui::GetCursorPosX() + std::max(0.0f, (box.x - sz.x) * 0.5f),
                                  ImGui::GetCursorPosY() + std::max(0.0f, (box.y - sz.y) * 0.45f)));
-      ImGui::TextColored(theme::colors::kTextMuted, "%s", msg);
+      ImGui::TextColored(theme::colors::kTextMuted, "%s", disp.c_str());
     } else if (ImPlot::BeginPlot("##DockEvalPlot",
                                  ImVec2(-1.0f, std::max(56.0f * dpi, ImGui::GetContentRegionAvail().y)),
                                  kBasePlotFlags)) {
@@ -968,83 +994,460 @@ void drawCurvesTab(GuiAppContext& ctx, float dpi) {
   endCard();
 }
 
+std::string formatBytesCompact(size_t bytes) {
+  constexpr double kKiB = 1024.0;
+  constexpr double kMiB = 1024.0 * 1024.0;
+  constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
+  if (bytes == 0) return "0 MB";
+  const double d = static_cast<double>(bytes);
+  if (d >= kGiB) return std::format("{:.2f} GB", d / kGiB);
+  if (d >= 10.0 * kMiB) return std::format("{:.0f} MB", d / kMiB);
+  if (d >= kMiB) return std::format("{:.1f} MB", d / kMiB);
+  return std::format("{:.0f} KB", std::max(1.0, d / kKiB));
+}
+
+struct BarSegment {
+  const char* label = "";
+  double value = 0.0;
+  ImVec4 color{};
+};
+
+bool drawStackedBar(
+    const char* id,
+    float width,
+    float height,
+    std::span<const BarSegment> segs,
+    double total_denom,
+    float dpi) {
+  const float w = std::max(24.0f, width);
+  const float h = std::max(5.0f, height);
+  const ImVec2 pmin = ImGui::GetCursorScreenPos();
+  const ImVec2 pmax(pmin.x + w, pmin.y + h);
+  ImGui::InvisibleButton(id, ImVec2(w, h));
+  const bool hovered = ImGui::IsItemHovered();
+
+  ImDrawList* dl = ImGui::GetWindowDrawList();
+  const float r = std::min(h * 0.5f, 4.0f * dpi);
+  dl->AddRectFilled(pmin, pmax, theme::colors::u32(theme::colors::kBgElevated), r);
+  dl->AddRect(pmin, pmax, theme::colors::u32(theme::colors::kBorderSubtle), r, 0, 1.0f);
+
+  if (total_denom > 1e-9) {
+    dl->PushClipRect(ImVec2(pmin.x + 1.0f, pmin.y + 1.0f),
+                     ImVec2(pmax.x - 1.0f, pmax.y - 1.0f), true);
+    const float inner_w = std::max(0.0f, w - 2.0f);
+    float cur_x = pmin.x + 1.0f;
+    const float end_x = pmax.x - 1.0f;
+    for (size_t i = 0; i < segs.size(); ++i) {
+      if (segs[i].value <= 0.0 || cur_x >= end_x) continue;
+      const float frac = static_cast<float>(std::clamp(segs[i].value / total_denom, 0.0, 1.0));
+      float sw = inner_w * frac;
+      if (sw < 1.5f) sw = 1.5f;
+      const float next_x = std::min(end_x, cur_x + sw);
+      const float gap_px = (next_x - cur_x > 3.0f) ? 1.0f : 0.0f;
+      dl->AddRectFilled(ImVec2(cur_x, pmin.y + 1.0f),
+                        ImVec2(next_x - gap_px, pmax.y - 1.0f),
+                        theme::colors::u32(segs[i].color), 0.0f);
+      cur_x = next_x;
+    }
+    dl->PopClipRect();
+  }
+  return hovered;
+}
+
 void drawPerfTab(GuiAppContext& ctx, float dpi) {
   const float avail_w = ImGui::GetContentRegionAvail().x;
   const float avail_h = std::max(64.0f * dpi, ImGui::GetContentRegionAvail().y);
   const float gap = 8.0f * dpi;
-  const float col_w = std::max(120.0f * dpi, (avail_w - gap * 3.0f) / 4.0f);
+  const float left_w = std::max(180.0f * dpi, (avail_w - gap) * 0.46f);
+  const float right_w = std::max(180.0f * dpi, avail_w - gap - left_w);
+  const bool compact_h = avail_h < 145.0f * dpi;
+  const float card_pad_x = 10.0f * dpi;
+  const float card_pad_y = (compact_h ? 6.0f : 8.0f) * dpi;
+  const float bar_h = (compact_h ? 7.0f : 8.5f) * dpi;
+  const float sec_gap = (compact_h ? 4.0f : 6.0f) * dpi;
 
   const auto& st = ctx.stats;
+  const auto& vb = ctx.vram_breakdown;
+  const auto& ps = ctx.perf_snapshot;
   const auto timing = app::computeTrainingTiming(st);
   const double render_fps = (ctx.last_render_ms > 0.05) ? (1000.0 / ctx.last_render_ms) : 0.0;
-  const bool compact_h = avail_h < 130.0f * dpi;
+  constexpr double kInvGiB = 1.0 / (1024.0 * 1024.0 * 1024.0);
 
-  auto perfCard = [&](const char* id, const char* title, const std::string& value,
-                      const ImVec4& val_col, const std::string& sub, float bar_frac = -1.0f) {
-    ImGui::PushStyleColor(ImGuiCol_ChildBg, theme::colors::kBgCanvas);
-    ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 5.0f * dpi);
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding,
-                        ImVec2(11.0f * dpi, (compact_h ? 7.0f : 10.0f) * dpi));
-    ImGui::BeginChild(id, ImVec2(col_w, avail_h), ImGuiChildFlags_Borders, ImGuiWindowFlags_NoScrollbar);
-    {
-      ImGui::PushFont(nullptr, theme::kFontSizeSmall);
-      ImGui::TextColored(theme::colors::kTextSecondary, "%s", title);
-      ImGui::PopFont();
-      if (!compact_h) ImGui::Spacing();
-      if (ctx.fonts.mono) ImGui::PushFont(ctx.fonts.mono, compact_h ? 16.5f : 18.0f);
-      const std::string elided_val = theme::elideMiddleUtf8(value, ImGui::GetContentRegionAvail().x, 0.55f);
-      ImGui::TextColored(val_col, "%s", elided_val.c_str());
-      if (ctx.fonts.mono) ImGui::PopFont();
-      if (bar_frac >= 0.0f) {
-        if (!compact_h) ImGui::Spacing();
-        theme::slimProgressBar(bar_frac, 4.0f * dpi, false);
-      }
-      if (!compact_h) ImGui::Spacing();
-      ImGui::PushFont(nullptr, theme::kFontSizeSmall);
-      const std::string elided_sub = truncateUtf8ToWidth(sub, ImGui::GetContentRegionAvail().x);
-      ImGui::TextColored(theme::colors::kTextMuted, "%s", elided_sub.c_str());
-      ImGui::PopFont();
+  const ImVec4 col_slate(0.49f, 0.56f, 0.65f, 1.0f);
+  const ImVec4 col_other_proc(0.32f, 0.35f, 0.40f, 0.90f);
+  const ImVec4 col_gold(0.86f, 0.68f, 0.28f, 1.0f);
+  const ImVec4 col_coral(0.90f, 0.45f, 0.45f, 1.0f);
+  const ImVec4 col_steel(0.58f, 0.70f, 0.82f, 1.0f);
+
+  auto drawLegendCell = [&](const char* label, const std::string& val_str,
+                            const ImVec4& dot_col, bool highlight, const char* tip = nullptr) {
+    const float cell_w = ImGui::GetContentRegionAvail().x;
+    const ImVec2 p0 = ImGui::GetCursorScreenPos();
+    const float row_h = ImGui::GetTextLineHeight();
+    const float dot_r = 3.0f * dpi;
+    const float dot_space = dot_r * 2.0f + 5.0f * dpi;
+
+    ImGui::BeginGroup();
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    dl->AddCircleFilled(ImVec2(p0.x + dot_r, p0.y + row_h * 0.5f), dot_r,
+                        theme::colors::u32(dot_col), 10);
+
+    if (ctx.fonts.mono) ImGui::PushFont(ctx.fonts.mono, theme::kFontSizeSmall);
+    else ImGui::PushFont(nullptr, theme::kFontSizeSmall);
+    const float val_w = ImGui::CalcTextSize(val_str.c_str()).x;
+    ImGui::PopFont();
+
+    ImGui::SetCursorScreenPos(ImVec2(p0.x + dot_space, p0.y));
+    const float lbl_avail = std::max(24.0f * dpi, cell_w - dot_space - val_w - 6.0f * dpi);
+    const std::string elided_lbl = truncateUtf8ToWidth(label, lbl_avail);
+    ImGui::TextColored(highlight ? theme::colors::kTextPrimary : theme::colors::kTextSecondary,
+                       "%s", elided_lbl.c_str());
+
+    const float val_x = std::max(p0.x + dot_space + lbl_avail + 4.0f * dpi, p0.x + cell_w - val_w);
+    ImGui::SetCursorScreenPos(ImVec2(val_x, p0.y));
+    if (ctx.fonts.mono) ImGui::PushFont(ctx.fonts.mono, theme::kFontSizeSmall);
+    else ImGui::PushFont(nullptr, theme::kFontSizeSmall);
+    ImGui::TextColored(highlight ? theme::colors::kWarning : theme::colors::kTextPrimary,
+                       "%s", val_str.c_str());
+    ImGui::PopFont();
+    ImGui::EndGroup();
+
+    if (tip && tip[0] != '\0' && ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+      ImGui::SetTooltip("%s", tip);
     }
-    ImGui::EndChild();
-    ImGui::PopStyleVar(2);
-    ImGui::PopStyleColor();
   };
 
-  const float vram_frac = (ctx.vram_total_gb > 0.1)
-                              ? static_cast<float>(std::clamp(ctx.vram_used_gb / ctx.vram_total_gb, 0.0, 1.0))
-                              : 0.0f;
-  const std::string vram_val = (ctx.vram_total_gb > 0.1)
-                                   ? std::format("{:.1f} / {:.1f} GB", ctx.vram_used_gb, ctx.vram_total_gb)
-                                   : "—";
-  perfCard("##PerfVram", "显存占用 (VRAM)", vram_val,
-           vram_frac > 0.88f ? theme::colors::kWarning : theme::colors::kTextPrimary,
-           ctx.gpu_label, vram_frac);
+  // =========================================================================
+  // Left Card: Process + Per-Module VRAM Breakdown
+  // =========================================================================
+  ImGui::PushStyleColor(ImGuiCol_ChildBg, theme::colors::kBgCanvas);
+  ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 5.0f * dpi);
+  ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(card_pad_x, card_pad_y));
+  ImGui::BeginChild("##PerfVramCard", ImVec2(left_w, avail_h), ImGuiChildFlags_Borders);
+  {
+    ImGui::PushFont(nullptr, theme::kFontSizeSmall);
+    const double proc_gb = static_cast<double>(vb.process_used_bytes) * kInvGiB;
+    const double dev_gb = static_cast<double>(vb.device_used_bytes) * kInvGiB;
+    const double tot_gb = vb.valid ? (static_cast<double>(vb.device_total_bytes) * kInvGiB) : ctx.vram_total_gb;
+    const double budget_gb = static_cast<double>(vb.process_budget_bytes) * kInvGiB;
+    const bool vram_warn = vb.valid &&
+                           ((vb.dxgi_valid && budget_gb > 0.1) ? (proc_gb / budget_gb > 0.88)
+                                                               : (tot_gb > 0.1 && dev_gb / tot_gb > 0.88));
+
+    ImGui::TextColored(theme::colors::kTextSecondary, "显存构成 (VRAM)");
+    if (vb.valid) {
+      const std::string proc_s = vb.dxgi_valid
+                                     ? std::format("本进程 {:.2f} GB", proc_gb)
+                                     : std::format("已追踪 {:.2f} GB", proc_gb);
+      const std::string dev_s = std::format("整卡 {:.1f}/{:.1f} GB", dev_gb, tot_gb);
+      if (ctx.fonts.mono) ImGui::PushFont(ctx.fonts.mono, theme::kFontSizeSmall);
+      else ImGui::PushFont(nullptr, theme::kFontSizeSmall);
+      const float proc_w = ImGui::CalcTextSize(proc_s.c_str()).x;
+      const float dev_w = ImGui::CalcTextSize(dev_s.c_str()).x;
+      const float sep_w = ImGui::CalcTextSize("  ·  ").x;
+      const float right_max = ImGui::GetWindowContentRegionMax().x;
+      const float cur_x = ImGui::GetCursorPosX();
+      if (cur_x + 8.0f * dpi + proc_w + sep_w + dev_w <= right_max) {
+        ImGui::SameLine(right_max - proc_w - sep_w - dev_w);
+        ImGui::TextColored(vram_warn ? theme::colors::kWarning : theme::colors::kAccent, "%s", proc_s.c_str());
+        ImGui::SameLine(0.0f, 0.0f);
+        ImGui::TextColored(theme::colors::kTextMuted, "  ·  %s", dev_s.c_str());
+      } else {
+        ImGui::SameLine(std::max(cur_x + 6.0f * dpi, right_max - proc_w));
+        ImGui::TextColored(vram_warn ? theme::colors::kWarning : theme::colors::kAccent, "%s", proc_s.c_str());
+      }
+      ImGui::PopFont();
+    }
+
+    ImGui::Dummy(ImVec2(0.0f, sec_gap * 0.5f));
+
+    const std::array<BarSegment, 7> vram_segs = {{
+        {"模型参数", static_cast<double>(vb.model_bytes), theme::colors::kAccent},
+        {"Adam 优化器", static_cast<double>(vb.optimizer_bytes), theme::colors::kInfo},
+        {"梯度与 MRNF", static_cast<double>(vb.grad_density_bytes), theme::colors::kSeriesViolet},
+        {"暂存池 Arena", static_cast<double>(vb.arena_mapped_bytes), theme::colors::kWarning},
+        {"帧·外观·视口", static_cast<double>(vb.frame_io_viewer_bytes), theme::colors::kSuccess},
+        {"驱动与 D3D11", static_cast<double>(vb.runtime_overhead_bytes), col_slate},
+        {"其他进程", static_cast<double>(vb.other_process_bytes), col_other_proc},
+    }};
+    const double vram_denom = vb.valid ? static_cast<double>(vb.device_total_bytes) : 1.0;
+    if (drawStackedBar("##VramBar", ImGui::GetContentRegionAvail().x, bar_h, vram_segs, vram_denom, dpi) && vb.valid) {
+      std::string tip = std::format("显存构成 (整卡 {:.2f} / {:.1f} GB)", dev_gb, tot_gb);
+      if (vb.dxgi_valid) {
+        tip += std::format("\n本进程实际占用: {:.2f} GB", proc_gb);
+        if (budget_gb > 0.1) tip += std::format(" (WDDM 预算 {:.1f} GB)", budget_gb);
+      }
+      for (const auto& seg : vram_segs) {
+        const double pct = (vram_denom > 1.0) ? (seg.value / vram_denom * 100.0) : 0.0;
+        tip += std::format("\n  {} : {} ({:.1f}%)",
+                           seg.label, formatBytesCompact(static_cast<size_t>(seg.value)), pct);
+      }
+      if (vb.arena_peak_bytes > 0) {
+        tip += std::format("\n暂存池历史峰值: {}", formatBytesCompact(vb.arena_peak_bytes));
+      }
+      ImGui::SetTooltip("%s", tip.c_str());
+    }
+
+    ImGui::Dummy(ImVec2(0.0f, sec_gap));
+
+    ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, ImVec2(6.0f * dpi, (compact_h ? 1.0f : 2.0f) * dpi));
+    if (ImGui::BeginTable("##VramBreakdownTbl", 2, ImGuiTableFlags_SizingStretchSame)) {
+      auto vramRow = [&](const BarSegment& a, const char* tip_a, const BarSegment& b, const char* tip_b) {
+        ImGui::TableNextRow();
+        ImGui::TableSetColumnIndex(0);
+        drawLegendCell(a.label, formatBytesCompact(static_cast<size_t>(a.value)), a.color, false, tip_a);
+        ImGui::TableSetColumnIndex(1);
+        drawLegendCell(b.label, formatBytesCompact(static_cast<size_t>(b.value)), b.color, false, tip_b);
+      };
+      vramRow(vram_segs[0], "GaussianModel 参数与 Skybox SH 系数显存",
+              vram_segs[1], "JointAdamOptimizer 一二阶动量与步数表显存");
+      vramRow(vram_segs[2], "单步梯度缓冲、MRNF 持久状态与 GrazingSurfelPrior",
+              vram_segs[3], "训练器与视口 CUDA VMM PhaseArena 已映射页");
+      vramRow(vram_segs[4], "训练帧缓冲、外观网格、预取环、快照槽、3D 视口与对比缓冲",
+              vram_segs[5], "CUDA 上下文、驱动分配池、D3D11 交换链与 ImGui 纹理");
+
+      ImGui::TableNextRow();
+      ImGui::TableSetColumnIndex(0);
+      drawLegendCell(vram_segs[6].label, formatBytesCompact(static_cast<size_t>(vram_segs[6].value)),
+                     vram_segs[6].color, false, "桌面窗口管理器及其他 GPU 应用占用的显存");
+      ImGui::TableSetColumnIndex(1);
+      const size_t free_bytes = (vb.device_total_bytes > vb.device_used_bytes)
+                                    ? (vb.device_total_bytes - vb.device_used_bytes)
+                                    : 0u;
+      drawLegendCell("整卡空闲", formatBytesCompact(free_bytes), theme::colors::kBorderStrong, false,
+                     "cudaMemGetInfo 报告的当前剩余可用显存");
+      ImGui::EndTable();
+    }
+    ImGui::PopStyleVar();
+
+    // Footer micro-line
+    if (ImGui::GetContentRegionAvail().y >= ImGui::GetTextLineHeight() + 2.0f * dpi) {
+      ImGui::Dummy(ImVec2(0.0f, compact_h ? 1.0f * dpi : 3.0f * dpi));
+      std::string foot = ctx.gpu_label;
+      if (vb.bytes_per_splat > 1.0) {
+        foot += std::format(" · 单点 ~{:.0f} B/splat", vb.bytes_per_splat);
+      }
+      if (vb.arena_peak_bytes > 0) {
+        foot += std::format(" · Arena 峰 {}", formatBytesCompact(vb.arena_peak_bytes));
+      }
+      const std::string elided_foot = truncateUtf8ToWidth(foot, ImGui::GetContentRegionAvail().x);
+      ImGui::TextColored(theme::colors::kTextMuted, "%s", elided_foot.c_str());
+    }
+    ImGui::PopFont();
+  }
+  ImGui::EndChild();
+  ImGui::PopStyleVar(2);
+  ImGui::PopStyleColor();
 
   ImGui::SameLine(0.0f, gap);
-  const std::string ips_val = timing.effective_ips > 0.01 ? std::format("{:.1f} it/s", timing.effective_ips) : "—";
-  const std::string ips_sub = timing.avg_ips > 0.01 ? std::format("本轮均值 {:.1f} it/s", timing.avg_ips) : "待启动训练";
-  perfCard("##PerfSpeed", "训练迭代速度", ips_val, theme::colors::kAccent, ips_sub);
 
-  ImGui::SameLine(0.0f, gap);
-  const std::string ren_val = (ctx.last_render_w > 0)
-                                  ? std::format("{:.1f} ms · {:.0f} FPS", ctx.last_render_ms, render_fps)
-                                  : "—";
-  const std::string ren_sub = (ctx.last_render_w > 0)
-                                  ? std::format("{}×{} · {}", ctx.last_render_w, ctx.last_render_h,
-                                                ctx.render_settings.mip_filter ? "3DGUT Mip" : "No Mip")
-                                  : "视口未渲染";
-  perfCard("##PerfRender", "3D 视口渲染性能", ren_val, theme::colors::kInfo, ren_sub);
+  // =========================================================================
+  // Right Card: Training Step Timing Profiler & Viewport Render Strip
+  // =========================================================================
+  ImGui::PushStyleColor(ImGuiCol_ChildBg, theme::colors::kBgCanvas);
+  ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 5.0f * dpi);
+  ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(card_pad_x, card_pad_y));
+  ImGui::BeginChild("##PerfTimingCard", ImVec2(right_w, avail_h), ImGuiChildFlags_Borders);
+  {
+    ImGui::PushFont(nullptr, theme::kFontSizeSmall);
+    const bool show_training_profiler =
+        ctx.isDatasetScene() && (ps.has_trainer || ps.gpu_timing.valid || st.iteration > 0);
 
-  ImGui::SameLine(0.0f, gap);
-  const std::string elapsed_s = (st.elapsed_seconds > 0.0 || st.iteration > 0 || st.state == app::SessionState::Training)
-                                    ? formatDuration(st.elapsed_seconds)
-                                    : "—";
-  const std::string eta_s = timing.eta_seconds.has_value() ? formatDuration(*timing.eta_seconds) : "—";
-  const std::string time_val = std::format("{} / {}", elapsed_s, eta_s);
-  const std::string cap_sub = std::format("高斯 {} / 上限 {}",
-                                          theme::formatCount(st.splat_count),
-                                          theme::formatCount(ctx.session.config().max_cap));
-  perfCard("##PerfTime", "已运行 / 预计剩余", time_val, theme::colors::kTextPrimary, cap_sub);
+    if (show_training_profiler) {
+      telemetry::StepTimingInput tin{};
+      tin.gpu_valid = ps.gpu_timing.valid;
+      tin.raster_fwd_ms = ps.gpu_timing.raster_fwd_ms;
+      tin.app_fwd_ms = ps.gpu_timing.app_fwd_ms;
+      tin.losses_ms = ps.gpu_timing.losses_ms;
+      tin.app_bwd_ms = ps.gpu_timing.app_bwd_ms;
+      tin.raster_bwd_ms = ps.gpu_timing.raster_bwd_ms;
+      tin.opt_reg_ms = ps.gpu_timing.opt_reg_ms;
+      tin.gpu_step_total_ms = ps.gpu_timing.gpu_step_total_ms;
+      tin.mrnf_amortized_ms = ps.gpu_timing.mrnf_amortized_ms;
+      tin.morton_amortized_ms = ps.gpu_timing.morton_amortized_ms;
+      tin.prefetch_wait_ms = ps.prefetch_wait_ms;
+      tin.wall_step_ms = (ps.wall_step_ms > 0.0)
+                             ? ps.wall_step_ms
+                             : (timing.effective_ips > 0.01 ? (1000.0 / timing.effective_ips) : 0.0);
+      const telemetry::StepTimingSummary ts = telemetry::buildStepTimingSummary(tin);
+
+      ImGui::TextColored(theme::colors::kTextSecondary, "训练耗时剖析");
+      {
+        std::string hdr_r;
+        if (timing.effective_ips > 0.01) {
+          const double step_ms = (ts.total_ms > 0.01) ? ts.total_ms : (1000.0 / timing.effective_ips);
+          hdr_r = std::format("{:.1f} it/s · {:.1f} ms/it", timing.effective_ips, step_ms);
+        } else if (ts.valid) {
+          hdr_r = std::format("{:.1f} ms/it", ts.total_ms);
+        } else {
+          hdr_r = "采样中...";
+        }
+        if (ctx.fonts.mono) ImGui::PushFont(ctx.fonts.mono, theme::kFontSizeSmall);
+        else ImGui::PushFont(nullptr, theme::kFontSizeSmall);
+        const float rw = ImGui::CalcTextSize(hdr_r.c_str()).x;
+        ImGui::SameLine(std::max(ImGui::GetCursorPosX() + 6.0f * dpi,
+                                 ImGui::GetWindowContentRegionMax().x - rw));
+        ImGui::TextColored(theme::colors::kAccent, "%s", hdr_r.c_str());
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+          std::string tip = timing.avg_ips > 0.01
+                                ? std::format("本轮均值 {:.1f} it/s", timing.avg_ips)
+                                : "训练步速统计";
+          if (ps.gpu_timing.valid) {
+            tip += std::format("\nGPU 核心步耗时: {:.2f} ms (采样 Iter {}, 共 {} 次)",
+                               ps.gpu_timing.gpu_step_total_ms,
+                               ps.gpu_timing.sample_iter, ps.gpu_timing.sample_count);
+          }
+          if (ps.prefetcher_ram_cache_bytes > 0) {
+            tip += std::format("\nRAM JPEG/监督缓存: {}",
+                               formatBytesCompact(ps.prefetcher_ram_cache_bytes));
+          }
+          ImGui::SetTooltip("%s", tip.c_str());
+        }
+        ImGui::PopFont();
+      }
+
+      ImGui::Dummy(ImVec2(0.0f, sec_gap * 0.5f));
+
+      const std::array<ImVec4, 8> stage_cols = {{
+          theme::colors::kInfo,
+          theme::colors::kAccent,
+          theme::colors::kSeriesViolet,
+          theme::colors::kSuccess,
+          col_gold,
+          col_coral,
+          col_steel,
+          col_slate,
+      }};
+      std::array<BarSegment, 8> timing_segs{};
+      for (size_t i = 0; i < 8; ++i) {
+        timing_segs[i] = BarSegment{ts.stages[i].name, ts.stages[i].ms, stage_cols[i]};
+      }
+      if (drawStackedBar("##TimingBar", ImGui::GetContentRegionAvail().x, bar_h,
+                         timing_segs, ts.valid ? ts.total_ms : 1.0, dpi) && ts.valid) {
+        std::string tip = std::format("单步耗时剖析 (总计 {:.2f} ms · GPU {:.2f} ms)",
+                                      ts.total_ms, ts.gpu_total_ms);
+        for (size_t i = 0; i < 8; ++i) {
+          tip += std::format("\n  {} : {:.2f} ms ({:.1f}%){}",
+                             ts.stages[i].name, ts.stages[i].ms, ts.stages[i].pct,
+                             ts.stages[i].is_bottleneck ? "  [瓶颈]" : "");
+        }
+        if (ps.gpu_timing.mrnf_count > 0 || ps.gpu_timing.morton_count > 0) {
+          tip += std::format("\nMRNF 末次 {:.1f} ms (×{}) · Morton 末次 {:.1f} ms (×{})",
+                             ps.gpu_timing.last_mrnf_ms, ps.gpu_timing.mrnf_count,
+                             ps.gpu_timing.last_morton_ms, ps.gpu_timing.morton_count);
+        }
+        ImGui::SetTooltip("%s", tip.c_str());
+      }
+
+      ImGui::Dummy(ImVec2(0.0f, sec_gap));
+
+      const std::string mrnf_tip = (ps.gpu_timing.mrnf_count > 0 || ps.gpu_timing.morton_count > 0)
+                                       ? std::format("MRNF 末次 {:.1f} ms (共 {} 次, 均摊 {:.2f} ms/it)\n"
+                                                     "Morton 末次 {:.1f} ms (共 {} 次, 均摊 {:.2f} ms/it)",
+                                                     ps.gpu_timing.last_mrnf_ms, ps.gpu_timing.mrnf_count,
+                                                     ps.gpu_timing.mrnf_amortized_ms,
+                                                     ps.gpu_timing.last_morton_ms, ps.gpu_timing.morton_count,
+                                                     ps.gpu_timing.morton_amortized_ms)
+                                       : std::string("MRNF 致密化与 Morton 重排均摊至每步的耗时");
+
+      ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, ImVec2(6.0f * dpi, (compact_h ? 1.0f : 2.0f) * dpi));
+      if (ImGui::BeginTable("##TimingBreakdownTbl", 2, ImGuiTableFlags_SizingStretchSame)) {
+        auto fmtStage = [&](size_t idx) -> std::string {
+          if (!ts.valid) return "—";
+          return std::format("{:.1f}ms ({:.0f}%)", ts.stages[idx].ms, ts.stages[idx].pct);
+        };
+        auto stageRow = [&](size_t a, const char* tip_a, size_t b, const char* tip_b) {
+          ImGui::TableNextRow();
+          ImGui::TableSetColumnIndex(0);
+          drawLegendCell(ts.stages[a].name, fmtStage(a), stage_cols[a], ts.stages[a].is_bottleneck, tip_a);
+          ImGui::TableSetColumnIndex(1);
+          drawLegendCell(ts.stages[b].name, fmtStage(b), stage_cols[b], ts.stages[b].is_bottleneck, tip_b);
+        };
+        stageRow(0, "3DGUT 光栅化前向渲染 (CUDA)", 1, "3DGUT 光栅化反向传播梯度 (CUDA)");
+        stageRow(2, "光度(L1/SSIM/Sobel) + 几何(深度/法向/畸变)损失",
+                 3, "物理外观链(光栅网格/双边网格/眩光/曝光)前+反向");
+        stageRow(4, "GrazingSurfelPrior 正则 + JointAdam + Skybox 更新",
+                 5, mrnf_tip.c_str());
+        stageRow(6, "等待后台 JPEG 解码与监督数据预取 (next_frame)",
+                 7, "CPU 调度、快照拷贝及 3D 视口 GPU 争抢开销");
+        ImGui::EndTable();
+      }
+      ImGui::PopStyleVar();
+
+      // Bottom viewport & runtime summary strip
+      if (ImGui::GetContentRegionAvail().y >= ImGui::GetTextLineHeight() + 3.0f * dpi) {
+        ImGui::Dummy(ImVec2(0.0f, compact_h ? 1.0f * dpi : 3.0f * dpi));
+        const ImVec2 lp = ImGui::GetCursorScreenPos();
+        ImGui::GetWindowDrawList()->AddLine(
+            lp, ImVec2(lp.x + ImGui::GetContentRegionAvail().x, lp.y),
+            theme::colors::u32(theme::colors::kBorderSubtle), 1.0f);
+        ImGui::Dummy(ImVec2(0.0f, compact_h ? 2.0f * dpi : 3.0f * dpi));
+
+        const std::string vp_s = (ctx.last_render_w > 0)
+                                     ? std::format("视口 {:.1f}ms ({:.0f} FPS) {}×{}",
+                                                   ctx.last_render_ms, render_fps,
+                                                   ctx.last_render_w, ctx.last_render_h)
+                                     : "视口未渲染";
+        const std::string elapsed_s =
+            (st.elapsed_seconds > 0.0 || st.iteration > 0 || st.state == app::SessionState::Training)
+                ? formatDuration(st.elapsed_seconds)
+                : "—";
+        const std::string eta_s = timing.eta_seconds.has_value() ? formatDuration(*timing.eta_seconds) : "—";
+        const std::string run_s = std::format("{} / 剩 {} · {:.2f}M/{:.2f}M",
+                                              elapsed_s, eta_s,
+                                              static_cast<double>(st.splat_count) * 1e-6,
+                                              static_cast<double>(ctx.session.config().max_cap) * 1e-6);
+
+        if (ctx.fonts.mono) ImGui::PushFont(ctx.fonts.mono, theme::kFontSizeSmall);
+        else ImGui::PushFont(nullptr, theme::kFontSizeSmall);
+        const float run_w = ImGui::CalcTextSize(run_s.c_str()).x;
+        const float vp_avail = std::max(60.0f * dpi, ImGui::GetContentRegionAvail().x - run_w - 10.0f * dpi);
+        const std::string elided_vp = truncateUtf8ToWidth(vp_s, vp_avail);
+        ImGui::TextColored(theme::colors::kInfo, "%s", elided_vp.c_str());
+        if (ImGui::GetContentRegionAvail().x > run_w + 6.0f * dpi) {
+          ImGui::SameLine(std::max(ImGui::GetCursorPosX() + 6.0f * dpi,
+                                   ImGui::GetWindowContentRegionMax().x - run_w));
+          ImGui::TextColored(theme::colors::kTextMuted, "%s", run_s.c_str());
+        }
+        ImGui::PopFont();
+      }
+    } else {
+      // Idle dataset or standalone model: highlight 3D Viewport Render Performance
+      ImGui::TextColored(theme::colors::kTextSecondary, "3D 视口渲染与模型概览");
+      ImGui::Dummy(ImVec2(0.0f, sec_gap));
+
+      const std::string ren_val = (ctx.last_render_w > 0)
+                                      ? std::format("{:.1f} ms  ·  {:.0f} FPS", ctx.last_render_ms, render_fps)
+                                      : "视口待渲染";
+      if (ctx.fonts.mono) ImGui::PushFont(ctx.fonts.mono, compact_h ? 15.5f : 17.5f);
+      ImGui::TextColored(theme::colors::kInfo, "%s", ren_val.c_str());
+      if (ctx.fonts.mono) ImGui::PopFont();
+
+      ImGui::Dummy(ImVec2(0.0f, sec_gap * 0.5f));
+      const std::string vp_meta = (ctx.last_render_w > 0)
+                                      ? std::format("分辨率 {}×{} · {} · {} · {}",
+                                                    ctx.last_render_w, ctx.last_render_h,
+                                                    ctx.render_settings.mip_filter ? "3DGUT Mip" : "No Mip",
+                                                    ctx.render_settings.tile_ray_sort ? "RaySort" : "No Sort",
+                                                    ctx.render_settings.enable_sb ? "SB 开" : "纯漫反射")
+                                      : "暂无视口帧统计";
+      ImGui::TextColored(theme::colors::kTextSecondary, "%s",
+                         truncateUtf8ToWidth(vp_meta, ImGui::GetContentRegionAvail().x).c_str());
+
+      const std::string mdl_meta =
+          ctx.isDatasetScene()
+              ? std::format("初始点云 {} · 上限 {} · 开始训练后显示单步 GPU/CPU 阶段耗时剖析",
+                            theme::formatCount(st.splat_count),
+                            theme::formatCount(ctx.session.config().max_cap))
+              : std::format("当前高斯 {} · 独立模型审片模式", theme::formatCount(st.splat_count));
+      ImGui::TextColored(theme::colors::kTextMuted, "%s",
+                         truncateUtf8ToWidth(mdl_meta, ImGui::GetContentRegionAvail().x).c_str());
+    }
+    ImGui::PopFont();
+  }
+  ImGui::EndChild();
+  ImGui::PopStyleVar(2);
+  ImGui::PopStyleColor();
 }
 
 void drawLogsTab(GuiAppContext& ctx, float dpi) {
@@ -1265,8 +1668,13 @@ void draw_telemetry_dock(
 
   if (cur_dock_h <= 2.0f * dpi) return;
 
+  const bool has_scene = ctx.hasLoadedScene();
   const bool is_ds = ctx.isDatasetScene();
-  int shown_tab = is_ds ? std::clamp(ctx.bottom_dock_tab, 0, 2) : 2;
+  const bool tab_enabled[3] = {is_ds, has_scene, true};
+  int shown_tab = std::clamp(ctx.bottom_dock_tab, 0, 2);
+  if (!tab_enabled[shown_tab]) {
+    shown_tab = has_scene ? 1 : 2;
+  }
 
   ImGui::SetNextWindowPos(ImVec2(vp->Pos.x, dock_y));
   ImGui::SetNextWindowSize(ImVec2(vp->Size.x, target_dock_h));
@@ -1279,17 +1687,14 @@ void draw_telemetry_dock(
                    ImGuiWindowFlags_NoScrollbar);
   {
     constexpr const char* kTabs[] = {"多维训练曲线", "硬件与渲染性能", "实时日志"};
-    const bool tab_enabled[3] = {is_ds, is_ds, true};
     constexpr const char* kDisabledTips[3] = {
         "打开数据集后可查看训练曲线",
-        "打开数据集后可查看训练性能遥测",
+        "加载场景或模型后可查看显存与视口性能",
         nullptr,
     };
     const float tab_h = ImGui::GetFrameHeight() * 0.88f;
     if (theme::segmentedToggle("##DockTabs", kTabs, 3, &shown_tab, tab_h, tab_enabled, kDisabledTips)) {
-      if (is_ds) {
-        ctx.bottom_dock_tab = shown_tab;
-      }
+      ctx.bottom_dock_tab = shown_tab;
     }
 
     if (shown_tab != 2 && (ctx.has_unread_err || ctx.has_unread_warn)) {
@@ -1330,7 +1735,8 @@ void draw_telemetry_dock(
   ImGui::PopStyleColor();
 
   // Resizable top edge splitter
-  if (ctx.bottom_dock_open && !ctx.zen_mode && (is_ds || ctx.bottom_dock_tab == 2)) {
+  if (ctx.bottom_dock_open && !ctx.zen_mode &&
+      (is_ds || ctx.bottom_dock_tab == 2 || (has_scene && ctx.bottom_dock_tab == 1))) {
     const float split_h = 6.0f * dpi;
     ImGui::SetNextWindowPos(ImVec2(vp->Pos.x, dock_y - split_h * 0.5f));
     ImGui::SetNextWindowSize(ImVec2(vp->Size.x, split_h));
