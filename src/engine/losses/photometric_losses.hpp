@@ -74,6 +74,11 @@ class PhotometricLossRunner {
 
   const float* roi_weights_dev() const { return roi_weights_.data(); }
   const float* valid_count_dev() const { return valid_count_dev_.data(); }
+  size_t gpu_memory_bytes() const noexcept {
+    return roi_weights_.capacity_bytes() + solid_hole_map_.capacity_bytes() +
+           ssim_scratch_.capacity_bytes() + valid_count_dev_.capacity_bytes() +
+           scalar_accum_.capacity_bytes();
+  }
 
  private:
   GpuBuffer<float> roi_weights_;

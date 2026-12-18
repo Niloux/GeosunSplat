@@ -374,6 +374,12 @@ struct FramePrefetcher::Impl {
     bool ok = false;
     std::string error;
 
+    size_t gpu_bytes() const noexcept {
+      return d_mask_packed.capacity_bytes() + d_mask_band.capacity_bytes() +
+             d_depth_u16.capacity_bytes() + d_normal_oct16.capacity_bytes() +
+             d_image.rgb_chw.capacity_bytes() + decode_ctx.scratch_u8.capacity_bytes();
+    }
+
     void init_cuda(NvJpegDecoder& dec) {
       if (stream == nullptr) {
         GSPLAT_CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
@@ -435,6 +441,8 @@ struct FramePrefetcher::Impl {
   RingSlot eval_slot;
   cudaStream_t eval_consumer_stream = nullptr;
   bool eval_slot_in_use = false;
+  std::atomic<size_t> ring_gpu_bytes{0};
+  std::atomic<size_t> eval_slot_gpu_bytes{0};
 
   // Bounded RAM JPEG & decoded supervision pack cache.
   std::mutex cache_mutex;
@@ -501,11 +509,19 @@ struct FramePrefetcher::Impl {
     }
     eval_consumer_stream = nullptr;
     eval_slot.destroy_cuda(eval_decoder);
+    eval_slot.d_mask_packed.free();
+    eval_slot.d_mask_band.free();
+    eval_slot.d_depth_u16.free();
+    eval_slot.d_normal_oct16.free();
+    eval_slot.d_image.rgb_chw.free();
+    eval_slot.decode_ctx.scratch_u8.free();
+    eval_slot_gpu_bytes.store(0, std::memory_order_relaxed);
 
     for (auto& slot : ring) {
       slot.destroy_cuda(prefetch_decoder);
     }
     ring.clear();
+    ring_gpu_bytes.store(0, std::memory_order_relaxed);
     pack_file.close();
     {
       std::lock_guard<std::mutex> lk(cache_mutex);
@@ -747,6 +763,13 @@ struct FramePrefetcher::Impl {
       queue_cv.notify_all();
 
       enqueue_slot_upload(ring[slot_idx], prefetch_decoder, item);
+      {
+        size_t total_ring = 0;
+        for (const auto& s : ring) {
+          total_ring += s.gpu_bytes();
+        }
+        ring_gpu_bytes.store(total_ring, std::memory_order_relaxed);
+      }
 
       {
         std::lock_guard<std::mutex> lk(queue_mutex);
@@ -910,6 +933,7 @@ bool FramePrefetcher::fetch_frame(uint32_t frame_index,
   std::vector<uint8_t> scratch;
   impl_->prepare_cpu_item(frame_index, item, scratch);
   impl_->enqueue_slot_upload(impl_->eval_slot, impl_->eval_decoder, item);
+  impl_->eval_slot_gpu_bytes.store(impl_->eval_slot.gpu_bytes(), std::memory_order_relaxed);
   if (!impl_->eval_slot.ok) {
     out_error = impl_->eval_slot.error;
     return false;
@@ -930,6 +954,11 @@ size_t FramePrefetcher::frame_count() const noexcept { return impl_->frames.size
 
 size_t FramePrefetcher::cached_jpeg_bytes() const noexcept {
   return impl_->cached_bytes.load();
+}
+
+size_t FramePrefetcher::gpu_memory_bytes() const noexcept {
+  return impl_->ring_gpu_bytes.load(std::memory_order_relaxed) +
+         impl_->eval_slot_gpu_bytes.load(std::memory_order_relaxed);
 }
 
 }  // namespace geosun::splat

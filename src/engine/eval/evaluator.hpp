@@ -161,6 +161,13 @@ class DiffuseEvaluator {
 
   bool has_perceptual_weights() const noexcept { return perceptual_.is_preflighted(); }
   void release_perceptual_gpu() noexcept { perceptual_.release_gpu(); }
+  size_t gpu_memory_bytes() const noexcept {
+    return render_rgb_.capacity_bytes() + corrected_rgb_.capacity_bytes() +
+           render_alpha_.capacity_bytes() + render_expected_depth_.capacity_bytes() +
+           render_median_depth_.capacity_bytes() + bg_rgb_.capacity_bytes() +
+           metric_accum_.capacity_bytes() + geom_accum_.capacity_bytes() +
+           perceptual_.gpu_weight_bytes();
+  }
 
   bool evaluate_view_checked(const CameraFrameMeta& meta,
                              const FrameBatchGpu& batch,

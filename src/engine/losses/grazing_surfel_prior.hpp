@@ -164,6 +164,13 @@ class GrazingSurfelPrior {
   size_t num_surfels() const noexcept { return num_surfels_; }
   float voxel_size() const noexcept { return voxel_size_; }
   bool has_observability() const noexcept { return obs_updates_ > 0; }
+  size_t gpu_memory_bytes() const noexcept {
+    return table_keys_.capacity_bytes() + table_vals_.capacity_bytes() +
+           centroids_.capacity_bytes() + normals_.capacity_bytes() +
+           live_counts_.capacity_bytes() + fov_hits_.capacity_bytes() +
+           free_rejects_.capacity_bytes() + max_cos_inc_.capacity_bytes() +
+           scalar_accum_.capacity_bytes();
+  }
 
  private:
   size_t num_surfels_ = 0;

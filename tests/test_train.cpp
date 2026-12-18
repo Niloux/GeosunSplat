@@ -7149,5 +7149,128 @@ TEST(GrazingSurfelPriorTest, SkyNullspaceShieldsAboveHorizonLasPlaneWithoutCropb
   EXPECT_GT(h_vop[1], 1e-4f);
 }
 
+TEST(GpuBufferTelemetryTest, CapacityBytesTracksAllocationNotLogicalSize) {
+  GpuBuffer<float> buf;
+  EXPECT_EQ(buf.capacity_bytes(), 0u);
+  buf.reserve(128);
+  buf.resize(16);
+  EXPECT_EQ(buf.bytes(), 16u * sizeof(float));
+  EXPECT_EQ(buf.capacity_bytes(), 128u * sizeof(float));
+  buf.clear();
+  EXPECT_EQ(buf.bytes(), 0u);
+  EXPECT_EQ(buf.capacity_bytes(), 128u * sizeof(float));
+  buf.free();
+  EXPECT_EQ(buf.capacity_bytes(), 0u);
+
+  PinnedBuffer<uint16_t> pinned;
+  EXPECT_EQ(pinned.capacity_bytes(), 0u);
+  pinned.reserve(64);
+  pinned.resize(8);
+  EXPECT_EQ(pinned.bytes(), 8u * sizeof(uint16_t));
+  EXPECT_EQ(pinned.capacity_bytes(), 64u * sizeof(uint16_t));
+  pinned.free();
+  EXPECT_EQ(pinned.capacity_bytes(), 0u);
+}
+
+TEST(TrainerTelemetryTest, MemoryBreakdownAndNonBlockingStepTiming) {
+  constexpr int W = 32;
+  constexpr int H = 32;
+
+  CameraFrameMeta cam{};
+  cam.uid = 1;
+  cam.image_id = 1;
+  cam.camera_id = 1;
+  cam.model_id = 1;  // Pinhole
+  cam.width = W;
+  cam.height = H;
+  cam.fx = 40.0f;
+  cam.fy = 40.0f;
+  cam.cx = 16.0f;
+  cam.cy = 16.0f;
+  cam.R_w2c[0] = 1.0f;
+  cam.R_w2c[4] = 1.0f;
+  cam.R_w2c[8] = 1.0f;
+  cam.t_w2c[0] = 0.0f;
+  cam.t_w2c[1] = 0.0f;
+  cam.t_w2c[2] = 0.0f;
+  cam.image_path = "frame_0000.jpg";
+
+  std::vector<float> xyz;
+  std::vector<uint8_t> rgb;
+  for (int iy = 0; iy < 8; ++iy) {
+    for (int ix = 0; ix < 8; ++ix) {
+      xyz.push_back(-0.4f + 0.11f * float(ix));
+      xyz.push_back(-0.4f + 0.11f * float(iy));
+      xyz.push_back(2.5f + 0.02f * float((ix + iy) % 4));
+      rgb.push_back(uint8_t(60 + ix * 20));
+      rgb.push_back(uint8_t(80 + iy * 18));
+      rgb.push_back(uint8_t(120));
+    }
+  }
+
+  GaussianModel init_model;
+  init_model.init_from_points(xyz, rgb, /*sb_lobes_per_splat=*/2, /*init_opacity=*/0.5f);
+
+  TrainConfig cfg{};
+  cfg.iterations = 15;
+  cfg.max_cap = 1000;
+  cfg.refine_every = 5;
+  cfg.stop_refine = 15;
+  cfg.grow_until_iter = 15;
+  cfg.morton_reorder_interval = 10;
+  cfg.use_mask = false;
+  cfg.use_depth_loss = false;
+  cfg.use_normal_loss = false;
+  cfg.use_skybox = false;
+  cfg.crop_to_cropbox = false;
+
+  OrientedCropBox cropbox{};
+  cropbox.enabled = false;
+
+  Trainer trainer;
+  auto init_st = trainer.init(cfg, cropbox, {cam}, std::move(init_model), /*locked_closed_black=*/true);
+  ASSERT_TRUE(init_st.has_value()) << init_st.error();
+  EXPECT_FALSE(trainer.is_roi_cropped());
+  EXPECT_FALSE(trainer.has_perceptual_weights());
+
+  GpuBuffer<float> d_rgb;
+  d_rgb.upload(std::vector<float>(size_t(3 * W * H), 0.5f));
+  FrameBatchGpu batch{};
+  batch.uid = 1;
+  batch.camera_id = 1;
+  batch.width = W;
+  batch.height = H;
+  batch.rgb_chw = d_rgb.data();
+
+  for (int it = 0; it < cfg.iterations; ++it) {
+    auto res = trainer.step_frame(it, 0u, batch);
+    ASSERT_TRUE(res.has_value()) << "iter=" << it << " err=" << res.error();
+  }
+  trainer.flush_pending_profile();
+
+  const TrainerMemoryBreakdown mem = trainer.memory_breakdown();
+  EXPECT_GT(mem.model_bytes, 0u);
+  EXPECT_GT(mem.optimizer_bytes, 0u);
+  EXPECT_GT(mem.grad_density_bytes, 0u);
+  EXPECT_GT(mem.frame_app_bytes, 0u);
+  EXPECT_GT(mem.splat_count, 0);
+  EXPECT_GE(mem.splat_capacity, mem.splat_count);
+
+  const StepTimingBreakdown timing = trainer.step_timing();
+  EXPECT_TRUE(timing.valid);
+  EXPECT_GE(timing.sample_count, 1);
+  EXPECT_GT(timing.gpu_step_total_ms, 0.0f);
+  EXPECT_TRUE(std::isfinite(timing.raster_fwd_ms) && timing.raster_fwd_ms >= 0.0f);
+  EXPECT_TRUE(std::isfinite(timing.app_fwd_ms) && timing.app_fwd_ms >= 0.0f);
+  EXPECT_TRUE(std::isfinite(timing.losses_ms) && timing.losses_ms >= 0.0f);
+  EXPECT_TRUE(std::isfinite(timing.app_bwd_ms) && timing.app_bwd_ms >= 0.0f);
+  EXPECT_TRUE(std::isfinite(timing.raster_bwd_ms) && timing.raster_bwd_ms >= 0.0f);
+  EXPECT_TRUE(std::isfinite(timing.opt_reg_ms) && timing.opt_reg_ms >= 0.0f);
+  EXPECT_GE(timing.mrnf_count, 1);
+  EXPECT_TRUE(std::isfinite(timing.last_mrnf_ms) && timing.last_mrnf_ms >= 0.0f);
+  EXPECT_GE(timing.morton_count, 1);
+  EXPECT_TRUE(std::isfinite(timing.last_morton_ms) && timing.last_morton_ms >= 0.0f);
+}
+
 }  // namespace
 }  // namespace geosun::splat

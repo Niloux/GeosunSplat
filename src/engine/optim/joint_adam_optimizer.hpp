@@ -107,6 +107,12 @@ class JointAdamOptimizer {
 
   int capacity() const noexcept { return capacity_; }
   int num_sb_lobes() const noexcept { return num_sb_lobes_; }
+  size_t gpu_memory_bytes() const noexcept {
+    return splat_steps_.capacity_bytes() + m_means_.gpu_memory_bytes() +
+           m_quats_.gpu_memory_bytes() + m_scales_.gpu_memory_bytes() +
+           m_opac_.gpu_memory_bytes() + m_sh0_.gpu_memory_bytes() +
+           m_sb_.gpu_memory_bytes();
+  }
 
   void download_steps(std::vector<uint32_t>& out, int count, cudaStream_t stream = nullptr) const;
   void export_state(int count, OptimizerStateSnapshot& out, cudaStream_t stream = nullptr) const;
@@ -117,6 +123,10 @@ class JointAdamOptimizer {
     int dim = 0;
     GpuBuffer<float> m;
     GpuBuffer<float> v;
+
+    size_t gpu_memory_bytes() const noexcept {
+      return m.capacity_bytes() + v.capacity_bytes();
+    }
 
     void resize_and_zero_tail(int old_cap, int new_cap, int d, cudaStream_t stream);
     void zero(cudaStream_t stream);

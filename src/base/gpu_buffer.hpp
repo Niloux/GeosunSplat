@@ -41,6 +41,7 @@ class GpuBuffer {
   size_t size() const noexcept { return size_; }
   size_t capacity() const noexcept { return capacity_; }
   size_t bytes() const noexcept { return size_ * sizeof(T); }
+  size_t capacity_bytes() const noexcept { return capacity_ * sizeof(T); }
   bool empty() const noexcept { return size_ == 0; }
 
   void reserve(size_t cap, cudaStream_t stream = nullptr) {
@@ -171,6 +172,7 @@ class PinnedBuffer {
   size_t size() const noexcept { return size_; }
   size_t capacity() const noexcept { return capacity_; }
   size_t bytes() const noexcept { return size_ * sizeof(T); }
+  size_t capacity_bytes() const noexcept { return capacity_ * sizeof(T); }
   bool empty() const noexcept { return size_ == 0; }
 
   std::span<T> span() noexcept { return {ptr_, size_}; }

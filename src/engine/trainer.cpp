@@ -291,8 +291,25 @@ Status Trainer::init(
     GSPLAT_CUDA_CHECK(cudaEventCreate(&ev_app_bwd_));
     GSPLAT_CUDA_CHECK(cudaEventCreate(&ev_raster_bwd_));
     GSPLAT_CUDA_CHECK(cudaEventCreate(&ev_opt_reg_));
+    GSPLAT_CUDA_CHECK(cudaEventCreate(&ev_mrnf_start_));
+    GSPLAT_CUDA_CHECK(cudaEventCreate(&ev_mrnf_end_));
+    GSPLAT_CUDA_CHECK(cudaEventCreate(&ev_morton_start_));
+    GSPLAT_CUDA_CHECK(cudaEventCreate(&ev_morton_end_));
     events_ready_ = true;
   }
+  profile_in_flight_ = false;
+  profile_iter_ = -1;
+  profile_splats_ = 0;
+  profile_log_info_ = false;
+  mrnf_timing_in_flight_ = false;
+  mrnf_timing_iter_ = -1;
+  morton_timing_in_flight_ = false;
+  roi_cropped_.store(false, std::memory_order_release);
+  {
+    std::lock_guard<std::mutex> tlk(telemetry_mutex_);
+    step_timing_ = StepTimingBreakdown{};
+  }
+  update_memory_breakdown();
   record_params_ready(active_stream);
   viewer_waiters_.store(0u, std::memory_order_release);
   return {};
@@ -346,6 +363,10 @@ Trainer::~Trainer() {
     if (ev_app_bwd_) cudaEventDestroy(ev_app_bwd_);
     if (ev_raster_bwd_) cudaEventDestroy(ev_raster_bwd_);
     if (ev_opt_reg_) cudaEventDestroy(ev_opt_reg_);
+    if (ev_mrnf_start_) cudaEventDestroy(ev_mrnf_start_);
+    if (ev_mrnf_end_) cudaEventDestroy(ev_mrnf_end_);
+    if (ev_morton_start_) cudaEventDestroy(ev_morton_start_);
+    if (ev_morton_end_) cudaEventDestroy(ev_morton_end_);
     events_ready_ = false;
   }
   if (train_stream_ != nullptr) {
@@ -538,23 +559,208 @@ void Trainer::free_snapshot_slot_buffers(ViewerSnapshotSlot& slot) noexcept {
 }
 
 void Trainer::release_viewer_snapshot_buffers() {
-  std::unique_lock<std::mutex> lk(snapshot_mutex_);
-  snapshot_requested_.store(false, std::memory_order_release);
-  snapshot_write_in_flight_.store(false, std::memory_order_release);
-  snapshot_available_.store(false, std::memory_order_release);
-  snapshot_front_iter_.store(-1, std::memory_order_release);
-  snapshot_front_idx_ = -1;
-  snapshot_write_idx_ = -1;
-  snapshot_read_cv_.wait(lk, [&]() { return snapshot_active_read_idx_ < 0; });
-  for (auto& slot : snapshot_slots_) {
-    if (slot.write_in_flight && slot.write_done != nullptr) {
-      (void)cudaEventSynchronize(slot.write_done);
+  {
+    std::unique_lock<std::mutex> lk(snapshot_mutex_);
+    snapshot_requested_.store(false, std::memory_order_release);
+    snapshot_write_in_flight_.store(false, std::memory_order_release);
+    snapshot_available_.store(false, std::memory_order_release);
+    snapshot_front_iter_.store(-1, std::memory_order_release);
+    snapshot_front_idx_ = -1;
+    snapshot_write_idx_ = -1;
+    snapshot_read_cv_.wait(lk, [&]() { return snapshot_active_read_idx_ < 0; });
+    for (auto& slot : snapshot_slots_) {
+      if (slot.write_in_flight && slot.write_done != nullptr) {
+        (void)cudaEventSynchronize(slot.write_done);
+      }
+      if (slot.read_recorded && slot.read_done != nullptr) {
+        (void)cudaEventSynchronize(slot.read_done);
+      }
+      free_snapshot_slot_buffers(slot);
     }
-    if (slot.read_recorded && slot.read_done != nullptr) {
-      (void)cudaEventSynchronize(slot.read_done);
-    }
-    free_snapshot_slot_buffers(slot);
+    snapshot_gpu_bytes_.store(0, std::memory_order_relaxed);
   }
+  update_memory_breakdown();
+}
+
+size_t Trainer::compute_snapshot_gpu_bytes_locked() const noexcept {
+  size_t total = 0;
+  for (const auto& slot : snapshot_slots_) {
+    total += slot.snap.model.gpu_memory_bytes() + slot.snap.skybox.gpu_memory_bytes();
+  }
+  return total;
+}
+
+TrainerMemoryBreakdown Trainer::memory_breakdown() const noexcept {
+  std::lock_guard<std::mutex> lk(telemetry_mutex_);
+  TrainerMemoryBreakdown out = mem_breakdown_;
+  out.snapshot_bytes = snapshot_gpu_bytes_.load(std::memory_order_relaxed);
+  return out;
+}
+
+StepTimingBreakdown Trainer::step_timing() const noexcept {
+  std::lock_guard<std::mutex> lk(telemetry_mutex_);
+  return step_timing_;
+}
+
+void Trainer::update_memory_breakdown() {
+  TrainerMemoryBreakdown b{};
+  b.model_bytes = model_.gpu_memory_bytes() + skybox_.gpu_memory_bytes();
+  b.optimizer_bytes = optimizer_.gpu_memory_bytes();
+  b.grad_density_bytes =
+      v_means_.capacity_bytes() + v_quats_.capacity_bytes() +
+      v_log_scales_.capacity_bytes() + v_logit_opacities_.capacity_bytes() +
+      v_sh0_.capacity_bytes() + v_sb_lobes_.capacity_bytes() +
+      max_screen_share_accum_.capacity_bytes() + frame_screen_share_.capacity_bytes() +
+      blend_peak_accum_.capacity_bytes() + rendered_count_accum_.capacity_bytes() +
+      splat_error_accum_.capacity_bytes() + error_view_count_accum_.capacity_bytes() +
+      marginal_sens_accum_.capacity_bytes() + sens_view_count_accum_.capacity_bytes() +
+      transition_weight_accum_.capacity_bytes() + transition_total_weight_accum_.capacity_bytes() +
+      splat_weight_accum_.capacity_bytes() + frame_blend_weight_.capacity_bytes() +
+      frame_splat_error_.capacity_bytes() + frame_marginal_sens_.capacity_bytes() +
+      frame_transition_weight_.capacity_bytes() + frame_fg_weight_.capacity_bytes() +
+      behind_distrust_accum_.capacity_bytes() + front_confirm_accum_.capacity_bytes() +
+      behind_distrust_.capacity_bytes() + in_roi_mask_.capacity_bytes() +
+      splat_touched_.capacity_bytes() + mrnf_reset_slots_.capacity_bytes() +
+      mrnf_new_to_old_.capacity_bytes() +
+      mrnf_.gpu_memory_bytes() + surfel_prior_.gpu_memory_bytes();
+  b.arena_mapped_bytes = arena_.mapped_bytes();
+  b.arena_peak_bytes = arena_.peak_used_bytes();
+  b.frame_app_bytes =
+      raw_rgb_.capacity_bytes() + corrected_rgb_.capacity_bytes() +
+      alpha_.capacity_bytes() + expected_depth_.capacity_bytes() +
+      median_depth_.capacity_bytes() + depth_m2_.capacity_bytes() +
+      normal_cam_.capacity_bytes() + bg_rgb_.capacity_bytes() +
+      v_corrected_rgb_.capacity_bytes() + v_spatially_lit_rgb_.capacity_bytes() +
+      v_raw_rgb_.capacity_bytes() + v_alpha_.capacity_bytes() +
+      v_expected_depth_coupled_.capacity_bytes() + v_expected_depth_value_only_.capacity_bytes() +
+      v_median_depth_.capacity_bytes() + v_depth_m2_.capacity_bytes() +
+      v_normal_cam_value_only_.capacity_bytes() + v_bg_rgb_.capacity_bytes() +
+      pixel_error_map_.capacity_bytes() + behind_surface_limit_.capacity_bytes() +
+      free_space_limit_.capacity_bytes() + free_space_weight_.capacity_bytes() +
+      behind_surface_weight_.capacity_bytes() + prior_surface_depth_.capacity_bytes() +
+      appearance_.gpu_memory_bytes() + photo_loss_.gpu_memory_bytes() +
+      geom_loss_.gpu_memory_bytes() + evaluator_.gpu_memory_bytes();
+  b.snapshot_bytes = snapshot_gpu_bytes_.load(std::memory_order_relaxed);
+  b.splat_count = static_cast<int64_t>(model_.count());
+  b.splat_capacity = static_cast<int64_t>(model_.capacity());
+
+  std::lock_guard<std::mutex> lk(telemetry_mutex_);
+  mem_breakdown_ = b;
+}
+
+void Trainer::poll_pending_profile(bool force_sync, int current_iter) {
+  if (!events_ready_) {
+    return;
+  }
+
+  auto query_ev = [&](cudaEvent_t ev) -> cudaError_t {
+    return force_sync ? cudaEventSynchronize(ev) : cudaEventQuery(ev);
+  };
+
+  if (profile_in_flight_) {
+    const cudaError_t q = query_ev(ev_opt_reg_);
+    if (q == cudaSuccess) {
+      float ms_total = 0.0f, ms_rf = 0.0f, ms_af = 0.0f, ms_l = 0.0f,
+            ms_ab = 0.0f, ms_rb = 0.0f, ms_opt = 0.0f;
+      (void)cudaEventElapsedTime(&ms_total, ev_start_, ev_opt_reg_);
+      (void)cudaEventElapsedTime(&ms_rf, ev_start_, ev_raster_fwd_);
+      (void)cudaEventElapsedTime(&ms_af, ev_raster_fwd_, ev_app_fwd_);
+      (void)cudaEventElapsedTime(&ms_l, ev_app_fwd_, ev_losses_);
+      (void)cudaEventElapsedTime(&ms_ab, ev_losses_, ev_app_bwd_);
+      (void)cudaEventElapsedTime(&ms_rb, ev_app_bwd_, ev_raster_bwd_);
+      (void)cudaEventElapsedTime(&ms_opt, ev_raster_bwd_, ev_opt_reg_);
+      ms_total = std::max(0.0f, ms_total);
+      ms_rf = std::max(0.0f, ms_rf);
+      ms_af = std::max(0.0f, ms_af);
+      ms_l = std::max(0.0f, ms_l);
+      ms_ab = std::max(0.0f, ms_ab);
+      ms_rb = std::max(0.0f, ms_rb);
+      ms_opt = std::max(0.0f, ms_opt);
+
+      if (profile_log_info_) {
+        geosun::splat::log::info(
+            "[Perf iter={}] total={:.2f} ms/it (raster_fwd={:.2f}, app_fwd={:.2f}, "
+            "losses={:.2f}, app_bwd={:.2f}, raster_bwd={:.2f}, opt_reg={:.2f}, splats={})",
+            profile_iter_, ms_total, ms_rf, ms_af, ms_l, ms_ab, ms_rb, ms_opt, profile_splats_);
+      }
+
+      {
+        std::lock_guard<std::mutex> lk(telemetry_mutex_);
+        auto ema = [&](float& dst, float sample) {
+          dst = (step_timing_.sample_count == 0) ? sample : (0.75f * dst + 0.25f * sample);
+        };
+        ema(step_timing_.raster_fwd_ms, ms_rf);
+        ema(step_timing_.app_fwd_ms, ms_af);
+        ema(step_timing_.losses_ms, ms_l);
+        ema(step_timing_.app_bwd_ms, ms_ab);
+        ema(step_timing_.raster_bwd_ms, ms_rb);
+        ema(step_timing_.opt_reg_ms, ms_opt);
+        ema(step_timing_.gpu_step_total_ms, ms_total);
+        step_timing_.valid = true;
+        step_timing_.sample_iter = profile_iter_;
+        ++step_timing_.sample_count;
+      }
+      profile_in_flight_ = false;
+    } else if (q != cudaErrorNotReady) {
+      (void)cudaGetLastError();
+      profile_in_flight_ = false;
+    }
+  }
+
+  if (mrnf_timing_in_flight_) {
+    const cudaError_t q = query_ev(ev_mrnf_end_);
+    if (q == cudaSuccess) {
+      float ms_mrnf = 0.0f;
+      (void)cudaEventElapsedTime(&ms_mrnf, ev_mrnf_start_, ev_mrnf_end_);
+      ms_mrnf = std::max(0.0f, ms_mrnf);
+      {
+        std::lock_guard<std::mutex> lk(telemetry_mutex_);
+        step_timing_.last_mrnf_ms = ms_mrnf;
+        ++step_timing_.mrnf_count;
+        step_timing_.mrnf_amortized_ms =
+            (mrnf_timing_iter_ < cfg_.stop_refine && cfg_.refine_every > 0)
+                ? (ms_mrnf / float(cfg_.refine_every))
+                : 0.0f;
+      }
+      mrnf_timing_in_flight_ = false;
+    } else if (q != cudaErrorNotReady) {
+      (void)cudaGetLastError();
+      mrnf_timing_in_flight_ = false;
+    }
+  }
+
+  if (morton_timing_in_flight_) {
+    const cudaError_t q = query_ev(ev_morton_end_);
+    if (q == cudaSuccess) {
+      float ms_morton = 0.0f;
+      (void)cudaEventElapsedTime(&ms_morton, ev_morton_start_, ev_morton_end_);
+      ms_morton = std::max(0.0f, ms_morton);
+      {
+        std::lock_guard<std::mutex> lk(telemetry_mutex_);
+        step_timing_.last_morton_ms = ms_morton;
+        ++step_timing_.morton_count;
+        step_timing_.morton_amortized_ms =
+            (cfg_.morton_reorder_interval > 0)
+                ? (ms_morton / float(cfg_.morton_reorder_interval))
+                : 0.0f;
+      }
+      morton_timing_in_flight_ = false;
+    } else if (q != cudaErrorNotReady) {
+      (void)cudaGetLastError();
+      morton_timing_in_flight_ = false;
+    }
+  }
+
+  if (current_iter >= 0 && cfg_.stop_refine > 0 && current_iter >= cfg_.stop_refine) {
+    std::lock_guard<std::mutex> lk(telemetry_mutex_);
+    step_timing_.mrnf_amortized_ms = 0.0f;
+  }
+}
+
+void Trainer::flush_pending_profile(cudaStream_t stream) {
+  (void)stream;
+  poll_pending_profile(/*force_sync=*/true, -1);
+  update_memory_breakdown();
 }
 
 bool Trainer::ensure_snapshot_slot_capacity(ViewerSnapshotSlot& slot, size_t n) {
@@ -672,6 +878,7 @@ void Trainer::maybe_publish_viewer_snapshot(int iter, cudaStream_t stream) {
     const int alt_idx = 1 - dst_idx;
     if (snapshot_front_idx_ == alt_idx) {
       if (!slot_reader_ready(alt_idx)) {
+        snapshot_gpu_bytes_.store(compute_snapshot_gpu_bytes_locked(), std::memory_order_relaxed);
         return;  // Front slot currently read by viewer; retry single-slot fallback next step.
       }
       invalidate_front();
@@ -679,14 +886,17 @@ void Trainer::maybe_publish_viewer_snapshot(int iter, cudaStream_t stream) {
         dst_idx = alt_idx;
       } else {
         free_snapshot_slot_buffers(snapshot_slots_[size_t(alt_idx)]);
+        snapshot_gpu_bytes_.store(compute_snapshot_gpu_bytes_locked(), std::memory_order_relaxed);
         snapshot_requested_.store(false, std::memory_order_release);
         return;
       }
     } else {
+      snapshot_gpu_bytes_.store(compute_snapshot_gpu_bytes_locked(), std::memory_order_relaxed);
       snapshot_requested_.store(false, std::memory_order_release);
       return;
     }
   }
+  snapshot_gpu_bytes_.store(compute_snapshot_gpu_bytes_locked(), std::memory_order_relaxed);
 
   auto& dst = snapshot_slots_[size_t(dst_idx)];
   auto& dm = dst.snap.model;
@@ -949,7 +1159,16 @@ Result<TrainStepMetrics> Trainer::step_frame(
     }
   }
 
-  const bool do_profile = events_ready_ && (iter == 100 || iter == 250 || (iter > 0 && iter % 500 == 0));
+  poll_pending_profile(/*force_sync=*/false, iter);
+  const bool want_perf_log = (iter == 100 || iter == 250 || (iter > 0 && iter % 500 == 0));
+  const bool want_profile_sample =
+      want_perf_log || iter == 10 || iter == 50 || (iter > 0 && iter % 64 == 0);
+  const bool do_profile = events_ready_ && !profile_in_flight_ && want_profile_sample;
+  if (do_profile) {
+    profile_iter_ = iter;
+    profile_splats_ = n_splats;
+    profile_log_info_ = want_perf_log;
+  }
   if (cfg_.use_exposure_correction &&
       (iter == 100 || iter == 500 ||
        (cfg_.refine_every > 0 && iter > 0 && (iter % cfg_.refine_every == 0)))) {
@@ -1427,6 +1646,7 @@ Result<TrainStepMetrics> Trainer::step_frame(
 
     if (do_profile) {
       GSPLAT_CUDA_CHECK(cudaEventRecord(ev_opt_reg_, stream));
+      profile_in_flight_ = true;
     }
 
     if (sample_scalars) {
@@ -1457,6 +1677,10 @@ Result<TrainStepMetrics> Trainer::step_frame(
     }
 
     if (do_refine) {
+      const bool time_mrnf = events_ready_ && !mrnf_timing_in_flight_;
+      if (time_mrnf) {
+        GSPLAT_CUDA_CHECK(cudaEventRecord(ev_mrnf_start_, stream));
+      }
       MrnfConfig mcfg{};
       mcfg.total_iterations = cfg_.iterations;
       mcfg.max_cap = cfg_.max_cap;
@@ -1483,6 +1707,11 @@ Result<TrainStepMetrics> Trainer::step_frame(
         surfel_prior_.refresh_live_counts(
             model_.means.data(), model_.logit_opacities.data(), model_.free_mask.data(),
             int(model_.count()), stream);
+      }
+      if (time_mrnf) {
+        GSPLAT_CUDA_CHECK(cudaEventRecord(ev_mrnf_end_, stream));
+        mrnf_timing_in_flight_ = true;
+        mrnf_timing_iter_ = iter;
       }
       metrics.refined = true;
       metrics.active_splats = rstats.active_count;
@@ -1516,6 +1745,10 @@ Result<TrainStepMetrics> Trainer::step_frame(
     const bool do_morton = force_morton ||
         (iter > 0 && cfg_.morton_reorder_interval > 0 && (iter % cfg_.morton_reorder_interval == 0));
     if (do_morton) {
+      const bool time_morton = events_ready_ && !morton_timing_in_flight_;
+      if (time_morton) {
+        GSPLAT_CUDA_CHECK(cudaEventRecord(ev_morton_start_, stream));
+      }
       MrnfModelBuffers mbuf = build_mrnf_model_buffers();
       int new_active = mrnf_.morton_reorder(mbuf, mrnf_new_to_old_, stream);
       GSPLAT_CUDA_CHECK(cudaGetLastError());
@@ -1527,6 +1760,10 @@ Result<TrainStepMetrics> Trainer::step_frame(
         arena_.reset();
         optimizer_.permute_state(
             mrnf_new_to_old_.data(), new_active, stream, arena_.as_scratch_allocator());
+      }
+      if (time_morton) {
+        GSPLAT_CUDA_CHECK(cudaEventRecord(ev_morton_end_, stream));
+        morton_timing_in_flight_ = true;
       }
       did_morton = true;
       metrics.reordered = true;
@@ -1543,28 +1780,18 @@ Result<TrainStepMetrics> Trainer::step_frame(
     GSPLAT_CUDA_CHECK(cudaStreamSynchronize(stream));
     arena_.reset();
     arena_.trim_excess(size_t(512) * 1024 * 1024);
-  }
-
-  if (do_profile) {
-    GSPLAT_CUDA_CHECK(cudaEventSynchronize(ev_opt_reg_));
-    float ms_total = 0.0f, ms_rf = 0.0f, ms_af = 0.0f, ms_l = 0.0f, ms_ab = 0.0f, ms_rb = 0.0f, ms_opt = 0.0f;
-    cudaEventElapsedTime(&ms_total, ev_start_, ev_opt_reg_);
-    cudaEventElapsedTime(&ms_rf, ev_start_, ev_raster_fwd_);
-    cudaEventElapsedTime(&ms_af, ev_raster_fwd_, ev_app_fwd_);
-    cudaEventElapsedTime(&ms_l, ev_app_fwd_, ev_losses_);
-    cudaEventElapsedTime(&ms_ab, ev_losses_, ev_app_bwd_);
-    cudaEventElapsedTime(&ms_rb, ev_app_bwd_, ev_raster_bwd_);
-    cudaEventElapsedTime(&ms_opt, ev_raster_bwd_, ev_opt_reg_);
-    geosun::splat::log::info(
-        "[Perf iter={}] total={:.2f} ms/it (raster_fwd={:.2f}, app_fwd={:.2f}, "
-        "losses={:.2f}, app_bwd={:.2f}, raster_bwd={:.2f}, opt_reg={:.2f}, splats={})",
-        iter, ms_total, ms_rf, ms_af, ms_l, ms_ab, ms_rb, ms_opt, n_splats);
+    poll_pending_profile(/*force_sync=*/false, iter);
   }
 
   if (sample_scalars && (iter == 0 || iter + 1 >= cfg_.iterations)) {
     GSPLAT_CUDA_CHECK(cudaEventSynchronize(ev_scalars_ready_));
     harvest_loss_scalars();
     scalars_in_flight_ = false;
+  }
+
+  if (iter == 0 || (iter % 32 == 0) || metrics.refined || did_morton ||
+      (iter + 1 >= cfg_.iterations)) {
+    update_memory_breakdown();
   }
 
   metrics.photometric_loss = cached_photo_loss_;
@@ -1601,6 +1828,7 @@ Result<EvalSummary> Trainer::evaluate(FramePrefetcher& prefetcher, cudaStream_t 
   GSPLAT_CUDA_CHECK(cudaStreamSynchronize(stream));
   arena_.reset();
   arena_.trim_excess(size_t(512) * 1024 * 1024);
+  update_memory_breakdown();
   if (!res) {
     return std::unexpected(res.error());
   }
@@ -1831,6 +2059,14 @@ Status Trainer::restore_from_checkpoint(
   splat_touched_.zero(active_stream);
   record_params_ready(active_stream);
   GSPLAT_CUDA_CHECK(cudaStreamSynchronize(active_stream));
+  profile_in_flight_ = false;
+  mrnf_timing_in_flight_ = false;
+  morton_timing_in_flight_ = false;
+  roi_cropped_.store(false, std::memory_order_release);
+  {
+    std::lock_guard<std::mutex> tlk(telemetry_mutex_);
+    step_timing_ = StepTimingBreakdown{};
+  }
   release_viewer_snapshot_buffers();
   return {};
 }
@@ -1861,6 +2097,7 @@ int Trainer::apply_cropbox_roi(cudaStream_t stream) {
   GSPLAT_CUDA_CHECK(cudaStreamSynchronize(active_stream));
   arena_.reset();
   arena_.trim_excess(size_t(512) * 1024 * 1024);
+  roi_cropped_.store(true, std::memory_order_release);
   release_viewer_snapshot_buffers();
   geosun::splat::log::info(
       "[MRNF CropROI] active: {} -> {} (removed {} outside cropbox)",
@@ -1921,6 +2158,7 @@ Result<EvalSummary> Trainer::run(
     }
   }
 
+  flush_pending_profile(active_stream);
   EvalSummary summary{};
   if (!stopped && run_final_eval) {
     auto eval_res = evaluate(prefetcher, active_stream);

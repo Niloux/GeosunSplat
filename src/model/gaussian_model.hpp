@@ -30,6 +30,12 @@ class GaussianModel {
   size_t count() const noexcept { return logit_opacities.size(); }
   size_t capacity() const noexcept { return logit_opacities.capacity(); }
   bool empty() const noexcept { return count() == 0; }
+  size_t gpu_memory_bytes() const noexcept {
+    return means.capacity_bytes() + quats.capacity_bytes() +
+           log_scales.capacity_bytes() + logit_opacities.capacity_bytes() +
+           sh0.capacity_bytes() + sb_lobes.capacity_bytes() +
+           free_mask.capacity_bytes();
+  }
 
   size_t active_count(cudaStream_t stream = nullptr) const;
   void reserve(size_t cap, cudaStream_t stream = nullptr);
@@ -61,6 +67,11 @@ class SkyboxSH {
   GpuBuffer<float> exp_avg_sq;  // [3 * 16]
   int adam_step = 0;
   bool locked_closed_black = false;
+
+  size_t gpu_memory_bytes() const noexcept {
+    return coeffs.capacity_bytes() + grads.capacity_bytes() +
+           exp_avg.capacity_bytes() + exp_avg_sq.capacity_bytes();
+  }
 
   void init(bool closed_black = false, cudaStream_t stream = nullptr);
   void zero_grad(cudaStream_t stream = nullptr);

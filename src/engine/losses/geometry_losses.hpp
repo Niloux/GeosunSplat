@@ -93,6 +93,8 @@ class GeometryLossRunner {
                GeometryLossOutput& out,
                cudaStream_t stream = nullptr);
 
+  size_t gpu_memory_bytes() const noexcept { return scalar_accum_.capacity_bytes(); }
+
  private:
   GpuBuffer<float> scalar_accum_;  // [4]: depth, free_space, normal, distortion
   PinnedBuffer<float> h_scalars_;  // [4]

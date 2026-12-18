@@ -149,6 +149,28 @@ class MrnfController {
   // Frees O(N) transient refine/morton scratch (~101 B/splat) after synchronizing stream.
   void release_transient_scratch(cudaStream_t stream = nullptr);
 
+  size_t gpu_memory_bytes() const noexcept {
+    return capsule_segs_.capacity_bytes() + capsule_chunk_aabbs_.capacity_bytes() +
+           peak_blend_.capacity_bytes() + sens_ema_.capacity_bytes() +
+           sens_views_ema_.capacity_bytes() + area_ema_.capacity_bytes() +
+           behind_ema_.capacity_bytes() + front_ema_.capacity_bytes() +
+           obs_ema_.capacity_bytes() + trans_frac_ema_.capacity_bytes() +
+           birth_iter_.capacity_bytes() + visit_state_.capacity_bytes() +
+           view_err_.capacity_bytes() + need_scores_.capacity_bytes() +
+           keys_in_.capacity_bytes() + keys_out_.capacity_bytes() +
+           idx_in_.capacity_bytes() + idx_out_.capacity_bytes() +
+           inside_flags_.capacity_bytes() + flag_a_.capacity_bytes() +
+           flag_b_.capacity_bytes() + sel_a_.capacity_bytes() +
+           sel_b_.capacity_bytes() + free_slots_.capacity_bytes() +
+           parents_.capacity_bytes() + targets_.capacity_bytes() +
+           is_parent_flag_.capacity_bytes() + counters_.capacity_bytes() +
+           float_accum_.capacity_bytes() + cub_tmp_.capacity_bytes() +
+           aabb_i_.capacity_bytes() + active_cnt_buf_.capacity_bytes() +
+           morton_keys_in_.capacity_bytes() + morton_keys_out_.capacity_bytes() +
+           gather_f32_.capacity_bytes() + gather_u8_.capacity_bytes() +
+           gather_i32_.capacity_bytes() + gather_u32_.capacity_bytes();
+  }
+
  private:
   int target_cap_ = 0;
   int capacity_ = 0;

@@ -50,6 +50,39 @@ struct TrainCallbacks {
   std::function<bool()> should_stop;
 };
 
+struct TrainerMemoryBreakdown {
+  size_t model_bytes = 0;         // GaussianModel + SkyboxSH
+  size_t optimizer_bytes = 0;     // JointAdamOptimizer (m/v + steps)
+  size_t grad_density_bytes = 0;  // Trainer splat grads/accum + MrnfController + GrazingSurfelPrior
+  size_t arena_mapped_bytes = 0;  // Trainer PhaseArena mapped
+  size_t arena_peak_bytes = 0;    // Trainer PhaseArena peak
+  size_t frame_app_bytes = 0;     // Trainer frame buffers + Appearance + Loss runners + Evaluator
+  size_t snapshot_bytes = 0;      // Double-buffered ViewerSnapshot slots
+  int64_t splat_count = 0;
+  int64_t splat_capacity = 0;
+};
+
+struct StepTimingBreakdown {
+  bool valid = false;
+  int sample_iter = 0;
+  int sample_count = 0;
+  // GPU stages (EMA ms, smoothed over non-blocking periodic samples)
+  float raster_fwd_ms = 0.0f;
+  float app_fwd_ms = 0.0f;
+  float losses_ms = 0.0f;
+  float app_bwd_ms = 0.0f;
+  float raster_bwd_ms = 0.0f;
+  float opt_reg_ms = 0.0f;
+  float gpu_step_total_ms = 0.0f;
+  // Infrequent maintenance ops (last actual ms & amortized ms/iter)
+  float last_mrnf_ms = 0.0f;
+  float mrnf_amortized_ms = 0.0f;
+  int mrnf_count = 0;
+  float last_morton_ms = 0.0f;
+  float morton_amortized_ms = 0.0f;
+  int morton_count = 0;
+};
+
 // Clean single-mainline 3DGUT + PhysicalAppearanceChain trainer driving:
 //   Phase A (PhaseArena rasterize_forward) -> Phase B (appearance + losses + backward + optim + MRNF).
 class Trainer {
@@ -101,6 +134,11 @@ class Trainer {
   Status restore_from_checkpoint(const CheckpointData& ckpt,
                                  cudaStream_t stream = nullptr);
   int start_iteration() const noexcept { return start_iter_; }
+  bool is_roi_cropped() const noexcept { return roi_cropped_.load(std::memory_order_acquire); }
+  bool has_perceptual_weights() const noexcept { return evaluator_.has_perceptual_weights(); }
+  TrainerMemoryBreakdown memory_breakdown() const noexcept;
+  StepTimingBreakdown step_timing() const noexcept;
+  void flush_pending_profile(cudaStream_t stream = nullptr);
 
   struct ViewerSnapshot {
     GaussianModel model;  // diffuse-only copy (num_sb_lobes == 0)
@@ -156,6 +194,9 @@ class Trainer {
   void maybe_publish_viewer_snapshot(int iter, cudaStream_t stream);
   bool ensure_snapshot_slot_capacity(ViewerSnapshotSlot& slot, size_t n);
   static void free_snapshot_slot_buffers(ViewerSnapshotSlot& slot) noexcept;
+  size_t compute_snapshot_gpu_bytes_locked() const noexcept;
+  void update_memory_breakdown();
+  void poll_pending_profile(bool force_sync, int current_iter);
 
   TrainConfig cfg_{};
   OrientedCropBox cropbox_{};
@@ -274,6 +315,12 @@ class Trainer {
   mutable std::atomic<bool> snapshot_write_in_flight_{false};
   mutable std::atomic<bool> snapshot_available_{false};
   mutable std::atomic<int> snapshot_front_iter_{-1};
+  mutable std::atomic<size_t> snapshot_gpu_bytes_{0};
+  std::atomic<bool> roi_cropped_{false};
+
+  mutable std::mutex telemetry_mutex_;
+  TrainerMemoryBreakdown mem_breakdown_{};
+  StepTimingBreakdown step_timing_{};
 
   bool events_ready_ = false;
   cudaEvent_t ev_start_ = nullptr;
@@ -283,6 +330,17 @@ class Trainer {
   cudaEvent_t ev_app_bwd_ = nullptr;
   cudaEvent_t ev_raster_bwd_ = nullptr;
   cudaEvent_t ev_opt_reg_ = nullptr;
+  cudaEvent_t ev_mrnf_start_ = nullptr;
+  cudaEvent_t ev_mrnf_end_ = nullptr;
+  cudaEvent_t ev_morton_start_ = nullptr;
+  cudaEvent_t ev_morton_end_ = nullptr;
+  bool profile_in_flight_ = false;
+  int profile_iter_ = -1;
+  int profile_splats_ = 0;
+  bool profile_log_info_ = false;
+  bool mrnf_timing_in_flight_ = false;
+  int mrnf_timing_iter_ = -1;
+  bool morton_timing_in_flight_ = false;
 };
 
 }  // namespace geosun::splat

@@ -138,6 +138,7 @@ class FramePrefetcher {
 
   size_t frame_count() const noexcept;
   size_t cached_jpeg_bytes() const noexcept;
+  size_t gpu_memory_bytes() const noexcept;
 
  private:
   struct Impl;

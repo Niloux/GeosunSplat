@@ -181,6 +181,20 @@ class PhysicalAppearanceChain {
   int num_frames() const noexcept { return num_frames_; }
   int num_lenses() const noexcept { return num_lenses_; }
   const AppearanceConfig& config() const noexcept { return cfg_; }
+  size_t gpu_memory_bytes() const noexcept {
+    return train_frame_mask_.capacity_bytes() + light_grids_.capacity_bytes() +
+           bilateral_grids_.capacity_bytes() + glare_grids_.capacity_bytes() +
+           exposure_ev_.capacity_bytes() + color_offset_.capacity_bytes() +
+           v_light_grids_.capacity_bytes() + v_bilateral_grids_.capacity_bytes() +
+           v_glare_grids_.capacity_bytes() + v_exposure_ev_.capacity_bytes() +
+           v_color_offset_.capacity_bytes() + m_light_.capacity_bytes() +
+           v_light_.capacity_bytes() + m_bilat_.capacity_bytes() +
+           v_bilat_.capacity_bytes() + m_glare_.capacity_bytes() +
+           v_glare_.capacity_bytes() + m_exp_.capacity_bytes() +
+           v_exp_.capacity_bytes() + m_col_.capacity_bytes() +
+           v_col_.capacity_bytes() + bilat_depth_reduce_.capacity_bytes() +
+           bilat_depth_bounds_.capacity_bytes();
+  }
 
   // Parameter & gradient accessors (for diagnostics, checkpoints, and tests).
   float* light_grids_data() noexcept { return light_grids_.data(); }
