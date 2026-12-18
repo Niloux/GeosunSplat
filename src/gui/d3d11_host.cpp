@@ -609,6 +609,10 @@ namespace geosun::splat::gui {
         Microsoft::WRL::ComPtr<IDXGIDevice1> dxgi_dev;
         if (SUCCEEDED(device_.As(&dxgi_dev)) && dxgi_dev) {
             dxgi_dev->SetMaximumFrameLatency(1);
+            Microsoft::WRL::ComPtr<IDXGIAdapter> adapter;
+            if (SUCCEEDED(dxgi_dev->GetAdapter(&adapter)) && adapter) {
+                (void)adapter.As(&dxgi_adapter3_);
+            }
         }
 
         D3D11_SAMPLER_DESC samp_desc{};
@@ -626,10 +630,26 @@ namespace geosun::splat::gui {
 
     void D3D11Host::cleanupDeviceD3D() {
         cleanupRenderTarget();
+        dxgi_adapter3_.Reset();
         point_sampler_.Reset();
         swap_chain_.Reset();
         context_.Reset();
         device_.Reset();
+    }
+
+    D3D11Host::ProcessVramInfo D3D11Host::queryProcessVram() const noexcept {
+        ProcessVramInfo out{};
+        if (!dxgi_adapter3_) {
+            return out;
+        }
+        DXGI_QUERY_VIDEO_MEMORY_INFO info{};
+        if (SUCCEEDED(dxgi_adapter3_->QueryVideoMemoryInfo(
+                0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info))) {
+            out.valid = true;
+            out.current_usage_bytes = static_cast<uint64_t>(info.CurrentUsage);
+            out.budget_bytes = static_cast<uint64_t>(info.Budget);
+        }
+        return out;
     }
 
     void D3D11Host::createRenderTarget() {

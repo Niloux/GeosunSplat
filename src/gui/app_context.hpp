@@ -9,6 +9,7 @@
 #include "gui/image_compare.hpp"
 #include "gui/nav_camera.hpp"
 #include "gui/params_panel.hpp"
+#include "gui/telemetry_math.hpp"
 #include "gui/theme.hpp"
 #include "gui/ui_state.hpp"
 #include "gui/viewport_bridge.hpp"
@@ -116,6 +117,7 @@ struct GuiAppContext {
 
   // Run Persistence & Checkpoint Resume State
   app::RunPersistenceOptions run_persistence{};
+  bool last_dataset_had_explicit_config = false;
   bool output_dir_confirmed_for_scene = false;
   std::filesystem::path resume_ckpt_path;
   std::optional<CheckpointHeaderInfo> resume_ckpt_info;
@@ -195,6 +197,8 @@ struct GuiAppContext {
 
   double vram_used_gb = 0.0;
   double vram_total_gb = 0.0;
+  telemetry::VramBreakdown vram_breakdown{};
+  app::TrainingPerfSnapshot perf_snapshot{};
   double last_vram_poll_sec = -10.0;
   char cam_filter[128]{};
 
@@ -211,6 +215,11 @@ struct GuiAppContext {
 
   bool isDatasetScene() const noexcept {
     return !session.dataPath().empty() || session.hasTrainer();
+  }
+
+  bool hasHoldoutResumeCheckpoint() const noexcept {
+    return !resume_ckpt_path.empty() && resume_ckpt_info.has_value() &&
+           !resume_ckpt_info->config.eval_all;
   }
 
   bool needsReplaceConfirm() const noexcept;

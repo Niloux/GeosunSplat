@@ -2,7 +2,10 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <limits>
 #include <optional>
@@ -158,6 +161,212 @@ inline AxisRange computeMrnfRange(
   }
   out.min_val = lo;
   out.max_val = hi;
+  return out;
+}
+
+enum class EvalUiMode : int {
+  Holdout = 0,
+  EvalAll = 1,
+  SkipEval = 2,
+};
+
+inline EvalUiMode deriveEvalUiMode(bool enable_eval, bool eval_all) noexcept {
+  if (!enable_eval) {
+    return EvalUiMode::SkipEval;
+  }
+  return eval_all ? EvalUiMode::EvalAll : EvalUiMode::Holdout;
+}
+
+inline void applyEvalUiMode(
+    EvalUiMode mode,
+    bool has_holdout_resume_ckpt,
+    int default_test_every,
+    bool& io_enable_eval,
+    bool& io_eval_all,
+    int& io_test_every) noexcept {
+  switch (mode) {
+    case EvalUiMode::Holdout:
+      io_enable_eval = true;
+      io_eval_all = false;
+      if (io_test_every < 2) {
+        io_test_every = std::max(2, default_test_every);
+      }
+      break;
+    case EvalUiMode::EvalAll:
+      io_enable_eval = true;
+      io_eval_all = true;
+      break;
+    case EvalUiMode::SkipEval:
+      io_enable_eval = false;
+      if (!has_holdout_resume_ckpt) {
+        io_eval_all = true;
+      }
+      break;
+  }
+}
+
+struct VramBreakdownInput {
+  size_t device_total_bytes = 0;
+  size_t device_used_bytes = 0;
+  bool dxgi_valid = false;
+  size_t process_used_bytes = 0;
+  size_t process_budget_bytes = 0;
+
+  size_t model_bytes = 0;
+  size_t optimizer_bytes = 0;
+  size_t grad_density_bytes = 0;
+  size_t arena_mapped_bytes = 0;
+  size_t arena_peak_bytes = 0;
+  size_t frame_io_viewer_bytes = 0;
+
+  int64_t splat_count = 0;
+  bool is_training_model = false;
+};
+
+struct VramBreakdown {
+  bool valid = false;
+  bool dxgi_valid = false;
+  size_t device_total_bytes = 0;
+  size_t device_used_bytes = 0;
+  size_t process_used_bytes = 0;
+  size_t process_budget_bytes = 0;
+  size_t other_process_bytes = 0;
+
+  size_t model_bytes = 0;
+  size_t optimizer_bytes = 0;
+  size_t grad_density_bytes = 0;
+  size_t arena_mapped_bytes = 0;
+  size_t arena_peak_bytes = 0;
+  size_t frame_io_viewer_bytes = 0;
+  size_t runtime_overhead_bytes = 0;
+  size_t tracked_total_bytes = 0;
+
+  int64_t splat_count = 0;
+  double bytes_per_splat = 0.0;
+};
+
+inline VramBreakdown computeVramBreakdown(const VramBreakdownInput& in) noexcept {
+  VramBreakdown out{};
+  out.valid = (in.device_total_bytes > 0);
+  out.dxgi_valid = in.dxgi_valid;
+  out.device_total_bytes = in.device_total_bytes;
+  out.device_used_bytes = std::min(in.device_used_bytes, in.device_total_bytes);
+  out.process_budget_bytes = in.process_budget_bytes;
+
+  out.model_bytes = in.model_bytes;
+  out.optimizer_bytes = in.optimizer_bytes;
+  out.grad_density_bytes = in.grad_density_bytes;
+  out.arena_mapped_bytes = in.arena_mapped_bytes;
+  out.arena_peak_bytes = in.arena_peak_bytes;
+  out.frame_io_viewer_bytes = in.frame_io_viewer_bytes;
+  out.tracked_total_bytes =
+      in.model_bytes + in.optimizer_bytes + in.grad_density_bytes +
+      in.arena_mapped_bytes + in.frame_io_viewer_bytes;
+
+  if (in.dxgi_valid) {
+    out.process_used_bytes = std::max(in.process_used_bytes, out.tracked_total_bytes);
+    out.runtime_overhead_bytes = (out.process_used_bytes > out.tracked_total_bytes)
+                                     ? (out.process_used_bytes - out.tracked_total_bytes)
+                                     : 0u;
+  } else {
+    out.process_used_bytes = out.tracked_total_bytes;
+    out.runtime_overhead_bytes = 0u;
+  }
+
+  out.other_process_bytes = (out.device_used_bytes > out.process_used_bytes)
+                                ? (out.device_used_bytes - out.process_used_bytes)
+                                : 0u;
+
+  out.splat_count = std::max<int64_t>(0, in.splat_count);
+  if (out.splat_count > 0) {
+    const size_t per_splat_pool = in.is_training_model
+                                      ? (in.model_bytes + in.optimizer_bytes + in.grad_density_bytes)
+                                      : in.model_bytes;
+    out.bytes_per_splat =
+        static_cast<double>(per_splat_pool) / static_cast<double>(out.splat_count);
+  }
+  return out;
+}
+
+struct StepTimingStage {
+  const char* name = "";
+  double ms = 0.0;
+  double pct = 0.0;
+  bool is_bottleneck = false;
+};
+
+struct StepTimingInput {
+  bool gpu_valid = false;
+  double raster_fwd_ms = 0.0;
+  double app_fwd_ms = 0.0;
+  double losses_ms = 0.0;
+  double app_bwd_ms = 0.0;
+  double raster_bwd_ms = 0.0;
+  double opt_reg_ms = 0.0;
+  double gpu_step_total_ms = 0.0;
+  double mrnf_amortized_ms = 0.0;
+  double morton_amortized_ms = 0.0;
+  double prefetch_wait_ms = 0.0;
+  double wall_step_ms = 0.0;
+};
+
+struct StepTimingSummary {
+  bool valid = false;
+  double total_ms = 0.0;
+  double gpu_total_ms = 0.0;
+  int bottleneck_index = -1;
+  std::array<StepTimingStage, 8> stages{};
+};
+
+inline StepTimingSummary buildStepTimingSummary(const StepTimingInput& in) noexcept {
+  auto clean = [](double v) noexcept -> double {
+    return (std::isfinite(v) && v > 0.0) ? v : 0.0;
+  };
+
+  StepTimingSummary out{};
+  out.stages = {{
+      StepTimingStage{"光栅前向", clean(in.raster_fwd_ms), 0.0, false},
+      StepTimingStage{"光栅反向", clean(in.raster_bwd_ms), 0.0, false},
+      StepTimingStage{"损失计算", clean(in.losses_ms), 0.0, false},
+      StepTimingStage{"外观前+反", clean(in.app_fwd_ms) + clean(in.app_bwd_ms), 0.0, false},
+      StepTimingStage{"优化与正则", clean(in.opt_reg_ms), 0.0, false},
+      StepTimingStage{"MRNF·Morton", clean(in.mrnf_amortized_ms) + clean(in.morton_amortized_ms), 0.0, false},
+      StepTimingStage{"预取等待", clean(in.prefetch_wait_ms), 0.0, false},
+      StepTimingStage{"调度与争抢", 0.0, 0.0, false},
+  }};
+
+  const double stage_gpu_sum =
+      out.stages[0].ms + out.stages[1].ms + out.stages[2].ms +
+      out.stages[3].ms + out.stages[4].ms;
+  out.gpu_total_ms = std::max(clean(in.gpu_step_total_ms), stage_gpu_sum);
+
+  const double measured_sum = stage_gpu_sum + out.stages[5].ms + out.stages[6].ms;
+  const double wall_ms = clean(in.wall_step_ms);
+  const double accounted_wall = out.gpu_total_ms + out.stages[5].ms + out.stages[6].ms;
+  out.stages[7].ms = (wall_ms > accounted_wall) ? (wall_ms - accounted_wall) : 0.0;
+
+  const double denom = measured_sum + out.stages[7].ms;
+  out.total_ms = std::max(wall_ms, denom);
+  if ((!in.gpu_valid && wall_ms <= 1e-6) || denom <= 1e-9) {
+    out.valid = false;
+    out.bottleneck_index = -1;
+    return out;
+  }
+
+  out.valid = true;
+  double max_ms = -1.0;
+  int max_idx = -1;
+  for (size_t i = 0; i < out.stages.size(); ++i) {
+    out.stages[i].pct = std::clamp((out.stages[i].ms / denom) * 100.0, 0.0, 100.0);
+    if (out.stages[i].ms > max_ms) {
+      max_ms = out.stages[i].ms;
+      max_idx = static_cast<int>(i);
+    }
+  }
+  if (max_idx >= 0 && max_ms > 0.0) {
+    out.bottleneck_index = max_idx;
+    out.stages[static_cast<size_t>(max_idx)].is_bottleneck = true;
+  }
   return out;
 }
 

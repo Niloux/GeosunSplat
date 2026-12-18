@@ -207,7 +207,7 @@ int run_gui(GuiLaunchOptions options) {
     }
     const auto st = session.stats().state;
     if (st == app::SessionState::Training || st == app::SessionState::Paused ||
-        session.isExporting() || session.hasUnexportedResult()) {
+        session.isEvaluating() || session.isExporting() || session.hasUnexportedResult()) {
       ctx.show_close_confirm_modal = true;
       return false;
     }
@@ -230,6 +230,16 @@ int run_gui(GuiLaunchOptions options) {
     if (load_done.completed) {
       if (load_done.success) {
         pushRecent(ctx.ui_state, load_done.path, load_done.is_dataset);
+        if (load_done.is_dataset) {
+          if (ctx.last_dataset_had_explicit_config) {
+            if (!session.config().eval_all) {
+              ctx.run_persistence.enable_eval = true;
+            }
+          } else if (!ctx.run_persistence.enable_eval) {
+            session.config().eval_all = true;
+            session.refreshCameraCounts();
+          }
+        }
         viewport_bridge.syncFromSession(session);
         viewport_bridge.syncRenderSettingsFromConfig(
             session.config(), session.lockedClosedBlack(), render_settings);
@@ -238,6 +248,7 @@ int run_gui(GuiLaunchOptions options) {
         ctx.zen_mode = false;
         ctx.output_dir_confirmed_for_scene = session.outputPathExplicit();
         ctx.clearResumeCheckpoint(false);
+        ctx.last_vram_poll_sec = -10.0;
         if (!load_done.is_dataset) {
           ctx.main_tab = 0;
         }
@@ -284,6 +295,23 @@ int run_gui(GuiLaunchOptions options) {
       }
       ctx.showToast(msg, now_sec, lvl, run_done.output_dir);
     }
+    if (const auto eval_done = session.consumeManualEvalCompletion(); eval_done.completed) {
+      if (eval_done.cancelled) {
+        ctx.showToast(
+            std::format("已取消手动评估（用时 {:.1f}s）", eval_done.elapsed_sec),
+            now_sec, ToastLevel::Info);
+      } else if (eval_done.success && eval_done.summary.has_value()) {
+        const auto& ev = *eval_done.summary;
+        ctx.showToast(
+            std::format("手动评估完成 ({} 视角 · PSNR {:.2f} dB · SSIM {:.4f} · {:.1f}s)",
+                        ev.num_views, ev.psnr, ev.ssim, eval_done.elapsed_sec),
+            now_sec, ToastLevel::Success, session.lastRunOutputDir());
+      } else {
+        ctx.showToast(
+            "手动评估失败: " + (eval_done.error.empty() ? std::string("未知错误") : eval_done.error),
+            now_sec, ToastLevel::Error);
+      }
+    }
     if (ctx.prev_export_active && !ctx.export_status.active && !ctx.export_status.last_message.empty()) {
       const std::filesystem::path action_dir =
           (!ctx.export_status.last_error && !ctx.export_status.last_path.empty())
@@ -297,13 +325,64 @@ int run_gui(GuiLaunchOptions options) {
     }
     ctx.prev_export_active = ctx.export_status.active;
 
-    if (now_sec - ctx.last_vram_poll_sec >= 1.0) {
+    if (now_sec - ctx.last_vram_poll_sec >= 0.5) {
       size_t free_b = 0, total_b = 0;
-      if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && total_b > 0) {
+      const bool cuda_ok = (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && total_b > 0);
+      if (cuda_ok) {
         constexpr double kInvGiB = 1.0 / (1024.0 * 1024.0 * 1024.0);
         ctx.vram_total_gb = static_cast<double>(total_b) * kInvGiB;
         ctx.vram_used_gb = static_cast<double>(total_b - free_b) * kInvGiB;
       }
+
+      const auto dxgi_vram = host.queryProcessVram();
+      ctx.perf_snapshot = session.perfSnapshot();
+
+      size_t standalone_model_bytes = 0;
+      int64_t standalone_splat_count = 0;
+      if (!ctx.perf_snapshot.has_trainer) {
+        std::shared_lock<std::shared_mutex> mlk(session.modelMutex());
+        if (const auto* sm = session.standaloneSplatPtr()) {
+          standalone_model_bytes += sm->gpu_memory_bytes();
+          standalone_splat_count = static_cast<int64_t>(sm->count());
+        }
+        if (const auto* ss = session.standaloneSkyboxPtr()) {
+          standalone_model_bytes += ss->gpu_memory_bytes();
+        }
+      }
+
+      const ViewerGpuMemory vmem = renderer.gpuMemoryBreakdown();
+      const size_t compare_bytes = compare_panel.gpuMemoryBytes();
+      const size_t vp_tex_bytes = viewport_tex.cudaStagingBytes() + viewport_tex.d3dTextureBytes();
+
+      telemetry::VramBreakdownInput vin{};
+      vin.device_total_bytes = cuda_ok ? total_b : 0u;
+      vin.device_used_bytes = (cuda_ok && total_b >= free_b) ? (total_b - free_b) : 0u;
+      vin.dxgi_valid = dxgi_vram.valid;
+      vin.process_used_bytes = static_cast<size_t>(dxgi_vram.current_usage_bytes);
+      vin.process_budget_bytes = static_cast<size_t>(dxgi_vram.budget_bytes);
+
+      if (ctx.perf_snapshot.has_trainer) {
+        const auto& tm = ctx.perf_snapshot.trainer_mem;
+        vin.model_bytes = tm.model_bytes;
+        vin.optimizer_bytes = tm.optimizer_bytes;
+        vin.grad_density_bytes = tm.grad_density_bytes;
+        vin.arena_mapped_bytes = tm.arena_mapped_bytes + vmem.arena_mapped_bytes;
+        vin.arena_peak_bytes = tm.arena_peak_bytes + vmem.arena_peak_bytes;
+        vin.frame_io_viewer_bytes =
+            tm.frame_app_bytes + tm.snapshot_bytes + ctx.perf_snapshot.prefetcher_gpu_bytes +
+            vmem.frame_buffers_bytes + vmem.point_cloud_bytes + compare_bytes + vp_tex_bytes;
+        vin.splat_count = tm.splat_count;
+        vin.is_training_model = true;
+      } else {
+        vin.model_bytes = standalone_model_bytes;
+        vin.arena_mapped_bytes = vmem.arena_mapped_bytes;
+        vin.arena_peak_bytes = vmem.arena_peak_bytes;
+        vin.frame_io_viewer_bytes =
+            vmem.frame_buffers_bytes + vmem.point_cloud_bytes + compare_bytes + vp_tex_bytes;
+        vin.splat_count = standalone_splat_count;
+        vin.is_training_model = false;
+      }
+      ctx.vram_breakdown = telemetry::computeVramBreakdown(vin);
       ctx.last_vram_poll_sec = now_sec;
     }
 
@@ -392,7 +471,7 @@ int run_gui(GuiLaunchOptions options) {
           ctx.main_tab = (ctx.main_tab == 0) ? 1 : 0;
         }
         if (no_mods_or_shift && ImGui::IsKeyPressed(ImGuiKey_Space) &&
-            !ctx.loading_status.active && ctx.isDatasetScene()) {
+            !ctx.loading_status.active && ctx.isDatasetScene() && !session.isEvaluating()) {
           if (ctx.stats.state == app::SessionState::Training) {
             session.pauseTraining();
           } else if (ctx.stats.state == app::SessionState::Paused) {

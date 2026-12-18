@@ -121,14 +121,14 @@ struct CompareCapture {
     tex_depth.reset();
     tex_normal.reset();
     tex_error.reset();
-    gt_chw_cuda.clear();
-    gt_depth_hw_cuda.clear();
-    gt_normal_chw_cuda.clear();
-    render_chw_cuda.clear();
-    mask_band_hw_cuda.clear();
-    depth_hw_cuda.clear();
-    normal_chw_cuda.clear();
-    alpha_hw_cuda.clear();
+    gt_chw_cuda.free();
+    gt_depth_hw_cuda.free();
+    gt_normal_chw_cuda.free();
+    render_chw_cuda.free();
+    mask_band_hw_cuda.free();
+    depth_hw_cuda.free();
+    normal_chw_cuda.free();
+    alpha_hw_cuda.free();
     valid = false;
     has_render = false;
     gt_depth_available = false;
@@ -156,6 +156,26 @@ struct CompareCapture {
     captured_resize_factor = 0;
     captured_max_width = 0;
   }
+
+  size_t gpuMemoryBytes() const noexcept {
+    const auto tex_bytes = [](const CudaD3D11Texture& t) noexcept {
+      return t.cudaStagingBytes() + t.d3dTextureBytes();
+    };
+    return gt_chw_cuda.capacity_bytes() + gt_depth_hw_cuda.capacity_bytes() +
+           gt_normal_chw_cuda.capacity_bytes() + render_chw_cuda.capacity_bytes() +
+           mask_band_hw_cuda.capacity_bytes() + depth_hw_cuda.capacity_bytes() +
+           normal_chw_cuda.capacity_bytes() + alpha_hw_cuda.capacity_bytes() +
+           tex_bytes(tex_gt) + tex_bytes(tex_gt_depth) + tex_bytes(tex_gt_normal) +
+           tex_bytes(tex_render) + tex_bytes(tex_depth) + tex_bytes(tex_normal) +
+           tex_bytes(tex_error);
+  }
+};
+
+struct ViewerGpuMemory {
+  size_t frame_buffers_bytes = 0;
+  size_t point_cloud_bytes = 0;
+  size_t arena_mapped_bytes = 0;
+  size_t arena_peak_bytes = 0;
 };
 
 class CudaViewportRenderer {
@@ -249,6 +269,21 @@ class CudaViewportRenderer {
   cudaStream_t stream() const noexcept { return viewer_stream_; }
   double lastGpuRenderMs() const noexcept { return last_gpu_render_ms_; }
   void invalidatePointCloudCache() noexcept;
+  ViewerGpuMemory gpuMemoryBreakdown() const noexcept {
+    ViewerGpuMemory out{};
+    out.frame_buffers_bytes =
+        raw_rgb_buf_.capacity_bytes() + corrected_rgb_buf_.capacity_bytes() +
+        alpha_buf_.capacity_bytes() + depth_buf_.capacity_bytes() +
+        normal_buf_.capacity_bytes() + bg_rgb_buf_.capacity_bytes() +
+        evaluator_.gpu_memory_bytes();
+    out.point_cloud_bytes =
+        (d_pc_zbuffer_ != nullptr ? (pc_zbuffer_pixels_ * sizeof(unsigned long long)) : 0u) +
+        cached_pc_means_cuda_.capacity_bytes() +
+        cached_pc_colors_cuda_.capacity_bytes();
+    out.arena_mapped_bytes = arena_.mapped_bytes();
+    out.arena_peak_bytes = arena_.peak_used_bytes();
+    return out;
+  }
 
  private:
   bool enqueueSplatModelWork(

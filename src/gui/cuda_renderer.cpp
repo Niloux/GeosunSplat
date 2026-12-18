@@ -746,6 +746,15 @@ bool CudaViewportRenderer::finalizeSplatToTarget(
     error_out = "上传 D3D11 视口纹理失败";
     return false;
   }
+  {
+    const size_t last_used = arena_.used_bytes();
+    arena_.reset();
+    constexpr size_t kViewerArenaFloor = size_t{128} << 20;
+    const size_t keep = std::max(kViewerArenaFloor, last_used);
+    if (arena_.mapped_bytes() > std::max(kViewerArenaFloor, last_used * 2u)) {
+      arena_.trim_excess(keep);
+    }
+  }
   if (gpu_timing_active_ && ev_gpu_start_ && ev_gpu_end_) {
     float elapsed_ms = 0.0f;
     if (cudaEventElapsedTime(&elapsed_ms, ev_gpu_start_, ev_gpu_end_) == cudaSuccess &&

@@ -11,6 +11,7 @@
 #include <Windows.h>
 #include <cuda_runtime.h>
 #include <d3d11.h>
+#include <dxgi1_4.h>
 #include <wrl/client.h>
 
 #include <cstdint>
@@ -69,6 +70,14 @@ class CudaD3D11Texture {
   }
   uint64_t allocationCount() const noexcept { return alloc_count_; }
   bool valid() const noexcept { return srv_ != nullptr && width_ > 0 && height_ > 0; }
+  size_t cudaStagingBytes() const noexcept {
+    return d_staging_ != nullptr ? (staging_pixels_ * sizeof(uchar4)) : 0u;
+  }
+  size_t d3dTextureBytes() const noexcept {
+    return (texture_ != nullptr && tex_width_ > 0 && tex_height_ > 0)
+               ? (static_cast<size_t>(tex_width_) * static_cast<size_t>(tex_height_) * 4u)
+               : 0u;
+  }
 
  private:
   int width_ = 0;
@@ -114,10 +123,17 @@ class D3D11Host {
   void setTitleBarHitRegion(int height_px, std::vector<RECT> interactive_rects, bool drag_enabled = true);
   void setTitle(const std::wstring& title);
 
+  struct ProcessVramInfo {
+    bool valid = false;
+    uint64_t current_usage_bytes = 0;
+    uint64_t budget_bytes = 0;
+  };
+
   HWND hwnd() const noexcept { return hwnd_; }
   ID3D11Device* device() const noexcept { return device_.Get(); }
   ID3D11DeviceContext* context() const noexcept { return context_.Get(); }
   ID3D11SamplerState* pointSampler() const noexcept { return point_sampler_.Get(); }
+  ProcessVramInfo queryProcessVram() const noexcept;
   float dpiScale() const noexcept { return dpi_scale_; }
   bool vsync() const noexcept { return vsync_; }
   void setVsync(bool enabled) noexcept { vsync_ = enabled; }
@@ -149,6 +165,7 @@ class D3D11Host {
   Microsoft::WRL::ComPtr<ID3D11Device> device_;
   Microsoft::WRL::ComPtr<ID3D11DeviceContext> context_;
   Microsoft::WRL::ComPtr<IDXGISwapChain> swap_chain_;
+  Microsoft::WRL::ComPtr<IDXGIAdapter3> dxgi_adapter3_;
   Microsoft::WRL::ComPtr<ID3D11RenderTargetView> rtv_;
   Microsoft::WRL::ComPtr<ID3D11SamplerState> point_sampler_;
 

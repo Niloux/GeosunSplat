@@ -19,6 +19,7 @@ class ImageComparePanel {
   void syncCameraIndex(int index) noexcept;
   void markDirty() noexcept { needs_refresh_ = true; }
   void resetResources();
+  size_t gpuMemoryBytes() const noexcept { return capture_.gpuMemoryBytes(); }
 
   void draw(
       ID3D11Device* d3d_device,

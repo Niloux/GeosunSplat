@@ -827,6 +827,169 @@ TEST(EvaluatorCancelTest, CancelMidRunLeavesSummaryClean) {
   EXPECT_TRUE(summary.per_view.empty());
   EXPECT_EQ(progress_calls, 0);
 }
+
+TEST(TelemetryMathTest, VramBreakdownClampsSkewAndComputesBytesPerSplat) {
+  using namespace geosun::splat::gui::telemetry;
+  constexpr size_t kGiB = size_t{1} << 30;
+  constexpr size_t kMiB = size_t{1} << 20;
+
+  // Normal case: tracked 2.5 GiB inside 3.0 GiB process inside 5.0 GiB device used.
+  VramBreakdownInput in{};
+  in.device_total_bytes = 16 * kGiB;
+  in.device_used_bytes = 5 * kGiB;
+  in.dxgi_valid = true;
+  in.process_used_bytes = 3 * kGiB;
+  in.process_budget_bytes = 14 * kGiB;
+  in.model_bytes = 1024 * kMiB;
+  in.optimizer_bytes = 819 * kMiB;
+  in.grad_density_bytes = 410 * kMiB;
+  in.arena_mapped_bytes = 205 * kMiB;
+  in.arena_peak_bytes = 320 * kMiB;
+  in.frame_io_viewer_bytes = 102 * kMiB;
+  in.splat_count = 3000000;
+  in.is_training_model = true;
+
+  const VramBreakdown out = computeVramBreakdown(in);
+  EXPECT_TRUE(out.dxgi_valid);
+  EXPECT_EQ(out.tracked_total_bytes, (1024 + 819 + 410 + 205 + 102) * kMiB);
+  EXPECT_EQ(out.runtime_overhead_bytes, 3 * kGiB - out.tracked_total_bytes);
+  EXPECT_EQ(out.process_used_bytes, 3 * kGiB);
+  EXPECT_EQ(out.other_process_bytes, 2 * kGiB);
+  EXPECT_NEAR(out.bytes_per_splat,
+              static_cast<double>((1024 + 819 + 410) * kMiB) / 3000000.0, 1e-3);
+
+  // Skewed WDDM/CUDA case: device_used < process_used < tracked_total -> saturates cleanly to 0.
+  VramBreakdownInput skewed{};
+  skewed.device_total_bytes = 16 * kGiB;
+  skewed.device_used_bytes = 2 * kGiB;
+  skewed.dxgi_valid = true;
+  skewed.process_used_bytes = 2560 * kMiB;
+  skewed.model_bytes = 1536 * kMiB;
+  skewed.optimizer_bytes = 1024 * kMiB;
+  skewed.grad_density_bytes = 512 * kMiB;
+  const VramBreakdown out_skew = computeVramBreakdown(skewed);
+  EXPECT_EQ(out_skew.other_process_bytes, 0u);
+  EXPECT_EQ(out_skew.runtime_overhead_bytes, 0u);
+  EXPECT_EQ(out_skew.process_used_bytes, 3 * kGiB);
+
+  // Fallback without DXGI & standalone model bytes_per_splat.
+  VramBreakdownInput standalone{};
+  standalone.device_total_bytes = 16 * kGiB;
+  standalone.device_used_bytes = 4 * kGiB;
+  standalone.dxgi_valid = false;
+  standalone.model_bytes = 300 * kMiB;
+  standalone.splat_count = 1000000;
+  standalone.is_training_model = false;
+  const VramBreakdown out_st = computeVramBreakdown(standalone);
+  EXPECT_FALSE(out_st.dxgi_valid);
+  EXPECT_EQ(out_st.process_used_bytes, 300 * kMiB);
+  EXPECT_EQ(out_st.runtime_overhead_bytes, 0u);
+  EXPECT_EQ(out_st.other_process_bytes, 4 * kGiB - 300 * kMiB);
+  EXPECT_NEAR(out_st.bytes_per_splat, static_cast<double>(300 * kMiB) / 1000000.0, 1e-3);
+}
+
+TEST(TelemetryMathTest, StepTimingSummaryHandlesWarmupSkewAndBottleneck) {
+  using namespace geosun::splat::gui::telemetry;
+
+  // Normal steady-state breakdown.
+  StepTimingInput in{};
+  in.gpu_valid = true;
+  in.raster_fwd_ms = 4.0;
+  in.app_fwd_ms = 1.0;
+  in.losses_ms = 3.0;
+  in.app_bwd_ms = 1.5;
+  in.raster_bwd_ms = 9.0;
+  in.opt_reg_ms = 2.0;
+  in.gpu_step_total_ms = 20.5;
+  in.mrnf_amortized_ms = 0.5;
+  in.morton_amortized_ms = 0.2;
+  in.prefetch_wait_ms = 0.8;
+  in.wall_step_ms = 25.0;
+
+  const StepTimingSummary s = buildStepTimingSummary(in);
+  EXPECT_TRUE(s.valid);
+  EXPECT_NEAR(s.total_ms, 25.0, 1e-6);
+  EXPECT_EQ(s.bottleneck_index, 1);  // raster_bwd = 9.0 ms
+  EXPECT_TRUE(s.stages[1].is_bottleneck);
+  EXPECT_NEAR(s.stages[3].ms, 2.5, 1e-6);   // app_fwd + app_bwd
+  EXPECT_NEAR(s.stages[5].ms, 0.7, 1e-6);   // mrnf + morton
+  EXPECT_NEAR(s.stages[7].ms, 3.0, 1e-6);   // other host/viewport
+  double pct_sum = 0.0;
+  for (size_t i = 0; i < s.stages.size(); ++i) {
+    EXPECT_TRUE(std::isfinite(s.stages[i].pct));
+    EXPECT_GE(s.stages[i].pct, 0.0);
+    EXPECT_LE(s.stages[i].pct, 100.0);
+    EXPECT_EQ(s.stages[i].is_bottleneck, static_cast<int>(i) == s.bottleneck_index);
+    pct_sum += s.stages[i].pct;
+  }
+  EXPECT_NEAR(pct_sum, 100.0, 1e-4);
+
+  // Warmup zero state must never divide by zero.
+  const StepTimingSummary empty = buildStepTimingSummary(StepTimingInput{});
+  EXPECT_FALSE(empty.valid);
+  EXPECT_EQ(empty.bottleneck_index, -1);
+  for (const auto& st : empty.stages) {
+    EXPECT_DOUBLE_EQ(st.ms, 0.0);
+    EXPECT_DOUBLE_EQ(st.pct, 0.0);
+  }
+
+  // Skewed wall_step_ms < gpu_total + NaN guard.
+  StepTimingInput skew = in;
+  skew.wall_step_ms = 10.0;
+  skew.prefetch_wait_ms = std::numeric_limits<double>::quiet_NaN();
+  skew.mrnf_amortized_ms = -1.0;
+  const StepTimingSummary s_skew = buildStepTimingSummary(skew);
+  EXPECT_TRUE(s_skew.valid);
+  EXPECT_DOUBLE_EQ(s_skew.stages[7].ms, 0.0);
+  EXPECT_DOUBLE_EQ(s_skew.stages[6].ms, 0.0);
+  double skew_pct = 0.0;
+  for (const auto& st : s_skew.stages) {
+    EXPECT_TRUE(std::isfinite(st.ms) && st.ms >= 0.0);
+    EXPECT_TRUE(std::isfinite(st.pct) && st.pct >= 0.0 && st.pct <= 100.0);
+    skew_pct += st.pct;
+  }
+  EXPECT_NEAR(skew_pct, 100.0, 1e-4);
+}
+
+TEST(TelemetryMathTest, EvalUiModeMappingAndResumeReconciliation) {
+  using namespace geosun::splat::gui::telemetry;
+
+  EXPECT_EQ(deriveEvalUiMode(true, false), EvalUiMode::Holdout);
+  EXPECT_EQ(deriveEvalUiMode(true, true), EvalUiMode::EvalAll);
+  EXPECT_EQ(deriveEvalUiMode(false, true), EvalUiMode::SkipEval);
+  EXPECT_EQ(deriveEvalUiMode(false, false), EvalUiMode::SkipEval);
+
+  // Fresh scene: SkipEval sets eval_all = true so 100% frames train.
+  bool en = true;
+  bool eval_all = false;
+  int test_every = 8;
+  applyEvalUiMode(EvalUiMode::SkipEval, /*has_holdout_resume_ckpt=*/false, 8, en, eval_all, test_every);
+  EXPECT_FALSE(en);
+  EXPECT_TRUE(eval_all);
+
+  // Attached holdout checkpoint: SkipEval preserves eval_all = false.
+  en = true;
+  eval_all = false;
+  applyEvalUiMode(EvalUiMode::SkipEval, /*has_holdout_resume_ckpt=*/true, 8, en, eval_all, test_every);
+  EXPECT_FALSE(en);
+  EXPECT_FALSE(eval_all);
+
+  // EvalAll sets enable_eval = true, eval_all = true.
+  applyEvalUiMode(EvalUiMode::EvalAll, false, 8, en, eval_all, test_every);
+  EXPECT_TRUE(en);
+  EXPECT_TRUE(eval_all);
+
+  // Holdout restores test_every >= 2 from defaults when test_every < 2.
+  test_every = 0;
+  applyEvalUiMode(EvalUiMode::Holdout, false, 10, en, eval_all, test_every);
+  EXPECT_TRUE(en);
+  EXPECT_FALSE(eval_all);
+  EXPECT_EQ(test_every, 10);
+
+  test_every = 1;
+  applyEvalUiMode(EvalUiMode::Holdout, false, 1, en, eval_all, test_every);
+  EXPECT_EQ(test_every, 2);
+}
 #endif
 
 }  // namespace

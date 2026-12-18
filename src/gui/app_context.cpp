@@ -33,7 +33,7 @@ bool isSupportedStandaloneFile(const std::filesystem::path& p) {
 
 bool GuiAppContext::needsReplaceConfirm() const noexcept {
   return session.hasUnexportedResult() && !session.isLoading() &&
-         !session.isTraining() && !session.isExporting();
+         !session.isTraining() && !session.isExporting() && !session.isEvaluating();
 }
 
 void GuiAppContext::queueReplaceAction(PendingSceneAction action) {
@@ -124,6 +124,7 @@ void GuiAppContext::openDataset(const std::filesystem::path& dir, bool auto_load
     banner_error = err;
   } else {
     banner_error.clear();
+    last_dataset_had_explicit_config = !auto_load_config;
     clearViewportStateOnSceneReset();
     viewport_bridge.syncRenderSettingsFromConfig(
         session.config(), session.lockedClosedBlack(), render_settings);
@@ -132,13 +133,16 @@ void GuiAppContext::openDataset(const std::filesystem::path& dir, bool auto_load
 
 void GuiAppContext::openConfig(const std::filesystem::path& file) {
   if (file.empty()) return;
-  if (session.isTraining() || session.isLoading()) {
-    banner_error = "请先停止训练或等待加载完成后再加载配置文件";
+  if (session.isTraining() || session.isLoading() || session.isEvaluating()) {
+    banner_error = "请先停止训练、取消评估或等待加载完成后再加载配置文件";
     return;
   }
   std::string err;
   if (session.loadConfigJson(file, err)) {
     banner_error.clear();
+    if (!session.config().eval_all) {
+      run_persistence.enable_eval = true;
+    }
     viewport_bridge.syncRenderSettingsFromConfig(
         session.config(), session.lockedClosedBlack(), render_settings);
     syncCameraSplitFromConfig();
@@ -213,7 +217,7 @@ void GuiAppContext::clearResumeCheckpoint(bool restore_prior_config) {
 }
 
 bool GuiAppContext::requestStartTraining() {
-  if (session.isLoading() || session.isTraining() || session.isExporting()) {
+  if (session.isLoading() || session.isTraining() || session.isExporting() || session.isEvaluating()) {
     return false;
   }
   if (!isDatasetScene()) {
