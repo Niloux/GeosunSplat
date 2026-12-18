@@ -166,7 +166,7 @@ TEST(TrainConfigTest, TunedDefaultsAndStrictJsonValidation) {
   EXPECT_TRUE(cfg.use_depth_loss);
   EXPECT_FLOAT_EQ(cfg.depth_loss_weight, 2.0f);
   EXPECT_TRUE(cfg.use_normal_loss);
-  EXPECT_FLOAT_EQ(cfg.normal_loss_weight, 0.005f);
+  EXPECT_FLOAT_EQ(cfg.normal_loss_weight, 0.015f);
   EXPECT_FLOAT_EQ(cfg.depth_distortion_weight, 0.01f);
   EXPECT_TRUE(cfg.value_only_geometry_grad);
   EXPECT_FALSE(cfg.use_mip_filter);

@@ -508,6 +508,9 @@ __global__ void splat_regularizers_kernel(
     const float* __restrict__ splat_weight_accum,
     const float* __restrict__ frame_blend_weight,
     const uint8_t* __restrict__ splat_touched,
+    const float* __restrict__ trans_frac_ema,
+    const float* __restrict__ frame_transition_weight,
+    const float* __restrict__ frame_fg_weight,
     const float* __restrict__ sky_sh_coeffs_dev,
     float* __restrict__ v_means,
     float* __restrict__ v_quats,
@@ -768,6 +771,7 @@ __global__ void splat_regularizers_kernel(
       }
 
       // 2. Voxel-based GrazingSurfelPrior (0.25 m planar LAS surfels, 2x2x2 dual-grid lookup)
+      bool surfel_thick_applied = false;
       if (need_surfel_prior && best_s >= 0) {
         const float V = surfel_tbl.voxel_size;
         {
@@ -846,6 +850,7 @@ __global__ void splat_regularizers_kernel(
               // Term 1: Projected normal-axis thickness sigma_n = sqrt(sum_k s_k^2 (r_k . n_v)^2)
               // with C1 4 mm floor (flattens tilted long axes onto LAS plane without crushing s_min).
               if (cfg.surfel_w_thick > 0.0f && w_thick_gate > 0.0f) {
+                surfel_thick_applied = true;
                 const float sigma_n2 = s2[0] * u[0] * u[0] + s2[1] * u[1] * u[1] + s2[2] * u[2] * u[2];
                 const float sigma_n = sqrtf(fmaxf(sigma_n2, 0.0f));
                 if (sigma_n > cfg.thickness_floor_m) {
@@ -944,6 +949,53 @@ __global__ void splat_regularizers_kernel(
                 v_means[i * 3 + 2] += coef * best_nz;
               }
             }
+          }
+        }
+      }
+
+      // 2b. Uncovered solid spherical-blob flattening: active only when GrazingSurfelPrior did not
+      // already constrain thickness (e.g. LAS voids) and after normal_loss has oriented k_min.
+      // Shrinks ONLY s_min toward max(solid_blob_floor_m, solid_blob_max_ratio * s_mid) on opaque
+      // Solid splats, leaving tangent scales, fine objects (<8 mm), Sky, and Transition untouched.
+      const float blob_ramp =
+          (cfg.solid_blob_ramp_iters > 0)
+              ? clampf(float(iter - cfg.solid_blob_start_iter) / float(cfg.solid_blob_ramp_iters), 0.0f, 1.0f)
+              : 1.0f;
+      if (!surfel_thick_applied && is_touched && cfg.solid_blob_flat_weight > 0.0f &&
+          v_log_scales != nullptr && iter >= cfg.solid_blob_start_iter && blob_ramp > 0.0f) {
+        const float op_denom = fmaxf(cfg.solid_blob_op_hi - cfg.solid_blob_op_lo, 1e-4f);
+        const float op_gate = clampf((op - cfg.solid_blob_op_lo) / op_denom, 0.0f, 1.0f);
+        bool fg_present = true;
+        float trans_frac = (trans_frac_ema != nullptr) ? clampf(trans_frac_ema[i], 0.0f, 1.0f) : 0.0f;
+        if (frame_fg_weight != nullptr) {
+          const float fg_w = fmaxf(frame_fg_weight[i], 0.0f);
+          if (fg_w <= 1e-4f) {
+            fg_present = false;
+          } else if (frame_transition_weight != nullptr) {
+            trans_frac = fmaxf(trans_frac, clampf(frame_transition_weight[i] / fg_w, 0.0f, 1.0f));
+          }
+        }
+        const float solid_gate = fg_present ? clampf(1.0f - 2.0f * trans_frac, 0.0f, 1.0f) : 0.0f;
+        const float w_blob = cfg.solid_blob_flat_weight * blob_ramp * op_gate * solid_gate * w_pix;
+        if (w_blob > 0.0f) {
+          const float sc[3] = {
+              expf(clampf(ls[0], -12.0f, 2.0f)),
+              expf(clampf(ls[1], -12.0f, 2.0f)),
+              expf(clampf(ls[2], -12.0f, 2.0f))};
+          int k_min = 0;
+          if (sc[1] < sc[k_min]) k_min = 1;
+          if (sc[2] < sc[k_min]) k_min = 2;
+          const int ka = (k_min == 0) ? 1 : 0;
+          const int kb = (k_min == 2) ? 1 : 2;
+          const float s_min = sc[k_min];
+          const float s_mid = fminf(sc[ka], sc[kb]);
+          const float target_floor = fmaxf(cfg.solid_blob_floor_m, cfg.solid_blob_max_ratio * s_mid);
+          if (s_min > target_floor && ls[k_min] > -12.0f && ls[k_min] < 2.0f) {
+            const float excess = s_min - target_floor;
+            const float tau_sq = cfg.surfel_tau_n * cfg.surfel_tau_n;
+            const float denom_b = tau_sq + excess * excess;
+            l_geom += 0.5f * w_blob * log1pf((excess * excess) / tau_sq);
+            v_log_scales[i * 3 + k_min] += (w_blob * excess * s_min) / denom_b;
           }
         }
       }
@@ -1553,7 +1605,8 @@ void GrazingSurfelPrior::accumulate(
       in.means, in.quats, in.log_scales, in.logit_opacities, in.sh0, in.sb_lobes,
       in.free_mask, in.max_screen_share_accum, in.frame_screen_share,
       in.behind_distrust_accum, in.behind_distrust, in.splat_weight_accum, in.frame_blend_weight,
-      in.splat_touched, in.sky_sh_coeffs_dev,
+      in.splat_touched, in.trans_frac_ema, in.frame_transition_weight, in.frame_fg_weight,
+      in.sky_sh_coeffs_dev,
       grad_out.v_means, grad_out.v_quats, grad_out.v_log_scales,
       grad_out.v_logit_opacities, grad_out.v_sh0, grad_out.v_sb_lobes,
       record_scalars ? scalar_accum_.data() : nullptr);

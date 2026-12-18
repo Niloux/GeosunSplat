@@ -24,7 +24,11 @@ struct GeometryLossConfig {
   int free_space_ramp_iters = 0;
 
   bool use_normal_loss = true;
-  float normal_loss_weight = 0.005f;
+  float normal_loss_weight = 0.015f;
+  float transition_normal_scale = 0.25f;
+  float normal_error_map_weight = 0.06f;
+  float normal_error_map_deadband = 0.0603f;  // 1 - cos(20 deg)
+  float depth_error_map_weight = 0.25f;
 
   float depth_distortion_weight = 0.01f;
   float distortion_alpha_floor = 0.80f;
@@ -68,6 +72,7 @@ struct GeometryLossOutput {
   float* free_space_weight = nullptr;            // [H, W] (overwritten)
   float* behind_surface_weight = nullptr;        // [H, W] (overwritten)
   float* prior_surface_depth = nullptr;          // [H, W] (overwritten)
+  float* pixel_error_map = nullptr;              // [H, W] optional MRNF error map (accumulated +=)
 
   float depth_loss = 0.0f;
   float free_space_loss = 0.0f;

@@ -168,6 +168,7 @@ __global__ void geometry_loss_kernel(
     float* __restrict__ free_space_weight_map,
     float* __restrict__ behind_surface_weight_map,
     float* __restrict__ prior_surface_depth,
+    float* __restrict__ pixel_error_map,
     float* __restrict__ scalar_accum) {
   __shared__ float s_l[4][256];
   int tid = threadIdx.y * blockDim.x + threadIdx.x;
@@ -193,6 +194,7 @@ __global__ void geometry_loss_kernel(
     float bk_lim = 0.0f;
     float fs_lim = 0.0f;
     float d_prior_out = 0.0f;
+    float geom_err = 0.0f;
     bool boundary_deadzone = false;
     bool d_gt_valid = false;
     float d_gt = 0.0f;
@@ -248,6 +250,16 @@ __global__ void geometry_loss_kernel(
           if (!boundary_deadzone) {
             const float d_safe = fmaxf(d_pred, 1e-3f);
             const float err = logf(d_safe) - logf(fmaxf(d_gt, 1e-3f));
+            if (pixel_error_map != nullptr && is_solid &&
+                iter >= cfg.normal_start_iter && a >= 0.50f &&
+                cfg.depth_error_map_weight > 0.0f) {
+              const float err_map_db = fmaxf(0.030f / fmaxf(d_gt, 0.25f), 0.020f);
+              const float d_exc = fmaxf(0.0f, fabsf(err) - err_map_db);
+              if (d_exc > 0.0f) {
+                geom_err += cfg.depth_error_map_weight * sqrtf(fmaxf(metric_decay, 0.0f)) *
+                            fminf(d_exc, 0.15f);
+              }
+            }
             const float deadband = fmaxf(0.015f / fmaxf(d_gt, 0.25f), 0.008f);
             float err_db = 0.0f;
             if (err > deadband) err_db = err - deadband;
@@ -385,12 +397,21 @@ __global__ void geometry_loss_kernel(
           float ny = py * inv_len;
           float nz = pz * inv_len;
           float dot_ng = nx * gx + ny * gy + nz * gz;
-          float w_n = cfg.normal_loss_weight * roi_w * inv_norm;
+          const float band_scale = is_solid ? 1.0f : cfg.transition_normal_scale;
+          float w_n = cfg.normal_loss_weight * band_scale * roi_w * inv_norm;
           l_norm = w_n * (1.0f - dot_ng);
 
           v_n0 = -w_n * (gx - dot_ng * nx) * inv_len;
           v_n1 = -w_n * (gy - dot_ng * ny) * inv_len;
           v_n2 = -w_n * (gz - dot_ng * nz) * inv_len;
+
+          if (pixel_error_map != nullptr && is_solid && cfg.normal_error_map_weight > 0.0f) {
+            const float n_err = clampf(1.0f - dot_ng, 0.0f, 1.0f);
+            const float n_exc = fmaxf(0.0f, n_err - cfg.normal_error_map_deadband);
+            if (n_exc > 0.0f) {
+              geom_err += cfg.normal_error_map_weight * n_exc;
+            }
+          }
         }
       }
     }
@@ -475,6 +496,9 @@ __global__ void geometry_loss_kernel(
       v_normal_cam_value_only[1 * hw + idx] = v_n1;
       v_normal_cam_value_only[2 * hw + idx] = v_n2;
     }
+    if (pixel_error_map != nullptr && geom_err > 0.0f) {
+      pixel_error_map[idx] += roi_w * geom_err;
+    }
   }
 
   if (scalar_accum) {
@@ -543,6 +567,7 @@ void GeometryLossRunner::compute(
       out.v_median_depth, out.v_depth_m2, out.v_normal_cam_value_only,
       out.behind_surface_limit, out.free_space_limit,
       out.free_space_weight, out.behind_surface_weight, out.prior_surface_depth,
+      out.pixel_error_map,
       record_scalars ? scalar_accum_.data() : nullptr);
   GSPLAT_CUDA_CHECK(cudaGetLastError());
 

@@ -34,6 +34,17 @@ struct SplatRegularizerConfig {
   float surfel_r_cov_max = 0.030f;      // 30 mm upper clamp on in-plane minor radius floor
   float surfel_giant_s_max = 0.30f;     // Exclude giant floaters (> 30 cm) from cov/op floor
 
+  // Uncovered solid spherical-blob flattening (active only when GrazingSurfelPrior does not cover the splat
+  // and after normal_loss has oriented k_min; shrinks ONLY s_min toward max(solid_blob_floor_m,
+  // solid_blob_max_ratio * s_mid) on opaque Solid splats, leaving tangent scales, fine objects, and Transition untouched).
+  float solid_blob_flat_weight = 0.0f;  // Trainer sets 0.6f; default 0.0f keeps isolated unit tests focused
+  int solid_blob_start_iter = 0;        // Trainer sets normal_start_iter + 500
+  int solid_blob_ramp_iters = 0;        // Trainer sets 1500
+  float solid_blob_floor_m = 0.008f;    // 8 mm floor: exempts fine non-planar details, targets bloated spheres
+  float solid_blob_max_ratio = 0.45f;
+  float solid_blob_op_lo = 0.25f;
+  float solid_blob_op_hi = 0.55f;
+
   // Splat geometry & color regularizers
   int total_iterations = 0;  // 0 = constant weight for unit tests; Trainer sets cfg_.total_iterations
   float opacity_reg = 0.005f;
@@ -82,6 +93,9 @@ struct SplatRegularizerInput {
   const float* splat_weight_accum = nullptr;     // [N]
   const float* frame_blend_weight = nullptr;     // [N] (single-frame coverage, cleared each step)
   const uint8_t* splat_touched = nullptr;        // [N] (1=touched by current frame)
+  const float* trans_frac_ema = nullptr;         // [N] optional MRNF Transition fraction EMA in [0,1]
+  const float* frame_transition_weight = nullptr;// [N] optional current-frame Transition blend weight
+  const float* frame_fg_weight = nullptr;        // [N] optional current-frame foreground blend weight
   const int32_t* vis_gids = nullptr;             // Optional sparse visible list [vis_count]
   int vis_count = 0;
   const float* sky_sh_coeffs_dev = nullptr;      // Optional [((deg+1)^2)*3] device skybox SH

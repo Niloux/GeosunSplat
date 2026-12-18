@@ -141,6 +141,7 @@ class MrnfController {
   const float* behind_ema_data() const noexcept { return behind_ema_.data(); }
   const float* front_ema_data() const noexcept { return front_ema_.data(); }
   const float* obs_ema_data() const noexcept { return obs_ema_.data(); }
+  const float* trans_frac_ema_data() const noexcept { return trans_frac_ema_.data(); }
 
   void download_peak_importance(std::vector<float>& out, int count, cudaStream_t stream = nullptr) const;
   void download_birth_iters(std::vector<int32_t>& out, int count, cudaStream_t stream = nullptr) const;

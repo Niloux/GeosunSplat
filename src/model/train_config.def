@@ -32,7 +32,7 @@ GSPLAT_BOOL_FIELD(use_mask, true, "--use-mask", "Enable 4-band semantic mask los
 GSPLAT_BOOL_FIELD(use_depth_loss, true, "--use-depth-loss", "Enable metric ray depth supervision")
 GSPLAT_FLOAT_FIELD(depth_loss_weight, 2.0f, "--depth-loss-weight", 0.0f, 100.0f, "Metric ray depth Huber loss weight")
 GSPLAT_BOOL_FIELD(use_normal_loss, true, "--use-normal-loss", "Enable OpenCV camera-space normal supervision")
-GSPLAT_FLOAT_FIELD(normal_loss_weight, 0.005f, "--normal-loss-weight", 0.0f, 100.0f, "Normal alignment loss weight")
+GSPLAT_FLOAT_FIELD(normal_loss_weight, 0.015f, "--normal-loss-weight", 0.0f, 100.0f, "Normal alignment loss weight")
 GSPLAT_FLOAT_FIELD(depth_distortion_weight, 0.01f, "--depth-distortion-weight", 0.0f, 100.0f, "Dimensionless depth distortion loss weight")
 GSPLAT_BOOL_FIELD(value_only_geometry_grad, true, "--value-only-geometry-grad", "Block external depth/normal gradient into alpha/opacity")
 GSPLAT_BOOL_FIELD(use_mip_filter, false, "--use-mip-filter", "Enable GOFish calibrated transverse Mip anti-aliasing filter")

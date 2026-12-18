@@ -1325,6 +1325,7 @@ Result<TrainStepMetrics> Trainer::step_frame(
   geom_out.free_space_weight = free_space_weight_.data();
   geom_out.behind_surface_weight = behind_surface_weight_.data();
   geom_out.prior_surface_depth = prior_surface_depth_.data();
+  geom_out.pixel_error_map = pixel_error_map_.data();
   geom_loss_.compute(geom_cfg, geom_in, geom_out, stream);
   GSPLAT_CUDA_CHECK(cudaGetLastError());
 
@@ -1474,6 +1475,9 @@ Result<TrainStepMetrics> Trainer::step_frame(
     reg_cfg.use_surfel_prior = true;
     reg_cfg.surfel_start_iter = surfel_start;
     reg_cfg.surfel_ramp_iters = (cfg_.iterations >= 2000) ? 1000 : 0;
+    reg_cfg.solid_blob_flat_weight = (cfg_.use_normal_loss && cfg_.normal_loss_weight > 0.0f) ? 0.6f : 0.0f;
+    reg_cfg.solid_blob_start_iter = (cfg_.iterations >= 2000) ? (fs_start + 500) : 0;
+    reg_cfg.solid_blob_ramp_iters = (cfg_.iterations >= 2000) ? 1500 : 0;
     reg_cfg.total_iterations = cfg_.iterations;
     reg_cfg.opacity_reg = cfg_.opacity_reg;
     reg_cfg.scale_reg = cfg_.scale_reg;
@@ -1514,6 +1518,9 @@ Result<TrainStepMetrics> Trainer::step_frame(
     reg_in.splat_weight_accum = splat_weight_accum_.data();
     reg_in.frame_blend_weight = frame_blend_weight_.data();
     reg_in.splat_touched = splat_touched_.data();
+    reg_in.trans_frac_ema = mrnf_.trans_frac_ema_data();
+    reg_in.frame_transition_weight = frame_transition_weight_.data();
+    reg_in.frame_fg_weight = frame_fg_weight_.data();
     reg_in.vis_gids = saved.vis_gids;
     reg_in.vis_count = saved.visible_count;
     reg_in.sky_sh_coeffs_dev = bg_is_image ? skybox_.coeffs.data() : nullptr;
