@@ -13,7 +13,7 @@ namespace geosun::splat {
 enum class MrnfRefineMode : uint8_t {
   Full = 0,
   CleanupOnly = 1,   // stop_refine: Phase 1 + Phase 2 + reset accumulators (no split/exchange/decay)
-  FinalCleanup = 2,  // final_iter: dead/NaN/ghost/behind/stale cleanup only (no capsule, no split)
+  FinalCleanup = 2,  // final_iter: dead/NaN/ghost/stale cleanup only (no capsule, no split)
 };
 
 struct MrnfConfig {
@@ -40,7 +40,6 @@ struct MrnfConfig {
 
   float camera_capsule_radius_m = 0.15f;
   float cropbox_growth_inside = 0.95f;
-  int behind_start_iter = 0;
 
   // Rendered-only post-refine gentle decay
   float opacity_decay = 0.004f;
@@ -68,8 +67,6 @@ struct MrnfModelBuffers {
   float* transition_weight_accum = nullptr;         // sum of blend weight in Transition pixels
   float* transition_total_weight_accum = nullptr;   // sum of blend weight in foreground (Solid||Transition) pixels
   float* splat_weight_accum = nullptr;              // total linear blend weight
-  float* behind_distrust_accum = nullptr;           // linear behind-surface evidence
-  float* front_confirm_accum = nullptr;             // linear front-surface confirmation
   uint32_t* rendered_count_accum = nullptr;         // touched frame count in window
   float* max_screen_share_accum = nullptr;          // peak dimensionless angular screen share in window
   float* blend_peak_accum = nullptr;                // peak w_i = alpha_i * T_i in window
@@ -79,7 +76,6 @@ struct MrnfRefineStats {
   int pruned_dead = 0;
   int pruned_capsule = 0;
   int pruned_ghost = 0;
-  int pruned_behind = 0;
   int pruned_stale = 0;
   int retired_dead_zone = 0;
   int exchanged_slots = 0;
@@ -120,7 +116,7 @@ class MrnfController {
                          MrnfRefineMode mode = MrnfRefineMode::Full);
 
   // Periodic 63-bit Morton Z-order reorder: compacts active splats to [0 .. active_count)
-  // and permutes all 10 persistent MRNF states + all non-null accumulators in lockstep.
+  // and permutes all 7 persistent MRNF states + all non-null accumulators in lockstep.
   int morton_reorder(MrnfModelBuffers& model,
                      GpuBuffer<int>& out_new_to_old,
                      cudaStream_t stream = nullptr);
@@ -138,9 +134,6 @@ class MrnfController {
   int delayed_retirement_iters() const noexcept;
   int num_views() const noexcept { return num_views_; }
 
-  const float* behind_ema_data() const noexcept { return behind_ema_.data(); }
-  const float* front_ema_data() const noexcept { return front_ema_.data(); }
-  const float* obs_ema_data() const noexcept { return obs_ema_.data(); }
   const float* trans_frac_ema_data() const noexcept { return trans_frac_ema_.data(); }
 
   void download_peak_importance(std::vector<float>& out, int count, cudaStream_t stream = nullptr) const;
@@ -154,8 +147,7 @@ class MrnfController {
     return capsule_segs_.capacity_bytes() + capsule_chunk_aabbs_.capacity_bytes() +
            peak_blend_.capacity_bytes() + sens_ema_.capacity_bytes() +
            sens_views_ema_.capacity_bytes() + area_ema_.capacity_bytes() +
-           behind_ema_.capacity_bytes() + front_ema_.capacity_bytes() +
-           obs_ema_.capacity_bytes() + trans_frac_ema_.capacity_bytes() +
+           trans_frac_ema_.capacity_bytes() +
            birth_iter_.capacity_bytes() + visit_state_.capacity_bytes() +
            view_err_.capacity_bytes() + need_scores_.capacity_bytes() +
            keys_in_.capacity_bytes() + keys_out_.capacity_bytes() +
@@ -183,14 +175,11 @@ class MrnfController {
   GpuBuffer<float> capsule_segs_;
   GpuBuffer<float> capsule_chunk_aabbs_;  // [num_capsule_chunks_ * 6] (already padded by chunk max radius)
 
-  // 10 persistent per-splat state buffers (40 B/splat)
+  // 7 persistent per-splat state buffers (28 B/splat)
   GpuBuffer<float> peak_blend_;       // [capacity_]
   GpuBuffer<float> sens_ema_;         // [capacity_]
   GpuBuffer<float> sens_views_ema_;   // [capacity_]
   GpuBuffer<float> area_ema_;         // [capacity_] linear EMA of splat_weight_accum (effective pixel area)
-  GpuBuffer<float> behind_ema_;       // [capacity_]
-  GpuBuffer<float> front_ema_;        // [capacity_]
-  GpuBuffer<float> obs_ema_;          // [capacity_]
   GpuBuffer<float> trans_frac_ema_;   // [capacity_]
   GpuBuffer<int32_t> birth_iter_;     // [capacity_]
   GpuBuffer<uint32_t> visit_state_;   // [capacity_] (unrendered_streak << 16) | total_renders

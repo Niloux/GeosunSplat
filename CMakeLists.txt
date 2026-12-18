@@ -186,7 +186,7 @@ add_library(gsplat_train STATIC
     src/engine/appearance/physical_appearance_chain.cu
     src/engine/losses/photometric_losses.cu
     src/engine/losses/geometry_losses.cu
-    src/engine/losses/grazing_surfel_prior.cu
+    src/engine/losses/splat_regularizer.cu
     src/engine/optim/joint_adam_optimizer.cu
     src/engine/density/mrnf_controller.cu
     src/engine/eval/eval_flip.cu

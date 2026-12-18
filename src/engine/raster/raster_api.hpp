@@ -89,11 +89,6 @@ struct RasterBackwardIn {
     const float* pixel_error_map = nullptr;
     const float* free_space_limit = nullptr;      // [H * W] >0 max empty air depth along ray
     const float* free_space_weight = nullptr;     // [H * W] per-pixel free-space suppression weight
-    const float* behind_surface_limit = nullptr;  // [H * W] >0 behind kill, -2 glass, -1 opaque edge/192
-    const float* behind_surface_weight = nullptr; // [H * W] per-pixel behind-surface kill weight
-    const float* prior_surface_depth = nullptr;   // [H * W] >0 solid prior depth, <0 Transition 192 (-dc)
-    const float* behind_distrust = nullptr;       // [N] per-splat ghost confidence in [0,1] (nullptr => 1.0)
-    const uint8_t* in_roi_mask = nullptr;         // [N] optional cropbox ROI mask (nullptr => all in ROI)
     const uint8_t* mask_band = nullptr;           // [H * W] MaskBand (0=Ignore, 1=Sky, 2=Transition, 3=Solid; nullptr => Solid)
     float hole_sens_weight = 1.0f;                // Weight on alpha-hole exposure term (Delta T_final)^2 in marginal sens
 };
@@ -113,8 +108,6 @@ struct GaussianGradOut {
     float* frame_marginal_sens = nullptr;   // Per-frame exact removal marginal sensitivity sum_{p in fg} m_i(p)
     float* frame_transition_weight = nullptr; // Per-frame sum_{p in Transition} w_i
     float* frame_fg_weight = nullptr;       // Per-frame sum_{p in fg} w_i (Solid || Transition)
-    float* behind_distrust_accum = nullptr;
-    float* front_confirm_accum = nullptr;   // Weight accumulated matching |tau - |d_prior|| <= tol (T_i >= 0.50)
     float* blend_peak_accum = nullptr;      // Max w_i = alpha_i * T_i per splat computed in backward
     uint8_t* splat_touched = nullptr;
     bool skip_dense_zero = false;           // Caller already owns zeroed N-buffers and clears vis_gids sparsely

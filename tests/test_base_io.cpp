@@ -167,7 +167,11 @@ TEST(TrainConfigTest, TunedDefaultsAndStrictJsonValidation) {
   EXPECT_FLOAT_EQ(cfg.depth_loss_weight, 2.0f);
   EXPECT_TRUE(cfg.use_normal_loss);
   EXPECT_FLOAT_EQ(cfg.normal_loss_weight, 0.015f);
-  EXPECT_FLOAT_EQ(cfg.depth_distortion_weight, 0.01f);
+  EXPECT_FLOAT_EQ(cfg.depth_normal_weight, 0.020f);
+  EXPECT_FLOAT_EQ(cfg.normal_consistency_weight, 0.020f);
+  EXPECT_FLOAT_EQ(cfg.depth_distortion_weight, 0.015f);
+  EXPECT_FLOAT_EQ(cfg.solid_opacity_entropy_weight, 0.002f);
+  EXPECT_FLOAT_EQ(cfg.solid_flat_weight, 0.6f);
   EXPECT_TRUE(cfg.value_only_geometry_grad);
   EXPECT_FALSE(cfg.use_mip_filter);
   EXPECT_TRUE(cfg.raster_tile_ray_sort);
@@ -500,7 +504,7 @@ TEST(SupervisionPackAndSceneBundleTest, RoundTripAndMaskPriorityDownsample) {
     ofs.write(reinterpret_cast<const char*>(row), 27);
   }
 
-  // 4. Write SceneBundle v3 (scene.dat)
+  // 4. Write SceneBundle v4 (scene.dat)
   geosun::SceneBundle sb;
   sb.flags = geosun::SceneBundle::kFlagHasCropbox |
              geosun::SceneBundle::kFlagHasCropboxRotation |
@@ -511,7 +515,8 @@ TEST(SupervisionPackAndSceneBundleTest, RoundTripAndMaskPriorityDownsample) {
              geosun::SceneBundle::kFlagHasSolidMaskBand |
              geosun::SceneBundle::kFlagHasSupervisionPack |
              geosun::SceneBundle::kFlagNormalsOct16 |
-             geosun::SceneBundle::kFlagMasksBand2Bit;
+             geosun::SceneBundle::kFlagMasksBand2Bit |
+             geosun::SceneBundle::kFlagSparseObservedDepth;
   sb.registered_images = 1;
   sb.selected_images = 1;
   sb.init_point_count = 2;
@@ -622,6 +627,101 @@ TEST(SupervisionPackAndSceneBundleTest, RoundTripAndMaskPriorityDownsample) {
   std::string missing_err;
   EXPECT_FALSE(missing_pack_pf.init(colmap->frames, root / "missing_supervision.pack", opts, missing_err));
   EXPECT_NE(missing_err.find("Required supervision pack not found"), std::string::npos);
+}
+
+TEST(SceneBundleV4ContractTest, SparseObservedDepthAndDecoupledNormalsVerifyCleanly) {
+  const auto root = std::filesystem::temp_directory_path() / "geosun_test_bundle_v4_contract";
+  TempDirGuard guard(root);
+
+  EXPECT_EQ(geosun::SceneBundle::kVersion, 4u);
+
+  constexpr uint16_t kW = 4;
+  constexpr uint16_t kH = 4;
+  const std::vector<uint8_t> mask_u8(kW * kH, 255u);
+  std::vector<uint16_t> sparse_depth(kW * kH, 0u);
+  sparse_depth[5] = 20000u;  // single sparse LAS/SfM pixel surrounded by 0 holes
+  std::vector<uint16_t> dense_normal(kW * kH, geosun::EncodeOct16Normal(0.0f, 0.0f, -1.0f));
+  std::vector<uint16_t> zero_depth(kW * kH, 0u);
+
+  const auto pack_path = root / "supervision.pack";
+  geosun::SceneBundle sb{};
+  sb.flags = geosun::SceneBundle::kFlagHasMasks |
+             geosun::SceneBundle::kFlagHasDepths |
+             geosun::SceneBundle::kFlagHasNormals |
+             geosun::SceneBundle::kFlagHasSupervision |
+             geosun::SceneBundle::kFlagHasSupervisionPack |
+             geosun::SceneBundle::kFlagNormalsOct16 |
+             geosun::SceneBundle::kFlagMasksBand2Bit |
+             geosun::SceneBundle::kFlagSparseObservedDepth;
+  sb.registered_images = 2;
+  sb.selected_images = 2;
+  geosun::SceneBundle::CameraRecord cam{};
+  cam.camera_id = 1;
+  cam.model_id = geosun::SceneBundle::kModelOpenCvFisheye;
+  cam.image_width = kW;
+  cam.image_height = kH;
+  cam.sup_width = kW;
+  cam.sup_height = kH;
+  cam.params = {4.0, 4.0, 2.0, 2.0, 0.0, 0.0, 0.0, 0.0};
+  sb.cameras.push_back(cam);
+
+  {
+    geosun::SupervisionPackWriter writer(pack_path, 2);
+    geosun::SupervisionChunkData c0{};
+    c0.image_id = 1;
+    c0.mask_w = kW; c0.mask_h = kH; c0.sup_w = kW; c0.sup_h = kH;
+    c0.channels = geosun::kPackChannelMask | geosun::kPackChannelDepth | geosun::kPackChannelNormal;
+    c0.mask_packed = geosun::PackMaskBands2Bit(mask_u8.data(), mask_u8.size(), false);
+    c0.depth_u16 = sparse_depth;
+    c0.normal_oct16 = dense_normal;
+    auto b0 = geosun::EncodeSupervisionChunk(c0, geosun::kPackCodecByteShuffleZlib1);
+
+    geosun::SceneBundle::ImageRecord r0{};
+    r0.name = "L/0001.JPG"; r0.camera_id = 1; r0.image_id = 1;
+    r0.depth_min_m = 1.0f; r0.depth_max_m = 10.0f;
+    writer.WriteChunkBytes(b0.data(), b0.size(), r0.pack_offset, r0.pack_bytes);
+    sb.images.push_back(r0);
+
+    geosun::SupervisionChunkData c1 = c0;
+    c1.image_id = 2;
+    c1.depth_u16 = zero_depth;
+    auto b1 = geosun::EncodeSupervisionChunk(c1, geosun::kPackCodecByteShuffleZlib1);
+    geosun::SceneBundle::ImageRecord r1{};
+    r1.name = "L/0002.JPG"; r1.camera_id = 1; r1.image_id = 2;
+    r1.depth_min_m = 0.0f; r1.depth_max_m = 0.0f;
+    writer.WriteChunkBytes(b1.data(), b1.size(), r1.pack_offset, r1.pack_bytes);
+    sb.images.push_back(r1);
+    writer.Finalize();
+  }
+
+  const auto bundle_path = root / "scene.dat";
+  geosun::WriteSceneBundle(bundle_path, sb);
+  std::string err;
+  geosun::SupervisionPackStats stats{};
+  EXPECT_TRUE(geosun::TryVerifySupervisionPack(pack_path, sb, &stats, err)) << err;
+  EXPECT_EQ(stats.total_depth_pixels, 1u);
+  EXPECT_EQ(stats.total_normal_pixels, 32u);
+  EXPECT_EQ(stats.image_depth_pixels[1], 0u);
+  EXPECT_EQ(stats.image_normal_pixels[1], 16u);
+
+  // Non-zero depth range on a 0-depth frame must fail verification.
+  sb.images[1].depth_max_m = 5.0f;
+  EXPECT_FALSE(geosun::TryVerifySupervisionPack(pack_path, sb, nullptr, err));
+
+  // Legacy v3 scene.dat must be rejected explicitly.
+  std::ifstream in(bundle_path, std::ios::binary);
+  std::vector<uint8_t> raw((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  in.close();
+  const uint32_t v3 = 3u;
+  std::memcpy(raw.data() + 4, &v3, 4);
+  const uint64_t hash = geosun::detail::SceneBundleFnv1a64(raw.data(), raw.size() - 8);
+  std::memcpy(raw.data() + raw.size() - 8, &hash, 8);
+  const auto v3_path = root / "legacy_v3.dat";
+  std::ofstream out(v3_path, std::ios::binary);
+  out.write(reinterpret_cast<const char*>(raw.data()), static_cast<std::streamsize>(raw.size()));
+  out.close();
+  geosun::SceneBundle loaded{};
+  EXPECT_FALSE(geosun::TryReadSceneBundle(v3_path, loaded, err));
 }
 
 TEST(ScenePolicyTest, FreeVramClampsCapAndEvalSplitMatchesOrder) {

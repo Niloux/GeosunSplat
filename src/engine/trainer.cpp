@@ -242,34 +242,19 @@ Status Trainer::init(
     const int ref_n = int(reference_las_xyz->size() / 3);
     GpuBuffer<float> ref_pts_gpu;
     ref_pts_gpu.upload(*reference_las_xyz, active_stream);
-    surfel_prior_.build_from_points(
-        ref_pts_gpu.data(), ref_n, 0.25f, active_stream, nullptr,
-        (cfg_.crop_to_cropbox && cropbox_.enabled) ? &cropbox_ : nullptr);
     optimizer_.init(max_cap, model_.num_sb_lobes, active_stream);
     mrnf_.init(max_cap, int(model_.count()), int(train_indices_.size()),
                cam_centers_xyz, ref_pts_gpu.data(), 0.15f, active_stream, nullptr, ref_n);
     GSPLAT_CUDA_CHECK(cudaStreamSynchronize(active_stream));
   } else {
-    surfel_prior_.build_from_points(
-        model_.means.data(), int(model_.count()), 0.25f, active_stream, model_.free_mask.data(),
-        (cfg_.crop_to_cropbox && cropbox_.enabled) ? &cropbox_ : nullptr);
     optimizer_.init(max_cap, model_.num_sb_lobes, active_stream);
     mrnf_.init(max_cap, int(model_.count()), int(train_indices_.size()),
                cam_centers_xyz, model_.means.data(), 0.15f, active_stream, model_.free_mask.data());
   }
-  if (surfel_prior_.is_ready()) {
-    surfel_prior_.refresh_live_counts(
-        model_.means.data(), model_.logit_opacities.data(), model_.free_mask.data(),
-        int(model_.count()), active_stream);
-    geosun::splat::log::info(
-        "[GrazingSurfelPrior] built {} planar LAS voxel surfels (voxel={:.2f} m)",
-        surfel_prior_.num_surfels(), surfel_prior_.voxel_size());
-  }
-  surfel_stats_logged_ = false;
 
   ensure_splat_buffers(max_cap, active_stream);
 
-  h_loss_scalars_.resize(11);
+  h_loss_scalars_.resize(10);
   std::memset(h_loss_scalars_.data(), 0, h_loss_scalars_.bytes());
   if (ev_scalars_ready_ == nullptr) {
     GSPLAT_CUDA_CHECK(cudaEventCreateWithFlags(&ev_scalars_ready_, cudaEventDisableTiming));
@@ -618,11 +603,9 @@ void Trainer::update_memory_breakdown() {
       splat_weight_accum_.capacity_bytes() + frame_blend_weight_.capacity_bytes() +
       frame_splat_error_.capacity_bytes() + frame_marginal_sens_.capacity_bytes() +
       frame_transition_weight_.capacity_bytes() + frame_fg_weight_.capacity_bytes() +
-      behind_distrust_accum_.capacity_bytes() + front_confirm_accum_.capacity_bytes() +
-      behind_distrust_.capacity_bytes() + in_roi_mask_.capacity_bytes() +
       splat_touched_.capacity_bytes() + mrnf_reset_slots_.capacity_bytes() +
       mrnf_new_to_old_.capacity_bytes() +
-      mrnf_.gpu_memory_bytes() + surfel_prior_.gpu_memory_bytes();
+      mrnf_.gpu_memory_bytes() + splat_reg_.gpu_memory_bytes();
   b.arena_mapped_bytes = arena_.mapped_bytes();
   b.arena_peak_bytes = arena_.peak_used_bytes();
   b.frame_app_bytes =
@@ -635,9 +618,8 @@ void Trainer::update_memory_breakdown() {
       v_expected_depth_coupled_.capacity_bytes() + v_expected_depth_value_only_.capacity_bytes() +
       v_median_depth_.capacity_bytes() + v_depth_m2_.capacity_bytes() +
       v_normal_cam_value_only_.capacity_bytes() + v_bg_rgb_.capacity_bytes() +
-      pixel_error_map_.capacity_bytes() + behind_surface_limit_.capacity_bytes() +
+      pixel_error_map_.capacity_bytes() +
       free_space_limit_.capacity_bytes() + free_space_weight_.capacity_bytes() +
-      behind_surface_weight_.capacity_bytes() + prior_surface_depth_.capacity_bytes() +
       appearance_.gpu_memory_bytes() + photo_loss_.gpu_memory_bytes() +
       geom_loss_.gpu_memory_bytes() + evaluator_.gpu_memory_bytes();
   b.snapshot_bytes = snapshot_gpu_bytes_.load(std::memory_order_relaxed);
@@ -967,11 +949,8 @@ void Trainer::ensure_frame_buffers(int width, int height, cudaStream_t stream) {
   v_normal_cam_value_only_.resize(3 * hw, stream);
   v_bg_rgb_.resize(3 * hw, stream);
   pixel_error_map_.resize(hw, stream);
-  behind_surface_limit_.resize(hw, stream);
   free_space_limit_.resize(hw, stream);
   free_space_weight_.resize(hw, stream);
-  behind_surface_weight_.resize(hw, stream);
-  prior_surface_depth_.resize(hw, stream);
 }
 
 void Trainer::ensure_splat_buffers(int capacity, cudaStream_t stream) {
@@ -1008,10 +987,6 @@ void Trainer::ensure_splat_buffers(int capacity, cudaStream_t stream) {
   frame_marginal_sens_.resize(capacity, stream);
   frame_transition_weight_.resize(capacity, stream);
   frame_fg_weight_.resize(capacity, stream);
-  behind_distrust_accum_.resize(capacity, stream);
-  front_confirm_accum_.resize(capacity, stream);
-  behind_distrust_.resize(capacity, stream);
-  in_roi_mask_.resize(capacity, stream);
   splat_touched_.resize(capacity, stream);
 
   max_screen_share_accum_.zero(stream);
@@ -1030,10 +1005,6 @@ void Trainer::ensure_splat_buffers(int capacity, cudaStream_t stream) {
   frame_marginal_sens_.zero(stream);
   frame_transition_weight_.zero(stream);
   frame_fg_weight_.zero(stream);
-  behind_distrust_accum_.zero(stream);
-  front_confirm_accum_.zero(stream);
-  behind_distrust_.zero(stream);
-  in_roi_mask_.zero(stream);
   splat_touched_.zero(stream);
 }
 
@@ -1056,8 +1027,6 @@ MrnfModelBuffers Trainer::build_mrnf_model_buffers() {
   mbuf.transition_weight_accum = transition_weight_accum_.data();
   mbuf.transition_total_weight_accum = transition_total_weight_accum_.data();
   mbuf.splat_weight_accum = splat_weight_accum_.data();
-  mbuf.behind_distrust_accum = behind_distrust_accum_.data();
-  mbuf.front_confirm_accum = front_confirm_accum_.data();
   mbuf.rendered_count_accum = rendered_count_accum_.data();
   mbuf.max_screen_share_accum = max_screen_share_accum_.data();
   mbuf.blend_peak_accum = blend_peak_accum_.data();
@@ -1146,7 +1115,7 @@ Result<TrainStepMetrics> Trainer::step_frame(
     cached_depth_loss_ = s[4] + s[5];
     cached_normal_loss_ = s[6];
     cached_distortion_loss_ = s[7];
-    cached_reg_loss_ = s[8] + s[9] + s[10];
+    cached_reg_loss_ = s[8] + s[9];
   };
 
   if (scalars_in_flight_) {
@@ -1218,9 +1187,11 @@ Result<TrainStepMetrics> Trainer::step_frame(
   app_in.expected_depth = expected_depth_.data();
   app_in.bg_rgb = bg_is_image ? bg_rgb_.data() : nullptr;
   app_in.bg_is_image = bg_is_image;
-  app_in.depth_u16 = batch.depth_u16;
-  app_in.sup_width = batch.sup_w;
-  app_in.sup_height = batch.sup_h;
+  // Route B: PhysicalAppearanceChain uniformly uses dense rendered expected_depth/alpha
+  // rather than sparse v4 depth_u16 (prevents salt-and-pepper z jumps across LAS holes).
+  app_in.depth_u16 = nullptr;
+  app_in.sup_width = 0;
+  app_in.sup_height = 0;
   app_in.mask_band = cfg_.use_mask ? batch.mask_band : nullptr;
 
   AppearanceForwardOutput app_out{};
@@ -1276,21 +1247,21 @@ Result<TrainStepMetrics> Trainer::step_frame(
   GSPLAT_CUDA_CHECK(cudaGetLastError());
 
   const int fs_start = int(std::floor(0.08f * float(cfg_.iterations)));
-  const int behind_start = fs_start;
 
   GeometryLossConfig geom_cfg{};
   geom_cfg.use_depth_loss = cfg_.use_depth_loss;
   geom_cfg.depth_loss_weight = cfg_.depth_loss_weight;
   geom_cfg.use_normal_loss = cfg_.use_normal_loss;
   geom_cfg.normal_loss_weight = cfg_.normal_loss_weight;
+  geom_cfg.depth_normal_weight = cfg_.depth_normal_weight;
+  geom_cfg.normal_consistency_weight = cfg_.normal_consistency_weight;
   geom_cfg.depth_distortion_weight = cfg_.depth_distortion_weight;
   geom_cfg.value_only_geometry_grad = cfg_.value_only_geometry_grad;
   geom_cfg.use_mask = cfg_.use_mask;
   geom_cfg.total_iterations = cfg_.iterations;
   geom_cfg.normal_start_iter = fs_start;
   geom_cfg.free_space_start_iter = fs_start;
-  geom_cfg.free_space_ramp_iters = std::max(1, int(std::ceil(0.12f * float(cfg_.iterations))));
-  geom_cfg.behind_start_iter = behind_start;
+  geom_cfg.free_space_ramp_iters = std::max(1, int(std::ceil(0.07f * float(cfg_.iterations))));
   geom_cfg.download_scalars = false;
   geom_cfg.async_scalar_dst = sample_scalars ? (h_loss_scalars_.data() + 4) : nullptr;
 
@@ -1302,6 +1273,8 @@ Result<TrainStepMetrics> Trainer::step_frame(
   geom_in.sup_height = batch.sup_h;
   geom_in.depth_min_m = batch.depth_min_m;
   geom_in.depth_max_m = batch.depth_max_m;
+  geom_in.cam = cam;
+  geom_in.gt_rgb = batch.rgb_chw;
   geom_in.alpha = alpha_.data();
   geom_in.expected_depth = expected_depth_.data();
   geom_in.median_depth = median_depth_.data();
@@ -1320,46 +1293,11 @@ Result<TrainStepMetrics> Trainer::step_frame(
   geom_out.v_median_depth = v_median_depth_.data();
   geom_out.v_depth_m2 = v_depth_m2_.data();
   geom_out.v_normal_cam_value_only = v_normal_cam_value_only_.data();
-  geom_out.behind_surface_limit = behind_surface_limit_.data();
   geom_out.free_space_limit = free_space_limit_.data();
   geom_out.free_space_weight = free_space_weight_.data();
-  geom_out.behind_surface_weight = behind_surface_weight_.data();
-  geom_out.prior_surface_depth = prior_surface_depth_.data();
   geom_out.pixel_error_map = pixel_error_map_.data();
   geom_loss_.compute(geom_cfg, geom_in, geom_out, stream);
   GSPLAT_CUDA_CHECK(cudaGetLastError());
-
-  const int base_surfel_start =
-      (cfg_.iterations >= 2000) ? std::clamp(int(train_indices_.size()), 300, 1200) : 0;
-  const int surfel_start = start_iter_ + base_surfel_start;
-  if (surfel_prior_.is_ready() &&
-      (iter < surfel_start + std::max(base_surfel_start, 32) || (iter % 4 == 0))) {
-    SurfelObservabilityInput obs{};
-    obs.cam = cam;
-    const bool has_valid_prior_depth =
-        batch.depth_u16 != nullptr && batch.sup_w > 0 && batch.sup_h > 0 &&
-        batch.depth_max_m > batch.depth_min_m && batch.depth_max_m > 0.0f;
-    obs.prior_surface_depth = has_valid_prior_depth ? prior_surface_depth_.data() : nullptr;
-    obs.rendered_median_depth = median_depth_.data();
-    obs.rendered_alpha = alpha_.data();
-    obs.mask_band = cfg_.use_mask ? batch.mask_band : nullptr;
-    obs.use_median_reject =
-        (cfg_.iterations >= 2000 && iter >= surfel_start + 2 * base_surfel_start);
-    surfel_prior_.update_observability(obs, stream);
-  }
-  if (surfel_prior_.is_ready() && !surfel_stats_logged_ &&
-      cfg_.iterations >= 2000 && iter >= surfel_start) {
-    surfel_prior_.refresh_live_counts(
-        model_.means.data(), model_.logit_opacities.data(), model_.free_mask.data(),
-        n_splats, stream);
-    const GrazingSurfelStats st = surfel_prior_.query_stats(stream);
-    geosun::splat::log::info(
-        "[GrazingSurfelPrior iter={}] total={}, observed={}, grazing(cos<0.35)={}, "
-        "strong(cos<0.15)={}, rejected={}",
-        iter, st.total_surfels, st.observed_surfels, st.grazing_surfels,
-        st.strong_grazing_surfels, st.rejected_surfels);
-    surfel_stats_logged_ = true;
-  }
   if (do_profile) {
     GSPLAT_CUDA_CHECK(cudaEventRecord(ev_losses_, stream));
   }
@@ -1378,9 +1316,9 @@ Result<TrainStepMetrics> Trainer::step_frame(
   app_bin.expected_depth = expected_depth_.data();
   app_bin.bg_rgb = bg_is_image ? bg_rgb_.data() : nullptr;
   app_bin.bg_is_image = bg_is_image;
-  app_bin.depth_u16 = batch.depth_u16;
-  app_bin.sup_width = batch.sup_w;
-  app_bin.sup_height = batch.sup_h;
+  app_bin.depth_u16 = nullptr;
+  app_bin.sup_width = 0;
+  app_bin.sup_height = 0;
   app_bin.mask_band = cfg_.use_mask ? batch.mask_band : nullptr;
   app_bin.v_corrected_rgb = v_corrected_rgb_.data();
   app_bin.v_spatially_lit_rgb = v_spatially_lit_rgb_.data();
@@ -1392,18 +1330,6 @@ Result<TrainStepMetrics> Trainer::step_frame(
   appearance_.backward(app_bin, app_bout, stream);
   if (do_profile) {
     GSPLAT_CUDA_CHECK(cudaEventRecord(ev_app_bwd_, stream));
-  }
-
-  const bool use_firewall_maps =
-      (geom_out.effective_free_space_weight > 0.0f || geom_out.effective_behind_surface_weight > 0.0f);
-  if (saved.visible_count > 0 && saved.vis_gids != nullptr &&
-      (use_firewall_maps || cropbox_.enabled || (cfg_.use_depth_loss && iter >= behind_start))) {
-    launch_prepare_behind_firewall(
-        n_splats, saved.vis_gids, saved.visible_count,
-        model_.means.data(),
-        behind_distrust_accum_.data(), front_confirm_accum_.data(), splat_weight_accum_.data(),
-        cropbox_, behind_distrust_.data(), in_roi_mask_.data(),
-        mrnf_.behind_ema_data(), mrnf_.front_ema_data(), mrnf_.obs_ema_data(), stream);
   }
 
   raster::RasterBackwardIn rbin{};
@@ -1419,13 +1345,6 @@ Result<TrainStepMetrics> Trainer::step_frame(
       (geom_out.effective_free_space_weight > 0.0f) ? free_space_limit_.data() : nullptr;
   rbin.free_space_weight =
       (geom_out.effective_free_space_weight > 0.0f) ? free_space_weight_.data() : nullptr;
-  rbin.behind_surface_limit = behind_surface_limit_.data();
-  rbin.behind_surface_weight =
-      (geom_out.effective_behind_surface_weight > 0.0f) ? behind_surface_weight_.data() : nullptr;
-  rbin.prior_surface_depth = prior_surface_depth_.data();
-  rbin.behind_distrust =
-      (geom_out.effective_behind_surface_weight > 0.0f) ? behind_distrust_.data() : nullptr;
-  rbin.in_roi_mask = cropbox_.enabled ? in_roi_mask_.data() : nullptr;
   rbin.mask_band = cfg_.use_mask ? batch.mask_band : nullptr;
   rbin.hole_sens_weight = 1.0f;
 
@@ -1444,8 +1363,6 @@ Result<TrainStepMetrics> Trainer::step_frame(
   rgout.frame_fg_weight = frame_fg_weight_.data();
   rgout.splat_weight_accum = nullptr;  // Folded from frame_blend_weight in post-step update (eliminates dual bwd atomicAdd)
   rgout.frame_blend_weight = frame_blend_weight_.data();
-  rgout.behind_distrust_accum = behind_distrust_accum_.data();
-  rgout.front_confirm_accum = front_confirm_accum_.data();
   rgout.blend_peak_accum = blend_peak_accum_.data();
   rgout.splat_touched = splat_touched_.data();
   rgout.skip_dense_zero = true;
@@ -1472,26 +1389,27 @@ Result<TrainStepMetrics> Trainer::step_frame(
 
   if (has_visible_splats && n_splats > 0) {
     SplatRegularizerConfig reg_cfg{};
-    reg_cfg.use_surfel_prior = true;
-    reg_cfg.surfel_start_iter = surfel_start;
-    reg_cfg.surfel_ramp_iters = (cfg_.iterations >= 2000) ? 1000 : 0;
-    reg_cfg.solid_blob_flat_weight = (cfg_.use_normal_loss && cfg_.normal_loss_weight > 0.0f) ? 0.6f : 0.0f;
-    reg_cfg.solid_blob_start_iter = (cfg_.iterations >= 2000) ? (fs_start + 500) : 0;
-    reg_cfg.solid_blob_ramp_iters = (cfg_.iterations >= 2000) ? 1500 : 0;
+    reg_cfg.solid_flat_weight = cfg_.solid_flat_weight;
+    reg_cfg.solid_flat_start_iter = (cfg_.iterations >= 2000) ? (fs_start + 500) : 0;
+    reg_cfg.solid_flat_ramp_iters = (cfg_.iterations >= 2000) ? 1500 : 0;
+    reg_cfg.solid_opacity_entropy_weight = cfg_.solid_opacity_entropy_weight;
+    reg_cfg.solid_opacity_entropy_start_iter =
+        (cfg_.iterations >= 2000) ? int(std::floor(0.20f * float(cfg_.iterations))) : 0;
+    reg_cfg.solid_opacity_entropy_ramp_iters =
+        (cfg_.iterations >= 2000) ? std::max(1, int(std::ceil(0.25f * float(cfg_.iterations)))) : 0;
     reg_cfg.total_iterations = cfg_.iterations;
     reg_cfg.opacity_reg = cfg_.opacity_reg;
     reg_cfg.scale_reg = cfg_.scale_reg;
     reg_cfg.erank_reg = cfg_.erank_reg;
     reg_cfg.dc_reg = cfg_.dc_reg;
     reg_cfg.dc_max_rgb = cfg_.use_exposure_correction ? cached_dc_max_rgb_ : 1.0f;
-    reg_cfg.visible_opacity_entropy_reg = 0.0f;  // Disabled on 3DGUT (master: gut_vis_opacity_entropy_reg = 0.0f)
     reg_cfg.sky_nullspace_reg = sky_null_weight;
     reg_cfg.max_screen_share = cfg_.max_screen_share;
     reg_cfg.max_screen_share_weight = 0.0f;  // Deduplicated: flat-preserving hinge runs in JointAdamOptimizer
     reg_cfg.sb_lobes = model_.num_sb_lobes;
     reg_cfg.sb_start_iter = cfg_.sb_start_iter;
-    reg_cfg.sb_color_reg = 0.0f;   // Handled via post-step decay kernel (master parity)
-    reg_cfg.sb_chroma_reg = 0.0f;  // Handled via post-step decay kernel (master parity)
+    reg_cfg.sb_color_reg = 0.0f;   // Handled via post-step decay kernel
+    reg_cfg.sb_chroma_reg = 0.0f;  // Handled via post-step decay kernel
     reg_cfg.crop_to_cropbox = cfg_.crop_to_cropbox;
     reg_cfg.cropbox_loss_weight = cfg_.cropbox_loss_weight;
     reg_cfg.download_scalars = false;
@@ -1513,8 +1431,6 @@ Result<TrainStepMetrics> Trainer::step_frame(
     reg_in.free_mask = model_.free_mask.data();
     reg_in.max_screen_share_accum = max_screen_share_accum_.data();
     reg_in.frame_screen_share = frame_screen_share_.data();
-    reg_in.behind_distrust_accum = behind_distrust_accum_.data();
-    reg_in.behind_distrust = behind_distrust_.data();
     reg_in.splat_weight_accum = splat_weight_accum_.data();
     reg_in.frame_blend_weight = frame_blend_weight_.data();
     reg_in.splat_touched = splat_touched_.data();
@@ -1532,12 +1448,11 @@ Result<TrainStepMetrics> Trainer::step_frame(
     reg_out.v_logit_opacities = v_logit_opacities_.data();
     reg_out.v_sh0 = v_sh0_.data();
     reg_out.v_sb_lobes = use_sb_now ? v_sb_lobes_.data() : nullptr;
-    surfel_prior_.accumulate(reg_cfg, reg_in, reg_out, stream);
+    splat_reg_.accumulate(reg_cfg, reg_in, reg_out, stream);
     GSPLAT_CUDA_CHECK(cudaGetLastError());
   } else if (sample_scalars) {
     h_loss_scalars_.data()[8] = 0.0f;
     h_loss_scalars_.data()[9] = 0.0f;
-    h_loss_scalars_.data()[10] = 0.0f;
   }
 
   TrainStepMetrics metrics{};
@@ -1696,7 +1611,6 @@ Result<TrainStepMetrics> Trainer::step_frame(
       mcfg.grow_until_iter = cfg_.grow_until_iter;
       mcfg.morton_reorder_interval = cfg_.morton_reorder_interval;
       mcfg.cropbox_growth_inside = cfg_.cropbox_growth_inside;
-      mcfg.behind_start_iter = behind_start;
       mcfg.max_screen_share = cfg_.max_screen_share;
 
       MrnfModelBuffers mbuf = build_mrnf_model_buffers();
@@ -1709,11 +1623,6 @@ Result<TrainStepMetrics> Trainer::step_frame(
       model_.resize(size_t(mbuf.count), stream);
       if (!mrnf_reset_slots_.empty()) {
         optimizer_.reset_slots(mrnf_reset_slots_.data(), int(mrnf_reset_slots_.size()), stream);
-      }
-      if (surfel_prior_.is_ready()) {
-        surfel_prior_.refresh_live_counts(
-            model_.means.data(), model_.logit_opacities.data(), model_.free_mask.data(),
-            int(model_.count()), stream);
       }
       if (time_mrnf) {
         GSPLAT_CUDA_CHECK(cudaEventRecord(ev_mrnf_end_, stream));
@@ -1729,20 +1638,20 @@ Result<TrainStepMetrics> Trainer::step_frame(
                                (iter <= cfg_.refine_every);
       if (log_at_info) {
         geosun::splat::log::info(
-            "[MRNF iter={}] active={} (cap={}, at_cap={}) | pruned: dead={}, cap={}, ghost={}, behind={}, stale={} | "
+            "[MRNF iter={}] active={} (cap={}, at_cap={}) | pruned: dead={}, cap={}, ghost={}, stale={} | "
             "reclaimed={} (dz={}, exch={}) | split: oversize={}, need={} | needles={}",
             iter, rstats.active_count, cfg_.max_cap, rstats.at_cap ? 1 : 0,
             rstats.pruned_dead, rstats.pruned_capsule, rstats.pruned_ghost,
-            rstats.pruned_behind, rstats.pruned_stale,
+            rstats.pruned_stale,
             reclaimed, rstats.retired_dead_zone, rstats.exchanged_slots,
             rstats.split_oversize, rstats.split_need, rstats.clamped_needles);
       } else {
         geosun::splat::log::debug(
-            "[MRNF iter={}] active={} (cap={}, at_cap={}) | pruned: dead={}, cap={}, ghost={}, behind={}, stale={} | "
+            "[MRNF iter={}] active={} (cap={}, at_cap={}) | pruned: dead={}, cap={}, ghost={}, stale={} | "
             "reclaimed={} (dz={}, exch={}) | split: oversize={}, need={} | needles={}",
             iter, rstats.active_count, cfg_.max_cap, rstats.at_cap ? 1 : 0,
             rstats.pruned_dead, rstats.pruned_capsule, rstats.pruned_ghost,
-            rstats.pruned_behind, rstats.pruned_stale,
+            rstats.pruned_stale,
             reclaimed, rstats.retired_dead_zone, rstats.exchanged_slots,
             rstats.split_oversize, rstats.split_need, rstats.clamped_needles);
       }
@@ -2043,13 +1952,6 @@ Status Trainer::restore_from_checkpoint(
   // Reset transient MRNF EMAs & grant newborn grace so resumed converged splats are never
   // evicted as zero-sensitivity victims before sensitivity EMAs re-populate.
   mrnf_.on_checkpoint_restore(start_iter_, int(model_.count()), active_stream);
-  if (surfel_prior_.is_ready()) {
-    surfel_prior_.reset_observability(active_stream);
-    surfel_prior_.refresh_live_counts(
-        model_.means.data(), model_.logit_opacities.data(), model_.free_mask.data(),
-        int(model_.count()), active_stream);
-  }
-  surfel_stats_logged_ = false;
   max_screen_share_accum_.zero(active_stream);
   frame_screen_share_.zero(active_stream);
   blend_peak_accum_.zero(active_stream);
@@ -2066,9 +1968,6 @@ Status Trainer::restore_from_checkpoint(
   frame_marginal_sens_.zero(active_stream);
   frame_transition_weight_.zero(active_stream);
   frame_fg_weight_.zero(active_stream);
-  behind_distrust_accum_.zero(active_stream);
-  front_confirm_accum_.zero(active_stream);
-  behind_distrust_.zero(active_stream);
   splat_touched_.zero(active_stream);
   record_params_ready(active_stream);
   GSPLAT_CUDA_CHECK(cudaStreamSynchronize(active_stream));
@@ -2100,11 +1999,6 @@ int Trainer::apply_cropbox_roi(cudaStream_t stream) {
     arena_.reset();
     optimizer_.permute_state(
         mrnf_new_to_old_.data(), new_active, active_stream, arena_.as_scratch_allocator());
-  }
-  if (surfel_prior_.is_ready()) {
-    surfel_prior_.refresh_live_counts(
-        model_.means.data(), model_.logit_opacities.data(), model_.free_mask.data(),
-        int(model_.count()), active_stream);
   }
   record_params_ready(active_stream);
   GSPLAT_CUDA_CHECK(cudaStreamSynchronize(active_stream));

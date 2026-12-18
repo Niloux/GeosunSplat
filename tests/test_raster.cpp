@@ -821,7 +821,7 @@ TEST(RasterTest, ValueOnlyDepthAndNormalZeroOpacityGradAndMatchFD) {
     EXPECT_FLOAT_EQ(g_opac.download()[0], 0.0f);
 }
 
-TEST(RasterTest, AccumulatorsBehindSurfaceAndFreeMask) {
+TEST(RasterTest, AccumulatorsAndFreeMask) {
     LinearArena arena;
     ASSERT_NE(arena.base, nullptr);
 
@@ -893,32 +893,25 @@ TEST(RasterTest, AccumulatorsBehindSurfaceAndFreeMask) {
     EXPECT_EQ(h_cnt[2], 0u);
 
     std::vector<float> pix_err(P, 2.0f);
-    std::vector<float> behind_lim(P, 3.0f); // splat 0 at z=2 < 3, splat 1 at z=5 > 3
-    DevBuf<float> d_err(P), d_lim(P);
+    DevBuf<float> d_err(P);
     d_err.upload(pix_err);
-    d_lim.upload(behind_lim);
 
-    DevBuf<float> splat_err(3), splat_w(3), behind_accum(3);
+    DevBuf<float> splat_err(3), splat_w(3);
     RasterBackwardIn bwd_in{};
     bwd_in.pixel_error_map = d_err.ptr;
-    bwd_in.behind_surface_limit = d_lim.ptr;
 
     GaussianGradOut bwd_out{};
     bwd_out.splat_error_accum = splat_err.ptr;
     bwd_out.splat_weight_accum = splat_w.ptr;
-    bwd_out.behind_distrust_accum = behind_accum.ptr;
 
     ASSERT_TRUE(rasterize_backward(cam, dg.view(), saved, arena.scratch(), bwd_in, bwd_out, nullptr));
     CUDA_CHECK(cudaDeviceSynchronize());
 
     auto h_serr = splat_err.download();
     auto h_sw = splat_w.download();
-    auto h_beh = behind_accum.download();
 
     EXPECT_NEAR(h_serr[0], 2.0f * h_sw[0], 1e-3f);
     EXPECT_NEAR(h_serr[1], 2.0f * h_sw[1], 1e-3f);
-    EXPECT_FLOAT_EQ(h_beh[0], 0.0f);       // splat 0 is in front of limit 3.0
-    EXPECT_NEAR(h_beh[1], h_sw[1], 1e-3f); // splat 1 is behind limit 3.0
     EXPECT_FLOAT_EQ(h_sw[2], 0.0f);        // splat 2 is free/skipped
 
     // Tiny-scale VJP clamping sanity: ensure log_scale = -20 produces zero NaN/Inf gradients
@@ -1244,8 +1237,7 @@ TEST(RasterTest, MipFilterSqrtEnergyAndFisheyeBehindCameraAndBehindFirewall) {
         EXPECT_FLOAT_EQ(max_share.download()[0], 0.0f);
     }
 
-    // 3. Behind-surface color firewall zeros sh0 grad when behind_lim > 0, tau > bk_lim, T_i < 0.85f,
-    //    while front_confirm_accum collects front splat weight and blend_peak_accum collects peak w_i.
+    // 3. Multi-layer compositing collects sh0 grads and blend_peak_accum cleanly without behind_surface firewall.
     {
         const int W = 16, H = 16;
         const int P = W * H;
@@ -1262,8 +1254,8 @@ TEST(RasterTest, MipFilterSqrtEnergyAndFisheyeBehindCameraAndBehindFirewall) {
 
         HostGaussians hg;
         hg.count = 2;
-        hg.means = {0.0f, 0.0f, 2.0f,   // Splat 0: front (tau=2.0 <= 2.5, alpha ~ 0.6 -> T_1 ~ 0.4 < 0.85)
-                    0.0f, 0.0f, 4.0f};  // Splat 1: behind wall (tau=4.0 > 2.5)
+        hg.means = {0.0f, 0.0f, 2.0f,
+                    0.0f, 0.0f, 4.0f};
         hg.quats = {1, 0, 0, 0, 1, 0, 0, 0};
         hg.log_scales = {std::log(2.0f), std::log(2.0f), std::log(0.1f),
                          std::log(2.0f), std::log(2.0f), std::log(0.1f)};
@@ -1272,10 +1264,9 @@ TEST(RasterTest, MipFilterSqrtEnergyAndFisheyeBehindCameraAndBehindFirewall) {
 
         DevGaussians dg;
         dg.upload(hg);
-        DevBuf<float> rgb(3 * P), v_rgb(3 * P), bk_lim(P);
-        std::vector<float> h_vrgb(3 * P, 1.0f), h_bk(P, 2.5f);
+        DevBuf<float> rgb(3 * P), v_rgb(3 * P);
+        std::vector<float> h_vrgb(3 * P, 1.0f);
         v_rgb.upload(h_vrgb);
-        bk_lim.upload(h_bk);
 
         RasterForwardOut fout{};
         fout.rgb = rgb.ptr;
@@ -1283,36 +1274,23 @@ TEST(RasterTest, MipFilterSqrtEnergyAndFisheyeBehindCameraAndBehindFirewall) {
         arena.reset();
         ASSERT_TRUE(rasterize_forward(cam, dg.view(), arena.scratch(), fout, &saved, nullptr));
 
-        DevBuf<float> v_sh0(6), v_opac(2), behind_acc(2), front_acc(2), blend_peak(2);
+        DevBuf<float> v_sh0(6), v_opac(2), blend_peak(2);
 
         RasterBackwardIn bin{};
         bin.v_rgb = v_rgb.ptr;
-        bin.behind_surface_limit = bk_lim.ptr;
         GaussianGradOut bout{};
         bout.v_sh0 = v_sh0.ptr;
         bout.v_logit_opacities = v_opac.ptr;
-        bout.behind_distrust_accum = behind_acc.ptr;
-        bout.front_confirm_accum = front_acc.ptr;
         bout.blend_peak_accum = blend_peak.ptr;
 
         ASSERT_TRUE(rasterize_backward(cam, dg.view(), saved, arena.scratch(), bin, bout, nullptr));
         CUDA_CHECK(cudaDeviceSynchronize());
 
         auto h_vsh = v_sh0.download();
-        auto h_bd = behind_acc.download();
-        auto h_fc = front_acc.download();
         auto h_bp = blend_peak.download();
 
-        // Front splat (0) confirmed, receives sh0 grad & positive blend peak
-        EXPECT_GT(h_fc[0], 10.0f);
-        EXPECT_FLOAT_EQ(h_bd[0], 0.0f);
         EXPECT_GT(h_vsh[0], 0.0f);
         EXPECT_GT(h_bp[0], 0.4f);
-
-        // Behind splat (1) behind bk_lim with T_1 < 0.85 -> records behind_distrust & 0 front_confirm,
-        // while keeping sh0 color active (Phase 1-v8 firewall) and detaching depth/normal behind prior!
-        EXPECT_GT(h_bd[1], 1.0f);
-        EXPECT_FLOAT_EQ(h_fc[1], 0.0f);
         EXPECT_GT(h_vsh[3], 0.0f);
     }
 }
@@ -1395,7 +1373,7 @@ TEST(RasterTest, SplitKHeavyTileMatchesStandardForward) {
     EXPECT_LT(h_depth[c_pix], 3.0f);
 }
 
-TEST(RasterTest, FreeSpaceAndBehindSurfaceOpacityKill) {
+TEST(RasterTest, FreeSpaceOpacityKill) {
     LinearArena arena;
     ASSERT_NE(arena.base, nullptr);
 
@@ -1414,27 +1392,23 @@ TEST(RasterTest, FreeSpaceAndBehindSurfaceOpacityKill) {
     cam.far_plane = 100.0f;
 
     HostGaussians hg;
-    hg.count = 3;
+    hg.count = 2;
     // Splat 0: free-space floater (z=1.0 < fs_lim=2.0)
-    // Splat 1: solid surface (z=2.5)
-    // Splat 2: behind-surface ghost (z=5.0 > bk_lim=3.0)
+    // Splat 1: solid surface (z=2.5 >= fs_lim=2.0)
     hg.means = {
         0.0f, 0.0f, 1.0f,
-        0.0f, 0.0f, 2.5f,
-        0.0f, 0.0f, 5.0f
+        0.0f, 0.0f, 2.5f
     };
     hg.quats = {
-        1, 0, 0, 0,
         1, 0, 0, 0,
         1, 0, 0, 0
     };
     hg.log_scales = {
         std::log(0.4f), std::log(0.4f), std::log(0.1f),
-        std::log(2.0f), std::log(2.0f), std::log(0.1f),
-        std::log(0.2f), std::log(0.2f), std::log(0.1f)
+        std::log(2.0f), std::log(2.0f), std::log(0.1f)
     };
-    hg.logit_opacities = {-1.0f, 2.5f, 0.0f};
-    hg.sh0 = std::vector<float>(9, 0.2f);
+    hg.logit_opacities = {-1.0f, 2.5f};
+    hg.sh0 = std::vector<float>(6, 0.2f);
 
     DevGaussians dg;
     dg.upload(hg);
@@ -1449,26 +1423,18 @@ TEST(RasterTest, FreeSpaceAndBehindSurfaceOpacityKill) {
 
     std::vector<float> h_vdepth_vo(P, 1.0f), h_vnorm_vo(3 * P, 0.5f);
     std::vector<float> h_fs_lim(P, 2.0f), h_fs_w(P, 1.0f);
-    std::vector<float> h_bk_lim(P, 3.0f), h_bk_w(P, 1.0f);
-    std::vector<float> h_d_prior(P, 2.5f);
-    DevBuf<float> d_vd(P), d_vn(3 * P), d_fsl(P), d_fsw(P), d_bkl(P), d_bkw(P), d_dp(P);
+    DevBuf<float> d_vd(P), d_vn(3 * P), d_fsl(P), d_fsw(P);
     d_vd.upload(h_vdepth_vo);
     d_vn.upload(h_vnorm_vo);
     d_fsl.upload(h_fs_lim);
     d_fsw.upload(h_fs_w);
-    d_bkl.upload(h_bk_lim);
-    d_bkw.upload(h_bk_w);
-    d_dp.upload(h_d_prior);
 
-    DevBuf<float> v_means(9), v_opac(3);
+    DevBuf<float> v_means(6), v_opac(2);
     RasterBackwardIn bin{};
     bin.v_expected_depth_value_only = d_vd.ptr;
     bin.v_normal_cam_value_only = d_vn.ptr;
     bin.free_space_limit = d_fsl.ptr;
     bin.free_space_weight = d_fsw.ptr;
-    bin.behind_surface_limit = d_bkl.ptr;
-    bin.behind_surface_weight = d_bkw.ptr;
-    bin.prior_surface_depth = d_dp.ptr;
 
     GaussianGradOut bout{};
     bout.v_means = v_means.ptr;
@@ -1478,14 +1444,9 @@ TEST(RasterTest, FreeSpaceAndBehindSurfaceOpacityKill) {
     CUDA_CHECK(cudaDeviceSynchronize());
 
     const auto h_vop = v_opac.download();
-    const auto h_vm = v_means.download();
-    // Splat 0 (free-space) & Splat 2 (behind-surface) both receive positive opacity kill gradients.
+    // Splat 0 (free-space) receives positive opacity kill gradient; Splat 1 (on surface) gets 0!
     EXPECT_GT(h_vop[0], 0.0f);
-    EXPECT_GT(h_vop[2], 0.0f);
-    // Splat 2 is behind bk_lim -> value-only depth/normal gradients are detached to zero!
-    EXPECT_NEAR(h_vm[2 * 3 + 0], 0.0f, 1e-6f);
-    EXPECT_NEAR(h_vm[2 * 3 + 1], 0.0f, 1e-6f);
-    EXPECT_NEAR(h_vm[2 * 3 + 2], 0.0f, 1e-6f);
+    EXPECT_FLOAT_EQ(h_vop[1], 0.0f);
 }
 
 TEST(RasterTest, ExactRemovalMarginalSensitivityAndTransitionAffinity) {

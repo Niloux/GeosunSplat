@@ -8,8 +8,8 @@
 #include "engine/density/mrnf_controller.hpp"
 #include "engine/eval/evaluator.hpp"
 #include "engine/losses/geometry_losses.hpp"
-#include "engine/losses/grazing_surfel_prior.hpp"
 #include "engine/losses/photometric_losses.hpp"
+#include "engine/losses/splat_regularizer.hpp"
 #include "engine/optim/joint_adam_optimizer.hpp"
 #include "engine/raster/raster_api.hpp"
 #include "io/checkpoint_io.hpp"
@@ -53,7 +53,7 @@ struct TrainCallbacks {
 struct TrainerMemoryBreakdown {
   size_t model_bytes = 0;         // GaussianModel + SkyboxSH
   size_t optimizer_bytes = 0;     // JointAdamOptimizer (m/v + steps)
-  size_t grad_density_bytes = 0;  // Trainer splat grads/accum + MrnfController + GrazingSurfelPrior
+  size_t grad_density_bytes = 0;  // Trainer splat grads/accum + MrnfController + SplatRegularizer
   size_t arena_mapped_bytes = 0;  // Trainer PhaseArena mapped
   size_t arena_peak_bytes = 0;    // Trainer PhaseArena peak
   size_t frame_app_bytes = 0;     // Trainer frame buffers + Appearance + Loss runners + Evaluator
@@ -128,7 +128,7 @@ class Trainer {
                                const std::function<bool()>& should_stop = {},
                                bool* out_cancelled = nullptr);
 
-  // Post-eval oriented cropbox ROI pruning & compaction (syncs model, optimizer, surfel prior).
+  // Post-eval oriented cropbox ROI pruning & compaction (syncs model & optimizer).
   int apply_cropbox_roi(cudaStream_t stream = nullptr);
 
   void export_checkpoint_states(OptimizerStateSnapshot& opt_out,
@@ -216,7 +216,7 @@ class Trainer {
   PhysicalAppearanceChain appearance_;
   PhotometricLossRunner photo_loss_;
   GeometryLossRunner geom_loss_;
-  GrazingSurfelPrior surfel_prior_;
+  SplatRegularizer splat_reg_;
   JointAdamOptimizer optimizer_;
   MrnfController mrnf_;
   DiffuseEvaluator evaluator_;
@@ -244,11 +244,8 @@ class Trainer {
   GpuBuffer<float> v_normal_cam_value_only_;
   GpuBuffer<float> v_bg_rgb_;
   GpuBuffer<float> pixel_error_map_;
-  GpuBuffer<float> behind_surface_limit_;
   GpuBuffer<float> free_space_limit_;
   GpuBuffer<float> free_space_weight_;
-  GpuBuffer<float> behind_surface_weight_;
-  GpuBuffer<float> prior_surface_depth_;
 
   // Reusable per-splat gradient & MRNF accumulators (sized to max_cap)
   int splat_buf_cap_ = 0;
@@ -275,14 +272,9 @@ class Trainer {
   GpuBuffer<float> frame_marginal_sens_;
   GpuBuffer<float> frame_transition_weight_;
   GpuBuffer<float> frame_fg_weight_;
-  GpuBuffer<float> behind_distrust_accum_;
-  GpuBuffer<float> front_confirm_accum_;
-  GpuBuffer<float> behind_distrust_;
-  GpuBuffer<uint8_t> in_roi_mask_;
   GpuBuffer<uint8_t> splat_touched_;
   GpuBuffer<int> mrnf_reset_slots_;
   GpuBuffer<int> mrnf_new_to_old_;
-  bool surfel_stats_logged_ = false;
 
   // Cached loss scalars (refreshed asynchronously via pinned memory + CUDA event)
   PinnedBuffer<float> h_loss_scalars_;

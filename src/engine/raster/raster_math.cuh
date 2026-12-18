@@ -21,18 +21,6 @@ constexpr float kMipFilterVar = 0.1f;
 constexpr float kPi = 3.14159265358979323846f;
 constexpr int kMaxSbLobes = 4;
 
-// Behind-surface / free-space supervision constants (Phase 1-v8 contract)
-constexpr float kBehindDeadBlendPeak = 1.0e-4f;
-constexpr float kBehindPriorOccludedMaxT = 0.25f;
-constexpr float kBehindEvidenceMinT = 0.02f;
-constexpr float kBehindFrontSealMinScale = 0.50f;
-constexpr float kBehindPriorAbsMarginM = 0.08f;
-constexpr float kBehindPriorRelMargin = 0.05f;
-constexpr float kBehindFrontConfirmMinT = 0.50f;
-constexpr float kBehindFrontConfirmAbsTolM = 0.05f;
-constexpr float kBehindFrontConfirmRelTol = 0.03f;
-constexpr float kBehindGlassSentinel = -1.5f;
-
 struct f3 {
     float x, y, z;
 };

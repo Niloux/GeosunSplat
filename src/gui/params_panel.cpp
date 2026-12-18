@@ -187,7 +187,11 @@ int ParamsPanel::countModifiedOnPage(
              floatModified(cfg.depth_loss_weight, defaults.depth_loss_weight) +
              (cfg.use_normal_loss != defaults.use_normal_loss) +
              floatModified(cfg.normal_loss_weight, defaults.normal_loss_weight) +
+             floatModified(cfg.depth_normal_weight, defaults.depth_normal_weight) +
+             floatModified(cfg.normal_consistency_weight, defaults.normal_consistency_weight) +
              floatModified(cfg.depth_distortion_weight, defaults.depth_distortion_weight) +
+             floatModified(cfg.solid_opacity_entropy_weight, defaults.solid_opacity_entropy_weight) +
+             floatModified(cfg.solid_flat_weight, defaults.solid_flat_weight) +
              (cfg.value_only_geometry_grad != defaults.value_only_geometry_grad);
     case LabParamPage::Appearance:
       return (cfg.use_exposure_correction != defaults.use_exposure_correction) +
@@ -671,25 +675,35 @@ bool ParamsPanel::drawLabInspectorPage(
       ImGui::EndDisabled();
 
       ImGui::BeginDisabled(!can_depth);
-      bool_row("LiDAR 度量深度监督", "--use-depth-loss", cfg.use_depth_loss, defaults.use_depth_loss,
-               can_depth ? "启用激光雷达度量深度 Huber 监督。" : "当前数据集无深度监督数据。");
+      bool_row("稀疏观测度量深度监督", "--use-depth-loss", cfg.use_depth_loss, defaults.use_depth_loss,
+               can_depth ? "启用稀疏验证 LAS/SfM 度量深度红降 Cauchy 监督。" : "当前数据集无深度监督数据。");
       ImGui::EndDisabled();
       if (searching || cfg.use_depth_loss) {
-        float_row("深度 Huber 权重", "--depth-loss-weight", cfg.depth_loss_weight, defaults.depth_loss_weight,
-                  0.0f, 100.0f, 0.05f, "%.3f", "度量深度 Huber 损失权重。", !searching);
+        float_row("稀疏深度 Cauchy 权重", "--depth-loss-weight", cfg.depth_loss_weight, defaults.depth_loss_weight,
+                  0.0f, 100.0f, 0.05f, "%.3f", "稀疏观测度量深度红降 Cauchy 损失权重。", !searching);
       }
 
       ImGui::BeginDisabled(!can_normal);
       bool_row("表面法向对齐监督", "--use-normal-loss", cfg.use_normal_loss, defaults.use_normal_loss,
-               can_normal ? "启用 OpenCV 相机空间法向对齐监督。" : "当前数据集无法向监督数据。");
+               can_normal ? "启用解耦 OpenCV 相机系法向与多尺度深度法向闭环监督。" : "当前数据集无法向监督数据。");
       ImGui::EndDisabled();
       if (searching || cfg.use_normal_loss) {
-        float_row("法向对齐权重", "--normal-loss-weight", cfg.normal_loss_weight, defaults.normal_loss_weight,
-                  0.0f, 10.0f, 0.001f, "%.4f", "相机空间法向对齐损失权重。", !searching);
+        float_row("面片法向对齐权重", "--normal-loss-weight", cfg.normal_loss_weight, defaults.normal_loss_weight,
+                  0.0f, 10.0f, 0.001f, "%.4f", "相机空间渲染面片法向对齐损失权重。", !searching);
+        float_row("多尺度深度法向权重", "--depth-normal-weight", cfg.depth_normal_weight, defaults.depth_normal_weight,
+                  0.0f, 10.0f, 0.001f, "%.4f", "鱼眼/卷帘双尺度射线深度派生法向闭环权重。", !searching);
       }
-
+      float_row("内生法向自洽权重", "--normal-consistency-weight", cfg.normal_consistency_weight,
+                defaults.normal_consistency_weight, 0.0f, 10.0f, 0.001f, "%.4f",
+                "零外部依赖的渲染面片法向与中位深度法向自洽权重。");
       float_row("射线深度畸变权重", "--depth-distortion-weight", cfg.depth_distortion_weight,
-                defaults.depth_distortion_weight, 0.0f, 10.0f, 0.002f, "%.4f", "射线权重集中度正则权重。");
+                defaults.depth_distortion_weight, 0.0f, 10.0f, 0.002f, "%.4f", "射线权重集中度与单层压实正则权重。");
+      float_row("实心双极不透明度权重", "--solid-opacity-entropy-weight", cfg.solid_opacity_entropy_weight,
+                defaults.solid_opacity_entropy_weight, 0.0f, 1.0f, 0.0005f, "%.4f",
+                "实心前景双峰不透明度极化正则权重。");
+      float_row("实心短轴扁平权重", "--solid-flat-weight", cfg.solid_flat_weight,
+                defaults.solid_flat_weight, 0.0f, 10.0f, 0.05f, "%.3f",
+                "实心不透明高斯最短轴扁平压实正则权重。");
       bool_row("阻断几何→Alpha", "--value-only-geometry-grad", cfg.value_only_geometry_grad,
                defaults.value_only_geometry_grad, "阻止外部深度/法向残差破坏不透明度。");
       ImGui::EndTable();

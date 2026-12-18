@@ -23,10 +23,9 @@ enum PruneCounter : int {
   kCntPrunedDead = 2,
   kCntPrunedCapsule = 3,
   kCntPrunedGhost = 4,
-  kCntPrunedBehind = 5,
-  kCntPrunedStale = 6,
-  kCntErrPos = 7,
-  kNumPruneCounters = 8,
+  kCntPrunedStale = 5,
+  kCntErrPos = 6,
+  kNumPruneCounters = 7,
 };
 
 __device__ __forceinline__ float clampf(float x, float lo, float hi) {
@@ -222,17 +221,12 @@ __global__ void update_state_and_hard_prune_kernel(
     const float* __restrict__ transition_weight_accum,
     const float* __restrict__ transition_total_weight_accum,
     const float* __restrict__ splat_weight_accum,
-    const float* __restrict__ behind_distrust_accum,
-    const float* __restrict__ front_confirm_accum,
     const float* __restrict__ blend_peak_accum,
     const uint32_t* __restrict__ rendered_count_accum,
     float* __restrict__ peak_blend,
     float* __restrict__ sens_ema,
     float* __restrict__ sens_views_ema,
     float* __restrict__ area_ema,
-    float* __restrict__ behind_ema,
-    float* __restrict__ front_ema,
-    float* __restrict__ obs_ema,
     float* __restrict__ trans_frac_ema,
     const int32_t* __restrict__ birth_iter,
     uint32_t* __restrict__ visit_state,
@@ -338,15 +332,6 @@ __global__ void update_state_and_hard_prune_kernel(
   sens_views_ema[i] = sv_ema;
   area_ema[i] = a_ema;
 
-  const float bd_acc = behind_distrust_accum ? fmaxf(behind_distrust_accum[i], 0.0f) : 0.0f;
-  const float fc_acc = front_confirm_accum ? fmaxf(front_confirm_accum[i], 0.0f) : 0.0f;
-  const float b_ema = behind_ema[i] * decay_ema + log1pf(bd_acc);
-  const float f_ema = front_ema[i] * decay_ema + log1pf(fc_acc);
-  const float o_ema = obs_ema[i] * decay_ema + log1pf(w_acc);
-  behind_ema[i] = b_ema;
-  front_ema[i] = f_ema;
-  obs_ema[i] = o_ema;
-
   if (transition_weight_accum != nullptr && transition_total_weight_accum != nullptr) {
     const float tw = fmaxf(transition_weight_accum[i], 0.0f);
     const float tfg = fmaxf(transition_total_weight_accum[i], 0.0f);
@@ -390,14 +375,6 @@ __global__ void update_state_and_hard_prune_kernel(
       (iter >= ghost_start) && (op < 0.04f) && (p_blend < 0.04f) &&
       (total_renders >= 30u) && (age >= grace_iters);
 
-  bool behind_ghost = false;
-  if (iter >= cfg.behind_start_iter + max(cfg.refine_every, 1) &&
-      b_ema >= 1.0f && o_ema >= 0.5f && f_ema < 0.5f * b_ema && total_renders >= 5u) {
-    const float r_obs = b_ema / fmaxf(o_ema, 1e-4f);
-    const float r_fr = b_ema / fmaxf(b_ema + f_ema, 1e-4f);
-    behind_ghost = (fminf(r_obs, r_fr) >= 0.85f);
-  }
-
   const bool stale_unrendered =
       (iter >= stale_steps) && (unrendered_streak >= uint32_t(min(stale_steps, 65535)));
 
@@ -406,8 +383,6 @@ __global__ void update_state_and_hard_prune_kernel(
     prune_bucket = kCntPrunedCapsule;
   } else if (dead_basic) {
     prune_bucket = kCntPrunedDead;
-  } else if (behind_ghost) {
-    prune_bucket = kCntPrunedBehind;
   } else if (mature_ghost) {
     prune_bucket = kCntPrunedGhost;
   } else if (stale_unrendered) {
@@ -685,9 +660,6 @@ __global__ void smooth_cov_split_kernel(
     float* __restrict__ sens_ema,
     float* __restrict__ sens_views_ema,
     float* __restrict__ area_ema,
-    float* __restrict__ behind_ema,
-    float* __restrict__ front_ema,
-    float* __restrict__ obs_ema,
     float* __restrict__ trans_frac_ema,
     int32_t* __restrict__ birth_iter,
     uint32_t* __restrict__ visit_state,
@@ -792,7 +764,7 @@ __global__ void smooth_cov_split_kernel(
 
   free_mask[t] = 0u;
 
-  // Update 10 persistent MRNF state entries
+  // Update 7 persistent MRNF state entries
   peak_blend[p] *= (op_new / fmaxf(op_old, 1e-4f));
   peak_blend[t] = op_new;
   sens_ema[p] *= 0.5f;
@@ -800,9 +772,6 @@ __global__ void smooth_cov_split_kernel(
   sens_views_ema[t] = 0.0f;
   area_ema[p] *= 0.5f;
   area_ema[t] = 0.0f;
-  behind_ema[t] = 0.0f;
-  front_ema[t] = 0.0f;
-  obs_ema[t] = 0.0f;
   trans_frac_ema[t] = trans_frac_ema[p];
   birth_iter[p] = iter;
   birth_iter[t] = iter;
@@ -813,7 +782,7 @@ __global__ void smooth_cov_split_kernel(
   out_reset_slots[k * 2 + 1] = t;
 }
 
-// Phase 5: Rendered-only solid-relieved decay + screen-share longest-axis backstop + continuous needle taming
+// Phase 5: Rendered-only Solid-relieved decay (with fg_present Sky isolation) + screen-share backstop + needle taming
 __global__ void post_refine_decay_and_clamp_kernel(
     int count,
     int iter,
@@ -823,6 +792,7 @@ __global__ void post_refine_decay_and_clamp_kernel(
     const int32_t* __restrict__ birth_iter,
     const uint32_t* __restrict__ rendered_count_accum,
     const float* __restrict__ max_screen_share_accum,
+    const float* __restrict__ transition_total_weight_accum,
     const float* __restrict__ trans_frac_ema,
     float* __restrict__ log_scales,
     float* __restrict__ logit_opacities,
@@ -832,13 +802,23 @@ __global__ void post_refine_decay_and_clamp_kernel(
   if (birth_iter[i] == iter) return;  // Never decay/clamp splats born or split on this iter
   if (rendered_count_accum != nullptr && rendered_count_accum[i] == 0u) return;  // Strictly rendered-only
 
-  // 1) Solid-relieved linear-taper opacity decay
+  // 1) Solid-relieved linear-taper opacity decay:
+  //    Converged foreground Solid splats (op >= 0.65) are exempt from downward decay;
+  //    Solid wispy floaters (op <= 0.35) take full 100% decay; Transition & pure-Sky floaters
+  //    (transition_total_weight_accum <= 1e-4f => fg_present=false => g_solid=0) keep relief_non_solid.
   if (cfg.opacity_decay > 0.0f && t_rem > 0.0f) {
     const float lop = logit_opacities[i];
     const float op = 1.0f / (1.0f + expf(-lop));
     const float one_m_op = 1.0f - op;
-    const float relief = 0.25f + 0.75f * (one_m_op * one_m_op);
-    const float op_new = clampf(op - cfg.opacity_decay * t_rem * relief, 1e-5f, 1.0f - 1e-5f);
+    const float relief_non_solid = 0.25f + 0.75f * (one_m_op * one_m_op);
+    const bool fg_present =
+        (transition_total_weight_accum == nullptr) || (transition_total_weight_accum[i] > 1e-4f);
+    const float f_trans = (trans_frac_ema != nullptr) ? clampf(trans_frac_ema[i], 0.0f, 1.0f) : 0.0f;
+    const float g_solid = fg_present ? clampf(1.0f - 2.0f * f_trans, 0.0f, 1.0f) : 0.0f;
+    const float t_low = clampf((0.65f - op) / (0.65f - 0.35f), 0.0f, 1.0f);
+    const float relief_solid = t_low * t_low * (3.0f - 2.0f * t_low);
+    const float relief_eff = (1.0f - g_solid) * relief_non_solid + g_solid * relief_solid;
+    const float op_new = clampf(op - cfg.opacity_decay * t_rem * relief_eff, 1e-5f, 1.0f - 1e-5f);
     logit_opacities[i] = logf(op_new / (1.0f - op_new));
   }
 
@@ -1164,14 +1144,11 @@ void MrnfController::init(
     capsule_chunk_aabbs_.free();
   }
 
-  // Allocate & initialize 10 persistent per-splat state buffers (40 B/splat)
+  // Allocate & initialize 7 persistent per-splat state buffers (28 B/splat)
   peak_blend_.resize(capacity_, stream);
   sens_ema_.resize(capacity_, stream);
   sens_views_ema_.resize(capacity_, stream);
   area_ema_.resize(capacity_, stream);
-  behind_ema_.resize(capacity_, stream);
-  front_ema_.resize(capacity_, stream);
-  obs_ema_.resize(capacity_, stream);
   trans_frac_ema_.resize(capacity_, stream);
   birth_iter_.resize(capacity_, stream);
   visit_state_.resize(capacity_, stream);
@@ -1184,9 +1161,6 @@ void MrnfController::init(
   sens_ema_.zero(stream);
   sens_views_ema_.zero(stream);
   area_ema_.zero(stream);
-  behind_ema_.zero(stream);
-  front_ema_.zero(stream);
-  obs_ema_.zero(stream);
   trans_frac_ema_.zero(stream);
   birth_iter_.zero(stream);
   visit_state_.zero(stream);
@@ -1202,9 +1176,6 @@ void MrnfController::on_checkpoint_restore(int restored_iter, int count, cudaStr
   sens_ema_.zero(stream);
   sens_views_ema_.zero(stream);
   area_ema_.zero(stream);
-  behind_ema_.zero(stream);
-  front_ema_.zero(stream);
-  obs_ema_.zero(stream);
   trans_frac_ema_.zero(stream);
   birth_iter_.zero(stream);
   visit_state_.zero(stream);
@@ -1280,10 +1251,10 @@ MrnfRefineStats MrnfController::refine(
       model.splat_error_accum, model.error_view_count_accum,
       model.marginal_sens_accum, model.sens_view_count_accum,
       model.transition_weight_accum, model.transition_total_weight_accum,
-      model.splat_weight_accum, model.behind_distrust_accum, model.front_confirm_accum,
+      model.splat_weight_accum,
       model.blend_peak_accum, model.rendered_count_accum,
       peak_blend_.data(), sens_ema_.data(), sens_views_ema_.data(), area_ema_.data(),
-      behind_ema_.data(), front_ema_.data(), obs_ema_.data(), trans_frac_ema_.data(),
+      trans_frac_ema_.data(),
       birth_iter_.data(), visit_state_.data(),
       view_err_.data(), inside_flags_.data(),
       free_slots_.data(), counters_.data(), float_accum_.data());
@@ -1301,13 +1272,12 @@ MrnfRefineStats MrnfController::refine(
   stats.pruned_dead = h_int_scratch_.data()[kCntPrunedDead];
   stats.pruned_capsule = h_int_scratch_.data()[kCntPrunedCapsule];
   stats.pruned_ghost = h_int_scratch_.data()[kCntPrunedGhost];
-  stats.pruned_behind = h_int_scratch_.data()[kCntPrunedBehind];
   stats.pruned_stale = h_int_scratch_.data()[kCntPrunedStale];
   const int err_pos_cnt = h_int_scratch_.data()[kCntErrPos];
   const float mean_err = (err_pos_cnt > 0) ? (h_f32_scratch_.data()[0] / float(err_pos_cnt)) : 0.0f;
 
   const int n_pruned = stats.pruned_dead + stats.pruned_capsule + stats.pruned_ghost +
-                       stats.pruned_behind + stats.pruned_stale;
+                       stats.pruned_stale;
   int active_count = active_before - n_pruned;
   const int tail_room = std::max(0, target_cap_ - n);
   const bool at_cap = (active_before >= int(std::floor(0.98f * float(target_cap_))));
@@ -1581,7 +1551,7 @@ MrnfRefineStats MrnfController::refine(
           model.means, model.quats, model.log_scales, model.logit_opacities,
           model.sh0, model.sb_lobes, model.free_mask,
           peak_blend_.data(), sens_ema_.data(), sens_views_ema_.data(), area_ema_.data(),
-          behind_ema_.data(), front_ema_.data(), obs_ema_.data(), trans_frac_ema_.data(),
+          trans_frac_ema_.data(),
           birth_iter_.data(), visit_state_.data(),
           targets_.data(), out_reset_slots.data());
 
@@ -1604,7 +1574,7 @@ MrnfRefineStats MrnfController::refine(
       post_refine_decay_and_clamp_kernel<<<(new_total_count + 255) / 256, 256, 0, stream>>>(
           new_total_count, iter, t_rem, cfg,
           model.free_mask, birth_iter_.data(), model.rendered_count_accum,
-          model.max_screen_share_accum, trans_frac_ema_.data(),
+          model.max_screen_share_accum, model.transition_total_weight_accum, trans_frac_ema_.data(),
           model.log_scales, model.logit_opacities, needle_cnt_dev);
       GSPLAT_CUDA_CHECK(cudaMemcpyAsync(
           h_int_scratch_.data(), needle_cnt_dev, sizeof(int), cudaMemcpyDeviceToHost, stream));
@@ -1637,8 +1607,6 @@ MrnfRefineStats MrnfController::refine(
   zero_f32(model.transition_weight_accum);
   zero_f32(model.transition_total_weight_accum);
   zero_f32(model.splat_weight_accum);
-  zero_f32(model.behind_distrust_accum);
-  zero_f32(model.front_confirm_accum);
   zero_u32(model.rendered_count_accum);
   zero_f32(model.max_screen_share_accum);
   zero_f32(model.blend_peak_accum);
@@ -1810,19 +1778,16 @@ int MrnfController::morton_reorder(
         cudaMemcpyDeviceToDevice, stream));
   }
 
-  // Permute & zero-tail all 10 persistent MRNF state buffers
+  // Permute & zero-tail all 7 persistent MRNF state buffers
   permute_and_zero_f32(peak_blend_.data());
   permute_and_zero_f32(sens_ema_.data());
   permute_and_zero_f32(sens_views_ema_.data());
   permute_and_zero_f32(area_ema_.data());
-  permute_and_zero_f32(behind_ema_.data());
-  permute_and_zero_f32(front_ema_.data());
-  permute_and_zero_f32(obs_ema_.data());
   permute_and_zero_f32(trans_frac_ema_.data());
   permute_and_zero_i32(birth_iter_.data());
   permute_and_zero_u32(visit_state_.data());
 
-  // Permute & zero-tail all 12 window accumulators
+  // Permute & zero-tail all 10 window accumulators
   permute_and_zero_f32(model.splat_error_accum);
   permute_and_zero_u32(model.error_view_count_accum);
   permute_and_zero_f32(model.marginal_sens_accum);
@@ -1830,8 +1795,6 @@ int MrnfController::morton_reorder(
   permute_and_zero_f32(model.transition_weight_accum);
   permute_and_zero_f32(model.transition_total_weight_accum);
   permute_and_zero_f32(model.splat_weight_accum);
-  permute_and_zero_f32(model.behind_distrust_accum);
-  permute_and_zero_f32(model.front_confirm_accum);
   permute_and_zero_u32(model.rendered_count_accum);
   permute_and_zero_f32(model.max_screen_share_accum);
   permute_and_zero_f32(model.blend_peak_accum);

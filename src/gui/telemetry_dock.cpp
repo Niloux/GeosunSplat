@@ -1201,7 +1201,7 @@ void drawPerfTab(GuiAppContext& ctx, float dpi) {
       };
       vramRow(vram_segs[0], "GaussianModel 参数与 Skybox SH 系数显存",
               vram_segs[1], "JointAdamOptimizer 一二阶动量与步数表显存");
-      vramRow(vram_segs[2], "单步梯度缓冲、MRNF 持久状态与 GrazingSurfelPrior",
+      vramRow(vram_segs[2], "单步梯度缓冲、MRNF 持久状态与 SplatRegularizer",
               vram_segs[3], "训练器与视口 CUDA VMM PhaseArena 已映射页");
       vramRow(vram_segs[4], "训练帧缓冲、外观网格、预取环、快照槽、3D 视口与对比缓冲",
               vram_segs[5], "CUDA 上下文、驱动分配池、D3D11 交换链与 ImGui 纹理");
@@ -1364,7 +1364,7 @@ void drawPerfTab(GuiAppContext& ctx, float dpi) {
         stageRow(0, "3DGUT 光栅化前向渲染 (CUDA)", 1, "3DGUT 光栅化反向传播梯度 (CUDA)");
         stageRow(2, "光度(L1/SSIM/Sobel) + 几何(深度/法向/畸变)损失",
                  3, "物理外观链(光栅网格/双边网格/眩光/曝光)前+反向");
-        stageRow(4, "GrazingSurfelPrior 正则 + JointAdam + Skybox 更新",
+        stageRow(4, "SplatRegularizer 正则 + JointAdam + Skybox 更新",
                  5, mrnf_tip.c_str());
         stageRow(6, "等待后台 JPEG 解码与监督数据预取 (next_frame)",
                  7, "CPU 调度、快照拷贝及 3D 视口 GPU 争抢开销");

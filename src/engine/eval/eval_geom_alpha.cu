@@ -31,57 +31,23 @@ __device__ __forceinline__ bool decode_depth_u16(
   return true;
 }
 
-__device__ __forceinline__ bool sample_depth_bilinear_edge_aware(
-    int px, int py, int W, int H, int sup_W, int sup_H,
-    float d_min, float d_max, const uint16_t* depth_u16, float& out_d) {
-  if (!depth_u16 || sup_W <= 0 || sup_H <= 0 || W <= 0 || H <= 0) return false;
-  if (sup_W == W && sup_H == H) {
-    return decode_depth_u16(depth_u16[py * sup_W + px], d_min, d_max, out_d);
-  }
-  const float u = clampf((float(px) + 0.5f) * float(sup_W) / float(W) - 0.5f,
-                         0.0f, float(sup_W - 1));
-  const float v = clampf((float(py) + 0.5f) * float(sup_H) / float(H) - 0.5f,
-                         0.0f, float(sup_H - 1));
-  const int x0 = int(floorf(u));
-  const int y0 = int(floorf(v));
-  const int x1 = min(sup_W - 1, x0 + 1);
-  const int y1 = min(sup_H - 1, y0 + 1);
-  const float fx = u - float(x0);
-  const float fy = v - float(y0);
-
-  float d00 = 0.0f, d10 = 0.0f, d01 = 0.0f, d11 = 0.0f;
-  if (decode_depth_u16(depth_u16[y0 * sup_W + x0], d_min, d_max, d00) &&
-      decode_depth_u16(depth_u16[y0 * sup_W + x1], d_min, d_max, d10) &&
-      decode_depth_u16(depth_u16[y1 * sup_W + x0], d_min, d_max, d01) &&
-      decode_depth_u16(depth_u16[y1 * sup_W + x1], d_min, d_max, d11)) {
-    const float d_lo = fminf(fminf(d00, d10), fminf(d01, d11));
-    const float d_hi = fmaxf(fmaxf(d00, d10), fmaxf(d01, d11));
-    if ((d_hi - d_lo) <= fmaxf(0.05f, 0.05f * d_lo)) {
-      const float top = d00 + fx * (d10 - d00);
-      const float bot = d01 + fx * (d11 - d01);
-      out_d = top + fy * (bot - top);
-      return true;
-    }
-  }
-  const int sx = sup_coord(px, W, sup_W);
-  const int sy = sup_coord(py, H, sup_H);
-  return decode_depth_u16(depth_u16[sy * sup_W + sx], d_min, d_max, out_d);
-}
-
-__device__ __forceinline__ bool is_boundary_deadzone(
+// Sparse v4 depth jump filter: ignores empty (0) and out-of-bounds neighbors,
+// excluding only genuine depth discontinuities among observed neighbors.
+__device__ __forceinline__ bool is_sparse_depth_edge(
     int sx, int sy, int sup_W, int sup_H,
     float d_gt, float d_min, float d_max,
     const uint16_t* depth_u16) {
   const float edge_tol = fmaxf(0.05f, 0.05f * d_gt);
   for (int oy = -1; oy <= 1; ++oy) {
     const int ny = sy + oy;
-    if (ny < 0 || ny >= sup_H) return true;
+    if (ny < 0 || ny >= sup_H) continue;
     for (int ox = -1; ox <= 1; ++ox) {
+      if (ox == 0 && oy == 0) continue;
       const int nx = sx + ox;
-      if (nx < 0 || nx >= sup_W) return true;
+      if (nx < 0 || nx >= sup_W) continue;
       float d_n = 0.0f;
       if (!decode_depth_u16(depth_u16[ny * sup_W + nx], d_min, d_max, d_n)) {
-        return true;
+        continue;
       }
       if (fabsf(d_n - d_gt) > edge_tol) {
         return true;
@@ -131,26 +97,24 @@ __global__ void eval_geom_alpha_kernel(
           sup_W > 0 && sup_H > 0 && d_max > d_min && d_max > 0.0f && a >= 0.50f) {
         const float d_med = median_depth_hw[idx];
         if (d_med > 0.0f && isfinite(d_med)) {
+          const int sx = sup_coord(x, W, sup_W);
+          const int sy = sup_coord(y, H, sup_H);
           float d_gt = 0.0f;
-          if (sample_depth_bilinear_edge_aware(
-                  x, y, W, H, sup_W, sup_H, d_min, d_max, depth_u16, d_gt) &&
-              d_gt > 0.0f) {
-            const int sx = sup_coord(x, W, sup_W);
-            const int sy = sup_coord(y, H, sup_H);
-            if (!is_boundary_deadzone(sx, sy, sup_W, sup_H, d_gt, d_min, d_max, depth_u16)) {
-              const double err = fabs(double(d_med) - double(d_gt));
-              v[4] = err;
-              v[5] = err / double(d_gt);
-              v[6] = err * err;
-              v[7] = 1.0;
+          if (decode_depth_u16(depth_u16[sy * sup_W + sx], d_min, d_max, d_gt) &&
+              d_gt > 0.0f &&
+              !is_sparse_depth_edge(sx, sy, sup_W, sup_H, d_gt, d_min, d_max, depth_u16)) {
+            const double err = fabs(double(d_med) - double(d_gt));
+            v[4] = err;
+            v[5] = err / double(d_gt);
+            v[6] = err * err;
+            v[7] = 1.0;
 
-              if (expected_depth_hw != nullptr) {
-                const float d_exp_pre = expected_depth_hw[idx];
-                if (d_exp_pre > 0.0f && isfinite(d_exp_pre)) {
-                  const double d_exp_norm = double(d_exp_pre) / double(a);
-                  v[8] = fabs(d_exp_norm - double(d_med));
-                  v[9] = 1.0;
-                }
+            if (expected_depth_hw != nullptr) {
+              const float d_exp_pre = expected_depth_hw[idx];
+              if (d_exp_pre > 0.0f && isfinite(d_exp_pre)) {
+                const double d_exp_norm = double(d_exp_pre) / double(a);
+                v[8] = fabs(d_exp_norm - double(d_med));
+                v[9] = 1.0;
               }
             }
           }
