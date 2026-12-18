@@ -97,7 +97,8 @@ class ParamsPanel {
       bool& show_hud,
       bool& pause_viewport_during_training,
       float dpi_scale,
-      bool& nav_dirty_out);
+      bool& nav_dirty_out,
+      bool hide_outliner_overlays = false);
 
   void requestSearchFocus() noexcept { focus_search_requested_ = true; }
 

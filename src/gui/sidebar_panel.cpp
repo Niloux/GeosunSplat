@@ -1003,7 +1003,8 @@ void drawStudioStandaloneInspector(GuiAppContext& ctx) {
         ctx.render_settings, ctx.nav, ctx.viewport_bridge, ctx.session,
         ctx.viewport_bridge.cameras(), ctx.session.hasSplats(), ctx.session.hasPointCloud(),
         ctx.stats.has_skybox, ctx.stats.has_appearance, ctx.session.cropbox().enabled,
-        ctx.show_gizmo, ctx.show_hud, ctx.pause_viewport_during_training, dpi, vp_dirty);
+        ctx.show_gizmo, ctx.show_hud, ctx.pause_viewport_during_training, dpi, vp_dirty,
+        /*hide_outliner_overlays=*/false);
     if (reset_vp && ctx.viewport_bridge.usesStandaloneWorldUp(ctx.session)) {
       ctx.viewport_bridge.resetStandaloneWorldUp(ctx.nav);
     }
@@ -1124,7 +1125,8 @@ void drawLabInspectorWithRail(GuiAppContext& ctx, float body_y, float body_h, fl
             ctx.render_settings, ctx.nav, ctx.viewport_bridge, ctx.session,
             ctx.viewport_bridge.cameras(), ctx.session.hasSplats(), ctx.session.hasPointCloud(),
             st.has_skybox, st.has_appearance, ctx.session.cropbox().enabled,
-            ctx.show_gizmo, ctx.show_hud, ctx.pause_viewport_during_training, dpi, nav_dirty);
+            ctx.show_gizmo, ctx.show_hud, ctx.pause_viewport_during_training, dpi, nav_dirty,
+            /*hide_outliner_overlays=*/false);
       } else {
         reset_vp = ctx.params_panel.drawLabInspectorPage(
             active_page,

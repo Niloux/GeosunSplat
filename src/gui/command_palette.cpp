@@ -144,14 +144,26 @@ void draw_command_palette(GuiAppContext& ctx) {
           if (cur == app::SessionState::Training) {
             ctx.session.pauseTraining();
           } else if (cur == app::SessionState::Paused) {
-            if (!ctx.export_status.active) ctx.session.pauseTraining();
-          } else if (!ctx.export_status.active) {
+            if (!ctx.export_status.active && !ctx.session.isEvaluating()) ctx.session.pauseTraining();
+          } else if (!ctx.export_status.active && !ctx.session.isEvaluating()) {
             ctx.startTraining();
           }
         }});
     if (running || paused) {
       all.push_back({"停止训练 (保留当前模型)", "训练", "", [&ctx]() { ctx.session.stopTraining(); }});
     }
+    all.push_back({
+        ctx.pause_viewport_during_training
+            ? "切换：训练期间暂停视口自动预览 (已开启)"
+            : "切换：训练期间暂停视口自动预览 (已关闭)",
+        "训练", "",
+        [&ctx]() {
+          ctx.pause_viewport_during_training = !ctx.pause_viewport_during_training;
+          ctx.showToast(ctx.pause_viewport_during_training
+                            ? "已开启：训练期间暂停视口自动预览"
+                            : "已恢复：训练期间自动刷新视口预览",
+                        ImGui::GetTime(), ToastLevel::Info);
+        }});
     all.push_back({"配置训练输出路径、自动留存与断点续训...", "训练", "", [&ctx]() {
       open_start_train_modal(ctx, true);
     }});
@@ -202,7 +214,8 @@ void draw_command_palette(GuiAppContext& ctx) {
         ctx.host.hwnd(), L"加载训练配置 JSON", L"JSON 配置文件 (*.json)", L"*.json"));
   }});
 
-  if (ctx.session.hasSplats() && !ctx.export_status.active && !ctx.loading_status.active) {
+  if (ctx.session.hasSplats() && !ctx.export_status.active &&
+      !ctx.loading_status.active && !ctx.session.isEvaluating()) {
     all.push_back({"导出 3DGS PLY 模型 (.ply)...", "导出", "", [&]() { open_export_modal(ctx, 0); }});
     all.push_back({"导出压缩 SOG 模型 (.sog)...", "导出", "", [&]() { open_export_modal(ctx, 1); }});
   }

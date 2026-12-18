@@ -934,17 +934,25 @@ void draw_center_stage(
               if (ImGui::BeginTable("##QpToggles", 2, ImGuiTableFlags_SizingStretchProp)) {
                 ImGui::TableSetupColumn("Label", ImGuiTableColumnFlags_WidthStretch, 0.72f);
                 ImGui::TableSetupColumn("Ctrl", ImGuiTableColumnFlags_WidthFixed, 48.0f * dpi_scale);
-                auto qp_toggle = [&](const char* lbl, const char* tid, bool* val, bool mark_nav) {
+                auto qp_toggle = [&](const char* lbl, const char* tid, bool* val, bool mark_nav,
+                                     const char* help = nullptr) {
                   ImGui::TableNextRow();
                   ImGui::TableNextColumn();
                   ImGui::AlignTextToFramePadding();
                   ImGui::TextUnformatted(lbl);
+                  if (help && help[0] && ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+                    ImGui::SetTooltip("%s", help);
+                  }
                   ImGui::TableNextColumn();
                   if (theme::toggleSwitch(tid, val) && mark_nav) {
                     ctx.nav.markDirty();
                     ctx.compare_panel.markDirty();
                   }
                 };
+                if (ctx.isDatasetScene()) {
+                  qp_toggle("训练暂停自动预览", "##QpPausePrev", &ctx.pause_viewport_during_training, false,
+                            "暂停训练期间的自动视口刷新（仍可手动拖动视角），大场景下可避免拖慢训练。");
+                }
                 if (st.has_skybox) qp_toggle("天空盒背景", "##QpSky", &ctx.render_settings.show_skybox, true);
                 if (st.has_appearance) qp_toggle("对比外观校正", "##QpApp", &ctx.render_settings.apply_appearance, true);
                 if (ctx.session.hasSplats()) qp_toggle("3DGUT Mip 抗锯齿", "##QpMip", &ctx.render_settings.mip_filter, true);

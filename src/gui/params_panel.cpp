@@ -348,7 +348,8 @@ bool ParamsPanel::drawLabInspectorPage(
     return drawViewportParams(
         render_settings, nav, viewport_bridge, session, cams,
         has_splats, has_initial_point_cloud, has_skybox, has_appearance, has_cropbox,
-        show_gizmo, show_hud, pause_viewport_during_training, dpi_scale, nav_dirty_out);
+        show_gizmo, show_hud, pause_viewport_during_training, dpi_scale, nav_dirty_out,
+        /*hide_outliner_overlays=*/true);
   }
 
   if (lock_training_params) {
@@ -861,7 +862,8 @@ bool ParamsPanel::drawViewportParams(
     bool& show_hud,
     bool& pause_viewport_during_training,
     float dpi_scale,
-    bool& nav_dirty_out) {
+    bool& nav_dirty_out,
+    bool hide_outliner_overlays) {
   bool reset_viewport = false;
   bool changed = false;
   const RenderSettings vp_defaults{};
@@ -1041,7 +1043,7 @@ bool ParamsPanel::drawViewportParams(
     ImGui::EndTable();
   }
 
-  drawSubHeader("着色与叠层开关", dpi_scale, true);
+  drawSubHeader(hide_outliner_overlays ? "着色与预览开关" : "着色与叠层开关", dpi_scale, true);
   if (beginPropertyTable("##TblVpOverlay")) {
     auto toggle_row = [&](const char* lbl, const char* tid, bool& val, bool mark_change, const char* help = nullptr) {
       drawPropertyLabel(lbl, help, false, dpi_scale);
@@ -1061,10 +1063,12 @@ bool ParamsPanel::drawViewportParams(
       toggle_row("保守边缘与 3D 视锥剔除", "vp_cons_bounds", render_settings.conservative_bounds, true);
     }
     if (has_appearance) toggle_row("对比外观校正", "vp_app", render_settings.apply_appearance, true);
-    if (!cams.empty()) toggle_row("相机视锥线框", "vp_frust", render_settings.show_frustums, true);
-    if (has_cropbox) toggle_row("ROI 裁切盒线框", "vp_cb", render_settings.show_cropbox, true);
-    toggle_row("3D 坐标轴导航球", "vp_gizmo", show_gizmo, false);
-    toggle_row("视口性能 HUD", "vp_hud", show_hud, false);
+    if (!hide_outliner_overlays) {
+      if (!cams.empty()) toggle_row("相机视锥线框", "vp_frust", render_settings.show_frustums, true);
+      if (has_cropbox) toggle_row("ROI 裁切盒线框", "vp_cb", render_settings.show_cropbox, true);
+      toggle_row("3D 坐标轴导航球", "vp_gizmo", show_gizmo, false);
+      toggle_row("视口性能 HUD", "vp_hud", show_hud, false);
+    }
     ImGui::EndTable();
   }
 

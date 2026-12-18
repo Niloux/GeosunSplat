@@ -388,22 +388,45 @@ void ImageComparePanel::drawToolbar(
                                  ? (pillToggleWidth("仅 Val") + st.ItemSpacing.x)
                                  : 0.0f;
 
-    const std::string stats_s = capture_.has_render
-                                    ? std::format("PSNR {:.2f} dB  ·  L1 {:.4f}", capture_.psnr, capture_.mae_l1)
-                                    : std::string();
-    float stats_w = 0.0f;
-    if (!stats_s.empty()) {
-      if (mono_font) ImGui::PushFont(mono_font, theme::kFontSizeMono);
-      stats_w = ImGui::CalcTextSize(stats_s.c_str()).x + st.ItemSpacing.x;
-      if (mono_font) ImGui::PopFont();
-    }
+    const float cur_x_before_combo = ImGui::GetItemRectMax().x - ImGui::GetWindowPos().x;
     const float jump_btn_w = on_jump_to_3d ? (ImGui::GetFrameHeight() + st.ItemSpacing.x) : 0.0f;
     const float switch_w = std::max(16.0f, ImGui::GetFrameHeight() * 0.68f) * 1.85f;
     const float auto_lbl_w = ImGui::CalcTextSize("自动").x + switch_w + 4.0f * dpi_scale + st.ItemSpacing.x;
-    const float right_w = stats_w + jump_btn_w + ImGui::GetFrameHeight() + st.ItemSpacing.x + auto_lbl_w;
+    const float right_fixed_w = jump_btn_w + ImGui::GetFrameHeight() + st.ItemSpacing.x + auto_lbl_w;
+
+    std::string stats_s;
+    float stats_w = 0.0f;
+    if (capture_.has_render) {
+      if (capture_.has_flip) {
+        const std::string full_s = std::format(
+            "PSNR {:.2f} dB  ·  FLIP {:.4f}  ·  L1 {:.4f}",
+            capture_.psnr, capture_.flip_mean, capture_.mae_l1);
+        const std::string compact_s = std::format(
+            "PSNR {:.2f} dB  ·  FLIP {:.4f}",
+            capture_.psnr, capture_.flip_mean);
+        if (mono_font) ImGui::PushFont(mono_font, theme::kFontSizeMono);
+        const float full_w = ImGui::CalcTextSize(full_s.c_str()).x + st.ItemSpacing.x;
+        const float compact_w = ImGui::CalcTextSize(compact_s.c_str()).x + st.ItemSpacing.x;
+        if (mono_font) ImGui::PopFont();
+        const float min_left_plus_mode =
+            cur_x_before_combo + st.ItemSpacing.x + 130.0f * dpi_scale + only_val_w + st.ItemSpacing.x * 2.0f + mode_w;
+        if (min_left_plus_mode + full_w + right_fixed_w <= start_x + row_w) {
+          stats_s = full_s;
+          stats_w = full_w;
+        } else {
+          stats_s = compact_s;
+          stats_w = compact_w;
+        }
+      } else {
+        stats_s = std::format("PSNR {:.2f} dB  ·  L1 {:.4f}", capture_.psnr, capture_.mae_l1);
+        if (mono_font) ImGui::PushFont(mono_font, theme::kFontSizeMono);
+        stats_w = ImGui::CalcTextSize(stats_s.c_str()).x + st.ItemSpacing.x;
+        if (mono_font) ImGui::PopFont();
+      }
+    }
+    const float right_w = stats_w + right_fixed_w;
 
     ImGui::SameLine();
-    const float cur_x_before_combo = ImGui::GetItemRectMax().x - ImGui::GetWindowPos().x;
     const float avail_combo_w = ideal_mode_x - cur_x_before_combo - st.ItemSpacing.x * 2.0f - only_val_w;
     const float combo_w = std::clamp(avail_combo_w, 130.0f * dpi_scale, 340.0f * dpi_scale);
     ImGui::SetNextItemWidth(combo_w);
@@ -471,6 +494,13 @@ void ImageComparePanel::drawToolbar(
       ImGui::SetCursorPosY(row_y + std::floor((row_h - ImGui::GetTextLineHeight()) * 0.5f + 0.5f));
       ImGui::TextColored(theme::colors::kInfo, "%s", stats_s.c_str());
       if (mono_font) ImGui::PopFont();
+      if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+        std::string tip = std::format("PSNR: {:.2f} dB\nL1 MAE: {:.4f}", capture_.psnr, capture_.mae_l1);
+        if (capture_.has_flip) {
+          tip += std::format("\nFLIP Mean: {:.4f}\nFLIP p95: {:.4f}", capture_.flip_mean, capture_.flip_p95);
+        }
+        ImGui::SetTooltip("%s", tip.c_str());
+      }
       ImGui::SameLine();
     }
     if (on_jump_to_3d &&
