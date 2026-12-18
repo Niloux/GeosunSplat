@@ -162,16 +162,25 @@ void ParamsPanel::restoreLinkedSchedule(TrainConfig& cfg, const TrainConfig& def
 int ParamsPanel::countModifiedOnPage(
     LabParamPage page,
     const TrainConfig& cfg,
-    const TrainConfig& defaults) const {
+    const TrainConfig& defaults,
+    const app::RunPersistenceOptions* run_persistence) const {
   switch (page) {
-    case LabParamPage::RunData:
+    case LabParamPage::RunData: {
+      const bool eval_mode_mod = run_persistence
+                                     ? (telemetry::deriveEvalUiMode(run_persistence->enable_eval, cfg.eval_all) !=
+                                            telemetry::deriveEvalUiMode(true, defaults.eval_all) ||
+                                        cfg.eval_all != defaults.eval_all)
+                                     : (cfg.eval_all != defaults.eval_all);
+      const bool eval_int_mod = run_persistence && (run_persistence->eval_interval != 5000);
       return (cfg.iterations != defaults.iterations) +
              (cfg.max_cap != defaults.max_cap) +
              (cfg.resize_factor != defaults.resize_factor) +
              (cfg.max_width != defaults.max_width) +
-             (cfg.eval_all != defaults.eval_all) +
+             eval_mode_mod +
              (cfg.test_every != defaults.test_every) +
+             eval_int_mod +
              (cfg.seed != defaults.seed);
+    }
     case LabParamPage::Supervision:
       return (cfg.use_mask != defaults.use_mask) +
              (cfg.use_depth_loss != defaults.use_depth_loss) +
@@ -224,12 +233,15 @@ int ParamsPanel::countModifiedOnPage(
   }
 }
 
-int ParamsPanel::countTotalModified(const TrainConfig& cfg, const TrainConfig& defaults) const {
-  return countModifiedOnPage(LabParamPage::RunData, cfg, defaults) +
-         countModifiedOnPage(LabParamPage::Supervision, cfg, defaults) +
-         countModifiedOnPage(LabParamPage::Appearance, cfg, defaults) +
-         countModifiedOnPage(LabParamPage::DensityRoi, cfg, defaults) +
-         countModifiedOnPage(LabParamPage::LossOptim, cfg, defaults);
+int ParamsPanel::countTotalModified(
+    const TrainConfig& cfg,
+    const TrainConfig& defaults,
+    const app::RunPersistenceOptions* run_persistence) const {
+  return countModifiedOnPage(LabParamPage::RunData, cfg, defaults, run_persistence) +
+         countModifiedOnPage(LabParamPage::Supervision, cfg, defaults, run_persistence) +
+         countModifiedOnPage(LabParamPage::Appearance, cfg, defaults, run_persistence) +
+         countModifiedOnPage(LabParamPage::DensityRoi, cfg, defaults, run_persistence) +
+         countModifiedOnPage(LabParamPage::LossOptim, cfg, defaults, run_persistence);
 }
 
 bool ParamsPanel::drawLabInspectorPage(
@@ -260,7 +272,7 @@ bool ParamsPanel::drawLabInspectorPage(
     bool& nav_dirty_out) {
   const ImGuiStyle& st = ImGui::GetStyle();
   const float avail_w = ImGui::GetContentRegionAvail().x;
-  const int total_mods = countTotalModified(cfg, defaults);
+  const int total_mods = countTotalModified(cfg, defaults, &run_persistence);
   const std::string diff_lbl = total_mods > 0 ? std::format("仅改 ({})", total_mods) : "仅改";
   const float only_mod_w = std::max(52.0f * dpi_scale, ImGui::CalcTextSize(diff_lbl.c_str()).x + st.FramePadding.x * 1.8f);
   const float search_w = std::max(72.0f * dpi_scale, avail_w - only_mod_w - st.ItemSpacing.x);

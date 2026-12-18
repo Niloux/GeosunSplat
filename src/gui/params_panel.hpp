@@ -46,8 +46,15 @@ class ParamsPanel {
   static void rescaleScheduleFrom(TrainConfig& cfg, const TrainConfig& base, int new_iters);
   static void restoreLinkedSchedule(TrainConfig& cfg, const TrainConfig& defaults);
 
-  int countModifiedOnPage(LabParamPage page, const TrainConfig& cfg, const TrainConfig& defaults) const;
-  int countTotalModified(const TrainConfig& cfg, const TrainConfig& defaults) const;
+  int countModifiedOnPage(
+      LabParamPage page,
+      const TrainConfig& cfg,
+      const TrainConfig& defaults,
+      const app::RunPersistenceOptions* run_persistence = nullptr) const;
+  int countTotalModified(
+      const TrainConfig& cfg,
+      const TrainConfig& defaults,
+      const app::RunPersistenceOptions* run_persistence = nullptr) const;
   bool isSearchOrDiffActive() const noexcept { return search_buf_[0] != '\0' || only_modified_; }
   void clearSearchAndDiff() noexcept {
     search_buf_[0] = '\0';

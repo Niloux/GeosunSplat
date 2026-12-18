@@ -35,7 +35,7 @@ void triggerManualEval(GuiAppContext& ctx) {
 
 std::string buildManualEvalTooltip(const GuiAppContext& ctx) {
   const int n_views = ctx.session.manualEvalViewCount();
-  const bool eval_all = ctx.session.config().eval_all;
+  const bool eval_all = ctx.session.manualEvalIsEvalAll();
   std::string tip = eval_all
                         ? std::format("手动全量评估当前模型（共 {} 个视角）", n_views)
                         : std::format("手动评估当前模型（{} 个验证视角）", n_views);
@@ -1345,7 +1345,8 @@ void drawLabInspectorWithRail(GuiAppContext& ctx, float body_y, float body_h, fl
       const bool active = !searching && (rail_active_page == item.page);
       const int mods = item.dataset_only
                            ? ctx.params_panel.countModifiedOnPage(
-                                 item.page, ctx.session.config(), ctx.session.policyDefaults())
+                                 item.page, ctx.session.config(), ctx.session.policyDefaults(),
+                                 &ctx.run_persistence)
                            : 0;
 
       ImGui::SetCursorPosX(pad_x);

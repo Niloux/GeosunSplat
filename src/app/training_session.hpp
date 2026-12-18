@@ -268,7 +268,9 @@ class TrainingSession {
   bool startManualEval(bool save_summary_json, std::string& error_out);
   void cancelManualEval() noexcept;
   int manualEvalViewCount() const noexcept;
+  bool manualEvalIsEvalAll() const noexcept;
   bool isModelRoiCropped() const noexcept;
+  void applyInitialSkipEvalPreference() noexcept;
   ManualEvalCompletion consumeManualEvalCompletion();
   TrainingPerfSnapshot perfSnapshot() const;
 

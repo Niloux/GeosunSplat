@@ -236,8 +236,7 @@ int run_gui(GuiLaunchOptions options) {
               ctx.run_persistence.enable_eval = true;
             }
           } else if (!ctx.run_persistence.enable_eval) {
-            session.config().eval_all = true;
-            session.refreshCameraCounts();
+            session.applyInitialSkipEvalPreference();
           }
         }
         viewport_bridge.syncFromSession(session);

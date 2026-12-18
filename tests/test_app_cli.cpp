@@ -16,6 +16,7 @@
 
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
+#include <turbojpeg.h>
 
 #include <algorithm>
 #include <cstring>
@@ -989,6 +990,200 @@ TEST(TelemetryMathTest, EvalUiModeMappingAndResumeReconciliation) {
   test_every = 1;
   applyEvalUiMode(EvalUiMode::Holdout, false, 1, en, eval_all, test_every);
   EXPECT_EQ(test_every, 2);
+}
+
+TEST(TrainingSessionTest, PausedManualEvalRecordSurvivesResumeAndFinalEval) {
+  const auto root = std::filesystem::temp_directory_path() / "gsplat_test_paused_manual_eval_survives";
+  const auto data_dir = root / "dataset";
+  const auto out_dir = root / "out";
+  std::error_code ec;
+  std::filesystem::remove_all(root, ec);
+  std::filesystem::create_directories(data_dir / "sparse" / "0", ec);
+  std::filesystem::create_directories(data_dir / "images", ec);
+  std::filesystem::create_directories(out_dir, ec);
+
+  auto append_le = [](std::vector<uint8_t>& buf, auto val) {
+    const size_t pos = buf.size();
+    buf.resize(pos + sizeof(val));
+    std::memcpy(buf.data() + pos, &val, sizeof(val));
+  };
+
+  auto write_jpeg = [](const std::filesystem::path& path, int w, int h, uint8_t r, uint8_t g, uint8_t b) {
+    std::vector<uint8_t> rgb(static_cast<size_t>(w) * static_cast<size_t>(h) * 3u);
+    for (size_t i = 0; i < static_cast<size_t>(w * h); ++i) {
+      rgb[i * 3 + 0] = r;
+      rgb[i * 3 + 1] = g;
+      rgb[i * 3 + 2] = b;
+    }
+    tjhandle tj = tjInitCompress();
+    if (!tj) return false;
+    unsigned char* jbuf = nullptr;
+    unsigned long jsz = 0;
+    const int rc = tjCompress2(tj, rgb.data(), w, 0, h, TJPF_RGB,
+                               &jbuf, &jsz, TJSAMP_444, 95, TJFLAG_FASTDCT);
+    if (rc != 0 || !jbuf) {
+      tjDestroy(tj);
+      return false;
+    }
+    std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+    ofs.write(reinterpret_cast<const char*>(jbuf), static_cast<std::streamsize>(jsz));
+    tjFree(jbuf);
+    tjDestroy(tj);
+    return static_cast<bool>(ofs);
+  };
+
+  ASSERT_TRUE(write_jpeg(data_dir / "images" / "img_0001.jpg", 32, 32, 180, 120, 90));
+  ASSERT_TRUE(write_jpeg(data_dir / "images" / "img_0002.jpg", 32, 32, 175, 125, 95));
+
+  {
+    std::vector<uint8_t> cams;
+    append_le(cams, uint64_t{1});
+    append_le(cams, uint32_t{1});
+    append_le(cams, int32_t{1});  // PINHOLE
+    append_le(cams, uint64_t{32});
+    append_le(cams, uint64_t{32});
+    for (double p : {32.0, 32.0, 16.0, 16.0}) append_le(cams, p);
+    std::ofstream ofs(data_dir / "sparse" / "0" / "cameras.bin", std::ios::binary);
+    ofs.write(reinterpret_cast<const char*>(cams.data()), static_cast<std::streamsize>(cams.size()));
+  }
+  {
+    std::vector<uint8_t> imgs;
+    append_le(imgs, uint64_t{2});
+    for (uint32_t id = 1; id <= 2; ++id) {
+      append_le(imgs, id);
+      for (double q : {1.0, 0.0, 0.0, 0.0}) append_le(imgs, q);
+      for (double t : {0.0, 0.0, 2.0 + 0.1 * static_cast<double>(id)}) append_le(imgs, t);
+      append_le(imgs, int32_t{1});
+      const std::string rel = (id == 1) ? "img_0001.jpg" : "img_0002.jpg";
+      imgs.insert(imgs.end(), rel.begin(), rel.end());
+      imgs.push_back('\0');
+      append_le(imgs, uint64_t{0});
+    }
+    std::ofstream ofs(data_dir / "sparse" / "0" / "images.bin", std::ios::binary);
+    ofs.write(reinterpret_cast<const char*>(imgs.data()), static_cast<std::streamsize>(imgs.size()));
+  }
+  {
+    std::ofstream ofs(data_dir / "sparse" / "0" / "points3D.ply", std::ios::binary);
+    ofs << "ply\nformat binary_little_endian 1.0\nelement vertex 4\n"
+        << "property float x\nproperty float y\nproperty float z\n"
+        << "property float nx\nproperty float ny\nproperty float nz\n"
+        << "property uchar red\nproperty uchar green\nproperty uchar blue\nend_header\n";
+    const float pts[4][3] = {
+        {-0.2f, -0.2f, 0.0f}, {0.2f, -0.2f, 0.0f}, {-0.2f, 0.2f, 0.0f}, {0.2f, 0.2f, 0.0f}};
+    for (int i = 0; i < 4; ++i) {
+      uint8_t row[27]{};
+      std::memcpy(row, pts[i], 12);
+      row[24] = 180;
+      row[25] = 120;
+      row[26] = 90;
+      ofs.write(reinterpret_cast<const char*>(row), 27);
+    }
+  }
+
+  TrainingSession session;
+  std::string err;
+  ASSERT_TRUE(session.initializeRuntime(err)) << err;
+  ASSERT_TRUE(session.startLoadDatasetAsync(data_dir, err, /*auto_load_config=*/false)) << err;
+
+  LoadCompletion load_done{};
+  for (int i = 0; i < 400 && !load_done.completed; ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    load_done = session.consumeCompletedLoad();
+  }
+  ASSERT_TRUE(load_done.completed && load_done.success) << load_done.error;
+
+  // Applying persisted SkipEval preference on fresh load must not trip needsDatasetReload().
+  session.applyInitialSkipEvalPreference();
+  EXPECT_TRUE(session.config().eval_all);
+  EXPECT_EQ(session.valCameraCount(), 0);
+  EXPECT_FALSE(session.needsDatasetReload());
+
+  auto& cfg = session.config();
+  cfg.iterations = 600;
+  cfg.max_cap = 1000;
+  cfg.eval_all = false;
+  cfg.test_every = 2;
+  cfg.use_mask = false;
+  cfg.use_depth_loss = false;
+  cfg.use_normal_loss = false;
+  cfg.use_skybox = false;
+  cfg.use_exposure_correction = false;
+  cfg.sb_lobes = 0;
+  cfg.stop_refine = 0;
+  cfg.grow_until_iter = 0;
+  cfg.morton_reorder_interval = 0;
+
+  TrainingLaunchOptions launch{};
+  launch.output_dir = out_dir;
+  launch.persistence.save_log_and_config = false;
+  launch.persistence.save_eval_summary = true;
+  launch.persistence.enable_eval = true;
+  launch.persistence.eval_interval = 0;  // Final eval only
+  launch.persistence.save_checkpoint = false;
+  launch.persistence.auto_export_sog = false;
+  launch.persistence.auto_export_ply = false;
+
+  ASSERT_TRUE(session.startTraining(launch, err)) << err;
+
+  // Pause promptly once training starts (or before completion).
+  bool paused_ok = false;
+  for (int i = 0; i < 1000; ++i) {
+    const auto st = session.stats();
+    if (st.state == SessionState::Training && st.iteration >= 1) {
+      session.pauseTraining();
+      break;
+    }
+    if (st.state == SessionState::Completed || st.state == SessionState::Failed) {
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  for (int i = 0; i < 500; ++i) {
+    const auto st = session.stats();
+    if (st.state == SessionState::Paused) {
+      paused_ok = true;
+      break;
+    }
+    if (st.state == SessionState::Completed || st.state == SessionState::Failed) {
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  ASSERT_TRUE(paused_ok) << "Failed to pause mid-run before completion";
+
+  ASSERT_TRUE(session.startManualEval(/*save_summary_json=*/true, err)) << err;
+  ManualEvalCompletion mev{};
+  for (int i = 0; i < 1000 && !mev.completed; ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    mev = session.consumeManualEvalCompletion();
+  }
+  ASSERT_TRUE(mev.completed && mev.success) << mev.error;
+
+  // Resume and let training finish + run final eval.
+  session.pauseTraining();
+  for (int i = 0; i < 2000; ++i) {
+    const auto st = session.stats();
+    if (st.state == SessionState::Completed || st.state == SessionState::Failed) {
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  ASSERT_EQ(session.stats().state, SessionState::Completed) << session.stats().last_error;
+
+  const auto eval_json_path = out_dir / "eval_summary.json";
+  ASSERT_TRUE(std::filesystem::exists(eval_json_path));
+  std::ifstream ifs(eval_json_path);
+  const auto j = nlohmann::json::parse(ifs);
+  ASSERT_TRUE(j.contains("history") && j["history"].is_array());
+  EXPECT_EQ(j["history"].size(), 2u);
+
+  // Post-completion UI edits to session.config().eval_all must not skew trainer's actual manual eval scope.
+  EXPECT_FALSE(session.manualEvalIsEvalAll());
+  session.config().eval_all = true;
+  EXPECT_FALSE(session.manualEvalIsEvalAll());
+
+  session.shutdown();
+  std::filesystem::remove_all(root, ec);
 }
 #endif
 

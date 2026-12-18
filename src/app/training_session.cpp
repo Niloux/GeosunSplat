@@ -1004,10 +1004,10 @@ bool TrainingSession::startTraining(const TrainingLaunchOptions& launch, std::st
             }
           }
 
-          std::vector<EvalHistoryRecord> eval_records;
+          std::vector<EvalHistoryRecord> initial_eval_records;
           if (!resume_path_snap.empty() && append_log_snap && persist_snap.save_eval_summary) {
             std::string hist_warn;
-            eval_records = read_eval_history_from_json(
+            initial_eval_records = read_eval_history_from_json(
                 out_dir_snap / "eval_summary.json", start_iter, &hist_warn);
             if (!hist_warn.empty()) {
               log::warn("{}", hist_warn);
@@ -1043,12 +1043,12 @@ bool TrainingSession::startTraining(const TrainingLaunchOptions& launch, std::st
             if (state_ == SessionState::Training) {
               clock_tracker_.start(steadyNowSec());
             }
-            if (!eval_records.empty()) {
-              eval_records_ = eval_records;
-              for (const auto& rec : eval_records) {
+            if (!initial_eval_records.empty()) {
+              eval_records_ = initial_eval_records;
+              for (const auto& rec : initial_eval_records) {
                 pending_eval_points_.push_back(eval_record_to_point(rec));
               }
-              const auto& back = eval_records.back();
+              const auto& back = initial_eval_records.back();
               const int eval_views_cnt = static_cast<int>(trainer_->eval_indices().size());
               last_eval_ = EvalResultSummary{
                   back.mean_psnr, back.mean_ssim, back.mean_l1,
@@ -1221,7 +1221,19 @@ bool TrainingSession::startTraining(const TrainingLaunchOptions& launch, std::st
               if (ev_res) {
                 log_eval_summary(std::format("Eval @ iter {}", completed_it), *ev_res);
                 const auto rec = eval_summary_to_record(completed_it, *ev_res);
-                eval_records.push_back(rec);
+                std::vector<EvalHistoryRecord> records_snap;
+                {
+                  std::lock_guard<std::mutex> st_lk(state_mutex_);
+                  eval_records_.push_back(rec);
+                  records_snap = eval_records_;
+                  last_eval_ = EvalResultSummary{
+                      ev_res->mean_psnr, ev_res->mean_ssim, ev_res->mean_l1, ev_res->num_views,
+                      ev_res->mean_flip, ev_res->mean_flip_p95, ev_res->num_flip_views > 0,
+                      ev_res->mean_lpips, ev_res->mean_dists, ev_res->num_perceptual_views > 0,
+                      ev_res->mean_depth_mae_m, ev_res->num_depth_views > 0,
+                      ev_res->mean_hole_ratio_95, ev_res->num_alpha_views > 0};
+                  pending_eval_points_.push_back(eval_record_to_point(rec));
+                }
                 if (persist_snap.save_eval_summary) {
                   const double wall_sec = std::chrono::duration<double>(
                                               std::chrono::steady_clock::now() - run_wall_start)
@@ -1230,7 +1242,7 @@ bool TrainingSession::startTraining(const TrainingLaunchOptions& launch, std::st
                   if (auto ev_st = write_eval_summary_json(
                           dst, completed_it, wall_sec,
                           static_cast<uint64_t>(metrics.active_splats), init_sky,
-                          latest_loss_val, run_cfg.eval_all, *ev_res, "in_progress", &eval_records);
+                          latest_loss_val, run_cfg.eval_all, *ev_res, "in_progress", &records_snap);
                       !ev_st) {
                     log::warn("Failed updating eval_summary.json @ iter {}: {}", completed_it, ev_st.error());
                     run_warnings.push_back("写入阶段 Eval 报告失败: " + ev_st.error());
@@ -1238,15 +1250,6 @@ bool TrainingSession::startTraining(const TrainingLaunchOptions& launch, std::st
                     saved_eval_path = dst;
                   }
                 }
-                std::lock_guard<std::mutex> st_lk(state_mutex_);
-                eval_records_ = eval_records;
-                last_eval_ = EvalResultSummary{
-                    ev_res->mean_psnr, ev_res->mean_ssim, ev_res->mean_l1, ev_res->num_views,
-                    ev_res->mean_flip, ev_res->mean_flip_p95, ev_res->num_flip_views > 0,
-                    ev_res->mean_lpips, ev_res->mean_dists, ev_res->num_perceptual_views > 0,
-                    ev_res->mean_depth_mae_m, ev_res->num_depth_views > 0,
-                    ev_res->mean_hole_ratio_95, ev_res->num_alpha_views > 0};
-                pending_eval_points_.push_back(eval_record_to_point(rec));
               } else {
                 log::warn("Periodic eval failed at iter {}: {}", completed_it, ev_res.error());
                 run_warnings.push_back(
@@ -1309,13 +1312,25 @@ bool TrainingSession::startTraining(const TrainingLaunchOptions& launch, std::st
               } else if (ev_res) {
                 log_eval_summary("Final Eval", *ev_res);
                 const auto rec = eval_summary_to_record(run_cfg.iterations, *ev_res);
-                eval_records.push_back(rec);
+                std::vector<EvalHistoryRecord> records_snap;
+                {
+                  std::lock_guard<std::mutex> st_lk(state_mutex_);
+                  eval_records_.push_back(rec);
+                  records_snap = eval_records_;
+                  last_eval_ = EvalResultSummary{
+                      ev_res->mean_psnr, ev_res->mean_ssim, ev_res->mean_l1, ev_res->num_views,
+                      ev_res->mean_flip, ev_res->mean_flip_p95, ev_res->num_flip_views > 0,
+                      ev_res->mean_lpips, ev_res->mean_dists, ev_res->num_perceptual_views > 0,
+                      ev_res->mean_depth_mae_m, ev_res->num_depth_views > 0,
+                      ev_res->mean_hole_ratio_95, ev_res->num_alpha_views > 0};
+                  pending_eval_points_.push_back(eval_record_to_point(rec));
+                }
                 if (persist_snap.save_eval_summary) {
                   const auto dst = out_dir_snap / "eval_summary.json";
                   if (auto ev_st = write_eval_summary_json(
                           dst, run_cfg.iterations, wall_sec,
                           static_cast<uint64_t>(trainer_->model().active_count()), init_sky,
-                          latest_loss_val, run_cfg.eval_all, *ev_res, "completed", &eval_records);
+                          latest_loss_val, run_cfg.eval_all, *ev_res, "completed", &records_snap);
                       !ev_st) {
                     log::warn("Failed writing final eval_summary.json: {}", ev_st.error());
                     run_warnings.push_back("写入最终 Eval 报告失败: " + ev_st.error());
@@ -1323,15 +1338,6 @@ bool TrainingSession::startTraining(const TrainingLaunchOptions& launch, std::st
                     saved_eval_path = dst;
                   }
                 }
-                std::lock_guard<std::mutex> st_lk(state_mutex_);
-                eval_records_ = eval_records;
-                last_eval_ = EvalResultSummary{
-                    ev_res->mean_psnr, ev_res->mean_ssim, ev_res->mean_l1, ev_res->num_views,
-                    ev_res->mean_flip, ev_res->mean_flip_p95, ev_res->num_flip_views > 0,
-                    ev_res->mean_lpips, ev_res->mean_dists, ev_res->num_perceptual_views > 0,
-                    ev_res->mean_depth_mae_m, ev_res->num_depth_views > 0,
-                    ev_res->mean_hole_ratio_95, ev_res->num_alpha_views > 0};
-                pending_eval_points_.push_back(eval_record_to_point(rec));
               } else {
                 log::warn("Final eval failed: {}", ev_res.error());
                 run_warnings.push_back("最终 Eval 失败: " + ev_res.error());
@@ -2082,9 +2088,23 @@ int TrainingSession::manualEvalViewCount() const noexcept {
   return 0;
 }
 
+bool TrainingSession::manualEvalIsEvalAll() const noexcept {
+  std::shared_lock<std::shared_mutex> mlk(model_mutex_);
+  if (trainer_) {
+    return trainer_->config().eval_all;
+  }
+  return config_.eval_all;
+}
+
 bool TrainingSession::isModelRoiCropped() const noexcept {
   std::shared_lock<std::shared_mutex> mlk(model_mutex_);
   return trainer_ ? trainer_->is_roi_cropped() : false;
+}
+
+void TrainingSession::applyInitialSkipEvalPreference() noexcept {
+  config_.eval_all = true;
+  refreshCameraCounts();
+  loaded_fingerprint_ = captureFingerprint();
 }
 
 void TrainingSession::cancelManualEval() noexcept {

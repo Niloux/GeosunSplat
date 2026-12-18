@@ -75,7 +75,8 @@ std::string summarize_existing_artifacts(const app::OutputDirInspection& insp) {
 void rollback_modal_state(GuiAppContext& ctx) {
   auto& st = ctx.start_train_modal;
   const bool training_locked = (ctx.stats.state == app::SessionState::Training ||
-                                ctx.stats.state == app::SessionState::Paused);
+                                ctx.stats.state == app::SessionState::Paused ||
+                                ctx.session.isEvaluating());
   ctx.run_persistence = st.persistence_backup;
   if (!training_locked) {
     ctx.resume_ckpt_path = st.resume_path_backup;
@@ -174,7 +175,8 @@ void draw_start_train_modal(GuiAppContext& ctx) {
   const ImGuiStyle& style = ImGui::GetStyle();
   const float avail_w = ImGui::GetContentRegionAvail().x;
   const bool training_locked = (ctx.stats.state == app::SessionState::Training ||
-                                ctx.stats.state == app::SessionState::Paused);
+                                ctx.stats.state == app::SessionState::Paused ||
+                                ctx.session.isEvaluating());
   auto& cfg = ctx.session.config();
 
   // 1. Output Directory Picker
@@ -436,7 +438,10 @@ void draw_start_train_modal(GuiAppContext& ctx) {
 
   auto& p = ctx.run_persistence;
   if (ImGui::BeginTable("##TblPersistOpts", 2, ImGuiTableFlags_SizingStretchProp)) {
-    ImGui::TableSetupColumn("Toggle", ImGuiTableColumnFlags_WidthFixed, 64.0f * dpi);
+    const float col0_w = std::max(
+        64.0f * dpi,
+        ImGui::CalcTextSize("评估策略").x + style.CellPadding.x * 2.0f + 6.0f * dpi);
+    ImGui::TableSetupColumn("Toggle", ImGuiTableColumnFlags_WidthFixed, col0_w);
     ImGui::TableSetupColumn("Desc", ImGuiTableColumnFlags_WidthStretch);
 
     auto opt_row = [&](const char* id, bool* val, const char* label, const char* hint = nullptr) {

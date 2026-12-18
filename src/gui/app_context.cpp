@@ -105,6 +105,9 @@ void GuiAppContext::clearViewportStateOnSceneReset() {
 
 void GuiAppContext::syncCameraSplitFromConfig() {
   session.refreshCameraCounts();
+  if (session.valCameraCount() == 0) {
+    outliner_only_val = false;
+  }
   viewport_bridge.syncFromSession(session);
   compare_panel.markDirty();
 }

@@ -1120,9 +1120,11 @@ void drawPerfTab(GuiAppContext& ctx, float dpi) {
   // =========================================================================
   // Left Card: Process + Per-Module VRAM Breakdown
   // =========================================================================
+  const float card_item_sp_y = (compact_h ? 2.0f : 4.0f) * dpi;
   ImGui::PushStyleColor(ImGuiCol_ChildBg, theme::colors::kBgCanvas);
   ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 5.0f * dpi);
   ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(card_pad_x, card_pad_y));
+  ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(ImGui::GetStyle().ItemSpacing.x, card_item_sp_y));
   ImGui::BeginChild("##PerfVramCard", ImVec2(left_w, avail_h), ImGuiChildFlags_Borders);
   {
     ImGui::PushFont(nullptr, theme::kFontSizeSmall);
@@ -1159,8 +1161,6 @@ void drawPerfTab(GuiAppContext& ctx, float dpi) {
       ImGui::PopFont();
     }
 
-    ImGui::Dummy(ImVec2(0.0f, sec_gap * 0.5f));
-
     const std::array<BarSegment, 7> vram_segs = {{
         {"模型参数", static_cast<double>(vb.model_bytes), theme::colors::kAccent},
         {"Adam 优化器", static_cast<double>(vb.optimizer_bytes), theme::colors::kInfo},
@@ -1188,9 +1188,9 @@ void drawPerfTab(GuiAppContext& ctx, float dpi) {
       ImGui::SetTooltip("%s", tip.c_str());
     }
 
-    ImGui::Dummy(ImVec2(0.0f, sec_gap));
+    ImGui::SetCursorPosY(ImGui::GetCursorPosY() + (compact_h ? 1.0f : 2.0f) * dpi);
 
-    ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, ImVec2(6.0f * dpi, (compact_h ? 1.0f : 2.0f) * dpi));
+    ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, ImVec2(6.0f * dpi, (compact_h ? 0.5f : 1.5f) * dpi));
     if (ImGui::BeginTable("##VramBreakdownTbl", 2, ImGuiTableFlags_SizingStretchSame)) {
       auto vramRow = [&](const BarSegment& a, const char* tip_a, const BarSegment& b, const char* tip_b) {
         ImGui::TableNextRow();
@@ -1221,8 +1221,7 @@ void drawPerfTab(GuiAppContext& ctx, float dpi) {
     ImGui::PopStyleVar();
 
     // Footer micro-line
-    if (ImGui::GetContentRegionAvail().y >= ImGui::GetTextLineHeight() + 2.0f * dpi) {
-      ImGui::Dummy(ImVec2(0.0f, compact_h ? 1.0f * dpi : 3.0f * dpi));
+    if (ImGui::GetContentRegionAvail().y >= ImGui::GetTextLineHeight()) {
       std::string foot = ctx.gpu_label;
       if (vb.bytes_per_splat > 1.0) {
         foot += std::format(" · 单点 ~{:.0f} B/splat", vb.bytes_per_splat);
@@ -1236,7 +1235,7 @@ void drawPerfTab(GuiAppContext& ctx, float dpi) {
     ImGui::PopFont();
   }
   ImGui::EndChild();
-  ImGui::PopStyleVar(2);
+  ImGui::PopStyleVar(3);
   ImGui::PopStyleColor();
 
   ImGui::SameLine(0.0f, gap);
@@ -1247,6 +1246,7 @@ void drawPerfTab(GuiAppContext& ctx, float dpi) {
   ImGui::PushStyleColor(ImGuiCol_ChildBg, theme::colors::kBgCanvas);
   ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 5.0f * dpi);
   ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(card_pad_x, card_pad_y));
+  ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(ImGui::GetStyle().ItemSpacing.x, card_item_sp_y));
   ImGui::BeginChild("##PerfTimingCard", ImVec2(right_w, avail_h), ImGuiChildFlags_Borders);
   {
     ImGui::PushFont(nullptr, theme::kFontSizeSmall);
@@ -1306,8 +1306,6 @@ void drawPerfTab(GuiAppContext& ctx, float dpi) {
         ImGui::PopFont();
       }
 
-      ImGui::Dummy(ImVec2(0.0f, sec_gap * 0.5f));
-
       const std::array<ImVec4, 8> stage_cols = {{
           theme::colors::kInfo,
           theme::colors::kAccent,
@@ -1339,7 +1337,7 @@ void drawPerfTab(GuiAppContext& ctx, float dpi) {
         ImGui::SetTooltip("%s", tip.c_str());
       }
 
-      ImGui::Dummy(ImVec2(0.0f, sec_gap));
+      ImGui::SetCursorPosY(ImGui::GetCursorPosY() + (compact_h ? 1.0f : 2.0f) * dpi);
 
       const std::string mrnf_tip = (ps.gpu_timing.mrnf_count > 0 || ps.gpu_timing.morton_count > 0)
                                        ? std::format("MRNF 末次 {:.1f} ms (共 {} 次, 均摊 {:.2f} ms/it)\n"
@@ -1350,7 +1348,7 @@ void drawPerfTab(GuiAppContext& ctx, float dpi) {
                                                      ps.gpu_timing.morton_amortized_ms)
                                        : std::string("MRNF 致密化与 Morton 重排均摊至每步的耗时");
 
-      ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, ImVec2(6.0f * dpi, (compact_h ? 1.0f : 2.0f) * dpi));
+      ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, ImVec2(6.0f * dpi, (compact_h ? 0.5f : 1.5f) * dpi));
       if (ImGui::BeginTable("##TimingBreakdownTbl", 2, ImGuiTableFlags_SizingStretchSame)) {
         auto fmtStage = [&](size_t idx) -> std::string {
           if (!ts.valid) return "—";
@@ -1375,13 +1373,12 @@ void drawPerfTab(GuiAppContext& ctx, float dpi) {
       ImGui::PopStyleVar();
 
       // Bottom viewport & runtime summary strip
-      if (ImGui::GetContentRegionAvail().y >= ImGui::GetTextLineHeight() + 3.0f * dpi) {
-        ImGui::Dummy(ImVec2(0.0f, compact_h ? 1.0f * dpi : 3.0f * dpi));
+      if (ImGui::GetContentRegionAvail().y >= ImGui::GetTextLineHeight() + 2.0f * dpi) {
         const ImVec2 lp = ImGui::GetCursorScreenPos();
         ImGui::GetWindowDrawList()->AddLine(
             lp, ImVec2(lp.x + ImGui::GetContentRegionAvail().x, lp.y),
             theme::colors::u32(theme::colors::kBorderSubtle), 1.0f);
-        ImGui::Dummy(ImVec2(0.0f, compact_h ? 2.0f * dpi : 3.0f * dpi));
+        ImGui::SetCursorPosY(ImGui::GetCursorPosY() + (compact_h ? 2.0f : 3.0f) * dpi);
 
         const std::string vp_s = (ctx.last_render_w > 0)
                                      ? std::format("视口 {:.1f}ms ({:.0f} FPS) {}×{}",
@@ -1414,7 +1411,7 @@ void drawPerfTab(GuiAppContext& ctx, float dpi) {
     } else {
       // Idle dataset or standalone model: highlight 3D Viewport Render Performance
       ImGui::TextColored(theme::colors::kTextSecondary, "3D 视口渲染与模型概览");
-      ImGui::Dummy(ImVec2(0.0f, sec_gap));
+      ImGui::SetCursorPosY(ImGui::GetCursorPosY() + sec_gap * 0.5f);
 
       const std::string ren_val = (ctx.last_render_w > 0)
                                       ? std::format("{:.1f} ms  ·  {:.0f} FPS", ctx.last_render_ms, render_fps)
@@ -1423,7 +1420,7 @@ void drawPerfTab(GuiAppContext& ctx, float dpi) {
       ImGui::TextColored(theme::colors::kInfo, "%s", ren_val.c_str());
       if (ctx.fonts.mono) ImGui::PopFont();
 
-      ImGui::Dummy(ImVec2(0.0f, sec_gap * 0.5f));
+      ImGui::SetCursorPosY(ImGui::GetCursorPosY() + sec_gap * 0.25f);
       const std::string vp_meta = (ctx.last_render_w > 0)
                                       ? std::format("分辨率 {}×{} · {} · {} · {}",
                                                     ctx.last_render_w, ctx.last_render_h,
@@ -1446,7 +1443,7 @@ void drawPerfTab(GuiAppContext& ctx, float dpi) {
     ImGui::PopFont();
   }
   ImGui::EndChild();
-  ImGui::PopStyleVar(2);
+  ImGui::PopStyleVar(3);
   ImGui::PopStyleColor();
 }
 
