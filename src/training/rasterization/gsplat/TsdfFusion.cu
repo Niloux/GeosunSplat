@@ -86,7 +86,7 @@ namespace gsplat_lfs {
         }
 
         __global__ void face_score_kernel(const float* vertices, const int32_t* faces, const uint32_t face_count, const TsdfView view, const float* depth,
-                                          const float* tolerances, float* score, const int min_points, uint8_t* visible) {
+                                          const float* tolerances, float* score, const float texel, const float min_share, const int min_points, uint8_t* visible) {
             const uint32_t first = (blockIdx.x * blockDim.x + threadIdx.x) * kVerticesPerThread;
             if (first >= face_count)
                 return;
@@ -107,26 +107,129 @@ namespace gsplat_lfs {
                     const float distance = glm::length(to_camera), area = glm::length(cross);
                     const float cosine = area > 0.f && distance > 0.f ? glm::dot(cross, to_camera) / (area * distance) : 0.f;
                     float result = 0.f;
-                    // The seven points are projected for the score and for the coverage test alike: the second only
-                    // asks that one of them lies on the depth map, the first that most do and that the face fronts it.
-                    const glm::fvec3 points[7] = {a, b, c, .5f * (a + b), .5f * (b + c), .5f * (c + a), middle};
-                    int seen = 0;
-                    for (const auto& point : points) {
+                    // The corners, the edge midpoints and the middle come first: a thin bar is a face whose interior
+                    // rarely lands on the splats' depth map at all, while its ends meet the frame that does. The rest
+                    // of the budget covers the face one sample per texel, thinned evenly to the same count, so a large
+                    // face is still covered and a small one keeps the seven points it always had.
+                    const float face_area = .5f * area;
+                    int grid = static_cast<int>(ceilf(sqrtf(face_area) / fmaxf(texel, 1e-6f)));
+                    grid = grid < 3 ? 3 : (grid > 8 ? 8 : grid);
+                    const int grid_points = grid * (grid + 1) / 2;
+                    const int budget = grid_points > 7 ? grid_points : 7;
+                    const int extra = budget - 7;
+                    const int share_points = static_cast<int>(ceilf(min_share * float(budget)));
+                    const int need = share_points > min_points ? share_points : min_points;
+                    int fixed_seen = 0, seen = 0;
+                    const auto hits = [&](const glm::fvec3& point) {
                         const Pixel pixel = project(model, view, readout, point);
                         if (!pixel.valid)
-                            continue;
+                            return false;
                         const float measured = depth[pixel.y * view.width + pixel.x];
-                        seen += measured > 0.f && fabsf(measured - pixel.range) < tolerances[f];
-                    }
+                        const float footprint = pixel.range / fmaxf(view.fy, 1e-6f);
+                        return measured > 0.f && fabsf(measured - pixel.range) < fmaxf(2.f * footprint, tolerances[f]);
+                    };
+                    const glm::fvec3 fixed_points[7] = {a, b, c, .5f * (a + b), .5f * (b + c), .5f * (c + a), middle};
+                    for (const auto& point : fixed_points)
+                        fixed_seen += hits(point);
+                    seen = fixed_seen;
+                    // The grid only adds to the coverage test. The score stays what it was, four of the seven points,
+                    // because the view it picks then sets the texel size the unwrap gives the face.
+                    int index = 0;
+                    for (int gy = 0; gy < grid && seen < need; ++gy)
+                        for (int gx = 0; gy + gx < grid && seen < need; ++gx, ++index) {
+                            // Keep extra of the grid_points evenly: the seven above already carry the corners and the
+                            // edges, which the grid would otherwise sample again.
+                            if (extra > 0 && int((index + 1) * extra / grid_points) == int(index * extra / grid_points))
+                                continue;
+                            const auto u = (float(gx) + .5f) / float(grid), v = (float(gy) + .5f) / float(grid);
+                            seen += hits(a + (b - a) * u + (c - a) * v);
+                        }
                     if (visible)
-                        visible[f] = seen >= min_points ? 1 : 0;
-                    if (cosine > 0.f && 2 * seen >= 7) {
-                        const float share = static_cast<float>(seen) / 7.f;
+                        visible[f] = seen >= need ? 1 : 0;
+                    if (cosine > 0.f && 2 * fixed_seen >= 7) {
+                        const float share = static_cast<float>(fixed_seen) / 7.f;
                         const float d = fmaxf(distance, kColorMinDistance);
                         const float square = cosine * cosine;
                         result = share * share * square * square * square / (d * d);
                     }
                     score[f] = result;
+                }
+            });
+        }
+
+        // One sample grid per face, tested the way a texel is tested for its color: the four pixels it lands on must all
+        // hold a depth of the surface, in front of it by no more than the tolerance lets the mesh and the splats differ
+        // and behind it by the share the bake allows, and a masked pixel colors nothing. A face gains one count per view
+        // that paints any of its samples, which is what the bake needs to color it at all.
+        __global__ void face_texel_cover_kernel(const float* vertices, const int32_t* faces, const float* tolerances,
+                                                const int32_t* face_list, const uint32_t list_count, const TsdfView view,
+                                                const float* depth, const uint32_t* mask, const int32_t* labels,
+                                                const int32_t view_label, const float texel, const int max_grid,
+                                                uint32_t* painted) {
+            const uint32_t first = (blockIdx.x * blockDim.x + threadIdx.x) * kVerticesPerThread;
+            if (first >= list_count)
+                return;
+            const RollingShutterParameters readout = readout_of(view);
+            with_model(view, [&](const auto& model) {
+                for (uint32_t i = first; i < min(first + kVerticesPerThread, list_count); ++i) {
+                    const auto f = static_cast<uint32_t>(face_list[i]);
+                    const auto vertex = [&](const int c) {
+                        const int32_t v = faces[3 * static_cast<uint64_t>(f) + c];
+                        return glm::fvec3(vertices[3 * v], vertices[3 * v + 1], vertices[3 * v + 2]);
+                    };
+                    const glm::fvec3 a = vertex(0), b = vertex(1), c = vertex(2);
+                    const glm::fvec3 ab = b - a, ac = c - a;
+                    const float area = .5f * glm::length(glm::cross(ab, ac));
+                    if (!(area > 0.f))
+                        continue;
+                    // A texel smaller than the face is one sample; a small face keeps four, so that a sample on an
+                    // occluding edge cannot decide the face alone.
+                    const float side = sqrtf(area);
+                    int grid = static_cast<int>(ceilf(side / fmaxf(texel, 1e-6f)));
+                    grid = grid < 2 ? 2 : (grid > max_grid ? max_grid : grid);
+                    const float tol = tolerances[f];
+                    // The view the score chose for this face is the one the bake takes its pixel from, and the bake
+                    // does not hold that view's corners to the surface: the face-level score already vouched that it
+                    // sees the face. Only the other views must pass the four-corner test, exactly as they must there.
+                    const bool chosen = labels != nullptr && labels[f] == view_label;
+                    bool painted_here = false;
+                    for (int gy = 0; gy < grid && !painted_here; ++gy) {
+                        for (int gx = 0; gy + gx < grid; ++gx) {
+                            const auto u = (float(gx) + .5f) / float(grid), v = (float(gy) + .5f) / float(grid);
+                            const glm::fvec3 point = a + ab * u + ac * v;
+                            const Pixel pixel = project(model, view, readout, point);
+                            if (!pixel.valid)
+                                continue;
+                            const float sx = pixel.u - .5f, sy = pixel.v - .5f;
+                            const float fx0 = floorf(sx), fy0 = floorf(sy);
+                            if (fx0 < 0.f || fy0 < 0.f || fx0 + 1.f >= static_cast<float>(view.width) ||
+                                fy0 + 1.f >= static_cast<float>(view.height))
+                                continue;
+                            const uint32_t at = static_cast<uint32_t>(fy0) * view.width + static_cast<uint32_t>(fx0);
+                            bool clean = true;
+                            for (int k = 0; k < 4; ++k) {
+                                const uint32_t corner = at + uint32_t(k >> 1) * view.width + uint32_t(k & 1);
+                                if (mask != nullptr && ((mask[corner >> 5] >> (corner & 31)) & 1u) == 0u) {
+                                    clean = false;
+                                    break;
+                                }
+                                if (chosen)
+                                    continue;
+                                const float measured = depth[corner];
+                                if (!(measured > 0.f) || measured < pixel.range - tol ||
+                                    measured > pixel.range + kBehindTolerance * tol) {
+                                    clean = false;
+                                    break;
+                                }
+                            }
+                            if (clean) {
+                                painted_here = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (painted_here)
+                        atomicAdd(&painted[f], 1u);
                 }
             });
         }
@@ -283,10 +386,23 @@ namespace gsplat_lfs {
     }
 
     void mesh_face_view_score(const float* vertices, const int32_t* faces, const uint32_t face_count, const TsdfView& view, const float* depth,
-                              const float* tolerances, float* score, const int min_points, uint8_t* visible, cudaStream_t stream) {
+                              const float* tolerances, float* score, const float texel, const float min_share, const int min_points,
+                              uint8_t* visible, cudaStream_t stream) {
         const uint64_t threads = (static_cast<uint64_t>(face_count) + kVerticesPerThread - 1) / kVerticesPerThread;
-        face_score_kernel<<<launch_blocks(threads), kThreads, 0, stream>>>(vertices, faces, face_count, view, depth, tolerances, score, min_points, visible);
+        face_score_kernel<<<launch_blocks(threads), kThreads, 0, stream>>>(vertices, faces, face_count, view, depth, tolerances, score,
+                                                                          texel, min_share, min_points, visible);
         LFS_CUDA_LAUNCH_CHECK(stream, "mesh.face_score");
+    }
+
+    void mesh_face_texel_cover(const float* vertices, const int32_t* faces, const float* tolerances, const int32_t* face_list,
+                               const uint32_t list_count, const TsdfView& view, const float* depth, const uint32_t* mask,
+                               const int32_t* labels, const int32_t view_label, const float texel, const int max_grid,
+                               uint32_t* painted, cudaStream_t stream) {
+        const uint64_t threads = (static_cast<uint64_t>(list_count) + kVerticesPerThread - 1) / kVerticesPerThread;
+        face_texel_cover_kernel<<<launch_blocks(threads), kThreads, 0, stream>>>(vertices, faces, tolerances, face_list, list_count,
+                                                                               view, depth, mask, labels, view_label, texel,
+                                                                               max_grid, painted);
+        LFS_CUDA_LAUNCH_CHECK(stream, "mesh.face_texel_cover");
     }
 
     void mesh_texture_accumulate(const float* texels, const uint32_t count, const TsdfView& view, const int32_t view_label, const int32_t* labels, const float* depth, const float* photo,

@@ -413,6 +413,10 @@ namespace lfs::app {
             "  --isolated-max-faces N     faces under which a component counts as small (default 150)\n"
             "  --isolated-neighbor-radius V  how far a component may lie from the rest, in voxels,\n"
             "                                and still count as beside it (default 5)\n"
+            "  --keep-unobserved-faces    keep the patches no view sees, to measure them instead\n"
+            "  --unobserved-visibility-texels  judge a face by its texels rather than its points\n"
+            "  --unobserved-patch-points N  samples a view must hold, as a floor (default 2)\n"
+            "  --unobserved-patch-share V   share of a face's samples a view must hold (default 0.28)\n"
             "  --adaptive-band-pixels V   adaptive band in pixel footprints (default 4)\n"
             "  --max-range V              ignore surfaces no view saw from closer; 0 = no limit\n"
             "  --render-width N           render and photo width limit (default 1600)\n"
@@ -513,6 +517,14 @@ namespace lfs::app {
                         options.settings.remove_spikes = false;
                     } else if (flag == "--no-remove-isolated-small-components") {
                         options.settings.remove_isolated_small_components = 0;
+                    } else if (flag == "--keep-unobserved-faces") {
+                        options.settings.drop_unobserved_faces = false;
+                    } else if (flag == "--unobserved-visibility-texels") {
+                        options.settings.unobserved_visibility_texels = true;
+                    } else if (flag == "--unobserved-patch-points") {
+                        options.settings.unobserved_patch_points = std::max(1, std::stoi(value()));
+                    } else if (flag == "--unobserved-patch-share") {
+                        options.settings.unobserved_patch_share = std::clamp(std::stof(value()), 0.f, 1.f);
                     } else if (flag == "--max-range") {
                         options.settings.max_range = std::stof(value());
                     } else if (flag == "--render-width") {

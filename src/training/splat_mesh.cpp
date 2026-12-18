@@ -2822,6 +2822,7 @@ namespace lfs::training {
             FaceViewCandidates candidates(face_count);
             MaskCache masks;
             std::vector<uint8_t> seen(face_count, 0); // per face, 1 where any view's depth map holds a point of it
+            std::vector<int32_t> face_views;
             {
                 DeviceArray<float> vertices(mesh.vertices.size() * 3, stream), scores(face_count, stream);
                 DeviceArray<int32_t> faces(size_t(face_count) * 3, stream);
@@ -2838,6 +2839,7 @@ namespace lfs::training {
                 LFS_CUDA_CHECK(cudaMemcpyAsync(faces.data(), mesh.faces.data(), size_t(face_count) * 3 * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
                 std::vector<float> host(face_count);
                 std::vector<uint8_t> host_visible(face_count);
+                const float score_texel = settings.texel_size > 0.f ? settings.texel_size : .25f * settings.voxel_size;
                 for (size_t i = 0; i < views.size(); ++i) {
                     report(float(i) / float(views.size()));
                     auto& camera = *views[i];
@@ -2846,7 +2848,7 @@ namespace lfs::training {
                     camera.load_image_size(1, settings.texture_width);
                     const auto view = make_view(camera);
                     auto depth = render_median_depth(camera, model, bake_settings, stream, &masks);
-                    gsplat_lfs::mesh_face_view_score(vertices.data(), faces.data(), face_count, view, depth.ptr<float>(), tolerances.data(), scores.data(), std::max(1, settings.unobserved_patch_points), visible.data(), stream);
+                    gsplat_lfs::mesh_face_view_score(vertices.data(), faces.data(), face_count, view, depth.ptr<float>(), tolerances.data(), scores.data(), score_texel, settings.unobserved_patch_share, std::max(1, settings.unobserved_patch_points), visible.data(), stream);
                     LFS_CUDA_CHECK(cudaMemcpyAsync(host.data(), scores.data(), host.size() * sizeof(float), cudaMemcpyDeviceToHost, stream));
                     LFS_CUDA_CHECK(cudaMemcpyAsync(host_visible.data(), visible.data(), host_visible.size(), cudaMemcpyDeviceToHost, stream));
                     LFS_ENSURE_CUDA_SUCCESS(cudaStreamSynchronize(stream), "Mesh face views");
@@ -2854,9 +2856,70 @@ namespace lfs::training {
                     for (size_t f = 0; f < face_count; ++f)
                         seen[f] |= host_visible[f];
                 }
+                // The seven points widen the bake's test rather than repeat it. Asked texel by texel instead, the question
+                // is the bake's own: a sample that lands on a pixel the photos color is one the bake can use, whatever
+                // the angle. Each face is tried against the views the score ranked first for it, so the pass costs one
+                // face per ranked view rather than one per face per view of the whole set.
+                face_views = choose_face_views(mesh, candidates);
+                if (settings.unobserved_visibility_texels) {
+                    const auto cover_started = Clock::now();
+                    constexpr size_t kSlots = FaceViewCandidates::kPerFace;
+                    const size_t slots = size_t(std::clamp(settings.unobserved_visibility_slots, 1, int(kSlots)));
+                    const float texel = score_texel;
+                    std::vector<uint32_t> counts(views.size() + 1, 0);
+                    for (size_t f = 0; f < face_count; ++f)
+                        for (size_t s = 0; s < slots; ++s) {
+                            const int32_t v = candidates.views[f * kSlots + s];
+                            if (v >= 0 && candidates.scores[f * kSlots + s] > 0.f)
+                                ++counts[size_t(v) + 1];
+                        }
+                    for (size_t v = 0; v < views.size(); ++v)
+                        counts[v + 1] += counts[v];
+                    std::vector<int32_t> lists(counts.back());
+                    std::vector<uint32_t> cursor(counts.begin(), counts.end() - 1);
+                    for (size_t f = 0; f < face_count; ++f)
+                        for (size_t s = 0; s < slots; ++s) {
+                            const int32_t v = candidates.views[f * kSlots + s];
+                            if (v >= 0 && candidates.scores[f * kSlots + s] > 0.f)
+                                lists[cursor[size_t(v)]++] = static_cast<int32_t>(f);
+                        }
+                    DeviceArray<uint32_t> painted(face_count, stream, true);
+                    DeviceArray<int32_t> labels(face_count, stream);
+                    LFS_CUDA_CHECK(cudaMemcpyAsync(labels.data(), face_views.data(), face_count * sizeof(int32_t),
+                                                   cudaMemcpyHostToDevice, stream));
+                    for (size_t i = 0; i < views.size(); ++i) {
+                        const size_t count = counts[i + 1] - counts[i];
+                        if (count == 0)
+                            continue;
+                        auto& camera = *views[i];
+                        if (!camera.has_image())
+                            continue;
+                        camera.load_image_size(1, settings.texture_width);
+                        const auto view = make_view(camera);
+                        auto depth = render_median_depth(camera, model, bake_settings, stream, &masks);
+                        DeviceArray<int32_t> list(count, stream);
+                        LFS_CUDA_CHECK(cudaMemcpyAsync(list.data(), lists.data() + counts[i], count * sizeof(int32_t),
+                                                       cudaMemcpyHostToDevice, stream));
+                        gsplat_lfs::mesh_face_texel_cover(vertices.data(), faces.data(), tolerances.data(), list.data(),
+                                                          static_cast<uint32_t>(count), view, depth.ptr<float>(),
+                                                          mask_bits(masks, camera), labels.data(), static_cast<int32_t>(i),
+                                                          texel, 4, painted.data(), stream);
+                        LFS_ENSURE_CUDA_SUCCESS(cudaStreamSynchronize(stream), "Mesh face cover");
+                    }
+                    std::vector<uint32_t> host_painted(face_count);
+                    LFS_CUDA_CHECK(cudaMemcpyAsync(host_painted.data(), painted.data(), face_count * sizeof(uint32_t),
+                                                   cudaMemcpyDeviceToHost, stream));
+                    LFS_ENSURE_CUDA_SUCCESS(cudaStreamSynchronize(stream), "Mesh face cover");
+                    size_t covered = 0;
+                    for (size_t f = 0; f < face_count; ++f) {
+                        seen[f] = host_painted[f] > 0 ? 1 : 0;
+                        covered += seen[f];
+                    }
+                    LOG_INFO("Mesh: texel test paints {} of {} faces in {:.2f}s, {} ranked views each, {} samples per view",
+                             covered, face_count, seconds_since(cover_started), slots, lists.size());
+                }
             }
             LOG_INFO("Mesh: {} of {} views carry rolling shutter motion", std::ranges::count_if(views, [](const core::Camera* camera) { return camera->rolling_shutter().has_value(); }), views.size());
-            const auto face_views = choose_face_views(mesh, candidates);
             {
                 std::vector<int32_t> used;
                 for (const auto label : face_views)
@@ -2944,8 +3007,9 @@ namespace lfs::training {
             const size_t page_count = mesh.page_first_face.size() - 1;
             mesh.pages.assign(page_count, {});
             const bool drop_hidden = settings.drop_unobserved_faces;
-            if (drop_hidden)
-                mesh.face_hidden.assign(mesh.faces.size(), 1);
+            // The flags are kept whether or not the drop runs: they are the only measure of what the photos could not
+            // color, so a run with the drop off still reports them.
+            mesh.face_hidden.assign(mesh.faces.size(), 1);
             core::GlobalArenaManager::instance().get_arena().release_idle_for_pressure();
             core::Tensor::trim_memory_pool();
             log_phase_mem("tex_start");
@@ -3301,7 +3365,7 @@ namespace lfs::training {
                         }
                         if (current_seen)
                             seen_faces.push_back(current_face);
-                        if (drop_hidden)
+                        if (!mesh.face_hidden.empty())
                             page_seen[p - first] = std::move(seen_faces);
                         seen_here += seen_page;
                         if (settings.texture_local_seam_leveling) {
@@ -3320,7 +3384,7 @@ namespace lfs::training {
                         mesh.pages[batch.first_page + p] = encode_page_jpeg(image, side);
                         texels[p] = {};
                     });
-                    if (drop_hidden)
+                    if (!mesh.face_hidden.empty())
                         for (size_t k = 0; k < last - first; ++k)
                             for (const uint32_t face : page_seen[k])
                                 mesh.face_hidden[face] = 0;
@@ -3346,7 +3410,7 @@ namespace lfs::training {
             if (settings.texture_local_seam_leveling)
                 LOG_INFO("Mesh: local seam leveling, {} border texels, {} diffused, {} iterations, max {:.2f}/255",
                          seam_stats.seam_texels, seam_stats.band_texels, seam_stats.iterations, 255.f * seam_stats.max_delta);
-            if (drop_hidden) {
+            if (!mesh.face_hidden.empty()) {
                 size_t hidden = 0;
                 for (const uint8_t flag : mesh.face_hidden)
                     hidden += flag;

@@ -53,7 +53,19 @@ namespace gsplat_lfs {
     // facing: that is the test the bake colors a texel by, widened or narrowed by the count, so it says which faces the
     // photos cover, where score says which view shows one best.
     void mesh_face_view_score(const float* vertices, const int32_t* faces, uint32_t face_count, const TsdfView& view, const float* depth,
-                              const float* tolerances, float* score, int min_points, uint8_t* visible, cudaStream_t stream);
+                              const float* tolerances, float* score, float texel, float min_share, int min_points, uint8_t* visible,
+                              cudaStream_t stream);
+
+    // The bake's own question, asked of a face before it is baked. Sample points are spread over each face of face_list
+    // at texel, at least two across and at most max_grid, and each is tested the way a texel is: a masked pixel colors
+    // nothing, and for every view but the one labels [face_count] chose for the face the four corners of the pixel must
+    // also hold a depth of the surface, which the bake likewise only asks of the views it did not choose. painted
+    // [face_count] gains one per face this view paints any sample of, so a face it never adds to is one the bake could
+    // only fill with the fallback color. face_list narrows the pass to the faces this view may see.
+    void mesh_face_texel_cover(const float* vertices, const int32_t* faces, const float* tolerances, const int32_t* face_list,
+                               uint32_t list_count, const TsdfView& view, const float* depth, const uint32_t* mask,
+                               const int32_t* labels, int32_t view_label, float texel, int max_grid, uint32_t* painted,
+                               cudaStream_t stream);
 
     // Adds this view to the texels at world positions texels [3 * count]; a texel needs all four pixels it
     // samples to lie on its surface. low_sum / low_weight is the mean of the blurred photo over views, each

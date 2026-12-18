@@ -99,7 +99,21 @@ namespace lfs::core {
         // not color 31.2%: a face the photos only graze counts as seen. Two treats such a face as unseen, so the patch
         // it belongs to drops instead of shipping as one flat color. Four is what the view score itself asks, and it
         // drops surface the photos merely see at a slant, which the texture does carry.
-        int unobserved_patch_points = 3;
+        int unobserved_patch_points = 2;
+        // The share of a face's samples a view has to hold for the face to count as seen there, beside the count
+        // above as a floor. Set with the floor at two so that a lone graze, which the bake could only fill with the
+        // fallback color, no longer counts as seen, while a face the photos do cover still passes on a few samples.
+        float unobserved_patch_share = .28f;
+        // Asks the bake's own question of each face instead: sample points spread over the face at the texel size, each
+        // tested the way a texel is, where the four corners of the pixel it lands in all hold a depth of the surface.
+        // A face is unseen when no sample of it any of its best views paints, which is what the bake means by a face it
+        // could only fill with the fallback color. Unlike the fixed seven points, both the count and the tolerance then
+        // follow the pixel footprint: a sample is a texel, so a distant face is judged as coarsely as it is drawn.
+        bool unobserved_visibility_texels = false;
+        // How many of each face's best views the texel test tries before calling the face unseen. The score already
+        // ranks the views that see a face square-on and near first, and a face the photos carry is normally painted by
+        // its best one; raising this costs a pass over the face per view.
+        int unobserved_visibility_slots = 4;
         float texel_size = 0.f;        // size of a texel on the surface; 0 derives it as a quarter of the voxel
         int texture_size = 4096;       // side of a texture page
         // Unsharp mask applied to every page before it is written, as OpenMVS does: out = in + amount * (in - blur).
