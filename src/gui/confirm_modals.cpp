@@ -115,10 +115,11 @@ void draw_confirm_modals(GuiAppContext& ctx) {
     ctx.show_close_confirm_modal = false;
   }
 
-  // If waiting for graceful training stop + checkpoint save before exiting
+  // If waiting for graceful training stop + checkpoint save (or manual eval cancel) before exiting
   if (ctx.closing_after_stop) {
     const auto st = ctx.stats.state;
-    if (st != app::SessionState::Training && st != app::SessionState::Paused) {
+    if (st != app::SessionState::Training && st != app::SessionState::Paused &&
+        !ctx.session.isEvaluating()) {
       ctx.closing_after_stop = false;
       ctx.confirmed_close = true;
       ctx.host.requestClose();
@@ -140,7 +141,9 @@ void draw_confirm_modals(GuiAppContext& ctx) {
       ImGui::Spacing();
       const std::string msg = !st.finalizing_stage.empty()
                                   ? st.finalizing_stage
-                                  : std::string("正在停止训练并安全落盘检查点与日志...");
+                                  : (ctx.session.isEvaluating()
+                                         ? std::string("正在取消手动评估并安全退出...")
+                                         : std::string("正在停止训练并安全落盘检查点与日志..."));
       ImGui::TextWrapped("%s", msg.c_str());
     } else if (st.state == app::SessionState::Training || st.state == app::SessionState::Paused) {
       if (ctx.run_persistence.save_checkpoint) {
@@ -169,6 +172,28 @@ void draw_confirm_modals(GuiAppContext& ctx) {
       theme::pushDangerButtonColors();
       if (ImGui::Button("停止并退出##CloseStopExit", ImVec2(b_ok_w, 0.0f))) {
         ctx.session.stopTraining();
+        ctx.closing_after_stop = true;
+      }
+      if (ImGui::IsItemHovered()) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+      theme::popButtonColors();
+    } else if (ctx.session.isEvaluating()) {
+      ImGui::TextWrapped("当前正在执行手动评估，确定要取消评估并退出吗？");
+      ImGui::Spacing();
+      ImGui::Separator();
+      ImGui::Spacing();
+
+      const float b_cancel_w = std::max(96.0f * dpi, ImGui::CalcTextSize("继续等待").x + style.FramePadding.x * 2.2f);
+      const float b_ok_w = std::max(132.0f * dpi, ImGui::CalcTextSize("取消评估并退出").x + style.FramePadding.x * 2.2f);
+      const float total_w = b_cancel_w + style.ItemSpacing.x + b_ok_w;
+      ImGui::SetCursorPosX(ImGui::GetCursorPosX() + std::max(0.0f, ImGui::GetContentRegionAvail().x - total_w));
+      if (ImGui::Button("继续等待##CloseEvalWait", ImVec2(b_cancel_w, 0.0f)) || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+        ImGui::CloseCurrentPopup();
+      }
+      if (ImGui::IsItemHovered()) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+      ImGui::SameLine();
+      theme::pushDangerButtonColors();
+      if (ImGui::Button("取消评估并退出##CloseEvalAbort", ImVec2(b_ok_w, 0.0f))) {
+        ctx.session.cancelManualEval();
         ctx.closing_after_stop = true;
       }
       if (ImGui::IsItemHovered()) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);

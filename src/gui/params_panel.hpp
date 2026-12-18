@@ -8,6 +8,7 @@
 #include <vector>
 
 namespace geosun::splat::app {
+struct RunPersistenceOptions;
 struct ScenePolicySummary;
 class TrainingSession;
 }
@@ -59,6 +60,8 @@ class ParamsPanel {
       TrainConfig& cfg,
       const TrainConfig& defaults,
       const app::ScenePolicySummary& policy_summary,
+      app::RunPersistenceOptions& run_persistence,
+      bool has_holdout_resume_ckpt,
       RenderSettings& render_settings,
       NavCamera& nav,
       ViewportBridge& viewport_bridge,

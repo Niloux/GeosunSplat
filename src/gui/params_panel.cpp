@@ -2,11 +2,13 @@
 
 #include "gui/params_panel.hpp"
 
+#include "app/run_artifacts.hpp"
 #include "app/runtime_context.hpp"
 #include "app/training_session.hpp"
 #include "base/platform.hpp"
 #include "gui/gui_helpers.hpp"
 #include "gui/nav_camera.hpp"
+#include "gui/telemetry_math.hpp"
 #include "gui/theme.hpp"
 #include "gui/viewport_bridge.hpp"
 
@@ -235,6 +237,8 @@ bool ParamsPanel::drawLabInspectorPage(
     TrainConfig& cfg,
     const TrainConfig& defaults,
     const app::ScenePolicySummary& policy_summary,
+    app::RunPersistenceOptions& run_persistence,
+    bool has_holdout_resume_ckpt,
     RenderSettings& render_settings,
     NavCamera& nav,
     ViewportBridge& viewport_bridge,
@@ -325,6 +329,8 @@ bool ParamsPanel::drawLabInspectorPage(
     ImGui::BeginDisabled(lock_training_params);
     if (theme::ghostIconButton("##LabResetCfg", theme::IconType::Reset, "全部恢复为 ScenePolicy 默认值", false, act_btn_sz)) {
       cfg = defaults;
+      run_persistence.enable_eval = true;
+      run_persistence.eval_interval = 5000;
       render_settings.show_skybox = cfg.use_skybox && !locked_closed_black;
       render_settings.apply_appearance = cfg.use_exposure_correction;
       render_settings.enable_sb = (cfg.sb_lobes > 0);
@@ -536,12 +542,103 @@ bool ParamsPanel::drawLabInspectorPage(
             [&]() { cfg.resize_factor = defaults.resize_factor; });
       }
       int_row("最大图像边长", "--max-width", cfg.max_width, defaults.max_width, 256, 16384, 32.0f, "训练图像最大像素宽度。");
-      bool_row("全量训练评估", "--eval-all", cfg.eval_all, defaults.eval_all, "不留出验证集，全部帧参与训练。", false,
-               [&]() { if (callbacks.on_camera_split_changed) callbacks.on_camera_split_changed(); });
-      if (searching || !cfg.eval_all) {
-        int_row("验证留出间隔", "--test-every", cfg.test_every, defaults.test_every, 1, 1000, 1.0f,
-                "每 N 帧留出 1 帧作为验证集。", !searching,
-                [&]() { if (callbacks.on_camera_split_changed) callbacks.on_camera_split_changed(); });
+      ImGui::EndTable();
+    }
+
+    const telemetry::EvalUiMode eval_mode =
+        telemetry::deriveEvalUiMode(run_persistence.enable_eval, cfg.eval_all);
+    const telemetry::EvalUiMode def_eval_mode =
+        telemetry::deriveEvalUiMode(true, defaults.eval_all);
+    const bool eval_mode_mod = (eval_mode != def_eval_mode) || (cfg.eval_all != defaults.eval_all);
+    if (matchFilter("验证评估模式 验证划分 全量训练评估 跳过评估 eval_all enable_eval",
+                    "--eval-all --enable-eval eval", query, only_modified_, eval_mode_mod)) {
+      any_rendered = true;
+      ImGui::Spacing();
+      ImGui::AlignTextToFramePadding();
+      if (eval_mode_mod) {
+        const ImVec2 pos = ImGui::GetCursorScreenPos();
+        const float r = 2.4f * dpi_scale;
+        const float cy = pos.y + ImGui::GetFrameHeight() * 0.5f;
+        ImGui::GetWindowDrawList()->AddCircleFilled(
+            ImVec2(pos.x + r, cy), r, theme::colors::u32(theme::colors::kAccent), 10);
+        ImGui::SetCursorPosX(ImGui::GetCursorPosX() + 8.5f * dpi_scale);
+      }
+      ImGui::TextColored(theme::colors::kTextPrimary, "验证评估模式");
+      if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort | ImGuiHoveredFlags_AllowWhenDisabled)) {
+        ImGui::SetTooltip(
+            "留出验证：按间隔留出验证帧并自动评估；\n"
+            "全量评估：全部帧参与训练并对全量帧执行评估；\n"
+            "跳过评估：关闭周期与最终自动 Eval（训练后仍可手动评估）。");
+      }
+      if (eval_mode_mod && !lock_training_params) {
+        const float rst_sz = ImGui::GetFrameHeight();
+        ImGui::SameLine(std::max(ImGui::GetCursorPosX() + 6.0f, ImGui::GetWindowContentRegionMax().x - rst_sz));
+        if (theme::ghostIconButton("##LabRstEvalMode", theme::IconType::Reset, "恢复 Policy 默认评估模式", false, rst_sz)) {
+          run_persistence.enable_eval = true;
+          cfg.eval_all = defaults.eval_all;
+          cfg.test_every = defaults.test_every;
+          if (callbacks.on_camera_split_changed) callbacks.on_camera_split_changed();
+        }
+      }
+
+      constexpr const char* kEvalLabels[3] = {"留出验证", "全量评估", "跳过评估"};
+      int mode_idx = static_cast<int>(eval_mode);
+      if (theme::segmentedToggle("##LabEvalMode", kEvalLabels, 3, &mode_idx, 0.0f,
+                                 nullptr, nullptr, ImGui::GetContentRegionAvail().x)) {
+        telemetry::applyEvalUiMode(
+            static_cast<telemetry::EvalUiMode>(mode_idx),
+            has_holdout_resume_ckpt,
+            defaults.test_every,
+            run_persistence.enable_eval,
+            cfg.eval_all,
+            cfg.test_every);
+        if (callbacks.on_camera_split_changed) callbacks.on_camera_split_changed();
+      }
+      if (!run_persistence.enable_eval && !cfg.eval_all) {
+        ImGui::PushFont(nullptr, theme::kFontSizeSmall);
+        ImGui::TextColored(theme::colors::kTextMuted, "已保留检查点留出划分（仅跳过自动评估）");
+        ImGui::PopFont();
+      }
+      ImGui::Spacing();
+    }
+
+    if (beginPropertyTable("##TblPageRunEval")) {
+      const telemetry::EvalUiMode cur_eval_mode =
+          telemetry::deriveEvalUiMode(run_persistence.enable_eval, cfg.eval_all);
+      if (searching || cur_eval_mode == telemetry::EvalUiMode::Holdout) {
+        const bool te_mod = (cfg.test_every != defaults.test_every);
+        if (matchFilter("验证留出间隔 test_every", "--test-every eval", query, only_modified_, te_mod)) {
+          any_rendered = true;
+          drawPropertyLabel("验证留出间隔", "每 N 帧留出 1 帧作为验证集（范围 2..1000）。", te_mod, dpi_scale, !searching);
+          drawPropertyControl(
+              "test_every", te_mod, lock_training_params, true,
+              [&]() {
+                if (ImGui::DragInt("##ctrl", &cfg.test_every, 1.0f, 2, 1000, "每 %d 帧")) {
+                  cfg.test_every = std::clamp(cfg.test_every, 2, 1000);
+                  if (callbacks.on_camera_split_changed) callbacks.on_camera_split_changed();
+                }
+              },
+              [&]() {
+                cfg.test_every = defaults.test_every;
+                if (callbacks.on_camera_split_changed) callbacks.on_camera_split_changed();
+              });
+        }
+      }
+      if (searching || run_persistence.enable_eval) {
+        const bool ei_mod = (run_persistence.eval_interval != 5000);
+        if (matchFilter("评估周期 评估频率 eval_interval", "--eval-interval eval", query, only_modified_, ei_mod)) {
+          any_rendered = true;
+          drawPropertyLabel("评估周期", "阶段自动 Eval 的步数间隔；设为 0 表示仅在训练结束时执行最终 Eval。", ei_mod, dpi_scale, !searching);
+          drawPropertyControl(
+              "eval_interval", ei_mod, lock_training_params, true,
+              [&]() {
+                if (ImGui::DragInt("##ctrl", &run_persistence.eval_interval, 250.0f, 0, 500000,
+                                   run_persistence.eval_interval > 0 ? "每 %d 步" : "仅结束终评")) {
+                  run_persistence.eval_interval = std::clamp(run_persistence.eval_interval, 0, 500000);
+                }
+              },
+              [&]() { run_persistence.eval_interval = 5000; });
+        }
       }
       int_row("随机种子", "--seed", cfg.seed, defaults.seed, 0, 2147483647, 1.0f, "固定训练随机种子。");
       ImGui::EndTable();

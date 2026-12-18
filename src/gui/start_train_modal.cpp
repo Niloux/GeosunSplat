@@ -6,6 +6,7 @@
 #include "base/platform.hpp"
 #include "gui/app_context.hpp"
 #include "gui/gui_helpers.hpp"
+#include "gui/telemetry_math.hpp"
 #include "gui/theme.hpp"
 #include "io/checkpoint_io.hpp"
 
@@ -435,7 +436,7 @@ void draw_start_train_modal(GuiAppContext& ctx) {
 
   auto& p = ctx.run_persistence;
   if (ImGui::BeginTable("##TblPersistOpts", 2, ImGuiTableFlags_SizingStretchProp)) {
-    ImGui::TableSetupColumn("Toggle", ImGuiTableColumnFlags_WidthFixed, 54.0f * dpi);
+    ImGui::TableSetupColumn("Toggle", ImGuiTableColumnFlags_WidthFixed, 64.0f * dpi);
     ImGui::TableSetupColumn("Desc", ImGuiTableColumnFlags_WidthStretch);
 
     auto opt_row = [&](const char* id, bool* val, const char* label, const char* hint = nullptr) {
@@ -452,8 +453,65 @@ void draw_start_train_modal(GuiAppContext& ctx) {
 
     opt_row("##OptLogCfg", &p.save_log_and_config,
             "实时保存训练日志 (train.log) 与参数快照 (train_config.json)");
-    opt_row("##OptEval", &p.save_eval_summary,
-            "自动保存评估报告 (eval_summary.json，每次阶段 Eval 实时刷新)");
+
+    // Eval policy & frequency row (3-state mode + conditional eval_interval)
+    ImGui::TableNextRow();
+    ImGui::TableSetColumnIndex(0);
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextColored(theme::colors::kTextSecondary, "评估策略");
+    ImGui::TableSetColumnIndex(1);
+    {
+      ImGui::BeginDisabled(training_locked);
+      constexpr const char* kEvalLabels[3] = {"留出验证", "全量评估", "跳过评估"};
+      const float col_avail_w = ImGui::GetContentRegionAvail().x;
+      const float drag_w = 132.0f * dpi;
+      const float nat_seg_w = theme::segmentedToggleWidth(kEvalLabels, 3);
+      const bool fits_inline = p.enable_eval && (nat_seg_w + 10.0f * dpi + drag_w <= col_avail_w);
+      const float seg_w = fits_inline ? std::min(nat_seg_w + 12.0f * dpi, col_avail_w - drag_w - 10.0f * dpi)
+                                      : std::min(col_avail_w, std::max(nat_seg_w, 250.0f * dpi));
+      int mode_idx = static_cast<int>(telemetry::deriveEvalUiMode(p.enable_eval, cfg.eval_all));
+      if (theme::segmentedToggle("##ModalEvalMode", kEvalLabels, 3, &mode_idx, 0.0f, nullptr, nullptr, seg_w)) {
+        telemetry::applyEvalUiMode(
+            static_cast<telemetry::EvalUiMode>(mode_idx),
+            ctx.hasHoldoutResumeCheckpoint(),
+            ctx.session.policyDefaults().test_every,
+            p.enable_eval,
+            cfg.eval_all,
+            cfg.test_every);
+        ctx.syncCameraSplitFromConfig();
+      }
+      if (p.enable_eval) {
+        if (fits_inline) {
+          ImGui::SameLine(0.0f, 10.0f * dpi);
+        }
+        ImGui::SetNextItemWidth(fits_inline ? drag_w : std::min(168.0f * dpi, col_avail_w));
+        if (ImGui::DragInt("##ModalEvalEvery", &p.eval_interval, 250.0f, 0, 500000,
+                           p.eval_interval > 0 ? "每 %d 步" : "仅结束终评")) {
+          p.eval_interval = std::clamp(p.eval_interval, 0, 500000);
+        }
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort | ImGuiHoveredFlags_AllowWhenDisabled)) {
+          ImGui::SetTooltip("阶段自动 Eval 步数间隔；设为 0 表示仅在训练结束时执行最终 Eval");
+        }
+      } else if (!cfg.eval_all) {
+        ImGui::PushFont(nullptr, theme::kFontSizeSmall);
+        ImGui::TextColored(theme::colors::kTextMuted, "已保留检查点留出划分（仅跳过自动评估）");
+        ImGui::PopFont();
+      }
+      ImGui::EndDisabled();
+    }
+
+    ImGui::TableNextRow();
+    ImGui::TableSetColumnIndex(0);
+    ImGui::BeginDisabled(!p.enable_eval);
+    theme::toggleSwitch("##OptEval", &p.save_eval_summary);
+    ImGui::EndDisabled();
+    ImGui::TableSetColumnIndex(1);
+    ImGui::AlignTextToFramePadding();
+    ImGui::PushStyleColor(ImGuiCol_Text, p.enable_eval ? theme::colors::kTextPrimary : theme::colors::kTextMuted);
+    ImGui::TextWrapped("%s", p.enable_eval
+                                 ? "自动保存评估报告 (eval_summary.json，每次阶段 Eval 实时刷新)"
+                                 : "自动保存评估报告（当前已跳过自动评估，可训后手动评估）");
+    ImGui::PopStyleColor();
 
     ImGui::TableNextRow();
     ImGui::TableSetColumnIndex(0);
@@ -538,7 +596,9 @@ void draw_start_train_modal(GuiAppContext& ctx) {
   ImGui::SameLine();
 
   const bool iter_blocked = has_resume && (cfg.iterations <= ctx.resume_ckpt_info->iteration);
-  const bool can_submit = !cur_dir.empty() && !iter_blocked && (!training_locked || st.settings_only);
+  const bool can_submit = !cur_dir.empty() && !iter_blocked &&
+                          (!training_locked || st.settings_only) &&
+                          (!ctx.session.isEvaluating() || st.settings_only);
   ImGui::BeginDisabled(!can_submit);
   theme::pushPrimaryButtonColors();
   if (ImGui::Button((primary_lbl + "##StartConfirm").c_str(), ImVec2(ok_w, 0.0f))) {
