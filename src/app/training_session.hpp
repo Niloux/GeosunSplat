@@ -162,8 +162,38 @@ struct TrainingStats {
   std::string finalizing_stage;
   bool has_skybox = false;
   bool has_appearance = false;
+  bool eval_enabled = true;
+  int eval_interval = 5000;
+  bool is_evaluating = false;
+  bool is_roi_cropped = false;
   std::optional<EvalResultSummary> last_eval;
 };
+
+struct TrainingPerfSnapshot {
+  bool has_trainer = false;
+  TrainerMemoryBreakdown trainer_mem{};
+  size_t prefetcher_gpu_bytes = 0;
+  size_t prefetcher_ram_cache_bytes = 0;
+  StepTimingBreakdown gpu_timing{};
+  double wall_step_ms = 0.0;
+  double prefetch_wait_ms = 0.0;
+};
+
+struct ManualEvalCompletion {
+  bool completed = false;
+  bool cancelled = false;
+  bool success = false;
+  int iter = 0;
+  double elapsed_sec = 0.0;
+  std::optional<EvalResultSummary> summary;
+  std::string error;
+};
+
+bool shouldRunPeriodicEval(bool enable_eval,
+                           int eval_interval,
+                           int completed_iter,
+                           int total_iters,
+                           size_t eval_view_count) noexcept;
 
 struct TrainingTimingMetrics {
   double avg_ips = 0.0;
@@ -217,6 +247,9 @@ class TrainingSession {
   bool isLoading() const;
   bool isExporting() const;
   bool isTraining() const noexcept;
+  bool isEvaluating() const noexcept {
+    return eval_in_progress_.load(std::memory_order_acquire);
+  }
   bool hasUnexportedResult() const noexcept {
     return has_unexported_result_.load(std::memory_order_acquire);
   }
@@ -231,6 +264,13 @@ class TrainingSession {
   void stopTraining();
   bool resetTraining(std::string& error_out);
   RunCompletionSummary consumeRunCompletion();
+
+  bool startManualEval(bool save_summary_json, std::string& error_out);
+  void cancelManualEval() noexcept;
+  int manualEvalViewCount() const noexcept;
+  bool isModelRoiCropped() const noexcept;
+  ManualEvalCompletion consumeManualEvalCompletion();
+  TrainingPerfSnapshot perfSnapshot() const;
 
   void pollUpdates(double dt_seconds);
 
@@ -349,6 +389,7 @@ class TrainingSession {
   void joinTrainWorker();
   void joinLoadWorker();
   void joinExportWorker();
+  void joinEvalWorker();
   void clearLoadedScene();
   static void countCameras(const std::vector<CameraFrameMeta>& frames,
                            const TrainConfig& cfg,
@@ -404,6 +445,10 @@ class TrainingSession {
   ExportStatus export_status_;
   std::atomic<bool> has_unexported_result_{false};
 
+  std::jthread eval_thread_;
+  std::atomic<bool> eval_in_progress_{false};
+  std::atomic<bool> eval_cancel_requested_{false};
+
   mutable std::mutex state_mutex_;
   std::condition_variable pause_cv_;
   bool train_loop_paused_ = false;
@@ -429,6 +474,12 @@ class TrainingSession {
   TrainingClockTracker clock_tracker_;
   std::optional<EvalResultSummary> last_eval_;
   std::vector<EvalHistoryPoint> pending_eval_points_;
+  std::vector<EvalHistoryRecord> eval_records_;
+  std::optional<ManualEvalCompletion> pending_eval_completion_;
+  bool last_run_enable_eval_ = true;
+  int last_run_eval_interval_ = 5000;
+  double wall_step_ms_ema_ = 0.0;
+  double prefetch_wait_ms_ema_ = 0.0;
 
   int last_recorded_iter_ = -1;
   std::vector<float> loss_iters_;

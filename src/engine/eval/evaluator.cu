@@ -628,9 +628,15 @@ bool evaluate_dataset_views_checked(
     PhaseArena& arena,
     EvalSummary& summary,
     std::string& out_error,
-    cudaStream_t stream) {
+    cudaStream_t stream,
+    const std::function<void(int, int)>& on_progress,
+    const std::function<bool()>& should_stop,
+    bool* out_cancelled) {
   summary = EvalSummary{};
   out_error.clear();
+  if (out_cancelled != nullptr) {
+    *out_cancelled = false;
+  }
   summary.used_ppisp_eval = use_exposure_correction && !exp_ev.empty() && !train_indices.empty();
   summary.flip_ppd = opts.flip_ppd;
   summary.perceptual_max_side = opts.perceptual_max_side;
@@ -665,7 +671,17 @@ bool evaluate_dataset_views_checked(
   full_opts.compute_geom_alpha = false;  // Geometry & alpha do not change with SB specular lobes
 
   summary.per_view.reserve(eval_indices.size());
-  for (uint32_t idx : eval_indices) {
+  const int total_eval_views = static_cast<int>(eval_indices.size());
+  for (size_t vi = 0; vi < eval_indices.size(); ++vi) {
+    if (should_stop && should_stop()) {
+      if (out_cancelled != nullptr) {
+        *out_cancelled = true;
+      }
+      summary = EvalSummary{};
+      out_error.clear();
+      return false;
+    }
+    const uint32_t idx = eval_indices[vi];
     if (idx >= frames.size()) continue;
     FrameBatchGpu batch{};
     std::string ferr;
@@ -722,6 +738,14 @@ bool evaluate_dataset_views_checked(
     }
 
     if (model.num_sb_lobes > 0) {
+      if (should_stop && should_stop()) {
+        if (out_cancelled != nullptr) {
+          *out_cancelled = true;
+        }
+        summary = EvalSummary{};
+        out_error.clear();
+        return false;
+      }
       EvalViewMetrics mf{};
       if (!evaluator.evaluate_view_checked(
               frames[idx], batch, model, skybox, use_mask, arena, mf, out_error, stream,
@@ -743,6 +767,9 @@ bool evaluate_dataset_views_checked(
     }
 
     summary.per_view.push_back(m);
+    if (on_progress) {
+      on_progress(static_cast<int>(vi + 1), total_eval_views);
+    }
   }
 
   summary.num_views = int(summary.per_view.size());

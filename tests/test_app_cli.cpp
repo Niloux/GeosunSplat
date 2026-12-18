@@ -760,6 +760,73 @@ TEST(UiStateTest, PersistsWorkspaceLayoutAndDefaultsMissingLegacyFields) {
   EXPECT_TRUE(loaded.bottom_dock_open);
   EXPECT_EQ(loaded.bottom_dock_tab, 1);
 }
+
+TEST(UiStateTest, PersistsEvalPolicyFieldsAndDefaultsLegacy) {
+  using namespace geosun::splat::gui;
+
+  const auto legacy = parseUiStateJson(R"({"run_save_eval_summary": true})");
+  EXPECT_TRUE(legacy.run_persistence.enable_eval);
+  EXPECT_EQ(legacy.run_persistence.eval_interval, 5000);
+
+  UiState s{};
+  s.run_persistence.enable_eval = false;
+  s.run_persistence.eval_interval = 0;
+  const auto loaded = parseUiStateJson(serializeUiStateJson(s));
+  EXPECT_FALSE(loaded.run_persistence.enable_eval);
+  EXPECT_EQ(loaded.run_persistence.eval_interval, 0);
+
+  const auto clamped_low = parseUiStateJson(R"({"run_eval_interval": -100})");
+  EXPECT_EQ(clamped_low.run_persistence.eval_interval, 0);
+  const auto clamped_high = parseUiStateJson(R"({"run_eval_interval": 9999999})");
+  EXPECT_EQ(clamped_high.run_persistence.eval_interval, 500000);
+}
+
+TEST(TrainingSessionTest, EvalScheduleDecisionRespectsEnableAndEvalAll) {
+  EXPECT_TRUE(shouldRunPeriodicEval(true, 5000, 5000, 20000, 614));
+  EXPECT_TRUE(shouldRunPeriodicEval(true, 2500, 7500, 20000, 77));
+  EXPECT_FALSE(shouldRunPeriodicEval(false, 5000, 5000, 20000, 614));
+  EXPECT_FALSE(shouldRunPeriodicEval(true, 0, 5000, 20000, 614));
+  EXPECT_FALSE(shouldRunPeriodicEval(true, 5000, 20000, 20000, 614));
+  EXPECT_FALSE(shouldRunPeriodicEval(true, 5000, 5000, 20000, 0));
+  EXPECT_FALSE(shouldRunPeriodicEval(true, 2500, 2501, 20000, 77));
+  EXPECT_FALSE(shouldRunPeriodicEval(true, 5000, 0, 20000, 77));
+}
+
+TEST(EvaluatorCancelTest, CancelMidRunLeavesSummaryClean) {
+  DiffuseEvaluator evaluator;
+  FramePrefetcher prefetcher;
+  GaussianModel model;
+  PhaseArena arena;
+  CameraFrameMeta cam{};
+  cam.uid = 1;
+  cam.width = 16;
+  cam.height = 16;
+  std::vector<CameraFrameMeta> frames = {cam, cam};
+  std::vector<uint32_t> eval_indices = {0u, 1u};
+  std::vector<uint32_t> train_indices = {0u};
+  std::vector<float> exp_ev, col_off;
+  EvalOptions opts{};
+  EvalSummary summary{};
+  summary.num_views = 99;  // Must be cleared even on immediate cancellation
+  std::string err = "stale";
+  bool cancelled = false;
+  int progress_calls = 0;
+
+  const bool ok = evaluate_dataset_views_checked(
+      evaluator, prefetcher, frames, eval_indices, train_indices, model, nullptr,
+      /*use_mask=*/false, /*use_exposure_correction=*/false, exp_ev, col_off,
+      /*sb_min_beta=*/0.25f, opts, arena, summary, err, /*stream=*/nullptr,
+      [&](int, int) { ++progress_calls; },
+      []() { return true; },
+      &cancelled);
+
+  EXPECT_FALSE(ok);
+  EXPECT_TRUE(cancelled);
+  EXPECT_TRUE(err.empty());
+  EXPECT_EQ(summary.num_views, 0);
+  EXPECT_TRUE(summary.per_view.empty());
+  EXPECT_EQ(progress_calls, 0);
+}
 #endif
 
 }  // namespace

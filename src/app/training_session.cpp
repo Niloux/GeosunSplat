@@ -114,6 +114,16 @@ struct ScopedRunLogFile {
 
 }  // namespace
 
+bool shouldRunPeriodicEval(bool enable_eval,
+                           int eval_interval,
+                           int completed_iter,
+                           int total_iters,
+                           size_t eval_view_count) noexcept {
+  return enable_eval && eval_interval > 0 && completed_iter > 0 &&
+         completed_iter < total_iters && eval_view_count > 0 &&
+         (completed_iter % eval_interval == 0);
+}
+
 TrainingSession::~TrainingSession() {
   shutdown();
 }
@@ -130,6 +140,7 @@ bool TrainingSession::initializeRuntime(std::string& error_out) {
 }
 
 void TrainingSession::joinTrainWorker() {
+  joinEvalWorker();
   {
     std::lock_guard<std::mutex> st_lk(state_mutex_);
     stop_requested_.store(true, std::memory_order_release);
@@ -161,7 +172,19 @@ void TrainingSession::joinExportWorker() {
   }
 }
 
+void TrainingSession::joinEvalWorker() {
+  eval_cancel_requested_.store(true, std::memory_order_release);
+  if (eval_thread_.joinable()) {
+    eval_thread_.request_stop();
+    eval_thread_.join();
+  }
+  eval_in_progress_.store(false, std::memory_order_release);
+  eval_cancel_requested_.store(false, std::memory_order_release);
+  pause_cv_.notify_all();
+}
+
 void TrainingSession::clearLoadedScene() {
+  joinEvalWorker();
   joinTrainWorker();
   joinExportWorker();
   {
@@ -221,6 +244,12 @@ void TrainingSession::clearLoadedScene() {
     clock_tracker_.reset(0);
     last_eval_.reset();
     pending_eval_points_.clear();
+    eval_records_.clear();
+    pending_eval_completion_.reset();
+    last_run_enable_eval_ = true;
+    last_run_eval_interval_ = 5000;
+    wall_step_ms_ema_ = 0.0;
+    prefetch_wait_ms_ema_ = 0.0;
     last_error_.clear();
     finalizing_stage_.clear();
     pending_perceptual_warning_.clear();
@@ -232,6 +261,7 @@ void TrainingSession::clearLoadedScene() {
 
 void TrainingSession::shutdown() {
   joinLoadWorker();
+  joinEvalWorker();
   joinTrainWorker();
   joinExportWorker();
   clearLoadedScene();
@@ -318,6 +348,10 @@ bool TrainingSession::startLoadDatasetAsync(const std::filesystem::path& dir,
   }
   if (isExporting()) {
     error_out = "Wait for active export to finish before loading another dataset";
+    return false;
+  }
+  if (isEvaluating()) {
+    error_out = "Wait for active evaluation to finish or cancel it before loading another dataset";
     return false;
   }
 
@@ -413,6 +447,10 @@ bool TrainingSession::startLoadStandaloneFileAsync(const std::filesystem::path& 
   }
   if (isExporting()) {
     error_out = "Wait for active export to finish before opening a file";
+    return false;
+  }
+  if (isEvaluating()) {
+    error_out = "Wait for active evaluation to finish or cancel it before opening a file";
     return false;
   }
 
@@ -666,6 +704,10 @@ bool TrainingSession::startTraining(const TrainingLaunchOptions& launch, std::st
     error_out = "Wait for active export to finish before starting training";
     return false;
   }
+  if (isEvaluating()) {
+    error_out = "正在执行手动评估，请等待或取消评估后再开始训练";
+    return false;
+  }
   if (frames_.empty() || points_xyz_.empty()) {
     error_out = "No dataset loaded";
     return false;
@@ -777,6 +819,12 @@ bool TrainingSession::startTraining(const TrainingLaunchOptions& launch, std::st
     clock_tracker_.reset(initial_iter);
     last_eval_.reset();
     pending_eval_points_.clear();
+    eval_records_.clear();
+    pending_eval_completion_.reset();
+    last_run_enable_eval_ = persist_snap.enable_eval;
+    last_run_eval_interval_ = std::max(0, persist_snap.eval_interval);
+    wall_step_ms_ema_ = 0.0;
+    prefetch_wait_ms_ema_ = 0.0;
     last_error_.clear();
     finalizing_stage_.clear();
     pending_perceptual_warning_.clear();
@@ -935,14 +983,15 @@ bool TrainingSession::startTraining(const TrainingLaunchOptions& launch, std::st
               run_warnings.push_back("保存参数快照失败: " + cfg_save.error());
             }
           }
-          log::info("GUI training started -> output='{}' (views={}, eval_every={}, eval_all={}, iters={}, max_cap={}, resize={}x, skybox={}, cropbox={})",
-                    path_to_utf8(out_dir_snap), frames_snap.size(), run_cfg.test_every,
-                    run_cfg.eval_all ? "true" : "false", run_cfg.iterations, run_cfg.max_cap,
+          log::info("GUI training started -> output='{}' (views={}, eval_mode={}, eval_every={}, eval_interval={}, iters={}, max_cap={}, resize={}x, skybox={}, cropbox={})",
+                    path_to_utf8(out_dir_snap), frames_snap.size(),
+                    !persist_snap.enable_eval ? "skip" : (run_cfg.eval_all ? "all" : "holdout"),
+                    run_cfg.test_every, persist_snap.eval_interval, run_cfg.iterations, run_cfg.max_cap,
                     run_cfg.resize_factor,
                     (run_cfg.use_skybox && !run_locked_black) ? "active" : "closed",
                     run_cropbox.enabled ? "on" : "off");
 
-          {
+          if (persist_snap.enable_eval) {
             std::string eval_warn;
             if (auto pf_w = tr->preflight_eval_weights({}, false, eval_warn); !pf_w) {
               log::error("Perceptual eval weights invalid ({}); skipping LPIPS/DISTS in GUI session",
@@ -995,12 +1044,15 @@ bool TrainingSession::startTraining(const TrainingLaunchOptions& launch, std::st
               clock_tracker_.start(steadyNowSec());
             }
             if (!eval_records.empty()) {
+              eval_records_ = eval_records;
               for (const auto& rec : eval_records) {
                 pending_eval_points_.push_back(eval_record_to_point(rec));
               }
               const auto& back = eval_records.back();
+              const int eval_views_cnt = static_cast<int>(trainer_->eval_indices().size());
               last_eval_ = EvalResultSummary{
-                  back.mean_psnr, back.mean_ssim, back.mean_l1, val_cam_snap,
+                  back.mean_psnr, back.mean_ssim, back.mean_l1,
+                  val_cam_snap > 0 ? val_cam_snap : eval_views_cnt,
                   back.mean_flip, back.mean_flip_p95, back.has_flip,
                   back.mean_lpips, back.mean_dists, back.has_perceptual,
                   back.mean_depth_mae_m, back.has_depth,
@@ -1057,9 +1109,10 @@ bool TrainingSession::startTraining(const TrainingLaunchOptions& launch, std::st
                 train_loop_paused_ = true;
                 pause_cv_.notify_all();
                 pause_cv_.wait(st_lk, [&]() {
-                  return !pause_requested_.load(std::memory_order_acquire) ||
-                         stop_requested_.load(std::memory_order_acquire) ||
-                         st.stop_requested();
+                  return !eval_in_progress_.load(std::memory_order_acquire) &&
+                         (!pause_requested_.load(std::memory_order_acquire) ||
+                          stop_requested_.load(std::memory_order_acquire) ||
+                          st.stop_requested());
                 });
                 train_loop_paused_ = false;
                 pause_cv_.notify_all();
@@ -1069,6 +1122,7 @@ bool TrainingSession::startTraining(const TrainingLaunchOptions& launch, std::st
               break;
             }
 
+            const auto step_wall_t0 = std::chrono::steady_clock::now();
             FrameBatchGpu batch{};
             std::string ferr;
             if (!prefetcher_->next_frame(batch, ferr, tr_stream)) {
@@ -1076,6 +1130,9 @@ bool TrainingSession::startTraining(const TrainingLaunchOptions& launch, std::st
               fail_msg = "next_frame failed: " + ferr;
               break;
             }
+            const double prefetch_ms = std::chrono::duration<double, std::milli>(
+                                           std::chrono::steady_clock::now() - step_wall_t0)
+                                           .count();
 
             auto step_res = trainer_->step_frame(it, schedule[static_cast<size_t>(it)], batch, tr_stream);
             if (!step_res) {
@@ -1085,6 +1142,9 @@ bool TrainingSession::startTraining(const TrainingLaunchOptions& launch, std::st
               fail_msg = step_res.error();
               break;
             }
+            const double step_wall_ms = std::chrono::duration<double, std::milli>(
+                                            std::chrono::steady_clock::now() - step_wall_t0)
+                                            .count();
             const TrainStepMetrics metrics = *step_res;
 
             if (!std::isfinite(metrics.total_loss)) {
@@ -1109,6 +1169,16 @@ bool TrainingSession::startTraining(const TrainingLaunchOptions& launch, std::st
               last_distortion_loss_ = metrics.distortion_loss;
               last_reg_loss_ = metrics.reg_loss;
               active_splats_ = metrics.active_splats;
+              if (std::isfinite(step_wall_ms) && step_wall_ms > 0.0) {
+                wall_step_ms_ema_ = (wall_step_ms_ema_ <= 0.0)
+                                        ? step_wall_ms
+                                        : (0.92 * wall_step_ms_ema_ + 0.08 * step_wall_ms);
+              }
+              if (std::isfinite(prefetch_ms) && prefetch_ms >= 0.0) {
+                prefetch_wait_ms_ema_ = (prefetch_wait_ms_ema_ <= 0.0 && completed_it == start_iter + 1)
+                                            ? prefetch_ms
+                                            : (0.92 * prefetch_wait_ms_ema_ + 0.08 * prefetch_ms);
+              }
             }
 
             if (run_cfg.iterations > 0) {
@@ -1125,13 +1195,29 @@ bool TrainingSession::startTraining(const TrainingLaunchOptions& launch, std::st
               }
             }
 
-            if (completed_it < run_cfg.iterations && val_cam_snap > 0 &&
-                (completed_it % 5000 == 0)) {
-              set_finalizing(std::format("正在评估验证集 (Iter {})...", completed_it));
+            if (shouldRunPeriodicEval(persist_snap.enable_eval, persist_snap.eval_interval,
+                                      completed_it, run_cfg.iterations,
+                                      trainer_->eval_indices().size())) {
+              const int total_ev_views = static_cast<int>(trainer_->eval_indices().size());
+              set_finalizing(std::format("正在评估 (Iter {} · 0/{} 帧)...", completed_it, total_ev_views));
               GSPLAT_CUDA_CHECK(cudaStreamSynchronize(tr_stream));
               std::shared_lock<std::shared_mutex> access_lk(trainer_->model_access_mutex());
-              auto ev_res = trainer_->evaluate(*prefetcher_, tr_stream);
+              bool ev_cancelled = false;
+              auto ev_res = trainer_->evaluate(
+                  *prefetcher_, tr_stream,
+                  [&](int done_v, int tot_v) {
+                    set_finalizing(std::format("正在评估 (Iter {} · {}/{} 帧)...",
+                                               completed_it, done_v, tot_v));
+                  },
+                  [&]() {
+                    return stop_requested_.load(std::memory_order_acquire) || st.stop_requested();
+                  },
+                  &ev_cancelled);
               GSPLAT_CUDA_CHECK(cudaStreamSynchronize(tr_stream));
+              if (ev_cancelled) {
+                set_finalizing({});
+                break;
+              }
               if (ev_res) {
                 log_eval_summary(std::format("Eval @ iter {}", completed_it), *ev_res);
                 const auto rec = eval_summary_to_record(completed_it, *ev_res);
@@ -1153,6 +1239,7 @@ bool TrainingSession::startTraining(const TrainingLaunchOptions& launch, std::st
                   }
                 }
                 std::lock_guard<std::mutex> st_lk(state_mutex_);
+                eval_records_ = eval_records;
                 last_eval_ = EvalResultSummary{
                     ev_res->mean_psnr, ev_res->mean_ssim, ev_res->mean_l1, ev_res->num_views,
                     ev_res->mean_flip, ev_res->mean_flip_p95, ev_res->num_flip_views > 0,
@@ -1197,16 +1284,29 @@ bool TrainingSession::startTraining(const TrainingLaunchOptions& launch, std::st
 
           if (!failed && !stopped_early) {
             GSPLAT_CUDA_CHECK(cudaStreamSynchronize(tr_stream));
+            trainer_->flush_pending_profile(tr_stream);
             trainer_->release_viewer_snapshot_buffers();
             const double wall_sec = std::chrono::duration<double>(
                                         std::chrono::steady_clock::now() - run_wall_start)
                                         .count();
-            {
-              set_finalizing("正在运行最终评估...");
+            if (persist_snap.enable_eval) {
+              const int total_ev_views = static_cast<int>(trainer_->eval_indices().size());
+              set_finalizing(std::format("正在运行最终评估 (0/{} 帧)...", total_ev_views));
               std::shared_lock<std::shared_mutex> access_lk(trainer_->model_access_mutex());
-              auto ev_res = trainer_->evaluate(*prefetcher_, tr_stream);
+              bool final_ev_cancelled = false;
+              auto ev_res = trainer_->evaluate(
+                  *prefetcher_, tr_stream,
+                  [&](int done_v, int tot_v) {
+                    set_finalizing(std::format("正在运行最终评估 ({}/{} 帧)...", done_v, tot_v));
+                  },
+                  [&]() {
+                    return stop_requested_.load(std::memory_order_acquire) || st.stop_requested();
+                  },
+                  &final_ev_cancelled);
               GSPLAT_CUDA_CHECK(cudaStreamSynchronize(tr_stream));
-              if (ev_res) {
+              if (final_ev_cancelled) {
+                log::info("Final eval cancelled by user");
+              } else if (ev_res) {
                 log_eval_summary("Final Eval", *ev_res);
                 const auto rec = eval_summary_to_record(run_cfg.iterations, *ev_res);
                 eval_records.push_back(rec);
@@ -1224,6 +1324,7 @@ bool TrainingSession::startTraining(const TrainingLaunchOptions& launch, std::st
                   }
                 }
                 std::lock_guard<std::mutex> st_lk(state_mutex_);
+                eval_records_ = eval_records;
                 last_eval_ = EvalResultSummary{
                     ev_res->mean_psnr, ev_res->mean_ssim, ev_res->mean_l1, ev_res->num_views,
                     ev_res->mean_flip, ev_res->mean_flip_p95, ev_res->num_flip_views > 0,
@@ -1235,6 +1336,8 @@ bool TrainingSession::startTraining(const TrainingLaunchOptions& launch, std::st
                 log::warn("Final eval failed: {}", ev_res.error());
                 run_warnings.push_back("最终 Eval 失败: " + ev_res.error());
               }
+            } else {
+              log::info("Skipping final eval (disabled by user)");
             }
             if (trainer_->config().crop_to_cropbox && trainer_->cropbox().enabled) {
               const int cropped_active = trainer_->apply_cropbox_roi(tr_stream);
@@ -1294,6 +1397,7 @@ bool TrainingSession::startTraining(const TrainingLaunchOptions& launch, std::st
           } else {
             (void)cudaStreamSynchronize(tr_stream);
             (void)cudaGetLastError();
+            trainer_->flush_pending_profile(tr_stream);
             trainer_->release_viewer_snapshot_buffers();
             if (!failed && stopped_early && latest_completed_iter > start_iter &&
                 persist_snap.save_checkpoint) {
@@ -1441,6 +1545,13 @@ void TrainingSession::pauseTraining() {
       return;
     }
   }
+  if (isEvaluating()) {
+    std::lock_guard<std::mutex> st_lk(state_mutex_);
+    if (state_ == SessionState::Paused) {
+      log::warn("Manual eval is in progress; wait or cancel eval before resuming training");
+      return;
+    }
+  }
   {
     std::lock_guard<std::mutex> st_lk(state_mutex_);
     if (state_ == SessionState::Training) {
@@ -1459,6 +1570,9 @@ void TrainingSession::pauseTraining() {
 }
 
 void TrainingSession::stopTraining() {
+  if (isEvaluating()) {
+    cancelManualEval();
+  }
   {
     std::lock_guard<std::mutex> st_lk(state_mutex_);
     stop_requested_.store(true, std::memory_order_release);
@@ -1472,6 +1586,11 @@ bool TrainingSession::resetTraining(std::string& error_out) {
     error_out = "Export is in progress; wait for export to finish before resetting";
     return false;
   }
+  if (isEvaluating()) {
+    error_out = "正在执行手动评估，请等待或取消评估后再重置";
+    return false;
+  }
+  joinEvalWorker();
   joinTrainWorker();
   {
     std::unique_lock<std::shared_mutex> mlk(model_mutex_);
@@ -1514,6 +1633,10 @@ bool TrainingSession::resetTraining(std::string& error_out) {
     clock_tracker_.reset(0);
     last_eval_.reset();
     pending_eval_points_.clear();
+    eval_records_.clear();
+    pending_eval_completion_.reset();
+    wall_step_ms_ema_ = 0.0;
+    prefetch_wait_ms_ema_ = 0.0;
     last_error_.clear();
     finalizing_stage_.clear();
     pending_run_completion_.reset();
@@ -1630,6 +1753,10 @@ bool TrainingSession::copyModelSnapshot(GaussianModel& out_model,
 }
 
 bool TrainingSession::startExport(const ExportRequest& request, std::string& error_out) {
+  if (isEvaluating()) {
+    error_out = "正在执行手动评估，请等待或取消评估后再导出";
+    return false;
+  }
   {
     std::lock_guard<std::mutex> lk(export_mutex_);
     if (export_status_.active) {
@@ -1763,6 +1890,10 @@ bool TrainingSession::startExport(const ExportRequest& request, std::string& err
 }
 
 bool TrainingSession::saveCheckpoint(const std::filesystem::path& path, std::string& error_out) {
+  if (isEvaluating()) {
+    error_out = "正在执行手动评估，请等待或取消评估后再保存检查点";
+    return false;
+  }
   {
     std::unique_lock<std::mutex> st_lk(state_mutex_);
     if (state_ == SessionState::Paused && !train_loop_paused_) {
@@ -1891,6 +2022,13 @@ void TrainingClockTracker::sampleProgress(
 }
 
 TrainingStats TrainingSession::stats() const {
+  bool roi_cropped = false;
+  {
+    std::shared_lock<std::shared_mutex> mlk(model_mutex_);
+    if (trainer_) {
+      roi_cropped = trainer_->is_roi_cropped();
+    }
+  }
   std::lock_guard<std::mutex> lk(state_mutex_);
   const int eff_total = (state_ == SessionState::DatasetReady) ? config_.iterations : total_iters_;
   return TrainingStats{
@@ -1906,8 +2044,324 @@ TrainingStats TrainingSession::stats() const {
       .finalizing_stage = finalizing_stage_,
       .has_skybox = config_.use_skybox && !locked_closed_black_,
       .has_appearance = config_.use_exposure_correction,
+      .eval_enabled = last_run_enable_eval_,
+      .eval_interval = last_run_eval_interval_,
+      .is_evaluating = eval_in_progress_.load(std::memory_order_acquire),
+      .is_roi_cropped = roi_cropped,
       .last_eval = last_eval_,
   };
+}
+
+TrainingPerfSnapshot TrainingSession::perfSnapshot() const {
+  TrainingPerfSnapshot snap{};
+  {
+    std::shared_lock<std::shared_mutex> mlk(model_mutex_);
+    if (trainer_) {
+      snap.has_trainer = true;
+      snap.trainer_mem = trainer_->memory_breakdown();
+      snap.gpu_timing = trainer_->step_timing();
+    }
+    if (prefetcher_) {
+      snap.prefetcher_gpu_bytes = prefetcher_->gpu_memory_bytes();
+      snap.prefetcher_ram_cache_bytes = prefetcher_->cached_jpeg_bytes();
+    }
+  }
+  {
+    std::lock_guard<std::mutex> lk(state_mutex_);
+    snap.wall_step_ms = wall_step_ms_ema_;
+    snap.prefetch_wait_ms = prefetch_wait_ms_ema_;
+  }
+  return snap;
+}
+
+int TrainingSession::manualEvalViewCount() const noexcept {
+  std::shared_lock<std::shared_mutex> mlk(model_mutex_);
+  if (trainer_) {
+    return static_cast<int>(trainer_->eval_indices().size());
+  }
+  return 0;
+}
+
+bool TrainingSession::isModelRoiCropped() const noexcept {
+  std::shared_lock<std::shared_mutex> mlk(model_mutex_);
+  return trainer_ ? trainer_->is_roi_cropped() : false;
+}
+
+void TrainingSession::cancelManualEval() noexcept {
+  if (!eval_in_progress_.load(std::memory_order_acquire)) {
+    return;
+  }
+  eval_cancel_requested_.store(true, std::memory_order_release);
+  std::lock_guard<std::mutex> lk(state_mutex_);
+  finalizing_stage_ = "正在取消评估...";
+}
+
+ManualEvalCompletion TrainingSession::consumeManualEvalCompletion() {
+  std::lock_guard<std::mutex> lk(state_mutex_);
+  if (!pending_eval_completion_.has_value()) {
+    return {};
+  }
+  ManualEvalCompletion out = std::move(*pending_eval_completion_);
+  pending_eval_completion_.reset();
+  return out;
+}
+
+bool TrainingSession::startManualEval(bool save_summary_json, std::string& error_out) {
+  if (isLoading()) {
+    error_out = "正在加载资源，请稍后再评估";
+    return false;
+  }
+  if (isExporting()) {
+    error_out = "正在导出模型，请等待导出完成后再评估";
+    return false;
+  }
+  if (isEvaluating()) {
+    error_out = "已有评估任务正在执行";
+    return false;
+  }
+  if (!hasTrainer()) {
+    error_out = "当前没有可评估的训练模型";
+    return false;
+  }
+
+  SessionState cur_state = SessionState::Idle;
+  int eval_iter = 0;
+  float eval_loss = 0.0f;
+  double eval_elapsed = 0.0;
+  std::filesystem::path out_dir;
+  {
+    std::unique_lock<std::mutex> st_lk(state_mutex_);
+    if (state_ == SessionState::Paused && !train_loop_paused_) {
+      pause_cv_.wait(st_lk, [&]() {
+        return train_loop_paused_ || state_ != SessionState::Paused;
+      });
+    }
+    cur_state = state_;
+    if (cur_state != SessionState::Paused &&
+        cur_state != SessionState::Completed &&
+        cur_state != SessionState::Stopped) {
+      error_out = "请先暂停或等待训练结束后再手动评估";
+      return false;
+    }
+    eval_iter = current_iter_;
+    eval_loss = last_loss_;
+    eval_elapsed = clock_tracker_.elapsedSeconds(steadyNowSec());
+    out_dir = last_run_output_dir_;
+  }
+
+  int total_views = 0;
+  bool roi_cropped = false;
+  {
+    std::shared_lock<std::shared_mutex> mlk(model_mutex_);
+    if (!trainer_ || !prefetcher_) {
+      error_out = "训练器或数据预取器已释放，无法手动评估";
+      return false;
+    }
+    total_views = static_cast<int>(trainer_->eval_indices().size());
+    roi_cropped = trainer_->is_roi_cropped();
+  }
+  if (total_views <= 0) {
+    error_out = "没有可评估的视角";
+    return false;
+  }
+
+  if (eval_thread_.joinable()) {
+    eval_thread_.join();
+  }
+
+  eval_cancel_requested_.store(false, std::memory_order_release);
+  eval_in_progress_.store(true, std::memory_order_release);
+  {
+    std::lock_guard<std::mutex> st_lk(state_mutex_);
+    finalizing_stage_ = std::format("正在手动评估 (0/{} 帧)...", total_views);
+  }
+
+  eval_thread_ = std::jthread(
+      [this, save_summary_json, cur_state, eval_iter, eval_loss, eval_elapsed, out_dir,
+       total_views, roi_cropped](std::stop_token st) {
+        const auto t0 = std::chrono::steady_clock::now();
+        struct EvalGuard {
+          TrainingSession* self;
+          ~EvalGuard() {
+            {
+              std::lock_guard<std::mutex> lk(self->state_mutex_);
+              self->finalizing_stage_.clear();
+            }
+            self->eval_in_progress_.store(false, std::memory_order_release);
+            self->eval_cancel_requested_.store(false, std::memory_order_release);
+            self->pause_cv_.notify_all();
+          }
+        } guard{this};
+
+        auto set_stage = [&](std::string s) {
+          std::lock_guard<std::mutex> lk(state_mutex_);
+          finalizing_stage_ = std::move(s);
+        };
+
+        try {
+          std::shared_lock<std::shared_mutex> mlk(model_mutex_);
+          if (!trainer_ || !prefetcher_) {
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            pending_eval_completion_ = ManualEvalCompletion{
+                .completed = true,
+                .cancelled = false,
+                .success = false,
+                .iter = eval_iter,
+                .elapsed_sec = std::chrono::duration<double>(
+                                   std::chrono::steady_clock::now() - t0)
+                                   .count(),
+                .summary = std::nullopt,
+                .error = "训练器已释放，无法完成评估",
+            };
+            return;
+          }
+
+          std::shared_lock<std::shared_mutex> access_lk(trainer_->model_access_mutex());
+          if (!trainer_->has_perceptual_weights()) {
+            std::string eval_warn;
+            if (auto pf_w = trainer_->preflight_eval_weights({}, false, eval_warn); !pf_w) {
+              log::error("Perceptual eval weights invalid ({}); skipping LPIPS/DISTS in manual eval",
+                         pf_w.error());
+              std::lock_guard<std::mutex> lk(state_mutex_);
+              pending_perceptual_warning_ =
+                  "感知评估权重校验失败，本次评估将跳过 LPIPS/DISTS（详情见日志）";
+            } else if (!eval_warn.empty()) {
+              log::warn("{}", eval_warn);
+            }
+          }
+
+          log::info("Starting manual eval ({} views, iter={}{})",
+                    total_views, eval_iter,
+                    roi_cropped ? ", 已应用 ROI 裁切，评估当前最终模型" : "");
+
+          const cudaStream_t tr_stream = trainer_->stream();
+          if (tr_stream != nullptr) {
+            GSPLAT_CUDA_CHECK(cudaStreamSynchronize(tr_stream));
+          }
+
+          bool cancelled = false;
+          auto ev_res = trainer_->evaluate(
+              *prefetcher_, tr_stream,
+              [&](int done_v, int tot_v) {
+                if (!eval_cancel_requested_.load(std::memory_order_acquire)) {
+                  set_stage(std::format("正在手动评估 ({}/{} 帧)...", done_v, tot_v));
+                }
+              },
+              [&]() {
+                return eval_cancel_requested_.load(std::memory_order_acquire) || st.stop_requested();
+              },
+              &cancelled);
+          if (tr_stream != nullptr) {
+            (void)cudaStreamSynchronize(tr_stream);
+          }
+          const double elapsed = std::chrono::duration<double>(
+                                     std::chrono::steady_clock::now() - t0)
+                                     .count();
+
+          if (cancelled) {
+            log::info("Manual eval cancelled after {:.1f}s", elapsed);
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            pending_eval_completion_ = ManualEvalCompletion{
+                .completed = true,
+                .cancelled = true,
+                .success = false,
+                .iter = eval_iter,
+                .elapsed_sec = elapsed,
+                .summary = std::nullopt,
+                .error = {},
+            };
+            return;
+          }
+
+          if (!ev_res) {
+            log::warn("Manual eval failed: {}", ev_res.error());
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            pending_eval_completion_ = ManualEvalCompletion{
+                .completed = true,
+                .cancelled = false,
+                .success = false,
+                .iter = eval_iter,
+                .elapsed_sec = elapsed,
+                .summary = std::nullopt,
+                .error = ev_res.error(),
+            };
+            return;
+          }
+
+          log_eval_summary(std::format("Manual Eval @ iter {}", eval_iter), *ev_res);
+          const auto rec = eval_summary_to_record(eval_iter, *ev_res);
+          const EvalResultSummary summary_out{
+              ev_res->mean_psnr, ev_res->mean_ssim, ev_res->mean_l1, ev_res->num_views,
+              ev_res->mean_flip, ev_res->mean_flip_p95, ev_res->num_flip_views > 0,
+              ev_res->mean_lpips, ev_res->mean_dists, ev_res->num_perceptual_views > 0,
+              ev_res->mean_depth_mae_m, ev_res->num_depth_views > 0,
+              ev_res->mean_hole_ratio_95, ev_res->num_alpha_views > 0};
+
+          std::vector<EvalHistoryRecord> records_snap;
+          {
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            eval_records_.push_back(rec);
+            records_snap = eval_records_;
+            last_eval_ = summary_out;
+            pending_eval_points_.push_back(eval_record_to_point(rec));
+          }
+
+          if (save_summary_json && !out_dir.empty()) {
+            const auto dst = out_dir / "eval_summary.json";
+            const bool has_bg =
+                trainer_->config().use_skybox && !trainer_->skybox().locked_closed_black;
+            const char* status_str =
+                (cur_state == SessionState::Completed) ? "completed" : "manual_eval";
+            if (auto ev_st = write_eval_summary_json(
+                    dst, eval_iter, eval_elapsed,
+                    static_cast<uint64_t>(trainer_->model().active_count()), has_bg,
+                    eval_loss, trainer_->config().eval_all, *ev_res, status_str, &records_snap);
+                !ev_st) {
+              log::warn("Failed writing manual eval_summary.json: {}", ev_st.error());
+            }
+          }
+
+          std::lock_guard<std::mutex> lk(state_mutex_);
+          pending_eval_completion_ = ManualEvalCompletion{
+              .completed = true,
+              .cancelled = false,
+              .success = true,
+              .iter = eval_iter,
+              .elapsed_sec = elapsed,
+              .summary = summary_out,
+              .error = {},
+          };
+        } catch (const std::exception& e) {
+          log::error("Manual eval worker exception: {}", e.what());
+          std::lock_guard<std::mutex> lk(state_mutex_);
+          pending_eval_completion_ = ManualEvalCompletion{
+              .completed = true,
+              .cancelled = false,
+              .success = false,
+              .iter = eval_iter,
+              .elapsed_sec = std::chrono::duration<double>(
+                                 std::chrono::steady_clock::now() - t0)
+                                 .count(),
+              .summary = std::nullopt,
+              .error = e.what(),
+          };
+        } catch (...) {
+          log::error("Manual eval worker encountered an unknown exception");
+          std::lock_guard<std::mutex> lk(state_mutex_);
+          pending_eval_completion_ = ManualEvalCompletion{
+              .completed = true,
+              .cancelled = false,
+              .success = false,
+              .iter = eval_iter,
+              .elapsed_sec = std::chrono::duration<double>(
+                                 std::chrono::steady_clock::now() - t0)
+                                 .count(),
+              .summary = std::nullopt,
+              .error = "Unknown manual eval exception",
+          };
+        }
+      });
+  return true;
 }
 
 ModelSummary TrainingSession::modelSummary() const {

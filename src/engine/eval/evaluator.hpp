@@ -17,6 +17,7 @@
 #include <cuda_runtime.h>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -239,7 +240,10 @@ bool evaluate_dataset_views_checked(
     PhaseArena& arena,
     EvalSummary& out_summary,
     std::string& out_error,
-    cudaStream_t stream = nullptr);
+    cudaStream_t stream = nullptr,
+    const std::function<void(int, int)>& on_progress = {},
+    const std::function<bool()>& should_stop = {},
+    bool* out_cancelled = nullptr);
 
 #if !defined(__CUDACC__)
 inline Result<EvalSummary> evaluate_dataset_views(
@@ -257,13 +261,16 @@ inline Result<EvalSummary> evaluate_dataset_views(
     float sb_min_beta,
     const EvalOptions& opts,
     PhaseArena& arena,
-    cudaStream_t stream = nullptr) {
+    cudaStream_t stream = nullptr,
+    const std::function<void(int, int)>& on_progress = {},
+    const std::function<bool()>& should_stop = {},
+    bool* out_cancelled = nullptr) {
   EvalSummary summary{};
   std::string err;
   if (!evaluate_dataset_views_checked(
           evaluator, prefetcher, frames, eval_indices, train_indices, model, skybox,
           use_mask, use_exposure_correction, exp_ev, col_off, sb_min_beta, opts, arena,
-          summary, err, stream)) {
+          summary, err, stream, on_progress, should_stop, out_cancelled)) {
     return make_error(std::move(err));
   }
   return summary;

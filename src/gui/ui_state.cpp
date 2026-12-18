@@ -94,6 +94,10 @@ UiState parseUiStateJson(std::string_view json_text) {
     if (j.contains("ui_scale_multiplier") && j["ui_scale_multiplier"].is_number())
       state.ui_scale_multiplier = std::clamp(j["ui_scale_multiplier"].get<float>(), 0.85f, 1.50f);
 
+    if (j.contains("run_enable_eval") && j["run_enable_eval"].is_boolean())
+      state.run_persistence.enable_eval = j["run_enable_eval"].get<bool>();
+    if (j.contains("run_eval_interval") && j["run_eval_interval"].is_number_integer())
+      state.run_persistence.eval_interval = std::clamp(j["run_eval_interval"].get<int>(), 0, 500000);
     if (j.contains("run_save_log_and_config") && j["run_save_log_and_config"].is_boolean())
       state.run_persistence.save_log_and_config = j["run_save_log_and_config"].get<bool>();
     if (j.contains("run_save_eval_summary") && j["run_save_eval_summary"].is_boolean())
@@ -151,6 +155,8 @@ std::string serializeUiStateJson(const UiState& state) {
   j["inspector_open"] = state.inspector_open;
   j["lab_param_page"] = state.lab_param_page;
   j["ui_scale_multiplier"] = state.ui_scale_multiplier;
+  j["run_enable_eval"] = state.run_persistence.enable_eval;
+  j["run_eval_interval"] = state.run_persistence.eval_interval;
   j["run_save_log_and_config"] = state.run_persistence.save_log_and_config;
   j["run_save_eval_summary"] = state.run_persistence.save_eval_summary;
   j["run_save_checkpoint"] = state.run_persistence.save_checkpoint;

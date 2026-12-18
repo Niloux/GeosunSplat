@@ -1805,7 +1805,12 @@ Result<TrainStepMetrics> Trainer::step_frame(
   return metrics;
 }
 
-Result<EvalSummary> Trainer::evaluate(FramePrefetcher& prefetcher, cudaStream_t stream) {
+Result<EvalSummary> Trainer::evaluate(
+    FramePrefetcher& prefetcher,
+    cudaStream_t stream,
+    const std::function<void(int, int)>& on_progress,
+    const std::function<bool()>& should_stop,
+    bool* out_cancelled) {
   stream = (stream != nullptr) ? stream : train_stream_;
 
   std::vector<float> eval_exp_ev, eval_col_off;
@@ -1822,7 +1827,8 @@ Result<EvalSummary> Trainer::evaluate(FramePrefetcher& prefetcher, cudaStream_t 
   auto res = evaluate_dataset_views(
       evaluator_, prefetcher, frames_, eval_indices_, train_indices_,
       model_, eval_sky, cfg_.use_mask, cfg_.use_exposure_correction,
-      eval_exp_ev, eval_col_off, cfg_.sb_min_beta, opts, arena_, stream);
+      eval_exp_ev, eval_col_off, cfg_.sb_min_beta, opts, arena_, stream,
+      on_progress, should_stop, out_cancelled);
   // Release VGG-16 GPU weights and trim transient VMM arena pages immediately after evaluation.
   evaluator_.release_perceptual_gpu();
   GSPLAT_CUDA_CHECK(cudaStreamSynchronize(stream));

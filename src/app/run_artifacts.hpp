@@ -25,6 +25,8 @@ class Trainer;
 namespace geosun::splat::app {
 
 struct RunPersistenceOptions {
+  bool enable_eval = true;
+  int eval_interval = 5000;
   bool save_log_and_config = true;
   bool save_eval_summary = true;
   bool save_checkpoint = true;

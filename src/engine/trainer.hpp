@@ -123,7 +123,10 @@ class Trainer {
 
   // Deterministic diffuse evaluation on held-out test views (strips appearance & SB).
   Result<EvalSummary> evaluate(FramePrefetcher& prefetcher,
-                               cudaStream_t stream = nullptr);
+                               cudaStream_t stream = nullptr,
+                               const std::function<void(int, int)>& on_progress = {},
+                               const std::function<bool()>& should_stop = {},
+                               bool* out_cancelled = nullptr);
 
   // Post-eval oriented cropbox ROI pruning & compaction (syncs model, optimizer, surfel prior).
   int apply_cropbox_roi(cudaStream_t stream = nullptr);
