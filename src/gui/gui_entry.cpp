@@ -167,6 +167,8 @@ namespace lfs::gui {
                 theme::applyDpiScale(dpi_scale);
                 theme::beginFrame(dt);
                 ctx.session.pollUpdates(dt);
+                ctx.partition_flow.tick(ctx);
+                ctx.mesh_flow.tick(ctx);
                 if (const double now_sec = ImGui::GetTime(); (now_sec - ctx.last_vram_poll_sec) >= 0.5) {
                     ctx.last_vram_poll_sec = now_sec;
                     size_t free_b = 0;
@@ -331,6 +333,8 @@ namespace lfs::gui {
                 draw_status_bar(ctx, status_y, status_bar_h);
                 draw_shortcuts_modal(ctx);
                 draw_export_modal(ctx);
+                ctx.partition_flow.drawModal(ctx);
+                ctx.mesh_flow.drawModal(ctx);
             });
 
             // Save persistent UI layout & preferences before shutdown

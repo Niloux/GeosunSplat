@@ -153,7 +153,7 @@ namespace lfs::gui {
                       (now_sec - ctx.last_train_viewport_render_sec) >= train_viewport_interval_sec));
                 const bool minimized = (IsIconic(ctx.host.hwnd()) != 0);
 
-                if (!minimized && ctx.session.hasRenderableContent() &&
+                if (!minimized && !ctx.mesh_flow.active() && ctx.session.hasRenderableContent() &&
                     (size_changed || nav_dirty || train_render_due || !ctx.viewport_tex.valid())) {
                     const auto t0 = std::chrono::steady_clock::now();
                     std::string render_err;

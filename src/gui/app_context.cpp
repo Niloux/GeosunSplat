@@ -43,6 +43,10 @@ namespace lfs::gui {
     }
 
     bool GuiAppContext::startTraining() {
+        if (partition_flow.active()) {
+            banner_error = "分块训练进行中，请等待完成或先停止分块训练";
+            return false;
+        }
         std::string err;
         if (!session.startTraining(err)) {
             banner_error = err;
@@ -60,6 +64,10 @@ namespace lfs::gui {
     }
 
     bool GuiAppContext::resetTraining() {
+        if (partition_flow.active()) {
+            banner_error = "分块训练进行中，请等待完成或先停止分块训练";
+            return false;
+        }
         std::string err;
         if (!session.resetTraining(err)) {
             banner_error = err;

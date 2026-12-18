@@ -115,6 +115,7 @@ namespace lfs::core {
         }
 
         void* allocate(size_t bytes, cudaStream_t stream = nullptr) {
+            SizeBucketedPool::retry_deferred_releases();
             unretire_stream(stream);
             return allocate_cuda_storage(bytes, stream);
         }
@@ -771,10 +772,10 @@ namespace lfs::core {
             }
 
 #if CUDART_VERSION >= 12080
-            const cudaError_t free_status = cudaFreeAsync(ptr, info.home_stream);
+            SizeBucketedPool::release_async(ptr, info.size, info.home_stream,
+                                           "CUDA memory-pool async-tier free");
 #else
             const cudaError_t free_status = cudaFree(ptr);
-#endif
             if (free_status != cudaSuccess) {
                 ensure_cuda_success(
                     free_status, "CUDA memory-pool async-tier free",
@@ -782,6 +783,7 @@ namespace lfs::core {
                                                           static_cast<void*>(info.home_stream)),
                     LFS_SOURCE_SITE_CURRENT(), CudaFailureDisposition::LogOnlyNoLatch);
             }
+#endif
         }
 
         static lfs::diagnostics::VramAllocationMethod to_vram_method(AllocMethod method) {

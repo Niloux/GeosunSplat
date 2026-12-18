@@ -6,6 +6,8 @@ set(_gsplat_app_sources
     runtime_context.cpp
     cli_parser.cpp
     headless_runner.cpp
+    partition_training.cpp
+    partition_train_cli.cpp
 )
 if(NOT GSPLAT_DELIVERY_MODE)
     list(APPEND _gsplat_app_sources training_session.cpp)
@@ -32,6 +34,7 @@ target_link_libraries(gsplat_app
         gsplat_core
         gsplat_diagnostics
         gsplat_geometry
+        gsplat_partition
         CUDA::cudart
         spdlog::spdlog
         nlohmann_json::nlohmann_json

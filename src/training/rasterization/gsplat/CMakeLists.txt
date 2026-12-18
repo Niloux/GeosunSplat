@@ -35,6 +35,7 @@ set(GSPLAT_SOURCES
         RelocationCUDA.cu
         SphericalBetaCUDA.cu
         SphericalHarmonicsCUDA.cu
+        TsdfFusion.cu
 )
 
 add_library(gsplat_raster_backend STATIC ${GSPLAT_SOURCES})
