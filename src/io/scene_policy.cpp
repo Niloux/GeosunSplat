@@ -128,7 +128,7 @@ ScenePolicyResult derive_scene_policy(const geosun::SceneBundle& bundle,
     res.config.sh0_lr = compute_policy_sh0_lr(res.config.max_cap);
   }
 
-  // Gate mask, supervision, and skybox from SceneBundle v3 flags.
+  // Gate mask, supervision, and skybox from SceneBundle v4 flags.
   const uint32_t f = bundle.flags;
   res.has_masks = (f & geosun::SceneBundle::kFlagHasMasks) != 0;
   const bool has_sup = (f & geosun::SceneBundle::kFlagHasSupervision) != 0;

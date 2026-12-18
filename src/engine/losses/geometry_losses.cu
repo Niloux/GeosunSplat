@@ -778,7 +778,8 @@ __global__ void depth_normal_loss_kernel(
               const float ny = py * inv_nr;
               const float nz = pz * inv_nr;
               const float dot_nc = nx * nd_med_cam.x + ny * nd_med_cam.y + nz * nd_med_cam.z;
-              const float w_edge_mild = expf(-2.0f * grad_mag);
+              const float w_edge_mild =
+                  (cfg.edge_beta > 0.0f) ? expf(-0.5f * cfg.edge_beta * grad_mag) : 1.0f;
               const float w_nc =
                   cfg.normal_consistency_weight * nc_sched * w_edge_mild * roi_w * inv_norm;
               l_norm_add += w_nc * (1.0f - dot_nc);

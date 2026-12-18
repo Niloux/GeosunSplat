@@ -707,6 +707,34 @@ TEST(SceneBundleV4ContractTest, SparseObservedDepthAndDecoupledNormalsVerifyClea
   // Non-zero depth range on a 0-depth frame must fail verification.
   sb.images[1].depth_max_m = 5.0f;
   EXPECT_FALSE(geosun::TryVerifySupervisionPack(pack_path, sb, nullptr, err));
+  sb.images[1].depth_max_m = 0.0f;
+
+  // Negative depth_min_m on a depth-bearing frame must fail verification.
+  sb.images[0].depth_min_m = -0.5f;
+  EXPECT_FALSE(geosun::TryVerifySupervisionPack(pack_path, sb, nullptr, err));
+  sb.images[0].depth_min_m = 1.0f;
+
+  // Pack with zero total valid depth pixels must fail even when out_stats == nullptr.
+  {
+    const auto zero_pack = root / "zero_depth.pack";
+    geosun::SceneBundle sb_zero = sb;
+    sb_zero.images.resize(1);
+    sb_zero.registered_images = 1;
+    sb_zero.selected_images = 1;
+    geosun::SupervisionPackWriter zw(zero_pack, 1);
+    geosun::SupervisionChunkData cz{};
+    cz.image_id = 1; cz.mask_w = kW; cz.mask_h = kH; cz.sup_w = kW; cz.sup_h = kH;
+    cz.channels = geosun::kPackChannelMask | geosun::kPackChannelDepth | geosun::kPackChannelNormal;
+    cz.mask_packed = geosun::PackMaskBands2Bit(mask_u8.data(), mask_u8.size(), false);
+    cz.depth_u16 = zero_depth;
+    cz.normal_oct16 = dense_normal;
+    auto bz = geosun::EncodeSupervisionChunk(cz, geosun::kPackCodecByteShuffleZlib1);
+    sb_zero.images[0].depth_min_m = 0.0f;
+    sb_zero.images[0].depth_max_m = 0.0f;
+    zw.WriteChunkBytes(bz.data(), bz.size(), sb_zero.images[0].pack_offset, sb_zero.images[0].pack_bytes);
+    zw.Finalize();
+    EXPECT_FALSE(geosun::TryVerifySupervisionPack(zero_pack, sb_zero, nullptr, err));
+  }
 
   // Legacy v3 scene.dat must be rejected explicitly.
   std::ifstream in(bundle_path, std::ios::binary);

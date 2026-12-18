@@ -1690,7 +1690,7 @@ int MrnfController::morton_reorder(
       cub_tmp_.data(), temp_bytes, morton_keys_in_.data(), morton_keys_out_.data(),
       idx_in_.data(), out_new_to_old.data(), n, 0, 64, stream);
 
-  // 4. Gather all SOA buffers + 10 persistent MRNF states + all accumulators
+  // 4. Gather all SOA buffers + 7 persistent MRNF states + all accumulators
   const int sb_dim = model.num_sb_lobes * 6;
   const int zero_end = std::max(capacity_, n);
   gather_f32_.resize(size_t(n) * 4u, stream);

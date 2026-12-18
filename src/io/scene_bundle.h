@@ -1142,6 +1142,8 @@ inline bool TryVerifySupervisionPack(const std::filesystem::path& path, const Sc
     out_stats->image_depth_pixels.assign(bundle.images.size(), 0);
     out_stats->image_normal_pixels.assign(bundle.images.size(), 0);
   }
+  uint64_t total_depth_pixels = 0;
+  uint64_t total_normal_pixels = 0;
 
   std::vector<uint8_t> chunk_buf;
   SupervisionChunkData chunk;
@@ -1238,15 +1240,17 @@ inline bool TryVerifySupervisionPack(const std::filesystem::path& path, const Sc
           out_error = "Zero-depth frame must have zero depth_min_m/depth_max_m for " + rec.name;
           return false;
         }
-      } else if (!(rec.depth_max_m > rec.depth_min_m) || !(rec.depth_max_m > 0.0f)) {
+      } else if (!(rec.depth_min_m > 0.0f) || !(rec.depth_max_m > rec.depth_min_m)) {
         out_error = "Depth-bearing frame has invalid depth range for " + rec.name;
         return false;
       }
+      total_depth_pixels += valid_depths;
+      total_normal_pixels += valid_normals;
       if (out_stats) {
         out_stats->image_depth_pixels[s.index] = valid_depths;
         out_stats->image_normal_pixels[s.index] = valid_normals;
-        out_stats->total_depth_pixels += valid_depths;
-        out_stats->total_normal_pixels += valid_normals;
+        out_stats->total_depth_pixels = total_depth_pixels;
+        out_stats->total_normal_pixels = total_normal_pixels;
       }
     }
   }
@@ -1262,8 +1266,7 @@ inline bool TryVerifySupervisionPack(const std::filesystem::path& path, const Sc
     out_error = "supervision.pack checksum mismatch";
     return false;
   }
-  if (expect_supervision && out_stats &&
-      (out_stats->total_depth_pixels == 0u || out_stats->total_normal_pixels == 0u)) {
+  if (expect_supervision && (total_depth_pixels == 0u || total_normal_pixels == 0u)) {
     out_error = "supervision.pack contains zero valid depth or normal pixels";
     return false;
   }

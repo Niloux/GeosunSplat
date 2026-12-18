@@ -653,7 +653,13 @@ void SplatRegularizer::accumulate(
 
   const int work_n = (in.vis_gids != nullptr) ? in.vis_count : in.count;
   if (work_n <= 0) {
-    if (cfg.download_scalars) {
+    if (cfg.async_scalar_dst != nullptr) {
+      scalar_accum_.resize(2, stream);
+      scalar_accum_.zero(stream);
+      GSPLAT_CUDA_CHECK(cudaMemcpyAsync(
+          cfg.async_scalar_dst, scalar_accum_.data(), 2 * sizeof(float),
+          cudaMemcpyDeviceToHost, stream));
+    } else if (cfg.download_scalars) {
       grad_out.geom_reg_loss = 0.0f;
       grad_out.sb_reg_loss = 0.0f;
     }

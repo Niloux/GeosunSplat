@@ -131,7 +131,7 @@ void drawWelcomeLauncher(
           ImVec2(dcx - dm_sz.x * 0.5f, dm_y),
           theme::colors::u32(theme::colors::kTextPrimary), drop_main);
       ImGui::PushFont(nullptr, theme::kFontSizeSmall);
-      const char* drop_sub = "支持 SceneBundle v3 / COLMAP 目录 · .ply / .sog / .gsckpt";
+      const char* drop_sub = "支持 SceneBundle v4 / COLMAP 目录 · .ply / .sog / .gsckpt";
       const float sub_max_w = std::max(120.0f * dpi_scale, col_w - 20.0f * dpi_scale);
       const ImVec2 ds_sz = ImGui::CalcTextSize(drop_sub, nullptr, false, sub_max_w);
       card_dl->AddText(

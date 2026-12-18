@@ -78,7 +78,7 @@ void draw_outliner_panel(
       ImGui::TextUnformatted("场景策略诊断");
       if (ctx.fonts.ui_semibold) ImGui::PopFont();
 
-      const char* tag = pol.has_supervision_pack ? "v3 Pack" : (pol.has_bundle ? "SceneBundle" : "COLMAP");
+      const char* tag = pol.has_supervision_pack ? "v4 Pack" : (pol.has_bundle ? "SceneBundle" : "COLMAP");
       if (ctx.fonts.mono) ImGui::PushFont(ctx.fonts.mono, theme::kFontSizeSmall);
       else ImGui::PushFont(nullptr, theme::kFontSizeSmall);
       const float tw = ImGui::CalcTextSize(tag).x;
