@@ -44,3 +44,10 @@ Always initialize MSVC x64 and run `chcp 65001` with `-DENABLE_COMPILER_CACHE=OF
   cmake --build build-tests --target geosunsplat_tests
   ctest --test-dir build-tests --output-on-failure
   ```
+
+## Branch & Release Policy
+
+- Keep branches and release tags synchronized with `GeosunPre`:
+  - **2.0 transition**: maintain only `main` (1.2 production + active 1.2 features) and `v2` (2.0 refactor). Once 2.0 passes production/SDK validation, audit `v2..main` for features to port, tag the final 1.2.x tip on `main`, merge `v2` into `main` with `--no-ff`, tag `v2.0.0` in both repos, and delete `v2` so `main` is the sole permanent branch.
+  - **Steady state**: commit routine small changes directly to `main`; use short-lived branches for large changes, external PRs, or isolated AI experiments and delete them (local + remote) immediately after merging. Archive abandoned experiments with an `archive/<name>` tag before deleting the branch.
+  - **Releases & hotfixes**: tag every release symmetrically across both repos (`vX.Y.Z`). For emergency hotfixes to older releases (e.g., `v1.2.4`), branch temporarily from the release tag, tag the patch release, and delete the hotfix branch.
