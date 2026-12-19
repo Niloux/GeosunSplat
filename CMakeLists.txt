@@ -459,6 +459,116 @@ if(GEOSUNSPLAT_CUDA_ARCH)
     set(CMAKE_CUDA_ARCHITECTURES "${GEOSUNSPLAT_CUDA_ARCH}" CACHE STRING "CUDA architectures" FORCE)
 endif()
 
+# Adaptive CUDA parallel compilation: balance nvcc internal threads (--split-compile / --threads)
+# with Ninja JOB_POOLS so heavy CUDA units use all cores without oversubscribing host RAM.
+include(ProcessorCount)
+ProcessorCount(_gsplat_host_cores)
+if(NOT _gsplat_host_cores OR _gsplat_host_cores LESS 1)
+    set(_gsplat_host_cores 8)
+endif()
+cmake_host_system_information(RESULT _gsplat_host_ram_mb QUERY TOTAL_PHYSICAL_MEMORY)
+if(NOT _gsplat_host_ram_mb OR _gsplat_host_ram_mb LESS 1024)
+    set(_gsplat_host_ram_mb 16384)
+endif()
+math(EXPR _gsplat_host_ram_gb "(${_gsplat_host_ram_mb} + 512) / 1024")
+list(LENGTH CMAKE_CUDA_ARCHITECTURES _gsplat_cuda_arch_count)
+if(_gsplat_cuda_arch_count LESS 1)
+    set(_gsplat_cuda_arch_count 1)
+endif()
+
+set(GSPLAT_CUDA_SPLIT_COMPILE "AUTO" CACHE STRING
+    "Threads for nvcc --split-compile in non-Debug builds (AUTO, 0/1 to disable, or positive integer)")
+set(GSPLAT_CUDA_NVCC_THREADS "AUTO" CACHE STRING
+    "Threads for nvcc --threads when building multiple CUDA architectures (AUTO, 1 to disable, or positive integer)")
+set(GSPLAT_CUDA_COMPILE_JOBS "AUTO" CACHE STRING
+    "Ninja JOB_POOLS concurrency cap for CUDA library targets (AUTO, 0 to disable, or positive integer)")
+
+if(GSPLAT_CUDA_SPLIT_COMPILE STREQUAL "AUTO")
+    if(_gsplat_cuda_arch_count GREATER 1)
+        set(_gsplat_effective_split_compile 2)
+    elseif(_gsplat_host_cores GREATER_EQUAL 8)
+        set(_gsplat_effective_split_compile 4)
+    else()
+        set(_gsplat_effective_split_compile 2)
+    endif()
+elseif(GSPLAT_CUDA_SPLIT_COMPILE MATCHES "^[0-9]+$")
+    set(_gsplat_effective_split_compile "${GSPLAT_CUDA_SPLIT_COMPILE}")
+else()
+    message(FATAL_ERROR "GSPLAT_CUDA_SPLIT_COMPILE must be AUTO or a non-negative integer, got '${GSPLAT_CUDA_SPLIT_COMPILE}'")
+endif()
+
+if(GSPLAT_CUDA_NVCC_THREADS STREQUAL "AUTO")
+    if(_gsplat_cuda_arch_count GREATER 1)
+        set(_gsplat_effective_nvcc_threads "${_gsplat_cuda_arch_count}")
+        if(_gsplat_effective_nvcc_threads GREATER 4)
+            set(_gsplat_effective_nvcc_threads 4)
+        endif()
+        if(_gsplat_effective_nvcc_threads GREATER _gsplat_host_cores)
+            set(_gsplat_effective_nvcc_threads "${_gsplat_host_cores}")
+        endif()
+    else()
+        set(_gsplat_effective_nvcc_threads 1)
+    endif()
+elseif(GSPLAT_CUDA_NVCC_THREADS MATCHES "^[0-9]+$")
+    set(_gsplat_effective_nvcc_threads "${GSPLAT_CUDA_NVCC_THREADS}")
+else()
+    message(FATAL_ERROR "GSPLAT_CUDA_NVCC_THREADS must be AUTO or a non-negative integer, got '${GSPLAT_CUDA_NVCC_THREADS}'")
+endif()
+
+if(CMAKE_CUDA_COMPILER_ID STREQUAL "NVIDIA")
+    if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 12.0 AND _gsplat_effective_split_compile GREATER 1)
+        add_compile_options(
+            $<$<AND:$<COMPILE_LANG_AND_ID:CUDA,NVIDIA>,$<NOT:$<CONFIG:Debug>>>:--split-compile=${_gsplat_effective_split_compile}>
+        )
+    endif()
+    if(_gsplat_cuda_arch_count GREATER 1 AND _gsplat_effective_nvcc_threads GREATER 1)
+        add_compile_options(
+            $<$<COMPILE_LANG_AND_ID:CUDA,NVIDIA>:--threads=${_gsplat_effective_nvcc_threads}>
+        )
+    endif()
+endif()
+
+set(_gsplat_effective_cuda_jobs 0)
+if(CMAKE_GENERATOR MATCHES "Ninja")
+    if(GSPLAT_CUDA_COMPILE_JOBS STREQUAL "AUTO")
+        # nvcc spends much of its wall time in single-threaded stages (cudafe++,
+        # host cl, ptxas, fatbinary), so --split-compile only bursts during cicc.
+        # Reserve ~2 threads per single-arch job (or nvcc_threads per multi-arch job)
+        # and ~2 GB RAM per single-arch job (~4 GB for multi-arch) to saturate CPUs
+        # without risking OOM.
+        set(_gsplat_nvcc_t_for_pool 1)
+        if(_gsplat_cuda_arch_count GREATER 1 AND _gsplat_effective_nvcc_threads GREATER 1)
+            set(_gsplat_nvcc_t_for_pool "${_gsplat_effective_nvcc_threads}")
+        endif()
+        if(_gsplat_nvcc_t_for_pool GREATER 1)
+            math(EXPR _gsplat_jobs_by_cores "${_gsplat_host_cores} / ${_gsplat_nvcc_t_for_pool}")
+            math(EXPR _gsplat_jobs_by_ram "${_gsplat_host_ram_gb} / 4")
+        else()
+            math(EXPR _gsplat_jobs_by_cores "${_gsplat_host_cores} / 2")
+            math(EXPR _gsplat_jobs_by_ram "${_gsplat_host_ram_gb} / 2")
+        endif()
+        if(_gsplat_jobs_by_cores LESS 2)
+            set(_gsplat_jobs_by_cores 2)
+        endif()
+        if(_gsplat_jobs_by_ram LESS 2)
+            set(_gsplat_jobs_by_ram 2)
+        endif()
+        if(_gsplat_jobs_by_cores LESS _gsplat_jobs_by_ram)
+            set(_gsplat_effective_cuda_jobs "${_gsplat_jobs_by_cores}")
+        else()
+            set(_gsplat_effective_cuda_jobs "${_gsplat_jobs_by_ram}")
+        endif()
+    elseif(GSPLAT_CUDA_COMPILE_JOBS MATCHES "^[0-9]+$")
+        set(_gsplat_effective_cuda_jobs "${GSPLAT_CUDA_COMPILE_JOBS}")
+    else()
+        message(FATAL_ERROR "GSPLAT_CUDA_COMPILE_JOBS must be AUTO or a non-negative integer, got '${GSPLAT_CUDA_COMPILE_JOBS}'")
+    endif()
+
+    if(_gsplat_effective_cuda_jobs GREATER 0)
+        set_property(GLOBAL APPEND PROPERTY JOB_POOLS "cuda_compile=${_gsplat_effective_cuda_jobs}")
+    endif()
+endif()
+
 if(CMAKE_BUILD_TYPE STREQUAL "Debug")
     if(NOT MSVC)
         set(CMAKE_CXX_FLAGS_DEBUG "${CMAKE_CXX_FLAGS_DEBUG} -g -O0")
@@ -501,11 +611,32 @@ add_compile_definitions(
 # =============================================================================
 # LIBRARY MODULES
 # =============================================================================
+# Add gsplat_raster_backend first: it has no internal module dependencies, so
+# Ninja launches its heavy CUDA kernels immediately at t=0 instead of queueing
+# them behind core/io compilation.
+add_subdirectory(src/training/rasterization/gsplat)
 add_subdirectory(src/diagnostics) # Shared diagnostics/profiling module
 add_subdirectory(src/core)        # Core module (geosun::splat::core namespace)
 add_subdirectory(src/training)    # Training module (geosun::splat::training namespace)
 add_subdirectory(src/io)          # I/O module (geosun::splat::io namespace)
 add_subdirectory(src/geometry)    # Geometry utilities
+
+if(CMAKE_GENERATOR MATCHES "Ninja" AND _gsplat_effective_cuda_jobs GREATER 0)
+    foreach(_gsplat_cuda_target IN ITEMS
+        gsplat_raster_backend
+        gsplat_tensor_kernels
+        gsplat_training_kernels
+        gsplat_core_cuda
+        gsplat_io_cuda
+        gsplat_adam_cuda
+        gsplat_nn_kernels
+    )
+        if(TARGET ${_gsplat_cuda_target})
+            set_property(TARGET ${_gsplat_cuda_target} PROPERTY JOB_POOL_COMPILE cuda_compile)
+        endif()
+    endforeach()
+    unset(_gsplat_cuda_target)
+endif()
 
 if(TARGET gsplat_core)
     add_dependencies(gsplat_core gsplat_git_version)
@@ -562,6 +693,7 @@ message(STATUS "===========================================")
 message(STATUS "Build Configuration:")
 message(STATUS "  CUDA Version: ${CUDAToolkit_VERSION}")
 message(STATUS "  CUDA Archs: ${CMAKE_CUDA_ARCHITECTURES}")
+message(STATUS "  CUDA Parallel: split-compile=${_gsplat_effective_split_compile}, nvcc-threads=${_gsplat_effective_nvcc_threads}, job-pool=${_gsplat_effective_cuda_jobs} (host ${_gsplat_host_cores}T / ${_gsplat_host_ram_gb}GB)")
 message(STATUS "  WebP Found: ${WebP_FOUND}")
 message(STATUS "  LibArchive Found: ${LibArchive_FOUND}")
 message(STATUS "  Build Type: ${CMAKE_BUILD_TYPE}")

@@ -7,96 +7,51 @@
   },
   "configurePresets": [
     {
-      "name": "build",
-      "displayName": "Build",
-      "description": "Release build of GeosunSplat with default GUI settings, one locally detected CUDA architecture, tests off, compiler cache on",
-      "generator": "Ninja",
-      "binaryDir": "${sourceDir}/build",
-      "cacheVariables": {
-        "CMAKE_BUILD_TYPE": "Release",
-        "GSPLAT_BUILD_TESTS": "OFF",
-        "ENABLE_COMPILER_CACHE": "ON"
-      }
-    },
-    {
-      "name": "debug",
-      "displayName": "Debug",
-      "description": "Same feature set as build, compiled with debug information",
-      "inherits": "build",
-      "binaryDir": "${sourceDir}/build-debug",
-      "cacheVariables": {
-        "CMAKE_BUILD_TYPE": "Debug"
-      }
-    },
-    {
-      "name": "release-only-base",
+      "name": "windows-base",
       "hidden": true,
-      "inherits": "build",
-      "binaryDir": "${sourceDir}/build-${presetName}",
-      "cacheVariables": {
-        "VCPKG_OVERLAY_TRIPLETS": "${sourceDir}/cmake/triplets/release-only"
-      }
-    },
-    {
-      "name": "windows-release",
-      "displayName": "Windows x64 Release (Release-only dependencies)",
-      "description": "Native Windows x64 Release build of GeosunSplat with GUI enabled and Release-only dependencies",
-      "inherits": "release-only-base",
+      "generator": "Ninja",
       "condition": {
         "type": "equals",
         "lhs": "${hostSystemName}",
         "rhs": "Windows"
       },
       "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "ENABLE_COMPILER_CACHE": "OFF",
+        "VCPKG_OVERLAY_TRIPLETS": "${sourceDir}/cmake/triplets/release-only",
         "VCPKG_TARGET_TRIPLET": "x64-windows",
-        "VCPKG_HOST_TRIPLET": "x64-windows",
-        "GSPLAT_ENABLE_GUI": "ON"
+        "VCPKG_HOST_TRIPLET": "x64-windows"
       }
     },
     {
-      "name": "windows-relwithdebinfo",
-      "displayName": "Windows x64 RelWithDebInfo (Release-only dependencies)",
-      "description": "Optimized Windows x64 GeosunSplat application with debug information, reusing the windows-release dependency profile",
-      "inherits": "windows-release",
+      "name": "windows-release",
+      "displayName": "Windows x64 Release (GUI + Headless + Tests)",
+      "description": "Unified Windows x64 Release build of GeosunSplat.exe (GUI and --headless) and geosunsplat_tests targeting the local native CUDA architecture",
+      "inherits": "windows-base",
+      "binaryDir": "${sourceDir}/build-windows-release",
       "cacheVariables": {
-        "CMAKE_BUILD_TYPE": "RelWithDebInfo"
-      }
-    },
-    {
-      "name": "windows-headless",
-      "displayName": "Windows x64 Headless (Release-only dependencies)",
-      "description": "Headless GeosunSplat build without GUI dependencies, reusing the windows-release dependency profile",
-      "inherits": "windows-release",
-      "binaryDir": "${sourceDir}/build-windows-headless",
-      "cacheVariables": {
-        "GSPLAT_ENABLE_GUI": "OFF"
+        "GSPLAT_ENABLE_GUI": "ON",
+        "GSPLAT_BUILD_TESTS": "ON",
+        "GSPLAT_DELIVERY_MODE": "OFF"
       }
     },
     {
       "name": "windows-delivery",
-      "displayName": "Windows x64 OEM Delivery Trainer (gs_train)",
-      "description": "Windows x64 delivery trainer build (gs_train.exe) without GUI or sensitive logging/metadata",
-      "inherits": "windows-release",
+      "displayName": "Windows x64 OEM Delivery Trainer (gs_train, multi-SM)",
+      "description": "Portable multi-SM OEM delivery trainer build (gs_train.exe, SM 80+ PTX with precompiled SASS for SM 86/89/120) without GUI, tests, or sensitive logging/metadata",
+      "inherits": "windows-base",
       "binaryDir": "${sourceDir}/build-windows-delivery",
       "cacheVariables": {
         "GSPLAT_ENABLE_GUI": "OFF",
         "GSPLAT_DELIVERY_MODE": "ON",
         "GSPLAT_BUILD_TESTS": "OFF",
-        "ENABLE_COMPILER_CACHE": "OFF"
+        "BUILD_CUDA_PTX_ONLY": "ON",
+        "BUILD_CUDA_MIN_SM": "80",
+        "BUILD_CUDA_REAL_SMS": "86;89;120"
       }
     }
   ],
   "buildPresets": [
-    {
-      "name": "build",
-      "configurePreset": "build",
-      "jobs": 6
-    },
-    {
-      "name": "debug",
-      "configurePreset": "debug",
-      "jobs": 6
-    },
     {
       "name": "windows-release",
       "configurePreset": "windows-release",
@@ -104,28 +59,7 @@
         "type": "equals",
         "lhs": "${hostSystemName}",
         "rhs": "Windows"
-      },
-      "jobs": 6
-    },
-    {
-      "name": "windows-relwithdebinfo",
-      "configurePreset": "windows-relwithdebinfo",
-      "condition": {
-        "type": "equals",
-        "lhs": "${hostSystemName}",
-        "rhs": "Windows"
-      },
-      "jobs": 6
-    },
-    {
-      "name": "windows-headless",
-      "configurePreset": "windows-headless",
-      "condition": {
-        "type": "equals",
-        "lhs": "${hostSystemName}",
-        "rhs": "Windows"
-      },
-      "jobs": 6
+      }
     },
     {
       "name": "windows-delivery",
@@ -134,8 +68,7 @@
         "type": "equals",
         "lhs": "${hostSystemName}",
         "rhs": "Windows"
-      },
-      "jobs": 6
+      }
     }
   ]
 }

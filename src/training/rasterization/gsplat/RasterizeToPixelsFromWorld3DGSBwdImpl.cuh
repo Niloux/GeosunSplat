@@ -2,6 +2,8 @@
  *
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
+#pragma once
+
 #include <cooperative_groups.h>
 #include <cstdlib>
 #include <cuda_fp16.h>
@@ -24,8 +26,8 @@ namespace gsplat_lfs {
     namespace cg = cooperative_groups;
 
     // 16x16 tile, 128 threads, two horizontally adjacent pixels per thread.
-    constexpr uint32_t kBwdDualThreads = 128;
-    constexpr uint32_t kBwdDualBatch = 256;
+    inline constexpr uint32_t kBwdDualThreads = 128;
+    inline constexpr uint32_t kBwdDualBatch = 256;
 
     __device__ __forceinline__ void record_blend_peak(float* out, int32_t g, float peak) {
         if (out && peak > 0.0f)
@@ -341,7 +343,7 @@ namespace gsplat_lfs {
         }
     }
 
-    template <typename scalar_t, bool kSharedOrigin, bool kPerfectPinhole, bool kEdgeScoring, bool kBatched>
+    template <typename scalar_t, bool kSharedOrigin, bool kPerfectPinhole, bool kEdgeScoring>
     __global__ void rasterize_to_pixels_from_world_3dgs_bwd_dual_kernel(
         const uint32_t C,
         const uint32_t N,
@@ -395,9 +397,8 @@ namespace gsplat_lfs {
         const uint32_t cid = block.group_index().x;
         const uint32_t tile_id =
             block.group_index().y * tile_width + block.group_index().z;
-        if constexpr (kBatched) {
-            if (tile_id < tiles.begin || tile_id >= tiles.end)
-                return;
+        if (tiles.end != UINT32_MAX && (tile_id < tiles.begin || tile_id >= tiles.end)) {
+            return;
         }
         const uint32_t tx = block.thread_index().x;
         const uint32_t ty = block.thread_index().y;
@@ -652,7 +653,7 @@ namespace gsplat_lfs {
         return 0.0f;
     }
 
-    template <uint32_t CDIM, typename scalar_t, bool kPerfectPinhole, bool kEdgeScoring, bool kBatched>
+    template <uint32_t CDIM, typename scalar_t, bool kPerfectPinhole, bool kEdgeScoring>
     __global__ void rasterize_to_pixels_from_world_3dgs_bwd_kernel(
         const uint32_t C,
         const uint32_t N,
@@ -713,9 +714,8 @@ namespace gsplat_lfs {
         uint32_t cid = block.group_index().x;
         uint32_t tile_id =
             block.group_index().y * tile_width + block.group_index().z;
-        if constexpr (kBatched) {
-            if (tile_id < tiles.begin || tile_id >= tiles.end)
-                return;
+        if (tiles.end != UINT32_MAX && (tile_id < tiles.begin || tile_id >= tiles.end)) {
+            return;
         }
         uint32_t i = block.group_index().y * tile_size + block.thread_index().y;
         uint32_t j = block.group_index().z * tile_size + block.thread_index().x;
@@ -1376,11 +1376,11 @@ namespace gsplat_lfs {
     // per step. Pixel state lives in shared memory and the splat's gradient in
     // registers, flushed once per sub-tile instead of reduced across the warp for
     // every splat. Splats whose ellipse misses the sub-tile are dropped first.
-    constexpr uint32_t kSplatBwdSub = kCullSubTile;
-    constexpr uint32_t kSplatBwdPixels = kSplatBwdSub * kSplatBwdSub;
-    constexpr int kSplatBwdSurvivors = 96;
+    inline constexpr uint32_t kSplatBwdSub = kCullSubTile;
+    inline constexpr uint32_t kSplatBwdPixels = kSplatBwdSub * kSplatBwdSub;
+    inline constexpr int kSplatBwdSurvivors = 96;
 
-    template <uint32_t CDIM, bool kPerfectPinhole, bool kEdgeScoring, bool kBatched,
+    template <uint32_t CDIM, bool kPerfectPinhole, bool kEdgeScoring,
               bool kColorVariance = false, bool kCachedRays = false, bool kGlobalShutter = false,
               bool kExtraDepth = false>
     __global__ void __launch_bounds__(32, 20) rasterize_to_pixels_from_world_3dgs_bwd_splat_kernel(
@@ -1449,9 +1449,8 @@ namespace gsplat_lfs {
             tile_id = (sub_y / subs) * tile_width + sub_x / subs;
             sub_bit = (sub_y % subs) * subs + sub_x % subs;
         }
-        if constexpr (kBatched) {
-            if (tile_id < tiles.begin || tile_id >= tiles.end)
-                return;
+        if (tiles.end != UINT32_MAX && (tile_id < tiles.begin || tile_id >= tiles.end)) {
+            return;
         }
         if (footprint.tile_sub_masks != nullptr && !((footprint.tile_sub_masks[tile_id] >> sub_bit) & 1u))
             return;
@@ -2282,7 +2281,7 @@ namespace gsplat_lfs {
 
     // The per-splat backward is the default; GSPLAT_GUT_SPLAT_BWD=0 falls back to the
     // per-pixel kernels.
-    bool use_splat_backward() {
+    inline bool use_splat_backward() {
         static const bool enabled = [] {
             const char* value = std::getenv("GSPLAT_GUT_SPLAT_BWD");
             return value == nullptr || value[0] != '0';
@@ -2293,6 +2292,167 @@ namespace gsplat_lfs {
     ////////////////////////////////////////////////////////////////
     // Launch Function
     ////////////////////////////////////////////////////////////////
+
+    template <uint32_t CDIM, bool kExtra>
+    inline void launch_bwd_splat_for_extra(
+        const dim3 grid,
+        const dim3 threads,
+        const bool global_shutter,
+        const bool perfect_pinhole,
+        const float* means,
+        const float* quats,
+        const float* scales,
+        const float* colors,
+        const float* opacities,
+        const float* backgrounds,
+        const float* bg_images,
+        const bool* masks,
+        const float* compensations,
+        const float* dilations,
+        const uint32_t C,
+        const uint32_t N,
+        const uint32_t image_width,
+        const uint32_t image_height,
+        const uint32_t tile_size,
+        const uint32_t tile_width,
+        const uint32_t tile_height,
+        const float* viewmats0,
+        const float* viewmats1,
+        const float* Ks,
+        const CameraModelType camera_model,
+        const ShutterType rs_type,
+        const float* radial_coeffs,
+        const float* tangential_coeffs,
+        const float* thin_prism_coeffs,
+        const int32_t* tile_offsets,
+        const int32_t* flatten_ids,
+        const float* render_alphas,
+        const int32_t* last_ids,
+        const float* v_render_colors,
+        const float* v_render_alphas,
+        float* v_means,
+        float* v_quats,
+        float* v_scales,
+        float* v_colors,
+        float* v_opacities,
+        float* densification_weight,
+        float* densification_error,
+        const float* densification_error_map,
+        const void* edge_weight_map,
+        float* edge_score_out,
+        const cudaStream_t stream,
+        const TileRange tiles,
+        const ScreenFootprint& footprint,
+        const ColorVarianceRender& color_variance,
+        float* blend_peak_out,
+        const RenderGradPlanes& grad_planes,
+        const bool edge_weight_fp16,
+        const ExtraDepthBwd& extra_depth,
+        const int32_t* vis_gids) {
+        auto launch_splat = [&](auto kernel) {
+            cudaFuncSetAttribute(kernel, cudaFuncAttributePreferredSharedMemoryCarveout,
+                                 cudaSharedmemCarveoutMaxShared);
+            kernel<<<grid, threads, 0, stream>>>(
+                C, N,
+                reinterpret_cast<const vec3*>(means),
+                reinterpret_cast<const vec4*>(quats),
+                reinterpret_cast<const vec3*>(scales),
+                colors, opacities, backgrounds, bg_images, masks, compensations, dilations,
+                image_width, image_height, tile_size, tile_width, tile_height,
+                viewmats0, viewmats1, Ks, camera_model, rs_type,
+                radial_coeffs, tangential_coeffs, thin_prism_coeffs,
+                tile_offsets, flatten_ids, render_alphas, last_ids,
+                v_render_colors, v_render_alphas,
+                reinterpret_cast<vec3*>(v_means),
+                reinterpret_cast<vec4*>(v_quats),
+                reinterpret_cast<vec3*>(v_scales),
+                v_colors, v_opacities, densification_weight, densification_error, densification_error_map,
+                edge_weight_map, edge_score_out, tiles, footprint, color_variance, blend_peak_out,
+                grad_planes, edge_weight_fp16, extra_depth, vis_gids);
+            LFS_CUDA_LAUNCH_CHECK(stream, "gsplat.rasterize_to_pixels_bwd_splat");
+        };
+        const bool edges = edge_weight_map != nullptr && edge_score_out != nullptr;
+        const bool cached_rays = !perfect_pinhole && footprint.unit_rays != nullptr &&
+                                 camera_model != CameraModelType::PINHOLE;
+        auto dispatch_splat = [&]<bool kUseCv>() {
+            if (global_shutter && perfect_pinhole) {
+                if (edges)
+                    launch_splat(rasterize_to_pixels_from_world_3dgs_bwd_splat_kernel<CDIM, true, true, kUseCv, false, true, kExtra>);
+                else
+                    launch_splat(rasterize_to_pixels_from_world_3dgs_bwd_splat_kernel<CDIM, true, false, kUseCv, false, true, kExtra>);
+            } else if (cached_rays) {
+                if (global_shutter) {
+                    if (edges)
+                        launch_splat(rasterize_to_pixels_from_world_3dgs_bwd_splat_kernel<CDIM, false, true, kUseCv, true, true, kExtra>);
+                    else
+                        launch_splat(rasterize_to_pixels_from_world_3dgs_bwd_splat_kernel<CDIM, false, false, kUseCv, true, true, kExtra>);
+                } else {
+                    if (edges)
+                        launch_splat(rasterize_to_pixels_from_world_3dgs_bwd_splat_kernel<CDIM, false, true, kUseCv, true, false, kExtra>);
+                    else
+                        launch_splat(rasterize_to_pixels_from_world_3dgs_bwd_splat_kernel<CDIM, false, false, kUseCv, true, false, kExtra>);
+                }
+            } else {
+                if (edges)
+                    launch_splat(rasterize_to_pixels_from_world_3dgs_bwd_splat_kernel<CDIM, false, true, kUseCv, false, false, kExtra>);
+                else
+                    launch_splat(rasterize_to_pixels_from_world_3dgs_bwd_splat_kernel<CDIM, false, false, kUseCv, false, false, kExtra>);
+            }
+        };
+        if constexpr (CDIM >= 3) {
+            if (color_variance.enabled()) {
+                dispatch_splat.template operator()<true>();
+                return;
+            }
+        }
+        dispatch_splat.template operator()<false>();
+    }
+
+    // Defined in RasterizeToPixelsFromWorld3DGSBwdCdim4Extra.cu and ...Cdim8Extra.cu so
+    // the heavy kExtraDepth=true instantiations compile in parallel translation units.
+    void launch_bwd_splat_extra_cdim4(
+        dim3 grid, dim3 threads, bool global_shutter, bool perfect_pinhole,
+        const float* means, const float* quats, const float* scales,
+        const float* colors, const float* opacities, const float* backgrounds,
+        const float* bg_images, const bool* masks, const float* compensations,
+        const float* dilations, uint32_t C, uint32_t N,
+        uint32_t image_width, uint32_t image_height, uint32_t tile_size,
+        uint32_t tile_width, uint32_t tile_height,
+        const float* viewmats0, const float* viewmats1, const float* Ks,
+        CameraModelType camera_model, ShutterType rs_type,
+        const float* radial_coeffs, const float* tangential_coeffs, const float* thin_prism_coeffs,
+        const int32_t* tile_offsets, const int32_t* flatten_ids,
+        const float* render_alphas, const int32_t* last_ids,
+        const float* v_render_colors, const float* v_render_alphas,
+        float* v_means, float* v_quats, float* v_scales, float* v_colors, float* v_opacities,
+        float* densification_weight, float* densification_error, const float* densification_error_map,
+        const void* edge_weight_map, float* edge_score_out,
+        cudaStream_t stream, TileRange tiles, const ScreenFootprint& footprint,
+        const ColorVarianceRender& color_variance, float* blend_peak_out,
+        const RenderGradPlanes& grad_planes, bool edge_weight_fp16,
+        const ExtraDepthBwd& extra_depth, const int32_t* vis_gids);
+
+    void launch_bwd_splat_extra_cdim8(
+        dim3 grid, dim3 threads, bool global_shutter, bool perfect_pinhole,
+        const float* means, const float* quats, const float* scales,
+        const float* colors, const float* opacities, const float* backgrounds,
+        const float* bg_images, const bool* masks, const float* compensations,
+        const float* dilations, uint32_t C, uint32_t N,
+        uint32_t image_width, uint32_t image_height, uint32_t tile_size,
+        uint32_t tile_width, uint32_t tile_height,
+        const float* viewmats0, const float* viewmats1, const float* Ks,
+        CameraModelType camera_model, ShutterType rs_type,
+        const float* radial_coeffs, const float* tangential_coeffs, const float* thin_prism_coeffs,
+        const int32_t* tile_offsets, const int32_t* flatten_ids,
+        const float* render_alphas, const int32_t* last_ids,
+        const float* v_render_colors, const float* v_render_alphas,
+        float* v_means, float* v_quats, float* v_scales, float* v_colors, float* v_opacities,
+        float* densification_weight, float* densification_error, const float* densification_error_map,
+        const void* edge_weight_map, float* edge_score_out,
+        cudaStream_t stream, TileRange tiles, const ScreenFootprint& footprint,
+        const ColorVarianceRender& color_variance, float* blend_peak_out,
+        const RenderGradPlanes& grad_planes, bool edge_weight_fp16,
+        const ExtraDepthBwd& extra_depth, const int32_t* vis_gids);
 
     template <uint32_t CDIM>
     void launch_rasterize_to_pixels_from_world_3dgs_bwd_kernel(
@@ -2354,6 +2514,7 @@ namespace gsplat_lfs {
             return;
         }
 
+        const bool batched = (tiles.end != UINT32_MAX);
         const bool global_shutter = is_global_shutter_launch(rs_type, viewmats1);
         const bool perfect_pinhole = is_perfect_pinhole_launch(
             camera_model, radial_coeffs, tangential_coeffs, thin_prism_coeffs);
@@ -2409,179 +2570,168 @@ namespace gsplat_lfs {
             LFS_CUDA_LAUNCH_CHECK(stream, "gsplat.rasterize_to_pixels_bwd");
         };
 
-        auto dispatch = [&]<bool kBatched>() {
-            if constexpr (CDIM <= 8) {
-                if (use_splat_backward() && footprint.valid() && tile_size % kSplatBwdSub == 0 &&
-                    camera_model != CameraModelType::ORTHO) {
-                    const uint32_t subs = tile_size / kSplatBwdSub;
-                    const dim3 threads = {32, 1, 1};
-                    const dim3 grid = (footprint.tile_order != nullptr && C == 1 && !kBatched)
-                                          ? dim3{tile_height * tile_width * subs * subs, 1u, 1u}
-                                          : dim3{C, tile_height * subs, tile_width * subs};
-                    auto launch_splat = [&](auto kernel) {
-                        cudaFuncSetAttribute(kernel, cudaFuncAttributePreferredSharedMemoryCarveout,
-                                             cudaSharedmemCarveoutMaxShared);
-                        kernel<<<grid, threads, 0, stream>>>(
-                            C, N,
-                            reinterpret_cast<const vec3*>(means),
-                            reinterpret_cast<const vec4*>(quats),
-                            reinterpret_cast<const vec3*>(scales),
-                            colors, opacities, backgrounds, bg_images, masks, compensations, dilations,
-                            image_width, image_height, tile_size, tile_width, tile_height,
-                            viewmats0, viewmats1, Ks, camera_model, rs_type,
-                            radial_coeffs, tangential_coeffs, thin_prism_coeffs,
-                            tile_offsets, flatten_ids, render_alphas, last_ids,
-                            v_render_colors, v_render_alphas,
-                            reinterpret_cast<vec3*>(v_means),
-                            reinterpret_cast<vec4*>(v_quats),
-                            reinterpret_cast<vec3*>(v_scales),
-                            v_colors, v_opacities, densification_weight, densification_error, densification_error_map,
-                            edge_weight_map, edge_score_out, tiles, footprint, color_variance, blend_peak_out,
-                            grad_planes, edge_weight_fp16, extra_depth, vis_gids);
-                        LFS_CUDA_LAUNCH_CHECK(stream, "gsplat.rasterize_to_pixels_bwd_splat");
-                    };
-                    const bool edges = edge_weight_map != nullptr && edge_score_out != nullptr;
-                    const bool cached_rays = !perfect_pinhole && footprint.unit_rays != nullptr &&
-                                             camera_model != CameraModelType::PINHOLE;
-                    auto dispatch_splat = [&]<bool kUseCv, bool kExtra>() {
-                        if (global_shutter && perfect_pinhole) {
-                            if (edges)
-                                launch_splat(rasterize_to_pixels_from_world_3dgs_bwd_splat_kernel<CDIM, true, true, kBatched, kUseCv, false, true, kExtra>);
-                            else
-                                launch_splat(rasterize_to_pixels_from_world_3dgs_bwd_splat_kernel<CDIM, true, false, kBatched, kUseCv, false, true, kExtra>);
-                        } else if (cached_rays) {
-                            if (global_shutter) {
-                                if (edges)
-                                    launch_splat(rasterize_to_pixels_from_world_3dgs_bwd_splat_kernel<CDIM, false, true, kBatched, kUseCv, true, true, kExtra>);
-                                else
-                                    launch_splat(rasterize_to_pixels_from_world_3dgs_bwd_splat_kernel<CDIM, false, false, kBatched, kUseCv, true, true, kExtra>);
-                            } else {
-                                if (edges)
-                                    launch_splat(rasterize_to_pixels_from_world_3dgs_bwd_splat_kernel<CDIM, false, true, kBatched, kUseCv, true, false, kExtra>);
-                                else
-                                    launch_splat(rasterize_to_pixels_from_world_3dgs_bwd_splat_kernel<CDIM, false, false, kBatched, kUseCv, true, false, kExtra>);
-                            }
-                        } else {
-                            if (edges)
-                                launch_splat(rasterize_to_pixels_from_world_3dgs_bwd_splat_kernel<CDIM, false, true, kBatched, kUseCv, false, false, kExtra>);
-                            else
-                                launch_splat(rasterize_to_pixels_from_world_3dgs_bwd_splat_kernel<CDIM, false, false, kBatched, kUseCv, false, false, kExtra>);
-                        }
-                    };
-                    auto dispatch_extra = [&]<bool kUseCv>() {
-                        if constexpr (CDIM == 1 || CDIM == 4 || CDIM == 8) {
-                            if (extra_depth.enabled()) {
-                                dispatch_splat.template operator()<kUseCv, true>();
-                                return;
-                            }
-                        }
-                        dispatch_splat.template operator()<kUseCv, false>();
-                    };
-                    if constexpr (CDIM >= 3) {
-                        if (color_variance.enabled()) {
-                            dispatch_extra.template operator()<true>();
-                            return;
-                        }
-                    }
-                    dispatch_extra.template operator()<false>();
-                    return;
-                }
-            }
-            if constexpr (CDIM == 3) {
-                if (tile_size == 16 && !color_variance.enabled()) {
-                    dim3 threads = {8, 16, 1};
-                    dim3 grid = {C, tile_height, tile_width};
-                    int64_t shmem_size =
-                        int64_t(kBwdDualBatch) *
-                        (sizeof(int32_t) + sizeof(vec4) + sizeof(vec3) + sizeof(vec4) +
-                         sizeof(mat3) + sizeof(float) * CDIM);
-                    const int64_t edge_shmem_size =
-                        shmem_size + int64_t(kBwdDualBatch) * sizeof(float);
-                    if (global_shutter) {
-                        if (perfect_pinhole) {
-                            if (edge_weight_map != nullptr && edge_score_out != nullptr) {
-                                launch_args(
-                                    rasterize_to_pixels_from_world_3dgs_bwd_dual_kernel<float, true, true, true, kBatched>,
-                                    grid, threads, edge_shmem_size);
-                            } else {
-                                launch_args(
-                                    rasterize_to_pixels_from_world_3dgs_bwd_dual_kernel<float, true, true, false, kBatched>,
-                                    grid, threads, shmem_size);
-                            }
-                        } else {
-                            if (edge_weight_map != nullptr && edge_score_out != nullptr) {
-                                launch_args(
-                                    rasterize_to_pixels_from_world_3dgs_bwd_dual_kernel<float, true, false, true, kBatched>,
-                                    grid, threads, edge_shmem_size);
-                            } else {
-                                launch_args(
-                                    rasterize_to_pixels_from_world_3dgs_bwd_dual_kernel<float, true, false, false, kBatched>,
-                                    grid, threads, shmem_size);
-                            }
-                        }
+        if constexpr (CDIM <= 8) {
+            if (use_splat_backward() && footprint.valid() && tile_size % kSplatBwdSub == 0 &&
+                camera_model != CameraModelType::ORTHO) {
+                const uint32_t subs = tile_size / kSplatBwdSub;
+                const dim3 threads = {32, 1, 1};
+                const dim3 grid = (footprint.tile_order != nullptr && C == 1 && !batched)
+                                      ? dim3{tile_height * tile_width * subs * subs, 1u, 1u}
+                                      : dim3{C, tile_height * subs, tile_width * subs};
+                if constexpr (CDIM == 4) {
+                    if (extra_depth.enabled()) {
+                        launch_bwd_splat_extra_cdim4(
+                            grid, threads, global_shutter, perfect_pinhole,
+                            means, quats, scales, colors, opacities, backgrounds, bg_images, masks,
+                            compensations, dilations, C, N, image_width, image_height, tile_size,
+                            tile_width, tile_height, viewmats0, viewmats1, Ks, camera_model, rs_type,
+                            radial_coeffs, tangential_coeffs, thin_prism_coeffs, tile_offsets, flatten_ids,
+                            render_alphas, last_ids, v_render_colors, v_render_alphas,
+                            v_means, v_quats, v_scales, v_colors, v_opacities,
+                            densification_weight, densification_error, densification_error_map,
+                            edge_weight_map, edge_score_out, stream, tiles, footprint,
+                            color_variance, blend_peak_out, grad_planes, edge_weight_fp16,
+                            extra_depth, vis_gids);
                         return;
                     }
-                    if (edge_weight_map != nullptr && edge_score_out != nullptr) {
-                        launch_args(
-                            rasterize_to_pixels_from_world_3dgs_bwd_dual_kernel<float, false, false, true, kBatched>,
-                            grid, threads, edge_shmem_size);
+                } else if constexpr (CDIM == 8) {
+                    if (extra_depth.enabled()) {
+                        launch_bwd_splat_extra_cdim8(
+                            grid, threads, global_shutter, perfect_pinhole,
+                            means, quats, scales, colors, opacities, backgrounds, bg_images, masks,
+                            compensations, dilations, C, N, image_width, image_height, tile_size,
+                            tile_width, tile_height, viewmats0, viewmats1, Ks, camera_model, rs_type,
+                            radial_coeffs, tangential_coeffs, thin_prism_coeffs, tile_offsets, flatten_ids,
+                            render_alphas, last_ids, v_render_colors, v_render_alphas,
+                            v_means, v_quats, v_scales, v_colors, v_opacities,
+                            densification_weight, densification_error, densification_error_map,
+                            edge_weight_map, edge_score_out, stream, tiles, footprint,
+                            color_variance, blend_peak_out, grad_planes, edge_weight_fp16,
+                            extra_depth, vis_gids);
+                        return;
+                    }
+                } else if constexpr (CDIM == 1) {
+                    if (extra_depth.enabled()) {
+                        launch_bwd_splat_for_extra<1, true>(
+                            grid, threads, global_shutter, perfect_pinhole,
+                            means, quats, scales, colors, opacities, backgrounds, bg_images, masks,
+                            compensations, dilations, C, N, image_width, image_height, tile_size,
+                            tile_width, tile_height, viewmats0, viewmats1, Ks, camera_model, rs_type,
+                            radial_coeffs, tangential_coeffs, thin_prism_coeffs, tile_offsets, flatten_ids,
+                            render_alphas, last_ids, v_render_colors, v_render_alphas,
+                            v_means, v_quats, v_scales, v_colors, v_opacities,
+                            densification_weight, densification_error, densification_error_map,
+                            edge_weight_map, edge_score_out, stream, tiles, footprint,
+                            color_variance, blend_peak_out, grad_planes, edge_weight_fp16,
+                            extra_depth, vis_gids);
+                        return;
+                    }
+                }
+                launch_bwd_splat_for_extra<CDIM, false>(
+                    grid, threads, global_shutter, perfect_pinhole,
+                    means, quats, scales, colors, opacities, backgrounds, bg_images, masks,
+                    compensations, dilations, C, N, image_width, image_height, tile_size,
+                    tile_width, tile_height, viewmats0, viewmats1, Ks, camera_model, rs_type,
+                    radial_coeffs, tangential_coeffs, thin_prism_coeffs, tile_offsets, flatten_ids,
+                    render_alphas, last_ids, v_render_colors, v_render_alphas,
+                    v_means, v_quats, v_scales, v_colors, v_opacities,
+                    densification_weight, densification_error, densification_error_map,
+                    edge_weight_map, edge_score_out, stream, tiles, footprint,
+                    color_variance, blend_peak_out, grad_planes, edge_weight_fp16,
+                    extra_depth, vis_gids);
+                return;
+            }
+        }
+        if constexpr (CDIM == 3) {
+            if (tile_size == 16 && !color_variance.enabled()) {
+                dim3 threads = {8, 16, 1};
+                dim3 grid = {C, tile_height, tile_width};
+                int64_t shmem_size =
+                    int64_t(kBwdDualBatch) *
+                    (sizeof(int32_t) + sizeof(vec4) + sizeof(vec3) + sizeof(vec4) +
+                     sizeof(mat3) + sizeof(float) * CDIM);
+                const int64_t edge_shmem_size =
+                    shmem_size + int64_t(kBwdDualBatch) * sizeof(float);
+                if (global_shutter) {
+                    if (perfect_pinhole) {
+                        if (edge_weight_map != nullptr && edge_score_out != nullptr) {
+                            launch_args(
+                                rasterize_to_pixels_from_world_3dgs_bwd_dual_kernel<float, true, true, true>,
+                                grid, threads, edge_shmem_size);
+                        } else {
+                            launch_args(
+                                rasterize_to_pixels_from_world_3dgs_bwd_dual_kernel<float, true, true, false>,
+                                grid, threads, shmem_size);
+                        }
                     } else {
-                        launch_args(
-                            rasterize_to_pixels_from_world_3dgs_bwd_dual_kernel<float, false, false, false, kBatched>,
-                            grid, threads, shmem_size);
+                        if (edge_weight_map != nullptr && edge_score_out != nullptr) {
+                            launch_args(
+                                rasterize_to_pixels_from_world_3dgs_bwd_dual_kernel<float, true, false, true>,
+                                grid, threads, edge_shmem_size);
+                        } else {
+                            launch_args(
+                                rasterize_to_pixels_from_world_3dgs_bwd_dual_kernel<float, true, false, false>,
+                                grid, threads, shmem_size);
+                        }
                     }
                     return;
                 }
+                if (edge_weight_map != nullptr && edge_score_out != nullptr) {
+                    launch_args(
+                        rasterize_to_pixels_from_world_3dgs_bwd_dual_kernel<float, false, false, true>,
+                        grid, threads, edge_shmem_size);
+                } else {
+                    launch_args(
+                        rasterize_to_pixels_from_world_3dgs_bwd_dual_kernel<float, false, false, false>,
+                        grid, threads, shmem_size);
+                }
+                return;
             }
+        }
 
-            dim3 threads = {tile_size, tile_size, 1};
-            dim3 grid = {C, tile_height, tile_width};
-            int64_t shmem_size =
-                tile_size * tile_size *
-                (sizeof(int32_t) + sizeof(vec4) + sizeof(vec3) + sizeof(vec4) +
-                 sizeof(mat3) + sizeof(float) * CDIM);
-            if constexpr (CDIM == 3) {
-                constexpr int64_t kOccCapBytes = 49152;
-                if (shmem_size < kOccCapBytes) {
-                    shmem_size = kOccCapBytes;
+        dim3 threads = {tile_size, tile_size, 1};
+        dim3 grid = {C, tile_height, tile_width};
+        int64_t shmem_size =
+            tile_size * tile_size *
+            (sizeof(int32_t) + sizeof(vec4) + sizeof(vec3) + sizeof(vec4) +
+             sizeof(mat3) + sizeof(float) * CDIM);
+        if constexpr (CDIM == 3) {
+            constexpr int64_t kOccCapBytes = 49152;
+            if (shmem_size < kOccCapBytes) {
+                shmem_size = kOccCapBytes;
+            }
+        }
+        const int64_t edge_shmem_size = shmem_size + tile_size * tile_size * sizeof(float);
+        if constexpr (CDIM == 3) {
+            if (global_shutter && perfect_pinhole) {
+                if (edge_weight_map != nullptr && edge_score_out != nullptr) {
+                    launch_args(
+                        rasterize_to_pixels_from_world_3dgs_bwd_kernel<CDIM, float, true, true>,
+                        grid, threads, edge_shmem_size);
+                } else {
+                    launch_args(
+                        rasterize_to_pixels_from_world_3dgs_bwd_kernel<CDIM, float, true, false>,
+                        grid, threads, shmem_size);
                 }
+                return;
             }
-            const int64_t edge_shmem_size = shmem_size + tile_size * tile_size * sizeof(float);
-            if constexpr (CDIM == 3) {
-                if (global_shutter && perfect_pinhole) {
-                    if (edge_weight_map != nullptr && edge_score_out != nullptr) {
-                        launch_args(
-                            rasterize_to_pixels_from_world_3dgs_bwd_kernel<CDIM, float, true, true, kBatched>,
-                            grid, threads, edge_shmem_size);
-                    } else {
-                        launch_args(
-                            rasterize_to_pixels_from_world_3dgs_bwd_kernel<CDIM, float, true, false, kBatched>,
-                            grid, threads, shmem_size);
-                    }
-                    return;
-                }
-            }
-            if (edge_weight_map != nullptr && edge_score_out != nullptr) {
-                launch_args(
-                    rasterize_to_pixels_from_world_3dgs_bwd_kernel<CDIM, float, false, true, kBatched>,
-                    grid, threads, edge_shmem_size);
-            } else {
-                launch_args(
-                    rasterize_to_pixels_from_world_3dgs_bwd_kernel<CDIM, float, false, false, kBatched>,
-                    grid, threads, shmem_size);
-            }
-        };
-        if (tiles.end == UINT32_MAX)
-            dispatch.template operator()<false>();
-        else
-            dispatch.template operator()<true>();
+        }
+        if (edge_weight_map != nullptr && edge_score_out != nullptr) {
+            launch_args(
+                rasterize_to_pixels_from_world_3dgs_bwd_kernel<CDIM, float, false, true>,
+                grid, threads, edge_shmem_size);
+        } else {
+            launch_args(
+                rasterize_to_pixels_from_world_3dgs_bwd_kernel<CDIM, float, false, false>,
+                grid, threads, shmem_size);
+        }
     }
 
     ////////////////////////////////////////////////////////////////
-    // Explicit Instantiations
+    // Explicit Instantiation Macro (used by per-CDIM .cu units)
     ////////////////////////////////////////////////////////////////
 
-#define __INS__(CDIM)                                                          \
+#define GSPLAT_INSTANTIATE_RASTERIZE_BWD(CDIM)                                 \
     template void launch_rasterize_to_pixels_from_world_3dgs_bwd_kernel<CDIM>( \
         const float* means,                                                    \
         const float* quats,                                                    \
@@ -2632,26 +2782,5 @@ namespace gsplat_lfs {
         bool edge_weight_fp16,                                                 \
         const ExtraDepthBwd& extra_depth,                                      \
         const int32_t* vis_gids);
-
-    __INS__(1)
-    __INS__(2)
-    __INS__(3)
-    __INS__(4)
-    __INS__(5)
-    __INS__(8)
-    __INS__(9)
-    __INS__(16)
-    __INS__(17)
-    __INS__(32)
-    __INS__(33)
-    __INS__(64)
-    __INS__(65)
-    __INS__(128)
-    __INS__(129)
-    __INS__(256)
-    __INS__(257)
-    __INS__(512)
-    __INS__(513)
-#undef __INS__
 
 } // namespace gsplat_lfs

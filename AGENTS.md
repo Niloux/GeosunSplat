@@ -25,31 +25,28 @@ Internal C++ namespaces (`lfs::*`), export macros (`LFS_CORE_API`, etc.), and `s
 
 ## Build & Smoke Verification (Windows)
 
-On Chinese Windows systems, initialize MSVC and switch the console code page to UTF-8 (`chcp 65001`) with compiler cache disabled so Ninja tracks `/showIncludes` header dependencies properly.
+On Chinese Windows systems, initialize MSVC and switch the console code page to UTF-8 (`chcp 65001`). Both presets disable compiler caching (`ENABLE_COMPILER_CACHE=OFF`) so Ninja tracks `/showIncludes` header dependencies reliably.
 
-- **Build GUI + run smoke test (`windows-release`)**:
+- **Build GUI + Headless + Tests (`windows-release`, unified daily dev directory)**:
   ```cmd
   scripts\build-windows-release.cmd
+  scripts\build-windows-release.cmd test
   ```
   Or manually inside an MSVC x64 UTF-8 (`chcp 65001`) shell:
   ```cmd
-  cmake --preset windows-release -DENABLE_COMPILER_CACHE=OFF
-  cmake --build build-windows-release --target GeosunSplat
+  cmake --preset windows-release
+  cmake --build build-windows-release --target GeosunSplat geosunsplat_tests
   build-windows-release\GeosunSplat.exe --version
   build-windows-release\GeosunSplat.exe --headless --help
+  ctest --test-dir build-windows-release --output-on-failure
   ```
 
-- **Build Headless (`windows-headless`)**:
+- **Build & Package OEM Delivery Trainer (`windows-delivery`, multi-SM `gs_train.exe`)**:
   ```cmd
-  cmake --preset windows-headless -DENABLE_COMPILER_CACHE=OFF
-  cmake --build build-windows-headless --target GeosunSplat
-  build-windows-headless\GeosunSplat.exe --version
-  build-windows-headless\GeosunSplat.exe --headless --help
+  scripts\package-windows-trainer.cmd
   ```
-
-- **Build & Run Tests**:
+  Or build only:
   ```cmd
-  cmake --preset windows-headless -B build-tests -DGSPLAT_BUILD_TESTS=ON -DENABLE_COMPILER_CACHE=OFF
-  cmake --build build-tests --target geosunsplat_tests
-  ctest --test-dir build-tests --output-on-failure
+  cmake --preset windows-delivery
+  cmake --build build-windows-delivery --target GeosunSplat
   ```

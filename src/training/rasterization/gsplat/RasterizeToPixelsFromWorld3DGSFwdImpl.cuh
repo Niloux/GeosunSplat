@@ -2,6 +2,8 @@
  *
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
+#pragma once
+
 #include <cooperative_groups.h>
 #include <cstdlib>
 #include <cuda_runtime.h>
@@ -21,7 +23,7 @@ namespace gsplat_lfs {
     ////////////////////////////////////////////////////////////////
 
     // kMipFilter is a template parameter so the unfiltered kernel compiles exactly as before.
-    template <uint32_t CDIM, typename scalar_t, bool kPerfectPinhole, bool kBatched, bool kMipFilter, bool kRingMode = false>
+    template <uint32_t CDIM, typename scalar_t, bool kPerfectPinhole, bool kMipFilter, bool kRingMode = false>
     __global__ void rasterize_to_pixels_from_world_3dgs_fwd_kernel(
         const uint32_t C,
         const uint32_t N,
@@ -72,9 +74,9 @@ namespace gsplat_lfs {
         int32_t cid = block.group_index().x;
         int32_t tile_id =
             block.group_index().y * tile_width + block.group_index().z;
-        if constexpr (kBatched) {
-            if (tile_id < tiles.begin || tile_id >= tiles.end)
-                return;
+        if (tiles.end != UINT32_MAX &&
+            (static_cast<uint32_t>(tile_id) < tiles.begin || static_cast<uint32_t>(tile_id) >= tiles.end)) {
+            return;
         }
         uint32_t i = block.group_index().y * tile_size + block.thread_index().y;
         uint32_t j = block.group_index().z * tile_size + block.thread_index().x;
@@ -365,11 +367,11 @@ namespace gsplat_lfs {
     // the pair's sub-tile mask from its key when the intersector wrote one, else it
     // runs the per-splat backward's cull directly; both give the same answer, and
     // last_ids still index the tile's list, so the backward replays the same splats.
-    constexpr uint32_t kMicroSub = kCullSubTile;
-    constexpr uint32_t kMicroThreads = kMicroSub * kMicroSub;
-    constexpr uint32_t kMicroStage = kMicroThreads + kMicroThreads / 2;
+    inline constexpr uint32_t kMicroSub = kCullSubTile;
+    inline constexpr uint32_t kMicroThreads = kMicroSub * kMicroSub;
+    inline constexpr uint32_t kMicroStage = kMicroThreads + kMicroThreads / 2;
 
-    bool use_micro_forward() {
+    inline bool use_micro_forward() {
         static const bool enabled = [] {
             const char* value = std::getenv("GSPLAT_GUT_MICRO_FWD");
             return value == nullptr || value[0] != '0';
@@ -625,7 +627,7 @@ namespace gsplat_lfs {
             median_deltas_out[pix_id] = 0.0f;
     }
 
-    template <uint32_t CDIM, bool kPerfectPinhole, bool kBatched, bool kMipFilter, bool kCachedRays = false,
+    template <uint32_t CDIM, bool kPerfectPinhole, bool kMipFilter, bool kCachedRays = false,
               bool kGlobalShutter = false>
     __global__ void __launch_bounds__(kMicroThreads) rasterize_to_pixels_from_world_3dgs_fwd_micro_kernel(
         const uint32_t C,
@@ -683,9 +685,8 @@ namespace gsplat_lfs {
         if (tile_is_split != nullptr && tile_is_split[tile_id] != 0u) {
             return;
         }
-        if constexpr (kBatched) {
-            if (tile_id < tiles.begin || tile_id >= tiles.end)
-                return;
+        if (tiles.end != UINT32_MAX && (tile_id < tiles.begin || tile_id >= tiles.end)) {
+            return;
         }
         const uint32_t tr = threadIdx.x;
         const uint32_t lane = tr & 31u;
@@ -897,10 +898,10 @@ namespace gsplat_lfs {
     // only the single cutoff/median boundary chunk when needed for bit-exactness.
     // =========================================================================
 
-    constexpr uint32_t kSplitKThreshold = 4096u;
-    constexpr uint32_t kSplitKChunkSize = 2048u;
-    constexpr uint32_t kSplitKMaxChunksPerTile = 64u;
-    constexpr uint32_t kSplitKSubs = 4u; // (16 / 8) * (16 / 8)
+    inline constexpr uint32_t kSplitKThreshold = 4096u;
+    inline constexpr uint32_t kSplitKChunkSize = 2048u;
+    inline constexpr uint32_t kSplitKMaxChunksPerTile = 64u;
+    inline constexpr uint32_t kSplitKSubs = 4u; // (16 / 8) * (16 / 8)
 
     struct SplitKHeavyTile {
         int32_t tile_id;
@@ -1003,97 +1004,16 @@ namespace gsplat_lfs {
         return false;
     }
 
-    __global__ void classify_splitk_tiles_kernel(
-        const uint32_t n_tiles,
-        const int32_t* __restrict__ tile_offsets,
-        const int32_t* __restrict__ tile_order,
-        const bool* __restrict__ masks,
-        const uint32_t* __restrict__ tile_sub_masks,
-        SplitKLayout layout) {
-        __shared__ int32_t s_tile_id[256];
-        __shared__ int32_t s_start[256];
-        __shared__ int32_t s_end[256];
-        __shared__ uint8_t s_heavy[256];
-        __shared__ uint32_t s_total_chunks;
-        __shared__ uint32_t s_heavy_count;
-        __shared__ uint32_t s_stop;
-
-        const uint32_t t = threadIdx.x;
-        if (t == 0u) {
-            s_total_chunks = 0u;
-            s_heavy_count = 0u;
-            s_stop = 0u;
-        }
-        __syncthreads();
-
-        for (uint32_t base = 0; base < n_tiles; base += 256u) {
-            const uint32_t rank = base + t;
-            uint8_t heavy = 0u;
-            int32_t tid = 0;
-            int32_t r0 = 0;
-            int32_t r1 = 0;
-            if (rank < n_tiles) {
-                tid = (tile_order != nullptr) ? tile_order[rank] : static_cast<int32_t>(rank);
-                r0 = tile_offsets[tid];
-                r1 = tile_offsets[tid + 1];
-                const int32_t cnt = r1 - r0;
-                const bool live_tile =
-                    (masks == nullptr || masks[tid]) &&
-                    (tile_sub_masks == nullptr || tile_sub_masks[tid] != 0u);
-                if (live_tile && cnt > static_cast<int32_t>(kSplitKThreshold)) {
-                    heavy = 1u;
-                }
-            }
-            s_tile_id[t] = tid;
-            s_start[t] = r0;
-            s_end[t] = r1;
-            s_heavy[t] = heavy;
-            if (!__syncthreads_or(heavy != 0u)) {
-                if (tile_order != nullptr)
-                    break;
-                continue;
-            }
-            if (t == 0u) {
-                const uint32_t limit = min(256u, n_tiles - base);
-                for (uint32_t k = 0u; k < limit; ++k) {
-                    if (!s_heavy[k])
-                        continue;
-                    if (s_heavy_count >= layout.max_heavy) {
-                        s_stop = 1u;
-                        break;
-                    }
-                    const int32_t cnt = s_end[k] - s_start[k];
-                    const uint32_t K = min(
-                        kSplitKMaxChunksPerTile,
-                        (static_cast<uint32_t>(cnt) + kSplitKChunkSize - 1u) / kSplitKChunkSize);
-                    if (K < 2u)
-                        continue;
-                    if (s_total_chunks + K > layout.max_chunks) {
-                        continue;
-                    }
-                    const uint32_t hi = s_heavy_count++;
-                    const uint32_t cb = s_total_chunks;
-                    const int32_t stride = (cnt + static_cast<int32_t>(K) - 1) / static_cast<int32_t>(K);
-                    layout.heavy_tiles[hi] = SplitKHeavyTile{
-                        s_tile_id[k], s_start[k], s_end[k],
-                        static_cast<int32_t>(cb), static_cast<int32_t>(K), stride};
-                    layout.tile_is_split[s_tile_id[k]] = 1u;
-                    for (uint32_t c = 0u; c < K; ++c) {
-                        layout.work_items[cb + c] = SplitKWorkItem{
-                            static_cast<int32_t>(hi), static_cast<int32_t>(c)};
-                    }
-                    s_total_chunks += K;
-                }
-            }
-            __syncthreads();
-            if (s_stop != 0u)
-                break;
-        }
-        if (t == 0u) {
-            layout.d_counts[0] = s_total_chunks;
-            layout.d_counts[1] = s_heavy_count;
-        }
-    }
+    // Defined once in RasterizeToPixelsFromWorld3DGSFwdCdim3.cu to avoid duplicate
+    // non-template __global__ symbols across per-CDIM translation units.
+    void launch_classify_splitk_tiles(
+        uint32_t n_tiles,
+        const int32_t* tile_offsets,
+        const int32_t* tile_order,
+        const bool* masks,
+        const uint32_t* tile_sub_masks,
+        SplitKLayout layout,
+        cudaStream_t stream);
 
     template <uint32_t CDIM, bool kPerfectPinhole, bool kMipFilter, bool kCachedRays, bool kGlobalShutter>
     __global__ void __launch_bounds__(kMicroThreads) rasterize_splitk_map_kernel(
@@ -1749,20 +1669,21 @@ namespace gsplat_lfs {
             LFS_CUDA_LAUNCH_CHECK(stream, "gsplat.rasterize_to_pixels_fwd");
         };
 
-        auto dispatch = [&]<bool kBatched, bool kMipFilter>() {
+        const bool batched = (tiles.end != UINT32_MAX);
+        auto dispatch = [&]<bool kMipFilter>() {
             [[maybe_unused]] const bool ring_mode = (CDIM == 3 && ring_width > 0.0f);
             if constexpr (CDIM <= 8) {
                 if (!ring_mode && use_micro_forward() && footprint.valid() && tile_size % kMicroSub == 0) {
                     const uint32_t subs = tile_size / kMicroSub;
                     const dim3 micro_grid =
-                        (footprint.tile_order != nullptr && C == 1 && !kBatched)
+                        (footprint.tile_order != nullptr && C == 1 && !batched)
                             ? dim3{tile_height * tile_width * subs * subs, 1u, 1u}
                             : dim3{C, tile_height * subs, tile_width * subs};
                     [[maybe_unused]] const uint32_t n_tiles = tile_height * tile_width;
                     SplitKLayout splitk_layout{};
                     const bool use_splitk = [&]() {
                         if constexpr (CDIM == 3 || CDIM == 4 || CDIM == 8) {
-                            return C == 1 && !kBatched && tile_size == 16u &&
+                            return C == 1 && !batched && tile_size == 16u &&
                                    footprint.splitk_scratch != nullptr &&
                                    build_splitk_layout(footprint.splitk_scratch, footprint.splitk_scratch_bytes,
                                                        n_tiles, CDIM, splitk_layout);
@@ -1778,10 +1699,9 @@ namespace gsplat_lfs {
                             LFS_CUDA_CHECK_MSG(
                                 cudaMemsetAsync(splitk_layout.tile_is_split, 0, n_tiles * sizeof(uint8_t), stream),
                                 "gsplat.splitk_zero_flags");
-                            classify_splitk_tiles_kernel<<<1, 256, 0, stream>>>(
+                            launch_classify_splitk_tiles(
                                 n_tiles, tile_offsets, footprint.tile_order, masks,
-                                footprint.tile_sub_masks, splitk_layout);
-                            LFS_CUDA_LAUNCH_CHECK(stream, "gsplat.classify_splitk_tiles");
+                                footprint.tile_sub_masks, splitk_layout, stream);
                         }
                     }
 
@@ -1839,19 +1759,19 @@ namespace gsplat_lfs {
                     };
                     if (global_shutter && perfect_pinhole) {
                         launch_splitk.template operator()<true, false, true>();
-                        launch_micro(rasterize_to_pixels_from_world_3dgs_fwd_micro_kernel<CDIM, true, kBatched, kMipFilter, false, true>);
+                        launch_micro(rasterize_to_pixels_from_world_3dgs_fwd_micro_kernel<CDIM, true, kMipFilter, false, true>);
                     } else if (!perfect_pinhole && footprint.unit_rays != nullptr &&
                                camera_model != CameraModelType::PINHOLE && camera_model != CameraModelType::ORTHO) {
                         if (global_shutter) {
                             launch_splitk.template operator()<false, true, true>();
-                            launch_micro(rasterize_to_pixels_from_world_3dgs_fwd_micro_kernel<CDIM, false, kBatched, kMipFilter, true, true>);
+                            launch_micro(rasterize_to_pixels_from_world_3dgs_fwd_micro_kernel<CDIM, false, kMipFilter, true, true>);
                         } else {
                             launch_splitk.template operator()<false, true, false>();
-                            launch_micro(rasterize_to_pixels_from_world_3dgs_fwd_micro_kernel<CDIM, false, kBatched, kMipFilter, true, false>);
+                            launch_micro(rasterize_to_pixels_from_world_3dgs_fwd_micro_kernel<CDIM, false, kMipFilter, true, false>);
                         }
                     } else {
                         launch_splitk.template operator()<false, false, false>();
-                        launch_micro(rasterize_to_pixels_from_world_3dgs_fwd_micro_kernel<CDIM, false, kBatched, kMipFilter, false, false>);
+                        launch_micro(rasterize_to_pixels_from_world_3dgs_fwd_micro_kernel<CDIM, false, kMipFilter, false, false>);
                     }
                     return;
                 }
@@ -1859,36 +1779,30 @@ namespace gsplat_lfs {
             if constexpr (CDIM == 3) {
                 if (ring_mode) {
                     if (global_shutter && perfect_pinhole) {
-                        launch(rasterize_to_pixels_from_world_3dgs_fwd_kernel<CDIM, float, true, kBatched, kMipFilter, true>);
+                        launch(rasterize_to_pixels_from_world_3dgs_fwd_kernel<CDIM, float, true, kMipFilter, true>);
                     } else {
-                        launch(rasterize_to_pixels_from_world_3dgs_fwd_kernel<CDIM, float, false, kBatched, kMipFilter, true>);
+                        launch(rasterize_to_pixels_from_world_3dgs_fwd_kernel<CDIM, float, false, kMipFilter, true>);
                     }
                     return;
                 }
                 if (global_shutter && perfect_pinhole) {
-                    launch(rasterize_to_pixels_from_world_3dgs_fwd_kernel<CDIM, float, true, kBatched, kMipFilter, false>);
+                    launch(rasterize_to_pixels_from_world_3dgs_fwd_kernel<CDIM, float, true, kMipFilter, false>);
                     return;
                 }
             }
-            launch(rasterize_to_pixels_from_world_3dgs_fwd_kernel<CDIM, float, false, kBatched, kMipFilter, false>);
-        };
-        auto dispatch_batched = [&]<bool kMipFilter>() {
-            if (tiles.end == UINT32_MAX)
-                dispatch.template operator()<false, kMipFilter>();
-            else
-                dispatch.template operator()<true, kMipFilter>();
+            launch(rasterize_to_pixels_from_world_3dgs_fwd_kernel<CDIM, float, false, kMipFilter, false>);
         };
         if (dilations != nullptr)
-            dispatch_batched.template operator()<true>();
+            dispatch.template operator()<true>();
         else
-            dispatch_batched.template operator()<false>();
+            dispatch.template operator()<false>();
     }
 
     ////////////////////////////////////////////////////////////////
-    // Explicit Instantiations
+    // Explicit Instantiation Macro (used by per-CDIM .cu units)
     ////////////////////////////////////////////////////////////////
 
-#define __INS__(CDIM)                                                          \
+#define GSPLAT_INSTANTIATE_RASTERIZE_FWD(CDIM)                                 \
     template void launch_rasterize_to_pixels_from_world_3dgs_fwd_kernel<CDIM>( \
         const float* means,                                                    \
         const float* quats,                                                    \
@@ -1927,26 +1841,5 @@ namespace gsplat_lfs {
         float* median_deltas,                                                  \
         const int32_t* vis_gids,                                               \
         float ring_width);
-
-    __INS__(1)
-    __INS__(2)
-    __INS__(3)
-    __INS__(4)
-    __INS__(5)
-    __INS__(8)
-    __INS__(9)
-    __INS__(16)
-    __INS__(17)
-    __INS__(32)
-    __INS__(33)
-    __INS__(64)
-    __INS__(65)
-    __INS__(128)
-    __INS__(129)
-    __INS__(256)
-    __INS__(257)
-    __INS__(512)
-    __INS__(513)
-#undef __INS__
 
 } // namespace gsplat_lfs

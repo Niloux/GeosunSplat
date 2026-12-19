@@ -2,11 +2,8 @@
 #
 # SPDX-License-Identifier: GPL-3.0-or-later
 
-# Add shared Adam CUDA kernels
+# Add shared Adam CUDA kernels (gsplat_raster_backend is added earlier in root CMakeLists.txt)
 add_subdirectory(optimizer/cuda)
-
-# Add LibTorch-free gsplat backend
-add_subdirectory(rasterization/gsplat)
 
 # LibTorch-free CUDA kernels
 set(GSPLAT_TRAINING_KERNEL_SOURCES

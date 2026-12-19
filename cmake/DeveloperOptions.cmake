@@ -16,7 +16,7 @@ option(GSPLAT_ENABLE_CUDA_DEVICE_DEBUG
     ${_gsplat_cuda_device_debug_default})
 option(GSPLAT_ENABLE_CUDA_FAILURE_INJECTION
     "Compile the CUDA allocation-failure injection API used by tests"
-    ${GSPLAT_BUILD_TESTS})
+    OFF)
 option(GSPLAT_ENABLE_ALLOCATION_PROFILING
     "Compile tensor allocation stack profiling"
     OFF)

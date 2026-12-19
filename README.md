@@ -29,26 +29,21 @@ Session and crash logs never write to `%USERPROFILE%/.lichtfeld` or `%LOCALAPPDA
 
 ## Building (Windows)
 
-Initialize an MSVC x64 UTF-8 environment (`chcp 65001`) with `VCPKG_ROOT` set and compiler caching disabled (`-DENABLE_COMPILER_CACHE=OFF` so Ninja tracks `/showIncludes` header dependencies reliably):
+Initialize an MSVC x64 UTF-8 environment (`chcp 65001`) with `VCPKG_ROOT` set. Both Windows presets disable compiler caching (`ENABLE_COMPILER_CACHE=OFF`) so Ninja tracks `/showIncludes` header dependencies reliably:
 
 ```cmd
 :: Build GUI + headless executable (build-windows-release\GeosunSplat.exe)
 scripts\build-windows-release.cmd
 
-:: Build headless-only preset (build-windows-headless\GeosunSplat.exe)
-cmake --preset windows-headless -DENABLE_COMPILER_CACHE=OFF
-cmake --build build-windows-headless --target GeosunSplat
-
-:: Build and run CTest suite
-cmake --preset windows-headless -B build-tests -DGSPLAT_BUILD_TESTS=ON -DENABLE_COMPILER_CACHE=OFF
-cmake --build build-tests --target geosunsplat_tests
-ctest --test-dir build-tests --output-on-failure
+:: Build and run CTest suite in the same build directory (reusing all objects)
+scripts\build-windows-release.cmd test
 ```
 
-### Packaging Headless Trainer
+### Packaging OEM Delivery Trainer (`windows-delivery`)
 
 ```cmd
-scripts\package-windows-trainer.cmd [geosunpre-revision] [output-dir]
+:: Build multi-SM gs_train.exe (SM 80+ PTX + SASS 86/89/120) and create zip + sha256
+scripts\package-windows-trainer.cmd [output-dir]
 ```
 
 ## License & Attribution

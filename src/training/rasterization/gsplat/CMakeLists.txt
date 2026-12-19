@@ -24,13 +24,21 @@ set(GSPLAT_SOURCES
         Relocation.cpp
         SphericalHarmonics.cpp
 
-        # CUDA files
-        GeometryFeatures.cu
-        IntersectTile.cu
+        # CUDA files (heavy Bwd/Fwd kernels split per-CDIM for parallel nvcc compilation)
+        RasterizeToPixelsFromWorld3DGSBwdCdim8.cu
+        RasterizeToPixelsFromWorld3DGSBwdCdim8Extra.cu
+        RasterizeToPixelsFromWorld3DGSBwdCdim4.cu
+        RasterizeToPixelsFromWorld3DGSBwdCdim4Extra.cu
+        RasterizeToPixelsFromWorld3DGSBwdCdim3.cu
+        RasterizeToPixelsFromWorld3DGSBwdCdim1.cu
+        RasterizeToPixelsFromWorld3DGSFwdCdim8.cu
+        RasterizeToPixelsFromWorld3DGSFwdCdim4.cu
+        RasterizeToPixelsFromWorld3DGSFwdCdim3.cu
+        RasterizeToPixelsFromWorld3DGSFwdCdim1.cu
         ProjectionUT3DGSFused.cu
+        IntersectTile.cu
+        GeometryFeatures.cu
         QuatToRotmatCUDA.cu
-        RasterizeToPixelsFromWorld3DGSBwd.cu
-        RasterizeToPixelsFromWorld3DGSFwd.cu
         PopScores.cu
         RelocationCUDA.cu
         SphericalBetaCUDA.cu
