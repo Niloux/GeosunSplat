@@ -10,6 +10,7 @@
 
 #include "Cameras.cuh"
 #include "Common.h"
+#include "Ops.h"
 #include "Projection.h"
 #include "Utils.cuh"
 
@@ -90,7 +91,7 @@ namespace gsplat_lfs {
         using Type = ThinPrismFisheyeCameraModel<>;
     };
 
-    template <typename scalar_t, UtCameraTag kCamTag, bool kRollingShutter, bool kCullOnly>
+    template <typename scalar_t, UtCameraTag kCamTag, bool kRollingShutter, bool kCullOnly, bool kCompact = false>
     __global__ void projection_ut_3dgs_fused_kernel(
         const uint32_t C,
         const uint32_t N,
@@ -123,11 +124,15 @@ namespace gsplat_lfs {
         scalar_t* __restrict__ depths,        // [C, N] or [count]
         scalar_t* __restrict__ conics,        // [C, N, 3] or [count, 3]
         scalar_t* __restrict__ compensations, // [C, N] or [count] optional
-        scalar_t* __restrict__ dilations      // [C, N] or [count] optional: mip filter on, world variance added to s^2
+        scalar_t* __restrict__ dilations,     // [C, N] or [count] optional: mip filter on, world variance added to s^2
+        const uint32_t max_vis_cap = 0u,
+        int32_t* __restrict__ vis_gids_out = nullptr,
+        VisibleSplat* __restrict__ visible_splats_out = nullptr,
+        uint32_t* __restrict__ d_nnz_out = nullptr
     ) {
         using CameraModelT = typename UtCameraModelSelector<kCamTag>::Type;
 
-        const uint32_t cid = (vis_gids != nullptr) ? 0u : blockIdx.y;
+        const uint32_t cid = (kCompact || vis_gids != nullptr) ? 0u : blockIdx.y;
         const uint32_t out_idx = blockIdx.x * blockDim.x + threadIdx.x;
 
         __shared__ alignas(RollingShutterParameters) unsigned char s_rs_storage[sizeof(RollingShutterParameters)];
@@ -136,6 +141,8 @@ namespace gsplat_lfs {
         __shared__ float s_tile_offset_x;
         __shared__ float s_tile_offset_y;
         __shared__ float s_fisheye_min_cos;
+        __shared__ float3 s_cam_o;
+        __shared__ bool s_use_global_gro;
 
         if (threadIdx.x == 0) {
             const float* const vm0 = viewmats0 + cid * 16;
@@ -213,16 +220,31 @@ namespace gsplat_lfs {
             } else {
                 s_fisheye_min_cos = -2.0f;
             }
+            if constexpr (kCompact) {
+                if (!kRollingShutter && rs_type == ShutterType::GLOBAL && viewmats1 == nullptr) {
+                    const mat3 R_inv = glm::mat3_cast(glm::inverse(mid_pose.q));
+                    const vec3 org = -(R_inv * mid_pose.t);
+                    s_cam_o = make_float3(org.x, org.y, org.z);
+                    s_use_global_gro = true;
+                } else {
+                    s_cam_o = make_float3(0.f, 0.f, 0.f);
+                    s_use_global_gro = false;
+                }
+            }
         }
         __syncthreads();
 
-        if (out_idx >= count) {
-            return;
+        if constexpr (!kCompact) {
+            if (out_idx >= count) {
+                return;
+            }
         }
-        const uint32_t gid = (vis_gids != nullptr) ? static_cast<uint32_t>(vis_gids[out_idx]) : out_idx;
-        const uint32_t idx = (vis_gids != nullptr) ? out_idx : (cid * N + gid);
+        const uint32_t gid = (!kCompact && vis_gids != nullptr) ? static_cast<uint32_t>(vis_gids[out_idx]) : out_idx;
+        const uint32_t idx = (!kCompact && vis_gids != nullptr) ? out_idx : (cid * N + gid);
         auto write_culled = [&]() {
-            if constexpr (kCullOnly) {
+            if constexpr (kCompact) {
+                return;
+            } else if constexpr (kCullOnly) {
                 vis_mask[idx] = 0u;
             } else {
                 radii[idx * 2] = 0;
@@ -230,34 +252,29 @@ namespace gsplat_lfs {
             }
         };
 
-        // Mip compensation is always <= 1, so raw opacity below ALPHA_THRESHOLD can never survive.
-        if (opacities != nullptr && activated_opacity(opacities[gid]) < ALPHA_THRESHOLD) {
-            write_culled();
-            return;
-        }
-
         const auto& rs_params = *reinterpret_cast<const RollingShutterParameters*>(s_rs_storage);
         const auto& shutter_pose = *reinterpret_cast<const ShutterPose*>(s_pose_storage);
         const auto& camera_model = *reinterpret_cast<const CameraModelT*>(s_cam_storage);
 
-        // transform Gaussian center to camera space before loading quats/scales
-        const glm::fvec3 mean = glm::make_vec3(means + gid * 3);
-        const vec3 mean_c = glm::rotate(shutter_pose.q, mean) + shutter_pose.t;
         constexpr bool kIsPinhole =
             (kCamTag == UtCameraTag::PERFECT_PINHOLE || kCamTag == UtCameraTag::OPENCV_PINHOLE);
         constexpr bool kIsFisheye =
             (kCamTag == UtCameraTag::FISHEYE || kCamTag == UtCameraTag::THIN_PRISM_FISHEYE);
-        const float cull_depth = kIsPinhole ? mean_c.z : glm::length(mean_c);
-        if (cull_depth < near_plane || cull_depth > far_plane) {
-            write_culled();
-            return;
-        }
 
-        typename CameraModelT::ImagePointReturn p0_proj{{0.f, 0.f}, false};
-        float mean_relative_time = 0.f;
+        glm::fvec3 mean{0.f};
+        vec3 mean_c{0.f};
+        float cull_depth = 0.f;
         glm::fvec3 scale{0.f};
         glm::fquat quat{1.f, 0.f, 0.f, 0.f};
-        ImageGaussianReturn image_gaussian_return{{0.f, 0.f}, glm::fmat2{0.f}, false};
+        glm::fvec2 mean2d{0.f};
+        float sigma2 = 0.f;
+        float compensation = 1.f;
+        float foot_xx = 0.f;
+        float foot_xy = 0.f;
+        float foot_yy = 0.f;
+        float radius_x = 0.f;
+        float radius_y = 0.f;
+        float opac_act = 1.f;
 
         auto load_scale_and_quat = [&]() -> bool {
             const float qw = quats[gid * 4 + 0];
@@ -281,160 +298,219 @@ namespace gsplat_lfs {
             return true;
         };
 
-        if (ut_params.require_all_sigma_points_valid) {
-            if constexpr (!kRollingShutter) {
-                if constexpr (kIsPinhole) {
-                    if (mean_c.z <= 0.f) {
-                        write_culled();
-                        return;
-                    }
+        auto project_one = [&]() -> bool {
+            if (out_idx >= count) {
+                return false;
+            }
+            // Mip compensation is always <= 1, so raw opacity below ALPHA_THRESHOLD can never survive.
+            if (opacities != nullptr) {
+                opac_act = activated_opacity(opacities[gid]);
+                if (opac_act < ALPHA_THRESHOLD) {
+                    return false;
                 }
-                if constexpr (kIsFisheye) {
-                    if (mean_c.z < cull_depth * s_fisheye_min_cos) {
-                        write_culled();
-                        return;
+            }
+
+            // transform Gaussian center to camera space before loading quats/scales
+            mean = glm::make_vec3(means + gid * 3);
+            mean_c = glm::rotate(shutter_pose.q, mean) + shutter_pose.t;
+            cull_depth = kIsPinhole ? mean_c.z : glm::length(mean_c);
+            if (cull_depth < near_plane || cull_depth > far_plane) {
+                return false;
+            }
+
+            typename CameraModelT::ImagePointReturn p0_proj{{0.f, 0.f}, false};
+            float mean_relative_time = 0.f;
+            ImageGaussianReturn image_gaussian_return{{0.f, 0.f}, glm::fmat2{0.f}, false};
+
+            if (ut_params.require_all_sigma_points_valid) {
+                if constexpr (!kRollingShutter) {
+                    if constexpr (kIsPinhole) {
+                        if (mean_c.z <= 0.f) {
+                            return false;
+                        }
                     }
+                    if constexpr (kIsFisheye) {
+                        if (mean_c.z < cull_depth * s_fisheye_min_cos) {
+                            return false;
+                        }
+                    }
+                    p0_proj = camera_model.camera_ray_to_image_point(mean_c, ut_params.in_image_margin_factor);
+                    mean_relative_time = 0.f;
+                } else {
+                    p0_proj = camera_model.template world_point_to_image_point_shutter_pose<>(
+                        mean, rs_params, ut_params.in_image_margin_factor, &mean_relative_time, -1.f);
                 }
-                p0_proj = camera_model.camera_ray_to_image_point(mean_c, ut_params.in_image_margin_factor);
-                mean_relative_time = 0.f;
+                if (!p0_proj.valid_flag || !load_scale_and_quat()) {
+                    return false;
+                }
+                image_gaussian_return = world_gaussian_to_image_gaussian_unscented_transform_from_p0(
+                    camera_model, rs_params, ut_params, mean, scale, quat,
+                    p0_proj.imagePoint, mean_relative_time);
             } else {
-                p0_proj = camera_model.template world_point_to_image_point_shutter_pose<>(
-                    mean, rs_params, ut_params.in_image_margin_factor, &mean_relative_time, -1.f);
-            }
-            if (!p0_proj.valid_flag || !load_scale_and_quat()) {
-                write_culled();
-                return;
-            }
-            image_gaussian_return = world_gaussian_to_image_gaussian_unscented_transform_from_p0(
-                camera_model, rs_params, ut_params, mean, scale, quat,
-                p0_proj.imagePoint, mean_relative_time);
-        } else {
-            if (!load_scale_and_quat()) {
-                write_culled();
-                return;
-            }
-            image_gaussian_return = world_gaussian_to_image_gaussian_unscented_transform_shutter_pose(
-                camera_model, rs_params, ut_params, mean, scale, quat);
-        }
-
-        if constexpr (kCamTag == UtCameraTag::EQUIRECTANGULAR) {
-            image_gaussian_return.mean.x -= s_tile_offset_x;
-            image_gaussian_return.mean.y -= s_tile_offset_y;
-        }
-
-        const glm::fvec2 mean2d = image_gaussian_return.mean;
-        glm::fmat2 covar2d = image_gaussian_return.covariance;
-        const bool valid_ut = image_gaussian_return.valid;
-        if (!valid_ut) {
-            write_culled();
-            return;
-        }
-
-        glm::fmat2 J(0.f); // mip filter: pixels per world unit at the splat
-        if (calc_mip) {
-            J = view_plane_jacobian(
-                camera_model, rs_params, ut_params.in_image_margin_factor, mean, mean_c, shutter_pose.q,
-                ut_params.require_all_sigma_points_valid ? &p0_proj.imagePoint : nullptr);
-        }
-
-        float sigma2 = 0.f;
-        float compensation = 1.f;
-        float extend = 3.33f;
-        float foot_xx = 0.f;
-        float foot_xy = 0.f;
-        float foot_yy = 0.f;
-
-        if (calc_mip) {
-            float blur = eps2d;
-            const float det_J = J[0][0] * J[1][1] - J[1][0] * J[0][1];
-            const float variance = eps2d / fabsf(det_J);
-            if (isfinite(variance)) {
-                const glm::fmat2 JJt = J * glm::transpose(J);
-                const float half_trace = 0.5f * (JJt[0][0] + JJt[1][1]);
-                sigma2 = variance;
-                blur = max(eps2d, variance * (half_trace + sqrtf(max(0.f, half_trace * half_trace - det_J * det_J))));
-            }
-
-            const float det = add_blur(blur, covar2d, compensation);
-            if (det <= 0.f) {
-                write_culled();
-                return;
-            }
-
-            const vec3 view_dir = glm::rotate(glm::inverse(shutter_pose.q), glm::normalize(mean_c));
-            compensation = mip_compensation(scale, vec4(quat.w, quat.x, quat.y, quat.z), view_dir, sigma2);
-
-            if (opacities != nullptr) {
-                const float opacity = activated_opacity(opacities[gid]) * compensation;
-                if (opacity < ALPHA_THRESHOLD) {
-                    write_culled();
-                    return;
+                if (!load_scale_and_quat()) {
+                    return false;
                 }
-                extend = min(extend, sqrtf(2.0f * __logf(opacity / ALPHA_THRESHOLD)));
+                image_gaussian_return = world_gaussian_to_image_gaussian_unscented_transform_shutter_pose(
+                    camera_model, rs_params, ut_params, mean, scale, quat);
             }
 
-            const float e2 = extend * extend;
-            foot_xx = e2 * covar2d[0][0];
-            foot_xy = e2 * covar2d[0][1];
-            foot_yy = e2 * covar2d[1][1];
-        } else {
-            const float raw_xx = covar2d[0][0];
-            const float raw_xy = covar2d[0][1];
-            const float raw_yy = covar2d[1][1];
-            if (!isfinite(raw_xx) || !isfinite(raw_xy) || !isfinite(raw_yy) ||
-                raw_xx < 0.f || raw_yy < 0.f || (raw_xx == 0.f && raw_yy == 0.f)) {
-                write_culled();
+            if constexpr (kCamTag == UtCameraTag::EQUIRECTANGULAR) {
+                image_gaussian_return.mean.x -= s_tile_offset_x;
+                image_gaussian_return.mean.y -= s_tile_offset_y;
+            }
+
+            mean2d = image_gaussian_return.mean;
+            glm::fmat2 covar2d = image_gaussian_return.covariance;
+            if (!image_gaussian_return.valid) {
+                return false;
+            }
+
+            glm::fmat2 J(0.f); // mip filter: pixels per world unit at the splat
+            if (calc_mip) {
+                J = view_plane_jacobian(
+                    camera_model, rs_params, ut_params.in_image_margin_factor, mean, mean_c, shutter_pose.q,
+                    ut_params.require_all_sigma_points_valid ? &p0_proj.imagePoint : nullptr);
+            }
+
+            float extend = 3.33f;
+            if (calc_mip) {
+                float blur = eps2d;
+                const float det_J = J[0][0] * J[1][1] - J[1][0] * J[0][1];
+                const float variance = eps2d / fabsf(det_J);
+                if (isfinite(variance)) {
+                    const glm::fmat2 JJt = J * glm::transpose(J);
+                    const float half_trace = 0.5f * (JJt[0][0] + JJt[1][1]);
+                    sigma2 = variance;
+                    blur = max(eps2d, variance * (half_trace + sqrtf(max(0.f, half_trace * half_trace - det_J * det_J))));
+                }
+
+                const float det = add_blur(blur, covar2d, compensation);
+                if (det <= 0.f) {
+                    return false;
+                }
+
+                const vec3 view_dir = glm::rotate(glm::inverse(shutter_pose.q), glm::normalize(mean_c));
+                compensation = mip_compensation(scale, vec4(quat.w, quat.x, quat.y, quat.z), view_dir, sigma2);
+
+                if (opacities != nullptr) {
+                    const float opacity = opac_act * compensation;
+                    if (opacity < ALPHA_THRESHOLD) {
+                        return false;
+                    }
+                    extend = min(extend, sqrtf(2.0f * __logf(opacity / ALPHA_THRESHOLD)));
+                }
+
+                const float e2 = extend * extend;
+                foot_xx = e2 * covar2d[0][0];
+                foot_xy = e2 * covar2d[0][1];
+                foot_yy = e2 * covar2d[1][1];
+            } else {
+                const float raw_xx = covar2d[0][0];
+                const float raw_xy = covar2d[0][1];
+                const float raw_yy = covar2d[1][1];
+                if (!isfinite(raw_xx) || !isfinite(raw_xy) || !isfinite(raw_yy) ||
+                    raw_xx < 0.f || raw_yy < 0.f || (raw_xx == 0.f && raw_yy == 0.f)) {
+                    return false;
+                }
+
+                if (opacities != nullptr) {
+                    extend = min(extend, sqrtf(2.0f * __logf(opac_act / ALPHA_THRESHOLD)));
+                }
+
+                // Unfiltered 3DGUT evaluates raw 3D rays at pixel centers without 2D blur; keep only
+                // a small lens-curvature & rounding safety margin instead of eps2d = 0.3f dilation.
+                constexpr float kUnfilteredRelScale = 1.04f;
+                constexpr float kUnfilteredMarginPx = 0.08f;
+                constexpr float kUnfilteredMarginVar = kUnfilteredMarginPx * kUnfilteredMarginPx;
+                const float e2 = extend * extend * kUnfilteredRelScale;
+                foot_xx = e2 * raw_xx + kUnfilteredMarginVar;
+                foot_xy = e2 * raw_xy;
+                foot_yy = e2 * raw_yy + kUnfilteredMarginVar;
+            }
+
+            const float rx = sqrtf(foot_xx);
+            const float ry = sqrtf(foot_yy);
+            if (!isfinite(rx) || !isfinite(ry) || !isfinite(mean2d.x) || !isfinite(mean2d.y)) {
+                return false;
+            }
+
+            // 3DGUT casts rays at pixel centers (j + 0.5, i + 0.5); drop footprints hitting none.
+            const int32_t px_min = max(0, static_cast<int32_t>(ceilf(mean2d.x - rx - 0.5f)));
+            const int32_t px_max = min(static_cast<int32_t>(image_width) - 1,
+                                       static_cast<int32_t>(floorf(mean2d.x + rx - 0.5f)));
+            const int32_t py_min = max(0, static_cast<int32_t>(ceilf(mean2d.y - ry - 0.5f)));
+            const int32_t py_max = min(static_cast<int32_t>(image_height) - 1,
+                                       static_cast<int32_t>(floorf(mean2d.y + ry - 0.5f)));
+            if (px_min > px_max || py_min > py_max) {
+                return false;
+            }
+
+            radius_x = ceilf(rx);
+            radius_y = ceilf(ry);
+            if (radius_x <= radius_clip && radius_y <= radius_clip) {
+                return false;
+            }
+            return true;
+        };
+
+        const bool visible = project_one();
+
+        if constexpr (kCompact) {
+            const unsigned mask = __ballot_sync(0xffffffffu, visible);
+            if (!visible) {
+                return;
+            }
+            const uint32_t lane = threadIdx.x & 31u;
+            const int leader = __ffs(static_cast<int>(mask)) - 1;
+            uint32_t warp_base = 0u;
+            if (static_cast<int>(lane) == leader) {
+                warp_base = atomicAdd(d_nnz_out, static_cast<uint32_t>(__popc(mask)));
+            }
+            warp_base = __shfl_sync(mask, warp_base, leader);
+            const uint32_t slot = warp_base + static_cast<uint32_t>(__popc(mask & ((1u << lane) - 1u)));
+            if (slot >= max_vis_cap) {
                 return;
             }
 
-            if (opacities != nullptr) {
-                const float opacity = activated_opacity(opacities[gid]);
-                if (opacity < ALPHA_THRESHOLD) {
-                    write_culled();
-                    return;
-                }
-                extend = min(extend, sqrtf(2.0f * __logf(opacity / ALPHA_THRESHOLD)));
+            vis_gids_out[slot] = static_cast<int32_t>(gid);
+            radii[slot * 2] = static_cast<int32_t>(radius_x);
+            radii[slot * 2 + 1] = static_cast<int32_t>(radius_y);
+            means2d[slot * 2] = mean2d.x;
+            means2d[slot * 2 + 1] = mean2d.y;
+            const float sort_depth = kIsPinhole ? glm::length(mean_c) : cull_depth;
+            depths[slot] = sort_depth;
+            conics[slot * 3] = foot_xx;
+            conics[slot * 3 + 1] = foot_xy;
+            conics[slot * 3 + 2] = foot_yy;
+            if (compensations != nullptr) {
+                compensations[slot] = compensation;
             }
-
-            // Unfiltered 3DGUT evaluates raw 3D rays at pixel centers without 2D blur; keep only
-            // a small lens-curvature & rounding safety margin instead of eps2d = 0.3f dilation.
-            constexpr float kUnfilteredRelScale = 1.04f;
-            constexpr float kUnfilteredMarginPx = 0.08f;
-            constexpr float kUnfilteredMarginVar = kUnfilteredMarginPx * kUnfilteredMarginPx;
-            const float e2 = extend * extend * kUnfilteredRelScale;
-            foot_xx = e2 * raw_xx + kUnfilteredMarginVar;
-            foot_xy = e2 * raw_xy;
-            foot_yy = e2 * raw_yy + kUnfilteredMarginVar;
-        }
-
-        const float rx = sqrtf(foot_xx);
-        const float ry = sqrtf(foot_yy);
-        if (!isfinite(rx) || !isfinite(ry) || !isfinite(mean2d.x) || !isfinite(mean2d.y)) {
+            if (dilations != nullptr) {
+                dilations[slot] = sigma2;
+            }
+            if (visible_splats_out != nullptr) {
+                const float opac_eff = opac_act * (calc_mip ? compensation : 1.0f);
+                const float smid = free_space_mid_scale(scale.x, scale.y, scale.z);
+                const vec3 scale_eff = calc_mip ? dilated_scale(scale, sigma2) : scale;
+                const vec4 raw_quat(quats[gid * 4 + 0], quats[gid * 4 + 1],
+                                    quats[gid * 4 + 2], quats[gid * 4 + 3]);
+                const mat3 Mt = inverse_scale_matrix(scale_eff) * glm::transpose(quat_to_rotmat(raw_quat));
+                const vec3 pos_or_gro = s_use_global_gro
+                                            ? (Mt * (vec3(s_cam_o.x, s_cam_o.y, s_cam_o.z) - mean))
+                                            : mean;
+                const float max_gray_dist = (opac_eff >= (1.f / 255.f))
+                                                ? (2.0f * __logf(255.0f * opac_eff) + 1e-3f)
+                                                : -1.f;
+                VisibleSplat vs;
+                vs.xyz_or_gro_opac = make_float4(pos_or_gro.x, pos_or_gro.y, pos_or_gro.z, opac_eff);
+                vs.mt_c0_smid = make_float4(Mt[0][0], Mt[0][1], Mt[0][2], smid);
+                vs.mt_c1_maxgd = make_float4(Mt[1][0], Mt[1][1], Mt[1][2], max_gray_dist);
+                vs.mt_c2_pad = make_float4(Mt[2][0], Mt[2][1], Mt[2][2], 0.0f);
+                visible_splats_out[slot] = vs;
+            }
+        } else if (!visible) {
             write_culled();
-            return;
-        }
-
-        // 3DGUT casts rays at pixel centers (j + 0.5, i + 0.5); drop footprints hitting none.
-        const int32_t px_min = max(0, static_cast<int32_t>(ceilf(mean2d.x - rx - 0.5f)));
-        const int32_t px_max = min(static_cast<int32_t>(image_width) - 1,
-                                   static_cast<int32_t>(floorf(mean2d.x + rx - 0.5f)));
-        const int32_t py_min = max(0, static_cast<int32_t>(ceilf(mean2d.y - ry - 0.5f)));
-        const int32_t py_max = min(static_cast<int32_t>(image_height) - 1,
-                                   static_cast<int32_t>(floorf(mean2d.y + ry - 0.5f)));
-        if (px_min > px_max || py_min > py_max) {
-            write_culled();
-            return;
-        }
-
-        const float radius_x = ceilf(rx);
-        const float radius_y = ceilf(ry);
-        if (radius_x <= radius_clip && radius_y <= radius_clip) {
-            write_culled();
-            return;
-        }
-
-        // write to outputs
-        if constexpr (kCullOnly) {
+        } else if constexpr (kCullOnly) {
             vis_mask[idx] = 1u;
         } else {
             radii[idx * 2] = (int32_t)radius_x;
@@ -458,7 +534,7 @@ namespace gsplat_lfs {
     }
 
     namespace {
-        template <bool kCullOnly>
+        template <bool kCullOnly, bool kCompact = false>
         void launch_projection_ut_dispatch(
             const float* means,
             const float* quats,
@@ -491,7 +567,11 @@ namespace gsplat_lfs {
             float* conics,
             float* compensations,
             float* dilations,
-            cudaStream_t stream) {
+            cudaStream_t stream,
+            uint32_t max_vis_cap = 0u,
+            int32_t* vis_gids_out = nullptr,
+            VisibleSplat* visible_splats_out = nullptr,
+            uint32_t* d_nnz_out = nullptr) {
             if (count == 0 || C == 0) {
                 return;
             }
@@ -499,7 +579,7 @@ namespace gsplat_lfs {
             dim3 grid((count + threads.x - 1) / threads.x, C);
             const bool rolling = (rs_type != ShutterType::GLOBAL && viewmats1 != nullptr);
             auto launch_cam = [&]<UtCameraTag kCamTag, bool kRolling>() {
-                projection_ut_3dgs_fused_kernel<float, kCamTag, kRolling, kCullOnly>
+                projection_ut_3dgs_fused_kernel<float, kCamTag, kRolling, kCullOnly, kCompact>
                     <<<grid, threads, 0, stream>>>(
                         C, N, count, vis_gids, calc_mip,
                         means, quats, scales, opacities,
@@ -508,8 +588,11 @@ namespace gsplat_lfs {
                         eps2d, near_plane, far_plane, radius_clip,
                         ut_params, rs_type,
                         radial_coeffs, tangential_coeffs, thin_prism_coeffs,
-                        vis_mask, radii, means2d, depths, conics, compensations, dilations);
-                if constexpr (kCullOnly) {
+                        vis_mask, radii, means2d, depths, conics, compensations, dilations,
+                        max_vis_cap, vis_gids_out, visible_splats_out, d_nnz_out);
+                if constexpr (kCompact) {
+                    LFS_CUDA_LAUNCH_CHECK(stream, "gsplat.projection_ut_3dgs_compact");
+                } else if constexpr (kCullOnly) {
                     LFS_CUDA_LAUNCH_CHECK(stream, "gsplat.projection_ut_3dgs_cull");
                 } else {
                     LFS_CUDA_LAUNCH_CHECK(stream, "gsplat.projection_ut_3dgs_fused");
@@ -615,6 +698,58 @@ namespace gsplat_lfs {
                 cub_ws, storage_bytes, counting, vis_mask,
                 vis_gids_out, d_nnz_out, static_cast<int64_t>(N), stream),
             "cub::DeviceSelect::Flagged");
+    }
+
+    void projection_ut_3dgs_compact(
+        const float* means,
+        const float* quats,
+        const float* scales,
+        const float* opacities,
+        const float* viewmats0,
+        const float* viewmats1,
+        const float* Ks,
+        uint32_t N,
+        uint32_t image_width,
+        uint32_t image_height,
+        float eps2d,
+        float near_plane,
+        float far_plane,
+        float radius_clip,
+        bool calc_compensations,
+        CameraModelType camera_model,
+        const UnscentedTransformParameters& ut_params,
+        ShutterType rs_type,
+        const float* radial_coeffs,
+        const float* tangential_coeffs,
+        const float* thin_prism_coeffs,
+        uint32_t max_vis_cap,
+        int32_t* vis_gids_out,
+        int32_t* radii_out,
+        float* means2d_out,
+        float* depths_out,
+        float* conics_out,
+        float* compensations_out,
+        float* dilations_out,
+        VisibleSplat* visible_splats_out,
+        uint32_t* d_nnz_out,
+        cudaStream_t stream) {
+        LFS_CUDA_CHECK_MSG(
+            cudaMemsetAsync(d_nnz_out, 0, sizeof(uint32_t), stream),
+            "gsplat compact projection zero nnz");
+        if (N == 0) {
+            return;
+        }
+        launch_projection_ut_dispatch<false, true>(
+            means, quats, scales, opacities,
+            viewmats0, viewmats1, Ks,
+            N, 1u, N, nullptr, calc_compensations,
+            image_width, image_height,
+            eps2d, near_plane, far_plane, radius_clip,
+            camera_model, ut_params, rs_type,
+            radial_coeffs, tangential_coeffs, thin_prism_coeffs,
+            nullptr, radii_out, means2d_out, depths_out, conics_out,
+            compensations_out, dilations_out, stream,
+            max_vis_cap, vis_gids_out, visible_splats_out, d_nnz_out);
     }
 
     void launch_scatter_gid_to_vis(

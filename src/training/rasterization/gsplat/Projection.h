@@ -10,6 +10,8 @@
 
 namespace gsplat_lfs {
 
+    struct VisibleSplat;
+
     void launch_projection_ut_3dgs_fused_kernel(
         // inputs
         const float* means,     // [N, 3]
@@ -74,6 +76,40 @@ namespace gsplat_lfs {
         uint32_t* d_nnz_out,
         void* cub_ws,
         size_t cub_ws_bytes,
+        cudaStream_t stream);
+
+    void projection_ut_3dgs_compact(
+        const float* means,
+        const float* quats,
+        const float* scales,
+        const float* opacities,
+        const float* viewmats0,
+        const float* viewmats1,
+        const float* Ks,
+        uint32_t N,
+        uint32_t image_width,
+        uint32_t image_height,
+        float eps2d,
+        float near_plane,
+        float far_plane,
+        float radius_clip,
+        bool calc_compensations,
+        CameraModelType camera_model,
+        const UnscentedTransformParameters& ut_params,
+        ShutterType rs_type,
+        const float* radial_coeffs,
+        const float* tangential_coeffs,
+        const float* thin_prism_coeffs,
+        uint32_t max_vis_cap,
+        int32_t* vis_gids_out,
+        int32_t* radii_out,
+        float* means2d_out,
+        float* depths_out,
+        float* conics_out,
+        float* compensations_out,
+        float* dilations_out,
+        VisibleSplat* visible_splats_out,
+        uint32_t* d_nnz_out,
         cudaStream_t stream);
 
     void launch_scatter_gid_to_vis(

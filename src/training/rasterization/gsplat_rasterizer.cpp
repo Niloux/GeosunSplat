@@ -118,6 +118,43 @@ namespace geosun::splat::training {
             uint64_t last_used = 0;
         };
 
+        struct RollingPeak {
+            static constexpr size_t kBucketCalls = 256;
+            static constexpr size_t kBucketCount = 2;
+
+            std::array<size_t, kBucketCount> maxima{};
+            std::array<size_t, kBucketCount> counts{};
+            size_t active_bucket = 0;
+            size_t samples = 0;
+
+            void observe(const size_t value) {
+                if (counts[active_bucket] == kBucketCalls) {
+                    active_bucket = (active_bucket + 1) % kBucketCount;
+                    counts[active_bucket] = 0;
+                    maxima[active_bucket] = 0;
+                }
+                maxima[active_bucket] = std::max(maxima[active_bucket], value);
+                ++counts[active_bucket];
+                ++samples;
+            }
+
+            [[nodiscard]] size_t peak() const noexcept {
+                return std::max(maxima[0], maxima[1]);
+            }
+
+            [[nodiscard]] bool has_samples() const noexcept {
+                return samples != 0;
+            }
+        };
+
+        bool use_deterministic_projection() {
+            static const bool enabled = []() {
+                const char* v = std::getenv("GSPLAT_DETERMINISTIC");
+                return v != nullptr && v[0] != '\0' && v[0] != '0';
+            }();
+            return enabled;
+        }
+
         struct GsplatThreadLocalCaches {
             PinnedDeviceFloats staging;
             core::Tensor K;
@@ -139,6 +176,7 @@ namespace geosun::splat::training {
             std::vector<UnitRayCacheEntry> unit_rays_cache;
             uint64_t unit_rays_clock = 0;
             uint32_t* h_nnz_pinned = nullptr;
+            RollingPeak vis_nnz_peak;
 
             ~GsplatThreadLocalCaches() {
                 if (h_nnz_pinned) {
@@ -656,7 +694,101 @@ namespace geosun::splat::training {
             uint32_t nnz = 0;
             uint32_t buf_n = N;
             int32_t* vis_gids_ptr_out = nullptr;
-            if (C == 1 && N > 0) {
+            int32_t* radii_ptr_out = nullptr;
+            float* means2d_ptr_out = nullptr;
+            float* depths_ptr_out = nullptr;
+            float* conics_ptr_out = nullptr;
+            float* compensations_ptr_out = nullptr;
+            float* dilations_ptr_out = nullptr;
+            gsplat_lfs::VisibleSplat* visible_splats_ptr_out = nullptr;
+            bool skip_projection = false;
+            const bool use_compact_proj = (C == 1 && N > 0 && !use_deterministic_projection());
+
+            if (use_compact_proj) {
+                const auto& peak_tracker = gsplat_thread_caches.vis_nnz_peak;
+                uint32_t spec_vis_cap = std::min<uint32_t>(N, 65536u);
+                if (peak_tracker.has_samples()) {
+                    const size_t grown = (peak_tracker.peak() * 5u + 3u) / 4u;
+                    spec_vis_cap = static_cast<uint32_t>(
+                        std::min<size_t>(N, std::max<size_t>(65536u, align256(grown))));
+                }
+                if (!gsplat_thread_caches.h_nnz_pinned) {
+                    LFS_CUDA_CHECK(cudaMallocHost(&gsplat_thread_caches.h_nnz_pinned, sizeof(uint32_t)));
+                }
+
+                const size_t proj_mark = phase_arena->mark();
+                size_t after_compact_mark = proj_mark;
+                auto run_compact_pass = [&](const uint32_t cap) {
+                    const size_t c_vis_size = align(static_cast<size_t>(cap) * sizeof(int32_t));
+                    const size_t c_radii_size = align(static_cast<size_t>(cap) * 2u * sizeof(int32_t));
+                    const size_t c_means2d_size = align(static_cast<size_t>(cap) * 2u * sizeof(float));
+                    const size_t c_depths_size = align(static_cast<size_t>(cap) * sizeof(float));
+                    const size_t c_conics_size = align(static_cast<size_t>(cap) * 3u * sizeof(float));
+                    const size_t c_comp_size =
+                        calc_compensations ? align(2u * static_cast<size_t>(cap) * sizeof(float)) : 0u;
+                    const size_t c_vs_size =
+                        align(static_cast<size_t>(cap) * sizeof(gsplat_lfs::VisibleSplat));
+                    const size_t c_total_size = c_vis_size + c_radii_size + c_means2d_size +
+                                                c_depths_size + c_conics_size + c_comp_size + c_vs_size;
+
+                    char* c_blob = phase_alloc_fwd(c_total_size);
+                    char* cp = c_blob;
+                    vis_gids_ptr_out = reinterpret_cast<int32_t*>(cp);
+                    cp += c_vis_size;
+                    radii_ptr_out = reinterpret_cast<int32_t*>(cp);
+                    cp += c_radii_size;
+                    means2d_ptr_out = reinterpret_cast<float*>(cp);
+                    cp += c_means2d_size;
+                    depths_ptr_out = reinterpret_cast<float*>(cp);
+                    cp += c_depths_size;
+                    conics_ptr_out = reinterpret_cast<float*>(cp);
+                    cp += c_conics_size;
+                    if (calc_compensations) {
+                        compensations_ptr_out = reinterpret_cast<float*>(cp);
+                        dilations_ptr_out = compensations_ptr_out + cap;
+                        cp += c_comp_size;
+                    } else {
+                        compensations_ptr_out = nullptr;
+                        dilations_ptr_out = nullptr;
+                    }
+                    visible_splats_ptr_out = reinterpret_cast<gsplat_lfs::VisibleSplat*>(cp);
+
+                    after_compact_mark = phase_arena->mark();
+                    auto* d_nnz_ptr = reinterpret_cast<uint32_t*>(phase_alloc_fwd(sizeof(uint32_t)));
+
+                    gsplat_lfs::projection_ut_3dgs_compact(
+                        means_ptr, quats_ptr, scales_ptr, opacities_ptr,
+                        shutter_viewmats_ptr ? shutter_viewmats_ptr : viewmat_ptr,
+                        shutter_viewmats_ptr ? shutter_viewmats_ptr + 16 : nullptr,
+                        K_ptr, N, image_width, image_height,
+                        eps2d, near_plane, far_plane, radius_clip, calc_compensations,
+                        camera_model, ut_params, shutter_type,
+                        radial_ptr, tangential_ptr, thin_prism_ptr,
+                        cap, vis_gids_ptr_out, radii_ptr_out, means2d_ptr_out, depths_ptr_out,
+                        conics_ptr_out, compensations_ptr_out, dilations_ptr_out,
+                        visible_splats_ptr_out, d_nnz_ptr, fwd_stream);
+
+                    LFS_CUDA_CHECK_MSG(
+                        cudaMemcpyAsync(gsplat_thread_caches.h_nnz_pinned, d_nnz_ptr, sizeof(uint32_t),
+                                        cudaMemcpyDeviceToHost, fwd_stream),
+                        "gsplat forward compact vis count D2H");
+                    LFS_CUDA_CHECK_MSG(cudaStreamSynchronize(fwd_stream),
+                                       "gsplat forward compact vis count sync");
+                    nnz = *gsplat_thread_caches.h_nnz_pinned;
+                };
+
+                run_compact_pass(spec_vis_cap);
+                LFS_ASSERT(nnz <= N);
+                if (nnz > spec_vis_cap) {
+                    phase_arena->rewind(proj_mark);
+                    run_compact_pass(N);
+                    LFS_ASSERT(nnz <= N);
+                }
+                phase_arena->rewind(after_compact_mark);
+                gsplat_thread_caches.vis_nnz_peak.observe(nnz);
+                buf_n = std::max<uint32_t>(nnz, 1u);
+                skip_projection = true;
+            } else if (C == 1 && N > 0) {
                 vis_gids_ptr_out = reinterpret_cast<int32_t*>(
                     phase_alloc_fwd(static_cast<size_t>(N) * sizeof(int32_t)));
                 auto* vis_mask_ptr = reinterpret_cast<uint8_t*>(
@@ -693,14 +825,15 @@ namespace geosun::splat::training {
             }
 
             // Buffer sizes in bytes (compacted to surviving per-view splats when C == 1)
-            const size_t radii_size = align(static_cast<size_t>(C) * buf_n * 2 * sizeof(int32_t));
-            const size_t means2d_size = align(static_cast<size_t>(C) * buf_n * 2 * sizeof(float));
-            const size_t depths_size = align(static_cast<size_t>(C) * buf_n * sizeof(float));
+            const size_t radii_size = skip_projection ? 0 : align(static_cast<size_t>(C) * buf_n * 2 * sizeof(int32_t));
+            const size_t means2d_size = skip_projection ? 0 : align(static_cast<size_t>(C) * buf_n * 2 * sizeof(float));
+            const size_t depths_size = skip_projection ? 0 : align(static_cast<size_t>(C) * buf_n * sizeof(float));
             const bool need_dirs = (sh_degree > 0 || sb_active);
             const size_t dirs_size = need_dirs ? align(static_cast<size_t>(C) * buf_n * 3 * sizeof(float)) : 0;
-            const size_t conics_size = align(static_cast<size_t>(C) * buf_n * 3 * sizeof(float));
+            const size_t conics_size = skip_projection ? 0 : align(static_cast<size_t>(C) * buf_n * 3 * sizeof(float));
             // The mip filter writes the compensations and, after them, the dilations.
-            const size_t compensations_size = calc_compensations ? align(2 * static_cast<size_t>(C) * buf_n * sizeof(float)) : 0;
+            const size_t compensations_size =
+                (!skip_projection && calc_compensations) ? align(2 * static_cast<size_t>(C) * buf_n * sizeof(float)) : 0;
             const size_t tiles_per_gauss_size = align(static_cast<size_t>(C) * buf_n * sizeof(int32_t));
             const size_t tile_offsets_size =
                 align((C * num_tiles_y * num_tiles_x + 1u) * sizeof(int32_t));
@@ -716,22 +849,24 @@ namespace geosun::splat::training {
 
             // Carve out buffers (aligned)
             char* ptr = blob;
-            auto* radii_ptr_out = reinterpret_cast<int32_t*>(ptr);
-            ptr += radii_size;
-            auto* means2d_ptr_out = reinterpret_cast<float*>(ptr);
-            ptr += means2d_size;
-            auto* depths_ptr_out = reinterpret_cast<float*>(ptr);
-            ptr += depths_size;
+            if (!skip_projection) {
+                radii_ptr_out = reinterpret_cast<int32_t*>(ptr);
+                ptr += radii_size;
+                means2d_ptr_out = reinterpret_cast<float*>(ptr);
+                ptr += means2d_size;
+                depths_ptr_out = reinterpret_cast<float*>(ptr);
+                ptr += depths_size;
+            }
             auto* dirs_ptr_out = reinterpret_cast<float*>(ptr);
             ptr += dirs_size;
-            auto* conics_ptr_out = reinterpret_cast<float*>(ptr);
-            ptr += conics_size;
-            float* compensations_ptr_out = nullptr;
-            float* dilations_ptr_out = nullptr;
-            if (calc_compensations) {
-                compensations_ptr_out = reinterpret_cast<float*>(ptr);
-                dilations_ptr_out = compensations_ptr_out + static_cast<size_t>(C) * buf_n;
-                ptr += compensations_size;
+            if (!skip_projection) {
+                conics_ptr_out = reinterpret_cast<float*>(ptr);
+                ptr += conics_size;
+                if (calc_compensations) {
+                    compensations_ptr_out = reinterpret_cast<float*>(ptr);
+                    dilations_ptr_out = compensations_ptr_out + static_cast<size_t>(C) * buf_n;
+                    ptr += compensations_size;
+                }
             }
             auto* tiles_per_gauss_ptr = reinterpret_cast<int32_t*>(ptr);
             ptr += tiles_per_gauss_size;
@@ -779,6 +914,8 @@ namespace geosun::splat::training {
                 .last_ids = last_ids_ptr_out,
                 .compensations = compensations_ptr_out,
                 .dilations = dilations_ptr_out,
+                .visible_splats = visible_splats_ptr_out,
+                .skip_projection = skip_projection,
                 .isect_ids = nullptr,
                 .flatten_ids = nullptr,
                 .n_isects = 0};
@@ -975,6 +1112,7 @@ namespace geosun::splat::training {
             ctx.last_ids_ptr = last_ids_ptr_out;
             ctx.compensations_ptr = compensations_ptr_out;
             ctx.dilations_ptr = dilations_ptr_out;
+            ctx.visible_splats_ptr = visible_splats_ptr_out;
 
             // Phase-arena retained prefix pointers (valid through backward; released on end_frame)
             ctx.isect_ids_ptr = result.isect_ids;

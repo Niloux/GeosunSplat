@@ -29,6 +29,7 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <random>
 #include <vector>
 
 namespace {
@@ -1708,6 +1709,464 @@ namespace {
         std::vector<uint8_t> thin_got(kBytes, 0u);
         ASSERT_EQ(cudaMemcpy(thin_got.data(), thin_dst.data_ptr(), kBytes, cudaMemcpyDeviceToHost), cudaSuccess);
         EXPECT_EQ(std::memcmp(thin_got.data(), thin_host.data(), kBytes), 0);
+    }
+
+    TEST(Phase1PerfTest, SinglePassUtCompactAndCapacityOverflowRerun) {
+        if (!has_cuda_device()) {
+            GTEST_SKIP() << "CUDA device required";
+        }
+        using namespace geosun::splat::core;
+
+        static_assert(sizeof(gsplat_lfs::VisibleSplat) == 64);
+        static_assert(alignof(gsplat_lfs::VisibleSplat) == 16);
+
+        constexpr uint32_t kN = 4096u;
+        constexpr uint32_t kW = 256u;
+        constexpr uint32_t kH = 256u;
+        constexpr uint32_t kGuard = 64u;
+        constexpr uint32_t kBufCap = kN + kGuard;
+        constexpr uint32_t kSmallCap = 32u;
+        constexpr float kEps2d = 0.3f;
+        constexpr float kNear = 0.1f;
+        constexpr float kFar = 100.0f;
+        constexpr float kRadiusClip = 0.0f;
+        static constexpr int32_t kCanaryInt = 0x5A5A5A5A;
+        static constexpr uint32_t kCanaryFloatBits = 0xCF123456u;
+
+        std::mt19937 rng(20260420u);
+        std::uniform_real_distribution<float> u_xy(-4.5f, 4.5f);
+        std::uniform_real_distribution<float> u_z(-1.0f, 14.0f);
+        std::uniform_real_distribution<float> u_q(-1.0f, 1.0f);
+        std::uniform_real_distribution<float> u_log_s(std::log(0.25f), std::log(1.8f));
+        std::uniform_real_distribution<float> u_opac(-6.5f, 3.0f);
+
+        std::vector<float> h_means(kN * 3u);
+        std::vector<float> h_quats(kN * 4u);
+        std::vector<float> h_scales(kN * 3u);
+        std::vector<float> h_opacities(kN);
+        for (uint32_t i = 0; i < kN; ++i) {
+            h_means[i * 3u + 0u] = u_xy(rng);
+            h_means[i * 3u + 1u] = u_xy(rng);
+            h_means[i * 3u + 2u] = u_z(rng);
+            if (i == 17u || i == 1025u) {
+                // Near-zero quaternion rows must be culled identically in both paths.
+                h_quats[i * 4u + 0u] = 0.0f;
+                h_quats[i * 4u + 1u] = 0.0f;
+                h_quats[i * 4u + 2u] = 0.0f;
+                h_quats[i * 4u + 3u] = 0.0f;
+            } else {
+                h_quats[i * 4u + 0u] = u_q(rng);
+                h_quats[i * 4u + 1u] = u_q(rng);
+                h_quats[i * 4u + 2u] = u_q(rng);
+                h_quats[i * 4u + 3u] = u_q(rng);
+            }
+            h_scales[i * 3u + 0u] = u_log_s(rng);
+            h_scales[i * 3u + 1u] = u_log_s(rng);
+            h_scales[i * 3u + 2u] = u_log_s(rng);
+            h_opacities[i] = u_opac(rng);
+        }
+
+        // Non-identity orthonormal world-to-camera pose so cam_o = -(R^T * t) != 0.
+        auto make_viewmat = [](const float yaw, const float pitch, const float tx, const float ty, const float tz) {
+            const float cy = std::cos(yaw), sy = std::sin(yaw);
+            const float cp = std::cos(pitch), sp = std::sin(pitch);
+            // R = Rx(pitch) * Ry(yaw)
+            return std::vector<float>{
+                cy, 0.0f, sy, tx,
+                sp * sy, cp, -sp * cy, ty,
+                -cp * sy, sp, cp * cy, tz,
+                0.0f, 0.0f, 0.0f, 1.0f,
+            };
+        };
+        const std::vector<float> h_vm0 = make_viewmat(0.18f, -0.11f, 0.35f, -0.25f, 1.4f);
+        const std::vector<float> h_vm1 = make_viewmat(0.24f, -0.07f, 0.42f, -0.20f, 1.48f);
+        const std::vector<float> h_K{
+            180.0f, 0.0f, 128.0f,
+            0.0f, 180.0f, 128.0f,
+            0.0f, 0.0f, 1.0f,
+        };
+        const std::vector<float> h_fisheye_rad{-0.04f, 0.01f, -0.002f, 0.0005f};
+
+        const Tensor d_means = Tensor::from_vector(h_means, {kN, 3}, Device::CUDA);
+        const Tensor d_quats = Tensor::from_vector(h_quats, {kN, 4}, Device::CUDA);
+        const Tensor d_scales = Tensor::from_vector(h_scales, {kN, 3}, Device::CUDA);
+        const Tensor d_opacities = Tensor::from_vector(h_opacities, {kN}, Device::CUDA);
+        const Tensor d_vm0 = Tensor::from_vector(h_vm0, {4, 4}, Device::CUDA);
+        const Tensor d_vm1 = Tensor::from_vector(h_vm1, {4, 4}, Device::CUDA);
+        const Tensor d_K = Tensor::from_vector(h_K, {3, 3}, Device::CUDA);
+        const Tensor d_fisheye_rad = Tensor::from_vector(h_fisheye_rad, {4}, Device::CUDA);
+
+        const size_t cub_ws_bytes = gsplat_lfs::query_vis_select_workspace_bytes(kN, nullptr);
+        Tensor d_vis_mask = Tensor::zeros({kN}, Device::CUDA, DataType::UInt8);
+        Tensor d_cub_ws = Tensor::empty({std::max<size_t>(cub_ws_bytes, 1u)}, Device::CUDA, DataType::UInt8);
+        Tensor d_ref_vis_gids = Tensor::zeros({kN}, Device::CUDA, DataType::Int32);
+        Tensor d_ref_nnz = Tensor::zeros({1}, Device::CUDA, DataType::Int32);
+        Tensor d_ref_radii = Tensor::zeros({kN, 2}, Device::CUDA, DataType::Int32);
+        Tensor d_ref_means2d = Tensor::zeros({kN, 2}, Device::CUDA, DataType::Float32);
+        Tensor d_ref_depths = Tensor::zeros({kN}, Device::CUDA, DataType::Float32);
+        Tensor d_ref_conics = Tensor::zeros({kN, 3}, Device::CUDA, DataType::Float32);
+        Tensor d_ref_comp = Tensor::zeros({kN}, Device::CUDA, DataType::Float32);
+        Tensor d_ref_dil = Tensor::zeros({kN}, Device::CUDA, DataType::Float32);
+
+        const uint32_t kCanaryFloatInt = kCanaryFloatBits;
+        float canary_float = 0.0f;
+        std::memcpy(&canary_float, &kCanaryFloatInt, sizeof(float));
+
+        auto fill_canary_f = [&](Tensor& t, const size_t count) {
+            std::vector<float> buf(count, canary_float);
+            ASSERT_EQ(cudaMemcpy(t.ptr<float>(), buf.data(), count * sizeof(float), cudaMemcpyHostToDevice), cudaSuccess);
+        };
+        auto fill_canary_i = [&](Tensor& t, const size_t count) {
+            std::vector<int32_t> buf(count, kCanaryInt);
+            ASSERT_EQ(cudaMemcpy(t.ptr<int32_t>(), buf.data(), count * sizeof(int32_t), cudaMemcpyHostToDevice), cudaSuccess);
+        };
+        auto fill_canary_bytes = [&](Tensor& t, const size_t bytes) {
+            ASSERT_EQ(cudaMemset(t.data_ptr(), 0x5A, bytes), cudaSuccess);
+        };
+
+        auto check_canary_i = [&](const Tensor& t, const size_t start_elem, const size_t total_elems, const char* label) {
+            std::vector<int32_t> buf(total_elems);
+            ASSERT_EQ(cudaMemcpy(buf.data(), t.ptr<int32_t>(), total_elems * sizeof(int32_t), cudaMemcpyDeviceToHost), cudaSuccess);
+            for (size_t i = start_elem; i < total_elems; ++i) {
+                ASSERT_EQ(buf[i], kCanaryInt) << label << " canary corrupted at elem " << i;
+            }
+        };
+        auto check_canary_f = [&](const Tensor& t, const size_t start_elem, const size_t total_elems, const char* label) {
+            std::vector<uint32_t> buf(total_elems);
+            ASSERT_EQ(cudaMemcpy(buf.data(), t.ptr<float>(), total_elems * sizeof(uint32_t), cudaMemcpyDeviceToHost), cudaSuccess);
+            for (size_t i = start_elem; i < total_elems; ++i) {
+                ASSERT_EQ(buf[i], kCanaryFloatBits) << label << " canary corrupted at elem " << i;
+            }
+        };
+        auto check_canary_bytes = [&](const Tensor& t, const size_t start_byte, const size_t total_bytes, const char* label) {
+            std::vector<uint8_t> buf(total_bytes);
+            ASSERT_EQ(cudaMemcpy(buf.data(), t.data_ptr(), total_bytes, cudaMemcpyDeviceToHost), cudaSuccess);
+            for (size_t i = start_byte; i < total_bytes; ++i) {
+                ASSERT_EQ(buf[i], 0x5A) << label << " canary corrupted at byte " << i;
+            }
+        };
+
+        Tensor d_cmp_vis_gids = Tensor::empty({kBufCap}, Device::CUDA, DataType::Int32);
+        Tensor d_cmp_radii = Tensor::empty({kBufCap, 2}, Device::CUDA, DataType::Int32);
+        Tensor d_cmp_means2d = Tensor::empty({kBufCap, 2}, Device::CUDA, DataType::Float32);
+        Tensor d_cmp_depths = Tensor::empty({kBufCap}, Device::CUDA, DataType::Float32);
+        Tensor d_cmp_conics = Tensor::empty({kBufCap, 3}, Device::CUDA, DataType::Float32);
+        Tensor d_cmp_comp = Tensor::empty({kBufCap}, Device::CUDA, DataType::Float32);
+        Tensor d_cmp_dil = Tensor::empty({kBufCap}, Device::CUDA, DataType::Float32);
+        Tensor d_cmp_vs = Tensor::empty({static_cast<size_t>(kBufCap) * sizeof(gsplat_lfs::VisibleSplat)},
+                                        Device::CUDA, DataType::UInt8);
+        Tensor d_cmp_nnz = Tensor::zeros({1}, Device::CUDA, DataType::Int32);
+
+        struct CaseCfg {
+            const char* name;
+            ::CameraModelType cam;
+            ::ShutterType rs;
+            bool use_vm1;
+            const float* rad_ptr;
+            bool calc_comp;
+        };
+        const std::vector<CaseCfg> cases{
+            {"Fisheye_RS_CompOn", ::CameraModelType::FISHEYE, ::ShutterType::ROLLING_TOP_TO_BOTTOM, true, d_fisheye_rad.ptr<float>(), true},
+            {"Fisheye_RS_CompOff", ::CameraModelType::FISHEYE, ::ShutterType::ROLLING_TOP_TO_BOTTOM, true, d_fisheye_rad.ptr<float>(), false},
+            {"Pinhole_Global_CompOn", ::CameraModelType::PINHOLE, ::ShutterType::GLOBAL, false, nullptr, true},
+            {"Pinhole_Global_CompOff", ::CameraModelType::PINHOLE, ::ShutterType::GLOBAL, false, nullptr, false},
+        };
+
+        // Precompute camera origin from h_vm0: -(R^T * t)
+        const double cam_ox = -(double(h_vm0[0]) * h_vm0[3] + double(h_vm0[4]) * h_vm0[7] + double(h_vm0[8]) * h_vm0[11]);
+        const double cam_oy = -(double(h_vm0[1]) * h_vm0[3] + double(h_vm0[5]) * h_vm0[7] + double(h_vm0[9]) * h_vm0[11]);
+        const double cam_oz = -(double(h_vm0[2]) * h_vm0[3] + double(h_vm0[6]) * h_vm0[7] + double(h_vm0[10]) * h_vm0[11]);
+
+        UnscentedTransformParameters ut{};
+
+        auto verify_against_ref = [&](const CaseCfg& cfg, const uint32_t ref_nnz) {
+            uint32_t cmp_nnz = 0;
+            ASSERT_EQ(cudaMemcpy(&cmp_nnz, d_cmp_nnz.data_ptr(), sizeof(uint32_t), cudaMemcpyDeviceToHost), cudaSuccess);
+            ASSERT_EQ(cmp_nnz, ref_nnz) << cfg.name;
+
+            std::vector<int32_t> ref_gids(ref_nnz), ref_r(ref_nnz * 2u);
+            std::vector<float> ref_m2(ref_nnz * 2u), ref_d(ref_nnz), ref_c(ref_nnz * 3u);
+            std::vector<float> ref_comp(ref_nnz, 1.0f), ref_dil(ref_nnz, 0.0f);
+            ASSERT_EQ(cudaMemcpy(ref_gids.data(), d_ref_vis_gids.ptr<int32_t>(), ref_nnz * sizeof(int32_t), cudaMemcpyDeviceToHost), cudaSuccess);
+            ASSERT_EQ(cudaMemcpy(ref_r.data(), d_ref_radii.ptr<int32_t>(), ref_nnz * 2u * sizeof(int32_t), cudaMemcpyDeviceToHost), cudaSuccess);
+            ASSERT_EQ(cudaMemcpy(ref_m2.data(), d_ref_means2d.ptr<float>(), ref_nnz * 2u * sizeof(float), cudaMemcpyDeviceToHost), cudaSuccess);
+            ASSERT_EQ(cudaMemcpy(ref_d.data(), d_ref_depths.ptr<float>(), ref_nnz * sizeof(float), cudaMemcpyDeviceToHost), cudaSuccess);
+            ASSERT_EQ(cudaMemcpy(ref_c.data(), d_ref_conics.ptr<float>(), ref_nnz * 3u * sizeof(float), cudaMemcpyDeviceToHost), cudaSuccess);
+            if (cfg.calc_comp) {
+                ASSERT_EQ(cudaMemcpy(ref_comp.data(), d_ref_comp.ptr<float>(), ref_nnz * sizeof(float), cudaMemcpyDeviceToHost), cudaSuccess);
+                ASSERT_EQ(cudaMemcpy(ref_dil.data(), d_ref_dil.ptr<float>(), ref_nnz * sizeof(float), cudaMemcpyDeviceToHost), cudaSuccess);
+            }
+
+            std::vector<int32_t> cmp_gids(cmp_nnz), cmp_r(cmp_nnz * 2u);
+            std::vector<float> cmp_m2(cmp_nnz * 2u), cmp_d(cmp_nnz), cmp_c(cmp_nnz * 3u);
+            std::vector<float> cmp_comp(cmp_nnz, 1.0f), cmp_dil(cmp_nnz, 0.0f);
+            std::vector<gsplat_lfs::VisibleSplat> cmp_vs(cmp_nnz);
+            ASSERT_EQ(cudaMemcpy(cmp_gids.data(), d_cmp_vis_gids.ptr<int32_t>(), cmp_nnz * sizeof(int32_t), cudaMemcpyDeviceToHost), cudaSuccess);
+            ASSERT_EQ(cudaMemcpy(cmp_r.data(), d_cmp_radii.ptr<int32_t>(), cmp_nnz * 2u * sizeof(int32_t), cudaMemcpyDeviceToHost), cudaSuccess);
+            ASSERT_EQ(cudaMemcpy(cmp_m2.data(), d_cmp_means2d.ptr<float>(), cmp_nnz * 2u * sizeof(float), cudaMemcpyDeviceToHost), cudaSuccess);
+            ASSERT_EQ(cudaMemcpy(cmp_d.data(), d_cmp_depths.ptr<float>(), cmp_nnz * sizeof(float), cudaMemcpyDeviceToHost), cudaSuccess);
+            ASSERT_EQ(cudaMemcpy(cmp_c.data(), d_cmp_conics.ptr<float>(), cmp_nnz * 3u * sizeof(float), cudaMemcpyDeviceToHost), cudaSuccess);
+            if (cfg.calc_comp) {
+                ASSERT_EQ(cudaMemcpy(cmp_comp.data(), d_cmp_comp.ptr<float>(), cmp_nnz * sizeof(float), cudaMemcpyDeviceToHost), cudaSuccess);
+                ASSERT_EQ(cudaMemcpy(cmp_dil.data(), d_cmp_dil.ptr<float>(), cmp_nnz * sizeof(float), cudaMemcpyDeviceToHost), cudaSuccess);
+            }
+            ASSERT_EQ(cudaMemcpy(cmp_vs.data(), d_cmp_vs.data_ptr(), cmp_nnz * sizeof(gsplat_lfs::VisibleSplat), cudaMemcpyDeviceToHost), cudaSuccess);
+
+            std::vector<uint32_t> ref_ord(ref_nnz), cmp_ord(cmp_nnz);
+            for (uint32_t i = 0; i < ref_nnz; ++i) {
+                ref_ord[i] = i;
+                cmp_ord[i] = i;
+            }
+            std::sort(ref_ord.begin(), ref_ord.end(), [&](uint32_t a, uint32_t b) { return ref_gids[a] < ref_gids[b]; });
+            std::sort(cmp_ord.begin(), cmp_ord.end(), [&](uint32_t a, uint32_t b) { return cmp_gids[a] < cmp_gids[b]; });
+
+            for (uint32_t k = 0; k < ref_nnz; ++k) {
+                const uint32_t ri = ref_ord[k];
+                const uint32_t ci = cmp_ord[k];
+                const int32_t gid = ref_gids[ri];
+                ASSERT_EQ(cmp_gids[ci], gid) << cfg.name << " sorted idx " << k;
+                ASSERT_EQ(cmp_r[ci * 2u + 0u], ref_r[ri * 2u + 0u]) << cfg.name << " gid=" << gid;
+                ASSERT_EQ(cmp_r[ci * 2u + 1u], ref_r[ri * 2u + 1u]) << cfg.name << " gid=" << gid;
+                EXPECT_NEAR(cmp_m2[ci * 2u + 0u], ref_m2[ri * 2u + 0u], 1e-6f) << cfg.name << " gid=" << gid;
+                EXPECT_NEAR(cmp_m2[ci * 2u + 1u], ref_m2[ri * 2u + 1u], 1e-6f) << cfg.name << " gid=" << gid;
+                EXPECT_NEAR(cmp_d[ci], ref_d[ri], 1e-6f) << cfg.name << " gid=" << gid;
+                EXPECT_NEAR(cmp_c[ci * 3u + 0u], ref_c[ri * 3u + 0u], 1e-6f) << cfg.name << " gid=" << gid;
+                EXPECT_NEAR(cmp_c[ci * 3u + 1u], ref_c[ri * 3u + 1u], 1e-6f) << cfg.name << " gid=" << gid;
+                EXPECT_NEAR(cmp_c[ci * 3u + 2u], ref_c[ri * 3u + 2u], 1e-6f) << cfg.name << " gid=" << gid;
+                if (cfg.calc_comp) {
+                    EXPECT_NEAR(cmp_comp[ci], ref_comp[ri], 1e-6f) << cfg.name << " gid=" << gid;
+                    EXPECT_NEAR(cmp_dil[ci], ref_dil[ri], 1e-6f) << cfg.name << " gid=" << gid;
+                }
+
+                // CPU reference for 64B VisibleSplat
+                const double qw = h_quats[gid * 4u + 0u];
+                const double qx = h_quats[gid * 4u + 1u];
+                const double qy = h_quats[gid * 4u + 2u];
+                const double qz = h_quats[gid * 4u + 3u];
+                const double qinv = 1.0 / std::sqrt(qw * qw + qx * qx + qy * qy + qz * qz);
+                const double w = qw * qinv, x = qx * qinv, y = qy * qinv, z = qz * qinv;
+                const double x2 = x * x, y2 = y * y, z2 = z * z;
+                const double xy = x * y, xz = x * z, yz = y * z;
+                const double wx = w * x, wy = w * y, wz = w * z;
+                // R[col][row] matching Utils.cuh quat_to_rotmat
+                const double R[3][3] = {
+                    {1.0 - 2.0 * (y2 + z2), 2.0 * (xy + wz), 2.0 * (xz - wy)},
+                    {2.0 * (xy - wz), 1.0 - 2.0 * (x2 + z2), 2.0 * (yz + wx)},
+                    {2.0 * (xz + wy), 2.0 * (yz - wx), 1.0 - 2.0 * (x2 + y2)},
+                };
+                const double raw_s[3] = {
+                    std::exp(double(h_scales[gid * 3u + 0u])),
+                    std::exp(double(h_scales[gid * 3u + 1u])),
+                    std::exp(double(h_scales[gid * 3u + 2u])),
+                };
+                const float exp_smid = gsplat_lfs::free_space_mid_scale(
+                    static_cast<float>(raw_s[0]), static_cast<float>(raw_s[1]), static_cast<float>(raw_s[2]));
+                const double sigma2 = cfg.calc_comp ? double(ref_dil[ri]) : 0.0;
+                const double eff_s[3] = {
+                    std::sqrt(raw_s[0] * raw_s[0] + sigma2),
+                    std::sqrt(raw_s[1] * raw_s[1] + sigma2),
+                    std::sqrt(raw_s[2] * raw_s[2] + sigma2),
+                };
+                // Mt = diag(1/eff_s) * R^T, column-major: Mt[col][row] = R[row][col] / eff_s[row]
+                double Mt[3][3];
+                for (int col = 0; col < 3; ++col) {
+                    for (int row = 0; row < 3; ++row) {
+                        Mt[col][row] = R[row][col] / eff_s[row];
+                    }
+                }
+                const double mx = h_means[gid * 3u + 0u];
+                const double my = h_means[gid * 3u + 1u];
+                const double mz = h_means[gid * 3u + 2u];
+                double ex_x = mx, ex_y = my, ex_z = mz;
+                if (cfg.rs == ::ShutterType::GLOBAL) {
+                    const double dx = cam_ox - mx;
+                    const double dy = cam_oy - my;
+                    const double dz = cam_oz - mz;
+                    ex_x = Mt[0][0] * dx + Mt[1][0] * dy + Mt[2][0] * dz;
+                    ex_y = Mt[0][1] * dx + Mt[1][1] * dy + Mt[2][1] * dz;
+                    ex_z = Mt[0][2] * dx + Mt[1][2] * dy + Mt[2][2] * dz;
+                }
+                const double opac_act = 1.0 / (1.0 + std::exp(-double(h_opacities[gid])));
+                const double opac_eff = opac_act * (cfg.calc_comp ? double(ref_comp[ri]) : 1.0);
+                const float exp_max_gd = (static_cast<float>(opac_eff) >= (1.0f / 255.0f))
+                                             ? static_cast<float>(2.0 * std::log(255.0 * opac_eff) + 1e-3)
+                                             : -1.0f;
+
+                // Pure FP32 (--use_fast_math rsqrtf/__expf/rcp) vs FP64 reference:
+                // error scales with row norm (1/eff_s[row]) for Mt and with (1/eff_s[row])*||cam_o-mean|| for gro.
+                const double d_norm = (cfg.rs == ::ShutterType::GLOBAL)
+                                          ? std::sqrt((cam_ox - mx) * (cam_ox - mx) +
+                                                      (cam_oy - my) * (cam_oy - my) +
+                                                      (cam_oz - mz) * (cam_oz - mz))
+                                          : 1.0;
+                auto mt_tol = [&](const int row) {
+                    return 1e-6f * std::max(1.0f, static_cast<float>(1.0 / eff_s[row]));
+                };
+                auto pos_tol = [&](const int row) {
+                    return 1e-6f * std::max(1.0f, static_cast<float>(d_norm / eff_s[row]));
+                };
+                const auto& vs = cmp_vs[ci];
+                EXPECT_NEAR(vs.xyz_or_gro_opac.x, static_cast<float>(ex_x), pos_tol(0)) << cfg.name << " gid=" << gid;
+                EXPECT_NEAR(vs.xyz_or_gro_opac.y, static_cast<float>(ex_y), pos_tol(1)) << cfg.name << " gid=" << gid;
+                EXPECT_NEAR(vs.xyz_or_gro_opac.z, static_cast<float>(ex_z), pos_tol(2)) << cfg.name << " gid=" << gid;
+                EXPECT_NEAR(vs.xyz_or_gro_opac.w, static_cast<float>(opac_eff), 1e-6f) << cfg.name << " gid=" << gid;
+                EXPECT_NEAR(vs.mt_c0_smid.x, static_cast<float>(Mt[0][0]), mt_tol(0)) << cfg.name << " gid=" << gid;
+                EXPECT_NEAR(vs.mt_c0_smid.y, static_cast<float>(Mt[0][1]), mt_tol(1)) << cfg.name << " gid=" << gid;
+                EXPECT_NEAR(vs.mt_c0_smid.z, static_cast<float>(Mt[0][2]), mt_tol(2)) << cfg.name << " gid=" << gid;
+                EXPECT_NEAR(vs.mt_c0_smid.w, exp_smid, 1e-6f * std::max(1.0f, exp_smid)) << cfg.name << " gid=" << gid;
+                EXPECT_NEAR(vs.mt_c1_maxgd.x, static_cast<float>(Mt[1][0]), mt_tol(0)) << cfg.name << " gid=" << gid;
+                EXPECT_NEAR(vs.mt_c1_maxgd.y, static_cast<float>(Mt[1][1]), mt_tol(1)) << cfg.name << " gid=" << gid;
+                EXPECT_NEAR(vs.mt_c1_maxgd.z, static_cast<float>(Mt[1][2]), mt_tol(2)) << cfg.name << " gid=" << gid;
+                EXPECT_NEAR(vs.mt_c1_maxgd.w, exp_max_gd, 1e-6f * std::max(1.0f, std::fabs(exp_max_gd))) << cfg.name << " gid=" << gid;
+                EXPECT_NEAR(vs.mt_c2_pad.x, static_cast<float>(Mt[2][0]), mt_tol(0)) << cfg.name << " gid=" << gid;
+                EXPECT_NEAR(vs.mt_c2_pad.y, static_cast<float>(Mt[2][1]), mt_tol(1)) << cfg.name << " gid=" << gid;
+                EXPECT_NEAR(vs.mt_c2_pad.z, static_cast<float>(Mt[2][2]), mt_tol(2)) << cfg.name << " gid=" << gid;
+                EXPECT_EQ(vs.mt_c2_pad.w, 0.0f) << cfg.name << " gid=" << gid;
+            }
+        };
+
+        for (const auto& cfg : cases) {
+            const float* const vm1_ptr = cfg.use_vm1 ? d_vm1.ptr<float>() : nullptr;
+            // Reference 2-pass path
+            gsplat_lfs::projection_ut_3dgs_cull_and_select(
+                d_means.ptr<float>(), d_quats.ptr<float>(), d_scales.ptr<float>(), d_opacities.ptr<float>(),
+                d_vm0.ptr<float>(), vm1_ptr, d_K.ptr<float>(),
+                kN, kW, kH, kEps2d, kNear, kFar, kRadiusClip, cfg.calc_comp,
+                cfg.cam, ut, cfg.rs, cfg.rad_ptr, nullptr, nullptr,
+                d_vis_mask.ptr<uint8_t>(), d_ref_vis_gids.ptr<int32_t>(),
+                reinterpret_cast<uint32_t*>(d_ref_nnz.data_ptr()),
+                d_cub_ws.data_ptr(), cub_ws_bytes, nullptr);
+            uint32_t ref_nnz = 0;
+            ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+            ASSERT_EQ(cudaMemcpy(&ref_nnz, d_ref_nnz.data_ptr(), sizeof(uint32_t), cudaMemcpyDeviceToHost), cudaSuccess);
+            ASSERT_GT(ref_nnz, kSmallCap) << cfg.name;
+            ASSERT_LT(ref_nnz, kN) << cfg.name; // verify culling actually removed splats
+
+            gsplat_lfs::projection_ut_3dgs_fused(
+                d_means.ptr<float>(), d_quats.ptr<float>(), d_scales.ptr<float>(), d_opacities.ptr<float>(),
+                d_vm0.ptr<float>(), vm1_ptr, d_K.ptr<float>(),
+                kN, 1u, kW, kH, kEps2d, kNear, kFar, kRadiusClip, cfg.calc_comp,
+                cfg.cam, ut, cfg.rs, cfg.rad_ptr, nullptr, nullptr,
+                d_ref_radii.ptr<int32_t>(), d_ref_means2d.ptr<float>(), d_ref_depths.ptr<float>(),
+                d_ref_conics.ptr<float>(),
+                cfg.calc_comp ? d_ref_comp.ptr<float>() : nullptr,
+                cfg.calc_comp ? d_ref_dil.ptr<float>() : nullptr,
+                nullptr, ref_nnz, d_ref_vis_gids.ptr<int32_t>());
+            ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+            // Overflow test: max_vis_cap = 32 with canaries in [32, kBufCap)
+            fill_canary_i(d_cmp_vis_gids, kBufCap);
+            fill_canary_i(d_cmp_radii, kBufCap * 2u);
+            fill_canary_f(d_cmp_means2d, kBufCap * 2u);
+            fill_canary_f(d_cmp_depths, kBufCap);
+            fill_canary_f(d_cmp_conics, kBufCap * 3u);
+            fill_canary_f(d_cmp_comp, kBufCap);
+            fill_canary_f(d_cmp_dil, kBufCap);
+            fill_canary_bytes(d_cmp_vs, static_cast<size_t>(kBufCap) * sizeof(gsplat_lfs::VisibleSplat));
+            d_cmp_nnz.zero_();
+
+            gsplat_lfs::projection_ut_3dgs_compact(
+                d_means.ptr<float>(), d_quats.ptr<float>(), d_scales.ptr<float>(), d_opacities.ptr<float>(),
+                d_vm0.ptr<float>(), vm1_ptr, d_K.ptr<float>(),
+                kN, kW, kH, kEps2d, kNear, kFar, kRadiusClip, cfg.calc_comp,
+                cfg.cam, ut, cfg.rs, cfg.rad_ptr, nullptr, nullptr,
+                kSmallCap,
+                d_cmp_vis_gids.ptr<int32_t>(), d_cmp_radii.ptr<int32_t>(),
+                d_cmp_means2d.ptr<float>(), d_cmp_depths.ptr<float>(), d_cmp_conics.ptr<float>(),
+                cfg.calc_comp ? d_cmp_comp.ptr<float>() : nullptr,
+                cfg.calc_comp ? d_cmp_dil.ptr<float>() : nullptr,
+                reinterpret_cast<gsplat_lfs::VisibleSplat*>(d_cmp_vs.data_ptr()),
+                reinterpret_cast<uint32_t*>(d_cmp_nnz.data_ptr()),
+                nullptr);
+            ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+            uint32_t overflow_nnz = 0;
+            ASSERT_EQ(cudaMemcpy(&overflow_nnz, d_cmp_nnz.data_ptr(), sizeof(uint32_t), cudaMemcpyDeviceToHost), cudaSuccess);
+            ASSERT_EQ(overflow_nnz, ref_nnz) << cfg.name;
+            check_canary_i(d_cmp_vis_gids, kSmallCap, kBufCap, "vis_gids_overflow");
+            check_canary_i(d_cmp_radii, kSmallCap * 2u, kBufCap * 2u, "radii_overflow");
+            check_canary_f(d_cmp_means2d, kSmallCap * 2u, kBufCap * 2u, "means2d_overflow");
+            check_canary_f(d_cmp_depths, kSmallCap, kBufCap, "depths_overflow");
+            check_canary_f(d_cmp_conics, kSmallCap * 3u, kBufCap * 3u, "conics_overflow");
+            check_canary_f(d_cmp_comp, cfg.calc_comp ? kSmallCap : 0u, kBufCap, "comp_overflow");
+            check_canary_f(d_cmp_dil, cfg.calc_comp ? kSmallCap : 0u, kBufCap, "dil_overflow");
+            check_canary_bytes(d_cmp_vs, static_cast<size_t>(kSmallCap) * sizeof(gsplat_lfs::VisibleSplat),
+                               static_cast<size_t>(kBufCap) * sizeof(gsplat_lfs::VisibleSplat), "visible_splats_overflow");
+
+            // Full rerun at max_vis_cap = kN
+            fill_canary_i(d_cmp_vis_gids, kBufCap);
+            fill_canary_i(d_cmp_radii, kBufCap * 2u);
+            fill_canary_f(d_cmp_means2d, kBufCap * 2u);
+            fill_canary_f(d_cmp_depths, kBufCap);
+            fill_canary_f(d_cmp_conics, kBufCap * 3u);
+            fill_canary_f(d_cmp_comp, kBufCap);
+            fill_canary_f(d_cmp_dil, kBufCap);
+            fill_canary_bytes(d_cmp_vs, static_cast<size_t>(kBufCap) * sizeof(gsplat_lfs::VisibleSplat));
+            d_cmp_nnz.zero_();
+
+            gsplat_lfs::projection_ut_3dgs_compact(
+                d_means.ptr<float>(), d_quats.ptr<float>(), d_scales.ptr<float>(), d_opacities.ptr<float>(),
+                d_vm0.ptr<float>(), vm1_ptr, d_K.ptr<float>(),
+                kN, kW, kH, kEps2d, kNear, kFar, kRadiusClip, cfg.calc_comp,
+                cfg.cam, ut, cfg.rs, cfg.rad_ptr, nullptr, nullptr,
+                kN,
+                d_cmp_vis_gids.ptr<int32_t>(), d_cmp_radii.ptr<int32_t>(),
+                d_cmp_means2d.ptr<float>(), d_cmp_depths.ptr<float>(), d_cmp_conics.ptr<float>(),
+                cfg.calc_comp ? d_cmp_comp.ptr<float>() : nullptr,
+                cfg.calc_comp ? d_cmp_dil.ptr<float>() : nullptr,
+                reinterpret_cast<gsplat_lfs::VisibleSplat*>(d_cmp_vs.data_ptr()),
+                reinterpret_cast<uint32_t*>(d_cmp_nnz.data_ptr()),
+                nullptr);
+            ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+            verify_against_ref(cfg, ref_nnz);
+            check_canary_i(d_cmp_vis_gids, ref_nnz, kBufCap, "vis_gids_tail");
+            check_canary_bytes(d_cmp_vs, static_cast<size_t>(ref_nnz) * sizeof(gsplat_lfs::VisibleSplat),
+                               static_cast<size_t>(kBufCap) * sizeof(gsplat_lfs::VisibleSplat), "visible_splats_tail");
+        }
+
+        // Empty input (N == 0)
+        const uint32_t init_nonzero = 7u;
+        ASSERT_EQ(cudaMemcpy(d_cmp_nnz.data_ptr(), &init_nonzero, sizeof(uint32_t), cudaMemcpyHostToDevice), cudaSuccess);
+        gsplat_lfs::projection_ut_3dgs_compact(
+            d_means.ptr<float>(), d_quats.ptr<float>(), d_scales.ptr<float>(), d_opacities.ptr<float>(),
+            d_vm0.ptr<float>(), nullptr, d_K.ptr<float>(),
+            0u, kW, kH, kEps2d, kNear, kFar, kRadiusClip, false,
+            ::CameraModelType::PINHOLE, ut, ::ShutterType::GLOBAL, nullptr, nullptr, nullptr,
+            0u, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+            reinterpret_cast<uint32_t*>(d_cmp_nnz.data_ptr()), nullptr);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        uint32_t empty_nnz = 999u;
+        ASSERT_EQ(cudaMemcpy(&empty_nnz, d_cmp_nnz.data_ptr(), sizeof(uint32_t), cudaMemcpyDeviceToHost), cudaSuccess);
+        EXPECT_EQ(empty_nnz, 0u);
+
+        // All-culled input (nnz == 0): near_plane > far_plane-free check via far_plane = 0.01f with splats behind camera
+        std::vector<float> h_behind(kSmallCap * 3u, 0.0f);
+        for (uint32_t i = 0; i < kSmallCap; ++i) {
+            h_behind[i * 3u + 2u] = -50.0f;
+        }
+        const Tensor d_behind = Tensor::from_vector(h_behind, {kSmallCap, 3}, Device::CUDA);
+        fill_canary_i(d_cmp_vis_gids, kSmallCap);
+        fill_canary_bytes(d_cmp_vs, static_cast<size_t>(kSmallCap) * sizeof(gsplat_lfs::VisibleSplat));
+        ASSERT_EQ(cudaMemcpy(d_cmp_nnz.data_ptr(), &init_nonzero, sizeof(uint32_t), cudaMemcpyHostToDevice), cudaSuccess);
+        gsplat_lfs::projection_ut_3dgs_compact(
+            d_behind.ptr<float>(), d_quats.ptr<float>(), d_scales.ptr<float>(), d_opacities.ptr<float>(),
+            d_vm0.ptr<float>(), nullptr, d_K.ptr<float>(),
+            kSmallCap, kW, kH, kEps2d, kNear, kFar, kRadiusClip, false,
+            ::CameraModelType::PINHOLE, ut, ::ShutterType::GLOBAL, nullptr, nullptr, nullptr,
+            kSmallCap,
+            d_cmp_vis_gids.ptr<int32_t>(), d_cmp_radii.ptr<int32_t>(),
+            d_cmp_means2d.ptr<float>(), d_cmp_depths.ptr<float>(), d_cmp_conics.ptr<float>(),
+            nullptr, nullptr,
+            reinterpret_cast<gsplat_lfs::VisibleSplat*>(d_cmp_vs.data_ptr()),
+            reinterpret_cast<uint32_t*>(d_cmp_nnz.data_ptr()),
+            nullptr);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        uint32_t all_culled_nnz = 999u;
+        ASSERT_EQ(cudaMemcpy(&all_culled_nnz, d_cmp_nnz.data_ptr(), sizeof(uint32_t), cudaMemcpyDeviceToHost), cudaSuccess);
+        EXPECT_EQ(all_culled_nnz, 0u);
+        check_canary_i(d_cmp_vis_gids, 0u, kSmallCap, "vis_gids_all_culled");
+        check_canary_bytes(d_cmp_vs, 0u, static_cast<size_t>(kSmallCap) * sizeof(gsplat_lfs::VisibleSplat),
+                           "visible_splats_all_culled");
     }
 
 } // namespace

@@ -364,7 +364,7 @@ namespace gsplat_lfs {
         }
 
         // Step 1: Projection
-        {
+        if (!result.skip_projection) {
             GutProfScope prof_proj(GutProfStage::ProjUT, stream);
             projection_ut_3dgs_fused(
                 means, quats, scaled_scales, opacities,

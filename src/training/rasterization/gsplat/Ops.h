@@ -234,6 +234,48 @@ namespace gsplat_lfs {
         size_t cub_ws_bytes,
         cudaStream_t stream = nullptr);
 
+    struct alignas(16) VisibleSplat {
+        float4 xyz_or_gro_opac; // .xyz = world mean (RS) or Mt*(cam_o-mean) (GS); .w = activated_opac * comp
+        float4 mt_c0_smid;      // .xyz = Mt column 0; .w = free_space_mid_scale(raw_act_scale)
+        float4 mt_c1_maxgd;     // .xyz = Mt column 1; .w = max_grayDist (2*__logf(255*opac)+1e-3, or -1.f if opac < 1/255)
+        float4 mt_c2_pad;       // .xyz = Mt column 2; .w = 0.0f
+    };
+    static_assert(sizeof(VisibleSplat) == 64);
+
+    void projection_ut_3dgs_compact(
+        const float* means,
+        const float* quats,
+        const float* scales,
+        const float* opacities,
+        const float* viewmats0,
+        const float* viewmats1,
+        const float* Ks,
+        uint32_t N,
+        uint32_t image_width,
+        uint32_t image_height,
+        float eps2d,
+        float near_plane,
+        float far_plane,
+        float radius_clip,
+        bool calc_compensations,
+        ::CameraModelType camera_model,
+        const ::UnscentedTransformParameters& ut_params,
+        ::ShutterType rs_type,
+        const float* radial_coeffs,
+        const float* tangential_coeffs,
+        const float* thin_prism_coeffs,
+        uint32_t max_vis_cap,
+        int32_t* vis_gids_out,
+        int32_t* radii_out,
+        float* means2d_out,
+        float* depths_out,
+        float* conics_out,
+        float* compensations_out,
+        float* dilations_out,
+        VisibleSplat* visible_splats_out,
+        uint32_t* d_nnz_out,
+        cudaStream_t stream = nullptr);
+
     void launch_scatter_gid_to_vis(
         const int32_t* vis_gids,
         uint32_t nnz,
@@ -530,6 +572,8 @@ namespace gsplat_lfs {
         int32_t* last_ids;        // [C, H, W]
         float* compensations;     // [C, N] optional (can be nullptr)
         float* dilations;         // [C, N] optional (can be nullptr)
+        VisibleSplat* visible_splats = nullptr;
+        bool skip_projection = false;
         // Borrowed from TLS high-water isect cache — do NOT cudaFree.
         int64_t* isect_ids;                  // [n_isects]
         uint32_t* isect_keys32 = nullptr;    // [n_sort] optional 32-bit packed keys

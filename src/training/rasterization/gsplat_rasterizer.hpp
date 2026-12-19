@@ -20,6 +20,10 @@
 #include <string>
 #include <vector>
 
+namespace gsplat_lfs {
+    struct VisibleSplat;
+}
+
 namespace geosun::splat::training {
 
     class RasterizerPhaseArena;
@@ -49,6 +53,7 @@ namespace geosun::splat::training {
         int32_t* last_ids_ptr = nullptr;     // [C, H, W]
         float* compensations_ptr = nullptr;  // [C, N] or nullptr
         float* dilations_ptr = nullptr;      // [C, N] or nullptr
+        const gsplat_lfs::VisibleSplat* visible_splats_ptr = nullptr; // [nnz] compacted AoS or nullptr
 
         // Borrowed from the gsplat TLS VMM intersection cache (do NOT free).
         // Valid from forward through backward on this thread; released by the
