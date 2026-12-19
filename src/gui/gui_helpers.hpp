@@ -16,10 +16,10 @@
 #include <string_view>
 #include <vector>
 
-namespace lfs::gui {
+namespace geosun::splat::gui {
 
-    const char* stateLabel(lfs::app::SessionState st);
-    ImVec4 stateColor(lfs::app::SessionState st);
+    const char* stateLabel(geosun::splat::app::SessionState st);
+    ImVec4 stateColor(geosun::splat::app::SessionState st);
     std::string formatDuration(double sec);
     bool containsCaseInsensitive(std::string_view haystack, std::string_view needle);
     std::string truncateUtf8ToWidth(const std::string& text, float max_width);
@@ -37,4 +37,4 @@ namespace lfs::gui {
         float dpi_scale,
         int& out_selected_idx);
 
-} // namespace lfs::gui
+} // namespace geosun::splat::gui

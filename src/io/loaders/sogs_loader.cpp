@@ -15,13 +15,13 @@
 #include <format>
 #include <fstream>
 
-namespace lfs::io {
+namespace geosun::splat::io {
 
-    // Import types from lfs::core for convenience
-    using lfs::core::DataType;
-    using lfs::core::Device;
-    using lfs::core::SplatData;
-    using lfs::core::Tensor;
+    // Import types from geosun::splat::core for convenience
+    using geosun::splat::core::DataType;
+    using geosun::splat::core::Device;
+    using geosun::splat::core::SplatData;
+    using geosun::splat::core::Tensor;
 
     Result<LoadResult> SogLoader::load(
         const std::filesystem::path& path,
@@ -36,22 +36,22 @@ namespace lfs::io {
         }
 
         // Validate path exists
-        if (!lfs::core::native_fs::exists(path)) {
+        if (!geosun::splat::core::native_fs::exists(path)) {
             return make_error(ErrorCode::PATH_NOT_FOUND,
                               "SOG file/directory does not exist", path);
         }
 
         // Validation only mode
         if (options.validate_only) {
-            LOG_DEBUG("Validation only mode for SOG: {}", lfs::core::path_to_utf8(path));
+            LOG_DEBUG("Validation only mode for SOG: {}", geosun::splat::core::path_to_utf8(path));
 
             bool valid = false;
 
             // Check if it's a .sog bundle
-            if (core::has_extension(path, ".sog") && lfs::core::native_fs::is_regular_file(path)) {
+            if (core::has_extension(path, ".sog") && geosun::splat::core::native_fs::is_regular_file(path)) {
                 // Basic validation - check if it's a valid archive
                 std::ifstream file;
-                if (lfs::core::open_file_for_read(path, std::ios::binary, file)) {
+                if (geosun::splat::core::open_file_for_read(path, std::ios::binary, file)) {
                     // Check for ZIP/archive header (PK)
                     char header[2];
                     file.read(header, 2);
@@ -61,13 +61,13 @@ namespace lfs::io {
                 }
             }
             // Check if it's a directory with meta.json
-            else if (lfs::core::native_fs::is_directory(path)) {
-                if (lfs::core::native_fs::exists(path / "meta.json")) {
+            else if (geosun::splat::core::native_fs::is_directory(path)) {
+                if (geosun::splat::core::native_fs::exists(path / "meta.json")) {
                     valid = true;
                 }
             }
             // Check if it's a meta.json file directly
-            else if (path.filename() == "meta.json" && lfs::core::native_fs::is_regular_file(path)) {
+            else if (path.filename() == "meta.json" && geosun::splat::core::native_fs::is_regular_file(path)) {
                 valid = true;
             }
 
@@ -99,7 +99,7 @@ namespace lfs::io {
             options.progress(50.0f, "Parsing SOG data...");
         }
 
-        LOG_INFO("Loading SOG file: {}", lfs::core::path_to_utf8(path));
+        LOG_INFO("Loading SOG file: {}", geosun::splat::core::path_to_utf8(path));
         std::optional<std::vector<uint8_t>> license_bytes;
         auto splat_result = load_sog(path, &license_bytes);
         if (!splat_result) {
@@ -129,22 +129,22 @@ namespace lfs::io {
     }
 
     bool SogLoader::canLoad(const std::filesystem::path& path) const {
-        if (!lfs::core::native_fs::exists(path)) {
+        if (!geosun::splat::core::native_fs::exists(path)) {
             return false;
         }
 
         // Check for .sog bundle file
-        if (core::has_extension(path, ".sog") && lfs::core::native_fs::is_regular_file(path)) {
+        if (core::has_extension(path, ".sog") && geosun::splat::core::native_fs::is_regular_file(path)) {
             return true;
         }
 
         // Check for directory with meta.json
-        if (lfs::core::native_fs::is_directory(path)) {
-            return lfs::core::native_fs::exists(path / "meta.json");
+        if (geosun::splat::core::native_fs::is_directory(path)) {
+            return geosun::splat::core::native_fs::exists(path / "meta.json");
         }
 
         // Check if it's a meta.json file directly
-        if (path.filename() == "meta.json" && lfs::core::native_fs::is_regular_file(path)) {
+        if (path.filename() == "meta.json" && geosun::splat::core::native_fs::is_regular_file(path)) {
             return true;
         }
 
@@ -163,4 +163,4 @@ namespace lfs::io {
         return 15; // Higher priority than PLY since it's more compact
     }
 
-} // namespace lfs::io
+} // namespace geosun::splat::io

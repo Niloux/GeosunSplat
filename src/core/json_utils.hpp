@@ -8,7 +8,7 @@
 
 #include <nlohmann/json.hpp>
 
-namespace lfs::core {
+namespace geosun::splat::core {
 
     inline bool add_bounded_json_cost(
         const nlohmann::json& value,
@@ -45,4 +45,4 @@ namespace lfs::core {
         return true;
     }
 
-} // namespace lfs::core
+} // namespace geosun::splat::core

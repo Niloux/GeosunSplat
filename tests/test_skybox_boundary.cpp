@@ -23,15 +23,15 @@
 
 namespace {
 
-    lfs::core::Tensor tensor_from_u8(const std::vector<uint8_t>& data, const lfs::core::TensorShape& shape) {
-        using namespace lfs::core;
+    geosun::splat::core::Tensor tensor_from_u8(const std::vector<uint8_t>& data, const geosun::splat::core::TensorShape& shape) {
+        using namespace geosun::splat::core;
         auto cpu = Tensor::empty(shape, Device::CPU, DataType::UInt8);
         std::memcpy(cpu.data_ptr(), data.data(), data.size());
         return cpu.to(Device::CUDA);
     }
 
-    lfs::core::Camera make_pinhole_camera(const int width, const int height, const float focal) {
-        using namespace lfs::core;
+    geosun::splat::core::Camera make_pinhole_camera(const int width, const int height, const float focal) {
+        using namespace geosun::splat::core;
         auto R = Tensor::eye(3, Device::CPU);
         auto T = Tensor::zeros({3}, Device::CPU, DataType::Float32);
         auto rad = Tensor::empty({0}, Device::CPU, DataType::Float32);
@@ -49,7 +49,7 @@ namespace {
     }
 
     TEST(SkyboxBoundaryTest, ResizeMaskNearestPreservesWiresAndSplitsMixedBandsToTransition) {
-        using namespace lfs::core;
+        using namespace geosun::splat::core;
         // 4x4 -> 2x2 blocks:
         // [0,0] mixes 255 & 128 (no 0) -> 192/255 (preserves 1-2px wires)
         // [0,1] pure 255                -> 1.0f
@@ -96,7 +96,7 @@ namespace {
     }
 
     TEST(SkyboxBoundaryTest, FourBandPhotometricWeightAndSymmetricSolidBarrier) {
-        using namespace lfs::core;
+        using namespace geosun::splat::core;
         constexpr int H = 1;
         constexpr int W = 4;
         // Pixels: [0]=Ignore(0), [1]=Sky(128), [2]=TransitionKeep(192), [3]=SolidKeep(255)
@@ -104,8 +104,8 @@ namespace {
         const auto mask_u8 = tensor_from_u8(mask_u8_host, {H, W});
         const auto alpha = Tensor::from_vector({0.25f, 0.50f, 0.50f, 0.25f}, {H, W}, Device::CUDA);
 
-        lfs::training::losses::MaskPreprocessWorkspace ws;
-        const auto photo_w = lfs::training::losses::fuse_photometric_mask_weight(
+        geosun::splat::training::losses::MaskPreprocessWorkspace ws;
+        const auto photo_w = geosun::splat::training::losses::fuse_photometric_mask_weight(
             ws, mask_u8, Tensor{}, true, true);
         cudaDeviceSynchronize();
         const auto pw = photo_w.cpu().to_vector();
@@ -117,7 +117,7 @@ namespace {
 
         const float sky_scale = 2.0f;
         const float solid_scale = 0.4f;
-        const auto pen = lfs::training::losses::fuse_mask_opacity_penalty(
+        const auto pen = geosun::splat::training::losses::fuse_mask_opacity_penalty(
             ws, alpha, mask_u8, Tensor{}, 1.0f, sky_scale, true, true, solid_scale);
         cudaDeviceSynchronize();
         const auto ga = pen.grad_alpha.cpu().to_vector();
@@ -133,7 +133,7 @@ namespace {
         const std::vector<uint8_t> override_host{0, 0, 0, 1};
         const auto legacy_mask = tensor_from_u8(legacy_mask_host, {H, W});
         const auto override_mask = tensor_from_u8(override_host, {H, W});
-        const auto pen_ov = lfs::training::losses::fuse_mask_opacity_penalty(
+        const auto pen_ov = geosun::splat::training::losses::fuse_mask_opacity_penalty(
             ws, alpha_low, legacy_mask, Tensor{}, 1.0f, sky_scale, true, true, solid_scale, override_mask);
         cudaDeviceSynchronize();
         const auto ga_ov = pen_ov.grad_alpha.cpu().to_vector();
@@ -144,7 +144,7 @@ namespace {
         {
             const auto a99 = Tensor::full({1, 1}, 0.99f, Device::CUDA);
             const auto m_t = tensor_from_u8({255}, {1, 1});
-            const auto p99 = lfs::training::losses::fuse_mask_opacity_penalty(
+            const auto p99 = geosun::splat::training::losses::fuse_mask_opacity_penalty(
                 ws, a99, m_t, Tensor{}, 1.0f, 0.0f, true, true, solid_scale);
             cudaDeviceSynchronize();
             EXPECT_NEAR(p99.loss.item(), -solid_scale * std::log(0.99f), 1e-6f);
@@ -156,17 +156,17 @@ namespace {
         for (const float a0 : {0.50f, 0.85f}) {
             const auto a_t = Tensor::full({1, 1}, a0, Device::CUDA);
             const auto m_t = tensor_from_u8({255}, {1, 1});
-            const auto p0 = lfs::training::losses::fuse_mask_opacity_penalty(
+            const auto p0 = geosun::splat::training::losses::fuse_mask_opacity_penalty(
                 ws, a_t, m_t, Tensor{}, 1.0f, 0.0f, true, true, solid_scale);
             cudaDeviceSynchronize();
             const float analytic = p0.grad_alpha.cpu().to_vector()[0];
             EXPECT_LT(analytic, -solid_scale / a0);
             constexpr float kEps = 1e-3f;
-            const auto pp = lfs::training::losses::fuse_mask_opacity_penalty(
+            const auto pp = geosun::splat::training::losses::fuse_mask_opacity_penalty(
                 ws, Tensor::full({1, 1}, a0 + kEps, Device::CUDA), m_t, Tensor{}, 1.0f, 0.0f, true, true, solid_scale);
             cudaDeviceSynchronize();
             const float loss_p = pp.loss.item();
-            const auto pm = lfs::training::losses::fuse_mask_opacity_penalty(
+            const auto pm = geosun::splat::training::losses::fuse_mask_opacity_penalty(
                 ws, Tensor::full({1, 1}, a0 - kEps, Device::CUDA), m_t, Tensor{}, 1.0f, 0.0f, true, true, solid_scale);
             cudaDeviceSynchronize();
             const float loss_m = pm.loss.item();
@@ -176,14 +176,14 @@ namespace {
     }
 
     TEST(SkyboxBoundaryTest, SolidAlphaErrorBoostsOnlySolidKeepPixels) {
-        using namespace lfs::core;
+        using namespace geosun::splat::core;
         constexpr int H = 1;
         constexpr int W = 4;
         const auto mask_u8 = tensor_from_u8({0, 128, 192, 255}, {H, W});
         const auto alpha = Tensor::from_vector({0.1f, 0.1f, 0.1f, 0.2f}, {H, W}, Device::CUDA);
         auto error_map = Tensor::full({H, W}, 0.25f, Device::CUDA);
 
-        lfs::training::kernels::launch_add_solid_alpha_error_u8(
+        geosun::splat::training::kernels::launch_add_solid_alpha_error_u8(
             alpha.ptr<float>(), mask_u8.ptr<uint8_t>(), nullptr,
             error_map.ptr<float>(), H, W, 0.5f, nullptr);
         cudaDeviceSynchronize();
@@ -196,7 +196,7 @@ namespace {
     }
 
     TEST(SkyboxBoundaryTest, SolidAlphaErrorDiffusesHoleToSolidRimOnly) {
-        using namespace lfs::core;
+        using namespace geosun::splat::core;
         constexpr int H = 5;
         constexpr int W = 7;
         // Row 2 layout: [0]=0(ignore), [1]=128(sky), [2]=192(trans), [3]=255(alpha=1, 2px from hole),
@@ -218,7 +218,7 @@ namespace {
         const auto alpha = Tensor::from_vector(alpha_host, {H, W}, Device::CUDA);
         auto error_map = Tensor::zeros({H, W}, Device::CUDA);
 
-        lfs::training::kernels::launch_add_solid_alpha_error_u8(
+        geosun::splat::training::kernels::launch_add_solid_alpha_error_u8(
             alpha.ptr<float>(), mask_u8.ptr<uint8_t>(), nullptr,
             error_map.ptr<float>(), H, W, 0.5f, nullptr);
         cudaDeviceSynchronize();
@@ -234,7 +234,7 @@ namespace {
     }
 
     TEST(SkyboxBoundaryTest, RoiWeightMapRetainsOnlyUnrenderedSolidHoles) {
-        using namespace lfs::core;
+        using namespace geosun::splat::core;
         constexpr int W = 4;
         constexpr int H = 1;
         auto cam = make_pinhole_camera(W, H, 4.0f);
@@ -245,7 +245,7 @@ namespace {
         auto out_aabb = Tensor::empty({H, W}, Device::CUDA, DataType::Float32);
 
         const glm::mat4 identity(1.0f);
-        lfs::training::kernels::launch_roi_weight_map(
+        geosun::splat::training::kernels::launch_roi_weight_map(
             cam.world_view_transform_ptr(), cam.cam_position_ptr(),
             4.0f, 4.0f, 2.0f, 0.5f, W, H,
             identity, glm::vec3(-1.0f, -1.0f, 1.0f), glm::vec3(1.0f, 1.0f, 3.0f),
@@ -262,21 +262,21 @@ namespace {
     }
 
     TEST(SkyboxBoundaryTest, BuildLowerHemisphereSolidMaskMarksGroundKeepOnly) {
-        using namespace lfs::core;
+        using namespace geosun::splat::core;
         constexpr int W = 16;
         constexpr int H = 16;
         auto cam = make_pinhole_camera(W, H, 8.0f);
 
-        lfs::training::BackgroundSHConfig cfg{};
+        geosun::splat::training::BackgroundSHConfig cfg{};
         cfg.cubemap_res = 0;
-        lfs::training::BackgroundSH sky(0, cfg);
+        geosun::splat::training::BackgroundSH sky(0, cfg);
         sky.set_prior_anchor({0.0f, 0.0f, 0.0f}, {0.0f, -1.0f, 0.0f});
 
         std::vector<uint8_t> mask_host(static_cast<size_t>(H * W), 255);
         mask_host[2 * W + 8] = 128;  // upper hemisphere sky
         mask_host[14 * W + 4] = 128; // lower hemisphere sky (e.g. reflection)
         const auto mask_cuda = tensor_from_u8(mask_host, {static_cast<size_t>(H), static_cast<size_t>(W)});
-        lfs::training::BackgroundSHMask bg_mask{.mask = mask_cuda, .segment_and_ignore = true};
+        geosun::splat::training::BackgroundSHMask bg_mask{.mask = mask_cuda, .segment_and_ignore = true};
 
         Tensor solid_out;
         sky.build_lower_hemisphere_solid_mask(cam, bg_mask, solid_out, -0.05f);
@@ -291,7 +291,7 @@ namespace {
     }
 
     TEST(SkyboxBoundaryTest, FillMaskedImagePrefersForegroundOverCloserSkyForIgnorePixels) {
-        using namespace lfs::core;
+        using namespace geosun::splat::core;
         constexpr int H = 4;
         constexpr int W = 48;
         std::vector<uint8_t> img_host(static_cast<size_t>(H * W * 3), 0);
@@ -319,7 +319,7 @@ namespace {
         auto img_cuda = tensor_from_u8(img_host, {static_cast<size_t>(H), static_cast<size_t>(W), 3});
         const auto mask_cuda = tensor_from_u8(mask_host, {static_cast<size_t>(H), static_cast<size_t>(W)});
 
-        lfs::io::MaskedImageFill policy{
+        geosun::splat::io::MaskedImageFill policy{
             .mask = mask_cuda,
             .alpha = false,
             .invert = false,
@@ -328,7 +328,7 @@ namespace {
             .keep_segment_band = true,
             .resize_factor = 1,
             .max_width = 0};
-        lfs::io::fill_masked_image(img_cuda, policy, nullptr);
+        geosun::splat::io::fill_masked_image(img_cuda, policy, nullptr);
         cudaDeviceSynchronize();
 
         const auto out = img_cuda.cpu().to_vector_uint8();
@@ -338,7 +338,7 @@ namespace {
     }
 
     TEST(SkyboxBoundaryTest, GutSkyNullspaceProtectsSolidKeepUsesLinearOpacityAndCubemap) {
-        using namespace lfs::core;
+        using namespace geosun::splat::core;
         constexpr int W = 32;
         constexpr int H = 16;
         constexpr size_t N = 4;
@@ -367,7 +367,7 @@ namespace {
         const auto radii_cuda = Tensor::from_vector(radii_host, {N, 2}, Device::CUDA);
         auto eligible_cuda = Tensor::zeros({N}, Device::CUDA, DataType::UInt8);
 
-        lfs::training::kernels::GutSkyEligibilityInputs elig{};
+        geosun::splat::training::kernels::GutSkyEligibilityInputs elig{};
         elig.means = means_cuda.ptr<float>();
         elig.width = W;
         elig.height = H;
@@ -385,7 +385,7 @@ namespace {
         elig.crop_max[1] = 5.0f;
         elig.crop_max[2] = 10.0f;
 
-        lfs::training::kernels::capture_gut_sky_nullspace_eligibility(
+        geosun::splat::training::kernels::capture_gut_sky_nullspace_eligibility(
             radii_cuda.ptr<int32_t>(), means2d_cuda.ptr<float>(), elig,
             eligible_cuda.ptr<uint8_t>(), N, nullptr, nullptr);
         cudaDeviceSynchronize();
@@ -415,7 +415,7 @@ namespace {
         const auto support_all = tensor_from_u8(std::vector<uint8_t>(32 * 64, 1), {32, 64});
         const auto elig_test = tensor_from_u8({0, 1, 1, 0}, {N});
 
-        lfs::training::kernels::GutSkyNullspaceRegularization sky_reg{};
+        geosun::splat::training::kernels::GutSkyNullspaceRegularization sky_reg{};
         sky_reg.means = means_cuda.ptr<float>();
         sky_reg.sh0 = sh0_cuda.ptr<float>();
         sky_reg.sh0_stride = 3;
@@ -432,7 +432,7 @@ namespace {
         sky_reg.sky_support = support_all.ptr<uint8_t>();
         sky_reg.linear_opacity_grad = true;
 
-        lfs::training::kernels::launch_gut_visible_opacity_regularization(
+        geosun::splat::training::kernels::launch_gut_visible_opacity_regularization(
             opacity_raw.ptr<float>(), coverage.ptr<float>(), nullptr,
             opacity_grad.ptr<float>(), N, 0.0f, inv_area, nullptr, sky_reg);
         cudaDeviceSynchronize();
@@ -451,18 +451,18 @@ namespace {
         constexpr double kPi = 3.14159265358979323846;
 
         auto make_views = [&](const bool with_mask, const uint8_t upper_band_val) {
-            std::vector<lfs::training::ParallaxViewInput> views;
+            std::vector<geosun::splat::training::ParallaxViewInput> views;
             views.reserve(kViews);
             for (int v = 0; v < kViews; ++v) {
                 const double a = 2.0 * kPi * static_cast<double>(v) / static_cast<double>(kViews);
-                lfs::training::ParallaxViewInput view;
+                geosun::splat::training::ParallaxViewInput view;
                 view.rotation_w2c = {1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0};
                 view.cam_center = {2.0 * std::cos(a), 0.0, 2.0 * std::sin(a)};
                 view.fx = 16.0;
                 view.fy = 16.0;
                 view.cx = 16.0;
                 view.cy = 16.0;
-                view.model = static_cast<int>(lfs::core::CameraModelType::PINHOLE);
+                view.model = static_cast<int>(geosun::splat::core::CameraModelType::PINHOLE);
                 view.width = kW;
                 view.height = kH;
                 view.rgb_hwc.resize(static_cast<size_t>(kW) * static_cast<size_t>(kH) * 3u);
@@ -496,35 +496,35 @@ namespace {
             return views;
         };
 
-        lfs::training::BackgroundSHConfig cfg{};
+        geosun::splat::training::BackgroundSHConfig cfg{};
         cfg.cubemap_res = 0;
 
         // 1. Unmasked views with bright upper hemisphere -> open via brightness parallax.
-        lfs::training::BackgroundSH sky_unmasked(3, cfg);
+        geosun::splat::training::BackgroundSH sky_unmasked(3, cfg);
         const auto sum1 = sky_unmasked.fit_parallax_prior_from_views(make_views(false, 255u));
         EXPECT_FALSE(sum1.closed_scene);
         EXPECT_FALSE(sky_unmasked.is_closed_black());
 
         // 2. All views carry {0, 255} authored masks with zero sky (128) pixels -> lock closed.
-        lfs::training::BackgroundSH sky_nosky(3, cfg);
+        geosun::splat::training::BackgroundSH sky_nosky(3, cfg);
         const auto sum2 = sky_nosky.fit_parallax_prior_from_views(make_views(true, 255u));
         EXPECT_TRUE(sum2.closed_scene);
         EXPECT_TRUE(sky_nosky.is_closed_black());
 
         // 3. All views carry {0, 128, 255} masks with sky (128) band -> remain open.
-        lfs::training::BackgroundSH sky_masked(3, cfg);
+        geosun::splat::training::BackgroundSH sky_masked(3, cfg);
         const auto sum3 = sky_masked.fit_parallax_prior_from_views(make_views(true, 128u));
         EXPECT_FALSE(sum3.closed_scene);
         EXPECT_FALSE(sky_masked.is_closed_black());
 
         // 4. All views carry {0, 192, 255} masks (transition band present, zero 128 pixels) -> remain open.
-        lfs::training::BackgroundSH sky_transition(3, cfg);
+        geosun::splat::training::BackgroundSH sky_transition(3, cfg);
         const auto sum4 = sky_transition.fit_parallax_prior_from_views(make_views(true, 192u));
         EXPECT_FALSE(sum4.closed_scene);
         EXPECT_FALSE(sky_transition.is_closed_black());
 
         // 5. All views carry {0, 255} masks with allow_closed_without_sky_mask = false -> remain open.
-        lfs::training::BackgroundSH sky_disallowed(3, cfg);
+        geosun::splat::training::BackgroundSH sky_disallowed(3, cfg);
         const auto sum5 = sky_disallowed.fit_parallax_prior_from_views(make_views(true, 255u), false);
         EXPECT_FALSE(sum5.closed_scene);
         EXPECT_FALSE(sky_disallowed.is_closed_black());

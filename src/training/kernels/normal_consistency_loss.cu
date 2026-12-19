@@ -10,7 +10,7 @@
 
 #include "kernel_stream.hpp"
 
-namespace lfs::training::kernels {
+namespace geosun::splat::training::kernels {
     namespace {
         namespace slots = normal_consistency_slots;
 
@@ -292,7 +292,7 @@ namespace lfs::training::kernels {
 #pragma unroll
             for (int i = 0; i < N; ++i) {
                 __syncthreads();
-                const double reduced = lfs::core::warp_ops::block_reduce_sum(vals[i]);
+                const double reduced = geosun::splat::core::warp_ops::block_reduce_sum(vals[i]);
                 if (threadIdx.x == 0) {
                     out[i * num_blocks + blockIdx.x] = reduced;
                 }
@@ -313,7 +313,7 @@ namespace lfs::training::kernels {
 #pragma unroll
             for (int k = 0; k < N; ++k) {
                 __syncthreads();
-                sums[k] = lfs::core::warp_ops::block_reduce_sum(sums[k]);
+                sums[k] = geosun::splat::core::warp_ops::block_reduce_sum(sums[k]);
             }
         }
 
@@ -549,4 +549,4 @@ namespace lfs::training::kernels {
         }
     }
 
-} // namespace lfs::training::kernels
+} // namespace geosun::splat::training::kernels

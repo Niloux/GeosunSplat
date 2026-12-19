@@ -8,7 +8,7 @@
 
 #include <stdexcept>
 
-namespace lfs::core::prop {
+namespace geosun::splat::core::prop {
 
     PropertyRegistry& PropertyRegistry::instance() {
         static PropertyRegistry registry;
@@ -153,4 +153,4 @@ namespace lfs::core::prop {
         }
     }
 
-} // namespace lfs::core::prop
+} // namespace geosun::splat::core::prop

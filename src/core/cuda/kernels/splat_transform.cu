@@ -5,7 +5,7 @@
 #include <algorithm>
 #include <cstring>
 
-namespace lfs::core::cuda {
+namespace geosun::splat::core::cuda {
     namespace {
         __global__ void transform_geometry(splat_transform::LinearTransform matrix,
                                            const float* scales, const float* rotations,
@@ -90,4 +90,4 @@ namespace lfs::core::cuda {
         }
         return true;
     }
-} // namespace lfs::core::cuda
+} // namespace geosun::splat::core::cuda

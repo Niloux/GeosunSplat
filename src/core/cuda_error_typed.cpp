@@ -7,7 +7,7 @@
 
 #include <format>
 
-namespace lfs::core {
+namespace geosun::splat::core {
     namespace {
 
         [[nodiscard]] std::string cuda_typed_error_text(const cudaError_t error) {
@@ -190,4 +190,4 @@ namespace lfs::core {
                               seed.first_sequence, seed.last_sequence)));
     }
 
-} // namespace lfs::core
+} // namespace geosun::splat::core

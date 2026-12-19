@@ -19,7 +19,7 @@
 
 #include "kernel_stream.hpp"
 
-namespace lfs::filters {
+namespace geosun::splat::filters {
 
     // Adapted from a reference Canny edge filter implementation (Apache-2.0); raw CHW input/output pointers instead of batched HWC.
     __constant__ float CANNY_GAUSSIAN_BLUR_5x5[25] = {
@@ -33,9 +33,9 @@ namespace lfs::filters {
         -1.0f, 0.0f, 1.0f,
         -2.0f, 0.0f, 2.0f,
         -1.0f, 0.0f, 1.0f};
-} // namespace lfs::filters
+} // namespace geosun::splat::filters
 
-namespace lfs::training::kernels {
+namespace geosun::splat::training::kernels {
 
     template <typename T>
     __device__ __forceinline__ float canny_input_value(const T* input, const int idx) {
@@ -116,7 +116,7 @@ namespace lfs::training::kernels {
             for (int cy = -2; cy <= 2; ++cy) {
 #pragma unroll
                 for (int cx = -2; cx <= 2; ++cx) {
-                    const float conv_weight = lfs::filters::CANNY_GAUSSIAN_BLUR_5x5[(cy + 2) * 5 + (cx + 2)];
+                    const float conv_weight = geosun::splat::filters::CANNY_GAUSSIAN_BLUR_5x5[(cy + 2) * 5 + (cx + 2)];
                     const int yi = y - HALO1 + cy;
                     const int xi = x - HALO1 + cx;
                     total += conv_weight * shared_pixels[yi + HALO][xi + HALO];
@@ -142,8 +142,8 @@ namespace lfs::training::kernels {
             for (int cy = -1; cy <= 1; ++cy) {
 #pragma unroll
                 for (int cx = -1; cx <= 1; ++cx) {
-                    const float conv_weight_1 = lfs::filters::CANNY_SOBEL_3x3[(cy + 1) * 3 + (cx + 1)];
-                    const float conv_weight_2 = lfs::filters::CANNY_SOBEL_3x3[(cx + 1) * 3 + (cy + 1)];
+                    const float conv_weight_1 = geosun::splat::filters::CANNY_SOBEL_3x3[(cy + 1) * 3 + (cx + 1)];
+                    const float conv_weight_2 = geosun::splat::filters::CANNY_SOBEL_3x3[(cx + 1) * 3 + (cy + 1)];
                     const int yi = y - HALO2 + cy;
                     const int xi = x - HALO2 + cx;
                     const float value = shared_blurred[yi + HALO1][xi + HALO1];
@@ -324,38 +324,38 @@ namespace lfs::training::kernels {
     } // namespace
 
     void compute_edge_weight_map(
-        const lfs::core::Tensor& image,
-        const lfs::core::Tensor& photometric_mask,
+        const geosun::splat::core::Tensor& image,
+        const geosun::splat::core::Tensor& photometric_mask,
         const MaskPhotoMode mask_mode,
-        lfs::core::Tensor& edges,
+        geosun::splat::core::Tensor& edges,
         cudaStream_t stream,
-        lfs::core::Tensor* float_scratch) {
-        LFS_ASSERT_MSG(image.is_valid() && image.device() == lfs::core::Device::CUDA && image.ndim() == 3 &&
+        geosun::splat::core::Tensor* float_scratch) {
+        LFS_ASSERT_MSG(image.is_valid() && image.device() == geosun::splat::core::Device::CUDA && image.ndim() == 3 &&
                            image.shape()[0] >= 3,
                        "edge-weight input must be CUDA CHW image data");
         const size_t height = image.shape()[1];
         const size_t width = image.shape()[2];
         LFS_ASSERT_MSG(edges.is_valid() &&
-                           (edges.dtype() == lfs::core::DataType::Float32 ||
-                            edges.dtype() == lfs::core::DataType::Float16) &&
+                           (edges.dtype() == geosun::splat::core::DataType::Float32 ||
+                            edges.dtype() == geosun::splat::core::DataType::Float16) &&
                            edges.ndim() == 2 &&
                            edges.shape()[0] == height && edges.shape()[1] == width,
                        "edge-weight output must be a Float32 or Float16 [H,W] map");
         stream = resolve_stream(stream);
-        const bool fp16_out = edges.dtype() == lfs::core::DataType::Float16;
-        lfs::core::Tensor local_scratch;
-        lfs::core::Tensor* work = &edges;
+        const bool fp16_out = edges.dtype() == geosun::splat::core::DataType::Float16;
+        geosun::splat::core::Tensor local_scratch;
+        geosun::splat::core::Tensor* work = &edges;
         if (fp16_out) {
-            const lfs::core::TensorShape map_shape{height, width};
+            const geosun::splat::core::TensorShape map_shape{height, width};
             if (float_scratch != nullptr) {
                 if (!float_scratch->is_valid() || float_scratch->shape() != map_shape ||
-                    float_scratch->dtype() != lfs::core::DataType::Float32) {
-                    *float_scratch = lfs::core::Tensor::empty_exact(map_shape, lfs::core::DataType::Float32);
+                    float_scratch->dtype() != geosun::splat::core::DataType::Float32) {
+                    *float_scratch = geosun::splat::core::Tensor::empty_exact(map_shape, geosun::splat::core::DataType::Float32);
                 }
                 float_scratch->set_stream(stream);
                 work = float_scratch;
             } else {
-                local_scratch = lfs::core::Tensor::empty(map_shape, lfs::core::Device::CUDA, lfs::core::DataType::Float32);
+                local_scratch = geosun::splat::core::Tensor::empty(map_shape, geosun::splat::core::Device::CUDA, geosun::splat::core::DataType::Float32);
                 local_scratch.set_stream(stream);
                 work = &local_scratch;
             }
@@ -363,31 +363,31 @@ namespace lfs::training::kernels {
 
         const int h = static_cast<int>(height);
         const int w = static_cast<int>(width);
-        const lfs::core::Tensor mask = photometric_mask.is_valid() && photometric_mask.numel() > 0
+        const geosun::splat::core::Tensor mask = photometric_mask.is_valid() && photometric_mask.numel() > 0
                                            ? (photometric_mask.ndim() == 3 ? photometric_mask.squeeze(0) : photometric_mask)
-                                           : lfs::core::Tensor{};
+                                           : geosun::splat::core::Tensor{};
         if (mask.is_valid()) {
             LFS_ASSERT_MSG(mask.ndim() == 2 && mask.shape()[0] == height && mask.shape()[1] == width &&
-                               mask.device() == lfs::core::Device::CUDA,
+                               mask.device() == geosun::splat::core::Device::CUDA,
                            "edge-weight mask must be a CUDA [H,W] map matching the image");
             mask.sync_to_stream(stream);
         }
 
         float* const work_ptr = work->ptr<float>();
-        if (image.dtype() == lfs::core::DataType::UInt8) {
+        if (image.dtype() == geosun::splat::core::DataType::UInt8) {
             if (!mask.is_valid())
                 launch_fused_canny_edge_filter_chw(image.ptr<uint8_t>(), work_ptr, h, w, stream);
-            else if (mask.dtype() == lfs::core::DataType::Float32)
+            else if (mask.dtype() == geosun::splat::core::DataType::Float32)
                 launch_fused_canny_edge_filter_chw_impl<uint8_t, float>(
                     image.ptr<uint8_t>(), mask.ptr<float>(), work_ptr, h, w, mask_mode, stream);
             else
                 launch_fused_canny_edge_filter_chw_impl<uint8_t, uint8_t>(
                     image.ptr<uint8_t>(), mask.ptr<uint8_t>(), work_ptr, h, w, mask_mode, stream);
         } else {
-            LFS_ASSERT_MSG(image.dtype() == lfs::core::DataType::Float32, "edge-weight input must be float32 or uint8");
+            LFS_ASSERT_MSG(image.dtype() == geosun::splat::core::DataType::Float32, "edge-weight input must be float32 or uint8");
             if (!mask.is_valid())
                 launch_fused_canny_edge_filter_chw(image.ptr<float>(), work_ptr, h, w, stream);
-            else if (mask.dtype() == lfs::core::DataType::Float32)
+            else if (mask.dtype() == geosun::splat::core::DataType::Float32)
                 launch_fused_canny_edge_filter_chw_impl<float, float>(
                     image.ptr<float>(), mask.ptr<float>(), work_ptr, h, w, mask_mode, stream);
             else
@@ -396,7 +396,7 @@ namespace lfs::training::kernels {
         }
 
         if (mask.is_valid()) {
-            if (mask.dtype() == lfs::core::DataType::Float32) {
+            if (mask.dtype() == geosun::splat::core::DataType::Float32) {
                 launch_zero_where_photometric_weight_is_zero_f32(work_ptr, mask.ptr<float>(), h, w, mask_mode, stream);
             } else {
                 launch_zero_where_photometric_weight_is_zero_u8(work_ptr, mask.ptr<uint8_t>(), h, w, mask_mode, stream);
@@ -447,17 +447,17 @@ namespace lfs::training::kernels {
         }
     } // namespace
 
-    lfs::core::Tensor quantize_to_8bit_grid(const lfs::core::Tensor& image) {
+    geosun::splat::core::Tensor quantize_to_8bit_grid(const geosun::splat::core::Tensor& image) {
         return quantize_to_grid(image, 255.0f);
     }
 
-    lfs::core::Tensor quantize_to_grid(const lfs::core::Tensor& image, const float levels) {
-        assert(image.device() == lfs::core::Device::CUDA && image.dtype() == lfs::core::DataType::Float32);
+    geosun::splat::core::Tensor quantize_to_grid(const geosun::splat::core::Tensor& image, const float levels) {
+        assert(image.device() == geosun::splat::core::Device::CUDA && image.dtype() == geosun::splat::core::DataType::Float32);
         assert(levels >= 1.0f);
         const cudaStream_t stream = resolve_stream(image.stream());
         const auto source = image.contiguous();
         source.sync_to_stream(stream);
-        auto out = lfs::core::Tensor::empty(source.shape(), lfs::core::Device::CUDA, lfs::core::DataType::Float32);
+        auto out = geosun::splat::core::Tensor::empty(source.shape(), geosun::splat::core::Device::CUDA, geosun::splat::core::DataType::Float32);
         out.set_stream(stream);
         const std::size_t n = source.numel();
         if (n == 0)
@@ -470,11 +470,11 @@ namespace lfs::training::kernels {
         return out;
     }
 
-    lfs::core::Tensor composite_over_background(const lfs::core::Tensor& rgb,
-                                                const lfs::core::Tensor& alpha,
-                                                const lfs::core::Tensor& background) {
-        using lfs::core::DataType;
-        assert(rgb.device() == lfs::core::Device::CUDA && rgb.ndim() == 3 && rgb.shape()[0] == 3);
+    geosun::splat::core::Tensor composite_over_background(const geosun::splat::core::Tensor& rgb,
+                                                const geosun::splat::core::Tensor& alpha,
+                                                const geosun::splat::core::Tensor& background) {
+        using geosun::splat::core::DataType;
+        assert(rgb.device() == geosun::splat::core::Device::CUDA && rgb.ndim() == 3 && rgb.shape()[0] == 3);
         assert(rgb.dtype() == DataType::Float32 || rgb.dtype() == DataType::UInt8);
         const size_t height = rgb.shape()[1], width = rgb.shape()[2];
         assert(alpha.dtype() == DataType::Float32 && alpha.numel() == height * width);
@@ -487,7 +487,7 @@ namespace lfs::training::kernels {
         source.sync_to_stream(stream);
         coverage.sync_to_stream(stream);
         backdrop.sync_to_stream(stream);
-        auto out = lfs::core::Tensor::empty(source.shape(), lfs::core::Device::CUDA, DataType::Float32);
+        auto out = geosun::splat::core::Tensor::empty(source.shape(), geosun::splat::core::Device::CUDA, DataType::Float32);
         out.set_stream(stream);
         const bool per_pixel = backdrop.numel() != 3;
         const float* color = per_pixel ? nullptr : backdrop.ptr<float>();
@@ -501,4 +501,4 @@ namespace lfs::training::kernels {
         }
         return out;
     }
-} // namespace lfs::training::kernels
+} // namespace geosun::splat::training::kernels

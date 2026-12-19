@@ -10,7 +10,7 @@
 #include <mutex>
 #include <vector>
 
-namespace lfs::core {
+namespace geosun::splat::core {
 
     // Process-wide pool of cudaEventDisableTiming events. Cross-stream waits and
     // deferred frees record events in hot paths; pooling avoids per-call
@@ -70,4 +70,4 @@ namespace lfs::core {
     // the pools), which drops the handle from the registry first.
     LFS_CORE_API void bridgeStreams(cudaStream_t from, cudaStream_t to);
 
-} // namespace lfs::core
+} // namespace geosun::splat::core

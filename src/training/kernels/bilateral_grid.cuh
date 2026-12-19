@@ -5,7 +5,7 @@
 #pragma once
 #include <cuda_runtime.h>
 
-namespace lfs::training::kernels {
+namespace geosun::splat::training::kernels {
 
     // Slice forwards may write output over rgb, and slice backwards may write grad_rgb over grad_output: every
     // pixel is read before it is written, and the grid gradient is taken before grad_rgb.
@@ -205,4 +205,4 @@ namespace lfs::training::kernels {
         float scale_avg, float scale_avg_sq,
         cudaStream_t stream = nullptr);
 
-} // namespace lfs::training::kernels
+} // namespace geosun::splat::training::kernels

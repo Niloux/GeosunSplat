@@ -15,7 +15,7 @@
 #include <string_view>
 #include <vector>
 
-namespace lfs::gui {
+namespace geosun::splat::gui {
 
     void update_unread_logs(GuiAppContext& ctx) {
         const auto& logs = ctx.session.logs();
@@ -28,9 +28,9 @@ namespace lfs::gui {
                 ctx.last_seen_log_count = 0;
             for (size_t i = ctx.last_seen_log_count; i < logs.size(); ++i) {
                 const auto lvl = logs[i].level;
-                if (lvl == lfs::core::LogLevel::Error || lvl == lfs::core::LogLevel::Critical)
+                if (lvl == geosun::splat::core::LogLevel::Error || lvl == geosun::splat::core::LogLevel::Critical)
                     ctx.has_unread_err = true;
-                else if (lvl == lfs::core::LogLevel::Warn)
+                else if (lvl == geosun::splat::core::LogLevel::Warn)
                     ctx.has_unread_warn = true;
             }
             ctx.last_seen_log_count = logs.size();
@@ -58,11 +58,11 @@ namespace lfs::gui {
         filtered_indices.reserve(logs.size());
         for (size_t i = 0; i < logs.size(); ++i) {
             const auto lvl = logs[i].level;
-            if (ctx.log_filter_level == 1 && lvl != lfs::core::LogLevel::Warn &&
-                lvl != lfs::core::LogLevel::Error && lvl != lfs::core::LogLevel::Critical)
+            if (ctx.log_filter_level == 1 && lvl != geosun::splat::core::LogLevel::Warn &&
+                lvl != geosun::splat::core::LogLevel::Error && lvl != geosun::splat::core::LogLevel::Critical)
                 continue;
-            if (ctx.log_filter_level == 2 && lvl != lfs::core::LogLevel::Error &&
-                lvl != lfs::core::LogLevel::Critical)
+            if (ctx.log_filter_level == 2 && lvl != geosun::splat::core::LogLevel::Error &&
+                lvl != geosun::splat::core::LogLevel::Critical)
                 continue;
             if (ctx.log_search[0] != '\0' && !containsCaseInsensitive(logs[i].text, ctx.log_search))
                 continue;
@@ -136,13 +136,13 @@ namespace lfs::gui {
                 const auto& entry = logs[filtered_indices[static_cast<size_t>(row)]];
                 ImVec4 body_col = theme::colors::kTextSecondary;
                 ImVec4 lvl_col = theme::colors::kTextMuted;
-                if (entry.level == lfs::core::LogLevel::Error || entry.level == lfs::core::LogLevel::Critical) {
+                if (entry.level == geosun::splat::core::LogLevel::Error || entry.level == geosun::splat::core::LogLevel::Critical) {
                     body_col = theme::colors::kDangerHover;
                     lvl_col = theme::colors::kDanger;
-                } else if (entry.level == lfs::core::LogLevel::Warn) {
+                } else if (entry.level == geosun::splat::core::LogLevel::Warn) {
                     body_col = theme::colors::kWarning;
                     lvl_col = theme::colors::kWarning;
-                } else if (entry.level == lfs::core::LogLevel::Info) {
+                } else if (entry.level == geosun::splat::core::LogLevel::Info) {
                     body_col = theme::colors::kTextPrimary;
                     lvl_col = ImVec4(theme::colors::kInfo.x, theme::colors::kInfo.y, theme::colors::kInfo.z, 0.85f);
                 }
@@ -263,4 +263,4 @@ namespace lfs::gui {
         ImGui::PopStyleVar();
     }
 
-} // namespace lfs::gui
+} // namespace geosun::splat::gui

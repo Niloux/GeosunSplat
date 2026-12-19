@@ -3,7 +3,7 @@
 
 #include "internal/tensor_impl.hpp"
 
-namespace lfs::core {
+namespace geosun::splat::core {
 
     Tensor Tensor::from_external_owner(void* data,
                                        TensorShape shape,
@@ -257,4 +257,4 @@ namespace lfs::core {
         return load(LoadOp::Eye, args);
     }
 
-} // namespace lfs::core
+} // namespace geosun::splat::core

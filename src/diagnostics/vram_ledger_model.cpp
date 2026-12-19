@@ -10,7 +10,7 @@
 #include <map>
 #include <stdexcept>
 
-namespace lfs::diagnostics {
+namespace geosun::splat::diagnostics {
     namespace {
 
         [[nodiscard]] bool starts_with(const std::string_view s, const std::string_view prefix) {
@@ -888,4 +888,4 @@ namespace lfs::diagnostics {
         return out;
     }
 
-} // namespace lfs::diagnostics
+} // namespace geosun::splat::diagnostics

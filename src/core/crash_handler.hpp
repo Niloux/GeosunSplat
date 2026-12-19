@@ -7,7 +7,7 @@
 #include <functional>
 #include <string_view>
 
-namespace lfs::core {
+namespace geosun::splat::core {
 
     // Installs process-wide last-resort diagnostics. Call only after the ABI
     // tripwire: a stale core must never execute current-core startup hooks.
@@ -73,4 +73,4 @@ namespace lfs::core {
     // if fn threw. Use at a single outermost dispatch site.
     LFS_CORE_API int run_with_exception_firewall(const std::function<int()>& fn) noexcept;
 
-} // namespace lfs::core
+} // namespace geosun::splat::core

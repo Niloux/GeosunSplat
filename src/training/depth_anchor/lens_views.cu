@@ -9,7 +9,7 @@
 
 #include <cmath>
 
-namespace lfs::preprocessing {
+namespace geosun::splat::preprocessing {
     namespace {
 
         constexpr int kThreads = 256;
@@ -237,10 +237,10 @@ namespace lfs::preprocessing {
     } // namespace
 
     float lens_max_angle(const LensCamera& camera) {
-        const auto model = static_cast<lfs::core::CameraModelType>(camera.projection.model);
-        if (model != lfs::core::CameraModelType::FISHEYE && model != lfs::core::CameraModelType::THIN_PRISM_FISHEYE)
+        const auto model = static_cast<geosun::splat::core::CameraModelType>(camera.projection.model);
+        if (model != geosun::splat::core::CameraModelType::FISHEYE && model != geosun::splat::core::CameraModelType::THIN_PRISM_FISHEYE)
             return 0.0f;
-        return static_cast<float>(lfs::core::fisheye_radial_limit(camera.projection.radial));
+        return static_cast<float>(geosun::splat::core::fisheye_radial_limit(camera.projection.radial));
     }
 
     void lens_rays(const LensCamera& camera, float* rays, cudaStream_t stream) {
@@ -292,4 +292,4 @@ namespace lfs::preprocessing {
         LFS_CUDA_LAUNCH_CHECK(stream, "lens.blend");
     }
 
-} // namespace lfs::preprocessing
+} // namespace geosun::splat::preprocessing

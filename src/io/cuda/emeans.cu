@@ -21,10 +21,10 @@
 #include <unordered_map>
 #include <vector>
 
-namespace lfs::io {
+namespace geosun::splat::io {
 
-    using lfs::core::DataType;
-    using lfs::core::Device;
+    using geosun::splat::core::DataType;
+    using geosun::splat::core::Device;
 
     namespace {
 
@@ -50,10 +50,10 @@ namespace lfs::io {
             std::uint32_t p,
             std::uint32_t k,
             std::uint32_t slots_per_primitive) {
-            const std::uint32_t block = p / lfs::core::kShReorderSize;
-            const std::uint32_t lane = p % lfs::core::kShReorderSize;
-            return block * (slots_per_primitive * lfs::core::kShReorderSize) +
-                   k * lfs::core::kShReorderSize + lane;
+            const std::uint32_t block = p / geosun::splat::core::kShReorderSize;
+            const std::uint32_t lane = p % geosun::splat::core::kShReorderSize;
+            return block * (slots_per_primitive * geosun::splat::core::kShReorderSize) +
+                   k * geosun::splat::core::kShReorderSize + lane;
         }
 
         __device__ __forceinline__ float float4_component(const float4 v, const std::uint32_t component) {
@@ -126,7 +126,7 @@ namespace lfs::io {
                                                 const size_t total,
                                                 unsigned int* __restrict__ max_bits) {
             constexpr int SLOTS = (N_DIMS + 3) / 4;
-            constexpr int R = static_cast<int>(lfs::core::kShReorderSize);
+            constexpr int R = static_cast<int>(geosun::splat::core::kShReorderSize);
             float m = 0.0f;
             for (size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < total;
                  i += static_cast<size_t>(gridDim.x) * blockDim.x) {
@@ -1039,7 +1039,7 @@ namespace lfs::io {
             const double batch_coefficient = n > 2'000'000 ? 0.0044 : 0.035;
             const double raw_batch = batch_coefficient * std::pow(kd, 0.13) * std::pow(nd, 0.88) * std::pow(td, 0.81);
             const int log2_batch = std::clamp(static_cast<int>(std::lround(std::log2(std::max(raw_batch, 1.0)))),
-                                              static_cast<int>(std::log2(lfs::core::kShReorderSize)), 30);
+                                              static_cast<int>(std::log2(geosun::splat::core::kShReorderSize)), 30);
             EMeansSchedule schedule;
             schedule.batch_size = static_cast<int>(std::min<long long>(1LL << log2_batch, n));
             schedule.batches_per_epoch = std::max(1, n / schedule.batch_size);
@@ -1079,7 +1079,7 @@ namespace lfs::io {
                                                       const int n,
                                                       const size_t total) {
             const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-            constexpr int R = static_cast<int>(lfs::core::kShReorderSize);
+            constexpr int R = static_cast<int>(geosun::splat::core::kShReorderSize);
             if (i >= total)
                 return;
             const int block = static_cast<int>(i / (SLOTS * R));
@@ -1558,7 +1558,7 @@ namespace lfs::io {
                 auto centroids = Tensor::zeros({static_cast<size_t>(n), static_cast<size_t>(N_DIMS)},
                                                Device::CUDA, DataType::Float32);
                 auto labels = Tensor::arange(n).to(DataType::Int32).cuda();
-                const auto ticket = ::lfs::core::cuda_record_range(nullptr, "io.emeans.gather_points");
+                const auto ticket = ::geosun::splat::core::cuda_record_range(nullptr, "io.emeans.gather_points");
                 gather_swizzled_centroids_kernel<N_DIMS><<<(n + BLOCK_SIZE - 1) / BLOCK_SIZE, BLOCK_SIZE>>>(
                     d_shN, labels.ptr<int>(), centroids.ptr<float>(), n);
                 LFS_CUDA_LAUNCH_CHECK(nullptr, "io.emeans.gather_swizzled_centroids");
@@ -1572,7 +1572,7 @@ namespace lfs::io {
             // final labels always come from an exact assignment.
             const bool use_ivf = k >= EMEANS_IVF_MIN_K;
 
-            const size_t padded_n = lfs::core::sh_swizzled_padded_n(static_cast<size_t>(n));
+            const size_t padded_n = geosun::splat::core::sh_swizzled_padded_n(static_cast<size_t>(n));
             auto max_bits = Tensor::zeros({1}, Device::CUDA, DataType::Int32);
             const size_t input_slots = padded_n * SLOTS;
             const unsigned max_abs_blocks = static_cast<unsigned>(std::min<size_t>(
@@ -1588,7 +1588,7 @@ namespace lfs::io {
 
             // Each batch is gathered through the permutation into a batch-sized
             // swizzled buffer, so training never holds a second copy of the input.
-            const size_t batch_slots = lfs::core::sh_swizzled_padded_n(static_cast<size_t>(B)) * SLOTS;
+            const size_t batch_slots = geosun::splat::core::sh_swizzled_padded_n(static_cast<size_t>(B)) * SLOTS;
             auto batch_points = Tensor::empty({batch_slots * 4}, Device::CUDA, DataType::Float32);
             auto* d_batch = reinterpret_cast<float4*>(batch_points.ptr<float>());
             const auto gather_blocks = static_cast<unsigned>((batch_slots + BLOCK_SIZE - 1) / BLOCK_SIZE);
@@ -1635,7 +1635,7 @@ namespace lfs::io {
                     sorted_keys.ptr<std::uint32_t>(), identity.ptr<int>(), order.ptr<int>(), n));
             };
 
-            const auto ticket = ::lfs::core::cuda_record_range(nullptr, "io.emeans.train");
+            const auto ticket = ::geosun::splat::core::cuda_record_range(nullptr, "io.emeans.train");
             shuffle(0);
             // RandomChoice initialization: the first k rows of a uniform permutation.
             emeans_init_centroids_kernel<N_DIMS><<<grid_k, BLOCK_SIZE>>>(
@@ -1794,7 +1794,7 @@ namespace lfs::io {
             return {Tensor(), Tensor()};
         }
         const auto required_floats = static_cast<int64_t>(
-            lfs::core::sh_swizzled_float_count(static_cast<size_t>(n_points),
+            geosun::splat::core::sh_swizzled_float_count(static_cast<size_t>(n_points),
                                                static_cast<std::uint32_t>(sh_coeffs)));
         if (shN_swizzled.numel() < required_floats) {
             LOG_ERROR("emeans_sh_swizzled input has %zu floats but needs at least %lld for %d points",
@@ -1815,4 +1815,4 @@ namespace lfs::io {
         }
     }
 
-} // namespace lfs::io
+} // namespace geosun::splat::io

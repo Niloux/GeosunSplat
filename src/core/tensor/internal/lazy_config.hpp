@@ -6,7 +6,7 @@
 #include "core/export.hpp"
 #include <cstdint>
 
-namespace lfs::core {
+namespace geosun::splat::core {
 
     struct LazyTelemetrySnapshot {
         uint64_t expr_nodes_created = 0;
@@ -36,4 +36,4 @@ namespace lfs::core {
 
     } // namespace internal
 
-} // namespace lfs::core
+} // namespace geosun::splat::core

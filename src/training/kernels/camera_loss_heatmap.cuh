@@ -6,7 +6,7 @@
 #include <cstddef>
 #include <cuda_runtime.h>
 
-namespace lfs::training::kernels {
+namespace geosun::splat::training::kernels {
 
     void launch_update_camera_loss_heatmap(
         const float* loss_scalar,
@@ -17,4 +17,4 @@ namespace lfs::training::kernels {
         std::size_t slot_count,
         cudaStream_t stream);
 
-} // namespace lfs::training::kernels
+} // namespace geosun::splat::training::kernels

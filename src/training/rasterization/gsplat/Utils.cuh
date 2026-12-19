@@ -311,10 +311,10 @@ namespace gsplat_lfs {
         }
         const auto err = cudaFuncSetAttribute(
             kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
-        lfs::core::ensure_cuda_success(
+        geosun::splat::core::ensure_cuda_success(
             err,
             "cudaFuncSetAttribute(dynamic shared memory)",
-            lfs::core::detail::format_cuda_safe("{} requested_bytes={}", what, smem),
+            geosun::splat::core::detail::format_cuda_safe("{} requested_bytes={}", what, smem),
             LFS_SOURCE_SITE_CURRENT());
         max_set = smem;
     }

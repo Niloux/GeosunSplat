@@ -17,13 +17,13 @@
 #include <tuple>
 #include <type_traits>
 
-namespace lfs::training {
+namespace geosun::splat::training {
 
-    lfs::Status compact_gaussians_for_postprocess(
+    geosun::splat::Status compact_gaussians_for_postprocess(
         IStrategy& strategy,
         const core::param::OptimizationParameters& params,
         const core::Tensor& keep_indices,
-        const std::function<lfs::Status(core::SplatData&)>& prepare_state) {
+        const std::function<geosun::splat::Status(core::SplatData&)>& prepare_state) {
         try {
             auto& model = strategy.get_model();
             const size_t old_size = model.size();
@@ -116,12 +116,12 @@ namespace lfs::training {
             model = std::move(staged_model);
             adopter->adopt_checkpoint_state(*staged_strategy);
             return {};
-        } catch (const lfs::Exception& e) {
-            return lfs::Status::failure(e.error());
+        } catch (const geosun::splat::Exception& e) {
+            return geosun::splat::Status::failure(e.error());
         } catch (const std::exception& e) {
-            return lfs::Status::failure(lfs::make_error(lfs::ErrorInit{
-                .code = lfs::ErrorCode::InvalidArgument,
-                .domain = lfs::ErrorDomain::Training,
+            return geosun::splat::Status::failure(geosun::splat::make_error(geosun::splat::ErrorInit{
+                .code = geosun::splat::ErrorCode::InvalidArgument,
+                .domain = geosun::splat::ErrorDomain::Training,
                 .user_message = "POPSpa compaction failed.",
                 .detail = e.what(),
                 .detection = LFS_SOURCE_SITE_CURRENT(),
@@ -129,4 +129,4 @@ namespace lfs::training {
         }
     }
 
-} // namespace lfs::training
+} // namespace geosun::splat::training

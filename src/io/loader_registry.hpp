@@ -11,7 +11,7 @@
 #include <ranges>
 #include <vector>
 
-namespace lfs::io {
+namespace geosun::splat::io {
 
     /**
      * @brief Registry for data loaders
@@ -125,4 +125,4 @@ namespace lfs::io {
         std::vector<std::unique_ptr<IDataLoader>> loaders_;
     };
 
-} // namespace lfs::io
+} // namespace geosun::splat::io

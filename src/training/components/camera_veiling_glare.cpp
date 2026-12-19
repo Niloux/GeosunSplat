@@ -23,7 +23,7 @@
 #include <utility>
 #include <vector>
 
-namespace lfs::training {
+namespace geosun::splat::training {
 
     namespace {
         constexpr uint32_t kGlareCheckpointMagic = 0x4C465647; // "LFVG"
@@ -97,19 +97,19 @@ namespace lfs::training {
           config_(config),
           cam_steps_(static_cast<size_t>(std::max(0, num_cameras)), 0) {
         assert(num_cameras > 0 && config_.height > 0 && config_.width > 0);
-        const lfs::core::TensorShape shape{
+        const geosun::splat::core::TensorShape shape{
             static_cast<size_t>(num_cameras_),
             size_t{3},
             static_cast<size_t>(config_.height),
             static_cast<size_t>(config_.width)};
-        grid_ = lfs::core::Tensor::zeros(shape, lfs::core::Device::CUDA, lfs::core::DataType::Float32);
-        grad_ = lfs::core::Tensor::zeros(shape, lfs::core::Device::CUDA, lfs::core::DataType::Float32);
-        exp_avg_ = lfs::core::Tensor::zeros(shape, lfs::core::Device::CUDA, lfs::core::DataType::Float32);
-        exp_avg_sq_ = lfs::core::Tensor::zeros(shape, lfs::core::Device::CUDA, lfs::core::DataType::Float32);
-        reg_loss_buf_ = lfs::core::Tensor::zeros({1}, lfs::core::Device::CUDA, lfs::core::DataType::Float32);
+        grid_ = geosun::splat::core::Tensor::zeros(shape, geosun::splat::core::Device::CUDA, geosun::splat::core::DataType::Float32);
+        grad_ = geosun::splat::core::Tensor::zeros(shape, geosun::splat::core::Device::CUDA, geosun::splat::core::DataType::Float32);
+        exp_avg_ = geosun::splat::core::Tensor::zeros(shape, geosun::splat::core::Device::CUDA, geosun::splat::core::DataType::Float32);
+        exp_avg_sq_ = geosun::splat::core::Tensor::zeros(shape, geosun::splat::core::Device::CUDA, geosun::splat::core::DataType::Float32);
+        reg_loss_buf_ = geosun::splat::core::Tensor::zeros({1}, geosun::splat::core::Device::CUDA, geosun::splat::core::DataType::Float32);
     }
 
-    void CameraVeilingGlare::apply_in_place(lfs::core::Tensor& rgb_chw, const int cam_slot) const {
+    void CameraVeilingGlare::apply_in_place(geosun::splat::core::Tensor& rgb_chw, const int cam_slot) const {
         if (cam_slot < 0 || cam_slot >= num_cameras_)
             return;
         assert(rgb_chw.is_valid() && rgb_chw.ndim() == 3 && rgb_chw.shape()[0] == 3);
@@ -121,7 +121,7 @@ namespace lfs::training {
             grid_ptr, rgb_chw.ptr<float>(), config_.height, config_.width, h, w, stream);
     }
 
-    void CameraVeilingGlare::backward(const lfs::core::Tensor& grad_rgb_chw, const int cam_slot) {
+    void CameraVeilingGlare::backward(const geosun::splat::core::Tensor& grad_rgb_chw, const int cam_slot) {
         if (cam_slot < 0 || cam_slot >= num_cameras_)
             return;
         assert(grad_rgb_chw.is_valid() && grad_rgb_chw.ndim() == 3 && grad_rgb_chw.shape()[0] == 3);
@@ -133,11 +133,11 @@ namespace lfs::training {
             grad_rgb_chw.ptr<float>(), grad_ptr, config_.height, config_.width, h, w, stream);
     }
 
-    lfs::core::Tensor CameraVeilingGlare::step_camera(const int cam_slot) {
+    geosun::splat::core::Tensor CameraVeilingGlare::step_camera(const int cam_slot) {
         if (cam_slot < 0 || cam_slot >= num_cameras_)
-            return lfs::core::Tensor::zeros({1}, lfs::core::Device::CUDA, lfs::core::DataType::Float32);
+            return geosun::splat::core::Tensor::zeros({1}, geosun::splat::core::Device::CUDA, geosun::splat::core::DataType::Float32);
 
-        const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
+        const cudaStream_t stream = geosun::splat::core::getCurrentCUDAStream();
         const size_t offset = static_cast<size_t>(cam_slot) * slice_elems_;
         float* grid_ptr = grid_.ptr<float>() + offset;
         float* grad_ptr = grad_.ptr<float>() + offset;
@@ -308,32 +308,32 @@ namespace lfs::training {
 
         const uint64_t total_elems = uint64_t{3} * static_cast<uint64_t>(num_cameras) *
                                      static_cast<uint64_t>(cfg.height) * static_cast<uint64_t>(cfg.width);
-        if (total_elems > lfs::core::MAX_SERIALIZED_TENSOR_BYTES / sizeof(float) ||
+        if (total_elems > geosun::splat::core::MAX_SERIALIZED_TENSOR_BYTES / sizeof(float) ||
             total_elems > static_cast<uint64_t>(std::numeric_limits<int>::max())) {
             throw std::runtime_error("Invalid CameraVeilingGlare checkpoint: tensor size out of bounds");
         }
 
-        lfs::core::Tensor grid, exp_avg, exp_avg_sq;
+        geosun::splat::core::Tensor grid, exp_avg, exp_avg_sq;
         is >> grid >> exp_avg >> exp_avg_sq;
 
-        const lfs::core::TensorShape expected_shape{
+        const geosun::splat::core::TensorShape expected_shape{
             static_cast<size_t>(num_cameras),
             size_t{3},
             static_cast<size_t>(cfg.height),
             static_cast<size_t>(cfg.width)};
-        if (grid.dtype() != lfs::core::DataType::Float32 || grid.shape() != expected_shape ||
-            exp_avg.dtype() != lfs::core::DataType::Float32 || exp_avg.shape() != expected_shape ||
-            exp_avg_sq.dtype() != lfs::core::DataType::Float32 || exp_avg_sq.shape() != expected_shape) {
+        if (grid.dtype() != geosun::splat::core::DataType::Float32 || grid.shape() != expected_shape ||
+            exp_avg.dtype() != geosun::splat::core::DataType::Float32 || exp_avg.shape() != expected_shape ||
+            exp_avg_sq.dtype() != geosun::splat::core::DataType::Float32 || exp_avg_sq.shape() != expected_shape) {
             throw std::runtime_error("Invalid CameraVeilingGlare checkpoint tensor schema");
         }
 
         auto grid_cuda = grid.cuda();
         auto exp_avg_cuda = exp_avg.cuda();
         auto exp_avg_sq_cuda = exp_avg_sq.cuda();
-        auto grad_cuda = lfs::core::Tensor::zeros(
-            expected_shape, lfs::core::Device::CUDA, lfs::core::DataType::Float32);
-        auto reg_loss_cuda = lfs::core::Tensor::zeros(
-            {1}, lfs::core::Device::CUDA, lfs::core::DataType::Float32);
+        auto grad_cuda = geosun::splat::core::Tensor::zeros(
+            expected_shape, geosun::splat::core::Device::CUDA, geosun::splat::core::DataType::Float32);
+        auto reg_loss_cuda = geosun::splat::core::Tensor::zeros(
+            {1}, geosun::splat::core::Device::CUDA, geosun::splat::core::DataType::Float32);
 
         num_cameras_ = num_cameras;
         total_steps_ = total_steps;
@@ -374,4 +374,4 @@ namespace lfs::training {
         std::fill(cam_steps_.begin(), cam_steps_.end(), 0);
     }
 
-} // namespace lfs::training
+} // namespace geosun::splat::training

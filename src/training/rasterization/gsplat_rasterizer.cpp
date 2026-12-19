@@ -28,7 +28,7 @@
 #include <spdlog/spdlog.h>
 #include <stdexcept>
 
-namespace lfs::training {
+namespace geosun::splat::training {
 
     namespace {
         struct PinnedDeviceFloats {
@@ -271,7 +271,7 @@ namespace lfs::training {
             if (sh_degree > 0 && shN.is_valid() && shN.numel() > 0) {
                 if (gaussian_model.shN_value_quantized() &&
                     gaussian_model.shN_value_bounds().is_valid()) {
-                    const auto q16 = lfs::core::resolve_q16_bind_ptrs(gaussian_model);
+                    const auto q16 = geosun::splat::core::resolve_q16_bind_ptrs(gaussian_model);
                     shN_source.q16_codes = reinterpret_cast<const std::uint16_t*>(q16.codes);
                     shN_source.q16_bounds = q16.bounds;
                     shN_source.q16_cells = q16.n_cells_per_prim;
@@ -646,9 +646,9 @@ namespace lfs::training {
                 std::getenv("GSPLAT_PHASE_POISON") != nullptr);
             phase_arena->begin_phase(RasterizerPhaseArena::Phase::Forward, 0);
             auto make_fwd_oom_error = [](const size_t bytes) {
-                return lfs::Exception(lfs::make_error(lfs::ErrorInit{
-                    .code = lfs::ErrorCode::ResourceExhausted,
-                    .domain = lfs::ErrorDomain::CUDA,
+                return geosun::splat::Exception(geosun::splat::make_error(geosun::splat::ErrorInit{
+                    .code = geosun::splat::ErrorCode::ResourceExhausted,
+                    .domain = geosun::splat::ErrorDomain::CUDA,
                     .user_message = "Ran out of GPU memory while rendering during training.",
                     .detail = std::format("gsplat forward arena allocation failed ({} bytes)", bytes),
                     .detection = LFS_SOURCE_SITE_CURRENT(),
@@ -827,7 +827,7 @@ namespace lfs::training {
                 },
                 .available_bytes = [phase_arena]() -> size_t {
                     size_t reusable = phase_arena ? phase_arena->available_phase_bytes() : 0;
-                    if (auto* arena_ptr = lfs::core::GlobalArenaManager::instance().try_get_arena()) {
+                    if (auto* arena_ptr = geosun::splat::core::GlobalArenaManager::instance().try_get_arena()) {
                         const auto info = arena_ptr->get_memory_info();
                         if (info.arena_capacity > info.current_usage) {
                             reusable += info.arena_capacity - info.current_usage;
@@ -1071,12 +1071,12 @@ namespace lfs::training {
             ctx.median_deltas = std::move(median_deltas_tensor);
 
             return std::pair{render_output, ctx};
-        } catch (const lfs::Exception& exception) {
+        } catch (const geosun::splat::Exception& exception) {
             arena.end_frame(frame_id, core::getCurrentCUDAStream());
             auto error = exception.error();
-            lfs::SmallFields fields;
+            geosun::splat::SmallFields fields;
             fields.add("camera", viewpoint_camera.image_name());
-            throw lfs::Exception(std::move(error).with_context(
+            throw geosun::splat::Exception(std::move(error).with_context(
                 "gsplat_rasterize_forward", LFS_SOURCE_SITE_CURRENT(), std::move(fields)));
         } catch (...) {
             // Only unwind the arena (which also owns retained isect buffers).
@@ -1216,9 +1216,9 @@ namespace lfs::training {
             const size_t bwd_bytes = total_bwd_size + color_grad_bytes;
             char* bwd_blob = bwd_bytes > 0 ? arena_allocator(bwd_bytes) : nullptr;
             if (bwd_bytes > 0 && bwd_blob == nullptr) {
-                throw lfs::Exception(lfs::make_error(lfs::ErrorInit{
-                    .code = lfs::ErrorCode::ResourceExhausted,
-                    .domain = lfs::ErrorDomain::CUDA,
+                throw geosun::splat::Exception(geosun::splat::make_error(geosun::splat::ErrorInit{
+                    .code = geosun::splat::ErrorCode::ResourceExhausted,
+                    .domain = geosun::splat::ErrorDomain::CUDA,
                     .user_message = "Ran out of GPU memory during training backward.",
                     .detail = std::format("gsplat backward arena allocation failed ({} bytes)", bwd_bytes),
                     .detection = LFS_SOURCE_SITE_CURRENT(),
@@ -1551,9 +1551,9 @@ namespace lfs::training {
             std::optional<gsplat_lfs::IntersectArenaHooks> bwd_arena_hooks;
             if (ctx.phase_arena && (!ctx.batches.empty() || (ctx.vis_gids_ptr != nullptr && static_cast<bool>(on_sh_colors_ready)))) {
                 auto make_bwd_oom_error = [](const size_t bytes) {
-                    return lfs::Exception(lfs::make_error(lfs::ErrorInit{
-                        .code = lfs::ErrorCode::ResourceExhausted,
-                        .domain = lfs::ErrorDomain::CUDA,
+                    return geosun::splat::Exception(geosun::splat::make_error(geosun::splat::ErrorInit{
+                        .code = geosun::splat::ErrorCode::ResourceExhausted,
+                        .domain = geosun::splat::ErrorDomain::CUDA,
                         .user_message = "Ran out of GPU memory during training backward.",
                         .detail = std::format("gsplat backward arena allocation failed ({} bytes)", bytes),
                         .detection = LFS_SOURCE_SITE_CURRENT(),
@@ -1588,7 +1588,7 @@ namespace lfs::training {
                     },
                     .available_bytes = [phase_arena = ctx.phase_arena]() -> size_t {
                         size_t reusable = phase_arena ? phase_arena->available_phase_bytes() : 0;
-                        if (auto* arena_ptr = lfs::core::GlobalArenaManager::instance().try_get_arena()) {
+                        if (auto* arena_ptr = geosun::splat::core::GlobalArenaManager::instance().try_get_arena()) {
                             const auto info = arena_ptr->get_memory_info();
                             if (info.arena_capacity > info.current_usage) {
                                 reusable += info.arena_capacity - info.current_usage;
@@ -1770,7 +1770,7 @@ namespace lfs::training {
     namespace {
         // main-thread TLS gsplat caches released before pool shutdown.
         const bool g_gsplat_tls_release_hook_registered = [] {
-            lfs::core::register_gpu_pre_shutdown_hook([]() noexcept {
+            geosun::splat::core::register_gpu_pre_shutdown_hook([]() noexcept {
                 (void)release_gsplat_rasterizer_thread_local_caches();
                 (void)gsplat_lfs::release_intersect_thread_local_cache();
             });
@@ -1778,4 +1778,4 @@ namespace lfs::training {
         }();
     } // namespace
 
-} // namespace lfs::training
+} // namespace geosun::splat::training

@@ -9,7 +9,7 @@
 #include <algorithm>
 #include <cuda_fp16.h>
 
-namespace lfs::training {
+namespace geosun::splat::training {
     using namespace core;
     namespace {
         using Tile = CalibrationCorrection::Tile;
@@ -841,4 +841,4 @@ namespace lfs::training {
 
         return out;
     }
-} // namespace lfs::training
+} // namespace geosun::splat::training

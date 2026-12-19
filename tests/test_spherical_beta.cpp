@@ -31,7 +31,7 @@ namespace {
 } // namespace
 
 TEST(SphericalBetaTest, SymmetricSphereInitAndMrnfDefaults) {
-    using namespace lfs::core;
+    using namespace geosun::splat::core;
 
     {
         const Tensor sb2 = SplatData::make_spherical_beta_rows(4, 2, 12345u, 0.25f).cpu().contiguous();
@@ -89,7 +89,7 @@ TEST(SphericalBetaTest, SymmetricSphereInitAndMrnfDefaults) {
 }
 
 TEST(SphericalBetaTest, ForwardClampsNegativeShBeforeAddingSb) {
-    using namespace lfs::core;
+    using namespace geosun::splat::core;
 
     const Tensor dirs = Tensor::from_vector(
         {0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f}, {2, 3}, Device::CUDA);
@@ -115,7 +115,7 @@ TEST(SphericalBetaTest, ForwardClampsNegativeShBeforeAddingSb) {
 }
 
 TEST(SphericalBetaTest, PostStepClampsRgbAndAppliesWidthWeightedDecay) {
-    using namespace lfs::core;
+    using namespace geosun::splat::core;
 
     Tensor sb = Tensor::from_vector(
         {-2.0f, 3.0f, 0.5f, 0.5f, 0.5f, 0.0f,
@@ -123,7 +123,7 @@ TEST(SphericalBetaTest, PostStepClampsRgbAndAppliesWidthWeightedDecay) {
          0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 3.0f},
         {3, 6}, Device::CUDA);
 
-    lfs::training::kernels::launch_gut_sb_post_step(
+    geosun::splat::training::kernels::launch_gut_sb_post_step(
         sb.ptr<float>(), 3u, 1, 0.0f, 4.0f, 0.1f, 0.0f, nullptr, nullptr);
     ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
 
@@ -143,7 +143,7 @@ TEST(SphericalBetaTest, PostStepClampsRgbAndAppliesWidthWeightedDecay) {
 }
 
 TEST(SphericalBetaTest, FusedSbJointWidthDecayCapAndComponentLrMultipliers) {
-    using namespace lfs::core;
+    using namespace geosun::splat::core;
 
     // Part A: Width-weighted decay & [-0.75, 1.25] cap with zero gradients
     {
@@ -210,7 +210,7 @@ TEST(SphericalBetaTest, FusedSbJointWidthDecayCapAndComponentLrMultipliers) {
 }
 
 TEST(SphericalBetaTest, BetaAwareChromaDecayAndFusedParity) {
-    using namespace lfs::core;
+    using namespace geosun::splat::core;
 
     // Both broad (beta = 0.25) and sharp (beta = 2.50) lobes receive full chroma decay so sharp lobes
     // cannot bypass achromatic regularization to introduce view-dependent color tinting.
@@ -226,7 +226,7 @@ TEST(SphericalBetaTest, BetaAwareChromaDecayAndFusedParity) {
 
     constexpr float kColorDecay = 0.0f;
     constexpr float kChromaDecay = 0.12f;
-    lfs::training::kernels::launch_gut_sb_post_step(
+    geosun::splat::training::kernels::launch_gut_sb_post_step(
         sb_post.ptr<float>(), 2u, 1, 0.0f, 4.0f, kColorDecay, kChromaDecay, nullptr, nullptr);
     fast_lfs::optimizer::adam_step_sb_joint_from_color(
         sb_fused.ptr<float>(), packed.ptr<uint8_t>(), bounds.ptr<float>(), nullptr,

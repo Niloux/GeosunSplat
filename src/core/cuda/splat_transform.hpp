@@ -6,7 +6,7 @@
 #include <cstddef>
 #include <cuda_runtime.h>
 
-namespace lfs::core::cuda {
+namespace geosun::splat::core::cuda {
     LFS_CORE_API void transform_splat_geometry(const splat_transform::LinearTransform& matrix,
                                                const float* scales, const float* rotations,
                                                float* out_scales, float* out_rotations,
@@ -15,4 +15,4 @@ namespace lfs::core::cuda {
     // into six device words of `scratch`. False when no row qualifies.
     LFS_CORE_API bool splat_position_bounds(const float* means, const unsigned char* deleted, std::size_t count,
                                             unsigned* scratch, float out_min[3], float out_max[3], cudaStream_t stream);
-} // namespace lfs::core::cuda
+} // namespace geosun::splat::core::cuda

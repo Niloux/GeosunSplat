@@ -36,13 +36,13 @@
 #include <string>
 #include <vector>
 
-namespace lfs::gui {
+namespace geosun::splat::gui {
 
     int run_gui(GuiLaunchOptions options) {
         detachOwnedConsoleIfExplorerLaunch();
-        lfs::app::apply_process_tuning();
+        geosun::splat::app::apply_process_tuning();
 
-        const auto preflight = lfs::app::preflight_gpu(
+        const auto preflight = geosun::splat::app::preflight_gpu(
             options.min_sm,
             options.initial_params ? options.initial_params->gpu_device : std::nullopt);
         if (!preflight.ok) {
@@ -51,7 +51,7 @@ namespace lfs::gui {
                 L"未检测到可用的 NVIDIA CUDA GPU 或驱动版本过低。",
                 L"Geosun Splat",
                 MB_ICONERROR | MB_OK);
-            lfs::app::teardown_and_exit(1, false);
+            geosun::splat::app::teardown_and_exit(1, false);
         }
         const std::string gpu_label = preflight.display_label();
 
@@ -61,17 +61,17 @@ namespace lfs::gui {
             D3D11Host host;
             if (!host.create({L"Geosun Splat", ui_state.win_width, ui_state.win_height, true, ui_state.win_maximized})) {
                 MessageBoxW(nullptr, L"无法初始化 Direct3D 11 窗口。", L"Geosun Splat", MB_ICONERROR | MB_OK);
-                lfs::app::teardown_and_exit(1, false);
+                geosun::splat::app::teardown_and_exit(1, false);
             }
 
             theme::applyGraphiteStyle();
-            const auto fonts = theme::loadFonts(lfs::core::getExecutableDir());
+            const auto fonts = theme::loadFonts(geosun::splat::core::getExecutableDir());
             theme::applyDpiScale(host.dpiScale());
 
             CudaViewportRenderer renderer;
             if (!renderer.initialize()) {
                 host.shutdown();
-                lfs::app::teardown_and_exit(1, false);
+                geosun::splat::app::teardown_and_exit(1, false);
             }
 
             CudaD3D11Texture viewport_tex;
@@ -80,7 +80,7 @@ namespace lfs::gui {
             render_settings.show_frustums = ui_state.show_frustums;
             render_settings.show_cropbox = ui_state.show_cropbox;
 
-            lfs::app::TrainingSession session;
+            geosun::splat::app::TrainingSession session;
             ViewportBridge viewport_bridge;
             ParamsPanel params_panel;
             ImageComparePanel compare_panel;
@@ -145,7 +145,7 @@ namespace lfs::gui {
 
             host.setCloseCheckCallback([&ctx]() -> bool {
                 const auto st = ctx.session.stats().state;
-                if (st == lfs::app::SessionState::Training || st == lfs::app::SessionState::Paused) {
+                if (st == geosun::splat::app::SessionState::Training || st == geosun::splat::app::SessionState::Paused) {
                     const int ans = MessageBoxW(
                         ctx.host.hwnd(),
                         L"当前仍有训练正在运行，确定要停止训练并退出吗？",
@@ -216,8 +216,8 @@ namespace lfs::gui {
                     ctx.training_render_pending = true;
                 }
                 const bool training_just_ended =
-                    (ctx.prev_session_state == lfs::app::SessionState::Training &&
-                     ctx.stats.state != lfs::app::SessionState::Training);
+                    (ctx.prev_session_state == geosun::splat::app::SessionState::Training &&
+                     ctx.stats.state != geosun::splat::app::SessionState::Training);
                 ctx.prev_session_state = ctx.stats.state;
                 if (training_just_ended) {
                     ctx.training_render_pending = true;
@@ -262,8 +262,8 @@ namespace lfs::gui {
                         }
                         if (ImGui::IsKeyPressed(ImGuiKey_Space) && !ctx.loading_status.active &&
                             (!ctx.session.params().dataset.data_path.empty() || ctx.session.hasTrainer())) {
-                            if (ctx.stats.state == lfs::app::SessionState::Training ||
-                                ctx.stats.state == lfs::app::SessionState::Paused) {
+                            if (ctx.stats.state == geosun::splat::app::SessionState::Training ||
+                                ctx.stats.state == geosun::splat::app::SessionState::Paused) {
                                 ctx.session.pauseTraining();
                             } else {
                                 ctx.startTraining();
@@ -295,15 +295,15 @@ namespace lfs::gui {
                                                  ? std::clamp(static_cast<float>(ctx.stats.iteration) / static_cast<float>(ctx.stats.total_iterations), 0.0f, 1.0f)
                                                  : 0.0f;
                 std::string desired_title = "Geosun Splat";
-                if (ctx.stats.state == lfs::app::SessionState::Training && ctx.stats.total_iterations > 0) {
+                if (ctx.stats.state == geosun::splat::app::SessionState::Training && ctx.stats.total_iterations > 0) {
                     desired_title = std::format("[{:.0f}%] {} - Geosun Splat", title_progress * 100.0f, src_title);
-                } else if (ctx.stats.state == lfs::app::SessionState::Paused && ctx.stats.total_iterations > 0) {
+                } else if (ctx.stats.state == geosun::splat::app::SessionState::Paused && ctx.stats.total_iterations > 0) {
                     desired_title = std::format("[已暂停 {:.0f}%] {} - Geosun Splat", title_progress * 100.0f, src_title);
                 } else if (ctx.session.hasRenderableContent() || !ctx.session.params().dataset.data_path.empty()) {
                     desired_title = std::format("{} - Geosun Splat", src_title);
                 }
                 if (desired_title != ctx.last_window_title) {
-                    ctx.host.setTitle(lfs::core::utf8_to_wstring(desired_title));
+                    ctx.host.setTitle(geosun::splat::core::utf8_to_wstring(desired_title));
                     ctx.last_window_title = desired_title;
                 }
 
@@ -354,7 +354,7 @@ namespace lfs::gui {
             host.shutdown();
         }
 
-        lfs::app::teardown_and_exit(0, true);
+        geosun::splat::app::teardown_and_exit(0, true);
     }
 
-} // namespace lfs::gui
+} // namespace geosun::splat::gui

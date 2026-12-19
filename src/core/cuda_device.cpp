@@ -11,14 +11,14 @@
 #include <format>
 #include <string_view>
 
-namespace lfs::core {
+namespace geosun::splat::core {
 
     namespace {
 
         std::atomic<int> g_active_cuda_device{0};
         std::atomic<bool> g_device_selected{false};
 
-        [[nodiscard]] lfs::Result<std::optional<int>> resolve_env_gpu_device() {
+        [[nodiscard]] geosun::splat::Result<std::optional<int>> resolve_env_gpu_device() {
             for (const char* var_name : {"GEOSUN_GPU_DEVICE", "GSPLAT_GPU_DEVICE"}) {
                 const auto val = environment::value(var_name);
                 if (!val || val->empty()) {
@@ -29,9 +29,9 @@ namespace lfs::core {
                 const char* end = begin + val->size();
                 const auto [ptr, ec] = std::from_chars(begin, end, parsed);
                 if (ec != std::errc{} || ptr != end || parsed < 0) {
-                    return lfs::make_error(lfs::ErrorInit{
-                        .code = lfs::ErrorCode::InvalidArgument,
-                        .domain = lfs::ErrorDomain::CUDA,
+                    return geosun::splat::make_error(geosun::splat::ErrorInit{
+                        .code = geosun::splat::ErrorCode::InvalidArgument,
+                        .domain = geosun::splat::ErrorDomain::CUDA,
                         .user_message = std::format(
                             "Invalid GPU device index '{}' in environment variable {}",
                             *val, var_name),
@@ -61,15 +61,15 @@ namespace lfs::core {
         return cudaSetDevice(active_cuda_device());
     }
 
-    lfs::Result<CudaDeviceSelection> select_cuda_device(
+    geosun::splat::Result<CudaDeviceSelection> select_cuda_device(
         const std::optional<int> requested_device,
         const int min_sm) {
         int device_count = 0;
         if (const cudaError_t err = cudaGetDeviceCount(&device_count);
             err != cudaSuccess || device_count <= 0) {
-            return lfs::make_error(lfs::ErrorInit{
-                .code = lfs::ErrorCode::FailedPrecondition,
-                .domain = lfs::ErrorDomain::CUDA,
+            return geosun::splat::make_error(geosun::splat::ErrorInit{
+                .code = geosun::splat::ErrorCode::FailedPrecondition,
+                .domain = geosun::splat::ErrorDomain::CUDA,
                 .user_message = std::format(
                     "No usable NVIDIA GPU found ({})",
                     err == cudaSuccess ? "0 CUDA devices" : cudaGetErrorString(err)),
@@ -94,9 +94,9 @@ namespace lfs::core {
         cudaDeviceProp chosen_prop{};
         if (target.has_value()) {
             if (*target < 0 || *target >= device_count) {
-                return lfs::make_error(lfs::ErrorInit{
-                    .code = lfs::ErrorCode::InvalidArgument,
-                    .domain = lfs::ErrorDomain::CUDA,
+                return geosun::splat::make_error(geosun::splat::ErrorInit{
+                    .code = geosun::splat::ErrorCode::InvalidArgument,
+                    .domain = geosun::splat::ErrorDomain::CUDA,
                     .user_message = std::format(
                         "Requested GPU device index {} is out of range (available: 0..{})",
                         *target, device_count - 1),
@@ -104,9 +104,9 @@ namespace lfs::core {
                 });
             }
             if (const cudaError_t err = query_prop(*target, chosen_prop); err != cudaSuccess) {
-                return lfs::make_error(lfs::ErrorInit{
-                    .code = lfs::ErrorCode::FailedPrecondition,
-                    .domain = lfs::ErrorDomain::CUDA,
+                return geosun::splat::make_error(geosun::splat::ErrorInit{
+                    .code = geosun::splat::ErrorCode::FailedPrecondition,
+                    .domain = geosun::splat::ErrorDomain::CUDA,
                     .user_message = std::format(
                         "Failed to inspect CUDA device {} ({})",
                         *target, cudaGetErrorString(err)),
@@ -115,9 +115,9 @@ namespace lfs::core {
             }
             const int sm = chosen_prop.major * 10 + chosen_prop.minor;
             if (min_sm > 0 && sm < min_sm) {
-                return lfs::make_error(lfs::ErrorInit{
-                    .code = lfs::ErrorCode::FailedPrecondition,
-                    .domain = lfs::ErrorDomain::CUDA,
+                return geosun::splat::make_error(geosun::splat::ErrorInit{
+                    .code = geosun::splat::ErrorCode::FailedPrecondition,
+                    .domain = geosun::splat::ErrorDomain::CUDA,
                     .user_message = std::format(
                         "GPU {} ({}) has compute capability {}.{}, below the {}.{} this build requires",
                         *target, chosen_prop.name, chosen_prop.major, chosen_prop.minor,
@@ -157,9 +157,9 @@ namespace lfs::core {
             }
             if (chosen_dev < 0) {
                 if (best_any_dev >= 0) {
-                    return lfs::make_error(lfs::ErrorInit{
-                        .code = lfs::ErrorCode::FailedPrecondition,
-                        .domain = lfs::ErrorDomain::CUDA,
+                    return geosun::splat::make_error(geosun::splat::ErrorInit{
+                        .code = geosun::splat::ErrorCode::FailedPrecondition,
+                        .domain = geosun::splat::ErrorDomain::CUDA,
                         .user_message = std::format(
                             "Best available GPU {} ({}) has compute capability {}.{}, below the {}.{} this build requires",
                             best_any_dev, best_any_prop.name, best_any_prop.major, best_any_prop.minor,
@@ -167,9 +167,9 @@ namespace lfs::core {
                         .detection = LFS_SOURCE_SITE_CURRENT(),
                     });
                 }
-                return lfs::make_error(lfs::ErrorInit{
-                    .code = lfs::ErrorCode::FailedPrecondition,
-                    .domain = lfs::ErrorDomain::CUDA,
+                return geosun::splat::make_error(geosun::splat::ErrorInit{
+                    .code = geosun::splat::ErrorCode::FailedPrecondition,
+                    .domain = geosun::splat::ErrorDomain::CUDA,
                     .user_message = "No usable NVIDIA GPU properties could be queried",
                     .detection = LFS_SOURCE_SITE_CURRENT(),
                 });
@@ -177,9 +177,9 @@ namespace lfs::core {
         }
 
         if (const cudaError_t err = cudaSetDevice(chosen_dev); err != cudaSuccess) {
-            return lfs::make_error(lfs::ErrorInit{
-                .code = lfs::ErrorCode::FailedPrecondition,
-                .domain = lfs::ErrorDomain::CUDA,
+            return geosun::splat::make_error(geosun::splat::ErrorInit{
+                .code = geosun::splat::ErrorCode::FailedPrecondition,
+                .domain = geosun::splat::ErrorDomain::CUDA,
                 .user_message = std::format(
                     "cudaSetDevice({}) failed ({})", chosen_dev, cudaGetErrorString(err)),
                 .detection = LFS_SOURCE_SITE_CURRENT(),
@@ -199,4 +199,4 @@ namespace lfs::core {
         return out;
     }
 
-} // namespace lfs::core
+} // namespace geosun::splat::core

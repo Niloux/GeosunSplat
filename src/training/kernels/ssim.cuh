@@ -12,7 +12,7 @@
 #include <utility>
 #include <vector>
 
-namespace lfs::training::kernels {
+namespace geosun::splat::training::kernels {
 
     inline constexpr float SSIM_EPSILON = 1e-8f;
 
@@ -24,20 +24,20 @@ namespace lfs::training::kernels {
     // Pre-allocated workspace for SSIM computation
     struct SSIMWorkspace {
         // Forward pass buffers
-        lfs::core::Tensor ssim_map; // [N, C, H, W] fp32
-        lfs::core::Tensor cs_map;   // [N, C, H, W] contrast×structure (independent of arena)
+        geosun::splat::core::Tensor ssim_map; // [N, C, H, W] fp32
+        geosun::splat::core::Tensor cs_map;   // [N, C, H, W] contrast×structure (independent of arena)
         // dm_* partials stored fp16 (same proven path as fused L1+SSIM).
-        lfs::core::Tensor dm_dmu1;       // [N, C, H, W] fp16
-        lfs::core::Tensor dm_dsigma1_sq; // [N, C, H, W] fp16
-        lfs::core::Tensor dm_dsigma12;   // [N, C, H, W] fp16
+        geosun::splat::core::Tensor dm_dmu1;       // [N, C, H, W] fp16
+        geosun::splat::core::Tensor dm_dsigma1_sq; // [N, C, H, W] fp16
+        geosun::splat::core::Tensor dm_dsigma12;   // [N, C, H, W] fp16
 
         // Backward pass buffers
-        lfs::core::Tensor dL_dmap;  // [N, C, H, W]
-        lfs::core::Tensor dL_dimg1; // [N, C, H, W]
+        geosun::splat::core::Tensor dL_dmap;  // [N, C, H, W]
+        geosun::splat::core::Tensor dL_dimg1; // [N, C, H, W]
 
         // Tiny reduction buffers for valid-padding mean computation
-        lfs::core::Tensor reduction_temp;   // [<=1024]
-        lfs::core::Tensor reduction_result; // [1]
+        geosun::splat::core::Tensor reduction_temp;   // [<=1024]
+        geosun::splat::core::Tensor reduction_result; // [1]
 
         // Track allocated size
         std::vector<size_t> allocated_shape;
@@ -51,46 +51,46 @@ namespace lfs::training::kernels {
 
     // Context for manual SSIM forward/backward (like RasterizeContext)
     struct SSIMContext {
-        lfs::core::Tensor img1;
-        lfs::core::Tensor img2;
-        lfs::core::Tensor dm_dmu1;
-        lfs::core::Tensor dm_dsigma1_sq;
-        lfs::core::Tensor dm_dsigma12;
+        geosun::splat::core::Tensor img1;
+        geosun::splat::core::Tensor img2;
+        geosun::splat::core::Tensor dm_dmu1;
+        geosun::splat::core::Tensor dm_dsigma1_sq;
+        geosun::splat::core::Tensor dm_dsigma12;
         int original_h;
         int original_w;
         bool apply_valid_padding;
     };
 
-    std::pair<lfs::core::Tensor, SSIMContext> ssim_forward(
-        const lfs::core::Tensor& img1,
-        const lfs::core::Tensor& img2,
+    std::pair<geosun::splat::core::Tensor, SSIMContext> ssim_forward(
+        const geosun::splat::core::Tensor& img1,
+        const geosun::splat::core::Tensor& img2,
         bool apply_valid_padding = true);
 
     // Version with pre-allocated workspace
-    std::pair<lfs::core::Tensor, SSIMContext> ssim_forward(
-        const lfs::core::Tensor& img1,
-        const lfs::core::Tensor& img2,
+    std::pair<geosun::splat::core::Tensor, SSIMContext> ssim_forward(
+        const geosun::splat::core::Tensor& img1,
+        const geosun::splat::core::Tensor& img2,
         SSIMWorkspace& workspace,
         bool apply_valid_padding = true);
 
     // Per-pixel SSIM map result for masked loss computation
     struct SSIMMapResult {
-        lfs::core::Tensor ssim_map;   // [N, C, H, W]
-        lfs::core::Tensor cs_map;     // [N, C, H, W] contrast×structure
-        lfs::core::Tensor ssim_value; // Mean SSIM scalar
+        geosun::splat::core::Tensor ssim_map;   // [N, C, H, W]
+        geosun::splat::core::Tensor cs_map;     // [N, C, H, W] contrast×structure
+        geosun::splat::core::Tensor ssim_value; // Mean SSIM scalar
         SSIMContext ctx;
     };
 
     // Lightweight workspace when only the per-pixel SSIM map is needed.
     struct SSIMMapWorkspace {
-        lfs::core::Tensor ssim_map; // [N, C, H, W]
-        lfs::core::Tensor cs_map;   // [N, C, H, W] contrast×structure
+        geosun::splat::core::Tensor ssim_map; // [N, C, H, W]
+        geosun::splat::core::Tensor cs_map;   // [N, C, H, W] contrast×structure
         std::vector<size_t> allocated_shape;
 
         void ensure_size(const std::vector<size_t>& shape) {
             if (allocated_shape != shape) {
-                ssim_map = lfs::core::Tensor::empty(lfs::core::TensorShape(shape), lfs::core::Device::CUDA);
-                cs_map = lfs::core::Tensor::empty(lfs::core::TensorShape(shape), lfs::core::Device::CUDA);
+                ssim_map = geosun::splat::core::Tensor::empty(geosun::splat::core::TensorShape(shape), geosun::splat::core::Device::CUDA);
+                cs_map = geosun::splat::core::Tensor::empty(geosun::splat::core::TensorShape(shape), geosun::splat::core::Device::CUDA);
                 allocated_shape = shape;
             }
         }
@@ -98,38 +98,38 @@ namespace lfs::training::kernels {
 
     // Returns per-pixel SSIM map (same padding when apply_valid_padding=false)
     SSIMMapResult ssim_forward_map(
-        const lfs::core::Tensor& img1,
-        const lfs::core::Tensor& img2,
+        const geosun::splat::core::Tensor& img1,
+        const geosun::splat::core::Tensor& img2,
         bool apply_valid_padding = false);
 
     // Evaluation-only normalized masked windows, [N,C,H,W], without backward buffers.
-    lfs::core::Tensor masked_ssim_map_forward(
-        const lfs::core::Tensor& pred, const lfs::core::Tensor& target,
-        const lfs::core::Tensor& mask);
+    geosun::splat::core::Tensor masked_ssim_map_forward(
+        const geosun::splat::core::Tensor& pred, const geosun::splat::core::Tensor& target,
+        const geosun::splat::core::Tensor& mask);
 
     // Computes a full-resolution error map [H, W] from SSIM without allocating backward buffers.
     void ssim_error_map_forward(
-        const lfs::core::Tensor& img1,
-        const lfs::core::Tensor& img2,
+        const geosun::splat::core::Tensor& img1,
+        const geosun::splat::core::Tensor& img2,
         SSIMMapWorkspace& workspace,
-        lfs::core::Tensor& error_map,
+        geosun::splat::core::Tensor& error_map,
         bool contrast_structure_only = false);
 
     // Manual SSIM backward (no autograd) - computes gradient w.r.t. img1
-    lfs::core::Tensor ssim_backward(
+    geosun::splat::core::Tensor ssim_backward(
         const SSIMContext& ctx,
         float grad_loss); // Gradient of loss w.r.t. SSIM value (scalar)
 
     // Optimized version with pre-allocated workspace
-    lfs::core::Tensor ssim_backward(
+    geosun::splat::core::Tensor ssim_backward(
         const SSIMContext& ctx,
         SSIMWorkspace& workspace,
         float grad_loss);
 
     // Per-pixel gradient version for masked SSIM (d(loss)/d(ssim_map) per pixel)
-    lfs::core::Tensor ssim_backward_with_grad_map(
+    geosun::splat::core::Tensor ssim_backward_with_grad_map(
         const SSIMContext& ctx,
-        const lfs::core::Tensor& dL_dmap); // [N, C, H, W] per-pixel gradient
+        const geosun::splat::core::Tensor& dL_dmap); // [N, C, H, W] per-pixel gradient
 
     // ============================================================================
     // Fused L1+SSIM Loss
@@ -137,22 +137,22 @@ namespace lfs::training::kernels {
 
     // Workspace for fused L1+SSIM (extends SSIMWorkspace)
     struct FusedL1SSIMWorkspace {
-        lfs::core::Tensor ssim_map; // [N, 1, H, W] per-pixel channel-mean SSIM values
-        lfs::core::Tensor cs_map;   // [N, 1, H, W] channel-mean contrast×structure
+        geosun::splat::core::Tensor ssim_map; // [N, 1, H, W] per-pixel channel-mean SSIM values
+        geosun::splat::core::Tensor cs_map;   // [N, 1, H, W] channel-mean contrast×structure
         // SSIM partial derivatives, written by forward, read by backward only. Stored
         // fp16: C1/C2 floor A and B so these stay bounded (no overflow), and the ~0.1%
         // quantization is negligible at the typical 0.2 D-SSIM weight. Halves the bulk
         // of the loss workspace at high resolution.
-        lfs::core::Tensor dm_dmu1;       // [N, C, H, W] fp16
-        lfs::core::Tensor dm_dsigma1_sq; // [N, C, H, W] fp16
-        lfs::core::Tensor dm_dsigma12;   // [N, C, H, W] fp16
+        geosun::splat::core::Tensor dm_dmu1;       // [N, C, H, W] fp16
+        geosun::splat::core::Tensor dm_dsigma1_sq; // [N, C, H, W] fp16
+        geosun::splat::core::Tensor dm_dsigma12;   // [N, C, H, W] fp16
 
         // Backward pass buffer (final gradient stays fp32)
-        lfs::core::Tensor grad_img; // [N, C, H, W] combined gradient
+        geosun::splat::core::Tensor grad_img; // [N, C, H, W] combined gradient
 
         // Tiny reduction buffers for valid-padding mean computation
-        lfs::core::Tensor reduction_temp;   // [<=1024]
-        lfs::core::Tensor reduction_result; // [1]
+        geosun::splat::core::Tensor reduction_temp;   // [<=1024]
+        geosun::splat::core::Tensor reduction_result; // [1]
 
         // Track allocated size
         std::vector<size_t> allocated_shape;
@@ -163,26 +163,26 @@ namespace lfs::training::kernels {
 
     // Context for fused L1+SSIM backward pass
     struct FusedL1SSIMContext {
-        lfs::core::Tensor img1;
-        lfs::core::Tensor img2;
-        lfs::core::Tensor dm_dmu1;
-        lfs::core::Tensor dm_dsigma1_sq;
-        lfs::core::Tensor dm_dsigma12;
+        geosun::splat::core::Tensor img1;
+        geosun::splat::core::Tensor img2;
+        geosun::splat::core::Tensor dm_dmu1;
+        geosun::splat::core::Tensor dm_dsigma1_sq;
+        geosun::splat::core::Tensor dm_dsigma12;
         float ssim_weight;
         int H, W;
         bool apply_valid_padding;
     };
 
     // Fused L1+SSIM forward: loss = (1-w)*L1 + w*(1-SSIM)
-    std::pair<lfs::core::Tensor, FusedL1SSIMContext> fused_l1_ssim_forward(
-        const lfs::core::Tensor& img1,
-        const lfs::core::Tensor& img2,
+    std::pair<geosun::splat::core::Tensor, FusedL1SSIMContext> fused_l1_ssim_forward(
+        const geosun::splat::core::Tensor& img1,
+        const geosun::splat::core::Tensor& img2,
         float ssim_weight,
         FusedL1SSIMWorkspace& workspace,
         bool apply_valid_padding = true);
 
     // Fused L1+SSIM backward
-    lfs::core::Tensor fused_l1_ssim_backward(
+    geosun::splat::core::Tensor fused_l1_ssim_backward(
         const FusedL1SSIMContext& ctx,
         FusedL1SSIMWorkspace& workspace);
 
@@ -191,40 +191,40 @@ namespace lfs::training::kernels {
     // ============================================================================
 
     struct DecoupledGradients {
-        lfs::core::Tensor grad_corrected; // Gradient through the appearance-corrected image
+        geosun::splat::core::Tensor grad_corrected; // Gradient through the appearance-corrected image
     };
 
     // The decoupled loss's contrast/structure gradient with respect to the raw render. It is added straight into
     // the render gradient after the appearance backward, so it needs no buffer of its own. The views stay valid
     // until the loss workspace is used again.
     struct DecoupledRawGradient {
-        lfs::core::Tensor raw_img;
-        lfs::core::Tensor gt_img;
-        lfs::core::Tensor mask; // Empty for the unmasked loss
-        lfs::core::Tensor raw_dm_dmu1;
-        lfs::core::Tensor raw_dm_dsigma1_sq;
-        lfs::core::Tensor raw_dm_dsigma12;
+        geosun::splat::core::Tensor raw_img;
+        geosun::splat::core::Tensor gt_img;
+        geosun::splat::core::Tensor mask; // Empty for the unmasked loss
+        geosun::splat::core::Tensor raw_dm_dmu1;
+        geosun::splat::core::Tensor raw_dm_dsigma1_sq;
+        geosun::splat::core::Tensor raw_dm_dsigma12;
         float mask_sum_value = 0.0f;
-        lfs::core::Tensor mask_sum; // [1] device normalization, read when mask_sum_value is 0
+        geosun::splat::core::Tensor mask_sum; // [1] device normalization, read when mask_sum_value is 0
         int H = 0;
         int W = 0;
         bool apply_valid_padding = true;
         // When valid, the gradient itself, added as is (the blur-tolerant SSIM forms it in its own pass).
-        lfs::core::Tensor precomputed;
+        geosun::splat::core::Tensor precomputed;
         float scale = 1.0f;
     };
 
     struct DecoupledFusedL1SSIMWorkspace {
-        lfs::core::Tensor ssim_map; // [N, 1, H, W] channel-mean decoupled SSIM map
-        lfs::core::Tensor cs_map;   // [N, 1, H, W] channel-mean CS on the raw render
+        geosun::splat::core::Tensor ssim_map; // [N, 1, H, W] channel-mean decoupled SSIM map
+        geosun::splat::core::Tensor cs_map;   // [N, 1, H, W] channel-mean CS on the raw render
         // all dm_* partials fp16 (mirror fused path).
-        lfs::core::Tensor app_dm_dmu1;       // [N, C, H, W] fp16 d(ssim_map)/d mu(corrected)
-        lfs::core::Tensor raw_dm_dmu1;       // [N, C, H, W] fp16 indirect mu(raw) via sigma terms
-        lfs::core::Tensor raw_dm_dsigma1_sq; // [N, C, H, W] fp16 lambda-scaled d(ssim)/d sigma^2(raw)
-        lfs::core::Tensor raw_dm_dsigma12;   // [N, C, H, W] fp16 lambda-scaled d(ssim)/d sigma12(raw)
-        lfs::core::Tensor grad_corrected;    // [N, C, H, W] fp32
-        lfs::core::Tensor reduction_temp;    // [<=1024]
-        lfs::core::Tensor reduction_result;  // [1]
+        geosun::splat::core::Tensor app_dm_dmu1;       // [N, C, H, W] fp16 d(ssim_map)/d mu(corrected)
+        geosun::splat::core::Tensor raw_dm_dmu1;       // [N, C, H, W] fp16 indirect mu(raw) via sigma terms
+        geosun::splat::core::Tensor raw_dm_dsigma1_sq; // [N, C, H, W] fp16 lambda-scaled d(ssim)/d sigma^2(raw)
+        geosun::splat::core::Tensor raw_dm_dsigma12;   // [N, C, H, W] fp16 lambda-scaled d(ssim)/d sigma12(raw)
+        geosun::splat::core::Tensor grad_corrected;    // [N, C, H, W] fp32
+        geosun::splat::core::Tensor reduction_temp;    // [<=1024]
+        geosun::splat::core::Tensor reduction_result;  // [1]
 
         std::vector<size_t> allocated_shape;
         LossWorkspaceArena* arena = nullptr;
@@ -233,22 +233,22 @@ namespace lfs::training::kernels {
     };
 
     struct DecoupledFusedL1SSIMContext {
-        lfs::core::Tensor corrected_img;
-        lfs::core::Tensor raw_img;
-        lfs::core::Tensor gt_img;
-        lfs::core::Tensor app_dm_dmu1;
-        lfs::core::Tensor raw_dm_dmu1;
-        lfs::core::Tensor raw_dm_dsigma1_sq;
-        lfs::core::Tensor raw_dm_dsigma12;
+        geosun::splat::core::Tensor corrected_img;
+        geosun::splat::core::Tensor raw_img;
+        geosun::splat::core::Tensor gt_img;
+        geosun::splat::core::Tensor app_dm_dmu1;
+        geosun::splat::core::Tensor raw_dm_dmu1;
+        geosun::splat::core::Tensor raw_dm_dsigma1_sq;
+        geosun::splat::core::Tensor raw_dm_dsigma12;
         float ssim_weight;
         int H, W;
         bool apply_valid_padding;
     };
 
-    std::pair<lfs::core::Tensor, DecoupledFusedL1SSIMContext> decoupled_fused_l1_ssim_forward(
-        const lfs::core::Tensor& corrected_img,
-        const lfs::core::Tensor& raw_img,
-        const lfs::core::Tensor& gt_img,
+    std::pair<geosun::splat::core::Tensor, DecoupledFusedL1SSIMContext> decoupled_fused_l1_ssim_forward(
+        const geosun::splat::core::Tensor& corrected_img,
+        const geosun::splat::core::Tensor& raw_img,
+        const geosun::splat::core::Tensor& gt_img,
         float ssim_weight,
         DecoupledFusedL1SSIMWorkspace& workspace,
         bool apply_valid_padding = true);
@@ -262,16 +262,16 @@ namespace lfs::training::kernels {
     // ============================================================================
 
     struct MaskedFusedL1SSIMWorkspace {
-        lfs::core::Tensor ssim_map; // [N, 1, H, W] per-pixel channel-mean SSIM values
-        lfs::core::Tensor cs_map;   // [N, 1, H, W] channel-mean contrast×structure
+        geosun::splat::core::Tensor ssim_map; // [N, 1, H, W] per-pixel channel-mean SSIM values
+        geosun::splat::core::Tensor cs_map;   // [N, 1, H, W] channel-mean contrast×structure
         // dm_* partials fp16.
-        lfs::core::Tensor dm_dmu1;        // [N, C, H, W] fp16
-        lfs::core::Tensor dm_dsigma1_sq;  // [N, C, H, W] fp16
-        lfs::core::Tensor dm_dsigma12;    // [N, C, H, W] fp16
-        lfs::core::Tensor grad_img;       // [N, C, H, W] fp32
-        lfs::core::Tensor reduction_temp; // [<=2048], split into loss and mask partial sums
-        lfs::core::Tensor masked_loss;    // [1] scalar
-        lfs::core::Tensor mask_sum;       // [1] scalar
+        geosun::splat::core::Tensor dm_dmu1;        // [N, C, H, W] fp16
+        geosun::splat::core::Tensor dm_dsigma1_sq;  // [N, C, H, W] fp16
+        geosun::splat::core::Tensor dm_dsigma12;    // [N, C, H, W] fp16
+        geosun::splat::core::Tensor grad_img;       // [N, C, H, W] fp32
+        geosun::splat::core::Tensor reduction_temp; // [<=2048], split into loss and mask partial sums
+        geosun::splat::core::Tensor masked_loss;    // [1] scalar
+        geosun::splat::core::Tensor mask_sum;       // [1] scalar
 
         std::vector<size_t> allocated_shape;
         LossWorkspaceArena* arena = nullptr;
@@ -280,30 +280,30 @@ namespace lfs::training::kernels {
     };
 
     struct MaskedFusedL1SSIMContext {
-        lfs::core::Tensor img1;
-        lfs::core::Tensor img2;
-        lfs::core::Tensor mask;
-        lfs::core::Tensor dm_dmu1;
-        lfs::core::Tensor dm_dsigma1_sq;
-        lfs::core::Tensor dm_dsigma12;
+        geosun::splat::core::Tensor img1;
+        geosun::splat::core::Tensor img2;
+        geosun::splat::core::Tensor mask;
+        geosun::splat::core::Tensor dm_dmu1;
+        geosun::splat::core::Tensor dm_dsigma1_sq;
+        geosun::splat::core::Tensor dm_dsigma12;
         float ssim_weight;
         float mask_sum_value;       // 0: the forward left the normalization in mask_sum
-        lfs::core::Tensor mask_sum; // [1] device normalization, read when mask_sum_value is 0
+        geosun::splat::core::Tensor mask_sum; // [1] device normalization, read when mask_sum_value is 0
         int H, W;
     };
 
     // Fused masked L1+SSIM forward
-    std::pair<lfs::core::Tensor, MaskedFusedL1SSIMContext> masked_fused_l1_ssim_forward(
-        const lfs::core::Tensor& img1,
-        const lfs::core::Tensor& img2,
-        const lfs::core::Tensor& mask,
+    std::pair<geosun::splat::core::Tensor, MaskedFusedL1SSIMContext> masked_fused_l1_ssim_forward(
+        const geosun::splat::core::Tensor& img1,
+        const geosun::splat::core::Tensor& img2,
+        const geosun::splat::core::Tensor& mask,
         float ssim_weight,
         MaskedFusedL1SSIMWorkspace& workspace, float denominator = 0.0f,
         // Float [H, W] weights whose sum normalizes the loss in place of the mask's, on the device.
-        const lfs::core::Tensor& denominator_weight = {});
+        const geosun::splat::core::Tensor& denominator_weight = {});
 
     // Fused masked L1+SSIM backward
-    lfs::core::Tensor masked_fused_l1_ssim_backward(
+    geosun::splat::core::Tensor masked_fused_l1_ssim_backward(
         const MaskedFusedL1SSIMContext& ctx,
         MaskedFusedL1SSIMWorkspace& workspace);
 
@@ -313,34 +313,34 @@ namespace lfs::training::kernels {
     // gradient state and owns its buffers, so it never aliases the training loss arena;
     // the result stays on the device.
     struct MaskedL1SSIMValueWorkspace {
-        lfs::core::Tensor ssim_map;       // [N, 1, H, W]
-        lfs::core::Tensor reduction_temp; // [<=2048], split into loss and mask partial sums
-        lfs::core::Tensor loss;           // [1] weighted mean
-        lfs::core::Tensor mask_sum;       // [1] normalization, below 1 when no pixel counts
+        geosun::splat::core::Tensor ssim_map;       // [N, 1, H, W]
+        geosun::splat::core::Tensor reduction_temp; // [<=2048], split into loss and mask partial sums
+        geosun::splat::core::Tensor loss;           // [1] weighted mean
+        geosun::splat::core::Tensor mask_sum;       // [1] normalization, below 1 when no pixel counts
     };
 
     void masked_fused_l1_ssim_value(
-        const lfs::core::Tensor& corrected,
-        const lfs::core::Tensor& raw,
-        const lfs::core::Tensor& target,
-        const lfs::core::Tensor& mask,
+        const geosun::splat::core::Tensor& corrected,
+        const geosun::splat::core::Tensor& raw,
+        const geosun::splat::core::Tensor& target,
+        const geosun::splat::core::Tensor& mask,
         float ssim_weight,
         MaskedL1SSIMValueWorkspace& workspace,
         float denominator = 0.0f,
-        const lfs::core::Tensor& denominator_weight = {});
+        const geosun::splat::core::Tensor& denominator_weight = {});
 
     struct MaskedDecoupledFusedL1SSIMWorkspace {
-        lfs::core::Tensor ssim_map; // [N, 1, H, W]
-        lfs::core::Tensor cs_map;   // [N, 1, H, W] channel-mean CS on the raw render
+        geosun::splat::core::Tensor ssim_map; // [N, 1, H, W]
+        geosun::splat::core::Tensor cs_map;   // [N, 1, H, W] channel-mean CS on the raw render
         // dm_* partials fp16.
-        lfs::core::Tensor app_dm_dmu1;       // [N, C, H, W] fp16
-        lfs::core::Tensor raw_dm_dmu1;       // [N, C, H, W] fp16
-        lfs::core::Tensor raw_dm_dsigma1_sq; // [N, C, H, W] fp16
-        lfs::core::Tensor raw_dm_dsigma12;   // [N, C, H, W] fp16
-        lfs::core::Tensor grad_corrected;    // [N, C, H, W] fp32
-        lfs::core::Tensor reduction_temp;    // [<=2048]
-        lfs::core::Tensor masked_loss;       // [1]
-        lfs::core::Tensor mask_sum;          // [1]
+        geosun::splat::core::Tensor app_dm_dmu1;       // [N, C, H, W] fp16
+        geosun::splat::core::Tensor raw_dm_dmu1;       // [N, C, H, W] fp16
+        geosun::splat::core::Tensor raw_dm_dsigma1_sq; // [N, C, H, W] fp16
+        geosun::splat::core::Tensor raw_dm_dsigma12;   // [N, C, H, W] fp16
+        geosun::splat::core::Tensor grad_corrected;    // [N, C, H, W] fp32
+        geosun::splat::core::Tensor reduction_temp;    // [<=2048]
+        geosun::splat::core::Tensor masked_loss;       // [1]
+        geosun::splat::core::Tensor mask_sum;          // [1]
 
         std::vector<size_t> allocated_shape;
         LossWorkspaceArena* arena = nullptr;
@@ -470,10 +470,10 @@ namespace lfs::training::kernels {
         void ensure_capacity_for(Kind kind, size_t bytes);
         void replace_storage_exact(size_t bytes);
         void clear_all_views();
-        [[nodiscard]] lfs::core::Tensor make_view(size_t& offset,
+        [[nodiscard]] geosun::splat::core::Tensor make_view(size_t& offset,
                                                   const std::vector<size_t>& shape,
-                                                  lfs::core::DataType dtype);
-        [[nodiscard]] lfs::core::Tensor partial_view(size_t& offset, const std::vector<size_t>& shape);
+                                                  geosun::splat::core::DataType dtype);
+        [[nodiscard]] geosun::splat::core::Tensor partial_view(size_t& offset, const std::vector<size_t>& shape);
         void bind_fused(const std::vector<size_t>& shape);
         void bind_pure_ssim(const std::vector<size_t>& shape);
         void bind_decoupled(const std::vector<size_t>& shape);
@@ -481,13 +481,13 @@ namespace lfs::training::kernels {
         void bind_masked_decoupled(const std::vector<size_t>& shape);
 
         // UInt8 blob: exact on variant switches, same-variant shape high-water.
-        lfs::core::Tensor storage_;
+        geosun::splat::core::Tensor storage_;
         size_t capacity_bytes_ = 0;
         Kind active_kind_ = Kind::None;
         std::vector<size_t> active_shape_;
         bool active_step_partials_ = false;
         std::function<char*(size_t)> step_scratch_;
-        lfs::core::Tensor step_fallback_; // UInt8, take_step_scratch without a step allocator
+        geosun::splat::core::Tensor step_fallback_; // UInt8, take_step_scratch without a step allocator
 
         FusedL1SSIMWorkspace fused_;
         SSIMWorkspace pure_ssim_;
@@ -497,28 +497,28 @@ namespace lfs::training::kernels {
     };
 
     struct MaskedDecoupledFusedL1SSIMContext {
-        lfs::core::Tensor corrected_img;
-        lfs::core::Tensor raw_img;
-        lfs::core::Tensor gt_img;
-        lfs::core::Tensor mask;
-        lfs::core::Tensor app_dm_dmu1;
-        lfs::core::Tensor raw_dm_dmu1;
-        lfs::core::Tensor raw_dm_dsigma1_sq;
-        lfs::core::Tensor raw_dm_dsigma12;
+        geosun::splat::core::Tensor corrected_img;
+        geosun::splat::core::Tensor raw_img;
+        geosun::splat::core::Tensor gt_img;
+        geosun::splat::core::Tensor mask;
+        geosun::splat::core::Tensor app_dm_dmu1;
+        geosun::splat::core::Tensor raw_dm_dmu1;
+        geosun::splat::core::Tensor raw_dm_dsigma1_sq;
+        geosun::splat::core::Tensor raw_dm_dsigma12;
         float ssim_weight;
         float mask_sum_value;       // 0: the forward left the normalization in mask_sum
-        lfs::core::Tensor mask_sum; // [1] device normalization, read when mask_sum_value is 0
+        geosun::splat::core::Tensor mask_sum; // [1] device normalization, read when mask_sum_value is 0
         int H, W;
     };
 
-    std::pair<lfs::core::Tensor, MaskedDecoupledFusedL1SSIMContext> masked_decoupled_fused_l1_ssim_forward(
-        const lfs::core::Tensor& corrected_img,
-        const lfs::core::Tensor& raw_img,
-        const lfs::core::Tensor& gt_img,
-        const lfs::core::Tensor& mask,
+    std::pair<geosun::splat::core::Tensor, MaskedDecoupledFusedL1SSIMContext> masked_decoupled_fused_l1_ssim_forward(
+        const geosun::splat::core::Tensor& corrected_img,
+        const geosun::splat::core::Tensor& raw_img,
+        const geosun::splat::core::Tensor& gt_img,
+        const geosun::splat::core::Tensor& mask,
         float ssim_weight,
         MaskedDecoupledFusedL1SSIMWorkspace& workspace, float denominator = 0.0f,
-        const lfs::core::Tensor& denominator_weight = {});
+        const geosun::splat::core::Tensor& denominator_weight = {});
 
     DecoupledGradients masked_decoupled_fused_l1_ssim_backward(
         const MaskedDecoupledFusedL1SSIMContext& ctx,
@@ -527,9 +527,9 @@ namespace lfs::training::kernels {
     [[nodiscard]] DecoupledRawGradient decoupled_raw_gradient(const DecoupledFusedL1SSIMContext& ctx);
     [[nodiscard]] DecoupledRawGradient decoupled_raw_gradient(const MaskedDecoupledFusedL1SSIMContext& ctx);
     // grad_image += the raw-render gradient; grad_image has the raw render's element count.
-    void accumulate_decoupled_raw_gradient(const DecoupledRawGradient& raw, lfs::core::Tensor& grad_image);
+    void accumulate_decoupled_raw_gradient(const DecoupledRawGradient& raw, geosun::splat::core::Tensor& grad_image);
     // grad_out = the raw-render gradient (overwrites grad_out without reading it).
-    void compute_decoupled_raw_gradient(const DecoupledRawGradient& raw, lfs::core::Tensor& grad_out);
+    void compute_decoupled_raw_gradient(const DecoupledRawGradient& raw, geosun::splat::core::Tensor& grad_out);
 
     // ============================================================================
     // Blur-tolerant SSIM (MRNF)
@@ -565,13 +565,13 @@ namespace lfs::training::kernels {
     }
 
     struct BlurTolerantResult {
-        lfs::core::Tensor loss;           // [1] device scalar
-        lfs::core::Tensor grad_corrected; // [N, C, H, W], the arena's decoupled workspace
+        geosun::splat::core::Tensor loss;           // [1] device scalar
+        geosun::splat::core::Tensor grad_corrected; // [N, C, H, W], the arena's decoupled workspace
         // The decoupled loss's raw-render gradient, precomputed in the step scratch: read it before the
         // scratch is released. Empty for the plain loss, whose grad_corrected already holds both parts.
         std::optional<DecoupledRawGradient> raw;
         float mask_sum_value = 0.0f;
-        lfs::core::Tensor mask_sum; // device normalization when mask_sum_value is 0
+        geosun::splat::core::Tensor mask_sum; // device normalization when mask_sum_value is 0
     };
 
     // L1 + blur-tolerant SSIM of one image and its gradients, blur sigma in (0, 1.5]. The decoupled form
@@ -582,16 +582,16 @@ namespace lfs::training::kernels {
     // workspace holds the gradient and the maps the densification error reads: ssim_map the sharp
     // branch's channel-mean SSIM, cs_map the channel-mean contrast-structure term of the blend,
     // w0 cs(x, y) + w1 cs(G x, y) with w0, w1 the soft-maximum weights.
-    BlurTolerantResult blur_tolerant_loss(const lfs::core::Tensor& corrected, const lfs::core::Tensor& raw,
-                                          const lfs::core::Tensor& target, const lfs::core::Tensor& weight,
+    BlurTolerantResult blur_tolerant_loss(const geosun::splat::core::Tensor& corrected, const geosun::splat::core::Tensor& raw,
+                                          const geosun::splat::core::Tensor& target, const geosun::splat::core::Tensor& weight,
                                           float ssim_weight, float blur_sigma, LossWorkspaceArena& arena,
-                                          float denominator = 0.0f, const lfs::core::Tensor& denominator_weight = {});
+                                          float denominator = 0.0f, const geosun::splat::core::Tensor& denominator_weight = {});
 
     // Fused SSIM map → error map: error_map[i] = max(0, 1 - mean_c(ssim_map[c, i])), squared on request.
     // Replaces .neg().add(1).mean({1}).squeeze(0).clamp_min(0).contiguous() chain
     void launch_ssim_to_error_map(
-        const lfs::core::Tensor& ssim_map,
-        lfs::core::Tensor& error_map,
+        const geosun::splat::core::Tensor& ssim_map,
+        geosun::splat::core::Tensor& error_map,
         bool square = false);
 
-} // namespace lfs::training::kernels
+} // namespace geosun::splat::training::kernels

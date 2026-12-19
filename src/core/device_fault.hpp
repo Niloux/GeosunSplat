@@ -22,7 +22,7 @@
 #include "core/source_site.hpp"
 #endif
 
-namespace lfs::core {
+namespace geosun::splat::core {
 
     // Closed set frozen by phase-6c §9 Ambiguity sign-off 2. Further
     // enumerators require a future phase freeze. Stored in
@@ -188,7 +188,7 @@ namespace lfs::core {
         SourceSite location,
         std::uintptr_t stream = 0);
 
-    // Throws lfs::Exception(make_device_fault_error(...)). When DeviceTrap is
+    // Throws geosun::splat::Exception(make_device_fault_error(...)). When DeviceTrap is
     // enabled, reports the Error then aborts (diagnostic subprocess fatal path
     // per §1.8 preferred host trap site) — never the sole production path.
     [[noreturn]] LFS_CORE_API void throw_device_fault_error(
@@ -298,4 +298,4 @@ namespace lfs::core {
         SourceSite location);
 #endif // !defined(__CUDACC__)
 
-} // namespace lfs::core
+} // namespace geosun::splat::core

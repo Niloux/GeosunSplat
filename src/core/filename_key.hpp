@@ -2,7 +2,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 #pragma once
 #include "core/native_fs.hpp"
-namespace lfs::core::detail {
+namespace geosun::splat::core::detail {
     // Stable sibling keys must follow the containing directory's case semantics.
     // In ordinary Windows directories, casing aliases must share one key even
     // before the source exists. Case-sensitive directories keep distinct keys.
@@ -58,4 +58,4 @@ namespace lfs::core::detail {
     [[nodiscard]] inline native_fs::path artifact_filename_key(const native_fs::path& source) {
         return artifact_filename_key(source, artifact_directory_case_sensitive(source.parent_path()));
     }
-} // namespace lfs::core::detail
+} // namespace geosun::splat::core::detail

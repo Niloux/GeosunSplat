@@ -18,7 +18,7 @@
 #include <mutex>
 #include <vector>
 
-namespace lfs::core {
+namespace geosun::splat::core {
 
     // Size-bucketed memory pool. Rounds allocations to bucket boundaries and caches
     // freed memory per bucket to maximize reuse and reduce fragmentation.
@@ -339,7 +339,7 @@ namespace lfs::core {
                     if (free_status != cudaSuccess) {
                         ensure_cuda_success(
                             free_status, "cudaFreeAsync(size-bucket probationary block)",
-                            ::lfs::core::detail::format_cuda_safe("ptr={}, bytes={}, stream={}", ptr, bucket_size,
+                            ::geosun::splat::core::detail::format_cuda_safe("ptr={}, bytes={}, stream={}", ptr, bucket_size,
                                                                   static_cast<void*>(stream)),
                             LFS_SOURCE_SITE_CURRENT(), CudaFailureDisposition::LogOnlyNoLatch);
                     }
@@ -362,7 +362,7 @@ namespace lfs::core {
                     if (free_status != cudaSuccess) {
                         ensure_cuda_success(
                             free_status, "cudaFreeAsync(size-bucket entry eviction)",
-                            ::lfs::core::detail::format_cuda_safe("ptr={}, bytes={}, stream={}", old.ptr, bucket_size,
+                            ::geosun::splat::core::detail::format_cuda_safe("ptr={}, bytes={}, stream={}", old.ptr, bucket_size,
                                                                   static_cast<void*>(old.stream)),
                             LFS_SOURCE_SITE_CURRENT(), CudaFailureDisposition::LogOnlyNoLatch);
                     }
@@ -392,7 +392,7 @@ namespace lfs::core {
                 err = cudaMallocAsync(&ptr, bucket_size, stream);
                 if (err != cudaSuccess) {
                     ensure_cuda_success(err, "cudaMallocAsync(size bucket retry)",
-                                        ::lfs::core::detail::format_cuda_safe("bucket_bytes={}", bucket_size),
+                                        ::geosun::splat::core::detail::format_cuda_safe("bucket_bytes={}", bucket_size),
                                         LFS_SOURCE_SITE_CURRENT(),
                                         CudaFailureDisposition::LogOnly);
                     cudaGetLastError(); // Clear sticky error state for clean recovery
@@ -416,7 +416,7 @@ namespace lfs::core {
                 if (free_status != cudaSuccess) {
                     ensure_cuda_success(
                         free_status, "cudaFreeAsync(size-bucket uncached block)",
-                        ::lfs::core::detail::format_cuda_safe("ptr={}, bytes={}, stream={}", ptr, bytes,
+                        ::geosun::splat::core::detail::format_cuda_safe("ptr={}, bytes={}, stream={}", ptr, bytes,
                                                               static_cast<void*>(stream)),
                         LFS_SOURCE_SITE_CURRENT(), CudaFailureDisposition::LogOnlyNoLatch);
                 }
@@ -472,7 +472,7 @@ namespace lfs::core {
                     if (free_status != cudaSuccess) {
                         ensure_cuda_success(
                             free_status, "cudaFreeAsync(size-bucket cache trim)",
-                            ::lfs::core::detail::format_cuda_safe("ptr={}, bytes={}, stream={}", block.ptr,
+                            ::geosun::splat::core::detail::format_cuda_safe("ptr={}, bytes={}, stream={}", block.ptr,
                                                                   buckets_[i].bucket_size,
                                                                   static_cast<void*>(block.stream)),
                             LFS_SOURCE_SITE_CURRENT(), CudaFailureDisposition::LogOnlyNoLatch);
@@ -535,7 +535,7 @@ namespace lfs::core {
                 if (free_status != cudaSuccess) {
                     ensure_cuda_success(
                         free_status, "cudaFreeAsync(size-bucket cache trim)",
-                        ::lfs::core::detail::format_cuda_safe("ptr={}, stream={}", block.ptr,
+                        ::geosun::splat::core::detail::format_cuda_safe("ptr={}, stream={}", block.ptr,
                                                               static_cast<void*>(stream)),
                         LFS_SOURCE_SITE_CURRENT(), CudaFailureDisposition::LogOnlyNoLatch);
                 }
@@ -594,9 +594,9 @@ namespace lfs::core {
         // buffers, still in the pool's UsedMemCurrent but dropped from the tensor
         // allocator's live map. Reclaimable via trim_cache().
         void publish_cache_bytes() const {
-            lfs::diagnostics::VramProfiler::instance().setCudaPoolBucketCacheBytes(
+            geosun::splat::diagnostics::VramProfiler::instance().setCudaPoolBucketCacheBytes(
                 stats_.bytes_cached.load(std::memory_order_relaxed));
-            lfs::diagnostics::VramProfiler::instance().setCudaPoolBucketLiveWasteBytes(
+            geosun::splat::diagnostics::VramProfiler::instance().setCudaPoolBucketLiveWasteBytes(
                 stats_.live_rounding_waste.load(std::memory_order_relaxed));
         }
 
@@ -622,7 +622,7 @@ namespace lfs::core {
             } else {
                 ensure_cuda_success(
                     memory_status, "cudaMemGetInfo(size-bucket cache budget)",
-                    ::lfs::core::detail::format_cuda_safe("fallback_budget_bytes={}", budget),
+                    ::geosun::splat::core::detail::format_cuda_safe("fallback_budget_bytes={}", budget),
                     LFS_SOURCE_SITE_CURRENT(), CudaFailureDisposition::LogOnly);
             }
 
@@ -692,7 +692,7 @@ namespace lfs::core {
                 if (free_status != cudaSuccess) {
                     ensure_cuda_success(
                         free_status, "cudaFreeAsync(size-bucket budget eviction)",
-                        ::lfs::core::detail::format_cuda_safe("ptr={}, bytes={}, stream={}", victim.ptr, victim_size,
+                        ::geosun::splat::core::detail::format_cuda_safe("ptr={}, bytes={}, stream={}", victim.ptr, victim_size,
                                                               static_cast<void*>(victim.stream)),
                         LFS_SOURCE_SITE_CURRENT(), CudaFailureDisposition::LogOnlyNoLatch);
                 }
@@ -709,7 +709,7 @@ namespace lfs::core {
             if (free_status != cudaSuccess) {
                 ensure_cuda_success(
                     free_status, context,
-                    ::lfs::core::detail::format_cuda_safe("ptr={}, bytes={}, stream={}", ptr, bytes,
+                    ::geosun::splat::core::detail::format_cuda_safe("ptr={}, bytes={}, stream={}", ptr, bytes,
                                                           static_cast<void*>(stream)),
                     LFS_SOURCE_SITE_CURRENT(), CudaFailureDisposition::LogOnlyNoLatch);
             }
@@ -756,4 +756,4 @@ namespace lfs::core {
         Stats stats_;
     };
 
-} // namespace lfs::core
+} // namespace geosun::splat::core

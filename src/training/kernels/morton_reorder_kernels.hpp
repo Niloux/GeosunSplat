@@ -9,7 +9,7 @@
 #include <cstdint>
 #include <cuda_runtime.h>
 
-namespace lfs::training::kernels {
+namespace geosun::splat::training::kernels {
 
     /// Device scratch launch_morton_permutation uses for n Gaussians.
     [[nodiscard]] std::size_t morton_permutation_scratch_bytes(std::size_t n);
@@ -17,8 +17,8 @@ namespace lfs::training::kernels {
     /// 30-bit Morton argsort of [N, 3] CUDA float means. Returns Int64 [N]
     /// permutation such that dest[i] <- src[perm[i]]. Works in `scratch` when
     /// it holds morton_permutation_scratch_bytes(N), otherwise allocates it.
-    [[nodiscard]] lfs::core::Tensor launch_morton_permutation(
-        const lfs::core::Tensor& means,
+    [[nodiscard]] geosun::splat::core::Tensor launch_morton_permutation(
+        const geosun::splat::core::Tensor& means,
         cudaStream_t stream = nullptr,
         void* scratch = nullptr,
         std::size_t scratch_bytes = 0);
@@ -65,4 +65,4 @@ namespace lfs::training::kernels {
         std::size_t group_scratch_bytes,
         cudaStream_t stream = nullptr);
 
-} // namespace lfs::training::kernels
+} // namespace geosun::splat::training::kernels

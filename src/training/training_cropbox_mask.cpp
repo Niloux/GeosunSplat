@@ -13,7 +13,7 @@
 
 #include <cmath>
 
-namespace lfs::training {
+namespace geosun::splat::training {
 
     namespace {
         std::optional<core::Tensor> region_remove_mask(
@@ -158,4 +158,4 @@ namespace lfs::training {
         return core::extract_by_mask(model, keep);
     }
 
-} // namespace lfs::training
+} // namespace geosun::splat::training

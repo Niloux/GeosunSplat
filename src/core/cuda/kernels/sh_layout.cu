@@ -9,7 +9,7 @@
 #include <limits>
 #include <stdexcept>
 
-namespace lfs::core {
+namespace geosun::splat::core {
 
     namespace {
 
@@ -774,4 +774,4 @@ namespace lfs::core {
         LFS_CUDA_LAUNCH_CHECK(stream, "core.sh_layout.pack_full_from_split");
     }
 
-} // namespace lfs::core
+} // namespace geosun::splat::core

@@ -11,9 +11,9 @@
 
 #include "kernel_stream.hpp"
 
-namespace lfs::training::kernels {
+namespace geosun::splat::training::kernels {
 
-    using namespace lfs::core;
+    using namespace geosun::splat::core;
 
     /**
      * @brief Stage 1: Each block reduces its portion to a partial sum
@@ -434,4 +434,4 @@ namespace lfs::training::kernels {
         LFS_CUDA_LAUNCH_CHECK(stream, "training.bilateral.charbonnier_tv_backward");
     }
 
-} // namespace lfs::training::kernels
+} // namespace geosun::splat::training::kernels

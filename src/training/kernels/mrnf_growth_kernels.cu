@@ -9,7 +9,7 @@
 #include <cub/device/device_radix_sort.cuh>
 #include <cuda_runtime.h>
 
-namespace lfs::training::mrnf_strategy {
+namespace geosun::splat::training::mrnf_strategy {
 
     namespace {
 
@@ -332,4 +332,4 @@ namespace lfs::training::mrnf_strategy {
         LFS_CUDA_LAUNCH_CHECK(s, "training.mrnf.finalize_edge_scores");
     }
 
-} // namespace lfs::training::mrnf_strategy
+} // namespace geosun::splat::training::mrnf_strategy

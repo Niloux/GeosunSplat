@@ -6,7 +6,7 @@
 
 #include <atomic>
 
-namespace lfs::core::sh_value_quant {
+namespace geosun::splat::core::sh_value_quant {
     namespace {
         std::atomic<int>& override_flag() {
             static std::atomic<int> g{-1};
@@ -28,4 +28,4 @@ namespace lfs::core::sh_value_quant {
             return o != 0;
         return environment::flag("GSPLAT_SH_VALUE_QUANT", true);
     }
-} // namespace lfs::core::sh_value_quant
+} // namespace geosun::splat::core::sh_value_quant

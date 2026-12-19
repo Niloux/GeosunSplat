@@ -15,7 +15,7 @@
 // Include vectorized operations for float4 / half128 optimizations
 #include "tensor_vectorized_ops.cuh"
 
-namespace lfs::core::tensor_ops {
+namespace geosun::splat::core::tensor_ops {
 
     // ============================================================================
     // GENERIC OPERATIONS - Header-only for optimal inlining and specialization
@@ -147,4 +147,4 @@ namespace lfs::core::tensor_ops {
         });
     }
 
-} // namespace lfs::core::tensor_ops
+} // namespace geosun::splat::core::tensor_ops

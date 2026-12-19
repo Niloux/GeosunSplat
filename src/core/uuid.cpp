@@ -27,7 +27,7 @@
 #include <unistd.h>
 #endif
 
-namespace lfs::core {
+namespace geosun::splat::core {
 
     namespace {
         constexpr char HEX_DIGITS[] = "0123456789abcdef";
@@ -139,4 +139,4 @@ namespace lfs::core {
         return result;
     }
 
-} // namespace lfs::core
+} // namespace geosun::splat::core

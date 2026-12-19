@@ -14,7 +14,7 @@
 #include <string>
 #include <vector>
 
-namespace lfs::training {
+namespace geosun::splat::training {
     int64_t next_training_iteration(const int completed) {
         return static_cast<int64_t>(std::max(0, completed)) + 1;
     }
@@ -204,4 +204,4 @@ namespace lfs::training {
                   << std::endl;
 #endif
     }
-} // namespace lfs::training
+} // namespace geosun::splat::training

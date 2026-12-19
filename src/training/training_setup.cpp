@@ -49,22 +49,22 @@
 #include <unordered_set>
 #include <variant>
 
-namespace lfs::training {
+namespace geosun::splat::training {
 
     namespace {
-        lfs::core::SplatData* localTrainingModel(lfs::core::Scene& scene) {
+        geosun::splat::core::SplatData* localTrainingModel(geosun::splat::core::Scene& scene) {
             return scene.getTrainingModel();
         }
 
-        std::shared_ptr<lfs::core::PointCloud> createRandomPointCloud(const lfs::core::param::TrainingParameters& params) {
+        std::shared_ptr<geosun::splat::core::PointCloud> createRandomPointCloud(const geosun::splat::core::param::TrainingParameters& params) {
             const auto N = static_cast<size_t>(params.optimization.init_num_pts);
             const float extent = params.optimization.init_extent;
-            auto positions = (lfs::core::Tensor::rand({N, 3}, lfs::core::Device::CPU) * 2.0f - 1.0f) * extent;
-            auto colors = lfs::core::Tensor::randint({N, 3}, 0, 256, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
-            return std::make_shared<lfs::core::PointCloud>(positions, colors);
+            auto positions = (geosun::splat::core::Tensor::rand({N, 3}, geosun::splat::core::Device::CPU) * 2.0f - 1.0f) * extent;
+            auto colors = geosun::splat::core::Tensor::randint({N, 3}, 0, 256, geosun::splat::core::Device::CPU, geosun::splat::core::DataType::UInt8);
+            return std::make_shared<geosun::splat::core::PointCloud>(positions, colors);
         }
 
-        int effectiveMinTrackLengthForLoad(const lfs::core::param::TrainingParameters& params) {
+        int effectiveMinTrackLengthForLoad(const geosun::splat::core::param::TrainingParameters& params) {
             if (params.dataset.min_track_length > 0 &&
                 params.init_path.has_value() &&
                 !params.init_path->empty()) {
@@ -76,7 +76,7 @@ namespace lfs::training {
             return params.dataset.min_track_length;
         }
 
-        void randomChoosePointCloud(lfs::core::PointCloud& point_cloud,
+        void randomChoosePointCloud(geosun::splat::core::PointCloud& point_cloud,
                                     const int target_count,
                                     const int seed = 0) {
             const int64_t source_count = point_cloud.size();
@@ -93,14 +93,14 @@ namespace lfs::training {
                 all_indices.begin(),
                 all_indices.begin() + target_count);
 
-            auto select_rows = [&](lfs::core::Tensor& tensor) {
+            auto select_rows = [&](geosun::splat::core::Tensor& tensor) {
                 if (!tensor.is_valid() || tensor.numel() == 0 || tensor.ndim() == 0 ||
                     static_cast<int64_t>(tensor.size(0)) != source_count) {
                     return;
                 }
-                auto indices = lfs::core::Tensor::from_vector(
+                auto indices = geosun::splat::core::Tensor::from_vector(
                     selected_indices,
-                    lfs::core::TensorShape({static_cast<std::size_t>(target_count)}),
+                    geosun::splat::core::TensorShape({static_cast<std::size_t>(target_count)}),
                     tensor.device());
                 tensor = tensor.index_select(0, indices).contiguous();
             };
@@ -115,15 +115,15 @@ namespace lfs::training {
             select_rows(point_cloud.rotation);
         }
 
-        lfs::io::CentralizeDataset parse_centralize(const std::string& s) {
+        geosun::splat::io::CentralizeDataset parse_centralize(const std::string& s) {
             if (s == "by_pointcloud")
-                return lfs::io::CentralizeDataset::ByPointCloud;
+                return geosun::splat::io::CentralizeDataset::ByPointCloud;
             if (s == "by_cameras")
-                return lfs::io::CentralizeDataset::ByCameras;
-            return lfs::io::CentralizeDataset::Off;
+                return geosun::splat::io::CentralizeDataset::ByCameras;
+            return geosun::splat::io::CentralizeDataset::Off;
         }
 
-        void applyTrainingSHDegree(lfs::core::SplatData& splat) {
+        void applyTrainingSHDegree(geosun::splat::core::SplatData& splat) {
             const int before = splat.get_max_sh_degree();
             if (splat.set_sh_degree(0)) {
                 LOG_INFO("Adjusted training model SH degree: {} -> {}", before, splat.get_max_sh_degree());
@@ -134,8 +134,8 @@ namespace lfs::training {
         }
 
         std::optional<float> computeSceneScaleFromPositions(
-            const lfs::core::Tensor& positions,
-            const lfs::core::Tensor& scene_center) {
+            const geosun::splat::core::Tensor& positions,
+            const geosun::splat::core::Tensor& scene_center) {
             if (!positions.is_valid() || positions.ndim() != 2 ||
                 positions.size(0) == 0 || positions.size(1) < 3 ||
                 !scene_center.is_valid() || scene_center.numel() < 3) {
@@ -153,13 +153,13 @@ namespace lfs::training {
         }
 
         void recomputeInitSplatSceneScale(
-            lfs::core::SplatData& model,
-            const lfs::core::Tensor& scene_center,
+            geosun::splat::core::SplatData& model,
+            const geosun::splat::core::Tensor& scene_center,
             const std::filesystem::path& init_file) {
             const auto scene_scale = computeSceneScaleFromPositions(model.means_raw(), scene_center);
             if (!scene_scale) {
                 LOG_WARN("Could not compute scene scale for init splat {}; keeping {}",
-                         lfs::core::path_to_utf8(init_file.filename()),
+                         geosun::splat::core::path_to_utf8(init_file.filename()),
                          model.get_scene_scale());
                 return;
             }
@@ -167,45 +167,45 @@ namespace lfs::training {
             const float previous_scale = model.get_scene_scale();
             model.set_scene_scale(*scene_scale);
             LOG_INFO("Computed init scene scale from {}: {} -> {}",
-                     lfs::core::path_to_utf8(init_file.filename()),
+                     geosun::splat::core::path_to_utf8(init_file.filename()),
                      previous_scale,
                      *scene_scale);
         }
 
         constexpr float kShC0 = 0.28209479177387814f;
 
-        lfs::Error initFileError(std::string message) {
-            return lfs::make_error(lfs::ErrorInit{
-                .code = lfs::ErrorCode::InvalidArgument,
-                .domain = lfs::ErrorDomain::Training,
+        geosun::splat::Error initFileError(std::string message) {
+            return geosun::splat::make_error(geosun::splat::ErrorInit{
+                .code = geosun::splat::ErrorCode::InvalidArgument,
+                .domain = geosun::splat::ErrorDomain::Training,
                 .user_message = std::move(message),
                 .detection = LFS_SOURCE_SITE_CURRENT(),
             });
         }
 
         bool isPlainPointCloudPly(const std::filesystem::path& path) {
-            return lfs::core::path_to_utf8(path.extension()) == ".ply" && !lfs::io::is_gaussian_splat_ply(path);
+            return geosun::splat::core::path_to_utf8(path.extension()) == ".ply" && !geosun::splat::io::is_gaussian_splat_ply(path);
         }
 
         std::optional<std::filesystem::path> gaussianSplatInitPath(
-            const lfs::core::param::TrainingParameters& params) {
+            const geosun::splat::core::param::TrainingParameters& params) {
             if (!params.init_path.has_value() || params.init_path->empty()) {
                 return std::nullopt;
             }
-            const std::filesystem::path init_file = lfs::core::utf8_to_path(*params.init_path);
+            const std::filesystem::path init_file = geosun::splat::core::utf8_to_path(*params.init_path);
             if (isPlainPointCloudPly(init_file)) {
                 return std::nullopt;
             }
             return init_file;
         }
 
-        std::shared_ptr<lfs::core::PointCloud> pointCloudPreviewFromSplat(
-            const lfs::core::SplatData& splat) {
+        std::shared_ptr<geosun::splat::core::PointCloud> pointCloudPreviewFromSplat(
+            const geosun::splat::core::SplatData& splat) {
             const auto n = static_cast<size_t>(splat.size());
             auto means = splat.means_raw().is_valid()
                              ? splat.means_raw().cpu().contiguous()
-                             : lfs::core::Tensor::zeros({n, 3}, lfs::core::Device::CPU);
-            auto colors = lfs::core::Tensor::zeros({n, 3}, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+                             : geosun::splat::core::Tensor::zeros({n, 3}, geosun::splat::core::Device::CPU);
+            auto colors = geosun::splat::core::Tensor::zeros({n, 3}, geosun::splat::core::Device::CPU, geosun::splat::core::DataType::UInt8);
             if (n > 0 && colors.data_ptr() != nullptr) {
                 std::memset(colors.data_ptr(), 255, n * 3);
             }
@@ -218,7 +218,7 @@ namespace lfs::training {
                                    .contiguous();
                     if (rgb.is_valid() && rgb.ndim() == 2 &&
                         static_cast<size_t>(rgb.size(0)) == n && rgb.size(1) == 3 &&
-                        rgb.dtype() == lfs::core::DataType::Float32 && rgb.ptr<float>() != nullptr) {
+                        rgb.dtype() == geosun::splat::core::DataType::Float32 && rgb.ptr<float>() != nullptr) {
                         const float* src = rgb.ptr<float>();
                         auto* dst = static_cast<uint8_t*>(colors.data_ptr());
                         for (size_t i = 0; i < n * 3; ++i) {
@@ -232,39 +232,39 @@ namespace lfs::training {
                 }
             }
 
-            return std::make_shared<lfs::core::PointCloud>(std::move(means), std::move(colors));
+            return std::make_shared<geosun::splat::core::PointCloud>(std::move(means), std::move(colors));
         }
 
         // Mesh colors are linear, the point cloud stores display values: same 2.2 encode as the mesh viewer.
-        std::shared_ptr<lfs::core::PointCloud> pointCloudPreviewFromMesh(const lfs::core::MeshData& mesh) {
+        std::shared_ptr<geosun::splat::core::PointCloud> pointCloudPreviewFromMesh(const geosun::splat::core::MeshData& mesh) {
             assert(mesh.vertices.ndim() == 2 && mesh.vertices.size(1) == 3);
             const auto n = static_cast<size_t>(mesh.vertex_count());
             auto means = mesh.vertices.cpu().contiguous();
             auto colors = mesh.has_colors()
                               ? (mesh.colors.cpu().slice(1, 0, 3).clamp(0.0f, 1.0f).pow(1.0f / 2.2f) * 255.0f + 0.5f)
-                                    .to(lfs::core::DataType::UInt8)
+                                    .to(geosun::splat::core::DataType::UInt8)
                                     .contiguous()
-                              : lfs::core::Tensor::full({n, 3}, 255.0f, lfs::core::Device::CPU,
-                                                        lfs::core::DataType::UInt8);
+                              : geosun::splat::core::Tensor::full({n, 3}, 255.0f, geosun::splat::core::Device::CPU,
+                                                        geosun::splat::core::DataType::UInt8);
             assert(colors.size(0) == n && colors.size(1) == 3);
-            return std::make_shared<lfs::core::PointCloud>(std::move(means), std::move(colors));
+            return std::make_shared<geosun::splat::core::PointCloud>(std::move(means), std::move(colors));
         }
 
         // Mesh2Splat emits one splat per texel of a square raster over the mesh bounds, so the
         // count grows with the square of the resolution. Refitting the resolution keeps the
         // whole surface covered within the budget, where dropping random splats leaves holes.
-        lfs::Result<std::unique_ptr<lfs::core::SplatData>> splatsFromInitMesh(
-            const lfs::core::MeshData&,
+        geosun::splat::Result<std::unique_ptr<geosun::splat::core::SplatData>> splatsFromInitMesh(
+            const geosun::splat::core::MeshData&,
             const std::filesystem::path& init_file,
             const int,
             const int64_t) {
             return initFileError(std::format("Cannot initialize from mesh '{}': Mesh2Splat is not "
                                              "available in this slim build",
-                                             lfs::core::path_to_utf8(init_file)));
+                                             geosun::splat::core::path_to_utf8(init_file)));
         }
 
-        void warnIfMeshResolutionIgnored(const lfs::core::param::OptimizationParameters& opt) {
-            if (opt.init_mesh_resolution != lfs::core::Mesh2SplatOptions{}.resolution_target) {
+        void warnIfMeshResolutionIgnored(const geosun::splat::core::param::OptimizationParameters& opt) {
+            if (opt.init_mesh_resolution != geosun::splat::core::Mesh2SplatOptions{}.resolution_target) {
                 LOG_WARN("init_mesh_resolution {} is ignored: it only applies when the init file is a mesh",
                          opt.init_mesh_resolution);
             }
@@ -274,7 +274,7 @@ namespace lfs::training {
         // start converts it; a changed write time means the file was edited in between.
         class PendingInitMesh {
         public:
-            void keep(const std::filesystem::path& path, std::shared_ptr<lfs::core::MeshData> mesh) {
+            void keep(const std::filesystem::path& path, std::shared_ptr<geosun::splat::core::MeshData> mesh) {
                 std::lock_guard lock(mutex_);
                 path_ = path;
                 write_time_ = writeTime(path);
@@ -283,12 +283,12 @@ namespace lfs::training {
 
             void clear() { keep({}, nullptr); }
 
-            [[nodiscard]] std::shared_ptr<lfs::core::MeshData> peek(const std::filesystem::path& path) {
+            [[nodiscard]] std::shared_ptr<geosun::splat::core::MeshData> peek(const std::filesystem::path& path) {
                 std::lock_guard lock(mutex_);
                 return matches(path) ? mesh_ : nullptr;
             }
 
-            [[nodiscard]] std::shared_ptr<lfs::core::MeshData> take(const std::filesystem::path& path) {
+            [[nodiscard]] std::shared_ptr<geosun::splat::core::MeshData> take(const std::filesystem::path& path) {
                 std::lock_guard lock(mutex_);
                 const bool match = matches(path);
                 auto mesh = std::move(mesh_);
@@ -303,14 +303,14 @@ namespace lfs::training {
 
             static std::optional<std::filesystem::file_time_type> writeTime(const std::filesystem::path& path) {
                 std::error_code error;
-                const auto time = lfs::core::native_fs::last_write_time(path, error);
+                const auto time = geosun::splat::core::native_fs::last_write_time(path, error);
                 return error ? std::nullopt : std::optional{time};
             }
 
             std::mutex mutex_;
             std::filesystem::path path_;
             std::optional<std::filesystem::file_time_type> write_time_;
-            std::shared_ptr<lfs::core::MeshData> mesh_;
+            std::shared_ptr<geosun::splat::core::MeshData> mesh_;
         };
 
         PendingInitMesh& pendingInitMesh() {
@@ -318,10 +318,10 @@ namespace lfs::training {
             return pending;
         }
 
-        lfs::Result<std::shared_ptr<lfs::core::PointCloud>>
+        geosun::splat::Result<std::shared_ptr<geosun::splat::core::PointCloud>>
         loadInitReplacementPointCloud(const std::filesystem::path& init_file, const bool keep_mesh = false) {
-            const auto filename = lfs::core::path_to_utf8(init_file.filename());
-            const auto path_utf8 = lfs::core::path_to_utf8(init_file);
+            const auto filename = geosun::splat::core::path_to_utf8(init_file.filename());
+            const auto path_utf8 = geosun::splat::core::path_to_utf8(init_file);
 
             if (const auto pending = keep_mesh ? pendingInitMesh().peek(init_file) : nullptr) {
                 LOG_INFO("Init {} points from mesh vertices of {} (preview)", pending->vertex_count(), filename);
@@ -329,7 +329,7 @@ namespace lfs::training {
             }
 
             if (isPlainPointCloudPly(init_file)) {
-                auto pc_result = lfs::io::load_ply_point_cloud(init_file);
+                auto pc_result = geosun::splat::io::load_ply_point_cloud(init_file);
                 if (!pc_result) {
                     return initFileError(
                         std::format("Failed to load '{}': {}", path_utf8, pc_result.error()));
@@ -338,17 +338,17 @@ namespace lfs::training {
                     return initFileError(std::format("'{}' contains no points", path_utf8));
                 }
                 LOG_INFO("Init {} points from {} (replaces points3D)", pc_result->size(), filename);
-                return std::make_shared<lfs::core::PointCloud>(std::move(*pc_result));
+                return std::make_shared<geosun::splat::core::PointCloud>(std::move(*pc_result));
             }
 
-            auto loader = lfs::io::Loader::create();
+            auto loader = geosun::splat::io::Loader::create();
             auto init_result = loader->load(init_file);
             if (!init_result) {
                 return initFileError(std::format(
                     "Failed to load '{}': {}", path_utf8, init_result.error().format()));
             }
 
-            if (const auto* mesh_ptr = std::get_if<std::shared_ptr<lfs::core::MeshData>>(&init_result->data);
+            if (const auto* mesh_ptr = std::get_if<std::shared_ptr<geosun::splat::core::MeshData>>(&init_result->data);
                 mesh_ptr && *mesh_ptr) {
                 auto preview = pointCloudPreviewFromMesh(**mesh_ptr);
                 if (keep_mesh)
@@ -357,7 +357,7 @@ namespace lfs::training {
                 return preview;
             }
 
-            auto* splat_ptr = std::get_if<std::shared_ptr<lfs::core::SplatData>>(&init_result->data);
+            auto* splat_ptr = std::get_if<std::shared_ptr<geosun::splat::core::SplatData>>(&init_result->data);
             if (!splat_ptr || !*splat_ptr) {
                 return initFileError(std::format("'{}': invalid SplatData", path_utf8));
             }
@@ -370,11 +370,11 @@ namespace lfs::training {
             return preview;
         }
 
-        glm::vec3 centralizedDatasetOrigin(const std::optional<lfs::io::ImportGeoreference>& georeference) {
+        glm::vec3 centralizedDatasetOrigin(const std::optional<geosun::splat::io::ImportGeoreference>& georeference) {
             if (!georeference) {
                 return glm::vec3{0.0f};
             }
-            using Provenance = lfs::io::ImportWorldOriginProvenance;
+            using Provenance = geosun::splat::io::ImportWorldOriginProvenance;
             if (georeference->world_origin_provenance != Provenance::CentralizeByCameras &&
                 georeference->world_origin_provenance != Provenance::CentralizeByPointCloud) {
                 return glm::vec3{0.0f};
@@ -383,29 +383,29 @@ namespace lfs::training {
             return {static_cast<float>(origin[0]), static_cast<float>(origin[1]), static_cast<float>(origin[2])};
         }
 
-        void centerInitializationMeans(lfs::core::Tensor& means, const glm::vec3& origin) {
+        void centerInitializationMeans(geosun::splat::core::Tensor& means, const glm::vec3& origin) {
             if (origin == glm::vec3{0.0f}) {
                 return;
             }
-            const auto shift = lfs::core::Tensor::from_vector(
+            const auto shift = geosun::splat::core::Tensor::from_vector(
                 std::vector<float>{origin.x, origin.y, origin.z}, {3}, means.device());
             means = means - shift;
         }
 
-        lfs::Result<void> attachDatasetPointCloud(
-            const lfs::core::param::TrainingParameters& params,
-            lfs::core::Scene& scene,
-            const lfs::core::NodeId dataset_id,
-            const lfs::io::LoadedScene& data,
+        geosun::splat::Result<void> attachDatasetPointCloud(
+            const geosun::splat::core::param::TrainingParameters& params,
+            geosun::splat::core::Scene& scene,
+            const geosun::splat::core::NodeId dataset_id,
+            const geosun::splat::io::LoadedScene& data,
             const bool verbose) {
-            std::shared_ptr<lfs::core::PointCloud> point_cloud;
+            std::shared_ptr<geosun::splat::core::PointCloud> point_cloud;
             if (!params.init_path.has_value() || params.init_path->empty()) {
                 pendingInitMesh().clear();
             }
             if (params.init_path.has_value() && !params.init_path->empty()) {
-                auto loaded = loadInitReplacementPointCloud(lfs::core::utf8_to_path(*params.init_path), true);
+                auto loaded = loadInitReplacementPointCloud(geosun::splat::core::utf8_to_path(*params.init_path), true);
                 if (!loaded) {
-                    return lfs::Status::failure(loaded.error());
+                    return geosun::splat::Status::failure(loaded.error());
                 }
                 point_cloud = std::move(*loaded);
                 centerInitializationMeans(point_cloud->means, scene.getTrainingDataOrigin());
@@ -425,13 +425,13 @@ namespace lfs::training {
             return {};
         }
 
-        bool evalMaskNeedsInitialPoints(const lfs::core::param::TrainingParameters& params) {
+        bool evalMaskNeedsInitialPoints(const geosun::splat::core::param::TrainingParameters& params) {
             return params.optimization.enable_eval &&
-                   lfs::core::param::is_eval_mask_points(params.optimization.eval_mask);
+                   geosun::splat::core::param::is_eval_mask_points(params.optimization.eval_mask);
         }
 
         TrainingModelGraphInstall makeGraphInstall(const TrainingModelGraphCapture& context,
-                                                   std::unique_ptr<lfs::core::SplatData> model) {
+                                                   std::unique_ptr<geosun::splat::core::SplatData> model) {
             TrainingModelGraphInstall install;
             install.model = std::move(model);
             install.parent_id = context.parent_id;
@@ -444,36 +444,36 @@ namespace lfs::training {
         }
 
         std::expected<TrainingModelGraphInstall, std::string> loadGaussianInitModel(
-            const lfs::core::param::TrainingParameters& params,
-            lfs::core::Scene& scene,
+            const geosun::splat::core::param::TrainingParameters& params,
+            geosun::splat::core::Scene& scene,
             const std::filesystem::path& init_file,
             const TrainingModelGraphCapture* graph_capture,
             const int64_t added_splat_count) {
-            std::unique_ptr<lfs::core::SplatData> model;
+            std::unique_ptr<geosun::splat::core::SplatData> model;
             auto mesh = pendingInitMesh().take(init_file);
             if (!mesh) {
-                auto loader = lfs::io::Loader::create();
+                auto loader = geosun::splat::io::Loader::create();
                 auto init_result = loader->load(init_file);
                 if (!init_result) {
                     return std::unexpected(std::string(initFileError(std::format(
                                                                          "Failed to load '{}': {}",
-                                                                         lfs::core::path_to_utf8(init_file),
+                                                                         geosun::splat::core::path_to_utf8(init_file),
                                                                          init_result.error().format()))
                                                            .user_message()));
                 }
-                if (auto* mesh_ptr = std::get_if<std::shared_ptr<lfs::core::MeshData>>(&init_result->data);
+                if (auto* mesh_ptr = std::get_if<std::shared_ptr<geosun::splat::core::MeshData>>(&init_result->data);
                     mesh_ptr && *mesh_ptr) {
                     mesh = std::move(*mesh_ptr);
                 } else {
-                    auto* splat_ptr = std::get_if<std::shared_ptr<lfs::core::SplatData>>(&init_result->data);
+                    auto* splat_ptr = std::get_if<std::shared_ptr<geosun::splat::core::SplatData>>(&init_result->data);
                     if (!splat_ptr || !*splat_ptr) {
                         return std::unexpected(std::string(initFileError(std::format(
                                                                              "'{}': invalid SplatData",
-                                                                             lfs::core::path_to_utf8(init_file)))
+                                                                             geosun::splat::core::path_to_utf8(init_file)))
                                                                .user_message()));
                     }
                     warnIfMeshResolutionIgnored(params.optimization);
-                    model = std::make_unique<lfs::core::SplatData>(std::move(**splat_ptr));
+                    model = std::make_unique<geosun::splat::core::SplatData>(std::move(**splat_ptr));
                 }
             }
             if (mesh) {
@@ -489,7 +489,7 @@ namespace lfs::training {
             centerInitializationMeans(model->means(), graph_capture
                                                           ? graph_capture->training_data_origin
                                                           : scene.getTrainingDataOrigin());
-            const lfs::core::Tensor scene_center =
+            const geosun::splat::core::Tensor scene_center =
                 graph_capture
                     ? graph_capture->scene_center
                     : scene.getSceneCenter();
@@ -497,33 +497,33 @@ namespace lfs::training {
             applyTrainingSHDegree(*model);
             LOG_INFO("Loaded {} gaussians from {} (sh={})",
                      model->size(),
-                     lfs::core::path_to_utf8(init_file.filename()),
+                     geosun::splat::core::path_to_utf8(init_file.filename()),
                      model->get_max_sh_degree());
 
             return makeGraphInstall(graph_capture ? *graph_capture : captureTrainingModelGraph(scene),
                                     std::move(model));
         }
 
-        std::expected<std::unique_ptr<lfs::core::SplatData>, std::string> loadAddedSplat(
+        std::expected<std::unique_ptr<geosun::splat::core::SplatData>, std::string> loadAddedSplat(
             const std::filesystem::path& path) {
-            auto loader = lfs::io::Loader::create();
+            auto loader = geosun::splat::io::Loader::create();
             auto load_result = loader->load(path);
             if (!load_result) {
                 return std::unexpected(std::format("Failed to load added splat '{}': {}",
-                                                   lfs::core::path_to_utf8(path),
+                                                   geosun::splat::core::path_to_utf8(path),
                                                    load_result.error().format()));
             }
 
-            auto* splat_ptr = std::get_if<std::shared_ptr<lfs::core::SplatData>>(&load_result->data);
+            auto* splat_ptr = std::get_if<std::shared_ptr<geosun::splat::core::SplatData>>(&load_result->data);
             if (!splat_ptr || !*splat_ptr) {
                 return std::unexpected(std::format("'{}' is not a supported splat file",
-                                                   lfs::core::path_to_utf8(path)));
+                                                   geosun::splat::core::path_to_utf8(path)));
             }
 
-            auto model = std::make_unique<lfs::core::SplatData>(std::move(**splat_ptr));
+            auto model = std::make_unique<geosun::splat::core::SplatData>(std::move(**splat_ptr));
             applyTrainingSHDegree(*model);
             LOG_INFO("Loaded added splat {}: {} Gaussians (sh={})",
-                     lfs::core::path_to_utf8(path.filename()),
+                     geosun::splat::core::path_to_utf8(path.filename()),
                      model->size(),
                      model->get_max_sh_degree());
             return std::move(model);
@@ -532,14 +532,14 @@ namespace lfs::training {
         // Replaces `model` by `parts` merged in their order. It keeps the model's scene scale so the means LR stays tied to
         // the dataset scale.
         [[nodiscard]] bool replaceWithMerged(
-            lfs::core::SplatData& model,
-            const std::vector<std::pair<const lfs::core::SplatData*, glm::mat4>>& parts,
-            std::vector<lfs::core::SplatData::FrozenRange> frozen_ranges) {
-            auto merged = lfs::core::Scene::mergeSplatsWithTransforms(parts);
+            geosun::splat::core::SplatData& model,
+            const std::vector<std::pair<const geosun::splat::core::SplatData*, glm::mat4>>& parts,
+            std::vector<geosun::splat::core::SplatData::FrozenRange> frozen_ranges) {
+            auto merged = geosun::splat::core::Scene::mergeSplatsWithTransforms(parts);
             if (!merged) {
                 return false;
             }
-            lfs::core::SplatData merged_with_base_scale(
+            geosun::splat::core::SplatData merged_with_base_scale(
                 merged->get_max_sh_degree(),
                 std::move(merged->means_raw()),
                 std::move(merged->sh0_raw()),
@@ -548,7 +548,7 @@ namespace lfs::training {
                 std::move(merged->rotation_raw()),
                 std::move(merged->opacity_raw()),
                 model.get_scene_scale(),
-                lfs::core::SplatData::ShNLayout::Swizzled);
+                geosun::splat::core::SplatData::ShNLayout::Swizzled);
             merged_with_base_scale.set_active_sh_degree(merged->get_active_sh_degree());
             applyTrainingSHDegree(merged_with_base_scale);
             if (merged->has_spherical_beta()) {
@@ -560,9 +560,9 @@ namespace lfs::training {
             return true;
         }
 
-        lfs::Result<std::vector<std::unique_ptr<lfs::core::SplatData>>> loadAddedSplats(
-            const lfs::core::param::TrainingParameters& params) {
-            std::vector<std::unique_ptr<lfs::core::SplatData>> added;
+        geosun::splat::Result<std::vector<std::unique_ptr<geosun::splat::core::SplatData>>> loadAddedSplats(
+            const geosun::splat::core::param::TrainingParameters& params) {
+            std::vector<std::unique_ptr<geosun::splat::core::SplatData>> added;
             if (params.add_splats_applied)
                 return added;
             for (const auto& path : params.add_splat_paths) {
@@ -575,10 +575,10 @@ namespace lfs::training {
         }
 
         std::expected<void, std::string> appendAddedSplats(
-            const lfs::core::param::TrainingParameters& params,
-            lfs::core::SplatData& model,
+            const geosun::splat::core::param::TrainingParameters& params,
+            geosun::splat::core::SplatData& model,
             const glm::vec3& dataset_origin,
-            std::vector<std::unique_ptr<lfs::core::SplatData>> preloaded = {}) {
+            std::vector<std::unique_ptr<geosun::splat::core::SplatData>> preloaded = {}) {
             if (params.add_splat_paths.empty() || params.add_splats_applied) {
                 return {};
             }
@@ -588,16 +588,16 @@ namespace lfs::training {
             const size_t base_count = static_cast<size_t>(model.size());
             size_t added_count = 0;
             size_t frozen_count = 0;
-            std::vector<lfs::core::SplatData::FrozenRange> frozen_ranges = model.frozen_ranges();
-            std::vector<std::unique_ptr<lfs::core::SplatData>> owned_added_splats;
+            std::vector<geosun::splat::core::SplatData::FrozenRange> frozen_ranges = model.frozen_ranges();
+            std::vector<std::unique_ptr<geosun::splat::core::SplatData>> owned_added_splats;
             owned_added_splats.reserve(params.add_splat_paths.size());
 
-            std::vector<std::pair<const lfs::core::SplatData*, glm::mat4>> splats;
+            std::vector<std::pair<const geosun::splat::core::SplatData*, glm::mat4>> splats;
             splats.reserve(params.add_splat_paths.size() + 1);
             splats.emplace_back(&model, glm::mat4{1.0f});
 
             for (size_t i = 0; i < params.add_splat_paths.size(); ++i) {
-                std::unique_ptr<lfs::core::SplatData> added;
+                std::unique_ptr<geosun::splat::core::SplatData> added;
                 if (i < preloaded.size()) {
                     added = std::move(preloaded[i]);
                 } else {
@@ -646,7 +646,7 @@ namespace lfs::training {
             return {};
         }
 
-        [[nodiscard]] bool isAllocatorBackedTrainingTensorReady(const lfs::core::Tensor& tensor,
+        [[nodiscard]] bool isAllocatorBackedTrainingTensorReady(const geosun::splat::core::Tensor& tensor,
                                                                 const size_t required_capacity) {
             if (!tensor.is_valid() || tensor.numel() == 0) {
                 return required_capacity == 0;
@@ -659,9 +659,9 @@ namespace lfs::training {
         }
 
         std::expected<void, std::string> migrateTrainingModelToAllocatorImpl(
-            const lfs::core::param::TrainingParameters& params,
-            lfs::core::SplatData& model,
-            const lfs::core::SplatTensorAllocator& tensor_allocator,
+            const geosun::splat::core::param::TrainingParameters& params,
+            geosun::splat::core::SplatData& model,
+            const geosun::splat::core::SplatTensorAllocator& tensor_allocator,
             const bool force_reallocation) {
             if (!tensor_allocator) {
                 return {};
@@ -709,15 +709,15 @@ namespace lfs::training {
             // commit restores q16 before the barrier ends.
             const bool shN_float_densify_workspace =
                 layout_rest > 0 && model.shN_raw().is_valid() &&
-                model.shN_raw().dtype() == lfs::core::DataType::Float32 && !shN_is_q16;
+                model.shN_raw().dtype() == geosun::splat::core::DataType::Float32 && !shN_is_q16;
             const size_t target_shN_capacity =
                 layout_rest == 0
                     ? 0
                     : (shN_is_q16
-                           ? lfs::core::sh_value_quant::sh_value_u16_count(target_capacity, layout_rest)
-                           : lfs::core::sh_swizzled_float_count(target_capacity, layout_rest));
+                           ? geosun::splat::core::sh_value_quant::sh_value_u16_count(target_capacity, layout_rest)
+                           : geosun::splat::core::sh_swizzled_float_count(target_capacity, layout_rest));
             const size_t target_bounds_capacity =
-                shN_is_q16 ? lfs::core::sh_value_quant::n_bounds_for_prims(target_capacity) * 2u
+                shN_is_q16 ? geosun::splat::core::sh_value_quant::n_bounds_for_prims(target_capacity) * 2u
                            : 0;
 
             const bool shN_ready =
@@ -736,7 +736,7 @@ namespace lfs::training {
                 isAllocatorBackedTrainingTensorReady(model.opacity_raw(), target_capacity) &&
                 (!model.has_spherical_beta() ||
                  (model.sb_params_raw().is_valid() &&
-                  model.sb_params_raw().device() == lfs::core::Device::CUDA &&
+                  model.sb_params_raw().device() == geosun::splat::core::Device::CUDA &&
                   model.sb_params_raw().is_contiguous() &&
                   model.sb_params_raw().capacity() >= target_capacity)) &&
                 shN_ready && bounds_ready;
@@ -753,22 +753,22 @@ namespace lfs::training {
                 const int active_sh = model.get_active_sh_degree();
                 const float scene_scale = model.get_scene_scale();
                 auto frozen_ranges = model.frozen_ranges();
-                lfs::core::Tensor deleted = model.has_deleted_mask() ? model.deleted() : lfs::core::Tensor{};
-                lfs::core::Tensor densification_info = model._densification_info;
-                lfs::core::Tensor max_screen_share = model._max_screen_share;
+                geosun::splat::core::Tensor deleted = model.has_deleted_mask() ? model.deleted() : geosun::splat::core::Tensor{};
+                geosun::splat::core::Tensor densification_info = model._densification_info;
+                geosun::splat::core::Tensor max_screen_share = model._max_screen_share;
 
                 const auto copy_param =
-                    [&](const lfs::core::Tensor& source,
-                        const lfs::core::TensorShape& shape,
+                    [&](const geosun::splat::core::Tensor& source,
+                        const geosun::splat::core::TensorShape& shape,
                         const size_t capacity,
-                        const std::string_view name) -> lfs::core::Tensor {
-                    lfs::core::Tensor source_cuda = source.device() == lfs::core::Device::CUDA
+                        const std::string_view name) -> geosun::splat::core::Tensor {
+                    geosun::splat::core::Tensor source_cuda = source.device() == geosun::splat::core::Device::CUDA
                                                         ? source
                                                         : source.cuda();
                     if (!source_cuda.is_contiguous()) {
                         source_cuda = source_cuda.contiguous();
                     }
-                    lfs::core::Tensor dst = tensor_allocator(
+                    geosun::splat::core::Tensor dst = tensor_allocator(
                         shape,
                         capacity,
                         source_cuda.dtype(),
@@ -778,21 +778,21 @@ namespace lfs::training {
                     return dst;
                 };
 
-                lfs::core::Tensor means = copy_param(
+                geosun::splat::core::Tensor means = copy_param(
                     model.means_raw(), model.means_raw().shape(), target_capacity, "SplatData.means");
-                lfs::core::Tensor sh0 = copy_param(
+                geosun::splat::core::Tensor sh0 = copy_param(
                     model.sh0_raw(), model.sh0_raw().shape(), target_capacity, "SplatData.sh0");
-                lfs::core::Tensor scaling = copy_param(
+                geosun::splat::core::Tensor scaling = copy_param(
                     model.scaling_raw(), model.scaling_raw().shape(), target_capacity, "SplatData.scaling");
-                lfs::core::Tensor rotation = copy_param(
+                geosun::splat::core::Tensor rotation = copy_param(
                     model.rotation_raw(), model.rotation_raw().shape(), target_capacity, "SplatData.rotation");
-                lfs::core::Tensor opacity = copy_param(
+                geosun::splat::core::Tensor opacity = copy_param(
                     model.opacity_raw(), model.opacity_raw().shape(), target_capacity, "SplatData.opacity");
                 const int sb_lobes = model.get_sb_lobes();
-                lfs::core::Tensor sb_params;
+                geosun::splat::core::Tensor sb_params;
                 if (model.has_spherical_beta()) {
-                    lfs::core::Tensor src_sb = model.sb_params_raw();
-                    if (src_sb.device() != lfs::core::Device::CUDA) {
+                    geosun::splat::core::Tensor src_sb = model.sb_params_raw();
+                    if (src_sb.device() != geosun::splat::core::Device::CUDA) {
                         src_sb = src_sb.cuda();
                     }
                     if (!src_sb.is_contiguous()) {
@@ -803,8 +803,8 @@ namespace lfs::training {
                     if (src_sb.capacity() >= sb_cap) {
                         sb_params = std::move(src_sb);
                     } else {
-                        sb_params = lfs::core::Tensor::zeros_direct(
-                            src_sb.shape(), sb_cap, lfs::core::Device::CUDA, src_sb.dtype());
+                        sb_params = geosun::splat::core::Tensor::zeros_direct(
+                            src_sb.shape(), sb_cap, geosun::splat::core::Device::CUDA, src_sb.dtype());
                         sb_params.set_name("SplatData.sb_params");
                         if (src_sb.numel() > 0) {
                             sb_params.copy_from(src_sb);
@@ -812,16 +812,16 @@ namespace lfs::training {
                     }
                 }
 
-                lfs::core::Tensor shN;
-                lfs::core::Tensor shN_bounds;
+                geosun::splat::core::Tensor shN;
+                geosun::splat::core::Tensor shN_bounds;
                 bool need_q16_encode = false;
                 if (layout_rest > 0 && model.shN_raw().is_valid() && model.shN_raw().numel() > 0) {
                     const size_t float_cap =
-                        lfs::core::sh_swizzled_float_count(target_capacity, layout_rest);
+                        geosun::splat::core::sh_swizzled_float_count(target_capacity, layout_rest);
                     const size_t q16_cap =
-                        lfs::core::sh_value_quant::sh_value_u16_count(target_capacity, layout_rest);
+                        geosun::splat::core::sh_value_quant::sh_value_u16_count(target_capacity, layout_rest);
                     const size_t bounds_cap =
-                        lfs::core::sh_value_quant::n_bounds_for_prims(target_capacity) * 2u;
+                        geosun::splat::core::sh_value_quant::n_bounds_for_prims(target_capacity) * 2u;
 
                     if (model.shN_value_quantized()) {
                         // Pad-dropped q16 codes + bounds → exportable/view target.
@@ -841,20 +841,20 @@ namespace lfs::training {
                         // the swizzled float shape outright when live-N cells exceed the
                         // pad-dropped region — detect that and re-encode instead of
                         // bitcasting float into half.
-                        lfs::core::Tensor src_float = model.shN_raw();
-                        if (src_float.device() != lfs::core::Device::CUDA) {
+                        geosun::splat::core::Tensor src_float = model.shN_raw();
+                        if (src_float.device() != geosun::splat::core::Device::CUDA) {
                             src_float = src_float.cuda();
                         }
                         if (!src_float.is_contiguous()) {
                             src_float = src_float.contiguous();
                         }
-                        lfs::core::Tensor installed;
+                        geosun::splat::core::Tensor installed;
                         try {
                             installed = tensor_allocator(src_float.shape(),
                                                          float_cap,
-                                                         lfs::core::DataType::Float32,
+                                                         geosun::splat::core::DataType::Float32,
                                                          "SplatData.shN");
-                        } catch (const lfs::core::ShareableAllocationLimitError& error) {
+                        } catch (const geosun::splat::core::ShareableAllocationLimitError& error) {
                             LOG_INFO("Float shN install rejected by shareable allocation limit ({}); "
                                      "re-encoding to q16 instead",
                                      error.what());
@@ -868,7 +868,7 @@ namespace lfs::training {
                         }
                         const bool landed_in_q16_exportable =
                             !installed.is_valid() ||
-                            installed.dtype() == lfs::core::DataType::Float16 ||
+                            installed.dtype() == geosun::splat::core::DataType::Float16 ||
                             installed.capacity() < float_cap;
                         if (landed_in_q16_exportable) {
                             shN = std::move(src_float);
@@ -881,7 +881,7 @@ namespace lfs::training {
                     }
                 }
 
-                lfs::core::SplatData migrated(max_sh,
+                geosun::splat::core::SplatData migrated(max_sh,
                                               std::move(means),
                                               std::move(sh0),
                                               std::move(shN),
@@ -889,7 +889,7 @@ namespace lfs::training {
                                               std::move(rotation),
                                               std::move(opacity),
                                               scene_scale,
-                                              lfs::core::SplatData::ShNLayout::Swizzled);
+                                              geosun::splat::core::SplatData::ShNLayout::Swizzled);
                 migrated.set_active_sh_degree(active_sh, std::move(shN_bounds));
                 if (deleted.is_valid()) {
                     migrated.deleted() = std::move(deleted);
@@ -915,9 +915,9 @@ namespace lfs::training {
                 // Single-buffer: cold migrate and any force rebuild land q16.
                 if (need_q16_encode && model.shN_raw().is_valid() &&
                     !model.shN_value_quantized()) {
-                    (void)lfs::training::sh_value::apply_shN_value_quant(model);
+                    (void)geosun::splat::training::sh_value::apply_shN_value_quant(model);
                 }
-                lfs::core::Tensor::trim_memory_pool();
+                geosun::splat::core::Tensor::trim_memory_pool();
             } catch (const std::exception& e) {
                 return std::unexpected(std::format(
                     "Failed to migrate training SplatData to Vulkan-external storage: {}",
@@ -929,26 +929,26 @@ namespace lfs::training {
     } // namespace
 
     std::expected<void, std::string> migrateTrainingModelToAllocator(
-        const lfs::core::param::TrainingParameters& params,
-        lfs::core::SplatData& model,
-        const lfs::core::SplatTensorAllocator& tensor_allocator,
+        const geosun::splat::core::param::TrainingParameters& params,
+        geosun::splat::core::SplatData& model,
+        const geosun::splat::core::SplatTensorAllocator& tensor_allocator,
         const bool force_reallocation) {
         return migrateTrainingModelToAllocatorImpl(params, model, tensor_allocator, force_reallocation);
     }
 
-    lfs::io::Result<lfs::io::LoadResult> loadTrainingData(
-        const lfs::core::param::TrainingParameters& params) {
+    geosun::splat::io::Result<geosun::splat::io::LoadResult> loadTrainingData(
+        const geosun::splat::core::param::TrainingParameters& params) {
 
-        auto data_loader = lfs::io::Loader::create();
+        auto data_loader = geosun::splat::io::Loader::create();
 
         const auto& data_path = params.dataset.data_path;
-        lfs::io::LoadOptions load_options{
+        geosun::splat::io::LoadOptions load_options{
             .resize_factor = params.dataset.resize_factor,
             .max_width = params.dataset.max_width,
             .images_folder = params.dataset.images,
             .min_track_length = effectiveMinTrackLengthForLoad(params),
             .validate_only = false,
-            .load_masks = params.optimization.mask_mode != lfs::core::param::MaskMode::None,
+            .load_masks = params.optimization.mask_mode != geosun::splat::core::param::MaskMode::None,
             .load_depths = params.optimization.use_depth_loss &&
                            params.optimization.depth_loss_weight > 0.0f,
             .load_normals = training_normal_priors_enabled(params.optimization) ||
@@ -958,14 +958,14 @@ namespace lfs::training {
                 LOG_DEBUG("[{:5.1f}%] {}", percentage, message);
             }};
 
-        LOG_INFO("Loading dataset from: {}", lfs::core::path_to_utf8(params.dataset.data_path));
+        LOG_INFO("Loading dataset from: {}", geosun::splat::core::path_to_utf8(params.dataset.data_path));
         auto result = data_loader->load(params.dataset.data_path, load_options);
         return result;
     }
 
     std::expected<void, std::string> loadTrainingDataIntoScene(
-        const lfs::core::param::TrainingParameters& params,
-        lfs::core::Scene& scene) {
+        const geosun::splat::core::param::TrainingParameters& params,
+        geosun::splat::core::Scene& scene) {
         auto load_result = loadTrainingData(params);
         if (!load_result) {
             return std::unexpected(std::format("Failed to load dataset: {}", load_result.error().format()));
@@ -974,26 +974,26 @@ namespace lfs::training {
         return std::visit([&](auto&& data) -> std::expected<void, std::string> {
             using T = std::decay_t<decltype(data)>;
 
-            if constexpr (std::is_same_v<T, std::shared_ptr<lfs::core::SplatData>>) {
-                auto model = std::make_unique<lfs::core::SplatData>(std::move(*data));
+            if constexpr (std::is_same_v<T, std::shared_ptr<geosun::splat::core::SplatData>>) {
+                auto model = std::make_unique<geosun::splat::core::SplatData>(std::move(*data));
                 applyTrainingSHDegree(*model);
                 const auto model_id = scene.addSplat("loaded_model", std::move(model));
-                if (model_id == lfs::core::NULL_NODE) {
+                if (model_id == geosun::splat::core::NULL_NODE) {
                     return std::unexpected("Failed to add loaded training model to scene");
                 }
                 scene.setTrainingModelNode(model_id);
                 LOG_INFO("Loaded PLY directly into scene");
                 return {};
 
-            } else if constexpr (std::is_same_v<T, lfs::io::LoadedScene>) {
+            } else if constexpr (std::is_same_v<T, geosun::splat::io::LoadedScene>) {
                 scene.setSceneCenter(load_result->scene_center);
                 scene.setTrainingDataOrigin(centralizedDatasetOrigin(load_result->georeference));
                 scene.setImagesHaveAlpha(load_result->images_have_alpha);
 
                 // Build dataset hierarchy in scene graph
-                std::string dataset_name = lfs::core::path_to_utf8(params.dataset.data_path.filename());
+                std::string dataset_name = geosun::splat::core::path_to_utf8(params.dataset.data_path.filename());
                 if (dataset_name.empty()) {
-                    dataset_name = lfs::core::path_to_utf8(params.dataset.data_path.parent_path().filename());
+                    dataset_name = geosun::splat::core::path_to_utf8(params.dataset.data_path.parent_path().filename());
                 }
                 if (dataset_name.empty()) {
                     dataset_name = "Dataset";
@@ -1029,7 +1029,7 @@ namespace lfs::training {
                     train_count);
 
                 for (size_t i = 0; i < cameras.size(); ++i) {
-                    if (cameras[i]->split() != lfs::core::CameraSplit::Eval) {
+                    if (cameras[i]->split() != geosun::splat::core::CameraSplit::Eval) {
                         scene.addCamera(cameras[i]->image_name(), train_cameras_id, cameras[i]);
                     }
                 }
@@ -1041,7 +1041,7 @@ namespace lfs::training {
                         val_count);
 
                     for (size_t i = 0; i < cameras.size(); ++i) {
-                        if (cameras[i]->split() == lfs::core::CameraSplit::Eval) {
+                        if (cameras[i]->split() == geosun::splat::core::CameraSplit::Eval) {
                             scene.addCamera(cameras[i]->image_name(), val_cameras_id, cameras[i]);
                         }
                     }
@@ -1050,7 +1050,7 @@ namespace lfs::training {
                 const std::unordered_set<int> disabled_uids(params.disabled_camera_uids.begin(),
                                                             params.disabled_camera_uids.end());
                 for (const auto* node : scene.getNodes()) {
-                    if (node->type == lfs::core::NodeType::CAMERA && node->camera &&
+                    if (node->type == geosun::splat::core::NodeType::CAMERA && node->camera &&
                         disabled_uids.contains(node->camera->uid())) {
                         scene.setCameraTrainingEnabled(node->id, false);
                     }
@@ -1062,7 +1062,7 @@ namespace lfs::training {
                          mask_count > 0 ? std::format(" ({} with masks)", mask_count) : "");
                 return {};
 
-            } else if constexpr (std::is_same_v<T, std::shared_ptr<lfs::core::MeshData>>) {
+            } else if constexpr (std::is_same_v<T, std::shared_ptr<geosun::splat::core::MeshData>>) {
                 static_cast<void>(data);
                 return std::unexpected("Loading standalone mesh files into the scene is not supported");
 
@@ -1073,32 +1073,32 @@ namespace lfs::training {
                           load_result->data);
     }
 
-    lfs::Result<std::shared_ptr<lfs::core::PointCloud>> loadInitialPointCloud(
-        const lfs::core::param::TrainingParameters& params, const glm::vec3& training_origin) {
+    geosun::splat::Result<std::shared_ptr<geosun::splat::core::PointCloud>> loadInitialPointCloud(
+        const geosun::splat::core::param::TrainingParameters& params, const glm::vec3& training_origin) {
         if (params.init_path.has_value() && !params.init_path->empty()) {
-            auto loaded = loadInitReplacementPointCloud(lfs::core::utf8_to_path(*params.init_path));
+            auto loaded = loadInitReplacementPointCloud(geosun::splat::core::utf8_to_path(*params.init_path));
             if (loaded)
                 centerInitializationMeans((*loaded)->means, training_origin);
             return loaded;
         }
 
-        const lfs::io::LoadOptions load_options{
+        const geosun::splat::io::LoadOptions load_options{
             .resize_factor = params.dataset.resize_factor,
             .max_width = params.dataset.max_width,
             .images_folder = params.dataset.images,
             .min_track_length = effectiveMinTrackLengthForLoad(params),
             .centralize = parse_centralize(params.dataset.centralize_dataset)};
-        const auto data_path = lfs::core::path_to_utf8(params.dataset.data_path);
-        auto load_result = lfs::io::Loader::create()->load(params.dataset.data_path, load_options);
+        const auto data_path = geosun::splat::core::path_to_utf8(params.dataset.data_path);
+        auto load_result = geosun::splat::io::Loader::create()->load(params.dataset.data_path, load_options);
         if (!load_result)
             return initFileError(std::format("Failed to load '{}': {}", data_path, load_result.error().format()));
-        const auto* loaded = std::get_if<lfs::io::LoadedScene>(&load_result->data);
+        const auto* loaded = std::get_if<geosun::splat::io::LoadedScene>(&load_result->data);
         if (!loaded || !loaded->point_cloud || loaded->point_cloud->size() <= 0)
             return initFileError(std::format("'{}' has no sparse points and no --init file was given", data_path));
         return loaded->point_cloud;
     }
 
-    TrainingModelGraphCapture captureTrainingModelGraph(lfs::core::Scene& scene) {
+    TrainingModelGraphCapture captureTrainingModelGraph(geosun::splat::core::Scene& scene) {
         TrainingModelGraphCapture context;
         context.training_model = localTrainingModel(scene);
         context.scene_center = scene.getSceneCenter();
@@ -1109,12 +1109,12 @@ namespace lfs::training {
             context.node_transform = node->transform();
             context.point_cloud = *node->point_cloud;
         }
-        if (context.point_cloud_node_id == lfs::core::NULL_NODE) {
+        if (context.point_cloud_node_id == geosun::splat::core::NULL_NODE) {
             return context;
         }
 
-        const lfs::core::NodeId cropbox_id = scene.getCropForRole(context.point_cloud_node_id, lfs::core::CropRole::Primary, lfs::core::NodeType::CROPBOX);
-        if (cropbox_id == lfs::core::NULL_NODE) {
+        const geosun::splat::core::NodeId cropbox_id = scene.getCropForRole(context.point_cloud_node_id, geosun::splat::core::CropRole::Primary, geosun::splat::core::NodeType::CROPBOX);
+        if (cropbox_id == geosun::splat::core::NULL_NODE) {
             return context;
         }
         const auto* cropbox_node = scene.getNodeById(cropbox_id);
@@ -1132,15 +1132,15 @@ namespace lfs::training {
     }
 
     std::expected<std::optional<TrainingModelGraphInstall>, std::string> prepareTrainingModel(
-        const lfs::core::param::TrainingParameters& params,
-        lfs::core::Scene& scene,
-        lfs::core::SplatTensorAllocator tensor_allocator,
+        const geosun::splat::core::param::TrainingParameters& params,
+        geosun::splat::core::Scene& scene,
+        geosun::splat::core::SplatTensorAllocator tensor_allocator,
         const TrainingModelGraphCapture* graph_capture) {
 
         const glm::vec3 dataset_origin = graph_capture
                                              ? graph_capture->training_data_origin
                                              : scene.getTrainingDataOrigin();
-        const auto finalize_new_model = [&](lfs::core::SplatData& model)
+        const auto finalize_new_model = [&](geosun::splat::core::SplatData& model)
             -> std::expected<void, std::string> {
             applyTrainingSHDegree(model);
             if (auto result = appendAddedSplats(params, model, dataset_origin); !result) {
@@ -1174,7 +1174,7 @@ namespace lfs::training {
                 if (max_cap > 0 && loaded->model->size() > max_cap) {
                     LOG_WARN("Max cap ({}) is less than initial splat count ({}), randomly selecting {} splats",
                              max_cap, loaded->model->size(), max_cap);
-                    lfs::core::random_choose(*loaded->model, max_cap);
+                    geosun::splat::core::random_choose(*loaded->model, max_cap);
                 }
                 if (auto result = migrateTrainingModelToAllocator(
                         params, *loaded->model, tensor_allocator);
@@ -1196,7 +1196,7 @@ namespace lfs::training {
             if (max_cap > 0 && model->size() > max_cap) {
                 LOG_WARN("Max cap ({}) is less than initial splat count ({}), randomly selecting {} splats",
                          max_cap, model->size(), max_cap);
-                lfs::core::random_choose(*model, max_cap);
+                geosun::splat::core::random_choose(*model, max_cap);
             }
 
             if (auto result = migrateTrainingModelToAllocator(params, *model, tensor_allocator); !result) {
@@ -1204,7 +1204,7 @@ namespace lfs::training {
             }
             if (!graph_capture) {
                 scene.syncTrainingModelTopology(static_cast<size_t>(model->size()));
-                scene.notifyMutation(lfs::core::Scene::MutationType::MODEL_CHANGED);
+                scene.notifyMutation(geosun::splat::core::Scene::MutationType::MODEL_CHANGED);
             }
             return std::optional<TrainingModelGraphInstall>{};
         }
@@ -1213,9 +1213,9 @@ namespace lfs::training {
             graph_capture ? TrainingModelGraphCapture{} : captureTrainingModelGraph(scene);
         const TrainingModelGraphCapture& context = graph_capture ? *graph_capture : owned_capture;
         warnIfMeshResolutionIgnored(params.optimization);
-        const lfs::core::PointCloud* point_cloud =
+        const geosun::splat::core::PointCloud* point_cloud =
             context.point_cloud ? &*context.point_cloud : nullptr;
-        lfs::core::PointCloud point_cloud_to_use;
+        geosun::splat::core::PointCloud point_cloud_to_use;
         const int max_cap = params.optimization.max_cap;
 
         if (point_cloud && point_cloud->size() > 0) {
@@ -1243,7 +1243,7 @@ namespace lfs::training {
             randomChoosePointCloud(point_cloud_to_use, init_cap);
         }
 
-        lfs::core::Tensor scene_center = context.scene_center;
+        geosun::splat::core::Tensor scene_center = context.scene_center;
         if (!scene_center.is_valid() || scene_center.numel() == 0) {
             LOG_WARN("No scene center from loader, computing from point cloud");
             if (point_cloud_to_use.size() > 0) {
@@ -1251,13 +1251,13 @@ namespace lfs::training {
                 auto mean = means_cpu.mean({0});
                 scene_center = max_cap > 0 ? mean : mean.cuda();
             } else {
-                scene_center = lfs::core::Tensor::zeros({3}, lfs::core::Device::CPU);
+                scene_center = geosun::splat::core::Tensor::zeros({3}, geosun::splat::core::Device::CPU);
             }
         } else {
             scene_center = max_cap > 0 ? scene_center.cpu() : scene_center.cuda();
         }
 
-        auto splat_result = lfs::core::init_model_from_pointcloud(
+        auto splat_result = geosun::splat::core::init_model_from_pointcloud(
             params, scene_center, point_cloud_to_use, max_cap, tensor_allocator);
 
         if (!splat_result) {
@@ -1268,17 +1268,17 @@ namespace lfs::training {
             LOG_WARN("Max cap ({}) reserves densification headroom (init cap {} < initial splat count {}), "
                      "randomly selecting {} splats",
                      max_cap, init_cap, splat_result->size(), init_cap);
-            lfs::core::random_choose(*splat_result, init_cap);
+            geosun::splat::core::random_choose(*splat_result, init_cap);
         }
 
-        auto model = std::make_unique<lfs::core::SplatData>(std::move(*splat_result));
+        auto model = std::make_unique<geosun::splat::core::SplatData>(std::move(*splat_result));
         if (auto result = finalize_new_model(*model); !result) {
             return std::unexpected(std::move(result.error()));
         }
         if (params.init_path.has_value() && !params.init_path->empty()) {
             LOG_INFO("Init {} gaussians from {} (sh={})",
                      model->size(),
-                     lfs::core::path_to_utf8(lfs::core::utf8_to_path(*params.init_path).filename()),
+                     geosun::splat::core::path_to_utf8(geosun::splat::core::utf8_to_path(*params.init_path).filename()),
                      model->get_max_sh_degree());
         } else {
             LOG_INFO("Created training model with {} gaussians", model->size());
@@ -1289,13 +1289,13 @@ namespace lfs::training {
     }
 
     std::expected<void, std::string> installTrainingModel(
-        lfs::core::Scene& scene,
+        geosun::splat::core::Scene& scene,
         TrainingModelGraphInstall&& install) {
         if (!install.model) {
             return std::unexpected("Training model install is missing splat data");
         }
 
-        if (install.point_cloud_node_id != lfs::core::NULL_NODE) {
+        if (install.point_cloud_node_id != geosun::splat::core::NULL_NODE) {
             if (const auto* pc_node = scene.getNodeById(install.point_cloud_node_id)) {
                 auto initial_point_cloud = install.keep_initial_point_cloud ? scene.getInitialPointCloud() : nullptr;
                 scene.removeNode(pc_node->name, false);
@@ -1304,9 +1304,9 @@ namespace lfs::training {
             }
         }
 
-        const lfs::core::NodeId model_id =
+        const geosun::splat::core::NodeId model_id =
             scene.addSplat("Model", std::move(install.model), install.parent_id);
-        if (model_id == lfs::core::NULL_NODE) {
+        if (model_id == geosun::splat::core::NULL_NODE) {
             return std::unexpected("Failed to add training model to scene");
         }
         if (install.node_transform != glm::mat4{1.0f}) {
@@ -1314,8 +1314,8 @@ namespace lfs::training {
         }
         scene.setTrainingModelNode(model_id);
         if (install.has_preserved_cropbox) {
-            const lfs::core::NodeId model_cropbox_id = scene.addCropBox("Model_cropbox", model_id);
-            if (model_cropbox_id != lfs::core::NULL_NODE) {
+            const geosun::splat::core::NodeId model_cropbox_id = scene.addCropBox("Model_cropbox", model_id);
+            if (model_cropbox_id != geosun::splat::core::NULL_NODE) {
                 scene.setCropBoxData(model_cropbox_id, install.preserved_cropbox_data);
                 scene.setNodeTransform(model_cropbox_id, install.preserved_cropbox_transform);
             }
@@ -1323,38 +1323,38 @@ namespace lfs::training {
         return {};
     }
 
-    lfs::Status applyTrainingCropBox(
-        const lfs::core::param::TrainingParameters& params,
-        lfs::core::Scene& scene) {
+    geosun::splat::Status applyTrainingCropBox(
+        const geosun::splat::core::param::TrainingParameters& params,
+        geosun::splat::core::Scene& scene) {
         if (!params.cropbox) {
             return {};
         }
         const auto* model = scene.getNodeByUuid(scene.getTrainingModelNodeUuid());
         if (!model) {
-            return lfs::Status::failure(lfs::make_error(lfs::ErrorInit{
-                .code = lfs::ErrorCode::FailedPrecondition,
-                .domain = lfs::ErrorDomain::Training,
+            return geosun::splat::Status::failure(geosun::splat::make_error(geosun::splat::ErrorInit{
+                .code = geosun::splat::ErrorCode::FailedPrecondition,
+                .domain = geosun::splat::ErrorDomain::Training,
                 .user_message = "--cropbox needs the training model in the scene",
                 .detection = LFS_SOURCE_SITE_CURRENT(),
             }));
         }
-        lfs::core::NodeId cropbox_id = scene.getCropForRole(model->id, lfs::core::CropRole::Primary, lfs::core::NodeType::CROPBOX);
-        if (cropbox_id != lfs::core::NULL_NODE) {
+        geosun::splat::core::NodeId cropbox_id = scene.getCropForRole(model->id, geosun::splat::core::CropRole::Primary, geosun::splat::core::NodeType::CROPBOX);
+        if (cropbox_id != geosun::splat::core::NULL_NODE) {
             LOG_INFO("Region of interest: keeping existing crop region on training model");
             return {};
         }
         cropbox_id = scene.addCropBox("Model_cropbox", model->id);
-        if (cropbox_id == lfs::core::NULL_NODE) {
-            return lfs::Status::failure(lfs::make_error(lfs::ErrorInit{
-                .code = lfs::ErrorCode::Internal,
-                .domain = lfs::ErrorDomain::Training,
+        if (cropbox_id == geosun::splat::core::NULL_NODE) {
+            return geosun::splat::Status::failure(geosun::splat::make_error(geosun::splat::ErrorInit{
+                .code = geosun::splat::ErrorCode::Internal,
+                .domain = geosun::splat::ErrorDomain::Training,
                 .user_message = "Failed to add the --cropbox region of interest to the training model",
                 .detection = LFS_SOURCE_SITE_CURRENT(),
             }));
         }
         const auto& box = *params.cropbox;
-        lfs::core::CropBoxData data = scene.getCropBoxData(cropbox_id) ? *scene.getCropBoxData(cropbox_id)
-                                                                       : lfs::core::CropBoxData{};
+        geosun::splat::core::CropBoxData data = scene.getCropBoxData(cropbox_id) ? *scene.getCropBoxData(cropbox_id)
+                                                                       : geosun::splat::core::CropBoxData{};
         data.min = {box[0], box[1], box[2]};
         data.max = {box[3], box[4], box[5]};
         data.inverse = false;
@@ -1378,9 +1378,9 @@ namespace lfs::training {
     }
 
     std::expected<void, std::string> initializeTrainingModel(
-        const lfs::core::param::TrainingParameters& params,
-        lfs::core::Scene& scene,
-        lfs::core::SplatTensorAllocator tensor_allocator) {
+        const geosun::splat::core::param::TrainingParameters& params,
+        geosun::splat::core::Scene& scene,
+        geosun::splat::core::SplatTensorAllocator tensor_allocator) {
         auto prepared = prepareTrainingModel(params, scene, std::move(tensor_allocator));
         if (!prepared) {
             return std::unexpected(std::move(prepared.error()));
@@ -1398,17 +1398,17 @@ namespace lfs::training {
     }
 
     std::expected<void, std::string> validateDatasetPath(
-        const lfs::core::param::TrainingParameters& params) {
+        const geosun::splat::core::param::TrainingParameters& params) {
 
-        auto data_loader = lfs::io::Loader::create();
+        auto data_loader = geosun::splat::io::Loader::create();
 
-        lfs::io::LoadOptions load_options{
+        geosun::splat::io::LoadOptions load_options{
             .resize_factor = params.dataset.resize_factor,
             .max_width = params.dataset.max_width,
             .images_folder = params.dataset.images,
             .min_track_length = params.dataset.min_track_length,
             .validate_only = true,
-            .load_masks = params.optimization.mask_mode != lfs::core::param::MaskMode::None,
+            .load_masks = params.optimization.mask_mode != geosun::splat::core::param::MaskMode::None,
             .load_depths = params.optimization.use_depth_loss &&
                            params.optimization.depth_loss_weight > 0.0f,
             .load_normals = training_normal_priors_enabled(params.optimization)};
@@ -1421,31 +1421,31 @@ namespace lfs::training {
     }
 
     std::expected<void, std::string> applyLoadResultToScene(
-        const lfs::core::param::TrainingParameters& params,
-        lfs::core::Scene& scene,
-        lfs::io::LoadResult&& load_result) {
+        const geosun::splat::core::param::TrainingParameters& params,
+        geosun::splat::core::Scene& scene,
+        geosun::splat::io::LoadResult&& load_result) {
 
         return std::visit([&](auto&& data) -> std::expected<void, std::string> {
             using T = std::decay_t<decltype(data)>;
 
-            if constexpr (std::is_same_v<T, std::shared_ptr<lfs::core::SplatData>>) {
-                auto model = std::make_unique<lfs::core::SplatData>(std::move(*data));
+            if constexpr (std::is_same_v<T, std::shared_ptr<geosun::splat::core::SplatData>>) {
+                auto model = std::make_unique<geosun::splat::core::SplatData>(std::move(*data));
                 applyTrainingSHDegree(*model);
                 const auto model_id = scene.addSplat("loaded_model", std::move(model));
-                if (model_id == lfs::core::NULL_NODE) {
+                if (model_id == geosun::splat::core::NULL_NODE) {
                     return std::unexpected("Failed to add loaded training model to scene");
                 }
                 scene.setTrainingModelNode(model_id);
                 return {};
 
-            } else if constexpr (std::is_same_v<T, lfs::io::LoadedScene>) {
+            } else if constexpr (std::is_same_v<T, geosun::splat::io::LoadedScene>) {
                 scene.setSceneCenter(load_result.scene_center);
                 scene.setTrainingDataOrigin(centralizedDatasetOrigin(load_result.georeference));
                 scene.setImagesHaveAlpha(load_result.images_have_alpha);
 
-                std::string dataset_name = lfs::core::path_to_utf8(params.dataset.data_path.filename());
+                std::string dataset_name = geosun::splat::core::path_to_utf8(params.dataset.data_path.filename());
                 if (dataset_name.empty()) {
-                    dataset_name = lfs::core::path_to_utf8(params.dataset.data_path.parent_path().filename());
+                    dataset_name = geosun::splat::core::path_to_utf8(params.dataset.data_path.parent_path().filename());
                 }
                 if (dataset_name.empty()) {
                     dataset_name = "Dataset";
@@ -1477,7 +1477,7 @@ namespace lfs::training {
                     "Training", cameras_group_id, train_count);
 
                 for (size_t i = 0; i < cameras.size(); ++i) {
-                    if (cameras[i]->split() != lfs::core::CameraSplit::Eval) {
+                    if (cameras[i]->split() != geosun::splat::core::CameraSplit::Eval) {
                         scene.addCamera(cameras[i]->image_name(), train_cameras_id, cameras[i]);
                     }
                 }
@@ -1486,7 +1486,7 @@ namespace lfs::training {
                     const auto val_cameras_id = scene.addCameraGroup(
                         "Validation", cameras_group_id, val_count);
                     for (size_t i = 0; i < cameras.size(); ++i) {
-                        if (cameras[i]->split() == lfs::core::CameraSplit::Eval) {
+                        if (cameras[i]->split() == geosun::splat::core::CameraSplit::Eval) {
                             scene.addCamera(cameras[i]->image_name(), val_cameras_id, cameras[i]);
                         }
                     }
@@ -1498,7 +1498,7 @@ namespace lfs::training {
                          mask_count > 0 ? std::format(" ({} masked)", mask_count) : "");
                 return {};
 
-            } else if constexpr (std::is_same_v<T, std::shared_ptr<lfs::core::MeshData>>) {
+            } else if constexpr (std::is_same_v<T, std::shared_ptr<geosun::splat::core::MeshData>>) {
                 static_cast<void>(data);
                 return std::unexpected("Loading standalone mesh files into the scene is not supported");
 
@@ -1510,8 +1510,8 @@ namespace lfs::training {
     }
 
     namespace {
-        const char* final_export_extension(const lfs::core::param::OutputFormat format) {
-            using lfs::core::param::OutputFormat;
+        const char* final_export_extension(const geosun::splat::core::param::OutputFormat format) {
+            using geosun::splat::core::param::OutputFormat;
             switch (format) {
             case OutputFormat::PLY: return ".ply";
             case OutputFormat::SOG: return ".sog";
@@ -1527,14 +1527,14 @@ namespace lfs::training {
             return ".ply";
         }
 
-        lfs::io::Result<void> save_final_splat(const lfs::core::SplatData& splat,
+        geosun::splat::io::Result<void> save_final_splat(const geosun::splat::core::SplatData& splat,
                                                const std::filesystem::path& output,
-                                               const lfs::core::param::OutputFormat format,
-                                               const std::optional<lfs::core::ProvenanceStamp>& provenance,
-                                               const lfs::core::param::TrainingParameters& params,
+                                               const geosun::splat::core::param::OutputFormat format,
+                                               const std::optional<geosun::splat::core::ProvenanceStamp>& provenance,
+                                               const geosun::splat::core::param::TrainingParameters& params,
                                                const std::stop_token& stop_token) {
-            using lfs::core::param::OutputFormat;
-            lfs::io::ExportProgressCallback cb;
+            using geosun::splat::core::param::OutputFormat;
+            geosun::splat::io::ExportProgressCallback cb;
             if (stop_token.stop_possible()) {
                 cb = [stop_token](const float, const std::string&) {
                     return !stop_token.stop_requested();
@@ -1542,14 +1542,14 @@ namespace lfs::training {
             }
             switch (format) {
             case OutputFormat::PLY:
-                return lfs::io::save_ply(splat, {
+                return geosun::splat::io::save_ply(splat, {
                                                     .output_path = output,
                                                     .binary = true,
                                                     .progress_callback = cb,
                                                     .provenance = provenance,
                                                 });
             case OutputFormat::SOG:
-                return lfs::io::save_sog(
+                return geosun::splat::io::save_sog(
                     splat,
                     {
                         .output_path = output,
@@ -1565,12 +1565,12 @@ namespace lfs::training {
             case OutputFormat::USDA:
             case OutputFormat::USDC:
             case OutputFormat::RAD:
-                return lfs::io::make_error(
-                    lfs::io::ErrorCode::UNSUPPORTED_FORMAT,
+                return geosun::splat::io::make_error(
+                    geosun::splat::io::ErrorCode::UNSUPPORTED_FORMAT,
                     "Unsupported export format in slim build (only PLY and SOG are supported)",
                     output);
             }
-            return lfs::io::save_ply(splat, {
+            return geosun::splat::io::save_ply(splat, {
                                                 .output_path = output,
                                                 .binary = true,
                                                 .progress_callback = cb,
@@ -1579,49 +1579,49 @@ namespace lfs::training {
         }
     } // namespace
 
-    lfs::Result<std::optional<lfs::core::SplatData>> exclude_frozen_rows(const lfs::core::SplatData& model) {
+    geosun::splat::Result<std::optional<geosun::splat::core::SplatData>> exclude_frozen_rows(const geosun::splat::core::SplatData& model) {
         if (!model.has_frozen_ranges())
-            return std::optional<lfs::core::SplatData>{};
+            return std::optional<geosun::splat::core::SplatData>{};
         const auto rows = static_cast<size_t>(model.size());
         auto keep = make_frozen_mask(model, rows, model.means().device()).logical_not();
         assert(keep.ndim() == 1 && keep.numel() == rows);
         if (model.deleted_mask_matches_size())
             keep = keep.logical_and(model.deleted().logical_not());
-        auto kept = lfs::core::extract_by_mask(model, keep);
+        auto kept = geosun::splat::core::extract_by_mask(model, keep);
         if (kept.size() == 0) {
-            return lfs::make_error(lfs::ErrorInit{
-                .code = lfs::ErrorCode::FailedPrecondition,
-                .domain = lfs::ErrorDomain::Training,
+            return geosun::splat::make_error(geosun::splat::ErrorInit{
+                .code = geosun::splat::ErrorCode::FailedPrecondition,
+                .domain = geosun::splat::ErrorDomain::Training,
                 .user_message = "Final export failed: every row is a frozen added splat.",
                 .detail = "--exclude-export leaves no rows to export",
                 .detection = LFS_SOURCE_SITE_CURRENT(),
             });
         }
-        return std::optional<lfs::core::SplatData>{std::move(kept)};
+        return std::optional<geosun::splat::core::SplatData>{std::move(kept)};
     }
 
-    lfs::Status with_final_export_model(const Trainer& trainer,
-                                        const lfs::core::param::TrainingParameters& params,
-                                        const std::function<lfs::Status(const lfs::core::SplatData&)>& use,
+    geosun::splat::Status with_final_export_model(const Trainer& trainer,
+                                        const geosun::splat::core::param::TrainingParameters& params,
+                                        const std::function<geosun::splat::Status(const geosun::splat::core::SplatData&)>& use,
                                         const bool apply_sb_strip) {
         const auto& trained = trainer.get_strategy().get_model();
-        std::optional<lfs::core::SplatData> without_frozen;
+        std::optional<geosun::splat::core::SplatData> without_frozen;
         if (params.exclude_frozen_add_splats_from_export ||
             trainer.getParams().exclude_frozen_add_splats_from_export) {
             auto kept = exclude_frozen_rows(trained);
             if (!kept)
-                return lfs::Status::failure(std::move(kept).error());
+                return geosun::splat::Status::failure(std::move(kept).error());
             without_frozen = std::move(*kept);
         }
         const auto& unfrozen = without_frozen ? *without_frozen : trained;
         // A stopped run keeps every splat so it can resume; its exports still hold only the crop box.
-        std::optional<lfs::core::SplatData> cropped;
+        std::optional<geosun::splat::core::SplatData> cropped;
         if (const auto cropbox = trainer.export_cropbox()) {
             cropped = crop_copy_to_training_cropbox(unfrozen, *cropbox);
             if (cropped && cropped->size() == 0) {
-                return lfs::Status::failure(lfs::make_error(lfs::ErrorInit{
-                    .code = lfs::ErrorCode::FailedPrecondition,
-                    .domain = lfs::ErrorDomain::Training,
+                return geosun::splat::Status::failure(geosun::splat::make_error(geosun::splat::ErrorInit{
+                    .code = geosun::splat::ErrorCode::FailedPrecondition,
+                    .domain = geosun::splat::ErrorDomain::Training,
                     .user_message = "Final export failed: no splat lies inside the crop box or polygon.",
                     .detail = "--crop leaves no rows to export",
                     .detection = LFS_SOURCE_SITE_CURRENT(),
@@ -1640,9 +1640,9 @@ namespace lfs::training {
         return use(model);
     }
 
-    static lfs::Status write_final_splats(const Trainer& trainer,
-                                          const lfs::core::param::TrainingParameters& params,
-                                          const lfs::core::SplatData& model,
+    static geosun::splat::Status write_final_splats(const Trainer& trainer,
+                                          const geosun::splat::core::param::TrainingParameters& params,
+                                          const geosun::splat::core::SplatData& model,
                                           ExportFinalSummary* summary_out,
                                           const std::stop_token& stop_token) {
         const std::filesystem::path out_dir = params.dataset.output_path;
@@ -1651,23 +1651,23 @@ namespace lfs::training {
                                      : params.dataset.output_stem();
 
 #ifdef GSPLAT_DELIVERY_MODE
-        const std::optional<lfs::core::ProvenanceStamp> stamp = std::nullopt;
+        const std::optional<geosun::splat::core::ProvenanceStamp> stamp = std::nullopt;
 #else
-        std::optional<lfs::core::ProvenanceStamp> stamp = params.include_provenance
-                                                              ? lfs::core::make_provenance_stamp()
-                                                              : lfs::core::make_minimal_provenance_stamp();
+        std::optional<geosun::splat::core::ProvenanceStamp> stamp = params.include_provenance
+                                                              ? geosun::splat::core::make_provenance_stamp()
+                                                              : geosun::splat::core::make_minimal_provenance_stamp();
         if (params.include_provenance && stamp) {
             stamp->iteration = trainer.get_current_iteration();
             stamp->strategy = params.optimization.strategy;
         }
 #endif
 
-        std::shared_ptr<const lfs::core::SkyboxSHSnapshot> skybox;
-        if (params.optimization.bg_mode == lfs::core::param::BackgroundMode::Skybox) {
+        std::shared_ptr<const geosun::splat::core::SkyboxSHSnapshot> skybox;
+        if (params.optimization.bg_mode == geosun::splat::core::param::BackgroundMode::Skybox) {
             skybox = trainer.skybox_snapshot();
         }
         const bool has_non_black_skybox =
-            skybox != nullptr && lfs::core::skybox_snapshot_is_non_black(*skybox) && model.size() > 0;
+            skybox != nullptr && geosun::splat::core::skybox_snapshot_is_non_black(*skybox) && model.size() > 0;
 
         if (summary_out) {
             summary_out->has_background = false;
@@ -1675,7 +1675,7 @@ namespace lfs::training {
             summary_out->files.clear();
         }
 
-        std::array<std::array<std::optional<lfs::core::PreparedExportSplat>, 2>, 2> cache;
+        std::array<std::array<std::optional<geosun::splat::core::PreparedExportSplat>, 2>, 2> cache;
         bool logged_sog_sb_notice = false;
         std::vector<bool> bg_variants;
         if (params.export_background_variants) {
@@ -1691,19 +1691,19 @@ namespace lfs::training {
         for (const auto format : params.export_formats) {
             for (const bool include_bg : bg_variants) {
                 if (stop_token.stop_requested()) {
-                    return lfs::Status::failure(lfs::make_error(lfs::ErrorInit{
-                        .code = lfs::ErrorCode::Cancelled,
-                        .domain = lfs::ErrorDomain::IO,
+                    return geosun::splat::Status::failure(geosun::splat::make_error(geosun::splat::ErrorInit{
+                        .code = geosun::splat::ErrorCode::Cancelled,
+                        .domain = geosun::splat::ErrorDomain::IO,
                         .user_message = "Final export cancelled.",
                         .detail = "Export stopped before writing variant",
                         .detection = LFS_SOURCE_SITE_CURRENT(),
                     }));
                 }
-                lfs::core::SplatExportOptions fmt_opts{
+                geosun::splat::core::SplatExportOptions fmt_opts{
                     .include_sb = !params.optimization.sb_strip_on_export,
                     .include_background = include_bg,
                 };
-                if (format == lfs::core::param::OutputFormat::SOG && fmt_opts.include_sb) {
+                if (format == geosun::splat::core::param::OutputFormat::SOG && fmt_opts.include_sb) {
                     if (model.has_spherical_beta() && !logged_sog_sb_notice) {
                         LOG_INFO("SOG export ignores Spherical Beta lobes (SOG v2 format only stores SH)");
                         logged_sog_sb_notice = true;
@@ -1715,7 +1715,7 @@ namespace lfs::training {
                 const size_t bg_idx = fmt_opts.include_background ? 1u : 0u;
                 auto& slot = cache[sb_idx][bg_idx];
                 if (!slot) {
-                    slot.emplace(lfs::core::prepare_splat_for_export(model, skybox.get(), fmt_opts));
+                    slot.emplace(geosun::splat::core::prepare_splat_for_export(model, skybox.get(), fmt_opts));
                 }
                 const auto& prepared = *slot;
                 if (params.export_background_variants && include_bg && !prepared.merged_background) {
@@ -1726,15 +1726,15 @@ namespace lfs::training {
                     (params.export_background_variants && include_bg) ? "_with_background" : "";
                 const std::filesystem::path path =
                     out_dir / (stem + variant_suffix + final_export_extension(format));
-                const std::string file = lfs::core::path_to_utf8(path);
+                const std::string file = geosun::splat::core::path_to_utf8(path);
                 try {
                     if (const auto result = save_final_splat(prepared.splat, path, format, stamp, params, stop_token); !result) {
                         if (stop_token.stop_requested()) {
                             std::error_code rm_ec;
-                            lfs::core::native_fs::remove(path, rm_ec);
-                            return lfs::Status::failure(lfs::make_error(lfs::ErrorInit{
-                                .code = lfs::ErrorCode::Cancelled,
-                                .domain = lfs::ErrorDomain::IO,
+                            geosun::splat::core::native_fs::remove(path, rm_ec);
+                            return geosun::splat::Status::failure(geosun::splat::make_error(geosun::splat::ErrorInit{
+                                .code = geosun::splat::ErrorCode::Cancelled,
+                                .domain = geosun::splat::ErrorDomain::IO,
                                 .user_message = "Final export cancelled.",
                                 .detail = result.error().message,
                                 .detection = LFS_SOURCE_SITE_CURRENT(),
@@ -1771,17 +1771,17 @@ namespace lfs::training {
         if (failed.empty()) {
             return {};
         }
-        return lfs::Status::failure(lfs::make_error(lfs::ErrorInit{
-            .code = lfs::ErrorCode::Internal,
-            .domain = lfs::ErrorDomain::IO,
+        return geosun::splat::Status::failure(geosun::splat::make_error(geosun::splat::ErrorInit{
+            .code = geosun::splat::ErrorCode::Internal,
+            .domain = geosun::splat::ErrorDomain::IO,
             .user_message = "Final export failed.",
             .detail = std::format("Final export failed for {}", failed),
             .detection = LFS_SOURCE_SITE_CURRENT(),
         }));
     }
 
-    lfs::Status export_final_splats(const Trainer& trainer,
-                                    const lfs::core::param::TrainingParameters& params,
+    geosun::splat::Status export_final_splats(const Trainer& trainer,
+                                    const geosun::splat::core::param::TrainingParameters& params,
                                     ExportFinalSummary* summary_out,
                                     std::stop_token stop_token) {
         if (params.export_formats.empty()) {
@@ -1793,9 +1793,9 @@ namespace lfs::training {
             return {};
         }
         if (stop_token.stop_requested()) {
-            return lfs::Status::failure(lfs::make_error(lfs::ErrorInit{
-                .code = lfs::ErrorCode::Cancelled,
-                .domain = lfs::ErrorDomain::IO,
+            return geosun::splat::Status::failure(geosun::splat::make_error(geosun::splat::ErrorInit{
+                .code = geosun::splat::ErrorCode::Cancelled,
+                .domain = geosun::splat::ErrorDomain::IO,
                 .user_message = "Final export cancelled.",
                 .detail = "Export stopped before preparation",
                 .detection = LFS_SOURCE_SITE_CURRENT(),
@@ -1804,32 +1804,32 @@ namespace lfs::training {
         return with_final_export_model(
             trainer,
             params,
-            [&](const lfs::core::SplatData& model) {
+            [&](const geosun::splat::core::SplatData& model) {
                 return write_final_splats(trainer, params, model, summary_out, stop_token);
             },
             /*apply_sb_strip=*/false);
     }
 
     std::expected<CameraSplitCounts, std::string> assign_camera_train_val_splits(
-        const lfs::core::param::TrainingParameters& params,
-        std::vector<std::shared_ptr<lfs::core::Camera>>& cameras) {
+        const geosun::splat::core::param::TrainingParameters& params,
+        std::vector<std::shared_ptr<geosun::splat::core::Camera>>& cameras) {
         CameraSplitCounts counts;
         const bool hold_out = params.optimization.holds_out_eval_images();
         if (!hold_out) {
             for (const auto& cam : cameras) {
-                cam->set_split(lfs::core::CameraSplit::Train);
+                cam->set_split(geosun::splat::core::CameraSplit::Train);
             }
             counts.train_count = cameras.size();
             return counts;
         }
         if (!params.dataset.val_list_path.empty()) {
-            auto val_set = lfs::core::param::load_val_image_name_set(params.dataset.val_list_path);
+            auto val_set = geosun::splat::core::param::load_val_image_name_set(params.dataset.val_list_path);
             if (!val_set) {
                 return std::unexpected(val_set.error());
             }
             for (const auto& cam : cameras) {
-                const bool is_val = lfs::core::param::is_image_in_val_list(*val_set, cam->image_name());
-                cam->set_split(is_val ? lfs::core::CameraSplit::Eval : lfs::core::CameraSplit::Train);
+                const bool is_val = geosun::splat::core::param::is_image_in_val_list(*val_set, cam->image_name());
+                cam->set_split(is_val ? geosun::splat::core::CameraSplit::Eval : geosun::splat::core::CameraSplit::Train);
                 if (is_val) {
                     ++counts.val_count;
                 } else {
@@ -1839,12 +1839,12 @@ namespace lfs::training {
             if (counts.val_count == 0) {
                 return std::unexpected(std::format(
                     "--val-list '{}' matched 0 cameras in dataset",
-                    lfs::core::path_to_utf8(params.dataset.val_list_path)));
+                    geosun::splat::core::path_to_utf8(params.dataset.val_list_path)));
             }
             if (counts.train_count == 0 && params.eval_only_model_path.empty()) {
                 return std::unexpected(std::format(
                     "--val-list '{}' matched all cameras; no training cameras remain",
-                    lfs::core::path_to_utf8(params.dataset.val_list_path)));
+                    geosun::splat::core::path_to_utf8(params.dataset.val_list_path)));
             }
             return counts;
         }
@@ -1856,7 +1856,7 @@ namespace lfs::training {
         const int test_every = std::max(1, params.dataset.test_every);
         for (size_t i = 0; i < cameras.size(); ++i) {
             const bool is_eval = (i % static_cast<size_t>(test_every)) == 0;
-            cameras[i]->set_split(is_eval ? lfs::core::CameraSplit::Eval : lfs::core::CameraSplit::Train);
+            cameras[i]->set_split(is_eval ? geosun::splat::core::CameraSplit::Eval : geosun::splat::core::CameraSplit::Train);
             if (is_eval) {
                 ++counts.val_count;
             } else {
@@ -1866,27 +1866,27 @@ namespace lfs::training {
         return counts;
     }
 
-    bool training_depth_priors_enabled(const lfs::core::param::OptimizationParameters& opt) {
+    bool training_depth_priors_enabled(const geosun::splat::core::param::OptimizationParameters& opt) {
         return opt.use_depth_loss && opt.depth_loss_weight > 0.0f;
     }
 
-    bool training_normal_priors_enabled(const lfs::core::param::OptimizationParameters& opt) {
+    bool training_normal_priors_enabled(const geosun::splat::core::param::OptimizationParameters& opt) {
         return opt.use_normal_loss && opt.normal_loss_weight > 0.0f;
     }
 
-    lfs::Result<std::vector<std::shared_ptr<lfs::core::Camera>>> prepare_training_prior_maps(
-        const lfs::core::param::TrainingParameters& /*params*/,
-        const std::span<const std::shared_ptr<lfs::core::Camera>> train,
-        const std::span<const std::shared_ptr<lfs::core::Camera>> val,
-        const std::span<const std::shared_ptr<lfs::core::Camera>> scene) {
-        using Camera = lfs::core::Camera;
+    geosun::splat::Result<std::vector<std::shared_ptr<geosun::splat::core::Camera>>> prepare_training_prior_maps(
+        const geosun::splat::core::param::TrainingParameters& /*params*/,
+        const std::span<const std::shared_ptr<geosun::splat::core::Camera>> train,
+        const std::span<const std::shared_ptr<geosun::splat::core::Camera>> val,
+        const std::span<const std::shared_ptr<geosun::splat::core::Camera>> scene) {
+        using Camera = geosun::splat::core::Camera;
         std::vector<std::shared_ptr<Camera>> photographs;
         std::unordered_set<const Camera*> included;
         std::vector<std::pair<Camera*, Camera*>> views;
         size_t training_count = 0;
         const std::array splits{train, val};
         for (size_t i = 0; i < splits.size(); ++i) {
-            auto groups = lfs::core::group_camera_views(splits[i], scene);
+            auto groups = geosun::splat::core::group_camera_views(splits[i], scene);
             if (!groups)
                 return std::move(groups).error();
             for (const auto& [photo, drawn] : *groups) {
@@ -1907,4 +1907,4 @@ namespace lfs::training {
         return photographs;
     }
 
-} // namespace lfs::training
+} // namespace geosun::splat::training

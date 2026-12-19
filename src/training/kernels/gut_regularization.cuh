@@ -7,7 +7,7 @@
 #include <cuda_runtime.h>
 #include <cstdint>
 
-namespace lfs::training::kernels {
+namespace geosun::splat::training::kernels {
 
     struct GutShapeRegularization {
         const float* blend_peak = nullptr; // [N], zero for splats absent from the view
@@ -116,4 +116,4 @@ namespace lfs::training::kernels {
         const float* blend_peak = nullptr, // [N], nullable; when non-null, decays visible splats only
         cudaStream_t stream = nullptr);
 
-} // namespace lfs::training::kernels
+} // namespace geosun::splat::training::kernels

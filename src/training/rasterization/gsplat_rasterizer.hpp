@@ -20,7 +20,7 @@
 #include <string>
 #include <vector>
 
-namespace lfs::training {
+namespace geosun::splat::training {
 
     class RasterizerPhaseArena;
 
@@ -37,7 +37,7 @@ namespace lfs::training {
     // Forward pass context - holds raw pointers needed for backward (arena allocated)
     struct GsplatRasterizeContext {
         // Raw pointers to arena-allocated intermediate buffers
-        lfs::core::Tensor camera_rays;       // [H,W,3], depth-to-camera-position multiplier
+        geosun::splat::core::Tensor camera_rays;       // [H,W,3], depth-to-camera-position multiplier
         float* render_colors_ptr = nullptr;  // [C, channels, H, W]
         float* render_alphas_ptr = nullptr;  // [C, 1, H, W]
         int32_t* radii_ptr = nullptr;        // [C, N, 2]
@@ -65,34 +65,34 @@ namespace lfs::training {
         const int32_t* tile_order_ptr = nullptr;
 
         // Saved input tensors (references, not copies)
-        lfs::core::Tensor means;               // [N, 3]
-        lfs::core::Tensor quats;               // [N, 4]
-        lfs::core::Tensor scales;              // [N, 3]
-        lfs::core::Tensor opacities;           // [N]
-        lfs::core::Tensor sh0;                 // [N, 1, 3]
-        lfs::core::Tensor shN;                 // Resident FP32 or q16 SH-rest buffer
-        lfs::core::Tensor sb_params;           // [N, sb_lobes * 6] optional
-        lfs::core::Tensor bg_color;            // [3] or [C, 3]
+        geosun::splat::core::Tensor means;               // [N, 3]
+        geosun::splat::core::Tensor quats;               // [N, 4]
+        geosun::splat::core::Tensor scales;              // [N, 3]
+        geosun::splat::core::Tensor opacities;           // [N]
+        geosun::splat::core::Tensor sh0;                 // [N, 1, 3]
+        geosun::splat::core::Tensor shN;                 // Resident FP32 or q16 SH-rest buffer
+        geosun::splat::core::Tensor sb_params;           // [N, sb_lobes * 6] optional
+        geosun::splat::core::Tensor bg_color;            // [3] or [C, 3]
 
         // Camera pointers (kept alive by K_tensor)
         const float* viewmat_ptr = nullptr;      // [C, 4, 4]
         const float* cam_position_ptr = nullptr; // [3], world; owned by the camera
         const float* K_ptr = nullptr;            // [C, 3, 3]
-        lfs::core::Tensor K_tensor;              // Keeps K_ptr alive
+        geosun::splat::core::Tensor K_tensor;              // Keeps K_ptr alive
 
         // Rolling shutter: world-to-camera of the first and last readout line of the
         // render window. viewmat_ptr stays the reference (mid-readout) pose.
         const float* shutter_viewmats_ptr = nullptr; // [2, 4, 4] or nullptr
         ShutterType shutter_type = ShutterType::GLOBAL;
-        lfs::core::Tensor shutter_viewmats; // Keeps shutter_viewmats_ptr alive
+        geosun::splat::core::Tensor shutter_viewmats; // Keeps shutter_viewmats_ptr alive
 
         // Distortion coefficients
         const float* radial_ptr = nullptr;
         const float* tangential_ptr = nullptr;
         const float* thin_prism_ptr = nullptr;
-        lfs::core::Tensor radial_cuda;
-        lfs::core::Tensor tangential_cuda;
-        lfs::core::Tensor thin_prism_cuda;
+        geosun::splat::core::Tensor radial_cuda;
+        geosun::splat::core::Tensor tangential_cuda;
+        geosun::splat::core::Tensor thin_prism_cuda;
 
         // Dimensions
         uint32_t N = 0;
@@ -135,27 +135,27 @@ namespace lfs::training {
         int render_tile_height = 0;
 
         // Background image for per-pixel blending (optional, empty = use bg_color)
-        lfs::core::Tensor bg_image;
+        geosun::splat::core::Tensor bg_image;
 
-        lfs::core::Tensor tile_sub_masks; // [tile_height, tile_width] live sub-tiles, or empty for all
+        geosun::splat::core::Tensor tile_sub_masks; // [tile_height, tile_width] live sub-tiles, or empty for all
         const float* unit_rays_ptr = nullptr;
         int32_t* median_ids_ptr = nullptr;
-        lfs::core::Tensor median_ids; // Keeps median_ids_ptr alive when allocated internally
+        geosun::splat::core::Tensor median_ids; // Keeps median_ids_ptr alive when allocated internally
         float* median_deltas_ptr = nullptr;
-        lfs::core::Tensor median_deltas; // Keeps median_deltas_ptr (d_m - d_{m-1}) alive when allocated internally
+        geosun::splat::core::Tensor median_deltas; // Keeps median_deltas_ptr (d_m - d_{m-1}) alive when allocated internally
     };
 
     // Accumulates FP64 removal energy into aligned CUDA UInt8 [N, sizeof(double)] storage.
     // The caller zeros these bytes once; each call adds a view without clearing them.
-    lfs::Status gsplat_accumulate_pop_scores(const GsplatRasterizeContext& ctx, lfs::core::Tensor& scores);
+    geosun::splat::Status gsplat_accumulate_pop_scores(const GsplatRasterizeContext& ctx, geosun::splat::core::Tensor& scores);
 
     // Forward pass with optional tiling (tile_width/height=0 = full image)
     // mip_filter: optimization.mip_filter, the smaller dilation plus opacity compensation
     // bg_image is optional - if provided, uses per-pixel background blending instead of solid color
     std::expected<std::pair<RenderOutput, GsplatRasterizeContext>, std::string> gsplat_rasterize_forward(
-        lfs::core::Camera& viewpoint_camera,
-        lfs::core::SplatData& gaussian_model,
-        lfs::core::Tensor& bg_color,
+        geosun::splat::core::Camera& viewpoint_camera,
+        geosun::splat::core::SplatData& gaussian_model,
+        geosun::splat::core::Tensor& bg_color,
         int tile_x_offset = 0,
         int tile_y_offset = 0,
         int tile_width = 0,
@@ -164,19 +164,19 @@ namespace lfs::training {
         bool mip_filter = false,
         GsplatRenderMode render_mode = GsplatRenderMode::RGB,
         bool use_gut = false,
-        const lfs::core::Tensor& bg_image = {},
+        const geosun::splat::core::Tensor& bg_image = {},
         // [H, W] Float32 pixel weights: pixels farther than one 8 px sub-tile from any
         // weight > 0 are not rasterized and stay background with zero alpha.
-        const lfs::core::Tensor& pixel_weights = {},
+        const geosun::splat::core::Tensor& pixel_weights = {},
         float* median_depth = nullptr,
         uint32_t cull_margin = 8,
         bool enable_sb = true,
         float ring_width = 0.0f);
 
     struct GsplatColorVarianceLoss {
-        lfs::core::Tensor loss;
+        geosun::splat::core::Tensor loss;
         float weight = 0.0f;
-        lfs::core::Tensor pixel_weight;
+        geosun::splat::core::Tensor pixel_weight;
     };
 
     // Temporary storage for loss work consumed before rasterizer backward.
@@ -186,47 +186,47 @@ namespace lfs::training {
     // Explicit backward pass - computes gradients and accumulates into optimizer
     void gsplat_rasterize_backward(
         const GsplatRasterizeContext& ctx,
-        const lfs::core::Tensor& grad_image,
-        const lfs::core::Tensor& grad_alpha,
-        lfs::core::SplatData& gaussian_model,
+        const geosun::splat::core::Tensor& grad_image,
+        const geosun::splat::core::Tensor& grad_alpha,
+        geosun::splat::core::SplatData& gaussian_model,
         AdamOptimizer& optimizer,
-        const lfs::core::Tensor& pixel_error_map = {},
-        const lfs::core::Tensor& edge_weight_map = {},
-        lfs::core::Tensor edge_score_out = {},
-        const lfs::core::Tensor& grad_depth = {},
-        const lfs::core::Tensor& grad_normal = {},
+        const geosun::splat::core::Tensor& pixel_error_map = {},
+        const geosun::splat::core::Tensor& edge_weight_map = {},
+        geosun::splat::core::Tensor edge_score_out = {},
+        const geosun::splat::core::Tensor& grad_depth = {},
+        const geosun::splat::core::Tensor& grad_normal = {},
         float flatten_weight = 0.f,
         const GsplatColorVarianceLoss& color_variance = {},
         core::Tensor blend_peak_out = {}, // [N], raised to max(alpha * T) across the view's tiles
-        const lfs::core::Tensor& grad_depth_sq = {},
+        const geosun::splat::core::Tensor& grad_depth_sq = {},
         int fuse_shN_iteration = -1,
-        const lfs::core::Tensor& grad_median_depth = {},
-        const lfs::core::Tensor& free_space_limit = {},
-        const lfs::core::Tensor& free_space_weight = {},
-        const lfs::core::Tensor& grad_depth_value_only = {},
+        const geosun::splat::core::Tensor& grad_median_depth = {},
+        const geosun::splat::core::Tensor& free_space_limit = {},
+        const geosun::splat::core::Tensor& free_space_weight = {},
+        const geosun::splat::core::Tensor& grad_depth_value_only = {},
         bool value_only_geometry_grad = false,
-        const lfs::core::Tensor& behind_surface_limit = {},
-        const lfs::core::Tensor& behind_surface_weight = {},
-        const lfs::core::Tensor& behind_distrust = {},
-        lfs::core::Tensor behind_step_front = {},
-        lfs::core::Tensor behind_step_back = {},
-        const lfs::core::Tensor& prior_surface_depth = {},
-        lfs::core::Tensor behind_step_confirm = {});
+        const geosun::splat::core::Tensor& behind_surface_limit = {},
+        const geosun::splat::core::Tensor& behind_surface_weight = {},
+        const geosun::splat::core::Tensor& behind_distrust = {},
+        geosun::splat::core::Tensor behind_step_front = {},
+        geosun::splat::core::Tensor behind_step_back = {},
+        const geosun::splat::core::Tensor& prior_surface_depth = {},
+        geosun::splat::core::Tensor behind_step_confirm = {});
 
     // Release per-thread renderer caches before the owning CUDA stream is torn down.
     bool release_gsplat_rasterizer_thread_local_caches() noexcept;
 
     // Convenience wrapper for inference (no backward needed)
     inline RenderOutput gsplat_rasterize(
-        lfs::core::Camera& viewpoint_camera,
-        lfs::core::SplatData& gaussian_model,
-        lfs::core::Tensor& bg_color,
+        geosun::splat::core::Camera& viewpoint_camera,
+        geosun::splat::core::SplatData& gaussian_model,
+        geosun::splat::core::Tensor& bg_color,
         float scaling_modifier = 1.0f,
         bool mip_filter = false,
         GsplatRenderMode render_mode = GsplatRenderMode::RGB,
         bool use_gut = false,
         bool enable_sb = true,
-        const lfs::core::Tensor& bg_image = {},
+        const geosun::splat::core::Tensor& bg_image = {},
         float ring_width = 0.0f) {
         auto result = gsplat_rasterize_forward(
             viewpoint_camera, gaussian_model, bg_color, 0, 0, 0, 0,
@@ -248,18 +248,18 @@ namespace lfs::training {
     // Inference-only rasterization does not mutate the camera; this overload avoids
     // forcing callers with const camera handles to cast away constness at the call site.
     inline RenderOutput gsplat_rasterize(
-        const lfs::core::Camera& viewpoint_camera,
-        lfs::core::SplatData& gaussian_model,
-        lfs::core::Tensor& bg_color,
+        const geosun::splat::core::Camera& viewpoint_camera,
+        geosun::splat::core::SplatData& gaussian_model,
+        geosun::splat::core::Tensor& bg_color,
         float scaling_modifier = 1.0f,
         bool mip_filter = false,
         GsplatRenderMode render_mode = GsplatRenderMode::RGB,
         bool use_gut = false,
         bool enable_sb = true,
-        const lfs::core::Tensor& bg_image = {},
+        const geosun::splat::core::Tensor& bg_image = {},
         float ring_width = 0.0f) {
         return gsplat_rasterize(
-            const_cast<lfs::core::Camera&>(viewpoint_camera),
+            const_cast<geosun::splat::core::Camera&>(viewpoint_camera),
             gaussian_model,
             bg_color,
             scaling_modifier,
@@ -271,4 +271,4 @@ namespace lfs::training {
             ring_width);
     }
 
-} // namespace lfs::training
+} // namespace geosun::splat::training

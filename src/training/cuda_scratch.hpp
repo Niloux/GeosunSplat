@@ -12,12 +12,12 @@
 #include <cuda_runtime.h>
 #include <string_view>
 
-namespace lfs::training::cuda_scratch {
+namespace geosun::splat::training::cuda_scratch {
 
     inline size_t checked_bytes(const size_t count,
                                 const size_t element_size,
                                 const std::string_view allocation) {
-        return lfs::core::checked_product(count, element_size, allocation);
+        return geosun::splat::core::checked_product(count, element_size, allocation);
     }
 
     struct VramProfilerAllocationHooks {
@@ -50,15 +50,15 @@ namespace lfs::training::cuda_scratch {
         static constexpr std::string_view diagnostic_scope = "training";
     };
 
-    using DeviceBuffer = lfs::core::UniqueCudaAllocation<
-        lfs::core::StreamOrderedCudaAllocator, VramProfilerAllocationHooks>;
-    using CubWorkspace = lfs::core::CudaCubWorkspace<DeviceBuffer, TrainingCubWorkspaceTraits>;
+    using DeviceBuffer = geosun::splat::core::UniqueCudaAllocation<
+        geosun::splat::core::StreamOrderedCudaAllocator, VramProfilerAllocationHooks>;
+    using CubWorkspace = geosun::splat::core::CudaCubWorkspace<DeviceBuffer, TrainingCubWorkspaceTraits>;
 
     // Lives for one q16 re-encode, so a split leaves none of it on the device.
     struct Q16BlockRunWorkspace {
-        lfs::core::Tensor flags;
-        lfs::core::Tensor compact;
-        lfs::core::Tensor scan;
+        geosun::splat::core::Tensor flags;
+        geosun::splat::core::Tensor compact;
+        geosun::splat::core::Tensor scan;
         size_t n_capacity = 0;
         size_t scan_bytes = 0;
 
@@ -67,17 +67,17 @@ namespace lfs::training::cuda_scratch {
                     const cudaStream_t stream) {
             LFS_ASSERT(n > 0 && required_scan_bytes > 0);
             if (n > n_capacity) {
-                flags = lfs::core::Tensor::empty(
-                    {n}, lfs::core::Device::CUDA, lfs::core::DataType::Int32);
-                compact = lfs::core::Tensor::empty(
-                    {n}, lfs::core::Device::CUDA, lfs::core::DataType::Int32);
+                flags = geosun::splat::core::Tensor::empty(
+                    {n}, geosun::splat::core::Device::CUDA, geosun::splat::core::DataType::Int32);
+                compact = geosun::splat::core::Tensor::empty(
+                    {n}, geosun::splat::core::Device::CUDA, geosun::splat::core::DataType::Int32);
                 flags.set_name("training.q16.block_runs.flags");
                 compact.set_name("training.q16.block_runs.compact");
                 n_capacity = n;
             }
             if (required_scan_bytes > scan_bytes) {
-                scan = lfs::core::Tensor::empty(
-                    {required_scan_bytes}, lfs::core::Device::CUDA, lfs::core::DataType::UInt8);
+                scan = geosun::splat::core::Tensor::empty(
+                    {required_scan_bytes}, geosun::splat::core::Device::CUDA, geosun::splat::core::DataType::UInt8);
                 scan.set_name("training.q16.block_runs.scan");
                 scan_bytes = required_scan_bytes;
             }
@@ -90,4 +90,4 @@ namespace lfs::training::cuda_scratch {
         }
     };
 
-} // namespace lfs::training::cuda_scratch
+} // namespace geosun::splat::training::cuda_scratch

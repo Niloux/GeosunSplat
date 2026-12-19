@@ -16,7 +16,7 @@
 #include <mutex>
 #include <unordered_map>
 
-namespace lfs::io {
+namespace geosun::splat::io {
 
     namespace {
 
@@ -38,17 +38,17 @@ namespace lfs::io {
 
         [[nodiscard]] std::string canonical_bundle_key(const std::filesystem::path& path) {
             std::error_code ec;
-            auto normalized = lfs::core::native_fs::weakly_canonical(path, ec);
+            auto normalized = geosun::splat::core::native_fs::weakly_canonical(path, ec);
             if (ec || normalized.empty()) {
                 ec.clear();
-                normalized = lfs::core::native_fs::absolute(path, ec).lexically_normal();
+                normalized = geosun::splat::core::native_fs::absolute(path, ec).lexically_normal();
                 if (ec || normalized.empty()) {
                     normalized = path.lexically_normal();
                 }
             } else {
                 normalized = normalized.lexically_normal();
             }
-            return lfs::core::path_to_utf8(normalized);
+            return geosun::splat::core::path_to_utf8(normalized);
         }
 
     } // namespace
@@ -58,9 +58,9 @@ namespace lfs::io {
         const std::string key = canonical_bundle_key(path);
 
         std::error_code ec_size;
-        const std::uintmax_t file_size = lfs::core::native_fs::file_size(path, ec_size);
+        const std::uintmax_t file_size = geosun::splat::core::native_fs::file_size(path, ec_size);
         std::error_code ec_time;
-        const auto mtime = lfs::core::native_fs::last_write_time(path, ec_time);
+        const auto mtime = geosun::splat::core::native_fs::last_write_time(path, ec_time);
         const bool have_stat = !ec_size && !ec_time;
 
         if (have_stat) {
@@ -98,7 +98,7 @@ namespace lfs::io {
     }
 
     std::optional<double> query_training_gpu_vram_gib() {
-        int device = lfs::core::active_cuda_device();
+        int device = geosun::splat::core::active_cuda_device();
         (void)cudaGetDevice(&device);
         cudaDeviceProp prop{};
         if (cudaGetDeviceProperties(&prop, device) != cudaSuccess || prop.totalGlobalMem == 0) {
@@ -110,7 +110,7 @@ namespace lfs::io {
     }
 
     std::expected<void, std::string> apply_scene_bundle_policy(
-        lfs::core::param::TrainingParameters& params,
+        geosun::splat::core::param::TrainingParameters& params,
         const SceneBundle& bundle,
         const ScenePolicyOptions& options) {
         auto& opt = params.optimization;
@@ -159,7 +159,7 @@ namespace lfs::io {
         }
         // Mask training needs mask files; the bundle states whether GeosunPre delivered them.
         if ((bundle.flags & SceneBundle::kFlagHasMasks) == 0) {
-            opt.mask_mode = lfs::core::param::MaskMode::None;
+            opt.mask_mode = geosun::splat::core::param::MaskMode::None;
         }
 
         const size_t registered =
@@ -227,4 +227,4 @@ namespace lfs::io {
         return {};
     }
 
-} // namespace lfs::io
+} // namespace geosun::splat::io

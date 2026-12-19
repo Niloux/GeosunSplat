@@ -6,9 +6,9 @@
 
 #include "app_context.hpp"
 
-namespace lfs::gui {
+namespace geosun::splat::gui {
 
     void update_unread_logs(GuiAppContext& ctx);
     void draw_log_drawer(GuiAppContext& ctx, float body_y, float body_h, float actual_log_h);
 
-} // namespace lfs::gui
+} // namespace geosun::splat::gui

@@ -14,7 +14,7 @@
 #include <string>
 #endif
 
-namespace lfs::core {
+namespace geosun::splat::core {
 
     [[nodiscard]] LFS_CORE_API int active_cuda_device() noexcept;
     LFS_CORE_API cudaError_t bind_active_cuda_device() noexcept;
@@ -31,8 +31,8 @@ namespace lfs::core {
 
     // Selects explicit requested_device, else GEOSUN_GPU_DEVICE / GSPLAT_GPU_DEVICE,
     // else the highest-VRAM device meeting min_sm (tie-breaking on higher SM, lower index).
-    [[nodiscard]] LFS_CORE_API lfs::Result<CudaDeviceSelection>
+    [[nodiscard]] LFS_CORE_API geosun::splat::Result<CudaDeviceSelection>
     select_cuda_device(std::optional<int> requested_device, int min_sm);
 #endif
 
-} // namespace lfs::core
+} // namespace geosun::splat::core

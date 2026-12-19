@@ -10,7 +10,7 @@
 #include <cuda_runtime.h>
 #endif
 
-namespace lfs::training {
+namespace geosun::splat::training {
 
     // Dimensionless angular / screen-share of a 3D Gaussian. Saturates toward 1
     // when the splat swallows the camera (d ≲ r). Host and device.
@@ -103,4 +103,4 @@ namespace lfs::training {
     }
 #endif
 
-} // namespace lfs::training
+} // namespace geosun::splat::training

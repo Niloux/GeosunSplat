@@ -30,8 +30,8 @@
 #include <vector>
 
 TEST(Phase1PhotometricTest, BilateralGridDepthGuidanceAndRgbOnlyBackward) {
-    using namespace lfs::core;
-    using namespace lfs::training;
+    using namespace geosun::splat::core;
+    using namespace geosun::splat::training;
 
     constexpr int L = 8;
     constexpr int H = 4;
@@ -145,8 +145,8 @@ TEST(Phase1PhotometricTest, BilateralGridDepthGuidanceAndRgbOnlyBackward) {
 }
 
 TEST(Phase1PhotometricTest, BilateralGridCharbonnierTvAndPerImageAdam) {
-    using namespace lfs::core;
-    using namespace lfs::training;
+    using namespace geosun::splat::core;
+    using namespace geosun::splat::training;
 
     constexpr int num_images = 614;
     constexpr int target_uid = 121;
@@ -320,8 +320,8 @@ TEST(Phase1PhotometricTest, BilateralGridCharbonnierTvAndPerImageAdam) {
 }
 
 TEST(Phase1PhotometricTest, MrnfCameraFreeSpaceEnvelope) {
-    using namespace lfs::core;
-    using namespace lfs::training;
+    using namespace geosun::splat::core;
+    using namespace geosun::splat::training;
 
     // 8 corridor cameras along x=0..7m, plus 2 cameras on opposite sides of a blocking wall at x=21m.
     std::vector<std::shared_ptr<Camera>> cams;
@@ -332,7 +332,7 @@ TEST(Phase1PhotometricTest, MrnfCameraFreeSpaceEnvelope) {
             t,
             100.0f, 100.0f, 50.0f, 50.0f,
             Tensor{}, Tensor{},
-            lfs::core::CameraModelType::PINHOLE,
+            geosun::splat::core::CameraModelType::PINHOLE,
             "cam_" + std::to_string(uid) + ".png",
             std::filesystem::path{"cam_" + std::to_string(uid) + ".png"},
             std::filesystem::path{},
@@ -429,8 +429,8 @@ TEST(Phase1PhotometricTest, MrnfCameraFreeSpaceEnvelope) {
 }
 
 TEST(Phase1PhotometricTest, MrnfCameraFreeSpaceEnvelopeTightSpotDoesNotCrushWideCorridor) {
-    using namespace lfs::core;
-    using namespace lfs::training;
+    using namespace geosun::splat::core;
+    using namespace geosun::splat::training;
 
     std::vector<std::shared_ptr<Camera>> cams;
     auto add_cam = [&](const float x, const float y, const float z, const int uid) {
@@ -440,7 +440,7 @@ TEST(Phase1PhotometricTest, MrnfCameraFreeSpaceEnvelopeTightSpotDoesNotCrushWide
             t,
             100.0f, 100.0f, 50.0f, 50.0f,
             Tensor{}, Tensor{},
-            lfs::core::CameraModelType::PINHOLE,
+            geosun::splat::core::CameraModelType::PINHOLE,
             "cam_" + std::to_string(uid) + ".png",
             std::filesystem::path{"cam_" + std::to_string(uid) + ".png"},
             std::filesystem::path{},
@@ -529,8 +529,8 @@ TEST(Phase1PhotometricTest, MrnfCameraFreeSpaceEnvelopeTightSpotDoesNotCrushWide
 }
 
 TEST(Phase1PhotometricTest, CameraActiveLightGridFastConvergenceAndFlatSceneIdentity) {
-    using namespace lfs::core;
-    using namespace lfs::training;
+    using namespace geosun::splat::core;
+    using namespace geosun::splat::training;
 
     constexpr int num_cams = 2;
     constexpr int L = 8;
@@ -617,8 +617,8 @@ TEST(Phase1PhotometricTest, CameraActiveLightGridFastConvergenceAndFlatSceneIden
 }
 
 TEST(Phase1PhotometricTest, GainSpaceTvReachesDeepDarkOnSmallTunnelMouthPatch) {
-    using namespace lfs::core;
-    using namespace lfs::training;
+    using namespace geosun::splat::core;
+    using namespace geosun::splat::training;
 
     constexpr int num_cams = 2;
     constexpr int L = 8;
@@ -694,8 +694,8 @@ TEST(Phase1PhotometricTest, GainSpaceTvReachesDeepDarkOnSmallTunnelMouthPatch) {
 }
 
 TEST(Phase1PhotometricTest, FreeSpaceMapUnblindsGrossAirFloatersWhileProtectingWiresAndWalls) {
-    using namespace lfs::core;
-    using namespace lfs::training::kernels;
+    using namespace geosun::splat::core;
+    using namespace geosun::splat::training::kernels;
 
     constexpr int W = 64;
     constexpr int H = 64;
@@ -774,9 +774,9 @@ TEST(Phase1PhotometricTest, FreeSpaceMapUnblindsGrossAirFloatersWhileProtectingW
 }
 
 TEST(Phase1PhotometricTest, CameraVeilingGlareForwardBackwardFiniteDiff) {
-    using namespace lfs::core;
-    using namespace lfs::training;
-    using namespace lfs::training::kernels;
+    using namespace geosun::splat::core;
+    using namespace geosun::splat::training;
+    using namespace geosun::splat::training::kernels;
 
     constexpr int H_g = 6;
     constexpr int W_g = 8;
@@ -867,8 +867,8 @@ TEST(Phase1PhotometricTest, CameraVeilingGlareForwardBackwardFiniteDiff) {
 }
 
 TEST(Phase1PhotometricTest, CameraVeilingGlareZeroOnCleanLensAndRecoversLocalizedFlare) {
-    using namespace lfs::core;
-    using namespace lfs::training;
+    using namespace geosun::splat::core;
+    using namespace geosun::splat::training;
 
     constexpr int H_g = 32;
     constexpr int W_g = 32;
@@ -997,8 +997,8 @@ TEST(Phase1PhotometricTest, CameraVeilingGlareZeroOnCleanLensAndRecoversLocalize
 }
 
 TEST(Phase1PhotometricTest, ForegroundOnlySpatialLightAlphaGradExact) {
-    using namespace lfs::core;
-    using namespace lfs::training::kernels;
+    using namespace geosun::splat::core;
+    using namespace geosun::splat::training::kernels;
 
     constexpr int h = 8;
     constexpr int w = 8;
@@ -1064,8 +1064,8 @@ TEST(Phase1PhotometricTest, ForegroundOnlySpatialLightAlphaGradExact) {
 }
 
 TEST(Phase1PhotometricTest, CulledFrontScreenShareCatchesGiantNearCameraSplatsOnlyInFront) {
-    using namespace lfs::core;
-    using namespace lfs::training::kernels;
+    using namespace geosun::splat::core;
+    using namespace geosun::splat::training::kernels;
 
     constexpr size_t N = 5;
     constexpr float kLimit = 0.30f;
@@ -1146,8 +1146,8 @@ TEST(Phase1PhotometricTest, CulledFrontScreenShareCatchesGiantNearCameraSplatsOn
 }
 
 TEST(Phase1PhotometricTest, ScreenShareClipShrinksBothPancakeAxesPreservesThinAxisAndDecaysResidual) {
-    using namespace lfs::core;
-    using namespace lfs::training::kernels;
+    using namespace geosun::splat::core;
+    using namespace geosun::splat::training::kernels;
 
     constexpr size_t N = 4;
     constexpr float kLimit = 0.30f;
@@ -1201,8 +1201,8 @@ TEST(Phase1PhotometricTest, ScreenShareClipShrinksBothPancakeAxesPreservesThinAx
 }
 
 TEST(Phase1PhotometricTest, FreeSpaceMacroAirGapAndWideFloaterCarvingGate) {
-    using namespace lfs::core;
-    using namespace lfs::training::kernels;
+    using namespace geosun::splat::core;
+    using namespace geosun::splat::training::kernels;
 
     constexpr int W = 64;
     constexpr int H = 64;
@@ -1299,8 +1299,8 @@ TEST(Phase1PhotometricTest, FreeSpaceMacroAirGapAndWideFloaterCarvingGate) {
 }
 
 TEST(Phase1PhotometricTest, BehindSurfaceMapGates) {
-    using namespace lfs::core;
-    using namespace lfs::training::kernels;
+    using namespace geosun::splat::core;
+    using namespace geosun::splat::training::kernels;
 
     constexpr int W = 48;
     constexpr int H = 48;
@@ -1451,8 +1451,8 @@ TEST(Phase1PhotometricTest, BehindSurfaceMapGates) {
 }
 
 TEST(Phase1PhotometricTest, BehindSurfaceBackwardExactAndDualKernelParity) {
-    using namespace lfs::core;
-    using namespace lfs::training;
+    using namespace geosun::splat::core;
+    using namespace geosun::splat::training;
 
     constexpr int kW = 16;
     constexpr int kH = 16;
@@ -1461,7 +1461,7 @@ TEST(Phase1PhotometricTest, BehindSurfaceBackwardExactAndDualKernelParity) {
         Tensor::zeros({3}, Device::CPU),
         32.0f, 32.0f, 8.0f, 8.0f,
         Tensor{}, Tensor{},
-        lfs::core::CameraModelType::PINHOLE,
+        geosun::splat::core::CameraModelType::PINHOLE,
         "behind_test.png",
         {}, {}, kW, kH, 0, 0);
 
@@ -1938,8 +1938,8 @@ TEST(Phase1PhotometricTest, BehindSurfaceBackwardExactAndDualKernelParity) {
 }
 
 TEST(Phase1PhotometricTest, BehindSurfaceLegacySolidOverridePreservesUpperKeepFrontCredit) {
-    using namespace lfs::core;
-    using namespace lfs::training::kernels;
+    using namespace geosun::splat::core;
+    using namespace geosun::splat::training::kernels;
 
     constexpr int W = 12;
     constexpr int H = 12;
@@ -1990,8 +1990,8 @@ TEST(Phase1PhotometricTest, BehindSurfaceLegacySolidOverridePreservesUpperKeepFr
 }
 
 TEST(Phase1PhotometricTest, MrnfBehindStateCheckpointRoundTrip) {
-    using namespace lfs::core;
-    using namespace lfs::training;
+    using namespace geosun::splat::core;
+    using namespace geosun::splat::training;
 
     auto make_splats = []() {
         return SplatData(
@@ -2109,8 +2109,8 @@ TEST(Phase1PhotometricTest, MrnfBehindStateCheckpointRoundTrip) {
 }
 
 TEST(Phase1PhotometricTest, BehindPriorFullTDetachAndDualKernelParity) {
-    using namespace lfs::core;
-    using namespace lfs::training;
+    using namespace geosun::splat::core;
+    using namespace geosun::splat::training;
 
     constexpr int kW = 16;
     constexpr int kH = 16;
@@ -2119,7 +2119,7 @@ TEST(Phase1PhotometricTest, BehindPriorFullTDetachAndDualKernelParity) {
         Tensor::zeros({3}, Device::CPU),
         32.0f, 32.0f, 8.0f, 8.0f,
         Tensor{}, Tensor{},
-        lfs::core::CameraModelType::PINHOLE,
+        geosun::splat::core::CameraModelType::PINHOLE,
         "behind_prior_test.png",
         {}, {}, kW, kH, 0, 0);
 
@@ -3001,9 +3001,9 @@ TEST(Phase1PhotometricTest, BehindPriorFullTDetachAndDualKernelParity) {
 }
 
 TEST(Phase1PhotometricTest, BehindDistrustDualChannelVetoAndEdgeBugFix) {
-    using namespace lfs::core;
-    using namespace lfs::training;
-    using namespace lfs::training::mrnf_strategy;
+    using namespace geosun::splat::core;
+    using namespace geosun::splat::training;
+    using namespace geosun::splat::training::mrnf_strategy;
 
     constexpr int kW = 16;
     constexpr int kH = 16;
@@ -3012,7 +3012,7 @@ TEST(Phase1PhotometricTest, BehindDistrustDualChannelVetoAndEdgeBugFix) {
         Tensor::zeros({3}, Device::CPU),
         32.0f, 32.0f, 8.0f, 8.0f,
         Tensor{}, Tensor{},
-        lfs::core::CameraModelType::PINHOLE,
+        geosun::splat::core::CameraModelType::PINHOLE,
         "behind_dual_test.png",
         {}, {}, kW, kH, 0, 0);
 
@@ -3184,9 +3184,9 @@ TEST(Phase1PhotometricTest, BehindDistrustDualChannelVetoAndEdgeBugFix) {
 }
 
 TEST(Phase1PhotometricTest, BehindSmoothGlassSentinelAndChannelBScaleInvariance) {
-    using namespace lfs::core;
-    using namespace lfs::training;
-    using namespace lfs::training::mrnf_strategy;
+    using namespace geosun::splat::core;
+    using namespace geosun::splat::training;
+    using namespace geosun::splat::training::mrnf_strategy;
 
     // 1) build_free_space_map emits -2.0f ONLY when solid_ok && behind_smooth && has_d_med && !med_ok:
     //    - mask == 255 smooth !med_ok -> bk_lim == -2.0f and prior_d == +2.0f
@@ -3327,8 +3327,8 @@ TEST(Phase1PhotometricTest, BehindSmoothGlassSentinelAndChannelBScaleInvariance)
 }
 
 TEST(Phase1PhotometricTest, BehindSurfaceTightConfirmAndGreyBandAbstain) {
-    using namespace lfs::core;
-    using namespace lfs::training;
+    using namespace geosun::splat::core;
+    using namespace geosun::splat::training;
 
     constexpr int kW = 16;
     constexpr int kH = 16;
@@ -3337,7 +3337,7 @@ TEST(Phase1PhotometricTest, BehindSurfaceTightConfirmAndGreyBandAbstain) {
         Tensor::zeros({3}, Device::CPU),
         32.0f, 32.0f, 8.0f, 8.0f,
         Tensor{}, Tensor{},
-        lfs::core::CameraModelType::PINHOLE,
+        geosun::splat::core::CameraModelType::PINHOLE,
         "tight_confirm_grey_band.png",
         {}, {}, kW, kH, 0, 0);
 
@@ -3513,9 +3513,9 @@ TEST(Phase1PhotometricTest, BehindSurfaceTightConfirmAndGreyBandAbstain) {
 }
 
 TEST(Phase1PhotometricTest, BehindSurfaceShallowMedianAnchorAndConfirmVetoBlock) {
-    using namespace lfs::core;
-    using namespace lfs::training;
-    using namespace lfs::training::kernels;
+    using namespace geosun::splat::core;
+    using namespace geosun::splat::training;
+    using namespace geosun::splat::training::kernels;
 
     // 1) build_free_space_map with enable_shallow_median (symmetric slab for fs_lim + bk_lim):
     {
@@ -3648,7 +3648,7 @@ TEST(Phase1PhotometricTest, BehindSurfaceShallowMedianAnchorAndConfirmVetoBlock)
             Tensor::zeros({3}, Device::CPU),
             32.0f, 32.0f, 8.0f, 8.0f,
             Tensor{}, Tensor{},
-            lfs::core::CameraModelType::PINHOLE,
+            geosun::splat::core::CameraModelType::PINHOLE,
             "shallow_confirm_block.png",
             {}, {}, kW, kH, 0, 0);
 
@@ -3745,8 +3745,8 @@ TEST(Phase1PhotometricTest, BehindSurfaceShallowMedianAnchorAndConfirmVetoBlock)
 }
 
 TEST(Phase1PhotometricTest, CheckpointRoundTripPreservesCameraLightGridAndVeilingGlare) {
-    using namespace lfs::core;
-    using namespace lfs::training;
+    using namespace geosun::splat::core;
+    using namespace geosun::splat::training;
 
     constexpr size_t N = 8;
     constexpr int h = 16;
@@ -3904,8 +3904,8 @@ TEST(Phase1PhotometricTest, CheckpointRoundTripPreservesCameraLightGridAndVeilin
 }
 
 TEST(Phase1PhotometricTest, CornerWedgesActiveOnNonAlphaJpeg) {
-    using namespace lfs::core;
-    using namespace lfs::training;
+    using namespace geosun::splat::core;
+    using namespace geosun::splat::training;
 
     constexpr int H = 100;
     constexpr int W = 100;

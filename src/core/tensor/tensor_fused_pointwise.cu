@@ -14,13 +14,13 @@
 #include <cuda_runtime.h>
 #include <limits>
 
-static_assert(static_cast<uint8_t>(lfs::core::internal::LazyPointwiseOpKind::AddScalar) == 0);
-static_assert(static_cast<uint8_t>(lfs::core::internal::LazyPointwiseOpKind::AddTensor) == 4);
-static_assert(static_cast<uint8_t>(lfs::core::internal::LazyPointwiseOpKind::MulTensor) == 6);
-static_assert(static_cast<uint8_t>(lfs::core::internal::LazyPointwiseOpKind::Abs) == 10);
-static_assert(static_cast<uint8_t>(lfs::core::internal::LazyPointwiseOpKind::Round) == 24);
+static_assert(static_cast<uint8_t>(geosun::splat::core::internal::LazyPointwiseOpKind::AddScalar) == 0);
+static_assert(static_cast<uint8_t>(geosun::splat::core::internal::LazyPointwiseOpKind::AddTensor) == 4);
+static_assert(static_cast<uint8_t>(geosun::splat::core::internal::LazyPointwiseOpKind::MulTensor) == 6);
+static_assert(static_cast<uint8_t>(geosun::splat::core::internal::LazyPointwiseOpKind::Abs) == 10);
+static_assert(static_cast<uint8_t>(geosun::splat::core::internal::LazyPointwiseOpKind::Round) == 24);
 
-namespace lfs::core::tensor_ops {
+namespace geosun::splat::core::tensor_ops {
 
     namespace {
 
@@ -496,4 +496,4 @@ namespace lfs::core::tensor_ops {
         record_tensor_kernel_launch(1);
     }
 
-} // namespace lfs::core::tensor_ops
+} // namespace geosun::splat::core::tensor_ops

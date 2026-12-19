@@ -6,10 +6,10 @@
 #include <array>
 #include <optional>
 
-namespace lfs::core {
+namespace geosun::splat::core {
     class Camera;
 
     // An empty rotation leaves decoded camera-space normals in their original frame.
     LFS_CORE_API std::optional<std::array<float, 9>> normal_prior_rotation(
         const Camera& camera, bool world_space, const std::array<float, 9>& prior_world_rotation);
-} // namespace lfs::core
+} // namespace geosun::splat::core

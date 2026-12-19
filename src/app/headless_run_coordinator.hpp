@@ -22,7 +22,7 @@
 #include <windows.h>
 #endif
 
-namespace lfs::app {
+namespace geosun::splat::app {
 
     class HeadlessRunCoordinator {
     public:
@@ -191,4 +191,4 @@ namespace lfs::app {
         std::jthread monitor_;
     };
 
-} // namespace lfs::app
+} // namespace geosun::splat::app

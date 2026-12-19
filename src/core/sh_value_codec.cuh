@@ -11,7 +11,7 @@
 #include <cstdint>
 #include <cuda_runtime.h>
 
-namespace lfs::core::sh_value {
+namespace geosun::splat::core::sh_value {
 
     constexpr float kQMaxDevice = 65535.0f;
     constexpr float kInvQMaxDevice = 1.0f / 65535.0f;
@@ -60,4 +60,4 @@ namespace lfs::core::sh_value {
         return block * (n_cells * R) + cell * R + lane;
     }
 
-} // namespace lfs::core::sh_value
+} // namespace geosun::splat::core::sh_value

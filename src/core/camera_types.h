@@ -4,7 +4,7 @@
 
 #pragma once
 
-namespace lfs::core {
+namespace geosun::splat::core {
 
     enum class CameraModelType {
         PINHOLE = 0,
@@ -14,4 +14,4 @@ namespace lfs::core {
         THIN_PRISM_FISHEYE = 4
     };
 
-} // namespace lfs::core
+} // namespace geosun::splat::core

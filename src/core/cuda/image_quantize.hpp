@@ -6,10 +6,10 @@
 #include "core/export.hpp"
 #include "core/tensor.hpp"
 
-namespace lfs::core::cuda {
+namespace geosun::splat::core::cuda {
 
     /// Interleaved bytes [H, W, C] of a CUDA float image [C, H, W], each uint8(clamp(v, 0, 1) * 255 + 0.5),
     /// written in one pass so no float intermediate is allocated. Runs on the image's stream.
     LFS_CORE_API Tensor quantize_to_interleaved_bytes(const Tensor& image);
 
-} // namespace lfs::core::cuda
+} // namespace geosun::splat::core::cuda

@@ -16,7 +16,7 @@
 #include <numeric>
 #include <ranges>
 
-namespace lfs::core {
+namespace geosun::splat::core {
 
     namespace {
         template <typename T>
@@ -575,7 +575,7 @@ namespace lfs::core {
             // Assert's throw guarantee — enqueue_reset would otherwise drop an
             // unconsumed fault at the next op. Clamp/Wrap stay sync-free.
             if (device_fault_assert_path) {
-                lfs::core::device_fault_await_and_consume_or_throw(
+                geosun::splat::core::device_fault_await_and_consume_or_throw(
                     execution_stream, "tensor.masking.index_select.assert",
                     LFS_SOURCE_SITE_CURRENT());
             }
@@ -2630,4 +2630,4 @@ namespace lfs::core {
         return *this;
     }
 
-} // namespace lfs::core
+} // namespace geosun::splat::core

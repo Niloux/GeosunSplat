@@ -10,7 +10,7 @@
 #include <cstring>
 #include <string_view>
 
-namespace lfs::io::detail {
+namespace geosun::splat::io::detail {
 
     // Tinyply packs a requested group in header order, not request order.
     // Canonical headers need no data pass; reorder other scalar triples in place.
@@ -55,4 +55,4 @@ namespace lfs::io::detail {
         }
     }
 
-} // namespace lfs::io::detail
+} // namespace geosun::splat::io::detail

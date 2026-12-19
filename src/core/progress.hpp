@@ -5,7 +5,7 @@
 #include <stdexcept>
 #include <stop_token>
 #include <string>
-namespace lfs::core {
+namespace geosun::splat::core {
     struct OperationCancelled : std::runtime_error {
         OperationCancelled() : std::runtime_error("Operation cancelled") {}
     };
@@ -14,4 +14,4 @@ namespace lfs::core {
         if (stop.stop_requested() || (callback && !callback(value, stage)) || stop.stop_requested())
             throw OperationCancelled();
     }
-} // namespace lfs::core
+} // namespace geosun::splat::core

@@ -7,7 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace lfs::training::pruning {
+namespace geosun::splat::training::pruning {
 
     /**
      * Fused dead mask computation.
@@ -47,4 +47,4 @@ namespace lfs::training::pruning {
         size_t N,
         void* stream = nullptr);
 
-} // namespace lfs::training::pruning
+} // namespace geosun::splat::training::pruning

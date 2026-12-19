@@ -6,8 +6,8 @@
 #include "training/kernels/effective_rank_regularization.cuh"
 #include <cmath>
 #include <format>
-namespace lfs::training::losses {
-    lfs::Result<core::Tensor> EffectiveRankRegularization::forward(
+namespace geosun::splat::training::losses {
+    geosun::splat::Result<core::Tensor> EffectiveRankRegularization::forward(
         const core::Tensor& scales, core::Tensor& grad, const Params& params,
         const core::Tensor& active, const core::Tensor& frozen, size_t active_count) {
         try {
@@ -49,7 +49,7 @@ namespace lfs::training::losses {
             grad.set_stream(stream);
             return loss;
         } catch (const std::exception& e) {
-            return lfs::make_error({.code = lfs::ErrorCode::InvalidArgument, .domain = lfs::ErrorDomain::Training, .user_message = "POPSpa shape regularization failed.", .detail = e.what(), .detection = LFS_SOURCE_SITE_CURRENT()});
+            return geosun::splat::make_error({.code = geosun::splat::ErrorCode::InvalidArgument, .domain = geosun::splat::ErrorDomain::Training, .user_message = "POPSpa shape regularization failed.", .detail = e.what(), .detection = LFS_SOURCE_SITE_CURRENT()});
         }
     }
-} // namespace lfs::training::losses
+} // namespace geosun::splat::training::losses

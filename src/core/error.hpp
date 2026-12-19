@@ -5,7 +5,7 @@
 #if defined(__CUDACC__)
 #error "core/error.hpp is host-C++23-only and must never be parsed by nvcc. " \
        "CUDA translation units use core/error_codes.hpp (ErrorCode/ErrorDomain) " \
-       "and core/source_site.hpp instead; convert to lfs::Error only in an " \
+       "and core/source_site.hpp instead; convert to geosun::splat::Error only in an " \
        "adjacent host .cpp."
 #endif
 
@@ -38,7 +38,7 @@
 #include <variant>
 #include <vector>
 
-// lfs::Error / lfs::Result<T> — see .codex_tmp/error-architecture-analysis.md
+// geosun::splat::Error / geosun::splat::Result<T> — see .codex_tmp/error-architecture-analysis.md
 // Section 5.2 / 7.2 for the frozen design rationale. Summary of the load
 // bearing invariants enforced by error.cpp:
 //   * sizeof(Error) == sizeof(void*); a default Error is a null payload
@@ -52,7 +52,7 @@
 //     Both are best-effort — if the bounded cap is already full, or the COW
 //     clone allocation fails, the call is a no-op and returns the error
 //     unchanged rather than throwing.
-namespace lfs {
+namespace geosun::splat {
 
     // Frozen bounds (Section 7.2). Exceeding a bound silently drops the new
     // item and preserves everything already recorded; construction/context
@@ -322,7 +322,7 @@ namespace lfs {
     // as_expected()/into_expected() are the only bridge, and
     // from_legacy_expected() is the only generic string bridge.
     template <class T>
-    class [[nodiscard("handle or propagate lfs::Result")]] Result {
+    class [[nodiscard("handle or propagate geosun::splat::Result")]] Result {
     public:
         using value_type = T;
         using error_type = Error;
@@ -461,8 +461,8 @@ namespace lfs {
         static auto and_then_impl(Self&& self, F&& f) {
             using Ret = std::invoke_result_t<F, decltype(*std::forward<Self>(self).as_expected())>;
             static_assert(detail::result_like<Ret>,
-                          "Result<T>::and_then callback must return lfs::Result<U> or "
-                          "std::expected<U, lfs::Error>");
+                          "Result<T>::and_then callback must return geosun::splat::Result<U> or "
+                          "std::expected<U, geosun::splat::Error>");
             using U = typename detail::result_like_traits<std::remove_cvref_t<Ret>>::value_type;
             auto raw = std::forward<Self>(self).as_expected().and_then(
                 [&f](auto&& value) {
@@ -476,8 +476,8 @@ namespace lfs {
         static auto or_else_impl(Self&& self, F&& f) {
             using Ret = std::invoke_result_t<F, decltype(std::forward<Self>(self).error())>;
             static_assert(detail::result_like<Ret>,
-                          "Result<T>::or_else callback must return lfs::Result<T> or "
-                          "std::expected<T, lfs::Error>");
+                          "Result<T>::or_else callback must return geosun::splat::Result<T> or "
+                          "std::expected<T, geosun::splat::Error>");
             using U = typename detail::result_like_traits<std::remove_cvref_t<Ret>>::value_type;
             static_assert(std::same_as<U, T>,
                           "Result<T>::or_else callback must not change the success value type");
@@ -500,7 +500,7 @@ namespace lfs {
     // Result<T> there is no second, unambiguous constructor argument type to
     // overload against for "this is the success case."
     template <>
-    class [[nodiscard("handle or propagate lfs::Status")]] Result<void> {
+    class [[nodiscard("handle or propagate geosun::splat::Status")]] Result<void> {
     public:
         using value_type = void;
         using error_type = Error;
@@ -524,19 +524,19 @@ namespace lfs {
         [[nodiscard]] bool has_value() const noexcept { return !is_failure(); }
 
         void value() const {
-            LFS_ASSERT_MSG(has_value(), "lfs::Status::value() called on a failed Status");
+            LFS_ASSERT_MSG(has_value(), "geosun::splat::Status::value() called on a failed Status");
         }
 
         [[nodiscard]] Error& error() & {
-            LFS_ASSERT_MSG(!has_value(), "lfs::Status::error() called on a successful Status");
+            LFS_ASSERT_MSG(!has_value(), "geosun::splat::Status::error() called on a successful Status");
             return error_;
         }
         [[nodiscard]] const Error& error() const& {
-            LFS_ASSERT_MSG(!has_value(), "lfs::Status::error() called on a successful Status");
+            LFS_ASSERT_MSG(!has_value(), "geosun::splat::Status::error() called on a successful Status");
             return error_;
         }
         [[nodiscard]] Error&& error() && {
-            LFS_ASSERT_MSG(!has_value(), "lfs::Status::error() called on a successful Status");
+            LFS_ASSERT_MSG(!has_value(), "geosun::splat::Status::error() called on a successful Status");
             return std::move(error_);
         }
 
@@ -672,4 +672,4 @@ namespace lfs {
         DiagnosticRequested,
     };
 
-} // namespace lfs
+} // namespace geosun::splat

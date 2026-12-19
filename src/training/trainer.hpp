@@ -53,11 +53,11 @@
 #include <utility>
 #include <vector>
 
-namespace lfs::core {
+namespace geosun::splat::core {
     class Scene;
 }
 
-namespace lfs::training {
+namespace geosun::splat::training {
     class AdamOptimizer;
     struct TrainerBilateralGridTestAccess;
     struct TrainerHoldoutAppearanceTestAccess;
@@ -67,8 +67,8 @@ namespace lfs::training {
     // With --undistort: replaces each camera of `cameras` that is trained through pinhole views by its views.
     // `legacy_uids`, if given, receives for every view whose id changed the id earlier versions gave it
     // (largest scene uid + 1 + 6 * photograph uid + view), by which their checkpoints index per-camera state.
-    lfs::Status expand_camera_views(const lfs::core::Scene& scene,
-                                    std::vector<std::shared_ptr<lfs::core::Camera>>& cameras,
+    geosun::splat::Status expand_camera_views(const geosun::splat::core::Scene& scene,
+                                    std::vector<std::shared_ptr<geosun::splat::core::Camera>>& cameras,
                                     std::unordered_map<int, int>* legacy_uids = nullptr);
 
     struct PPISPViewportOverrides {
@@ -149,7 +149,7 @@ namespace lfs::training {
          * - Training model via getTrainingModel() (SplatData)
          * - Cameras via getAllCameras() (from CAMERA nodes)
          */
-        Trainer(lfs::core::Scene& scene);
+        Trainer(geosun::splat::core::Scene& scene);
 
         // Delete copy operations
         Trainer(const Trainer&) = delete;
@@ -164,16 +164,16 @@ namespace lfs::training {
         ~Trainer();
 
         // Initialize trainer - must be called before training
-        std::expected<void, std::string> initialize(const lfs::core::param::TrainingParameters& params);
+        std::expected<void, std::string> initialize(const geosun::splat::core::param::TrainingParameters& params);
 
         // Check if trainer is initialized
         bool isInitialized() const { return initialized_.load(); }
 
         // Main training method with stop token support
-        [[nodiscard]] lfs::Status train(std::stop_token stop_token = {});
+        [[nodiscard]] geosun::splat::Status train(std::stop_token stop_token = {});
 
         // Scores the model at the current iteration and writes the report; nothing is trained or saved.
-        [[nodiscard]] lfs::Status evaluate_current_model();
+        [[nodiscard]] geosun::splat::Status evaluate_current_model();
 
         // Control methods for GUI interaction
         void request_pause() { pause_requested_ = true; }
@@ -199,7 +199,7 @@ namespace lfs::training {
         int get_total_iterations() const;
         std::filesystem::path get_output_path() const { return getParams().dataset.output_path; }
         float get_current_loss() const { return current_loss_.load(); }
-        bool fillCameraLossColors(const std::vector<std::shared_ptr<const lfs::core::Camera>>& cameras,
+        bool fillCameraLossColors(const std::vector<std::shared_ptr<const geosun::splat::core::Camera>>& cameras,
                                   std::vector<std::array<float, 3>>& colors) const;
         [[nodiscard]] std::uint64_t cameraLossColorGeneration() const;
 
@@ -233,11 +233,11 @@ namespace lfs::training {
 
         cudaStream_t trainingStream() const { return training_stream_; }
 
-        lfs::core::param::TrainingParameters getParams() const {
+        geosun::splat::core::param::TrainingParameters getParams() const {
             std::lock_guard<std::mutex> lock(params_mutex_);
             return params_;
         }
-        void setParams(const lfs::core::param::TrainingParameters& params);
+        void setParams(const geosun::splat::core::param::TrainingParameters& params);
 
         // The viewer publishes the training crop box from the thread that owns the scene, so the
         // training thread never reads scene nodes while they are being edited. Without a
@@ -246,7 +246,7 @@ namespace lfs::training {
         // With crop_to_cropbox on, the training crop box that exports of the trained model are cropped to.
         [[nodiscard]] std::optional<TrainingCropBoxGeometry> export_cropbox() const;
         void set_lpips_weights_preparer(std::function<std::optional<core::nn::WeightFile>()> preparer);
-        void setSplatTensorAllocator(lfs::core::SplatTensorAllocator allocator) {
+        void setSplatTensorAllocator(geosun::splat::core::SplatTensorAllocator allocator) {
             splat_tensor_allocator_ = std::move(allocator);
         }
 
@@ -254,13 +254,13 @@ namespace lfs::training {
         void setOnPaused(std::function<void(int)> cb) { on_paused_ = std::move(cb); }
         void set_progress_callback(std::function<void(int, int)> cb) { progress_callback_ = std::move(cb); }
 
-        lfs::core::Scene* getScene() const { return scene_; }
-        std::shared_ptr<lfs::io::PipelinedImageLoader> getActiveImageLoader() const;
+        geosun::splat::core::Scene* getScene() const { return scene_; }
+        std::shared_ptr<geosun::splat::io::PipelinedImageLoader> getActiveImageLoader() const;
         // Builds the GPU image decoders in the background so the first training batch skips their setup.
         void prewarm_image_decoders();
         GTLoadConfigSnapshot getGTLoadConfigSnapshot() const;
         std::expected<CameraMetricsSnapshot, std::string> computeCameraMetrics(
-            lfs::core::Camera& camera,
+            geosun::splat::core::Camera& camera,
             bool include_ssim,
             CameraMetricsAppearanceConfig appearance);
 
@@ -269,7 +269,7 @@ namespace lfs::training {
         /// @param camera_uid camera UID (-1 for novel view)
         /// @param overrides user-controlled adjustments (exposure, vignette, WB, gamma)
         /// @return corrected image, or input if PPISP not enabled
-        lfs::core::Tensor applyPPISPForViewport(const lfs::core::Tensor& rgb, int camera_uid,
+        geosun::splat::core::Tensor applyPPISPForViewport(const geosun::splat::core::Tensor& rgb, int camera_uid,
                                                 const PPISPViewportOverrides& overrides = {}) const;
 
         /// Check if PPISP is enabled, initialized, and ready for rendering
@@ -294,9 +294,9 @@ namespace lfs::training {
         // The learned sky of --bg-mode skybox; null until a run uses that mode.
         const BackgroundSH* getSkybox() const { return skybox_.get(); }
         // Thread-safe host snapshot of the learned skybox coefficients for viewport rendering.
-        [[nodiscard]] std::shared_ptr<const lfs::core::SkyboxSHSnapshot> skybox_snapshot() const;
+        [[nodiscard]] std::shared_ptr<const geosun::splat::core::SkyboxSHSnapshot> skybox_snapshot() const;
         // Fresh snapshot captured directly from live skybox_ (caller must hold render/model locks and sync training stream).
-        [[nodiscard]] std::shared_ptr<const lfs::core::SkyboxSHSnapshot> capture_skybox_snapshot_locked() const;
+        [[nodiscard]] std::shared_ptr<const geosun::splat::core::SkyboxSHSnapshot> capture_skybox_snapshot_locked() const;
         PPISP* getPPISP() const { return ppisp_.get(); }
         std::unique_ptr<PPISP> takePPISP() { return std::move(ppisp_); }
 
@@ -308,7 +308,7 @@ namespace lfs::training {
             std::istream& source,
             std::uint64_t source_bytes,
             std::string_view source_name = "embedded CKPT",
-            lfs::core::SplatData* preloaded_model = nullptr);
+            geosun::splat::core::SplatData* preloaded_model = nullptr);
 
         // Orderly shutdown - GPU sync, wait for async saves, release resources. Idempotent.
         void shutdown();
@@ -357,15 +357,15 @@ namespace lfs::training {
         };
 
         // Returns the background color to use at a given iteration
-        lfs::core::Tensor& background_for_step(int iter);
+        geosun::splat::core::Tensor& background_for_step(int iter);
 
         // Returns the resized background image for the given camera dimensions
         // Returns empty tensor if no background image is set
-        lfs::core::Tensor get_background_image_for_camera(int width, int height);
+        geosun::splat::core::Tensor get_background_image_for_camera(int width, int height);
         void clearBackgroundImageCache();
-        lfs::core::Tensor get_edge_weight_map(int camera_uid,
-                                              const lfs::core::Tensor& gt_image,
-                                              const lfs::core::Tensor& photometric_mask);
+        geosun::splat::core::Tensor get_edge_weight_map(int camera_uid,
+                                              const geosun::splat::core::Tensor& gt_image,
+                                              const geosun::splat::core::Tensor& photometric_mask);
         void clearEdgeWeightCache();
         core::Tensor get_thin_structure_map(int camera_uid, const core::Tensor& image, float weight,
                                             const core::Tensor& photometric_mask = {});
@@ -381,92 +381,92 @@ namespace lfs::training {
         // a finished/stopped trainer can be resumed without reinitialization.
         void release_training_transient_state_at_boundary();
 
-        lfs::core::Tensor get_random_background_for_camera(int width, int height, int iteration, float power = 1.0f);
-        [[nodiscard]] float random_bg_power_for_camera(const lfs::core::Camera& camera,
-                                                       const lfs::core::Tensor& gt_image,
-                                                       const lfs::core::param::OptimizationParameters& opt);
+        geosun::splat::core::Tensor get_random_background_for_camera(int width, int height, int iteration, float power = 1.0f);
+        [[nodiscard]] float random_bg_power_for_camera(const geosun::splat::core::Camera& camera,
+                                                       const geosun::splat::core::Tensor& gt_image,
+                                                       const geosun::splat::core::param::OptimizationParameters& opt);
 
         BackgroundSH& ensure_skybox();
         void publish_skybox_snapshot();
         void clear_skybox_snapshot();
         // The photometric mask the loss of a Segment or SegmentAndIgnore view reads; empty for the other modes.
         [[nodiscard]] std::optional<BackgroundSHMask> skybox_segment_mask(
-            lfs::core::Camera& camera, const lfs::core::param::OptimizationParameters& opt);
+            geosun::splat::core::Camera& camera, const geosun::splat::core::param::OptimizationParameters& opt);
         // The learned sky behind `camera`. SegmentAndIgnore renders a unified physical skybox across
         // the entire frame, while legacy Segment blends kept pixels with a random background.
-        lfs::core::Tensor get_skybox_background_for_camera(
-            const lfs::core::Camera& camera, int iteration,
+        geosun::splat::core::Tensor get_skybox_background_for_camera(
+            const geosun::splat::core::Camera& camera, int iteration,
             const BackgroundSHMask* mask,
             float kept_bg_power = 1.0f);
 
         // Protected method for processing a single training step
         struct TrainStepContext;
-        [[nodiscard]] lfs::Result<StepDisposition> train_step(
+        [[nodiscard]] geosun::splat::Result<StepDisposition> train_step(
             int iter,
-            lfs::core::Camera* cam,
-            lfs::core::Tensor gt_image,
+            geosun::splat::core::Camera* cam,
+            geosun::splat::core::Tensor gt_image,
             std::stop_token stop_token = {});
 
-        [[nodiscard]] lfs::Result<void> execute_step_prepare_background(TrainStepContext& ctx);
+        [[nodiscard]] geosun::splat::Result<void> execute_step_prepare_background(TrainStepContext& ctx);
         void execute_step_prepare_regularization(TrainStepContext& ctx);
-        [[nodiscard]] lfs::Result<void> execute_step_render_tile(TrainStepContext& ctx);
+        [[nodiscard]] geosun::splat::Result<void> execute_step_render_tile(TrainStepContext& ctx);
         void execute_step_roi_and_wedges(TrainStepContext& ctx);
-        [[nodiscard]] lfs::core::Tensor prepare_step_target(
+        [[nodiscard]] geosun::splat::core::Tensor prepare_step_target(
             TrainStepContext& ctx,
-            const lfs::core::Tensor& rendered,
-            lfs::core::Tensor& mask,
+            const geosun::splat::core::Tensor& rendered,
+            geosun::splat::core::Tensor& mask,
             bool use_mask);
-        [[nodiscard]] lfs::Result<void> execute_step_normal_tile_loss_and_backward(TrainStepContext& ctx);
-        [[nodiscard]] lfs::Result<void> execute_step_regularize_and_commit(TrainStepContext& ctx);
+        [[nodiscard]] geosun::splat::Result<void> execute_step_normal_tile_loss_and_backward(TrainStepContext& ctx);
+        [[nodiscard]] geosun::splat::Result<void> execute_step_regularize_and_commit(TrainStepContext& ctx);
 
         [[nodiscard]] static RetryDecision classify_forward_retry(
-            const lfs::Error& forward_error, MutationStamp stamp, unsigned attempts) noexcept;
+            const geosun::splat::Error& forward_error, MutationStamp stamp, unsigned attempts) noexcept;
         [[nodiscard]] static StepOomRecovery classify_step_oom(
-            const lfs::Error& step_error, MutationStamp failed) noexcept;
-        [[nodiscard]] lfs::Status recover_from_oom(const lfs::Error& cause);
+            const geosun::splat::Error& step_error, MutationStamp failed) noexcept;
+        [[nodiscard]] geosun::splat::Status recover_from_oom(const geosun::splat::Error& cause);
         void post_backward_or_undo(int iter, RenderOutput& render_output, bool& refine_undone);
 
-        void setActiveImageLoader(std::shared_ptr<lfs::io::PipelinedImageLoader> loader);
+        void setActiveImageLoader(std::shared_ptr<geosun::splat::io::PipelinedImageLoader> loader);
         int get_regular_iterations() const;
-        lfs::core::param::OptimizationParameters get_runtime_optimization_params() const;
+        geosun::splat::core::param::OptimizationParameters get_runtime_optimization_params() const;
         void sync_strategy_optimization_params();
         std::expected<void, std::string> initialize_camera_loss_heatmap(
-            const std::vector<std::shared_ptr<lfs::core::Camera>>& cameras);
-        void update_camera_loss_heatmap(const lfs::core::Camera& camera,
-                                        const lfs::core::Tensor& image_loss);
+            const std::vector<std::shared_ptr<geosun::splat::core::Camera>>& cameras);
+        void update_camera_loss_heatmap(const geosun::splat::core::Camera& camera,
+                                        const geosun::splat::core::Tensor& image_loss);
         void maybe_publish_camera_loss_heatmap(int iter, bool force = false);
         void publish_camera_loss_heatmap_snapshot();
         // Read once per photograph when training is set up; a camera the map lacks reads its own.
-        [[nodiscard]] lfs::core::PhotoExif photograph_exif(const lfs::core::Camera& camera) const;
+        [[nodiscard]] geosun::splat::core::PhotoExif photograph_exif(const geosun::splat::core::Camera& camera) const;
 
         // The gradient residual on the raw render. It is added into the render gradient after the appearance
         // backward, so it needs no image-sized gradient of its own.
         struct RawGradientResidual {
-            lfs::core::Tensor raw;
-            lfs::core::Tensor target;
-            lfs::core::Tensor pixel_weight;
+            geosun::splat::core::Tensor raw;
+            geosun::splat::core::Tensor target;
+            geosun::splat::core::Tensor pixel_weight;
             float weight = 0.0f;
         };
 
         struct PhotometricLossResult {
-            lfs::core::Tensor loss;
-            lfs::core::Tensor grad_corrected;
-            std::optional<lfs::training::kernels::DecoupledRawGradient> raw_gradient;
+            geosun::splat::core::Tensor loss;
+            geosun::splat::core::Tensor grad_corrected;
+            std::optional<geosun::splat::training::kernels::DecoupledRawGradient> raw_gradient;
             std::optional<RawGradientResidual> raw_residual;
         };
 
         // MRNF trains with blur-tolerant SSIM (kernels::blur_tolerant_loss) at the blur sigma of the photo's size;
         // sets blur_sigma_ for this step, 0 = plain SSIM, and logs each photo size's sigma once.
-        void select_blur_tolerant_ssim(const lfs::core::param::OptimizationParameters& params,
-                                       const lfs::core::Tensor& gt_image);
+        void select_blur_tolerant_ssim(const geosun::splat::core::param::OptimizationParameters& params,
+                                       const geosun::splat::core::Tensor& gt_image);
 
         // Compute photometric loss AND gradient manually (no autograd)
         // Returns GPU tensors for loss and gradients (avoid sync!)
         std::expected<PhotometricLossResult, std::string> compute_photometric_loss_with_gradient(
-            const lfs::core::Tensor& corrected,
-            const lfs::core::Tensor& gt_image,
-            const lfs::core::param::OptimizationParameters& opt_params,
-            const lfs::core::Tensor& raw_rendered,
+            const geosun::splat::core::Tensor& corrected,
+            const geosun::splat::core::Tensor& gt_image,
+            const geosun::splat::core::param::OptimizationParameters& opt_params,
+            const geosun::splat::core::Tensor& raw_rendered,
             int iteration = 0, CalibrationCorrection* fit = nullptr,
             std::optional<float> frame_weight_sidecar = std::nullopt);
 
@@ -478,45 +478,45 @@ namespace lfs::training {
             float frame_weight = 1.0f);
 
         struct MaskLossResult {
-            lfs::core::Tensor loss;
-            lfs::core::Tensor grad_corrected;
-            std::optional<lfs::training::kernels::DecoupledRawGradient> raw_gradient;
+            geosun::splat::core::Tensor loss;
+            geosun::splat::core::Tensor grad_corrected;
+            std::optional<geosun::splat::training::kernels::DecoupledRawGradient> raw_gradient;
             std::optional<RawGradientResidual> raw_residual;
-            lfs::core::Tensor grad_alpha;
-            lfs::core::Tensor normal_pixel_weight;
+            geosun::splat::core::Tensor grad_alpha;
+            geosun::splat::core::Tensor normal_pixel_weight;
             // Already included in loss; retain it when replacing only the image terms for ROI reporting.
-            lfs::core::Tensor mask_regularization_loss;
+            geosun::splat::core::Tensor mask_regularization_loss;
         };
 
         // Masked photometric loss with optional alpha gradient
         std::expected<MaskLossResult, std::string> compute_photometric_loss_with_mask(
-            const lfs::core::Tensor& corrected,
-            const lfs::core::Tensor& gt_image,
-            const lfs::core::Tensor& mask,
-            const lfs::core::Tensor& roi_weight,
-            const lfs::core::Tensor& alpha,
-            const lfs::core::param::OptimizationParameters& opt_params,
-            const lfs::core::Tensor& raw_rendered,
-            const lfs::core::Tensor& structure_map = {},
+            const geosun::splat::core::Tensor& corrected,
+            const geosun::splat::core::Tensor& gt_image,
+            const geosun::splat::core::Tensor& mask,
+            const geosun::splat::core::Tensor& roi_weight,
+            const geosun::splat::core::Tensor& alpha,
+            const geosun::splat::core::param::OptimizationParameters& opt_params,
+            const geosun::splat::core::Tensor& raw_rendered,
+            const geosun::splat::core::Tensor& structure_map = {},
             int iteration = 0, CalibrationCorrection* fit = nullptr,
             std::optional<float> frame_weight_sidecar = std::nullopt,
-            const lfs::core::Tensor* opacity_roi_weight = nullptr);
+            const geosun::splat::core::Tensor* opacity_roi_weight = nullptr);
 
         // Refresh and validate masks exist for all cameras when mask mode is enabled
-        lfs::Status refresh_masks_from_dataset();
+        geosun::splat::Status refresh_masks_from_dataset();
         std::expected<void, std::string> validate_masks();
 
         // Returns GPU tensor for loss (avoid sync!)
-        std::expected<lfs::core::Tensor, std::string> compute_scale_reg_loss(
-            lfs::core::SplatData& splatData,
+        std::expected<geosun::splat::core::Tensor, std::string> compute_scale_reg_loss(
+            geosun::splat::core::SplatData& splatData,
             AdamOptimizer& optimizer,
-            const lfs::core::param::OptimizationParameters& opt_params);
+            const geosun::splat::core::param::OptimizationParameters& opt_params);
 
         // Returns GPU tensor for loss (avoid sync!)
-        std::expected<lfs::core::Tensor, std::string> compute_opacity_reg_loss(
-            lfs::core::SplatData& splatData,
+        std::expected<geosun::splat::core::Tensor, std::string> compute_opacity_reg_loss(
+            geosun::splat::core::SplatData& splatData,
             AdamOptimizer& optimizer,
-            const lfs::core::param::OptimizationParameters& opt_params);
+            const geosun::splat::core::param::OptimizationParameters& opt_params);
 
         // The crop box from the published snapshot or the scene.
         [[nodiscard]] std::optional<TrainingCropBoxGeometry> current_cropbox() const;
@@ -525,22 +525,22 @@ namespace lfs::training {
         // Adam steps of splats that this view does not see inside, in front of or behind the
         // crop box are scaled by cropbox_lr_scale.
         void install_cropbox_view_damping(
-            lfs::core::SplatData& model,
+            geosun::splat::core::SplatData& model,
             AdamOptimizer& optimizer,
-            const lfs::core::Camera& camera);
+            const geosun::splat::core::Camera& camera);
         // The photo's corner wedges at its training size, found on its first step at that size; null when it has none
         // or has alpha, which tells the scene itself.
-        const CornerWedges* corner_wedges_of(const lfs::core::Camera& camera, const lfs::core::Tensor& photo);
+        const CornerWedges* corner_wedges_of(const geosun::splat::core::Camera& camera, const geosun::splat::core::Tensor& photo);
         // Refine, sampling and keep scores of splats that no training camera sees inside, in
         // front of or behind the crop box are scaled by cropbox_lr_scale, and new splats are
         // split between the ROI and the rest by cropbox_growth_inside.
         void install_cropbox_score_damping(
-            lfs::core::SplatData& model,
+            geosun::splat::core::SplatData& model,
             AdamOptimizer& optimizer);
         // Removes the splats outside the training crop box (inside it when inverse).
-        [[nodiscard]] lfs::Status crop_to_training_cropbox();
+        [[nodiscard]] geosun::splat::Status crop_to_training_cropbox();
         // Whether the camera stands inside the crop box (host pose, no device read).
-        [[nodiscard]] bool cropbox_contains_camera(const lfs::core::Camera& camera) const;
+        [[nodiscard]] bool cropbox_contains_camera(const geosun::splat::core::Camera& camera) const;
         [[nodiscard]] bool morton_reorder_due(int iter) const;
         void maybe_morton_reorder(int iter, bool after_refine = false);
         [[nodiscard]] bool normal_supervision_active(int iter) const {
@@ -550,22 +550,22 @@ namespace lfs::training {
         // Cleanup method for re-initialization
         void cleanup();
 
-        lfs::Result<int> camera_slot_count() const;
+        geosun::splat::Result<int> camera_slot_count() const;
         // After a checkpoint load: per-camera state that indexes views by the ids of earlier versions is renamed
         // (PPISP) or restarted with a warning (bilateral grid).
         void adopt_legacy_view_uids();
-        lfs::Status initialize_calibration_correction();
+        geosun::splat::Status initialize_calibration_correction();
         std::expected<void, std::string> initialize_bilateral_grid();
         [[nodiscard]] int camera_light_slot_for(int camera_id) const;
         [[nodiscard]] int camera_veiling_glare_start_iter() const;
         void resolve_global_depth_bounds();
         std::expected<void, std::string> initialize_ppisp();
         std::expected<void, std::string> initialize_rolling_shutter(
-            const std::vector<std::shared_ptr<lfs::core::Camera>>& cameras);
+            const std::vector<std::shared_ptr<geosun::splat::core::Camera>>& cameras);
         void refresh_dc_max_rgb();
         struct HoldoutAppearanceCache;
         void reset_evaluation_appearance();
-        lfs::core::Tensor applyPPISPForEval(const lfs::core::Tensor& rgb, const lfs::core::Camera& cam,
+        geosun::splat::core::Tensor applyPPISPForEval(const geosun::splat::core::Tensor& rgb, const geosun::splat::core::Camera& cam,
                                             HoldoutAppearanceCache* cache = nullptr) const;
         // PPISP camera index of a view: its training frame's camera, else its own camera when PPISP knows it, else 0.
         [[nodiscard]] int ppisp_camera_index(int camera_uid, int camera_id) const;
@@ -574,7 +574,7 @@ namespace lfs::training {
         void log_and_save_model_health(const std::filesystem::path& out_path, int iteration, const char* stage_label) const;
         void evaluate_at(int iteration, std::stop_token stop_token = {});
         // With --pose-opt each held-out camera is refitted to the model first (RefittedCameraPoses).
-        EvalMetrics evaluate_model(int iteration, lfs::io::PipelinedImageLoader* image_loader,
+        EvalMetrics evaluate_model(int iteration, geosun::splat::io::PipelinedImageLoader* image_loader,
                                    std::function<bool()> on_view_boundary);
         bool service_evaluation_controls(int iteration, std::stop_token stop_token);
         [[nodiscard]] TrainingProgress::Phase get_progress_phase(int iter) const;
@@ -584,7 +584,7 @@ namespace lfs::training {
         [[nodiscard]] int completed_iteration_for_progress() const;
         void apply_pending_params_at_safe_point();
         void apply_param_side_effects(
-            const lfs::core::param::TrainingParameters& params,
+            const geosun::splat::core::param::TrainingParameters& params,
             bool background_image_path_changed);
 
         void updateGTLoadConfigSnapshot();
@@ -596,9 +596,9 @@ namespace lfs::training {
             // Colours are per photograph: the views of one share its entry, any other camera has its own.
             std::vector<std::size_t> slot_entry;
             std::unordered_map<int, std::size_t> photograph_to_entry;
-            lfs::core::Tensor latest_loss_gpu;
-            lfs::core::Tensor ema_loss_gpu;
-            lfs::core::Tensor ema_loss_stage_cpu;
+            geosun::splat::core::Tensor latest_loss_gpu;
+            geosun::splat::core::Tensor ema_loss_gpu;
+            geosun::splat::core::Tensor ema_loss_stage_cpu;
             std::vector<std::array<float, 3>> published_colors;
             std::vector<uint8_t> published_valid;
             std::uint64_t published_generation = 0;
@@ -616,29 +616,29 @@ namespace lfs::training {
         std::shared_ptr<CameraLossHeatmapState> getCameraLossHeatmap() const;
         void setCameraLossHeatmap(std::shared_ptr<CameraLossHeatmapState> heatmap);
         std::expected<void, std::string> ensureModelTensorAllocatorStorage(
-            lfs::core::SplatData& model,
+            geosun::splat::core::SplatData& model,
             std::string_view reason);
 
-        lfs::core::Scene* scene_ = nullptr;
+        geosun::splat::core::Scene* scene_ = nullptr;
         std::shared_ptr<CameraDataset> train_dataset_;
         std::shared_ptr<CameraDataset> val_dataset_;
-        std::unordered_map<int, lfs::core::PhotoExif> photograph_exif_;
-        std::shared_ptr<lfs::io::PipelinedImageLoader> active_image_loader_;
+        std::unordered_map<int, geosun::splat::core::PhotoExif> photograph_exif_;
+        std::shared_ptr<geosun::splat::io::PipelinedImageLoader> active_image_loader_;
         // Released once train() has built its loader, which then holds the decoders.
-        std::future<std::unique_ptr<lfs::io::ImageDecoderWarmup>> image_decoder_warmup_;
+        std::future<std::unique_ptr<geosun::splat::io::ImageDecoderWarmup>> image_decoder_warmup_;
         std::unique_ptr<IStrategy> strategy_;
         // Hot-loop reads use params_ without locking. Active updates therefore
         // coalesce here and are installed only by the worker at safe boundaries.
         mutable std::mutex params_mutex_;
-        lfs::core::param::TrainingParameters params_;
-        std::optional<lfs::core::param::TrainingParameters> pending_params_;
-        lfs::io::MaskDiscoveryCache mask_discovery_cache_;
-        lfs::core::SplatTensorAllocator splat_tensor_allocator_;
+        geosun::splat::core::param::TrainingParameters params_;
+        std::optional<geosun::splat::core::param::TrainingParameters> pending_params_;
+        geosun::splat::io::MaskDiscoveryCache mask_discovery_cache_;
+        geosun::splat::core::SplatTensorAllocator splat_tensor_allocator_;
 
-        lfs::core::Tensor background_{};
-        lfs::core::Tensor bg_image_base_{}; // Original background image [C, H, W]
+        geosun::splat::core::Tensor background_{};
+        geosun::splat::core::Tensor bg_image_base_{}; // Original background image [C, H, W]
         struct BackgroundImageCacheEntry {
-            lfs::core::Tensor tensor;
+            geosun::splat::core::Tensor tensor;
             size_t allocation_bytes = 0;
             uint64_t last_used = 0;
         };
@@ -647,18 +647,18 @@ namespace lfs::training {
         std::unordered_map<uint64_t, BackgroundImageCacheEntry> bg_image_cache_;
         size_t bg_image_cache_bytes_ = 0;
         uint64_t bg_image_cache_clock_ = 0;
-        lfs::core::Tensor random_bg_buffer_{}; // Reusable buffer for random background
-        lfs::core::Tensor sat_mask_buffer_{};  // Reusable [H, W] buffer for mutual saturation weight mask
+        geosun::splat::core::Tensor random_bg_buffer_{}; // Reusable buffer for random background
+        geosun::splat::core::Tensor sat_mask_buffer_{};  // Reusable [H, W] buffer for mutual saturation weight mask
         std::unordered_map<int, float> camera_mean_luma_; // Cached target mean Rec.709 luminance per camera uid
         // --bg-mode skybox: the learned sky and its reusable [3, H, W] renders for training and evaluation.
         std::unique_ptr<BackgroundSH> skybox_;
-        lfs::core::Tensor skybox_bg_buffer_{};
-        lfs::core::Tensor legacy_solid_mask_{};
+        geosun::splat::core::Tensor skybox_bg_buffer_{};
+        geosun::splat::core::Tensor legacy_solid_mask_{};
         bool mask_solid_band_authored_ = false;
-        lfs::core::Tensor eval_skybox_bg_buffer_{};
-        lfs::core::Tensor skybox_black_bg_{};
+        geosun::splat::core::Tensor eval_skybox_bg_buffer_{};
+        geosun::splat::core::Tensor skybox_black_bg_{};
         mutable std::mutex skybox_snapshot_mutex_;
-        std::shared_ptr<const lfs::core::SkyboxSHSnapshot> skybox_snapshot_;
+        std::shared_ptr<const geosun::splat::core::SkyboxSHSnapshot> skybox_snapshot_;
         std::uint64_t skybox_snapshot_revision_ = 0;
         std::unique_ptr<TrainingProgress> progress_;
         size_t train_dataset_size_ = 0;
@@ -666,9 +666,9 @@ namespace lfs::training {
 
         // Pre-loaded mask from pipelined dataloader (used in train_step)
         // Sidecars are not ring-backed; if that changes, carry their ring lease here too.
-        lfs::core::Tensor pipelined_mask_;
-        lfs::core::Tensor pipelined_depth_;
-        lfs::core::Tensor pipelined_normal_;
+        geosun::splat::core::Tensor pipelined_mask_;
+        geosun::splat::core::Tensor pipelined_depth_;
+        geosun::splat::core::Tensor pipelined_normal_;
         // Whether the pipelined depth and normals travelled at their own size, and the size their
         // request named, which the loss fits them to.
         int pipelined_prior_target_width_ = 0;
@@ -695,7 +695,7 @@ namespace lfs::training {
         mutable std::atomic<int> eval_ppisp_nearest_{0};
 
         // Persistent photometric loss (workspace reuse across iterations)
-        lfs::training::losses::PhotometricLoss photometric_loss_;
+        geosun::splat::training::losses::PhotometricLoss photometric_loss_;
         // Bound between a gsplat forward and its backward: scratch the loss reads only before the
         // backward, taken from the frame's phase slice. Empty otherwise.
         std::function<char*(size_t)> loss_step_scratch_;
@@ -759,7 +759,7 @@ namespace lfs::training {
         // The reported loss measures the image inside the crop box: its weight map (outside 0)
         // and the forward-only L1/D-SSIM over it, on loss readback iterations.
         core::Tensor roi_report_weight_map_;
-        lfs::training::kernels::MaskedL1SSIMValueWorkspace roi_report_loss_;
+        geosun::splat::training::kernels::MaskedL1SSIMValueWorkspace roi_report_loss_;
         kernels::GradientResidualWorkspace roi_report_residual_;
         losses::MaskPreprocessWorkspace roi_report_mask_;
         core::Tensor roi_report_structure_weight_;
@@ -771,23 +771,23 @@ namespace lfs::training {
         // Prior-world -> reconstruction-world rotation (row-major), identity
         // for camera-space priors.
         std::array<float, 9> normal_prior_world_rotation_{1.f, 0.f, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f, 1.f};
-        std::unordered_map<int, lfs::training::kernels::DepthAnchor> depth_anchors_;
+        std::unordered_map<int, geosun::splat::training::kernels::DepthAnchor> depth_anchors_;
         std::optional<LasPriorSidecar> las_prior_sidecar_;
         std::optional<std::uint64_t> depth_anchor_seed_;
         // View uid -> the uid earlier versions gave that view, for views whose uid changed.
         std::unordered_map<int, int> legacy_view_uids_;
         bool depth_anchor_fit_attempted_ = false;
-        lfs::training::kernels::DepthPriorType resolved_depth_prior_ =
-            lfs::training::kernels::DepthPriorType::Auto;
+        geosun::splat::training::kernels::DepthPriorType resolved_depth_prior_ =
+            geosun::splat::training::kernels::DepthPriorType::Auto;
 
         // Pre-allocated SSIM-map workspace for densification error maps.
-        lfs::training::kernels::SSIMMapWorkspace densification_ssim_workspace_;
+        geosun::splat::training::kernels::SSIMMapWorkspace densification_ssim_workspace_;
         // masked / decoupled / fused / pure-SSIM workspaces live in
         // photometric_loss_.arena() (mutually exclusive, single grow-only region).
 
         // Mask preprocess workspace: photometric weight / opacity penalty / alpha-consistent
         // (fused kernels; grow-only for allocation-free steady state when masks/ROI on).
-        lfs::training::losses::MaskPreprocessWorkspace mask_preprocess_workspace_;
+        geosun::splat::training::losses::MaskPreprocessWorkspace mask_preprocess_workspace_;
         PhotometricWeightsSidecar photometric_weights_;
         bool empty_ignore_mask_warned_ = false;
         // The ignore-mask warning reads a view's loss normalization through this pinned slot
@@ -842,9 +842,9 @@ namespace lfs::training {
         core::Tensor thin_structure_weight_buffer_;
 
         // Metrics evaluator - handles all evaluation logic
-        std::unique_ptr<lfs::training::MetricsEvaluator> evaluator_;
+        std::unique_ptr<geosun::splat::training::MetricsEvaluator> evaluator_;
         std::function<std::optional<core::nn::WeightFile>()> lpips_weights_preparer_;
-        std::optional<lfs::Error> deferred_evaluation_error_;
+        std::optional<geosun::splat::Error> deferred_evaluation_error_;
 
         // Single mutex that protects the model during training
         mutable std::shared_mutex render_mutex_;
@@ -951,19 +951,19 @@ namespace lfs::training {
             kLossSlotFloats = 15
         };
         struct LossBreakdownTensors {
-            lfs::core::Tensor photo;
-            lfs::core::Tensor mask_reg;
-            lfs::core::Tensor grad_res;
-            lfs::core::Tensor depth;
-            lfs::core::Tensor normal;
-            lfs::core::Tensor normal_cons;
-            lfs::core::Tensor color_var;
-            lfs::core::Tensor scale_reg;
-            lfs::core::Tensor erank_reg;
-            lfs::core::Tensor dc_reg;
-            lfs::core::Tensor opacity_reg;
-            lfs::core::Tensor tv_reg;
-            lfs::core::Tensor ppisp_reg;
+            geosun::splat::core::Tensor photo;
+            geosun::splat::core::Tensor mask_reg;
+            geosun::splat::core::Tensor grad_res;
+            geosun::splat::core::Tensor depth;
+            geosun::splat::core::Tensor normal;
+            geosun::splat::core::Tensor normal_cons;
+            geosun::splat::core::Tensor color_var;
+            geosun::splat::core::Tensor scale_reg;
+            geosun::splat::core::Tensor erank_reg;
+            geosun::splat::core::Tensor dc_reg;
+            geosun::splat::core::Tensor opacity_reg;
+            geosun::splat::core::Tensor tv_reg;
+            geosun::splat::core::Tensor ppisp_reg;
         };
         struct LossDiagWindow {
             int count = 0;
@@ -1002,19 +1002,19 @@ namespace lfs::training {
                                               const core::Tensor& region, const core::Tensor& structure_map,
                                               const core::param::OptimizationParameters& params, int iteration,
                                               const core::Tensor& mask_regularization_loss = {});
-        void submitLossReadback(const lfs::core::Tensor& total_loss, int iter,
-                                const lfs::core::Tensor& region_weight = {},
+        void submitLossReadback(const geosun::splat::core::Tensor& total_loss, int iter,
+                                const geosun::splat::core::Tensor& region_weight = {},
                                 const LossBreakdownTensors& breakdown = {});
         void flushLossDiagWindow(int iter, bool force);
         // Warns once when an ignore mask leaves a view no pixel. A zero host value means the
         // normalization is only on the device; it is then checked a step or more later.
-        void check_empty_ignore_mask(float host_value, const lfs::core::Tensor& device_value);
+        void check_empty_ignore_mask(float host_value, const geosun::splat::core::Tensor& device_value);
         // Waits for the last normalization copy and checks it, for the end of a run.
         void flush_empty_ignore_mask_check();
         std::expected<void, std::string> harvestLossReadbacks(bool drain);
 
         int invisible_iteration_streak_ = 0;
-        [[nodiscard]] std::optional<lfs::Error> check_invisible_iteration(int iter);
+        [[nodiscard]] std::optional<geosun::splat::Error> check_invisible_iteration(int iter);
 
         std::function<void()> on_iteration_start_;
         std::function<void(int)> on_paused_;
@@ -1049,23 +1049,23 @@ namespace lfs::training {
         using MutationStamp = Trainer::MutationStamp;
 
         [[nodiscard]] static RetryDecision classify_forward_retry(
-            const lfs::Error& forward_error,
+            const geosun::splat::Error& forward_error,
             const MutationStamp stamp,
             const unsigned attempts) noexcept {
             return Trainer::classify_forward_retry(forward_error, stamp, attempts);
         }
 
         [[nodiscard]] static StepOomRecovery classify_step_oom(
-            const lfs::Error& step_error,
+            const geosun::splat::Error& step_error,
             const MutationStamp failed) noexcept {
             return Trainer::classify_step_oom(step_error, failed);
         }
     };
 
     void write_splat_model_health(
-        const lfs::core::SplatData& model,
+        const geosun::splat::core::SplatData& model,
         const std::optional<TrainingCropBoxGeometry>& crop,
         const std::filesystem::path& out_path,
         int iteration,
         const char* stage_label);
-} // namespace lfs::training
+} // namespace geosun::splat::training

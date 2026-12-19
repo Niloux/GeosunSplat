@@ -40,7 +40,7 @@
 #endif
 #include <spdlog/spdlog.h>
 
-namespace lfs::core {
+namespace geosun::splat::core {
 
     std::string truncate_log_tail(const std::string_view text, const std::size_t max_bytes) {
         if (text.size() <= max_bytes)
@@ -56,7 +56,7 @@ namespace lfs::core {
     }
 
     namespace {
-        namespace fs = lfs::core::native_fs;
+        namespace fs = geosun::splat::core::native_fs;
 
         constexpr const char* ANSI_RESET = "\033[0m";
         constexpr const char* ANSI_PERF = "\033[95m";
@@ -952,7 +952,7 @@ namespace lfs::core {
           loc_(loc) {
         const bool log_enabled = Logger::get().is_enabled(level_);
         try {
-            diagnostics_scope_active_ = lfs::diagnostics::VramProfiler::instance().enabled();
+            diagnostics_scope_active_ = geosun::splat::diagnostics::VramProfiler::instance().enabled();
         } catch (...) {
             diagnostics_scope_active_ = false;
         }
@@ -965,7 +965,7 @@ namespace lfs::core {
         name_ = name;
         if (diagnostics_scope_active_) {
             try {
-                lfs::diagnostics::VramProfiler::instance().pushTimerScope(name_);
+                geosun::splat::diagnostics::VramProfiler::instance().pushTimerScope(name_);
             } catch (...) {
                 diagnostics_scope_active_ = false;
             }
@@ -985,7 +985,7 @@ namespace lfs::core {
         const auto ms = std::chrono::duration<double, std::milli>(duration).count();
         if (diagnostics_scope_active_) {
             try {
-                lfs::diagnostics::VramProfiler::instance().popTimerScope(ms);
+                geosun::splat::diagnostics::VramProfiler::instance().popTimerScope(ms);
             } catch (...) {
             }
         }
@@ -995,4 +995,4 @@ namespace lfs::core {
             Logger::get().log(level_, loc_, std::format("{} took {:.2f}ms", name_, ms));
     }
 
-} // namespace lfs::core
+} // namespace geosun::splat::core

@@ -9,7 +9,7 @@
 #include <cuda_runtime.h>
 #include <nvtx3/nvToolsExt.h>
 
-namespace lfs::core::cuda {
+namespace geosun::splat::core::cuda {
 
     namespace {
 
@@ -56,4 +56,4 @@ namespace lfs::core::cuda {
         return pixels;
     }
 
-} // namespace lfs::core::cuda
+} // namespace geosun::splat::core::cuda

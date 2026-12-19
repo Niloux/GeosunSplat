@@ -11,7 +11,7 @@
 #include <string>
 #include <string_view>
 
-namespace lfs::io {
+namespace geosun::splat::io {
 
     inline bool is_sog_license_member(std::string_view name) {
         if (name.find('/') != std::string_view::npos)
@@ -54,4 +54,4 @@ namespace lfs::io {
     Result<SplatData> load_sog(const std::filesystem::path& filepath,
                                std::optional<std::vector<uint8_t>>* license_bytes = nullptr);
 
-} // namespace lfs::io
+} // namespace geosun::splat::io

@@ -18,7 +18,7 @@
 #include <unistd.h>
 #endif
 
-namespace lfs::core {
+namespace geosun::splat::core {
 
 #ifdef _WIN32
     inline constexpr DWORD MAX_PATH_EXTENDED = 32768;
@@ -42,7 +42,7 @@ namespace lfs::core {
         }
 
         path.resize(size);
-        return lfs::core::native_fs::display_path(std::filesystem::path(path));
+        return geosun::splat::core::native_fs::display_path(std::filesystem::path(path));
 #else
         char path[PATH_MAX];
         const ssize_t count = readlink("/proc/self/exe", path, PATH_MAX - 1);
@@ -63,7 +63,7 @@ namespace lfs::core {
     inline std::filesystem::path getRuntimeDir(const std::filesystem::path& exe_dir = getExecutableDir()) {
 #ifdef _WIN32
         if (const auto runtime = exe_dir / "bin";
-            lfs::core::native_fs::is_regular_file(runtime / "bin.manifest")) {
+            geosun::splat::core::native_fs::is_regular_file(runtime / "bin.manifest")) {
             return runtime;
         }
 #endif
@@ -77,12 +77,12 @@ namespace lfs::core {
 
             // Production: exe in bin/, resources in ../share/GeosunSplat/
             if (const auto prod = exe_dir.parent_path() / "share" / "GeosunSplat";
-                lfs::core::native_fs::exists(prod)) {
+                geosun::splat::core::native_fs::exists(prod)) {
                 return prod;
             }
 
             // Development: resources/ alongside executable
-            if (const auto dev = exe_dir / "resources"; lfs::core::native_fs::exists(dev)) {
+            if (const auto dev = exe_dir / "resources"; geosun::splat::core::native_fs::exists(dev)) {
                 return dev;
             }
 
@@ -104,16 +104,16 @@ namespace lfs::core {
 
         // Production: exe in bin/, libs in ../lib/
         if (const auto prod = exe_dir.parent_path() / "lib";
-            lfs::core::native_fs::exists(prod)) {
+            geosun::splat::core::native_fs::exists(prod)) {
             return prod;
         }
 
         // Development: check for extensions relative to build dir
-        if (const auto dev = exe_dir / "lib"; lfs::core::native_fs::exists(dev)) {
+        if (const auto dev = exe_dir / "lib"; geosun::splat::core::native_fs::exists(dev)) {
             return dev;
         }
 
         return exe_dir;
     }
 
-} // namespace lfs::core
+} // namespace geosun::splat::core

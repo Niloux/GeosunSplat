@@ -14,7 +14,7 @@
 #include <cstdint>
 #include <cuda_fp16.h>
 
-namespace lfs::core::tensor_ops {
+namespace geosun::splat::core::tensor_ops {
 
     namespace {
         struct ieee_round_float_op {
@@ -276,4 +276,4 @@ namespace lfs::core::tensor_ops {
 #undef EXPORT_BINARY_BOOL
 #undef EXPORT_SCALAR_FLOAT
 
-} // namespace lfs::core::tensor_ops
+} // namespace geosun::splat::core::tensor_ops

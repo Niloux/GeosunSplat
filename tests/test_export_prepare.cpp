@@ -51,12 +51,12 @@ namespace {
         }
     };
 
-    lfs::core::SplatData make_synthetic_splat(
+    geosun::splat::core::SplatData make_synthetic_splat(
         const size_t n,
         const int max_sh_degree,
         const int active_sh_degree,
         const int sb_lobes,
-        const lfs::core::Device device = lfs::core::Device::CUDA) {
+        const geosun::splat::core::Device device = geosun::splat::core::Device::CUDA) {
 
         std::vector<float> means_v(n * 3, 0.0f);
         std::vector<float> sh0_v(n * 3, 0.25f);
@@ -75,7 +75,7 @@ namespace {
         const size_t rest_k = max_sh_degree > 0
                                   ? static_cast<size_t>((max_sh_degree + 1) * (max_sh_degree + 1) - 1)
                                   : 0;
-        lfs::core::Tensor shN_canon;
+        geosun::splat::core::Tensor shN_canon;
         if (rest_k > 0) {
             std::vector<float> shN_v(n * rest_k * 3, 0.0f);
             for (size_t i = 0; i < n; ++i) {
@@ -86,28 +86,28 @@ namespace {
                     shN_v[(i * rest_k + k) * 3 + 2] = val * 0.5f;
                 }
             }
-            shN_canon = lfs::core::Tensor::from_vector(
-                shN_v, lfs::core::TensorShape({n, rest_k, 3}), device);
+            shN_canon = geosun::splat::core::Tensor::from_vector(
+                shN_v, geosun::splat::core::TensorShape({n, rest_k, 3}), device);
         }
 
-        lfs::core::SplatData splat(
+        geosun::splat::core::SplatData splat(
             max_sh_degree,
-            lfs::core::Tensor::from_vector(means_v, lfs::core::TensorShape({n, 3}), device),
-            lfs::core::Tensor::from_vector(sh0_v, lfs::core::TensorShape({n, 1, 3}), device),
+            geosun::splat::core::Tensor::from_vector(means_v, geosun::splat::core::TensorShape({n, 3}), device),
+            geosun::splat::core::Tensor::from_vector(sh0_v, geosun::splat::core::TensorShape({n, 1, 3}), device),
             std::move(shN_canon),
-            lfs::core::Tensor::from_vector(scaling_v, lfs::core::TensorShape({n, 3}), device),
-            lfs::core::Tensor::from_vector(rotation_v, lfs::core::TensorShape({n, 4}), device),
-            lfs::core::Tensor::from_vector(opacity_v, lfs::core::TensorShape({n, 1}), device),
+            geosun::splat::core::Tensor::from_vector(scaling_v, geosun::splat::core::TensorShape({n, 3}), device),
+            geosun::splat::core::Tensor::from_vector(rotation_v, geosun::splat::core::TensorShape({n, 4}), device),
+            geosun::splat::core::Tensor::from_vector(opacity_v, geosun::splat::core::TensorShape({n, 1}), device),
             5.0f,
-            lfs::core::SplatData::ShNLayout::Canonical);
+            geosun::splat::core::SplatData::ShNLayout::Canonical);
         splat.set_active_sh_degree(std::clamp(active_sh_degree, 0, max_sh_degree));
 
         if (sb_lobes > 0) {
-            const size_t sb_cols = static_cast<size_t>(sb_lobes * lfs::core::SplatData::SB_PARAMS_PER_LOBE);
+            const size_t sb_cols = static_cast<size_t>(sb_lobes * geosun::splat::core::SplatData::SB_PARAMS_PER_LOBE);
             std::vector<float> sb_v(n * sb_cols, 0.0f);
             for (size_t i = 0; i < n; ++i) {
                 for (int l = 0; l < sb_lobes; ++l) {
-                    const size_t base = i * sb_cols + static_cast<size_t>(l * lfs::core::SplatData::SB_PARAMS_PER_LOBE);
+                    const size_t base = i * sb_cols + static_cast<size_t>(l * geosun::splat::core::SplatData::SB_PARAMS_PER_LOBE);
                     sb_v[base + 0] = 0.3f + 0.1f * static_cast<float>(l);
                     sb_v[base + 1] = 0.4f;
                     sb_v[base + 2] = 0.5f;
@@ -117,14 +117,14 @@ namespace {
                 }
             }
             splat.set_sb_params(
-                lfs::core::Tensor::from_vector(sb_v, lfs::core::TensorShape({n, sb_cols}), device),
+                geosun::splat::core::Tensor::from_vector(sb_v, geosun::splat::core::TensorShape({n, sb_cols}), device),
                 sb_lobes);
         }
         return splat;
     }
 
-    lfs::core::SkyboxSHSnapshot make_non_black_skybox() {
-        lfs::core::SkyboxSHSnapshot sky{};
+    geosun::splat::core::SkyboxSHSnapshot make_non_black_skybox() {
+        geosun::splat::core::SkyboxSHSnapshot sky{};
         sky.degree = 1;
         sky.coeffs[0] = 0.2f;
         sky.coeffs[1] = 0.4f;
@@ -134,7 +134,7 @@ namespace {
 
     TEST(ExportPrepareTest, ShExportLockedToSh0) {
         auto splat = make_synthetic_splat(32, /*max_sh=*/3, /*active_sh=*/2, /*sb_lobes=*/0);
-        const auto prep = lfs::core::prepare_splat_for_export(
+        const auto prep = geosun::splat::core::prepare_splat_for_export(
             splat, nullptr, {.include_sb = false, .include_background = false});
         EXPECT_EQ(prep.effective_sh_degree, 0);
         EXPECT_EQ(prep.splat.get_max_sh_degree(), 0);
@@ -145,13 +145,13 @@ namespace {
     TEST(ExportPrepareTest, SbRetainAndStrip) {
         auto splat = make_synthetic_splat(16, /*max_sh=*/2, /*active_sh=*/2, /*sb_lobes=*/2);
 
-        const auto kept = lfs::core::prepare_splat_for_export(
+        const auto kept = geosun::splat::core::prepare_splat_for_export(
             splat, nullptr, {.include_sb = true, .include_background = false});
         EXPECT_TRUE(kept.splat.has_spherical_beta());
         EXPECT_EQ(kept.exported_sb_lobes, 2);
         EXPECT_EQ(kept.splat.get_sb_lobes(), 2);
 
-        const auto stripped = lfs::core::prepare_splat_for_export(
+        const auto stripped = geosun::splat::core::prepare_splat_for_export(
             splat, nullptr, {.include_sb = false, .include_background = false});
         EXPECT_FALSE(stripped.splat.has_spherical_beta());
         EXPECT_EQ(stripped.exported_sb_lobes, 0);
@@ -163,12 +163,12 @@ namespace {
         auto splat = make_synthetic_splat(kFgRows, /*max_sh=*/2, /*active_sh=*/2, /*sb_lobes=*/2);
         const auto sky = make_non_black_skybox();
 
-        lfs::core::SkyboxShellOptions shell_opts;
+        geosun::splat::core::SkyboxShellOptions shell_opts;
         shell_opts.subdivisions = 2; // small deterministic shell for fast tests
 
         // Background disabled
         {
-            const auto no_bg = lfs::core::prepare_splat_for_export(
+            const auto no_bg = geosun::splat::core::prepare_splat_for_export(
                 splat, &sky, {.include_sb = true, .include_background = false}, shell_opts);
             EXPECT_FALSE(no_bg.merged_background);
             EXPECT_EQ(no_bg.foreground_count, kFgRows);
@@ -178,13 +178,13 @@ namespace {
 
         // Black skybox produces no background merge even when requested
         {
-            lfs::core::SkyboxSHSnapshot black_sky{};
+            geosun::splat::core::SkyboxSHSnapshot black_sky{};
             constexpr float kBlackDc = -0.5f / 0.28209479177387814f;
             black_sky.degree = 0;
             black_sky.coeffs[0] = kBlackDc;
             black_sky.coeffs[1] = kBlackDc;
             black_sky.coeffs[2] = kBlackDc;
-            const auto black_res = lfs::core::prepare_splat_for_export(
+            const auto black_res = geosun::splat::core::prepare_splat_for_export(
                 splat, &black_sky, {.include_sb = true, .include_background = true}, shell_opts);
             EXPECT_FALSE(black_res.merged_background);
             EXPECT_EQ(black_res.splat.size(), kFgRows);
@@ -192,7 +192,7 @@ namespace {
 
         // Merged with SB retained: foreground SB preserved, background SB silenced (-10 in RGB, 0 in dir/beta)
         {
-            const auto merged = lfs::core::prepare_splat_for_export(
+            const auto merged = geosun::splat::core::prepare_splat_for_export(
                 splat, &sky, {.include_sb = true, .include_background = true}, shell_opts);
             EXPECT_TRUE(merged.merged_background);
             EXPECT_EQ(merged.foreground_count, kFgRows);
@@ -204,7 +204,7 @@ namespace {
 
             const auto sb_cpu = merged.splat.sb_params_raw().cpu().contiguous();
             const float* sb_ptr = sb_cpu.ptr<float>();
-            const size_t sb_cols = 2 * lfs::core::SplatData::SB_PARAMS_PER_LOBE;
+            const size_t sb_cols = 2 * geosun::splat::core::SplatData::SB_PARAMS_PER_LOBE;
 
             // Foreground row 0 retains positive color values
             EXPECT_NEAR(sb_ptr[0], 0.3f, 1e-5f);
@@ -226,7 +226,7 @@ namespace {
 
         // Merged with SB stripped
         {
-            const auto merged_no_sb = lfs::core::prepare_splat_for_export(
+            const auto merged_no_sb = geosun::splat::core::prepare_splat_for_export(
                 splat, &sky, {.include_sb = false, .include_background = true}, shell_opts);
             EXPECT_TRUE(merged_no_sb.merged_background);
             EXPECT_FALSE(merged_no_sb.splat.has_spherical_beta());
@@ -239,24 +239,24 @@ namespace {
         auto splat = make_synthetic_splat(128, /*max_sh=*/3, /*active_sh=*/3, /*sb_lobes=*/2);
         const auto sky = make_non_black_skybox();
 
-        lfs::core::SkyboxShellOptions shell_opts;
+        geosun::splat::core::SkyboxShellOptions shell_opts;
         shell_opts.subdivisions = 2;
 
-        auto loader = lfs::io::Loader::create();
+        auto loader = geosun::splat::io::Loader::create();
         ASSERT_TRUE(loader != nullptr);
 
         // PLY round-trip: SH=0 (locked on export), SB=2, merged background
         {
-            const auto prep = lfs::core::prepare_splat_for_export(
+            const auto prep = geosun::splat::core::prepare_splat_for_export(
                 splat, &sky, {.include_sb = true, .include_background = true}, shell_opts);
             const fs::path ply_path = tmp.path / "merged_sh0_sb2.ply";
-            const auto save_res = lfs::io::save_ply(prep.splat, {.output_path = ply_path, .binary = true});
+            const auto save_res = geosun::splat::io::save_ply(prep.splat, {.output_path = ply_path, .binary = true});
             ASSERT_TRUE(save_res.has_value()) << save_res.error().format();
 
             const auto load_res = loader->load(ply_path);
             ASSERT_TRUE(load_res.has_value()) << load_res.error().format();
-            ASSERT_TRUE(std::holds_alternative<std::shared_ptr<lfs::core::SplatData>>(load_res->data));
-            const auto& loaded = *std::get<std::shared_ptr<lfs::core::SplatData>>(load_res->data);
+            ASSERT_TRUE(std::holds_alternative<std::shared_ptr<geosun::splat::core::SplatData>>(load_res->data));
+            const auto& loaded = *std::get<std::shared_ptr<geosun::splat::core::SplatData>>(load_res->data);
             EXPECT_EQ(loaded.size(), prep.splat.size());
             EXPECT_EQ(loaded.get_max_sh_degree(), 0);
             EXPECT_TRUE(loaded.has_spherical_beta());
@@ -265,17 +265,17 @@ namespace {
 
         // SOG round-trip: SH=0 (locked on export), SB stripped (SOG v2), merged background
         {
-            const auto prep = lfs::core::prepare_splat_for_export(
+            const auto prep = geosun::splat::core::prepare_splat_for_export(
                 splat, &sky, {.include_sb = false, .include_background = true}, shell_opts);
             const fs::path sog_path = tmp.path / "merged_sh0.sog";
-            const auto save_res = lfs::io::save_sog(
+            const auto save_res = geosun::splat::io::save_sog(
                 prep.splat, {.output_path = sog_path, .kmeans_iterations = 4, .use_gpu = true});
             ASSERT_TRUE(save_res.has_value()) << save_res.error().format();
 
             const auto load_res = loader->load(sog_path);
             ASSERT_TRUE(load_res.has_value()) << load_res.error().format();
-            ASSERT_TRUE(std::holds_alternative<std::shared_ptr<lfs::core::SplatData>>(load_res->data));
-            const auto& loaded = *std::get<std::shared_ptr<lfs::core::SplatData>>(load_res->data);
+            ASSERT_TRUE(std::holds_alternative<std::shared_ptr<geosun::splat::core::SplatData>>(load_res->data));
+            const auto& loaded = *std::get<std::shared_ptr<geosun::splat::core::SplatData>>(load_res->data);
             EXPECT_EQ(loaded.size(), prep.splat.size());
             EXPECT_EQ(loaded.get_max_sh_degree(), 0);
             EXPECT_FALSE(loaded.has_spherical_beta());
@@ -304,23 +304,23 @@ namespace {
             rotation_v[i * 4 + 0] = 1.0f;
         }
 
-        lfs::core::SplatData splat(
+        geosun::splat::core::SplatData splat(
             0,
-            lfs::core::Tensor::from_vector(means_v, lfs::core::TensorShape({kFg, 3}), lfs::core::Device::CUDA),
-            lfs::core::Tensor::from_vector(sh0_v, lfs::core::TensorShape({kFg, 1, 3}), lfs::core::Device::CUDA),
-            lfs::core::Tensor::empty({kFg, 0, 3}, lfs::core::Device::CUDA),
-            lfs::core::Tensor::from_vector(scaling_v, lfs::core::TensorShape({kFg, 3}), lfs::core::Device::CUDA),
-            lfs::core::Tensor::from_vector(rotation_v, lfs::core::TensorShape({kFg, 4}), lfs::core::Device::CUDA),
-            lfs::core::Tensor::from_vector(opacity_v, lfs::core::TensorShape({kFg, 1}), lfs::core::Device::CUDA),
+            geosun::splat::core::Tensor::from_vector(means_v, geosun::splat::core::TensorShape({kFg, 3}), geosun::splat::core::Device::CUDA),
+            geosun::splat::core::Tensor::from_vector(sh0_v, geosun::splat::core::TensorShape({kFg, 1, 3}), geosun::splat::core::Device::CUDA),
+            geosun::splat::core::Tensor::empty({kFg, 0, 3}, geosun::splat::core::Device::CUDA),
+            geosun::splat::core::Tensor::from_vector(scaling_v, geosun::splat::core::TensorShape({kFg, 3}), geosun::splat::core::Device::CUDA),
+            geosun::splat::core::Tensor::from_vector(rotation_v, geosun::splat::core::TensorShape({kFg, 4}), geosun::splat::core::Device::CUDA),
+            geosun::splat::core::Tensor::from_vector(opacity_v, geosun::splat::core::TensorShape({kFg, 1}), geosun::splat::core::Device::CUDA),
             20.0f,
-            lfs::core::SplatData::ShNLayout::Canonical);
+            geosun::splat::core::SplatData::ShNLayout::Canonical);
 
         auto sky = make_non_black_skybox();
         sky.up_axis = {0.0f, 0.0f, 1.0f};
-        lfs::core::SkyboxShellOptions default_shell;
+        geosun::splat::core::SkyboxShellOptions default_shell;
         default_shell.subdivisions = 3;
 
-        const auto shell_only = lfs::core::build_skybox_shell_splat_data(sky, &splat, default_shell);
+        const auto shell_only = geosun::splat::core::build_skybox_shell_splat_data(sky, &splat, default_shell);
         ASSERT_TRUE(shell_only != nullptr);
         const auto shell_means = shell_only->means().cpu().contiguous();
         const float* sm_ptr = shell_means.ptr<float>();
@@ -341,18 +341,18 @@ namespace {
         EXPECT_GT(min_r, 270.0);
         EXPECT_LT(max_r, 330.0);
 
-        const auto prep = lfs::core::prepare_splat_for_export(
+        const auto prep = geosun::splat::core::prepare_splat_for_export(
             splat, &sky, {.include_sb = false, .include_background = true}, default_shell);
         const fs::path sog_path = tmp.path / "tail_sky.sog";
-        ASSERT_TRUE(lfs::io::save_sog(
+        ASSERT_TRUE(geosun::splat::io::save_sog(
                         prep.splat, {.output_path = sog_path, .kmeans_iterations = 10, .use_gpu = true})
                         .has_value());
 
-        auto loader = lfs::io::Loader::create();
+        auto loader = geosun::splat::io::Loader::create();
         ASSERT_TRUE(loader != nullptr);
         const auto load_res = loader->load(sog_path);
         ASSERT_TRUE(load_res.has_value()) << load_res.error().format();
-        const auto& loaded = *std::get<std::shared_ptr<lfs::core::SplatData>>(load_res->data);
+        const auto& loaded = *std::get<std::shared_ptr<geosun::splat::core::SplatData>>(load_res->data);
         const auto orig_sc = prep.splat.scaling_raw().cpu().contiguous();
         const auto load_sc = loaded.scaling_raw().cpu().contiguous();
         const float* o_ptr = orig_sc.ptr<float>();
@@ -421,27 +421,27 @@ namespace {
             }
         }
 
-        lfs::core::SplatData splat(
+        geosun::splat::core::SplatData splat(
             0,
-            lfs::core::Tensor::from_vector(means_v, lfs::core::TensorShape({kN, 3}), lfs::core::Device::CUDA),
-            lfs::core::Tensor::from_vector(sh0_v, lfs::core::TensorShape({kN, 1, 3}), lfs::core::Device::CUDA),
-            lfs::core::Tensor::empty({kN, 0, 3}, lfs::core::Device::CUDA),
-            lfs::core::Tensor::from_vector(scaling_v, lfs::core::TensorShape({kN, 3}), lfs::core::Device::CUDA),
-            lfs::core::Tensor::from_vector(rotation_v, lfs::core::TensorShape({kN, 4}), lfs::core::Device::CUDA),
-            lfs::core::Tensor::from_vector(opacity_v, lfs::core::TensorShape({kN, 1}), lfs::core::Device::CUDA),
+            geosun::splat::core::Tensor::from_vector(means_v, geosun::splat::core::TensorShape({kN, 3}), geosun::splat::core::Device::CUDA),
+            geosun::splat::core::Tensor::from_vector(sh0_v, geosun::splat::core::TensorShape({kN, 1, 3}), geosun::splat::core::Device::CUDA),
+            geosun::splat::core::Tensor::empty({kN, 0, 3}, geosun::splat::core::Device::CUDA),
+            geosun::splat::core::Tensor::from_vector(scaling_v, geosun::splat::core::TensorShape({kN, 3}), geosun::splat::core::Device::CUDA),
+            geosun::splat::core::Tensor::from_vector(rotation_v, geosun::splat::core::TensorShape({kN, 4}), geosun::splat::core::Device::CUDA),
+            geosun::splat::core::Tensor::from_vector(opacity_v, geosun::splat::core::TensorShape({kN, 1}), geosun::splat::core::Device::CUDA),
             20.0f,
-            lfs::core::SplatData::ShNLayout::Canonical);
+            geosun::splat::core::SplatData::ShNLayout::Canonical);
 
         const fs::path sog_path = tmp.path / "rounded.sog";
-        ASSERT_TRUE(lfs::io::save_sog(
+        ASSERT_TRUE(geosun::splat::io::save_sog(
                         splat, {.output_path = sog_path, .kmeans_iterations = 5, .use_gpu = false})
                         .has_value());
 
-        auto loader = lfs::io::Loader::create();
+        auto loader = geosun::splat::io::Loader::create();
         ASSERT_TRUE(loader != nullptr);
         const auto load_res = loader->load(sog_path);
         ASSERT_TRUE(load_res.has_value()) << load_res.error().format();
-        const auto& loaded = *std::get<std::shared_ptr<lfs::core::SplatData>>(load_res->data);
+        const auto& loaded = *std::get<std::shared_ptr<geosun::splat::core::SplatData>>(load_res->data);
         ASSERT_EQ(loaded.size(), kN);
         const auto load_means = loaded.means().cpu().contiguous();
         const float* lm = load_means.ptr<float>();
@@ -476,53 +476,53 @@ namespace {
         struct LoggerScope {
             bool initialized_here = false;
             explicit LoggerScope(const fs::path& log_dir) {
-                if (!lfs::core::Logger::get().is_ready()) {
-                    lfs::core::Logger::get().init(
-                        lfs::core::LogLevel::Info, "", "", false, lfs::core::path_to_utf8(log_dir));
+                if (!geosun::splat::core::Logger::get().is_ready()) {
+                    geosun::splat::core::Logger::get().init(
+                        geosun::splat::core::LogLevel::Info, "", "", false, geosun::splat::core::path_to_utf8(log_dir));
                     initialized_here = true;
                 }
             }
             ~LoggerScope() {
                 if (initialized_here) {
-                    lfs::core::Logger::get().reset_for_testing();
+                    geosun::splat::core::Logger::get().reset_for_testing();
                 }
             }
         } logger_scope(tmp.path);
-        ASSERT_TRUE(lfs::core::Logger::get().is_ready());
+        ASSERT_TRUE(geosun::splat::core::Logger::get().is_ready());
 
         constexpr size_t kRows = 180000;
         auto splat = make_synthetic_splat(kRows, /*max_sh=*/0, /*active_sh=*/0, /*sb_lobes=*/0);
         const fs::path input_ply = tmp.path / "input.ply";
-        const auto init_save = lfs::io::save_ply(splat, {.output_path = input_ply, .binary = true});
+        const auto init_save = geosun::splat::io::save_ply(splat, {.output_path = input_ply, .binary = true});
         ASSERT_TRUE(init_save.has_value()) << init_save.error().format();
 
-        lfs::app::TrainingSession session;
+        geosun::splat::app::TrainingSession session;
         std::string err;
         ASSERT_TRUE(session.loadStandaloneFile(input_ply, err)) << err;
         ASSERT_NE(session.standaloneSplatPtr(), nullptr);
 
         std::vector<bool> delete_flags(kRows, false);
         delete_flags[0] = true;
-        const auto del_mask = lfs::core::Tensor::from_vector(
-            delete_flags, lfs::core::TensorShape({kRows}), lfs::core::Device::CUDA);
+        const auto del_mask = geosun::splat::core::Tensor::from_vector(
+            delete_flags, geosun::splat::core::TensorShape({kRows}), geosun::splat::core::Device::CUDA);
         session.standaloneSplatPtr()->soft_delete(del_mask);
 
         struct TrainingActiveScope {
-            bool prev = lfs::core::SizeBucketedPool::instance().is_training_active();
-            TrainingActiveScope() { lfs::core::SizeBucketedPool::instance().set_training_active(true); }
-            ~TrainingActiveScope() { lfs::core::SizeBucketedPool::instance().set_training_active(prev); }
+            bool prev = geosun::splat::core::SizeBucketedPool::instance().is_training_active();
+            TrainingActiveScope() { geosun::splat::core::SizeBucketedPool::instance().set_training_active(true); }
+            ~TrainingActiveScope() { geosun::splat::core::SizeBucketedPool::instance().set_training_active(prev); }
         } training_active_scope;
 
         std::mutex log_mutex;
         std::vector<std::string> bad_logs;
         bool saw_export_info = false;
-        const auto log_token = lfs::core::Logger::get().add_log_handler(
-            [&](const lfs::core::LogLevel level, const lfs::core::SourceSite&, const std::string_view msg) {
+        const auto log_token = geosun::splat::core::Logger::get().add_log_handler(
+            [&](const geosun::splat::core::LogLevel level, const geosun::splat::core::SourceSite&, const std::string_view msg) {
                 if (msg.find("已导出 PLY") != std::string_view::npos) {
                     std::lock_guard<std::mutex> lk(log_mutex);
                     saw_export_info = true;
                 }
-                if (level < lfs::core::LogLevel::Warn) {
+                if (level < geosun::splat::core::LogLevel::Warn) {
                     return;
                 }
                 if (msg.find("skipping stream bridge") != std::string_view::npos ||
@@ -533,16 +533,16 @@ namespace {
                 }
             });
         struct LogHandlerScope {
-            lfs::core::LogHandlerToken token;
-            ~LogHandlerScope() { lfs::core::Logger::get().remove_log_handler(token); }
+            geosun::splat::core::LogHandlerToken token;
+            ~LogHandlerScope() { geosun::splat::core::Logger::get().remove_log_handler(token); }
         } log_scope{log_token};
 
         (void)cudaGetLastError();
 
         const fs::path exported_ply = tmp.path / "exported.ply";
         ASSERT_TRUE(session.startExport(
-            lfs::app::ExportRequest{
-                .format = lfs::core::param::OutputFormat::PLY,
+            geosun::splat::app::ExportRequest{
+                .format = geosun::splat::core::param::OutputFormat::PLY,
                 .path = exported_ply,
                 .options = {.include_sb = false, .include_background = false},
             },
@@ -559,7 +559,7 @@ namespace {
         EXPECT_FALSE(status.last_error) << status.last_message;
 
         session.shutdown();
-        lfs::core::SizeBucketedPool::instance().trim_cache();
+        geosun::splat::core::SizeBucketedPool::instance().trim_cache();
 
         EXPECT_EQ(cudaGetLastError(), cudaSuccess);
         EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
@@ -577,12 +577,12 @@ namespace {
         }
 
         ASSERT_TRUE(fs::exists(exported_ply));
-        auto loader = lfs::io::Loader::create();
+        auto loader = geosun::splat::io::Loader::create();
         ASSERT_TRUE(loader != nullptr);
         const auto reload_res = loader->load(exported_ply);
         ASSERT_TRUE(reload_res.has_value()) << reload_res.error().format();
-        ASSERT_TRUE(std::holds_alternative<std::shared_ptr<lfs::core::SplatData>>(reload_res->data));
-        const auto& reloaded = *std::get<std::shared_ptr<lfs::core::SplatData>>(reload_res->data);
+        ASSERT_TRUE(std::holds_alternative<std::shared_ptr<geosun::splat::core::SplatData>>(reload_res->data));
+        const auto& reloaded = *std::get<std::shared_ptr<geosun::splat::core::SplatData>>(reload_res->data);
         EXPECT_EQ(reloaded.size(), kRows - 1);
     }
 
@@ -650,50 +650,50 @@ namespace {
             write_f(0.0f);
         }
 
-        auto loader = lfs::io::Loader::create();
+        auto loader = geosun::splat::io::Loader::create();
         ASSERT_TRUE(loader != nullptr);
         const auto load_res = loader->load(ply_path);
         ASSERT_TRUE(load_res.has_value()) << load_res.error().format();
-        ASSERT_TRUE(std::holds_alternative<std::shared_ptr<lfs::core::SplatData>>(load_res->data));
-        auto splat_sh3 = std::get<std::shared_ptr<lfs::core::SplatData>>(load_res->data);
+        ASSERT_TRUE(std::holds_alternative<std::shared_ptr<geosun::splat::core::SplatData>>(load_res->data));
+        auto splat_sh3 = std::get<std::shared_ptr<geosun::splat::core::SplatData>>(load_res->data);
         ASSERT_NE(splat_sh3, nullptr);
         EXPECT_EQ(splat_sh3->size(), 1u);
         EXPECT_EQ(splat_sh3->get_max_sh_degree(), 3);
         EXPECT_EQ(splat_sh3->get_active_sh_degree(), 3);
         ASSERT_TRUE(splat_sh3->shN().is_valid());
 
-        lfs::core::SplatData splat_sh0(
+        geosun::splat::core::SplatData splat_sh0(
             0,
             splat_sh3->means().clone(),
             splat_sh3->sh0().clone(),
-            lfs::core::Tensor{},
+            geosun::splat::core::Tensor{},
             splat_sh3->scaling_raw().clone(),
             splat_sh3->rotation_raw().clone(),
             splat_sh3->opacity_raw().clone(),
             splat_sh3->get_scene_scale(),
-            lfs::core::SplatData::ShNLayout::Canonical);
+            geosun::splat::core::SplatData::ShNLayout::Canonical);
 
         constexpr int kSize = 64;
-        lfs::core::Camera cam(
-            lfs::core::Tensor::eye(3, lfs::core::Device::CPU),
-            lfs::core::Tensor::zeros({3}, lfs::core::Device::CPU),
+        geosun::splat::core::Camera cam(
+            geosun::splat::core::Tensor::eye(3, geosun::splat::core::Device::CPU),
+            geosun::splat::core::Tensor::zeros({3}, geosun::splat::core::Device::CPU),
             64.0f, 64.0f, 32.0f, 32.0f,
-            lfs::core::Tensor{}, lfs::core::Tensor{},
-            lfs::core::CameraModelType::PINHOLE,
+            geosun::splat::core::Tensor{}, geosun::splat::core::Tensor{},
+            geosun::splat::core::CameraModelType::PINHOLE,
             "viewer_sh3.png",
             fs::path{"viewer_sh3.png"},
             fs::path{},
             kSize, kSize, 0, 0);
-        auto bg = lfs::core::Tensor::zeros({3}, lfs::core::Device::CUDA);
+        auto bg = geosun::splat::core::Tensor::zeros({3}, geosun::splat::core::Device::CUDA);
 
-        const auto out_sh3 = lfs::training::gsplat_rasterize(
-            cam, *splat_sh3, bg, 1.0f, false, lfs::training::GsplatRenderMode::RGB, true);
+        const auto out_sh3 = geosun::splat::training::gsplat_rasterize(
+            cam, *splat_sh3, bg, 1.0f, false, geosun::splat::training::GsplatRenderMode::RGB, true);
         ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
         // gsplat_rasterize reuses a thread-local output buffer; copy img3 before rendering img0.
         const auto img3 = out_sh3.image.cpu().contiguous().clone();
 
-        const auto out_sh0 = lfs::training::gsplat_rasterize(
-            cam, splat_sh0, bg, 1.0f, false, lfs::training::GsplatRenderMode::RGB, true);
+        const auto out_sh0 = geosun::splat::training::gsplat_rasterize(
+            cam, splat_sh0, bg, 1.0f, false, geosun::splat::training::GsplatRenderMode::RGB, true);
         ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
         const auto img0 = out_sh0.image.cpu().contiguous().clone();
         ASSERT_EQ(img3.numel(), static_cast<size_t>(3 * kSize * kSize));

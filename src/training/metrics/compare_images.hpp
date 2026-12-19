@@ -14,7 +14,7 @@
 #include <string>
 #include <vector>
 
-namespace lfs::training {
+namespace geosun::splat::training {
 
     // An image, a folder of images, or a COLMAP dataset folder whose sparse model holds the images' cameras.
     struct ImageSet {
@@ -50,7 +50,7 @@ namespace lfs::training {
         Other,     // Neither; compare cannot map one image onto the other
     };
 
-    [[nodiscard]] TestLens classify_test_lens(const lfs::core::Camera& reference, const lfs::core::Camera& test);
+    [[nodiscard]] TestLens classify_test_lens(const geosun::splat::core::Camera& reference, const geosun::splat::core::Camera& test);
 
     struct CompareResult {
         EvalMetrics metrics;
@@ -60,15 +60,15 @@ namespace lfs::training {
 
     // Scores every test image against its reference with the evaluation pipeline and writes compare.json and
     // compare_report.txt to params.output_path.
-    [[nodiscard]] lfs::Result<CompareResult> compare_image_sets(
-        const lfs::core::param::CompareParameters& params, std::function<std::optional<core::nn::WeightFile>()> lpips_weights);
+    [[nodiscard]] geosun::splat::Result<CompareResult> compare_image_sets(
+        const geosun::splat::core::param::CompareParameters& params, std::function<std::optional<core::nn::WeightFile>()> lpips_weights);
 
     // The inputs, the settings, the mean scores and each image's scores, as written to compare.json.
-    [[nodiscard]] nlohmann::ordered_json compare_json(const lfs::core::param::CompareParameters& params,
+    [[nodiscard]] nlohmann::ordered_json compare_json(const geosun::splat::core::param::CompareParameters& params,
                                                       const CompareResult& result);
 
     // The inputs, the settings and one line per image with its scores, as printed by the compare command.
-    [[nodiscard]] std::string format_compare_report(const lfs::core::param::CompareParameters& params,
+    [[nodiscard]] std::string format_compare_report(const geosun::splat::core::param::CompareParameters& params,
                                                     const CompareResult& result);
 
-} // namespace lfs::training
+} // namespace geosun::splat::training

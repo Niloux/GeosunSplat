@@ -16,7 +16,7 @@
 #include <type_traits>
 #include <vector>
 
-namespace lfs::core {
+namespace geosun::splat::core {
 
     inline constexpr size_t CUDA_BREADCRUMB_CAPACITY = 64;
 
@@ -169,7 +169,7 @@ namespace lfs::core {
     // sync-debug-only, no-real-failure case); calls the [[noreturn]] bridge
     // below otherwise. Declared here (CUDA-safe) so the macro can call it
     // from a .cu TU; defined in cuda_error.cpp (also CUDA-safe — it never
-    // constructs lfs::Error, only a CudaFailureSeed).
+    // constructs geosun::splat::Error, only a CudaFailureSeed).
     LFS_CORE_API void handle_cuda_launch_check_slow_path(
         cudaError_t status,
         cudaStream_t stream,
@@ -240,13 +240,13 @@ namespace lfs::core {
         std::string_view name,
         SourceSite location);
 
-} // namespace lfs::core
+} // namespace geosun::splat::core
 
 #define LFS_CUDA_DETAIL_CHECK_IMPL(call, stream_value, arg0, arg1, arg2, message)     \
     do {                                                                              \
         const auto _lfs_cuda_site = LFS_SOURCE_SITE_CURRENT();                        \
         const cudaStream_t _lfs_cuda_stream = (stream_value);                         \
-        const auto _lfs_cuda_state = ::lfs::core::prepare_cuda_check(                 \
+        const auto _lfs_cuda_state = ::geosun::splat::core::prepare_cuda_check(                 \
             #call, _lfs_cuda_site, _lfs_cuda_stream);                                 \
         const auto _lfs_cuda_result = (call);                                         \
         static_assert(std::is_same_v<std::remove_cv_t<decltype(_lfs_cuda_result)>,    \
@@ -255,15 +255,15 @@ namespace lfs::core {
         const uint64_t _lfs_cuda_arg0 = static_cast<uint64_t>(arg0);                  \
         const uint64_t _lfs_cuda_arg1 = static_cast<uint64_t>(arg1);                  \
         const uint64_t _lfs_cuda_arg2 = static_cast<uint64_t>(arg2);                  \
-        ::lfs::core::record_cuda_breadcrumb(                                          \
+        ::geosun::splat::core::record_cuda_breadcrumb(                                          \
             #call, __FILE__, __LINE__, _lfs_cuda_stream,                              \
             _lfs_cuda_arg0, _lfs_cuda_arg1, _lfs_cuda_arg2);                          \
         if (_lfs_cuda_result != cudaSuccess ||                                        \
-            ::lfs::core::cuda_sync_debug_enabled()) [[unlikely]] {                    \
-            const auto _lfs_cuda_completion = ::lfs::core::complete_cuda_check(       \
+            ::geosun::splat::core::cuda_sync_debug_enabled()) [[unlikely]] {                    \
+            const auto _lfs_cuda_completion = ::geosun::splat::core::complete_cuda_check(       \
                 _lfs_cuda_result, _lfs_cuda_state);                                   \
             if (_lfs_cuda_completion.effective_error != cudaSuccess) [[unlikely]] {   \
-                ::lfs::core::report_cuda_check_failure(                               \
+                ::geosun::splat::core::report_cuda_check_failure(                               \
                     _lfs_cuda_completion, _lfs_cuda_state, #call, (message),          \
                     _lfs_cuda_site);                                                  \
             }                                                                         \
@@ -285,57 +285,57 @@ namespace lfs::core {
 #define LFS_CUDA_CHECK_MSG(call, ...) \
     LFS_CUDA_DETAIL_CHECK_IMPL(       \
         call, nullptr, 0, 0, 0,       \
-        ::lfs::core::detail::format_cuda_safe(__VA_ARGS__))
+        ::geosun::splat::core::detail::format_cuda_safe(__VA_ARGS__))
 
 #define LFS_CUDA_CHECK_MSG_STREAM(call, stream_value, ...) \
     LFS_CUDA_DETAIL_CHECK_IMPL(                            \
         call, stream_value, 0, 0, 0,                       \
-        ::lfs::core::detail::format_cuda_safe(__VA_ARGS__))
+        ::geosun::splat::core::detail::format_cuda_safe(__VA_ARGS__))
 
 #define LFS_CUDA_CHECK_MSG_ARGS(call, arg0, arg1, arg2, ...) \
     LFS_CUDA_DETAIL_CHECK_IMPL(                              \
         call, nullptr, arg0, arg1, arg2,                     \
-        ::lfs::core::detail::format_cuda_safe(__VA_ARGS__))
+        ::geosun::splat::core::detail::format_cuda_safe(__VA_ARGS__))
 
 #define LFS_CUDA_CHECK_MSG_STREAM_ARGS(call, stream_value, arg0, arg1, arg2, ...) \
     LFS_CUDA_DETAIL_CHECK_IMPL(                                                   \
         call, stream_value, arg0, arg1, arg2,                                     \
-        ::lfs::core::detail::format_cuda_safe(__VA_ARGS__))
+        ::geosun::splat::core::detail::format_cuda_safe(__VA_ARGS__))
 
 #define LFS_ENSURE_CUDA_SUCCESS(result, expression)   \
-    ::lfs::core::ensure_cuda_success(                 \
+    ::geosun::splat::core::ensure_cuda_success(                 \
         (result), (expression), ::std::string_view{}, \
         LFS_SOURCE_SITE_CURRENT())
 
 #define LFS_ENSURE_CUDA_SUCCESS_MSG(result, expression, message) \
-    ::lfs::core::ensure_cuda_success(                            \
+    ::geosun::splat::core::ensure_cuda_success(                            \
         (result), (expression), (message), LFS_SOURCE_SITE_CURRENT())
 
 #define LFS_ENSURE_CUDA_SUCCESS_STATE(result, state, expression, message) \
-    ::lfs::core::ensure_cuda_success(                                     \
+    ::geosun::splat::core::ensure_cuda_success(                                     \
         (result), (state), (expression), (message),                       \
         LFS_SOURCE_SITE_CURRENT())
 
 #define LFS_VALIDATE_CUDA_DEVICE_POINTER(pointer, name) \
-    ::lfs::core::validate_cuda_device_pointer(          \
+    ::geosun::splat::core::validate_cuda_device_pointer(          \
         (pointer), (name), LFS_SOURCE_SITE_CURRENT())
 
 #define LFS_VALIDATE_CUDA_DEVICE_POINTER_OPTIONAL(pointer, name) \
-    ::lfs::core::validate_cuda_device_pointer_optional(          \
+    ::geosun::splat::core::validate_cuda_device_pointer_optional(          \
         (pointer), (name), LFS_SOURCE_SITE_CURRENT())
 
 #define LFS_CUDA_BREADCRUMB(tag)                                                  \
     do {                                                                          \
         static_assert(std::is_array_v<std::remove_reference_t<decltype(tag)>>,    \
                       "LFS_CUDA_BREADCRUMB tag must be a static string literal"); \
-        ::lfs::core::record_cuda_breadcrumb((tag), __FILE__, __LINE__);           \
+        ::geosun::splat::core::record_cuda_breadcrumb((tag), __FILE__, __LINE__);           \
     } while (false)
 
 #define LFS_CUDA_BREADCRUMB_ARGS(tag, arg0, arg1, arg2)                                \
     do {                                                                               \
         static_assert(std::is_array_v<std::remove_reference_t<decltype(tag)>>,         \
                       "LFS_CUDA_BREADCRUMB_ARGS tag must be a static string literal"); \
-        ::lfs::core::record_cuda_breadcrumb(                                           \
+        ::geosun::splat::core::record_cuda_breadcrumb(                                           \
             (tag), __FILE__, __LINE__, nullptr,                                        \
             static_cast<uint64_t>(arg0),                                               \
             static_cast<uint64_t>(arg1),                                               \
@@ -346,14 +346,14 @@ namespace lfs::core {
     do {                                                                                 \
         static_assert(std::is_array_v<std::remove_reference_t<decltype(tag)>>,           \
                       "LFS_CUDA_BREADCRUMB_STREAM tag must be a static string literal"); \
-        ::lfs::core::record_cuda_breadcrumb((tag), __FILE__, __LINE__, (stream_value));  \
+        ::geosun::splat::core::record_cuda_breadcrumb((tag), __FILE__, __LINE__, (stream_value));  \
     } while (false)
 
 #define LFS_CUDA_BREADCRUMB_STREAM_ARGS(tag, stream_value, arg0, arg1, arg2)                  \
     do {                                                                                      \
         static_assert(std::is_array_v<std::remove_reference_t<decltype(tag)>>,                \
                       "LFS_CUDA_BREADCRUMB_STREAM_ARGS tag must be a static string literal"); \
-        ::lfs::core::record_cuda_breadcrumb(                                                  \
+        ::geosun::splat::core::record_cuda_breadcrumb(                                                  \
             (tag), __FILE__, __LINE__, (stream_value),                                        \
             static_cast<uint64_t>(arg0),                                                      \
             static_cast<uint64_t>(arg1),                                                      \
@@ -371,12 +371,12 @@ namespace lfs::core {
         static_assert(std::is_array_v<std::remove_reference_t<decltype(tag)>>,      \
                       "LFS_CUDA_LAUNCH_CHECK tag must be a static string literal"); \
         const cudaStream_t _lfs_launch_stream = (stream);                           \
-        const uint64_t _lfs_launch_seq = ::lfs::core::record_cuda_breadcrumb(       \
+        const uint64_t _lfs_launch_seq = ::geosun::splat::core::record_cuda_breadcrumb(       \
             (tag), __FILE__, __LINE__, _lfs_launch_stream);                         \
         const cudaError_t _lfs_launch_status = cudaPeekAtLastError();               \
         if (_lfs_launch_status != cudaSuccess ||                                    \
-            ::lfs::core::cuda_sync_debug_enabled()) [[unlikely]] {                  \
-            ::lfs::core::handle_cuda_launch_check_slow_path(                        \
+            ::geosun::splat::core::cuda_sync_debug_enabled()) [[unlikely]] {                  \
+            ::geosun::splat::core::handle_cuda_launch_check_slow_path(                        \
                 _lfs_launch_status, _lfs_launch_stream, (tag),                      \
                 LFS_SOURCE_SITE_CURRENT(), _lfs_launch_seq);                        \
         }                                                                           \
@@ -392,16 +392,16 @@ namespace lfs::core {
     do {                                                                              \
         static_assert(std::is_array_v<std::remove_reference_t<decltype(tag)>>,        \
                       "LFS_CUDA_AWAIT tag must be a static string literal");          \
-        const ::lfs::core::CudaAwaitTicket _lfs_await_ticket = (ticket);              \
+        const ::geosun::splat::core::CudaAwaitTicket _lfs_await_ticket = (ticket);              \
         const cudaError_t _lfs_await_status = (call);                                 \
         static_assert(std::is_same_v<std::remove_cv_t<decltype(_lfs_await_status)>,   \
                                      cudaError_t>,                                    \
                       "LFS_CUDA_AWAIT requires an expression returning cudaError_t"); \
-        const uint64_t _lfs_await_seq = ::lfs::core::record_cuda_breadcrumb(          \
+        const uint64_t _lfs_await_seq = ::geosun::splat::core::record_cuda_breadcrumb(          \
             (tag), __FILE__, __LINE__,                                                \
             reinterpret_cast<cudaStream_t>(_lfs_await_ticket.stream));                \
         if (_lfs_await_status != cudaSuccess) [[unlikely]] {                          \
-            ::lfs::core::handle_cuda_await_failure(                                   \
+            ::geosun::splat::core::handle_cuda_await_failure(                                   \
                 _lfs_await_status, _lfs_await_ticket, (tag),                          \
                 LFS_SOURCE_SITE_CURRENT(), _lfs_await_seq);                           \
         }                                                                             \

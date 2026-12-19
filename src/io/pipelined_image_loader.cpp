@@ -57,7 +57,7 @@
 #include <malloc.h>
 #endif
 
-namespace lfs::io {
+namespace geosun::splat::io {
 
     namespace {
         using core::stb_file::stb_is_16_bit;
@@ -73,7 +73,7 @@ namespace lfs::io {
                    std::memcmp(bytes.data(), FLOAT_DEPTH_MAGIC.data(), FLOAT_DEPTH_MAGIC.size()) == 0;
         }
 
-        lfs::core::Tensor decode_float_depth_cache(const std::vector<uint8_t>& bytes, cudaStream_t stream) {
+        geosun::splat::core::Tensor decode_float_depth_cache(const std::vector<uint8_t>& bytes, cudaStream_t stream) {
             std::array<uint32_t, 2> dimensions{};
             std::memcpy(dimensions.data(), bytes.data() + FLOAT_DEPTH_MAGIC.size(), sizeof(dimensions));
             const auto [height, width] = dimensions;
@@ -82,10 +82,10 @@ namespace lfs::io {
             if (height == 0 || width == 0 || payload_bytes % sizeof(float) != 0 || pixels != payload_bytes / sizeof(float)) {
                 throw std::runtime_error("Invalid float depth cache dimensions");
             }
-            auto cpu = lfs::core::Tensor::empty(
-                {size_t(height), size_t(width)}, lfs::core::Device::CPU, lfs::core::DataType::Float32);
+            auto cpu = geosun::splat::core::Tensor::empty(
+                {size_t(height), size_t(width)}, geosun::splat::core::Device::CPU, geosun::splat::core::DataType::Float32);
             std::memcpy(cpu.data_ptr(), bytes.data() + FLOAT_DEPTH_HEADER_BYTES, cpu.bytes());
-            return cpu.to(lfs::core::Device::CUDA, stream);
+            return cpu.to(geosun::splat::core::Device::CUDA, stream);
         }
 
         // Run-local cache payload: a decoded tensor kept as raw host bytes, so a cache hit is a
@@ -98,7 +98,7 @@ namespace lfs::io {
                    std::memcmp(bytes.data(), RAW_PIXEL_MAGIC.data(), RAW_PIXEL_MAGIC.size()) == 0;
         }
 
-        std::vector<uint8_t> encode_raw_pixel_cache(const lfs::core::Tensor& tensor) {
+        std::vector<uint8_t> encode_raw_pixel_cache(const geosun::splat::core::Tensor& tensor) {
             if (tensor.ndim() < 1 || tensor.ndim() > 3)
                 throw std::runtime_error("Raw pixel cache expects a 1-3D tensor");
             const auto cpu = tensor.contiguous().cpu();
@@ -114,8 +114,8 @@ namespace lfs::io {
             return bytes;
         }
 
-        lfs::core::Tensor decode_raw_pixel_cache(const std::vector<uint8_t>& bytes, cudaStream_t stream) {
-            const auto dtype = static_cast<lfs::core::DataType>(bytes[8]);
+        geosun::splat::core::Tensor decode_raw_pixel_cache(const std::vector<uint8_t>& bytes, cudaStream_t stream) {
+            const auto dtype = static_cast<geosun::splat::core::DataType>(bytes[8]);
             const size_t ndim = bytes[9];
             if (ndim < 1 || ndim > 3)
                 throw std::runtime_error("Invalid raw pixel cache rank");
@@ -127,11 +127,11 @@ namespace lfs::io {
                 dims[d] = dim;
                 elements *= dim;
             }
-            if (elements == 0 || bytes.size() - RAW_PIXEL_HEADER_BYTES != elements * lfs::core::dtype_size(dtype))
+            if (elements == 0 || bytes.size() - RAW_PIXEL_HEADER_BYTES != elements * geosun::splat::core::dtype_size(dtype))
                 throw std::runtime_error("Invalid raw pixel cache size");
-            auto cpu = lfs::core::Tensor::empty(lfs::core::TensorShape(dims), lfs::core::Device::CPU, dtype);
+            auto cpu = geosun::splat::core::Tensor::empty(geosun::splat::core::TensorShape(dims), geosun::splat::core::Device::CPU, dtype);
             std::memcpy(cpu.data_ptr(), bytes.data() + RAW_PIXEL_HEADER_BYTES, cpu.bytes());
-            auto gpu = cpu.to(lfs::core::Device::CUDA, stream);
+            auto gpu = cpu.to(geosun::splat::core::Device::CUDA, stream);
             gpu.set_stream(stream);
             return gpu;
         }
@@ -147,9 +147,9 @@ namespace lfs::io {
                    std::memcmp(bytes.data(), magic.data(), magic.size()) == 0;
         }
 
-        lfs::core::Tensor decode_raw_normal_cache(const std::vector<uint8_t>& bytes, const lfs::core::DataType dtype,
+        geosun::splat::core::Tensor decode_raw_normal_cache(const std::vector<uint8_t>& bytes, const geosun::splat::core::DataType dtype,
                                                   cudaStream_t stream) {
-            const size_t sample_bytes = dtype == lfs::core::DataType::UInt8 ? 1 : sizeof(float);
+            const size_t sample_bytes = dtype == geosun::splat::core::DataType::UInt8 ? 1 : sizeof(float);
             std::array<uint32_t, 2> dimensions{};
             std::memcpy(dimensions.data(), bytes.data() + U8_NORMAL_MAGIC.size(), sizeof(dimensions));
             const auto [height, width] = dimensions;
@@ -158,9 +158,9 @@ namespace lfs::io {
             if (height == 0 || width == 0 || payload_bytes % sample_bytes != 0 || samples != payload_bytes / sample_bytes) {
                 throw std::runtime_error("Invalid raw normal cache dimensions");
             }
-            auto cpu = lfs::core::Tensor::empty({size_t(height), size_t(width), size_t{3}}, lfs::core::Device::CPU, dtype);
+            auto cpu = geosun::splat::core::Tensor::empty({size_t(height), size_t(width), size_t{3}}, geosun::splat::core::Device::CPU, dtype);
             std::memcpy(cpu.data_ptr(), bytes.data() + RAW_NORMAL_HEADER_BYTES, cpu.bytes());
-            return cpu.to(lfs::core::Device::CUDA, stream);
+            return cpu.to(geosun::splat::core::Device::CUDA, stream);
         }
 
         template <typename Item>
@@ -187,12 +187,12 @@ namespace lfs::io {
     struct PipelinedImageLoader::DecodedFrameRing
         : std::enable_shared_from_this<PipelinedImageLoader::DecodedFrameRing> {
         struct Slot {
-            lfs::core::Tensor storage;
+            geosun::splat::core::Tensor storage;
             bool in_use = false;
         };
 
         struct Lease {
-            lfs::core::Tensor storage;
+            geosun::splat::core::Tensor storage;
             std::weak_ptr<DecodedFrameRing> owner;
             size_t index = 0;
 
@@ -208,13 +208,13 @@ namespace lfs::io {
               capacity_limit_(slots_.size()),
               running_(running) {}
 
-        void release(const size_t index, const lfs::core::Tensor& storage) {
+        void release(const size_t index, const geosun::splat::core::Tensor& storage) {
             std::lock_guard<std::mutex> lock(mutex_);
             if (index < slots_.size() && slots_[index].in_use) {
                 if (index < capacity_limit_)
                     slots_[index].storage = storage;
                 else
-                    slots_[index].storage = lfs::core::Tensor();
+                    slots_[index].storage = geosun::splat::core::Tensor();
                 slots_[index].in_use = false;
                 if (live_count_ > 0)
                     --live_count_;
@@ -256,7 +256,7 @@ namespace lfs::io {
             capacity_limit_ = std::clamp<size_t>(capacity, 1, slots_.size());
             for (size_t i = capacity_limit_; i < slots_.size(); ++i) {
                 if (!slots_[i].in_use)
-                    slots_[i].storage = lfs::core::Tensor();
+                    slots_[i].storage = geosun::splat::core::Tensor();
             }
             cv_.notify_all();
         }
@@ -271,7 +271,7 @@ namespace lfs::io {
             std::lock_guard<std::mutex> lock(mutex_);
             for (auto& slot : slots_) {
                 if (!slot.in_use)
-                    slot.storage = lfs::core::Tensor();
+                    slot.storage = geosun::splat::core::Tensor();
             }
         }
 
@@ -329,7 +329,7 @@ namespace lfs::io {
             UndistortSlotGuard& operator=(const UndistortSlotGuard&) = delete;
         };
 
-        [[nodiscard]] size_t tensor_reserved_bytes(const lfs::core::Tensor& tensor) {
+        [[nodiscard]] size_t tensor_reserved_bytes(const geosun::splat::core::Tensor& tensor) {
             if (!tensor.is_valid()) {
                 return 0;
             }
@@ -345,7 +345,7 @@ namespace lfs::io {
                 }
             }
 
-            return tensor.capacity() * row_elems * lfs::core::dtype_size(tensor.dtype());
+            return tensor.capacity() * row_elems * geosun::splat::core::dtype_size(tensor.dtype());
         }
 
         void subtract_clamped(std::atomic<size_t>& value, const size_t amount) {
@@ -363,7 +363,7 @@ namespace lfs::io {
             }
         }
 
-        [[nodiscard]] std::string legacy_message_from(const lfs::Error& error) {
+        [[nodiscard]] std::string legacy_message_from(const geosun::splat::Error& error) {
             return error.user_message().empty() ? std::string(error.detail())
                                                 : std::string(error.user_message());
         }
@@ -418,18 +418,18 @@ namespace lfs::io {
         void remove_stale_run_spill_directories() {
             const auto base = run_spill_base();
             std::error_code ec;
-            if (!lfs::core::native_fs::is_directory(base, ec) || ec)
+            if (!geosun::splat::core::native_fs::is_directory(base, ec) || ec)
                 return;
 
             constexpr std::string_view prefix = "ppl_run_";
-            for (const auto& entry : std::filesystem::directory_iterator(lfs::core::native_fs::traversal_path(base), ec)) {
+            for (const auto& entry : std::filesystem::directory_iterator(geosun::splat::core::native_fs::traversal_path(base), ec)) {
                 if (ec)
                     break;
                 if (!entry.is_directory(ec) || ec) {
                     ec.clear();
                     continue;
                 }
-                const auto name = lfs::core::path_to_utf8(entry.path().filename());
+                const auto name = geosun::splat::core::path_to_utf8(entry.path().filename());
                 if (!name.starts_with(prefix))
                     continue;
 
@@ -444,10 +444,10 @@ namespace lfs::io {
                     continue;
 
                 std::error_code remove_ec;
-                lfs::core::native_fs::remove_all(entry.path(), remove_ec);
+                geosun::splat::core::native_fs::remove_all(entry.path(), remove_ec);
                 if (remove_ec) {
                     LOG_WARN("[PipelinedImageLoader] Failed to remove stale run spill {}: {}",
-                             lfs::core::path_to_utf8(lfs::core::native_fs::entry_path(base, entry.path())),
+                             geosun::splat::core::path_to_utf8(geosun::splat::core::native_fs::entry_path(base, entry.path())),
                              remove_ec.message());
                 }
             }
@@ -476,7 +476,7 @@ namespace lfs::io {
 
             auto instance = [&requested_pool_size, create_eagerly] {
                 NvJpegDecoder::Options opts;
-                opts.device_id = lfs::core::active_cuda_device();
+                opts.device_id = geosun::splat::core::active_cuda_device();
                 opts.decoder_pool_size = requested_pool_size;
                 opts.enable_fallback = true;
                 opts.create_eagerly = create_eagerly;
@@ -528,7 +528,7 @@ namespace lfs::io {
         }
 
         [[nodiscard]] bool decodes_float(const std::filesystem::path& path, const LoadParams& params) {
-            return params.decode_float && lfs::core::image_quantization_step(path) == 0.0f;
+            return params.decode_float && geosun::splat::core::image_quantization_step(path) == 0.0f;
         }
 
         void convert_float_hwc_to_rgb(
@@ -541,7 +541,7 @@ namespace lfs::io {
             const size_t pixels = static_cast<size_t>(width) * height;
             auto* rgb = static_cast<float*>(std::malloc(pixels * 3 * sizeof(float)));
             if (!rgb) {
-                lfs::core::free_image_float(data);
+                geosun::splat::core::free_image_float(data);
                 data = nullptr;
                 throw std::bad_alloc();
             }
@@ -554,7 +554,7 @@ namespace lfs::io {
                 rgb[pixel * 3 + 1] = green;
                 rgb[pixel * 3 + 2] = blue;
             }
-            lfs::core::free_image_float(data);
+            geosun::splat::core::free_image_float(data);
             data = rgb;
             channels = 3;
         }
@@ -581,7 +581,7 @@ namespace lfs::io {
             mix(load_params.output_uint8 ? 8 : 16);
             mix(use_16bit_color ? 1 : 0);
             const auto& params = *load_params.undistort;
-            const auto grid = lfs::core::compute_undistort_grid(
+            const auto grid = geosun::splat::core::compute_undistort_grid(
                 params, load_params.resize_factor, load_params.max_width);
             mix(static_cast<std::uint64_t>(params.src_width));
             mix(static_cast<std::uint64_t>(params.src_height));
@@ -606,18 +606,18 @@ namespace lfs::io {
             return hash;
         }
 
-        lfs::core::Tensor quantize_rgb_to_u16_grid(
-            const lfs::core::Tensor& tensor, const cudaStream_t stream) {
+        geosun::splat::core::Tensor quantize_rgb_to_u16_grid(
+            const geosun::splat::core::Tensor& tensor, const cudaStream_t stream) {
             const size_t channels = tensor.shape()[0];
             const size_t height = tensor.shape()[1];
             const size_t width = tensor.shape()[2];
             auto hwc = tensor.permute({1, 2, 0}).contiguous();
-            auto quantized = lfs::core::Tensor::empty(
-                {height, width, channels}, lfs::core::Device::CUDA,
-                lfs::core::DataType::Float16);
-            auto restored = lfs::core::Tensor::empty(
-                {height, width, channels}, lfs::core::Device::CUDA,
-                lfs::core::DataType::Float32);
+            auto quantized = geosun::splat::core::Tensor::empty(
+                {height, width, channels}, geosun::splat::core::Device::CUDA,
+                geosun::splat::core::DataType::Float16);
+            auto restored = geosun::splat::core::Tensor::empty(
+                {height, width, channels}, geosun::splat::core::Device::CUDA,
+                geosun::splat::core::DataType::Float32);
             cuda::launch_float32_hwc_to_uint16_hwc(
                 hwc.ptr<float>(), reinterpret_cast<uint16_t*>(quantized.data_ptr()),
                 height, width, channels, stream);
@@ -627,7 +627,7 @@ namespace lfs::io {
             return restored.permute({2, 0, 1}).contiguous();
         }
 
-        void apply_requested_undistort(lfs::core::Tensor& tensor, const LoadParams& params) {
+        void apply_requested_undistort(geosun::splat::core::Tensor& tensor, const LoadParams& params) {
             if (!params.undistort)
                 return;
 
@@ -635,27 +635,27 @@ namespace lfs::io {
             // than one set of full-resolution warp buffers.
             const UndistortSlotGuard slot;
             const auto stream = static_cast<cudaStream_t>(params.cuda_stream);
-            const lfs::core::CUDAStreamGuard stream_guard(stream);
+            const geosun::splat::core::CUDAStreamGuard stream_guard(stream);
             tensor.sync_to_stream(stream);
             const bool restore_uint8 = params.output_uint8;
-            if (tensor.dtype() == lfs::core::DataType::UInt8) {
-                tensor = tensor.to(lfs::core::DataType::Float32) / 255.0f;
-            } else if (tensor.dtype() != lfs::core::DataType::Float32) {
-                tensor = tensor.to(lfs::core::DataType::Float32);
+            if (tensor.dtype() == geosun::splat::core::DataType::UInt8) {
+                tensor = tensor.to(geosun::splat::core::DataType::Float32) / 255.0f;
+            } else if (tensor.dtype() != geosun::splat::core::DataType::Float32) {
+                tensor = tensor.to(geosun::splat::core::DataType::Float32);
             }
             tensor = tensor.clamp(0.0f, 1.0f).contiguous();
 
-            const auto scaled = lfs::core::prepare_undistort_params(
+            const auto scaled = geosun::splat::core::prepare_undistort_params(
                 *params.undistort,
                 static_cast<int>(tensor.shape()[2]),
                 static_cast<int>(tensor.shape()[1]),
                 params.resize_factor,
                 params.max_width);
-            tensor = lfs::core::undistort_image(tensor, scaled, stream);
+            tensor = geosun::splat::core::undistort_image(tensor, scaled, stream);
 
             if (restore_uint8) {
-                auto uint8_tensor = lfs::core::Tensor::empty(
-                    tensor.shape(), lfs::core::Device::CUDA, lfs::core::DataType::UInt8);
+                auto uint8_tensor = geosun::splat::core::Tensor::empty(
+                    tensor.shape(), geosun::splat::core::Device::CUDA, geosun::splat::core::DataType::UInt8);
                 cuda::launch_float32_chw_to_uint8_chw(
                     tensor.ptr<float>(),
                     uint8_tensor.ptr<uint8_t>(),
@@ -673,39 +673,39 @@ namespace lfs::io {
         }
 
         // Runs after resize and undistortion so caches store the sharpened image.
-        void apply_requested_sharpen(lfs::core::Tensor& tensor, const LoadParams& params) {
+        void apply_requested_sharpen(geosun::splat::core::Tensor& tensor, const LoadParams& params) {
             if (params.sharpen.enabled())
                 tensor = sharpen_image(tensor, params.sharpen, !params.decode_float,
                                        static_cast<cudaStream_t>(params.cuda_stream));
         }
 
         // Radius only changes the usm result.
-        std::string sharpen_cache_suffix(const lfs::core::SharpenParams& sharpen) {
+        std::string sharpen_cache_suffix(const geosun::splat::core::SharpenParams& sharpen) {
             if (!sharpen.enabled())
                 return {};
-            auto suffix = std::format("_sharpen_{}_a{}_t{}", lfs::core::sharpen_kernel_name(sharpen.kernel),
+            auto suffix = std::format("_sharpen_{}_a{}_t{}", geosun::splat::core::sharpen_kernel_name(sharpen.kernel),
                                       sharpen.amount, sharpen.threshold);
-            if (sharpen.kernel == lfs::core::SharpenKernel::Usm)
+            if (sharpen.kernel == geosun::splat::core::SharpenKernel::Usm)
                 suffix += std::format("_r{}", sharpen.radius);
             return suffix;
         }
 
-        lfs::core::Tensor process_mask(lfs::core::Tensor mask, const float threshold) {
+        geosun::splat::core::Tensor process_mask(geosun::splat::core::Tensor mask, const float threshold) {
             if (!mask.is_valid())
                 return {};
-            if (mask.dtype() == lfs::core::DataType::UInt8)
-                mask = lfs::core::cuda::normalize_mask_bytes(mask);
-            else if (mask.dtype() == lfs::core::DataType::Bool)
-                mask = mask.to(lfs::core::DataType::Float32);
+            if (mask.dtype() == geosun::splat::core::DataType::UInt8)
+                mask = geosun::splat::core::cuda::normalize_mask_bytes(mask);
+            else if (mask.dtype() == geosun::splat::core::DataType::Bool)
+                mask = mask.to(geosun::splat::core::DataType::Float32);
             mask = mask.clamp(0.0f, 1.0f);
             if (threshold > 0.0f)
-                mask = lfs::core::cuda::threshold_mask(mask, threshold).to(lfs::core::DataType::Float32);
+                mask = geosun::splat::core::cuda::threshold_mask(mask, threshold).to(geosun::splat::core::DataType::Float32);
             return mask.contiguous();
         }
 
         [[nodiscard]] bool is_jpeg_file_signature(const std::filesystem::path& path) {
             std::ifstream file;
-            if (!lfs::core::open_file_for_read(path, std::ios::binary, file))
+            if (!geosun::splat::core::open_file_for_read(path, std::ios::binary, file))
                 return false;
 
             std::array<uint8_t, 3> signature{};
@@ -722,11 +722,11 @@ namespace lfs::io {
                 return false;
             }
             std::error_code ec;
-            const bool exists = lfs::core::native_fs::exists(path, ec);
+            const bool exists = geosun::splat::core::native_fs::exists(path, ec);
             if (ec || !exists) {
                 return false;
             }
-            const bool regular = lfs::core::native_fs::is_regular_file(path, ec);
+            const bool regular = geosun::splat::core::native_fs::is_regular_file(path, ec);
             return !ec && regular;
         }
 
@@ -740,7 +740,7 @@ namespace lfs::io {
             }
         }
 
-        [[nodiscard]] lfs::core::Tensor decode_cached_rgb_tensor(
+        [[nodiscard]] geosun::splat::core::Tensor decode_cached_rgb_tensor(
             const std::shared_ptr<NvJpegDecoder>& decoder,
             const std::shared_ptr<std::vector<uint8_t>>& jpeg_data,
             const LoadParams& params,
@@ -819,12 +819,12 @@ namespace lfs::io {
         {
             const auto base = run_spill_base();
             std::error_code ec;
-            lfs::core::native_fs::create_directories(base, ec);
+            geosun::splat::core::native_fs::create_directories(base, ec);
             if (!ec) {
                 run_spill_folder_ = base /
                                     ("ppl_run_" + std::to_string(current_process_id()) + "_" +
                                      std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-                lfs::core::native_fs::create_directories(run_spill_folder_, ec);
+                geosun::splat::core::native_fs::create_directories(run_spill_folder_, ec);
             }
             if (ec) {
                 LOG_WARN("[PipelinedImageLoader] Run spill folder creation failed: {}", ec.message());
@@ -927,12 +927,12 @@ namespace lfs::io {
 
         cudaDeviceSynchronize();
         if (decode_stream_) {
-            lfs::core::CudaMemoryPool::instance().release_stream(decode_stream_);
+            geosun::splat::core::CudaMemoryPool::instance().release_stream(decode_stream_);
             cudaStreamDestroy(decode_stream_);
             decode_stream_ = nullptr;
         }
         if (sidecar_stream_) {
-            lfs::core::CudaMemoryPool::instance().release_stream(sidecar_stream_);
+            geosun::splat::core::CudaMemoryPool::instance().release_stream(sidecar_stream_);
             cudaStreamDestroy(sidecar_stream_);
             sidecar_stream_ = nullptr;
         }
@@ -1077,7 +1077,7 @@ namespace lfs::io {
         return completion;
     }
 
-    lfs::Result<LoaderCompletion> PipelinedImageLoader::get_completion() {
+    geosun::splat::Result<LoaderCompletion> PipelinedImageLoader::get_completion() {
         try {
             for (;;) {
                 const auto sequence_id = output_queue_.pop();
@@ -1091,17 +1091,17 @@ namespace lfs::io {
                 }
                 break;
             }
-            return lfs::make_error(lfs::ErrorInit{
-                .code = lfs::ErrorCode::Internal,
-                .domain = lfs::ErrorDomain::IO,
+            return geosun::splat::make_error(geosun::splat::ErrorInit{
+                .code = geosun::splat::ErrorCode::Internal,
+                .domain = geosun::splat::ErrorDomain::IO,
                 .detail = "PipelinedImageLoader completion token had no ledger entry",
                 .detection = LFS_SOURCE_SITE_CURRENT(),
             });
         } catch (const std::runtime_error&) {
-            return lfs::make_error(lfs::ErrorInit{
-                .code = lfs::ErrorCode::Cancelled,
-                .domain = lfs::ErrorDomain::IO,
-                .severity = lfs::Severity::Warning,
+            return geosun::splat::make_error(geosun::splat::ErrorInit{
+                .code = geosun::splat::ErrorCode::Cancelled,
+                .domain = geosun::splat::ErrorDomain::IO,
+                .severity = geosun::splat::Severity::Warning,
                 .detail = "PipelinedImageLoader shut down while waiting for a completion",
                 .detection = LFS_SOURCE_SITE_CURRENT(),
             });
@@ -1231,7 +1231,7 @@ namespace lfs::io {
 
     void PipelinedImageLoader::publish_loader_vram_gauges() const {
         const auto ring = decoded_frame_ring_;
-        auto& profiler = lfs::diagnostics::VramProfiler::instance();
+        auto& profiler = geosun::splat::diagnostics::VramProfiler::instance();
         if (!ring) {
             return;
         }
@@ -1299,12 +1299,12 @@ namespace lfs::io {
         };
     }
 
-    lfs::core::Tensor PipelinedImageLoader::load_image_immediate(
+    geosun::splat::core::Tensor PipelinedImageLoader::load_image_immediate(
         const std::filesystem::path& path, const LoadParams& params) {
         const auto cache_key = make_cache_key(path, params);
         const bool is_original_jpeg = is_jpeg_file_signature(path);
         const bool needs_requested_processing = load_params_need_processing(params);
-        auto decode_cached_hit = [&](const std::shared_ptr<std::vector<uint8_t>>& jpeg_data) -> lfs::core::Tensor {
+        auto decode_cached_hit = [&](const std::shared_ptr<std::vector<uint8_t>>& jpeg_data) -> geosun::splat::core::Tensor {
             if (!use_gpu_jpeg_decoder())
                 return {};
 
@@ -1324,7 +1324,7 @@ namespace lfs::io {
             }
         }
 
-        lfs::core::Tensor decoded;
+        geosun::splat::core::Tensor decoded;
 
         if (is_original_jpeg) {
             if (use_gpu_jpeg_decoder()) {
@@ -1339,7 +1339,7 @@ namespace lfs::io {
                         return tensor;
                 } catch (...) {
                     LOG_DEBUG("[PipelinedImageLoader] Immediate JPEG decode fallback for {}: {}",
-                              lfs::core::path_to_utf8(path),
+                              geosun::splat::core::path_to_utf8(path),
                               describe_current_exception("GPU JPEG decoder exception"));
                 }
             }
@@ -1350,9 +1350,9 @@ namespace lfs::io {
             if (img_data) {
                 ch = 3;
             } else {
-                auto [decoded_data, ow, oh, oc] = lfs::core::load_image(path, 1, 0);
+                auto [decoded_data, ow, oh, oc] = geosun::splat::core::load_image(path, 1, 0);
                 if (!decoded_data)
-                    throw std::runtime_error("Failed to decode image: " + lfs::core::path_to_utf8(path));
+                    throw std::runtime_error("Failed to decode image: " + geosun::splat::core::path_to_utf8(path));
                 img_data = decoded_data;
                 w = ow;
                 h = oh;
@@ -1363,30 +1363,30 @@ namespace lfs::io {
             const size_t W = static_cast<size_t>(w);
             const size_t C = static_cast<size_t>(ch);
 
-            auto cpu_tensor = lfs::core::Tensor::from_blob(
-                img_data, lfs::core::TensorShape({H, W, C}),
-                lfs::core::Device::CPU, lfs::core::DataType::UInt8);
-            auto gpu_uint8 = cpu_tensor.to(lfs::core::Device::CUDA);
+            auto cpu_tensor = geosun::splat::core::Tensor::from_blob(
+                img_data, geosun::splat::core::TensorShape({H, W, C}),
+                geosun::splat::core::Device::CPU, geosun::splat::core::DataType::UInt8);
+            auto gpu_uint8 = cpu_tensor.to(geosun::splat::core::Device::CUDA);
             gpu_uint8.set_name("io.image.gpu_staging");
             const cudaStream_t stream = gpu_uint8.stream();
             if (used_stbi)
                 stbi_image_free(img_data);
             else
-                lfs::core::free_image(img_data);
+                geosun::splat::core::free_image(img_data);
 
             if (params.output_uint8) {
-                decoded = lfs::core::Tensor::empty(
-                    lfs::core::TensorShape({C, H, W}),
-                    lfs::core::Device::CUDA, lfs::core::DataType::UInt8);
+                decoded = geosun::splat::core::Tensor::empty(
+                    geosun::splat::core::TensorShape({C, H, W}),
+                    geosun::splat::core::Device::CUDA, geosun::splat::core::DataType::UInt8);
                 decoded.set_name("io.image.gpu_uint8");
                 cuda::launch_uint8_hwc_to_uint8_chw(
                     reinterpret_cast<const uint8_t*>(gpu_uint8.data_ptr()),
                     reinterpret_cast<uint8_t*>(decoded.data_ptr()),
                     H, W, C, stream);
             } else {
-                decoded = lfs::core::Tensor::empty(
-                    lfs::core::TensorShape({C, H, W}),
-                    lfs::core::Device::CUDA, lfs::core::DataType::Float32);
+                decoded = geosun::splat::core::Tensor::empty(
+                    geosun::splat::core::TensorShape({C, H, W}),
+                    geosun::splat::core::Device::CUDA, geosun::splat::core::DataType::Float32);
                 decoded.set_name("io.image.gpu_float");
                 cuda::launch_uint8_hwc_to_float32_chw(
                     reinterpret_cast<const uint8_t*>(gpu_uint8.data_ptr()),
@@ -1409,7 +1409,7 @@ namespace lfs::io {
                     }
                 } catch (...) {
                     LOG_DEBUG("[PipelinedImageLoader] Immediate cache write skipped for {}: {}",
-                              lfs::core::path_to_utf8(path),
+                              geosun::splat::core::path_to_utf8(path),
                               describe_current_exception("JPEG cache encode exception"));
                 }
             }
@@ -1451,21 +1451,21 @@ namespace lfs::io {
         const std::filesystem::path& path, const HostDecodeKind kind) {
         switch (kind) {
         case HostDecodeKind::Float32: {
-            auto [data, width, height, channels] = lfs::core::load_image_float(path);
-            return {{data, [](void* pixels) { lfs::core::free_image_float(static_cast<float*>(pixels)); }},
+            auto [data, width, height, channels] = geosun::splat::core::load_image_float(path);
+            return {{data, [](void* pixels) { geosun::splat::core::free_image_float(static_cast<float*>(pixels)); }},
                     width,
                     height,
                     channels};
         }
         case HostDecodeKind::UInt16: {
-            auto [data, width, height, channels] = lfs::core::load_image_u16(path, 1, 0);
-            return {{data, &lfs::core::free_image}, width, height, channels};
+            auto [data, width, height, channels] = geosun::splat::core::load_image_u16(path, 1, 0);
+            return {{data, &geosun::splat::core::free_image}, width, height, channels};
         }
         case HostDecodeKind::UInt8:
             break;
         }
-        auto [data, width, height, channels] = lfs::core::load_image(path, 1, 0);
-        return {{data, &lfs::core::free_image}, width, height, channels};
+        auto [data, width, height, channels] = geosun::splat::core::load_image(path, 1, 0);
+        return {{data, &geosun::splat::core::free_image}, width, height, channels};
     }
 
     std::optional<PipelinedImageLoader::HostPixels> PipelinedImageLoader::take_decoded_ahead(
@@ -1484,13 +1484,13 @@ namespace lfs::io {
     std::string PipelinedImageLoader::make_cache_key(const std::filesystem::path& path, const LoadParams& params) const {
         if (params.undistort) {
             std::ostringstream key;
-            key << lfs::core::path_to_utf8(path) << ":udr4_" << std::hex
+            key << geosun::splat::core::path_to_utf8(path) << ":udr4_" << std::hex
                 << undistort_cache_hash(params, decodes_16bit(params), 0x726762ULL);
             if (params.decode_float)
                 key << "_f32";
             return key.str() + sharpen_cache_suffix(params.sharpen);
         }
-        auto key = lfs::core::path_to_utf8(path) + ":rf" + std::to_string(params.resize_factor) + "_mw" + std::to_string(params.max_width);
+        auto key = geosun::splat::core::path_to_utf8(path) + ":rf" + std::to_string(params.resize_factor) + "_mw" + std::to_string(params.max_width);
         if (decodes_16bit(params))
             key += "_16b";
         if (params.decode_float)
@@ -1503,13 +1503,13 @@ namespace lfs::io {
         const LoadParams& params) const {
         if (params.undistort) {
             std::ostringstream key;
-            key << lfs::core::path_to_utf8(path) << ":udm4_" << std::hex
+            key << geosun::splat::core::path_to_utf8(path) << ":udm4_" << std::hex
                 << undistort_cache_hash(params, config_.use_16bit_color, 0x6d61736bULL);
             if (params.mask_nearest)
                 key << "_nearest";
             return key.str();
         }
-        auto key = lfs::core::path_to_utf8(path) +
+        auto key = geosun::splat::core::path_to_utf8(path) +
                    ":mask_rf" + std::to_string(params.resize_factor) +
                    "_mw" + std::to_string(params.max_width);
         if (params.mask_nearest)
@@ -1525,15 +1525,15 @@ namespace lfs::io {
 
     std::vector<uint8_t> PipelinedImageLoader::read_file(const std::filesystem::path& path) const {
         std::ifstream file;
-        if (!lfs::core::open_file_for_read(path, std::ios::binary | std::ios::ate, file))
-            throw std::runtime_error("Failed to open: " + lfs::core::path_to_utf8(path));
+        if (!geosun::splat::core::open_file_for_read(path, std::ios::binary | std::ios::ate, file))
+            throw std::runtime_error("Failed to open: " + geosun::splat::core::path_to_utf8(path));
 
         const auto size = file.tellg();
         file.seekg(0, std::ios::beg);
 
         std::vector<uint8_t> buffer(size);
         if (!file.read(reinterpret_cast<char*>(buffer.data()), size)) {
-            throw std::runtime_error("Failed to read: " + lfs::core::path_to_utf8(path));
+            throw std::runtime_error("Failed to read: " + geosun::splat::core::path_to_utf8(path));
         }
         return buffer;
     }
@@ -1543,13 +1543,13 @@ namespace lfs::io {
         return get_from_jpeg_cache(cache_key);
     }
 
-    lfs::core::Tensor PipelinedImageLoader::decode_file_on_cpu(
+    geosun::splat::core::Tensor PipelinedImageLoader::decode_file_on_cpu(
         const std::filesystem::path& path,
         const LoadParams& params) const {
-        using lfs::core::DataType;
-        using lfs::core::Device;
-        using lfs::core::Tensor;
-        using lfs::core::TensorShape;
+        using geosun::splat::core::DataType;
+        using geosun::splat::core::Device;
+        using geosun::splat::core::Tensor;
+        using geosun::splat::core::TensorShape;
 
         {
             std::lock_guard<std::mutex> stats_lock(stats_mutex_);
@@ -1579,9 +1579,9 @@ namespace lfs::io {
             auto [img_data, width, height, channels] =
                 ahead ? std::tuple{static_cast<float*>(ahead->data.release()), ahead->width, ahead->height,
                                    ahead->channels}
-                      : lfs::core::load_image_float(path);
+                      : geosun::splat::core::load_image_float(path);
             if (!img_data)
-                throw std::runtime_error("Failed to decode image: " + lfs::core::path_to_utf8(path));
+                throw std::runtime_error("Failed to decode image: " + geosun::splat::core::path_to_utf8(path));
             convert_float_hwc_to_rgb(img_data, width, height, channels);
             const size_t H = static_cast<size_t>(height);
             const size_t W = static_cast<size_t>(width);
@@ -1590,21 +1590,21 @@ namespace lfs::io {
                 img_data, TensorShape({H, W, C}), Device::CPU, DataType::Float32);
             gpu_staging = cpu_tensor.to(Device::CUDA, stream);
             synchronize_async_upload_before_free(stream, "image");
-            lfs::core::free_image_float(img_data);
+            geosun::splat::core::free_image_float(img_data);
             if (params.masked_fill)
                 fill_masked_image(gpu_staging, *params.masked_fill, stream);
             const auto [target_width, target_height] =
-                lfs::core::resized_image_dimensions(width, height, params.resize_factor, params.max_width);
+                geosun::splat::core::resized_image_dimensions(width, height, params.resize_factor, params.max_width);
             decoded = params.undistort || (target_width == width && target_height == height)
                           ? gpu_staging.permute({2, 0, 1}).contiguous()
-                          : lfs::core::lanczos_resize(gpu_staging, target_height, target_width, 2, stream);
+                          : geosun::splat::core::lanczos_resize(gpu_staging, target_height, target_width, 2, stream);
         } else {
             auto decode_params = params;
             decode_params.cuda_stream = stream;
             const bool sixteen_bit = decodes_16bit(params);
             if (auto ahead = take_decoded_ahead(path, sixteen_bit ? HostDecodeKind::UInt16 : HostDecodeKind::UInt8)) {
                 if (!ahead->data || ahead->channels != 3)
-                    throw std::runtime_error("Failed to decode image: " + lfs::core::path_to_utf8(path));
+                    throw std::runtime_error("Failed to decode image: " + geosun::splat::core::path_to_utf8(path));
                 const auto* const pixels = ahead->data.get();
                 decoded = sixteen_bit ? upload_rgb_image(static_cast<const std::uint16_t*>(pixels), ahead->width,
                                                          ahead->height, ahead->channels, decode_params)
@@ -1627,16 +1627,16 @@ namespace lfs::io {
         return true;
     }
 
-    void PipelinedImageLoader::write_derived_cache(const lfs::core::Tensor& tensor,
+    void PipelinedImageLoader::write_derived_cache(const geosun::splat::core::Tensor& tensor,
                                                    const std::string& cache_key,
                                                    void* cuda_stream,
                                                    const LoadParams& params) {
         const bool lossless = decodes_16bit(params);
         if (!lossless && reserve_raw_cache(tensor.numel())) {
             try {
-                lfs::core::Tensor pixels = tensor;
-                if (pixels.dtype() == lfs::core::DataType::Float32) {
-                    pixels = lfs::core::Tensor::empty(tensor.shape(), lfs::core::Device::CUDA, lfs::core::DataType::UInt8);
+                geosun::splat::core::Tensor pixels = tensor;
+                if (pixels.dtype() == geosun::splat::core::DataType::Float32) {
+                    pixels = geosun::splat::core::Tensor::empty(tensor.shape(), geosun::splat::core::Device::CUDA, geosun::splat::core::DataType::UInt8);
                     cuda::launch_float32_chw_to_uint8_chw(
                         tensor.ptr<float>(), pixels.ptr<uint8_t>(), tensor.shape()[1], tensor.shape()[2],
                         tensor.shape()[0], static_cast<cudaStream_t>(cuda_stream));
@@ -1654,8 +1654,8 @@ namespace lfs::io {
         try {
             auto bytes = lossless
                              ? encode_rgb_to_lossless_sidecar(
-                                   tensor.dtype() == lfs::core::DataType::UInt8
-                                       ? tensor.to(lfs::core::DataType::Float32) / 255.0f
+                                   tensor.dtype() == geosun::splat::core::DataType::UInt8
+                                       ? tensor.to(geosun::splat::core::DataType::Float32) / 255.0f
                                        : tensor,
                                    RgbLayout::CHW, cuda_stream)
                              : encode_rgb_to_jpeg(tensor, config_.cache_jpeg_quality, cuda_stream);
@@ -1670,7 +1670,7 @@ namespace lfs::io {
         const PrefetchedImage& item,
         const SidecarCacheFormat kind) const {
         std::ostringstream key;
-        key << lfs::core::path_to_utf8(item.path)
+        key << geosun::splat::core::path_to_utf8(item.path)
             << (kind == SidecarCacheFormat::Depth ? ":depth" : ":normal")
             << ":rf" << item.params.resize_factor
             << ":mw" << item.params.max_width;
@@ -1711,7 +1711,7 @@ namespace lfs::io {
         return key.str();
     }
 
-    void PipelinedImageLoader::write_sidecar_cache(const lfs::core::Tensor& tensor,
+    void PipelinedImageLoader::write_sidecar_cache(const geosun::splat::core::Tensor& tensor,
                                                    const PrefetchedImage& item,
                                                    const SidecarCacheFormat kind,
                                                    void* cuda_stream) {
@@ -1727,7 +1727,7 @@ namespace lfs::io {
         if (!item.prior_own_size && reserve_raw_cache(normal ? tensor.numel() : tensor.bytes())) {
             try {
                 const auto stored = normal
-                                        ? ((tensor + 1.0f) * 127.5f + 0.5f).clamp(0.0f, 255.0f).to(lfs::core::DataType::UInt8)
+                                        ? ((tensor + 1.0f) * 127.5f + 0.5f).clamp(0.0f, 255.0f).to(geosun::splat::core::DataType::UInt8)
                                         : tensor;
                 if (cuda_stream)
                     cudaStreamSynchronize(static_cast<cudaStream_t>(cuda_stream));
@@ -1735,7 +1735,7 @@ namespace lfs::io {
                                   std::make_shared<std::vector<uint8_t>>(encode_raw_pixel_cache(stored)));
             } catch (...) {
                 LOG_DEBUG("[PipelinedImageLoader] Raw sidecar cache write skipped for {}: {}",
-                          lfs::core::path_to_utf8(item.path), describe_current_exception("raw cache"));
+                          geosun::splat::core::path_to_utf8(item.path), describe_current_exception("raw cache"));
             }
             return;
         }
@@ -1779,10 +1779,10 @@ namespace lfs::io {
                 }
                 const size_t height = tensor.shape()[1];
                 const size_t width = tensor.shape()[2];
-                auto hwc = lfs::core::Tensor::empty(
-                    lfs::core::TensorShape({height, width, size_t{3}}),
-                    lfs::core::Device::CUDA,
-                    lfs::core::DataType::Float32);
+                auto hwc = geosun::splat::core::Tensor::empty(
+                    geosun::splat::core::TensorShape({height, width, size_t{3}}),
+                    geosun::splat::core::Device::CUDA,
+                    geosun::splat::core::DataType::Float32);
                 cuda::launch_normal_chw_to_jpeg2k_hwc(
                     tensor.ptr<float>(), hwc.ptr<float>(), height, width,
                     static_cast<cudaStream_t>(cuda_stream));
@@ -1791,12 +1791,12 @@ namespace lfs::io {
             put_in_jpeg_cache(item.cache_key, std::make_shared<std::vector<uint8_t>>(std::move(bytes)));
         } catch (...) {
             LOG_DEBUG("[PipelinedImageLoader] Sidecar cache write skipped for {}: {}",
-                      lfs::core::path_to_utf8(item.path),
+                      geosun::splat::core::path_to_utf8(item.path),
                       describe_current_exception("sidecar cache encode exception"));
         }
     }
 
-    lfs::core::Tensor PipelinedImageLoader::decode_cached_sidecar(const PrefetchedImage& item,
+    geosun::splat::core::Tensor PipelinedImageLoader::decode_cached_sidecar(const PrefetchedImage& item,
                                                                   void* cuda_stream) {
         if (!item.jpeg_data) {
             return {};
@@ -1804,10 +1804,10 @@ namespace lfs::io {
         const auto stream = static_cast<cudaStream_t>(cuda_stream);
         const auto& bytes = *item.jpeg_data;
         if (is_raw_pixel_cache(bytes)) {
-            const lfs::core::CUDAStreamGuard stream_guard(stream);
+            const geosun::splat::core::CUDAStreamGuard stream_guard(stream);
             auto decoded = decode_raw_pixel_cache(bytes, stream);
-            if (item.is_normal && decoded.dtype() == lfs::core::DataType::UInt8) {
-                decoded = decoded.to(lfs::core::DataType::Float32).div(127.5f).sub(1.0f);
+            if (item.is_normal && decoded.dtype() == geosun::splat::core::DataType::UInt8) {
+                decoded = decoded.to(geosun::splat::core::DataType::Float32).div(127.5f).sub(1.0f);
                 (void)decoded.ptr<float>();
             }
             return decoded;
@@ -1815,25 +1815,25 @@ namespace lfs::io {
         if (item.is_depth && is_float_depth_cache(bytes))
             return finish_cached_sidecar(item, decode_float_depth_cache(bytes, stream), stream);
         if (item.is_normal && is_raw_normal_cache(bytes, FLOAT_NORMAL_MAGIC))
-            return finish_cached_sidecar(item, decode_raw_normal_cache(bytes, lfs::core::DataType::Float32, stream), stream);
+            return finish_cached_sidecar(item, decode_raw_normal_cache(bytes, geosun::splat::core::DataType::Float32, stream), stream);
         if (item.is_normal && is_raw_normal_cache(bytes, U8_NORMAL_MAGIC))
-            return finish_cached_sidecar(item, decode_raw_normal_cache(bytes, lfs::core::DataType::UInt8, stream), stream);
+            return finish_cached_sidecar(item, decode_raw_normal_cache(bytes, geosun::splat::core::DataType::UInt8, stream), stream);
         // Lossless sidecar: 8-bit depth decodes to UInt8, 16-bit samples to Float32 [0,1].
         auto sidecar = finish_cached_sidecar(
             item, decode_lossless_sidecar_to_gpu(bytes, cuda_stream, false, true, false), stream);
         if (item.is_normal && !item.prior_own_size) {
             // Decoded on its own, a resized normal map passes a same-size prior resize, which
             // renormalizes it; the paired decode leaves it as decoded.
-            sidecar = lfs::core::resize_normal_prior(sidecar, static_cast<int>(sidecar.shape()[1]),
+            sidecar = geosun::splat::core::resize_normal_prior(sidecar, static_cast<int>(sidecar.shape()[1]),
                                                      static_cast<int>(sidecar.shape()[2]), stream);
         }
         return sidecar;
     }
 
-    lfs::core::Tensor PipelinedImageLoader::finish_cached_sidecar(const PrefetchedImage& item,
-                                                                  lfs::core::Tensor decoded,
+    geosun::splat::core::Tensor PipelinedImageLoader::finish_cached_sidecar(const PrefetchedImage& item,
+                                                                  geosun::splat::core::Tensor decoded,
                                                                   const cudaStream_t stream) const {
-        using lfs::core::DataType;
+        using geosun::splat::core::DataType;
         if (item.is_depth) {
             if (!decoded.is_valid() || decoded.ndim() != 2) {
                 throw std::runtime_error("Decoded depth sidecar cache is not [H,W]");
@@ -1842,7 +1842,7 @@ namespace lfs::io {
             if (decoded.dtype() == DataType::UInt8) {
                 // The depth file's 8-bit samples, scaled as on the first visit. Materialized here,
                 // so the ready event recorded after this covers it.
-                const lfs::core::CUDAStreamGuard stream_guard(stream);
+                const geosun::splat::core::CUDAStreamGuard stream_guard(stream);
                 decoded = decoded.to(DataType::Float32).div(255.0f);
                 (void)decoded.ptr<float>();
             }
@@ -1854,9 +1854,9 @@ namespace lfs::io {
         }
         const size_t height = decoded.shape()[0];
         const size_t width = decoded.shape()[1];
-        auto normal = lfs::core::Tensor::empty(
-            lfs::core::TensorShape({size_t{3}, height, width}),
-            lfs::core::Device::CUDA,
+        auto normal = geosun::splat::core::Tensor::empty(
+            geosun::splat::core::TensorShape({size_t{3}, height, width}),
+            geosun::splat::core::Device::CUDA,
             DataType::Float32);
         if (!item.prior_own_size) {
             // Resized normals are cached after their transform, as (n+1)/2.
@@ -1944,12 +1944,12 @@ namespace lfs::io {
             return std::make_shared<std::vector<uint8_t>>(read_file(spill_path));
         } catch (const std::exception& e) {
             LOG_WARN("[PipelinedImageLoader] Run spill read failed for {}: {}",
-                     lfs::core::path_to_utf8(spill_path), e.what());
+                     geosun::splat::core::path_to_utf8(spill_path), e.what());
             std::lock_guard<std::mutex> lock(jpeg_cache_mutex_);
             if (const auto it = spill_cache_.find(cache_key); it != spill_cache_.end()) {
                 spill_cache_bytes_ -= it->second.size_bytes;
                 std::error_code ec;
-                lfs::core::native_fs::remove(it->second.path, ec);
+                geosun::splat::core::native_fs::remove(it->second.path, ec);
                 spill_cache_.erase(it);
             }
             return nullptr;
@@ -1969,7 +1969,7 @@ namespace lfs::io {
             if (const auto it = spill_cache_.find(cache_key); it != spill_cache_.end()) {
                 spill_cache_bytes_ -= it->second.size_bytes;
                 std::error_code ec;
-                lfs::core::native_fs::remove(it->second.path, ec);
+                geosun::splat::core::native_fs::remove(it->second.path, ec);
                 spill_cache_.erase(it);
             }
             evict_jpeg_cache_if_needed(size);
@@ -1995,7 +1995,7 @@ namespace lfs::io {
         if (const auto it = spill_cache_.find(cache_key); it != spill_cache_.end()) {
             spill_cache_bytes_ -= it->second.size_bytes;
             std::error_code ec;
-            lfs::core::native_fs::remove(it->second.path, ec);
+            geosun::splat::core::native_fs::remove(it->second.path, ec);
             spill_cache_.erase(it);
         }
     }
@@ -2072,12 +2072,12 @@ namespace lfs::io {
         if (!data || run_spill_folder_.empty())
             return;
         std::error_code space_error;
-        const auto space = lfs::core::native_fs::space(run_spill_folder_, space_error);
+        const auto space = geosun::splat::core::native_fs::space(run_spill_folder_, space_error);
         if (space_error || space.available < config_.min_spill_free_bytes ||
             space.available - config_.min_spill_free_bytes < data->size()) {
             if (!spill_floor_reported_) {
                 LOG_WARN("[PipelinedImageLoader] Run spill stopped in {} ({}); evicted images are decoded again",
-                         lfs::core::path_to_utf8(run_spill_folder_),
+                         geosun::splat::core::path_to_utf8(run_spill_folder_),
                          space_error ? space_error.message()
                                      : std::format("{:.1f} GiB free", static_cast<double>(space.available) / double(1ull << 30)));
                 spill_floor_reported_ = true;
@@ -2088,13 +2088,13 @@ namespace lfs::io {
         const auto path = run_spill_folder_ /
                           ("blob_" + std::to_string(++spill_sequence_) + ".bin");
         std::ofstream file;
-        if (!lfs::core::open_file_for_write(path, std::ios::binary, file)) {
-            LOG_WARN("[PipelinedImageLoader] Failed to open run spill: {}", lfs::core::path_to_utf8(path));
+        if (!geosun::splat::core::open_file_for_write(path, std::ios::binary, file)) {
+            LOG_WARN("[PipelinedImageLoader] Failed to open run spill: {}", geosun::splat::core::path_to_utf8(path));
             return;
         }
         file.write(reinterpret_cast<const char*>(data->data()), static_cast<std::streamsize>(data->size()));
         if (!file.good()) {
-            LOG_WARN("[PipelinedImageLoader] Failed to write run spill: {}", lfs::core::path_to_utf8(path));
+            LOG_WARN("[PipelinedImageLoader] Failed to write run spill: {}", geosun::splat::core::path_to_utf8(path));
             return;
         }
         spill_cache_[cache_key] = SpillCacheEntry{path, std::chrono::steady_clock::now(), data->size()};
@@ -2105,10 +2105,10 @@ namespace lfs::io {
         if (run_spill_folder_.empty())
             return;
         std::error_code ec;
-        lfs::core::native_fs::remove_all(run_spill_folder_, ec);
+        geosun::splat::core::native_fs::remove_all(run_spill_folder_, ec);
         if (ec) {
             LOG_WARN("[PipelinedImageLoader] Failed to remove run spill {}: {}",
-                     lfs::core::path_to_utf8(run_spill_folder_), ec.message());
+                     geosun::splat::core::path_to_utf8(run_spill_folder_), ec.message());
         }
         run_spill_folder_.clear();
         std::lock_guard<std::mutex> lock(jpeg_cache_mutex_);
@@ -2167,19 +2167,19 @@ namespace lfs::io {
         }
 
         std::string full_message = "Failed to load training image '" +
-                                   lfs::core::path_to_utf8(path) + "': " + std::move(message);
-        lfs::Error error = lfs::make_error(lfs::ErrorInit{
-            .code = lfs::ErrorCode::DataLoss,
-            .domain = lfs::ErrorDomain::IO,
+                                   geosun::splat::core::path_to_utf8(path) + "': " + std::move(message);
+        geosun::splat::Error error = geosun::splat::make_error(geosun::splat::ErrorInit{
+            .code = geosun::splat::ErrorCode::DataLoss,
+            .domain = geosun::splat::ErrorDomain::IO,
             .user_message = full_message,
             .detail = full_message,
             .detection = LFS_SOURCE_SITE_CURRENT(),
-            .fields = lfs::SmallFields{}.add("path", lfs::core::path_to_utf8(path)),
+            .fields = geosun::splat::SmallFields{}.add("path", geosun::splat::core::path_to_utf8(path)),
         });
 
-        lfs::core::ErrorReporter::get().report(error, lfs::core::ReportChannel::OwnerLog);
+        geosun::splat::core::ErrorReporter::get().report(error, geosun::splat::core::ReportChannel::OwnerLog);
         settle_completion(sequence_id, loader_generation,
-                          lfs::Result<ReadyImage>(std::move(error)), tally);
+                          geosun::splat::Result<ReadyImage>(std::move(error)), tally);
     }
 
     void PipelinedImageLoader::fail_sidecar_locked(
@@ -2215,7 +2215,7 @@ namespace lfs::io {
             lock.unlock();
             publish_image_failure(
                 sequence_id, loader_generation, primary_path,
-                "required sidecar '" + lfs::core::path_to_utf8(path) + "' failed: " +
+                "required sidecar '" + geosun::splat::core::path_to_utf8(path) + "' failed: " +
                     std::move(message),
                 tally);
             return;
@@ -2241,7 +2241,7 @@ namespace lfs::io {
     void PipelinedImageLoader::settle_completion(
         const std::uint64_t sequence_id,
         const std::uint64_t loader_generation,
-        lfs::Result<ReadyImage> outcome,
+        geosun::splat::Result<ReadyImage> outcome,
         const SidecarTally tally) {
         bool inserted = false;
         {
@@ -2266,7 +2266,7 @@ namespace lfs::io {
             }
             if (it->second.outcome) {
                 succeeded_sequences_.fetch_add(1, std::memory_order_relaxed);
-            } else if (it->second.outcome.error().code() == lfs::ErrorCode::Cancelled) {
+            } else if (it->second.outcome.error().code() == geosun::splat::ErrorCode::Cancelled) {
                 cancelled_sequences_.fetch_add(1, std::memory_order_relaxed);
             } else {
                 failed_sequences_.fetch_add(1, std::memory_order_relaxed);
@@ -2322,17 +2322,17 @@ namespace lfs::io {
                 auto it = pending_pairs_.begin();
                 const auto sequence_id = it->first;
                 if (!ledger_.contains(sequence_id)) {
-                    lfs::Error cancelled = lfs::make_error(lfs::ErrorInit{
-                        .code = lfs::ErrorCode::Cancelled,
-                        .domain = lfs::ErrorDomain::IO,
-                        .severity = lfs::Severity::Warning,
+                    geosun::splat::Error cancelled = geosun::splat::make_error(geosun::splat::ErrorInit{
+                        .code = geosun::splat::ErrorCode::Cancelled,
+                        .domain = geosun::splat::ErrorDomain::IO,
+                        .severity = geosun::splat::Severity::Warning,
                         .detail = "PipelinedImageLoader shut down before this request completed",
                         .detection = LFS_SOURCE_SITE_CURRENT(),
                     });
                     ledger_.emplace(
                         sequence_id,
                         LoaderCompletion{sequence_id,
-                                         lfs::Result<ReadyImage>(std::move(cancelled)),
+                                         geosun::splat::Result<ReadyImage>(std::move(cancelled)),
                                          {}});
                 }
                 erase_pending_pair_locked(it);
@@ -2439,18 +2439,18 @@ namespace lfs::io {
                 std::to_string(tally.mask.failed) + " depth_failed=" +
                 std::to_string(tally.depth.failed) + " normal_failed=" +
                 std::to_string(tally.normal.failed);
-            const lfs::Error degradation = lfs::make_error(lfs::ErrorInit{
-                .code = lfs::ErrorCode::DataLoss,
-                .domain = lfs::ErrorDomain::IO,
-                .severity = lfs::Severity::Warning,
+            const geosun::splat::Error degradation = geosun::splat::make_error(geosun::splat::ErrorInit{
+                .code = geosun::splat::ErrorCode::DataLoss,
+                .domain = geosun::splat::ErrorDomain::IO,
+                .severity = geosun::splat::Severity::Warning,
                 .user_message = "Training image loaded without one or more optional sidecars",
                 .detail = detail,
                 .detection = LFS_SOURCE_SITE_CURRENT(),
-                .fields = lfs::SmallFields{}.add(
+                .fields = geosun::splat::SmallFields{}.add(
                     "sequence", static_cast<std::uint64_t>(sequence_id)),
             });
-            lfs::core::ErrorReporter::get().report(
-                degradation, lfs::core::ReportChannel::OwnerLog);
+            geosun::splat::core::ErrorReporter::get().report(
+                degradation, geosun::splat::core::ReportChannel::OwnerLog);
         }
 
         // Counted before the image is handed out, so a consumer that has it reads it in the stats.
@@ -2469,17 +2469,17 @@ namespace lfs::io {
         }
 
         settle_completion(sequence_id, loader_generation,
-                          lfs::Result<ReadyImage>(std::move(ready)), tally);
+                          geosun::splat::Result<ReadyImage>(std::move(ready)), tally);
     }
 
     void PipelinedImageLoader::try_complete_pair(
         size_t sequence_id,
         const std::uint64_t loader_generation,
-        std::optional<lfs::core::Tensor> image,
-        std::optional<lfs::core::Tensor> mask,
+        std::optional<geosun::splat::core::Tensor> image,
+        std::optional<geosun::splat::core::Tensor> mask,
         cudaStream_t stream,
-        std::optional<lfs::core::Tensor> depth,
-        std::optional<lfs::core::Tensor> normal,
+        std::optional<geosun::splat::core::Tensor> depth,
+        std::optional<geosun::splat::core::Tensor> normal,
         cudaEvent_t sidecar_ready_event,
         std::shared_ptr<void> decoded_frame_lease) {
 
@@ -2572,7 +2572,7 @@ namespace lfs::io {
                     return;
                 }
                 if (!is_regular_file_no_throw(*request.depth_path)) {
-                    LOG_DEBUG("[PipelinedImageLoader] Skipping missing depth {}", lfs::core::path_to_utf8(*request.depth_path));
+                    LOG_DEBUG("[PipelinedImageLoader] Skipping missing depth {}", geosun::splat::core::path_to_utf8(*request.depth_path));
                     std::unique_lock<std::mutex> lock(pending_pairs_mutex_);
                     fail_sidecar_locked(request.sequence_id, request.loader_generation,
                                         SidecarKind::Depth,
@@ -2612,7 +2612,7 @@ namespace lfs::io {
                     return;
                 }
                 if (!is_regular_file_no_throw(*request.normal_path)) {
-                    LOG_DEBUG("[PipelinedImageLoader] Skipping missing normal {}", lfs::core::path_to_utf8(*request.normal_path));
+                    LOG_DEBUG("[PipelinedImageLoader] Skipping missing normal {}", geosun::splat::core::path_to_utf8(*request.normal_path));
                     std::unique_lock<std::mutex> lock(pending_pairs_mutex_);
                     fail_sidecar_locked(request.sequence_id, request.loader_generation,
                                         SidecarKind::Normal,
@@ -2623,7 +2623,7 @@ namespace lfs::io {
             };
 
             if (!is_regular_file_no_throw(request.path)) {
-                LOG_DEBUG("[PipelinedImageLoader] Skipping missing image {}", lfs::core::path_to_utf8(request.path));
+                LOG_DEBUG("[PipelinedImageLoader] Skipping missing image {}", geosun::splat::core::path_to_utf8(request.path));
                 fail_image_request("file does not exist or is not a regular file");
                 continue;
             }
@@ -2640,7 +2640,7 @@ namespace lfs::io {
                     rgb_key += "_memory_" + std::to_string(request.rgb_mask_revision) +
                                "_" + std::to_string(reinterpret_cast<std::uintptr_t>(request.rgb_mask->data_ptr()));
                 else
-                    rgb_key += "_sidecar_" + lfs::core::path_to_utf8(*request.mask_path);
+                    rgb_key += "_sidecar_" + geosun::splat::core::path_to_utf8(*request.mask_path);
             }
             if (request.extract_alpha_as_mask) {
                 auto alpha_params = request.params;
@@ -2774,7 +2774,7 @@ namespace lfs::io {
                     }
                 }
             } catch (const std::exception& e) {
-                LOG_ERROR("[PipelinedImageLoader] Prefetch error {}: {}", lfs::core::path_to_utf8(request.path), e.what());
+                LOG_ERROR("[PipelinedImageLoader] Prefetch error {}: {}", geosun::splat::core::path_to_utf8(request.path), e.what());
                 fail_image_request(e.what());
                 continue; // Skip auxiliary image processing if image failed
             }
@@ -2800,7 +2800,7 @@ namespace lfs::io {
                         std::lock_guard<std::mutex> lock(stats_mutex_);
                         ++stats_.mask_cache_hits;
                     } else if (!is_regular_file_no_throw(*request.mask_path)) {
-                        LOG_DEBUG("[PipelinedImageLoader] Skipping missing mask {}", lfs::core::path_to_utf8(*request.mask_path));
+                        LOG_DEBUG("[PipelinedImageLoader] Skipping missing mask {}", geosun::splat::core::path_to_utf8(*request.mask_path));
                         std::unique_lock<std::mutex> lock(pending_pairs_mutex_);
                         fail_sidecar_locked(request.sequence_id, request.loader_generation,
                                             SidecarKind::Mask, *request.mask_path,
@@ -2816,7 +2816,7 @@ namespace lfs::io {
 
                         mask_result.needs_processing = true;
                         if (cold_rgb && cold_rgb->fill_masked_rgb && cold_rgb->rgb_mask_path) {
-                            auto source = std::make_shared<std::promise<lfs::core::Tensor>>();
+                            auto source = std::make_shared<std::promise<geosun::splat::core::Tensor>>();
                             cold_rgb->rgb_mask_source = source->get_future().share();
                             mask_result.mask_source_promise = std::move(source);
                         }
@@ -2826,7 +2826,7 @@ namespace lfs::io {
                     }
                 } catch (const std::exception& e) {
                     LOG_WARN("[PipelinedImageLoader] Mask prefetch error {}: {} - continuing without mask",
-                             lfs::core::path_to_utf8(*request.mask_path), e.what());
+                             geosun::splat::core::path_to_utf8(*request.mask_path), e.what());
                     std::unique_lock<std::mutex> lock(pending_pairs_mutex_);
                     fail_sidecar_locked(request.sequence_id, request.loader_generation,
                                         SidecarKind::Mask, *request.mask_path, e.what(), lock);
@@ -2845,7 +2845,7 @@ namespace lfs::io {
         LFS_VRAM_SCOPE("io.image_loader");
         // Tensor ops on this thread (decode targets, format conversion) home
         // onto the decode stream so they order with the explicit-stream kernels.
-        const lfs::core::CUDAStreamGuard stream_guard(decode_stream_);
+        const geosun::splat::core::CUDAStreamGuard stream_guard(decode_stream_);
         std::vector<PrefetchedImage> batch;
         batch.reserve(config_.jpeg_batch_size);
 
@@ -2889,7 +2889,7 @@ namespace lfs::io {
                 std::vector<bool> decoded_as_pair(batch.size(), false);
 
                 const auto complete_sidecar = [&](const PrefetchedImage& item,
-                                                  lfs::core::Tensor sidecar) {
+                                                  geosun::splat::core::Tensor sidecar) {
                     auto ready_event = record_sidecar_ready_event(decode_stream_);
                     if (item.is_depth) {
                         try_complete_pair(
@@ -2928,7 +2928,7 @@ namespace lfs::io {
                         if (is_raw_pixel_cache(bytes)) {
                             auto pixels = decode_raw_pixel_cache(bytes, decode_stream_);
                             if (!batch[i].params.output_uint8)
-                                pixels = pixels.to(lfs::core::DataType::Float32).div(255.0f);
+                                pixels = pixels.to(geosun::splat::core::DataType::Float32).div(255.0f);
                             try_complete_pair(batch[i].sequence_id, batch[i].loader_generation,
                                               std::move(pixels), std::nullopt, nullptr, std::nullopt,
                                               std::nullopt, nullptr);
@@ -2962,8 +2962,8 @@ namespace lfs::io {
                     rgb_batch_indices.resize(leases.size());
                     std::vector<std::pair<const uint8_t*, size_t>> spans;
                     spans.reserve(rgb_batch_indices.size());
-                    std::vector<lfs::core::Tensor*> reusable_outputs;
-                    std::vector<lfs::core::Tensor*> reusable_hwc;
+                    std::vector<geosun::splat::core::Tensor*> reusable_outputs;
+                    std::vector<geosun::splat::core::Tensor*> reusable_hwc;
                     reusable_outputs.reserve(rgb_batch_indices.size());
                     reusable_hwc.reserve(rgb_batch_indices.size());
                     assert(rgb_batch_indices.size() <= decode_hwc_workspace_.size());
@@ -2999,8 +2999,8 @@ namespace lfs::io {
                     tensor = tensor.permute({2, 0, 1}).contiguous();
                     tensor.set_stream(decode_stream_);
                     if (batch[index].params.output_uint8) {
-                        auto uint8_tensor = lfs::core::Tensor::empty(
-                            tensor.shape(), lfs::core::Device::CUDA, lfs::core::DataType::UInt8);
+                        auto uint8_tensor = geosun::splat::core::Tensor::empty(
+                            tensor.shape(), geosun::splat::core::Device::CUDA, geosun::splat::core::DataType::UInt8);
                         uint8_tensor.set_stream(decode_stream_);
                         cuda::launch_float32_chw_to_uint8_chw(
                             tensor.ptr<float>(), uint8_tensor.ptr<uint8_t>(),
@@ -3023,23 +3023,23 @@ namespace lfs::io {
                             auto sidecar = decode_cached_sidecar(batch[i], decode_stream_);
                             if (!sidecar.is_valid() || sidecar.numel() == 0) {
                                 LOG_WARN("[PipelinedImageLoader] GPU sidecar decode failed for {}",
-                                         lfs::core::path_to_utf8(batch[i].path));
+                                         geosun::splat::core::path_to_utf8(batch[i].path));
                                 throw std::runtime_error("Invalid sidecar tensor");
                             }
                             complete_sidecar(batch[i], std::move(sidecar));
                         } else if (batch[i].is_mask) {
-                            lfs::core::Tensor mask_tensor;
+                            geosun::splat::core::Tensor mask_tensor;
                             const auto& bytes = *batch[i].jpeg_data;
                             if (is_raw_pixel_cache(bytes)) {
-                                mask_tensor = lfs::core::cuda::normalize_mask_bytes(
+                                mask_tensor = geosun::splat::core::cuda::normalize_mask_bytes(
                                     decode_raw_pixel_cache(bytes, decode_stream_));
                             } else if (is_lossless_sidecar_cache(bytes)) {
                                 // UINT8 sidecars decode to raw bytes; UINT16 sidecars (16-bit alpha)
                                 // decode to normalized Float32.
                                 auto raw = decode_lossless_sidecar_to_gpu(
                                     bytes, decode_stream_, false, true, !batch[i].alpha_is_transparency);
-                                mask_tensor = raw.dtype() == lfs::core::DataType::UInt8
-                                                  ? lfs::core::cuda::normalize_mask_bytes(raw)
+                                mask_tensor = raw.dtype() == geosun::splat::core::DataType::UInt8
+                                                  ? geosun::splat::core::cuda::normalize_mask_bytes(raw)
                                                   : raw;
                             } else {
                                 mask_tensor = decoder->load_image_from_memory_gpu(
@@ -3048,7 +3048,7 @@ namespace lfs::io {
 
                             if (!mask_tensor.is_valid() || mask_tensor.numel() == 0) {
                                 LOG_WARN("[PipelinedImageLoader] GPU mask decode failed for {}",
-                                         lfs::core::path_to_utf8(batch[i].path));
+                                         geosun::splat::core::path_to_utf8(batch[i].path));
                                 throw std::runtime_error("Invalid mask tensor");
                             }
 
@@ -3076,7 +3076,7 @@ namespace lfs::io {
 
                             if (!tensor.is_valid() || tensor.numel() == 0) {
                                 LOG_WARN("[PipelinedImageLoader] GPU decode failed for {}",
-                                         lfs::core::path_to_utf8(batch[i].path));
+                                         geosun::splat::core::path_to_utf8(batch[i].path));
                                 throw std::runtime_error("Invalid tensor");
                             }
 
@@ -3102,7 +3102,7 @@ namespace lfs::io {
                             LOG_WARN("[PipelinedImageLoader] Cached {} decode failed for {}; "
                                      "evicting cache entry and reprocessing: {}",
                                      kind,
-                                     lfs::core::path_to_utf8(item.path),
+                                     geosun::splat::core::path_to_utf8(item.path),
                                      message);
                             invalidate_cache_entry(item.cache_key);
                         }
@@ -3198,7 +3198,7 @@ namespace lfs::io {
             }
 
             try {
-                const lfs::core::CUDAStreamGuard worker_stream_guard(sidecar_stream);
+                const geosun::splat::core::CUDAStreamGuard worker_stream_guard(sidecar_stream);
                 // Wait before acquiring a decoder: with one cold worker/decoder,
                 // the sidecar queued ahead of this image must remain runnable.
                 if (item.rgb_mask_source.valid()) {
@@ -3227,21 +3227,21 @@ namespace lfs::io {
                     rgb.sync_to_stream(sidecar_stream);
                     alpha.sync_to_stream(sidecar_stream);
                     if (item.params.output_uint8) {
-                        auto rgb_uint8 = lfs::core::Tensor::empty(
-                            rgb.shape(), lfs::core::Device::CUDA, lfs::core::DataType::UInt8);
+                        auto rgb_uint8 = geosun::splat::core::Tensor::empty(
+                            rgb.shape(), geosun::splat::core::Device::CUDA, geosun::splat::core::DataType::UInt8);
                         cuda::launch_float32_chw_to_uint8_chw(
                             rgb.ptr<float>(), rgb_uint8.ptr<uint8_t>(), H, W, 3, sidecar_stream);
                         rgb = std::move(rgb_uint8);
                     }
 
                     if (item.undistort) {
-                        const auto scaled = lfs::core::prepare_undistort_params(
+                        const auto scaled = geosun::splat::core::prepare_undistort_params(
                             *item.undistort, static_cast<int>(W), static_cast<int>(H),
                             item.params.resize_factor,
                             item.params.max_width);
                         apply_requested_undistort(rgb, item.params);
                         const UndistortSlotGuard slot;
-                        alpha = lfs::core::undistort_mask_area(alpha, scaled, sidecar_stream);
+                        alpha = geosun::splat::core::undistort_mask_area(alpha, scaled, sidecar_stream);
                     }
                     apply_requested_sharpen(rgb, item.params);
 
@@ -3249,8 +3249,8 @@ namespace lfs::io {
                     {
                         const size_t alpha_h = alpha.shape()[0];
                         const size_t alpha_w = alpha.shape()[1];
-                        auto alpha_u16 = lfs::core::Tensor::empty(
-                            alpha.shape(), lfs::core::Device::CUDA, lfs::core::DataType::Float16);
+                        auto alpha_u16 = geosun::splat::core::Tensor::empty(
+                            alpha.shape(), geosun::splat::core::Device::CUDA, geosun::splat::core::DataType::Float16);
                         cuda::launch_float32_hwc_to_uint16_hwc(
                             alpha.ptr<float>(), reinterpret_cast<uint16_t*>(alpha_u16.data_ptr()),
                             alpha_h, alpha_w, 1, sidecar_stream);
@@ -3259,7 +3259,7 @@ namespace lfs::io {
                                 reinterpret_cast<const uint16_t*>(alpha_u16.data_ptr()), alpha.ptr<float>(),
                                 alpha_h, alpha_w, 1, sidecar_stream);
                         } else {
-                            lfs::core::cuda::normalize_mask_u16(
+                            geosun::splat::core::cuda::normalize_mask_u16(
                                 reinterpret_cast<const uint16_t*>(alpha_u16.data_ptr()), alpha.ptr<float>(),
                                 alpha_h * alpha_w, sidecar_stream);
                         }
@@ -3293,13 +3293,13 @@ namespace lfs::io {
 
                 } else if (item.is_mask || item.is_depth) {
                     const cudaStream_t aux_stream = sidecar_stream;
-                    const lfs::core::CUDAStreamGuard stream_guard(aux_stream);
-                    lfs::core::Tensor aux_tensor;
-                    lfs::core::Tensor depth_samples_u8; // an 8-bit depth file's samples, for the cache
+                    const geosun::splat::core::CUDAStreamGuard stream_guard(aux_stream);
+                    geosun::splat::core::Tensor aux_tensor;
+                    geosun::splat::core::Tensor depth_samples_u8; // an 8-bit depth file's samples, for the cache
                     bool used_gpu = false;
                     bool float_depth = false;
                     bool share_processed_mask_source = false;
-                    auto extension = lfs::core::path_to_utf8(item.path.extension());
+                    auto extension = geosun::splat::core::path_to_utf8(item.path.extension());
                     std::transform(extension.begin(), extension.end(), extension.begin(), [](unsigned char ch) {
                         return static_cast<char>(std::tolower(ch));
                     });
@@ -3343,8 +3343,8 @@ namespace lfs::io {
                         if (target_w != src_w || target_h != src_h) {
                             item.mask_source_promise->set_value(aux_tensor);
                             aux_tensor = item.params.mask_nearest
-                                             ? lfs::core::resize_mask_nearest(aux_tensor, target_h, target_w, aux_stream)
-                                             : lfs::core::lanczos_resize_grayscale(aux_tensor, target_h, target_w, 2, aux_stream, true);
+                                             ? geosun::splat::core::resize_mask_nearest(aux_tensor, target_h, target_w, aux_stream)
+                                             : geosun::splat::core::lanczos_resize_grayscale(aux_tensor, target_h, target_w, 2, aux_stream, true);
                         } else if (item.undistort) {
                             item.mask_source_promise->set_value(aux_tensor);
                         } else {
@@ -3356,22 +3356,22 @@ namespace lfs::io {
                     if (!used_gpu) {
                         int src_w = 0;
                         int src_h = 0;
-                        lfs::core::Tensor gpu_gray;
+                        geosun::splat::core::Tensor gpu_gray;
                         if (depth_16bit) {
                             int channels = 0;
                             stbi_us* const gray16 = stb_load_16(item.path, &src_w, &src_h, &channels, 1);
                             if (!gray16)
                                 throw std::runtime_error("Failed to decode 16-bit depth");
-                            const lfs::core::TensorShape shape(
+                            const geosun::splat::core::TensorShape shape(
                                 {static_cast<size_t>(src_h), static_cast<size_t>(src_w)});
                             // Float16 is only a 2-byte container for the uint16 samples (no UInt16 dtype).
-                            auto cpu_tensor = lfs::core::Tensor::from_blob(
-                                gray16, shape, lfs::core::Device::CPU, lfs::core::DataType::Float16);
-                            auto gpu_staging = cpu_tensor.to(lfs::core::Device::CUDA, aux_stream);
+                            auto cpu_tensor = geosun::splat::core::Tensor::from_blob(
+                                gray16, shape, geosun::splat::core::Device::CPU, geosun::splat::core::DataType::Float16);
+                            auto gpu_staging = cpu_tensor.to(geosun::splat::core::Device::CUDA, aux_stream);
                             synchronize_async_upload_before_free(gpu_staging.stream(), "depth");
                             stbi_image_free(gray16);
-                            gpu_gray = lfs::core::Tensor::empty(
-                                shape, lfs::core::Device::CUDA, lfs::core::DataType::Float32);
+                            gpu_gray = geosun::splat::core::Tensor::empty(
+                                shape, geosun::splat::core::Device::CUDA, geosun::splat::core::DataType::Float32);
                             cuda::launch_uint16_hwc_to_float32_hwc(
                                 reinterpret_cast<const uint16_t*>(gpu_staging.data_ptr()),
                                 gpu_gray.ptr<float>(),
@@ -3382,29 +3382,29 @@ namespace lfs::io {
                             if (gray_data) {
                                 src_w = w;
                                 src_h = h;
-                                auto cpu_tensor = lfs::core::Tensor::empty(
-                                    lfs::core::TensorShape({static_cast<size_t>(src_h), static_cast<size_t>(src_w)}),
-                                    lfs::core::Device::CPU,
-                                    lfs::core::DataType::UInt8);
+                                auto cpu_tensor = geosun::splat::core::Tensor::empty(
+                                    geosun::splat::core::TensorShape({static_cast<size_t>(src_h), static_cast<size_t>(src_w)}),
+                                    geosun::splat::core::Device::CPU,
+                                    geosun::splat::core::DataType::UInt8);
                                 std::memcpy(cpu_tensor.data_ptr(), gray_data, cpu_tensor.bytes());
-                                gpu_gray = cpu_tensor.to(lfs::core::Device::CUDA, aux_stream);
+                                gpu_gray = cpu_tensor.to(geosun::splat::core::Device::CUDA, aux_stream);
                                 stbi_image_free(gray_data);
                             } else if (item.is_depth) {
                                 // TIFF depth is accepted and read for anchor alignment by
                                 // image_io, but is not supported by stb. Keep its precision
                                 // and the same integer normalization as the anchor reader.
-                                const auto [data, width, height, channels] = lfs::core::load_image_float(item.path);
-                                const std::unique_ptr<float, decltype(&lfs::core::free_image_float)> pixels(
-                                    data, lfs::core::free_image_float);
+                                const auto [data, width, height, channels] = geosun::splat::core::load_image_float(item.path);
+                                const std::unique_ptr<float, decltype(&geosun::splat::core::free_image_float)> pixels(
+                                    data, geosun::splat::core::free_image_float);
                                 if (pixels && channels == 1) {
-                                    float_depth = lfs::core::image_quantization_step(item.path) == 0.0f;
+                                    float_depth = geosun::splat::core::image_quantization_step(item.path) == 0.0f;
                                     src_w = width;
                                     src_h = height;
-                                    auto cpu_tensor = lfs::core::Tensor::empty(
-                                        lfs::core::TensorShape({static_cast<size_t>(src_h), static_cast<size_t>(src_w)}),
-                                        lfs::core::Device::CPU, lfs::core::DataType::Float32);
+                                    auto cpu_tensor = geosun::splat::core::Tensor::empty(
+                                        geosun::splat::core::TensorShape({static_cast<size_t>(src_h), static_cast<size_t>(src_w)}),
+                                        geosun::splat::core::Device::CPU, geosun::splat::core::DataType::Float32);
                                     std::memcpy(cpu_tensor.data_ptr(), pixels.get(), cpu_tensor.bytes());
-                                    gpu_gray = cpu_tensor.to(lfs::core::Device::CUDA, aux_stream);
+                                    gpu_gray = cpu_tensor.to(geosun::splat::core::Device::CUDA, aux_stream);
                                 }
                             }
                             if (!gpu_gray.is_valid())
@@ -3416,24 +3416,24 @@ namespace lfs::io {
                         if (item.is_depth) {
                             // At its own size, depth is cached as decoded, 8-bit samples as 8-bit, and
                             // the trainer fits it where the loss reads it.
-                            if (item.prior_own_size && gpu_gray.dtype() == lfs::core::DataType::UInt8)
+                            if (item.prior_own_size && gpu_gray.dtype() == geosun::splat::core::DataType::UInt8)
                                 depth_samples_u8 = gpu_gray;
-                            if (gpu_gray.dtype() == lfs::core::DataType::UInt8)
-                                gpu_gray = gpu_gray.to(lfs::core::DataType::Float32).div(255.0f);
+                            if (gpu_gray.dtype() == geosun::splat::core::DataType::UInt8)
+                                gpu_gray = gpu_gray.to(geosun::splat::core::DataType::Float32).div(255.0f);
                             if (item.prior_own_size) {
                                 aux_tensor = std::move(gpu_gray);
                                 (void)aux_tensor.ptr<float>(); // materialized before the ready event
                             } else {
-                                aux_tensor = lfs::core::resize_depth_prior(gpu_gray, target_h, target_w, aux_stream);
+                                aux_tensor = geosun::splat::core::resize_depth_prior(gpu_gray, target_h, target_w, aux_stream);
                             }
                         } else if (target_w != src_w || target_h != src_h) {
                             aux_tensor = item.params.mask_nearest
-                                             ? lfs::core::resize_mask_nearest(gpu_gray, target_h, target_w, aux_stream)
-                                             : lfs::core::lanczos_resize_grayscale(gpu_gray, target_h, target_w, 2, aux_stream, true);
-                        } else if (gpu_gray.dtype() == lfs::core::DataType::Float32) {
+                                             ? geosun::splat::core::resize_mask_nearest(gpu_gray, target_h, target_w, aux_stream)
+                                             : geosun::splat::core::lanczos_resize_grayscale(gpu_gray, target_h, target_w, 2, aux_stream, true);
+                        } else if (gpu_gray.dtype() == geosun::splat::core::DataType::Float32) {
                             aux_tensor = std::move(gpu_gray);
                         } else {
-                            aux_tensor = lfs::core::cuda::normalize_mask_bytes(gpu_gray);
+                            aux_tensor = geosun::splat::core::cuda::normalize_mask_bytes(gpu_gray);
                         }
                     }
 
@@ -3442,29 +3442,29 @@ namespace lfs::io {
                             item.is_mask ? "Mask preprocessing produced an invalid tensor"
                                          : "Depth preprocessing produced an invalid tensor");
                     }
-                    if (item.is_mask && aux_tensor.dtype() == lfs::core::DataType::UInt8) {
-                        aux_tensor = lfs::core::cuda::normalize_mask_bytes(aux_tensor);
+                    if (item.is_mask && aux_tensor.dtype() == geosun::splat::core::DataType::UInt8) {
+                        aux_tensor = geosun::splat::core::cuda::normalize_mask_bytes(aux_tensor);
                     }
                     const size_t H = aux_tensor.shape()[0];
                     const size_t W = aux_tensor.shape()[1];
 
                     if (item.undistort) {
-                        const auto scaled = lfs::core::prepare_undistort_params(
+                        const auto scaled = geosun::splat::core::prepare_undistort_params(
                             *item.undistort,
                             static_cast<int>(W), static_cast<int>(H),
                             item.params.resize_factor,
                             item.params.max_width);
                         const UndistortSlotGuard slot;
                         aux_tensor = item.is_depth
-                                         ? lfs::core::undistort_depth_area(aux_tensor, scaled, aux_stream)
-                                         : lfs::core::undistort_mask_area(aux_tensor, scaled, aux_stream);
+                                         ? geosun::splat::core::undistort_depth_area(aux_tensor, scaled, aux_stream)
+                                         : geosun::splat::core::undistort_mask_area(aux_tensor, scaled, aux_stream);
                     }
 
                     // The first visit must use the same bytes as every cache visit.
                     const bool cache_raw_mask = item.is_mask && reserve_raw_cache(aux_tensor.numel());
-                    auto mask_bytes = item.is_mask ? lfs::core::cuda::quantize_mask_to_byte_grid(
+                    auto mask_bytes = item.is_mask ? geosun::splat::core::cuda::quantize_mask_to_byte_grid(
                                                          aux_tensor, cache_raw_mask || decoder || share_processed_mask_source)
-                                                   : lfs::core::Tensor{};
+                                                   : geosun::splat::core::Tensor{};
                     if (share_processed_mask_source)
                         item.mask_source_promise->set_value(mask_bytes);
                     if (cache_raw_mask) {
@@ -3473,7 +3473,7 @@ namespace lfs::io {
                                                                   encode_raw_pixel_cache(mask_bytes)));
                         } catch (...) {
                             LOG_DEBUG("[PipelinedImageLoader] Raw mask cache write skipped for {}: {}",
-                                      lfs::core::path_to_utf8(item.path), describe_current_exception("raw cache"));
+                                      geosun::splat::core::path_to_utf8(item.path), describe_current_exception("raw cache"));
                         }
                     } else if (item.is_mask && decoder) {
                         try {
@@ -3482,7 +3482,7 @@ namespace lfs::io {
                                               std::make_shared<std::vector<uint8_t>>(std::move(sidecar_bytes)));
                         } catch (...) {
                             LOG_DEBUG("[PipelinedImageLoader] Mask cache encode skipped for {}: {}",
-                                      lfs::core::path_to_utf8(item.path),
+                                      geosun::splat::core::path_to_utf8(item.path),
                                       describe_current_exception("sidecar cache encode exception"));
                         }
                     }
@@ -3503,7 +3503,7 @@ namespace lfs::io {
                             aux_tensor.ndim() == 2 &&
                             (static_cast<int>(aux_tensor.shape()[1]) != item.aux_target_width ||
                              static_cast<int>(aux_tensor.shape()[0]) != item.aux_target_height)) {
-                            aux_tensor = lfs::core::resize_depth_prior(
+                            aux_tensor = geosun::splat::core::resize_depth_prior(
                                 aux_tensor, item.aux_target_height, item.aux_target_width, aux_stream);
                         }
                         aux_tensor = aux_tensor.contiguous();
@@ -3533,7 +3533,7 @@ namespace lfs::io {
                     }
 
                 } else if (item.is_normal) {
-                    const lfs::core::CUDAStreamGuard stream_guard(sidecar_stream);
+                    const geosun::splat::core::CUDAStreamGuard stream_guard(sidecar_stream);
                     int src_w = 0;
                     int src_h = 0;
                     int channels = 0;
@@ -3546,48 +3546,48 @@ namespace lfs::io {
                     // shrinkage is fine.
                     const bool normal_16bit = stb_is_16_bit(item.path);
                     bool normal_float = false;
-                    lfs::core::Tensor gpu_staging;
+                    geosun::splat::core::Tensor gpu_staging;
                     if (normal_16bit) {
                         stbi_us* const rgb16 = stb_load_16(item.path, &src_w, &src_h, &channels, 3);
                         if (!rgb16)
                             throw std::runtime_error("Failed to decode 16-bit normal map");
                         // Float16 is only a 2-byte container for the uint16 samples (no UInt16 dtype).
-                        auto cpu_tensor = lfs::core::Tensor::from_blob(
+                        auto cpu_tensor = geosun::splat::core::Tensor::from_blob(
                             rgb16,
-                            lfs::core::TensorShape(
+                            geosun::splat::core::TensorShape(
                                 {static_cast<size_t>(src_h), static_cast<size_t>(src_w), 3}),
-                            lfs::core::Device::CPU, lfs::core::DataType::Float16);
-                        gpu_staging = cpu_tensor.to(lfs::core::Device::CUDA, sidecar_stream);
+                            geosun::splat::core::Device::CPU, geosun::splat::core::DataType::Float16);
+                        gpu_staging = cpu_tensor.to(geosun::splat::core::Device::CUDA, sidecar_stream);
                         synchronize_async_upload_before_free(gpu_staging.stream(), "normal");
                         stbi_image_free(rgb16);
                     } else {
                         stbi_uc* const rgb8 = stb_load(item.path, &src_w, &src_h, &channels, 3);
                         if (rgb8) {
-                            auto cpu_tensor = lfs::core::Tensor::from_blob(
+                            auto cpu_tensor = geosun::splat::core::Tensor::from_blob(
                                 rgb8,
-                                lfs::core::TensorShape(
+                                geosun::splat::core::TensorShape(
                                     {static_cast<size_t>(src_h), static_cast<size_t>(src_w), 3}),
-                                lfs::core::Device::CPU, lfs::core::DataType::UInt8);
-                            gpu_staging = cpu_tensor.to(lfs::core::Device::CUDA, sidecar_stream);
+                                geosun::splat::core::Device::CPU, geosun::splat::core::DataType::UInt8);
+                            gpu_staging = cpu_tensor.to(geosun::splat::core::Device::CUDA, sidecar_stream);
                             synchronize_async_upload_before_free(gpu_staging.stream(), "normal");
                             stbi_image_free(rgb8);
                         } else {
                             // TIFF priors are accepted by dataset loading but unsupported by stb.
                             // Keep native precision through the shared decoder and fused GPU transform.
-                            auto [pixels, width, height, count] = lfs::core::load_image_float(item.path);
-                            const std::unique_ptr<float, decltype(&lfs::core::free_image_float)> owned(
-                                pixels, &lfs::core::free_image_float);
+                            auto [pixels, width, height, count] = geosun::splat::core::load_image_float(item.path);
+                            const std::unique_ptr<float, decltype(&geosun::splat::core::free_image_float)> owned(
+                                pixels, &geosun::splat::core::free_image_float);
                             if (!pixels || count != 3)
                                 throw std::runtime_error("Failed to decode normal map");
                             src_w = width;
                             src_h = height;
                             normal_float = true;
-                            auto cpu_tensor = lfs::core::Tensor::from_blob(
+                            auto cpu_tensor = geosun::splat::core::Tensor::from_blob(
                                 pixels,
-                                lfs::core::TensorShape(
+                                geosun::splat::core::TensorShape(
                                     {static_cast<size_t>(src_h), static_cast<size_t>(src_w), 3}),
-                                lfs::core::Device::CPU, lfs::core::DataType::Float32);
-                            gpu_staging = cpu_tensor.to(lfs::core::Device::CUDA, sidecar_stream);
+                                geosun::splat::core::Device::CPU, geosun::splat::core::DataType::Float32);
+                            gpu_staging = cpu_tensor.to(geosun::splat::core::Device::CUDA, sidecar_stream);
                             synchronize_async_upload_before_free(gpu_staging.stream(), "normal");
                         }
                     }
@@ -3605,10 +3605,10 @@ namespace lfs::io {
 
                     const auto prior_transform = normal_prior_transform(item);
 
-                    auto normal_tensor = lfs::core::Tensor::empty(
-                        lfs::core::TensorShape(
+                    auto normal_tensor = geosun::splat::core::Tensor::empty(
+                        geosun::splat::core::TensorShape(
                             {3, static_cast<size_t>(src_h), static_cast<size_t>(src_w)}),
-                        lfs::core::Device::CUDA, lfs::core::DataType::Float32);
+                        geosun::splat::core::Device::CUDA, geosun::splat::core::DataType::Float32);
                     if (normal_float) {
                         cuda::launch_normal_prior_f32_hwc_to_float32_chw(
                             gpu_staging.ptr<float>(), normal_tensor.ptr<float>(),
@@ -3630,21 +3630,21 @@ namespace lfs::io {
 
                     if (!item.prior_own_size) {
                         const auto [target_w, target_h] = sidecar_target_size(item, src_w, src_h);
-                        normal_tensor = lfs::core::resize_normal_prior(normal_tensor, target_h, target_w, sidecar_stream);
+                        normal_tensor = geosun::splat::core::resize_normal_prior(normal_tensor, target_h, target_w, sidecar_stream);
                     }
 
                     if (!normal_tensor.is_valid() || normal_tensor.ndim() != 3 || normal_tensor.shape()[0] != 3) {
                         throw std::runtime_error("Normal preprocessing produced an invalid tensor");
                     }
                     if (item.undistort) {
-                        const auto scaled = lfs::core::prepare_undistort_params(
+                        const auto scaled = geosun::splat::core::prepare_undistort_params(
                             *item.undistort,
                             static_cast<int>(normal_tensor.shape()[2]),
                             static_cast<int>(normal_tensor.shape()[1]),
                             item.params.resize_factor,
                             item.params.max_width);
                         const UndistortSlotGuard slot;
-                        normal_tensor = lfs::core::undistort_normal_area(
+                        normal_tensor = geosun::splat::core::undistort_normal_area(
                             normal_tensor, scaled, sidecar_stream);
                     }
 
@@ -3652,7 +3652,7 @@ namespace lfs::io {
                         normal_tensor.ndim() == 3 &&
                         (static_cast<int>(normal_tensor.shape()[2]) != item.aux_target_width ||
                          static_cast<int>(normal_tensor.shape()[1]) != item.aux_target_height)) {
-                        normal_tensor = lfs::core::resize_normal_prior(
+                        normal_tensor = geosun::splat::core::resize_normal_prior(
                             normal_tensor, item.aux_target_height, item.aux_target_width, sidecar_stream);
                     }
                     normal_tensor = normal_tensor.contiguous();
@@ -3677,8 +3677,8 @@ namespace lfs::io {
                     item.params.cuda_stream = sidecar_stream;
                     std::optional<MaskedImageFill> fill;
                     if (item.fill_masked_rgb && (item.rgb_mask_path || item.rgb_mask)) {
-                        lfs::core::Tensor mask;
-                        auto mask_extension = item.rgb_mask_path ? lfs::core::path_to_utf8(item.rgb_mask_path->extension()) : std::string{};
+                        geosun::splat::core::Tensor mask;
+                        auto mask_extension = item.rgb_mask_path ? geosun::splat::core::path_to_utf8(item.rgb_mask_path->extension()) : std::string{};
                         std::transform(mask_extension.begin(), mask_extension.end(), mask_extension.begin(), [](unsigned char ch) {
                             return static_cast<char>(std::tolower(ch));
                         });
@@ -3702,12 +3702,12 @@ namespace lfs::io {
                                 mask = load_mask_image_cpu_decoded(*item.rgb_mask_path, fill_mask_params).squeeze(0);
                             }
                         }
-                        if (from_sidecar && tiff_sidecar && mask.dtype() == lfs::core::DataType::Float32)
-                            mask = lfs::core::cuda::mask_values_to_byte_grid(mask);
+                        if (from_sidecar && tiff_sidecar && mask.dtype() == geosun::splat::core::DataType::Float32)
+                            mask = geosun::splat::core::cuda::mask_values_to_byte_grid(mask);
                         fill.emplace(MaskedImageFill{.mask = std::move(mask), .invert = item.mask_params.invert, .threshold = item.mask_params.threshold, .keep_high_band = item.mask_keep_high_band, .keep_segment_band = item.mask_keep_segment_band, .resize_factor = item.params.resize_factor, .max_width = item.params.max_width});
                         item.params.masked_fill = &*fill;
                     }
-                    lfs::core::Tensor decoded;
+                    geosun::splat::core::Tensor decoded;
                     bool used_gpu = false;
 
                     if (decoder && item.is_original_jpeg) {
@@ -3760,7 +3760,7 @@ namespace lfs::io {
                 const auto message = describe_current_exception("non-standard image loader exception");
                 if (item.alpha_as_mask) {
                     LOG_WARN("[PipelinedImageLoader] Alpha-as-mask failed {}: {} - loading as RGB",
-                             lfs::core::path_to_utf8(item.path), message);
+                             geosun::splat::core::path_to_utf8(item.path), message);
                     try {
                         auto decoded = decode_file_on_cpu(item.path, item.params);
                         apply_requested_undistort(decoded, item.params);
@@ -3780,7 +3780,7 @@ namespace lfs::io {
                         const auto fallback_message =
                             describe_current_exception("non-standard RGB fallback exception");
                         LOG_ERROR("[PipelinedImageLoader] RGB fallback also failed {}: {}",
-                                  lfs::core::path_to_utf8(item.path),
+                                  geosun::splat::core::path_to_utf8(item.path),
                                   fallback_message);
                         publish_image_failure(item.sequence_id, item.loader_generation,
                                               item.path, fallback_message);
@@ -3788,7 +3788,7 @@ namespace lfs::io {
                 } else if (item.is_mask || item.is_depth || item.is_normal) {
                     LOG_WARN("[PipelinedImageLoader] Cold process {} error {}: {} - continuing without it",
                              item.is_mask ? "mask" : (item.is_depth ? "depth" : "normal"),
-                             lfs::core::path_to_utf8(item.path), message);
+                             geosun::splat::core::path_to_utf8(item.path), message);
                     std::unique_lock<std::mutex> lock(pending_pairs_mutex_);
                     const auto kind = item.is_mask    ? SidecarKind::Mask
                                       : item.is_depth ? SidecarKind::Depth
@@ -3797,7 +3797,7 @@ namespace lfs::io {
                                         kind, item.path, message, lock);
                 } else {
                     LOG_ERROR("[PipelinedImageLoader] Cold process error {}: {}",
-                              lfs::core::path_to_utf8(item.path), message);
+                              geosun::splat::core::path_to_utf8(item.path), message);
                     publish_image_failure(item.sequence_id, item.loader_generation,
                                           item.path, message);
                 }
@@ -3805,4 +3805,4 @@ namespace lfs::io {
         }
     }
 
-} // namespace lfs::io
+} // namespace geosun::splat::io

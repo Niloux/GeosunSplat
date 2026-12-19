@@ -48,7 +48,7 @@ namespace {
             const auto ticks = std::chrono::steady_clock::now().time_since_epoch().count();
             path = fs::temp_directory_path() / ("geosunsplat_contract_test_" + tag + "_" + std::to_string(ticks));
             std::error_code ec;
-            lfs::core::native_fs::create_directories(path, ec);
+            geosun::splat::core::native_fs::create_directories(path, ec);
         }
 
         ~ScopedTempDir() {
@@ -57,11 +57,11 @@ namespace {
         }
     };
 
-    std::shared_ptr<lfs::core::Camera> make_test_camera(
+    std::shared_ptr<geosun::splat::core::Camera> make_test_camera(
         const std::string& image_name,
         const int uid,
         const int camera_id) {
-        using namespace lfs::core;
+        using namespace geosun::splat::core;
         return std::make_shared<Camera>(
             Tensor::eye(3, Device::CPU),
             Tensor::zeros({3}, Device::CPU),
@@ -80,14 +80,14 @@ namespace {
         ScopedTempDir root("bundle");
         const fs::path bundle_path = root.path / "scene.dat";
 
-        lfs::io::SceneBundle in;
-        in.flags = lfs::io::SceneBundle::kFlagHasCropbox |
-                   lfs::io::SceneBundle::kFlagHasCropboxRotation |
-                   lfs::io::SceneBundle::kFlagHasRollingShutter |
-                   lfs::io::SceneBundle::kFlagRsReadoutRows |
-                   lfs::io::SceneBundle::kFlagHasBlurWeights |
-                   lfs::io::SceneBundle::kFlagHasSupervision |
-                   lfs::io::SceneBundle::kFlagHasSolidMaskBand;
+        geosun::splat::io::SceneBundle in;
+        in.flags = geosun::splat::io::SceneBundle::kFlagHasCropbox |
+                   geosun::splat::io::SceneBundle::kFlagHasCropboxRotation |
+                   geosun::splat::io::SceneBundle::kFlagHasRollingShutter |
+                   geosun::splat::io::SceneBundle::kFlagRsReadoutRows |
+                   geosun::splat::io::SceneBundle::kFlagHasBlurWeights |
+                   geosun::splat::io::SceneBundle::kFlagHasSupervision |
+                   geosun::splat::io::SceneBundle::kFlagHasSolidMaskBand;
         in.geom_point_count = 3500000;
         in.registered_images = 12;
         in.selected_images = 10;
@@ -96,7 +96,7 @@ namespace {
         in.cropbox_rotation = {1.5, -2.25, 45.0};
         in.rs_cameras.push_back({1, 0.015});
 
-        lfs::io::SceneBundle::ImageRecord rec;
+        geosun::splat::io::SceneBundle::ImageRecord rec;
         rec.name = R"(L\0001.JPG)";
         rec.camera_id = 1;
         rec.image_id = 7;
@@ -108,9 +108,9 @@ namespace {
         rec.rs_translation = {0.015 * 0.5, 0.015 * -0.25, 0.015 * 0.1};
         in.images.push_back(rec);
 
-        ASSERT_TRUE(lfs::io::write_scene_bundle(bundle_path, in).has_value());
+        ASSERT_TRUE(geosun::splat::io::write_scene_bundle(bundle_path, in).has_value());
 
-        const auto out = lfs::io::read_scene_bundle(bundle_path);
+        const auto out = geosun::splat::io::read_scene_bundle(bundle_path);
         ASSERT_TRUE(out.has_value()) << out.error();
         EXPECT_EQ(out->flags, in.flags);
         EXPECT_EQ(out->geom_point_count, in.geom_point_count);
@@ -142,7 +142,7 @@ namespace {
             std::ofstream out_f(p, std::ios::binary);
             out_f.write(reinterpret_cast<const char*>(corrupted.data()), static_cast<std::streamsize>(corrupted.size()));
             out_f.close();
-            EXPECT_FALSE(lfs::io::read_scene_bundle(p).has_value());
+            EXPECT_FALSE(geosun::splat::io::read_scene_bundle(p).has_value());
         }
 
         // 2. Truncated file.
@@ -151,38 +151,38 @@ namespace {
             std::ofstream out_f(p, std::ios::binary);
             out_f.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size() - 10));
             out_f.close();
-            EXPECT_FALSE(lfs::io::read_scene_bundle(p).has_value());
+            EXPECT_FALSE(geosun::splat::io::read_scene_bundle(p).has_value());
         }
 
         // 3. Wrong magic with recomputed checksum.
         {
             auto bad_magic = bytes;
             bad_magic[0] = 'X';
-            const uint64_t h = lfs::io::detail::scene_bundle_fnv1a64(bad_magic.data(), bad_magic.size() - 8);
+            const uint64_t h = geosun::splat::io::detail::scene_bundle_fnv1a64(bad_magic.data(), bad_magic.size() - 8);
             std::memcpy(bad_magic.data() + bad_magic.size() - 8, &h, sizeof(h));
             const fs::path p = root.path / "bad_magic.dat";
             std::ofstream out_f(p, std::ios::binary);
             out_f.write(reinterpret_cast<const char*>(bad_magic.data()), static_cast<std::streamsize>(bad_magic.size()));
             out_f.close();
-            EXPECT_FALSE(lfs::io::read_scene_bundle(p).has_value());
+            EXPECT_FALSE(geosun::splat::io::read_scene_bundle(p).has_value());
         }
 
         // 4. Wrong version with recomputed checksum.
         {
             auto bad_ver = bytes;
             bad_ver[4] = 99;
-            const uint64_t h = lfs::io::detail::scene_bundle_fnv1a64(bad_ver.data(), bad_ver.size() - 8);
+            const uint64_t h = geosun::splat::io::detail::scene_bundle_fnv1a64(bad_ver.data(), bad_ver.size() - 8);
             std::memcpy(bad_ver.data() + bad_ver.size() - 8, &h, sizeof(h));
             const fs::path p = root.path / "bad_ver.dat";
             std::ofstream out_f(p, std::ios::binary);
             out_f.write(reinterpret_cast<const char*>(bad_ver.data()), static_cast<std::streamsize>(bad_ver.size()));
             out_f.close();
-            EXPECT_FALSE(lfs::io::read_scene_bundle(p).has_value());
+            EXPECT_FALSE(geosun::splat::io::read_scene_bundle(p).has_value());
         }
     }
 
     TEST(CrossRepoContracts, CheckpointParamsCropboxRoundTrip) {
-        using namespace lfs::core;
+        using namespace geosun::splat::core;
         const auto base_opt = param::OptimizationParameters::mrnf_defaults();
         const param::DatasetConfig base_ds{};
 
@@ -272,14 +272,14 @@ namespace {
     TEST(CrossRepoContracts, RollingShutterPathNormalization) {
         ScopedTempDir root("rs");
 
-        lfs::io::SceneBundle bundle;
-        bundle.flags = lfs::io::SceneBundle::kFlagHasRollingShutter |
-                       lfs::io::SceneBundle::kFlagRsReadoutRows;
+        geosun::splat::io::SceneBundle bundle;
+        bundle.flags = geosun::splat::io::SceneBundle::kFlagHasRollingShutter |
+                       geosun::splat::io::SceneBundle::kFlagRsReadoutRows;
         bundle.registered_images = 1;
         bundle.selected_images = 1;
         bundle.rs_cameras.push_back({1, 0.02});
 
-        lfs::io::SceneBundle::ImageRecord rec;
+        geosun::splat::io::SceneBundle::ImageRecord rec;
         rec.name = R"(L\0001.JPG)";
         rec.camera_id = 1;
         rec.image_id = 1;
@@ -288,17 +288,17 @@ namespace {
         rec.rs_translation = {0.02 * 1.0, 0.02 * 2.0, 0.02 * -0.5};
         bundle.images.push_back(rec);
 
-        ASSERT_TRUE(lfs::io::write_scene_bundle(root.path / "scene.dat", bundle).has_value());
+        ASSERT_TRUE(geosun::splat::io::write_scene_bundle(root.path / "scene.dat", bundle).has_value());
 
-        const auto table_opt = lfs::training::read_rolling_shutter(root.path);
+        const auto table_opt = geosun::splat::training::read_rolling_shutter(root.path);
         ASSERT_TRUE(table_opt.has_value()) << table_opt.error();
         ASSERT_TRUE(table_opt->has_value());
 
         auto cam_slash = make_test_camera("L/0001.JPG", 0, 1);
         auto cam_backslash = make_test_camera(R"(L\0001.JPG)", 1, 1);
-        const std::vector<std::shared_ptr<lfs::core::Camera>> cams = {cam_slash, cam_backslash};
+        const std::vector<std::shared_ptr<geosun::splat::core::Camera>> cams = {cam_slash, cam_backslash};
 
-        const auto attached = lfs::training::attach_rolling_shutter(**table_opt, cams);
+        const auto attached = geosun::splat::training::attach_rolling_shutter(**table_opt, cams);
         ASSERT_TRUE(attached.has_value()) << attached.error();
         for (const auto& cam : cams) {
             ASSERT_TRUE(cam->rolling_shutter().has_value());
@@ -322,11 +322,11 @@ namespace {
                 "translation_m": [0.02, 0.04, -0.01]
             }]
         })";
-        const auto parsed = lfs::training::parse_rolling_shutter(rs_json);
+        const auto parsed = geosun::splat::training::parse_rolling_shutter(rs_json);
         ASSERT_TRUE(parsed.has_value()) << parsed.error();
         auto cam_json = make_test_camera("L/0001.JPG", 2, 1);
-        const std::vector<std::shared_ptr<lfs::core::Camera>> json_cams = {cam_json};
-        ASSERT_TRUE(lfs::training::attach_rolling_shutter(*parsed, json_cams).has_value());
+        const std::vector<std::shared_ptr<geosun::splat::core::Camera>> json_cams = {cam_json};
+        ASSERT_TRUE(geosun::splat::training::attach_rolling_shutter(*parsed, json_cams).has_value());
         ASSERT_TRUE(cam_json->rolling_shutter().has_value());
 #endif
     }
@@ -334,16 +334,16 @@ namespace {
     TEST(CrossRepoContracts, LasPriorAndPhotometricSidecarFromSceneBundle) {
         ScopedTempDir root("sidecars");
 
-        lfs::io::SceneBundle bundle;
-        bundle.flags = lfs::io::SceneBundle::kFlagHasSsiDepth |
-                       lfs::io::SceneBundle::kFlagHasRayDistance |
-                       lfs::io::SceneBundle::kFlagHasNormalsCameraOpenCV |
-                       lfs::io::SceneBundle::kFlagHasMetricDepthRanges |
-                       lfs::io::SceneBundle::kFlagHasBlurWeights;
+        geosun::splat::io::SceneBundle bundle;
+        bundle.flags = geosun::splat::io::SceneBundle::kFlagHasSsiDepth |
+                       geosun::splat::io::SceneBundle::kFlagHasRayDistance |
+                       geosun::splat::io::SceneBundle::kFlagHasNormalsCameraOpenCV |
+                       geosun::splat::io::SceneBundle::kFlagHasMetricDepthRanges |
+                       geosun::splat::io::SceneBundle::kFlagHasBlurWeights;
         bundle.registered_images = 1;
         bundle.selected_images = 1;
 
-        lfs::io::SceneBundle::ImageRecord rec;
+        geosun::splat::io::SceneBundle::ImageRecord rec;
         rec.name = R"(L\0001.JPG)";
         rec.camera_id = 1;
         rec.image_id = 1;
@@ -352,9 +352,9 @@ namespace {
         rec.depth_max_m = 25.0f;
         bundle.images.push_back(rec);
 
-        ASSERT_TRUE(lfs::io::write_scene_bundle(root.path / "scene.dat", bundle).has_value());
+        ASSERT_TRUE(geosun::splat::io::write_scene_bundle(root.path / "scene.dat", bundle).has_value());
 
-        const auto prior = lfs::training::read_las_prior_sidecar(root.path);
+        const auto prior = geosun::splat::training::read_las_prior_sidecar(root.path);
         ASSERT_TRUE(prior.has_value());
         EXPECT_TRUE(prior->ssi_depth);
         EXPECT_TRUE(prior->ray_distance);
@@ -366,7 +366,7 @@ namespace {
         EXPECT_FLOAT_EQ(range_it->second.max_distance_m, 25.0f);
 
         auto cam = make_test_camera("L/0001.JPG", 7, 1);
-        lfs::training::PhotometricWeightsSidecar weights;
+        geosun::splat::training::PhotometricWeightsSidecar weights;
         weights.load(root.path, {cam});
         EXPECT_TRUE(weights.has_weights());
         EXPECT_EQ(weights.count(), 1u);
@@ -376,7 +376,7 @@ namespace {
     }
 
     TEST(CrossRepoContracts, ScenePolicyAdaptiveVramAndUnifiedScaling) {
-        using namespace lfs::core::param;
+        using namespace geosun::splat::core::param;
 
         // 1. 8 GiB VRAM + 1200 images + 10M geom points -> max_cap == 9900000, iterations == 48000 (scaled schedule).
         {
@@ -385,14 +385,14 @@ namespace {
             params.optimization.use_depth_loss = true;
             params.optimization.use_normal_loss = true;
 
-            lfs::io::SceneBundle bundle;
-            bundle.flags = lfs::io::SceneBundle::kFlagHasSupervision;
+            geosun::splat::io::SceneBundle bundle;
+            bundle.flags = geosun::splat::io::SceneBundle::kFlagHasSupervision;
             bundle.registered_images = 1200;
             bundle.geom_point_count = 10000000;
 
-            lfs::io::ScenePolicyOptions opts;
+            geosun::splat::io::ScenePolicyOptions opts;
             opts.vram_gb_override = 8.0;
-            ASSERT_TRUE(lfs::io::apply_scene_bundle_policy(params, bundle, opts).has_value());
+            ASSERT_TRUE(geosun::splat::io::apply_scene_bundle_policy(params, bundle, opts).has_value());
             EXPECT_EQ(params.optimization.max_cap, 9900000);
             EXPECT_EQ(params.optimization.iterations, 48000u);
             EXPECT_GT(params.optimization.stop_refine, 25000u);
@@ -406,14 +406,14 @@ namespace {
         {
             TrainingParameters params;
             params.optimization = OptimizationParameters::mrnf_defaults();
-            lfs::io::SceneBundle bundle;
+            geosun::splat::io::SceneBundle bundle;
             bundle.flags = 0; // No supervision flag -> disables auto depth/normal loss
             bundle.registered_images = 296;
             bundle.geom_point_count = 800000;
 
-            lfs::io::ScenePolicyOptions opts;
+            geosun::splat::io::ScenePolicyOptions opts;
             opts.vram_gb_override = 24.0;
-            ASSERT_TRUE(lfs::io::apply_scene_bundle_policy(params, bundle, opts).has_value());
+            ASSERT_TRUE(geosun::splat::io::apply_scene_bundle_policy(params, bundle, opts).has_value());
             EXPECT_EQ(params.optimization.iterations, 21000u);
             EXPECT_EQ(params.optimization.max_cap, 2400000);
             EXPECT_FALSE(params.optimization.use_depth_loss);
@@ -424,7 +424,7 @@ namespace {
             eval_params.optimization = OptimizationParameters::mrnf_defaults();
             eval_params.optimization.enable_eval = true;
             eval_params.dataset.test_every = 8;
-            ASSERT_TRUE(lfs::io::apply_scene_bundle_policy(eval_params, bundle, opts).has_value());
+            ASSERT_TRUE(geosun::splat::io::apply_scene_bundle_policy(eval_params, bundle, opts).has_value());
             EXPECT_EQ(eval_params.optimization.iterations, 20000u);
         }
 
@@ -432,14 +432,14 @@ namespace {
         {
             TrainingParameters params;
             params.optimization = OptimizationParameters::mrnf_defaults();
-            lfs::io::SceneBundle bundle;
+            geosun::splat::io::SceneBundle bundle;
             bundle.registered_images = 550;
             bundle.geom_point_count = 2000000;
 
-            lfs::io::ScenePolicyOptions opts;
+            geosun::splat::io::ScenePolicyOptions opts;
             opts.explicit_iterations = 10000;
             opts.vram_gb_override = 24.0;
-            ASSERT_TRUE(lfs::io::apply_scene_bundle_policy(params, bundle, opts).has_value());
+            ASSERT_TRUE(geosun::splat::io::apply_scene_bundle_policy(params, bundle, opts).has_value());
             EXPECT_EQ(params.optimization.iterations, 10000u);
             EXPECT_LT(params.optimization.stop_refine, 10000u);
             EXPECT_EQ(params.optimization.eval_steps.back(), 10000u);
@@ -447,43 +447,43 @@ namespace {
     }
 
     TEST(CrossRepoContracts, SceneBundleCacheAvoidsRedundantReads) {
-        lfs::io::clear_scene_bundle_cache();
+        geosun::splat::io::clear_scene_bundle_cache();
         ScopedTempDir root("bundle_cache");
         const fs::path bundle_path = root.path / "scene.dat";
 
-        lfs::io::SceneBundle b1;
+        geosun::splat::io::SceneBundle b1;
         b1.geom_point_count = 500000;
         b1.registered_images = 1;
-        lfs::io::SceneBundle::ImageRecord r1;
+        geosun::splat::io::SceneBundle::ImageRecord r1;
         r1.name = "L/0001.JPG";
         r1.camera_id = 1;
         r1.image_id = 1;
         b1.images.push_back(r1);
-        ASSERT_TRUE(lfs::io::write_scene_bundle(bundle_path, b1).has_value());
+        ASSERT_TRUE(geosun::splat::io::write_scene_bundle(bundle_path, b1).has_value());
 
-        const auto first = lfs::io::read_scene_bundle_cached(bundle_path);
+        const auto first = geosun::splat::io::read_scene_bundle_cached(bundle_path);
         ASSERT_TRUE(first.has_value()) << first.error();
-        const auto second = lfs::io::read_scene_bundle_cached(bundle_path);
+        const auto second = geosun::splat::io::read_scene_bundle_cached(bundle_path);
         ASSERT_TRUE(second.has_value()) << second.error();
         EXPECT_EQ(first->get(), second->get());
 
         // Rewrite with different size/content; cache must invalidate automatically.
         b1.geom_point_count = 900000;
-        lfs::io::SceneBundle::ImageRecord r2;
+        geosun::splat::io::SceneBundle::ImageRecord r2;
         r2.name = "R/0002.JPG";
         r2.camera_id = 2;
         r2.image_id = 2;
         b1.images.push_back(r2);
-        ASSERT_TRUE(lfs::io::write_scene_bundle(bundle_path, b1).has_value());
+        ASSERT_TRUE(geosun::splat::io::write_scene_bundle(bundle_path, b1).has_value());
 
-        const auto third = lfs::io::read_scene_bundle_cached(bundle_path);
+        const auto third = geosun::splat::io::read_scene_bundle_cached(bundle_path);
         ASSERT_TRUE(third.has_value()) << third.error();
         EXPECT_NE(first->get(), third->get());
         EXPECT_EQ((*third)->geom_point_count, 900000u);
         EXPECT_EQ((*third)->images.size(), 2u);
 
-        lfs::io::clear_scene_bundle_cache();
-        const auto fourth = lfs::io::read_scene_bundle_cached(bundle_path);
+        geosun::splat::io::clear_scene_bundle_cache();
+        const auto fourth = geosun::splat::io::read_scene_bundle_cached(bundle_path);
         ASSERT_TRUE(fourth.has_value()) << fourth.error();
         EXPECT_NE(third->get(), fourth->get());
     }

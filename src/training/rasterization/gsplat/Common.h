@@ -85,13 +85,13 @@ namespace gsplat_lfs {
     inline size_t checked_multiply(const size_t lhs,
                                    const size_t rhs,
                                    const std::string_view quantity) {
-        return lfs::core::checked_product(lhs, rhs, quantity);
+        return geosun::splat::core::checked_product(lhs, rhs, quantity);
     }
 
     inline size_t checked_bytes(const size_t count,
                                 const size_t element_size,
                                 const std::string_view allocation) {
-        return lfs::core::checked_product(count, element_size, allocation);
+        return geosun::splat::core::checked_product(count, element_size, allocation);
     }
 
 #if LFS_CUDA_FAILURE_INJECTION_ENABLED
@@ -102,7 +102,7 @@ namespace gsplat_lfs {
         if (cuda_allocation_failure_is_forced()) [[unlikely]] {
             LFS_ASSERT_MSG(
                 false,
-                lfs::core::detail::format_cuda_safe(
+                geosun::splat::core::detail::format_cuda_safe(
                     "CUDA allocation for '{}' failed (injected)", label));
         }
     }
@@ -165,7 +165,7 @@ namespace gsplat_lfs {
             }
             void* const ptr = std::exchange(ptr_, nullptr);
             bytes_ = 0;
-            if (lfs::core::gpu_process_teardown_started()) {
+            if (geosun::splat::core::gpu_process_teardown_started()) {
                 stream_ = nullptr;
                 return;
             }

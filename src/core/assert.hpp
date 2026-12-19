@@ -12,7 +12,7 @@
 #define LFS_ASSERT(condition)                                                        \
     do {                                                                             \
         if (!(condition)) [[unlikely]] {                                             \
-            ::lfs::core::detail::assertion_failed(                                   \
+            ::geosun::splat::core::detail::assertion_failed(                                   \
                 "LFS boundary contract", #condition, {}, LFS_SOURCE_SITE_CURRENT()); \
         }                                                                            \
     } while (false)
@@ -20,7 +20,7 @@
 #define LFS_ASSERT_MSG(condition, message)                                                  \
     do {                                                                                    \
         if (!(condition)) [[unlikely]] {                                                    \
-            ::lfs::core::detail::assertion_failed(                                          \
+            ::geosun::splat::core::detail::assertion_failed(                                          \
                 "LFS boundary contract", #condition, (message), LFS_SOURCE_SITE_CURRENT()); \
         }                                                                                   \
     } while (false)
@@ -37,7 +37,7 @@
 #define LFS_DEBUG_ASSERT_MSG(condition, message)                                          \
     do {                                                                                  \
         if (!(condition)) [[unlikely]] {                                                  \
-            ::lfs::core::detail::assertion_failed(                                        \
+            ::geosun::splat::core::detail::assertion_failed(                                        \
                 "LFS debug invariant", #condition, (message), LFS_SOURCE_SITE_CURRENT()); \
         }                                                                                 \
     } while (false)

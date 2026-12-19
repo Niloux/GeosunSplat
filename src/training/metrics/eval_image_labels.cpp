@@ -22,7 +22,7 @@
 #define STBTT_STATIC
 #include <stb_truetype.h>
 
-namespace lfs::training {
+namespace geosun::splat::training {
 
     namespace {
         constexpr float kBandValue = 0.12f;
@@ -42,12 +42,12 @@ namespace lfs::training {
 
             auto font = std::make_unique<CaptionFont>();
             std::ifstream in;
-            if (lfs::core::open_file_for_read(path, std::ios::in | std::ios::binary, in))
+            if (geosun::splat::core::open_file_for_read(path, std::ios::in | std::ios::binary, in))
                 font->bytes.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
             if (font->bytes.empty() ||
                 !stbtt_InitFont(&font->info, font->bytes.data(), stbtt_GetFontOffsetForIndex(font->bytes.data(), 0))) {
                 LOG_WARN("Eval: caption font '{}' is unreadable; evaluation images are saved without captions",
-                         lfs::core::path_to_utf8(path));
+                         geosun::splat::core::path_to_utf8(path));
                 font.reset();
             }
             return (fonts[path] = std::move(font)).get();
@@ -55,14 +55,14 @@ namespace lfs::training {
     } // namespace
 
     std::filesystem::path default_caption_font() {
-        return lfs::core::getFontsDir() / "Inter-SemiBold.ttf";
+        return geosun::splat::core::getFontsDir() / "Inter-SemiBold.ttf";
     }
 
     int caption_band_height(const int tile_height) {
         return std::clamp(tile_height / 20, 20, 128);
     }
 
-    lfs::core::Tensor caption_band(const std::span<const ImageCaption> captions, const int width, const int height,
+    geosun::splat::core::Tensor caption_band(const std::span<const ImageCaption> captions, const int width, const int height,
                                    const std::filesystem::path& font_path) {
         assert(width > 0 && height > 0);
         std::vector<float> pixels(static_cast<size_t>(3) * height * width, kBandValue);
@@ -122,9 +122,9 @@ namespace lfs::training {
                 }
             }
         }
-        return lfs::core::Tensor::from_vector(
-            pixels, lfs::core::TensorShape({size_t{3}, static_cast<size_t>(height), static_cast<size_t>(width)}),
-            lfs::core::Device::CUDA);
+        return geosun::splat::core::Tensor::from_vector(
+            pixels, geosun::splat::core::TensorShape({size_t{3}, static_cast<size_t>(height), static_cast<size_t>(width)}),
+            geosun::splat::core::Device::CUDA);
     }
 
-} // namespace lfs::training
+} // namespace geosun::splat::training

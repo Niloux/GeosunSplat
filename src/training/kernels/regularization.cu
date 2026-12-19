@@ -9,7 +9,7 @@
 
 #include "kernel_stream.hpp"
 
-namespace lfs::training::kernels {
+namespace geosun::splat::training::kernels {
 
     // =============================================================================
     // SCALE REGULARIZATION (exp-based)
@@ -45,7 +45,7 @@ namespace lfs::training::kernels {
         }
 
         // Block-level warp reduction (tiny-cuda-nn style - much faster!)
-        local_sum = lfs::core::warp_ops::block_reduce_sum(local_sum);
+        local_sum = geosun::splat::core::warp_ops::block_reduce_sum(local_sum);
 
         if (threadIdx.x == 0) {
             partial_sums[blockIdx.x] = local_sum;
@@ -70,7 +70,7 @@ namespace lfs::training::kernels {
         }
 
         // Block-level warp reduction
-        sum = lfs::core::warp_ops::block_reduce_sum(sum);
+        sum = geosun::splat::core::warp_ops::block_reduce_sum(sum);
 
         if (threadIdx.x == 0) {
             result[0] = weight * (sum / static_cast<float>(n)); // loss = weight * mean
@@ -136,12 +136,12 @@ namespace lfs::training::kernels {
             local_sum += sigmoid_x;
 
             if (param_grads != nullptr) {
-                atomicAdd(&param_grads[idx], grad_scale * lfs::core::sigmoid_derivative_from_logit(x));
+                atomicAdd(&param_grads[idx], grad_scale * geosun::splat::core::sigmoid_derivative_from_logit(x));
             }
         }
 
         // Block-level warp reduction (tiny-cuda-nn style - much faster!)
-        local_sum = lfs::core::warp_ops::block_reduce_sum(local_sum);
+        local_sum = geosun::splat::core::warp_ops::block_reduce_sum(local_sum);
 
         if (threadIdx.x == 0) {
             partial_sums[blockIdx.x] = local_sum;
@@ -166,7 +166,7 @@ namespace lfs::training::kernels {
         }
 
         // Block-level warp reduction
-        sum = lfs::core::warp_ops::block_reduce_sum(sum);
+        sum = geosun::splat::core::warp_ops::block_reduce_sum(sum);
 
         if (threadIdx.x == 0) {
             result[0] = weight * (sum / static_cast<float>(n)); // loss = weight * mean
@@ -203,4 +203,4 @@ namespace lfs::training::kernels {
         LFS_CUDA_LAUNCH_CHECK(stream, "training.regularization.opacity_reduce");
     }
 
-} // namespace lfs::training::kernels
+} // namespace geosun::splat::training::kernels

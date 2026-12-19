@@ -15,10 +15,10 @@
 #include <cstddef>
 #include <iterator>
 
-namespace lfs::training::kernels {
+namespace geosun::splat::training::kernels {
     namespace {
 
-        namespace sky = lfs::training::background_sh;
+        namespace sky = geosun::splat::training::background_sh;
 
         constexpr int kThreads = 256;
         constexpr int kWarps = kThreads / 32;
@@ -127,7 +127,7 @@ namespace lfs::training::kernels {
             int face = 0;
             float u = 0.0f;
             float v = 0.0f;
-            lfs::core::cubemap_dir_to_face_uv(dir[0], dir[1], dir[2], face, u, v);
+            geosun::splat::core::cubemap_dir_to_face_uv(dir[0], dir[1], dir[2], face, u, v);
             const float r_f = static_cast<float>(res);
             const float fx = u * r_f - 0.5f;
             const float fy = v * r_f - 0.5f;
@@ -136,10 +136,10 @@ namespace lfs::training::kernels {
             const float wx = fx - static_cast<float>(ix);
             const float wy = fy - static_cast<float>(iy);
             return {
-                .i00 = lfs::core::cubemap_face_texel_to_linear_base(face, ix, iy, res),
-                .i10 = lfs::core::cubemap_face_texel_to_linear_base(face, ix + 1, iy, res),
-                .i01 = lfs::core::cubemap_face_texel_to_linear_base(face, ix, iy + 1, res),
-                .i11 = lfs::core::cubemap_face_texel_to_linear_base(face, ix + 1, iy + 1, res),
+                .i00 = geosun::splat::core::cubemap_face_texel_to_linear_base(face, ix, iy, res),
+                .i10 = geosun::splat::core::cubemap_face_texel_to_linear_base(face, ix + 1, iy, res),
+                .i01 = geosun::splat::core::cubemap_face_texel_to_linear_base(face, ix, iy + 1, res),
+                .i11 = geosun::splat::core::cubemap_face_texel_to_linear_base(face, ix + 1, iy + 1, res),
                 .w00 = (1.0f - wx) * (1.0f - wy),
                 .w10 = wx * (1.0f - wy),
                 .w01 = (1.0f - wx) * wy,
@@ -199,7 +199,7 @@ namespace lfs::training::kernels {
 
         __device__ __forceinline__ int cubemap_neighbor_texel_base(
             const int face, const int x, const int y, const int dx, const int dy, const int res) {
-            return lfs::core::cubemap_face_texel_to_linear_base(face, x + dx, y + dy, res);
+            return geosun::splat::core::cubemap_face_texel_to_linear_base(face, x + dx, y + dy, res);
         }
 
         template <int Degree>
@@ -360,7 +360,7 @@ namespace lfs::training::kernels {
             const int warp = static_cast<int>(threadIdx.x) >> 5;
 #pragma unroll
             for (int i = 0; i < V; ++i) {
-                const float sum = lfs::core::warp_ops::warp_reduce_sum(acc[i]);
+                const float sum = geosun::splat::core::warp_ops::warp_reduce_sum(acc[i]);
                 if (lane == 0)
                     partial[warp][i] = sum;
             }
@@ -453,12 +453,12 @@ namespace lfs::training::kernels {
 
             const int lane = static_cast<int>(threadIdx.x) & 31;
             const int warp = static_cast<int>(threadIdx.x) >> 5;
-            const int warp_sky_px = lfs::core::warp_ops::warp_reduce_sum(thread_sky_px);
+            const int warp_sky_px = geosun::splat::core::warp_ops::warp_reduce_sum(thread_sky_px);
             if (lane == 0)
                 partial_sky_px[warp] = warp_sky_px;
 #pragma unroll
             for (int i = 0; i < V; ++i) {
-                const float sum = lfs::core::warp_ops::warp_reduce_sum(acc[i]);
+                const float sum = geosun::splat::core::warp_ops::warp_reduce_sum(acc[i]);
                 if (lane == 0)
                     partial[warp][i] = sum;
             }
@@ -795,4 +795,4 @@ namespace lfs::training::kernels {
         LFS_CUDA_LAUNCH_CHECK(stream, "training.background_sh.cubemap_adam");
     }
 
-} // namespace lfs::training::kernels
+} // namespace geosun::splat::training::kernels

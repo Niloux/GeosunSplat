@@ -6,7 +6,7 @@
 
 #include "kernel_stream.hpp"
 
-namespace lfs::training::kernels {
+namespace geosun::splat::training::kernels {
 
     namespace {
         __global__ void update_camera_loss_heatmap_kernel(
@@ -46,4 +46,4 @@ namespace lfs::training::kernels {
         LFS_CUDA_LAUNCH_CHECK(stream, "training.heatmap.update_camera_loss");
     }
 
-} // namespace lfs::training::kernels
+} // namespace geosun::splat::training::kernels

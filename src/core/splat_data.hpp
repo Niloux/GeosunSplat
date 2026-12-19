@@ -22,11 +22,11 @@
 #include <string_view>
 #include <vector>
 
-namespace lfs::geometry {
+namespace geosun::splat::geometry {
     class BoundingBox;
 }
 
-namespace lfs::core {
+namespace geosun::splat::core {
 
     namespace param {
         struct TrainingParameters;
@@ -444,7 +444,7 @@ namespace lfs::core {
         // Leaves the stream at the same position deserialize() would.
         static void skip_serialized(std::istream& is);
 
-        [[nodiscard]] static lfs::Result<std::unique_ptr<SplatData>>
+        [[nodiscard]] static geosun::splat::Result<std::unique_ptr<SplatData>>
         from_raw_tensors(int active_sh_degree, int max_sh_degree,
                          float scene_scale, Tensor means, Tensor sh0,
                          Tensor shN_canonical, Tensor scaling, Tensor rotation,
@@ -582,7 +582,7 @@ namespace lfs::core {
 
         // Allow free functions in splat_data_transform.cpp to access private members
         friend LFS_CORE_API SplatData& transform(SplatData&, const glm::mat4&);
-        friend LFS_CORE_API SplatData crop_by_cropbox(const SplatData&, const lfs::geometry::BoundingBox&, bool);
+        friend LFS_CORE_API SplatData crop_by_cropbox(const SplatData&, const geosun::splat::geometry::BoundingBox&, bool);
         friend LFS_CORE_API SplatData extract_by_mask(const SplatData&, const Tensor&);
         friend LFS_CORE_API void random_choose(SplatData&, int, int);
     };
@@ -604,4 +604,4 @@ namespace lfs::core {
         int capacity = 0,
         SplatTensorAllocator tensor_allocator = {});
 
-} // namespace lfs::core
+} // namespace geosun::splat::core

@@ -6,7 +6,7 @@
 #include <cuda_runtime.h>
 #include <thrust/execution_policy.h>
 
-namespace lfs::core::tensor_ops {
+namespace geosun::splat::core::tensor_ops {
 
     // ============================================================================
     // THRUST POLICY HELPER - Stream support for Thrust operations
@@ -24,4 +24,4 @@ namespace lfs::core::tensor_ops {
         func(thrust::cuda::par_nosync.on(stream));
     }
 
-} // namespace lfs::core::tensor_ops
+} // namespace geosun::splat::core::tensor_ops

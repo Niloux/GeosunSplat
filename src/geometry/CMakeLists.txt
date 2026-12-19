@@ -32,5 +32,5 @@ set_target_properties(gsplat_geometry PROPERTIES
 message(STATUS "+------------------------------------------------------------------+")
 message(STATUS "|  geometry - LibTorch-free Geometry Module                        |")
 message(STATUS "+------------------------------------------------------------------+")
-message(STATUS "  - Namespace: lfs::geometry")
+message(STATUS "  - Namespace: geosun::splat::geometry")
 message(STATUS "  - Contains: EuclideanTransform, BoundingBox")

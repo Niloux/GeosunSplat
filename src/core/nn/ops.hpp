@@ -8,7 +8,7 @@
 #include <cstddef>
 #include <utility>
 
-namespace lfs::core::nn {
+namespace geosun::splat::core::nn {
 
     // Epilogue applied to GEMM/conv results after bias (if any).
     enum class Activation : int {
@@ -85,4 +85,4 @@ namespace lfs::core::nn {
 
     [[nodiscard]] LFS_CORE_API Tensor cast(const Tensor& input, DataType dtype);
 
-} // namespace lfs::core::nn
+} // namespace geosun::splat::core::nn

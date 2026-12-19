@@ -11,7 +11,7 @@
 #include <string>
 #include <unordered_map>
 
-namespace lfs::training {
+namespace geosun::splat::training {
 
     WarmupExponentialLR::WarmupExponentialLR(
         AdamOptimizer& optimizer,
@@ -176,8 +176,8 @@ namespace lfs::training {
 
     void ExponentialLR::deserialize(std::istream& is) {
         uint32_t magic = 0, version = 0;
-        lfs::core::serialization_detail::read_exact(is, &magic, sizeof(magic), "scheduler magic");
-        lfs::core::serialization_detail::read_exact(is, &version, sizeof(version), "scheduler version");
+        geosun::splat::core::serialization_detail::read_exact(is, &magic, sizeof(magic), "scheduler magic");
+        geosun::splat::core::serialization_detail::read_exact(is, &version, sizeof(version), "scheduler version");
 
         if (magic != SCHED_EXPONENTIAL_MAGIC) {
             throw std::runtime_error("Invalid ExponentialLR checkpoint: wrong magic");
@@ -187,12 +187,12 @@ namespace lfs::training {
         }
 
         double gamma = 0.0;
-        lfs::core::serialization_detail::read_exact(is, &gamma, sizeof(gamma), "scheduler gamma");
+        geosun::splat::core::serialization_detail::read_exact(is, &gamma, sizeof(gamma), "scheduler gamma");
         if (!std::isfinite(gamma) || gamma <= 0.0)
             throw std::runtime_error("Invalid ExponentialLR checkpoint: gamma must be finite and positive");
 
         uint32_t num_params = 0;
-        lfs::core::serialization_detail::read_exact(
+        geosun::splat::core::serialization_detail::read_exact(
             is, &num_params, sizeof(num_params), "scheduler parameter count");
         if (num_params > AdamOptimizer::all_param_types().size())
             throw std::runtime_error("Invalid ExponentialLR checkpoint: too many parameters");
@@ -201,7 +201,7 @@ namespace lfs::training {
         std::array<bool, 6> seen{};
         for (uint32_t i = 0; i < num_params; ++i) {
             uint8_t param_val = 0;
-            lfs::core::serialization_detail::read_exact(
+            geosun::splat::core::serialization_detail::read_exact(
                 is, &param_val, sizeof(param_val), "scheduler parameter id");
             if (param_val >= seen.size() || seen[param_val])
                 throw std::runtime_error("Invalid ExponentialLR checkpoint: invalid parameter id");
@@ -244,8 +244,8 @@ namespace lfs::training {
 
     void WarmupExponentialLR::deserialize(std::istream& is) {
         uint32_t magic = 0, version = 0;
-        lfs::core::serialization_detail::read_exact(is, &magic, sizeof(magic), "warmup scheduler magic");
-        lfs::core::serialization_detail::read_exact(is, &version, sizeof(version), "warmup scheduler version");
+        geosun::splat::core::serialization_detail::read_exact(is, &magic, sizeof(magic), "warmup scheduler magic");
+        geosun::splat::core::serialization_detail::read_exact(is, &version, sizeof(version), "warmup scheduler version");
 
         if (magic != SCHED_WARMUP_MAGIC) {
             throw std::runtime_error("Invalid WarmupExponentialLR checkpoint: wrong magic");
@@ -259,14 +259,14 @@ namespace lfs::training {
         double warmup_start_factor = 0.0;
         int current_step = 0;
         double initial_lr = 0.0;
-        lfs::core::serialization_detail::read_exact(is, &gamma, sizeof(gamma), "warmup scheduler gamma");
-        lfs::core::serialization_detail::read_exact(
+        geosun::splat::core::serialization_detail::read_exact(is, &gamma, sizeof(gamma), "warmup scheduler gamma");
+        geosun::splat::core::serialization_detail::read_exact(
             is, &warmup_steps, sizeof(warmup_steps), "warmup scheduler warmup steps");
-        lfs::core::serialization_detail::read_exact(
+        geosun::splat::core::serialization_detail::read_exact(
             is, &warmup_start_factor, sizeof(warmup_start_factor), "warmup scheduler start factor");
-        lfs::core::serialization_detail::read_exact(
+        geosun::splat::core::serialization_detail::read_exact(
             is, &current_step, sizeof(current_step), "warmup scheduler current step");
-        lfs::core::serialization_detail::read_exact(
+        geosun::splat::core::serialization_detail::read_exact(
             is, &initial_lr, sizeof(initial_lr), "warmup scheduler initial learning rate");
         if (!std::isfinite(gamma) || gamma <= 0.0 || warmup_steps < 0 || current_step < 0 ||
             !std::isfinite(warmup_start_factor) || warmup_start_factor < 0.0 ||
@@ -275,7 +275,7 @@ namespace lfs::training {
         }
 
         uint32_t num_params = 0;
-        lfs::core::serialization_detail::read_exact(
+        geosun::splat::core::serialization_detail::read_exact(
             is, &num_params, sizeof(num_params), "warmup scheduler parameter count");
         if (num_params > AdamOptimizer::all_param_types().size())
             throw std::runtime_error("Invalid WarmupExponentialLR checkpoint: too many parameters");
@@ -284,7 +284,7 @@ namespace lfs::training {
         std::array<bool, 6> seen{};
         for (uint32_t i = 0; i < num_params; ++i) {
             uint8_t param_val = 0;
-            lfs::core::serialization_detail::read_exact(
+            geosun::splat::core::serialization_detail::read_exact(
                 is, &param_val, sizeof(param_val), "warmup scheduler parameter id");
             if (param_val >= seen.size() || seen[param_val])
                 throw std::runtime_error("Invalid WarmupExponentialLR checkpoint: invalid parameter id");
@@ -311,4 +311,4 @@ namespace lfs::training {
         params_to_update_.swap(loaded.params_to_update_);
     }
 
-} // namespace lfs::training
+} // namespace geosun::splat::training

@@ -11,7 +11,7 @@
 #include <numeric>
 #include <string>
 
-namespace lfs::core {
+namespace geosun::splat::core {
 
     // ============= Helper: Infer dimension size =============
     static std::vector<size_t> infer_shape(const std::vector<int>& shape, size_t total_elements) {
@@ -496,4 +496,4 @@ namespace lfs::core {
         }
     }
 
-} // namespace lfs::core
+} // namespace geosun::splat::core

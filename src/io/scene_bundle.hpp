@@ -17,7 +17,7 @@
 #include <string>
 #include <vector>
 
-namespace lfs::io {
+namespace geosun::splat::io {
 
     struct SceneBundle {
         static constexpr uint32_t kMagic = 0x31425347u; // "GSB1"
@@ -109,15 +109,15 @@ namespace lfs::io {
     [[nodiscard]] inline std::expected<SceneBundle, std::string> read_scene_bundle(
         const std::filesystem::path& path) {
         std::error_code ec;
-        if (!lfs::core::native_fs::is_regular_file(path, ec)) {
+        if (!geosun::splat::core::native_fs::is_regular_file(path, ec)) {
             return std::unexpected("Missing dataset metadata");
         }
-        const uint64_t file_bytes = lfs::core::native_fs::file_size(path, ec);
+        const uint64_t file_bytes = geosun::splat::core::native_fs::file_size(path, ec);
         if (ec || file_bytes < 124 || file_bytes > (256ULL << 20)) {
             return std::unexpected("Invalid dataset metadata size");
         }
         std::ifstream in;
-        if (!lfs::core::open_file_for_read(path, std::ios::binary, in)) {
+        if (!geosun::splat::core::open_file_for_read(path, std::ios::binary, in)) {
             return std::unexpected("Cannot open dataset metadata");
         }
         std::vector<uint8_t> buf(static_cast<size_t>(file_bytes));
@@ -285,10 +285,10 @@ namespace lfs::io {
 
         std::error_code ec;
         if (const auto parent = path.parent_path(); !parent.empty()) {
-            lfs::core::native_fs::create_directories(parent, ec);
+            geosun::splat::core::native_fs::create_directories(parent, ec);
         }
         std::ofstream out;
-        if (!lfs::core::open_file_for_write(path, std::ios::binary | std::ios::trunc, out)) {
+        if (!geosun::splat::core::open_file_for_write(path, std::ios::binary | std::ios::trunc, out)) {
             return std::unexpected("Cannot write dataset metadata");
         }
         out.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
@@ -304,4 +304,4 @@ namespace lfs::io {
 
     void clear_scene_bundle_cache();
 
-} // namespace lfs::io
+} // namespace geosun::splat::io

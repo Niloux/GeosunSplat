@@ -21,16 +21,16 @@
 #include <stdexcept>
 #include <type_traits>
 
-namespace lfs::core::sh_value_quant {
+namespace geosun::splat::core::sh_value_quant {
     namespace {
 
         constexpr int kThreads = 256;
 
-        using lfs::core::sh_value::DeviceCodec16;
+        using geosun::splat::core::sh_value::DeviceCodec16;
 
         __device__ __forceinline__ std::uint32_t shAtF4(
             std::uint32_t p, std::uint32_t k, std::uint32_t slots) {
-            constexpr std::uint32_t R = lfs::core::kShReorderSize;
+            constexpr std::uint32_t R = geosun::splat::core::kShReorderSize;
             return (p / R) * (slots * R) + k * R + (p % R);
         }
 
@@ -64,10 +64,10 @@ namespace lfs::core::sh_value_quant {
             const std::uint32_t n_cells,
             const std::uint32_t n_cells_per_prim,
             float* cells) {
-            using DC = lfs::core::sh_value::DeviceCodec16;
+            using DC = geosun::splat::core::sh_value::DeviceCodec16;
             for (std::uint32_t c = 0; c < n_cells; ++c) {
                 cells[c] = DC::decode(
-                    src_u16[lfs::core::sh_value::shAtU16(p, c, n_cells_per_prim)],
+                    src_u16[geosun::splat::core::sh_value::shAtU16(p, c, n_cells_per_prim)],
                     mm.x,
                     mm.y);
             }
@@ -80,9 +80,9 @@ namespace lfs::core::sh_value_quant {
             const std::uint32_t n_cells,
             const std::uint32_t n_cells_per_prim,
             const float* cells) {
-            using DC = lfs::core::sh_value::DeviceCodec16;
+            using DC = geosun::splat::core::sh_value::DeviceCodec16;
             for (std::uint32_t c = 0; c < n_cells; ++c) {
-                dst_u16[lfs::core::sh_value::shAtU16(p, c, n_cells_per_prim)] =
+                dst_u16[geosun::splat::core::sh_value::shAtU16(p, c, n_cells_per_prim)] =
                     DC::encode(cells[c], mm.x, mm.y);
             }
         }
@@ -142,7 +142,7 @@ namespace lfs::core::sh_value_quant {
             std::uint32_t n_primitives,
             std::uint32_t slots_per_prim,
             std::uint32_t n_cells_per_prim) {
-            using DC = lfs::core::sh_value::DeviceCodec16;
+            using DC = geosun::splat::core::sh_value::DeviceCodec16;
             const std::uint32_t p = blockIdx.x * blockDim.x + threadIdx.x;
             if (p >= n_primitives)
                 return;
@@ -155,7 +155,7 @@ namespace lfs::core::sh_value_quant {
             }
             for (std::uint32_t c = 0; c < n_cells_per_prim; ++c) {
                 const float v = DC::decode(
-                    src_u16[lfs::core::sh_value::shAtU16(p, c, n_cells_per_prim)], mm.x, mm.y);
+                    src_u16[geosun::splat::core::sh_value::shAtU16(p, c, n_cells_per_prim)], mm.x, mm.y);
                 const std::uint32_t slot = c / 4u;
                 const std::uint32_t comp = c % 4u;
                 if (slot >= slots_per_prim)
@@ -193,7 +193,7 @@ namespace lfs::core::sh_value_quant {
                 canonical_index % floats_per_primitive);
             const float2 mm = bounds[primitive / 256u];
             dst[output_index] = DeviceCodec16::decode_host_rounded(
-                src_u16[lfs::core::sh_value::shAtU16(primitive, cell, n_cells_per_primitive)],
+                src_u16[geosun::splat::core::sh_value::shAtU16(primitive, cell, n_cells_per_primitive)],
                 mm.x,
                 mm.y);
         }
@@ -235,7 +235,7 @@ namespace lfs::core::sh_value_quant {
             std::uint32_t n_src,
             std::uint32_t slots_per_prim,
             std::uint32_t n_cells_per_prim) {
-            using DC = lfs::core::sh_value::DeviceCodec16;
+            using DC = geosun::splat::core::sh_value::DeviceCodec16;
             const std::uint32_t p_local = blockIdx.x * blockDim.x + threadIdx.x;
             if (p_local >= n_dst)
                 return;
@@ -253,7 +253,7 @@ namespace lfs::core::sh_value_quant {
             const float2 mm = src_bounds[src_p / 256u];
             for (std::uint32_t c = 0; c < n_cells_per_prim; ++c) {
                 const float v = DC::decode(
-                    src_u16[lfs::core::sh_value::shAtU16(src_p, c, n_cells_per_prim)],
+                    src_u16[geosun::splat::core::sh_value::shAtU16(src_p, c, n_cells_per_prim)],
                     mm.x, mm.y);
                 const std::uint32_t slot = c / 4u;
                 const std::uint32_t comp = c % 4u;
@@ -282,7 +282,7 @@ namespace lfs::core::sh_value_quant {
             std::uint32_t slots_per_prim,
             std::uint32_t n_cells_per_prim,
             bool match_cpu_rounding) {
-            using DC = lfs::core::sh_value::DeviceCodec16;
+            using DC = geosun::splat::core::sh_value::DeviceCodec16;
             const std::uint32_t p_local = blockIdx.x * blockDim.x + threadIdx.x;
             if (p_local >= n_dst)
                 return;
@@ -298,7 +298,7 @@ namespace lfs::core::sh_value_quant {
 
             const float2 mm = src_bounds[p_src / 256u];
             for (std::uint32_t c = 0; c < n_cells_per_prim; ++c) {
-                const auto q = src_u16[lfs::core::sh_value::shAtU16(p_src, c, n_cells_per_prim)];
+                const auto q = src_u16[geosun::splat::core::sh_value::shAtU16(p_src, c, n_cells_per_prim)];
                 float v;
                 if (match_cpu_rounding) {
                     v = DeviceCodec16::decode_host_rounded(q, mm.x, mm.y);
@@ -471,19 +471,19 @@ namespace lfs::core::sh_value_quant {
             __shared__ std::uint16_t s_codes[256 * 45];
             if (n_decode > 0u && lane < n_in) {
                 for (std::uint32_t c = 0; c < n_cells; ++c) {
-                    s_codes[lfs::core::sh_value::shAtU16(lane, c, n_cells_per_prim)] =
-                        codes[lfs::core::sh_value::shAtU16(p, c, n_cells_per_prim)];
+                    s_codes[geosun::splat::core::sh_value::shAtU16(lane, c, n_cells_per_prim)] =
+                        codes[geosun::splat::core::sh_value::shAtU16(p, c, n_cells_per_prim)];
                 }
             }
             __syncthreads();
 
             float cells[48];
             if (in_range && lane < n_decode) {
-                using DC = lfs::core::sh_value::DeviceCodec16;
+                using DC = geosun::splat::core::sh_value::DeviceCodec16;
                 const float2 old_mm = bounds[qblock];
                 for (std::uint32_t c = 0; c < n_cells; ++c) {
                     cells[c] = DC::decode(
-                        s_codes[lfs::core::sh_value::shAtU16(lane, c, n_cells_per_prim)],
+                        s_codes[geosun::splat::core::sh_value::shAtU16(lane, c, n_cells_per_prim)],
                         old_mm.x,
                         old_mm.y);
                 }
@@ -630,7 +630,7 @@ namespace lfs::core::sh_value_quant {
             const std::uint32_t p = blockIdx.x * blockDim.x + threadIdx.x;
             if (p >= n_dst)
                 return;
-            using DC = lfs::core::sh_value::DeviceCodec16;
+            using DC = geosun::splat::core::sh_value::DeviceCodec16;
             const std::int64_t src = perm[p];
             const bool valid = src >= 0 && src < static_cast<std::int64_t>(n_src);
             const auto src_p = valid ? static_cast<std::uint32_t>(src) : 0u;
@@ -639,10 +639,10 @@ namespace lfs::core::sh_value_quant {
             const std::uint32_t group_cells = cell_end - cell_begin;
             for (std::uint32_t c = cell_begin; c < cell_end; ++c) {
                 const float v =
-                    valid ? DC::decode(src_u16[lfs::core::sh_value::shAtU16(src_p, c, n_cells_per_prim)],
+                    valid ? DC::decode(src_u16[geosun::splat::core::sh_value::shAtU16(src_p, c, n_cells_per_prim)],
                                        src_mm.x, src_mm.y)
                           : 0.0f;
-                dest_group_u16[lfs::core::sh_value::shAtU16(p, c - cell_begin, group_cells)] =
+                dest_group_u16[geosun::splat::core::sh_value::shAtU16(p, c - cell_begin, group_cells)] =
                     DC::encode(v, mm.x, mm.y);
             }
         }
@@ -668,7 +668,7 @@ namespace lfs::core::sh_value_quant {
                     "q16 block-run exclusive-sum");
                 return;
             }
-            lfs::core::UniqueCudaAllocation<lfs::core::StreamOrderedCudaAllocator> workspace;
+            geosun::splat::core::UniqueCudaAllocation<geosun::splat::core::StreamOrderedCudaAllocator> workspace;
             void* ws = nullptr;
             if (bytes > 0) {
                 workspace.allocate(bytes, stream, "q16.block_runs.scan");
@@ -691,7 +691,7 @@ namespace lfs::core::sh_value_quant {
             }
             const std::uint64_t floats_per_primitive =
                 static_cast<std::uint64_t>(dst_coeffs_rest) *
-                lfs::core::kShChannels;
+                geosun::splat::core::kShChannels;
             if (n_primitives >
                     std::numeric_limits<std::uint64_t>::max() /
                         floats_per_primitive ||
@@ -716,9 +716,9 @@ namespace lfs::core::sh_value_quant {
         cudaStream_t stream) {
         if (n_primitives == 0 || coeffs_rest == 0)
             return;
-        const auto slots = lfs::core::sh_float4_slots_for_rest(coeffs_rest);
-        const auto n_cells = lfs::core::sh_value_quant::n_value_cells_per_prim(coeffs_rest);
-        const auto n_bounds = lfs::core::sh_value_quant::n_bounds_for_prims(n_primitives);
+        const auto slots = geosun::splat::core::sh_float4_slots_for_rest(coeffs_rest);
+        const auto n_cells = geosun::splat::core::sh_value_quant::n_value_cells_per_prim(coeffs_rest);
+        const auto n_bounds = geosun::splat::core::sh_value_quant::n_bounds_for_prims(n_primitives);
         if (n_bounds == 0)
             return;
         encode_float4_to_u16_block_kernel<<<static_cast<unsigned>(n_bounds), 256, 0, stream>>>(
@@ -746,8 +746,8 @@ namespace lfs::core::sh_value_quant {
         if (!src_u16 || !src_bounds_float2 || !perm || !dst_float4_swizzled) {
             throw std::invalid_argument("Invalid gathered q16 SH decode arguments");
         }
-        const auto slots = lfs::core::sh_float4_slots_for_rest(coeffs_rest);
-        const auto n_cells = lfs::core::sh_value_quant::n_value_cells_per_prim(coeffs_rest);
+        const auto slots = geosun::splat::core::sh_float4_slots_for_rest(coeffs_rest);
+        const auto n_cells = geosun::splat::core::sh_value_quant::n_value_cells_per_prim(coeffs_rest);
         const unsigned blocks =
             static_cast<unsigned>((n_dst + kThreads - 1) / kThreads);
         decode_u16_gathered_to_float4_kernel<<<blocks, kThreads, 0, stream>>>(
@@ -778,8 +778,8 @@ namespace lfs::core::sh_value_quant {
         if (!src_u16 || !src_bounds_float2 || !dst_float4_swizzled) {
             throw std::invalid_argument("Invalid ranged q16 SH decode arguments");
         }
-        const auto slots = lfs::core::sh_float4_slots_for_rest(coeffs_rest);
-        const auto n_cells = lfs::core::sh_value_quant::n_value_cells_per_prim(coeffs_rest);
+        const auto slots = geosun::splat::core::sh_float4_slots_for_rest(coeffs_rest);
+        const auto n_cells = geosun::splat::core::sh_value_quant::n_value_cells_per_prim(coeffs_rest);
         const unsigned blocks =
             static_cast<unsigned>((n_dst + kThreads - 1) / kThreads);
         decode_u16_range_to_float4_kernel<<<blocks, kThreads, 0, stream>>>(
@@ -848,8 +848,8 @@ namespace lfs::core::sh_value_quant {
         if (!src_canonical || !dest_indices || !dst_float4_swizzled) {
             throw std::invalid_argument("Invalid q16 SH overlay arguments");
         }
-        const auto slots = lfs::core::sh_float4_slots_for_rest(coeffs_rest);
-        const auto n_cells = lfs::core::sh_value_quant::n_value_cells_per_prim(coeffs_rest);
+        const auto slots = geosun::splat::core::sh_float4_slots_for_rest(coeffs_rest);
+        const auto n_cells = geosun::splat::core::sh_value_quant::n_value_cells_per_prim(coeffs_rest);
         const unsigned blocks =
             static_cast<unsigned>((n_group + kThreads - 1) / kThreads);
         overlay_canonical_into_float4_kernel<<<blocks, kThreads, 0, stream>>>(
@@ -902,8 +902,8 @@ namespace lfs::core::sh_value_quant {
         }
         const int n_i = static_cast<int>(n);
         const std::size_t bytes = static_cast<std::size_t>(n_i) * sizeof(int);
-        lfs::core::UniqueCudaAllocation<lfs::core::StreamOrderedCudaAllocator> flags_alloc;
-        lfs::core::UniqueCudaAllocation<lfs::core::StreamOrderedCudaAllocator> compact_alloc;
+        geosun::splat::core::UniqueCudaAllocation<geosun::splat::core::StreamOrderedCudaAllocator> flags_alloc;
+        geosun::splat::core::UniqueCudaAllocation<geosun::splat::core::StreamOrderedCudaAllocator> compact_alloc;
         auto* flags = scratch ? scratch->flags : nullptr;
         auto* compact_idx = scratch ? scratch->compact : nullptr;
         if (scratch) {
@@ -973,7 +973,7 @@ namespace lfs::core::sh_value_quant {
             !unique_block_ids || !run_offsets || !n_runs_device) {
             throw std::invalid_argument("Invalid q16 touched-block reencode arguments");
         }
-        const auto n_cells = lfs::core::sh_value_quant::n_value_cells_per_prim(coeffs_rest);
+        const auto n_cells = geosun::splat::core::sh_value_quant::n_value_cells_per_prim(coeffs_rest);
         const unsigned grid = static_cast<unsigned>(n_sorted);
         const auto n_decode_u32 =
             n_decode_src > std::numeric_limits<std::uint32_t>::max()
@@ -1010,8 +1010,8 @@ namespace lfs::core::sh_value_quant {
         if (!src_u16 || !src_bounds_float2 || !perm || !dest_u16 || !dest_bounds_float2) {
             throw std::invalid_argument("Invalid gathered q16 SH encode arguments");
         }
-        const auto n_cells = lfs::core::sh_value_quant::n_value_cells_per_prim(coeffs_rest);
-        const auto n_bounds = lfs::core::sh_value_quant::n_bounds_for_prims(n_dst);
+        const auto n_cells = geosun::splat::core::sh_value_quant::n_value_cells_per_prim(coeffs_rest);
+        const auto n_bounds = geosun::splat::core::sh_value_quant::n_bounds_for_prims(n_dst);
         if (n_bounds == 0)
             return;
         encode_u16_gathered_block_kernel<<<static_cast<unsigned>(n_bounds), 256, 0, stream>>>(
@@ -1040,7 +1040,7 @@ namespace lfs::core::sh_value_quant {
         if (!src_u16 || !src_bounds_float2 || !perm || !dest_bounds_float2) {
             throw std::invalid_argument("Invalid gathered q16 SH bounds arguments");
         }
-        const auto n_bounds = lfs::core::sh_value_quant::n_bounds_for_prims(n_dst);
+        const auto n_bounds = geosun::splat::core::sh_value_quant::n_bounds_for_prims(n_dst);
         gathered_u16_block_bounds_kernel<<<static_cast<unsigned>(n_bounds), 256, 0, stream>>>(
             src_u16,
             reinterpret_cast<const float2*>(src_bounds_float2),
@@ -1048,7 +1048,7 @@ namespace lfs::core::sh_value_quant {
             reinterpret_cast<float2*>(dest_bounds_float2),
             static_cast<std::uint32_t>(n_dst),
             static_cast<std::uint32_t>(n_src_primitives),
-            lfs::core::sh_value_quant::n_value_cells_per_prim(coeffs_rest));
+            geosun::splat::core::sh_value_quant::n_value_cells_per_prim(coeffs_rest));
         LFS_CUDA_CHECK_MSG(cudaGetLastError(), "gathered_shN_u16_block_bounds");
     }
 
@@ -1064,7 +1064,7 @@ namespace lfs::core::sh_value_quant {
         std::uint32_t cell_begin,
         std::uint32_t cell_end,
         cudaStream_t stream) {
-        const auto n_cells = lfs::core::sh_value_quant::n_value_cells_per_prim(coeffs_rest);
+        const auto n_cells = geosun::splat::core::sh_value_quant::n_value_cells_per_prim(coeffs_rest);
         if (n_dst == 0 || cell_begin >= cell_end)
             return;
         if (!src_u16 || !src_bounds_float2 || !perm || !dest_bounds_float2 || !dest_group_u16 ||
@@ -1096,8 +1096,8 @@ namespace lfs::core::sh_value_quant {
         cudaStream_t stream) {
         if (n_primitives == 0 || coeffs_rest == 0)
             return;
-        const auto slots = lfs::core::sh_float4_slots_for_rest(coeffs_rest);
-        const auto n_cells = lfs::core::sh_value_quant::n_value_cells_per_prim(coeffs_rest);
+        const auto slots = geosun::splat::core::sh_float4_slots_for_rest(coeffs_rest);
+        const auto n_cells = geosun::splat::core::sh_value_quant::n_value_cells_per_prim(coeffs_rest);
         const unsigned blocks =
             static_cast<unsigned>((n_primitives + kThreads - 1) / kThreads);
         decode_u16_to_float4_kernel<<<blocks, kThreads, 0, stream>>>(
@@ -1131,7 +1131,7 @@ namespace lfs::core::sh_value_quant {
             float_count,
             n_primitives,
             dst_coeffs_rest);
-        const auto n_cells = lfs::core::sh_value_quant::n_value_cells_per_prim(layout_coeffs_rest);
+        const auto n_cells = geosun::splat::core::sh_value_quant::n_value_cells_per_prim(layout_coeffs_rest);
         const auto blocks = static_cast<unsigned>(
             (float_count + kThreads - 1) / kThreads);
         decode_u16_range_to_canonical_kernel<<<blocks, kThreads, 0, stream>>>(
@@ -1140,7 +1140,7 @@ namespace lfs::core::sh_value_quant {
             dst_canonical,
             canonical_float_offset,
             float_count,
-            dst_coeffs_rest * lfs::core::kShChannels,
+            dst_coeffs_rest * geosun::splat::core::kShChannels,
             n_cells);
         LFS_CUDA_CHECK_MSG(
             cudaGetLastError(), "decode_shN_u16_range_to_canonical");
@@ -1166,7 +1166,7 @@ namespace lfs::core::sh_value_quant {
             float_count,
             n_primitives,
             dst_coeffs_rest);
-        const auto slots = lfs::core::sh_float4_slots_for_rest(
+        const auto slots = geosun::splat::core::sh_float4_slots_for_rest(
             layout_coeffs_rest);
         if (slots == 0) {
             throw std::invalid_argument("Bounded f16 SH decode has no source slots");
@@ -1178,10 +1178,10 @@ namespace lfs::core::sh_value_quant {
             dst_canonical,
             canonical_float_offset,
             float_count,
-            dst_coeffs_rest * lfs::core::kShChannels,
+            dst_coeffs_rest * geosun::splat::core::kShChannels,
             slots);
         LFS_CUDA_CHECK_MSG(
             cudaGetLastError(), "decode_shN_f16_range_to_canonical");
     }
 
-} // namespace lfs::core::sh_value_quant
+} // namespace geosun::splat::core::sh_value_quant

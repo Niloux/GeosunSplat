@@ -13,7 +13,7 @@
 #include <string_view>
 #include <type_traits>
 
-namespace lfs::training::config_serialization_detail {
+namespace geosun::splat::training::config_serialization_detail {
 
     constexpr uint32_t MAX_CONFIG_PAYLOAD_BYTES = 4096;
 
@@ -78,4 +78,4 @@ namespace lfs::training::config_serialization_detail {
         }
     }
 
-} // namespace lfs::training::config_serialization_detail
+} // namespace geosun::splat::training::config_serialization_detail

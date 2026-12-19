@@ -15,18 +15,18 @@ namespace gsplat_lfs {
     void* allocate_exact_async_storage(const size_t bytes,
                                        const cudaStream_t stream,
                                        const char* const label) {
-        lfs::core::CudaMemoryPool::LabelGuard label_guard(label);
-        return lfs::core::allocate_cuda_storage(
-            bytes, stream, lfs::core::CudaStorageMode::ExactAsync,
+        geosun::splat::core::CudaMemoryPool::LabelGuard label_guard(label);
+        return geosun::splat::core::allocate_cuda_storage(
+            bytes, stream, geosun::splat::core::CudaStorageMode::ExactAsync,
             label, "gsplat exact workspace allocation");
     }
 
     void release_exact_async_storage(void* const ptr, const cudaStream_t stream) noexcept {
-        lfs::core::safe_cuda_pool_deallocate(ptr, stream);
+        geosun::splat::core::safe_cuda_pool_deallocate(ptr, stream);
     }
 
     void record_exact_async_stream(void* const ptr, const cudaStream_t stream) noexcept {
-        lfs::core::CudaMemoryPool::instance().record_stream(ptr, stream);
+        geosun::splat::core::CudaMemoryPool::instance().record_stream(ptr, stream);
     }
 
     namespace {

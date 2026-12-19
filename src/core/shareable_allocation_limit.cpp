@@ -12,7 +12,7 @@
 #include <mutex>
 #include <optional>
 
-namespace lfs::core {
+namespace geosun::splat::core {
     namespace {
 
         constexpr std::size_t kPlatformCeiling = (std::size_t{1} << 32) - (std::size_t{64} << 20);
@@ -108,4 +108,4 @@ namespace lfs::core {
         g_device_limit.reset();
     }
 
-} // namespace lfs::core
+} // namespace geosun::splat::core

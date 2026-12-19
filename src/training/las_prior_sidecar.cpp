@@ -16,7 +16,7 @@
 #endif
 #include <string_view>
 
-namespace lfs::training {
+namespace geosun::splat::training {
 
     namespace {
 #ifndef GSPLAT_DELIVERY_MODE
@@ -38,21 +38,21 @@ namespace lfs::training {
             const std::filesystem::path& dataset_path) {
             const auto bundle_path = dataset_path / "scene.dat";
             std::error_code ec;
-            if (!lfs::core::native_fs::is_regular_file(bundle_path, ec)) {
+            if (!geosun::splat::core::native_fs::is_regular_file(bundle_path, ec)) {
                 return std::nullopt;
             }
-            const auto bundle = lfs::io::read_scene_bundle_cached(bundle_path);
+            const auto bundle = geosun::splat::io::read_scene_bundle_cached(bundle_path);
             if (!bundle) {
                 return std::nullopt;
             }
             const auto& b = **bundle;
             LasPriorSidecar sidecar;
-            sidecar.ssi_depth = (b.flags & lfs::io::SceneBundle::kFlagHasSsiDepth) != 0;
-            sidecar.ray_distance = (b.flags & lfs::io::SceneBundle::kFlagHasRayDistance) != 0;
+            sidecar.ssi_depth = (b.flags & geosun::splat::io::SceneBundle::kFlagHasSsiDepth) != 0;
+            sidecar.ray_distance = (b.flags & geosun::splat::io::SceneBundle::kFlagHasRayDistance) != 0;
             sidecar.normals_camera_opencv =
-                (b.flags & lfs::io::SceneBundle::kFlagHasNormalsCameraOpenCV) != 0;
+                (b.flags & geosun::splat::io::SceneBundle::kFlagHasNormalsCameraOpenCV) != 0;
             sidecar.metric_aligned =
-                (b.flags & lfs::io::SceneBundle::kFlagHasMetricDepthRanges) != 0;
+                (b.flags & geosun::splat::io::SceneBundle::kFlagHasMetricDepthRanges) != 0;
             if (sidecar.metric_aligned) {
                 sidecar.depth_alignment = "las_metric";
                 sidecar.metric_depth_ranges.reserve(b.images.size());
@@ -78,21 +78,21 @@ namespace lfs::training {
         return read_from_scene_bundle(dataset_path);
 #else
         std::error_code ec;
-        if (lfs::core::native_fs::is_regular_file(dataset_path / "scene.dat", ec)) {
+        if (geosun::splat::core::native_fs::is_regular_file(dataset_path / "scene.dat", ec)) {
             return read_from_scene_bundle(dataset_path);
         }
         const auto path = dataset_path / kSidecarName;
-        if (!lfs::core::native_fs::exists(path, ec)) {
+        if (!geosun::splat::core::native_fs::exists(path, ec)) {
             return std::nullopt;
         }
         std::ifstream file;
-        if (!lfs::core::open_file_for_read(path, file)) {
-            LOG_WARN("Could not open {}", lfs::core::path_to_utf8(path));
+        if (!geosun::splat::core::open_file_for_read(path, file)) {
+            LOG_WARN("Could not open {}", geosun::splat::core::path_to_utf8(path));
             return std::nullopt;
         }
         const auto json = nlohmann::json::parse(file, nullptr, false);
         if (json.is_discarded() || !json.is_object()) {
-            LOG_WARN("Ignoring {}: not a JSON object", lfs::core::path_to_utf8(path));
+            LOG_WARN("Ignoring {}: not a JSON object", geosun::splat::core::path_to_utf8(path));
             return std::nullopt;
         }
         LasPriorSidecar sidecar;
@@ -150,9 +150,9 @@ namespace lfs::training {
     }
 
     std::vector<std::string> apply_las_prior_defaults(
-        lfs::core::param::OptimizationParameters& opt,
+        geosun::splat::core::param::OptimizationParameters& opt,
         const LasPriorSidecar& sidecar) {
-        using lfs::core::param::NormalLossSpace;
+        using geosun::splat::core::param::NormalLossSpace;
         std::vector<std::string> changes;
         if (sidecar.normals_camera_opencv) {
             if (opt.normal_loss_space == NormalLossSpace::Auto) {
@@ -163,4 +163,4 @@ namespace lfs::training {
         return changes;
     }
 
-} // namespace lfs::training
+} // namespace geosun::splat::training

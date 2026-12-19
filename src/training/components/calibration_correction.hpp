@@ -6,7 +6,7 @@
 
 #include <functional>
 
-namespace lfs::training {
+namespace geosun::splat::training {
     namespace kernels {
         struct DecoupledRawGradient;
     }
@@ -104,4 +104,4 @@ namespace lfs::training {
         float step_;
         core::Tensor field_, image_, mask_, structure_, edge_, partials_, gradient_;
     };
-} // namespace lfs::training
+} // namespace geosun::splat::training

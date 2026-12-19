@@ -29,7 +29,7 @@
 #define LFS_HAS_POSIX_BACKTRACE 1
 #endif
 
-namespace lfs::core {
+namespace geosun::splat::core {
     namespace {
 
         struct DedupDecision {
@@ -306,4 +306,4 @@ namespace lfs::core {
 
     } // namespace detail
 
-} // namespace lfs::core
+} // namespace geosun::splat::core

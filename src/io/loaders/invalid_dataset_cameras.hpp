@@ -14,7 +14,7 @@
 #include <string>
 #include <vector>
 
-namespace lfs::io {
+namespace geosun::splat::io {
 
     inline constexpr size_t kMaxInvalidDatasetCameraExamples = 5;
 
@@ -49,23 +49,23 @@ namespace lfs::io {
             return;
         const std::string message = format_invalid_dataset_cameras_warning(names);
         LOG_WARN("{}", message);
-        lfs::ErrorBus::instance().publish(lfs::ErrorNotification{
-            .error = lfs::make_error(lfs::ErrorInit{
-                .code = lfs::ErrorCode::InvalidArgument,
-                .domain = lfs::ErrorDomain::IO,
-                .severity = lfs::Severity::Warning,
-                .retryability = lfs::Retryability::NotRetryable,
+        geosun::splat::ErrorBus::instance().publish(geosun::splat::ErrorNotification{
+            .error = geosun::splat::make_error(geosun::splat::ErrorInit{
+                .code = geosun::splat::ErrorCode::InvalidArgument,
+                .domain = geosun::splat::ErrorDomain::IO,
+                .severity = geosun::splat::Severity::Warning,
+                .retryability = geosun::splat::Retryability::NotRetryable,
                 .user_message = message,
                 .detail = message,
                 .detection = LFS_SOURCE_SITE_CURRENT(),
-                .fields = lfs::SmallFields{}
+                .fields = geosun::splat::SmallFields{}
                               .add("invalid_camera_count", static_cast<std::int64_t>(names.size()))
                               .add("examples", join_invalid_dataset_camera_examples(names)),
             }),
-            .surface = lfs::ErrorSurface::Toast,
+            .surface = geosun::splat::ErrorSurface::Toast,
             .actions = {},
-            .operation_id = lfs::OperationId::generate(),
+            .operation_id = geosun::splat::OperationId::generate(),
         });
     }
 
-} // namespace lfs::io
+} // namespace geosun::splat::io

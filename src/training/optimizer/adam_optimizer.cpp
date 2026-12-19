@@ -29,14 +29,14 @@
 #include <utility>
 #include <vector>
 
-namespace lfs::training {
+namespace geosun::splat::training {
 
     namespace {
         constexpr float DEFAULT_GROWTH_MULTIPLIER = 1.5f;
 
         std::atomic<uint64_t> g_adam_slow_path_grow_count{0};
 
-        [[nodiscard]] size_t tensor_row_size(const lfs::core::Tensor& tensor) {
+        [[nodiscard]] size_t tensor_row_size(const geosun::splat::core::Tensor& tensor) {
             if (!tensor.is_valid() || tensor.ndim() == 0) {
                 return 0;
             }
@@ -47,7 +47,7 @@ namespace lfs::training {
             return row_size;
         }
 
-        [[nodiscard]] size_t tensor_allocated_elements(const lfs::core::Tensor& tensor) {
+        [[nodiscard]] size_t tensor_allocated_elements(const geosun::splat::core::Tensor& tensor) {
             if (!tensor.is_valid() || tensor.ndim() == 0) {
                 return 0;
             }
@@ -61,20 +61,20 @@ namespace lfs::training {
         // Grow a 1D/2D tensor to `cap_rows` along dim0 (or total elems for 1D packed),
         // preserving the live prefix. zeros_direct tensors reject Tensor::reserve, so
         // rebuild via zeros_direct + D2D copy when capacity is insufficient.
-        void reserve_tensor_rows(lfs::core::Tensor& t, const size_t cap_rows) {
+        void reserve_tensor_rows(geosun::splat::core::Tensor& t, const size_t cap_rows) {
             if (!t.is_valid() || cap_rows == 0)
                 return;
             const auto shape = t.shape();
             const size_t target_rows = std::max(cap_rows, shape[0]);
             if (t.capacity() >= target_rows)
                 return;
-            auto grown = lfs::core::Tensor::zeros_direct(shape, target_rows, t.device(), t.dtype());
+            auto grown = geosun::splat::core::Tensor::zeros_direct(shape, target_rows, t.device(), t.dtype());
             if (t.numel() > 0 && t.data_ptr() && grown.data_ptr()) {
-                const size_t elem_bytes = lfs::core::dtype_size(t.dtype());
+                const size_t elem_bytes = geosun::splat::core::dtype_size(t.dtype());
                 if (elem_bytes > 0) {
-                    const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
-                    lfs::core::waitForCUDAStream(stream, t.stream());
-                    lfs::core::waitForCUDAStream(stream, grown.stream());
+                    const cudaStream_t stream = geosun::splat::core::getCurrentCUDAStream();
+                    geosun::splat::core::waitForCUDAStream(stream, t.stream());
+                    geosun::splat::core::waitForCUDAStream(stream, grown.stream());
                     LFS_CUDA_CHECK(cudaMemcpyAsync(
                         grown.data_ptr(), t.data_ptr(),
                         t.numel() * elem_bytes, cudaMemcpyDeviceToDevice, stream));
@@ -91,7 +91,7 @@ namespace lfs::training {
             return type == ParamType::Sh0 || type == ParamType::SbParams;
         }
 
-        void grow_grad_rows(lfs::core::Tensor& grad, const std::string& name,
+        void grow_grad_rows(geosun::splat::core::Tensor& grad, const std::string& name,
                             const size_t old_rows, const size_t new_rows,
                             const size_t capacity_rows, const bool pooled_exact = false) {
             if (!grad.is_valid() || grad.numel() == 0) {
@@ -109,13 +109,13 @@ namespace lfs::training {
                 auto new_shape = grad.shape();
                 std::vector<size_t> dims = new_shape.dims();
                 dims[0] = new_rows;
-                auto grown = lfs::core::Tensor::zeros(
-                    lfs::core::TensorShape(dims), grad.device(), grad.dtype());
-                const size_t elem_bytes = lfs::core::dtype_size(grad.dtype());
+                auto grown = geosun::splat::core::Tensor::zeros(
+                    geosun::splat::core::TensorShape(dims), grad.device(), grad.dtype());
+                const size_t elem_bytes = geosun::splat::core::dtype_size(grad.dtype());
                 if (elem_bytes > 0 && grad.data_ptr() && grown.data_ptr()) {
-                    const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
-                    lfs::core::waitForCUDAStream(stream, grad.stream());
-                    lfs::core::waitForCUDAStream(stream, grown.stream());
+                    const cudaStream_t stream = geosun::splat::core::getCurrentCUDAStream();
+                    geosun::splat::core::waitForCUDAStream(stream, grad.stream());
+                    geosun::splat::core::waitForCUDAStream(stream, grown.stream());
                     LFS_CUDA_CHECK(cudaMemcpyAsync(
                         grown.data_ptr(), grad.data_ptr(),
                         grad.numel() * elem_bytes, cudaMemcpyDeviceToDevice, stream));
@@ -135,10 +135,10 @@ namespace lfs::training {
 
     } // namespace
 
-    void ensure_joint_bounds_capacity(lfs::core::Tensor& joint_bounds,
+    void ensure_joint_bounds_capacity(geosun::splat::core::Tensor& joint_bounds,
                                       const size_t n_prims,
                                       const size_t capacity_prims,
-                                      const lfs::core::Device device,
+                                      const geosun::splat::core::Device device,
                                       const bool zero_all) {
         using namespace joint_adam;
         const size_t nb = n_bounds_for_prims(n_prims);
@@ -147,7 +147,7 @@ namespace lfs::training {
             joint_bounds = {};
             return;
         }
-        lfs::core::alloc_counter::ScopedSite site("joint_bounds");
+        geosun::splat::core::alloc_counter::ScopedSite site("joint_bounds");
         if (joint_bounds.is_valid() && joint_bounds.ndim() == 2 &&
             joint_bounds.capacity() >= nb) {
             const size_t cur = joint_bounds.shape()[0];
@@ -161,19 +161,19 @@ namespace lfs::training {
         }
         // Fresh allocation with headroom. Preserve prior block bounds when growing
         // (unless compact zero-init).
-        lfs::core::Tensor new_bounds;
-        const lfs::core::TensorShape shape({nb, size_t{4}});
+        geosun::splat::core::Tensor new_bounds;
+        const geosun::splat::core::TensorShape shape({nb, size_t{4}});
         if (nb_cap > nb && nb_cap > 0) {
-            new_bounds = lfs::core::Tensor::zeros_direct(shape, nb_cap, device);
+            new_bounds = geosun::splat::core::Tensor::zeros_direct(shape, nb_cap, device);
         } else {
-            new_bounds = lfs::core::Tensor::zeros(shape, device);
+            new_bounds = geosun::splat::core::Tensor::zeros(shape, device);
         }
         if (!zero_all && joint_bounds.is_valid() && joint_bounds.numel() > 0) {
             // Keep the source alive until the D2D copy finishes. Destroying
             // joint_bounds immediately after cudaMemcpyAsync races the async read.
-            const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
-            lfs::core::waitForCUDAStream(stream, joint_bounds.stream());
-            lfs::core::waitForCUDAStream(stream, new_bounds.stream());
+            const cudaStream_t stream = geosun::splat::core::getCurrentCUDAStream();
+            geosun::splat::core::waitForCUDAStream(stream, joint_bounds.stream());
+            geosun::splat::core::waitForCUDAStream(stream, new_bounds.stream());
             const size_t copy_n = std::min(joint_bounds.numel(), new_bounds.numel());
             auto old_bounds = std::move(joint_bounds);
             LFS_CUDA_CHECK(cudaMemcpyAsync(
@@ -187,10 +187,10 @@ namespace lfs::training {
         }
     }
 
-    void ensure_lazy_step_capacity(lfs::core::Tensor& lazy_step,
+    void ensure_lazy_step_capacity(geosun::splat::core::Tensor& lazy_step,
                                    const size_t n_prims,
                                    const size_t capacity_prims,
-                                   const lfs::core::Device device,
+                                   const geosun::splat::core::Device device,
                                    const int32_t init_step,
                                    const bool reset_all) {
         using namespace joint_adam;
@@ -200,9 +200,9 @@ namespace lfs::training {
             lazy_step = {};
             return;
         }
-        const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
+        const cudaStream_t stream = geosun::splat::core::getCurrentCUDAStream();
         if (lazy_step.is_valid() && lazy_step.ndim() == 1 &&
-            lazy_step.dtype() == lfs::core::DataType::Int32 &&
+            lazy_step.dtype() == geosun::splat::core::DataType::Int32 &&
             lazy_step.capacity() >= nb) {
             const size_t cur = lazy_step.shape()[0];
             if (cur < nb) {
@@ -223,18 +223,18 @@ namespace lfs::training {
             }
             return;
         }
-        lfs::core::Tensor fresh =
+        geosun::splat::core::Tensor fresh =
             (nb_cap > nb && nb_cap > 0)
-                ? lfs::core::Tensor::zeros_direct({nb}, nb_cap, device, lfs::core::DataType::Int32)
-                : lfs::core::Tensor::zeros({nb}, device, lfs::core::DataType::Int32);
+                ? geosun::splat::core::Tensor::zeros_direct({nb}, nb_cap, device, geosun::splat::core::DataType::Int32)
+                : geosun::splat::core::Tensor::zeros({nb}, device, geosun::splat::core::DataType::Int32);
         if (init_step != 0) {
             fresh.sync_to_stream(stream);
             fresh.fill_(static_cast<float>(init_step), stream);
             fresh.set_stream(stream);
         }
         if (!reset_all && lazy_step.is_valid() && lazy_step.numel() > 0) {
-            lfs::core::waitForCUDAStream(stream, lazy_step.stream());
-            lfs::core::waitForCUDAStream(stream, fresh.stream());
+            geosun::splat::core::waitForCUDAStream(stream, lazy_step.stream());
+            geosun::splat::core::waitForCUDAStream(stream, fresh.stream());
             const size_t copy_n = std::min(lazy_step.numel(), fresh.numel());
             auto old_steps = std::move(lazy_step);
             LFS_CUDA_CHECK(cudaMemcpyAsync(
@@ -267,16 +267,16 @@ namespace lfs::training {
         LOG_WARN("Training ran out of VRAM; densification now keeps {} MiB more free", reserve >> 20);
     }
 
-    AdamOptimizer::AdamOptimizer(lfs::core::SplatData& splat_data, const AdamConfig& config)
+    AdamOptimizer::AdamOptimizer(geosun::splat::core::SplatData& splat_data, const AdamConfig& config)
         : config_(config),
           splat_data_(splat_data) {}
 
-    void AdamOptimizer::set_frozen_mask(lfs::core::Tensor mask) {
+    void AdamOptimizer::set_frozen_mask(geosun::splat::core::Tensor mask) {
         if (mask.is_valid()) {
-            if (mask.dtype() != lfs::core::DataType::Bool || mask.ndim() != 1) {
+            if (mask.dtype() != geosun::splat::core::DataType::Bool || mask.ndim() != 1) {
                 throw std::runtime_error("AdamOptimizer frozen mask must be a 1D bool tensor");
             }
-            if (mask.device() != lfs::core::Device::CUDA) {
+            if (mask.device() != geosun::splat::core::Device::CUDA) {
                 mask = mask.cuda();
             }
             if (!mask.is_contiguous()) {
@@ -294,15 +294,15 @@ namespace lfs::training {
         frozen_lr_scale_ = scale;
     }
 
-    void AdamOptimizer::set_crop_damping_mask(lfs::core::Tensor mask) {
+    void AdamOptimizer::set_crop_damping_mask(geosun::splat::core::Tensor mask) {
         if (mask.is_valid()) {
             LFS_ASSERT_MSG(
-                mask.dtype() == lfs::core::DataType::Bool && mask.ndim() == 1,
+                mask.dtype() == geosun::splat::core::DataType::Bool && mask.ndim() == 1,
                 "AdamOptimizer crop damping mask must be a 1D bool tensor");
             LFS_ASSERT_MSG(
                 mask.numel() == static_cast<size_t>(splat_data_.size()),
                 "AdamOptimizer crop damping mask must match the model row count");
-            if (mask.device() != lfs::core::Device::CUDA) {
+            if (mask.device() != geosun::splat::core::Device::CUDA) {
                 mask = mask.cuda();
             }
             if (!mask.is_contiguous()) {
@@ -313,15 +313,15 @@ namespace lfs::training {
         crop_damping_mask_ = std::move(mask);
     }
 
-    void AdamOptimizer::set_crop_roi_rows(lfs::core::Tensor rows, const float growth_inside) {
+    void AdamOptimizer::set_crop_roi_rows(geosun::splat::core::Tensor rows, const float growth_inside) {
         LFS_ASSERT_MSG(
             std::isfinite(growth_inside) && growth_inside >= 0.0f && growth_inside <= 1.0f,
             "AdamOptimizer crop growth share must be finite and within [0, 1]");
         if (rows.is_valid()) {
             LFS_ASSERT_MSG(
-                rows.dtype() == lfs::core::DataType::Bool && rows.ndim() == 1,
+                rows.dtype() == geosun::splat::core::DataType::Bool && rows.ndim() == 1,
                 "AdamOptimizer crop ROI rows must be a 1D bool tensor");
-            if (rows.device() != lfs::core::Device::CUDA)
+            if (rows.device() != geosun::splat::core::Device::CUDA)
                 rows = rows.cuda();
             if (!rows.is_contiguous())
                 rows = rows.contiguous();
@@ -330,15 +330,15 @@ namespace lfs::training {
         cropbox_growth_inside_ = growth_inside;
     }
 
-    void AdamOptimizer::set_crop_score_mask(lfs::core::Tensor mask) {
+    void AdamOptimizer::set_crop_score_mask(geosun::splat::core::Tensor mask) {
         if (mask.is_valid()) {
             LFS_ASSERT_MSG(
-                mask.dtype() == lfs::core::DataType::Bool && mask.ndim() == 1,
+                mask.dtype() == geosun::splat::core::DataType::Bool && mask.ndim() == 1,
                 "AdamOptimizer crop score mask must be a 1D bool tensor");
             LFS_ASSERT_MSG(
                 mask.numel() == static_cast<size_t>(splat_data_.size()),
                 "AdamOptimizer crop score mask must match the model row count");
-            if (mask.device() != lfs::core::Device::CUDA)
+            if (mask.device() != geosun::splat::core::Device::CUDA)
                 mask = mask.cuda();
             if (!mask.is_contiguous())
                 mask = mask.contiguous();
@@ -361,19 +361,19 @@ namespace lfs::training {
         }
     }
 
-    void AdamOptimizer::set_mean_step_far_mask(lfs::core::Tensor mask) {
+    void AdamOptimizer::set_mean_step_far_mask(geosun::splat::core::Tensor mask) {
         if (!mask.is_valid() || mask.numel() == 0) {
             mean_step_far_mask_ = nullptr;
             mean_step_far_mask_n_ = 0;
             mean_step_far_mask_storage_ = {};
             return;
         }
-        LFS_ASSERT_MSG(mask.dtype() == lfs::core::DataType::Bool && mask.ndim() == 1,
+        LFS_ASSERT_MSG(mask.dtype() == geosun::splat::core::DataType::Bool && mask.ndim() == 1,
                        "AdamOptimizer mean-step far mask must be a 1D bool tensor");
         LFS_ASSERT_MSG(mask.numel() <= static_cast<size_t>(std::numeric_limits<int>::max()),
                        "AdamOptimizer mean-step far mask exceeds the supported row count");
         // Retain owned, contiguous device storage for the raw mask pointer.
-        auto uploaded = mask.device() == lfs::core::Device::CUDA ? mask : mask.cuda();
+        auto uploaded = mask.device() == geosun::splat::core::Device::CUDA ? mask : mask.cuda();
         auto storage = uploaded.is_contiguous() && uploaded.owns_memory()
                            ? uploaded
                            : uploaded.clone();
@@ -397,14 +397,14 @@ namespace lfs::training {
         }
     }
 
-    void AdamOptimizer::set_ray_depth(lfs::core::Tensor state, const float lr) {
+    void AdamOptimizer::set_ray_depth(geosun::splat::core::Tensor state, const float lr) {
         if (!state.is_valid() || state.numel() == 0 || !(lr > 0.0f)) {
             ray_depth_state_ = {};
             ray_depth_lr_ = 0.0f;
             return;
         }
-        LFS_ASSERT_MSG(state.device() == lfs::core::Device::CUDA &&
-                           state.dtype() == lfs::core::DataType::Float32 && state.ndim() == 2 &&
+        LFS_ASSERT_MSG(state.device() == geosun::splat::core::Device::CUDA &&
+                           state.dtype() == geosun::splat::core::DataType::Float32 && state.ndim() == 2 &&
                            state.shape()[1] == static_cast<size_t>(ray_depth::kStateStride) &&
                            state.is_contiguous(),
                        "AdamOptimizer ray-depth state must be contiguous CUDA float32 [N, 6]");
@@ -514,11 +514,11 @@ namespace lfs::training {
             if (batch_stream == nullptr) {
                 batch_stream = execution_stream;
             }
-            lfs::core::waitForCUDAStream(batch_stream, param_live.stream());
-            lfs::core::waitForCUDAStream(batch_stream, state.exp_avg.stream());
-            lfs::core::waitForCUDAStream(batch_stream, state.joint_bounds.stream());
-            lfs::core::waitForCUDAStream(batch_stream, state.grad.stream());
-            lfs::core::waitForCUDAStream(batch_stream, state.lazy_step.stream());
+            geosun::splat::core::waitForCUDAStream(batch_stream, param_live.stream());
+            geosun::splat::core::waitForCUDAStream(batch_stream, state.exp_avg.stream());
+            geosun::splat::core::waitForCUDAStream(batch_stream, state.joint_bounds.stream());
+            geosun::splat::core::waitForCUDAStream(batch_stream, state.grad.stream());
+            geosun::splat::core::waitForCUDAStream(batch_stream, state.lazy_step.stream());
             const size_t feature_dim = param_live.numel() / param_size;
             entry_types[n_entries] = type;
             auto& e = entries[n_entries++];
@@ -535,7 +535,7 @@ namespace lfs::training {
             if (type == ParamType::Means && per_splat_mean_step_) {
                 auto& scaling = splat_data_.scaling_raw();
                 if (scaling.is_valid() && scaling.numel() > 0) {
-                    lfs::core::waitForCUDAStream(batch_stream, scaling.stream());
+                    geosun::splat::core::waitForCUDAStream(batch_stream, scaling.stream());
                     batch_mean_step_scale_raw = scaling.ptr<float>();
                     batch_mean_step_scale_n = static_cast<int>(scaling.numel());
                     e.apply_mean_step = 1;
@@ -573,7 +573,7 @@ namespace lfs::training {
                 mean_step_far_mask_storage_.sync_to_stream(batch_stream);
             }
             if (frozen_mask_.is_valid()) {
-                lfs::core::waitForCUDAStream(batch_stream, frozen_mask_.stream());
+                geosun::splat::core::waitForCUDAStream(batch_stream, frozen_mask_.stream());
             }
             if (crop_damping_mask_.is_valid()) {
                 crop_damping_mask_.sync_to_stream(batch_stream);
@@ -587,7 +587,7 @@ namespace lfs::training {
                 const auto n = ray_depth_state_.shape()[0];
                 // One float per row between the two halves: the proposed dt.
                 if (!ray_depth_scratch_.is_valid() || ray_depth_scratch_.numel() != n)
-                    ray_depth_scratch_ = lfs::core::Tensor::empty({n}, lfs::core::Device::CUDA);
+                    ray_depth_scratch_ = geosun::splat::core::Tensor::empty({n}, geosun::splat::core::Device::CUDA);
                 ray_depth_state_.sync_to_stream(batch_stream);
                 rotations.sync_to_stream(batch_stream);
                 ray_depth_scratch_.sync_to_stream(batch_stream);
@@ -645,7 +645,7 @@ namespace lfs::training {
                 }
             }
             if (gut_cfg.blend_peak != nullptr) {
-                lfs::core::waitForCUDAStream(batch_stream, lfs::core::getCurrentCUDAStream());
+                geosun::splat::core::waitForCUDAStream(batch_stream, geosun::splat::core::getCurrentCUDAStream());
             }
             has_lazy_pending_ = has_lazy_pending_ || any_lazy;
             const fast_lfs::optimizer::GutRegularizationArgs gut_reg{
@@ -679,7 +679,7 @@ namespace lfs::training {
             auto& sb = splat_data_.sb_params();
             if (sb.is_valid() && sb.numel() > 0) {
                 if (gut_cfg.blend_peak != nullptr) {
-                    lfs::core::waitForCUDAStream(sb.stream(), lfs::core::getCurrentCUDAStream());
+                    geosun::splat::core::waitForCUDAStream(sb.stream(), geosun::splat::core::getCurrentCUDAStream());
                 }
                 const float sb_lr = static_cast<float>(get_param_lr(ParamType::SbParams));
                 kernels::launch_gut_sb_post_step(
@@ -739,10 +739,10 @@ namespace lfs::training {
             if (batch_stream == nullptr) {
                 batch_stream = execution_stream;
             }
-            lfs::core::waitForCUDAStream(batch_stream, param_live.stream());
-            lfs::core::waitForCUDAStream(batch_stream, state.exp_avg.stream());
-            lfs::core::waitForCUDAStream(batch_stream, state.joint_bounds.stream());
-            lfs::core::waitForCUDAStream(batch_stream, state.lazy_step.stream());
+            geosun::splat::core::waitForCUDAStream(batch_stream, param_live.stream());
+            geosun::splat::core::waitForCUDAStream(batch_stream, state.exp_avg.stream());
+            geosun::splat::core::waitForCUDAStream(batch_stream, state.joint_bounds.stream());
+            geosun::splat::core::waitForCUDAStream(batch_stream, state.lazy_step.stream());
             const size_t feature_dim = param_live.numel() / param_size;
             const double bias_correction1_rcp =
                 1.0 / (1.0 - std::pow(config_.beta1, state.step_count));
@@ -761,7 +761,7 @@ namespace lfs::training {
             if (type == ParamType::Means && per_splat_mean_step_) {
                 auto& scaling = splat_data_.scaling_raw();
                 if (scaling.is_valid() && scaling.numel() > 0) {
-                    lfs::core::waitForCUDAStream(batch_stream, scaling.stream());
+                    geosun::splat::core::waitForCUDAStream(batch_stream, scaling.stream());
                     batch_mean_step_scale_raw = scaling.ptr<float>();
                     batch_mean_step_scale_n = static_cast<int>(scaling.numel());
                     e.apply_mean_step = 1;
@@ -783,7 +783,7 @@ namespace lfs::training {
                 mean_step_far_mask_storage_.sync_to_stream(batch_stream);
             }
             if (frozen_mask_.is_valid()) {
-                lfs::core::waitForCUDAStream(batch_stream, frozen_mask_.stream());
+                geosun::splat::core::waitForCUDAStream(batch_stream, frozen_mask_.stream());
             }
             if (crop_damping_mask_.is_valid()) {
                 crop_damping_mask_.sync_to_stream(batch_stream);
@@ -814,12 +814,12 @@ namespace lfs::training {
                     cudaStream_t sb_stream = sb_state.exp_avg.stream();
                     if (sb_stream == nullptr)
                         sb_stream = sb_live.stream();
-                    lfs::core::waitForCUDAStream(sb_stream, sb_live.stream());
-                    lfs::core::waitForCUDAStream(sb_stream, sb_state.exp_avg.stream());
-                    lfs::core::waitForCUDAStream(sb_stream, sb_state.joint_bounds.stream());
-                    lfs::core::waitForCUDAStream(sb_stream, sb_state.lazy_step.stream());
+                    geosun::splat::core::waitForCUDAStream(sb_stream, sb_live.stream());
+                    geosun::splat::core::waitForCUDAStream(sb_stream, sb_state.exp_avg.stream());
+                    geosun::splat::core::waitForCUDAStream(sb_stream, sb_state.joint_bounds.stream());
+                    geosun::splat::core::waitForCUDAStream(sb_stream, sb_state.lazy_step.stream());
                     if (frozen_mask_.is_valid())
-                        lfs::core::waitForCUDAStream(sb_stream, frozen_mask_.stream());
+                        geosun::splat::core::waitForCUDAStream(sb_stream, frozen_mask_.stream());
                     if (crop_damping_mask_.is_valid())
                         crop_damping_mask_.sync_to_stream(sb_stream);
                     const double bias_correction1_rcp =
@@ -934,7 +934,7 @@ namespace lfs::training {
         }
     }
 
-    lfs::core::Tensor& AdamOptimizer::get_param(ParamType type) {
+    geosun::splat::core::Tensor& AdamOptimizer::get_param(ParamType type) {
         switch (type) {
         case ParamType::Means: return splat_data_.means();
         case ParamType::Sh0: return splat_data_.sh0();
@@ -946,7 +946,7 @@ namespace lfs::training {
         throw std::runtime_error("Invalid ParamType");
     }
 
-    lfs::core::Tensor& AdamOptimizer::get_grad(ParamType type) {
+    geosun::splat::core::Tensor& AdamOptimizer::get_grad(ParamType type) {
         const auto name = param_name(type);
         const auto it = states_.find(name);
         if (it == states_.end()) {
@@ -1006,7 +1006,7 @@ namespace lfs::training {
     }
 
     void AdamOptimizer::alloc_quantized_state(ParamType type, AdamParamState& state,
-                                              const lfs::core::Tensor& param,
+                                              const geosun::splat::core::Tensor& param,
                                               size_t moment_capacity, size_t prim_capacity) {
         using namespace joint_adam;
         const auto& shape = param.shape();
@@ -1027,16 +1027,16 @@ namespace lfs::training {
         size_t row_elems = 1;
         for (size_t d = 1; d < shape.rank(); ++d)
             row_elems *= shape[d];
-        const lfs::core::TensorShape packed_shape({shape[0], row_elems * static_cast<size_t>(bpc)});
+        const geosun::splat::core::TensorShape packed_shape({shape[0], row_elems * static_cast<size_t>(bpc)});
         const size_t packed_cap_rows = moment_capacity;
 
         const bool moment_direct = packed_cap_rows > packed_shape[0];
         if (moment_direct && packed_cap_rows > 0) {
-            state.exp_avg = lfs::core::Tensor::zeros_direct(
-                packed_shape, packed_cap_rows, param.device(), lfs::core::DataType::UInt8);
+            state.exp_avg = geosun::splat::core::Tensor::zeros_direct(
+                packed_shape, packed_cap_rows, param.device(), geosun::splat::core::DataType::UInt8);
         } else {
-            state.exp_avg = lfs::core::Tensor::zeros(
-                packed_shape, param.device(), lfs::core::DataType::UInt8);
+            state.exp_avg = geosun::splat::core::Tensor::zeros(
+                packed_shape, param.device(), geosun::splat::core::DataType::UInt8);
         }
         // All-zero packed + bounds → free zero moments (no 128 zero-point).
 
@@ -1068,11 +1068,11 @@ namespace lfs::training {
         if (allocate_grad && (!state.grad.is_valid() || state.grad.numel() == 0)) {
             // Color/SB grads stay pooled & exact-sized so transient reads do not pin max_cap VRAM.
             if (is_pooled_grad_param(type)) {
-                state.grad = lfs::core::Tensor::zeros(param.shape(), param.device());
+                state.grad = geosun::splat::core::Tensor::zeros(param.shape(), param.device());
             } else {
                 state.grad = (initial_cap > param_size)
-                                 ? lfs::core::Tensor::zeros_direct(param.shape(), initial_cap)
-                                 : lfs::core::Tensor::zeros(param.shape(), param.device());
+                                 ? geosun::splat::core::Tensor::zeros_direct(param.shape(), initial_cap)
+                                 : geosun::splat::core::Tensor::zeros(param.shape(), param.device());
             }
         }
 
@@ -1105,8 +1105,8 @@ namespace lfs::training {
             if (!state.grad.is_valid()) {
                 const auto dev = splat_data_.means().is_valid()
                                      ? splat_data_.means().device()
-                                     : lfs::core::Device::CUDA;
-                state.grad = lfs::core::Tensor::zeros(lfs::core::TensorShape({0}), dev);
+                                     : geosun::splat::core::Device::CUDA;
+                state.grad = geosun::splat::core::Tensor::zeros(geosun::splat::core::TensorShape({0}), dev);
             }
             return;
         }
@@ -1116,7 +1116,7 @@ namespace lfs::training {
 
         if (is_pooled_grad_param(type)) {
             // Pooled exact allocation: fused GUT color/SB steps avoid materializing max_cap grads.
-            state.grad = lfs::core::Tensor::zeros(param.shape(), param.device());
+            state.grad = geosun::splat::core::Tensor::zeros(param.shape(), param.device());
             state.grad.set_name("adam." + name + ".grad");
             if (state.size == 0) {
                 state.size = param.shape()[0];
@@ -1128,8 +1128,8 @@ namespace lfs::training {
         const size_t param_size = param.shape()[0];
         const size_t alloc_cap = state.capacity > param_size ? state.capacity : param_size;
         state.grad = (alloc_cap > param_size)
-                         ? lfs::core::Tensor::zeros_direct(param.shape(), alloc_cap)
-                         : lfs::core::Tensor::zeros(param.shape(), param.device());
+                         ? geosun::splat::core::Tensor::zeros_direct(param.shape(), alloc_cap)
+                         : geosun::splat::core::Tensor::zeros(param.shape(), param.device());
         state.grad.set_name("adam." + name + ".grad");
         state.size = param_size;
         state.capacity = std::max(state.capacity, alloc_cap);
@@ -1169,13 +1169,13 @@ namespace lfs::training {
         if (execution_stream == nullptr) {
             execution_stream = state.exp_avg.stream();
         }
-        lfs::core::waitForCUDAStream(execution_stream, param_live.stream());
-        lfs::core::waitForCUDAStream(execution_stream, state.exp_avg.stream());
+        geosun::splat::core::waitForCUDAStream(execution_stream, param_live.stream());
+        geosun::splat::core::waitForCUDAStream(execution_stream, state.exp_avg.stream());
         if (state.joint_bounds.is_valid())
-            lfs::core::waitForCUDAStream(execution_stream, state.joint_bounds.stream());
-        lfs::core::waitForCUDAStream(execution_stream, state.grad.stream());
+            geosun::splat::core::waitForCUDAStream(execution_stream, state.joint_bounds.stream());
+        geosun::splat::core::waitForCUDAStream(execution_stream, state.grad.stream());
         if (frozen_mask_.is_valid()) {
-            lfs::core::waitForCUDAStream(execution_stream, frozen_mask_.stream());
+            geosun::splat::core::waitForCUDAStream(execution_stream, frozen_mask_.stream());
         }
         if (crop_damping_mask_.is_valid()) {
             crop_damping_mask_.sync_to_stream(execution_stream);
@@ -1294,12 +1294,12 @@ namespace lfs::training {
                                      ? static_cast<uint32_t>(state.step_count)
                                      : 0u;
 
-        lfs::core::waitForCUDAStream(execution_stream, param_live.stream());
-        lfs::core::waitForCUDAStream(execution_stream, state.exp_avg.stream());
-        lfs::core::waitForCUDAStream(execution_stream, state.joint_bounds.stream());
-        lfs::core::waitForCUDAStream(execution_stream, state.lazy_step.stream());
+        geosun::splat::core::waitForCUDAStream(execution_stream, param_live.stream());
+        geosun::splat::core::waitForCUDAStream(execution_stream, state.exp_avg.stream());
+        geosun::splat::core::waitForCUDAStream(execution_stream, state.joint_bounds.stream());
+        geosun::splat::core::waitForCUDAStream(execution_stream, state.lazy_step.stream());
         if (frozen_mask_.is_valid()) {
-            lfs::core::waitForCUDAStream(execution_stream, frozen_mask_.stream());
+            geosun::splat::core::waitForCUDAStream(execution_stream, frozen_mask_.stream());
         }
         if (crop_damping_mask_.is_valid()) {
             crop_damping_mask_.sync_to_stream(execution_stream);
@@ -1414,12 +1414,12 @@ namespace lfs::training {
                                      ? static_cast<uint32_t>(state.step_count)
                                      : 0u;
 
-        lfs::core::waitForCUDAStream(execution_stream, param_live.stream());
-        lfs::core::waitForCUDAStream(execution_stream, state.exp_avg.stream());
-        lfs::core::waitForCUDAStream(execution_stream, state.joint_bounds.stream());
-        lfs::core::waitForCUDAStream(execution_stream, state.lazy_step.stream());
+        geosun::splat::core::waitForCUDAStream(execution_stream, param_live.stream());
+        geosun::splat::core::waitForCUDAStream(execution_stream, state.exp_avg.stream());
+        geosun::splat::core::waitForCUDAStream(execution_stream, state.joint_bounds.stream());
+        geosun::splat::core::waitForCUDAStream(execution_stream, state.lazy_step.stream());
         if (frozen_mask_.is_valid()) {
-            lfs::core::waitForCUDAStream(execution_stream, frozen_mask_.stream());
+            geosun::splat::core::waitForCUDAStream(execution_stream, frozen_mask_.stream());
         }
         if (crop_damping_mask_.is_valid()) {
             crop_damping_mask_.sync_to_stream(execution_stream);
@@ -1494,13 +1494,13 @@ namespace lfs::training {
             return;
         }
         // Encode true (m,v)=(0,0) under current block bounds (u=0,log_s=0).
-        const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
+        const cudaStream_t stream = geosun::splat::core::getCurrentCUDAStream();
         const size_t idx_bytes = indices.size() * sizeof(int64_t);
         int64_t* d_indices = nullptr;
         LFS_CUDA_CHECK(cudaMallocAsync(&d_indices, idx_bytes, stream));
         LFS_CUDA_CHECK(cudaMemcpyAsync(d_indices, indices.data(), idx_bytes, cudaMemcpyHostToDevice, stream));
-        lfs::core::waitForCUDAStream(stream, state.exp_avg.stream());
-        lfs::core::waitForCUDAStream(stream, state.joint_bounds.stream());
+        geosun::splat::core::waitForCUDAStream(stream, state.exp_avg.stream());
+        geosun::splat::core::waitForCUDAStream(stream, state.joint_bounds.stream());
         const int bpc = joint_adam::bytes_per_cell(state.joint_bits);
         const int row_bytes = static_cast<int>(tensor_row_size(state.exp_avg));
         const int n_attr = bpc > 0 ? row_bytes / bpc : 0;
@@ -1519,23 +1519,23 @@ namespace lfs::training {
         LFS_CUDA_CHECK(cudaFreeAsync(d_indices, stream));
     }
 
-    void AdamOptimizer::reset_state_at_indices(ParamType type, const lfs::core::Tensor& indices) {
+    void AdamOptimizer::reset_state_at_indices(ParamType type, const geosun::splat::core::Tensor& indices) {
         if (!indices.is_valid() || indices.numel() == 0)
             return;
         if (indices.ndim() != 1)
             throw std::runtime_error("reset_state_at_indices: indices must be one-dimensional");
-        if (indices.dtype() != lfs::core::DataType::Int32 &&
-            indices.dtype() != lfs::core::DataType::Int64) {
+        if (indices.dtype() != geosun::splat::core::DataType::Int32 &&
+            indices.dtype() != geosun::splat::core::DataType::Int64) {
             throw std::runtime_error("reset_state_at_indices: indices must be int32 or int64");
         }
 
-        if (indices.device() == lfs::core::Device::CUDA) {
+        if (indices.device() == geosun::splat::core::Device::CUDA) {
             auto device_indices = indices.is_contiguous() ? indices : indices.contiguous();
-            if (device_indices.dtype() != lfs::core::DataType::Int64) {
-                device_indices = device_indices.to(lfs::core::DataType::Int64);
+            if (device_indices.dtype() != geosun::splat::core::DataType::Int64) {
+                device_indices = device_indices.to(geosun::splat::core::DataType::Int64);
             }
-            const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
-            lfs::core::waitForCUDAStream(stream, device_indices.stream());
+            const cudaStream_t stream = geosun::splat::core::getCurrentCUDAStream();
+            geosun::splat::core::waitForCUDAStream(stream, device_indices.stream());
             relocate_params_at_indices_gpu(
                 type, device_indices.ptr<int64_t>(), device_indices.numel());
             device_indices.set_stream(stream);
@@ -1545,7 +1545,7 @@ namespace lfs::training {
         const auto cpu_indices = indices.is_contiguous() ? indices : indices.contiguous();
         std::vector<int64_t> host_indices;
         host_indices.reserve(cpu_indices.numel());
-        if (cpu_indices.dtype() == lfs::core::DataType::Int64) {
+        if (cpu_indices.dtype() == geosun::splat::core::DataType::Int64) {
             const auto* ptr = cpu_indices.ptr<int64_t>();
             host_indices.assign(ptr, ptr + cpu_indices.numel());
         } else {
@@ -1557,7 +1557,7 @@ namespace lfs::training {
         reset_state_at_indices(type, host_indices);
     }
 
-    void AdamOptimizer::extend_state_by_gather(ParamType type, const lfs::core::Tensor& indices) {
+    void AdamOptimizer::extend_state_by_gather(ParamType type, const geosun::splat::core::Tensor& indices) {
         flush_lazy_steps();
         const auto name = param_name(type);
         if (!states_.contains(name))
@@ -1601,7 +1601,7 @@ namespace lfs::training {
                 }
             } else {
                 note_slow_path_grow("extend_state_by_gather(joint)", name);
-                state.exp_avg = lfs::core::Tensor::cat(
+                state.exp_avg = geosun::splat::core::Tensor::cat(
                     {state.exp_avg, state.exp_avg.index_select(0, indices)}, 0);
                 const size_t target_cap = compute_new_capacity(new_size, new_size);
                 state.exp_avg.reserve(target_cap);
@@ -1628,17 +1628,17 @@ namespace lfs::training {
                 const int row_bytes = static_cast<int>(tensor_row_size(state.exp_avg));
                 const int n_attr = bpc > 0 ? row_bytes / bpc : 0;
                 if (n_attr > 0) {
-                    const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
-                    lfs::core::waitForCUDAStream(stream, state.exp_avg.stream());
-                    lfs::core::waitForCUDAStream(stream, state.joint_bounds.stream());
-                    lfs::core::waitForCUDAStream(stream, indices.stream());
-                    const bool idx_i64 = indices.dtype() == lfs::core::DataType::Int64;
-                    lfs::core::Tensor idx64;
+                    const cudaStream_t stream = geosun::splat::core::getCurrentCUDAStream();
+                    geosun::splat::core::waitForCUDAStream(stream, state.exp_avg.stream());
+                    geosun::splat::core::waitForCUDAStream(stream, state.joint_bounds.stream());
+                    geosun::splat::core::waitForCUDAStream(stream, indices.stream());
+                    const bool idx_i64 = indices.dtype() == geosun::splat::core::DataType::Int64;
+                    geosun::splat::core::Tensor idx64;
                     const int64_t* idx_ptr = nullptr;
                     if (idx_i64) {
                         idx_ptr = indices.ptr<int64_t>();
                     } else {
-                        idx64 = indices.to(lfs::core::DataType::Int64);
+                        idx64 = indices.to(geosun::splat::core::DataType::Int64);
                         idx_ptr = idx64.ptr<int64_t>();
                     }
                     fast_lfs::optimizer::joint_transcode_gathered_rows_at_indices(
@@ -1714,9 +1714,9 @@ namespace lfs::training {
                 }
                 if (old_packed.is_valid() && old_packed.numel() > 0 &&
                     state.exp_avg.is_valid() && state.exp_avg.numel() > 0) {
-                    const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
-                    lfs::core::waitForCUDAStream(stream, old_packed.stream());
-                    lfs::core::waitForCUDAStream(stream, state.exp_avg.stream());
+                    const cudaStream_t stream = geosun::splat::core::getCurrentCUDAStream();
+                    geosun::splat::core::waitForCUDAStream(stream, old_packed.stream());
+                    geosun::splat::core::waitForCUDAStream(stream, state.exp_avg.stream());
                     const size_t copy_bytes = std::min(old_packed.bytes(), state.exp_avg.bytes());
                     LFS_CUDA_CHECK(cudaMemcpyAsync(
                         state.exp_avg.data_ptr(), old_packed.data_ptr(),
@@ -1744,9 +1744,9 @@ namespace lfs::training {
             if (n_new > 0 && prim_n >= n_new && state.exp_avg.is_valid() &&
                 state.joint_bounds.is_valid()) {
                 const size_t old_prims = prim_n - n_new;
-                const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
-                lfs::core::waitForCUDAStream(stream, state.exp_avg.stream());
-                lfs::core::waitForCUDAStream(stream, state.joint_bounds.stream());
+                const cudaStream_t stream = geosun::splat::core::getCurrentCUDAStream();
+                geosun::splat::core::waitForCUDAStream(stream, state.exp_avg.stream());
+                geosun::splat::core::waitForCUDAStream(stream, state.joint_bounds.stream());
                 const int bpc = joint_adam::bytes_per_cell(state.joint_bits);
                 const int row_bytes = static_cast<int>(tensor_row_size(state.exp_avg));
                 const int n_attr = bpc > 0 ? row_bytes / bpc : 0;
@@ -1835,7 +1835,7 @@ namespace lfs::training {
         return ok;
     }
 
-    void AdamOptimizer::add_new_params(ParamType type, const lfs::core::Tensor& new_values, const bool validate) {
+    void AdamOptimizer::add_new_params(ParamType type, const geosun::splat::core::Tensor& new_values, const bool validate) {
         flush_lazy_steps();
         auto& param = get_param(type);
 
@@ -1891,12 +1891,12 @@ namespace lfs::training {
             auto appended = param_ref.slice(0, old_size, new_size);
             appended.copy_from(new_values);
         } else {
-            param_ref = lfs::core::Tensor::cat({param_ref, new_values}, 0);
+            param_ref = geosun::splat::core::Tensor::cat({param_ref, new_values}, 0);
         }
         extend_state_for_new_params(type, n_new);
     }
 
-    void AdamOptimizer::add_new_params_gather(ParamType type, const lfs::core::Tensor& indices) {
+    void AdamOptimizer::add_new_params_gather(ParamType type, const geosun::splat::core::Tensor& indices) {
         flush_lazy_steps();
         auto& param = get_param(type);
 
@@ -1941,9 +1941,9 @@ namespace lfs::training {
                 LOG_WARN("relocate_params_at_indices_gpu: {} joint bounds invalid", name);
                 return;
             }
-            const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
-            lfs::core::waitForCUDAStream(stream, state.exp_avg.stream());
-            lfs::core::waitForCUDAStream(stream, state.joint_bounds.stream());
+            const cudaStream_t stream = geosun::splat::core::getCurrentCUDAStream();
+            geosun::splat::core::waitForCUDAStream(stream, state.exp_avg.stream());
+            geosun::splat::core::waitForCUDAStream(stream, state.joint_bounds.stream());
             const int bpc = joint_adam::bytes_per_cell(state.joint_bits);
             const int row_bytes = static_cast<int>(tensor_row_size(state.exp_avg));
             const int n_attr = bpc > 0 ? row_bytes / bpc : 0;
@@ -1973,10 +1973,10 @@ namespace lfs::training {
 
     namespace {
         std::atomic<int64_t> moment_moves_fail_after{-1};
-        std::atomic<lfs::core::Device> moment_moves_fail_to{lfs::core::Device::CPU};
+        std::atomic<geosun::splat::core::Device> moment_moves_fail_to{geosun::splat::core::Device::CPU};
     } // namespace
 
-    void AdamOptimizer::fail_moment_moves_for_testing(const lfs::core::Device to,
+    void AdamOptimizer::fail_moment_moves_for_testing(const geosun::splat::core::Device to,
                                                       const std::optional<size_t> after_moments) {
         moment_moves_fail_to.store(to);
         moment_moves_fail_after.store(after_moments ? static_cast<int64_t>(*after_moments) : -1);
@@ -1985,12 +1985,12 @@ namespace lfs::training {
     bool AdamOptimizer::moments_on_host() const noexcept {
         for (const auto& [_, state] : states_)
             for (const auto* moments : {&state.exp_avg, &state.joint_bounds})
-                if (moments->is_valid() && moments->device() == lfs::core::Device::CPU)
+                if (moments->is_valid() && moments->device() == geosun::splat::core::Device::CPU)
                     return true;
         return false;
     }
 
-    size_t AdamOptimizer::move_moments_to(const lfs::core::Device device) {
+    size_t AdamOptimizer::move_moments_to(const geosun::splat::core::Device device) {
         const int64_t fail_after = device == moment_moves_fail_to.load() ? moment_moves_fail_after.load() : -1;
         size_t bytes = 0;
         int64_t moved = 0;
@@ -2061,8 +2061,8 @@ namespace lfs::training {
     void AdamOptimizer::deserialize(std::istream& is) {
         const auto deserialize_started = std::chrono::steady_clock::now();
         uint32_t magic = 0, version = 0;
-        lfs::core::serialization_detail::read_exact(is, &magic, sizeof(magic), "Adam magic");
-        lfs::core::serialization_detail::read_exact(is, &version, sizeof(version), "Adam version");
+        geosun::splat::core::serialization_detail::read_exact(is, &magic, sizeof(magic), "Adam magic");
+        geosun::splat::core::serialization_detail::read_exact(is, &version, sizeof(version), "Adam version");
 
         if (magic != ADAM_STATE_MAGIC) {
             throw std::runtime_error("Invalid AdamOptimizer checkpoint");
@@ -2072,20 +2072,20 @@ namespace lfs::training {
         }
 
         AdamConfig loaded_config;
-        lfs::core::serialization_detail::read_exact(is, &loaded_config.lr, sizeof(loaded_config.lr), "Adam learning rate");
-        lfs::core::serialization_detail::read_exact(is, &loaded_config.beta1, sizeof(loaded_config.beta1), "Adam beta1");
-        lfs::core::serialization_detail::read_exact(is, &loaded_config.beta2, sizeof(loaded_config.beta2), "Adam beta2");
-        lfs::core::serialization_detail::read_exact(is, &loaded_config.eps, sizeof(loaded_config.eps), "Adam epsilon");
-        lfs::core::serialization_detail::read_exact(
+        geosun::splat::core::serialization_detail::read_exact(is, &loaded_config.lr, sizeof(loaded_config.lr), "Adam learning rate");
+        geosun::splat::core::serialization_detail::read_exact(is, &loaded_config.beta1, sizeof(loaded_config.beta1), "Adam beta1");
+        geosun::splat::core::serialization_detail::read_exact(is, &loaded_config.beta2, sizeof(loaded_config.beta2), "Adam beta2");
+        geosun::splat::core::serialization_detail::read_exact(is, &loaded_config.eps, sizeof(loaded_config.eps), "Adam epsilon");
+        geosun::splat::core::serialization_detail::read_exact(
             is, &loaded_config.growth_factor, sizeof(loaded_config.growth_factor), "Adam growth factor");
-        lfs::core::serialization_detail::read_exact(
+        geosun::splat::core::serialization_detail::read_exact(
             is, &loaded_config.initial_capacity, sizeof(loaded_config.initial_capacity), "Adam initial capacity");
         if (!std::isfinite(loaded_config.lr) || loaded_config.lr < 0.0f ||
             !std::isfinite(loaded_config.beta1) || loaded_config.beta1 < 0.0 || loaded_config.beta1 >= 1.0 ||
             !std::isfinite(loaded_config.beta2) || loaded_config.beta2 < 0.0 || loaded_config.beta2 >= 1.0 ||
             !std::isfinite(loaded_config.eps) || loaded_config.eps <= 0.0 ||
             !std::isfinite(loaded_config.growth_factor) || loaded_config.growth_factor < 1.0f ||
-            loaded_config.initial_capacity > lfs::core::MAX_CHECKPOINT_GAUSSIANS) {
+            loaded_config.initial_capacity > geosun::splat::core::MAX_CHECKPOINT_GAUSSIANS) {
             throw std::runtime_error("Invalid AdamOptimizer checkpoint configuration");
         }
 
@@ -2106,20 +2106,20 @@ namespace lfs::training {
         };
 
         uint32_t num_param_lrs = 0;
-        lfs::core::serialization_detail::read_exact(
+        geosun::splat::core::serialization_detail::read_exact(
             is, &num_param_lrs, sizeof(num_param_lrs), "Adam parameter learning-rate count");
         if (num_param_lrs > all_param_types().size())
             throw std::runtime_error("Invalid AdamOptimizer checkpoint: too many parameter learning rates");
         for (uint32_t i = 0; i < num_param_lrs; ++i) {
             uint32_t name_len = 0;
-            lfs::core::serialization_detail::read_exact(
+            geosun::splat::core::serialization_detail::read_exact(
                 is, &name_len, sizeof(name_len), "Adam parameter name length");
             if (name_len == 0 || name_len > 16)
                 throw std::runtime_error("Invalid AdamOptimizer checkpoint: parameter name length is out of bounds");
             std::string name(name_len, '\0');
-            lfs::core::serialization_detail::read_exact(is, name.data(), name_len, "Adam parameter name");
+            geosun::splat::core::serialization_detail::read_exact(is, name.data(), name_len, "Adam parameter name");
             double lr = 0.0;
-            lfs::core::serialization_detail::read_exact(is, &lr, sizeof(lr), "Adam parameter learning rate");
+            geosun::splat::core::serialization_detail::read_exact(is, &lr, sizeof(lr), "Adam parameter learning rate");
             if (!type_from_name(name) || !std::isfinite(lr) || lr < 0.0 ||
                 !loaded_config.param_lrs.emplace(name, lr).second) {
                 throw std::runtime_error("Invalid AdamOptimizer checkpoint: invalid parameter learning rate");
@@ -2127,33 +2127,33 @@ namespace lfs::training {
         }
 
         uint32_t num_states = 0;
-        lfs::core::serialization_detail::read_exact(is, &num_states, sizeof(num_states), "Adam state count");
+        geosun::splat::core::serialization_detail::read_exact(is, &num_states, sizeof(num_states), "Adam state count");
         if (num_states > all_param_types().size())
             throw std::runtime_error("Invalid AdamOptimizer checkpoint: too many states");
 
         std::unordered_map<std::string, AdamParamState> loaded_states;
         for (uint32_t i = 0; i < num_states; ++i) {
             uint32_t name_len = 0;
-            lfs::core::serialization_detail::read_exact(is, &name_len, sizeof(name_len), "Adam state name length");
+            geosun::splat::core::serialization_detail::read_exact(is, &name_len, sizeof(name_len), "Adam state name length");
             if (name_len == 0 || name_len > 16)
                 throw std::runtime_error("Invalid AdamOptimizer checkpoint: state name length is out of bounds");
             std::string name(name_len, '\0');
-            lfs::core::serialization_detail::read_exact(is, name.data(), name_len, "Adam state name");
+            geosun::splat::core::serialization_detail::read_exact(is, name.data(), name_len, "Adam state name");
             const auto maybe_type = type_from_name(name);
             if (!maybe_type || loaded_states.contains(name))
                 throw std::runtime_error("Invalid AdamOptimizer checkpoint: unknown or duplicate state name");
 
             AdamParamState state;
-            lfs::core::serialization_detail::read_exact(is, &state.step_count, sizeof(state.step_count), "Adam step count");
-            lfs::core::serialization_detail::read_exact(is, &state.capacity, sizeof(state.capacity), "Adam state capacity");
-            lfs::core::serialization_detail::read_exact(is, &state.size, sizeof(state.size), "Adam state size");
+            geosun::splat::core::serialization_detail::read_exact(is, &state.step_count, sizeof(state.step_count), "Adam step count");
+            geosun::splat::core::serialization_detail::read_exact(is, &state.capacity, sizeof(state.capacity), "Adam state capacity");
+            geosun::splat::core::serialization_detail::read_exact(is, &state.size, sizeof(state.size), "Adam state size");
             if (state.step_count < 0 || state.size > state.capacity)
                 throw std::runtime_error("Invalid AdamOptimizer checkpoint: inconsistent state bounds");
 
             // v3 introduces per-state joint_bits; v1/v2 are always legacy (joint_bits=0).
             int32_t joint_bits = 0;
             if (version >= 3) {
-                lfs::core::serialization_detail::read_exact(
+                geosun::splat::core::serialization_detail::read_exact(
                     is, &joint_bits, sizeof(joint_bits), "Adam joint_bits");
                 if (joint_bits != 0 && joint_bits != 8 && joint_bits != 16)
                     throw std::runtime_error("Invalid AdamOptimizer checkpoint: unsupported joint_bits");
@@ -2177,9 +2177,9 @@ namespace lfs::training {
                 const size_t primitive_rows = static_cast<size_t>(splat_data_.size());
                 const int bpc = joint_adam::bytes_per_cell(state.joint_bits);
                 if (bpc <= 0 ||
-                    state.exp_avg.dtype() != lfs::core::DataType::UInt8 ||
+                    state.exp_avg.dtype() != geosun::splat::core::DataType::UInt8 ||
                     !state.joint_bounds.is_valid() ||
-                    state.joint_bounds.dtype() != lfs::core::DataType::Float32 ||
+                    state.joint_bounds.dtype() != geosun::splat::core::DataType::Float32 ||
                     state.joint_bounds.ndim() != 2 || state.joint_bounds.shape()[1] != 4) {
                     throw std::runtime_error("Invalid AdamOptimizer checkpoint: joint moment schema mismatch");
                 }
@@ -2215,19 +2215,19 @@ namespace lfs::training {
 
         const auto cpu_decode_finished = std::chrono::steady_clock::now();
         // Tensor::to(CUDA, stream) rehomes onto that handle; do not destroy it.
-        cudaStream_t upload_stream = lfs::core::getCurrentCUDAStream();
+        cudaStream_t upload_stream = geosun::splat::core::getCurrentCUDAStream();
         for (auto& [state_name, state] : loaded_states) {
             (void)state_name;
-            auto upload = [&](lfs::core::Tensor& tensor) {
+            auto upload = [&](geosun::splat::core::Tensor& tensor) {
                 if (!tensor.is_valid() ||
-                    tensor.device() == lfs::core::Device::CUDA) {
+                    tensor.device() == geosun::splat::core::Device::CUDA) {
                     return;
                 }
                 if (upload_stream != nullptr) {
-                    tensor = tensor.to(lfs::core::Device::CUDA, upload_stream);
+                    tensor = tensor.to(geosun::splat::core::Device::CUDA, upload_stream);
                     return;
                 }
-                tensor = tensor.to(lfs::core::Device::CUDA);
+                tensor = tensor.to(geosun::splat::core::Device::CUDA);
                 upload_stream = tensor.stream();
             };
             upload(state.exp_avg);
@@ -2316,4 +2316,4 @@ namespace lfs::training {
         state->step_count = 0;
     }
 
-} // namespace lfs::training
+} // namespace geosun::splat::training

@@ -16,13 +16,13 @@
 #include <format>
 #include <fstream>
 
-namespace lfs::io {
+namespace geosun::splat::io {
 
-    // Import types from lfs::core for convenience
-    using lfs::core::DataType;
-    using lfs::core::Device;
-    using lfs::core::SplatData;
-    using lfs::core::Tensor;
+    // Import types from geosun::splat::core for convenience
+    using geosun::splat::core::DataType;
+    using geosun::splat::core::Device;
+    using geosun::splat::core::SplatData;
+    using geosun::splat::core::Tensor;
 
     Result<LoadResult> PLYLoader::load(
         const std::filesystem::path& path,
@@ -37,22 +37,22 @@ namespace lfs::io {
         }
 
         // Validate file exists
-        if (!lfs::core::native_fs::exists(path)) {
+        if (!geosun::splat::core::native_fs::exists(path)) {
             return make_error(ErrorCode::PATH_NOT_FOUND,
                               "PLY file does not exist", path);
         }
 
-        if (!lfs::core::native_fs::is_regular_file(path)) {
+        if (!geosun::splat::core::native_fs::is_regular_file(path)) {
             return make_error(ErrorCode::NOT_A_FILE,
                               "Path is not a regular file", path);
         }
 
         // Validation only mode
         if (options.validate_only) {
-            LOG_DEBUG("Validation only mode for PLY: {}", lfs::core::path_to_utf8(path));
+            LOG_DEBUG("Validation only mode for PLY: {}", geosun::splat::core::path_to_utf8(path));
             // Basic validation - check if it's a PLY file
             std::ifstream file;
-            if (!lfs::core::open_file_for_read(path, std::ios::binary, file)) {
+            if (!geosun::splat::core::open_file_for_read(path, std::ios::binary, file)) {
                 return make_error(ErrorCode::PERMISSION_DENIED,
                                   "Cannot open file for reading", path);
             }
@@ -87,7 +87,7 @@ namespace lfs::io {
         }
 
         const bool is_gaussian = is_gaussian_splat_ply(path);
-        LOG_INFO("Loading PLY: {} ({})", lfs::core::path_to_utf8(path), is_gaussian ? "gaussian" : "point cloud");
+        LOG_INFO("Loading PLY: {} ({})", geosun::splat::core::path_to_utf8(path), is_gaussian ? "gaussian" : "point cloud");
 
         auto point_cloud_to_splat = [&]() -> std::expected<SplatData, std::string> {
             const auto pc_result = load_ply_point_cloud(path, options);
@@ -133,28 +133,28 @@ namespace lfs::io {
                 ply_constants::SCENE_SCALE_FACTOR);
         };
 
-        lfs::Result<LoadOutcome<SplatData>> splat_result = is_gaussian
+        geosun::splat::Result<LoadOutcome<SplatData>> splat_result = is_gaussian
                                                                ? load_ply(path, options)
-                                                               : lfs::from_legacy_expected<SplatData>(
+                                                               : geosun::splat::from_legacy_expected<SplatData>(
                                                                      point_cloud_to_splat(),
-                                                                     lfs::LegacyErrorContext{
-                                                                         .code = lfs::ErrorCode::DataLoss,
-                                                                         .domain = lfs::ErrorDomain::IO,
+                                                                     geosun::splat::LegacyErrorContext{
+                                                                         .code = geosun::splat::ErrorCode::DataLoss,
+                                                                         .domain = geosun::splat::ErrorDomain::IO,
                                                                          .operation = "load PLY point cloud",
                                                                          .source = LFS_SOURCE_SITE_CURRENT(),
                                                                      })
-                                                                     .or_else([&](lfs::Error error) -> lfs::Result<SplatData> {
+                                                                     .or_else([&](geosun::splat::Error error) -> geosun::splat::Result<SplatData> {
                                                                          return std::move(error).with_context(
                                                                              "load PLY", LFS_SOURCE_SITE_CURRENT(),
-                                                                             lfs::SmallFields{}.add("path", lfs::core::path_to_utf8(path)));
+                                                                             geosun::splat::SmallFields{}.add("path", geosun::splat::core::path_to_utf8(path)));
                                                                      })
                                                                      .transform([](SplatData data) {
                                                                          return LoadOutcome<SplatData>{std::move(data), {}};
                                                                      });
 
         if (!splat_result) {
-            const lfs::Error& error = splat_result.error();
-            lfs::core::ErrorReporter::get().report(error, lfs::core::ReportChannel::OwnerLog);
+            const geosun::splat::Error& error = splat_result.error();
+            geosun::splat::core::ErrorReporter::get().report(error, geosun::splat::core::ReportChannel::OwnerLog);
             return std::unexpected(from_lfs_error(error));
         }
 
@@ -189,11 +189,11 @@ namespace lfs::io {
     }
 
     bool PLYLoader::canLoad(const std::filesystem::path& path) const {
-        if (!lfs::core::native_fs::exists(path) || lfs::core::native_fs::is_directory(path)) {
+        if (!geosun::splat::core::native_fs::exists(path) || geosun::splat::core::native_fs::is_directory(path)) {
             return false;
         }
 
-        auto ext = lfs::core::path_to_utf8(path.extension());
+        auto ext = geosun::splat::core::path_to_utf8(path.extension());
         std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
         if (ext != ".ply")
             return false;
@@ -216,4 +216,4 @@ namespace lfs::io {
         return 10; // Higher priority for PLY files
     }
 
-} // namespace lfs::io
+} // namespace geosun::splat::io

@@ -9,14 +9,14 @@
 #include <cstdint>
 #include <cuda_runtime.h>
 
-namespace lfs::io {
+namespace geosun::splat::io {
 
-    using lfs::core::Tensor;
+    using geosun::splat::core::Tensor;
 
-    using lfs::core::morton_coordinate;
-    using lfs::core::morton_encode;
-    using lfs::core::morton_multiplier;
-    using lfs::core::morton_spread;
+    using geosun::splat::core::morton_coordinate;
+    using geosun::splat::core::morton_encode;
+    using geosun::splat::core::morton_multiplier;
+    using geosun::splat::core::morton_spread;
 
     /**
      * @brief Compute 63-bit Morton codes and sort indices on the GPU.
@@ -31,4 +31,4 @@ namespace lfs::io {
      */
     Tensor morton_sort_indices_for_positions(const Tensor& positions, Tensor* sorted_keys = nullptr);
 
-} // namespace lfs::io
+} // namespace geosun::splat::io

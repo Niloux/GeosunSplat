@@ -13,7 +13,7 @@
 #include <unordered_set>
 #include <utility>
 
-namespace lfs::core::internal {
+namespace geosun::splat::core::internal {
 
     namespace {
 
@@ -448,4 +448,4 @@ namespace lfs::core::internal {
         return register_node_locked(runtime, output.debug_id(), LazyOpKind::Deferred, op_name, input_ids, output);
     }
 
-} // namespace lfs::core::internal
+} // namespace geosun::splat::core::internal

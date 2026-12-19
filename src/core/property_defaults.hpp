@@ -8,7 +8,7 @@
 #include <algorithm>
 #include <stdexcept>
 
-namespace lfs::core::prop {
+namespace geosun::splat::core::prop {
 
     // Enum defaults store EnumItem::value, never an item's position. Consumers
     // using string-valued controls resolve that value explicitly to an identifier.
@@ -41,4 +41,4 @@ namespace lfs::core::prop {
         }
     }
 
-} // namespace lfs::core::prop
+} // namespace geosun::splat::core::prop

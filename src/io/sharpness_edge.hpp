@@ -9,7 +9,7 @@
 #else
 #define LFS_SHARPNESS_HD
 #endif
-namespace lfs::io::detail {
+namespace geosun::splat::io::detail {
     inline double edgeRatio(unsigned long long edges, int w, int h) {
         return static_cast<double>(edges) * 100.0 / static_cast<double>(static_cast<long long>(w) * h);
     }
@@ -26,5 +26,5 @@ namespace lfs::io::detail {
         const int gy = -p[-stride - 3] - p[-stride] * 2 - p[-stride + 3] + p[stride - 3] + p[stride] * 2 + p[stride + 3];
         return magnitude(gx) + magnitude(gy) > 40;
     }
-} // namespace lfs::io::detail
+} // namespace geosun::splat::io::detail
 #undef LFS_SHARPNESS_HD

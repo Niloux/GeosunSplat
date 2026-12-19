@@ -7,7 +7,7 @@
 #include <cctype>
 #include <string_view>
 
-namespace lfs::core {
+namespace geosun::splat::core {
     [[nodiscard]] inline bool has_extension(const std::filesystem::path& path,
                                             const std::string_view extension) {
         const auto suffix = path_to_utf8(path.extension());
@@ -15,4 +15,4 @@ namespace lfs::core {
             return std::tolower(a) == std::tolower(b);
         });
     }
-} // namespace lfs::core
+} // namespace geosun::splat::core

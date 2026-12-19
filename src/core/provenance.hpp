@@ -8,7 +8,7 @@
 
 #include <string>
 
-namespace lfs::core {
+namespace geosun::splat::core {
 
     struct LFS_CORE_API ProvenanceStamp {
         std::string export_id;    // fresh UUIDv4 per export; empty on a minimal stamp
@@ -43,4 +43,4 @@ namespace lfs::core {
     // exported_at. No newlines.
     [[nodiscard]] LFS_CORE_API std::string provenance_to_json(const ProvenanceStamp& stamp);
 
-} // namespace lfs::core
+} // namespace geosun::splat::core

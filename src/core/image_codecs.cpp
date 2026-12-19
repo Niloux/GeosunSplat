@@ -37,14 +37,14 @@
 #include <unistd.h>
 #endif
 
-namespace lfs::core::image_codecs {
+namespace geosun::splat::core::image_codecs {
 
     namespace {
 
         constexpr std::array<std::uint8_t, 8> kPngSignature{0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a};
 
         std::string lower_extension(const std::filesystem::path& path) {
-            auto extension = lfs::core::path_to_utf8(path.extension());
+            auto extension = geosun::splat::core::path_to_utf8(path.extension());
             std::transform(extension.begin(), extension.end(), extension.begin(),
                            [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
             return extension;
@@ -1879,4 +1879,4 @@ namespace lfs::core::image_codecs {
         return success;
     }
 
-} // namespace lfs::core::image_codecs
+} // namespace geosun::splat::core::image_codecs

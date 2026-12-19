@@ -74,7 +74,7 @@ namespace gsplat_lfs {
     }
 
     void launch_pop_scores(const PopScoreInputs& p, double* scores, cudaStream_t stream) {
-        stream = lfs::resolve_stream(stream);
+        stream = geosun::splat::resolve_stream(stream);
         const uint32_t blocks = (p.width * p.height + 255) / 256;
         if (p.channels == 3 && is_global_shutter_launch(p.shutter, p.viewmat1) &&
             is_perfect_pinhole_launch(p.camera_model, p.radial, p.tangential, p.thin_prism))

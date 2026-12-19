@@ -3,7 +3,7 @@
 #pragma once
 #include <cstdint>
 
-namespace lfs::io {
+namespace geosun::splat::io {
     enum class SharpnessAlgorithm {
         LAPLACIAN, // Ratio of pixels with a strong Laplacian response
         TENENGRAD, // Sobel energy — directional blur detection
@@ -13,4 +13,4 @@ namespace lfs::io {
     // Sharp-edge pixel ratio (0-100), evaluated on the green channel of packed RGB8.
     // rgb must contain w*h*3 bytes for positive dimensions; images smaller than 3x3 score zero.
     [[nodiscard]] double computeSharpnessScore(const uint8_t* rgb, int w, int h, SharpnessAlgorithm algorithm);
-} // namespace lfs::io
+} // namespace geosun::splat::io

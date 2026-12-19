@@ -8,7 +8,7 @@
 #include <cmath>
 #include <numeric>
 
-namespace lfs::core {
+namespace geosun::splat::core {
 
     // ============= PAIRWISE DISTANCE (CDIST) =============
     Tensor Tensor::cdist(const Tensor& other, float p) const {
@@ -345,4 +345,4 @@ namespace lfs::core {
         return count_nonzero() > 0;
     }
 
-} // namespace lfs::core
+} // namespace geosun::splat::core

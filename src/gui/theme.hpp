@@ -11,7 +11,7 @@
 #include <string>
 #include <string_view>
 
-namespace lfs::gui::theme {
+namespace geosun::splat::gui::theme {
 
     struct Fonts {
         ImFont* ui_regular = nullptr;
@@ -160,4 +160,4 @@ namespace lfs::gui::theme {
     std::string_view cameraBasename(std::string_view name) noexcept;
     std::string elideMiddleUtf8(std::string_view text, float max_width, float tail_ratio = 0.65f);
 
-} // namespace lfs::gui::theme
+} // namespace geosun::splat::gui::theme

@@ -7,7 +7,7 @@
 
 #include <cuda_runtime.h>
 
-namespace lfs::core {
+namespace geosun::splat::core {
 
     // Record `stream` as retired ahead of destruction. bridgeStreams skips
     // retired handles instead of probing the driver (a destroyed handle
@@ -20,4 +20,4 @@ namespace lfs::core {
 
     LFS_CORE_API bool is_stream_retired(cudaStream_t stream) noexcept;
 
-} // namespace lfs::core
+} // namespace geosun::splat::core

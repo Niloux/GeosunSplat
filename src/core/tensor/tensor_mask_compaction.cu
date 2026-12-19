@@ -13,7 +13,7 @@
 
 // Keep the Thrust selection instantiations separate from the other masking
 // kernels so CUDA device-debug generation stays within the compiler's limits.
-namespace lfs::core::tensor_ops {
+namespace geosun::splat::core::tensor_ops {
     namespace {
         template <typename T>
         void launch_masked_select_impl(const T* input, const unsigned char* mask,
@@ -89,4 +89,4 @@ namespace lfs::core::tensor_ops {
         return end_it - indices_ptr;
     }
 
-} // namespace lfs::core::tensor_ops
+} // namespace geosun::splat::core::tensor_ops

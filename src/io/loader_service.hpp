@@ -10,7 +10,7 @@
 #include <memory>
 #include <vector>
 
-namespace lfs::io {
+namespace geosun::splat::io {
 
     /**
      * @brief Simple service for loading data files
@@ -50,4 +50,4 @@ namespace lfs::io {
         std::unique_ptr<DataLoaderRegistry> registry_;
     };
 
-} // namespace lfs::io
+} // namespace geosun::splat::io

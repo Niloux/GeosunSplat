@@ -8,7 +8,7 @@
 #include <exception>
 #include <utility>
 
-namespace lfs::core::environment {
+namespace geosun::splat::core::environment {
 
     std::optional<std::string> value(const char* const name) noexcept {
         if (name == nullptr || *name == '\0') {
@@ -64,4 +64,4 @@ namespace lfs::core::environment {
         }
     }
 
-} // namespace lfs::core::environment
+} // namespace geosun::splat::core::environment

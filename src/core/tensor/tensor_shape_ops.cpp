@@ -11,7 +11,7 @@
 #include <limits>
 #include <numeric>
 
-namespace lfs::core {
+namespace geosun::splat::core {
 
     Tensor Tensor::reshape(TensorShape new_shape) const {
         LFS_ASSERT_MSG(is_valid(),
@@ -460,4 +460,4 @@ namespace lfs::core {
         return resolved;
     }
 
-} // namespace lfs::core
+} // namespace geosun::splat::core

@@ -9,7 +9,7 @@
 #include <cstddef>
 #include <memory>
 
-namespace lfs::core::nn {
+namespace geosun::splat::core::nn {
 
     // Bump allocator for NN activations. First forward records the high-water
     // mark via the pool; end() then commits one persistent buffer. Later
@@ -54,4 +54,4 @@ namespace lfs::core::nn {
         ActivationArena* prev_ = nullptr;
     };
 
-} // namespace lfs::core::nn
+} // namespace geosun::splat::core::nn

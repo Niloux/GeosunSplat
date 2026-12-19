@@ -113,7 +113,7 @@ namespace {
                 }
             }
             const fs::path img_path = dataset_dir / "images" / std::format("{:04d}.png", v);
-            ASSERT_TRUE(lfs::core::save_png(img_path, pixels.data(), kW, kH, 3, 8, 1));
+            ASSERT_TRUE(geosun::splat::core::save_png(img_path, pixels.data(), kW, kH, 3, 8, 1));
         }
 
         // 2. Write cameras.bin (PINHOLE model_id = 1).
@@ -233,26 +233,26 @@ namespace {
         }
 
         // 5. Write scene.dat bundle contract.
-        lfs::io::SceneBundle bundle;
+        geosun::splat::io::SceneBundle bundle;
         bundle.flags = 0;
         bundle.geom_point_count = 64;
         bundle.registered_images = kNumViews;
         bundle.selected_images = kNumViews;
         bundle.init_point_count = 64;
         for (int v = 0; v < kNumViews; ++v) {
-            lfs::io::SceneBundle::ImageRecord rec;
+            geosun::splat::io::SceneBundle::ImageRecord rec;
             rec.name = std::format("{:04d}.png", v);
             rec.camera_id = 1;
             rec.image_id = static_cast<uint32_t>(v + 1);
             rec.blur_weight = 1.0f;
             bundle.images.push_back(std::move(rec));
         }
-        ASSERT_TRUE(lfs::io::write_scene_bundle(dataset_dir / "scene.dat", bundle).has_value());
+        ASSERT_TRUE(geosun::splat::io::write_scene_bundle(dataset_dir / "scene.dat", bundle).has_value());
     }
 
     TEST(MicroSceneE2E, FullTrainResumeAndExportRoundTrip) {
-        ASSERT_TRUE(lfs::core::select_cuda_device(std::nullopt, 0).has_value());
-        lfs::app::install_image_loader(/*use_cpu_memory=*/true);
+        ASSERT_TRUE(geosun::splat::core::select_cuda_device(std::nullopt, 0).has_value());
+        geosun::splat::app::install_image_loader(/*use_cpu_memory=*/true);
 
         ScopedTempDir root("full_e2e");
         const fs::path dataset_dir = root.path / "dataset";
@@ -265,10 +265,10 @@ namespace {
         build_synthetic_colmap_dataset(dataset_dir);
 
         // Verify SceneBundle + ScenePolicy integration with explicit iteration & max_cap bounds.
-        const auto loaded_bundle = lfs::io::read_scene_bundle_cached(dataset_dir / "scene.dat");
+        const auto loaded_bundle = geosun::splat::io::read_scene_bundle_cached(dataset_dir / "scene.dat");
         ASSERT_TRUE(loaded_bundle.has_value()) << loaded_bundle.error();
 
-        lfs::core::param::TrainingParameters params1 = lfs::app::default_training_parameters();
+        geosun::splat::core::param::TrainingParameters params1 = geosun::splat::app::default_training_parameters();
         params1.dataset.data_path = dataset_dir;
         params1.dataset.output_path = out_dir1;
         params1.dataset.output_path_explicit = true;
@@ -279,26 +279,26 @@ namespace {
         params1.optimization.use_ppisp = false;
         params1.optimization.use_exposure_correction = false;
 
-        lfs::io::ScenePolicyOptions policy_opts;
+        geosun::splat::io::ScenePolicyOptions policy_opts;
         policy_opts.explicit_iterations = 10;
         policy_opts.explicit_max_cap = 2000;
-        ASSERT_TRUE(lfs::io::apply_scene_bundle_policy(params1, **loaded_bundle, policy_opts).has_value());
+        ASSERT_TRUE(geosun::splat::io::apply_scene_bundle_policy(params1, **loaded_bundle, policy_opts).has_value());
         params1.optimization.iterations = 10;
         params1.optimization.max_cap = 2000;
         params1.optimization.start_refine = 5;
         params1.optimization.stop_refine = 8;
         params1.optimization.refine_every = 2;
-        ASSERT_TRUE(lfs::app::normalize_loaded_training_parameters(params1, /*apply_step_scaling=*/false).has_value());
+        ASSERT_TRUE(geosun::splat::app::normalize_loaded_training_parameters(params1, /*apply_step_scaling=*/false).has_value());
 
         // Phase 1: Train 10 iterations and serialize checkpoint.
         {
-            lfs::core::Scene scene1;
-            const auto load1 = lfs::training::loadTrainingDataIntoScene(params1, scene1);
+            geosun::splat::core::Scene scene1;
+            const auto load1 = geosun::splat::training::loadTrainingDataIntoScene(params1, scene1);
             ASSERT_TRUE(load1.has_value()) << load1.error();
-            const auto init_model1 = lfs::training::initializeTrainingModel(params1, scene1);
+            const auto init_model1 = geosun::splat::training::initializeTrainingModel(params1, scene1);
             ASSERT_TRUE(init_model1.has_value()) << init_model1.error();
 
-            lfs::training::Trainer trainer1(scene1);
+            geosun::splat::training::Trainer trainer1(scene1);
             const auto init1 = trainer1.initialize(params1);
             ASSERT_TRUE(init1.has_value()) << init1.error();
 
@@ -310,7 +310,7 @@ namespace {
 
             std::ofstream ckpt_out(ckpt_path, std::ios::binary);
             ASSERT_TRUE(ckpt_out.good());
-            const auto ser = lfs::training::serialize_checkpoint(
+            const auto ser = geosun::splat::training::serialize_checkpoint(
                 ckpt_out, 10, trainer1.get_strategy(), params1,
                 trainer1.getBilateralGrid(), trainer1.getPPISP(),
                 trainer1.getCalibrationCorrection(), trainer1.getSkybox());
@@ -321,7 +321,7 @@ namespace {
 
         // Phase 2: Resume checkpoint, train to 20 iterations, and export PLY + SOG round-trip.
         {
-            lfs::core::param::TrainingParameters params2 = params1;
+            geosun::splat::core::param::TrainingParameters params2 = params1;
             params2.dataset.output_path = out_dir2;
             params2.optimization.iterations = 20;
             params2.optimization.stop_refine = 16;
@@ -331,13 +331,13 @@ namespace {
             }.dump();
             params2.resume_checkpoint = ckpt_path;
 
-            lfs::core::Scene scene2;
-            const auto load2 = lfs::training::loadTrainingDataIntoScene(params2, scene2);
+            geosun::splat::core::Scene scene2;
+            const auto load2 = geosun::splat::training::loadTrainingDataIntoScene(params2, scene2);
             ASSERT_TRUE(load2.has_value()) << load2.error();
-            const auto init_model2 = lfs::training::initializeTrainingModel(params2, scene2);
+            const auto init_model2 = geosun::splat::training::initializeTrainingModel(params2, scene2);
             ASSERT_TRUE(init_model2.has_value()) << init_model2.error();
 
-            lfs::training::Trainer trainer2(scene2);
+            geosun::splat::training::Trainer trainer2(scene2);
             const auto init2 = trainer2.initialize(params2);
             ASSERT_TRUE(init2.has_value()) << init2.error();
 
@@ -348,28 +348,28 @@ namespace {
             const auto& trained_model = trainer2.get_strategy().get_model();
             ASSERT_GT(trained_model.size(), 0);
 
-            auto loader = lfs::io::Loader::create();
+            auto loader = geosun::splat::io::Loader::create();
             ASSERT_TRUE(loader != nullptr);
 
             const fs::path ply_path = out_dir2 / "micro_splat.ply";
-            const auto ply_save = lfs::io::save_ply(trained_model, {.output_path = ply_path, .binary = true});
+            const auto ply_save = geosun::splat::io::save_ply(trained_model, {.output_path = ply_path, .binary = true});
             ASSERT_TRUE(ply_save.has_value()) << ply_save.error().format();
             const auto ply_load = loader->load(ply_path);
             ASSERT_TRUE(ply_load.has_value()) << ply_load.error().format();
-            ASSERT_TRUE(std::holds_alternative<std::shared_ptr<lfs::core::SplatData>>(ply_load->data));
-            const auto& loaded_ply = *std::get<std::shared_ptr<lfs::core::SplatData>>(ply_load->data);
+            ASSERT_TRUE(std::holds_alternative<std::shared_ptr<geosun::splat::core::SplatData>>(ply_load->data));
+            const auto& loaded_ply = *std::get<std::shared_ptr<geosun::splat::core::SplatData>>(ply_load->data);
             EXPECT_EQ(loaded_ply.size(), trained_model.size());
             EXPECT_FALSE(loaded_ply.means().has_nan());
             EXPECT_FALSE(loaded_ply.means().has_inf());
 
             const fs::path sog_path = out_dir2 / "micro_splat.sog";
-            const auto sog_save = lfs::io::save_sog(
+            const auto sog_save = geosun::splat::io::save_sog(
                 trained_model, {.output_path = sog_path, .kmeans_iterations = 4, .use_gpu = true});
             ASSERT_TRUE(sog_save.has_value()) << sog_save.error().format();
             const auto sog_load = loader->load(sog_path);
             ASSERT_TRUE(sog_load.has_value()) << sog_load.error().format();
-            ASSERT_TRUE(std::holds_alternative<std::shared_ptr<lfs::core::SplatData>>(sog_load->data));
-            const auto& loaded_sog = *std::get<std::shared_ptr<lfs::core::SplatData>>(sog_load->data);
+            ASSERT_TRUE(std::holds_alternative<std::shared_ptr<geosun::splat::core::SplatData>>(sog_load->data));
+            const auto& loaded_sog = *std::get<std::shared_ptr<geosun::splat::core::SplatData>>(sog_load->data);
             EXPECT_EQ(loaded_sog.size(), trained_model.size());
             EXPECT_FALSE(loaded_sog.means().has_nan());
             EXPECT_FALSE(loaded_sog.means().has_inf());
@@ -379,8 +379,8 @@ namespace {
     }
 
     TEST(MicroSceneE2E, ClosedBlackIndoorAppliesSolidAlphaBarrier) {
-        ASSERT_TRUE(lfs::core::select_cuda_device(std::nullopt, 0).has_value());
-        lfs::app::install_image_loader(/*use_cpu_memory=*/true);
+        ASSERT_TRUE(geosun::splat::core::select_cuda_device(std::nullopt, 0).has_value());
+        geosun::splat::app::install_image_loader(/*use_cpu_memory=*/true);
 
         ScopedTempDir root("closed_black_solid_barrier");
         const fs::path dataset_dir = root.path / "dataset";
@@ -403,34 +403,34 @@ namespace {
         }
         for (int v = 0; v < kNumViews; ++v) {
             const fs::path mask_path = dataset_dir / "masks" / std::format("{:04d}.png", v);
-            ASSERT_TRUE(lfs::core::save_png(mask_path, mask_pixels.data(), kW, kH, 1, 8, 1));
+            ASSERT_TRUE(geosun::splat::core::save_png(mask_path, mask_pixels.data(), kW, kH, 1, 8, 1));
         }
 
         {
-            auto bundle = lfs::io::read_scene_bundle(dataset_dir / "scene.dat");
+            auto bundle = geosun::splat::io::read_scene_bundle(dataset_dir / "scene.dat");
             ASSERT_TRUE(bundle.has_value()) << bundle.error();
-            bundle->flags = lfs::io::SceneBundle::kFlagHasMasks |
-                            lfs::io::SceneBundle::kFlagHasSolidMaskBand;
-            ASSERT_TRUE(lfs::io::write_scene_bundle(dataset_dir / "scene.dat", *bundle).has_value());
+            bundle->flags = geosun::splat::io::SceneBundle::kFlagHasMasks |
+                            geosun::splat::io::SceneBundle::kFlagHasSolidMaskBand;
+            ASSERT_TRUE(geosun::splat::io::write_scene_bundle(dataset_dir / "scene.dat", *bundle).has_value());
         }
 
-        const auto loaded_bundle = lfs::io::read_scene_bundle_cached(dataset_dir / "scene.dat");
+        const auto loaded_bundle = geosun::splat::io::read_scene_bundle_cached(dataset_dir / "scene.dat");
         ASSERT_TRUE(loaded_bundle.has_value()) << loaded_bundle.error();
 
-        lfs::core::param::TrainingParameters params = lfs::app::default_training_parameters();
+        geosun::splat::core::param::TrainingParameters params = geosun::splat::app::default_training_parameters();
         params.dataset.data_path = dataset_dir;
         params.dataset.output_path = out_dir;
         params.dataset.output_path_explicit = true;
         params.dataset.images = "images";
 
-        lfs::io::ScenePolicyOptions policy_opts;
+        geosun::splat::io::ScenePolicyOptions policy_opts;
         policy_opts.explicit_iterations = 10;
         policy_opts.explicit_max_cap = 2000;
-        ASSERT_TRUE(lfs::io::apply_scene_bundle_policy(params, **loaded_bundle, policy_opts).has_value());
+        ASSERT_TRUE(geosun::splat::io::apply_scene_bundle_policy(params, **loaded_bundle, policy_opts).has_value());
 
         params.dataset.resize_factor = 1;
-        params.optimization.bg_mode = lfs::core::param::BackgroundMode::Skybox;
-        params.optimization.mask_mode = lfs::core::param::MaskMode::SegmentAndIgnore;
+        params.optimization.bg_mode = geosun::splat::core::param::BackgroundMode::Skybox;
+        params.optimization.mask_mode = geosun::splat::core::param::MaskMode::SegmentAndIgnore;
         params.optimization.mask_opacity_penalty_weight = 1.0f;
         params.optimization.use_error_map = true;
         params.optimization.iterations = 10;
@@ -443,15 +443,15 @@ namespace {
         params.optimization.use_bilateral_grid = false;
         params.optimization.use_ppisp = false;
         params.optimization.use_exposure_correction = false;
-        ASSERT_TRUE(lfs::app::normalize_loaded_training_parameters(params, /*apply_step_scaling=*/false).has_value());
+        ASSERT_TRUE(geosun::splat::app::normalize_loaded_training_parameters(params, /*apply_step_scaling=*/false).has_value());
 
-        lfs::core::Scene scene;
-        const auto load_res = lfs::training::loadTrainingDataIntoScene(params, scene);
+        geosun::splat::core::Scene scene;
+        const auto load_res = geosun::splat::training::loadTrainingDataIntoScene(params, scene);
         ASSERT_TRUE(load_res.has_value()) << load_res.error();
-        const auto init_model = lfs::training::initializeTrainingModel(params, scene);
+        const auto init_model = geosun::splat::training::initializeTrainingModel(params, scene);
         ASSERT_TRUE(init_model.has_value()) << init_model.error();
 
-        lfs::training::Trainer trainer(scene);
+        geosun::splat::training::Trainer trainer(scene);
         const auto init_res = trainer.initialize(params);
         ASSERT_TRUE(init_res.has_value()) << init_res.error();
         ASSERT_NE(trainer.getSkybox(), nullptr);
@@ -485,7 +485,7 @@ namespace {
         fs::create_directories(data_dir, ec);
 
         {
-            nlohmann::json opt_j = lfs::core::param::OptimizationParameters::mrnf_defaults().to_json();
+            nlohmann::json opt_j = geosun::splat::core::param::OptimizationParameters::mrnf_defaults().to_json();
             opt_j["mask_mode"] = "none";
             opt_j["pose_opt"] = false;
             opt_j["invert_masks"] = true;
@@ -496,18 +496,18 @@ namespace {
         }
 
         // Direct JSON + normalize_loaded_training_parameters synchronizes mask settings identically to CLI parsing.
-        auto direct_params = lfs::app::default_training_parameters();
-        auto opt_res = lfs::core::param::read_optim_params_from_json(cfg_path);
+        auto direct_params = geosun::splat::app::default_training_parameters();
+        auto opt_res = geosun::splat::core::param::read_optim_params_from_json(cfg_path);
         ASSERT_TRUE(opt_res.has_value()) << opt_res.error();
         direct_params.optimization = *opt_res;
-        ASSERT_TRUE(lfs::app::normalize_loaded_training_parameters(direct_params).has_value());
+        ASSERT_TRUE(geosun::splat::app::normalize_loaded_training_parameters(direct_params).has_value());
         EXPECT_FALSE(direct_params.optimization.pose_opt);
         EXPECT_TRUE(direct_params.dataset.invert_masks);
         EXPECT_FLOAT_EQ(direct_params.dataset.mask_threshold, 0.4f);
 
-        const std::string data_utf8 = lfs::core::path_to_utf8(data_dir);
-        const std::string out_utf8 = lfs::core::path_to_utf8(out_dir);
-        const std::string cfg_utf8 = lfs::core::path_to_utf8(cfg_path);
+        const std::string data_utf8 = geosun::splat::core::path_to_utf8(data_dir);
+        const std::string out_utf8 = geosun::splat::core::path_to_utf8(out_dir);
+        const std::string cfg_utf8 = geosun::splat::core::path_to_utf8(cfg_path);
 
         // Both headless and GUI CLI invocations with --config preserve mask settings and --gpu.
         for (const bool gui_mode : {false, true}) {
@@ -515,7 +515,7 @@ namespace {
                 const char* argv[] = {
                     "GeosunSplat.exe", "--headless", "-d", data_utf8.c_str(),
                     "-o", out_utf8.c_str(), "--config", cfg_utf8.c_str(), "--gpu", "0"};
-                auto parsed = lfs::app::parse_cli(10, argv, false);
+                auto parsed = geosun::splat::app::parse_cli(10, argv, false);
                 ASSERT_TRUE(parsed.has_value()) << parsed.error();
                 ASSERT_TRUE(parsed->params != nullptr);
                 EXPECT_FALSE(parsed->params->optimization.pose_opt);
@@ -527,7 +527,7 @@ namespace {
                 const char* argv[] = {
                     "GeosunSplat.exe", "-d", data_utf8.c_str(),
                     "-o", out_utf8.c_str(), "--config", cfg_utf8.c_str(), "--gpu", "0"};
-                auto parsed = lfs::app::parse_cli(9, argv, true);
+                auto parsed = geosun::splat::app::parse_cli(9, argv, true);
                 ASSERT_TRUE(parsed.has_value()) << parsed.error();
                 ASSERT_TRUE(parsed->params != nullptr);
                 EXPECT_FALSE(parsed->params->optimization.pose_opt);
@@ -542,7 +542,7 @@ namespace {
         {
             const char* argv[] = {
                 "GeosunSplat.exe", "-d", data_utf8.c_str(), "-o", out_utf8.c_str()};
-            auto parsed = lfs::app::parse_cli(5, argv, true);
+            auto parsed = geosun::splat::app::parse_cli(5, argv, true);
             ASSERT_TRUE(parsed.has_value()) << parsed.error();
             ASSERT_TRUE(parsed->params != nullptr);
             EXPECT_FALSE(parsed->params->optimization.pose_opt);
@@ -554,12 +554,12 @@ namespace {
             const char* bad_neg[] = {
                 "GeosunSplat.exe", "--headless", "-d", data_utf8.c_str(),
                 "-o", out_utf8.c_str(), "--gpu", "-1"};
-            EXPECT_FALSE(lfs::app::parse_cli(8, bad_neg, false).has_value());
+            EXPECT_FALSE(geosun::splat::app::parse_cli(8, bad_neg, false).has_value());
 
             const char* bad_oob[] = {
                 "GeosunSplat.exe", "--headless", "-d", data_utf8.c_str(),
                 "-o", out_utf8.c_str(), "--gpu", "999"};
-            EXPECT_FALSE(lfs::app::parse_cli(8, bad_oob, false).has_value());
+            EXPECT_FALSE(geosun::splat::app::parse_cli(8, bad_oob, false).has_value());
         }
     }
 
@@ -570,34 +570,34 @@ namespace {
         std::error_code ec;
         fs::create_directories(data_dir, ec);
 
-        lfs::io::SceneBundle bundle;
-        bundle.flags = lfs::io::SceneBundle::kFlagHasSupervision | lfs::io::SceneBundle::kFlagHasDepths |
-                       lfs::io::SceneBundle::kFlagHasNormals | lfs::io::SceneBundle::kFlagHasMasks;
+        geosun::splat::io::SceneBundle bundle;
+        bundle.flags = geosun::splat::io::SceneBundle::kFlagHasSupervision | geosun::splat::io::SceneBundle::kFlagHasDepths |
+                       geosun::splat::io::SceneBundle::kFlagHasNormals | geosun::splat::io::SceneBundle::kFlagHasMasks;
         bundle.registered_images = 588;
         bundle.selected_images = 588;
         bundle.geom_point_count = 881'495;
         bundle.images.resize(2);
         bundle.images[0].name = "L/a.jpg";
         bundle.images[1].name = "R/a.jpg";
-        ASSERT_TRUE(lfs::io::write_scene_bundle(data_dir / "scene.dat", bundle).has_value());
+        ASSERT_TRUE(geosun::splat::io::write_scene_bundle(data_dir / "scene.dat", bundle).has_value());
 
-        const std::string data_utf8 = lfs::core::path_to_utf8(data_dir);
-        const std::string out_utf8 = lfs::core::path_to_utf8(out_dir);
+        const std::string data_utf8 = geosun::splat::core::path_to_utf8(data_dir);
+        const std::string out_utf8 = geosun::splat::core::path_to_utf8(out_dir);
         for (const bool gui_mode : {false, true}) {
             std::vector<const char*> argv = {"GeosunSplat.exe"};
             if (!gui_mode)
                 argv.push_back("--headless");
             for (const char* a : {"-d", data_utf8.c_str(), "-o", out_utf8.c_str(), "--max-cap", "2600000"})
                 argv.push_back(a);
-            auto parsed = lfs::app::parse_cli(static_cast<int>(argv.size()), argv.data(), gui_mode);
+            auto parsed = geosun::splat::app::parse_cli(static_cast<int>(argv.size()), argv.data(), gui_mode);
             ASSERT_TRUE(parsed.has_value()) << parsed.error();
             const auto& p = *parsed->params;
             // Tuned baseline is the trainer default, not a dataset-dependent template.
             EXPECT_EQ(p.dataset.resize_factor, 2);
             EXPECT_TRUE(p.optimization.use_depth_loss);
             EXPECT_TRUE(p.optimization.use_normal_loss);
-            EXPECT_EQ(p.optimization.mask_mode, lfs::core::param::MaskMode::SegmentAndIgnore);
-            EXPECT_EQ(p.optimization.bg_mode, lfs::core::param::BackgroundMode::Skybox);
+            EXPECT_EQ(p.optimization.mask_mode, geosun::splat::core::param::MaskMode::SegmentAndIgnore);
+            EXPECT_EQ(p.optimization.bg_mode, geosun::splat::core::param::BackgroundMode::Skybox);
             EXPECT_EQ(p.optimization.sb_lobes, 2);
             // scene_policy adapts the schedule to the scene: 30000 * (588 / 550)^0.6 -> 31000.
             EXPECT_EQ(p.optimization.iterations, 31'000u);
@@ -606,8 +606,8 @@ namespace {
     }
 
     TEST(Batch5UnitTests, OomPolicyMrnfAutoAndGpuSelection) {
-        using lfs::core::param::OptimizationParameters;
-        using lfs::training::TrainerOomPolicyTestAccess;
+        using geosun::splat::core::param::OptimizationParameters;
+        using geosun::splat::training::TrainerOomPolicyTestAccess;
 
         // 1. Single-source MRNF auto formulas and resolve_mrnf_capacity_defaults() parity.
         for (const int cap : {500'000, 1'000'000, 2'500'000, 5'000'000, 10'000'000}) {
@@ -624,31 +624,31 @@ namespace {
         EXPECT_NEAR(OptimizationParameters::auto_mrnf_grow_fraction(5'000'000), 0.12f, 1e-5f);
 
         // 2. CUDA device selection: auto pick & invalid rejection without state mutation.
-        const auto auto_sel = lfs::core::select_cuda_device(std::nullopt, 0);
+        const auto auto_sel = geosun::splat::core::select_cuda_device(std::nullopt, 0);
         ASSERT_TRUE(auto_sel.has_value()) << auto_sel.error().detail();
         EXPECT_GE(auto_sel->device_count, 1);
-        EXPECT_EQ(lfs::core::active_cuda_device(), auto_sel->device_id);
+        EXPECT_EQ(geosun::splat::core::active_cuda_device(), auto_sel->device_id);
 
-        const auto oob_sel = lfs::core::select_cuda_device(9999, 0);
+        const auto oob_sel = geosun::splat::core::select_cuda_device(9999, 0);
         ASSERT_FALSE(oob_sel.has_value());
-        EXPECT_EQ(oob_sel.error().code(), lfs::ErrorCode::InvalidArgument);
-        EXPECT_EQ(lfs::core::active_cuda_device(), auto_sel->device_id);
+        EXPECT_EQ(oob_sel.error().code(), geosun::splat::ErrorCode::InvalidArgument);
+        EXPECT_EQ(geosun::splat::core::active_cuda_device(), auto_sel->device_id);
 
-        const auto neg_sel = lfs::core::select_cuda_device(-1, 0);
+        const auto neg_sel = geosun::splat::core::select_cuda_device(-1, 0);
         ASSERT_FALSE(neg_sel.has_value());
-        EXPECT_EQ(neg_sel.error().code(), lfs::ErrorCode::InvalidArgument);
-        EXPECT_EQ(lfs::core::active_cuda_device(), auto_sel->device_id);
+        EXPECT_EQ(neg_sel.error().code(), geosun::splat::ErrorCode::InvalidArgument);
+        EXPECT_EQ(geosun::splat::core::active_cuda_device(), auto_sel->device_id);
 
         // 3. OOM retry / step classification policy.
-        const auto oom_err = lfs::make_error(lfs::ErrorInit{
-            .code = lfs::ErrorCode::ResourceExhausted,
-            .domain = lfs::ErrorDomain::CUDA,
+        const auto oom_err = geosun::splat::make_error(geosun::splat::ErrorInit{
+            .code = geosun::splat::ErrorCode::ResourceExhausted,
+            .domain = geosun::splat::ErrorDomain::CUDA,
             .user_message = "out of memory",
             .detection = LFS_SOURCE_SITE_CURRENT(),
         });
-        const auto internal_err = lfs::make_error(lfs::ErrorInit{
-            .code = lfs::ErrorCode::Internal,
-            .domain = lfs::ErrorDomain::Training,
+        const auto internal_err = geosun::splat::make_error(geosun::splat::ErrorInit{
+            .code = geosun::splat::ErrorCode::Internal,
+            .domain = geosun::splat::ErrorDomain::Training,
             .user_message = "internal error",
             .detection = LFS_SOURCE_SITE_CURRENT(),
         });

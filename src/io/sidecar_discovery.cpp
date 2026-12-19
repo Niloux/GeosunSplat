@@ -20,32 +20,32 @@
 #include <utility>
 #include <vector>
 
-namespace lfs::io {
+namespace geosun::splat::io {
 
     namespace {
 
-        [[nodiscard]] bool needs_mask_discovery(const lfs::core::Camera& cam) {
+        [[nodiscard]] bool needs_mask_discovery(const geosun::splat::core::Camera& cam) {
             return !cam.has_mask() &&
                    !cam.mask_asset_uuid().has_value() &&
                    (!cam.image_name().empty() || !cam.image_path().empty());
         }
 
         [[nodiscard]] std::string format_ambiguous_mask_message(
-            const lfs::core::Camera& cam,
+            const geosun::splat::core::Camera& cam,
             const std::filesystem::path& dataset_root) {
             const std::string display_name = !cam.image_name().empty()
                                                  ? cam.image_name()
-                                                 : lfs::core::path_to_utf8(cam.image_path());
+                                                 : geosun::splat::core::path_to_utf8(cam.image_path());
             return std::format(
                 "Mask for image '{}' is ambiguous across the dataset mask folders ({}). "
                 "Keep mask files in the same relative subdirectories as the images or rename them uniquely.",
                 display_name,
-                lfs::core::path_to_utf8(dataset_root));
+                geosun::splat::core::path_to_utf8(dataset_root));
         }
 
         [[nodiscard]] std::vector<std::filesystem::path> build_base_stamp_dirs(
             const std::filesystem::path& norm_root,
-            const std::span<const std::shared_ptr<lfs::core::Camera>> cameras) {
+            const std::span<const std::shared_ptr<geosun::splat::core::Camera>> cameras) {
             std::vector<std::filesystem::path> dirs;
             dirs.push_back(norm_root);
             for (const auto* folder : MASK_SEARCH_FOLDERS) {
@@ -69,7 +69,7 @@ namespace lfs::io {
 
     bool MaskDiscoveryCache::matches(
         const std::filesystem::path& norm_root,
-        const std::span<const std::shared_ptr<lfs::core::Camera>> cameras) const {
+        const std::span<const std::shared_ptr<geosun::splat::core::Camera>> cameras) const {
         if (dataset_root_.empty() || dataset_root_ != norm_root || dir_stamps_.empty()) {
             return false;
         }
@@ -81,7 +81,7 @@ namespace lfs::io {
             }
             if (exists) {
                 std::error_code ec;
-                const auto mtime = lfs::core::native_fs::last_write_time(stamp.path, ec);
+                const auto mtime = geosun::splat::core::native_fs::last_write_time(stamp.path, ec);
                 if (ec || mtime != stamp.mtime) {
                     return false;
                 }
@@ -113,7 +113,7 @@ namespace lfs::io {
     void MaskDiscoveryCache::update(
         std::filesystem::path norm_root,
         std::vector<DirStamp> dir_stamps,
-        const std::span<const std::shared_ptr<lfs::core::Camera>> cameras) {
+        const std::span<const std::shared_ptr<geosun::splat::core::Camera>> cameras) {
         dataset_root_ = std::move(norm_root);
         dir_stamps_ = std::move(dir_stamps);
         camera_states_.clear();
@@ -133,8 +133,8 @@ namespace lfs::io {
         }
     }
 
-    lfs::Result<MaskAssociationResult> associate_dataset_masks(
-        const std::span<const std::shared_ptr<lfs::core::Camera>> cameras,
+    geosun::splat::Result<MaskAssociationResult> associate_dataset_masks(
+        const std::span<const std::shared_ptr<geosun::splat::core::Camera>> cameras,
         const std::filesystem::path& dataset_path,
         const MaskAssociationOptions& options,
         MaskDiscoveryCache* const cache) {
@@ -175,7 +175,7 @@ namespace lfs::io {
             stamp.exists = safe_is_directory(dir);
             if (stamp.exists) {
                 std::error_code ec;
-                const auto mtime = lfs::core::native_fs::last_write_time(dir, ec);
+                const auto mtime = geosun::splat::core::native_fs::last_write_time(dir, ec);
                 if (!ec) {
                     stamp.mtime = mtime;
                 } else {
@@ -196,7 +196,7 @@ namespace lfs::io {
                     options.images_folder.empty()
                         ? std::filesystem::path{}
                         : normalize_absolute_dir_path(
-                              dataset_root / lfs::core::utf8_to_path(options.images_folder));
+                              dataset_root / geosun::splat::core::utf8_to_path(options.images_folder));
                 // Resolve every camera first so a failure leaves all bindings untouched.
                 std::vector<std::pair<size_t, std::filesystem::path>> resolved;
                 bool warned_ambiguous = false;
@@ -204,10 +204,10 @@ namespace lfs::io {
                     if ((step % detail::CANCEL_POLL_INTERVAL) == 0 &&
                         options.cancel_requested &&
                         options.cancel_requested()) {
-                        return lfs::make_error(lfs::ErrorInit{
-                            .code = lfs::ErrorCode::Cancelled,
-                            .domain = lfs::ErrorDomain::IO,
-                            .severity = lfs::Severity::Warning,
+                        return geosun::splat::make_error(geosun::splat::ErrorInit{
+                            .code = geosun::splat::ErrorCode::Cancelled,
+                            .domain = geosun::splat::ErrorDomain::IO,
+                            .severity = geosun::splat::Severity::Warning,
                             .user_message = "Mask discovery cancelled",
                             .detail = "Mask discovery cancelled",
                             .detection = LFS_SOURCE_SITE_CURRENT(),
@@ -222,9 +222,9 @@ namespace lfs::io {
                     } else if (lookup.ambiguous()) {
                         const std::string msg = format_ambiguous_mask_message(*cam, dataset_root);
                         if (options.fail_on_ambiguous_mask) {
-                            return lfs::make_error(lfs::ErrorInit{
-                                .code = lfs::ErrorCode::InvalidArgument,
-                                .domain = lfs::ErrorDomain::IO,
+                            return geosun::splat::make_error(geosun::splat::ErrorInit{
+                                .code = geosun::splat::ErrorCode::InvalidArgument,
+                                .domain = geosun::splat::ErrorDomain::IO,
                                 .user_message = msg,
                                 .detail = msg,
                                 .detection = LFS_SOURCE_SITE_CURRENT(),
@@ -251,4 +251,4 @@ namespace lfs::io {
         return result;
     }
 
-} // namespace lfs::io
+} // namespace geosun::splat::io

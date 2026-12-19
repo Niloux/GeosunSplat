@@ -21,7 +21,7 @@
 #include <string>
 #include <string_view>
 
-namespace lfs::gui {
+namespace geosun::splat::gui {
 
     namespace {
         std::string toLower(std::string_view s) {
@@ -79,7 +79,7 @@ namespace lfs::gui {
             return std::abs(a - b) > 1e-6f * std::max(1.0f, std::max(std::abs(a), std::abs(b)));
         }
 
-        int appearanceModeIndex(const lfs::core::param::OptimizationParameters& opt) {
+        int appearanceModeIndex(const geosun::splat::core::param::OptimizationParameters& opt) {
             if (opt.use_exposure_correction)
                 return 1;
             if (opt.use_ppisp && opt.use_bilateral_grid)
@@ -154,12 +154,12 @@ namespace lfs::gui {
             std::filesystem::path& path,
             const std::function<std::filesystem::path()>& picker,
             const float dpi_scale) {
-            std::string buf = lfs::core::path_to_utf8(path);
+            std::string buf = geosun::splat::core::path_to_utf8(path);
             buf.resize(std::max<size_t>(buf.size() + 64, 512), '\0');
             const float btn_w = 32.0f * dpi_scale;
             ImGui::SetNextItemWidth(-(btn_w + ImGui::GetStyle().ItemSpacing.x));
             if (ImGui::InputTextWithHint(input_id, hint, buf.data(), buf.size())) {
-                path = lfs::core::utf8_to_path(buf.c_str());
+                path = geosun::splat::core::utf8_to_path(buf.c_str());
             }
             ImGui::SameLine();
             if (ImGui::Button(btn_id, ImVec2(-FLT_MIN, 0.0f)) && picker) {
@@ -248,7 +248,7 @@ namespace lfs::gui {
     } // namespace
 
     void ParamsPanel::drawTrainingParams(
-        lfs::core::param::TrainingParameters& params,
+        geosun::splat::core::param::TrainingParameters& params,
         RenderSettings& render_settings,
         const bool lock_training_params,
         const bool needs_dataset_reload,
@@ -257,7 +257,7 @@ namespace lfs::gui {
         bool& nav_dirty_out) {
         auto& opt = params.optimization;
         auto& ds = params.dataset;
-        const auto app_def = lfs::app::default_training_parameters();
+        const auto app_def = geosun::splat::app::default_training_parameters();
         const auto& def_opt = app_def.optimization;
         const auto& def_ds = app_def.dataset;
 
@@ -570,7 +570,7 @@ namespace lfs::gui {
                         if (ImGui::IsItemHovered())
                             ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
                     });
-            using BgMode = lfs::core::param::BackgroundMode;
+            using BgMode = geosun::splat::core::param::BackgroundMode;
             static_assert(static_cast<int>(BgMode::SolidColor) == 0);
             static_assert(static_cast<int>(BgMode::Image) == 1);
             static_assert(static_cast<int>(BgMode::Random) == 2);
@@ -653,7 +653,7 @@ namespace lfs::gui {
         auto& sharpen = ds.loading_params.sharpen;
         const auto& def_sharpen = def_ds.loading_params.sharpen;
         const bool sharpen_active = sharpen.amount > 0.0f;
-        const bool sharpen_usm = sharpen.kernel == lfs::core::SharpenKernel::Usm;
+        const bool sharpen_usm = sharpen.kernel == geosun::splat::core::SharpenKernel::Usm;
 
         if (beginSection("##SecDataset", "数据与加载", false, {
                 {"图像子目录", "images", ds.images != def_ds.images},
@@ -745,12 +745,12 @@ namespace lfs::gui {
                     floatDiff(sharpen.amount, def_sharpen.amount),
                     [&]() { sharpen.amount = def_sharpen.amount; },
                     [&]() {
-                        ImGui::SliderFloat("##sharpen_amount", &sharpen.amount, 0.0f, lfs::core::kMaxSharpenAmount, "%.2f");
+                        ImGui::SliderFloat("##sharpen_amount", &sharpen.amount, 0.0f, geosun::splat::core::kMaxSharpenAmount, "%.2f");
                     });
             if (sharpen_active || show_conditional_matches) {
-                static_assert(static_cast<int>(lfs::core::SharpenKernel::Usm) == 0);
-                static_assert(static_cast<int>(lfs::core::SharpenKernel::Laplacian4) == 1);
-                static_assert(static_cast<int>(lfs::core::SharpenKernel::Laplacian8) == 2);
+                static_assert(static_cast<int>(geosun::splat::core::SharpenKernel::Usm) == 0);
+                static_assert(static_cast<int>(geosun::splat::core::SharpenKernel::Laplacian4) == 1);
+                static_assert(static_cast<int>(geosun::splat::core::SharpenKernel::Laplacian8) == 2);
                 childRow("锐化核", "sharpen_kernel sharpen", "训练图锐化滤波核类型",
                          sharpen.kernel != def_sharpen.kernel,
                          [&]() { sharpen.kernel = def_sharpen.kernel; },
@@ -758,7 +758,7 @@ namespace lfs::gui {
                              constexpr const char* kKernels[] = {"USM", "Laplacian 4", "Laplacian 8"};
                              int idx = std::clamp(static_cast<int>(sharpen.kernel), 0, 2);
                              if (theme::combo("##sharpen_kernel", &idx, kKernels, IM_ARRAYSIZE(kKernels)))
-                                 sharpen.kernel = static_cast<lfs::core::SharpenKernel>(idx);
+                                 sharpen.kernel = static_cast<geosun::splat::core::SharpenKernel>(idx);
                          });
                 if ((sharpen_active && sharpen_usm) || show_conditional_matches) {
                     childRow("锐化半径", "sharpen_radius sharpen", "USM 高斯核标准差半径 (输出像素)",
@@ -766,7 +766,7 @@ namespace lfs::gui {
                              [&]() { sharpen.radius = def_sharpen.radius; },
                              [&]() {
                                  ImGui::SliderFloat("##sharpen_radius", &sharpen.radius,
-                                                    lfs::core::kMinSharpenRadius, lfs::core::kMaxSharpenRadius, "%.2f");
+                                                    geosun::splat::core::kMinSharpenRadius, geosun::splat::core::kMaxSharpenRadius, "%.2f");
                              });
                 }
                 childRow("锐化阈值", "sharpen_threshold sharpen", "仅对高于此亮度梯度的边缘执行锐化 (0~1)",
@@ -892,8 +892,8 @@ namespace lfs::gui {
                          [&]() { opt.ppisp_exposure_from_exif = def_opt.ppisp_exposure_from_exif; },
                          [&]() { theme::toggleSwitch("##ppisp_exposure_from_exif", &opt.ppisp_exposure_from_exif); });
 
-                static_assert(static_cast<int>(lfs::core::param::PPISPHoldoutAppearance::Mean) == 0);
-                static_assert(static_cast<int>(lfs::core::param::PPISPHoldoutAppearance::Nearest) == 1);
+                static_assert(static_cast<int>(geosun::splat::core::param::PPISPHoldoutAppearance::Mean) == 0);
+                static_assert(static_cast<int>(geosun::splat::core::param::PPISPHoldoutAppearance::Nearest) == 1);
                 childRow("验证集外观策略", "ppisp_holdout_appearance", "评估验证视角时如何选择 PPISP 外观参数",
                          opt.ppisp_holdout_appearance != def_opt.ppisp_holdout_appearance,
                          [&]() { opt.ppisp_holdout_appearance = def_opt.ppisp_holdout_appearance; },
@@ -901,7 +901,7 @@ namespace lfs::gui {
                              constexpr const char* kHoldout[] = {"均值 (mean)", "最近视角 (nearest)"};
                              int idx = std::clamp(static_cast<int>(opt.ppisp_holdout_appearance), 0, 1);
                              if (theme::combo("##ppisp_holdout_appearance", &idx, kHoldout, IM_ARRAYSIZE(kHoldout)))
-                                 opt.ppisp_holdout_appearance = static_cast<lfs::core::param::PPISPHoldoutAppearance>(idx);
+                                 opt.ppisp_holdout_appearance = static_cast<geosun::splat::core::param::PPISPHoldoutAppearance>(idx);
                          });
             }
             if (bgrid_active || show_conditional_matches) {
@@ -989,7 +989,7 @@ namespace lfs::gui {
         // -----------------------------------------------------------------
         // 4. Mask 与几何监督
         // -----------------------------------------------------------------
-        const bool mask_active = (opt.mask_mode != lfs::core::param::MaskMode::None);
+        const bool mask_active = (opt.mask_mode != geosun::splat::core::param::MaskMode::None);
         const bool normal_frac_mod =
             floatDiff(opt.normal_start_fraction, def_opt.normal_start_fraction) ||
             floatDiff(opt.normal_end_fraction, def_opt.normal_end_fraction);
@@ -1025,11 +1025,11 @@ namespace lfs::gui {
                 {"GUT 可见透明惩罚", "gut_vis_opacity_entropy_reg", floatDiff(opt.gut_vis_opacity_entropy_reg, def_opt.gut_vis_opacity_entropy_reg)},
             }) &&
             beginPropTable("##TblGeom")) {
-            static_assert(static_cast<int>(lfs::core::param::MaskMode::None) == 0);
-            static_assert(static_cast<int>(lfs::core::param::MaskMode::Segment) == 1);
-            static_assert(static_cast<int>(lfs::core::param::MaskMode::Ignore) == 2);
-            static_assert(static_cast<int>(lfs::core::param::MaskMode::SegmentAndIgnore) == 3);
-            static_assert(static_cast<int>(lfs::core::param::MaskMode::AlphaConsistent) == 4);
+            static_assert(static_cast<int>(geosun::splat::core::param::MaskMode::None) == 0);
+            static_assert(static_cast<int>(geosun::splat::core::param::MaskMode::Segment) == 1);
+            static_assert(static_cast<int>(geosun::splat::core::param::MaskMode::Ignore) == 2);
+            static_assert(static_cast<int>(geosun::splat::core::param::MaskMode::SegmentAndIgnore) == 3);
+            static_assert(static_cast<int>(geosun::splat::core::param::MaskMode::AlphaConsistent) == 4);
             propRow("Mask 模式", "mask_mode segment_and_ignore", "语义分割或忽略区域的 Mask 应用方式",
                     opt.mask_mode != def_opt.mask_mode,
                     [&]() { opt.mask_mode = def_opt.mask_mode; },
@@ -1037,7 +1037,7 @@ namespace lfs::gui {
                         constexpr const char* kMaskModes[] = {"None", "Segment", "Ignore", "SegmentAndIgnore", "AlphaConsistent"};
                         int mask_idx = std::clamp(static_cast<int>(opt.mask_mode), 0, 4);
                         if (theme::combo("##mask_mode", &mask_idx, kMaskModes, IM_ARRAYSIZE(kMaskModes)))
-                            opt.mask_mode = static_cast<lfs::core::param::MaskMode>(mask_idx);
+                            opt.mask_mode = static_cast<geosun::splat::core::param::MaskMode>(mask_idx);
                     });
             if (mask_active || show_conditional_matches) {
                 childRow("反转 Mask", "invert_masks", "将加载的 Mask 黑白区域反转",
@@ -1108,10 +1108,10 @@ namespace lfs::gui {
                          [&]() { opt.normal_loss_weight = def_opt.normal_loss_weight; },
                          [&]() { ImGui::InputFloat("##normal_loss_weight", &opt.normal_loss_weight, 0.0f, 0.0f, "%.4f"); });
 
-                static_assert(static_cast<int>(lfs::core::param::NormalLossSpace::Auto) == 0);
-                static_assert(static_cast<int>(lfs::core::param::NormalLossSpace::CameraOpenCV) == 1);
-                static_assert(static_cast<int>(lfs::core::param::NormalLossSpace::CameraOpenGL) == 2);
-                static_assert(static_cast<int>(lfs::core::param::NormalLossSpace::World) == 3);
+                static_assert(static_cast<int>(geosun::splat::core::param::NormalLossSpace::Auto) == 0);
+                static_assert(static_cast<int>(geosun::splat::core::param::NormalLossSpace::CameraOpenCV) == 1);
+                static_assert(static_cast<int>(geosun::splat::core::param::NormalLossSpace::CameraOpenGL) == 2);
+                static_assert(static_cast<int>(geosun::splat::core::param::NormalLossSpace::World) == 3);
                 childRow("法线坐标系", "normal_loss_space", "输入法线贴图所处的坐标空间约定",
                          opt.normal_loss_space != def_opt.normal_loss_space,
                          [&]() { opt.normal_loss_space = def_opt.normal_loss_space; },
@@ -1119,7 +1119,7 @@ namespace lfs::gui {
                              constexpr const char* kNormalSpaces[] = {"自动 (auto)", "camera-opencv", "camera-opengl", "world"};
                              int idx = std::clamp(static_cast<int>(opt.normal_loss_space), 0, 3);
                              if (theme::combo("##normal_loss_space", &idx, kNormalSpaces, IM_ARRAYSIZE(kNormalSpaces)))
-                                 opt.normal_loss_space = static_cast<lfs::core::param::NormalLossSpace>(idx);
+                                 opt.normal_loss_space = static_cast<geosun::splat::core::param::NormalLossSpace>(idx);
                          });
                 childRow("法线起止进度", "normal_start_fraction normal_end_fraction",
                          "法线先验监督生效的训练总进度比例区间 [start, end]",
@@ -1206,7 +1206,7 @@ namespace lfs::gui {
         // -----------------------------------------------------------------
         // 5. 学习率与加密策略
         // -----------------------------------------------------------------
-        const bool is_mrnf = lfs::core::param::is_mrnf_strategy(opt.strategy);
+        const bool is_mrnf = geosun::splat::core::param::is_mrnf_strategy(opt.strategy);
         if (beginSection("##SecOpt", "学习率与加密策略", false, {
                 {"位置学习率", "means_lr", floatDiff(opt.means_lr, def_opt.means_lr)},
                 {"末期位置 LR", "means_lr_end", floatDiff(opt.means_lr_end, def_opt.means_lr_end)},
@@ -1264,7 +1264,7 @@ namespace lfs::gui {
                     [&]() {
                         if (is_mrnf) {
                             drawAutoFloat("##shs_lr_auto", "##shs_lr_disp", opt.shs_lr,
-                                          lfs::core::param::OptimizationParameters::auto_mrnf_shs_lr(opt.max_cap),
+                                          geosun::splat::core::param::OptimizationParameters::auto_mrnf_shs_lr(opt.max_cap),
                                           0.0025f, "自动 (~%.5f)",
                                           [&]() {
                                               if (ImGui::InputFloat("##shs_lr", &opt.shs_lr, 0.0f, 0.0f, "%.5f"))
@@ -1339,7 +1339,7 @@ namespace lfs::gui {
                     [&]() {
                         if (is_mrnf) {
                             drawAutoFloat("##grow_frac_auto", "##grow_frac_disp", opt.grow_fraction,
-                                          lfs::core::param::OptimizationParameters::auto_mrnf_grow_fraction(opt.max_cap),
+                                          geosun::splat::core::param::OptimizationParameters::auto_mrnf_grow_fraction(opt.max_cap),
                                           0.0758f, "自动 (~%.4f)",
                                           [&]() { ImGui::SliderFloat("##grow_fraction", &opt.grow_fraction, 0.01f, 0.25f, "%.3f"); });
                         } else {
@@ -1375,8 +1375,8 @@ namespace lfs::gui {
                     [&]() { opt.use_error_map = def_opt.use_error_map; },
                     [&]() { theme::toggleSwitch("##use_error_map", &opt.use_error_map); });
             if (opt.use_error_map || show_conditional_matches) {
-                static_assert(static_cast<int>(lfs::core::param::DensifyErrorMap::Ssim) == 0);
-                static_assert(static_cast<int>(lfs::core::param::DensifyErrorMap::SsimCs) == 1);
+                static_assert(static_cast<int>(geosun::splat::core::param::DensifyErrorMap::Ssim) == 0);
+                static_assert(static_cast<int>(geosun::splat::core::param::DensifyErrorMap::SsimCs) == 1);
                 childRow("误差图类型", "densify_error_map", "误差引导加密使用的 SSIM 指标形式",
                          opt.densify_error_map != def_opt.densify_error_map,
                          [&]() { opt.densify_error_map = def_opt.densify_error_map; },
@@ -1384,7 +1384,7 @@ namespace lfs::gui {
                              constexpr const char* kErrorMaps[] = {"SSIM (ssim)", "SSIM-CS (ssim_cs)"};
                              int idx = std::clamp(static_cast<int>(opt.densify_error_map), 0, 1);
                              if (theme::combo("##densify_error_map", &idx, kErrorMaps, IM_ARRAYSIZE(kErrorMaps)))
-                                 opt.densify_error_map = static_cast<lfs::core::param::DensifyErrorMap>(idx);
+                                 opt.densify_error_map = static_cast<geosun::splat::core::param::DensifyErrorMap>(idx);
                          });
             }
             propRow("使用边缘图", "use_edge_map", "利用图像梯度边缘引导加密采样",
@@ -1472,8 +1472,8 @@ namespace lfs::gui {
                          [&]() { opt.enable_save_eval_images = def_opt.enable_save_eval_images; },
                          [&]() { theme::toggleSwitch("##enable_save_eval_images", &opt.enable_save_eval_images); });
 
-                static_assert(static_cast<int>(lfs::core::param::EvalSpace::Distorted) == 0);
-                static_assert(static_cast<int>(lfs::core::param::EvalSpace::Undistorted) == 1);
+                static_assert(static_cast<int>(geosun::splat::core::param::EvalSpace::Distorted) == 0);
+                static_assert(static_cast<int>(geosun::splat::core::param::EvalSpace::Undistorted) == 1);
                 childRow("评估图像空间", "eval_space", "评估指标对齐的参考图像空间",
                          opt.eval_space != def_opt.eval_space,
                          [&]() { opt.eval_space = def_opt.eval_space; },
@@ -1481,13 +1481,13 @@ namespace lfs::gui {
                              constexpr const char* kEvalSpaces[] = {"畸变原图 (distorted)", "去畸变 (undistorted)"};
                              int idx = std::clamp(static_cast<int>(opt.eval_space), 0, 1);
                              if (theme::combo("##eval_space", &idx, kEvalSpaces, IM_ARRAYSIZE(kEvalSpaces)))
-                                 opt.eval_space = static_cast<lfs::core::param::EvalSpace>(idx);
+                                 opt.eval_space = static_cast<geosun::splat::core::param::EvalSpace>(idx);
                          });
 
-                static_assert(static_cast<int>(lfs::core::param::EvalBitDepth::Auto) == 0);
-                static_assert(static_cast<int>(lfs::core::param::EvalBitDepth::Eight) == 1);
-                static_assert(static_cast<int>(lfs::core::param::EvalBitDepth::Sixteen) == 2);
-                static_assert(static_cast<int>(lfs::core::param::EvalBitDepth::Float) == 3);
+                static_assert(static_cast<int>(geosun::splat::core::param::EvalBitDepth::Auto) == 0);
+                static_assert(static_cast<int>(geosun::splat::core::param::EvalBitDepth::Eight) == 1);
+                static_assert(static_cast<int>(geosun::splat::core::param::EvalBitDepth::Sixteen) == 2);
+                static_assert(static_cast<int>(geosun::splat::core::param::EvalBitDepth::Float) == 3);
                 childRow("评估量化位深", "eval_bit_depth", "计算指标前对渲染图像的量化位深",
                          opt.eval_bit_depth != def_opt.eval_bit_depth,
                          [&]() { opt.eval_bit_depth = def_opt.eval_bit_depth; },
@@ -1495,7 +1495,7 @@ namespace lfs::gui {
                              constexpr const char* kBitDepths[] = {"自动 (auto)", "8-bit", "16-bit", "Float"};
                              int idx = std::clamp(static_cast<int>(opt.eval_bit_depth), 0, 3);
                              if (theme::combo("##eval_bit_depth", &idx, kBitDepths, IM_ARRAYSIZE(kBitDepths)))
-                                 opt.eval_bit_depth = static_cast<lfs::core::param::EvalBitDepth>(idx);
+                                 opt.eval_bit_depth = static_cast<geosun::splat::core::param::EvalBitDepth>(idx);
                          });
                 childRow("计算 FLIP 误差", "eval_flip", "评估时同步计算 NVIDIA FLIP 感知误差并输出误差图",
                          opt.eval_flip != def_opt.eval_flip,
@@ -1570,7 +1570,7 @@ namespace lfs::gui {
                 const auto cfg = opt.config_file;
                 opt = def_opt;
                 opt.config_file = cfg;
-                render_settings.show_skybox = (opt.bg_mode == lfs::core::param::BackgroundMode::Skybox);
+                render_settings.show_skybox = (opt.bg_mode == geosun::splat::core::param::BackgroundMode::Skybox);
                 render_settings.enable_sb = (opt.sb_lobes > 0);
                 render_settings.apply_ppisp = opt.ppisp_active();
                 render_settings.mip_filter = opt.mip_filter;
@@ -1754,4 +1754,4 @@ namespace lfs::gui {
         return false;
     }
 
-} // namespace lfs::gui
+} // namespace geosun::splat::gui

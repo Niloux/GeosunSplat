@@ -20,7 +20,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace lfs::core::nn {
+namespace geosun::splat::core::nn {
 
     // Little-endian `.lfw` weight archive:
     //   bytes 0-3:  magic "LFW1"
@@ -48,7 +48,7 @@ namespace lfs::core::nn {
         WeightFile(const WeightFile&) = delete;
         WeightFile& operator=(const WeightFile&) = delete;
 
-        [[nodiscard]] static lfs::Result<WeightFile> open(const std::filesystem::path& path);
+        [[nodiscard]] static geosun::splat::Result<WeightFile> open(const std::filesystem::path& path);
 
         // Shared across DLLs: serialize managed-cache acquisition and removal.
         [[nodiscard]] static std::shared_ptr<std::timed_mutex> source_operation(const std::filesystem::path& path);
@@ -62,10 +62,10 @@ namespace lfs::core::nn {
 
         // Copies the named tensor onto `device`. Optional `cast` converts after
         // the copy (fp16 storage can be loaded as fp32, and vice versa).
-        [[nodiscard]] lfs::Result<Tensor> load(std::string_view name, Device device,
+        [[nodiscard]] geosun::splat::Result<Tensor> load(std::string_view name, Device device,
                                                std::optional<DataType> cast = std::nullopt) const;
 
-        [[nodiscard]] lfs::Result<std::unordered_map<std::string, Tensor>>
+        [[nodiscard]] geosun::splat::Result<std::unordered_map<std::string, Tensor>>
         load_all(Device device, std::optional<DataType> cast = std::nullopt) const;
 
     private:
@@ -76,4 +76,4 @@ namespace lfs::core::nn {
         std::uint64_t payload_offset_ = 0;
     };
 
-} // namespace lfs::core::nn
+} // namespace geosun::splat::core::nn

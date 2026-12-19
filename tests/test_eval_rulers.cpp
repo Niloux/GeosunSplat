@@ -41,7 +41,7 @@ namespace {
             const auto ticks = std::chrono::steady_clock::now().time_since_epoch().count();
             path = fs::temp_directory_path() / ("geosunsplat_eval_rulers_" + tag + "_" + std::to_string(ticks));
             std::error_code ec;
-            lfs::core::native_fs::create_directories(path, ec);
+            geosun::splat::core::native_fs::create_directories(path, ec);
         }
 
         ~ScopedTempDir() {
@@ -58,14 +58,14 @@ namespace {
     TEST(EvalRulersTest, ValListLoadAndMatch) {
         ScopedTempDir dir("vallist");
         const fs::path missing_path = dir.path / "missing.txt";
-        EXPECT_FALSE(lfs::core::param::load_val_image_name_set(missing_path).has_value());
+        EXPECT_FALSE(geosun::splat::core::param::load_val_image_name_set(missing_path).has_value());
 
         const fs::path empty_path = dir.path / "empty.txt";
         {
             std::ofstream out(empty_path, std::ios::binary);
             out << "# only comment\n   \n";
         }
-        EXPECT_FALSE(lfs::core::param::load_val_image_name_set(empty_path).has_value());
+        EXPECT_FALSE(geosun::splat::core::param::load_val_image_name_set(empty_path).has_value());
 
         const fs::path list_path = dir.path / "val.txt";
         {
@@ -75,38 +75,38 @@ namespace {
                 << "R/frame_0010\n"
                 << "  only_base.png  \n";
         }
-        const auto loaded = lfs::core::param::load_val_image_name_set(list_path);
+        const auto loaded = geosun::splat::core::param::load_val_image_name_set(list_path);
         ASSERT_TRUE(loaded.has_value()) << loaded.error();
-        EXPECT_TRUE(lfs::core::param::is_image_in_val_list(*loaded, "L/frame_0010.JPG"));
-        EXPECT_TRUE(lfs::core::param::is_image_in_val_list(*loaded, "R/frame_0010.JPG"));
-        EXPECT_TRUE(lfs::core::param::is_image_in_val_list(*loaded, "L/only_base.png"));
-        EXPECT_FALSE(lfs::core::param::is_image_in_val_list(*loaded, "L/frame_0011.JPG"));
+        EXPECT_TRUE(geosun::splat::core::param::is_image_in_val_list(*loaded, "L/frame_0010.JPG"));
+        EXPECT_TRUE(geosun::splat::core::param::is_image_in_val_list(*loaded, "R/frame_0010.JPG"));
+        EXPECT_TRUE(geosun::splat::core::param::is_image_in_val_list(*loaded, "L/only_base.png"));
+        EXPECT_FALSE(geosun::splat::core::param::is_image_in_val_list(*loaded, "L/frame_0011.JPG"));
     }
 
     TEST(EvalRulersTest, ScenePolicyFullBudgetLockPreservesScheduleUnderEval) {
-        lfs::io::SceneBundle bundle;
-        bundle.flags = lfs::io::SceneBundle::kFlagHasSupervision | lfs::io::SceneBundle::kFlagHasMasks;
+        geosun::splat::io::SceneBundle bundle;
+        bundle.flags = geosun::splat::io::SceneBundle::kFlagHasSupervision | geosun::splat::io::SceneBundle::kFlagHasMasks;
         bundle.registered_images = 600;
         bundle.selected_images = 600;
         bundle.geom_point_count = 1'500'000;
 
-        lfs::core::param::TrainingParameters prod_params;
-        prod_params.optimization = lfs::core::param::OptimizationParameters::mrnf_defaults();
+        geosun::splat::core::param::TrainingParameters prod_params;
+        prod_params.optimization = geosun::splat::core::param::OptimizationParameters::mrnf_defaults();
         prod_params.optimization.enable_eval = false;
-        lfs::io::ScenePolicyOptions prod_opts;
+        geosun::splat::io::ScenePolicyOptions prod_opts;
         prod_opts.vram_gb_override = 24.0;
-        ASSERT_TRUE(lfs::io::apply_scene_bundle_policy(prod_params, bundle, prod_opts).has_value());
+        ASSERT_TRUE(geosun::splat::io::apply_scene_bundle_policy(prod_params, bundle, prod_opts).has_value());
 
-        lfs::core::param::TrainingParameters eval_locked_params;
-        eval_locked_params.optimization = lfs::core::param::OptimizationParameters::mrnf_defaults();
+        geosun::splat::core::param::TrainingParameters eval_locked_params;
+        eval_locked_params.optimization = geosun::splat::core::param::OptimizationParameters::mrnf_defaults();
         eval_locked_params.optimization.enable_eval = true;
         eval_locked_params.optimization.eval_all = false;
         eval_locked_params.optimization.full_budget_schedule = true;
         eval_locked_params.dataset.test_every = 8;
-        lfs::io::ScenePolicyOptions locked_opts;
+        geosun::splat::io::ScenePolicyOptions locked_opts;
         locked_opts.vram_gb_override = 24.0;
         locked_opts.lock_full_budget = true;
-        ASSERT_TRUE(lfs::io::apply_scene_bundle_policy(eval_locked_params, bundle, locked_opts).has_value());
+        ASSERT_TRUE(geosun::splat::io::apply_scene_bundle_policy(eval_locked_params, bundle, locked_opts).has_value());
 
         EXPECT_EQ(eval_locked_params.optimization.iterations, prod_params.optimization.iterations);
         EXPECT_EQ(eval_locked_params.optimization.max_cap, prod_params.optimization.max_cap);
@@ -116,7 +116,7 @@ namespace {
         if (!has_cuda_device()) {
             GTEST_SKIP() << "CUDA device unavailable";
         }
-        using namespace lfs::core;
+        using namespace geosun::splat::core;
         const size_t n = 3;
         auto means = Tensor::zeros({n, 3}, Device::CPU, DataType::Float32);
         auto* mp = means.ptr<float>();
@@ -157,7 +157,7 @@ namespace {
 
         ScopedTempDir dir("health");
         const fs::path health_path = dir.path / "model_health.json";
-        lfs::training::write_splat_model_health(model, std::nullopt, health_path, 42, "post_crop");
+        geosun::splat::training::write_splat_model_health(model, std::nullopt, health_path, 42, "post_crop");
 
         std::ifstream in(health_path);
         ASSERT_TRUE(in.is_open());
@@ -172,15 +172,15 @@ namespace {
         if (!has_cuda_device()) {
             GTEST_SKIP() << "CUDA device unavailable";
         }
-        using namespace lfs::core;
+        using namespace geosun::splat::core;
         ScopedTempDir dir("metrics");
         const int W = 32;
         const int H = 32;
 
         std::vector<uint8_t> rgb(static_cast<size_t>(W * H * 3), 180);
         const fs::path img_path = dir.path / "images" / "L" / "frame_0001.png";
-        ASSERT_TRUE(lfs::core::native_fs::create_directories(img_path.parent_path()));
-        ASSERT_TRUE(lfs::core::save_png(img_path, rgb.data(), W, H, 3, 8, 1));
+        ASSERT_TRUE(geosun::splat::core::native_fs::create_directories(img_path.parent_path()));
+        ASSERT_TRUE(geosun::splat::core::save_png(img_path, rgb.data(), W, H, 3, 8, 1));
 
         std::vector<uint8_t> mask(static_cast<size_t>(W * H), 255);
         for (int y = 0; y < H / 2; ++y) {
@@ -189,8 +189,8 @@ namespace {
             }
         }
         const fs::path mask_path = dir.path / "masks" / "L" / "frame_0001.png";
-        ASSERT_TRUE(lfs::core::native_fs::create_directories(mask_path.parent_path()));
-        ASSERT_TRUE(lfs::core::save_png(mask_path, mask.data(), W, H, 1, 8, 1));
+        ASSERT_TRUE(geosun::splat::core::native_fs::create_directories(mask_path.parent_path()));
+        ASSERT_TRUE(geosun::splat::core::save_png(mask_path, mask.data(), W, H, 1, 8, 1));
 
         // 2x2 splats sitting at z=2.0 in front of camera
         const size_t n = 4;
@@ -236,8 +236,8 @@ namespace {
         });
         cam->set_sfm_observations({Camera::SfmObservation{.u = 16.0f, .v = 24.0f, .x = 0.0f, .y = 0.5f, .z = 2.0f}});
 
-        lfs::core::param::TrainingParameters params;
-        params.optimization = lfs::core::param::OptimizationParameters::mrnf_defaults();
+        geosun::splat::core::param::TrainingParameters params;
+        params.optimization = geosun::splat::core::param::OptimizationParameters::mrnf_defaults();
         params.optimization.enable_eval = true;
         params.optimization.eval_all = true;
         params.optimization.eval_flip = true;
@@ -245,20 +245,20 @@ namespace {
         params.optimization.eval_photo_align = true;
         params.optimization.calibration_correction = false;
         params.optimization.enable_save_eval_images = false;
-        params.optimization.mask_mode = lfs::core::param::MaskMode::SegmentAndIgnore;
+        params.optimization.mask_mode = geosun::splat::core::param::MaskMode::SegmentAndIgnore;
         params.dataset.data_path = dir.path;
         params.dataset.output_path = dir.path / "out";
         params.dataset.resize_factor = 1;
 
-        lfs::training::DatasetConfig ds_cfg;
+        geosun::splat::training::DatasetConfig ds_cfg;
         ds_cfg.resize_factor = 1;
-        auto dataset = std::make_shared<lfs::training::CameraDataset>(
-            std::vector<std::shared_ptr<Camera>>{cam}, ds_cfg, lfs::training::CameraDataset::Split::ALL);
+        auto dataset = std::make_shared<geosun::splat::training::CameraDataset>(
+            std::vector<std::shared_ptr<Camera>>{cam}, ds_cfg, geosun::splat::training::CameraDataset::Split::ALL);
 
-        lfs::app::install_image_loader(true);
-        lfs::training::MetricsEvaluator evaluator(params);
+        geosun::splat::app::install_image_loader(true);
+        geosun::splat::training::MetricsEvaluator evaluator(params);
         auto bg = Tensor::zeros({3}, Device::CUDA, DataType::Float32);
-        auto loader = lfs::training::make_eval_image_loader(params);
+        auto loader = geosun::splat::training::make_eval_image_loader(params);
         const auto metrics = evaluator.evaluate(10, model, dataset, bg, loader.get());
 
         ASSERT_TRUE(metrics.valid) << (metrics.views.empty() ? "no views" : metrics.views[0].skipped_reason);
@@ -273,7 +273,7 @@ namespace {
         EXPECT_TRUE(metrics.depth_absrel.has_value());
 
         const fs::path summary_path = params.dataset.output_path / "eval_summary.json";
-        ASSERT_TRUE(lfs::core::native_fs::is_regular_file(summary_path));
+        ASSERT_TRUE(geosun::splat::core::native_fs::is_regular_file(summary_path));
         std::ifstream in(summary_path);
         const auto doc = nlohmann::json::parse(in);
         EXPECT_EQ(doc.at("rolling_shutter_cameras").get<size_t>(), 1u);

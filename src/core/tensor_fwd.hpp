@@ -8,7 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace lfs::core {
+namespace geosun::splat::core {
 
     class Tensor;
 
@@ -67,4 +67,4 @@ namespace lfs::core {
         }
     }
 
-} // namespace lfs::core
+} // namespace geosun::splat::core

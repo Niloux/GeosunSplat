@@ -6,7 +6,7 @@
 
 #include <cuda_runtime.h>
 
-namespace lfs::training::kernels {
+namespace geosun::splat::training::kernels {
 
     // How many black pixels run in from each edge of a [channels, height, width] image in [0, 1]: per row from the
     // left and the right edge, per column from the top and the bottom edge. Black is at most half of 1/255 in every
@@ -41,4 +41,4 @@ namespace lfs::training::kernels {
         float* weight, // [height, width] CUDA
         cudaStream_t stream = nullptr);
 
-} // namespace lfs::training::kernels
+} // namespace geosun::splat::training::kernels

@@ -28,7 +28,7 @@
 #include <optional>
 #include <string_view>
 
-namespace lfs::core {
+namespace geosun::splat::core {
 
     namespace {
         Tensor empty_on_tensor_stream(const TensorShape& shape, Device device, DataType dtype, const Tensor& tensor) {
@@ -2814,4 +2814,4 @@ namespace lfs::core {
         return result;
     }
 
-} // namespace lfs::core
+} // namespace geosun::splat::core

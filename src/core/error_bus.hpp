@@ -14,7 +14,7 @@
 #include <unordered_map>
 #include <vector>
 
-// lfs::ErrorBus — the native, C++-first surfacing bus for the error
+// geosun::splat::ErrorBus — the native, C++-first surfacing bus for the error
 // architecture (Phase 8; see .codex_tmp/phase-8-errorbus-spec.md). Publishers
 // across modules translate a failure into an ErrorNotification and publish it;
 // a native RmlUi consumer (registered before Python and available when Python
@@ -25,7 +25,7 @@
 //
 // The public ErrorSurface / ErrorNotification / ErrorBus shape is frozen
 // verbatim by the master architecture doc (Section 7.5); do not reshape it.
-namespace lfs {
+namespace geosun::splat {
 
     // FROZEN (Section 7.5). Which native surface renders a notification. The P2
     // consumer renders all four: Modal and Panel go to the modal sink (Panel as
@@ -60,7 +60,7 @@ namespace lfs {
         std::function<void(OperationId)> on_invoke = {};
     };
 
-    // FROZEN (Section 7.5). `error` is a required lfs::Error, never a success
+    // FROZEN (Section 7.5). `error` is a required geosun::splat::Error, never a success
     // handle. `operation_id` correlates repeated faults for dedup.
     struct ErrorNotification {
         Error error;
@@ -177,4 +177,4 @@ namespace lfs {
         ErrorDedup dedup_;
     };
 
-} // namespace lfs
+} // namespace geosun::splat

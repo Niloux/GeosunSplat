@@ -8,13 +8,13 @@
 #include <cstring>
 #include <format>
 
-namespace lfs::core::nn {
+namespace geosun::splat::core::nn {
     namespace {
 
-        lfs::Error io_error(const lfs::ErrorCode code, std::string detail) {
-            return lfs::make_error({
+        geosun::splat::Error io_error(const geosun::splat::ErrorCode code, std::string detail) {
+            return geosun::splat::make_error({
                 .code = code,
-                .domain = lfs::ErrorDomain::IO,
+                .domain = geosun::splat::ErrorDomain::IO,
                 .user_message = "Failed to read a Geosun Splat weight file",
                 .detail = std::move(detail),
                 .detection = LFS_SOURCE_SITE_CURRENT(),
@@ -44,11 +44,11 @@ namespace lfs::core::nn {
         return &it->second;
     }
 
-    lfs::Result<Tensor> WeightFile::load(const std::string_view name, const Device device,
+    geosun::splat::Result<Tensor> WeightFile::load(const std::string_view name, const Device device,
                                          const std::optional<DataType> cast) const {
         const TensorInfo* found = info(name);
         if (found == nullptr) {
-            return io_error(lfs::ErrorCode::NotFound, std::format("tensor {} is not in the file", name));
+            return io_error(geosun::splat::ErrorCode::NotFound, std::format("tensor {} is not in the file", name));
         }
         const DataType dest_dtype = cast ? *cast : found->dtype;
         const void* src = mapped_.data() + payload_offset_ + found->offset;
@@ -79,7 +79,7 @@ namespace lfs::core::nn {
         return tmp.to(dest_dtype);
     }
 
-    lfs::Result<std::unordered_map<std::string, Tensor>>
+    geosun::splat::Result<std::unordered_map<std::string, Tensor>>
     WeightFile::load_all(const Device device, const std::optional<DataType> cast) const {
         std::unordered_map<std::string, Tensor> out;
         out.reserve(tensors_.size());
@@ -96,4 +96,4 @@ namespace lfs::core::nn {
         return out;
     }
 
-} // namespace lfs::core::nn
+} // namespace geosun::splat::core::nn

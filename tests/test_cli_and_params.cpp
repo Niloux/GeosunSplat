@@ -38,30 +38,30 @@ namespace {
     };
 
     TEST(CliAndParamsTest, VersionAndHelpDoNotInitializeLoggerOrCreateLogsDir) {
-        lfs::core::Logger::get().reset_for_testing();
-        const auto exe_dir = lfs::core::getExecutableDir();
+        geosun::splat::core::Logger::get().reset_for_testing();
+        const auto exe_dir = geosun::splat::core::getExecutableDir();
         const auto logs_dir = exe_dir / "logs";
         std::error_code ec;
         const bool existed_before = fs::exists(logs_dir, ec);
 
         {
             const char* argv[] = {"GeosunSplat.exe", "--version"};
-            auto res = lfs::app::parse_cli(2, argv, true);
+            auto res = geosun::splat::app::parse_cli(2, argv, true);
             ASSERT_TRUE(res.has_value());
-            EXPECT_EQ(res->mode, lfs::app::AppMode::Version);
+            EXPECT_EQ(res->mode, geosun::splat::app::AppMode::Version);
             EXPECT_FALSE(res->invoked_as_headless_alias);
-            EXPECT_FALSE(lfs::core::Logger::get().is_ready());
+            EXPECT_FALSE(geosun::splat::core::Logger::get().is_ready());
         }
 
         {
             const char* argv[] = {"GeosunSplat.exe", "--help"};
-            auto res = lfs::app::parse_cli(2, argv, true);
+            auto res = geosun::splat::app::parse_cli(2, argv, true);
             ASSERT_TRUE(res.has_value());
-            EXPECT_EQ(res->mode, lfs::app::AppMode::Help);
+            EXPECT_EQ(res->mode, geosun::splat::app::AppMode::Help);
             EXPECT_NE(res->help_text.find("Geosun Splat"), std::string::npos);
             EXPECT_EQ(res->help_text.find("LichtFeld"), std::string::npos);
             EXPECT_EQ(res->help_text.find(".licht"), std::string::npos);
-            EXPECT_FALSE(lfs::core::Logger::get().is_ready());
+            EXPECT_FALSE(geosun::splat::core::Logger::get().is_ready());
         }
 
         if (!existed_before) {
@@ -78,19 +78,19 @@ namespace {
 
         {
             const char* argv[] = {"GeosunSplat.exe"};
-            auto res = lfs::app::parse_cli(1, argv, true);
+            auto res = geosun::splat::app::parse_cli(1, argv, true);
             ASSERT_TRUE(res.has_value());
-            EXPECT_EQ(res->mode, lfs::app::AppMode::Gui);
+            EXPECT_EQ(res->mode, geosun::splat::app::AppMode::Gui);
             EXPECT_FALSE(res->invoked_as_headless_alias);
         }
 
         {
-            const std::string data_utf8 = lfs::core::path_to_utf8(data_dir);
-            const std::string out_utf8 = lfs::core::path_to_utf8(out_dir);
+            const std::string data_utf8 = geosun::splat::core::path_to_utf8(data_dir);
+            const std::string out_utf8 = geosun::splat::core::path_to_utf8(out_dir);
             const char* argv[] = {"GeosunSplat.exe", "--headless", "-d", data_utf8.c_str(), "-o", out_utf8.c_str()};
-            auto res = lfs::app::parse_cli(6, argv, true);
+            auto res = geosun::splat::app::parse_cli(6, argv, true);
             ASSERT_TRUE(res.has_value());
-            EXPECT_EQ(res->mode, lfs::app::AppMode::HeadlessTrain);
+            EXPECT_EQ(res->mode, geosun::splat::app::AppMode::HeadlessTrain);
             EXPECT_EQ(res->output_path, out_dir);
             EXPECT_TRUE(res->output_path_explicit);
         }
@@ -103,9 +103,9 @@ namespace {
             std::ofstream ofs(bogus_file, std::ios::binary);
             ofs << "dummy";
         }
-        const std::string bogus_utf8 = lfs::core::path_to_utf8(bogus_file);
+        const std::string bogus_utf8 = geosun::splat::core::path_to_utf8(bogus_file);
         const char* argv[] = {"GeosunSplat.exe", bogus_utf8.c_str()};
-        auto res = lfs::app::parse_cli(2, argv, true);
+        auto res = geosun::splat::app::parse_cli(2, argv, true);
         EXPECT_FALSE(res.has_value());
     }
 
@@ -117,7 +117,7 @@ namespace {
         fs::create_directories(data_dir, ec);
 
         {
-            auto opt = lfs::core::param::OptimizationParameters::mrnf_defaults();
+            auto opt = geosun::splat::core::param::OptimizationParameters::mrnf_defaults();
             opt.iterations = 12345;
             opt.max_cap = 1500000;
             nlohmann::json cfg;
@@ -126,10 +126,10 @@ namespace {
             ofs << cfg.dump(2);
         }
 
-        const std::string data_utf8 = lfs::core::path_to_utf8(data_dir);
-        const std::string out_utf8 = lfs::core::path_to_utf8(out_dir);
+        const std::string data_utf8 = geosun::splat::core::path_to_utf8(data_dir);
+        const std::string out_utf8 = geosun::splat::core::path_to_utf8(out_dir);
         const char* argv[] = {"GeosunSplat.exe", "--headless", "-d", data_utf8.c_str(), "-o", out_utf8.c_str()};
-        auto res = lfs::app::parse_cli(6, argv, true);
+        auto res = geosun::splat::app::parse_cli(6, argv, true);
         ASSERT_TRUE(res.has_value()) << res.error();
         ASSERT_TRUE(res->params != nullptr);
         EXPECT_EQ(res->config_path, data_dir / "trainer.json");
@@ -138,7 +138,7 @@ namespace {
     }
 
     TEST(CliAndParamsTest, GrowthExchangeJsonAndCliFlags) {
-        EXPECT_TRUE(lfs::core::param::OptimizationParameters::mrnf_defaults().growth_exchange);
+        EXPECT_TRUE(geosun::splat::core::param::OptimizationParameters::mrnf_defaults().growth_exchange);
 
         ScopedTempDir root("growth_exchange");
         const auto data_dir = root.path / "dataset";
@@ -147,7 +147,7 @@ namespace {
         fs::create_directories(data_dir, ec);
 
         {
-            auto opt = lfs::core::param::OptimizationParameters::mrnf_defaults();
+            auto opt = geosun::splat::core::param::OptimizationParameters::mrnf_defaults();
             opt.growth_exchange = false;
             nlohmann::json cfg;
             cfg["optimization"] = opt.to_json();
@@ -155,12 +155,12 @@ namespace {
             ofs << cfg.dump(2);
         }
 
-        const std::string data_utf8 = lfs::core::path_to_utf8(data_dir);
-        const std::string out_utf8 = lfs::core::path_to_utf8(out_dir);
+        const std::string data_utf8 = geosun::splat::core::path_to_utf8(data_dir);
+        const std::string out_utf8 = geosun::splat::core::path_to_utf8(out_dir);
 
         {
             const char* argv[] = {"GeosunSplat.exe", "--headless", "-d", data_utf8.c_str(), "-o", out_utf8.c_str()};
-            auto res = lfs::app::parse_cli(6, argv, true);
+            auto res = geosun::splat::app::parse_cli(6, argv, true);
             ASSERT_TRUE(res.has_value()) << res.error();
             ASSERT_TRUE(res->params != nullptr);
             EXPECT_FALSE(res->params->optimization.growth_exchange);
@@ -169,7 +169,7 @@ namespace {
         {
             const char* argv[] = {"GeosunSplat.exe", "--headless", "-d", data_utf8.c_str(), "-o", out_utf8.c_str(),
                                   "--growth-exchange"};
-            auto res = lfs::app::parse_cli(7, argv, true);
+            auto res = geosun::splat::app::parse_cli(7, argv, true);
             ASSERT_TRUE(res.has_value()) << res.error();
             ASSERT_TRUE(res->params != nullptr);
             EXPECT_TRUE(res->params->optimization.growth_exchange);
@@ -177,11 +177,11 @@ namespace {
 
         const auto no_cfg_dir = root.path / "no_cfg";
         fs::create_directories(no_cfg_dir, ec);
-        const std::string no_cfg_utf8 = lfs::core::path_to_utf8(no_cfg_dir);
+        const std::string no_cfg_utf8 = geosun::splat::core::path_to_utf8(no_cfg_dir);
         {
             const char* argv[] = {"GeosunSplat.exe", "--headless", "-d", no_cfg_utf8.c_str(), "-o", out_utf8.c_str(),
                                   "--no-growth-exchange"};
-            auto res = lfs::app::parse_cli(7, argv, true);
+            auto res = geosun::splat::app::parse_cli(7, argv, true);
             ASSERT_TRUE(res.has_value()) << res.error();
             ASSERT_TRUE(res->params != nullptr);
             EXPECT_FALSE(res->params->optimization.growth_exchange);
@@ -191,26 +191,26 @@ namespace {
     TEST(CliAndParamsTest, ExportOptionsJsonCliAndValidation) {
         // Default values and missing-key backward compatibility
         {
-            const auto def = lfs::core::param::OptimizationParameters::mrnf_defaults();
+            const auto def = geosun::splat::core::param::OptimizationParameters::mrnf_defaults();
             EXPECT_TRUE(def.export_background);
             EXPECT_TRUE(def.sb_strip_on_export);
 
-            nlohmann::json legacy_json = lfs::core::param::OptimizationParameters::mrnf_defaults().to_json();
+            nlohmann::json legacy_json = geosun::splat::core::param::OptimizationParameters::mrnf_defaults().to_json();
             legacy_json.erase("export_background");
             legacy_json.erase("sb_strip_on_export");
-            const auto loaded = lfs::core::param::OptimizationParameters::from_json(legacy_json);
+            const auto loaded = geosun::splat::core::param::OptimizationParameters::from_json(legacy_json);
             EXPECT_TRUE(loaded.export_background);
             EXPECT_TRUE(loaded.sb_strip_on_export);
         }
 
         // JSON round-trip
         {
-            auto opt = lfs::core::param::OptimizationParameters::mrnf_defaults();
+            auto opt = geosun::splat::core::param::OptimizationParameters::mrnf_defaults();
             opt.export_background = false;
             opt.sb_strip_on_export = true;
             EXPECT_TRUE(opt.validate().empty());
 
-            const auto parsed = lfs::core::param::OptimizationParameters::from_json(opt.to_json());
+            const auto parsed = geosun::splat::core::param::OptimizationParameters::from_json(opt.to_json());
             EXPECT_FALSE(parsed.export_background);
             EXPECT_TRUE(parsed.sb_strip_on_export);
         }
@@ -222,7 +222,7 @@ namespace {
         fs::create_directories(data_dir, ec);
 
         {
-            auto opt = lfs::core::param::OptimizationParameters::mrnf_defaults();
+            auto opt = geosun::splat::core::param::OptimizationParameters::mrnf_defaults();
             opt.sb_strip_on_export = true;
             opt.export_background = false;
             nlohmann::json cfg;
@@ -231,15 +231,15 @@ namespace {
             ofs << cfg.dump(2);
         }
 
-        const std::string data_utf8 = lfs::core::path_to_utf8(data_dir);
-        const std::string out_utf8 = lfs::core::path_to_utf8(out_dir);
+        const std::string data_utf8 = geosun::splat::core::path_to_utf8(data_dir);
+        const std::string out_utf8 = geosun::splat::core::path_to_utf8(out_dir);
 
         // CLI overrides JSON settings
         {
             const char* argv[] = {
                 "GeosunSplat.exe", "--headless", "-d", data_utf8.c_str(), "-o", out_utf8.c_str(),
                 "--export-background", "--no-sb-strip-on-export"};
-            auto res = lfs::app::parse_cli(8, argv, true);
+            auto res = geosun::splat::app::parse_cli(8, argv, true);
             ASSERT_TRUE(res.has_value()) << res.error();
             ASSERT_TRUE(res->params != nullptr);
             EXPECT_TRUE(res->params->optimization.export_background);
@@ -251,7 +251,7 @@ namespace {
             const char* argv[] = {
                 "GeosunSplat.exe", "--headless", "-d", data_utf8.c_str(), "-o", out_utf8.c_str(),
                 "--no-export-background", "--sb-strip-on-export"};
-            auto res = lfs::app::parse_cli(8, argv, true);
+            auto res = geosun::splat::app::parse_cli(8, argv, true);
             ASSERT_TRUE(res.has_value()) << res.error();
             EXPECT_FALSE(res->params->optimization.export_background);
             EXPECT_TRUE(res->params->optimization.sb_strip_on_export);
@@ -260,7 +260,7 @@ namespace {
             const char* argv[] = {
                 "GeosunSplat.exe", "--headless", "-d", data_utf8.c_str(), "-o", out_utf8.c_str(),
                 "--export-background", "--no-export-background"};
-            auto res = lfs::app::parse_cli(8, argv, true);
+            auto res = geosun::splat::app::parse_cli(8, argv, true);
             EXPECT_FALSE(res.has_value());
         }
     }
@@ -273,9 +273,9 @@ namespace {
         std::error_code ec;
         fs::create_directories(data_dir, ec);
 
-        const std::string data_utf8 = lfs::core::path_to_utf8(data_dir);
-        const std::string out_utf8 = lfs::core::path_to_utf8(out_dir);
-        const std::string prog_utf8 = lfs::core::path_to_utf8(progress_path);
+        const std::string data_utf8 = geosun::splat::core::path_to_utf8(data_dir);
+        const std::string out_utf8 = geosun::splat::core::path_to_utf8(out_dir);
+        const std::string prog_utf8 = geosun::splat::core::path_to_utf8(progress_path);
         const std::string event_name =
             "Local\\geosunsplat_test_cancel_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
 
@@ -293,7 +293,7 @@ namespace {
             "--export-background-variants",
             "--skip-export-on-cancel",
         };
-        auto res = lfs::app::parse_cli(12, argv, true);
+        auto res = geosun::splat::app::parse_cli(12, argv, true);
         ASSERT_TRUE(res.has_value()) << res.error();
         ASSERT_TRUE(res->params != nullptr);
         EXPECT_EQ(res->params->cancel_event_name, event_name);
@@ -302,7 +302,7 @@ namespace {
         EXPECT_TRUE(res->params->skip_export_on_cancel);
 
 #ifdef _WIN32
-        lfs::app::HeadlessRunCoordinator coordinator(event_name);
+        geosun::splat::app::HeadlessRunCoordinator coordinator(event_name);
         EXPECT_FALSE(coordinator.interrupted());
         EXPECT_FALSE(coordinator.cancelled_by_event());
 
@@ -328,7 +328,7 @@ namespace {
     }
 
     TEST(CliAndParamsTest, ValueOnlyGeometryGradCliAndJsonRoundTrip) {
-        EXPECT_TRUE(lfs::core::param::OptimizationParameters::mrnf_defaults().value_only_geometry_grad);
+        EXPECT_TRUE(geosun::splat::core::param::OptimizationParameters::mrnf_defaults().value_only_geometry_grad);
 
         ScopedTempDir root("value_only_geom");
         const auto data_dir = root.path / "dataset";
@@ -337,7 +337,7 @@ namespace {
         fs::create_directories(data_dir, ec);
 
         {
-            auto opt = lfs::core::param::OptimizationParameters::mrnf_defaults();
+            auto opt = geosun::splat::core::param::OptimizationParameters::mrnf_defaults();
             opt.value_only_geometry_grad = false;
             nlohmann::json cfg;
             cfg["optimization"] = opt.to_json();
@@ -345,12 +345,12 @@ namespace {
             ofs << cfg.dump(2);
         }
 
-        const std::string data_utf8 = lfs::core::path_to_utf8(data_dir);
-        const std::string out_utf8 = lfs::core::path_to_utf8(out_dir);
+        const std::string data_utf8 = geosun::splat::core::path_to_utf8(data_dir);
+        const std::string out_utf8 = geosun::splat::core::path_to_utf8(out_dir);
 
         {
             const char* argv[] = {"GeosunSplat.exe", "--headless", "-d", data_utf8.c_str(), "-o", out_utf8.c_str()};
-            auto res = lfs::app::parse_cli(6, argv, true);
+            auto res = geosun::splat::app::parse_cli(6, argv, true);
             ASSERT_TRUE(res.has_value()) << res.error();
             ASSERT_TRUE(res->params != nullptr);
             EXPECT_FALSE(res->params->optimization.value_only_geometry_grad);
@@ -360,7 +360,7 @@ namespace {
             const char* argv[] = {
                 "GeosunSplat.exe", "--headless", "-d", data_utf8.c_str(), "-o", out_utf8.c_str(),
                 "--value-only-geometry-grad"};
-            auto res = lfs::app::parse_cli(7, argv, true);
+            auto res = geosun::splat::app::parse_cli(7, argv, true);
             ASSERT_TRUE(res.has_value()) << res.error();
             ASSERT_TRUE(res->params != nullptr);
             EXPECT_TRUE(res->params->optimization.value_only_geometry_grad);
@@ -370,7 +370,7 @@ namespace {
             const char* argv[] = {
                 "GeosunSplat.exe", "--headless", "-d", data_utf8.c_str(), "-o", out_utf8.c_str(),
                 "--no-value-only-geometry-grad"};
-            auto res = lfs::app::parse_cli(7, argv, true);
+            auto res = geosun::splat::app::parse_cli(7, argv, true);
             ASSERT_TRUE(res.has_value()) << res.error();
             ASSERT_TRUE(res->params != nullptr);
             EXPECT_FALSE(res->params->optimization.value_only_geometry_grad);
@@ -380,14 +380,14 @@ namespace {
             const char* argv[] = {
                 "GeosunSplat.exe", "--headless", "-d", data_utf8.c_str(), "-o", out_utf8.c_str(),
                 "--value-only-geometry-grad", "--no-value-only-geometry-grad"};
-            auto res = lfs::app::parse_cli(8, argv, true);
+            auto res = geosun::splat::app::parse_cli(8, argv, true);
             EXPECT_FALSE(res.has_value());
         }
     }
 
     TEST(CliAndParamsTest, MaxScreenShareDefaultIs008) {
-        EXPECT_FLOAT_EQ(lfs::core::param::OptimizationParameters{}.max_screen_share, 0.08f);
-        EXPECT_FLOAT_EQ(lfs::core::param::OptimizationParameters::mrnf_defaults().max_screen_share, 0.08f);
+        EXPECT_FLOAT_EQ(geosun::splat::core::param::OptimizationParameters{}.max_screen_share, 0.08f);
+        EXPECT_FLOAT_EQ(geosun::splat::core::param::OptimizationParameters::mrnf_defaults().max_screen_share, 0.08f);
     }
 
     TEST(CliAndParamsTest, TrainingLocksSh0AndDeliveryRejectsRemovedFlags) {
@@ -396,14 +396,14 @@ namespace {
         const auto out_dir = root.path / "output";
         std::error_code ec;
         fs::create_directories(data_dir, ec);
-        const std::string data_utf8 = lfs::core::path_to_utf8(data_dir);
-        const std::string out_utf8 = lfs::core::path_to_utf8(out_dir);
+        const std::string data_utf8 = geosun::splat::core::path_to_utf8(data_dir);
+        const std::string out_utf8 = geosun::splat::core::path_to_utf8(out_dir);
 
         auto expect_rejected = [&](const std::vector<const char*>& extra, const char* label) {
             std::vector<const char*> argv = {
                 "GeosunSplat.exe", "--headless", "-d", data_utf8.c_str(), "-o", out_utf8.c_str()};
             argv.insert(argv.end(), extra.begin(), extra.end());
-            auto res = lfs::app::parse_cli(static_cast<int>(argv.size()), argv.data(), true);
+            auto res = geosun::splat::app::parse_cli(static_cast<int>(argv.size()), argv.data(), true);
             EXPECT_FALSE(res.has_value()) << "Expected CLI rejection for: " << label;
         };
 
@@ -422,7 +422,7 @@ namespace {
         expect_rejected({"--gut"}, "--gut");
 
         // Serialized optimization defaults must not expose removed training/export fields.
-        const auto json = lfs::core::param::OptimizationParameters::mrnf_defaults().to_json();
+        const auto json = geosun::splat::core::param::OptimizationParameters::mrnf_defaults().to_json();
         for (const char* key : {"sh_degree", "sh_degree_interval", "sh_rest_reg", "export_sh_degree",
                                 "gut", "bg_modulation", "colors_only", "undistort",
                                 "eval_green_infill", "depth_auto_generate"}) {
@@ -434,7 +434,7 @@ namespace {
             const char* argv[] = {
                 "GeosunSplat.exe", "--headless", "-d", data_utf8.c_str(), "-o", out_utf8.c_str(),
                 "--iter", "1000", "--max-cap", "500000", "-r", "2"};
-            auto res = lfs::app::parse_cli(12, argv, true);
+            auto res = geosun::splat::app::parse_cli(12, argv, true);
             ASSERT_TRUE(res.has_value()) << res.error();
             ASSERT_TRUE(res->params != nullptr);
             EXPECT_EQ(res->params->optimization.iterations, 1000u);

@@ -15,7 +15,7 @@
 #include <limits>
 #include <memory>
 
-namespace lfs::training::sh_value {
+namespace geosun::splat::training::sh_value {
     class ShNMutationBatch;
 }
 
@@ -73,37 +73,37 @@ class MRNFStrategyTest_DeadGhostPruningRecyclesMatureLowOpacityRegardlessOfRende
 class Phase1PhotometricTest_MrnfCameraFreeSpaceEnvelope_Test;
 class Phase1PhotometricTest_MrnfCameraFreeSpaceEnvelopeTightSpotDoesNotCrushWideCorridor_Test;
 
-namespace lfs::training {
+namespace geosun::splat::training {
 
     inline constexpr float kFarMaskOrbits = 2.0f;
 
     // Child rows of one split chunk in parent order: the reused free slots, then the appended rows.
-    lfs::core::Tensor split_child_rows(const lfs::core::Tensor& reused_rows, size_t first_appended_row, size_t appended);
+    geosun::splat::core::Tensor split_child_rows(const geosun::splat::core::Tensor& reused_rows, size_t first_appended_row, size_t appended);
 
     class MRNF : public IStrategy, public ICheckpointStateAdopter {
     public:
         MRNF() = delete;
-        explicit MRNF(lfs::core::SplatData& splat_data);
+        explicit MRNF(geosun::splat::core::SplatData& splat_data);
 
         MRNF(const MRNF&) = delete;
         MRNF& operator=(const MRNF&) = delete;
         MRNF(MRNF&&) = delete;
         MRNF& operator=(MRNF&&) = delete;
 
-        void initialize(const lfs::core::param::OptimizationParameters& optimParams) override;
+        void initialize(const geosun::splat::core::param::OptimizationParameters& optimParams) override;
         void pre_step(int iter, RenderOutput& render_output) override;
         void post_render(int iter, RenderOutput& render_output) override;
         void post_backward(int iter, RenderOutput& render_output) override;
         bool is_refining(int iter) const override;
         void step(int iter) override;
-        [[nodiscard]] lfs::core::Tensor rendered_support_counts() const override { return _rendered_count; }
+        [[nodiscard]] geosun::splat::core::Tensor rendered_support_counts() const override { return _rendered_count; }
 
-        void for_each_gaussian_row(const std::function<void(lfs::core::Tensor&)>& visit) override;
+        void for_each_gaussian_row(const std::function<void(geosun::splat::core::Tensor&)>& visit) override;
 
-        lfs::core::SplatData& get_model() override { return *_splat_data; }
-        const lfs::core::SplatData& get_model() const override { return *_splat_data; }
+        geosun::splat::core::SplatData& get_model() override { return *_splat_data; }
+        const geosun::splat::core::SplatData& get_model() const override { return *_splat_data; }
 
-        void remove_gaussians(const lfs::core::Tensor& mask) override;
+        void remove_gaussians(const geosun::splat::core::Tensor& mask) override;
 
         AdamOptimizer& get_optimizer() override {
             assert(_optimizer);
@@ -125,17 +125,17 @@ namespace lfs::training {
         const char* strategy_type() const override { return "mrnf"; }
 
         void reserve_optimizer_capacity(size_t capacity) override;
-        void set_optimization_params(const lfs::core::param::OptimizationParameters& params) override;
+        void set_optimization_params(const geosun::splat::core::param::OptimizationParameters& params) override;
         void restart_mean_lr() override;
         void set_training_dataset(std::shared_ptr<CameraDataset> views) override;
         std::shared_ptr<CameraDataset> get_training_dataset() const override { return _views; }
-        lfs::core::Tensor edge_score_scratch(int iter) override;
+        geosun::splat::core::Tensor edge_score_scratch(int iter) override;
         void on_edge_score_accumulated(int iter) override;
-        lfs::core::Tensor blend_peak_scratch(int iter) override;
+        geosun::splat::core::Tensor blend_peak_scratch(int iter) override;
         [[nodiscard]] BehindDistrustBuffers behind_distrust_buffers(int iter) override;
         // The shape regularisers act on rendered splats only.
         bool regularize_rendered_only() const override { return true; }
-        [[nodiscard]] const lfs::core::Tensor& camera_free_space_capsules() const override {
+        [[nodiscard]] const geosun::splat::core::Tensor& camera_free_space_capsules() const override {
             return _camera_free_space_capsules;
         }
 
@@ -194,10 +194,10 @@ namespace lfs::training {
         friend class ::Phase1PhotometricTest_MrnfCameraFreeSpaceEnvelope_Test;
         friend class ::Phase1PhotometricTest_MrnfCameraFreeSpaceEnvelopeTightSpotDoesNotCrushWideCorridor_Test;
 
-        void clear_rendered_support(const lfs::core::Tensor& indices);
+        void clear_rendered_support(const geosun::splat::core::Tensor& indices);
         // Frees rows the way refine() prunes them: free mask, deleted mask, zero
         // quaternion (early exit in preprocessing) and fresh optimizer state.
-        void soft_delete_rows(const lfs::core::Tensor& indices);
+        void soft_delete_rows(const geosun::splat::core::Tensor& indices);
 
         // Growth at the cap (mrnf_growth.cpp).
         void fold_step_error(int iter);
@@ -209,13 +209,13 @@ namespace lfs::training {
         [[nodiscard]] size_t exchange_quota(int iter, size_t active, size_t freed) const;
         void update_exchange_importance();
         [[nodiscard]] float exchange_view_floor() const;
-        [[nodiscard]] lfs::core::Tensor select_exchange_victims(
+        [[nodiscard]] geosun::splat::core::Tensor select_exchange_victims(
             size_t count,
-            const lfs::core::Tensor& excluded = {});
+            const geosun::splat::core::Tensor& excluded = {});
         [[nodiscard]] static float cap_split_axis_scale(bool at_cap);
         // Marks rows filled by growth as newborn: no importance yet and not ranked until a
         // full pass over the training views has scored them.
-        void record_exchange_births(const lfs::core::Tensor& split_parents = {});
+        void record_exchange_births(const geosun::splat::core::Tensor& split_parents = {});
         void reset_exchange_window_outputs();
         void reset_exchange_state();
 
@@ -237,21 +237,21 @@ namespace lfs::training {
         void fold_behind_distrust();
         [[nodiscard]] double peak_half_life_steps() const;
         [[nodiscard]] int min_retire_iter() const;
-        void retire_lowest_reach(int iter, lfs::core::Tensor& prune_mask);
+        void retire_lowest_reach(int iter, geosun::splat::core::Tensor& prune_mask);
         // MRNF_RETIRE_SHARE x live at iter, tapering linearly from first_iter (the first refine at the
         // cap) to 0 at stop; 0 before the cap.
         [[nodiscard]] static size_t retire_count(int iter, int first_iter, int stop, size_t live);
         // Adds the retirees to prune_mask and returns their count.
-        size_t mark_retirees(int iter, lfs::core::Tensor& prune_mask);
-        void update_covered_size_floor(const lfs::core::Tensor& prune_mask);
-        [[nodiscard]] lfs::core::Tensor covered_factor() const;
-        [[nodiscard]] lfs::core::Tensor build_prune_mask(int iter);
+        size_t mark_retirees(int iter, geosun::splat::core::Tensor& prune_mask);
+        void update_covered_size_floor(const geosun::splat::core::Tensor& prune_mask);
+        [[nodiscard]] geosun::splat::core::Tensor covered_factor() const;
+        [[nodiscard]] geosun::splat::core::Tensor build_prune_mask(int iter);
         void prune_at_step(int iter, bool flush_peaks);
 
         void refine(int iter);
         struct GrowthResult {
-            lfs::core::Tensor split_indices;
-            lfs::core::Tensor exchange_victim_indices;
+            geosun::splat::core::Tensor split_indices;
+            geosun::splat::core::Tensor exchange_victim_indices;
             int replacement_count = 0;
             int growth_count = 0;
             size_t exchange_victims = 0;
@@ -260,19 +260,19 @@ namespace lfs::training {
         GrowthResult grow_and_split(
             int iter,
             int pruned_count,
-            lfs::core::Tensor refine_candidates = {},
+            geosun::splat::core::Tensor refine_candidates = {},
             size_t exchange_quota = 0);
         // Splits the given parents and places their children (free slots first,
         // then appended rows) in chunks of at most chunk_rows children.
         // Returns {children placed in free slots, children appended}. split_at_cap selects the split at
         // the cap (cap_split_axis_scale).
-        std::pair<size_t, size_t> split_parents_into_children(const lfs::core::Tensor& split_indices,
+        std::pair<size_t, size_t> split_parents_into_children(const geosun::splat::core::Tensor& split_indices,
                                                               size_t chunk_rows, bool split_at_cap = false);
         [[nodiscard]] bool screen_share_shrink_active(int iter) const;
-        [[nodiscard]] lfs::core::Tensor compute_refine_candidates() const;
+        [[nodiscard]] geosun::splat::core::Tensor compute_refine_candidates() const;
         void apply_decay(int iter);
         void inject_noise(int iter);
-        void compact_splats(const lfs::core::Tensor& keep_mask);
+        void compact_splats(const geosun::splat::core::Tensor& keep_mask);
         void compute_bounds();
         void sync_mean_learning_rate();
         void apply_late_lr_anneal(int iter);
@@ -280,7 +280,7 @@ namespace lfs::training {
         void enforce_max_cap();
         void refresh_decay_schedule_from_current_state();
         void reset_edge_accumulator();
-        [[nodiscard]] lfs::core::Tensor visibility_accumulator() const;
+        [[nodiscard]] geosun::splat::core::Tensor visibility_accumulator() const;
         void refresh_camera_hull();
         void build_camera_free_space_envelope();
         void refresh_far_field_mask(size_t n);
@@ -292,92 +292,92 @@ namespace lfs::training {
         void ensure_ray_depth_rows(size_t n);
         [[nodiscard]] size_t densification_row_count() const;
         // Gumbel top-k picks split between the crop box ROI and the rest by the growth share.
-        [[nodiscard]] lfs::core::Tensor sample_with_roi_share(
-            const lfs::core::Tensor& weights,
+        [[nodiscard]] geosun::splat::core::Tensor sample_with_roi_share(
+            const geosun::splat::core::Tensor& weights,
             int k,
             uint64_t seed);
-        [[nodiscard]] lfs::core::Tensor sample_gumbel_topk(
-            const lfs::core::Tensor& weights,
+        [[nodiscard]] geosun::splat::core::Tensor sample_gumbel_topk(
+            const geosun::splat::core::Tensor& weights,
             int k,
             uint64_t seed);
         size_t append_child_rows(
-            const lfs::core::Tensor& child_means,
-            const lfs::core::Tensor& child_rotations,
-            const lfs::core::Tensor& child_log_scales,
-            const lfs::core::Tensor& child_sh0,
-            const lfs::core::Tensor& child_shN,
-            const lfs::core::Tensor& child_raw_opacities,
+            const geosun::splat::core::Tensor& child_means,
+            const geosun::splat::core::Tensor& child_rotations,
+            const geosun::splat::core::Tensor& child_log_scales,
+            const geosun::splat::core::Tensor& child_sh0,
+            const geosun::splat::core::Tensor& child_shN,
+            const geosun::splat::core::Tensor& child_raw_opacities,
             size_t append_start,
             size_t K,
-            lfs::training::sh_value::ShNMutationBatch* shn_batch = nullptr,
-            const lfs::core::Tensor* child_sb = nullptr);
+            geosun::splat::training::sh_value::ShNMutationBatch* shn_batch = nullptr,
+            const geosun::splat::core::Tensor* child_sb = nullptr);
         void publish_vram_attribution() noexcept;
         size_t active_count() const;
         size_t free_count() const;
-        [[nodiscard]] lfs::core::Tensor get_active_indices() const;
-        void mark_as_free(const lfs::core::Tensor& indices);
+        [[nodiscard]] geosun::splat::core::Tensor get_active_indices() const;
+        void mark_as_free(const geosun::splat::core::Tensor& indices);
         // Writes child shN linear rows directly into resident swizzled splat_data.shN().
-        std::pair<lfs::core::Tensor, int64_t> fill_free_slots_with_data(
-            const lfs::core::Tensor& positions,
-            const lfs::core::Tensor& rotations,
-            const lfs::core::Tensor& scales,
-            const lfs::core::Tensor& sh0,
-            const lfs::core::Tensor& shN,
-            const lfs::core::Tensor& opacities,
+        std::pair<geosun::splat::core::Tensor, int64_t> fill_free_slots_with_data(
+            const geosun::splat::core::Tensor& positions,
+            const geosun::splat::core::Tensor& rotations,
+            const geosun::splat::core::Tensor& scales,
+            const geosun::splat::core::Tensor& sh0,
+            const geosun::splat::core::Tensor& shN,
+            const geosun::splat::core::Tensor& opacities,
             int64_t count,
-            lfs::training::sh_value::ShNMutationBatch* shn_batch = nullptr,
-            const lfs::core::Tensor* sb_params = nullptr);
+            geosun::splat::training::sh_value::ShNMutationBatch* shn_batch = nullptr,
+            const geosun::splat::core::Tensor* sb_params = nullptr);
         [[nodiscard]] mrnf_strategy::EdgeGuidance edge_guidance();
 
         std::unique_ptr<AdamOptimizer> _optimizer;
         std::unique_ptr<ExponentialLR> _scheduler;
-        lfs::core::SplatData* _splat_data = nullptr;
-        std::unique_ptr<const lfs::core::param::OptimizationParameters> _params;
+        geosun::splat::core::SplatData* _splat_data = nullptr;
+        std::unique_ptr<const geosun::splat::core::param::OptimizationParameters> _params;
 
         std::shared_ptr<CameraDataset> _views;
 
-        lfs::core::Tensor _rendered_count;
+        geosun::splat::core::Tensor _rendered_count;
         // Window error per splat: the compressed sum over views, the view mean from the start of refine().
-        lfs::core::Tensor _refine_weight_max;
-        lfs::core::Tensor _precomputed_edge_scores;
+        geosun::splat::core::Tensor _refine_weight_max;
+        geosun::splat::core::Tensor _precomputed_edge_scores;
         bool _edge_precompute_valid = false;
-        lfs::core::Tensor _edge_score_sum;
-        lfs::core::Tensor _edge_view_counts;
-        lfs::core::Tensor _edge_view_scores;
+        geosun::splat::core::Tensor _edge_score_sum;
+        geosun::splat::core::Tensor _edge_view_counts;
+        geosun::splat::core::Tensor _edge_view_scores;
         int _edge_sample_count = 0;
         bool _edge_view_scores_clean = false;
-        lfs::core::Tensor _far_field_mask;
-        lfs::core::Tensor _camera_free_space_capsules; // [K, 8]: (ax, ay, az, r_sq, bx, by, bz, 0)
+        geosun::splat::core::Tensor _far_field_mask;
+        geosun::splat::core::Tensor _camera_free_space_capsules; // [K, 8]: (ax, ay, az, r_sq, bx, by, bz, 0)
         // [N, ray_depth::kStateStride] ray-depth rows; transient (fresh after a resume).
-        lfs::core::Tensor _ray_depth_state;
+        geosun::splat::core::Tensor _ray_depth_state;
         float _cam_centroid[3] = {0.0f, 0.0f, 0.0f};
         float _orbit_radius = 0.0f;
         bool _camera_hull_valid = false;
-        lfs::core::Tensor _free_mask;
+        geosun::splat::core::Tensor _free_mask;
         bool _topology_frozen = false;
 
         // Growth exchange state; transient (rebuilt after a resume).
-        lfs::core::Tensor _exchange_importance_sum;     // [N] faded summed blend weight over about one pass
-        lfs::core::Tensor _exchange_birth;              // [N] window in which the row was last filled
-        lfs::core::Tensor _exchange_view_count;         // [N] faded count of covering views
-        lfs::core::Tensor _exchange_window_views;       // [N] window count of covering views
-        lfs::core::Tensor _exchange_free_before_growth; // free slots right before growth
+        geosun::splat::core::Tensor _exchange_importance_sum;     // [N] faded summed blend weight over about one pass
+        geosun::splat::core::Tensor _exchange_birth;              // [N] window in which the row was last filled
+        geosun::splat::core::Tensor _exchange_view_count;         // [N] faded count of covering views
+        geosun::splat::core::Tensor _exchange_window_views;       // [N] window count of covering views
+        geosun::splat::core::Tensor _exchange_free_before_growth; // free slots right before growth
         int _exchange_windows = 0;                      // windows in the current importance memory
 
         // Peak rows of the retire quota and keep covered; transient (fresh after a resume).
-        lfs::core::Tensor _blend_peak;                                          // [N] running peak blend weight (scaled by _blend_peak_scale)
-        lfs::core::Tensor _step_blend_peak;                                     // [N] largest blend weight of this step (backward)
-        lfs::core::Tensor _renders;                                             // [N] steps rendered since birth
-        lfs::core::Tensor _behind_distrust;                                     // [N] multi-view behind-only ghost confidence in [0, 1]
-        lfs::core::Tensor _behind_front_ema;                                    // [N] EMA of per-view front blend mass (<= bk_lim)
-        lfs::core::Tensor _behind_back_ema;                                     // [N] EMA of per-view behind blend mass (> bk_lim)
-        lfs::core::Tensor _behind_obs_ema;                                      // [N] observation maturity in [0, 1]
-        lfs::core::Tensor _behind_front_confirm;                                // [N] depth-consistent unoccluded front-surface confirmation
-        lfs::core::Tensor _step_behind_front;                                   // [N] per-step front blend mass scratch
-        lfs::core::Tensor _step_behind_back;                                    // [N] per-step behind blend mass scratch
-        lfs::core::Tensor _step_behind_confirm;                                 // [N] per-step depth-consistent front confirmation scratch
+        geosun::splat::core::Tensor _blend_peak;                                          // [N] running peak blend weight (scaled by _blend_peak_scale)
+        geosun::splat::core::Tensor _step_blend_peak;                                     // [N] largest blend weight of this step (backward)
+        geosun::splat::core::Tensor _renders;                                             // [N] steps rendered since birth
+        geosun::splat::core::Tensor _behind_distrust;                                     // [N] multi-view behind-only ghost confidence in [0, 1]
+        geosun::splat::core::Tensor _behind_front_ema;                                    // [N] EMA of per-view front blend mass (<= bk_lim)
+        geosun::splat::core::Tensor _behind_back_ema;                                     // [N] EMA of per-view behind blend mass (> bk_lim)
+        geosun::splat::core::Tensor _behind_obs_ema;                                      // [N] observation maturity in [0, 1]
+        geosun::splat::core::Tensor _behind_front_confirm;                                // [N] depth-consistent unoccluded front-surface confirmation
+        geosun::splat::core::Tensor _step_behind_front;                                   // [N] per-step front blend mass scratch
+        geosun::splat::core::Tensor _step_behind_back;                                    // [N] per-step behind blend mass scratch
+        geosun::splat::core::Tensor _step_behind_confirm;                                 // [N] per-step depth-consistent front confirmation scratch
         double _blend_peak_scale = 1.0;                                         // deferred global decay factor applied on flush
-        lfs::core::Tensor _step_vis_gids;                                       // [nnz] sorted unique visible splat ids of current step
+        geosun::splat::core::Tensor _step_vis_gids;                                       // [nnz] sorted unique visible splat ids of current step
         size_t _step_vis_gids_model_size = 0;
         bool _has_step_vis_gids = false;
         int _retire_first_iter = -1;                                            // first refine at the cap
@@ -386,7 +386,7 @@ namespace lfs::training {
         float _covered_log_size_floor = std::numeric_limits<float>::infinity(); // log of the keep-covered size floor
 
         DensifyNScratch _densify_n_scratch;
-        lfs::core::Tensor _refine_counts_dev;
+        geosun::splat::core::Tensor _refine_counts_dev;
 
         std::size_t _strategy_required_peak_bytes = 0;
         std::size_t _strategy_allocated_peak_bytes = 0;
@@ -402,12 +402,12 @@ namespace lfs::training {
         bool _median_splat_extent_valid = false;
 
         // need (optional, [n]) multiplies the weights: need-guided refill.
-        [[nodiscard]] lfs::core::Tensor build_replace_parent_weights(
+        [[nodiscard]] geosun::splat::core::Tensor build_replace_parent_weights(
             size_t n,
-            const lfs::core::Tensor& active_mask,
-            const lfs::core::Tensor& trainable_mask,
+            const geosun::splat::core::Tensor& active_mask,
+            const geosun::splat::core::Tensor& trainable_mask,
             const mrnf_strategy::EdgeGuidance& edge_guidance,
-            const lfs::core::Tensor& need = {}) const;
+            const geosun::splat::core::Tensor& need = {}) const;
 
         // Grow MRNF bookkeeping after parameter preflight and before any
         // parameter append. This is intentionally grow-only: refine resets
@@ -422,4 +422,4 @@ namespace lfs::training {
         double _scale_lr_gamma = 1.0;
     };
 
-} // namespace lfs::training
+} // namespace geosun::splat::training

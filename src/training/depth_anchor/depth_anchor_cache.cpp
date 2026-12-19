@@ -26,7 +26,7 @@
 #include <string>
 #include <thread>
 
-namespace lfs::training {
+namespace geosun::splat::training {
     namespace {
 
         constexpr int kSchemaVersion = 3;
@@ -92,38 +92,38 @@ namespace lfs::training {
 
     } // namespace
 
-    kernels::DepthCameraProjection photograph_projection(const lfs::core::Camera& cam) {
+    kernels::DepthCameraProjection photograph_projection(const geosun::splat::core::Camera& cam) {
         kernels::DepthCameraProjection p;
         p.model = static_cast<int>(cam.camera_model_type());
-        auto copy = [](const lfs::core::Tensor& tensor, float* out, size_t count) {
+        auto copy = [](const geosun::splat::core::Tensor& tensor, float* out, size_t count) {
             if (!tensor.is_valid() || !tensor.numel())
                 return;
             const auto host = tensor.cpu().contiguous();
             std::copy_n(host.ptr<float>(), std::min(count, host.numel()), out);
         };
         copy(cam.radial_distortion(), p.radial, 6);
-        if (cam.camera_model_type() == lfs::core::CameraModelType::THIN_PRISM_FISHEYE)
+        if (cam.camera_model_type() == geosun::splat::core::CameraModelType::THIN_PRISM_FISHEYE)
             copy(cam.tangential_distortion(), p.thin_prism, 4);
         else
             copy(cam.tangential_distortion(), p.tangential, 2);
         return p;
     }
 
-    kernels::DepthCameraProjection depth_camera_projection(const lfs::core::Camera& cam,
+    kernels::DepthCameraProjection depth_camera_projection(const geosun::splat::core::Camera& cam,
                                                            const bool prior_is_ray_distance) {
         if (cam.is_undistort_prepared())
             return {.pinhole_ray_distance = is_view(cam.undistort_params()) || prior_is_ray_distance};
         auto p = photograph_projection(cam);
-        if (prior_is_ray_distance && cam.camera_model_type() == lfs::core::CameraModelType::PINHOLE)
+        if (prior_is_ray_distance && cam.camera_model_type() == geosun::splat::core::CameraModelType::PINHOLE)
             p.pinhole_ray_distance = true;
         return p;
     }
 
     std::optional<kernels::DepthRayGrid> depth_prior_ray_grid(
-        const lfs::core::Camera& cam, const int tile_x, const int tile_y, const bool prior_is_ray_distance) {
+        const geosun::splat::core::Camera& cam, const int tile_x, const int tile_y, const bool prior_is_ray_distance) {
         const bool derived_view = cam.is_undistort_prepared() && is_view(cam.undistort_params());
         const bool is_pinhole = cam.is_undistort_prepared() ||
-                                cam.camera_model_type() == lfs::core::CameraModelType::PINHOLE;
+                                cam.camera_model_type() == geosun::splat::core::CameraModelType::PINHOLE;
         if (!derived_view && !(prior_is_ray_distance && is_pinhole))
             return std::nullopt;
         const auto [fx, fy, cx, cy] = cam.get_intrinsics();
@@ -131,8 +131,8 @@ namespace lfs::training {
     }
 
     RawDepthAnchorMap computeRawDepthAnchors(
-        const lfs::core::Tensor& means_in,
-        const std::vector<std::shared_ptr<lfs::core::Camera>>& cameras,
+        const geosun::splat::core::Tensor& means_in,
+        const std::vector<std::shared_ptr<geosun::splat::core::Camera>>& cameras,
         const int resize_factor,
         const int max_width,
         const DepthAnchorProgress& progress,
@@ -142,9 +142,9 @@ namespace lfs::training {
         if (!means_in.is_valid() || means_in.ndim() != 2 || means_in.shape()[0] == 0) {
             return anchors;
         }
-        const auto means = means_in.device() == lfs::core::Device::CUDA
+        const auto means = means_in.device() == geosun::splat::core::Device::CUDA
                                ? means_in
-                               : means_in.to(lfs::core::Device::CUDA);
+                               : means_in.to(geosun::splat::core::Device::CUDA);
         const auto num_points = static_cast<std::size_t>(means.shape()[0]);
 
         // Robust world-space bounds of the anchor cloud: sparse reconstructions
@@ -222,7 +222,7 @@ namespace lfs::training {
                 }
                 queue_cv.notify_all();
 
-                const auto anchor = lfs::training::kernels::fit_depth_anchor_from_samples(job.samples);
+                const auto anchor = geosun::splat::training::kernels::fit_depth_anchor_from_samples(job.samples);
                 if (anchor.disparity.valid || anchor.depth.valid) {
                     std::lock_guard<std::mutex> lock(results_mutex);
                     anchors[job.image_name] = anchor;
@@ -299,15 +299,15 @@ namespace lfs::training {
             // pairs points hidden behind the visible surface with that surface's prior value, which biased
             // every fit toward larger depths.
             const auto& observations = cam->sfm_observations();
-            lfs::core::Tensor observed_points;
+            geosun::splat::core::Tensor observed_points;
             if (!observations.empty()) {
                 std::vector<float> xyz;
                 xyz.reserve(observations.size() * 3);
                 for (const auto& observation : observations) {
                     xyz.insert(xyz.end(), {observation.x, observation.y, observation.z});
                 }
-                observed_points = lfs::core::Tensor::from_vector(
-                    xyz, lfs::core::TensorShape({observations.size(), std::size_t{3}}), lfs::core::Device::CUDA);
+                observed_points = geosun::splat::core::Tensor::from_vector(
+                    xyz, geosun::splat::core::TensorShape({observations.size(), std::size_t{3}}), geosun::splat::core::Device::CUDA);
             }
             const bool use_observations = observed_points.is_valid();
 
@@ -316,7 +316,7 @@ namespace lfs::training {
             prior.ptr<float>();
             cudaDeviceSynchronize();
 
-            auto samples = lfs::training::kernels::collect_depth_anchor_samples(
+            auto samples = geosun::splat::training::kernels::collect_depth_anchor_samples(
                 use_observations ? observed_points.ptr<float>() : means.ptr<float>(),
                 use_observations ? observations.size() : num_points,
                 cam->world_view_transform_ptr(),
@@ -348,7 +348,7 @@ namespace lfs::training {
         return anchors;
     }
 
-    std::uint64_t computeAnchorSeedFingerprint(const lfs::core::Tensor& means) {
+    std::uint64_t computeAnchorSeedFingerprint(const geosun::splat::core::Tensor& means) {
         std::uint64_t hash = 0xcbf29ce484222325ull;
         // These domain values are part of depth_anchor_seed_v1, frozen at
         // the legacy sidecar values. Sidecar schema changes must not change them.
@@ -368,13 +368,13 @@ namespace lfs::training {
 
     DepthAnchorFingerprint computeAnchorFingerprint(
         std::uint64_t hash,
-        const std::vector<std::shared_ptr<lfs::core::Camera>>& cameras,
+        const std::vector<std::shared_ptr<geosun::splat::core::Camera>>& cameras,
         const DepthAnchorProgress& progress,
         const bool prior_is_ray_distance) {
         DepthAnchorFingerprint fingerprint;
         fingerprint.version = kSchemaVersion;
 
-        std::vector<const lfs::core::Camera*> depth_cameras;
+        std::vector<const geosun::splat::core::Camera*> depth_cameras;
         depth_cameras.reserve(cameras.size());
         for (const auto& cam : cameras) {
             if (cam && cam->has_depth()) {
@@ -382,7 +382,7 @@ namespace lfs::training {
             }
         }
         std::sort(depth_cameras.begin(), depth_cameras.end(),
-                  [](const lfs::core::Camera* a, const lfs::core::Camera* b) {
+                  [](const geosun::splat::core::Camera* a, const geosun::splat::core::Camera* b) {
                       return a->image_name() < b->image_name();
                   });
 
@@ -432,20 +432,20 @@ namespace lfs::training {
             }
 
             std::error_code ec;
-            const auto size = lfs::core::native_fs::file_size(cam->depth_path(), ec);
+            const auto size = geosun::splat::core::native_fs::file_size(cam->depth_path(), ec);
             hash_scalar(hash, ec ? std::uint64_t{0} : static_cast<std::uint64_t>(size));
             ec.clear();
-            const auto mtime = lfs::core::native_fs::last_write_time(cam->depth_path(), ec);
+            const auto mtime = geosun::splat::core::native_fs::last_write_time(cam->depth_path(), ec);
             const long long ticks = ec ? 0 : static_cast<long long>(mtime.time_since_epoch().count());
             hash_scalar(hash, ticks);
 
-            std::ifstream depth(lfs::core::native_fs::native_path(cam->depth_path()), std::ios::binary);
+            std::ifstream depth(geosun::splat::core::native_fs::native_path(cam->depth_path()), std::ios::binary);
             std::array<char, 64 * 1024> buffer;
             while (depth.read(buffer.data(), buffer.size()) || depth.gcount() > 0) {
                 hash_bytes(hash, buffer.data(), static_cast<std::size_t>(depth.gcount()));
             }
             if (!depth.eof() || depth.bad()) {
-                LOG_WARN("Depth anchors: unable to read {}", lfs::core::path_to_utf8(cam->depth_path()));
+                LOG_WARN("Depth anchors: unable to read {}", geosun::splat::core::path_to_utf8(cam->depth_path()));
                 // An incomplete fingerprint must neither reuse nor publish a cache.
                 return {};
             }
@@ -456,7 +456,7 @@ namespace lfs::training {
     }
 
     std::filesystem::path depthAnchorSidecarPath(
-        const std::vector<std::shared_ptr<lfs::core::Camera>>& cameras) {
+        const std::vector<std::shared_ptr<geosun::splat::core::Camera>>& cameras) {
         for (const auto& cam : cameras) {
             if (cam && cam->has_depth()) {
                 return cam->depth_path().parent_path() / "depth_anchors.json";
@@ -483,12 +483,12 @@ namespace lfs::training {
         root["anchors"] = std::move(entries);
         const std::string text = root.dump(2);
 
-        if (!lfs::io::ensure_output_parent_directory(path)) {
+        if (!geosun::splat::io::ensure_output_parent_directory(path)) {
             return false;
         }
-        lfs::io::ScopedAtomicOutputFile output(path);
+        geosun::splat::io::ScopedAtomicOutputFile output(path);
         {
-            std::ofstream file(lfs::core::native_fs::native_path(output.temp_path()), std::ios::binary | std::ios::trunc);
+            std::ofstream file(geosun::splat::core::native_fs::native_path(output.temp_path()), std::ios::binary | std::ios::trunc);
             if (!file) {
                 return false;
             }
@@ -506,12 +506,12 @@ namespace lfs::training {
         if (expected.version != kSchemaVersion)
             return std::unexpected("failed to fingerprint the depth inputs");
         std::error_code ec;
-        const bool exists = !path.empty() && lfs::core::native_fs::exists(path, ec);
+        const bool exists = !path.empty() && geosun::splat::core::native_fs::exists(path, ec);
         if (ec)
             return std::unexpected("failed to inspect the sidecar");
         if (!exists)
             return std::unexpected("no sidecar found");
-        std::ifstream file(lfs::core::native_fs::native_path(path), std::ios::binary);
+        std::ifstream file(geosun::splat::core::native_fs::native_path(path), std::ios::binary);
         if (!file)
             return std::unexpected("failed to open the sidecar");
         try {
@@ -535,9 +535,9 @@ namespace lfs::training {
         }
     }
 
-} // namespace lfs::training
+} // namespace geosun::splat::training
 
-namespace lfs::preprocessing {
+namespace geosun::splat::preprocessing {
     LensCamera make_lens_camera(const core::Camera& photograph) {
         const auto projection = training::photograph_projection(photograph);
         // Prepared cameras expose the destination grid, while maps still use the photograph's grid.
@@ -548,4 +548,4 @@ namespace lfs::preprocessing {
         return {projection, photograph.focal_x(), photograph.focal_y(), photograph.center_x(), photograph.center_y(),
                 photograph.camera_width(), photograph.camera_height()};
     }
-} // namespace lfs::preprocessing
+} // namespace geosun::splat::preprocessing

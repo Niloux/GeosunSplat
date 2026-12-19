@@ -12,7 +12,7 @@
 #include <string>
 #include <vector>
 
-namespace lfs::core {
+namespace geosun::splat::core {
 
 #ifdef _WIN32
     using ExportNativeHandle = void*;
@@ -131,4 +131,4 @@ namespace lfs::core {
     [[nodiscard]] LFS_CORE_API std::expected<bool, std::string>
     shrinkExportableDeviceBlock(const std::shared_ptr<ExportableBlock>& block, std::size_t new_size);
 
-} // namespace lfs::core
+} // namespace geosun::splat::core

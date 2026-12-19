@@ -73,14 +73,14 @@
 #include <immintrin.h>
 #endif
 
-namespace lfs::io {
+namespace geosun::splat::io {
 
-    // Import types from lfs::core for convenience
-    using lfs::core::DataType;
-    using lfs::core::Device;
-    using lfs::core::SplatData;
-    using lfs::core::Tensor;
-    using lfs::core::TensorShape;
+    // Import types from geosun::splat::core for convenience
+    using geosun::splat::core::DataType;
+    using geosun::splat::core::Device;
+    using geosun::splat::core::SplatData;
+    using geosun::splat::core::Tensor;
+    using geosun::splat::core::TensorShape;
 
     namespace ply_constants {
         constexpr int MAX_DC_COMPONENTS = 48;
@@ -133,7 +133,7 @@ namespace lfs::io {
         Tensor pageable_host_copy(const Tensor& input) {
             LFS_ASSERT_MSG(input.is_valid(), "PLY pageable host copy requires a valid tensor");
             if (input.device() == Device::CPU && input.is_contiguous() &&
-                !lfs::core::PinnedMemoryAllocator::instance().is_cuda_host_allocation(
+                !geosun::splat::core::PinnedMemoryAllocator::instance().is_cuda_host_allocation(
                     input.data_ptr())) {
                 return input;
             }
@@ -148,14 +148,14 @@ namespace lfs::io {
 
             {
                 LOG_TIMER_DEBUG("PLY export: prefault");
-                lfs::core::prefault_pageable_host_memory(result.data_ptr(), result.bytes());
+                geosun::splat::core::prefault_pageable_host_memory(result.data_ptr(), result.bytes());
             }
 
             if (source.device() == Device::CPU) {
                 if (source.is_contiguous()) {
                     std::memcpy(result.data_ptr(), source.data_ptr(), source.bytes());
                 } else {
-                    const size_t element_bytes = lfs::core::dtype_size(source.dtype());
+                    const size_t element_bytes = geosun::splat::core::dtype_size(source.dtype());
                     const auto shape = source.shape().dims();
                     const auto strides = source.strides();
                     const size_t elements = source.numel();
@@ -182,7 +182,7 @@ namespace lfs::io {
                 return result;
             }
 
-            const cudaStream_t transfer_stream = lfs::core::prepare_inputs_for_stream({&source});
+            const cudaStream_t transfer_stream = geosun::splat::core::prepare_inputs_for_stream({&source});
             LFS_CUDA_CHECK_MSG_STREAM(
                 cudaMemcpyAsync(result.data_ptr(), source.data_ptr(), source.bytes(),
                                 cudaMemcpyDeviceToHost, transfer_stream),
@@ -206,13 +206,13 @@ namespace lfs::io {
                 {rows, bands * channels}, source.dtype());
             {
                 LOG_TIMER_DEBUG("PLY export: prefault");
-                lfs::core::prefault_pageable_host_memory(result.data_ptr(), result.bytes());
+                geosun::splat::core::prefault_pageable_host_memory(result.data_ptr(), result.bytes());
             }
 
-            const size_t row_bytes = bands * channels * lfs::core::dtype_size(source.dtype());
+            const size_t row_bytes = bands * channels * geosun::splat::core::dtype_size(source.dtype());
             const auto* src = static_cast<const std::byte*>(source.data_ptr());
             auto* dst = static_cast<std::byte*>(result.data_ptr());
-            const size_t element_bytes = lfs::core::dtype_size(source.dtype());
+            const size_t element_bytes = geosun::splat::core::dtype_size(source.dtype());
             tbb::parallel_for(
                 tbb::blocked_range<size_t>(0, rows, 1024),
                 [&](const tbb::blocked_range<size_t>& range) {
@@ -282,7 +282,7 @@ namespace lfs::io {
             const std::filesystem::path& filepath,
             Visitor&& visitor) {
             std::ifstream file;
-            if (!lfs::core::open_file_for_read(filepath, std::ios::binary, file))
+            if (!geosun::splat::core::open_file_for_read(filepath, std::ios::binary, file))
                 return false;
 
             std::vector<char> buffer(ply_constants::MAX_HEADER_BYTES + 1);
@@ -349,21 +349,21 @@ namespace lfs::io {
             return true;
         }
 
-        // Builds and throws a typed lfs::Exception for one PLY load detection
+        // Builds and throws a typed geosun::splat::Exception for one PLY load detection
         // site. `site` defaults to the call site via source_location semantics —
         // do not pass it explicitly at ordinary call sites. No `path` field here
         // by design: load_ply/load_ply_point_cloud attach `path` exactly once,
         // at their own single outer catch, via Error::with_context — inner
         // helpers below this point never see the filesystem path.
         [[noreturn]] void throw_ply_error(
-            const lfs::ErrorCode code,
+            const geosun::splat::ErrorCode code,
             std::string detail,
-            lfs::SmallFields fields = {},
-            std::optional<lfs::NativeError> native = std::nullopt,
-            const lfs::core::SourceSite site = LFS_SOURCE_SITE_CURRENT()) {
-            throw lfs::Exception(lfs::make_error(lfs::ErrorInit{
+            geosun::splat::SmallFields fields = {},
+            std::optional<geosun::splat::NativeError> native = std::nullopt,
+            const geosun::splat::core::SourceSite site = LFS_SOURCE_SITE_CURRENT()) {
+            throw geosun::splat::Exception(geosun::splat::make_error(geosun::splat::ErrorInit{
                 .code = code,
-                .domain = lfs::ErrorDomain::IO,
+                .domain = geosun::splat::ErrorDomain::IO,
                 .detail = std::move(detail),
                 .detection = site,
                 .fields = std::move(fields),
@@ -513,7 +513,7 @@ namespace lfs::io {
         }
 
         [[nodiscard]] bool map(const std::filesystem::path& filepath) {
-            file_handle = CreateFileW(lfs::core::native_fs::native_path(filepath).c_str(), GENERIC_READ, FILE_SHARE_READ,
+            file_handle = CreateFileW(geosun::splat::core::native_fs::native_path(filepath).c_str(), GENERIC_READ, FILE_SHARE_READ,
                                       nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
             if (file_handle == INVALID_HANDLE_VALUE) {
                 return false;
@@ -612,16 +612,16 @@ namespace lfs::io {
         // Check for PLY magic with both Unix and Windows line endings
         if (file_size < ply_constants::PLY_MIN_SIZE) {
             throw_ply_error(
-                lfs::ErrorCode::DataLoss,
+                geosun::splat::ErrorCode::DataLoss,
                 "File too small to be valid PLY",
-                lfs::SmallFields{}.add("available_bytes", static_cast<std::int64_t>(file_size)));
+                geosun::splat::SmallFields{}.add("available_bytes", static_cast<std::int64_t>(file_size)));
         }
 
         bool has_crlf = false;
         if (std::strncmp(data, "ply\r\n", 5) == 0) {
             has_crlf = true;
         } else if (std::strncmp(data, "ply\n", 4) != 0) {
-            throw_ply_error(lfs::ErrorCode::InvalidArgument,
+            throw_ply_error(geosun::splat::ErrorCode::InvalidArgument,
                             "Invalid PLY file - missing PLY header");
         }
 
@@ -676,25 +676,25 @@ namespace lfs::io {
             if (line.starts_with("format ")) {
                 if (has_format) {
                     throw_ply_error(
-                        lfs::ErrorCode::InvalidArgument,
+                        geosun::splat::ErrorCode::InvalidArgument,
                         std::format("PLY header must contain exactly one format line "
                                     "(duplicate_line={}, text='{}')",
                                     lines_parsed, line));
                 }
                 if (line != "format binary_little_endian 1.0") {
                     throw_ply_error(
-                        lfs::ErrorCode::Unsupported,
+                        geosun::splat::ErrorCode::Unsupported,
                         std::format("only PLY format binary_little_endian 1.0 is supported "
                                     "(observed='{}', line={})",
                                     line, lines_parsed),
-                        lfs::SmallFields{}.add("observed_format", std::string(line)));
+                        geosun::splat::SmallFields{}.add("observed_format", std::string(line)));
                 }
                 is_binary = true;
                 has_format = true;
             } else if (line.starts_with("element ")) {
                 if (!has_format) {
                     throw_ply_error(
-                        lfs::ErrorCode::InvalidArgument,
+                        geosun::splat::ErrorCode::InvalidArgument,
                         std::format("PLY format line must precede element declarations "
                                     "(format_seen=false, element_line={}, text='{}')",
                                     lines_parsed, line));
@@ -702,20 +702,20 @@ namespace lfs::io {
                 const std::string_view declaration = trim_ascii_whitespace(line.substr(8));
                 const size_t name_end = declaration.find_first_of(" \t\r");
                 if (name_end == std::string_view::npos)
-                    throw_ply_error(lfs::ErrorCode::InvalidArgument,
+                    throw_ply_error(geosun::splat::ErrorCode::InvalidArgument,
                                     "Malformed PLY element declaration");
                 const std::string_view element_name = declaration.substr(0, name_end);
                 size_t element_count = 0;
                 if (!is_valid_ply_property_name_token(element_name) ||
                     !parse_size_token(declaration.substr(name_end), element_count)) {
-                    throw_ply_error(lfs::ErrorCode::InvalidArgument,
+                    throw_ply_error(geosun::splat::ErrorCode::InvalidArgument,
                                     "Malformed PLY element declaration");
                 }
 
                 if (element_name == ply_constants::VERTEX_ELEMENT) {
                     if (has_vertex_element) {
                         throw_ply_error(
-                            lfs::ErrorCode::InvalidArgument,
+                            geosun::splat::ErrorCode::InvalidArgument,
                             std::format("PLY header must not declare the vertex element more than once "
                                         "(duplicate_line={}, text='{}')",
                                         lines_parsed, line));
@@ -727,10 +727,10 @@ namespace lfs::io {
                 } else {
                     if (!has_vertex_element && element_count != 0) {
                         throw_ply_error(
-                            lfs::ErrorCode::InvalidArgument,
+                            geosun::splat::ErrorCode::InvalidArgument,
                             std::format("PLY element '{}' with {} rows appears before vertex data",
                                         element_name, element_count),
-                            lfs::SmallFields{}
+                            geosun::splat::SmallFields{}
                                 .add("element", std::string(element_name))
                                 .add("element_count", static_cast<std::int64_t>(element_count)));
                     }
@@ -740,13 +740,13 @@ namespace lfs::io {
                 std::string_view property_line(line_start + 9, line_len - 9);
                 property_line = trim_ascii_whitespace(property_line);
                 if (property_line.starts_with("list ")) {
-                    throw_ply_error(lfs::ErrorCode::Unsupported,
+                    throw_ply_error(geosun::splat::ErrorCode::Unsupported,
                                     "PLY vertex list properties are not supported");
                 }
 
                 const size_t type_end = property_line.find_first_of(" \t\r");
                 if (type_end == std::string_view::npos) {
-                    throw_ply_error(lfs::ErrorCode::InvalidArgument,
+                    throw_ply_error(geosun::splat::ErrorCode::InvalidArgument,
                                     "Malformed PLY property line");
                 }
 
@@ -756,7 +756,7 @@ namespace lfs::io {
                 if (name_end != std::string_view::npos) {
                     if (!trim_ascii_whitespace(prop_name.substr(name_end)).empty()) {
                         throw_ply_error(
-                            lfs::ErrorCode::InvalidArgument,
+                            geosun::splat::ErrorCode::InvalidArgument,
                             std::format("PLY property declarations must contain exactly a type "
                                         "and name (header_line={}, property_type='{}', "
                                         "property_text='{}', trailing_text='{}')",
@@ -766,32 +766,32 @@ namespace lfs::io {
                     prop_name = prop_name.substr(0, name_end);
                 }
                 if (prop_name.empty()) {
-                    throw_ply_error(lfs::ErrorCode::InvalidArgument,
+                    throw_ply_error(geosun::splat::ErrorCode::InvalidArgument,
                                     "Malformed PLY property line");
                 }
                 if (!is_valid_ply_property_name_token(prop_name)) {
                     throw_ply_error(
-                        lfs::ErrorCode::InvalidArgument,
+                        geosun::splat::ErrorCode::InvalidArgument,
                         std::format("PLY vertex property names must be non-empty tokens "
                                     "(header_line={}, property_type='{}', property_name='{}', "
                                     "property_name_length={})",
                                     lines_parsed, type, prop_name, prop_name.size()),
-                        lfs::SmallFields{}.add("property_name", std::string(prop_name)));
+                        geosun::splat::SmallFields{}.add("property_name", std::string(prop_name)));
                 }
                 if (!vertex_property_names.emplace(prop_name).second) {
                     throw_ply_error(
-                        lfs::ErrorCode::InvalidArgument,
+                        geosun::splat::ErrorCode::InvalidArgument,
                         std::format("Duplicate PLY vertex property '{}'", prop_name),
-                        lfs::SmallFields{}.add("property_name", std::string(prop_name)));
+                        geosun::splat::SmallFields{}.add("property_name", std::string(prop_name)));
                 }
                 ++layout.vertex_property_count;
 
                 size_t property_size = 0;
                 if (!ply_scalar_property_size(type, property_size)) {
                     throw_ply_error(
-                        lfs::ErrorCode::Unsupported,
+                        geosun::splat::ErrorCode::Unsupported,
                         std::format("Unsupported PLY vertex property type '{}'", type),
-                        lfs::SmallFields{}.add("property_type", std::string(type)));
+                        geosun::splat::SmallFields{}.add("property_type", std::string(type)));
                 }
 
                 const bool gaussian_float_property =
@@ -806,9 +806,9 @@ namespace lfs::io {
                     prop_name.starts_with(ply_constants::SB_PREFIX);
                 if (gaussian_float_property && !is_float32_ply_type(type)) {
                     throw_ply_error(
-                        lfs::ErrorCode::InvalidArgument,
+                        geosun::splat::ErrorCode::InvalidArgument,
                         std::format("PLY Gaussian property '{}' must be float32", prop_name),
-                        lfs::SmallFields{}
+                        geosun::splat::SmallFields{}
                             .add("property_name", std::string(prop_name))
                             .add("property_type", std::string(type)));
                 }
@@ -829,9 +829,9 @@ namespace lfs::io {
                         if (!parse_property_index(prop_name, ply_constants::DC_PREFIX,
                                                   ply_constants::MAX_DC_COMPONENTS, idx)) {
                             throw_ply_error(
-                                lfs::ErrorCode::InvalidArgument,
+                                geosun::splat::ErrorCode::InvalidArgument,
                                 std::format("Invalid PLY DC coefficient property '{}'", prop_name),
-                                lfs::SmallFields{}
+                                geosun::splat::SmallFields{}
                                     .add("property_name", std::string(prop_name))
                                     .add("max_exclusive", static_cast<std::int64_t>(
                                                               ply_constants::MAX_DC_COMPONENTS)));
@@ -844,9 +844,9 @@ namespace lfs::io {
                         if (!parse_property_index(prop_name, ply_constants::REST_PREFIX,
                                                   ply_constants::MAX_REST_COMPONENTS, idx)) {
                             throw_ply_error(
-                                lfs::ErrorCode::InvalidArgument,
+                                geosun::splat::ErrorCode::InvalidArgument,
                                 std::format("Invalid PLY higher-order coefficient property '{}'", prop_name),
-                                lfs::SmallFields{}
+                                geosun::splat::SmallFields{}
                                     .add("property_name", std::string(prop_name))
                                     .add("max_exclusive", static_cast<std::int64_t>(
                                                               ply_constants::MAX_REST_COMPONENTS)));
@@ -858,18 +858,18 @@ namespace lfs::io {
                         int idx = 0;
                         if (!parse_property_index(prop_name, ply_constants::SCALE_PREFIX, 3, idx)) {
                             throw_ply_error(
-                                lfs::ErrorCode::InvalidArgument,
+                                geosun::splat::ErrorCode::InvalidArgument,
                                 std::format("Invalid PLY scale property '{}'", prop_name),
-                                lfs::SmallFields{}.add("property_name", std::string(prop_name)));
+                                geosun::splat::SmallFields{}.add("property_name", std::string(prop_name)));
                         }
                         layout.scale_offsets[idx] = layout.vertex_stride;
                     } else if (prop_name.starts_with(ply_constants::ROT_PREFIX)) {
                         int idx = 0;
                         if (!parse_property_index(prop_name, ply_constants::ROT_PREFIX, 4, idx)) {
                             throw_ply_error(
-                                lfs::ErrorCode::InvalidArgument,
+                                geosun::splat::ErrorCode::InvalidArgument,
                                 std::format("Invalid PLY rotation property '{}'", prop_name),
-                                lfs::SmallFields{}.add("property_name", std::string(prop_name)));
+                                geosun::splat::SmallFields{}.add("property_name", std::string(prop_name)));
                         }
                         layout.rot_offsets[idx] = layout.vertex_stride;
                     } else if (prop_name.starts_with(ply_constants::SB_PREFIX)) {
@@ -877,9 +877,9 @@ namespace lfs::io {
                         if (!parse_property_index(prop_name, ply_constants::SB_PREFIX,
                                                   ply_constants::MAX_SB_COMPONENTS, idx)) {
                             throw_ply_error(
-                                lfs::ErrorCode::InvalidArgument,
+                                geosun::splat::ErrorCode::InvalidArgument,
                                 std::format("Invalid PLY Spherical Beta property '{}'", prop_name),
-                                lfs::SmallFields{}
+                                geosun::splat::SmallFields{}
                                     .add("property_name", std::string(prop_name))
                                     .add("max_exclusive", static_cast<std::int64_t>(
                                                               ply_constants::MAX_SB_COMPONENTS)));
@@ -891,13 +891,13 @@ namespace lfs::io {
                 }
 
                 if (property_size > std::numeric_limits<size_t>::max() - layout.vertex_stride) {
-                    throw_ply_error(lfs::ErrorCode::ResourceExhausted,
+                    throw_ply_error(geosun::splat::ErrorCode::ResourceExhausted,
                                     "PLY vertex stride is too large");
                 }
                 layout.vertex_stride += property_size;
             } else if (line == "end_header") {
                 if (!has_format || !is_binary || !has_vertex_element) {
-                    throw_ply_error(lfs::ErrorCode::Unsupported,
+                    throw_ply_error(geosun::splat::ErrorCode::Unsupported,
                                     "Only binary PLY with vertex element supported");
                 }
                 LOG_DEBUG("Header parsed: {} vertices, stride {} bytes, dc {}, rest {}",
@@ -909,19 +909,19 @@ namespace lfs::io {
         if (lines_parsed >= MAX_HEADER_LINES) {
             std::string error_msg = std::format("Header too large - exceeded {} lines", MAX_HEADER_LINES);
             throw_ply_error(
-                lfs::ErrorCode::InvalidArgument,
+                geosun::splat::ErrorCode::InvalidArgument,
                 std::move(error_msg),
-                lfs::SmallFields{}.add("max_lines", static_cast<std::int64_t>(MAX_HEADER_LINES)));
+                geosun::splat::SmallFields{}.add("max_lines", static_cast<std::int64_t>(MAX_HEADER_LINES)));
         }
 
         if (file_size > ply_constants::MAX_HEADER_BYTES) {
             throw_ply_error(
-                lfs::ErrorCode::InvalidArgument,
+                geosun::splat::ErrorCode::InvalidArgument,
                 "PLY header exceeds the 1 MiB byte budget",
-                lfs::SmallFields{}.add(
+                geosun::splat::SmallFields{}.add(
                     "max_bytes", static_cast<std::int64_t>(ply_constants::MAX_HEADER_BYTES)));
         }
-        throw_ply_error(lfs::ErrorCode::InvalidArgument,
+        throw_ply_error(geosun::splat::ErrorCode::InvalidArgument,
                         "No end_header found in PLY file");
     }
 
@@ -979,20 +979,20 @@ namespace lfs::io {
 
     void validate_ply_layout_for_import(const FastPropertyLayout& layout) {
         if (layout.vertex_count == 0) {
-            throw_ply_error(lfs::ErrorCode::InvalidArgument,
+            throw_ply_error(geosun::splat::ErrorCode::InvalidArgument,
                             "PLY contains no vertices");
         }
 
         if (!layout.has_positions()) {
-            throw_ply_error(lfs::ErrorCode::InvalidArgument,
+            throw_ply_error(geosun::splat::ErrorCode::InvalidArgument,
                             "PLY vertex properties must include x, y, and z");
         }
 
         if (layout.has_any_scaling() && !layout.has_scaling()) {
             throw_ply_error(
-                lfs::ErrorCode::InvalidArgument,
+                geosun::splat::ErrorCode::InvalidArgument,
                 "PLY scaling properties must include scale_0, scale_1, and scale_2",
-                lfs::SmallFields{}.add(
+                geosun::splat::SmallFields{}.add(
                     "scale_properties_present",
                     static_cast<std::int64_t>((layout.scale_offsets[0] != SIZE_MAX) +
                                               (layout.scale_offsets[1] != SIZE_MAX) +
@@ -1001,9 +1001,9 @@ namespace lfs::io {
 
         if (layout.has_any_rotation() && !layout.has_rotation()) {
             throw_ply_error(
-                lfs::ErrorCode::InvalidArgument,
+                geosun::splat::ErrorCode::InvalidArgument,
                 "PLY rotation properties must include rot_0, rot_1, rot_2, and rot_3",
-                lfs::SmallFields{}.add(
+                geosun::splat::SmallFields{}.add(
                     "rotation_properties_present",
                     static_cast<std::int64_t>((layout.rot_offsets[0] != SIZE_MAX) +
                                               (layout.rot_offsets[1] != SIZE_MAX) +
@@ -1013,11 +1013,11 @@ namespace lfs::io {
         for (int i = 0; i < layout.dc_count; ++i) {
             if (layout.dc_offsets[i] == SIZE_MAX) {
                 throw_ply_error(
-                    lfs::ErrorCode::InvalidArgument,
+                    geosun::splat::ErrorCode::InvalidArgument,
                     std::format("PLY f_dc coefficient indices must be contiguous from zero "
                                 "(missing_index={}, dc_count={})",
                                 i, layout.dc_count),
-                    lfs::SmallFields{}
+                    geosun::splat::SmallFields{}
                         .add("missing_index", static_cast<std::int64_t>(i))
                         .add("dc_count", static_cast<std::int64_t>(layout.dc_count)));
             }
@@ -1025,11 +1025,11 @@ namespace lfs::io {
         for (int i = 0; i < layout.rest_count; ++i) {
             if (layout.rest_offsets[i] == SIZE_MAX) {
                 throw_ply_error(
-                    lfs::ErrorCode::InvalidArgument,
+                    geosun::splat::ErrorCode::InvalidArgument,
                     std::format("PLY f_rest coefficient indices must be contiguous from zero "
                                 "(missing_index={}, rest_count={})",
                                 i, layout.rest_count),
-                    lfs::SmallFields{}
+                    geosun::splat::SmallFields{}
                         .add("missing_index", static_cast<std::int64_t>(i))
                         .add("rest_count", static_cast<std::int64_t>(layout.rest_count)));
             }
@@ -1037,38 +1037,38 @@ namespace lfs::io {
         for (int i = 0; i < layout.sb_count; ++i) {
             if (layout.sb_offsets[i] == SIZE_MAX) {
                 throw_ply_error(
-                    lfs::ErrorCode::InvalidArgument,
+                    geosun::splat::ErrorCode::InvalidArgument,
                     std::format("PLY sb_params indices must be contiguous from zero "
                                 "(missing_index={}, sb_count={})",
                                 i, layout.sb_count),
-                    lfs::SmallFields{}
+                    geosun::splat::SmallFields{}
                         .add("missing_index", static_cast<std::int64_t>(i))
                         .add("sb_count", static_cast<std::int64_t>(layout.sb_count)));
             }
         }
         if (layout.sb_count != 0 && layout.sb_count % SplatData::SB_PARAMS_PER_LOBE != 0) {
             throw_ply_error(
-                lfs::ErrorCode::InvalidArgument,
+                geosun::splat::ErrorCode::InvalidArgument,
                 std::format("PLY sb_params count must be divisible by {} parameters per lobe "
                             "(sb_count={})",
                             SplatData::SB_PARAMS_PER_LOBE, layout.sb_count),
-                lfs::SmallFields{}.add("sb_count", static_cast<std::int64_t>(layout.sb_count)));
+                geosun::splat::SmallFields{}.add("sb_count", static_cast<std::int64_t>(layout.sb_count)));
         }
         if (layout.dc_count != 0 && layout.dc_count % ply_constants::COLOR_CHANNELS != 0) {
             throw_ply_error(
-                lfs::ErrorCode::InvalidArgument,
+                geosun::splat::ErrorCode::InvalidArgument,
                 std::format("PLY f_dc coefficient count must be divisible by three color channels "
                             "(dc_count={}, color_channels={})",
                             layout.dc_count, ply_constants::COLOR_CHANNELS),
-                lfs::SmallFields{}.add("dc_count", static_cast<std::int64_t>(layout.dc_count)));
+                geosun::splat::SmallFields{}.add("dc_count", static_cast<std::int64_t>(layout.dc_count)));
         }
         if (layout.rest_count != 0 && layout.rest_count % ply_constants::COLOR_CHANNELS != 0) {
             throw_ply_error(
-                lfs::ErrorCode::InvalidArgument,
+                geosun::splat::ErrorCode::InvalidArgument,
                 std::format("PLY f_rest coefficient count must be divisible by three color channels "
                             "(rest_count={}, color_channels={})",
                             layout.rest_count, ply_constants::COLOR_CHANNELS),
-                lfs::SmallFields{}.add("rest_count", static_cast<std::int64_t>(layout.rest_count)));
+                geosun::splat::SmallFields{}.add("rest_count", static_cast<std::int64_t>(layout.rest_count)));
         }
         if (layout.rest_count > 0) {
             const int coefficients_per_channel =
@@ -1076,11 +1076,11 @@ namespace lfs::io {
             const int root = static_cast<int>(std::sqrt(coefficients_per_channel + 1));
             if (root * root != coefficients_per_channel + 1) {
                 throw_ply_error(
-                    lfs::ErrorCode::InvalidArgument,
+                    geosun::splat::ErrorCode::InvalidArgument,
                     std::format("PLY f_rest coefficient count does not describe a complete SH degree "
                                 "(rest_count={}, coefficients_per_channel={}, candidate_root={})",
                                 layout.rest_count, coefficients_per_channel, root),
-                    lfs::SmallFields{}
+                    geosun::splat::SmallFields{}
                         .add("rest_count", static_cast<std::int64_t>(layout.rest_count))
                         .add("coefficients_per_channel",
                              static_cast<std::int64_t>(coefficients_per_channel))
@@ -1207,14 +1207,14 @@ namespace lfs::io {
 
         if (validation.invalid_count == layout.vertex_count) {
             throw_ply_error(
-                lfs::ErrorCode::DataLoss,
+                geosun::splat::ErrorCode::DataLoss,
                 std::format(
                     "PLY contains no valid Gaussian splats after validation ({} invalid rows, {} non-finite values, {} zero-length rotations, {} repaired opacity values)",
                     validation.invalid_count,
                     validation.non_finite_value_count,
                     validation.zero_rotation_count,
                     validation.repaired_opacity_count),
-                lfs::SmallFields{}
+                geosun::splat::SmallFields{}
                     .add("invalid_rows", static_cast<std::int64_t>(validation.invalid_count))
                     .add("non_finite_values", static_cast<std::int64_t>(validation.non_finite_value_count))
                     .add("zero_rotations", static_cast<std::int64_t>(validation.zero_rotation_count))
@@ -1412,7 +1412,7 @@ namespace lfs::io {
                 const auto slot = canonical_component / 4u;
                 const auto component = canonical_component % 4u;
                 const size_t dst_offset =
-                    static_cast<size_t>(lfs::core::sh_swizzled_index(
+                    static_cast<size_t>(geosun::splat::core::sh_swizzled_index(
                         static_cast<std::uint32_t>(output_row),
                         slot,
                         layout_coeffs_rest)) *
@@ -1489,12 +1489,12 @@ namespace lfs::io {
                     stream_);
                 if (status != cudaSuccess) {
                     throw_ply_error(
-                        lfs::ErrorCode::ResourceExhausted,
+                        geosun::splat::ErrorCode::ResourceExhausted,
                         std::format("CUDA upload failed for '{}': {} ({})", name,
                                     cudaGetErrorName(status), cudaGetErrorString(status)),
-                        lfs::SmallFields{}.add("tensor_name", std::string(name)),
-                        lfs::NativeError{
-                            .domain = lfs::ErrorDomain::CUDA,
+                        geosun::splat::SmallFields{}.add("tensor_name", std::string(name)),
+                        geosun::splat::NativeError{
+                            .domain = geosun::splat::ErrorDomain::CUDA,
                             .code = static_cast<std::int64_t>(status),
                             .name = cudaGetErrorName(status)});
                 }
@@ -1513,12 +1513,12 @@ namespace lfs::io {
             has_pending_cuda_work_ = false;
             if (status != cudaSuccess) {
                 throw_ply_error(
-                    lfs::ErrorCode::ResourceExhausted,
+                    geosun::splat::ErrorCode::ResourceExhausted,
                     std::format("CUDA upload batch failed: {} ({})",
                                 cudaGetErrorName(status), cudaGetErrorString(status)),
                     {},
-                    lfs::NativeError{
-                        .domain = lfs::ErrorDomain::CUDA,
+                    geosun::splat::NativeError{
+                        .domain = geosun::splat::ErrorDomain::CUDA,
                         .code = static_cast<std::int64_t>(status),
                         .name = cudaGetErrorName(status)});
             }
@@ -1830,7 +1830,7 @@ namespace lfs::io {
                             const auto slot = canonical_component / 4u;
                             const auto component = canonical_component % 4u;
                             const size_t destination =
-                                static_cast<size_t>(lfs::core::sh_swizzled_index(
+                                static_cast<size_t>(geosun::splat::core::sh_swizzled_index(
                                     static_cast<std::uint32_t>(row_index), slot,
                                     layout_coeffs_rest)) *
                                     4u +
@@ -1883,12 +1883,12 @@ namespace lfs::io {
 
         [[noreturn]] void throw_cuda_ply(const cudaError_t status, const std::string_view what) {
             throw_ply_error(
-                lfs::ErrorCode::ResourceExhausted,
+                geosun::splat::ErrorCode::ResourceExhausted,
                 std::format("PLY q16 encode failed ({}): {} ({})",
                             what, cudaGetErrorName(status), cudaGetErrorString(status)),
                 {},
-                lfs::NativeError{
-                    .domain = lfs::ErrorDomain::CUDA,
+                geosun::splat::NativeError{
+                    .domain = geosun::splat::ErrorDomain::CUDA,
                     .code = static_cast<std::int64_t>(status),
                     .name = cudaGetErrorName(status)});
         }
@@ -1907,7 +1907,7 @@ namespace lfs::io {
 
             ~CudaStreamOwner() noexcept {
                 if (stream) {
-                    lfs::core::CudaMemoryPool::instance().release_stream(stream);
+                    geosun::splat::core::CudaMemoryPool::instance().release_stream(stream);
                     (void)cudaStreamDestroy(stream);
                 }
             }
@@ -1930,7 +1930,7 @@ namespace lfs::io {
                            "PLY q16 band must be a multiple of 256");
             const size_t staging_prims = std::min(band_prims, n_prims);
             const size_t staging_floats =
-                lfs::core::sh_swizzled_float_count(staging_prims, rest);
+                geosun::splat::core::sh_swizzled_float_count(staging_prims, rest);
             CudaStreamOwner encode_stream;
             const cudaStream_t stream = encode_stream.stream;
             Tensor staging = Tensor::empty(
@@ -1941,18 +1941,18 @@ namespace lfs::io {
             staging.sync_to_stream(stream);
 
             auto* const codes_u16 = static_cast<std::uint16_t*>(
-                lfs::core::resolve_exportable_device_ptr(codes));
+                geosun::splat::core::resolve_exportable_device_ptr(codes));
             auto* const bounds_f = static_cast<float*>(
-                lfs::core::resolve_exportable_device_ptr(bounds));
+                geosun::splat::core::resolve_exportable_device_ptr(bounds));
             if (!codes_u16 || !bounds_f || staging.ptr<float>() == nullptr) {
-                throw_ply_error(lfs::ErrorCode::Internal,
+                throw_ply_error(geosun::splat::ErrorCode::Internal,
                                 "PLY q16 encode missing device pointers");
             }
 
             for (size_t p0 = 0; p0 < n_prims; p0 += band_prims) {
                 const size_t n_band = std::min(band_prims, n_prims - p0);
-                const size_t src_off = lfs::core::sh_swizzled_float_count(p0, rest);
-                const size_t src_n = lfs::core::sh_swizzled_float_count(n_band, rest);
+                const size_t src_off = geosun::splat::core::sh_swizzled_float_count(p0, rest);
+                const size_t src_n = geosun::splat::core::sh_swizzled_float_count(n_band, rest);
                 LFS_ASSERT_MSG(src_off + src_n <= host_shN.count,
                                "PLY q16 band exceeds host shN staging");
                 const cudaError_t copy_status = cudaMemcpyAsync(
@@ -1964,10 +1964,10 @@ namespace lfs::io {
                 if (copy_status != cudaSuccess) {
                     throw_cuda_ply(copy_status, "cudaMemcpyAsync shN band");
                 }
-                lfs::core::sh_value_quant::encode_shN_float4_to_u16(
+                geosun::splat::core::sh_value_quant::encode_shN_float4_to_u16(
                     staging.ptr<float>(),
-                    codes_u16 + lfs::core::sh_value_quant::sh_value_u16_count(p0, rest),
-                    bounds_f + lfs::core::sh_value_quant::n_bounds_for_prims(p0) * 2,
+                    codes_u16 + geosun::splat::core::sh_value_quant::sh_value_u16_count(p0, rest),
+                    bounds_f + geosun::splat::core::sh_value_quant::n_bounds_for_prims(p0) * 2,
                     n_band,
                     rest,
                     stream);
@@ -1991,23 +1991,23 @@ namespace lfs::io {
     }
 
     // Main function - returns SplatData
-    [[nodiscard]] lfs::Result<LoadOutcome<SplatData>>
+    [[nodiscard]] geosun::splat::Result<LoadOutcome<SplatData>>
     load_ply(const std::filesystem::path& filepath, const LoadOptions& options) {
         try {
             LOG_TIMER("PLY File Loading");
             const auto start_time = std::chrono::steady_clock::now();
 
-            if (!lfs::core::native_fs::exists(filepath)) {
+            if (!geosun::splat::core::native_fs::exists(filepath)) {
                 throw_ply_error(
-                    lfs::ErrorCode::NotFound,
-                    std::format("PLY file does not exist: {}", lfs::core::path_to_utf8(filepath)));
+                    geosun::splat::ErrorCode::NotFound,
+                    std::format("PLY file does not exist: {}", geosun::splat::core::path_to_utf8(filepath)));
             }
             throw_if_load_cancel_requested(options, "PLY load cancelled");
 
             // Memory map
             MMappedFile mapped_file;
             if (!mapped_file.map(filepath)) {
-                throw_ply_error(lfs::ErrorCode::Internal,
+                throw_ply_error(geosun::splat::ErrorCode::Internal,
                                 "Failed to memory map PLY file");
             }
 
@@ -2020,14 +2020,14 @@ namespace lfs::io {
             const char* vertex_data = data + data_offset;
 
             if (layout.vertex_stride == 0) {
-                throw_ply_error(lfs::ErrorCode::InvalidArgument,
+                throw_ply_error(geosun::splat::ErrorCode::InvalidArgument,
                                 "PLY header declares no vertex properties");
             }
 
             const size_t body_bytes_available = file_size - data_offset;
             size_t body_bytes_required = 0;
             if (!checked_mul_size(layout.vertex_count, layout.vertex_stride, body_bytes_required)) {
-                throw_ply_error(lfs::ErrorCode::ResourceExhausted,
+                throw_ply_error(geosun::splat::ErrorCode::ResourceExhausted,
                                 "PLY header declares an impossibly large vertex body");
             }
             if (body_bytes_required > body_bytes_available) {
@@ -2040,9 +2040,9 @@ namespace lfs::io {
                     layout.vertex_count, layout.vertex_stride, body_bytes_required,
                     body_bytes_available, complete_vertices, missing, missing / (1024 * 1024));
                 throw_ply_error(
-                    lfs::ErrorCode::DataLoss,
+                    geosun::splat::ErrorCode::DataLoss,
                     std::move(error_msg),
-                    lfs::SmallFields{}
+                    geosun::splat::SmallFields{}
                         .add("declared_vertices", static_cast<std::int64_t>(layout.vertex_count))
                         .add("vertex_stride", static_cast<std::int64_t>(layout.vertex_stride))
                         .add("required_bytes", static_cast<std::int64_t>(body_bytes_required))
@@ -2063,7 +2063,7 @@ namespace lfs::io {
             if (layout.rest_count > 0 && layout.rest_count % ply_constants::COLOR_CHANNELS == 0) {
                 shN_dim1 = layout.rest_count / ply_constants::COLOR_CHANNELS;
                 layout_rest =
-                    lfs::core::sh_rest_coefficients_for_degree(
+                    geosun::splat::core::sh_rest_coefficients_for_degree(
                         static_cast<int>(std::sqrt(shN_dim1 + ply_constants::SH_DEGREE_OFFSET)) -
                         ply_constants::SH_DEGREE_OFFSET);
             }
@@ -2074,9 +2074,9 @@ namespace lfs::io {
                 size_t result = 0;
                 if (!checked_mul_size(a, b, result)) {
                     throw_ply_error(
-                        lfs::ErrorCode::ResourceExhausted,
+                        geosun::splat::ErrorCode::ResourceExhausted,
                         std::format("PLY load size overflow while allocating {}", label),
-                        lfs::SmallFields{}.add("component", std::string(label)));
+                        geosun::splat::SmallFields{}.add("component", std::string(label)));
                 }
                 return result;
             };
@@ -2085,10 +2085,10 @@ namespace lfs::io {
                 if (layout_rest == 0) {
                     return size_t{0};
                 }
-                const size_t block_count = lfs::core::sh_swizzled_block_count(gaussian_count);
+                const size_t block_count = geosun::splat::core::sh_swizzled_block_count(gaussian_count);
                 const size_t slot_floats =
-                    static_cast<size_t>(lfs::core::sh_float4_slots_for_rest(layout_rest)) *
-                    static_cast<size_t>(lfs::core::kShReorderSize) * 4u;
+                    static_cast<size_t>(geosun::splat::core::sh_float4_slots_for_rest(layout_rest)) *
+                    static_cast<size_t>(geosun::splat::core::kShReorderSize) * 4u;
                 return checked_float_count(block_count, slot_floats, "SplatData.shN");
             };
 
@@ -2118,7 +2118,7 @@ namespace lfs::io {
             };
 
             const auto describe_staging_failure = [](const PlyHostStaging& staging) {
-                lfs::SmallFields fields{};
+                geosun::splat::SmallFields fields{};
                 const auto note = [&](const HostBuffer& buffer, const std::string_view name) {
                     if (buffer.alloc_failed) {
                         fields.add(std::format("{}_requested_floats", name),
@@ -2140,7 +2140,7 @@ namespace lfs::io {
             PlyHostStaging host = make_staging(N);
             if (!host.valid()) {
                 throw_ply_error(
-                    lfs::ErrorCode::ResourceExhausted,
+                    geosun::splat::ErrorCode::ResourceExhausted,
                     "Failed to allocate host staging buffers for PLY load",
                     describe_staging_failure(host).add(
                         "gaussian_count", static_cast<std::int64_t>(N)));
@@ -2181,7 +2181,7 @@ namespace lfs::io {
                 host = make_staging(N);
                 if (!host.valid()) {
                     throw_ply_error(
-                        lfs::ErrorCode::ResourceExhausted,
+                        geosun::splat::ErrorCode::ResourceExhausted,
                         "Failed to allocate compacted PLY staging buffers",
                         describe_staging_failure(host).add(
                             "gaussian_count", static_cast<std::int64_t>(N)));
@@ -2256,13 +2256,13 @@ namespace lfs::io {
             std::vector<Diagnostic> warnings;
             if (validation.invalid_count > 0) {
                 warnings.push_back(Diagnostic{
-                    .code = lfs::ErrorCode::DataLoss,
+                    .code = geosun::splat::ErrorCode::DataLoss,
                     .message = std::format(
                         "PLY validation discarded {} invalid splat(s) before import "
                         "({} non-finite values, {} zero-length rotations)",
                         validation.invalid_count, validation.non_finite_value_count,
                         validation.zero_rotation_count),
-                    .fields = lfs::SmallFields{}
+                    .fields = geosun::splat::SmallFields{}
                                   .add("invalid_rows", static_cast<std::int64_t>(validation.invalid_count))
                                   .add("non_finite_values", static_cast<std::int64_t>(validation.non_finite_value_count))
                                   .add("zero_rotations", static_cast<std::int64_t>(validation.zero_rotation_count)),
@@ -2270,11 +2270,11 @@ namespace lfs::io {
             }
             if (validation.repaired_opacity_count > 0) {
                 warnings.push_back(Diagnostic{
-                    .code = lfs::ErrorCode::DataLoss,
+                    .code = geosun::splat::ErrorCode::DataLoss,
                     .message = std::format(
                         "PLY validation repaired {} infinite opacity logit value(s) before import",
                         validation.repaired_opacity_count),
-                    .fields = lfs::SmallFields{}
+                    .fields = geosun::splat::SmallFields{}
                                   .add("repaired_opacity_values", static_cast<std::int64_t>(validation.repaired_opacity_count)),
                 });
                 LOG_WARN(
@@ -2309,9 +2309,9 @@ namespace lfs::io {
             if (encode_shN_q16) {
                 const size_t cap = means.is_valid() ? std::max(means.capacity(), N) : N;
                 const size_t cells =
-                    lfs::core::sh_value_quant::sh_value_u16_count(cap, layout_rest);
+                    geosun::splat::core::sh_value_quant::sh_value_u16_count(cap, layout_rest);
                 const size_t bounds_n =
-                    lfs::core::sh_value_quant::n_bounds_for_prims(cap) * 2;
+                    geosun::splat::core::sh_value_quant::n_bounds_for_prims(cap) * 2;
                 shN = options.splat_tensor_allocator(
                     TensorShape({cells}), cells, DataType::Float16, "SplatData.shN");
                 shN.set_name("SplatData.shN");
@@ -2344,7 +2344,7 @@ namespace lfs::io {
                     "SplatData.sb_params");
             }
 
-            CudaUploadBatch uploads(lfs::core::getCurrentCUDAStream());
+            CudaUploadBatch uploads(geosun::splat::core::getCurrentCUDAStream());
             uploads.enqueue(means, host_span(host.means), "SplatData.means");
             uploads.enqueue(sh0, host_span(host.sh0), "SplatData.sh0");
             if (!encode_shN_q16) {
@@ -2410,28 +2410,28 @@ namespace lfs::io {
             return LoadOutcome<SplatData>{std::move(splat_data), std::move(warnings)};
 
         } catch (const LoadCancelledError& e) {
-            return lfs::make_error(lfs::ErrorInit{
-                                       .code = lfs::ErrorCode::Cancelled,
-                                       .domain = lfs::ErrorDomain::IO,
-                                       .severity = lfs::Severity::Warning,
+            return geosun::splat::make_error(geosun::splat::ErrorInit{
+                                       .code = geosun::splat::ErrorCode::Cancelled,
+                                       .domain = geosun::splat::ErrorDomain::IO,
+                                       .severity = geosun::splat::Severity::Warning,
                                        .detail = e.what(),
                                        .detection = LFS_SOURCE_SITE_CURRENT(),
                                    })
                 .with_context("load PLY", LFS_SOURCE_SITE_CURRENT(),
-                              lfs::SmallFields{}.add("path", lfs::core::path_to_utf8(filepath)));
-        } catch (const lfs::Exception& e) {
-            return lfs::Error(e.error())
+                              geosun::splat::SmallFields{}.add("path", geosun::splat::core::path_to_utf8(filepath)));
+        } catch (const geosun::splat::Exception& e) {
+            return geosun::splat::Error(e.error())
                 .with_context("load PLY", LFS_SOURCE_SITE_CURRENT(),
-                              lfs::SmallFields{}.add("path", lfs::core::path_to_utf8(filepath)));
+                              geosun::splat::SmallFields{}.add("path", geosun::splat::core::path_to_utf8(filepath)));
         } catch (const std::exception& e) {
-            return lfs::make_error(lfs::ErrorInit{
-                                       .code = lfs::ErrorCode::Internal,
-                                       .domain = lfs::ErrorDomain::IO,
+            return geosun::splat::make_error(geosun::splat::ErrorInit{
+                                       .code = geosun::splat::ErrorCode::Internal,
+                                       .domain = geosun::splat::ErrorDomain::IO,
                                        .detail = e.what(),
                                        .detection = LFS_SOURCE_SITE_CURRENT(),
                                    })
                 .with_context("load PLY", LFS_SOURCE_SITE_CURRENT(),
-                              lfs::SmallFields{}.add("path", lfs::core::path_to_utf8(filepath)));
+                              geosun::splat::SmallFields{}.add("path", geosun::splat::core::path_to_utf8(filepath)));
         }
     }
 
@@ -3156,7 +3156,7 @@ namespace lfs::io {
                     output_path, std::format(".{}.{}.tmp", ticks, counter.fetch_add(1, std::memory_order_relaxed)));
 
                 std::error_code ec;
-                if (!lfs::core::native_fs::exists(candidate, ec))
+                if (!geosun::splat::core::native_fs::exists(candidate, ec))
                     return candidate;
             }
 
@@ -3173,7 +3173,7 @@ namespace lfs::io {
                     return;
 
                 std::error_code ec;
-                lfs::core::native_fs::remove(path, ec);
+                geosun::splat::core::native_fs::remove(path, ec);
             }
 
             void dismiss() {
@@ -3184,8 +3184,8 @@ namespace lfs::io {
         Result<void> replace_output_file(const std::filesystem::path& temp_path,
                                          const std::filesystem::path& output_path) {
 #ifdef _WIN32
-            if (!MoveFileExW(lfs::core::native_fs::native_path(temp_path).c_str(),
-                             lfs::core::native_fs::native_path(output_path).c_str(),
+            if (!MoveFileExW(geosun::splat::core::native_fs::native_path(temp_path).c_str(),
+                             geosun::splat::core::native_fs::native_path(output_path).c_str(),
                              MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
                 return make_error(ErrorCode::WRITE_FAILURE,
                                   std::format("Cannot replace output file: Windows error {}", GetLastError()),
@@ -3193,7 +3193,7 @@ namespace lfs::io {
             }
 #else
             std::error_code ec;
-            lfs::core::native_fs::rename(temp_path, output_path, ec);
+            geosun::splat::core::native_fs::rename(temp_path, output_path, ec);
             if (ec) {
                 return make_error(ErrorCode::WRITE_FAILURE,
                                   std::format("Cannot replace output file: {}", ec.message()),
@@ -3216,37 +3216,37 @@ namespace lfs::io {
                                    std::format("PLY writer verification must reopen the temporary "
                                                "binary output (mapped={}, path='{}')",
                                                mapped_file.data != nullptr,
-                                               lfs::core::path_to_utf8(path)));
+                                               geosun::splat::core::path_to_utf8(path)));
                     const auto parsed = parse_header(
                         static_cast<const char*>(mapped_file.data), mapped_file.size);
                     LFS_ASSERT_MSG(parsed.has_value(),
                                    std::format("PLY writer verification must parse the temporary "
                                                "binary header (parsed={}, file_bytes={}, path='{}')",
                                                parsed.has_value(), mapped_file.size,
-                                               lfs::core::path_to_utf8(path)));
+                                               geosun::splat::core::path_to_utf8(path)));
                     const auto& [body_offset, layout] = *parsed;
                     LFS_ASSERT_MSG(layout.vertex_count == expected_vertices,
                                    std::format("PLY writer round-trip must preserve the vertex count "
                                                "(observed_count={}, expected_count={}, path='{}')",
                                                layout.vertex_count, expected_vertices,
-                                               lfs::core::path_to_utf8(path)));
+                                               geosun::splat::core::path_to_utf8(path)));
                     LFS_ASSERT_MSG(layout.vertex_stride == expected_binary_stride,
                                    std::format("PLY writer round-trip must preserve the vertex stride "
                                                "(observed_bytes={}, expected_bytes={}, path='{}')",
                                                layout.vertex_stride, expected_binary_stride,
-                                               lfs::core::path_to_utf8(path)));
+                                               geosun::splat::core::path_to_utf8(path)));
                     LFS_ASSERT_MSG(layout.vertex_property_count == expected_properties,
                                    std::format("PLY writer round-trip must preserve the property count "
                                                "(observed_count={}, expected_count={}, path='{}')",
                                                layout.vertex_property_count, expected_properties,
-                                               lfs::core::path_to_utf8(path)));
+                                               geosun::splat::core::path_to_utf8(path)));
                     size_t body_size = 0;
                     LFS_ASSERT_MSG(checked_mul_size(expected_vertices, expected_binary_stride, body_size),
                                    std::format("PLY writer verification body size must fit in size_t "
                                                "(vertex_count={}, vertex_stride={}, size_t_max={}, path='{}')",
                                                expected_vertices, expected_binary_stride,
                                                std::numeric_limits<size_t>::max(),
-                                               lfs::core::path_to_utf8(path)));
+                                               geosun::splat::core::path_to_utf8(path)));
                     LFS_ASSERT_MSG(body_offset <= mapped_file.size &&
                                        body_size == mapped_file.size - body_offset,
                                    std::format("PLY writer body size must match its header "
@@ -3256,15 +3256,15 @@ namespace lfs::io {
                                                body_offset <= mapped_file.size
                                                    ? mapped_file.size - body_offset
                                                    : 0,
-                                               body_size, lfs::core::path_to_utf8(path)));
+                                               body_size, geosun::splat::core::path_to_utf8(path)));
                     return {};
                 }
 
-                std::ifstream stream(lfs::core::native_fs::native_path(path));
+                std::ifstream stream(geosun::splat::core::native_fs::native_path(path));
                 LFS_ASSERT_MSG(stream.is_open(),
                                std::format("PLY writer verification must reopen the temporary ASCII "
                                            "output (is_open={}, path='{}')",
-                                           stream.is_open(), lfs::core::path_to_utf8(path)));
+                                           stream.is_open(), geosun::splat::core::path_to_utf8(path)));
                 bool saw_magic = false;
                 bool saw_format = false;
                 bool saw_vertex = false;
@@ -3282,7 +3282,7 @@ namespace lfs::io {
                                        std::format("ASCII PLY output must begin with the 'ply' magic "
                                                    "(observed='{}', expected='ply', line_number={}, path='{}')",
                                                    line, line_number,
-                                                   lfs::core::path_to_utf8(path)));
+                                                   geosun::splat::core::path_to_utf8(path)));
                         saw_magic = true;
                         continue;
                     }
@@ -3291,14 +3291,14 @@ namespace lfs::io {
                                        std::format("ASCII PLY output must contain one format line "
                                                    "(duplicate_line={}, format_seen={}, path='{}')",
                                                    line_number, saw_format,
-                                                   lfs::core::path_to_utf8(path)));
+                                                   geosun::splat::core::path_to_utf8(path)));
                         saw_format = true;
                     } else if (line.starts_with("element vertex ")) {
                         LFS_ASSERT_MSG(!saw_vertex,
                                        std::format("ASCII PLY output must contain one vertex element "
                                                    "(duplicate_line={}, vertex_seen={}, line='{}', path='{}')",
                                                    line_number, saw_vertex, line,
-                                                   lfs::core::path_to_utf8(path)));
+                                                   geosun::splat::core::path_to_utf8(path)));
                         size_t count = 0;
                         LFS_ASSERT_MSG(parse_size_token(line.substr(15), count) &&
                                            count == expected_vertices,
@@ -3306,7 +3306,7 @@ namespace lfs::io {
                                                    "vertex count (observed_count={}, expected_count={}, "
                                                    "line_number={}, line='{}', path='{}')",
                                                    count, expected_vertices, line_number, line,
-                                                   lfs::core::path_to_utf8(path)));
+                                                   geosun::splat::core::path_to_utf8(path)));
                         saw_vertex = true;
                         parsing_vertex = true;
                     } else if (line.starts_with("element ")) {
@@ -3323,12 +3323,12 @@ namespace lfs::io {
                                            "and end_header records (saw_magic={}, saw_format={}, "
                                            "saw_vertex={}, saw_end_header={}, lines_read={}, path='{}')",
                                            saw_magic, saw_format, saw_vertex, saw_end_header,
-                                           line_number, lfs::core::path_to_utf8(path)));
+                                           line_number, geosun::splat::core::path_to_utf8(path)));
                 LFS_ASSERT_MSG(property_count == expected_properties,
                                std::format("ASCII PLY writer round-trip must preserve the property count "
                                            "(observed_count={}, expected_count={}, path='{}')",
                                            property_count, expected_properties,
-                                           lfs::core::path_to_utf8(path)));
+                                           geosun::splat::core::path_to_utf8(path)));
 
                 size_t rows = 0;
                 while (std::getline(stream, line)) {
@@ -3350,14 +3350,14 @@ namespace lfs::io {
                                                "(row_index={}, line_number={}, observed_tokens={}, "
                                                "expected_tokens={}, line='{}', path='{}')",
                                                rows, line_number, tokens, expected_properties,
-                                               line, lfs::core::path_to_utf8(path)));
+                                               line, geosun::splat::core::path_to_utf8(path)));
                     ++rows;
                 }
                 LFS_ASSERT_MSG(rows == expected_vertices,
                                std::format("ASCII PLY writer row count must match its header "
                                            "(observed_rows={}, expected_rows={}, path='{}')",
                                            rows, expected_vertices,
-                                           lfs::core::path_to_utf8(path)));
+                                           geosun::splat::core::path_to_utf8(path)));
                 return {};
             } catch (const std::exception& e) {
                 return make_error(ErrorCode::WRITE_FAILURE,
@@ -3603,7 +3603,7 @@ namespace lfs::io {
 
                 {
                     LOG_TIMER_DEBUG("PLY export: file write");
-                    FILE* file = lfs::core::open_file(temp_path, "wb");
+                    FILE* file = geosun::splat::core::open_file(temp_path, "wb");
                     if (!file) {
                         return make_error(ErrorCode::WRITE_FAILURE,
                                           "Cannot open temporary file", temp_path);
@@ -3839,7 +3839,7 @@ namespace lfs::io {
                             (void)::madvise(chunk.data.get(), chunk.bytes, MADV_HUGEPAGE);
 #endif
                             const auto prefault_start = std::chrono::high_resolution_clock::now();
-                            lfs::core::prefault_pageable_host_memory(chunk.data.get(), chunk.bytes);
+                            geosun::splat::core::prefault_pageable_host_memory(chunk.data.get(), chunk.bytes);
                             prefault_total_ms += std::chrono::duration<double, std::milli>(
                                                      std::chrono::high_resolution_clock::now() - prefault_start)
                                                      .count();
@@ -3931,7 +3931,7 @@ namespace lfs::io {
                 std::vector<char> legacy_io_buffer(ply_constants::PLY_WRITE_IO_BUFFER_BYTES);
                 fb.pubsetbuf(legacy_io_buffer.data(),
                              static_cast<std::streamsize>(legacy_io_buffer.size()));
-                fb.open(lfs::core::native_fs::native_path(temp_path), std::ios::out | std::ios::binary);
+                fb.open(geosun::splat::core::native_fs::native_path(temp_path), std::ios::out | std::ios::binary);
                 if (!fb.is_open()) {
                     return make_error(ErrorCode::WRITE_FAILURE, "Cannot open temporary file", temp_path);
                 }
@@ -4290,7 +4290,7 @@ namespace lfs::io {
             const auto parent = options.output_path.parent_path();
             std::error_code ec;
             if (!parent.empty()) {
-                lfs::core::native_fs::create_directories(parent, ec);
+                geosun::splat::core::native_fs::create_directories(parent, ec);
             }
             if (ec) {
                 return make_error(ErrorCode::PERMISSION_DENIED,
@@ -4338,7 +4338,7 @@ namespace lfs::io {
     }
 
     bool ply_has_faces(const std::filesystem::path& filepath) {
-        if (!lfs::core::native_fs::exists(filepath))
+        if (!geosun::splat::core::native_fs::exists(filepath))
             return false;
 
         bool has_faces = false;
@@ -4353,7 +4353,7 @@ namespace lfs::io {
     }
 
     bool is_gaussian_splat_ply(const std::filesystem::path& filepath) {
-        if (!lfs::core::native_fs::exists(filepath))
+        if (!geosun::splat::core::native_fs::exists(filepath))
             return false;
 
         bool has_opacity = false, has_scale = false, has_rotation = false;
@@ -4372,12 +4372,12 @@ namespace lfs::io {
         return complete_header && has_opacity && has_scale && has_rotation;
     }
 
-    std::expected<lfs::core::PointCloud, std::string> load_ply_point_cloud(const std::filesystem::path& filepath,
+    std::expected<geosun::splat::core::PointCloud, std::string> load_ply_point_cloud(const std::filesystem::path& filepath,
                                                                            const LoadOptions& options) {
         constexpr uint8_t DEFAULT_COLOR = 255;
 
-        if (!lfs::core::native_fs::exists(filepath)) {
-            return std::unexpected(std::format("File not found: {}", lfs::core::path_to_utf8(filepath)));
+        if (!geosun::splat::core::native_fs::exists(filepath)) {
+            return std::unexpected(std::format("File not found: {}", geosun::splat::core::path_to_utf8(filepath)));
         }
 
         if (is_load_cancel_requested(options)) {
@@ -4389,8 +4389,8 @@ namespace lfs::io {
                 return std::unexpected("PLY header is missing, malformed, or exceeds the 1 MiB byte budget");
 
             std::ifstream file;
-            if (!lfs::core::open_file_for_read(filepath, std::ios::binary, file)) {
-                return std::unexpected(std::format("Cannot open: {}", lfs::core::path_to_utf8(filepath)));
+            if (!geosun::splat::core::open_file_for_read(filepath, std::ios::binary, file)) {
+                return std::unexpected(std::format("Cannot open: {}", geosun::splat::core::path_to_utf8(filepath)));
             }
 
             tinyply::PlyFile ply;
@@ -4435,7 +4435,7 @@ namespace lfs::io {
             }
             LOG_DEBUG("Point cloud: {} points", N);
 
-            using namespace lfs::core;
+            using namespace geosun::splat::core;
             Tensor positions = Tensor::zeros({N, 3}, Device::CPU, DataType::Float32);
             float* const pos_ptr = positions.ptr<float>();
 
@@ -4545,4 +4545,4 @@ namespace lfs::io {
         }
     }
 
-} // namespace lfs::io
+} // namespace geosun::splat::io

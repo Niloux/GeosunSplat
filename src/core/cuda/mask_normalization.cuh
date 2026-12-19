@@ -6,7 +6,7 @@
 #include <cstdint>
 #include <cuda_runtime.h>
 
-namespace lfs::core::cuda {
+namespace geosun::splat::core::cuda {
     __host__ __device__ __forceinline__ float normalize_mask_byte(const std::uint8_t value) {
 #if defined(__CUDA_ARCH__)
         return __fdiv_rn(static_cast<float>(value), 255.0f);
@@ -32,4 +32,4 @@ namespace lfs::core::cuda {
         return result != 0;
     }
 #endif
-} // namespace lfs::core::cuda
+} // namespace geosun::splat::core::cuda

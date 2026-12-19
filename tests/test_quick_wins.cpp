@@ -104,7 +104,7 @@ namespace {
         fs::create_directories(dataset / "sparse" / "0", ec);
 
         const std::vector<uint8_t> rgb(16 * 16 * 3, 128);
-        ASSERT_TRUE(lfs::core::save_png(dataset / "images" / "a.png", rgb.data(), 16, 16, 3, 8, 1));
+        ASSERT_TRUE(geosun::splat::core::save_png(dataset / "images" / "a.png", rgb.data(), 16, 16, 3, 8, 1));
         write_text_file(dataset / "sparse" / "0" / "cameras.txt", "1 PINHOLE 16 16 100 100 8.0 8.0\n");
         write_text_file(dataset / "sparse" / "0" / "images.txt", "1 1 0 0 0 0 0 0 1 a.png\n\n");
         write_points3d_bin(dataset / "sparse" / "0" / "points3D.bin", {0, 0, 0});
@@ -127,15 +127,15 @@ namespace {
             "1 1 2 0 0 1 10 20 30\n"
             "2 1 2 0 0 1 10 20 30\n");
 
-        auto loader = lfs::io::Loader::create();
-        lfs::io::LoadOptions opts;
+        auto loader = geosun::splat::io::Loader::create();
+        geosun::splat::io::LoadOptions opts;
         opts.min_track_length = 3;
 
         // Trackless points3D.bin + companion points3D.ply: skips track filter and reloads PLY with normals.
         {
             const auto loaded = loader->load(dataset, opts);
             ASSERT_TRUE(loaded.has_value()) << loaded.error().format();
-            const auto& scene = std::get<lfs::io::LoadedScene>(loaded->data);
+            const auto& scene = std::get<geosun::splat::io::LoadedScene>(loaded->data);
             ASSERT_NE(scene.point_cloud, nullptr);
             EXPECT_EQ(scene.point_cloud->size(), 3u);
             EXPECT_TRUE(scene.point_cloud->normals.is_valid());
@@ -149,7 +149,7 @@ namespace {
         {
             const auto loaded = loader->load(dataset, opts);
             ASSERT_TRUE(loaded.has_value()) << loaded.error().format();
-            const auto& scene = std::get<lfs::io::LoadedScene>(loaded->data);
+            const auto& scene = std::get<geosun::splat::io::LoadedScene>(loaded->data);
             ASSERT_NE(scene.point_cloud, nullptr);
             EXPECT_EQ(scene.point_cloud->size(), 3u);
         }
@@ -159,7 +159,7 @@ namespace {
         {
             const auto loaded = loader->load(dataset, opts);
             ASSERT_TRUE(loaded.has_value()) << loaded.error().format();
-            const auto& scene = std::get<lfs::io::LoadedScene>(loaded->data);
+            const auto& scene = std::get<geosun::splat::io::LoadedScene>(loaded->data);
             ASSERT_NE(scene.point_cloud, nullptr);
             EXPECT_EQ(scene.point_cloud->size(), 1u);
         }
@@ -169,8 +169,8 @@ namespace {
         if (!has_cuda_device()) {
             GTEST_SKIP() << "CUDA device required";
         }
-        using namespace lfs::core;
-        using namespace lfs::training::kernels;
+        using namespace geosun::splat::core;
+        using namespace geosun::splat::training::kernels;
 
         constexpr int kH = 48;
         constexpr int kW = 48;
@@ -256,8 +256,8 @@ namespace {
         if (!has_cuda_device()) {
             GTEST_SKIP() << "CUDA device required";
         }
-        using namespace lfs::core;
-        using namespace lfs::training;
+        using namespace geosun::splat::core;
+        using namespace geosun::splat::training;
 
         constexpr int kW = 32;
         constexpr int kH = 32;
@@ -266,7 +266,7 @@ namespace {
             Tensor::zeros({3}, Device::CPU),
             32.0f, 32.0f, 16.0f, 16.0f,
             Tensor{}, Tensor{},
-            lfs::core::CameraModelType::PINHOLE,
+            geosun::splat::core::CameraModelType::PINHOLE,
             "test.png",
             fs::path{},
             fs::path{},

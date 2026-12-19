@@ -8,12 +8,12 @@
 #include <algorithm>
 #include <vector>
 
-namespace lfs::training {
+namespace geosun::splat::training {
     namespace {
 
-        using lfs::core::DataType;
-        using lfs::core::Device;
-        using lfs::core::Tensor;
+        using geosun::splat::core::DataType;
+        using geosun::splat::core::Device;
+        using geosun::splat::core::Tensor;
 
         constexpr float kMinWedgeShare = 0.001f;
         constexpr float kMaxWedgeShare = 0.1f;
@@ -60,7 +60,7 @@ namespace lfs::training {
         LFS_ASSERT_MSG(image.ndim() == 3 && image.device() == Device::CUDA,
                        "corner wedges need a [channels, height, width] CUDA image");
         LFS_ASSERT_MSG(reach >= 0, "corner wedge reach must not be negative");
-        const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
+        const cudaStream_t stream = geosun::splat::core::getCurrentCUDAStream();
         const auto source = image.dtype() == DataType::Float32 ? image.contiguous() : image.to(DataType::Float32);
         source.sync_to_stream(stream);
         const int channels = static_cast<int>(source.shape()[0]);
@@ -101,7 +101,7 @@ namespace lfs::training {
 
     Tensor corner_wedge_weight(const CornerWedges& wedges, const int x0, const int y0, const int width,
                                const int height) {
-        const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
+        const cudaStream_t stream = geosun::splat::core::getCurrentCUDAStream();
         for (const auto* runs : {&wedges.left, &wedges.right, &wedges.top, &wedges.bottom})
             runs->sync_to_stream(stream);
         auto weight = Tensor::empty({static_cast<size_t>(height), static_cast<size_t>(width)}, Device::CUDA,
@@ -111,4 +111,4 @@ namespace lfs::training {
         return weight;
     }
 
-} // namespace lfs::training
+} // namespace geosun::splat::training

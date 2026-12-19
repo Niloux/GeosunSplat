@@ -6,7 +6,7 @@
 
 #include <stdexcept>
 
-namespace lfs {
+namespace geosun::splat {
     namespace geometry {
 
         BoundingBox::BoundingBox()
@@ -40,4 +40,4 @@ namespace lfs {
         }
 
     } // namespace geometry
-} // namespace lfs
+} // namespace geosun::splat

@@ -6,8 +6,8 @@
 
 #include "app_context.hpp"
 
-namespace lfs::gui {
+namespace geosun::splat::gui {
 
     void draw_title_bar(GuiAppContext& ctx, float top_bar_h, float cur_sidebar_w);
 
-} // namespace lfs::gui
+} // namespace geosun::splat::gui

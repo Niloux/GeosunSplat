@@ -15,7 +15,7 @@
 #include <nlohmann/json.hpp>
 #endif
 
-namespace lfs::training {
+namespace geosun::splat::training {
 
     namespace {
         [[nodiscard]] std::string normalize_rel_name(std::string name) {
@@ -26,7 +26,7 @@ namespace lfs::training {
 
     void PhotometricWeightsSidecar::load(
         const std::filesystem::path& dataset_path,
-        const std::vector<std::shared_ptr<lfs::core::Camera>>& cameras) {
+        const std::vector<std::shared_ptr<geosun::splat::core::Camera>>& cameras) {
         clear();
         if (dataset_path.empty() || cameras.empty())
             return;
@@ -34,9 +34,9 @@ namespace lfs::training {
         std::unordered_map<std::string, float> by_name;
         const auto bundle_path = dataset_path / "scene.dat";
         std::error_code ec_bundle;
-        if (lfs::core::native_fs::is_regular_file(bundle_path, ec_bundle)) {
-            const auto bundle = lfs::io::read_scene_bundle_cached(bundle_path);
-            if (!bundle || ((*bundle)->flags & lfs::io::SceneBundle::kFlagHasBlurWeights) == 0) {
+        if (geosun::splat::core::native_fs::is_regular_file(bundle_path, ec_bundle)) {
+            const auto bundle = geosun::splat::io::read_scene_bundle_cached(bundle_path);
+            if (!bundle || ((*bundle)->flags & geosun::splat::io::SceneBundle::kFlagHasBlurWeights) == 0) {
                 return;
             }
             by_name.reserve((*bundle)->images.size());
@@ -50,15 +50,15 @@ namespace lfs::training {
         else {
             const auto manifest_path = dataset_path / "manifest.json";
             std::error_code ec;
-            if (lfs::core::native_fs::is_regular_file(manifest_path, ec)) {
+            if (geosun::splat::core::native_fs::is_regular_file(manifest_path, ec)) {
                 std::ifstream file;
-                if (!lfs::core::open_file_for_read(manifest_path, file)) {
-                    LOG_WARN("Could not open {} for photometric blur weights", lfs::core::path_to_utf8(manifest_path));
+                if (!geosun::splat::core::open_file_for_read(manifest_path, file)) {
+                    LOG_WARN("Could not open {} for photometric blur weights", geosun::splat::core::path_to_utf8(manifest_path));
                     return;
                 }
                 const auto json = nlohmann::json::parse(file, nullptr, false);
                 if (json.is_discarded() || !json.is_object()) {
-                    LOG_WARN("Ignoring {}: not a JSON object", lfs::core::path_to_utf8(manifest_path));
+                    LOG_WARN("Ignoring {}: not a JSON object", geosun::splat::core::path_to_utf8(manifest_path));
                     return;
                 }
                 const auto images_it = json.find("images");
@@ -122,4 +122,4 @@ namespace lfs::training {
         return it != weights_by_uid_.end() ? std::optional<float>(it->second) : std::nullopt;
     }
 
-} // namespace lfs::training
+} // namespace geosun::splat::training

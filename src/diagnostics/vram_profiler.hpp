@@ -14,7 +14,7 @@
 #include <string_view>
 #include <vector>
 
-namespace lfs::diagnostics {
+namespace geosun::splat::diagnostics {
 
     enum class VramAllocationMethod : std::uint8_t {
         Unknown,
@@ -451,28 +451,28 @@ namespace lfs::diagnostics {
         Impl* impl_;
     };
 
-} // namespace lfs::diagnostics
+} // namespace geosun::splat::diagnostics
 
 #define LFS_DIAGNOSTICS_CONCAT_INNER(a, b) a##b
 #define LFS_DIAGNOSTICS_CONCAT(a, b)       LFS_DIAGNOSTICS_CONCAT_INNER(a, b)
 #define LFS_VRAM_SCOPE(name) \
-    ::lfs::diagnostics::VramScope LFS_DIAGNOSTICS_CONCAT(_lfs_vram_scope_, __LINE__)(name)
+    ::geosun::splat::diagnostics::VramScope LFS_DIAGNOSTICS_CONCAT(_lfs_vram_scope_, __LINE__)(name)
 #define LOG_VRAM_DIFF(name) \
-    ::lfs::diagnostics::VramDeltaScope LFS_DIAGNOSTICS_CONCAT(_lfs_vram_delta_scope_, __LINE__)(name)
+    ::geosun::splat::diagnostics::VramDeltaScope LFS_DIAGNOSTICS_CONCAT(_lfs_vram_delta_scope_, __LINE__)(name)
 #define LFS_TRACE(name) \
-    ::lfs::diagnostics::TraceScope LFS_DIAGNOSTICS_CONCAT(_lfs_trace_scope_, __LINE__)(name)
+    ::geosun::splat::diagnostics::TraceScope LFS_DIAGNOSTICS_CONCAT(_lfs_trace_scope_, __LINE__)(name)
 #define LFS_GPU_TIME(name, stream)                                                           \
-    ::lfs::diagnostics::GpuTimeScope LFS_DIAGNOSTICS_CONCAT(_lfs_gpu_time_scope_, __LINE__)( \
+    ::geosun::splat::diagnostics::GpuTimeScope LFS_DIAGNOSTICS_CONCAT(_lfs_gpu_time_scope_, __LINE__)( \
         name, static_cast<void*>(stream))
 #define LFS_GAUGE(key, value) \
-    ::lfs::diagnostics::VramProfiler::instance().setGauge(key, static_cast<double>(value))
+    ::geosun::splat::diagnostics::VramProfiler::instance().setGauge(key, static_cast<double>(value))
 #define LFS_COUNTER_ADD(key, n)                                                            \
-    ::lfs::diagnostics::VramProfiler::instance().addCounter(key,                           \
+    ::geosun::splat::diagnostics::VramProfiler::instance().addCounter(key,                           \
                                                             static_cast<std::uint64_t>(n), \
                                                             true)
 #define LFS_COUNTER_TOTAL_ADD(key, n)                                                      \
-    ::lfs::diagnostics::VramProfiler::instance().addCounter(key,                           \
+    ::geosun::splat::diagnostics::VramProfiler::instance().addCounter(key,                           \
                                                             static_cast<std::uint64_t>(n), \
                                                             false)
 #define LFS_HIST(key, value) \
-    ::lfs::diagnostics::VramProfiler::instance().recordHistogram(key, static_cast<double>(value))
+    ::geosun::splat::diagnostics::VramProfiler::instance().recordHistogram(key, static_cast<double>(value))

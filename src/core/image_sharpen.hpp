@@ -7,7 +7,7 @@
 #include <optional>
 #include <string_view>
 
-namespace lfs::core {
+namespace geosun::splat::core {
 
     enum class SharpenKernel : std::uint8_t {
         Usm,
@@ -53,4 +53,4 @@ namespace lfs::core {
         bool operator==(const SharpenParams&) const = default;
     };
 
-} // namespace lfs::core
+} // namespace geosun::splat::core

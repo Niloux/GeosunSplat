@@ -14,7 +14,7 @@
 #include <cuda_runtime.h>
 #include <type_traits>
 
-namespace lfs::core {
+namespace geosun::splat::core {
     namespace warp_ops {
 
         // ============= WARP-LEVEL REDUCTIONS (NO SHARED MEMORY!) =============
@@ -512,4 +512,4 @@ namespace lfs::core {
         }
 
     } // namespace warp_ops
-} // namespace lfs::core
+} // namespace geosun::splat::core

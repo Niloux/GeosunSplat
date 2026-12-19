@@ -9,7 +9,7 @@
 
 #include <glm/glm.hpp>
 
-namespace lfs::core {
+namespace geosun::splat::core {
 
     struct Mesh2SplatOptions {
         static constexpr int kMinResolution = 16;
@@ -23,4 +23,4 @@ namespace lfs::core {
 
     using Mesh2SplatProgressCallback = std::function<bool(float progress, const std::string& stage)>;
 
-} // namespace lfs::core
+} // namespace geosun::splat::core

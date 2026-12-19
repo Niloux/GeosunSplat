@@ -12,7 +12,7 @@
 #include <string>
 #include <vector>
 
-namespace lfs::core {
+namespace geosun::splat::core {
 
     class Tensor;
     struct LazyExprState;
@@ -148,4 +148,4 @@ namespace lfs::core {
 
     } // namespace internal
 
-} // namespace lfs::core
+} // namespace geosun::splat::core

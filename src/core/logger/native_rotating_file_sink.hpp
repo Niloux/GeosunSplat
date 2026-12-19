@@ -12,7 +12,7 @@
 #include <spdlog/sinks/base_sink.h>
 #include <xxhash.h>
 
-namespace lfs::core {
+namespace geosun::splat::core {
     // spdlog's installed narrow-filename ABI cannot open Unicode Windows paths.
     // Keep formatting/locking in spdlog and put only file I/O through our adapter.
     class NativeRotatingFileSink final : public spdlog::sinks::base_sink<std::mutex> {
@@ -43,9 +43,9 @@ namespace lfs::core {
             name += path.extension();
             if (name.native().size() > 255) {
 #ifdef _WIN32
-                const auto original = path_to_utf8(lfs::core::detail::artifact_filename_key(path));
+                const auto original = path_to_utf8(geosun::splat::core::detail::artifact_filename_key(path));
 #else
-                const auto original = lfs::core::detail::artifact_filename_key(path).native();
+                const auto original = geosun::splat::core::detail::artifact_filename_key(path).native();
 #endif
                 const auto key = XXH3_128bits(original.data(), original.size());
                 name = utf8_to_path(std::format(".lfs-log-{:016x}{:016x}.{}.log", key.high64, key.low64, index));
@@ -131,4 +131,4 @@ namespace lfs::core {
         std::FILE* file_ = nullptr;
         bool rotation_failed_ = false;
     };
-} // namespace lfs::core
+} // namespace geosun::splat::core

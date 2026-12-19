@@ -33,7 +33,7 @@
 #include <stdexcept>
 #include <string_view>
 
-namespace lfs::core {
+namespace geosun::splat::core {
     namespace param {
         namespace {
             using prop::PropertyMeta;
@@ -510,12 +510,12 @@ namespace lfs::core {
                 }
             }
 
-            [[nodiscard]] lfs::Error config_import_error(std::string detail, const std::filesystem::path& path) {
-                lfs::SmallFields fields;
+            [[nodiscard]] geosun::splat::Error config_import_error(std::string detail, const std::filesystem::path& path) {
+                geosun::splat::SmallFields fields;
                 fields.add("path", path_to_utf8(path));
-                return lfs::make_error(lfs::ErrorInit{
-                    .code = lfs::ErrorCode::InvalidArgument,
-                    .domain = lfs::ErrorDomain::IO,
+                return geosun::splat::make_error(geosun::splat::ErrorInit{
+                    .code = geosun::splat::ErrorCode::InvalidArgument,
+                    .domain = geosun::splat::ErrorDomain::IO,
                     .user_message = "The config file could not be imported.",
                     .detail = std::move(detail),
                     .detection = LFS_SOURCE_SITE_CURRENT(),
@@ -524,7 +524,7 @@ namespace lfs::core {
             }
 
             std::expected<nlohmann::json, std::string> read_json_file(const std::filesystem::path& path) {
-                if (!lfs::core::native_fs::exists(path)) {
+                if (!geosun::splat::core::native_fs::exists(path)) {
                     return std::unexpected(std::format("Config file not found: {}", path_to_utf8(path)));
                 }
 
@@ -821,7 +821,7 @@ namespace lfs::core {
                 auto absolute = std::filesystem::absolute(utf8_to_path(std::string(path)), error);
                 if (error)
                     return std::string(path);
-                auto canonical = lfs::core::native_fs::weakly_canonical(absolute, error);
+                auto canonical = geosun::splat::core::native_fs::weakly_canonical(absolute, error);
                 return path_to_utf8((error ? absolute : canonical).lexically_normal());
             };
             if (const auto file = eval_mask_splat_file(spec))
@@ -838,11 +838,11 @@ namespace lfs::core {
             return normalize_path(spec);
         }
 
-        lfs::Result<std::vector<EvalPixelSet>> parse_eval_pixel_sets(const std::string_view list) {
+        geosun::splat::Result<std::vector<EvalPixelSet>> parse_eval_pixel_sets(const std::string_view list) {
             const auto invalid = [](std::string reason) {
-                return lfs::make_error(lfs::ErrorInit{
-                    .code = lfs::ErrorCode::InvalidArgument,
-                    .domain = lfs::ErrorDomain::Core,
+                return geosun::splat::make_error(geosun::splat::ErrorInit{
+                    .code = geosun::splat::ErrorCode::InvalidArgument,
+                    .domain = geosun::splat::ErrorDomain::Core,
                     .user_message = std::move(reason),
                     .detection = LFS_SOURCE_SITE_CURRENT(),
                 });
@@ -1157,9 +1157,9 @@ namespace lfs::core {
                     if (path.empty()) {
                         return "--add-splat path cannot be empty";
                     }
-                    if (!add_splats_applied && !lfs::core::native_fs::exists(path)) {
+                    if (!add_splats_applied && !geosun::splat::core::native_fs::exists(path)) {
                         return std::format("Added splat does not exist: '{}'",
-                                           lfs::core::path_to_utf8(path));
+                                           geosun::splat::core::path_to_utf8(path));
                     }
                 }
             }
@@ -1168,7 +1168,7 @@ namespace lfs::core {
 
         std::string DatasetConfig::validate() const {
             // Exports go to output_path / output_name, so the name must stay inside it.
-            if (const auto name = lfs::core::utf8_to_path(output_name);
+            if (const auto name = geosun::splat::core::utf8_to_path(output_name);
                 output_name == "." || name.has_root_path() || name.has_root_name() ||
                 std::ranges::any_of(name, [](const auto& part) { return part == ".."; })) {
                 return "output-name must stay inside the output path (no absolute paths or '..')";
@@ -1218,14 +1218,14 @@ namespace lfs::core {
                                                OutputFormat::SPZ, OutputFormat::GLB, OutputFormat::HTML,
                                                OutputFormat::USD, OutputFormat::USDA, OutputFormat::USDC,
                                                OutputFormat::RAD};
-            const auto name = lfs::core::utf8_to_path(output_name);
+            const auto name = geosun::splat::core::utf8_to_path(output_name);
             const bool names_a_file_type =
                 std::ranges::any_of(kNamedFormats, [&](const OutputFormat format) {
-                    return lfs::core::has_extension(name, output_format_extension(format));
+                    return geosun::splat::core::has_extension(name, output_format_extension(format));
                 });
             if (!names_a_file_type)
                 return output_name;
-            return lfs::core::path_to_utf8(std::filesystem::path(name).replace_extension());
+            return geosun::splat::core::path_to_utf8(std::filesystem::path(name).replace_extension());
         }
 
         OptimizationParameters OptimizationParameters::mrnf_defaults() {
@@ -1454,7 +1454,7 @@ namespace lfs::core {
             return read_optim_params_from_json(path, unused);
         }
 
-        std::expected<TrainingParameters, lfs::Error> read_training_parameters_from_json(
+        std::expected<TrainingParameters, geosun::splat::Error> read_training_parameters_from_json(
             const std::filesystem::path& path,
             const TrainingParameters& defaults) {
             auto json_result = read_json_file(path);
@@ -1743,4 +1743,4 @@ namespace lfs::core {
         }
 
     } // namespace param
-} // namespace lfs::core
+} // namespace geosun::splat::core

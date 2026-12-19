@@ -5,7 +5,7 @@
 
 #include <atomic>
 
-namespace lfs::core::alloc_counter {
+namespace geosun::splat::core::alloc_counter {
     namespace {
         // Process-wide counter living in lfs_core.so so every SO shares one value.
         std::atomic<std::uint64_t> g_device_allocs{0};
@@ -117,4 +117,4 @@ namespace lfs::core::alloc_counter {
         }
     }
 
-} // namespace lfs::core::alloc_counter
+} // namespace geosun::splat::core::alloc_counter

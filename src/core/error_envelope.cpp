@@ -13,7 +13,7 @@
 #include <cstdint>
 #include <string_view>
 
-namespace lfs::core {
+namespace geosun::splat::core {
 
     namespace {
 
@@ -216,4 +216,4 @@ namespace lfs::core {
         return envelope;
     }
 
-} // namespace lfs::core
+} // namespace geosun::splat::core

@@ -35,7 +35,7 @@ extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg
 #define DWMWA_BORDER_COLOR 34
 #endif
 
-namespace lfs::gui {
+namespace geosun::splat::gui {
 
     namespace {
         constexpr wchar_t kWindowClassName[] = L"GeosunSplatWindowClass";
@@ -495,7 +495,7 @@ namespace lfs::gui {
     bool D3D11Host::createDeviceD3D() {
         Microsoft::WRL::ComPtr<IDXGIAdapter1> chosen_adapter;
         Microsoft::WRL::ComPtr<IDXGIFactory1> factory;
-        const int target_cuda_dev = lfs::core::active_cuda_device();
+        const int target_cuda_dev = geosun::splat::core::active_cuda_device();
         if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) {
             for (UINT i = 0;; ++i) {
                 Microsoft::WRL::ComPtr<IDXGIAdapter1> cand;
@@ -522,7 +522,7 @@ namespace lfs::gui {
             DXGI_ADAPTER_DESC1 desc{};
             chosen_adapter->GetDesc1(&desc);
             LOG_INFO("D3D11 selected CUDA-capable DXGI adapter: {}",
-                     lfs::core::wstring_to_utf8(desc.Description));
+                     geosun::splat::core::wstring_to_utf8(desc.Description));
         } else {
             LOG_WARN("No CUDA-matched DXGI adapter found, falling back to default D3D11 hardware adapter");
         }
@@ -834,4 +834,4 @@ namespace lfs::gui {
         return result;
     }
 
-} // namespace lfs::gui
+} // namespace geosun::splat::gui

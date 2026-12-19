@@ -8,7 +8,7 @@
 #include <iosfwd>
 #include <vector>
 
-namespace lfs::training {
+namespace geosun::splat::training {
 
     struct CameraVeilingGlareConfig {
         int height = 32;
@@ -36,9 +36,9 @@ namespace lfs::training {
         CameraVeilingGlare() = default;
         CameraVeilingGlare(int num_cameras, int total_steps, Config config = {});
 
-        void apply_in_place(lfs::core::Tensor& rgb_chw, int cam_slot) const;
-        void backward(const lfs::core::Tensor& grad_rgb_chw, int cam_slot);
-        lfs::core::Tensor step_camera(int cam_slot);
+        void apply_in_place(geosun::splat::core::Tensor& rgb_chw, int cam_slot) const;
+        void backward(const geosun::splat::core::Tensor& grad_rgb_chw, int cam_slot);
+        geosun::splat::core::Tensor step_camera(int cam_slot);
         void zero_grad();
         void log_eval_diagnostics() const;
 
@@ -52,22 +52,22 @@ namespace lfs::training {
         [[nodiscard]] int width() const noexcept { return config_.width; }
         [[nodiscard]] const Config& config() const noexcept { return config_; }
         [[nodiscard]] const std::vector<int>& cam_steps() const noexcept { return cam_steps_; }
-        [[nodiscard]] lfs::core::Tensor& grid() noexcept { return grid_; }
-        [[nodiscard]] const lfs::core::Tensor& grid() const noexcept { return grid_; }
-        [[nodiscard]] lfs::core::Tensor& grad() noexcept { return grad_; }
-        [[nodiscard]] const lfs::core::Tensor& grad() const noexcept { return grad_; }
+        [[nodiscard]] geosun::splat::core::Tensor& grid() noexcept { return grid_; }
+        [[nodiscard]] const geosun::splat::core::Tensor& grid() const noexcept { return grid_; }
+        [[nodiscard]] geosun::splat::core::Tensor& grad() noexcept { return grad_; }
+        [[nodiscard]] const geosun::splat::core::Tensor& grad() const noexcept { return grad_; }
 
     private:
         int num_cameras_ = 0;
         int total_steps_ = 0;
         int slice_elems_ = 0;
         Config config_;
-        lfs::core::Tensor grid_;
-        lfs::core::Tensor grad_;
-        lfs::core::Tensor exp_avg_;
-        lfs::core::Tensor exp_avg_sq_;
-        lfs::core::Tensor reg_loss_buf_;
+        geosun::splat::core::Tensor grid_;
+        geosun::splat::core::Tensor grad_;
+        geosun::splat::core::Tensor exp_avg_;
+        geosun::splat::core::Tensor exp_avg_sq_;
+        geosun::splat::core::Tensor reg_loss_buf_;
         std::vector<int> cam_steps_;
     };
 
-} // namespace lfs::training
+} // namespace geosun::splat::training

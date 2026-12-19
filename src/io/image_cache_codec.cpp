@@ -24,7 +24,7 @@
 #include <string>
 #include <vector>
 
-namespace lfs::io {
+namespace geosun::splat::io {
 
     namespace {
 
@@ -56,29 +56,29 @@ namespace lfs::io {
             }
         }
 
-        lfs::core::DataType sidecar_raw_dtype(const SidecarSampleType type) {
+        geosun::splat::core::DataType sidecar_raw_dtype(const SidecarSampleType type) {
             switch (type) {
-            case SidecarSampleType::UInt8: return lfs::core::DataType::UInt8;
+            case SidecarSampleType::UInt8: return geosun::splat::core::DataType::UInt8;
             // Float16 is the 2-byte container used across GeosunSplat for raw uint16 samples.
-            case SidecarSampleType::UInt16: return lfs::core::DataType::Float16;
-            case SidecarSampleType::Float32: return lfs::core::DataType::Float32;
+            case SidecarSampleType::UInt16: return geosun::splat::core::DataType::Float16;
+            case SidecarSampleType::Float32: return geosun::splat::core::DataType::Float32;
             default: throw std::runtime_error("Unsupported lossless sidecar sample type");
             }
         }
 
         std::vector<uint8_t> read_file_bytes(const std::filesystem::path& path) {
             std::ifstream file;
-            if (!lfs::core::open_file_for_read(path, std::ios::binary | std::ios::ate, file)) {
-                throw std::runtime_error("Failed to open image file: " + lfs::core::path_to_utf8(path));
+            if (!geosun::splat::core::open_file_for_read(path, std::ios::binary | std::ios::ate, file)) {
+                throw std::runtime_error("Failed to open image file: " + geosun::splat::core::path_to_utf8(path));
             }
             const auto file_size = file.tellg();
             if (file_size <= 0) {
-                throw std::runtime_error("Empty or unreadable image file: " + lfs::core::path_to_utf8(path));
+                throw std::runtime_error("Empty or unreadable image file: " + geosun::splat::core::path_to_utf8(path));
             }
             file.seekg(0, std::ios::beg);
             std::vector<uint8_t> buffer(static_cast<size_t>(file_size));
             if (!file.read(reinterpret_cast<char*>(buffer.data()), file_size)) {
-                throw std::runtime_error("Failed to read image file: " + lfs::core::path_to_utf8(path));
+                throw std::runtime_error("Failed to read image file: " + geosun::splat::core::path_to_utf8(path));
             }
             return buffer;
         }
@@ -106,7 +106,7 @@ namespace lfs::io {
         }
 
         struct TensorAllocContext {
-            lfs::core::Tensor* target = nullptr;
+            geosun::splat::core::Tensor* target = nullptr;
             bool grayscale = false;
             int expected_width = 0;
             int expected_height = 0;
@@ -117,27 +117,27 @@ namespace lfs::io {
             if (!ctx || !ctx->target || bytes == 0) {
                 return nullptr;
             }
-            const lfs::core::CUDAStreamGuard guard(stream);
+            const geosun::splat::core::CUDAStreamGuard guard(stream);
             const size_t channels = ctx->grayscale ? 1 : 3;
             const size_t pixels = bytes / channels;
-            const lfs::core::TensorShape shape =
+            const geosun::splat::core::TensorShape shape =
                 (ctx->expected_width > 0 && ctx->expected_height > 0)
                     ? (ctx->grayscale
-                           ? lfs::core::TensorShape({static_cast<size_t>(ctx->expected_height),
+                           ? geosun::splat::core::TensorShape({static_cast<size_t>(ctx->expected_height),
                                                      static_cast<size_t>(ctx->expected_width)})
-                           : lfs::core::TensorShape({static_cast<size_t>(ctx->expected_height),
+                           : geosun::splat::core::TensorShape({static_cast<size_t>(ctx->expected_height),
                                                      static_cast<size_t>(ctx->expected_width), 3}))
-                    : lfs::core::TensorShape({pixels, channels});
+                    : geosun::splat::core::TensorShape({pixels, channels});
 
             if (ctx->target->is_valid() &&
-                ctx->target->device() == lfs::core::Device::CUDA &&
-                ctx->target->dtype() == lfs::core::DataType::UInt8 &&
+                ctx->target->device() == geosun::splat::core::Device::CUDA &&
+                ctx->target->dtype() == geosun::splat::core::DataType::UInt8 &&
                 ctx->target->is_contiguous() &&
                 ctx->target->bytes() == bytes) {
                 ctx->target->set_stream(stream);
                 return ctx->target->ptr<uint8_t>();
             }
-            *ctx->target = lfs::core::Tensor::empty(shape, lfs::core::Device::CUDA, lfs::core::DataType::UInt8);
+            *ctx->target = geosun::splat::core::Tensor::empty(shape, geosun::splat::core::Device::CUDA, geosun::splat::core::DataType::UInt8);
             ctx->target->set_stream(stream);
             return ctx->target->ptr<uint8_t>();
         }
@@ -212,7 +212,7 @@ namespace lfs::io {
 
     } // namespace
 
-    lfs::core::Tensor NvJpegDecoder::load_image_gpu(const std::filesystem::path& path,
+    geosun::splat::core::Tensor NvJpegDecoder::load_image_gpu(const std::filesystem::path& path,
                                                     const int resize_factor,
                                                     const int max_width,
                                                     void* const cuda_stream,
@@ -224,7 +224,7 @@ namespace lfs::io {
             bytes, resize_factor, max_width, cuda_stream, format, output_uint8, masked_fill);
     }
 
-    lfs::core::Tensor NvJpegDecoder::load_image_from_memory_gpu(
+    geosun::splat::core::Tensor NvJpegDecoder::load_image_from_memory_gpu(
         const std::vector<uint8_t>& jpeg_data,
         const int resize_factor,
         const int max_width,
@@ -232,7 +232,7 @@ namespace lfs::io {
         const DecodeFormat format,
         const bool output_uint8,
         const MaskedImageFill* const masked_fill) {
-        using namespace lfs::core;
+        using namespace geosun::splat::core;
         if (jpeg_data.empty()) {
             throw std::runtime_error("Empty JPEG data");
         }
@@ -309,7 +309,7 @@ namespace lfs::io {
             const size_t H = static_cast<size_t>(src_height);
             const size_t W = static_cast<size_t>(src_width);
             if (format == DecodeFormat::Mask || format == DecodeFormat::MaskNearest) {
-                output_tensor = lfs::core::cuda::normalize_mask_bytes(decoded_aux).reshape(TensorShape({H, W}));
+                output_tensor = geosun::splat::core::cuda::normalize_mask_bytes(decoded_aux).reshape(TensorShape({H, W}));
             } else {
                 output_tensor = Tensor::empty(TensorShape({H, W}), Device::CUDA, DataType::Float32);
                 output_tensor.set_stream(stream);
@@ -337,14 +337,14 @@ namespace lfs::io {
         return output_tensor;
     }
 
-    std::vector<lfs::core::Tensor> NvJpegDecoder::decode_jpeg_batch_from_spans(
+    std::vector<geosun::splat::core::Tensor> NvJpegDecoder::decode_jpeg_batch_from_spans(
         const std::vector<std::pair<const uint8_t*, size_t>>& jpeg_spans,
         void* const cuda_stream,
         const bool output_uint8,
         const bool synchronize,
-        std::vector<lfs::core::Tensor*>* const reusable_hwc,
-        std::vector<lfs::core::Tensor*>* const reusable_outputs) {
-        using namespace lfs::core;
+        std::vector<geosun::splat::core::Tensor*>* const reusable_hwc,
+        std::vector<geosun::splat::core::Tensor*>* const reusable_outputs) {
+        using namespace geosun::splat::core;
         if (jpeg_spans.empty()) {
             return {};
         }
@@ -433,10 +433,10 @@ namespace lfs::io {
         return outputs;
     }
 
-    std::vector<uint8_t> encode_rgb_to_jpeg(const lfs::core::Tensor& image,
+    std::vector<uint8_t> encode_rgb_to_jpeg(const geosun::splat::core::Tensor& image,
                                             const int quality,
                                             void* const cuda_stream) {
-        using namespace lfs::core;
+        using namespace geosun::splat::core;
         if (!image.is_valid() || image.ndim() != 3) {
             throw std::runtime_error("encode_rgb_to_jpeg expects a valid 3D tensor");
         }
@@ -509,10 +509,10 @@ namespace lfs::io {
         return is_lossless_sidecar_cache(std::span<const uint8_t>(bytes.data(), bytes.size()));
     }
 
-    std::vector<uint8_t> encode_rgb_to_lossless_sidecar(const lfs::core::Tensor& image,
+    std::vector<uint8_t> encode_rgb_to_lossless_sidecar(const geosun::splat::core::Tensor& image,
                                                         const RgbLayout layout,
                                                         void* const cuda_stream) {
-        using namespace lfs::core;
+        using namespace geosun::splat::core;
         if (!image.is_valid() || image.ndim() != 3) {
             throw std::runtime_error("encode_rgb_to_lossless_sidecar expects a 3D tensor");
         }
@@ -558,10 +558,10 @@ namespace lfs::io {
             u16_cpu.bytes());
     }
 
-    std::vector<uint8_t> encode_grayscale_to_lossless_sidecar(const lfs::core::Tensor& image,
+    std::vector<uint8_t> encode_grayscale_to_lossless_sidecar(const geosun::splat::core::Tensor& image,
                                                               void* const cuda_stream,
                                                               const bool eight_bit) {
-        using namespace lfs::core;
+        using namespace geosun::splat::core;
         if (!image.is_valid() || image.ndim() != 2) {
             throw std::runtime_error("encode_grayscale_to_lossless_sidecar expects a 2D [H,W] tensor");
         }
@@ -621,9 +621,9 @@ namespace lfs::io {
             u16_cpu.bytes());
     }
 
-    lfs::core::Tensor decode_lossless_sidecar_raw_to_gpu(const std::span<const uint8_t> bytes,
+    geosun::splat::core::Tensor decode_lossless_sidecar_raw_to_gpu(const std::span<const uint8_t> bytes,
                                                          void* const cuda_stream) {
-        using namespace lfs::core;
+        using namespace geosun::splat::core;
         if (!is_lossless_sidecar_cache(bytes)) {
             throw std::runtime_error("Invalid lossless sidecar header magic");
         }
@@ -677,12 +677,12 @@ namespace lfs::io {
         return gpu;
     }
 
-    lfs::core::Tensor decode_lossless_sidecar_to_gpu(const std::span<const uint8_t> bytes,
+    geosun::splat::core::Tensor decode_lossless_sidecar_to_gpu(const std::span<const uint8_t> bytes,
                                                      void* const cuda_stream,
                                                      const bool synchronize,
                                                      const bool allow_uint8,
                                                      const bool exact_mask) {
-        using namespace lfs::core;
+        using namespace geosun::splat::core;
         const auto stream = static_cast<cudaStream_t>(cuda_stream);
         const CUDAStreamGuard guard(stream);
         auto raw = decode_lossless_sidecar_raw_to_gpu(bytes, cuda_stream);
@@ -695,7 +695,7 @@ namespace lfs::io {
             if (allow_uint8) {
                 out = std::move(raw);
             } else if (exact_mask && channels == 1) {
-                out = lfs::core::cuda::normalize_mask_bytes(raw).reshape(raw.shape());
+                out = geosun::splat::core::cuda::normalize_mask_bytes(raw).reshape(raw.shape());
             } else if (channels == 1) {
                 out = Tensor::empty(raw.shape(), Device::CUDA, DataType::Float32);
                 out.set_stream(stream);
@@ -707,7 +707,7 @@ namespace lfs::io {
             out = Tensor::empty(raw.shape(), Device::CUDA, DataType::Float32);
             out.set_stream(stream);
             if (exact_mask && channels == 1) {
-                lfs::core::cuda::normalize_mask_u16(
+                geosun::splat::core::cuda::normalize_mask_u16(
                     reinterpret_cast<const uint16_t*>(raw.data_ptr()),
                     out.ptr<float>(),
                     height * width,
@@ -727,4 +727,4 @@ namespace lfs::io {
         return out;
     }
 
-} // namespace lfs::io
+} // namespace geosun::splat::io

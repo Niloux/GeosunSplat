@@ -22,7 +22,7 @@
 #include <unordered_map>
 #include <utility>
 
-namespace lfs::diagnostics {
+namespace geosun::splat::diagnostics {
 
     namespace {
 
@@ -1807,4 +1807,4 @@ namespace lfs::diagnostics {
         return std::nullopt;
     }
 
-} // namespace lfs::diagnostics
+} // namespace geosun::splat::diagnostics

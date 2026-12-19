@@ -15,7 +15,7 @@
 #include <tuple>
 #include <unordered_map>
 
-namespace lfs::core::prop {
+namespace geosun::splat::core::prop {
 
     struct PropertyKey {
         std::string group_id;
@@ -464,4 +464,4 @@ namespace lfs::core::prop {
         return operator_arg(std::move(id), std::move(description), PropType::Tensor);
     }
 
-} // namespace lfs::core::prop
+} // namespace geosun::splat::core::prop

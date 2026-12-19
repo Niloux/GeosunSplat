@@ -13,7 +13,7 @@
 #include <variant>
 #include <vector>
 
-namespace lfs::core::prop {
+namespace geosun::splat::core::prop {
 
     enum class PropSource : uint8_t { CPP,
                                       PYTHON };
@@ -166,4 +166,4 @@ namespace lfs::core::prop {
                                                 const std::any& old_value,
                                                 const std::any& new_value)>;
 
-} // namespace lfs::core::prop
+} // namespace geosun::splat::core::prop

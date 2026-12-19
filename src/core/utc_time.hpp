@@ -11,7 +11,7 @@
 #include <sstream>
 #include <string>
 
-namespace lfs::core {
+namespace geosun::splat::core {
 
     [[nodiscard]] inline auto file_time_to_system_clock(const std::filesystem::file_time_type value) {
 #if defined(_MSC_VER)
@@ -36,4 +36,4 @@ namespace lfs::core {
         return output.str();
     }
 
-} // namespace lfs::core
+} // namespace geosun::splat::core

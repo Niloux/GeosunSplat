@@ -7,7 +7,7 @@
 #include "mrnf_kernels.hpp"
 #include <cuda_runtime.h>
 
-namespace lfs::training::mrnf_strategy {
+namespace geosun::splat::training::mrnf_strategy {
 
     // Opacity floor for reach-based retirement and keep-covered protection: splats at or above this
     // opacity are treated as solid surfaces (ranked by pure reach, and eligible for keep-covered
@@ -503,4 +503,4 @@ namespace lfs::training::mrnf_strategy {
         LFS_CUDA_LAUNCH_CHECK(s, "training.mrnf.mark_behind_ghost_prune");
     }
 
-} // namespace lfs::training::mrnf_strategy
+} // namespace geosun::splat::training::mrnf_strategy

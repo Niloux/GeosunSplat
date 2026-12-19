@@ -16,7 +16,7 @@
 #include <string_view>
 #include <unordered_map>
 
-namespace lfs::core::nn::models {
+namespace geosun::splat::core::nn::models {
 
     enum class InputScaling {
         Identity,
@@ -31,25 +31,25 @@ namespace lfs::core::nn::models {
     // LPIPS v0.1 with the VGG16 ImageNet backbone, matching the lpips package.
     class LFS_CORE_API Lpips {
     public:
-        static lfs::Result<Lpips> load(const std::filesystem::path& weights, Device device,
+        static geosun::splat::Result<Lpips> load(const std::filesystem::path& weights, Device device,
                                        std::optional<DataType> compute = std::nullopt,
                                        InputScaling scaling = InputScaling::Identity,
                                        std::size_t activation_budget_bytes = 1536ULL * 1024ULL * 1024ULL);
-        static lfs::Result<Lpips> load(const WeightFile& file, Device device,
+        static geosun::splat::Result<Lpips> load(const WeightFile& file, Device device,
                                        std::optional<DataType> compute = std::nullopt,
                                        InputScaling scaling = InputScaling::Identity,
                                        std::size_t activation_budget_bytes = 1536ULL * 1024ULL * 1024ULL);
 
         // RGB fp32 [0,1] on CUDA, supplied as [3,H,W] or [1,3,H,W].
-        lfs::Result<float> forward(const Tensor& pred, const Tensor& target,
+        geosun::splat::Result<float> forward(const Tensor& pred, const Tensor& target,
                                    std::optional<InputScaling> scaling = std::nullopt);
 
         // Mean over the masked area only: every layer's distance map is weighted by the mask
         // area-pooled to that layer's resolution. mask is CUDA [H,W] with values in [0,1].
-        lfs::Result<float> forward(const Tensor& pred, const Tensor& target, const Tensor& mask,
+        geosun::splat::Result<float> forward(const Tensor& pred, const Tensor& target, const Tensor& mask,
                                    std::optional<InputScaling> scaling = std::nullopt);
 
-        lfs::Result<LpipsTaps> forward_with_taps(const Tensor& pred, const Tensor& target,
+        geosun::splat::Result<LpipsTaps> forward_with_taps(const Tensor& pred, const Tensor& target,
                                                  std::optional<InputScaling> scaling = std::nullopt);
 
         [[nodiscard]] DataType compute_dtype() const { return compute_; }
@@ -69,18 +69,18 @@ namespace lfs::core::nn::models {
             std::array<double, 5> sums{};
         };
 
-        lfs::Result<float> run(const Tensor& pred, const Tensor& target, InputScaling scaling,
+        geosun::splat::Result<float> run(const Tensor& pred, const Tensor& target, InputScaling scaling,
                                LpipsTaps* taps, const MaskWeights* mask = nullptr);
-        lfs::Result<float> run_untiled(const Tensor& pred, const Tensor& target,
+        geosun::splat::Result<float> run_untiled(const Tensor& pred, const Tensor& target,
                                        InputScaling scaling, LpipsTaps* taps,
                                        const MaskWeights* mask);
-        lfs::Result<float> run_tiled(const Tensor& pred, const Tensor& target,
+        geosun::splat::Result<float> run_tiled(const Tensor& pred, const Tensor& target,
                                      InputScaling scaling, const MaskWeights* mask);
         // Fast mode without taps: fused kernels writing ping-pong feature buffers,
         // no activation arena, no intermediate copies.
-        lfs::Result<float> run_fast(const Tensor& pred, const Tensor& target,
+        geosun::splat::Result<float> run_fast(const Tensor& pred, const Tensor& target,
                                     InputScaling scaling, const MaskWeights* mask);
-        std::optional<lfs::Error> validate_pair(const Tensor& pred, const Tensor& target) const;
+        std::optional<geosun::splat::Error> validate_pair(const Tensor& pred, const Tensor& target) const;
         void bind_weights_to_stream(cudaStream_t stream);
         const Tensor& w(std::string_view name) const;
         Tensor conv(const Tensor& x, std::string_view weight, std::string_view bias = {});
@@ -108,4 +108,4 @@ namespace lfs::core::nn::models {
         std::size_t activation_budget_bytes_ = 1536ULL * 1024ULL * 1024ULL;
     };
 
-} // namespace lfs::core::nn::models
+} // namespace geosun::splat::core::nn::models

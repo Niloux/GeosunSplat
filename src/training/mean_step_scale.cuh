@@ -6,7 +6,7 @@
 
 // r_i = clamp(geomean(exp(scaling_raw)) / median, r_min, r_max); apply to the Adam
 // step (not the raw grad). Null/inside-hull mask keeps r_i = 1.
-namespace lfs::training {
+namespace geosun::splat::training {
 
     inline constexpr float kPerSplatMeanStepRatioMin = 1.0f;
     inline constexpr float kPerSplatMeanStepRatioMax = 300.0f;
@@ -25,4 +25,4 @@ namespace lfs::training {
     }
 #endif
 
-} // namespace lfs::training
+} // namespace geosun::splat::training

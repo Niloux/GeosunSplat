@@ -17,13 +17,13 @@ namespace gsplat_lfs {
 
     // Aggregate counts stay int64: oversized ranges are subdivided into whole tiles.
     // A negative GPU count still indicates an internal error.
-    inline lfs::Status validate_intersection_count(const int64_t count) {
+    inline geosun::splat::Status validate_intersection_count(const int64_t count) {
         if (count >= 0) {
             return {};
         }
-        return lfs::Status::failure(lfs::make_error(lfs::ErrorInit{
-            .code = lfs::ErrorCode::Internal,
-            .domain = lfs::ErrorDomain::Rendering,
+        return geosun::splat::Status::failure(geosun::splat::make_error(geosun::splat::ErrorInit{
+            .code = geosun::splat::ErrorCode::Internal,
+            .domain = geosun::splat::ErrorDomain::Rendering,
             .user_message = "gsplat produced an invalid negative intersection count.",
             .detail = std::format("gsplat intersection count {} is negative", count),
             .detection = LFS_SOURCE_SITE_CURRENT(),

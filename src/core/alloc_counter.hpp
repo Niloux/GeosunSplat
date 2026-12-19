@@ -28,7 +28,7 @@
 #include <cstdint>
 #include <string_view>
 
-namespace lfs::core::alloc_counter {
+namespace geosun::splat::core::alloc_counter {
 
     /// Opaque monotonic counter value. Compare with delta_since().
     using Snapshot = std::uint64_t;
@@ -90,4 +90,4 @@ namespace lfs::core::alloc_counter {
         bool active_ = false;
     };
 
-} // namespace lfs::core::alloc_counter
+} // namespace geosun::splat::core::alloc_counter

@@ -20,7 +20,7 @@
 #include <execinfo.h>
 #endif
 
-namespace lfs::core {
+namespace geosun::splat::core {
 
 // Enable/disable profiling at compile time (controlled by CMake)
 #ifndef LFS_ALLOCATION_PROFILING_ENABLED
@@ -255,12 +255,12 @@ namespace lfs::core {
 
                         // Filter out tensor library internals, libc frames, and boilerplate entry points
                         // We want to see APPLICATION code, not tensor/libc/framework implementation details
-                        if (func.find("lfs::core::Tensor") != std::string::npos ||
-                            func.find("lfs::core::tensor") != std::string::npos ||
-                            func.find("lfs::core::TensorImpl") != std::string::npos ||
-                            func.find("lfs::core::internal") != std::string::npos ||
-                            func.find("lfs::core::Application::run") != std::string::npos ||
-                            func.find("lfs::core::run_headless_app") != std::string::npos ||
+                        if (func.find("geosun::splat::core::Tensor") != std::string::npos ||
+                            func.find("geosun::splat::core::tensor") != std::string::npos ||
+                            func.find("geosun::splat::core::TensorImpl") != std::string::npos ||
+                            func.find("geosun::splat::core::internal") != std::string::npos ||
+                            func.find("geosun::splat::core::Application::run") != std::string::npos ||
+                            func.find("geosun::splat::core::run_headless_app") != std::string::npos ||
                             func.find("__libc") != std::string::npos ||
                             func.find("_start") == 0 ||
                             func == "main") {
@@ -724,4 +724,4 @@ namespace lfs::core {
         std::map<std::string, std::vector<int>> lifetime_stats_by_origin_; // Shape|dtype|origin -> list of lifetimes
     };
 
-} // namespace lfs::core
+} // namespace geosun::splat::core

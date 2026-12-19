@@ -5,7 +5,7 @@
 
 #include "core/sh_value_quant.hpp"
 
-namespace lfs::training::sh_value {
+namespace geosun::splat::training::sh_value {
 
     void set_sh_value_quant_enabled_for_testing(const std::optional<bool> enabled) {
         core::sh_value_quant::set_enabled_for_testing(enabled);
@@ -15,4 +15,4 @@ namespace lfs::training::sh_value {
         return core::sh_value_quant::enabled();
     }
 
-} // namespace lfs::training::sh_value
+} // namespace geosun::splat::training::sh_value

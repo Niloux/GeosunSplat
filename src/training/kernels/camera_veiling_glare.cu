@@ -10,7 +10,7 @@
 #include <cmath>
 #include <cuda_runtime.h>
 
-namespace lfs::training::kernels {
+namespace geosun::splat::training::kernels {
 
     namespace {
 
@@ -167,7 +167,7 @@ namespace lfs::training::kernels {
                 }
             }
 
-            const float block_sum = lfs::core::warp_ops::block_reduce_sum(local_sum);
+            const float block_sum = geosun::splat::core::warp_ops::block_reduce_sum(local_sum);
             if (threadIdx.x == 0) {
                 grad_grid_cam[cell_idx] += block_sum;
             }
@@ -243,7 +243,7 @@ namespace lfs::training::kernels {
             }
 
             if (reg_loss_out) {
-                const float total_loss = lfs::core::warp_ops::block_reduce_sum(local_loss);
+                const float total_loss = geosun::splat::core::warp_ops::block_reduce_sum(local_loss);
                 if (threadIdx.x == 0) {
                     *reg_loss_out = total_loss;
                 }
@@ -418,4 +418,4 @@ namespace lfs::training::kernels {
         LFS_CUDA_LAUNCH_CHECK(stream, "training.veiling_glare.adam_step");
     }
 
-} // namespace lfs::training::kernels
+} // namespace geosun::splat::training::kernels

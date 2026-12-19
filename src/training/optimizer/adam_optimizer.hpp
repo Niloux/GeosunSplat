@@ -30,7 +30,7 @@
  * Set initial_capacity to max Gaussians to avoid reallocations during MCMC.
  */
 
-namespace lfs::training {
+namespace geosun::splat::training {
 
     struct AdamConfig {
         float lr = 1e-3f;
@@ -45,12 +45,12 @@ namespace lfs::training {
     };
 
     struct AdamParamState {
-        lfs::core::Tensor grad; // Gradient (transient, fp32)
+        geosun::splat::core::Tensor grad; // Gradient (transient, fp32)
         // Joint codec: exp_avg holds packed (u,log_s) bytes;
         //   joint_bounds holds float4 per 256-splat block.
-        lfs::core::Tensor exp_avg;
-        lfs::core::Tensor joint_bounds; // [n_bounds, 4] fp32; joint codec only
-        lfs::core::Tensor lazy_step;    // [n_bounds] int32; last materialized step per 256-splat block
+        geosun::splat::core::Tensor exp_avg;
+        geosun::splat::core::Tensor joint_bounds; // [n_bounds, 4] fp32; joint codec only
+        geosun::splat::core::Tensor lazy_step;    // [n_bounds] int32; last materialized step per 256-splat block
         int joint_bits = 0;             // 0=legacy, 8=SH, 16=non-SH
         int64_t step_count = 0;
         size_t capacity = 0; // Primitive rows, or float-layout cells for SH-rest (never packed bytes)
@@ -61,17 +61,17 @@ namespace lfs::training {
     /// grow-only joint (u,log_s) bounds table. Reuses capacity via append_zeros
     /// when possible; only driver-allocates when nb exceeds current capacity.
     /// When @p zero_all is true (compact path), existing storage is zeroed in place.
-    void ensure_joint_bounds_capacity(lfs::core::Tensor& joint_bounds,
+    void ensure_joint_bounds_capacity(geosun::splat::core::Tensor& joint_bounds,
                                       size_t n_prims,
                                       size_t capacity_prims,
-                                      lfs::core::Device device,
+                                      geosun::splat::core::Device device,
                                       bool zero_all = false);
 
     /// Grow, shrink, or initialize per-256-splat-block lazy step tracking tensor.
-    void ensure_lazy_step_capacity(lfs::core::Tensor& lazy_step,
+    void ensure_lazy_step_capacity(geosun::splat::core::Tensor& lazy_step,
                                    size_t n_prims,
                                    size_t capacity_prims,
-                                   lfs::core::Device device,
+                                   geosun::splat::core::Device device,
                                    int32_t init_step,
                                    bool reset_all);
 
@@ -97,7 +97,7 @@ namespace lfs::training {
 
     class AdamOptimizer {
     public:
-        explicit AdamOptimizer(lfs::core::SplatData& splat_data, const AdamConfig& config);
+        explicit AdamOptimizer(geosun::splat::core::SplatData& splat_data, const AdamConfig& config);
 
         // Extra headroom learned from memory pressure over this optimizer's lifetime.
         void raise_vram_growth_reserve(size_t bytes);
@@ -106,8 +106,8 @@ namespace lfs::training {
         // Run a single optimization step.
         void step(int iteration);
         void flush_lazy_steps();
-        void set_frozen_mask(lfs::core::Tensor mask);
-        [[nodiscard]] const lfs::core::Tensor& frozen_mask() const { return frozen_mask_; }
+        void set_frozen_mask(geosun::splat::core::Tensor mask);
+        [[nodiscard]] const geosun::splat::core::Tensor& frozen_mask() const { return frozen_mask_; }
         void set_frozen_lr_scale(float scale);
         void set_gut_sh0_fusion(const bool enabled, const float dc_weight = 0.0f,
                                 const float dc_max_rgb = 1.0f) noexcept {
@@ -138,18 +138,18 @@ namespace lfs::training {
         [[nodiscard]] float sb_min_beta() const noexcept { return sb_min_beta_; }
         [[nodiscard]] float sb_color_reg() const noexcept { return sb_color_reg_; }
         [[nodiscard]] float sb_chroma_reg() const noexcept { return sb_chroma_reg_; }
-        void set_crop_damping_mask(lfs::core::Tensor mask);
+        void set_crop_damping_mask(geosun::splat::core::Tensor mask);
         // Rows whose refine, sampling and keep scores are scaled by cropbox_lr_scale.
-        void set_crop_score_mask(lfs::core::Tensor mask);
+        void set_crop_score_mask(geosun::splat::core::Tensor mask);
         // Rows inside the crop box ROI and the share of new splats they receive.
-        void set_crop_roi_rows(lfs::core::Tensor rows, float growth_inside);
+        void set_crop_roi_rows(geosun::splat::core::Tensor rows, float growth_inside);
         void set_cropbox_lr_scale(float scale);
         void set_per_splat_mean_step(bool enabled, float median_extent);
         // Retain the allocation for both explicit and fused Adam; CPU inputs are uploaded.
-        void set_mean_step_far_mask(lfs::core::Tensor mask);
+        void set_mean_step_far_mask(geosun::splat::core::Tensor mask);
         // Ray-depth coordinate (lfs/training/ray_depth_step.cuh): CUDA float32 [N, kStateStride] rows that
         // follow the splats, and the coordinate's step bound; an empty tensor or a zero bound turns it off.
-        void set_ray_depth(lfs::core::Tensor state, float lr);
+        void set_ray_depth(geosun::splat::core::Tensor state, float lr);
         // Camera centre (CUDA float[3]) and far plane of the view whose gradients the next unfused step applies.
         void set_ray_depth_view(const float* camera_position, float far_limit) noexcept;
         // The next step's loss compares rendered depth with an external depth target, which a move along the
@@ -158,7 +158,7 @@ namespace lfs::training {
         [[nodiscard]] bool will_run_ray_depth_step() const noexcept {
             return ray_depth_camera_ != nullptr && !ray_depth_skip_;
         }
-        [[nodiscard]] const lfs::core::Tensor& ray_depth_state() const noexcept { return ray_depth_state_; }
+        [[nodiscard]] const geosun::splat::core::Tensor& ray_depth_state() const noexcept { return ray_depth_state_; }
         void set_screen_share_cap(const float* max_share, int n, float limit, float penalty);
         void refresh_screen_share_buffer();
         // Collection is independent of the hinge: refinement can still consume
@@ -171,13 +171,13 @@ namespace lfs::training {
             return mean_step_far_mask_;
         }
         [[nodiscard]] int mean_step_far_mask_n() const noexcept { return mean_step_far_mask_n_; }
-        [[nodiscard]] const lfs::core::Tensor& crop_damping_mask() const noexcept {
+        [[nodiscard]] const geosun::splat::core::Tensor& crop_damping_mask() const noexcept {
             return crop_damping_mask_;
         }
-        [[nodiscard]] const lfs::core::Tensor& crop_score_mask() const noexcept {
+        [[nodiscard]] const geosun::splat::core::Tensor& crop_score_mask() const noexcept {
             return crop_score_mask_;
         }
-        [[nodiscard]] const lfs::core::Tensor& crop_roi_rows() const noexcept {
+        [[nodiscard]] const geosun::splat::core::Tensor& crop_roi_rows() const noexcept {
             return crop_roi_rows_;
         }
         [[nodiscard]] float cropbox_growth_inside() const noexcept { return cropbox_growth_inside_; }
@@ -188,7 +188,7 @@ namespace lfs::training {
         void allocate_gradients(size_t capacity);
         void zero_grad(int iteration);
         void release_grad(ParamType type);
-        lfs::core::Tensor& get_grad(ParamType type);
+        geosun::splat::core::Tensor& get_grad(ParamType type);
 
         // Learning rate
         void set_lr(float lr) { config_.lr = lr; }
@@ -209,8 +209,8 @@ namespace lfs::training {
         }
 
         // MCMC operations (atomically update params + optimizer state)
-        void add_new_params(ParamType type, const lfs::core::Tensor& new_values, bool validate = false);
-        void add_new_params_gather(ParamType type, const lfs::core::Tensor& indices);
+        void add_new_params(ParamType type, const geosun::splat::core::Tensor& new_values, bool validate = false);
+        void add_new_params_gather(ParamType type, const geosun::splat::core::Tensor& indices);
 
         // preflight exportable capacity for a densify grow of
         /// `n_new` rows BEFORE any free_mask / param mutation. Returns false when
@@ -221,9 +221,9 @@ namespace lfs::training {
         // Low-level state manipulation
         void reset_state_at_indices(ParamType type, const std::vector<int64_t>& indices);
         // Keeps CUDA-resident indices on device; accepts int32 or int64 tensors.
-        void reset_state_at_indices(ParamType type, const lfs::core::Tensor& indices);
+        void reset_state_at_indices(ParamType type, const geosun::splat::core::Tensor& indices);
         void extend_state_for_new_params(ParamType type, size_t n_new);
-        void extend_state_by_gather(ParamType type, const lfs::core::Tensor& indices);
+        void extend_state_by_gather(ParamType type, const geosun::splat::core::Tensor& indices);
 
         // State access
         const AdamParamState* get_state(ParamType type) const;
@@ -239,10 +239,10 @@ namespace lfs::training {
         // A finished run keeps its moments for a later project save, but nothing reads them on the device until
         // then: the moments move and come back byte for byte, and the transient gradients are dropped. Returns the
         // bytes moved. A failure part way leaves each moment whole on one device or the other.
-        size_t move_moments_to(lfs::core::Device device);
+        size_t move_moments_to(geosun::splat::core::Device device);
         [[nodiscard]] bool moments_on_host() const noexcept;
         // Makes the next moves to `to` fail after this many moments, as an allocation that fails there would.
-        static void fail_moment_moves_for_testing(lfs::core::Device to, std::optional<size_t> after_moments);
+        static void fail_moment_moves_for_testing(geosun::splat::core::Device to, std::optional<size_t> after_moments);
 
         // Control notifications for external mutations
         void reset_state(ParamType type);
@@ -256,27 +256,27 @@ namespace lfs::training {
         static void note_slow_path_grow(const char* site, const std::string& name);
         std::atomic<size_t> vram_growth_reserve_{0};
         AdamConfig config_;
-        lfs::core::SplatData& splat_data_;
+        geosun::splat::core::SplatData& splat_data_;
         std::unordered_map<std::string, AdamParamState> states_;
-        lfs::core::Tensor frozen_mask_;
+        geosun::splat::core::Tensor frozen_mask_;
         float frozen_lr_scale_ = 0.0f;
-        lfs::core::Tensor crop_damping_mask_;
-        lfs::core::Tensor crop_score_mask_;
-        lfs::core::Tensor crop_roi_rows_;
+        geosun::splat::core::Tensor crop_damping_mask_;
+        geosun::splat::core::Tensor crop_score_mask_;
+        geosun::splat::core::Tensor crop_roi_rows_;
         float cropbox_growth_inside_ = 1.0f;
         float cropbox_lr_scale_ = 1.0f;
         bool per_splat_mean_step_ = false;
         float mean_step_median_extent_ = 0.0f;
-        lfs::core::Tensor mean_step_far_mask_storage_;
+        geosun::splat::core::Tensor mean_step_far_mask_storage_;
         const bool* mean_step_far_mask_ = nullptr;
         int mean_step_far_mask_n_ = 0;
-        lfs::core::Tensor ray_depth_state_;
+        geosun::splat::core::Tensor ray_depth_state_;
         float ray_depth_lr_ = 0.0f;
         const float* ray_depth_camera_ = nullptr;
         float ray_depth_far_limit_ = 0.0f;
         bool ray_depth_skip_ = false;
         // [N] between the halves of an unfused step: the proposed dt.
-        lfs::core::Tensor ray_depth_scratch_;
+        geosun::splat::core::Tensor ray_depth_scratch_;
         const float* screen_share_max_ = nullptr;
         int screen_share_n_ = 0;
         float screen_share_limit_ = 0.0f;
@@ -295,7 +295,7 @@ namespace lfs::training {
         float sb_color_reg_ = 0.0f;
         float sb_chroma_reg_ = 0.0f;
 
-        lfs::core::Tensor& get_param(ParamType type);
+        geosun::splat::core::Tensor& get_param(ParamType type);
         std::string param_name(ParamType type) const;
         void init_state(ParamType type, bool allocate_grad = false);
         void ensure_grad(ParamType type);
@@ -309,7 +309,7 @@ namespace lfs::training {
         // byte buffer length is the swizzled float count while the scale count is per-primitive.
         // A zero scale dequantises to a zero moment regardless of the stored byte, so fresh /
         // reset rows only need their scale zeroed.
-        void alloc_quantized_state(ParamType type, AdamParamState& state, const lfs::core::Tensor& param,
+        void alloc_quantized_state(ParamType type, AdamParamState& state, const geosun::splat::core::Tensor& param,
                                    size_t moment_capacity, size_t prim_capacity);
         size_t scale_row_count(ParamType type) const;
         const bool* frozen_mask_ptr() const;
@@ -323,4 +323,4 @@ namespace lfs::training {
         size_t compute_state_growth(ParamType type, size_t n_new) const;
     };
 
-} // namespace lfs::training
+} // namespace geosun::splat::training

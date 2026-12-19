@@ -24,7 +24,7 @@
 #include <stdexcept>
 #include <utility>
 
-namespace lfs::training::morton {
+namespace geosun::splat::training::morton {
     namespace {
         using core::BoundaryMode;
         using core::DataType;
@@ -64,7 +64,7 @@ namespace lfs::training::morton {
         void copy_back(Tensor& live, const void* source, const std::size_t bytes, cudaStream_t stream) {
             LFS_CUDA_CHECK(cudaMemcpyAsync(live.data_ptr(), source, bytes, cudaMemcpyDeviceToDevice, stream));
             if (live.stream() != stream) {
-                lfs::core::waitForCUDAStream(live.stream(), stream);
+                geosun::splat::core::waitForCUDAStream(live.stream(), stream);
             }
         }
 
@@ -116,7 +116,7 @@ namespace lfs::training::morton {
             LFS_ASSERT_MSG(staged.is_valid(), "Morton reorder scratch does not cover a row tensor");
             live.index_select_into(staged, dim, perm, BoundaryMode::Assert);
             live.copy_from(staged);
-            lfs::core::waitForCUDAStream(stream, live.stream());
+            geosun::splat::core::waitForCUDAStream(stream, live.stream());
         }
 
         // Gathers the first perm.numel() rows into the scratch and copies them
@@ -155,22 +155,22 @@ namespace lfs::training::morton {
             if (bounds.stream() != stream) {
                 bounds.set_stream(stream);
             }
-            lfs::core::waitForCUDAStream(stream, live.stream());
-            lfs::core::waitForCUDAStream(stream, bounds.stream());
-            lfs::core::waitForCUDAStream(stream, perm.stream());
+            geosun::splat::core::waitForCUDAStream(stream, live.stream());
+            geosun::splat::core::waitForCUDAStream(stream, bounds.stream());
+            geosun::splat::core::waitForCUDAStream(stream, perm.stream());
 
             const auto* src_u16 = reinterpret_cast<const std::uint16_t*>(
-                lfs::core::resolve_exportable_device_ptr(live));
+                geosun::splat::core::resolve_exportable_device_ptr(live));
             const auto* src_bounds = static_cast<const float*>(
-                lfs::core::resolve_exportable_device_ptr(bounds));
+                geosun::splat::core::resolve_exportable_device_ptr(bounds));
             const auto* perm_ptr = perm.ptr<std::int64_t>();
 
             Tensor dest_bounds = bounds_scratch.take({n_bound_floats}, stream);
             dest_bounds.zero_();
             auto* dest_mm = static_cast<float*>(
-                lfs::core::resolve_exportable_device_ptr(dest_bounds));
+                geosun::splat::core::resolve_exportable_device_ptr(dest_bounds));
             auto* live_codes = reinterpret_cast<std::uint16_t*>(
-                lfs::core::resolve_exportable_device_ptr(live));
+                geosun::splat::core::resolve_exportable_device_ptr(live));
 
             if (auto* dest_codes = static_cast<std::uint16_t*>(scratch.zeroed(n_cells * sizeof(std::uint16_t)))) {
                 core::sh_value_quant::encode_shN_u16_gathered(
@@ -201,7 +201,7 @@ namespace lfs::training::morton {
                 }
             }
             LFS_CUDA_CHECK(cudaMemcpyAsync(
-                lfs::core::resolve_exportable_device_ptr(bounds),
+                geosun::splat::core::resolve_exportable_device_ptr(bounds),
                 dest_mm,
                 n_bound_floats * sizeof(float),
                 cudaMemcpyDeviceToDevice,
@@ -268,7 +268,7 @@ namespace lfs::training::morton {
                 return;
             }
             LiveModelMutationGuard mutation_guard("permute_shN");
-            if (splat.shN_value_quantized() && shN.dtype() == lfs::core::DataType::Float16) {
+            if (splat.shN_value_quantized() && shN.dtype() == geosun::splat::core::DataType::Float16) {
                 permute_shN_q16(splat, perm, stream, scratch, bounds_scratch);
                 return;
             }
@@ -276,7 +276,7 @@ namespace lfs::training::morton {
         }
     } // namespace
 
-    void permute_shN(core::SplatData& splat, const lfs::core::Tensor& perm, cudaStream_t stream) {
+    void permute_shN(core::SplatData& splat, const geosun::splat::core::Tensor& perm, cudaStream_t stream) {
         if (stream == nullptr) {
             stream = core::getCurrentCUDAStream();
         }
@@ -318,9 +318,9 @@ namespace lfs::training::morton {
                     !state->joint_bounds.is_valid()) {
                     continue;
                 }
-                lfs::core::waitForCUDAStream(stream, state->exp_avg.stream());
-                lfs::core::waitForCUDAStream(stream, state->joint_bounds.stream());
-                lfs::core::waitForCUDAStream(stream, perm.stream());
+                geosun::splat::core::waitForCUDAStream(stream, state->exp_avg.stream());
+                geosun::splat::core::waitForCUDAStream(stream, state->joint_bounds.stream());
+                geosun::splat::core::waitForCUDAStream(stream, perm.stream());
 
                 const int bpc = joint_adam::bytes_per_cell(state->joint_bits);
                 if (bpc <= 0 || state->exp_avg.ndim() != 2) {
@@ -349,7 +349,7 @@ namespace lfs::training::morton {
                 state->exp_avg.copy_from(dest_packed);
                 state->joint_bounds.copy_from(dest_bounds);
                 // The next borrow waits for this copy-back.
-                lfs::core::waitForCUDAStream(stream, state->exp_avg.stream());
+                geosun::splat::core::waitForCUDAStream(stream, state->exp_avg.stream());
             }
         }
     } // namespace
@@ -570,10 +570,10 @@ namespace lfs::training::morton {
         // substantial reserved/unused tail, but avoid paying a device-wide
         // sync for small tails on every reorder.
         constexpr std::size_t MORTON_TRIM_UNUSED_THRESHOLD = 64ULL << 20;
-        lfs::core::Tensor::trim_memory_pool_if_reserved_unused_exceeds(
+        geosun::splat::core::Tensor::trim_memory_pool_if_reserved_unused_exceeds(
             MORTON_TRIM_UNUSED_THRESHOLD);
         result.applied = true;
         return result;
     }
 
-} // namespace lfs::training::morton
+} // namespace geosun::splat::training::morton

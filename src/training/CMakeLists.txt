@@ -59,7 +59,7 @@ target_include_directories(gsplat_training_kernels
 
 target_link_libraries(gsplat_training_kernels
     PUBLIC
-        gsplat_core      # For lfs::core::Tensor (tensor merged into gsplat_core)
+        gsplat_core      # For geosun::splat::core::Tensor (tensor merged into gsplat_core)
         CUDA::cudart
 )
 
@@ -181,5 +181,5 @@ message(STATUS "+---------------------------------------------------------------
 message(STATUS "|  gsplat_training - Training Module with Optimizer & Losses       |")
 message(STATUS "+------------------------------------------------------------------+")
 message(STATUS "  - Contains: AdamOptimizer, LR Schedulers, Losses (LibTorch-free API)")
-message(STATUS "  - Namespace: lfs::training")
+message(STATUS "  - Namespace: geosun::splat::training")
 message(STATUS "  - Uses: CUDA kernels from gsplat_training_kernels, gsplat_adam_cuda, gsplat_raster_backend")

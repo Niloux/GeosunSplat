@@ -22,7 +22,7 @@
 #include <thrust/sort.h>
 #include <thrust/transform_reduce.h>
 
-namespace lfs::core::tensor_ops {
+namespace geosun::splat::core::tensor_ops {
 
     namespace {
 
@@ -278,4 +278,4 @@ namespace lfs::core::tensor_ops {
         }
     }
 
-} // namespace lfs::core::tensor_ops
+} // namespace geosun::splat::core::tensor_ops

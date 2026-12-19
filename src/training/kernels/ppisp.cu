@@ -14,7 +14,7 @@
 
 #include "kernel_stream.hpp"
 
-namespace lfs::training::kernels {
+namespace geosun::splat::training::kernels {
 
     namespace {
         constexpr int PPISP_BLOCK_SIZE = 256;
@@ -882,4 +882,4 @@ namespace lfs::training::kernels {
         LFS_CUDA_CHECK_MSG(cudaGetLastError(), "PPISP init kernel launch failed");
     }
 
-} // namespace lfs::training::kernels
+} // namespace geosun::splat::training::kernels

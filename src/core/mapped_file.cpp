@@ -19,7 +19,7 @@
 #include <unistd.h>
 #endif
 
-namespace lfs::core {
+namespace geosun::splat::core {
 
 #ifdef _WIN32
     namespace {
@@ -125,4 +125,4 @@ namespace lfs::core {
         size_ = 0;
     }
 
-} // namespace lfs::core
+} // namespace geosun::splat::core

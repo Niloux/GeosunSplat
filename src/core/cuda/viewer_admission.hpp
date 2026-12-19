@@ -7,7 +7,7 @@
 #include <chrono>
 #include <cstdint>
 
-namespace lfs::core {
+namespace geosun::splat::core {
 
     // Host-only forecast of a navigating viewer's next scratch request. The
     // acquire-to-request period excludes the admission wait, so late training
@@ -67,4 +67,4 @@ namespace lfs::core {
         bool preparing_ = false;
     };
 
-} // namespace lfs::core
+} // namespace geosun::splat::core

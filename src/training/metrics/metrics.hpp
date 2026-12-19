@@ -29,11 +29,11 @@
 #include <string>
 #include <vector>
 
-namespace lfs::io {
+namespace geosun::splat::io {
     class MaskDirCache;
 }
 
-namespace lfs::training {
+namespace geosun::splat::training {
 
     // Peak Signal-to-Noise Ratio
     class PSNR {
@@ -41,8 +41,8 @@ namespace lfs::training {
         explicit PSNR(const float data_range = 1.0f) : data_range_(data_range) {
         }
 
-        float compute(const lfs::core::Tensor& pred, const lfs::core::Tensor& target,
-                      const lfs::core::Tensor& mask = {}) const;
+        float compute(const geosun::splat::core::Tensor& pred, const geosun::splat::core::Tensor& target,
+                      const geosun::splat::core::Tensor& mask = {}) const;
 
     private:
         const float data_range_;
@@ -53,19 +53,19 @@ namespace lfs::training {
     public:
         SSIM(bool apply_valid_padding = true);
 
-        float compute(const lfs::core::Tensor& pred, const lfs::core::Tensor& target,
-                      const lfs::core::Tensor& mask = {});
+        float compute(const geosun::splat::core::Tensor& pred, const geosun::splat::core::Tensor& target,
+                      const geosun::splat::core::Tensor& mask = {});
 
         // Preserve complete-window scoring where available; normalize partial windows. Complete windows read the
         // unmasked SSIM map, which shared_map keeps across calls on the same image pair when given.
-        float compute_evaluation(const lfs::core::Tensor& pred, const lfs::core::Tensor& target,
-                                 const lfs::core::Tensor& mask, bool complete_windows_only,
-                                 std::string_view camera_name, lfs::core::Tensor* shared_map = nullptr);
+        float compute_evaluation(const geosun::splat::core::Tensor& pred, const geosun::splat::core::Tensor& target,
+                                 const geosun::splat::core::Tensor& mask, bool complete_windows_only,
+                                 std::string_view camera_name, geosun::splat::core::Tensor* shared_map = nullptr);
 
     private:
-        float compute_impl(const lfs::core::Tensor& pred, const lfs::core::Tensor& target,
-                           const lfs::core::Tensor& mask, bool normalize_windows,
-                           lfs::core::Tensor* shared_map = nullptr);
+        float compute_impl(const geosun::splat::core::Tensor& pred, const geosun::splat::core::Tensor& target,
+                           const geosun::splat::core::Tensor& mask, bool normalize_windows,
+                           geosun::splat::core::Tensor* shared_map = nullptr);
         bool apply_valid_padding_;
     };
 
@@ -85,12 +85,12 @@ namespace lfs::training {
 
     // The scores of every scored pixel set, the headline set's included.
     struct PixelSetScores {
-        std::array<std::optional<MaskSetMetrics>, lfs::core::param::kEvalPixelSets.size()> by_set;
+        std::array<std::optional<MaskSetMetrics>, geosun::splat::core::param::kEvalPixelSets.size()> by_set;
 
-        [[nodiscard]] std::optional<MaskSetMetrics>& operator[](const lfs::core::param::EvalPixelSet set) {
+        [[nodiscard]] std::optional<MaskSetMetrics>& operator[](const geosun::splat::core::param::EvalPixelSet set) {
             return by_set[static_cast<size_t>(set)];
         }
-        [[nodiscard]] const std::optional<MaskSetMetrics>& operator[](const lfs::core::param::EvalPixelSet set) const {
+        [[nodiscard]] const std::optional<MaskSetMetrics>& operator[](const geosun::splat::core::param::EvalPixelSet set) const {
             return by_set[static_cast<size_t>(set)];
         }
         [[nodiscard]] bool any() const {
@@ -99,17 +99,17 @@ namespace lfs::training {
     };
 
     // Key of a pixel set's object in per_image_metrics.json and compare.json.
-    [[nodiscard]] inline constexpr std::string_view pixel_set_json_key(const lfs::core::param::EvalPixelSet set) {
-        return set == lfs::core::param::EvalPixelSet::Mask ? "masked" : lfs::core::param::eval_pixel_set_name(set);
+    [[nodiscard]] inline constexpr std::string_view pixel_set_json_key(const geosun::splat::core::param::EvalPixelSet set) {
+        return set == geosun::splat::core::param::EvalPixelSet::Mask ? "masked" : geosun::splat::core::param::eval_pixel_set_name(set);
     }
 
-    [[nodiscard]] inline constexpr std::string_view pixel_set_label(const lfs::core::param::EvalPixelSet set) {
+    [[nodiscard]] inline constexpr std::string_view pixel_set_label(const geosun::splat::core::param::EvalPixelSet set) {
         switch (set) {
-        case lfs::core::param::EvalPixelSet::Mask:
+        case geosun::splat::core::param::EvalPixelSet::Mask:
             return "Mask";
-        case lfs::core::param::EvalPixelSet::Unmasked:
+        case geosun::splat::core::param::EvalPixelSet::Unmasked:
             return "Unmasked";
-        case lfs::core::param::EvalPixelSet::Inverted:
+        case geosun::splat::core::param::EvalPixelSet::Inverted:
             return "Inverted";
         }
         return "Mask";
@@ -187,7 +187,7 @@ namespace lfs::training {
         size_t rolling_shutter_cameras = 0;
         size_t evaluated_cameras = 0;
         // With scored pixel sets, the fields above are the headline set's.
-        lfs::core::param::EvalPixelSet headline = lfs::core::param::EvalPixelSet::Mask;
+        geosun::splat::core::param::EvalPixelSet headline = geosun::splat::core::param::EvalPixelSet::Mask;
         PixelSetScores sets;
         std::vector<ViewMetrics> views;
         // Per-day export scoring uses the diffuse pass when SB lobes are stripped.
@@ -269,7 +269,7 @@ namespace lfs::training {
                 return value && std::isfinite(*value) ? std::format("{:.4f}", *value) : std::string("-");
             };
             std::vector<std::string> lines;
-            for (const auto pixel_set : lfs::core::param::kEvalPixelSets) {
+            for (const auto pixel_set : geosun::splat::core::param::kEvalPixelSets) {
                 const auto& set = sets[pixel_set];
                 if (set && pixel_set != headline)
                     lines.push_back(std::format("{} PSNR: {}, SSIM: {}, LPIPS: {}{}, pixels: {:.1f}%",
@@ -321,16 +321,16 @@ namespace lfs::training {
         }
     };
 
-    [[nodiscard]] lfs::core::Tensor image_for_metrics_and_save(const lfs::core::Tensor& image);
+    [[nodiscard]] geosun::splat::core::Tensor image_for_metrics_and_save(const geosun::splat::core::Tensor& image);
     // 8 or 16 quantizes to that integer grid, 32 (float references) only clamps to [0, 1].
-    [[nodiscard]] lfs::core::Tensor image_for_metrics(const lfs::core::Tensor& image, int bit_depth);
+    [[nodiscard]] geosun::splat::core::Tensor image_for_metrics(const geosun::splat::core::Tensor& image, int bit_depth);
     [[nodiscard]] int evaluation_bit_depth(const std::filesystem::path& reference,
-                                           lfs::core::param::EvalBitDepth setting);
+                                           geosun::splat::core::param::EvalBitDepth setting);
 
     struct EvaluationViewInputs {
-        lfs::core::Tensor gt_image;
-        lfs::core::Tensor user_mask;
-        lfs::core::Tensor semantic_mask;
+        geosun::splat::core::Tensor gt_image;
+        geosun::splat::core::Tensor user_mask;
+        geosun::splat::core::Tensor semantic_mask;
         int source_width = 0;
         int source_height = 0;
         int bit_depth = 8;
@@ -338,7 +338,7 @@ namespace lfs::training {
 
     struct EvaluationRenderResult {
         RenderOutput output;
-        lfs::core::Tensor raw_image;
+        geosun::splat::core::Tensor raw_image;
     };
 
     struct EvaluationRenderGeometry {
@@ -354,13 +354,13 @@ namespace lfs::training {
     struct PreparedEvaluationView {
         EvaluationViewInputs inputs;
         RenderOutput output;
-        lfs::core::Tensor raw_image;
+        geosun::splat::core::Tensor raw_image;
         // With calibration correction, output.image before it is put on the reference's grid, so the aligned scores
         // round their render once, after aligning it.
-        lfs::core::Tensor unrounded_image;
-        lfs::core::Tensor metric_mask;
-        lfs::core::Tensor semantic_mask;
-        lfs::core::Tensor validity_mask; // [H,W] where the render warped to the source grid has a pixel
+        geosun::splat::core::Tensor unrounded_image;
+        geosun::splat::core::Tensor metric_mask;
+        geosun::splat::core::Tensor semantic_mask;
+        geosun::splat::core::Tensor validity_mask; // [H,W] where the render warped to the source grid has a pixel
         EvaluationRenderGeometry render_geometry;
         bool validity_mask_applied = false;
         bool erode_ssim_mask = false;
@@ -369,40 +369,40 @@ namespace lfs::training {
     };
 
     struct EvaluationMesh {
-        lfs::core::Tensor vertices; // [V,3] CUDA Float32 in the training world frame
-        lfs::core::Tensor indices;  // [F,3] CUDA Int32
+        geosun::splat::core::Tensor vertices; // [V,3] CUDA Float32 in the training world frame
+        geosun::splat::core::Tensor indices;  // [F,3] CUDA Int32
         float z_near = 0.0f;
         bool invert = false;
     };
 
     struct EvaluationPoints {
-        lfs::core::Tensor means; // [N,3] CUDA Float32 in the training world frame
+        geosun::splat::core::Tensor means; // [N,3] CUDA Float32 in the training world frame
         int radius = 2;
         int close = 3;
     };
 
     // A splat whose rendered coverage selects the evaluated pixels.
     struct EvaluationSplat {
-        lfs::core::SplatData model; // CUDA, SH degree 0, in the training world frame
+        geosun::splat::core::SplatData model; // CUDA, SH degree 0, in the training world frame
         float opacity = 0.85f;      // rendered opacity a pixel needs to count as covered
     };
 
     struct EvaluationMaskSources {
         const EvaluationMesh* mesh = nullptr;
         const EvaluationPoints* points = nullptr;
-        const lfs::io::MaskDirCache* folder = nullptr;
+        const geosun::splat::io::MaskDirCache* folder = nullptr;
         const EvaluationSplat* splat = nullptr;
     };
 
-    [[nodiscard]] lfs::Result<EvaluationMesh> load_evaluation_mesh(
+    [[nodiscard]] geosun::splat::Result<EvaluationMesh> load_evaluation_mesh(
         const std::filesystem::path& path, const std::array<float, 3>& training_origin);
 
     // A splat PLY moved into the training frame, kept with its geometry and opacity only.
-    [[nodiscard]] lfs::Result<lfs::core::SplatData> load_evaluation_splat(
+    [[nodiscard]] geosun::splat::Result<geosun::splat::core::SplatData> load_evaluation_splat(
         const std::filesystem::path& path, const std::array<float, 3>& training_origin);
 
     // Positions [N,3] of a splat or point cloud PLY, moved into the training frame.
-    [[nodiscard]] lfs::Result<lfs::core::Tensor> load_evaluation_points(
+    [[nodiscard]] geosun::splat::Result<geosun::splat::core::Tensor> load_evaluation_points(
         const std::filesystem::path& path, const std::array<float, 3>& training_origin);
 
     // Closed box from 8 corners in the training frame, corner index bits = (x, y, z) side; selected exactly like a mesh.
@@ -411,10 +411,10 @@ namespace lfs::training {
         const std::array<float, 6>& box, const std::array<float, 3>& training_origin);
 
     using EvaluationRenderFn =
-        std::function<lfs::Result<EvaluationRenderResult>(lfs::core::Camera&, float)>;
+        std::function<geosun::splat::Result<EvaluationRenderResult>(geosun::splat::core::Camera&, float)>;
     // Receives the dataset view and the camera to render it with, which differs once undistorted or resized.
     using EvaluationViewRenderFn =
-        std::function<lfs::Result<EvaluationRenderResult>(lfs::core::Camera&, lfs::core::Camera&, float)>;
+        std::function<geosun::splat::Result<EvaluationRenderResult>(geosun::splat::core::Camera&, geosun::splat::core::Camera&, float)>;
 
     // Renders warped into a distorted lens are made at this multiple of the warp's pinhole grid.
     inline constexpr int kEvaluationWarpSupersample = 2;
@@ -431,32 +431,32 @@ namespace lfs::training {
         bool score_aligned_override = false;                               // Allow aligned scoring even when report_scores is false
     };
 
-    [[nodiscard]] lfs::Error evaluation_error(std::string detail, lfs::core::SourceSite site);
+    [[nodiscard]] geosun::splat::Error evaluation_error(std::string detail, geosun::splat::core::SourceSite site);
 
     // SSIM counts only complete windows inside the mask; a mask without any keeps partial windows.
-    [[nodiscard]] lfs::core::Tensor ssim_evaluation_mask(
-        const lfs::core::Tensor& mask, bool complete_windows_only, std::string_view camera_name,
+    [[nodiscard]] geosun::splat::core::Tensor ssim_evaluation_mask(
+        const geosun::splat::core::Tensor& mask, bool complete_windows_only, std::string_view camera_name,
         cudaStream_t stream);
 
-    [[nodiscard]] lfs::Result<PreparedEvaluationView> prepare_evaluation_view(
-        lfs::core::Camera& camera,
-        const lfs::core::param::TrainingParameters& params,
+    [[nodiscard]] geosun::splat::Result<PreparedEvaluationView> prepare_evaluation_view(
+        geosun::splat::core::Camera& camera,
+        const geosun::splat::core::param::TrainingParameters& params,
         const EvaluationRenderFn& render,
         const EvaluationViewInputs* cached_inputs = nullptr,
-        lfs::io::PipelinedImageLoader* image_loader = nullptr,
+        geosun::splat::io::PipelinedImageLoader* image_loader = nullptr,
         const EvaluationMaskSources& mask_sources = {},
-        const lfs::core::Tensor& background = {},
+        const geosun::splat::core::Tensor& background = {},
         int warp_supersample = kEvaluationWarpSupersample);
 
     // A loader sized for decoding one evaluation image at a time.
-    [[nodiscard]] std::unique_ptr<lfs::io::PipelinedImageLoader> make_eval_image_loader(
-        const lfs::core::param::TrainingParameters& params);
+    [[nodiscard]] std::unique_ptr<geosun::splat::io::PipelinedImageLoader> make_eval_image_loader(
+        const geosun::splat::core::param::TrainingParameters& params);
 
     // Load parameters that decode path the way camera's reference image is decoded for evaluation, so identical
     // files score identically. undistort=false keeps the image in its own lens when the reference is undistorted.
-    [[nodiscard]] lfs::io::LoadParams evaluation_load_params_like_reference(
-        const std::filesystem::path& path, const lfs::core::Camera& camera,
-        const lfs::core::param::TrainingParameters& params, bool undistort);
+    [[nodiscard]] geosun::splat::io::LoadParams evaluation_load_params_like_reference(
+        const std::filesystem::path& path, const geosun::splat::core::Camera& camera,
+        const geosun::splat::core::param::TrainingParameters& params, bool undistort);
 
     struct NormalMetricsSummary {
         float mean_angle_deg = 0.0f;
@@ -464,15 +464,15 @@ namespace lfs::training {
     };
 
     [[nodiscard]] std::optional<NormalMetricsSummary> compute_normal_metrics(
-        const lfs::core::Tensor& rendered_normal,
-        const lfs::core::Tensor& prior_normal,
-        const lfs::core::Tensor& rendered_alpha,
-        const lfs::core::Tensor& eval_mask = {});
+        const geosun::splat::core::Tensor& rendered_normal,
+        const geosun::splat::core::Tensor& prior_normal,
+        const geosun::splat::core::Tensor& rendered_alpha,
+        const geosun::splat::core::Tensor& eval_mask = {});
 
     [[nodiscard]] std::optional<float> mean_normal_angle_deg(
-        const lfs::core::Tensor& rendered_normal,
-        const lfs::core::Tensor& prior_normal,
-        const lfs::core::Tensor& rendered_alpha);
+        const geosun::splat::core::Tensor& rendered_normal,
+        const geosun::splat::core::Tensor& prior_normal,
+        const geosun::splat::core::Tensor& rendered_alpha);
 
     struct DepthAbsRelSample {
         float u = 0.0f;
@@ -483,13 +483,13 @@ namespace lfs::training {
     // rendered_depth is the rasterizers' accumulated sum(w * d); it is divided by rendered_alpha
     // before scoring, as the depth loss does.
     [[nodiscard]] std::optional<float> median_depth_absrel(
-        const lfs::core::Tensor& rendered_depth,
-        const lfs::core::Tensor& rendered_alpha,
+        const geosun::splat::core::Tensor& rendered_depth,
+        const geosun::splat::core::Tensor& rendered_alpha,
         const std::vector<DepthAbsRelSample>& samples);
 
     [[nodiscard]] std::optional<float> median_depth_absrel_direct(
-        const lfs::core::Tensor& median_depth,
-        const lfs::core::Tensor& rendered_alpha,
+        const geosun::splat::core::Tensor& median_depth,
+        const geosun::splat::core::Tensor& rendered_alpha,
         const std::vector<DepthAbsRelSample>& samples);
 
     // Configured evaluation steps a run with this last iteration never reaches.
@@ -514,7 +514,7 @@ namespace lfs::training {
         // Adds every evaluated image to <output>/per_image_metrics.json.
         void write_view_evaluations(const EvalMetrics& metrics, std::string_view split) const;
 
-        void write_training_config(const lfs::core::param::TrainingParameters& params) const;
+        void write_training_config(const geosun::splat::core::param::TrainingParameters& params) const;
 
         void save_report() const;
 
@@ -532,18 +532,18 @@ namespace lfs::training {
     // Main evaluator class that handles all metrics computation and visualization
     class MetricsEvaluator {
     public:
-        explicit MetricsEvaluator(const lfs::core::param::TrainingParameters& params);
+        explicit MetricsEvaluator(const geosun::splat::core::param::TrainingParameters& params);
 
         using AppearanceFn =
-            std::function<lfs::core::Tensor(const lfs::core::Tensor& rgb_chw, const lfs::core::Camera& cam)>;
+            std::function<geosun::splat::core::Tensor(const geosun::splat::core::Tensor& rgb_chw, const geosun::splat::core::Camera& cam)>;
 
         void set_appearance(AppearanceFn fn) { appearance_ = std::move(fn); }
         [[nodiscard]] bool has_appearance() const { return static_cast<bool>(appearance_); }
 
         // Per-pixel background [3, H, W] of a render of `render_camera` for the view of `reference`; an empty tensor
         // keeps the solid background.
-        using BackgroundImageFn = std::function<lfs::core::Tensor(const lfs::core::Camera& reference,
-                                                                  const lfs::core::Camera& render_camera)>;
+        using BackgroundImageFn = std::function<geosun::splat::core::Tensor(const geosun::splat::core::Camera& reference,
+                                                                  const geosun::splat::core::Camera& render_camera)>;
         void set_background_image(BackgroundImageFn fn) { background_image_ = std::move(fn); }
 
         void set_lpips_weights_preparer(std::function<std::optional<core::nn::WeightFile>()> preparer) {
@@ -555,7 +555,7 @@ namespace lfs::training {
         void set_eval_mesh(EvaluationMesh mesh) { _eval_mesh = std::move(mesh); }
         [[nodiscard]] const EvaluationMesh* eval_mesh() const { return _eval_mesh ? &*_eval_mesh : nullptr; }
 
-        void set_eval_mask_folder(std::shared_ptr<const lfs::io::MaskDirCache> folder) {
+        void set_eval_mask_folder(std::shared_ptr<const geosun::splat::io::MaskDirCache> folder) {
             _eval_mask_folder = std::move(folder);
         }
         void set_eval_points(EvaluationPoints points) { _eval_points = std::move(points); }
@@ -563,7 +563,7 @@ namespace lfs::training {
         // Installs the configured eval_mask when it is a splat or point PLY, a mask folder, a box or a mesh, with
         // files in a frame whose origin is training_origin. False for masks that need the trained scene: the crop
         // box, the initial points and depth.
-        [[nodiscard]] lfs::Result<bool> install_eval_mask_source(const std::array<float, 3>& training_origin);
+        [[nodiscard]] geosun::splat::Result<bool> install_eval_mask_source(const std::array<float, 3>& training_origin);
         [[nodiscard]] EvaluationMaskSources mask_sources() const {
             return {.mesh = eval_mesh(),
                     .points = _eval_points ? &*_eval_points : nullptr,
@@ -571,7 +571,7 @@ namespace lfs::training {
                     .splat = _eval_splat ? &*_eval_splat : nullptr};
         }
 
-        void set_normal_prior_decode(const lfs::core::Camera::NormalPriorDecode& decode) {
+        void set_normal_prior_decode(const geosun::splat::core::Camera::NormalPriorDecode& decode) {
             _normal_prior_decode = decode;
         }
 
@@ -582,14 +582,14 @@ namespace lfs::training {
         bool should_evaluate(int iteration, int final_iteration) const;
 
         // Records the configuration the run trains with next to the per-image results
-        void write_training_config(const lfs::core::param::TrainingParameters& params) const;
+        void write_training_config(const geosun::splat::core::param::TrainingParameters& params) const;
 
         // Main evaluation method
         EvalMetrics evaluate(const int iteration,
-                             const lfs::core::SplatData& splatData,
+                             const geosun::splat::core::SplatData& splatData,
                              std::shared_ptr<CameraDataset> val_dataset,
-                             lfs::core::Tensor& background,
-                             lfs::io::PipelinedImageLoader* image_loader = nullptr,
+                             geosun::splat::core::Tensor& background,
+                             geosun::splat::io::PipelinedImageLoader* image_loader = nullptr,
                              std::function<bool()> on_view_boundary = {});
 
         // Where a green infill's mesh sits relative to the training model.
@@ -599,8 +599,8 @@ namespace lfs::training {
         EvalMetrics evaluate_views(int iteration,
                                    std::shared_ptr<CameraDataset> val_dataset,
                                    const EvaluationViewSource& source,
-                                   const lfs::core::Tensor& background,
-                                   lfs::io::PipelinedImageLoader* image_loader = nullptr,
+                                   const geosun::splat::core::Tensor& background,
+                                   geosun::splat::io::PipelinedImageLoader* image_loader = nullptr,
                                    std::function<bool()> on_view_boundary = {});
 
         // Save final report
@@ -622,21 +622,21 @@ namespace lfs::training {
         }
 
         // Configuration
-        const lfs::core::param::TrainingParameters _params;
-        lfs::core::Camera::NormalPriorDecode _normal_prior_decode{};
+        const geosun::splat::core::param::TrainingParameters _params;
+        geosun::splat::core::Camera::NormalPriorDecode _normal_prior_decode{};
 
         // Metrics
         std::unique_ptr<PSNR> _psnr_metric;
         std::unique_ptr<SSIM> _ssim_metric;
-        std::optional<lfs::core::nn::models::Lpips> _lpips_metric;
+        std::optional<geosun::splat::core::nn::models::Lpips> _lpips_metric;
         std::function<std::optional<core::nn::WeightFile>()> _lpips_weights_preparer;
         bool _lpips_load_attempted = false;
         std::unique_ptr<MetricsReporter> _reporter;
         AppearanceFn appearance_;
         BackgroundImageFn background_image_;
         std::optional<EvaluationMesh> _eval_mesh;
-        std::shared_ptr<const lfs::io::MaskDirCache> _eval_mask_folder;
+        std::shared_ptr<const geosun::splat::io::MaskDirCache> _eval_mask_folder;
         std::optional<EvaluationPoints> _eval_points;
         std::optional<EvaluationSplat> _eval_splat;
     };
-} // namespace lfs::training
+} // namespace geosun::splat::training

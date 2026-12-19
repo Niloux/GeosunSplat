@@ -17,7 +17,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
-namespace lfs::core {
+namespace geosun::splat::core {
 
     // ============================================================================
     // Packed128: Force 128-bit (16-byte) aligned loads/stores
@@ -210,4 +210,4 @@ namespace lfs::core {
         return (n % Packed128<T>::size) == 0;
     }
 
-} // namespace lfs::core
+} // namespace geosun::splat::core

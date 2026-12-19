@@ -6,7 +6,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
-namespace lfs::core::nn::device {
+namespace geosun::splat::core::nn::device {
 
     __device__ __forceinline__ float gelu_erf(const float x) {
         return 0.5f * x * (1.0f + erff(x * 0.7071067811865476f));
@@ -155,4 +155,4 @@ namespace lfs::core::nn::device {
         return col ^ ((row & 7) << 3);
     }
 
-} // namespace lfs::core::nn::device
+} // namespace geosun::splat::core::nn::device

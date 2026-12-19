@@ -23,7 +23,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace lfs::core {
+namespace geosun::splat::core {
 
     class GlobalArenaManager;
     LFS_CORE_API GlobalArenaManager& global_arena_manager();
@@ -483,4 +483,4 @@ namespace lfs::core {
         bool shutdown_ = false;
     };
 
-} // namespace lfs::core
+} // namespace geosun::splat::core

@@ -9,7 +9,7 @@
 #include <cstdint>
 #include <string>
 
-namespace lfs::core::system_info {
+namespace geosun::splat::core::system_info {
 
     struct LFS_CORE_API SystemInfo {
         std::string os;
@@ -23,4 +23,4 @@ namespace lfs::core::system_info {
     // empty string or zero and never makes collection fail.
     [[nodiscard]] LFS_CORE_API SystemInfo collect() noexcept;
 
-} // namespace lfs::core::system_info
+} // namespace geosun::splat::core::system_info

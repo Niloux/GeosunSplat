@@ -12,7 +12,7 @@
 #include <memory>
 #include <string_view>
 
-namespace lfs::core {
+namespace geosun::splat::core {
 
     class Scene;
     using NodeId = int32_t;
@@ -52,4 +52,4 @@ namespace lfs::core {
         const SkyboxSHSnapshot& snapshot,
         const SkyboxShellOptions& options = {});
 
-} // namespace lfs::core
+} // namespace geosun::splat::core

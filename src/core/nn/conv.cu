@@ -19,7 +19,7 @@
 #include <mma.h>
 #include <mutex>
 
-namespace lfs::core::nn::kernels {
+namespace geosun::splat::core::nn::kernels {
     namespace {
 
         __global__ void im2col_kernel(const void* __restrict__ input, void* __restrict__ col,
@@ -855,4 +855,4 @@ namespace lfs::core::nn::kernels {
         LFS_CUDA_LAUNCH_CHECK(stream, "nn.pool.avg2d");
     }
 
-} // namespace lfs::core::nn::kernels
+} // namespace geosun::splat::core::nn::kernels

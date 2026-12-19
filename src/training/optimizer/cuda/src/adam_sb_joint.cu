@@ -82,8 +82,8 @@ namespace fast_lfs::optimizer {
             const std::uint32_t sr_seed,
             const std::int32_t* __restrict__ gid_to_vis,
             const bool trust_blend_peak) {
-            using C = lfs::training::joint_adam::DeviceCodec<BITS>;
-            constexpr int kBS = lfs::training::joint_adam::kBlockSizeDevice;
+            using C = geosun::splat::training::joint_adam::DeviceCodec<BITS>;
+            constexpr int kBS = geosun::splat::training::joint_adam::kBlockSizeDevice;
             constexpr int kMaxAttr = MAX_LOBES * kSbParamsPerLobe;
             constexpr float kInf = 1e30f;
 
@@ -356,7 +356,7 @@ namespace fast_lfs::optimizer {
                 }
             }
 
-            const float4 red = lfs::core::warp_ops::block_reduce_min4(
+            const float4 red = geosun::splat::core::warp_ops::block_reduce_min4(
                 make_float4(local_u_min, -local_u_max, local_s_min, -local_s_max));
             const float u_min = red.x;
             const float u_max = -red.y;
@@ -381,8 +381,8 @@ namespace fast_lfs::optimizer {
             }
             __syncthreads();
             const float4 new_mm = sm_bounds;
-            const float inv_u = 1.0f / fmaxf(new_mm.y - new_mm.x, lfs::training::joint_adam::kEpsDevice);
-            const float inv_s = 1.0f / fmaxf(new_mm.w - new_mm.z, lfs::training::joint_adam::kEpsDevice);
+            const float inv_u = 1.0f / fmaxf(new_mm.y - new_mm.x, geosun::splat::training::joint_adam::kEpsDevice);
+            const float inv_s = 1.0f / fmaxf(new_mm.w - new_mm.z, geosun::splat::training::joint_adam::kEpsDevice);
 
             if (in_range) {
                 const int64_t base_cell = static_cast<int64_t>(prim) * n_attr;
@@ -465,7 +465,7 @@ namespace fast_lfs::optimizer {
             throw std::runtime_error("adam_step_sb_joint_from_color: bits must be 8 or 16");
         }
 
-        constexpr int kBS = lfs::training::joint_adam::kBlockSizeDevice;
+        constexpr int kBS = geosun::splat::training::joint_adam::kBlockSizeDevice;
         const int n_blocks = (n_prims + kBS - 1) / kBS;
 
         auto launch = [&]<int BITS, int MAX_LOBES>() {

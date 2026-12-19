@@ -22,23 +22,23 @@
 #include <vector>
 
 // Forward declarations only - hide implementation details
-namespace lfs::core {
+namespace geosun::splat::core {
     class Camera;
     class SplatData;
     struct PointCloud;
     struct MeshData;
-} // namespace lfs::core
+} // namespace geosun::splat::core
 
-namespace lfs::io {
+namespace geosun::splat::io {
 
-    // Import types from lfs::core for convenience
-    using lfs::core::MeshData;
-    using lfs::core::PointCloud;
-    using lfs::core::SplatData;
-    using lfs::core::Tensor;
-    using SplatTensorAllocator = std::function<Tensor(lfs::core::TensorShape shape,
+    // Import types from geosun::splat::core for convenience
+    using geosun::splat::core::MeshData;
+    using geosun::splat::core::PointCloud;
+    using geosun::splat::core::SplatData;
+    using geosun::splat::core::Tensor;
+    using SplatTensorAllocator = std::function<Tensor(geosun::splat::core::TensorShape shape,
                                                       size_t capacity,
-                                                      lfs::core::DataType dtype,
+                                                      geosun::splat::core::DataType dtype,
                                                       std::string_view name)>;
 
     // Progress callback type
@@ -110,7 +110,7 @@ namespace lfs::io {
     }
 
     struct LoadedScene {
-        std::vector<std::shared_ptr<lfs::core::Camera>> cameras;
+        std::vector<std::shared_ptr<geosun::splat::core::Camera>> cameras;
         std::shared_ptr<PointCloud> point_cloud;
     };
 
@@ -223,4 +223,4 @@ namespace lfs::io {
     LFS_IO_API std::expected<PointCloud, std::string> load_ply_point_cloud(const std::filesystem::path& filepath,
                                                                            const LoadOptions& options = {});
 
-} // namespace lfs::io
+} // namespace geosun::splat::io

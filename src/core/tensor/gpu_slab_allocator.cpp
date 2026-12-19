@@ -3,11 +3,11 @@
 
 #include "internal/gpu_slab_allocator.hpp"
 
-namespace lfs::core {
+namespace geosun::splat::core {
 
     GPUSlabAllocator& GPUSlabAllocator::instance() {
         static GPUSlabAllocator allocator;
         return allocator;
     }
 
-} // namespace lfs::core
+} // namespace geosun::splat::core

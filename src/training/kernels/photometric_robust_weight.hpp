@@ -8,13 +8,13 @@
 #include <cstddef>
 #include <cuda_runtime.h>
 
-namespace lfs::training::kernels {
+namespace geosun::splat::training::kernels {
 
     struct LFS_CUDA_API PhotometricRobustWorkspace {
-        lfs::core::Tensor diffuse_weight; // [H, W] Float32 (with optional online outlier guard)
-        lfs::core::Tensor static_weight;  // [H, W] Float32 (base * frame_weight only)
-        lfs::core::Tensor low_res_a;      // [gh, gw] Float32
-        lfs::core::Tensor low_res_b;      // [gh, gw] Float32
+        geosun::splat::core::Tensor diffuse_weight; // [H, W] Float32 (with optional online outlier guard)
+        geosun::splat::core::Tensor static_weight;  // [H, W] Float32 (base * frame_weight only)
+        geosun::splat::core::Tensor low_res_a;      // [gh, gw] Float32
+        geosun::splat::core::Tensor low_res_b;      // [gh, gw] Float32
         size_t allocated_h = 0;
         size_t allocated_w = 0;
         int allocated_gh = 0;
@@ -24,8 +24,8 @@ namespace lfs::training::kernels {
     };
 
     struct PhotometricRobustWeights {
-        lfs::core::Tensor loss_weight;   // [H, W] Float32: base * frame_weight * optional symmetric outlier guard
-        lfs::core::Tensor static_weight; // [H, W] Float32: base * frame_weight only (for densification error map)
+        geosun::splat::core::Tensor loss_weight;   // [H, W] Float32: base * frame_weight * optional symmetric outlier guard
+        geosun::splat::core::Tensor static_weight; // [H, W] Float32: base * frame_weight only (for densification error map)
     };
 
     /// Computes [H, W] Float32 photometric confidence maps combining:
@@ -34,13 +34,13 @@ namespace lfs::training::kernels {
     /// 3) optional online low-frequency (8x8 block average + 3x3 Gaussian) symmetric Cauchy
     ///    guard against gross photometric outliers (glare/shadows) without starving densification.
     LFS_CUDA_API PhotometricRobustWeights compute_photometric_robust_weight(
-        const lfs::core::Tensor& base_weight,
+        const geosun::splat::core::Tensor& base_weight,
         float frame_weight,
-        const lfs::core::Tensor& corrected_image,
-        const lfs::core::Tensor& gt_image,
+        const geosun::splat::core::Tensor& corrected_image,
+        const geosun::splat::core::Tensor& gt_image,
         bool online_suppress,
         PhotometricRobustWorkspace& workspace,
         cudaStream_t stream = nullptr,
-        const lfs::core::Tensor& alpha = {});
+        const geosun::splat::core::Tensor& alpha = {});
 
-} // namespace lfs::training::kernels
+} // namespace geosun::splat::training::kernels

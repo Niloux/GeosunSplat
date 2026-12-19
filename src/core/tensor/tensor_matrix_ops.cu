@@ -6,7 +6,7 @@
 #include <algorithm>
 #include <cuda_runtime.h>
 
-namespace lfs::core::tensor_ops {
+namespace geosun::splat::core::tensor_ops {
 
     namespace {
         constexpr size_t MAX_GRID_Y_DIM = 65535;
@@ -489,4 +489,4 @@ namespace lfs::core::tensor_ops {
         }
     }
 
-} // namespace lfs::core::tensor_ops
+} // namespace geosun::splat::core::tensor_ops

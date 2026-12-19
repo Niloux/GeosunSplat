@@ -73,8 +73,8 @@ namespace gsplat_lfs {
         const uint32_t offset = rest_coeff_idx * 3u + channel;
         if constexpr (Quantized) {
             const auto* codes = reinterpret_cast<const uint16_t*>(sh_rest);
-            return lfs::core::sh_value::DeviceCodec16::decode(
-                codes[lfs::core::sh_value::shAtU16(primitive_idx, offset, n_cells)],
+            return geosun::splat::core::sh_value::DeviceCodec16::decode(
+                codes[geosun::splat::core::sh_value::shAtU16(primitive_idx, offset, n_cells)],
                 bounds.x, bounds.y);
         }
         const uint32_t slot = offset / 4u;
@@ -661,8 +661,8 @@ namespace gsplat_lfs {
         const ShRestSource& src, const uint32_t p, const uint32_t cell,
         const uint32_t units, const float2 bounds) {
         if constexpr (kQ16) {
-            return lfs::core::sh_value::DeviceCodec16::decode(
-                src.q16_codes[lfs::core::sh_value::shAtU16(p, cell, units)], bounds.x, bounds.y);
+            return geosun::splat::core::sh_value::DeviceCodec16::decode(
+                src.q16_codes[geosun::splat::core::sh_value::shAtU16(p, cell, units)], bounds.x, bounds.y);
         } else {
             const float4* const rest = reinterpret_cast<const float4*>(src.f32_swizzled);
             return float4_component(rest[shAt(p, cell / 4u, units)], cell % 4u);

@@ -6,7 +6,7 @@
 #include "core/error.hpp"
 #include <span>
 
-namespace lfs::core {
+namespace geosun::splat::core {
 
     inline constexpr int kPanoramaViewCount = 6;
     // Shared centres give overlap no parallax. A small margin gives the loss context across borders.
@@ -23,7 +23,7 @@ namespace lfs::core {
         std::vector<std::shared_ptr<Camera>> drawn;
     };
 
-    LFS_CORE_API lfs::Result<std::vector<CameraViewGroup>> group_camera_views(
+    LFS_CORE_API geosun::splat::Result<std::vector<CameraViewGroup>> group_camera_views(
         std::span<const std::shared_ptr<Camera>> drawn, std::span<const std::shared_ptr<Camera>> scene);
 
     LFS_CORE_API std::vector<PinholeView> plan_camera_views(const Camera& source, float lens_limit);
@@ -31,4 +31,4 @@ namespace lfs::core {
         const Camera& source, std::span<const PinholeView> plan, int first_uid);
     LFS_CORE_API std::string photograph_image_name(const std::string& view_image_name);
 
-} // namespace lfs::core
+} // namespace geosun::splat::core

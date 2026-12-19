@@ -14,25 +14,25 @@
 #include <stdexcept>
 #include <utility>
 
-namespace lfs::training {
+namespace geosun::splat::training {
     namespace {
 
-        [[nodiscard]] bool is_segment_and_ignore(const lfs::core::param::MaskMode mode) {
-            return mode == lfs::core::param::MaskMode::SegmentAndIgnore;
+        [[nodiscard]] bool is_segment_and_ignore(const geosun::splat::core::param::MaskMode mode) {
+            return mode == geosun::splat::core::param::MaskMode::SegmentAndIgnore;
         }
 
-        [[nodiscard]] lfs::core::Tensor finalize_binary_metrics_mask(
-            lfs::core::Tensor mask, const float threshold = 0.5f) {
-            return lfs::core::cuda::threshold_mask(mask, threshold);
+        [[nodiscard]] geosun::splat::core::Tensor finalize_binary_metrics_mask(
+            geosun::splat::core::Tensor mask, const float threshold = 0.5f) {
+            return geosun::splat::core::cuda::threshold_mask(mask, threshold);
         }
 
         [[nodiscard]] std::expected<LoadedMetricsMask, std::string> load_rgba_metrics_inputs(
-            const lfs::core::Camera& camera,
+            const geosun::splat::core::Camera& camera,
             const MetricsMaskLoadConfig& config) {
             try {
                 const bool undistort = camera.is_undistort_prepared() && config.apply_undistortion;
                 const bool sai = is_segment_and_ignore(config.mask_mode);
-                const auto rgba = lfs::io::load_rgba_image_cpu_decoded(
+                const auto rgba = geosun::splat::io::load_rgba_image_cpu_decoded(
                     camera.image_path(),
                     undistort ? 1 : config.resize_factor,
                     undistort ? 0 : config.max_width, nullptr, false, true, nullptr, !undistort && sai);
@@ -40,34 +40,34 @@ namespace lfs::training {
                 const auto W = rgba.shape()[2];
                 const auto rgb_float = rgba.slice(0, 0, 3).contiguous();
                 auto mask = rgba.slice(0, 3, 4).squeeze(0).contiguous();
-                auto rgb = lfs::core::Tensor::empty(
-                    lfs::core::TensorShape({3, H, W}),
-                    lfs::core::Device::CUDA, lfs::core::DataType::UInt8);
+                auto rgb = geosun::splat::core::Tensor::empty(
+                    geosun::splat::core::TensorShape({3, H, W}),
+                    geosun::splat::core::Device::CUDA, geosun::splat::core::DataType::UInt8);
                 rgb_float.sync_to_stream(nullptr);
                 mask.sync_to_stream(nullptr);
-                lfs::io::cuda::launch_float32_chw_to_uint8_chw(
+                geosun::splat::io::cuda::launch_float32_chw_to_uint8_chw(
                     rgb_float.ptr<float>(), rgb.ptr<uint8_t>(), H, W, 3, nullptr);
 
                 if (config.invert_masks) {
-                    lfs::io::cuda::launch_mask_invert(mask.ptr<float>(), H, W, nullptr);
+                    geosun::splat::io::cuda::launch_mask_invert(mask.ptr<float>(), H, W, nullptr);
                 }
                 if (!sai && !undistort && config.mask_threshold > 0.0f) {
-                    lfs::io::cuda::launch_mask_threshold(
+                    geosun::splat::io::cuda::launch_mask_threshold(
                         mask.ptr<float>(), H, W, config.mask_threshold, nullptr);
                 }
 
                 if (undistort) {
-                    const auto scaled = lfs::core::prepare_undistort_params(
+                    const auto scaled = geosun::splat::core::prepare_undistort_params(
                         camera.undistort_params(),
                         static_cast<int>(W), static_cast<int>(H),
                         config.resize_factor,
                         config.max_width);
-                    auto rgb_float = rgb.to(lfs::core::DataType::Float32) / 255.0f;
-                    rgb_float = lfs::core::undistort_image(
+                    auto rgb_float = rgb.to(geosun::splat::core::DataType::Float32) / 255.0f;
+                    rgb_float = geosun::splat::core::undistort_image(
                         rgb_float, scaled, nullptr);
-                    auto rgb_uint8 = lfs::core::Tensor::empty(
-                        rgb_float.shape(), lfs::core::Device::CUDA, lfs::core::DataType::UInt8);
-                    lfs::io::cuda::launch_float32_chw_to_uint8_chw(
+                    auto rgb_uint8 = geosun::splat::core::Tensor::empty(
+                        rgb_float.shape(), geosun::splat::core::Device::CUDA, geosun::splat::core::DataType::UInt8);
+                    geosun::splat::io::cuda::launch_float32_chw_to_uint8_chw(
                         rgb_float.ptr<float>(),
                         rgb_uint8.ptr<uint8_t>(),
                         rgb_float.shape()[1],
@@ -75,7 +75,7 @@ namespace lfs::training {
                         rgb_float.shape()[0],
                         nullptr);
                     rgb = std::move(rgb_uint8);
-                    mask = lfs::core::undistort_mask_area(mask, scaled, nullptr);
+                    mask = geosun::splat::core::undistort_mask_area(mask, scaled, nullptr);
                 }
 
                 if (sai) {
@@ -92,8 +92,8 @@ namespace lfs::training {
             }
         }
 
-        [[nodiscard]] lfs::core::Tensor finish_keep_mask(
-            lfs::core::Tensor mask,
+        [[nodiscard]] geosun::splat::core::Tensor finish_keep_mask(
+            geosun::splat::core::Tensor mask,
             const bool segment_and_ignore) {
             if (!mask.is_valid()) {
                 return {};
@@ -101,8 +101,8 @@ namespace lfs::training {
             return segment_and_ignore ? classify_keep_mask_for_metrics(mask) : std::move(mask);
         }
 
-        [[nodiscard]] lfs::core::Tensor load_sidecar_keep_mask(
-            lfs::core::Camera& camera,
+        [[nodiscard]] geosun::splat::core::Tensor load_sidecar_keep_mask(
+            geosun::splat::core::Camera& camera,
             const MetricsMaskLoadConfig& config) {
             const bool sai = is_segment_and_ignore(config.mask_mode);
             const bool cached_before = camera.has_cached_mask();
@@ -122,24 +122,24 @@ namespace lfs::training {
 
     } // namespace
 
-    lfs::core::Tensor classify_keep_mask_for_metrics(const lfs::core::Tensor& mask) {
+    geosun::splat::core::Tensor classify_keep_mask_for_metrics(const geosun::splat::core::Tensor& mask) {
         if (!mask.is_valid()) {
             return {};
         }
-        if (mask.dtype() == lfs::core::DataType::UInt8 ||
-            mask.dtype() == lfs::core::DataType::Bool) {
-            return mask.gt(lfs::training::kernels::kMaskKeepByteMin)
-                .to(lfs::core::DataType::UInt8)
+        if (mask.dtype() == geosun::splat::core::DataType::UInt8 ||
+            mask.dtype() == geosun::splat::core::DataType::Bool) {
+            return mask.gt(geosun::splat::training::kernels::kMaskKeepByteMin)
+                .to(geosun::splat::core::DataType::UInt8)
                 .contiguous();
         }
-        return mask.gt(lfs::training::kernels::kMaskKeepMin)
-            .to(lfs::core::DataType::UInt8)
+        return mask.gt(geosun::splat::training::kernels::kMaskKeepMin)
+            .to(geosun::splat::core::DataType::UInt8)
             .contiguous();
     }
 
-    lfs::core::Tensor load_eval_mask(
-        lfs::core::Camera* cam,
-        lfs::core::Tensor& gt_image,
+    geosun::splat::core::Tensor load_eval_mask(
+        geosun::splat::core::Camera* cam,
+        geosun::splat::core::Tensor& gt_image,
         const bool alpha_as_mask,
         const MetricsMaskLoadConfig& config) {
         if (cam == nullptr) {
@@ -161,8 +161,8 @@ namespace lfs::training {
     }
 
     LoadedEvalMaskWithBands load_eval_mask_with_bands(
-        lfs::core::Camera* cam,
-        lfs::core::Tensor& gt_image,
+        geosun::splat::core::Camera* cam,
+        geosun::splat::core::Tensor& gt_image,
         const bool alpha_as_mask,
         const MetricsMaskLoadConfig& config) {
         if (cam == nullptr) {
@@ -183,15 +183,15 @@ namespace lfs::training {
             if (raw_mask.is_valid() && raw_mask.ndim() == 3 && raw_mask.shape()[0] == 1) {
                 raw_mask = raw_mask.squeeze(0).contiguous();
             }
-            lfs::core::Tensor semantic_mask;
+            geosun::splat::core::Tensor semantic_mask;
             if (raw_mask.is_valid()) {
-                if (raw_mask.dtype() == lfs::core::DataType::UInt8 ||
-                    raw_mask.dtype() == lfs::core::DataType::Bool) {
-                    semantic_mask = raw_mask.to(lfs::core::DataType::UInt8).contiguous();
+                if (raw_mask.dtype() == geosun::splat::core::DataType::UInt8 ||
+                    raw_mask.dtype() == geosun::splat::core::DataType::Bool) {
+                    semantic_mask = raw_mask.to(geosun::splat::core::DataType::UInt8).contiguous();
                 } else {
-                    semantic_mask = (raw_mask.to(lfs::core::DataType::Float32) * 255.0f + 0.5f)
+                    semantic_mask = (raw_mask.to(geosun::splat::core::DataType::Float32) * 255.0f + 0.5f)
                                         .clamp(0.0f, 255.0f)
-                                        .to(lfs::core::DataType::UInt8)
+                                        .to(geosun::splat::core::DataType::UInt8)
                                         .contiguous();
                 }
             }
@@ -206,8 +206,8 @@ namespace lfs::training {
         };
     }
 
-    lfs::core::Tensor load_eval_mask_file(
-        const lfs::core::Camera& camera,
+    geosun::splat::core::Tensor load_eval_mask_file(
+        const geosun::splat::core::Camera& camera,
         const std::filesystem::path& path,
         const MetricsMaskLoadConfig& config) {
         const bool sai = is_segment_and_ignore(config.mask_mode);
@@ -224,14 +224,14 @@ namespace lfs::training {
         return finish_keep_mask(std::move(mask), sai);
     }
 
-    std::expected<lfs::core::Tensor, std::string> load_external_mask_for_metrics(
-        const lfs::core::Camera& camera,
+    std::expected<geosun::splat::core::Tensor, std::string> load_external_mask_for_metrics(
+        const geosun::splat::core::Camera& camera,
         const MetricsMaskLoadConfig& config) {
         try {
             // Cache population is a lazy decode; Camera::load_and_get_mask is
             // non-const only because it writes the keyed mask cache.
             auto mask = load_sidecar_keep_mask(
-                const_cast<lfs::core::Camera&>(camera), config);
+                const_cast<geosun::splat::core::Camera&>(camera), config);
             if (!mask.is_valid()) {
                 return std::unexpected("failed to decode mask");
             }
@@ -242,30 +242,30 @@ namespace lfs::training {
     }
 
     std::expected<LoadedMetricsMask, std::string> load_alpha_masked_metrics_inputs(
-        const lfs::core::Camera& camera,
+        const geosun::splat::core::Camera& camera,
         const MetricsMaskLoadConfig& config) {
         return load_rgba_metrics_inputs(camera, config);
     }
 
-    lfs::core::Tensor load_eval_alpha(
-        const lfs::core::Camera& camera,
+    geosun::splat::core::Tensor load_eval_alpha(
+        const geosun::splat::core::Camera& camera,
         const MetricsMaskLoadConfig& config) {
         const bool undistort = camera.is_undistort_prepared() && config.apply_undistortion;
-        const auto rgba = lfs::io::load_rgba_image_cpu_decoded(
+        const auto rgba = geosun::splat::io::load_rgba_image_cpu_decoded(
             camera.image_path(),
             undistort ? 1 : config.resize_factor,
             undistort ? 0 : config.max_width);
-        assert(rgba.ndim() == 3 && rgba.shape()[0] == 4 && rgba.dtype() == lfs::core::DataType::Float32);
+        assert(rgba.ndim() == 3 && rgba.shape()[0] == 4 && rgba.dtype() == geosun::splat::core::DataType::Float32);
         auto alpha = rgba.slice(0, 3, 4).squeeze(0).contiguous();
         if (undistort) {
-            const auto scaled = lfs::core::prepare_undistort_params(
+            const auto scaled = geosun::splat::core::prepare_undistort_params(
                 camera.undistort_params(),
                 static_cast<int>(rgba.shape()[2]), static_cast<int>(rgba.shape()[1]),
                 config.resize_factor,
                 config.max_width);
-            alpha = lfs::core::undistort_mask_area(alpha, scaled, nullptr);
+            alpha = geosun::splat::core::undistort_mask_area(alpha, scaled, nullptr);
         }
         return alpha;
     }
 
-} // namespace lfs::training
+} // namespace geosun::splat::training

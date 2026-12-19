@@ -9,7 +9,7 @@
 #include <filesystem>
 #include <memory>
 
-namespace lfs::gui {
+namespace geosun::splat::gui {
 
     struct GuiLaunchOptions {
         std::filesystem::path data_path;
@@ -17,10 +17,10 @@ namespace lfs::gui {
         std::filesystem::path view_path;
         std::filesystem::path output_path;
         bool output_path_explicit = false;
-        std::unique_ptr<lfs::core::param::TrainingParameters> initial_params;
+        std::unique_ptr<geosun::splat::core::param::TrainingParameters> initial_params;
         int min_sm = 75;
     };
 
     int run_gui(GuiLaunchOptions options);
 
-} // namespace lfs::gui
+} // namespace geosun::splat::gui

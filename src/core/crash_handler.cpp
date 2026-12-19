@@ -43,7 +43,7 @@
 #include <unistd.h>
 #endif
 
-namespace lfs::core {
+namespace geosun::splat::core {
 
 #ifndef LFS_UNICODE_TEST_STANDALONE
     namespace {
@@ -372,7 +372,7 @@ namespace lfs::core {
                 g_crash_log_path = *log_dir /
                                    std::format(GSPLAT_PRODUCT_COMMAND "-crash-{:%Y-%m-%d-%H%M%S}-{}.log", date, pid);
 #ifdef _WIN32
-                g_crash_log_native_path = lfs::core::native_fs::native_path(g_crash_log_path);
+                g_crash_log_native_path = geosun::splat::core::native_fs::native_path(g_crash_log_path);
 #endif
             }
 #endif
@@ -411,4 +411,4 @@ namespace lfs::core {
         }
     }
 
-} // namespace lfs::core
+} // namespace geosun::splat::core

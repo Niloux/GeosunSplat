@@ -6,7 +6,7 @@
 #include <cstdint>
 #include <cuda_runtime.h>
 
-namespace lfs::io::cuda {
+namespace geosun::splat::io::cuda {
 
     // Fill a byte buffer with a deterministic, seed-specific high-entropy pattern.
     // Used to prove that an asynchronous decoder actually overwrote its destination.
@@ -195,4 +195,4 @@ namespace lfs::io::cuda {
         float threshold,
         cudaStream_t stream = nullptr);
 
-} // namespace lfs::io::cuda
+} // namespace geosun::splat::io::cuda

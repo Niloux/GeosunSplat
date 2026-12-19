@@ -10,22 +10,22 @@
 #include <malloc.h>
 #endif
 
-namespace lfs::training {
+namespace geosun::splat::training {
 
     using namespace trainer_detail;
-    lfs::core::PhotoExif read_photograph_exif(const lfs::core::Camera& camera,
+    geosun::splat::core::PhotoExif read_photograph_exif(const geosun::splat::core::Camera& camera,
                                               const std::filesystem::path& data_path) {
-        const auto name = camera.is_undistort_prepared() && lfs::core::is_view(camera.undistort_params())
-                              ? lfs::core::photograph_image_name(camera.image_name())
+        const auto name = camera.is_undistort_prepared() && geosun::splat::core::is_view(camera.undistort_params())
+                              ? geosun::splat::core::photograph_image_name(camera.image_name())
                               : camera.image_name();
-        return lfs::core::photo_exif_for_training_image(
-            camera.image_path(), data_path, lfs::core::utf8_to_path(name));
+        return geosun::splat::core::photo_exif_for_training_image(
+            camera.image_path(), data_path, geosun::splat::core::utf8_to_path(name));
     }
 
-    std::vector<lfs::core::PhotoExif> read_photograph_exif(
-        const std::span<const std::shared_ptr<lfs::core::Camera>> cameras,
+    std::vector<geosun::splat::core::PhotoExif> read_photograph_exif(
+        const std::span<const std::shared_ptr<geosun::splat::core::Camera>> cameras,
         const std::filesystem::path& data_path) {
-        std::vector<lfs::core::PhotoExif> exif(cameras.size());
+        std::vector<geosun::splat::core::PhotoExif> exif(cameras.size());
         if (cameras.empty())
             return exif;
         std::atomic<size_t> next = 0;
@@ -45,7 +45,7 @@ namespace lfs::training {
         return exif;
     }
 
-    std::optional<std::chrono::local_days> capture_day(const lfs::core::PhotoExif& exif) {
+    std::optional<std::chrono::local_days> capture_day(const geosun::splat::core::PhotoExif& exif) {
         if (!exif.capture_time)
             return std::nullopt;
         return std::chrono::floor<std::chrono::days>(*exif.capture_time);
@@ -57,11 +57,11 @@ namespace lfs::training {
                            static_cast<unsigned>(date.month()), static_cast<unsigned>(date.day()));
     }
 
-    lfs::Status expand_camera_views(const lfs::core::Scene& scene,
-                                    std::vector<std::shared_ptr<lfs::core::Camera>>& cameras,
+    geosun::splat::Status expand_camera_views(const geosun::splat::core::Scene& scene,
+                                    std::vector<std::shared_ptr<geosun::splat::core::Camera>>& cameras,
                                     std::unordered_map<int, int>* legacy_uids) {
-        using lfs::core::Camera;
-        using lfs::core::kPanoramaViewCount;
+        using geosun::splat::core::Camera;
+        using geosun::splat::core::kPanoramaViewCount;
         auto photographs = scene.getAllCameras();
         int64_t first = 0;
         for (const auto& camera : photographs)
@@ -69,7 +69,7 @@ namespace lfs::training {
         // Every scene photograph that is split, trained or not, takes a block of exactly its view count after the
         // largest scene uid, in ascending uid order: the ids depend on the scene alone, so a resumed run rebuilds them.
         std::ranges::sort(photographs, {}, [](const auto& camera) { return camera->uid(); });
-        std::unordered_map<const Camera*, std::pair<int64_t, std::vector<lfs::core::PinholeView>>> blocks;
+        std::unordered_map<const Camera*, std::pair<int64_t, std::vector<geosun::splat::core::PinholeView>>> blocks;
         int64_t next = first;
         for (const auto& camera : photographs) {
             const auto model = camera->camera_model_type();
@@ -80,8 +80,8 @@ namespace lfs::training {
             if (plan.empty())
                 continue;
             if (camera->uid() < 0 || next + static_cast<int64_t>(plan.size()) - 1 > std::numeric_limits<int>::max())
-                return lfs::Status::failure(lfs::make_error({.code = lfs::ErrorCode::BoundsViolation,
-                                                             .domain = lfs::ErrorDomain::Training,
+                return geosun::splat::Status::failure(geosun::splat::make_error({.code = geosun::splat::ErrorCode::BoundsViolation,
+                                                             .domain = geosun::splat::ErrorDomain::Training,
                                                              .user_message = "View camera UIDs exceed the supported range.",
                                                              .detection = LFS_SOURCE_SITE_CURRENT()}));
             const auto count = static_cast<int64_t>(plan.size());
@@ -126,8 +126,8 @@ namespace lfs::training {
 
     namespace {
         [[nodiscard]] float camera_derived_frame_scale(
-            const std::vector<std::shared_ptr<lfs::core::Camera>>& cameras) {
-            std::vector<lfs::core::CameraPoseForScale> poses;
+            const std::vector<std::shared_ptr<geosun::splat::core::Camera>>& cameras) {
+            std::vector<geosun::splat::core::CameraPoseForScale> poses;
             poses.reserve(cameras.size());
             for (const auto& camera : cameras) {
                 if (!camera)
@@ -136,9 +136,9 @@ namespace lfs::training {
                 auto rotation = camera->R().cpu().contiguous();
                 poses.push_back({.center = {position.ptr<float>()[0], position.ptr<float>()[1],
                                             position.ptr<float>()[2]},
-                                 .up = lfs::core::camera_up_from_cv_rotation(rotation.ptr<float>())});
+                                 .up = geosun::splat::core::camera_up_from_cv_rotation(rotation.ptr<float>())});
             }
-            return static_cast<float>(lfs::core::camera_frame_scale(poses));
+            return static_cast<float>(geosun::splat::core::camera_frame_scale(poses));
         }
 
         // Datasets with at most this share of non-JPEG images take the JPEG hot path.
@@ -150,7 +150,7 @@ namespace lfs::training {
         constexpr size_t GPU_JPEG_DECODE_MIN_PIXELS = 2'500'000;
 
         [[nodiscard]] bool dataset_wants_gpu_jpeg_decode(
-            const std::vector<std::shared_ptr<lfs::core::Camera>>& cameras,
+            const std::vector<std::shared_ptr<geosun::splat::core::Camera>>& cameras,
             const bool use_16bit_color,
             const bool uses_sidecars) {
             if (use_16bit_color || uses_sidecars || cameras.empty()) {
@@ -166,15 +166,15 @@ namespace lfs::training {
                 if (w > 0 && h > 0) {
                     max_pixels = std::max(
                         max_pixels,
-                        lfs::core::saturating_multiply(static_cast<size_t>(w), static_cast<size_t>(h)));
+                        geosun::splat::core::saturating_multiply(static_cast<size_t>(w), static_cast<size_t>(h)));
                 }
             }
             return max_pixels == 0 || max_pixels > GPU_JPEG_DECODE_MIN_PIXELS;
         }
 
         [[nodiscard]] std::optional<std::string_view> first_non_finite_parameter(
-            const lfs::core::SplatData& model) {
-            const std::array<std::pair<std::string_view, const lfs::core::Tensor*>, 7> parameters{{
+            const geosun::splat::core::SplatData& model) {
+            const std::array<std::pair<std::string_view, const geosun::splat::core::Tensor*>, 7> parameters{{
                 {"means", &model.means()},
                 {"scaling", &model.scaling_raw()},
                 {"rotation", &model.rotation_raw()},
@@ -185,7 +185,7 @@ namespace lfs::training {
             }};
             for (const auto& [name, tensor] : parameters) {
                 if (tensor->is_valid() && tensor->numel() > 0 &&
-                    tensor->dtype() == lfs::core::DataType::Float32 &&
+                    tensor->dtype() == geosun::splat::core::DataType::Float32 &&
                     (tensor->has_nan() || tensor->has_inf())) {
                     return name;
                 }
@@ -209,7 +209,7 @@ namespace lfs::training {
             std::array<float, 9> w2c{};
         };
 
-        [[nodiscard]] std::array<float, 9> camera_w2c_rotation_array(const lfs::core::Camera& cam) {
+        [[nodiscard]] std::array<float, 9> camera_w2c_rotation_array(const geosun::splat::core::Camera& cam) {
             std::array<float, 9> result{};
             auto R_cpu = cam.R().cpu().contiguous();
             auto R_acc = R_cpu.accessor<float, 2>();
@@ -306,8 +306,8 @@ namespace lfs::training {
         }
 
         [[nodiscard]] NormalPriorConvention resolve_normal_prior_convention(
-            const std::vector<const lfs::core::Camera*>& cameras,
-            const lfs::core::param::NormalLossSpace forced_space) {
+            const std::vector<const geosun::splat::core::Camera*>& cameras,
+            const geosun::splat::core::param::NormalLossSpace forced_space) {
             constexpr size_t kProbeViews = 16;
             constexpr size_t kProbeSamplesPerView = 4096;
             constexpr float kMinValidNormSq = 0.25f;
@@ -319,14 +319,14 @@ namespace lfs::training {
             std::vector<float> deviation_linear;
             std::vector<float> deviation_srgb;
             struct RawView {
-                std::vector<lfs::core::NormalPriorSample> samples;
-                const lfs::core::Camera* cam = nullptr;
+                std::vector<geosun::splat::core::NormalPriorSample> samples;
+                const geosun::splat::core::Camera* cam = nullptr;
             };
 
             // The probe reads decode full-resolution PNGs (~tens of ms each) and
             // are independent, so fan them out; the serial version dominated
             // training startup on large scenes.
-            std::vector<const lfs::core::Camera*> probe_cams;
+            std::vector<const geosun::splat::core::Camera*> probe_cams;
             const size_t stride = std::max<size_t>(1, cameras.size() / kProbeViews);
             for (size_t i = 0; i < cameras.size() && probe_cams.size() < kProbeViews; i += stride) {
                 const auto* cam = cameras[i];
@@ -338,11 +338,11 @@ namespace lfs::training {
                 probe_cams.push_back(cam);
             }
 
-            std::vector<std::future<std::vector<lfs::core::NormalPriorSample>>> probe_futures;
+            std::vector<std::future<std::vector<geosun::splat::core::NormalPriorSample>>> probe_futures;
             probe_futures.reserve(probe_cams.size());
             for (const auto* cam : probe_cams) {
                 probe_futures.push_back(std::async(std::launch::async, [cam] {
-                    return lfs::core::sample_normal_prior_pixels(cam->normal_path(), kProbeSamplesPerView);
+                    return geosun::splat::core::sample_normal_prior_pixels(cam->normal_path(), kProbeSamplesPerView);
                 }));
             }
 
@@ -352,7 +352,7 @@ namespace lfs::training {
                 auto samples = probe_futures[idx].get();
                 // All-zero samples are the "no normal" fill (GeosunPre), as in the training decode;
                 // left in, they decode to (-1,-1,-1) and fail the unit-norm probe.
-                std::erase_if(samples, [](const lfs::core::NormalPriorSample& s) {
+                std::erase_if(samples, [](const geosun::splat::core::NormalPriorSample& s) {
                     return s.r == 0.0f && s.g == 0.0f && s.b == 0.0f;
                 });
                 if (samples.empty()) {
@@ -362,9 +362,9 @@ namespace lfs::training {
                     const float lx = s.r * 2.0f - 1.0f;
                     const float ly = s.g * 2.0f - 1.0f;
                     const float lz = s.b * 2.0f - 1.0f;
-                    const float sx = lfs::core::srgb_encoding_to_linear(s.r) * 2.0f - 1.0f;
-                    const float sy = lfs::core::srgb_encoding_to_linear(s.g) * 2.0f - 1.0f;
-                    const float sz = lfs::core::srgb_encoding_to_linear(s.b) * 2.0f - 1.0f;
+                    const float sx = geosun::splat::core::srgb_encoding_to_linear(s.r) * 2.0f - 1.0f;
+                    const float sy = geosun::splat::core::srgb_encoding_to_linear(s.g) * 2.0f - 1.0f;
+                    const float sz = geosun::splat::core::srgb_encoding_to_linear(s.b) * 2.0f - 1.0f;
                     const float norm_lin_sq = lx * lx + ly * ly + lz * lz;
                     const float norm_srgb_sq = sx * sx + sy * sy + sz * sz;
                     if (norm_lin_sq >= kMinValidNormSq) {
@@ -423,9 +423,9 @@ namespace lfs::training {
                     const auto& s = raw.samples[i];
                     std::array<float, 3> n;
                     if (result.srgb) {
-                        n = {lfs::core::srgb_encoding_to_linear(s.r) * 2.0f - 1.0f,
-                             lfs::core::srgb_encoding_to_linear(s.g) * 2.0f - 1.0f,
-                             lfs::core::srgb_encoding_to_linear(s.b) * 2.0f - 1.0f};
+                        n = {geosun::splat::core::srgb_encoding_to_linear(s.r) * 2.0f - 1.0f,
+                             geosun::splat::core::srgb_encoding_to_linear(s.g) * 2.0f - 1.0f,
+                             geosun::splat::core::srgb_encoding_to_linear(s.b) * 2.0f - 1.0f};
                     } else {
                         n = {s.r * 2.0f - 1.0f, s.g * 2.0f - 1.0f, s.b * 2.0f - 1.0f};
                     }
@@ -455,16 +455,16 @@ namespace lfs::training {
                 std::string description;
             };
             std::vector<Hypothesis> hypotheses;
-            if (forced_space == lfs::core::param::NormalLossSpace::Auto ||
-                forced_space == lfs::core::param::NormalLossSpace::CameraOpenCV) {
+            if (forced_space == geosun::splat::core::param::NormalLossSpace::Auto ||
+                forced_space == geosun::splat::core::param::NormalLossSpace::CameraOpenCV) {
                 hypotheses.push_back({false, false, {}, "camera-space OpenCV"});
             }
-            if (forced_space == lfs::core::param::NormalLossSpace::Auto ||
-                forced_space == lfs::core::param::NormalLossSpace::CameraOpenGL) {
+            if (forced_space == geosun::splat::core::param::NormalLossSpace::Auto ||
+                forced_space == geosun::splat::core::param::NormalLossSpace::CameraOpenGL) {
                 hypotheses.push_back({true, false, {}, "camera-space OpenGL"});
             }
-            if (forced_space == lfs::core::param::NormalLossSpace::Auto ||
-                forced_space == lfs::core::param::NormalLossSpace::World) {
+            if (forced_space == geosun::splat::core::param::NormalLossSpace::Auto ||
+                forced_space == geosun::splat::core::param::NormalLossSpace::World) {
                 for (const auto& rotation : proper_signed_permutations()) {
                     hypotheses.push_back({false, true, rotation,
                                           "world-space, n_world = " + describe_axis_rotation(rotation) + " of prior"});
@@ -492,7 +492,7 @@ namespace lfs::training {
                 result.world_rotation = best->world_rotation;
             }
             result.description = best->description;
-            const bool forced = forced_space != lfs::core::param::NormalLossSpace::Auto;
+            const bool forced = forced_space != geosun::splat::core::param::NormalLossSpace::Auto;
             result.usable = forced || result.score >= kMinAcceptScore;
             return result;
         }
@@ -576,7 +576,7 @@ namespace lfs::training {
                 bool updated = false;
                 if (need_depth) {
                     try {
-                        const auto [w, h, c] = lfs::core::get_image_info(cam->depth_path());
+                        const auto [w, h, c] = geosun::splat::core::get_image_info(cam->depth_path());
                         (void)c;
                         if (w > 0 && h > 0) {
                             depth_size = {w, h};
@@ -584,12 +584,12 @@ namespace lfs::training {
                         }
                     } catch (const std::exception& e) {
                         LOG_DEBUG("Could not probe depth prior '{}': {}",
-                                  lfs::core::path_to_utf8(cam->depth_path()), e.what());
+                                  geosun::splat::core::path_to_utf8(cam->depth_path()), e.what());
                     }
                 }
                 if (need_normal) {
                     try {
-                        const auto [w, h, c] = lfs::core::get_image_info(cam->normal_path());
+                        const auto [w, h, c] = geosun::splat::core::get_image_info(cam->normal_path());
                         (void)c;
                         if (w > 0 && h > 0) {
                             normal_size = {w, h};
@@ -597,7 +597,7 @@ namespace lfs::training {
                         }
                     } catch (const std::exception& e) {
                         LOG_DEBUG("Could not probe normal prior '{}': {}",
-                                  lfs::core::path_to_utf8(cam->normal_path()), e.what());
+                                  geosun::splat::core::path_to_utf8(cam->normal_path()), e.what());
                     }
                 }
                 if (updated) {
@@ -612,7 +612,7 @@ namespace lfs::training {
 
         [[nodiscard]] PipelineMemoryEstimate estimatePipelineMemory(
             const std::shared_ptr<CameraDataset>& dataset,
-            const lfs::io::PipelinedLoaderConfig& config,
+            const geosun::splat::io::PipelinedLoaderConfig& config,
             const PipelinedAuxiliaryImageConfig& aux_config) {
             PipelineMemoryEstimate estimate;
             if (!dataset) {
@@ -646,19 +646,19 @@ namespace lfs::training {
                     (aux_config.load_masks && cam->has_mask()) ||
                     (aux_config.use_alpha_as_mask && cam->has_alpha());
                 if (loads_mask) {
-                    bytes_per_pixel = lfs::core::saturating_add(bytes_per_pixel, sizeof(float));
+                    bytes_per_pixel = geosun::splat::core::saturating_add(bytes_per_pixel, sizeof(float));
                 }
-                const size_t pixels = lfs::core::saturating_multiply(width, height);
-                size_t slot_bytes = lfs::core::saturating_multiply(pixels, bytes_per_pixel);
+                const size_t pixels = geosun::splat::core::saturating_multiply(width, height);
+                size_t slot_bytes = geosun::splat::core::saturating_multiply(pixels, bytes_per_pixel);
                 if (aux_config.load_depths && cam->has_depth()) {
-                    slot_bytes = lfs::core::saturating_add(
-                        slot_bytes, lfs::core::saturating_multiply(pipelined_prior_pixels(*cam, cam->depth_prior_size()),
+                    slot_bytes = geosun::splat::core::saturating_add(
+                        slot_bytes, geosun::splat::core::saturating_multiply(pipelined_prior_pixels(*cam, cam->depth_prior_size()),
                                                                    sizeof(float)));
                 }
                 if (aux_config.load_normals && cam->has_normal()) {
                     // Cached normal decode retains float HWC input beside float CHW output.
-                    slot_bytes = lfs::core::saturating_add(
-                        slot_bytes, lfs::core::saturating_multiply(pipelined_prior_pixels(*cam, cam->normal_prior_size()),
+                    slot_bytes = geosun::splat::core::saturating_add(
+                        slot_bytes, geosun::splat::core::saturating_multiply(pipelined_prior_pixels(*cam, cam->normal_prior_size()),
                                                                    size_t{6} * sizeof(float)));
                 }
 
@@ -668,8 +668,8 @@ namespace lfs::training {
             return estimate;
         }
 
-        [[nodiscard]] lfs::io::PipelinedLoaderConfig tunePipelinedLoaderConfig(
-            lfs::io::PipelinedLoaderConfig config,
+        [[nodiscard]] geosun::splat::io::PipelinedLoaderConfig tunePipelinedLoaderConfig(
+            geosun::splat::io::PipelinedLoaderConfig config,
             const std::shared_ptr<CameraDataset>& dataset,
             const PipelinedAuxiliaryImageConfig& aux_config,
             const bool uses_sidecars,
@@ -700,7 +700,7 @@ namespace lfs::training {
 
             constexpr size_t kSafetyReserveBytes = 2ULL << 30;
             const size_t reserved_for_training =
-                lfs::core::saturating_add(estimated_remaining_model_bytes, kSafetyReserveBytes);
+                geosun::splat::core::saturating_add(estimated_remaining_model_bytes, kSafetyReserveBytes);
             const size_t post_model_free =
                 (free_bytes > reserved_for_training) ? (free_bytes - reserved_for_training) : 0;
 
@@ -713,7 +713,7 @@ namespace lfs::training {
                     std::clamp(post_model_free / 16, MIN_PIPELINE_BUDGET_BYTES, MAX_PIPELINE_BUDGET_BYTES)));
 
             const size_t max_ring_prefetch =
-                (lfs::io::DECODE_FRAME_RING_CAPACITY > 2) ? (lfs::io::DECODE_FRAME_RING_CAPACITY - 2) : 1;
+                (geosun::splat::io::DECODE_FRAME_RING_CAPACITY > 2) ? (geosun::splat::io::DECODE_FRAME_RING_CAPACITY - 2) : 1;
             config.prefetch_count = std::clamp<size_t>(config.prefetch_count, 1, max_ring_prefetch);
             const size_t recommended_prefetch = std::min(
                 config.prefetch_count,
@@ -741,7 +741,7 @@ namespace lfs::training {
             config.decode_frame_ring_capacity = std::clamp<size_t>(
                 config.prefetch_count + 2,
                 4,
-                lfs::io::DECODE_FRAME_RING_CAPACITY);
+                geosun::splat::io::DECODE_FRAME_RING_CAPACITY);
 
             return config;
         }
@@ -809,7 +809,7 @@ namespace lfs::training {
         mask_preprocess_workspace_ = {};
     }
 
-    std::optional<lfs::Error> Trainer::check_invisible_iteration(const int iter) {
+    std::optional<geosun::splat::Error> Trainer::check_invisible_iteration(const int iter) {
         ++invisible_iteration_streak_;
         if (invisible_iteration_streak_ != 1 &&
             invisible_iteration_streak_ < INVISIBLE_ITERATION_LIMIT) {
@@ -817,9 +817,9 @@ namespace lfs::training {
         }
         const auto& model = strategy_->get_model();
         if (const auto parameter = first_non_finite_parameter(model)) {
-            return lfs::make_error(lfs::ErrorInit{
-                .code = lfs::ErrorCode::Internal,
-                .domain = lfs::ErrorDomain::Training,
+            return geosun::splat::make_error(geosun::splat::ErrorInit{
+                .code = geosun::splat::ErrorCode::Internal,
+                .domain = geosun::splat::ErrorDomain::Training,
                 .user_message = std::format("Model parameters became NaN/Inf at iteration {}", iter),
                 .detail = std::format("Parameter '{}' of the {}-primitive model holds NaN/Inf at "
                                       "iteration {}; nothing is visible to train",
@@ -828,9 +828,9 @@ namespace lfs::training {
             });
         }
         if (invisible_iteration_streak_ >= INVISIBLE_ITERATION_LIMIT) {
-            return lfs::make_error(lfs::ErrorInit{
-                .code = lfs::ErrorCode::Internal,
-                .domain = lfs::ErrorDomain::Training,
+            return geosun::splat::make_error(geosun::splat::ErrorInit{
+                .code = geosun::splat::ErrorCode::Internal,
+                .domain = geosun::splat::ErrorDomain::Training,
                 .user_message = std::format("No primitive was visible for {} iterations", invisible_iteration_streak_),
                 .detail = std::format("None of the {} primitives was visible from any camera for {} "
                                       "consecutive iterations up to iteration {}; the model degenerated",
@@ -855,7 +855,7 @@ namespace lfs::training {
                                   "heatmap state teardown: destroy ready event");
         }
         if (copy_stream) {
-            lfs::core::CudaMemoryPool::instance().release_stream(copy_stream);
+            geosun::splat::core::CudaMemoryPool::instance().release_stream(copy_stream);
             LFS_CUDA_LOG_STREAM_DESTROY(copy_stream, "heatmap state teardown: destroy copy stream");
         }
     }
@@ -919,7 +919,7 @@ namespace lfs::training {
         last_morton_size_ = 0;
         last_morton_iter_ = 0;
         setCameraLossHeatmap(nullptr);
-        lfs::core::SizeBucketedPool::instance().set_training_active(false);
+        geosun::splat::core::SizeBucketedPool::instance().set_training_active(false);
 
         LOG_DEBUG("Trainer cleanup complete");
     }
@@ -932,7 +932,7 @@ namespace lfs::training {
         return get_regular_iterations();
     }
 
-    lfs::core::param::OptimizationParameters Trainer::get_runtime_optimization_params() const {
+    geosun::splat::core::param::OptimizationParameters Trainer::get_runtime_optimization_params() const {
         return getParams().optimization;
     }
 
@@ -942,7 +942,7 @@ namespace lfs::training {
         }
     }
 
-    Trainer::Trainer(lfs::core::Scene& scene)
+    Trainer::Trainer(geosun::splat::core::Scene& scene)
         : scene_(&scene) {
         LFS_ASSERT_MSG(scene.hasTrainingData(), "Scene has no cameras");
 
@@ -1007,17 +1007,17 @@ namespace lfs::training {
             LFS_CUDA_TRY(
                 cudaEventCreateWithFlags(&reader_done_events_[i], cudaEventDisableTiming),
                 nullptr,
-                ::lfs::core::detail::format_cuda_safe("Trainer reader event {} creation", i));
+                ::geosun::splat::core::detail::format_cuda_safe("Trainer reader event {} creation", i));
         }
         for (size_t i = 0; i < loss_slots_.size(); ++i) {
             LFS_CUDA_TRY(
                 cudaEventCreateWithFlags(&loss_slots_[i].done, cudaEventDisableTiming),
                 nullptr,
-                ::lfs::core::detail::format_cuda_safe("Trainer loss event {} creation", i));
+                ::geosun::splat::core::detail::format_cuda_safe("Trainer loss event {} creation", i));
         }
         for (size_t i = 0; i < loss_slots_.size(); ++i) {
             loss_slots_[i].pinned = static_cast<float*>(
-                lfs::core::PinnedMemoryAllocator::instance().allocate(kLossSlotFloats * sizeof(float)));
+                geosun::splat::core::PinnedMemoryAllocator::instance().allocate(kLossSlotFloats * sizeof(float)));
             LFS_ASSERT_MSG(
                 loss_slots_[i].pinned != nullptr,
                 std::format("Trainer loss slot {} pinned allocation failed", i));
@@ -1026,7 +1026,7 @@ namespace lfs::training {
             cudaEventCreateWithFlags(&mask_norm_done_, cudaEventDisableTiming),
             nullptr, "Trainer mask-normalization event creation");
         mask_norm_pinned_ = static_cast<float*>(
-            lfs::core::PinnedMemoryAllocator::instance().allocate(sizeof(float)));
+            geosun::splat::core::PinnedMemoryAllocator::instance().allocate(sizeof(float)));
         LFS_ASSERT_MSG(mask_norm_pinned_ != nullptr, "Trainer mask-normalization pinned allocation failed");
     }
 
@@ -1053,7 +1053,7 @@ namespace lfs::training {
                 slot.done = nullptr;
             }
             if (slot.pinned) {
-                lfs::core::PinnedMemoryAllocator::instance().deallocate(slot.pinned, nullptr);
+                geosun::splat::core::PinnedMemoryAllocator::instance().deallocate(slot.pinned, nullptr);
                 slot.pinned = nullptr;
             }
             slot.in_flight = false;
@@ -1064,7 +1064,7 @@ namespace lfs::training {
             mask_norm_done_ = nullptr;
         }
         if (mask_norm_pinned_) {
-            lfs::core::PinnedMemoryAllocator::instance().deallocate(mask_norm_pinned_, nullptr);
+            geosun::splat::core::PinnedMemoryAllocator::instance().deallocate(mask_norm_pinned_, nullptr);
             mask_norm_pinned_ = nullptr;
         }
         mask_norm_in_flight_ = false;
@@ -1128,7 +1128,7 @@ namespace lfs::training {
                 }
                 LFS_CUDA_TRY(
                     cudaStreamWaitEvent(training_stream_, reader_done_events_[i], 0), training_stream_,
-                    ::lfs::core::detail::format_cuda_safe("model reader-done wait, slot {}", i));
+                    ::geosun::splat::core::detail::format_cuda_safe("model reader-done wait, slot {}", i));
                 reader_done_pending_ &= ~bit;
             }
         }
@@ -1159,8 +1159,8 @@ namespace lfs::training {
         // Anchors belong to photographs: a view's prior is resampled from its photograph's map, which the estimator
         // scaled as a whole, so a view takes its photograph's anchor. Fitting the photographs also keeps the sidecar
         // the one `preprocess` writes and a run without views reads.
-        std::vector<lfs::core::CameraViewGroup> photographs;
-        if (auto grouped = lfs::core::group_camera_views(train_dataset_->get_cameras(), scene_->getAllCameras())) {
+        std::vector<geosun::splat::core::CameraViewGroup> photographs;
+        if (auto grouped = geosun::splat::core::group_camera_views(train_dataset_->get_cameras(), scene_->getAllCameras())) {
             photographs = std::move(*grouped);
         } else {
             for (const auto& cam : train_dataset_->get_cameras())
@@ -1170,12 +1170,12 @@ namespace lfs::training {
         if (!las_prior_sidecar_ && !params_.dataset.data_path.empty()) {
             las_prior_sidecar_ = read_las_prior_sidecar(params_.dataset.data_path);
         }
-        std::unordered_map<int, lfs::training::kernels::DepthAnchor> metric_anchors;
+        std::unordered_map<int, geosun::splat::training::kernels::DepthAnchor> metric_anchors;
         size_t matched_views = 0;
         if (las_prior_sidecar_ && las_prior_sidecar_->metric_aligned &&
             !las_prior_sidecar_->metric_depth_ranges.empty()) {
             size_t matched_photographs = 0;
-            std::vector<lfs::core::CameraViewGroup> remaining_photographs;
+            std::vector<geosun::splat::core::CameraViewGroup> remaining_photographs;
             for (auto& group : photographs) {
                 const auto& photograph = group.photograph;
                 const auto& drawn = group.drawn;
@@ -1189,14 +1189,14 @@ namespace lfs::training {
                     if (min_d > 0.0f && max_d > min_d + 1.0e-4f) {
                         const float scale = (max_d - min_d) / 0.98f;
                         const float shift = min_d - (0.02f / 0.98f) * (max_d - min_d);
-                        lfs::training::kernels::DepthAnchor anchor;
+                        geosun::splat::training::kernels::DepthAnchor anchor;
                         anchor.valid = true;
                         anchor.metric_exact = true;
                         anchor.model = 1;
                         anchor.scale = scale;
                         anchor.shift = shift;
                         anchor.floor = std::clamp(
-                            lfs::training::kernels::kDepthLossFloorFraction * std::sqrt(min_d * max_d),
+                            geosun::splat::training::kernels::kDepthLossFloorFraction * std::sqrt(min_d * max_d),
                             0.05f, 0.25f);
                         anchor.corr = 1.0f;
                         anchor.samples = 1;
@@ -1232,7 +1232,7 @@ namespace lfs::training {
             }
             if (matched_views > 0 && remaining_photographs.empty()) {
                 depth_anchors_ = std::move(metric_anchors);
-                resolved_depth_prior_ = lfs::training::kernels::DepthPriorType::Depth;
+                resolved_depth_prior_ = geosun::splat::training::kernels::DepthPriorType::Depth;
                 depth_anchor_fit_attempted_ = true;
                 LOG_INFO("Depth anchors: loaded {}/{} exact metric anchors from supervision.json ({})",
                          matched_photographs, photographs.size(), las_prior_sidecar_->depth_alignment);
@@ -1251,8 +1251,8 @@ namespace lfs::training {
                 for (const auto& [uid, anchor] : metric_anchors) {
                     depth_anchors_.emplace(uid, anchor);
                 }
-                if (resolved_depth_prior_ == lfs::training::kernels::DepthPriorType::Auto) {
-                    resolved_depth_prior_ = lfs::training::kernels::DepthPriorType::Depth;
+                if (resolved_depth_prior_ == geosun::splat::training::kernels::DepthPriorType::Auto) {
+                    resolved_depth_prior_ = geosun::splat::training::kernels::DepthPriorType::Depth;
                 }
                 depth_anchor_fit_attempted_ = true;
             }
@@ -1264,7 +1264,7 @@ namespace lfs::training {
             std::lock_guard lock(params_mutex_);
             seed = depth_anchor_seed_;
         }
-        lfs::core::Tensor means;
+        geosun::splat::core::Tensor means;
         const char* geometry = "initial point cloud";
         if (!resumed) {
             means = strategy_->get_model().means();
@@ -1276,7 +1276,7 @@ namespace lfs::training {
             seed = computeAnchorSeedFingerprint(means);
         }
 
-        std::vector<std::shared_ptr<lfs::core::Camera>> cameras;
+        std::vector<std::shared_ptr<geosun::splat::core::Camera>> cameras;
         cameras.reserve(photographs.size());
         for (const auto& group : photographs)
             cameras.push_back(group.photograph);
@@ -1319,7 +1319,7 @@ namespace lfs::training {
             const auto source = getParams();
             auto loaded = loadInitialPointCloud(source, scene_->getTrainingDataOrigin());
             if (loaded && *loaded && (*loaded)->means.is_valid() && (*loaded)->means.numel() > 0) {
-                means = (*loaded)->means.to(lfs::core::DataType::Float32).contiguous();
+                means = (*loaded)->means.to(geosun::splat::core::DataType::Float32).contiguous();
                 seed = computeAnchorSeedFingerprint(means);
                 const auto& opt = source.optimization;
                 const bool legacy_geometry_unverified =
@@ -1342,7 +1342,7 @@ namespace lfs::training {
                 }
                 LOG_WARN("Depth anchors: initial point cloud unavailable ({}); using the restored model. "
                          "A new fit can change depth supervision targets.",
-                         loaded ? "no points found" : lfs::format_for_developer(loaded.error()));
+                         loaded ? "no points found" : geosun::splat::format_for_developer(loaded.error()));
                 seed = computeAnchorSeedFingerprint(means);
             }
             // An earlier resume may have written this sidecar before saving its checkpoint.
@@ -1353,7 +1353,7 @@ namespace lfs::training {
         RawDepthAnchorMap raw;
         if (cached) {
             raw = std::move(*cached);
-            LOG_INFO("Depth anchors: loaded {} cached anchors from {}", raw.size(), lfs::core::path_to_utf8(sidecar));
+            LOG_INFO("Depth anchors: loaded {} cached anchors from {}", raw.size(), geosun::splat::core::path_to_utf8(sidecar));
         } else {
             LOG_INFO("Depth anchors: no matching readable sidecar; fitting against the {}", geometry);
             const auto compute_start = std::chrono::steady_clock::now();
@@ -1361,7 +1361,7 @@ namespace lfs::training {
                 nvtxRangePush("depth_anchors/compute");
                 const FitRange compute_range;
                 raw = computeRawDepthAnchors(
-                    means.to(lfs::core::Device::CUDA), cameras, params_.dataset.resize_factor, params_.dataset.max_width,
+                    means.to(geosun::splat::core::Device::CUDA), cameras, params_.dataset.resize_factor, params_.dataset.max_width,
                     [](std::size_t started, std::size_t total) {
                         if (started == 1 || started == total || started % 256 == 0)
                             LOG_INFO("Depth anchors: fitting photograph {}/{}", started, total);
@@ -1370,7 +1370,7 @@ namespace lfs::training {
             }
             source_ms = phase_ms(compute_start);
             if (!sidecar.empty() && !writeDepthAnchorSidecar(sidecar, raw, fingerprint)) {
-                LOG_WARN("Depth anchors: failed to write sidecar {}", lfs::core::path_to_utf8(sidecar));
+                LOG_WARN("Depth anchors: failed to write sidecar {}", geosun::splat::core::path_to_utf8(sidecar));
             }
         }
         {
@@ -1402,25 +1402,25 @@ namespace lfs::training {
             disparity_stats.add(entry.second.disparity);
             depth_stats.add(entry.second.depth);
         }
-        if (configured_depth_prior == lfs::training::kernels::DepthPriorType::Auto) {
+        if (configured_depth_prior == geosun::splat::training::kernels::DepthPriorType::Auto) {
             if (disparity_stats.count > 0 || depth_stats.count > 0) {
                 resolved_depth_prior_ =
                     disparity_stats.abs_corr_sum >= depth_stats.abs_corr_sum
-                        ? lfs::training::kernels::DepthPriorType::Disparity
-                        : lfs::training::kernels::DepthPriorType::Depth;
+                        ? geosun::splat::training::kernels::DepthPriorType::Disparity
+                        : geosun::splat::training::kernels::DepthPriorType::Depth;
                 LOG_INFO("Depth anchors: auto resolved dataset prior as {} "
                          "(disparity: {} candidates, mean |corr| {:.3f}; depth: {} candidates, mean |corr| {:.3f})",
                          depth_prior_name(resolved_depth_prior_),
                          disparity_stats.count, disparity_stats.mean_abs_corr(),
                          depth_stats.count, depth_stats.mean_abs_corr());
             } else {
-                resolved_depth_prior_ = lfs::training::kernels::DepthPriorType::Auto;
+                resolved_depth_prior_ = geosun::splat::training::kernels::DepthPriorType::Auto;
             }
         }
 
         size_t dropped_unusable = 0;
         size_t dropped_sign = 0;
-        if (resolved_depth_prior_ != lfs::training::kernels::DepthPriorType::Auto) {
+        if (resolved_depth_prior_ != geosun::splat::training::kernels::DepthPriorType::Auto) {
             size_t positive = 0;
             size_t negative = 0;
             for (const auto& entry : depth_anchors_) {
@@ -1484,7 +1484,7 @@ namespace lfs::training {
     }
 
     bool Trainer::fillCameraLossColors(
-        const std::vector<std::shared_ptr<const lfs::core::Camera>>& cameras,
+        const std::vector<std::shared_ptr<const geosun::splat::core::Camera>>& cameras,
         std::vector<std::array<float, 3>>& colors) const {
         constexpr std::array<float, 3> UNSEEN{1.0f, 1.0f, 1.0f};
         colors.assign(cameras.size(), UNSEEN);
@@ -1533,7 +1533,7 @@ namespace lfs::training {
     }
 
     std::expected<void, std::string> Trainer::initialize_camera_loss_heatmap(
-        const std::vector<std::shared_ptr<lfs::core::Camera>>& cameras) {
+        const std::vector<std::shared_ptr<geosun::splat::core::Camera>>& cameras) {
         setCameraLossHeatmap(nullptr);
 
         auto heatmap = std::make_shared<CameraLossHeatmapState>();
@@ -1562,10 +1562,10 @@ namespace lfs::training {
             return std::unexpected("No cameras available for loss heatmap");
         }
 
-        const lfs::core::TensorShape shape{heatmap->camera_uids.size()};
-        heatmap->latest_loss_gpu = lfs::core::Tensor::full(shape, -1.0f, lfs::core::Device::CUDA);
-        heatmap->ema_loss_gpu = lfs::core::Tensor::full(shape, -1.0f, lfs::core::Device::CUDA);
-        heatmap->ema_loss_stage_cpu = lfs::core::Tensor::full(shape, -1.0f, lfs::core::Device::CPU);
+        const geosun::splat::core::TensorShape shape{heatmap->camera_uids.size()};
+        heatmap->latest_loss_gpu = geosun::splat::core::Tensor::full(shape, -1.0f, geosun::splat::core::Device::CUDA);
+        heatmap->ema_loss_gpu = geosun::splat::core::Tensor::full(shape, -1.0f, geosun::splat::core::Device::CUDA);
+        heatmap->ema_loss_stage_cpu = geosun::splat::core::Tensor::full(shape, -1.0f, geosun::splat::core::Device::CPU);
         heatmap->published_colors.resize(heatmap->photograph_to_entry.size());
         heatmap->published_valid.assign(heatmap->photograph_to_entry.size(), 0u);
 
@@ -1591,11 +1591,11 @@ namespace lfs::training {
         return {};
     }
 
-    void Trainer::update_camera_loss_heatmap(const lfs::core::Camera& camera,
-                                             const lfs::core::Tensor& image_loss) {
+    void Trainer::update_camera_loss_heatmap(const geosun::splat::core::Camera& camera,
+                                             const geosun::splat::core::Tensor& image_loss) {
         const auto heatmap = getCameraLossHeatmap();
         if (!heatmap || !image_loss.is_valid() || image_loss.numel() != 1 ||
-            image_loss.device() != lfs::core::Device::CUDA) {
+            image_loss.device() != geosun::splat::core::Device::CUDA) {
             return;
         }
 
@@ -1681,14 +1681,14 @@ namespace lfs::training {
         ++heatmap->published_generation;
     }
 
-    lfs::core::PhotoExif Trainer::photograph_exif(const lfs::core::Camera& camera) const {
+    geosun::splat::core::PhotoExif Trainer::photograph_exif(const geosun::splat::core::Camera& camera) const {
         if (const auto found = photograph_exif_.find(camera.photograph_uid()); found != photograph_exif_.end())
             return found->second;
         return read_photograph_exif(camera, params_.dataset.data_path);
     }
 
     void write_splat_model_health(
-        const lfs::core::SplatData& model,
+        const geosun::splat::core::SplatData& model,
         const std::optional<TrainingCropBoxGeometry>& crop,
         const std::filesystem::path& out_path,
         const int iteration,
@@ -1700,7 +1700,7 @@ namespace lfs::training {
 
             std::vector<uint8_t> deleted_host;
             if (model.deleted_mask_matches_size()) {
-                const auto del_u8 = model.deleted().to(lfs::core::DataType::UInt8).cpu().contiguous();
+                const auto del_u8 = model.deleted().to(geosun::splat::core::DataType::UInt8).cpu().contiguous();
                 if (del_u8.is_valid() && del_u8.numel() == n) {
                     const auto* p = del_u8.ptr<uint8_t>();
                     deleted_host.assign(p, p + n);
@@ -1710,7 +1710,7 @@ namespace lfs::training {
             std::vector<uint8_t> outside_host;
             if (crop) {
                 if (const auto mask = training_cropbox_crop_mask(model, *crop)) {
-                    const auto out_u8 = mask->to(lfs::core::DataType::UInt8).cpu().contiguous();
+                    const auto out_u8 = mask->to(geosun::splat::core::DataType::UInt8).cpu().contiguous();
                     if (out_u8.is_valid() && out_u8.numel() == n) {
                         const auto* p = out_u8.ptr<uint8_t>();
                         outside_host.assign(p, p + n);
@@ -1719,10 +1719,10 @@ namespace lfs::training {
             }
 
             const auto means_cpu = model.means_raw().is_valid()
-                                       ? model.means_raw().to(lfs::core::DataType::Float32).cpu().contiguous()
-                                       : lfs::core::Tensor{};
-            const auto opacity_cpu = model.opacity_raw().to(lfs::core::DataType::Float32).cpu().contiguous();
-            const auto scaling_cpu = model.scaling_raw().to(lfs::core::DataType::Float32).cpu().contiguous();
+                                       ? model.means_raw().to(geosun::splat::core::DataType::Float32).cpu().contiguous()
+                                       : geosun::splat::core::Tensor{};
+            const auto opacity_cpu = model.opacity_raw().to(geosun::splat::core::DataType::Float32).cpu().contiguous();
+            const auto scaling_cpu = model.scaling_raw().to(geosun::splat::core::DataType::Float32).cpu().contiguous();
             const float* means_ptr = means_cpu.is_valid() ? means_cpu.ptr<float>() : nullptr;
             const float* opac_ptr = opacity_cpu.is_valid() ? opacity_cpu.ptr<float>() : nullptr;
             const float* scale_ptr = scaling_cpu.is_valid() ? scaling_cpu.ptr<float>() : nullptr;
@@ -1890,10 +1890,10 @@ namespace lfs::training {
 
             if (model.has_spherical_beta()) {
                 const int lobes = model.get_sb_lobes();
-                const auto sb_cpu = model.sb_params_raw().to(lfs::core::DataType::Float32).cpu().contiguous();
+                const auto sb_cpu = model.sb_params_raw().to(geosun::splat::core::DataType::Float32).cpu().contiguous();
                 if (sb_cpu.is_valid() && sb_cpu.ndim() == 2 &&
                     sb_cpu.shape()[0] == n &&
-                    sb_cpu.shape()[1] == static_cast<size_t>(lobes) * lfs::core::SplatData::SB_PARAMS_PER_LOBE) {
+                    sb_cpu.shape()[1] == static_cast<size_t>(lobes) * geosun::splat::core::SplatData::SB_PARAMS_PER_LOBE) {
                     const float* sb_ptr = sb_cpu.ptr<float>();
                     const size_t stride = sb_cpu.shape()[1];
                     std::vector<float> sb_rgb_max;
@@ -1910,7 +1910,7 @@ namespace lfs::training {
                         if (!deleted_host.empty() && deleted_host[i] != 0)
                             continue;
                         for (int l = 0; l < lobes; ++l) {
-                            const float* lobe = sb_ptr + i * stride + static_cast<size_t>(l) * lfs::core::SplatData::SB_PARAMS_PER_LOBE;
+                            const float* lobe = sb_ptr + i * stride + static_cast<size_t>(l) * geosun::splat::core::SplatData::SB_PARAMS_PER_LOBE;
                             const float r = softplus(lobe[0]);
                             const float g = softplus(lobe[1]);
                             const float b = softplus(lobe[2]);
@@ -1950,9 +1950,9 @@ namespace lfs::training {
 
             if (!out_path.empty()) {
                 std::error_code ec;
-                lfs::core::native_fs::create_directories(out_path.parent_path(), ec);
+                geosun::splat::core::native_fs::create_directories(out_path.parent_path(), ec);
                 std::ofstream out;
-                if (lfs::core::open_file_for_write(out_path, out)) {
+                if (geosun::splat::core::open_file_for_write(out_path, out)) {
                     out << doc.dump(2) << '\n';
                 }
             }
@@ -2114,9 +2114,9 @@ namespace lfs::training {
                 }
 
                 std::error_code ec;
-                lfs::core::native_fs::create_directories(params_.dataset.output_path, ec);
+                geosun::splat::core::native_fs::create_directories(params_.dataset.output_path, ec);
                 std::ofstream out;
-                if (lfs::core::open_file_for_write(params_.dataset.output_path / "train_camera_loss.json", out)) {
+                if (geosun::splat::core::open_file_for_write(params_.dataset.output_path / "train_camera_loss.json", out)) {
                     out << out_doc.dump(2) << '\n';
                 }
             } catch (const std::exception& e) {
@@ -2202,8 +2202,8 @@ namespace lfs::training {
 
     namespace {
         // The split is drawn over every photo before this, so the day keeps the full run's held-out photos.
-        void keep_capture_day(std::vector<std::shared_ptr<lfs::core::Camera>>& cameras,
-                              const std::unordered_map<int, lfs::core::PhotoExif>& exif,
+        void keep_capture_day(std::vector<std::shared_ptr<geosun::splat::core::Camera>>& cameras,
+                              const std::unordered_map<int, geosun::splat::core::PhotoExif>& exif,
                               const std::chrono::local_days day) {
             const size_t photos = cameras.size();
             std::erase_if(cameras, [&](const auto& camera) {
@@ -2212,12 +2212,12 @@ namespace lfs::training {
             });
             LOG_INFO("{} of the {} photos were taken on {}, {} of them held out", cameras.size(), photos,
                      format_capture_day(day), std::ranges::count_if(cameras, [](const auto& camera) {
-                         return camera->split() == lfs::core::CameraSplit::Eval;
+                         return camera->split() == geosun::splat::core::CameraSplit::Eval;
                      }));
         }
     } // namespace
 
-    std::expected<void, std::string> Trainer::initialize(const lfs::core::param::TrainingParameters& params) {
+    std::expected<void, std::string> Trainer::initialize(const geosun::splat::core::param::TrainingParameters& params) {
         auto effective_params = params;
         if (const auto validation_error = effective_params.validate(); !validation_error.empty()) {
             return std::unexpected("Invalid training parameters: " + validation_error);
@@ -2227,17 +2227,17 @@ namespace lfs::training {
             LOG_WARN("gut_vis_opacity_entropy_reg ({}) is inactive: requires use_error_map=true",
                      effective_params.optimization.gut_vis_opacity_entropy_reg);
         }
-        if (effective_params.optimization.bg_mode == lfs::core::param::BackgroundMode::Image) {
+        if (effective_params.optimization.bg_mode == geosun::splat::core::param::BackgroundMode::Image) {
             if (effective_params.optimization.bg_image_path.empty()) {
                 return std::unexpected(
                     "Image background mode requires a background image path");
             }
             std::error_code ec;
-            if (!lfs::core::native_fs::is_regular_file(
+            if (!geosun::splat::core::native_fs::is_regular_file(
                     effective_params.optimization.bg_image_path, ec)) {
                 return std::unexpected(std::format(
                     "Image background file does not exist or is not a regular file: '{}'",
-                    lfs::core::path_to_utf8(
+                    geosun::splat::core::path_to_utf8(
                         effective_params.optimization.bg_image_path)));
             }
         }
@@ -2256,23 +2256,23 @@ namespace lfs::training {
 
         // Engage the tight training bucket-cache budget in both CLI and GUI
         // before strategy/optimizer allocations commit long-lived tensors.
-        lfs::core::SizeBucketedPool::instance().set_training_active(true);
+        geosun::splat::core::SizeBucketedPool::instance().set_training_active(true);
 
         try {
             params_ = std::move(effective_params);
             depth_anchor_seed_.reset();
 
-            // Create DatasetConfig for lfs::training::CameraDataset
-            lfs::training::DatasetConfig dataset_config;
+            // Create DatasetConfig for geosun::splat::training::CameraDataset
+            geosun::splat::training::DatasetConfig dataset_config;
             dataset_config.resize_factor = params.dataset.resize_factor;
             dataset_config.max_width = params.dataset.max_width;
             dataset_config.test_every = params.dataset.test_every;
             dataset_config.sharpen = params.dataset.loading_params.sharpen;
 
             // Get enabled cameras with images from the scene
-            std::vector<std::shared_ptr<lfs::core::Camera>> source_cameras;
-            std::vector<std::shared_ptr<lfs::core::Camera>> train_cameras;
-            std::vector<std::shared_ptr<lfs::core::Camera>> val_cameras;
+            std::vector<std::shared_ptr<geosun::splat::core::Camera>> source_cameras;
+            std::vector<std::shared_ptr<geosun::splat::core::Camera>> train_cameras;
+            std::vector<std::shared_ptr<geosun::splat::core::Camera>> val_cameras;
             if (scene_) {
                 source_cameras = scene_->getActiveCameras();
                 if (source_cameras.empty()) {
@@ -2297,7 +2297,7 @@ namespace lfs::training {
 
                 if (params.optimization.enable_eval && params.optimization.eval_all) {
                     for (const auto& camera : source_cameras)
-                        camera->set_split(lfs::core::CameraSplit::Train);
+                        camera->set_split(geosun::splat::core::CameraSplit::Train);
                 }
 
                 if (auto result = initialize_rolling_shutter(source_cameras); !result) {
@@ -2326,10 +2326,10 @@ namespace lfs::training {
                 if (params.optimization.holds_out_eval_images()) {
                     for (const auto& camera : source_cameras) {
                         switch (camera->split()) {
-                        case lfs::core::CameraSplit::Train:
+                        case geosun::splat::core::CameraSplit::Train:
                             train_cameras.push_back(camera);
                             break;
-                        case lfs::core::CameraSplit::Eval:
+                        case geosun::splat::core::CameraSplit::Eval:
                             val_cameras.push_back(camera);
                             break;
                         default:
@@ -2394,7 +2394,7 @@ namespace lfs::training {
             if (max_cap > 0 && max_cap < splat.size()) {
                 LOG_WARN("Max cap ({}) is less than initial splat count ({}), randomly selecting {} splats",
                          max_cap, splat.size(), max_cap);
-                lfs::core::random_choose(splat, max_cap);
+                geosun::splat::core::random_choose(splat, max_cap);
                 syncTrainingSceneTopology(scene_, splat);
             }
 
@@ -2449,20 +2449,20 @@ namespace lfs::training {
 
             mask_solid_band_authored_ = false;
             if (!params_.dataset.data_path.empty()) {
-                if (const auto bundle = lfs::io::read_scene_bundle_cached(params_.dataset.data_path / "scene.dat");
+                if (const auto bundle = geosun::splat::io::read_scene_bundle_cached(params_.dataset.data_path / "scene.dat");
                     bundle && *bundle) {
                     mask_solid_band_authored_ =
-                        ((*bundle)->flags & lfs::io::SceneBundle::kFlagHasSolidMaskBand) != 0;
+                        ((*bundle)->flags & geosun::splat::io::SceneBundle::kFlagHasSolidMaskBand) != 0;
                 }
             }
 
-            if (params_.optimization.bg_mode == lfs::core::param::BackgroundMode::Skybox) {
+            if (params_.optimization.bg_mode == geosun::splat::core::param::BackgroundMode::Skybox) {
                 auto& sky = ensure_skybox();
                 if (!params_.resume_checkpoint.has_value() && train_dataset_) {
                     const auto prior_mode =
-                        params_.optimization.mask_mode == lfs::core::param::MaskMode::SegmentAndIgnore
+                        params_.optimization.mask_mode == geosun::splat::core::param::MaskMode::SegmentAndIgnore
                             ? SkyPriorMaskMode::SegmentAndIgnore
-                            : (params_.optimization.mask_mode == lfs::core::param::MaskMode::Segment
+                            : (params_.optimization.mask_mode == geosun::splat::core::param::MaskMode::Segment
                                    ? SkyPriorMaskMode::Segment
                                    : SkyPriorMaskMode::None);
                     const auto summary = sky.fit_parallax_prior(
@@ -2480,16 +2480,16 @@ namespace lfs::training {
             // Initialize background color tensor from params
             {
                 const auto& bg_color = params.optimization.bg_color;
-                background_ = lfs::core::Tensor::empty({3}, lfs::core::Device::CPU, lfs::core::DataType::Float32);
+                background_ = geosun::splat::core::Tensor::empty({3}, geosun::splat::core::Device::CPU, geosun::splat::core::DataType::Float32);
                 auto* bg_ptr = background_.ptr<float>();
                 bg_ptr[0] = bg_color[0];
                 bg_ptr[1] = bg_color[1];
                 bg_ptr[2] = bg_color[2];
-                background_ = background_.to(lfs::core::Device::CUDA);
+                background_ = background_.to(geosun::splat::core::Device::CUDA);
             }
 
             // Initialize image cache loader before any code path that calls getInstance()
-            auto& cache_loader = lfs::io::CacheLoader::getInstance(
+            auto& cache_loader = geosun::splat::io::CacheLoader::getInstance(
                 params_.dataset.loading_params.use_cpu_memory);
             cache_loader.update_cache_params(
                 params_.dataset.loading_params.use_cpu_memory,
@@ -2500,17 +2500,17 @@ namespace lfs::training {
                 params_.dataset.loading_params.print_status_freq_num);
 
             // Load background image if specified
-            if (params.optimization.bg_mode == lfs::core::param::BackgroundMode::Image &&
+            if (params.optimization.bg_mode == geosun::splat::core::param::BackgroundMode::Image &&
                 !params.optimization.bg_image_path.empty()) {
                 try {
-                    auto& loader = lfs::io::CacheLoader::getInstance();
-                    lfs::io::LoadParams load_params{
+                    auto& loader = geosun::splat::io::CacheLoader::getInstance();
+                    geosun::splat::io::LoadParams load_params{
                         .resize_factor = 1,
                         .max_width = 0, // No max width limit
                         .cuda_stream = nullptr};
                     bg_image_base_ = loader.load_cached_image(params.optimization.bg_image_path, load_params);
-                    if (bg_image_base_.device() != lfs::core::Device::CUDA) {
-                        bg_image_base_ = bg_image_base_.to(lfs::core::Device::CUDA);
+                    if (bg_image_base_.device() != geosun::splat::core::Device::CUDA) {
+                        bg_image_base_ = bg_image_base_.to(geosun::splat::core::Device::CUDA);
                     }
                     if (bg_image_base_.shape()[0] != 3) {
                         return std::unexpected(std::format(
@@ -2518,13 +2518,13 @@ namespace lfs::training {
                             bg_image_base_.shape()[0]));
                     } else {
                         LOG_INFO("Background image: {} [{}x{}]",
-                                 lfs::core::path_to_utf8(params.optimization.bg_image_path),
+                                 geosun::splat::core::path_to_utf8(params.optimization.bg_image_path),
                                  bg_image_base_.shape()[2], bg_image_base_.shape()[1]);
                     }
                 } catch (const std::exception& e) {
                     return std::unexpected(std::format(
                         "Failed to load image background '{}': {}",
-                        lfs::core::path_to_utf8(
+                        geosun::splat::core::path_to_utf8(
                             params.optimization.bg_image_path),
                         e.what()));
                 }
@@ -2539,7 +2539,7 @@ namespace lfs::training {
             }
 
             // Initialize the evaluator - it handles all metrics internally
-            evaluator_ = std::make_unique<lfs::training::MetricsEvaluator>(params_);
+            evaluator_ = std::make_unique<geosun::splat::training::MetricsEvaluator>(params_);
             if (lpips_weights_preparer_)
                 evaluator_->set_lpips_weights_preparer(lpips_weights_preparer_);
             const glm::vec3 origin = scene_ ? scene_->getTrainingDataOrigin() : glm::vec3{0.0f};
@@ -2549,28 +2549,28 @@ namespace lfs::training {
                 if (!installed)
                     return std::unexpected(std::string(installed.error().user_message()));
                 if (!*installed) {
-                    if (const auto splat = lfs::core::param::parse_eval_mask_points(params_.optimization.eval_mask)) {
+                    if (const auto splat = geosun::splat::core::param::parse_eval_mask_points(params_.optimization.eval_mask)) {
                         auto cloud = scene_ ? scene_->getInitialPointCloud() : nullptr;
                         if (!cloud || !cloud->means.is_valid() || cloud->means.numel() == 0) {
-                            auto reloaded = lfs::training::loadInitialPointCloud(params_, origin);
+                            auto reloaded = geosun::splat::training::loadInitialPointCloud(params_, origin);
                             if (!reloaded)
                                 return std::unexpected(std::format("Evaluation mask 'points' needs the points training "
                                                                    "started from: {}",
                                                                    reloaded.error().user_message()));
                             cloud = std::move(*reloaded);
                         }
-                        evaluator_->set_eval_points(lfs::training::EvaluationPoints{
-                            .means = cloud->means.to(lfs::core::Device::CUDA).to(lfs::core::DataType::Float32).contiguous(),
+                        evaluator_->set_eval_points(geosun::splat::training::EvaluationPoints{
+                            .means = cloud->means.to(geosun::splat::core::Device::CUDA).to(geosun::splat::core::DataType::Float32).contiguous(),
                             .radius = (*splat)[0],
                             .close = (*splat)[1]});
                         LOG_INFO("Evaluation mask: {} initial points, radius {} px, closed by {} px",
                                  cloud->means.shape()[0], (*splat)[0], (*splat)[1]);
-                    } else if (lfs::core::param::is_eval_mask_cropbox(params_.optimization.eval_mask)) {
-                        const auto cropbox = scene_ ? lfs::training::resolve_training_cropbox_geom(*scene_) : std::nullopt;
+                    } else if (geosun::splat::core::param::is_eval_mask_cropbox(params_.optimization.eval_mask)) {
+                        const auto cropbox = scene_ ? geosun::splat::training::resolve_training_cropbox_geom(*scene_) : std::nullopt;
                         if (!cropbox)
                             return std::unexpected("Evaluation mask 'cropbox' needs an enabled crop box on the training model");
-                        evaluator_->set_eval_mesh(lfs::training::make_evaluation_box(
-                            lfs::training::training_cropbox_model_corners(*cropbox), cropbox->inverse));
+                        evaluator_->set_eval_mesh(geosun::splat::training::make_evaluation_box(
+                            geosun::splat::training::training_cropbox_model_corners(*cropbox), cropbox->inverse));
                         LOG_INFO("Evaluation mask: crop box{}", cropbox->inverse ? " (inverted)" : "");
                     } else {
                         LOG_INFO("Evaluation mask: {}", params_.optimization.eval_mask);
@@ -2579,13 +2579,13 @@ namespace lfs::training {
             }
             reset_evaluation_appearance();
             // Held-out views are scored with the sky the run learned behind them.
-            evaluator_->set_background_image([this](const lfs::core::Camera& reference,
-                                                    const lfs::core::Camera& render_camera) -> lfs::core::Tensor {
+            evaluator_->set_background_image([this](const geosun::splat::core::Camera& reference,
+                                                    const geosun::splat::core::Camera& render_camera) -> geosun::splat::core::Tensor {
                 const auto& opt = params_.optimization;
-                if (opt.bg_mode != lfs::core::param::BackgroundMode::Skybox || !skybox_)
+                if (opt.bg_mode != geosun::splat::core::param::BackgroundMode::Skybox || !skybox_)
                     return {};
                 // A reference composited over the solid background is scored against that background.
-                if (opt.mask_mode == lfs::core::param::MaskMode::None && opt.use_alpha_as_mask && reference.has_alpha())
+                if (opt.mask_mode == geosun::splat::core::param::MaskMode::None && opt.use_alpha_as_mask && reference.has_alpha())
                     return {};
                 // A closed-scene black lock renders exact [0, 0, 0] everywhere; avoid allocating a full-res
                 // sky buffer when the solid fallback background is already black.
@@ -2614,27 +2614,27 @@ namespace lfs::training {
                 }
 
                 // Reload bg_image if checkpoint restored different settings
-                if (params_.optimization.bg_mode == lfs::core::param::BackgroundMode::Image &&
+                if (params_.optimization.bg_mode == geosun::splat::core::param::BackgroundMode::Image &&
                     !bg_image_base_.is_valid()) {
                     if (params_.optimization.bg_image_path.empty()) {
                         return std::unexpected(
                             "Image background mode restored from checkpoint without a path");
                     }
                     std::error_code bg_path_error;
-                    if (!lfs::core::native_fs::is_regular_file(
+                    if (!geosun::splat::core::native_fs::is_regular_file(
                             params_.optimization.bg_image_path,
                             bg_path_error)) {
                         return std::unexpected(std::format(
                             "Checkpoint image background file does not exist or is not a regular file: '{}'",
-                            lfs::core::path_to_utf8(
+                            geosun::splat::core::path_to_utf8(
                                 params_.optimization.bg_image_path)));
                     }
                     try {
-                        auto& loader = lfs::io::CacheLoader::getInstance();
-                        lfs::io::LoadParams load_params{.resize_factor = 1, .max_width = 0, .cuda_stream = nullptr};
+                        auto& loader = geosun::splat::io::CacheLoader::getInstance();
+                        geosun::splat::io::LoadParams load_params{.resize_factor = 1, .max_width = 0, .cuda_stream = nullptr};
                         bg_image_base_ = loader.load_cached_image(params_.optimization.bg_image_path, load_params);
-                        if (bg_image_base_.device() != lfs::core::Device::CUDA) {
-                            bg_image_base_ = bg_image_base_.to(lfs::core::Device::CUDA);
+                        if (bg_image_base_.device() != geosun::splat::core::Device::CUDA) {
+                            bg_image_base_ = bg_image_base_.to(geosun::splat::core::Device::CUDA);
                         }
                         if (bg_image_base_.shape()[0] != 3) {
                             return std::unexpected(std::format(
@@ -2642,13 +2642,13 @@ namespace lfs::training {
                                 bg_image_base_.shape()[0]));
                         } else {
                             LOG_INFO("Background image from checkpoint: {} [{}x{}]",
-                                     lfs::core::path_to_utf8(params_.optimization.bg_image_path),
+                                     geosun::splat::core::path_to_utf8(params_.optimization.bg_image_path),
                                      bg_image_base_.shape()[2], bg_image_base_.shape()[1]);
                         }
                     } catch (const std::exception& e) {
                         return std::unexpected(std::format(
                             "Failed to load checkpoint image background '{}': {}",
-                            lfs::core::path_to_utf8(
+                            geosun::splat::core::path_to_utf8(
                                 params_.optimization.bg_image_path),
                             e.what()));
                     }
@@ -2657,7 +2657,7 @@ namespace lfs::training {
 
             // Print configuration
             LOG_INFO("Strategy: {}", params.optimization.strategy);
-            if (params.optimization.mask_mode != lfs::core::param::MaskMode::None) {
+            if (params.optimization.mask_mode != geosun::splat::core::param::MaskMode::None) {
                 static constexpr const char* MASK_MODE_NAMES[] = {"none", "segment", "ignore", "segment_and_ignore", "alpha_consistent"};
                 LOG_INFO("Mask mode: {}", MASK_MODE_NAMES[static_cast<int>(params.optimization.mask_mode)]);
             }
@@ -2679,12 +2679,12 @@ namespace lfs::training {
                 evaluator_->write_training_config(params_);
 #endif
                 std::string unreachable;
-                for (const size_t step : lfs::training::unreachable_eval_steps(
+                for (const size_t step : geosun::splat::training::unreachable_eval_steps(
                          params_.optimization.eval_steps, static_cast<size_t>(get_total_iterations())))
-                    unreachable += (unreachable.empty() ? "" : ", ") + lfs::core::format_count(step);
+                    unreachable += (unreachable.empty() ? "" : ", ") + geosun::splat::core::format_count(step);
                 if (!unreachable.empty()) {
                     LOG_WARN("Evaluation steps beyond the last iteration {} never run: {}",
-                             lfs::core::format_count(get_total_iterations()), unreachable);
+                             geosun::splat::core::format_count(get_total_iterations()), unreachable);
                 }
             }
 
@@ -2699,8 +2699,8 @@ namespace lfs::training {
     Trainer::~Trainer() {
         shutdown();
         // The step measurement must not outlive the training that made it.
-        lfs::core::set_measured_frame_headroom_bytes(0);
-        lfs::core::SizeBucketedPool::instance().set_training_active(false);
+        geosun::splat::core::set_measured_frame_headroom_bytes(0);
+        geosun::splat::core::SizeBucketedPool::instance().set_training_active(false);
     }
 
     void Trainer::prewarm_image_decoders() {
@@ -2710,17 +2710,17 @@ namespace lfs::training {
         const bool uses_sidecars =
             params_.optimization.use_depth_loss ||
             params_.optimization.use_normal_loss ||
-            params_.optimization.mask_mode != lfs::core::param::MaskMode::None ||
+            params_.optimization.mask_mode != geosun::splat::core::param::MaskMode::None ||
             (params_.optimization.use_alpha_as_mask && scene_->imagesHaveAlpha());
         if (non_jpeg_ratio(cameras) > NON_JPEG_THRESHOLD ||
             !dataset_wants_gpu_jpeg_decode(cameras, params_.dataset.loading_params.use_16bit_color, uses_sidecars))
             return;
         image_decoder_warmup_ = std::async(std::launch::async, [] {
-            return std::make_unique<lfs::io::ImageDecoderWarmup>(JPEG_HOT_DECODER_POOL_SIZE);
+            return std::make_unique<geosun::splat::io::ImageDecoderWarmup>(JPEG_HOT_DECODER_POOL_SIZE);
         });
     }
 
-    std::shared_ptr<lfs::io::PipelinedImageLoader> Trainer::getActiveImageLoader() const {
+    std::shared_ptr<geosun::splat::io::PipelinedImageLoader> Trainer::getActiveImageLoader() const {
         std::lock_guard<std::mutex> lock(active_image_loader_mutex_);
         return active_image_loader_;
     }
@@ -2741,13 +2741,13 @@ namespace lfs::training {
     }
 
     std::expected<void, std::string> Trainer::ensureModelTensorAllocatorStorage(
-        lfs::core::SplatData& model,
+        geosun::splat::core::SplatData& model,
         const std::string_view reason) {
         if (!splat_tensor_allocator_) {
             return {};
         }
 
-        if (auto result = lfs::training::migrateTrainingModelToAllocator(
+        if (auto result = geosun::splat::training::migrateTrainingModelToAllocator(
                 params_, model, splat_tensor_allocator_);
             !result) {
             return std::unexpected(std::format(
@@ -2759,7 +2759,7 @@ namespace lfs::training {
     }
 
     std::expected<Trainer::CameraMetricsSnapshot, std::string> Trainer::computeCameraMetrics(
-        lfs::core::Camera& camera,
+        geosun::splat::core::Camera& camera,
         const bool include_ssim,
         CameraMetricsAppearanceConfig appearance) {
         if (!initialized_.load() || !strategy_) {
@@ -2804,21 +2804,21 @@ namespace lfs::training {
         }
 
         const cudaStream_t reader_stream = metrics_stream_ ? metrics_stream_
-                                                           : lfs::core::getCurrentCUDAStream();
-        std::optional<lfs::core::CUDAStreamGuard> metrics_guard;
+                                                           : geosun::splat::core::getCurrentCUDAStream();
+        std::optional<geosun::splat::core::CUDAStreamGuard> metrics_guard;
         if (metrics_stream_)
             metrics_guard.emplace(metrics_stream_);
 
         const auto image_loader = getActiveImageLoader();
         auto prepared = prepare_evaluation_view(
             camera, params,
-            [&](lfs::core::Camera& render_camera, const float dilation_scale)
-                -> lfs::Result<EvaluationRenderResult> {
+            [&](geosun::splat::core::Camera& render_camera, const float dilation_scale)
+                -> geosun::splat::Result<EvaluationRenderResult> {
                 const std::shared_lock lock(render_mutex_);
                 // Exclude the non-refining optimizer writes for the metric read window
                 // so the live model cannot be mutated mid-render.
                 const std::shared_lock model_read_lock(model_access_mutex_);
-                const lfs::core::RasterizerMemoryArena::ScopedBeginFrameTimeout arena_timeout(100);
+                const geosun::splat::core::RasterizerMemoryArena::ScopedBeginFrameTimeout arena_timeout(100);
                 try {
                     beginModelRead(reader_stream);
                 } catch (const std::exception& e) {
@@ -2828,20 +2828,20 @@ namespace lfs::training {
                 }
 
                 RenderOutput output;
-                lfs::core::Tensor raw_image;
+                geosun::splat::core::Tensor raw_image;
                 try {
                     auto& model = strategy_->get_model();
                     auto& background = background_;
-                    lfs::core::Tensor metric_bg_image;
-                    if (opt_params.bg_mode == lfs::core::param::BackgroundMode::Skybox && skybox_ &&
-                        !(opt_params.mask_mode == lfs::core::param::MaskMode::None &&
+                    geosun::splat::core::Tensor metric_bg_image;
+                    if (opt_params.bg_mode == geosun::splat::core::param::BackgroundMode::Skybox && skybox_ &&
+                        !(opt_params.mask_mode == geosun::splat::core::param::MaskMode::None &&
                           opt_params.use_alpha_as_mask && camera.has_alpha())) {
                         skybox_->render(render_camera, metric_bg_image);
                     }
                     output = gsplat_rasterize(
                         render_camera, model, background,
                         1.0f, params.optimization.mip_filter,
-                        lfs::core::param::is_eval_mask_depth(params.optimization.eval_mask)
+                        geosun::splat::core::param::is_eval_mask_depth(params.optimization.eval_mask)
                             ? GsplatRenderMode::RGB_D
                             : GsplatRenderMode::RGB,
                         true, true, metric_bg_image);
@@ -2876,7 +2876,7 @@ namespace lfs::training {
             },
             cached_inputs.gt_image.is_valid() ? &cached_inputs : nullptr,
             image_loader.get(),
-            evaluator_ ? evaluator_->mask_sources() : lfs::training::EvaluationMaskSources{});
+            evaluator_ ? evaluator_->mask_sources() : geosun::splat::training::EvaluationMaskSources{});
         if (!prepared)
             return std::unexpected(std::string(prepared.error().detail()));
 
@@ -2954,7 +2954,7 @@ namespace lfs::training {
         gt_load_config_snapshot_ = snapshot;
     }
 
-    void Trainer::setActiveImageLoader(std::shared_ptr<lfs::io::PipelinedImageLoader> loader) {
+    void Trainer::setActiveImageLoader(std::shared_ptr<geosun::splat::io::PipelinedImageLoader> loader) {
         std::lock_guard<std::mutex> lock(active_image_loader_mutex_);
         active_image_loader_ = std::move(loader);
     }
@@ -2977,7 +2977,7 @@ namespace lfs::training {
         }
         stop_requested_ = true;
 
-        lfs::core::image_io::wait_for_pending_saves();
+        geosun::splat::core::image_io::wait_for_pending_saves();
 
         if (callback_stream_) {
             LFS_CUDA_LOG_TEARDOWN(cudaStreamSynchronize(callback_stream_), callback_stream_,
@@ -2998,15 +2998,15 @@ namespace lfs::training {
 
         const bool exiting_headless = params_.optimization.headless;
         if (callback_stream_) {
-            lfs::core::CudaMemoryPool::instance().release_stream(callback_stream_);
+            geosun::splat::core::CudaMemoryPool::instance().release_stream(callback_stream_);
         }
 
         if (metrics_stream_) {
-            lfs::core::CudaMemoryPool::instance().release_stream(metrics_stream_);
+            geosun::splat::core::CudaMemoryPool::instance().release_stream(metrics_stream_);
         }
 
         if (training_stream_) {
-            lfs::core::CudaMemoryPool::instance().release_stream(training_stream_);
+            geosun::splat::core::CudaMemoryPool::instance().release_stream(training_stream_);
         }
 
         if (strategy_) {
@@ -3101,7 +3101,7 @@ namespace lfs::training {
             // Never let a
             // poisoned CUDA context turn arena full_reset into std::terminate.
             try {
-                lfs::core::Tensor::trim_memory_pool();
+                geosun::splat::core::Tensor::trim_memory_pool();
             } catch (const std::exception& e) {
                 LOG_ERROR("Trainer::shutdown trim_memory_pool failed (continuing): {}",
                           e.what());
@@ -3109,7 +3109,7 @@ namespace lfs::training {
                 LOG_ERROR("Trainer::shutdown trim_memory_pool failed (unknown; continuing)");
             }
             try {
-                lfs::core::GlobalArenaManager::instance().get_arena().full_reset();
+                geosun::splat::core::GlobalArenaManager::instance().get_arena().full_reset();
             } catch (const std::exception& e) {
                 LOG_ERROR("Trainer::shutdown arena full_reset failed (continuing): {}",
                           e.what());
@@ -3131,7 +3131,7 @@ namespace lfs::training {
         training_complete_ = false;
     }
 
-    void Trainer::setParams(const lfs::core::param::TrainingParameters& params) {
+    void Trainer::setParams(const geosun::splat::core::param::TrainingParameters& params) {
         auto accepted = params;
         if (const auto validation_error = accepted.validate(); !validation_error.empty()) {
             LOG_ERROR("Rejected invalid training parameter update: {}", validation_error);
@@ -3160,7 +3160,7 @@ namespace lfs::training {
     }
 
     void Trainer::apply_pending_params_at_safe_point() {
-        std::optional<lfs::core::param::TrainingParameters> update;
+        std::optional<geosun::splat::core::param::TrainingParameters> update;
         bool bg_image_path_changed = false;
         {
             std::lock_guard<std::mutex> lock(params_mutex_);
@@ -3177,18 +3177,18 @@ namespace lfs::training {
     }
 
     void Trainer::apply_param_side_effects(
-        const lfs::core::param::TrainingParameters& params,
+        const geosun::splat::core::param::TrainingParameters& params,
         const bool bg_image_path_changed) {
         // Fit any newly created skybox prior outside render_mutex_ so image/mask disk I/O
         // does not stall the viewport render thread.
         std::unique_ptr<BackgroundSH> new_skybox;
-        if (initialized_ && params.optimization.bg_mode == lfs::core::param::BackgroundMode::Skybox &&
+        if (initialized_ && params.optimization.bg_mode == geosun::splat::core::param::BackgroundMode::Skybox &&
             !skybox_ && train_dataset_) {
             new_skybox = std::make_unique<BackgroundSH>();
             const auto prior_mode =
-                params.optimization.mask_mode == lfs::core::param::MaskMode::SegmentAndIgnore
+                params.optimization.mask_mode == geosun::splat::core::param::MaskMode::SegmentAndIgnore
                     ? SkyPriorMaskMode::SegmentAndIgnore
-                    : (params.optimization.mask_mode == lfs::core::param::MaskMode::Segment
+                    : (params.optimization.mask_mode == geosun::splat::core::param::MaskMode::Segment
                            ? SkyPriorMaskMode::Segment
                            : SkyPriorMaskMode::None);
             const auto summary = new_skybox->fit_parallax_prior(
@@ -3211,7 +3211,7 @@ namespace lfs::training {
                 LOG_ERROR("{}", result.error().user_message());
         }
         // A sky learned earlier in the run is kept when the mode switches away and back.
-        if (initialized_ && params.optimization.bg_mode == lfs::core::param::BackgroundMode::Skybox) {
+        if (initialized_ && params.optimization.bg_mode == geosun::splat::core::param::BackgroundMode::Skybox) {
             if (!skybox_ && new_skybox)
                 skybox_ = std::move(new_skybox);
             else
@@ -3223,37 +3223,37 @@ namespace lfs::training {
             eval_skybox_bg_buffer_ = {};
         }
         const bool bg_mode_is_image =
-            params.optimization.bg_mode == lfs::core::param::BackgroundMode::Image;
+            params.optimization.bg_mode == geosun::splat::core::param::BackgroundMode::Image;
 
         // Load/reload background image if needed
         if (bg_mode_is_image && bg_image_path_changed &&
             !params.optimization.bg_image_path.empty() &&
-            lfs::core::native_fs::exists(params.optimization.bg_image_path)) {
+            geosun::splat::core::native_fs::exists(params.optimization.bg_image_path)) {
             try {
-                auto& loader = lfs::io::CacheLoader::getInstance();
-                lfs::io::LoadParams load_params{
+                auto& loader = geosun::splat::io::CacheLoader::getInstance();
+                geosun::splat::io::LoadParams load_params{
                     .resize_factor = 1,
                     .max_width = 0,
                     .cuda_stream = nullptr};
                 bg_image_base_ = loader.load_cached_image(params.optimization.bg_image_path, load_params);
-                if (bg_image_base_.device() != lfs::core::Device::CUDA) {
-                    bg_image_base_ = bg_image_base_.to(lfs::core::Device::CUDA);
+                if (bg_image_base_.device() != geosun::splat::core::Device::CUDA) {
+                    bg_image_base_ = bg_image_base_.to(geosun::splat::core::Device::CUDA);
                 }
                 clearBackgroundImageCache();
                 if (bg_image_base_.shape()[0] != 3) {
                     LOG_WARN("Background image has {} channels, expected 3 (RGB)", bg_image_base_.shape()[0]);
                     bg_image_base_ = {};
                     std::lock_guard<std::mutex> lock(params_mutex_);
-                    params_.optimization.bg_mode = lfs::core::param::BackgroundMode::SolidColor;
+                    params_.optimization.bg_mode = geosun::splat::core::param::BackgroundMode::SolidColor;
                 } else {
                     LOG_INFO("Background image: {} [{}x{}]",
-                             lfs::core::path_to_utf8(params.optimization.bg_image_path),
+                             geosun::splat::core::path_to_utf8(params.optimization.bg_image_path),
                              bg_image_base_.shape()[2], bg_image_base_.shape()[1]);
                 }
             } catch (const std::exception& e) {
                 LOG_WARN("Failed to load background image: {}", e.what());
                 std::lock_guard<std::mutex> lock(params_mutex_);
-                params_.optimization.bg_mode = lfs::core::param::BackgroundMode::SolidColor;
+                params_.optimization.bg_mode = geosun::splat::core::param::BackgroundMode::SolidColor;
             }
         }
 
@@ -3265,12 +3265,12 @@ namespace lfs::training {
         // Update background color tensor if changed
         const auto& bg_color = params.optimization.bg_color;
         if (background_.is_valid()) {
-            auto bg_cpu = lfs::core::Tensor::empty({3}, lfs::core::Device::CPU, lfs::core::DataType::Float32);
+            auto bg_cpu = geosun::splat::core::Tensor::empty({3}, geosun::splat::core::Device::CPU, geosun::splat::core::DataType::Float32);
             auto* bg_ptr = bg_cpu.ptr<float>();
             bg_ptr[0] = bg_color[0];
             bg_ptr[1] = bg_color[1];
             bg_ptr[2] = bg_color[2];
-            background_ = bg_cpu.to(lfs::core::Device::CUDA);
+            background_ = bg_cpu.to(geosun::splat::core::Device::CUDA);
         }
     }
 
@@ -3310,7 +3310,7 @@ namespace lfs::training {
             photometric_loss_.arena().reset();
             resize_rasterizer_arena_at_boundary("B3 pause", true);
             LOG_INFO("Training paused at iteration {}", get_progress_iteration());
-            lfs::diagnostics::VramProfiler::instance().mark("training_pause");
+            geosun::splat::diagnostics::VramProfiler::instance().mark("training_pause");
             LOG_DEBUG("Click 'Resume Training' to continue.");
         } else if (!pause_requested_.load() && is_paused_.load()) {
             is_paused_ = false;
@@ -3322,7 +3322,7 @@ namespace lfs::training {
                     get_progress_phase(iter));
             }
             LOG_INFO("Training resumed at iteration {}", iter);
-            lfs::diagnostics::VramProfiler::instance().mark("training_resume");
+            geosun::splat::diagnostics::VramProfiler::instance().mark("training_resume");
         }
 
         // Handle stop request - this permanently stops training
@@ -3330,7 +3330,7 @@ namespace lfs::training {
             // B3: no new forward work will consume these views.
             photometric_loss_.arena().reset();
             LOG_INFO("Stopping training permanently at iteration {}...", iter);
-            lfs::diagnostics::VramProfiler::instance().mark("training_stop");
+            geosun::splat::diagnostics::VramProfiler::instance().mark("training_stop");
         }
     }
 
@@ -3352,10 +3352,10 @@ namespace lfs::training {
                !stop_token.stop_requested();
     }
 
-    lfs::Result<Trainer::StepDisposition> Trainer::train_step(
+    geosun::splat::Result<Trainer::StepDisposition> Trainer::train_step(
         int iter,
-        lfs::core::Camera* cam,
-        lfs::core::Tensor gt_image,
+        geosun::splat::core::Camera* cam,
+        geosun::splat::core::Tensor gt_image,
         std::stop_token stop_token) {
         const FrameVramProbe vram_probe(iter);
         StepPhase current_phase = StepPhase::Forward;
@@ -3376,20 +3376,20 @@ namespace lfs::training {
             nvtxRangePushA(range_name);
             nvtx_iter_guard.active = true;
         }
-        auto result = [&]() -> lfs::Result<StepDisposition> {
+        auto result = [&]() -> geosun::splat::Result<StepDisposition> {
             try {
                 LFS_VRAM_SCOPE("train.step");
                 LOG_VRAM_DIFF("train.step");
                 if (live_vram_profiler_enabled()) {
-                    auto& profiler = lfs::diagnostics::VramProfiler::instance();
+                    auto& profiler = geosun::splat::diagnostics::VramProfiler::instance();
                     profiler.beginIteration(iter);
                     profiler.sampleCudaMemory();
                 }
 
                 if (cam->camera_model_type() == core::CameraModelType::ORTHO) {
-                    return lfs::make_error(lfs::ErrorInit{
-                        .code = lfs::ErrorCode::InvalidArgument,
-                        .domain = lfs::ErrorDomain::Training,
+                    return geosun::splat::make_error(geosun::splat::ErrorInit{
+                        .code = geosun::splat::ErrorCode::InvalidArgument,
+                        .domain = geosun::splat::ErrorDomain::Training,
                         .user_message = "Training on cameras with ortho model is not supported yet.",
                         .detection = LFS_SOURCE_SITE_CURRENT(),
                     });
@@ -3507,21 +3507,21 @@ namespace lfs::training {
                     record_splat_vram_breakdown(strategy_->get_model());
                     record_optimizer_vram_breakdown(*ctx.gaussian_optimizer);
                     publish_training_state_ledger(strategy_->get_model(), ctx.gaussian_optimizer);
-                    lfs::diagnostics::VramProfiler::instance().sampleCudaMemory();
+                    geosun::splat::diagnostics::VramProfiler::instance().sampleCudaMemory();
                 }
 
                 if (iter < get_total_iterations() && !stop_requested_.load() && !stop_token.stop_requested()) {
                     return StepDisposition::Continue;
                 }
                 return StepDisposition::Stop;
-            } catch (const lfs::Exception& e) {
+            } catch (const geosun::splat::Exception& e) {
                 return e.error();
-            } catch (const lfs::core::MemoryAllocationError& e) {
-                return lfs::core::to_error(e.failure(), LFS_SOURCE_SITE_CURRENT());
+            } catch (const geosun::splat::core::MemoryAllocationError& e) {
+                return geosun::splat::core::to_error(e.failure(), LFS_SOURCE_SITE_CURRENT());
             } catch (const std::exception& e) {
-                return lfs::make_error(lfs::ErrorInit{
-                    .code = lfs::ErrorCode::Internal,
-                    .domain = lfs::ErrorDomain::Training,
+                return geosun::splat::make_error(geosun::splat::ErrorInit{
+                    .code = geosun::splat::ErrorCode::Internal,
+                    .domain = geosun::splat::ErrorDomain::Training,
                     .user_message = "Training step failed.",
                     .detail = std::format("Training step failed: {}", e.what()),
                     .detection = LFS_SOURCE_SITE_CURRENT(),
@@ -3545,7 +3545,7 @@ namespace lfs::training {
             };
             failed_step_ = MutationStamp{static_cast<std::uint64_t>(iter), mutation_epoch_,
                                          current_phase, persistent_commit, refine_undone};
-            lfs::SmallFields fields;
+            geosun::splat::SmallFields fields;
             fields.add("iteration", static_cast<std::int64_t>(iter))
                 .add("mutation_epoch", static_cast<std::int64_t>(mutation_epoch_))
                 .add("step_phase", phase_name(current_phase))
@@ -3556,7 +3556,7 @@ namespace lfs::training {
         }
         return result;
     }
-    EvalMetrics Trainer::evaluate_model(const int iteration, lfs::io::PipelinedImageLoader* image_loader,
+    EvalMetrics Trainer::evaluate_model(const int iteration, geosun::splat::io::PipelinedImageLoader* image_loader,
                                         std::function<bool()> on_view_boundary) {
         strategy_->get_optimizer().flush_lazy_steps();
         return evaluator_->evaluate(iteration, strategy_->get_model(), val_dataset_, background_, image_loader,
@@ -3565,7 +3565,7 @@ namespace lfs::training {
 
     void Trainer::evaluate_at(const int iteration, std::stop_token stop_token) {
         evaluator_->print_evaluation_header(iteration);
-        lfs::diagnostics::VramProfiler::instance().mark("evaluation");
+        geosun::splat::diagnostics::VramProfiler::instance().mark("evaluation");
         eval_ppisp_applied_.store(0);
         eval_ppisp_exif_.store(0);
         eval_ppisp_nearest_.store(0);
@@ -3586,16 +3586,16 @@ namespace lfs::training {
             return;
         }
         if (!metrics.valid) {
-            auto error = lfs::make_error(lfs::ErrorInit{
-                .code = lfs::ErrorCode::FailedPrecondition,
-                .domain = lfs::ErrorDomain::Training,
+            auto error = geosun::splat::make_error(geosun::splat::ErrorInit{
+                .code = geosun::splat::ErrorCode::FailedPrecondition,
+                .domain = geosun::splat::ErrorDomain::Training,
                 .user_message = "Evaluation produced no valid metrics.",
                 .detail = std::format(
                     "Evaluation at iteration {} skipped every view or produced no valid metric values",
                     iteration),
                 .detection = LFS_SOURCE_SITE_CURRENT(),
             });
-            LOG_ERROR("{}", lfs::format_for_developer(error));
+            LOG_ERROR("{}", geosun::splat::format_for_developer(error));
             if (!deferred_evaluation_error_)
                 deferred_evaluation_error_ = std::move(error);
         }
@@ -3607,11 +3607,11 @@ namespace lfs::training {
         photometric_loss_.arena().shrink_to_required();
     }
 
-    lfs::Status Trainer::evaluate_current_model() {
+    geosun::splat::Status Trainer::evaluate_current_model() {
         if (!evaluator_ || !evaluator_->is_enabled()) {
-            return lfs::Status::failure(lfs::make_error(lfs::ErrorInit{
-                .code = lfs::ErrorCode::FailedPrecondition,
-                .domain = lfs::ErrorDomain::Training,
+            return geosun::splat::Status::failure(geosun::splat::make_error(geosun::splat::ErrorInit{
+                .code = geosun::splat::ErrorCode::FailedPrecondition,
+                .domain = geosun::splat::ErrorDomain::Training,
                 .user_message = "Evaluation is not enabled.",
                 .detail = "evaluate_current_model needs a trainer initialized with evaluation enabled",
                 .detection = LFS_SOURCE_SITE_CURRENT(),
@@ -3623,12 +3623,12 @@ namespace lfs::training {
         if (deferred_evaluation_error_) {
             auto error = std::move(*deferred_evaluation_error_);
             deferred_evaluation_error_.reset();
-            return lfs::Status::failure(std::move(error));
+            return geosun::splat::Status::failure(std::move(error));
         }
         return {};
     }
 
-    lfs::Status Trainer::train(std::stop_token stop_token) {
+    geosun::splat::Status Trainer::train(std::stop_token stop_token) {
         // A failed evaluation is reported by the run that recorded it.
         deferred_evaluation_error_.reset();
         const std::uint64_t train_start_epoch = mutation_epoch_;
@@ -3647,8 +3647,8 @@ namespace lfs::training {
             return "Unknown";
         };
         const auto attach_train_stamp = [this, &train_phase, &phase_name,
-                                         train_start_epoch](lfs::Error error) -> lfs::Error {
-            lfs::SmallFields fields;
+                                         train_start_epoch](geosun::splat::Error error) -> geosun::splat::Error {
+            geosun::splat::SmallFields fields;
             fields.add("iteration", static_cast<std::int64_t>(current_iteration_.load()))
                 .add("mutation_epoch", static_cast<std::int64_t>(mutation_epoch_))
                 .add("step_phase", phase_name(train_phase))
@@ -3659,9 +3659,9 @@ namespace lfs::training {
 
         // Check if initialized
         if (!initialized_.load()) {
-            return lfs::Status::failure(attach_train_stamp(lfs::make_error(lfs::ErrorInit{
-                .code = lfs::ErrorCode::FailedPrecondition,
-                .domain = lfs::ErrorDomain::Training,
+            return geosun::splat::Status::failure(attach_train_stamp(geosun::splat::make_error(geosun::splat::ErrorInit{
+                .code = geosun::splat::ErrorCode::FailedPrecondition,
+                .domain = geosun::splat::ErrorDomain::Training,
                 .user_message = "Trainer not initialized. Call initialize() before train().",
                 .detection = LFS_SOURCE_SITE_CURRENT(),
             })));
@@ -3673,11 +3673,11 @@ namespace lfs::training {
         // Session colors park a finished run's moments on the host, and a failed return leaves them there.
         if (auto& optimizer = strategy_->get_optimizer(); optimizer.moments_on_host()) {
             try {
-                optimizer.move_moments_to(lfs::core::Device::CUDA);
+                optimizer.move_moments_to(geosun::splat::core::Device::CUDA);
             } catch (const std::exception& e) {
-                return lfs::Status::failure(attach_train_stamp(lfs::make_error(lfs::ErrorInit{
-                    .code = lfs::ErrorCode::ResourceExhausted,
-                    .domain = lfs::ErrorDomain::Training,
+                return geosun::splat::Status::failure(attach_train_stamp(geosun::splat::make_error(geosun::splat::ErrorInit{
+                    .code = geosun::splat::ErrorCode::ResourceExhausted,
+                    .domain = geosun::splat::ErrorDomain::Training,
                     .user_message = "The optimizer's moments are on the host and could not return to the device.",
                     .detail = e.what(),
                     .detection = LFS_SOURCE_SITE_CURRENT(),
@@ -3703,8 +3703,8 @@ namespace lfs::training {
 #ifndef GSPLAT_DELIVERY_MODE
         if (!params_.dataset.output_path.empty()) {
             std::error_code ec;
-            lfs::core::native_fs::create_directories(params_.dataset.output_path, ec);
-            if (const auto saved = lfs::core::param::save_training_parameters_to_json(
+            geosun::splat::core::native_fs::create_directories(params_.dataset.output_path, ec);
+            if (const auto saved = geosun::splat::core::param::save_training_parameters_to_json(
                     params_, params_.dataset.output_path / "training_config.json");
                 !saved) {
                 LOG_WARN("Failed to write training_config.json: {}", saved.error());
@@ -3720,10 +3720,10 @@ namespace lfs::training {
             is_running_ = true; // Active setParams() calls queue from this point onward.
         }
         apply_pending_params_at_safe_point();
-        lfs::diagnostics::VramProfiler::instance().mark("training_start");
-        auto& cache_loader = lfs::io::CacheLoader::getInstance();
-        std::optional<lfs::Error> terminal_error;
-        const auto append_terminal_error = [&terminal_error](lfs::Error error) {
+        geosun::splat::diagnostics::VramProfiler::instance().mark("training_start");
+        auto& cache_loader = geosun::splat::io::CacheLoader::getInstance();
+        std::optional<geosun::splat::Error> terminal_error;
+        const auto append_terminal_error = [&terminal_error](geosun::splat::Error error) {
             if (terminal_error) {
                 terminal_error = std::move(*terminal_error).with_suppressed(std::move(error));
             } else {
@@ -3740,7 +3740,7 @@ namespace lfs::training {
                                              params_.dataset.loading_params.print_cache_status,
                                              params_.dataset.loading_params.print_status_freq_num);
 
-            std::optional<lfs::core::CUDAStreamGuard> stream_guard;
+            std::optional<geosun::splat::core::CUDAStreamGuard> stream_guard;
             if (training_stream_) {
                 stream_guard.emplace(training_stream_);
                 // initialize() ran on another thread; order all of its CUDA work
@@ -3764,7 +3764,7 @@ namespace lfs::training {
             // Slim GPU prefetch ring: compact 8-bit JPEG datasets decode on CPU
             // threads with zero GPU codec overhead; high-res/16-bit/sidecar
             // datasets keep nvJPEG with a slim ring.
-            lfs::io::PipelinedLoaderConfig pipelined_config;
+            geosun::splat::io::PipelinedLoaderConfig pipelined_config;
             pipelined_config.jpeg_batch_size = 4;
             pipelined_config.prefetch_count = 6;
             pipelined_config.output_queue_size = 3;
@@ -3801,12 +3801,12 @@ namespace lfs::training {
             }
             aux_pipeline_config.load_depths = training_depth_priors_enabled(params_.optimization);
             aux_pipeline_config.load_normals = training_normal_priors_enabled(params_.optimization);
-            using CameraSpan = std::span<const std::shared_ptr<lfs::core::Camera>>;
+            using CameraSpan = std::span<const std::shared_ptr<geosun::splat::core::Camera>>;
             const auto training_photographs = prepare_training_prior_maps(
                 params_, train_dataset_->get_cameras(), val_dataset_ ? CameraSpan(val_dataset_->get_cameras()) : CameraSpan{},
                 scene_->getAllCameras());
             if (!training_photographs)
-                return lfs::Status::failure(training_photographs.error());
+                return geosun::splat::Status::failure(training_photographs.error());
             grazing_surfel_prior_.reset();
             grazing_surfel_start_iter_ = 0;
             grazing_surfel_last_count_iter_ = -1;
@@ -3862,7 +3862,7 @@ namespace lfs::training {
                 normal_prior_srgb_ = false;
                 normal_prior_world_rotation_ = {1.f, 0.f, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f, 1.f};
                 normal_prior_usable_ = true;
-                std::vector<const lfs::core::Camera*> normal_cameras;
+                std::vector<const geosun::splat::core::Camera*> normal_cameras;
                 for (const auto& cam : *training_photographs) {
                     if (cam->has_normal()) {
                         normal_cameras.push_back(cam.get());
@@ -3870,7 +3870,7 @@ namespace lfs::training {
                 }
                 LOG_INFO("Normal loss enabled (weight={}, space={})",
                          params_.optimization.normal_loss_weight,
-                         lfs::core::param::normal_loss_space_name(params_.optimization.normal_loss_space));
+                         geosun::splat::core::param::normal_loss_space_name(params_.optimization.normal_loss_space));
                 if (normal_cameras.empty()) {
                     LOG_WARN("Normal loss is enabled but none of the {} training cameras has a normal map — "
                              "the normal loss will be inactive. Normal files go in <dataset>/normals (or normal/) "
@@ -3899,18 +3899,18 @@ namespace lfs::training {
                                  convention.description,
                                  convention.srgb ? "sRGB" : "linear",
                                  convention.score,
-                                 lfs::core::param::normal_loss_space_name(params_.optimization.normal_loss_space));
+                                 geosun::splat::core::param::normal_loss_space_name(params_.optimization.normal_loss_space));
                         if (convention.score >= 0.0f && convention.score < 0.9f) {
                             LOG_WARN("Normal prior visibility consistency is only {:.3f} — the forced "
                                      "convention '{}' may not match the data",
                                      convention.score,
-                                     lfs::core::param::normal_loss_space_name(params_.optimization.normal_loss_space));
+                                     geosun::splat::core::param::normal_loss_space_name(params_.optimization.normal_loss_space));
                         }
                     } else {
                         LOG_WARN("Normal prior convention could not be resolved ({}; best visibility "
                                  "consistency {:.3f}, space='{}') — normal loss disabled",
                                  convention.description, convention.score,
-                                 lfs::core::param::normal_loss_space_name(params_.optimization.normal_loss_space));
+                                 geosun::splat::core::param::normal_loss_space_name(params_.optimization.normal_loss_space));
                     }
                 }
                 aux_pipeline_config.load_normals = normal_prior_usable_;
@@ -3931,12 +3931,12 @@ namespace lfs::training {
                     .world_rotation = normal_prior_world_rotation_,
                 });
             }
-            if (params_.optimization.mask_mode != lfs::core::param::MaskMode::None) {
+            if (params_.optimization.mask_mode != geosun::splat::core::param::MaskMode::None) {
                 if (auto refreshed = refresh_masks_from_dataset(); !refreshed) {
                     LOG_WARN("Mask refresh before training run reported: {}", refreshed.error().user_message());
                 }
-                const bool is_seg_ignore = params_.optimization.mask_mode == lfs::core::param::MaskMode::SegmentAndIgnore;
-                const bool is_segment = params_.optimization.mask_mode == lfs::core::param::MaskMode::Segment;
+                const bool is_seg_ignore = params_.optimization.mask_mode == geosun::splat::core::param::MaskMode::SegmentAndIgnore;
+                const bool is_segment = params_.optimization.mask_mode == geosun::splat::core::param::MaskMode::Segment;
                 // Keep sky pixels intact in Segment / SegmentAndIgnore so live mode switches to Skybox
                 // never train the skybox on foreground-inpainted RGB; SegmentAndIgnore still fills Ignore (0).
                 aux_pipeline_config.fill_masked_rgb = !is_segment;
@@ -3957,7 +3957,7 @@ namespace lfs::training {
             }
             // Without a mask mode the alpha channel is the image's transparency: the target shows the training
             // background where the image is transparent, exactly like the render does.
-            composite_target_alpha_ = params_.optimization.mask_mode == lfs::core::param::MaskMode::None &&
+            composite_target_alpha_ = params_.optimization.mask_mode == geosun::splat::core::param::MaskMode::None &&
                                       params_.optimization.use_alpha_as_mask && alpha_available;
             if (composite_target_alpha_) {
                 aux_pipeline_config.alpha_is_transparency = true;
@@ -4051,7 +4051,7 @@ namespace lfs::training {
                 if (stop_token.stop_requested() || stop_requested_.load())
                     break;
                 const int iter = static_cast<int>(next_iter);
-                lfs::core::Tensor::set_memory_pool_iteration(iter);
+                geosun::splat::core::Tensor::set_memory_pool_iteration(iter);
                 if (callback_busy_.load(std::memory_order_acquire)) {
                     const cudaError_t callback_status = cudaStreamQuery(callback_stream_);
                     if (callback_status == cudaSuccess) {
@@ -4062,8 +4062,8 @@ namespace lfs::training {
                     }
                 }
 
-                lfs::core::Camera* cam = nullptr;
-                lfs::core::Tensor gt_image;
+                geosun::splat::core::Camera* cam = nullptr;
+                geosun::splat::core::Tensor gt_image;
                 train_phase = StepPhase::AcquireData;
                 // Dataloader wait is outside train_step / steady_ms.
                 const auto dl_wait_t0 = std::chrono::steady_clock::now();
@@ -4078,9 +4078,9 @@ namespace lfs::training {
                         "DataLoader ended unexpectedly at iteration {}",
                         current_iteration_.load());
                     LOG_ERROR("{}", detail);
-                    append_terminal_error(lfs::make_error(lfs::ErrorInit{
-                        .code = lfs::ErrorCode::Unavailable,
-                        .domain = lfs::ErrorDomain::Training,
+                    append_terminal_error(geosun::splat::make_error(geosun::splat::ErrorInit{
+                        .code = geosun::splat::ErrorCode::Unavailable,
+                        .domain = geosun::splat::ErrorDomain::Training,
                         .user_message = "Training data loader ended unexpectedly.",
                         .detail = detail,
                         .detection = LFS_SOURCE_SITE_CURRENT(),
@@ -4101,22 +4101,22 @@ namespace lfs::training {
                         continue;
                     }
                     const auto wait_site = LFS_SOURCE_SITE_CURRENT();
-                    lfs::core::record_cuda_breadcrumb(
+                    geosun::splat::core::record_cuda_breadcrumb(
                         "cudaStreamWaitEvent(training_stream_, *event, 0)", __FILE__, __LINE__,
                         training_stream_);
-                    const auto wait_state = lfs::core::prepare_cuda_check(
+                    const auto wait_state = geosun::splat::core::prepare_cuda_check(
                         "cudaStreamWaitEvent(training_stream_, *event, 0)", wait_site,
                         training_stream_);
                     const cudaError_t wait_err = cudaStreamWaitEvent(training_stream_, *event, 0);
                     const auto wait_completion =
-                        lfs::core::complete_cuda_check(wait_err, wait_state);
+                        geosun::splat::core::complete_cuda_check(wait_err, wait_state);
                     if (wait_completion.effective_error != cudaSuccess) {
                         orphaned_sidecar_events_.push_back(*event);
                         *event = nullptr;
-                        lfs::core::throw_cuda_error(
+                        geosun::splat::core::throw_cuda_error(
                             wait_err, wait_state, wait_completion,
                             "cudaStreamWaitEvent(training_stream_, *event, 0)",
-                            ::lfs::core::detail::format_cuda_safe(
+                            ::geosun::splat::core::detail::format_cuda_safe(
                                 "sidecar loader ready, iteration {}", iter),
                             wait_site);
                     }
@@ -4125,9 +4125,9 @@ namespace lfs::training {
                     *event = nullptr;
                 }
                 // Store pipelined mask for use in train_step
-                pipelined_mask_ = example.mask.has_value() ? std::move(*example.mask) : lfs::core::Tensor();
-                pipelined_depth_ = example.depth.has_value() ? std::move(*example.depth) : lfs::core::Tensor();
-                pipelined_normal_ = example.normal.has_value() ? std::move(*example.normal) : lfs::core::Tensor();
+                pipelined_mask_ = example.mask.has_value() ? std::move(*example.mask) : geosun::splat::core::Tensor();
+                pipelined_depth_ = example.depth.has_value() ? std::move(*example.depth) : geosun::splat::core::Tensor();
+                pipelined_normal_ = example.normal.has_value() ? std::move(*example.normal) : geosun::splat::core::Tensor();
                 pipelined_prior_target_width_ = example.prior_target_width;
                 pipelined_prior_target_height_ = example.prior_target_height;
                 pipelined_depth_own_size_ = example.depth_own_size;
@@ -4250,7 +4250,7 @@ namespace lfs::training {
                 }
                 ++next_iter;
                 if (static_cast<size_t>(next_iter) == params_.optimization.stop_refine)
-                    lfs::diagnostics::VramProfiler::instance().mark("densification_stop");
+                    geosun::splat::diagnostics::VramProfiler::instance().mark("densification_stop");
             }
 
             // A resume at the terminal iteration starts at max+1, so there is no
@@ -4269,24 +4269,24 @@ namespace lfs::training {
             flush_empty_ignore_mask_check();
 
             if (auto harvested = harvestLossReadbacks(true); !harvested) {
-                auto typed = lfs::from_legacy_expected<void>(
+                auto typed = geosun::splat::from_legacy_expected<void>(
                     std::move(harvested),
-                    lfs::LegacyErrorContext{
-                        .code = lfs::ErrorCode::Internal,
-                        .domain = lfs::ErrorDomain::Training,
+                    geosun::splat::LegacyErrorContext{
+                        .code = geosun::splat::ErrorCode::Internal,
+                        .domain = geosun::splat::ErrorDomain::Training,
                         .operation = "loss readback finalization",
                         .source = LFS_SOURCE_SITE_CURRENT(),
                     });
                 append_terminal_error(std::move(typed).error());
             }
-        } catch (const lfs::Exception& e) {
+        } catch (const geosun::splat::Exception& e) {
             append_terminal_error(e.error());
         } catch (const std::exception& e) {
             const std::string_view detail = e.what();
             const bool image_read_error = detail.starts_with("Image probe failed:");
-            append_terminal_error(lfs::make_error(lfs::ErrorInit{
-                .code = lfs::ErrorCode::Internal,
-                .domain = lfs::ErrorDomain::Training,
+            append_terminal_error(geosun::splat::make_error(geosun::splat::ErrorInit{
+                .code = geosun::splat::ErrorCode::Internal,
+                .domain = geosun::splat::ErrorDomain::Training,
                 .user_message = image_read_error
                                     ? "A training image could not be read. Open Details for the file and decoder error."
                                     : "Training failed.",
@@ -4303,9 +4303,9 @@ namespace lfs::training {
         if (!terminal_error && strategy_) {
             strategy_->get_optimizer().flush_lazy_steps();
             if (const auto parameter = first_non_finite_parameter(strategy_->get_model())) {
-                append_terminal_error(lfs::make_error(lfs::ErrorInit{
-                    .code = lfs::ErrorCode::Internal,
-                    .domain = lfs::ErrorDomain::Training,
+                append_terminal_error(geosun::splat::make_error(geosun::splat::ErrorInit{
+                    .code = geosun::splat::ErrorCode::Internal,
+                    .domain = geosun::splat::ErrorDomain::Training,
                     .user_message = "Training finished with NaN/Inf model parameters",
                     .detail = std::format("Parameter '{}' holds NaN/Inf after iteration {}",
                                           *parameter, current_iteration_.load()),
@@ -4319,9 +4319,9 @@ namespace lfs::training {
         if (callback_busy_.load()) {
             const auto callback_status = cudaStreamSynchronize(callback_stream_);
             if (callback_status != cudaSuccess) {
-                append_terminal_error(lfs::make_error(lfs::ErrorInit{
-                    .code = lfs::ErrorCode::Internal,
-                    .domain = lfs::ErrorDomain::Training,
+                append_terminal_error(geosun::splat::make_error(geosun::splat::ErrorInit{
+                    .code = geosun::splat::ErrorCode::Internal,
+                    .domain = geosun::splat::ErrorDomain::Training,
                     .user_message = "Failed to finish the training callback.",
                     .detail = std::format("Failed to finish training callback: {}",
                                           cudaGetErrorString(callback_status)),
@@ -4354,7 +4354,7 @@ namespace lfs::training {
         }
         if (terminal_error) {
             LOG_ERROR("Training stopped at iteration {}: {}", terminal_iteration,
-                      lfs::format_for_developer(*terminal_error));
+                      geosun::splat::format_for_developer(*terminal_error));
         }
 
         // A dead train loop must not report an active pause: stale is_paused_
@@ -4369,7 +4369,7 @@ namespace lfs::training {
         training_complete_ = true;
         clearActiveImageLoader();
         cache_loader.clear_cpu_cache();
-        lfs::core::image_io::wait_for_pending_saves();
+        geosun::splat::core::image_io::wait_for_pending_saves();
 
         try {
             if (progress_) {
@@ -4384,9 +4384,9 @@ namespace lfs::training {
                                                terminal_iteration, user_stopped);
             }
         } catch (const std::exception& e) {
-            append_terminal_error(lfs::make_error(lfs::ErrorInit{
-                .code = lfs::ErrorCode::Internal,
-                .domain = lfs::ErrorDomain::Training,
+            append_terminal_error(geosun::splat::make_error(geosun::splat::ErrorInit{
+                .code = geosun::splat::ErrorCode::Internal,
+                .domain = geosun::splat::ErrorDomain::Training,
                 .user_message = "Terminal training reporting failed.",
                 .detail = std::format("Terminal reporting failed: {}", e.what()),
                 .detection = LFS_SOURCE_SITE_CURRENT(),
@@ -4396,14 +4396,14 @@ namespace lfs::training {
         // B3: training has stopped or completed; the editor may remain alive.
         release_training_transient_state_at_boundary();
         resize_rasterizer_arena_at_boundary("B3 training end", true);
-        lfs::core::Tensor::trim_memory_pool();
+        geosun::splat::core::Tensor::trim_memory_pool();
 
         if (terminal_error) {
-            return lfs::Status::failure(
+            return geosun::splat::Status::failure(
                 attach_train_stamp(std::move(*terminal_error)));
         }
         if (skybox_ && skybox_->step_count() > 0 &&
-            params_.optimization.bg_mode == lfs::core::param::BackgroundMode::Skybox) {
+            params_.optimization.bg_mode == geosun::splat::core::param::BackgroundMode::Skybox) {
             publish_skybox_snapshot();
             if (const auto snap = skybox_snapshot()) {
                 const auto& raw_up = snap->up_axis;
@@ -4428,14 +4428,14 @@ namespace lfs::training {
                 const double fy = uz * ex - ux * ez;
                 const double fz = ux * ey - uy * ex;
 
-                const auto zenith = lfs::core::eval_skybox_sh_rgb(
+                const auto zenith = geosun::splat::core::eval_skybox_sh_rgb(
                     *snap, static_cast<float>(ux), static_cast<float>(uy), static_cast<float>(uz));
-                const auto nadir = lfs::core::eval_skybox_sh_rgb(
+                const auto nadir = geosun::splat::core::eval_skybox_sh_rgb(
                     *snap, static_cast<float>(-ux), static_cast<float>(-uy), static_cast<float>(-uz));
                 std::array<float, 3> horizon{};
                 for (const auto& d : std::array<std::array<double, 3>, 4>{
                          {{ex, ey, ez}, {-ex, -ey, -ez}, {fx, fy, fz}, {-fx, -fy, -fz}}}) {
-                    const auto r = lfs::core::eval_skybox_sh_rgb(
+                    const auto r = geosun::splat::core::eval_skybox_sh_rgb(
                         *snap, static_cast<float>(d[0]), static_cast<float>(d[1]), static_cast<float>(d[2]));
                     for (int c = 0; c < 3; ++c)
                         horizon[c] += 0.25f * r[c];
@@ -4464,29 +4464,29 @@ namespace lfs::training {
         const std::filesystem::path& checkpoint_path) {
         std::error_code error;
         const auto source_bytes =
-            lfs::core::native_fs::file_size(
+            geosun::splat::core::native_fs::file_size(
                 checkpoint_path, error);
         if (error) {
             return std::unexpected(
                 std::format(
                     "Cannot stat checkpoint '{}': {}",
-                    lfs::core::path_to_utf8(
+                    geosun::splat::core::path_to_utf8(
                         checkpoint_path),
                     error.message()));
         }
         std::ifstream source(
-            lfs::core::native_fs::native_path(checkpoint_path),
+            geosun::splat::core::native_fs::native_path(checkpoint_path),
             std::ios::binary);
         if (!source) {
             return std::unexpected(
                 std::format(
                     "Cannot open checkpoint '{}'",
-                    lfs::core::path_to_utf8(
+                    geosun::splat::core::path_to_utf8(
                         checkpoint_path)));
         }
         return load_checkpoint(
             source, source_bytes,
-            lfs::core::path_to_utf8(
+            geosun::splat::core::path_to_utf8(
                 checkpoint_path));
     }
 
@@ -4494,13 +4494,13 @@ namespace lfs::training {
         std::istream& source,
         const std::uint64_t source_bytes,
         const std::string_view source_name,
-        lfs::core::SplatData* preloaded_model) {
+        geosun::splat::core::SplatData* preloaded_model) {
         if (!strategy_) {
             return std::unexpected("Cannot load checkpoint: no strategy initialized");
         }
         if (source_bytes == 0 ||
             source_bytes >
-                lfs::core::
+                geosun::splat::core::
                     MAX_CHECKPOINT_FILE_BYTES) {
             return std::unexpected(
                 "Embedded checkpoint size is invalid");
@@ -4540,9 +4540,9 @@ namespace lfs::training {
         source.clear();
         source.seekg(0, std::ios::beg);
         // Only allocate CUDA skybox buffers when loading a skybox checkpoint or Skybox mode is active.
-        if (params_.optimization.bg_mode == lfs::core::param::BackgroundMode::Skybox || has_skybox_block)
+        if (params_.optimization.bg_mode == geosun::splat::core::param::BackgroundMode::Skybox || has_skybox_block)
             ensure_skybox();
-        auto result = lfs::training::load_checkpoint(
+        auto result = geosun::splat::training::load_checkpoint(
             source, source_bytes, *strategy_, params_,
             bilateral_grid_.get(), ppisp_.get(),
             splat_tensor_allocator_, source_name, preloaded_model,
@@ -4565,7 +4565,7 @@ namespace lfs::training {
             camera_veiling_glare_.reset();
             camera_light_slot_map_.clear();
         }
-        if (params_.optimization.bg_mode != lfs::core::param::BackgroundMode::Skybox) {
+        if (params_.optimization.bg_mode != geosun::splat::core::param::BackgroundMode::Skybox) {
             skybox_bg_buffer_ = {};
             legacy_solid_mask_ = {};
             eval_skybox_bg_buffer_ = {};
@@ -4649,4 +4649,4 @@ namespace lfs::training {
         return result;
     }
 
-} // namespace lfs::training
+} // namespace geosun::splat::training

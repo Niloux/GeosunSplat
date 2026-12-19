@@ -12,7 +12,7 @@
 #include "training/opacity_regularization.cuh"
 #include "mask_preprocess.hpp"
 
-namespace lfs::training::kernels {
+namespace geosun::splat::training::kernels {
     namespace {
         __device__ __forceinline__ bool is_point_outside_cropbox(
             const GutSkyEligibilityInputs& inputs, const size_t splat_idx) {
@@ -128,7 +128,7 @@ namespace lfs::training::kernels {
             float* opacity_grad, const size_t n, const float weight, const float inverse_image_area,
             const GutSkyNullspaceRegularization sky_nullspace,
             const int32_t* __restrict__ vis_gids, const size_t work_n) {
-            __shared__ float s_sky_coeffs[3 * lfs::core::kSkyboxShMaxCoeffs];
+            __shared__ float s_sky_coeffs[3 * geosun::splat::core::kSkyboxShMaxCoeffs];
             const bool sky_null_active =
                 sky_nullspace.weight > 0.0f && sky_nullspace.sky_sh_coeffs != nullptr &&
                 sky_nullspace.means != nullptr && sky_nullspace.sh0 != nullptr &&
@@ -136,10 +136,10 @@ namespace lfs::training::kernels {
             if (sky_null_active) {
                 const int deg = sky_nullspace.sky_sh_degree < 0
                                     ? 0
-                                    : (sky_nullspace.sky_sh_degree > lfs::core::kSkyboxShMaxDegree
-                                           ? lfs::core::kSkyboxShMaxDegree
+                                    : (sky_nullspace.sky_sh_degree > geosun::splat::core::kSkyboxShMaxDegree
+                                           ? geosun::splat::core::kSkyboxShMaxDegree
                                            : sky_nullspace.sky_sh_degree);
-                const int n_floats = lfs::core::skybox_sh_num_coeffs(deg) * 3;
+                const int n_floats = geosun::splat::core::skybox_sh_num_coeffs(deg) * 3;
                 if (static_cast<int>(threadIdx.x) < n_floats) {
                     s_sky_coeffs[threadIdx.x] = sky_nullspace.sky_sh_coeffs[threadIdx.x];
                 }
@@ -160,7 +160,7 @@ namespace lfs::training::kernels {
             if (weight > 0.0f) {
                 const float compensation = mip_compensation ? mip_compensation[i] : 1.0f;
                 if (compensation > 0.0f) {
-                    op_grad += lfs::training::visible_opacity_entropy_gradient(
+                    op_grad += geosun::splat::training::visible_opacity_entropy_gradient(
                         weight, vis_w, opacity, compensation);
                 }
             }
@@ -202,7 +202,7 @@ namespace lfs::training::kernels {
                     }
                     if (in_sky_support) {
                         float bg[3];
-                        lfs::core::eval_skybox_rgb_raw(
+                        geosun::splat::core::eval_skybox_rgb_raw(
                             s_sky_coeffs, sky_nullspace.sky_sh_degree,
                             sky_nullspace.sky_cubemap, sky_nullspace.sky_cubemap_res,
                             dx, dy, dz, bg);
@@ -258,7 +258,7 @@ namespace lfs::training::kernels {
                 }
                 if (apply_shape && erank_weight > 0.0f) {
                     const float* s = log_scales + 3 * i;
-                    const auto penalty = lfs::training::effective_rank_penalty(s[0], s[1], s[2]);
+                    const auto penalty = geosun::splat::training::effective_rank_penalty(s[0], s[1], s[2]);
                     const float coef = erank_weight / static_cast<float>(n);
                     erank_loss = coef * penalty.value;
                     for (int axis = 0; axis < 3; ++axis)
@@ -292,22 +292,22 @@ namespace lfs::training::kernels {
                 }
             }
             if (shape.scale_loss_out != nullptr) {
-                const float block_sum = lfs::core::warp_ops::block_reduce_sum(scale_loss);
+                const float block_sum = geosun::splat::core::warp_ops::block_reduce_sum(scale_loss);
                 if (threadIdx.x == 0 && block_sum != 0.0f)
                     atomicAdd(shape.scale_loss_out, block_sum);
             }
             if (erank_loss_out != nullptr) {
-                const float block_sum = lfs::core::warp_ops::block_reduce_sum(erank_loss);
+                const float block_sum = geosun::splat::core::warp_ops::block_reduce_sum(erank_loss);
                 if (threadIdx.x == 0 && block_sum != 0.0f)
                     atomicAdd(erank_loss_out, block_sum);
             }
             if (dc_loss_out != nullptr) {
-                const float block_sum = lfs::core::warp_ops::block_reduce_sum(dc_loss);
+                const float block_sum = geosun::splat::core::warp_ops::block_reduce_sum(dc_loss);
                 if (threadIdx.x == 0 && block_sum != 0.0f)
                     atomicAdd(dc_loss_out, block_sum);
             }
             if (shape.opacity_loss_out != nullptr) {
-                const float block_sum = lfs::core::warp_ops::block_reduce_sum(opacity_loss);
+                const float block_sum = geosun::splat::core::warp_ops::block_reduce_sum(opacity_loss);
                 if (threadIdx.x == 0 && block_sum != 0.0f)
                     atomicAdd(shape.opacity_loss_out, block_sum);
             }
@@ -465,4 +465,4 @@ namespace lfs::training::kernels {
         LFS_CUDA_LAUNCH_CHECK(stream, "training.gut_sb_post_step");
     }
 
-} // namespace lfs::training::kernels
+} // namespace geosun::splat::training::kernels

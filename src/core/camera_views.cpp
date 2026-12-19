@@ -11,7 +11,7 @@
 #include <numbers>
 #include <unordered_map>
 
-namespace lfs::core {
+namespace geosun::splat::core {
 
     namespace {
         struct Face {
@@ -102,7 +102,7 @@ namespace lfs::core {
         }
     } // namespace
 
-    lfs::Result<std::vector<CameraViewGroup>> group_camera_views(
+    geosun::splat::Result<std::vector<CameraViewGroup>> group_camera_views(
         std::span<const std::shared_ptr<Camera>> drawn, std::span<const std::shared_ptr<Camera>> scene) {
         // Keyed by uid, not image path: scene cameras may share a path.
         std::unordered_map<int, std::shared_ptr<Camera>> sources;
@@ -119,13 +119,13 @@ namespace lfs::core {
             if (camera->is_undistort_prepared() && is_view(camera->undistort_params())) {
                 const auto found = sources.find(camera->photograph_uid());
                 if (found == sources.end())
-                    return lfs::make_error({.code = lfs::ErrorCode::FailedPrecondition,
-                                            .domain = lfs::ErrorDomain::Training,
+                    return geosun::splat::make_error({.code = geosun::splat::ErrorCode::FailedPrecondition,
+                                            .domain = geosun::splat::ErrorDomain::Training,
                                             .user_message = "A pinhole view has no photograph in the scene",
                                             .detection = LFS_SOURCE_SITE_CURRENT()});
                 if (!found->second)
-                    return lfs::make_error({.code = lfs::ErrorCode::FailedPrecondition,
-                                            .domain = lfs::ErrorDomain::Training,
+                    return geosun::splat::make_error({.code = geosun::splat::ErrorCode::FailedPrecondition,
+                                            .domain = geosun::splat::ErrorDomain::Training,
                                             .user_message = "Several scene cameras share the uid of a pinhole view's photograph",
                                             .detection = LFS_SOURCE_SITE_CURRENT()});
                 owner = found->second;
@@ -241,4 +241,4 @@ namespace lfs::core {
         return views;
     }
 
-} // namespace lfs::core
+} // namespace geosun::splat::core

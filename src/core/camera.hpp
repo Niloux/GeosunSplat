@@ -23,7 +23,7 @@
 #include <string>
 #include <vector>
 
-namespace lfs::core {
+namespace geosun::splat::core {
 
     enum class CameraSplit : uint8_t {
         Train,
@@ -259,10 +259,10 @@ namespace lfs::core {
         std::uint64_t mask_revision() const;
         bool has_mask() const;
         bool has_depth() const noexcept {
-            return !_depth_path.empty() && lfs::core::native_fs::exists(_depth_path);
+            return !_depth_path.empty() && geosun::splat::core::native_fs::exists(_depth_path);
         }
         bool has_normal() const noexcept {
-            return !_normal_path.empty() && lfs::core::native_fs::exists(_normal_path);
+            return !_normal_path.empty() && geosun::splat::core::native_fs::exists(_normal_path);
         }
         // A prior file's size as the dataset loader read it at admission; 0 x 0 when
         // unknown. Changing the file's path forgets it.
@@ -434,4 +434,4 @@ namespace lfs::core {
         return pixels / (2.0f * tan_fov);
     }
 
-} // namespace lfs::core
+} // namespace geosun::splat::core

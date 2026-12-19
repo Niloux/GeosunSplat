@@ -14,7 +14,7 @@
 #include <utility>
 #include <vector>
 
-namespace lfs::training {
+namespace geosun::splat::training {
 
     /// User-controllable overrides for PPISP rendering (matches paper Section 4 / Supplementary D)
     struct PPISPRenderOverrides {
@@ -106,16 +106,16 @@ namespace lfs::training {
         [[nodiscard]] bool train_vignetting() const { return config_.train_vignetting; }
 
         /// Per-frame exposure in EV (same units as the optimiser).
-        [[nodiscard]] lfs::core::Tensor& exposure_params() { return exposure_params_; }
-        [[nodiscard]] const lfs::core::Tensor& exposure_params() const { return exposure_params_; }
-        [[nodiscard]] lfs::core::Tensor& vignetting_params() { return vignetting_params_; }
-        [[nodiscard]] const lfs::core::Tensor& vignetting_params() const { return vignetting_params_; }
-        [[nodiscard]] lfs::core::Tensor& color_params() { return color_params_; }
-        [[nodiscard]] const lfs::core::Tensor& color_params() const { return color_params_; }
-        [[nodiscard]] const lfs::core::Tensor& crf_params() const { return crf_params_; }
-        [[nodiscard]] const lfs::core::Tensor& exposure_grad() const { return exposure_grad_; }
-        [[nodiscard]] const lfs::core::Tensor& vignetting_grad() const { return vignetting_grad_; }
-        [[nodiscard]] const lfs::core::Tensor& color_grad() const { return color_grad_; }
+        [[nodiscard]] geosun::splat::core::Tensor& exposure_params() { return exposure_params_; }
+        [[nodiscard]] const geosun::splat::core::Tensor& exposure_params() const { return exposure_params_; }
+        [[nodiscard]] geosun::splat::core::Tensor& vignetting_params() { return vignetting_params_; }
+        [[nodiscard]] const geosun::splat::core::Tensor& vignetting_params() const { return vignetting_params_; }
+        [[nodiscard]] geosun::splat::core::Tensor& color_params() { return color_params_; }
+        [[nodiscard]] const geosun::splat::core::Tensor& color_params() const { return color_params_; }
+        [[nodiscard]] const geosun::splat::core::Tensor& crf_params() const { return crf_params_; }
+        [[nodiscard]] const geosun::splat::core::Tensor& exposure_grad() const { return exposure_grad_; }
+        [[nodiscard]] const geosun::splat::core::Tensor& vignetting_grad() const { return vignetting_grad_; }
+        [[nodiscard]] const geosun::splat::core::Tensor& color_grad() const { return color_grad_; }
 
         /// Check if a frame UID is registered
         bool is_known_frame(int uid) const;
@@ -136,28 +136,28 @@ namespace lfs::training {
         /// Forward pass: apply ISP pipeline (exposure, vignetting, color correction, CRF)
         /// @param camera_id Original COLMAP camera_id (translated internally)
         /// @param uid Original frame UID (translated internally)
-        lfs::core::Tensor apply(const lfs::core::Tensor& rgb, int camera_id, int uid,
+        geosun::splat::core::Tensor apply(const geosun::splat::core::Tensor& rgb, int camera_id, int uid,
                                 const PPISPRegion& region = {}, bool clamp_without_crf = true);
 
         /// Takes a photo [C,H,W] back to what the model renders for that frame. Inverts apply() except
         /// where it clipped; the falloff of vignetting is limited near the rim.
-        lfs::core::Tensor invert(const lfs::core::Tensor& photo, int camera_id, int uid, cudaStream_t stream = nullptr) const;
+        geosun::splat::core::Tensor invert(const geosun::splat::core::Tensor& photo, int camera_id, int uid, cudaStream_t stream = nullptr) const;
 
-        lfs::core::Tensor apply_interpolated_frames(const lfs::core::Tensor& rgb, int camera_id,
+        geosun::splat::core::Tensor apply_interpolated_frames(const geosun::splat::core::Tensor& rgb, int camera_id,
                                                     int left_uid, int right_uid, float fraction);
 
-        lfs::core::Tensor apply_interpolated_frames(const lfs::core::Tensor& rgb, int camera_id,
+        geosun::splat::core::Tensor apply_interpolated_frames(const geosun::splat::core::Tensor& rgb, int camera_id,
                                                     int left_uid, int right_uid, float fraction, float exposure_delta);
         [[nodiscard]] std::vector<std::pair<int, float>> frame_exposures_by_uid() const;
 
         /// Same as apply(), but exposure comes from the argument instead of
         /// exposure_params_[frame]. Camera-level vignetting/CRF come from camera_id;
         /// per-frame colour is identity (held-out frames have no colour latent).
-        lfs::core::Tensor apply_with_exposure(const lfs::core::Tensor& rgb, int camera_id,
+        geosun::splat::core::Tensor apply_with_exposure(const geosun::splat::core::Tensor& rgb, int camera_id,
                                               float exposure_ev, const PPISPRegion& region = {});
 
         /// Identity colour, given EV, camera vig/CRF, then user overrides on top.
-        lfs::core::Tensor apply_with_exposure_and_overrides(const lfs::core::Tensor& rgb, int camera_id,
+        geosun::splat::core::Tensor apply_with_exposure_and_overrides(const geosun::splat::core::Tensor& rgb, int camera_id,
                                                             float exposure_ev,
                                                             const PPISPRenderOverrides& overrides,
                                                             const PPISPRegion& region = {});
@@ -166,14 +166,14 @@ namespace lfs::training {
         /// @param rgb input image [C,H,W]
         /// @param controller_params [1,9] = [exposure, color_params[0:8]]
         /// @param camera_idx camera index for vignetting/CRF (use 0 or averaged if unknown)
-        lfs::core::Tensor apply_with_controller_params(const lfs::core::Tensor& rgb,
-                                                       const lfs::core::Tensor& controller_params,
+        geosun::splat::core::Tensor apply_with_controller_params(const geosun::splat::core::Tensor& rgb,
+                                                       const geosun::splat::core::Tensor& controller_params,
                                                        int camera_idx = 0,
                                                        const PPISPRegion& region = {});
 
         /// Apply ISP with controller-predicted params + user overrides (for novel view with adjustments)
-        lfs::core::Tensor apply_with_controller_params_and_overrides(const lfs::core::Tensor& rgb,
-                                                                     const lfs::core::Tensor& controller_params,
+        geosun::splat::core::Tensor apply_with_controller_params_and_overrides(const geosun::splat::core::Tensor& rgb,
+                                                                     const geosun::splat::core::Tensor& controller_params,
                                                                      int camera_idx,
                                                                      const PPISPRenderOverrides& overrides,
                                                                      const PPISPRegion& region = {});
@@ -182,20 +182,20 @@ namespace lfs::training {
         /// Full control over all PPISP parameters as described in paper Section 4 and Supplementary D
         /// @param camera_id Original COLMAP camera_id (translated internally)
         /// @param uid Original frame UID (translated internally)
-        lfs::core::Tensor apply_with_overrides(const lfs::core::Tensor& rgb, int camera_id, int uid,
+        geosun::splat::core::Tensor apply_with_overrides(const geosun::splat::core::Tensor& rgb, int camera_id, int uid,
                                                const PPISPRenderOverrides& overrides,
                                                const PPISPRegion& region = {});
 
         /// Backward pass: accumulate gradients (call optimizer_step after all backward calls)
         /// @param camera_id Original COLMAP camera_id (translated internally)
         /// @param uid Original frame UID (translated internally)
-        lfs::core::Tensor backward(const lfs::core::Tensor& rgb, const lfs::core::Tensor& grad_output, int camera_id,
+        geosun::splat::core::Tensor backward(const geosun::splat::core::Tensor& rgb, const geosun::splat::core::Tensor& grad_output, int camera_id,
                                    int uid, bool clamp_without_crf = true);
         /// Backward pass that overwrites the contiguous grad with the gradient with respect to rgb.
-        void backward_in_place(const lfs::core::Tensor& rgb, lfs::core::Tensor& grad, int camera_id, int uid,
+        void backward_in_place(const geosun::splat::core::Tensor& rgb, geosun::splat::core::Tensor& grad, int camera_id, int uid,
                                bool clamp_without_crf = true);
         /// Backward pass w.r.t. rgb only, leaving exposure/color/vignetting/CRF parameter gradients untouched.
-        void backward_rgb_only_in_place(const lfs::core::Tensor& rgb, lfs::core::Tensor& grad, int camera_id, int uid,
+        void backward_rgb_only_in_place(const geosun::splat::core::Tensor& rgb, geosun::splat::core::Tensor& grad, int camera_id, int uid,
                                         bool clamp_without_crf = true);
 
         /// Backward pass through ISP using controller-predicted params.
@@ -205,13 +205,13 @@ namespace lfs::training {
         /// @param grad_output gradient from photometric loss [C,H,W]
         /// @param controller_params [1,9] = [exposure, color_params[0:8]]
         /// @param camera_idx contiguous camera index for vignetting/CRF
-        lfs::core::Tensor backward_with_controller_params(const lfs::core::Tensor& rgb,
-                                                          const lfs::core::Tensor& grad_output,
-                                                          const lfs::core::Tensor& controller_params,
+        geosun::splat::core::Tensor backward_with_controller_params(const geosun::splat::core::Tensor& rgb,
+                                                          const geosun::splat::core::Tensor& grad_output,
+                                                          const geosun::splat::core::Tensor& controller_params,
                                                           int camera_idx);
 
         /// Compute regularization loss (returns GPU tensor for async accumulation)
-        lfs::core::Tensor reg_loss_gpu();
+        geosun::splat::core::Tensor reg_loss_gpu();
 
         /// Accumulate regularization gradients
         void reg_backward(int active_uid = -1);
@@ -295,7 +295,7 @@ namespace lfs::training {
         int translate_camera(int camera_id) const;
         int translate_frame(int uid) const;
 
-        lfs::core::Tensor apply_forward(const lfs::core::Tensor& rgb, int camera_idx, int frame_idx,
+        geosun::splat::core::Tensor apply_forward(const geosun::splat::core::Tensor& rgb, int camera_idx, int frame_idx,
                                         const float* exposure, const float* color, int num_frames,
                                         const PPISPRegion& region, bool clamp_without_crf = true);
 
@@ -304,54 +304,54 @@ namespace lfs::training {
 
         // Parameter tensors (all on GPU)
         // Exposure: [num_frames] - per-frame exposure in log-space
-        lfs::core::Tensor exposure_params_;
-        lfs::core::Tensor exposure_exp_avg_;
-        lfs::core::Tensor exposure_exp_avg_sq_;
-        lfs::core::Tensor exposure_grad_;
+        geosun::splat::core::Tensor exposure_params_;
+        geosun::splat::core::Tensor exposure_exp_avg_;
+        geosun::splat::core::Tensor exposure_exp_avg_sq_;
+        geosun::splat::core::Tensor exposure_grad_;
 
         // Vignetting: [num_cameras, 3, 5] - per-camera per-channel vignetting
         // 5 params: cx, cy, alpha0, alpha1, alpha2
-        lfs::core::Tensor vignetting_params_;
-        lfs::core::Tensor vignetting_exp_avg_;
-        lfs::core::Tensor vignetting_exp_avg_sq_;
-        lfs::core::Tensor vignetting_grad_;
+        geosun::splat::core::Tensor vignetting_params_;
+        geosun::splat::core::Tensor vignetting_exp_avg_;
+        geosun::splat::core::Tensor vignetting_exp_avg_sq_;
+        geosun::splat::core::Tensor vignetting_grad_;
 
         // Color: [num_frames, 8] - per-frame color latent offsets
         // 8 params: 4 color points x 2D offsets
-        lfs::core::Tensor color_params_;
-        lfs::core::Tensor color_exp_avg_;
-        lfs::core::Tensor color_exp_avg_sq_;
-        lfs::core::Tensor color_grad_;
+        geosun::splat::core::Tensor color_params_;
+        geosun::splat::core::Tensor color_exp_avg_;
+        geosun::splat::core::Tensor color_exp_avg_sq_;
+        geosun::splat::core::Tensor color_grad_;
 
         // CRF: [num_cameras, 3, 4] - per-camera per-channel CRF
         // 4 params: toe, shoulder, gamma, center
-        lfs::core::Tensor crf_params_;
-        lfs::core::Tensor crf_exp_avg_;
-        lfs::core::Tensor crf_exp_avg_sq_;
-        lfs::core::Tensor crf_grad_;
+        geosun::splat::core::Tensor crf_params_;
+        geosun::splat::core::Tensor crf_exp_avg_;
+        geosun::splat::core::Tensor crf_exp_avg_sq_;
+        geosun::splat::core::Tensor crf_grad_;
 
         // Scratch for apply_with_exposure: 1-element exposure + identity colour.
-        lfs::core::Tensor override_exposure_;
-        lfs::core::Tensor override_color_;
+        geosun::splat::core::Tensor override_exposure_;
+        geosun::splat::core::Tensor override_color_;
 
         // Scratch buffers for backward_with_controller_params (preallocated)
-        lfs::core::Tensor ctrl_bwd_exposure_;
-        lfs::core::Tensor ctrl_bwd_color_;
-        lfs::core::Tensor ctrl_bwd_vignetting_;
-        lfs::core::Tensor ctrl_bwd_crf_;
-        lfs::core::Tensor ctrl_bwd_rgb_;
-        lfs::core::Tensor ctrl_bwd_output_;
+        geosun::splat::core::Tensor ctrl_bwd_exposure_;
+        geosun::splat::core::Tensor ctrl_bwd_color_;
+        geosun::splat::core::Tensor ctrl_bwd_vignetting_;
+        geosun::splat::core::Tensor ctrl_bwd_crf_;
+        geosun::splat::core::Tensor ctrl_bwd_rgb_;
+        geosun::splat::core::Tensor ctrl_bwd_output_;
         size_t ctrl_bwd_rgb_h_ = 0;
         size_t ctrl_bwd_rgb_w_ = 0;
 
         // Throwaway parameter-grad scratch for backward_rgb_only_in_place
-        lfs::core::Tensor rgb_only_bwd_exposure_;
-        lfs::core::Tensor rgb_only_bwd_color_;
-        lfs::core::Tensor rgb_only_bwd_vignetting_;
-        lfs::core::Tensor rgb_only_bwd_crf_;
+        geosun::splat::core::Tensor rgb_only_bwd_exposure_;
+        geosun::splat::core::Tensor rgb_only_bwd_color_;
+        geosun::splat::core::Tensor rgb_only_bwd_vignetting_;
+        geosun::splat::core::Tensor rgb_only_bwd_crf_;
 
         // Persistent GPU scalar for the fused vignetting regulariser (EC path).
-        lfs::core::Tensor vig_reg_loss_;
+        geosun::splat::core::Tensor vig_reg_loss_;
 
         Config config_;
         int64_t step_ = 0;
@@ -369,15 +369,15 @@ namespace lfs::training {
         std::optional<float> exif_exposure_mean_;
 
         // ZCA pinv block-diagonal matrix for color mean regularization [8x8]
-        lfs::core::Tensor color_pinv_block_diag_;
+        geosun::splat::core::Tensor color_pinv_block_diag_;
 
         // EXIF relative exposure prior over training frames [num_frames]
-        lfs::core::Tensor exif_ev_centered_;
-        lfs::core::Tensor exif_ev_valid_;
+        geosun::splat::core::Tensor exif_ev_centered_;
+        geosun::splat::core::Tensor exif_ev_valid_;
         int exif_ev_count_ = 0;
         float exif_ev_ss_ = 0.0f;
         bool has_exif_prior_ = false;
         std::vector<int64_t> frame_steps_;
     };
 
-} // namespace lfs::training
+} // namespace geosun::splat::training

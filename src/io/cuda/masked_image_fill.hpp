@@ -3,10 +3,10 @@
 #pragma once
 #include "core/tensor.hpp"
 
-namespace lfs::io {
+namespace geosun::splat::io {
     // Keep policy for a source- or output-grid mask, applied while preparing a derived cache entry.
     struct MaskedImageFill {
-        lfs::core::Tensor mask;
+        geosun::splat::core::Tensor mask;
         bool alpha = false;
         bool invert = false;
         float threshold = 0.f;
@@ -17,5 +17,5 @@ namespace lfs::io {
     };
     // Mutates only ignored RGB in a raw HWC staging tensor; RGBA alpha is preserved.
     const char* masked_image_fill_error();
-    void fill_masked_image(lfs::core::Tensor& image, const MaskedImageFill& policy, cudaStream_t stream);
-} // namespace lfs::io
+    void fill_masked_image(geosun::splat::core::Tensor& image, const MaskedImageFill& policy, cudaStream_t stream);
+} // namespace geosun::splat::io

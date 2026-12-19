@@ -6,8 +6,8 @@
 #include "core/error_codes.hpp"
 #include "core/export.hpp"
 
-// lfs::core::ErrorReporter — the single owner-level path that renders and
-// emits an lfs::Error. See .codex_tmp/error-architecture-analysis.md Section
+// geosun::splat::core::ErrorReporter — the single owner-level path that renders and
+// emits an geosun::splat::Error. See .codex_tmp/error-architecture-analysis.md Section
 // 5.4 ("Propagation and log once ownership") and Section 7.1 row 2 for the
 // frozen contract. Summary of the load-bearing invariants:
 //   * report() is noexcept and never throws past its own boundary: a
@@ -26,7 +26,7 @@
 //     + native code + detection source + top context-frame operation.
 //   * No user callback (log handler, FailureReport section provider) runs
 //     under a lock owned by ErrorReporter; it does not hold one.
-namespace lfs::core {
+namespace geosun::splat::core {
 
     // Where a report() call sits in the Section 5.4 propagation chain.
     enum class ReportChannel : std::uint8_t {
@@ -71,4 +71,4 @@ namespace lfs::core {
     // for two errors that share those dimensions, different otherwise.
     [[nodiscard]] LFS_CORE_API std::uint64_t error_fingerprint(const Error& error) noexcept;
 
-} // namespace lfs::core
+} // namespace geosun::splat::core

@@ -14,7 +14,7 @@
 #include <cuda_runtime.h>
 #include <optional>
 
-namespace lfs::training {
+namespace geosun::splat::training {
 
     struct GrazingSurfelStats {
         size_t total_surfels = 0;
@@ -89,4 +89,4 @@ namespace lfs::training {
         core::Tensor max_cos_inc_;  // Float32 [M]
     };
 
-} // namespace lfs::training
+} // namespace geosun::splat::training

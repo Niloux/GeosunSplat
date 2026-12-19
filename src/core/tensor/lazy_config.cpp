@@ -4,7 +4,7 @@
 #include "internal/lazy_config.hpp"
 #include <atomic>
 
-namespace lfs::core::internal {
+namespace geosun::splat::core::internal {
 
     namespace {
 
@@ -93,4 +93,4 @@ namespace lfs::core::internal {
         telemetry_counters().kernel_launches.fetch_add(count, std::memory_order_relaxed);
     }
 
-} // namespace lfs::core::internal
+} // namespace geosun::splat::core::internal

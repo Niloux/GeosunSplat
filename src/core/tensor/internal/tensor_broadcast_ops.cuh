@@ -11,7 +11,7 @@
 #include <cuda_runtime.h>
 #include <type_traits>
 
-namespace lfs::core::tensor_ops {
+namespace geosun::splat::core::tensor_ops {
 
     // ============================================================================
     // BROADCAST PATTERN DETECTION (tiny-cuda-nn style optimization)
@@ -1241,4 +1241,4 @@ namespace lfs::core::tensor_ops {
 #endif
     }
 
-} // namespace lfs::core::tensor_ops
+} // namespace geosun::splat::core::tensor_ops

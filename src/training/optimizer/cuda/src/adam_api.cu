@@ -208,7 +208,7 @@ namespace fast_lfs::optimizer {
         if (bits != 8 && bits != 16)
             throw std::runtime_error("joint_encode_zero_rows: bits must be 8 or 16");
 
-        constexpr int kBS = lfs::training::joint_adam::kBlockSizeDevice;
+        constexpr int kBS = geosun::splat::training::joint_adam::kBlockSizeDevice;
         const int n_blocks = (n_prims + kBS - 1) / kBS;
         const std::size_t touched_bytes =
             (static_cast<std::size_t>(n_blocks) + 3u) & ~static_cast<std::size_t>(3u);
@@ -256,7 +256,7 @@ namespace fast_lfs::optimizer {
             throw std::runtime_error("joint_encode_zero_rows_range: n_prims must be positive");
         if (bits != 8 && bits != 16)
             throw std::runtime_error("joint_encode_zero_rows_range: bits must be 8 or 16");
-        constexpr int kBS = lfs::training::joint_adam::kBlockSizeDevice;
+        constexpr int kBS = geosun::splat::training::joint_adam::kBlockSizeDevice;
         const int b_start = start_prim / kBS;
         const int b_end = (end_prim + kBS - 1) / kBS;
         const int n_blocks = b_end - b_start;

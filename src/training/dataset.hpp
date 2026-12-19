@@ -28,7 +28,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace lfs::training {
+namespace geosun::splat::training {
 
     /// A basic locked, blocking MPMC queue.
     /// Every push/pop is guarded by a mutex. Condition variable is used
@@ -184,17 +184,17 @@ namespace lfs::training {
 
     /// Camera with loaded image
     struct CameraWithImage {
-        lfs::core::Camera* camera;
-        lfs::core::Tensor image;
+        geosun::splat::core::Camera* camera;
+        geosun::splat::core::Tensor image;
     };
 
     /// Dataset example type
     struct CameraExample {
         CameraWithImage data;
-        lfs::core::Tensor target;                     // Empty tensor, not used
-        std::optional<lfs::core::Tensor> mask = {};   // Optional mask [H,W], float32
-        std::optional<lfs::core::Tensor> depth = {};  // Optional depth [H,W], float32
-        std::optional<lfs::core::Tensor> normal = {}; // Optional normals [3,H,W], float32 in [-1,1]
+        geosun::splat::core::Tensor target;                     // Empty tensor, not used
+        std::optional<geosun::splat::core::Tensor> mask = {};   // Optional mask [H,W], float32
+        std::optional<geosun::splat::core::Tensor> depth = {};  // Optional depth [H,W], float32
+        std::optional<geosun::splat::core::Tensor> normal = {}; // Optional normals [3,H,W], float32 in [-1,1]
         CUevent_st* depth_ready_event = nullptr;
         CUevent_st* normal_ready_event = nullptr;
         // Ring-backed tensors must never outlive this keepalive handle.
@@ -212,16 +212,16 @@ namespace lfs::training {
         int resize_factor = 1;
         int max_width = 0;
         int test_every = 8;
-        lfs::core::SharpenParams sharpen;
+        geosun::splat::core::SharpenParams sharpen;
     };
 
     /// Camera dataset - loads images from cameras
     /// Fraction of cameras whose image is not a JPEG (0.0 = all JPEG, 1.0 = none).
-    [[nodiscard]] inline float non_jpeg_ratio(const std::vector<std::shared_ptr<lfs::core::Camera>>& cameras) {
+    [[nodiscard]] inline float non_jpeg_ratio(const std::vector<std::shared_ptr<geosun::splat::core::Camera>>& cameras) {
         if (cameras.empty())
             return 0.0f;
         const auto count = std::count_if(cameras.begin(), cameras.end(), [](const auto& cam) {
-            auto ext = lfs::core::path_to_utf8(cam->image_path().extension());
+            auto ext = geosun::splat::core::path_to_utf8(cam->image_path().extension());
             std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
             return ext != ".jpg" && ext != ".jpeg";
         });
@@ -236,7 +236,7 @@ namespace lfs::training {
             ALL
         };
 
-        CameraDataset(std::vector<std::shared_ptr<lfs::core::Camera>> cameras,
+        CameraDataset(std::vector<std::shared_ptr<geosun::splat::core::Camera>> cameras,
                       const DatasetConfig& config,
                       Split split = Split::ALL,
                       std::optional<std::vector<std::string>> included_images = std::nullopt)
@@ -279,7 +279,7 @@ namespace lfs::training {
             }
         }
 
-        lfs::core::Camera* get_camera(size_t index) const {
+        geosun::splat::core::Camera* get_camera(size_t index) const {
             assert(index < indices_.size());
             return cameras_[indices_[index]].get();
         }
@@ -299,11 +299,11 @@ namespace lfs::training {
             auto& cam = cameras_[camera_idx];
 
             // Load image using the new LibTorch-free Camera
-            lfs::core::Tensor image = cam->load_and_get_image(config_.resize_factor, config_.max_width, true);
+            geosun::splat::core::Tensor image = cam->load_and_get_image(config_.resize_factor, config_.max_width, true);
 
             return CameraExample{
                 .data = {cam.get(), std::move(image)},
-                .target = lfs::core::Tensor(),
+                .target = geosun::splat::core::Tensor(),
             };
         }
 
@@ -319,7 +319,7 @@ namespace lfs::training {
 
         size_t size() const { return indices_.size(); }
 
-        const std::vector<std::shared_ptr<lfs::core::Camera>>& get_cameras() const { return cameras_; }
+        const std::vector<std::shared_ptr<geosun::splat::core::Camera>>& get_cameras() const { return cameras_; }
 
         Split get_split() const { return split_; }
 
@@ -338,7 +338,7 @@ namespace lfs::training {
             return total_bytes;
         }
 
-        [[nodiscard]] std::optional<lfs::core::Camera*> get_camera_by_filename(
+        [[nodiscard]] std::optional<geosun::splat::core::Camera*> get_camera_by_filename(
             const std::string& filename) const {
             for (const auto& cam : cameras_) {
                 if (cam->image_name() == filename) {
@@ -353,13 +353,13 @@ namespace lfs::training {
 
         int get_resize_factor() const { return config_.resize_factor; }
         int get_max_width() const { return config_.max_width; }
-        const lfs::core::SharpenParams& get_sharpen() const { return config_.sharpen; }
+        const geosun::splat::core::SharpenParams& get_sharpen() const { return config_.sharpen; }
 
         /// Returns fraction of non-JPEG images (0.0 = all JPEG, 1.0 = none)
         [[nodiscard]] float get_non_jpeg_ratio() const { return non_jpeg_ratio(cameras_); }
 
     private:
-        std::vector<std::shared_ptr<lfs::core::Camera>> cameras_;
+        std::vector<std::shared_ptr<geosun::splat::core::Camera>> cameras_;
         DatasetConfig config_;
         Split split_;
         std::vector<size_t> indices_;
@@ -388,8 +388,8 @@ namespace lfs::training {
     // A depth or normal prior travels at its own size only when that size is known, the camera is not
     // undistorted and the prior holds no more pixels than the target it would be resized to; every
     // other prior is resized to the target by the pipelined loader.
-    [[nodiscard]] inline bool prior_keeps_own_size(const lfs::core::Camera& cam,
-                                                   const lfs::core::Camera::PriorSize prior,
+    [[nodiscard]] inline bool prior_keeps_own_size(const geosun::splat::core::Camera& cam,
+                                                   const geosun::splat::core::Camera::PriorSize prior,
                                                    const int target_width, const int target_height) {
         return !cam.is_undistort_prepared() && prior.width > 0 && prior.height > 0 &&
                target_width > 0 && target_height > 0 &&
@@ -397,8 +397,8 @@ namespace lfs::training {
     }
 
     // Pixels the pipelined loader's slot holds for a depth or normal prior of `cam`.
-    [[nodiscard]] inline size_t pipelined_prior_pixels(const lfs::core::Camera& cam,
-                                                       const lfs::core::Camera::PriorSize prior) {
+    [[nodiscard]] inline size_t pipelined_prior_pixels(const geosun::splat::core::Camera& cam,
+                                                       const geosun::splat::core::Camera::PriorSize prior) {
         const int width = std::max(cam.image_width(), 0);
         const int height = std::max(cam.image_height(), 0);
         return prior_keeps_own_size(cam, prior, width, height)
@@ -414,13 +414,13 @@ namespace lfs::training {
 
         PipelinedDataLoader(std::shared_ptr<CameraDataset> dataset,
                             Sampler sampler,
-                            lfs::io::PipelinedLoaderConfig config = {},
+                            geosun::splat::io::PipelinedLoaderConfig config = {},
                             PipelinedAuxiliaryImageConfig aux_config = {})
             : dataset_(dataset),
               sampler_(std::move(sampler)),
               config_(config),
               aux_config_(aux_config),
-              loader_(std::make_shared<lfs::io::PipelinedImageLoader>(config)),
+              loader_(std::make_shared<geosun::splat::io::PipelinedImageLoader>(config)),
               shutdown_(false) {
 
             // Start with the bounded prefetch window. The loader prepares and
@@ -457,7 +457,7 @@ namespace lfs::training {
 
                 CameraExample example{
                     .data = {cam.get(), std::move(ready.tensor)},
-                    .target = lfs::core::Tensor(),
+                    .target = geosun::splat::core::Tensor(),
                     .depth_ready_event = ready.depth_ready_event,
                     .normal_ready_event = ready.normal_ready_event,
                 };
@@ -543,14 +543,14 @@ namespace lfs::training {
             loader_->observe_training_iteration(train_ms, dl_wait_ms, iter);
         }
 
-        lfs::io::PipelinedImageLoader* get_loader() const { return loader_.get(); }
-        std::shared_ptr<lfs::io::PipelinedImageLoader> get_loader_shared() const { return loader_; }
+        geosun::splat::io::PipelinedImageLoader* get_loader() const { return loader_.get(); }
+        std::shared_ptr<geosun::splat::io::PipelinedImageLoader> get_loader_shared() const { return loader_; }
 
     private:
-        lfs::io::ImageRequest make_request(const size_t camera_idx,
+        geosun::splat::io::ImageRequest make_request(const size_t camera_idx,
                                            const size_t seq_id) const {
             auto& cam = dataset_->get_cameras()[camera_idx];
-            lfs::io::ImageRequest request;
+            geosun::splat::io::ImageRequest request;
             request.sequence_id = seq_id;
             request.path = cam->image_path();
             request.params.resize_factor = dataset_->get_resize_factor();
@@ -631,9 +631,9 @@ namespace lfs::training {
 
         std::shared_ptr<CameraDataset> dataset_;
         Sampler sampler_;
-        lfs::io::PipelinedLoaderConfig config_;
+        geosun::splat::io::PipelinedLoaderConfig config_;
         PipelinedAuxiliaryImageConfig aux_config_;
-        std::shared_ptr<lfs::io::PipelinedImageLoader> loader_;
+        std::shared_ptr<geosun::splat::io::PipelinedImageLoader> loader_;
 
         std::unordered_map<size_t, size_t> sequence_to_camera_;
         size_t next_sequence_id_ = 0;
@@ -643,7 +643,7 @@ namespace lfs::training {
 
     template <typename SamplerType = RandomSampler>
     inline auto create_pipelined_dataloader(std::shared_ptr<CameraDataset> dataset,
-                                            lfs::io::PipelinedLoaderConfig config = {},
+                                            geosun::splat::io::PipelinedLoaderConfig config = {},
                                             PipelinedAuxiliaryImageConfig aux_config = {},
                                             std::optional<std::uint64_t> sampler_seed = std::nullopt) {
         const size_t dataset_size = dataset->size();
@@ -652,7 +652,7 @@ namespace lfs::training {
     }
 
     inline auto create_infinite_pipelined_dataloader(std::shared_ptr<CameraDataset> dataset,
-                                                     lfs::io::PipelinedLoaderConfig config = {},
+                                                     geosun::splat::io::PipelinedLoaderConfig config = {},
                                                      PipelinedAuxiliaryImageConfig aux_config = {},
                                                      std::optional<std::uint64_t> sampler_seed = std::nullopt,
                                                      size_t sampler_offset = 0) {
@@ -664,4 +664,4 @@ namespace lfs::training {
             aux_config);
     }
 
-} // namespace lfs::training
+} // namespace geosun::splat::training

@@ -11,12 +11,12 @@
 #include <unordered_map>
 #include <vector>
 
-namespace lfs::training {
+namespace geosun::splat::training {
 
     class PhotometricWeightsSidecar {
     public:
         void load(const std::filesystem::path& dataset_path,
-                  const std::vector<std::shared_ptr<lfs::core::Camera>>& cameras);
+                  const std::vector<std::shared_ptr<geosun::splat::core::Camera>>& cameras);
         void clear();
 
         [[nodiscard]] bool has_weights() const noexcept { return !weights_by_uid_.empty(); }
@@ -27,4 +27,4 @@ namespace lfs::training {
         std::unordered_map<int, float> weights_by_uid_;
     };
 
-} // namespace lfs::training
+} // namespace geosun::splat::training

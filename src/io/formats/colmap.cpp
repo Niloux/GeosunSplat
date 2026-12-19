@@ -59,27 +59,27 @@
 #include <unistd.h>
 #endif
 
-namespace lfs::io {
+namespace geosun::splat::io {
 
-    // Import types from lfs::core for convenience
-    using lfs::core::Camera;
-    using lfs::core::DataType;
-    using lfs::core::Device;
-    using lfs::core::PointCloud;
-    using lfs::core::Tensor;
+    // Import types from geosun::splat::core for convenience
+    using geosun::splat::core::Camera;
+    using geosun::splat::core::DataType;
+    using geosun::splat::core::Device;
+    using geosun::splat::core::PointCloud;
+    using geosun::splat::core::Tensor;
 
-    namespace fs = lfs::core::native_fs;
+    namespace fs = geosun::splat::core::native_fs;
 
     namespace {
         [[noreturn]] void throw_colmap_error(
-            const lfs::ErrorCode code,
+            const geosun::splat::ErrorCode code,
             std::string detail,
-            lfs::SmallFields fields = {},
-            std::optional<lfs::NativeError> native = std::nullopt,
-            const lfs::core::SourceSite site = LFS_SOURCE_SITE_CURRENT()) {
-            throw lfs::Exception(lfs::make_error(lfs::ErrorInit{
+            geosun::splat::SmallFields fields = {},
+            std::optional<geosun::splat::NativeError> native = std::nullopt,
+            const geosun::splat::core::SourceSite site = LFS_SOURCE_SITE_CURRENT()) {
+            throw geosun::splat::Exception(geosun::splat::make_error(geosun::splat::ErrorInit{
                 .code = code,
-                .domain = lfs::ErrorDomain::IO,
+                .domain = geosun::splat::ErrorDomain::IO,
                 .detail = std::move(detail),
                 .detection = site,
                 .fields = std::move(fields),
@@ -112,7 +112,7 @@ namespace lfs::io {
             }
 
             [[nodiscard]] std::optional<Diagnostic> to_diagnostic(
-                const lfs::ErrorCode code,
+                const geosun::splat::ErrorCode code,
                 const std::string_view noun,
                 const std::string_view localized_key = {}) const {
                 if (empty()) {
@@ -132,7 +132,7 @@ namespace lfs::io {
                 return Diagnostic{
                     .code = code,
                     .message = message,
-                    .fields = lfs::SmallFields{}
+                    .fields = geosun::splat::SmallFields{}
                                   .add("skipped_count", static_cast<std::int64_t>(skipped_))
                                   .add("sample_ids", joined),
                 };
@@ -145,7 +145,7 @@ namespace lfs::io {
 
         void append_invalid_pose_warning(const SkipTally& tally, std::vector<Diagnostic>& warnings) {
             if (auto diagnostic = tally.to_diagnostic(
-                    lfs::ErrorCode::DataLoss, "image(s) with an invalid pose",
+                    geosun::splat::ErrorCode::DataLoss, "image(s) with an invalid pose",
                     "io.colmap_skipped_invalid_pose")) {
                 LOG_WARN("{}", diagnostic->message);
                 warnings.push_back(std::move(*diagnostic));
@@ -164,7 +164,7 @@ namespace lfs::io {
 
             ~ScopedStagingDirectory() {
                 std::error_code ec;
-                lfs::core::native_fs::remove_all(path_, ec);
+                geosun::splat::core::native_fs::remove_all(path_, ec);
             }
 
             ScopedStagingDirectory(const ScopedStagingDirectory&) = delete;
@@ -176,30 +176,30 @@ namespace lfs::io {
 
         void clone_sparse_directory_for_staging(const fs::path& source, const fs::path& staging) {
             std::error_code ec;
-            lfs::core::native_fs::create_directory(staging, ec);
+            geosun::splat::core::native_fs::create_directory(staging, ec);
             if (ec) {
                 throw std::runtime_error(std::format(
                     "Failed to create COLMAP staging directory '{}': {}",
-                    lfs::core::path_to_utf8(staging), ec.message()));
+                    geosun::splat::core::path_to_utf8(staging), ec.message()));
             }
 
-            if (!lfs::core::native_fs::exists(source)) {
+            if (!geosun::splat::core::native_fs::exists(source)) {
                 return;
             }
-            if (!lfs::core::native_fs::is_directory(source)) {
+            if (!geosun::splat::core::native_fs::is_directory(source)) {
                 throw std::runtime_error("COLMAP output path is not a directory: " +
-                                         lfs::core::path_to_utf8(source));
+                                         geosun::splat::core::path_to_utf8(source));
             }
 
             constexpr auto copy_options = fs::copy_options::recursive |
                                           fs::copy_options::copy_symlinks |
                                           fs::copy_options::overwrite_existing;
-            for (const auto& entry : lfs::core::native_fs::directory_iterator(source)) {
-                fs::copy(entry.path(), lfs::core::native_fs::traversal_path(staging) / entry.path().filename(), copy_options, ec);
+            for (const auto& entry : geosun::splat::core::native_fs::directory_iterator(source)) {
+                fs::copy(entry.path(), geosun::splat::core::native_fs::traversal_path(staging) / entry.path().filename(), copy_options, ec);
                 if (ec) {
                     throw std::runtime_error(std::format(
                         "Failed to stage COLMAP entry '{}': {}",
-                        lfs::core::path_to_utf8(lfs::core::native_fs::entry_path(source, entry.path())), ec.message()));
+                        geosun::splat::core::path_to_utf8(geosun::splat::core::native_fs::entry_path(source, entry.path())), ec.message()));
                 }
             }
         }
@@ -219,15 +219,15 @@ namespace lfs::io {
         }
 
         void publish_staged_colmap_generation(const fs::path& staging, const fs::path& output) {
-            const bool replacing = lfs::core::native_fs::exists(output);
+            const bool replacing = geosun::splat::core::native_fs::exists(output);
             std::error_code ec;
 
             if (!replacing) {
-                lfs::core::native_fs::rename(staging, output, ec);
+                geosun::splat::core::native_fs::rename(staging, output, ec);
                 if (ec) {
                     throw std::runtime_error(std::format(
                         "Failed to publish COLMAP staging directory '{}': {}",
-                        lfs::core::path_to_utf8(staging), ec.message()));
+                        geosun::splat::core::path_to_utf8(staging), ec.message()));
                 }
             } else {
 #ifdef __linux__
@@ -243,7 +243,7 @@ namespace lfs::io {
                               RENAME_EXCHANGE) != 0) {
                     throw std::runtime_error(std::format(
                         "Failed to atomically exchange COLMAP generation '{}': {}",
-                        lfs::core::path_to_utf8(output), std::strerror(errno)));
+                        geosun::splat::core::path_to_utf8(output), std::strerror(errno)));
                 }
 #else
                 // Standard C++ and Win32 do not expose a non-empty directory
@@ -251,25 +251,25 @@ namespace lfs::io {
                 // truncating live files; a durable manifest indirection is required
                 // to make this fallback power-loss atomic on those platforms.
                 const auto backup = make_atomic_temp_output_path(output);
-                lfs::core::native_fs::rename(output, backup, ec);
+                geosun::splat::core::native_fs::rename(output, backup, ec);
                 if (ec) {
                     throw std::runtime_error(std::format(
                         "Failed to preserve previous COLMAP generation '{}': {}",
-                        lfs::core::path_to_utf8(output), ec.message()));
+                        geosun::splat::core::path_to_utf8(output), ec.message()));
                 }
-                lfs::core::native_fs::rename(staging, output, ec);
+                geosun::splat::core::native_fs::rename(staging, output, ec);
                 if (ec) {
                     std::error_code rollback_ec;
-                    lfs::core::native_fs::rename(backup, output, rollback_ec);
+                    geosun::splat::core::native_fs::rename(backup, output, rollback_ec);
                     throw std::runtime_error(std::format(
                         "Failed to publish COLMAP generation '{}': {}{}",
-                        lfs::core::path_to_utf8(output), ec.message(),
+                        geosun::splat::core::path_to_utf8(output), ec.message(),
                         rollback_ec ? std::format("; rollback failed: {}", rollback_ec.message()) : ""));
                 }
-                lfs::core::native_fs::remove_all(backup, ec);
+                geosun::splat::core::native_fs::remove_all(backup, ec);
                 if (ec) {
                     LOG_WARN("Failed to remove previous COLMAP generation '{}': {}",
-                             lfs::core::path_to_utf8(backup), ec.message());
+                             geosun::splat::core::path_to_utf8(backup), ec.message());
                 }
 #endif
             }
@@ -280,10 +280,10 @@ namespace lfs::io {
 
 #ifdef __linux__
             if (replacing) {
-                lfs::core::native_fs::remove_all(staging, ec);
+                geosun::splat::core::native_fs::remove_all(staging, ec);
                 if (ec) {
                     LOG_WARN("Failed to remove previous COLMAP generation '{}': {}",
-                             lfs::core::path_to_utf8(staging), ec.message());
+                             geosun::splat::core::path_to_utf8(staging), ec.message());
                 } else if (auto result = detail::sync_parent_directory(output); !result) {
                     LOG_WARN("Failed to durably record COLMAP generation cleanup: {}",
                              result.error().format());
@@ -608,9 +608,9 @@ namespace lfs::io {
     static T read_binary_pod(const char*& p, const char* end, const std::string_view field) {
         if (p > end || static_cast<size_t>(end - p) < sizeof(T)) {
             throw_colmap_error(
-                lfs::ErrorCode::DataLoss,
+                geosun::splat::ErrorCode::DataLoss,
                 std::format("Truncated COLMAP binary while reading {}", field),
-                lfs::SmallFields{}
+                geosun::splat::SmallFields{}
                     .add("required_bytes", static_cast<std::int64_t>(sizeof(T)))
                     .add("remaining_bytes", p <= end ? static_cast<std::int64_t>(end - p) : 0));
         }
@@ -793,8 +793,8 @@ namespace lfs::io {
         const fs::path& images_path,
         const std::string& image_name) {
 
-        const fs::path image_rel_path = lfs::core::utf8_to_path(image_name);
-        const std::string basename = lfs::core::path_to_utf8(image_rel_path.filename());
+        const fs::path image_rel_path = geosun::splat::core::utf8_to_path(image_name);
+        const std::string basename = geosun::splat::core::path_to_utf8(image_rel_path.filename());
 
         return make_error(
             ErrorCode::INVALID_DATASET,
@@ -802,7 +802,7 @@ namespace lfs::io {
                         "multiple files share that basename in subdirectories. "
                         "Preserve the relative image path in COLMAP metadata, for example 'cam_a/{}' instead of '{}'.",
                         image_name,
-                        lfs::core::path_to_utf8(images_path),
+                        geosun::splat::core::path_to_utf8(images_path),
                         basename,
                         basename),
             images_path);
@@ -833,7 +833,7 @@ namespace lfs::io {
             if (i > 0) {
                 formatted += ", ";
             }
-            formatted += std::format("'{}'", lfs::core::path_to_utf8(relative_paths[i]));
+            formatted += std::format("'{}'", geosun::splat::core::path_to_utf8(relative_paths[i]));
         }
         return formatted;
     }
@@ -844,12 +844,12 @@ namespace lfs::io {
         const BasenameLayoutInfo& basename_layout,
         const size_t metadata_reference_count) {
 
-        const fs::path image_rel_path = lfs::core::utf8_to_path(image_name);
-        const std::string basename = lfs::core::path_to_utf8(image_rel_path.filename());
+        const fs::path image_rel_path = geosun::splat::core::utf8_to_path(image_name);
+        const std::string basename = geosun::splat::core::path_to_utf8(image_rel_path.filename());
         const std::string examples = format_relative_path_examples(basename_layout.sample_relative_paths);
         const std::string example_path = basename_layout.sample_relative_paths.empty()
                                              ? basename
-                                             : lfs::core::path_to_utf8(basename_layout.sample_relative_paths.front());
+                                             : geosun::splat::core::path_to_utf8(basename_layout.sample_relative_paths.front());
 
         std::string message = std::format(
             "COLMAP dataset contract violation: image '{}' is referenced by basename only, but {} files with that "
@@ -857,7 +857,7 @@ namespace lfs::io {
             "instead of '{}'.",
             image_name,
             basename_layout.file_count,
-            lfs::core::path_to_utf8(images_path),
+            geosun::splat::core::path_to_utf8(images_path),
             examples,
             example_path,
             basename);
@@ -945,7 +945,7 @@ namespace lfs::io {
         const LoadOptions& options = {}) {
 
         LOG_TIMER_DEBUG("COLMAP validate dataset layout");
-        const fs::path images_path = base / lfs::core::utf8_to_path(images_folder);
+        const fs::path images_path = base / geosun::splat::core::utf8_to_path(images_folder);
         if (!safe_is_directory(images_path)) {
             return make_error(ErrorCode::PATH_NOT_FOUND, "Images folder does not exist", images_path);
         }
@@ -971,7 +971,7 @@ namespace lfs::io {
             if (invalid_camera_ids.contains(image.camera_id)) {
                 continue;
             }
-            const fs::path image_rel_path = lfs::core::utf8_to_path(image.name).lexically_normal();
+            const fs::path image_rel_path = geosun::splat::core::utf8_to_path(image.name).lexically_normal();
             if (image_rel_path.parent_path().empty()) {
                 const std::string basename_key = detail::normalize_lookup_key(image_rel_path.filename());
                 ++basename_only_metadata_counts[basename_key];
@@ -986,7 +986,7 @@ namespace lfs::io {
             if (invalid_camera_ids.contains(image.camera_id)) {
                 continue;
             }
-            const fs::path image_rel_path = lfs::core::utf8_to_path(image.name).lexically_normal();
+            const fs::path image_rel_path = geosun::splat::core::utf8_to_path(image.name).lexically_normal();
             const std::string basename_key = detail::normalize_lookup_key(image_rel_path.filename());
 
             if (image_rel_path.parent_path().empty()) {
@@ -1024,7 +1024,7 @@ namespace lfs::io {
                 ErrorCode::EMPTY_DATASET,
                 format_all_dataset_images_missing_message(
                     missing_images,
-                    lfs::core::path_to_utf8(images_path)),
+                    geosun::splat::core::path_to_utf8(images_path)),
                 images_path);
         }
 
@@ -1047,44 +1047,44 @@ namespace lfs::io {
 
     static std::unique_ptr<BinaryBuffer>
     read_binary(const std::filesystem::path& p) {
-        LOG_TRACE("Reading binary file: {}", lfs::core::path_to_utf8(p));
+        LOG_TRACE("Reading binary file: {}", geosun::splat::core::path_to_utf8(p));
         std::ifstream f;
-        if (!lfs::core::open_file_for_read(p, std::ios::binary | std::ios::ate, f)) {
-            throw_colmap_error(lfs::ErrorCode::Internal,
-                               "Failed to open " + lfs::core::path_to_utf8(p));
+        if (!geosun::splat::core::open_file_for_read(p, std::ios::binary | std::ios::ate, f)) {
+            throw_colmap_error(geosun::splat::ErrorCode::Internal,
+                               "Failed to open " + geosun::splat::core::path_to_utf8(p));
         }
 
         const std::streampos end_position = f.tellg();
         if (end_position == std::streampos{-1}) {
-            throw_colmap_error(lfs::ErrorCode::Internal,
+            throw_colmap_error(geosun::splat::ErrorCode::Internal,
                                std::format("Could not determine binary file size for {}",
-                                           lfs::core::path_to_utf8(p)));
+                                           geosun::splat::core::path_to_utf8(p)));
         }
         const auto file_size = static_cast<std::streamoff>(end_position);
         if (file_size < 0) {
-            throw_colmap_error(lfs::ErrorCode::Internal,
+            throw_colmap_error(geosun::splat::ErrorCode::Internal,
                                std::format("Binary file has a negative size: {}",
-                                           lfs::core::path_to_utf8(p)));
+                                           geosun::splat::core::path_to_utf8(p)));
         }
         if (static_cast<uintmax_t>(file_size) >
             static_cast<uintmax_t>(std::numeric_limits<size_t>::max())) {
             throw_colmap_error(
-                lfs::ErrorCode::Internal,
+                geosun::splat::ErrorCode::Internal,
                 std::format("binary file size must fit in size_t "
                             "(path='{}', file_bytes={}, size_t_max={})",
-                            lfs::core::path_to_utf8(p), file_size,
+                            geosun::splat::core::path_to_utf8(p), file_size,
                             std::numeric_limits<size_t>::max()),
-                lfs::SmallFields{}.add("file_bytes", static_cast<std::uint64_t>(file_size)));
+                geosun::splat::SmallFields{}.add("file_bytes", static_cast<std::uint64_t>(file_size)));
         }
         if (static_cast<uintmax_t>(file_size) >
             static_cast<uintmax_t>(std::numeric_limits<std::streamsize>::max())) {
             throw_colmap_error(
-                lfs::ErrorCode::Internal,
+                geosun::splat::ErrorCode::Internal,
                 std::format("binary file size must fit in one stream read "
                             "(path='{}', file_bytes={}, streamsize_max={})",
-                            lfs::core::path_to_utf8(p), file_size,
+                            geosun::splat::core::path_to_utf8(p), file_size,
                             std::numeric_limits<std::streamsize>::max()),
-                lfs::SmallFields{}.add("file_bytes", static_cast<std::uint64_t>(file_size)));
+                geosun::splat::SmallFields{}.add("file_bytes", static_cast<std::uint64_t>(file_size)));
         }
 
         const auto sz = static_cast<std::streamsize>(file_size);
@@ -1102,12 +1102,12 @@ namespace lfs::io {
 
 #if defined(_WIN32)
             f.close();
-            HANDLE handle = CreateFileW(lfs::core::native_fs::native_path(p).c_str(), GENERIC_READ,
+            HANDLE handle = CreateFileW(geosun::splat::core::native_fs::native_path(p).c_str(), GENERIC_READ,
                                         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                         nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
             if (handle == INVALID_HANDLE_VALUE) {
-                throw_colmap_error(lfs::ErrorCode::Internal,
-                                   "Failed to open " + lfs::core::path_to_utf8(p));
+                throw_colmap_error(geosun::splat::ErrorCode::Internal,
+                                   "Failed to open " + geosun::splat::core::path_to_utf8(p));
             }
             tbb::parallel_for(size_t{0}, chunk_count, [&](const size_t chunk) {
                 const size_t offset = chunk * READ_CHUNK_BYTES;
@@ -1145,8 +1145,8 @@ namespace lfs::io {
             f.close();
             const int fd = ::open(p.c_str(), O_RDONLY);
             if (fd < 0) {
-                throw_colmap_error(lfs::ErrorCode::Internal,
-                                   "Failed to open " + lfs::core::path_to_utf8(p));
+                throw_colmap_error(geosun::splat::ErrorCode::Internal,
+                                   "Failed to open " + geosun::splat::core::path_to_utf8(p));
             }
             tbb::parallel_for(size_t{0}, chunk_count, [&](const size_t chunk) {
                 const size_t offset = chunk * READ_CHUNK_BYTES;
@@ -1178,9 +1178,9 @@ namespace lfs::io {
 #else
             f.seekg(0, std::ios::beg);
             if (!f.good()) {
-                throw_colmap_error(lfs::ErrorCode::Internal,
+                throw_colmap_error(geosun::splat::ErrorCode::Internal,
                                    std::format("Could not seek binary file: {}",
-                                               lfs::core::path_to_utf8(p)));
+                                               geosun::splat::core::path_to_utf8(p)));
             }
             f.read(buf->data(), sz);
             chunk_actual[0] = static_cast<size_t>(f.gcount());
@@ -1198,15 +1198,15 @@ namespace lfs::io {
                     const size_t expected = byte_count;
 #endif
                     throw_colmap_error(
-                        lfs::ErrorCode::DataLoss,
-                        "Short read on " + lfs::core::path_to_utf8(p),
-                        lfs::SmallFields{}
+                        geosun::splat::ErrorCode::DataLoss,
+                        "Short read on " + geosun::splat::core::path_to_utf8(p),
+                        geosun::splat::SmallFields{}
                             .add("expected_bytes", static_cast<std::int64_t>(expected))
                             .add("actual_bytes", static_cast<std::int64_t>(chunk_actual[chunk])));
                 }
             }
         }
-        LOG_TRACE("Read {} bytes from {}", sz, lfs::core::path_to_utf8(p));
+        LOG_TRACE("Read {} bytes from {}", sz, geosun::splat::core::path_to_utf8(p));
         return buf;
     }
 
@@ -1214,11 +1214,11 @@ namespace lfs::io {
     //  Helper to extract scale factor from folder name
     // -----------------------------------------------------------------------------
     static float extract_scale_from_folder(const std::string& images_folder) {
-        auto folder_path = lfs::core::utf8_to_path(images_folder);
+        auto folder_path = geosun::splat::core::utf8_to_path(images_folder);
         if (!folder_path.has_filename()) {
             folder_path = folder_path.parent_path();
         }
-        const std::string folder_name = lfs::core::path_to_utf8(folder_path.filename());
+        const std::string folder_name = geosun::splat::core::path_to_utf8(folder_path.filename());
         size_t underscore_pos = folder_name.rfind('_');
         if (underscore_pos != std::string::npos) {
             std::string suffix = folder_name.substr(underscore_pos + 1);
@@ -1254,17 +1254,17 @@ namespace lfs::io {
         constexpr size_t MIN_IMAGE_RECORD_BYTES = sizeof(uint32_t) + 7 * sizeof(double) +
                                                   sizeof(uint32_t) + 1 + sizeof(uint64_t);
         if (n_images == 0) {
-            throw_colmap_error(lfs::ErrorCode::DataLoss,
+            throw_colmap_error(geosun::splat::ErrorCode::DataLoss,
                                std::format("images.bin must declare at least one image (image_count={})", n_images),
-                               lfs::SmallFields{}.add("image_count", n_images));
+                               geosun::splat::SmallFields{}.add("image_count", n_images));
         }
         if (n_images > static_cast<uint64_t>(end - cur) / MIN_IMAGE_RECORD_BYTES) {
             throw_colmap_error(
-                lfs::ErrorCode::DataLoss,
+                geosun::splat::ErrorCode::DataLoss,
                 std::format("images.bin image count exceeds the remaining payload "
                             "(image_count={}, remaining_bytes={}, minimum_record_bytes={})",
                             n_images, static_cast<size_t>(end - cur), MIN_IMAGE_RECORD_BYTES),
-                lfs::SmallFields{}
+                geosun::splat::SmallFields{}
                     .add("image_count", n_images)
                     .add("remaining_bytes", static_cast<std::uint64_t>(end - cur)));
         }
@@ -1290,22 +1290,22 @@ namespace lfs::io {
             const void* terminator = std::memchr(cur, '\0', static_cast<size_t>(end - cur));
             if (terminator == nullptr) {
                 throw_colmap_error(
-                    lfs::ErrorCode::DataLoss,
+                    geosun::splat::ErrorCode::DataLoss,
                     std::format("images.bin image name must be null-terminated "
                                 "(record_index={}, image_id={}, remaining_bytes={})",
                                 i, image_id, static_cast<size_t>(end - cur)),
-                    lfs::SmallFields{}.add("record_index", i));
+                    geosun::splat::SmallFields{}.add("record_index", i));
             }
             cur = static_cast<const char*>(terminator) + 1;
             const uint64_t npts = read_u64(cur, end, "images.bin point2D count");
             constexpr size_t POINT2D_RECORD_BYTES = 2 * sizeof(double) + sizeof(uint64_t);
             if (npts > static_cast<uint64_t>(end - cur) / POINT2D_RECORD_BYTES) {
                 throw_colmap_error(
-                    lfs::ErrorCode::DataLoss,
+                    geosun::splat::ErrorCode::DataLoss,
                     std::format("images.bin point2D count exceeds the remaining payload "
                                 "(image_id={}, point_count={}, remaining_bytes={}, record_bytes={})",
                                 image_id, npts, static_cast<size_t>(end - cur), POINT2D_RECORD_BYTES),
-                    lfs::SmallFields{}
+                    geosun::splat::SmallFields{}
                         .add("point_count", npts)
                         .add("remaining_bytes", static_cast<std::uint64_t>(end - cur)));
             }
@@ -1385,31 +1385,31 @@ namespace lfs::io {
                 continue;
             }
             if (!image_ids.insert(img.image_id).second) {
-                throw_colmap_error(lfs::ErrorCode::DataLoss,
+                throw_colmap_error(geosun::splat::ErrorCode::DataLoss,
                                    std::format("images.bin image ids must be unique among kept images "
                                                "(record_index={}, image_id={})",
                                                i, img.image_id),
-                                   lfs::SmallFields{}.add("image_id", static_cast<uint64_t>(img.image_id)));
+                                   geosun::splat::SmallFields{}.add("image_id", static_cast<uint64_t>(img.image_id)));
             }
             if (!image_names.insert(img.name).second) {
-                throw_colmap_error(lfs::ErrorCode::DataLoss,
+                throw_colmap_error(geosun::splat::ErrorCode::DataLoss,
                                    std::format("images.bin image names must be unique among kept images "
                                                "(record_index={}, image_id={}, name='{}')",
                                                i, img.image_id, img.name),
-                                   lfs::SmallFields{}.add("name", img.name));
+                                   geosun::splat::SmallFields{}.add("name", img.name));
             }
             images.push_back(std::move(img));
         }
         if (cur != end) {
-            throw_colmap_error(lfs::ErrorCode::DataLoss,
+            throw_colmap_error(geosun::splat::ErrorCode::DataLoss,
                                "images.bin: trailing bytes",
-                               lfs::SmallFields{}.add("images_read", images.size()));
+                               geosun::splat::SmallFields{}.add("images_read", images.size()));
         }
         if (images.empty()) {
             throw_colmap_error(
-                lfs::ErrorCode::DataLoss,
+                geosun::splat::ErrorCode::DataLoss,
                 "images.bin contains no usable images",
-                lfs::SmallFields{}
+                geosun::splat::SmallFields{}
                     .add("declared_count", n_images)
                     .add("skipped_count", pose_tally ? pose_tally->count() : 0));
         }
@@ -1428,7 +1428,7 @@ namespace lfs::io {
         LFS_ASSERT_MSG(std::isfinite(scale_factor) && scale_factor > 0.0f,
                        std::format("COLMAP camera scale factor must be finite and positive "
                                    "(scale_factor={}, path='{}')",
-                                   scale_factor, lfs::core::path_to_utf8(file_path)));
+                                   scale_factor, geosun::splat::core::path_to_utf8(file_path)));
         auto buf_owner = read_binary(file_path);
         const char* cur = buf_owner->data();
         const char* end = cur + buf_owner->size();
@@ -1437,21 +1437,21 @@ namespace lfs::io {
         constexpr size_t MIN_CAMERA_RECORD_BYTES = 2 * sizeof(uint32_t) +
                                                    2 * sizeof(uint64_t);
         if (n_cams == 0) {
-            throw_colmap_error(lfs::ErrorCode::DataLoss,
+            throw_colmap_error(geosun::splat::ErrorCode::DataLoss,
                                std::format("cameras.bin must declare at least one camera "
                                            "(camera_count={}, path='{}', remaining_bytes={})",
-                                           n_cams, lfs::core::path_to_utf8(file_path),
+                                           n_cams, geosun::splat::core::path_to_utf8(file_path),
                                            static_cast<size_t>(end - cur)),
-                               lfs::SmallFields{}.add("camera_count", n_cams));
+                               geosun::splat::SmallFields{}.add("camera_count", n_cams));
         }
         if (n_cams > static_cast<uint64_t>(end - cur) / MIN_CAMERA_RECORD_BYTES) {
             throw_colmap_error(
-                lfs::ErrorCode::DataLoss,
+                geosun::splat::ErrorCode::DataLoss,
                 std::format("cameras.bin camera count must fit the remaining payload "
                             "(camera_count={}, remaining_bytes={}, minimum_record_bytes={}, path='{}')",
                             n_cams, static_cast<size_t>(end - cur), MIN_CAMERA_RECORD_BYTES,
-                            lfs::core::path_to_utf8(file_path)),
-                lfs::SmallFields{}
+                            geosun::splat::core::path_to_utf8(file_path)),
+                geosun::splat::SmallFields{}
                     .add("camera_count", n_cams)
                     .add("remaining_bytes", static_cast<std::uint64_t>(end - cur)));
         }
@@ -1487,9 +1487,9 @@ namespace lfs::io {
 
             auto it = camera_model_ids.find(cam.model_id);
             if (it == camera_model_ids.end() || it->second.second < 0) {
-                throw_colmap_error(lfs::ErrorCode::Unsupported,
+                throw_colmap_error(geosun::splat::ErrorCode::Unsupported,
                                    std::format("Unsupported camera-model id: {}", cam.model_id),
-                                   lfs::SmallFields{}.add("model_id", static_cast<std::int64_t>(cam.model_id)));
+                                   geosun::splat::SmallFields{}.add("model_id", static_cast<std::int64_t>(cam.model_id)));
             }
 
             int32_t param_cnt = it->second.second;
@@ -1521,24 +1521,24 @@ namespace lfs::io {
             const uint32_t camera_id = cam.camera_id;
             const auto [_, inserted] = cams.emplace(camera_id, std::move(cam));
             if (!inserted) {
-                throw_colmap_error(lfs::ErrorCode::DataLoss,
+                throw_colmap_error(geosun::splat::ErrorCode::DataLoss,
                                    std::format("cameras.bin camera ids must be unique among kept cameras "
                                                "(camera_id={}, record_index={}, parsed_unique_count={})",
                                                camera_id, i, cams.size()),
-                                   lfs::SmallFields{}.add("camera_id", static_cast<std::uint64_t>(camera_id)));
+                                   geosun::splat::SmallFields{}.add("camera_id", static_cast<std::uint64_t>(camera_id)));
             }
         }
 
         if (cur != end) {
-            throw_colmap_error(lfs::ErrorCode::DataLoss,
+            throw_colmap_error(geosun::splat::ErrorCode::DataLoss,
                                "cameras.bin: trailing bytes",
-                               lfs::SmallFields{}.add("cameras_read", cams.size()));
+                               geosun::splat::SmallFields{}.add("cameras_read", cams.size()));
         }
         if (cams.empty()) {
             throw_colmap_error(
-                lfs::ErrorCode::DataLoss,
+                geosun::splat::ErrorCode::DataLoss,
                 "cameras.bin contains no usable cameras",
-                lfs::SmallFields{}
+                geosun::splat::SmallFields{}
                     .add("declared_count", n_cams)
                     .add("skipped_count", tally ? tally->count() : 0));
         }
@@ -1566,12 +1566,12 @@ namespace lfs::io {
                                                     sizeof(double) + sizeof(uint64_t);
         if (N > static_cast<uint64_t>(end - cur) / MIN_POINT3D_RECORD_BYTES) {
             throw_colmap_error(
-                lfs::ErrorCode::DataLoss,
+                geosun::splat::ErrorCode::DataLoss,
                 std::format("points3D.bin point count must fit the remaining payload "
                             "(point_count={}, remaining_bytes={}, minimum_record_bytes={}, path='{}')",
                             N, static_cast<size_t>(end - cur), MIN_POINT3D_RECORD_BYTES,
-                            lfs::core::path_to_utf8(file_path)),
-                lfs::SmallFields{}
+                            geosun::splat::core::path_to_utf8(file_path)),
+                geosun::splat::SmallFields{}
                     .add("point_count", N)
                     .add("remaining_bytes", static_cast<std::uint64_t>(end - cur)));
         }
@@ -1593,23 +1593,23 @@ namespace lfs::io {
             (void)read_f64(cur, end, "points3D.bin z");
             if (static_cast<size_t>(end - cur) < 3) {
                 throw_colmap_error(
-                    lfs::ErrorCode::DataLoss,
+                    geosun::splat::ErrorCode::DataLoss,
                     std::format("points3D.bin color payload requires three remaining bytes "
                                 "(point_id={}, remaining_bytes={}, required_bytes=3, record_index={})",
                                 records[i].point_id, static_cast<size_t>(end - cur), i),
-                    lfs::SmallFields{}.add("remaining_bytes", static_cast<std::uint64_t>(end - cur)));
+                    geosun::splat::SmallFields{}.add("remaining_bytes", static_cast<std::uint64_t>(end - cur)));
             }
             cur += 3;
             (void)read_f64(cur, end, "points3D.bin error");
             const uint64_t track_len = read_u64(cur, end, "points3D.bin track length");
             if (track_len > static_cast<uint64_t>(end - cur) / (2 * sizeof(uint32_t))) {
                 throw_colmap_error(
-                    lfs::ErrorCode::DataLoss,
+                    geosun::splat::ErrorCode::DataLoss,
                     std::format("points3D.bin track length must fit the remaining payload "
                                 "(point_id={}, track_length={}, remaining_bytes={}, track_record_bytes={})",
                                 records[i].point_id, track_len, static_cast<size_t>(end - cur),
                                 2 * sizeof(uint32_t)),
-                    lfs::SmallFields{}
+                    geosun::splat::SmallFields{}
                         .add("track_length", track_len)
                         .add("remaining_bytes", static_cast<std::uint64_t>(end - cur)));
             }
@@ -1677,18 +1677,18 @@ namespace lfs::io {
                 continue;
             }
             if (!point_ids.insert(point.point3D_id).second) {
-                throw_colmap_error(lfs::ErrorCode::DataLoss,
+                throw_colmap_error(geosun::splat::ErrorCode::DataLoss,
                                    std::format("points3D.bin point ids must be unique among kept points "
                                                "(point_id={}, record_index={}, point_count={}, unique_count={})",
                                                point.point3D_id, i, N, point_ids.size()),
-                                   lfs::SmallFields{}.add("point_id", point.point3D_id));
+                                   geosun::splat::SmallFields{}.add("point_id", point.point3D_id));
             }
             points.push_back(std::move(point));
         }
         if (cur != end) {
-            throw_colmap_error(lfs::ErrorCode::DataLoss,
+            throw_colmap_error(geosun::splat::ErrorCode::DataLoss,
                                "points3D.bin: trailing bytes",
-                               lfs::SmallFields{}.add("points_read", points.size()));
+                               geosun::splat::SmallFields{}.add("points_read", points.size()));
         }
         return points;
     }
@@ -1830,14 +1830,14 @@ namespace lfs::io {
             std::vector<Diagnostic> warnings;
             append_invalid_pose_warning(pose_tally, warnings);
             if (auto diagnostic = point2d_tally.to_diagnostic(
-                    lfs::ErrorCode::DataLoss, "point2D observation(s)")) {
+                    geosun::splat::ErrorCode::DataLoss, "point2D observation(s)")) {
                 warnings.push_back(std::move(*diagnostic));
             }
             return LoadOutcome<std::vector<ImageData>>{std::move(images), std::move(warnings)};
         } catch (const LoadCancelledError& e) {
             return make_error(ErrorCode::CANCELLED, e.what(), file_path);
-        } catch (const lfs::Exception& e) {
-            return std::unexpected(from_lfs_error(lfs::Error(e.error()).with_context(
+        } catch (const geosun::splat::Exception& e) {
+            return std::unexpected(from_lfs_error(geosun::splat::Error(e.error()).with_context(
                 "read COLMAP images.bin", LFS_SOURCE_SITE_CURRENT())));
         } catch (const std::exception& e) {
             return make_error(ErrorCode::CORRUPTED_DATA,
@@ -1852,14 +1852,14 @@ namespace lfs::io {
             SkipTally tally;
             auto records = read_point3D_binary_records(file_path, options, &tally);
             std::vector<Diagnostic> warnings;
-            if (auto diagnostic = tally.to_diagnostic(lfs::ErrorCode::DataLoss, "point(s)")) {
+            if (auto diagnostic = tally.to_diagnostic(geosun::splat::ErrorCode::DataLoss, "point(s)")) {
                 warnings.push_back(std::move(*diagnostic));
             }
             return LoadOutcome<std::vector<Point3DData>>{std::move(records), std::move(warnings)};
         } catch (const LoadCancelledError& e) {
             return make_error(ErrorCode::CANCELLED, e.what(), file_path);
-        } catch (const lfs::Exception& e) {
-            return std::unexpected(from_lfs_error(lfs::Error(e.error()).with_context(
+        } catch (const geosun::splat::Exception& e) {
+            return std::unexpected(from_lfs_error(geosun::splat::Error(e.error()).with_context(
                 "read COLMAP points3D.bin", LFS_SOURCE_SITE_CURRENT())));
         } catch (const std::exception& e) {
             return make_error(ErrorCode::CORRUPTED_DATA,
@@ -1872,11 +1872,11 @@ namespace lfs::io {
     // -----------------------------------------------------------------------------
     std::vector<std::string> read_text_file(const std::filesystem::path& file_path,
                                             const LoadOptions& options = {}) {
-        LOG_TRACE("Reading text file: {}", lfs::core::path_to_utf8(file_path));
+        LOG_TRACE("Reading text file: {}", geosun::splat::core::path_to_utf8(file_path));
         std::ifstream file;
-        if (!lfs::core::open_file_for_read(file_path, file)) {
-            throw_colmap_error(lfs::ErrorCode::Internal,
-                               "Failed to open " + lfs::core::path_to_utf8(file_path));
+        if (!geosun::splat::core::open_file_for_read(file_path, file)) {
+            throw_colmap_error(geosun::splat::ErrorCode::Internal,
+                               "Failed to open " + geosun::splat::core::path_to_utf8(file_path));
         }
 
         std::vector<std::string> lines;
@@ -2094,7 +2094,7 @@ namespace lfs::io {
         }
 
         if (images.empty()) {
-            LOG_ERROR("No valid images found in {}", lfs::core::path_to_utf8(file_path));
+            LOG_ERROR("No valid images found in {}", geosun::splat::core::path_to_utf8(file_path));
             throw std::runtime_error("No valid images in images.txt");
         }
 
@@ -2115,9 +2115,9 @@ namespace lfs::io {
         LOG_TIMER_TRACE("Read images.txt camera metadata");
 
         std::ifstream file;
-        if (!lfs::core::open_file_for_read(file_path, file)) {
-            throw_colmap_error(lfs::ErrorCode::Internal,
-                               "Failed to open " + lfs::core::path_to_utf8(file_path));
+        if (!geosun::splat::core::open_file_for_read(file_path, file)) {
+            throw_colmap_error(geosun::splat::ErrorCode::Internal,
+                               "Failed to open " + geosun::splat::core::path_to_utf8(file_path));
         }
 
         std::vector<ImageData> images;
@@ -2168,25 +2168,25 @@ namespace lfs::io {
             }
 
             if (!image_ids.insert(img.image_id).second) {
-                throw_colmap_error(lfs::ErrorCode::DataLoss,
+                throw_colmap_error(geosun::splat::ErrorCode::DataLoss,
                                    std::format("images.txt image ids must be unique "
                                                "(image_id={}, name='{}', source_line={})",
                                                img.image_id, img.name, file_lines),
-                                   lfs::SmallFields{}.add("image_id", static_cast<std::uint64_t>(img.image_id)));
+                                   geosun::splat::SmallFields{}.add("image_id", static_cast<std::uint64_t>(img.image_id)));
             }
             if (!image_names.insert(img.name).second) {
-                throw_colmap_error(lfs::ErrorCode::DataLoss,
+                throw_colmap_error(geosun::splat::ErrorCode::DataLoss,
                                    std::format("images.txt image names must be unique "
                                                "(name='{}', image_id={}, source_line={})",
                                                img.name, img.image_id, file_lines),
-                                   lfs::SmallFields{}.add("name", img.name));
+                                   geosun::splat::SmallFields{}.add("name", img.name));
             }
             images.push_back(std::move(img));
             has_pending_line = read_next_short_metadata_line_or_skip(file, pending_line, file_lines);
         }
 
         if (images.empty()) {
-            throw_colmap_error(lfs::ErrorCode::DataLoss, "No valid images in images.txt");
+            throw_colmap_error(geosun::splat::ErrorCode::DataLoss, "No valid images in images.txt");
         }
 
         LOG_DEBUG("Read {} images from text file", images.size());
@@ -2205,7 +2205,7 @@ namespace lfs::io {
         LFS_ASSERT_MSG(std::isfinite(scale_factor) && scale_factor > 0.0f,
                        std::format("COLMAP camera scale factor must be finite and positive "
                                    "(scale_factor={}, path='{}')",
-                                   scale_factor, lfs::core::path_to_utf8(file_path)));
+                                   scale_factor, geosun::splat::core::path_to_utf8(file_path)));
         auto lines = read_text_file(file_path, options);
 
         LOG_DEBUG("Reading {} cameras from text file{}", lines.size(),
@@ -2234,9 +2234,9 @@ namespace lfs::io {
                 continue;
             }
             if (!camera_model_names.contains(model_name)) {
-                throw_colmap_error(lfs::ErrorCode::Unsupported,
+                throw_colmap_error(geosun::splat::ErrorCode::Unsupported,
                                    std::format("Unknown COLMAP camera model '{}'", model_name),
-                                   lfs::SmallFields{}.add("model_name", model_name));
+                                   geosun::splat::SmallFields{}.add("model_name", model_name));
             }
 
             cam.camera_id = static_cast<uint32_t>(camera_id);
@@ -2270,11 +2270,11 @@ namespace lfs::io {
 
             auto it = camera_model_ids.find(cam.model_id);
             if (it == camera_model_ids.end() || it->second.second < 0) {
-                throw_colmap_error(lfs::ErrorCode::Unsupported,
+                throw_colmap_error(geosun::splat::ErrorCode::Unsupported,
                                    std::format("cameras.txt camera model must have a parameter contract "
                                                "(camera_id={}, model_name='{}', model_id={}, source_line={})",
                                                cam.camera_id, model_name, cam.model_id, line_idx + 1),
-                                   lfs::SmallFields{}.add("model_id", static_cast<std::int64_t>(cam.model_id)));
+                                   geosun::splat::SmallFields{}.add("model_id", static_cast<std::int64_t>(cam.model_id)));
             }
             valid = valid && cam.params.size() == static_cast<size_t>(it->second.second);
             if (!valid) {
@@ -2285,19 +2285,19 @@ namespace lfs::io {
             }
             const auto [_, inserted] = cams.emplace(cam.camera_id, std::move(cam));
             if (!inserted) {
-                throw_colmap_error(lfs::ErrorCode::DataLoss,
+                throw_colmap_error(geosun::splat::ErrorCode::DataLoss,
                                    std::format("cameras.txt camera ids must be unique "
                                                "(camera_id={}, source_line={})",
                                                camera_id, line_idx + 1),
-                                   lfs::SmallFields{}.add("camera_id", static_cast<std::uint64_t>(camera_id)));
+                                   geosun::splat::SmallFields{}.add("camera_id", static_cast<std::uint64_t>(camera_id)));
             }
         }
 
         if (cams.empty()) {
-            throw_colmap_error(lfs::ErrorCode::DataLoss,
+            throw_colmap_error(geosun::splat::ErrorCode::DataLoss,
                                std::format("cameras.txt must contain at least one camera record "
                                            "(parsed_camera_count={}, source_line_count={}, path='{}')",
-                                           cams.size(), lines.size(), lfs::core::path_to_utf8(file_path)));
+                                           cams.size(), lines.size(), geosun::splat::core::path_to_utf8(file_path)));
         }
         return cams;
     }
@@ -2376,11 +2376,11 @@ namespace lfs::io {
         for (size_t point_index = 0; point_index < points.size(); ++point_index) {
             const auto& point = points[point_index];
             if (!point_ids.insert(point.point3D_id).second) {
-                throw_colmap_error(lfs::ErrorCode::DataLoss,
+                throw_colmap_error(geosun::splat::ErrorCode::DataLoss,
                                    std::format("points3D.txt point ids must be unique "
                                                "(point_id={}, record_index={}, point_count={}, unique_count={})",
                                                point.point3D_id, point_index, points.size(), point_ids.size()),
-                                   lfs::SmallFields{}.add("point_id", point.point3D_id));
+                                   geosun::splat::SmallFields{}.add("point_id", point.point3D_id));
             }
         }
 
@@ -2394,7 +2394,7 @@ namespace lfs::io {
         SkipTally* tally = nullptr) {
         const auto start = std::chrono::high_resolution_clock::now();
         std::error_code file_size_ec;
-        const auto byte_size = lfs::core::native_fs::file_size(file_path, file_size_ec);
+        const auto byte_size = geosun::splat::core::native_fs::file_size(file_path, file_size_ec);
 
         Point3DTextPointCloudData data;
         data.byte_size = file_size_ec ? 0 : byte_size;
@@ -2495,12 +2495,12 @@ namespace lfs::io {
         for (size_t point_index = 0; point_index < data.point_ids.size(); ++point_index) {
             const uint64_t point_id = data.point_ids[point_index];
             if (!unique_point_ids.insert(point_id).second) {
-                throw_colmap_error(lfs::ErrorCode::DataLoss,
+                throw_colmap_error(geosun::splat::ErrorCode::DataLoss,
                                    std::format("points3D.txt point ids must be unique "
                                                "(point_id={}, record_index={}, point_count={}, unique_count={})",
                                                point_id, point_index, data.point_ids.size(),
                                                unique_point_ids.size()),
-                                   lfs::SmallFields{}.add("point_id", point_id));
+                                   geosun::splat::SmallFields{}.add("point_id", point_id));
             }
         }
 
@@ -2693,7 +2693,7 @@ namespace lfs::io {
         float center_y = 0.0f;
         Tensor radial_distortion;
         Tensor tangential_distortion;
-        lfs::core::CameraModelType camera_model_type = lfs::core::CameraModelType::PINHOLE;
+        geosun::splat::core::CameraModelType camera_model_type = geosun::splat::core::CameraModelType::PINHOLE;
     };
 
     static std::optional<ColmapCameraCalibration>
@@ -2769,7 +2769,7 @@ namespace lfs::io {
             calibration.radial_distortion = Tensor::from_vector(
                 {params[4], params[5], params[6], params[7]}, {4}, Device::CPU);
             calibration.tangential_distortion = Tensor::empty({0}, Device::CPU);
-            calibration.camera_model_type = lfs::core::CameraModelType::FISHEYE;
+            calibration.camera_model_type = geosun::splat::core::CameraModelType::FISHEYE;
             break;
 
         case CAMERA_MODEL::RADIAL_FISHEYE:
@@ -2778,7 +2778,7 @@ namespace lfs::io {
             calibration.center_y = params[2];
             calibration.radial_distortion = Tensor::from_vector({params[3], params[4]}, {2}, Device::CPU);
             calibration.tangential_distortion = Tensor::empty({0}, Device::CPU);
-            calibration.camera_model_type = lfs::core::CameraModelType::FISHEYE;
+            calibration.camera_model_type = geosun::splat::core::CameraModelType::FISHEYE;
             break;
 
         case CAMERA_MODEL::SIMPLE_RADIAL_FISHEYE:
@@ -2787,7 +2787,7 @@ namespace lfs::io {
             calibration.center_y = params[2];
             calibration.radial_distortion = Tensor::from_vector({params[3]}, {1}, Device::CPU);
             calibration.tangential_distortion = Tensor::empty({0}, Device::CPU);
-            calibration.camera_model_type = lfs::core::CameraModelType::FISHEYE;
+            calibration.camera_model_type = geosun::splat::core::CameraModelType::FISHEYE;
             break;
 
         case CAMERA_MODEL::THIN_PRISM_FISHEYE:
@@ -2800,7 +2800,7 @@ namespace lfs::io {
                 {params[4], params[5], params[8], params[9]}, {4}, Device::CPU);
             calibration.tangential_distortion = Tensor::from_vector(
                 {params[6], params[7], params[10], params[11]}, {4}, Device::CPU);
-            calibration.camera_model_type = lfs::core::CameraModelType::THIN_PRISM_FISHEYE;
+            calibration.camera_model_type = geosun::splat::core::CameraModelType::THIN_PRISM_FISHEYE;
             break;
 
         case CAMERA_MODEL::EQUIRECTANGULAR:
@@ -2809,7 +2809,7 @@ namespace lfs::io {
             calibration.center_y = 0.5f * static_cast<float>(cam_data.height);
             calibration.radial_distortion = Tensor::empty({0}, Device::CPU);
             calibration.tangential_distortion = Tensor::empty({0}, Device::CPU);
-            calibration.camera_model_type = lfs::core::CameraModelType::EQUIRECTANGULAR;
+            calibration.camera_model_type = geosun::splat::core::CameraModelType::EQUIRECTANGULAR;
             break;
 
         case CAMERA_MODEL::FOV:
@@ -2829,7 +2829,7 @@ namespace lfs::io {
     }
 
     static bool colmap_calibration_has_distortion(const ColmapCameraCalibration& calibration) {
-        if (calibration.camera_model_type == lfs::core::CameraModelType::EQUIRECTANGULAR) {
+        if (calibration.camera_model_type == geosun::splat::core::CameraModelType::EQUIRECTANGULAR) {
             return false;
         }
         if (calibration.radial_distortion.is_valid() && calibration.radial_distortion.numel() > 0) {
@@ -2838,7 +2838,7 @@ namespace lfs::io {
         if (calibration.tangential_distortion.is_valid() && calibration.tangential_distortion.numel() > 0) {
             return true;
         }
-        return calibration.camera_model_type != lfs::core::CameraModelType::PINHOLE;
+        return calibration.camera_model_type != geosun::splat::core::CameraModelType::PINHOLE;
     }
 
     // -----------------------------------------------------------------------------
@@ -2856,9 +2856,9 @@ namespace lfs::io {
         LOG_TIMER_TRACE("Assemble COLMAP cameras");
         LOG_TIMER_DEBUG("COLMAP assemble: cameras");
 
-        std::filesystem::path images_path = base_path / lfs::core::utf8_to_path(images_folder);
+        std::filesystem::path images_path = base_path / geosun::splat::core::utf8_to_path(images_folder);
 
-        if (!lfs::core::native_fs::exists(images_path)) {
+        if (!geosun::splat::core::native_fs::exists(images_path)) {
             return make_error(ErrorCode::PATH_NOT_FOUND,
                               "Images folder does not exist", images_path);
         }
@@ -2903,7 +2903,7 @@ namespace lfs::io {
         size_t undistort_crop_failures = 0;
         size_t undistort_camera_count = 0;
         size_t undistort_fisheye_crop_failures = 0;
-        std::unordered_map<uint32_t, std::optional<lfs::core::UndistortParams>> undistort_cache;
+        std::unordered_map<uint32_t, std::optional<geosun::splat::core::UndistortParams>> undistort_cache;
         undistort_cache.reserve(cam_map.size());
         std::unordered_map<uint32_t, ColmapCameraCalibration> calibrations;
         calibrations.reserve(cam_map.size());
@@ -2917,7 +2917,7 @@ namespace lfs::io {
             if (!calibration) {
                 continue;
             }
-            if (calibration->camera_model_type != lfs::core::CameraModelType::EQUIRECTANGULAR &&
+            if (calibration->camera_model_type != geosun::splat::core::CameraModelType::EQUIRECTANGULAR &&
                 (!std::isfinite(calibration->focal_x) || !std::isfinite(calibration->focal_y) ||
                  calibration->focal_x <= 0.0f || calibration->focal_y <= 0.0f)) {
                 invalid_focal_camera_ids.insert(camera_id);
@@ -2927,7 +2927,7 @@ namespace lfs::io {
                 LOG_TIMER_DEBUG("COLMAP assemble: undistort");
                 undistort_cache.emplace(
                     camera_id,
-                    lfs::core::compute_undistort_params(
+                    geosun::splat::core::compute_undistort_params(
                         calibration->focal_x, calibration->focal_y,
                         calibration->center_x, calibration->center_y,
                         cam_data.width, cam_data.height,
@@ -2982,7 +2982,7 @@ namespace lfs::io {
                     return;
                 }
 
-                const std::filesystem::path image_rel_path = lfs::core::utf8_to_path(img.name);
+                const std::filesystem::path image_rel_path = geosun::splat::core::utf8_to_path(img.name);
                 std::filesystem::path image_path = images_path / image_rel_path;
 
                 if (!safe_exists(image_path)) {
@@ -3107,7 +3107,7 @@ namespace lfs::io {
                 std::optional<std::tuple<int, int, int>> image_info;
                 auto get_image_info_cached = [&]() {
                     if (!image_info.has_value()) {
-                        image_info = lfs::core::get_image_info(image_path);
+                        image_info = geosun::splat::core::get_image_info(image_path);
                     }
                     return *image_info;
                 };
@@ -3120,13 +3120,13 @@ namespace lfs::io {
                                                         (static_cast<double>(img_h) * cam_data.width);
                             if (std::abs(aspect_scale - 1.0) > 0.01) {
                                 output.image_aspect_warning = Diagnostic{
-                                    .code = lfs::ErrorCode::InvalidArgument,
+                                    .code = geosun::splat::ErrorCode::InvalidArgument,
                                     .message = std::format(
                                         "Image '{}' is {}x{} but COLMAP camera {} is {}x{} (aspect ratio differs by {:.1f}%). "
                                         "Intrinsics will be scaled independently in x and y; check for cropping or incorrect camera metadata.",
                                         img.name, img_w, img_h, img.camera_id, cam_data.width, cam_data.height,
                                         std::abs(aspect_scale - 1.0) * 100.0),
-                                    .fields = lfs::SmallFields{},
+                                    .fields = geosun::splat::SmallFields{},
                                 };
                             }
                         }
@@ -3137,12 +3137,12 @@ namespace lfs::io {
                 }
                 if (image_file_present && options.load_masks && !mask_path.empty()) {
                     auto [img_w, img_h, img_c] = get_image_info_cached();
-                    auto [mask_w, mask_h, mask_c] = lfs::core::get_image_info(mask_path);
+                    auto [mask_w, mask_h, mask_c] = geosun::splat::core::get_image_info(mask_path);
                     if (img_w != mask_w || img_h != mask_h) {
                         errors[i] = make_error(
                                         ErrorCode::MASK_SIZE_MISMATCH,
                                         std::format("Mask '{}' is {}x{} but image '{}' is {}x{}",
-                                                    lfs::core::path_to_utf8(mask_path.filename()), mask_w, mask_h,
+                                                    geosun::splat::core::path_to_utf8(mask_path.filename()), mask_w, mask_h,
                                                     img.name, img_w, img_h),
                                         mask_path)
                                         .error();
@@ -3151,12 +3151,12 @@ namespace lfs::io {
                 }
                 if (image_file_present && options.load_depths && !depth_path.empty()) {
                     auto [img_w, img_h, img_c] = get_image_info_cached();
-                    auto [depth_w, depth_h, depth_c] = lfs::core::get_image_info(depth_path);
+                    auto [depth_w, depth_h, depth_c] = geosun::splat::core::get_image_info(depth_path);
                     if (depth_c != 1 || !sidecar_dimensions_match_contract(depth_w, depth_h, img_w, img_h)) {
                         errors[i] = make_error(
                                         ErrorCode::DEPTH_SIZE_MISMATCH,
                                         std::format("Depth map '{}' is {}x{} but image '{}' is {}x{}; expected a 1-channel map with aspect ratio within 1%",
-                                                    lfs::core::path_to_utf8(depth_path.filename()), depth_w, depth_h,
+                                                    geosun::splat::core::path_to_utf8(depth_path.filename()), depth_w, depth_h,
                                                     img.name, img_w, img_h),
                                         depth_path)
                                         .error();
@@ -3167,12 +3167,12 @@ namespace lfs::io {
                 }
                 if (image_file_present && options.load_normals && !normal_path.empty()) {
                     auto [img_w, img_h, img_c] = get_image_info_cached();
-                    auto [normal_w, normal_h, normal_c] = lfs::core::get_image_info(normal_path);
+                    auto [normal_w, normal_h, normal_c] = geosun::splat::core::get_image_info(normal_path);
                     if (normal_c != 3 || !sidecar_dimensions_match_contract(normal_w, normal_h, img_w, img_h)) {
                         errors[i] = make_error(
                                         ErrorCode::NORMAL_SIZE_MISMATCH,
                                         std::format("Normal map '{}' is {}x{} but image '{}' is {}x{}; expected a 3-channel map with aspect ratio within 1%",
-                                                    lfs::core::path_to_utf8(normal_path.filename()), normal_w, normal_h,
+                                                    geosun::splat::core::path_to_utf8(normal_path.filename()), normal_w, normal_h,
                                                     img.name, img_w, img_h),
                                         normal_path)
                                         .error();
@@ -3210,8 +3210,8 @@ namespace lfs::io {
                 }
                 if (camera->undistort_params().crop_solve_failed) {
                     output.undistort_crop_failures = 1;
-                    if (calibration.camera_model_type == lfs::core::CameraModelType::FISHEYE ||
-                        calibration.camera_model_type == lfs::core::CameraModelType::THIN_PRISM_FISHEYE) {
+                    if (calibration.camera_model_type == geosun::splat::core::CameraModelType::FISHEYE ||
+                        calibration.camera_model_type == geosun::splat::core::CameraModelType::THIN_PRISM_FISHEYE) {
                         output.undistort_fisheye_crop_failures = 1;
                     }
                 }
@@ -3235,7 +3235,7 @@ namespace lfs::io {
         if (used_recursive_image_lookup.load(std::memory_order_relaxed)) {
             LOG_WARN("COLMAP images are not in the expected flat layout under '{}'; "
                      "falling back to recursive image lookup",
-                     lfs::core::path_to_utf8(images_path));
+                     geosun::splat::core::path_to_utf8(images_path));
         }
         {
             LOG_TIMER_DEBUG("COLMAP assemble: compact");
@@ -3322,7 +3322,7 @@ namespace lfs::io {
                 ErrorCode::EMPTY_DATASET,
                 format_all_dataset_images_missing_message(
                     missing_images,
-                    lfs::core::path_to_utf8(images_path)),
+                    geosun::splat::core::path_to_utf8(images_path)),
                 images_path);
         }
 
@@ -3376,21 +3376,21 @@ namespace lfs::io {
                                        aspect_mismatches - kMaxSkipSamples);
             LOG_WARN("{}", summary);
             warnings.push_back(Diagnostic{
-                .code = lfs::ErrorCode::InvalidArgument,
+                .code = geosun::splat::ErrorCode::InvalidArgument,
                 .message = std::move(summary),
-                .fields = lfs::SmallFields{}.add("count", static_cast<std::int64_t>(aspect_mismatches)),
+                .fields = geosun::splat::SmallFields{}.add("count", static_cast<std::int64_t>(aspect_mismatches)),
             });
         }
         if (auto diagnostic = image_tally.to_diagnostic(
-                lfs::ErrorCode::DataLoss, "image(s) with an unusable camera")) {
+                geosun::splat::ErrorCode::DataLoss, "image(s) with an unusable camera")) {
             warnings.push_back(std::move(*diagnostic));
         }
         if (!invalid_focal_names.empty()) {
             const std::string message = format_invalid_dataset_cameras_warning(invalid_focal_names);
             warnings.push_back(Diagnostic{
-                .code = lfs::ErrorCode::InvalidArgument,
+                .code = geosun::splat::ErrorCode::InvalidArgument,
                 .message = message,
-                .fields = lfs::SmallFields{}
+                .fields = geosun::splat::SmallFields{}
                               .add("invalid_camera_count", static_cast<std::int64_t>(invalid_focal_names.size()))
                               .add("examples", join_invalid_dataset_camera_examples(invalid_focal_names)),
             });
@@ -4006,12 +4006,12 @@ namespace lfs::io {
                        std::format("COLMAP writer round-trip must preserve the camera count "
                                    "(observed_count={}, expected_count={}, path='{}', binary={})",
                                    cameras.size(), expected.cameras.size(),
-                                   lfs::core::path_to_utf8(output_sparse_path), binary));
+                                   geosun::splat::core::path_to_utf8(output_sparse_path), binary));
         LFS_ASSERT_MSG(images.size() == expected.images.size(),
                        std::format("COLMAP writer round-trip must preserve the image count "
                                    "(observed_count={}, expected_count={}, path='{}', binary={})",
                                    images.size(), expected.images.size(),
-                                   lfs::core::path_to_utf8(output_sparse_path), binary));
+                                   geosun::splat::core::path_to_utf8(output_sparse_path), binary));
 
         for (const auto& [camera_id, source] : expected.cameras) {
             const auto written = cameras.find(camera_id);
@@ -4020,7 +4020,7 @@ namespace lfs::io {
                                        "(missing_camera_id={}, observed_camera_count={}, "
                                        "expected_camera_count={}, path='{}')",
                                        camera_id, cameras.size(), expected.cameras.size(),
-                                       lfs::core::path_to_utf8(output_sparse_path)));
+                                       geosun::splat::core::path_to_utf8(output_sparse_path)));
             LFS_ASSERT_MSG(written->second.model_id == source.model_id &&
                                written->second.width == source.width &&
                                written->second.height == source.height &&
@@ -4065,7 +4065,7 @@ namespace lfs::io {
                            std::format("COLMAP writer round-trip must preserve the point3D count "
                                        "(observed_count={}, expected_count={}, path='{}', binary={})",
                                        points.size(), expected.points3D.size(),
-                                       lfs::core::path_to_utf8(output_sparse_path), binary));
+                                       geosun::splat::core::path_to_utf8(output_sparse_path), binary));
             for (size_t i = 0; i < expected.points3D.size(); ++i) {
                 const auto& source = expected.points3D[i];
                 const auto& written = points[i];
@@ -4093,15 +4093,15 @@ namespace lfs::io {
                            std::format("COLMAP writer round-trip must preserve an empty point3D set "
                                        "(observed_count={}, expected_count=0, path='{}', binary=true)",
                                        written_points.size(),
-                                       lfs::core::path_to_utf8(output_sparse_path / "points3D.bin")));
+                                       geosun::splat::core::path_to_utf8(output_sparse_path / "points3D.bin")));
         } else {
             const auto points_path = output_sparse_path / "points3D.txt";
-            std::ifstream points_stream(lfs::core::native_fs::native_path(points_path));
+            std::ifstream points_stream(geosun::splat::core::native_fs::native_path(points_path));
             LFS_ASSERT_MSG(points_stream.is_open(),
                            std::format("COLMAP writer verification must reopen empty points3D.txt "
                                        "(is_open={}, path='{}')",
                                        points_stream.is_open(),
-                                       lfs::core::path_to_utf8(points_path)));
+                                       geosun::splat::core::path_to_utf8(points_path)));
             std::string line;
             size_t line_number = 0;
             while (std::getline(points_stream, line)) {
@@ -4112,24 +4112,24 @@ namespace lfs::io {
                                std::format("COLMAP writer must not emit point records for an empty "
                                            "point3D set (line_number={}, line='{}', path='{}')",
                                            line_number, line,
-                                           lfs::core::path_to_utf8(points_path)));
+                                           geosun::splat::core::path_to_utf8(points_path)));
             }
         }
     }
     void finalize_colmap_output(std::ofstream& stream, const fs::path& path) {
         stream.flush();
         LFS_ASSERT_MSG(stream.good(),
-                       std::format("Failed to flush COLMAP output '{}'", lfs::core::path_to_utf8(path)));
+                       std::format("Failed to flush COLMAP output '{}'", geosun::splat::core::path_to_utf8(path)));
         stream.close();
         LFS_ASSERT_MSG(!stream.fail(),
-                       std::format("Failed to close COLMAP output '{}'", lfs::core::path_to_utf8(path)));
+                       std::format("Failed to close COLMAP output '{}'", geosun::splat::core::path_to_utf8(path)));
     }
 
     void write_cameras_binary_file(const fs::path& path,
                                    const std::unordered_map<uint32_t, CameraDataIntermediate>& cameras) {
-        std::ofstream stream(lfs::core::native_fs::native_path(path), std::ios::trunc | std::ios::binary);
+        std::ofstream stream(geosun::splat::core::native_fs::native_path(path), std::ios::trunc | std::ios::binary);
         if (!stream.is_open()) {
-            throw std::runtime_error("Failed to open " + lfs::core::path_to_utf8(path));
+            throw std::runtime_error("Failed to open " + geosun::splat::core::path_to_utf8(path));
         }
 
         write_pod<uint64_t>(stream, static_cast<uint64_t>(cameras.size()));
@@ -4147,9 +4147,9 @@ namespace lfs::io {
     }
 
     void write_images_binary_file(const fs::path& path, const std::vector<ImageData>& images) {
-        std::ofstream stream(lfs::core::native_fs::native_path(path), std::ios::trunc | std::ios::binary);
+        std::ofstream stream(geosun::splat::core::native_fs::native_path(path), std::ios::trunc | std::ios::binary);
         if (!stream.is_open()) {
-            throw std::runtime_error("Failed to open " + lfs::core::path_to_utf8(path));
+            throw std::runtime_error("Failed to open " + geosun::splat::core::path_to_utf8(path));
         }
 
         write_pod<uint64_t>(stream, static_cast<uint64_t>(images.size()));
@@ -4174,9 +4174,9 @@ namespace lfs::io {
     }
 
     void write_points3D_binary_file(const fs::path& path, const std::vector<Point3DData>& points) {
-        std::ofstream stream(lfs::core::native_fs::native_path(path), std::ios::trunc | std::ios::binary);
+        std::ofstream stream(geosun::splat::core::native_fs::native_path(path), std::ios::trunc | std::ios::binary);
         if (!stream.is_open()) {
-            throw std::runtime_error("Failed to open " + lfs::core::path_to_utf8(path));
+            throw std::runtime_error("Failed to open " + geosun::splat::core::path_to_utf8(path));
         }
 
         write_pod<uint64_t>(stream, static_cast<uint64_t>(points.size()));
@@ -4200,9 +4200,9 @@ namespace lfs::io {
 
     void write_cameras_text_file(const fs::path& path,
                                  const std::unordered_map<uint32_t, CameraDataIntermediate>& cameras) {
-        std::ofstream stream(lfs::core::native_fs::native_path(path), std::ios::trunc);
+        std::ofstream stream(geosun::splat::core::native_fs::native_path(path), std::ios::trunc);
         if (!stream.is_open()) {
-            throw std::runtime_error("Failed to open " + lfs::core::path_to_utf8(path));
+            throw std::runtime_error("Failed to open " + geosun::splat::core::path_to_utf8(path));
         }
 
         stream << std::setprecision(17);
@@ -4224,9 +4224,9 @@ namespace lfs::io {
     }
 
     void write_images_text_file(const fs::path& path, const std::vector<ImageData>& images) {
-        std::ofstream stream(lfs::core::native_fs::native_path(path), std::ios::trunc);
+        std::ofstream stream(geosun::splat::core::native_fs::native_path(path), std::ios::trunc);
         if (!stream.is_open()) {
-            throw std::runtime_error("Failed to open " + lfs::core::path_to_utf8(path));
+            throw std::runtime_error("Failed to open " + geosun::splat::core::path_to_utf8(path));
         }
 
         stream << std::setprecision(17);
@@ -4259,9 +4259,9 @@ namespace lfs::io {
     }
 
     void write_points3D_text_file(const fs::path& path, const std::vector<Point3DData>& points) {
-        std::ofstream stream(lfs::core::native_fs::native_path(path), std::ios::trunc);
+        std::ofstream stream(geosun::splat::core::native_fs::native_path(path), std::ios::trunc);
         if (!stream.is_open()) {
-            throw std::runtime_error("Failed to open " + lfs::core::path_to_utf8(path));
+            throw std::runtime_error("Failed to open " + geosun::splat::core::path_to_utf8(path));
         }
 
         stream << std::setprecision(17);
@@ -4290,7 +4290,7 @@ namespace lfs::io {
     void remove_obsolete_sparse_files(const fs::path& output_sparse_path, const bool wrote_binary) {
         auto remove_if_present = [&](const char* file_name) {
             std::error_code ec;
-            lfs::core::native_fs::remove(output_sparse_path / file_name, ec);
+            geosun::splat::core::native_fs::remove(output_sparse_path / file_name, ec);
             if (ec) {
                 throw std::runtime_error(std::format(
                     "Failed to remove stale COLMAP sparse file '{}': {}",
@@ -4316,7 +4316,7 @@ namespace lfs::io {
 
     static fs::path absolute_sparse_directory(const fs::path& path) {
         std::error_code ec;
-        auto canonical = lfs::core::native_fs::weakly_canonical(path, ec);
+        auto canonical = geosun::splat::core::native_fs::weakly_canonical(path, ec);
         if (!ec && !canonical.empty()) {
             return canonical;
         }
@@ -4367,12 +4367,12 @@ namespace lfs::io {
         auto found = find_file_in_paths(search_paths, filename);
 
         if (!found.empty()) {
-            LOG_TRACE("Found sparse file at: {}", lfs::core::path_to_utf8(found));
+            LOG_TRACE("Found sparse file at: {}", geosun::splat::core::path_to_utf8(found));
             return found;
         }
 
         std::string error_msg = std::format("Cannot find '{}' in any location", filename);
-        throw_colmap_error(lfs::ErrorCode::NotFound, std::move(error_msg));
+        throw_colmap_error(geosun::splat::ErrorCode::NotFound, std::move(error_msg));
     }
 
     Result<LoadOutcome<PointCloud>> read_colmap_point_cloud(
@@ -4393,7 +4393,7 @@ namespace lfs::io {
                 point_records->loaded = false;
             } else {
                 records = read_point3D_binary_records(points3d_file, options, &tally);
-                if (auto diagnostic = tally.to_diagnostic(lfs::ErrorCode::DataLoss, "point(s)")) {
+                if (auto diagnostic = tally.to_diagnostic(geosun::splat::ErrorCode::DataLoss, "point(s)")) {
                     warnings.push_back(std::move(*diagnostic));
                 }
             }
@@ -4403,11 +4403,11 @@ namespace lfs::io {
             return LoadOutcome<PointCloud>{std::move(cloud), std::move(warnings)};
         } catch (const LoadCancelledError& e) {
             return make_error(ErrorCode::CANCELLED, e.what(), filepath);
-        } catch (const lfs::Exception& e) {
+        } catch (const geosun::splat::Exception& e) {
             return std::unexpected(from_lfs_error(
-                lfs::Error(e.error()).with_context(
+                geosun::splat::Error(e.error()).with_context(
                     "read COLMAP point cloud", LFS_SOURCE_SITE_CURRENT(),
-                    lfs::SmallFields{}.add("path", lfs::core::path_to_utf8(filepath)))));
+                    geosun::splat::SmallFields{}.add("path", geosun::splat::core::path_to_utf8(filepath)))));
         } catch (const std::exception& e) {
             return make_error(ErrorCode::CORRUPTED_DATA,
                               std::format("Failed to read COLMAP point cloud: {}", e.what()), filepath);
@@ -4432,7 +4432,7 @@ namespace lfs::io {
                 point_records->loaded = false;
             } else {
                 records = read_point3D_binary_records(points3d_file, options, &tally);
-                if (auto diagnostic = tally.to_diagnostic(lfs::ErrorCode::DataLoss, "point(s)")) {
+                if (auto diagnostic = tally.to_diagnostic(geosun::splat::ErrorCode::DataLoss, "point(s)")) {
                     warnings.push_back(std::move(*diagnostic));
                 }
             }
@@ -4442,11 +4442,11 @@ namespace lfs::io {
             return LoadOutcome<ColmapPointCloudLoadStats>{std::move(stats), std::move(warnings)};
         } catch (const LoadCancelledError& e) {
             return make_error(ErrorCode::CANCELLED, e.what(), filepath);
-        } catch (const lfs::Exception& e) {
+        } catch (const geosun::splat::Exception& e) {
             return std::unexpected(from_lfs_error(
-                lfs::Error(e.error()).with_context(
+                geosun::splat::Error(e.error()).with_context(
                     "read COLMAP point cloud with stats", LFS_SOURCE_SITE_CURRENT(),
-                    lfs::SmallFields{}.add("path", lfs::core::path_to_utf8(filepath)))));
+                    geosun::splat::SmallFields{}.add("path", geosun::splat::core::path_to_utf8(filepath)))));
         } catch (const std::exception& e) {
             return make_error(ErrorCode::CORRUPTED_DATA,
                               std::format("Failed to read COLMAP point cloud with stats: {}", e.what()), filepath);
@@ -4490,11 +4490,11 @@ namespace lfs::io {
             return {};
         } catch (const LoadCancelledError& e) {
             return make_error(ErrorCode::CANCELLED, e.what(), base);
-        } catch (const lfs::Exception& e) {
+        } catch (const geosun::splat::Exception& e) {
             return std::unexpected(from_lfs_error(
-                lfs::Error(e.error()).with_context(
+                geosun::splat::Error(e.error()).with_context(
                     "validate COLMAP dataset layout", LFS_SOURCE_SITE_CURRENT(),
-                    lfs::SmallFields{}.add("path", lfs::core::path_to_utf8(base)))));
+                    geosun::splat::SmallFields{}.add("path", geosun::splat::core::path_to_utf8(base)))));
         } catch (const std::exception& e) {
             return make_error(ErrorCode::CORRUPTED_DATA,
                               std::format("Failed to validate COLMAP dataset: {}", e.what()),
@@ -4532,7 +4532,7 @@ namespace lfs::io {
             auto points_xyz = load_colmap_point_positions_if_needed(
                 base, images, options, point_records, point_records ? &point_tally : nullptr);
             if (point_records && point_records->loaded) {
-                if (auto diagnostic = point_tally.to_diagnostic(lfs::ErrorCode::DataLoss, "point(s)")) {
+                if (auto diagnostic = point_tally.to_diagnostic(geosun::splat::ErrorCode::DataLoss, "point(s)")) {
                     point_records->warnings.push_back(std::move(*diagnostic));
                 }
             }
@@ -4542,22 +4542,22 @@ namespace lfs::io {
                 return std::unexpected(assembled.error());
             }
             auto outcome = std::move(*assembled);
-            if (auto diagnostic = camera_tally.to_diagnostic(lfs::ErrorCode::DataLoss, "camera(s)")) {
+            if (auto diagnostic = camera_tally.to_diagnostic(geosun::splat::ErrorCode::DataLoss, "camera(s)")) {
                 outcome.warnings.push_back(std::move(*diagnostic));
             }
             append_invalid_pose_warning(pose_tally, outcome.warnings);
             if (auto diagnostic = point2d_tally.to_diagnostic(
-                    lfs::ErrorCode::DataLoss, "point2D observation(s)")) {
+                    geosun::splat::ErrorCode::DataLoss, "point2D observation(s)")) {
                 outcome.warnings.push_back(std::move(*diagnostic));
             }
             return outcome;
         } catch (const LoadCancelledError& e) {
             return make_error(ErrorCode::CANCELLED, e.what(), base);
-        } catch (const lfs::Exception& e) {
+        } catch (const geosun::splat::Exception& e) {
             return std::unexpected(from_lfs_error(
-                lfs::Error(e.error()).with_context(
+                geosun::splat::Error(e.error()).with_context(
                     "read COLMAP cameras and images", LFS_SOURCE_SITE_CURRENT(),
-                    lfs::SmallFields{}.add("path", lfs::core::path_to_utf8(base)))));
+                    geosun::splat::SmallFields{}.add("path", geosun::splat::core::path_to_utf8(base)))));
         } catch (const std::exception& e) {
             return make_error(ErrorCode::CORRUPTED_DATA,
                               std::format("Failed to read COLMAP cameras and images: {}", e.what()), base);
@@ -4581,17 +4581,17 @@ namespace lfs::io {
                 cloud = read_point3D_text(points3d_file, options, &tally);
             }
             std::vector<Diagnostic> warnings;
-            if (auto diagnostic = tally.to_diagnostic(lfs::ErrorCode::DataLoss, "point(s)")) {
+            if (auto diagnostic = tally.to_diagnostic(geosun::splat::ErrorCode::DataLoss, "point(s)")) {
                 warnings.push_back(std::move(*diagnostic));
             }
             return LoadOutcome<PointCloud>{std::move(cloud), std::move(warnings)};
         } catch (const LoadCancelledError& e) {
             return make_error(ErrorCode::CANCELLED, e.what(), filepath);
-        } catch (const lfs::Exception& e) {
+        } catch (const geosun::splat::Exception& e) {
             return std::unexpected(from_lfs_error(
-                lfs::Error(e.error()).with_context(
+                geosun::splat::Error(e.error()).with_context(
                     "read COLMAP text point cloud", LFS_SOURCE_SITE_CURRENT(),
-                    lfs::SmallFields{}.add("path", lfs::core::path_to_utf8(filepath)))));
+                    geosun::splat::SmallFields{}.add("path", geosun::splat::core::path_to_utf8(filepath)))));
         } catch (const std::exception& e) {
             return make_error(ErrorCode::CORRUPTED_DATA,
                               std::format("Failed to read COLMAP text point cloud: {}", e.what()), filepath);
@@ -4613,17 +4613,17 @@ namespace lfs::io {
                 clamp_unresolved_depths(records, point_records->views);
             auto stats = point3D_records_to_point_cloud_with_stats(std::move(records), options);
             std::vector<Diagnostic> warnings;
-            if (auto diagnostic = tally.to_diagnostic(lfs::ErrorCode::DataLoss, "point(s)")) {
+            if (auto diagnostic = tally.to_diagnostic(geosun::splat::ErrorCode::DataLoss, "point(s)")) {
                 warnings.push_back(std::move(*diagnostic));
             }
             return LoadOutcome<ColmapPointCloudLoadStats>{std::move(stats), std::move(warnings)};
         } catch (const LoadCancelledError& e) {
             return make_error(ErrorCode::CANCELLED, e.what(), filepath);
-        } catch (const lfs::Exception& e) {
+        } catch (const geosun::splat::Exception& e) {
             return std::unexpected(from_lfs_error(
-                lfs::Error(e.error()).with_context(
+                geosun::splat::Error(e.error()).with_context(
                     "read COLMAP text point cloud with stats", LFS_SOURCE_SITE_CURRENT(),
-                    lfs::SmallFields{}.add("path", lfs::core::path_to_utf8(filepath)))));
+                    geosun::splat::SmallFields{}.add("path", geosun::splat::core::path_to_utf8(filepath)))));
         } catch (const std::exception& e) {
             return make_error(ErrorCode::CORRUPTED_DATA,
                               std::format("Failed to read COLMAP text point cloud with stats: {}", e.what()), filepath);
@@ -4661,18 +4661,18 @@ namespace lfs::io {
                 return std::unexpected(assembled.error());
             }
             auto outcome = std::move(*assembled);
-            if (auto diagnostic = camera_tally.to_diagnostic(lfs::ErrorCode::DataLoss, "camera(s)")) {
+            if (auto diagnostic = camera_tally.to_diagnostic(geosun::splat::ErrorCode::DataLoss, "camera(s)")) {
                 outcome.warnings.push_back(std::move(*diagnostic));
             }
             append_invalid_pose_warning(pose_tally, outcome.warnings);
             return outcome;
         } catch (const LoadCancelledError& e) {
             return make_error(ErrorCode::CANCELLED, e.what(), base);
-        } catch (const lfs::Exception& e) {
+        } catch (const geosun::splat::Exception& e) {
             return std::unexpected(from_lfs_error(
-                lfs::Error(e.error()).with_context(
+                geosun::splat::Error(e.error()).with_context(
                     "read COLMAP cameras and images from text", LFS_SOURCE_SITE_CURRENT(),
-                    lfs::SmallFields{}.add("path", lfs::core::path_to_utf8(base)))));
+                    geosun::splat::SmallFields{}.add("path", geosun::splat::core::path_to_utf8(base)))));
         } catch (const std::exception& e) {
             return make_error(ErrorCode::CORRUPTED_DATA,
                               std::format("Failed to read COLMAP cameras and images from text: {}", e.what()), base);
@@ -4692,8 +4692,8 @@ namespace lfs::io {
             SkipTally point2d_tally;
             SkipTally image_tally;
 
-            const bool has_binary = lfs::core::native_fs::exists(sparse_path / "cameras.bin") && lfs::core::native_fs::exists(sparse_path / "images.bin");
-            const bool has_text = lfs::core::native_fs::exists(sparse_path / "cameras.txt") && lfs::core::native_fs::exists(sparse_path / "images.txt");
+            const bool has_binary = geosun::splat::core::native_fs::exists(sparse_path / "cameras.bin") && geosun::splat::core::native_fs::exists(sparse_path / "images.bin");
+            const bool has_text = geosun::splat::core::native_fs::exists(sparse_path / "cameras.txt") && geosun::splat::core::native_fs::exists(sparse_path / "images.txt");
 
             if (!has_binary && !has_text) {
                 return make_error(ErrorCode::PATH_NOT_FOUND,
@@ -4763,7 +4763,7 @@ namespace lfs::io {
 
                 float focal_x = 0, focal_y = 0, center_x = 0, center_y = 0;
                 Tensor radial_dist, tangential_dist;
-                lfs::core::CameraModelType camera_model_type = lfs::core::CameraModelType::PINHOLE;
+                geosun::splat::core::CameraModelType camera_model_type = geosun::splat::core::CameraModelType::PINHOLE;
 
                 switch (model) {
                 case CAMERA_MODEL::SIMPLE_PINHOLE:
@@ -4828,7 +4828,7 @@ namespace lfs::io {
                     center_y = params[3];
                     radial_dist = Tensor::from_vector({params[4], params[5], params[6], params[7]}, {4}, Device::CPU);
                     tangential_dist = Tensor::empty({0}, Device::CPU);
-                    camera_model_type = lfs::core::CameraModelType::FISHEYE;
+                    camera_model_type = geosun::splat::core::CameraModelType::FISHEYE;
                     break;
 
                 case CAMERA_MODEL::RADIAL_FISHEYE:
@@ -4837,7 +4837,7 @@ namespace lfs::io {
                     center_y = params[2];
                     radial_dist = Tensor::from_vector({params[3], params[4]}, {2}, Device::CPU);
                     tangential_dist = Tensor::empty({0}, Device::CPU);
-                    camera_model_type = lfs::core::CameraModelType::FISHEYE;
+                    camera_model_type = geosun::splat::core::CameraModelType::FISHEYE;
                     break;
 
                 case CAMERA_MODEL::SIMPLE_RADIAL_FISHEYE:
@@ -4846,7 +4846,7 @@ namespace lfs::io {
                     center_y = params[2];
                     radial_dist = Tensor::from_vector({params[3]}, {1}, Device::CPU);
                     tangential_dist = Tensor::empty({0}, Device::CPU);
-                    camera_model_type = lfs::core::CameraModelType::FISHEYE;
+                    camera_model_type = geosun::splat::core::CameraModelType::FISHEYE;
                     break;
 
                 case CAMERA_MODEL::THIN_PRISM_FISHEYE:
@@ -4856,7 +4856,7 @@ namespace lfs::io {
                     center_y = params[3];
                     radial_dist = Tensor::from_vector({params[4], params[5], params[8], params[9]}, {4}, Device::CPU);
                     tangential_dist = Tensor::from_vector({params[6], params[7], params[10], params[11]}, {4}, Device::CPU);
-                    camera_model_type = lfs::core::CameraModelType::THIN_PRISM_FISHEYE;
+                    camera_model_type = geosun::splat::core::CameraModelType::THIN_PRISM_FISHEYE;
                     break;
 
                 case CAMERA_MODEL::FOV:
@@ -4872,7 +4872,7 @@ namespace lfs::io {
                     center_y = 0.5f * static_cast<float>(cam_data.height);
                     radial_dist = Tensor::empty({0}, Device::CPU);
                     tangential_dist = Tensor::empty({0}, Device::CPU);
-                    camera_model_type = lfs::core::CameraModelType::EQUIRECTANGULAR;
+                    camera_model_type = geosun::splat::core::CameraModelType::EQUIRECTANGULAR;
                     break;
 
                 default:
@@ -4943,11 +4943,11 @@ namespace lfs::io {
             return std::make_tuple(std::move(cameras), scene_center);
         } catch (const LoadCancelledError& e) {
             return make_error(ErrorCode::CANCELLED, e.what(), sparse_path);
-        } catch (const lfs::Exception& e) {
+        } catch (const geosun::splat::Exception& e) {
             return std::unexpected(from_lfs_error(
-                lfs::Error(e.error()).with_context(
+                geosun::splat::Error(e.error()).with_context(
                     "read COLMAP cameras only", LFS_SOURCE_SITE_CURRENT(),
-                    lfs::SmallFields{}.add("path", lfs::core::path_to_utf8(sparse_path)))));
+                    geosun::splat::SmallFields{}.add("path", geosun::splat::core::path_to_utf8(sparse_path)))));
         } catch (const std::exception& e) {
             return make_error(ErrorCode::CORRUPTED_DATA,
                               std::format("Failed to read COLMAP cameras only: {}", e.what()), sparse_path);
@@ -4994,7 +4994,7 @@ namespace lfs::io {
             const auto output_parent = output_sparse_path.parent_path().empty()
                                            ? fs::path{"."}
                                            : output_sparse_path.parent_path();
-            lfs::core::native_fs::create_directories(output_parent, ec);
+            geosun::splat::core::native_fs::create_directories(output_parent, ec);
             if (ec) {
                 return make_error(ErrorCode::PERMISSION_DENIED,
                                   std::format("Cannot create COLMAP output parent directory: {}", ec.message()),
@@ -5025,7 +5025,7 @@ namespace lfs::io {
 
             LOG_INFO("Wrote COLMAP {} reconstruction to '{}' ({} cameras, {} images, {} points)",
                      write_binary ? "binary" : "text",
-                     lfs::core::path_to_utf8(output_sparse_path),
+                     geosun::splat::core::path_to_utf8(output_sparse_path),
                      model.cameras.size(),
                      model.images.size(),
                      model.points3D.size());
@@ -5037,4 +5037,4 @@ namespace lfs::io {
         }
     }
 
-} // namespace lfs::io
+} // namespace geosun::splat::io

@@ -42,7 +42,7 @@
 #include <thrust/transform.h>
 #include <thrust/tuple.h>
 
-namespace lfs::core::tensor_ops {
+namespace geosun::splat::core::tensor_ops {
 
     namespace {
         std::atomic_bool force_cub_workspace_failure{false};
@@ -3061,7 +3061,7 @@ namespace lfs::core::tensor_ops {
                 if (host_result) {
                     // Skip host free after ordered process teardown — CUDA/pinned
                     // may already be unusable and a second free is a double-free.
-                    if (!lfs::core::gpu_process_teardown_started()) {
+                    if (!geosun::splat::core::gpu_process_teardown_started()) {
                         const cudaError_t host_status = cudaFreeHost(host_result);
                         if (host_status != cudaSuccess) {
                             (void)cudaGetLastError();
@@ -3137,4 +3137,4 @@ namespace lfs::core::tensor_ops {
         return has_special_value_gpu(data, n, stream, false);
     }
 
-} // namespace lfs::core::tensor_ops
+} // namespace geosun::splat::core::tensor_ops

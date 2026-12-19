@@ -10,7 +10,7 @@
 #include <memory>
 #include <mutex>
 
-namespace lfs::core {
+namespace geosun::splat::core {
 
     // Device storage for a tensor that reserves more rows than it holds. The
     // whole capacity is a virtual reservation; physical memory is committed
@@ -60,4 +60,4 @@ namespace lfs::core {
         mutable std::mutex mutex_;
     };
 
-} // namespace lfs::core
+} // namespace geosun::splat::core

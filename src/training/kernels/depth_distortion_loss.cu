@@ -6,7 +6,7 @@
 
 #include "kernel_stream.hpp"
 
-namespace lfs::training::kernels {
+namespace geosun::splat::training::kernels {
     namespace {
         constexpr int kThreadsPerBlock = 256;
 
@@ -186,4 +186,4 @@ namespace lfs::training::kernels {
         LFS_CUDA_LAUNCH_CHECK(stream, "training.depth_distortion");
     }
 
-} // namespace lfs::training::kernels
+} // namespace geosun::splat::training::kernels

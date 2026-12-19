@@ -15,7 +15,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace lfs::training {
+namespace geosun::splat::training {
     namespace {
 
         using core::DataType;
@@ -657,4 +657,4 @@ namespace lfs::training {
         max_cos_inc_ = {};
     }
 
-} // namespace lfs::training
+} // namespace geosun::splat::training

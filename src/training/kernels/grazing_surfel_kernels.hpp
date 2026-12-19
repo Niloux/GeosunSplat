@@ -8,7 +8,7 @@
 #include <cstdint>
 #include <cuda_runtime.h>
 
-namespace lfs::training::kernels {
+namespace geosun::splat::training::kernels {
 
     inline constexpr uint64_t kEmptySurfelKey = ~uint64_t{0};
     inline constexpr int64_t kSurfelCoordBias = 1048576; // 1 << 20: covers +-1,048,575 voxels (~+-262 km at 0.25m)
@@ -153,4 +153,4 @@ namespace lfs::training::kernels {
         const GrazingSurfelRegParams& params,
         cudaStream_t stream = nullptr);
 
-} // namespace lfs::training::kernels
+} // namespace geosun::splat::training::kernels

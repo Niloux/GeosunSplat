@@ -4,7 +4,7 @@
 
 #include "app_context.hpp"
 
-namespace lfs::gui {
+namespace geosun::splat::gui {
 
     void GuiAppContext::openDataset(const std::filesystem::path& dir, const bool auto_load_config) {
         if (dir.empty())
@@ -82,4 +82,4 @@ namespace lfs::gui {
         export_toast_expire_sec = now_sec + 6.0;
     }
 
-} // namespace lfs::gui
+} // namespace geosun::splat::gui

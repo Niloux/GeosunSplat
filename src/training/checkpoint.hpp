@@ -26,7 +26,7 @@
 #include <string_view>
 #include <utility>
 
-namespace lfs::training {
+namespace geosun::splat::training {
 
     class IStrategy;
     class BilateralGrid;
@@ -41,21 +41,21 @@ namespace lfs::training {
 
     // Read appearance from an existing CKPT stream without restoring the model,
     // optimizer or live trainer. No checkpoint bytes are changed.
-    [[nodiscard]] lfs::Result<CheckpointAppearance> load_checkpoint_appearance(
+    [[nodiscard]] geosun::splat::Result<CheckpointAppearance> load_checkpoint_appearance(
         std::istream& source, std::uint64_t source_bytes);
 
     struct CheckpointStreamResult {
-        lfs::core::CheckpointHeader header;
+        geosun::splat::core::CheckpointHeader header;
         std::uint64_t bytes = 0;
     };
 
     // Serialize the exact LFKP stream to a seekable destination (.resume checkpoint).
-    [[nodiscard]] lfs::Result<CheckpointStreamResult>
+    [[nodiscard]] geosun::splat::Result<CheckpointStreamResult>
     serialize_checkpoint(
         std::ostream& destination,
         int iteration,
         const IStrategy& strategy,
-        const lfs::core::param::TrainingParameters& params,
+        const geosun::splat::core::param::TrainingParameters& params,
         const BilateralGrid* bilateral_grid,
         const PPISP* ppisp,
         const CalibrationCorrection* calibration_correction = nullptr,
@@ -65,25 +65,25 @@ namespace lfs::training {
 
     /// True when the checkpoint carries a calibration correction field. Moves the read position of `source`.
     [[nodiscard]] bool checkpoint_has_calibration_correction(
-        std::istream& source, std::uint64_t source_bytes, const lfs::core::CheckpointHeader& header);
+        std::istream& source, std::uint64_t source_bytes, const geosun::splat::core::CheckpointHeader& header);
 
     /// True when the checkpoint carries a learned skybox trailing block. Moves the read position of `source`.
     [[nodiscard]] bool checkpoint_has_skybox(
-        std::istream& source, std::uint64_t source_bytes, const lfs::core::CheckpointHeader& header);
+        std::istream& source, std::uint64_t source_bytes, const geosun::splat::core::CheckpointHeader& header);
 
     /// Reads the learned skybox coefficients from a checkpoint stream without loading the model or optimizer.
     /// Returns std::nullopt when the checkpoint has no skybox block or the block is damaged.
-    [[nodiscard]] std::optional<lfs::core::SkyboxSHSnapshot> load_checkpoint_skybox(
-        std::istream& source, std::uint64_t source_bytes, const lfs::core::CheckpointHeader& header);
+    [[nodiscard]] std::optional<geosun::splat::core::SkyboxSHSnapshot> load_checkpoint_skybox(
+        std::istream& source, std::uint64_t source_bytes, const geosun::splat::core::CheckpointHeader& header);
 
     /// Import a standalone legacy checkpoint.
     std::expected<int, std::string> load_checkpoint(
         const std::filesystem::path& path,
         IStrategy& strategy,
-        lfs::core::param::TrainingParameters& params,
+        geosun::splat::core::param::TrainingParameters& params,
         BilateralGrid* bilateral_grid,
         PPISP* ppisp,
-        lfs::core::SplatTensorAllocator tensor_allocator = {},
+        geosun::splat::core::SplatTensorAllocator tensor_allocator = {},
         CalibrationCorrection* calibration_correction = nullptr,
         BackgroundSH* skybox = nullptr,
         BilateralGrid* camera_light_grid = nullptr,
@@ -92,7 +92,7 @@ namespace lfs::training {
         std::filesystem::path{},
         std::declval<IStrategy&>(),
         std::declval<
-            lfs::core::param::TrainingParameters&>(),
+            geosun::splat::core::param::TrainingParameters&>(),
         nullptr, nullptr));
 
     /// Load a complete checkpoint from a bounded, seekable CKPT stream.
@@ -107,15 +107,15 @@ namespace lfs::training {
         std::istream& source,
         std::uint64_t source_bytes,
         IStrategy& strategy,
-        lfs::core::param::TrainingParameters& params,
+        geosun::splat::core::param::TrainingParameters& params,
         BilateralGrid* bilateral_grid,
         PPISP* ppisp,
-        lfs::core::SplatTensorAllocator tensor_allocator = {},
+        geosun::splat::core::SplatTensorAllocator tensor_allocator = {},
         std::string_view source_name = "embedded CKPT",
-        lfs::core::SplatData* preloaded_model = nullptr,
+        geosun::splat::core::SplatData* preloaded_model = nullptr,
         CalibrationCorrection* calibration_correction = nullptr,
         BackgroundSH* skybox = nullptr,
         BilateralGrid* camera_light_grid = nullptr,
         CameraVeilingGlare* camera_veiling_glare = nullptr);
 
-} // namespace lfs::training
+} // namespace geosun::splat::training

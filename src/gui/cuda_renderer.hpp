@@ -20,12 +20,12 @@
 #include <cstdint>
 #include <string>
 
-namespace lfs::training {
+namespace geosun::splat::training {
     class Trainer;
     struct LasPriorSidecar;
 }
 
-namespace lfs::gui {
+namespace geosun::splat::gui {
 
     class NavCamera;
     struct CameraEntry;
@@ -107,18 +107,18 @@ namespace lfs::gui {
         bool captured_invert_masks = false;
         float captured_mask_threshold = 0.5f;
 
-        lfs::core::Tensor gt_chw_cuda;
-        lfs::core::Tensor gt_depth_hw_cuda;
-        lfs::core::Tensor gt_normal_chw_cuda;
-        lfs::core::Tensor gt_warped_chw_cuda;
-        lfs::core::Tensor mask_warped_hw_cuda;
-        lfs::core::Tensor gt_depth_warped_hw_cuda;
-        lfs::core::Tensor gt_normal_warped_chw_cuda;
-        lfs::core::Tensor render_chw_cuda;
-        lfs::core::Tensor mask_hw_cuda;
-        lfs::core::Tensor depth_hw_cuda;
-        lfs::core::Tensor normal_chw_cuda;
-        lfs::core::Tensor alpha_hw_cuda;
+        geosun::splat::core::Tensor gt_chw_cuda;
+        geosun::splat::core::Tensor gt_depth_hw_cuda;
+        geosun::splat::core::Tensor gt_normal_chw_cuda;
+        geosun::splat::core::Tensor gt_warped_chw_cuda;
+        geosun::splat::core::Tensor mask_warped_hw_cuda;
+        geosun::splat::core::Tensor gt_depth_warped_hw_cuda;
+        geosun::splat::core::Tensor gt_normal_warped_chw_cuda;
+        geosun::splat::core::Tensor render_chw_cuda;
+        geosun::splat::core::Tensor mask_hw_cuda;
+        geosun::splat::core::Tensor depth_hw_cuda;
+        geosun::splat::core::Tensor normal_chw_cuda;
+        geosun::splat::core::Tensor alpha_hw_cuda;
 
         void reset() {
             tex_gt.reset();
@@ -128,18 +128,18 @@ namespace lfs::gui {
             tex_depth.reset();
             tex_normal.reset();
             tex_error.reset();
-            gt_chw_cuda = lfs::core::Tensor();
-            gt_depth_hw_cuda = lfs::core::Tensor();
-            gt_normal_chw_cuda = lfs::core::Tensor();
-            gt_warped_chw_cuda = lfs::core::Tensor();
-            mask_warped_hw_cuda = lfs::core::Tensor();
-            gt_depth_warped_hw_cuda = lfs::core::Tensor();
-            gt_normal_warped_chw_cuda = lfs::core::Tensor();
-            render_chw_cuda = lfs::core::Tensor();
-            mask_hw_cuda = lfs::core::Tensor();
-            depth_hw_cuda = lfs::core::Tensor();
-            normal_chw_cuda = lfs::core::Tensor();
-            alpha_hw_cuda = lfs::core::Tensor();
+            gt_chw_cuda = geosun::splat::core::Tensor();
+            gt_depth_hw_cuda = geosun::splat::core::Tensor();
+            gt_normal_chw_cuda = geosun::splat::core::Tensor();
+            gt_warped_chw_cuda = geosun::splat::core::Tensor();
+            mask_warped_hw_cuda = geosun::splat::core::Tensor();
+            gt_depth_warped_hw_cuda = geosun::splat::core::Tensor();
+            gt_normal_warped_chw_cuda = geosun::splat::core::Tensor();
+            render_chw_cuda = geosun::splat::core::Tensor();
+            mask_hw_cuda = geosun::splat::core::Tensor();
+            depth_hw_cuda = geosun::splat::core::Tensor();
+            normal_chw_cuda = geosun::splat::core::Tensor();
+            alpha_hw_cuda = geosun::splat::core::Tensor();
             valid = false;
             has_render = false;
             has_gt_depth = false;
@@ -183,7 +183,7 @@ namespace lfs::gui {
         bool renderTrainer(
             ID3D11Device* d3d_device,
             CudaD3D11Texture& target,
-            lfs::training::Trainer& trainer,
+            geosun::splat::training::Trainer& trainer,
             const NavCamera& nav,
             const CameraEntry* locked_cam,
             int width,
@@ -195,7 +195,7 @@ namespace lfs::gui {
         bool renderStandaloneSplat(
             ID3D11Device* d3d_device,
             CudaD3D11Texture& target,
-            lfs::core::SplatData& splat,
+            geosun::splat::core::SplatData& splat,
             const NavCamera& nav,
             const CameraEntry* locked_cam,
             int width,
@@ -207,7 +207,7 @@ namespace lfs::gui {
         bool renderPointCloud(
             ID3D11Device* d3d_device,
             CudaD3D11Texture& target,
-            const lfs::core::PointCloud& pc,
+            const geosun::splat::core::PointCloud& pc,
             const NavCamera& nav,
             int width,
             int height,
@@ -220,12 +220,12 @@ namespace lfs::gui {
         bool renderCameraCompare(
             ID3D11Device* d3d_device,
             CompareCapture& out,
-            lfs::core::Camera& gt_cam,
-            lfs::training::Trainer* trainer,
-            lfs::core::SplatData* standalone_splat,
-            const lfs::core::param::DatasetConfig& ds,
-            const lfs::core::param::OptimizationParameters& opt,
-            const lfs::training::LasPriorSidecar* prior_sidecar,
+            geosun::splat::core::Camera& gt_cam,
+            geosun::splat::training::Trainer* trainer,
+            geosun::splat::core::SplatData* standalone_splat,
+            const geosun::splat::core::param::DatasetConfig& ds,
+            const geosun::splat::core::param::OptimizationParameters& opt,
+            const geosun::splat::training::LasPriorSidecar* prior_sidecar,
             const RenderSettings& settings,
             float error_gain,
             int mask_show_mode,
@@ -259,8 +259,8 @@ namespace lfs::gui {
         bool renderSplatInternal(
             ID3D11Device* d3d_device,
             CudaD3D11Texture& target,
-            lfs::core::SplatData& model,
-            const lfs::training::Trainer* trainer,
+            geosun::splat::core::SplatData& model,
+            const geosun::splat::training::Trainer* trainer,
             const NavCamera& nav,
             const CameraEntry* locked_cam,
             int width,
@@ -268,7 +268,7 @@ namespace lfs::gui {
             const RenderSettings& settings,
             std::string& error_out);
 
-        lfs::core::Camera buildCamera(
+        geosun::splat::core::Camera buildCamera(
             const NavCamera& nav,
             const CameraEntry* locked_cam,
             int width,
@@ -276,10 +276,10 @@ namespace lfs::gui {
             const RenderSettings& settings) const;
 
         bool ensurePointCloudZBuffer(size_t hw);
-        bool ensurePointCloudCache(const lfs::core::PointCloud& pc, size_t hw);
+        bool ensurePointCloudCache(const geosun::splat::core::PointCloud& pc, size_t hw);
         bool renderSplatPointCloudInternal(
             CudaD3D11Texture& target,
-            const lfs::core::SplatData& model,
+            const geosun::splat::core::SplatData& model,
             const NavCamera& nav,
             const CameraEntry* locked_cam,
             int width,
@@ -288,19 +288,19 @@ namespace lfs::gui {
             std::string& error_out);
 
         cudaStream_t viewer_stream_ = nullptr;
-        lfs::core::Tensor bg_color_;
-        lfs::core::Tensor bg_image_;
-        lfs::training::BackgroundSH::SkyboxSnapshotGpuCache skybox_cache_;
+        geosun::splat::core::Tensor bg_color_;
+        geosun::splat::core::Tensor bg_image_;
+        geosun::splat::training::BackgroundSH::SkyboxSnapshotGpuCache skybox_cache_;
         std::array<float, 3> cached_bg_rgb_{-1.0f, -1.0f, -1.0f};
 
         unsigned long long* d_pc_zbuffer_ = nullptr;
         size_t pc_zbuffer_pixels_ = 0;
 
         // Cached GPU copy of point cloud for fast viewport orbit without repeated H2D copies.
-        const lfs::core::PointCloud* cached_pc_ptr_ = nullptr;
+        const geosun::splat::core::PointCloud* cached_pc_ptr_ = nullptr;
         int64_t cached_pc_size_ = 0;
-        lfs::core::Tensor cached_pc_means_cuda_;
-        lfs::core::Tensor cached_pc_colors_cuda_;
+        geosun::splat::core::Tensor cached_pc_means_cuda_;
+        geosun::splat::core::Tensor cached_pc_colors_cuda_;
     };
 
-} // namespace lfs::gui
+} // namespace geosun::splat::gui

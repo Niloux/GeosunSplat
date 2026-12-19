@@ -12,7 +12,7 @@
 #include <ostream>
 #include <vector>
 
-namespace lfs::training {
+namespace geosun::splat::training {
 
     enum class BilateralGridParameterization {
         Affine = 0,
@@ -56,27 +56,27 @@ namespace lfs::training {
                           BilateralGridParameterization::Affine);
 
         /// Forward pass: apply color correction
-        lfs::core::Tensor apply(const lfs::core::Tensor& rgb, int image_idx,
-                                const lfs::core::Tensor& guidance = {});
+        geosun::splat::core::Tensor apply(const geosun::splat::core::Tensor& rgb, int image_idx,
+                                const geosun::splat::core::Tensor& guidance = {});
         /// Forward pass that overwrites the contiguous rgb with its corrected colors.
-        void apply_in_place(lfs::core::Tensor& rgb, int image_idx,
-                            const lfs::core::Tensor& guidance = {});
+        void apply_in_place(geosun::splat::core::Tensor& rgb, int image_idx,
+                            const geosun::splat::core::Tensor& guidance = {});
 
         /// Backward pass: accumulate gradients (call optimizer_step after all backward calls)
-        lfs::core::Tensor backward(const lfs::core::Tensor& rgb,
-                                   const lfs::core::Tensor& grad_output,
+        geosun::splat::core::Tensor backward(const geosun::splat::core::Tensor& rgb,
+                                   const geosun::splat::core::Tensor& grad_output,
                                    int image_idx,
-                                   const lfs::core::Tensor& guidance = {});
+                                   const geosun::splat::core::Tensor& guidance = {});
         /// Backward pass that overwrites the contiguous grad with the gradient with respect to rgb.
-        void backward_in_place(const lfs::core::Tensor& rgb, lfs::core::Tensor& grad, int image_idx,
-                               const lfs::core::Tensor& guidance = {});
+        void backward_in_place(const geosun::splat::core::Tensor& rgb, geosun::splat::core::Tensor& grad, int image_idx,
+                               const geosun::splat::core::Tensor& guidance = {});
         /// Backward pass computing only dL/drgb without accumulating into slice_grad_.
-        void backward_rgb_only_in_place(const lfs::core::Tensor& rgb, lfs::core::Tensor& grad, int image_idx,
-                                        const lfs::core::Tensor& guidance = {});
+        void backward_rgb_only_in_place(const geosun::splat::core::Tensor& rgb, geosun::splat::core::Tensor& grad, int image_idx,
+                                        const geosun::splat::core::Tensor& guidance = {});
 
         /// Compute TV loss for regularization (returns GPU tensor for async accumulation)
-        lfs::core::Tensor tv_loss_gpu();
-        lfs::core::Tensor tv_loss_gpu(int image_idx);
+        geosun::splat::core::Tensor tv_loss_gpu();
+        geosun::splat::core::Tensor tv_loss_gpu(int image_idx);
 
         /// Accumulate TV loss gradients into the current image slice (+=).
         void tv_backward(float tv_weight);
@@ -117,12 +117,12 @@ namespace lfs::training {
         const Config& get_config() const { return config_; }
         /// Host-resident grids [N, C, L, H, W]. The mutable overload drops the device
         /// copies so edits through the returned tensor are seen by the next apply.
-        lfs::core::Tensor& grids();
-        const lfs::core::Tensor& grids() const;
-        lfs::core::Tensor& grad_slice() { return slice_grad_; }
-        const lfs::core::Tensor& grad_slice() const { return slice_grad_; }
-        const lfs::core::Tensor& shared_offset() const { return shared_offset_; }
-        const lfs::core::Tensor& channel_sum() const { return channel_sum_; }
+        geosun::splat::core::Tensor& grids();
+        const geosun::splat::core::Tensor& grids() const;
+        geosun::splat::core::Tensor& grad_slice() { return slice_grad_; }
+        const geosun::splat::core::Tensor& grad_slice() const { return slice_grad_; }
+        const geosun::splat::core::Tensor& shared_offset() const { return shared_offset_; }
+        const geosun::splat::core::Tensor& channel_sum() const { return channel_sum_; }
 
         // Serialization
         void serialize(std::ostream& os) const;
@@ -130,13 +130,13 @@ namespace lfs::training {
         void adopt_checkpoint_state(BilateralGrid& loaded);
 
     private:
-        void apply_into(const lfs::core::Tensor& rgb, lfs::core::Tensor& output, int image_idx,
-                        const lfs::core::Tensor& guidance);
-        void backward_into(const lfs::core::Tensor& rgb,
-                           const lfs::core::Tensor& grad_output,
-                           lfs::core::Tensor& grad_rgb,
+        void apply_into(const geosun::splat::core::Tensor& rgb, geosun::splat::core::Tensor& output, int image_idx,
+                        const geosun::splat::core::Tensor& guidance);
+        void backward_into(const geosun::splat::core::Tensor& rgb,
+                           const geosun::splat::core::Tensor& grad_output,
+                           geosun::splat::core::Tensor& grad_rgb,
                            int image_idx,
-                           const lfs::core::Tensor& guidance,
+                           const geosun::splat::core::Tensor& guidance,
                            bool accumulate_grid_grad = true);
         void compute_bias_corrections(float& bc1_rcp, float& bc2_sqrt_rcp) const {
             const double bc1 = 1.0 - std::pow(config_.beta1, step_ + 1);
@@ -147,19 +147,19 @@ namespace lfs::training {
 
         void rebuild_identity_mean();
         void rebuild_projection_state();
-        void set_projection_state(const lfs::core::Tensor& mean);
+        void set_projection_state(const geosun::splat::core::Tensor& mean);
         [[nodiscard]] size_t slice_elements() const;
         void allocate_resident_slots();
         // Device slot holding image_idx, uploading its grid and Adam moments on a miss.
         [[nodiscard]] int resident_slot(int image_idx);
-        [[nodiscard]] float* device_slice(lfs::core::Tensor& resident, int slot) const;
+        [[nodiscard]] float* device_slice(geosun::splat::core::Tensor& resident, int slot) const;
         void write_back(int slot) const;
         // Makes the host tensors current (waits for pending write-backs).
         void flush_resident() const;
         // Forgets device copies after the host tensors were changed directly.
         void drop_resident();
-        lfs::core::Tensor channel_mean_of_image(int image_idx);
-        void project_image_with_old_mean(int image_idx, const lfs::core::Tensor& mean_old);
+        geosun::splat::core::Tensor channel_mean_of_image(int image_idx);
+        void project_image_with_old_mean(int image_idx, const geosun::splat::core::Tensor& mean_old);
 
         // Per-image grids and Adam moments [N, C, L, H, W] live in pinned host
         // memory; a VRAM-budgeted LRU pool caches slices on the device so
@@ -171,12 +171,12 @@ namespace lfs::training {
             bool dirty = false;
             uint64_t last_use = 0;
         };
-        lfs::core::Tensor grids_;
-        lfs::core::Tensor exp_avg_;
-        lfs::core::Tensor exp_avg_sq_;
-        lfs::core::Tensor resident_grids_; // [resident_slot_count_, C, L, H, W]
-        lfs::core::Tensor resident_exp_avg_;
-        lfs::core::Tensor resident_exp_avg_sq_;
+        geosun::splat::core::Tensor grids_;
+        geosun::splat::core::Tensor exp_avg_;
+        geosun::splat::core::Tensor exp_avg_sq_;
+        geosun::splat::core::Tensor resident_grids_; // [resident_slot_count_, C, L, H, W]
+        geosun::splat::core::Tensor resident_exp_avg_;
+        geosun::splat::core::Tensor resident_exp_avg_sq_;
         int resident_slot_count_ = 0;
         mutable std::vector<ResidentSlot> slots_;
         mutable std::vector<int> image_to_slot_;
@@ -184,12 +184,12 @@ namespace lfs::training {
         uint64_t slot_clock_ = 0;
         // Stream of the latest slice copy; the legacy default stream is a null handle.
         mutable std::optional<cudaStream_t> copy_stream_;
-        lfs::core::Tensor slice_grad_; // [C, L, H, W]
-        lfs::core::Tensor tv_temp_buffer_;
-        lfs::core::Tensor tv_loss_scalar_; // persistent [1], reused by tv_loss_gpu
-        lfs::core::Tensor identity_mean_;  // [C]
-        lfs::core::Tensor shared_offset_;  // [C]
-        lfs::core::Tensor channel_sum_;    // [C]
+        geosun::splat::core::Tensor slice_grad_; // [C, L, H, W]
+        geosun::splat::core::Tensor tv_temp_buffer_;
+        geosun::splat::core::Tensor tv_loss_scalar_; // persistent [1], reused by tv_loss_gpu
+        geosun::splat::core::Tensor identity_mean_;  // [C]
+        geosun::splat::core::Tensor shared_offset_;  // [C]
+        geosun::splat::core::Tensor channel_sum_;    // [C]
 
         Config config_;
         int64_t step_ = 0;
@@ -206,4 +206,4 @@ namespace lfs::training {
         BilateralGridParameterization parameterization_ = BilateralGridParameterization::Affine;
     };
 
-} // namespace lfs::training
+} // namespace geosun::splat::training

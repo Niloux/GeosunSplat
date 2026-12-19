@@ -12,7 +12,7 @@
 // API in core/error.hpp. Do not add strings, containers, or any type that
 // owns memory to this file.
 
-namespace lfs {
+namespace geosun::splat {
 
     // Stable, cross-module failure category. Meanings must survive GUI,
     // Python, MCP, TCP, and log translation. Do not encode every native
@@ -93,4 +93,4 @@ namespace lfs {
         return "Unknown";
     }
 
-} // namespace lfs
+} // namespace geosun::splat

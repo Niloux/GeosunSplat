@@ -22,7 +22,7 @@
 #include <utility>
 #include <vector>
 
-namespace lfs::core {
+namespace geosun::splat::core {
 
     LFS_CORE_API std::tuple<int, int, int>
     get_image_info(std::filesystem::path p);
@@ -133,10 +133,10 @@ namespace lfs::core {
     LFS_CORE_API std::vector<NormalPriorSample> sample_normal_prior_pixels(
         const std::filesystem::path& p, size_t max_samples);
 
-} // namespace lfs::core
+} // namespace geosun::splat::core
 
 // Batch image saving functionality
-namespace lfs::core::image_io {
+namespace geosun::splat::core::image_io {
 
     class LFS_CORE_API BatchImageSaver {
     public:
@@ -152,12 +152,12 @@ namespace lfs::core::image_io {
         BatchImageSaver& operator=(BatchImageSaver&&) = delete;
 
         // Queue image for asynchronous saving
-        void queue_save(const std::filesystem::path& path, lfs::core::Tensor image,
+        void queue_save(const std::filesystem::path& path, geosun::splat::core::Tensor image,
                         const std::optional<std::string>& metadata_comment = {});
 
         // Queue multiple images for side-by-side saving
         void queue_save_multiple(const std::filesystem::path& path,
-                                 const std::vector<lfs::core::Tensor>& images,
+                                 const std::vector<geosun::splat::core::Tensor>& images,
                                  bool horizontal = true,
                                  int separator_width = 2,
                                  const std::optional<std::string>& metadata_comment = {});
@@ -181,7 +181,7 @@ namespace lfs::core::image_io {
 
         struct SaveTask {
             std::filesystem::path path;
-            std::vector<lfs::core::Tensor> images;
+            std::vector<geosun::splat::core::Tensor> images;
             bool horizontal = true;
             int separator_width = 2;
             std::optional<std::string> metadata_comment;
@@ -205,13 +205,13 @@ namespace lfs::core::image_io {
     };
 
     // Convenience functions that use the singleton
-    inline void save_image_async(const std::filesystem::path& path, lfs::core::Tensor image,
+    inline void save_image_async(const std::filesystem::path& path, geosun::splat::core::Tensor image,
                                  const std::optional<std::string>& metadata_comment = {}) {
         BatchImageSaver::instance().queue_save(path, image, metadata_comment);
     }
 
     inline void save_images_async(const std::filesystem::path& path,
-                                  const std::vector<lfs::core::Tensor>& images,
+                                  const std::vector<geosun::splat::core::Tensor>& images,
                                   bool horizontal = true,
                                   int separator_width = 2,
                                   const std::optional<std::string>& metadata_comment = {}) {
@@ -223,4 +223,4 @@ namespace lfs::core::image_io {
         BatchImageSaver::wait_all_if_initialized();
     }
 
-} // namespace lfs::core::image_io
+} // namespace geosun::splat::core::image_io

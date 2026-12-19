@@ -12,7 +12,7 @@
 #include <cstdint>
 #include <iosfwd>
 
-namespace lfs::core {
+namespace geosun::splat::core {
 
     enum class TensorPayloadEncoding : std::uint8_t {
         NativeContiguous = 0,
@@ -73,4 +73,4 @@ namespace lfs::core {
         const TensorSerializationDescriptor& descriptor,
         const Tensor* auxiliary_source = nullptr);
 
-} // namespace lfs::core
+} // namespace geosun::splat::core

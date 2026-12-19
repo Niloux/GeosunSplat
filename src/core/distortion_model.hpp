@@ -14,7 +14,7 @@
 #endif
 
 // Forward lens models shared by geometry, undistortion and mesh evaluation.
-namespace lfs::core::detail {
+namespace geosun::splat::core::detail {
 
     // COLMAP sensor/models.h (BSD-3 licensed formulas)
     template <typename Scalar>
@@ -171,9 +171,9 @@ namespace lfs::core::detail {
         }
     }
 
-} // namespace lfs::core::detail
+} // namespace geosun::splat::core::detail
 
-namespace lfs::core {
+namespace geosun::splat::core {
 
     // The angle off the axis at which the radial polynomial of a fisheye, theta (1 + k1 theta^2 + k2 theta^4 +
     // k3 theta^6 + k4 theta^8), stops increasing, or pi if it increases all the way: beyond it the lens folds rays
@@ -200,6 +200,6 @@ namespace lfs::core {
         return pi;
     }
 
-} // namespace lfs::core
+} // namespace geosun::splat::core
 
 #undef LFS_DISTORTION_HD

@@ -16,12 +16,12 @@
 #include <unordered_map>
 #include <vector>
 
-namespace lfs::core {
+namespace geosun::splat::core {
     class Tensor;
     struct UndistortParams;
-} // namespace lfs::core
+} // namespace geosun::splat::core
 
-namespace lfs::io {
+namespace geosun::splat::io {
     struct MaskedImageFill;
 
     // Memory info
@@ -42,7 +42,7 @@ namespace lfs::io {
         int resize_factor = 1;
         int max_width = 0;
         void* cuda_stream = nullptr;
-        const lfs::core::UndistortParams* undistort = nullptr;
+        const geosun::splat::core::UndistortParams* undistort = nullptr;
         bool output_uint8 = false;
         bool skip_blob_cache = false;
         // Keeps 16-bit samples for this request even when the loader decodes 8-bit by default.
@@ -52,7 +52,7 @@ namespace lfs::io {
         bool mask_grayscale = false;
         bool mask_nearest = false;
         // Applied by the pipelined loader after resize and undistortion, before caching.
-        lfs::core::SharpenParams sharpen;
+        geosun::splat::core::SharpenParams sharpen;
         // Cold staging only; never stored in queued requests or cache entries.
         const MaskedImageFill* masked_fill = nullptr;
     };
@@ -60,27 +60,27 @@ namespace lfs::io {
     // CPU decode at native resolution, then the same GPU Lanczos downscale the GPU JPEG
     // path uses. Returns [3, H, W] in the requested dtype; decode_16bit keeps 16-bit samples
     // until the GPU conversion.
-    LFS_IO_API lfs::core::Tensor load_rgb_image_cpu_decoded(
+    LFS_IO_API geosun::splat::core::Tensor load_rgb_image_cpu_decoded(
         const std::filesystem::path& path, const LoadParams& params, bool decode_16bit = false);
     // Standard mask luminance uses bytes; TIFF keeps source precision until the
     // same downstream byte-grid step used by Camera and the training pipeline.
     // Returns Float32 [1,H,W].
-    LFS_IO_API lfs::core::Tensor load_mask_image_cpu_decoded(
+    LFS_IO_API geosun::splat::core::Tensor load_mask_image_cpu_decoded(
         const std::filesystem::path& path, const LoadParams& params);
     // The upload and resize half of load_rgb_image_cpu_decoded, for RGB pixels already decoded on the host by
-    // lfs::core::load_image (8-bit) or lfs::core::load_image_u16 (16-bit).
-    LFS_IO_API lfs::core::Tensor upload_rgb_image(const unsigned char* data, int width, int height, int channels,
+    // geosun::splat::core::load_image (8-bit) or geosun::splat::core::load_image_u16 (16-bit).
+    LFS_IO_API geosun::splat::core::Tensor upload_rgb_image(const unsigned char* data, int width, int height, int channels,
                                                   const LoadParams& params);
-    LFS_IO_API lfs::core::Tensor upload_rgb_image(const std::uint16_t* data, int width, int height, int channels,
+    LFS_IO_API geosun::splat::core::Tensor upload_rgb_image(const std::uint16_t* data, int width, int height, int channels,
                                                   const LoadParams& params);
     // Same for RGBA sources; returns float32 [4, H, W] with alpha in [0, 1].
-    LFS_IO_API lfs::core::Tensor load_rgba_image_cpu_decoded(
+    LFS_IO_API geosun::splat::core::Tensor load_rgba_image_cpu_decoded(
         const std::filesystem::path& path, int resize_factor, int max_width, void* cuda_stream = nullptr,
         bool decode_16bit = false, bool exact_mask_alpha = false, const MaskedImageFill* masked_fill = nullptr,
         bool nearest_alpha = false);
 
     struct CachedImageData {
-        std::shared_ptr<lfs::core::Tensor> tensor;
+        std::shared_ptr<geosun::splat::core::Tensor> tensor;
         int width = 0;
         int height = 0;
         int channels = 0;
@@ -112,7 +112,7 @@ namespace lfs::io {
         static CacheLoader& getInstance();
         static bool hasInstance() { return instance_ != nullptr; }
 
-        [[nodiscard]] lfs::core::Tensor load_cached_image(const std::filesystem::path& path, const LoadParams& params);
+        [[nodiscard]] geosun::splat::core::Tensor load_cached_image(const std::filesystem::path& path, const LoadParams& params);
 
         void reset_cache();
         void clear_cpu_cache();
@@ -126,8 +126,8 @@ namespace lfs::io {
     private:
         explicit CacheLoader(bool use_cpu_memory);
 
-        [[nodiscard]] lfs::core::Tensor load_cached_image_from_cpu(const std::filesystem::path& path, const LoadParams& params);
-        [[nodiscard]] lfs::core::Tensor load_jpeg_with_hardware_decode(const std::filesystem::path& path, const LoadParams& params);
+        [[nodiscard]] geosun::splat::core::Tensor load_cached_image_from_cpu(const std::filesystem::path& path, const LoadParams& params);
+        [[nodiscard]] geosun::splat::core::Tensor load_jpeg_with_hardware_decode(const std::filesystem::path& path, const LoadParams& params);
 
         [[nodiscard]] std::string generate_cache_key(
             const std::filesystem::path& path,
@@ -175,4 +175,4 @@ namespace lfs::io {
         std::mutex jpeg_decoder_mutex_;
     };
 
-} // namespace lfs::io
+} // namespace geosun::splat::io

@@ -9,7 +9,7 @@
 #include <cuda_runtime.h>
 #include <memory>
 
-namespace lfs::core {
+namespace geosun::splat::core {
 
     // RAII wrapper for short-lived CUDA device temps (shape/stride metadata,
     // small op scratch). Routes through CudaMemoryPool so classic-heap
@@ -127,4 +127,4 @@ namespace lfs::core {
         return ((args.valid()) && ...);
     }
 
-} // namespace lfs::core
+} // namespace geosun::splat::core

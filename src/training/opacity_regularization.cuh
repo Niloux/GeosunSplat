@@ -6,7 +6,7 @@
 
 #include <cuda_runtime.h>
 
-namespace lfs::training {
+namespace geosun::splat::training {
 
     // The per-view blend weight has already been divided by the image area.
     // This term adds a gradient directly to the unactivated opacity.
@@ -19,4 +19,4 @@ namespace lfs::training {
         return weight * visible_area * area_boost * blend_weight * (transparency * transparency) * (1.0f - opacity);
     }
 
-} // namespace lfs::training
+} // namespace geosun::splat::training

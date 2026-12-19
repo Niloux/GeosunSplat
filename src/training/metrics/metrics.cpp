@@ -52,7 +52,7 @@
 
 #include <cuda_runtime.h>
 
-namespace lfs::training {
+namespace geosun::splat::training {
 
     namespace {
         // LPIPS tiles exactly, so the budget only trades speed for memory: 384 MiB evaluates 10 MP views at
@@ -66,7 +66,7 @@ namespace lfs::training {
             int w;
         };
 
-        TensorLayoutInfo get_layout_info(const lfs::core::Tensor& t, const char* name) {
+        TensorLayoutInfo get_layout_info(const geosun::splat::core::Tensor& t, const char* name) {
             if (t.ndim() == 3) {
                 return {
                     .n = 1,
@@ -85,7 +85,7 @@ namespace lfs::training {
             throw std::runtime_error(std::string(name) + ": expected tensor rank 3 or 4");
         }
 
-        float get_non_empty_mask_sum_or_throw(const lfs::core::Tensor& mask, const char* name) {
+        float get_non_empty_mask_sum_or_throw(const geosun::splat::core::Tensor& mask, const char* name) {
             const float mask_sum = mask.sum().item<float>();
             if (!std::isfinite(mask_sum) || mask_sum <= 0.0f) {
                 throw std::runtime_error(std::string(name) + ": mask is empty or invalid");
@@ -93,7 +93,7 @@ namespace lfs::training {
             return mask_sum;
         }
 
-        void validate_mask_shape_or_throw(const lfs::core::Tensor& mask,
+        void validate_mask_shape_or_throw(const geosun::splat::core::Tensor& mask,
                                           const TensorLayoutInfo& layout,
                                           const char* name) {
             if (mask.ndim() != 2) {
@@ -107,7 +107,7 @@ namespace lfs::training {
                     std::string(name) + ": mask shape does not match image shape");
             }
         }
-        lfs::core::Tensor expand_mask(const lfs::core::Tensor& mask,
+        geosun::splat::core::Tensor expand_mask(const geosun::splat::core::Tensor& mask,
                                       const TensorLayoutInfo& layout,
                                       int target_ndim) {
             assert(mask.ndim() == 2);
@@ -118,9 +118,9 @@ namespace lfs::training {
             return mask.unsqueeze(0).unsqueeze(0).expand({layout.n, layout.c, layout.h, layout.w});
         }
 
-        lfs::core::Tensor image_as_float01(const lfs::core::Tensor& image) {
-            return image.dtype() == lfs::core::DataType::UInt8
-                       ? image.to(lfs::core::DataType::Float32) / 255.0f
+        geosun::splat::core::Tensor image_as_float01(const geosun::splat::core::Tensor& image) {
+            return image.dtype() == geosun::splat::core::DataType::UInt8
+                       ? image.to(geosun::splat::core::DataType::Float32) / 255.0f
                        : image;
         }
 
@@ -129,13 +129,13 @@ namespace lfs::training {
             std::vector<std::string> stems;
             stems.reserve(dataset.size());
             for (size_t i = 0; i < dataset.size(); ++i) {
-                stems.push_back(lfs::core::path_to_utf8(
-                    lfs::core::utf8_to_path(dataset.get_camera(i)->image_name()).stem()));
+                stems.push_back(geosun::splat::core::path_to_utf8(
+                    geosun::splat::core::utf8_to_path(dataset.get_camera(i)->image_name()).stem()));
             }
             // Preserve original stems even if a generated suffix would match a later image.
-            const bool case_sensitive = lfs::core::detail::artifact_directory_case_sensitive(directory);
+            const bool case_sensitive = geosun::splat::core::detail::artifact_directory_case_sensitive(directory);
             const auto key = [case_sensitive](const std::string& stem) {
-                return lfs::core::detail::artifact_filename_key(lfs::core::utf8_to_path(stem + ".png"), case_sensitive);
+                return geosun::splat::core::detail::artifact_filename_key(geosun::splat::core::utf8_to_path(stem + ".png"), case_sensitive);
             };
             std::unordered_set<std::filesystem::path> original;
             for (const auto& stem : stems)
@@ -153,14 +153,14 @@ namespace lfs::training {
             return stems;
         }
 
-        lfs::core::Tensor mask_as_float01(const lfs::core::Tensor& mask) {
-            return (mask.dtype() == lfs::core::DataType::UInt8 || mask.dtype() == lfs::core::DataType::Bool)
-                       ? mask.to(lfs::core::DataType::Float32)
+        geosun::splat::core::Tensor mask_as_float01(const geosun::splat::core::Tensor& mask) {
+            return (mask.dtype() == geosun::splat::core::DataType::UInt8 || mask.dtype() == geosun::splat::core::DataType::Bool)
+                       ? mask.to(geosun::splat::core::DataType::Float32)
                        : mask;
         }
 
-        lfs::core::Tensor mask_image(const lfs::core::Tensor& image,
-                                     const lfs::core::Tensor& mask) {
+        geosun::splat::core::Tensor mask_image(const geosun::splat::core::Tensor& image,
+                                     const geosun::splat::core::Tensor& mask) {
             if (!mask.is_valid())
                 return image;
             const auto mask_f = mask_as_float01(mask);
@@ -174,7 +174,7 @@ namespace lfs::training {
         }
 
         struct RestoreCameraImageDimensions {
-            lfs::core::Camera& camera;
+            geosun::splat::core::Camera& camera;
             int width;
             int height;
             bool size_loaded;
@@ -194,15 +194,15 @@ namespace lfs::training {
             }
         };
 
-        bool score_distorted_grid(const lfs::core::Camera& camera,
-                                  const lfs::core::param::TrainingParameters& params) {
-            return params.optimization.eval_space == lfs::core::param::EvalSpace::Distorted &&
+        bool score_distorted_grid(const geosun::splat::core::Camera& camera,
+                                  const geosun::splat::core::param::TrainingParameters& params) {
+            return params.optimization.eval_space == geosun::splat::core::param::EvalSpace::Distorted &&
                    !is_view(camera.undistort_params());
         }
 
-        lfs::io::LoadParams evaluation_load_params(const lfs::core::Camera& camera,
-                                                   const lfs::core::param::TrainingParameters& params) {
-            lfs::io::LoadParams load_params;
+        geosun::splat::io::LoadParams evaluation_load_params(const geosun::splat::core::Camera& camera,
+                                                   const geosun::splat::core::param::TrainingParameters& params) {
+            geosun::splat::io::LoadParams load_params;
             load_params.resize_factor = params.dataset.resize_factor;
             load_params.max_width = params.dataset.max_width;
             // Only an 8-bit reference evaluated on the 8-bit grid loads as bytes. Other references are decoded at the
@@ -210,19 +210,19 @@ namespace lfs::training {
             // and alike.
             const bool exact_uint8 =
                 evaluation_bit_depth(camera.image_path(), params.optimization.eval_bit_depth) == 8 &&
-                evaluation_bit_depth(camera.image_path(), lfs::core::param::EvalBitDepth::Auto) == 8;
+                evaluation_bit_depth(camera.image_path(), geosun::splat::core::param::EvalBitDepth::Auto) == 8;
             load_params.output_uint8 = exact_uint8;
             load_params.decode_16bit = !exact_uint8;
             load_params.decode_float = !exact_uint8;
             load_params.skip_blob_cache = true;
-            load_params.cuda_stream = lfs::core::getCurrentCUDAStream();
+            load_params.cuda_stream = geosun::splat::core::getCurrentCUDAStream();
             return load_params;
         }
     } // namespace
 
-    std::unique_ptr<lfs::io::PipelinedImageLoader> make_eval_image_loader(
-        const lfs::core::param::TrainingParameters& params) {
-        lfs::io::PipelinedLoaderConfig config;
+    std::unique_ptr<geosun::splat::io::PipelinedImageLoader> make_eval_image_loader(
+        const geosun::splat::core::param::TrainingParameters& params) {
+        geosun::splat::io::PipelinedLoaderConfig config;
         config.jpeg_batch_size = 1;
         config.prefetch_count = 1;
         config.output_queue_size = 1;
@@ -231,18 +231,18 @@ namespace lfs::training {
         config.io_threads = 1;
         config.cold_process_threads = 1;
         config.use_16bit_color = params.dataset.loading_params.use_16bit_color;
-        return std::make_unique<lfs::io::PipelinedImageLoader>(config);
+        return std::make_unique<geosun::splat::io::PipelinedImageLoader>(config);
     }
 
-    lfs::io::LoadParams evaluation_load_params_like_reference(const std::filesystem::path& path,
-                                                              const lfs::core::Camera& camera,
-                                                              const lfs::core::param::TrainingParameters& params,
+    geosun::splat::io::LoadParams evaluation_load_params_like_reference(const std::filesystem::path& path,
+                                                              const geosun::splat::core::Camera& camera,
+                                                              const geosun::splat::core::param::TrainingParameters& params,
                                                               const bool undistort) {
         auto load_params = evaluation_load_params(camera, params);
         if (!undistort)
             load_params.undistort = nullptr;
         if (load_params.output_uint8 &&
-            evaluation_bit_depth(path, lfs::core::param::EvalBitDepth::Auto) != 8) {
+            evaluation_bit_depth(path, geosun::splat::core::param::EvalBitDepth::Auto) != 8) {
             load_params.output_uint8 = false;
             load_params.decode_16bit = true;
             load_params.decode_float = true;
@@ -250,31 +250,31 @@ namespace lfs::training {
         return load_params;
     }
 
-    lfs::core::Tensor image_for_metrics_and_save(const lfs::core::Tensor& image) {
-        if (image.device() == lfs::core::Device::CUDA && image.dtype() == lfs::core::DataType::Float32)
+    geosun::splat::core::Tensor image_for_metrics_and_save(const geosun::splat::core::Tensor& image) {
+        if (image.device() == geosun::splat::core::Device::CUDA && image.dtype() == geosun::splat::core::DataType::Float32)
             return kernels::quantize_to_8bit_grid(image);
         return image.clamp(0.0f, 1.0f)
             .mul(255.0f)
             .add(0.5f)
-            .to(lfs::core::DataType::UInt8)
-            .to(lfs::core::DataType::Float32)
+            .to(geosun::splat::core::DataType::UInt8)
+            .to(geosun::splat::core::DataType::Float32)
             .div(255.0f)
             .contiguous();
     }
 
-    lfs::core::Tensor image_for_metrics(const lfs::core::Tensor& image, const int bit_depth) {
+    geosun::splat::core::Tensor image_for_metrics(const geosun::splat::core::Tensor& image, const int bit_depth) {
         assert(bit_depth == 8 || bit_depth == 16 || bit_depth == 32);
         if (bit_depth == 8)
             return image_for_metrics_and_save(image);
         if (bit_depth == 16) {
-            assert(image.device() == lfs::core::Device::CUDA && image.dtype() == lfs::core::DataType::Float32);
+            assert(image.device() == geosun::splat::core::Device::CUDA && image.dtype() == geosun::splat::core::DataType::Float32);
             return kernels::quantize_to_grid(image, 65535.0f);
         }
         return image.clamp(0.0f, 1.0f).contiguous();
     }
 
-    int evaluation_bit_depth(const std::filesystem::path& reference, const lfs::core::param::EvalBitDepth setting) {
-        using lfs::core::param::EvalBitDepth;
+    int evaluation_bit_depth(const std::filesystem::path& reference, const geosun::splat::core::param::EvalBitDepth setting) {
+        using geosun::splat::core::param::EvalBitDepth;
         switch (setting) {
         case EvalBitDepth::Eight:
             return 8;
@@ -285,7 +285,7 @@ namespace lfs::training {
         case EvalBitDepth::Auto:
             break;
         }
-        const float step = lfs::core::image_quantization_step(reference);
+        const float step = geosun::splat::core::image_quantization_step(reference);
         if (step == 1.0f / 255.0f)
             return 8;
         if (step == 1.0f / 65535.0f)
@@ -293,8 +293,8 @@ namespace lfs::training {
         return 32;
     }
 
-    float PSNR::compute(const lfs::core::Tensor& pred, const lfs::core::Tensor& target,
-                        const lfs::core::Tensor& mask) const {
+    float PSNR::compute(const geosun::splat::core::Tensor& pred, const geosun::splat::core::Tensor& target,
+                        const geosun::splat::core::Tensor& mask) const {
         if (pred.shape() != target.shape()) {
             throw std::runtime_error("PSNR: prediction and target must have the same shape");
         }
@@ -334,14 +334,14 @@ namespace lfs::training {
         : apply_valid_padding_(apply_valid_padding) {
     }
 
-    float SSIM::compute(const lfs::core::Tensor& pred, const lfs::core::Tensor& target,
-                        const lfs::core::Tensor& mask) {
+    float SSIM::compute(const geosun::splat::core::Tensor& pred, const geosun::splat::core::Tensor& target,
+                        const geosun::splat::core::Tensor& mask) {
         return compute_impl(pred, target, mask, true);
     }
 
-    float SSIM::compute_impl(const lfs::core::Tensor& pred, const lfs::core::Tensor& target,
-                             const lfs::core::Tensor& mask, const bool normalize_windows,
-                             lfs::core::Tensor* const shared_map) {
+    float SSIM::compute_impl(const geosun::splat::core::Tensor& pred, const geosun::splat::core::Tensor& target,
+                             const geosun::splat::core::Tensor& mask, const bool normalize_windows,
+                             geosun::splat::core::Tensor* const shared_map) {
         if (pred.shape() != target.shape()) {
             throw std::runtime_error("SSIM: prediction and target must have the same shape");
         }
@@ -349,14 +349,14 @@ namespace lfs::training {
         if (mask.is_valid()) {
             // Ordinary masks exclude samples from each window as well as its center.
             const auto layout = get_layout_info(pred, "SSIM");
-            const auto mask_f = (mask.dtype() == lfs::core::DataType::UInt8 ||
-                                 mask.dtype() == lfs::core::DataType::Bool)
-                                    ? mask.to(lfs::core::DataType::Float32).clamp(0.0f, 1.0f)
+            const auto mask_f = (mask.dtype() == geosun::splat::core::DataType::UInt8 ||
+                                 mask.dtype() == geosun::splat::core::DataType::Bool)
+                                    ? mask.to(geosun::splat::core::DataType::Float32).clamp(0.0f, 1.0f)
                                     : mask;
             validate_mask_shape_or_throw(mask_f, layout, "SSIM");
             const float mask_sum = get_non_empty_mask_sum_or_throw(mask_f, "SSIM");
 
-            lfs::core::Tensor ssim_map;
+            geosun::splat::core::Tensor ssim_map;
             if (normalize_windows) {
                 ssim_map = kernels::masked_ssim_map_forward(pred, target, mask);
             } else if (shared_map && shared_map->is_valid()) {
@@ -390,7 +390,7 @@ namespace lfs::training {
     }
 
     namespace {
-        lfs::core::Tensor squeeze_to_hw(const lfs::core::Tensor& t) {
+        geosun::splat::core::Tensor squeeze_to_hw(const geosun::splat::core::Tensor& t) {
             if (t.ndim() == 3 && t.shape()[0] == 1) {
                 return t.squeeze(0);
             }
@@ -435,10 +435,10 @@ namespace lfs::training {
             return static_cast<float>(sum / static_cast<double>(count));
         }
 
-        [[nodiscard]] bool eval_uses_masks(const lfs::core::param::MaskMode mode) {
-            return mode == lfs::core::param::MaskMode::Segment ||
-                   mode == lfs::core::param::MaskMode::Ignore ||
-                   mode == lfs::core::param::MaskMode::SegmentAndIgnore;
+        [[nodiscard]] bool eval_uses_masks(const geosun::splat::core::param::MaskMode mode) {
+            return mode == geosun::splat::core::param::MaskMode::Segment ||
+                   mode == geosun::splat::core::param::MaskMode::Ignore ||
+                   mode == geosun::splat::core::param::MaskMode::SegmentAndIgnore;
         }
 
         [[nodiscard]] nlohmann::json json_metric(const std::optional<float>& value) {
@@ -447,49 +447,49 @@ namespace lfs::training {
 
         void write_json_file(const std::filesystem::path& path, const nlohmann::json& document) {
             std::error_code ec;
-            lfs::core::native_fs::create_directories(path.parent_path(), ec);
+            geosun::splat::core::native_fs::create_directories(path.parent_path(), ec);
             auto temp_path = path;
             temp_path += ".tmp";
             {
                 std::ofstream out;
-                if (!lfs::core::open_file_for_write(temp_path, std::ios::out | std::ios::binary, out)) {
-                    LOG_WARN("Eval: failed to open '{}'", lfs::core::path_to_utf8(temp_path));
+                if (!geosun::splat::core::open_file_for_write(temp_path, std::ios::out | std::ios::binary, out)) {
+                    LOG_WARN("Eval: failed to open '{}'", geosun::splat::core::path_to_utf8(temp_path));
                     return;
                 }
                 out << document.dump(2, ' ', false, nlohmann::json::error_handler_t::replace) << '\n';
                 if (!out) {
-                    LOG_WARN("Eval: failed to write '{}'", lfs::core::path_to_utf8(temp_path));
+                    LOG_WARN("Eval: failed to write '{}'", geosun::splat::core::path_to_utf8(temp_path));
                     return;
                 }
             }
-            lfs::core::native_fs::rename(temp_path, path, ec);
+            geosun::splat::core::native_fs::rename(temp_path, path, ec);
             if (ec)
-                LOG_WARN("Eval: failed to replace '{}': {}", lfs::core::path_to_utf8(path), ec.message());
+                LOG_WARN("Eval: failed to replace '{}': {}", geosun::splat::core::path_to_utf8(path), ec.message());
         }
 
         [[nodiscard]] nlohmann::json read_json_object(const std::filesystem::path& path) {
             std::ifstream in;
-            if (!lfs::core::open_file_for_read(path, std::ios::in | std::ios::binary, in))
+            if (!geosun::splat::core::open_file_for_read(path, std::ios::in | std::ios::binary, in))
                 return nlohmann::json::object();
             try {
                 auto document = nlohmann::json::parse(in);
                 if (document.is_object())
                     return document;
             } catch (const nlohmann::json::exception& e) {
-                LOG_WARN("Eval: replacing unreadable '{}' ({})", lfs::core::path_to_utf8(path), e.what());
+                LOG_WARN("Eval: replacing unreadable '{}' ({})", geosun::splat::core::path_to_utf8(path), e.what());
             }
             return nlohmann::json::object();
         }
     } // namespace
 
     namespace {
-        std::pair<lfs::core::Tensor, bool> select_ssim_evaluation_mask(
-            const lfs::core::Tensor& mask, const bool complete_windows_only,
+        std::pair<geosun::splat::core::Tensor, bool> select_ssim_evaluation_mask(
+            const geosun::splat::core::Tensor& mask, const bool complete_windows_only,
             const std::string_view camera_name, const cudaStream_t stream) {
             if (!complete_windows_only || !mask.is_valid())
                 return {mask, false};
-            auto complete_windows = lfs::training::erode_metrics_mask(mask, 5, stream);
-            if (complete_windows.to(lfs::core::DataType::Float32).sum().item<float>() > 0.0f)
+            auto complete_windows = geosun::splat::training::erode_metrics_mask(mask, 5, stream);
+            if (complete_windows.to(geosun::splat::core::DataType::Float32).sum().item<float>() > 0.0f)
                 return {std::move(complete_windows), true};
             LOG_WARN("Eval: camera '{}' has no complete SSIM window inside the evaluated pixels; SSIM includes partial windows",
                      camera_name);
@@ -497,69 +497,69 @@ namespace lfs::training {
         }
     } // namespace
 
-    lfs::core::Tensor ssim_evaluation_mask(const lfs::core::Tensor& mask, const bool complete_windows_only,
+    geosun::splat::core::Tensor ssim_evaluation_mask(const geosun::splat::core::Tensor& mask, const bool complete_windows_only,
                                            const std::string_view camera_name, const cudaStream_t stream) {
         return select_ssim_evaluation_mask(mask, complete_windows_only, camera_name, stream).first;
     }
 
-    float SSIM::compute_evaluation(const lfs::core::Tensor& pred, const lfs::core::Tensor& target,
-                                   const lfs::core::Tensor& mask, const bool complete_windows_only,
-                                   const std::string_view camera_name, lfs::core::Tensor* const shared_map) {
+    float SSIM::compute_evaluation(const geosun::splat::core::Tensor& pred, const geosun::splat::core::Tensor& target,
+                                   const geosun::splat::core::Tensor& mask, const bool complete_windows_only,
+                                   const std::string_view camera_name, geosun::splat::core::Tensor* const shared_map) {
         const auto [centers, complete] = select_ssim_evaluation_mask(mask, complete_windows_only, camera_name, pred.stream());
         // Erosion selects centers, not sample support. These windows already
         // exclude ignored input, so retain their original statistics exactly.
         return compute_impl(pred, target, centers, !complete, shared_map);
     }
 
-    lfs::Error evaluation_error(std::string detail, const lfs::core::SourceSite site) {
-        return lfs::make_error(lfs::ErrorInit{
-            .code = lfs::ErrorCode::Internal,
-            .domain = lfs::ErrorDomain::Training,
+    geosun::splat::Error evaluation_error(std::string detail, const geosun::splat::core::SourceSite site) {
+        return geosun::splat::make_error(geosun::splat::ErrorInit{
+            .code = geosun::splat::ErrorCode::Internal,
+            .domain = geosun::splat::ErrorDomain::Training,
             .user_message = detail,
             .detail = std::move(detail),
             .detection = site,
         });
     }
 
-    lfs::Result<EvaluationMesh> load_evaluation_mesh(
+    geosun::splat::Result<EvaluationMesh> load_evaluation_mesh(
         const std::filesystem::path&, const std::array<float, 3>&) {
         return evaluation_error("Mesh evaluation masks are unavailable in this slim build",
                                 LFS_SOURCE_SITE_CURRENT());
     }
 
-    lfs::Result<lfs::core::SplatData> load_evaluation_splat(
+    geosun::splat::Result<geosun::splat::core::SplatData> load_evaluation_splat(
         const std::filesystem::path& path, const std::array<float, 3>& training_origin) {
-        if (!lfs::io::is_gaussian_splat_ply(path))
+        if (!geosun::splat::io::is_gaussian_splat_ply(path))
             return evaluation_error("the file is not a splat PLY", LFS_SOURCE_SITE_CURRENT());
-        auto loaded = lfs::io::Loader::create()->load(path);
+        auto loaded = geosun::splat::io::Loader::create()->load(path);
         if (!loaded)
             return evaluation_error(loaded.error().format(), LFS_SOURCE_SITE_CURRENT());
-        auto* const splat = std::get_if<std::shared_ptr<lfs::core::SplatData>>(&loaded->data);
+        auto* const splat = std::get_if<std::shared_ptr<geosun::splat::core::SplatData>>(&loaded->data);
         if (!splat || !*splat || (*splat)->size() == 0)
             return evaluation_error("the file does not contain splats", LFS_SOURCE_SITE_CURRENT());
         auto model = std::move(**splat);
         model.set_sh_degree(0);
         assert(model.means().ndim() == 2 && model.means().shape()[1] == 3);
-        const auto origin = lfs::core::Tensor::from_vector(
+        const auto origin = geosun::splat::core::Tensor::from_vector(
             {training_origin[0], training_origin[1], training_origin[2]},
-            lfs::core::TensorShape({1, 3}), model.means().device());
+            geosun::splat::core::TensorShape({1, 3}), model.means().device());
         model.means() = (model.means() - origin).contiguous();
         return model;
     }
 
-    lfs::Result<lfs::core::Tensor> load_evaluation_points(
+    geosun::splat::Result<geosun::splat::core::Tensor> load_evaluation_points(
         const std::filesystem::path& path, const std::array<float, 3>& training_origin) {
-        lfs::core::Tensor means;
-        if (lfs::io::is_gaussian_splat_ply(path)) {
-            auto loaded = lfs::io::Loader::create()->load(path);
+        geosun::splat::core::Tensor means;
+        if (geosun::splat::io::is_gaussian_splat_ply(path)) {
+            auto loaded = geosun::splat::io::Loader::create()->load(path);
             if (!loaded)
                 return evaluation_error(loaded.error().format(), LFS_SOURCE_SITE_CURRENT());
-            const auto* splat = std::get_if<std::shared_ptr<lfs::core::SplatData>>(&loaded->data);
+            const auto* splat = std::get_if<std::shared_ptr<geosun::splat::core::SplatData>>(&loaded->data);
             if (!splat || !*splat)
                 return evaluation_error("the file does not contain splats", LFS_SOURCE_SITE_CURRENT());
             means = (*splat)->means();
         } else {
-            auto cloud = lfs::io::load_ply_point_cloud(path);
+            auto cloud = geosun::splat::io::load_ply_point_cloud(path);
             if (!cloud)
                 return evaluation_error(cloud.error(), LFS_SOURCE_SITE_CURRENT());
             means = cloud->means;
@@ -567,10 +567,10 @@ namespace lfs::training {
         if (!means.is_valid() || means.numel() == 0)
             return evaluation_error("the file has no points", LFS_SOURCE_SITE_CURRENT());
         assert(means.ndim() == 2 && means.shape()[1] == 3);
-        const auto origin = lfs::core::Tensor::from_vector(
+        const auto origin = geosun::splat::core::Tensor::from_vector(
             {training_origin[0], training_origin[1], training_origin[2]},
-            lfs::core::TensorShape({1, 3}), lfs::core::Device::CUDA);
-        return (means.to(lfs::core::Device::CUDA).to(lfs::core::DataType::Float32) - origin).contiguous();
+            geosun::splat::core::TensorShape({1, 3}), geosun::splat::core::Device::CUDA);
+        return (means.to(geosun::splat::core::Device::CUDA).to(geosun::splat::core::DataType::Float32) - origin).contiguous();
     }
 
     std::array<std::array<float, 3>, 8> axis_aligned_box_corners(
@@ -597,20 +597,20 @@ namespace lfs::training {
         const auto& b = corners[7];
         const float diagonal = std::hypot(b[0] - a[0], b[1] - a[1], b[2] - a[2]);
         return EvaluationMesh{
-            .vertices = lfs::core::Tensor::from_vector(vertices, lfs::core::TensorShape({8, 3}), lfs::core::Device::CUDA),
-            .indices = lfs::core::Tensor::from_vector(faces, lfs::core::TensorShape({12, 3}), lfs::core::Device::CUDA),
+            .vertices = geosun::splat::core::Tensor::from_vector(vertices, geosun::splat::core::TensorShape({8, 3}), geosun::splat::core::Device::CUDA),
+            .indices = geosun::splat::core::Tensor::from_vector(faces, geosun::splat::core::TensorShape({12, 3}), geosun::splat::core::Device::CUDA),
             .z_near = std::max(1.0e-6f, 1.0e-4f * diagonal),
             .invert = invert};
     }
 
-    lfs::Result<PreparedEvaluationView> prepare_evaluation_view(
-        lfs::core::Camera& camera,
-        const lfs::core::param::TrainingParameters& params,
+    geosun::splat::Result<PreparedEvaluationView> prepare_evaluation_view(
+        geosun::splat::core::Camera& camera,
+        const geosun::splat::core::param::TrainingParameters& params,
         const EvaluationRenderFn& render,
         const EvaluationViewInputs* cached_inputs,
-        lfs::io::PipelinedImageLoader* image_loader,
+        geosun::splat::io::PipelinedImageLoader* image_loader,
         const EvaluationMaskSources& mask_sources,
-        const lfs::core::Tensor& background,
+        const geosun::splat::core::Tensor& background,
         const int warp_supersample) {
         assert(warp_supersample >= 1);
         const auto* mesh = mask_sources.mesh;
@@ -621,8 +621,8 @@ namespace lfs::training {
             camera, camera.image_width(), camera.image_height(), camera.image_size_loaded()};
 
         EvaluationViewInputs inputs;
-        std::optional<lfs::core::UndistortParams> scaled_undistort;
-        std::unique_ptr<lfs::io::PipelinedImageLoader> fallback_image_loader;
+        std::optional<geosun::splat::core::UndistortParams> scaled_undistort;
+        std::unique_ptr<geosun::splat::io::PipelinedImageLoader> fallback_image_loader;
         try {
             constexpr bool undistorted_reference = false;
             if (cached_inputs) {
@@ -643,11 +643,11 @@ namespace lfs::training {
                     inputs.gt_image.shape()[0] != 3)
                     return evaluation_error("failed to load evaluation image", LFS_SOURCE_SITE_CURRENT());
                 if (!load_params.output_uint8)
-                    inputs.gt_image = image_for_metrics(inputs.gt_image.to(lfs::core::DataType::Float32), inputs.bit_depth);
+                    inputs.gt_image = image_for_metrics(inputs.gt_image.to(geosun::splat::core::DataType::Float32), inputs.bit_depth);
 
                 if (undistorted_reference) {
                     auto [source_width, source_height, source_channels] =
-                        lfs::core::get_image_info(camera.image_path());
+                        geosun::splat::core::get_image_info(camera.image_path());
                     if (source_width <= 0 || source_height <= 0 || source_channels <= 0)
                         return evaluation_error("failed to read evaluation image dimensions", LFS_SOURCE_SITE_CURRENT());
                     inputs.source_width = source_width;
@@ -671,7 +671,7 @@ namespace lfs::training {
                 if (mask_folder) {
                     const auto mask_path = mask_folder->find(
                         scaled_undistort && is_view(*scaled_undistort)
-                            ? lfs::core::photograph_image_name(camera.image_name())
+                            ? geosun::splat::core::photograph_image_name(camera.image_name())
                             : camera.image_name());
                     if (mask_path.empty())
                         return evaluation_error(std::format("no evaluation mask for '{}' in the mask folder",
@@ -680,11 +680,11 @@ namespace lfs::training {
                     auto mask_config = metrics_mask_config_from(params);
                     mask_config.invert_masks = false;
                     mask_config.apply_undistortion = undistorted_reference;
-                    inputs.user_mask = lfs::training::load_eval_mask_file(camera, mask_path, mask_config);
+                    inputs.user_mask = geosun::splat::training::load_eval_mask_file(camera, mask_path, mask_config);
                     if (!inputs.user_mask.is_valid() ||
-                        inputs.user_mask.shape() != lfs::core::TensorShape({inputs.gt_image.shape()[1], inputs.gt_image.shape()[2]}))
+                        inputs.user_mask.shape() != geosun::splat::core::TensorShape({inputs.gt_image.shape()[1], inputs.gt_image.shape()[2]}))
                         return evaluation_error(std::format("evaluation mask '{}' does not match the image size",
-                                                            lfs::core::path_to_utf8(mask_path)),
+                                                            geosun::splat::core::path_to_utf8(mask_path)),
                                                 LFS_SOURCE_SITE_CURRENT());
                 } else if (!mesh && eval_uses_masks(params.optimization.mask_mode)) {
                     auto mask_config = metrics_mask_config_from(params);
@@ -692,16 +692,16 @@ namespace lfs::training {
                     mask_config.replace_gt_image = false;
                     const bool alpha_as_mask = params.optimization.use_alpha_as_mask &&
                                                camera.has_alpha();
-                    auto loaded_bands = lfs::training::load_eval_mask_with_bands(
+                    auto loaded_bands = geosun::splat::training::load_eval_mask_with_bands(
                         &camera, inputs.gt_image, alpha_as_mask, mask_config);
                     inputs.user_mask = std::move(loaded_bands.keep_mask);
                     inputs.semantic_mask = std::move(loaded_bands.semantic_mask);
                 }
-                if (params.optimization.mask_mode == lfs::core::param::MaskMode::None &&
+                if (params.optimization.mask_mode == geosun::splat::core::param::MaskMode::None &&
                     params.optimization.use_alpha_as_mask && camera.has_alpha()) {
                     auto alpha_config = metrics_mask_config_from(params);
                     alpha_config.apply_undistortion = undistorted_reference;
-                    const auto alpha = lfs::training::load_eval_alpha(camera, alpha_config);
+                    const auto alpha = geosun::splat::training::load_eval_alpha(camera, alpha_config);
                     if (alpha.numel() != inputs.gt_image.shape()[1] * inputs.gt_image.shape()[2])
                         return evaluation_error("evaluation alpha does not match the evaluation image",
                                                 LFS_SOURCE_SITE_CURRENT());
@@ -709,16 +709,16 @@ namespace lfs::training {
                     inputs.gt_image = kernels::composite_over_background(
                         inputs.gt_image, alpha,
                         background.is_valid() ? background
-                                              : lfs::core::Tensor::from_vector(
+                                              : geosun::splat::core::Tensor::from_vector(
                                                     std::vector<float>{color[0], color[1], color[2]}, {3},
-                                                    lfs::core::Device::CUDA));
+                                                    geosun::splat::core::Device::CUDA));
                 }
             }
 
             EvaluationRenderGeometry geometry;
-            std::optional<lfs::core::UndistortParams> inverse_warp;
-            std::optional<lfs::core::Camera> scoped_camera;
-            lfs::core::Camera* render_camera = &camera;
+            std::optional<geosun::splat::core::UndistortParams> inverse_warp;
+            std::optional<geosun::splat::core::Camera> scoped_camera;
+            geosun::splat::core::Camera* render_camera = &camera;
             int render_width = inputs.source_width;
             int render_height = inputs.source_height;
             float dilation_scale = 1.0f;
@@ -728,13 +728,13 @@ namespace lfs::training {
             const bool warp_to_distorted = false;
             // Geometric masks follow the lens the scored image was taken with: the source lens when
             // evaluating distorted images, and the camera's own lens when GUT renders it without --undistort.
-            std::optional<lfs::core::UndistortParams> mask_lens;
+            std::optional<geosun::splat::core::UndistortParams> mask_lens;
             if (distorted_evaluation) {
                 mask_lens = scaled_undistort;
             } else if (!camera.is_undistort_prepared() && camera.has_distortion()) {
                 camera.precompute_undistortion();
                 if (camera.is_undistort_precomputed())
-                    mask_lens = lfs::core::prepare_undistort_params(
+                    mask_lens = geosun::splat::core::prepare_undistort_params(
                         camera.undistort_params(), inputs.source_width, inputs.source_height,
                         params.dataset.resize_factor, params.dataset.max_width);
             }
@@ -814,16 +814,16 @@ namespace lfs::training {
                     .undistorted = false};
             }
 
-            const cudaStream_t consumer = lfs::core::getCurrentCUDAStream();
+            const cudaStream_t consumer = geosun::splat::core::getCurrentCUDAStream();
             // The rasterizers hand out per-thread output buffers that the next render overwrites, so the splat mask
             // renders before the scored image and keeps only its coverage. Same camera and rasterizer as the scored
             // image, so it follows the same lens.
-            lfs::core::Tensor splat_coverage;
+            geosun::splat::core::Tensor splat_coverage;
             if (mask_splat) {
-                auto& model = const_cast<lfs::core::SplatData&>(mask_splat->model);
+                auto& model = const_cast<geosun::splat::core::SplatData&>(mask_splat->model);
                 auto mask_background =
-                    background.is_valid() ? background : lfs::core::Tensor::zeros({3}, lfs::core::Device::CUDA);
-                lfs::core::Tensor alpha;
+                    background.is_valid() ? background : geosun::splat::core::Tensor::zeros({3}, geosun::splat::core::Device::CUDA);
+                geosun::splat::core::Tensor alpha;
                 try {
                     alpha = gsplat_rasterize(*render_camera, model, mask_background, 1.0f, params.optimization.mip_filter,
                                              GsplatRenderMode::RGB, true)
@@ -837,8 +837,8 @@ namespace lfs::training {
                     return evaluation_error("splat mask render has no alpha", LFS_SOURCE_SITE_CURRENT());
                 alpha.sync_to_stream(consumer);
                 if (warp_to_distorted)
-                    alpha = lfs::core::distort_mask_to_source_area(alpha, *inverse_warp, consumer);
-                splat_coverage = squeeze_to_hw(alpha).ge(mask_splat->opacity).to(lfs::core::DataType::UInt8);
+                    alpha = geosun::splat::core::distort_mask_to_source_area(alpha, *inverse_warp, consumer);
+                splat_coverage = squeeze_to_hw(alpha).ge(mask_splat->opacity).to(geosun::splat::core::DataType::UInt8);
             }
 
             auto rendered = render(*render_camera, dilation_scale);
@@ -865,37 +865,37 @@ namespace lfs::training {
             }
 
             auto metric_mask = inputs.user_mask;
-            lfs::core::Tensor validity_mask;
+            geosun::splat::core::Tensor validity_mask;
             if (warp_to_distorted) {
-                rendered->output.image = lfs::core::distort_image_to_source(
+                rendered->output.image = geosun::splat::core::distort_image_to_source(
                     rendered->output.image, *inverse_warp, validity_mask,
                     consumer);
                 assert(validity_mask.ndim() == 2);
                 assert(validity_mask.shape()[0] == static_cast<size_t>(inputs.source_height));
                 assert(validity_mask.shape()[1] == static_cast<size_t>(inputs.source_width));
                 if (rendered->raw_image.is_valid()) {
-                    lfs::core::Tensor raw_validity;
-                    rendered->raw_image = lfs::core::distort_image_to_source(
+                    geosun::splat::core::Tensor raw_validity;
+                    rendered->raw_image = geosun::splat::core::distort_image_to_source(
                         rendered->raw_image, *inverse_warp, raw_validity,
                         consumer);
                 }
                 if (rendered->output.alpha.is_valid()) {
-                    rendered->output.alpha = lfs::core::distort_mask_to_source_area(
+                    rendered->output.alpha = geosun::splat::core::distort_mask_to_source_area(
                         rendered->output.alpha, *inverse_warp,
                         consumer);
                 }
                 if (rendered->output.depth.is_valid()) {
-                    rendered->output.depth = lfs::core::distort_depth_to_source_area(
+                    rendered->output.depth = geosun::splat::core::distort_depth_to_source_area(
                         rendered->output.depth, *inverse_warp,
                         consumer);
                 }
                 if (rendered->output.normal.is_valid()) {
-                    rendered->output.normal = lfs::core::distort_normal_to_source_area(
+                    rendered->output.normal = geosun::splat::core::distort_normal_to_source_area(
                         rendered->output.normal, *inverse_warp,
                         consumer);
                 }
-                const auto validity_float = validity_mask.to(lfs::core::DataType::Float32);
-                const auto apply_validity = [&validity_float](lfs::core::Tensor& value) {
+                const auto validity_float = validity_mask.to(geosun::splat::core::DataType::Float32);
+                const auto apply_validity = [&validity_float](geosun::splat::core::Tensor& value) {
                     if (!value.is_valid())
                         return;
                     if (value.ndim() == 2) {
@@ -915,10 +915,10 @@ namespace lfs::training {
                 if (metric_mask.is_valid()) {
                     assert(metric_mask.ndim() == 2);
                     assert(metric_mask.shape() == validity_mask.shape());
-                    metric_mask = (metric_mask.to(lfs::core::DataType::Float32) *
-                                   validity_mask.to(lfs::core::DataType::Float32))
+                    metric_mask = (metric_mask.to(geosun::splat::core::DataType::Float32) *
+                                   validity_mask.to(geosun::splat::core::DataType::Float32))
                                       .gt(0.5f)
-                                      .to(lfs::core::DataType::UInt8)
+                                      .to(geosun::splat::core::DataType::UInt8)
                                       .contiguous();
                 } else {
                     metric_mask = validity_mask;
@@ -931,16 +931,16 @@ namespace lfs::training {
             if (corner_wedges) {
                 const auto outside_wedges = corner_wedge_weight(*corner_wedges, 0, 0, corner_wedges->width,
                                                                 corner_wedges->height);
-                const auto without_wedges = [&outside_wedges](const lfs::core::Tensor& mask) {
-                    const auto kept = mask.is_valid() ? mask.to(lfs::core::DataType::Float32) * outside_wedges
+                const auto without_wedges = [&outside_wedges](const geosun::splat::core::Tensor& mask) {
+                    const auto kept = mask.is_valid() ? mask.to(geosun::splat::core::DataType::Float32) * outside_wedges
                                                       : outside_wedges;
-                    return kept.gt(0.5f).to(lfs::core::DataType::UInt8).contiguous();
+                    return kept.gt(0.5f).to(geosun::splat::core::DataType::UInt8).contiguous();
                 };
                 validity_mask = without_wedges(validity_mask);
                 metric_mask = without_wedges(metric_mask);
             }
 
-            if (const auto range = lfs::core::param::parse_eval_mask_depth(params.optimization.eval_mask)) {
+            if (const auto range = geosun::splat::core::param::parse_eval_mask_depth(params.optimization.eval_mask)) {
                 if (!rendered->output.depth.is_valid() || !rendered->output.alpha.is_valid())
                     return evaluation_error("a depth evaluation mask needs rendered depth and alpha",
                                             LFS_SOURCE_SITE_CURRENT());
@@ -950,27 +950,27 @@ namespace lfs::training {
                 // Both rasterizers return alpha-weighted accumulated depth.
                 const auto expected = depth / alpha.clamp_min(1.0e-6f);
                 const auto coverage = (alpha.gt(0.5f) && expected.ge((*range)[0]) && expected.le((*range)[1]))
-                                          .to(lfs::core::DataType::UInt8);
+                                          .to(geosun::splat::core::DataType::UInt8);
                 metric_mask = validity_mask.is_valid()
-                                  ? (coverage.to(lfs::core::DataType::Float32) *
-                                     validity_mask.to(lfs::core::DataType::Float32))
+                                  ? (coverage.to(geosun::splat::core::DataType::Float32) *
+                                     validity_mask.to(geosun::splat::core::DataType::Float32))
                                         .gt(0.5f)
-                                        .to(lfs::core::DataType::UInt8)
+                                        .to(geosun::splat::core::DataType::UInt8)
                                         .contiguous()
                                   : coverage.contiguous();
-                if (metric_mask.to(lfs::core::DataType::Float32).sum().item<float>() <= 0.0f)
+                if (metric_mask.to(geosun::splat::core::DataType::Float32).sum().item<float>() <= 0.0f)
                     return evaluation_error("depth mask covers no evaluated pixel", LFS_SOURCE_SITE_CURRENT());
             }
 
             if (splat_coverage.is_valid()) {
                 metric_mask = validity_mask.is_valid()
-                                  ? (splat_coverage.to(lfs::core::DataType::Float32) *
-                                     validity_mask.to(lfs::core::DataType::Float32))
+                                  ? (splat_coverage.to(geosun::splat::core::DataType::Float32) *
+                                     validity_mask.to(geosun::splat::core::DataType::Float32))
                                         .gt(0.5f)
-                                        .to(lfs::core::DataType::UInt8)
+                                        .to(geosun::splat::core::DataType::UInt8)
                                         .contiguous()
                                   : splat_coverage.contiguous();
-                if (metric_mask.to(lfs::core::DataType::Float32).sum().item<float>() <= 0.0f)
+                if (metric_mask.to(geosun::splat::core::DataType::Float32).sum().item<float>() <= 0.0f)
                     return evaluation_error("splat mask covers no evaluated pixel", LFS_SOURCE_SITE_CURRENT());
             }
 
@@ -1000,13 +1000,13 @@ namespace lfs::training {
                 auto coverage = splat_point_coverage(points->means, point_camera, points->radius, points->close,
                                                      mask_lens ? &*mask_lens : nullptr, stream);
                 metric_mask = validity_mask.is_valid()
-                                  ? (coverage.to(lfs::core::DataType::Float32) *
-                                     validity_mask.to(lfs::core::DataType::Float32))
+                                  ? (coverage.to(geosun::splat::core::DataType::Float32) *
+                                     validity_mask.to(geosun::splat::core::DataType::Float32))
                                         .gt(0.5f)
-                                        .to(lfs::core::DataType::UInt8)
+                                        .to(geosun::splat::core::DataType::UInt8)
                                         .contiguous()
                                   : coverage;
-                if (metric_mask.to(lfs::core::DataType::Float32).sum().item<float>() <= 0.0f)
+                if (metric_mask.to(geosun::splat::core::DataType::Float32).sum().item<float>() <= 0.0f)
                     return evaluation_error("point mask covers no evaluated pixel", LFS_SOURCE_SITE_CURRENT());
             }
 
@@ -1020,7 +1020,7 @@ namespace lfs::training {
             const bool want_aligned =
                 params.optimization.calibration_correction || params.optimization.eval_align;
             auto unrounded_image = want_aligned ? rendered->output.image.clamp(0.0f, 1.0f)
-                                                : lfs::core::Tensor{};
+                                                : geosun::splat::core::Tensor{};
             rendered->output.image = image_for_metrics(rendered->output.image, inputs.bit_depth);
 
             assert(inputs.gt_image.ndim() == 3);
@@ -1038,7 +1038,7 @@ namespace lfs::training {
 
             const bool user_mask_applied = inputs.user_mask.is_valid() || mesh != nullptr || points != nullptr ||
                                            mask_splat != nullptr ||
-                                           lfs::core::param::is_eval_mask_depth(params.optimization.eval_mask);
+                                           geosun::splat::core::param::is_eval_mask_depth(params.optimization.eval_mask);
             const auto& shutter_motion = render_camera->rolling_shutter();
             const int shutter_extent = shutter_motion && shutter_motion->readout_rows
                                            ? render_height
@@ -1046,7 +1046,7 @@ namespace lfs::training {
             const bool rolling_shutter_active =
                 shutter_motion.has_value() &&
                 !render_camera->is_undistort_prepared() &&
-                render_camera->camera_model_type() != lfs::core::CameraModelType::EQUIRECTANGULAR &&
+                render_camera->camera_model_type() != geosun::splat::core::CameraModelType::EQUIRECTANGULAR &&
                 shutter_extent > 1;
             auto semantic_mask = std::move(inputs.semantic_mask);
             return PreparedEvaluationView{
@@ -1061,7 +1061,7 @@ namespace lfs::training {
                 .validity_mask_applied = warp_to_distorted || corner_wedges.has_value(),
                 .erode_ssim_mask = warp_to_distorted || mesh != nullptr || points != nullptr || mask_folder != nullptr ||
                                    mask_splat != nullptr || corner_wedges.has_value() ||
-                                   lfs::core::param::is_eval_mask_depth(params.optimization.eval_mask),
+                                   geosun::splat::core::param::is_eval_mask_depth(params.optimization.eval_mask),
                 .user_mask_applied = user_mask_applied,
                 .rolling_shutter_active = rolling_shutter_active};
         } catch (const std::exception& e) {
@@ -1071,10 +1071,10 @@ namespace lfs::training {
     }
 
     std::optional<NormalMetricsSummary> compute_normal_metrics(
-        const lfs::core::Tensor& rendered_normal,
-        const lfs::core::Tensor& prior_normal,
-        const lfs::core::Tensor& rendered_alpha,
-        const lfs::core::Tensor& eval_mask) {
+        const geosun::splat::core::Tensor& rendered_normal,
+        const geosun::splat::core::Tensor& prior_normal,
+        const geosun::splat::core::Tensor& rendered_alpha,
+        const geosun::splat::core::Tensor& eval_mask) {
         if (!rendered_normal.is_valid() || !prior_normal.is_valid() || !rendered_alpha.is_valid()) {
             return std::nullopt;
         }
@@ -1103,10 +1103,10 @@ namespace lfs::training {
         if (eval_mask.is_valid() && eval_mask.ndim() == 2 &&
             eval_mask.shape()[0] == static_cast<size_t>(height) &&
             eval_mask.shape()[1] == static_cast<size_t>(width)) {
-            const auto mask_cpu = (eval_mask.dtype() == lfs::core::DataType::UInt8 ||
-                                   eval_mask.dtype() == lfs::core::DataType::Bool)
-                                      ? eval_mask.to(lfs::core::DataType::UInt8).cpu().contiguous()
-                                      : eval_mask.gt(0.5f).to(lfs::core::DataType::UInt8).cpu().contiguous();
+            const auto mask_cpu = (eval_mask.dtype() == geosun::splat::core::DataType::UInt8 ||
+                                   eval_mask.dtype() == geosun::splat::core::DataType::Bool)
+                                      ? eval_mask.to(geosun::splat::core::DataType::UInt8).cpu().contiguous()
+                                      : eval_mask.gt(0.5f).to(geosun::splat::core::DataType::UInt8).cpu().contiguous();
             if (mask_cpu.is_valid() && mask_cpu.ptr<uint8_t>() != nullptr) {
                 const auto* p = mask_cpu.ptr<uint8_t>();
                 mask_u8.assign(p, p + static_cast<size_t>(height) * static_cast<size_t>(width));
@@ -1116,9 +1116,9 @@ namespace lfs::training {
         const auto rendered_cpu = rendered_normal.cpu().contiguous();
         const auto prior_cpu = prior_normal.cpu().contiguous();
         const auto alpha_cpu = alpha.cpu().contiguous();
-        if (rendered_cpu.dtype() != lfs::core::DataType::Float32 ||
-            prior_cpu.dtype() != lfs::core::DataType::Float32 ||
-            alpha_cpu.dtype() != lfs::core::DataType::Float32) {
+        if (rendered_cpu.dtype() != geosun::splat::core::DataType::Float32 ||
+            prior_cpu.dtype() != geosun::splat::core::DataType::Float32 ||
+            alpha_cpu.dtype() != geosun::splat::core::DataType::Float32) {
             return std::nullopt;
         }
 
@@ -1174,9 +1174,9 @@ namespace lfs::training {
     }
 
     std::optional<float> mean_normal_angle_deg(
-        const lfs::core::Tensor& rendered_normal,
-        const lfs::core::Tensor& prior_normal,
-        const lfs::core::Tensor& rendered_alpha) {
+        const geosun::splat::core::Tensor& rendered_normal,
+        const geosun::splat::core::Tensor& prior_normal,
+        const geosun::splat::core::Tensor& rendered_alpha) {
         const auto metrics = compute_normal_metrics(rendered_normal, prior_normal, rendered_alpha);
         if (!metrics)
             return std::nullopt;
@@ -1185,8 +1185,8 @@ namespace lfs::training {
 
     namespace {
         std::optional<float> median_depth_absrel_impl(
-            const lfs::core::Tensor& rendered_depth,
-            const lfs::core::Tensor& rendered_alpha,
+            const geosun::splat::core::Tensor& rendered_depth,
+            const geosun::splat::core::Tensor& rendered_alpha,
             const std::vector<DepthAbsRelSample>& samples,
             const bool divide_by_alpha,
             const float min_alpha) {
@@ -1206,7 +1206,7 @@ namespace lfs::training {
 
             const auto depth_cpu = depth.cpu().contiguous();
             const auto alpha_cpu = alpha.cpu().contiguous();
-            if (depth_cpu.dtype() != lfs::core::DataType::Float32 || alpha_cpu.dtype() != lfs::core::DataType::Float32) {
+            if (depth_cpu.dtype() != geosun::splat::core::DataType::Float32 || alpha_cpu.dtype() != geosun::splat::core::DataType::Float32) {
                 return std::nullopt;
             }
             const float* const depth_ptr = depth_cpu.ptr<float>();
@@ -1248,15 +1248,15 @@ namespace lfs::training {
     } // namespace
 
     std::optional<float> median_depth_absrel(
-        const lfs::core::Tensor& rendered_depth,
-        const lfs::core::Tensor& rendered_alpha,
+        const geosun::splat::core::Tensor& rendered_depth,
+        const geosun::splat::core::Tensor& rendered_alpha,
         const std::vector<DepthAbsRelSample>& samples) {
         return median_depth_absrel_impl(rendered_depth, rendered_alpha, samples, true, kernels::kDepthLossMinAlpha);
     }
 
     std::optional<float> median_depth_absrel_direct(
-        const lfs::core::Tensor& median_depth,
-        const lfs::core::Tensor& rendered_alpha,
+        const geosun::splat::core::Tensor& median_depth,
+        const geosun::splat::core::Tensor& rendered_alpha,
         const std::vector<DepthAbsRelSample>& samples) {
         return median_depth_absrel_impl(median_depth, rendered_alpha, samples, false, 0.5f);
     }
@@ -1268,9 +1268,9 @@ namespace lfs::training {
           txt_path_(output_dir_ / "metrics_report.txt"),
           per_image_path_(output_dir_ / "per_image_metrics.json") {
         // Create CSV header if file doesn't exist
-        if (!lfs::core::native_fs::exists(csv_path_)) {
+        if (!geosun::splat::core::native_fs::exists(csv_path_)) {
             std::ofstream csv_file;
-            if (lfs::core::open_file_for_write(csv_path_, csv_file)) {
+            if (geosun::splat::core::open_file_for_write(csv_path_, csv_file)) {
                 csv_file << EvalMetrics::to_csv_header(aligned_scores) << std::endl;
                 csv_file.close();
             }
@@ -1279,7 +1279,7 @@ namespace lfs::training {
             // Rows appended to an existing file follow its header.
             std::ifstream csv_file;
             std::string header;
-            if (lfs::core::open_file_for_read(csv_path_, std::ios::in | std::ios::binary, csv_file) &&
+            if (geosun::splat::core::open_file_for_read(csv_path_, std::ios::in | std::ios::binary, csv_file) &&
                 std::getline(csv_file, header)) {
                 if (header.ends_with('\r'))
                     header.pop_back();
@@ -1336,7 +1336,7 @@ namespace lfs::training {
         } else if (!view.skipped_reason.empty()) {
             entry["skipped_reason"] = view.skipped_reason;
         } else {
-            for (const auto set : lfs::core::param::kEvalPixelSets)
+            for (const auto set : geosun::splat::core::param::kEvalPixelSets)
                 if (const auto& scores = view.sets[set])
                     entry[pixel_set_json_key(set)] = scores_of(*scores);
         }
@@ -1406,7 +1406,7 @@ namespace lfs::training {
 
         // Append to CSV immediately
         std::ofstream csv_file;
-        if (lfs::core::open_file_for_write(csv_path_, std::ios::app, csv_file)) {
+        if (geosun::splat::core::open_file_for_write(csv_path_, std::ios::app, csv_file)) {
             csv_file << metrics.to_csv_row(aligned_columns_) << std::endl;
             csv_file.close();
         }
@@ -1422,10 +1422,10 @@ namespace lfs::training {
         write_json_file(per_image_path_, document);
     }
 
-    void MetricsReporter::write_training_config(const lfs::core::param::TrainingParameters& params) const {
+    void MetricsReporter::write_training_config(const geosun::splat::core::param::TrainingParameters& params) const {
         std::error_code ec;
-        lfs::core::native_fs::create_directories(output_dir_, ec);
-        if (const auto saved = lfs::core::param::save_training_parameters_to_json(
+        geosun::splat::core::native_fs::create_directories(output_dir_, ec);
+        if (const auto saved = geosun::splat::core::param::save_training_parameters_to_json(
                 params, output_dir_ / "training_config.json");
             !saved) {
             LOG_WARN("Eval: failed to write the training configuration: {}", saved.error());
@@ -1434,8 +1434,8 @@ namespace lfs::training {
 
     void MetricsReporter::save_report() const {
         std::ofstream report_file;
-        if (!lfs::core::open_file_for_write(txt_path_, report_file)) {
-            std::cerr << "Failed to open report file: " << lfs::core::path_to_utf8(txt_path_) << std::endl;
+        if (!geosun::splat::core::open_file_for_write(txt_path_, report_file)) {
+            std::cerr << "Failed to open report file: " << geosun::splat::core::path_to_utf8(txt_path_) << std::endl;
             return;
         }
 
@@ -1443,8 +1443,8 @@ namespace lfs::training {
         report_file << "==============================================\n";
         report_file << "3D Gaussian Splatting Evaluation Report\n";
         report_file << "==============================================\n";
-        report_file << "Output Directory: " << lfs::core::path_to_utf8(output_dir_) << "\n";
-        report_file << "JPEG Decoder: " << lfs::io::NvJpegDecoder::jpeg_decoder() << "\n";
+        report_file << "Output Directory: " << geosun::splat::core::path_to_utf8(output_dir_) << "\n";
+        report_file << "JPEG Decoder: " << geosun::splat::io::NvJpegDecoder::jpeg_decoder() << "\n";
 
         // Get current time
         const auto now = std::chrono::system_clock::now();
@@ -1480,7 +1480,7 @@ namespace lfs::training {
             const auto& final = all_metrics_.back();
             report_file << "\nFinal Metrics (iteration " << final.iteration << "):\n";
             if (final.sets.any())
-                report_file << "Headline set: " << lfs::core::param::eval_pixel_set_name(final.headline) << "\n";
+                report_file << "Headline set: " << geosun::splat::core::param::eval_pixel_set_name(final.headline) << "\n";
             report_file << "PSNR:  " << final.psnr << "\n";
             report_file << "SSIM:  " << final.ssim << "\n";
             if (final.lpips && std::isfinite(*final.lpips))
@@ -1536,14 +1536,14 @@ namespace lfs::training {
         }
 
         report_file.close();
-        std::cout << "Evaluation report saved to: " << lfs::core::path_to_utf8(txt_path_) << std::endl;
-        std::cout << "Metrics CSV saved to: " << lfs::core::path_to_utf8(csv_path_) << std::endl;
-        if (lfs::core::native_fs::exists(per_image_path_))
-            std::cout << "Per-image metrics JSON saved to: " << lfs::core::path_to_utf8(per_image_path_) << std::endl;
+        std::cout << "Evaluation report saved to: " << geosun::splat::core::path_to_utf8(txt_path_) << std::endl;
+        std::cout << "Metrics CSV saved to: " << geosun::splat::core::path_to_utf8(csv_path_) << std::endl;
+        if (geosun::splat::core::native_fs::exists(per_image_path_))
+            std::cout << "Per-image metrics JSON saved to: " << geosun::splat::core::path_to_utf8(per_image_path_) << std::endl;
     }
 
     // MetricsEvaluator Implementation
-    MetricsEvaluator::MetricsEvaluator(const lfs::core::param::TrainingParameters& params)
+    MetricsEvaluator::MetricsEvaluator(const geosun::splat::core::param::TrainingParameters& params)
         : _params(params) {
         if (!params.optimization.enable_eval) {
             return;
@@ -1560,7 +1560,7 @@ namespace lfs::training {
             _reporter = std::make_unique<MetricsReporter>(params.dataset.output_path, want_aligned);
     }
 
-    void MetricsEvaluator::write_training_config(const lfs::core::param::TrainingParameters& params) const {
+    void MetricsEvaluator::write_training_config(const geosun::splat::core::param::TrainingParameters& params) const {
         if (_reporter)
             _reporter->write_training_config(params);
     }
@@ -1575,11 +1575,11 @@ namespace lfs::training {
                _params.optimization.eval_steps.cend();
     }
 
-    lfs::Result<bool> MetricsEvaluator::install_eval_mask_source(const std::array<float, 3>& training_origin) {
-        namespace param = lfs::core::param;
+    geosun::splat::Result<bool> MetricsEvaluator::install_eval_mask_source(const std::array<float, 3>& training_origin) {
+        namespace param = geosun::splat::core::param;
         const auto& spec = _params.optimization.eval_mask;
         if (const auto file = param::eval_mask_splat_file(spec)) {
-            auto splat = load_evaluation_splat(lfs::core::utf8_to_path(std::string(*file)), training_origin);
+            auto splat = load_evaluation_splat(geosun::splat::core::utf8_to_path(std::string(*file)), training_origin);
             if (!splat)
                 return evaluation_error(std::format("Failed to load evaluation splat '{}': {}", *file,
                                                     splat.error().detail()),
@@ -1588,7 +1588,7 @@ namespace lfs::training {
                      _params.optimization.eval_mask_opacity);
             set_eval_splat(EvaluationSplat{.model = std::move(*splat), .opacity = _params.optimization.eval_mask_opacity});
         } else if (const auto file = param::eval_mask_points_file(spec)) {
-            auto means = load_evaluation_points(lfs::core::utf8_to_path(std::string(*file)), training_origin);
+            auto means = load_evaluation_points(geosun::splat::core::utf8_to_path(std::string(*file)), training_origin);
             if (!means)
                 return evaluation_error(std::format("Failed to load evaluation points '{}': {}", *file,
                                                     means.error().detail()),
@@ -1596,14 +1596,14 @@ namespace lfs::training {
             LOG_INFO("Evaluation mask: {} points from {}", means->shape()[0], *file);
             set_eval_points(EvaluationPoints{.means = std::move(*means)});
         } else if (param::is_eval_mask_folder(spec)) {
-            const auto folder = lfs::core::utf8_to_path(std::string(param::eval_mask_folder(spec)));
+            const auto folder = geosun::splat::core::utf8_to_path(std::string(param::eval_mask_folder(spec)));
             std::error_code folder_error;
-            if (!lfs::core::native_fs::is_directory(folder, folder_error))
+            if (!geosun::splat::core::native_fs::is_directory(folder, folder_error))
                 return evaluation_error(std::format("Evaluation mask folder '{}' does not exist",
-                                                    lfs::core::path_to_utf8(folder)),
+                                                    geosun::splat::core::path_to_utf8(folder)),
                                         LFS_SOURCE_SITE_CURRENT());
-            set_eval_mask_folder(std::make_shared<const lfs::io::MaskDirCache>(lfs::io::MaskDirCache::for_folder(folder)));
-            LOG_INFO("Evaluation mask: masks from {}", lfs::core::path_to_utf8(folder));
+            set_eval_mask_folder(std::make_shared<const geosun::splat::io::MaskDirCache>(geosun::splat::io::MaskDirCache::for_folder(folder)));
+            LOG_INFO("Evaluation mask: masks from {}", geosun::splat::core::path_to_utf8(folder));
         } else if (const auto box = param::parse_eval_mask_box(spec)) {
             set_eval_mesh(make_evaluation_box(axis_aligned_box_corners(*box, training_origin), false));
             LOG_INFO("Evaluation mask: {}", spec);
@@ -1611,7 +1611,7 @@ namespace lfs::training {
                    param::is_eval_mask_depth(spec)) {
             return false;
         } else {
-            auto mesh = load_evaluation_mesh(lfs::core::utf8_to_path(spec), training_origin);
+            auto mesh = load_evaluation_mesh(geosun::splat::core::utf8_to_path(spec), training_origin);
             if (!mesh)
                 return evaluation_error(std::format("Failed to load evaluation mesh '{}': {}", spec,
                                                     mesh.error().detail()),
@@ -1623,20 +1623,20 @@ namespace lfs::training {
     }
 
     EvalMetrics MetricsEvaluator::evaluate(const int iteration,
-                                           const lfs::core::SplatData& splatData,
+                                           const geosun::splat::core::SplatData& splatData,
                                            std::shared_ptr<CameraDataset> val_dataset,
-                                           lfs::core::Tensor& background,
-                                           lfs::io::PipelinedImageLoader* image_loader,
+                                           geosun::splat::core::Tensor& background,
+                                           geosun::splat::io::PipelinedImageLoader* image_loader,
                                            std::function<bool()> on_view_boundary) {
-        auto& splatData_mutable = const_cast<lfs::core::SplatData&>(splatData);
+        auto& splatData_mutable = const_cast<geosun::splat::core::SplatData&>(splatData);
         EvaluationViewSource source{.num_gaussians = static_cast<int>(splatData.size())};
-        lfs::core::SplatData* rendered = &splatData_mutable;
+        geosun::splat::core::SplatData* rendered = &splatData_mutable;
         bool enable_sb = true;
-        source.render = [&](lfs::core::Camera& reference, lfs::core::Camera& render_camera, const float dilation_scale)
-            -> lfs::Result<EvaluationRenderResult> {
+        source.render = [&](geosun::splat::core::Camera& reference, geosun::splat::core::Camera& render_camera, const float dilation_scale)
+            -> geosun::splat::Result<EvaluationRenderResult> {
             try {
-                const lfs::core::Tensor bg_image =
-                    background_image_ ? background_image_(reference, render_camera) : lfs::core::Tensor{};
+                const geosun::splat::core::Tensor bg_image =
+                    background_image_ ? background_image_(reference, render_camera) : geosun::splat::core::Tensor{};
                 (void)dilation_scale;
                 RenderOutput output = gsplat_rasterize(
                     render_camera, *rendered, background,
@@ -1749,14 +1749,14 @@ namespace lfs::training {
     EvalMetrics MetricsEvaluator::evaluate_views(const int iteration,
                                                  std::shared_ptr<CameraDataset> val_dataset,
                                                  const EvaluationViewSource& source,
-                                                 const lfs::core::Tensor& background,
-                                                 lfs::io::PipelinedImageLoader* image_loader,
+                                                 const geosun::splat::core::Tensor& background,
+                                                 geosun::splat::io::PipelinedImageLoader* image_loader,
                                                  std::function<bool()> on_view_boundary) {
         if (!_params.optimization.enable_eval) {
             throw std::runtime_error("Evaluation is not enabled");
         }
 
-        std::unique_ptr<lfs::io::PipelinedImageLoader> fallback_image_loader;
+        std::unique_ptr<geosun::splat::io::PipelinedImageLoader> fallback_image_loader;
         if (!image_loader) {
             fallback_image_loader = make_eval_image_loader(_params);
             image_loader = fallback_image_loader.get();
@@ -1783,7 +1783,7 @@ namespace lfs::training {
                                      : source.image_dir;
         const auto flip_dir = eval_dir / "flip";
         if (_params.optimization.enable_save_eval_images) {
-            lfs::core::native_fs::create_directories(_params.optimization.eval_flip ? flip_dir : eval_dir);
+            geosun::splat::core::native_fs::create_directories(_params.optimization.eval_flip ? flip_dir : eval_dir);
         }
 
         const size_t val_dataset_size = val_dataset->size();
@@ -1807,24 +1807,24 @@ namespace lfs::training {
         cudaEvent_t lpips_stop_event = nullptr;
         double lpips_elapsed_ms = 0.0;
         std::size_t lpips_timed_images = 0;
-        using lfs::core::param::EvalPixelSet;
-        const auto listed_sets = lfs::core::param::parse_eval_pixel_sets(_params.optimization.eval_mask_report);
+        using geosun::splat::core::param::EvalPixelSet;
+        const auto listed_sets = geosun::splat::core::param::parse_eval_pixel_sets(_params.optimization.eval_mask_report);
         assert(listed_sets);
         const auto report = listed_sets.value_or(std::vector<EvalPixelSet>{});
         const EvalPixelSet headline = report.empty() ? EvalPixelSet::Mask : report.front();
         struct MaskSetScores {
             std::vector<float> psnr, ssim, lpips, flip, fraction;
         };
-        std::array<MaskSetScores, lfs::core::param::kEvalPixelSets.size()> set_scores;
+        std::array<MaskSetScores, geosun::splat::core::param::kEvalPixelSets.size()> set_scores;
         bool mask_sets_scored = false;
 
         if (!_lpips_load_attempted && _lpips_weights_preparer) {
             _lpips_load_attempted = true;
             try {
                 if (auto weights = _lpips_weights_preparer()) {
-                    auto loaded = lfs::core::nn::models::Lpips::load(
-                        *weights, lfs::core::Device::CUDA, lfs::core::DataType::Float16,
-                        lfs::core::nn::models::InputScaling::Identity, kEvalLpipsActivationBudget);
+                    auto loaded = geosun::splat::core::nn::models::Lpips::load(
+                        *weights, geosun::splat::core::Device::CUDA, geosun::splat::core::DataType::Float16,
+                        geosun::splat::core::nn::models::InputScaling::Identity, kEvalLpipsActivationBudget);
                     if (loaded) {
                         _lpips_metric.emplace(std::move(*loaded));
                     } else {
@@ -1854,7 +1854,7 @@ namespace lfs::training {
             const auto* c = val_dataset->get_camera(i);
             if (!c || !c->R().is_valid() || c->R().numel() < 9)
                 continue;
-            const auto r_cpu = c->R().to(lfs::core::DataType::Float32).cpu().contiguous();
+            const auto r_cpu = c->R().to(geosun::splat::core::DataType::Float32).cpu().contiguous();
             const float* r_ptr = r_cpu.ptr<float>();
             world_up_sum[0] += -static_cast<double>(r_ptr[3]);
             world_up_sum[1] += -static_cast<double>(r_ptr[4]);
@@ -1901,13 +1901,13 @@ namespace lfs::training {
                 result.cancelled = true;
                 break;
             }
-            lfs::core::Camera* cam = val_dataset->get_camera(image_idx);
+            geosun::splat::core::Camera* cam = val_dataset->get_camera(image_idx);
             auto& view = result.views.emplace_back();
             view.index = static_cast<int>(image_idx);
             view.image_name = cam->image_name();
             auto prepared = prepare_evaluation_view(
                 *cam, _params,
-                [&](lfs::core::Camera& render_camera, const float dilation_scale) {
+                [&](geosun::splat::core::Camera& render_camera, const float dilation_scale) {
                     return source.render(*cam, render_camera, dilation_scale);
                 },
                 nullptr,
@@ -1954,22 +1954,22 @@ namespace lfs::training {
                     return mask;
                 const auto valid = prepared_validity.is_valid()
                                        ? mask_as_float01(prepared_validity)
-                                       : lfs::core::Tensor::full(mask.shape(), 1.0f, mask.device());
+                                       : geosun::splat::core::Tensor::full(mask.shape(), 1.0f, mask.device());
                 return ((mask_as_float01(mask) * -1.0f + 1.0f) * valid)
                     .gt(0.5f)
-                    .to(lfs::core::DataType::UInt8)
+                    .to(geosun::splat::core::DataType::UInt8)
                     .contiguous();
             };
             const auto erodes_ssim_windows = [&](const EvalPixelSet set) {
                 return set == EvalPixelSet::Unmasked ? prepared_validity.is_valid() : erode_ssim_mask;
             };
-            const auto pixel_fraction = [](const lfs::core::Tensor& pixels) {
-                return pixels.is_valid() ? pixels.to(lfs::core::DataType::Float32).mean().item<float>() : 1.0f;
+            const auto pixel_fraction = [](const geosun::splat::core::Tensor& pixels) {
+                return pixels.is_valid() ? pixels.to(geosun::splat::core::DataType::Float32).mean().item<float>() : 1.0f;
             };
             const auto headline_pixels = score_mask_sets ? pixels_of(headline) : mask;
             view.evaluated_pixel_fraction = pixel_fraction(headline_pixels);
 
-            lfs::core::Tensor ssim_map;
+            geosun::splat::core::Tensor ssim_map;
             float psnr = 0.0f;
             float ssim = 0.0f;
             const bool headline_erodes = score_mask_sets ? erodes_ssim_windows(headline) : erode_ssim_mask;
@@ -2005,7 +2005,7 @@ namespace lfs::training {
             struct MaskSet {
                 std::string_view name;
                 MaskSetMetrics& metrics;
-                lfs::core::Tensor pixels;
+                geosun::splat::core::Tensor pixels;
                 bool erode_ssim_mask;
                 MaskSetScores& scores;
             };
@@ -2013,7 +2013,7 @@ namespace lfs::training {
             if (score_mask_sets) {
                 mask_sets_scored = true;
                 for (const auto set : report | std::views::drop(1))
-                    mask_sets.push_back({lfs::core::param::eval_pixel_set_name(set), view.sets[set].emplace(),
+                    mask_sets.push_back({geosun::splat::core::param::eval_pixel_set_name(set), view.sets[set].emplace(),
                                          pixels_of(set), erodes_ssim_windows(set),
                                          set_scores[static_cast<size_t>(set)]});
             }
@@ -2045,12 +2045,12 @@ namespace lfs::training {
             ssim_map = {};
 
             const auto gt_float = image_as_float01(gt_image).clamp(0.0f, 1.0f);
-            const auto score_lpips = [&](const lfs::core::Tensor& image, const lfs::core::Tensor& pixels,
+            const auto score_lpips = [&](const geosun::splat::core::Tensor& image, const geosun::splat::core::Tensor& pixels,
                                          const bool timed) -> std::optional<float> {
                 try {
                     const auto pred_lpips = mask_image(image, pixels);
                     const auto target_lpips = mask_image(
-                        gt_float.to(lfs::core::Device::CUDA), pixels);
+                        gt_float.to(geosun::splat::core::Device::CUDA), pixels);
                     const int image_height = static_cast<int>(gt_image.shape()[1]);
                     const int image_width = static_cast<int>(gt_image.shape()[2]);
                     const std::pair<int, int> image_size{image_height, image_width};
@@ -2062,7 +2062,7 @@ namespace lfs::training {
                     std::size_t total_bytes = 0;
                     auto status = cudaMemGetInfo(&free_bytes, &total_bytes);
                     if (status == cudaSuccess && free_bytes < required) {
-                        lfs::core::Tensor::trim_memory_pool();
+                        geosun::splat::core::Tensor::trim_memory_pool();
                         status = cudaMemGetInfo(&free_bytes, &total_bytes);
                     }
                     const bool lpips_preflight_ok = status == cudaSuccess && free_bytes >= required;
@@ -2083,10 +2083,10 @@ namespace lfs::training {
                     auto value = pixels.is_valid()
                                      ? _lpips_metric->forward(
                                            pred_lpips, target_lpips, pixels,
-                                           lfs::core::nn::models::InputScaling::Identity)
+                                           geosun::splat::core::nn::models::InputScaling::Identity)
                                      : _lpips_metric->forward(
                                            pred_lpips, target_lpips,
-                                           lfs::core::nn::models::InputScaling::Identity);
+                                           geosun::splat::core::nn::models::InputScaling::Identity);
                     const bool lpips_event_complete =
                         timed_lpips && cudaEventRecord(lpips_stop_event, lpips_stream) == cudaSuccess &&
                         cudaEventSynchronize(lpips_stop_event) == cudaSuccess;
@@ -2129,7 +2129,7 @@ namespace lfs::training {
                 }
             }
 
-            const auto score_flip = [&](const lfs::core::Tensor& pixels, lfs::core::Tensor& map) -> std::optional<float> {
+            const auto score_flip = [&](const geosun::splat::core::Tensor& pixels, geosun::splat::core::Tensor& map) -> std::optional<float> {
                 try {
                     // Pixels outside the mask are blanked in both images first, so the filters cannot carry
                     // differences from there into the scored area.
@@ -2147,7 +2147,7 @@ namespace lfs::training {
                 }
                 return std::nullopt;
             };
-            lfs::core::Tensor flip_map;
+            geosun::splat::core::Tensor flip_map;
             if (_params.optimization.eval_flip) {
                 view.flip = score_flip(headline_pixels, flip_map);
                 if (view.flip)
@@ -2155,7 +2155,7 @@ namespace lfs::training {
                 for (auto& set : mask_sets) {
                     if (!set.metrics.skipped_reason.empty())
                         continue;
-                    lfs::core::Tensor set_map;
+                    geosun::splat::core::Tensor set_map;
                     set.metrics.flip = score_flip(set.pixels, set_map);
                     if (set.metrics.flip)
                         set.scores.flip.push_back(*set.metrics.flip);
@@ -2183,7 +2183,7 @@ namespace lfs::training {
             }
             if (score_aligned) {
                 try {
-                    lfs::core::Tensor displacement;
+                    geosun::splat::core::Tensor displacement;
                     // Aligned from the render as rendered and rounded onto the reference's grid once, like the plain one.
                     const auto aligned = image_for_metrics(
                         CalibrationCorrection::align_for_scoring(unrounded_render, image_as_float01(gt_image),
@@ -2243,7 +2243,7 @@ namespace lfs::training {
                 if (view.flip)
                     headline_scores.flip.push_back(*view.flip);
             }
-            auto accumulate_bias = [&](const lfs::core::Tensor& image,
+            auto accumulate_bias = [&](const geosun::splat::core::Tensor& image,
                                        std::vector<float>& br,
                                        std::vector<float>& bg,
                                        std::vector<float>& bb) {
@@ -2272,14 +2272,14 @@ namespace lfs::training {
                         const int ah = static_cast<int>(alpha_hw.shape()[0]);
                         const int aw = static_cast<int>(alpha_hw.shape()[1]);
                         const size_t hw = static_cast<size_t>(ah) * static_cast<size_t>(aw);
-                        const auto alpha_cpu = alpha_hw.to(lfs::core::DataType::Float32).cpu().contiguous();
+                        const auto alpha_cpu = alpha_hw.to(geosun::splat::core::DataType::Float32).cpu().contiguous();
                         const float* const alpha_ptr = alpha_cpu.ptr<float>();
 
                         std::vector<uint8_t> sem_u8;
                         if (semantic_mask.is_valid() && semantic_mask.ndim() == 2 &&
                             static_cast<int>(semantic_mask.shape()[0]) == ah &&
                             static_cast<int>(semantic_mask.shape()[1]) == aw) {
-                            const auto sem_cpu = semantic_mask.to(lfs::core::DataType::UInt8).cpu().contiguous();
+                            const auto sem_cpu = semantic_mask.to(geosun::splat::core::DataType::UInt8).cpu().contiguous();
                             if (sem_cpu.is_valid() && sem_cpu.ptr<uint8_t>() != nullptr) {
                                 const auto* p = sem_cpu.ptr<uint8_t>();
                                 sem_u8.assign(p, p + hw);
@@ -2290,10 +2290,10 @@ namespace lfs::training {
                             static_cast<int>(headline_pixels.shape()[0]) == ah &&
                             static_cast<int>(headline_pixels.shape()[1]) == aw) {
                             const auto keep_cpu =
-                                (headline_pixels.dtype() == lfs::core::DataType::UInt8 ||
-                                 headline_pixels.dtype() == lfs::core::DataType::Bool)
-                                    ? headline_pixels.to(lfs::core::DataType::UInt8).cpu().contiguous()
-                                    : headline_pixels.gt(0.5f).to(lfs::core::DataType::UInt8).cpu().contiguous();
+                                (headline_pixels.dtype() == geosun::splat::core::DataType::UInt8 ||
+                                 headline_pixels.dtype() == geosun::splat::core::DataType::Bool)
+                                    ? headline_pixels.to(geosun::splat::core::DataType::UInt8).cpu().contiguous()
+                                    : headline_pixels.gt(0.5f).to(geosun::splat::core::DataType::UInt8).cpu().contiguous();
                             if (keep_cpu.is_valid() && keep_cpu.ptr<uint8_t>() != nullptr) {
                                 const auto* p = keep_cpu.ptr<uint8_t>();
                                 keep_u8.assign(p, p + hw);
@@ -2310,7 +2310,7 @@ namespace lfs::training {
                             } hc;
                             if (!cam->R().is_valid() || cam->R().numel() < 9 || aw <= 0 || ah <= 0)
                                 return hc;
-                            const auto r_cpu = cam->R().to(lfs::core::DataType::Float32).cpu().contiguous();
+                            const auto r_cpu = cam->R().to(geosun::splat::core::DataType::Float32).cpu().contiguous();
                             const float* rp = r_cpu.ptr<float>();
                             hc.ux = static_cast<float>(
                                 static_cast<double>(rp[0]) * world_up[0] +
@@ -2325,7 +2325,7 @@ namespace lfs::training {
                                 static_cast<double>(rp[7]) * world_up[1] +
                                 static_cast<double>(rp[8]) * world_up[2]);
 
-                            namespace sky = lfs::training::background_sh;
+                            namespace sky = geosun::splat::training::background_sh;
                             HemiRayKey key;
                             key.w = aw;
                             key.h = ah;
@@ -2347,14 +2347,14 @@ namespace lfs::training {
                                 key.fy = static_cast<double>(cam->focal_y()) * (static_cast<double>(ah) / cam->camera_height());
                                 key.cx = static_cast<double>(cam->center_x()) * (static_cast<double>(aw) / cam->camera_width());
                                 key.cy = static_cast<double>(cam->center_y()) * (static_cast<double>(ah) / cam->camera_height());
-                                auto load_dist = [](const lfs::core::Tensor& src, double* dst, const size_t max_n) {
+                                auto load_dist = [](const geosun::splat::core::Tensor& src, double* dst, const size_t max_n) {
                                     if (!src.is_valid() || src.numel() == 0)
                                         return false;
                                     auto host = src.is_contiguous() ? src : src.contiguous();
-                                    if (host.device() != lfs::core::Device::CPU)
+                                    if (host.device() != geosun::splat::core::Device::CPU)
                                         host = host.cpu();
-                                    if (host.dtype() != lfs::core::DataType::Float32)
-                                        host = host.to(lfs::core::DataType::Float32);
+                                    if (host.dtype() != geosun::splat::core::DataType::Float32)
+                                        host = host.to(geosun::splat::core::DataType::Float32);
                                     const size_t n = std::min(max_n, host.numel());
                                     const float* p = host.ptr<float>();
                                     bool nz = false;
@@ -2458,10 +2458,10 @@ namespace lfs::training {
                             for (size_t i = 0; i < hw; ++i) {
                                 const uint8_t sv = sem_u8[i];
                                 const float a = alpha_ptr[i];
-                                if (sv > lfs::training::kernels::kMaskSolidByteMin) {
+                                if (sv > geosun::splat::training::kernels::kMaskSolidByteMin) {
                                     record_solid(i, a);
-                                } else if (sv >= lfs::training::kernels::kMaskSegmentByteMin &&
-                                           sv <= lfs::training::kernels::kMaskKeepByteMin) {
+                                } else if (sv >= geosun::splat::training::kernels::kMaskSegmentByteMin &&
+                                           sv <= geosun::splat::training::kernels::kMaskKeepByteMin) {
                                     ++sky_total;
                                     if (std::isfinite(a) && a > 0.1f)
                                         ++sky_leaks;
@@ -2517,8 +2517,8 @@ namespace lfs::training {
                             const auto d2_hw = squeeze_to_hw(r_output.depth_sq);
                             if (d1_hw.ndim() == 2 && d2_hw.ndim() == 2 &&
                                 d1_hw.shape() == alpha_hw.shape() && d2_hw.shape() == alpha_hw.shape()) {
-                                const auto d1_cpu = d1_hw.to(lfs::core::DataType::Float32).cpu().contiguous();
-                                const auto d2_cpu = d2_hw.to(lfs::core::DataType::Float32).cpu().contiguous();
+                                const auto d1_cpu = d1_hw.to(geosun::splat::core::DataType::Float32).cpu().contiguous();
+                                const auto d2_cpu = d2_hw.to(geosun::splat::core::DataType::Float32).cpu().contiguous();
                                 const float* const d1_ptr = d1_cpu.ptr<float>();
                                 const float* const d2_ptr = d2_cpu.ptr<float>();
                                 std::vector<float> stds;
@@ -2570,7 +2570,7 @@ namespace lfs::training {
                         cam->release_normal_cache();
                         if (distorted_coordinates)
                             restore_normal_dimensions.set(view.width, view.height);
-                        lfs::core::Tensor prior = cam->load_and_get_normal(
+                        geosun::splat::core::Tensor prior = cam->load_and_get_normal(
                             _params.dataset.resize_factor,
                             _params.dataset.max_width,
                             _normal_prior_decode,
@@ -2584,7 +2584,7 @@ namespace lfs::training {
                             const int render_w = static_cast<int>(r_output.normal.shape()[2]);
                             if (static_cast<int>(prior.shape()[1]) != render_h ||
                                 static_cast<int>(prior.shape()[2]) != render_w) {
-                                prior = lfs::core::lanczos_resize_float_chw(
+                                prior = geosun::splat::core::lanczos_resize_float_chw(
                                     prior, render_h, render_w, 2, r_output.normal.stream());
                             }
                             if (const auto nm = compute_normal_metrics(
@@ -2596,16 +2596,16 @@ namespace lfs::training {
                             }
                             if (_params.optimization.enable_save_eval_images &&
                                 std::getenv("GSPLAT_EVAL_SAVE_NORMALS")) {
-                                const std::vector<lfs::core::Tensor> normal_maps = {
+                                const std::vector<geosun::splat::core::Tensor> normal_maps = {
                                     r_output.normal.clamp(-1.0f, 1.0f).mul(0.5f) + 0.5f,
                                     prior.clamp(-1.0f, 1.0f).mul(0.5f) + 0.5f};
-                                lfs::core::image_io::save_images_async(
+                                geosun::splat::core::image_io::save_images_async(
                                     eval_dir / (image_stems[image_idx] + "_normals.png"),
                                     normal_maps,
                                     true, // horizontal: rendered | prior
                                     4,
-                                    lfs::core::provenance_to_json(
-                                        lfs::core::make_minimal_provenance_stamp()));
+                                    geosun::splat::core::provenance_to_json(
+                                        geosun::splat::core::make_minimal_provenance_stamp()));
                             }
                         }
                     }
@@ -2643,7 +2643,7 @@ namespace lfs::training {
                         const float* const T = T_cpu.ptr<float>();
                         // GUT renders radial depth for non-pinhole lenses it rasterizes natively.
                         const bool radial_depth = !render_geometry.undistorted &&
-                                                  cam->camera_model_type() != lfs::core::CameraModelType::PINHOLE;
+                                                  cam->camera_model_type() != geosun::splat::core::CameraModelType::PINHOLE;
                         // Observed pixels live in the distorted source image; the undistorted
                         // render is sampled at the point's projection through its own camera.
                         std::vector<DepthAbsRelSample> samples;
@@ -2714,45 +2714,45 @@ namespace lfs::training {
             if (_params.optimization.enable_save_eval_images) {
                 const auto& stem = image_stems[image_idx];
                 view.eval_image_stem = stem;
-                auto stamp = _params.include_provenance ? lfs::core::make_provenance_stamp()
-                                                        : lfs::core::make_minimal_provenance_stamp();
+                auto stamp = _params.include_provenance ? geosun::splat::core::make_provenance_stamp()
+                                                        : geosun::splat::core::make_minimal_provenance_stamp();
                 if (_params.include_provenance) {
                     stamp.iteration = iteration;
-                    stamp.strategy = std::string(lfs::core::param::kStrategyMRNF);
+                    stamp.strategy = std::string(geosun::splat::core::param::kStrategyMRNF);
                 }
-                const auto metadata = lfs::core::provenance_to_json(stamp);
+                const auto metadata = geosun::splat::core::provenance_to_json(stamp);
                 auto gt_vis = image_as_float01(gt_image);
                 auto render_vis = r_output.image;
                 const size_t C = gt_vis.shape()[0], H = gt_vis.shape()[1], W = gt_vis.shape()[2];
                 const int tile_width = static_cast<int>(W);
                 const int band_height = caption_band_height(static_cast<int>(H));
-                const auto gap_column = lfs::core::Tensor::full({C, H, 4}, 1.0f, gt_vis.device());
-                const auto captioned_row = [&](const lfs::core::Tensor& left, const lfs::core::Tensor& right,
+                const auto gap_column = geosun::splat::core::Tensor::full({C, H, 4}, 1.0f, gt_vis.device());
+                const auto captioned_row = [&](const geosun::splat::core::Tensor& left, const geosun::splat::core::Tensor& right,
                                                const std::string_view pixels) {
                     const auto caption = [pixels](const std::string& image) {
                         return pixels.empty() ? image : std::format("{}, {}", image, pixels);
                     };
                     const std::array captions{ImageCaption{0, caption(source.image_labels[0])},
                                               ImageCaption{tile_width + 4, caption(source.image_labels[1])}};
-                    return lfs::core::Tensor::cat({caption_band(captions, 2 * tile_width + 4, band_height),
-                                                   lfs::core::Tensor::cat({left, gap_column, right}, 2)},
+                    return geosun::splat::core::Tensor::cat({caption_band(captions, 2 * tile_width + 4, band_height),
+                                                   geosun::splat::core::Tensor::cat({left, gap_column, right}, 2)},
                                                   1);
                 };
-                lfs::core::Tensor grid;
+                geosun::splat::core::Tensor grid;
                 if (user_mask_applied) {
                     // Rows: as rendered, with the mask applied, with the inverted mask applied inside the valid view.
                     assert(mask.is_valid() && mask.ndim() == 2);
                     const auto scored = mask_as_float01(mask);
                     const auto valid = prepared_validity.is_valid() ? mask_as_float01(prepared_validity)
-                                                                    : lfs::core::Tensor::full(scored.shape(), 1.0f,
+                                                                    : geosun::splat::core::Tensor::full(scored.shape(), 1.0f,
                                                                                               scored.device());
                     const auto left_out = (scored * -1.0f + 1.0f) * valid;
-                    const auto gap_row = lfs::core::Tensor::full({C, 4, 2 * W + 4}, 1.0f, gt_vis.device());
-                    const auto row = [&](const lfs::core::Tensor& weight, const std::string_view pixels) {
+                    const auto gap_row = geosun::splat::core::Tensor::full({C, 4, 2 * W + 4}, 1.0f, gt_vis.device());
+                    const auto row = [&](const geosun::splat::core::Tensor& weight, const std::string_view pixels) {
                         const auto w = weight.unsqueeze(0).expand({(int)C, (int)H, (int)W});
                         return captioned_row(gt_vis * w, render_vis * w, pixels);
                     };
-                    grid = lfs::core::Tensor::cat({captioned_row(gt_vis, render_vis, "Unmasked"), gap_row,
+                    grid = geosun::splat::core::Tensor::cat({captioned_row(gt_vis, render_vis, "Unmasked"), gap_row,
                                                    row(scored, "Mask"), gap_row, row(left_out, "Inverted")},
                                                   1);
                 } else {
@@ -2764,11 +2764,11 @@ namespace lfs::training {
                     }
                     grid = captioned_row(gt_vis, render_vis, "");
                 }
-                lfs::core::image_io::save_image_async(eval_dir / (stem + ".png"), grid.contiguous(), metadata);
+                geosun::splat::core::image_io::save_image_async(eval_dir / (stem + ".png"), grid.contiguous(), metadata);
                 if (flip_map.is_valid()) {
-                    lfs::core::image_io::save_image_async(
+                    geosun::splat::core::image_io::save_image_async(
                         flip_dir / (stem + ".png"),
-                        flip_error_image(flip_map).to(lfs::core::DataType::Float32).div(255.0f));
+                        flip_error_image(flip_map).to(geosun::splat::core::DataType::Float32).div(255.0f));
                 }
                 saved_images++;
             }
@@ -2779,7 +2779,7 @@ namespace lfs::training {
         // Wait for queued eval PNGs before returning so callers can read them
         // without racing the BatchImageSaver workers.
         if (_params.optimization.enable_save_eval_images) {
-            lfs::core::image_io::wait_for_pending_saves();
+            geosun::splat::core::image_io::wait_for_pending_saves();
         }
 
         if (lpips_start_event != nullptr)
@@ -2793,7 +2793,7 @@ namespace lfs::training {
 
         if (_lpips_metric) {
             _lpips_metric->release_activations();
-            lfs::core::Tensor::trim_memory_pool();
+            geosun::splat::core::Tensor::trim_memory_pool();
         }
         if (result.cancelled) {
             LOG_INFO("Evaluation stopped at iteration {} after {} views", iteration, result.views.size());
@@ -2917,9 +2917,9 @@ namespace lfs::training {
         }
 
         if (_params.optimization.enable_save_eval_images) {
-            std::cout << "Saved " << saved_images << " evaluation images to: " << lfs::core::path_to_utf8(eval_dir) << std::endl;
+            std::cout << "Saved " << saved_images << " evaluation images to: " << geosun::splat::core::path_to_utf8(eval_dir) << std::endl;
         }
 
         return result;
     }
-} // namespace lfs::training
+} // namespace geosun::splat::training

@@ -10,7 +10,7 @@
 #include <limits>
 #include <string_view>
 
-namespace lfs::core {
+namespace geosun::splat::core {
 
     [[nodiscard]] inline size_t checked_product(const size_t left,
                                                 const size_t right,
@@ -36,4 +36,4 @@ namespace lfs::core {
                    : left * right;
     }
 
-} // namespace lfs::core
+} // namespace geosun::splat::core

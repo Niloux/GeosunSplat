@@ -6,10 +6,10 @@
 #include "core/splat_data.hpp"
 #include "training/optimizer/adam_optimizer.hpp"
 
-namespace lfs::training {
+namespace geosun::splat::training {
     namespace {
 
-        [[nodiscard]] std::size_t tensor_logical_bytes(const lfs::core::Tensor& tensor) {
+        [[nodiscard]] std::size_t tensor_logical_bytes(const geosun::splat::core::Tensor& tensor) {
             if (!tensor.is_valid() || tensor.numel() == 0) {
                 return 0;
             }
@@ -17,7 +17,7 @@ namespace lfs::training {
         }
 
         /// Capacity-backed footprint (row capacity × trailing dims × dtype).
-        [[nodiscard]] std::size_t tensor_reserved_bytes(const lfs::core::Tensor& tensor) {
+        [[nodiscard]] std::size_t tensor_reserved_bytes(const geosun::splat::core::Tensor& tensor) {
             if (!tensor.is_valid()) {
                 return 0;
             }
@@ -30,7 +30,7 @@ namespace lfs::training {
                     row_elems *= tensor.shape()[dim];
                 }
             }
-            return tensor.committed_rows() * row_elems * lfs::core::dtype_size(tensor.dtype());
+            return tensor.committed_rows() * row_elems * geosun::splat::core::dtype_size(tensor.dtype());
         }
 
     } // namespace
@@ -124,4 +124,4 @@ namespace lfs::training {
                           static_cast<double>(reserved));
     }
 
-} // namespace lfs::training
+} // namespace geosun::splat::training

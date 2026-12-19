@@ -18,7 +18,7 @@
 struct CUstream_st;
 using cudaStream_t = CUstream_st*;
 
-namespace lfs::io {
+namespace geosun::splat::io {
     struct MaskedImageFill;
 
     enum class DecodeFormat {
@@ -90,7 +90,7 @@ namespace lfs::io {
                              cudaStream_t stream = nullptr);
 
         // High-level tensor decode helpers preserving v1.2.4 resize & mask math.
-        lfs::core::Tensor load_image_gpu(
+        geosun::splat::core::Tensor load_image_gpu(
             const std::filesystem::path& path,
             int resize_factor = 1,
             int max_width = 0,
@@ -99,7 +99,7 @@ namespace lfs::io {
             bool output_uint8 = false,
             const MaskedImageFill* masked_fill = nullptr);
 
-        lfs::core::Tensor load_image_from_memory_gpu(
+        geosun::splat::core::Tensor load_image_from_memory_gpu(
             const std::vector<uint8_t>& jpeg_data,
             int resize_factor = 1,
             int max_width = 0,
@@ -108,13 +108,13 @@ namespace lfs::io {
             bool output_uint8 = false,
             const MaskedImageFill* masked_fill = nullptr);
 
-        std::vector<lfs::core::Tensor> decode_jpeg_batch_from_spans(
+        std::vector<geosun::splat::core::Tensor> decode_jpeg_batch_from_spans(
             const std::vector<std::pair<const uint8_t*, size_t>>& jpeg_spans,
             void* cuda_stream = nullptr,
             bool output_uint8 = false,
             bool synchronize = true,
-            std::vector<lfs::core::Tensor*>* reusable_hwc = nullptr,
-            std::vector<lfs::core::Tensor*>* reusable_outputs = nullptr);
+            std::vector<geosun::splat::core::Tensor*>* reusable_hwc = nullptr,
+            std::vector<geosun::splat::core::Tensor*>* reusable_outputs = nullptr);
 
         [[nodiscard]] uint64_t nvjpeg_decode_count() const noexcept;
         [[nodiscard]] uint64_t fallback_decode_count() const noexcept;
@@ -126,7 +126,7 @@ namespace lfs::io {
 
     // Derived disk-cache JPEG encoder backed by libjpeg-turbo (4:4:4 sampling).
     [[nodiscard]] std::vector<uint8_t> encode_rgb_to_jpeg(
-        const lfs::core::Tensor& image,
+        const geosun::splat::core::Tensor& image,
         int quality = 95,
         void* cuda_stream = nullptr);
 
@@ -136,12 +136,12 @@ namespace lfs::io {
     [[nodiscard]] bool is_lossless_sidecar_cache(const std::vector<uint8_t>& bytes) noexcept;
 
     [[nodiscard]] std::vector<uint8_t> encode_rgb_to_lossless_sidecar(
-        const lfs::core::Tensor& image,
+        const geosun::splat::core::Tensor& image,
         RgbLayout layout,
         void* cuda_stream = nullptr);
 
     [[nodiscard]] std::vector<uint8_t> encode_grayscale_to_lossless_sidecar(
-        const lfs::core::Tensor& image,
+        const geosun::splat::core::Tensor& image,
         void* cuda_stream = nullptr,
         bool eight_bit = false);
 
@@ -149,7 +149,7 @@ namespace lfs::io {
     //   UInt8  -> DataType::UInt8
     //   UInt16 -> DataType::Float16 (raw uint16_t container)
     //   Float32 -> DataType::Float32
-    [[nodiscard]] lfs::core::Tensor decode_lossless_sidecar_raw_to_gpu(
+    [[nodiscard]] geosun::splat::core::Tensor decode_lossless_sidecar_raw_to_gpu(
         std::span<const uint8_t> bytes,
         void* cuda_stream = nullptr);
 
@@ -157,11 +157,11 @@ namespace lfs::io {
     // Decodes UInt16 sidecars into normalized Float32 [0,1] (using normalize_mask_u16
     // when exact_mask is true), UInt8 into UInt8 when allow_uint8 is true (else Float32),
     // and Float32 verbatim. RGB returns interleaved [H,W,3]; grayscale returns [H,W].
-    [[nodiscard]] lfs::core::Tensor decode_lossless_sidecar_to_gpu(
+    [[nodiscard]] geosun::splat::core::Tensor decode_lossless_sidecar_to_gpu(
         std::span<const uint8_t> bytes,
         void* cuda_stream = nullptr,
         bool synchronize = true,
         bool allow_uint8 = false,
         bool exact_mask = false);
 
-} // namespace lfs::io
+} // namespace geosun::splat::io

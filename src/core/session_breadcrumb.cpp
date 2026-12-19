@@ -26,10 +26,10 @@
 #include <unistd.h>
 #endif
 
-namespace lfs::core {
+namespace geosun::splat::core {
 
     namespace {
-        namespace fs = lfs::core::native_fs;
+        namespace fs = geosun::splat::core::native_fs;
         using json = nlohmann::json;
 
         constexpr std::uintmax_t PREVIOUS_LOG_MAX_BYTES = 1024ULL * 1024ULL;
@@ -185,4 +185,4 @@ namespace lfs::core {
         }
     }
 
-} // namespace lfs::core
+} // namespace geosun::splat::core

@@ -8,7 +8,7 @@
 #include <cuda_runtime.h>
 #include <vector>
 
-namespace lfs::training::kernels {
+namespace geosun::splat::training::kernels {
 
     enum class DepthPriorType : int {
         Auto = 0,
@@ -219,4 +219,4 @@ namespace lfs::training::kernels {
         float* prior_depth_out = nullptr,
         bool enable_shallow_median = false);
 
-} // namespace lfs::training::kernels
+} // namespace geosun::splat::training::kernels

@@ -6,7 +6,7 @@
 #include <archive.h>
 #include <archive_entry.h>
 
-namespace lfs::io {
+namespace geosun::splat::io {
 
     // Archive member names are UTF-8. Windows asks libarchive for UTF-8 names
     // explicitly; on POSIX the native spelling already is the UTF-8 byte string,
@@ -35,4 +35,4 @@ namespace lfs::io {
 #endif
     }
 
-} // namespace lfs::io
+} // namespace geosun::splat::io

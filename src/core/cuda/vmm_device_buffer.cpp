@@ -19,7 +19,7 @@
 #include <utility>
 #include <vector>
 
-namespace lfs::core {
+namespace geosun::splat::core {
 
     namespace {
         [[nodiscard]] std::string driver_error_text(const CUresult status) {
@@ -117,7 +117,7 @@ namespace lfs::core {
                     const std::size_t updated =
                         g_standalone_vmm_committed_bytes.fetch_add(delta, std::memory_order_relaxed) + delta;
                     if (notify_profiler) {
-                        lfs::diagnostics::VramProfiler::instance().setCudaStandaloneVmmBytes(updated);
+                        geosun::splat::diagnostics::VramProfiler::instance().setCudaStandaloneVmmBytes(updated);
                     }
                 }
             } else {
@@ -128,7 +128,7 @@ namespace lfs::core {
                     const std::size_t updated =
                         g_standalone_vmm_committed_bytes.fetch_sub(delta, std::memory_order_relaxed) - delta;
                     if (notify_profiler) {
-                        lfs::diagnostics::VramProfiler::instance().setCudaStandaloneVmmBytes(updated);
+                        geosun::splat::diagnostics::VramProfiler::instance().setCudaStandaloneVmmBytes(updated);
                     }
                 }
             }
@@ -364,4 +364,4 @@ namespace lfs::core {
         adjust_vmm_accounting(old_committed, 0, track_standalone_vmm_, true);
     }
 
-} // namespace lfs::core
+} // namespace geosun::splat::core

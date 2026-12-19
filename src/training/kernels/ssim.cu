@@ -1992,8 +1992,8 @@ namespace {
     }
 
     template <typename Fn>
-    void dispatch_target_ptr(const lfs::core::Tensor& target, Fn&& fn) {
-        if (target.dtype() == lfs::core::DataType::UInt8) {
+    void dispatch_target_ptr(const geosun::splat::core::Tensor& target, Fn&& fn) {
+        if (target.dtype() == geosun::splat::core::DataType::UInt8) {
             fn(target.ptr<uint8_t>());
         } else {
             fn(target.ptr<float>());
@@ -2001,8 +2001,8 @@ namespace {
     }
 
     template <typename Fn>
-    void dispatch_mask_ptr(const lfs::core::Tensor& mask, Fn&& fn) {
-        if (mask.dtype() == lfs::core::DataType::UInt8 || mask.dtype() == lfs::core::DataType::Bool) {
+    void dispatch_mask_ptr(const geosun::splat::core::Tensor& mask, Fn&& fn) {
+        if (mask.dtype() == geosun::splat::core::DataType::UInt8 || mask.dtype() == geosun::splat::core::DataType::Bool) {
             fn(mask.ptr<uint8_t>());
         } else {
             fn(mask.ptr<float>());
@@ -2012,16 +2012,16 @@ namespace {
 } // anonymous namespace
 
 // LibTorch-Free API
-namespace lfs::training::kernels {
+namespace geosun::splat::training::kernels {
 
     namespace {
         void validate_ssim_context(const SSIMContext& ctx) {
             validate_loss_context_images(ctx.img1, ctx.img2, ctx.original_h, ctx.original_w);
-            const auto validate_derivative = [&](const lfs::core::Tensor& tensor, const std::string_view name) {
-                LFS_ASSERT_MSG(tensor.is_valid() && tensor.device() == lfs::core::Device::CUDA &&
-                                   tensor.dtype() == lfs::core::DataType::Float16 &&
+            const auto validate_derivative = [&](const geosun::splat::core::Tensor& tensor, const std::string_view name) {
+                LFS_ASSERT_MSG(tensor.is_valid() && tensor.device() == geosun::splat::core::Device::CUDA &&
+                                   tensor.dtype() == geosun::splat::core::DataType::Float16 &&
                                    tensor.is_contiguous() && tensor.shape() == ctx.img1.shape(),
-                               lfs::core::detail::format_cuda_safe(
+                               geosun::splat::core::detail::format_cuda_safe(
                                    "{} must be a contiguous Float16 CUDA tensor matching {} (shape={})",
                                    name, ctx.img1.shape().str(), tensor.shape().str()));
             };
@@ -2032,31 +2032,31 @@ namespace lfs::training::kernels {
 
         // A masked loss normalizes by the host value when the forward was given one, else by
         // the scalar its reduction left on the device, so the step never reads it back.
-        std::pair<float, const float*> loss_normalization(const float host_value, const lfs::core::Tensor& device_value) {
+        std::pair<float, const float*> loss_normalization(const float host_value, const geosun::splat::core::Tensor& device_value) {
             if (host_value > 0.0f) {
                 LFS_ASSERT_MSG(std::isfinite(host_value), "Masked loss normalization must be finite");
                 return {1.0f / host_value, nullptr};
             }
-            LFS_ASSERT_MSG(device_value.is_valid() && device_value.device() == lfs::core::Device::CUDA &&
-                               device_value.dtype() == lfs::core::DataType::Float32 && device_value.numel() == 1,
+            LFS_ASSERT_MSG(device_value.is_valid() && device_value.device() == geosun::splat::core::Device::CUDA &&
+                               device_value.dtype() == geosun::splat::core::DataType::Float32 && device_value.numel() == 1,
                            "Masked loss needs a host or a device normalization");
             return {0.0f, device_value.ptr<float>()};
         }
 
         // Float [H, W] weights whose sum, times the channels, normalizes the loss in place of the mask's.
-        const float* denominator_weight_ptr(const lfs::core::Tensor& weight, const int H, const int W) {
+        const float* denominator_weight_ptr(const geosun::splat::core::Tensor& weight, const int H, const int W) {
             if (!weight.is_valid())
                 return nullptr;
-            LFS_ASSERT_MSG(weight.device() == lfs::core::Device::CUDA && weight.dtype() == lfs::core::DataType::Float32 &&
+            LFS_ASSERT_MSG(weight.device() == geosun::splat::core::Device::CUDA && weight.dtype() == geosun::splat::core::DataType::Float32 &&
                                weight.is_contiguous() && weight.numel() == static_cast<size_t>(H) * W,
                            "Loss denominator weight must be a contiguous Float32 CUDA [H, W] tensor");
             return weight.ptr<float>();
         }
     } // namespace
 
-    std::pair<lfs::core::Tensor, SSIMContext> ssim_forward(
-        const lfs::core::Tensor& img1_input,
-        const lfs::core::Tensor& img2_input,
+    std::pair<geosun::splat::core::Tensor, SSIMContext> ssim_forward(
+        const geosun::splat::core::Tensor& img1_input,
+        const geosun::splat::core::Tensor& img2_input,
         bool apply_valid_padding) {
 
         const float C1 = 0.01f * 0.01f;
@@ -2078,18 +2078,18 @@ namespace lfs::training::kernels {
         dim3 block(BLOCK_X, BLOCK_Y);
 
         // Output SSIM map
-        auto ssim_map = lfs::core::Tensor::zeros(img1.shape(), lfs::core::Device::CUDA);
+        auto ssim_map = geosun::splat::core::Tensor::zeros(img1.shape(), geosun::splat::core::Device::CUDA);
 
-        auto dm_dmu1 = lfs::core::Tensor::zeros(img1.shape(), lfs::core::Device::CUDA,
-                                                lfs::core::DataType::Float16);
-        auto dm_dsigma1_sq = lfs::core::Tensor::zeros(img1.shape(), lfs::core::Device::CUDA,
-                                                      lfs::core::DataType::Float16);
-        auto dm_dsigma12 = lfs::core::Tensor::zeros(img1.shape(), lfs::core::Device::CUDA,
-                                                    lfs::core::DataType::Float16);
+        auto dm_dmu1 = geosun::splat::core::Tensor::zeros(img1.shape(), geosun::splat::core::Device::CUDA,
+                                                geosun::splat::core::DataType::Float16);
+        auto dm_dsigma1_sq = geosun::splat::core::Tensor::zeros(img1.shape(), geosun::splat::core::Device::CUDA,
+                                                      geosun::splat::core::DataType::Float16);
+        auto dm_dsigma12 = geosun::splat::core::Tensor::zeros(img1.shape(), geosun::splat::core::Device::CUDA,
+                                                    geosun::splat::core::DataType::Float16);
 
         dispatch_target_ptr(img2, [&](auto* img2_ptr) {
             using TargetT = std::remove_cv_t<std::remove_pointer_t<decltype(img2_ptr)>>;
-            fusedssimCUDA<TargetT><<<grid, block, 0, lfs::core::getCurrentCUDAStream()>>>(
+            fusedssimCUDA<TargetT><<<grid, block, 0, geosun::splat::core::getCurrentCUDAStream()>>>(
                 H, W, C, C1, C2,
                 img1.ptr<float>(),
                 img2_ptr,
@@ -2098,7 +2098,7 @@ namespace lfs::training::kernels {
                 dm_dmu1.ptr<__half>(),
                 dm_dsigma1_sq.ptr<__half>(),
                 dm_dsigma12.ptr<__half>());
-            LFS_CUDA_LAUNCH_CHECK(lfs::core::getCurrentCUDAStream(), "training.ssim.forward");
+            LFS_CUDA_LAUNCH_CHECK(geosun::splat::core::getCurrentCUDAStream(), "training.ssim.forward");
         });
 
         // Store original dimensions
@@ -2107,7 +2107,7 @@ namespace lfs::training::kernels {
 
         // Apply valid padding (crop 5 pixels from each side) using efficient view slicing
         // Then compute mean using optimized tensor reduction (matches PyTorch speed!)
-        lfs::core::Tensor ssim_map_cropped = ssim_map;
+        geosun::splat::core::Tensor ssim_map_cropped = ssim_map;
         if (apply_valid_padding) {
             if (H > 10) {
                 ssim_map_cropped = ssim_map_cropped.slice(2, 5, H - 5);
@@ -2119,7 +2119,7 @@ namespace lfs::training::kernels {
 
         // Use tensor library's optimized mean (warp reductions + vectorized loads)
         // CRITICAL FIX: Return Tensor (on GPU) instead of syncing to CPU with .item<float>()!
-        lfs::core::Tensor ssim_value_tensor = ssim_map_cropped.mean(); // Keep on GPU!
+        geosun::splat::core::Tensor ssim_value_tensor = ssim_map_cropped.mean(); // Keep on GPU!
 
         // Save context for backward
         SSIMContext ctx;
@@ -2136,8 +2136,8 @@ namespace lfs::training::kernels {
     }
 
     SSIMMapResult ssim_forward_map(
-        const lfs::core::Tensor& img1_input,
-        const lfs::core::Tensor& img2_input,
+        const geosun::splat::core::Tensor& img1_input,
+        const geosun::splat::core::Tensor& img2_input,
         const bool apply_valid_padding) {
 
         constexpr float C1 = 0.01f * 0.01f;
@@ -2155,28 +2155,28 @@ namespace lfs::training::kernels {
         const dim3 grid((W + BLOCK_X - 1) / BLOCK_X, (H + BLOCK_Y - 1) / BLOCK_Y, N);
         const dim3 block(BLOCK_X, BLOCK_Y);
 
-        auto ssim_map = lfs::core::Tensor::zeros(img1.shape(), lfs::core::Device::CUDA);
-        auto cs_map = lfs::core::Tensor::zeros(img1.shape(), lfs::core::Device::CUDA);
+        auto ssim_map = geosun::splat::core::Tensor::zeros(img1.shape(), geosun::splat::core::Device::CUDA);
+        auto cs_map = geosun::splat::core::Tensor::zeros(img1.shape(), geosun::splat::core::Device::CUDA);
         // dm_* fp16 (map path still materializes them for SSIMContext).
-        auto dm_dmu1 = lfs::core::Tensor::zeros(img1.shape(), lfs::core::Device::CUDA,
-                                                lfs::core::DataType::Float16);
-        auto dm_dsigma1_sq = lfs::core::Tensor::zeros(img1.shape(), lfs::core::Device::CUDA,
-                                                      lfs::core::DataType::Float16);
-        auto dm_dsigma12 = lfs::core::Tensor::zeros(img1.shape(), lfs::core::Device::CUDA,
-                                                    lfs::core::DataType::Float16);
+        auto dm_dmu1 = geosun::splat::core::Tensor::zeros(img1.shape(), geosun::splat::core::Device::CUDA,
+                                                geosun::splat::core::DataType::Float16);
+        auto dm_dsigma1_sq = geosun::splat::core::Tensor::zeros(img1.shape(), geosun::splat::core::Device::CUDA,
+                                                      geosun::splat::core::DataType::Float16);
+        auto dm_dsigma12 = geosun::splat::core::Tensor::zeros(img1.shape(), geosun::splat::core::Device::CUDA,
+                                                    geosun::splat::core::DataType::Float16);
 
         dispatch_target_ptr(img2, [&](auto* img2_ptr) {
             using TargetT = std::remove_cv_t<std::remove_pointer_t<decltype(img2_ptr)>>;
-            fusedssimCUDA<TargetT><<<grid, block, 0, lfs::core::getCurrentCUDAStream()>>>(
+            fusedssimCUDA<TargetT><<<grid, block, 0, geosun::splat::core::getCurrentCUDAStream()>>>(
                 H, W, C, C1, C2,
                 img1.ptr<float>(), img2_ptr,
                 ssim_map.ptr<float>(), cs_map.ptr<float>(),
                 dm_dmu1.ptr<__half>(),
                 dm_dsigma1_sq.ptr<__half>(), dm_dsigma12.ptr<__half>());
-            LFS_CUDA_LAUNCH_CHECK(lfs::core::getCurrentCUDAStream(), "training.ssim.forward_map");
+            LFS_CUDA_LAUNCH_CHECK(geosun::splat::core::getCurrentCUDAStream(), "training.ssim.forward_map");
         });
 
-        lfs::core::Tensor ssim_map_for_mean = ssim_map;
+        geosun::splat::core::Tensor ssim_map_for_mean = ssim_map;
         if (apply_valid_padding) {
             if (H > 10) {
                 ssim_map_for_mean = ssim_map_for_mean.slice(2, 5, H - 5);
@@ -2201,16 +2201,16 @@ namespace lfs::training::kernels {
                 .apply_valid_padding = apply_valid_padding}};
     }
 
-    lfs::core::Tensor masked_ssim_map_forward(
-        const lfs::core::Tensor& pred_input, const lfs::core::Tensor& target_input,
-        const lfs::core::Tensor& mask_input) {
+    geosun::splat::core::Tensor masked_ssim_map_forward(
+        const geosun::splat::core::Tensor& pred_input, const geosun::splat::core::Tensor& target_input,
+        const geosun::splat::core::Tensor& mask_input) {
         auto images = prepare_loss_images(pred_input, target_input);
         auto& pred = images.prediction;
         auto& target = images.target;
         const auto dtype = mask_input.dtype();
         const auto mask = prepare_loss_mask(
-            mask_input.to(lfs::core::Device::CUDA).to(dtype == lfs::core::DataType::UInt8 || dtype == lfs::core::DataType::Bool ? dtype : lfs::core::DataType::Float32), pred);
-        auto map = lfs::core::Tensor::empty(pred.shape(), lfs::core::Device::CUDA);
+            mask_input.to(geosun::splat::core::Device::CUDA).to(dtype == geosun::splat::core::DataType::UInt8 || dtype == geosun::splat::core::DataType::Bool ? dtype : geosun::splat::core::DataType::Float32), pred);
+        auto map = geosun::splat::core::Tensor::empty(pred.shape(), geosun::splat::core::Device::CUDA);
         const int N = pred.shape()[0], C = pred.shape()[1], H = pred.shape()[2], W = pred.shape()[3];
         const dim3 grid((W + BLOCK_X - 1) / BLOCK_X, (H + BLOCK_Y - 1) / BLOCK_Y, N);
         const dim3 block(BLOCK_X, BLOCK_Y);
@@ -2218,19 +2218,19 @@ namespace lfs::training::kernels {
             using TargetT = std::remove_cv_t<std::remove_pointer_t<decltype(target_ptr)>>;
             dispatch_mask_ptr(mask, [&](auto* mask_ptr) {
                 using MaskT = std::remove_cv_t<std::remove_pointer_t<decltype(mask_ptr)>>;
-                maskedSSIMMapCUDA<TargetT, MaskT><<<grid, block, 0, lfs::core::getCurrentCUDAStream()>>>(
+                maskedSSIMMapCUDA<TargetT, MaskT><<<grid, block, 0, geosun::splat::core::getCurrentCUDAStream()>>>(
                     H, W, C, pred.ptr<float>(), target_ptr, mask_ptr, map.ptr<float>());
-                LFS_CUDA_LAUNCH_CHECK(lfs::core::getCurrentCUDAStream(), "training.ssim.masked_metric_map");
+                LFS_CUDA_LAUNCH_CHECK(geosun::splat::core::getCurrentCUDAStream(), "training.ssim.masked_metric_map");
             });
         });
         return map;
     }
 
     void ssim_error_map_forward(
-        const lfs::core::Tensor& img1_input,
-        const lfs::core::Tensor& img2_input,
+        const geosun::splat::core::Tensor& img1_input,
+        const geosun::splat::core::Tensor& img2_input,
         SSIMMapWorkspace& workspace,
-        lfs::core::Tensor& error_map,
+        geosun::splat::core::Tensor& error_map,
         bool contrast_structure_only) {
 
         constexpr float C1 = 0.01f * 0.01f;
@@ -2240,7 +2240,7 @@ namespace lfs::training::kernels {
         auto& img1 = prepared_images.prediction;
         auto& img2 = prepared_images.target;
         LFS_ASSERT_MSG(img1.shape()[0] == 1,
-                       lfs::core::detail::format_cuda_safe(
+                       geosun::splat::core::detail::format_cuda_safe(
                            "SSIM error maps require a single-image batch (shape={})",
                            img1.shape().str()));
 
@@ -2256,32 +2256,32 @@ namespace lfs::training::kernels {
 
         dispatch_target_ptr(img2, [&](auto* img2_ptr) {
             using TargetT = std::remove_cv_t<std::remove_pointer_t<decltype(img2_ptr)>>;
-            fusedssimCUDA<TargetT><<<grid, block, 0, lfs::core::getCurrentCUDAStream()>>>(
+            fusedssimCUDA<TargetT><<<grid, block, 0, geosun::splat::core::getCurrentCUDAStream()>>>(
                 H, W, C, C1, C2,
                 img1.ptr<float>(), img2_ptr,
                 workspace.ssim_map.ptr<float>(),
                 workspace.cs_map.ptr<float>(),
                 static_cast<__half*>(nullptr), static_cast<__half*>(nullptr),
                 static_cast<__half*>(nullptr));
-            LFS_CUDA_LAUNCH_CHECK(lfs::core::getCurrentCUDAStream(), "training.ssim.error_map_forward");
+            LFS_CUDA_LAUNCH_CHECK(geosun::splat::core::getCurrentCUDAStream(), "training.ssim.error_map_forward");
         });
 
         if (!error_map.is_valid() ||
-            error_map.device() != lfs::core::Device::CUDA ||
-            error_map.dtype() != lfs::core::DataType::Float32 ||
+            error_map.device() != geosun::splat::core::Device::CUDA ||
+            error_map.dtype() != geosun::splat::core::DataType::Float32 ||
             !error_map.is_contiguous() ||
             error_map.ndim() != 2 ||
             error_map.shape()[0] != static_cast<size_t>(H) ||
             error_map.shape()[1] != static_cast<size_t>(W)) {
-            error_map = lfs::core::Tensor::empty({static_cast<size_t>(H), static_cast<size_t>(W)},
-                                                 lfs::core::Device::CUDA);
+            error_map = geosun::splat::core::Tensor::empty({static_cast<size_t>(H), static_cast<size_t>(W)},
+                                                 geosun::splat::core::Device::CUDA);
         }
 
         launch_ssim_to_error_map(
             contrast_structure_only ? workspace.cs_map : workspace.ssim_map, error_map);
     }
 
-    lfs::core::Tensor ssim_backward(
+    geosun::splat::core::Tensor ssim_backward(
         const SSIMContext& ctx,
         float grad_loss) {
 
@@ -2310,7 +2310,7 @@ namespace lfs::training::kernels {
         float grad_per_pixel = grad_loss / static_cast<float>(numel);
 
         // Create gradient tensor for cropped region
-        auto dL_dmap = lfs::core::Tensor::zeros(ctx.img1.shape(), lfs::core::Device::CUDA);
+        auto dL_dmap = geosun::splat::core::Tensor::zeros(ctx.img1.shape(), geosun::splat::core::Device::CUDA);
 
         auto cropped_view = dL_dmap;
         if (ctx.apply_valid_padding && ctx.original_h > 10) {
@@ -2322,7 +2322,7 @@ namespace lfs::training::kernels {
         cropped_view.fill_(grad_per_pixel, nullptr);
 
         // Allocate output gradient
-        auto dL_dimg1 = lfs::core::Tensor::zeros(ctx.img1.shape(), lfs::core::Device::CUDA);
+        auto dL_dimg1 = geosun::splat::core::Tensor::zeros(ctx.img1.shape(), geosun::splat::core::Device::CUDA);
 
         // Launch backward kernel
         dim3 grid((ctx.original_w + BLOCK_X - 1) / BLOCK_X,
@@ -2332,7 +2332,7 @@ namespace lfs::training::kernels {
 
         dispatch_target_ptr(ctx.img2, [&](auto* img2_ptr) {
             using TargetT = std::remove_cv_t<std::remove_pointer_t<decltype(img2_ptr)>>;
-            fusedssim_backwardCUDA<TargetT><<<grid, block, 0, lfs::core::getCurrentCUDAStream()>>>(
+            fusedssim_backwardCUDA<TargetT><<<grid, block, 0, geosun::splat::core::getCurrentCUDAStream()>>>(
                 ctx.original_h, ctx.original_w, static_cast<int>(C), C1, C2,
                 ctx.img1.ptr<float>(),
                 img2_ptr,
@@ -2341,20 +2341,20 @@ namespace lfs::training::kernels {
                 ctx.dm_dmu1.ptr<__half>(),
                 ctx.dm_dsigma1_sq.ptr<__half>(),
                 ctx.dm_dsigma12.ptr<__half>());
-            LFS_CUDA_LAUNCH_CHECK(lfs::core::getCurrentCUDAStream(), "training.ssim.backward");
+            LFS_CUDA_LAUNCH_CHECK(geosun::splat::core::getCurrentCUDAStream(), "training.ssim.backward");
         });
 
         return dL_dimg1;
     }
 
-    lfs::core::Tensor ssim_backward_with_grad_map(
+    geosun::splat::core::Tensor ssim_backward_with_grad_map(
         const SSIMContext& ctx,
-        const lfs::core::Tensor& dL_dmap) {
+        const geosun::splat::core::Tensor& dL_dmap) {
 
         validate_ssim_context(ctx);
         auto gradient_map = prepare_loss_prediction(dL_dmap, "SSIM gradient map");
         LFS_ASSERT_MSG(gradient_map.shape() == ctx.img1.shape(),
-                       lfs::core::detail::format_cuda_safe(
+                       geosun::splat::core::detail::format_cuda_safe(
                            "SSIM gradient map must match the context image (gradient={}, image={})",
                            gradient_map.shape().str(), ctx.img1.shape().str()));
 
@@ -2363,28 +2363,28 @@ namespace lfs::training::kernels {
         const size_t N = ctx.img1.shape()[0];
         const size_t C = ctx.img1.shape()[1];
 
-        auto dL_dimg1 = lfs::core::Tensor::zeros(ctx.img1.shape(), lfs::core::Device::CUDA);
+        auto dL_dimg1 = geosun::splat::core::Tensor::zeros(ctx.img1.shape(), geosun::splat::core::Device::CUDA);
         const dim3 grid((ctx.original_w + BLOCK_X - 1) / BLOCK_X,
                         (ctx.original_h + BLOCK_Y - 1) / BLOCK_Y, N);
         const dim3 block(BLOCK_X, BLOCK_Y);
 
         dispatch_target_ptr(ctx.img2, [&](auto* img2_ptr) {
             using TargetT = std::remove_cv_t<std::remove_pointer_t<decltype(img2_ptr)>>;
-            fusedssim_backwardCUDA<TargetT><<<grid, block, 0, lfs::core::getCurrentCUDAStream()>>>(
+            fusedssim_backwardCUDA<TargetT><<<grid, block, 0, geosun::splat::core::getCurrentCUDAStream()>>>(
                 ctx.original_h, ctx.original_w, static_cast<int>(C), C1, C2,
                 ctx.img1.ptr<float>(), img2_ptr, gradient_map.ptr<float>(),
                 dL_dimg1.ptr<float>(), ctx.dm_dmu1.ptr<__half>(),
                 ctx.dm_dsigma1_sq.ptr<__half>(), ctx.dm_dsigma12.ptr<__half>());
-            LFS_CUDA_LAUNCH_CHECK(lfs::core::getCurrentCUDAStream(), "training.ssim.backward_grad_map");
+            LFS_CUDA_LAUNCH_CHECK(geosun::splat::core::getCurrentCUDAStream(), "training.ssim.backward_grad_map");
         });
 
         return dL_dimg1;
     }
 
     // Version with pre-allocated workspace
-    std::pair<lfs::core::Tensor, SSIMContext> ssim_forward(
-        const lfs::core::Tensor& img1_input,
-        const lfs::core::Tensor& img2_input,
+    std::pair<geosun::splat::core::Tensor, SSIMContext> ssim_forward(
+        const geosun::splat::core::Tensor& img1_input,
+        const geosun::splat::core::Tensor& img2_input,
         SSIMWorkspace& workspace,
         bool apply_valid_padding) {
 
@@ -2417,7 +2417,7 @@ namespace lfs::training::kernels {
 
         dispatch_target_ptr(img2, [&](auto* img2_ptr) {
             using TargetT = std::remove_cv_t<std::remove_pointer_t<decltype(img2_ptr)>>;
-            fusedssimCUDA<TargetT><<<grid, block, 0, lfs::core::getCurrentCUDAStream()>>>(
+            fusedssimCUDA<TargetT><<<grid, block, 0, geosun::splat::core::getCurrentCUDAStream()>>>(
                 H, W, C, C1, C2,
                 img1.ptr<float>(),
                 img2_ptr,
@@ -2426,7 +2426,7 @@ namespace lfs::training::kernels {
                 workspace.dm_dmu1.ptr<__half>(),
                 workspace.dm_dsigma1_sq.ptr<__half>(),
                 workspace.dm_dsigma12.ptr<__half>());
-            LFS_CUDA_LAUNCH_CHECK(lfs::core::getCurrentCUDAStream(), "training.ssim.forward");
+            LFS_CUDA_LAUNCH_CHECK(geosun::splat::core::getCurrentCUDAStream(), "training.ssim.forward");
         });
 
         // Store original dimensions
@@ -2442,7 +2442,7 @@ namespace lfs::training::kernels {
             workspace.ssim_map.stream());
         // The returned scalar aliases the workspace and must be consumed before
         // the next forward using this workspace.
-        lfs::core::Tensor ssim_value_tensor = workspace.reduction_result;
+        geosun::splat::core::Tensor ssim_value_tensor = workspace.reduction_result;
 
         // Save context for backward (reference workspace buffers, not copies!)
         SSIMContext ctx;
@@ -2459,7 +2459,7 @@ namespace lfs::training::kernels {
     }
 
     // Optimized version with pre-allocated workspace
-    lfs::core::Tensor ssim_backward(
+    geosun::splat::core::Tensor ssim_backward(
         const SSIMContext& ctx,
         SSIMWorkspace& workspace,
         float grad_loss) {
@@ -2509,7 +2509,7 @@ namespace lfs::training::kernels {
 
         dispatch_target_ptr(ctx.img2, [&](auto* img2_ptr) {
             using TargetT = std::remove_cv_t<std::remove_pointer_t<decltype(img2_ptr)>>;
-            fusedssim_backwardCUDA<TargetT><<<grid, block, 0, lfs::core::getCurrentCUDAStream()>>>(
+            fusedssim_backwardCUDA<TargetT><<<grid, block, 0, geosun::splat::core::getCurrentCUDAStream()>>>(
                 ctx.original_h, ctx.original_w, static_cast<int>(C), C1, C2,
                 ctx.img1.ptr<float>(),
                 img2_ptr,
@@ -2518,7 +2518,7 @@ namespace lfs::training::kernels {
                 ctx.dm_dmu1.ptr<__half>(),
                 ctx.dm_dsigma1_sq.ptr<__half>(),
                 ctx.dm_dsigma12.ptr<__half>());
-            LFS_CUDA_LAUNCH_CHECK(lfs::core::getCurrentCUDAStream(), "training.ssim.backward");
+            LFS_CUDA_LAUNCH_CHECK(geosun::splat::core::getCurrentCUDAStream(), "training.ssim.backward");
         });
 
         return workspace.dL_dimg1;
@@ -2528,9 +2528,9 @@ namespace lfs::training::kernels {
     // Fused L1+SSIM Implementation
     // ============================================================================
 
-    std::pair<lfs::core::Tensor, FusedL1SSIMContext> fused_l1_ssim_forward(
-        const lfs::core::Tensor& img1_input,
-        const lfs::core::Tensor& img2_input,
+    std::pair<geosun::splat::core::Tensor, FusedL1SSIMContext> fused_l1_ssim_forward(
+        const geosun::splat::core::Tensor& img1_input,
+        const geosun::splat::core::Tensor& img2_input,
         float ssim_weight,
         FusedL1SSIMWorkspace& workspace,
         bool apply_valid_padding) {
@@ -2555,7 +2555,7 @@ namespace lfs::training::kernels {
 
         dispatch_target_ptr(img2, [&](auto* img2_ptr) {
             using TargetT = std::remove_cv_t<std::remove_pointer_t<decltype(img2_ptr)>>;
-            fusedL1SSIMForwardCUDA<TargetT><<<grid, block, 0, lfs::core::getCurrentCUDAStream()>>>(
+            fusedL1SSIMForwardCUDA<TargetT><<<grid, block, 0, geosun::splat::core::getCurrentCUDAStream()>>>(
                 H, W, C, C1, C2,
                 img1.ptr<float>(), img2_ptr,
                 workspace.dm_dmu1.ptr<__half>(),
@@ -2563,7 +2563,7 @@ namespace lfs::training::kernels {
                 workspace.dm_dsigma12.ptr<__half>(),
                 workspace.ssim_map.ptr<float>(),
                 workspace.cs_map.ptr<float>());
-            LFS_CUDA_LAUNCH_CHECK(lfs::core::getCurrentCUDAStream(), "training.ssim.fused_l1_forward");
+            LFS_CUDA_LAUNCH_CHECK(geosun::splat::core::getCurrentCUDAStream(), "training.ssim.fused_l1_forward");
 
             launch_fused_l1_ssim_mean_device(
                 img1.ptr<float>(),
@@ -2576,7 +2576,7 @@ namespace lfs::training::kernels {
                 apply_valid_padding,
                 workspace.ssim_map.stream());
         });
-        lfs::core::Tensor loss_scalar = workspace.reduction_result;
+        geosun::splat::core::Tensor loss_scalar = workspace.reduction_result;
 
         FusedL1SSIMContext ctx{
             .img1 = img1,
@@ -2592,7 +2592,7 @@ namespace lfs::training::kernels {
         return {loss_scalar, ctx};
     }
 
-    lfs::core::Tensor fused_l1_ssim_backward(
+    geosun::splat::core::Tensor fused_l1_ssim_backward(
         const FusedL1SSIMContext& ctx,
         FusedL1SSIMWorkspace& workspace) {
 
@@ -2621,14 +2621,14 @@ namespace lfs::training::kernels {
 
         dispatch_target_ptr(ctx.img2, [&](auto* img2_ptr) {
             using TargetT = std::remove_cv_t<std::remove_pointer_t<decltype(img2_ptr)>>;
-            fusedL1SSIMBackwardCUDA<TargetT><<<grid, block, 0, lfs::core::getCurrentCUDAStream()>>>(
+            fusedL1SSIMBackwardCUDA<TargetT><<<grid, block, 0, geosun::splat::core::getCurrentCUDAStream()>>>(
                 ctx.ssim_weight, ctx.H, ctx.W, static_cast<int>(C), C1, C2,
                 grad_per_pixel, ctx.apply_valid_padding,
                 ctx.img1.ptr<float>(), img2_ptr,
                 workspace.grad_img.ptr<float>(),
                 ctx.dm_dmu1.ptr<__half>(), ctx.dm_dsigma1_sq.ptr<__half>(),
                 ctx.dm_dsigma12.ptr<__half>());
-            LFS_CUDA_LAUNCH_CHECK(lfs::core::getCurrentCUDAStream(), "training.ssim.fused_l1_backward");
+            LFS_CUDA_LAUNCH_CHECK(geosun::splat::core::getCurrentCUDAStream(), "training.ssim.fused_l1_backward");
         });
 
         return workspace.grad_img;
@@ -2638,10 +2638,10 @@ namespace lfs::training::kernels {
     // Decoupled Fused L1+SSIM Implementation
     // ============================================================================
 
-    std::pair<lfs::core::Tensor, DecoupledFusedL1SSIMContext> decoupled_fused_l1_ssim_forward(
-        const lfs::core::Tensor& corrected_input,
-        const lfs::core::Tensor& raw_input,
-        const lfs::core::Tensor& gt_input,
+    std::pair<geosun::splat::core::Tensor, DecoupledFusedL1SSIMContext> decoupled_fused_l1_ssim_forward(
+        const geosun::splat::core::Tensor& corrected_input,
+        const geosun::splat::core::Tensor& raw_input,
+        const geosun::splat::core::Tensor& gt_input,
         float ssim_weight,
         DecoupledFusedL1SSIMWorkspace& workspace,
         bool apply_valid_padding) {
@@ -2654,7 +2654,7 @@ namespace lfs::training::kernels {
         auto raw = prepare_loss_prediction(raw_input, "Raw loss image");
         auto gt = prepare_loss_target(gt_input, "Loss target");
         LFS_ASSERT_MSG(corrected.shape() == raw.shape() && corrected.shape() == gt.shape(),
-                       lfs::core::detail::format_cuda_safe(
+                       geosun::splat::core::detail::format_cuda_safe(
                            "Decoupled loss image shapes must match (corrected={}, raw={}, target={})",
                            corrected.shape().str(), raw.shape().str(), gt.shape().str()));
 
@@ -2670,7 +2670,7 @@ namespace lfs::training::kernels {
 
         dispatch_target_ptr(gt, [&](auto* gt_ptr) {
             using TargetT = std::remove_cv_t<std::remove_pointer_t<decltype(gt_ptr)>>;
-            decoupledFusedL1SSIMForwardCUDA<TargetT><<<grid, block, 0, lfs::core::getCurrentCUDAStream()>>>(
+            decoupledFusedL1SSIMForwardCUDA<TargetT><<<grid, block, 0, geosun::splat::core::getCurrentCUDAStream()>>>(
                 H, W, C, C1, C2, ssim_weight,
                 corrected.ptr<float>(), raw.ptr<float>(), gt_ptr,
                 workspace.app_dm_dmu1.ptr<__half>(),
@@ -2679,7 +2679,7 @@ namespace lfs::training::kernels {
                 workspace.raw_dm_dsigma12.ptr<__half>(),
                 workspace.ssim_map.ptr<float>(),
                 workspace.cs_map.ptr<float>());
-            LFS_CUDA_LAUNCH_CHECK(lfs::core::getCurrentCUDAStream(), "training.ssim.decoupled_fused_l1_forward");
+            LFS_CUDA_LAUNCH_CHECK(geosun::splat::core::getCurrentCUDAStream(), "training.ssim.decoupled_fused_l1_forward");
 
             launch_fused_l1_ssim_mean_device(
                 corrected.ptr<float>(),
@@ -2692,7 +2692,7 @@ namespace lfs::training::kernels {
                 apply_valid_padding,
                 workspace.ssim_map.stream());
         });
-        lfs::core::Tensor loss_scalar = workspace.reduction_result;
+        geosun::splat::core::Tensor loss_scalar = workspace.reduction_result;
 
         DecoupledFusedL1SSIMContext ctx{
             .corrected_img = corrected,
@@ -2740,7 +2740,7 @@ namespace lfs::training::kernels {
         dispatch_target_ptr(ctx.gt_img, [&](auto* gt_ptr) {
             using TargetT = std::remove_cv_t<std::remove_pointer_t<decltype(gt_ptr)>>;
             fusedL1SSIMBackwardCUDA<TargetT, /*HasSigmaPartials=*/false>
-                <<<grid, block, 0, lfs::core::getCurrentCUDAStream()>>>(
+                <<<grid, block, 0, geosun::splat::core::getCurrentCUDAStream()>>>(
                     ctx.ssim_weight, ctx.H, ctx.W, static_cast<int>(C), C1, C2,
                     grad_per_pixel, ctx.apply_valid_padding,
                     ctx.corrected_img.ptr<float>(), gt_ptr,
@@ -2748,7 +2748,7 @@ namespace lfs::training::kernels {
                     ctx.app_dm_dmu1.ptr<__half>(),
                     /*dm_dsigma1_sq=*/nullptr,
                     /*dm_dsigma12=*/nullptr);
-            LFS_CUDA_LAUNCH_CHECK(lfs::core::getCurrentCUDAStream(), "training.ssim.decoupled_fused_l1_backward");
+            LFS_CUDA_LAUNCH_CHECK(geosun::splat::core::getCurrentCUDAStream(), "training.ssim.decoupled_fused_l1_backward");
         });
 
         return DecoupledGradients{.grad_corrected = workspace.grad_corrected};
@@ -2796,7 +2796,7 @@ namespace lfs::training::kernels {
         }
 
         template <bool Accumulate>
-        void dispatch_decoupled_raw_gradient(const DecoupledRawGradient& raw, lfs::core::Tensor& grad_image) {
+        void dispatch_decoupled_raw_gradient(const DecoupledRawGradient& raw, geosun::splat::core::Tensor& grad_image) {
             validate_loss_context_images(raw.raw_img, raw.gt_img, raw.H, raw.W);
 
             constexpr float C1 = 0.01f * 0.01f;
@@ -2815,7 +2815,7 @@ namespace lfs::training::kernels {
                     dispatch_mask_ptr(mask, [&](auto* mask_ptr) {
                         using MaskT = std::remove_cv_t<std::remove_pointer_t<decltype(mask_ptr)>>;
                         maskedFusedL1SSIMBackwardCUDA<TargetT, MaskT, /*HasSigmaPartials=*/true, Accumulate, /*ScaledMeanPartial=*/true>
-                            <<<grid, block, 0, lfs::core::getCurrentCUDAStream()>>>(
+                            <<<grid, block, 0, geosun::splat::core::getCurrentCUDAStream()>>>(
                                 1.0f, inv_mask_sum, mask_sum_device, raw.H, raw.W, static_cast<int>(C), C1, C2,
                                 raw.raw_img.ptr<float>(), gt_ptr, mask_ptr,
                                 grad_image.ptr<float>(),
@@ -2823,7 +2823,7 @@ namespace lfs::training::kernels {
                                 raw.raw_dm_dsigma1_sq.ptr<__half>(),
                                 raw.raw_dm_dsigma12.ptr<__half>(),
                                 raw.scale);
-                        LFS_CUDA_LAUNCH_CHECK(lfs::core::getCurrentCUDAStream(), "training.ssim.masked_decoupled_raw_backward");
+                        LFS_CUDA_LAUNCH_CHECK(geosun::splat::core::getCurrentCUDAStream(), "training.ssim.masked_decoupled_raw_backward");
                     });
                 });
                 return;
@@ -2841,7 +2841,7 @@ namespace lfs::training::kernels {
             dispatch_target_ptr(raw.gt_img, [&](auto* gt_ptr) {
                 using TargetT = std::remove_cv_t<std::remove_pointer_t<decltype(gt_ptr)>>;
                 fusedL1SSIMBackwardCUDA<TargetT, /*HasSigmaPartials=*/true, Accumulate>
-                    <<<grid, block, 0, lfs::core::getCurrentCUDAStream()>>>(
+                    <<<grid, block, 0, geosun::splat::core::getCurrentCUDAStream()>>>(
                         1.0f, raw.H, raw.W, static_cast<int>(C), C1, C2,
                         grad_per_pixel, raw.apply_valid_padding,
                         raw.raw_img.ptr<float>(), gt_ptr,
@@ -2849,29 +2849,29 @@ namespace lfs::training::kernels {
                         raw.raw_dm_dmu1.ptr<__half>(),
                         raw.raw_dm_dsigma1_sq.ptr<__half>(),
                         raw.raw_dm_dsigma12.ptr<__half>());
-                LFS_CUDA_LAUNCH_CHECK(lfs::core::getCurrentCUDAStream(), "training.ssim.decoupled_raw_backward");
+                LFS_CUDA_LAUNCH_CHECK(geosun::splat::core::getCurrentCUDAStream(), "training.ssim.decoupled_raw_backward");
             });
         }
     } // namespace
 
-    void compute_decoupled_raw_gradient(const DecoupledRawGradient& raw, lfs::core::Tensor& grad_out) {
+    void compute_decoupled_raw_gradient(const DecoupledRawGradient& raw, geosun::splat::core::Tensor& grad_out) {
         LFS_ASSERT(std::isfinite(raw.scale) && raw.scale >= 0.0f);
-        LFS_ASSERT(grad_out.is_contiguous() && grad_out.dtype() == lfs::core::DataType::Float32 &&
+        LFS_ASSERT(grad_out.is_contiguous() && grad_out.dtype() == geosun::splat::core::DataType::Float32 &&
                    grad_out.numel() == raw.raw_img.numel());
         if (raw.scale == 0.0f) {
             LFS_CUDA_CHECK(cudaMemsetAsync(
-                grad_out.ptr<float>(), 0, grad_out.numel() * sizeof(float), lfs::core::getCurrentCUDAStream()));
+                grad_out.ptr<float>(), 0, grad_out.numel() * sizeof(float), geosun::splat::core::getCurrentCUDAStream()));
             return;
         }
         if (raw.precomputed.is_valid()) {
-            LFS_ASSERT(raw.precomputed.is_contiguous() && raw.precomputed.dtype() == lfs::core::DataType::Float32 &&
+            LFS_ASSERT(raw.precomputed.is_contiguous() && raw.precomputed.dtype() == geosun::splat::core::DataType::Float32 &&
                        raw.precomputed.numel() == grad_out.numel() &&
                        raw.precomputed.data_ptr() != grad_out.data_ptr());
             if (raw.scale == 1.0f) {
                 grad_out.copy_from(raw.precomputed);
             } else {
                 const size_t n = grad_out.numel();
-                const auto stream = lfs::core::getCurrentCUDAStream();
+                const auto stream = geosun::splat::core::getCurrentCUDAStream();
                 copy_scaled_gradient_kernel<<<static_cast<unsigned>((n + 255) / 256), 256, 0, stream>>>(
                     grad_out.ptr<float>(), raw.precomputed.ptr<float>(), n, raw.scale);
                 LFS_CUDA_LAUNCH_CHECK(stream, "training.ssim.decoupled_raw_precomputed_copy");
@@ -2881,17 +2881,17 @@ namespace lfs::training::kernels {
         dispatch_decoupled_raw_gradient</*Accumulate=*/false>(raw, grad_out);
     }
 
-    void accumulate_decoupled_raw_gradient(const DecoupledRawGradient& raw, lfs::core::Tensor& grad_image) {
+    void accumulate_decoupled_raw_gradient(const DecoupledRawGradient& raw, geosun::splat::core::Tensor& grad_image) {
         LFS_ASSERT(std::isfinite(raw.scale) && raw.scale >= 0.0f);
-        LFS_ASSERT(grad_image.is_contiguous() && grad_image.dtype() == lfs::core::DataType::Float32 &&
+        LFS_ASSERT(grad_image.is_contiguous() && grad_image.dtype() == geosun::splat::core::DataType::Float32 &&
                    grad_image.numel() == raw.raw_img.numel());
         if (raw.scale == 0.0f)
             return;
         if (raw.precomputed.is_valid()) {
-            LFS_ASSERT(raw.precomputed.is_contiguous() && raw.precomputed.dtype() == lfs::core::DataType::Float32 &&
+            LFS_ASSERT(raw.precomputed.is_contiguous() && raw.precomputed.dtype() == geosun::splat::core::DataType::Float32 &&
                        raw.precomputed.numel() == grad_image.numel());
             const size_t n = grad_image.numel();
-            const auto stream = lfs::core::getCurrentCUDAStream();
+            const auto stream = geosun::splat::core::getCurrentCUDAStream();
             add_gradient_kernel<<<static_cast<unsigned>((n + 255) / 256), 256, 0, stream>>>(
                 grad_image.ptr<float>(), raw.precomputed.ptr<float>(), n, raw.scale);
             LFS_CUDA_LAUNCH_CHECK(stream, "training.ssim.decoupled_raw_precomputed");
@@ -2904,13 +2904,13 @@ namespace lfs::training::kernels {
     // Masked Fused L1+SSIM Implementation
     // ============================================================================
 
-    std::pair<lfs::core::Tensor, MaskedFusedL1SSIMContext> masked_fused_l1_ssim_forward(
-        const lfs::core::Tensor& img1_input,
-        const lfs::core::Tensor& img2_input,
-        const lfs::core::Tensor& mask_input,
+    std::pair<geosun::splat::core::Tensor, MaskedFusedL1SSIMContext> masked_fused_l1_ssim_forward(
+        const geosun::splat::core::Tensor& img1_input,
+        const geosun::splat::core::Tensor& img2_input,
+        const geosun::splat::core::Tensor& mask_input,
         float ssim_weight,
         MaskedFusedL1SSIMWorkspace& workspace, float denominator,
-        const lfs::core::Tensor& denominator_weight) {
+        const geosun::splat::core::Tensor& denominator_weight) {
         LFS_ASSERT(std::isfinite(denominator) && denominator >= 0.0f);
 
         constexpr float C1 = 0.01f * 0.01f;
@@ -2937,7 +2937,7 @@ namespace lfs::training::kernels {
             using TargetT = std::remove_cv_t<std::remove_pointer_t<decltype(img2_ptr)>>;
             dispatch_mask_ptr(mask_2d, [&](auto* mask_ptr) {
                 using MaskT = std::remove_cv_t<std::remove_pointer_t<decltype(mask_ptr)>>;
-                maskedFusedL1SSIMForwardCUDA<TargetT, MaskT><<<grid, block, 0, lfs::core::getCurrentCUDAStream()>>>(
+                maskedFusedL1SSIMForwardCUDA<TargetT, MaskT><<<grid, block, 0, geosun::splat::core::getCurrentCUDAStream()>>>(
                     H, W, C, C1, C2,
                     img1.ptr<float>(), img2_ptr, mask_ptr,
                     workspace.dm_dmu1.ptr<__half>(),
@@ -2945,7 +2945,7 @@ namespace lfs::training::kernels {
                     workspace.dm_dsigma12.ptr<__half>(),
                     workspace.ssim_map.ptr<float>(),
                     workspace.cs_map.ptr<float>());
-                LFS_CUDA_LAUNCH_CHECK(lfs::core::getCurrentCUDAStream(), "training.ssim.masked_fused_l1_forward");
+                LFS_CUDA_LAUNCH_CHECK(geosun::splat::core::getCurrentCUDAStream(), "training.ssim.masked_fused_l1_forward");
 
                 launch_masked_fused_l1_ssim_mean_device(
                     img1.ptr<float>(),
@@ -2980,14 +2980,14 @@ namespace lfs::training::kernels {
     }
 
     void masked_fused_l1_ssim_value(
-        const lfs::core::Tensor& corrected_input,
-        const lfs::core::Tensor& raw_input,
-        const lfs::core::Tensor& target_input,
-        const lfs::core::Tensor& mask_input,
+        const geosun::splat::core::Tensor& corrected_input,
+        const geosun::splat::core::Tensor& raw_input,
+        const geosun::splat::core::Tensor& target_input,
+        const geosun::splat::core::Tensor& mask_input,
         float ssim_weight,
         MaskedL1SSIMValueWorkspace& workspace,
         const float denominator,
-        const lfs::core::Tensor& denominator_weight) {
+        const geosun::splat::core::Tensor& denominator_weight) {
         LFS_ASSERT(std::isfinite(denominator) && denominator >= 0.0f);
         constexpr float C1 = 0.01f * 0.01f;
         constexpr float C2 = 0.03f * 0.03f;
@@ -2997,7 +2997,7 @@ namespace lfs::training::kernels {
         auto& corrected = prepared_images.prediction;
         auto& target = prepared_images.target;
         const bool decoupled = raw_input.is_valid() && raw_input.numel() > 0;
-        lfs::core::Tensor raw;
+        geosun::splat::core::Tensor raw;
         if (decoupled) {
             raw = prepare_loss_prediction(raw_input, "Raw loss image");
             LFS_ASSERT_MSG(raw.shape() == corrected.shape(), "Raw and corrected loss images must match");
@@ -3009,18 +3009,18 @@ namespace lfs::training::kernels {
         const int H = static_cast<int>(corrected.shape()[2]);
         const int W = static_cast<int>(corrected.shape()[3]);
 
-        const lfs::core::TensorShape map_shape{static_cast<size_t>(N), 1, static_cast<size_t>(H),
+        const geosun::splat::core::TensorShape map_shape{static_cast<size_t>(N), 1, static_cast<size_t>(H),
                                                static_cast<size_t>(W)};
         if (!workspace.ssim_map.is_valid() || workspace.ssim_map.shape() != map_shape) {
-            workspace.ssim_map = lfs::core::Tensor::empty(map_shape, lfs::core::Device::CUDA);
-            workspace.reduction_temp = lfs::core::Tensor::empty({2048}, lfs::core::Device::CUDA);
-            workspace.loss = lfs::core::Tensor::empty({1}, lfs::core::Device::CUDA);
-            workspace.mask_sum = lfs::core::Tensor::empty({1}, lfs::core::Device::CUDA);
+            workspace.ssim_map = geosun::splat::core::Tensor::empty(map_shape, geosun::splat::core::Device::CUDA);
+            workspace.reduction_temp = geosun::splat::core::Tensor::empty({2048}, geosun::splat::core::Device::CUDA);
+            workspace.loss = geosun::splat::core::Tensor::empty({1}, geosun::splat::core::Device::CUDA);
+            workspace.mask_sum = geosun::splat::core::Tensor::empty({1}, geosun::splat::core::Device::CUDA);
         }
 
         const dim3 grid((W + BLOCK_X - 1) / BLOCK_X, (H + BLOCK_Y - 1) / BLOCK_Y, N);
         const dim3 block(BLOCK_X, BLOCK_Y);
-        const auto stream = lfs::core::getCurrentCUDAStream();
+        const auto stream = geosun::splat::core::getCurrentCUDAStream();
         dispatch_target_ptr(target, [&](auto* target_ptr) {
             using TargetT = std::remove_cv_t<std::remove_pointer_t<decltype(target_ptr)>>;
             dispatch_mask_ptr(mask_2d, [&](auto* mask_ptr) {
@@ -3062,7 +3062,7 @@ namespace lfs::training::kernels {
             workspace.mask_sum.fill_(denominator, stream);
     }
 
-    lfs::core::Tensor masked_fused_l1_ssim_backward(
+    geosun::splat::core::Tensor masked_fused_l1_ssim_backward(
         const MaskedFusedL1SSIMContext& ctx,
         MaskedFusedL1SSIMWorkspace& workspace) {
 
@@ -3086,27 +3086,27 @@ namespace lfs::training::kernels {
             dispatch_mask_ptr(mask, [&](auto* mask_ptr) {
                 using MaskT = std::remove_cv_t<std::remove_pointer_t<decltype(mask_ptr)>>;
                 maskedFusedL1SSIMBackwardCUDA<TargetT, MaskT, /*HasSigmaPartials=*/true>
-                    <<<grid, block, 0, lfs::core::getCurrentCUDAStream()>>>(
+                    <<<grid, block, 0, geosun::splat::core::getCurrentCUDAStream()>>>(
                         ctx.ssim_weight, inv_mask_sum, mask_sum_device, ctx.H, ctx.W, static_cast<int>(C), C1, C2,
                         ctx.img1.ptr<float>(), img2_ptr, mask_ptr,
                         workspace.grad_img.ptr<float>(),
                         ctx.dm_dmu1.ptr<__half>(), ctx.dm_dsigma1_sq.ptr<__half>(),
                         ctx.dm_dsigma12.ptr<__half>());
-                LFS_CUDA_LAUNCH_CHECK(lfs::core::getCurrentCUDAStream(), "training.ssim.masked_fused_l1_backward");
+                LFS_CUDA_LAUNCH_CHECK(geosun::splat::core::getCurrentCUDAStream(), "training.ssim.masked_fused_l1_backward");
             });
         });
 
         return workspace.grad_img;
     }
 
-    std::pair<lfs::core::Tensor, MaskedDecoupledFusedL1SSIMContext> masked_decoupled_fused_l1_ssim_forward(
-        const lfs::core::Tensor& corrected_input,
-        const lfs::core::Tensor& raw_input,
-        const lfs::core::Tensor& gt_input,
-        const lfs::core::Tensor& mask_input,
+    std::pair<geosun::splat::core::Tensor, MaskedDecoupledFusedL1SSIMContext> masked_decoupled_fused_l1_ssim_forward(
+        const geosun::splat::core::Tensor& corrected_input,
+        const geosun::splat::core::Tensor& raw_input,
+        const geosun::splat::core::Tensor& gt_input,
+        const geosun::splat::core::Tensor& mask_input,
         float ssim_weight,
         MaskedDecoupledFusedL1SSIMWorkspace& workspace, float denominator,
-        const lfs::core::Tensor& denominator_weight) {
+        const geosun::splat::core::Tensor& denominator_weight) {
         LFS_ASSERT(std::isfinite(denominator) && denominator >= 0.0f);
 
         constexpr float C1 = 0.01f * 0.01f;
@@ -3117,7 +3117,7 @@ namespace lfs::training::kernels {
         auto raw = prepare_loss_prediction(raw_input, "Raw loss image");
         auto gt = prepare_loss_target(gt_input, "Loss target");
         LFS_ASSERT_MSG(corrected.shape() == raw.shape() && corrected.shape() == gt.shape(),
-                       lfs::core::detail::format_cuda_safe(
+                       geosun::splat::core::detail::format_cuda_safe(
                            "Masked decoupled loss image shapes must match "
                            "(corrected={}, raw={}, target={})",
                            corrected.shape().str(), raw.shape().str(), gt.shape().str()));
@@ -3138,7 +3138,7 @@ namespace lfs::training::kernels {
             using TargetT = std::remove_cv_t<std::remove_pointer_t<decltype(gt_ptr)>>;
             dispatch_mask_ptr(mask_2d, [&](auto* mask_ptr) {
                 using MaskT = std::remove_cv_t<std::remove_pointer_t<decltype(mask_ptr)>>;
-                maskedDecoupledFusedL1SSIMForwardCUDA<TargetT, MaskT><<<grid, block, 0, lfs::core::getCurrentCUDAStream()>>>(
+                maskedDecoupledFusedL1SSIMForwardCUDA<TargetT, MaskT><<<grid, block, 0, geosun::splat::core::getCurrentCUDAStream()>>>(
                     H, W, C, C1, C2, ssim_weight,
                     corrected.ptr<float>(), raw.ptr<float>(), gt_ptr, mask_ptr,
                     workspace.app_dm_dmu1.ptr<__half>(),
@@ -3147,7 +3147,7 @@ namespace lfs::training::kernels {
                     workspace.raw_dm_dsigma12.ptr<__half>(),
                     workspace.ssim_map.ptr<float>(),
                     workspace.cs_map.ptr<float>());
-                LFS_CUDA_LAUNCH_CHECK(lfs::core::getCurrentCUDAStream(), "training.ssim.masked_decoupled_fused_l1_forward");
+                LFS_CUDA_LAUNCH_CHECK(geosun::splat::core::getCurrentCUDAStream(), "training.ssim.masked_decoupled_fused_l1_forward");
 
                 launch_masked_fused_l1_ssim_mean_device(
                     corrected.ptr<float>(),
@@ -3208,14 +3208,14 @@ namespace lfs::training::kernels {
             dispatch_mask_ptr(mask, [&](auto* mask_ptr) {
                 using MaskT = std::remove_cv_t<std::remove_pointer_t<decltype(mask_ptr)>>;
                 maskedFusedL1SSIMBackwardCUDA<TargetT, MaskT, /*HasSigmaPartials=*/false>
-                    <<<grid, block, 0, lfs::core::getCurrentCUDAStream()>>>(
+                    <<<grid, block, 0, geosun::splat::core::getCurrentCUDAStream()>>>(
                         ctx.ssim_weight, inv_mask_sum, mask_sum_device, ctx.H, ctx.W, static_cast<int>(C), C1, C2,
                         ctx.corrected_img.ptr<float>(), gt_ptr, mask_ptr,
                         workspace.grad_corrected.ptr<float>(),
                         ctx.app_dm_dmu1.ptr<__half>(),
                         /*dm_dsigma1_sq=*/nullptr,
                         /*dm_dsigma12=*/nullptr);
-                LFS_CUDA_LAUNCH_CHECK(lfs::core::getCurrentCUDAStream(), "training.ssim.masked_decoupled_fused_l1_backward");
+                LFS_CUDA_LAUNCH_CHECK(geosun::splat::core::getCurrentCUDAStream(), "training.ssim.masked_decoupled_fused_l1_backward");
             });
         });
 
@@ -3246,16 +3246,16 @@ namespace lfs::training::kernels {
     } // namespace
 
     void launch_ssim_to_error_map(
-        const lfs::core::Tensor& ssim_map,
-        lfs::core::Tensor& error_map,
+        const geosun::splat::core::Tensor& ssim_map,
+        geosun::splat::core::Tensor& error_map,
         const bool square) {
 
-        LFS_ASSERT_MSG(ssim_map.is_valid() && ssim_map.device() == lfs::core::Device::CUDA &&
-                           ssim_map.dtype() == lfs::core::DataType::Float32 &&
+        LFS_ASSERT_MSG(ssim_map.is_valid() && ssim_map.device() == geosun::splat::core::Device::CUDA &&
+                           ssim_map.dtype() == geosun::splat::core::DataType::Float32 &&
                            ssim_map.is_contiguous() && ssim_map.ndim() == 4 &&
                            ssim_map.shape()[0] == 1 && ssim_map.shape()[1] > 0 &&
                            ssim_map.shape()[2] > 0 && ssim_map.shape()[3] > 0,
-                       lfs::core::detail::format_cuda_safe(
+                       geosun::splat::core::detail::format_cuda_safe(
                            "SSIM map must be contiguous Float32 CUDA [1,C,H,W] (shape={})",
                            ssim_map.shape().str()));
 
@@ -3264,12 +3264,12 @@ namespace lfs::training::kernels {
         const int W = static_cast<int>(ssim_map.shape()[3]);
         const int HW = H * W;
 
-        LFS_ASSERT_MSG(error_map.is_valid() && error_map.device() == lfs::core::Device::CUDA &&
-                           error_map.dtype() == lfs::core::DataType::Float32 &&
+        LFS_ASSERT_MSG(error_map.is_valid() && error_map.device() == geosun::splat::core::Device::CUDA &&
+                           error_map.dtype() == geosun::splat::core::DataType::Float32 &&
                            error_map.is_contiguous() && error_map.ndim() == 2 &&
                            error_map.shape()[0] == static_cast<size_t>(H) &&
                            error_map.shape()[1] == static_cast<size_t>(W),
-                       lfs::core::detail::format_cuda_safe(
+                       geosun::splat::core::detail::format_cuda_safe(
                            "SSIM error map must be contiguous Float32 CUDA [H,W] "
                            "(map={}, expected=[{}, {}])",
                            error_map.shape().str(), H, W));
@@ -3278,11 +3278,11 @@ namespace lfs::training::kernels {
         dim3 grid((HW + THREADS - 1) / THREADS);
         dim3 block(THREADS);
 
-        ssim_to_error_map_kernel<<<grid, block, 0, lfs::core::getCurrentCUDAStream()>>>(
+        ssim_to_error_map_kernel<<<grid, block, 0, geosun::splat::core::getCurrentCUDAStream()>>>(
             ssim_map.ptr<float>(),
             error_map.ptr<float>(),
             C, H, W, square);
-        LFS_CUDA_LAUNCH_CHECK(lfs::core::getCurrentCUDAStream(), "training.ssim.to_error_map");
+        LFS_CUDA_LAUNCH_CHECK(geosun::splat::core::getCurrentCUDAStream(), "training.ssim.to_error_map");
     }
 
     // =========================================================================
@@ -3720,12 +3720,12 @@ namespace lfs::training::kernels {
         }
     } // namespace
 
-    BlurTolerantResult blur_tolerant_loss(const lfs::core::Tensor& corrected_input, const lfs::core::Tensor& raw_input,
-                                          const lfs::core::Tensor& target_input, const lfs::core::Tensor& weight,
+    BlurTolerantResult blur_tolerant_loss(const geosun::splat::core::Tensor& corrected_input, const geosun::splat::core::Tensor& raw_input,
+                                          const geosun::splat::core::Tensor& target_input, const geosun::splat::core::Tensor& weight,
                                           const float ssim_weight, const float blur_sigma, LossWorkspaceArena& arena,
-                                          const float denominator, const lfs::core::Tensor& denominator_weight) {
-        using lfs::core::DataType;
-        using lfs::core::Tensor;
+                                          const float denominator, const geosun::splat::core::Tensor& denominator_weight) {
+        using geosun::splat::core::DataType;
+        using geosun::splat::core::Tensor;
         validate_loss_weight(ssim_weight);
         LFS_ASSERT(std::isfinite(denominator) && denominator >= 0.0f);
         const BlurTaps taps = blur_taps(blur_sigma);
@@ -3734,7 +3734,7 @@ namespace lfs::training::kernels {
         const auto raw = decoupled ? prepare_loss_prediction(raw_input, "Raw loss image") : corrected;
         const auto gt = prepare_loss_target(target_input, "Loss target");
         LFS_ASSERT_MSG(corrected.shape() == raw.shape() && corrected.shape() == gt.shape(),
-                       lfs::core::detail::format_cuda_safe(
+                       geosun::splat::core::detail::format_cuda_safe(
                            "Blur-tolerant loss image shapes must match (corrected={}, raw={}, target={})",
                            corrected.shape().str(), raw.shape().str(), gt.shape().str()));
         const bool masked = weight.is_valid() && weight.numel() > 0;
@@ -3742,7 +3742,7 @@ namespace lfs::training::kernels {
         const auto& dims = corrected.shape().dims();
         const int N = static_cast<int>(dims[0]), C = static_cast<int>(dims[1]);
         const int H = static_cast<int>(dims[2]), W = static_cast<int>(dims[3]);
-        const auto stream = lfs::core::getCurrentCUDAStream();
+        const auto stream = geosun::splat::core::getCurrentCUDAStream();
         const dim3 grid((W + BLOCK_X - 1) / BLOCK_X, (H + BLOCK_Y - 1) / BLOCK_Y, N);
         const dim3 block(BLOCK_X, BLOCK_Y);
 
@@ -3764,7 +3764,7 @@ namespace lfs::training::kernels {
             const auto blend_map = reinterpret_cast<float*>(base + quads + pairs);
             const Partials sharp{{aws.raw_dm_dmu1.template ptr<__half>(), aws.raw_dm_dsigma1_sq.template ptr<__half>(),
                                   aws.raw_dm_dsigma12.template ptr<__half>(), aws.app_dm_dmu1.template ptr<__half>()}};
-            Tensor raw_grad = decoupled ? Tensor::from_blob(base + quads + pairs + blend, corrected.shape(), lfs::core::Device::CUDA,
+            Tensor raw_grad = decoupled ? Tensor::from_blob(base + quads + pairs + blend, corrected.shape(), geosun::splat::core::Device::CUDA,
                                                             DataType::Float32, stream)
                                         : Tensor{};
             dispatch_blur_radius(taps.radius, [&](auto radius) {
@@ -3837,8 +3837,8 @@ namespace lfs::training::kernels {
             return n;
         }
 
-        size_t field_bytes(const std::vector<size_t>& shape, lfs::core::DataType dtype) {
-            return numel_of(shape) * lfs::core::dtype_size(dtype);
+        size_t field_bytes(const std::vector<size_t>& shape, geosun::splat::core::DataType dtype) {
+            return numel_of(shape) * geosun::splat::core::dtype_size(dtype);
         }
 
         size_t pack_fields(std::initializer_list<size_t> field_sizes) {
@@ -3849,7 +3849,7 @@ namespace lfs::training::kernels {
             return align_up_bytes(total);
         }
 
-        void ensure_independent_cs_map(lfs::core::Tensor& cs_map, const lfs::core::Tensor& ssim_map) {
+        void ensure_independent_cs_map(geosun::splat::core::Tensor& cs_map, const geosun::splat::core::Tensor& ssim_map) {
             if (!ssim_map.is_valid())
                 return;
             if (cs_map.is_valid() && cs_map.shape() == ssim_map.shape() &&
@@ -3857,9 +3857,9 @@ namespace lfs::training::kernels {
                 cs_map.is_contiguous()) {
                 return;
             }
-            cs_map = ssim_map.device() == lfs::core::Device::CUDA
-                         ? lfs::core::Tensor::empty_exact(ssim_map.shape(), ssim_map.dtype())
-                         : lfs::core::Tensor::empty(ssim_map.shape(), ssim_map.device(), ssim_map.dtype());
+            cs_map = ssim_map.device() == geosun::splat::core::Device::CUDA
+                         ? geosun::splat::core::Tensor::empty_exact(ssim_map.shape(), ssim_map.dtype())
+                         : geosun::splat::core::Tensor::empty(ssim_map.shape(), ssim_map.device(), ssim_map.dtype());
         }
     } // namespace
 
@@ -3870,15 +3870,15 @@ namespace lfs::training::kernels {
             return;
         }
         if (allocated_shape != shape) {
-            lfs::core::TensorShape tshape(shape);
-            ssim_map = lfs::core::Tensor::empty(tshape, lfs::core::Device::CUDA);
-            dm_dmu1 = lfs::core::Tensor::empty(tshape, lfs::core::Device::CUDA, lfs::core::DataType::Float16);
-            dm_dsigma1_sq = lfs::core::Tensor::empty(tshape, lfs::core::Device::CUDA, lfs::core::DataType::Float16);
-            dm_dsigma12 = lfs::core::Tensor::empty(tshape, lfs::core::Device::CUDA, lfs::core::DataType::Float16);
-            dL_dmap = lfs::core::Tensor::empty(tshape, lfs::core::Device::CUDA);
-            dL_dimg1 = lfs::core::Tensor::empty(tshape, lfs::core::Device::CUDA);
-            reduction_temp = lfs::core::Tensor::empty({1024}, lfs::core::Device::CUDA);
-            reduction_result = lfs::core::Tensor::empty({1}, lfs::core::Device::CUDA);
+            geosun::splat::core::TensorShape tshape(shape);
+            ssim_map = geosun::splat::core::Tensor::empty(tshape, geosun::splat::core::Device::CUDA);
+            dm_dmu1 = geosun::splat::core::Tensor::empty(tshape, geosun::splat::core::Device::CUDA, geosun::splat::core::DataType::Float16);
+            dm_dsigma1_sq = geosun::splat::core::Tensor::empty(tshape, geosun::splat::core::Device::CUDA, geosun::splat::core::DataType::Float16);
+            dm_dsigma12 = geosun::splat::core::Tensor::empty(tshape, geosun::splat::core::Device::CUDA, geosun::splat::core::DataType::Float16);
+            dL_dmap = geosun::splat::core::Tensor::empty(tshape, geosun::splat::core::Device::CUDA);
+            dL_dimg1 = geosun::splat::core::Tensor::empty(tshape, geosun::splat::core::Device::CUDA);
+            reduction_temp = geosun::splat::core::Tensor::empty({1024}, geosun::splat::core::Device::CUDA);
+            reduction_result = geosun::splat::core::Tensor::empty({1}, geosun::splat::core::Device::CUDA);
             allocated_shape = shape;
         }
         ensure_independent_cs_map(cs_map, ssim_map);
@@ -3891,16 +3891,16 @@ namespace lfs::training::kernels {
             return;
         }
         if (allocated_shape != shape) {
-            lfs::core::TensorShape tshape(shape);
+            geosun::splat::core::TensorShape tshape(shape);
             std::vector<size_t> map_shape = shape;
             map_shape[1] = 1;
-            ssim_map = lfs::core::Tensor::empty(lfs::core::TensorShape(map_shape), lfs::core::Device::CUDA);
-            dm_dmu1 = lfs::core::Tensor::empty(tshape, lfs::core::Device::CUDA, lfs::core::DataType::Float16);
-            dm_dsigma1_sq = lfs::core::Tensor::empty(tshape, lfs::core::Device::CUDA, lfs::core::DataType::Float16);
-            dm_dsigma12 = lfs::core::Tensor::empty(tshape, lfs::core::Device::CUDA, lfs::core::DataType::Float16);
-            grad_img = lfs::core::Tensor::empty(tshape, lfs::core::Device::CUDA);
-            reduction_temp = lfs::core::Tensor::empty({1024}, lfs::core::Device::CUDA);
-            reduction_result = lfs::core::Tensor::empty({1}, lfs::core::Device::CUDA);
+            ssim_map = geosun::splat::core::Tensor::empty(geosun::splat::core::TensorShape(map_shape), geosun::splat::core::Device::CUDA);
+            dm_dmu1 = geosun::splat::core::Tensor::empty(tshape, geosun::splat::core::Device::CUDA, geosun::splat::core::DataType::Float16);
+            dm_dsigma1_sq = geosun::splat::core::Tensor::empty(tshape, geosun::splat::core::Device::CUDA, geosun::splat::core::DataType::Float16);
+            dm_dsigma12 = geosun::splat::core::Tensor::empty(tshape, geosun::splat::core::Device::CUDA, geosun::splat::core::DataType::Float16);
+            grad_img = geosun::splat::core::Tensor::empty(tshape, geosun::splat::core::Device::CUDA);
+            reduction_temp = geosun::splat::core::Tensor::empty({1024}, geosun::splat::core::Device::CUDA);
+            reduction_result = geosun::splat::core::Tensor::empty({1}, geosun::splat::core::Device::CUDA);
             allocated_shape = shape;
         }
         ensure_independent_cs_map(cs_map, ssim_map);
@@ -3913,17 +3913,17 @@ namespace lfs::training::kernels {
             return;
         }
         if (allocated_shape != shape) {
-            lfs::core::TensorShape tshape(shape);
+            geosun::splat::core::TensorShape tshape(shape);
             std::vector<size_t> map_shape = shape;
             map_shape[1] = 1;
-            ssim_map = lfs::core::Tensor::empty(lfs::core::TensorShape(map_shape), lfs::core::Device::CUDA);
-            app_dm_dmu1 = lfs::core::Tensor::empty(tshape, lfs::core::Device::CUDA, lfs::core::DataType::Float16);
-            raw_dm_dmu1 = lfs::core::Tensor::empty(tshape, lfs::core::Device::CUDA, lfs::core::DataType::Float16);
-            raw_dm_dsigma1_sq = lfs::core::Tensor::empty(tshape, lfs::core::Device::CUDA, lfs::core::DataType::Float16);
-            raw_dm_dsigma12 = lfs::core::Tensor::empty(tshape, lfs::core::Device::CUDA, lfs::core::DataType::Float16);
-            grad_corrected = lfs::core::Tensor::empty(tshape, lfs::core::Device::CUDA);
-            reduction_temp = lfs::core::Tensor::empty({1024}, lfs::core::Device::CUDA);
-            reduction_result = lfs::core::Tensor::empty({1}, lfs::core::Device::CUDA);
+            ssim_map = geosun::splat::core::Tensor::empty(geosun::splat::core::TensorShape(map_shape), geosun::splat::core::Device::CUDA);
+            app_dm_dmu1 = geosun::splat::core::Tensor::empty(tshape, geosun::splat::core::Device::CUDA, geosun::splat::core::DataType::Float16);
+            raw_dm_dmu1 = geosun::splat::core::Tensor::empty(tshape, geosun::splat::core::Device::CUDA, geosun::splat::core::DataType::Float16);
+            raw_dm_dsigma1_sq = geosun::splat::core::Tensor::empty(tshape, geosun::splat::core::Device::CUDA, geosun::splat::core::DataType::Float16);
+            raw_dm_dsigma12 = geosun::splat::core::Tensor::empty(tshape, geosun::splat::core::Device::CUDA, geosun::splat::core::DataType::Float16);
+            grad_corrected = geosun::splat::core::Tensor::empty(tshape, geosun::splat::core::Device::CUDA);
+            reduction_temp = geosun::splat::core::Tensor::empty({1024}, geosun::splat::core::Device::CUDA);
+            reduction_result = geosun::splat::core::Tensor::empty({1}, geosun::splat::core::Device::CUDA);
             allocated_shape = shape;
         }
         ensure_independent_cs_map(cs_map, ssim_map);
@@ -3936,17 +3936,17 @@ namespace lfs::training::kernels {
             return;
         }
         if (allocated_shape != shape) {
-            lfs::core::TensorShape tshape(shape);
+            geosun::splat::core::TensorShape tshape(shape);
             std::vector<size_t> map_shape = shape;
             map_shape[1] = 1;
-            ssim_map = lfs::core::Tensor::empty(lfs::core::TensorShape(map_shape), lfs::core::Device::CUDA);
-            dm_dmu1 = lfs::core::Tensor::empty(tshape, lfs::core::Device::CUDA, lfs::core::DataType::Float16);
-            dm_dsigma1_sq = lfs::core::Tensor::empty(tshape, lfs::core::Device::CUDA, lfs::core::DataType::Float16);
-            dm_dsigma12 = lfs::core::Tensor::empty(tshape, lfs::core::Device::CUDA, lfs::core::DataType::Float16);
-            grad_img = lfs::core::Tensor::empty(tshape, lfs::core::Device::CUDA);
-            reduction_temp = lfs::core::Tensor::empty({2048}, lfs::core::Device::CUDA);
-            masked_loss = lfs::core::Tensor::empty({1}, lfs::core::Device::CUDA);
-            mask_sum = lfs::core::Tensor::empty({1}, lfs::core::Device::CUDA);
+            ssim_map = geosun::splat::core::Tensor::empty(geosun::splat::core::TensorShape(map_shape), geosun::splat::core::Device::CUDA);
+            dm_dmu1 = geosun::splat::core::Tensor::empty(tshape, geosun::splat::core::Device::CUDA, geosun::splat::core::DataType::Float16);
+            dm_dsigma1_sq = geosun::splat::core::Tensor::empty(tshape, geosun::splat::core::Device::CUDA, geosun::splat::core::DataType::Float16);
+            dm_dsigma12 = geosun::splat::core::Tensor::empty(tshape, geosun::splat::core::Device::CUDA, geosun::splat::core::DataType::Float16);
+            grad_img = geosun::splat::core::Tensor::empty(tshape, geosun::splat::core::Device::CUDA);
+            reduction_temp = geosun::splat::core::Tensor::empty({2048}, geosun::splat::core::Device::CUDA);
+            masked_loss = geosun::splat::core::Tensor::empty({1}, geosun::splat::core::Device::CUDA);
+            mask_sum = geosun::splat::core::Tensor::empty({1}, geosun::splat::core::Device::CUDA);
             allocated_shape = shape;
         }
         ensure_independent_cs_map(cs_map, ssim_map);
@@ -3959,81 +3959,81 @@ namespace lfs::training::kernels {
             return;
         }
         if (allocated_shape != shape) {
-            lfs::core::TensorShape tshape(shape);
+            geosun::splat::core::TensorShape tshape(shape);
             std::vector<size_t> map_shape = shape;
             map_shape[1] = 1;
-            ssim_map = lfs::core::Tensor::empty(lfs::core::TensorShape(map_shape), lfs::core::Device::CUDA);
-            app_dm_dmu1 = lfs::core::Tensor::empty(tshape, lfs::core::Device::CUDA, lfs::core::DataType::Float16);
-            raw_dm_dmu1 = lfs::core::Tensor::empty(tshape, lfs::core::Device::CUDA, lfs::core::DataType::Float16);
-            raw_dm_dsigma1_sq = lfs::core::Tensor::empty(tshape, lfs::core::Device::CUDA, lfs::core::DataType::Float16);
-            raw_dm_dsigma12 = lfs::core::Tensor::empty(tshape, lfs::core::Device::CUDA, lfs::core::DataType::Float16);
-            grad_corrected = lfs::core::Tensor::empty(tshape, lfs::core::Device::CUDA);
-            reduction_temp = lfs::core::Tensor::empty({2048}, lfs::core::Device::CUDA);
-            masked_loss = lfs::core::Tensor::empty({1}, lfs::core::Device::CUDA);
-            mask_sum = lfs::core::Tensor::empty({1}, lfs::core::Device::CUDA);
+            ssim_map = geosun::splat::core::Tensor::empty(geosun::splat::core::TensorShape(map_shape), geosun::splat::core::Device::CUDA);
+            app_dm_dmu1 = geosun::splat::core::Tensor::empty(tshape, geosun::splat::core::Device::CUDA, geosun::splat::core::DataType::Float16);
+            raw_dm_dmu1 = geosun::splat::core::Tensor::empty(tshape, geosun::splat::core::Device::CUDA, geosun::splat::core::DataType::Float16);
+            raw_dm_dsigma1_sq = geosun::splat::core::Tensor::empty(tshape, geosun::splat::core::Device::CUDA, geosun::splat::core::DataType::Float16);
+            raw_dm_dsigma12 = geosun::splat::core::Tensor::empty(tshape, geosun::splat::core::Device::CUDA, geosun::splat::core::DataType::Float16);
+            grad_corrected = geosun::splat::core::Tensor::empty(tshape, geosun::splat::core::Device::CUDA);
+            reduction_temp = geosun::splat::core::Tensor::empty({2048}, geosun::splat::core::Device::CUDA);
+            masked_loss = geosun::splat::core::Tensor::empty({1}, geosun::splat::core::Device::CUDA);
+            mask_sum = geosun::splat::core::Tensor::empty({1}, geosun::splat::core::Device::CUDA);
             allocated_shape = shape;
         }
         ensure_independent_cs_map(cs_map, ssim_map);
     }
 
     size_t LossWorkspaceArena::fused_layout_bytes(const std::vector<size_t>& shape, const bool step_partials) {
-        const size_t partial = step_partials ? 0 : field_bytes(shape, lfs::core::DataType::Float16);
+        const size_t partial = step_partials ? 0 : field_bytes(shape, geosun::splat::core::DataType::Float16);
         std::vector<size_t> map_shape = shape;
         map_shape[1] = 1;
         return pack_fields({
-            field_bytes(map_shape, lfs::core::DataType::Float32),
+            field_bytes(map_shape, geosun::splat::core::DataType::Float32),
             partial,
             partial,
             partial,
-            field_bytes(shape, lfs::core::DataType::Float32),
+            field_bytes(shape, geosun::splat::core::DataType::Float32),
             1024 * sizeof(float),
             sizeof(float),
         });
     }
 
     size_t LossWorkspaceArena::pure_ssim_layout_bytes(const std::vector<size_t>& shape, const bool step_partials) {
-        const size_t partial = step_partials ? 0 : field_bytes(shape, lfs::core::DataType::Float16);
+        const size_t partial = step_partials ? 0 : field_bytes(shape, geosun::splat::core::DataType::Float16);
         // 3× dm_* fp16; ssim_map / dL_dmap / dL_dimg1 stay fp32.
         return pack_fields({
-            field_bytes(shape, lfs::core::DataType::Float32),
+            field_bytes(shape, geosun::splat::core::DataType::Float32),
             partial,
             partial,
             partial,
-            field_bytes(shape, lfs::core::DataType::Float32),
-            field_bytes(shape, lfs::core::DataType::Float32),
+            field_bytes(shape, geosun::splat::core::DataType::Float32),
+            field_bytes(shape, geosun::splat::core::DataType::Float32),
             1024 * sizeof(float),
             sizeof(float),
         });
     }
 
     size_t LossWorkspaceArena::decoupled_layout_bytes(const std::vector<size_t>& shape, const bool step_partials) {
-        const size_t partial = step_partials ? 0 : field_bytes(shape, lfs::core::DataType::Float16);
+        const size_t partial = step_partials ? 0 : field_bytes(shape, geosun::splat::core::DataType::Float16);
         std::vector<size_t> map_shape = shape;
         map_shape[1] = 1;
         // Four dm_* fields use fp16; the corrected gradient remains fp32. The raw-render
         // gradient accumulates into the caller's buffer. There is no zero_terms field.
         return pack_fields({
-            field_bytes(map_shape, lfs::core::DataType::Float32),
+            field_bytes(map_shape, geosun::splat::core::DataType::Float32),
             partial,
             partial,
             partial,
             partial,
-            field_bytes(shape, lfs::core::DataType::Float32),
+            field_bytes(shape, geosun::splat::core::DataType::Float32),
             1024 * sizeof(float),
             sizeof(float),
         });
     }
 
     size_t LossWorkspaceArena::masked_fused_layout_bytes(const std::vector<size_t>& shape, const bool step_partials) {
-        const size_t partial = step_partials ? 0 : field_bytes(shape, lfs::core::DataType::Float16);
+        const size_t partial = step_partials ? 0 : field_bytes(shape, geosun::splat::core::DataType::Float16);
         std::vector<size_t> map_shape = shape;
         map_shape[1] = 1;
         return pack_fields({
-            field_bytes(map_shape, lfs::core::DataType::Float32),
+            field_bytes(map_shape, geosun::splat::core::DataType::Float32),
             partial,
             partial,
             partial,
-            field_bytes(shape, lfs::core::DataType::Float32),
+            field_bytes(shape, geosun::splat::core::DataType::Float32),
             2048 * sizeof(float),
             sizeof(float),
             sizeof(float),
@@ -4041,17 +4041,17 @@ namespace lfs::training::kernels {
     }
 
     size_t LossWorkspaceArena::masked_decoupled_layout_bytes(const std::vector<size_t>& shape, const bool step_partials) {
-        const size_t partial = step_partials ? 0 : field_bytes(shape, lfs::core::DataType::Float16);
+        const size_t partial = step_partials ? 0 : field_bytes(shape, geosun::splat::core::DataType::Float16);
         std::vector<size_t> map_shape = shape;
         map_shape[1] = 1;
         // Four dm_* fields use fp16, with no zero_terms field.
         return pack_fields({
-            field_bytes(map_shape, lfs::core::DataType::Float32),
+            field_bytes(map_shape, geosun::splat::core::DataType::Float32),
             partial,
             partial,
             partial,
             partial,
-            field_bytes(shape, lfs::core::DataType::Float32),
+            field_bytes(shape, geosun::splat::core::DataType::Float32),
             2048 * sizeof(float),
             sizeof(float),
             sizeof(float),
@@ -4090,10 +4090,10 @@ namespace lfs::training::kernels {
         LFS_ASSERT_MSG(required_capacity > 0,
                        "LossWorkspaceArena cannot allocate an empty active layout");
 
-        auto new_storage = lfs::core::Tensor::empty_exact({required_capacity}, lfs::core::DataType::UInt8);
+        auto new_storage = geosun::splat::core::Tensor::empty_exact({required_capacity}, geosun::splat::core::DataType::UInt8);
         // Stamp the home stream so from_blob views inherit a valid producer stream.
-        if (new_storage.stream() != lfs::core::getCurrentCUDAStream()) {
-            new_storage.set_stream(lfs::core::getCurrentCUDAStream());
+        if (new_storage.stream() != geosun::splat::core::getCurrentCUDAStream()) {
+            new_storage.set_stream(geosun::splat::core::getCurrentCUDAStream());
         }
 
         clear_all_views();
@@ -4186,43 +4186,43 @@ namespace lfs::training::kernels {
         masked_decoupled_.arena = this;
     }
 
-    lfs::core::Tensor LossWorkspaceArena::make_view(size_t& offset,
+    geosun::splat::core::Tensor LossWorkspaceArena::make_view(size_t& offset,
                                                     const std::vector<size_t>& shape,
-                                                    lfs::core::DataType dtype) {
+                                                    geosun::splat::core::DataType dtype) {
         const size_t nbytes = field_bytes(shape, dtype);
         offset = align_up_bytes(offset);
         LFS_ASSERT_MSG(offset + nbytes <= capacity_bytes_,
-                       lfs::core::detail::format_cuda_safe(
+                       geosun::splat::core::detail::format_cuda_safe(
                            "LossWorkspaceArena view exceeds capacity (offset={}, need={}, cap={})",
                            offset, nbytes, capacity_bytes_));
         void* ptr = static_cast<char*>(storage_.data_ptr()) + offset;
         offset += nbytes;
         // Prefer current stream (matches training step); fall back to storage home.
-        cudaStream_t home = lfs::core::getCurrentCUDAStream();
+        cudaStream_t home = geosun::splat::core::getCurrentCUDAStream();
         if (home == nullptr) {
             home = storage_.stream();
         }
-        return lfs::core::Tensor::from_blob(ptr, lfs::core::TensorShape(shape),
-                                            lfs::core::Device::CUDA, dtype, home);
+        return geosun::splat::core::Tensor::from_blob(ptr, geosun::splat::core::TensorShape(shape),
+                                            geosun::splat::core::Device::CUDA, dtype, home);
     }
 
-    lfs::core::Tensor LossWorkspaceArena::partial_view(size_t& offset, const std::vector<size_t>& shape) {
+    geosun::splat::core::Tensor LossWorkspaceArena::partial_view(size_t& offset, const std::vector<size_t>& shape) {
         if (!step_scratch_) {
-            return make_view(offset, shape, lfs::core::DataType::Float16);
+            return make_view(offset, shape, geosun::splat::core::DataType::Float16);
         }
-        const size_t nbytes = field_bytes(shape, lfs::core::DataType::Float16);
+        const size_t nbytes = field_bytes(shape, geosun::splat::core::DataType::Float16);
         char* const ptr = step_scratch_(nbytes);
         if (!ptr)
-            throw lfs::core::MemoryAllocationError(lfs::core::AllocationFailure{
+            throw geosun::splat::core::MemoryAllocationError(geosun::splat::core::AllocationFailure{
                 .requested_bytes = nbytes,
                 .label = "training.loss_step_scratch",
                 .operation = "loss.partials"});
-        cudaStream_t home = lfs::core::getCurrentCUDAStream();
+        cudaStream_t home = geosun::splat::core::getCurrentCUDAStream();
         if (home == nullptr) {
             home = storage_.stream();
         }
-        return lfs::core::Tensor::from_blob(ptr, lfs::core::TensorShape(shape), lfs::core::Device::CUDA,
-                                            lfs::core::DataType::Float16, home);
+        return geosun::splat::core::Tensor::from_blob(ptr, geosun::splat::core::TensorShape(shape), geosun::splat::core::Device::CUDA,
+                                            geosun::splat::core::DataType::Float16, home);
     }
 
     void LossWorkspaceArena::bind_step_scratch(const std::function<char*(size_t)>& allocator) {
@@ -4243,7 +4243,7 @@ namespace lfs::training::kernels {
         if (step_scratch_) {
             char* const ptr = step_scratch_(bytes);
             if (!ptr)
-                throw lfs::core::MemoryAllocationError(lfs::core::AllocationFailure{
+                throw geosun::splat::core::MemoryAllocationError(geosun::splat::core::AllocationFailure{
                     .requested_bytes = bytes,
                     .label = "training.loss_step_scratch",
                     .operation = operation});
@@ -4251,9 +4251,9 @@ namespace lfs::training::kernels {
         }
         if (step_fallback_.numel() < bytes) {
             step_fallback_ = {};
-            step_fallback_ = lfs::core::Tensor::empty_exact({align_up_bytes(bytes)}, lfs::core::DataType::UInt8);
-            if (step_fallback_.stream() != lfs::core::getCurrentCUDAStream()) {
-                step_fallback_.set_stream(lfs::core::getCurrentCUDAStream());
+            step_fallback_ = geosun::splat::core::Tensor::empty_exact({align_up_bytes(bytes)}, geosun::splat::core::DataType::UInt8);
+            if (step_fallback_.stream() != geosun::splat::core::getCurrentCUDAStream()) {
+                step_fallback_.set_stream(geosun::splat::core::getCurrentCUDAStream());
             }
         }
         return static_cast<char*>(step_fallback_.data_ptr());
@@ -4263,27 +4263,27 @@ namespace lfs::training::kernels {
         std::vector<size_t> map_shape = shape;
         map_shape[1] = 1;
         size_t off = 0;
-        fused_.ssim_map = make_view(off, map_shape, lfs::core::DataType::Float32);
+        fused_.ssim_map = make_view(off, map_shape, geosun::splat::core::DataType::Float32);
         fused_.dm_dmu1 = partial_view(off, shape);
         fused_.dm_dsigma1_sq = partial_view(off, shape);
         fused_.dm_dsigma12 = partial_view(off, shape);
-        fused_.grad_img = make_view(off, shape, lfs::core::DataType::Float32);
-        fused_.reduction_temp = make_view(off, {1024}, lfs::core::DataType::Float32);
-        fused_.reduction_result = make_view(off, {1}, lfs::core::DataType::Float32);
+        fused_.grad_img = make_view(off, shape, geosun::splat::core::DataType::Float32);
+        fused_.reduction_temp = make_view(off, {1024}, geosun::splat::core::DataType::Float32);
+        fused_.reduction_result = make_view(off, {1}, geosun::splat::core::DataType::Float32);
         fused_.allocated_shape = shape;
         fused_.arena = this;
     }
 
     void LossWorkspaceArena::bind_pure_ssim(const std::vector<size_t>& shape) {
         size_t off = 0;
-        pure_ssim_.ssim_map = make_view(off, shape, lfs::core::DataType::Float32);
+        pure_ssim_.ssim_map = make_view(off, shape, geosun::splat::core::DataType::Float32);
         pure_ssim_.dm_dmu1 = partial_view(off, shape);
         pure_ssim_.dm_dsigma1_sq = partial_view(off, shape);
         pure_ssim_.dm_dsigma12 = partial_view(off, shape);
-        pure_ssim_.dL_dmap = make_view(off, shape, lfs::core::DataType::Float32);
-        pure_ssim_.dL_dimg1 = make_view(off, shape, lfs::core::DataType::Float32);
-        pure_ssim_.reduction_temp = make_view(off, {1024}, lfs::core::DataType::Float32);
-        pure_ssim_.reduction_result = make_view(off, {1}, lfs::core::DataType::Float32);
+        pure_ssim_.dL_dmap = make_view(off, shape, geosun::splat::core::DataType::Float32);
+        pure_ssim_.dL_dimg1 = make_view(off, shape, geosun::splat::core::DataType::Float32);
+        pure_ssim_.reduction_temp = make_view(off, {1024}, geosun::splat::core::DataType::Float32);
+        pure_ssim_.reduction_result = make_view(off, {1}, geosun::splat::core::DataType::Float32);
         pure_ssim_.allocated_shape = shape;
         pure_ssim_.arena = this;
     }
@@ -4292,14 +4292,14 @@ namespace lfs::training::kernels {
         std::vector<size_t> map_shape = shape;
         map_shape[1] = 1;
         size_t off = 0;
-        decoupled_.ssim_map = make_view(off, map_shape, lfs::core::DataType::Float32);
+        decoupled_.ssim_map = make_view(off, map_shape, geosun::splat::core::DataType::Float32);
         decoupled_.app_dm_dmu1 = partial_view(off, shape);
         decoupled_.raw_dm_dmu1 = partial_view(off, shape);
         decoupled_.raw_dm_dsigma1_sq = partial_view(off, shape);
         decoupled_.raw_dm_dsigma12 = partial_view(off, shape);
-        decoupled_.grad_corrected = make_view(off, shape, lfs::core::DataType::Float32);
-        decoupled_.reduction_temp = make_view(off, {1024}, lfs::core::DataType::Float32);
-        decoupled_.reduction_result = make_view(off, {1}, lfs::core::DataType::Float32);
+        decoupled_.grad_corrected = make_view(off, shape, geosun::splat::core::DataType::Float32);
+        decoupled_.reduction_temp = make_view(off, {1024}, geosun::splat::core::DataType::Float32);
+        decoupled_.reduction_result = make_view(off, {1}, geosun::splat::core::DataType::Float32);
         decoupled_.allocated_shape = shape;
         decoupled_.arena = this;
     }
@@ -4308,14 +4308,14 @@ namespace lfs::training::kernels {
         std::vector<size_t> map_shape = shape;
         map_shape[1] = 1;
         size_t off = 0;
-        masked_fused_.ssim_map = make_view(off, map_shape, lfs::core::DataType::Float32);
+        masked_fused_.ssim_map = make_view(off, map_shape, geosun::splat::core::DataType::Float32);
         masked_fused_.dm_dmu1 = partial_view(off, shape);
         masked_fused_.dm_dsigma1_sq = partial_view(off, shape);
         masked_fused_.dm_dsigma12 = partial_view(off, shape);
-        masked_fused_.grad_img = make_view(off, shape, lfs::core::DataType::Float32);
-        masked_fused_.reduction_temp = make_view(off, {2048}, lfs::core::DataType::Float32);
-        masked_fused_.masked_loss = make_view(off, {1}, lfs::core::DataType::Float32);
-        masked_fused_.mask_sum = make_view(off, {1}, lfs::core::DataType::Float32);
+        masked_fused_.grad_img = make_view(off, shape, geosun::splat::core::DataType::Float32);
+        masked_fused_.reduction_temp = make_view(off, {2048}, geosun::splat::core::DataType::Float32);
+        masked_fused_.masked_loss = make_view(off, {1}, geosun::splat::core::DataType::Float32);
+        masked_fused_.mask_sum = make_view(off, {1}, geosun::splat::core::DataType::Float32);
         masked_fused_.allocated_shape = shape;
         masked_fused_.arena = this;
     }
@@ -4324,15 +4324,15 @@ namespace lfs::training::kernels {
         std::vector<size_t> map_shape = shape;
         map_shape[1] = 1;
         size_t off = 0;
-        masked_decoupled_.ssim_map = make_view(off, map_shape, lfs::core::DataType::Float32);
+        masked_decoupled_.ssim_map = make_view(off, map_shape, geosun::splat::core::DataType::Float32);
         masked_decoupled_.app_dm_dmu1 = partial_view(off, shape);
         masked_decoupled_.raw_dm_dmu1 = partial_view(off, shape);
         masked_decoupled_.raw_dm_dsigma1_sq = partial_view(off, shape);
         masked_decoupled_.raw_dm_dsigma12 = partial_view(off, shape);
-        masked_decoupled_.grad_corrected = make_view(off, shape, lfs::core::DataType::Float32);
-        masked_decoupled_.reduction_temp = make_view(off, {2048}, lfs::core::DataType::Float32);
-        masked_decoupled_.masked_loss = make_view(off, {1}, lfs::core::DataType::Float32);
-        masked_decoupled_.mask_sum = make_view(off, {1}, lfs::core::DataType::Float32);
+        masked_decoupled_.grad_corrected = make_view(off, shape, geosun::splat::core::DataType::Float32);
+        masked_decoupled_.reduction_temp = make_view(off, {2048}, geosun::splat::core::DataType::Float32);
+        masked_decoupled_.masked_loss = make_view(off, {1}, geosun::splat::core::DataType::Float32);
+        masked_decoupled_.mask_sum = make_view(off, {1}, geosun::splat::core::DataType::Float32);
         masked_decoupled_.allocated_shape = shape;
         masked_decoupled_.arena = this;
     }
@@ -4461,4 +4461,4 @@ namespace lfs::training::kernels {
         active_step_partials_ = false;
     }
 
-} // namespace lfs::training::kernels
+} // namespace geosun::splat::training::kernels

@@ -6,7 +6,7 @@
 #include <cstdint>
 #include <cuda_runtime.h>
 
-namespace lfs::training::kernels {
+namespace geosun::splat::training::kernels {
 
     // The rays of one render: a row-major world-to-camera matrix on the device and the intrinsics of the rendered
     // image, which is width x height pixels.
@@ -18,7 +18,7 @@ namespace lfs::training::kernels {
         float cy = 0.0f;
         int width = 0;
         int height = 0;
-        int model = 0; // lfs::core::CameraModelType
+        int model = 0; // geosun::splat::core::CameraModelType
         float radial[6]{};
         float tangential[4]{};
         bool has_distortion = false;
@@ -164,4 +164,4 @@ namespace lfs::training::kernels {
         cudaStream_t stream = nullptr,
         const int* active_count = nullptr);
 
-} // namespace lfs::training::kernels
+} // namespace geosun::splat::training::kernels

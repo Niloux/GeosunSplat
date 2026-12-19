@@ -10,7 +10,7 @@
 #include <algorithm>
 #include <cstdint>
 
-namespace lfs::training::kernels {
+namespace geosun::splat::training::kernels {
     namespace {
 
         constexpr int kBlock = 256;
@@ -254,23 +254,23 @@ namespace lfs::training::kernels {
             return;
         const bool dims_changed = (allocated_h != H || allocated_w != W);
         if (dims_changed || !diffuse_weight.is_valid()) {
-            diffuse_weight = lfs::core::Tensor::empty(
-                {H, W}, lfs::core::Device::CUDA, lfs::core::DataType::Float32);
+            diffuse_weight = geosun::splat::core::Tensor::empty(
+                {H, W}, geosun::splat::core::Device::CUDA, geosun::splat::core::DataType::Float32);
         }
         if (need_low_res) {
             if (dims_changed || !static_weight.is_valid()) {
-                static_weight = lfs::core::Tensor::empty(
-                    {H, W}, lfs::core::Device::CUDA, lfs::core::DataType::Float32);
+                static_weight = geosun::splat::core::Tensor::empty(
+                    {H, W}, geosun::splat::core::Device::CUDA, geosun::splat::core::DataType::Float32);
             }
             const int gh = static_cast<int>((H + kLowBlock - 1) / kLowBlock);
             const int gw = static_cast<int>((W + kLowBlock - 1) / kLowBlock);
             if (allocated_gh != gh || allocated_gw != gw || !low_res_a.is_valid() || !low_res_b.is_valid()) {
-                low_res_a = lfs::core::Tensor::empty(
+                low_res_a = geosun::splat::core::Tensor::empty(
                     {static_cast<size_t>(gh), static_cast<size_t>(gw)},
-                    lfs::core::Device::CUDA, lfs::core::DataType::Float32);
-                low_res_b = lfs::core::Tensor::empty(
+                    geosun::splat::core::Device::CUDA, geosun::splat::core::DataType::Float32);
+                low_res_b = geosun::splat::core::Tensor::empty(
                     {static_cast<size_t>(gh), static_cast<size_t>(gw)},
-                    lfs::core::Device::CUDA, lfs::core::DataType::Float32);
+                    geosun::splat::core::Device::CUDA, geosun::splat::core::DataType::Float32);
                 allocated_gh = gh;
                 allocated_gw = gw;
             }
@@ -280,15 +280,15 @@ namespace lfs::training::kernels {
     }
 
     PhotometricRobustWeights compute_photometric_robust_weight(
-        const lfs::core::Tensor& base_weight,
+        const geosun::splat::core::Tensor& base_weight,
         float frame_weight,
-        const lfs::core::Tensor& corrected_image,
-        const lfs::core::Tensor& gt_image,
+        const geosun::splat::core::Tensor& corrected_image,
+        const geosun::splat::core::Tensor& gt_image,
         const bool online_suppress,
         PhotometricRobustWorkspace& workspace,
         cudaStream_t stream,
-        const lfs::core::Tensor& alpha) {
-        using namespace lfs::core;
+        const geosun::splat::core::Tensor& alpha) {
+        using namespace geosun::splat::core;
         stream = resolve_stream(stream);
         frame_weight = std::clamp(frame_weight, 0.0f, 1.0f);
 
@@ -392,4 +392,4 @@ namespace lfs::training::kernels {
             online_suppress ? workspace.static_weight : workspace.diffuse_weight};
     }
 
-} // namespace lfs::training::kernels
+} // namespace geosun::splat::training::kernels

@@ -3,11 +3,11 @@
 
 #include "internal/size_bucketed_pool.hpp"
 
-namespace lfs::core {
+namespace geosun::splat::core {
 
     SizeBucketedPool& SizeBucketedPool::instance() {
         static SizeBucketedPool pool;
         return pool;
     }
 
-} // namespace lfs::core
+} // namespace geosun::splat::core

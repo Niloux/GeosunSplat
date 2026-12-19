@@ -22,7 +22,7 @@
 #include <unistd.h>
 #endif
 
-namespace lfs::io {
+namespace geosun::splat::io {
 
     enum class AtomicOutputDurability {
         Atomic,
@@ -43,7 +43,7 @@ namespace lfs::io {
         }
 
         std::error_code ec;
-        lfs::core::native_fs::create_directories(output_path.parent_path(), ec);
+        geosun::splat::core::native_fs::create_directories(output_path.parent_path(), ec);
         if (ec) {
             return std::unexpected(Error{
                 ErrorCode::WRITE_FAILURE,
@@ -56,7 +56,7 @@ namespace lfs::io {
     namespace detail {
         inline Result<void> sync_file_for_durable_replace(const std::filesystem::path& path) {
 #ifdef _WIN32
-            const HANDLE handle = CreateFileW(lfs::core::native_fs::native_path(path).c_str(),
+            const HANDLE handle = CreateFileW(geosun::splat::core::native_fs::native_path(path).c_str(),
                                               GENERIC_READ | GENERIC_WRITE,
                                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                               nullptr,
@@ -153,12 +153,12 @@ namespace lfs::io {
         }
 
 #ifdef _WIN32
-        const auto temp_w = lfs::core::native_fs::native_path(temp_path);
-        const auto output_w = lfs::core::native_fs::native_path(output_path);
+        const auto temp_w = geosun::splat::core::native_fs::native_path(temp_path);
+        const auto output_w = geosun::splat::core::native_fs::native_path(output_path);
         // Preserve the existing Windows write-through behavior for all atomic
         // outputs. Durable mode additionally flushes the file handle first.
         const DWORD flags = MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH;
-        if (!MoveFileExW(lfs::core::native_fs::native_path(temp_w.c_str()).c_str(), lfs::core::native_fs::native_path(output_w.c_str()).c_str(), flags)) {
+        if (!MoveFileExW(geosun::splat::core::native_fs::native_path(temp_w.c_str()).c_str(), geosun::splat::core::native_fs::native_path(output_w.c_str()).c_str(), flags)) {
             return std::unexpected(Error{
                 ErrorCode::WRITE_FAILURE,
                 std::format("Failed to replace '{}' with temporary export '{}': Windows error {}",
@@ -166,7 +166,7 @@ namespace lfs::io {
         }
 #else
         std::error_code ec;
-        lfs::core::native_fs::rename(temp_path, output_path, ec);
+        geosun::splat::core::native_fs::rename(temp_path, output_path, ec);
         if (ec) {
             return std::unexpected(Error{
                 ErrorCode::WRITE_FAILURE,
@@ -209,7 +209,7 @@ namespace lfs::io {
         ~ScopedAtomicOutputFile() {
             if (!committed_) {
                 std::error_code ec;
-                lfs::core::native_fs::remove(temp_path_, ec);
+                geosun::splat::core::native_fs::remove(temp_path_, ec);
             }
         }
 
@@ -254,4 +254,4 @@ namespace lfs::io {
         };
     }
 
-} // namespace lfs::io
+} // namespace geosun::splat::io

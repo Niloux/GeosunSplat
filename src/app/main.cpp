@@ -30,7 +30,7 @@ int wmain(int argc, wchar_t* wide_argv[]) {
     std::vector<std::string> utf8_args;
     utf8_args.reserve(argc > 0 ? static_cast<size_t>(argc) : 0);
     for (int i = 0; i < argc; ++i) {
-        utf8_args.push_back(lfs::core::wstring_to_utf8(wide_argv[i]));
+        utf8_args.push_back(geosun::splat::core::wstring_to_utf8(wide_argv[i]));
     }
 
     std::vector<const char*> utf8_argv;
@@ -49,18 +49,18 @@ int main(int argc, char* argv[]) {
     constexpr bool gui_available = false;
 #endif
 
-    auto cli_res = lfs::app::parse_cli(argc, argv, gui_available);
+    auto cli_res = geosun::splat::app::parse_cli(argc, argv, gui_available);
     if (!cli_res) {
         std::println(stderr, "Error: {}", cli_res.error());
         return 1;
     }
 
     auto cli = std::move(*cli_res);
-    if (cli.mode == lfs::app::AppMode::Help) {
+    if (cli.mode == geosun::splat::app::AppMode::Help) {
         std::print("{}", cli.help_text);
         return 0;
     }
-    if (cli.mode == lfs::app::AppMode::Version) {
+    if (cli.mode == geosun::splat::app::AppMode::Version) {
 #ifdef GSPLAT_DELIVERY_MODE
         std::println("{}", GSPLAT_PRODUCT_NAME);
 #else
@@ -69,29 +69,29 @@ int main(int argc, char* argv[]) {
         return 0;
     }
 
-    lfs::core::configure_runtime_log_paths(
+    geosun::splat::core::configure_runtime_log_paths(
         cli.log_file,
         cli.output_path_explicit ? cli.output_path : std::filesystem::path{});
-    lfs::core::Logger::get().init(
+    geosun::splat::core::Logger::get().init(
         cli.log_level,
-        lfs::core::path_to_utf8(cli.log_file),
+        geosun::splat::core::path_to_utf8(cli.log_file),
         cli.log_filter,
         false);
-    lfs::app::initialize_process_diagnostics();
+    geosun::splat::app::initialize_process_diagnostics();
 
-    return lfs::core::run_with_exception_firewall([&cli]() -> int {
+    return geosun::splat::core::run_with_exception_firewall([&cli]() -> int {
         switch (cli.mode) {
-        case lfs::app::AppMode::HeadlessTrain:
-            return lfs::app::run_headless_training(std::move(cli.params), GSPLAT_MIN_SM);
-        case lfs::app::AppMode::HeadlessEvalOnly:
+        case geosun::splat::app::AppMode::HeadlessTrain:
+            return geosun::splat::app::run_headless_training(std::move(cli.params), GSPLAT_MIN_SM);
+        case geosun::splat::app::AppMode::HeadlessEvalOnly:
 #ifndef GSPLAT_DELIVERY_MODE
-            return lfs::app::run_headless_eval_only(std::move(cli.params), GSPLAT_MIN_SM);
+            return geosun::splat::app::run_headless_eval_only(std::move(cli.params), GSPLAT_MIN_SM);
 #else
             return 1;
 #endif
-        case lfs::app::AppMode::Gui: {
+        case geosun::splat::app::AppMode::Gui: {
 #if defined(GSPLAT_ENABLE_GUI) && GSPLAT_ENABLE_GUI
-            lfs::gui::GuiLaunchOptions opts;
+            geosun::splat::gui::GuiLaunchOptions opts;
             opts.data_path = std::move(cli.data_path);
             opts.config_path = std::move(cli.config_path);
             opts.view_path = std::move(cli.view_path);
@@ -99,14 +99,14 @@ int main(int argc, char* argv[]) {
             opts.output_path_explicit = cli.output_path_explicit;
             opts.initial_params = std::move(cli.params);
             opts.min_sm = GSPLAT_MIN_SM;
-            return lfs::gui::run_gui(std::move(opts));
+            return geosun::splat::gui::run_gui(std::move(opts));
 #else
             std::println(stderr, "Error: GUI is not enabled in this build; pass --headless");
             return 1;
 #endif
         }
-        case lfs::app::AppMode::Help:
-        case lfs::app::AppMode::Version:
+        case geosun::splat::app::AppMode::Help:
+        case geosun::splat::app::AppMode::Version:
             return 0;
         }
         return 1;

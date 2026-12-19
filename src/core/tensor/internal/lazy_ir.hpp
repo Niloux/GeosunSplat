@@ -10,7 +10,7 @@
 #include <string_view>
 #include <vector>
 
-namespace lfs::core {
+namespace geosun::splat::core {
 
     class Tensor;
     enum class Device : uint8_t;
@@ -86,4 +86,4 @@ namespace lfs::core {
 
     } // namespace internal
 
-} // namespace lfs::core
+} // namespace geosun::splat::core

@@ -20,7 +20,7 @@
 #include <memory>
 #include <set>
 
-namespace lfs::training {
+namespace geosun::splat::training {
 
     namespace {
         constexpr std::array IMAGE_EXTENSIONS{".png", ".jpg", ".jpeg", ".exr", ".tif", ".tiff", ".webp", ".bmp"};
@@ -32,19 +32,19 @@ namespace lfs::training {
 
         // Relative path without extension, so cam0/frame.png pairs with cam0/frame.exr but not with cam1/frame.png.
         std::string pairing_key(const std::filesystem::path& relative) {
-            auto key = lowercase(lfs::core::path_to_utf8(relative.parent_path() / relative.stem()));
+            auto key = lowercase(geosun::splat::core::path_to_utf8(relative.parent_path() / relative.stem()));
             std::ranges::replace(key, '\\', '/');
             return key;
         }
 
         std::string image_name(const std::filesystem::path& relative) {
-            auto name = lfs::core::path_to_utf8(relative);
+            auto name = geosun::splat::core::path_to_utf8(relative);
             std::ranges::replace(name, '\\', '/');
             return name;
         }
 
         bool is_image(const std::filesystem::path& path) {
-            const auto extension = lowercase(lfs::core::path_to_utf8(path.extension()));
+            const auto extension = lowercase(geosun::splat::core::path_to_utf8(path.extension()));
             return std::ranges::find(IMAGE_EXTENSIONS, extension) != IMAGE_EXTENSIONS.end();
         }
 
@@ -54,14 +54,14 @@ namespace lfs::training {
             std::vector<std::filesystem::path> files;
             const auto collect = [&](const auto& entries) {
                 for (const auto& entry : entries) {
-                    if (lfs::core::native_fs::entry_is_regular_file(folder, entry) && is_image(entry.path()))
-                        files.push_back(lfs::core::native_fs::entry_path(folder, entry.path()));
+                    if (geosun::splat::core::native_fs::entry_is_regular_file(folder, entry) && is_image(entry.path()))
+                        files.push_back(geosun::splat::core::native_fs::entry_path(folder, entry.path()));
                 }
             };
             if (recursive)
-                collect(lfs::core::native_fs::recursive_directory_iterator(folder));
+                collect(geosun::splat::core::native_fs::recursive_directory_iterator(folder));
             else
-                collect(lfs::core::native_fs::directory_iterator(folder));
+                collect(geosun::splat::core::native_fs::directory_iterator(folder));
             std::ranges::sort(files);
             std::map<std::string, std::filesystem::path> images;
             for (const auto& file : files) {
@@ -71,25 +71,25 @@ namespace lfs::training {
             return images;
         }
 
-        lfs::Result<std::map<std::string, std::shared_ptr<lfs::core::Camera>>> cameras_by_key(
+        geosun::splat::Result<std::map<std::string, std::shared_ptr<geosun::splat::core::Camera>>> cameras_by_key(
             const std::filesystem::path& sparse) {
-            std::map<std::string, std::shared_ptr<lfs::core::Camera>> cameras;
+            std::map<std::string, std::shared_ptr<geosun::splat::core::Camera>> cameras;
             if (sparse.empty())
                 return cameras;
-            auto loaded = lfs::io::read_colmap_cameras_only(sparse);
+            auto loaded = geosun::splat::io::read_colmap_cameras_only(sparse);
             if (!loaded)
                 return evaluation_error(std::format("Failed to read the COLMAP model {}: {}",
-                                                    lfs::core::path_to_utf8(sparse), loaded.error().format()),
+                                                    geosun::splat::core::path_to_utf8(sparse), loaded.error().format()),
                                         LFS_SOURCE_SITE_CURRENT());
             for (auto& camera : std::get<0>(*loaded))
-                cameras.emplace(pairing_key(lfs::core::utf8_to_path(camera->image_name())), std::move(camera));
+                cameras.emplace(pairing_key(geosun::splat::core::utf8_to_path(camera->image_name())), std::move(camera));
             return cameras;
         }
 
-        std::vector<float> values(const lfs::core::Tensor& tensor) {
+        std::vector<float> values(const geosun::splat::core::Tensor& tensor) {
             if (!tensor.is_valid() || tensor.numel() == 0)
                 return {};
-            return tensor.cpu().contiguous().to(lfs::core::DataType::Float32).to_vector();
+            return tensor.cpu().contiguous().to(geosun::splat::core::DataType::Float32).to_vector();
         }
 
         bool nearly_equal(const float a, const float b, const float tolerance) {
@@ -104,28 +104,28 @@ namespace lfs::training {
             return std::ranges::equal(a, b, [](const float x, const float y) { return nearly_equal(x, y, 1.0e-6f); });
         }
 
-        std::shared_ptr<lfs::core::Camera> reference_camera(const ImagePair& pair, const lfs::core::Camera* colmap,
+        std::shared_ptr<geosun::splat::core::Camera> reference_camera(const ImagePair& pair, const geosun::splat::core::Camera* colmap,
                                                             const int uid) {
             const auto& name = pair.name;
             if (colmap) {
-                return std::make_shared<lfs::core::Camera>(
+                return std::make_shared<geosun::splat::core::Camera>(
                     colmap->R(), colmap->T(), colmap->focal_x(), colmap->focal_y(), colmap->center_x(),
                     colmap->center_y(), colmap->radial_distortion(), colmap->tangential_distortion(),
                     colmap->camera_model_type(), name, pair.reference, std::filesystem::path{}, colmap->camera_width(),
                     colmap->camera_height(), uid);
             }
-            const auto [width, height, channels] = lfs::core::get_image_info(pair.reference);
+            const auto [width, height, channels] = geosun::splat::core::get_image_info(pair.reference);
             const float w = static_cast<float>(width);
             const float h = static_cast<float>(height);
-            return std::make_shared<lfs::core::Camera>(
-                lfs::core::Tensor::eye(3, lfs::core::Device::CPU), lfs::core::Tensor::zeros({3}, lfs::core::Device::CPU),
-                w, w, 0.5f * w, 0.5f * h, lfs::core::Tensor(), lfs::core::Tensor(), lfs::core::CameraModelType::PINHOLE,
+            return std::make_shared<geosun::splat::core::Camera>(
+                geosun::splat::core::Tensor::eye(3, geosun::splat::core::Device::CPU), geosun::splat::core::Tensor::zeros({3}, geosun::splat::core::Device::CPU),
+                w, w, 0.5f * w, 0.5f * h, geosun::splat::core::Tensor(), geosun::splat::core::Tensor(), geosun::splat::core::CameraModelType::PINHOLE,
                 name, pair.reference, std::filesystem::path{}, width, height, uid);
         }
 
         // Whether two cameras look from the same place in the same direction.
-        bool same_camera_pose(const lfs::core::Camera& a, const lfs::core::Camera& b) {
-            const auto close = [](const lfs::core::Tensor& x, const lfs::core::Tensor& y) {
+        bool same_camera_pose(const geosun::splat::core::Camera& a, const geosun::splat::core::Camera& b) {
+            const auto close = [](const geosun::splat::core::Tensor& x, const geosun::splat::core::Tensor& y) {
                 return std::ranges::equal(values(x), values(y),
                                           [](const float p, const float q) { return nearly_equal(p, q, 1.0e-4f); });
             };
@@ -133,7 +133,7 @@ namespace lfs::training {
         }
 
         // The reference lens undistorted onto the pinhole grid the test images were rendered with.
-        lfs::core::UndistortParams undistortion_onto(lfs::core::Camera& reference, const lfs::core::Camera& test) {
+        geosun::splat::core::UndistortParams undistortion_onto(geosun::splat::core::Camera& reference, const geosun::splat::core::Camera& test) {
             reference.precompute_undistortion();
             auto params = reference.undistort_params();
             params.dst_fx = test.focal_x();
@@ -150,26 +150,26 @@ namespace lfs::training {
             bool undistort_like_reference = false;
         };
 
-        lfs::Result<EvaluationRenderResult> load_test_image(lfs::io::PipelinedImageLoader& loader, const TestImage& test,
-                                                            const lfs::core::Camera& view,
-                                                            const lfs::core::Camera& render_camera,
-                                                            const lfs::core::param::TrainingParameters& params) {
-            lfs::core::Tensor image;
+        geosun::splat::Result<EvaluationRenderResult> load_test_image(geosun::splat::io::PipelinedImageLoader& loader, const TestImage& test,
+                                                            const geosun::splat::core::Camera& view,
+                                                            const geosun::splat::core::Camera& render_camera,
+                                                            const geosun::splat::core::param::TrainingParameters& params) {
+            geosun::splat::core::Tensor image;
             try {
                 image = loader.load_image_immediate(
                     test.path,
                     evaluation_load_params_like_reference(test.path, view, params, test.undistort_like_reference));
             } catch (const std::exception& e) {
                 // LFS-CENSUS-OK(empty-catch): converted into a typed evaluation error
-                return evaluation_error(std::format("cannot read test image {}: {}", lfs::core::path_to_utf8(test.path),
+                return evaluation_error(std::format("cannot read test image {}: {}", geosun::splat::core::path_to_utf8(test.path),
                                                     e.what()),
                                         LFS_SOURCE_SITE_CURRENT());
             }
             if (!image.is_valid() || image.ndim() != 3 || image.shape()[0] != 3)
-                return evaluation_error(std::format("cannot read test image {} as RGB", lfs::core::path_to_utf8(test.path)),
+                return evaluation_error(std::format("cannot read test image {} as RGB", geosun::splat::core::path_to_utf8(test.path)),
                                         LFS_SOURCE_SITE_CURRENT());
-            if (image.dtype() == lfs::core::DataType::UInt8)
-                image = image.to(lfs::core::DataType::Float32) / 255.0f;
+            if (image.dtype() == geosun::splat::core::DataType::UInt8)
+                image = image.to(geosun::splat::core::DataType::Float32) / 255.0f;
             const int width = static_cast<int>(image.shape()[2]);
             const int height = static_cast<int>(image.shape()[1]);
             const int target_width = render_camera.image_width();
@@ -178,11 +178,11 @@ namespace lfs::training {
                 if (std::abs(static_cast<double>(width) * target_height - static_cast<double>(height) * target_width) >
                     static_cast<double>(std::max(width, target_width)))
                     return evaluation_error(std::format("test image {} is {}x{} but its reference is {}x{}",
-                                                        lfs::core::path_to_utf8(test.path), width, height, target_width,
+                                                        geosun::splat::core::path_to_utf8(test.path), width, height, target_width,
                                                         target_height),
                                             LFS_SOURCE_SITE_CURRENT());
-                image = lfs::core::lanczos_resize_float_chw(image, target_height, target_width, 2,
-                                                            lfs::core::getCurrentCUDAStream());
+                image = geosun::splat::core::lanczos_resize_float_chw(image, target_height, target_width, 2,
+                                                            geosun::splat::core::getCurrentCUDAStream());
             }
             RenderOutput output;
             output.image = image;
@@ -192,24 +192,24 @@ namespace lfs::training {
         }
         // The normalized mask spec with the mesh: prefix normalization drops; empty stays empty.
         std::string mask_label(const std::string& spec) {
-            namespace param = lfs::core::param;
+            namespace param = geosun::splat::core::param;
             const bool mesh = !spec.empty() && !param::is_eval_mask_folder(spec) && !param::is_eval_mask_box(spec) &&
                               !param::is_eval_mask_points(spec) && !param::eval_mask_splat_file(spec);
             return mesh ? "mesh:" + spec : spec;
         }
 
-        std::string eval_mask_report_label(const lfs::core::param::OptimizationParameters& evaluation) {
+        std::string eval_mask_report_label(const geosun::splat::core::param::OptimizationParameters& evaluation) {
             return evaluation.eval_mask_report.empty() ? std::string("mask") : evaluation.eval_mask_report;
         }
     } // namespace
 
     ImageSet resolve_image_set(const std::filesystem::path& path) {
-        if (!lfs::core::native_fs::is_directory(path))
+        if (!geosun::splat::core::native_fs::is_directory(path))
             return {.images = path};
-        for (const auto& sparse : lfs::io::get_colmap_search_paths(path)) {
-            if (lfs::io::find_file_ci(sparse, "cameras.bin").empty() && lfs::io::find_file_ci(sparse, "cameras.txt").empty())
+        for (const auto& sparse : geosun::splat::io::get_colmap_search_paths(path)) {
+            if (geosun::splat::io::find_file_ci(sparse, "cameras.bin").empty() && geosun::splat::io::find_file_ci(sparse, "cameras.txt").empty())
                 continue;
-            if (lfs::core::native_fs::is_directory(path / "images"))
+            if (geosun::splat::core::native_fs::is_directory(path / "images"))
                 return {.images = path / "images", .sparse = sparse, .recursive = true};
             return {.images = path, .sparse = sparse};
         }
@@ -219,7 +219,7 @@ namespace lfs::training {
     ImagePairing pair_images_by_name(const std::filesystem::path& reference, const std::filesystem::path& test,
                                      const bool recursive) {
         ImagePairing pairing;
-        if (!lfs::core::native_fs::is_directory(reference)) {
+        if (!geosun::splat::core::native_fs::is_directory(reference)) {
             const auto name = reference.filename();
             pairing.pairs.push_back({reference, test, image_name(name), pairing_key(name),
                                      pairing_key(test.filename())});
@@ -241,13 +241,13 @@ namespace lfs::training {
         return pairing;
     }
 
-    TestLens classify_test_lens(const lfs::core::Camera& reference, const lfs::core::Camera& test) {
-        using lfs::core::CameraModelType;
+    TestLens classify_test_lens(const geosun::splat::core::Camera& reference, const geosun::splat::core::Camera& test) {
+        using geosun::splat::core::CameraModelType;
         const bool reference_panorama = reference.camera_model_type() == CameraModelType::EQUIRECTANGULAR;
         const bool test_panorama = test.camera_model_type() == CameraModelType::EQUIRECTANGULAR;
         if (reference_panorama || test_panorama)
             return reference_panorama && test_panorama ? TestLens::Reference : TestLens::Other;
-        const auto normalized = [](const lfs::core::Camera& camera) {
+        const auto normalized = [](const geosun::splat::core::Camera& camera) {
             const float width = static_cast<float>(camera.camera_width());
             const float height = static_cast<float>(camera.camera_height());
             return std::array{camera.focal_x() / width, camera.focal_y() / height, camera.center_x() / width,
@@ -268,9 +268,9 @@ namespace lfs::training {
         return TestLens::Other;
     }
 
-    lfs::Result<CompareResult> compare_image_sets(const lfs::core::param::CompareParameters& params,
+    geosun::splat::Result<CompareResult> compare_image_sets(const geosun::splat::core::param::CompareParameters& params,
                                                   std::function<std::optional<core::nn::WeightFile>()> lpips_weights) {
-        namespace param = lfs::core::param;
+        namespace param = geosun::splat::core::param;
         const auto reference_set = resolve_image_set(params.reference_path);
         const auto test_set = resolve_image_set(params.test_path);
         // A reference folder without cameras borrows the test dataset's.
@@ -287,7 +287,7 @@ namespace lfs::training {
                                                  reference_set.recursive || test_set.recursive || !reference_sparse.empty());
         CompareResult result{.unmatched = pairing.unmatched};
         for (const auto& path : pairing.unmatched)
-            LOG_WARN("compare: no counterpart for {}", lfs::core::path_to_utf8(path));
+            LOG_WARN("compare: no counterpart for {}", geosun::splat::core::path_to_utf8(path));
 
         auto reference_cameras = cameras_by_key(reference_sparse);
         if (!reference_cameras)
@@ -296,37 +296,37 @@ namespace lfs::training {
         if (!test_cameras)
             return std::move(test_cameras.error());
 
-        std::vector<std::shared_ptr<lfs::core::Camera>> cameras;
+        std::vector<std::shared_ptr<geosun::splat::core::Camera>> cameras;
         std::map<std::string, TestImage> tests;
         size_t pinhole_tests = 0;
         size_t native_distorted_tests = 0;
         size_t moved_cameras = 0;
         for (const auto& pair : pairing.pairs) {
-            const lfs::core::Camera* colmap = nullptr;
+            const geosun::splat::core::Camera* colmap = nullptr;
             if (!reference_sparse.empty()) {
                 const auto found = reference_cameras->find(pair.reference_key);
                 if (found == reference_cameras->end()) {
-                    LOG_WARN("compare: {} has no camera in {}", lfs::core::path_to_utf8(pair.reference),
-                             lfs::core::path_to_utf8(reference_sparse));
+                    LOG_WARN("compare: {} has no camera in {}", geosun::splat::core::path_to_utf8(pair.reference),
+                             geosun::splat::core::path_to_utf8(reference_sparse));
                     result.unmatched.push_back(pair.reference);
                     continue;
                 }
                 colmap = found->second.get();
             }
             auto camera = reference_camera(pair, colmap, static_cast<int>(cameras.size()));
-            if (camera->camera_model_type() == lfs::core::CameraModelType::EQUIRECTANGULAR && !params.evaluation.eval_mask.empty() &&
+            if (camera->camera_model_type() == geosun::splat::core::CameraModelType::EQUIRECTANGULAR && !params.evaluation.eval_mask.empty() &&
                 !param::is_eval_mask_folder(params.evaluation.eval_mask))
                 return evaluation_error("Mesh, box, point and splat masks do not follow equirectangular cameras yet; "
                                         "use a masks:<folder> mask",
                                         LFS_SOURCE_SITE_CURRENT());
 
             auto lens = TestLens::Reference;
-            const lfs::core::Camera* test_camera = nullptr;
+            const geosun::splat::core::Camera* test_camera = nullptr;
             if (!test_sparse.empty()) {
                 const auto found = test_cameras->find(pair.test_key);
                 if (found == test_cameras->end()) {
-                    LOG_WARN("compare: {} has no camera in {}", lfs::core::path_to_utf8(pair.test),
-                             lfs::core::path_to_utf8(test_sparse));
+                    LOG_WARN("compare: {} has no camera in {}", geosun::splat::core::path_to_utf8(pair.test),
+                             geosun::splat::core::path_to_utf8(test_sparse));
                     result.unmatched.push_back(pair.test);
                     continue;
                 }
@@ -342,12 +342,12 @@ namespace lfs::training {
                     std::format("The camera of test image {} has another lens than its reference; compare maps a test "
                                 "image onto its reference only for the same lens or a pinhole render of a distorted "
                                 "reference",
-                                lfs::core::path_to_utf8(pair.test)),
+                                geosun::splat::core::path_to_utf8(pair.test)),
                     LFS_SOURCE_SITE_CURRENT());
             case TestLens::Pinhole:
                 if (test_camera)
                     camera->adopt_undistortion(undistortion_onto(*camera, *test_camera),
-                                               lfs::core::Camera::UndistortDestination::Explicit);
+                                               geosun::splat::core::Camera::UndistortDestination::Explicit);
                 camera->prepare_undistortion();
                 ++pinhole_tests;
                 break;
@@ -396,10 +396,10 @@ namespace lfs::training {
         for (const auto& camera : cameras) {
             const auto& test = tests.at(camera->image_name());
             const auto [reference_width, reference_height, reference_channels] =
-                lfs::core::get_image_info(camera->image_path());
+                geosun::splat::core::get_image_info(camera->image_path());
             const int expected = test.undistort_like_reference ? std::max(reference_width, reference_height)
                                                                : std::max(camera->camera_width(), camera->camera_height());
-            const auto [test_width, test_height, test_channels] = lfs::core::get_image_info(test.path);
+            const auto [test_width, test_height, test_channels] = geosun::splat::core::get_image_info(test.path);
             long_sides.emplace(expected, std::max(test_width, test_height));
         }
         const auto [expected_side, test_side] = *long_sides.begin();
@@ -417,15 +417,15 @@ namespace lfs::training {
                      "resized to its reference");
         evaluation.optimization = params.evaluation;
         evaluation.optimization.enable_eval = true;
-        lfs::core::native_fs::create_directories(params.output_path);
+        geosun::splat::core::native_fs::create_directories(params.output_path);
         const auto report_path = params.output_path / "compare_report.txt";
         const auto json_path = params.output_path / "compare.json";
         const auto image_dir = params.output_path / "compare_images";
         for (const auto& previous : {report_path, json_path, image_dir}) {
             std::error_code error;
-            lfs::core::native_fs::remove_all(previous, error);
+            geosun::splat::core::native_fs::remove_all(previous, error);
             if (error)
-                return evaluation_error(std::format("cannot replace {}: {}", lfs::core::path_to_utf8(previous),
+                return evaluation_error(std::format("cannot replace {}: {}", geosun::splat::core::path_to_utf8(previous),
                                                     error.message()),
                                         LFS_SOURCE_SITE_CURRENT());
         }
@@ -445,9 +445,9 @@ namespace lfs::training {
         const auto loader = make_eval_image_loader(evaluation);
         const auto test_loader = make_eval_image_loader(evaluation);
         const auto dataset = std::make_shared<CameraDataset>(cameras, DatasetConfig{}, CameraDataset::Split::ALL);
-        const auto background = lfs::core::Tensor::zeros({3}, lfs::core::Device::CUDA);
+        const auto background = geosun::splat::core::Tensor::zeros({3}, geosun::splat::core::Device::CUDA);
         EvaluationViewSource source{
-            .render = [&](lfs::core::Camera& view, lfs::core::Camera& render_camera, float) {
+            .render = [&](geosun::splat::core::Camera& view, geosun::splat::core::Camera& render_camera, float) {
                 auto loaded = load_test_image(*test_loader, tests.at(view.image_name()), view, render_camera, evaluation);
                 // The next test image decodes on the host while this view is scored, like the references do.
                 if (const auto next = static_cast<size_t>(view.uid()) + 1; next < cameras.size()) {
@@ -465,15 +465,15 @@ namespace lfs::training {
         for (const auto& [path, text] : {std::pair{report_path, format_compare_report(params, result)},
                                          std::pair{json_path, compare_json(params, result).dump(2)}}) {
             std::ofstream file;
-            if (!lfs::core::open_file_for_write(path, std::ios::out | std::ios::binary, file) ||
+            if (!geosun::splat::core::open_file_for_write(path, std::ios::out | std::ios::binary, file) ||
                 !(file << text << '\n') || !file.flush())
-                return evaluation_error(std::format("cannot write {}", lfs::core::path_to_utf8(path)),
+                return evaluation_error(std::format("cannot write {}", geosun::splat::core::path_to_utf8(path)),
                                         LFS_SOURCE_SITE_CURRENT());
         }
         return result;
     }
 
-    nlohmann::ordered_json compare_json(const lfs::core::param::CompareParameters& params, const CompareResult& result) {
+    nlohmann::ordered_json compare_json(const geosun::splat::core::param::CompareParameters& params, const CompareResult& result) {
         const auto value = [](const std::optional<float>& score) {
             return score ? nlohmann::ordered_json(*score) : nlohmann::ordered_json(nullptr);
         };
@@ -491,7 +491,7 @@ namespace lfs::training {
         };
         // With scored pixel sets every set's scores sit under its own key instead of the flat mask scores.
         const auto add_set_scores = [&](nlohmann::ordered_json& entry, const PixelSetScores& sets) {
-            for (const auto set : lfs::core::param::kEvalPixelSets)
+            for (const auto set : geosun::splat::core::param::kEvalPixelSets)
                 if (const auto& scores = sets[set])
                     entry[pixel_set_json_key(set)] = set_scores(*scores);
         };
@@ -515,7 +515,7 @@ namespace lfs::training {
         }
         auto unmatched = nlohmann::ordered_json::array();
         for (const auto& path : result.unmatched)
-            unmatched.push_back(lfs::core::path_to_utf8(path));
+            unmatched.push_back(geosun::splat::core::path_to_utf8(path));
         auto mean = nlohmann::ordered_json(nullptr);
         if (metrics.valid && metrics.sets.any()) {
             mean = nlohmann::ordered_json::object();
@@ -526,19 +526,19 @@ namespace lfs::training {
                     {"lpips", value(metrics.lpips)},
                     {"flip", value(metrics.flip)}};
         }
-        return {{"reference", lfs::core::path_to_utf8(params.reference_path)},
-                {"test", lfs::core::path_to_utf8(params.test_path)},
+        return {{"reference", geosun::splat::core::path_to_utf8(params.reference_path)},
+                {"test", geosun::splat::core::path_to_utf8(params.test_path)},
                 {"lens", result.lens},
-                {"eval_space", lfs::core::param::eval_space_name(evaluation.eval_space)},
+                {"eval_space", geosun::splat::core::param::eval_space_name(evaluation.eval_space)},
                 {"eval_mask", mask_label(evaluation.eval_mask)},
                 {"eval_mask_report", eval_mask_report_label(evaluation)},
-                {"eval_bit_depth", lfs::core::param::eval_bit_depth_name(evaluation.eval_bit_depth)},
+                {"eval_bit_depth", geosun::splat::core::param::eval_bit_depth_name(evaluation.eval_bit_depth)},
                 {"mean", std::move(mean)},
                 {"images", std::move(images)},
                 {"unmatched", std::move(unmatched)}};
     }
 
-    std::string format_compare_report(const lfs::core::param::CompareParameters& params, const CompareResult& result) {
+    std::string format_compare_report(const geosun::splat::core::param::CompareParameters& params, const CompareResult& result) {
         const auto score = [](const std::optional<float>& value) {
             return value ? std::format("{:.4f}", *value) : std::string("-");
         };
@@ -553,18 +553,18 @@ namespace lfs::training {
         const auto& metrics = result.metrics;
         const auto skipped = std::ranges::count_if(metrics.views, [](const auto& v) { return !v.skipped_reason.empty(); });
         std::string report;
-        report += std::format("reference  {}\n", lfs::core::path_to_utf8(params.reference_path));
-        report += std::format("test       {}\n", lfs::core::path_to_utf8(params.test_path));
+        report += std::format("reference  {}\n", geosun::splat::core::path_to_utf8(params.reference_path));
+        report += std::format("test       {}\n", geosun::splat::core::path_to_utf8(params.test_path));
         report += std::format("lens       {}\n", result.lens);
-        report += std::format("space      {}\n", lfs::core::param::eval_space_name(params.evaluation.eval_space));
+        report += std::format("space      {}\n", geosun::splat::core::param::eval_space_name(params.evaluation.eval_space));
         report += std::format("mask       {}\n", masked ? mask_label(params.evaluation.eval_mask) : "none");
         if (masked)
             report += std::format("report     {}\n", eval_mask_report_label(params.evaluation));
-        report += std::format("bit depth  {}\n", lfs::core::param::eval_bit_depth_name(params.evaluation.eval_bit_depth));
+        report += std::format("bit depth  {}\n", geosun::splat::core::param::eval_bit_depth_name(params.evaluation.eval_bit_depth));
         report += std::format("pairs      {} compared, {} skipped, {} without a counterpart\n\n",
                               metrics.views.size() - static_cast<size_t>(skipped), skipped, result.unmatched.size());
         if (metrics.sets.any())
-            report += std::format("{} pixels\n", lfs::core::param::eval_pixel_set_name(metrics.headline));
+            report += std::format("{} pixels\n", geosun::splat::core::param::eval_pixel_set_name(metrics.headline));
         report += std::format("{:<40} {:>9} {:>8} {:>8}{}{}\n", "image", "PSNR", "SSIM", "LPIPS",
                               params.evaluation.eval_flip ? "     FLIP" : "", masked ? "   pixels" : "");
         for (const auto& view : metrics.views) {
@@ -576,11 +576,11 @@ namespace lfs::training {
         }
         if (metrics.valid)
             report += row("mean", metrics.psnr, metrics.ssim, metrics.lpips, metrics.flip, "");
-        for (const auto pixel_set : lfs::core::param::kEvalPixelSets) {
+        for (const auto pixel_set : geosun::splat::core::param::kEvalPixelSets) {
             const auto& summary = metrics.sets[pixel_set];
             if (!summary || pixel_set == metrics.headline)
                 continue;
-            report += std::format("\n{} pixels\n", lfs::core::param::eval_pixel_set_name(pixel_set));
+            report += std::format("\n{} pixels\n", geosun::splat::core::param::eval_pixel_set_name(pixel_set));
             for (const auto& view : metrics.views) {
                 const auto& set = view.sets[pixel_set];
                 if (!set)
@@ -596,4 +596,4 @@ namespace lfs::training {
         return report;
     }
 
-} // namespace lfs::training
+} // namespace geosun::splat::training

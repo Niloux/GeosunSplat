@@ -8,7 +8,7 @@
 #include <glm/gtc/matrix_transform.hpp>
 #include <glm/gtc/quaternion.hpp>
 
-namespace lfs {
+namespace geosun::splat {
     namespace geometry {
 
         class EuclideanTransform {
@@ -44,4 +44,4 @@ namespace lfs {
             static glm::mat4 OrthonormalizeRotation(const glm::mat4& matrix);
         };
     } // namespace geometry
-} // namespace lfs
+} // namespace geosun::splat

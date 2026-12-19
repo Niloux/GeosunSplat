@@ -11,7 +11,7 @@
 #include <string>
 #include <string_view>
 
-namespace lfs::core {
+namespace geosun::splat::core {
 
     constexpr uint32_t TENSOR_FILE_MAGIC = 0x4C465354;
     constexpr uint32_t TENSOR_FILE_VERSION = 1;
@@ -73,4 +73,4 @@ namespace lfs::core {
     LFS_CORE_API void save_tensor(const Tensor& tensor, const std::string& filename);
     LFS_CORE_API Tensor load_tensor(const std::string& filename);
 
-} // namespace lfs::core
+} // namespace geosun::splat::core

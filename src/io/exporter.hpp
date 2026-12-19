@@ -16,10 +16,10 @@
 #include <string>
 #include <vector>
 
-namespace lfs::io {
+namespace geosun::splat::io {
 
-    using lfs::core::PointCloud;
-    using lfs::core::SplatData;
+    using geosun::splat::core::PointCloud;
+    using geosun::splat::core::SplatData;
 
     // ============================================================================
     // PLY Export
@@ -29,7 +29,7 @@ namespace lfs::io {
         // Per-vertex data shaped [N] or [N,C]. The leading dimension must match the exported
         // vertex count. When saving SplatData with a deleted mask, exporters accept either
         // raw-count rows or already-filtered visible-count rows. Values are exported as float32.
-        lfs::core::Tensor values;
+        geosun::splat::core::Tensor values;
         // Final PLY property names, one per exported column after [N,C] expansion.
         // names.size() must match the exported column count. Names must be non-empty tokens
         // without whitespace/control characters, must be unique within the block and across the
@@ -75,4 +75,4 @@ namespace lfs::io {
      */
     [[nodiscard]] LFS_IO_API Result<void> save_sog(const SplatData& splat_data, const SogSaveOptions& options);
 
-} // namespace lfs::io
+} // namespace geosun::splat::io

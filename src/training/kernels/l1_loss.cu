@@ -10,7 +10,7 @@
 
 #include "kernel_stream.hpp"
 
-namespace lfs::training::kernels {
+namespace geosun::splat::training::kernels {
     namespace {
         constexpr float UINT8_TO_FLOAT = 1.0f / 255.0f;
 
@@ -54,7 +54,7 @@ namespace lfs::training::kernels {
         }
 
         // Block-level warp reduction (tiny-cuda-nn style - much faster!)
-        local_sum = lfs::core::warp_ops::block_reduce_sum(local_sum);
+        local_sum = geosun::splat::core::warp_ops::block_reduce_sum(local_sum);
 
         // First thread writes block result
         if (threadIdx.x == 0) {
@@ -77,7 +77,7 @@ namespace lfs::training::kernels {
         }
 
         // Block-level warp reduction (tiny-cuda-nn style - much faster!)
-        sum = lfs::core::warp_ops::block_reduce_sum(sum);
+        sum = geosun::splat::core::warp_ops::block_reduce_sum(sum);
 
         if (threadIdx.x == 0) {
             result[0] = sum * norm_factor;
@@ -140,4 +140,4 @@ namespace lfs::training::kernels {
         launch_fused_l1_loss_impl(img1, img2, grad_out, loss_out, temp_buffer, N, stream);
     }
 
-} // namespace lfs::training::kernels
+} // namespace geosun::splat::training::kernels

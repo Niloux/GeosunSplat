@@ -18,7 +18,7 @@
 #include <utility>
 #include <vector>
 
-namespace lfs::core::nn::models {
+namespace geosun::splat::core::nn::models {
     namespace {
         constexpr float kNormEps = 1.0e-10f;
         constexpr int kBlocks = 5;
@@ -57,10 +57,10 @@ namespace lfs::core::nn::models {
                    SizeBucketedPool::get_bucket_size(kBlocks * sizeof(float));
         }
 
-        lfs::Error lpips_error(const lfs::ErrorCode code, std::string detail) {
-            return lfs::make_error({
+        geosun::splat::Error lpips_error(const geosun::splat::ErrorCode code, std::string detail) {
+            return geosun::splat::make_error({
                 .code = code,
-                .domain = lfs::ErrorDomain::Core,
+                .domain = geosun::splat::ErrorDomain::Core,
                 .user_message = "LPIPS inference failed",
                 .detail = std::move(detail),
                 .detection = LFS_SOURCE_SITE_CURRENT(),
@@ -85,7 +85,7 @@ namespace lfs::core::nn::models {
         }
     } // namespace
 
-    lfs::Result<Lpips> Lpips::load(const std::filesystem::path& weights, Device device,
+    geosun::splat::Result<Lpips> Lpips::load(const std::filesystem::path& weights, Device device,
                                    std::optional<DataType> compute, InputScaling scaling,
                                    const std::size_t activation_budget_bytes) {
         auto file = WeightFile::open(weights);
@@ -94,17 +94,17 @@ namespace lfs::core::nn::models {
         return load(*file, device, compute, scaling, activation_budget_bytes);
     }
 
-    lfs::Result<Lpips> Lpips::load(const WeightFile& file, Device device,
+    geosun::splat::Result<Lpips> Lpips::load(const WeightFile& file, Device device,
                                    std::optional<DataType> compute, InputScaling scaling,
                                    const std::size_t activation_budget_bytes) {
         if (device != Device::CUDA) {
-            return lpips_error(lfs::ErrorCode::InvalidArgument,
+            return lpips_error(geosun::splat::ErrorCode::InvalidArgument,
                                "LPIPS requires a CUDA device");
         }
 
         const DataType dtype = compute.value_or(DataType::Float32);
         if (dtype != DataType::Float16 && dtype != DataType::Float32) {
-            return lpips_error(lfs::ErrorCode::InvalidArgument,
+            return lpips_error(geosun::splat::ErrorCode::InvalidArgument,
                                "LPIPS compute dtype must be float16 or float32");
         }
         auto loaded = file.load_all(device, dtype);
@@ -120,7 +120,7 @@ namespace lfs::core::nn::models {
 
         for (const char* name : {"scaling.shift", "scaling.scale"}) {
             if (!model.weights_.contains(name)) {
-                return lpips_error(lfs::ErrorCode::NotFound,
+                return lpips_error(geosun::splat::ErrorCode::NotFound,
                                    std::format("weight file is missing {}", name));
             }
         }
@@ -128,30 +128,30 @@ namespace lfs::core::nn::models {
             const auto prefix = std::format("vgg.features.{}", layer.index);
             for (const char* suffix : {"weight", "bias"}) {
                 if (!model.weights_.contains(prefix + "." + suffix)) {
-                    return lpips_error(lfs::ErrorCode::NotFound,
+                    return lpips_error(geosun::splat::ErrorCode::NotFound,
                                        std::format("weight file is missing {}.{}", prefix, suffix));
                 }
             }
             if (model.w(prefix + ".weight").shape() != shape_of({static_cast<std::size_t>(layer.cout),
                                                                  static_cast<std::size_t>(layer.cin), 3, 3}) ||
                 model.w(prefix + ".bias").shape() != shape_of({static_cast<std::size_t>(layer.cout)}))
-                return lpips_error(lfs::ErrorCode::InvalidArgument,
+                return lpips_error(geosun::splat::ErrorCode::InvalidArgument,
                                    std::format("invalid VGG16 weight shape for {}", prefix));
         }
         for (int i = 0; i < kBlocks; ++i) {
             if (!model.weights_.contains(std::format("lin{}.weight", i))) {
-                return lpips_error(lfs::ErrorCode::NotFound,
+                return lpips_error(geosun::splat::ErrorCode::NotFound,
                                    std::format("weight file is missing lin{}.weight", i));
             }
             constexpr std::array<std::size_t, kBlocks> channels{64, 128, 256, 512, 512};
             if (model.w(std::format("lin{}.weight", i)).shape() != shape_of({1, channels[i], 1, 1}))
-                return lpips_error(lfs::ErrorCode::InvalidArgument,
+                return lpips_error(geosun::splat::ErrorCode::InvalidArgument,
                                    std::format("invalid LPIPS linear weight shape for lin{}", i));
         }
         const auto shift = model.w("scaling.shift").to(DataType::Float32).to(Device::CPU).contiguous().to_vector();
         const auto scale = model.w("scaling.scale").to(DataType::Float32).to(Device::CPU).contiguous().to_vector();
         if (shift.size() != 3 || scale.size() != 3) {
-            return lpips_error(lfs::ErrorCode::InvalidArgument,
+            return lpips_error(geosun::splat::ErrorCode::InvalidArgument,
                                "LPIPS scaling.shift and scaling.scale must hold three values");
         }
         std::copy(shift.begin(), shift.end(), model.scaling_shift_.begin());
@@ -309,12 +309,12 @@ namespace lfs::core::nn::models {
         return fp32.div(norm).to(x.dtype());
     }
 
-    lfs::Result<float> Lpips::forward(const Tensor& pred, const Tensor& target,
+    geosun::splat::Result<float> Lpips::forward(const Tensor& pred, const Tensor& target,
                                       std::optional<InputScaling> scaling) {
         return run(pred, target, scaling.value_or(scaling_), nullptr);
     }
 
-    lfs::Result<float> Lpips::forward(const Tensor& pred, const Tensor& target, const Tensor& mask,
+    geosun::splat::Result<float> Lpips::forward(const Tensor& pred, const Tensor& target, const Tensor& mask,
                                       std::optional<InputScaling> scaling) {
         if (auto error = validate_pair(pred, target))
             return std::move(*error);
@@ -322,10 +322,10 @@ namespace lfs::core::nn::models {
         const auto width = pred.shape()[pred.ndim() - 1];
         if (!mask.is_valid() || mask.device() != Device::CUDA || mask.ndim() != 2 ||
             mask.shape()[0] != height || mask.shape()[1] != width)
-            return lpips_error(lfs::ErrorCode::InvalidArgument,
+            return lpips_error(geosun::splat::ErrorCode::InvalidArgument,
                                "LPIPS mask must be a CUDA [H,W] tensor matching the images");
 
-        const lfs::core::CUDAStreamGuard stream_guard(pred.stream());
+        const geosun::splat::core::CUDAStreamGuard stream_guard(pred.stream());
         mask.sync_to_stream(pred.stream());
         MaskWeights weights;
         weights.maps[0] = mask.to(DataType::Float32).clamp(0.0f, 1.0f).contiguous();
@@ -339,12 +339,12 @@ namespace lfs::core::nn::models {
             assert(map.shape()[0] == height >> stage && map.shape()[1] == width >> stage);
             weights.sums[static_cast<std::size_t>(stage)] = map.sum().item<float>();
             if (!(weights.sums[static_cast<std::size_t>(stage)] > 0.0))
-                return lpips_error(lfs::ErrorCode::InvalidArgument, "LPIPS mask covers no pixel");
+                return lpips_error(geosun::splat::ErrorCode::InvalidArgument, "LPIPS mask covers no pixel");
         }
         return run(pred, target, scaling.value_or(scaling_), nullptr, &weights);
     }
 
-    lfs::Result<LpipsTaps> Lpips::forward_with_taps(const Tensor& pred, const Tensor& target,
+    geosun::splat::Result<LpipsTaps> Lpips::forward_with_taps(const Tensor& pred, const Tensor& target,
                                                     std::optional<InputScaling> scaling) {
         LpipsTaps taps;
         auto value = run(pred, target, scaling.value_or(scaling_), &taps);
@@ -353,7 +353,7 @@ namespace lfs::core::nn::models {
         return taps;
     }
 
-    lfs::Result<float> Lpips::run(const Tensor& pred, const Tensor& target,
+    geosun::splat::Result<float> Lpips::run(const Tensor& pred, const Tensor& target,
                                   const InputScaling scaling, LpipsTaps* taps,
                                   const MaskWeights* mask) {
         if (taps == nullptr && pred.is_valid() && target.is_valid() &&
@@ -368,20 +368,20 @@ namespace lfs::core::nn::models {
         return run_untiled(pred, target, scaling, taps, mask);
     }
 
-    std::optional<lfs::Error> Lpips::validate_pair(const Tensor& pred, const Tensor& target) const {
+    std::optional<geosun::splat::Error> Lpips::validate_pair(const Tensor& pred, const Tensor& target) const {
         if (!pred.is_valid() || !target.is_valid())
-            return lpips_error(lfs::ErrorCode::InvalidArgument, "LPIPS inputs must be valid");
+            return lpips_error(geosun::splat::ErrorCode::InvalidArgument, "LPIPS inputs must be valid");
         if ((pred.ndim() != 3 && pred.ndim() != 4) || pred.shape()[pred.ndim() - 3] != 3 ||
             pred.dtype() != DataType::Float32 || pred.device() != Device::CUDA)
-            return lpips_error(lfs::ErrorCode::InvalidArgument,
+            return lpips_error(geosun::splat::ErrorCode::InvalidArgument,
                                "LPIPS prediction must be CUDA fp32 RGB [3,H,W] or [1,3,H,W]");
         if (target.shape() != pred.shape() || target.dtype() != DataType::Float32 ||
             target.device() != Device::CUDA)
-            return lpips_error(lfs::ErrorCode::InvalidArgument,
+            return lpips_error(geosun::splat::ErrorCode::InvalidArgument,
                                "LPIPS target must match the CUDA fp32 prediction shape");
         if ((pred.ndim() == 4 && pred.shape()[0] != 1) ||
             pred.shape()[pred.ndim() - 2] < 16 || pred.shape()[pred.ndim() - 1] < 16)
-            return lpips_error(lfs::ErrorCode::InvalidArgument,
+            return lpips_error(geosun::splat::ErrorCode::InvalidArgument,
                                "LPIPS requires one image with height and width at least 16");
         return std::nullopt;
     }
@@ -396,7 +396,7 @@ namespace lfs::core::nn::models {
         weights_on_stream_ = true;
     }
 
-    lfs::Result<float> Lpips::run_fast(const Tensor& pred, const Tensor& target,
+    geosun::splat::Result<float> Lpips::run_fast(const Tensor& pred, const Tensor& target,
                                        const InputScaling scaling, const MaskWeights* mask) {
         if (auto error = validate_pair(pred, target))
             return std::move(*error);
@@ -406,13 +406,13 @@ namespace lfs::core::nn::models {
         const int width = static_cast<int>(x_in.shape()[3]);
         const std::size_t tile = tile_size_for(height, width);
         if (tile == 0)
-            return lpips_error(lfs::ErrorCode::InvalidArgument, "LPIPS tiled input has an empty shape");
+            return lpips_error(geosun::splat::ErrorCode::InvalidArgument, "LPIPS tiled input has an empty shape");
         const auto full_dim = [](const int dimension, const int block) {
             return static_cast<int>(static_cast<std::size_t>(dimension) >> block);
         };
 
         const cudaStream_t stream = x_in.stream();
-        lfs::core::CUDAStreamGuard stream_guard(stream);
+        geosun::splat::core::CUDAStreamGuard stream_guard(stream);
         if (y_in.stream() != stream) {
             cudaEvent_t ready = nullptr;
             LFS_CUDA_CHECK(cudaEventCreateWithFlags(&ready, cudaEventDisableTiming));
@@ -576,19 +576,19 @@ namespace lfs::core::nn::models {
             total += mask ? static_cast<float>(value / mask->sums[static_cast<std::size_t>(stage)]) : value;
         }
         if (!std::isfinite(total))
-            return lpips_error(lfs::ErrorCode::Internal, "LPIPS produced a non-finite value");
+            return lpips_error(geosun::splat::ErrorCode::Internal, "LPIPS produced a non-finite value");
         return total;
     }
 
-    lfs::Result<float> Lpips::run_tiled(const Tensor& pred, const Tensor& target,
+    geosun::splat::Result<float> Lpips::run_tiled(const Tensor& pred, const Tensor& target,
                                         const InputScaling scaling, const MaskWeights* mask) {
         if (pred.ndim() != 3 && pred.ndim() != 4)
-            return lpips_error(lfs::ErrorCode::InvalidArgument, "LPIPS tiled inputs must be rank 3 or 4");
+            return lpips_error(geosun::splat::ErrorCode::InvalidArgument, "LPIPS tiled inputs must be rank 3 or 4");
         const int height = static_cast<int>(pred.shape()[pred.ndim() - 2]);
         const int width = static_cast<int>(pred.shape()[pred.ndim() - 1]);
         const std::size_t tile = tile_size_for(height, width);
         if (tile == 0)
-            return lpips_error(lfs::ErrorCode::InvalidArgument, "LPIPS tiled input has an empty shape");
+            return lpips_error(geosun::splat::ErrorCode::InvalidArgument, "LPIPS tiled input has an empty shape");
 
         std::array<double, kBlocks> weighted{};
         std::array<std::size_t, kBlocks> counts{};
@@ -675,14 +675,14 @@ namespace lfs::core::nn::models {
             const auto denominator = static_cast<std::size_t>(full_dim(height, block)) *
                                      static_cast<std::size_t>(full_dim(width, block));
             if (counts[block] != denominator)
-                return lpips_error(lfs::ErrorCode::Internal, "LPIPS tiled coverage is incomplete");
+                return lpips_error(geosun::splat::ErrorCode::Internal, "LPIPS tiled coverage is incomplete");
             total += weighted[block] /
                      (mask ? mask->sums[static_cast<std::size_t>(block)] : static_cast<double>(denominator));
         }
         return static_cast<float>(total);
     }
 
-    lfs::Result<float> Lpips::run_untiled(const Tensor& pred, const Tensor& target,
+    geosun::splat::Result<float> Lpips::run_untiled(const Tensor& pred, const Tensor& target,
                                           const InputScaling scaling, LpipsTaps* taps,
                                           const MaskWeights* mask) {
         if (auto error = validate_pair(pred, target))
@@ -711,7 +711,7 @@ namespace lfs::core::nn::models {
             y = cast(y, compute_);
         }
         const cudaStream_t stream = x.stream();
-        lfs::core::CUDAStreamGuard stream_guard(stream);
+        geosun::splat::core::CUDAStreamGuard stream_guard(stream);
         bind_weights_to_stream(stream);
         ActivationArenaGuard arena_guard(arena_);
         arena_.begin(stream);
@@ -813,8 +813,8 @@ namespace lfs::core::nn::models {
         if (taps)
             LFS_CUDA_CHECK(cudaDeviceSynchronize());
         if (!std::isfinite(total))
-            return lpips_error(lfs::ErrorCode::Internal, "LPIPS produced a non-finite value");
+            return lpips_error(geosun::splat::ErrorCode::Internal, "LPIPS produced a non-finite value");
         return total;
     }
 
-} // namespace lfs::core::nn::models
+} // namespace geosun::splat::core::nn::models

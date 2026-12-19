@@ -16,7 +16,7 @@
 #include <random>
 #include <string>
 
-namespace lfs::core {
+namespace geosun::splat::core {
 
 #ifndef GSPLAT_DELIVERY_MODE
     namespace {
@@ -137,4 +137,4 @@ namespace lfs::core {
 #endif
     }
 
-} // namespace lfs::core
+} // namespace geosun::splat::core

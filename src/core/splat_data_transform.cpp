@@ -29,7 +29,7 @@
 #include <stdexcept>
 #include <vector>
 
-namespace lfs::core {
+namespace geosun::splat::core {
 
     namespace {
 
@@ -552,7 +552,7 @@ namespace lfs::core {
     }
 
     static Tensor compute_cropbox_mask(const Tensor& means,
-                                       const lfs::geometry::BoundingBox& bounding_box) {
+                                       const geosun::splat::geometry::BoundingBox& bounding_box) {
         const glm::mat4 points_to_cropbox = bounding_box.hasFullTransform()
                                                 ? bounding_box.getworld2BBoxMat4()
                                                 : bounding_box.getworld2BBox().toMat4();
@@ -564,7 +564,7 @@ namespace lfs::core {
     }
 
     SplatData crop_by_cropbox(const SplatData& splat_data,
-                              const lfs::geometry::BoundingBox& bounding_box,
+                              const geosun::splat::geometry::BoundingBox& bounding_box,
                               const bool inverse) {
         LOG_TIMER("crop_by_cropbox");
 
@@ -689,7 +689,7 @@ namespace lfs::core {
     }
 
     Tensor soft_crop_by_cropbox(SplatData& splat_data,
-                                const lfs::geometry::BoundingBox& bounding_box,
+                                const geosun::splat::geometry::BoundingBox& bounding_box,
                                 const bool inverse) {
         LOG_TIMER("soft_crop_by_cropbox");
 
@@ -1152,21 +1152,21 @@ namespace lfs::core {
 
         // If the mask keeps every gaussian, preserve the LOD tree unchanged.
         if (count == static_cast<int>(splat_data.size()) && splat_data.lod_tree) {
-            result.lod_tree = std::make_unique<lfs::core::SplatLodTree>(*splat_data.lod_tree);
+            result.lod_tree = std::make_unique<geosun::splat::core::SplatLodTree>(*splat_data.lod_tree);
         }
 
         (void)result.apply_shN_value_quant();
         return result;
     }
 
-    lfs::Result<SplatData> extract_lod_leaves(const SplatData& splat_data) {
+    geosun::splat::Result<SplatData> extract_lod_leaves(const SplatData& splat_data) {
         LFS_ASSERT(splat_data.lod_tree && splat_data.lod_tree->has_tree());
         const SplatLodTree& tree = *splat_data.lod_tree;
         const size_t node_count = tree.total_nodes();
         if (splat_data.size() < node_count) {
-            return lfs::make_error(lfs::ErrorInit{
-                .code = lfs::ErrorCode::FailedPrecondition,
-                .domain = lfs::ErrorDomain::Core,
+            return geosun::splat::make_error(geosun::splat::ErrorInit{
+                .code = geosun::splat::ErrorCode::FailedPrecondition,
+                .domain = geosun::splat::ErrorDomain::Core,
                 .detail = std::format(
                     "only {} of {} LOD nodes are in memory; the full-detail splats stream from disk",
                     splat_data.size(), node_count),
@@ -1228,4 +1228,4 @@ namespace lfs::core {
         return view;
     }
 
-} // namespace lfs::core
+} // namespace geosun::splat::core

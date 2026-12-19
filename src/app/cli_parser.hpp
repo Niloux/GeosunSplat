@@ -12,7 +12,7 @@
 #include <memory>
 #include <string>
 
-namespace lfs::app {
+namespace geosun::splat::app {
 
     enum class AppMode {
         Help,
@@ -26,13 +26,13 @@ namespace lfs::app {
         AppMode mode = AppMode::Gui;
         bool invoked_as_headless_alias = false;
         std::string help_text;
-        std::unique_ptr<lfs::core::param::TrainingParameters> params;
+        std::unique_ptr<geosun::splat::core::param::TrainingParameters> params;
         std::filesystem::path data_path;
         std::filesystem::path config_path;
         std::filesystem::path view_path;
         std::filesystem::path output_path;
         bool output_path_explicit = false;
-        lfs::core::LogLevel log_level = lfs::core::LogLevel::Info;
+        geosun::splat::core::LogLevel log_level = geosun::splat::core::LogLevel::Info;
         std::filesystem::path log_file;
         std::string log_filter;
     };
@@ -42,4 +42,4 @@ namespace lfs::app {
         const char* const* argv,
         bool gui_available);
 
-} // namespace lfs::app
+} // namespace geosun::splat::app

@@ -41,7 +41,7 @@
 #include <omp.h>
 #endif
 
-namespace lfs::core {
+namespace geosun::splat::core {
 
     void prefault_pageable_host_memory(void* data, const size_t bytes) {
         constexpr size_t page_bytes = 4096;
@@ -844,7 +844,7 @@ namespace lfs::core {
         // The pool shuts down each subordinate allocator from its destructor.
         // Construct every dependency first so reverse static destruction keeps
         // them alive until after CudaMemoryPool has completed that shutdown.
-        static_cast<void>(lfs::diagnostics::VramProfiler::instance());
+        static_cast<void>(geosun::splat::diagnostics::VramProfiler::instance());
         static_cast<void>(CudaEventPool::instance());
         static_cast<void>(GPUSlabAllocator::instance());
         static_cast<void>(SizeBucketedPool::instance());
@@ -953,7 +953,7 @@ namespace lfs::core {
             return;
         }
         try {
-            lfs::diagnostics::VramProfiler::instance().relabelAllocation(data_, state_->name);
+            geosun::splat::diagnostics::VramProfiler::instance().relabelAllocation(data_, state_->name);
         } catch (...) {
             // Diagnostics must never throw out of tensor operations.
         }
@@ -2513,13 +2513,13 @@ namespace lfs::core {
                 [source = std::move(source), deferred_shape]() mutable {
                     Tensor materialized = source;
                     materialized.materialize_if_deferred();
-                    return lfs::core::broadcast_to(materialized, deferred_shape);
+                    return geosun::splat::core::broadcast_to(materialized, deferred_shape);
                 },
                 std::move(deferred_inputs));
             deferred.set_stream(source.stream());
             return deferred;
         }
-        return lfs::core::broadcast_to(*this, target_shape);
+        return geosun::splat::core::broadcast_to(*this, target_shape);
     }
 
     bool Tensor::can_broadcast_to(const TensorShape& target) const {
@@ -3774,4 +3774,4 @@ namespace lfs::core {
         return t;
     }
 
-} // namespace lfs::core
+} // namespace geosun::splat::core

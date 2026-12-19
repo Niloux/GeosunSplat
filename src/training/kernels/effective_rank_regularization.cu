@@ -6,7 +6,7 @@
 #include "training/kernels/effective_rank_regularization.cuh"
 #include <cmath>
 
-namespace lfs::training::kernels {
+namespace geosun::splat::training::kernels {
     namespace {
         __device__ float effective_rank_row(const float* raw, float* grad, const bool* active,
                                             const bool* frozen, size_t n, size_t i,
@@ -75,4 +75,4 @@ namespace lfs::training::kernels {
             log_scales, grad, active, frozen, loss, n, 1.0f / active_count, rw, tw, eps);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.popspa.effective_rank");
     }
-} // namespace lfs::training::kernels
+} // namespace geosun::splat::training::kernels

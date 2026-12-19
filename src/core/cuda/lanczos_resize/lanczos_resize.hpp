@@ -9,7 +9,7 @@
 #include "core/export.hpp"
 #include "core/tensor.hpp"
 
-namespace lfs::core {
+namespace geosun::splat::core {
 
     /**
      * High-quality Lanczos resampling on GPU
@@ -95,4 +95,4 @@ namespace lfs::core {
                                                             int render_h, int render_w,
                                             cudaStream_t cuda_stream = nullptr);
 
-} // namespace lfs::core
+} // namespace geosun::splat::core

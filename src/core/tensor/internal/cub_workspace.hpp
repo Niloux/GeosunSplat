@@ -11,7 +11,7 @@
 #include <string_view>
 #include <utility>
 
-namespace lfs::core::tensor_ops {
+namespace geosun::splat::core::tensor_ops {
 
     LFS_CORE_API bool cub_workspace_failure_is_forced();
     LFS_CORE_API void set_cub_workspace_failure_for_testing(bool fail);
@@ -57,8 +57,8 @@ namespace lfs::core::tensor_ops {
     void run_cub_operation(const std::string_view name,
                            const cudaStream_t stream,
                            Operation&& operation) {
-        lfs::core::run_cub_operation<TensorCubWorkspace>(
+        geosun::splat::core::run_cub_operation<TensorCubWorkspace>(
             name, stream, std::forward<Operation>(operation));
     }
 
-} // namespace lfs::core::tensor_ops
+} // namespace geosun::splat::core::tensor_ops

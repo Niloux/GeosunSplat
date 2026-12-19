@@ -6,7 +6,7 @@
 
 #include <optional>
 
-namespace lfs::training {
+namespace geosun::splat::training {
 
     // The black a lens-corrected or straightened photo development leaves in the image corners and along its
     // borders: the pixels black in every channel (0 in 8 bits) that run in from an edge, per row from the left or the
@@ -18,10 +18,10 @@ namespace lfs::training {
     struct CornerWedges {
         int height = 0;
         int width = 0;
-        lfs::core::Tensor left;   // Int32 [height] CUDA, 0 outside the corner spans
-        lfs::core::Tensor right;  // Int32 [height] CUDA
-        lfs::core::Tensor top;    // Int32 [width] CUDA
-        lfs::core::Tensor bottom; // Int32 [width] CUDA
+        geosun::splat::core::Tensor left;   // Int32 [height] CUDA, 0 outside the corner spans
+        geosun::splat::core::Tensor right;  // Int32 [height] CUDA
+        geosun::splat::core::Tensor top;    // Int32 [width] CUDA
+        geosun::splat::core::Tensor bottom; // Int32 [width] CUDA
     };
 
     // Training and evaluation read photos resampled to their size, by a Lanczos kernel of size 2 or by undistortion,
@@ -32,10 +32,10 @@ namespace lfs::training {
     // image: [channels, height, width] CUDA, floats in [0, 1] or bytes. Each corner span's runs grow by `reach`
     // pixels once the share is judged. Empty when the photo has too little corner black or too much. Reads back to
     // the host, so callers find the wedges once per photo and keep them.
-    [[nodiscard]] std::optional<CornerWedges> find_corner_wedges(const lfs::core::Tensor& image, int reach);
+    [[nodiscard]] std::optional<CornerWedges> find_corner_wedges(const geosun::splat::core::Tensor& image, int reach);
 
     // Float32 [height, width] CUDA weight of the window at (x0, y0): 0 on the wedges, 1 elsewhere.
-    [[nodiscard]] lfs::core::Tensor corner_wedge_weight(const CornerWedges& wedges, int x0, int y0, int width,
+    [[nodiscard]] geosun::splat::core::Tensor corner_wedge_weight(const CornerWedges& wedges, int x0, int y0, int width,
                                                         int height);
 
-} // namespace lfs::training
+} // namespace geosun::splat::training

@@ -29,7 +29,7 @@
 #include <thrust/fill.h>
 #include <thrust/transform.h>
 
-namespace lfs::core::tensor_ops {
+namespace geosun::splat::core::tensor_ops {
 
     // ============= OPTIMIZED FULL REDUCTION TO SCALAR =============
 
@@ -1828,4 +1828,4 @@ namespace lfs::core::tensor_ops {
         }
     }
 
-} // namespace lfs::core::tensor_ops
+} // namespace geosun::splat::core::tensor_ops

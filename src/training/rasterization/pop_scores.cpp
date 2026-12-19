@@ -7,27 +7,27 @@
 #include <format>
 #include <limits>
 
-namespace lfs::training {
+namespace geosun::splat::training {
     namespace {
-        lfs::Status invalid_pop(std::string detail) {
-            return lfs::Status::failure(lfs::make_error(lfs::ErrorInit{
-                .code = lfs::ErrorCode::InvalidArgument,
-                .domain = lfs::ErrorDomain::Rendering,
+        geosun::splat::Status invalid_pop(std::string detail) {
+            return geosun::splat::Status::failure(geosun::splat::make_error(geosun::splat::ErrorInit{
+                .code = geosun::splat::ErrorCode::InvalidArgument,
+                .domain = geosun::splat::ErrorDomain::Rendering,
                 .user_message = "GaussianPOP scoring inputs do not match the live forward context.",
                 .detail = std::move(detail),
                 .detection = LFS_SOURCE_SITE_CURRENT(),
             }));
         }
-        lfs::Status pop_runtime_error(const std::exception& error) {
-            return lfs::Status::failure(lfs::make_error(lfs::ErrorInit{
-                .code = lfs::ErrorCode::Internal,
-                .domain = lfs::ErrorDomain::Rendering,
+        geosun::splat::Status pop_runtime_error(const std::exception& error) {
+            return geosun::splat::Status::failure(geosun::splat::make_error(geosun::splat::ErrorInit{
+                .code = geosun::splat::ErrorCode::Internal,
+                .domain = geosun::splat::ErrorDomain::Rendering,
                 .user_message = "GaussianPOP score accumulation failed.",
                 .detail = error.what(),
                 .detection = LFS_SOURCE_SITE_CURRENT(),
             }));
         }
-        lfs::Status validate_pop(const core::Tensor& scores, size_t n, uint32_t width, uint32_t height,
+        geosun::splat::Status validate_pop(const core::Tensor& scores, size_t n, uint32_t width, uint32_t height,
                                  const core::Tensor& background, const core::Tensor& image) {
             if (!scores.is_valid() || scores.ndim() != 2 || scores.shape()[0] != n || scores.shape()[1] != sizeof(double) ||
                 scores.dtype() != core::DataType::UInt8 || scores.device() != core::Device::CUDA || !scores.is_contiguous() ||
@@ -63,7 +63,7 @@ namespace lfs::training {
         }
     } // namespace
 
-    lfs::Status gsplat_accumulate_pop_scores(const GsplatRasterizeContext& ctx, core::Tensor& scores) try {
+    geosun::splat::Status gsplat_accumulate_pop_scores(const GsplatRasterizeContext& ctx, core::Tensor& scores) try {
         if (auto status = validate_pop(scores, ctx.N, ctx.image_width, ctx.image_height, ctx.bg_color, ctx.bg_image); !status)
             return status;
         if (ctx.channels < 3 || ctx.channels > 4 || ctx.tile_size == 0 || ctx.n_isects < 0 || !ctx.viewmat_ptr || !ctx.K_ptr ||
@@ -93,10 +93,10 @@ namespace lfs::training {
         gsplat_lfs::launch_pop_scores(inputs, reinterpret_cast<double*>(scores.data_ptr()), stream);
         scores.set_stream(stream);
         return {};
-    } catch (const lfs::Exception& e) {
-        return lfs::Status::failure(e.error());
+    } catch (const geosun::splat::Exception& e) {
+        return geosun::splat::Status::failure(e.error());
     } catch (const std::exception& e) {
         // LFS-CENSUS-OK(empty-catch): pop_runtime_error() returns a typed rendering error with the exception detail.
         return pop_runtime_error(e);
     }
-} // namespace lfs::training
+} // namespace geosun::splat::training

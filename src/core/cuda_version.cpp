@@ -5,7 +5,7 @@
 #include "core/cuda_version.hpp"
 #include <cuda_runtime.h>
 
-namespace lfs::core {
+namespace geosun::splat::core {
 
     CudaVersionInfo check_cuda_version() {
         CudaVersionInfo info;
@@ -60,4 +60,4 @@ namespace lfs::core {
         return "cu118"; // Fallback for older CUDA
     }
 
-} // namespace lfs::core
+} // namespace geosun::splat::core

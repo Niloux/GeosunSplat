@@ -22,7 +22,7 @@
 //     x <- x + expm1(dt) (x - a),    log-scales <- log-scales + dt.
 // The step is added after the ordinary optimizer step; geometry and gradient are those the
 // image was rendered with.
-namespace lfs::training::ray_depth {
+namespace geosun::splat::training::ray_depth {
 
     // Per-splat state row: anchor xyz, baseline spread B2, moments m and v. A row filled
     // with kUnobserved (negative v) belongs to a splat no camera has trained yet.
@@ -188,6 +188,6 @@ namespace lfs::training::ray_depth {
         return scale;
     }
 
-} // namespace lfs::training::ray_depth
+} // namespace geosun::splat::training::ray_depth
 
 #undef LFS_RAY_DEPTH_FN

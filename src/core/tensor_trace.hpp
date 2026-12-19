@@ -14,7 +14,7 @@
 #include <string>
 #include <vector>
 
-namespace lfs::core::debug {
+namespace geosun::splat::core::debug {
 
     class LFS_CORE_API TensorOpTracer {
     public:
@@ -219,18 +219,18 @@ namespace lfs::core::debug {
         TensorShape output_shape_;
     };
 
-} // namespace lfs::core::debug
+} // namespace geosun::splat::core::debug
 
 #ifdef TENSOR_OP_TRACING
 #define TRACE_OP(name, shape)                               \
-    lfs::core::debug::OpTraceGuard _trace_guard_##__LINE__( \
+    geosun::splat::core::debug::OpTraceGuard _trace_guard_##__LINE__( \
         (name), (shape), LFS_SOURCE_SITE_CURRENT())
 #define TRACE_OP2(name, s1, s2)                             \
-    lfs::core::debug::OpTraceGuard _trace_guard_##__LINE__( \
+    geosun::splat::core::debug::OpTraceGuard _trace_guard_##__LINE__( \
         (name), (s1), (s2), LFS_SOURCE_SITE_CURRENT())
 #define TRACE_OP_OUTPUT(shape) _trace_guard_##__LINE__.set_output(shape)
-#define TRACE_PRINT_STACK()    lfs::core::debug::TensorOpTracer::instance().print_stack()
-#define TRACE_PRINT_HISTORY(n) lfs::core::debug::TensorOpTracer::instance().print_history(n)
+#define TRACE_PRINT_STACK()    geosun::splat::core::debug::TensorOpTracer::instance().print_stack()
+#define TRACE_PRINT_HISTORY(n) geosun::splat::core::debug::TensorOpTracer::instance().print_history(n)
 #else
 #define TRACE_OP(name, shape)   ((void)0)
 #define TRACE_OP2(name, s1, s2) ((void)0)

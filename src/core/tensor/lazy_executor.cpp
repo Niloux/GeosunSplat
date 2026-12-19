@@ -22,7 +22,7 @@
 #include <unordered_set>
 #include <utility>
 
-namespace lfs::core::internal {
+namespace geosun::splat::core::internal {
 
     namespace {
 
@@ -1018,4 +1018,4 @@ namespace lfs::core::internal {
         return true;
     }
 
-} // namespace lfs::core::internal
+} // namespace geosun::splat::core::internal

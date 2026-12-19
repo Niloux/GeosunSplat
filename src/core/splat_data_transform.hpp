@@ -14,11 +14,11 @@
 #include <span>
 #include <string>
 
-namespace lfs::geometry {
+namespace geosun::splat::geometry {
     class BoundingBox;
 }
 
-namespace lfs::core {
+namespace geosun::splat::core {
 
     // Forward declarations
     class SplatData;
@@ -46,13 +46,13 @@ namespace lfs::core {
      * @return New SplatData containing the selected points
      */
     LFS_CORE_API SplatData crop_by_cropbox(const SplatData& splat_data,
-                                           const lfs::geometry::BoundingBox& bounding_box,
+                                           const geosun::splat::geometry::BoundingBox& bounding_box,
                                            bool inverse = false);
 
     // Soft crop: mark gaussians as deleted in-place (for undo/redo support)
     // Returns the applied deletion mask
     LFS_CORE_API Tensor soft_crop_by_cropbox(SplatData& splat_data,
-                                             const lfs::geometry::BoundingBox& bounding_box,
+                                             const geosun::splat::geometry::BoundingBox& bounding_box,
                                              bool inverse = false);
 
     // Soft crop by ellipsoid: mark gaussians as deleted if outside ellipsoid
@@ -106,11 +106,11 @@ namespace lfs::core {
 
     // Full-detail splats of a model with an LOD tree: the leaves that are not soft-deleted, with
     // LOD-encoded linear opacity converted back to logits. Fails when the leaves stream from disk.
-    LFS_CORE_API lfs::Result<SplatData> extract_lod_leaves(const SplatData& splat_data);
+    LFS_CORE_API geosun::splat::Result<SplatData> extract_lod_leaves(const SplatData& splat_data);
 
     // Flat render view of a model with an LOD tree: shares its tensors, hides the interior nodes
     // through the deleted mask and converts LOD-encoded linear opacity to logits. Rows keep their
     // order, so selection and transform indices stay valid.
     LFS_CORE_API std::shared_ptr<SplatData> make_lod_leaf_view(const SplatData& splat_data);
 
-} // namespace lfs::core
+} // namespace geosun::splat::core

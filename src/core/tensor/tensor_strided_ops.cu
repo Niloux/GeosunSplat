@@ -8,7 +8,7 @@
 #include <algorithm>
 #include <cuda_runtime.h>
 
-namespace lfs::core {
+namespace geosun::splat::core {
     namespace tensor_ops {
 
         constexpr int SCATTER_BLOCK_SIZE = 256;
@@ -579,4 +579,4 @@ namespace lfs::core {
         }
 
     } // namespace tensor_ops
-} // namespace lfs::core
+} // namespace geosun::splat::core

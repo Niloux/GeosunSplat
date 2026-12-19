@@ -12,11 +12,11 @@
 #include <memory>
 #include <vector>
 
-namespace lfs::core {
+namespace geosun::splat::core {
     class Camera;
 }
 
-namespace lfs::training {
+namespace geosun::splat::training {
 
     struct BackgroundSHConfig {
         float lr_dc = 0.005f;
@@ -40,7 +40,7 @@ namespace lfs::training {
     };
 
     struct BackgroundSHMask {
-        lfs::core::Tensor mask; // [H, W] or [1, H, W]: Float32 in [0, 1] or UInt8
+        geosun::splat::core::Tensor mask; // [H, W] or [1, H, W]: Float32 in [0, 1] or UInt8
         bool segment_and_ignore = false;
     };
 
@@ -57,7 +57,7 @@ namespace lfs::training {
         double fy = 0.0;
         double cx = 0.0;
         double cy = 0.0;
-        int model = 0; // lfs::core::CameraModelType
+        int model = 0; // geosun::splat::core::CameraModelType
         int width = 0;
         int height = 0;
         std::array<double, 6> radial{};
@@ -88,26 +88,26 @@ namespace lfs::training {
         struct DecodedRecord {
             int degree = kMaxDegree;
             std::int64_t step = 0;
-            lfs::core::Tensor values_cpu; // [3, K, 3] CPU Float32 contiguous
-            lfs::core::Tensor c_init_cpu; // [K, 3] CPU Float32 contiguous
+            geosun::splat::core::Tensor values_cpu; // [3, K, 3] CPU Float32 contiguous
+            geosun::splat::core::Tensor c_init_cpu; // [K, 3] CPU Float32 contiguous
             std::array<float, 3> up_axis{0.0f, -1.0f, 0.0f};
             int cubemap_res = 0;
-            lfs::core::Tensor cubemap_values_cpu; // [3, 6, R, R, 3] CPU Float32 contiguous when cubemap_res > 0
-            lfs::core::Tensor sky_support_cpu;    // [32, 64] CPU UInt8 contiguous when available
+            geosun::splat::core::Tensor cubemap_values_cpu; // [3, 6, R, R, 3] CPU Float32 contiguous when cubemap_res > 0
+            geosun::splat::core::Tensor sky_support_cpu;    // [32, 64] CPU UInt8 contiguous when available
         };
 
         struct State {
             int degree = kMaxDegree;
             std::int64_t step = 0;
-            lfs::core::Tensor values;   // [3, K, 3] CUDA: coeffs, exp_avg, exp_avg_sq
-            lfs::core::Tensor grad;     // [K, 3] CUDA
-            lfs::core::Tensor c_init;   // [K, 3] CUDA warm-start anchor
-            lfs::core::Tensor y_sphere; // [64, K] CUDA uniform 4pi Fibonacci SH basis
+            geosun::splat::core::Tensor values;   // [3, K, 3] CUDA: coeffs, exp_avg, exp_avg_sq
+            geosun::splat::core::Tensor grad;     // [K, 3] CUDA
+            geosun::splat::core::Tensor c_init;   // [K, 3] CUDA warm-start anchor
+            geosun::splat::core::Tensor y_sphere; // [64, K] CUDA uniform 4pi Fibonacci SH basis
             std::array<float, 3> up_axis{0.0f, -1.0f, 0.0f};
             bool closed_black = false;
             int cubemap_res = 0;
-            lfs::core::Tensor cubemap_values; // [3, 6, R, R, 3] CUDA when cubemap_res > 0
-            lfs::core::Tensor sky_support;    // [32, 64] CUDA UInt8 directional sky-support mask
+            geosun::splat::core::Tensor cubemap_values; // [3, 6, R, R, 3] CUDA when cubemap_res > 0
+            geosun::splat::core::Tensor sky_support;    // [32, 64] CUDA UInt8 directional sky-support mask
         };
 
         explicit BackgroundSH(int degree = kMaxDegree, BackgroundSHConfig config = {});
@@ -116,16 +116,16 @@ namespace lfs::training {
             std::uint64_t revision = 0;
             int degree = 0;
             int cubemap_res = 0;
-            lfs::core::Tensor coeffs_gpu;
-            lfs::core::Tensor cubemap_gpu;
+            geosun::splat::core::Tensor coeffs_gpu;
+            geosun::splat::core::Tensor cubemap_gpu;
         };
 
-        static void render_snapshot(const lfs::core::SkyboxSHSnapshot& snapshot,
-                                    const lfs::core::Camera& camera,
+        static void render_snapshot(const geosun::splat::core::SkyboxSHSnapshot& snapshot,
+                                    const geosun::splat::core::Camera& camera,
                                     SkyboxSnapshotGpuCache& cache,
-                                    lfs::core::Tensor& out);
+                                    geosun::splat::core::Tensor& out);
 
-        ParallaxFitSummary fit_parallax_prior(const std::vector<std::shared_ptr<lfs::core::Camera>>& cameras,
+        ParallaxFitSummary fit_parallax_prior(const std::vector<std::shared_ptr<geosun::splat::core::Camera>>& cameras,
                                               SkyPriorMaskMode mask_mode = SkyPriorMaskMode::None,
                                               bool use_alpha_as_mask = false,
                                               bool invert_masks = false,
@@ -134,20 +134,20 @@ namespace lfs::training {
         ParallaxFitSummary fit_parallax_prior_from_views(const std::vector<ParallaxViewInput>& views,
                                                          bool allow_closed_without_sky_mask = true);
 
-        void render(const lfs::core::Camera& camera, lfs::core::Tensor& out,
+        void render(const geosun::splat::core::Camera& camera, geosun::splat::core::Tensor& out,
                     const BackgroundSHMask* mask = nullptr,
-                    const lfs::core::Tensor& kept_background = {}) const;
+                    const geosun::splat::core::Tensor& kept_background = {}) const;
 
-        void build_lower_hemisphere_solid_mask(const lfs::core::Camera& camera,
+        void build_lower_hemisphere_solid_mask(const geosun::splat::core::Camera& camera,
                                                const BackgroundSHMask& mask,
-                                               lfs::core::Tensor& out,
+                                               geosun::splat::core::Tensor& out,
                                                float max_el_sin = -0.05f) const;
 
-        void backward(const lfs::core::Camera& camera, const lfs::core::Tensor& grad_image,
-                      const lfs::core::Tensor& alpha, const BackgroundSHMask* mask = nullptr);
+        void backward(const geosun::splat::core::Camera& camera, const geosun::splat::core::Tensor& grad_image,
+                      const geosun::splat::core::Tensor& alpha, const BackgroundSHMask* mask = nullptr);
 
-        void backward_segment_and_ignore(const lfs::core::Camera& camera, const lfs::core::Tensor& gt_image,
-                                         const lfs::core::Tensor& mask, float sky_photo_weight = 1.0f,
+        void backward_segment_and_ignore(const geosun::splat::core::Camera& camera, const geosun::splat::core::Tensor& gt_image,
+                                         const geosun::splat::core::Tensor& mask, float sky_photo_weight = 1.0f,
                                          int erode_radius = 0, bool segment_and_ignore = true);
 
         void step();
@@ -158,16 +158,16 @@ namespace lfs::training {
         [[nodiscard]] int num_coeffs() const noexcept { return (degree_ + 1) * (degree_ + 1); }
         [[nodiscard]] std::int64_t step_count() const noexcept { return step_; }
         [[nodiscard]] const BackgroundSHConfig& config() const noexcept { return config_; }
-        [[nodiscard]] const lfs::core::Tensor& values() const noexcept { return values_; }
-        [[nodiscard]] const lfs::core::Tensor& grad() const noexcept { return grad_; }
-        [[nodiscard]] const lfs::core::Tensor& c_init() const noexcept { return c_init_; }
-        [[nodiscard]] const lfs::core::Tensor& y_sphere() const noexcept { return y_sphere_; }
+        [[nodiscard]] const geosun::splat::core::Tensor& values() const noexcept { return values_; }
+        [[nodiscard]] const geosun::splat::core::Tensor& grad() const noexcept { return grad_; }
+        [[nodiscard]] const geosun::splat::core::Tensor& c_init() const noexcept { return c_init_; }
+        [[nodiscard]] const geosun::splat::core::Tensor& y_sphere() const noexcept { return y_sphere_; }
         [[nodiscard]] const std::array<float, 3>& up_axis() const noexcept { return up_axis_; }
         [[nodiscard]] bool is_closed_black() const noexcept { return closed_black_; }
         [[nodiscard]] int cubemap_res() const noexcept { return cubemap_res_; }
-        [[nodiscard]] const lfs::core::Tensor& cubemap_values() const noexcept { return cubemap_values_; }
-        [[nodiscard]] const lfs::core::Tensor& cubemap_grad() const noexcept { return cubemap_grad_; }
-        [[nodiscard]] const lfs::core::Tensor& sky_support() const noexcept { return sky_support_; }
+        [[nodiscard]] const geosun::splat::core::Tensor& cubemap_values() const noexcept { return cubemap_values_; }
+        [[nodiscard]] const geosun::splat::core::Tensor& cubemap_grad() const noexcept { return cubemap_grad_; }
+        [[nodiscard]] const geosun::splat::core::Tensor& sky_support() const noexcept { return sky_support_; }
         [[nodiscard]] std::array<float, 3> sky_frame_e1() const noexcept;
         [[nodiscard]] std::array<float, 3> sky_frame_e2() const noexcept;
         void set_sky_support_mask(const std::vector<uint8_t>& grid);
@@ -188,19 +188,19 @@ namespace lfs::training {
         int degree_ = kMaxDegree;
         std::int64_t step_ = 0;
         BackgroundSHConfig config_{};
-        lfs::core::Tensor values_;
-        lfs::core::Tensor grad_;
-        lfs::core::Tensor c_init_;
-        lfs::core::Tensor y_sphere_;
+        geosun::splat::core::Tensor values_;
+        geosun::splat::core::Tensor grad_;
+        geosun::splat::core::Tensor c_init_;
+        geosun::splat::core::Tensor y_sphere_;
         std::array<float, 3> up_axis_{0.0f, -1.0f, 0.0f};
         bool closed_black_ = false;
         int cubemap_res_ = 0;
-        lfs::core::Tensor cubemap_values_;
-        lfs::core::Tensor cubemap_grad_;
-        lfs::core::Tensor sky_support_;
-        lfs::core::Tensor sky_obs_count_;
+        geosun::splat::core::Tensor cubemap_values_;
+        geosun::splat::core::Tensor cubemap_grad_;
+        geosun::splat::core::Tensor sky_support_;
+        geosun::splat::core::Tensor sky_obs_count_;
         std::uint64_t sky_obs_total_pixels_ = 0;
         bool has_sky_obs_gate_ = false;
     };
 
-} // namespace lfs::training
+} // namespace geosun::splat::training

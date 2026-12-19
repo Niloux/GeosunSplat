@@ -10,7 +10,7 @@
 #define LFS_TRANSFORM_INLINE inline
 #endif
 
-namespace lfs::core::splat_transform {
+namespace geosun::splat::core::splat_transform {
     struct LinearTransform {
         float rows[9];
     };
@@ -143,6 +143,6 @@ namespace lfs::core::splat_transform {
         for (int i = 0; i < 4; ++i)
             result_quaternion[i] = float(q[i] / (q[0] < 0 ? -norm : norm));
     }
-} // namespace lfs::core::splat_transform
+} // namespace geosun::splat::core::splat_transform
 
 #undef LFS_TRANSFORM_INLINE

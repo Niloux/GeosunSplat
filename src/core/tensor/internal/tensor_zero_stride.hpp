@@ -16,7 +16,7 @@
 
 #include <cstddef>
 
-namespace lfs::core::zero_stride {
+namespace geosun::splat::core::zero_stride {
 
     /// Per-op allowlist: only these kinds may consume zero-stride views without
     /// an extra materialize step *beyond* the existing TensorLeaf/contiguous_read
@@ -48,4 +48,4 @@ namespace lfs::core::zero_stride {
         }
     }
 
-} // namespace lfs::core::zero_stride
+} // namespace geosun::splat::core::zero_stride

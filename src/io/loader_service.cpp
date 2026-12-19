@@ -19,7 +19,7 @@
 #include <format>
 #include <string>
 
-namespace lfs::io {
+namespace geosun::splat::io {
 
     LoaderService::LoaderService()
         : registry_(std::make_unique<DataLoaderRegistry>()) {
@@ -34,7 +34,7 @@ namespace lfs::io {
     }
 
     namespace {
-        [[nodiscard]] bool splat_tensor_renderer_ready(const lfs::core::Tensor& tensor) {
+        [[nodiscard]] bool splat_tensor_renderer_ready(const geosun::splat::core::Tensor& tensor) {
             if (!tensor.is_valid() || tensor.numel() == 0) {
                 return true; // empty/absent — nothing to migrate
             }
@@ -44,7 +44,7 @@ namespace lfs::io {
         }
     } // namespace
 
-    bool splatTensorsRendererReady(const lfs::core::SplatData& model) {
+    bool splatTensorsRendererReady(const geosun::splat::core::SplatData& model) {
         const bool base_ready =
             splat_tensor_renderer_ready(model.means_raw()) &&
             splat_tensor_renderer_ready(model.sh0_raw()) &&
@@ -57,22 +57,22 @@ namespace lfs::io {
                 splat_tensor_renderer_ready(model.shN_value_bounds()));
     }
 
-    Result<void> migrateSplatTensorsToAllocator(lfs::core::SplatData& model,
+    Result<void> migrateSplatTensorsToAllocator(geosun::splat::core::SplatData& model,
                                                 const SplatTensorAllocator& allocator) {
         if (!allocator) {
             return {};
         }
         try {
             const bool shN_is_float16 = model.shN_raw().is_valid() &&
-                                        model.shN_raw().dtype() == lfs::core::DataType::Float16;
-            if (!lfs::core::sh_value_quant::enabled() && shN_is_float16) {
+                                        model.shN_raw().dtype() == geosun::splat::core::DataType::Float16;
+            if (!geosun::splat::core::sh_value_quant::enabled() && shN_is_float16) {
                 const size_t capacity = model.means_raw().is_valid()
                                             ? std::max(model.means_raw().capacity(), static_cast<size_t>(model.size()))
                                             : static_cast<size_t>(model.size());
                 if (model.shN_value_quantized()) {
                     model.shN_set_from_canonical(model.shN_canonical(), capacity);
                 } else {
-                    model.shN_raw() = model.shN_raw().to(lfs::core::DataType::Float32);
+                    model.shN_raw() = model.shN_raw().to(geosun::splat::core::DataType::Float32);
                 }
             }
             if (splatTensorsRendererReady(model)) {
@@ -81,11 +81,11 @@ namespace lfs::io {
             }
 
             const auto copy_to_allocator =
-                [&](const lfs::core::Tensor& source, const std::string_view name) -> lfs::core::Tensor {
-                lfs::core::Tensor source_contiguous = source.is_contiguous() ? source : source.contiguous();
+                [&](const geosun::splat::core::Tensor& source, const std::string_view name) -> geosun::splat::core::Tensor {
+                geosun::splat::core::Tensor source_contiguous = source.is_contiguous() ? source : source.contiguous();
                 const auto& shape = source_contiguous.shape();
                 const size_t capacity = shape.rank() > 0 ? shape[0] : source_contiguous.numel();
-                lfs::core::Tensor dst = allocator(shape, capacity, source_contiguous.dtype(), name);
+                geosun::splat::core::Tensor dst = allocator(shape, capacity, source_contiguous.dtype(), name);
                 dst.set_name(std::string{name});
                 dst.copy_from(source_contiguous);
                 return dst;
@@ -95,11 +95,11 @@ namespace lfs::io {
             const int active_sh = model.get_active_sh_degree();
             const float scene_scale = model.get_scene_scale();
             const bool shN_q16 = model.shN_value_quantized();
-            const bool encode_q16 = lfs::core::sh_value_quant::enabled() && !shN_q16;
-            lfs::core::Tensor deleted = model.has_deleted_mask() ? model.deleted() : lfs::core::Tensor{};
+            const bool encode_q16 = geosun::splat::core::sh_value_quant::enabled() && !shN_q16;
+            geosun::splat::core::Tensor deleted = model.has_deleted_mask() ? model.deleted() : geosun::splat::core::Tensor{};
 
-            lfs::core::Tensor shN;
-            lfs::core::Tensor shN_bounds;
+            geosun::splat::core::Tensor shN;
+            geosun::splat::core::Tensor shN_bounds;
             const auto& shN_src = model.shN_raw();
             if (shN_src.is_valid() && shN_src.numel() > 0) {
                 if (encode_q16) {
@@ -115,7 +115,7 @@ namespace lfs::io {
                 shN_bounds = copy_to_allocator(
                     model.shN_value_bounds(), "SplatData.shN_value_bounds");
             }
-            lfs::core::SplatData migrated(max_sh,
+            geosun::splat::core::SplatData migrated(max_sh,
                                           copy_to_allocator(model.means_raw(), "SplatData.means"),
                                           copy_to_allocator(model.sh0_raw(), "SplatData.sh0"),
                                           std::move(shN),
@@ -123,7 +123,7 @@ namespace lfs::io {
                                           copy_to_allocator(model.rotation_raw(), "SplatData.rotation"),
                                           copy_to_allocator(model.opacity_raw(), "SplatData.opacity"),
                                           scene_scale,
-                                          lfs::core::SplatData::ShNLayout::Swizzled);
+                                          geosun::splat::core::SplatData::ShNLayout::Swizzled);
             migrated.set_active_sh_degree(active_sh, std::move(shN_bounds));
             if (deleted.is_valid()) {
                 migrated.deleted() = std::move(deleted);
@@ -136,7 +136,7 @@ namespace lfs::io {
             if (encode_q16) {
                 (void)model.apply_shN_value_quant();
             }
-            lfs::core::Tensor::trim_memory_pool();
+            geosun::splat::core::Tensor::trim_memory_pool();
         } catch (const std::exception& e) {
             return make_error(ErrorCode::CORRUPTED_DATA,
                               std::format("Failed to migrate splat tensors to renderer storage: {}", e.what()));
@@ -150,7 +150,7 @@ namespace lfs::io {
 
         // Check if path exists first
         std::error_code ec;
-        if (!lfs::core::native_fs::exists(path, ec)) {
+        if (!geosun::splat::core::native_fs::exists(path, ec)) {
             return make_error(ErrorCode::PATH_NOT_FOUND, "", path);
         }
 
@@ -158,9 +158,9 @@ namespace lfs::io {
         auto* loader = registry_->findLoader(path);
         if (!loader) {
             // Build user-friendly error message
-            const bool is_directory = lfs::core::native_fs::is_directory(path, ec);
+            const bool is_directory = geosun::splat::core::native_fs::is_directory(path, ec);
             const std::string path_type = is_directory ? "folder" : "file";
-            const std::string filename = lfs::core::path_to_utf8(path.filename());
+            const std::string filename = geosun::splat::core::path_to_utf8(path.filename());
 
             std::string message;
             if (is_directory) {
@@ -172,7 +172,7 @@ namespace lfs::io {
                     "  - An 'images' folder with your photos",
                     filename);
             } else {
-                auto ext = lfs::core::path_to_utf8(path.extension());
+                auto ext = geosun::splat::core::path_to_utf8(path.extension());
                 message = std::format(
                     "Cannot open '{}' - unsupported file format.\n\n"
                     "Supported formats:\n"
@@ -181,7 +181,7 @@ namespace lfs::io {
                     filename);
             }
 
-            LOG_ERROR("Unsupported format: {} ({})", lfs::core::path_to_utf8(path), path_type);
+            LOG_ERROR("Unsupported format: {} ({})", geosun::splat::core::path_to_utf8(path), path_type);
             return make_error(ErrorCode::UNSUPPORTED_FORMAT, message, path);
         }
 
@@ -215,4 +215,4 @@ namespace lfs::io {
         return registry_->getAllSupportedExtensions();
     }
 
-} // namespace lfs::io
+} // namespace geosun::splat::io

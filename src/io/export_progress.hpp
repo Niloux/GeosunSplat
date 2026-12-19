@@ -2,7 +2,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 #pragma once
 #include "core/progress.hpp"
-namespace lfs::io {
+namespace geosun::splat::io {
     // Returning false requests cancellation before publication.
     using ExportProgressCallback = core::ProgressCallback;
-} // namespace lfs::io
+} // namespace geosun::splat::io

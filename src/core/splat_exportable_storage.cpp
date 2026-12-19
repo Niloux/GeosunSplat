@@ -22,7 +22,7 @@
 #include <limits>
 #include <vector>
 
-namespace lfs::core {
+namespace geosun::splat::core {
 
     namespace {
 
@@ -859,4 +859,4 @@ namespace lfs::core {
         return {};
     }
 
-} // namespace lfs::core
+} // namespace geosun::splat::core

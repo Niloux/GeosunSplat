@@ -6,7 +6,7 @@
 
 #include <utility>
 
-namespace lfs::core {
+namespace geosun::splat::core {
 
     PreparedExportSplat prepare_splat_for_export(
         const SplatData& foreground,
@@ -113,4 +113,4 @@ namespace lfs::core {
         };
     }
 
-} // namespace lfs::core
+} // namespace geosun::splat::core

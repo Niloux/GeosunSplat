@@ -31,7 +31,7 @@ struct CUstream_st;
 using cudaStream_t = CUstream_st*;
 struct CUevent_st;
 
-namespace lfs::io {
+namespace geosun::splat::io {
 
     class NvJpegDecoder;
 
@@ -134,7 +134,7 @@ namespace lfs::io {
         int aux_target_width = 0;
         int aux_target_height = 0;
         // The depth or normal prior travels at its file's size and the consumer
-        // fits it to aux_target_* (lfs::core::fit_depth_prior / fit_normal_prior);
+        // fits it to aux_target_* (geosun::splat::core::fit_depth_prior / fit_normal_prior);
         // otherwise the loader resizes it to aux_target_*. Undistorted requests
         // always resize.
         bool depth_own_size = false;
@@ -146,20 +146,20 @@ namespace lfs::io {
         bool fill_masked_rgb = true;
         bool mask_keep_high_band = false;
         bool mask_keep_segment_band = false;
-        std::optional<lfs::core::Tensor> rgb_mask;
+        std::optional<geosun::splat::core::Tensor> rgb_mask;
         std::uint64_t rgb_mask_revision = 0;
-        const lfs::core::UndistortParams* undistort = nullptr;
+        const geosun::splat::core::UndistortParams* undistort = nullptr;
     };
 
     struct ReadyImage {
         size_t sequence_id;
-        lfs::core::Tensor tensor;              // Image tensor [C,H,W], float32
-        std::optional<lfs::core::Tensor> mask; // Optional mask [H,W], float32
+        geosun::splat::core::Tensor tensor;              // Image tensor [C,H,W], float32
+        std::optional<geosun::splat::core::Tensor> mask; // Optional mask [H,W], float32
         cudaStream_t stream = nullptr;
         // Depth and normals arrive at the request's aux_target_* size, or at their
         // file's size when depth_own_size / normal_own_size below is set.
-        std::optional<lfs::core::Tensor> depth;  // Optional depth [H,W], float32
-        std::optional<lfs::core::Tensor> normal; // Optional normals [3,H,W], float32 in [-1,1]
+        std::optional<geosun::splat::core::Tensor> depth;  // Optional depth [H,W], float32
+        std::optional<geosun::splat::core::Tensor> normal; // Optional normals [3,H,W], float32 in [-1,1]
         // Depth and normal record readiness on different worker streams, so
         // each carries its own event; consumers must wait on both.
         CUevent_st* depth_ready_event = nullptr;
@@ -178,7 +178,7 @@ namespace lfs::io {
     // failure (including shutdown cancellation) otherwise.
     struct LoaderCompletion {
         std::uint64_t sequence;
-        lfs::Result<ReadyImage> outcome;
+        geosun::splat::Result<ReadyImage> outcome;
         SidecarTally sidecars;
     };
 
@@ -275,12 +275,12 @@ namespace lfs::io {
         std::optional<ReadyImage> try_get();
         std::optional<ReadyImage> try_get_for(std::chrono::milliseconds timeout);
 
-        [[nodiscard]] lfs::Result<LoaderCompletion> get_completion();
+        [[nodiscard]] geosun::splat::Result<LoaderCompletion> get_completion();
         [[nodiscard]] std::optional<LoaderCompletion> try_get_completion();
         [[nodiscard]] std::optional<LoaderCompletion> try_get_completion_for(
             std::chrono::milliseconds timeout);
 
-        lfs::core::Tensor load_image_immediate(
+        geosun::splat::core::Tensor load_image_immediate(
             const std::filesystem::path& path, const LoadParams& params);
         // Decodes `path` on a CPU thread for the next load_image_immediate with these parameters, so that call only
         // uploads it. One image waits in host memory; nothing is allocated on the device ahead of that call.
@@ -333,22 +333,22 @@ namespace lfs::io {
             bool mask_keep_high_band = false;
             bool mask_keep_segment_band = false;
             std::optional<std::filesystem::path> rgb_mask_path;
-            std::optional<lfs::core::Tensor> rgb_mask;
+            std::optional<geosun::splat::core::Tensor> rgb_mask;
             // Cold RGB and its sidecar share the decoded source mask. The sidecar
             // is queued first so a single cold worker can satisfy the future.
-            std::shared_ptr<std::promise<lfs::core::Tensor>> mask_source_promise;
-            std::shared_future<lfs::core::Tensor> rgb_mask_source;
-            const lfs::core::UndistortParams* undistort = nullptr;
+            std::shared_ptr<std::promise<geosun::splat::core::Tensor>> mask_source_promise;
+            std::shared_future<geosun::splat::core::Tensor> rgb_mask_source;
+            const geosun::splat::core::UndistortParams* undistort = nullptr;
         };
 
         // Pairing buffer: wait for the image and requested auxiliary images before output
         struct PendingPair {
             std::uint64_t loader_generation = 0;
             std::filesystem::path primary_path;
-            std::optional<lfs::core::Tensor> image;
-            std::optional<lfs::core::Tensor> mask;
-            std::optional<lfs::core::Tensor> depth;
-            std::optional<lfs::core::Tensor> normal;
+            std::optional<geosun::splat::core::Tensor> image;
+            std::optional<geosun::splat::core::Tensor> mask;
+            std::optional<geosun::splat::core::Tensor> depth;
+            std::optional<geosun::splat::core::Tensor> normal;
             cudaStream_t stream = nullptr;
             CUevent_st* depth_ready_event = nullptr;
             CUevent_st* normal_ready_event = nullptr;
@@ -482,7 +482,7 @@ namespace lfs::io {
         bool is_jpeg_data(const std::vector<uint8_t>& data) const;
         std::vector<uint8_t> read_file(const std::filesystem::path& path) const;
         std::shared_ptr<std::vector<uint8_t>> load_cached_jpeg_blob(const std::string& cache_key);
-        lfs::core::Tensor decode_file_on_cpu(const std::filesystem::path& path,
+        geosun::splat::core::Tensor decode_file_on_cpu(const std::filesystem::path& path,
                                              const LoadParams& params) const;
 
         enum class HostDecodeKind : uint8_t {
@@ -505,7 +505,7 @@ namespace lfs::io {
         std::optional<HostDecodeKind> host_decode_kind(const std::filesystem::path& path, const LoadParams& params);
         static HostPixels decode_on_host(const std::filesystem::path& path, HostDecodeKind kind);
         std::optional<HostPixels> take_decoded_ahead(const std::filesystem::path& path, HostDecodeKind kind) const;
-        void write_derived_cache(const lfs::core::Tensor& tensor,
+        void write_derived_cache(const geosun::splat::core::Tensor& tensor,
                                  const std::string& cache_key,
                                  void* cuda_stream,
                                  const LoadParams& params);
@@ -526,15 +526,15 @@ namespace lfs::io {
         };
 
         std::string make_sidecar_key(const PrefetchedImage& item, SidecarCacheFormat kind) const;
-        void write_sidecar_cache(const lfs::core::Tensor& tensor,
+        void write_sidecar_cache(const geosun::splat::core::Tensor& tensor,
                                  const PrefetchedImage& item,
                                  SidecarCacheFormat kind,
                                  void* cuda_stream);
-        lfs::core::Tensor decode_cached_sidecar(const PrefetchedImage& item,
+        geosun::splat::core::Tensor decode_cached_sidecar(const PrefetchedImage& item,
                                                 void* cuda_stream);
         // A decoded depth or normal cache entry, as the first visit delivered it.
-        lfs::core::Tensor finish_cached_sidecar(const PrefetchedImage& item,
-                                                lfs::core::Tensor decoded,
+        geosun::splat::core::Tensor finish_cached_sidecar(const PrefetchedImage& item,
+                                                geosun::splat::core::Tensor decoded,
                                                 cudaStream_t stream) const;
         CUevent_st* record_sidecar_ready_event(cudaStream_t stream);
         std::pair<int, int> sidecar_target_size(const PrefetchedImage& item, int src_w, int src_h) const;
@@ -558,11 +558,11 @@ namespace lfs::io {
         void try_complete_pair(
             size_t sequence_id,
             std::uint64_t loader_generation,
-            std::optional<lfs::core::Tensor> image,
-            std::optional<lfs::core::Tensor> mask,
+            std::optional<geosun::splat::core::Tensor> image,
+            std::optional<geosun::splat::core::Tensor> mask,
             cudaStream_t stream,
-            std::optional<lfs::core::Tensor> depth = std::nullopt,
-            std::optional<lfs::core::Tensor> normal = std::nullopt,
+            std::optional<geosun::splat::core::Tensor> depth = std::nullopt,
+            std::optional<geosun::splat::core::Tensor> normal = std::nullopt,
             CUevent_st* sidecar_ready_event = nullptr,
             std::shared_ptr<void> decoded_frame_lease = nullptr);
         void try_push_ready_locked(size_t sequence_id,
@@ -583,7 +583,7 @@ namespace lfs::io {
                                  std::unique_lock<std::mutex>& lock);
         void settle_completion(std::uint64_t sequence_id,
                                std::uint64_t loader_generation,
-                               lfs::Result<ReadyImage> outcome,
+                               geosun::splat::Result<ReadyImage> outcome,
                                SidecarTally tally);
         void accumulate_sidecar_tally(const SidecarTally& tally);
         void reconcile_ledger_on_shutdown();
@@ -637,7 +637,7 @@ namespace lfs::io {
 
         struct DecodedFrameRing;
         std::shared_ptr<DecodedFrameRing> decoded_frame_ring_;
-        std::vector<lfs::core::Tensor> decode_hwc_workspace_;
+        std::vector<geosun::splat::core::Tensor> decode_hwc_workspace_;
 
         // Decoded-pixel cache entries reserve their bytes here against the budget.
         size_t raw_cache_budget_bytes_ = 0;
@@ -690,4 +690,4 @@ namespace lfs::io {
         [[nodiscard]] bool use_gpu_jpeg_decoder() const;
     };
 
-} // namespace lfs::io
+} // namespace geosun::splat::io

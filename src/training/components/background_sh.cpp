@@ -29,13 +29,13 @@
 #include <utility>
 #include <vector>
 
-namespace lfs::training {
+namespace geosun::splat::training {
     namespace {
 
-        using lfs::core::DataType;
-        using lfs::core::Device;
-        using lfs::core::Tensor;
-        namespace sky = lfs::training::background_sh;
+        using geosun::splat::core::DataType;
+        using geosun::splat::core::Device;
+        using geosun::splat::core::Tensor;
+        namespace sky = geosun::splat::training::background_sh;
 
         constexpr std::uint32_t kLegacyFormatVersion = 1;
         constexpr std::uint32_t kFormatVersionV2 = 2;
@@ -53,7 +53,7 @@ namespace lfs::training {
         constexpr int kParallaxMaxWidth = 128;
         constexpr size_t kParallaxMaxTrainImgs = 400;
 
-        [[nodiscard]] Tensor u8_cuda_tensor(const std::vector<uint8_t>& data, const lfs::core::TensorShape& shape) {
+        [[nodiscard]] Tensor u8_cuda_tensor(const std::vector<uint8_t>& data, const geosun::splat::core::TensorShape& shape) {
             auto cpu = Tensor::empty(shape, Device::CPU, DataType::UInt8);
             std::memcpy(cpu.data_ptr(), data.data(), data.size());
             return cpu.to(Device::CUDA);
@@ -239,7 +239,7 @@ namespace lfs::training {
         }
 
         template <typename T>
-        [[nodiscard]] bool extract_camera_distortion(const lfs::core::Camera& camera,
+        [[nodiscard]] bool extract_camera_distortion(const geosun::splat::core::Camera& camera,
                                                      const int model,
                                                      T radial[6],
                                                      T tangential[4]) {
@@ -822,11 +822,11 @@ namespace lfs::training {
             return {build_up_frame(mean_up), r_orb};
         }
 
-        [[nodiscard]] kernels::BackgroundShCamera sky_camera(const lfs::core::Camera& camera) {
+        [[nodiscard]] kernels::BackgroundShCamera sky_camera(const geosun::splat::core::Camera& camera) {
             const auto [fx, fy, cx, cy] = camera.get_intrinsics();
             const bool undistorted = camera.is_undistort_prepared();
             const auto effective_model = undistorted
-                                             ? lfs::core::CameraModelType::PINHOLE
+                                             ? geosun::splat::core::CameraModelType::PINHOLE
                                              : camera.camera_model_type();
             kernels::BackgroundShCamera out{
                 .world_to_camera = camera.world_view_transform_ptr(),
@@ -858,8 +858,8 @@ namespace lfs::training {
                 return {};
             const auto& m = mask->mask;
             const bool shape_matches =
-                (m.ndim() == 2 && m.shape() == lfs::core::TensorShape{height, width}) ||
-                (m.ndim() == 3 && m.shape() == lfs::core::TensorShape{1, height, width});
+                (m.ndim() == 2 && m.shape() == geosun::splat::core::TensorShape{height, width}) ||
+                (m.ndim() == 3 && m.shape() == geosun::splat::core::TensorShape{1, height, width});
             if (!shape_matches) {
                 static std::atomic<bool> warned{false};
                 if (!warned.exchange(true, std::memory_order_relaxed))
@@ -900,7 +900,7 @@ namespace lfs::training {
         template <typename T>
         [[nodiscard]] T read_value(std::istream& is, const char* field) {
             T value{};
-            lfs::core::serialization_detail::read_exact(is, &value, sizeof(value), field);
+            geosun::splat::core::serialization_detail::read_exact(is, &value, sizeof(value), field);
             return value;
         }
 
@@ -998,7 +998,7 @@ namespace lfs::training {
     }
 
     ParallaxFitSummary BackgroundSH::fit_parallax_prior(
-        const std::vector<std::shared_ptr<lfs::core::Camera>>& cameras,
+        const std::vector<std::shared_ptr<geosun::splat::core::Camera>>& cameras,
         const SkyPriorMaskMode mask_mode,
         const bool use_alpha_as_mask,
         const bool invert_masks,
@@ -1024,7 +1024,7 @@ namespace lfs::training {
         std::vector<CameraJob> jobs;
         jobs.reserve(cameras.size());
         for (const auto& cam : cameras) {
-            if (!cam || !cam->has_image() || cam->image_path().empty() || !lfs::core::native_fs::exists(cam->image_path()))
+            if (!cam || !cam->has_image() || cam->image_path().empty() || !geosun::splat::core::native_fs::exists(cam->image_path()))
                 continue;
             const auto& up = cam->undistort_params();
             const bool use_src_intrinsics = cam->is_undistort_prepared() && up.src_width > 0 && up.src_height > 0;
@@ -1093,10 +1093,10 @@ namespace lfs::training {
                     break;
                 const auto& job = jobs[selected[slot]];
                 try {
-                    auto [raw_u8, w, h, ch] = lfs::core::load_image_dct_preview(job.image_path, kParallaxMaxWidth);
+                    auto [raw_u8, w, h, ch] = geosun::splat::core::load_image_dct_preview(job.image_path, kParallaxMaxWidth);
                     if (!raw_u8 || w <= 0 || h <= 0 || ch < 3) {
                         if (raw_u8)
-                            lfs::core::free_image(raw_u8);
+                            geosun::splat::core::free_image(raw_u8);
                         continue;
                     }
                     const size_t n_elems = static_cast<size_t>(w) * static_cast<size_t>(h) * 3;
@@ -1121,11 +1121,11 @@ namespace lfs::training {
                     out.rgb_hwc.resize(n_elems);
                     for (size_t i = 0; i < n_elems; ++i)
                         out.rgb_hwc[i] = static_cast<float>(raw_u8[i]) * kInv255;
-                    lfs::core::free_image(raw_u8);
+                    geosun::splat::core::free_image(raw_u8);
 
-                    if (use_segment_sky_masks && !job.mask_path.empty() && lfs::core::native_fs::exists(job.mask_path)) {
+                    if (use_segment_sky_masks && !job.mask_path.empty() && geosun::splat::core::native_fs::exists(job.mask_path)) {
                         try {
-                            auto [mask_raw, mw, mh, mch] = lfs::core::load_image(job.mask_path, -1, 0);
+                            auto [mask_raw, mw, mh, mch] = geosun::splat::core::load_image(job.mask_path, -1, 0);
                             if (mask_raw && mw > 0 && mh > 0 && mch >= 1) {
                                 out.mask_u8.resize(static_cast<size_t>(w) * static_cast<size_t>(h));
                                 for (int y = 0; y < h; ++y) {
@@ -1152,14 +1152,14 @@ namespace lfs::training {
                                 }
                             }
                             if (mask_raw)
-                                lfs::core::free_image(mask_raw);
+                                geosun::splat::core::free_image(mask_raw);
                         } catch (const std::exception& me) {
                             LOG_DEBUG("Sky mask prior: skipping mask '{}': {}",
-                                      lfs::core::path_to_utf8(job.mask_path), me.what());
+                                      geosun::splat::core::path_to_utf8(job.mask_path), me.what());
                         }
                     } else if (job.use_image_alpha) {
                         try {
-                            auto [img_raw, iw, ih, ich] = lfs::core::load_image(job.image_path, -1, 0);
+                            auto [img_raw, iw, ih, ich] = geosun::splat::core::load_image(job.image_path, -1, 0);
                             if (img_raw && iw > 0 && ih > 0 && ich >= 4) {
                                 out.mask_u8.resize(static_cast<size_t>(w) * static_cast<size_t>(h));
                                 for (int y = 0; y < h; ++y) {
@@ -1180,14 +1180,14 @@ namespace lfs::training {
                                 }
                             }
                             if (img_raw)
-                                lfs::core::free_image(img_raw);
+                                geosun::splat::core::free_image(img_raw);
                         } catch (const std::exception& ae) {
                             LOG_DEBUG("Sky alpha prior: skipping '{}': {}",
-                                      lfs::core::path_to_utf8(job.image_path), ae.what());
+                                      geosun::splat::core::path_to_utf8(job.image_path), ae.what());
                         }
                     }
                 } catch (const std::exception& e) {
-                    LOG_DEBUG("Sky parallax prior: skipping '{}': {}", lfs::core::path_to_utf8(job.image_path), e.what());
+                    LOG_DEBUG("Sky parallax prior: skipping '{}': {}", geosun::splat::core::path_to_utf8(job.image_path), e.what());
                 }
             }
         };
@@ -1205,15 +1205,15 @@ namespace lfs::training {
         return fit_parallax_prior_from_views(decoded, allow_closed_without_sky_mask);
     }
 
-    void BackgroundSH::render_snapshot(const lfs::core::SkyboxSHSnapshot& snapshot,
-                                       const lfs::core::Camera& camera,
+    void BackgroundSH::render_snapshot(const geosun::splat::core::SkyboxSHSnapshot& snapshot,
+                                       const geosun::splat::core::Camera& camera,
                                        SkyboxSnapshotGpuCache& cache,
                                        Tensor& out) {
         const auto view = sky_camera(camera);
         const auto height = static_cast<size_t>(view.height);
         const auto width = static_cast<size_t>(view.width);
-        const lfs::core::TensorShape shape{3, height, width};
-        const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
+        const geosun::splat::core::TensorShape shape{3, height, width};
+        const cudaStream_t stream = geosun::splat::core::getCurrentCUDAStream();
         if (!out.is_valid() || out.device() != Device::CUDA || out.shape() != shape ||
             out.dtype() != DataType::Float32 || !out.is_contiguous()) {
             out = Tensor::empty(shape, Device::CUDA, DataType::Float32);
@@ -1256,13 +1256,13 @@ namespace lfs::training {
             cube_res > 0 ? cache.cubemap_gpu.ptr<float>() : nullptr, cube_res);
     }
 
-    void BackgroundSH::render(const lfs::core::Camera& camera, Tensor& out, const BackgroundSHMask* mask,
+    void BackgroundSH::render(const geosun::splat::core::Camera& camera, Tensor& out, const BackgroundSHMask* mask,
                               const Tensor& kept_background) const {
         const auto view = sky_camera(camera);
         const auto height = static_cast<size_t>(view.height);
         const auto width = static_cast<size_t>(view.width);
-        const lfs::core::TensorShape shape{3, height, width};
-        const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
+        const geosun::splat::core::TensorShape shape{3, height, width};
+        const cudaStream_t stream = geosun::splat::core::getCurrentCUDAStream();
         if (!out.is_valid() || out.device() != Device::CUDA || out.shape() != shape ||
             out.dtype() != DataType::Float32 || !out.is_contiguous())
             out = Tensor::empty(shape, Device::CUDA, DataType::Float32);
@@ -1289,15 +1289,15 @@ namespace lfs::training {
     }
 
     void BackgroundSH::build_lower_hemisphere_solid_mask(
-        const lfs::core::Camera& camera,
+        const geosun::splat::core::Camera& camera,
         const BackgroundSHMask& mask,
         Tensor& out,
         const float max_el_sin) const {
         const auto view = sky_camera(camera);
         const auto height = static_cast<size_t>(view.height);
         const auto width = static_cast<size_t>(view.width);
-        const lfs::core::TensorShape shape{height, width};
-        const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
+        const geosun::splat::core::TensorShape shape{height, width};
+        const cudaStream_t stream = geosun::splat::core::getCurrentCUDAStream();
         if (!out.is_valid() || out.device() != Device::CUDA || out.shape() != shape ||
             out.dtype() != DataType::UInt8 || !out.is_contiguous()) {
             out = Tensor::empty(shape, Device::CUDA, DataType::UInt8);
@@ -1311,23 +1311,23 @@ namespace lfs::training {
             out.ptr<uint8_t>(), stream);
     }
 
-    void BackgroundSH::backward(const lfs::core::Camera& camera, const Tensor& grad_image, const Tensor& alpha,
+    void BackgroundSH::backward(const geosun::splat::core::Camera& camera, const Tensor& grad_image, const Tensor& alpha,
                                 const BackgroundSHMask* mask) {
         const auto view = sky_camera(camera);
         const auto height = static_cast<size_t>(view.height);
         const auto width = static_cast<size_t>(view.width);
         const bool grad_shape_ok =
-            grad_image.shape() == lfs::core::TensorShape{3, height, width};
+            grad_image.shape() == geosun::splat::core::TensorShape{3, height, width};
         const bool alpha_shape_ok =
-            alpha.shape() == lfs::core::TensorShape{1, height, width} ||
-            alpha.shape() == lfs::core::TensorShape{height, width};
+            alpha.shape() == geosun::splat::core::TensorShape{1, height, width} ||
+            alpha.shape() == geosun::splat::core::TensorShape{height, width};
         LFS_ASSERT_MSG(grad_image.is_valid() && grad_image.device() == Device::CUDA &&
                            grad_image.dtype() == DataType::Float32 && grad_shape_ok,
                        "sky backward needs a CUDA [3, H, W] Float32 image gradient of the render");
         LFS_ASSERT_MSG(alpha.is_valid() && alpha.device() == Device::CUDA &&
                            alpha.dtype() == DataType::Float32 && alpha_shape_ok,
                        "sky backward needs a CUDA [1, H, W] or [H, W] Float32 alpha of the render");
-        const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
+        const cudaStream_t stream = geosun::splat::core::getCurrentCUDAStream();
         make_home(grad_, stream);
         camera.world_view_transform().sync_to_stream(stream);
         values_.sync_to_stream(stream);
@@ -1348,18 +1348,18 @@ namespace lfs::training {
                                                use_cube ? cubemap_res_ : 0);
     }
 
-    void BackgroundSH::backward_segment_and_ignore(const lfs::core::Camera& camera, const Tensor& gt_image,
+    void BackgroundSH::backward_segment_and_ignore(const geosun::splat::core::Camera& camera, const Tensor& gt_image,
                                                    const Tensor& mask, const float sky_photo_weight,
                                                    const int erode_radius, const bool segment_and_ignore) {
         const auto view = sky_camera(camera);
         const auto height = static_cast<size_t>(view.height);
         const auto width = static_cast<size_t>(view.width);
-        const lfs::core::TensorShape img_shape{3, height, width};
+        const geosun::splat::core::TensorShape img_shape{3, height, width};
         LFS_ASSERT_MSG(gt_image.is_valid() && gt_image.device() == Device::CUDA &&
                            (gt_image.dtype() == DataType::Float32 || gt_image.dtype() == DataType::UInt8) &&
                            gt_image.shape() == img_shape,
                        "sky backward needs a CUDA [3, H, W] Float32 or UInt8 target image");
-        const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
+        const cudaStream_t stream = geosun::splat::core::getCurrentCUDAStream();
         make_home(grad_, stream);
         camera.world_view_transform().sync_to_stream(stream);
         values_.sync_to_stream(stream);
@@ -1413,7 +1413,7 @@ namespace lfs::training {
             .lambda_lower_soft = closed_black_ ? 0.0f : config_.lambda_lower_soft,
             .lower_target = config_.lower_target,
             .sky_obs_total_pixels = obs_total};
-        const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
+        const cudaStream_t stream = geosun::splat::core::getCurrentCUDAStream();
         make_home(values_, stream);
         make_home(grad_, stream);
         if (c_init_.is_valid())
@@ -1453,7 +1453,7 @@ namespace lfs::training {
     }
 
     void BackgroundSH::zero_grad() {
-        const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
+        const cudaStream_t stream = geosun::splat::core::getCurrentCUDAStream();
         make_home(grad_, stream);
         grad_.zero_();
         if (cubemap_grad_.is_valid()) {
@@ -1561,7 +1561,7 @@ namespace lfs::training {
         std::vector<float> all(3 * n, 0.0f);
         std::copy(residuals.begin(), residuals.end(), all.begin());
         cubemap_values_ = Tensor::from_vector(all, {3, 6, r, r, 3}, Device::CUDA);
-        if (!cubemap_grad_.is_valid() || cubemap_grad_.shape() != lfs::core::TensorShape{6, r, r, 3})
+        if (!cubemap_grad_.is_valid() || cubemap_grad_.shape() != geosun::splat::core::TensorShape{6, r, r, 3})
             cubemap_grad_ = Tensor::zeros({6, r, r, 3}, Device::CUDA, DataType::Float32);
     }
 
@@ -1582,7 +1582,7 @@ namespace lfs::training {
             sky_support_.is_valid() &&
             sky_support_.dtype() == DataType::UInt8 &&
             sky_support_.shape() ==
-                lfs::core::TensorShape{static_cast<size_t>(kParallaxElBins), static_cast<size_t>(kParallaxAzBins)};
+                geosun::splat::core::TensorShape{static_cast<size_t>(kParallaxElBins), static_cast<size_t>(kParallaxAzBins)};
         write_value(os, static_cast<std::uint8_t>(has_support ? 1u : 0u));
         if (has_support)
             os << sky_support_;
@@ -1604,7 +1604,7 @@ namespace lfs::training {
         if (!is)
             throw std::runtime_error("sky values are cut short");
         const auto k = static_cast<size_t>(coefficient_count(degree));
-        if (values.dtype() != DataType::Float32 || values.shape() != lfs::core::TensorShape{3, k, 3})
+        if (values.dtype() != DataType::Float32 || values.shape() != geosun::splat::core::TensorShape{3, k, 3})
             throw std::runtime_error("sky values do not match degree " + std::to_string(degree));
         const Tensor values_cpu = values.cpu().contiguous();
         const float* const ptr = values_cpu.ptr<float>();
@@ -1621,7 +1621,7 @@ namespace lfs::training {
         is >> c_init;
         if (!is)
             throw std::runtime_error("sky anchor c_init is cut short");
-        if (c_init.dtype() != DataType::Float32 || c_init.shape() != lfs::core::TensorShape{k, 3})
+        if (c_init.dtype() != DataType::Float32 || c_init.shape() != geosun::splat::core::TensorShape{k, 3})
             throw std::runtime_error("sky anchor c_init does not match degree " + std::to_string(degree));
         const Tensor c_init_cpu = c_init.cpu().contiguous();
         const float* const c_ptr = c_init_cpu.ptr<float>();
@@ -1656,7 +1656,7 @@ namespace lfs::training {
                     throw std::runtime_error("sky cubemap values are cut short");
                 const auto r = static_cast<size_t>(cubemap_res);
                 if (cube_values.dtype() != DataType::Float32 ||
-                    cube_values.shape() != lfs::core::TensorShape{3, 6, r, r, 3}) {
+                    cube_values.shape() != geosun::splat::core::TensorShape{3, 6, r, r, 3}) {
                     throw std::runtime_error("sky cubemap values do not match resolution");
                 }
                 cubemap_values_cpu = cube_values.cpu().contiguous();
@@ -1683,7 +1683,7 @@ namespace lfs::training {
                     throw std::runtime_error("sky support mask is cut short");
                 if (support_values.dtype() != DataType::UInt8 ||
                     support_values.shape() !=
-                        lfs::core::TensorShape{static_cast<size_t>(kParallaxElBins), static_cast<size_t>(kParallaxAzBins)}) {
+                        geosun::splat::core::TensorShape{static_cast<size_t>(kParallaxElBins), static_cast<size_t>(kParallaxAzBins)}) {
                     throw std::runtime_error("sky support mask has invalid shape or dtype");
                 }
                 sky_support_cpu = support_values.cpu().contiguous();
@@ -1739,11 +1739,11 @@ namespace lfs::training {
         grad_ = std::move(state.grad);
         up_axis_ = normalized_up_axis(state.up_axis);
         const auto k = static_cast<size_t>(num_coeffs());
-        c_init_ = (state.c_init.is_valid() && state.c_init.shape() == lfs::core::TensorShape{k, 3})
+        c_init_ = (state.c_init.is_valid() && state.c_init.shape() == geosun::splat::core::TensorShape{k, 3})
                       ? std::move(state.c_init)
                       : Tensor::zeros({k, 3}, Device::CUDA, DataType::Float32);
         y_sphere_ = (state.y_sphere.is_valid() &&
-                     state.y_sphere.shape() == lfs::core::TensorShape{kernels::kBackgroundShFloorSamples, k})
+                     state.y_sphere.shape() == geosun::splat::core::TensorShape{kernels::kBackgroundShFloorSamples, k})
                         ? std::move(state.y_sphere)
                         : build_sphere_floor_basis(degree_, up_axis_);
         closed_black_ = state.closed_black;
@@ -1752,7 +1752,7 @@ namespace lfs::training {
             const auto r = static_cast<size_t>(res);
             cubemap_res_ = res;
             cubemap_values_ = (state.cubemap_values.is_valid() &&
-                               state.cubemap_values.shape() == lfs::core::TensorShape{3, 6, r, r, 3})
+                               state.cubemap_values.shape() == geosun::splat::core::TensorShape{3, 6, r, r, 3})
                                   ? std::move(state.cubemap_values)
                                   : Tensor::zeros({3, 6, r, r, 3}, Device::CUDA, DataType::Float32);
             cubemap_grad_ = Tensor::zeros({6, r, r, 3}, Device::CUDA, DataType::Float32);
@@ -1764,7 +1764,7 @@ namespace lfs::training {
         sky_support_ = (state.sky_support.is_valid() &&
                         state.sky_support.dtype() == DataType::UInt8 &&
                         state.sky_support.shape() ==
-                            lfs::core::TensorShape{static_cast<size_t>(kParallaxElBins), static_cast<size_t>(kParallaxAzBins)})
+                            geosun::splat::core::TensorShape{static_cast<size_t>(kParallaxElBins), static_cast<size_t>(kParallaxAzBins)})
                            ? std::move(state.sky_support)
                            : Tensor{};
         if (sky_obs_count_.is_valid())
@@ -1775,4 +1775,4 @@ namespace lfs::training {
         has_sky_obs_gate_ = false;
     }
 
-} // namespace lfs::training
+} // namespace geosun::splat::training

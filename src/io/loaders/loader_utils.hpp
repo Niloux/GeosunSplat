@@ -29,7 +29,7 @@
 #include <tuple>
 #include <vector>
 
-namespace lfs::io {
+namespace geosun::splat::io {
 
     // Collected from admission probes. Source/image sizes do not depend on
     // training resize settings; COLMAP merges its per-camera records serially.
@@ -54,7 +54,7 @@ namespace lfs::io {
         }
     };
 
-    inline bool detect_camera_alpha(const std::vector<std::shared_ptr<lfs::core::Camera>>& cameras,
+    inline bool detect_camera_alpha(const std::vector<std::shared_ptr<geosun::splat::core::Camera>>& cameras,
                                     const CancelCallback& cancel_requested = nullptr) {
         bool images_have_alpha = false;
         size_t alpha_count = 0;
@@ -66,12 +66,12 @@ namespace lfs::io {
             const auto& cam = cameras[i];
             if (!cam->has_image())
                 continue;
-            auto ext = lfs::core::path_to_utf8(cam->image_path().extension());
+            auto ext = geosun::splat::core::path_to_utf8(cam->image_path().extension());
             std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
             if (ext == ".jpg" || ext == ".jpeg")
                 continue;
             try {
-                auto [w, h, c] = lfs::core::get_image_info(cam->image_path());
+                auto [w, h, c] = geosun::splat::core::get_image_info(cam->image_path());
                 if (c == 4) {
                     cam->set_has_alpha(true);
                     images_have_alpha = true;
@@ -90,7 +90,7 @@ namespace lfs::io {
     // Centralizes the scene in-place based on the given mode.
     // Shifts both cameras and point cloud by the computed center.
     struct CentralizationResult {
-        lfs::core::Tensor scene_center;
+        geosun::splat::core::Tensor scene_center;
         std::optional<ImportGeoreference> georeference;
     };
 
@@ -141,12 +141,12 @@ namespace lfs::io {
 
     // The recorded origin is the removed offset: world = local + world_origin.
     inline CentralizationResult centralize_scene(
-        std::vector<std::shared_ptr<lfs::core::Camera>>& cameras,
-        std::shared_ptr<lfs::core::PointCloud>& point_cloud,
+        std::vector<std::shared_ptr<geosun::splat::core::Camera>>& cameras,
+        std::shared_ptr<geosun::splat::core::PointCloud>& point_cloud,
         CentralizeDataset mode,
-        lfs::core::Tensor initial_scene_center) {
+        geosun::splat::core::Tensor initial_scene_center) {
 
-        lfs::core::Tensor center;
+        geosun::splat::core::Tensor center;
 
         auto build_pts = [&]() {
             auto positions = point_cloud->means.cpu().contiguous();
@@ -202,7 +202,7 @@ namespace lfs::io {
                     static_cast<float>(med.x),
                     static_cast<float>(med.y),
                     static_cast<float>(med.z)};
-                center = lfs::core::Tensor::from_vector(center_data, {3}, lfs::core::Device::CPU);
+                center = geosun::splat::core::Tensor::from_vector(center_data, {3}, geosun::splat::core::Device::CPU);
                 LOG_INFO("Centralizing by point cloud (geometric median): center=[{:.3f}, {:.3f}, {:.3f}]",
                          med.x, med.y, med.z);
             }
@@ -218,7 +218,7 @@ namespace lfs::io {
                     static_cast<float>(med.x),
                     static_cast<float>(med.y),
                     static_cast<float>(med.z)};
-                center = lfs::core::Tensor::from_vector(center_data, {3}, lfs::core::Device::CPU);
+                center = geosun::splat::core::Tensor::from_vector(center_data, {3}, geosun::splat::core::Device::CPU);
                 LOG_INFO("Centralizing by cameras (geometric median): center=[{:.3f}, {:.3f}, {:.3f}]",
                          med.x, med.y, med.z);
             }
@@ -240,7 +240,7 @@ namespace lfs::io {
             assert(removed_origin);
             return CentralizationResult{
                 .scene_center =
-                    lfs::core::Tensor::zeros({3}, lfs::core::Device::CPU),
+                    geosun::splat::core::Tensor::zeros({3}, geosun::splat::core::Device::CPU),
                 .georeference =
                     ImportGeoreference{
                         .crs = std::nullopt,
@@ -264,7 +264,7 @@ namespace lfs::io {
 
     // Build Camera objects from parsed CameraData, associating and validating optional
     // mask, depth, and normal sidecars relative to base_path.
-    inline Result<std::vector<std::shared_ptr<lfs::core::Camera>>> build_cameras_with_sidecars(
+    inline Result<std::vector<std::shared_ptr<geosun::splat::core::Camera>>> build_cameras_with_sidecars(
         const std::vector<CameraData>& camera_infos,
         const std::filesystem::path& requested_base_path,
         const LoadOptions& options,
@@ -292,7 +292,7 @@ namespace lfs::io {
         NormalDirCache normal_cache(base_path, options.cancel_requested);
 
         PriorResolutionSummary prior_resolutions;
-        std::vector<std::shared_ptr<lfs::core::Camera>> cameras;
+        std::vector<std::shared_ptr<geosun::splat::core::Camera>> cameras;
         cameras.reserve(camera_infos.size());
 
         for (size_t i = 0; i < camera_infos.size(); ++i) {
@@ -306,7 +306,7 @@ namespace lfs::io {
                 if (info._has_image && options.load_masks && !safe_is_regular_file(mask_path)) {
                     return make_error(ErrorCode::MISSING_REQUIRED_FILES,
                                       std::format("Explicit mask_path for image '{}' does not reference a regular file",
-                                                  lfs::core::path_to_utf8(info._image_path)),
+                                                  geosun::splat::core::path_to_utf8(info._image_path)),
                                       mask_path);
                 }
             } else {
@@ -370,11 +370,11 @@ namespace lfs::io {
             const auto probe_image = [&](const std::filesystem::path& file_path)
                 -> Result<std::tuple<int, int, int>> {
                 try {
-                    return lfs::core::get_image_info(file_path);
+                    return geosun::splat::core::get_image_info(file_path);
                 } catch (const std::exception& e) {
                     return make_error(ErrorCode::CORRUPTED_DATA,
                                       std::format("Failed to inspect image '{}': {}",
-                                                  lfs::core::path_to_utf8(file_path.filename()), e.what()),
+                                                  geosun::splat::core::path_to_utf8(file_path.filename()), e.what()),
                                       file_path);
                 }
             };
@@ -388,8 +388,8 @@ namespace lfs::io {
                 return *image_info;
             };
 
-            lfs::core::Camera::PriorSize depth_size;
-            lfs::core::Camera::PriorSize normal_size;
+            geosun::splat::core::Camera::PriorSize depth_size;
+            geosun::splat::core::Camera::PriorSize normal_size;
 
             if (info._has_image && options.load_masks && !mask_path.empty()) {
                 auto img_res = get_image_info_cached();
@@ -403,7 +403,7 @@ namespace lfs::io {
                 if (img_w != mask_w || img_h != mask_h) {
                     return make_error(ErrorCode::MASK_SIZE_MISMATCH,
                                       std::format("Mask '{}' is {}x{} but image '{}' is {}x{}",
-                                                  lfs::core::path_to_utf8(mask_path.filename()), mask_w, mask_h,
+                                                  geosun::splat::core::path_to_utf8(mask_path.filename()), mask_w, mask_h,
                                                   info._image_name, img_w, img_h),
                                       mask_path);
                 }
@@ -422,7 +422,7 @@ namespace lfs::io {
                         return make_error(
                             ErrorCode::DEPTH_SIZE_MISMATCH,
                             std::format("Depth map '{}' is {}x{} but image '{}' is {}x{}; expected a 1-channel map with aspect ratio within 1%",
-                                        lfs::core::path_to_utf8(depth_path.filename()), depth_w, depth_h,
+                                        geosun::splat::core::path_to_utf8(depth_path.filename()), depth_w, depth_h,
                                         info._image_name, img_w, img_h),
                             depth_path);
                     } else {
@@ -445,7 +445,7 @@ namespace lfs::io {
                         return make_error(
                             ErrorCode::NORMAL_SIZE_MISMATCH,
                             std::format("Normal map '{}' is {}x{} but image '{}' is {}x{}; expected a 3-channel map with aspect ratio within 1%",
-                                        lfs::core::path_to_utf8(normal_path.filename()), normal_w, normal_h,
+                                        geosun::splat::core::path_to_utf8(normal_path.filename()), normal_w, normal_h,
                                         info._image_name, img_w, img_h),
                             normal_path);
                     } else {
@@ -455,7 +455,7 @@ namespace lfs::io {
                 }
             }
 
-            auto cam = std::make_shared<lfs::core::Camera>(
+            auto cam = std::make_shared<geosun::splat::core::Camera>(
                 info._R,
                 info._T,
                 info._focal_x,
@@ -483,4 +483,4 @@ namespace lfs::io {
         return cameras;
     }
 
-} // namespace lfs::io
+} // namespace geosun::splat::io

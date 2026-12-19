@@ -13,7 +13,7 @@
  * - Context struct for backward pass data (if needed)
  * - Static forward() method for computing loss and gradients
  *
- * These implementations wrap existing CUDA kernels but use lfs::core::Tensor
+ * These implementations wrap existing CUDA kernels but use geosun::splat::core::Tensor
  * instead of torch::Tensor at the API level.
  */
 

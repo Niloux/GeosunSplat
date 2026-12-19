@@ -333,7 +333,7 @@ namespace gsplat_lfs {
         gpuAtomicAdd(v_quat_ptr + 1, v_quat.y);
         gpuAtomicAdd(v_quat_ptr + 2, v_quat.z);
         gpuAtomicAdd(v_quat_ptr + 3, v_quat.w);
-        gpuAtomicAdd(v_opacities + g, v_opacity * lfs::core::sigmoid_derivative_from_logit(opacity_raw));
+        gpuAtomicAdd(v_opacities + g, v_opacity * geosun::splat::core::sigmoid_derivative_from_logit(opacity_raw));
         if (do_dens) {
             if (densification_weight != nullptr)
                 gpuAtomicAdd(densification_weight + g, dens_w);
@@ -1334,7 +1334,7 @@ namespace gsplat_lfs {
                         // Detached from the covariance, as above.
                         if (compensations != nullptr)
                             v_opacity_local *= compensations[vid];
-                        const float derivative = lfs::core::sigmoid_derivative_from_logit(opacities[g]);
+                        const float derivative = geosun::splat::core::sigmoid_derivative_from_logit(opacities[g]);
                         gpuAtomicAdd(v_opacities + g, v_opacity_local * derivative);
                         if (do_dens) {
                             if (densification_weight != nullptr)
@@ -2235,7 +2235,7 @@ namespace gsplat_lfs {
                     }
                     if (compensations != nullptr)
                         v_opacity *= compensations[vid];
-                    const float v_raw_opac = v_opacity * lfs::core::sigmoid_derivative_from_logit(opacities[g]);
+                    const float v_raw_opac = v_opacity * geosun::splat::core::sigmoid_derivative_from_logit(opacities[g]);
                     if (v_raw_opac != 0.f)
                         gpuAtomicAdd(v_opacities + g, v_raw_opac);
                     if (do_dens) {

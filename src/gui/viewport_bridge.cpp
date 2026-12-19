@@ -15,13 +15,13 @@
 #include <cmath>
 #include <shared_mutex>
 
-namespace lfs::gui {
+namespace geosun::splat::gui {
 
     namespace {
-        void frameSplatModel(const lfs::core::SplatData& splat, NavCamera& nav) {
+        void frameSplatModel(const geosun::splat::core::SplatData& splat, NavCamera& nav) {
             if (splat.size() <= 0 || !splat.means().is_valid())
                 return;
-            auto cpu_means = splat.means().to(lfs::core::Device::CPU).contiguous();
+            auto cpu_means = splat.means().to(geosun::splat::core::Device::CPU).contiguous();
             const float* pts = cpu_means.ptr<float>();
             const int64_t n = splat.size();
             const int64_t step = std::max<int64_t>(1, n / 4096);
@@ -72,7 +72,7 @@ namespace lfs::gui {
         }
     } // namespace
 
-    void ViewportBridge::syncFromSession(const lfs::app::TrainingSession& session) {
+    void ViewportBridge::syncFromSession(const geosun::splat::app::TrainingSession& session) {
         cameras_.clear();
         if (const auto* scene = session.scenePtr()) {
             const auto all_cams = scene->getAllCameras();
@@ -81,7 +81,7 @@ namespace lfs::gui {
                 for (const auto& c : all_cams) {
                     if (!c)
                         continue;
-                    const bool is_val = (c->split() == lfs::core::CameraSplit::Eval);
+                    const bool is_val = (c->split() == geosun::splat::core::CameraSplit::Eval);
                     cameras_.push_back(NavCamera::fromCoreCamera(*c, static_cast<int>(cameras_.size()), is_val));
                 }
                 return;
@@ -100,16 +100,16 @@ namespace lfs::gui {
     }
 
     void ViewportBridge::syncRenderSettingsFromParams(
-        const lfs::core::param::TrainingParameters& params,
+        const geosun::splat::core::param::TrainingParameters& params,
         RenderSettings& settings) const {
         settings.use_gut = true;
-        settings.show_skybox = (params.optimization.bg_mode == lfs::core::param::BackgroundMode::Skybox);
+        settings.show_skybox = (params.optimization.bg_mode == geosun::splat::core::param::BackgroundMode::Skybox);
         settings.enable_sb = (params.optimization.sb_lobes > 0);
         settings.apply_ppisp = params.optimization.ppisp_active();
         settings.mip_filter = params.optimization.mip_filter;
     }
 
-    bool ViewportBridge::usesStandaloneWorldUp(const lfs::app::TrainingSession& session) const noexcept {
+    bool ViewportBridge::usesStandaloneWorldUp(const geosun::splat::app::TrainingSession& session) const noexcept {
         return cameras_.empty() && session.hasStandaloneFile() && session.hasRenderableContent();
     }
 
@@ -125,7 +125,7 @@ namespace lfs::gui {
     }
 
     void ViewportBridge::frameLoadedContent(
-        const lfs::app::TrainingSession& session,
+        const geosun::splat::app::TrainingSession& session,
         NavCamera& nav,
         RenderSettings& settings) const {
         if (!cameras_.empty()) {
@@ -165,7 +165,7 @@ namespace lfs::gui {
     }
 
     bool ViewportBridge::renderViewport(
-        lfs::app::TrainingSession& session,
+        geosun::splat::app::TrainingSession& session,
         CudaViewportRenderer& renderer,
         ID3D11Device* d3d_device,
         CudaD3D11Texture& target,
@@ -229,12 +229,12 @@ namespace lfs::gui {
             error_out = "当前视口没有可保存的画面";
             return false;
         }
-        if (!lfs::core::save_png(path, rgba.data(), w, h, 4, 8, 6)) {
-            error_out = "保存 PNG 截图失败: " + lfs::core::path_to_utf8(path);
+        if (!geosun::splat::core::save_png(path, rgba.data(), w, h, 4, 8, 6)) {
+            error_out = "保存 PNG 截图失败: " + geosun::splat::core::path_to_utf8(path);
             return false;
         }
-        LOG_INFO("Saved screenshot {}x{} to {}", w, h, lfs::core::path_to_utf8(path));
+        LOG_INFO("Saved screenshot {}x{} to {}", w, h, geosun::splat::core::path_to_utf8(path));
         return true;
     }
 
-} // namespace lfs::gui
+} // namespace geosun::splat::gui

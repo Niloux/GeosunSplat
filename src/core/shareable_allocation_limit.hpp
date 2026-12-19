@@ -11,7 +11,7 @@
 #include <string>
 #include <string_view>
 
-namespace lfs::core {
+namespace geosun::splat::core {
 
     inline constexpr const char* kShareableAllocLimitEnvName = "GSPLAT_SHAREABLE_ALLOC_LIMIT_BYTES";
     inline constexpr const char* kShareableChunkBytesEnvName = "GSPLAT_SHAREABLE_CHUNK_BYTES";
@@ -43,4 +43,4 @@ namespace lfs::core {
 
     LFS_CORE_API void reset_shareable_allocation_limit_for_tests();
 
-} // namespace lfs::core
+} // namespace geosun::splat::core

@@ -8,7 +8,7 @@
 #include <string>
 #include <vector>
 
-namespace lfs::gui {
+namespace geosun::splat::gui {
 
     struct RecentEntry {
         std::string path;
@@ -37,4 +37,4 @@ namespace lfs::gui {
     void saveUiState(const UiState& state);
     void pushRecent(UiState& state, const std::filesystem::path& path, bool is_dataset);
 
-} // namespace lfs::gui
+} // namespace geosun::splat::gui

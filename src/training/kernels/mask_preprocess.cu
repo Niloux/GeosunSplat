@@ -13,7 +13,7 @@
 #include <cstdint>
 #include <type_traits>
 
-namespace lfs::training::kernels {
+namespace geosun::splat::training::kernels {
     namespace {
 
         constexpr int kBlock = 256;
@@ -193,7 +193,7 @@ namespace lfs::training::kernels {
                 grad_alpha[idx] = grad;
                 local_sum += pixel_loss;
             }
-            local_sum = lfs::core::warp_ops::block_reduce_sum(local_sum);
+            local_sum = geosun::splat::core::warp_ops::block_reduce_sum(local_sum);
             if (threadIdx.x == 0) {
                 partial_sums[blockIdx.x] = local_sum;
             }
@@ -257,7 +257,7 @@ namespace lfs::training::kernels {
             for (int i = static_cast<int>(threadIdx.x); i < num_blocks; i += blockDim.x) {
                 sum += partial_sums[i];
             }
-            sum = lfs::core::warp_ops::block_reduce_sum(sum);
+            sum = geosun::splat::core::warp_ops::block_reduce_sum(sum);
             if (threadIdx.x == 0) {
                 loss_out[0] = scale * (sum / static_cast<float>(n));
             }
@@ -288,7 +288,7 @@ namespace lfs::training::kernels {
                 grad_alpha[idx] = s * roi * grad_scale;
                 local_sum += abs_d * roi;
             }
-            local_sum = lfs::core::warp_ops::block_reduce_sum(local_sum);
+            local_sum = geosun::splat::core::warp_ops::block_reduce_sum(local_sum);
             if (threadIdx.x == 0) {
                 partial_sums[blockIdx.x] = local_sum;
             }
@@ -553,4 +553,4 @@ namespace lfs::training::kernels {
                           H, W, weight, stream);
     }
 
-} // namespace lfs::training::kernels
+} // namespace geosun::splat::training::kernels

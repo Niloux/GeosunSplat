@@ -20,7 +20,7 @@
 #include <thrust/sequence.h>
 #include <vector>
 
-namespace lfs::training::kernels {
+namespace geosun::splat::training::kernels {
     namespace {
 
         constexpr int kThreads = 256;
@@ -140,7 +140,7 @@ namespace lfs::training::kernels {
             const std::int64_t* __restrict__ perm,
             int n_prims,
             int n_attr) {
-            using C = lfs::training::joint_adam::DeviceCodec<BITS>;
+            using C = geosun::splat::training::joint_adam::DeviceCodec<BITS>;
             const int prim = static_cast<int>(blockIdx.x) * kThreads + static_cast<int>(threadIdx.x);
             const bool in_range = prim < n_prims && n_attr > 0;
             float u_min = kInf, u_max = -kInf, s_min = kInf, s_max = -kInf;
@@ -174,7 +174,7 @@ namespace lfs::training::kernels {
             const std::int64_t* __restrict__ perm,
             int n_prims,
             int n_attr) {
-            using C = lfs::training::joint_adam::DeviceCodec<BITS>;
+            using C = geosun::splat::training::joint_adam::DeviceCodec<BITS>;
             const int prim = static_cast<int>(blockIdx.x) * kThreads + static_cast<int>(threadIdx.x);
             if (prim >= n_prims || n_attr <= 0) {
                 return;
@@ -197,7 +197,7 @@ namespace lfs::training::kernels {
 
         __device__ __forceinline__ std::int64_t sh_moment_cell(
             std::uint32_t prim, std::uint32_t k, int c, std::uint32_t slots) {
-            constexpr std::uint32_t R = lfs::core::kShReorderSize;
+            constexpr std::uint32_t R = geosun::splat::core::kShReorderSize;
             const std::uint32_t slot = (prim / R) * (slots * R) + k * R + (prim % R);
             return static_cast<std::int64_t>(slot) * 4 + c;
         }
@@ -210,7 +210,7 @@ namespace lfs::training::kernels {
             const std::int64_t* __restrict__ perm,
             int n_prims,
             int slots_per_primitive) {
-            using C = lfs::training::joint_adam::DeviceCodec<BITS>;
+            using C = geosun::splat::training::joint_adam::DeviceCodec<BITS>;
             const int prim = static_cast<int>(blockIdx.x) * kThreads + static_cast<int>(threadIdx.x);
             const bool in_range = prim < n_prims && slots_per_primitive > 0;
             float u_min = kInf, u_max = -kInf, s_min = kInf, s_max = -kInf;
@@ -251,7 +251,7 @@ namespace lfs::training::kernels {
             int slots_per_primitive,
             int slot_begin,
             int slot_end) {
-            using C = lfs::training::joint_adam::DeviceCodec<BITS>;
+            using C = geosun::splat::training::joint_adam::DeviceCodec<BITS>;
             const int prim = static_cast<int>(blockIdx.x) * kThreads + static_cast<int>(threadIdx.x);
             if (prim >= n_prims || slots_per_primitive <= 0) {
                 return;
@@ -361,14 +361,14 @@ namespace lfs::training::kernels {
                align_scratch(radix_sort_temp_bytes(static_cast<int>(n)));
     }
 
-    lfs::core::Tensor launch_morton_permutation(
-        const lfs::core::Tensor& means,
+    geosun::splat::core::Tensor launch_morton_permutation(
+        const geosun::splat::core::Tensor& means,
         cudaStream_t stream,
         void* scratch,
         const std::size_t scratch_bytes) {
-        using lfs::core::DataType;
-        using lfs::core::Device;
-        using lfs::core::Tensor;
+        using geosun::splat::core::DataType;
+        using geosun::splat::core::Device;
+        using geosun::splat::core::Tensor;
 
         if (!means.is_valid() || means.ndim() != 2 || means.size(1) != 3 ||
             means.dtype() != DataType::Float32 || means.device() != Device::CUDA) {
@@ -382,7 +382,7 @@ namespace lfs::training::kernels {
 
         stream = resolve_stream(stream);
         if (means.stream() != stream) {
-            lfs::core::waitForCUDAStream(stream, means.stream());
+            geosun::splat::core::waitForCUDAStream(stream, means.stream());
         }
 
         // Codes, the int32 order and their sort double buffers; the caller
@@ -520,10 +520,10 @@ namespace lfs::training::kernels {
         }
         stream = resolve_stream(stream);
         const int grid = grid_for_prims(n_prims);
-        constexpr std::size_t R = lfs::core::kShReorderSize;
+        constexpr std::size_t R = geosun::splat::core::kShReorderSize;
         const std::size_t tiles = (static_cast<std::size_t>(n_prims) + R - 1) / R;
         const std::size_t slot_tile_bytes =
-            R * 4 * static_cast<std::size_t>(lfs::training::joint_adam::bytes_per_cell(bits));
+            R * 4 * static_cast<std::size_t>(geosun::splat::training::joint_adam::bytes_per_cell(bits));
         const std::size_t slots_per_group =
             std::clamp<std::size_t>(group_scratch_bytes / (tiles * slot_tile_bytes), 1,
                                     static_cast<std::size_t>(slots_per_primitive));
@@ -564,4 +564,4 @@ namespace lfs::training::kernels {
         }
     }
 
-} // namespace lfs::training::kernels
+} // namespace geosun::splat::training::kernels

@@ -22,9 +22,9 @@
 #include <type_traits>
 #include <utility>
 
-namespace lfs::core::native_fs {
+namespace geosun::splat::core::native_fs {
     using namespace std::filesystem;
-    namespace fs = lfs::core::native_fs;
+    namespace fs = geosun::splat::core::native_fs;
     [[nodiscard]] inline path display_path(const path& value);
     [[nodiscard]] inline std::optional<bool> process_long_paths_enabled() noexcept {
 #ifdef _WIN32
@@ -210,11 +210,11 @@ namespace lfs::core::native_fs {
     inline std::filesystem::path relative(const std::filesystem::path& path, const std::filesystem::path& base,
                                           std::error_code& error) {
 #ifdef _WIN32
-        const auto resolved = lfs::core::native_fs::weakly_canonical(path, error);
+        const auto resolved = geosun::splat::core::native_fs::weakly_canonical(path, error);
         if (error) {
             return {};
         }
-        const auto resolved_base = lfs::core::native_fs::weakly_canonical(base, error);
+        const auto resolved_base = geosun::splat::core::native_fs::weakly_canonical(base, error);
         if (error) {
             return {};
         }
@@ -497,14 +497,14 @@ namespace lfs::core::native_fs {
 
     inline path weakly_canonical(const path& value) {
         std::error_code error;
-        auto result = lfs::core::native_fs::weakly_canonical(value, error);
+        auto result = geosun::splat::core::native_fs::weakly_canonical(value, error);
         if (error)
             throw filesystem_error("weakly_canonical", value, error);
         return result;
     }
     inline path relative(const path& value, const path& base = std::filesystem::current_path()) {
         std::error_code error;
-        auto result = lfs::core::native_fs::relative(value, base, error);
+        auto result = geosun::splat::core::native_fs::relative(value, base, error);
         if (error)
             throw filesystem_error("relative", value, base, error);
         return result;
@@ -739,4 +739,4 @@ namespace lfs::core::native_fs {
         return std::filesystem::recursive_directory_iterator(traversal_path(root), options, error);
     }
 
-} // namespace lfs::core::native_fs
+} // namespace geosun::splat::core::native_fs

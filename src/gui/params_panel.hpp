@@ -11,7 +11,7 @@
 #include <filesystem>
 #include <functional>
 
-namespace lfs::gui {
+namespace geosun::splat::gui {
 
     struct ParamsPanelCallbacks {
         std::function<void()> on_save_json;
@@ -21,7 +21,7 @@ namespace lfs::gui {
     class ParamsPanel {
     public:
         void drawTrainingParams(
-            lfs::core::param::TrainingParameters& params,
+            geosun::splat::core::param::TrainingParameters& params,
             RenderSettings& render_settings,
             bool lock_training_params,
             bool needs_dataset_reload,
@@ -59,4 +59,4 @@ namespace lfs::gui {
         float steps_scaler_draft_ = 1.0f;
     };
 
-} // namespace lfs::gui
+} // namespace geosun::splat::gui

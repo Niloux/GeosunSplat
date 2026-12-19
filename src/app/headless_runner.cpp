@@ -34,7 +34,7 @@
 #include <string_view>
 #include <utility>
 
-namespace lfs::app {
+namespace geosun::splat::app {
 
     namespace {
 
@@ -50,7 +50,7 @@ namespace lfs::app {
                 if (!dir_created_) {
                     std::error_code ec;
                     if (const auto parent = path_.parent_path(); !parent.empty()) {
-                        lfs::core::native_fs::create_directories(parent, ec);
+                        geosun::splat::core::native_fs::create_directories(parent, ec);
                     }
                     dir_created_ = true;
                 }
@@ -89,10 +89,10 @@ namespace lfs::app {
             std::chrono::steady_clock::time_point last_progress_at_{};
         };
 
-        [[nodiscard]] const char* format_name(const lfs::core::param::OutputFormat fmt) noexcept {
+        [[nodiscard]] const char* format_name(const geosun::splat::core::param::OutputFormat fmt) noexcept {
             switch (fmt) {
-            case lfs::core::param::OutputFormat::PLY: return "ply";
-            case lfs::core::param::OutputFormat::SOG: return "sog";
+            case geosun::splat::core::param::OutputFormat::PLY: return "ply";
+            case geosun::splat::core::param::OutputFormat::SOG: return "sog";
             default: return "other";
             }
         }
@@ -130,7 +130,7 @@ namespace lfs::app {
     } // namespace
 
     int run_headless_training(
-        std::unique_ptr<lfs::core::param::TrainingParameters> params,
+        std::unique_ptr<geosun::splat::core::param::TrainingParameters> params,
         const int min_sm) {
         if (!params || params->dataset.data_path.empty()) {
             LOG_ERROR("Training requires --data-path");
@@ -164,8 +164,8 @@ namespace lfs::app {
 #ifdef GSPLAT_DELIVERY_MODE
         LOG_DELIVERY("Loading scene");
 #endif
-        lfs::core::Scene scene;
-        if (const auto result = lfs::training::loadTrainingDataIntoScene(*params, scene); !result) {
+        geosun::splat::core::Scene scene;
+        if (const auto result = geosun::splat::training::loadTrainingDataIntoScene(*params, scene); !result) {
 #ifdef GSPLAT_DELIVERY_MODE
             const std::string err_msg = classify_delivery_init_error("Failed to load scene", result.error());
             LOG_ERROR("{}", err_msg);
@@ -190,7 +190,7 @@ namespace lfs::app {
             });
             teardown_and_exit(coordinator.interrupted_exit_code(), true);
         }
-        if (const auto result = lfs::training::initializeTrainingModel(*params, scene); !result) {
+        if (const auto result = geosun::splat::training::initializeTrainingModel(*params, scene); !result) {
 #ifdef GSPLAT_DELIVERY_MODE
             const std::string err_msg = classify_delivery_init_error("Failed to initialize scene", result.error());
             LOG_ERROR("{}", err_msg);
@@ -216,7 +216,7 @@ namespace lfs::app {
             teardown_and_exit(coordinator.interrupted_exit_code(), true);
         }
 
-        auto trainer = std::make_unique<lfs::training::Trainer>(scene);
+        auto trainer = std::make_unique<geosun::splat::training::Trainer>(scene);
         if (const auto result = trainer->initialize(*params); !result) {
 #ifdef GSPLAT_DELIVERY_MODE
             const std::string err_msg = classify_delivery_init_error("Failed to initialize trainer", result.error());
@@ -231,7 +231,7 @@ namespace lfs::app {
             teardown_and_exit(1, false);
         }
         configure_lpips_preparer(*trainer, *params);
-        lfs::core::Tensor::trim_memory_pool();
+        geosun::splat::core::Tensor::trim_memory_pool();
 
 #ifdef GSPLAT_DELIVERY_MODE
         std::atomic<int> last_logged_bucket{-1};
@@ -270,7 +270,7 @@ namespace lfs::app {
             const std::string& err_msg = user_msg.empty() ? std::string("Training failed") : user_msg;
             LOG_ERROR("{}", err_msg);
 #else
-            const std::string err_msg = lfs::format_for_developer(result.error());
+            const std::string err_msg = geosun::splat::format_for_developer(result.error());
             LOG_ERROR("Training error: {}", err_msg);
 #endif
             progress.emit({{"type", "failed"}, {"stage", "training"}, {"error", err_msg}});
@@ -306,8 +306,8 @@ namespace lfs::app {
             {"current_iteration", cur_export_iter},
             {"total_iterations", total_export_iters},
         });
-        lfs::training::ExportFinalSummary export_summary;
-        const auto exported = lfs::training::export_final_splats(
+        geosun::splat::training::ExportFinalSummary export_summary;
+        const auto exported = geosun::splat::training::export_final_splats(
             *trainer, *params, &export_summary, coordinator.stop_token());
         trainer->shutdown();
         static_cast<void>(trainer.release());
@@ -330,7 +330,7 @@ namespace lfs::app {
             const std::string user_msg(exported.error().user_message());
             const std::string& err_msg = user_msg.empty() ? std::string("Export failed") : user_msg;
 #else
-            const std::string err_msg = lfs::format_for_developer(exported.error());
+            const std::string err_msg = geosun::splat::format_for_developer(exported.error());
 #endif
             LOG_ERROR("{}", err_msg);
             progress.emit({{"type", "failed"}, {"stage", "exporting"}, {"error", err_msg}});
@@ -345,7 +345,7 @@ namespace lfs::app {
             files_json.push_back({
                 {"format", format_name(f.format)},
                 {"with_background", f.with_background},
-                {"path", lfs::core::path_to_utf8(f.path)},
+                {"path", geosun::splat::core::path_to_utf8(f.path)},
                 {"gaussians", f.gaussian_count},
             });
         }
@@ -361,7 +361,7 @@ namespace lfs::app {
 
 #ifndef GSPLAT_DELIVERY_MODE
     int run_headless_eval_only(
-        std::unique_ptr<lfs::core::param::TrainingParameters> params,
+        std::unique_ptr<geosun::splat::core::param::TrainingParameters> params,
         const int min_sm) {
         if (!params || params->dataset.data_path.empty() || params->eval_only_model_path.empty()) {
             LOG_ERROR("Offline evaluation requires --data-path and --eval-only");
@@ -375,8 +375,8 @@ namespace lfs::app {
         params->optimization.enable_eval = true;
 
         LOG_INFO("{} {} ({}) [eval-only]", GSPLAT_PRODUCT_NAME, GIT_TAGGED_VERSION, GIT_COMMIT_HASH_SHORT);
-        LOG_INFO("Model: {}", lfs::core::path_to_utf8(params->eval_only_model_path));
-        LOG_INFO("Dataset: {}", lfs::core::path_to_utf8(params->dataset.data_path));
+        LOG_INFO("Model: {}", geosun::splat::core::path_to_utf8(params->eval_only_model_path));
+        LOG_INFO("Dataset: {}", geosun::splat::core::path_to_utf8(params->dataset.data_path));
 
         apply_process_tuning();
         if (const auto gpu = preflight_gpu(min_sm, params->gpu_device); !gpu.ok) {
@@ -386,18 +386,18 @@ namespace lfs::app {
         install_image_loader(params->dataset.loading_params.use_cpu_memory);
         initialize_training_runtime();
 
-        lfs::core::Scene scene;
-        if (const auto result = lfs::training::loadTrainingDataIntoScene(*params, scene); !result) {
+        geosun::splat::core::Scene scene;
+        if (const auto result = geosun::splat::training::loadTrainingDataIntoScene(*params, scene); !result) {
             LOG_ERROR("Failed to load evaluation dataset: {}", result.error());
             teardown_and_exit(1, false);
         }
 
         auto cameras = scene.getActiveCameras();
         std::erase_if(cameras, [](const auto& cam) { return !cam || !cam->has_image(); });
-        std::vector<std::shared_ptr<lfs::core::Camera>> eval_cameras;
+        std::vector<std::shared_ptr<geosun::splat::core::Camera>> eval_cameras;
         eval_cameras.reserve(cameras.size());
         for (const auto& cam : cameras) {
-            if (params->optimization.eval_all || cam->split() == lfs::core::CameraSplit::Eval) {
+            if (params->optimization.eval_all || cam->split() == geosun::splat::core::CameraSplit::Eval) {
                 eval_cameras.push_back(cam);
             }
         }
@@ -407,39 +407,39 @@ namespace lfs::app {
         }
         LOG_INFO("Offline evaluation cameras: {} / {}", eval_cameras.size(), cameras.size());
 
-        if (const auto rs = lfs::training::attach_rolling_shutter_from_dataset(
+        if (const auto rs = geosun::splat::training::attach_rolling_shutter_from_dataset(
                 params->dataset.data_path, false, eval_cameras);
             !rs) {
             LOG_ERROR("Failed to attach rolling shutter metadata: {}", rs.error());
             teardown_and_exit(1, false);
         }
 
-        auto model_loader = lfs::io::Loader::create();
+        auto model_loader = geosun::splat::io::Loader::create();
         auto loaded_model = model_loader->load(params->eval_only_model_path);
         if (!loaded_model) {
             LOG_ERROR("Failed to load model '{}': {}",
-                      lfs::core::path_to_utf8(params->eval_only_model_path),
+                      geosun::splat::core::path_to_utf8(params->eval_only_model_path),
                       loaded_model.error().format());
             teardown_and_exit(1, false);
         }
-        auto* splat_ptr = std::get_if<std::shared_ptr<lfs::core::SplatData>>(&loaded_model->data);
+        auto* splat_ptr = std::get_if<std::shared_ptr<geosun::splat::core::SplatData>>(&loaded_model->data);
         if (!splat_ptr || !*splat_ptr || (*splat_ptr)->size() == 0) {
             LOG_ERROR("Loaded file '{}' is not a non-empty splat model",
-                      lfs::core::path_to_utf8(params->eval_only_model_path));
+                      geosun::splat::core::path_to_utf8(params->eval_only_model_path));
             teardown_and_exit(1, false);
         }
 
-        auto model_owned = ((*splat_ptr)->means_raw().device() == lfs::core::Device::CUDA)
-                               ? std::make_unique<lfs::core::SplatData>(std::move(**splat_ptr))
-                               : std::make_unique<lfs::core::SplatData>((*splat_ptr)->to(lfs::core::Device::CUDA));
+        auto model_owned = ((*splat_ptr)->means_raw().device() == geosun::splat::core::Device::CUDA)
+                               ? std::make_unique<geosun::splat::core::SplatData>(std::move(**splat_ptr))
+                               : std::make_unique<geosun::splat::core::SplatData>((*splat_ptr)->to(geosun::splat::core::Device::CUDA));
         const auto model_id = scene.addSplat("eval_model", std::move(model_owned));
-        if (model_id == lfs::core::NULL_NODE) {
+        if (model_id == geosun::splat::core::NULL_NODE) {
             LOG_ERROR("Failed to register evaluation model in scene");
             teardown_and_exit(1, false);
         }
         scene.setTrainingModelNode(model_id);
         if (params->cropbox.has_value()) {
-            if (const auto applied = lfs::training::applyTrainingCropBox(*params, scene); !applied) {
+            if (const auto applied = geosun::splat::training::applyTrainingCropBox(*params, scene); !applied) {
                 LOG_WARN("CropBox skipped during eval-only health check: {}", applied.error().user_message());
             }
         }
@@ -449,36 +449,36 @@ namespace lfs::app {
             teardown_and_exit(1, false);
         }
 
-        const auto crop_geom = lfs::training::resolve_training_cropbox_geom(scene);
-        lfs::training::write_splat_model_health(
+        const auto crop_geom = geosun::splat::training::resolve_training_cropbox_geom(scene);
+        geosun::splat::training::write_splat_model_health(
             *eval_splat,
             crop_geom,
             params->dataset.output_path / "model_health.json",
             0,
             "eval_only");
 
-        lfs::training::DatasetConfig ds_cfg;
+        geosun::splat::training::DatasetConfig ds_cfg;
         ds_cfg.resize_factor = params->dataset.resize_factor;
         ds_cfg.max_width = params->dataset.max_width;
         ds_cfg.test_every = params->dataset.test_every;
-        auto val_dataset = std::make_shared<lfs::training::CameraDataset>(
-            std::move(eval_cameras), ds_cfg, lfs::training::CameraDataset::Split::ALL);
+        auto val_dataset = std::make_shared<geosun::splat::training::CameraDataset>(
+            std::move(eval_cameras), ds_cfg, geosun::splat::training::CameraDataset::Split::ALL);
 
-        lfs::training::MetricsEvaluator evaluator(*params);
+        geosun::splat::training::MetricsEvaluator evaluator(*params);
         evaluator.set_lpips_weights_preparer(make_lpips_weights_preparer());
         const glm::vec3 origin = scene.getTrainingDataOrigin();
         evaluator.set_training_origin({origin.x, origin.y, origin.z});
 
-        lfs::core::Camera::NormalPriorDecode normal_decode{};
+        geosun::splat::core::Camera::NormalPriorDecode normal_decode{};
         switch (params->optimization.normal_loss_space) {
-        case lfs::core::param::NormalLossSpace::CameraOpenGL:
+        case geosun::splat::core::param::NormalLossSpace::CameraOpenGL:
             normal_decode.flip_yz = true;
             break;
-        case lfs::core::param::NormalLossSpace::World:
+        case geosun::splat::core::param::NormalLossSpace::World:
             normal_decode.world_space = true;
             break;
-        case lfs::core::param::NormalLossSpace::Auto:
-        case lfs::core::param::NormalLossSpace::CameraOpenCV:
+        case geosun::splat::core::param::NormalLossSpace::Auto:
+        case geosun::splat::core::param::NormalLossSpace::CameraOpenCV:
             break;
         }
         evaluator.set_normal_prior_decode(normal_decode);
@@ -492,11 +492,11 @@ namespace lfs::app {
         }
 
         const auto& bg_c = params->optimization.bg_color;
-        auto background = lfs::core::Tensor::from_vector(
+        auto background = geosun::splat::core::Tensor::from_vector(
             std::vector<float>{bg_c[0], bg_c[1], bg_c[2]},
-            lfs::core::TensorShape({3}),
-            lfs::core::Device::CUDA);
-        auto image_loader = lfs::training::make_eval_image_loader(*params);
+            geosun::splat::core::TensorShape({3}),
+            geosun::splat::core::Device::CUDA);
+        auto image_loader = geosun::splat::training::make_eval_image_loader(*params);
         const auto metrics = evaluator.evaluate(0, *eval_splat, val_dataset, background, image_loader.get());
         evaluator.save_report();
 
@@ -509,4 +509,4 @@ namespace lfs::app {
     }
 #endif
 
-} // namespace lfs::app
+} // namespace geosun::splat::app

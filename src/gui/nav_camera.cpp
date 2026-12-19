@@ -13,7 +13,7 @@
 #include <cmath>
 #include <cstring>
 
-namespace lfs::gui {
+namespace geosun::splat::gui {
 
     namespace {
         constexpr float kPi = 3.14159265358979323846f;
@@ -124,11 +124,11 @@ namespace lfs::gui {
             return {new_rot, new_elev - elev};
         }
 
-        std::vector<float> tensorToFloatVec(const lfs::core::Tensor& t) {
+        std::vector<float> tensorToFloatVec(const geosun::splat::core::Tensor& t) {
             std::vector<float> out;
             if (!t.is_valid() || t.numel() == 0)
                 return out;
-            auto cpu = t.to(lfs::core::Device::CPU).contiguous();
+            auto cpu = t.to(geosun::splat::core::Device::CPU).contiguous();
             out.resize(cpu.numel());
             std::memcpy(out.data(), cpu.ptr<float>(), cpu.numel() * sizeof(float));
             return out;
@@ -355,10 +355,10 @@ namespace lfs::gui {
         frameBounds(min_pt, max_pt);
     }
 
-    void NavCamera::framePointCloud(const lfs::core::PointCloud& pc) {
+    void NavCamera::framePointCloud(const geosun::splat::core::PointCloud& pc) {
         if (pc.size() <= 0 || !pc.means.is_valid())
             return;
-        auto cpu_means = pc.means.to(lfs::core::Device::CPU).contiguous();
+        auto cpu_means = pc.means.to(geosun::splat::core::Device::CPU).contiguous();
         const float* pts = cpu_means.ptr<float>();
         const int64_t n = pc.size();
         const int64_t step = std::max<int64_t>(1, n / 4096);
@@ -419,7 +419,7 @@ namespace lfs::gui {
 
         glide_end_pos_ = cam.world_pos;
         glide_end_rot_ = cam.cam_to_world_rot;
-        if (match_camera_fov && cam.model_type == lfs::core::CameraModelType::PINHOLE) {
+        if (match_camera_fov && cam.model_type == geosun::splat::core::CameraModelType::PINHOLE) {
             glide_end_vfov_ = std::clamp(cam.vfov_deg, 20.0f, 120.0f);
         } else {
             glide_end_vfov_ = vfov_deg_;
@@ -853,7 +853,7 @@ namespace lfs::gui {
         const ImVec2 rect_max,
         const std::vector<CameraEntry>& cams,
         const bool show_frustums,
-        const std::optional<lfs::training::TrainingCropBoxGeometry>& cropbox,
+        const std::optional<geosun::splat::training::TrainingCropBoxGeometry>& cropbox,
         const bool show_cropbox,
         const int hovered_frustum_idx) const {
         if (!dl)
@@ -1059,7 +1059,7 @@ namespace lfs::gui {
         return mouse_inside;
     }
 
-    CameraEntry NavCamera::fromCoreCamera(const lfs::core::Camera& cam, const int index, const bool is_val) {
+    CameraEntry NavCamera::fromCoreCamera(const geosun::splat::core::Camera& cam, const int index, const bool is_val) {
         CameraEntry e{};
         e.uid = cam.uid();
         e.index = index;
@@ -1077,8 +1077,8 @@ namespace lfs::gui {
         e.radial = tensorToFloatVec(cam.radial_distortion());
         e.tangential = tensorToFloatVec(cam.tangential_distortion());
 
-        const auto r_cpu = cam.R().to(lfs::core::Device::CPU).contiguous();
-        const auto t_cpu = cam.T().to(lfs::core::Device::CPU).contiguous();
+        const auto r_cpu = cam.R().to(geosun::splat::core::Device::CPU).contiguous();
+        const auto t_cpu = cam.T().to(geosun::splat::core::Device::CPU).contiguous();
         const float* rp = r_cpu.ptr<float>();
         const float* tp = t_cpu.ptr<float>();
         for (int i = 0; i < 9; ++i)
@@ -1102,4 +1102,4 @@ namespace lfs::gui {
         return e;
     }
 
-} // namespace lfs::gui
+} // namespace geosun::splat::gui

@@ -4,25 +4,25 @@
 
 #include "trainer_step_internal.hpp"
 
-namespace lfs::training {
+namespace geosun::splat::training {
 
     Trainer::RetryDecision Trainer::classify_forward_retry(
-        const lfs::Error& forward_error,
+        const geosun::splat::Error& forward_error,
         MutationStamp /*stamp*/,
         const unsigned attempts) noexcept {
         if (attempts >= 2) {
             return RetryDecision::DoNotRetry;
         }
-        if (forward_error.code() != lfs::ErrorCode::ResourceExhausted) {
+        if (forward_error.code() != geosun::splat::ErrorCode::ResourceExhausted) {
             return RetryDecision::DoNotRetry;
         }
         return RetryDecision::RetryForwardOnce;
     }
 
     Trainer::StepOomRecovery Trainer::classify_step_oom(
-        const lfs::Error& step_error,
+        const geosun::splat::Error& step_error,
         const MutationStamp failed) noexcept {
-        if (step_error.code() != lfs::ErrorCode::ResourceExhausted) {
+        if (step_error.code() != geosun::splat::ErrorCode::ResourceExhausted) {
             return StepOomRecovery::Fail;
         }
         if (failed.refine_undone) {
@@ -44,22 +44,22 @@ namespace lfs::training {
         }
         const RefineRowSnapshot rows_before(
             strategy_->get_model(), strategy_->get_optimizer(),
-            [this](const std::function<void(lfs::core::Tensor&)>& visit) { strategy_->for_each_gaussian_row(visit); });
+            [this](const std::function<void(geosun::splat::core::Tensor&)>& visit) { strategy_->for_each_gaussian_row(visit); });
         try {
             strategy_->post_backward(iter, render_output);
-        } catch (const lfs::core::MemoryAllocationError&) {
+        } catch (const geosun::splat::core::MemoryAllocationError&) {
             refine_undone = rows_before.restore();
             throw;
         }
     }
 
-    lfs::Status Trainer::recover_from_oom(const lfs::Error& cause) {
-        if (auto* arena = lfs::core::GlobalArenaManager::instance().try_get_arena()) {
+    geosun::splat::Status Trainer::recover_from_oom(const geosun::splat::Error& cause) {
+        if (auto* arena = geosun::splat::core::GlobalArenaManager::instance().try_get_arena()) {
             const auto info = arena->get_memory_info();
-            lfs::core::log_arena_failure_vram_snapshot(
+            geosun::splat::core::log_arena_failure_vram_snapshot(
                 "trainer.recover_from_oom", info.arena_capacity, info.peak_usage);
         } else {
-            lfs::core::log_arena_failure_vram_snapshot(
+            geosun::splat::core::log_arena_failure_vram_snapshot(
                 "trainer.recover_from_oom", 0, 0);
         }
         const auto synchronize = [this] {
@@ -68,14 +68,14 @@ namespace lfs::training {
         };
         const auto cuda_recovery_error = [&cause](const cudaError_t status,
                                                   const std::string_view operation) {
-            return lfs::make_error(lfs::ErrorInit{
-                                       .code = lfs::ErrorCode::Internal,
-                                       .domain = lfs::ErrorDomain::CUDA,
+            return geosun::splat::make_error(geosun::splat::ErrorInit{
+                                       .code = geosun::splat::ErrorCode::Internal,
+                                       .domain = geosun::splat::ErrorDomain::CUDA,
                                        .user_message = "A CUDA error was detected while recovering from OOM.",
                                        .detail = std::format("{}: {}", operation, cudaGetErrorString(status)),
                                        .detection = LFS_SOURCE_SITE_CURRENT(),
-                                       .native = lfs::NativeError{
-                                           lfs::ErrorDomain::CUDA,
+                                       .native = geosun::splat::NativeError{
+                                           geosun::splat::ErrorDomain::CUDA,
                                            static_cast<std::int64_t>(status),
                                            cudaGetErrorName(status),
                                        },
@@ -85,35 +85,35 @@ namespace lfs::training {
 
         const cudaError_t sync_status = synchronize();
         if (sync_status != cudaSuccess) {
-            return lfs::Status::failure(cuda_recovery_error(
+            return geosun::splat::Status::failure(cuda_recovery_error(
                 sync_status, "cudaDeviceSynchronize during OOM recovery"));
         }
         static_cast<void>(cudaGetLastError());
 
         if (auto harvested = harvestLossReadbacks(true); !harvested) {
-            auto typed = lfs::from_legacy_expected<void>(
+            auto typed = geosun::splat::from_legacy_expected<void>(
                 std::move(harvested),
-                lfs::LegacyErrorContext{
-                    .code = lfs::ErrorCode::Internal,
-                    .domain = lfs::ErrorDomain::Training,
+                geosun::splat::LegacyErrorContext{
+                    .code = geosun::splat::ErrorCode::Internal,
+                    .domain = geosun::splat::ErrorDomain::Training,
                     .operation = "harvest loss readbacks during OOM recovery",
                     .source = LFS_SOURCE_SITE_CURRENT(),
                 });
-            return lfs::Status::failure(
+            return geosun::splat::Status::failure(
                 std::move(typed).error().with_suppressed(cause));
         }
 
         clearEdgeWeightCache();
         clear_thin_structure_cache();
-        lfs::core::GlobalArenaManager::instance().get_arena().full_reset();
+        geosun::splat::core::GlobalArenaManager::instance().get_arena().full_reset();
         if (auto loader = getActiveImageLoader())
             loader->reclaim_idle_decoded_frames();
-        lfs::core::Tensor::trim_memory_pool();
-        lfs::core::release_lazy_direct_storage_ahead();
+        geosun::splat::core::Tensor::trim_memory_pool();
+        geosun::splat::core::release_lazy_direct_storage_ahead();
 
         const cudaError_t final_status = synchronize();
         if (final_status != cudaSuccess) {
-            return lfs::Status::failure(cuda_recovery_error(
+            return geosun::splat::Status::failure(cuda_recovery_error(
                 final_status, "cudaDeviceSynchronize after OOM recovery reset"));
         }
         static_cast<void>(cudaGetLastError());
@@ -125,4 +125,4 @@ namespace lfs::training {
         return {};
     }
 
-} // namespace lfs::training
+} // namespace geosun::splat::training

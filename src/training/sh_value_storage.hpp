@@ -25,12 +25,12 @@
 #include <string_view>
 #include <utility>
 
-namespace lfs::training::sh_value {
+namespace geosun::splat::training::sh_value {
 
-    using lfs::core::sh_value_quant::decode_shN_f16_range_to_canonical;
-    using lfs::core::sh_value_quant::decode_shN_u16_range_to_canonical;
-    using lfs::core::sh_value_quant::decode_shN_u16_to_float4;
-    using lfs::core::sh_value_quant::encode_shN_float4_to_u16;
+    using geosun::splat::core::sh_value_quant::decode_shN_f16_range_to_canonical;
+    using geosun::splat::core::sh_value_quant::decode_shN_u16_range_to_canonical;
+    using geosun::splat::core::sh_value_quant::decode_shN_u16_to_float4;
+    using geosun::splat::core::sh_value_quant::encode_shN_float4_to_u16;
 
     /// If quant is enabled and shN is still fp32, convert to Float16 u16 + bounds.
     /// No-op when already quantized or flag off. Returns true if converted.
@@ -124,4 +124,4 @@ namespace lfs::training::sh_value {
         std::string_view site_;
     };
 
-} // namespace lfs::training::sh_value
+} // namespace geosun::splat::training::sh_value

@@ -14,7 +14,7 @@
 #include <memory>
 #include <system_error>
 
-namespace lfs::io {
+namespace geosun::splat::io {
 
     namespace {
         // Implementation class that hides all internal details
@@ -28,7 +28,7 @@ namespace lfs::io {
                 const std::filesystem::path& path,
                 const LoadOptions& options) override {
 
-                LOG_DEBUG("Loading from path: {}", lfs::core::path_to_utf8(path));
+                LOG_DEBUG("Loading from path: {}", geosun::splat::core::path_to_utf8(path));
                 // Just delegate to the service
                 return service_->load(path, options);
             }
@@ -36,40 +36,40 @@ namespace lfs::io {
             bool canLoad(const std::filesystem::path& path) const override {
                 // Check if any registered loader can handle this path
                 if (!safe_exists(path)) {
-                    LOG_TRACE("Path does not exist: {}", lfs::core::path_to_utf8(path));
+                    LOG_TRACE("Path does not exist: {}", geosun::splat::core::path_to_utf8(path));
                     return false;
                 }
 
                 // Check for SOG files
                 if (core::has_extension(path, ".sog")) {
-                    LOG_TRACE("SOG file detected: {}", lfs::core::path_to_utf8(path));
+                    LOG_TRACE("SOG file detected: {}", geosun::splat::core::path_to_utf8(path));
                     return true;
                 }
 
                 // Check for directory with meta.json (SOG directory format)
                 if (safe_is_directory(path) && safe_exists(path / "meta.json")) {
-                    LOG_TRACE("SOG directory detected: {}", lfs::core::path_to_utf8(path));
+                    LOG_TRACE("SOG directory detected: {}", geosun::splat::core::path_to_utf8(path));
                     return true;
                 }
 
                 // Check for meta.json file directly (SOG)
                 if (path.filename() == "meta.json") {
-                    LOG_TRACE("SOG meta.json detected: {}", lfs::core::path_to_utf8(path));
+                    LOG_TRACE("SOG meta.json detected: {}", geosun::splat::core::path_to_utf8(path));
                     return true;
                 }
 
                 // Check other file extensions
-                auto ext = lfs::core::path_to_utf8(path.extension());
+                auto ext = geosun::splat::core::path_to_utf8(path.extension());
                 std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
 
                 // Check common extensions
                 if (ext == ".ply") {
-                    LOG_TRACE("PLY file detected: {}", lfs::core::path_to_utf8(path));
+                    LOG_TRACE("PLY file detected: {}", geosun::splat::core::path_to_utf8(path));
                     return true;
                 }
 
                 if (ext == ".resume") {
-                    LOG_TRACE("Checkpoint file detected: {}", lfs::core::path_to_utf8(path));
+                    LOG_TRACE("Checkpoint file detected: {}", geosun::splat::core::path_to_utf8(path));
                     return true;
                 }
 
@@ -81,13 +81,13 @@ namespace lfs::io {
 
                     for (const auto& marker : colmap_markers) {
                         if (!find_file_in_paths(colmap_paths, marker).empty()) {
-                            LOG_TRACE("COLMAP dataset detected: {}", lfs::core::path_to_utf8(path));
+                            LOG_TRACE("COLMAP dataset detected: {}", geosun::splat::core::path_to_utf8(path));
                             return true;
                         }
                     }
                 }
 
-                LOG_TRACE("No compatible loader found for: {}", lfs::core::path_to_utf8(path));
+                LOG_TRACE("No compatible loader found for: {}", geosun::splat::core::path_to_utf8(path));
                 return false;
             }
 
@@ -112,33 +112,33 @@ namespace lfs::io {
 
     bool Loader::isDatasetPath(const std::filesystem::path& path) {
         if (!safe_exists(path)) {
-            LOG_TRACE("Path does not exist for dataset check: {}", lfs::core::path_to_utf8(path));
+            LOG_TRACE("Path does not exist for dataset check: {}", geosun::splat::core::path_to_utf8(path));
             return false;
         }
 
         if (!safe_is_directory(path)) {
-            auto ext = lfs::core::path_to_utf8(path.extension());
+            auto ext = geosun::splat::core::path_to_utf8(path.extension());
             std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
 
             // SOG files are NOT datasets - they're single splat files like PLY
             if (ext == ".sog") {
-                LOG_TRACE("SOG file detected, not a dataset: {}", lfs::core::path_to_utf8(path));
+                LOG_TRACE("SOG file detected, not a dataset: {}", geosun::splat::core::path_to_utf8(path));
                 return false;
             }
 
             // PLY files are definitely not datasets
             if (ext == ".ply") {
-                LOG_TRACE("PLY file detected, not a dataset: {}", lfs::core::path_to_utf8(path));
+                LOG_TRACE("PLY file detected, not a dataset: {}", geosun::splat::core::path_to_utf8(path));
                 return false;
             }
 
             // Checkpoint files are not datasets
             if (ext == ".resume") {
-                LOG_TRACE("Checkpoint file detected, not a dataset: {}", lfs::core::path_to_utf8(path));
+                LOG_TRACE("Checkpoint file detected, not a dataset: {}", geosun::splat::core::path_to_utf8(path));
                 return false;
             }
 
-            LOG_TRACE("Non-dataset file detected: {}", lfs::core::path_to_utf8(path));
+            LOG_TRACE("Non-dataset file detected: {}", geosun::splat::core::path_to_utf8(path));
             return false;
         }
 
@@ -154,7 +154,7 @@ namespace lfs::io {
                                  safe_exists(path / "sh0.webp");
 
             if (has_sog_files) {
-                LOG_TRACE("SOG directory detected, not a dataset: {}", lfs::core::path_to_utf8(path));
+                LOG_TRACE("SOG directory detected, not a dataset: {}", geosun::splat::core::path_to_utf8(path));
                 return false; // SOG directories are treated as single splat files
             }
         }
@@ -166,12 +166,12 @@ namespace lfs::io {
 
         for (const auto& marker : colmap_markers) {
             if (!find_file_in_paths(colmap_paths, marker).empty()) {
-                LOG_TRACE("COLMAP dataset detected at: {}", lfs::core::path_to_utf8(path));
+                LOG_TRACE("COLMAP dataset detected at: {}", geosun::splat::core::path_to_utf8(path));
                 return true;
             }
         }
 
-        LOG_TRACE("No dataset markers found in directory: {}", lfs::core::path_to_utf8(path));
+        LOG_TRACE("No dataset markers found in directory: {}", geosun::splat::core::path_to_utf8(path));
         return false;
     }
 
@@ -223,4 +223,4 @@ namespace lfs::io {
         return DatasetType::Unknown;
     }
 
-} // namespace lfs::io
+} // namespace geosun::splat::io

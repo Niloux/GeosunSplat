@@ -6,7 +6,7 @@
 #include <cuda_runtime.h>
 #include <limits>
 
-namespace lfs::core {
+namespace geosun::splat::core {
 
     // Start values for max/min reductions. numeric_limits<T>::infinity() is zero
     // for integer types, so those start from their extreme values instead.
@@ -28,4 +28,4 @@ namespace lfs::core {
             return std::numeric_limits<T>::max();
     }
 
-} // namespace lfs::core
+} // namespace geosun::splat::core

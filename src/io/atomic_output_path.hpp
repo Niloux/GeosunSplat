@@ -18,7 +18,7 @@
 #include <unistd.h>
 #endif
 
-namespace lfs::io {
+namespace geosun::splat::io {
 
     enum class AtomicOutputTempName {
         AppendSuffix,
@@ -72,4 +72,4 @@ namespace lfs::io {
         return make_atomic_temp_output_path_for_suffix(output_path, unique_suffix, name_style);
     }
 
-} // namespace lfs::io
+} // namespace geosun::splat::io

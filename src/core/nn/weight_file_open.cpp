@@ -11,16 +11,16 @@
 #include <mutex>
 #include <utility>
 
-namespace lfs::core::nn {
+namespace geosun::splat::core::nn {
     namespace {
 
         constexpr std::uint32_t kMagic = 0x3157464c; // "LFW1" little-endian
         constexpr std::uint64_t kAlign = 64;
 
-        lfs::Error io_error(const lfs::ErrorCode code, std::string detail) {
-            return lfs::make_error({
+        geosun::splat::Error io_error(const geosun::splat::ErrorCode code, std::string detail) {
+            return geosun::splat::make_error({
                 .code = code,
-                .domain = lfs::ErrorDomain::IO,
+                .domain = geosun::splat::ErrorDomain::IO,
                 .user_message = "Failed to read a Geosun Splat weight file",
                 .detail = std::move(detail),
                 .detection = LFS_SOURCE_SITE_CURRENT(),
@@ -81,29 +81,29 @@ namespace lfs::core::nn {
         return operation;
     }
 
-    lfs::Result<WeightFile> WeightFile::open(const std::filesystem::path& path) {
+    geosun::splat::Result<WeightFile> WeightFile::open(const std::filesystem::path& path) {
         WeightFile file;
         if (!file.mapped_.open(path, MappedFile::Advice::Random)) {
-            return io_error(lfs::ErrorCode::NotFound,
-                            std::format("could not map {}", lfs::core::path_to_utf8(path)));
+            return io_error(geosun::splat::ErrorCode::NotFound,
+                            std::format("could not map {}", geosun::splat::core::path_to_utf8(path)));
         }
         if (file.mapped_.size() < 8) {
-            return io_error(lfs::ErrorCode::DataLoss, "file is shorter than the LFW1 header");
+            return io_error(geosun::splat::ErrorCode::DataLoss, "file is shorter than the LFW1 header");
         }
         const std::uint8_t* data = file.mapped_.data();
         if (read_u32_le(data) != kMagic) {
-            return io_error(lfs::ErrorCode::DataLoss, "magic is not LFW1");
+            return io_error(geosun::splat::ErrorCode::DataLoss, "magic is not LFW1");
         }
         const std::uint32_t header_len = read_u32_le(data + 4);
         if (static_cast<std::uint64_t>(8) + header_len > file.mapped_.size()) {
-            return io_error(lfs::ErrorCode::DataLoss, "JSON header overruns the file");
+            return io_error(geosun::splat::ErrorCode::DataLoss, "JSON header overruns the file");
         }
         try {
             file.header_ = nlohmann::json::parse(data + 8, data + 8 + header_len);
         } catch (const std::exception& ex) {
-            return lfs::make_error({
-                .code = lfs::ErrorCode::DataLoss,
-                .domain = lfs::ErrorDomain::IO,
+            return geosun::splat::make_error({
+                .code = geosun::splat::ErrorCode::DataLoss,
+                .domain = geosun::splat::ErrorDomain::IO,
                 .user_message = "Failed to read a Geosun Splat weight file",
                 .detail = std::format("JSON header parse failed: {}", ex.what()),
                 .detection = LFS_SOURCE_SITE_CURRENT(),
@@ -111,24 +111,24 @@ namespace lfs::core::nn {
         }
         if (!file.header_.is_object() || !file.header_.contains("tensors") ||
             !file.header_["tensors"].is_object()) {
-            return io_error(lfs::ErrorCode::DataLoss, "header is missing a tensors object");
+            return io_error(geosun::splat::ErrorCode::DataLoss, "header is missing a tensors object");
         }
         file.meta_ = file.header_.value("meta", nlohmann::json::object());
         file.payload_offset_ = align_up(8 + static_cast<std::uint64_t>(header_len), kAlign);
         if (file.payload_offset_ > file.mapped_.size()) {
-            return io_error(lfs::ErrorCode::DataLoss, "payload offset overruns the file");
+            return io_error(geosun::splat::ErrorCode::DataLoss, "payload offset overruns the file");
         }
 
         for (auto it = file.header_["tensors"].begin(); it != file.header_["tensors"].end(); ++it) {
             const auto& entry = it.value();
             if (!entry.is_object() || !entry.contains("dtype") || !entry.contains("shape") ||
                 !entry.contains("offset") || !entry.contains("length")) {
-                return io_error(lfs::ErrorCode::DataLoss,
+                return io_error(geosun::splat::ErrorCode::DataLoss,
                                 std::format("tensor {} is missing required fields", it.key()));
             }
             const auto dtype_name = entry["dtype"].get<std::string>();
             if (!known_dtype_name(dtype_name)) {
-                return io_error(lfs::ErrorCode::Unsupported,
+                return io_error(geosun::splat::ErrorCode::Unsupported,
                                 std::format("tensor {} has unknown dtype {}", it.key(), dtype_name));
             }
             TensorInfo info;
@@ -142,18 +142,18 @@ namespace lfs::core::nn {
             info.offset = entry["offset"].get<std::uint64_t>();
             info.length = entry["length"].get<std::uint64_t>();
             if (info.offset % kAlign != 0) {
-                return io_error(lfs::ErrorCode::DataLoss,
+                return io_error(geosun::splat::ErrorCode::DataLoss,
                                 std::format("tensor {} offset is not 64-byte aligned", info.name));
             }
             const std::uint64_t begin = file.payload_offset_ + info.offset;
             const std::uint64_t end = begin + info.length;
             if (end > file.mapped_.size()) {
-                return io_error(lfs::ErrorCode::DataLoss,
+                return io_error(geosun::splat::ErrorCode::DataLoss,
                                 std::format("tensor {} blob overruns the file", info.name));
             }
             const std::uint64_t expected = info.shape.elements() * dtype_size(info.dtype);
             if (info.length != expected) {
-                return io_error(lfs::ErrorCode::DataLoss,
+                return io_error(geosun::splat::ErrorCode::DataLoss,
                                 std::format("tensor {} length {} does not match shape ({} bytes)",
                                             info.name, info.length, expected));
             }
@@ -162,4 +162,4 @@ namespace lfs::core::nn {
         return file;
     }
 
-} // namespace lfs::core::nn
+} // namespace geosun::splat::core::nn

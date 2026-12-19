@@ -15,7 +15,7 @@
 #include <string_view>
 #include <unordered_map>
 
-namespace lfs::training {
+namespace geosun::splat::training {
 
     // GeosunPre writes rolling_shutter.json beside the COLMAP model when its shutter
     // correction is accepted: the photos are the original rolling-shutter files and the
@@ -64,4 +64,4 @@ namespace lfs::training {
         const std::array<float, 3>& translation,
         int full_extent, int offset, int extent);
 
-} // namespace lfs::training
+} // namespace geosun::splat::training

@@ -11,11 +11,11 @@
 #include <unordered_map>
 #include <vector>
 
-namespace lfs::training {
+namespace geosun::splat::training {
     struct HoldoutAppearanceFrame {
-        const lfs::core::Camera* camera;
+        const geosun::splat::core::Camera* camera;
         bool training;
-        lfs::core::PhotoExif exif{};
+        geosun::splat::core::PhotoExif exif{};
     };
 
     struct HoldoutAppearanceSelection {
@@ -110,7 +110,7 @@ namespace lfs::training {
     };
 
     inline std::optional<HoldoutAppearanceSelection> select_holdout_appearance(
-        const std::vector<HoldoutAppearanceFrame>& capture, const lfs::core::Camera& query) {
+        const std::vector<HoldoutAppearanceFrame>& capture, const geosun::splat::core::Camera& query) {
         return HoldoutAppearanceIndex(capture).lookup(query.uid());
     }
 
@@ -143,4 +143,4 @@ namespace lfs::training {
             return std::clamp(covariance * covariance / (exif_variance * learned_variance), 0., 1.);
         }
     };
-} // namespace lfs::training
+} // namespace geosun::splat::training

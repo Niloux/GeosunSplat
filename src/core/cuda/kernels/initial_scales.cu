@@ -14,7 +14,7 @@
 #include <limits>
 #include <nvtx3/nvToolsExt.h>
 
-namespace lfs::core::cuda {
+namespace geosun::splat::core::cuda {
 
     namespace {
 
@@ -334,4 +334,4 @@ namespace lfs::core::cuda {
         nvtxRangePop();
     }
 
-} // namespace lfs::core::cuda
+} // namespace geosun::splat::core::cuda

@@ -10,11 +10,11 @@
 #include <functional>
 #include <vector>
 
-namespace lfs::core {
+namespace geosun::splat::core {
     class Camera;
 }
 
-namespace lfs::preprocessing {
+namespace geosun::splat::preprocessing {
 
     // A lens as the rasterizer models it, at width x height pixels.
     struct LensCamera {
@@ -76,4 +76,4 @@ namespace lfs::preprocessing {
                                                   int face_size,
                                                   const LensFaceInference& infer);
 
-} // namespace lfs::preprocessing
+} // namespace geosun::splat::preprocessing

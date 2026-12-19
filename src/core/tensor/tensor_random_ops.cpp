@@ -18,7 +18,7 @@
                            std::to_string(static_cast<int>(error)));         \
     } while (0)
 
-namespace lfs::core {
+namespace geosun::splat::core {
 
     // ============= RandomGenerator Implementation =============
 
@@ -220,4 +220,4 @@ namespace lfs::core {
 
 #undef CHECK_CURAND
 
-} // namespace lfs::core
+} // namespace geosun::splat::core

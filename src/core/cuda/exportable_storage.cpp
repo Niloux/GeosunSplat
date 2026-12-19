@@ -31,7 +31,7 @@
 #include <unistd.h>
 #endif
 
-namespace lfs::core {
+namespace geosun::splat::core {
 
     namespace {
 
@@ -591,4 +591,4 @@ namespace lfs::core {
         return true;
     }
 
-} // namespace lfs::core
+} // namespace geosun::splat::core

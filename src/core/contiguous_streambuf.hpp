@@ -11,7 +11,7 @@
 #include <span>
 #include <streambuf>
 
-namespace lfs::core {
+namespace geosun::splat::core {
 
     // Memory-backed input streambuf that can expose unread bytes without a copy.
     // Tensor deserialize uses this to cudaMemcpyAsync from a visit_materialized
@@ -24,4 +24,4 @@ namespace lfs::core {
         remaining_bytes() const noexcept = 0;
     };
 
-} // namespace lfs::core
+} // namespace geosun::splat::core

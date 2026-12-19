@@ -14,11 +14,11 @@
 #include <format>
 #include <fstream>
 
-namespace lfs::io {
+namespace geosun::splat::io {
 
-    using lfs::core::Device;
-    using lfs::core::SplatData;
-    using lfs::core::Tensor;
+    using geosun::splat::core::Device;
+    using geosun::splat::core::SplatData;
+    using geosun::splat::core::Tensor;
 
     Result<LoadResult> CheckpointLoader::load(
         const std::filesystem::path& path,
@@ -32,19 +32,19 @@ namespace lfs::io {
         }
 
         // Validate file exists
-        if (!lfs::core::native_fs::exists(path)) {
+        if (!geosun::splat::core::native_fs::exists(path)) {
             return make_error(ErrorCode::PATH_NOT_FOUND,
                               "Checkpoint file does not exist", path);
         }
 
-        if (!lfs::core::native_fs::is_regular_file(path)) {
+        if (!geosun::splat::core::native_fs::is_regular_file(path)) {
             return make_error(ErrorCode::NOT_A_FILE,
                               "Path is not a regular file", path);
         }
 
         // Validation only mode
         if (options.validate_only) {
-            LOG_DEBUG("Validation only mode for checkpoint: {}", lfs::core::path_to_utf8(path));
+            LOG_DEBUG("Validation only mode for checkpoint: {}", geosun::splat::core::path_to_utf8(path));
 
             auto header_result = loadHeader(path);
             if (!header_result) {
@@ -72,8 +72,8 @@ namespace lfs::io {
             options.progress(50.0f, "Parsing checkpoint data...");
         }
 
-        LOG_INFO("Loading checkpoint file: {}", lfs::core::path_to_utf8(path));
-        auto splat_result = lfs::core::load_checkpoint_splat_data(path, options.splat_tensor_allocator);
+        LOG_INFO("Loading checkpoint file: {}", geosun::splat::core::path_to_utf8(path));
+        auto splat_result = geosun::splat::core::load_checkpoint_splat_data(path, options.splat_tensor_allocator);
         if (!splat_result) {
             return make_error(ErrorCode::CORRUPTED_DATA,
                               std::format("Failed to load checkpoint: {}", splat_result.error()), path);
@@ -108,11 +108,11 @@ namespace lfs::io {
     }
 
     bool CheckpointLoader::canLoad(const std::filesystem::path& path) const {
-        if (!lfs::core::native_fs::exists(path) || lfs::core::native_fs::is_directory(path)) {
+        if (!geosun::splat::core::native_fs::exists(path) || geosun::splat::core::native_fs::is_directory(path)) {
             return false;
         }
 
-        auto ext = lfs::core::path_to_utf8(path.extension());
+        auto ext = geosun::splat::core::path_to_utf8(path.extension());
         std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
 
         if (ext != ".resume") {
@@ -121,7 +121,7 @@ namespace lfs::io {
 
         // Verify magic number
         std::ifstream file;
-        if (!lfs::core::open_file_for_read(path, std::ios::binary, file)) {
+        if (!geosun::splat::core::open_file_for_read(path, std::ios::binary, file)) {
             return false;
         }
 
@@ -130,7 +130,7 @@ namespace lfs::io {
         if (!file) {
             return false;
         }
-        return magic == lfs::core::CHECKPOINT_MAGIC;
+        return magic == geosun::splat::core::CHECKPOINT_MAGIC;
     }
 
     std::string CheckpointLoader::name() const {
@@ -145,9 +145,9 @@ namespace lfs::io {
         return 15; // Higher priority than PLY since it contains more info
     }
 
-    std::expected<lfs::core::CheckpointHeader, std::string> CheckpointLoader::loadHeader(
+    std::expected<geosun::splat::core::CheckpointHeader, std::string> CheckpointLoader::loadHeader(
         const std::filesystem::path& path) {
-        return lfs::core::load_checkpoint_header(path);
+        return geosun::splat::core::load_checkpoint_header(path);
     }
 
     std::expected<int, std::string> CheckpointLoader::getIteration(
@@ -159,4 +159,4 @@ namespace lfs::io {
         return header->iteration;
     }
 
-} // namespace lfs::io
+} // namespace geosun::splat::io

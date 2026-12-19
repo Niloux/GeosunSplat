@@ -13,7 +13,7 @@
 #include <string>
 #include <string_view>
 
-namespace lfs::core {
+namespace geosun::splat::core {
 
     constexpr uint32_t CHECKPOINT_MAGIC = 0x4C464B50; // "LFKP"
     constexpr uint32_t CHECKPOINT_MIN_SUPPORTED_VERSION = 1;
@@ -93,4 +93,4 @@ namespace lfs::core {
         std::string_view json_text,
         param::TrainingParameters base_params = {});
 
-} // namespace lfs::core
+} // namespace geosun::splat::core

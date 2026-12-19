@@ -23,7 +23,7 @@
 #include <stdexcept>
 #include <thread>
 
-namespace lfs::core {
+namespace geosun::splat::core {
     namespace {
 
         struct BreadcrumbSlot {
@@ -353,7 +353,7 @@ namespace lfs::core {
         void ensure_cuda_failure_report_provider_registered() {
             std::call_once(g_failure_report_provider_once, [] {
                 register_failure_report_section_provider(
-                    lfs::to_string(ErrorDomain::CUDA), append_cuda_failure_report_sections);
+                    geosun::splat::to_string(ErrorDomain::CUDA), append_cuda_failure_report_sections);
             });
         }
 
@@ -408,7 +408,7 @@ namespace lfs::core {
                 const std::string detail_sections = format_cuda_detail_sections(
                     state, post_sync_error, post_peek_error);
                 emit_failure_report(FailureReport{
-                    .family = lfs::to_string(ErrorDomain::CUDA),
+                    .family = geosun::splat::to_string(ErrorDomain::CUDA),
                     .error = error,
                     .expression = expression,
                     .message = message,
@@ -918,4 +918,4 @@ namespace lfs::core {
         }
     }
 
-} // namespace lfs::core
+} // namespace geosun::splat::core

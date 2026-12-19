@@ -11,7 +11,7 @@
 #include <algorithm>
 #include <cstddef>
 
-namespace lfs::training::kernels {
+namespace geosun::splat::training::kernels {
     namespace {
 
         constexpr int kThreadsPerBlock = 256;
@@ -97,4 +97,4 @@ namespace lfs::training::kernels {
         LFS_CUDA_LAUNCH_CHECK(stream, "training.corner_wedge_weight");
     }
 
-} // namespace lfs::training::kernels
+} // namespace geosun::splat::training::kernels

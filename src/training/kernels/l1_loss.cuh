@@ -7,7 +7,7 @@
 #include <cstdint>
 #include <cuda_runtime.h>
 
-namespace lfs::training::kernels {
+namespace geosun::splat::training::kernels {
 
     /**
      * @brief Fused L1 loss computation with gradient
@@ -42,4 +42,4 @@ namespace lfs::training::kernels {
         size_t N,
         cudaStream_t stream = nullptr);
 
-} // namespace lfs::training::kernels
+} // namespace geosun::splat::training::kernels

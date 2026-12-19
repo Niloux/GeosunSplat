@@ -14,7 +14,7 @@
 #include <cfloat>
 #include <cuda_runtime.h>
 
-namespace lfs::core::tensor_ops {
+namespace geosun::splat::core::tensor_ops {
 
     // Functors for templated reductions
     struct identity_op {
@@ -470,4 +470,4 @@ namespace lfs::core::tensor_ops {
         LFS_CUDA_CHECK(cudaFreeAsync(partials, stream));
     }
 
-} // namespace lfs::core::tensor_ops
+} // namespace geosun::splat::core::tensor_ops

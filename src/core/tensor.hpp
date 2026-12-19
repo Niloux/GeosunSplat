@@ -20,7 +20,7 @@
  * @section quick_start Quick Start
  * @code
  * #include <core/tensor.hpp>
- * using namespace lfs::core;
+ * using namespace geosun::splat::core;
  *
  * // Create tensors
  * auto a = Tensor::randn({1000, 3}, Device::CUDA);
@@ -49,11 +49,11 @@
  * - Views share underlying storage
  *
  * @section namespace Namespace
- * All types are in `lfs::core`. For convenience:
+ * All types are in `geosun::splat::core`. For convenience:
  * @code
- * using namespace lfs::core;
+ * using namespace geosun::splat::core;
  * // or
- * using lfs::core::Tensor;
+ * using geosun::splat::core::Tensor;
  * @endcode
  */
 

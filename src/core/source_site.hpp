@@ -7,7 +7,7 @@
 #include <source_location>
 #endif
 
-namespace lfs::core {
+namespace geosun::splat::core {
 
     // CUDA-safe caller metadata. This type has one scalar-only definition in
     // every translation unit; only the caller-capture expression is guarded.
@@ -39,21 +39,21 @@ namespace lfs::core {
     }
 #endif
 
-} // namespace lfs::core
+} // namespace geosun::splat::core
 
 // std::source_location remains the exact host capture mechanism. nvcc never
 // parses that branch and receives only scalar built-ins at the call site.
 #if defined(GSPLAT_DELIVERY_MODE)
-#define LFS_SOURCE_SITE_CURRENT() ::lfs::core::SourceSite("", 0, "")
+#define LFS_SOURCE_SITE_CURRENT() ::geosun::splat::core::SourceSite("", 0, "")
 #elif defined(__CUDACC__)
 #if defined(_MSC_VER)
 #define LFS_SOURCE_SITE_CURRENT() \
-    ::lfs::core::SourceSite(__builtin_FILE(), __builtin_LINE(), __builtin_FUNCSIG())
+    ::geosun::splat::core::SourceSite(__builtin_FILE(), __builtin_LINE(), __builtin_FUNCSIG())
 #else
 #define LFS_SOURCE_SITE_CURRENT() \
-    ::lfs::core::SourceSite(__builtin_FILE(), __builtin_LINE(), __builtin_FUNCTION())
+    ::geosun::splat::core::SourceSite(__builtin_FILE(), __builtin_LINE(), __builtin_FUNCTION())
 #endif
 #else
 #define LFS_SOURCE_SITE_CURRENT() \
-    ::lfs::core::source_site_from_location(std::source_location::current())
+    ::geosun::splat::core::source_site_from_location(std::source_location::current())
 #endif

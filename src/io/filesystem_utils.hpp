@@ -23,7 +23,7 @@
 #include <unordered_set>
 #include <vector>
 
-namespace lfs::io {
+namespace geosun::splat::io {
 
     inline constexpr std::array<std::string_view, 2> TRANSFORMS_DATASET_MARKERS = {
         "transforms.json", "transforms_train.json"};
@@ -47,7 +47,7 @@ namespace lfs::io {
         }
 
         inline std::string normalize_lookup_key(const std::filesystem::path& value) {
-            return normalize_lookup_key(lfs::core::path_to_utf8(value.lexically_normal()));
+            return normalize_lookup_key(geosun::splat::core::path_to_utf8(value.lexically_normal()));
         }
 
         inline std::string raw_lookup_key(const std::filesystem::path& value) {
@@ -153,17 +153,17 @@ namespace lfs::io {
     // Safe filesystem operations that don't throw
     inline bool safe_exists(const std::filesystem::path& path) {
         std::error_code ec;
-        return lfs::core::native_fs::exists(path, ec);
+        return geosun::splat::core::native_fs::exists(path, ec);
     }
 
     inline bool safe_is_directory(const std::filesystem::path& path) {
         std::error_code ec;
-        return lfs::core::native_fs::is_directory(path, ec);
+        return geosun::splat::core::native_fs::is_directory(path, ec);
     }
 
     inline bool safe_is_regular_file(const std::filesystem::path& path) {
         std::error_code ec;
-        return lfs::core::native_fs::is_regular_file(path, ec);
+        return geosun::splat::core::native_fs::is_regular_file(path, ec);
     }
 
     struct OpfProjectLookup {
@@ -185,13 +185,13 @@ namespace lfs::io {
                 return result;
 
             std::error_code ec;
-            for (std::filesystem::directory_iterator it(lfs::core::native_fs::traversal_path(dir), ec), end;
+            for (std::filesystem::directory_iterator it(geosun::splat::core::native_fs::traversal_path(dir), ec), end;
                  !ec && it != end; it.increment(ec)) {
                 std::error_code file_ec;
                 if (!it->is_regular_file(file_ec) || file_ec)
                     continue;
-                const auto entry = lfs::core::native_fs::entry_path(dir, it->path());
-                const auto filename = lfs::core::path_to_utf8(entry.filename());
+                const auto entry = geosun::splat::core::native_fs::entry_path(dir, it->path());
+                const auto filename = geosun::splat::core::path_to_utf8(entry.filename());
                 if (filename.starts_with("._"))
                     continue;
                 if (has_opf_extension(entry)) {
@@ -226,14 +226,14 @@ namespace lfs::io {
         std::string target_lower = detail::normalize_lookup_key(target);
 
         std::error_code ec;
-        for (std::filesystem::directory_iterator it(lfs::core::native_fs::traversal_path(dir), ec), end; !ec && it != end; it.increment(ec)) {
+        for (std::filesystem::directory_iterator it(geosun::splat::core::native_fs::traversal_path(dir), ec), end; !ec && it != end; it.increment(ec)) {
             std::error_code file_ec;
             if (!it->is_regular_file(file_ec) || file_ec)
                 continue;
 
             std::string name = detail::normalize_lookup_key(it->path().filename());
             if (name == target_lower) {
-                return lfs::core::native_fs::entry_path(dir, it->path());
+                return geosun::splat::core::native_fs::entry_path(dir, it->path());
             }
         }
         return {};
@@ -284,8 +284,8 @@ namespace lfs::io {
 
             std::error_code ec;
             size_t scanned_entries = 0;
-            const auto traversal_root = lfs::core::native_fs::traversal_path(root_path);
-            for (std::filesystem::recursive_directory_iterator it(lfs::core::native_fs::traversal_path(traversal_root),
+            const auto traversal_root = geosun::splat::core::native_fs::traversal_path(root_path);
+            for (std::filesystem::recursive_directory_iterator it(geosun::splat::core::native_fs::traversal_path(traversal_root),
                                                                   std::filesystem::directory_options::skip_permission_denied,
                                                                   ec),
                  end;
@@ -333,7 +333,7 @@ namespace lfs::io {
                 }
 
                 if (const std::string digit_key =
-                        trailing_digit_run(lfs::core::path_to_utf8(entry.path().stem()));
+                        trailing_digit_run(geosun::splat::core::path_to_utf8(entry.path().stem()));
                     !digit_key.empty()) {
                     if (auto [it_digits, inserted] =
                             digit_entries_.emplace(digit_key, file);
@@ -444,7 +444,7 @@ namespace lfs::io {
         static const std::vector<std::string> image_extensions = {
             ".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff"};
 
-        std::string ext = lfs::core::path_to_utf8(path.extension());
+        std::string ext = geosun::splat::core::path_to_utf8(path.extension());
         detail::ascii_lower_inplace(ext);
 
         return std::find(image_extensions.begin(), image_extensions.end(), ext) != image_extensions.end();
@@ -567,7 +567,7 @@ namespace lfs::io {
             // Masks may mirror only the subfolders below the image root, as masks/green/a.png for photos/green/a.jpg:
             // after the full path, it loses one leading folder at a time while a folder is left to tell cameras with
             // equal file names apart.
-            for (auto img_path = lfs::core::utf8_to_path(image_name);;) {
+            for (auto img_path = geosun::splat::core::utf8_to_path(image_name);;) {
                 append_variants(img_path);
                 if (std::distance(img_path.begin(), img_path.end()) <= 2)
                     break;
@@ -644,7 +644,7 @@ namespace lfs::io {
                 // not apply (e.g. several sidecar kinds per frame), so it degrades
                 // to "no match" instead of failing the dataset.
                 const std::string digit_key = RecursiveFileCache::trailing_digit_run(
-                    lfs::core::path_to_utf8(lfs::core::utf8_to_path(image_name).stem()));
+                    geosun::splat::core::path_to_utf8(geosun::splat::core::utf8_to_path(image_name).stem()));
                 for (const auto& dir_index : dir_indices_) {
                     if (auto result = dir_index.lookup_by_digit_suffix(digit_key); result.found()) {
                         return result;
@@ -659,7 +659,7 @@ namespace lfs::io {
             return {};
         }
         std::vector<std::filesystem::path> build_lookup_keys(const std::string& image_name) const {
-            const std::filesystem::path img_path = lfs::core::utf8_to_path(image_name);
+            const std::filesystem::path img_path = geosun::splat::core::utf8_to_path(image_name);
             const std::filesystem::path stem_path = img_path.parent_path() / img_path.stem();
 
             std::vector<std::filesystem::path> keys;
@@ -720,7 +720,7 @@ namespace lfs::io {
     [[nodiscard]] inline std::filesystem::path normalize_dir_path(const std::filesystem::path& path) {
         if (path.empty())
             return {};
-        auto normalized = lfs::core::native_fs::display_path(path).lexically_normal();
+        auto normalized = geosun::splat::core::native_fs::display_path(path).lexically_normal();
         while (normalized.has_relative_path() &&
                (normalized.filename().empty() || normalized.filename() == ".")) {
             normalized = normalized.parent_path();
@@ -745,10 +745,10 @@ namespace lfs::io {
             if (path.empty())
                 return {};
             if (path.is_absolute())
-                return lfs::core::native_fs::display_path(path).lexically_normal();
+                return geosun::splat::core::native_fs::display_path(path).lexically_normal();
             std::error_code ec;
             const auto abs = std::filesystem::absolute(path, ec);
-            return lfs::core::native_fs::display_path(ec ? path : abs).lexically_normal();
+            return geosun::splat::core::native_fs::display_path(ec ? path : abs).lexically_normal();
         }
 
         [[nodiscard]] inline std::filesystem::path strictly_relative_to(
@@ -772,10 +772,10 @@ namespace lfs::io {
             std::filesystem::path external("_external");
             if (norm_image.has_root_name()) {
                 std::string component;
-                for (const char ch : lfs::core::path_to_generic_utf8(norm_image.root_name())) {
+                for (const char ch : geosun::splat::core::path_to_generic_utf8(norm_image.root_name())) {
                     if (ch == '/' || ch == '\\') {
                         if (!component.empty()) {
-                            external /= lfs::core::utf8_to_path(component);
+                            external /= geosun::splat::core::utf8_to_path(component);
                             component.clear();
                         }
                     } else if (ch != ':' && ch != '?' && ch != '*') {
@@ -783,7 +783,7 @@ namespace lfs::io {
                     }
                 }
                 if (!component.empty())
-                    external /= lfs::core::utf8_to_path(component);
+                    external /= geosun::splat::core::utf8_to_path(component);
             }
             if (norm_image.has_relative_path())
                 external /= norm_image.relative_path();
@@ -842,7 +842,7 @@ namespace lfs::io {
             auto relative = sidecar_relative_path_normalized(
                 image_path, norm_dataset_root, norm_images_dir);
             if (!relative.empty()) {
-                if (auto result = cache.lookup_exact(lfs::core::path_to_utf8(relative)); result.found())
+                if (auto result = cache.lookup_exact(geosun::splat::core::path_to_utf8(relative)); result.found())
                     return result;
 
                 static const std::filesystem::path kExternal("_external");
@@ -852,7 +852,7 @@ namespace lfs::io {
                         relative = relative.lexically_relative(*relative.begin());
                         if (relative.empty())
                             break;
-                        if (auto result = cache.lookup_exact(lfs::core::path_to_utf8(relative)); result.found())
+                        if (auto result = cache.lookup_exact(geosun::splat::core::path_to_utf8(relative)); result.found())
                             return result;
                     }
                 }
@@ -915,18 +915,18 @@ namespace lfs::io {
 
         const auto norm_image = detail::normalize_absolute_file_path(image_path);
         if (auto rel = detail::strictly_relative_to(norm_image, norm_images_dir); !rel.empty())
-            return lfs::core::path_to_utf8(rel);
+            return geosun::splat::core::path_to_utf8(rel);
 
         auto relative = detail::strictly_relative_to(norm_image, norm_dataset_root);
         if (relative.empty()) {
             return !image_name.empty()
                        ? image_name
-                       : lfs::core::path_to_utf8(image_path.filename());
+                       : geosun::splat::core::path_to_utf8(image_path.filename());
         }
         if (detail::normalize_lookup_key(*relative.begin()) == "images") {
             relative = relative.lexically_relative(*relative.begin());
         }
-        return lfs::core::path_to_utf8(relative);
+        return geosun::splat::core::path_to_utf8(relative);
     }
 
     [[nodiscard]] inline FileLookupResult lookup_dataset_mask_normalized(
@@ -945,7 +945,7 @@ namespace lfs::io {
         }
 
         std::error_code ec;
-        if (lfs::core::native_fs::equivalent(lhs, rhs, ec)) {
+        if (geosun::splat::core::native_fs::equivalent(lhs, rhs, ec)) {
             return true;
         }
         if (ec) {
@@ -964,7 +964,7 @@ namespace lfs::io {
         std::error_code ec;
 
         if (recursive) {
-            for (std::filesystem::recursive_directory_iterator it(lfs::core::native_fs::traversal_path(root_path),
+            for (std::filesystem::recursive_directory_iterator it(geosun::splat::core::native_fs::traversal_path(root_path),
                                                                   std::filesystem::directory_options::skip_permission_denied,
                                                                   ec),
                  end;
@@ -980,7 +980,7 @@ namespace lfs::io {
             return count;
         }
 
-        for (std::filesystem::directory_iterator it(lfs::core::native_fs::traversal_path(root_path), ec), end; !ec && it != end; it.increment(ec)) {
+        for (std::filesystem::directory_iterator it(geosun::splat::core::native_fs::traversal_path(root_path), ec), end; !ec && it != end; it.increment(ec)) {
             std::error_code file_ec;
             if (!it->is_regular_file(file_ec) || file_ec)
                 continue;
@@ -1089,4 +1089,4 @@ namespace lfs::io {
         return info;
     }
 
-} // namespace lfs::io
+} // namespace geosun::splat::io

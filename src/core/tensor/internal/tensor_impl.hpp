@@ -44,7 +44,7 @@
 #include "core/export.hpp"
 #include <cuda_fp16.h>
 
-namespace lfs::core {
+namespace geosun::splat::core {
 
     struct LazyExprState;
     inline void pin_operands(std::initializer_list<const Tensor*> tensors);
@@ -491,12 +491,12 @@ namespace lfs::core {
         std::weak_ptr<LazyDeviceStorage> lazy_storage;
     };
 
-} // namespace lfs::core
+} // namespace geosun::splat::core
 
 // Include expression template declarations (forward declarations only)
 #include "tensor_expr.hpp"
 
-namespace lfs::core {
+namespace geosun::splat::core {
 
     class LFS_CORE_API Tensor {
     private:
@@ -2095,7 +2095,7 @@ namespace lfs::core {
     Tensor name() const {                                                                                          \
         validate_unary_op();                                                                                       \
         LFS_ASSERT_MSG(dtype_ == DataType::Float32 || dtype_ == DataType::Int32,                                   \
-                       ::lfs::core::detail::format_cuda_safe("{} requires Float32 or Int32 input "                 \
+                       ::geosun::splat::core::detail::format_cuda_safe("{} requires Float32 or Int32 input "                 \
                                                              "(operation={}, input_dtype={}({}), input_shape={}, " \
                                                              "input_device={})",                                   \
                                                              #name, #name, dtype_name(dtype_),                     \
@@ -3417,7 +3417,7 @@ namespace lfs::core {
     // another pageable allocator.
     LFS_CORE_API void prefault_pageable_host_memory(void* data, size_t bytes);
 
-} // namespace lfs::core
+} // namespace geosun::splat::core
 
 // Include expression template implementations at the very end
 // This ensures all Tensor definitions are complete before templates are instantiated

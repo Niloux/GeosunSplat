@@ -22,7 +22,7 @@
 #include <utility>
 #include <vector>
 
-namespace lfs::training {
+namespace geosun::splat::training {
 
     namespace {
         constexpr uint32_t CHECKPOINT_MAGIC = 0x4C465050; // "LFPP"
@@ -167,7 +167,7 @@ namespace lfs::training {
             static_assert(offsetof(LegacyConfigV2, crf_channel) == 76);
 
             LegacyConfigV2 legacy{};
-            lfs::core::serialization_detail::read_exact(
+            geosun::splat::core::serialization_detail::read_exact(
                 is, &legacy, sizeof(legacy), "legacy PPISP configuration");
             return {
                 .lr = legacy.lr,
@@ -200,15 +200,15 @@ namespace lfs::training {
             const uint32_t max_size,
             const std::string_view name) {
             uint32_t size = 0;
-            lfs::core::serialization_detail::read_exact(is, &size, sizeof(size), name);
+            geosun::splat::core::serialization_detail::read_exact(is, &size, sizeof(size), name);
             if (size > max_size)
                 throw std::runtime_error("Invalid PPISP checkpoint: map exceeds entry budget");
             std::unordered_map<int, int> result;
             result.reserve(size);
             for (uint32_t i = 0; i < size; ++i) {
                 int key = 0, value = 0;
-                lfs::core::serialization_detail::read_exact(is, &key, sizeof(key), name);
-                lfs::core::serialization_detail::read_exact(is, &value, sizeof(value), name);
+                geosun::splat::core::serialization_detail::read_exact(is, &key, sizeof(key), name);
+                geosun::splat::core::serialization_detail::read_exact(is, &value, sizeof(value), name);
                 if (!result.emplace(key, value).second)
                     throw std::runtime_error("Invalid PPISP checkpoint: duplicate map key");
             }
@@ -340,8 +340,8 @@ namespace lfs::training {
             }
         }
 
-        exif_ev_centered_ = lfs::core::Tensor::from_vector(centered, {static_cast<size_t>(num_frames_)}, lfs::core::Device::CUDA);
-        exif_ev_valid_ = lfs::core::Tensor::from_vector(valid, {static_cast<size_t>(num_frames_)}, lfs::core::Device::CUDA);
+        exif_ev_centered_ = geosun::splat::core::Tensor::from_vector(centered, {static_cast<size_t>(num_frames_)}, geosun::splat::core::Device::CUDA);
+        exif_ev_valid_ = geosun::splat::core::Tensor::from_vector(valid, {static_cast<size_t>(num_frames_)}, geosun::splat::core::Device::CUDA);
         exif_ev_count_ = n;
         exif_ev_ss_ = static_cast<float>(ss);
         has_exif_prior_ = true;
@@ -392,46 +392,46 @@ namespace lfs::training {
         assert(num_frames_ > 0 && "num_frames must be positive");
 
         // Allocate exposure params [num_frames]
-        exposure_params_ = lfs::core::Tensor::zeros({static_cast<size_t>(num_frames_)}, lfs::core::Device::CUDA);
-        exposure_exp_avg_ = lfs::core::Tensor::zeros({static_cast<size_t>(num_frames_)}, lfs::core::Device::CUDA);
-        exposure_exp_avg_sq_ = lfs::core::Tensor::zeros({static_cast<size_t>(num_frames_)}, lfs::core::Device::CUDA);
-        exposure_grad_ = lfs::core::Tensor::zeros({static_cast<size_t>(num_frames_)}, lfs::core::Device::CUDA);
+        exposure_params_ = geosun::splat::core::Tensor::zeros({static_cast<size_t>(num_frames_)}, geosun::splat::core::Device::CUDA);
+        exposure_exp_avg_ = geosun::splat::core::Tensor::zeros({static_cast<size_t>(num_frames_)}, geosun::splat::core::Device::CUDA);
+        exposure_exp_avg_sq_ = geosun::splat::core::Tensor::zeros({static_cast<size_t>(num_frames_)}, geosun::splat::core::Device::CUDA);
+        exposure_grad_ = geosun::splat::core::Tensor::zeros({static_cast<size_t>(num_frames_)}, geosun::splat::core::Device::CUDA);
 
         // Allocate vignetting params [num_cameras * 3 * 5]
         size_t vig_size = static_cast<size_t>(num_cameras_) * 3 * 5;
-        vignetting_params_ = lfs::core::Tensor::zeros({vig_size}, lfs::core::Device::CUDA);
-        vignetting_exp_avg_ = lfs::core::Tensor::zeros({vig_size}, lfs::core::Device::CUDA);
-        vignetting_exp_avg_sq_ = lfs::core::Tensor::zeros({vig_size}, lfs::core::Device::CUDA);
-        vignetting_grad_ = lfs::core::Tensor::zeros({vig_size}, lfs::core::Device::CUDA);
+        vignetting_params_ = geosun::splat::core::Tensor::zeros({vig_size}, geosun::splat::core::Device::CUDA);
+        vignetting_exp_avg_ = geosun::splat::core::Tensor::zeros({vig_size}, geosun::splat::core::Device::CUDA);
+        vignetting_exp_avg_sq_ = geosun::splat::core::Tensor::zeros({vig_size}, geosun::splat::core::Device::CUDA);
+        vignetting_grad_ = geosun::splat::core::Tensor::zeros({vig_size}, geosun::splat::core::Device::CUDA);
 
         // Allocate color params [num_frames * 8]
         size_t color_size = static_cast<size_t>(num_frames_) * 8;
-        color_params_ = lfs::core::Tensor::zeros({color_size}, lfs::core::Device::CUDA);
-        color_exp_avg_ = lfs::core::Tensor::zeros({color_size}, lfs::core::Device::CUDA);
-        color_exp_avg_sq_ = lfs::core::Tensor::zeros({color_size}, lfs::core::Device::CUDA);
-        color_grad_ = lfs::core::Tensor::zeros({color_size}, lfs::core::Device::CUDA);
+        color_params_ = geosun::splat::core::Tensor::zeros({color_size}, geosun::splat::core::Device::CUDA);
+        color_exp_avg_ = geosun::splat::core::Tensor::zeros({color_size}, geosun::splat::core::Device::CUDA);
+        color_exp_avg_sq_ = geosun::splat::core::Tensor::zeros({color_size}, geosun::splat::core::Device::CUDA);
+        color_grad_ = geosun::splat::core::Tensor::zeros({color_size}, geosun::splat::core::Device::CUDA);
 
         // Allocate CRF params [num_cameras * 3 * 4]
         size_t crf_size = static_cast<size_t>(num_cameras_) * 3 * 4;
-        crf_params_ = lfs::core::Tensor::zeros({crf_size}, lfs::core::Device::CUDA);
-        crf_exp_avg_ = lfs::core::Tensor::zeros({crf_size}, lfs::core::Device::CUDA);
-        crf_exp_avg_sq_ = lfs::core::Tensor::zeros({crf_size}, lfs::core::Device::CUDA);
-        crf_grad_ = lfs::core::Tensor::zeros({crf_size}, lfs::core::Device::CUDA);
+        crf_params_ = geosun::splat::core::Tensor::zeros({crf_size}, geosun::splat::core::Device::CUDA);
+        crf_exp_avg_ = geosun::splat::core::Tensor::zeros({crf_size}, geosun::splat::core::Device::CUDA);
+        crf_exp_avg_sq_ = geosun::splat::core::Tensor::zeros({crf_size}, geosun::splat::core::Device::CUDA);
+        crf_grad_ = geosun::splat::core::Tensor::zeros({crf_size}, geosun::splat::core::Device::CUDA);
 
-        override_exposure_ = lfs::core::Tensor::zeros({1}, lfs::core::Device::CUDA);
-        override_color_ = lfs::core::Tensor::zeros({8}, lfs::core::Device::CUDA);
-        vig_reg_loss_ = lfs::core::Tensor::zeros({1}, lfs::core::Device::CUDA);
+        override_exposure_ = geosun::splat::core::Tensor::zeros({1}, geosun::splat::core::Device::CUDA);
+        override_color_ = geosun::splat::core::Tensor::zeros({8}, geosun::splat::core::Device::CUDA);
+        vig_reg_loss_ = geosun::splat::core::Tensor::zeros({1}, geosun::splat::core::Device::CUDA);
 
         // Scratch buffers for backward_with_controller_params
-        ctrl_bwd_exposure_ = lfs::core::Tensor::zeros({1}, lfs::core::Device::CUDA);
-        ctrl_bwd_color_ = lfs::core::Tensor::zeros({8}, lfs::core::Device::CUDA);
-        ctrl_bwd_vignetting_ = lfs::core::Tensor::zeros({vig_size}, lfs::core::Device::CUDA);
-        ctrl_bwd_crf_ = lfs::core::Tensor::zeros({crf_size}, lfs::core::Device::CUDA);
-        ctrl_bwd_output_ = lfs::core::Tensor::empty({9}, lfs::core::Device::CUDA);
+        ctrl_bwd_exposure_ = geosun::splat::core::Tensor::zeros({1}, geosun::splat::core::Device::CUDA);
+        ctrl_bwd_color_ = geosun::splat::core::Tensor::zeros({8}, geosun::splat::core::Device::CUDA);
+        ctrl_bwd_vignetting_ = geosun::splat::core::Tensor::zeros({vig_size}, geosun::splat::core::Device::CUDA);
+        ctrl_bwd_crf_ = geosun::splat::core::Tensor::zeros({crf_size}, geosun::splat::core::Device::CUDA);
+        ctrl_bwd_output_ = geosun::splat::core::Tensor::empty({9}, geosun::splat::core::Device::CUDA);
 
         kernels::launch_ppisp_init_identity(exposure_params_.ptr<float>(), vignetting_params_.ptr<float>(),
                                             color_params_.ptr<float>(), crf_params_.ptr<float>(), num_cameras_,
-                                            num_frames_, lfs::core::getCurrentCUDAStream());
+                                            num_frames_, geosun::splat::core::getCurrentCUDAStream());
         frame_steps_.assign(static_cast<size_t>(num_frames_), 0);
 
         init_color_pinv_block_diag();
@@ -442,7 +442,7 @@ namespace lfs::training {
         // 8x8 block-diagonal: [Blue 2x2, Red 2x2, Green 2x2, Neutral 2x2]
         // From Python: _COLOR_PINV_BLOCK_DIAG
         // clang-format off
-        color_pinv_block_diag_ = lfs::core::Tensor::from_vector({
+        color_pinv_block_diag_ = geosun::splat::core::Tensor::from_vector({
             // Blue block
             0.0480542f, -0.0043631f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f,
             -0.0043631f, 0.0481283f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f,
@@ -455,11 +455,11 @@ namespace lfs::training {
             // Neutral block
             0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0128369f, -0.0034654f,
             0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, -0.0034654f, 0.0128158f,
-        }, {8, 8}, lfs::core::Device::CUDA);
+        }, {8, 8}, geosun::splat::core::Device::CUDA);
         // clang-format on
     }
 
-    lfs::core::Tensor PPISP::apply_forward(const lfs::core::Tensor& rgb, int camera_idx, int frame_idx,
+    geosun::splat::core::Tensor PPISP::apply_forward(const geosun::splat::core::Tensor& rgb, int camera_idx, int frame_idx,
                                            const float* exposure, const float* color, int num_frames,
                                            const PPISPRegion& region, bool clamp_without_crf) {
         const auto& shape = rgb.shape();
@@ -470,18 +470,18 @@ namespace lfs::training {
         const int full_h = region.full_height > 0 ? region.full_height : h;
         assert(region.y_offset >= 0 && region.y_offset + h <= full_h && "PPISP region out of bounds");
 
-        auto output = lfs::core::Tensor::empty({3, shape[1], shape[2]}, lfs::core::Device::CUDA);
+        auto output = geosun::splat::core::Tensor::empty({3, shape[1], shape[2]}, geosun::splat::core::Device::CUDA);
 
         kernels::launch_ppisp_forward_chw_region(exposure, vignetting_params_.ptr<float>(), color,
                                                  crf_params_.ptr<float>(), rgb.ptr<float>(), output.ptr<float>(), h, w,
                                                  region.y_offset, full_h, num_cameras_, num_frames, camera_idx,
-                                                 frame_idx, lfs::core::getCurrentCUDAStream(), config_.train_crf,
+                                                 frame_idx, geosun::splat::core::getCurrentCUDAStream(), config_.train_crf,
                                                  clamp_without_crf);
 
         return output;
     }
 
-    lfs::core::Tensor PPISP::apply(const lfs::core::Tensor& rgb, int camera_id, int uid, const PPISPRegion& region,
+    geosun::splat::core::Tensor PPISP::apply(const geosun::splat::core::Tensor& rgb, int camera_id, int uid, const PPISPRegion& region,
                                    bool clamp_without_crf) {
         assert(finalized_ && "Must call finalize() before apply()");
         const int camera_idx = translate_camera(camera_id);
@@ -490,11 +490,11 @@ namespace lfs::training {
                              num_frames_, region, clamp_without_crf);
     }
 
-    lfs::core::Tensor PPISP::invert(const lfs::core::Tensor& photo, const int camera_id, const int uid, const cudaStream_t stream) const {
+    geosun::splat::core::Tensor PPISP::invert(const geosun::splat::core::Tensor& photo, const int camera_id, const int uid, const cudaStream_t stream) const {
         assert(finalized_ && "Must call finalize() before invert()");
         const auto& shape = photo.shape();
         assert(shape.rank() == 3 && shape[0] == 3 && "Expected CHW layout with 3 channels");
-        auto output = lfs::core::Tensor::empty({3, shape[1], shape[2]}, lfs::core::Device::CUDA);
+        auto output = geosun::splat::core::Tensor::empty({3, shape[1], shape[2]}, geosun::splat::core::Device::CUDA);
         kernels::launch_ppisp_inverse_chw(exposure_params_.ptr<float>(), vignetting_params_.ptr<float>(), color_params_.ptr<float>(),
                                           crf_params_.ptr<float>(), photo.ptr<float>(), output.ptr<float>(), static_cast<int>(shape[1]),
                                           static_cast<int>(shape[2]), translate_camera(camera_id), translate_frame(uid), stream,
@@ -502,7 +502,7 @@ namespace lfs::training {
         return output;
     }
 
-    lfs::core::Tensor PPISP::apply_interpolated_frames(const lfs::core::Tensor& rgb, int camera_id,
+    geosun::splat::core::Tensor PPISP::apply_interpolated_frames(const geosun::splat::core::Tensor& rgb, int camera_id,
                                                        int left_uid, int right_uid, float fraction) {
         return apply_interpolated_frames(rgb, camera_id, left_uid, right_uid, fraction, 0.0f);
     }
@@ -517,14 +517,14 @@ namespace lfs::training {
         return result;
     }
 
-    lfs::core::Tensor PPISP::apply_interpolated_frames(const lfs::core::Tensor& rgb, int camera_id,
+    geosun::splat::core::Tensor PPISP::apply_interpolated_frames(const geosun::splat::core::Tensor& rgb, int camera_id,
                                                        int left_uid, int right_uid, float fraction, float exposure_delta) {
         assert(finalized_ && fraction >= 0.0f && fraction <= 1.0f);
         assert(exposure_params_.shape().rank() == 1 && exposure_params_.shape()[0] == static_cast<size_t>(num_frames_));
         assert(color_params_.shape().rank() == 1 && color_params_.shape()[0] == static_cast<size_t>(num_frames_ * 8));
         assert(is_known_frame(left_uid) && is_known_frame(right_uid) && is_known_camera(camera_id));
         assert(rgb.ndim() == 3 && rgb.shape()[0] == 3 && rgb.is_contiguous());
-        assert(rgb.device() == lfs::core::Device::CUDA && rgb.dtype() == lfs::core::DataType::Float32);
+        assert(rgb.device() == geosun::splat::core::Device::CUDA && rgb.dtype() == geosun::splat::core::DataType::Float32);
         if (left_uid == right_uid && exposure_delta == 0.0f)
             return apply(rgb, camera_id, left_uid);
         const int left = translate_frame(left_uid);
@@ -539,7 +539,7 @@ namespace lfs::training {
         return apply_forward(rgb, translate_camera(camera_id), 0, exposure.ptr<float>(), color.ptr<float>(), 1, {});
     }
 
-    lfs::core::Tensor PPISP::apply_with_exposure(const lfs::core::Tensor& rgb, int camera_id, float exposure_ev,
+    geosun::splat::core::Tensor PPISP::apply_with_exposure(const geosun::splat::core::Tensor& rgb, int camera_id, float exposure_ev,
                                                  const PPISPRegion& region) {
         assert(finalized_ && "Must call finalize() before apply_with_exposure()");
         const int camera_idx = translate_camera(camera_id);
@@ -549,7 +549,7 @@ namespace lfs::training {
                              region);
     }
 
-    lfs::core::Tensor PPISP::apply_with_exposure_and_overrides(const lfs::core::Tensor& rgb, int camera_id,
+    geosun::splat::core::Tensor PPISP::apply_with_exposure_and_overrides(const geosun::splat::core::Tensor& rgb, int camera_id,
                                                                float exposure_ev,
                                                                const PPISPRenderOverrides& ov,
                                                                const PPISPRegion& region) {
@@ -564,7 +564,7 @@ namespace lfs::training {
         const int full_h = region.full_height > 0 ? region.full_height : h;
         assert(region.y_offset >= 0 && region.y_offset + h <= full_h && "PPISP region out of bounds");
 
-        auto output = lfs::core::Tensor::empty({3, shape[1], shape[2]}, lfs::core::Device::CUDA);
+        auto output = geosun::splat::core::Tensor::empty({3, shape[1], shape[2]}, geosun::splat::core::Device::CUDA);
 
         const float clamped = std::clamp(exposure_ev + ov.exposure_offset, -16.0f, 16.0f);
         override_exposure_.fill_(clamped);
@@ -624,13 +624,13 @@ namespace lfs::training {
         kernels::launch_ppisp_forward_chw_region(override_exposure_.ptr<float>(), vignetting_modified.ptr<float>(),
                                                  override_color_.ptr<float>(), crf_modified.ptr<float>(),
                                                  rgb.ptr<float>(), output.ptr<float>(), h, w, region.y_offset, full_h,
-                                                 num_cameras_, 1, camera_idx, 0, lfs::core::getCurrentCUDAStream(),
+                                                 num_cameras_, 1, camera_idx, 0, geosun::splat::core::getCurrentCUDAStream(),
                                                  apply_crf);
         return output;
     }
 
-    lfs::core::Tensor PPISP::apply_with_controller_params(const lfs::core::Tensor& rgb,
-                                                          const lfs::core::Tensor& controller_params,
+    geosun::splat::core::Tensor PPISP::apply_with_controller_params(const geosun::splat::core::Tensor& rgb,
+                                                          const geosun::splat::core::Tensor& controller_params,
                                                           int camera_idx,
                                                           const PPISPRegion& region) {
         assert(controller_params.shape().rank() == 2 && "Expected [1,9]");
@@ -649,19 +649,19 @@ namespace lfs::training {
         auto exposure_temp = controller_params.slice(1, 0, 1).reshape({1});
         auto color_temp = controller_params.slice(1, 1, 9).reshape({8});
 
-        auto output = lfs::core::Tensor::empty({3, shape[1], shape[2]}, lfs::core::Device::CUDA);
+        auto output = geosun::splat::core::Tensor::empty({3, shape[1], shape[2]}, geosun::splat::core::Device::CUDA);
 
         // Use controller-predicted exposure and color, but existing vignetting and CRF from camera
         kernels::launch_ppisp_forward_chw_region(exposure_temp.ptr<float>(), vignetting_params_.ptr<float>(),
                                                  color_temp.ptr<float>(), crf_params_.ptr<float>(), rgb.ptr<float>(),
                                                  output.ptr<float>(), h, w, region.y_offset, full_h, num_cameras_, 1,
-                                                 camera_idx, 0, lfs::core::getCurrentCUDAStream(), config_.train_crf);
+                                                 camera_idx, 0, geosun::splat::core::getCurrentCUDAStream(), config_.train_crf);
 
         return output;
     }
 
-    lfs::core::Tensor PPISP::apply_with_controller_params_and_overrides(const lfs::core::Tensor& rgb,
-                                                                        const lfs::core::Tensor& controller_params,
+    geosun::splat::core::Tensor PPISP::apply_with_controller_params_and_overrides(const geosun::splat::core::Tensor& rgb,
+                                                                        const geosun::splat::core::Tensor& controller_params,
                                                                         int camera_idx,
                                                                         const PPISPRenderOverrides& ov,
                                                                         const PPISPRegion& region) {
@@ -677,7 +677,7 @@ namespace lfs::training {
         const int full_h = region.full_height > 0 ? region.full_height : h;
         assert(region.y_offset >= 0 && region.y_offset + h <= full_h && "PPISP region out of bounds");
 
-        auto output = lfs::core::Tensor::empty({3, shape[1], shape[2]}, lfs::core::Device::CUDA);
+        auto output = geosun::splat::core::Tensor::empty({3, shape[1], shape[2]}, geosun::splat::core::Device::CUDA);
 
         // Extract and modify exposure from controller output
         auto exposure_temp = controller_params.slice(1, 0, 1).reshape({1}).clone();
@@ -750,12 +750,12 @@ namespace lfs::training {
         kernels::launch_ppisp_forward_chw_region(exposure_temp.ptr<float>(), vignetting_modified.ptr<float>(),
                                                  color_temp.ptr<float>(), crf_modified.ptr<float>(), rgb.ptr<float>(),
                                                  output.ptr<float>(), h, w, region.y_offset, full_h, num_cameras_, 1,
-                                                 camera_idx, 0, lfs::core::getCurrentCUDAStream(), apply_crf);
+                                                 camera_idx, 0, geosun::splat::core::getCurrentCUDAStream(), apply_crf);
 
         return output;
     }
 
-    lfs::core::Tensor PPISP::apply_with_overrides(const lfs::core::Tensor& rgb, int camera_id, int uid,
+    geosun::splat::core::Tensor PPISP::apply_with_overrides(const geosun::splat::core::Tensor& rgb, int camera_id, int uid,
                                                   const PPISPRenderOverrides& ov, const PPISPRegion& region) {
         assert(finalized_ && "Must call finalize() before apply_with_overrides()");
         const int camera_idx = translate_camera(camera_id);
@@ -769,7 +769,7 @@ namespace lfs::training {
         const int full_h = region.full_height > 0 ? region.full_height : h;
         assert(region.y_offset >= 0 && region.y_offset + h <= full_h && "PPISP region out of bounds");
 
-        auto output = lfs::core::Tensor::empty({3, shape[1], shape[2]}, lfs::core::Device::CUDA);
+        auto output = geosun::splat::core::Tensor::empty({3, shape[1], shape[2]}, geosun::splat::core::Device::CUDA);
 
         // Exposure: add offset to learned value
         auto exposure_modified = exposure_params_.clone();
@@ -838,7 +838,7 @@ namespace lfs::training {
                 cudaMemcpyHostToDevice));
         }
 
-        const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
+        const cudaStream_t stream = geosun::splat::core::getCurrentCUDAStream();
         const bool apply_crf = config_.train_crf || ov.crf_toe != 0.0f || ov.crf_shoulder != 0.0f ||
                                ov.gamma_multiplier != 1.0f || ov.gamma_red != 0.0f || ov.gamma_green != 0.0f ||
                                ov.gamma_blue != 0.0f;
@@ -850,7 +850,7 @@ namespace lfs::training {
         return output;
     }
 
-    lfs::core::Tensor PPISP::backward(const lfs::core::Tensor& rgb, const lfs::core::Tensor& grad_output, int camera_id,
+    geosun::splat::core::Tensor PPISP::backward(const geosun::splat::core::Tensor& rgb, const geosun::splat::core::Tensor& grad_output, int camera_id,
                                       int uid, bool clamp_without_crf) {
         assert(finalized_ && "Must call finalize() before backward()");
         const int camera_idx = translate_camera(camera_id);
@@ -862,19 +862,19 @@ namespace lfs::training {
         const int h = static_cast<int>(shape[1]);
         const int w = static_cast<int>(shape[2]);
 
-        auto grad_rgb = lfs::core::Tensor::empty({3, shape[1], shape[2]}, lfs::core::Device::CUDA);
+        auto grad_rgb = geosun::splat::core::Tensor::empty({3, shape[1], shape[2]}, geosun::splat::core::Device::CUDA);
 
         kernels::launch_ppisp_backward_chw(
             exposure_params_.ptr<float>(), vignetting_params_.ptr<float>(), color_params_.ptr<float>(),
             crf_params_.ptr<float>(), rgb.ptr<float>(), grad_output.ptr<float>(), exposure_grad_.ptr<float>(),
             vignetting_grad_.ptr<float>(), color_grad_.ptr<float>(), crf_grad_.ptr<float>(), grad_rgb.ptr<float>(), h,
-            w, num_cameras_, num_frames_, camera_idx, frame_idx, lfs::core::getCurrentCUDAStream(), config_.train_crf,
+            w, num_cameras_, num_frames_, camera_idx, frame_idx, geosun::splat::core::getCurrentCUDAStream(), config_.train_crf,
             clamp_without_crf);
 
         return grad_rgb;
     }
 
-    void PPISP::backward_in_place(const lfs::core::Tensor& rgb, lfs::core::Tensor& grad, int camera_id, int uid,
+    void PPISP::backward_in_place(const geosun::splat::core::Tensor& rgb, geosun::splat::core::Tensor& grad, int camera_id, int uid,
                                   bool clamp_without_crf) {
         assert(finalized_ && "Must call finalize() before backward_in_place()");
         LFS_ASSERT(grad.is_contiguous() && grad.shape() == rgb.shape());
@@ -889,10 +889,10 @@ namespace lfs::training {
             crf_params_.ptr<float>(), rgb.ptr<float>(), grad.ptr<float>(), exposure_grad_.ptr<float>(),
             vignetting_grad_.ptr<float>(), color_grad_.ptr<float>(), crf_grad_.ptr<float>(), grad.ptr<float>(),
             static_cast<int>(shape[1]), static_cast<int>(shape[2]), num_cameras_, num_frames_, camera_idx, frame_idx,
-            lfs::core::getCurrentCUDAStream(), config_.train_crf, clamp_without_crf);
+            geosun::splat::core::getCurrentCUDAStream(), config_.train_crf, clamp_without_crf);
     }
 
-    void PPISP::backward_rgb_only_in_place(const lfs::core::Tensor& rgb, lfs::core::Tensor& grad, int camera_id, int uid,
+    void PPISP::backward_rgb_only_in_place(const geosun::splat::core::Tensor& rgb, geosun::splat::core::Tensor& grad, int camera_id, int uid,
                                            bool clamp_without_crf) {
         assert(finalized_ && "Must call finalize() before backward_rgb_only_in_place()");
         LFS_ASSERT(grad.is_contiguous() && grad.shape() == rgb.shape());
@@ -907,25 +907,25 @@ namespace lfs::training {
         const size_t vig_size = static_cast<size_t>(num_cameras_) * 3 * 5;
         const size_t crf_size = static_cast<size_t>(num_cameras_) * 3 * 4;
         if (!rgb_only_bwd_exposure_.is_valid() || rgb_only_bwd_exposure_.numel() < exp_size)
-            rgb_only_bwd_exposure_ = lfs::core::Tensor::zeros({exp_size}, lfs::core::Device::CUDA);
+            rgb_only_bwd_exposure_ = geosun::splat::core::Tensor::zeros({exp_size}, geosun::splat::core::Device::CUDA);
         if (!rgb_only_bwd_color_.is_valid() || rgb_only_bwd_color_.numel() < color_size)
-            rgb_only_bwd_color_ = lfs::core::Tensor::zeros({color_size}, lfs::core::Device::CUDA);
+            rgb_only_bwd_color_ = geosun::splat::core::Tensor::zeros({color_size}, geosun::splat::core::Device::CUDA);
         if (!rgb_only_bwd_vignetting_.is_valid() || rgb_only_bwd_vignetting_.numel() < vig_size)
-            rgb_only_bwd_vignetting_ = lfs::core::Tensor::zeros({vig_size}, lfs::core::Device::CUDA);
+            rgb_only_bwd_vignetting_ = geosun::splat::core::Tensor::zeros({vig_size}, geosun::splat::core::Device::CUDA);
         if (!rgb_only_bwd_crf_.is_valid() || rgb_only_bwd_crf_.numel() < crf_size)
-            rgb_only_bwd_crf_ = lfs::core::Tensor::zeros({crf_size}, lfs::core::Device::CUDA);
+            rgb_only_bwd_crf_ = geosun::splat::core::Tensor::zeros({crf_size}, geosun::splat::core::Device::CUDA);
 
         kernels::launch_ppisp_backward_chw(
             exposure_params_.ptr<float>(), vignetting_params_.ptr<float>(), color_params_.ptr<float>(),
             crf_params_.ptr<float>(), rgb.ptr<float>(), grad.ptr<float>(), rgb_only_bwd_exposure_.ptr<float>(),
             rgb_only_bwd_vignetting_.ptr<float>(), rgb_only_bwd_color_.ptr<float>(), rgb_only_bwd_crf_.ptr<float>(),
             grad.ptr<float>(), static_cast<int>(shape[1]), static_cast<int>(shape[2]), num_cameras_, num_frames_,
-            camera_idx, frame_idx, lfs::core::getCurrentCUDAStream(), config_.train_crf, clamp_without_crf);
+            camera_idx, frame_idx, geosun::splat::core::getCurrentCUDAStream(), config_.train_crf, clamp_without_crf);
     }
 
-    lfs::core::Tensor PPISP::backward_with_controller_params(const lfs::core::Tensor& rgb,
-                                                             const lfs::core::Tensor& grad_output,
-                                                             const lfs::core::Tensor& controller_params,
+    geosun::splat::core::Tensor PPISP::backward_with_controller_params(const geosun::splat::core::Tensor& rgb,
+                                                             const geosun::splat::core::Tensor& grad_output,
+                                                             const geosun::splat::core::Tensor& controller_params,
                                                              int camera_idx) {
         assert(finalized_ && "Must call finalize() before backward_with_controller_params()");
         assert(controller_params.shape().rank() == 2 && "Expected [1,9]");
@@ -940,7 +940,7 @@ namespace lfs::training {
 
         // Lazy-resize rgb scratch buffer if image dimensions changed
         if (h != ctrl_bwd_rgb_h_ || w != ctrl_bwd_rgb_w_) {
-            ctrl_bwd_rgb_ = lfs::core::Tensor::empty({3, h, w}, lfs::core::Device::CUDA);
+            ctrl_bwd_rgb_ = geosun::splat::core::Tensor::empty({3, h, w}, geosun::splat::core::Device::CUDA);
             ctrl_bwd_rgb_h_ = h;
             ctrl_bwd_rgb_w_ = w;
         }
@@ -949,7 +949,7 @@ namespace lfs::training {
         auto color_temp = controller_params.slice(1, 1, 9).reshape({8});
 
         // Zero preallocated gradient scratch buffers
-        const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
+        const cudaStream_t stream = geosun::splat::core::getCurrentCUDAStream();
         LFS_CUDA_CHECK(cudaMemsetAsync(ctrl_bwd_exposure_.ptr<float>(), 0, sizeof(float), stream));
         LFS_CUDA_CHECK(cudaMemsetAsync(ctrl_bwd_color_.ptr<float>(), 0, 8 * sizeof(float), stream));
         LFS_CUDA_CHECK(cudaMemsetAsync(
@@ -1036,11 +1036,11 @@ namespace lfs::training {
         }
     } // namespace
 
-    lfs::core::Tensor PPISP::reg_loss_gpu() {
+    geosun::splat::core::Tensor PPISP::reg_loss_gpu() {
         const bool skip_mean = config_.exposure_mean <= 0.0f && config_.color_mean <= 0.0f;
         const bool skip_crf = !config_.train_crf || config_.crf_channel <= 0.0f;
         if (skip_mean && skip_crf) {
-            const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
+            const cudaStream_t stream = geosun::splat::core::getCurrentCUDAStream();
             LFS_CUDA_CHECK(cudaMemsetAsync(
                 vig_reg_loss_.ptr<float>(), 0, sizeof(float), stream));
             if (config_.train_vignetting) {
@@ -1224,7 +1224,7 @@ namespace lfs::training {
         }
 
         // Return as GPU scalar
-        auto loss = lfs::core::Tensor::full({1}, total_loss, lfs::core::Device::CUDA);
+        auto loss = geosun::splat::core::Tensor::full({1}, total_loss, geosun::splat::core::Device::CUDA);
         return loss;
     }
 
@@ -1234,7 +1234,7 @@ namespace lfs::training {
         const bool skip_mean = config_.exposure_mean <= 0.0f && config_.color_mean <= 0.0f;
         const bool skip_crf = !config_.train_crf || config_.crf_channel <= 0.0f;
         if (skip_mean && skip_crf) {
-            const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
+            const cudaStream_t stream = geosun::splat::core::getCurrentCUDAStream();
             if (config_.train_vignetting) {
                 kernels::launch_ppisp_vignetting_reg(
                     vignetting_params_.ptr<float>(), vignetting_grad_.ptr<float>(), nullptr,
@@ -1444,14 +1444,14 @@ namespace lfs::training {
         }
 
         // Add gradients to GPU gradient buffers (accumulate)
-        auto exp_grad_tensor = lfs::core::Tensor::from_vector(exp_grad, {static_cast<size_t>(num_frames_)},
-                                                              lfs::core::Device::CUDA);
-        auto vig_grad_tensor = lfs::core::Tensor::from_vector(vig_grad, {vig_grad.size()},
-                                                              lfs::core::Device::CUDA);
-        auto color_grad_tensor = lfs::core::Tensor::from_vector(color_grad, {color_grad.size()},
-                                                                lfs::core::Device::CUDA);
-        auto crf_grad_tensor = lfs::core::Tensor::from_vector(crf_grad, {crf_grad.size()},
-                                                              lfs::core::Device::CUDA);
+        auto exp_grad_tensor = geosun::splat::core::Tensor::from_vector(exp_grad, {static_cast<size_t>(num_frames_)},
+                                                              geosun::splat::core::Device::CUDA);
+        auto vig_grad_tensor = geosun::splat::core::Tensor::from_vector(vig_grad, {vig_grad.size()},
+                                                              geosun::splat::core::Device::CUDA);
+        auto color_grad_tensor = geosun::splat::core::Tensor::from_vector(color_grad, {color_grad.size()},
+                                                                geosun::splat::core::Device::CUDA);
+        auto crf_grad_tensor = geosun::splat::core::Tensor::from_vector(crf_grad, {crf_grad.size()},
+                                                              geosun::splat::core::Device::CUDA);
 
         // Accumulate into existing gradients
         exposure_grad_ = exposure_grad_.add(exp_grad_tensor);
@@ -1480,7 +1480,7 @@ namespace lfs::training {
             crf_group = {crf_params_.ptr<float>(), crf_exp_avg_.ptr<float>(), crf_exp_avg_sq_.ptr<float>(),
                          crf_grad_.ptr<float>(), static_cast<int>(crf_params_.numel())};
         }
-        const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
+        const cudaStream_t stream = geosun::splat::core::getCurrentCUDAStream();
         if (config_.use_adagrad) {
             if (active_uid >= 0 && is_known_frame(active_uid)) {
                 const int frame_idx = translate_frame(active_uid);
@@ -1540,7 +1540,7 @@ namespace lfs::training {
     }
 
     void PPISP::zero_grad() {
-        const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
+        const cudaStream_t stream = geosun::splat::core::getCurrentCUDAStream();
         LFS_CUDA_CHECK(cudaMemsetAsync(
             exposure_grad_.ptr<float>(), 0, exposure_grad_.numel() * sizeof(float), stream));
         LFS_CUDA_CHECK(cudaMemsetAsync(
@@ -1581,7 +1581,7 @@ namespace lfs::training {
 
         kernels::launch_ppisp_project_mean(
             exposure_params_.ptr<float>(), color_params_.ptr<float>(), num_frames_,
-            lfs::core::getCurrentCUDAStream());
+            geosun::splat::core::getCurrentCUDAStream());
     }
 
     float PPISP::mean_exposure_ev() const {
@@ -1795,16 +1795,16 @@ namespace lfs::training {
             return result;
         }
 
-        const auto frame_indices = lfs::core::Tensor::from_vector(
+        const auto frame_indices = geosun::splat::core::Tensor::from_vector(
                                        source_frame_indices,
                                        {source_frame_indices.size()},
-                                       lfs::core::Device::CUDA)
-                                       .to(lfs::core::DataType::Int32);
-        const auto camera_indices = lfs::core::Tensor::from_vector(
+                                       geosun::splat::core::Device::CUDA)
+                                       .to(geosun::splat::core::DataType::Int32);
+        const auto camera_indices = geosun::splat::core::Tensor::from_vector(
                                         source_camera_indices,
                                         {source_camera_indices.size()},
-                                        lfs::core::Device::CUDA)
-                                        .to(lfs::core::DataType::Int32);
+                                        geosun::splat::core::Device::CUDA)
+                                        .to(geosun::splat::core::DataType::Int32);
 
         exposure_params_ = source.exposure_params_.index_select(0, frame_indices).contiguous();
         color_params_ = source.color_params_.reshape({source.num_frames_, 8})
@@ -1879,8 +1879,8 @@ namespace lfs::training {
 
     void PPISP::deserialize(std::istream& is) {
         uint32_t magic = 0, version = 0;
-        lfs::core::serialization_detail::read_exact(is, &magic, sizeof(magic), "PPISP magic");
-        lfs::core::serialization_detail::read_exact(is, &version, sizeof(version), "PPISP version");
+        geosun::splat::core::serialization_detail::read_exact(is, &magic, sizeof(magic), "PPISP magic");
+        geosun::splat::core::serialization_detail::read_exact(is, &version, sizeof(version), "PPISP version");
 
         if (magic != CHECKPOINT_MAGIC) {
             throw std::runtime_error("Invalid PPISP checkpoint");
@@ -1897,15 +1897,15 @@ namespace lfs::training {
         double current_lr = 0.0;
         double initial_lr = 0.0;
         int total_iterations = 0;
-        lfs::core::serialization_detail::read_exact(is, &num_cameras, sizeof(num_cameras), "PPISP camera count");
-        lfs::core::serialization_detail::read_exact(is, &num_frames, sizeof(num_frames), "PPISP frame count");
+        geosun::splat::core::serialization_detail::read_exact(is, &num_cameras, sizeof(num_cameras), "PPISP camera count");
+        geosun::splat::core::serialization_detail::read_exact(is, &num_frames, sizeof(num_frames), "PPISP frame count");
         config = version == CHECKPOINT_MIN_VERSION
                      ? deserialize_legacy_config(is)
                      : deserialize_config(is);
-        lfs::core::serialization_detail::read_exact(is, &step, sizeof(step), "PPISP step");
-        lfs::core::serialization_detail::read_exact(is, &current_lr, sizeof(current_lr), "PPISP learning rate");
-        lfs::core::serialization_detail::read_exact(is, &initial_lr, sizeof(initial_lr), "PPISP initial learning rate");
-        lfs::core::serialization_detail::read_exact(is, &total_iterations, sizeof(total_iterations), "PPISP iteration count");
+        geosun::splat::core::serialization_detail::read_exact(is, &step, sizeof(step), "PPISP step");
+        geosun::splat::core::serialization_detail::read_exact(is, &current_lr, sizeof(current_lr), "PPISP learning rate");
+        geosun::splat::core::serialization_detail::read_exact(is, &initial_lr, sizeof(initial_lr), "PPISP initial learning rate");
+        geosun::splat::core::serialization_detail::read_exact(is, &total_iterations, sizeof(total_iterations), "PPISP iteration count");
         const std::array regularization_weights{
             config.exposure_mean,
             config.vig_center,
@@ -1935,19 +1935,19 @@ namespace lfs::training {
         const size_t vig_size = static_cast<size_t>(num_cameras) * 3 * 5;
         const size_t color_size = static_cast<size_t>(num_frames) * 8;
         const size_t crf_size = static_cast<size_t>(num_cameras) * 3 * 4;
-        lfs::core::Tensor exposure_params, exposure_exp_avg, exposure_exp_avg_sq;
-        lfs::core::Tensor vignetting_params, vignetting_exp_avg, vignetting_exp_avg_sq;
-        lfs::core::Tensor color_params, color_exp_avg, color_exp_avg_sq;
-        lfs::core::Tensor crf_params, crf_exp_avg, crf_exp_avg_sq;
+        geosun::splat::core::Tensor exposure_params, exposure_exp_avg, exposure_exp_avg_sq;
+        geosun::splat::core::Tensor vignetting_params, vignetting_exp_avg, vignetting_exp_avg_sq;
+        geosun::splat::core::Tensor color_params, color_exp_avg, color_exp_avg_sq;
+        geosun::splat::core::Tensor crf_params, crf_exp_avg, crf_exp_avg_sq;
         is >> exposure_params >> exposure_exp_avg >> exposure_exp_avg_sq;
         is >> vignetting_params >> vignetting_exp_avg >> vignetting_exp_avg_sq;
         is >> color_params >> color_exp_avg >> color_exp_avg_sq;
         is >> crf_params >> crf_exp_avg >> crf_exp_avg_sq;
 
-        const auto require_vector = [](const lfs::core::Tensor& tensor,
+        const auto require_vector = [](const geosun::splat::core::Tensor& tensor,
                                        const size_t size,
                                        const std::string_view name) {
-            if (!tensor.is_valid() || tensor.dtype() != lfs::core::DataType::Float32 ||
+            if (!tensor.is_valid() || tensor.dtype() != geosun::splat::core::DataType::Float32 ||
                 tensor.ndim() != 1 || tensor.numel() != size) {
                 throw std::runtime_error("Invalid PPISP checkpoint tensor: " + std::string(name));
             }
@@ -1965,10 +1965,10 @@ namespace lfs::training {
         require_vector(crf_exp_avg, crf_size, "crf exp_avg");
         require_vector(crf_exp_avg_sq, crf_size, "crf exp_avg_sq");
 
-        const auto require_finite = [](lfs::core::Tensor& tensor, const std::string_view name) {
+        const auto require_finite = [](geosun::splat::core::Tensor& tensor, const std::string_view name) {
             try {
                 tensor.assert_finite();
-            } catch (const lfs::core::TensorError&) {
+            } catch (const geosun::splat::core::TensorError&) {
                 throw std::runtime_error("Invalid PPISP checkpoint tensor values: " + std::string(name));
             }
         };
@@ -1991,10 +1991,10 @@ namespace lfs::training {
         std::optional<float> exif_mean;
         if (version >= 4) {
             uint8_t has_exif = 0;
-            lfs::core::serialization_detail::read_exact(is, &has_exif, sizeof(has_exif), "PPISP exif mean flag");
+            geosun::splat::core::serialization_detail::read_exact(is, &has_exif, sizeof(has_exif), "PPISP exif mean flag");
             if (has_exif) {
                 float mean = 0.0f;
-                lfs::core::serialization_detail::read_exact(is, &mean, sizeof(mean), "PPISP exif mean");
+                geosun::splat::core::serialization_detail::read_exact(is, &mean, sizeof(mean), "PPISP exif mean");
                 if (std::isfinite(mean)) {
                     exif_mean = mean;
                 }
@@ -2033,16 +2033,16 @@ namespace lfs::training {
         crf_exp_avg = crf_exp_avg.cuda();
         crf_exp_avg_sq = crf_exp_avg_sq.cuda();
 
-        auto exposure_grad = lfs::core::Tensor::zeros({exposure_size}, lfs::core::Device::CUDA);
-        auto vignetting_grad = lfs::core::Tensor::zeros({vig_size}, lfs::core::Device::CUDA);
-        auto color_grad = lfs::core::Tensor::zeros({color_size}, lfs::core::Device::CUDA);
-        auto crf_grad = lfs::core::Tensor::zeros({crf_size}, lfs::core::Device::CUDA);
-        auto ctrl_bwd_exposure = lfs::core::Tensor::zeros({1}, lfs::core::Device::CUDA);
-        auto ctrl_bwd_color = lfs::core::Tensor::zeros({8}, lfs::core::Device::CUDA);
-        auto ctrl_bwd_vignetting = lfs::core::Tensor::zeros({vig_size}, lfs::core::Device::CUDA);
-        auto ctrl_bwd_crf = lfs::core::Tensor::zeros({crf_size}, lfs::core::Device::CUDA);
-        auto ctrl_bwd_output = lfs::core::Tensor::empty({9}, lfs::core::Device::CUDA);
-        auto vig_reg_loss = lfs::core::Tensor::zeros({1}, lfs::core::Device::CUDA);
+        auto exposure_grad = geosun::splat::core::Tensor::zeros({exposure_size}, geosun::splat::core::Device::CUDA);
+        auto vignetting_grad = geosun::splat::core::Tensor::zeros({vig_size}, geosun::splat::core::Device::CUDA);
+        auto color_grad = geosun::splat::core::Tensor::zeros({color_size}, geosun::splat::core::Device::CUDA);
+        auto crf_grad = geosun::splat::core::Tensor::zeros({crf_size}, geosun::splat::core::Device::CUDA);
+        auto ctrl_bwd_exposure = geosun::splat::core::Tensor::zeros({1}, geosun::splat::core::Device::CUDA);
+        auto ctrl_bwd_color = geosun::splat::core::Tensor::zeros({8}, geosun::splat::core::Device::CUDA);
+        auto ctrl_bwd_vignetting = geosun::splat::core::Tensor::zeros({vig_size}, geosun::splat::core::Device::CUDA);
+        auto ctrl_bwd_crf = geosun::splat::core::Tensor::zeros({crf_size}, geosun::splat::core::Device::CUDA);
+        auto ctrl_bwd_output = geosun::splat::core::Tensor::empty({9}, geosun::splat::core::Device::CUDA);
+        auto vig_reg_loss = geosun::splat::core::Tensor::zeros({1}, geosun::splat::core::Device::CUDA);
 
         num_cameras_ = num_cameras;
         num_frames_ = num_frames;
@@ -2187,9 +2187,9 @@ namespace lfs::training {
         }
         init_color_pinv_block_diag();
         if (!vig_reg_loss_.is_valid()) {
-            vig_reg_loss_ = lfs::core::Tensor::zeros({1}, lfs::core::Device::CUDA);
+            vig_reg_loss_ = geosun::splat::core::Tensor::zeros({1}, geosun::splat::core::Device::CUDA);
         }
         finalized_ = true;
     }
 
-} // namespace lfs::training
+} // namespace geosun::splat::training

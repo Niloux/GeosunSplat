@@ -14,7 +14,7 @@
 #include <sstream>
 #endif
 
-namespace lfs::training {
+namespace geosun::splat::training {
 
     namespace {
         // GeosunPre's operating range for the SO(3) rolling-shutter model, in radians and seconds.
@@ -74,16 +74,16 @@ namespace lfs::training {
             if (!core::native_fs::is_regular_file(bundle_path, ec)) {
                 return std::nullopt;
             }
-            const auto bundle = lfs::io::read_scene_bundle_cached(bundle_path);
+            const auto bundle = geosun::splat::io::read_scene_bundle_cached(bundle_path);
             if (!bundle) {
                 return std::unexpected(bundle.error());
             }
             const auto& b = **bundle;
-            if ((b.flags & lfs::io::SceneBundle::kFlagHasRollingShutter) == 0) {
+            if ((b.flags & geosun::splat::io::SceneBundle::kFlagHasRollingShutter) == 0) {
                 return std::nullopt;
             }
             RollingShutterTable table;
-            table.readout_rows = (b.flags & lfs::io::SceneBundle::kFlagRsReadoutRows) != 0;
+            table.readout_rows = (b.flags & geosun::splat::io::SceneBundle::kFlagRsReadoutRows) != 0;
             for (const auto& cam : b.rs_cameras) {
                 if (!std::isfinite(cam.readout_s) || std::abs(cam.readout_s) > MAX_READOUT) {
                     return std::unexpected("Invalid shutter readout metadata");
@@ -325,4 +325,4 @@ namespace lfs::training {
                 readout_pose(motion, rotation, translation, s_of(last_line))};
     }
 
-} // namespace lfs::training
+} // namespace geosun::splat::training

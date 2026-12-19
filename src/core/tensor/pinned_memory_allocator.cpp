@@ -15,7 +15,7 @@
 #include <cstdlib>
 #include <limits>
 
-namespace lfs::core {
+namespace geosun::splat::core {
     namespace {
 
         constexpr size_t MIB = 1024ULL * 1024ULL;
@@ -174,7 +174,7 @@ namespace lfs::core {
     }
 
     void PinnedMemoryAllocator::publish_stats_locked() const {
-        lfs::diagnostics::VramProfiler::instance().setPinnedHostMemory(
+        geosun::splat::diagnostics::VramProfiler::instance().setPinnedHostMemory(
             stats_.allocated_bytes, stats_.cached_bytes, stats_.peak_total_bytes);
     }
 
@@ -673,4 +673,4 @@ namespace lfs::core {
         LOG_DEBUG("Pinned cache hits: {}, misses: {}", stats.cache_hits, stats.cache_misses);
     }
 
-} // namespace lfs::core
+} // namespace geosun::splat::core

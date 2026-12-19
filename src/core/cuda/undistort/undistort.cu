@@ -19,7 +19,7 @@
 #include <nvtx3/nvToolsExt.h>
 #include <stdexcept>
 
-namespace lfs::core {
+namespace geosun::splat::core {
 
     namespace {
 
@@ -1140,4 +1140,4 @@ namespace lfs::core {
         return samples;
     }
 
-} // namespace lfs::core
+} // namespace geosun::splat::core

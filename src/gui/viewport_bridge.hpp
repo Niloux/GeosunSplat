@@ -15,25 +15,25 @@
 #include <string>
 #include <vector>
 
-namespace lfs::gui {
+namespace geosun::splat::gui {
 
     class ViewportBridge {
     public:
-        void syncFromSession(const lfs::app::TrainingSession& session);
+        void syncFromSession(const geosun::splat::app::TrainingSession& session);
         void syncRenderSettingsFromParams(
-            const lfs::core::param::TrainingParameters& params,
+            const geosun::splat::core::param::TrainingParameters& params,
             RenderSettings& settings) const;
         void frameLoadedContent(
-            const lfs::app::TrainingSession& session,
+            const geosun::splat::app::TrainingSession& session,
             NavCamera& nav,
             RenderSettings& settings) const;
-        bool usesStandaloneWorldUp(const lfs::app::TrainingSession& session) const noexcept;
+        bool usesStandaloneWorldUp(const geosun::splat::app::TrainingSession& session) const noexcept;
         glm::vec3 standaloneWorldUp() const noexcept { return standalone_world_up_; }
         void setStandaloneWorldUp(const glm::vec3& up, NavCamera& nav);
         void resetStandaloneWorldUp(NavCamera& nav);
 
         bool renderViewport(
-            lfs::app::TrainingSession& session,
+            geosun::splat::app::TrainingSession& session,
             CudaViewportRenderer& renderer,
             ID3D11Device* d3d_device,
             CudaD3D11Texture& target,
@@ -56,4 +56,4 @@ namespace lfs::gui {
         glm::vec3 standalone_world_up_ = kDefaultStandaloneWorldUp;
     };
 
-} // namespace lfs::gui
+} // namespace geosun::splat::gui

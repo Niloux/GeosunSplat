@@ -9,7 +9,7 @@
 #include <expected>
 #include <string>
 
-namespace lfs::training::losses {
+namespace geosun::splat::training::losses {
 
     /**
      * @brief Photometric loss combining L1 and SSIM with manual gradient computation
@@ -25,8 +25,8 @@ namespace lfs::training::losses {
         };
 
         struct Context {
-            lfs::core::Tensor loss_tensor; ///< [1] scalar loss on GPU (avoid sync!)
-            lfs::core::Tensor grad_image;  ///< [H, W, C] gradient w.r.t. rendered image
+            geosun::splat::core::Tensor loss_tensor; ///< [1] scalar loss on GPU (avoid sync!)
+            geosun::splat::core::Tensor grad_image;  ///< [H, W, C] gradient w.r.t. rendered image
         };
 
         /**
@@ -36,9 +36,9 @@ namespace lfs::training::losses {
          * @param params Loss parameters
          * @return (loss_tensor, context) or error - loss stays on GPU!
          */
-        std::expected<std::pair<lfs::core::Tensor, Context>, std::string> forward(
-            const lfs::core::Tensor& rendered,
-            const lfs::core::Tensor& gt_image,
+        std::expected<std::pair<geosun::splat::core::Tensor, Context>, std::string> forward(
+            const geosun::splat::core::Tensor& rendered,
+            const geosun::splat::core::Tensor& gt_image,
             const Params& params);
 
         // fused / pure-SSIM / decoupled / masked variants share one arena.
@@ -50,12 +50,12 @@ namespace lfs::training::losses {
 
     private:
         // Shared grow-only storage for mutually-exclusive L1+SSIM workspaces.
-        lfs::training::kernels::LossWorkspaceArena arena_;
+        geosun::splat::training::kernels::LossWorkspaceArena arena_;
 
         // Pre-allocated buffers for pure-L1 path (lambda_dssim == 0)
-        lfs::core::Tensor grad_buffer_;         // Reusable gradient buffer [N, C, H, W]
-        lfs::core::Tensor loss_scalar_;         // Reusable scalar loss [1]
-        lfs::core::Tensor l1_reduction_buffer_; // Reusable L1 reduction buffer [num_blocks]
+        geosun::splat::core::Tensor grad_buffer_;         // Reusable gradient buffer [N, C, H, W]
+        geosun::splat::core::Tensor loss_scalar_;         // Reusable scalar loss [1]
+        geosun::splat::core::Tensor l1_reduction_buffer_; // Reusable L1 reduction buffer [num_blocks]
         std::vector<size_t> allocated_shape_;   // Track allocated shape
         size_t allocated_num_blocks_ = 0;       // Track allocated reduction buffer size
 
@@ -63,4 +63,4 @@ namespace lfs::training::losses {
         void ensure_buffers(const std::vector<size_t>& shape, size_t num_blocks);
     };
 
-} // namespace lfs::training::losses
+} // namespace geosun::splat::training::losses

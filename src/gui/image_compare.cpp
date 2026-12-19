@@ -15,7 +15,7 @@
 #include <format>
 #include <string_view>
 
-namespace lfs::gui {
+namespace geosun::splat::gui {
 
     namespace {
         constexpr float kBlendSweepHz = 2.5f;
@@ -225,7 +225,7 @@ namespace lfs::gui {
     }
 
     void ImageComparePanel::drawToolbar(
-        lfs::app::TrainingSession& session,
+        geosun::splat::app::TrainingSession& session,
         const std::vector<CameraEntry>& cams,
         const RenderSettings& /*render_settings*/,
         const float dpi_scale,
@@ -709,7 +709,7 @@ namespace lfs::gui {
         ID3D11Device* d3d_device,
         ID3D11SamplerState* point_sampler,
         CudaViewportRenderer& renderer,
-        lfs::app::TrainingSession& session,
+        geosun::splat::app::TrainingSession& session,
         const std::vector<CameraEntry>& cams,
         const RenderSettings& render_settings,
         const float dpi_scale,
@@ -781,7 +781,7 @@ namespace lfs::gui {
             }
 
             const auto st = session.stats();
-            const bool is_training = (st.state == lfs::app::SessionState::Training);
+            const bool is_training = (st.state == geosun::splat::app::SessionState::Training);
             if (auto_follow_training_ && is_training && st.iteration > last_seen_iter_ &&
                 (current_time_sec - last_auto_refresh_sec_) >= 1.5) {
                 needs_refresh_ = true;
@@ -996,4 +996,4 @@ namespace lfs::gui {
         ImGui::EndChild();
     }
 
-} // namespace lfs::gui
+} // namespace geosun::splat::gui

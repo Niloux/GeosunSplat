@@ -25,7 +25,7 @@
 
 #include <nlohmann/json_fwd.hpp>
 
-namespace lfs::core {
+namespace geosun::splat::core {
     namespace param {
         // Mask mode for attention mask behavior during training
         enum class MaskMode {
@@ -204,7 +204,7 @@ namespace lfs::core {
         [[nodiscard]] inline std::filesystem::path default_dataset_output_path(
             const std::filesystem::path& dataset_path) {
             auto base_path = dataset_path;
-            auto ext = lfs::core::path_to_utf8(dataset_path.extension());
+            auto ext = geosun::splat::core::path_to_utf8(dataset_path.extension());
             std::transform(ext.begin(), ext.end(), ext.begin(), [](const unsigned char c) {
                 return static_cast<char>(std::tolower(c));
             });
@@ -456,7 +456,7 @@ namespace lfs::core {
         [[nodiscard]] LFS_CORE_API std::optional<std::array<float, 3>> parse_cropbox_rotation(std::string_view spec);
         [[nodiscard]] LFS_CORE_API std::string normalize_eval_mask(std::string_view spec);
         // The sets of an eval_mask_report list in order, the first being the headline set; empty for an empty list.
-        [[nodiscard]] LFS_CORE_API lfs::Result<std::vector<EvalPixelSet>> parse_eval_pixel_sets(std::string_view list);
+        [[nodiscard]] LFS_CORE_API geosun::splat::Result<std::vector<EvalPixelSet>> parse_eval_pixel_sets(std::string_view list);
 
         struct LFS_CORE_API LoadingParams {
             bool use_cpu_memory = true;
@@ -651,7 +651,7 @@ namespace lfs::core {
         LFS_CORE_API std::expected<OptimizationParameters, std::string> read_optim_params_from_json(
             const std::filesystem::path& path,
             ExplicitTrainingOverrides& captured_overrides);
-        LFS_CORE_API std::expected<TrainingParameters, lfs::Error> read_training_parameters_from_json(
+        LFS_CORE_API std::expected<TrainingParameters, geosun::splat::Error> read_training_parameters_from_json(
             const std::filesystem::path& path,
             const TrainingParameters& defaults = {});
 
@@ -668,4 +668,4 @@ namespace lfs::core {
             std::string_view image_name);
 
     } // namespace param
-} // namespace lfs::core
+} // namespace geosun::splat::core

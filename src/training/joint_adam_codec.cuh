@@ -11,7 +11,7 @@
 #include <cstdint>
 #include <cuda_runtime.h>
 
-namespace lfs::training::joint_adam {
+namespace geosun::splat::training::joint_adam {
 
     constexpr int kBlockSizeDevice = 256;
     constexpr float kEpsDevice = 1e-15f;
@@ -151,4 +151,4 @@ namespace lfs::training::joint_adam {
         }
     };
 
-} // namespace lfs::training::joint_adam
+} // namespace geosun::splat::training::joint_adam

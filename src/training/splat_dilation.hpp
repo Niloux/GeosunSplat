@@ -4,11 +4,11 @@
 
 #pragma once
 
-namespace lfs::training {
+namespace geosun::splat::training {
 
     // Screen-space dilation (px^2) added to the diagonal of each projected 2D covariance. The mip filter
     // uses the smaller one and scales the opacity by sqrt(det(cov2d) / det(cov2d + dilation * I)).
     inline constexpr float kSplatDilation = 0.3f;
     inline constexpr float kMipFilterDilation = 0.1f;
 
-} // namespace lfs::training
+} // namespace geosun::splat::training

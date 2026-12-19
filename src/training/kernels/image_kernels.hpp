@@ -11,7 +11,7 @@
 #include <cstdint>
 #include <cuda_runtime.h>
 
-namespace lfs::training::kernels {
+namespace geosun::splat::training::kernels {
 
     void launch_fused_canny_edge_filter_chw(
         const float* d_input_chw,
@@ -41,17 +41,17 @@ namespace lfs::training::kernels {
     // every pixel. When `edges` is Float16, `float_scratch` (if provided) is reused as the
     // intermediate Float32 [H,W] buffer.
     void compute_edge_weight_map(
-        const lfs::core::Tensor& image,
-        const lfs::core::Tensor& photometric_mask,
+        const geosun::splat::core::Tensor& image,
+        const geosun::splat::core::Tensor& photometric_mask,
         MaskPhotoMode mask_mode,
-        lfs::core::Tensor& edges,
+        geosun::splat::core::Tensor& edges,
         cudaStream_t stream,
-        lfs::core::Tensor* float_scratch = nullptr);
+        geosun::splat::core::Tensor* float_scratch = nullptr);
 
     // Rounds float values in [0, 1] to the nearest 8-bit level, as saving and reloading the image would.
-    lfs::core::Tensor quantize_to_8bit_grid(const lfs::core::Tensor& image);
+    geosun::splat::core::Tensor quantize_to_8bit_grid(const geosun::splat::core::Tensor& image);
     // Clamps to [0, 1] and rounds to the nearest of `levels` + 1 evenly spaced values.
-    lfs::core::Tensor quantize_to_grid(const lfs::core::Tensor& image, float levels);
+    geosun::splat::core::Tensor quantize_to_grid(const geosun::splat::core::Tensor& image, float levels);
 
     // out = rgb * alpha + background * (1 - alpha) for a CHW image (3 channels, uint8 or float in [0, 1]) and
     // an HW alpha. background_image ([3, H, W]) wins over background_color ([3]) when both are given.
@@ -76,8 +76,8 @@ namespace lfs::training::kernels {
 
     // Composites an RGB target ([3, H, W], uint8 or float) with its alpha ([H, W]) over background, a [3] colour
     // or a [3, H, W] image, so that it shows what a render with that background shows where it is transparent.
-    lfs::core::Tensor composite_over_background(const lfs::core::Tensor& rgb,
-                                                const lfs::core::Tensor& alpha,
-                                                const lfs::core::Tensor& background);
+    geosun::splat::core::Tensor composite_over_background(const geosun::splat::core::Tensor& rgb,
+                                                const geosun::splat::core::Tensor& alpha,
+                                                const geosun::splat::core::Tensor& background);
 
-} // namespace lfs::training::kernels
+} // namespace geosun::splat::training::kernels

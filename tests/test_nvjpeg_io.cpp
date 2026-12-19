@@ -78,7 +78,7 @@ namespace {
 } // namespace
 
 TEST(NvJpegIo, NvJpegDecodeMatchesLibjpegTurboParity) {
-    using namespace lfs::core;
+    using namespace geosun::splat::core;
     constexpr int kWidth = 640;
     constexpr int kHeight = 480;
 
@@ -92,13 +92,13 @@ TEST(NvJpegIo, NvJpegDecodeMatchesLibjpegTurboParity) {
     ASSERT_EQ(ref_w, kWidth);
     ASSERT_EQ(ref_h, kHeight);
 
-    lfs::io::NvJpegDecoder decoder;
+    geosun::splat::io::NvJpegDecoder decoder;
 
     // 1. Full-resolution float32 CHW [0, 1] parity against libjpeg-turbo CPU reference.
     {
         auto decoded = decoder.load_image_from_memory_gpu(
             jpeg, /*resize_factor=*/1, /*max_width=*/0,
-            /*cuda_stream=*/nullptr, lfs::io::DecodeFormat::RGB, /*output_uint8=*/false);
+            /*cuda_stream=*/nullptr, geosun::splat::io::DecodeFormat::RGB, /*output_uint8=*/false);
         ASSERT_TRUE(decoded.is_valid());
         ASSERT_EQ(decoded.device(), Device::CUDA);
         ASSERT_EQ(decoded.dtype(), DataType::Float32);
@@ -128,7 +128,7 @@ TEST(NvJpegIo, NvJpegDecodeMatchesLibjpegTurboParity) {
     {
         auto decoded = decoder.load_image_from_memory_gpu(
             jpeg, /*resize_factor=*/2, /*max_width=*/0,
-            /*cuda_stream=*/nullptr, lfs::io::DecodeFormat::RGB, /*output_uint8=*/false);
+            /*cuda_stream=*/nullptr, geosun::splat::io::DecodeFormat::RGB, /*output_uint8=*/false);
         ASSERT_TRUE(decoded.is_valid());
         ASSERT_EQ(decoded.shape()[0], 3u);
         ASSERT_EQ(decoded.shape()[1], static_cast<size_t>(kHeight / 2));
@@ -153,7 +153,7 @@ TEST(NvJpegIo, NvJpegDecodeMatchesLibjpegTurboParity) {
         EXPECT_LE(max_abs_diff, 2.0f / 255.0f) << "resized max_abs_diff=" << max_abs_diff;
     }
 
-    if (lfs::io::NvJpegDecoder::is_available()) {
+    if (geosun::splat::io::NvJpegDecoder::is_available()) {
         EXPECT_EQ(decoder.nvjpeg_decode_count(), 2u);
         EXPECT_EQ(decoder.fallback_decode_count(), 0u);
     }
@@ -161,21 +161,21 @@ TEST(NvJpegIo, NvJpegDecodeMatchesLibjpegTurboParity) {
     // 3. Re-encode through libjpeg-turbo derived-cache helper produces valid JPEG.
     {
         auto decoded_u8 = decoder.load_image_from_memory_gpu(
-            jpeg, 1, 0, nullptr, lfs::io::DecodeFormat::RGB, /*output_uint8=*/true);
-        const auto reencoded = lfs::io::encode_rgb_to_jpeg(decoded_u8, 95, nullptr);
+            jpeg, 1, 0, nullptr, geosun::splat::io::DecodeFormat::RGB, /*output_uint8=*/true);
+        const auto reencoded = geosun::splat::io::encode_rgb_to_jpeg(decoded_u8, 95, nullptr);
         ASSERT_GT(reencoded.size(), 100u);
         EXPECT_EQ(reencoded[0], 0xFFu);
         EXPECT_EQ(reencoded[1], 0xD8u);
     }
 
-    if (lfs::io::NvJpegDecoder::is_available()) {
+    if (geosun::splat::io::NvJpegDecoder::is_available()) {
         EXPECT_EQ(decoder.nvjpeg_decode_count(), 3u);
         EXPECT_EQ(decoder.fallback_decode_count(), 0u);
     }
 }
 
 TEST(NvJpegIo, ConcurrentNonBlockingStreamsAreRaceFree) {
-    using namespace lfs::core;
+    using namespace geosun::splat::core;
     constexpr int kWidth = 640;
     constexpr int kHeight = 480;
     constexpr int kIterations = 24;
@@ -208,7 +208,7 @@ TEST(NvJpegIo, ConcurrentNonBlockingStreamsAreRaceFree) {
     ASSERT_EQ(cudaStreamCreateWithFlags(&stream_a, cudaStreamNonBlocking), cudaSuccess);
     ASSERT_EQ(cudaStreamCreateWithFlags(&stream_b, cudaStreamNonBlocking), cudaSuccess);
 
-    lfs::io::NvJpegDecoder decoder;
+    geosun::splat::io::NvJpegDecoder decoder;
     std::atomic<bool> failed{false};
     std::atomic<float> worst_diff{0.0f};
 
@@ -257,14 +257,14 @@ TEST(NvJpegIo, ConcurrentNonBlockingStreamsAreRaceFree) {
     EXPECT_EQ(cudaStreamDestroy(stream_b), cudaSuccess);
     EXPECT_FALSE(failed.load()) << "Cross-stream decode mismatch, worst_diff=" << worst_diff.load();
     EXPECT_LE(worst_diff.load(), 2.0f / 255.0f);
-    if (lfs::io::NvJpegDecoder::is_available()) {
+    if (geosun::splat::io::NvJpegDecoder::is_available()) {
         EXPECT_EQ(decoder.nvjpeg_decode_count(), static_cast<uint64_t>(kIterations * 4));
         EXPECT_EQ(decoder.fallback_decode_count(), 0u);
     }
 }
 
 TEST(NvJpegIo, Sidecar16BitCacheRoundtripIsBitExact) {
-    using namespace lfs::core;
+    using namespace geosun::splat::core;
     constexpr size_t kHeight = 64;
     constexpr size_t kWidth = 64;
     constexpr size_t kPixels = kHeight * kWidth;
@@ -285,12 +285,12 @@ TEST(NvJpegIo, Sidecar16BitCacheRoundtripIsBitExact) {
             depth_src.data(), TensorShape({kHeight, kWidth}), Device::CPU, DataType::Float16);
         auto depth_gpu = depth_cpu.to(Device::CUDA);
 
-        const auto encoded = lfs::io::encode_grayscale_to_lossless_sidecar(
+        const auto encoded = geosun::splat::io::encode_grayscale_to_lossless_sidecar(
             depth_gpu, /*cuda_stream=*/nullptr, /*eight_bit=*/false);
         ASSERT_FALSE(encoded.empty());
-        ASSERT_TRUE(lfs::io::is_lossless_sidecar_cache(encoded));
+        ASSERT_TRUE(geosun::splat::io::is_lossless_sidecar_cache(encoded));
 
-        const auto decoded_raw = lfs::io::decode_lossless_sidecar_raw_to_gpu(encoded, nullptr);
+        const auto decoded_raw = geosun::splat::io::decode_lossless_sidecar_raw_to_gpu(encoded, nullptr);
         ASSERT_TRUE(decoded_raw.is_valid());
         ASSERT_EQ(decoded_raw.dtype(), DataType::Float16);
         ASSERT_EQ(decoded_raw.shape(), TensorShape({kHeight, kWidth}));
@@ -313,9 +313,9 @@ TEST(NvJpegIo, Sidecar16BitCacheRoundtripIsBitExact) {
         auto f32_gpu = Tensor::from_blob(
                            depth_f32.data(), TensorShape({kHeight, kWidth}), Device::CPU, DataType::Float32)
                            .to(Device::CUDA);
-        const auto encoded_f32 = lfs::io::encode_grayscale_to_lossless_sidecar(
+        const auto encoded_f32 = geosun::splat::io::encode_grayscale_to_lossless_sidecar(
             f32_gpu, /*cuda_stream=*/nullptr, /*eight_bit=*/false);
-        const auto decoded_f32 = lfs::io::decode_lossless_sidecar_to_gpu(
+        const auto decoded_f32 = geosun::splat::io::decode_lossless_sidecar_to_gpu(
             encoded_f32, /*cuda_stream=*/nullptr, /*synchronize=*/true, /*allow_uint8=*/false, /*exact_mask=*/false);
         ASSERT_EQ(decoded_f32.dtype(), DataType::Float32);
         const auto decoded_f32_cpu = decoded_f32.cpu().contiguous();
@@ -336,12 +336,12 @@ TEST(NvJpegIo, Sidecar16BitCacheRoundtripIsBitExact) {
         auto mask_gpu = Tensor::from_blob(
                             mask_src.data(), TensorShape({kHeight, kWidth}), Device::CPU, DataType::UInt8)
                             .to(Device::CUDA);
-        const auto encoded = lfs::io::encode_grayscale_to_lossless_sidecar(
+        const auto encoded = geosun::splat::io::encode_grayscale_to_lossless_sidecar(
             mask_gpu, /*cuda_stream=*/nullptr, /*eight_bit=*/true);
         ASSERT_FALSE(encoded.empty());
-        ASSERT_TRUE(lfs::io::is_lossless_sidecar_cache(encoded));
+        ASSERT_TRUE(geosun::splat::io::is_lossless_sidecar_cache(encoded));
 
-        const auto decoded = lfs::io::decode_lossless_sidecar_to_gpu(
+        const auto decoded = geosun::splat::io::decode_lossless_sidecar_to_gpu(
             encoded, /*cuda_stream=*/nullptr, /*synchronize=*/true, /*allow_uint8=*/true, /*exact_mask=*/true);
         ASSERT_TRUE(decoded.is_valid());
         ASSERT_EQ(decoded.dtype(), DataType::UInt8);

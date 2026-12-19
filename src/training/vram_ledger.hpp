@@ -20,11 +20,11 @@
 #include <cstddef>
 #include <optional>
 
-namespace lfs::core {
+namespace geosun::splat::core {
     class SplatData;
 }
 
-namespace lfs::training {
+namespace geosun::splat::training {
 
     class AdamOptimizer;
 
@@ -54,4 +54,4 @@ namespace lfs::training {
     /// The current run's last measurement; empty until a refine measured one.
     [[nodiscard]] std::optional<DensificationVramRoom> densification_vram_room();
 
-} // namespace lfs::training
+} // namespace geosun::splat::training

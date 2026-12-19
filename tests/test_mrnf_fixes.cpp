@@ -17,8 +17,8 @@
 
 namespace {
 
-    lfs::core::SplatData make_test_splats(const size_t n) {
-        using namespace lfs::core;
+    geosun::splat::core::SplatData make_test_splats(const size_t n) {
+        using namespace geosun::splat::core;
         std::vector<float> pos(n * 3, 0.0f);
         std::vector<float> sh0(n * 3, 0.5f);
         std::vector<float> scales(n * 3, -3.0f);
@@ -42,10 +42,10 @@ namespace {
 } // namespace
 
 TEST(MRNFStrategyTest, GrowthExchangeAndEdgeNormalization) {
-    using namespace lfs::core;
+    using namespace geosun::splat::core;
     constexpr size_t N = 4;
     auto splats = make_test_splats(N);
-    lfs::training::MRNF mrnf(splats);
+    geosun::splat::training::MRNF mrnf(splats);
 
     auto opt = param::OptimizationParameters::mrnf_defaults();
     opt.max_cap = 100;
@@ -136,7 +136,7 @@ TEST(MRNFStrategyTest, GrowthExchangeAndEdgeNormalization) {
         mrnf.on_edge_score_accumulated(iter);
     }
 
-    lfs::training::RenderOutput dummy_output{};
+    geosun::splat::training::RenderOutput dummy_output{};
     mrnf.pre_step(10, dummy_output);
     ASSERT_TRUE(mrnf._edge_precompute_valid);
     ASSERT_TRUE(mrnf._precomputed_edge_scores.is_valid());
@@ -150,9 +150,9 @@ TEST(MRNFStrategyTest, GrowthExchangeAndEdgeNormalization) {
 }
 
 TEST(MRNFStrategyTest, LargeViewCountScalesPeakHalfLifeAndDelaysRetirement) {
-    using namespace lfs::core;
+    using namespace geosun::splat::core;
     auto splats = make_test_splats(4);
-    lfs::training::MRNF mrnf(splats);
+    geosun::splat::training::MRNF mrnf(splats);
 
     auto opt = param::OptimizationParameters::mrnf_defaults();
     opt.grow_until_iter = 20000;
@@ -171,7 +171,7 @@ TEST(MRNFStrategyTest, LargeViewCountScalesPeakHalfLifeAndDelaysRetirement) {
                 Tensor::zeros({3}, Device::CPU),
                 100.0f, 100.0f, 50.0f, 50.0f,
                 Tensor{}, Tensor{},
-                lfs::core::CameraModelType::PINHOLE,
+                geosun::splat::core::CameraModelType::PINHOLE,
                 "img_" + std::to_string(i) + ".png",
                 std::filesystem::path{"dummy_" + std::to_string(i) + ".png"},
                 std::filesystem::path{},
@@ -179,9 +179,9 @@ TEST(MRNFStrategyTest, LargeViewCountScalesPeakHalfLifeAndDelaysRetirement) {
                 static_cast<int>(i),
                 0));
         }
-        lfs::training::DatasetConfig ds_cfg;
-        return std::make_shared<lfs::training::CameraDataset>(
-            std::move(cams), ds_cfg, lfs::training::CameraDataset::Split::ALL);
+        geosun::splat::training::DatasetConfig ds_cfg;
+        return std::make_shared<geosun::splat::training::CameraDataset>(
+            std::move(cams), ds_cfg, geosun::splat::training::CameraDataset::Split::ALL);
     };
 
     mrnf.set_training_dataset(make_views(600));
@@ -195,7 +195,7 @@ TEST(MRNFStrategyTest, LargeViewCountScalesPeakHalfLifeAndDelaysRetirement) {
 }
 
 TEST(MRNFStrategyTest, DeadGhostPruningRecyclesMatureLowOpacityRegardlessOfRenders) {
-    using namespace lfs::core;
+    using namespace geosun::splat::core;
     constexpr size_t N = 4;
     auto splats = make_test_splats(N);
     // Raw opacities:
@@ -206,7 +206,7 @@ TEST(MRNFStrategyTest, DeadGhostPruningRecyclesMatureLowOpacityRegardlessOfRende
     splats.opacity_raw().copy_from(
         Tensor::from_vector({-4.0f, -4.0f, 0.40f, -4.0f}, {N, 1}, Device::CUDA));
 
-    lfs::training::MRNF mrnf(splats);
+    geosun::splat::training::MRNF mrnf(splats);
     auto opt = param::OptimizationParameters::mrnf_defaults();
     opt.max_cap = 100;
     opt.refine_every = 10;

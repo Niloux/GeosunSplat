@@ -6,9 +6,9 @@
 
 #include "app_context.hpp"
 
-namespace lfs::gui {
+namespace geosun::splat::gui {
 
     void draw_status_bar(GuiAppContext& ctx, float status_bar_y, float status_bar_h);
     void draw_shortcuts_modal(GuiAppContext& ctx);
 
-} // namespace lfs::gui
+} // namespace geosun::splat::gui

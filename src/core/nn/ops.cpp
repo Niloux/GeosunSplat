@@ -14,7 +14,7 @@
 #include <format>
 #include <vector>
 
-namespace lfs::core::nn {
+namespace geosun::splat::core::nn {
     namespace {
 
         void require_nn_tensor(const Tensor& tensor, const std::string_view op,
@@ -376,4 +376,4 @@ namespace lfs::core::nn {
         return input.to(dtype);
     }
 
-} // namespace lfs::core::nn
+} // namespace geosun::splat::core::nn

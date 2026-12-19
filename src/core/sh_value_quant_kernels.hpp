@@ -9,7 +9,7 @@
 #include <cstdint>
 #include <cuda_runtime.h>
 
-namespace lfs::core::sh_value_quant {
+namespace geosun::splat::core::sh_value_quant {
 
     struct SortedBlockRunScratch {
         std::int32_t* flags = nullptr;
@@ -205,4 +205,4 @@ namespace lfs::core::sh_value_quant {
         std::uint32_t layout_coeffs_rest,
         cudaStream_t stream = nullptr);
 
-} // namespace lfs::core::sh_value_quant
+} // namespace geosun::splat::core::sh_value_quant

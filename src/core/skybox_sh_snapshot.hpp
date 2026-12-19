@@ -15,7 +15,7 @@
 #define LFS_SH_HD inline
 #endif
 
-namespace lfs::core {
+namespace geosun::splat::core {
 
     inline constexpr int kSkyboxShMaxDegree = 3;
     inline constexpr int kSkyboxShMaxCoeffs = (kSkyboxShMaxDegree + 1) * (kSkyboxShMaxDegree + 1);
@@ -307,6 +307,6 @@ namespace lfs::core {
         return {rgb[0], rgb[1], rgb[2]};
     }
 
-} // namespace lfs::core
+} // namespace geosun::splat::core
 
 #undef LFS_SH_HD

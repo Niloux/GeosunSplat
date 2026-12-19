@@ -7,7 +7,7 @@
 #include <cmath>
 #include <numbers>
 
-namespace lfs::training {
+namespace geosun::splat::training {
     using namespace core;
 
     CalibrationCorrection::CalibrationCorrection(int slots)
@@ -103,4 +103,4 @@ namespace lfs::training {
         LOG_INFO("Calibration correction at {}: {} rows moved, |u| median {:.4f}, p95 {:.4f}, max {:.4f} mrad",
                  iteration, moved, lengths[(lengths.size() - 1) / 2], lengths[(lengths.size() - 1) * 95 / 100], lengths.back());
     }
-} // namespace lfs::training
+} // namespace geosun::splat::training

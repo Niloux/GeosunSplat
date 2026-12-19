@@ -12,7 +12,7 @@
 #include <span>
 #include <vector>
 
-namespace lfs::core {
+namespace geosun::splat::core {
 
     struct PhotoExif {
         std::optional<double> exposure_ev;
@@ -47,4 +47,4 @@ namespace lfs::core {
     exif_exposure_ev_for_training_images(std::span<const std::filesystem::path> image_paths,
                                          const std::filesystem::path& dataset_root);
 
-} // namespace lfs::core
+} // namespace geosun::splat::core

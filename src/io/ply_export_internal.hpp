@@ -12,7 +12,7 @@
 #include <string_view>
 #include <vector>
 
-namespace lfs::io {
+namespace geosun::splat::io {
 
     // Internal helper shared by the PLY exporter and Python bindings.
     [[nodiscard]] std::vector<std::string> make_ply_extra_attribute_names(
@@ -22,4 +22,4 @@ namespace lfs::io {
     [[nodiscard]] Result<void> validate_reserved_ply_extra_attribute_names(
         std::span<const std::string> names, const std::filesystem::path& output_path);
 
-} // namespace lfs::io
+} // namespace geosun::splat::io

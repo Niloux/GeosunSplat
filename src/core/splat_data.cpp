@@ -49,8 +49,8 @@ namespace {
     constexpr size_t SH_CHANNELS = 3;
 
     template <typename Index>
-    [[nodiscard]] std::vector<lfs::core::SplatData::FrozenRange> remap_frozen_ranges_after_keep(
-        const std::vector<lfs::core::SplatData::FrozenRange>& ranges,
+    [[nodiscard]] std::vector<geosun::splat::core::SplatData::FrozenRange> remap_frozen_ranges_after_keep(
+        const std::vector<geosun::splat::core::SplatData::FrozenRange>& ranges,
         const size_t old_size,
         const std::vector<Index>& kept_indices) {
         if (ranges.empty() || old_size == 0 || kept_indices.empty()) {
@@ -70,7 +70,7 @@ namespace {
                       1);
         }
 
-        std::vector<lfs::core::SplatData::FrozenRange> remapped;
+        std::vector<geosun::splat::core::SplatData::FrozenRange> remapped;
         size_t range_start = 0;
         while (range_start < kept_indices.size()) {
             while (range_start < kept_indices.size()) {
@@ -130,22 +130,22 @@ namespace {
     /**
      * @brief Compute mean distance to 3 nearest neighbors for each point
      */
-    lfs::core::Tensor compute_mean_neighbor_distances(const lfs::core::Tensor& points) {
+    geosun::splat::core::Tensor compute_mean_neighbor_distances(const geosun::splat::core::Tensor& points) {
         auto cpu_points = points.cpu();
         const int num_points = cpu_points.size(0);
 
         if (cpu_points.ndim() != 2 || cpu_points.size(1) != 3) {
             LOG_ERROR("Input points must have shape [N, 3], got {}", cpu_points.shape().str());
-            return lfs::core::Tensor();
+            return geosun::splat::core::Tensor();
         }
 
-        if (cpu_points.dtype() != lfs::core::DataType::Float32) {
+        if (cpu_points.dtype() != geosun::splat::core::DataType::Float32) {
             LOG_ERROR("Input points must be float32");
-            return lfs::core::Tensor();
+            return geosun::splat::core::Tensor();
         }
 
         if (num_points <= 1) {
-            return lfs::core::Tensor::full({static_cast<size_t>(num_points)}, 0.01f, points.device());
+            return geosun::splat::core::Tensor::full({static_cast<size_t>(num_points)}, 0.01f, points.device());
         }
 
         const float* data = cpu_points.ptr<float>();
@@ -153,7 +153,7 @@ namespace {
         PointCloudAdaptor cloud(data, num_points);
         KDTree index(3, cloud, nanoflann::KDTreeSingleIndexAdaptorParams(10));
 
-        auto result = lfs::core::Tensor::zeros({static_cast<size_t>(num_points)}, lfs::core::Device::CPU);
+        auto result = geosun::splat::core::Tensor::zeros({static_cast<size_t>(num_points)}, geosun::splat::core::Device::CPU);
         float* result_data = result.ptr<float>();
 
 #pragma omp parallel for if (num_points > 1000)
@@ -196,12 +196,12 @@ namespace {
     // the rasterizer's load_shN_coeffs, the fused Adam path) is a CUDA kernel. There is no
     // CPU swizzle path, so this buffer always lives on Device::CUDA regardless of where
     // the other SplatData tensors live.
-    lfs::core::Tensor allocate_param_tensor(const lfs::core::TensorShape& shape,
+    geosun::splat::core::Tensor allocate_param_tensor(const geosun::splat::core::TensorShape& shape,
                                             size_t capacity,
-                                            const lfs::core::SplatTensorAllocator& allocator,
+                                            const geosun::splat::core::SplatTensorAllocator& allocator,
                                             std::string_view name,
-                                            lfs::core::DataType dtype = lfs::core::DataType::Float32) {
-        using namespace lfs::core;
+                                            geosun::splat::core::DataType dtype = geosun::splat::core::DataType::Float32) {
+        using namespace geosun::splat::core;
         const bool use_allocator = allocator && name != "SplatData.sb_params";
         const size_t rows = shape.rank() > 0 ? shape[0] : 0;
         const size_t alloc_capacity = std::max(capacity, rows);
@@ -212,11 +212,11 @@ namespace {
         return tensor;
     }
 
-    lfs::core::Tensor home_param_tensor(const lfs::core::Tensor& gathered,
-                                        const lfs::core::Tensor& capacity_src,
-                                        const lfs::core::SplatTensorAllocator& allocator,
+    geosun::splat::core::Tensor home_param_tensor(const geosun::splat::core::Tensor& gathered,
+                                        const geosun::splat::core::Tensor& capacity_src,
+                                        const geosun::splat::core::SplatTensorAllocator& allocator,
                                         std::string_view name) {
-        using namespace lfs::core;
+        using namespace geosun::splat::core;
         if (!gathered.is_valid()) {
             return {};
         }
@@ -235,7 +235,7 @@ namespace {
     }
 
     [[nodiscard]] uint32_t infer_swizzled_rest_coefficients(size_t n, size_t numel) {
-        using namespace lfs::core;
+        using namespace geosun::splat::core;
         const size_t blocks = sh_swizzled_block_count(n);
         if (blocks == 0 || numel == 0) {
             return 0;
@@ -254,8 +254,8 @@ namespace {
         return sh_rest_coefficients_for_degree(3);
     }
 
-    lfs::core::Tensor allocate_swizzled_shN(size_t n, size_t capacity, uint32_t layout_coeffs_rest) {
-        using namespace lfs::core;
+    geosun::splat::core::Tensor allocate_swizzled_shN(size_t n, size_t capacity, uint32_t layout_coeffs_rest) {
+        using namespace geosun::splat::core;
         const size_t cap = std::max(capacity, n);
         // Always allocate float4-swizzled fp32 here. Training may convert in-place to
         // pad-dropped Float16 u16 codes via apply_shN_value_quant
@@ -268,12 +268,12 @@ namespace {
         return Tensor::zeros_direct(TensorShape({logical_floats}), capacity_floats, Device::CUDA);
     }
 
-    lfs::core::Tensor allocate_swizzled_shN(size_t n,
+    geosun::splat::core::Tensor allocate_swizzled_shN(size_t n,
                                             size_t capacity,
                                             uint32_t layout_coeffs_rest,
-                                            const lfs::core::SplatTensorAllocator& allocator,
+                                            const geosun::splat::core::SplatTensorAllocator& allocator,
                                             std::string_view name) {
-        using namespace lfs::core;
+        using namespace geosun::splat::core;
         const size_t cap = std::max(capacity, n);
         const size_t logical_floats = sh_swizzled_float_count(n, layout_coeffs_rest);
         const size_t capacity_floats = sh_swizzled_float_count(cap, layout_coeffs_rest);
@@ -320,13 +320,13 @@ namespace {
         return tensor;
     }
 
-    lfs::core::Tensor home_swizzled_shN(const lfs::core::Tensor& gathered,
+    geosun::splat::core::Tensor home_swizzled_shN(const geosun::splat::core::Tensor& gathered,
                                         size_t n,
                                         size_t primitive_capacity,
                                         uint32_t layout_rest,
-                                        const lfs::core::SplatTensorAllocator& allocator,
+                                        const geosun::splat::core::SplatTensorAllocator& allocator,
                                         std::string_view name) {
-        using namespace lfs::core;
+        using namespace geosun::splat::core;
         if (!gathered.is_valid()) {
             return {};
         }
@@ -341,17 +341,17 @@ namespace {
         return dest;
     }
 
-    [[nodiscard]] uint32_t canonical_rest_coefficients(const lfs::core::Tensor& canonical) {
+    [[nodiscard]] uint32_t canonical_rest_coefficients(const geosun::splat::core::Tensor& canonical) {
         if (!canonical.is_valid() || canonical.numel() == 0) {
             return 0;
         }
         if (canonical.ndim() == 3) {
             return static_cast<uint32_t>(std::min<size_t>(
-                canonical.size(1), lfs::core::kShMaxCoeffsRest));
+                canonical.size(1), geosun::splat::core::kShMaxCoeffsRest));
         }
         if (canonical.ndim() == 2) {
             return static_cast<uint32_t>(std::min<size_t>(
-                canonical.size(1) / SH_CHANNELS, lfs::core::kShMaxCoeffsRest));
+                canonical.size(1) / SH_CHANNELS, geosun::splat::core::kShMaxCoeffsRest));
         }
         return 0;
     }
@@ -362,12 +362,12 @@ namespace {
     // When dst is IEEE f16 (exportable GUI), stages through a float buffer then
     // converts element-wise so the CUDA reorder kernels stay float-native.
     void reorder_canonical_into_swizzled(
-        const lfs::core::Tensor& canonical,
-        lfs::core::Tensor& dst_swizzled,
+        const geosun::splat::core::Tensor& canonical,
+        geosun::splat::core::Tensor& dst_swizzled,
         size_t n_primitives,
         uint32_t src_coeffs_rest,
         uint32_t layout_coeffs_rest) {
-        using namespace lfs::core;
+        using namespace geosun::splat::core;
         if (n_primitives == 0 || !dst_swizzled.is_valid()) {
             return;
         }
@@ -435,13 +435,13 @@ namespace {
         Q16PadDropped, // pad-dropped q16 codes + per-block bounds (training resident)
     };
 
-    [[nodiscard]] bool swizzled_storage_matches(const lfs::core::Tensor& shN,
+    [[nodiscard]] bool swizzled_storage_matches(const geosun::splat::core::Tensor& shN,
                                                 ShNRepr repr,
-                                                const lfs::core::Tensor& bounds,
+                                                const geosun::splat::core::Tensor& bounds,
                                                 size_t n,
                                                 size_t capacity,
                                                 uint32_t layout_coeffs_rest) {
-        using namespace lfs::core;
+        using namespace geosun::splat::core;
         const size_t cap = std::max(capacity, n);
         if (!shN.is_valid() || shN.ndim() != 1)
             return false;
@@ -472,10 +472,10 @@ namespace {
     // read the result through its raw pointer expect it, once that stream has waited
     // for the buffer's home stream. The result is homed on the legacy stream too, so
     // tensor readers on other streams wait for the kernel.
-    [[nodiscard]] lfs::core::Tensor canonical_from_swizzled(const lfs::core::Tensor& swizzled,
+    [[nodiscard]] geosun::splat::core::Tensor canonical_from_swizzled(const geosun::splat::core::Tensor& swizzled,
                                                             const size_t n,
                                                             const uint32_t rest) {
-        using namespace lfs::core;
+        using namespace geosun::splat::core;
         constexpr cudaStream_t legacy_stream = nullptr;
         Tensor canonical;
         {
@@ -492,13 +492,13 @@ namespace {
     // already complete — no-op). src_rest_hint > 0: forced relayout from the
     // caller-KNOWN old topology; element-count inference is never used to pick
     // a layout whose representation and topology are declared.
-    void resize_swizzled_storage_preserving(lfs::core::Tensor& shN,
+    void resize_swizzled_storage_preserving(geosun::splat::core::Tensor& shN,
                                             ShNRepr repr,
                                             size_t n,
                                             size_t capacity,
                                             uint32_t layout_coeffs_rest,
                                             uint32_t src_rest_hint = 0) {
-        using namespace lfs::core;
+        using namespace geosun::splat::core;
         const size_t cap = std::max(capacity, n);
 
         // Q16 has exactly ONE writer: the sh_value codec commit under the trainer's
@@ -575,12 +575,12 @@ namespace {
 
     // Host deswizzle of a 1D float4-packed buffer into canonical [N, K, 3].
     // Shared by the fp32 shN_canonical_cpu path and IEEE-f16 host decode.
-    [[nodiscard]] lfs::core::Tensor unpack_swizzled_floats_to_canonical_cpu(
+    [[nodiscard]] geosun::splat::core::Tensor unpack_swizzled_floats_to_canonical_cpu(
         const float* src,
         const size_t src_floats,
         const size_t n,
         const size_t k) {
-        using namespace lfs::core;
+        using namespace geosun::splat::core;
         Tensor out = Tensor::empty_pageable_host({n, k, SH_CHANNELS}, DataType::Float32);
         auto* const dst = out.ptr<float>();
         const size_t active_floats = k * SH_CHANNELS;
@@ -615,12 +615,12 @@ namespace {
 
     // Host q16 dequant into canonical [N, K, 3]. Math matches the previous
     // single-threaded loop in shN_canonical() (lo/hi/kInvQ + cell-linear index).
-    [[nodiscard]] lfs::core::Tensor dequant_q16_to_canonical_cpu(
+    [[nodiscard]] geosun::splat::core::Tensor dequant_q16_to_canonical_cpu(
         const std::uint16_t* codes,
         const float* bounds,
         const size_t n,
         const size_t k) {
-        using namespace lfs::core;
+        using namespace geosun::splat::core;
         Tensor out = Tensor::empty_pageable_host({n, k, SH_CHANNELS}, DataType::Float32);
         out.zero_();
         auto* const dst = out.ptr<float>();
@@ -650,12 +650,12 @@ namespace {
 
     // Host-only Float16 → canonical [N, K, 3]. D2H of the compact codes is the
     // only device traffic; no CUDA destination is allocated here.
-    [[nodiscard]] lfs::core::Tensor canonical_shN_from_f16_cpu(
-        const lfs::core::Tensor& shN,
-        const lfs::core::Tensor& bounds,
+    [[nodiscard]] geosun::splat::core::Tensor canonical_shN_from_f16_cpu(
+        const geosun::splat::core::Tensor& shN,
+        const geosun::splat::core::Tensor& bounds,
         const size_t n,
         const size_t k) {
-        using namespace lfs::core;
+        using namespace geosun::splat::core;
         if (n == 0 || k == 0) {
             Tensor out = Tensor::empty_pageable_host({n, k, SH_CHANNELS}, DataType::Float32);
             out.zero_();
@@ -690,12 +690,12 @@ namespace {
 
     // CUDA decode into canonical [N, K, 3] host output. This is the SPZ counterpart
     // to the PLY banded decoder; SPZ does not need PLY's channel-major permutation.
-    [[nodiscard]] lfs::core::Tensor canonical_shN_from_f16_gpu(
-        const lfs::core::Tensor& shN,
-        const lfs::core::Tensor& bounds,
+    [[nodiscard]] geosun::splat::core::Tensor canonical_shN_from_f16_gpu(
+        const geosun::splat::core::Tensor& shN,
+        const geosun::splat::core::Tensor& bounds,
         const size_t n,
         const size_t k) {
-        using namespace lfs::core;
+        using namespace geosun::splat::core;
         constexpr size_t kStagingBudgetBytes = size_t{128} * 1024 * 1024;
         constexpr size_t kDecodeBuffers = 1;
         const bool quantized = bounds.is_valid() && bounds.numel() > 0;
@@ -808,7 +808,7 @@ namespace {
 
 } // anonymous namespace
 
-namespace lfs::core {
+namespace geosun::splat::core {
 
     // ========== CONSTRUCTOR & DESTRUCTOR ==========
 
@@ -2936,7 +2936,7 @@ namespace lfs::core {
             skip_ms);
     }
 
-    lfs::Result<std::unique_ptr<SplatData>> SplatData::from_raw_tensors(
+    geosun::splat::Result<std::unique_ptr<SplatData>> SplatData::from_raw_tensors(
         const int active_sh_degree, const int max_sh_degree,
         const float scene_scale, Tensor means, Tensor sh0, Tensor shN_canonical,
         Tensor scaling, Tensor rotation, Tensor opacity, Tensor deleted,
@@ -2946,9 +2946,9 @@ namespace lfs::core {
             if (max_sh_degree < 0 || max_sh_degree > MAX_SUPPORTED_SH_DEGREE ||
                 active_sh_degree < 0 || active_sh_degree > max_sh_degree ||
                 !std::isfinite(scene_scale) || scene_scale <= 0.0f) {
-                return lfs::make_error(lfs::ErrorInit{
-                    .code = lfs::ErrorCode::DataLoss,
-                    .domain = lfs::ErrorDomain::IO,
+                return geosun::splat::make_error(geosun::splat::ErrorInit{
+                    .code = geosun::splat::ErrorCode::DataLoss,
+                    .domain = geosun::splat::ErrorDomain::IO,
                     .detail = "invalid raw SPLT metadata",
                     .detection = LFS_SOURCE_SITE_CURRENT(),
                 });
@@ -2956,9 +2956,9 @@ namespace lfs::core {
             if (!means.is_valid() || means.device() != Device::CPU ||
                 means.dtype() != DataType::Float32 || means.ndim() != 2 ||
                 means.size(1) != 3) {
-                return lfs::make_error(lfs::ErrorInit{
-                    .code = lfs::ErrorCode::DataLoss,
-                    .domain = lfs::ErrorDomain::IO,
+                return geosun::splat::make_error(geosun::splat::ErrorInit{
+                    .code = geosun::splat::ErrorCode::DataLoss,
+                    .domain = geosun::splat::ErrorDomain::IO,
                     .detail = "raw SPLT means shape is invalid",
                     .detection = LFS_SOURCE_SITE_CURRENT(),
                 });
@@ -2976,9 +2976,9 @@ namespace lfs::core {
                 !require(shN_canonical, DataType::Float32,
                          {n, static_cast<std::size_t>(sh_rest_coefficients_for_degree(max_sh_degree)),
                           SH_CHANNELS})) {
-                return lfs::make_error(lfs::ErrorInit{
-                    .code = lfs::ErrorCode::DataLoss,
-                    .domain = lfs::ErrorDomain::IO,
+                return geosun::splat::make_error(geosun::splat::ErrorInit{
+                    .code = geosun::splat::ErrorCode::DataLoss,
+                    .domain = geosun::splat::ErrorDomain::IO,
                     .detail = "raw SPLT tensor manifest does not match tensor shapes",
                     .detection = LFS_SOURCE_SITE_CURRENT(),
                 });
@@ -2989,9 +2989,9 @@ namespace lfs::core {
             if (deleted.is_valid() &&
                 (!is_bool_like(deleted.dtype()) || deleted.ndim() != 1 ||
                  static_cast<std::size_t>(deleted.numel()) != n)) {
-                return lfs::make_error(lfs::ErrorInit{
-                    .code = lfs::ErrorCode::DataLoss,
-                    .domain = lfs::ErrorDomain::IO,
+                return geosun::splat::make_error(geosun::splat::ErrorInit{
+                    .code = geosun::splat::ErrorCode::DataLoss,
+                    .domain = geosun::splat::ErrorDomain::IO,
                     .detail = "raw SPLT deleted mask must be bool/uint8 [N]",
                     .detection = LFS_SOURCE_SITE_CURRENT(),
                 });
@@ -3006,9 +3006,9 @@ namespace lfs::core {
                       densification.size(0) >= 2 &&
                       static_cast<std::size_t>(densification.size(1)) == n));
                 if (!valid_shape) {
-                    return lfs::make_error(lfs::ErrorInit{
-                        .code = lfs::ErrorCode::DataLoss,
-                        .domain = lfs::ErrorDomain::IO,
+                    return geosun::splat::make_error(geosun::splat::ErrorInit{
+                        .code = geosun::splat::ErrorCode::DataLoss,
+                        .domain = geosun::splat::ErrorDomain::IO,
                         .detail = "raw SPLT densification state has incompatible schema",
                         .detection = LFS_SOURCE_SITE_CURRENT(),
                     });
@@ -3057,9 +3057,9 @@ namespace lfs::core {
             result->_frozen_ranges = std::move(frozen_ranges);
             return result;
         } catch (const std::exception& error) {
-            return lfs::make_error(lfs::ErrorInit{
-                .code = lfs::ErrorCode::DataLoss,
-                .domain = lfs::ErrorDomain::IO,
+            return geosun::splat::make_error(geosun::splat::ErrorInit{
+                .code = geosun::splat::ErrorCode::DataLoss,
+                .domain = geosun::splat::ErrorDomain::IO,
                 .detail = std::format("raw SPLT hydration failed: {}", error.what()),
                 .detection = LFS_SOURCE_SITE_CURRENT(),
             });
@@ -3247,7 +3247,7 @@ namespace lfs::core {
                 // Fill the preallocated parameters in place so the pool sees no full-size temporaries.
                 means_.copy_from(params.optimization.random ? positions.mul(scene_scale) : positions);
 
-                if (lfs::core::param::is_mrnf_strategy(params.optimization.strategy)) {
+                if (geosun::splat::core::param::is_mrnf_strategy(params.optimization.strategy)) {
                     if (num_points >= 3)
                         cuda::mrnf_knn_log_scales(means_, scaling_);
                     else
@@ -3285,7 +3285,7 @@ namespace lfs::core {
                 }
 
                 Tensor scaling_temp;
-                if (lfs::core::param::is_mrnf_strategy(params.optimization.strategy)) {
+                if (geosun::splat::core::param::is_mrnf_strategy(params.optimization.strategy)) {
                     scaling_temp = Tensor::zeros({num_points, 3}, Device::CUDA);
                     if (num_points >= 3)
                         cuda::mrnf_knn_log_scales(means_temp, scaling_temp);
@@ -3451,4 +3451,4 @@ namespace lfs::core {
         return true;
     }
 
-} // namespace lfs::core
+} // namespace geosun::splat::core

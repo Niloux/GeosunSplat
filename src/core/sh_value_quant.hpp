@@ -15,7 +15,7 @@
 #include <cstdint>
 #include <optional>
 
-namespace lfs::core::sh_value_quant {
+namespace geosun::splat::core::sh_value_quant {
 
     inline constexpr int kBlockSize = 256;
 
@@ -48,4 +48,4 @@ namespace lfs::core::sh_value_quant {
     LFS_CORE_API void set_enabled_for_testing(std::optional<bool> enabled);
     [[nodiscard]] LFS_CORE_API bool enabled();
 
-} // namespace lfs::core::sh_value_quant
+} // namespace geosun::splat::core::sh_value_quant

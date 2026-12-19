@@ -15,7 +15,7 @@
 #include <cuda_runtime.h>
 #include <type_traits>
 
-namespace lfs::core {
+namespace geosun::splat::core {
     namespace tensor_ops {
 
         // Cutoff below which Thrust is used (launch overhead dominates).
@@ -358,4 +358,4 @@ namespace lfs::core {
         }
 
     } // namespace tensor_ops
-} // namespace lfs::core
+} // namespace geosun::splat::core

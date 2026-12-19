@@ -7,7 +7,7 @@
 #include <cstdint>
 #include <cuda_runtime.h>
 
-namespace lfs::training::kernels {
+namespace geosun::splat::training::kernels {
 
     // Computes grad_alpha[h,w] = -sum_c(grad_image[..., c, ...] * bg_color[c]).
     void launch_fused_grad_alpha(
@@ -137,4 +137,4 @@ namespace lfs::training::kernels {
         float threshold,
         cudaStream_t stream = nullptr);
 
-} // namespace lfs::training::kernels
+} // namespace geosun::splat::training::kernels

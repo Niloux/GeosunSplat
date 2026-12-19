@@ -7,9 +7,9 @@
 
 #include <cuda_runtime.h>
 
-namespace lfs::training {
+namespace geosun::splat::training {
 
-    [[nodiscard]] lfs::core::Tensor erode_metrics_mask(
-        const lfs::core::Tensor& mask, int radius, cudaStream_t stream);
+    [[nodiscard]] geosun::splat::core::Tensor erode_metrics_mask(
+        const geosun::splat::core::Tensor& mask, int radius, cudaStream_t stream);
 
-} // namespace lfs::training
+} // namespace geosun::splat::training

@@ -9,7 +9,7 @@
 #include <ostream>
 #include <vector>
 
-namespace lfs::training {
+namespace geosun::splat::training {
 
     class AdamOptimizer;  // Forward declaration
     enum class ParamType; // Forward declaration
@@ -129,4 +129,4 @@ namespace lfs::training {
         std::vector<ParamType> params_to_update_; // Empty = only global LR
     };
 
-} // namespace lfs::training
+} // namespace geosun::splat::training

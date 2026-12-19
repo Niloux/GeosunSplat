@@ -9,7 +9,7 @@
 #include <cmath>
 #include <vector>
 
-namespace lfs::core {
+namespace geosun::splat::core {
 
     struct CameraPoseForScale {
         std::array<double, 3> center{};
@@ -72,4 +72,4 @@ namespace lfs::core {
         return std::max(scale, 1.0e-12);
     }
 
-} // namespace lfs::core
+} // namespace geosun::splat::core

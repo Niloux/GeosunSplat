@@ -11,7 +11,7 @@
 
 #include <cmath>
 
-namespace lfs::training::kernels {
+namespace geosun::splat::training::kernels {
     namespace {
 
         constexpr int kBlockSize = 256;
@@ -585,4 +585,4 @@ namespace lfs::training::kernels {
         LFS_CUDA_LAUNCH_CHECK(stream, "training.grazing_surfel.apply_regularization");
     }
 
-} // namespace lfs::training::kernels
+} // namespace geosun::splat::training::kernels

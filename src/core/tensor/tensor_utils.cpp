@@ -11,7 +11,7 @@
 #include <functional>
 #include <numeric>
 
-namespace lfs::core {
+namespace geosun::splat::core {
 
     // ============= Tensor Static Factory Methods =============
 
@@ -87,10 +87,10 @@ namespace lfs::core {
         return result;
     }
 
-} // namespace lfs::core
+} // namespace geosun::splat::core
 
 // ============= MemoryInfo Implementation =============
-namespace lfs::core {
+namespace geosun::splat::core {
 
     MemoryInfo MemoryInfo::cuda() {
         MemoryInfo info;
@@ -125,10 +125,10 @@ namespace lfs::core {
                  total_bytes / (1024.0 * 1024.0));
     }
 
-} // namespace lfs::core
+} // namespace geosun::splat::core
 
 // ============= Functional Operations Implementation =============
-namespace lfs::core::functional {
+namespace geosun::splat::core::functional {
 
     Tensor map(const Tensor& input, std::function<float(float)> func) {
         LFS_ASSERT_MSG(input.is_valid(),
@@ -217,4 +217,4 @@ namespace lfs::core::functional {
         return result;
     }
 
-} // namespace lfs::core::functional
+} // namespace geosun::splat::core::functional

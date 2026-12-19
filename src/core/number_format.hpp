@@ -8,7 +8,7 @@
 #include <cstddef>
 #include <string>
 
-namespace lfs::core {
+namespace geosun::splat::core {
 
     // Digits in groups of three for counts shown in the UI: 1234567 -> "1,234,567".
     template <std::integral T>
@@ -21,4 +21,4 @@ namespace lfs::core {
         return text;
     }
 
-} // namespace lfs::core
+} // namespace geosun::splat::core

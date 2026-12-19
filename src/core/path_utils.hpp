@@ -29,7 +29,7 @@
 // clang-format on
 #endif
 
-namespace lfs::core {
+namespace geosun::splat::core {
 
     /**
      * @brief Convert filesystem path to UTF-8 string for use with external libraries
@@ -316,7 +316,7 @@ namespace lfs::core {
     // UTF-8 representation for a filename-taking library at its I/O boundary.
     // Do not use this representation in UI, project JSON, or subprocess arguments.
     inline std::string path_to_native_utf8(const std::filesystem::path& path) {
-        return path_to_utf8(lfs::core::native_fs::native_path(path));
+        return path_to_utf8(geosun::splat::core::native_fs::native_path(path));
     }
 
     inline std::string path_to_generic_utf8(const std::filesystem::path& p) {
@@ -511,4 +511,4 @@ namespace lfs::core {
 #endif
     }
 
-} // namespace lfs::core
+} // namespace geosun::splat::core

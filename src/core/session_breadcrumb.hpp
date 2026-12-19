@@ -10,7 +10,7 @@
 #include <optional>
 #include <string>
 
-namespace lfs::core {
+namespace geosun::splat::core {
 
     struct LFS_CORE_API SessionBreadcrumb {
         std::uint64_t pid = 0;
@@ -28,4 +28,4 @@ namespace lfs::core {
     LFS_CORE_API void mark_clean_exit() noexcept;
     [[nodiscard]] LFS_CORE_API std::optional<SessionBreadcrumb> previous_session() noexcept;
 
-} // namespace lfs::core
+} // namespace geosun::splat::core

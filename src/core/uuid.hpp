@@ -15,7 +15,7 @@
 #include <string>
 #include <string_view>
 
-namespace lfs::core {
+namespace geosun::splat::core {
 
     struct LFS_CORE_API Uuid {
         std::array<std::uint8_t, 16> bytes{};
@@ -36,11 +36,11 @@ namespace lfs::core {
     // of all training and tensor pseudo-random number generators.
     [[nodiscard]] LFS_CORE_API Uuid generate_uuid_v4();
 
-} // namespace lfs::core
+} // namespace geosun::splat::core
 
 template <>
-struct std::hash<lfs::core::Uuid> {
-    [[nodiscard]] std::size_t operator()(const lfs::core::Uuid& uuid) const noexcept {
+struct std::hash<geosun::splat::core::Uuid> {
+    [[nodiscard]] std::size_t operator()(const geosun::splat::core::Uuid& uuid) const noexcept {
         std::size_t hash = sizeof(std::size_t) == 8
                                ? static_cast<std::size_t>(14695981039346656037ull)
                                : static_cast<std::size_t>(2166136261u);

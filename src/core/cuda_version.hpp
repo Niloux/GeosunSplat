@@ -7,7 +7,7 @@
 #include "core/export.hpp"
 #include <string>
 
-namespace lfs::core {
+namespace geosun::splat::core {
 
     // CUDA 12.8 minimum (NVIDIA driver 570+)
     // Format: major * 1000 + minor * 10
@@ -48,4 +48,4 @@ namespace lfs::core {
         return "cu128";
     }
 
-} // namespace lfs::core
+} // namespace geosun::splat::core

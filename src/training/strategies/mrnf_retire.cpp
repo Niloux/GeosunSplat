@@ -17,7 +17,7 @@
 #include <limits>
 #include <vector>
 
-namespace lfs::training {
+namespace geosun::splat::training {
 
     namespace {
 
@@ -64,7 +64,7 @@ namespace lfs::training {
             return;
         }
         if (_blend_peak.is_valid() && _blend_peak.numel() > 0) {
-            const cudaStream_t cur_stream = lfs::core::getCurrentCUDAStream();
+            const cudaStream_t cur_stream = geosun::splat::core::getCurrentCUDAStream();
             _blend_peak.sync_to_stream(cur_stream);
             _blend_peak.mul_(static_cast<float>(_blend_peak_scale));
             _blend_peak.set_stream(cur_stream);
@@ -73,7 +73,7 @@ namespace lfs::training {
     }
 
     void MRNF::ensure_peak_rows() {
-        using namespace lfs::core;
+        using namespace geosun::splat::core;
         const size_t n = _splat_data ? static_cast<size_t>(_splat_data->size()) : 0;
         const bool track_history = peak_rows_on();
         if (!track_history) {
@@ -97,7 +97,7 @@ namespace lfs::training {
         }
     }
 
-    lfs::core::Tensor MRNF::blend_peak_scratch(const int /*iter*/) {
+    geosun::splat::core::Tensor MRNF::blend_peak_scratch(const int /*iter*/) {
         if (!_params || !_splat_data || _splat_data->size() == 0) {
             return {};
         }
@@ -106,7 +106,7 @@ namespace lfs::training {
     }
 
     void MRNF::ensure_behind_distrust_rows() {
-        using namespace lfs::core;
+        using namespace geosun::splat::core;
         const size_t n = _splat_data ? static_cast<size_t>(_splat_data->size()) : 0;
         if (n == 0 || !_params ||
             _splat_data->means().device() != Device::CUDA) {
@@ -164,7 +164,7 @@ namespace lfs::training {
         constexpr float kFrontDecay = 0.92f;
         constexpr float kBackDecay = 0.92f;
         constexpr float kObsDecay = 0.85f;
-        const cudaStream_t cur_stream = lfs::core::getCurrentCUDAStream();
+        const cudaStream_t cur_stream = geosun::splat::core::getCurrentCUDAStream();
         _step_behind_front.sync_to_stream(cur_stream);
         _step_behind_back.sync_to_stream(cur_stream);
         _step_behind_confirm.sync_to_stream(cur_stream);
@@ -228,13 +228,13 @@ namespace lfs::training {
         }
         const double decay_d = std::pow(0.5, 1.0 / peak_half_life_steps());
         if (_has_step_vis_gids && _step_vis_gids_model_size == n &&
-            _blend_peak.device() == lfs::core::Device::CUDA) {
+            _blend_peak.device() == geosun::splat::core::Device::CUDA) {
             if (_blend_peak_scale * decay_d < 1e-4) {
                 flush_blend_peak_scale();
             }
             _blend_peak_scale *= decay_d;
             if (_step_vis_gids.is_valid() && _step_vis_gids.numel() > 0) {
-                const cudaStream_t cur_stream = lfs::core::getCurrentCUDAStream();
+                const cudaStream_t cur_stream = geosun::splat::core::getCurrentCUDAStream();
                 _step_vis_gids.sync_to_stream(cur_stream);
                 _step_blend_peak.sync_to_stream(cur_stream);
                 _blend_peak.sync_to_stream(cur_stream);
@@ -281,7 +281,7 @@ namespace lfs::training {
     // MRNF_RETIRE_DEAD_PEAK) and then those with the lowest reach. A faint splat that shows all of its
     // opacity stays; one that never reaches a photo, or only a small share of its opacity, goes. Their
     // slots go to growth where the error is. Adds them to prune_mask.
-    void MRNF::retire_lowest_reach(const int iter, lfs::core::Tensor& prune_mask) {
+    void MRNF::retire_lowest_reach(const int iter, geosun::splat::core::Tensor& prune_mask) {
         flush_blend_peak_scale();
         _last_retired = 0;
         if (!peak_rows_on()) {
@@ -298,8 +298,8 @@ namespace lfs::training {
         return static_cast<size_t>(MRNF_RETIRE_SHARE * taper * static_cast<float>(live));
     }
 
-    size_t MRNF::mark_retirees(const int iter, lfs::core::Tensor& prune_mask) {
-        using namespace lfs::core;
+    size_t MRNF::mark_retirees(const int iter, geosun::splat::core::Tensor& prune_mask) {
+        using namespace geosun::splat::core;
         const size_t n = static_cast<size_t>(_splat_data->size());
         const size_t active = active_count();
         if (_retire_first_iter < 0 && at_cap(active) && iter >= min_retire_iter()) {
@@ -343,8 +343,8 @@ namespace lfs::training {
 
     // Keep covered, size floor of this refine: MRNF_KEEP_COVERED_SIZE_FACTOR times the median largest
     // axis of the splats that stay live.
-    void MRNF::update_covered_size_floor(const lfs::core::Tensor& prune_mask) {
-        using namespace lfs::core;
+    void MRNF::update_covered_size_floor(const geosun::splat::core::Tensor& prune_mask) {
+        using namespace geosun::splat::core;
         _covered_log_size_floor = std::numeric_limits<float>::infinity();
         const size_t n = _splat_data ? static_cast<size_t>(_splat_data->size()) : 0;
         if (n == 0) {
@@ -370,8 +370,8 @@ namespace lfs::training {
     // Keep covered: a large splat whose reach (peak blend weight over opacity) is below
     // MRNF_COVERED_REACH sits behind others, so it cannot earn its opacity back. Its decays scale by
     // its reach and it is never retired. Returns that factor per row, 1 for every other row.
-    lfs::core::Tensor MRNF::covered_factor() const {
-        using namespace lfs::core;
+    geosun::splat::core::Tensor MRNF::covered_factor() const {
+        using namespace geosun::splat::core;
         const size_t n = _splat_data ? static_cast<size_t>(_splat_data->size()) : 0;
         if (!peak_rows_on() || n == 0 || _blend_peak.numel() != n || _renders.numel() != n) {
             return {};
@@ -392,4 +392,4 @@ namespace lfs::training {
         return factor;
     }
 
-} // namespace lfs::training
+} // namespace geosun::splat::training

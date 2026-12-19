@@ -26,7 +26,7 @@
 
 #include "kernel_stream.hpp"
 
-namespace lfs::training::mrnf_strategy {
+namespace geosun::splat::training::mrnf_strategy {
 
     namespace {
 
@@ -900,7 +900,7 @@ namespace lfs::training::mrnf_strategy {
         const int64_t* __restrict__ parents,
         const int64_t* __restrict__ children,
         size_t K) {
-        namespace rd = lfs::training::ray_depth;
+        namespace rd = geosun::splat::training::ray_depth;
         const size_t idx = threadIdx.x + blockIdx.x * static_cast<size_t>(blockDim.x);
         if (idx >= K)
             return;
@@ -1281,4 +1281,4 @@ namespace lfs::training::mrnf_strategy {
         LFS_CUDA_LAUNCH_CHECK(s, "training.mrnf.mark_camera_free_space_prune");
     }
 
-} // namespace lfs::training::mrnf_strategy
+} // namespace geosun::splat::training::mrnf_strategy

@@ -8,7 +8,7 @@
 #include <mutex>
 #include <vector>
 
-namespace lfs::core {
+namespace geosun::splat::core {
     namespace {
 
         struct RetiredStreamRegistry {
@@ -68,4 +68,4 @@ namespace lfs::core {
         return std::find(reg.streams.begin(), reg.streams.end(), stream) != reg.streams.end();
     }
 
-} // namespace lfs::core
+} // namespace geosun::splat::core

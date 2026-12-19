@@ -7,7 +7,7 @@
 #include "core/logger.hpp"
 #include "diagnostics/vram_profiler.hpp"
 
-namespace lfs::core {
+namespace geosun::splat::core {
 
     GlobalArenaManager& global_arena_manager() {
         static GlobalArenaManager manager;
@@ -52,7 +52,7 @@ namespace lfs::core {
 #endif
 
         const std::string label_text = label.empty() ? "unnamed" : std::string(label);
-        const auto profiler = lfs::diagnostics::VramProfiler::instance().snapshot();
+        const auto profiler = geosun::splat::diagnostics::VramProfiler::instance().snapshot();
         const auto& process = profiler.process;
         LOG_ERROR(
             "Arena VRAM failure snapshot label={} cuda_free={} MiB cuda_total={} MiB "
@@ -68,4 +68,4 @@ namespace lfs::core {
             static_cast<size_t>(pool_used >> 20));
     }
 
-} // namespace lfs::core
+} // namespace geosun::splat::core

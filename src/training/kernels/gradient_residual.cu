@@ -10,7 +10,7 @@
 #include <cstdint>
 #include <type_traits>
 
-namespace lfs::training::kernels {
+namespace geosun::splat::training::kernels {
     namespace {
         constexpr int BLOCK_SIZE = 256;
         constexpr int MAX_BLOCKS = 1024;
@@ -74,9 +74,9 @@ namespace lfs::training::kernels {
                 loss_sum += m * (hx + hy - 2.0f * epsilon);
                 weight_sum += m;
             }
-            loss_sum = lfs::core::warp_ops::block_reduce_sum(loss_sum);
+            loss_sum = geosun::splat::core::warp_ops::block_reduce_sum(loss_sum);
             __syncthreads();
-            weight_sum = lfs::core::warp_ops::block_reduce_sum(weight_sum);
+            weight_sum = geosun::splat::core::warp_ops::block_reduce_sum(weight_sum);
             if (threadIdx.x == 0) {
                 partial[blockIdx.x] = loss_sum;
                 partial[MAX_BLOCKS + blockIdx.x] = weight_sum;
@@ -90,9 +90,9 @@ namespace lfs::training::kernels {
                 loss_sum += partial[i];
                 weight_sum += partial[MAX_BLOCKS + i];
             }
-            loss_sum = lfs::core::warp_ops::block_reduce_sum(loss_sum);
+            loss_sum = geosun::splat::core::warp_ops::block_reduce_sum(loss_sum);
             __syncthreads();
-            weight_sum = lfs::core::warp_ops::block_reduce_sum(weight_sum);
+            weight_sum = geosun::splat::core::warp_ops::block_reduce_sum(weight_sum);
             if (threadIdx.x == 0) {
                 totals[0] = weight_sum > 0.0f ? weight / (2.0f * weight_sum) : 0.0f;
                 totals[1] = weight_sum;
@@ -162,7 +162,7 @@ namespace lfs::training::kernels {
     } // namespace
 
     void GradientResidualWorkspace::ensure_allocated() {
-        using namespace lfs::core;
+        using namespace geosun::splat::core;
         if (partial.is_valid())
             return;
         partial = Tensor::empty({2 * MAX_BLOCKS}, Device::CUDA);
@@ -171,11 +171,11 @@ namespace lfs::training::kernels {
     }
 
     // The loss, and its gradient added to `gradient` when one is given.
-    static lfs::core::Tensor run_gradient_residual(
-        const lfs::core::Tensor& image, const lfs::core::Tensor& target,
-        const lfs::core::Tensor& pixel_weight, lfs::core::Tensor* gradient,
+    static geosun::splat::core::Tensor run_gradient_residual(
+        const geosun::splat::core::Tensor& image, const geosun::splat::core::Tensor& target,
+        const geosun::splat::core::Tensor& pixel_weight, geosun::splat::core::Tensor* gradient,
         const float weight, GradientResidualWorkspace& workspace) {
-        using namespace lfs::core;
+        using namespace geosun::splat::core;
         if (weight == 0.0f)
             return {};
         LFS_ASSERT(image.device() == Device::CUDA && image.dtype() == DataType::Float32);
@@ -233,16 +233,16 @@ namespace lfs::training::kernels {
         return workspace.loss;
     }
 
-    lfs::core::Tensor gradient_residual_loss_gradient(
-        const lfs::core::Tensor& image, const lfs::core::Tensor& target,
-        const lfs::core::Tensor& pixel_weight, lfs::core::Tensor& gradient,
+    geosun::splat::core::Tensor gradient_residual_loss_gradient(
+        const geosun::splat::core::Tensor& image, const geosun::splat::core::Tensor& target,
+        const geosun::splat::core::Tensor& pixel_weight, geosun::splat::core::Tensor& gradient,
         const float weight, GradientResidualWorkspace& workspace) {
         return run_gradient_residual(image, target, pixel_weight, &gradient, weight, workspace);
     }
 
-    lfs::core::Tensor gradient_residual_loss(
-        const lfs::core::Tensor& image, const lfs::core::Tensor& target,
-        const lfs::core::Tensor& pixel_weight, const float weight, GradientResidualWorkspace& workspace) {
+    geosun::splat::core::Tensor gradient_residual_loss(
+        const geosun::splat::core::Tensor& image, const geosun::splat::core::Tensor& target,
+        const geosun::splat::core::Tensor& pixel_weight, const float weight, GradientResidualWorkspace& workspace) {
         return run_gradient_residual(image, target, pixel_weight, nullptr, weight, workspace);
     }
-} // namespace lfs::training::kernels
+} // namespace geosun::splat::training::kernels

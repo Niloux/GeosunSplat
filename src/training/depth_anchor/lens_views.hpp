@@ -7,7 +7,7 @@
 
 #include <cuda_runtime.h>
 
-namespace lfs::preprocessing {
+namespace geosun::splat::preprocessing {
 
     // [size, size, 3] face pixels resampled bilinearly from the [height, width, 3] lens image; mid-grey where
     // the lens holds no ray.
@@ -27,4 +27,4 @@ namespace lfs::preprocessing {
                           const float* scales, int faces, int pixels,
                           float* out_distance, float* out_normal, cudaStream_t stream);
 
-} // namespace lfs::preprocessing
+} // namespace geosun::splat::preprocessing

@@ -12,7 +12,7 @@
 #include <stdexcept>
 #include <utility>
 
-namespace lfs::training {
+namespace geosun::splat::training {
 
     // A frame can reuse one trailing allocation for scratch that dies between phases.
     // A forward prefix explicitly retained by the rasterizer stays live through backward.
@@ -192,4 +192,4 @@ namespace lfs::training {
         bool poison_ = false;
     };
 
-} // namespace lfs::training
+} // namespace geosun::splat::training

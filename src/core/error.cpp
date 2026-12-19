@@ -11,7 +11,7 @@
 #include <utility>
 #include <variant>
 
-namespace lfs {
+namespace geosun::splat {
 
     // Private, cold-path representation of a published Error. Never exposed
     // through error.hpp beyond the forward declaration; only reachable via
@@ -246,50 +246,50 @@ namespace lfs {
         : payload_(payload) {}
 
     ErrorCode Error::code() const noexcept {
-        LFS_ASSERT_MSG(payload_ != nullptr, "lfs::Error::code() called on an empty (success) handle");
+        LFS_ASSERT_MSG(payload_ != nullptr, "geosun::splat::Error::code() called on an empty (success) handle");
         return payload_->code;
     }
 
     ErrorDomain Error::domain() const noexcept {
-        LFS_ASSERT_MSG(payload_ != nullptr, "lfs::Error::domain() called on an empty (success) handle");
+        LFS_ASSERT_MSG(payload_ != nullptr, "geosun::splat::Error::domain() called on an empty (success) handle");
         return payload_->domain;
     }
 
     Severity Error::severity() const noexcept {
-        LFS_ASSERT_MSG(payload_ != nullptr, "lfs::Error::severity() called on an empty (success) handle");
+        LFS_ASSERT_MSG(payload_ != nullptr, "geosun::splat::Error::severity() called on an empty (success) handle");
         return payload_->severity;
     }
 
     Retryability Error::retryability() const noexcept {
         LFS_ASSERT_MSG(payload_ != nullptr,
-                       "lfs::Error::retryability() called on an empty (success) handle");
+                       "geosun::splat::Error::retryability() called on an empty (success) handle");
         return payload_->retryability;
     }
 
     std::string_view Error::user_message() const noexcept {
         LFS_ASSERT_MSG(payload_ != nullptr,
-                       "lfs::Error::user_message() called on an empty (success) handle");
+                       "geosun::splat::Error::user_message() called on an empty (success) handle");
         return payload_->user_message;
     }
 
     std::string_view Error::detail() const noexcept {
-        LFS_ASSERT_MSG(payload_ != nullptr, "lfs::Error::detail() called on an empty (success) handle");
+        LFS_ASSERT_MSG(payload_ != nullptr, "geosun::splat::Error::detail() called on an empty (success) handle");
         return payload_->detail;
     }
 
     std::span<const ErrorFrame> Error::frames() const noexcept {
-        LFS_ASSERT_MSG(payload_ != nullptr, "lfs::Error::frames() called on an empty (success) handle");
+        LFS_ASSERT_MSG(payload_ != nullptr, "geosun::splat::Error::frames() called on an empty (success) handle");
         return payload_->frames;
     }
 
     const std::optional<NativeError>& Error::native() const noexcept {
-        LFS_ASSERT_MSG(payload_ != nullptr, "lfs::Error::native() called on an empty (success) handle");
+        LFS_ASSERT_MSG(payload_ != nullptr, "geosun::splat::Error::native() called on an empty (success) handle");
         return payload_->native;
     }
 
     OperationId Error::operation_id() const noexcept {
         LFS_ASSERT_MSG(payload_ != nullptr,
-                       "lfs::Error::operation_id() called on an empty (success) handle");
+                       "geosun::splat::Error::operation_id() called on an empty (success) handle");
         return payload_->operation_id;
     }
 
@@ -299,7 +299,7 @@ namespace lfs {
 
     std::span<const Error> Error::suppressed() const noexcept {
         LFS_ASSERT_MSG(payload_ != nullptr,
-                       "lfs::Error::suppressed() called on an empty (success) handle");
+                       "geosun::splat::Error::suppressed() called on an empty (success) handle");
         return payload_->suppressed;
     }
 
@@ -403,7 +403,7 @@ namespace lfs {
                 what_cached_ = true;
             } catch (...) {
                 // LFS-CENSUS-OK(empty-catch): what() is noexcept; a static literal avoids allocating here.
-                return "lfs::Exception (formatting failed)";
+                return "geosun::splat::Exception (formatting failed)";
             }
         }
         return what_cache_.c_str();
@@ -411,7 +411,7 @@ namespace lfs {
 
     std::string format_for_developer(const Error& error) {
         std::string out = std::format(
-            "lfs::Error[{}/{}] severity={} retryability={}\n", to_string(error.code()),
+            "geosun::splat::Error[{}/{}] severity={} retryability={}\n", to_string(error.code()),
             to_string(error.domain()), to_c_string(error.severity()), to_c_string(error.retryability()));
         if (error.operation_id().has_value()) {
             out += std::format("  operation_id={}\n", error.operation_id().value());
@@ -491,9 +491,9 @@ namespace lfs {
         return std::move(error).with_context(std::move(operation), source);
     }
 
-} // namespace lfs
+} // namespace geosun::splat
 
-namespace lfs::core {
+namespace geosun::splat::core {
 
     namespace {
 
@@ -557,4 +557,4 @@ namespace lfs::core {
         return std::move(error).with_context(failure.operation ? failure.operation : "allocate", site);
     }
 
-} // namespace lfs::core
+} // namespace geosun::splat::core

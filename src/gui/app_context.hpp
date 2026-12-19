@@ -20,7 +20,7 @@
 #include <string>
 #include <vector>
 
-namespace lfs::gui {
+namespace geosun::splat::gui {
 
     enum class ToastLevel {
         Info,
@@ -30,7 +30,7 @@ namespace lfs::gui {
     };
 
     struct GuiAppContext {
-        lfs::app::TrainingSession& session;
+        geosun::splat::app::TrainingSession& session;
         ViewportBridge& viewport_bridge;
         D3D11Host& host;
         CudaViewportRenderer& renderer;
@@ -45,9 +45,9 @@ namespace lfs::gui {
 
         float frame_dt = 1.0f / 60.0f;
         float dpi_scale = 1.0f;
-        lfs::app::TrainingStats stats{};
-        lfs::app::ExportStatus export_status{};
-        lfs::app::LoadingStatus loading_status{};
+        geosun::splat::app::TrainingStats stats{};
+        geosun::splat::app::ExportStatus export_status{};
+        geosun::splat::app::LoadingStatus loading_status{};
 
         bool sidebar_open = true;
         float sidebar_width = 340.0f;
@@ -88,7 +88,7 @@ namespace lfs::gui {
         bool training_render_pending = false;
         bool pause_viewport_during_training = false;
         double last_train_viewport_render_sec = -10.0;
-        lfs::app::SessionState prev_session_state = lfs::app::SessionState::Idle;
+        geosun::splat::app::SessionState prev_session_state = geosun::splat::app::SessionState::Idle;
         size_t loss_plot_src_count = 0;
         float loss_plot_last_iter = 0.0f;
         std::vector<float> loss_plot_iters;
@@ -114,4 +114,4 @@ namespace lfs::gui {
         void showToast(const std::string& message, double now_sec, ToastLevel level = ToastLevel::Success);
     };
 
-} // namespace lfs::gui
+} // namespace geosun::splat::gui

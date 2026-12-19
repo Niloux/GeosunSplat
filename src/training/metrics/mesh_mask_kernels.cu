@@ -18,21 +18,21 @@
 #include <limits>
 #include <nvtx3/nvToolsExt.h>
 
-namespace lfs::training {
+namespace geosun::splat::training {
     namespace {
         constexpr int POINT_THREADS = 256;
 
         __device__ __forceinline__ void apply_distortion(
             const float x, const float y,
-            const lfs::core::UndistortParams& params,
+            const geosun::splat::core::UndistortParams& params,
             float& dx, float& dy) {
-            lfs::core::detail::apply_distortion(
+            geosun::splat::core::detail::apply_distortion(
                 x, y, params.model_type, params.distortion, params.num_distortion, dx, dy);
         }
 
         __global__ void splat_points_kernel(const float* __restrict__ means, const int count,
                                             const MeshMaskCamera camera, const int radius,
-                                            const bool distorted, const lfs::core::UndistortParams distortion,
+                                            const bool distorted, const geosun::splat::core::UndistortParams distortion,
                                             uint8_t* __restrict__ mask) {
             const int i = blockIdx.x * blockDim.x + threadIdx.x;
             if (i >= count)
@@ -94,31 +94,31 @@ namespace lfs::training {
         }
     } // namespace
 
-    lfs::core::Tensor splat_point_coverage(const lfs::core::Tensor& means, const MeshMaskCamera& camera, const int radius,
-                                           const int close, const lfs::core::UndistortParams* distortion,
+    geosun::splat::core::Tensor splat_point_coverage(const geosun::splat::core::Tensor& means, const MeshMaskCamera& camera, const int radius,
+                                           const int close, const geosun::splat::core::UndistortParams* distortion,
                                            cudaStream_t stream) {
-        LFS_ASSERT_MSG(means.device() == lfs::core::Device::CUDA && means.dtype() == lfs::core::DataType::Float32 &&
+        LFS_ASSERT_MSG(means.device() == geosun::splat::core::Device::CUDA && means.dtype() == geosun::splat::core::DataType::Float32 &&
                            means.ndim() == 2 && means.shape()[1] == 3,
                        "Point mask means must be a CUDA Float32 [N,3] tensor");
         LFS_ASSERT_MSG(camera.width > 0 && camera.height > 0 && radius >= 0 && close >= 0,
                        "Point mask camera size and radii must be valid");
         stream = resolve_stream(stream);
         nvtxRangePush("splat_point_coverage");
-        const lfs::core::CUDAStreamGuard stream_guard(stream);
+        const geosun::splat::core::CUDAStreamGuard stream_guard(stream);
         means.sync_to_stream(stream);
         const auto points = means.contiguous();
         const size_t pixels = static_cast<size_t>(camera.width) * camera.height;
-        auto mask = lfs::core::Tensor::zeros({static_cast<size_t>(camera.height), static_cast<size_t>(camera.width)},
-                                             lfs::core::Device::CUDA, lfs::core::DataType::UInt8);
+        auto mask = geosun::splat::core::Tensor::zeros({static_cast<size_t>(camera.height), static_cast<size_t>(camera.width)},
+                                             geosun::splat::core::Device::CUDA, geosun::splat::core::DataType::UInt8);
         const int count = static_cast<int>(points.shape()[0]);
         if (count > 0) {
             splat_points_kernel<<<(count + POINT_THREADS - 1) / POINT_THREADS, POINT_THREADS, 0, stream>>>(
                 points.ptr<float>(), count, camera, radius, distortion != nullptr,
-                distortion ? *distortion : lfs::core::UndistortParams{}, mask.ptr<uint8_t>());
+                distortion ? *distortion : geosun::splat::core::UndistortParams{}, mask.ptr<uint8_t>());
             LFS_CUDA_LAUNCH_CHECK(stream, "training.point_mask.splat");
         }
         if (close > 0) {
-            auto scratch = lfs::core::Tensor::empty(mask.shape(), lfs::core::Device::CUDA, lfs::core::DataType::UInt8);
+            auto scratch = geosun::splat::core::Tensor::empty(mask.shape(), geosun::splat::core::Device::CUDA, geosun::splat::core::DataType::UInt8);
             const int blocks = static_cast<int>((pixels + POINT_THREADS - 1) / POINT_THREADS);
             for (const bool dilate : {true, false}) {
                 morphology_pass_kernel<<<blocks, POINT_THREADS, 0, stream>>>(
@@ -133,4 +133,4 @@ namespace lfs::training {
         return mask;
     }
 
-} // namespace lfs::training
+} // namespace geosun::splat::training

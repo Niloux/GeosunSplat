@@ -26,7 +26,7 @@
 #include <string>
 #include <vector>
 
-namespace lfs::core {
+namespace geosun::splat::core {
 
     namespace {
         std::atomic<size_t> g_measured_frame_headroom{0};
@@ -663,4 +663,4 @@ namespace lfs::core {
         }
     }
 
-} // namespace lfs::core
+} // namespace geosun::splat::core

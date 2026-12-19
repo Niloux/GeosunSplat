@@ -7,7 +7,7 @@
 #include "core/cuda_error.hpp"
 #include "core/tensor/internal/cuda_stream_context.hpp"
 
-namespace lfs::core::cuda {
+namespace geosun::splat::core::cuda {
     namespace {
         constexpr unsigned threads = 256;
         template <bool Aligned>
@@ -125,4 +125,4 @@ namespace lfs::core::cuda {
         }
         return bytes;
     }
-} // namespace lfs::core::cuda
+} // namespace geosun::splat::core::cuda

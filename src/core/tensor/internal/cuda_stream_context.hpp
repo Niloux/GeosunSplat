@@ -10,7 +10,7 @@
 #include "core/export.hpp"
 #include "core/tensor_fwd.hpp"
 
-namespace lfs::core {
+namespace geosun::splat::core {
 
     // Thread-local current CUDA stream (PyTorch-style).
     // Exported from lfs_core so the singleton is shared across DSO boundaries.
@@ -59,4 +59,4 @@ namespace lfs::core {
         cudaStream_t prev_stream_;
     };
 
-} // namespace lfs::core
+} // namespace geosun::splat::core

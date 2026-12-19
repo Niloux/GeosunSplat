@@ -23,7 +23,7 @@
 #include <cstdlib>
 #include <cstring>
 
-namespace lfs::training::joint_adam {
+namespace geosun::splat::training::joint_adam {
 
     inline constexpr int kBlockSize = 256;
     inline constexpr float kEps = 1e-15f;
@@ -214,4 +214,4 @@ namespace lfs::training::joint_adam {
     /// Legacy uint8 + per-primitive scales.
     inline constexpr std::size_t kOptimBpsLegacySh3 = 172;
 
-} // namespace lfs::training::joint_adam
+} // namespace geosun::splat::training::joint_adam

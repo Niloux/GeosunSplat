@@ -5,7 +5,7 @@
 #include "core/image_loader.hpp"
 #include <cassert>
 
-namespace lfs::core {
+namespace geosun::splat::core {
 
     static ImageLoadFunc g_image_loader;
 
@@ -23,4 +23,4 @@ namespace lfs::core {
         return g_image_loader(params);
     }
 
-} // namespace lfs::core
+} // namespace geosun::splat::core

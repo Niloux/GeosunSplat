@@ -12,7 +12,7 @@
 #include <cstdint>
 #include <vector>
 
-namespace lfs::core {
+namespace geosun::splat::core {
 
     struct TextureImage {
         std::vector<uint8_t> pixels;
@@ -121,4 +121,4 @@ namespace lfs::core {
         uint64_t id_ = next_id();
     };
 
-} // namespace lfs::core
+} // namespace geosun::splat::core

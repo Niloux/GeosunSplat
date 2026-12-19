@@ -13,7 +13,7 @@
 #include <cuda_runtime.h>
 #include <mma.h>
 
-namespace lfs::core::nn::kernels {
+namespace geosun::splat::core::nn::kernels {
     namespace {
 
         __device__ __forceinline__ float load_a_f32(const float* a, int row, int col, int m,
@@ -1066,4 +1066,4 @@ namespace lfs::core::nn::kernels {
                               static_cast<const float*>(scale));
     }
 
-} // namespace lfs::core::nn::kernels
+} // namespace geosun::splat::core::nn::kernels

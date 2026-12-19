@@ -15,7 +15,7 @@
 #include <type_traits>
 #include <utility>
 
-namespace lfs::core {
+namespace geosun::splat::core {
 
     // Device allocation made outside the tensor pool, such as kernel scratch.
     // When the device is full it relieves memory pressure and retries once,
@@ -139,7 +139,7 @@ namespace lfs::core {
             ptr_ = allocator_.allocate(bytes, stream, label);
             LFS_ASSERT_MSG(
                 ptr_ != nullptr,
-                ::lfs::core::detail::format_cuda_safe("CUDA allocation for '{}' returned null ({} bytes)", label, bytes));
+                ::geosun::splat::core::detail::format_cuda_safe("CUDA allocation for '{}' returned null ({} bytes)", label, bytes));
             bytes_ = bytes;
             stream_ = stream;
             try {
@@ -248,4 +248,4 @@ namespace lfs::core {
         workspace.run(operation);
     }
 
-} // namespace lfs::core
+} // namespace geosun::splat::core

@@ -13,7 +13,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace lfs::core {
+namespace geosun::splat::core {
     namespace {
 
         constexpr float kShC0 = 0.28209479177387814f;
@@ -327,4 +327,4 @@ namespace lfs::core {
         return bg_id;
     }
 
-} // namespace lfs::core
+} // namespace geosun::splat::core

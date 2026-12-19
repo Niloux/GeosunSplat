@@ -21,11 +21,11 @@
 #include <cuda_runtime.h>
 #include <functional>
 
-namespace lfs::training {
+namespace geosun::splat::training {
     class AdamOptimizer;
 }
 
-namespace lfs::training::morton {
+namespace geosun::splat::training::morton {
 
     [[nodiscard]] inline bool should_reorder(
         const int iter,
@@ -72,12 +72,12 @@ namespace lfs::training::morton {
 
     struct ReorderResult {
         bool applied = false;
-        lfs::core::Tensor permutation; // Int64 [N], dest i <- src perm[i]
+        geosun::splat::core::Tensor permutation; // Int64 [N], dest i <- src perm[i]
     };
 
     /// Hands each extra row-indexed tensor to the visitor; a reorder calls it
     /// once to size its scratch and once to permute the rows with the model.
-    using RowVisitor = std::function<void(lfs::core::Tensor&)>;
+    using RowVisitor = std::function<void(geosun::splat::core::Tensor&)>;
     using RowSource = std::function<void(const RowVisitor&)>;
 
     /// dest[i] <- src[perm[i]] for shN. q16 gather-decodes each dest 256-block
@@ -85,7 +85,7 @@ namespace lfs::training::morton {
     /// swizzled gather path.
     void permute_shN(
         core::SplatData& splat,
-        const lfs::core::Tensor& perm,
+        const geosun::splat::core::Tensor& perm,
         cudaStream_t stream = nullptr);
 
     /// Apply Morton ordering to all per-Gaussian model parameters, optimizer
@@ -93,9 +93,9 @@ namespace lfs::training::morton {
     /// (and logs at debug) when FrozenRange spans are active, and leaves
     /// everything untouched when its buffers do not fit in VRAM.
     [[nodiscard]] ReorderResult apply_morton_reorder(
-        lfs::core::SplatData& splat,
+        geosun::splat::core::SplatData& splat,
         AdamOptimizer* optimizer = nullptr,
         cudaStream_t stream = nullptr,
         const RowSource& extra_rows = {});
 
-} // namespace lfs::training::morton
+} // namespace geosun::splat::training::morton

@@ -9,7 +9,7 @@
 #include <span>
 #include <string>
 
-namespace lfs::training {
+namespace geosun::splat::training {
 
     struct ImageCaption {
         int x = 0; // left edge of the tile the caption names
@@ -23,7 +23,7 @@ namespace lfs::training {
 
     // Captions on a dark band, [3, height, width] Float32 on the GPU. Without a readable font the band stays empty
     // and keeps its size, so saved images keep their layout.
-    [[nodiscard]] lfs::core::Tensor caption_band(std::span<const ImageCaption> captions, int width, int height,
+    [[nodiscard]] geosun::splat::core::Tensor caption_band(std::span<const ImageCaption> captions, int width, int height,
                                                  const std::filesystem::path& font = default_caption_font());
 
-} // namespace lfs::training
+} // namespace geosun::splat::training

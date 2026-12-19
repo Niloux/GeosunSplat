@@ -7,7 +7,7 @@
 
 #include <cstddef>
 
-namespace lfs::core {
+namespace geosun::splat::core {
 
     // Device bytes that zeros_direct storages have committed past the rows
     // their tensors have grown into (see Tensor::commit_rows): memory already
@@ -18,4 +18,4 @@ namespace lfs::core {
     // maps them again. Returns the bytes released.
     LFS_CORE_API std::size_t release_lazy_direct_storage_ahead();
 
-} // namespace lfs::core
+} // namespace geosun::splat::core

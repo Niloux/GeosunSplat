@@ -20,7 +20,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace lfs::gui::theme {
+namespace geosun::splat::gui::theme {
 
     namespace {
         ImGuiStyle g_base_style{};
@@ -192,7 +192,7 @@ namespace lfs::gui::theme {
 
         auto fonts_dir = exe_dir / "assets" / "fonts";
         if (!fileExists(fonts_dir / "Inter-Regular.ttf")) {
-            const auto fallback_dir = lfs::core::getFontsDir();
+            const auto fallback_dir = geosun::splat::core::getFontsDir();
             if (fileExists(fallback_dir / "Inter-Regular.ttf")) {
                 fonts_dir = fallback_dir;
             }
@@ -1460,4 +1460,4 @@ namespace lfs::gui::theme {
         return res;
     }
 
-} // namespace lfs::gui::theme
+} // namespace geosun::splat::gui::theme

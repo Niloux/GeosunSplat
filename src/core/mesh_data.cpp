@@ -8,7 +8,7 @@
 #include <stdexcept>
 #include <utility>
 
-namespace lfs::core {
+namespace geosun::splat::core {
 
     uint64_t MeshData::next_id() {
         static std::atomic<uint64_t> counter{0};
@@ -117,4 +117,4 @@ namespace lfs::core {
         mark_dirty();
     }
 
-} // namespace lfs::core
+} // namespace geosun::splat::core

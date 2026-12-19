@@ -6,7 +6,7 @@
 
 #include <cuda_runtime.h>
 
-namespace lfs::training {
+namespace geosun::splat::training {
 
     struct EffectiveRankPenalty {
         float value = 0.0f;
@@ -55,4 +55,4 @@ namespace lfs::training {
         return out;
     }
 
-} // namespace lfs::training
+} // namespace geosun::splat::training

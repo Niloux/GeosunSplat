@@ -17,7 +17,7 @@
 #include <string_view>
 #include <vector>
 
-namespace lfs::io {
+namespace geosun::splat::io {
 
     inline constexpr size_t kMaxMissingDatasetImageExamples = 5;
 
@@ -82,31 +82,31 @@ namespace lfs::io {
         }
         const std::string summary = format_missing_dataset_images_warning(names);
         log_missing_dataset_images(names);
-        lfs::ErrorBus::instance().publish(lfs::ErrorNotification{
-            .error = lfs::make_error(lfs::ErrorInit{
-                .code = lfs::ErrorCode::NotFound,
-                .domain = lfs::ErrorDomain::IO,
-                .severity = lfs::Severity::Warning,
-                .retryability = lfs::Retryability::NotRetryable,
+        geosun::splat::ErrorBus::instance().publish(geosun::splat::ErrorNotification{
+            .error = geosun::splat::make_error(geosun::splat::ErrorInit{
+                .code = geosun::splat::ErrorCode::NotFound,
+                .domain = geosun::splat::ErrorDomain::IO,
+                .severity = geosun::splat::Severity::Warning,
+                .retryability = geosun::splat::Retryability::NotRetryable,
                 .user_message = summary,
                 .detail = summary,
                 .detection = LFS_SOURCE_SITE_CURRENT(),
-                .fields = lfs::SmallFields{}
+                .fields = geosun::splat::SmallFields{}
                               .add("missing_count", static_cast<std::int64_t>(names.size()))
                               .add("examples", join_missing_dataset_image_examples(names)),
             }),
-            .surface = lfs::ErrorSurface::Toast,
+            .surface = geosun::splat::ErrorSurface::Toast,
             .actions = {},
-            .operation_id = lfs::OperationId::generate(),
+            .operation_id = geosun::splat::OperationId::generate(),
         });
     }
 
     [[nodiscard]] inline Diagnostic missing_dataset_images_diagnostic(
         const std::vector<std::string>& names) {
         return Diagnostic{
-            .code = lfs::ErrorCode::NotFound,
+            .code = geosun::splat::ErrorCode::NotFound,
             .message = format_missing_dataset_images_warning(names),
-            .fields = lfs::SmallFields{}
+            .fields = geosun::splat::SmallFields{}
                           .add("missing_count", static_cast<std::int64_t>(names.size()))
                           .add("examples", join_missing_dataset_image_examples(names)),
         };
@@ -129,34 +129,34 @@ namespace lfs::io {
         }
         const std::string summary = format_unreadable_dataset_images_warning(names);
         LOG_WARN("{}", summary);
-        lfs::ErrorBus::instance().publish(lfs::ErrorNotification{
-            .error = lfs::make_error(lfs::ErrorInit{
-                .code = lfs::ErrorCode::DataLoss,
-                .domain = lfs::ErrorDomain::IO,
-                .severity = lfs::Severity::Warning,
-                .retryability = lfs::Retryability::NotRetryable,
+        geosun::splat::ErrorBus::instance().publish(geosun::splat::ErrorNotification{
+            .error = geosun::splat::make_error(geosun::splat::ErrorInit{
+                .code = geosun::splat::ErrorCode::DataLoss,
+                .domain = geosun::splat::ErrorDomain::IO,
+                .severity = geosun::splat::Severity::Warning,
+                .retryability = geosun::splat::Retryability::NotRetryable,
                 .user_message = summary,
                 .detail = summary,
                 .detection = LFS_SOURCE_SITE_CURRENT(),
-                .fields = lfs::SmallFields{}
+                .fields = geosun::splat::SmallFields{}
                               .add("unreadable_count", static_cast<std::int64_t>(names.size()))
                               .add("examples", join_missing_dataset_image_examples(names)),
             }),
-            .surface = lfs::ErrorSurface::Toast,
+            .surface = geosun::splat::ErrorSurface::Toast,
             .actions = {},
-            .operation_id = lfs::OperationId::generate(),
+            .operation_id = geosun::splat::OperationId::generate(),
         });
     }
 
     [[nodiscard]] inline Diagnostic unreadable_dataset_images_diagnostic(
         const std::vector<std::string>& names) {
         return Diagnostic{
-            .code = lfs::ErrorCode::DataLoss,
+            .code = geosun::splat::ErrorCode::DataLoss,
             .message = format_unreadable_dataset_images_warning(names),
-            .fields = lfs::SmallFields{}
+            .fields = geosun::splat::SmallFields{}
                           .add("unreadable_count", static_cast<std::int64_t>(names.size()))
                           .add("examples", join_missing_dataset_image_examples(names)),
         };
     }
 
-} // namespace lfs::io
+} // namespace geosun::splat::io

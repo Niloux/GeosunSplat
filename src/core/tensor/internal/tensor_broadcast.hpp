@@ -9,7 +9,7 @@
 #include <span>
 #include <vector>
 
-namespace lfs::core {
+namespace geosun::splat::core {
 
     class Tensor;
     class TensorShape;
@@ -103,4 +103,4 @@ namespace lfs::core {
     // Single function to handle all broadcasting
     Tensor broadcast_to(const Tensor& src, const TensorShape& target);
 
-} // namespace lfs::core
+} // namespace geosun::splat::core

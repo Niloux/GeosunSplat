@@ -11,7 +11,7 @@
 #include <cstring>
 #include <format>
 
-namespace lfs::core {
+namespace geosun::splat::core {
 
     static thread_local cudaStream_t tl_current_stream = nullptr;
 
@@ -141,4 +141,4 @@ namespace lfs::core {
         return execution_stream;
     }
 
-} // namespace lfs::core
+} // namespace geosun::splat::core

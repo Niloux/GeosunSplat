@@ -10,7 +10,7 @@
 #include "io/exporter.hpp"
 #include "io/loader.hpp"
 
-namespace lfs::io {
+namespace geosun::splat::io {
 
     namespace ply_constants {
         constexpr float DEFAULT_LOG_SCALE = -5.0f;
@@ -27,7 +27,7 @@ namespace lfs::io {
     // Load PLY as Gaussian splat (with opacity, scaling, rotation, SH). Internal
     // Result end to end (Section 5.4); PLYLoader adapts to the legacy io::Result
     // surface at the loader boundary.
-    lfs::Result<LoadOutcome<SplatData>> load_ply(const std::filesystem::path& filepath,
+    geosun::splat::Result<LoadOutcome<SplatData>> load_ply(const std::filesystem::path& filepath,
                                                  const LoadOptions& options = {});
 
     // Override the streamed q16 encode band (primitives). Must be a multiple of
@@ -35,7 +35,7 @@ namespace lfs::io {
     void set_ply_q16_band_prims_for_tests(std::size_t band_prims);
 
     // Load PLY as simple point cloud (xyz + optional colors and normals)
-    std::expected<lfs::core::PointCloud, std::string> load_ply_point_cloud(const std::filesystem::path& filepath,
+    std::expected<geosun::splat::core::PointCloud, std::string> load_ply_point_cloud(const std::filesystem::path& filepath,
                                                                            const LoadOptions& options);
 
-} // namespace lfs::io
+} // namespace geosun::splat::io

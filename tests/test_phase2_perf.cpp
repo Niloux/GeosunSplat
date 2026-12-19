@@ -31,7 +31,7 @@ namespace {
         if (!has_cuda_device()) {
             GTEST_SKIP() << "CUDA device required";
         }
-        using namespace lfs::core;
+        using namespace geosun::splat::core;
 
         constexpr uint32_t kW = 128;
         constexpr uint32_t kH = 96;
@@ -207,8 +207,8 @@ namespace {
         if (!has_cuda_device()) {
             GTEST_SKIP() << "CUDA device required";
         }
-        using namespace lfs::core;
-        using namespace lfs::training;
+        using namespace geosun::splat::core;
+        using namespace geosun::splat::training;
 
         // 768 splats = 3 blocks of 256:
         // Block 0: blend_peak > 0 on first 64 splats + non-zero gradients
@@ -328,7 +328,7 @@ namespace {
         if (!has_cuda_device()) {
             GTEST_SKIP() << "CUDA device required";
         }
-        using namespace lfs::core;
+        using namespace geosun::splat::core;
 
         // 512 splats = 2 blocks of 256; only subset in block 0 is visible via vis_gids / blend_peak.
         constexpr int kN = 512;
@@ -427,8 +427,8 @@ namespace {
         if (!has_cuda_device()) {
             GTEST_SKIP() << "CUDA device required";
         }
-        using namespace lfs::core;
-        using namespace lfs::training::mrnf_strategy;
+        using namespace geosun::splat::core;
+        using namespace geosun::splat::training::mrnf_strategy;
 
         constexpr size_t kN = 512;
         const std::vector<int32_t> vis_host = {3, 17, 64, 129, 255, 410, 511};
@@ -521,8 +521,8 @@ namespace {
         if (!has_cuda_device()) {
             GTEST_SKIP() << "CUDA device required";
         }
-        using namespace lfs::core;
-        using namespace lfs::training::mrnf_strategy;
+        using namespace geosun::splat::core;
+        using namespace geosun::splat::training::mrnf_strategy;
 
         constexpr size_t kN = 10;
         // 0: low opacity (-6.0) -> prune
@@ -604,7 +604,7 @@ namespace {
         if (!has_cuda_device()) {
             GTEST_SKIP() << "CUDA device required";
         }
-        using namespace lfs::core;
+        using namespace geosun::splat::core;
 
         constexpr size_t kN = 5;
         // 0: behind camera (z=-2) giant -> ignored (0)
@@ -632,7 +632,7 @@ namespace {
         const Tensor cam_pos = Tensor::zeros({3}, Device::CUDA);
         Tensor shares = Tensor::from_vector({0.0f, 0.0f, 0.0f, 0.0f, 1.0f}, {kN}, Device::CUDA);
 
-        lfs::training::kernels::launch_accumulate_culled_front_screen_share(
+        geosun::splat::training::kernels::launch_accumulate_culled_front_screen_share(
             means.ptr<float>(), scales.ptr<float>(), ops.ptr<float>(), quats.ptr<float>(),
             viewmat.ptr<float>(), cam_pos.ptr<float>(),
             false, 1.0f, 1.0f, 0.1f, shares.ptr<float>(), kN);

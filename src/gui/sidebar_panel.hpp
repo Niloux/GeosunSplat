@@ -6,9 +6,9 @@
 
 #include "app_context.hpp"
 
-namespace lfs::gui {
+namespace geosun::splat::gui {
 
     void draw_sidebar_panel(
         GuiAppContext& ctx, float body_y, float body_h, float cur_sidebar_w, float target_sidebar_w);
 
-} // namespace lfs::gui
+} // namespace geosun::splat::gui

@@ -11,7 +11,7 @@
 #include <string>
 #include <vector>
 
-namespace lfs::diagnostics {
+namespace geosun::splat::diagnostics {
 
     /// Independent measured reservations that may be summed against NVML process_used.
     /// Order matches HUD_DESIGN.md §3.2. Root F is included on Linux (L0: NVML compute
@@ -142,4 +142,4 @@ namespace lfs::diagnostics {
     [[nodiscard]] LFS_DIAGNOSTICS_API PeakExCacheLedger
     buildPeakExCacheLedger(const PeakExCacheInputs& in);
 
-} // namespace lfs::diagnostics
+} // namespace geosun::splat::diagnostics

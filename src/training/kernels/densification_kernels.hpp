@@ -7,7 +7,7 @@
 #include <cstdint>
 #include <cuda_runtime.h>
 
-namespace lfs::training::kernels {
+namespace geosun::splat::training::kernels {
 
     /**
      * @brief Custom CUDA kernels for Gaussian densification (LAS path).
@@ -211,4 +211,4 @@ namespace lfs::training::kernels {
         size_t n,
         cudaStream_t stream = nullptr);
 
-} // namespace lfs::training::kernels
+} // namespace geosun::splat::training::kernels

@@ -4,7 +4,7 @@
 
 #include "trainer_step_internal.hpp"
 
-namespace lfs::training {
+namespace geosun::splat::training {
     using namespace trainer_detail;
     namespace {
         PPISPRenderOverrides toRenderOverrides(const PPISPViewportOverrides& ov) {
@@ -30,7 +30,7 @@ namespace lfs::training {
         }
     } // namespace
 
-    lfs::Result<int> Trainer::camera_slot_count() const {
+    geosun::splat::Result<int> Trainer::camera_slot_count() const {
         // Training and checkpoint state use the original camera UID as the slot.
         // Disabled, missing-image and evaluation cameras must not shrink that space.
         int camera_slots = 0;
@@ -42,8 +42,8 @@ namespace lfs::training {
         for (const auto& camera : cameras) {
             const int uid = camera->uid();
             if (uid < 0 || uid == std::numeric_limits<int>::max()) {
-                return lfs::make_error({.code = lfs::ErrorCode::BoundsViolation,
-                                        .domain = lfs::ErrorDomain::Training,
+                return geosun::splat::make_error({.code = geosun::splat::ErrorCode::BoundsViolation,
+                                        .domain = geosun::splat::ErrorDomain::Training,
                                         .user_message = std::format("Invalid camera UID {} for bilateral grid", uid),
                                         .detection = LFS_SOURCE_SITE_CURRENT()});
             }
@@ -52,10 +52,10 @@ namespace lfs::training {
         return camera_slots;
     }
 
-    lfs::Status Trainer::initialize_calibration_correction() {
+    geosun::splat::Status Trainer::initialize_calibration_correction() {
         auto slots = camera_slot_count();
         if (!slots)
-            return lfs::Status::failure(std::move(slots).error());
+            return geosun::splat::Status::failure(std::move(slots).error());
         calibration_correction_ = std::make_unique<CalibrationCorrection>(*slots);
         return {};
     }
@@ -306,7 +306,7 @@ namespace lfs::training {
     std::expected<void, std::string> attach_rolling_shutter_from_dataset(
         const std::filesystem::path& data_path,
         const bool undistort,
-        const std::vector<std::shared_ptr<lfs::core::Camera>>& cameras) {
+        const std::vector<std::shared_ptr<geosun::splat::core::Camera>>& cameras) {
         clear_rolling_shutter(cameras);
         auto table = read_rolling_shutter(data_path);
         if (!table) {
@@ -331,7 +331,7 @@ namespace lfs::training {
     }
 
     std::expected<void, std::string> Trainer::initialize_rolling_shutter(
-        const std::vector<std::shared_ptr<lfs::core::Camera>>& cameras) {
+        const std::vector<std::shared_ptr<geosun::splat::core::Camera>>& cameras) {
         return attach_rolling_shutter_from_dataset(
             params_.dataset.data_path, false, cameras);
     }
@@ -348,10 +348,10 @@ namespace lfs::training {
                 if (cam && ppisp.is_known_frame(cam->uid())) {
                     uids.push_back(cam->uid());
                     paths.push_back(cam->image_path());
-                    rel_names.push_back(lfs::core::utf8_to_path(cam->image_name()));
+                    rel_names.push_back(geosun::splat::core::utf8_to_path(cam->image_name()));
                 }
             }
-            const auto exifs = lfs::core::photo_exif_for_training_images(paths, data_path, rel_names);
+            const auto exifs = geosun::splat::core::photo_exif_for_training_images(paths, data_path, rel_names);
             struct Entry {
                 int uid;
                 double ev;
@@ -369,7 +369,7 @@ namespace lfs::training {
                 const auto mask = exifs[i].exposure_factor_mask;
                 any_incomplete = any_incomplete || (mask != 0x7u);
                 const std::string key =
-                    lfs::core::path_to_utf8(rel_names[i].parent_path()) + "#" + std::to_string(mask);
+                    geosun::splat::core::path_to_utf8(rel_names[i].parent_path()) + "#" + std::to_string(mask);
                 entries.push_back({uids[i], *exifs[i].exposure_ev, key, mask});
                 auto& acc = group_sums[key];
                 acc.first += *exifs[i].exposure_ev;
@@ -607,8 +607,8 @@ namespace lfs::training {
                  n, nearest, exif);
     }
 
-    lfs::core::Tensor Trainer::applyPPISPForEval(const lfs::core::Tensor& rgb,
-                                                 const lfs::core::Camera& cam, HoldoutAppearanceCache* cache) const {
+    geosun::splat::core::Tensor Trainer::applyPPISPForEval(const geosun::splat::core::Tensor& rgb,
+                                                 const geosun::splat::core::Camera& cam, HoldoutAppearanceCache* cache) const {
         eval_ppisp_applied_.fetch_add(1, std::memory_order_relaxed);
 
         const auto params = getParams();
@@ -617,7 +617,7 @@ namespace lfs::training {
             return rgb;
         }
 
-        auto rgb_chw = rgb.device() == lfs::core::Device::CUDA ? rgb : rgb.cuda();
+        auto rgb_chw = rgb.device() == geosun::splat::core::Device::CUDA ? rgb : rgb.cuda();
         if (rgb_chw.shape()[0] != 3 && rgb_chw.shape()[2] == 3) {
             rgb_chw = rgb_chw.permute({2, 0, 1}).contiguous();
         } else if (!rgb_chw.is_contiguous()) {
@@ -647,7 +647,7 @@ namespace lfs::training {
 
         float exposure = 0.0f;
         if (ppisp_exif_exposure_mean_) {
-            const auto ev = lfs::core::exif_exposure_ev_for_training_image(
+            const auto ev = geosun::splat::core::exif_exposure_ev_for_training_image(
                 cam.image_path(), params.dataset.data_path);
             if (ev) {
                 exposure = std::clamp(0.5f * (static_cast<float>(*ev) - *ppisp_exif_exposure_mean_),
@@ -667,7 +667,7 @@ namespace lfs::training {
         return ppisp_->is_known_camera(camera_id) ? ppisp_->camera_index(camera_id) : 0;
     }
 
-    lfs::core::Tensor Trainer::applyPPISPForViewport(const lfs::core::Tensor& rgb, const int camera_uid,
+    geosun::splat::core::Tensor Trainer::applyPPISPForViewport(const geosun::splat::core::Tensor& rgb, const int camera_uid,
                                                      const PPISPViewportOverrides& overrides) const {
         const auto params = getParams();
         if (!ppisp_ || !params.optimization.ppisp_active() || rgb.shape().rank() != 3) {
@@ -678,7 +678,7 @@ namespace lfs::training {
         const auto rgb_chw = is_chw ? rgb : rgb.permute({2, 0, 1}).contiguous();
         const bool is_training_camera = ppisp_->is_known_frame(camera_uid);
 
-        lfs::core::Tensor result;
+        geosun::splat::core::Tensor result;
 
         if (is_training_camera) {
             const int camera_id = ppisp_->camera_for_frame(camera_uid);
@@ -692,7 +692,7 @@ namespace lfs::training {
             if (overrides.isIdentity()) {
                 result = ppisp_->apply_with_exposure(rgb_chw, neutral_camera, 0.0f);
             } else {
-                const auto zero_ctrl = lfs::core::Tensor::zeros({1, 9}, lfs::core::Device::CUDA);
+                const auto zero_ctrl = geosun::splat::core::Tensor::zeros({1, 9}, geosun::splat::core::Device::CUDA);
                 result = ppisp_->apply_with_controller_params_and_overrides(
                     rgb_chw, zero_ctrl, ppisp_->camera_index(neutral_camera), toRenderOverrides(overrides));
             }
@@ -711,4 +711,4 @@ namespace lfs::training {
         return is_chw ? result : result.permute({1, 2, 0}).contiguous();
     }
 
-} // namespace lfs::training
+} // namespace geosun::splat::training

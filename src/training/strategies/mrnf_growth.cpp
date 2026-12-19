@@ -17,7 +17,7 @@
 #include <cmath>
 #include <limits>
 
-namespace lfs::training {
+namespace geosun::splat::training {
 
     namespace {
 
@@ -48,7 +48,7 @@ namespace lfs::training {
     // added, so a large footprint cannot outweigh a high error per pixel; the views that saw each
     // splat are counted for the exchange ranking.
     void MRNF::fold_step_error(const int iter) {
-        using namespace lfs::core;
+        using namespace geosun::splat::core;
         const size_t n = static_cast<size_t>(_splat_data->size());
         float* coverage_views = nullptr;
         if (growth_exchange_active(iter)) {
@@ -59,7 +59,7 @@ namespace lfs::training {
         if (_has_step_vis_gids && _step_vis_gids_model_size == n &&
             _refine_weight_max.device() == Device::CUDA) {
             if (_step_vis_gids.is_valid() && _step_vis_gids.numel() > 0) {
-                const cudaStream_t cur_stream = lfs::core::getCurrentCUDAStream();
+                const cudaStream_t cur_stream = geosun::splat::core::getCurrentCUDAStream();
                 _step_vis_gids.sync_to_stream(cur_stream);
                 _refine_weight_max.sync_to_stream(cur_stream);
                 _splat_data->_densification_info.sync_to_stream(cur_stream);
@@ -111,7 +111,7 @@ namespace lfs::training {
     // NEED: the window error over its mean among the active splats, clamped and raised to
     // MRNF_REFINE_NEED_POWER. Growth and refill draw by it, so splats go where the image is most wrong.
     void MRNF::fold_need_into_refine_weights() {
-        using namespace lfs::core;
+        using namespace geosun::splat::core;
         const size_t n = static_cast<size_t>(_splat_data->size());
         if (n == 0 || !_refine_weight_max.is_valid() || _refine_weight_max.numel() != n) {
             return;
@@ -156,7 +156,7 @@ namespace lfs::training {
     // with the views that saw it counted the same way. Each window adds its sums and older windows
     // fade by 1 - refine_every / views.
     void MRNF::update_exchange_importance() {
-        using namespace lfs::core;
+        using namespace geosun::splat::core;
         const size_t n = static_cast<size_t>(_splat_data->size());
         const Tensor window_coverage = visibility_accumulator();
         LFS_ASSERT_MSG(window_coverage.is_valid() && window_coverage.numel() == n,
@@ -206,10 +206,10 @@ namespace lfs::training {
 
     // Exchange victims: eligible splats with the lowest peak-weighted importance per covering view,
     // sparing small sharp details, close-up low-view splats, and active high-NEED regions.
-    lfs::core::Tensor MRNF::select_exchange_victims(
+    geosun::splat::core::Tensor MRNF::select_exchange_victims(
         size_t count,
-        const lfs::core::Tensor& excluded) {
-        using namespace lfs::core;
+        const geosun::splat::core::Tensor& excluded) {
+        using namespace geosun::splat::core;
         const size_t n = static_cast<size_t>(_splat_data->size());
         LFS_ASSERT_MSG(_exchange_importance_sum.numel() == n && _exchange_birth.numel() == n,
                        "MRNF growth exchange: importance does not match the splat count");
@@ -287,8 +287,8 @@ namespace lfs::training {
         return at_cap ? MRNF_CAP_SPLIT_AXIS_SCALE : 0.0f;
     }
 
-    void MRNF::record_exchange_births(const lfs::core::Tensor& split_parents) {
-        using namespace lfs::core;
+    void MRNF::record_exchange_births(const geosun::splat::core::Tensor& split_parents) {
+        using namespace geosun::splat::core;
         const size_t before = _exchange_free_before_growth.numel();
         const size_t n = static_cast<size_t>(_splat_data->size());
         LFS_ASSERT_MSG(_exchange_free_before_growth.is_valid() && n >= before &&
@@ -320,16 +320,16 @@ namespace lfs::training {
     }
 
     void MRNF::reset_exchange_window_outputs() {
-        _exchange_window_views = lfs::core::Tensor();
+        _exchange_window_views = geosun::splat::core::Tensor();
     }
 
     void MRNF::reset_exchange_state() {
-        _exchange_importance_sum = lfs::core::Tensor();
-        _exchange_view_count = lfs::core::Tensor();
-        _exchange_birth = lfs::core::Tensor();
+        _exchange_importance_sum = geosun::splat::core::Tensor();
+        _exchange_view_count = geosun::splat::core::Tensor();
+        _exchange_birth = geosun::splat::core::Tensor();
         reset_exchange_window_outputs();
-        _exchange_free_before_growth = lfs::core::Tensor();
+        _exchange_free_before_growth = geosun::splat::core::Tensor();
         _exchange_windows = 0;
     }
 
-} // namespace lfs::training
+} // namespace geosun::splat::training

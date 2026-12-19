@@ -8,7 +8,7 @@
 #include <cstdint>
 #include <cuda_runtime.h>
 
-namespace lfs::training::kernels {
+namespace geosun::splat::training::kernels {
 
     /// SegmentAndIgnore band bounds for Float32 masks in [0,1], as returned by
     /// the pipelined loader and by Camera::load_and_get_mask(binarize=false).
@@ -180,4 +180,4 @@ namespace lfs::training::kernels {
         float weight,
         cudaStream_t stream = nullptr);
 
-} // namespace lfs::training::kernels
+} // namespace geosun::splat::training::kernels

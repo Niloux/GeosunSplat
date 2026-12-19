@@ -14,7 +14,7 @@
 #include <format>
 #include <string>
 
-namespace lfs::gui {
+namespace geosun::splat::gui {
 
     void draw_status_bar(GuiAppContext& ctx, const float status_bar_y, const float status_bar_h) {
         const ImGuiViewport* vp = ImGui::GetMainViewport();
@@ -184,4 +184,4 @@ namespace lfs::gui {
         }
     }
 
-} // namespace lfs::gui
+} // namespace geosun::splat::gui

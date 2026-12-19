@@ -14,7 +14,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace lfs::core {
+namespace geosun::splat::core {
 
     /**
      * @brief Caching allocator for CUDA pinned (page-locked) host memory
@@ -231,4 +231,4 @@ namespace lfs::core {
         std::atomic<bool> shutdown_{false};
     };
 
-} // namespace lfs::core
+} // namespace geosun::splat::core

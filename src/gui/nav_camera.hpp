@@ -18,7 +18,7 @@
 #include <string>
 #include <vector>
 
-namespace lfs::gui {
+namespace geosun::splat::gui {
 
     struct CameraEntry {
         int uid = -1;
@@ -27,7 +27,7 @@ namespace lfs::gui {
         std::filesystem::path image_path;
         std::filesystem::path mask_path;
         bool is_val = false;
-        lfs::core::CameraModelType model_type = lfs::core::CameraModelType::PINHOLE;
+        geosun::splat::core::CameraModelType model_type = geosun::splat::core::CameraModelType::PINHOLE;
         int width = 0;
         int height = 0;
         float fx = 0.0f;
@@ -62,7 +62,7 @@ namespace lfs::gui {
         void resetWorldUp() noexcept;
         void frameBounds(const glm::vec3& min_pt, const glm::vec3& max_pt);
         void frameCameras(const std::vector<CameraEntry>& cams);
-        void framePointCloud(const lfs::core::PointCloud& pc);
+        void framePointCloud(const geosun::splat::core::PointCloud& pc);
 
         void jumpToCamera(const CameraEntry& cam, int index, bool match_camera_fov = false);
         void stepCamera(const std::vector<CameraEntry>& cams, int delta, bool match_camera_fov = false);
@@ -114,7 +114,7 @@ namespace lfs::gui {
             ImVec2 rect_max,
             const std::vector<CameraEntry>& cams,
             bool show_frustums,
-            const std::optional<lfs::training::TrainingCropBoxGeometry>& cropbox,
+            const std::optional<geosun::splat::training::TrainingCropBoxGeometry>& cropbox,
             bool show_cropbox,
             int hovered_frustum_idx = -1) const;
 
@@ -126,7 +126,7 @@ namespace lfs::gui {
             float dpi_scale,
             bool allow_click);
 
-        static CameraEntry fromCoreCamera(const lfs::core::Camera& cam, int index, bool is_val);
+        static CameraEntry fromCoreCamera(const geosun::splat::core::Camera& cam, int index, bool is_val);
 
     private:
         glm::vec3 rightVec() const;
@@ -191,4 +191,4 @@ namespace lfs::gui {
         float current_scale_ = 1.0f;
     };
 
-} // namespace lfs::gui
+} // namespace geosun::splat::gui

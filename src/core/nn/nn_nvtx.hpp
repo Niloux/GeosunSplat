@@ -13,7 +13,7 @@
 #include <string>
 #include <vector>
 
-namespace lfs::core::nn {
+namespace geosun::splat::core::nn {
 
     struct NvtxRange {
         explicit NvtxRange(const char* name) { nvtxRangePushA(name); }
@@ -93,4 +93,4 @@ namespace lfs::core::nn {
         std::vector<cudaEvent_t> events_;
     };
 
-} // namespace lfs::core::nn
+} // namespace geosun::splat::core::nn

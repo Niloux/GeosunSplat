@@ -16,7 +16,7 @@
 #define LFS_POSE_HD inline
 #endif
 
-namespace lfs::training::camera_pose {
+namespace geosun::splat::training::camera_pose {
 
     // Rotate the top three rows of a homogeneous pose or its gradient. The stored matrix maps draw to owner.
     template <bool Transpose>
@@ -132,4 +132,4 @@ namespace lfs::training::camera_pose {
         chain(off, g, out);
     }
 
-} // namespace lfs::training::camera_pose
+} // namespace geosun::splat::training::camera_pose

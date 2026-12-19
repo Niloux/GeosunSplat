@@ -33,20 +33,20 @@
 #include <type_traits>
 #include <utility>
 
-namespace lfs::training {
+namespace geosun::splat::training {
 
     namespace {
-        [[nodiscard]] lfs::core::SplatTensorAllocator make_checkpoint_tensor_allocator(
-            lfs::core::SplatTensorAllocator allocator,
+        [[nodiscard]] geosun::splat::core::SplatTensorAllocator make_checkpoint_tensor_allocator(
+            geosun::splat::core::SplatTensorAllocator allocator,
             const std::size_t target_row_capacity) {
             if (!allocator) {
                 return {};
             }
             return [allocator = std::move(allocator), target_row_capacity](
-                       lfs::core::TensorShape shape,
+                       geosun::splat::core::TensorShape shape,
                        std::size_t capacity,
-                       lfs::core::DataType dtype,
-                       std::string_view name) mutable -> lfs::core::Tensor {
+                       geosun::splat::core::DataType dtype,
+                       std::string_view name) mutable -> geosun::splat::core::Tensor {
                 if (target_row_capacity > capacity && name != "SplatData.shN") {
                     capacity = target_row_capacity;
                 }
@@ -54,13 +54,13 @@ namespace lfs::training {
             };
         }
 
-        [[nodiscard]] lfs::Error checkpoint_stream_error(
-            const lfs::ErrorCode code,
+        [[nodiscard]] geosun::splat::Error checkpoint_stream_error(
+            const geosun::splat::ErrorCode code,
             std::string detail,
-            const lfs::core::SourceSite source) {
-            return lfs::make_error(lfs::ErrorInit{
+            const geosun::splat::core::SourceSite source) {
+            return geosun::splat::make_error(geosun::splat::ErrorInit{
                 .code = code,
-                .domain = lfs::ErrorDomain::Training,
+                .domain = geosun::splat::ErrorDomain::Training,
                 .user_message =
                     "The training checkpoint could not be serialized.",
                 .detail = std::move(detail),
@@ -69,9 +69,9 @@ namespace lfs::training {
         }
     } // namespace
 
-    using lfs::core::CheckpointFlags;
-    using lfs::core::CheckpointHeader;
-    using lfs::core::has_flag;
+    using geosun::splat::core::CheckpointFlags;
+    using geosun::splat::core::CheckpointHeader;
+    using geosun::splat::core::has_flag;
 
     namespace {
         // The calibration correction field follows the parameter JSON: this tag, the byte length of the
@@ -139,16 +139,16 @@ namespace lfs::training {
             return file && tag == CALIBRATION_CORRECTION_TAG;
         }
 
-        lfs::core::Tensor read_calibration_correction_block(std::istream& file, const uint64_t file_size) {
+        geosun::splat::core::Tensor read_calibration_correction_block(std::istream& file, const uint64_t file_size) {
             uint64_t bytes = 0;
-            lfs::core::serialization_detail::read_exact(file, &bytes, sizeof(bytes), "calibration correction length");
+            geosun::splat::core::serialization_detail::read_exact(file, &bytes, sizeof(bytes), "calibration correction length");
             const auto start = file.tellg();
             if (start == std::streampos(-1) || bytes > file_size - static_cast<uint64_t>(std::streamoff(start)))
                 throw std::runtime_error("block is cut short");
             std::string payload(bytes, '\0');
-            lfs::core::serialization_detail::read_exact(file, payload.data(), bytes, "calibration correction");
+            geosun::splat::core::serialization_detail::read_exact(file, payload.data(), bytes, "calibration correction");
             std::istringstream block(payload, std::ios::binary);
-            lfs::core::Tensor field;
+            geosun::splat::core::Tensor field;
             block >> field;
             if (block.tellg() != std::streampos(static_cast<std::streamoff>(bytes)))
                 throw std::runtime_error("block length does not match its tensor");
@@ -158,12 +158,12 @@ namespace lfs::training {
         // The strategy reads from the block alone; bytes it does not know (a later version's fields) are left over.
         void read_strategy_state_block(std::istream& file, const uint64_t file_size, IStrategy& strategy) {
             uint64_t bytes = 0;
-            lfs::core::serialization_detail::read_exact(file, &bytes, sizeof(bytes), "strategy state length");
+            geosun::splat::core::serialization_detail::read_exact(file, &bytes, sizeof(bytes), "strategy state length");
             const auto start = file.tellg();
             if (start == std::streampos(-1) || bytes > file_size - static_cast<uint64_t>(std::streamoff(start)))
                 throw std::runtime_error("block is cut short");
             std::string payload(bytes, '\0');
-            lfs::core::serialization_detail::read_exact(file, payload.data(), bytes, "strategy state");
+            geosun::splat::core::serialization_detail::read_exact(file, payload.data(), bytes, "strategy state");
             std::istringstream block(std::move(payload), std::ios::binary);
             strategy.deserialize_trailing_state(block);
         }
@@ -171,13 +171,13 @@ namespace lfs::training {
         BackgroundSH::DecodedRecord read_skybox_record_block(std::istream& file, const uint64_t file_size) {
             constexpr uint64_t kMaxSkyboxBlockBytes = 8ULL * 1024 * 1024;
             uint64_t bytes = 0;
-            lfs::core::serialization_detail::read_exact(file, &bytes, sizeof(bytes), "sky background length");
+            geosun::splat::core::serialization_detail::read_exact(file, &bytes, sizeof(bytes), "sky background length");
             const auto start = file.tellg();
             if (start == std::streampos(-1) || bytes > kMaxSkyboxBlockBytes ||
                 bytes > file_size - static_cast<uint64_t>(std::streamoff(start)))
                 throw std::runtime_error("sky background block length is out of bounds");
             std::string payload(static_cast<size_t>(bytes), '\0');
-            lfs::core::serialization_detail::read_exact(file, payload.data(), bytes, "sky background");
+            geosun::splat::core::serialization_detail::read_exact(file, payload.data(), bytes, "sky background");
             std::istringstream block(payload, std::ios::binary);
             auto record = BackgroundSH::deserialize_record(block);
             if (block.tellg() != std::streampos(static_cast<std::streamoff>(bytes)))
@@ -189,11 +189,11 @@ namespace lfs::training {
             return BackgroundSH::state_from_record(read_skybox_record_block(file, file_size));
         }
 
-        lfs::core::SkyboxSHSnapshot read_skybox_snapshot_block(std::istream& file, const uint64_t file_size) {
+        geosun::splat::core::SkyboxSHSnapshot read_skybox_snapshot_block(std::istream& file, const uint64_t file_size) {
             const auto record = read_skybox_record_block(file, file_size);
             const auto k = static_cast<size_t>((record.degree + 1) * (record.degree + 1));
             const float* const src = record.values_cpu.ptr<float>();
-            lfs::core::SkyboxSHSnapshot snapshot{};
+            geosun::splat::core::SkyboxSHSnapshot snapshot{};
             snapshot.degree = record.degree;
             snapshot.revision = static_cast<std::uint64_t>(record.step) + 1;
             std::copy_n(src, 3 * k, snapshot.coeffs.begin());
@@ -218,14 +218,14 @@ namespace lfs::training {
             MakeEmpty&& make_empty) {
             constexpr uint64_t kMaxAppearanceBlockBytes = 128ULL * 1024 * 1024;
             uint64_t bytes = 0;
-            lfs::core::serialization_detail::read_exact(file, &bytes, sizeof(bytes), label);
+            geosun::splat::core::serialization_detail::read_exact(file, &bytes, sizeof(bytes), label);
             const auto start = file.tellg();
             if (start == std::streampos(-1) || bytes > kMaxAppearanceBlockBytes ||
                 bytes > file_size - static_cast<uint64_t>(std::streamoff(start))) {
                 throw std::runtime_error("block length is out of bounds");
             }
             std::string payload(static_cast<size_t>(bytes), '\0');
-            lfs::core::serialization_detail::read_exact(file, payload.data(), bytes, label);
+            geosun::splat::core::serialization_detail::read_exact(file, payload.data(), bytes, label);
             std::istringstream block(std::move(payload), std::ios::binary);
             auto parsed = make_empty();
             parsed->deserialize(block);
@@ -247,7 +247,7 @@ namespace lfs::training {
         return seek_trailing_block(source, header, source_bytes, SKYBOX_BACKGROUND_TAG);
     }
 
-    std::optional<lfs::core::SkyboxSHSnapshot> load_checkpoint_skybox(
+    std::optional<geosun::splat::core::SkyboxSHSnapshot> load_checkpoint_skybox(
         std::istream& source,
         const std::uint64_t source_bytes,
         const CheckpointHeader& header) {
@@ -267,12 +267,12 @@ namespace lfs::training {
         template <typename T>
         T appearance_read(std::istream& source) {
             T value{};
-            lfs::core::serialization_detail::read_exact(source, &value, sizeof(value), "appearance checkpoint cursor");
+            geosun::splat::core::serialization_detail::read_exact(source, &value, sizeof(value), "appearance checkpoint cursor");
             return value;
         }
 
         void appearance_skip(std::istream& source, const uint64_t bytes) {
-            lfs::core::serialization_detail::require_remaining_bytes(source, bytes, "appearance checkpoint cursor");
+            geosun::splat::core::serialization_detail::require_remaining_bytes(source, bytes, "appearance checkpoint cursor");
             source.seekg(static_cast<std::streamoff>(bytes), std::ios::cur);
             if (!source)
                 throw std::runtime_error("Cannot seek in appearance checkpoint");
@@ -280,7 +280,7 @@ namespace lfs::training {
 
         void appearance_skip_name(std::istream& source) {
             const auto bytes = appearance_read<uint32_t>(source);
-            if (bytes > lfs::core::MAX_CHECKPOINT_STRATEGY_NAME_BYTES)
+            if (bytes > geosun::splat::core::MAX_CHECKPOINT_STRATEGY_NAME_BYTES)
                 throw std::runtime_error("Appearance checkpoint name is too long");
             appearance_skip(source, bytes);
         }
@@ -310,7 +310,7 @@ namespace lfs::training {
                     throw std::runtime_error("Invalid appearance checkpoint moment codec");
                 const int tensors = version == 1 || bits != 0 ? 2 : 4;
                 for (int j = 0; j < tensors; ++j)
-                    lfs::core::serialization_detail::skip_serialized_tensor(source);
+                    geosun::splat::core::serialization_detail::skip_serialized_tensor(source);
             }
         }
 
@@ -332,15 +332,15 @@ namespace lfs::training {
             }
             if (version >= 2) {
                 if (appearance_read<uint8_t>(source))
-                    lfs::core::serialization_detail::skip_serialized_tensor(source);
+                    geosun::splat::core::serialization_detail::skip_serialized_tensor(source);
             }
             if (version >= 3)
                 appearance_skip(source, sizeof(double) * 2);
             if (version >= 4) {
                 appearance_skip(source, sizeof(int32_t));
                 if (appearance_read<uint8_t>(source)) {
-                    lfs::core::serialization_detail::skip_serialized_tensor(source);
-                    lfs::core::serialization_detail::skip_serialized_tensor(source);
+                    geosun::splat::core::serialization_detail::skip_serialized_tensor(source);
+                    geosun::splat::core::serialization_detail::skip_serialized_tensor(source);
                 }
             }
         }
@@ -369,25 +369,25 @@ namespace lfs::training {
             }
             appearance_skip(source, sizeof(int64_t) + sizeof(double) * 2 + sizeof(int));
             for (int i = 0; i < 3; ++i)
-                lfs::core::serialization_detail::skip_serialized_tensor(source);
+                geosun::splat::core::serialization_detail::skip_serialized_tensor(source);
             if (version >= 3)
                 appearance_skip(source, uint64_t{static_cast<uint32_t>(images)} * sizeof(int64_t));
         }
     } // namespace
 
-    lfs::Result<CheckpointAppearance> load_checkpoint_appearance(
+    geosun::splat::Result<CheckpointAppearance> load_checkpoint_appearance(
         std::istream& source, const uint64_t source_bytes) {
         const auto failure = [](std::string detail) {
-            return lfs::make_error(lfs::ErrorInit{
-                .code = lfs::ErrorCode::DataLoss,
-                .domain = lfs::ErrorDomain::Training,
+            return geosun::splat::make_error(geosun::splat::ErrorInit{
+                .code = geosun::splat::ErrorCode::DataLoss,
+                .domain = geosun::splat::ErrorDomain::Training,
                 .user_message = "Could not restore appearance correction.",
                 .detail = std::move(detail),
                 .detection = LFS_SOURCE_SITE_CURRENT(),
             });
         };
         try {
-            auto header = lfs::core::load_checkpoint_header(source, source_bytes);
+            auto header = geosun::splat::core::load_checkpoint_header(source, source_bytes);
             if (!header)
                 return failure(header.error());
             CheckpointAppearance result;
@@ -395,11 +395,11 @@ namespace lfs::training {
                 return result;
             source.seekg(sizeof(CheckpointHeader));
             const auto name_bytes = appearance_read<uint32_t>(source);
-            if (name_bytes == 0 || name_bytes > lfs::core::MAX_CHECKPOINT_STRATEGY_NAME_BYTES)
+            if (name_bytes == 0 || name_bytes > geosun::splat::core::MAX_CHECKPOINT_STRATEGY_NAME_BYTES)
                 return failure("Invalid appearance checkpoint strategy name");
             std::string strategy(name_bytes, '\0');
-            lfs::core::serialization_detail::read_exact(source, strategy.data(), name_bytes, "appearance strategy name");
-            lfs::core::SplatData::skip_serialized(source);
+            geosun::splat::core::serialization_detail::read_exact(source, strategy.data(), name_bytes, "appearance strategy name");
+            geosun::splat::core::SplatData::skip_serialized(source);
             appearance_skip_strategy(source, strategy);
             if (has_flag(header->flags, CheckpointFlags::HAS_BILATERAL_GRID))
                 appearance_skip_grid(source);
@@ -409,9 +409,9 @@ namespace lfs::training {
             LFS_CUDA_CHECK(cudaDeviceSynchronize());
             return result;
         } catch (const std::exception& error) {
-            return lfs::make_error(lfs::ErrorInit{
-                .code = lfs::ErrorCode::DataLoss,
-                .domain = lfs::ErrorDomain::Training,
+            return geosun::splat::make_error(geosun::splat::ErrorInit{
+                .code = geosun::splat::ErrorCode::DataLoss,
+                .domain = geosun::splat::ErrorDomain::Training,
                 .user_message = "Could not restore appearance correction.",
                 .detail = error.what(),
                 .detection = LFS_SOURCE_SITE_CURRENT(),
@@ -419,12 +419,12 @@ namespace lfs::training {
         }
     }
 
-    lfs::Result<CheckpointStreamResult>
+    geosun::splat::Result<CheckpointStreamResult>
     serialize_checkpoint(
         std::ostream& destination,
         const int iteration,
         const IStrategy& strategy,
-        const lfs::core::param::TrainingParameters& params,
+        const geosun::splat::core::param::TrainingParameters& params,
         const BilateralGrid* bilateral_grid,
         const PPISP* ppisp,
         const CalibrationCorrection* calibration_correction,
@@ -434,7 +434,7 @@ namespace lfs::training {
         try {
             if (iteration < 0) {
                 return checkpoint_stream_error(
-                    lfs::ErrorCode::InvalidArgument,
+                    geosun::splat::ErrorCode::InvalidArgument,
                     "Cannot serialize checkpoint: iteration is negative",
                     LFS_SOURCE_SITE_CURRENT());
             }
@@ -443,7 +443,7 @@ namespace lfs::training {
                 params.add_splat_paths.size() !=
                     params.add_splat_freeze.size()) {
                 return checkpoint_stream_error(
-                    lfs::ErrorCode::InvalidArgument,
+                    geosun::splat::ErrorCode::InvalidArgument,
                     "Cannot serialize checkpoint: add_splat_freeze count "
                     "does not match add_splat_paths",
                     LFS_SOURCE_SITE_CURRENT());
@@ -452,9 +452,9 @@ namespace lfs::training {
             const auto& model = strategy.get_model();
             if (model.size() <= 0 ||
                 static_cast<std::uint64_t>(model.size()) >
-                    lfs::core::MAX_CHECKPOINT_GAUSSIANS) {
+                    geosun::splat::core::MAX_CHECKPOINT_GAUSSIANS) {
                 return checkpoint_stream_error(
-                    lfs::ErrorCode::InvalidArgument,
+                    geosun::splat::ErrorCode::InvalidArgument,
                     "Cannot serialize checkpoint: Gaussian count is out of bounds",
                     LFS_SOURCE_SITE_CURRENT());
             }
@@ -473,10 +473,10 @@ namespace lfs::training {
                     header.flags | CheckpointFlags::HAS_PPISP;
 
             const auto header_pos = destination.tellp();
-            header.version = lfs::core::CHECKPOINT_VERSION_FIELDWISE_CONFIGS;
+            header.version = geosun::splat::core::CHECKPOINT_VERSION_FIELDWISE_CONFIGS;
             if (header_pos == std::streampos(-1)) {
                 return checkpoint_stream_error(
-                    lfs::ErrorCode::FailedPrecondition,
+                    geosun::splat::ErrorCode::FailedPrecondition,
                     "Cannot serialize checkpoint: destination is not seekable",
                     LFS_SOURCE_SITE_CURRENT());
             }
@@ -489,9 +489,9 @@ namespace lfs::training {
             const auto type_bytes = std::strlen(strategy_type);
             if (type_bytes == 0 ||
                 type_bytes >
-                    lfs::core::MAX_CHECKPOINT_STRATEGY_NAME_BYTES) {
+                    geosun::splat::core::MAX_CHECKPOINT_STRATEGY_NAME_BYTES) {
                 return checkpoint_stream_error(
-                    lfs::ErrorCode::InvalidArgument,
+                    geosun::splat::ErrorCode::InvalidArgument,
                     "Cannot serialize checkpoint: strategy name is out of bounds",
                     LFS_SOURCE_SITE_CURRENT());
             }
@@ -521,7 +521,7 @@ namespace lfs::training {
             const auto params_pos = destination.tellp();
             if (params_pos == std::streampos(-1)) {
                 return checkpoint_stream_error(
-                    lfs::ErrorCode::DataLoss,
+                    geosun::splat::ErrorCode::DataLoss,
                     "Cannot serialize checkpoint: cannot locate parameter JSON",
                     LFS_SOURCE_SITE_CURRENT());
             }
@@ -557,7 +557,7 @@ namespace lfs::training {
                     auto array = nlohmann::json::array();
                     for (const auto& path : paths) {
                         array.push_back(
-                            lfs::core::path_to_utf8(path));
+                            geosun::splat::core::path_to_utf8(path));
                     }
                     return array;
                 };
@@ -583,7 +583,7 @@ namespace lfs::training {
                 write_trailing_block(destination, CALIBRATION_CORRECTION_TAG,
                                      [&](std::ostream& os) { os << calibration_correction->field(); });
             }
-            if (skybox && (params.optimization.bg_mode == lfs::core::param::BackgroundMode::Skybox ||
+            if (skybox && (params.optimization.bg_mode == geosun::splat::core::param::BackgroundMode::Skybox ||
                            skybox->step_count() > 0)) {
                 write_trailing_block(destination, SKYBOX_BACKGROUND_TAG,
                                      [&](std::ostream& os) { skybox->serialize(os); });
@@ -607,7 +607,7 @@ namespace lfs::training {
                 json_end < params_pos ||
                 end_pos < json_end) {
                 return checkpoint_stream_error(
-                    lfs::ErrorCode::DataLoss,
+                    geosun::splat::ErrorCode::DataLoss,
                     "Cannot serialize checkpoint: destination write failed",
                     LFS_SOURCE_SITE_CURRENT());
             }
@@ -624,7 +624,7 @@ namespace lfs::training {
             destination.seekp(end_pos);
             if (!destination) {
                 return checkpoint_stream_error(
-                    lfs::ErrorCode::DataLoss,
+                    geosun::splat::ErrorCode::DataLoss,
                     "Cannot serialize checkpoint: header finalization failed",
                     LFS_SOURCE_SITE_CURRENT());
             }
@@ -641,8 +641,8 @@ namespace lfs::training {
                 std::string_view::npos;
             return checkpoint_stream_error(
                 layout_changed
-                    ? lfs::ErrorCode::FailedPrecondition
-                    : lfs::ErrorCode::Internal,
+                    ? geosun::splat::ErrorCode::FailedPrecondition
+                    : geosun::splat::ErrorCode::Internal,
                 std::string("Serialize checkpoint failed: ") +
                     error.what(),
                 LFS_SOURCE_SITE_CURRENT());
@@ -652,25 +652,25 @@ namespace lfs::training {
     std::expected<int, std::string> load_checkpoint(
         const std::filesystem::path& path,
         IStrategy& strategy,
-        lfs::core::param::TrainingParameters& params,
+        geosun::splat::core::param::TrainingParameters& params,
         BilateralGrid* bilateral_grid,
         PPISP* ppisp,
-        lfs::core::SplatTensorAllocator tensor_allocator,
+        geosun::splat::core::SplatTensorAllocator tensor_allocator,
         CalibrationCorrection* calibration_correction,
         BackgroundSH* skybox,
         BilateralGrid* camera_light_grid,
         CameraVeilingGlare* camera_veiling_glare) {
         std::ifstream file;
-        if (!lfs::core::open_file_for_read(
+        if (!geosun::splat::core::open_file_for_read(
                 path, std::ios::binary, file)) {
             return std::unexpected(
                 "Failed to open: " +
-                lfs::core::path_to_utf8(path));
+                geosun::splat::core::path_to_utf8(path));
         }
 
         std::error_code size_error;
         const auto file_size =
-            lfs::core::native_fs::file_size(path, size_error);
+            geosun::splat::core::native_fs::file_size(path, size_error);
         if (size_error) {
             return std::unexpected(
                 "Failed to inspect checkpoint size: " +
@@ -680,7 +680,7 @@ namespace lfs::training {
             file, file_size, strategy, params, bilateral_grid,
             ppisp,
             std::move(tensor_allocator),
-            lfs::core::path_to_utf8(path), nullptr,
+            geosun::splat::core::path_to_utf8(path), nullptr,
             calibration_correction, skybox,
             camera_light_grid, camera_veiling_glare);
     }
@@ -689,12 +689,12 @@ namespace lfs::training {
         std::istream& file,
         const std::uint64_t file_size,
         IStrategy& strategy,
-        lfs::core::param::TrainingParameters& params,
+        geosun::splat::core::param::TrainingParameters& params,
         BilateralGrid* bilateral_grid,
         PPISP* ppisp,
-        lfs::core::SplatTensorAllocator tensor_allocator,
+        geosun::splat::core::SplatTensorAllocator tensor_allocator,
         const std::string_view source_name,
-        lfs::core::SplatData* preloaded_model,
+        geosun::splat::core::SplatData* preloaded_model,
         CalibrationCorrection* calibration_correction,
         BackgroundSH* skybox,
         BilateralGrid* camera_light_grid,
@@ -708,7 +708,7 @@ namespace lfs::training {
             file.read(reinterpret_cast<char*>(&header), sizeof(header));
             if (!file)
                 return std::unexpected("Invalid checkpoint: truncated header");
-            if (auto validation = lfs::core::validate_checkpoint_header(header, file_size); !validation)
+            if (auto validation = geosun::splat::core::validate_checkpoint_header(header, file_size); !validation)
                 return std::unexpected(validation.error());
 
             // Verify strategy compatibility
@@ -716,7 +716,7 @@ namespace lfs::training {
             file.read(reinterpret_cast<char*>(&type_len), sizeof(type_len));
             if (!file)
                 return std::unexpected("Invalid checkpoint: truncated strategy name length");
-            if (type_len == 0 || type_len > lfs::core::MAX_CHECKPOINT_STRATEGY_NAME_BYTES)
+            if (type_len == 0 || type_len > geosun::splat::core::MAX_CHECKPOINT_STRATEGY_NAME_BYTES)
                 return std::unexpected("Invalid checkpoint: strategy name length is out of bounds");
             const auto type_offset = file.tellg();
             if (type_offset == std::streampos(-1) ||
@@ -768,7 +768,7 @@ namespace lfs::training {
                 const auto cli_bg_color =
                     loaded_params.optimization.bg_color;
 
-                loaded_params = lfs::core::parse_checkpoint_params_json(params_str, std::move(loaded_params));
+                loaded_params = geosun::splat::core::parse_checkpoint_params_json(params_str, std::move(loaded_params));
                 saved_optimization = loaded_params.optimization;
 
                 if (!cli_data_path.empty())
@@ -793,7 +793,7 @@ namespace lfs::training {
                         cli_bg_color;
                 loaded_params.cli_bg_color_set =
                     cli_bg_color_set;
-                lfs::core::param::apply_explicit_training_overrides(
+                geosun::splat::core::param::apply_explicit_training_overrides(
                     loaded_params, loaded_params.overrides);
             } else {
                 loaded_params.depth_anchor_seed_v1.reset();
@@ -801,7 +801,7 @@ namespace lfs::training {
             if (loaded_params.optimization.max_cap < 0)
                 return std::unexpected("Invalid checkpoint parameters: max_cap must be nonnegative");
             if (static_cast<uint64_t>(loaded_params.optimization.max_cap) >
-                lfs::core::MAX_CHECKPOINT_GAUSSIANS) {
+                geosun::splat::core::MAX_CHECKPOINT_GAUSSIANS) {
                 return std::unexpected("Invalid checkpoint parameters: max_cap exceeds checkpoint limit");
             }
             if (const auto parameter_error = loaded_params.optimization.validate(); !parameter_error.empty())
@@ -825,14 +825,14 @@ namespace lfs::training {
                                             static_cast<std::size_t>(header.num_gaussians))
                     : 0;
             const auto splat_started = std::chrono::steady_clock::now();
-            lfs::core::SplatData loaded_model;
+            geosun::splat::core::SplatData loaded_model;
             bool reused_preloaded_model = false;
             if (preloaded_model) {
                 if (static_cast<uint64_t>(preloaded_model->size()) != header.num_gaussians)
                     throw std::runtime_error("Invalid checkpoint: preloaded model count does not match header");
                 if (preloaded_model->get_max_sh_degree() != header.sh_degree)
                     throw std::runtime_error("Invalid checkpoint: preloaded model SH degree does not match header");
-                lfs::core::SplatData::skip_serialized(file);
+                geosun::splat::core::SplatData::skip_serialized(file);
                 loaded_model = std::move(*preloaded_model);
                 reused_preloaded_model = true;
                 // A preloaded model is a plain copy of the scene's, and the commit below swaps it into the scene
@@ -1034,8 +1034,8 @@ namespace lfs::training {
                     bilateral_grid_parameterization_name(bilateral_grid->parameterization()));
             }
 
-            static_assert(std::is_nothrow_swappable_v<lfs::core::param::TrainingParameters>);
-            static_assert(std::is_nothrow_move_assignable_v<lfs::core::SplatData>);
+            static_assert(std::is_nothrow_swappable_v<geosun::splat::core::param::TrainingParameters>);
+            static_assert(std::is_nothrow_move_assignable_v<geosun::splat::core::SplatData>);
 
             // All remaining operations transfer already-owned storage and cannot
             // allocate. The live state therefore changes as one commit boundary.
@@ -1105,4 +1105,4 @@ namespace lfs::training {
         }
     }
 
-} // namespace lfs::training
+} // namespace geosun::splat::training

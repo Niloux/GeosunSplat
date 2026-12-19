@@ -7,7 +7,7 @@
 #include "core/cuda_error.hpp"
 #include "internal/memory_pool.hpp"
 
-namespace lfs::core::nn {
+namespace geosun::splat::core::nn {
     namespace {
 
         thread_local ActivationArena* t_current = nullptr;
@@ -42,7 +42,7 @@ namespace lfs::core::nn {
             high_water_ = used_;
         }
         if (high_water_ > cap_ && high_water_ > 0) {
-            lfs::core::CudaMemoryPool::instance().trim();
+            geosun::splat::core::CudaMemoryPool::instance().trim();
             commit();
         }
     }
@@ -91,4 +91,4 @@ namespace lfs::core::nn {
         ActivationArena::bind(prev_);
     }
 
-} // namespace lfs::core::nn
+} // namespace geosun::splat::core::nn

@@ -8,7 +8,7 @@
 
 #include "kernel_stream.hpp"
 
-namespace lfs::training::pruning {
+namespace geosun::splat::training::pruning {
 
     __global__ void compute_dead_mask_kernel(
         const float* opacities, // [N]
@@ -91,4 +91,4 @@ namespace lfs::training::pruning {
         LFS_CUDA_LAUNCH_CHECK(cuda_stream, "training.pruning.near_zero_rotation_mask");
     }
 
-} // namespace lfs::training::pruning
+} // namespace geosun::splat::training::pruning

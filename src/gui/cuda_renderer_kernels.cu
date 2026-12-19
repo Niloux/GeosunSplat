@@ -5,7 +5,7 @@
 #include <cuda_runtime.h>
 #include <cstdint>
 
-namespace lfs::gui::cuda_kernels {
+namespace geosun::splat::gui::cuda_kernels {
 
     namespace {
         __device__ __forceinline__ uint8_t to_u8(const float v) {
@@ -620,4 +620,4 @@ namespace lfs::gui::cuda_kernels {
             rgb_chw, mask_hw, out_rgba, hw, mask_show_mode, three_band);
     }
 
-} // namespace lfs::gui::cuda_kernels
+} // namespace geosun::splat::gui::cuda_kernels

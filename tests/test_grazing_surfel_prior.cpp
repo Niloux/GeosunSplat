@@ -18,13 +18,13 @@
 
 namespace {
 
-    using lfs::core::DataType;
-    using lfs::core::Device;
-    using lfs::core::SplatData;
-    using lfs::core::Tensor;
-    using lfs::training::GrazingSurfelPrior;
-    using lfs::training::TrainingCropBoxGeometry;
-    namespace kernels = lfs::training::kernels;
+    using geosun::splat::core::DataType;
+    using geosun::splat::core::Device;
+    using geosun::splat::core::SplatData;
+    using geosun::splat::core::Tensor;
+    using geosun::splat::training::GrazingSurfelPrior;
+    using geosun::splat::training::TrainingCropBoxGeometry;
+    namespace kernels = geosun::splat::training::kernels;
 
     [[nodiscard]] double eval_thick_energy(
         const glm::vec3& ls,

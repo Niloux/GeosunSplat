@@ -23,7 +23,7 @@
 #include <utility>
 #include <vector>
 
-namespace lfs::core {
+namespace geosun::splat::core {
 
     [[nodiscard]] LFS_LOGGER_API std::string truncate_log_tail(std::string_view text,
                                                                std::size_t max_bytes);
@@ -247,7 +247,7 @@ namespace lfs::core {
         bool disabled_ = false;
     };
 
-} // namespace lfs::core
+} // namespace geosun::splat::core
 
 // Global macros
 #if defined(GSPLAT_DELIVERY_MODE)
@@ -257,11 +257,11 @@ namespace lfs::core {
 #define LOG_PERF(...) ((void)0)
 #define LOG_WARN(...) ((void)0)
 #define LOG_ERROR(...) \
-    ::lfs::core::Logger::get().log_internal(::lfs::core::LogLevel::Error, LFS_SOURCE_SITE_CURRENT(), __VA_ARGS__)
+    ::geosun::splat::core::Logger::get().log_internal(::geosun::splat::core::LogLevel::Error, LFS_SOURCE_SITE_CURRENT(), __VA_ARGS__)
 #define LOG_CRITICAL(...) \
-    ::lfs::core::Logger::get().log_internal(::lfs::core::LogLevel::Critical, LFS_SOURCE_SITE_CURRENT(), __VA_ARGS__)
+    ::geosun::splat::core::Logger::get().log_internal(::geosun::splat::core::LogLevel::Critical, LFS_SOURCE_SITE_CURRENT(), __VA_ARGS__)
 #define LOG_DELIVERY(...) \
-    ::lfs::core::Logger::get().log_internal(::lfs::core::LogLevel::Info, LFS_SOURCE_SITE_CURRENT(), __VA_ARGS__)
+    ::geosun::splat::core::Logger::get().log_internal(::geosun::splat::core::LogLevel::Info, LFS_SOURCE_SITE_CURRENT(), __VA_ARGS__)
 
 #define LOG_TIMER(name) ((void)0)
 #define LOG_TIMER_THRESHOLD(name, min_log_ms) ((void)0)
@@ -269,46 +269,46 @@ namespace lfs::core {
 #define LOG_TIMER_DEBUG(name) ((void)0)
 #else
 #define LOG_TRACE(...) \
-    ::lfs::core::Logger::get().log_internal(::lfs::core::LogLevel::Trace, LFS_SOURCE_SITE_CURRENT(), __VA_ARGS__)
+    ::geosun::splat::core::Logger::get().log_internal(::geosun::splat::core::LogLevel::Trace, LFS_SOURCE_SITE_CURRENT(), __VA_ARGS__)
 
 #define LOG_DEBUG(...) \
-    ::lfs::core::Logger::get().log_internal(::lfs::core::LogLevel::Debug, LFS_SOURCE_SITE_CURRENT(), __VA_ARGS__)
+    ::geosun::splat::core::Logger::get().log_internal(::geosun::splat::core::LogLevel::Debug, LFS_SOURCE_SITE_CURRENT(), __VA_ARGS__)
 
 #define LOG_INFO(...) \
-    ::lfs::core::Logger::get().log_internal(::lfs::core::LogLevel::Info, LFS_SOURCE_SITE_CURRENT(), __VA_ARGS__)
+    ::geosun::splat::core::Logger::get().log_internal(::geosun::splat::core::LogLevel::Info, LFS_SOURCE_SITE_CURRENT(), __VA_ARGS__)
 
 #define LOG_PERF(...) \
-    ::lfs::core::Logger::get().log_internal(::lfs::core::LogLevel::Performance, LFS_SOURCE_SITE_CURRENT(), __VA_ARGS__)
+    ::geosun::splat::core::Logger::get().log_internal(::geosun::splat::core::LogLevel::Performance, LFS_SOURCE_SITE_CURRENT(), __VA_ARGS__)
 
 #define LOG_WARN(...) \
-    ::lfs::core::Logger::get().log_internal(::lfs::core::LogLevel::Warn, LFS_SOURCE_SITE_CURRENT(), __VA_ARGS__)
+    ::geosun::splat::core::Logger::get().log_internal(::geosun::splat::core::LogLevel::Warn, LFS_SOURCE_SITE_CURRENT(), __VA_ARGS__)
 
 #define LOG_ERROR(...) \
-    ::lfs::core::Logger::get().log_internal(::lfs::core::LogLevel::Error, LFS_SOURCE_SITE_CURRENT(), __VA_ARGS__)
+    ::geosun::splat::core::Logger::get().log_internal(::geosun::splat::core::LogLevel::Error, LFS_SOURCE_SITE_CURRENT(), __VA_ARGS__)
 
 #define LOG_CRITICAL(...) \
-    ::lfs::core::Logger::get().log_internal(::lfs::core::LogLevel::Critical, LFS_SOURCE_SITE_CURRENT(), __VA_ARGS__)
+    ::geosun::splat::core::Logger::get().log_internal(::geosun::splat::core::LogLevel::Critical, LFS_SOURCE_SITE_CURRENT(), __VA_ARGS__)
 
 #define LOG_DELIVERY(...) \
-    ::lfs::core::Logger::get().log_internal(::lfs::core::LogLevel::Info, LFS_SOURCE_SITE_CURRENT(), __VA_ARGS__)
+    ::geosun::splat::core::Logger::get().log_internal(::geosun::splat::core::LogLevel::Info, LFS_SOURCE_SITE_CURRENT(), __VA_ARGS__)
 
 // Helper macros to force expansion of __COUNTER__ before concatenation
 #define _LOG_TIMER_CONCAT_IMPL(x, y)  x##y
 #define _LOG_TIMER_MACRO_CONCAT(x, y) _LOG_TIMER_CONCAT_IMPL(x, y)
 
 #define LOG_TIMER(name)                                                     \
-    ::lfs::core::ScopedTimer _LOG_TIMER_MACRO_CONCAT(_timer_, __COUNTER__)( \
-        (name), ::lfs::core::LogLevel::Performance, LFS_SOURCE_SITE_CURRENT())
+    ::geosun::splat::core::ScopedTimer _LOG_TIMER_MACRO_CONCAT(_timer_, __COUNTER__)( \
+        (name), ::geosun::splat::core::LogLevel::Performance, LFS_SOURCE_SITE_CURRENT())
 #define LOG_TIMER_THRESHOLD(name, min_log_ms)                               \
-    ::lfs::core::ScopedTimer _LOG_TIMER_MACRO_CONCAT(_timer_, __COUNTER__)( \
-        (name), (min_log_ms), ::lfs::core::LogLevel::Performance,           \
+    ::geosun::splat::core::ScopedTimer _LOG_TIMER_MACRO_CONCAT(_timer_, __COUNTER__)( \
+        (name), (min_log_ms), ::geosun::splat::core::LogLevel::Performance,           \
         LFS_SOURCE_SITE_CURRENT())
 #define LOG_TIMER_TRACE(name)                                               \
-    ::lfs::core::ScopedTimer _LOG_TIMER_MACRO_CONCAT(_timer_, __COUNTER__)( \
-        (name), ::lfs::core::LogLevel::Trace, LFS_SOURCE_SITE_CURRENT())
+    ::geosun::splat::core::ScopedTimer _LOG_TIMER_MACRO_CONCAT(_timer_, __COUNTER__)( \
+        (name), ::geosun::splat::core::LogLevel::Trace, LFS_SOURCE_SITE_CURRENT())
 #define LOG_TIMER_DEBUG(name)                                               \
-    ::lfs::core::ScopedTimer _LOG_TIMER_MACRO_CONCAT(_timer_, __COUNTER__)( \
-        (name), ::lfs::core::LogLevel::Debug, LFS_SOURCE_SITE_CURRENT())
+    ::geosun::splat::core::ScopedTimer _LOG_TIMER_MACRO_CONCAT(_timer_, __COUNTER__)( \
+        (name), ::geosun::splat::core::LogLevel::Debug, LFS_SOURCE_SITE_CURRENT())
 #endif
 
 // Memory logging: use LOG_DEBUG("[MEM] ...") and filter with --log-filter "*MEM*"

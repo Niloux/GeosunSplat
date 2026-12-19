@@ -6,7 +6,7 @@
 #include <tbb/blocked_range.h>
 #include <tbb/parallel_reduce.h>
 
-namespace lfs::io {
+namespace geosun::splat::io {
     namespace {
         template <SharpnessAlgorithm Algorithm>
         long long countSharpEdges(const uint8_t* rgb, int w, int h) {
@@ -42,4 +42,4 @@ namespace lfs::io {
         }
         return detail::edgeRatio(edges, w, h);
     }
-} // namespace lfs::io
+} // namespace geosun::splat::io

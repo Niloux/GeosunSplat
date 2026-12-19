@@ -11,7 +11,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
-namespace lfs::core::nn::kernels {
+namespace geosun::splat::core::nn::kernels {
     namespace {
 
         __global__ void unary_kernel(const void* __restrict__ x, void* __restrict__ y,
@@ -208,4 +208,4 @@ namespace lfs::core::nn::kernels {
         LFS_CUDA_LAUNCH_CHECK(stream, "nn.resize2d");
     }
 
-} // namespace lfs::core::nn::kernels
+} // namespace geosun::splat::core::nn::kernels

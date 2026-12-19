@@ -24,7 +24,7 @@
 #include <sys/utsname.h>
 #endif
 
-namespace lfs::core::system_info {
+namespace geosun::splat::core::system_info {
 
     namespace {
 
@@ -112,7 +112,7 @@ namespace lfs::core::system_info {
         }
 
         void collect_os(SystemInfo& info) {
-            std::ifstream release(lfs::core::native_fs::native_path("/etc/os-release"));
+            std::ifstream release(geosun::splat::core::native_fs::native_path("/etc/os-release"));
             std::string line;
             while (std::getline(release, line)) {
                 constexpr std::string_view prefix = "PRETTY_NAME=";
@@ -128,7 +128,7 @@ namespace lfs::core::system_info {
         }
 
         std::string collect_cpu() {
-            std::ifstream cpuinfo(lfs::core::native_fs::native_path("/proc/cpuinfo"));
+            std::ifstream cpuinfo(geosun::splat::core::native_fs::native_path("/proc/cpuinfo"));
             std::string line;
             while (std::getline(cpuinfo, line)) {
                 const auto separator = line.find(':');
@@ -173,4 +173,4 @@ namespace lfs::core::system_info {
         return info;
     }
 
-} // namespace lfs::core::system_info
+} // namespace geosun::splat::core::system_info

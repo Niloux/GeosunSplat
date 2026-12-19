@@ -27,7 +27,7 @@
 #include <unordered_set>
 #include <vector>
 
-namespace lfs::core {
+namespace geosun::splat::core {
 
     static constexpr size_t SLAB_ALLOC_THRESHOLD = 256 * 1024;
     static constexpr size_t BUCKET_ALLOC_THRESHOLD = 16ULL * 1024 * 1024 * 1024;
@@ -218,7 +218,7 @@ namespace lfs::core {
                     return ptr;
                 }
                 ensure_cuda_success(err, pre_call_state, "cudaMallocAsync(bucket)",
-                                    ::lfs::core::detail::format_cuda_safe("bucket_bytes={}", bucket_size),
+                                    ::geosun::splat::core::detail::format_cuda_safe("bucket_bytes={}", bucket_size),
                                     LFS_SOURCE_SITE_CURRENT(),
                                     CudaFailureDisposition::LogOnly);
 #endif
@@ -258,7 +258,7 @@ namespace lfs::core {
                     return ptr;
                 }
                 ensure_cuda_success(err, pre_call_state, "cudaMallocAsync(direct async tier)",
-                                    ::lfs::core::detail::format_cuda_safe("requested_bytes={}", bytes),
+                                    ::geosun::splat::core::detail::format_cuda_safe("requested_bytes={}", bytes),
                                     LFS_SOURCE_SITE_CURRENT(),
                                     CudaFailureDisposition::LogOnly);
             }
@@ -315,7 +315,7 @@ namespace lfs::core {
             }
             ensure_cuda_success(
                 err, pre_call_state, "cudaMallocAsync(exact tier)",
-                ::lfs::core::detail::format_cuda_safe("requested_bytes={}", bytes),
+                ::geosun::splat::core::detail::format_cuda_safe("requested_bytes={}", bytes),
                 LFS_SOURCE_SITE_CURRENT(), CudaFailureDisposition::LogOnly);
             return nullptr;
 #else
@@ -375,7 +375,7 @@ namespace lfs::core {
             std::unique_lock stream_routing_lock(stream_routing_mutex_);
             ensure_cuda_success(
                 cudaStreamSynchronize(stream), "cudaStreamSynchronize(stream)",
-                ::lfs::core::detail::format_cuda_safe("releasing CUDA memory-pool stream={}",
+                ::geosun::splat::core::detail::format_cuda_safe("releasing CUDA memory-pool stream={}",
                                                       static_cast<void*>(stream)),
                 LFS_SOURCE_SITE_CURRENT(),
                 CudaFailureDisposition::LogOnly);
@@ -467,7 +467,7 @@ namespace lfs::core {
             if (free_status != cudaSuccess) {
                 ensure_cuda_success(
                     free_status, "CUDA memory-pool untracked free",
-                    ::lfs::core::detail::format_cuda_safe("ptr={}, stream={}", ptr, static_cast<void*>(stream)),
+                    ::geosun::splat::core::detail::format_cuda_safe("ptr={}, stream={}", ptr, static_cast<void*>(stream)),
                     LFS_SOURCE_SITE_CURRENT(), CudaFailureDisposition::LogOnlyNoLatch);
             }
         }
@@ -505,7 +505,7 @@ namespace lfs::core {
             if (err != cudaSuccess) {
                 ensure_cuda_success(err, pre_call_state,
                                     "cudaDeviceGetDefaultMemPool(memory pool configuration)",
-                                    ::lfs::core::detail::format_cuda_safe("device={}", device),
+                                    ::geosun::splat::core::detail::format_cuda_safe("device={}", device),
                                     LFS_SOURCE_SITE_CURRENT(),
                                     CudaFailureDisposition::LogOnly);
                 return;
@@ -519,7 +519,7 @@ namespace lfs::core {
             if (attribute_status != cudaSuccess) {
                 ensure_cuda_success(attribute_status, pre_call_state,
                                     "cudaMemPoolSetAttribute(release threshold)",
-                                    ::lfs::core::detail::format_cuda_safe("device={}, threshold_bytes={}", device, threshold),
+                                    ::geosun::splat::core::detail::format_cuda_safe("device={}, threshold_bytes={}", device, threshold),
                                     LFS_SOURCE_SITE_CURRENT(),
                                     CudaFailureDisposition::LogOnly);
                 return;
@@ -560,7 +560,7 @@ namespace lfs::core {
                 if (used_status != cudaSuccess) {
                     ensure_cuda_success(
                         used_status, "cudaMemPoolGetAttribute(used memory)",
-                        ::lfs::core::detail::format_cuda_safe("device={}, context=memory-pool statistics", device),
+                        ::geosun::splat::core::detail::format_cuda_safe("device={}, context=memory-pool statistics", device),
                         LFS_SOURCE_SITE_CURRENT(), CudaFailureDisposition::LogOnly);
                     oss << "  CUDA Pool: unavailable\n";
                 } else {
@@ -569,7 +569,7 @@ namespace lfs::core {
                     if (reserved_status != cudaSuccess) {
                         ensure_cuda_success(
                             reserved_status, "cudaMemPoolGetAttribute(reserved memory)",
-                            ::lfs::core::detail::format_cuda_safe("device={}, context=memory-pool statistics", device),
+                            ::geosun::splat::core::detail::format_cuda_safe("device={}, context=memory-pool statistics", device),
                             LFS_SOURCE_SITE_CURRENT(), CudaFailureDisposition::LogOnly);
                         oss << "  CUDA Pool: unavailable\n";
                     } else {
@@ -687,7 +687,7 @@ namespace lfs::core {
                     *failure_status = err;
                 }
                 ensure_cuda_success(err, pre_call_state, "cudaMalloc(direct tier)",
-                                    ::lfs::core::detail::format_cuda_safe("requested_bytes={}", bytes),
+                                    ::geosun::splat::core::detail::format_cuda_safe("requested_bytes={}", bytes),
                                     LFS_SOURCE_SITE_CURRENT(),
                                     CudaFailureDisposition::LogOnly);
                 return nullptr;
@@ -711,7 +711,7 @@ namespace lfs::core {
             std::lock_guard<std::mutex> lock(map_mutex_);
             allocation_map_[ptr] = {size, method, stream, {}};
             try {
-                lfs::diagnostics::VramProfiler::instance().recordAllocation(
+                geosun::splat::diagnostics::VramProfiler::instance().recordAllocation(
                     ptr, size, to_vram_method(method), current_label());
             } catch (...) {
                 // Diagnostics must never make CUDA allocation fail.
@@ -726,7 +726,7 @@ namespace lfs::core {
             info = std::move(it->second);
             allocation_map_.erase(it);
             try {
-                lfs::diagnostics::VramProfiler::instance().recordDeallocation(ptr);
+                geosun::splat::diagnostics::VramProfiler::instance().recordDeallocation(ptr);
             } catch (...) {
                 // Diagnostics must never make CUDA deallocation fail.
             }
@@ -761,7 +761,7 @@ namespace lfs::core {
                 if (const cudaError_t status = cudaFree(ptr); status != cudaSuccess) {
                     ensure_cuda_success(
                         status, "cudaFree(memory-pool direct tier)",
-                        ::lfs::core::detail::format_cuda_safe("ptr={}, bytes={}", ptr, info.size),
+                        ::geosun::splat::core::detail::format_cuda_safe("ptr={}, bytes={}", ptr, info.size),
                         LFS_SOURCE_SITE_CURRENT(), CudaFailureDisposition::LogOnlyNoLatch);
                 }
                 direct_alloc_count_.fetch_sub(1, std::memory_order_release);
@@ -778,21 +778,21 @@ namespace lfs::core {
             if (free_status != cudaSuccess) {
                 ensure_cuda_success(
                     free_status, "CUDA memory-pool async-tier free",
-                    ::lfs::core::detail::format_cuda_safe("ptr={}, bytes={}, stream={}", ptr, info.size,
+                    ::geosun::splat::core::detail::format_cuda_safe("ptr={}, bytes={}, stream={}", ptr, info.size,
                                                           static_cast<void*>(info.home_stream)),
                     LFS_SOURCE_SITE_CURRENT(), CudaFailureDisposition::LogOnlyNoLatch);
             }
         }
 
-        static lfs::diagnostics::VramAllocationMethod to_vram_method(AllocMethod method) {
+        static geosun::splat::diagnostics::VramAllocationMethod to_vram_method(AllocMethod method) {
             switch (method) {
-            case AllocMethod::Slab: return lfs::diagnostics::VramAllocationMethod::Slab;
-            case AllocMethod::Bucketed: return lfs::diagnostics::VramAllocationMethod::Bucketed;
-            case AllocMethod::ExactCached: return lfs::diagnostics::VramAllocationMethod::Async;
-            case AllocMethod::Async: return lfs::diagnostics::VramAllocationMethod::Async;
-            case AllocMethod::Direct: return lfs::diagnostics::VramAllocationMethod::Direct;
+            case AllocMethod::Slab: return geosun::splat::diagnostics::VramAllocationMethod::Slab;
+            case AllocMethod::Bucketed: return geosun::splat::diagnostics::VramAllocationMethod::Bucketed;
+            case AllocMethod::ExactCached: return geosun::splat::diagnostics::VramAllocationMethod::Async;
+            case AllocMethod::Async: return geosun::splat::diagnostics::VramAllocationMethod::Async;
+            case AllocMethod::Direct: return geosun::splat::diagnostics::VramAllocationMethod::Direct;
             }
-            return lfs::diagnostics::VramAllocationMethod::Unknown;
+            return geosun::splat::diagnostics::VramAllocationMethod::Unknown;
         }
 
         void log_stats_periodically() {
@@ -818,7 +818,7 @@ namespace lfs::core {
                 if (used_status != cudaSuccess) {
                     ensure_cuda_success(
                         used_status, "cudaMemPoolGetAttribute(used memory)",
-                        ::lfs::core::detail::format_cuda_safe("device={}, context=periodic memory-pool statistics", device),
+                        ::geosun::splat::core::detail::format_cuda_safe("device={}, context=periodic memory-pool statistics", device),
                         LFS_SOURCE_SITE_CURRENT(), CudaFailureDisposition::LogOnly);
                     return;
                 }
@@ -827,7 +827,7 @@ namespace lfs::core {
                 if (reserved_status != cudaSuccess) {
                     ensure_cuda_success(
                         reserved_status, "cudaMemPoolGetAttribute(reserved memory)",
-                        ::lfs::core::detail::format_cuda_safe("device={}, context=periodic memory-pool statistics", device),
+                        ::geosun::splat::core::detail::format_cuda_safe("device={}, context=periodic memory-pool statistics", device),
                         LFS_SOURCE_SITE_CURRENT(), CudaFailureDisposition::LogOnly);
                     return;
                 }
@@ -853,7 +853,7 @@ namespace lfs::core {
             if (device_status != cudaSuccess) {
                 ensure_cuda_success(
                     device_status, "cudaGetDevice(default memory pool)",
-                    ::lfs::core::detail::format_cuda_safe("context={}", context), LFS_SOURCE_SITE_CURRENT(),
+                    ::geosun::splat::core::detail::format_cuda_safe("context={}", context), LFS_SOURCE_SITE_CURRENT(),
                     CudaFailureDisposition::LogOnly);
                 return false;
             }
@@ -862,7 +862,7 @@ namespace lfs::core {
             if (pool_status != cudaSuccess) {
                 ensure_cuda_success(
                     pool_status, "cudaDeviceGetDefaultMemPool",
-                    ::lfs::core::detail::format_cuda_safe("device={}, context={}", device, context),
+                    ::geosun::splat::core::detail::format_cuda_safe("device={}, context={}", device, context),
                     LFS_SOURCE_SITE_CURRENT(), CudaFailureDisposition::LogOnly);
                 return false;
             }
@@ -879,7 +879,7 @@ namespace lfs::core {
             if (trim_status != cudaSuccess) {
                 ensure_cuda_success(
                     trim_status, "cudaMemPoolTrimTo",
-                    ::lfs::core::detail::format_cuda_safe("device={}, context={}", device, context),
+                    ::geosun::splat::core::detail::format_cuda_safe("device={}, context={}", device, context),
                     LFS_SOURCE_SITE_CURRENT(), CudaFailureDisposition::LogOnly);
             }
         }
@@ -895,4 +895,4 @@ namespace lfs::core {
         Stats stats_;
     };
 
-} // namespace lfs::core
+} // namespace geosun::splat::core

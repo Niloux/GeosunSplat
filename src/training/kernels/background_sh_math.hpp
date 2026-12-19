@@ -21,22 +21,22 @@
 #define LFS_SKY_HD inline
 #endif
 
-namespace lfs::training::background_sh {
+namespace geosun::splat::training::background_sh {
 
-    inline constexpr int kMaxDegree = lfs::core::kSkyboxShMaxDegree;
-    inline constexpr int kMaxCoeffs = lfs::core::kSkyboxShMaxCoeffs;
-    inline constexpr float kColorOffset = lfs::core::kSkyboxShColorOffset;
+    inline constexpr int kMaxDegree = geosun::splat::core::kSkyboxShMaxDegree;
+    inline constexpr int kMaxCoeffs = geosun::splat::core::kSkyboxShMaxCoeffs;
+    inline constexpr float kColorOffset = geosun::splat::core::kSkyboxShColorOffset;
 
-    LFS_SKY_HD constexpr int num_coeffs(const int degree) { return lfs::core::skybox_sh_num_coeffs(degree); }
+    LFS_SKY_HD constexpr int num_coeffs(const int degree) { return geosun::splat::core::skybox_sh_num_coeffs(degree); }
 
     // Real spherical harmonics of the unit direction (x, y, z), in the order and sign convention of the splat colours,
     // up to degree three. Writes num_coeffs(Degree) values.
     template <int Degree, typename T>
     LFS_SKY_HD void eval_basis(const T x, const T y, const T z, T* out) {
-        lfs::core::eval_sh_basis<Degree, T>(x, y, z, out);
+        geosun::splat::core::eval_sh_basis<Degree, T>(x, y, z, out);
     }
 
-    // Camera model codes, the values of lfs::core::CameraModelType.
+    // Camera model codes, the values of geosun::splat::core::CameraModelType.
     inline constexpr int kModelPinhole = 0;
     inline constexpr int kModelOrtho = 1;
     inline constexpr int kModelFisheye = 2;
@@ -433,4 +433,4 @@ namespace lfs::training::background_sh {
         world[2] = T(w2c[2]) * cam[0] + T(w2c[6]) * cam[1] + T(w2c[10]) * cam[2];
     }
 
-} // namespace lfs::training::background_sh
+} // namespace geosun::splat::training::background_sh

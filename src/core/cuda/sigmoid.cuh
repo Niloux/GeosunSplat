@@ -5,7 +5,7 @@
 
 #include <cuda_runtime.h>
 
-namespace lfs::core {
+namespace geosun::splat::core {
 
     // Evaluate from the raw logit: sigmoid(x) * (1 - sigmoid(x)) loses the
     // positive-tail gradient as soon as sigmoid(x) rounds to one. The absolute
@@ -18,4 +18,4 @@ namespace lfs::core {
         return e / (denominator * denominator);
     }
 
-} // namespace lfs::core
+} // namespace geosun::splat::core

@@ -23,63 +23,63 @@
 #include <string_view>
 #include <vector>
 
-namespace lfs::training {
+namespace geosun::splat::training {
     class Trainer;
 
     /// Scene-graph payload produced by prepareTrainingModel(). Heavy tensor work
     /// is finished; the owner thread still has to replace the POINTCLOUD node.
     struct TrainingModelGraphInstall {
-        std::unique_ptr<lfs::core::SplatData> model;
-        lfs::core::NodeId parent_id = lfs::core::NULL_NODE;
-        lfs::core::NodeId point_cloud_node_id = lfs::core::NULL_NODE;
+        std::unique_ptr<geosun::splat::core::SplatData> model;
+        geosun::splat::core::NodeId parent_id = geosun::splat::core::NULL_NODE;
+        geosun::splat::core::NodeId point_cloud_node_id = geosun::splat::core::NULL_NODE;
         glm::mat4 node_transform{1.0f};
         // Removing the point cloud node drops the scene's initial point cloud; the points eval mask still needs it.
         bool keep_initial_point_cloud = false;
         bool has_preserved_cropbox = false;
-        lfs::core::CropBoxData preserved_cropbox_data{};
+        geosun::splat::core::CropBoxData preserved_cropbox_data{};
         glm::mat4 preserved_cropbox_transform{1.0f};
     };
 
     /// Owner-thread snapshot of the graph inputs initializeTrainingModel needs.
     /// The point cloud is copied so the worker can prepare without walking nodes_.
     struct TrainingModelGraphCapture {
-        lfs::core::NodeId point_cloud_node_id = lfs::core::NULL_NODE;
-        lfs::core::NodeId parent_id = lfs::core::NULL_NODE;
+        geosun::splat::core::NodeId point_cloud_node_id = geosun::splat::core::NULL_NODE;
+        geosun::splat::core::NodeId parent_id = geosun::splat::core::NULL_NODE;
         glm::mat4 node_transform{1.0f};
-        std::optional<lfs::core::PointCloud> point_cloud;
-        lfs::core::CropBoxData preserved_cropbox_data{};
+        std::optional<geosun::splat::core::PointCloud> point_cloud;
+        geosun::splat::core::CropBoxData preserved_cropbox_data{};
         glm::mat4 preserved_cropbox_transform{1.0f};
         bool has_preserved_cropbox = false;
-        lfs::core::SplatData* training_model = nullptr;
-        lfs::core::Tensor scene_center;
+        geosun::splat::core::SplatData* training_model = nullptr;
+        geosun::splat::core::Tensor scene_center;
         glm::vec3 training_data_origin{0.0f};
     };
 
-    [[nodiscard]] TrainingModelGraphCapture captureTrainingModelGraph(lfs::core::Scene& scene);
+    [[nodiscard]] TrainingModelGraphCapture captureTrainingModelGraph(geosun::splat::core::Scene& scene);
 
     /// Rows of model without its frozen --add-splat ranges and soft-deleted rows;
     /// nullopt when model has no frozen ranges.
-    [[nodiscard]] lfs::Result<std::optional<lfs::core::SplatData>> exclude_frozen_rows(
-        const lfs::core::SplatData& model);
+    [[nodiscard]] geosun::splat::Result<std::optional<geosun::splat::core::SplatData>> exclude_frozen_rows(
+        const geosun::splat::core::SplatData& model);
 
-    [[nodiscard]] bool training_depth_priors_enabled(const lfs::core::param::OptimizationParameters& opt);
-    [[nodiscard]] bool training_normal_priors_enabled(const lfs::core::param::OptimizationParameters& opt);
-    [[nodiscard]] lfs::Result<std::vector<std::shared_ptr<lfs::core::Camera>>> prepare_training_prior_maps(
-        const lfs::core::param::TrainingParameters& params,
-        std::span<const std::shared_ptr<lfs::core::Camera>> train,
-        std::span<const std::shared_ptr<lfs::core::Camera>> val,
-        std::span<const std::shared_ptr<lfs::core::Camera>> scene);
+    [[nodiscard]] bool training_depth_priors_enabled(const geosun::splat::core::param::OptimizationParameters& opt);
+    [[nodiscard]] bool training_normal_priors_enabled(const geosun::splat::core::param::OptimizationParameters& opt);
+    [[nodiscard]] geosun::splat::Result<std::vector<std::shared_ptr<geosun::splat::core::Camera>>> prepare_training_prior_maps(
+        const geosun::splat::core::param::TrainingParameters& params,
+        std::span<const std::shared_ptr<geosun::splat::core::Camera>> train,
+        std::span<const std::shared_ptr<geosun::splat::core::Camera>> val,
+        std::span<const std::shared_ptr<geosun::splat::core::Camera>> scene);
 
     /// Calls `use` with the rows the final export writes: the trained model without frozen --add-splat rows,
     /// inside the training crop box when --crop was given.
-    [[nodiscard]] lfs::Status with_final_export_model(
+    [[nodiscard]] geosun::splat::Status with_final_export_model(
         const Trainer& trainer,
-        const lfs::core::param::TrainingParameters& params,
-        const std::function<lfs::Status(const lfs::core::SplatData&)>& use,
+        const geosun::splat::core::param::TrainingParameters& params,
+        const std::function<geosun::splat::Status(const geosun::splat::core::SplatData&)>& use,
         bool apply_sb_strip = true);
 
     struct ExportedSplatFile {
-        lfs::core::param::OutputFormat format = lfs::core::param::OutputFormat::PLY;
+        geosun::splat::core::param::OutputFormat format = geosun::splat::core::param::OutputFormat::PLY;
         bool with_background = false;
         std::filesystem::path path;
         std::size_t gaussian_count = 0;
@@ -98,15 +98,15 @@ namespace lfs::training {
     /// are left out when --exclude-export was given or restored from the checkpoint.
     /// With --crop, the files hold only the splats inside the training crop box,
     /// also after a stop, which leaves the model whole.
-    [[nodiscard]] lfs::Status export_final_splats(
+    [[nodiscard]] geosun::splat::Status export_final_splats(
         const Trainer& trainer,
-        const lfs::core::param::TrainingParameters& params,
+        const geosun::splat::core::param::TrainingParameters& params,
         ExportFinalSummary* summary_out = nullptr,
         std::stop_token stop_token = {});
 
     /// Parse training data without changing the active scene or trainer.
-    [[nodiscard]] lfs::io::Result<lfs::io::LoadResult> loadTrainingData(
-        const lfs::core::param::TrainingParameters& params);
+    [[nodiscard]] geosun::splat::io::Result<geosun::splat::io::LoadResult> loadTrainingData(
+        const geosun::splat::core::param::TrainingParameters& params);
 
     /**
      * @brief Load training data into Scene
@@ -126,14 +126,14 @@ namespace lfs::training {
      * @return Error message on failure
      */
     std::expected<void, std::string> loadTrainingDataIntoScene(
-        const lfs::core::param::TrainingParameters& params,
-        lfs::core::Scene& scene);
+        const geosun::splat::core::param::TrainingParameters& params,
+        geosun::splat::core::Scene& scene);
 
     /// Points a model trained with these parameters started from, in the training frame at
     /// `training_origin`: the --init file when one was given, otherwise the dataset's sparse points.
     /// A resumed project does not keep them; the evaluation points mask reloads them here.
-    [[nodiscard]] lfs::Result<std::shared_ptr<lfs::core::PointCloud>> loadInitialPointCloud(
-        const lfs::core::param::TrainingParameters& params, const glm::vec3& training_origin);
+    [[nodiscard]] geosun::splat::Result<std::shared_ptr<geosun::splat::core::PointCloud>> loadInitialPointCloud(
+        const geosun::splat::core::param::TrainingParameters& params, const glm::vec3& training_origin);
 
     /**
      * @brief Initialize training model from point cloud
@@ -149,15 +149,15 @@ namespace lfs::training {
      * @return Error message on failure
      */
     std::expected<void, std::string> initializeTrainingModel(
-        const lfs::core::param::TrainingParameters& params,
-        lfs::core::Scene& scene,
-        lfs::core::SplatTensorAllocator tensor_allocator = {});
+        const geosun::splat::core::param::TrainingParameters& params,
+        geosun::splat::core::Scene& scene,
+        geosun::splat::core::SplatTensorAllocator tensor_allocator = {});
 
     /// Give the training model the enabled --cropbox crop box, turned by --cropbox-rotation about its centre.
     /// Does nothing without --cropbox.
-    [[nodiscard]] lfs::Status applyTrainingCropBox(
-        const lfs::core::param::TrainingParameters& params,
-        lfs::core::Scene& scene);
+    [[nodiscard]] geosun::splat::Status applyTrainingCropBox(
+        const geosun::splat::core::param::TrainingParameters& params,
+        geosun::splat::core::Scene& scene);
 
     /// Build the training splat without mutating the scene graph. A nullopt
     /// result means an existing training model was updated in place. A populated
@@ -165,15 +165,15 @@ namespace lfs::training {
     /// that owns the scene graph (the viewer thread in the GUI).
     [[nodiscard]] std::expected<std::optional<TrainingModelGraphInstall>, std::string>
     prepareTrainingModel(
-        const lfs::core::param::TrainingParameters& params,
-        lfs::core::Scene& scene,
-        lfs::core::SplatTensorAllocator tensor_allocator = {},
+        const geosun::splat::core::param::TrainingParameters& params,
+        geosun::splat::core::Scene& scene,
+        geosun::splat::core::SplatTensorAllocator tensor_allocator = {},
         const TrainingModelGraphCapture* graph_capture = nullptr);
 
     /// Replace the POINTCLOUD node with the prepared training model. Must run on
     /// the scene-owner thread; it is the only phase that erases/inserts nodes.
     [[nodiscard]] std::expected<void, std::string> installTrainingModel(
-        lfs::core::Scene& scene,
+        geosun::splat::core::Scene& scene,
         TrainingModelGraphInstall&& install);
 
     /**
@@ -185,9 +185,9 @@ namespace lfs::training {
      * reference remain valid.
      */
     std::expected<void, std::string> migrateTrainingModelToAllocator(
-        const lfs::core::param::TrainingParameters& params,
-        lfs::core::SplatData& model,
-        const lfs::core::SplatTensorAllocator& tensor_allocator,
+        const geosun::splat::core::param::TrainingParameters& params,
+        geosun::splat::core::SplatData& model,
+        const geosun::splat::core::SplatTensorAllocator& tensor_allocator,
         bool force_reallocation = false);
 
     /**
@@ -200,13 +200,13 @@ namespace lfs::training {
      * @return Error message on failure
      */
     std::expected<void, std::string> validateDatasetPath(
-        const lfs::core::param::TrainingParameters& params);
+        const geosun::splat::core::param::TrainingParameters& params);
 
     /// Apply pre-loaded data to scene (for async loading)
     std::expected<void, std::string> applyLoadResultToScene(
-        const lfs::core::param::TrainingParameters& params,
-        lfs::core::Scene& scene,
-        lfs::io::LoadResult&& load_result);
+        const geosun::splat::core::param::TrainingParameters& params,
+        geosun::splat::core::Scene& scene,
+        geosun::splat::io::LoadResult&& load_result);
 
     struct CameraSplitCounts {
         size_t train_count = 0;
@@ -214,11 +214,11 @@ namespace lfs::training {
     };
 
     [[nodiscard]] std::expected<CameraSplitCounts, std::string> assign_camera_train_val_splits(
-        const lfs::core::param::TrainingParameters& params,
-        std::vector<std::shared_ptr<lfs::core::Camera>>& cameras);
+        const geosun::splat::core::param::TrainingParameters& params,
+        std::vector<std::shared_ptr<geosun::splat::core::Camera>>& cameras);
 
     [[nodiscard]] std::expected<void, std::string> attach_rolling_shutter_from_dataset(
         const std::filesystem::path& data_path,
         bool undistort,
-        const std::vector<std::shared_ptr<lfs::core::Camera>>& cameras);
-} // namespace lfs::training
+        const std::vector<std::shared_ptr<geosun::splat::core::Camera>>& cameras);
+} // namespace geosun::splat::training

@@ -20,7 +20,7 @@
 // cp.async copy; the halo is gathered once per 32-channel chunk and reused by
 // all nine taps.
 
-namespace lfs::core::nn::kernels {
+namespace geosun::splat::core::nn::kernels {
     namespace {
 
         constexpr int kBK = 32;
@@ -468,4 +468,4 @@ namespace lfs::core::nn::kernels {
         }
     }
 
-} // namespace lfs::core::nn::kernels
+} // namespace geosun::splat::core::nn::kernels

@@ -18,7 +18,7 @@
 #include <thrust/iterator/permutation_iterator.h>
 #include <thrust/iterator/transform_iterator.h>
 
-namespace lfs::core::tensor_ops {
+namespace geosun::splat::core::tensor_ops {
 
     constexpr int BLOCK_SIZE = 256;
 
@@ -744,4 +744,4 @@ namespace lfs::core::tensor_ops {
     LFS_BROADCAST_UINT32_COMPARISON(logical_xor_op)
 #undef LFS_BROADCAST_UINT32_COMPARISON
 
-} // namespace lfs::core::tensor_ops
+} // namespace geosun::splat::core::tensor_ops

@@ -35,7 +35,7 @@
 #include <utility>
 #include <vector>
 
-namespace lfs::training {
+namespace geosun::splat::training {
 
     namespace {
 
@@ -64,9 +64,9 @@ namespace lfs::training {
             return x ^ (x >> 31);
         }
 
-        [[nodiscard]] lfs::core::Tensor compact_bool_indices(
-            const lfs::core::Tensor& mask, size_t count) {
-            using namespace lfs::core;
+        [[nodiscard]] geosun::splat::core::Tensor compact_bool_indices(
+            const geosun::splat::core::Tensor& mask, size_t count) {
+            using namespace geosun::splat::core;
             LFS_ASSERT_MSG(mask.ndim() == 1 && mask.is_contiguous() &&
                                mask.device() == Device::CUDA && mask.dtype() == DataType::Bool,
                            "MRNF index compaction requires a contiguous CUDA bool vector");
@@ -83,18 +83,18 @@ namespace lfs::training {
             return indices;
         }
 
-        [[nodiscard]] lfs::core::Tensor squeeze_leading_ones(lfs::core::Tensor tensor) {
+        [[nodiscard]] geosun::splat::core::Tensor squeeze_leading_ones(geosun::splat::core::Tensor tensor) {
             while (tensor.is_valid() && tensor.ndim() > 1 && tensor.shape()[0] == 1) {
                 tensor = tensor.squeeze(0);
             }
             return tensor;
         }
 
-        [[nodiscard]] bool is_cuda_image(const lfs::core::Tensor& tensor) {
+        [[nodiscard]] bool is_cuda_image(const geosun::splat::core::Tensor& tensor) {
             return tensor.is_valid() &&
-                   tensor.device() == lfs::core::Device::CUDA &&
-                   (tensor.dtype() == lfs::core::DataType::Float32 ||
-                    tensor.dtype() == lfs::core::DataType::UInt8);
+                   tensor.device() == geosun::splat::core::Device::CUDA &&
+                   (tensor.dtype() == geosun::splat::core::DataType::Float32 ||
+                    tensor.dtype() == geosun::splat::core::DataType::UInt8);
         }
 
         [[nodiscard]] float logit_clamped(const float p) {
@@ -103,15 +103,15 @@ namespace lfs::training {
         }
 
         [[nodiscard]] std::size_t tensor_vram_required_bytes(
-            const lfs::core::Tensor& tensor) noexcept {
-            return tensor.is_valid() && tensor.device() == lfs::core::Device::CUDA
+            const geosun::splat::core::Tensor& tensor) noexcept {
+            return tensor.is_valid() && tensor.device() == geosun::splat::core::Device::CUDA
                        ? tensor.bytes()
                        : 0;
         }
 
         [[nodiscard]] std::size_t tensor_vram_allocated_bytes(
-            const lfs::core::Tensor& tensor) noexcept {
-            if (!tensor.is_valid() || tensor.device() != lfs::core::Device::CUDA) {
+            const geosun::splat::core::Tensor& tensor) noexcept {
+            if (!tensor.is_valid() || tensor.device() != geosun::splat::core::Device::CUDA) {
                 return 0;
             }
             if (tensor.capacity() == 0 || tensor.ndim() == 0) {
@@ -121,11 +121,11 @@ namespace lfs::training {
             for (std::size_t dim = 1; dim < tensor.ndim(); ++dim) {
                 row_elements *= tensor.shape()[dim];
             }
-            return tensor.committed_rows() * row_elements * lfs::core::dtype_size(tensor.dtype());
+            return tensor.committed_rows() * row_elements * geosun::splat::core::dtype_size(tensor.dtype());
         }
 
         void publish_required_allocated_pair(
-            lfs::diagnostics::VramProfiler& profiler,
+            geosun::splat::diagnostics::VramProfiler& profiler,
             const std::string_view name,
             const std::size_t required_bytes,
             const std::size_t allocated_bytes) {
@@ -141,7 +141,7 @@ namespace lfs::training {
             return std::pow(end / start, 1.0 / static_cast<double>(steps));
         }
 
-        [[nodiscard]] size_t splat_reserved_capacity(const lfs::core::SplatData& splat_data) {
+        [[nodiscard]] size_t splat_reserved_capacity(const geosun::splat::core::SplatData& splat_data) {
             const size_t n = static_cast<size_t>(splat_data.size());
             if (!splat_data.means().is_valid()) {
                 return n;
@@ -155,7 +155,7 @@ namespace lfs::training {
         }
 
         void grow_tensor_preserving_prefix(
-            lfs::core::Tensor& tensor,
+            geosun::splat::core::Tensor& tensor,
             const size_t desired_capacity) {
             if (!tensor.is_valid() || tensor.capacity() >= desired_capacity) {
                 return;
@@ -163,7 +163,7 @@ namespace lfs::training {
 
             const auto kind = tensor.external_storage_kind();
             const bool direct_cuda_storage =
-                tensor.device() == lfs::core::Device::CUDA &&
+                tensor.device() == geosun::splat::core::Device::CUDA &&
                 (tensor.is_external_storage() || !kind.empty());
             if (!direct_cuda_storage) {
                 tensor.reserve(desired_capacity);
@@ -175,8 +175,8 @@ namespace lfs::training {
             // prefix, and only then swap it in. All MRNF callers use private
             // auxiliary tensors here; model/exportable tensors grow through
             // SplatData::ensure_param_capacity() instead.
-            const lfs::core::Tensor source = tensor;
-            auto grown = lfs::core::Tensor::zeros_direct(
+            const geosun::splat::core::Tensor source = tensor;
+            auto grown = geosun::splat::core::Tensor::zeros_direct(
                 source.shape(), desired_capacity, source.device(), source.dtype());
             if (source.numel() > 0) {
                 const cudaStream_t copy_stream = grown.stream();
@@ -190,18 +190,18 @@ namespace lfs::training {
         }
 
         void reset_vector_buffer(
-            lfs::core::Tensor& tensor,
+            geosun::splat::core::Tensor& tensor,
             const size_t size,
-            const lfs::core::Device device,
+            const geosun::splat::core::Device device,
             const size_t reserve_capacity = 0) {
             const size_t desired_capacity = reserve_capacity > 0 ? std::max(reserve_capacity, size) : size;
             const bool needs_new_tensor = !tensor.is_valid() ||
                                           tensor.ndim() != 1 ||
                                           tensor.device() != device ||
-                                          tensor.dtype() != lfs::core::DataType::Float32;
+                                          tensor.dtype() != geosun::splat::core::DataType::Float32;
             const auto make_fresh = [&]() {
                 if (desired_capacity > size) {
-                    tensor = lfs::core::Tensor::zeros_direct(lfs::core::TensorShape({size}), desired_capacity, device);
+                    tensor = geosun::splat::core::Tensor::zeros_direct(geosun::splat::core::TensorShape({size}), desired_capacity, device);
                 } else {
                     tensor = zero_splat_vector(size, device);
                 }
@@ -248,7 +248,7 @@ namespace lfs::training {
             make_fresh();
         }
 
-        [[nodiscard]] bool has_zero_dimension(const lfs::core::TensorShape& shape) {
+        [[nodiscard]] bool has_zero_dimension(const geosun::splat::core::TensorShape& shape) {
             for (size_t i = 0; i < shape.rank(); ++i) {
                 if (shape[i] == 0) {
                     return true;
@@ -260,7 +260,7 @@ namespace lfs::training {
         void reset_optimizer_state_at_indices(
             AdamOptimizer& optimizer,
             const ParamType param_type,
-            const lfs::core::Tensor& indices) {
+            const geosun::splat::core::Tensor& indices) {
             if (!indices.is_valid() || indices.numel() == 0) {
                 return;
             }
@@ -286,20 +286,20 @@ namespace lfs::training {
                 for (size_t i = 1; i < shape.rank(); ++i) {
                     dims.push_back(shape[i]);
                 }
-                auto zeros = lfs::core::Tensor::zeros(lfs::core::TensorShape(dims), state->grad.device());
+                auto zeros = geosun::splat::core::Tensor::zeros(geosun::splat::core::TensorShape(dims), state->grad.device());
                 state->grad.index_put_(indices, zeros);
             }
         }
 
         [[nodiscard]] size_t deleted_mask_capacity(
-            const lfs::core::SplatData& splat_data,
-            const lfs::core::Tensor& free_mask) {
+            const geosun::splat::core::SplatData& splat_data,
+            const geosun::splat::core::Tensor& free_mask) {
             return free_mask.is_valid() ? static_cast<size_t>(free_mask.numel())
                                         : static_cast<size_t>(splat_data.size());
         }
 
-        void copy_deleted_mask_prefix(lfs::core::Tensor& destination,
-                                      const lfs::core::Tensor& source,
+        void copy_deleted_mask_prefix(geosun::splat::core::Tensor& destination,
+                                      const geosun::splat::core::Tensor& source,
                                       const size_t rows) {
             if (rows == 0) {
                 return;
@@ -307,7 +307,7 @@ namespace lfs::training {
             // Keep the source allocation alive until the asynchronous copy is
             // complete. Today zeros_direct uses the legacy stream, but this
             // remains correct if either tensor gains an explicit stream later.
-            const lfs::core::Tensor source_keepalive = source;
+            const geosun::splat::core::Tensor source_keepalive = source;
             const cudaStream_t copy_stream = destination.stream();
             LFS_CUDA_CHECK(cudaMemcpyAsync(
                 destination.ptr<uint8_t>(),
@@ -319,20 +319,20 @@ namespace lfs::training {
         }
 
         void ensure_deleted_mask_size(
-            lfs::core::SplatData& splat_data,
-            const lfs::core::Tensor& free_mask) {
+            geosun::splat::core::SplatData& splat_data,
+            const geosun::splat::core::Tensor& free_mask) {
             const size_t current_size = static_cast<size_t>(splat_data.size());
             const size_t desired_capacity = deleted_mask_capacity(splat_data, free_mask);
             auto& deleted = splat_data.deleted();
             if (!deleted.is_valid() || deleted.ndim() != 1 || deleted.numel() != current_size) {
                 if (desired_capacity > current_size) {
-                    deleted = lfs::core::Tensor::zeros_direct(
-                        lfs::core::TensorShape({current_size}),
+                    deleted = geosun::splat::core::Tensor::zeros_direct(
+                        geosun::splat::core::TensorShape({current_size}),
                         desired_capacity,
                         splat_data.means().device(),
-                        lfs::core::DataType::Bool);
+                        geosun::splat::core::DataType::Bool);
                 } else {
-                    deleted = lfs::core::Tensor::zeros_bool({current_size}, splat_data.means().device());
+                    deleted = geosun::splat::core::Tensor::zeros_bool({current_size}, splat_data.means().device());
                 }
                 deleted.set_name("splat.deleted_mask");
                 splat_data.notify_deleted_mask_changed();
@@ -342,24 +342,24 @@ namespace lfs::training {
                 return;
             }
             // Growing cuda.direct (from prior zeros_direct/reserve) cannot use reserve().
-            auto fresh = lfs::core::Tensor::zeros_direct(
-                lfs::core::TensorShape({current_size}),
+            auto fresh = geosun::splat::core::Tensor::zeros_direct(
+                geosun::splat::core::TensorShape({current_size}),
                 desired_capacity,
                 deleted.device(),
-                lfs::core::DataType::Bool);
+                geosun::splat::core::DataType::Bool);
             copy_deleted_mask_prefix(fresh, deleted, current_size);
             deleted = std::move(fresh);
             splat_data.notify_deleted_mask_changed();
         }
 
         void sync_deleted_mask_from_free_mask(
-            lfs::core::SplatData& splat_data,
-            const lfs::core::Tensor& free_mask) {
+            geosun::splat::core::SplatData& splat_data,
+            const geosun::splat::core::Tensor& free_mask) {
             const size_t current_size = static_cast<size_t>(splat_data.size());
             const size_t desired_capacity = deleted_mask_capacity(splat_data, free_mask);
 
             if (!free_mask.is_valid()) {
-                splat_data.deleted() = lfs::core::Tensor::zeros_bool({current_size}, splat_data.means().device());
+                splat_data.deleted() = geosun::splat::core::Tensor::zeros_bool({current_size}, splat_data.means().device());
                 grow_tensor_preserving_prefix(splat_data.deleted(), desired_capacity);
                 splat_data.notify_deleted_mask_changed();
                 return;
@@ -371,9 +371,9 @@ namespace lfs::training {
         }
 
         void set_deleted_mask_rows(
-            lfs::core::SplatData& splat_data,
-            const lfs::core::Tensor& free_mask,
-            const lfs::core::Tensor& indices,
+            geosun::splat::core::SplatData& splat_data,
+            const geosun::splat::core::Tensor& free_mask,
+            const geosun::splat::core::Tensor& indices,
             const bool deleted) {
             if (!indices.is_valid() || indices.numel() == 0) {
                 return;
@@ -381,15 +381,15 @@ namespace lfs::training {
 
             ensure_deleted_mask_size(splat_data, free_mask);
             auto values = deleted
-                              ? lfs::core::Tensor::ones_bool({static_cast<size_t>(indices.numel())}, indices.device())
-                              : lfs::core::Tensor::zeros_bool({static_cast<size_t>(indices.numel())}, indices.device());
+                              ? geosun::splat::core::Tensor::ones_bool({static_cast<size_t>(indices.numel())}, indices.device())
+                              : geosun::splat::core::Tensor::zeros_bool({static_cast<size_t>(indices.numel())}, indices.device());
             splat_data.deleted().index_put_(indices, values);
             splat_data.notify_deleted_mask_changed();
         }
 
         void append_live_deleted_rows(
-            lfs::core::SplatData& splat_data,
-            const lfs::core::Tensor& free_mask,
+            geosun::splat::core::SplatData& splat_data,
+            const geosun::splat::core::Tensor& free_mask,
             const size_t n_rows) {
             // Keep deleted.numel() == size(). Safe to call before or after param
             // growth: pad with live(false) rows, never leave a stale
@@ -409,13 +409,13 @@ namespace lfs::training {
                     return;
                 }
                 if (desired_capacity > target_size) {
-                    deleted = lfs::core::Tensor::zeros_direct(
-                        lfs::core::TensorShape({target_size}),
+                    deleted = geosun::splat::core::Tensor::zeros_direct(
+                        geosun::splat::core::TensorShape({target_size}),
                         desired_capacity,
                         splat_data.means().device(),
-                        lfs::core::DataType::Bool);
+                        geosun::splat::core::DataType::Bool);
                 } else {
-                    deleted = lfs::core::Tensor::zeros_bool(
+                    deleted = geosun::splat::core::Tensor::zeros_bool(
                         {target_size}, splat_data.means().device());
                 }
                 deleted.set_name("splat.deleted_mask");
@@ -428,11 +428,11 @@ namespace lfs::training {
                 if (deleted.capacity() < desired_capacity &&
                     !deleted.is_external_storage()) {
                     // Capacity-only growth; rebuild with headroom.
-                    auto fresh = lfs::core::Tensor::zeros_direct(
-                        lfs::core::TensorShape({target_size}),
+                    auto fresh = geosun::splat::core::Tensor::zeros_direct(
+                        geosun::splat::core::TensorShape({target_size}),
                         desired_capacity,
                         deleted.device(),
-                        lfs::core::DataType::Bool);
+                        geosun::splat::core::DataType::Bool);
                     copy_deleted_mask_prefix(fresh, deleted, target_size);
                     deleted = std::move(fresh);
                     splat_data.notify_deleted_mask_changed();
@@ -450,11 +450,11 @@ namespace lfs::training {
                 if (deleted.capacity() >= target_size) {
                     deleted.append_zeros(pad);
                 } else {
-                    auto fresh = lfs::core::Tensor::zeros_direct(
-                        lfs::core::TensorShape({cur}),
+                    auto fresh = geosun::splat::core::Tensor::zeros_direct(
+                        geosun::splat::core::TensorShape({cur}),
                         grow_cap,
                         deleted.device(),
-                        lfs::core::DataType::Bool);
+                        geosun::splat::core::DataType::Bool);
                     copy_deleted_mask_prefix(fresh, deleted, cur);
                     fresh.append_zeros(pad);
                     deleted = std::move(fresh);
@@ -467,9 +467,9 @@ namespace lfs::training {
             splat_data.reconcile_deleted_mask();
         }
 
-        void normalize_by_positive_median_inplace(lfs::core::Tensor& tensor) {
-            if (tensor.device() == lfs::core::Device::CUDA &&
-                tensor.dtype() == lfs::core::DataType::Float32 &&
+        void normalize_by_positive_median_inplace(geosun::splat::core::Tensor& tensor) {
+            if (tensor.device() == geosun::splat::core::Device::CUDA &&
+                tensor.dtype() == geosun::splat::core::DataType::Float32 &&
                 tensor.is_valid() && tensor.numel() > 0) {
                 kernels::launch_normalize_by_positive_median(tensor.ptr<float>(), tensor.numel());
                 return;
@@ -488,9 +488,9 @@ namespace lfs::training {
 
     } // namespace
 
-    lfs::core::Tensor split_child_rows(const lfs::core::Tensor& reused_rows, const size_t first_appended_row,
+    geosun::splat::core::Tensor split_child_rows(const geosun::splat::core::Tensor& reused_rows, const size_t first_appended_row,
                                        const size_t appended) {
-        using namespace lfs::core;
+        using namespace geosun::splat::core;
         assert(!reused_rows.is_valid() || (reused_rows.ndim() == 1 && reused_rows.dtype() == DataType::Int64));
         std::vector<Tensor> rows;
         if (reused_rows.is_valid() && reused_rows.numel() > 0)
@@ -504,10 +504,10 @@ namespace lfs::training {
         return (rows.size() == 1 ? rows[0] : Tensor::cat(rows, 0)).contiguous();
     }
 
-    MRNF::MRNF(lfs::core::SplatData& splat_data) : _splat_data(&splat_data) {}
+    MRNF::MRNF(geosun::splat::core::SplatData& splat_data) : _splat_data(&splat_data) {}
 
-    void MRNF::initialize(const lfs::core::param::OptimizationParameters& optimParams) {
-        using namespace lfs::core;
+    void MRNF::initialize(const geosun::splat::core::param::OptimizationParameters& optimParams) {
+        using namespace geosun::splat::core;
 
         _strategy_required_peak_bytes = 0;
         _strategy_allocated_peak_bytes = 0;
@@ -519,7 +519,7 @@ namespace lfs::training {
         _densify_child_allocated_peak_bytes = 0;
         auto resolved_params = optimParams;
         resolved_params.resolve_mrnf_capacity_defaults();
-        _params = std::make_unique<const lfs::core::param::OptimizationParameters>(resolved_params);
+        _params = std::make_unique<const geosun::splat::core::param::OptimizationParameters>(resolved_params);
 
         if (_params->max_cap > 0) {
             const size_t capacity = static_cast<size_t>(_params->max_cap);
@@ -569,8 +569,8 @@ namespace lfs::training {
                     return;
                 const bool q16 = _splat_data->shN_value_quantized();
                 const size_t need_cap =
-                    q16 ? lfs::core::sh_value_quant::sh_value_u16_count(capacity, layout_rest)
-                        : lfs::core::sh_swizzled_float_count(capacity, layout_rest);
+                    q16 ? geosun::splat::core::sh_value_quant::sh_value_u16_count(capacity, layout_rest)
+                        : geosun::splat::core::sh_swizzled_float_count(capacity, layout_rest);
                 if (param.capacity() >= need_cap)
                     return;
                 // Refuse to grow quantized codes with a float memcpy — expand via
@@ -600,7 +600,7 @@ namespace lfs::training {
         }
 
         // Convert shN to pad-dropped u16 after reserving float capacity.
-        lfs::training::sh_value::apply_shN_value_quant(*_splat_data);
+        geosun::splat::training::sh_value::apply_shN_value_quant(*_splat_data);
 
         _optimizer = create_optimizer(*_splat_data, *_params);
         _optimizer->allocate_gradients(_params->max_cap > 0 ? static_cast<size_t>(_params->max_cap) : 0);
@@ -625,7 +625,7 @@ namespace lfs::training {
         if (_params->opacity_decay_rendered_only)
             reset_vector_buffer(_rendered_count, n, _splat_data->means().device(), tracking_capacity);
         else
-            _rendered_count = lfs::core::Tensor();
+            _rendered_count = geosun::splat::core::Tensor();
 
         publish_vram_attribution();
         compute_bounds();
@@ -643,8 +643,8 @@ namespace lfs::training {
         }
     }
 
-    lfs::core::Tensor MRNF::edge_score_scratch(const int iter) {
-        using namespace lfs::core;
+    geosun::splat::core::Tensor MRNF::edge_score_scratch(const int iter) {
+        using namespace geosun::splat::core;
         if (_topology_frozen || !_params || !_params->use_edge_map ||
             iter <= static_cast<int>(_params->start_refine) ||
             iter >= static_cast<int>(_params->stop_refine) ||
@@ -697,8 +697,8 @@ namespace lfs::training {
             _step_blend_peak.numel() == n &&
             _step_blend_peak.device() == _edge_view_scores.device();
 
-        if (_edge_view_scores.device() == lfs::core::Device::CUDA) {
-            const cudaStream_t cur_stream = lfs::core::getCurrentCUDAStream();
+        if (_edge_view_scores.device() == geosun::splat::core::Device::CUDA) {
+            const cudaStream_t cur_stream = geosun::splat::core::getCurrentCUDAStream();
             _edge_view_scores.sync_to_stream(cur_stream);
             _edge_score_sum.sync_to_stream(cur_stream);
             _edge_view_counts.sync_to_stream(cur_stream);
@@ -772,7 +772,7 @@ namespace lfs::training {
     void MRNF::pre_step(int iter, RenderOutput& render_output) {
         (void)render_output;
         publish_vram_attribution();
-        _precomputed_edge_scores = lfs::core::Tensor();
+        _precomputed_edge_scores = geosun::splat::core::Tensor();
         _edge_precompute_valid = false;
 
         if (!_params || !_params->use_edge_map || iter >= static_cast<int>(_params->stop_refine)) {
@@ -804,11 +804,11 @@ namespace lfs::training {
         _edge_sample_count = 0;
         _precomputed_edge_scores = std::move(_edge_score_sum);
         auto edge_view_counts = std::move(_edge_view_counts);
-        _edge_view_scores = lfs::core::Tensor();
+        _edge_view_scores = geosun::splat::core::Tensor();
         _edge_view_scores_clean = false;
         const size_t n = _precomputed_edge_scores.numel();
-        if (_precomputed_edge_scores.device() == lfs::core::Device::CUDA) {
-            const cudaStream_t cur_stream = lfs::core::getCurrentCUDAStream();
+        if (_precomputed_edge_scores.device() == geosun::splat::core::Device::CUDA) {
+            const cudaStream_t cur_stream = geosun::splat::core::getCurrentCUDAStream();
             _precomputed_edge_scores.sync_to_stream(cur_stream);
             edge_view_counts.sync_to_stream(cur_stream);
             mrnf_strategy::launch_finalize_edge_scores(
@@ -852,16 +852,16 @@ namespace lfs::training {
     }
 
     void MRNF::reset_edge_accumulator() {
-        _edge_score_sum = lfs::core::Tensor();
-        _edge_view_counts = lfs::core::Tensor();
-        _edge_view_scores = lfs::core::Tensor();
+        _edge_score_sum = geosun::splat::core::Tensor();
+        _edge_view_counts = geosun::splat::core::Tensor();
+        _edge_view_scores = geosun::splat::core::Tensor();
         _edge_sample_count = 0;
         _edge_view_scores_clean = false;
     }
 
     void MRNF::publish_vram_attribution() noexcept {
         try {
-            auto& profiler = lfs::diagnostics::VramProfiler::instance();
+            auto& profiler = geosun::splat::diagnostics::VramProfiler::instance();
             const bool publish_live = profiler.enabled();
             if (!publish_live) {
                 return;
@@ -870,7 +870,7 @@ namespace lfs::training {
             std::size_t strategy_required = 0;
             std::size_t strategy_allocated = 0;
             const auto account_tensor = [&](const std::string_view name,
-                                            const lfs::core::Tensor& tensor) {
+                                            const geosun::splat::core::Tensor& tensor) {
                 const auto required = tensor_vram_required_bytes(tensor);
                 const auto allocated = tensor_vram_allocated_bytes(tensor);
                 strategy_required += required;
@@ -924,7 +924,7 @@ namespace lfs::training {
 
     void MRNF::post_backward(int iter, RenderOutput& render_output) {
         LOG_TIMER("MRNF::post_backward");
-        using namespace lfs::core;
+        using namespace geosun::splat::core;
         _has_step_vis_gids = render_output.has_vis_gids;
         _step_vis_gids_model_size = render_output.vis_gids_model_size;
         _step_vis_gids = render_output.has_vis_gids ? render_output.vis_gids : Tensor{};
@@ -937,7 +937,7 @@ namespace lfs::training {
                 !_splat_data->_max_screen_share.is_valid() || _splat_data->_max_screen_share.numel() != n || n == 0) {
                 return;
             }
-            const cudaStream_t cur_stream = lfs::core::getCurrentCUDAStream();
+            const cudaStream_t cur_stream = geosun::splat::core::getCurrentCUDAStream();
             auto& log_scales = _splat_data->scaling_raw();
             log_scales.sync_to_stream(cur_stream);
             _splat_data->_max_screen_share.sync_to_stream(cur_stream);
@@ -994,10 +994,10 @@ namespace lfs::training {
             // holds float SH (every regular refine already commits). is_refining()
             // classifies this boundary as an exclusive mutation step even when it
             // is off cadence, so Trainer holds render_mutex_ across this commit.
-            if (lfs::core::sh_value_quant::enabled() &&
+            if (geosun::splat::core::sh_value_quant::enabled() &&
                 _splat_data->shN().is_valid() &&
-                _splat_data->shN().dtype() == lfs::core::DataType::Float32) {
-                lfs::training::sh_value::commit_shN_after_mutation(*_splat_data);
+                _splat_data->shN().dtype() == geosun::splat::core::DataType::Float32) {
+                geosun::splat::training::sh_value::commit_shN_after_mutation(*_splat_data);
             }
             _refine_weight_max = Tensor();
             _densify_n_scratch.release();
@@ -1090,7 +1090,7 @@ namespace lfs::training {
         publish_vram_attribution();
     }
 
-    void MRNF::for_each_gaussian_row(const std::function<void(lfs::core::Tensor&)>& visit) {
+    void MRNF::for_each_gaussian_row(const std::function<void(geosun::splat::core::Tensor&)>& visit) {
         flush_blend_peak_scale();
         _has_step_vis_gids = false;
         _step_vis_gids = {};
@@ -1122,7 +1122,7 @@ namespace lfs::training {
             return;
         if (flush_peaks)
             flush_blend_peak_scale();
-        const lfs::core::Tensor prune_mask = build_prune_mask(iter);
+        const geosun::splat::core::Tensor prune_mask = build_prune_mask(iter);
         const size_t pruned_count = prune_mask.is_valid() ? prune_mask.count_nonzero() : 0;
         if (pruned_count > 0) {
             soft_delete_rows(compact_bool_indices(prune_mask, pruned_count));
@@ -1130,8 +1130,8 @@ namespace lfs::training {
         }
     }
 
-    lfs::core::Tensor MRNF::build_prune_mask(const int iter) {
-        using namespace lfs::core;
+    geosun::splat::core::Tensor MRNF::build_prune_mask(const int iter) {
+        using namespace geosun::splat::core;
         const size_t n = static_cast<size_t>(_splat_data->size());
         auto raw_opacities = _splat_data->opacity_raw();
         if (raw_opacities.ndim() == 2 && raw_opacities.shape()[1] == 1)
@@ -1143,7 +1143,7 @@ namespace lfs::training {
 
         if (raw_opacities.device() == Device::CUDA && n > 0 &&
             raw_opacities.is_contiguous() && rotations.is_contiguous() && log_scales.is_contiguous()) {
-            const cudaStream_t cur_stream = lfs::core::getCurrentCUDAStream();
+            const cudaStream_t cur_stream = geosun::splat::core::getCurrentCUDAStream();
             const bool ghost_due = (iter >= MRNF_GHOST_PRUNE_START_ITER);
             const bool ghost_unconditional =
                 ghost_due &&
@@ -1302,11 +1302,11 @@ namespace lfs::training {
     }
 
     void MRNF::refine(int iter) {
-        lfs::core::alloc_counter::ScopedSite densify_site("densify");
+        geosun::splat::core::alloc_counter::ScopedSite densify_site("densify");
         LOG_TIMER("MRNF::refine");
         LFS_VRAM_SCOPE("MRNF::refine");
         const RefineVramWindow vram_window(*_splat_data, _optimizer.get());
-        using namespace lfs::core;
+        using namespace geosun::splat::core;
         // Return cached per-step image buffers to cudaMemPool (stream-ordered,
         // no host sync) so refine's densification scratch reuses the same pool
         // footprint instead of growing another OS chunk.
@@ -1398,7 +1398,7 @@ namespace lfs::training {
             soft_delete_rows(compact_bool_indices(prune_mask, static_cast<size_t>(pruned_count)));
 
             // The active count costs a device sync: read it only when the line is emitted.
-            if (lfs::core::Logger::get().is_enabled(lfs::core::LogLevel::Debug)) {
+            if (geosun::splat::core::Logger::get().is_enabled(geosun::splat::core::LogLevel::Debug)) {
                 LOG_DEBUG("MRNF: soft-pruned {} splats at iter {} (active: {}, total slots: {})",
                           pruned_count, iter, active_count(), _splat_data->size());
             }
@@ -1442,7 +1442,7 @@ namespace lfs::training {
                  at_cap(active_now) ? 1 : 0,
                  pruned_count, _last_retired, growth.exchange_victims,
                  growth.replacement_count, growth.growth_count);
-        const bool debug_log = lfs::core::Logger::get().is_enabled(lfs::core::LogLevel::Debug);
+        const bool debug_log = geosun::splat::core::Logger::get().is_enabled(geosun::splat::core::LogLevel::Debug);
         enforce_max_cap();
         if (exchanging) {
             reset_exchange_window_outputs();
@@ -1477,10 +1477,10 @@ namespace lfs::training {
 
         // q16 refine never expands; this commit is a safety net for IEEE-f16
         // or any leftover float workspace (e.g. tests that still expand).
-        if (lfs::core::sh_value_quant::enabled() &&
+        if (geosun::splat::core::sh_value_quant::enabled() &&
             _splat_data->shN().is_valid() &&
-            _splat_data->shN().dtype() == lfs::core::DataType::Float32) {
-            lfs::training::sh_value::commit_shN_after_mutation(*_splat_data);
+            _splat_data->shN().dtype() == geosun::splat::core::DataType::Float32) {
+            geosun::splat::training::sh_value::commit_shN_after_mutation(*_splat_data);
         }
 
         _densify_n_scratch.release();
@@ -1503,16 +1503,16 @@ namespace lfs::training {
             // One-shot trims when growth first hits max_cap and on the first
             // growth-exchange refine so transient startup/growth OS chunks do
             // not stay pinned through steady state.
-            lfs::core::Tensor::trim_memory_pool();
+            geosun::splat::core::Tensor::trim_memory_pool();
         } else if (!morton_next) {
             constexpr std::size_t REFINE_TRIM_UNUSED_THRESHOLD = 32ULL << 20;
-            lfs::core::Tensor::trim_memory_pool_if_reserved_unused_exceeds(
+            geosun::splat::core::Tensor::trim_memory_pool_if_reserved_unused_exceeds(
                 REFINE_TRIM_UNUSED_THRESHOLD);
         }
     }
 
-    void MRNF::soft_delete_rows(const lfs::core::Tensor& indices) {
-        using namespace lfs::core;
+    void MRNF::soft_delete_rows(const geosun::splat::core::Tensor& indices) {
+        using namespace geosun::splat::core;
         if (!indices.is_valid() || indices.numel() == 0) {
             return;
         }
@@ -1542,7 +1542,7 @@ namespace lfs::training {
         }
     }
 
-    lfs::core::Tensor MRNF::visibility_accumulator() const {
+    geosun::splat::core::Tensor MRNF::visibility_accumulator() const {
         if (!_splat_data || !_splat_data->_densification_info.is_valid() ||
             _splat_data->_densification_info.ndim() != 2 ||
             _splat_data->_densification_info.shape()[0] < densification_row_count()) {
@@ -1569,7 +1569,7 @@ namespace lfs::training {
         positions.reserve(n_cam * 3);
         size_t counted = 0;
         for (size_t i = 0; i < n_cam; ++i) {
-            lfs::core::Camera* cam = _views->get_camera(i);
+            geosun::splat::core::Camera* cam = _views->get_camera(i);
             if (!cam) {
                 continue;
             }
@@ -1624,7 +1624,7 @@ namespace lfs::training {
     }
 
     void MRNF::build_camera_free_space_envelope() {
-        using namespace lfs::core;
+        using namespace geosun::splat::core;
         _camera_free_space_capsules = {};
         if (!_views || !_splat_data || _views->size() < 4 || _splat_data->size() < 64) {
             return;
@@ -1878,7 +1878,7 @@ namespace lfs::training {
     }
 
     void MRNF::refresh_far_field_mask(const size_t n) {
-        using namespace lfs::core;
+        using namespace geosun::splat::core;
         if (!_camera_hull_valid || n == 0) {
             _far_field_mask = Tensor();
             publish_mean_step_far_mask();
@@ -1919,11 +1919,11 @@ namespace lfs::training {
         refresh_far_field_mask(n);
     }
 
-    lfs::core::Tensor MRNF::sample_gumbel_topk(
-        const lfs::core::Tensor& weights,
+    geosun::splat::core::Tensor MRNF::sample_gumbel_topk(
+        const geosun::splat::core::Tensor& weights,
         const int k,
         const uint64_t seed) {
-        using namespace lfs::core;
+        using namespace geosun::splat::core;
         if (_topology_frozen || k <= 0 || !weights.is_valid() || weights.numel() == 0) {
             return {};
         }
@@ -1934,14 +1934,14 @@ namespace lfs::training {
         return indices;
     }
 
-    lfs::core::Tensor MRNF::sample_with_roi_share(
-        const lfs::core::Tensor& weights,
+    geosun::splat::core::Tensor MRNF::sample_with_roi_share(
+        const geosun::splat::core::Tensor& weights,
         const int k,
         const uint64_t seed) {
         const auto split = split_growth_by_roi(*_optimizer, weights, k);
         if (!split)
             return sample_gumbel_topk(weights, k, seed);
-        std::vector<lfs::core::Tensor> parts;
+        std::vector<geosun::splat::core::Tensor> parts;
         if (split->roi_count > 0)
             parts.push_back(sample_gumbel_topk(split->roi_weights, static_cast<int>(split->roi_count), seed));
         if (split->rest_count > 0)
@@ -1949,28 +1949,28 @@ namespace lfs::training {
                                                seed ^ 0x9e3779b97f4a7c15ull));
         if (parts.empty())
             return {};
-        return parts.size() == 1 ? parts[0] : lfs::core::Tensor::cat(parts, 0);
+        return parts.size() == 1 ? parts[0] : geosun::splat::core::Tensor::cat(parts, 0);
     }
 
     MRNF::GrowthResult MRNF::grow_and_split(
         int iter,
         int pruned_count,
-        lfs::core::Tensor refine_candidates,
+        geosun::splat::core::Tensor refine_candidates,
         const size_t exchange_quota) {
         LOG_TIMER("MRNF::grow_and_split");
         LFS_VRAM_SCOPE("MRNF::grow_and_split");
-        using namespace lfs::core;
+        using namespace geosun::splat::core;
         GrowthResult result;
         const size_t n = static_cast<size_t>(_splat_data->size());
         const size_t current_active = active_count();
         _densify_n_scratch.ensure_n(n, Device::CUDA);
         publish_vram_attribution();
 
-        lfs::core::Tensor active_mask;
+        geosun::splat::core::Tensor active_mask;
         if (_free_mask.is_valid() && n > 0) {
             active_mask = _free_mask.slice(0, 0, n).logical_not();
         }
-        lfs::core::Tensor trainable_mask = make_trainable_mask(*_splat_data, n, _splat_data->means().device());
+        geosun::splat::core::Tensor trainable_mask = make_trainable_mask(*_splat_data, n, _splat_data->means().device());
         if (!refine_candidates.is_valid()) {
             refine_candidates = compute_refine_candidates();
         }
@@ -1996,7 +1996,7 @@ namespace lfs::training {
         const int budget = physical_budget + exchange_extra;
         int requested_replace = std::min(pruned_count, budget);
         int n_grow = 0;
-        lfs::core::Tensor above_threshold;
+        geosun::splat::core::Tensor above_threshold;
 
         const uint64_t seed = derive_mrnf_seed(
             _params ? _params->seed : std::nullopt, iter, 0x1111111111111111ULL);
@@ -2302,8 +2302,8 @@ namespace lfs::training {
             split_indices, std::max<std::size_t>(1, CHILD_CHUNK_BYTES / child_row_bytes), split_at_cap);
 
         // One active count for the log and the gauge, read only when either is on.
-        const bool debug_log = lfs::core::Logger::get().is_enabled(lfs::core::LogLevel::Debug);
-        const bool gauges_on = lfs::diagnostics::VramProfiler::instance().enabled();
+        const bool debug_log = geosun::splat::core::Logger::get().is_enabled(geosun::splat::core::LogLevel::Debug);
+        const bool gauges_on = geosun::splat::diagnostics::VramProfiler::instance().enabled();
         const size_t live_after = debug_log || gauges_on ? active_count() : 0;
         LOG_DEBUG("MRNF: split {} splats at iter {} (reused: {}, appended: {}, active: {}, total slots: {})",
                   K, iter, reused, n_append, live_after, _splat_data->size());
@@ -2318,8 +2318,8 @@ namespace lfs::training {
     }
 
     std::pair<size_t, size_t> MRNF::split_parents_into_children(
-        const lfs::core::Tensor& split_indices, const size_t chunk_rows, const bool split_at_cap) {
-        using namespace lfs::core;
+        const geosun::splat::core::Tensor& split_indices, const size_t chunk_rows, const bool split_at_cap) {
+        using namespace geosun::splat::core;
         assert(split_indices.ndim() == 1 && split_indices.dtype() == DataType::Int64 && chunk_rows > 0);
         const size_t K = split_indices.numel();
         const size_t sh_rest = _splat_data->max_sh_coeffs_rest();
@@ -2375,7 +2375,7 @@ namespace lfs::training {
                 conserve_axis_scale);
 
             if (use_shN) {
-                lfs::training::sh_value::gather_shN_to_canonical(
+                geosun::splat::training::sh_value::gather_shN_to_canonical(
                     *_splat_data, chunk_indices, child_shN);
             }
             Tensor child_sb;
@@ -2385,7 +2385,7 @@ namespace lfs::training {
 
             size_t append_start = 0;
             Tensor filled;
-            lfs::training::sh_value::ShNMutationBatch shn_batch(*_splat_data);
+            geosun::splat::training::sh_value::ShNMutationBatch shn_batch(*_splat_data);
             if (free_count() > 0) {
                 auto [filled_indices, remaining_after_fill] = fill_free_slots_with_data(
                     child_means,
@@ -2434,13 +2434,13 @@ namespace lfs::training {
         return {reused, n_append};
     }
 
-    lfs::core::Tensor MRNF::build_replace_parent_weights(
+    geosun::splat::core::Tensor MRNF::build_replace_parent_weights(
         const size_t n,
-        const lfs::core::Tensor& active_mask,
-        const lfs::core::Tensor& trainable_mask,
+        const geosun::splat::core::Tensor& active_mask,
+        const geosun::splat::core::Tensor& trainable_mask,
         const mrnf_strategy::EdgeGuidance& edge_guidance,
-        const lfs::core::Tensor& need) const {
-        using namespace lfs::core;
+        const geosun::splat::core::Tensor& need) const {
+        using namespace geosun::splat::core;
 
         const auto& raw_opacities = _splat_data->opacity_raw();
         const auto visibility = visibility_accumulator();
@@ -2461,8 +2461,8 @@ namespace lfs::training {
         return w_view;
     }
 
-    lfs::core::Tensor MRNF::compute_refine_candidates() const {
-        using namespace lfs::core;
+    geosun::splat::core::Tensor MRNF::compute_refine_candidates() const {
+        using namespace geosun::splat::core;
         auto candidate_weights = apply_crop_damping_to_scores(*_optimizer, _refine_weight_max);
         // Growth draws in proportion to the compressed score, so every splat with any score is a
         // candidate and zero-score splats never grow.
@@ -2470,9 +2470,9 @@ namespace lfs::training {
                (visibility_accumulator() > 0.0f);
     }
 
-    void MRNF::compact_splats(const lfs::core::Tensor& keep_mask) {
+    void MRNF::compact_splats(const geosun::splat::core::Tensor& keep_mask) {
         LOG_TIMER("MRNF::compact_splats");
-        using namespace lfs::core;
+        using namespace geosun::splat::core;
 
         const size_t old_size = static_cast<size_t>(_splat_data->size());
         const bool has_sb = _splat_data->has_spherical_beta();
@@ -2528,15 +2528,15 @@ namespace lfs::training {
                 return;
             if (layout_rest_u32 == 0)
                 return;
-            auto idx_i32 = valid_indices.dtype() == lfs::core::DataType::Int32
+            auto idx_i32 = valid_indices.dtype() == geosun::splat::core::DataType::Int32
                                ? valid_indices
-                               : valid_indices.to(lfs::core::DataType::Int32);
-            const size_t cap_floats = cap_rows > 0 ? lfs::core::sh_swizzled_float_count(cap_rows, layout_rest_u32)
-                                                   : lfs::core::sh_swizzled_float_count(new_size, layout_rest_u32);
-            const size_t logical_floats = lfs::core::sh_swizzled_float_count(new_size, layout_rest_u32);
+                               : valid_indices.to(geosun::splat::core::DataType::Int32);
+            const size_t cap_floats = cap_rows > 0 ? geosun::splat::core::sh_swizzled_float_count(cap_rows, layout_rest_u32)
+                                                   : geosun::splat::core::sh_swizzled_float_count(new_size, layout_rest_u32);
+            const size_t logical_floats = geosun::splat::core::sh_swizzled_float_count(new_size, layout_rest_u32);
             if (!param_name.empty() && _splat_data->has_tensor_allocator() &&
                 t.device() == Device::CUDA && t.dtype() == DataType::Float32 &&
-                !lfs::core::sh_value_quant::enabled()) {
+                !geosun::splat::core::sh_value_quant::enabled()) {
                 Tensor dest;
                 try {
                     dest = _splat_data->allocate_named_param(
@@ -2551,12 +2551,12 @@ namespace lfs::training {
                         if (dest.data_ptr() == t.data_ptr()) {
                             auto tmp = Tensor::zeros_direct(
                                 TensorShape({logical_floats}), logical_floats, t.device(), DataType::Float32);
-                            lfs::core::shN_swizzled_gather_self(
+                            geosun::splat::core::shN_swizzled_gather_self(
                                 t.ptr<float>(), tmp.ptr<float>(),
                                 idx_i32.ptr<int>(), new_size, 0, layout_rest_u32);
                             dest.copy_from(tmp);
                         } else {
-                            lfs::core::shN_swizzled_gather_self(
+                            geosun::splat::core::shN_swizzled_gather_self(
                                 t.ptr<float>(), dest.ptr<float>(),
                                 idx_i32.ptr<int>(), new_size, 0, layout_rest_u32);
                         }
@@ -2568,7 +2568,7 @@ namespace lfs::training {
             auto fresh = Tensor::zeros_direct(TensorShape({logical_floats}), cap_floats, t.device(), t.dtype());
             if (t.dtype() == DataType::Float32) {
                 if (new_size > 0) {
-                    lfs::core::shN_swizzled_gather_self(
+                    geosun::splat::core::shN_swizzled_gather_self(
                         t.ptr<float>(), fresh.ptr<float>(),
                         idx_i32.ptr<int>(), new_size, 0, layout_rest_u32);
                 }
@@ -2587,7 +2587,7 @@ namespace lfs::training {
                     }
                 }
                 if (new_size > 0) {
-                    lfs::core::shN_swizzled_gather_self_u8(
+                    geosun::splat::core::shN_swizzled_gather_self_u8(
                         t.ptr<uint8_t>(), fresh.ptr<uint8_t>(),
                         idx_i32.ptr<int>(), new_size, 0, layout_rest_u32);
                 }
@@ -2601,7 +2601,7 @@ namespace lfs::training {
         compact_param(_splat_data->sh0(), "SplatData.sh0");
         if (_splat_data->shN().is_valid() && _splat_data->shN().numel() > 0) {
             if (_splat_data->shN_value_quantized()) {
-                lfs::training::sh_value::compact_shN_gather(
+                geosun::splat::training::sh_value::compact_shN_gather(
                     *_splat_data, valid_indices, old_size, cap);
             } else {
                 compact_shN_swizzled(_splat_data->shN(), cap, -1, "SplatData.shN");
@@ -2818,7 +2818,7 @@ namespace lfs::training {
         const auto frozen_mask = make_frozen_mask(*_splat_data, n, _splat_data->means().device());
         auto vis = visibility_accumulator();
         if (vis.is_valid()) {
-            vis.sync_to_stream(lfs::core::getCurrentCUDAStream());
+            vis.sync_to_stream(geosun::splat::core::getCurrentCUDAStream());
         }
 
         mrnf_strategy::launch_mrnf_noise_injection(
@@ -2833,9 +2833,9 @@ namespace lfs::training {
             n, seed);
     }
 
-    void MRNF::clear_rendered_support(const lfs::core::Tensor& indices) {
+    void MRNF::clear_rendered_support(const geosun::splat::core::Tensor& indices) {
         if (_rendered_count.is_valid() && indices.numel() > 0)
-            _rendered_count.index_put_(indices, lfs::core::Tensor::zeros({indices.numel()}, _splat_data->means().device()));
+            _rendered_count.index_put_(indices, geosun::splat::core::Tensor::zeros({indices.numel()}, _splat_data->means().device()));
     }
 
     void MRNF::apply_decay(int iter) {
@@ -2847,7 +2847,7 @@ namespace lfs::training {
         const auto frozen_mask = make_frozen_mask(*_splat_data, n, _splat_data->means().device());
 
         assert(!_params->opacity_decay_rendered_only || _rendered_count.numel() == n);
-        lfs::core::Tensor reach;
+        geosun::splat::core::Tensor reach;
         if (peak_rows_on()) {
             flush_blend_peak_scale();
             ensure_peak_rows(); // rows appended by this refine start within the grace: factor 1
@@ -2870,7 +2870,7 @@ namespace lfs::training {
         if (_params->max_cap <= 0)
             return;
 
-        using namespace lfs::core;
+        using namespace geosun::splat::core;
 
         const size_t n = _splat_data->size();
         const size_t cap = static_cast<size_t>(_params->max_cap);
@@ -2940,14 +2940,14 @@ namespace lfs::training {
         return active_region.count_nonzero();
     }
 
-    lfs::core::Tensor MRNF::get_active_indices() const {
+    geosun::splat::core::Tensor MRNF::get_active_indices() const {
         const size_t current_size = static_cast<size_t>(_splat_data->size());
         if (current_size == 0) {
             return {};
         }
 
         if (!_free_mask.is_valid() || free_count() == 0) {
-            auto all_active = lfs::core::Tensor::ones_bool({current_size}, _splat_data->means().device());
+            auto all_active = geosun::splat::core::Tensor::ones_bool({current_size}, _splat_data->means().device());
             return all_active.nonzero().squeeze(-1);
         }
 
@@ -2956,7 +2956,7 @@ namespace lfs::training {
         return is_active.nonzero().squeeze(-1);
     }
 
-    void MRNF::mark_as_free(const lfs::core::Tensor& indices) {
+    void MRNF::mark_as_free(const geosun::splat::core::Tensor& indices) {
         if (!_free_mask.is_valid() || indices.numel() == 0) {
             return;
         }
@@ -2971,22 +2971,22 @@ namespace lfs::training {
             }
         }
 
-        auto true_vals = lfs::core::Tensor::ones_bool({static_cast<size_t>(target_indices.numel())}, target_indices.device());
+        auto true_vals = geosun::splat::core::Tensor::ones_bool({static_cast<size_t>(target_indices.numel())}, target_indices.device());
         _free_mask.index_put_(target_indices, true_vals);
     }
 
-    std::pair<lfs::core::Tensor, int64_t> MRNF::fill_free_slots_with_data(
-        const lfs::core::Tensor& positions,
-        const lfs::core::Tensor& rotations,
-        const lfs::core::Tensor& scales,
-        const lfs::core::Tensor& sh0,
-        const lfs::core::Tensor& shN,
-        const lfs::core::Tensor& opacities,
+    std::pair<geosun::splat::core::Tensor, int64_t> MRNF::fill_free_slots_with_data(
+        const geosun::splat::core::Tensor& positions,
+        const geosun::splat::core::Tensor& rotations,
+        const geosun::splat::core::Tensor& scales,
+        const geosun::splat::core::Tensor& sh0,
+        const geosun::splat::core::Tensor& shN,
+        const geosun::splat::core::Tensor& opacities,
         int64_t count,
-        lfs::training::sh_value::ShNMutationBatch* shn_batch,
-        const lfs::core::Tensor* sb_params) {
+        geosun::splat::training::sh_value::ShNMutationBatch* shn_batch,
+        const geosun::splat::core::Tensor* sb_params) {
 
-        using namespace lfs::core;
+        using namespace geosun::splat::core;
 
         if (!_free_mask.is_valid() || count == 0) {
             return {Tensor(), count};
@@ -3046,7 +3046,7 @@ namespace lfs::training {
             if (shn_batch) {
                 shn_batch->scatter(target_indices, shN_slice);
             } else {
-                lfs::training::sh_value::scatter_canonical_into_shN(
+                geosun::splat::training::sh_value::scatter_canonical_into_shN(
                     *_splat_data, target_indices, shN_slice);
             }
         }
@@ -3073,17 +3073,17 @@ namespace lfs::training {
     }
 
     size_t MRNF::append_child_rows(
-        const lfs::core::Tensor& child_means,
-        const lfs::core::Tensor& child_rotations,
-        const lfs::core::Tensor& child_log_scales,
-        const lfs::core::Tensor& child_sh0,
-        const lfs::core::Tensor& child_shN,
-        const lfs::core::Tensor& child_raw_opacities,
+        const geosun::splat::core::Tensor& child_means,
+        const geosun::splat::core::Tensor& child_rotations,
+        const geosun::splat::core::Tensor& child_log_scales,
+        const geosun::splat::core::Tensor& child_sh0,
+        const geosun::splat::core::Tensor& child_shN,
+        const geosun::splat::core::Tensor& child_raw_opacities,
         const size_t append_start,
         const size_t K,
-        lfs::training::sh_value::ShNMutationBatch* shn_batch,
-        const lfs::core::Tensor* child_sb) {
-        using namespace lfs::core;
+        geosun::splat::training::sh_value::ShNMutationBatch* shn_batch,
+        const geosun::splat::core::Tensor* child_sb) {
+        using namespace geosun::splat::core;
         if (K <= append_start) {
             return 0;
         }
@@ -3134,7 +3134,7 @@ namespace lfs::training {
             if (shn_batch) {
                 shn_batch->append(append_shN, old_size);
             } else {
-                lfs::training::sh_value::append_canonical_to_shN(
+                geosun::splat::training::sh_value::append_canonical_to_shN(
                     *_splat_data, append_shN, old_size);
             }
         }
@@ -3165,7 +3165,7 @@ namespace lfs::training {
     }
 
     void MRNF::ensure_auxiliary_capacity_for_growth(const size_t target_size) {
-        using namespace lfs::core;
+        using namespace geosun::splat::core;
         if (target_size == 0) {
             return;
         }
@@ -3196,8 +3196,8 @@ namespace lfs::training {
 
     void MRNF::compute_bounds() {
         const size_t current_size = static_cast<size_t>(_splat_data->size());
-        lfs::core::Tensor active_indices;
-        lfs::core::Tensor active_means = _splat_data->means();
+        geosun::splat::core::Tensor active_indices;
+        geosun::splat::core::Tensor active_means = _splat_data->means();
         size_t n = active_count();
 
         if (_free_mask.is_valid() && free_count() > 0) {
@@ -3270,7 +3270,7 @@ namespace lfs::training {
         _bounds_valid = true;
         _refine_windows_since_bounds = 0;
 
-        lfs::core::Tensor active_scales = _splat_data->scaling_raw();
+        geosun::splat::core::Tensor active_scales = _splat_data->scaling_raw();
         if (active_indices.is_valid()) {
             active_scales = active_scales.index_select(0, active_indices).contiguous();
         }
@@ -3296,7 +3296,7 @@ namespace lfs::training {
             return;
         const bool on = _params && _params->ray_depth_lr > 0.0f && _params->means_lr > 0.0f;
         if (!on) {
-            _ray_depth_state = lfs::core::Tensor();
+            _ray_depth_state = geosun::splat::core::Tensor();
             _optimizer->set_ray_depth({}, 0.0f);
             return;
         }
@@ -3310,7 +3310,7 @@ namespace lfs::training {
     // Sizes the rows to n (new rows unobserved) and hands them to the optimizer with the
     // current bound, which decays with the position learning rate.
     void MRNF::ensure_ray_depth_rows(const size_t n) {
-        using namespace lfs::core;
+        using namespace geosun::splat::core;
         constexpr size_t stride = static_cast<size_t>(ray_depth::kStateStride);
         const size_t reserved = std::max(n, splat_reserved_capacity(*_splat_data));
         auto& state = _ray_depth_state;
@@ -3364,23 +3364,23 @@ namespace lfs::training {
             _optimizer->step(iter);
             _optimizer->zero_grad(iter);
             if (_step_blend_peak.is_valid() && _step_blend_peak.numel() > 0) {
-                const cudaStream_t clear_stream = lfs::core::getCurrentCUDAStream();
+                const cudaStream_t clear_stream = geosun::splat::core::getCurrentCUDAStream();
                 _step_blend_peak.set_stream(clear_stream);
                 if (_splat_data->means().is_valid()) {
-                    lfs::core::waitForCUDAStream(clear_stream, _splat_data->means().stream());
+                    geosun::splat::core::waitForCUDAStream(clear_stream, _splat_data->means().stream());
                 }
                 if (_splat_data->scaling_raw().is_valid()) {
-                    lfs::core::waitForCUDAStream(clear_stream, _splat_data->scaling_raw().stream());
+                    geosun::splat::core::waitForCUDAStream(clear_stream, _splat_data->scaling_raw().stream());
                 }
                 if (_splat_data->opacity_raw().is_valid()) {
-                    lfs::core::waitForCUDAStream(clear_stream, _splat_data->opacity_raw().stream());
+                    geosun::splat::core::waitForCUDAStream(clear_stream, _splat_data->opacity_raw().stream());
                 }
                 if (_splat_data->has_spherical_beta() && _splat_data->sb_params().is_valid()) {
-                    lfs::core::waitForCUDAStream(clear_stream, _splat_data->sb_params().stream());
+                    geosun::splat::core::waitForCUDAStream(clear_stream, _splat_data->sb_params().stream());
                 }
                 const size_t peak_n = static_cast<size_t>(_step_blend_peak.numel());
                 if (_has_step_vis_gids && _step_vis_gids_model_size == peak_n &&
-                    _step_blend_peak.device() == lfs::core::Device::CUDA) {
+                    _step_blend_peak.device() == geosun::splat::core::Device::CUDA) {
                     if (_step_vis_gids.is_valid() && _step_vis_gids.numel() > 0) {
                         _step_vis_gids.sync_to_stream(clear_stream);
                         mrnf_strategy::launch_zero_float_at_indices(
@@ -3423,8 +3423,8 @@ namespace lfs::training {
         }
     }
 
-    void MRNF::remove_gaussians(const lfs::core::Tensor& mask) {
-        using namespace lfs::core;
+    void MRNF::remove_gaussians(const geosun::splat::core::Tensor& mask) {
+        using namespace geosun::splat::core;
 
         const Tensor prune_mask = exclude_frozen_from_mask(*_splat_data, mask);
         Tensor keep_mask = prune_mask.logical_not();
@@ -3442,10 +3442,10 @@ namespace lfs::training {
         _step_vis_gids_model_size = 0;
         compact_splats(keep_mask);
         // q16 compact stays packed; this commit is only for a leftover float workspace.
-        if (lfs::core::sh_value_quant::enabled() &&
+        if (geosun::splat::core::sh_value_quant::enabled() &&
             _splat_data->shN().is_valid() &&
-            _splat_data->shN().dtype() == lfs::core::DataType::Float32) {
-            lfs::training::sh_value::commit_shN_after_mutation(*_splat_data);
+            _splat_data->shN().dtype() == geosun::splat::core::DataType::Float32) {
+            geosun::splat::training::sh_value::commit_shN_after_mutation(*_splat_data);
         }
 
         if (_splat_data->size() == 0) {
@@ -3526,7 +3526,7 @@ namespace lfs::training {
 
     void MRNF::deserialize_trailing_state(std::istream& is) {
         uint32_t version = 0;
-        lfs::core::serialization_detail::read_exact(is, &version, sizeof(version), "MRNF trailing state version");
+        geosun::splat::core::serialization_detail::read_exact(is, &version, sizeof(version), "MRNF trailing state version");
         if (version == 0)
             throw std::runtime_error("Invalid MRNF trailing state: version 0");
         read_peak_state(is);
@@ -3562,25 +3562,25 @@ namespace lfs::training {
 
     void MRNF::read_peak_state(std::istream& is) {
         int32_t retire_first_iter = -1;
-        lfs::core::serialization_detail::read_exact(
+        geosun::splat::core::serialization_detail::read_exact(
             is, &retire_first_iter, sizeof(retire_first_iter), "MRNF retire first iter");
         if (retire_first_iter < -1)
             throw std::runtime_error("Invalid MRNF checkpoint: retire first iter is invalid");
 
         uint8_t has_peak_rows = 0;
-        lfs::core::serialization_detail::read_exact(
+        geosun::splat::core::serialization_detail::read_exact(
             is, &has_peak_rows, sizeof(has_peak_rows), "MRNF peak-rows flag");
         if (has_peak_rows > 1)
             throw std::runtime_error("Invalid MRNF checkpoint: peak-rows flag must be boolean");
-        lfs::core::Tensor blend_peak;
-        lfs::core::Tensor renders;
+        geosun::splat::core::Tensor blend_peak;
+        geosun::splat::core::Tensor renders;
         if (has_peak_rows) {
             is >> blend_peak;
             is >> renders;
             const size_t model_size = static_cast<size_t>(_splat_data->size());
-            if (!blend_peak.is_valid() || blend_peak.dtype() != lfs::core::DataType::Float32 ||
+            if (!blend_peak.is_valid() || blend_peak.dtype() != geosun::splat::core::DataType::Float32 ||
                 blend_peak.ndim() != 1 || blend_peak.numel() != model_size ||
-                !renders.is_valid() || renders.dtype() != lfs::core::DataType::Float32 ||
+                !renders.is_valid() || renders.dtype() != geosun::splat::core::DataType::Float32 ||
                 renders.ndim() != 1 || renders.numel() != model_size) {
                 throw std::runtime_error("Invalid MRNF checkpoint: peak rows have incompatible schema");
             }
@@ -3604,9 +3604,9 @@ namespace lfs::training {
 
     void MRNF::write_cycle_stats_state(std::ostream& os) const {
         const size_t model_size = _splat_data ? static_cast<size_t>(_splat_data->size()) : 0;
-        const auto write_vector = [&](const lfs::core::Tensor& tensor) {
+        const auto write_vector = [&](const geosun::splat::core::Tensor& tensor) {
             const uint8_t present = (model_size > 0 && tensor.is_valid() &&
-                                     tensor.dtype() == lfs::core::DataType::Float32 &&
+                                     tensor.dtype() == geosun::splat::core::DataType::Float32 &&
                                      tensor.ndim() == 1 && tensor.numel() == model_size)
                                         ? 1
                                         : 0;
@@ -3618,7 +3618,7 @@ namespace lfs::training {
 
         write_vector(_refine_weight_max);
         write_vector(_rendered_count);
-        lfs::core::Tensor error_views;
+        geosun::splat::core::Tensor error_views;
         if (model_size > 0 && _splat_data && _splat_data->_densification_info.is_valid() &&
             _splat_data->_densification_info.ndim() == 2 &&
             _splat_data->_densification_info.shape()[0] >= 4 &&
@@ -3630,15 +3630,15 @@ namespace lfs::training {
 
     void MRNF::read_cycle_stats_state(std::istream& is) {
         const size_t model_size = _splat_data ? static_cast<size_t>(_splat_data->size()) : 0;
-        const auto read_vector = [&](const char* label) -> lfs::core::Tensor {
+        const auto read_vector = [&](const char* label) -> geosun::splat::core::Tensor {
             uint8_t present = 0;
-            lfs::core::serialization_detail::read_exact(is, &present, sizeof(present), label);
+            geosun::splat::core::serialization_detail::read_exact(is, &present, sizeof(present), label);
             if (present > 1)
                 throw std::runtime_error(std::string("Invalid MRNF checkpoint: ") + label + " flag must be boolean");
-            lfs::core::Tensor tensor;
+            geosun::splat::core::Tensor tensor;
             if (present) {
                 is >> tensor;
-                if (!tensor.is_valid() || tensor.dtype() != lfs::core::DataType::Float32 ||
+                if (!tensor.is_valid() || tensor.dtype() != geosun::splat::core::DataType::Float32 ||
                     tensor.ndim() != 1 || tensor.numel() != model_size) {
                     throw std::runtime_error(std::string("Invalid MRNF checkpoint: ") + label + " has incompatible schema");
                 }
@@ -3677,9 +3677,9 @@ namespace lfs::training {
 
     void MRNF::write_behind_state(std::ostream& os) const {
         const size_t model_size = _splat_data ? static_cast<size_t>(_splat_data->size()) : 0;
-        const auto write_vector = [&](const lfs::core::Tensor& tensor) {
+        const auto write_vector = [&](const geosun::splat::core::Tensor& tensor) {
             const uint8_t present = (model_size > 0 && tensor.is_valid() &&
-                                     tensor.dtype() == lfs::core::DataType::Float32 &&
+                                     tensor.dtype() == geosun::splat::core::DataType::Float32 &&
                                      tensor.ndim() == 1 && tensor.numel() == model_size)
                                         ? 1
                                         : 0;
@@ -3697,15 +3697,15 @@ namespace lfs::training {
 
     void MRNF::read_behind_state(std::istream& is, const uint32_t trailing_version) {
         const size_t model_size = _splat_data ? static_cast<size_t>(_splat_data->size()) : 0;
-        const auto read_vector = [&](const char* label) -> lfs::core::Tensor {
+        const auto read_vector = [&](const char* label) -> geosun::splat::core::Tensor {
             uint8_t present = 0;
-            lfs::core::serialization_detail::read_exact(is, &present, sizeof(present), label);
+            geosun::splat::core::serialization_detail::read_exact(is, &present, sizeof(present), label);
             if (present > 1)
                 throw std::runtime_error(std::string("Invalid MRNF checkpoint: ") + label + " flag must be boolean");
-            lfs::core::Tensor tensor;
+            geosun::splat::core::Tensor tensor;
             if (present) {
                 is >> tensor;
-                if (!tensor.is_valid() || tensor.dtype() != lfs::core::DataType::Float32 ||
+                if (!tensor.is_valid() || tensor.dtype() != geosun::splat::core::DataType::Float32 ||
                     tensor.ndim() != 1 || tensor.numel() != model_size) {
                     throw std::runtime_error(std::string("Invalid MRNF checkpoint: ") + label + " has incompatible schema");
                 }
@@ -3717,19 +3717,19 @@ namespace lfs::training {
         auto front_ema = read_vector("behind_front_ema");
         auto back_ema = read_vector("behind_back_ema");
         auto obs_ema = read_vector("behind_obs_ema");
-        lfs::core::Tensor front_confirm;
+        geosun::splat::core::Tensor front_confirm;
         if (trailing_version >= 4) {
             front_confirm = read_vector("behind_front_confirm");
         }
 
         if (!_splat_data || model_size == 0 || !_params ||
-            _splat_data->means().device() != lfs::core::Device::CUDA) {
+            _splat_data->means().device() != geosun::splat::core::Device::CUDA) {
             return;
         }
         if (distrust.is_valid() && front_ema.is_valid() && back_ema.is_valid() && obs_ema.is_valid()) {
             const auto dev = _splat_data->means().device();
             const size_t capacity = splat_reserved_capacity(*_splat_data);
-            auto place_vec = [&](lfs::core::Tensor& dst, lfs::core::Tensor& src) {
+            auto place_vec = [&](geosun::splat::core::Tensor& dst, geosun::splat::core::Tensor& src) {
                 if (src.device() != dev)
                     src = src.to(dev);
                 reset_vector_buffer(dst, model_size, dev, capacity);
@@ -3755,26 +3755,26 @@ namespace lfs::training {
     }
 
     void MRNF::deserialize(std::istream& is) {
-        _ray_depth_state = lfs::core::Tensor();
-        _blend_peak = lfs::core::Tensor();
-        _step_blend_peak = lfs::core::Tensor();
-        _renders = lfs::core::Tensor();
-        _behind_distrust = lfs::core::Tensor();
-        _behind_front_ema = lfs::core::Tensor();
-        _behind_back_ema = lfs::core::Tensor();
-        _behind_obs_ema = lfs::core::Tensor();
-        _behind_front_confirm = lfs::core::Tensor();
-        _step_behind_front = lfs::core::Tensor();
-        _step_behind_back = lfs::core::Tensor();
-        _step_behind_confirm = lfs::core::Tensor();
+        _ray_depth_state = geosun::splat::core::Tensor();
+        _blend_peak = geosun::splat::core::Tensor();
+        _step_blend_peak = geosun::splat::core::Tensor();
+        _renders = geosun::splat::core::Tensor();
+        _behind_distrust = geosun::splat::core::Tensor();
+        _behind_front_ema = geosun::splat::core::Tensor();
+        _behind_back_ema = geosun::splat::core::Tensor();
+        _behind_obs_ema = geosun::splat::core::Tensor();
+        _behind_front_confirm = geosun::splat::core::Tensor();
+        _step_behind_front = geosun::splat::core::Tensor();
+        _step_behind_back = geosun::splat::core::Tensor();
+        _step_behind_confirm = geosun::splat::core::Tensor();
         _blend_peak_scale = 1.0;
         _retire_first_iter = -1;
         _edge_view_scores_clean = false;
         // Growth exchange importance is transient: after a resume it warms up again.
         reset_exchange_state();
         uint32_t magic = 0, version = 0;
-        lfs::core::serialization_detail::read_exact(is, &magic, sizeof(magic), "MRNF magic");
-        lfs::core::serialization_detail::read_exact(is, &version, sizeof(version), "MRNF version");
+        geosun::splat::core::serialization_detail::read_exact(is, &magic, sizeof(magic), "MRNF magic");
+        geosun::splat::core::serialization_detail::read_exact(is, &version, sizeof(version), "MRNF version");
 
         if (magic != LFS_MAGIC)
             throw std::runtime_error("Invalid MRNF checkpoint: wrong magic");
@@ -3782,7 +3782,7 @@ namespace lfs::training {
             throw std::runtime_error("Unsupported MRNF checkpoint version: " + std::to_string(version));
 
         uint8_t has_optimizer = 0;
-        lfs::core::serialization_detail::read_exact(
+        geosun::splat::core::serialization_detail::read_exact(
             is, &has_optimizer, sizeof(has_optimizer), "MRNF optimizer flag");
         if (has_optimizer > 1 || (has_optimizer && !_optimizer))
             throw std::runtime_error("Invalid MRNF checkpoint: optimizer flag/state mismatch");
@@ -3790,7 +3790,7 @@ namespace lfs::training {
             _optimizer->deserialize(is);
 
         uint8_t has_scheduler = 0;
-        lfs::core::serialization_detail::read_exact(
+        geosun::splat::core::serialization_detail::read_exact(
             is, &has_scheduler, sizeof(has_scheduler), "MRNF scheduler flag");
         if (has_scheduler > 1 || (has_scheduler && !_scheduler))
             throw std::runtime_error("Invalid MRNF checkpoint: scheduler flag/state mismatch");
@@ -3802,23 +3802,23 @@ namespace lfs::training {
 
         if (version >= 2) {
             uint8_t has_free_mask = 0;
-            lfs::core::serialization_detail::read_exact(
+            geosun::splat::core::serialization_detail::read_exact(
                 is, &has_free_mask, sizeof(has_free_mask), "MRNF free-mask flag");
             if (has_free_mask > 1)
                 throw std::runtime_error("Invalid MRNF checkpoint: free-mask flag must be boolean");
             if (has_free_mask) {
-                lfs::core::Tensor free_mask;
+                geosun::splat::core::Tensor free_mask;
                 is >> free_mask;
                 const size_t model_size = static_cast<size_t>(_splat_data->size());
                 const size_t max_capacity = _params && _params->max_cap > 0
                                                 ? static_cast<size_t>(_params->max_cap)
                                                 : model_size;
-                if (!free_mask.is_valid() || !lfs::core::is_bool_like(free_mask.dtype()) ||
+                if (!free_mask.is_valid() || !geosun::splat::core::is_bool_like(free_mask.dtype()) ||
                     free_mask.ndim() != 1 || free_mask.numel() < model_size ||
                     free_mask.numel() > max_capacity) {
                     throw std::runtime_error("Invalid MRNF checkpoint: free mask has incompatible schema");
                 }
-                if (free_mask.device() != lfs::core::Device::CUDA)
+                if (free_mask.device() != geosun::splat::core::Device::CUDA)
                     free_mask = free_mask.cuda();
                 _free_mask = std::move(free_mask);
             }
@@ -3826,9 +3826,9 @@ namespace lfs::training {
         if (version >= 3) {
             double mean_lr_unscaled = 0.0;
             double scale_lr_current = 0.0;
-            lfs::core::serialization_detail::read_exact(
+            geosun::splat::core::serialization_detail::read_exact(
                 is, &mean_lr_unscaled, sizeof(mean_lr_unscaled), "MRNF mean learning rate");
-            lfs::core::serialization_detail::read_exact(
+            geosun::splat::core::serialization_detail::read_exact(
                 is, &scale_lr_current, sizeof(scale_lr_current), "MRNF scale learning rate");
             if (!std::isfinite(mean_lr_unscaled) || mean_lr_unscaled < 0.0 ||
                 !std::isfinite(scale_lr_current) || scale_lr_current < 0.0) {
@@ -3848,8 +3848,8 @@ namespace lfs::training {
 
         if (!_free_mask.is_valid()) {
             const size_t capacity = splat_reserved_capacity(*_splat_data);
-            _free_mask = lfs::core::Tensor::zeros_direct(
-                {capacity}, capacity, _splat_data->means().device(), lfs::core::DataType::Bool);
+            _free_mask = geosun::splat::core::Tensor::zeros_direct(
+                {capacity}, capacity, _splat_data->means().device(), geosun::splat::core::DataType::Bool);
         }
         sync_deleted_mask_from_free_mask(*_splat_data, _free_mask);
 
@@ -3861,11 +3861,11 @@ namespace lfs::training {
             reset_vector_buffer(_rendered_count, n, _splat_data->means().device(), tracking_capacity);
             _rendered_count.fill_(1.0f);
         } else
-            _rendered_count = lfs::core::Tensor();
+            _rendered_count = geosun::splat::core::Tensor();
         ensure_densification_info_shape();
         // The error sum restarts empty, so its view count must too.
         _splat_data->_densification_info.slice(0, 3, 4).zero_();
-        _precomputed_edge_scores = lfs::core::Tensor();
+        _precomputed_edge_scores = geosun::splat::core::Tensor();
         _edge_precompute_valid = false;
 
         if (_splat_data->size() == 0 || active_count() == 0) {
@@ -3943,7 +3943,7 @@ namespace lfs::training {
         std::swap(_scale_lr_current, source._scale_lr_current);
         std::swap(_mean_lr_gamma, source._mean_lr_gamma);
         std::swap(_scale_lr_gamma, source._scale_lr_gamma);
-        _ray_depth_state = lfs::core::Tensor();
+        _ray_depth_state = geosun::splat::core::Tensor();
         sync_ray_depth();
         publish_vram_attribution();
     }
@@ -3955,16 +3955,16 @@ namespace lfs::training {
         }
     }
 
-    void MRNF::set_optimization_params(const lfs::core::param::OptimizationParameters& params) {
+    void MRNF::set_optimization_params(const geosun::splat::core::param::OptimizationParameters& params) {
         const bool support_changed = !_params || _params->opacity_decay_rendered_only != params.opacity_decay_rendered_only;
         auto resolved_params = params;
         resolved_params.resolve_mrnf_capacity_defaults();
-        _params = std::make_unique<const lfs::core::param::OptimizationParameters>(resolved_params);
+        _params = std::make_unique<const geosun::splat::core::param::OptimizationParameters>(resolved_params);
         if (_splat_data && support_changed) {
             if (params.opacity_decay_rendered_only)
                 reset_vector_buffer(_rendered_count, _splat_data->size(), _splat_data->means().device(), splat_reserved_capacity(*_splat_data));
             else
-                _rendered_count = lfs::core::Tensor();
+                _rendered_count = geosun::splat::core::Tensor();
         }
 
         if (_mean_lr_unscaled <= 0.0) {
@@ -4010,4 +4010,4 @@ namespace lfs::training {
         _scale_lr_gamma = compute_decay_gamma(_scale_lr_current, scaling_lr_end, remaining_steps);
     }
 
-} // namespace lfs::training
+} // namespace geosun::splat::training

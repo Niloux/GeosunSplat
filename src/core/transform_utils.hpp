@@ -10,7 +10,7 @@
 #include <glm/gtc/matrix_inverse.hpp>
 #include <optional>
 
-namespace lfs::core {
+namespace geosun::splat::core {
 
     // Return the local transform that preserves `world` under `parent_world`.
     // Reject singular parents and conversions that cannot reproduce the requested world transform.
@@ -50,4 +50,4 @@ namespace lfs::core {
         return local;
     }
 
-} // namespace lfs::core
+} // namespace geosun::splat::core

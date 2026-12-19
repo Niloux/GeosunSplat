@@ -10,7 +10,7 @@
 #include <format>
 #include <string_view>
 
-namespace lfs::core {
+namespace geosun::splat::core {
 
     namespace {
         std::atomic<bool> g_force_event_acquire_failure_for_testing{false};
@@ -179,4 +179,4 @@ namespace lfs::core {
         synchronize_stream_bridge_source(from, to, "event edge unavailable or failed");
     }
 
-} // namespace lfs::core
+} // namespace geosun::splat::core

@@ -6,7 +6,7 @@
 #include <cstddef>
 #include <cuda_runtime.h>
 
-namespace lfs::training::kernels {
+namespace geosun::splat::training::kernels {
 
     // Final/diagnostic slots at the front of the partials buffer. kSlotCount
     // must stay even: the double-precision block partials start right after
@@ -62,4 +62,4 @@ namespace lfs::training::kernels {
         const float* camera_rays = nullptr, // optional [H,W,3], Z or radial convention
         bool wrap_horizontal = false);
 
-} // namespace lfs::training::kernels
+} // namespace geosun::splat::training::kernels

@@ -13,7 +13,7 @@
 #include <string>
 #include <vector>
 
-namespace lfs::core::image_codecs {
+namespace geosun::splat::core::image_codecs {
 
     enum class SampleType { UInt8,
                             UInt16,
@@ -85,4 +85,4 @@ namespace lfs::core::image_codecs {
     bool write_tiff(const std::filesystem::path& path, const std::uint8_t* data,
                     int width, int height, int channels, std::string& error);
 
-} // namespace lfs::core::image_codecs
+} // namespace geosun::splat::core::image_codecs

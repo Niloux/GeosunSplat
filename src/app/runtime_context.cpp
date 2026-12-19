@@ -27,7 +27,7 @@
 #include <malloc.h>
 #endif
 
-namespace lfs::app {
+namespace geosun::splat::app {
 
     std::string GpuPreflightResult::display_label() const {
         const std::string& name = device_name.empty() ? std::string("CUDA GPU") : device_name;
@@ -37,7 +37,7 @@ namespace lfs::app {
 
     void apply_process_tuning() {
 #ifdef _WIN32
-        if (!lfs::core::environment::value("CUDA_MODULE_LOADING")) {
+        if (!geosun::splat::core::environment::value("CUDA_MODULE_LOADING")) {
             _putenv_s("CUDA_MODULE_LOADING", "LAZY");
         }
 #else
@@ -51,19 +51,19 @@ namespace lfs::app {
     }
 
     void initialize_process_diagnostics() {
-        if (!lfs::core::Logger::get().is_ready()) {
-            lfs::core::Logger::get().init(lfs::core::LogLevel::Info);
+        if (!geosun::splat::core::Logger::get().is_ready()) {
+            geosun::splat::core::Logger::get().init(geosun::splat::core::LogLevel::Info);
         }
-        lfs::core::install_crash_handlers();
+        geosun::splat::core::install_crash_handlers();
 #ifndef GSPLAT_DELIVERY_MODE
-        lfs::core::record_session_start();
+        geosun::splat::core::record_session_start();
 #endif
-        lfs::core::initialize_cuda_diagnostics();
+        geosun::splat::core::initialize_cuda_diagnostics();
     }
 
     GpuPreflightResult preflight_gpu(const int min_sm, const std::optional<int> requested_device) {
         GpuPreflightResult result;
-        const auto info = lfs::core::check_cuda_version();
+        const auto info = geosun::splat::core::check_cuda_version();
         if (info.query_failed) {
             LOG_WARN("Failed to query CUDA driver version");
         } else {
@@ -77,11 +77,11 @@ namespace lfs::app {
             }
         }
 
-        const auto dev_res = lfs::core::select_cuda_device(requested_device, min_sm);
+        const auto dev_res = geosun::splat::core::select_cuda_device(requested_device, min_sm);
         if (!dev_res) {
             result.error = dev_res.error().user_message();
             if (result.error.empty()) {
-                result.error = lfs::format_for_developer(dev_res.error());
+                result.error = geosun::splat::format_for_developer(dev_res.error());
             }
             LOG_ERROR("{}", result.error);
             return result;
@@ -105,9 +105,9 @@ namespace lfs::app {
     }
 
     void install_image_loader(const bool use_cpu_memory) {
-        lfs::io::CacheLoader::getInstance(use_cpu_memory);
-        lfs::core::set_image_loader([](const lfs::core::ImageLoadParams& p) {
-            return lfs::io::CacheLoader::getInstance().load_cached_image(
+        geosun::splat::io::CacheLoader::getInstance(use_cpu_memory);
+        geosun::splat::core::set_image_loader([](const geosun::splat::core::ImageLoadParams& p) {
+            return geosun::splat::io::CacheLoader::getInstance().load_cached_image(
                 p.path,
                 {.resize_factor = p.resize_factor,
                  .max_width = p.max_width,
@@ -123,23 +123,23 @@ namespace lfs::app {
     }
 
     std::optional<std::filesystem::path> lpips_weights_from_environment() {
-        if (const auto path = lfs::core::environment::value("GEOSUN_LPIPS_WEIGHTS")) {
-            return lfs::core::utf8_to_path(*path);
+        if (const auto path = geosun::splat::core::environment::value("GEOSUN_LPIPS_WEIGHTS")) {
+            return geosun::splat::core::utf8_to_path(*path);
         }
-        if (const auto path = lfs::core::environment::value("GSPLAT_LPIPS_WEIGHTS")) {
-            return lfs::core::utf8_to_path(*path);
+        if (const auto path = geosun::splat::core::environment::value("GSPLAT_LPIPS_WEIGHTS")) {
+            return geosun::splat::core::utf8_to_path(*path);
         }
         LOG_WARN("LPIPS unavailable: set GSPLAT_LPIPS_WEIGHTS or GEOSUN_LPIPS_WEIGHTS to the weights file");
         return std::nullopt;
     }
 
-    std::function<std::optional<lfs::core::nn::WeightFile>()> make_lpips_weights_preparer() {
-        return []() -> std::optional<lfs::core::nn::WeightFile> {
+    std::function<std::optional<geosun::splat::core::nn::WeightFile>()> make_lpips_weights_preparer() {
+        return []() -> std::optional<geosun::splat::core::nn::WeightFile> {
             const auto path = lpips_weights_from_environment();
             if (!path) {
                 return std::nullopt;
             }
-            auto weights = lfs::core::nn::WeightFile::open(*path);
+            auto weights = geosun::splat::core::nn::WeightFile::open(*path);
             if (weights) {
                 return std::move(*weights);
             }
@@ -148,22 +148,22 @@ namespace lfs::app {
         };
     }
 
-    void configure_lpips_preparer(lfs::training::Trainer& trainer,
-                                  const lfs::core::param::TrainingParameters& params) {
+    void configure_lpips_preparer(geosun::splat::training::Trainer& trainer,
+                                  const geosun::splat::core::param::TrainingParameters& params) {
         if (!params.optimization.enable_eval) {
             return;
         }
         trainer.set_lpips_weights_preparer(make_lpips_weights_preparer());
     }
 
-    lfs::core::param::TrainingParameters default_training_parameters() {
-        lfs::core::param::TrainingParameters params;
-        params.optimization = lfs::core::param::OptimizationParameters::mrnf_defaults();
+    geosun::splat::core::param::TrainingParameters default_training_parameters() {
+        geosun::splat::core::param::TrainingParameters params;
+        params.optimization = geosun::splat::core::param::OptimizationParameters::mrnf_defaults();
         return params;
     }
 
     std::expected<void, std::string> normalize_loaded_training_parameters(
-        lfs::core::param::TrainingParameters& params,
+        geosun::splat::core::param::TrainingParameters& params,
         const bool apply_step_scaling) {
         if (apply_step_scaling) {
             params.optimization.apply_step_scaling();
@@ -179,16 +179,16 @@ namespace lfs::app {
     }
 
     [[noreturn]] void teardown_and_exit(const int exit_code, const bool clean_exit) {
-        lfs::core::teardown_gpu_before_exit();
-        lfs::core::Logger::get().flush();
+        geosun::splat::core::teardown_gpu_before_exit();
+        geosun::splat::core::Logger::get().flush();
 #ifndef GSPLAT_DELIVERY_MODE
         if (clean_exit) {
-            lfs::core::mark_clean_exit();
+            geosun::splat::core::mark_clean_exit();
         }
 #else
         (void)clean_exit;
 #endif
-        lfs::core::flush_and_exit(exit_code);
+        geosun::splat::core::flush_and_exit(exit_code);
     }
 
-} // namespace lfs::app
+} // namespace geosun::splat::app

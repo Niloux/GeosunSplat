@@ -19,7 +19,7 @@
 #include <string>
 #include <vector>
 
-namespace lfs::gui {
+namespace geosun::splat::gui {
 
     void draw_center_stage(
         GuiAppContext& ctx, const float body_y, const float body_h, const float cur_sidebar_w) {
@@ -145,7 +145,7 @@ namespace lfs::gui {
                     (ctx.last_render_ms > 0.0) ? std::clamp(ctx.last_render_ms * 0.04, 0.25, 3.0) : 0.25;
                 const double train_viewport_interval_sec = std::max(splat_interval, cost_interval);
                 const double now_sec = ImGui::GetTime();
-                const bool training_active = (ctx.stats.state == lfs::app::SessionState::Training);
+                const bool training_active = (ctx.stats.state == geosun::splat::app::SessionState::Training);
                 const bool train_render_due =
                     ctx.training_render_pending &&
                     (!training_active ||
@@ -189,7 +189,7 @@ namespace lfs::gui {
                      ctx.render_settings.lens_mode == ViewportLensMode::Equirectangular ||
                      (ctx.render_settings.lens_mode == ViewportLensMode::MatchCamera &&
                       locked_cam != nullptr && !ctx.nav.isGliding() &&
-                      locked_cam->model_type != lfs::core::CameraModelType::PINHOLE));
+                      locked_cam->model_type != geosun::splat::core::CameraModelType::PINHOLE));
 
                 int hovered_frustum = -1;
                 if (!active_non_pinhole && ctx.session.hasRenderableContent() && ctx.render_settings.show_frustums &&
@@ -336,8 +336,8 @@ namespace lfs::gui {
                             ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(ui_style.ItemSpacing.x, 2.0f * dpi_scale));
                             for (size_t ri = 0; ri < show_n; ++ri) {
                                 const auto& rec = ctx.ui_state.recent[ri];
-                                const auto p = lfs::core::utf8_to_path(rec.path);
-                                const std::string name = lfs::core::path_to_utf8(p.filename().empty() ? p : p.filename());
+                                const auto p = geosun::splat::core::utf8_to_path(rec.path);
+                                const std::string name = geosun::splat::core::path_to_utf8(p.filename().empty() ? p : p.filename());
                                 const char* tag = rec.is_dataset ? "数据集" : "模型";
 
                                 ImGui::PushID(static_cast<int>(ri));
@@ -830,4 +830,4 @@ namespace lfs::gui {
         ImGui::PopStyleColor();
     }
 
-} // namespace lfs::gui
+} // namespace geosun::splat::gui

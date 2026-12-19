@@ -10,7 +10,7 @@
 #include <cstdint>
 #include <filesystem>
 
-namespace lfs::core {
+namespace geosun::splat::core {
 
     // Read-only memory-mapped file. Movable, not copyable; the OS page cache
     // manages residency, so mapping a file far larger than RAM is fine.
@@ -46,4 +46,4 @@ namespace lfs::core {
 #endif
     };
 
-} // namespace lfs::core
+} // namespace geosun::splat::core

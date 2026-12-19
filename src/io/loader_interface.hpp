@@ -9,7 +9,7 @@
 #include <string>
 #include <vector>
 
-namespace lfs::io {
+namespace geosun::splat::io {
 
     /**
      * @brief Base interface for data loaders
@@ -55,4 +55,4 @@ namespace lfs::io {
          */
         virtual int priority() const { return 0; }
     };
-} // namespace lfs::io
+} // namespace geosun::splat::io

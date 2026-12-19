@@ -11,7 +11,7 @@
 #include <cstdint>
 #include <cuda_runtime.h>
 
-namespace lfs::core {
+namespace geosun::splat::core {
 
     // SH coefficient swizzle layout (vksplat float4 packing, ported from
     // vksplat/vksplat/slang/spherical_harmonics.slang).
@@ -382,4 +382,4 @@ namespace lfs::core {
         std::uint32_t active_coeffs_rest,
         cudaStream_t stream = nullptr);
 
-} // namespace lfs::core
+} // namespace geosun::splat::core

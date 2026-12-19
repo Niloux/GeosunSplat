@@ -6,7 +6,7 @@
 
 #include "io/loader_interface.hpp"
 
-namespace lfs::io {
+namespace geosun::splat::io {
 
     /**
      * @brief Loader for SOG compressed splat files
@@ -26,4 +26,4 @@ namespace lfs::io {
         int priority() const override;
     };
 
-} // namespace lfs::io
+} // namespace geosun::splat::io

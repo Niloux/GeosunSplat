@@ -14,18 +14,18 @@
 // MCP tool errors, MCP JSON-RPC error.data, TCP response errors, TCP/MCP event
 // error_info, and the last_training_error surfaces all cross the wire as. This
 // header is declaration-only on purpose — it pulls in nlohmann's forward
-// declarations and forward-declares lfs::Error rather than core/error.hpp, so
+// declarations and forward-declares geosun::splat::Error rather than core/error.hpp, so
 // broadly-included headers (core/events.hpp) can carry a WireError without
 // dragging the host-only rich Error API into any translation unit that reaches
 // them.
-namespace lfs {
+namespace geosun::splat {
     class Error;
 }
 
-namespace lfs::core {
+namespace geosun::splat::core {
 
-    // Pre-sanitized, POD-string wire form of one lfs::Error. Deliberately NOT
-    // lfs::Error: cheap to copy into events/queues, never holds the payload,
+    // Pre-sanitized, POD-string wire form of one geosun::splat::Error. Deliberately NOT
+    // geosun::splat::Error: cheap to copy into events/queues, never holds the payload,
     // and safe in broadly-included headers that a CUDA TU may reach.
     struct WireError {
         std::string code;
@@ -48,4 +48,4 @@ namespace lfs::core {
     // the result is always valid JSON (degradation ladder in error_envelope.cpp).
     [[nodiscard]] LFS_CORE_API nlohmann::json to_wire_envelope(const Error& error);
 
-} // namespace lfs::core
+} // namespace geosun::splat::core

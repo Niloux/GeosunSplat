@@ -6,9 +6,9 @@
 
 #include "core/export.hpp"
 
-namespace lfs::core::param {
+namespace geosun::splat::core::param {
 
     LFS_CORE_API void register_optimization_properties();
     LFS_CORE_API void ensure_optimization_properties_registered();
 
-} // namespace lfs::core::param
+} // namespace geosun::splat::core::param

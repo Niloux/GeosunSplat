@@ -15,7 +15,7 @@
 #include <type_traits>
 #include <utility>
 
-namespace lfs::core::detail {
+namespace geosun::splat::core::detail {
 
     template <typename Function>
     void dispatch_dtype(const DataType dtype, Function&& function) {
@@ -148,4 +148,4 @@ namespace lfs::core::detail {
         return static_cast<uint8_t>(value);
     }
 
-} // namespace lfs::core::detail
+} // namespace geosun::splat::core::detail

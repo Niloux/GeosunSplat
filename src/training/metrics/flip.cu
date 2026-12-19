@@ -14,7 +14,7 @@
 #include <nvtx3/nvToolsExt.h>
 #include <vector>
 
-namespace lfs::training {
+namespace geosun::splat::training {
 
     namespace {
         constexpr int ROW_THREADS = 256;
@@ -308,25 +308,25 @@ namespace lfs::training {
         }
     } // namespace
 
-    lfs::core::Tensor flip_error_map(const lfs::core::Tensor& reference, const lfs::core::Tensor& test,
+    geosun::splat::core::Tensor flip_error_map(const geosun::splat::core::Tensor& reference, const geosun::splat::core::Tensor& test,
                                      const float pixels_per_degree, cudaStream_t stream) {
-        LFS_ASSERT_MSG(reference.device() == lfs::core::Device::CUDA && reference.dtype() == lfs::core::DataType::Float32 &&
+        LFS_ASSERT_MSG(reference.device() == geosun::splat::core::Device::CUDA && reference.dtype() == geosun::splat::core::DataType::Float32 &&
                            reference.ndim() == 3 && reference.shape()[0] == 3,
                        "FLIP reference must be a CUDA Float32 [3,H,W] tensor");
-        LFS_ASSERT_MSG(test.shape() == reference.shape() && test.device() == lfs::core::Device::CUDA &&
-                           test.dtype() == lfs::core::DataType::Float32,
+        LFS_ASSERT_MSG(test.shape() == reference.shape() && test.device() == geosun::splat::core::Device::CUDA &&
+                           test.dtype() == geosun::splat::core::DataType::Float32,
                        "FLIP test image must match the reference");
         LFS_ASSERT_MSG(pixels_per_degree > 0.0f, "FLIP pixels per degree must be positive");
         stream = resolve_stream(stream);
         nvtxRangePush("flip_error_map");
-        const lfs::core::CUDAStreamGuard stream_guard(stream);
+        const geosun::splat::core::CUDAStreamGuard stream_guard(stream);
         reference.sync_to_stream(stream);
         test.sync_to_stream(stream);
 
         int csf_radius = 0;
         int feature_radius = 0;
         const auto host_taps = flip_taps(pixels_per_degree, csf_radius, feature_radius);
-        const auto device_taps = lfs::core::Tensor::from_vector(host_taps, {host_taps.size()}, lfs::core::Device::CUDA);
+        const auto device_taps = geosun::splat::core::Tensor::from_vector(host_taps, {host_taps.size()}, geosun::splat::core::Device::CUDA);
         const int csf_taps = 2 * csf_radius + 1;
         const FlipTaps taps{csf_radius, feature_radius, device_taps.ptr<float>(),
                             device_taps.ptr<float>() + 4 * csf_taps, device_taps.ptr<float>() + 8 * csf_taps};
@@ -339,9 +339,9 @@ namespace lfs::training {
         const size_t width = reference.shape()[2];
         const int w = static_cast<int>(width);
         const int h = static_cast<int>(height);
-        auto planes = lfs::core::Tensor::empty({HORIZONTAL_PLANES, height, width}, lfs::core::Device::CUDA);
-        auto features = lfs::core::Tensor::empty({FEATURE_PLANES, height, width}, lfs::core::Device::CUDA);
-        auto error = lfs::core::Tensor::empty({height, width}, lfs::core::Device::CUDA);
+        auto planes = geosun::splat::core::Tensor::empty({HORIZONTAL_PLANES, height, width}, geosun::splat::core::Device::CUDA);
+        auto features = geosun::splat::core::Tensor::empty({FEATURE_PLANES, height, width}, geosun::splat::core::Device::CUDA);
+        auto error = geosun::splat::core::Tensor::empty({height, width}, geosun::splat::core::Device::CUDA);
         const dim3 row_grid((w + ROW_THREADS - 1) / ROW_THREADS, h);
         const size_t shared = 4 * (ROW_THREADS + 2 * std::max(csf_radius, feature_radius)) * sizeof(float);
         const auto source_reference = reference.contiguous();
@@ -364,17 +364,17 @@ namespace lfs::training {
         return error;
     }
 
-    lfs::core::Tensor flip_error_image(const lfs::core::Tensor& error_map, cudaStream_t stream) {
-        LFS_ASSERT_MSG(error_map.device() == lfs::core::Device::CUDA && error_map.dtype() == lfs::core::DataType::Float32 &&
+    geosun::splat::core::Tensor flip_error_image(const geosun::splat::core::Tensor& error_map, cudaStream_t stream) {
+        LFS_ASSERT_MSG(error_map.device() == geosun::splat::core::Device::CUDA && error_map.dtype() == geosun::splat::core::DataType::Float32 &&
                            error_map.ndim() == 2,
                        "FLIP error image needs a CUDA Float32 [H,W] error map");
         stream = resolve_stream(stream);
-        const lfs::core::CUDAStreamGuard stream_guard(stream);
+        const geosun::splat::core::CUDAStreamGuard stream_guard(stream);
         error_map.sync_to_stream(stream);
         const auto source = error_map.contiguous();
         const size_t pixels = source.numel();
-        auto image = lfs::core::Tensor::empty({3, source.shape()[0], source.shape()[1]}, lfs::core::Device::CUDA,
-                                              lfs::core::DataType::UInt8);
+        auto image = geosun::splat::core::Tensor::empty({3, source.shape()[0], source.shape()[1]}, geosun::splat::core::Device::CUDA,
+                                              geosun::splat::core::DataType::UInt8);
         if (pixels == 0)
             return image;
         flip_magma_kernel<<<static_cast<unsigned>((pixels + ROW_THREADS - 1) / ROW_THREADS), ROW_THREADS, 0, stream>>>(
@@ -383,4 +383,4 @@ namespace lfs::training {
         return image;
     }
 
-} // namespace lfs::training
+} // namespace geosun::splat::training

@@ -7,7 +7,7 @@
 #include <cstdint>
 #include <cuda_runtime.h>
 
-namespace lfs::core {
+namespace geosun::splat::core {
 
     __host__ __device__ constexpr uint64_t morton_spread(uint64_t x) {
         x &= 0x1fffffULL;
@@ -33,4 +33,4 @@ namespace lfs::core {
                                                             : static_cast<uint32_t>(normalized);
     }
 
-} // namespace lfs::core
+} // namespace geosun::splat::core

@@ -33,7 +33,7 @@
 #include <thrust/transform.h>
 #include <thrust/tuple.h>
 
-namespace lfs::core::tensor_ops {
+namespace geosun::splat::core::tensor_ops {
 
     inline constexpr size_t BINARY_BROADCAST_SHAPE_SLOTS = 3 * MAX_TENSOR_RANK;
     inline constexpr size_t TERNARY_BROADCAST_SHAPE_SLOTS = 4 * MAX_TENSOR_RANK;
@@ -1368,4 +1368,4 @@ namespace lfs::core::tensor_ops {
     LFS_INDEX_PUT_ROWS(int64_t, int64_t)
 #undef LFS_INDEX_PUT_ROWS
 
-} // namespace lfs::core::tensor_ops
+} // namespace geosun::splat::core::tensor_ops

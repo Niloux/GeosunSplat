@@ -7,7 +7,7 @@
 #include <cstdint>
 #include <memory>
 
-namespace lfs::training {
+namespace geosun::splat::training {
     [[nodiscard]] int64_t next_training_iteration(int completed);
 
     class TrainingProgress {
@@ -40,4 +40,4 @@ namespace lfs::training {
         struct Impl;
         std::unique_ptr<Impl> impl_;
     };
-} // namespace lfs::training
+} // namespace geosun::splat::training

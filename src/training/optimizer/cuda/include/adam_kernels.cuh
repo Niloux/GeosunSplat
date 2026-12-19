@@ -54,9 +54,9 @@ namespace fast_lfs::optimizer::kernels::adam {
         const uint32_t sr_seed = 0u,
         const bool sb_comp_lr = false,
         const int grad_n_prims = -1) {
-        using C = lfs::training::joint_adam::DeviceCodec<BITS>;
+        using C = geosun::splat::training::joint_adam::DeviceCodec<BITS>;
         constexpr float kInf = 1e30f;
-        constexpr int kBS = lfs::training::joint_adam::kBlockSizeDevice;
+        constexpr int kBS = geosun::splat::training::joint_adam::kBlockSizeDevice;
 
         const int prim = static_cast<int>(blockIdx.x) * kBS + static_cast<int>(threadIdx.x);
         const bool in_range = prim < n_prims && n_attr > 0;
@@ -118,11 +118,11 @@ namespace fast_lfs::optimizer::kernels::adam {
                                      : 0.0f;
                     float hinge = 0.0f;
                     if (has_ss) {
-                        hinge = lfs::training::screen_share_hinge_extra_grad(
+                        hinge = geosun::splat::training::screen_share_hinge_extra_grad(
                             screen_share_max[prim], screen_share_limit, screen_share_penalty,
                             mv.y, bias_correction2_sqrt_rcp, eps);
                         if (row == 3 && i < 3) {
-                            hinge *= lfs::training::screen_share_hinge_axis_weight(ss_scale[i], ss_smax);
+                            hinge *= geosun::splat::training::screen_share_hinge_axis_weight(ss_scale[i], ss_smax);
                         }
                     }
                     m = beta1 * mv.x + beta1_comp * (grad + hinge);
@@ -142,7 +142,7 @@ namespace fast_lfs::optimizer::kernels::adam {
             }
         }
 
-        const float4 red = lfs::core::warp_ops::block_reduce_min4(
+        const float4 red = geosun::splat::core::warp_ops::block_reduce_min4(
             make_float4(local_u_min, -local_u_max, local_s_min, -local_s_max));
         const float u_min = red.x;
         const float u_max = -red.y;
@@ -164,8 +164,8 @@ namespace fast_lfs::optimizer::kernels::adam {
         }
         __syncthreads();
         const float4 new_mm = sm_bounds;
-        const float inv_u = 1.0f / fmaxf(new_mm.y - new_mm.x, lfs::training::joint_adam::kEpsDevice);
-        const float inv_s = 1.0f / fmaxf(new_mm.w - new_mm.z, lfs::training::joint_adam::kEpsDevice);
+        const float inv_u = 1.0f / fmaxf(new_mm.y - new_mm.x, geosun::splat::training::joint_adam::kEpsDevice);
+        const float inv_s = 1.0f / fmaxf(new_mm.w - new_mm.z, geosun::splat::training::joint_adam::kEpsDevice);
 
         if (in_range) {
 #pragma unroll
@@ -201,9 +201,9 @@ namespace fast_lfs::optimizer::kernels::adam {
         const float screen_share_penalty,
         const GutRegularizationArgs gut_reg = {},
         const bool flush_only = false) {
-        using C = lfs::training::joint_adam::DeviceCodec<BITS>;
+        using C = geosun::splat::training::joint_adam::DeviceCodec<BITS>;
         constexpr float kInf = 1e30f;
-        constexpr int kBS = lfs::training::joint_adam::kBlockSizeDevice;
+        constexpr int kBS = geosun::splat::training::joint_adam::kBlockSizeDevice;
         constexpr int kMaxAttr = 4;
 
         const int e = static_cast<int>(blockIdx.y);
@@ -328,7 +328,7 @@ namespace fast_lfs::optimizer::kernels::adam {
                 mean_step_far_mask[prim]) {
                 const int sb = prim * 3;
                 if (sb + 2 < mean_step_scale_n) {
-                    row_lr *= lfs::training::per_splat_mean_step_ratio(
+                    row_lr *= geosun::splat::training::per_splat_mean_step_ratio(
                         mean_step_scale_raw[sb],
                         mean_step_scale_raw[sb + 1],
                         mean_step_scale_raw[sb + 2],
@@ -380,7 +380,7 @@ namespace fast_lfs::optimizer::kernels::adam {
                             extra_grad[2] += coef;
                     }
                     if (gut_reg.erank_weight > 0.0f) {
-                        const auto pen = lfs::training::effective_rank_penalty(s0, s1, s2);
+                        const auto pen = geosun::splat::training::effective_rank_penalty(s0, s1, s2);
                         const float coef = gut_reg.erank_weight / static_cast<float>(n_prims);
                         for (int axis = 0; axis < 3; ++axis)
                             extra_grad[axis] += coef * pen.gradient[axis];
@@ -450,11 +450,11 @@ namespace fast_lfs::optimizer::kernels::adam {
                         float hinge = 0.0f;
                         if (ent.apply_screen_share && screen_share_max != nullptr &&
                             prim < screen_share_n) {
-                            hinge = lfs::training::screen_share_hinge_extra_grad(
+                            hinge = geosun::splat::training::screen_share_hinge_extra_grad(
                                 screen_share_max[prim], screen_share_limit, screen_share_penalty,
                                 mv.y, bias_correction2_sqrt_rcp, eps);
                             if (has_ss && i < 3) {
-                                hinge *= lfs::training::screen_share_hinge_axis_weight(ss_scale[i], ss_smax);
+                                hinge *= geosun::splat::training::screen_share_hinge_axis_weight(ss_scale[i], ss_smax);
                             }
                         }
                         m = beta1 * mv.x + beta1_comp * (grad + hinge);
@@ -475,7 +475,7 @@ namespace fast_lfs::optimizer::kernels::adam {
             }
         }
 
-        const float4 red = lfs::core::warp_ops::block_reduce_min4(
+        const float4 red = geosun::splat::core::warp_ops::block_reduce_min4(
             make_float4(local_u_min, -local_u_max, local_s_min, -local_s_max));
         const float u_min = red.x;
         const float u_max = -red.y;
@@ -500,8 +500,8 @@ namespace fast_lfs::optimizer::kernels::adam {
         }
         __syncthreads();
         const float4 new_mm = sm_bounds;
-        const float inv_u = 1.0f / fmaxf(new_mm.y - new_mm.x, lfs::training::joint_adam::kEpsDevice);
-        const float inv_s = 1.0f / fmaxf(new_mm.w - new_mm.z, lfs::training::joint_adam::kEpsDevice);
+        const float inv_u = 1.0f / fmaxf(new_mm.y - new_mm.x, geosun::splat::training::joint_adam::kEpsDevice);
+        const float inv_s = 1.0f / fmaxf(new_mm.w - new_mm.z, geosun::splat::training::joint_adam::kEpsDevice);
 
         if (in_range) {
 #pragma unroll
@@ -515,7 +515,7 @@ namespace fast_lfs::optimizer::kernels::adam {
     }
 
     __global__ void ray_depth_propose_cu(const RayDepthStepArgs args) {
-        namespace rd = lfs::training::ray_depth;
+        namespace rd = geosun::splat::training::ray_depth;
         const int prim = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
         if (prim >= args.n)
             return;
@@ -526,7 +526,7 @@ namespace fast_lfs::optimizer::kernels::adam {
         float row_mean_lr = args.mean_lr * lr_scale;
         if (args.mean_step_far_mask != nullptr && prim < args.mean_step_far_mask_n &&
             args.mean_step_far_mask[prim]) {
-            row_mean_lr *= lfs::training::per_splat_mean_step_ratio(
+            row_mean_lr *= geosun::splat::training::per_splat_mean_step_ratio(
                 args.log_scales[b3], args.log_scales[b3 + 1], args.log_scales[b3 + 2],
                 args.mean_step_median_extent);
         }
@@ -539,7 +539,7 @@ namespace fast_lfs::optimizer::kernels::adam {
     }
 
     __global__ void ray_depth_commit_cu(const RayDepthStepArgs args) {
-        namespace rd = lfs::training::ray_depth;
+        namespace rd = geosun::splat::training::ray_depth;
         const int prim = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
         if (prim >= args.n)
             return;
@@ -574,7 +574,7 @@ namespace fast_lfs::optimizer::kernels::adam {
         if (prim < 0 || prim >= static_cast<int64_t>(n_prims))
             return;
         flags[prim] = 1;
-        const int bidx = static_cast<int>(prim / lfs::training::joint_adam::kBlockSizeDevice);
+        const int bidx = static_cast<int>(prim / geosun::splat::training::joint_adam::kBlockSizeDevice);
         const unsigned int word = static_cast<unsigned int>(bidx) >> 2;
         const unsigned int shift = (static_cast<unsigned int>(bidx) & 3u) * 8u;
         atomicOr(reinterpret_cast<unsigned int*>(block_touched) + word, 1u << shift);
@@ -590,8 +590,8 @@ namespace fast_lfs::optimizer::kernels::adam {
         const uint8_t* block_touched,
         const int n_attr,
         const int n_prims) {
-        using C = lfs::training::joint_adam::DeviceCodec<BITS>;
-        constexpr int kBS = lfs::training::joint_adam::kBlockSizeDevice;
+        using C = geosun::splat::training::joint_adam::DeviceCodec<BITS>;
+        constexpr int kBS = geosun::splat::training::joint_adam::kBlockSizeDevice;
         const int bidx = static_cast<int>(blockIdx.x);
         if (!block_touched[bidx])
             return;
@@ -641,7 +641,7 @@ namespace fast_lfs::optimizer::kernels::adam {
         const int n_new,
         const int old_N,
         const int n_attr) {
-        using C = lfs::training::joint_adam::DeviceCodec<BITS>;
+        using C = geosun::splat::training::joint_adam::DeviceCodec<BITS>;
         const int k = blockIdx.x * blockDim.x + threadIdx.x;
         if (k >= n_new)
             return;
@@ -673,8 +673,8 @@ namespace fast_lfs::optimizer::kernels::adam {
         const int end_prim,
         const int n_attr,
         const int n_prims) {
-        using C = lfs::training::joint_adam::DeviceCodec<BITS>;
-        constexpr int kBS = lfs::training::joint_adam::kBlockSizeDevice;
+        using C = geosun::splat::training::joint_adam::DeviceCodec<BITS>;
+        constexpr int kBS = geosun::splat::training::joint_adam::kBlockSizeDevice;
         const int bidx = (start_prim / kBS) + static_cast<int>(blockIdx.x);
         const int t = static_cast<int>(threadIdx.x);
         const int p = bidx * kBS + t;

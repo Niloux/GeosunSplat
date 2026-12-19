@@ -13,7 +13,7 @@
 #include <cstdint>
 #include <cuda_runtime.h>
 
-namespace lfs::training {
+namespace geosun::splat::training {
 
     // Borrows the rasterizer arena's committed memory between training frames,
     // when no rasterizer or viewer frame owns it. Takes up to `wanted` bytes
@@ -95,4 +95,4 @@ namespace lfs::training {
         core::Tensor owner_;
     };
 
-} // namespace lfs::training
+} // namespace geosun::splat::training

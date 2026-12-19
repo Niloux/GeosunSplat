@@ -8,7 +8,7 @@
 #include <glm/glm.hpp>
 #include <string>
 
-namespace lfs::core {
+namespace geosun::splat::core {
 
     enum class AlphaMode : std::uint8_t {
         Opaque,
@@ -43,4 +43,4 @@ namespace lfs::core {
         bool has_metallic_roughness_texture() const { return metallic_roughness_tex != 0; }
     };
 
-} // namespace lfs::core
+} // namespace geosun::splat::core

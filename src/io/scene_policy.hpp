@@ -9,7 +9,7 @@
 #include <optional>
 #include <string>
 
-namespace lfs::io {
+namespace geosun::splat::io {
 
     [[nodiscard]] std::optional<double> query_training_gpu_vram_gib();
 
@@ -26,8 +26,8 @@ namespace lfs::io {
     };
 
     [[nodiscard]] std::expected<void, std::string> apply_scene_bundle_policy(
-        lfs::core::param::TrainingParameters& params,
+        geosun::splat::core::param::TrainingParameters& params,
         const SceneBundle& bundle,
         const ScenePolicyOptions& options = {});
 
-} // namespace lfs::io
+} // namespace geosun::splat::io

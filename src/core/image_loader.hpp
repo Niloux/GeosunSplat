@@ -9,7 +9,7 @@
 #include <filesystem>
 #include <functional>
 
-namespace lfs::core {
+namespace geosun::splat::core {
 
     struct ImageLoadParams {
         std::filesystem::path path;
@@ -28,4 +28,4 @@ namespace lfs::core {
     [[nodiscard]] LFS_CORE_API bool has_image_loader() noexcept;
     LFS_CORE_API Tensor load_image_cached(const ImageLoadParams& params);
 
-} // namespace lfs::core
+} // namespace geosun::splat::core

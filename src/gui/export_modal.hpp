@@ -4,11 +4,11 @@
 
 #pragma once
 
-namespace lfs::gui {
+namespace geosun::splat::gui {
 
     struct GuiAppContext;
 
     void open_export_modal(GuiAppContext& ctx, int initial_format_idx = 0);
     void draw_export_modal(GuiAppContext& ctx);
 
-} // namespace lfs::gui
+} // namespace geosun::splat::gui

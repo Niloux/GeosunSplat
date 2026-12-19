@@ -11,7 +11,7 @@
 
 #include <cstddef>
 
-namespace lfs::core {
+namespace geosun::splat::core {
 
     struct SplatExportOptions {
         bool include_sb = true;         // true = retain trained SB lobes; false = strip SB
@@ -33,4 +33,4 @@ namespace lfs::core {
         const SplatExportOptions& options,
         const SkyboxShellOptions& shell_options = {});
 
-} // namespace lfs::core
+} // namespace geosun::splat::core

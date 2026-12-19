@@ -10,7 +10,7 @@
 #include <cuda_runtime.h>
 #include <mma.h>
 
-namespace lfs::core::nn::kernels {
+namespace geosun::splat::core::nn::kernels {
     namespace {
 
         constexpr int kRgbTileH = 8;
@@ -375,4 +375,4 @@ namespace lfs::core::nn::kernels {
         }
     }
 
-} // namespace lfs::core::nn::kernels
+} // namespace geosun::splat::core::nn::kernels

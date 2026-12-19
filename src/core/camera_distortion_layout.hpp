@@ -8,7 +8,7 @@
 #include <array>
 #include <span>
 
-namespace lfs::core {
+namespace geosun::splat::core {
 
     // Callers validate or truncate inputs to the supported lengths for their API.
     template <typename T>
@@ -36,4 +36,4 @@ namespace lfs::core {
         return count;
     }
 
-} // namespace lfs::core
+} // namespace geosun::splat::core

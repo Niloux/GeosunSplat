@@ -11,7 +11,7 @@
 
 #include "kernel_stream.hpp"
 
-namespace lfs::training::kernels {
+namespace geosun::splat::training::kernels {
 
     namespace {
         constexpr int REDUCTION_BLOCK_SIZE = 256;
@@ -66,7 +66,7 @@ namespace lfs::training::kernels {
                 }
             }
 
-            local_sum = lfs::core::warp_ops::block_reduce_sum(local_sum);
+            local_sum = geosun::splat::core::warp_ops::block_reduce_sum(local_sum);
             if (threadIdx.x == 0) {
                 partial_sums[blockIdx.x] = local_sum;
             }
@@ -105,7 +105,7 @@ namespace lfs::training::kernels {
                 }
             }
 
-            local_sum = lfs::core::warp_ops::block_reduce_sum(local_sum);
+            local_sum = geosun::splat::core::warp_ops::block_reduce_sum(local_sum);
             if (threadIdx.x == 0) {
                 partial_sums[blockIdx.x] = local_sum;
             }
@@ -138,7 +138,7 @@ namespace lfs::training::kernels {
                 local_sum += loss * mask_weight;
             }
 
-            local_sum = lfs::core::warp_ops::block_reduce_sum(local_sum);
+            local_sum = geosun::splat::core::warp_ops::block_reduce_sum(local_sum);
             if (threadIdx.x == 0) {
                 partial_sums[blockIdx.x] = local_sum;
             }
@@ -159,7 +159,7 @@ namespace lfs::training::kernels {
                 local_sum += mask_value(mask, idx);
             }
 
-            local_sum = lfs::core::warp_ops::block_reduce_sum(local_sum);
+            local_sum = geosun::splat::core::warp_ops::block_reduce_sum(local_sum);
             if (threadIdx.x == 0) {
                 partial_sums[blockIdx.x] = local_sum;
             }
@@ -176,7 +176,7 @@ namespace lfs::training::kernels {
                 sum += partial_sums[i];
             }
 
-            sum = lfs::core::warp_ops::block_reduce_sum(sum);
+            sum = geosun::splat::core::warp_ops::block_reduce_sum(sum);
             if (threadIdx.x == 0) {
                 result[0] = sum / static_cast<float>(total_valid_pixels);
             }
@@ -202,9 +202,9 @@ namespace lfs::training::kernels {
                 mask_sum += partial_mask_sums[i];
             }
 
-            loss_sum = lfs::core::warp_ops::block_reduce_sum(loss_sum);
+            loss_sum = geosun::splat::core::warp_ops::block_reduce_sum(loss_sum);
             __syncthreads();
-            mask_sum = lfs::core::warp_ops::block_reduce_sum(mask_sum);
+            mask_sum = geosun::splat::core::warp_ops::block_reduce_sum(mask_sum);
             if (threadIdx.x == 0) {
                 const float normalized_mask_sum =
                     mask_sum * static_cast<float>(N) * static_cast<float>(C) + SSIM_EPSILON;
@@ -216,7 +216,7 @@ namespace lfs::training::kernels {
             float sum = 0.0f;
             for (int i = threadIdx.x; i < blocks; i += blockDim.x)
                 sum += partial_sums[i];
-            sum = lfs::core::warp_ops::block_reduce_sum(sum);
+            sum = geosun::splat::core::warp_ops::block_reduce_sum(sum);
             if (threadIdx.x == 0)
                 result[0] = sum / denominator;
         }
@@ -430,4 +430,4 @@ namespace lfs::training::kernels {
             mask_sum_buffer, N, C, H, W, stream, denominator, denominator_weight);
     }
 
-} // namespace lfs::training::kernels
+} // namespace geosun::splat::training::kernels

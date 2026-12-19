@@ -6,7 +6,7 @@
 #include "core/distortion_model.hpp"
 #include "undistort.hpp"
 
-namespace lfs::core::detail {
+namespace geosun::splat::core::detail {
     inline __host__ __device__ float2 source_position(const float pixel_x, const float pixel_y,
                                                       const UndistortParams& params) {
         const float nx = (pixel_x - params.dst_cx) / params.dst_fx;
@@ -32,4 +32,4 @@ namespace lfs::core::detail {
                 dny * params.src_fy + params.src_cy - 0.5f};
     }
 
-} // namespace lfs::core::detail
+} // namespace geosun::splat::core::detail

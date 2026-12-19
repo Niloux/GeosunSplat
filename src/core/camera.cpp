@@ -23,7 +23,7 @@
 #include <format>
 #include <stdexcept>
 
-namespace lfs::core {
+namespace geosun::splat::core {
     static Tensor world_to_view(const Tensor& R, const Tensor& t) {
         // Create 4x4 identity matrix
         auto w2c = Tensor::eye(4, R.device());
@@ -172,18 +172,18 @@ namespace lfs::core {
         // On failure fall back to the default stream rather than a bad handle.
         // log_cuda_teardown_failure is the frozen no-throw log-and-continue adapter.
         const auto stream_create_site = LFS_SOURCE_SITE_CURRENT();
-        ::lfs::core::record_cuda_breadcrumb(
+        ::geosun::splat::core::record_cuda_breadcrumb(
             "cudaStreamCreateWithFlags(&_stream, cudaStreamNonBlocking)",
             __FILE__, __LINE__, nullptr);
-        const auto stream_create_state = ::lfs::core::prepare_cuda_check(
+        const auto stream_create_state = ::geosun::splat::core::prepare_cuda_check(
             "cudaStreamCreateWithFlags(&_stream, cudaStreamNonBlocking)",
             stream_create_site, nullptr);
         const cudaError_t stream_create_status =
             cudaStreamCreateWithFlags(&_stream, cudaStreamNonBlocking);
         const auto stream_create_completion =
-            ::lfs::core::complete_cuda_check(stream_create_status, stream_create_state);
+            ::geosun::splat::core::complete_cuda_check(stream_create_status, stream_create_state);
         if (stream_create_completion.effective_error != cudaSuccess) {
-            ::lfs::core::log_cuda_teardown_failure(
+            ::geosun::splat::core::log_cuda_teardown_failure(
                 stream_create_status, stream_create_state, stream_create_completion,
                 "cudaStreamCreateWithFlags(&_stream, cudaStreamNonBlocking)",
                 "camera stream creation, falling back to default stream",
@@ -445,18 +445,18 @@ namespace lfs::core {
         // On failure fall back to the default stream rather than a bad handle.
         // log_cuda_teardown_failure is the frozen no-throw log-and-continue adapter.
         const auto stream_create_site = LFS_SOURCE_SITE_CURRENT();
-        ::lfs::core::record_cuda_breadcrumb(
+        ::geosun::splat::core::record_cuda_breadcrumb(
             "cudaStreamCreateWithFlags(&_stream, cudaStreamNonBlocking)",
             __FILE__, __LINE__, nullptr);
-        const auto stream_create_state = ::lfs::core::prepare_cuda_check(
+        const auto stream_create_state = ::geosun::splat::core::prepare_cuda_check(
             "cudaStreamCreateWithFlags(&_stream, cudaStreamNonBlocking)",
             stream_create_site, nullptr);
         const cudaError_t stream_create_status =
             cudaStreamCreateWithFlags(&_stream, cudaStreamNonBlocking);
         const auto stream_create_completion =
-            ::lfs::core::complete_cuda_check(stream_create_status, stream_create_state);
+            ::geosun::splat::core::complete_cuda_check(stream_create_status, stream_create_state);
         if (stream_create_completion.effective_error != cudaSuccess) {
-            ::lfs::core::log_cuda_teardown_failure(
+            ::geosun::splat::core::log_cuda_teardown_failure(
                 stream_create_status, stream_create_state, stream_create_completion,
                 "cudaStreamCreateWithFlags(&_stream, cudaStreamNonBlocking)",
                 "camera stream creation, falling back to default stream",
@@ -500,7 +500,7 @@ namespace lfs::core {
             throw std::runtime_error(std::format(
                 "Dataset image '{}' is missing: {}",
                 _image_name,
-                lfs::core::path_to_utf8(_image_path)));
+                geosun::splat::core::path_to_utf8(_image_path)));
         }
 
         const ImageLoadParams params{
@@ -752,7 +752,7 @@ namespace lfs::core {
                 return true;
             path = _mask_path;
         }
-        return !path.empty() && lfs::core::native_fs::exists(path);
+        return !path.empty() && geosun::splat::core::native_fs::exists(path);
     }
 
     void Camera::set_mask_tensor(Tensor mask) {
@@ -902,7 +902,7 @@ namespace lfs::core {
                 if (_source_image_width <= 0 || _source_image_height <= 0) {
                     if (_has_image && !_image_path.empty()) {
                         std::error_code error;
-                        if (lfs::core::native_fs::exists(_image_path, error) && !error) {
+                        if (geosun::splat::core::native_fs::exists(_image_path, error) && !error) {
                             try {
                                 const auto [width, height, channels] = get_image_info(_image_path);
                                 if (width > 0 && height > 0) {
@@ -931,7 +931,7 @@ namespace lfs::core {
                     }
                 }
             }
-        } else if (!path.empty() && lfs::core::native_fs::exists(path)) {
+        } else if (!path.empty() && geosun::splat::core::native_fs::exists(path)) {
             mask = read_mask_image(path, true, resize_factor, max_width, apply_undistortion, nearest_resize);
         } else {
             return Tensor();
@@ -963,7 +963,7 @@ namespace lfs::core {
         // Loading stays on this camera's stream so uploads, intermediates and their reuse are ordered.
         const CUDAStreamGuard stream_guard(_stream);
 
-        if (_depth_path.empty() || !lfs::core::native_fs::exists(_depth_path)) {
+        if (_depth_path.empty() || !geosun::splat::core::native_fs::exists(_depth_path)) {
             return Tensor();
         }
 
@@ -1045,7 +1045,7 @@ namespace lfs::core {
         // Loading stays on this camera's stream so uploads, intermediates and their reuse are ordered.
         const CUDAStreamGuard stream_guard(_stream);
 
-        if (_normal_path.empty() || !lfs::core::native_fs::exists(_normal_path)) {
+        if (_normal_path.empty() || !geosun::splat::core::native_fs::exists(_normal_path)) {
             return Tensor();
         }
 
@@ -1085,7 +1085,7 @@ namespace lfs::core {
 
         if (!normal.is_valid() || normal.ndim() != 3) {
             LOG_WARN("Normal map for {} could not be loaded from {}", _image_name,
-                     lfs::core::path_to_utf8(_normal_path));
+                     geosun::splat::core::path_to_utf8(_normal_path));
             return Tensor();
         }
         if (normal.shape()[0] != 3) {
@@ -1194,7 +1194,7 @@ namespace lfs::core {
         // Keep the source calibration intact, but size the shared destination grid
         // at the file's resolution before applying the training resize and cap.
         if (_undistort_destination == UndistortDestination::Calibration &&
-            _has_image && lfs::core::native_fs::exists(_image_path)) {
+            _has_image && geosun::splat::core::native_fs::exists(_image_path)) {
             const auto [width, height, channels] = get_image_info(_image_path);
             auto& params = _undistort_params;
             if (width < params.src_width || height < params.src_height) {
@@ -1326,4 +1326,4 @@ namespace lfs::core {
         return false;
     }
 
-} // namespace lfs::core
+} // namespace geosun::splat::core

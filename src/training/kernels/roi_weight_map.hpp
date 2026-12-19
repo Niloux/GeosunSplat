@@ -7,7 +7,7 @@
 #include <cuda_runtime.h>
 #include <glm/glm.hpp>
 
-namespace lfs::training::kernels {
+namespace geosun::splat::training::kernels {
 
     void launch_roi_weight_map(
         const float* world_to_camera, // [1,4,4] or [4,4] CUDA, row-major
@@ -73,4 +73,4 @@ namespace lfs::training::kernels {
         bool* in_roi,        // [N] CUDA or null
         cudaStream_t stream = nullptr);
 
-} // namespace lfs::training::kernels
+} // namespace geosun::splat::training::kernels

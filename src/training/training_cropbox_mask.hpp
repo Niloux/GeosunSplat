@@ -11,12 +11,12 @@
 #include <optional>
 #include <vector>
 
-namespace lfs::core {
+namespace geosun::splat::core {
     class Scene;
     class SplatData;
-} // namespace lfs::core
+} // namespace geosun::splat::core
 
-namespace lfs::training {
+namespace geosun::splat::training {
 
     // The training region of interest: the crop box of the training model.
     struct TrainingCropBoxGeometry {
@@ -66,4 +66,4 @@ namespace lfs::training {
         const core::SplatData& model,
         const TrainingCropBoxGeometry& geometry);
 
-} // namespace lfs::training
+} // namespace geosun::splat::training

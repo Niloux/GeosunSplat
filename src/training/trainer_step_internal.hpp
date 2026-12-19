@@ -107,13 +107,13 @@
 #include <utility>
 #include <vector>
 
-namespace lfs::training {
+namespace geosun::splat::training {
 
-    [[nodiscard]] lfs::core::PhotoExif read_photograph_exif(const lfs::core::Camera& camera,
+    [[nodiscard]] geosun::splat::core::PhotoExif read_photograph_exif(const geosun::splat::core::Camera& camera,
                                                             const std::filesystem::path& data_path);
-    [[nodiscard]] std::vector<lfs::core::PhotoExif> read_photograph_exif(
-        std::span<const std::shared_ptr<lfs::core::Camera>> cameras, const std::filesystem::path& data_path);
-    [[nodiscard]] std::optional<std::chrono::local_days> capture_day(const lfs::core::PhotoExif& exif);
+    [[nodiscard]] std::vector<geosun::splat::core::PhotoExif> read_photograph_exif(
+        std::span<const std::shared_ptr<geosun::splat::core::Camera>> cameras, const std::filesystem::path& data_path);
+    [[nodiscard]] std::optional<std::chrono::local_days> capture_day(const geosun::splat::core::PhotoExif& exif);
     [[nodiscard]] std::string format_capture_day(std::chrono::local_days day);
 
     namespace trainer_detail {
@@ -187,9 +187,9 @@ namespace lfs::training {
             return mode == "ssi" || mode == "ssi-disparity" || mode == "ssi-depth";
         }
 
-        [[nodiscard]] inline bool is_device_denominator_weight(const lfs::core::Tensor& weight) {
-            return weight.is_valid() && weight.ndim() == 2 && weight.dtype() == lfs::core::DataType::Float32 &&
-                   weight.device() == lfs::core::Device::CUDA && weight.is_contiguous();
+        [[nodiscard]] inline bool is_device_denominator_weight(const geosun::splat::core::Tensor& weight) {
+            return weight.is_valid() && weight.ndim() == 2 && weight.dtype() == geosun::splat::core::DataType::Float32 &&
+                   weight.device() == geosun::splat::core::Device::CUDA && weight.is_contiguous();
         }
 
         [[nodiscard]] inline float resolve_frame_photometric_weight(
@@ -201,9 +201,9 @@ namespace lfs::training {
         }
 
         inline void scale_photometric_outputs(
-            lfs::core::Tensor& loss,
-            lfs::core::Tensor& grad_corrected,
-            std::optional<lfs::training::kernels::DecoupledRawGradient>* raw_gradient,
+            geosun::splat::core::Tensor& loss,
+            geosun::splat::core::Tensor& grad_corrected,
+            std::optional<geosun::splat::training::kernels::DecoupledRawGradient>* raw_gradient,
             const float frame_weight) {
             if (frame_weight >= 0.9999f)
                 return;
@@ -220,7 +220,7 @@ namespace lfs::training {
             }
         }
 
-        [[nodiscard]] inline size_t tensor_reserved_bytes(const lfs::core::Tensor& tensor) {
+        [[nodiscard]] inline size_t tensor_reserved_bytes(const geosun::splat::core::Tensor& tensor) {
             if (!tensor.is_valid()) {
                 return 0;
             }
@@ -233,11 +233,11 @@ namespace lfs::training {
                     row_elems *= tensor.shape()[dim];
                 }
             }
-            return tensor.committed_rows() * row_elems * lfs::core::dtype_size(tensor.dtype());
+            return tensor.committed_rows() * row_elems * geosun::splat::core::dtype_size(tensor.dtype());
         }
 
         template <typename Entries>
-        inline void add_tensor_entry(Entries& entries, std::string label, const lfs::core::Tensor& tensor) {
+        inline void add_tensor_entry(Entries& entries, std::string label, const geosun::splat::core::Tensor& tensor) {
             const size_t bytes = tensor_reserved_bytes(tensor);
             if (bytes > 0) {
                 entries.emplace_back(std::move(label), bytes);
@@ -263,34 +263,34 @@ namespace lfs::training {
         }
 
         [[nodiscard]] inline bool live_vram_profiler_enabled() {
-            return lfs::diagnostics::VramProfiler::instance().enabled();
+            return geosun::splat::diagnostics::VramProfiler::instance().enabled();
         }
 
         inline void record_vram_current(std::string_view scope,
                                         std::string_view label,
                                         const size_t bytes,
                                         const bool publish_zero = false,
-                                        const lfs::diagnostics::VramAllocationMethod method =
-                                            lfs::diagnostics::VramAllocationMethod::External) {
+                                        const geosun::splat::diagnostics::VramAllocationMethod method =
+                                            geosun::splat::diagnostics::VramAllocationMethod::External) {
             if (bytes == 0 && !publish_zero) {
                 return;
             }
-            lfs::diagnostics::VramProfiler::instance().recordCurrentBytes(scope, label, bytes, method);
+            geosun::splat::diagnostics::VramProfiler::instance().recordCurrentBytes(scope, label, bytes, method);
         }
 
         inline void record_vram_tensor(std::string_view scope,
                                        std::string_view label,
-                                       const lfs::core::Tensor& tensor) {
+                                       const geosun::splat::core::Tensor& tensor) {
             const auto method = tensor.external_storage_kind() == "cuda.direct"
-                                    ? lfs::diagnostics::VramAllocationMethod::Direct
+                                    ? geosun::splat::diagnostics::VramAllocationMethod::Direct
                                 : tensor.is_external_storage()
-                                    ? lfs::diagnostics::VramAllocationMethod::External
-                                    : lfs::diagnostics::VramAllocationMethod::Unknown;
+                                    ? geosun::splat::diagnostics::VramAllocationMethod::External
+                                    : geosun::splat::diagnostics::VramAllocationMethod::Unknown;
             record_vram_current(scope, label, tensor_reserved_bytes(tensor), false, method);
         }
 
         inline void record_rasterizer_arena_disclosure(std::string_view scope) {
-            auto* arena = lfs::core::GlobalArenaManager::instance().try_get_arena();
+            auto* arena = geosun::splat::core::GlobalArenaManager::instance().try_get_arena();
             if (!arena) {
                 return;
             }
@@ -298,7 +298,7 @@ namespace lfs::training {
             record_vram_current(scope, "arena.capacity", info.arena_capacity);
             record_vram_current(scope, "arena.current_usage", info.current_usage);
             record_vram_current(scope, "arena.peak_usage", info.peak_usage);
-            auto& profiler = lfs::diagnostics::VramProfiler::instance();
+            auto& profiler = geosun::splat::diagnostics::VramProfiler::instance();
             profiler.setGauge("vram.audit.rasterizer_arena.required_bytes",
                               static_cast<double>(info.required_bytes));
             profiler.setGauge("vram.audit.rasterizer_arena.allocated_bytes",
@@ -309,7 +309,7 @@ namespace lfs::training {
 
         inline void resize_rasterizer_arena_at_boundary(std::string_view boundary,
                                                         bool release_all) {
-            auto* arena = lfs::core::GlobalArenaManager::instance().try_get_arena();
+            auto* arena = geosun::splat::core::GlobalArenaManager::instance().try_get_arena();
             if (!arena) {
                 return;
             }
@@ -324,7 +324,7 @@ namespace lfs::training {
                 (void)release_gsplat_rasterizer_thread_local_caches();
                 (void)gsplat_lfs::release_intersect_thread_local_cache();
                 if (arena->using_external_backing()) {
-                    lfs::core::GlobalArenaManager::instance().clear_external_backing();
+                    geosun::splat::core::GlobalArenaManager::instance().clear_external_backing();
                 }
             }
         }
@@ -337,7 +337,7 @@ namespace lfs::training {
         }
 
         inline void record_pipeline_vram_breakdown(
-            const std::shared_ptr<lfs::io::PipelinedImageLoader>& loader) {
+            const std::shared_ptr<geosun::splat::io::PipelinedImageLoader>& loader) {
             if (!loader) {
                 record_vram_current("io.pipeline", "output_queue.images", 0, true);
                 record_vram_current("io.pipeline", "output_queue.masks", 0, true);
@@ -352,7 +352,7 @@ namespace lfs::training {
             record_vram_current("io.pipeline", "pending.masks", stats.pending_mask_bytes, true);
         }
 
-        inline void record_splat_vram_breakdown(const lfs::core::SplatData& splat) {
+        inline void record_splat_vram_breakdown(const geosun::splat::core::SplatData& splat) {
             std::vector<std::pair<std::string, size_t>> entries;
             add_tensor_entry(entries, "means", splat.means());
             add_tensor_entry(entries, "sh0", splat.sh0());
@@ -367,9 +367,9 @@ namespace lfs::training {
         }
 
         inline void record_optimizer_vram_breakdown(const AdamOptimizer& optimizer) {
-            lfs::diagnostics::VramProfiler::instance().setGauge(
+            geosun::splat::diagnostics::VramProfiler::instance().setGauge(
                 "vram.audit.tensor.cuda_direct_live_bytes",
-                static_cast<double>(lfs::core::Tensor::cuda_direct_storage_live_bytes()));
+                static_cast<double>(geosun::splat::core::Tensor::cuda_direct_storage_live_bytes()));
             for (const auto type : AdamOptimizer::all_param_types()) {
                 const auto* state = optimizer.get_state(type);
                 if (!state) {
@@ -389,11 +389,11 @@ namespace lfs::training {
 
         inline void record_gsplat_vram_breakdown(const GsplatRasterizeContext& ctx,
                                                  const RenderOutput& output,
-                                                 const lfs::core::Tensor& gt_tile,
-                                                 const lfs::core::Tensor& bg_tile,
-                                                 const lfs::core::Tensor& tile_error_map) {
+                                                 const geosun::splat::core::Tensor& gt_tile,
+                                                 const geosun::splat::core::Tensor& bg_tile,
+                                                 const geosun::splat::core::Tensor& tile_error_map) {
             constexpr std::string_view scope = "rasterizer.gsplat";
-            if (auto* arena = lfs::core::GlobalArenaManager::instance().try_get_arena()) {
+            if (auto* arena = geosun::splat::core::GlobalArenaManager::instance().try_get_arena()) {
                 std::size_t frame_bytes = 0;
                 for (const auto& buffer : arena->get_frame_buffers(ctx.frame_id)) {
                     frame_bytes += buffer.size;
@@ -414,10 +414,10 @@ namespace lfs::training {
                                 static_cast<std::size_t>(ctx.n_isects) * sizeof(std::int32_t));
             const auto vmm_stats = gsplat_lfs::intersect_thread_local_cache_stats();
             record_vram_current(scope, "vmm.committed_bytes", vmm_stats.total_committed_bytes,
-                                false, lfs::diagnostics::VramAllocationMethod::Direct);
-            auto& profiler = lfs::diagnostics::VramProfiler::instance();
+                                false, geosun::splat::diagnostics::VramAllocationMethod::Direct);
+            auto& profiler = geosun::splat::diagnostics::VramProfiler::instance();
             profiler.setGauge("vram.audit.cuda.standalone_vmm_bytes",
-                              static_cast<double>(lfs::core::VmmDeviceBuffer::standalone_committed_bytes()));
+                              static_cast<double>(geosun::splat::core::VmmDeviceBuffer::standalone_committed_bytes()));
             const auto proc_snap = profiler.snapshot().process;
             const std::size_t pool_slack =
                 (proc_snap.cuda_pool_valid && proc_snap.cuda_pool_reserved > proc_snap.cuda_pool_used)
@@ -436,8 +436,8 @@ namespace lfs::training {
             record_vram_tensor("train.losses", "densification_error_map.live", tile_error_map);
         }
 
-        inline void syncTrainingSceneTopology(lfs::core::Scene* const scene,
-                                              const lfs::core::SplatData& model,
+        inline void syncTrainingSceneTopology(geosun::splat::core::Scene* const scene,
+                                              const geosun::splat::core::SplatData& model,
                                               const bool notify_viewport = true) {
             if (!scene) {
                 return;
@@ -445,7 +445,7 @@ namespace lfs::training {
             scene->syncTrainingModelTopology(static_cast<size_t>(model.size()), notify_viewport);
         }
 
-        inline size_t reported_gaussian_count(const lfs::core::SplatData& model) {
+        inline size_t reported_gaussian_count(const geosun::splat::core::SplatData& model) {
             const size_t count = model.size();
             return count - std::min(count, model.deleted_count());
         }
@@ -493,23 +493,23 @@ namespace lfs::training {
 
     struct Trainer::TrainStepContext {
         int iter = 0;
-        lfs::core::Camera* cam = nullptr;
-        lfs::core::Tensor gt_image;
-        lfs::core::Tensor source_gt;
-        lfs::core::Tensor stable_gt;
+        geosun::splat::core::Camera* cam = nullptr;
+        geosun::splat::core::Tensor gt_image;
+        geosun::splat::core::Tensor source_gt;
+        geosun::splat::core::Tensor stable_gt;
         std::stop_token stop_token{};
 
         StepPhase* current_phase = nullptr;
         bool* persistent_commit = nullptr;
         bool* refine_undone = nullptr;
 
-        const lfs::core::param::OptimizationParameters* step_params_ptr = nullptr;
+        const geosun::splat::core::param::OptimizationParameters* step_params_ptr = nullptr;
         AdamOptimizer* gaussian_optimizer = nullptr;
 
-        lfs::core::Tensor* bg_ptr = nullptr;
-        lfs::core::Tensor bg_image;
-        lfs::core::Tensor gt_tile;
-        lfs::core::Tensor bg_tile;
+        geosun::splat::core::Tensor* bg_ptr = nullptr;
+        geosun::splat::core::Tensor bg_image;
+        geosun::splat::core::Tensor gt_tile;
+        geosun::splat::core::Tensor bg_tile;
         std::optional<BackgroundSHMask> skybox_mask;
         bool closed_black_skybox = false;
 
@@ -534,44 +534,44 @@ namespace lfs::training {
         bool skybox_grad_accumulated = false;
 
         GsplatColorVarianceLoss color_variance{};
-        lfs::core::Tensor reported_image_loss;
-        lfs::core::Tensor region_image_loss;
+        geosun::splat::core::Tensor reported_image_loss;
+        geosun::splat::core::Tensor region_image_loss;
 
         bool run_gut_gaussian_backward = false;
         bool has_segment_sky_mask = false;
         float gut_visible_opacity_weight = 0.0f;
         float gut_sky_nullspace_weight = 0.0f;
-        lfs::core::Tensor gut_view_compensation;
-        lfs::core::Tensor gut_sky_nullspace_eligible;
+        geosun::splat::core::Tensor gut_view_compensation;
+        geosun::splat::core::Tensor gut_sky_nullspace_eligible;
         bool regularize_rendered_only = false;
         bool gut_rendered_only = false;
-        lfs::core::Tensor blend_peak_rows;
-        lfs::core::Tensor behind_distrust_rows;
-        lfs::core::Tensor behind_step_front_rows;
-        lfs::core::Tensor behind_step_back_rows;
-        lfs::core::Tensor behind_step_confirm_rows;
-        lfs::core::Tensor edge_score_scratch;
-        lfs::core::Tensor edge_weight_map;
-        lfs::core::Tensor fused_scale_reg_loss_gpu;
-        lfs::core::Tensor fused_erank_reg_loss_gpu;
-        lfs::core::Tensor fused_dc_reg_loss_gpu;
+        geosun::splat::core::Tensor blend_peak_rows;
+        geosun::splat::core::Tensor behind_distrust_rows;
+        geosun::splat::core::Tensor behind_step_front_rows;
+        geosun::splat::core::Tensor behind_step_back_rows;
+        geosun::splat::core::Tensor behind_step_confirm_rows;
+        geosun::splat::core::Tensor edge_score_scratch;
+        geosun::splat::core::Tensor edge_weight_map;
+        geosun::splat::core::Tensor fused_scale_reg_loss_gpu;
+        geosun::splat::core::Tensor fused_erank_reg_loss_gpu;
+        geosun::splat::core::Tensor fused_dc_reg_loss_gpu;
 
         RenderOutput output{};
         std::optional<GsplatRasterizeContext> gsplat_ctx;
         bool tile_context_cleaned = false;
         bool tile_context_released = false;
 
-        lfs::core::Tensor roi_weight;
-        lfs::core::Tensor opacity_roi_weight;
-        lfs::core::Tensor roi_report_weight;
+        geosun::splat::core::Tensor roi_weight;
+        geosun::splat::core::Tensor opacity_roi_weight;
+        geosun::splat::core::Tensor roi_report_weight;
         bool fuse_gut_shN = false;
-        lfs::core::Tensor corrected_structure;
+        geosun::splat::core::Tensor corrected_structure;
 
-        [[nodiscard]] const lfs::core::param::OptimizationParameters& step_params() const {
+        [[nodiscard]] const geosun::splat::core::param::OptimizationParameters& step_params() const {
             return *step_params_ptr;
         }
 
-        void accum_term(lfs::core::Tensor& dst, const lfs::core::Tensor& src) const {
+        void accum_term(geosun::splat::core::Tensor& dst, const geosun::splat::core::Tensor& src) const {
             if (capture_breakdown && src.is_valid() && src.numel() > 0)
                 dst = dst.is_valid() ? (dst + src) : src;
         }
@@ -589,12 +589,12 @@ namespace lfs::training {
             tile_context_cleaned = true;
             release_loss_scratch(trainer);
             if (gsplat_ctx) {
-                auto& arena = lfs::core::GlobalArenaManager::instance().get_arena();
+                auto& arena = geosun::splat::core::GlobalArenaManager::instance().get_arena();
                 gsplat_ctx->isect_ids_ptr = nullptr;
                 gsplat_ctx->isect_keys32_ptr = nullptr;
                 gsplat_ctx->flatten_ids_ptr = nullptr;
                 gsplat_ctx->tile_order_ptr = nullptr;
-                arena.end_frame(gsplat_ctx->frame_id, lfs::core::getCurrentCUDAStream());
+                arena.end_frame(gsplat_ctx->frame_id, geosun::splat::core::getCurrentCUDAStream());
                 gsplat_ctx.reset();
             }
         }
@@ -604,4 +604,4 @@ namespace lfs::training {
         }
     };
 
-} // namespace lfs::training
+} // namespace geosun::splat::training

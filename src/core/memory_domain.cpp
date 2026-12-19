@@ -4,7 +4,7 @@
 
 #include "core/memory_pressure.hpp"
 
-namespace lfs::core {
+namespace geosun::splat::core {
 
     const char* to_string(const MemoryDomain domain) noexcept {
         switch (domain) {
@@ -23,4 +23,4 @@ namespace lfs::core {
                domain == MemoryDomain::VulkanDevice;
     }
 
-} // namespace lfs::core
+} // namespace geosun::splat::core

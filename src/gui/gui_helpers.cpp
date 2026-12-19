@@ -21,43 +21,43 @@
 #include <cstdio>
 #include <format>
 
-namespace lfs::gui {
+namespace geosun::splat::gui {
 
-    const char* stateLabel(const lfs::app::SessionState st) {
+    const char* stateLabel(const geosun::splat::app::SessionState st) {
         switch (st) {
-        case lfs::app::SessionState::Idle:
+        case geosun::splat::app::SessionState::Idle:
             return "空闲";
-        case lfs::app::SessionState::Loading:
+        case geosun::splat::app::SessionState::Loading:
             return "加载中";
-        case lfs::app::SessionState::DatasetReady:
+        case geosun::splat::app::SessionState::DatasetReady:
             return "数据集就绪";
-        case lfs::app::SessionState::StandaloneReady:
+        case geosun::splat::app::SessionState::StandaloneReady:
             return "模型已加载";
-        case lfs::app::SessionState::Training:
+        case geosun::splat::app::SessionState::Training:
             return "训练中";
-        case lfs::app::SessionState::Paused:
+        case geosun::splat::app::SessionState::Paused:
             return "已暂停";
-        case lfs::app::SessionState::Completed:
+        case geosun::splat::app::SessionState::Completed:
             return "训练完成";
-        case lfs::app::SessionState::Stopped:
+        case geosun::splat::app::SessionState::Stopped:
             return "已停止";
-        case lfs::app::SessionState::Failed:
+        case geosun::splat::app::SessionState::Failed:
             return "错误";
         }
         return "";
     }
 
-    ImVec4 stateColor(const lfs::app::SessionState st) {
+    ImVec4 stateColor(const geosun::splat::app::SessionState st) {
         switch (st) {
-        case lfs::app::SessionState::Loading:
+        case geosun::splat::app::SessionState::Loading:
             return theme::colors::kAccent;
-        case lfs::app::SessionState::Training:
+        case geosun::splat::app::SessionState::Training:
             return theme::colors::kSuccess;
-        case lfs::app::SessionState::Paused:
+        case geosun::splat::app::SessionState::Paused:
             return theme::colors::kWarning;
-        case lfs::app::SessionState::Completed:
+        case geosun::splat::app::SessionState::Completed:
             return theme::colors::kInfo;
-        case lfs::app::SessionState::Failed:
+        case geosun::splat::app::SessionState::Failed:
             return theme::colors::kDanger;
         default:
             return theme::colors::kTextSecondary;
@@ -256,4 +256,4 @@ namespace lfs::gui {
         return selected_any;
     }
 
-} // namespace lfs::gui
+} // namespace geosun::splat::gui

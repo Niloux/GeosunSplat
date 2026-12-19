@@ -10,7 +10,7 @@
 #include <type_traits>
 #include <vector>
 
-namespace lfs::core {
+namespace geosun::splat::core {
     // Forward declarations
     class Tensor;
 
@@ -18,7 +18,7 @@ namespace lfs::core {
     enum class DataType : uint8_t;
     enum class ReduceOp : uint8_t;
     enum class LoadOp : uint8_t;
-} // namespace lfs::core
+} // namespace geosun::splat::core
 
 // ============= Generic CUDA Operations =============
 // Explicit instantiations live in tensor_exports.cu (lfs_core DLL); CUDA units
@@ -32,7 +32,7 @@ namespace lfs::core {
 #endif
 
 #ifndef LFS_TENSOR_GENERIC_OPS_CUH_INCLUDED
-namespace lfs::core::tensor_ops {
+namespace geosun::splat::core::tensor_ops {
     template <typename InT, typename OutT, typename Op>
     LFS_CORE_API void launch_binary_op_generic(const InT* a, const InT* b, OutT* c, size_t n,
                                                Op op, cudaStream_t stream = nullptr);
@@ -44,11 +44,11 @@ namespace lfs::core::tensor_ops {
     template <typename T, typename OutputT, typename Op>
     LFS_CORE_API void launch_scalar_op_generic(const T* data, T scalar, OutputT* result, size_t n,
                                                Op op, cudaStream_t stream = nullptr);
-} // namespace lfs::core::tensor_ops
+} // namespace geosun::splat::core::tensor_ops
 #endif
 
 // ============= CPU Helpers (Generic, Header-Only) =============
-namespace lfs::core {
+namespace geosun::splat::core {
     // CPU helper for unary operations
     template <typename T, typename OutT, typename Op>
     void apply_unary_cpu(const T* input, OutT* output, size_t n, Op op) {
@@ -64,9 +64,9 @@ namespace lfs::core {
             c[i] = op(a[i], b[i]);
         }
     }
-} // namespace lfs::core
+} // namespace geosun::splat::core
 
-namespace lfs::core::tensor_ops {
+namespace geosun::splat::core::tensor_ops {
 
     // ============= Clamp Scalar Operations =============
     LFS_CORE_API void launch_clamp_scalar(float* data, float min_val, float max_val, size_t n, cudaStream_t stream);
@@ -236,20 +236,20 @@ namespace lfs::core::tensor_ops {
         __device__ unsigned char operator()(unsigned char a, unsigned char b) const { return (a != b) ? 1 : 0; }
     };
 
-} // namespace lfs::core::tensor_ops
+} // namespace geosun::splat::core::tensor_ops
 
 // Explicit instantiations live in tensor_broadcast_ops.cu (lfs_core DLL).
 #ifndef LFS_TENSOR_BROADCAST_OPS_CUH_INCLUDED
-namespace lfs::core::tensor_ops {
+namespace geosun::splat::core::tensor_ops {
     template <typename T, typename OutputT, typename BinaryOp>
     LFS_CORE_API void launch_broadcast_binary(const T* a, const T* b, OutputT* c,
                                               const size_t* a_shape, const size_t* b_shape, const size_t* c_shape,
                                               size_t a_rank, size_t b_rank, size_t c_rank,
                                               size_t c_elements, BinaryOp op, cudaStream_t stream);
-} // namespace lfs::core::tensor_ops
+} // namespace geosun::splat::core::tensor_ops
 #endif
 
-namespace lfs::core::tensor_ops {
+namespace geosun::splat::core::tensor_ops {
 
     LFS_CORE_API void launch_ieee_round_float(const float* input, float* output,
                                               size_t n, cudaStream_t stream);
@@ -657,4 +657,4 @@ namespace lfs::core::tensor_ops {
         const FusedPointwiseOpChain& chain,
         ReduceOp reduce_op, cudaStream_t stream = nullptr);
 
-} // namespace lfs::core::tensor_ops
+} // namespace geosun::splat::core::tensor_ops

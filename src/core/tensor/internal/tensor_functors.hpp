@@ -20,7 +20,7 @@
 #include <tuple>
 #endif
 
-namespace lfs::core {
+namespace geosun::splat::core {
     namespace ops {
 
         HOST_DEVICE inline uint32_t float_bits(float value) {
@@ -1552,6 +1552,6 @@ namespace lfs::core {
         inline constexpr bool returns_bool_v = returns_bool<Op>::value;
 
     } // namespace ops
-} // namespace lfs::core
+} // namespace geosun::splat::core
 
 #undef HOST_DEVICE

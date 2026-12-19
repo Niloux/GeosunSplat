@@ -7,7 +7,7 @@
 #include "core/checkpoint_format.hpp"
 #include "io/loader_interface.hpp"
 
-namespace lfs::io {
+namespace geosun::splat::io {
 
     /**
      * @brief Loader for Geosun Splat checkpoint files (.resume)
@@ -38,7 +38,7 @@ namespace lfs::io {
         /**
          * @brief Load checkpoint header only (for inspection without full load)
          */
-        static std::expected<lfs::core::CheckpointHeader, std::string> loadHeader(
+        static std::expected<geosun::splat::core::CheckpointHeader, std::string> loadHeader(
             const std::filesystem::path& path);
 
         /**
@@ -48,4 +48,4 @@ namespace lfs::io {
             const std::filesystem::path& path);
     };
 
-} // namespace lfs::io
+} // namespace geosun::splat::io

@@ -7,7 +7,7 @@
 #include "internal/tensor_impl.hpp"
 #include "internal/tensor_ops.hpp"
 
-namespace lfs::core {
+namespace geosun::splat::core {
 
     namespace {
 
@@ -285,4 +285,4 @@ namespace lfs::core {
         return scalar;
     }
 
-} // namespace lfs::core
+} // namespace geosun::splat::core

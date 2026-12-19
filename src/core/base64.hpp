@@ -7,7 +7,7 @@
 #include <string>
 #include <vector>
 
-namespace lfs::core {
+namespace geosun::splat::core {
 
     inline std::string base64_encode(const uint8_t* data, size_t len) {
         static constexpr char CHARS[] =
@@ -33,4 +33,4 @@ namespace lfs::core {
         return base64_encode(data.data(), data.size());
     }
 
-} // namespace lfs::core
+} // namespace geosun::splat::core

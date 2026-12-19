@@ -28,7 +28,7 @@
 #include <utility>
 #include <vector>
 
-namespace lfs::training {
+namespace geosun::splat::training {
 
     namespace {
         constexpr uint32_t CHECKPOINT_MAGIC = 0x4C464247; // "LFBG"
@@ -168,7 +168,7 @@ namespace lfs::training {
             static_assert(offsetof(LegacyConfigV1, final_lr_factor) == 48);
 
             LegacyConfigV1 legacy{};
-            lfs::core::serialization_detail::read_exact(
+            geosun::splat::core::serialization_detail::read_exact(
                 is, &legacy, sizeof(legacy), "legacy bilateral-grid configuration");
             return {
                 .lr = legacy.lr,
@@ -221,7 +221,7 @@ namespace lfs::training {
                     throw std::length_error("BilateralGrid allocation size overflows");
                 elements *= factor;
             }
-            if (elements > lfs::core::MAX_SERIALIZED_TENSOR_BYTES / sizeof(float) ||
+            if (elements > geosun::splat::core::MAX_SERIALIZED_TENSOR_BYTES / sizeof(float) ||
                 elements > static_cast<uint64_t>(std::numeric_limits<int>::max())) {
                 throw std::length_error("BilateralGrid allocation exceeds the CUDA kernel index budget");
             }
@@ -229,11 +229,11 @@ namespace lfs::training {
         }
 
         [[nodiscard]] ImageLayout validate_image_tensor(
-            const lfs::core::Tensor& tensor,
+            const geosun::splat::core::Tensor& tensor,
             const std::string_view operation) {
             if (!tensor.is_valid())
                 throw std::invalid_argument(std::string(operation) + ": image tensor is invalid");
-            if (tensor.device() != lfs::core::Device::CUDA || tensor.dtype() != lfs::core::DataType::Float32)
+            if (tensor.device() != geosun::splat::core::Device::CUDA || tensor.dtype() != geosun::splat::core::DataType::Float32)
                 throw std::invalid_argument(std::string(operation) + ": image tensor must be CUDA Float32");
             if (tensor.ndim() != 3)
                 throw std::invalid_argument(std::string(operation) + ": image tensor must have rank 3");
@@ -259,15 +259,15 @@ namespace lfs::training {
             };
         }
 
-        [[nodiscard]] lfs::core::Tensor prepare_guidance_map(
-            const lfs::core::Tensor& guidance,
+        [[nodiscard]] geosun::splat::core::Tensor prepare_guidance_map(
+            const geosun::splat::core::Tensor& guidance,
             const ImageLayout& layout,
             const std::string_view operation) {
             if (!guidance.is_valid() || guidance.numel() == 0) {
                 return {};
             }
-            if (guidance.device() != lfs::core::Device::CUDA ||
-                guidance.dtype() != lfs::core::DataType::Float32) {
+            if (guidance.device() != geosun::splat::core::Device::CUDA ||
+                guidance.dtype() != geosun::splat::core::DataType::Float32) {
                 throw std::invalid_argument(std::string(operation) + ": guidance map must be CUDA Float32");
             }
             if (guidance.ndim() != 2 ||
@@ -303,7 +303,7 @@ namespace lfs::training {
         const size_t guidance = static_cast<size_t>(grid_L);
         const size_t height = static_cast<size_t>(grid_H);
         const size_t width = static_cast<size_t>(grid_W);
-        grids_ = lfs::core::Tensor::zeros({n, c, guidance, height, width}, lfs::core::Device::CPU);
+        grids_ = geosun::splat::core::Tensor::zeros({n, c, guidance, height, width}, geosun::splat::core::Device::CPU);
         if (parameterization_ == BilateralGridParameterization::Affine) {
             // Identity affine transform: diagonal entries of the 3x4 matrix are one.
             const size_t spatial = guidance * height * width;
@@ -314,16 +314,16 @@ namespace lfs::training {
                 }
             }
         }
-        exp_avg_ = lfs::core::Tensor::zeros(grids_.shape(), lfs::core::Device::CPU);
-        exp_avg_sq_ = lfs::core::Tensor::zeros(grids_.shape(), lfs::core::Device::CPU);
+        exp_avg_ = geosun::splat::core::Tensor::zeros(grids_.shape(), geosun::splat::core::Device::CPU);
+        exp_avg_sq_ = geosun::splat::core::Tensor::zeros(grids_.shape(), geosun::splat::core::Device::CPU);
         allocate_resident_slots();
-        slice_grad_ = lfs::core::Tensor::zeros(
-            {c, guidance, height, width}, lfs::core::Device::CUDA);
+        slice_grad_ = geosun::splat::core::Tensor::zeros(
+            {c, guidance, height, width}, geosun::splat::core::Device::CUDA);
 
         const size_t spatial = guidance * height * width;
         const size_t temp_size = std::max(size_t(2048), (spatial + 255) / 256);
-        tv_temp_buffer_ = lfs::core::Tensor::empty({temp_size}, lfs::core::Device::CUDA);
-        tv_loss_scalar_ = lfs::core::Tensor::zeros({1}, lfs::core::Device::CUDA);
+        tv_temp_buffer_ = geosun::splat::core::Tensor::empty({temp_size}, geosun::splat::core::Device::CUDA);
+        tv_loss_scalar_ = geosun::splat::core::Tensor::zeros({1}, geosun::splat::core::Device::CUDA);
 
         last_step_.assign(n, 0);
         image_steps_.assign(n, 0);
@@ -336,25 +336,25 @@ namespace lfs::training {
                   grid_W, grid_H, grid_L, num_images, channels_, config.lr);
     }
 
-    lfs::core::Tensor BilateralGrid::apply(const lfs::core::Tensor& rgb, int image_idx,
-                                           const lfs::core::Tensor& guidance) {
+    geosun::splat::core::Tensor BilateralGrid::apply(const geosun::splat::core::Tensor& rgb, int image_idx,
+                                           const geosun::splat::core::Tensor& guidance) {
         const ImageLayout layout = validate_image_tensor(rgb, "BilateralGrid::apply");
         const auto& shape = rgb.shape();
         auto output = layout.chw
-                          ? lfs::core::Tensor::empty({3, shape[1], shape[2]}, lfs::core::Device::CUDA)
-                          : lfs::core::Tensor::empty({shape[0], shape[1], 3}, lfs::core::Device::CUDA);
+                          ? geosun::splat::core::Tensor::empty({3, shape[1], shape[2]}, geosun::splat::core::Device::CUDA)
+                          : geosun::splat::core::Tensor::empty({shape[0], shape[1], 3}, geosun::splat::core::Device::CUDA);
         apply_into(rgb.contiguous(), output, image_idx, guidance);
         return output;
     }
 
-    void BilateralGrid::apply_in_place(lfs::core::Tensor& rgb, int image_idx,
-                                       const lfs::core::Tensor& guidance) {
+    void BilateralGrid::apply_in_place(geosun::splat::core::Tensor& rgb, int image_idx,
+                                       const geosun::splat::core::Tensor& guidance) {
         LFS_ASSERT(rgb.is_contiguous());
         apply_into(rgb, rgb, image_idx, guidance);
     }
 
-    void BilateralGrid::apply_into(const lfs::core::Tensor& rgb, lfs::core::Tensor& output, int image_idx,
-                                   const lfs::core::Tensor& guidance) {
+    void BilateralGrid::apply_into(const geosun::splat::core::Tensor& rgb, geosun::splat::core::Tensor& output, int image_idx,
+                                   const geosun::splat::core::Tensor& guidance) {
         if (image_idx < 0 || image_idx >= num_images_) {
             throw std::out_of_range("BilateralGrid::apply: image_idx out of range");
         }
@@ -366,7 +366,7 @@ namespace lfs::training {
         const float* offset_ptr = shared_offset_.ptr<float>();
         assert(static_cast<int>(grids_.shape()[1]) == channels_);
 
-        const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
+        const cudaStream_t stream = geosun::splat::core::getCurrentCUDAStream();
         if (layout.chw) {
             if (parameterization_ == BilateralGridParameterization::ExposureChroma) {
                 kernels::launch_bilateral_grid_slice_forward_exposure_chroma_chw(
@@ -395,36 +395,36 @@ namespace lfs::training {
         }
     }
 
-    lfs::core::Tensor BilateralGrid::backward(const lfs::core::Tensor& rgb,
-                                              const lfs::core::Tensor& grad_output,
+    geosun::splat::core::Tensor BilateralGrid::backward(const geosun::splat::core::Tensor& rgb,
+                                              const geosun::splat::core::Tensor& grad_output,
                                               int image_idx,
-                                              const lfs::core::Tensor& guidance) {
+                                              const geosun::splat::core::Tensor& guidance) {
         const ImageLayout layout = validate_image_tensor(rgb, "BilateralGrid::backward");
         const auto& shape = rgb.shape();
         auto grad_rgb = layout.chw
-                            ? lfs::core::Tensor::empty({3, shape[1], shape[2]}, lfs::core::Device::CUDA)
-                            : lfs::core::Tensor::empty({shape[0], shape[1], 3}, lfs::core::Device::CUDA);
+                            ? geosun::splat::core::Tensor::empty({3, shape[1], shape[2]}, geosun::splat::core::Device::CUDA)
+                            : geosun::splat::core::Tensor::empty({shape[0], shape[1], 3}, geosun::splat::core::Device::CUDA);
         backward_into(rgb, grad_output.contiguous(), grad_rgb, image_idx, guidance, true);
         return grad_rgb;
     }
 
-    void BilateralGrid::backward_in_place(const lfs::core::Tensor& rgb, lfs::core::Tensor& grad, int image_idx,
-                                          const lfs::core::Tensor& guidance) {
+    void BilateralGrid::backward_in_place(const geosun::splat::core::Tensor& rgb, geosun::splat::core::Tensor& grad, int image_idx,
+                                          const geosun::splat::core::Tensor& guidance) {
         LFS_ASSERT(grad.is_contiguous());
         backward_into(rgb, grad, grad, image_idx, guidance, true);
     }
 
-    void BilateralGrid::backward_rgb_only_in_place(const lfs::core::Tensor& rgb, lfs::core::Tensor& grad, int image_idx,
-                                                   const lfs::core::Tensor& guidance) {
+    void BilateralGrid::backward_rgb_only_in_place(const geosun::splat::core::Tensor& rgb, geosun::splat::core::Tensor& grad, int image_idx,
+                                                   const geosun::splat::core::Tensor& guidance) {
         LFS_ASSERT(grad.is_contiguous());
         backward_into(rgb, grad, grad, image_idx, guidance, false);
     }
 
-    void BilateralGrid::backward_into(const lfs::core::Tensor& rgb,
-                                      const lfs::core::Tensor& grad_output,
-                                      lfs::core::Tensor& grad_rgb,
+    void BilateralGrid::backward_into(const geosun::splat::core::Tensor& rgb,
+                                      const geosun::splat::core::Tensor& grad_output,
+                                      geosun::splat::core::Tensor& grad_rgb,
                                       int image_idx,
-                                      const lfs::core::Tensor& guidance,
+                                      const geosun::splat::core::Tensor& guidance,
                                       const bool accumulate_grid_grad) {
         if (image_idx < 0 || image_idx >= num_images_) {
             throw std::out_of_range("BilateralGrid::backward: image_idx out of range");
@@ -446,7 +446,7 @@ namespace lfs::training {
         float* grad_grid_ptr = slice_grad_.ptr<float>();
         assert(static_cast<int>(grids_.shape()[1]) == channels_);
 
-        const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
+        const cudaStream_t stream = geosun::splat::core::getCurrentCUDAStream();
         if (accumulate_grid_grad) {
             LFS_CUDA_CHECK(cudaMemsetAsync(
                 grad_grid_ptr, 0, slice_elements() * sizeof(float), stream));
@@ -500,9 +500,9 @@ namespace lfs::training {
         }
     }
 
-    lfs::core::Tensor BilateralGrid::tv_loss_gpu() {
+    geosun::splat::core::Tensor BilateralGrid::tv_loss_gpu() {
         assert(static_cast<int>(grids_.shape()[1]) == channels_);
-        auto total = lfs::core::Tensor::zeros({1}, lfs::core::Device::CUDA);
+        auto total = geosun::splat::core::Tensor::zeros({1}, geosun::splat::core::Device::CUDA);
         for (int i = 0; i < num_images_; ++i) {
             total = total.add(tv_loss_gpu(i));
         }
@@ -512,11 +512,11 @@ namespace lfs::training {
         return total;
     }
 
-    lfs::core::Tensor BilateralGrid::tv_loss_gpu(int image_idx) {
+    geosun::splat::core::Tensor BilateralGrid::tv_loss_gpu(int image_idx) {
         if (image_idx < 0 || image_idx >= num_images_) {
             throw std::out_of_range("BilateralGrid::tv_loss_gpu: image_idx out of range");
         }
-        const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
+        const cudaStream_t stream = geosun::splat::core::getCurrentCUDAStream();
         LFS_CUDA_CHECK(cudaMemsetAsync(
             tv_loss_scalar_.ptr<float>(), 0, sizeof(float), stream));
         if (config_.charbonnier_tv) {
@@ -537,7 +537,7 @@ namespace lfs::training {
     }
 
     void BilateralGrid::tv_backward(float tv_weight) {
-        const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
+        const cudaStream_t stream = geosun::splat::core::getCurrentCUDAStream();
         for (int i = 0; i < num_images_; ++i) {
             LFS_CUDA_CHECK(cudaMemsetAsync(
                 slice_grad_.ptr<float>(), 0, slice_elements() * sizeof(float), stream));
@@ -549,7 +549,7 @@ namespace lfs::training {
         if (image_idx < 0 || image_idx >= num_images_) {
             throw std::out_of_range("BilateralGrid::tv_backward: image_idx out of range");
         }
-        const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
+        const cudaStream_t stream = geosun::splat::core::getCurrentCUDAStream();
         if (config_.charbonnier_tv) {
             const float zero_prior_rel = config_.zero_prior_weight / kCharbonnierTvScale;
             kernels::launch_bilateral_grid_charbonnier_tv_backward(
@@ -576,7 +576,7 @@ namespace lfs::training {
         if (image_idx < 0 || image_idx >= num_images_) {
             throw std::out_of_range("BilateralGrid::optimizer_step: image_idx out of range");
         }
-        const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
+        const cudaStream_t stream = geosun::splat::core::getCurrentCUDAStream();
         const int slot = resident_slot(image_idx);
         slots_[static_cast<size_t>(slot)].dirty = true;
         float* const exp_avg_sq = device_slice(resident_exp_avg_sq_, slot);
@@ -638,7 +638,7 @@ namespace lfs::training {
 
         const bool skip_projection =
             parameterization_ == BilateralGridParameterization::ExposureChroma && config_.charbonnier_tv;
-        const lfs::core::Tensor mean_old = skip_projection ? lfs::core::Tensor{} : channel_mean_of_image(image_idx);
+        const geosun::splat::core::Tensor mean_old = skip_projection ? geosun::splat::core::Tensor{} : channel_mean_of_image(image_idx);
 
         nvtxRangePush("bilateral_grid_adam");
         optimizer_step(image_idx);
@@ -656,7 +656,7 @@ namespace lfs::training {
                 kernels::launch_bilateral_grid_update_shared_offset(
                     channel_sum_.ptr<float>(), shared_offset_.ptr<float>(),
                     identity_mean_.ptr<float>(), mean_old.ptr<float>(), mean_new.ptr<float>(),
-                    channels_, spatial, inv_n_spatial, lfs::core::getCurrentCUDAStream());
+                    channels_, spatial, inv_n_spatial, geosun::splat::core::getCurrentCUDAStream());
             }
             nvtxRangePop();
         }
@@ -668,7 +668,7 @@ namespace lfs::training {
     void BilateralGrid::zero_grad() {
         LFS_CUDA_CHECK(cudaMemsetAsync(slice_grad_.ptr<float>(), 0,
                                        slice_grad_.numel() * sizeof(float),
-                                       lfs::core::getCurrentCUDAStream()));
+                                       geosun::splat::core::getCurrentCUDAStream()));
     }
 
     void BilateralGrid::scheduler_step() {
@@ -697,10 +697,10 @@ namespace lfs::training {
             identity[5] = 1.0f;
             identity[10] = 1.0f;
         }
-        identity_mean_ = lfs::core::Tensor::from_vector(
+        identity_mean_ = geosun::splat::core::Tensor::from_vector(
             identity,
             {static_cast<size_t>(channels_)},
-            lfs::core::Device::CUDA);
+            geosun::splat::core::Device::CUDA);
     }
 
     void BilateralGrid::rebuild_projection_state() {
@@ -709,7 +709,7 @@ namespace lfs::training {
         set_projection_state(grids_.mean(std::span<const int>(dataset_axes), false).cuda());
     }
 
-    void BilateralGrid::set_projection_state(const lfs::core::Tensor& mean) {
+    void BilateralGrid::set_projection_state(const geosun::splat::core::Tensor& mean) {
         const float spatial = static_cast<float>(grid_guidance_ * grid_height_ * grid_width_);
         // Sum over every image's cells: N * L * H * W, not the per-image spatial count.
         const float n_spatial = spatial * static_cast<float>(num_images_);
@@ -735,20 +735,20 @@ namespace lfs::training {
             std::max<size_t>(2u, resident_budget / std::max<size_t>(per_image_bytes, 1u));
         resident_slot_count_ =
             static_cast<int>(std::min<size_t>(static_cast<size_t>(num_images_), budget_slots));
-        const lfs::core::TensorShape shape{
+        const geosun::splat::core::TensorShape shape{
             static_cast<size_t>(resident_slot_count_), static_cast<size_t>(channels_),
             static_cast<size_t>(grid_guidance_), static_cast<size_t>(grid_height_),
             static_cast<size_t>(grid_width_)};
-        resident_grids_ = lfs::core::Tensor::empty(shape, lfs::core::Device::CUDA);
-        resident_exp_avg_ = lfs::core::Tensor::empty(shape, lfs::core::Device::CUDA);
-        resident_exp_avg_sq_ = lfs::core::Tensor::empty(shape, lfs::core::Device::CUDA);
+        resident_grids_ = geosun::splat::core::Tensor::empty(shape, geosun::splat::core::Device::CUDA);
+        resident_exp_avg_ = geosun::splat::core::Tensor::empty(shape, geosun::splat::core::Device::CUDA);
+        resident_exp_avg_sq_ = geosun::splat::core::Tensor::empty(shape, geosun::splat::core::Device::CUDA);
         slots_.assign(static_cast<size_t>(resident_slot_count_), ResidentSlot{});
         image_to_slot_.assign(static_cast<size_t>(num_images_), -1);
         next_free_slot_ = 0;
         slot_clock_ = 0;
     }
 
-    float* BilateralGrid::device_slice(lfs::core::Tensor& resident, const int slot) const {
+    float* BilateralGrid::device_slice(geosun::splat::core::Tensor& resident, const int slot) const {
         return resident.ptr<float>() + static_cast<size_t>(slot) * slice_elements();
     }
 
@@ -774,14 +774,14 @@ namespace lfs::training {
             write_back(static_cast<int>(victim));
         }
 
-        const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
+        const cudaStream_t stream = geosun::splat::core::getCurrentCUDAStream();
         if (copy_stream_ && *copy_stream_ != stream) {
             LFS_CUDA_CHECK(cudaStreamSynchronize(*copy_stream_));
         }
         copy_stream_ = stream;
         const size_t elements = slice_elements();
         const size_t host_offset = static_cast<size_t>(image_idx) * elements;
-        const std::array<std::pair<lfs::core::Tensor*, lfs::core::Tensor*>, 3> tensors{{
+        const std::array<std::pair<geosun::splat::core::Tensor*, geosun::splat::core::Tensor*>, 3> tensors{{
             {&grids_, &resident_grids_},
             {&exp_avg_, &resident_exp_avg_},
             {&exp_avg_sq_, &resident_exp_avg_sq_},
@@ -801,7 +801,7 @@ namespace lfs::training {
         if (state.image < 0 || !state.dirty) {
             return;
         }
-        const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
+        const cudaStream_t stream = geosun::splat::core::getCurrentCUDAStream();
         if (copy_stream_ && *copy_stream_ != stream) {
             LFS_CUDA_CHECK(cudaStreamSynchronize(*copy_stream_));
         }
@@ -809,7 +809,7 @@ namespace lfs::training {
         auto& self = const_cast<BilateralGrid&>(*this);
         const size_t elements = slice_elements();
         const size_t host_offset = static_cast<size_t>(state.image) * elements;
-        const std::array<std::pair<lfs::core::Tensor*, lfs::core::Tensor*>, 3> tensors{{
+        const std::array<std::pair<geosun::splat::core::Tensor*, geosun::splat::core::Tensor*>, 3> tensors{{
             {&self.grids_, &self.resident_grids_},
             {&self.exp_avg_, &self.resident_exp_avg_},
             {&self.exp_avg_sq_, &self.resident_exp_avg_sq_},
@@ -838,17 +838,17 @@ namespace lfs::training {
         next_free_slot_ = 0;
     }
 
-    lfs::core::Tensor& BilateralGrid::grids() {
+    geosun::splat::core::Tensor& BilateralGrid::grids() {
         drop_resident();
         return grids_;
     }
 
-    const lfs::core::Tensor& BilateralGrid::grids() const {
+    const geosun::splat::core::Tensor& BilateralGrid::grids() const {
         flush_resident();
         return grids_;
     }
 
-    lfs::core::Tensor BilateralGrid::channel_mean_of_image(int image_idx) {
+    geosun::splat::core::Tensor BilateralGrid::channel_mean_of_image(int image_idx) {
         const auto slot = static_cast<size_t>(resident_slot(image_idx));
         return resident_grids_.slice(0, slot, slot + 1).squeeze(0).flatten(1).mean(1);
     }
@@ -881,14 +881,14 @@ namespace lfs::training {
             band_mean.ptr<float>(),
             identity_mean_.ptr<float>(),
             1, channels_, grid_guidance_, grid_height_, grid_width_, 1,
-            lfs::core::getCurrentCUDAStream());
+            geosun::splat::core::getCurrentCUDAStream());
     }
 
-    void BilateralGrid::project_image_with_old_mean(int image_idx, const lfs::core::Tensor& mean_old) {
+    void BilateralGrid::project_image_with_old_mean(int image_idx, const geosun::splat::core::Tensor& mean_old) {
         if (image_idx < 0 || image_idx >= num_images_) {
             throw std::out_of_range("BilateralGrid::project_image: image_idx out of range");
         }
-        const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
+        const cudaStream_t stream = geosun::splat::core::getCurrentCUDAStream();
         const auto mean_curr = channel_mean_of_image(image_idx);
         const int slot = resident_slot(image_idx);
         slots_[static_cast<size_t>(slot)].dirty = true;
@@ -1001,8 +1001,8 @@ namespace lfs::training {
 
     void BilateralGrid::deserialize(std::istream& is) {
         uint32_t magic = 0, version = 0;
-        lfs::core::serialization_detail::read_exact(is, &magic, sizeof(magic), "bilateral-grid magic");
-        lfs::core::serialization_detail::read_exact(is, &version, sizeof(version), "bilateral-grid version");
+        geosun::splat::core::serialization_detail::read_exact(is, &magic, sizeof(magic), "bilateral-grid magic");
+        geosun::splat::core::serialization_detail::read_exact(is, &version, sizeof(version), "bilateral-grid version");
 
         if (magic != CHECKPOINT_MAGIC) {
             throw std::runtime_error("Invalid BilateralGrid checkpoint");
@@ -1022,10 +1022,10 @@ namespace lfs::training {
         double current_lr = 0.0;
         double initial_lr = 0.0;
         int total_iterations = 0;
-        lfs::core::serialization_detail::read_exact(is, &num_images, sizeof(num_images), "bilateral-grid image count");
-        lfs::core::serialization_detail::read_exact(is, &grid_width, sizeof(grid_width), "bilateral-grid width");
-        lfs::core::serialization_detail::read_exact(is, &grid_height, sizeof(grid_height), "bilateral-grid height");
-        lfs::core::serialization_detail::read_exact(is, &grid_guidance, sizeof(grid_guidance), "bilateral-grid guidance size");
+        geosun::splat::core::serialization_detail::read_exact(is, &num_images, sizeof(num_images), "bilateral-grid image count");
+        geosun::splat::core::serialization_detail::read_exact(is, &grid_width, sizeof(grid_width), "bilateral-grid width");
+        geosun::splat::core::serialization_detail::read_exact(is, &grid_height, sizeof(grid_height), "bilateral-grid height");
+        geosun::splat::core::serialization_detail::read_exact(is, &grid_guidance, sizeof(grid_guidance), "bilateral-grid guidance size");
         if (version == CHECKPOINT_MIN_VERSION) {
             config = deserialize_legacy_config(is);
         } else {
@@ -1033,10 +1033,10 @@ namespace lfs::training {
             config = parsed.config;
             parameterization = parsed.parameterization;
         }
-        lfs::core::serialization_detail::read_exact(is, &step, sizeof(step), "bilateral-grid step");
-        lfs::core::serialization_detail::read_exact(is, &current_lr, sizeof(current_lr), "bilateral-grid learning rate");
-        lfs::core::serialization_detail::read_exact(is, &initial_lr, sizeof(initial_lr), "bilateral-grid initial learning rate");
-        lfs::core::serialization_detail::read_exact(
+        geosun::splat::core::serialization_detail::read_exact(is, &step, sizeof(step), "bilateral-grid step");
+        geosun::splat::core::serialization_detail::read_exact(is, &current_lr, sizeof(current_lr), "bilateral-grid learning rate");
+        geosun::splat::core::serialization_detail::read_exact(is, &initial_lr, sizeof(initial_lr), "bilateral-grid initial learning rate");
+        geosun::splat::core::serialization_detail::read_exact(
             is, &total_iterations, sizeof(total_iterations), "bilateral-grid iteration count");
 
         if (num_images <= 0 || grid_width <= 0 || grid_height <= 0 || grid_guidance <= 0 ||
@@ -1064,17 +1064,17 @@ namespace lfs::training {
                 throw std::runtime_error("Invalid BilateralGrid checkpoint: grid size overflows");
             grid_elements *= factor;
         }
-        if (grid_elements > lfs::core::MAX_SERIALIZED_TENSOR_BYTES / sizeof(float) ||
+        if (grid_elements > geosun::splat::core::MAX_SERIALIZED_TENSOR_BYTES / sizeof(float) ||
             grid_elements > static_cast<uint64_t>(std::numeric_limits<int>::max())) {
             throw std::runtime_error("Invalid BilateralGrid checkpoint: grid exceeds CUDA kernel index budget");
         }
 
-        lfs::core::Tensor grids, exp_avg, exp_avg_sq;
+        geosun::splat::core::Tensor grids, exp_avg, exp_avg_sq;
         is >> grids >> exp_avg >> exp_avg_sq;
 
         std::vector<int64_t> last_step(static_cast<size_t>(num_images), 0);
         if (version >= 3) {
-            lfs::core::serialization_detail::read_exact(
+            geosun::splat::core::serialization_detail::read_exact(
                 is, last_step.data(), last_step.size() * sizeof(int64_t),
                 "bilateral-grid last_step");
             for (const int64_t last : last_step) {
@@ -1085,7 +1085,7 @@ namespace lfs::training {
         }
         std::vector<int64_t> image_steps(static_cast<size_t>(num_images), 0);
         if (version >= 4) {
-            lfs::core::serialization_detail::read_exact(
+            geosun::splat::core::serialization_detail::read_exact(
                 is, image_steps.data(), image_steps.size() * sizeof(int64_t),
                 "bilateral-grid image_steps");
             for (const int64_t img_step : image_steps) {
@@ -1094,12 +1094,12 @@ namespace lfs::training {
                 }
             }
         }
-        const lfs::core::TensorShape expected_shape{
+        const geosun::splat::core::TensorShape expected_shape{
             static_cast<size_t>(num_images), static_cast<size_t>(channels),
             static_cast<size_t>(grid_guidance), static_cast<size_t>(grid_height), static_cast<size_t>(grid_width)};
-        if (grids.dtype() != lfs::core::DataType::Float32 || grids.shape() != expected_shape ||
-            exp_avg.dtype() != lfs::core::DataType::Float32 || exp_avg.shape() != expected_shape ||
-            exp_avg_sq.dtype() != lfs::core::DataType::Float32 || exp_avg_sq.shape() != expected_shape) {
+        if (grids.dtype() != geosun::splat::core::DataType::Float32 || grids.shape() != expected_shape ||
+            exp_avg.dtype() != geosun::splat::core::DataType::Float32 || exp_avg.shape() != expected_shape ||
+            exp_avg_sq.dtype() != geosun::splat::core::DataType::Float32 || exp_avg_sq.shape() != expected_shape) {
             throw std::runtime_error("Invalid BilateralGrid checkpoint tensor schema");
         }
 
@@ -1110,12 +1110,12 @@ namespace lfs::training {
         const size_t spatial = static_cast<size_t>(grid_guidance) * static_cast<size_t>(grid_height) *
                                static_cast<size_t>(grid_width);
         const size_t temp_size = std::max(size_t(2048), (spatial + 255) / 256);
-        auto tv_temp_buffer = lfs::core::Tensor::empty({temp_size}, lfs::core::Device::CUDA);
-        auto tv_loss_scalar = lfs::core::Tensor::zeros({1}, lfs::core::Device::CUDA);
-        auto slice_grad = lfs::core::Tensor::zeros(
+        auto tv_temp_buffer = geosun::splat::core::Tensor::empty({temp_size}, geosun::splat::core::Device::CUDA);
+        auto tv_loss_scalar = geosun::splat::core::Tensor::zeros({1}, geosun::splat::core::Device::CUDA);
+        auto slice_grad = geosun::splat::core::Tensor::zeros(
             {static_cast<size_t>(channels), static_cast<size_t>(grid_guidance),
              static_cast<size_t>(grid_height), static_cast<size_t>(grid_width)},
-            lfs::core::Device::CUDA);
+            geosun::splat::core::Device::CUDA);
 
         num_images_ = num_images;
         grid_width_ = grid_width;
@@ -1186,4 +1186,4 @@ namespace lfs::training {
         std::swap(parameterization_, loaded.parameterization_);
     }
 
-} // namespace lfs::training
+} // namespace geosun::splat::training

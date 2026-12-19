@@ -11,7 +11,7 @@
 #include <span>
 #include <unordered_set>
 
-namespace lfs::io::project {
+namespace geosun::splat::io::project {
 
     // Closes omit roots over scene descendants once. Unresolvable roots stay
     // in the set. Transient nodes are omit roots too: they are never saved,
@@ -20,8 +20,8 @@ namespace lfs::io::project {
     class CaptureOmitFilter {
     public:
         CaptureOmitFilter(
-            const lfs::core::Scene& scene,
-            std::span<const lfs::core::Uuid> omit_roots) {
+            const geosun::splat::core::Scene& scene,
+            std::span<const geosun::splat::core::Uuid> omit_roots) {
             omitted_.insert(omit_roots.begin(), omit_roots.end());
             for (const auto& uuid : omit_roots) {
                 const auto* node = scene.getNodeByUuid(uuid);
@@ -30,7 +30,7 @@ namespace lfs::io::project {
                 }
                 collect_descendants(scene, *node);
             }
-            for (const lfs::core::SceneNode* node : scene.getNodes()) {
+            for (const geosun::splat::core::SceneNode* node : scene.getNodes()) {
                 if (node != nullptr && node->transient) {
                     omitted_.insert(node->uuid);
                     collect_descendants(scene, *node);
@@ -39,16 +39,16 @@ namespace lfs::io::project {
         }
 
         [[nodiscard]] bool omits(
-            const lfs::core::Uuid& uuid) const noexcept {
+            const geosun::splat::core::Uuid& uuid) const noexcept {
             return omitted_.contains(uuid);
         }
 
     private:
         void collect_descendants(
-            const lfs::core::Scene& scene,
-            const lfs::core::SceneNode& node) {
-            for (const lfs::core::NodeId child_id : node.children) {
-                const lfs::core::SceneNode* child =
+            const geosun::splat::core::Scene& scene,
+            const geosun::splat::core::SceneNode& node) {
+            for (const geosun::splat::core::NodeId child_id : node.children) {
+                const geosun::splat::core::SceneNode* child =
                     scene.getNodeById(child_id);
                 if (child == nullptr) {
                     continue;
@@ -58,7 +58,7 @@ namespace lfs::io::project {
             }
         }
 
-        std::unordered_set<lfs::core::Uuid> omitted_;
+        std::unordered_set<geosun::splat::core::Uuid> omitted_;
     };
 
-} // namespace lfs::io::project
+} // namespace geosun::splat::io::project

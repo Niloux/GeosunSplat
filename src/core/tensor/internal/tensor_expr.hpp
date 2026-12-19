@@ -15,7 +15,7 @@
 #include <utility>
 #include <vector> // MUST be outside namespace!
 
-namespace lfs::core {
+namespace geosun::splat::core {
 
     // Forward declarations only - actual definitions are in tensor.hpp
     // NOTE: This header is NOT meant to be included standalone!
@@ -383,4 +383,4 @@ namespace lfs::core {
             *this, op, shape_impl(), device_impl(), dtype_impl());
     }
 
-} // namespace lfs::core
+} // namespace geosun::splat::core

@@ -9,8 +9,8 @@
 #include <string>
 #include <vector>
 
-namespace lfs::core {
-    // Unified point cloud structure using lfs::core::Tensor
+namespace geosun::splat::core {
+    // Unified point cloud structure using geosun::splat::core::Tensor
     struct PointCloud {
         Tensor means;  // [N, 3] float32
         Tensor colors; // [N, 3] uint8 or float32
@@ -73,4 +73,4 @@ namespace lfs::core {
             }
         }
     };
-} // namespace lfs::core
+} // namespace geosun::splat::core

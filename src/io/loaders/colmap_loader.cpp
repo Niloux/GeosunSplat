@@ -21,13 +21,13 @@
 #include <system_error>
 #include <vector>
 
-namespace lfs::io {
+namespace geosun::splat::io {
 
-    // Import types from lfs::core for convenience
-    using lfs::core::DataType;
-    using lfs::core::Device;
-    using lfs::core::PointCloud;
-    using lfs::core::Tensor;
+    // Import types from geosun::splat::core for convenience
+    using geosun::splat::core::DataType;
+    using geosun::splat::core::Device;
+    using geosun::splat::core::PointCloud;
+    using geosun::splat::core::Tensor;
 
     Result<LoadResult> ColmapLoader::load(
         const std::filesystem::path& path,
@@ -37,12 +37,12 @@ namespace lfs::io {
         auto start_time = std::chrono::high_resolution_clock::now();
 
         // Validate directory exists
-        if (!lfs::core::native_fs::exists(path)) {
+        if (!geosun::splat::core::native_fs::exists(path)) {
             return make_error(ErrorCode::PATH_NOT_FOUND,
                               "COLMAP dataset path does not exist", path);
         }
 
-        if (!lfs::core::native_fs::is_directory(path)) {
+        if (!geosun::splat::core::native_fs::is_directory(path)) {
             return make_error(ErrorCode::NOT_A_DIRECTORY,
                               "COLMAP dataset must be a directory", path);
         }
@@ -106,16 +106,16 @@ namespace lfs::io {
 
         // Determine images folder
         std::string actual_images_folder = options.images_folder;
-        std::filesystem::path image_dir = path / lfs::core::utf8_to_path(actual_images_folder);
+        std::filesystem::path image_dir = path / geosun::splat::core::utf8_to_path(actual_images_folder);
 
         // A relative images folder that is not inside the dataset may sit next to it,
         // resolved from the working directory like the dataset path itself.
-        if (const auto requested = lfs::core::utf8_to_path(options.images_folder);
-            requested.is_relative() && !lfs::core::native_fs::exists(image_dir)) {
+        if (const auto requested = geosun::splat::core::utf8_to_path(options.images_folder);
+            requested.is_relative() && !geosun::splat::core::native_fs::exists(image_dir)) {
             std::error_code ec;
-            if (lfs::core::native_fs::is_directory(requested, ec)) {
+            if (geosun::splat::core::native_fs::is_directory(requested, ec)) {
                 image_dir = std::filesystem::absolute(requested, ec).lexically_normal();
-                actual_images_folder = lfs::core::path_to_utf8(image_dir);
+                actual_images_folder = geosun::splat::core::path_to_utf8(image_dir);
                 LOG_INFO("Images folder '{}' is outside the dataset; using {}",
                          options.images_folder, actual_images_folder);
             }
@@ -127,7 +127,7 @@ namespace lfs::io {
             }
 
             std::error_code ec;
-            bool equivalent = lfs::core::native_fs::equivalent(candidate, path, ec);
+            bool equivalent = geosun::splat::core::native_fs::equivalent(candidate, path, ec);
             if (!ec) {
                 return equivalent;
             }
@@ -136,7 +136,7 @@ namespace lfs::io {
         };
 
         // If specified folder doesn't exist, check for flat structure
-        if (!lfs::core::native_fs::exists(image_dir)) {
+        if (!geosun::splat::core::native_fs::exists(image_dir)) {
             LOG_TIMER_DEBUG("COLMAP resolve image directory");
             const auto cameras_txt_parent =
                 cameras_txt.empty() ? std::filesystem::path{} : cameras_txt.parent_path();
@@ -148,8 +148,8 @@ namespace lfs::io {
 
             if (is_flat_structure) {
                 bool has_images_in_root = false;
-                for (const auto& entry : lfs::core::native_fs::directory_iterator(path)) {
-                    if (lfs::core::native_fs::entry_is_regular_file(path, entry) && is_image_file(entry.path())) {
+                for (const auto& entry : geosun::splat::core::native_fs::directory_iterator(path)) {
+                    if (geosun::splat::core::native_fs::entry_is_regular_file(path, entry) && is_image_file(entry.path())) {
                         has_images_in_root = true;
                         break;
                     }
@@ -441,11 +441,11 @@ namespace lfs::io {
 
         } catch (const LoadCancelledError& e) {
             return make_error(ErrorCode::CANCELLED, e.what(), path);
-        } catch (const lfs::Exception& e) {
-            lfs::Error error = lfs::Error(e.error())
+        } catch (const geosun::splat::Exception& e) {
+            geosun::splat::Error error = geosun::splat::Error(e.error())
                                    .with_context("load COLMAP dataset", LFS_SOURCE_SITE_CURRENT(),
-                                                 lfs::SmallFields{}.add("path", lfs::core::path_to_utf8(path)));
-            lfs::core::ErrorReporter::get().report(error, lfs::core::ReportChannel::OwnerLog);
+                                                 geosun::splat::SmallFields{}.add("path", geosun::splat::core::path_to_utf8(path)));
+            geosun::splat::core::ErrorReporter::get().report(error, geosun::splat::core::ReportChannel::OwnerLog);
             return std::unexpected(from_lfs_error(error));
         } catch (const std::exception& e) {
             return make_error(ErrorCode::CORRUPTED_DATA,
@@ -486,4 +486,4 @@ namespace lfs::io {
         return 5; // Medium priority
     }
 
-} // namespace lfs::io
+} // namespace geosun::splat::io

@@ -12,7 +12,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace lfs::training {
+namespace geosun::splat::training {
 
     // <dataset>/supervision.json written next to depth and normal maps from
     // GeosunPre (MoGe-2 SSI depth + normals). Only the fields that change how
@@ -38,7 +38,7 @@ namespace lfs::training {
     // estimators from overwriting them. Explicit non-default choices stay.
     // Returns one line per changed setting.
     std::vector<std::string> apply_las_prior_defaults(
-        lfs::core::param::OptimizationParameters& opt,
+        geosun::splat::core::param::OptimizationParameters& opt,
         const LasPriorSidecar& sidecar);
 
-} // namespace lfs::training
+} // namespace geosun::splat::training

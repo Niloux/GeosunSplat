@@ -10,9 +10,9 @@
 #include <limits>
 #include <mutex>
 
-namespace lfs::core::param {
+namespace geosun::splat::core::param {
 
-    using namespace lfs::core::prop;
+    using namespace geosun::splat::core::prop;
 
     void register_optimization_properties() {
         // Registry defaults match the default strategy (MRNF), not bare struct {}.
@@ -952,4 +952,4 @@ namespace lfs::core::param {
             register_optimization_properties();
     }
 
-} // namespace lfs::core::param
+} // namespace geosun::splat::core::param

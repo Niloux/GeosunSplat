@@ -211,5 +211,5 @@ target_compile_definitions(gsplat_core PUBLIC
 message(STATUS "+------------------------------------------------------------------+")
 message(STATUS "|  gsplat_core - Core + Tensor Library (STATIC)                    |")
 message(STATUS "+------------------------------------------------------------------+")
-message(STATUS "  - Namespace: lfs::core")
+message(STATUS "  - Namespace: geosun::splat::core")
 message(STATUS "  - Includes: tensor, core utilities, parameters, splat data")

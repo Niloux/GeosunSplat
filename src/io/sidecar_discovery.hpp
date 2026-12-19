@@ -18,11 +18,11 @@
 #include <unordered_map>
 #include <vector>
 
-namespace lfs::core {
+namespace geosun::splat::core {
     class Camera;
-} // namespace lfs::core
+} // namespace geosun::splat::core
 
-namespace lfs::io {
+namespace geosun::splat::io {
 
     struct MaskAssociationOptions {
         bool fail_on_ambiguous_mask = true;
@@ -48,27 +48,27 @@ namespace lfs::io {
         };
 
         struct CameraState {
-            std::weak_ptr<const lfs::core::Camera> camera;
+            std::weak_ptr<const geosun::splat::core::Camera> camera;
             std::filesystem::path mask_path;
             bool has_in_memory = false;
-            std::optional<lfs::core::Uuid> asset_uuid;
+            std::optional<geosun::splat::core::Uuid> asset_uuid;
         };
 
         [[nodiscard]] bool matches(
             const std::filesystem::path& norm_root,
-            std::span<const std::shared_ptr<lfs::core::Camera>> cameras) const;
+            std::span<const std::shared_ptr<geosun::splat::core::Camera>> cameras) const;
 
         void update(
             std::filesystem::path norm_root,
             std::vector<DirStamp> dir_stamps,
-            std::span<const std::shared_ptr<lfs::core::Camera>> cameras);
+            std::span<const std::shared_ptr<geosun::splat::core::Camera>> cameras);
 
         std::filesystem::path dataset_root_;
         std::vector<DirStamp> dir_stamps_;
-        std::unordered_map<const lfs::core::Camera*, CameraState> camera_states_;
+        std::unordered_map<const geosun::splat::core::Camera*, CameraState> camera_states_;
 
-        friend LFS_IO_API lfs::Result<MaskAssociationResult> associate_dataset_masks(
-            std::span<const std::shared_ptr<lfs::core::Camera>> cameras,
+        friend LFS_IO_API geosun::splat::Result<MaskAssociationResult> associate_dataset_masks(
+            std::span<const std::shared_ptr<geosun::splat::core::Camera>> cameras,
             const std::filesystem::path& dataset_path,
             const MaskAssociationOptions& options,
             MaskDiscoveryCache* cache);
@@ -78,10 +78,10 @@ namespace lfs::io {
     // have a valid file, in-memory mask, or project mask asset bound.
     // When cache is provided, repeats with unchanged mask folder mtimes and
     // camera mask bindings perform no per-camera file stats or directory walks.
-    [[nodiscard]] LFS_IO_API lfs::Result<MaskAssociationResult> associate_dataset_masks(
-        std::span<const std::shared_ptr<lfs::core::Camera>> cameras,
+    [[nodiscard]] LFS_IO_API geosun::splat::Result<MaskAssociationResult> associate_dataset_masks(
+        std::span<const std::shared_ptr<geosun::splat::core::Camera>> cameras,
         const std::filesystem::path& dataset_path,
         const MaskAssociationOptions& options = {},
         MaskDiscoveryCache* cache = nullptr);
 
-} // namespace lfs::io
+} // namespace geosun::splat::io

@@ -10,7 +10,7 @@
 #include <cassert>
 #include <cuda_runtime.h>
 
-namespace lfs::core {
+namespace geosun::splat::core {
 
     struct UndistortParams {
         float src_fx, src_fy, src_cx, src_cy;
@@ -74,4 +74,4 @@ namespace lfs::core {
 
     LFS_CORE_API Tensor inverse_distortion_sample_map(const UndistortParams& params, cudaStream_t stream);
 
-} // namespace lfs::core
+} // namespace geosun::splat::core

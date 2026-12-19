@@ -18,7 +18,7 @@
 #include <stdexcept>
 #include <utility>
 
-namespace lfs::core {
+namespace geosun::splat::core {
 
     std::string makeUniqueNodeName(const std::unordered_set<std::string>& existing_names,
                                    const std::string_view base_name) {
@@ -43,12 +43,12 @@ namespace lfs::core {
         }
 
         void syncCameraNodeAssetPaths(SceneNode& node) {
-            node.image_path = lfs::core::path_to_utf8(node.camera->image_path());
-            node.mask_path = lfs::core::path_to_utf8(node.camera->mask_path());
-            node.depth_path = lfs::core::path_to_utf8(node.camera->depth_path());
+            node.image_path = geosun::splat::core::path_to_utf8(node.camera->image_path());
+            node.mask_path = geosun::splat::core::path_to_utf8(node.camera->mask_path());
+            node.depth_path = geosun::splat::core::path_to_utf8(node.camera->depth_path());
         }
 
-        glm::vec3 computeCentroid(const lfs::core::SplatData* model) {
+        glm::vec3 computeCentroid(const geosun::splat::core::SplatData* model) {
             if (!model || model->size() == 0) {
                 return glm::vec3(0.0f);
             }
@@ -240,7 +240,7 @@ namespace lfs::core {
         notifyMutation(MutationType::NODE_REMOVED);
     }
 
-    void Scene::replaceNodeModel(const std::string& name, std::unique_ptr<lfs::core::SplatData> model) {
+    void Scene::replaceNodeModel(const std::string& name, std::unique_ptr<geosun::splat::core::SplatData> model) {
         if (!model) {
             LOG_WARN("replaceNodeModel: model for node '{}' is null", name);
             return;
@@ -335,7 +335,7 @@ namespace lfs::core {
         return insertNode(std::move(node));
     }
 
-    NodeId Scene::addSplat(const std::string& name, std::unique_ptr<lfs::core::SplatData> model,
+    NodeId Scene::addSplat(const std::string& name, std::unique_ptr<geosun::splat::core::SplatData> model,
                            const NodeId parent, Uuid* inserted_uuid) {
         if (!model) {
             LOG_WARN("Cannot add splat node '{}': model is null", name);
@@ -365,7 +365,7 @@ namespace lfs::core {
         return insertNode(std::move(node), false, std::nullopt, inserted_uuid);
     }
 
-    NodeId Scene::addPointCloud(const std::string& name, std::shared_ptr<lfs::core::PointCloud> point_cloud,
+    NodeId Scene::addPointCloud(const std::string& name, std::shared_ptr<geosun::splat::core::PointCloud> point_cloud,
                                 const NodeId parent) {
         if (!point_cloud) {
             LOG_WARN("Cannot add point cloud node '{}': point cloud is null", name);
@@ -450,7 +450,7 @@ namespace lfs::core {
     }
 
     NodeId Scene::addCamera(const std::string& name, const NodeId parent,
-                            std::shared_ptr<lfs::core::Camera> camera) {
+                            std::shared_ptr<geosun::splat::core::Camera> camera) {
         assert(camera && "Camera object cannot be null");
         auto node = std::make_unique<SceneNode>();
         node->parent_id = parent;
@@ -610,7 +610,7 @@ namespace lfs::core {
                 cached.content_generation != generation ||
                 cached.deleted_version != deleted_version) {
                 cached.valid = false;
-                cached.has_bounds = lfs::core::compute_bounds(*node->model, cached.min, cached.max);
+                cached.has_bounds = geosun::splat::core::compute_bounds(*node->model, cached.min, cached.max);
                 cached.model = node->model.get();
                 cached.means = means;
                 cached.count = count;
@@ -742,15 +742,15 @@ namespace lfs::core {
         return nullptr;
     }
 
-    void Scene::setInitialPointCloud(std::shared_ptr<lfs::core::PointCloud> point_cloud) {
+    void Scene::setInitialPointCloud(std::shared_ptr<geosun::splat::core::PointCloud> point_cloud) {
         initial_point_cloud_ = std::move(point_cloud);
     }
 
-    void Scene::setSceneCenter(lfs::core::Tensor scene_center) {
+    void Scene::setSceneCenter(geosun::splat::core::Tensor scene_center) {
         scene_center_ = std::move(scene_center);
     }
 
-    std::shared_ptr<lfs::core::Camera> Scene::getCameraByUid(const int uid) {
+    std::shared_ptr<geosun::splat::core::Camera> Scene::getCameraByUid(const int uid) {
         for (const auto& node : nodes_) {
             if (node->type == NodeType::CAMERA && node->camera && node->camera->uid() == uid) {
                 return node->camera;
@@ -759,7 +759,7 @@ namespace lfs::core {
         return nullptr;
     }
 
-    std::shared_ptr<const lfs::core::Camera> Scene::getCameraByUid(const int uid) const {
+    std::shared_ptr<const geosun::splat::core::Camera> Scene::getCameraByUid(const int uid) const {
         for (const auto& node : nodes_) {
             if (node->type == NodeType::CAMERA && node->camera && node->camera->uid() == uid) {
                 return node->camera;
@@ -768,8 +768,8 @@ namespace lfs::core {
         return nullptr;
     }
 
-    std::vector<std::shared_ptr<lfs::core::Camera>> Scene::getAllCameras() const {
-        std::vector<std::shared_ptr<lfs::core::Camera>> cameras;
+    std::vector<std::shared_ptr<geosun::splat::core::Camera>> Scene::getAllCameras() const {
+        std::vector<std::shared_ptr<geosun::splat::core::Camera>> cameras;
         cameras.reserve(nodes_.size());
         for (const auto& node : nodes_) {
             if (node->type == NodeType::CAMERA && node->camera) {
@@ -779,8 +779,8 @@ namespace lfs::core {
         return cameras;
     }
 
-    std::vector<std::shared_ptr<lfs::core::Camera>> Scene::getActiveCameras() const {
-        std::vector<std::shared_ptr<lfs::core::Camera>> result;
+    std::vector<std::shared_ptr<geosun::splat::core::Camera>> Scene::getActiveCameras() const {
+        std::vector<std::shared_ptr<geosun::splat::core::Camera>> result;
         for (const auto& node : nodes_) {
             if (node->type == NodeType::CAMERA && node->camera && node->training_enabled) {
                 result.push_back(node->camera);
@@ -882,7 +882,7 @@ namespace lfs::core {
         return training_model_uuid_.is_nil() ? NULL_NODE : getNodeIdByUuid(training_model_uuid_);
     }
 
-    void Scene::setTrainingModel(std::unique_ptr<lfs::core::SplatData> splat_data, const std::string& name) {
+    void Scene::setTrainingModel(std::unique_ptr<geosun::splat::core::SplatData> splat_data, const std::string& name) {
         if (const NodeId existing_id = getNodeIdByName(name); existing_id != NULL_NODE) {
             const auto* existing = getNodeById(existing_id);
             if (!existing || existing->type != NodeType::SPLAT) {
@@ -909,12 +909,12 @@ namespace lfs::core {
         }
     }
 
-    lfs::core::SplatData* Scene::getTrainingModel() {
+    geosun::splat::core::SplatData* Scene::getTrainingModel() {
         SceneNode* node = getNodeByUuid(training_model_uuid_);
         return node ? node->model.get() : nullptr;
     }
 
-    const lfs::core::SplatData* Scene::getTrainingModel() const {
+    const geosun::splat::core::SplatData* Scene::getTrainingModel() const {
         const auto* node = getNodeByUuid(training_model_uuid_);
         return node ? node->model.get() : nullptr;
     }
@@ -928,8 +928,8 @@ namespace lfs::core {
         return count - std::min(count, node->model->deleted_count());
     }
 
-    std::unique_ptr<lfs::core::SplatData> Scene::mergeSplatsWithTransforms(
-        const std::vector<std::pair<const lfs::core::SplatData*, glm::mat4>>& splats,
+    std::unique_ptr<geosun::splat::core::SplatData> Scene::mergeSplatsWithTransforms(
+        const std::vector<std::pair<const geosun::splat::core::SplatData*, glm::mat4>>& splats,
         const MergeStorageMode storage_mode,
         const int sh_degree_limit) {
         if (splats.empty()) {
@@ -946,16 +946,16 @@ namespace lfs::core {
                                     splats.size() == 1 && splats.front().second == glm::mat4{1.0f} &&
                                     !splats.front().first->has_deleted_mask();
         if (!keeps_lod_tree && std::any_of(splats.begin(), splats.end(), has_lod_tree)) {
-            std::vector<lfs::core::SplatData> leaves;
+            std::vector<geosun::splat::core::SplatData> leaves;
             leaves.reserve(splats.size());
-            std::vector<std::pair<const lfs::core::SplatData*, glm::mat4>> flat_splats;
+            std::vector<std::pair<const geosun::splat::core::SplatData*, glm::mat4>> flat_splats;
             flat_splats.reserve(splats.size());
             for (const auto& entry : splats) {
                 if (!has_lod_tree(entry)) {
                     flat_splats.push_back(entry);
                     continue;
                 }
-                auto extracted = lfs::core::extract_lod_leaves(*entry.first);
+                auto extracted = geosun::splat::core::extract_lod_leaves(*entry.first);
                 if (!extracted) {
                     LOG_ERROR("Cannot merge an LOD model: {}", extracted.error().detail());
                     return nullptr;
@@ -973,11 +973,11 @@ namespace lfs::core {
             return mergeSplatsWithTransforms(flat_splats, flat_mode, sh_degree_limit);
         }
 
-        const auto storage_degree = [sh_degree_limit](const lfs::core::SplatData& model) {
+        const auto storage_degree = [sh_degree_limit](const geosun::splat::core::SplatData& model) {
             return sh_degree_limit < 0 ? model.get_max_sh_degree()
                                        : std::min({sh_degree_limit, model.get_active_sh_degree(), model.get_max_sh_degree()});
         };
-        const auto limit_degree = [sh_degree_limit, &storage_degree](std::unique_ptr<lfs::core::SplatData> result) {
+        const auto limit_degree = [sh_degree_limit, &storage_degree](std::unique_ptr<geosun::splat::core::SplatData> result) {
             if (result && sh_degree_limit >= 0) {
                 const int effective = storage_degree(*result);
                 if (result->get_max_sh_degree() > effective)
@@ -998,31 +998,31 @@ namespace lfs::core {
             splats.begin(), splats.end(),
             [](const auto& entry) { return entry.second == IDENTITY; });
 
-        const auto shN_requires_float_materialize = [](const lfs::core::SplatData& src) {
+        const auto shN_requires_float_materialize = [](const geosun::splat::core::SplatData& src) {
             return src.shN_raw().is_valid() && src.shN_raw().numel() > 0 &&
-                   (src.shN_raw().dtype() != lfs::core::DataType::Float32 ||
+                   (src.shN_raw().dtype() != geosun::splat::core::DataType::Float32 ||
                     src.shN_value_quantized() || src.shN_ieee_f16());
         };
 
-        const auto clone_filtered_swizzled = [&](const lfs::core::SplatData& src)
-            -> std::unique_ptr<lfs::core::SplatData> {
+        const auto clone_filtered_swizzled = [&](const geosun::splat::core::SplatData& src)
+            -> std::unique_ptr<geosun::splat::core::SplatData> {
             if (!src.has_deleted_mask()) {
                 const int active_sh = src.get_active_sh_degree();
-                auto result = std::make_unique<lfs::core::SplatData>(
+                auto result = std::make_unique<geosun::splat::core::SplatData>(
                     src.get_max_sh_degree(),
                     src.means_raw().clone(),
                     src.sh0_raw().clone(),
-                    src.shN_raw().is_valid() ? src.shN_raw().clone() : lfs::core::Tensor{},
+                    src.shN_raw().is_valid() ? src.shN_raw().clone() : geosun::splat::core::Tensor{},
                     src.scaling_raw().clone(),
                     src.rotation_raw().clone(),
                     src.opacity_raw().clone(),
                     src.get_scene_scale(),
-                    lfs::core::SplatData::ShNLayout::Swizzled);
+                    geosun::splat::core::SplatData::ShNLayout::Swizzled);
                 result->set_active_sh_degree(
                     active_sh,
                     (src.shN_value_quantized() && src.shN_value_bounds().is_valid())
                         ? src.shN_value_bounds().clone()
-                        : lfs::core::Tensor{});
+                        : geosun::splat::core::Tensor{});
                 if (src.has_spherical_beta()) {
                     result->set_sb_params(src.sb_params_raw().clone(), src.get_sb_lobes());
                 }
@@ -1044,10 +1044,10 @@ namespace lfs::core {
                 if (kept_indices.ndim() == 2) {
                     kept_indices = kept_indices.squeeze(1);
                 }
-                kept_indices = kept_indices.to(lfs::core::DataType::Int32)
-                                   .to(lfs::core::Device::CPU);
+                kept_indices = kept_indices.to(geosun::splat::core::DataType::Int32)
+                                   .to(geosun::splat::core::Device::CPU);
                 auto shN_canon = src.shN_canonical_cpu_rows(kept_indices);
-                auto result = std::make_unique<lfs::core::SplatData>(
+                auto result = std::make_unique<geosun::splat::core::SplatData>(
                     src.get_max_sh_degree(),
                     src.means_raw().index_select(0, keep_mask).contiguous(),
                     src.sh0_raw().index_select(0, keep_mask).contiguous(),
@@ -1056,7 +1056,7 @@ namespace lfs::core {
                     src.rotation_raw().index_select(0, keep_mask).contiguous(),
                     src.opacity_raw().index_select(0, keep_mask).contiguous(),
                     src.get_scene_scale(),
-                    lfs::core::SplatData::ShNLayout::Canonical);
+                    geosun::splat::core::SplatData::ShNLayout::Canonical);
                 result->set_active_sh_degree(active_sh);
                 if (src.has_spherical_beta()) {
                     result->set_sb_params(
@@ -1066,18 +1066,18 @@ namespace lfs::core {
                 return limit_degree(std::move(result));
             }
 
-            lfs::core::Tensor shN;
+            geosun::splat::core::Tensor shN;
             if (layout_rest > 0 && src.shN_raw().is_valid() && src.shN_raw().numel() > 0) {
                 auto kept_indices = keep_mask.nonzero();
                 if (kept_indices.ndim() == 2) {
                     kept_indices = kept_indices.squeeze(1);
                 }
-                kept_indices = kept_indices.to(lfs::core::DataType::Int32);
-                shN = lfs::core::Tensor::zeros_direct(
-                    lfs::core::TensorShape({lfs::core::sh_swizzled_float_count(visible, layout_rest)}),
-                    lfs::core::sh_swizzled_float_count(visible, layout_rest),
-                    lfs::core::Device::CUDA);
-                lfs::core::shN_swizzled_gather_self(
+                kept_indices = kept_indices.to(geosun::splat::core::DataType::Int32);
+                shN = geosun::splat::core::Tensor::zeros_direct(
+                    geosun::splat::core::TensorShape({geosun::splat::core::sh_swizzled_float_count(visible, layout_rest)}),
+                    geosun::splat::core::sh_swizzled_float_count(visible, layout_rest),
+                    geosun::splat::core::Device::CUDA);
+                geosun::splat::core::shN_swizzled_gather_self(
                     src.shN_raw().ptr<float>(),
                     shN.ptr<float>(),
                     kept_indices.ptr<int>(),
@@ -1087,7 +1087,7 @@ namespace lfs::core {
                     shN.stream());
             }
 
-            auto result = std::make_unique<lfs::core::SplatData>(
+            auto result = std::make_unique<geosun::splat::core::SplatData>(
                 src.get_max_sh_degree(),
                 src.means_raw().index_select(0, keep_mask).contiguous(),
                 src.sh0_raw().index_select(0, keep_mask).contiguous(),
@@ -1096,7 +1096,7 @@ namespace lfs::core {
                 src.rotation_raw().index_select(0, keep_mask).contiguous(),
                 src.opacity_raw().index_select(0, keep_mask).contiguous(),
                 src.get_scene_scale(),
-                lfs::core::SplatData::ShNLayout::Swizzled);
+                geosun::splat::core::SplatData::ShNLayout::Swizzled);
             result->set_active_sh_degree(active_sh);
             if (src.has_spherical_beta()) {
                 result->set_sb_params(
@@ -1106,10 +1106,10 @@ namespace lfs::core {
             return limit_degree(std::move(result));
         };
 
-        const auto ensure_float_swizzled_shN = [&](lfs::core::SplatData& piece) {
+        const auto ensure_float_swizzled_shN = [&](geosun::splat::core::SplatData& piece) {
             if (!shN_requires_float_materialize(piece))
                 return;
-            lfs::core::Tensor canonical = piece.shN_canonical();
+            geosun::splat::core::Tensor canonical = piece.shN_canonical();
             piece.shN_set_from_canonical(canonical, piece.means().capacity());
         };
 
@@ -1119,24 +1119,24 @@ namespace lfs::core {
 
                 if (storage_mode == MergeStorageMode::BorrowSingleIdentity && !src->has_deleted_mask()) {
                     const int active_sh = src->get_active_sh_degree();
-                    auto result = std::make_unique<lfs::core::SplatData>(
+                    auto result = std::make_unique<geosun::splat::core::SplatData>(
                         src->get_max_sh_degree(),
                         src->means_raw(),
                         src->sh0_raw(),
-                        src->shN_raw().is_valid() ? src->shN_raw() : lfs::core::Tensor{},
+                        src->shN_raw().is_valid() ? src->shN_raw() : geosun::splat::core::Tensor{},
                         src->scaling_raw(),
                         src->rotation_raw(),
                         src->opacity_raw(),
                         src->get_scene_scale(),
-                        lfs::core::SplatData::ShNLayout::Swizzled);
+                        geosun::splat::core::SplatData::ShNLayout::Swizzled);
                     result->set_active_sh_degree(
                         active_sh,
                         (src->shN_value_quantized() && src->shN_value_bounds().is_valid())
                             ? src->shN_value_bounds()
-                            : lfs::core::Tensor{});
+                            : geosun::splat::core::Tensor{});
                     if (src->lod_tree) {
                         result->lod_tree =
-                            std::make_unique<lfs::core::SplatLodTree>(
+                            std::make_unique<geosun::splat::core::SplatLodTree>(
                                 *src->lod_tree);
                     }
                     if (src->has_spherical_beta()) {
@@ -1176,24 +1176,24 @@ namespace lfs::core {
             }
 
             const auto dst_layout_rest = sh_rest_coefficients_for_degree(max_storage_sh);
-            lfs::core::Tensor means = lfs::core::Tensor::empty({total_visible, 3}, device);
-            lfs::core::Tensor sh0 = lfs::core::Tensor::empty({total_visible, 1, 3}, device);
-            lfs::core::Tensor scaling = lfs::core::Tensor::empty({total_visible, 3}, device);
-            lfs::core::Tensor rotation = lfs::core::Tensor::empty({total_visible, 4}, device);
-            lfs::core::Tensor opacity = lfs::core::Tensor::empty({total_visible, 1}, device);
-            lfs::core::Tensor shN = has_shN
-                                        ? lfs::core::Tensor::zeros_direct(
-                                              lfs::core::TensorShape({lfs::core::sh_swizzled_float_count(total_visible, dst_layout_rest)}),
-                                              lfs::core::sh_swizzled_float_count(total_visible, dst_layout_rest),
-                                              lfs::core::Device::CUDA)
-                                        : lfs::core::Tensor{};
-            lfs::core::Tensor merged_sb_identity;
+            geosun::splat::core::Tensor means = geosun::splat::core::Tensor::empty({total_visible, 3}, device);
+            geosun::splat::core::Tensor sh0 = geosun::splat::core::Tensor::empty({total_visible, 1, 3}, device);
+            geosun::splat::core::Tensor scaling = geosun::splat::core::Tensor::empty({total_visible, 3}, device);
+            geosun::splat::core::Tensor rotation = geosun::splat::core::Tensor::empty({total_visible, 4}, device);
+            geosun::splat::core::Tensor opacity = geosun::splat::core::Tensor::empty({total_visible, 1}, device);
+            geosun::splat::core::Tensor shN = has_shN
+                                        ? geosun::splat::core::Tensor::zeros_direct(
+                                              geosun::splat::core::TensorShape({geosun::splat::core::sh_swizzled_float_count(total_visible, dst_layout_rest)}),
+                                              geosun::splat::core::sh_swizzled_float_count(total_visible, dst_layout_rest),
+                                              geosun::splat::core::Device::CUDA)
+                                        : geosun::splat::core::Tensor{};
+            geosun::splat::core::Tensor merged_sb_identity;
             if (max_sb_lobes > 0) {
-                merged_sb_identity = lfs::core::Tensor::zeros(
-                    {total_visible, static_cast<size_t>(max_sb_lobes * lfs::core::SplatData::SB_PARAMS_PER_LOBE)},
+                merged_sb_identity = geosun::splat::core::Tensor::zeros(
+                    {total_visible, static_cast<size_t>(max_sb_lobes * geosun::splat::core::SplatData::SB_PARAMS_PER_LOBE)},
                     device);
                 for (int l = 0; l < max_sb_lobes; ++l) {
-                    const size_t base = static_cast<size_t>(l * lfs::core::SplatData::SB_PARAMS_PER_LOBE);
+                    const size_t base = static_cast<size_t>(l * geosun::splat::core::SplatData::SB_PARAMS_PER_LOBE);
                     merged_sb_identity.slice(1, base, base + 3).fill_(-10.0f);
                 }
             }
@@ -1216,7 +1216,7 @@ namespace lfs::core {
                 const auto src_layout_rest = static_cast<std::uint32_t>(piece->max_sh_coeffs_rest());
                 if (shN.is_valid() && src_layout_rest > 0 && piece->shN_raw().is_valid() &&
                     piece->shN_raw().numel() > 0) {
-                    lfs::core::shN_swizzled_copy_contiguous(
+                    geosun::splat::core::shN_swizzled_copy_contiguous(
                         piece->shN_raw().ptr<float>(),
                         shN.ptr<float>(),
                         visible,
@@ -1227,7 +1227,7 @@ namespace lfs::core {
                 }
                 if (merged_sb_identity.is_valid() && piece->has_spherical_beta()) {
                     const size_t src_cols = static_cast<size_t>(
-                        piece->get_sb_lobes() * lfs::core::SplatData::SB_PARAMS_PER_LOBE);
+                        piece->get_sb_lobes() * geosun::splat::core::SplatData::SB_PARAMS_PER_LOBE);
                     merged_sb_identity.slice(0, offset, offset + visible)
                         .slice(1, 0, src_cols)
                         .copy_from(piece->sb_params_raw());
@@ -1236,7 +1236,7 @@ namespace lfs::core {
                 offset += visible;
             }
 
-            auto result = std::make_unique<lfs::core::SplatData>(
+            auto result = std::make_unique<geosun::splat::core::SplatData>(
                 max_storage_sh,
                 std::move(means),
                 std::move(sh0),
@@ -1245,7 +1245,7 @@ namespace lfs::core {
                 std::move(rotation),
                 std::move(opacity),
                 total_scale / static_cast<float>(splats.size()),
-                lfs::core::SplatData::ShNLayout::Swizzled);
+                geosun::splat::core::SplatData::ShNLayout::Swizzled);
             result->set_active_sh_degree(max_active_sh_identity);
             if (max_sb_lobes > 0 && merged_sb_identity.is_valid()) {
                 result->set_sb_params(std::move(merged_sb_identity), max_sb_lobes);
@@ -1254,8 +1254,8 @@ namespace lfs::core {
         }
 
         const int shN_coeffs = static_cast<int>(sh_rest_coefficients_for_degree(max_sh));
-        std::vector<lfs::core::Tensor> means_list, sh0_list, shN_list, scaling_list, rotation_list, opacity_list;
-        std::vector<lfs::core::Tensor> sb_list;
+        std::vector<geosun::splat::core::Tensor> means_list, sh0_list, shN_list, scaling_list, rotation_list, opacity_list;
+        std::vector<geosun::splat::core::Tensor> sb_list;
         std::vector<size_t> piece_sizes;
         means_list.reserve(splats.size());
         sh0_list.reserve(splats.size());
@@ -1285,7 +1285,7 @@ namespace lfs::core {
             }
 
             try {
-                lfs::core::transform(*transformed, world_transform);
+                geosun::splat::core::transform(*transformed, world_transform);
             } catch (const std::exception& e) {
                 LOG_ERROR("Failed to transform splat data while merging scene nodes: {}", e.what());
                 return nullptr;
@@ -1311,7 +1311,7 @@ namespace lfs::core {
                 shN_layout_rests.push_back(static_cast<std::uint32_t>(transformed->max_sh_coeffs_rest()));
                 shN_list.push_back(transformed->shN_raw().is_valid()
                                        ? transformed->shN_raw().clone()
-                                       : lfs::core::Tensor{});
+                                       : geosun::splat::core::Tensor{});
             }
 
             total_count += static_cast<size_t>(transformed->size());
@@ -1322,19 +1322,19 @@ namespace lfs::core {
             return nullptr;
         }
 
-        lfs::core::Tensor merged_shN;
+        geosun::splat::core::Tensor merged_shN;
         if (shN_coeffs > 0) {
-            merged_shN = lfs::core::Tensor::zeros_direct(
-                lfs::core::TensorShape({lfs::core::sh_swizzled_float_count(total_count, shN_coeffs)}),
-                lfs::core::sh_swizzled_float_count(total_count, shN_coeffs),
-                lfs::core::Device::CUDA);
+            merged_shN = geosun::splat::core::Tensor::zeros_direct(
+                geosun::splat::core::TensorShape({geosun::splat::core::sh_swizzled_float_count(total_count, shN_coeffs)}),
+                geosun::splat::core::sh_swizzled_float_count(total_count, shN_coeffs),
+                geosun::splat::core::Device::CUDA);
 
             size_t offset = 0;
             for (size_t i = 0; i < shN_list.size(); ++i) {
                 const size_t count = shN_sizes[i];
                 const auto src_layout_rest = shN_layout_rests[i];
                 if (src_layout_rest > 0 && shN_list[i].is_valid() && shN_list[i].numel() > 0) {
-                    lfs::core::shN_swizzled_copy_contiguous(
+                    geosun::splat::core::shN_swizzled_copy_contiguous(
                         shN_list[i].ptr<float>(),
                         merged_shN.ptr<float>(),
                         count,
@@ -1347,23 +1347,23 @@ namespace lfs::core {
             }
         }
 
-        auto result = std::make_unique<lfs::core::SplatData>(
+        auto result = std::make_unique<geosun::splat::core::SplatData>(
             max_sh,
-            lfs::core::Tensor::cat(means_list, 0),
-            lfs::core::Tensor::cat(sh0_list, 0),
+            geosun::splat::core::Tensor::cat(means_list, 0),
+            geosun::splat::core::Tensor::cat(sh0_list, 0),
             std::move(merged_shN),
-            lfs::core::Tensor::cat(scaling_list, 0),
-            lfs::core::Tensor::cat(rotation_list, 0),
-            lfs::core::Tensor::cat(opacity_list, 0),
+            geosun::splat::core::Tensor::cat(scaling_list, 0),
+            geosun::splat::core::Tensor::cat(rotation_list, 0),
+            geosun::splat::core::Tensor::cat(opacity_list, 0),
             total_scale / static_cast<float>(splats.size()),
-            lfs::core::SplatData::ShNLayout::Swizzled);
+            geosun::splat::core::SplatData::ShNLayout::Swizzled);
         result->set_active_sh_degree(max_active_sh);
         if (max_sb_lobes > 0) {
-            lfs::core::Tensor merged_sb = lfs::core::Tensor::zeros(
-                {total_count, static_cast<size_t>(max_sb_lobes * lfs::core::SplatData::SB_PARAMS_PER_LOBE)},
+            geosun::splat::core::Tensor merged_sb = geosun::splat::core::Tensor::zeros(
+                {total_count, static_cast<size_t>(max_sb_lobes * geosun::splat::core::SplatData::SB_PARAMS_PER_LOBE)},
                 result->means_raw().device());
             for (int l = 0; l < max_sb_lobes; ++l) {
-                const size_t base = static_cast<size_t>(l * lfs::core::SplatData::SB_PARAMS_PER_LOBE);
+                const size_t base = static_cast<size_t>(l * geosun::splat::core::SplatData::SB_PARAMS_PER_LOBE);
                 merged_sb.slice(1, base, base + 3).fill_(-10.0f);
             }
             size_t offset = 0;
@@ -1383,4 +1383,4 @@ namespace lfs::core {
         return limit_degree(std::move(result));
     }
 
-} // namespace lfs::core
+} // namespace geosun::splat::core

@@ -9,7 +9,7 @@
 #include <array>
 #include <cuda_runtime.h>
 
-namespace lfs::training {
+namespace geosun::splat::training {
 
     struct MeshMaskCamera {
         std::array<float, 12> world_to_camera{
@@ -26,12 +26,12 @@ namespace lfs::training {
 
     // Pixels within `radius` of each projected point, closed by `close` pixels so gaps between
     // neighbouring points fill in. `distortion` projects through the source lens for distorted evaluation.
-    [[nodiscard]] lfs::core::Tensor splat_point_coverage(
-        const lfs::core::Tensor& means,
+    [[nodiscard]] geosun::splat::core::Tensor splat_point_coverage(
+        const geosun::splat::core::Tensor& means,
         const MeshMaskCamera& camera,
         int radius,
         int close,
-        const lfs::core::UndistortParams* distortion = nullptr,
+        const geosun::splat::core::UndistortParams* distortion = nullptr,
         cudaStream_t stream = nullptr);
 
-} // namespace lfs::training
+} // namespace geosun::splat::training

@@ -12,7 +12,7 @@
 #include <thrust/sort.h>
 #include <thrust/transform_reduce.h>
 
-namespace lfs::io {
+namespace geosun::splat::io {
 
     namespace {
 
@@ -83,8 +83,8 @@ namespace lfs::io {
         };
 
         bool validate_positions(const Tensor& positions, const char* op_name) {
-            using lfs::core::DataType;
-            using lfs::core::Device;
+            using geosun::splat::core::DataType;
+            using geosun::splat::core::Device;
 
             if (!positions.is_valid()) {
                 LOG_ERROR("%s: Invalid input tensor", op_name);
@@ -144,8 +144,8 @@ namespace lfs::io {
     } // anonymous namespace
 
     Tensor morton_sort_indices_for_positions(const Tensor& positions, Tensor* sorted_keys) {
-        using lfs::core::DataType;
-        using lfs::core::Device;
+        using geosun::splat::core::DataType;
+        using geosun::splat::core::Device;
 
         if (!validate_positions(positions, "morton_sort_indices_for_positions")) {
             return Tensor();
@@ -194,4 +194,4 @@ namespace lfs::io {
         return indices;
     }
 
-} // namespace lfs::io
+} // namespace geosun::splat::io

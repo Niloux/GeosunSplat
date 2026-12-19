@@ -9,7 +9,7 @@
 #include <stdexcept>
 #include <type_traits>
 
-namespace lfs::io {
+namespace geosun::splat::io {
     namespace {
         constexpr int max_radius = 30;
         constexpr int row_width = 128, row_lines = 2;
@@ -172,17 +172,17 @@ namespace lfs::io {
         }
 
         template <typename T>
-        void launch(const lfs::core::Tensor& image, lfs::core::Tensor& output, const lfs::core::SharpenParams& params,
+        void launch(const geosun::splat::core::Tensor& image, geosun::splat::core::Tensor& output, const geosun::splat::core::SharpenParams& params,
                     const bool quantize_u16, const cudaStream_t stream) {
             const int height = static_cast<int>(image.shape()[1]);
             const int width = static_cast<int>(image.shape()[2]);
             const size_t plane = static_cast<size_t>(width) * height;
             const auto* source = static_cast<const T*>(image.data_ptr());
             auto* target = static_cast<T*>(output.data_ptr());
-            if (params.kernel == lfs::core::SharpenKernel::Usm) {
+            if (params.kernel == geosun::splat::core::SharpenKernel::Usm) {
                 const auto weights = gaussian_weights(params.radius);
-                auto blurred = lfs::core::Tensor::empty({static_cast<size_t>(height), static_cast<size_t>(width)},
-                                                        lfs::core::Device::CUDA, lfs::core::DataType::Float32);
+                auto blurred = geosun::splat::core::Tensor::empty({static_cast<size_t>(height), static_cast<size_t>(width)},
+                                                        geosun::splat::core::Device::CUDA, geosun::splat::core::DataType::Float32);
                 usm_blur_rows<T><<<dim3((width + row_width - 1) / row_width, (height + row_lines - 1) / row_lines),
                                    dim3(row_width, row_lines), 0, stream>>>(source, blurred.ptr<float>(), width,
                                                                             height, plane, weights);
@@ -195,16 +195,16 @@ namespace lfs::io {
             } else {
                 laplacian_sharpen<T><<<dim3((width + lap_x - 1) / lap_x, (height + lap_y - 1) / lap_y),
                                        dim3(lap_x, lap_y), 0, stream>>>(
-                    source, target, width, height, plane, params.kernel == lfs::core::SharpenKernel::Laplacian8,
+                    source, target, width, height, plane, params.kernel == geosun::splat::core::SharpenKernel::Laplacian8,
                     params.amount, params.threshold, quantize_u16);
                 LFS_CUDA_CHECK_MSG(cudaGetLastError(), "sharpen image");
             }
         }
     } // namespace
 
-    lfs::core::Tensor sharpen_image(const lfs::core::Tensor& image, const lfs::core::SharpenParams& params,
+    geosun::splat::core::Tensor sharpen_image(const geosun::splat::core::Tensor& image, const geosun::splat::core::SharpenParams& params,
                                     const bool quantize_u16, const cudaStream_t stream) {
-        using namespace lfs::core;
+        using namespace geosun::splat::core;
         if (image.ndim() != 3 || image.shape()[0] != 3 || image.device() != Device::CUDA ||
             (image.dtype() != DataType::UInt8 && image.dtype() != DataType::Float32))
             throw std::invalid_argument("Image sharpening needs a [3,H,W] UInt8 or Float32 CUDA image");
@@ -220,4 +220,4 @@ namespace lfs::io {
             launch<float>(source, output, params, quantize_u16, stream);
         return output;
     }
-} // namespace lfs::io
+} // namespace geosun::splat::io

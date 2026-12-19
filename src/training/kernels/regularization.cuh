@@ -5,7 +5,7 @@
 #pragma once
 #include <cuda_runtime.h>
 
-namespace lfs::training::kernels {
+namespace geosun::splat::training::kernels {
 
     /**
      * @brief Fused scale regularization: loss = weight * mean(exp(scaling_raw))
@@ -51,4 +51,4 @@ namespace lfs::training::kernels {
         float weight,
         cudaStream_t stream = nullptr);
 
-} // namespace lfs::training::kernels
+} // namespace geosun::splat::training::kernels

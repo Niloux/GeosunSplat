@@ -10,7 +10,7 @@
 #include <optional>
 #include <string_view>
 
-namespace lfs::core {
+namespace geosun::splat::core {
 
     /**
      * Configure process-wide log destination overrides resolved from CLI options.
@@ -50,4 +50,4 @@ namespace lfs::core {
     write_text_file_atomically(const std::filesystem::path& destination,
                                std::string_view contents) noexcept;
 
-} // namespace lfs::core
+} // namespace geosun::splat::core

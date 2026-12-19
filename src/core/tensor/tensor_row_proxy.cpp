@@ -9,7 +9,7 @@
 #include <string_view>
 #include <vector>
 
-namespace lfs::core {
+namespace geosun::splat::core {
     namespace {
         void cuda_copy_async_sync(void* dst, const void* src, size_t bytes, cudaMemcpyKind kind,
                                   cudaStream_t stream, const char* context) {
@@ -413,4 +413,4 @@ namespace lfs::core {
         return Tensor(*this).square();
     }
 
-} // namespace lfs::core
+} // namespace geosun::splat::core

@@ -75,16 +75,16 @@ namespace gsplat_lfs {
             static constexpr size_t kTrimWindowCalls = 512;
             static constexpr size_t kTrimHysteresisBytes = 64u * 1024u * 1024u;
 
-            lfs::core::VmmDeviceBuffer cum_tiles;
+            geosun::splat::core::VmmDeviceBuffer cum_tiles;
             // Separate regions keep both addresses stable as the count grows.
-            std::optional<lfs::core::VmmDeviceBuffer> isect_ids_storage;
-            std::optional<lfs::core::VmmDeviceBuffer> isect_values_storage;
-            std::optional<lfs::core::VmmDeviceBuffer> sort_ids_storage;
-            std::optional<lfs::core::VmmDeviceBuffer> sort_values_storage;
+            std::optional<geosun::splat::core::VmmDeviceBuffer> isect_ids_storage;
+            std::optional<geosun::splat::core::VmmDeviceBuffer> isect_values_storage;
+            std::optional<geosun::splat::core::VmmDeviceBuffer> sort_ids_storage;
+            std::optional<geosun::splat::core::VmmDeviceBuffer> sort_values_storage;
             // Depth sort of the elements: keys, keys_alt, values, values_alt.
-            std::optional<lfs::core::VmmDeviceBuffer> depth_order_storage;
+            std::optional<geosun::splat::core::VmmDeviceBuffer> depth_order_storage;
             // Persistent LPT scheduling buffer (4 * n_tiles u32/i32).
-            std::optional<lfs::core::VmmDeviceBuffer> tile_order_storage;
+            std::optional<geosun::splat::core::VmmDeviceBuffer> tile_order_storage;
             size_t cum_tiles_capacity = 0;
             size_t isect_capacity = 0;
             size_t isect_ids_bytes_cap = 0;
@@ -165,7 +165,7 @@ namespace gsplat_lfs {
                 if (sort_values_storage) {
                     return sort_values_storage->granularity_bytes();
                 }
-                return lfs::core::VmmDeviceBuffer::kGranularityBytes;
+                return geosun::splat::core::VmmDeviceBuffer::kGranularityBytes;
             }
 
             [[nodiscard]] size_t pair_committed_bytes() const noexcept {
@@ -200,32 +200,32 @@ namespace gsplat_lfs {
                         granularity);
             }
 
-            static lfs::core::VmmDeviceBuffer create_vmm_buffer(
+            static geosun::splat::core::VmmDeviceBuffer create_vmm_buffer(
                 const size_t reservation_bytes, const char* label) {
-                auto result = lfs::core::VmmDeviceBuffer::create(reservation_bytes, label);
+                auto result = geosun::splat::core::VmmDeviceBuffer::create(reservation_bytes, label);
                 if (!result) {
-                    throw lfs::Exception(std::move(result).error());
+                    throw geosun::splat::Exception(std::move(result).error());
                 }
                 return std::move(*result);
             }
 
-            static void commit_vmm_buffer(lfs::core::VmmDeviceBuffer& buffer,
+            static void commit_vmm_buffer(geosun::splat::core::VmmDeviceBuffer& buffer,
                                           const size_t bytes) {
                 auto result = buffer.commit(bytes);
                 if (!result) {
-                    throw lfs::Exception(std::move(result).error());
+                    throw geosun::splat::Exception(std::move(result).error());
                 }
             }
 
-            static void decommit_vmm_buffer(lfs::core::VmmDeviceBuffer& buffer,
+            static void decommit_vmm_buffer(geosun::splat::core::VmmDeviceBuffer& buffer,
                                             const size_t bytes) {
                 auto result = buffer.decommit_tail(bytes);
                 if (!result) {
-                    throw lfs::Exception(std::move(result).error());
+                    throw geosun::splat::Exception(std::move(result).error());
                 }
             }
 
-            static bool exceeds_hysteresis(const lfs::core::VmmDeviceBuffer& buffer,
+            static bool exceeds_hysteresis(const geosun::splat::core::VmmDeviceBuffer& buffer,
                                            const size_t required_bytes) {
                 return buffer && buffer.committed_bytes() > required_bytes &&
                        buffer.committed_bytes() - required_bytes >= kTrimHysteresisBytes;
@@ -494,10 +494,10 @@ namespace gsplat_lfs {
                     sort_reuse_event_recorded = false;
                     const cudaError_t sync_status = cudaStreamSynchronize(stream);
                     if (sync_status != cudaSuccess) {
-                        lfs::core::ensure_cuda_success(
+                        geosun::splat::core::ensure_cuda_success(
                             sync_status, "cudaStreamSynchronize(gsplat sort-cache fallback)", {},
                             LFS_SOURCE_SITE_CURRENT(),
-                            lfs::core::CudaFailureDisposition::LogOnly);
+                            geosun::splat::core::CudaFailureDisposition::LogOnly);
                     }
                     LFS_ENSURE_CUDA_SUCCESS_MSG(
                         status, "cudaEventRecord(gsplat sort cache)",
@@ -539,10 +539,10 @@ namespace gsplat_lfs {
                 if (event) {
                     const cudaError_t status = cudaEventDestroy(event);
                     if (status != cudaSuccess) {
-                        lfs::core::ensure_cuda_success(
+                        geosun::splat::core::ensure_cuda_success(
                             status, "cudaEventDestroy(gsplat sort cache)", {},
                             LFS_SOURCE_SITE_CURRENT(),
-                            lfs::core::CudaFailureDisposition::LogOnlyNoLatch);
+                            geosun::splat::core::CudaFailureDisposition::LogOnlyNoLatch);
                     }
                 }
                 // Pinned n_isects slot + event stay for the TLS lifetime so a
@@ -628,10 +628,10 @@ namespace gsplat_lfs {
         int32_t* isect_offsets, TileRange tiles, const float* conics,
         const uint32_t* tile_sub_masks, const IntersectQueuedFn& before_count_wait,
         const IntersectArenaHooks* arena_hooks) {
-        auto bounds_failure = [](const std::string& message, lfs::ErrorCode code = lfs::ErrorCode::BoundsViolation) {
-            throw lfs::Exception(lfs::make_error(lfs::ErrorInit{
+        auto bounds_failure = [](const std::string& message, geosun::splat::ErrorCode code = geosun::splat::ErrorCode::BoundsViolation) {
+            throw geosun::splat::Exception(geosun::splat::make_error(geosun::splat::ErrorInit{
                 .code = code,
-                .domain = lfs::ErrorDomain::Rendering,
+                .domain = geosun::splat::ErrorDomain::Rendering,
                 .user_message = message,
                 .detection = LFS_SOURCE_SITE_CURRENT(),
             }));
@@ -689,8 +689,8 @@ namespace gsplat_lfs {
             }
             ++cache.call_count;
             cache.pair_budget = cache.raw_pair_budget;
-            if (const auto value = lfs::core::environment::value("GSPLAT_PAIR_BUDGET")) {
-                const auto requested = lfs::core::environment::unsigned_integer<size_t>(*value);
+            if (const auto value = geosun::splat::core::environment::value("GSPLAT_PAIR_BUDGET")) {
+                const auto requested = geosun::splat::core::environment::unsigned_integer<size_t>(*value);
                 if (requested && *requested > 0) {
                     cache.pair_budget = std::min(cache.pair_budget, *requested);
                 }
@@ -748,7 +748,7 @@ namespace gsplat_lfs {
                 n_isects += static_cast<int64_t>(h_row_counts[r]);
             }
             if (auto status = validate_intersection_count(n_isects); !status) {
-                throw lfs::Exception(std::move(status).error());
+                throw geosun::splat::Exception(std::move(status).error());
             }
             result.n_isects = n_isects;
 
@@ -1108,8 +1108,8 @@ namespace gsplat_lfs {
                 1, std::min<size_t>(INT32_MAX, (free_bytes + cache.pair_committed_bytes()) / 64));
         }
         cache.pair_budget = cache.raw_pair_budget;
-        if (const auto value = lfs::core::environment::value("LFS_GSPLAT_PAIR_BUDGET")) {
-            const auto requested = lfs::core::environment::unsigned_integer<size_t>(*value);
+        if (const auto value = geosun::splat::core::environment::value("LFS_GSPLAT_PAIR_BUDGET")) {
+            const auto requested = geosun::splat::core::environment::unsigned_integer<size_t>(*value);
             if (requested && *requested > 0) {
                 cache.pair_budget = std::min(cache.pair_budget, *requested);
             }
@@ -1180,7 +1180,7 @@ namespace gsplat_lfs {
             }
             const int64_t n = *cache.h_n_isects_pinned;
             if (auto status = validate_intersection_count(n); !status) {
-                throw lfs::Exception(std::move(status).error());
+                throw geosun::splat::Exception(std::move(status).error());
             }
             return n;
         };

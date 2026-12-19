@@ -5,7 +5,7 @@
 #include "core/path_utils.hpp"
 #include <stb_image.h>
 
-namespace lfs::core::stb_file {
+namespace geosun::splat::core::stb_file {
     // Keep the pipeline's FILE-based approach: stb's filename API has a fixed
     // 1024-unit Windows buffer even when the filename has an extended prefix.
     class StbFile {
@@ -42,4 +42,4 @@ namespace lfs::core::stb_file {
         const StbFile file(path);
         return file.get() && stbi_info_from_file(file.get(), w, h, channels);
     }
-} // namespace lfs::core::stb_file
+} // namespace geosun::splat::core::stb_file

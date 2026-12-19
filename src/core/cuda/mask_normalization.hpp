@@ -6,7 +6,7 @@
 #include "core/export.hpp"
 #include "core/tensor.hpp"
 
-namespace lfs::core::cuda {
+namespace geosun::splat::core::cuda {
     // Correctly rounded k/255, independent of CUDA fast-math. One conversion
     // pass on the input stream, preserving shape and without a float temporary.
     LFS_CORE_API Tensor normalize_mask_bytes(const Tensor& mask);
@@ -19,4 +19,4 @@ namespace lfs::core::cuda {
     LFS_CORE_API Tensor quantize_mask_to_byte_grid(Tensor& mask, bool keep_bytes = true);
     // Produce the same bytes without changing a source mask shared with a resize.
     LFS_CORE_API Tensor mask_values_to_byte_grid(const Tensor& mask);
-} // namespace lfs::core::cuda
+} // namespace geosun::splat::core::cuda

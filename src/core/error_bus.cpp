@@ -7,7 +7,7 @@
 
 #include <utility>
 
-namespace lfs {
+namespace geosun::splat {
 
     Subscription::Subscription(ErrorBus* bus, const std::uint64_t id) noexcept
         : bus_(bus),
@@ -121,4 +121,4 @@ namespace lfs {
         }
     }
 
-} // namespace lfs
+} // namespace geosun::splat

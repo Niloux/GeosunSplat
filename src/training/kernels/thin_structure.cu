@@ -13,7 +13,7 @@
 #include <nvtx3/nvToolsExt.h>
 #include <type_traits>
 
-namespace lfs::training::kernels {
+namespace geosun::splat::training::kernels {
     namespace {
         constexpr int BLOCK_SIZE = 256;
         constexpr int MAX_FILTER_RADIUS = 10;
@@ -198,11 +198,11 @@ namespace lfs::training::kernels {
                 minimum = fminf(minimum, luminance);
                 maximum = fmaxf(maximum, luminance);
             }
-            sum = lfs::core::warp_ops::block_reduce_sum(sum);
+            sum = geosun::splat::core::warp_ops::block_reduce_sum(sum);
             if constexpr (!std::is_void_v<MaskT>)
-                valid_count = lfs::core::warp_ops::block_reduce_sum(valid_count);
-            minimum = lfs::core::warp_ops::block_reduce_min(minimum);
-            maximum = lfs::core::warp_ops::block_reduce_max(maximum);
+                valid_count = geosun::splat::core::warp_ops::block_reduce_sum(valid_count);
+            minimum = geosun::splat::core::warp_ops::block_reduce_min(minimum);
+            maximum = geosun::splat::core::warp_ops::block_reduce_max(maximum);
             if (threadIdx.x == 0) {
                 partial[blockIdx.x] = sum;
                 partial[1024 + blockIdx.x] = minimum;
@@ -224,11 +224,11 @@ namespace lfs::training::kernels {
                 minimum = fminf(minimum, partial[1024 + i]);
                 maximum = fmaxf(maximum, partial[2048 + i]);
             }
-            sum = lfs::core::warp_ops::block_reduce_sum(sum);
+            sum = geosun::splat::core::warp_ops::block_reduce_sum(sum);
             if constexpr (Masked)
-                valid_count = lfs::core::warp_ops::block_reduce_sum(valid_count);
-            minimum = lfs::core::warp_ops::block_reduce_min(minimum);
-            maximum = lfs::core::warp_ops::block_reduce_max(maximum);
+                valid_count = geosun::splat::core::warp_ops::block_reduce_sum(valid_count);
+            minimum = geosun::splat::core::warp_ops::block_reduce_min(minimum);
+            maximum = geosun::splat::core::warp_ops::block_reduce_max(maximum);
             if (threadIdx.x == 0)
                 inv_mean = sum > 0.0f && maximum > minimum
                                ? (Masked ? valid_count : static_cast<float>(n)) / sum
@@ -267,9 +267,9 @@ namespace lfs::training::kernels {
         }
     } // namespace
 
-    float structure_base_denominator(const lfs::core::Tensor& base_weight, const int height, const int width,
+    float structure_base_denominator(const geosun::splat::core::Tensor& base_weight, const int height, const int width,
                                      const bool valid_padding) {
-        using namespace lfs::core;
+        using namespace geosun::splat::core;
         LFS_ASSERT(height > 0 && width > 0);
         float pixels;
         if (base_weight.is_valid()) {
@@ -301,10 +301,10 @@ namespace lfs::training::kernels {
             return std::min(aligned, padded_height);
         }
 
-        void ensure_reduction_buffer(lfs::core::Tensor& reduction, const bool masked) {
+        void ensure_reduction_buffer(geosun::splat::core::Tensor& reduction, const bool masked) {
             const size_t min_elems = masked ? 4096u : 3072u;
             if (!reduction.is_valid() || reduction.numel() < min_elems) {
-                reduction = lfs::core::Tensor::empty({min_elems}, lfs::core::Device::CUDA);
+                reduction = geosun::splat::core::Tensor::empty({min_elems}, geosun::splat::core::Device::CUDA);
             }
         }
     } // namespace
@@ -314,16 +314,16 @@ namespace lfs::training::kernels {
     }
 
     void RidgeWorkspace::ensure_size(const size_t band_rows, const size_t width, const bool masked) {
-        const lfs::core::TensorShape shape{3, band_rows + 2 * MAX_FILTER_RADIUS, width};
+        const geosun::splat::core::TensorShape shape{3, band_rows + 2 * MAX_FILTER_RADIUS, width};
         if (!horizontal.is_valid() || horizontal.shape() != shape)
-            horizontal = lfs::core::Tensor::empty(shape, lfs::core::Device::CUDA);
+            horizontal = geosun::splat::core::Tensor::empty(shape, geosun::splat::core::Device::CUDA);
         ensure_reduction_buffer(reduction, masked);
     }
 
-    void ridge_structure_map(const lfs::core::Tensor& image, lfs::core::Tensor& output,
-                             RidgeWorkspace& workspace, const lfs::core::Tensor& photometric_mask,
+    void ridge_structure_map(const geosun::splat::core::Tensor& image, geosun::splat::core::Tensor& output,
+                             RidgeWorkspace& workspace, const geosun::splat::core::Tensor& photometric_mask,
                              const MaskPhotoMode mask_mode) {
-        using namespace lfs::core;
+        using namespace geosun::splat::core;
         LFS_ASSERT(image.device() == Device::CUDA && image.ndim() == 3 && image.shape()[0] == 3);
         LFS_ASSERT(image.is_contiguous() && image.shape()[1] > 0 && image.shape()[2] > 0);
         LFS_ASSERT(image.dtype() == DataType::Float32 || image.dtype() == DataType::UInt8);
@@ -512,15 +512,15 @@ namespace lfs::training::kernels {
         nvtxRangePop();
     }
 
-    void ridge_structure_map(const lfs::core::Tensor& image, lfs::core::Tensor& output,
+    void ridge_structure_map(const geosun::splat::core::Tensor& image, geosun::splat::core::Tensor& output,
                              RidgeWorkspace& workspace) {
         ridge_structure_map(image, output, workspace, {}, MaskPhotoMode::BinaryGt0);
     }
 
-    void structure_photometric_weight(const lfs::core::Tensor& structure, const lfs::core::Tensor& base_weight,
-                                      lfs::core::Tensor& output, const float gain,
+    void structure_photometric_weight(const geosun::splat::core::Tensor& structure, const geosun::splat::core::Tensor& base_weight,
+                                      geosun::splat::core::Tensor& output, const float gain,
                                       const bool valid_padding) {
-        using namespace lfs::core;
+        using namespace geosun::splat::core;
         LFS_ASSERT(structure.device() == Device::CUDA && structure.ndim() == 2 &&
                    (structure.dtype() == DataType::Float32 || structure.dtype() == DataType::UInt8));
         LFS_ASSERT(std::isfinite(gain) && gain >= 0.0f && gain <= 4.0f);
@@ -561,8 +561,8 @@ namespace lfs::training::kernels {
         }
         LFS_CUDA_LAUNCH_CHECK(stream, "training.structure.weight");
     }
-    void structure_densification_weight(lfs::core::Tensor& error, const lfs::core::Tensor& structure, const float gain) {
-        using namespace lfs::core;
+    void structure_densification_weight(geosun::splat::core::Tensor& error, const geosun::splat::core::Tensor& structure, const float gain) {
+        using namespace geosun::splat::core;
         LFS_ASSERT(std::isfinite(gain) && gain >= 0.0f);
         if (gain == 0.0f)
             return;
@@ -584,4 +584,4 @@ namespace lfs::training::kernels {
         LFS_CUDA_LAUNCH_CHECK(stream, "training.structure.densification");
     }
 
-} // namespace lfs::training::kernels
+} // namespace geosun::splat::training::kernels

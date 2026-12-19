@@ -6,7 +6,7 @@
 #include "image_format_kernels.cuh"
 #include <cassert>
 
-namespace lfs::io::cuda {
+namespace geosun::splat::io::cuda {
 
     namespace {
         constexpr int BLOCK_SIZE = 256;
@@ -102,7 +102,7 @@ namespace lfs::io::cuda {
 
         const size_t out_idx = c * (H * W) + h * W + w;
         if constexpr (ExactAlpha) {
-            output[out_idx] = c == 3 ? lfs::core::cuda::normalize_mask_byte(input[idx])
+            output[out_idx] = c == 3 ? geosun::splat::core::cuda::normalize_mask_byte(input[idx])
                                      : static_cast<float>(input[idx]) * NORMALIZE_SCALE_U8;
         } else {
             output[out_idx] = static_cast<float>(input[idx]) * NORMALIZE_SCALE_U8;
@@ -140,7 +140,7 @@ namespace lfs::io::cuda {
 
         const size_t out_idx = c * (H * W) + h * W + w;
         if constexpr (ExactAlpha) {
-            output[out_idx] = c == 3 ? lfs::core::cuda::normalize_mask_u16_value(input[idx])
+            output[out_idx] = c == 3 ? geosun::splat::core::cuda::normalize_mask_u16_value(input[idx])
                                      : static_cast<float>(input[idx]) * NORMALIZE_SCALE_U16;
         } else {
             output[out_idx] = static_cast<float>(input[idx]) * NORMALIZE_SCALE_U16;
@@ -181,7 +181,7 @@ namespace lfs::io::cuda {
         if (idx >= total)
             return;
         if constexpr (ExactAlpha) {
-            output[idx] = idx % 4 == 3 ? lfs::core::cuda::normalize_mask_u16_value(input[idx])
+            output[idx] = idx % 4 == 3 ? geosun::splat::core::cuda::normalize_mask_u16_value(input[idx])
                                        : static_cast<float>(input[idx]) * NORMALIZE_SCALE_U16;
         } else {
             output[idx] = static_cast<float>(input[idx]) * NORMALIZE_SCALE_U16;
@@ -610,7 +610,7 @@ namespace lfs::io::cuda {
         const float r = static_cast<float>(input[src + 0]) * NORMALIZE_SCALE_U8;
         const float g = static_cast<float>(input[src + 1]) * NORMALIZE_SCALE_U8;
         const float b = static_cast<float>(input[src + 2]) * NORMALIZE_SCALE_U8;
-        const float a = lfs::core::cuda::normalize_mask_byte(input[src + 3]);
+        const float a = geosun::splat::core::cuda::normalize_mask_byte(input[src + 3]);
 
         rgb_output[idx] = r;
         rgb_output[total + idx] = g;
@@ -632,7 +632,7 @@ namespace lfs::io::cuda {
         rgb_output[idx] = input[src + 0];
         rgb_output[total + idx] = input[src + 1];
         rgb_output[2 * total + idx] = input[src + 2];
-        alpha_output[idx] = lfs::core::cuda::normalize_mask_byte(input[src + 3]);
+        alpha_output[idx] = geosun::splat::core::cuda::normalize_mask_byte(input[src + 3]);
     }
 
     void launch_uint8_rgba_split_to_float32_rgb_and_alpha(
@@ -710,7 +710,7 @@ namespace lfs::io::cuda {
         if (idx >= total)
             return;
 
-        data[idx] = lfs::core::cuda::mask_value_at_least(data[idx], threshold) ? 1.0f : 0.0f;
+        data[idx] = geosun::splat::core::cuda::mask_value_at_least(data[idx], threshold) ? 1.0f : 0.0f;
     }
 
     void launch_mask_threshold(
@@ -727,4 +727,4 @@ namespace lfs::io::cuda {
         LFS_CUDA_LAUNCH_CHECK(stream, "io.image.mask_threshold");
     }
 
-} // namespace lfs::io::cuda
+} // namespace geosun::splat::io::cuda

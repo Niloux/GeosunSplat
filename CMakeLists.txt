@@ -502,9 +502,9 @@ add_compile_definitions(
 # LIBRARY MODULES
 # =============================================================================
 add_subdirectory(src/diagnostics) # Shared diagnostics/profiling module
-add_subdirectory(src/core)        # Core module (lfs::core namespace)
-add_subdirectory(src/training)    # Training module (lfs::training namespace)
-add_subdirectory(src/io)          # I/O module (lfs::io namespace)
+add_subdirectory(src/core)        # Core module (geosun::splat::core namespace)
+add_subdirectory(src/training)    # Training module (geosun::splat::training namespace)
+add_subdirectory(src/io)          # I/O module (geosun::splat::io namespace)
 add_subdirectory(src/geometry)    # Geometry utilities
 
 if(TARGET gsplat_core)

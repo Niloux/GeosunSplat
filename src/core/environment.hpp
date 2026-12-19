@@ -11,7 +11,7 @@
 #include <string>
 #include <string_view>
 
-namespace lfs::core::environment {
+namespace geosun::splat::core::environment {
 
     [[nodiscard]] LFS_LOGGER_API std::optional<std::string> value(const char* name) noexcept;
 
@@ -69,4 +69,4 @@ namespace lfs::core::environment {
         return raw ? unsigned_integer<T>(*raw) : std::nullopt;
     }
 
-} // namespace lfs::core::environment
+} // namespace geosun::splat::core::environment

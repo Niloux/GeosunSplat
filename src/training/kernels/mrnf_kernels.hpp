@@ -8,7 +8,7 @@
 #include <cstdint>
 #include <utility>
 
-namespace lfs::training::mrnf_strategy {
+namespace geosun::splat::training::mrnf_strategy {
 
     struct MRNFBounds {
         float center[3];
@@ -443,4 +443,4 @@ namespace lfs::training::mrnf_strategy {
         const bool* free_mask = nullptr,
         const bool* frozen_mask = nullptr,
         size_t frozen_mask_size = 0);
-} // namespace lfs::training::mrnf_strategy
+} // namespace geosun::splat::training::mrnf_strategy

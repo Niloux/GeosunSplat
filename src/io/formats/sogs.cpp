@@ -49,13 +49,13 @@
 #include <webp/decode.h>
 #include <webp/encode.h>
 
-namespace lfs::io {
+namespace geosun::splat::io {
 
-    // Import types from lfs::core for convenience
-    using lfs::core::DataType;
-    using lfs::core::Device;
-    using lfs::core::SplatData;
-    using lfs::core::Tensor;
+    // Import types from geosun::splat::core for convenience
+    using geosun::splat::core::DataType;
+    using geosun::splat::core::Device;
+    using geosun::splat::core::SplatData;
+    using geosun::splat::core::Tensor;
 
     namespace {
 
@@ -624,7 +624,7 @@ namespace lfs::io {
                 "shN_labels.webp"};
             const size_t image_count = meta.shN.has_value() ? image_names.size() : 5;
             const bool debug_logging_enabled =
-                lfs::core::Logger::get().is_enabled(lfs::core::LogLevel::Debug);
+                geosun::splat::core::Logger::get().is_enabled(geosun::splat::core::LogLevel::Debug);
             std::array<std::optional<DecodedImage>, 7> decoded;
             std::array<std::string, 7> errors;
             std::array<double, 7> timings{};
@@ -976,7 +976,7 @@ namespace lfs::io {
             const std::filesystem::path& path,
             std::optional<std::vector<uint8_t>>* license_bytes) {
 
-            LOG_INFO("Reading SOG bundle: {}", lfs::core::path_to_utf8(path));
+            LOG_INFO("Reading SOG bundle: {}", geosun::splat::core::path_to_utf8(path));
 
             std::string metadata_json;
             EncodedImages encoded_images;
@@ -985,7 +985,7 @@ namespace lfs::io {
                 LOG_TIMER_DEBUG("SOG load: archive read");
 
                 std::error_code file_error;
-                const uintmax_t archive_size = lfs::core::native_fs::file_size(path, file_error);
+                const uintmax_t archive_size = geosun::splat::core::native_fs::file_size(path, file_error);
                 if (file_error) {
                     return std::unexpected(std::format(
                         "Failed to inspect SOG archive: {}", file_error.message()));
@@ -997,7 +997,7 @@ namespace lfs::io {
                 }
 
                 std::ifstream archive_file;
-                if (!lfs::core::open_file_for_read(path, std::ios::binary, archive_file)) {
+                if (!geosun::splat::core::open_file_for_read(path, std::ios::binary, archive_file)) {
                     return std::unexpected("Failed to open SOG archive");
                 }
                 auto archive_data = std::make_unique_for_overwrite<uint8_t[]>(
@@ -1248,18 +1248,18 @@ namespace lfs::io {
         std::optional<std::vector<uint8_t>>* license_bytes) {
         if (license_bytes) {
             std::vector<std::filesystem::path> candidates;
-            for (const auto& entry : lfs::core::native_fs::directory_iterator(path)) {
+            for (const auto& entry : geosun::splat::core::native_fs::directory_iterator(path)) {
                 if (is_sog_license_member(core::path_to_utf8(entry.path().filename())) &&
-                    lfs::core::native_fs::is_regular_file(lfs::core::native_fs::entry_symlink_status(path, entry)))
-                    candidates.push_back(lfs::core::native_fs::entry_path(path, entry.path()));
+                    geosun::splat::core::native_fs::is_regular_file(geosun::splat::core::native_fs::entry_symlink_status(path, entry)))
+                    candidates.push_back(geosun::splat::core::native_fs::entry_path(path, entry.path()));
             }
             std::sort(candidates.begin(), candidates.end());
             for (const auto& candidate : candidates) {
-                const auto size = lfs::core::native_fs::file_size(candidate);
+                const auto size = geosun::splat::core::native_fs::file_size(candidate);
                 if (size > 64 * 1024)
                     continue;
                 std::vector<uint8_t> bytes(static_cast<size_t>(size));
-                std::ifstream file(lfs::core::native_fs::native_path(candidate), std::ios::binary);
+                std::ifstream file(geosun::splat::core::native_fs::native_path(candidate), std::ios::binary);
                 if (size && !file.read(reinterpret_cast<char*>(bytes.data()),
                                        static_cast<std::streamsize>(size)))
                     return make_error(ErrorCode::READ_FAILURE, "Cannot read complete SOG license", candidate);
@@ -1270,12 +1270,12 @@ namespace lfs::io {
         auto ready = prepare_sog_entries([&](const std::string& name, size_t limit) -> Result<std::vector<uint8_t>> {
             const auto file_path = path / core::utf8_to_path(name);
             std::error_code ec;
-            const auto size = lfs::core::native_fs::file_size(file_path, ec);
+            const auto size = geosun::splat::core::native_fs::file_size(file_path, ec);
             if (ec)
                 return make_error(ErrorCode::READ_FAILURE, ec.message(), file_path);
             if (!size || size > limit)
                 return make_error(ErrorCode::CORRUPTED_DATA, "Invalid SOG entry size", file_path);
-            std::ifstream file(lfs::core::native_fs::native_path(file_path), std::ios::binary);
+            std::ifstream file(geosun::splat::core::native_fs::native_path(file_path), std::ios::binary);
             std::vector<uint8_t> bytes(static_cast<size_t>(size));
             if (!file.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(size)))
                 return make_error(ErrorCode::READ_FAILURE, "Cannot read complete SOG entry", file_path);
@@ -1292,9 +1292,9 @@ namespace lfs::io {
         try {
             if (license_bytes)
                 license_bytes->reset();
-            if (!lfs::core::native_fs::exists(path))
+            if (!geosun::splat::core::native_fs::exists(path))
                 return make_error(ErrorCode::PATH_NOT_FOUND, "SOG file/directory does not exist", path);
-            if (core::has_extension(path, ".sog") && !lfs::core::native_fs::is_directory(path)) {
+            if (core::has_extension(path, ".sog") && !geosun::splat::core::native_fs::is_directory(path)) {
                 auto result = read_sog_bundle(path, license_bytes);
                 if (!result)
                     return make_error(ErrorCode::DECODING_FAILED, result.error(), path);
@@ -1302,7 +1302,7 @@ namespace lfs::io {
             }
             if (path.filename() == "meta.json")
                 return read_sog_directory(path.parent_path(), license_bytes);
-            if (lfs::core::native_fs::is_directory(path))
+            if (geosun::splat::core::native_fs::is_directory(path))
                 return read_sog_directory(path, license_bytes);
             return make_error(ErrorCode::UNSUPPORTED_FORMAT, "Unknown SOG format", path);
         } catch (const std::bad_alloc&) {
@@ -1395,7 +1395,7 @@ namespace lfs::io {
                 // Use wide-character API on Windows for proper Unicode path handling
                 int result;
 #ifdef _WIN32
-                result = archive_write_open_filename_w(a_, lfs::core::native_fs::native_path(output_path_).c_str());
+                result = archive_write_open_filename_w(a_, geosun::splat::core::native_fs::native_path(output_path_).c_str());
 #else
                 result = archive_write_open_filename(a_, output_path_.c_str());
 #endif
@@ -1434,7 +1434,7 @@ namespace lfs::io {
                 if (result != ARCHIVE_OK) {
                     return make_error(ErrorCode::ARCHIVE_CREATION_FAILED,
                                       std::format("Failed to close SOG archive '{}': {}",
-                                                  lfs::core::path_to_utf8(output_path_),
+                                                  geosun::splat::core::path_to_utf8(output_path_),
                                                   archive_error_string(a_) ? archive_error_string(a_) : "unknown error"),
                                       output_path_);
                 }
@@ -1689,12 +1689,12 @@ namespace lfs::io {
         try {
             const auto export_started = std::chrono::steady_clock::now();
             const bool debug_logging_enabled =
-                lfs::core::Logger::get().is_enabled(lfs::core::LogLevel::Debug);
+                geosun::splat::core::Logger::get().is_enabled(geosun::splat::core::LogLevel::Debug);
             const auto milliseconds = [](const auto begin, const auto end) {
                 return std::chrono::duration<double, std::milli>(end - begin).count();
             };
 
-            LOG_INFO("SOG write: {}", lfs::core::path_to_utf8(options.output_path));
+            LOG_INFO("SOG write: {}", geosun::splat::core::path_to_utf8(options.output_path));
 
             const auto report_progress = [&](float progress, const std::string& stage) -> bool {
                 return !options.progress_callback || options.progress_callback(progress, stage);
@@ -1793,28 +1793,28 @@ namespace lfs::io {
                                       options.output_path);
                 }
 
-                if (shN_raw.ndim() == 1 && shN_raw.dtype() == lfs::core::DataType::Float32) {
+                if (shN_raw.ndim() == 1 && shN_raw.dtype() == geosun::splat::core::DataType::Float32) {
                     shN_float_swizzled = shN_raw;
-                } else if (shN_raw.dtype() == lfs::core::DataType::Float16 &&
+                } else if (shN_raw.dtype() == geosun::splat::core::DataType::Float16 &&
                            splat_data.shN_value_quantized() &&
                            splat_data.shN_value_bounds().is_valid() &&
                            splat_data.shN_value_bounds().numel() > 0) {
                     const size_t n = static_cast<size_t>(num_rows);
                     const uint32_t k = static_cast<uint32_t>(splat_data.max_sh_coeffs_rest());
-                    const size_t float_count = lfs::core::sh_swizzled_float_count(n, k);
+                    const size_t float_count = geosun::splat::core::sh_swizzled_float_count(n, k);
                     shN_float_swizzled = Tensor::empty(
-                        {float_count}, Device::CUDA, lfs::core::DataType::Float32);
+                        {float_count}, Device::CUDA, geosun::splat::core::DataType::Float32);
 
-                    const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
+                    const cudaStream_t stream = geosun::splat::core::getCurrentCUDAStream();
                     if (shN_float_swizzled.stream() != stream)
                         shN_float_swizzled.set_stream(stream);
-                    const auto q16 = lfs::core::resolve_q16_bind_ptrs(splat_data);
+                    const auto q16 = geosun::splat::core::resolve_q16_bind_ptrs(splat_data);
                     if (q16.codes == nullptr || q16.bounds == nullptr) {
                         return make_error(ErrorCode::INVALID_DATASET,
                                           "Invalid q16 SH codes or bounds for SOG export",
                                           options.output_path);
                     }
-                    lfs::core::sh_value_quant::decode_shN_u16_to_float4(
+                    geosun::splat::core::sh_value_quant::decode_shN_u16_to_float4(
                         reinterpret_cast<const std::uint16_t*>(q16.codes),
                         q16.bounds,
                         shN_float_swizzled.ptr<float>(),
@@ -1834,7 +1834,7 @@ namespace lfs::io {
                     // materialise canonical [N,K,3], then re-swizzle to float1D.
                     Tensor shN_canon = splat_data.shN_canonical();
                     if (!shN_canon.is_valid() || shN_canon.ndim() != 3 ||
-                        shN_canon.dtype() != lfs::core::DataType::Float32) {
+                        shN_canon.dtype() != geosun::splat::core::DataType::Float32) {
                         return make_error(ErrorCode::INVALID_DATASET,
                                           "Failed to materialise float SH for SOG export",
                                           options.output_path);
@@ -1844,13 +1844,13 @@ namespace lfs::io {
                     }
                     const size_t n = static_cast<size_t>(num_rows);
                     const uint32_t k = static_cast<uint32_t>(shN_canon.size(1));
-                    const size_t float_count = lfs::core::sh_swizzled_float_count(n, k);
-                    shN_float_swizzled = Tensor::zeros({float_count}, Device::CUDA, lfs::core::DataType::Float32);
+                    const size_t float_count = geosun::splat::core::sh_swizzled_float_count(n, k);
+                    shN_float_swizzled = Tensor::zeros({float_count}, Device::CUDA, geosun::splat::core::DataType::Float32);
                     // Written on its home stream, after its zero fill; the palette
                     // search waits for that stream before reading it.
                     const cudaStream_t stream =
-                        lfs::core::prepare_inputs_for_stream({&shN_canon}, shN_float_swizzled.stream());
-                    lfs::core::reorder_sh_to_swizzled(
+                        geosun::splat::core::prepare_inputs_for_stream({&shN_canon}, shN_float_swizzled.stream());
+                    geosun::splat::core::reorder_sh_to_swizzled(
                         shN_canon.ptr<float>(),
                         shN_float_swizzled.ptr<float>(),
                         n, k, k, stream);
@@ -1861,7 +1861,7 @@ namespace lfs::io {
                     [shN_float_swizzled, num_rows, sh_coeffs, palette_size,
                      fast = options.fast_webp, export_started]() mutable {
                         const auto started = std::chrono::steady_clock::now();
-                        auto [centroids, labels] = lfs::io::emeans_sh_swizzled(
+                        auto [centroids, labels] = geosun::splat::io::emeans_sh_swizzled(
                             shN_float_swizzled, static_cast<int>(num_rows), sh_coeffs,
                             palette_size);
                         if (fast) {
@@ -2508,11 +2508,11 @@ namespace lfs::io {
             }
             LOG_INFO("SOG export complete: {} splats", num_rows);
             return {};
-        } catch (const lfs::Exception& e) {
-            lfs::Error error = lfs::Error(e.error())
+        } catch (const geosun::splat::Exception& e) {
+            geosun::splat::Error error = geosun::splat::Error(e.error())
                                    .with_context("save SOG", LFS_SOURCE_SITE_CURRENT(),
-                                                 lfs::SmallFields{}.add("path", lfs::core::path_to_utf8(options.output_path)));
-            lfs::core::ErrorReporter::get().report(error, lfs::core::ReportChannel::OwnerLog);
+                                                 geosun::splat::SmallFields{}.add("path", geosun::splat::core::path_to_utf8(options.output_path)));
+            geosun::splat::core::ErrorReporter::get().report(error, geosun::splat::core::ReportChannel::OwnerLog);
             return std::unexpected(from_lfs_error(error));
         } catch (const std::exception& e) {
             return make_error(ErrorCode::ENCODING_FAILED,
@@ -2546,7 +2546,7 @@ namespace lfs::io {
         public:
             explicit DirectorySink(std::filesystem::path directory) : directory_(std::move(directory)) {}
             Result<void> add_file(const std::string& name, const void* bytes, size_t size) override {
-                std::ofstream file(lfs::core::native_fs::native_path(directory_ / name), std::ios::binary | std::ios::trunc);
+                std::ofstream file(geosun::splat::core::native_fs::native_path(directory_ / name), std::ios::binary | std::ios::trunc);
                 file.write(static_cast<const char*>(bytes), static_cast<std::streamsize>(size));
                 file.close();
                 if (!file)
@@ -2555,7 +2555,7 @@ namespace lfs::io {
             }
         };
         try {
-            lfs::core::native_fs::create_directories(options.output_path);
+            geosun::splat::core::native_fs::create_directories(options.output_path);
             DirectorySink sink(options.output_path);
             return encode_sog(data, options, sink);
         } catch (const std::exception& e) {
@@ -2563,4 +2563,4 @@ namespace lfs::io {
         }
     }
 
-} // namespace lfs::io
+} // namespace geosun::splat::io

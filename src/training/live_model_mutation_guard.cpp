@@ -9,7 +9,7 @@
 #include <format>
 #include <stdexcept>
 
-namespace lfs::training {
+namespace geosun::splat::training {
     namespace {
         thread_local int t_depth = 0;
         thread_local bool t_externally_held = false;
@@ -54,4 +54,4 @@ namespace lfs::training {
         --t_depth;
     }
 
-} // namespace lfs::training
+} // namespace geosun::splat::training

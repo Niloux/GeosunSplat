@@ -17,7 +17,7 @@
 #include <format>
 #include <string>
 
-namespace lfs::gui {
+namespace geosun::splat::gui {
 
     namespace {
 
@@ -34,11 +34,11 @@ namespace lfs::gui {
             }
             const std::string ext = (format_idx == 1) ? ".sog" : ".ply";
             std::filesystem::path updated = path;
-            const std::string cur_ext = to_lower_ascii(lfs::core::path_to_utf8(updated.extension()));
+            const std::string cur_ext = to_lower_ascii(geosun::splat::core::path_to_utf8(updated.extension()));
             if (cur_ext == ".ply" || cur_ext == ".sog") {
-                updated.replace_extension(lfs::core::utf8_to_path(ext));
+                updated.replace_extension(geosun::splat::core::utf8_to_path(ext));
             } else if (cur_ext.empty()) {
-                updated += lfs::core::utf8_to_path(ext);
+                updated += geosun::splat::core::utf8_to_path(ext);
             }
             return updated;
         }
@@ -57,7 +57,7 @@ namespace lfs::gui {
         }
 
         std::filesystem::path default_export_path(const GuiAppContext& ctx,
-                                                  const lfs::app::ModelSummary& ms,
+                                                  const geosun::splat::app::ModelSummary& ms,
                                                   const int format_idx) {
             const auto& params = ctx.session.params();
             std::filesystem::path dir;
@@ -74,19 +74,19 @@ namespace lfs::gui {
             if (!params.dataset.output_name.empty()) {
                 stem = params.dataset.output_stem();
             } else if (!ms.source_name.empty()) {
-                const auto src_path = lfs::core::utf8_to_path(ms.source_name);
-                const std::string src_stem = lfs::core::path_to_utf8(src_path.stem());
+                const auto src_path = geosun::splat::core::utf8_to_path(ms.source_name);
+                const std::string src_stem = geosun::splat::core::path_to_utf8(src_path.stem());
                 stem = src_stem.empty() ? ms.source_name : src_stem;
             } else {
                 stem = "splat";
             }
             stem = sanitize_filename_stem(std::move(stem));
             const std::string ext = (format_idx == 1) ? ".sog" : ".ply";
-            return dir / lfs::core::utf8_to_path(stem + ext);
+            return dir / geosun::splat::core::utf8_to_path(stem + ext);
         }
 
         void write_path_buf(char (&buf)[1024], const std::filesystem::path& p) {
-            const std::string utf8 = lfs::core::path_to_utf8(p);
+            const std::string utf8 = geosun::splat::core::path_to_utf8(p);
             std::snprintf(buf, sizeof(buf), "%s", utf8.c_str());
         }
 
@@ -141,7 +141,7 @@ namespace lfs::gui {
             const int prev_fmt = st.format_idx;
             if (theme::segmentedToggle2("##ExportFmt", "PLY (.ply)", "SOG (.sog)", &st.format_idx) &&
                 st.format_idx != prev_fmt) {
-                const auto cur_path = lfs::core::utf8_to_path(st.path_buf);
+                const auto cur_path = geosun::splat::core::utf8_to_path(st.path_buf);
                 if (!cur_path.empty()) {
                     write_path_buf(st.path_buf, replace_export_extension(cur_path, st.format_idx));
                 }
@@ -225,11 +225,11 @@ namespace lfs::gui {
             }
             ImGui::SameLine();
             if (ImGui::Button("浏览", ImVec2(browse_w, 0.0f))) {
-                const auto cur = lfs::core::utf8_to_path(st.path_buf);
+                const auto cur = geosun::splat::core::utf8_to_path(st.path_buf);
                 const std::string cur_name = cur.filename().empty()
                                                  ? (is_sog ? "splat.sog" : "splat.ply")
-                                                 : lfs::core::path_to_utf8(cur.filename());
-                const std::wstring w_name = lfs::core::utf8_to_wstring(cur_name);
+                                                 : geosun::splat::core::path_to_utf8(cur.filename());
+                const std::wstring w_name = geosun::splat::core::utf8_to_wstring(cur_name);
                 std::filesystem::path picked;
                 if (is_sog) {
                     picked = D3D11Host::pickSaveFile(
@@ -256,7 +256,7 @@ namespace lfs::gui {
         ImGui::Separator();
         ImGui::Spacing();
 
-        const bool is_training = (ctx.stats.state == lfs::app::SessionState::Training);
+        const bool is_training = (ctx.stats.state == geosun::splat::app::SessionState::Training);
         if (is_training) {
             ImGui::TextDisabled("训练进行中，请先暂停或停止训练后再导出");
             ImGui::Spacing();
@@ -274,7 +274,7 @@ namespace lfs::gui {
         ImGui::BeginDisabled(!can_export);
         theme::pushPrimaryButtonColors();
         if (ImGui::Button("开始导出", ImVec2(btn_w, 0.0f))) {
-            std::filesystem::path out_path = lfs::core::utf8_to_path(st.path_buf);
+            std::filesystem::path out_path = geosun::splat::core::utf8_to_path(st.path_buf);
             if (out_path.empty()) {
                 st.inline_error = "请填写或选择导出文件路径";
             } else {
@@ -282,9 +282,9 @@ namespace lfs::gui {
                     out_path += is_sog ? ".sog" : ".ply";
                     write_path_buf(st.path_buf, out_path);
                 }
-                lfs::app::ExportRequest req{
-                    .format = is_sog ? lfs::core::param::OutputFormat::SOG
-                                     : lfs::core::param::OutputFormat::PLY,
+                geosun::splat::app::ExportRequest req{
+                    .format = is_sog ? geosun::splat::core::param::OutputFormat::SOG
+                                     : geosun::splat::core::param::OutputFormat::PLY,
                     .path = std::move(out_path),
                     .options = {
                         .include_sb = !is_sog && (ms.sb_lobes > 0) && st.include_sb,
@@ -306,4 +306,4 @@ namespace lfs::gui {
         ImGui::EndPopup();
     }
 
-} // namespace lfs::gui
+} // namespace geosun::splat::gui

@@ -17,7 +17,7 @@
 #include <stdexcept>
 #include <thread>
 
-namespace lfs::core {
+namespace geosun::splat::core {
 
     // Default constructor implementation
     RasterizerMemoryArena::RasterizerMemoryArena()
@@ -384,7 +384,7 @@ namespace lfs::core {
         viewer_turn_ring_[viewer_turn_count_ % 5u] = turn_ms;
         ++viewer_turn_count_;
         last_tenant_was_training_ = false;
-        lfs::diagnostics::VramProfiler::instance().setGauge("viewer.turn_ms", turn_ms);
+        geosun::splat::diagnostics::VramProfiler::instance().setGauge("viewer.turn_ms", turn_ms);
     }
 
     void RasterizerMemoryArena::cancel_render_handoff(const RenderHandoffToken token) {
@@ -1296,7 +1296,7 @@ namespace lfs::core {
             std::lock_guard<std::mutex> chunk_lock(arena.chunks_mutex);
             for (auto& chunk : arena.chunks) {
                 if (chunk.is_mapped) {
-                    lfs::diagnostics::VramProfiler::instance().recordDeallocation(
+                    geosun::splat::diagnostics::VramProfiler::instance().recordDeallocation(
                         reinterpret_cast<void*>(arena.d_ptr + chunk.offset));
                     cuMemUnmap(arena.d_ptr + chunk.offset, chunk.size);
                     cuMemRelease(chunk.handle);
@@ -1313,7 +1313,7 @@ namespace lfs::core {
         }
 
         if (arena.fallback_buffer && arena.owns_fallback_buffer) {
-            lfs::diagnostics::VramProfiler::instance().recordDeallocation(arena.fallback_buffer);
+            geosun::splat::diagnostics::VramProfiler::instance().recordDeallocation(arena.fallback_buffer);
             const cudaError_t free_status = cudaFree(arena.fallback_buffer);
             if (free_status != cudaSuccess) {
                 ensure_cuda_success(
@@ -1867,9 +1867,9 @@ namespace lfs::core {
                 arena.chunks.push_back({handle, base + committed, piece, true});
             }
             alloc_counter::record_site(alloc_counter::Site::Arena);
-            lfs::diagnostics::VramProfiler::instance().recordAllocation(
+            geosun::splat::diagnostics::VramProfiler::instance().recordAllocation(
                 reinterpret_cast<void*>(ptr), piece,
-                lfs::diagnostics::VramAllocationMethod::Arena, "rasterizer.arena.vmm");
+                geosun::splat::diagnostics::VramAllocationMethod::Arena, "rasterizer.arena.vmm");
             committed += piece;
         }
         if (committed == 0) {
@@ -1960,7 +1960,7 @@ namespace lfs::core {
                         LFS_SOURCE_SITE_CURRENT(), CudaFailureDisposition::LogOnlyNoLatch);
                     return;
                 }
-                lfs::diagnostics::VramProfiler::instance().recordDeallocation(released);
+                geosun::splat::diagnostics::VramProfiler::instance().recordDeallocation(released);
                 arena.fallback_buffer = nullptr;
                 arena.committed_size = 0;
                 arena.capacity = 0;
@@ -2003,7 +2003,7 @@ namespace lfs::core {
                               chunk.offset);
                     break;
                 }
-                lfs::diagnostics::VramProfiler::instance().recordDeallocation(
+                geosun::splat::diagnostics::VramProfiler::instance().recordDeallocation(
                     reinterpret_cast<void*>(arena.d_ptr + chunk.offset));
                 const CUresult release_status = cuMemRelease(chunk.handle);
                 if (release_status != CUDA_SUCCESS) {
@@ -2526,9 +2526,9 @@ namespace lfs::core {
             return false;
         }
         alloc_counter::record_site(alloc_counter::Site::Arena);
-        lfs::diagnostics::VramProfiler::instance().recordAllocation(
+        geosun::splat::diagnostics::VramProfiler::instance().recordAllocation(
             new_buffer, new_capacity,
-            lfs::diagnostics::VramAllocationMethod::Arena,
+            geosun::splat::diagnostics::VramAllocationMethod::Arena,
             "rasterizer.arena.grown");
 
         LOG_TRACE("Arena realloc: %zu MB", new_capacity >> 20);
@@ -2542,7 +2542,7 @@ namespace lfs::core {
                                                              copy_size, old_capacity, new_capacity),
                                     LFS_SOURCE_SITE_CURRENT(),
                                     CudaFailureDisposition::LogOnly);
-                lfs::diagnostics::VramProfiler::instance().recordDeallocation(new_buffer);
+                geosun::splat::diagnostics::VramProfiler::instance().recordDeallocation(new_buffer);
                 const cudaError_t free_status = cudaFree(new_buffer);
                 if (free_status != cudaSuccess) {
                     ensure_cuda_success(
@@ -2555,7 +2555,7 @@ namespace lfs::core {
         }
 
         if (arena.fallback_buffer) {
-            lfs::diagnostics::VramProfiler::instance().recordDeallocation(arena.fallback_buffer);
+            geosun::splat::diagnostics::VramProfiler::instance().recordDeallocation(arena.fallback_buffer);
             const cudaError_t free_status = cudaFree(arena.fallback_buffer);
             if (free_status != cudaSuccess) {
                 ensure_cuda_success(
@@ -2791,4 +2791,4 @@ namespace lfs::core {
         }
     }
 
-} // namespace lfs::core
+} // namespace geosun::splat::core

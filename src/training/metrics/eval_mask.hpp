@@ -14,30 +14,30 @@
 #include <filesystem>
 #include <string>
 
-namespace lfs::training {
+namespace geosun::splat::training {
 
     struct MetricsMaskLoadConfig {
         int resize_factor = -1;
         int max_width = 0;
         bool invert_masks = false;
         float mask_threshold = 0.5f;
-        lfs::core::param::MaskMode mask_mode = lfs::core::param::MaskMode::None;
+        geosun::splat::core::param::MaskMode mask_mode = geosun::splat::core::param::MaskMode::None;
         bool apply_undistortion = true;
         bool replace_gt_image = true;
     };
 
     struct LoadedMetricsMask {
-        lfs::core::Tensor gt_image;
-        lfs::core::Tensor mask;
+        geosun::splat::core::Tensor gt_image;
+        geosun::splat::core::Tensor mask;
     };
 
     struct LoadedEvalMaskWithBands {
-        lfs::core::Tensor keep_mask;
-        lfs::core::Tensor semantic_mask; // Optional UInt8 [H,W] raw 4-band values (255/192/128/0)
+        geosun::splat::core::Tensor keep_mask;
+        geosun::splat::core::Tensor semantic_mask; // Optional UInt8 [H,W] raw 4-band values (255/192/128/0)
     };
 
     [[nodiscard]] inline MetricsMaskLoadConfig metrics_mask_config_from(
-        const lfs::core::param::TrainingParameters& params) {
+        const geosun::splat::core::param::TrainingParameters& params) {
         return {
             .resize_factor = params.dataset.resize_factor,
             .max_width = params.dataset.max_width,
@@ -51,44 +51,44 @@ namespace lfs::training {
     /// UInt8/Bool carry authored 0..255 samples (keep = value > 160).
     /// Float32 is the pipelined-loader domain [0,1] (keep = value > kMaskKeepMin).
     /// Never compare normalized floats against 160.
-    [[nodiscard]] lfs::core::Tensor classify_keep_mask_for_metrics(const lfs::core::Tensor& mask);
+    [[nodiscard]] geosun::splat::core::Tensor classify_keep_mask_for_metrics(const geosun::splat::core::Tensor& mask);
 
     /// Batch-eval mask loader used by MetricsEvaluator::load_eval_mask.
     /// Sidecar (file or in-memory) wins over RGBA alpha.
-    [[nodiscard]] lfs::core::Tensor load_eval_mask(
-        lfs::core::Camera* cam,
-        lfs::core::Tensor& gt_image,
+    [[nodiscard]] geosun::splat::core::Tensor load_eval_mask(
+        geosun::splat::core::Camera* cam,
+        geosun::splat::core::Tensor& gt_image,
         bool alpha_as_mask,
         const MetricsMaskLoadConfig& config);
 
     /// Batch-eval mask loader returning both keep mask and (under SegmentAndIgnore) raw UInt8 4-band mask.
     [[nodiscard]] LoadedEvalMaskWithBands load_eval_mask_with_bands(
-        lfs::core::Camera* cam,
-        lfs::core::Tensor& gt_image,
+        geosun::splat::core::Camera* cam,
+        geosun::splat::core::Tensor& gt_image,
         bool alpha_as_mask,
         const MetricsMaskLoadConfig& config);
 
     /// Explicit-file / mask-folder loader matching sidecar SegmentAndIgnore keep classification.
-    [[nodiscard]] lfs::core::Tensor load_eval_mask_file(
-        const lfs::core::Camera& camera,
+    [[nodiscard]] geosun::splat::core::Tensor load_eval_mask_file(
+        const geosun::splat::core::Camera& camera,
         const std::filesystem::path& path,
         const MetricsMaskLoadConfig& config);
 
     /// Interactive sidecar loader. Uses Camera::load_and_get_mask (lossless PNG /
     /// in-memory), not RGB JPEG recode via load_image_immediate.
-    [[nodiscard]] std::expected<lfs::core::Tensor, std::string> load_external_mask_for_metrics(
-        const lfs::core::Camera& camera,
+    [[nodiscard]] std::expected<geosun::splat::core::Tensor, std::string> load_external_mask_for_metrics(
+        const geosun::splat::core::Camera& camera,
         const MetricsMaskLoadConfig& config);
 
     /// Interactive / eval RGBA-alpha loader. Skips mask_threshold in SegmentAndIgnore.
     [[nodiscard]] std::expected<LoadedMetricsMask, std::string> load_alpha_masked_metrics_inputs(
-        const lfs::core::Camera& camera,
+        const geosun::splat::core::Camera& camera,
         const MetricsMaskLoadConfig& config);
 
     /// Soft Float32 [H, W] alpha of an RGBA camera image at the evaluation size, undistorted like the
     /// training alpha. Throws when the image cannot be decoded.
-    [[nodiscard]] lfs::core::Tensor load_eval_alpha(
-        const lfs::core::Camera& camera,
+    [[nodiscard]] geosun::splat::core::Tensor load_eval_alpha(
+        const geosun::splat::core::Camera& camera,
         const MetricsMaskLoadConfig& config);
 
-} // namespace lfs::training
+} // namespace geosun::splat::training

@@ -16,12 +16,12 @@
 #include <unordered_map>
 #include <vector>
 
-namespace lfs::core {
+namespace geosun::splat::core {
     class Camera;
     class Tensor;
-} // namespace lfs::core
+} // namespace geosun::splat::core
 
-namespace lfs::training {
+namespace geosun::splat::training {
 
     using RawDepthAnchorMap = std::unordered_map<std::string, kernels::DepthAnchor>;
 
@@ -42,16 +42,16 @@ namespace lfs::training {
     // projected, with (done, total_depth_cameras).
     // The camera's lens as the GPU projection models it; pinhole once undistortion is prepared.
     [[nodiscard]] kernels::DepthCameraProjection depth_camera_projection(
-        const lfs::core::Camera& cam, bool prior_is_ray_distance = false);
-    [[nodiscard]] kernels::DepthCameraProjection photograph_projection(const lfs::core::Camera& cam);
+        const geosun::splat::core::Camera& cam, bool prior_is_ray_distance = false);
+    [[nodiscard]] kernels::DepthCameraProjection photograph_projection(const geosun::splat::core::Camera& cam);
 
     [[nodiscard]] std::optional<kernels::DepthRayGrid> depth_prior_ray_grid(
-        const lfs::core::Camera& cam, int tile_x, int tile_y, bool prior_is_ray_distance = false);
+        const geosun::splat::core::Camera& cam, int tile_x, int tile_y, bool prior_is_ray_distance = false);
 
     using DepthAnchorProgress = std::function<void(std::size_t done, std::size_t total)>;
     [[nodiscard]] RawDepthAnchorMap computeRawDepthAnchors(
-        const lfs::core::Tensor& means,
-        const std::vector<std::shared_ptr<lfs::core::Camera>>& cameras,
+        const geosun::splat::core::Tensor& means,
+        const std::vector<std::shared_ptr<geosun::splat::core::Camera>>& cameras,
         int resize_factor,
         int max_width,
         const DepthAnchorProgress& progress = {},
@@ -60,16 +60,16 @@ namespace lfs::training {
     // Fingerprints the fit's seed geometry, camera observations, intrinsics,
     // pose, and depth-file metadata and content. Startup only: the cloud is
     // copied to the host once. Different cloud subsets conservatively miss.
-    [[nodiscard]] std::uint64_t computeAnchorSeedFingerprint(const lfs::core::Tensor& means);
+    [[nodiscard]] std::uint64_t computeAnchorSeedFingerprint(const geosun::splat::core::Tensor& means);
     [[nodiscard]] DepthAnchorFingerprint computeAnchorFingerprint(
         std::uint64_t seed_fingerprint,
-        const std::vector<std::shared_ptr<lfs::core::Camera>>& cameras,
+        const std::vector<std::shared_ptr<geosun::splat::core::Camera>>& cameras,
         const DepthAnchorProgress& progress = {},
         bool prior_is_ray_distance = false);
 
     [[nodiscard]] inline DepthAnchorFingerprint computeAnchorFingerprint(
-        const lfs::core::Tensor& means,
-        const std::vector<std::shared_ptr<lfs::core::Camera>>& cameras) {
+        const geosun::splat::core::Tensor& means,
+        const std::vector<std::shared_ptr<geosun::splat::core::Camera>>& cameras) {
         return computeAnchorFingerprint(computeAnchorSeedFingerprint(means), cameras);
     }
 
@@ -77,7 +77,7 @@ namespace lfs::training {
     // parent of the cameras' depth paths (handles depth/ vs depths/). Empty when
     // no camera carries a depth path.
     [[nodiscard]] std::filesystem::path depthAnchorSidecarPath(
-        const std::vector<std::shared_ptr<lfs::core::Camera>>& cameras);
+        const std::vector<std::shared_ptr<geosun::splat::core::Camera>>& cameras);
 
     bool writeDepthAnchorSidecar(
         const std::filesystem::path& path,
@@ -88,4 +88,4 @@ namespace lfs::training {
         const std::filesystem::path& path,
         const DepthAnchorFingerprint& expected);
 
-} // namespace lfs::training
+} // namespace geosun::splat::training

@@ -36,7 +36,7 @@ namespace {
         if (!has_cuda_device()) {
             GTEST_SKIP() << "CUDA device required";
         }
-        using namespace lfs::core;
+        using namespace geosun::splat::core;
 
         constexpr uint32_t kW = 64;
         constexpr uint32_t kH = 64;
@@ -150,7 +150,7 @@ namespace {
         if (!has_cuda_device()) {
             GTEST_SKIP() << "CUDA device required";
         }
-        using namespace lfs::core;
+        using namespace geosun::splat::core;
 
         constexpr uint32_t kW = 16;
         constexpr uint32_t kH = 16;
@@ -375,7 +375,7 @@ namespace {
         if (!has_cuda_device()) {
             GTEST_SKIP() << "CUDA device required";
         }
-        using namespace lfs::core;
+        using namespace geosun::splat::core;
 
         // 4 tiles with counts: 50000, 120000, 70000, 95000
         // Old 16-bit LPT clamped >65535 all to 65535; 32-bit must sort [1, 3, 2, 0].
@@ -405,8 +405,8 @@ namespace {
         if (!has_cuda_device()) {
             GTEST_SKIP() << "CUDA device required";
         }
-        using namespace lfs::core;
-        using namespace lfs::training;
+        using namespace geosun::splat::core;
+        using namespace geosun::splat::training;
 
         // 1) Pooled grad short-step + range zero-encode across 256-splat block boundary (250 -> 270)
         constexpr size_t kOldN = 250;
@@ -508,7 +508,7 @@ namespace {
         if (!has_cuda_device()) {
             GTEST_SKIP() << "CUDA device required";
         }
-        using namespace lfs::core;
+        using namespace geosun::splat::core;
 
         constexpr uint32_t kW = 160;
         constexpr uint32_t kH = 160;

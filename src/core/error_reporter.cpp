@@ -13,7 +13,7 @@
 #include <string>
 #include <thread>
 
-namespace lfs::core {
+namespace geosun::splat::core {
 
     namespace {
 
@@ -122,7 +122,7 @@ namespace lfs::core {
                 } catch (...) {
                     // LFS-CENSUS-OK(empty-catch): this is the fallback path itself; a static
                     // literal replaces the formatted body instead of retrying formatting.
-                    formatted = "lfs::Error (formatting failed)";
+                    formatted = "geosun::splat::Error (formatting failed)";
                 }
                 std::fwrite(formatted.data(), 1, formatted.size(), stderr);
                 std::fputc('\n', stderr);
@@ -166,12 +166,12 @@ namespace lfs::core {
             const std::string detail_sections = build_detail_sections(error, channel);
             const std::string dedup_site = fingerprint_site(error);
             const FailureReport report{
-                .family = lfs::to_string(error.domain()),
-                .error = lfs::to_string(error.code()),
+                .family = geosun::splat::to_string(error.domain()),
+                .error = geosun::splat::to_string(error.code()),
                 .message = error.user_message().empty() ? error.detail() : error.user_message(),
                 .detail_sections = detail_sections,
                 .location = detection_location(error),
-                .deduplication_family = lfs::to_string(error.domain()),
+                .deduplication_family = geosun::splat::to_string(error.domain()),
                 .deduplication_code = static_cast<long long>(error.code()),
                 .deduplication_site = dedup_site,
                 .stacktrace_skip_frames = 1,
@@ -210,4 +210,4 @@ namespace lfs::core {
         }
     }
 
-} // namespace lfs::core
+} // namespace geosun::splat::core

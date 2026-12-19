@@ -8,7 +8,7 @@
 #include <expected>
 #include <string>
 
-namespace lfs::training::losses {
+namespace geosun::splat::training::losses {
 
     /**
      * @brief L1 regularization on exp(scaling_raw) with fused CUDA kernel
@@ -32,13 +32,13 @@ namespace lfs::training::losses {
          * @return loss_tensor (GPU) or error - loss stays on GPU!
          * @note Accumulates gradients directly to scaling_raw_grad
          */
-        static std::expected<lfs::core::Tensor, std::string> forward(
-            const lfs::core::Tensor& scaling_raw,
-            lfs::core::Tensor& scaling_raw_grad,
+        static std::expected<geosun::splat::core::Tensor, std::string> forward(
+            const geosun::splat::core::Tensor& scaling_raw,
+            geosun::splat::core::Tensor& scaling_raw_grad,
             const Params& params);
 
-        static std::expected<lfs::core::Tensor, std::string> forward_loss_only(
-            const lfs::core::Tensor& scaling_raw,
+        static std::expected<geosun::splat::core::Tensor, std::string> forward_loss_only(
+            const geosun::splat::core::Tensor& scaling_raw,
             const Params& params);
     };
 
@@ -64,14 +64,14 @@ namespace lfs::training::losses {
          * @return loss_tensor (GPU) or error - loss stays on GPU!
          * @note Accumulates gradients directly to opacity_raw_grad
          */
-        static std::expected<lfs::core::Tensor, std::string> forward(
-            const lfs::core::Tensor& opacity_raw,
-            lfs::core::Tensor& opacity_raw_grad,
+        static std::expected<geosun::splat::core::Tensor, std::string> forward(
+            const geosun::splat::core::Tensor& opacity_raw,
+            geosun::splat::core::Tensor& opacity_raw_grad,
             const Params& params);
 
-        static std::expected<lfs::core::Tensor, std::string> forward_loss_only(
-            const lfs::core::Tensor& opacity_raw,
+        static std::expected<geosun::splat::core::Tensor, std::string> forward_loss_only(
+            const geosun::splat::core::Tensor& opacity_raw,
             const Params& params);
     };
 
-} // namespace lfs::training::losses
+} // namespace geosun::splat::training::losses

@@ -10,9 +10,9 @@
 
 #include "kernel_stream.hpp"
 
-namespace lfs::training::kernels {
+namespace geosun::splat::training::kernels {
 
-    using namespace lfs::core;
+    using namespace geosun::splat::core;
 
     constexpr int BLOCK_SIZE = 256;
 
@@ -606,4 +606,4 @@ namespace lfs::training::kernels {
         LFS_CUDA_LAUNCH_CHECK(stream, "training.bilateral.build_auto_depth_guidance");
     }
 
-} // namespace lfs::training::kernels
+} // namespace geosun::splat::training::kernels

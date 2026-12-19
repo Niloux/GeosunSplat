@@ -10,7 +10,7 @@
 #include <type_traits>
 #include <utility>
 
-namespace lfs::core::detail {
+namespace geosun::splat::core::detail {
 
     template <typename... Args>
     class CudaSafeFormatString {
@@ -165,4 +165,4 @@ namespace lfs::core::detail {
         return output;
     }
 
-} // namespace lfs::core::detail
+} // namespace geosun::splat::core::detail

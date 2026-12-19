@@ -5,7 +5,7 @@
 #pragma once
 #include <cuda_runtime.h>
 
-namespace lfs::training::kernels {
+namespace geosun::splat::training::kernels {
 
     // Extract foreground radiance contribution before spatial illumination:
     //   fg = max(0, render - max(0, 1 - alpha) * bg)
@@ -93,4 +93,4 @@ namespace lfs::training::kernels {
         float max_val,
         cudaStream_t stream = nullptr);
 
-} // namespace lfs::training::kernels
+} // namespace geosun::splat::training::kernels

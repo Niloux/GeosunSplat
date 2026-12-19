@@ -20,7 +20,7 @@
 #define LFS_FASTGS_PHASE_CHECK(name)                                             \
     do {                                                                         \
         LFS_CUDA_CHECK_MSG(cudaGetLastError(), "FastGS phase launch: {}", name); \
-        if (::lfs::core::cuda_sync_debug_enabled()) {                            \
+        if (::geosun::splat::core::cuda_sync_debug_enabled()) {                            \
             LFS_CUDA_CHECK_MSG(cudaDeviceSynchronize(),                          \
                                "FastGS phase synchronization: {}", name);        \
         }                                                                        \

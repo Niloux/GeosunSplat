@@ -17,7 +17,7 @@
 #include <format>
 #include <vector>
 
-namespace lfs::gui {
+namespace geosun::splat::gui {
 
     void draw_title_bar(GuiAppContext& ctx, const float top_bar_h, const float cur_sidebar_w) {
         const ImGuiViewport* vp = ImGui::GetMainViewport();
@@ -153,8 +153,8 @@ namespace lfs::gui {
                 if (ImGui::BeginMenu("最近打开", !ctx.ui_state.recent.empty())) {
                     for (size_t ri = 0; ri < ctx.ui_state.recent.size(); ++ri) {
                         const auto& r = ctx.ui_state.recent[ri];
-                        const auto p = lfs::core::utf8_to_path(r.path);
-                        const std::string name = lfs::core::path_to_utf8(p.filename().empty() ? p : p.filename());
+                        const auto p = geosun::splat::core::utf8_to_path(r.path);
+                        const std::string name = geosun::splat::core::path_to_utf8(p.filename().empty() ? p : p.filename());
                         const std::string lbl = std::format("{}##rec_{}", name, ri);
                         if (ImGui::MenuItem(lbl.c_str(), r.is_dataset ? "数据集" : "模型")) {
                             if (r.is_dataset)
@@ -204,7 +204,7 @@ namespace lfs::gui {
                         !dst.empty()) {
                         std::string err;
                         if (ctx.session.saveCheckpoint(dst, err)) {
-                            ctx.showToast("已保存 Checkpoint: " + lfs::core::path_to_utf8(dst), ImGui::GetTime());
+                            ctx.showToast("已保存 Checkpoint: " + geosun::splat::core::path_to_utf8(dst), ImGui::GetTime());
                         } else {
                             ctx.banner_error = err;
                         }
@@ -217,7 +217,7 @@ namespace lfs::gui {
                         !dst.empty()) {
                         std::string err;
                         if (ctx.viewport_bridge.saveScreenshotPng(*shot_tex, dst, err)) {
-                            ctx.showToast("已保存截图: " + lfs::core::path_to_utf8(dst), ImGui::GetTime());
+                            ctx.showToast("已保存截图: " + geosun::splat::core::path_to_utf8(dst), ImGui::GetTime());
                         } else {
                             ctx.banner_error = err;
                         }
@@ -285,4 +285,4 @@ namespace lfs::gui {
         ImGui::PopStyleColor();
     }
 
-} // namespace lfs::gui
+} // namespace geosun::splat::gui

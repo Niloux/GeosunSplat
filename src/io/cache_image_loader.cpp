@@ -42,7 +42,7 @@
 #include <windows.h>
 #endif
 
-namespace lfs::io {
+namespace geosun::splat::io {
 
     std::size_t get_total_physical_memory() {
 #ifdef __linux__
@@ -62,7 +62,7 @@ namespace lfs::io {
 
     std::size_t get_available_physical_memory() {
 #ifdef __linux__
-        std::ifstream meminfo(lfs::core::native_fs::native_path("/proc/meminfo"));
+        std::ifstream meminfo(geosun::splat::core::native_fs::native_path("/proc/meminfo"));
         if (meminfo.is_open()) {
             std::string line;
             while (std::getline(meminfo, line)) {
@@ -207,7 +207,7 @@ namespace lfs::io {
                 mix(std::bit_cast<std::uint32_t>(value));
             };
             const auto& undistort = *params.undistort;
-            const auto grid = lfs::core::compute_undistort_grid(
+            const auto grid = geosun::splat::core::compute_undistort_grid(
                 undistort, params.resize_factor, params.max_width);
             mix(4);
             mix(static_cast<std::uint64_t>(params.resize_factor));
@@ -234,12 +234,12 @@ namespace lfs::io {
                     mix_float(value);
             }
             std::ostringstream key;
-            key << lfs::core::path_to_utf8(path) << ":udr4_" << std::hex << hash;
+            key << geosun::splat::core::path_to_utf8(path) << ":udr4_" << std::hex << hash;
             if (include_output_format)
                 key << (params.output_uint8 ? "_u8" : "_f32");
             return params.mask_grayscale ? key.str() + (params.mask_nearest ? "_mask_nearest" : "_mask") : key.str();
         }
-        auto key = std::format("{}:rf{}_mw{}", lfs::core::path_to_utf8(path), params.resize_factor, params.max_width);
+        auto key = std::format("{}:rf{}_mw{}", geosun::splat::core::path_to_utf8(path), params.resize_factor, params.max_width);
         if (include_output_format)
             key += params.output_uint8 ? "_u8" : "_f32";
         return params.mask_grayscale ? key + (params.mask_nearest ? "_mask_nearest" : "_mask") : key;
@@ -247,18 +247,18 @@ namespace lfs::io {
 
     namespace {
 
-        lfs::core::Tensor quantize_rgb_to_u16_grid(
-            const lfs::core::Tensor& tensor, const cudaStream_t stream) {
+        geosun::splat::core::Tensor quantize_rgb_to_u16_grid(
+            const geosun::splat::core::Tensor& tensor, const cudaStream_t stream) {
             const size_t channels = tensor.shape()[0];
             const size_t height = tensor.shape()[1];
             const size_t width = tensor.shape()[2];
             auto hwc = tensor.permute({1, 2, 0}).contiguous();
-            auto quantized = lfs::core::Tensor::empty(
-                {height, width, channels}, lfs::core::Device::CUDA,
-                lfs::core::DataType::Float16);
-            auto restored = lfs::core::Tensor::empty(
-                {height, width, channels}, lfs::core::Device::CUDA,
-                lfs::core::DataType::Float32);
+            auto quantized = geosun::splat::core::Tensor::empty(
+                {height, width, channels}, geosun::splat::core::Device::CUDA,
+                geosun::splat::core::DataType::Float16);
+            auto restored = geosun::splat::core::Tensor::empty(
+                {height, width, channels}, geosun::splat::core::Device::CUDA,
+                geosun::splat::core::DataType::Float32);
             cuda::launch_float32_hwc_to_uint16_hwc(
                 hwc.ptr<float>(), reinterpret_cast<uint16_t*>(quantized.data_ptr()),
                 height, width, channels, stream);
@@ -277,9 +277,9 @@ namespace lfs::io {
 
         // Float16 is only a 2-byte container for uint16 samples (no UInt16 dtype).
         template <typename T>
-        lfs::core::Tensor upload_hwc(const T* data, const int width, const int height, const int channels,
+        geosun::splat::core::Tensor upload_hwc(const T* data, const int width, const int height, const int channels,
                                      const cudaStream_t stream) {
-            using namespace lfs::core;
+            using namespace geosun::splat::core;
             const TensorShape shape({static_cast<size_t>(height), static_cast<size_t>(width), static_cast<size_t>(channels)});
             const DataType dtype = std::is_same_v<T, uint16_t> ? DataType::Float16 : DataType::UInt8;
             const size_t bytes = shape.elements() * sizeof(T);
@@ -311,8 +311,8 @@ namespace lfs::io {
             return gpu;
         }
 
-        lfs::core::Tensor float_chw_to_uint8(const lfs::core::Tensor& image, const cudaStream_t stream) {
-            using namespace lfs::core;
+        geosun::splat::core::Tensor float_chw_to_uint8(const geosun::splat::core::Tensor& image, const cudaStream_t stream) {
+            using namespace geosun::splat::core;
             auto output = Tensor::empty(image.shape(), Device::CUDA, DataType::UInt8);
             output.set_stream(stream);
             image.sync_to_stream(stream);
@@ -322,10 +322,10 @@ namespace lfs::io {
             return output;
         }
 
-        lfs::core::Tensor lanczos_to_chw(const lfs::core::Tensor& hwc, const int target_width, const int target_height,
+        geosun::splat::core::Tensor lanczos_to_chw(const geosun::splat::core::Tensor& hwc, const int target_width, const int target_height,
                                          const cudaStream_t stream, const bool exact_mask_alpha = false) {
             hwc.sync_to_stream(stream);
-            auto resized = lfs::core::lanczos_resize(hwc, target_height, target_width, LANCZOS_KERNEL_SIZE, stream, exact_mask_alpha);
+            auto resized = geosun::splat::core::lanczos_resize(hwc, target_height, target_width, LANCZOS_KERNEL_SIZE, stream, exact_mask_alpha);
             if (!resized.is_valid())
                 throw std::runtime_error("GPU Lanczos resize failed for CPU-decoded image");
             return resized;
@@ -334,9 +334,9 @@ namespace lfs::io {
         // Runs on `requested_stream` asynchronously when the caller supplies one
         // (pinned upload + pool-tracked staging stay stream-ordered with no host
         // stall). Synchronizes only when no explicit stream was requested.
-        lfs::core::Tensor hwc_to_chw(const lfs::core::Tensor& hwc, const int resize_factor, const int max_width,
+        geosun::splat::core::Tensor hwc_to_chw(const geosun::splat::core::Tensor& hwc, const int resize_factor, const int max_width,
                                      const bool output_uint8, const cudaStream_t requested_stream, const bool exact_mask_alpha = false) {
-            using namespace lfs::core;
+            using namespace geosun::splat::core;
             const size_t H = hwc.shape()[0];
             const size_t W = hwc.shape()[1];
             const size_t C = hwc.shape()[2];
@@ -382,24 +382,24 @@ namespace lfs::io {
         }
 
         // Every tensor here, the result included, lives on the caller's stream, which the kernels run on.
-        lfs::core::Tensor undistort_cached_rgb(lfs::core::Tensor tensor, const LoadParams& params) {
-            using namespace lfs::core;
+        geosun::splat::core::Tensor undistort_cached_rgb(geosun::splat::core::Tensor tensor, const LoadParams& params) {
+            using namespace geosun::splat::core;
             const auto stream = static_cast<cudaStream_t>(params.cuda_stream);
             const CUDAStreamGuard guard(stream);
             if (tensor.dtype() == DataType::UInt8) {
                 tensor = tensor.to(DataType::Float32) / 255.0f;
             }
             tensor = tensor.clamp(0.0f, 1.0f).contiguous();
-            const auto scaled = lfs::core::prepare_undistort_params(
+            const auto scaled = geosun::splat::core::prepare_undistort_params(
                 *params.undistort,
                 static_cast<int>(tensor.shape()[2]),
                 static_cast<int>(tensor.shape()[1]),
                 params.resize_factor,
                 params.max_width);
-            tensor = lfs::core::undistort_image(tensor, scaled, stream);
+            tensor = geosun::splat::core::undistort_image(tensor, scaled, stream);
             if (params.output_uint8) {
                 auto uint8_tensor = Tensor::empty(tensor.shape(), Device::CUDA, DataType::UInt8);
-                lfs::io::cuda::launch_float32_chw_to_uint8_chw(
+                geosun::splat::io::cuda::launch_float32_chw_to_uint8_chw(
                     tensor.ptr<float>(),
                     uint8_tensor.ptr<uint8_t>(),
                     tensor.shape()[1],
@@ -419,7 +419,7 @@ namespace lfs::io {
         return "Unable to prepare this image for masked training.";
     }
 
-    lfs::core::Tensor upload_rgb_image(const unsigned char* data, const int width, const int height, const int channels,
+    geosun::splat::core::Tensor upload_rgb_image(const unsigned char* data, const int width, const int height, const int channels,
                                        const LoadParams& params) {
         assert(data && channels == 3);
         const auto stream = static_cast<cudaStream_t>(params.cuda_stream);
@@ -429,7 +429,7 @@ namespace lfs::io {
         return hwc_to_chw(staging, params.resize_factor, params.max_width, params.output_uint8, stream);
     }
 
-    lfs::core::Tensor upload_rgb_image(const std::uint16_t* data, const int width, const int height, const int channels,
+    geosun::splat::core::Tensor upload_rgb_image(const std::uint16_t* data, const int width, const int height, const int channels,
                                        const LoadParams& params) {
         assert(data && channels == 3);
         const auto stream = static_cast<cudaStream_t>(params.cuda_stream);
@@ -439,20 +439,20 @@ namespace lfs::io {
         return hwc_to_chw(staging, params.resize_factor, params.max_width, params.output_uint8, stream);
     }
 
-    lfs::core::Tensor load_rgb_image_cpu_decoded(
+    geosun::splat::core::Tensor load_rgb_image_cpu_decoded(
         const std::filesystem::path& path, const LoadParams& params, const bool decode_16bit) {
         const auto require_rgb = [&](const void* data, const int channels) {
             if (!data || channels != 3)
-                throw std::runtime_error("Failed to decode image: " + lfs::core::path_to_utf8(path));
+                throw std::runtime_error("Failed to decode image: " + geosun::splat::core::path_to_utf8(path));
         };
-        if (params.undistort && !decode_16bit && lfs::core::image_quantization_step(path) == 1.0f / 255.0f) {
+        if (params.undistort && !decode_16bit && geosun::splat::core::image_quantization_step(path) == 1.0f / 255.0f) {
             // An 8-bit file decodes at 8 bits; the device widens it to the samples a 16-bit decode gives.
-            auto [data, width, height, channels] = lfs::core::load_image(path, 1, 0);
-            const std::unique_ptr<unsigned char, decltype(&lfs::core::free_image)> owned(data, &lfs::core::free_image);
+            auto [data, width, height, channels] = geosun::splat::core::load_image(path, 1, 0);
+            const std::unique_ptr<unsigned char, decltype(&geosun::splat::core::free_image)> owned(data, &geosun::splat::core::free_image);
             require_rgb(data, channels);
             const auto stream = static_cast<cudaStream_t>(params.cuda_stream);
             const auto bytes = upload_hwc(owned.get(), width, height, channels, stream);
-            auto staging = lfs::core::Tensor::empty(bytes.shape(), lfs::core::Device::CUDA, lfs::core::DataType::Float16);
+            auto staging = geosun::splat::core::Tensor::empty(bytes.shape(), geosun::splat::core::Device::CUDA, geosun::splat::core::DataType::Float16);
             staging.set_stream(bytes.stream());
             cuda::launch_uint8_to_uint16(bytes.ptr<uint8_t>(), static_cast<uint16_t*>(staging.data_ptr()),
                                          bytes.numel(), bytes.stream());
@@ -461,8 +461,8 @@ namespace lfs::io {
             return undistort_cached_rgb(hwc_to_chw(staging, 1, 0, false, stream), params);
         }
         if (decode_16bit || params.undistort) {
-            auto [data, width, height, channels] = lfs::core::load_image_u16(path, 1, 0);
-            const std::unique_ptr<uint16_t, decltype(&lfs::core::free_image)> owned(data, &lfs::core::free_image);
+            auto [data, width, height, channels] = geosun::splat::core::load_image_u16(path, 1, 0);
+            const std::unique_ptr<uint16_t, decltype(&geosun::splat::core::free_image)> owned(data, &geosun::splat::core::free_image);
             require_rgb(data, channels);
             if (params.undistort) {
                 // The mapping consumes source pixels at their original resolution.
@@ -474,17 +474,17 @@ namespace lfs::io {
             }
             return upload_rgb_image(owned.get(), width, height, channels, params);
         }
-        auto [data, width, height, channels] = lfs::core::load_image(path, 1, 0);
-        const std::unique_ptr<unsigned char, decltype(&lfs::core::free_image)> owned(data, &lfs::core::free_image);
+        auto [data, width, height, channels] = geosun::splat::core::load_image(path, 1, 0);
+        const std::unique_ptr<unsigned char, decltype(&geosun::splat::core::free_image)> owned(data, &geosun::splat::core::free_image);
         require_rgb(data, channels);
         return upload_rgb_image(owned.get(), width, height, channels, params);
     }
 
-    lfs::core::Tensor load_mask_image_cpu_decoded(const std::filesystem::path& path, const LoadParams& params) {
-        using namespace lfs::core;
+    geosun::splat::core::Tensor load_mask_image_cpu_decoded(const std::filesystem::path& path, const LoadParams& params) {
+        using namespace geosun::splat::core;
         const auto stream = static_cast<cudaStream_t>(params.cuda_stream);
         const CUDAStreamGuard guard(stream);
-        auto extension = lfs::core::path_to_utf8(path.extension());
+        auto extension = geosun::splat::core::path_to_utf8(path.extension());
         std::transform(extension.begin(), extension.end(), extension.begin(), [](unsigned char ch) {
             return static_cast<char>(std::tolower(ch));
         });
@@ -524,7 +524,7 @@ namespace lfs::io {
             // An unusual TIFF still gets the pre-existing byte-decoder fallback.
         }
         int width = 0, height = 0, channels = 0;
-        const std::unique_ptr<std::FILE, decltype(&std::fclose)> file(lfs::core::open_file(path, "rb"), &std::fclose);
+        const std::unique_ptr<std::FILE, decltype(&std::fclose)> file(geosun::splat::core::open_file(path, "rb"), &std::fclose);
         const std::unique_ptr<unsigned char, decltype(&stbi_image_free)> gray(
             file ? stbi_load_from_file(file.get(), &width, &height, &channels, 1) : nullptr, &stbi_image_free);
         Tensor cpu;
@@ -548,7 +548,7 @@ namespace lfs::io {
         const auto [target_w, target_h] = resized_image_dimensions(width, height, params.resize_factor, params.max_width);
         Tensor mask;
         if (target_w == width && target_h == height) {
-            mask = lfs::core::cuda::normalize_mask_bytes(bytes);
+            mask = geosun::splat::core::cuda::normalize_mask_bytes(bytes);
         } else if (params.mask_nearest) {
             mask = resize_mask_nearest(bytes, target_h, target_w, stream);
         } else {
@@ -559,11 +559,11 @@ namespace lfs::io {
         return mask.unsqueeze(0);
     }
 
-    lfs::core::Tensor load_rgba_image_cpu_decoded(
+    geosun::splat::core::Tensor load_rgba_image_cpu_decoded(
         const std::filesystem::path& path, const int resize_factor, const int max_width, void* const cuda_stream,
         const bool decode_16bit, const bool exact_mask_alpha, const MaskedImageFill* masked_fill,
         const bool nearest_alpha) {
-        using namespace lfs::core;
+        using namespace geosun::splat::core;
         const auto stream = static_cast<cudaStream_t>(cuda_stream);
         const auto finish = [&](const auto* data, const int width, const int height, const int channels) {
             if (!data || channels != 4)
@@ -612,9 +612,9 @@ namespace lfs::io {
         return finish(owned.get(), width, height, channels);
     }
 
-    lfs::core::Tensor CacheLoader::load_cached_image_from_cpu(
+    geosun::splat::core::Tensor CacheLoader::load_cached_image_from_cpu(
         const std::filesystem::path& path, const LoadParams& params) {
-        using namespace lfs::core;
+        using namespace geosun::splat::core;
 
         const std::string cache_key = generate_cache_key(path, params, true);
 
@@ -702,8 +702,8 @@ namespace lfs::io {
         }
 
         clear_cpu_cache();
-        auto [img_data, width, height, channels] = lfs::core::load_image(path, params.resize_factor, params.max_width);
-        lfs::core::free_image(img_data);
+        auto [img_data, width, height, channels] = geosun::splat::core::load_image(path, params.resize_factor, params.max_width);
+        geosun::splat::core::free_image(img_data);
 
         const std::size_t bytes_per_channel = params.output_uint8 ? sizeof(uint8_t) : sizeof(float);
         const std::size_t img_size = static_cast<std::size_t>(width) * height * channels * bytes_per_channel;
@@ -722,8 +722,8 @@ namespace lfs::io {
         cache_mode_ = CacheMode::NoCache;
     }
 
-    lfs::core::Tensor CacheLoader::load_cached_image(const std::filesystem::path& path, const LoadParams& params) {
-        using namespace lfs::core;
+    geosun::splat::core::Tensor CacheLoader::load_cached_image(const std::filesystem::path& path, const LoadParams& params) {
+        using namespace geosun::splat::core;
 
         determine_gpu_jpeg_decoder();
 
@@ -759,7 +759,7 @@ namespace lfs::io {
     }
 
     bool CacheLoader::is_jpeg_format(const std::filesystem::path& path) const {
-        std::string ext = lfs::core::path_to_utf8(path.extension());
+        std::string ext = geosun::splat::core::path_to_utf8(path.extension());
         std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
         return ext == ".jpg" || ext == ".jpeg";
     }
@@ -791,7 +791,7 @@ namespace lfs::io {
 
             std::call_once(init_flag, [] {
                 NvJpegDecoder::Options opts;
-                opts.device_id = lfs::core::active_cuda_device();
+                opts.device_id = geosun::splat::core::active_cuda_device();
                 opts.decoder_pool_size = DEFAULT_DECODER_POOL_SIZE;
                 opts.enable_fallback = true;
                 instance = new NvJpegDecoder(opts);
@@ -799,7 +799,7 @@ namespace lfs::io {
             return *instance;
         }
 
-        lfs::core::Tensor decode_with_cpu_fallback(const std::filesystem::path& path, const LoadParams& params) {
+        geosun::splat::core::Tensor decode_with_cpu_fallback(const std::filesystem::path& path, const LoadParams& params) {
             return params.mask_grayscale ? load_mask_image_cpu_decoded(path, params) : load_rgb_image_cpu_decoded(path, params);
         }
 
@@ -809,9 +809,9 @@ namespace lfs::io {
         constexpr int CACHE_JPEG_QUALITY = 100;
     }
 
-    lfs::core::Tensor CacheLoader::load_jpeg_with_hardware_decode(
+    geosun::splat::core::Tensor CacheLoader::load_jpeg_with_hardware_decode(
         const std::filesystem::path& path, const LoadParams& params) {
-        using namespace lfs::core;
+        using namespace geosun::splat::core;
 
         const std::string cache_key = generate_cache_key(path, params, false);
         std::vector<uint8_t> jpeg_bytes;
@@ -828,14 +828,14 @@ namespace lfs::io {
 
         if (!from_cache) {
             std::ifstream file;
-            if (!lfs::core::open_file_for_read(path, std::ios::binary | std::ios::ate, file)) {
-                throw std::runtime_error("Failed to open: " + lfs::core::path_to_utf8(path));
+            if (!geosun::splat::core::open_file_for_read(path, std::ios::binary | std::ios::ate, file)) {
+                throw std::runtime_error("Failed to open: " + geosun::splat::core::path_to_utf8(path));
             }
             const auto size = file.tellg();
             file.seekg(0, std::ios::beg);
             jpeg_bytes.resize(size);
             if (!file.read(reinterpret_cast<char*>(jpeg_bytes.data()), size)) {
-                throw std::runtime_error("Failed to read: " + lfs::core::path_to_utf8(path));
+                throw std::runtime_error("Failed to read: " + geosun::splat::core::path_to_utf8(path));
             }
         }
 
@@ -874,7 +874,7 @@ namespace lfs::io {
                         if (params.output_uint8) {
                             auto uint8_tensor = Tensor::empty(
                                 tensor.shape(), Device::CUDA, DataType::UInt8);
-                            lfs::io::cuda::launch_float32_chw_to_uint8_chw(
+                            geosun::splat::io::cuda::launch_float32_chw_to_uint8_chw(
                                 tensor.ptr<float>(), uint8_tensor.ptr<uint8_t>(),
                                 tensor.shape()[1], tensor.shape()[2], tensor.shape()[0],
                                 static_cast<cudaStream_t>(params.cuda_stream));
@@ -987,4 +987,4 @@ namespace lfs::io {
         }
     }
 
-} // namespace lfs::io
+} // namespace geosun::splat::io

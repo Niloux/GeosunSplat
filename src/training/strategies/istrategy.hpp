@@ -14,11 +14,11 @@
 #include <ostream>
 #include <utility>
 
-namespace lfs::io {
+namespace geosun::splat::io {
     class PipelinedImageLoader;
 }
 
-namespace lfs::training {
+namespace geosun::splat::training {
 
     class CameraDataset;
 
@@ -32,7 +32,7 @@ namespace lfs::training {
     public:
         virtual ~IStrategy() = default;
 
-        virtual void initialize(const lfs::core::param::OptimizationParameters& optimParams) = 0;
+        virtual void initialize(const geosun::splat::core::param::OptimizationParameters& optimParams) = 0;
 
         virtual void pre_step(int /*iter*/, RenderOutput& /*render_output*/) {}
 
@@ -44,21 +44,21 @@ namespace lfs::training {
 
         /// Visits row-indexed strategy aux tensors (vis counts, error maxima, free
         /// masks) so a Morton reorder permutes them with the model.
-        virtual void for_each_gaussian_row(const std::function<void(lfs::core::Tensor&)>&) {}
+        virtual void for_each_gaussian_row(const std::function<void(geosun::splat::core::Tensor&)>&) {}
 
         virtual bool is_refining(int iter) const = 0;
-        [[nodiscard]] virtual lfs::core::Tensor rendered_support_counts() const { return {}; }
+        [[nodiscard]] virtual geosun::splat::core::Tensor rendered_support_counts() const { return {}; }
 
         // Get the underlying Gaussian model (reference to Scene-owned data)
-        virtual lfs::core::SplatData& get_model() = 0;
-        virtual const lfs::core::SplatData& get_model() const = 0;
+        virtual geosun::splat::core::SplatData& get_model() = 0;
+        virtual const geosun::splat::core::SplatData& get_model() const = 0;
 
         // Get the optimizer (for gradient access during backward pass)
         virtual class AdamOptimizer& get_optimizer() = 0;
         virtual const class AdamOptimizer& get_optimizer() const = 0;
 
         // Remove Gaussians based on mask
-        virtual void remove_gaussians(const lfs::core::Tensor& mask) = 0;
+        virtual void remove_gaussians(const geosun::splat::core::Tensor& mask) = 0;
 
         // Serialization for checkpoints
         virtual void serialize(std::ostream& os) const = 0;
@@ -77,7 +77,7 @@ namespace lfs::training {
         virtual void reserve_optimizer_capacity(size_t capacity) = 0;
 
         // Update the strategy's cached optimization parameters after checkpoint params are resolved.
-        virtual void set_optimization_params(const lfs::core::param::OptimizationParameters&) {}
+        virtual void set_optimization_params(const geosun::splat::core::param::OptimizationParameters&) {}
 
         // Restarts the decay of the means learning rate from its initial value, over the remaining steps.
         virtual void restart_mean_lr() {}
@@ -86,21 +86,21 @@ namespace lfs::training {
         virtual void set_training_dataset(std::shared_ptr<CameraDataset>) {}
         virtual std::shared_ptr<CameraDataset> get_training_dataset() const { return {}; }
 
-        virtual void set_image_loader(lfs::io::PipelinedImageLoader*) {}
+        virtual void set_image_loader(geosun::splat::io::PipelinedImageLoader*) {}
 
-        virtual lfs::core::Tensor edge_score_scratch(int /*iter*/) { return {}; }
+        virtual geosun::splat::core::Tensor edge_score_scratch(int /*iter*/) { return {}; }
         virtual void on_edge_score_accumulated(int /*iter*/) {}
 
         // Optional [N] row the backward raises to each splat's largest blend weight (alpha x T)
         // over the pixels of the view. Empty when not in use.
-        virtual lfs::core::Tensor blend_peak_scratch(int /*iter*/) { return {}; }
+        virtual geosun::splat::core::Tensor blend_peak_scratch(int /*iter*/) { return {}; }
         // Optional [N] Float32 per-splat behind-surface ghost confidence in [0, 1]
         // plus per-step Float32 front/behind blend mass scratch rows.
         struct BehindDistrustBuffers {
-            lfs::core::Tensor distrust;
-            lfs::core::Tensor step_front;
-            lfs::core::Tensor step_back;
-            lfs::core::Tensor step_confirm;
+            geosun::splat::core::Tensor distrust;
+            geosun::splat::core::Tensor step_front;
+            geosun::splat::core::Tensor step_back;
+            geosun::splat::core::Tensor step_confirm;
         };
         [[nodiscard]] virtual BehindDistrustBuffers behind_distrust_buffers(int /*iter*/) {
             return {};
@@ -109,8 +109,8 @@ namespace lfs::training {
         virtual bool regularize_rendered_only() const { return false; }
 
         // Optional [K, 8] (ax, ay, az, r_sq, bx, by, bz, 0) CUDA camera free-space capsules.
-        [[nodiscard]] virtual const lfs::core::Tensor& camera_free_space_capsules() const {
-            static const lfs::core::Tensor empty;
+        [[nodiscard]] virtual const geosun::splat::core::Tensor& camera_free_space_capsules() const {
+            static const geosun::splat::core::Tensor empty;
             return empty;
         }
     };
@@ -130,4 +130,4 @@ namespace lfs::training {
             std::terminate();
         }
     };
-} // namespace lfs::training
+} // namespace geosun::splat::training

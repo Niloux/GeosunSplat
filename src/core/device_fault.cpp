@@ -14,7 +14,7 @@
 #include <mutex>
 #include <unordered_map>
 
-namespace lfs::core {
+namespace geosun::splat::core {
     namespace {
 
         struct DeviceFaultSlot {
@@ -354,4 +354,4 @@ namespace lfs::core {
         device_fault_slot_consume_or_throw(stream, operation_tag, location);
     }
 
-} // namespace lfs::core
+} // namespace geosun::splat::core

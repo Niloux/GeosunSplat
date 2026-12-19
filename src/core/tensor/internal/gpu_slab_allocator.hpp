@@ -18,7 +18,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace lfs::core {
+namespace geosun::splat::core {
 
     // GPU slab allocator for small allocations (≤256KB). Slabs are committed on
     // first use per size class and divided into fixed-size blocks.
@@ -223,7 +223,7 @@ namespace lfs::core {
                 if (free_status != cudaSuccess) {
                     ensure_cuda_success(
                         free_status, "cudaFree(GPU slab reclaim)",
-                        ::lfs::core::detail::format_cuda_safe(
+                        ::geosun::splat::core::detail::format_cuda_safe(
                             "ptr={}, bytes={}, size_class={}", slab.base, slab.size,
                             slab.size_class),
                         LFS_SOURCE_SITE_CURRENT(), CudaFailureDisposition::LogOnlyNoLatch);
@@ -386,7 +386,7 @@ namespace lfs::core {
             const cudaError_t status = cudaMalloc(&slab_base, slab_size);
             if (status != cudaSuccess) {
                 ensure_cuda_success(status, "cudaMalloc(GPU slab)",
-                                    ::lfs::core::detail::format_cuda_safe("slab_bytes={}, size_class={}", slab_size, size_class),
+                                    ::geosun::splat::core::detail::format_cuda_safe("slab_bytes={}, size_class={}", slab_size, size_class),
                                     LFS_SOURCE_SITE_CURRENT(),
                                     CudaFailureDisposition::LogOnly);
                 return false;
@@ -432,7 +432,7 @@ namespace lfs::core {
                 if (free_status != cudaSuccess) {
                     ensure_cuda_success(
                         free_status, "cudaFree(GPU slab)",
-                        ::lfs::core::detail::format_cuda_safe("ptr={}, bytes={}, size_class={}", slab.base, slab.size,
+                        ::geosun::splat::core::detail::format_cuda_safe("ptr={}, bytes={}, size_class={}", slab.base, slab.size,
                                                               slab.size_class),
                         LFS_SOURCE_SITE_CURRENT(), CudaFailureDisposition::LogOnlyNoLatch);
                 }
@@ -508,11 +508,11 @@ namespace lfs::core {
 
         void publish_reserved_bytes() const {
             try {
-                lfs::diagnostics::VramProfiler::instance().setCudaSlabReservedBytes(stats_.total_slab_memory);
+                geosun::splat::diagnostics::VramProfiler::instance().setCudaSlabReservedBytes(stats_.total_slab_memory);
             } catch (...) {
                 // Diagnostics must never make allocator growth or shutdown fail.
             }
         }
     };
 
-} // namespace lfs::core
+} // namespace geosun::splat::core

@@ -15,7 +15,7 @@
 #include <stdexcept>
 #include <string>
 
-namespace lfs::io {
+namespace geosun::splat::io {
 
     namespace {
 
@@ -503,4 +503,4 @@ namespace lfs::io {
         return true;
     }
 
-} // namespace lfs::io
+} // namespace geosun::splat::io

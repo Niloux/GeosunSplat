@@ -12,7 +12,7 @@
 #include <stdexcept>
 #include <utility>
 
-namespace lfs::core {
+namespace geosun::splat::core {
 
     namespace {
 
@@ -377,4 +377,4 @@ namespace lfs::core {
         return base_params;
     }
 
-} // namespace lfs::core
+} // namespace geosun::splat::core

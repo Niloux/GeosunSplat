@@ -16,7 +16,7 @@
 #include <string>
 #include <vector>
 
-namespace lfs::gui {
+namespace geosun::splat::gui {
 
     class ImageComparePanel {
     public:
@@ -28,7 +28,7 @@ namespace lfs::gui {
             ID3D11Device* d3d_device,
             ID3D11SamplerState* point_sampler,
             CudaViewportRenderer& renderer,
-            lfs::app::TrainingSession& session,
+            geosun::splat::app::TrainingSession& session,
             const std::vector<CameraEntry>& cameras,
             const RenderSettings& render_settings,
             float dpi_scale,
@@ -61,7 +61,7 @@ namespace lfs::gui {
         void stepCamera(const std::vector<CameraEntry>& cams, int delta);
         void selectBoundaryCamera(const std::vector<CameraEntry>& cams, bool from_end);
         void drawToolbar(
-            lfs::app::TrainingSession& session,
+            geosun::splat::app::TrainingSession& session,
             const std::vector<CameraEntry>& cams,
             const RenderSettings& render_settings,
             float dpi_scale,
@@ -127,4 +127,4 @@ namespace lfs::gui {
         int last_seen_iter_ = -1;
     };
 
-} // namespace lfs::gui
+} // namespace geosun::splat::gui

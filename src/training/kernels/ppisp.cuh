@@ -4,7 +4,7 @@
 #pragma once
 #include <cuda_runtime.h>
 
-namespace lfs::training::kernels {
+namespace geosun::splat::training::kernels {
 
     // Forward pass (CHW layout, matches rasterizer output)
     void launch_ppisp_forward_chw(const float* exposure_params, const float* vignetting_params,
@@ -94,4 +94,4 @@ namespace lfs::training::kernels {
     void launch_ppisp_init_identity(float* exposure, float* vignetting, float* color, float* crf, int num_cameras,
                                     int num_frames, cudaStream_t stream = nullptr);
 
-} // namespace lfs::training::kernels
+} // namespace geosun::splat::training::kernels

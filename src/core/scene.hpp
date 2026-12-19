@@ -24,7 +24,7 @@
 #include <utility>
 #include <vector>
 
-namespace lfs::core {
+namespace geosun::splat::core {
 
     using NodeId = int32_t;
     constexpr NodeId NULL_NODE = -1;
@@ -82,13 +82,13 @@ namespace lfs::core {
         NodeType type = NodeType::SPLAT;
         std::string name;
 
-        std::unique_ptr<lfs::core::SplatData> model;
-        std::shared_ptr<lfs::core::PointCloud> point_cloud;
+        std::unique_ptr<geosun::splat::core::SplatData> model;
+        std::shared_ptr<geosun::splat::core::PointCloud> point_cloud;
         std::unique_ptr<CropBoxData> cropbox;
         std::atomic<size_t> gaussian_count{0};
         glm::vec3 centroid{0.0f};
 
-        std::shared_ptr<lfs::core::Camera> camera;
+        std::shared_ptr<geosun::splat::core::Camera> camera;
         int camera_uid = -1;
         bool training_enabled = true;
 
@@ -158,7 +158,7 @@ namespace lfs::core {
 
         void removeNode(std::string name, bool keep_children = false);
         void removeNodeById(NodeId id, bool keep_children = false);
-        void replaceNodeModel(const std::string& name, std::unique_ptr<lfs::core::SplatData> model);
+        void replaceNodeModel(const std::string& name, std::unique_ptr<geosun::splat::core::SplatData> model);
         void setNodeVisibility(const std::string& name, bool visible);
         void setNodeVisibility(NodeId id, bool visible);
         void setNodeLocked(const std::string& name, bool locked);
@@ -169,14 +169,14 @@ namespace lfs::core {
         void clear(bool internal_import = false);
 
         NodeId addGroup(const std::string& name, NodeId parent = NULL_NODE);
-        NodeId addSplat(const std::string& name, std::unique_ptr<lfs::core::SplatData> model,
+        NodeId addSplat(const std::string& name, std::unique_ptr<geosun::splat::core::SplatData> model,
                         NodeId parent = NULL_NODE, Uuid* inserted_uuid = nullptr);
-        NodeId addPointCloud(const std::string& name, std::shared_ptr<lfs::core::PointCloud> point_cloud,
+        NodeId addPointCloud(const std::string& name, std::shared_ptr<geosun::splat::core::PointCloud> point_cloud,
                              NodeId parent = NULL_NODE);
         NodeId addCropBox(const std::string& name, NodeId parent_id, CropRole role = CropRole::Primary);
         NodeId addDataset(const std::string& name);
         NodeId addCameraGroup(const std::string& name, NodeId parent, size_t camera_count);
-        NodeId addCamera(const std::string& name, NodeId parent, std::shared_ptr<lfs::core::Camera> camera);
+        NodeId addCamera(const std::string& name, NodeId parent, std::shared_ptr<geosun::splat::core::Camera> camera);
 
         [[nodiscard]] const glm::mat4& getWorldTransform(NodeId node) const;
         [[nodiscard]] std::vector<NodeId> getRootNodes() const;
@@ -197,32 +197,32 @@ namespace lfs::core {
         [[nodiscard]] const CropBoxData* getCropBoxData(NodeId cropbox_id) const;
         void setCropBoxData(NodeId cropbox_id, const CropBoxData& data);
 
-        void setInitialPointCloud(std::shared_ptr<lfs::core::PointCloud> point_cloud);
-        void setSceneCenter(lfs::core::Tensor scene_center);
+        void setInitialPointCloud(std::shared_ptr<geosun::splat::core::PointCloud> point_cloud);
+        void setSceneCenter(geosun::splat::core::Tensor scene_center);
         void setTrainingDataOrigin(const glm::vec3& origin) { training_data_origin_ = origin; }
         [[nodiscard]] glm::vec3 getTrainingDataOrigin() const { return training_data_origin_; }
         void setImagesHaveAlpha(bool have_alpha) { images_have_alpha_ = have_alpha; }
 
-        [[nodiscard]] std::shared_ptr<lfs::core::PointCloud> getInitialPointCloud() const {
+        [[nodiscard]] std::shared_ptr<geosun::splat::core::PointCloud> getInitialPointCloud() const {
             return initial_point_cloud_;
         }
         [[nodiscard]] const SceneNode* getDatasetPointCloudNode() const;
-        [[nodiscard]] const lfs::core::Tensor& getSceneCenter() const { return scene_center_; }
+        [[nodiscard]] const geosun::splat::core::Tensor& getSceneCenter() const { return scene_center_; }
         [[nodiscard]] bool imagesHaveAlpha() const { return images_have_alpha_; }
         [[nodiscard]] bool hasTrainingData() const;
 
-        [[nodiscard]] std::shared_ptr<lfs::core::Camera> getCameraByUid(int uid);
-        [[nodiscard]] std::shared_ptr<const lfs::core::Camera> getCameraByUid(int uid) const;
-        [[nodiscard]] std::vector<std::shared_ptr<lfs::core::Camera>> getAllCameras() const;
-        [[nodiscard]] std::vector<std::shared_ptr<lfs::core::Camera>> getActiveCameras() const;
+        [[nodiscard]] std::shared_ptr<geosun::splat::core::Camera> getCameraByUid(int uid);
+        [[nodiscard]] std::shared_ptr<const geosun::splat::core::Camera> getCameraByUid(int uid) const;
+        [[nodiscard]] std::vector<std::shared_ptr<geosun::splat::core::Camera>> getAllCameras() const;
+        [[nodiscard]] std::vector<std::shared_ptr<geosun::splat::core::Camera>> getActiveCameras() const;
         [[nodiscard]] size_t getActiveCameraCount() const;
         void setCameraTrainingEnabled(const std::string& name, bool enabled);
         void setCameraTrainingEnabled(NodeId id, bool enabled);
         [[nodiscard]] std::unordered_set<int> getTrainingDisabledCameraUids() const;
         [[nodiscard]] bool isCameraTrainingEnabled(int uid) const;
 
-        [[nodiscard]] lfs::core::SplatData* getTrainingModel();
-        [[nodiscard]] const lfs::core::SplatData* getTrainingModel() const;
+        [[nodiscard]] geosun::splat::core::SplatData* getTrainingModel();
+        [[nodiscard]] const geosun::splat::core::SplatData* getTrainingModel() const;
         [[nodiscard]] size_t getTrainingModelGaussianCount() const;
 
         void setTrainingModelNode(const std::string& name);
@@ -232,7 +232,7 @@ namespace lfs::core {
         [[nodiscard]] const Uuid& getTrainingModelNodeUuid() const { return training_model_uuid_; }
         [[nodiscard]] NodeId getTrainingModelNodeId() const;
 
-        void setTrainingModel(std::unique_ptr<lfs::core::SplatData> splat_data, const std::string& name);
+        void setTrainingModel(std::unique_ptr<geosun::splat::core::SplatData> splat_data, const std::string& name);
         void syncTrainingModelTopology(size_t gaussian_count, bool notify_viewport = true);
 
         [[nodiscard]] size_t getNodeCount() const { return nodes_.size(); }
@@ -262,8 +262,8 @@ namespace lfs::core {
             BorrowSingleIdentity,
         };
 
-        [[nodiscard]] static std::unique_ptr<lfs::core::SplatData> mergeSplatsWithTransforms(
-            const std::vector<std::pair<const lfs::core::SplatData*, glm::mat4>>& splats,
+        [[nodiscard]] static std::unique_ptr<geosun::splat::core::SplatData> mergeSplatsWithTransforms(
+            const std::vector<std::pair<const geosun::splat::core::SplatData*, glm::mat4>>& splats,
             MergeStorageMode storage_mode = MergeStorageMode::Clone,
             int sh_degree_limit = -1);
 
@@ -286,12 +286,12 @@ namespace lfs::core {
         std::atomic<uint64_t> bounds_generation_{1};
         mutable std::atomic<std::shared_mutex*> live_model_mutex_{nullptr};
 
-        std::shared_ptr<lfs::core::PointCloud> initial_point_cloud_;
+        std::shared_ptr<geosun::splat::core::PointCloud> initial_point_cloud_;
         glm::vec3 training_data_origin_{0.0f};
-        lfs::core::Tensor scene_center_;
+        geosun::splat::core::Tensor scene_center_;
         bool images_have_alpha_ = false;
         Uuid training_model_uuid_;
         std::string training_model_node_;
     };
 
-} // namespace lfs::core
+} // namespace geosun::splat::core

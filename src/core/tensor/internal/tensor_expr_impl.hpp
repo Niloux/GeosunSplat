@@ -19,7 +19,7 @@
 #include <optional>
 #include <typeinfo>
 
-namespace lfs::core {
+namespace geosun::splat::core {
 
     template <typename Derived>
     Tensor TensorExpr<Derived>::eval() const {
@@ -1135,4 +1135,4 @@ namespace lfs::core {
         return reshaped;
     }
 
-} // namespace lfs::core
+} // namespace geosun::splat::core

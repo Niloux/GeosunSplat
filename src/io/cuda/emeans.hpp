@@ -7,9 +7,9 @@
 #include "core/tensor.hpp"
 #include <tuple>
 
-namespace lfs::io {
+namespace geosun::splat::io {
 
-    using lfs::core::Tensor;
+    using geosun::splat::core::Tensor;
 
     /**
      * @brief e-means (EMA mini-batch k-means, arXiv:2611.09501) over resident swizzled shN.
@@ -34,4 +34,4 @@ namespace lfs::io {
     void assign_sh3_labels(const Tensor& shN_swizzled, const Tensor& centroids,
                            const Tensor& centroid_norms, Tensor& labels, bool fast, bool have_labels = false);
 
-} // namespace lfs::io
+} // namespace geosun::splat::io

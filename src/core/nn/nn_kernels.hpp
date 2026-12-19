@@ -7,9 +7,9 @@
 #include <cstddef>
 #include <cuda_runtime.h>
 
-namespace lfs::core::nn::kernels {
+namespace geosun::splat::core::nn::kernels {
 
-    // Activation integers match lfs::core::nn::Activation.
+    // Activation integers match geosun::splat::core::nn::Activation.
     // Coord/resize integers match CoordTransform / ResizeMode.
 
     // trans_c stores C as [N, M] (column-major / NCHW) instead of [M, N].
@@ -93,4 +93,4 @@ namespace lfs::core::nn::kernels {
     void channel_bias(void* nchw, const void* bias, int n, int c, int spatial, DataType dtype,
                       cudaStream_t stream);
 
-} // namespace lfs::core::nn::kernels
+} // namespace geosun::splat::core::nn::kernels

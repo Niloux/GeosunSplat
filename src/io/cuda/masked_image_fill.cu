@@ -11,16 +11,16 @@
 #include <stdexcept>
 #include <type_traits>
 
-namespace lfs::io {
+namespace geosun::splat::io {
     namespace {
         constexpr unsigned missing = 0xffffffffu;
         constexpr int tile = 16, radius = 16, extent = tile + 2 * radius;
         template <typename T>
         __device__ float alpha_value(T value) {
             if constexpr (std::is_same_v<T, uint8_t>)
-                return lfs::core::cuda::normalize_mask_byte(value);
+                return geosun::splat::core::cuda::normalize_mask_byte(value);
             else if constexpr (std::is_same_v<T, uint16_t>)
-                return lfs::core::cuda::normalize_mask_u16_value(value);
+                return geosun::splat::core::cuda::normalize_mask_u16_value(value);
             else
                 return value;
         }
@@ -33,7 +33,7 @@ namespace lfs::io {
             unsigned cand_any = missing;
             if (i < count) {
                 float value = alpha        ? alpha_value(image[static_cast<size_t>(i) * channels + 3])
-                              : mask_bytes ? lfs::core::cuda::normalize_mask_byte(mask_bytes[i])
+                              : mask_bytes ? geosun::splat::core::cuda::normalize_mask_byte(mask_bytes[i])
                                            : mask[i];
                 if (invert)
                     value = __fsub_rn(1.f, value);
@@ -45,7 +45,7 @@ namespace lfs::io {
                         state = 1;
                 } else {
                     const bool retained = threshold > 0.f
-                                              ? lfs::core::cuda::mask_value_at_least(value, threshold)
+                                              ? geosun::splat::core::cuda::mask_value_at_least(value, threshold)
                                               : value > 0.f;
                     if (retained)
                         state = 2;
@@ -135,11 +135,11 @@ namespace lfs::io {
                     nearest == missing ? T{} : image[static_cast<size_t>(nearest) * channels + c];
         }
         template <typename T>
-        void launch(lfs::core::Tensor& image, const lfs::core::Tensor& mask, const MaskedImageFill& policy,
+        void launch(geosun::splat::core::Tensor& image, const geosun::splat::core::Tensor& mask, const MaskedImageFill& policy,
                     uint8_t* keep, unsigned* first, cudaStream_t stream) {
             const int h = image.shape()[0], w = image.shape()[1], c = image.shape()[2];
-            const float* values = policy.alpha || mask.dtype() == lfs::core::DataType::UInt8 ? nullptr : mask.ptr<float>();
-            const uint8_t* bytes = !policy.alpha && mask.dtype() == lfs::core::DataType::UInt8 ? mask.ptr<uint8_t>() : nullptr;
+            const float* values = policy.alpha || mask.dtype() == geosun::splat::core::DataType::UInt8 ? nullptr : mask.ptr<float>();
+            const uint8_t* bytes = !policy.alpha && mask.dtype() == geosun::splat::core::DataType::UInt8 ? mask.ptr<uint8_t>() : nullptr;
             make_keep<<<(static_cast<size_t>(h) * w + 255) / 256, 256, 0, stream>>>(
                 static_cast<const T*>(image.data_ptr()), values, bytes, keep, first,
                 h * w, c, policy.alpha, policy.invert, policy.threshold, policy.keep_high_band,
@@ -150,8 +150,8 @@ namespace lfs::io {
             LFS_CUDA_CHECK_MSG(cudaGetLastError(), "fill ignored image pixels");
         }
     } // namespace
-    void fill_masked_image(lfs::core::Tensor& image, const MaskedImageFill& policy, cudaStream_t stream) {
-        using namespace lfs::core;
+    void fill_masked_image(geosun::splat::core::Tensor& image, const MaskedImageFill& policy, cudaStream_t stream) {
+        using namespace geosun::splat::core;
         if (image.ndim() != 3 || (image.shape()[2] != 3 && image.shape()[2] != 4) ||
             image.device() != Device::CUDA || (policy.alpha && image.shape()[2] != 4))
             throw std::invalid_argument(masked_image_fill_error());
@@ -184,7 +184,7 @@ namespace lfs::io {
                 mask = mask.to(DataType::Float32);
             if (!source_grid) {
                 if (mask.dtype() == DataType::UInt8)
-                    mask = lfs::core::cuda::normalize_mask_bytes(mask);
+                    mask = geosun::splat::core::cuda::normalize_mask_bytes(mask);
                 // An output-grid mask is expanded before source RGB fill.
                 mask = nn::resize2d(mask.reshape({1, 1, static_cast<int>(mask.shape()[0]), static_cast<int>(mask.shape()[1])}),
                                     static_cast<int>(image.shape()[0]), static_cast<int>(image.shape()[1]),
@@ -208,4 +208,4 @@ namespace lfs::io {
         else
             throw std::invalid_argument(masked_image_fill_error());
     }
-} // namespace lfs::io
+} // namespace geosun::splat::io

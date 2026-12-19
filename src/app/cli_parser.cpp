@@ -27,7 +27,7 @@
 #include <string_view>
 #include <vector>
 
-namespace lfs::app {
+namespace geosun::splat::app {
 
     namespace {
 
@@ -51,11 +51,11 @@ namespace lfs::app {
 
         [[nodiscard]] std::filesystem::path absolute_input_path(const std::string& raw) {
             std::error_code ec;
-            auto p = lfs::core::utf8_to_path(raw);
+            auto p = geosun::splat::core::utf8_to_path(raw);
             if (!p.is_absolute()) {
                 p = std::filesystem::absolute(p, ec);
             }
-            auto canonical = lfs::core::native_fs::weakly_canonical(p, ec);
+            auto canonical = geosun::splat::core::native_fs::weakly_canonical(p, ec);
             return ec ? p.lexically_normal() : canonical;
         }
 
@@ -87,8 +87,8 @@ namespace lfs::app {
 
         [[nodiscard]] std::expected<void, std::string> append_export_formats(
             const std::string_view raw,
-            std::vector<lfs::core::param::OutputFormat>& out) {
-            using lfs::core::param::OutputFormat;
+            std::vector<geosun::splat::core::param::OutputFormat>& out) {
+            using geosun::splat::core::param::OutputFormat;
             size_t start = 0;
             bool any = false;
             while (start < raw.size()) {
@@ -154,7 +154,7 @@ namespace lfs::app {
         std::string output_name_str;
         std::string cancel_event_str;
         std::string progress_file_str;
-        std::vector<lfs::core::param::OutputFormat> export_formats;
+        std::vector<geosun::splat::core::param::OutputFormat> export_formats;
         std::optional<int> cli_iter;
         std::optional<int> cli_max_cap;
         std::optional<int> cli_gpu;
@@ -299,12 +299,12 @@ namespace lfs::app {
             return std::unexpected("Missing required option: --output-path");
         }
 
-        auto params = std::make_unique<lfs::core::param::TrainingParameters>(default_training_parameters());
+        auto params = std::make_unique<geosun::splat::core::param::TrainingParameters>(default_training_parameters());
         params->include_provenance = false;
         params->optimization.headless = true;
 
         const std::filesystem::path resolved_data_path = absolute_input_path(data_path_str);
-        const std::filesystem::path resolved_output_path = lfs::core::utf8_to_path(output_path_str);
+        const std::filesystem::path resolved_output_path = geosun::splat::core::utf8_to_path(output_path_str);
 
         params->dataset.data_path = resolved_data_path;
         params->dataset.output_path = resolved_output_path;
@@ -320,24 +320,24 @@ namespace lfs::app {
         params->skip_export_on_cancel = skip_export_on_cancel;
         params->cancel_event_name = std::move(cancel_event_str);
         if (!progress_file_str.empty()) {
-            params->progress_file = lfs::core::utf8_to_path(progress_file_str);
+            params->progress_file = geosun::splat::core::utf8_to_path(progress_file_str);
         }
 
         params->gpu_device = cli_gpu;
         if (cli_gpu.has_value()) {
-            if (const auto gpu_res = lfs::core::select_cuda_device(cli_gpu, 0); !gpu_res) {
+            if (const auto gpu_res = geosun::splat::core::select_cuda_device(cli_gpu, 0); !gpu_res) {
                 return std::unexpected(std::string(gpu_res.error().user_message()));
             }
         } else {
-            (void)lfs::core::select_cuda_device(std::nullopt, 0);
+            (void)geosun::splat::core::select_cuda_device(std::nullopt, 0);
         }
 
-        const auto bundle = lfs::io::read_scene_bundle_cached(resolved_data_path / "scene.dat");
+        const auto bundle = geosun::splat::io::read_scene_bundle_cached(resolved_data_path / "scene.dat");
         if (!bundle) {
             return std::unexpected(bundle.error());
         }
 
-        lfs::io::ScenePolicyOptions policy_opts;
+        geosun::splat::io::ScenePolicyOptions policy_opts;
         policy_opts.apply_adaptive_schedule = true;
         if (cli_iter) {
             policy_opts.explicit_iterations = static_cast<size_t>(*cli_iter);
@@ -347,7 +347,7 @@ namespace lfs::app {
         if (cli_max_cap) {
             policy_opts.explicit_max_cap = *cli_max_cap;
         }
-        if (const auto res = lfs::io::apply_scene_bundle_policy(*params, **bundle, policy_opts); !res) {
+        if (const auto res = geosun::splat::io::apply_scene_bundle_policy(*params, **bundle, policy_opts); !res) {
             return std::unexpected(res.error());
         }
 
@@ -357,11 +357,11 @@ namespace lfs::app {
 
         {
             std::error_code ec;
-            lfs::core::native_fs::create_directories(params->dataset.output_path, ec);
+            geosun::splat::core::native_fs::create_directories(params->dataset.output_path, ec);
             if (ec) {
                 return std::unexpected(std::format(
                     "Failed to create output directory '{}'",
-                    lfs::core::path_to_utf8(params->dataset.output_path)));
+                    geosun::splat::core::path_to_utf8(params->dataset.output_path)));
             }
         }
 
@@ -373,7 +373,7 @@ namespace lfs::app {
         return out;
     }
 
-} // namespace lfs::app
+} // namespace geosun::splat::app
 
 #else
 
@@ -402,7 +402,7 @@ namespace lfs::app {
 #include <unordered_map>
 #include <vector>
 
-namespace lfs::app {
+namespace geosun::splat::app {
 
     namespace {
 
@@ -511,35 +511,35 @@ namespace lfs::app {
 
         std::string optimization_default_display(
             const OptimizationCliBinding& binding,
-            const lfs::core::prop::PropertyMeta& meta) {
+            const geosun::splat::core::prop::PropertyMeta& meta) {
             if (!meta.getter) {
                 throw std::runtime_error("Optimization property has no getter: " + meta.id);
             }
-            auto defaults = lfs::core::param::OptimizationParameters::mrnf_defaults();
-            const auto ref = lfs::core::prop::PropertyObjectRef::cpp(&defaults);
+            auto defaults = geosun::splat::core::param::OptimizationParameters::mrnf_defaults();
+            const auto ref = geosun::splat::core::prop::PropertyObjectRef::cpp(&defaults);
             const auto value = meta.getter(ref);
 
             std::string display;
             switch (meta.type) {
-            case lfs::core::prop::PropType::Bool:
+            case geosun::splat::core::prop::PropType::Bool:
                 display = std::any_cast<bool>(value) ? "true" : "false";
                 break;
-            case lfs::core::prop::PropType::Int:
+            case geosun::splat::core::prop::PropType::Int:
                 display = std::format("{}", std::any_cast<int>(value));
                 break;
-            case lfs::core::prop::PropType::SizeT:
+            case geosun::splat::core::prop::PropType::SizeT:
                 display = std::format("{}", std::any_cast<size_t>(value));
                 break;
-            case lfs::core::prop::PropType::Float:
+            case geosun::splat::core::prop::PropType::Float:
                 display = std::format("{}", std::any_cast<float>(value));
                 break;
-            case lfs::core::prop::PropType::String:
+            case geosun::splat::core::prop::PropType::String:
                 display = std::any_cast<std::string>(value);
                 if (display.empty()) {
                     display = "none";
                 }
                 break;
-            case lfs::core::prop::PropType::Enum: {
+            case geosun::splat::core::prop::PropType::Enum: {
                 const int enum_value = std::any_cast<int>(value);
                 const auto item = std::ranges::find_if(meta.enum_items, [enum_value](const auto& candidate) {
                     return candidate.value == enum_value;
@@ -561,12 +561,12 @@ namespace lfs::app {
         }
 
         std::string optimization_cli_help(const std::string_view flag) {
-            lfs::core::param::ensure_optimization_properties_registered();
+            geosun::splat::core::param::ensure_optimization_properties_registered();
             const auto binding = std::ranges::find(OPTIMIZATION_CLI_BINDINGS, flag, &OptimizationCliBinding::flag);
             if (binding == OPTIMIZATION_CLI_BINDINGS.end()) {
                 throw std::invalid_argument("Unknown optimization CLI flag: " + std::string(flag));
             }
-            const auto meta = lfs::core::prop::PropertyRegistry::instance().get_property(
+            const auto meta = geosun::splat::core::prop::PropertyRegistry::instance().get_property(
                 "optimization", std::string(binding->property_id));
             if (!meta) {
                 throw std::runtime_error("Missing optimization property for CLI flag: " + std::string(flag));
@@ -590,12 +590,12 @@ namespace lfs::app {
                 return false;
             }
             const auto stem = to_lower_ascii(
-                lfs::core::path_to_utf8(lfs::core::utf8_to_path(argv0).stem()));
+                geosun::splat::core::path_to_utf8(geosun::splat::core::utf8_to_path(argv0).stem()));
             return stem == "geosun_3dgs_train" || stem == "geosunsplat_headless" || stem == "lfs_train";
         }
 
         std::filesystem::path absolute_input_path(const std::string& value) {
-            const auto path = lfs::core::utf8_to_path(value);
+            const auto path = geosun::splat::core::utf8_to_path(value);
             std::error_code error;
             auto absolute = std::filesystem::absolute(path, error);
             return error ? path : absolute.lexically_normal();
@@ -649,7 +649,7 @@ namespace lfs::app {
             "reuses its full-image map; LPIPS and FLIP run once per set. Needs --eval-mask (default: mask)";
 
         std::expected<std::string, std::string> parse_eval_mask_report(const std::string_view value) {
-            const auto sets = lfs::core::param::parse_eval_pixel_sets(value);
+            const auto sets = geosun::splat::core::param::parse_eval_pixel_sets(value);
             if (!sets || sets->empty()) {
                 return std::unexpected(std::format(
                     "Invalid --eval-mask-report '{}': {}. Use a comma list of mask, unmasked "
@@ -659,7 +659,7 @@ namespace lfs::app {
             }
             std::string list;
             for (const auto set : *sets) {
-                list += std::format("{}{}", list.empty() ? "" : ",", lfs::core::param::eval_pixel_set_name(set));
+                list += std::format("{}{}", list.empty() ? "" : ",", geosun::splat::core::param::eval_pixel_set_name(set));
             }
             return list;
         }
@@ -671,63 +671,63 @@ namespace lfs::app {
             if (spec == "none") {
                 return std::string{};
             }
-            if (lfs::core::param::is_eval_mask_cropbox(spec)) {
+            if (geosun::splat::core::param::is_eval_mask_cropbox(spec)) {
                 return std::string(spec);
             }
-            if (const auto file = lfs::core::param::eval_mask_splat_file(spec)) {
-                const auto normalized = lfs::core::param::normalize_eval_mask(spec);
+            if (const auto file = geosun::splat::core::param::eval_mask_splat_file(spec)) {
+                const auto normalized = geosun::splat::core::param::normalize_eval_mask(spec);
                 std::error_code error;
-                if (!lfs::core::native_fs::is_regular_file(
-                        lfs::core::utf8_to_path(std::string(*lfs::core::param::eval_mask_splat_file(normalized))),
+                if (!geosun::splat::core::native_fs::is_regular_file(
+                        geosun::splat::core::utf8_to_path(std::string(*geosun::splat::core::param::eval_mask_splat_file(normalized))),
                         error)) {
                     return std::unexpected(std::format("Evaluation splat file does not exist: {}", *file));
                 }
                 return normalized;
             }
-            if (const auto file = lfs::core::param::eval_mask_points_file(spec)) {
-                const auto normalized = lfs::core::param::normalize_eval_mask(spec);
+            if (const auto file = geosun::splat::core::param::eval_mask_points_file(spec)) {
+                const auto normalized = geosun::splat::core::param::normalize_eval_mask(spec);
                 std::error_code error;
-                if (!lfs::core::native_fs::is_regular_file(
-                        lfs::core::utf8_to_path(std::string(*lfs::core::param::eval_mask_points_file(normalized))),
+                if (!geosun::splat::core::native_fs::is_regular_file(
+                        geosun::splat::core::utf8_to_path(std::string(*geosun::splat::core::param::eval_mask_points_file(normalized))),
                         error)) {
                     return std::unexpected(std::format("Evaluation points file does not exist: {}", *file));
                 }
                 return normalized;
             }
-            if (lfs::core::param::is_eval_mask_points(spec)) {
-                if (!lfs::core::param::parse_eval_mask_points(spec)) {
+            if (geosun::splat::core::param::is_eval_mask_points(spec)) {
+                if (!geosun::splat::core::param::parse_eval_mask_points(spec)) {
                     return std::unexpected(std::format(
                         "Invalid --eval-mask '{}'. Points need whole numbers radius,close with radius 0..32 and close 0..64",
                         spec));
                 }
-                return lfs::core::param::normalize_eval_mask(spec);
+                return geosun::splat::core::param::normalize_eval_mask(spec);
             }
-            if (lfs::core::param::is_eval_mask_depth(spec)) {
-                if (!lfs::core::param::parse_eval_mask_depth(spec)) {
+            if (geosun::splat::core::param::is_eval_mask_depth(spec)) {
+                if (!geosun::splat::core::param::parse_eval_mask_depth(spec)) {
                     return std::unexpected(std::format(
                         "Invalid --eval-mask '{}'. A depth range needs near,far with 0 <= near < far",
                         spec));
                 }
-                return lfs::core::param::normalize_eval_mask(spec);
+                return geosun::splat::core::param::normalize_eval_mask(spec);
             }
-            if (lfs::core::param::is_eval_mask_folder(spec)) {
-                const auto normalized = lfs::core::param::normalize_eval_mask(spec);
+            if (geosun::splat::core::param::is_eval_mask_folder(spec)) {
+                const auto normalized = geosun::splat::core::param::normalize_eval_mask(spec);
                 std::error_code error;
-                if (lfs::core::param::eval_mask_folder(spec).empty() ||
-                    !lfs::core::native_fs::is_directory(
-                        lfs::core::utf8_to_path(std::string(lfs::core::param::eval_mask_folder(normalized))),
+                if (geosun::splat::core::param::eval_mask_folder(spec).empty() ||
+                    !geosun::splat::core::native_fs::is_directory(
+                        geosun::splat::core::utf8_to_path(std::string(geosun::splat::core::param::eval_mask_folder(normalized))),
                         error)) {
                     return std::unexpected(std::format("Evaluation mask folder does not exist: {}", spec.substr(6)));
                 }
                 return normalized;
             }
-            if (lfs::core::param::is_eval_mask_box(spec)) {
-                if (!lfs::core::param::parse_eval_mask_box(spec)) {
+            if (geosun::splat::core::param::is_eval_mask_box(spec)) {
+                if (!geosun::splat::core::param::parse_eval_mask_box(spec)) {
                     return std::unexpected(std::format(
                         "Invalid --eval-mask '{}'. A box needs six numbers x0,y0,z0,x1,y1,z1 with each minimum below its maximum",
                         spec));
                 }
-                return lfs::core::param::normalize_eval_mask(spec);
+                return geosun::splat::core::param::normalize_eval_mask(spec);
             }
             const auto separator = spec.find(':');
             const auto source = separator == std::string_view::npos ? spec : spec.substr(0, separator);
@@ -737,16 +737,16 @@ namespace lfs::app {
             if (separator == std::string_view::npos || separator + 1 == spec.size()) {
                 return std::unexpected(std::format("Invalid --eval-mask. {}", expected));
             }
-            const auto path = lfs::core::param::normalize_eval_mask(spec.substr(separator + 1));
+            const auto path = geosun::splat::core::param::normalize_eval_mask(spec.substr(separator + 1));
             std::error_code error;
-            if (!lfs::core::native_fs::is_regular_file(lfs::core::utf8_to_path(path), error)) {
+            if (!geosun::splat::core::native_fs::is_regular_file(geosun::splat::core::utf8_to_path(path), error)) {
                 return std::unexpected(std::format("Evaluation mesh file does not exist: {}", path));
             }
             return path;
         }
 
-        std::optional<lfs::core::param::BackgroundMode> parse_bg_mode(const std::string& mode) {
-            using lfs::core::param::BackgroundMode;
+        std::optional<geosun::splat::core::param::BackgroundMode> parse_bg_mode(const std::string& mode) {
+            using geosun::splat::core::param::BackgroundMode;
             if (mode == "solidcolor")
                 return BackgroundMode::SolidColor;
             if (mode == "image")
@@ -840,24 +840,24 @@ namespace lfs::app {
             return freeze;
         }
 
-        bool parse_log_level(const std::string& level_str, lfs::core::LogLevel& level, std::string& error) {
+        bool parse_log_level(const std::string& level_str, geosun::splat::core::LogLevel& level, std::string& error) {
             const std::string normalized = to_lower_ascii(level_str);
             if (normalized == "trace")
-                level = lfs::core::LogLevel::Trace;
+                level = geosun::splat::core::LogLevel::Trace;
             else if (normalized == "debug")
-                level = lfs::core::LogLevel::Debug;
+                level = geosun::splat::core::LogLevel::Debug;
             else if (normalized == "info")
-                level = lfs::core::LogLevel::Info;
+                level = geosun::splat::core::LogLevel::Info;
             else if (normalized == "perf" || normalized == "performance")
-                level = lfs::core::LogLevel::Performance;
+                level = geosun::splat::core::LogLevel::Performance;
             else if (normalized == "warn" || normalized == "warning")
-                level = lfs::core::LogLevel::Warn;
+                level = geosun::splat::core::LogLevel::Warn;
             else if (normalized == "error")
-                level = lfs::core::LogLevel::Error;
+                level = geosun::splat::core::LogLevel::Error;
             else if (normalized == "critical")
-                level = lfs::core::LogLevel::Critical;
+                level = geosun::splat::core::LogLevel::Critical;
             else if (normalized == "off")
-                level = lfs::core::LogLevel::Off;
+                level = geosun::splat::core::LogLevel::Off;
             else {
                 error = std::format(
                     "Invalid log level '{}'. Use: trace, debug, info, perf, warn, error, critical, off",
@@ -867,8 +867,8 @@ namespace lfs::app {
             return true;
         }
 
-        std::optional<lfs::core::param::OutputFormat> parse_export_format(const std::string& str) {
-            using lfs::core::param::OutputFormat;
+        std::optional<geosun::splat::core::param::OutputFormat> parse_export_format(const std::string& str) {
+            using geosun::splat::core::param::OutputFormat;
             const std::string lower = to_lower_ascii(str);
             if (lower == "ply" || lower == ".ply")
                 return OutputFormat::PLY;
@@ -877,9 +877,9 @@ namespace lfs::app {
             return std::nullopt;
         }
 
-        std::expected<std::vector<lfs::core::param::OutputFormat>, std::string> parse_export_format_list(
+        std::expected<std::vector<geosun::splat::core::param::OutputFormat>, std::string> parse_export_format_list(
             const std::string& formats_str) {
-            std::vector<lfs::core::param::OutputFormat> formats;
+            std::vector<geosun::splat::core::param::OutputFormat> formats;
             size_t start = 0;
             while (start < formats_str.size()) {
                 size_t end = formats_str.find(',', start);
@@ -905,32 +905,32 @@ namespace lfs::app {
         }
 
         bool is_supported_view_extension(const std::filesystem::path& p) {
-            const auto ext = to_lower_ascii(lfs::core::path_to_utf8(p.extension()));
+            const auto ext = to_lower_ascii(geosun::splat::core::path_to_utf8(p.extension()));
             return ext == ".ply" || ext == ".sog" || ext == ".resume";
         }
 
         std::expected<std::filesystem::path, std::string> resolve_view_file(const std::filesystem::path& view_path) {
-            if (!lfs::core::native_fs::exists(view_path)) {
-                return std::unexpected(std::format("Path does not exist: {}", lfs::core::path_to_utf8(view_path)));
+            if (!geosun::splat::core::native_fs::exists(view_path)) {
+                return std::unexpected(std::format("Path does not exist: {}", geosun::splat::core::path_to_utf8(view_path)));
             }
-            if (lfs::core::native_fs::is_directory(view_path)) {
+            if (geosun::splat::core::native_fs::is_directory(view_path)) {
                 std::vector<std::filesystem::path> found;
-                for (const auto& entry : lfs::core::native_fs::directory_iterator(view_path)) {
-                    if (lfs::core::native_fs::entry_is_regular_file(view_path, entry) &&
+                for (const auto& entry : geosun::splat::core::native_fs::directory_iterator(view_path)) {
+                    if (geosun::splat::core::native_fs::entry_is_regular_file(view_path, entry) &&
                         is_supported_view_extension(entry.path())) {
-                        found.push_back(lfs::core::native_fs::entry_path(view_path, entry.path()));
+                        found.push_back(geosun::splat::core::native_fs::entry_path(view_path, entry.path()));
                     }
                 }
                 std::ranges::sort(found);
                 if (found.empty()) {
                     return std::unexpected(
-                        std::format("No supported files found in: {}", lfs::core::path_to_utf8(view_path)));
+                        std::format("No supported files found in: {}", geosun::splat::core::path_to_utf8(view_path)));
                 }
                 return found.front();
             }
             if (!is_supported_view_extension(view_path)) {
                 return std::unexpected(
-                    std::format("Unsupported file format: {}", lfs::core::path_to_utf8(view_path)));
+                    std::format("Unsupported file format: {}", geosun::splat::core::path_to_utf8(view_path)));
             }
             return view_path;
         }
@@ -947,7 +947,7 @@ namespace lfs::app {
                   ratio(group, "value", "LOD keep ratio (default: 0.5)", {"lod-ratio"}),
                   chunk_extent(group, "value", "Leaf extent in world units (default: 16)", {"lod-chunk-extent"}) {}
 
-            bool read(lfs::core::param::TrainingParameters& params) {
+            bool read(geosun::splat::core::param::TrainingParameters& params) {
                 if (iterations)
                     params.sog_iterations = ::args::get(iterations);
                 if (levels)
@@ -968,14 +968,14 @@ namespace lfs::app {
             }
         };
 
-        const std::unordered_map<std::string, lfs::core::param::EvalSpace> EVAL_SPACES{
-            {"distorted", lfs::core::param::EvalSpace::Distorted},
-            {"undistorted", lfs::core::param::EvalSpace::Undistorted}};
-        const std::unordered_map<std::string, lfs::core::param::EvalBitDepth> EVAL_BIT_DEPTHS{
-            {"auto", lfs::core::param::EvalBitDepth::Auto},
-            {"8", lfs::core::param::EvalBitDepth::Eight},
-            {"16", lfs::core::param::EvalBitDepth::Sixteen},
-            {"float", lfs::core::param::EvalBitDepth::Float}};
+        const std::unordered_map<std::string, geosun::splat::core::param::EvalSpace> EVAL_SPACES{
+            {"distorted", geosun::splat::core::param::EvalSpace::Distorted},
+            {"undistorted", geosun::splat::core::param::EvalSpace::Undistorted}};
+        const std::unordered_map<std::string, geosun::splat::core::param::EvalBitDepth> EVAL_BIT_DEPTHS{
+            {"auto", geosun::splat::core::param::EvalBitDepth::Auto},
+            {"8", geosun::splat::core::param::EvalBitDepth::Eight},
+            {"16", geosun::splat::core::param::EvalBitDepth::Sixteen},
+            {"float", geosun::splat::core::param::EvalBitDepth::Float}};
 
     } // namespace
 
@@ -984,7 +984,7 @@ namespace lfs::app {
         const char* const* argv,
         const bool gui_available) {
         try {
-            lfs::core::param::ensure_optimization_properties_registered();
+            geosun::splat::core::param::ensure_optimization_properties_registered();
 
             std::vector<std::string> args;
             if (argc > 0 && argv != nullptr) {
@@ -1195,13 +1195,13 @@ namespace lfs::app {
             ::args::Flag no_error_map(
                 training_group, "no_error_map",
                 optimization_cli_help("--no-error-map"), {"no-error-map"});
-            ::args::MapFlag<std::string, lfs::core::param::DensifyErrorMap> densify_error_map(
+            ::args::MapFlag<std::string, geosun::splat::core::param::DensifyErrorMap> densify_error_map(
                 training_group, "densify_error_map",
                 optimization_cli_help("--densify-error-map"),
                 {"densify-error-map"},
-                std::unordered_map<std::string, lfs::core::param::DensifyErrorMap>{
-                    {"ssim", lfs::core::param::DensifyErrorMap::Ssim},
-                    {"ssim_cs", lfs::core::param::DensifyErrorMap::SsimCs}});
+                std::unordered_map<std::string, geosun::splat::core::param::DensifyErrorMap>{
+                    {"ssim", geosun::splat::core::param::DensifyErrorMap::Ssim},
+                    {"ssim_cs", geosun::splat::core::param::DensifyErrorMap::SsimCs}});
             ::args::ValueFlag<float> max_screen_share(
                 training_group, "max_screen_share",
                 optimization_cli_help("--max-screen-share"), {"max-screen-share"});
@@ -1292,14 +1292,14 @@ namespace lfs::app {
                 dataset_group, "amount",
                 "Sharpen training images once as they are loaded and cached, 0 to 5 (default: 0)",
                 {"sharpen-amount"});
-            ::args::MapFlag<std::string, lfs::core::SharpenKernel> sharpen_kernel(
+            ::args::MapFlag<std::string, geosun::splat::core::SharpenKernel> sharpen_kernel(
                 dataset_group, "kernel",
                 "Sharpening filter used when --sharpen-amount is above 0: usm, laplacian4, laplacian8 (default: usm)",
                 {"sharpen-kernel"},
-                std::unordered_map<std::string, lfs::core::SharpenKernel>{
-                    {"usm", lfs::core::SharpenKernel::Usm},
-                    {"laplacian4", lfs::core::SharpenKernel::Laplacian4},
-                    {"laplacian8", lfs::core::SharpenKernel::Laplacian8}});
+                std::unordered_map<std::string, geosun::splat::core::SharpenKernel>{
+                    {"usm", geosun::splat::core::SharpenKernel::Usm},
+                    {"laplacian4", geosun::splat::core::SharpenKernel::Laplacian4},
+                    {"laplacian8", geosun::splat::core::SharpenKernel::Laplacian8}});
             ::args::ValueFlag<float> sharpen_radius(
                 dataset_group, "px",
                 "Unsharp mask blur radius in pixels, 0.3 to 10; usm only (default: 1)",
@@ -1322,16 +1322,16 @@ namespace lfs::app {
             // =========================================================================
             ::args::Group mask_sep(parser, " ");
             ::args::Group mask_group(parser, "MASK / DEPTH / NORMAL OPTIONS:");
-            ::args::MapFlag<std::string, lfs::core::param::MaskMode> mask_mode(
+            ::args::MapFlag<std::string, geosun::splat::core::param::MaskMode> mask_mode(
                 mask_group, "mask_mode",
                 optimization_cli_help("--mask-mode"),
                 {"mask-mode"},
-                std::unordered_map<std::string, lfs::core::param::MaskMode>{
-                    {"none", lfs::core::param::MaskMode::None},
-                    {"segment", lfs::core::param::MaskMode::Segment},
-                    {"ignore", lfs::core::param::MaskMode::Ignore},
-                    {"segment_and_ignore", lfs::core::param::MaskMode::SegmentAndIgnore},
-                    {"alpha_consistent", lfs::core::param::MaskMode::AlphaConsistent}});
+                std::unordered_map<std::string, geosun::splat::core::param::MaskMode>{
+                    {"none", geosun::splat::core::param::MaskMode::None},
+                    {"segment", geosun::splat::core::param::MaskMode::Segment},
+                    {"ignore", geosun::splat::core::param::MaskMode::Ignore},
+                    {"segment_and_ignore", geosun::splat::core::param::MaskMode::SegmentAndIgnore},
+                    {"alpha_consistent", geosun::splat::core::param::MaskMode::AlphaConsistent}});
             ::args::Flag invert_masks(
                 mask_group, "invert_masks",
                 optimization_cli_help("--invert-masks"), {"invert-masks"});
@@ -1442,10 +1442,10 @@ namespace lfs::app {
                 output_group, "model_path",
                 "Offline evaluation mode: score an exported .ply or .sog model without training",
                 {"eval-only"});
-            ::args::MapFlag<std::string, lfs::core::param::EvalSpace> eval_space(
+            ::args::MapFlag<std::string, geosun::splat::core::param::EvalSpace> eval_space(
                 output_group, "eval_space",
                 optimization_cli_help("--eval-space"), {"eval-space"}, EVAL_SPACES);
-            ::args::MapFlag<std::string, lfs::core::param::EvalBitDepth> eval_bit_depth(
+            ::args::MapFlag<std::string, geosun::splat::core::param::EvalBitDepth> eval_bit_depth(
                 output_group, "eval_bit_depth",
                 optimization_cli_help("--eval-bit-depth"), {"eval-bit-depth"}, EVAL_BIT_DEPTHS);
             ::args::ValueFlag<std::string> eval_mask(
@@ -1582,10 +1582,10 @@ namespace lfs::app {
 
             // Resolve logger configuration (applied by the executable after early exits and output_path resolution)
             {
-                auto level = lfs::core::LogLevel::Info;
+                auto level = geosun::splat::core::LogLevel::Info;
 
-                auto env_level = lfs::core::environment::value("GSPLAT_LOG_LEVEL");
-                if (const auto geosun_level = lfs::core::environment::value("GEOSUN_LOG_LEVEL")) {
+                auto env_level = geosun::splat::core::environment::value("GSPLAT_LOG_LEVEL");
+                if (const auto geosun_level = geosun::splat::core::environment::value("GEOSUN_LOG_LEVEL")) {
                     env_level = geosun_level;
                 }
                 if (env_level) {
@@ -1595,10 +1595,10 @@ namespace lfs::app {
                     }
                 }
                 if (verbose) {
-                    level = lfs::core::LogLevel::Debug;
+                    level = geosun::splat::core::LogLevel::Debug;
                 }
                 if (quiet) {
-                    level = lfs::core::LogLevel::Error;
+                    level = geosun::splat::core::LogLevel::Error;
                 }
                 if (log_level) {
                     std::string err;
@@ -1608,7 +1608,7 @@ namespace lfs::app {
                 }
                 out.log_level = level;
                 if (log_file) {
-                    out.log_file = lfs::core::utf8_to_path(::args::get(log_file));
+                    out.log_file = geosun::splat::core::utf8_to_path(::args::get(log_file));
                 }
                 if (log_filter) {
                     out.log_filter = ::args::get(log_filter);
@@ -1642,8 +1642,8 @@ namespace lfs::app {
             std::filesystem::path pos_view_path;
             if (positional_args) {
                 for (const auto& raw_pos : ::args::get(positional_args)) {
-                    const auto p = lfs::core::utf8_to_path(raw_pos);
-                    const auto ext = to_lower_ascii(lfs::core::path_to_utf8(p.extension()));
+                    const auto p = geosun::splat::core::utf8_to_path(raw_pos);
+                    const auto ext = to_lower_ascii(geosun::splat::core::path_to_utf8(p.extension()));
                     std::error_code ec;
                     if (ext == ".json") {
                         if (!pos_config_path.empty() || config_file) {
@@ -1655,12 +1655,12 @@ namespace lfs::app {
                             return std::unexpected("Multiple view files specified");
                         }
                         pos_view_path = p;
-                    } else if (lfs::core::native_fs::is_directory(p, ec)) {
+                    } else if (geosun::splat::core::native_fs::is_directory(p, ec)) {
                         if (!pos_data_path.empty() || data_path) {
                             return std::unexpected("Multiple dataset directories specified");
                         }
                         pos_data_path = absolute_input_path(raw_pos);
-                    } else if (lfs::core::native_fs::exists(p, ec)) {
+                    } else if (geosun::splat::core::native_fs::exists(p, ec)) {
                         return std::unexpected(std::format("Unsupported file format: {}", raw_pos));
                     } else {
                         return std::unexpected(std::format("Path does not exist: {}", raw_pos));
@@ -1668,14 +1668,14 @@ namespace lfs::app {
                 }
             }
 
-            auto params = std::make_unique<lfs::core::param::TrainingParameters>();
+            auto params = std::make_unique<geosun::splat::core::param::TrainingParameters>();
             params->include_provenance = !no_provenance;
             if (gpu_device_flag) {
                 const int dev = ::args::get(gpu_device_flag);
                 if (dev < 0) {
                     return std::unexpected("--gpu must be a non-negative integer");
                 }
-                if (const auto gpu_res = lfs::core::select_cuda_device(dev, 0); !gpu_res) {
+                if (const auto gpu_res = geosun::splat::core::select_cuda_device(dev, 0); !gpu_res) {
                     return std::unexpected(std::string(gpu_res.error().user_message()));
                 }
                 params->gpu_device = dev;
@@ -1699,14 +1699,14 @@ namespace lfs::app {
             if (!config_explicit && !resolved_data_path.empty()) {
                 std::error_code ec;
                 const auto candidate = resolved_data_path / "trainer.json";
-                if (lfs::core::native_fs::is_regular_file(candidate, ec)) {
+                if (geosun::splat::core::native_fs::is_regular_file(candidate, ec)) {
                     resolved_config_path = candidate;
                 }
             }
 
             std::filesystem::path resolved_view_path;
             if (view_flag && !::args::get(view_flag).empty()) {
-                auto view_res = resolve_view_file(lfs::core::utf8_to_path(::args::get(view_flag)));
+                auto view_res = resolve_view_file(geosun::splat::core::utf8_to_path(::args::get(view_flag)));
                 if (!view_res) {
                     return std::unexpected(view_res.error());
                 }
@@ -1725,7 +1725,7 @@ namespace lfs::app {
             const bool has_output_flag = output_path && !::args::get(output_path).empty();
             std::filesystem::path resolved_output_path;
             if (has_output_flag) {
-                resolved_output_path = lfs::core::utf8_to_path(::args::get(output_path));
+                resolved_output_path = geosun::splat::core::utf8_to_path(::args::get(output_path));
             }
 
             const bool is_eval_only = eval_only_model && !::args::get(eval_only_model).empty();
@@ -1736,9 +1736,9 @@ namespace lfs::app {
             }
             if (is_eval_only) {
                 const auto model_path = absolute_input_path(::args::get(eval_only_model));
-                if (!lfs::core::native_fs::is_regular_file(model_path)) {
+                if (!geosun::splat::core::native_fs::is_regular_file(model_path)) {
                     return std::unexpected(std::format("ERROR: --eval-only model file does not exist: {}",
-                                                       lfs::core::path_to_utf8(model_path)));
+                                                       geosun::splat::core::path_to_utf8(model_path)));
                 }
                 params->eval_only_model_path = model_path;
             }
@@ -1759,11 +1759,11 @@ namespace lfs::app {
                 params->dataset.output_path_explicit = true;
                 if (is_headless) {
                     std::error_code ec;
-                    lfs::core::native_fs::create_directories(params->dataset.output_path, ec);
+                    geosun::splat::core::native_fs::create_directories(params->dataset.output_path, ec);
                     if (ec) {
                         return std::unexpected(std::format(
                             "Failed to create output directory '{}': {}",
-                            lfs::core::path_to_utf8(params->dataset.output_path), ec.message()));
+                            geosun::splat::core::path_to_utf8(params->dataset.output_path), ec.message()));
                     }
                 }
             }
@@ -1774,14 +1774,14 @@ namespace lfs::app {
                     return std::unexpected("--init cannot be used together with --random");
                 }
                 const auto path_str = ::args::get(init_path);
-                if (!lfs::core::native_fs::exists(lfs::core::utf8_to_path(path_str))) {
+                if (!geosun::splat::core::native_fs::exists(geosun::splat::core::utf8_to_path(path_str))) {
                     return std::unexpected(std::format("Initialization file does not exist: {}", path_str));
                 }
-                params->init_path = lfs::core::path_to_utf8(absolute_input_path(path_str));
+                params->init_path = geosun::splat::core::path_to_utf8(absolute_input_path(path_str));
             }
 
             if (cropbox) {
-                const auto box = lfs::core::param::parse_eval_mask_box("bbox:" + ::args::get(cropbox));
+                const auto box = geosun::splat::core::param::parse_eval_mask_box("bbox:" + ::args::get(cropbox));
                 if (!box) {
                     return std::unexpected(std::format(
                         "Invalid --cropbox '{}'. A box needs six numbers x0,y0,z0,x1,y1,z1 with each minimum below its maximum",
@@ -1793,7 +1793,7 @@ namespace lfs::app {
                 }
             }
             if (cropbox_rotation) {
-                const auto rotation = lfs::core::param::parse_cropbox_rotation(::args::get(cropbox_rotation));
+                const auto rotation = geosun::splat::core::param::parse_cropbox_rotation(::args::get(cropbox_rotation));
                 if (!rotation) {
                     return std::unexpected(std::format(
                         "Invalid --cropbox-rotation '{}'. A rotation needs three finite numbers rx,ry,rz in degrees",
@@ -1814,7 +1814,7 @@ namespace lfs::app {
                 for (size_t i = 0; i < add_splat_values.size(); ++i) {
                     const auto& path_str = add_splat_values[i];
                     const auto splat_path = absolute_input_path(path_str);
-                    if (!lfs::core::native_fs::exists(splat_path)) {
+                    if (!geosun::splat::core::native_fs::exists(splat_path)) {
                         return std::unexpected(std::format("Added splat does not exist: {}", path_str));
                     }
                     params->add_splat_paths.push_back(splat_path);
@@ -1836,7 +1836,7 @@ namespace lfs::app {
                 params->cancel_event_name = ::args::get(cancel_event);
             }
             if (progress_file) {
-                params->progress_file = lfs::core::utf8_to_path(::args::get(progress_file));
+                params->progress_file = geosun::splat::core::utf8_to_path(::args::get(progress_file));
             }
             if (export_background_variants) {
                 params->export_background_variants = true;
@@ -1890,7 +1890,7 @@ namespace lfs::app {
                 return std::unexpected("ERROR: --value-only-geometry-grad and --no-value-only-geometry-grad cannot be used together");
             }
             if (ppisp_holdout_appearance &&
-                !lfs::core::param::ppisp_holdout_appearance_from_string(::args::get(ppisp_holdout_appearance))) {
+                !geosun::splat::core::param::ppisp_holdout_appearance_from_string(::args::get(ppisp_holdout_appearance))) {
                 return std::unexpected("ERROR: --ppisp-holdout-appearance must be mean or nearest");
             }
             if (morton_reorder_interval && ::args::get(morton_reorder_interval) < 0) {
@@ -1906,7 +1906,7 @@ namespace lfs::app {
                 return std::unexpected("ERROR: --init-num-pts must be greater than 0");
             }
 
-            std::optional<lfs::core::param::BackgroundMode> parsed_bg_mode;
+            std::optional<geosun::splat::core::param::BackgroundMode> parsed_bg_mode;
             if (bg_mode) {
                 parsed_bg_mode = parse_bg_mode(::args::get(bg_mode));
                 if (!parsed_bg_mode) {
@@ -1921,7 +1921,7 @@ namespace lfs::app {
                     return std::unexpected("ERROR: --bg-color must be #RRGGBB or (R,G,B) with 0-255 channels");
                 }
             }
-            if (parsed_bg_mode == lfs::core::param::BackgroundMode::Image &&
+            if (parsed_bg_mode == geosun::splat::core::param::BackgroundMode::Image &&
                 (!bg_image_path || ::args::get(bg_image_path).empty())) {
                 return std::unexpected("ERROR: --bg-image-path is required when --bg-mode image");
             }
@@ -1953,10 +1953,10 @@ namespace lfs::app {
                 eval_mask_report_val = std::move(*parsed);
             }
 
-            std::optional<lfs::core::param::NormalLossSpace> parsed_normal_loss_space;
+            std::optional<geosun::splat::core::param::NormalLossSpace> parsed_normal_loss_space;
             if (cli_option_present({"--normal-loss-space"})) {
                 parsed_normal_loss_space =
-                    lfs::core::param::normal_loss_space_from_string(::args::get(normal_loss_space));
+                    geosun::splat::core::param::normal_loss_space_from_string(::args::get(normal_loss_space));
                 if (!parsed_normal_loss_space) {
                     return std::unexpected(
                         "ERROR: --normal-loss-space must be one of auto, camera-opencv, camera-opengl, or world");
@@ -1965,14 +1965,14 @@ namespace lfs::app {
 
             // Load --config or apply base defaults
             if (!resolved_config_path.empty()) {
-                params->optimization.config_file = lfs::core::path_to_utf8(resolved_config_path);
-                const auto opt_result = lfs::core::param::read_optim_params_from_json(
+                params->optimization.config_file = geosun::splat::core::path_to_utf8(resolved_config_path);
+                const auto opt_result = geosun::splat::core::param::read_optim_params_from_json(
                     resolved_config_path, params->overrides);
                 if (!opt_result) {
                     return std::unexpected(std::format("Config load failed: {}", opt_result.error()));
                 }
                 params->optimization = *opt_result;
-                params->optimization.config_file = lfs::core::path_to_utf8(resolved_config_path);
+                params->optimization.config_file = geosun::splat::core::path_to_utf8(resolved_config_path);
                 if (params->overrides.cropbox && !params->cropbox.has_value()) {
                     params->cropbox = params->overrides.cropbox;
                     if (!params->cropbox_rotation.has_value()) {
@@ -1983,7 +1983,7 @@ namespace lfs::app {
                 params->optimization = default_training_parameters().optimization;
             }
 
-            params->dataset.loading_params = lfs::core::param::LoadingParams{};
+            params->dataset.loading_params = geosun::splat::core::param::LoadingParams{};
 
             // Apply config dataset section underneath CLI overrides; paths come from CLI only.
             if (!params->overrides.dataset_json.empty()) {
@@ -1992,9 +1992,9 @@ namespace lfs::app {
                     for (const char* key : {"data_path", "output_folder", "output_path"}) {
                         config_dataset.erase(key);
                     }
-                    lfs::core::param::ExplicitTrainingOverrides dataset_only;
+                    geosun::splat::core::param::ExplicitTrainingOverrides dataset_only;
                     dataset_only.dataset_json = config_dataset.dump();
-                    lfs::core::param::apply_explicit_training_overrides(*params, dataset_only);
+                    geosun::splat::core::param::apply_explicit_training_overrides(*params, dataset_only);
                 }
             }
 
@@ -2044,14 +2044,14 @@ namespace lfs::app {
                 if (resize_factor) {
                     ds.resize_factor = ::args::get(resize_factor);
                 } else if (!params->overrides.has_dataset_key("resize_factor")) {
-                    ds.resize_factor = lfs::core::param::DatasetConfig{}.resize_factor;
+                    ds.resize_factor = geosun::splat::core::param::DatasetConfig{}.resize_factor;
                 }
                 note_ds("resize_factor", static_cast<bool>(resize_factor));
 
                 if (max_width) {
                     ds.max_width = ::args::get(max_width);
                 } else if (!params->overrides.has_dataset_key("max_width")) {
-                    ds.max_width = lfs::core::param::DatasetConfig{}.max_width;
+                    ds.max_width = geosun::splat::core::param::DatasetConfig{}.max_width;
                 }
                 note_ds("max_width", static_cast<bool>(max_width));
 
@@ -2080,9 +2080,9 @@ namespace lfs::app {
                     ds.loading_params.sharpen.radius = ::args::get(sharpen_radius);
                 if (sharpen_threshold_present)
                     ds.loading_params.sharpen.threshold = ::args::get(sharpen_threshold);
-                if (sharpen_radius_present && ds.loading_params.sharpen.kernel != lfs::core::SharpenKernel::Usm) {
+                if (sharpen_radius_present && ds.loading_params.sharpen.kernel != geosun::splat::core::SharpenKernel::Usm) {
                     LOG_WARN("--sharpen-radius only applies to the usm kernel; {} ignores it",
-                             lfs::core::sharpen_kernel_name(ds.loading_params.sharpen.kernel));
+                             geosun::splat::core::sharpen_kernel_name(ds.loading_params.sharpen.kernel));
                 }
 
                 const bool max_cap_present = cli_option_present({"--max-cap"});
@@ -2141,9 +2141,9 @@ namespace lfs::app {
                 if (test_every_present) ds.test_every = ::args::get(test_every);
                 if (val_list_present) {
                     const auto vpath = absolute_input_path(::args::get(val_list_flag));
-                    if (!lfs::core::native_fs::is_regular_file(vpath)) {
+                    if (!geosun::splat::core::native_fs::is_regular_file(vpath)) {
                         return std::unexpected(std::format("ERROR: --val-list file does not exist: {}",
-                                                           lfs::core::path_to_utf8(vpath)));
+                                                           geosun::splat::core::path_to_utf8(vpath)));
                     }
                     ds.val_list_path = vpath;
                 }
@@ -2225,7 +2225,7 @@ namespace lfs::app {
                     params->cli_bg_color_set = true;
                 }
                 if (bg_image_present) {
-                    opt.bg_image_path = lfs::core::utf8_to_path(::args::get(bg_image_path));
+                    opt.bg_image_path = geosun::splat::core::utf8_to_path(::args::get(bg_image_path));
                 }
                 set_flag(bool(bg_match_luminance), opt.bg_match_luminance);
                 set_flag(bool(random), opt.random);
@@ -2260,7 +2260,7 @@ namespace lfs::app {
                 if (normal_end_present) opt.normal_end_fraction = ::args::get(normal_end_fraction);
                 if (ppisp_holdout_present) {
                     opt.ppisp_holdout_appearance =
-                        *lfs::core::param::ppisp_holdout_appearance_from_string(::args::get(ppisp_holdout_appearance));
+                        *geosun::splat::core::param::ppisp_holdout_appearance_from_string(::args::get(ppisp_holdout_appearance));
                 }
                 set_val(parsed_normal_loss_space, opt.normal_loss_space);
                 if (loss_sat_present) opt.loss_saturation_threshold = ::args::get(loss_saturation_threshold);
@@ -2275,15 +2275,15 @@ namespace lfs::app {
                     const auto bundle_path = !resolved_data_path.empty()
                                                  ? (resolved_data_path / "scene.dat")
                                                  : std::filesystem::path{};
-                    if (!bundle_path.empty() && lfs::core::native_fs::is_regular_file(bundle_path, ec)) {
+                    if (!bundle_path.empty() && geosun::splat::core::native_fs::is_regular_file(bundle_path, ec)) {
                         if (!params->gpu_device.has_value()) {
-                            (void)lfs::core::select_cuda_device(std::nullopt, 0);
+                            (void)geosun::splat::core::select_cuda_device(std::nullopt, 0);
                         }
-                        const auto bundle = lfs::io::read_scene_bundle_cached(bundle_path);
+                        const auto bundle = geosun::splat::io::read_scene_bundle_cached(bundle_path);
                         if (!bundle) {
                             return std::unexpected(bundle.error());
                         }
-                        lfs::io::ScenePolicyOptions policy_opts;
+                        geosun::splat::io::ScenePolicyOptions policy_opts;
                         policy_opts.apply_adaptive_schedule =
                             (resolved_config_path != (resolved_data_path / "trainer.json"));
                         policy_opts.explicit_iterations = cli_iterations_val;
@@ -2296,7 +2296,7 @@ namespace lfs::app {
                         policy_opts.explicit_cropbox = bool(cropbox) || params->cropbox.has_value();
                         policy_opts.lock_full_budget = opt.full_budget_schedule;
                         if (const auto res =
-                                lfs::io::apply_scene_bundle_policy(*params, **bundle, policy_opts);
+                                geosun::splat::io::apply_scene_bundle_policy(*params, **bundle, policy_opts);
                             !res) {
                             return std::unexpected(res.error());
                         }
@@ -2425,11 +2425,11 @@ namespace lfs::app {
                             continue;
                         }
                         if (std::string_view(key) == "bg_image_path") {
-                            cli_opt[key] = lfs::core::path_to_utf8(opt.bg_image_path);
+                            cli_opt[key] = geosun::splat::core::path_to_utf8(opt.bg_image_path);
                         }
                     }
                     if (!cli_opt.empty()) {
-                        lfs::core::param::merge_explicit_json_overlay(
+                        geosun::splat::core::param::merge_explicit_json_overlay(
                             params->overrides.optimization_json, cli_opt.dump());
                     }
                 }
@@ -2460,7 +2460,7 @@ namespace lfs::app {
                     if (sharpen_threshold_present)
                         cli_ds["loading_params"]["sharpen_threshold"] = loading["sharpen_threshold"];
                     if (!cli_ds.empty()) {
-                        lfs::core::param::merge_explicit_json_overlay(
+                        geosun::splat::core::param::merge_explicit_json_overlay(
                             params->overrides.dataset_json, cli_ds.dump());
                     }
                 }
@@ -2578,5 +2578,5 @@ namespace lfs::app {
         }
     }
 
-} // namespace lfs::app
+} // namespace geosun::splat::app
 #endif

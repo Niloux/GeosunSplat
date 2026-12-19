@@ -17,7 +17,7 @@
 #include <string_view>
 #include <utility>
 
-namespace lfs::core::detail {
+namespace geosun::splat::core::detail {
 
     // Inspect the CRT stream, not GetStdHandle: capture/redirect code can replace
     // the descriptor without replacing the process standard handle.
@@ -75,5 +75,5 @@ namespace lfs::core::detail {
         return true;
     }
 
-} // namespace lfs::core::detail
+} // namespace geosun::splat::core::detail
 #endif

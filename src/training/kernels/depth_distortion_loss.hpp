@@ -5,7 +5,7 @@
 
 #include <cuda_runtime.h>
 
-namespace lfs::training::kernels {
+namespace geosun::splat::training::kernels {
 
     // Below this alpha the expected depth means little, as in the normal consistency loss.
     constexpr float kDepthDistortionMinAlpha = 0.5f;
@@ -46,4 +46,4 @@ namespace lfs::training::kernels {
         float anchor_shift = 0.0f,
         const float* behind_surface_limit = nullptr);
 
-} // namespace lfs::training::kernels
+} // namespace geosun::splat::training::kernels

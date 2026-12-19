@@ -32,7 +32,7 @@
 #include <type_traits>
 #include <vector>
 
-namespace image_codecs = lfs::core::image_codecs;
+namespace image_codecs = geosun::splat::core::image_codecs;
 
 namespace {
 
@@ -48,7 +48,7 @@ namespace {
                          const std::uint64_t offset,
                          const std::size_t size,
                          std::vector<std::uint8_t>& data) {
-        std::ifstream file(lfs::core::native_fs::native_path(path), std::ios::binary);
+        std::ifstream file(geosun::splat::core::native_fs::native_path(path), std::ios::binary);
         if (!file)
             return false;
         file.seekg(static_cast<std::streamoff>(offset));
@@ -63,7 +63,7 @@ namespace {
     bool read_file_prefix(const std::filesystem::path& path,
                           const std::size_t max_size,
                           std::vector<std::uint8_t>& data) {
-        std::ifstream file(lfs::core::native_fs::native_path(path), std::ios::binary);
+        std::ifstream file(geosun::splat::core::native_fs::native_path(path), std::ios::binary);
         if (!file)
             return false;
         data.resize(max_size);
@@ -270,30 +270,30 @@ namespace {
                              : red;
     }
 
-    lfs::core::Tensor normalize_image_for_save(lfs::core::Tensor image) {
+    geosun::splat::core::Tensor normalize_image_for_save(geosun::splat::core::Tensor image) {
         if (image.ndim() == 4)
             image = image.squeeze(0); // [B,C,H,W] -> [C,H,W]
         if (image.ndim() == 3 && image.shape()[0] <= 4)
             image = image.permute({1, 2, 0}); // [C,H,W] -> [H,W,C]
-        image = image.to(lfs::core::Device::CPU).to(lfs::core::DataType::Float32).contiguous();
+        image = image.to(geosun::splat::core::Device::CPU).to(geosun::splat::core::DataType::Float32).contiguous();
         return image;
     }
 
-    lfs::core::Tensor prepare_image_for_write(lfs::core::Tensor image) {
+    geosun::splat::core::Tensor prepare_image_for_write(geosun::splat::core::Tensor image) {
         if (image.ndim() == 4)
             image = image.squeeze(0); // [B,C,H,W] -> [C,H,W]
         // A CUDA image is quantized where it lives and downloads as bytes.
-        if (image.device() == lfs::core::Device::CUDA && image.dtype() == lfs::core::DataType::Float32 &&
+        if (image.device() == geosun::splat::core::Device::CUDA && image.dtype() == geosun::splat::core::DataType::Float32 &&
             image.ndim() == 3 && image.shape()[0] <= 4)
-            return lfs::core::cuda::quantize_to_interleaved_bytes(image).to(lfs::core::Device::CPU);
+            return geosun::splat::core::cuda::quantize_to_interleaved_bytes(image).to(geosun::splat::core::Device::CPU);
         auto normalized = normalize_image_for_save(std::move(image));
         return (normalized.clamp(0, 1) * 255.0f + 0.5f)
-            .to(lfs::core::DataType::UInt8)
-            .to(lfs::core::Device::CPU)
+            .to(geosun::splat::core::DataType::UInt8)
+            .to(geosun::splat::core::Device::CPU)
             .contiguous();
     }
 
-    lfs::core::Tensor prepare_image_grid_for_write(const std::vector<lfs::core::Tensor>& images,
+    geosun::splat::core::Tensor prepare_image_grid_for_write(const std::vector<geosun::splat::core::Tensor>& images,
                                                    bool horizontal,
                                                    int separator_width) {
         if (images.empty())
@@ -301,38 +301,38 @@ namespace {
         if (images.size() == 1)
             return prepare_image_for_write(images[0]);
 
-        std::vector<lfs::core::Tensor> xs;
+        std::vector<geosun::splat::core::Tensor> xs;
         xs.reserve(images.size());
         for (const auto& image : images)
             xs.push_back(prepare_image_for_write(image));
 
-        lfs::core::Tensor sep;
+        geosun::splat::core::Tensor sep;
         if (separator_width > 0) {
             const auto& ref = xs[0];
             const auto sep_shape = horizontal
-                                       ? lfs::core::TensorShape({ref.shape()[0], static_cast<size_t>(separator_width), ref.shape()[2]})
-                                       : lfs::core::TensorShape({static_cast<size_t>(separator_width), ref.shape()[1], ref.shape()[2]});
-            sep = lfs::core::Tensor::full(sep_shape, 255.0f, ref.device(), ref.dtype());
+                                       ? geosun::splat::core::TensorShape({ref.shape()[0], static_cast<size_t>(separator_width), ref.shape()[2]})
+                                       : geosun::splat::core::TensorShape({static_cast<size_t>(separator_width), ref.shape()[1], ref.shape()[2]});
+            sep = geosun::splat::core::Tensor::full(sep_shape, 255.0f, ref.device(), ref.dtype());
         }
 
-        lfs::core::Tensor combo = xs[0];
+        geosun::splat::core::Tensor combo = xs[0];
         for (size_t i = 1; i < xs.size(); ++i) {
             combo = (separator_width > 0)
-                        ? lfs::core::Tensor::cat({combo, sep, xs[i]}, horizontal ? 1 : 0)
-                        : lfs::core::Tensor::cat({combo, xs[i]}, horizontal ? 1 : 0);
+                        ? geosun::splat::core::Tensor::cat({combo, sep, xs[i]}, horizontal ? 1 : 0)
+                        : geosun::splat::core::Tensor::cat({combo, xs[i]}, horizontal ? 1 : 0);
         }
         return combo.contiguous();
     }
 
     void write_prepared_image(const std::filesystem::path& path,
-                              const lfs::core::Tensor& image,
+                              const geosun::splat::core::Tensor& image,
                               const int jpeg_quality,
                               const std::optional<std::string>& metadata_comment = {}) {
         if (image.ndim() != 3)
             throw std::runtime_error("save_image: expected a 3D HxWxC tensor");
-        if (image.device() != lfs::core::Device::CPU)
+        if (image.device() != geosun::splat::core::Device::CPU)
             throw std::runtime_error("save_image: expected CPU tensor");
-        if (image.dtype() != lfs::core::DataType::UInt8)
+        if (image.dtype() != geosun::splat::core::DataType::UInt8)
             throw std::runtime_error("save_image: expected uint8 tensor");
 
         const auto prepared = image.contiguous();
@@ -342,9 +342,9 @@ namespace {
         if (channels < 1 || channels > 4)
             throw std::runtime_error("save_image: channels must be in [1..4]");
 
-        const std::string path_utf8 = lfs::core::path_to_utf8(path);
+        const std::string path_utf8 = geosun::splat::core::path_to_utf8(path);
         LOG_INFO("Saving image: {} shape: [{}, {}, {}]", path_utf8, height, width, channels);
-        auto ext = lfs::core::path_to_utf8(path.extension());
+        auto ext = geosun::splat::core::path_to_utf8(path.extension());
         std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return std::tolower(c); });
         std::string error;
         bool success = false;
@@ -483,7 +483,7 @@ namespace {
         image_codecs::Image decoded;
         std::string error;
         if (!image_codecs::decode(p, decoded, error))
-            throw std::runtime_error("Load failed: " + lfs::core::path_to_utf8(p) + (error.empty() ? "" : " : " + error));
+            throw std::runtime_error("Load failed: " + geosun::splat::core::path_to_utf8(p) + (error.empty() ? "" : " : " + error));
         if (decoded.channels != 4) {
             LOG_ERROR("load_image_with_alpha: expected 4 channels, got {}", decoded.channels);
             return std::make_tuple(nullptr, 0, 0, 0);
@@ -496,7 +496,7 @@ namespace {
         for (size_t i = 0; i < pixel_count * 4; ++i)
             out[i] = rgba_sample_as<T>(decoded, i);
 
-        const auto [nw, nh] = lfs::core::resized_image_dimensions(decoded.width, decoded.height, res_div, max_width);
+        const auto [nw, nh] = geosun::splat::core::resized_image_dimensions(decoded.width, decoded.height, res_div, max_width);
         if (nw != decoded.width || nh != decoded.height) {
             T* resized = nullptr;
             try {
@@ -525,7 +525,7 @@ namespace {
         LOG_TIMER("load_image total");
         if (used_embedded_thumbnail)
             *used_embedded_thumbnail = false;
-        const std::string path_utf8 = lfs::core::path_to_utf8(p);
+        const std::string path_utf8 = geosun::splat::core::path_to_utf8(p);
         constexpr auto sample_type = std::is_same_v<T, uint8_t> ? image_codecs::SampleType::UInt8
                                                                 : image_codecs::SampleType::UInt16;
         const int dct_target_width =
@@ -539,7 +539,7 @@ namespace {
         T* base = nullptr;
         std::optional<JpegExifData> exif;
         if (prefer_embedded_thumbnail && max_width > 0) {
-            auto extension = lfs::core::path_to_utf8(p.extension());
+            auto extension = geosun::splat::core::path_to_utf8(p.extension());
             std::transform(extension.begin(), extension.end(), extension.begin(),
                            [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
             if (extension == ".jpg" || extension == ".jpeg")
@@ -587,7 +587,7 @@ namespace {
             *used_embedded_thumbnail = decoded_embedded;
 
         const auto [target_width, target_height] =
-            lfs::core::resized_image_dimensions(source_width, source_height, res_div, max_width);
+            geosun::splat::core::resized_image_dimensions(source_width, source_height, res_div, max_width);
         if (target_width == source_width && target_height == source_height)
             return {base, source_width, source_height, 3};
         T* resized = nullptr;
@@ -604,7 +604,7 @@ namespace {
 
 } // namespace
 
-namespace lfs::core {
+namespace geosun::splat::core {
 
     std::pair<int, int> resized_image_dimensions(const int source_width, const int source_height,
                                                  const int resize_factor, const int max_width) {
@@ -632,7 +632,7 @@ namespace lfs::core {
         image_codecs::Probe probe;
         std::string error;
         if (!image_codecs::probe(p, probe, error))
-            throw std::runtime_error("Image probe failed: " + lfs::core::path_to_utf8(p) + (error.empty() ? "" : " : " + error));
+            throw std::runtime_error("Image probe failed: " + geosun::splat::core::path_to_utf8(p) + (error.empty() ? "" : " : " + error));
         return {probe.width, probe.height, probe.channels};
     }
 
@@ -643,7 +643,7 @@ namespace lfs::core {
             image_codecs::Image decoded;
             image_info_full_decode_count.fetch_add(1, std::memory_order_relaxed);
             if (!image_codecs::decode(p, decoded, error))
-                throw std::runtime_error("Image probe failed: " + lfs::core::path_to_utf8(p) + (error.empty() ? "" : " : " + error));
+                throw std::runtime_error("Image probe failed: " + geosun::splat::core::path_to_utf8(p) + (error.empty() ? "" : " : " + error));
             return {decoded.width, decoded.height, decoded.channels};
         }
         return {probe.width, probe.height, probe.channels};
@@ -730,7 +730,7 @@ namespace lfs::core {
         return ::load_image_t<uint16_t>(p, res_div, max_width);
     }
 
-    void save_image(const std::filesystem::path& path, lfs::core::Tensor image,
+    void save_image(const std::filesystem::path& path, geosun::splat::core::Tensor image,
                     const std::optional<std::string>& metadata_comment) {
         write_prepared_image(path,
                              prepare_image_for_write(std::move(image)),
@@ -739,7 +739,7 @@ namespace lfs::core {
     }
 
     void save_image_u8(const std::filesystem::path& path,
-                       lfs::core::Tensor image,
+                       geosun::splat::core::Tensor image,
                        const int jpeg_quality,
                        const std::optional<std::string>& metadata_comment) {
         if (image.ndim() == 4)
@@ -748,16 +748,16 @@ namespace lfs::core {
             image = image.permute({1, 2, 0});
         // to() clones even when already on the target device/dtype; guard to avoid
         // duplicating gigapixel exports.
-        if (image.device() != lfs::core::Device::CPU)
-            image = image.to(lfs::core::Device::CPU);
-        if (image.dtype() != lfs::core::DataType::UInt8)
-            image = image.to(lfs::core::DataType::UInt8);
+        if (image.device() != geosun::splat::core::Device::CPU)
+            image = image.to(geosun::splat::core::Device::CPU);
+        if (image.dtype() != geosun::splat::core::DataType::UInt8)
+            image = image.to(geosun::splat::core::DataType::UInt8);
         image = image.contiguous();
         write_prepared_image(path, image, jpeg_quality, metadata_comment);
     }
 
     void save_image(const std::filesystem::path& path,
-                    const std::vector<lfs::core::Tensor>& images,
+                    const std::vector<geosun::splat::core::Tensor>& images,
                     bool horizontal,
                     int separator_width,
                     const std::optional<std::string>& metadata_comment) {
@@ -837,7 +837,7 @@ namespace lfs::core {
             // Canonical gallery background: magic, little-endian width/height,
             // then top-to-bottom RGB float32. No filenames or image metadata.
             static_assert(std::endian::native == std::endian::little);
-            std::ifstream input(lfs::core::native_fs::native_path(p), std::ios::binary | std::ios::ate);
+            std::ifstream input(geosun::splat::core::native_fs::native_path(p), std::ios::binary | std::ios::ate);
             const auto size = input.tellg();
             input.seekg(0);
             std::array<char, 8> magic{};
@@ -883,7 +883,7 @@ namespace lfs::core {
         }
         image_codecs::Image decoded;
         if (!image_codecs::decode(p, decoded, error)) {
-            LOG_ERROR("load_image_float: failed to read {}{}", lfs::core::path_to_utf8(p),
+            LOG_ERROR("load_image_float: failed to read {}{}", geosun::splat::core::path_to_utf8(p),
                       error.empty() ? "" : ": " + error);
             return {nullptr, 0, 0, 0};
         }
@@ -1040,7 +1040,7 @@ namespace lfs::core {
         }
 
         // Get file extension to determine format
-        std::string ext = lfs::core::path_to_utf8(p.extension());
+        std::string ext = geosun::splat::core::path_to_utf8(p.extension());
         std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
 
         // Check if format is supported
@@ -1070,9 +1070,9 @@ namespace lfs::core {
         return success;
     }
 
-} // namespace lfs::core
+} // namespace geosun::splat::core
 
-namespace lfs::core::image_io {
+namespace geosun::splat::core::image_io {
 
     namespace {
         std::atomic<BatchImageSaver*> g_batch_image_saver{nullptr};
@@ -1138,10 +1138,10 @@ namespace lfs::core::image_io {
         LOG_INFO("[BatchImageSaver] Shutdown complete");
     }
 
-    void BatchImageSaver::queue_save(const std::filesystem::path& path, lfs::core::Tensor image,
+    void BatchImageSaver::queue_save(const std::filesystem::path& path, geosun::splat::core::Tensor image,
                                      const std::optional<std::string>& metadata_comment) {
         if (!enabled_) {
-            lfs::core::save_image(path, image, metadata_comment);
+            geosun::splat::core::save_image(path, image, metadata_comment);
             return;
         }
         SaveTask t;
@@ -1152,12 +1152,12 @@ namespace lfs::core::image_io {
     }
 
     void BatchImageSaver::queue_save_multiple(const std::filesystem::path& path,
-                                              const std::vector<lfs::core::Tensor>& images,
+                                              const std::vector<geosun::splat::core::Tensor>& images,
                                               bool horizontal,
                                               int separator_width,
                                               const std::optional<std::string>& metadata_comment) {
         if (!enabled_) {
-            lfs::core::save_image(path, images, horizontal, separator_width, metadata_comment);
+            geosun::splat::core::save_image(path, images, horizontal, separator_width, metadata_comment);
             return;
         }
         SaveTask t;
@@ -1205,7 +1205,7 @@ namespace lfs::core::image_io {
             assert(!t.images.empty());
             write_prepared_image(t.path, t.images[0], DEFAULT_JPEG_QUALITY, t.metadata_comment);
         } catch (const std::exception& e) {
-            LOG_ERROR("[BatchImageSaver] Error saving {}: {}", lfs::core::path_to_utf8(t.path), e.what());
+            LOG_ERROR("[BatchImageSaver] Error saving {}: {}", geosun::splat::core::path_to_utf8(t.path), e.what());
         }
     }
 
@@ -1225,4 +1225,4 @@ namespace lfs::core::image_io {
         }
         cv_.notify_one();
     }
-} // namespace lfs::core::image_io
+} // namespace geosun::splat::core::image_io

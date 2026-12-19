@@ -18,7 +18,7 @@
 #include <stdexcept>
 #include <vector>
 
-namespace lfs::core {
+namespace geosun::splat::core {
 
     namespace {
         // Commit this far past the requested prefix so growth maps memory
@@ -278,4 +278,4 @@ namespace lfs::core {
         zeroed_bytes_ = committed;
     }
 
-} // namespace lfs::core
+} // namespace geosun::splat::core

@@ -138,7 +138,7 @@ namespace {
         const int sy = min(max(static_cast<int>(floorf((static_cast<float>(y) + 0.5f) * static_cast<float>(sh) / static_cast<float>(dh))), 0), sh - 1);
         const size_t src_idx = static_cast<size_t>(sy) * static_cast<size_t>(sw) + static_cast<size_t>(sx);
         if constexpr (std::is_same_v<T, uint8_t>) {
-            dst[dst_idx] = lfs::core::cuda::normalize_mask_byte(src[src_idx]);
+            dst[dst_idx] = geosun::splat::core::cuda::normalize_mask_byte(src[src_idx]);
         } else {
             dst[dst_idx] = src[src_idx];
         }
@@ -176,7 +176,7 @@ namespace {
         return CoefficientLayout{.stride = stride, .count = count};
     }
 
-    lfs::core::CudaDeviceMemory<float> allocate_coefficients(
+    geosun::splat::core::CudaDeviceMemory<float> allocate_coefficients(
         const size_t count,
         const std::string_view axis) {
         float* pointer = nullptr;
@@ -185,12 +185,12 @@ namespace {
             LFS_ENSURE_CUDA_SUCCESS_MSG(
                 status,
                 "cudaMalloc(Lanczos coefficients)",
-                lfs::core::detail::format_cuda_safe(
+                geosun::splat::core::detail::format_cuda_safe(
                     "axis={}, element_count={}, requested_bytes={}",
                     axis, count, count * sizeof(float)));
         }
 
-        lfs::core::CudaDeviceMemory<float> allocation;
+        geosun::splat::core::CudaDeviceMemory<float> allocation;
         allocation.reset(pointer, count);
         return allocation;
     }
@@ -214,7 +214,7 @@ namespace {
 
 } // namespace
 
-namespace lfs::core {
+namespace geosun::splat::core {
     namespace detail {
 
         __device__ float sinc(const float x) {
@@ -861,4 +861,4 @@ namespace lfs::core {
         return fit_prior<3>(input, request_h, request_w, render_h, render_w, stream);
     }
 
-} // namespace lfs::core
+} // namespace geosun::splat::core

@@ -29,7 +29,7 @@
 #include <utility>
 #include <vector>
 
-namespace lfs::training::sh_value {
+namespace geosun::splat::training::sh_value {
 
     namespace {
         using core::DataType;
@@ -130,8 +130,8 @@ namespace lfs::training::sh_value {
             if (nbytes == 0 || !src.is_valid() || src.numel() == 0) {
                 return;
             }
-            lfs::core::waitForCUDAStream(stream, src.stream());
-            lfs::core::waitForCUDAStream(stream, dest.stream());
+            geosun::splat::core::waitForCUDAStream(stream, src.stream());
+            geosun::splat::core::waitForCUDAStream(stream, dest.stream());
             LFS_CUDA_CHECK(cudaMemcpyAsync(
                 dest.data_ptr(),
                 src.data_ptr(),
@@ -225,9 +225,9 @@ namespace lfs::training::sh_value {
             std::uint32_t rest,
             cudaStream_t stream) {
             auto* dest_codes = reinterpret_cast<std::uint16_t*>(
-                lfs::core::resolve_exportable_device_ptr(live_u16));
+                geosun::splat::core::resolve_exportable_device_ptr(live_u16));
             auto* dest_mm = static_cast<float*>(
-                lfs::core::resolve_exportable_device_ptr(live_bounds));
+                geosun::splat::core::resolve_exportable_device_ptr(live_bounds));
             core::sh_value_quant::encode_shN_float4_to_u16(
                 fp32_chunk.ptr<float>(),
                 dest_codes + core::sh_value_quant::sh_value_u16_count(block_start, rest),
@@ -247,9 +247,9 @@ namespace lfs::training::sh_value {
             std::uint32_t rest,
             cudaStream_t stream) {
             const auto* src_u16 = reinterpret_cast<const std::uint16_t*>(
-                lfs::core::resolve_exportable_device_ptr(live_u16));
+                geosun::splat::core::resolve_exportable_device_ptr(live_u16));
             const auto* src_bounds = static_cast<const float*>(
-                lfs::core::resolve_exportable_device_ptr(live_bounds));
+                geosun::splat::core::resolve_exportable_device_ptr(live_bounds));
             core::sh_value_quant::decode_shN_u16_range_to_float4(
                 src_u16,
                 src_bounds,
@@ -284,14 +284,14 @@ namespace lfs::training::sh_value {
             if (bounds.stream() != stream) {
                 bounds.set_stream(stream);
             }
-            lfs::core::waitForCUDAStream(stream, live.stream());
-            lfs::core::waitForCUDAStream(stream, bounds.stream());
-            lfs::core::waitForCUDAStream(stream, perm.stream());
+            geosun::splat::core::waitForCUDAStream(stream, live.stream());
+            geosun::splat::core::waitForCUDAStream(stream, bounds.stream());
+            geosun::splat::core::waitForCUDAStream(stream, perm.stream());
 
             const auto* src_u16 = reinterpret_cast<const std::uint16_t*>(
-                lfs::core::resolve_exportable_device_ptr(live));
+                geosun::splat::core::resolve_exportable_device_ptr(live));
             const auto* src_bounds = static_cast<const float*>(
-                lfs::core::resolve_exportable_device_ptr(bounds));
+                geosun::splat::core::resolve_exportable_device_ptr(bounds));
             const auto* perm_ptr = perm.ptr<std::int64_t>();
 
             Tensor dest_u16 = Tensor::zeros_direct(
@@ -307,9 +307,9 @@ namespace lfs::training::sh_value {
             dest_bounds.set_name("splat.shN_value_bounds");
 
             auto* dest_codes = reinterpret_cast<std::uint16_t*>(
-                lfs::core::resolve_exportable_device_ptr(dest_u16));
+                geosun::splat::core::resolve_exportable_device_ptr(dest_u16));
             auto* dest_mm = static_cast<float*>(
-                lfs::core::resolve_exportable_device_ptr(dest_bounds));
+                geosun::splat::core::resolve_exportable_device_ptr(dest_bounds));
             core::sh_value_quant::encode_shN_u16_gathered(
                 src_u16,
                 src_bounds,
@@ -397,7 +397,7 @@ namespace lfs::training::sh_value {
             sorted.first.set_stream(stream);
             order.set_stream(stream);
             sorted_dest.set_stream(stream);
-            lfs::core::waitForCUDAStream(stream, src_canonical.stream());
+            geosun::splat::core::waitForCUDAStream(stream, src_canonical.stream());
 
             Tensor unique_blocks = Tensor::empty(TensorShape({K}), Device::CUDA, DataType::Int32);
             Tensor run_offsets = Tensor::empty(TensorShape({K}), Device::CUDA, DataType::Int32);
@@ -428,9 +428,9 @@ namespace lfs::training::sh_value {
                 &run_scratch);
 
             auto* codes = reinterpret_cast<std::uint16_t*>(
-                lfs::core::resolve_exportable_device_ptr(live));
+                geosun::splat::core::resolve_exportable_device_ptr(live));
             auto* mm = static_cast<float*>(
-                lfs::core::resolve_exportable_device_ptr(bounds));
+                geosun::splat::core::resolve_exportable_device_ptr(bounds));
             core::sh_value_quant::reencode_touched_q16_blocks(
                 codes,
                 mm,
@@ -528,11 +528,11 @@ namespace lfs::training::sh_value {
         if (bounds.stream() != stream)
             bounds.set_stream(stream);
 
-        lfs::core::sh_value_quant::decode_shN_u16_to_float4(
+        geosun::splat::core::sh_value_quant::decode_shN_u16_to_float4(
             reinterpret_cast<const std::uint16_t*>(
-                lfs::core::resolve_exportable_device_ptr(shN)),
+                geosun::splat::core::resolve_exportable_device_ptr(shN)),
             static_cast<const float*>(
-                lfs::core::resolve_exportable_device_ptr(bounds)),
+                geosun::splat::core::resolve_exportable_device_ptr(bounds)),
             fp32.ptr<float>(),
             n,
             rest,
@@ -613,9 +613,9 @@ namespace lfs::training::sh_value {
                 }
                 core::sh_value_quant::decode_shN_u16_gathered_to_canonical(
                     reinterpret_cast<const std::uint16_t*>(
-                        lfs::core::resolve_exportable_device_ptr(live)),
+                        geosun::splat::core::resolve_exportable_device_ptr(live)),
                     static_cast<const float*>(
-                        lfs::core::resolve_exportable_device_ptr(bounds)),
+                        geosun::splat::core::resolve_exportable_device_ptr(bounds)),
                     indices.ptr<std::int64_t>(),
                     ptr,
                     K,
@@ -1149,4 +1149,4 @@ namespace lfs::training::sh_value {
         }
     }
 
-} // namespace lfs::training::sh_value
+} // namespace geosun::splat::training::sh_value

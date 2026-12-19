@@ -20,7 +20,7 @@
 #define LFS_STRINGIFY(x)       LFS_STRINGIFY_INNER(x)
 #endif
 
-namespace lfs::training {
+namespace geosun::splat::training {
 
     /// Trainer refining block: mark this thread as already holding mutation exclusive
     /// so nested assertions recognize the external lock.
@@ -33,7 +33,7 @@ namespace lfs::training {
         const std::source_location& loc = std::source_location::current());
 
 #define LFS_ASSERT_LIVE_MODEL_MUTATION_LOCK_HELD()         \
-    ::lfs::training::assert_live_model_mutation_lock_held( \
+    ::geosun::splat::training::assert_live_model_mutation_lock_held( \
         std::string_view{__FILE__ ":" LFS_STRINGIFY(__LINE__)})
 
     /// RAII marker for a depth-counted mutation scope on this thread.
@@ -46,4 +46,4 @@ namespace lfs::training {
         LiveModelMutationGuard& operator=(const LiveModelMutationGuard&) = delete;
     };
 
-} // namespace lfs::training
+} // namespace geosun::splat::training

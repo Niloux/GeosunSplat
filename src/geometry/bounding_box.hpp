@@ -8,7 +8,7 @@
 
 #include "geometry/euclidean_transform.hpp"
 
-namespace lfs {
+namespace geosun::splat {
     namespace geometry {
         class BoundingBox {
         public:
@@ -40,4 +40,4 @@ namespace lfs {
             bool has_full_transform_ = false;
         };
     } // namespace geometry
-} // namespace lfs
+} // namespace geosun::splat

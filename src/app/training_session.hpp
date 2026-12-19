@@ -25,7 +25,7 @@
 #include <thread>
 #include <vector>
 
-namespace lfs::app {
+namespace geosun::splat::app {
 
     enum class SessionState {
         Idle,
@@ -40,7 +40,7 @@ namespace lfs::app {
     };
 
     struct LogLine {
-        lfs::core::LogLevel level = lfs::core::LogLevel::Info;
+        geosun::splat::core::LogLevel level = geosun::splat::core::LogLevel::Info;
         std::string text;
     };
 
@@ -88,9 +88,9 @@ namespace lfs::app {
     };
 
     struct ExportRequest {
-        lfs::core::param::OutputFormat format = lfs::core::param::OutputFormat::PLY;
+        geosun::splat::core::param::OutputFormat format = geosun::splat::core::param::OutputFormat::PLY;
         std::filesystem::path path;
-        lfs::core::SplatExportOptions options{};
+        geosun::splat::core::SplatExportOptions options{};
         int sog_iterations = 10;
     };
 
@@ -147,18 +147,18 @@ namespace lfs::app {
         bool hasStandaloneFile() const noexcept { return !standalone_path_.empty(); }
         bool hasTrainer() const noexcept { return trainer_ != nullptr; }
 
-        lfs::core::Scene* scenePtr() noexcept { return scene_.get(); }
-        const lfs::core::Scene* scenePtr() const noexcept { return scene_.get(); }
-        lfs::training::Trainer* trainerPtr() noexcept { return trainer_.get(); }
-        const lfs::training::Trainer* trainerPtr() const noexcept { return trainer_.get(); }
-        lfs::core::SplatData* standaloneSplatPtr() noexcept { return standalone_splat_.get(); }
-        const lfs::core::SplatData* standaloneSplatPtr() const noexcept { return standalone_splat_.get(); }
-        lfs::core::PointCloud* initialPointCloudPtr() noexcept { return initial_pc_.get(); }
-        const lfs::core::PointCloud* initialPointCloudPtr() const noexcept { return initial_pc_.get(); }
-        const std::vector<std::shared_ptr<lfs::core::Camera>>& standaloneCameras() const noexcept {
+        geosun::splat::core::Scene* scenePtr() noexcept { return scene_.get(); }
+        const geosun::splat::core::Scene* scenePtr() const noexcept { return scene_.get(); }
+        geosun::splat::training::Trainer* trainerPtr() noexcept { return trainer_.get(); }
+        const geosun::splat::training::Trainer* trainerPtr() const noexcept { return trainer_.get(); }
+        geosun::splat::core::SplatData* standaloneSplatPtr() noexcept { return standalone_splat_.get(); }
+        const geosun::splat::core::SplatData* standaloneSplatPtr() const noexcept { return standalone_splat_.get(); }
+        geosun::splat::core::PointCloud* initialPointCloudPtr() noexcept { return initial_pc_.get(); }
+        const geosun::splat::core::PointCloud* initialPointCloudPtr() const noexcept { return initial_pc_.get(); }
+        const std::vector<std::shared_ptr<geosun::splat::core::Camera>>& standaloneCameras() const noexcept {
             return standalone_cameras_;
         }
-        std::shared_ptr<lfs::core::Camera> getCoreCameraByUid(int uid);
+        std::shared_ptr<geosun::splat::core::Camera> getCoreCameraByUid(int uid);
 
         bool startExport(const ExportRequest& request, std::string& error_out);
         bool startExportPly(const std::filesystem::path& path, std::string& error_out);
@@ -166,15 +166,15 @@ namespace lfs::app {
         bool saveCheckpoint(const std::filesystem::path& path, std::string& error_out);
         ExportStatus exportStatus() const;
 
-        lfs::core::param::TrainingParameters& params() noexcept { return params_; }
-        const lfs::core::param::TrainingParameters& params() const noexcept { return params_; }
+        geosun::splat::core::param::TrainingParameters& params() noexcept { return params_; }
+        const geosun::splat::core::param::TrainingParameters& params() const noexcept { return params_; }
 
         int trainCameraCount() const noexcept { return train_cam_count_; }
         int valCameraCount() const noexcept { return val_cam_count_; }
-        const std::optional<lfs::training::TrainingCropBoxGeometry>& cropboxGeom() const noexcept {
+        const std::optional<geosun::splat::training::TrainingCropBoxGeometry>& cropboxGeom() const noexcept {
             return cropbox_geom_;
         }
-        const std::optional<lfs::training::LasPriorSidecar>& lasPriorSidecar() const noexcept {
+        const std::optional<geosun::splat::training::LasPriorSidecar>& lasPriorSidecar() const noexcept {
             return las_prior_sidecar_;
         }
 
@@ -198,15 +198,15 @@ namespace lfs::app {
             std::filesystem::path source_path;
             std::string error;
 
-            std::unique_ptr<lfs::core::Scene> scene;
-            std::shared_ptr<lfs::core::SplatData> standalone_splat;
-            std::shared_ptr<lfs::core::PointCloud> initial_pc;
-            std::vector<std::shared_ptr<lfs::core::Camera>> standalone_cameras;
-            std::optional<lfs::training::TrainingCropBoxGeometry> cropbox_geom;
-            std::optional<lfs::training::LasPriorSidecar> las_prior_sidecar;
+            std::unique_ptr<geosun::splat::core::Scene> scene;
+            std::shared_ptr<geosun::splat::core::SplatData> standalone_splat;
+            std::shared_ptr<geosun::splat::core::PointCloud> initial_pc;
+            std::vector<std::shared_ptr<geosun::splat::core::Camera>> standalone_cameras;
+            std::optional<geosun::splat::training::TrainingCropBoxGeometry> cropbox_geom;
+            std::optional<geosun::splat::training::LasPriorSidecar> las_prior_sidecar;
             int train_cam_count = 0;
             int val_cam_count = 0;
-            lfs::core::param::TrainingParameters params;
+            geosun::splat::core::param::TrainingParameters params;
             bool update_params = false;
             bool config_auto_loaded = false;
         };
@@ -229,7 +229,7 @@ namespace lfs::app {
             bool operator==(const DatasetLoadFingerprint&) const = default;
         };
 
-        static DatasetLoadFingerprint captureDatasetLoadFingerprint(const lfs::core::param::TrainingParameters& p);
+        static DatasetLoadFingerprint captureDatasetLoadFingerprint(const geosun::splat::core::param::TrainingParameters& p);
 
         void joinWorker();
         void joinLoadWorker();
@@ -239,20 +239,20 @@ namespace lfs::app {
                                     bool auto_load_config,
                                     bool& out_auto_loaded,
                                     std::string& error_out);
-        static void countSceneCameras(const lfs::core::Scene& scene, int& out_train_count, int& out_val_count);
-        std::optional<lfs::core::SplatData> captureExportSnapshot(
+        static void countSceneCameras(const geosun::splat::core::Scene& scene, int& out_train_count, int& out_val_count);
+        std::optional<geosun::splat::core::SplatData> captureExportSnapshot(
             std::string& error_out,
-            std::shared_ptr<const lfs::core::SkyboxSHSnapshot>* skybox_out = nullptr) const;
+            std::shared_ptr<const geosun::splat::core::SkyboxSHSnapshot>* skybox_out = nullptr) const;
 
         bool runtime_ready_ = false;
-        lfs::core::param::TrainingParameters params_;
-        std::unique_ptr<lfs::core::Scene> scene_;
-        std::unique_ptr<lfs::training::Trainer> trainer_;
-        std::shared_ptr<lfs::core::SplatData> standalone_splat_;
-        std::shared_ptr<lfs::core::PointCloud> initial_pc_;
-        std::vector<std::shared_ptr<lfs::core::Camera>> standalone_cameras_;
-        std::optional<lfs::training::TrainingCropBoxGeometry> cropbox_geom_;
-        std::optional<lfs::training::LasPriorSidecar> las_prior_sidecar_;
+        geosun::splat::core::param::TrainingParameters params_;
+        std::unique_ptr<geosun::splat::core::Scene> scene_;
+        std::unique_ptr<geosun::splat::training::Trainer> trainer_;
+        std::shared_ptr<geosun::splat::core::SplatData> standalone_splat_;
+        std::shared_ptr<geosun::splat::core::PointCloud> initial_pc_;
+        std::vector<std::shared_ptr<geosun::splat::core::Camera>> standalone_cameras_;
+        std::optional<geosun::splat::training::TrainingCropBoxGeometry> cropbox_geom_;
+        std::optional<geosun::splat::training::LasPriorSidecar> las_prior_sidecar_;
 
         int train_cam_count_ = 0;
         int val_cam_count_ = 0;
@@ -287,4 +287,4 @@ namespace lfs::app {
         static constexpr size_t kMaxLogLines = 1500;
     };
 
-} // namespace lfs::app
+} // namespace geosun::splat::app

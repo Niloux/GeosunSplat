@@ -22,7 +22,7 @@
 #include <string>
 #include <vector>
 
-namespace lfs::gui {
+namespace geosun::splat::gui {
 
     struct HostConfig {
         std::wstring title = L"Geosun Splat";
@@ -156,4 +156,4 @@ namespace lfs::gui {
         bool titlebar_drag_enabled_ = true;
     };
 
-} // namespace lfs::gui
+} // namespace geosun::splat::gui

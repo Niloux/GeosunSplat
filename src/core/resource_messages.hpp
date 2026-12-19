@@ -4,7 +4,7 @@
 
 #include <string_view>
 
-namespace lfs::core {
+namespace geosun::splat::core {
 
     // Host-RAM exhaustion shares ResourceExhausted/Training with GPU OOM. The
     // snapshot service starts its user message with this prefix so error
@@ -21,4 +21,4 @@ namespace lfs::core {
         return message.find(DISK_SPACE_SAVE_ERROR_MESSAGE) != std::string_view::npos;
     }
 
-} // namespace lfs::core
+} // namespace geosun::splat::core

@@ -11,7 +11,7 @@
 #include <device_launch_parameters.h>
 #include <nvtx3/nvToolsExt.h>
 
-namespace lfs::training {
+namespace geosun::splat::training {
     namespace {
 
         constexpr int BLOCK_DIM = 16;
@@ -47,24 +47,24 @@ namespace lfs::training {
 
     } // namespace
 
-    lfs::core::Tensor erode_metrics_mask(
-        const lfs::core::Tensor& mask, const int radius, const cudaStream_t stream) {
+    geosun::splat::core::Tensor erode_metrics_mask(
+        const geosun::splat::core::Tensor& mask, const int radius, const cudaStream_t stream) {
         assert(mask.is_valid());
         assert(mask.ndim() == 2);
-        assert(mask.device() == lfs::core::Device::CUDA);
-        assert(mask.dtype() == lfs::core::DataType::UInt8 ||
-               mask.dtype() == lfs::core::DataType::Bool);
+        assert(mask.device() == geosun::splat::core::Device::CUDA);
+        assert(mask.dtype() == geosun::splat::core::DataType::UInt8 ||
+               mask.dtype() == geosun::splat::core::DataType::Bool);
         assert(radius >= 0);
 
         nvtxRangePush("erode_metrics_mask");
-        const lfs::core::CUDAStreamGuard stream_guard(stream);
+        const geosun::splat::core::CUDAStreamGuard stream_guard(stream);
         const auto input = mask.contiguous();
         input.sync_to_stream(stream);
         const int height = static_cast<int>(input.shape()[0]);
         const int width = static_cast<int>(input.shape()[1]);
-        auto result = lfs::core::Tensor::empty(
+        auto result = geosun::splat::core::Tensor::empty(
             {static_cast<size_t>(height), static_cast<size_t>(width)},
-            lfs::core::Device::CUDA, lfs::core::DataType::UInt8);
+            geosun::splat::core::Device::CUDA, geosun::splat::core::DataType::UInt8);
         const dim3 block(BLOCK_DIM, BLOCK_DIM);
         const dim3 grid((width + BLOCK_DIM - 1) / BLOCK_DIM,
                         (height + BLOCK_DIM - 1) / BLOCK_DIM);
@@ -76,4 +76,4 @@ namespace lfs::training {
         return result;
     }
 
-} // namespace lfs::training
+} // namespace geosun::splat::training

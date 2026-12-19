@@ -17,13 +17,13 @@
 #include <string>
 #include <system_error>
 
-namespace lfs::gui {
+namespace geosun::splat::gui {
 
     namespace {
         constexpr size_t kMaxRecentEntries = 6;
 
         std::filesystem::path uiStatePath() {
-            const auto exe_dir = lfs::core::getExecutableDir();
+            const auto exe_dir = geosun::splat::core::getExecutableDir();
             if (exe_dir.empty())
                 return {};
             return exe_dir / "ui_state.json";
@@ -158,7 +158,7 @@ namespace lfs::gui {
             return;
         std::error_code ec;
         const auto norm = std::filesystem::weakly_canonical(path, ec);
-        const std::string utf8 = lfs::core::path_to_utf8(ec ? path : norm);
+        const std::string utf8 = geosun::splat::core::path_to_utf8(ec ? path : norm);
         if (utf8.empty())
             return;
 
@@ -174,4 +174,4 @@ namespace lfs::gui {
             state.recent.resize(kMaxRecentEntries);
     }
 
-} // namespace lfs::gui
+} // namespace geosun::splat::gui

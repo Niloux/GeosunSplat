@@ -9,7 +9,7 @@
 #include <glm/glm.hpp>
 #include <glm/gtc/quaternion.hpp>
 
-namespace lfs::core::prop {
+namespace geosun::splat::core::prop {
 
     template <typename T>
     struct PropertyTraits {
@@ -95,4 +95,4 @@ namespace lfs::core::prop {
         }
     };
 
-} // namespace lfs::core::prop
+} // namespace geosun::splat::core::prop

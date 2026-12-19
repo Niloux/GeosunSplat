@@ -31,7 +31,7 @@
 #include <cstring>
 #include <shared_mutex>
 
-namespace lfs::gui::cuda_kernels {
+namespace geosun::splat::gui::cuda_kernels {
     void launch_rgb_chw_to_rgba8(
         const float* rgb_chw, uchar4* out_rgba, int width, int height, cudaStream_t stream);
     void launch_rgb_hwc_to_rgba8(
@@ -92,9 +92,9 @@ namespace lfs::gui::cuda_kernels {
     void launch_rgb_masked_to_rgba8(
         const float* rgb_chw, const float* mask_hw, uchar4* out_rgba,
         int width, int height, int mask_show_mode, bool three_band, cudaStream_t stream);
-} // namespace lfs::gui::cuda_kernels
+} // namespace geosun::splat::gui::cuda_kernels
 
-namespace lfs::gui {
+namespace geosun::splat::gui {
 
     namespace {
         uint8_t floatToU8(const float v) {
@@ -109,12 +109,12 @@ namespace lfs::gui {
                    (255u << 24);
         }
 
-        lfs::core::Tensor ensureCudaFloat32Contiguous(const lfs::core::Tensor& src) {
-            if (!src.is_valid() || src.dtype() != lfs::core::DataType::Float32)
+        geosun::splat::core::Tensor ensureCudaFloat32Contiguous(const geosun::splat::core::Tensor& src) {
+            if (!src.is_valid() || src.dtype() != geosun::splat::core::DataType::Float32)
                 return {};
-            lfs::core::Tensor t = src;
-            if (t.device() != lfs::core::Device::CUDA)
-                t = t.to(lfs::core::Device::CUDA);
+            geosun::splat::core::Tensor t = src;
+            if (t.device() != geosun::splat::core::Device::CUDA)
+                t = t.to(geosun::splat::core::Device::CUDA);
             if (!t.is_contiguous())
                 t = t.contiguous();
             return t;
@@ -138,7 +138,7 @@ namespace lfs::gui {
         }
 
         struct ViewportProjection {
-            lfs::core::CameraModelType model_type = lfs::core::CameraModelType::PINHOLE;
+            geosun::splat::core::CameraModelType model_type = geosun::splat::core::CameraModelType::PINHOLE;
             float fx = 0.0f;
             float fy = 0.0f;
             float cx = 0.0f;
@@ -160,12 +160,12 @@ namespace lfs::gui {
                 out.model_type = locked_cam->model_type;
                 out.matched_camera = true;
                 computeUniformCameraIntrinsics(*locked_cam, width, height, out.fx, out.fy, out.cx, out.cy);
-                if (out.model_type == lfs::core::CameraModelType::EQUIRECTANGULAR) {
+                if (out.model_type == geosun::splat::core::CameraModelType::EQUIRECTANGULAR) {
                     out.fx = static_cast<float>(width);
                     out.fy = static_cast<float>(height);
                     out.point_proj_mode = 2;
-                } else if (out.model_type == lfs::core::CameraModelType::FISHEYE ||
-                           out.model_type == lfs::core::CameraModelType::THIN_PRISM_FISHEYE) {
+                } else if (out.model_type == geosun::splat::core::CameraModelType::FISHEYE ||
+                           out.model_type == geosun::splat::core::CameraModelType::THIN_PRISM_FISHEYE) {
                     out.point_proj_mode = 1;
                 } else {
                     out.point_proj_mode = 0;
@@ -176,7 +176,7 @@ namespace lfs::gui {
                 constexpr float kPi = 3.14159265358979323846f;
                 const float fov_rad = std::clamp(settings.fisheye_fov_deg, 60.0f, 300.0f) * (kPi / 180.0f);
                 const float f = (0.5f * static_cast<float>(width)) / std::max(0.5f * fov_rad, 1e-4f);
-                out.model_type = lfs::core::CameraModelType::FISHEYE;
+                out.model_type = geosun::splat::core::CameraModelType::FISHEYE;
                 out.fx = f;
                 out.fy = f;
                 out.cx = 0.5f * static_cast<float>(width);
@@ -185,7 +185,7 @@ namespace lfs::gui {
                 return out;
             }
             if (settings.lens_mode == ViewportLensMode::Equirectangular) {
-                out.model_type = lfs::core::CameraModelType::EQUIRECTANGULAR;
+                out.model_type = geosun::splat::core::CameraModelType::EQUIRECTANGULAR;
                 out.fx = static_cast<float>(width);
                 out.fy = static_cast<float>(height);
                 out.cx = 0.5f * static_cast<float>(width);
@@ -195,7 +195,7 @@ namespace lfs::gui {
             }
 
             const auto proj = nav.intrinsicsForSize(width, height);
-            out.model_type = lfs::core::CameraModelType::PINHOLE;
+            out.model_type = geosun::splat::core::CameraModelType::PINHOLE;
             out.fx = proj.fx;
             out.fy = proj.fy;
             out.cx = proj.cx;
@@ -224,8 +224,8 @@ namespace lfs::gui {
     void CudaViewportRenderer::shutdown() {
         if (viewer_stream_ != nullptr) {
             {
-                lfs::core::CUDAStreamGuard guard(viewer_stream_);
-                lfs::training::release_gsplat_rasterizer_thread_local_caches();
+                geosun::splat::core::CUDAStreamGuard guard(viewer_stream_);
+                geosun::splat::training::release_gsplat_rasterizer_thread_local_caches();
             }
             cudaStreamSynchronize(viewer_stream_);
         }
@@ -238,14 +238,14 @@ namespace lfs::gui {
 
         cached_pc_ptr_ = nullptr;
         cached_pc_size_ = 0;
-        cached_pc_means_cuda_ = lfs::core::Tensor();
-        cached_pc_colors_cuda_ = lfs::core::Tensor();
-        bg_color_ = lfs::core::Tensor();
-        bg_image_ = lfs::core::Tensor();
+        cached_pc_means_cuda_ = geosun::splat::core::Tensor();
+        cached_pc_colors_cuda_ = geosun::splat::core::Tensor();
+        bg_color_ = geosun::splat::core::Tensor();
+        bg_image_ = geosun::splat::core::Tensor();
         skybox_cache_ = {};
 
         if (viewer_stream_ != nullptr) {
-            if (auto* pool = lfs::core::try_live_cuda_memory_pool()) {
+            if (auto* pool = geosun::splat::core::try_live_cuda_memory_pool()) {
                 pool->release_stream(viewer_stream_);
             } else {
                 LFS_CUDA_LOG_TEARDOWN(
@@ -257,14 +257,14 @@ namespace lfs::gui {
         }
     }
 
-    lfs::core::Camera CudaViewportRenderer::buildCamera(
+    geosun::splat::core::Camera CudaViewportRenderer::buildCamera(
         const NavCamera& nav,
         const CameraEntry* locked_cam,
         const int width,
         const int height,
         const RenderSettings& settings) const {
-        auto r_cpu = lfs::core::Tensor::empty({3, 3}, lfs::core::Device::CPU, lfs::core::DataType::Float32);
-        auto t_cpu = lfs::core::Tensor::empty({3}, lfs::core::Device::CPU, lfs::core::DataType::Float32);
+        auto r_cpu = geosun::splat::core::Tensor::empty({3, 3}, geosun::splat::core::Device::CPU, geosun::splat::core::DataType::Float32);
+        auto t_cpu = geosun::splat::core::Tensor::empty({3}, geosun::splat::core::Device::CPU, geosun::splat::core::DataType::Float32);
 
         const auto w2c = nav.worldToCameraMatrix3x3();
         const auto t_vec = nav.worldToCameraTranslation();
@@ -272,8 +272,8 @@ namespace lfs::gui {
         std::memcpy(t_cpu.ptr<float>(), t_vec.data(), 3 * sizeof(float));
 
         const ViewportProjection vp = computeViewportProjection(nav, locked_cam, width, height, settings);
-        lfs::core::Tensor radial = lfs::core::Tensor::empty({0}, lfs::core::Device::CPU, lfs::core::DataType::Float32);
-        lfs::core::Tensor tangential = lfs::core::Tensor::empty({0}, lfs::core::Device::CPU, lfs::core::DataType::Float32);
+        geosun::splat::core::Tensor radial = geosun::splat::core::Tensor::empty({0}, geosun::splat::core::Device::CPU, geosun::splat::core::DataType::Float32);
+        geosun::splat::core::Tensor tangential = geosun::splat::core::Tensor::empty({0}, geosun::splat::core::Device::CPU, geosun::splat::core::DataType::Float32);
         int uid = -1;
         std::string name = "viewport";
 
@@ -282,17 +282,17 @@ namespace lfs::gui {
             name = locked_cam->name;
             if (vp.matched_camera) {
                 if (!locked_cam->radial.empty()) {
-                    radial = lfs::core::Tensor::from_vector(
-                        locked_cam->radial, {locked_cam->radial.size()}, lfs::core::Device::CPU);
+                    radial = geosun::splat::core::Tensor::from_vector(
+                        locked_cam->radial, {locked_cam->radial.size()}, geosun::splat::core::Device::CPU);
                 }
                 if (!locked_cam->tangential.empty()) {
-                    tangential = lfs::core::Tensor::from_vector(
-                        locked_cam->tangential, {locked_cam->tangential.size()}, lfs::core::Device::CPU);
+                    tangential = geosun::splat::core::Tensor::from_vector(
+                        locked_cam->tangential, {locked_cam->tangential.size()}, geosun::splat::core::Device::CPU);
                 }
             }
         }
 
-        lfs::core::Camera cam(
+        geosun::splat::core::Camera cam(
             r_cpu,
             t_cpu,
             vp.fx,
@@ -314,7 +314,7 @@ namespace lfs::gui {
     bool CudaViewportRenderer::renderTrainer(
         ID3D11Device* d3d_device,
         CudaD3D11Texture& target,
-        lfs::training::Trainer& trainer,
+        geosun::splat::training::Trainer& trainer,
         const NavCamera& nav,
         const CameraEntry* locked_cam,
         const int width,
@@ -367,7 +367,7 @@ namespace lfs::gui {
     bool CudaViewportRenderer::renderStandaloneSplat(
         ID3D11Device* d3d_device,
         CudaD3D11Texture& target,
-        lfs::core::SplatData& splat,
+        geosun::splat::core::SplatData& splat,
         const NavCamera& nav,
         const CameraEntry* locked_cam,
         const int width,
@@ -399,8 +399,8 @@ namespace lfs::gui {
     bool CudaViewportRenderer::renderSplatInternal(
         ID3D11Device* /*d3d_device*/,
         CudaD3D11Texture& target,
-        lfs::core::SplatData& model,
-        const lfs::training::Trainer* trainer,
+        geosun::splat::core::SplatData& model,
+        const geosun::splat::training::Trainer* trainer,
         const NavCamera& nav,
         const CameraEntry* locked_cam,
         const int width,
@@ -408,7 +408,7 @@ namespace lfs::gui {
         const RenderSettings& settings,
         std::string& error_out) {
         try {
-            lfs::core::CUDAStreamGuard guard(viewer_stream_);
+            geosun::splat::core::CUDAStreamGuard guard(viewer_stream_);
 
             if (settings.display_mode == DisplayMode::PointCloud) {
                 return renderSplatPointCloudInternal(
@@ -417,41 +417,41 @@ namespace lfs::gui {
 
             if (!bg_color_.is_valid() || bg_color_.stream() != viewer_stream_ ||
                 cached_bg_rgb_ != settings.bg_rgb) {
-                bg_color_ = lfs::core::Tensor::from_vector(
+                bg_color_ = geosun::splat::core::Tensor::from_vector(
                     std::vector<float>{settings.bg_rgb[0], settings.bg_rgb[1], settings.bg_rgb[2]},
                     {3},
-                    lfs::core::Device::CUDA);
+                    geosun::splat::core::Device::CUDA);
                 if (bg_color_.stream() != viewer_stream_)
                     bg_color_.set_stream(viewer_stream_);
                 cached_bg_rgb_ = settings.bg_rgb;
             }
 
-            lfs::core::Camera cam = buildCamera(nav, locked_cam, width, height, settings);
+            geosun::splat::core::Camera cam = buildCamera(nav, locked_cam, width, height, settings);
 
-            lfs::core::Tensor sky_bg;
+            geosun::splat::core::Tensor sky_bg;
             if ((settings.display_mode == DisplayMode::RGB ||
                  settings.display_mode == DisplayMode::Rings) &&
                 settings.show_skybox &&
                 trainer != nullptr) {
                 if (const auto sky_snap = trainer->skybox_snapshot()) {
-                    lfs::training::BackgroundSH::render_snapshot(*sky_snap, cam, skybox_cache_, bg_image_);
+                    geosun::splat::training::BackgroundSH::render_snapshot(*sky_snap, cam, skybox_cache_, bg_image_);
                     sky_bg = bg_image_;
                 }
             }
 
-            lfs::training::GsplatRenderMode mode = lfs::training::GsplatRenderMode::RGB;
+            geosun::splat::training::GsplatRenderMode mode = geosun::splat::training::GsplatRenderMode::RGB;
             if (settings.display_mode == DisplayMode::Depth) {
-                mode = lfs::training::GsplatRenderMode::RGB_ED;
+                mode = geosun::splat::training::GsplatRenderMode::RGB_ED;
             } else if (settings.display_mode == DisplayMode::Normal) {
-                mode = lfs::training::GsplatRenderMode::RGB_D_N;
+                mode = geosun::splat::training::GsplatRenderMode::RGB_D_N;
             }
 
             const bool use_sb = settings.enable_sb && model.has_spherical_beta();
-            const bool use_gut = settings.use_gut || (cam.camera_model_type() != lfs::core::CameraModelType::PINHOLE);
+            const bool use_gut = settings.use_gut || (cam.camera_model_type() != geosun::splat::core::CameraModelType::PINHOLE);
             const float ring_width =
                 (settings.display_mode == DisplayMode::Rings) ? std::max(settings.ring_width, 1e-4f) : 0.0f;
 
-            lfs::training::RenderOutput out = lfs::training::gsplat_rasterize(
+            geosun::splat::training::RenderOutput out = geosun::splat::training::gsplat_rasterize(
                 cam,
                 model,
                 bg_color_,
@@ -472,7 +472,7 @@ namespace lfs::gui {
             switch (settings.display_mode) {
             case DisplayMode::RGB:
             case DisplayMode::Rings: {
-                lfs::core::Tensor rgb = out.image;
+                geosun::splat::core::Tensor rgb = out.image;
                 if (settings.apply_ppisp && trainer != nullptr && trainer->hasPPISP()) {
                     const int uid = (locked_cam != nullptr && !nav.isGliding()) ? locked_cam->uid : -1;
                     rgb = trainer->applyPPISPForViewport(rgb, uid);
@@ -564,7 +564,7 @@ namespace lfs::gui {
         return d_pc_zbuffer_ != nullptr;
     }
 
-    bool CudaViewportRenderer::ensurePointCloudCache(const lfs::core::PointCloud& pc, const size_t hw) {
+    bool CudaViewportRenderer::ensurePointCloudCache(const geosun::splat::core::PointCloud& pc, const size_t hw) {
         if (!ensurePointCloudZBuffer(hw))
             return false;
 
@@ -572,18 +572,18 @@ namespace lfs::gui {
             cached_pc_ptr_ = &pc;
             cached_pc_size_ = pc.size();
             cached_pc_means_cuda_ = pc.means.is_valid()
-                                        ? pc.means.to(lfs::core::Device::CUDA).contiguous()
-                                        : lfs::core::Tensor();
+                                        ? pc.means.to(geosun::splat::core::Device::CUDA).contiguous()
+                                        : geosun::splat::core::Tensor();
             cached_pc_colors_cuda_ = (pc.colors.is_valid() && pc.colors.numel() > 0)
-                                         ? pc.colors.to(lfs::core::Device::CUDA).contiguous()
-                                         : lfs::core::Tensor();
+                                         ? pc.colors.to(geosun::splat::core::Device::CUDA).contiguous()
+                                         : geosun::splat::core::Tensor();
         }
         return cached_pc_means_cuda_.is_valid();
     }
 
     bool CudaViewportRenderer::renderSplatPointCloudInternal(
         CudaD3D11Texture& target,
-        const lfs::core::SplatData& model,
+        const geosun::splat::core::SplatData& model,
         const NavCamera& nav,
         const CameraEntry* locked_cam,
         const int width,
@@ -596,7 +596,7 @@ namespace lfs::gui {
             return false;
         }
 
-        const lfs::core::Tensor means = ensureCudaFloat32Contiguous(model.means());
+        const geosun::splat::core::Tensor means = ensureCudaFloat32Contiguous(model.means());
         if (!means.is_valid() || means.numel() < static_cast<size_t>(n) * 3) {
             error_out = "Gaussian means CUDA layout invalid";
             return false;
@@ -613,11 +613,11 @@ namespace lfs::gui {
             return false;
         }
 
-        lfs::core::Tensor sh0 = ensureCudaFloat32Contiguous(model.sh0());
+        geosun::splat::core::Tensor sh0 = ensureCudaFloat32Contiguous(model.sh0());
         const float* sh0_ptr =
             (sh0.is_valid() && sh0.numel() >= static_cast<size_t>(n) * 3) ? sh0.ptr<float>() : nullptr;
 
-        lfs::core::Tensor opacity = ensureCudaFloat32Contiguous(model.opacity_raw());
+        geosun::splat::core::Tensor opacity = ensureCudaFloat32Contiguous(model.opacity_raw());
         const float* opacity_ptr =
             (opacity.is_valid() && opacity.numel() >= static_cast<size_t>(n)) ? opacity.ptr<float>() : nullptr;
 
@@ -660,7 +660,7 @@ namespace lfs::gui {
     bool CudaViewportRenderer::renderPointCloud(
         ID3D11Device* d3d_device,
         CudaD3D11Texture& target,
-        const lfs::core::PointCloud& pc,
+        const geosun::splat::core::PointCloud& pc,
         const NavCamera& nav,
         const int width,
         const int height,
@@ -679,7 +679,7 @@ namespace lfs::gui {
         }
 
         try {
-            lfs::core::CUDAStreamGuard guard(viewer_stream_);
+            geosun::splat::core::CUDAStreamGuard guard(viewer_stream_);
             const size_t hw = static_cast<size_t>(width) * static_cast<size_t>(height);
             if (!ensurePointCloudCache(pc, hw)) {
                 error_out = "Point cloud GPU upload failed";
@@ -698,7 +698,7 @@ namespace lfs::gui {
             const void* colors_ptr = nullptr;
             bool colors_u8 = false;
             if (cached_pc_colors_cuda_.is_valid() && cached_pc_colors_cuda_.numel() >= static_cast<size_t>(pc.size()) * 3) {
-                colors_u8 = (cached_pc_colors_cuda_.dtype() == lfs::core::DataType::UInt8);
+                colors_u8 = (cached_pc_colors_cuda_.dtype() == geosun::splat::core::DataType::UInt8);
                 colors_ptr = colors_u8 ? static_cast<const void*>(cached_pc_colors_cuda_.ptr<uint8_t>())
                                        : static_cast<const void*>(cached_pc_colors_cuda_.ptr<float>());
             }
@@ -741,12 +741,12 @@ namespace lfs::gui {
     bool CudaViewportRenderer::renderCameraCompare(
         ID3D11Device* d3d_device,
         CompareCapture& out,
-        lfs::core::Camera& gt_cam,
-        lfs::training::Trainer* trainer,
-        lfs::core::SplatData* standalone_splat,
-        const lfs::core::param::DatasetConfig& ds,
-        const lfs::core::param::OptimizationParameters& opt,
-        const lfs::training::LasPriorSidecar* prior_sidecar,
+        geosun::splat::core::Camera& gt_cam,
+        geosun::splat::training::Trainer* trainer,
+        geosun::splat::core::SplatData* standalone_splat,
+        const geosun::splat::core::param::DatasetConfig& ds,
+        const geosun::splat::core::param::OptimizationParameters& opt,
+        const geosun::splat::training::LasPriorSidecar* prior_sidecar,
         const RenderSettings& settings,
         const float error_gain,
         const int mask_show_mode,
@@ -788,41 +788,41 @@ namespace lfs::gui {
                 out.gt_normal_loaded = false;
                 out.gt_depth_min_m = 0.0f;
                 out.gt_depth_max_m = 0.0f;
-                out.gt_chw_cuda = lfs::core::Tensor();
-                out.mask_hw_cuda = lfs::core::Tensor();
-                out.gt_depth_hw_cuda = lfs::core::Tensor();
-                out.gt_normal_chw_cuda = lfs::core::Tensor();
-                out.gt_warped_chw_cuda = lfs::core::Tensor();
-                out.mask_warped_hw_cuda = lfs::core::Tensor();
-                out.gt_depth_warped_hw_cuda = lfs::core::Tensor();
-                out.gt_normal_warped_chw_cuda = lfs::core::Tensor();
-                out.render_chw_cuda = lfs::core::Tensor();
-                out.depth_hw_cuda = lfs::core::Tensor();
-                out.normal_chw_cuda = lfs::core::Tensor();
-                out.alpha_hw_cuda = lfs::core::Tensor();
+                out.gt_chw_cuda = geosun::splat::core::Tensor();
+                out.mask_hw_cuda = geosun::splat::core::Tensor();
+                out.gt_depth_hw_cuda = geosun::splat::core::Tensor();
+                out.gt_normal_chw_cuda = geosun::splat::core::Tensor();
+                out.gt_warped_chw_cuda = geosun::splat::core::Tensor();
+                out.mask_warped_hw_cuda = geosun::splat::core::Tensor();
+                out.gt_depth_warped_hw_cuda = geosun::splat::core::Tensor();
+                out.gt_normal_warped_chw_cuda = geosun::splat::core::Tensor();
+                out.render_chw_cuda = geosun::splat::core::Tensor();
+                out.depth_hw_cuda = geosun::splat::core::Tensor();
+                out.normal_chw_cuda = geosun::splat::core::Tensor();
+                out.alpha_hw_cuda = geosun::splat::core::Tensor();
 
                 if (!gt_cam.has_image() || gt_cam.image_path().empty()) {
                     error_out = "GT image path is missing";
                     return false;
                 }
 
-                lfs::core::CUDAStreamGuard guard(viewer_stream_);
-                lfs::core::Tensor gt_img = lfs::core::load_image_cached(lfs::core::ImageLoadParams{
+                geosun::splat::core::CUDAStreamGuard guard(viewer_stream_);
+                geosun::splat::core::Tensor gt_img = geosun::splat::core::load_image_cached(geosun::splat::core::ImageLoadParams{
                     .path = gt_cam.image_path(),
                     .resize_factor = ds.resize_factor,
                     .max_width = max_w,
                     .stream = viewer_stream_,
                     .output_uint8 = false,
                     .skip_blob_cache = true});
-                if (gt_img.device() != lfs::core::Device::CUDA) {
-                    gt_img = gt_img.to(lfs::core::Device::CUDA, viewer_stream_);
+                if (gt_img.device() != geosun::splat::core::Device::CUDA) {
+                    gt_img = gt_img.to(geosun::splat::core::Device::CUDA, viewer_stream_);
                 } else if (gt_img.stream() != viewer_stream_) {
                     gt_img = gt_img.clone();
                 }
-                if (gt_img.dtype() == lfs::core::DataType::UInt8) {
-                    gt_img = gt_img.to(lfs::core::DataType::Float32) / 255.0f;
-                } else if (gt_img.dtype() != lfs::core::DataType::Float32) {
-                    gt_img = gt_img.to(lfs::core::DataType::Float32);
+                if (gt_img.dtype() == geosun::splat::core::DataType::UInt8) {
+                    gt_img = gt_img.to(geosun::splat::core::DataType::Float32) / 255.0f;
+                } else if (gt_img.dtype() != geosun::splat::core::DataType::Float32) {
+                    gt_img = gt_img.to(geosun::splat::core::DataType::Float32);
                 }
                 gt_img = gt_img.contiguous();
                 if (gt_img.ndim() != 3 || gt_img.shape()[0] != 3) {
@@ -851,14 +851,14 @@ namespace lfs::gui {
                 const auto mask_path = gt_cam.mask_path();
                 std::error_code mask_ec;
                 const bool has_file_mask =
-                    !has_mem_mask && !mask_path.empty() && lfs::core::native_fs::exists(mask_path, mask_ec);
+                    !has_mem_mask && !mask_path.empty() && geosun::splat::core::native_fs::exists(mask_path, mask_ec);
                 if (has_mem_mask || has_file_mask) {
-                    const bool is_seg_ignore = (opt.mask_mode == lfs::core::param::MaskMode::SegmentAndIgnore);
-                    lfs::core::Tensor mask;
+                    const bool is_seg_ignore = (opt.mask_mode == geosun::splat::core::param::MaskMode::SegmentAndIgnore);
+                    geosun::splat::core::Tensor mask;
                     if (has_mem_mask) {
                         mask = gt_cam.raw_mask_tensor();
                     } else {
-                        mask = lfs::core::load_image_cached(lfs::core::ImageLoadParams{
+                        mask = geosun::splat::core::load_image_cached(geosun::splat::core::ImageLoadParams{
                             .path = mask_path,
                             .resize_factor = ds.resize_factor,
                             .max_width = max_w,
@@ -869,15 +869,15 @@ namespace lfs::gui {
                             .mask_nearest = is_seg_ignore});
                     }
                     if (mask.is_valid()) {
-                        if (mask.device() != lfs::core::Device::CUDA) {
-                            mask = mask.to(lfs::core::Device::CUDA, viewer_stream_);
+                        if (mask.device() != geosun::splat::core::Device::CUDA) {
+                            mask = mask.to(geosun::splat::core::Device::CUDA, viewer_stream_);
                         } else if (mask.stream() != viewer_stream_) {
                             mask = mask.clone();
                         }
-                        if (mask.dtype() == lfs::core::DataType::UInt8) {
-                            mask = lfs::core::cuda::normalize_mask_bytes(mask);
-                        } else if (mask.dtype() != lfs::core::DataType::Float32) {
-                            mask = mask.to(lfs::core::DataType::Float32);
+                        if (mask.dtype() == geosun::splat::core::DataType::UInt8) {
+                            mask = geosun::splat::core::cuda::normalize_mask_bytes(mask);
+                        } else if (mask.dtype() != geosun::splat::core::DataType::Float32) {
+                            mask = mask.to(geosun::splat::core::DataType::Float32);
                         }
                         if (mask.ndim() == 3 && mask.shape()[0] == 1) {
                             mask = mask.squeeze(0);
@@ -893,11 +893,11 @@ namespace lfs::gui {
                             if (static_cast<int>(mask.shape()[0]) != h ||
                                 static_cast<int>(mask.shape()[1]) != w) {
                                 mask = is_seg_ignore
-                                           ? lfs::core::resize_mask_nearest(mask, h, w, viewer_stream_, true)
-                                           : lfs::core::lanczos_resize_grayscale(mask, h, w, 2, viewer_stream_, true);
+                                           ? geosun::splat::core::resize_mask_nearest(mask, h, w, viewer_stream_, true)
+                                           : geosun::splat::core::lanczos_resize_grayscale(mask, h, w, 2, viewer_stream_, true);
                             }
                             if (opt.invert_masks) {
-                                mask = lfs::core::Tensor::full(mask.shape(), 1.0f, lfs::core::Device::CUDA) - mask;
+                                mask = geosun::splat::core::Tensor::full(mask.shape(), 1.0f, geosun::splat::core::Device::CUDA) - mask;
                             }
                             const bool binarize = !is_seg_ignore;
                             if (binarize) {
@@ -905,7 +905,7 @@ namespace lfs::gui {
                                     (opt.mask_threshold > 0.0f && opt.mask_threshold <= 1.0f)
                                         ? opt.mask_threshold
                                         : 0.5f;
-                                mask = lfs::core::cuda::threshold_mask(mask, thresh);
+                                mask = geosun::splat::core::cuda::threshold_mask(mask, thresh);
                             }
                             out.mask_hw_cuda = mask.contiguous();
                             out.mask_three_band = !binarize;
@@ -925,7 +925,7 @@ namespace lfs::gui {
 
             // Lazy-load optional GT depth / normal priors only when requested by the UI.
             if (want_gt_depth && out.has_gt_depth && !out.gt_depth_loaded) {
-                auto [decoded, nat_w, nat_h, nat_ch] = lfs::core::load_image_float(gt_cam.depth_path());
+                auto [decoded, nat_w, nat_h, nat_ch] = geosun::splat::core::load_image_float(gt_cam.depth_path());
                 if (decoded && nat_w > 0 && nat_h > 0 && nat_ch >= 1) {
                     const size_t nat_hw = static_cast<size_t>(nat_w) * static_cast<size_t>(nat_h);
                     std::vector<float> cpu_depth(nat_hw, 0.0f);
@@ -939,7 +939,7 @@ namespace lfs::gui {
                             cpu_depth[i] = decoded[i * nat_ch];
                         }
                     }
-                    lfs::core::free_image_float(decoded);
+                    geosun::splat::core::free_image_float(decoded);
 
                     if (prior_sidecar && prior_sidecar->metric_aligned &&
                         !prior_sidecar->metric_depth_ranges.empty()) {
@@ -962,27 +962,27 @@ namespace lfs::gui {
                         }
                     }
 
-                    lfs::core::CUDAStreamGuard guard(viewer_stream_);
-                    auto d_cuda = lfs::core::Tensor::from_vector(
+                    geosun::splat::core::CUDAStreamGuard guard(viewer_stream_);
+                    auto d_cuda = geosun::splat::core::Tensor::from_vector(
                         cpu_depth,
                         {static_cast<size_t>(nat_h), static_cast<size_t>(nat_w)},
-                        lfs::core::Device::CUDA);
+                        geosun::splat::core::Device::CUDA);
                     if (d_cuda.stream() != viewer_stream_)
                         d_cuda.set_stream(viewer_stream_);
                     if (nat_w != w || nat_h != h) {
-                        d_cuda = lfs::core::resize_depth_prior(d_cuda, h, w, viewer_stream_);
+                        d_cuda = geosun::splat::core::resize_depth_prior(d_cuda, h, w, viewer_stream_);
                     }
                     out.gt_depth_hw_cuda = d_cuda.contiguous();
                     out.gt_depth_loaded = true;
                 } else {
                     if (decoded)
-                        lfs::core::free_image_float(decoded);
+                        geosun::splat::core::free_image_float(decoded);
                     out.has_gt_depth = false;
                 }
             }
 
             if (want_gt_normal && out.has_gt_normal && !out.gt_normal_loaded) {
-                auto [decoded, nat_w, nat_h, nat_ch] = lfs::core::load_image_float(gt_cam.normal_path());
+                auto [decoded, nat_w, nat_h, nat_ch] = geosun::splat::core::load_image_float(gt_cam.normal_path());
                 if (decoded && nat_w > 0 && nat_h > 0 && nat_ch >= 3) {
                     const size_t nat_hw = static_cast<size_t>(nat_w) * static_cast<size_t>(nat_h);
                     std::vector<float> cpu_norm(nat_hw * 3, 0.0f);
@@ -998,26 +998,26 @@ namespace lfs::gui {
                             cpu_norm[2 * nat_hw + i] = b * 2.0f - 1.0f;
                         }
                     }
-                    lfs::core::free_image_float(decoded);
+                    geosun::splat::core::free_image_float(decoded);
 
-                    lfs::core::Camera::NormalPriorDecode decode{};
+                    geosun::splat::core::Camera::NormalPriorDecode decode{};
                     if (trainer != nullptr) {
                         decode = trainer->normalPriorDecode();
                     } else {
                         decode.flip_yz =
-                            (opt.normal_loss_space == lfs::core::param::NormalLossSpace::CameraOpenGL &&
+                            (opt.normal_loss_space == geosun::splat::core::param::NormalLossSpace::CameraOpenGL &&
                              !(prior_sidecar && prior_sidecar->normals_camera_opencv));
                     }
                     if (decode.srgb) {
-                        lfs::core::srgb_normal_prior_to_linear_chw(cpu_norm.data(), nat_hw * 3);
+                        geosun::splat::core::srgb_normal_prior_to_linear_chw(cpu_norm.data(), nat_hw * 3);
                     }
                     if (decode.flip_yz) {
-                        lfs::core::flip_normal_prior_yz_chw(cpu_norm.data(), nat_hw);
+                        geosun::splat::core::flip_normal_prior_yz_chw(cpu_norm.data(), nat_hw);
                     }
-                    if (const auto rot = lfs::core::normal_prior_rotation(
+                    if (const auto rot = geosun::splat::core::normal_prior_rotation(
                             gt_cam, decode.world_space, decode.world_rotation);
                         rot.has_value()) {
-                        lfs::core::transform_normal_prior_world_to_camera_chw(cpu_norm.data(), nat_hw, *rot);
+                        geosun::splat::core::transform_normal_prior_world_to_camera_chw(cpu_norm.data(), nat_hw, *rot);
                     }
                     for (size_t i = 0; i < nat_hw; ++i) {
                         if (!valid_px[i]) {
@@ -1027,21 +1027,21 @@ namespace lfs::gui {
                         }
                     }
 
-                    lfs::core::CUDAStreamGuard guard(viewer_stream_);
-                    auto n_cuda = lfs::core::Tensor::from_vector(
+                    geosun::splat::core::CUDAStreamGuard guard(viewer_stream_);
+                    auto n_cuda = geosun::splat::core::Tensor::from_vector(
                         cpu_norm,
                         {size_t{3}, static_cast<size_t>(nat_h), static_cast<size_t>(nat_w)},
-                        lfs::core::Device::CUDA);
+                        geosun::splat::core::Device::CUDA);
                     if (n_cuda.stream() != viewer_stream_)
                         n_cuda.set_stream(viewer_stream_);
                     if (nat_w != w || nat_h != h) {
-                        n_cuda = lfs::core::resize_normal_prior(n_cuda, h, w, viewer_stream_);
+                        n_cuda = geosun::splat::core::resize_normal_prior(n_cuda, h, w, viewer_stream_);
                     }
                     out.gt_normal_chw_cuda = n_cuda.contiguous();
                     out.gt_normal_loaded = true;
                 } else {
                     if (decoded)
-                        lfs::core::free_image_float(decoded);
+                        geosun::splat::core::free_image_float(decoded);
                     out.has_gt_normal = false;
                 }
             }
@@ -1053,7 +1053,7 @@ namespace lfs::gui {
             out.has_render = false;
 
             // Find model source
-            lfs::core::SplatData* model_ptr = standalone_splat;
+            geosun::splat::core::SplatData* model_ptr = standalone_splat;
             if (trainer != nullptr) {
                 std::shared_lock<std::shared_mutex> render_lock(trainer->getRenderMutex());
                 std::shared_lock<std::shared_mutex> access_lock(trainer->getModelAccessMutex());
@@ -1062,7 +1062,7 @@ namespace lfs::gui {
                 }
             }
             if (!model_ptr || model_ptr->size() <= 0) {
-                lfs::core::CUDAStreamGuard guard(viewer_stream_);
+                geosun::splat::core::CUDAStreamGuard guard(viewer_stream_);
                 if (!out.tex_gt.ensureSize(d3d_device, w, h)) {
                     error_out = "Failed to allocate GT comparison texture";
                     return false;
@@ -1121,9 +1121,9 @@ namespace lfs::gui {
             const float sx = static_cast<float>(w) / static_cast<float>(cal_w);
             const float sy = static_cast<float>(h) / static_cast<float>(cal_h);
 
-            lfs::core::Camera render_cam(
-                gt_cam.R().to(lfs::core::Device::CPU).contiguous(),
-                gt_cam.T().to(lfs::core::Device::CPU).contiguous(),
+            geosun::splat::core::Camera render_cam(
+                gt_cam.R().to(geosun::splat::core::Device::CPU).contiguous(),
+                gt_cam.T().to(geosun::splat::core::Device::CPU).contiguous(),
                 gt_cam.focal_x() * sx,
                 gt_cam.focal_y() * sy,
                 gt_cam.center_x() * sx,
@@ -1141,43 +1141,43 @@ namespace lfs::gui {
                 render_cam.set_rolling_shutter(gt_cam.rolling_shutter());
             }
 
-            auto render_with_model = [&](lfs::core::SplatData& mdl, const lfs::training::Trainer* tr) -> bool {
-                lfs::core::CUDAStreamGuard guard(viewer_stream_);
+            auto render_with_model = [&](geosun::splat::core::SplatData& mdl, const geosun::splat::training::Trainer* tr) -> bool {
+                geosun::splat::core::CUDAStreamGuard guard(viewer_stream_);
 
                 if (!bg_color_.is_valid() || bg_color_.stream() != viewer_stream_ ||
                     cached_bg_rgb_ != settings.bg_rgb) {
-                    bg_color_ = lfs::core::Tensor::from_vector(
+                    bg_color_ = geosun::splat::core::Tensor::from_vector(
                         std::vector<float>{settings.bg_rgb[0], settings.bg_rgb[1], settings.bg_rgb[2]},
                         {3},
-                        lfs::core::Device::CUDA);
+                        geosun::splat::core::Device::CUDA);
                     if (bg_color_.stream() != viewer_stream_)
                         bg_color_.set_stream(viewer_stream_);
                     cached_bg_rgb_ = settings.bg_rgb;
                 }
 
-                lfs::core::Tensor sky_bg;
+                geosun::splat::core::Tensor sky_bg;
                 if (settings.show_skybox && tr != nullptr) {
                     if (const auto sky_snap = tr->skybox_snapshot()) {
-                        lfs::training::BackgroundSH::render_snapshot(*sky_snap, render_cam, skybox_cache_, bg_image_);
+                        geosun::splat::training::BackgroundSH::render_snapshot(*sky_snap, render_cam, skybox_cache_, bg_image_);
                         sky_bg = bg_image_;
                     }
                 }
 
                 const bool use_sb = settings.enable_sb && mdl.has_spherical_beta();
-                const bool use_gut = settings.use_gut || (render_cam.camera_model_type() != lfs::core::CameraModelType::PINHOLE);
+                const bool use_gut = settings.use_gut || (render_cam.camera_model_type() != geosun::splat::core::CameraModelType::PINHOLE);
 
-                lfs::training::RenderOutput rout = lfs::training::gsplat_rasterize(
+                geosun::splat::training::RenderOutput rout = geosun::splat::training::gsplat_rasterize(
                     render_cam,
                     mdl,
                     bg_color_,
                     settings.scaling_modifier,
                     settings.mip_filter,
-                    lfs::training::GsplatRenderMode::RGB_D_N,
+                    geosun::splat::training::GsplatRenderMode::RGB_D_N,
                     use_gut,
                     use_sb,
                     sky_bg);
 
-                lfs::core::Tensor rgb = rout.image;
+                geosun::splat::core::Tensor rgb = rout.image;
                 if (settings.apply_ppisp && tr != nullptr && tr->hasPPISP()) {
                     rgb = tr->applyPPISPForViewport(rgb, gt_cam.uid());
                 }
@@ -1189,30 +1189,30 @@ namespace lfs::gui {
 
                 // Ensure stream compatibility and optionally apply read-only calibration correction warp
                 out.calib_warp_applied = false;
-                out.gt_warped_chw_cuda = lfs::core::Tensor();
-                out.mask_warped_hw_cuda = lfs::core::Tensor();
-                out.gt_depth_warped_hw_cuda = lfs::core::Tensor();
-                out.gt_normal_warped_chw_cuda = lfs::core::Tensor();
+                out.gt_warped_chw_cuda = geosun::splat::core::Tensor();
+                out.mask_warped_hw_cuda = geosun::splat::core::Tensor();
+                out.gt_depth_warped_hw_cuda = geosun::splat::core::Tensor();
+                out.gt_normal_warped_chw_cuda = geosun::splat::core::Tensor();
 
-                lfs::core::Tensor gt_on_stream = out.gt_chw_cuda;
+                geosun::splat::core::Tensor gt_on_stream = out.gt_chw_cuda;
                 if (gt_on_stream.stream() != viewer_stream_)
                     gt_on_stream = gt_on_stream.clone();
 
-                lfs::core::Tensor mask_on_stream;
+                geosun::splat::core::Tensor mask_on_stream;
                 if (out.mask_hw_cuda.is_valid()) {
                     mask_on_stream = out.mask_hw_cuda;
                     if (mask_on_stream.stream() != viewer_stream_)
                         mask_on_stream = mask_on_stream.clone();
                 }
 
-                lfs::core::Tensor gt_depth_on_stream;
+                geosun::splat::core::Tensor gt_depth_on_stream;
                 if (out.has_gt_depth && out.gt_depth_hw_cuda.is_valid()) {
                     gt_depth_on_stream = out.gt_depth_hw_cuda;
                     if (gt_depth_on_stream.stream() != viewer_stream_)
                         gt_depth_on_stream = gt_depth_on_stream.clone();
                 }
 
-                lfs::core::Tensor gt_normal_on_stream;
+                geosun::splat::core::Tensor gt_normal_on_stream;
                 if (out.has_gt_normal && out.gt_normal_chw_cuda.is_valid()) {
                     gt_normal_on_stream = out.gt_normal_chw_cuda;
                     if (gt_normal_on_stream.stream() != viewer_stream_)
@@ -1223,7 +1223,7 @@ namespace lfs::gui {
                     const auto* calib = tr->getCalibrationCorrection();
                     if (calib != nullptr && calib->field().is_valid() && gt_cam.uid() >= 0 &&
                         static_cast<size_t>(gt_cam.uid()) < calib->field().shape()[0]) {
-                        const auto lens = lfs::training::CalibrationCorrection::lens(
+                        const auto lens = geosun::splat::training::CalibrationCorrection::lens(
                             render_cam.camera_model_type(), render_cam.focal_x(), render_cam.focal_y(), w, h);
                         auto warped = calib->preview_warp(
                             gt_cam.uid(),
@@ -1246,24 +1246,24 @@ namespace lfs::gui {
                     }
                 }
 
-                const lfs::core::Tensor& active_gt = out.calib_warp_applied ? out.gt_warped_chw_cuda : gt_on_stream;
-                const lfs::core::Tensor& active_mask =
+                const geosun::splat::core::Tensor& active_gt = out.calib_warp_applied ? out.gt_warped_chw_cuda : gt_on_stream;
+                const geosun::splat::core::Tensor& active_mask =
                     (out.calib_warp_applied && out.mask_warped_hw_cuda.is_valid())
                         ? out.mask_warped_hw_cuda
                         : mask_on_stream;
-                const lfs::core::Tensor& active_gt_depth =
+                const geosun::splat::core::Tensor& active_gt_depth =
                     (out.calib_warp_applied && out.gt_depth_warped_hw_cuda.is_valid())
                         ? out.gt_depth_warped_hw_cuda
                         : gt_depth_on_stream;
-                const lfs::core::Tensor& active_gt_normal =
+                const geosun::splat::core::Tensor& active_gt_normal =
                     (out.calib_warp_applied && out.gt_normal_warped_chw_cuda.is_valid())
                         ? out.gt_normal_warped_chw_cuda
                         : gt_normal_on_stream;
 
-                lfs::core::Tensor valid_mask;
+                geosun::splat::core::Tensor valid_mask;
                 if (active_mask.is_valid()) {
                     const float thresh = out.mask_three_band ? 0.45f : 0.5f;
-                    auto cand = (active_mask >= thresh).to(lfs::core::DataType::Float32);
+                    auto cand = (active_mask >= thresh).to(geosun::splat::core::DataType::Float32);
                     const float valid_px = cand.sum().item<float>();
                     if (valid_px > 1.0f) {
                         valid_mask = cand;
@@ -1274,7 +1274,7 @@ namespace lfs::gui {
                 if (!valid_mask.is_valid()) {
                     out.mae_l1 = (out.render_chw_cuda - active_gt).abs().mean().item<float>();
                 }
-                out.psnr = lfs::training::PSNR(1.0f).compute(out.render_chw_cuda, active_gt, valid_mask);
+                out.psnr = geosun::splat::training::PSNR(1.0f).compute(out.render_chw_cuda, active_gt, valid_mask);
 
                 const float* m_ptr = active_mask.is_valid() ? active_mask.ptr<float>() : nullptr;
                 cuda_kernels::launch_rgb_masked_to_rgba8(
@@ -1325,9 +1325,9 @@ namespace lfs::gui {
                 if (!out.tex_render.uploadFromStaging(viewer_stream_))
                     return false;
 
-                out.depth_hw_cuda = lfs::core::Tensor();
-                out.normal_chw_cuda = lfs::core::Tensor();
-                out.alpha_hw_cuda = lfs::core::Tensor();
+                out.depth_hw_cuda = geosun::splat::core::Tensor();
+                out.normal_chw_cuda = geosun::splat::core::Tensor();
+                out.alpha_hw_cuda = geosun::splat::core::Tensor();
 
                 if (rout.depth.is_valid() && rout.alpha.is_valid()) {
                     auto exp_depth = rout.depth.div(rout.alpha.clamp_min(1e-10f)).contiguous();
@@ -1406,7 +1406,7 @@ namespace lfs::gui {
         if (!viewer_stream_ && !initialize())
             return false;
         try {
-            lfs::core::CUDAStreamGuard guard(viewer_stream_);
+            geosun::splat::core::CUDAStreamGuard guard(viewer_stream_);
             const auto& gt_t = (cap.calib_warp_applied && cap.gt_warped_chw_cuda.is_valid())
                                    ? cap.gt_warped_chw_cuda
                                    : cap.gt_chw_cuda;
@@ -1559,7 +1559,7 @@ namespace lfs::gui {
             return false;
         }
         try {
-            lfs::core::CUDAStreamGuard guard(viewer_stream_);
+            geosun::splat::core::CUDAStreamGuard guard(viewer_stream_);
             const auto& gt_t = (cap.calib_warp_applied && cap.gt_warped_chw_cuda.is_valid())
                                    ? cap.gt_warped_chw_cuda
                                    : cap.gt_chw_cuda;
@@ -1593,4 +1593,4 @@ namespace lfs::gui {
         }
     }
 
-} // namespace lfs::gui
+} // namespace geosun::splat::gui

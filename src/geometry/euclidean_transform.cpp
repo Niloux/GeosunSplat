@@ -4,7 +4,7 @@
 
 #include "geometry/euclidean_transform.hpp"
 
-namespace lfs {
+namespace geosun::splat {
     namespace geometry {
         EuclideanTransform::EuclideanTransform()
             : m_rotation(glm::identity<glm::quat>()),
@@ -78,4 +78,4 @@ namespace lfs {
         }
 
     } // namespace geometry
-} // namespace lfs
+} // namespace geosun::splat

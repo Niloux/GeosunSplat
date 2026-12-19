@@ -17,7 +17,7 @@
 #include <string_view>
 #include <vector>
 
-namespace lfs::core {
+namespace geosun::splat::core {
 
     namespace {
         thread_local TensorSerializationSink*
@@ -394,4 +394,4 @@ namespace lfs::core {
         return tensor;
     }
 
-} // namespace lfs::core
+} // namespace geosun::splat::core

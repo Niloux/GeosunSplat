@@ -26,7 +26,7 @@
 #include <cstring>
 #include <optional>
 
-namespace lfs::training::sh_value {
+namespace geosun::splat::training::sh_value {
 
     inline constexpr int kBlockSize = 256;
     inline constexpr int kBits = 16;
@@ -101,4 +101,4 @@ namespace lfs::training::sh_value {
         return blocks * R * static_cast<std::size_t>(n_value_cells_per_prim(coeffs_rest));
     }
 
-} // namespace lfs::training::sh_value
+} // namespace geosun::splat::training::sh_value

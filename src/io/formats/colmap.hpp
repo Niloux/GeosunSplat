@@ -20,14 +20,14 @@
 #include <unordered_map>
 #include <vector>
 
-namespace lfs::io {
+namespace geosun::splat::io {
 
-    // Import types from lfs::core for convenience
-    using lfs::core::Camera;
-    using lfs::core::DataType;
-    using lfs::core::Device;
-    using lfs::core::PointCloud;
-    using lfs::core::Tensor;
+    // Import types from geosun::splat::core for convenience
+    using geosun::splat::core::Camera;
+    using geosun::splat::core::DataType;
+    using geosun::splat::core::Device;
+    using geosun::splat::core::PointCloud;
+    using geosun::splat::core::Tensor;
 
     struct ColmapPointCloudLoadStats {
         PointCloud point_cloud;
@@ -101,7 +101,7 @@ namespace lfs::io {
         // Explicit transforms.json mask_path, resolved against the JSON directory.
         std::filesystem::path _mask_path;
         bool _has_image = true;
-        lfs::core::CameraModelType _camera_model_type = lfs::core::CameraModelType::PINHOLE;
+        geosun::splat::core::CameraModelType _camera_model_type = geosun::splat::core::CameraModelType::PINHOLE;
         int _width = 0;
         int _height = 0;
         Tensor _radial_distortion;
@@ -251,4 +251,4 @@ namespace lfs::io {
         const glm::mat4& point_cloud_transform = glm::mat4(1.0f),
         const ColmapWriteOptions& options = {});
 
-} // namespace lfs::io
+} // namespace geosun::splat::io

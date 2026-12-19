@@ -19,7 +19,7 @@
 #include <iterator>
 #include <string>
 
-namespace lfs::gui {
+namespace geosun::splat::gui {
 
     void draw_sidebar_panel(
         GuiAppContext& ctx,
@@ -56,7 +56,7 @@ namespace lfs::gui {
         const auto& load_st = ctx.loading_status;
 
         const bool show_train_card = (!ctx.session.params().dataset.data_path.empty() || ctx.session.hasTrainer()) && !load_st.active;
-        const bool show_model_card = !show_train_card && (st.state == lfs::app::SessionState::StandaloneReady);
+        const bool show_model_card = !show_train_card && (st.state == geosun::splat::app::SessionState::StandaloneReady);
 
         float bottom_card_h = 0.0f;
         if (show_train_card) {
@@ -77,7 +77,7 @@ namespace lfs::gui {
 
                 if (theme::collapsingSection("##SecDsOut", "数据集与输出", true, false, 0, false)) {
                     ImGui::Spacing();
-                    const std::string ds_utf8 = lfs::core::path_to_utf8(ds.data_path);
+                    const std::string ds_utf8 = geosun::splat::core::path_to_utf8(ds.data_path);
                     const bool has_ds_path = !ds.data_path.empty();
                     const float open_dir_sz = ImGui::GetFrameHeight();
                     const float browse_w = std::max(54.0f * dpi_scale,
@@ -122,18 +122,18 @@ namespace lfs::gui {
                     ImGui::AlignTextToFramePadding();
                     ImGui::TextColored(theme::colors::kTextSecondary, "输出:");
                     ImGui::SameLine();
-                    std::string out_buf = lfs::core::path_to_utf8(ds.output_path);
+                    std::string out_buf = geosun::splat::core::path_to_utf8(ds.output_path);
                     out_buf.resize(512, '\0');
                     std::error_code out_ec;
                     const bool has_out_dir = !ds.output_path.empty() && std::filesystem::exists(ds.output_path, out_ec);
                     const float out_open_reserve = has_out_dir ? (open_dir_sz + ui_style.ItemSpacing.x) : 0.0f;
                     ImGui::SetNextItemWidth(-(browse_w + ui_style.ItemSpacing.x + out_open_reserve));
                     if (ImGui::InputTextWithHint("##OutputDir", "输出目录 (留空则自动生成)", out_buf.data(), out_buf.size())) {
-                        ds.output_path = lfs::core::utf8_to_path(out_buf.c_str());
+                        ds.output_path = geosun::splat::core::utf8_to_path(out_buf.c_str());
                         ds.output_path_explicit = !ds.output_path.empty();
                     }
                     if (!ds.output_path.empty() && ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal)) {
-                        ImGui::SetTooltip("%s", lfs::core::path_to_utf8(ds.output_path).c_str());
+                        ImGui::SetTooltip("%s", geosun::splat::core::path_to_utf8(ds.output_path).c_str());
                     }
                     ImGui::SameLine();
                     if (ImGui::Button("浏览", ImVec2(browse_w, 0.0f))) {
@@ -161,8 +161,8 @@ namespace lfs::gui {
                     }
                 }
 
-                const bool lock_core = (st.state == lfs::app::SessionState::Training ||
-                                        st.state == lfs::app::SessionState::Paused ||
+                const bool lock_core = (st.state == geosun::splat::app::SessionState::Training ||
+                                        st.state == geosun::splat::app::SessionState::Paused ||
                                         load_st.active);
                 bool params_nav_dirty = false;
                 ctx.params_panel.drawTrainingParams(
@@ -180,7 +180,7 @@ namespace lfs::gui {
                                 if (!ctx.session.saveConfigJson(dst, err)) {
                                     ctx.banner_error = err;
                                 } else {
-                                    ctx.showToast("已保存配置: " + lfs::core::path_to_utf8(dst), ImGui::GetTime());
+                                    ctx.showToast("已保存配置: " + geosun::splat::core::path_to_utf8(dst), ImGui::GetTime());
                                 }
                             }
                         },
@@ -248,8 +248,8 @@ namespace lfs::gui {
                 const float progress = (st.total_iterations > 0)
                                            ? std::clamp(static_cast<float>(st.iteration) / static_cast<float>(st.total_iterations), 0.0f, 1.0f)
                                            : 0.0f;
-                const bool running = (st.state == lfs::app::SessionState::Training);
-                const bool paused = (st.state == lfs::app::SessionState::Paused);
+                const bool running = (st.state == geosun::splat::app::SessionState::Training);
+                const bool paused = (st.state == geosun::splat::app::SessionState::Paused);
                 theme::slimProgressBar(progress, 5.0f * dpi_scale, running);
 
                 const float stop_w = std::max(60.0f * dpi_scale, theme::iconTextButtonWidth("停止"));
@@ -502,7 +502,7 @@ namespace lfs::gui {
                         !dst.empty()) {
                         std::string err;
                         if (ctx.viewport_bridge.saveScreenshotPng(ctx.viewport_tex, dst, err)) {
-                            ctx.showToast("已保存截图: " + lfs::core::path_to_utf8(dst), ImGui::GetTime());
+                            ctx.showToast("已保存截图: " + geosun::splat::core::path_to_utf8(dst), ImGui::GetTime());
                         } else {
                             ctx.banner_error = err;
                         }
@@ -576,4 +576,4 @@ namespace lfs::gui {
         }
     }
 
-} // namespace lfs::gui
+} // namespace geosun::splat::gui

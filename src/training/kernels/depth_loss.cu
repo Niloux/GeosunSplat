@@ -17,7 +17,7 @@
 
 #include "kernel_stream.hpp"
 
-namespace lfs::training::kernels {
+namespace geosun::splat::training::kernels {
     namespace {
         namespace slots = depth_loss_slots;
 
@@ -87,7 +87,7 @@ namespace lfs::training::kernels {
 #pragma unroll
             for (int i = 0; i < N; ++i) {
                 __syncthreads();
-                const double reduced = lfs::core::warp_ops::block_reduce_sum(vals[i]);
+                const double reduced = geosun::splat::core::warp_ops::block_reduce_sum(vals[i]);
                 if (threadIdx.x == 0) {
                     out[i * num_blocks + blockIdx.x] = reduced;
                 }
@@ -108,7 +108,7 @@ namespace lfs::training::kernels {
 #pragma unroll
             for (int k = 0; k < N; ++k) {
                 __syncthreads();
-                sums[k] = lfs::core::warp_ops::block_reduce_sum(sums[k]);
+                sums[k] = geosun::splat::core::warp_ops::block_reduce_sum(sums[k]);
             }
         }
 
@@ -766,7 +766,7 @@ namespace lfs::training::kernels {
         cudaMemsetAsync(count_dev, 0, sizeof(int), stream);
 
         const auto anchor_ticket =
-            ::lfs::core::cuda_record_range(stream, "training.depth.anchor_collect_pipeline");
+            ::geosun::splat::core::cuda_record_range(stream, "training.depth.anchor_collect_pipeline");
         depth_anchor_collect_kernel<<<num_blocks, kThreadsPerBlock, 0, stream>>>(
             points_xyz, num_samples, stride, w2c, fx, fy, cx, cy,
             prior, width, height, near_plane,
@@ -798,7 +798,7 @@ namespace lfs::training::kernels {
         }
 
         const auto pairs_ticket =
-            ::lfs::core::cuda_record_range(stream, "training.depth.anchor_pairs_pipeline");
+            ::geosun::splat::core::cuda_record_range(stream, "training.depth.anchor_pairs_pipeline");
         std::vector<float2> pairs(static_cast<size_t>(pair_count));
         cudaMemcpyAsync(pairs.data(), pairs_dev, sizeof(float2) * pair_count,
                         cudaMemcpyDeviceToHost, stream);
@@ -1819,4 +1819,4 @@ namespace lfs::training::kernels {
         LFS_CUDA_LAUNCH_CHECK(stream, "training.build_free_space_map");
     }
 
-} // namespace lfs::training::kernels
+} // namespace geosun::splat::training::kernels

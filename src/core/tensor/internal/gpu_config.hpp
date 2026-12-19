@@ -13,7 +13,7 @@
 #include <cstdint>
 #include <cuda_runtime.h>
 
-namespace lfs::core {
+namespace geosun::splat::core {
 
     /**
      * @brief GPU configuration and properties
@@ -162,7 +162,7 @@ namespace lfs::core {
  *   my_kernel<<<grid, 256>>>(...)
  */
 #define OPTIMAL_GRID_SIZE(block_size) \
-    (lfs::core::GPUConfig::get().optimal_grid_size(block_size))
+    (geosun::splat::core::GPUConfig::get().optimal_grid_size(block_size))
 
 /**
  * @brief Get optimal grid size with a cap
@@ -171,6 +171,6 @@ namespace lfs::core {
  *   int grid = OPTIMAL_GRID_SIZE_CAPPED(256, 2048);  // Max 2048 blocks
  */
 #define OPTIMAL_GRID_SIZE_CAPPED(block_size, max_blocks) \
-    (lfs::core::GPUConfig::get().optimal_grid_size_capped(block_size, max_blocks))
+    (geosun::splat::core::GPUConfig::get().optimal_grid_size_capped(block_size, max_blocks))
 
-} // namespace lfs::core
+} // namespace geosun::splat::core

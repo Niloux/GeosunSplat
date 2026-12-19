@@ -15,7 +15,7 @@
 #include <memory>
 #include <string>
 
-namespace lfs::core {
+namespace geosun::splat::core {
 
     // Coalesced exportable storage for the per-primitive splat tensors. One
     // CUDA VMM reservation backs every region; each tensor is a view at a
@@ -177,4 +177,4 @@ namespace lfs::core {
     };
     [[nodiscard]] LFS_CORE_API Q16BindPtrs resolve_q16_bind_ptrs(const SplatData& model);
 
-} // namespace lfs::core
+} // namespace geosun::splat::core

@@ -6,7 +6,7 @@
 
 #include <cuda_runtime.h>
 
-namespace lfs::core {
+namespace geosun::splat::core {
 
     /**
      * @brief Load float with streaming cache hint (bypass L1)
@@ -77,4 +77,4 @@ namespace lfs::core {
     constexpr float kC2G_g = 0.587f;
     constexpr float kC2G_b = 0.114f;
 
-} // namespace lfs::core
+} // namespace geosun::splat::core

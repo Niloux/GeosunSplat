@@ -10,7 +10,7 @@
 #include <cstdint>
 #include <vector>
 
-namespace lfs::core {
+namespace geosun::splat::core {
 
     // A stable virtual reservation whose physical prefix is committed in
     // allocation-granularity increments. This is intentionally not
@@ -84,4 +84,4 @@ namespace lfs::core {
         std::vector<Chunk> chunks_;
     };
 
-} // namespace lfs::core
+} // namespace geosun::splat::core

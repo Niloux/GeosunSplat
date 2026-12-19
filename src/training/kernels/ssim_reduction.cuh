@@ -6,7 +6,7 @@
 #include <cstdint>
 #include <cuda_runtime.h>
 
-namespace lfs::training::kernels {
+namespace geosun::splat::training::kernels {
 
     /**
      * @brief Fused mean reduction for SSIM map with optional valid padding
@@ -116,4 +116,4 @@ namespace lfs::training::kernels {
         int N, int C, int H, int W,
         cudaStream_t stream = nullptr, float denominator = 0.0f, const float* denominator_weight = nullptr);
 
-} // namespace lfs::training::kernels
+} // namespace geosun::splat::training::kernels
