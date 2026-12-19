@@ -20,6 +20,7 @@ namespace geosun::splat::gui {
     class ViewportBridge {
     public:
         void syncFromSession(const geosun::splat::app::TrainingSession& session);
+        void clearCameras() noexcept { cameras_.clear(); }
         void syncRenderSettingsFromParams(
             const geosun::splat::core::param::TrainingParameters& params,
             RenderSettings& settings) const;
@@ -27,6 +28,9 @@ namespace geosun::splat::gui {
             const geosun::splat::app::TrainingSession& session,
             NavCamera& nav,
             RenderSettings& settings) const;
+        void reframeContent(
+            const geosun::splat::app::TrainingSession& session,
+            NavCamera& nav) const;
         bool usesStandaloneWorldUp(const geosun::splat::app::TrainingSession& session) const noexcept;
         glm::vec3 standaloneWorldUp() const noexcept { return standalone_world_up_; }
         void setStandaloneWorldUp(const glm::vec3& up, NavCamera& nav);

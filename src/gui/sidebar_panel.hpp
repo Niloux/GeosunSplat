@@ -1,14 +1,7 @@
-/* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
- *
- * SPDX-License-Identifier: GPL-3.0-or-later */
-
+/* Copyright (c) 2026 Geosun. All rights reserved. */
 #pragma once
 
-#include "app_context.hpp"
-
 namespace geosun::splat::gui {
-
-    void draw_sidebar_panel(
-        GuiAppContext& ctx, float body_y, float body_h, float cur_sidebar_w, float target_sidebar_w);
-
+    struct GuiAppContext;
+    void draw_sidebar_panel(GuiAppContext& ctx, float body_y, float body_h, float cur_right_w, float target_right_w);
 } // namespace geosun::splat::gui

@@ -42,8 +42,8 @@ namespace geosun::splat::gui {
         Depth = 1,
         Normal = 2,
         Alpha = 3,
-        Rings = 4,
-        PointCloud = 5,
+        PointCloud = 4,
+        Rings = 5,
     };
 
     enum class PointCloudSource : int {
@@ -62,7 +62,7 @@ namespace geosun::splat::gui {
         bool mip_filter = false;
         float scaling_modifier = 1.0f;
         float ring_width = 0.05f;
-        float vfov_deg = 90.0f;
+        float vfov_deg = 60.0f;
         float fisheye_fov_deg = 160.0f;
         float depth_near = 0.2f;
         float depth_far = 35.0f;
@@ -95,6 +95,9 @@ namespace geosun::splat::gui {
         int height = 0;
         float psnr = 0.0f;
         float mae_l1 = 0.0f;
+        float flip_mean = 0.0f;
+        float flip_p95 = 0.0f;
+        bool has_flip = false;
         float gt_depth_min_m = 0.0f;
         float gt_depth_max_m = 0.0f;
         float depth_vis_near = 0.2f;
@@ -119,6 +122,8 @@ namespace geosun::splat::gui {
         geosun::splat::core::Tensor depth_hw_cuda;
         geosun::splat::core::Tensor normal_chw_cuda;
         geosun::splat::core::Tensor alpha_hw_cuda;
+        geosun::splat::core::Tensor flip_error_hw_cuda;
+        geosun::splat::core::Tensor flip_rgb_u8_chw_cuda;
 
         void reset() {
             tex_gt.reset();
@@ -140,6 +145,8 @@ namespace geosun::splat::gui {
             depth_hw_cuda = geosun::splat::core::Tensor();
             normal_chw_cuda = geosun::splat::core::Tensor();
             alpha_hw_cuda = geosun::splat::core::Tensor();
+            flip_error_hw_cuda = geosun::splat::core::Tensor();
+            flip_rgb_u8_chw_cuda = geosun::splat::core::Tensor();
             valid = false;
             has_render = false;
             has_gt_depth = false;
@@ -154,6 +161,9 @@ namespace geosun::splat::gui {
             height = 0;
             psnr = 0.0f;
             mae_l1 = 0.0f;
+            flip_mean = 0.0f;
+            flip_p95 = 0.0f;
+            has_flip = false;
             gt_depth_min_m = 0.0f;
             gt_depth_max_m = 0.0f;
             depth_vis_near = 0.2f;
@@ -166,6 +176,29 @@ namespace geosun::splat::gui {
             captured_invert_masks = false;
             captured_mask_threshold = 0.5f;
         }
+
+        size_t gpuMemoryBytes() const noexcept {
+            const auto tex_bytes = [](const CudaD3D11Texture& t) noexcept {
+                return t.cudaStagingBytes() + t.d3dTextureBytes();
+            };
+            const auto tensor_bytes = [](const geosun::splat::core::Tensor& t) noexcept -> size_t {
+                return (t.is_valid() && t.device() == geosun::splat::core::Device::CUDA) ? t.bytes() : 0u;
+            };
+            return tensor_bytes(gt_chw_cuda) + tensor_bytes(gt_depth_hw_cuda) +
+                   tensor_bytes(gt_normal_chw_cuda) + tensor_bytes(gt_warped_chw_cuda) +
+                   tensor_bytes(mask_warped_hw_cuda) + tensor_bytes(gt_depth_warped_hw_cuda) +
+                   tensor_bytes(gt_normal_warped_chw_cuda) + tensor_bytes(render_chw_cuda) +
+                   tensor_bytes(mask_hw_cuda) + tensor_bytes(depth_hw_cuda) +
+                   tensor_bytes(normal_chw_cuda) + tensor_bytes(alpha_hw_cuda) +
+                   tensor_bytes(flip_error_hw_cuda) + tensor_bytes(flip_rgb_u8_chw_cuda) +
+                   tex_bytes(tex_gt) + tex_bytes(tex_gt_depth) + tex_bytes(tex_gt_normal) +
+                   tex_bytes(tex_render) + tex_bytes(tex_depth) + tex_bytes(tex_normal) +
+                   tex_bytes(tex_error);
+        }
+    };
+
+    struct ViewerGpuMemory {
+        size_t point_cloud_bytes = 0;
     };
 
     class CudaViewportRenderer {
@@ -233,7 +266,8 @@ namespace geosun::splat::gui {
             bool reload_gt,
             bool want_gt_depth,
             bool want_gt_normal,
-            std::string& error_out);
+            std::string& error_out,
+            bool use_flip_error = false);
 
         // Re-tint GT, Render, Error, Depth, and Normal textures when mask display mode changes without re-rasterizing.
         bool reapplyMaskOverlay(
@@ -243,17 +277,22 @@ namespace geosun::splat::gui {
             float error_gain,
             float depth_near,
             float depth_far,
-            std::string& error_out);
+            std::string& error_out,
+            bool use_flip_error = false);
 
-        // Recompute Error Heatmap texture only when gain changes without re-rasterizing.
+        // Recompute Error Heatmap texture only when gain/mode changes without re-rasterizing.
         bool recomputeErrorHeatmap(
             ID3D11Device* d3d_device,
             CompareCapture& cap,
             float error_gain,
             int mask_show_mode,
-            std::string& error_out);
+            std::string& error_out,
+            bool use_flip_error = false);
 
         cudaStream_t stream() const noexcept { return viewer_stream_; }
+        double lastGpuRenderMs() const noexcept { return last_gpu_render_ms_; }
+        void invalidatePointCloudCache() noexcept;
+        ViewerGpuMemory gpuMemoryBreakdown() const noexcept;
 
     private:
         bool renderSplatInternal(
@@ -288,6 +327,10 @@ namespace geosun::splat::gui {
             std::string& error_out);
 
         cudaStream_t viewer_stream_ = nullptr;
+        cudaEvent_t ev_gpu_start_ = nullptr;
+        cudaEvent_t ev_gpu_end_ = nullptr;
+        bool gpu_timing_active_ = false;
+        double last_gpu_render_ms_ = 0.0;
         geosun::splat::core::Tensor bg_color_;
         geosun::splat::core::Tensor bg_image_;
         geosun::splat::training::BackgroundSH::SkyboxSnapshotGpuCache skybox_cache_;

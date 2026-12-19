@@ -1,13 +1,9 @@
-/* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
- *
- * SPDX-License-Identifier: GPL-3.0-or-later */
-
+/* Copyright (c) 2026 Geosun. All rights reserved. */
 #pragma once
 
-#include "cuda_renderer.hpp"
-#include "nav_camera.hpp"
-
 #include "app/training_session.hpp"
+#include "gui/cuda_renderer.hpp"
+#include "gui/nav_camera.hpp"
 
 #include <d3d11.h>
 #include <imgui.h>
@@ -23,19 +19,21 @@ namespace geosun::splat::gui {
         void syncCameraIndex(int index) noexcept;
         void markDirty() noexcept { needs_refresh_ = true; }
         void resetResources();
+        size_t gpuMemoryBytes() const noexcept { return capture_.gpuMemoryBytes(); }
 
         void draw(
             ID3D11Device* d3d_device,
             ID3D11SamplerState* point_sampler,
             CudaViewportRenderer& renderer,
-            geosun::splat::app::TrainingSession& session,
+            app::TrainingSession& session,
             const std::vector<CameraEntry>& cameras,
             const RenderSettings& render_settings,
             float dpi_scale,
             double current_time_sec,
             std::string& error_out,
             ImFont* mono_font = nullptr,
-            const std::function<void(int)>& on_jump_to_3d = nullptr);
+            const std::function<void(int)>& on_jump_to_3d = nullptr,
+            bool pause_auto_refresh = false);
 
         const CudaD3D11Texture* primaryExportTexture() const;
 
@@ -44,6 +42,11 @@ namespace geosun::splat::gui {
             Separate = 0,
             SplitWipe = 1,
             Blend = 2,
+        };
+
+        enum class ErrorMapMode : int {
+            L1 = 0,
+            Flip = 1,
         };
 
         enum class BlendPair : int {
@@ -61,12 +64,13 @@ namespace geosun::splat::gui {
         void stepCamera(const std::vector<CameraEntry>& cams, int delta);
         void selectBoundaryCamera(const std::vector<CameraEntry>& cams, bool from_end);
         void drawToolbar(
-            geosun::splat::app::TrainingSession& session,
+            app::TrainingSession& session,
             const std::vector<CameraEntry>& cams,
             const RenderSettings& render_settings,
             float dpi_scale,
             ImFont* mono_font,
-            const std::function<void(int)>& on_jump_to_3d);
+            const std::function<void(int)>& on_jump_to_3d,
+            bool pause_auto_refresh);
         void drawPane(
             ID3D11SamplerState* point_sampler,
             const CudaD3D11Texture* base,
@@ -101,7 +105,7 @@ namespace geosun::splat::gui {
         bool apply_calib_warp_ = true;
 
         float zoom_ = 1.0f;
-        float cx_ = 0.5f; // Normalized center in [0, 1] image space
+        float cx_ = 0.5f;
         float cy_ = 0.5f;
         bool dragging_ = false;
 
@@ -116,6 +120,7 @@ namespace geosun::splat::gui {
         int selected_cam_idx_ = 0;
         bool only_val_ = false;
         bool auto_follow_training_ = true;
+        ErrorMapMode error_mode_ = ErrorMapMode::L1;
         float error_gain_ = 4.0f;
         char cam_filter_[128]{};
 
@@ -125,6 +130,7 @@ namespace geosun::splat::gui {
         bool need_error_recompute_ = false;
         double last_auto_refresh_sec_ = 0.0;
         int last_seen_iter_ = -1;
+        int failed_uid_ = -1;
     };
 
 } // namespace geosun::splat::gui

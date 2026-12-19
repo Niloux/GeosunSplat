@@ -1,8 +1,6 @@
-/* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
- *
- * SPDX-License-Identifier: GPL-3.0-or-later */
+/* Copyright (c) 2026 Geosun. All rights reserved. */
 
-#include "ui_state.hpp"
+#include "gui/ui_state.hpp"
 
 #include "core/executable_path.hpp"
 #include "core/logger.hpp"
@@ -12,7 +10,6 @@
 
 #include <algorithm>
 #include <cctype>
-#include <cstdlib>
 #include <fstream>
 #include <string>
 #include <system_error>
@@ -67,14 +64,49 @@ namespace geosun::splat::gui {
             if (j.contains("win_maximized") && j["win_maximized"].is_boolean())
                 state.win_maximized = j["win_maximized"].get<bool>();
 
-            if (j.contains("sidebar_open") && j["sidebar_open"].is_boolean())
-                state.sidebar_open = j["sidebar_open"].get<bool>();
-            if (j.contains("sidebar_width") && j["sidebar_width"].is_number())
-                state.sidebar_width = std::clamp(j["sidebar_width"].get<float>(), 280.0f, 500.0f);
-            if (j.contains("log_drawer_open") && j["log_drawer_open"].is_boolean())
-                state.log_drawer_open = j["log_drawer_open"].get<bool>();
-            if (j.contains("log_drawer_height") && j["log_drawer_height"].is_number())
-                state.log_drawer_height = std::clamp(j["log_drawer_height"].get<float>(), 110.0f, 420.0f);
+            if (j.contains("left_outliner_width") && j["left_outliner_width"].is_number())
+                state.left_outliner_width = std::clamp(j["left_outliner_width"].get<float>(), 220.0f, 380.0f);
+            if (j.contains("studio_inspector_width") && j["studio_inspector_width"].is_number())
+                state.studio_inspector_width = std::clamp(j["studio_inspector_width"].get<float>(), 290.0f, 460.0f);
+            if (j.contains("lab_inspector_width") && j["lab_inspector_width"].is_number())
+                state.lab_inspector_width = std::clamp(j["lab_inspector_width"].get<float>(), 330.0f, 560.0f);
+            if (j.contains("bottom_dock_height") && j["bottom_dock_height"].is_number())
+                state.bottom_dock_height = std::clamp(j["bottom_dock_height"].get<float>(), 160.0f, 460.0f);
+            if (j.contains("bottom_dock_tab") && j["bottom_dock_tab"].is_number_integer())
+                state.bottom_dock_tab = std::clamp(j["bottom_dock_tab"].get<int>(), 0, 2);
+            if (j.contains("bottom_dock_open") && j["bottom_dock_open"].is_boolean())
+                state.bottom_dock_open = j["bottom_dock_open"].get<bool>();
+            if (j.contains("lab_mode") && j["lab_mode"].is_boolean())
+                state.lab_mode = j["lab_mode"].get<bool>();
+            if (j.contains("inspector_open") && j["inspector_open"].is_boolean())
+                state.inspector_open = j["inspector_open"].get<bool>();
+            if (j.contains("lab_param_page") && j["lab_param_page"].is_number_integer())
+                state.lab_param_page = std::clamp(j["lab_param_page"].get<int>(), 0, 5);
+            if (j.contains("ui_scale_multiplier") && j["ui_scale_multiplier"].is_number())
+                state.ui_scale_multiplier = std::clamp(j["ui_scale_multiplier"].get<float>(), 0.85f, 1.50f);
+
+            if (j.contains("run_eval_mode") && j["run_eval_mode"].is_number_integer()) {
+                const int m = std::clamp(j["run_eval_mode"].get<int>(), 0, 2);
+                state.run_defaults.eval_mode = static_cast<app::EvalMode>(m);
+            }
+            if (j.contains("run_eval_interval") && j["run_eval_interval"].is_number_integer())
+                state.run_defaults.eval_interval = std::clamp(j["run_eval_interval"].get<int>(), 0, 500000);
+            if (j.contains("run_save_log") && j["run_save_log"].is_boolean())
+                state.run_defaults.save_log = j["run_save_log"].get<bool>();
+            if (j.contains("run_save_config") && j["run_save_config"].is_boolean())
+                state.run_defaults.save_config = j["run_save_config"].get<bool>();
+            if (j.contains("run_save_eval_summary") && j["run_save_eval_summary"].is_boolean())
+                state.run_defaults.save_eval_summary = j["run_save_eval_summary"].get<bool>();
+            if (j.contains("run_save_checkpoint") && j["run_save_checkpoint"].is_boolean())
+                state.run_defaults.save_checkpoint = j["run_save_checkpoint"].get<bool>();
+            if (j.contains("run_checkpoint_every") && j["run_checkpoint_every"].is_number_integer())
+                state.run_defaults.checkpoint_every = std::clamp(j["run_checkpoint_every"].get<int>(), 0, 500000);
+            if (j.contains("run_auto_export_sog") && j["run_auto_export_sog"].is_boolean())
+                state.run_defaults.auto_export_sog = j["run_auto_export_sog"].get<bool>();
+            if (j.contains("run_auto_export_ply") && j["run_auto_export_ply"].is_boolean())
+                state.run_defaults.auto_export_ply = j["run_auto_export_ply"].get<bool>();
+            if (j.contains("run_export_background_variants") && j["run_export_background_variants"].is_boolean())
+                state.run_defaults.export_background_variants = j["run_export_background_variants"].get<bool>();
 
             if (j.contains("show_frustums") && j["show_frustums"].is_boolean())
                 state.show_frustums = j["show_frustums"].get<bool>();
@@ -102,9 +134,9 @@ namespace geosun::splat::gui {
                 }
             }
         } catch (const std::exception& ex) {
-            LOG_WARN("Failed to load UI state: {}", ex.what());
+            LOG_WARN("Failed to parse UI state: {}", ex.what());
         } catch (...) {
-            LOG_WARN("Failed to load UI state: unknown error");
+            LOG_WARN("Failed to parse UI state: unknown error");
         }
         return state;
     }
@@ -123,10 +155,26 @@ namespace geosun::splat::gui {
             j["win_width"] = state.win_width;
             j["win_height"] = state.win_height;
             j["win_maximized"] = state.win_maximized;
-            j["sidebar_open"] = state.sidebar_open;
-            j["sidebar_width"] = state.sidebar_width;
-            j["log_drawer_open"] = state.log_drawer_open;
-            j["log_drawer_height"] = state.log_drawer_height;
+            j["left_outliner_width"] = state.left_outliner_width;
+            j["studio_inspector_width"] = state.studio_inspector_width;
+            j["lab_inspector_width"] = state.lab_inspector_width;
+            j["bottom_dock_height"] = state.bottom_dock_height;
+            j["bottom_dock_tab"] = state.bottom_dock_tab;
+            j["bottom_dock_open"] = state.bottom_dock_open;
+            j["lab_mode"] = state.lab_mode;
+            j["inspector_open"] = state.inspector_open;
+            j["lab_param_page"] = state.lab_param_page;
+            j["ui_scale_multiplier"] = state.ui_scale_multiplier;
+            j["run_eval_mode"] = static_cast<int>(state.run_defaults.eval_mode);
+            j["run_eval_interval"] = state.run_defaults.eval_interval;
+            j["run_save_log"] = state.run_defaults.save_log;
+            j["run_save_config"] = state.run_defaults.save_config;
+            j["run_save_eval_summary"] = state.run_defaults.save_eval_summary;
+            j["run_save_checkpoint"] = state.run_defaults.save_checkpoint;
+            j["run_checkpoint_every"] = state.run_defaults.checkpoint_every;
+            j["run_auto_export_sog"] = state.run_defaults.auto_export_sog;
+            j["run_auto_export_ply"] = state.run_defaults.auto_export_ply;
+            j["run_export_background_variants"] = state.run_defaults.export_background_variants;
             j["show_frustums"] = state.show_frustums;
             j["show_cropbox"] = state.show_cropbox;
             j["show_gizmo"] = state.show_gizmo;
@@ -153,7 +201,7 @@ namespace geosun::splat::gui {
         }
     }
 
-    void pushRecent(UiState& state, const std::filesystem::path& path, const bool is_dataset) {
+    void pushRecent(UiState& state, const std::filesystem::path& path, bool is_dataset) {
         if (path.empty())
             return;
         std::error_code ec;

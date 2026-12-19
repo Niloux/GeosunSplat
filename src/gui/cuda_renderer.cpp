@@ -21,6 +21,7 @@
 #include "training/components/background_sh.hpp"
 #include "training/components/calibration_correction.hpp"
 #include "training/las_prior_sidecar.hpp"
+#include "training/metrics/flip.cuh"
 #include "training/metrics/metrics.hpp"
 #include "training/rasterization/gsplat_rasterizer.hpp"
 #include "training/strategies/istrategy.hpp"
@@ -92,6 +93,9 @@ namespace geosun::splat::gui::cuda_kernels {
     void launch_rgb_masked_to_rgba8(
         const float* rgb_chw, const float* mask_hw, uchar4* out_rgba,
         int width, int height, int mask_show_mode, bool three_band, cudaStream_t stream);
+    void launch_u8_chw_masked_to_rgba8(
+        const uint8_t* rgb_chw, const float* mask_hw, uchar4* out_rgba,
+        int width, int height, int mask_show_mode, bool three_band, cudaStream_t stream);
 } // namespace geosun::splat::gui::cuda_kernels
 
 namespace geosun::splat::gui {
@@ -118,6 +122,101 @@ namespace geosun::splat::gui {
             if (!t.is_contiguous())
                 t = t.contiguous();
             return t;
+        }
+
+        bool updateFlipCache(
+            CompareCapture& cap,
+            const geosun::splat::core::Tensor& gt_chw,
+            const geosun::splat::core::Tensor& mask_hw,
+            cudaStream_t stream) {
+            if (!cap.has_render || !cap.render_chw_cuda.is_valid() || !gt_chw.is_valid())
+                return false;
+            if (!cap.flip_error_hw_cuda.is_valid() || !cap.flip_rgb_u8_chw_cuda.is_valid()) {
+                const auto ref = gt_chw.clamp(0.0f, 1.0f).contiguous();
+                const auto test = cap.render_chw_cuda.clamp(0.0f, 1.0f).contiguous();
+                cap.flip_error_hw_cuda = geosun::splat::training::flip_error_map(
+                    ref, test, geosun::splat::training::FLIP_DEFAULT_PIXELS_PER_DEGREE, stream);
+                cap.flip_rgb_u8_chw_cuda = geosun::splat::training::flip_error_image(
+                    cap.flip_error_hw_cuda, stream);
+
+                const auto err_cpu = cap.flip_error_hw_cuda.to(geosun::splat::core::Device::CPU).contiguous();
+                const float* e_ptr = err_cpu.ptr<float>();
+                const size_t n = err_cpu.numel();
+                std::vector<float> mask_vals;
+                const float* m_ptr = nullptr;
+                if (mask_hw.is_valid() && mask_hw.numel() == n) {
+                    const auto m_cpu = mask_hw.to(geosun::splat::core::Device::CPU).contiguous();
+                    mask_vals.assign(m_cpu.ptr<float>(), m_cpu.ptr<float>() + n);
+                    m_ptr = mask_vals.data();
+                }
+                const float thresh = cap.mask_three_band ? 0.45f : 0.5f;
+                std::vector<float> samples;
+                samples.reserve(std::min<size_t>(n, 65536));
+                const size_t stride = std::max<size_t>(1, n / 65536);
+                double sum = 0.0;
+                size_t count = 0;
+                for (size_t i = 0; i < n; ++i) {
+                    if (m_ptr && m_ptr[i] < thresh)
+                        continue;
+                    const float v = e_ptr[i];
+                    if (!std::isfinite(v))
+                        continue;
+                    sum += static_cast<double>(v);
+                    ++count;
+                    if (i % stride == 0)
+                        samples.push_back(v);
+                }
+                if (count > 0) {
+                    cap.flip_mean = static_cast<float>(sum / static_cast<double>(count));
+                    if (!samples.empty()) {
+                        const size_t k = std::min(samples.size() - 1, (samples.size() * 95) / 100);
+                        std::nth_element(samples.begin(), samples.begin() + k, samples.end());
+                        cap.flip_p95 = samples[k];
+                    } else {
+                        cap.flip_p95 = cap.flip_mean;
+                    }
+                    cap.has_flip = true;
+                } else {
+                    cap.flip_mean = 0.0f;
+                    cap.flip_p95 = 0.0f;
+                    cap.has_flip = false;
+                }
+            }
+            return cap.flip_rgb_u8_chw_cuda.is_valid();
+        }
+
+        void encodeErrorHeatmapToStaging(
+            CompareCapture& cap,
+            const geosun::splat::core::Tensor& gt_chw,
+            const geosun::splat::core::Tensor& mask_hw,
+            float error_gain,
+            int mask_show_mode,
+            bool use_flip_error,
+            cudaStream_t stream) {
+            const float* m_ptr = mask_hw.is_valid() ? mask_hw.ptr<float>() : nullptr;
+            if (use_flip_error && updateFlipCache(cap, gt_chw, mask_hw, stream)) {
+                cuda_kernels::launch_u8_chw_masked_to_rgba8(
+                    cap.flip_rgb_u8_chw_cuda.ptr<uint8_t>(),
+                    m_ptr,
+                    cap.tex_error.deviceStagingPtr(),
+                    cap.width,
+                    cap.height,
+                    mask_show_mode,
+                    cap.mask_three_band,
+                    stream);
+                return;
+            }
+            cuda_kernels::launch_error_heatmap_rgba8(
+                cap.render_chw_cuda.ptr<float>(),
+                gt_chw.ptr<float>(),
+                m_ptr,
+                cap.tex_error.deviceStagingPtr(),
+                cap.width,
+                cap.height,
+                error_gain,
+                mask_show_mode,
+                cap.mask_three_band,
+                stream);
         }
 
         void computeUniformCameraIntrinsics(
@@ -218,7 +317,35 @@ namespace geosun::splat::gui {
             viewer_stream_ = nullptr;
             return false;
         }
+        if (cudaEventCreate(&ev_gpu_start_) != cudaSuccess) {
+            ev_gpu_start_ = nullptr;
+            (void)cudaGetLastError();
+        }
+        if (cudaEventCreate(&ev_gpu_end_) != cudaSuccess) {
+            ev_gpu_end_ = nullptr;
+            (void)cudaGetLastError();
+        }
+        gpu_timing_active_ = false;
+        last_gpu_render_ms_ = 0.0;
         return true;
+    }
+
+    void CudaViewportRenderer::invalidatePointCloudCache() noexcept {
+        cached_pc_ptr_ = nullptr;
+        cached_pc_size_ = 0;
+        cached_pc_means_cuda_ = geosun::splat::core::Tensor();
+        cached_pc_colors_cuda_ = geosun::splat::core::Tensor();
+    }
+
+    ViewerGpuMemory CudaViewportRenderer::gpuMemoryBreakdown() const noexcept {
+        ViewerGpuMemory out{};
+        size_t bytes = (d_pc_zbuffer_ != nullptr) ? (pc_zbuffer_pixels_ * sizeof(unsigned long long)) : 0u;
+        if (cached_pc_means_cuda_.is_valid() && cached_pc_means_cuda_.device() == geosun::splat::core::Device::CUDA)
+            bytes += cached_pc_means_cuda_.bytes();
+        if (cached_pc_colors_cuda_.is_valid() && cached_pc_colors_cuda_.device() == geosun::splat::core::Device::CUDA)
+            bytes += cached_pc_colors_cuda_.bytes();
+        out.point_cloud_bytes = bytes;
+        return out;
     }
 
     void CudaViewportRenderer::shutdown() {
@@ -230,16 +357,24 @@ namespace geosun::splat::gui {
             cudaStreamSynchronize(viewer_stream_);
         }
 
+        if (ev_gpu_start_ != nullptr) {
+            cudaEventDestroy(ev_gpu_start_);
+            ev_gpu_start_ = nullptr;
+        }
+        if (ev_gpu_end_ != nullptr) {
+            cudaEventDestroy(ev_gpu_end_);
+            ev_gpu_end_ = nullptr;
+        }
+        gpu_timing_active_ = false;
+        last_gpu_render_ms_ = 0.0;
+
         if (d_pc_zbuffer_ != nullptr) {
             cudaFree(d_pc_zbuffer_);
             d_pc_zbuffer_ = nullptr;
             pc_zbuffer_pixels_ = 0;
         }
 
-        cached_pc_ptr_ = nullptr;
-        cached_pc_size_ = 0;
-        cached_pc_means_cuda_ = geosun::splat::core::Tensor();
-        cached_pc_colors_cuda_ = geosun::splat::core::Tensor();
+        invalidatePointCloudCache();
         bg_color_ = geosun::splat::core::Tensor();
         bg_image_ = geosun::splat::core::Tensor();
         skybox_cache_ = {};
@@ -333,6 +468,7 @@ namespace geosun::splat::gui {
         }
 
         bool ok = false;
+        const bool record_timing = (ev_gpu_start_ != nullptr && ev_gpu_end_ != nullptr);
         {
             std::shared_lock<std::shared_mutex> render_lock(trainer.getRenderMutex());
             std::shared_lock<std::shared_mutex> access_lock(trainer.getModelAccessMutex());
@@ -340,6 +476,9 @@ namespace geosun::splat::gui {
                 return false;
             }
             trainer.beginModelRead(viewer_stream_);
+            if (record_timing) {
+                cudaEventRecord(ev_gpu_start_, viewer_stream_);
+            }
             ok = renderSplatInternal(
                 d3d_device,
                 target,
@@ -351,14 +490,25 @@ namespace geosun::splat::gui {
                 height,
                 settings,
                 error_out);
+            if (ok && record_timing) {
+                cudaEventRecord(ev_gpu_end_, viewer_stream_);
+                gpu_timing_active_ = true;
+            }
             trainer.endModelRead(viewer_stream_);
         }
 
-        // Synchronize outside both Trainer locks so D3D11 draws completed texture safely.
+        // Upload pinned D2H staging -> D3D11 and synchronize outside both Trainer locks.
         if (ok) {
-            if (const cudaError_t err = cudaStreamSynchronize(viewer_stream_); err != cudaSuccess) {
-                error_out = cudaGetErrorString(err);
+            if (!target.uploadFromStaging(viewer_stream_)) {
+                error_out = "D3D11 interop staging upload failed";
                 return false;
+            }
+            if (gpu_timing_active_) {
+                float ms = 0.0f;
+                if (cudaEventElapsedTime(&ms, ev_gpu_start_, ev_gpu_end_) == cudaSuccess && std::isfinite(ms)) {
+                    last_gpu_render_ms_ = static_cast<double>(ms);
+                }
+                gpu_timing_active_ = false;
             }
         }
         return ok;
@@ -385,12 +535,27 @@ namespace geosun::splat::gui {
             return false;
         }
 
+        const bool record_timing = (ev_gpu_start_ != nullptr && ev_gpu_end_ != nullptr);
+        if (record_timing) {
+            cudaEventRecord(ev_gpu_start_, viewer_stream_);
+        }
         const bool ok = renderSplatInternal(
             d3d_device, target, splat, nullptr, nav, locked_cam, width, height, settings, error_out);
+        if (ok && record_timing) {
+            cudaEventRecord(ev_gpu_end_, viewer_stream_);
+            gpu_timing_active_ = true;
+        }
         if (ok) {
-            if (const cudaError_t err = cudaStreamSynchronize(viewer_stream_); err != cudaSuccess) {
-                error_out = cudaGetErrorString(err);
+            if (!target.uploadFromStaging(viewer_stream_)) {
+                error_out = "D3D11 interop staging upload failed";
                 return false;
+            }
+            if (gpu_timing_active_) {
+                float ms = 0.0f;
+                if (cudaEventElapsedTime(&ms, ev_gpu_start_, ev_gpu_end_) == cudaSuccess && std::isfinite(ms)) {
+                    last_gpu_render_ms_ = static_cast<double>(ms);
+                }
+                gpu_timing_active_ = false;
             }
         }
         return ok;
@@ -536,10 +701,6 @@ namespace geosun::splat::gui {
                 return false;
             }
 
-            if (!target.uploadFromStaging(viewer_stream_)) {
-                error_out = "D3D11 interop staging upload failed";
-                return false;
-            }
             return true;
         } catch (const std::exception& ex) {
             error_out = ex.what();
@@ -650,10 +811,6 @@ namespace geosun::splat::gui {
             dst,
             viewer_stream_);
 
-        if (!target.uploadFromStaging(viewer_stream_)) {
-            error_out = "Gaussian point cloud D3D11 upload failed";
-            return false;
-        }
         return true;
     }
 
@@ -754,7 +911,8 @@ namespace geosun::splat::gui {
         const bool reload_gt,
         const bool want_gt_depth,
         const bool want_gt_normal,
-        std::string& error_out) {
+        std::string& error_out,
+        const bool use_flip_error) {
         if (!d3d_device || (!viewer_stream_ && !initialize())) {
             error_out = "CUDA viewer stream init failed";
             return false;
@@ -800,6 +958,11 @@ namespace geosun::splat::gui {
                 out.depth_hw_cuda = geosun::splat::core::Tensor();
                 out.normal_chw_cuda = geosun::splat::core::Tensor();
                 out.alpha_hw_cuda = geosun::splat::core::Tensor();
+                out.flip_error_hw_cuda = geosun::splat::core::Tensor();
+                out.flip_rgb_u8_chw_cuda = geosun::splat::core::Tensor();
+                out.has_flip = false;
+                out.flip_mean = 0.0f;
+                out.flip_p95 = 0.0f;
 
                 if (!gt_cam.has_image() || gt_cam.image_path().empty()) {
                     error_out = "GT image path is missing";
@@ -1280,8 +1443,6 @@ namespace geosun::splat::gui {
                 cuda_kernels::launch_rgb_masked_to_rgba8(
                     active_gt.ptr<float>(), m_ptr, out.tex_gt.deviceStagingPtr(),
                     w, h, mask_show_mode, out.mask_three_band, viewer_stream_);
-                if (!out.tex_gt.uploadFromStaging(viewer_stream_))
-                    return false;
 
                 if (out.has_gt_depth && out.gt_depth_loaded && active_gt_depth.is_valid() &&
                     out.tex_gt_depth.ensureSize(d3d_device, w, h)) {
@@ -1299,8 +1460,6 @@ namespace geosun::splat::gui {
                         mask_show_mode,
                         out.mask_three_band,
                         viewer_stream_);
-                    if (!out.tex_gt_depth.uploadFromStaging(viewer_stream_))
-                        return false;
                 }
 
                 if (out.has_gt_normal && out.gt_normal_loaded && active_gt_normal.is_valid() &&
@@ -1315,19 +1474,20 @@ namespace geosun::splat::gui {
                         mask_show_mode,
                         out.mask_three_band,
                         viewer_stream_);
-                    if (!out.tex_gt_normal.uploadFromStaging(viewer_stream_))
-                        return false;
                 }
 
                 cuda_kernels::launch_rgb_masked_to_rgba8(
                     out.render_chw_cuda.ptr<float>(), m_ptr, out.tex_render.deviceStagingPtr(),
                     w, h, mask_show_mode, out.mask_three_band, viewer_stream_);
-                if (!out.tex_render.uploadFromStaging(viewer_stream_))
-                    return false;
 
                 out.depth_hw_cuda = geosun::splat::core::Tensor();
                 out.normal_chw_cuda = geosun::splat::core::Tensor();
                 out.alpha_hw_cuda = geosun::splat::core::Tensor();
+                out.flip_error_hw_cuda = geosun::splat::core::Tensor();
+                out.flip_rgb_u8_chw_cuda = geosun::splat::core::Tensor();
+                out.has_flip = false;
+                out.flip_mean = 0.0f;
+                out.flip_p95 = 0.0f;
 
                 if (rout.depth.is_valid() && rout.alpha.is_valid()) {
                     auto exp_depth = rout.depth.div(rout.alpha.clamp_min(1e-10f)).contiguous();
@@ -1338,8 +1498,6 @@ namespace geosun::splat::gui {
                         exp_depth.ptr<float>(), alpha_c.ptr<float>(), m_ptr,
                         out.tex_depth.deviceStagingPtr(), w, h,
                         out.depth_vis_near, out.depth_vis_far, mask_show_mode, out.mask_three_band, viewer_stream_);
-                    if (!out.tex_depth.uploadFromStaging(viewer_stream_))
-                        return false;
 
                     if (rout.normal.is_valid()) {
                         auto norm_c = rout.normal.contiguous();
@@ -1347,19 +1505,8 @@ namespace geosun::splat::gui {
                         cuda_kernels::launch_normal_chw_to_rgba8(
                             norm_c.ptr<float>(), alpha_c.ptr<float>(), m_ptr,
                             out.tex_normal.deviceStagingPtr(), w, h, mask_show_mode, out.mask_three_band, viewer_stream_);
-                        if (!out.tex_normal.uploadFromStaging(viewer_stream_))
-                            return false;
                     }
                 }
-
-                cuda_kernels::launch_error_heatmap_rgba8(
-                    out.render_chw_cuda.ptr<float>(),
-                    active_gt.ptr<float>(),
-                    m_ptr,
-                    out.tex_error.deviceStagingPtr(),
-                    w, h, error_gain, mask_show_mode, out.mask_three_band, viewer_stream_);
-                if (!out.tex_error.uploadFromStaging(viewer_stream_))
-                    return false;
 
                 return true;
             };
@@ -1380,11 +1527,43 @@ namespace geosun::splat::gui {
             }
 
             if (ok) {
-                if (const cudaError_t err = cudaStreamSynchronize(viewer_stream_); err != cudaSuccess) {
-                    error_out = cudaGetErrorString(err);
+                out.has_render = true;
+                geosun::splat::core::CUDAStreamGuard guard(viewer_stream_);
+                const auto& gt_t = (out.calib_warp_applied && out.gt_warped_chw_cuda.is_valid())
+                                       ? out.gt_warped_chw_cuda
+                                       : out.gt_chw_cuda;
+                const auto& mask_t = (out.calib_warp_applied && out.mask_warped_hw_cuda.is_valid())
+                                         ? out.mask_warped_hw_cuda
+                                         : out.mask_hw_cuda;
+                encodeErrorHeatmapToStaging(
+                    out, gt_t, mask_t, error_gain, mask_show_mode, use_flip_error, viewer_stream_);
+
+                if (!out.tex_gt.uploadFromStaging(viewer_stream_) ||
+                    !out.tex_render.uploadFromStaging(viewer_stream_) ||
+                    !out.tex_error.uploadFromStaging(viewer_stream_)) {
+                    error_out = "Comparison texture upload failed";
                     return false;
                 }
-                out.has_render = true;
+                if (out.has_gt_depth && out.gt_depth_loaded && out.tex_gt_depth.valid() &&
+                    !out.tex_gt_depth.uploadFromStaging(viewer_stream_)) {
+                    error_out = "GT depth comparison texture upload failed";
+                    return false;
+                }
+                if (out.has_gt_normal && out.gt_normal_loaded && out.tex_gt_normal.valid() &&
+                    !out.tex_gt_normal.uploadFromStaging(viewer_stream_)) {
+                    error_out = "GT normal comparison texture upload failed";
+                    return false;
+                }
+                if (out.depth_hw_cuda.is_valid() && out.alpha_hw_cuda.is_valid() &&
+                    !out.tex_depth.uploadFromStaging(viewer_stream_)) {
+                    error_out = "Depth comparison texture upload failed";
+                    return false;
+                }
+                if (out.normal_chw_cuda.is_valid() && out.alpha_hw_cuda.is_valid() &&
+                    !out.tex_normal.uploadFromStaging(viewer_stream_)) {
+                    error_out = "Normal comparison texture upload failed";
+                    return false;
+                }
             }
             return ok;
         } catch (const std::exception& ex) {
@@ -1400,7 +1579,8 @@ namespace geosun::splat::gui {
         const float error_gain,
         const float depth_near,
         const float depth_far,
-        std::string& error_out) {
+        std::string& error_out,
+        const bool use_flip_error) {
         if (!d3d_device || !cap.valid || !cap.gt_chw_cuda.is_valid())
             return false;
         if (!viewer_stream_ && !initialize())
@@ -1441,17 +1621,8 @@ namespace geosun::splat::gui {
             }
             if (cap.has_render && cap.render_chw_cuda.is_valid() && gt_t.is_valid() &&
                 cap.tex_error.ensureSize(d3d_device, cap.width, cap.height)) {
-                cuda_kernels::launch_error_heatmap_rgba8(
-                    cap.render_chw_cuda.ptr<float>(),
-                    gt_t.ptr<float>(),
-                    m_ptr,
-                    cap.tex_error.deviceStagingPtr(),
-                    cap.width,
-                    cap.height,
-                    error_gain,
-                    mask_show_mode,
-                    cap.mask_three_band,
-                    viewer_stream_);
+                encodeErrorHeatmapToStaging(
+                    cap, gt_t, mask_t, error_gain, mask_show_mode, use_flip_error, viewer_stream_);
                 if (!cap.tex_error.uploadFromStaging(viewer_stream_)) {
                     error_out = "Failed to update error heatmap mask overlay";
                     return false;
@@ -1549,7 +1720,8 @@ namespace geosun::splat::gui {
         CompareCapture& cap,
         const float error_gain,
         const int mask_show_mode,
-        std::string& error_out) {
+        std::string& error_out,
+        const bool use_flip_error) {
         if (!d3d_device || !cap.has_render || !cap.render_chw_cuda.is_valid() || !cap.gt_chw_cuda.is_valid())
             return false;
         if (!viewer_stream_ && !initialize())
@@ -1566,24 +1738,10 @@ namespace geosun::splat::gui {
             const auto& mask_t = (cap.calib_warp_applied && cap.mask_warped_hw_cuda.is_valid())
                                      ? cap.mask_warped_hw_cuda
                                      : cap.mask_hw_cuda;
-            const float* m_ptr = mask_t.is_valid() ? mask_t.ptr<float>() : nullptr;
-            cuda_kernels::launch_error_heatmap_rgba8(
-                cap.render_chw_cuda.ptr<float>(),
-                gt_t.ptr<float>(),
-                m_ptr,
-                cap.tex_error.deviceStagingPtr(),
-                cap.width,
-                cap.height,
-                error_gain,
-                mask_show_mode,
-                cap.mask_three_band,
-                viewer_stream_);
+            encodeErrorHeatmapToStaging(
+                cap, gt_t, mask_t, error_gain, mask_show_mode, use_flip_error, viewer_stream_);
             if (!cap.tex_error.uploadFromStaging(viewer_stream_)) {
                 error_out = "Failed to upload error heatmap texture";
-                return false;
-            }
-            if (const cudaError_t err = cudaStreamSynchronize(viewer_stream_); err != cudaSuccess) {
-                error_out = cudaGetErrorString(err);
                 return false;
             }
             return true;

@@ -1,10 +1,8 @@
-/* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
- *
- * SPDX-License-Identifier: GPL-3.0-or-later */
+/* Copyright (c) 2026 Geosun. All rights reserved. */
 
-#include "gui_helpers.hpp"
+#include "gui/gui_helpers.hpp"
 
-#include "theme.hpp"
+#include "gui/theme.hpp"
 
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -23,41 +21,41 @@
 
 namespace geosun::splat::gui {
 
-    const char* stateLabel(const geosun::splat::app::SessionState st) {
+    const char* stateLabel(const app::SessionState st) {
         switch (st) {
-        case geosun::splat::app::SessionState::Idle:
+        case app::SessionState::Idle:
             return "空闲";
-        case geosun::splat::app::SessionState::Loading:
+        case app::SessionState::Loading:
             return "加载中";
-        case geosun::splat::app::SessionState::DatasetReady:
+        case app::SessionState::DatasetReady:
             return "数据集就绪";
-        case geosun::splat::app::SessionState::StandaloneReady:
+        case app::SessionState::StandaloneReady:
             return "模型已加载";
-        case geosun::splat::app::SessionState::Training:
+        case app::SessionState::Training:
             return "训练中";
-        case geosun::splat::app::SessionState::Paused:
+        case app::SessionState::Paused:
             return "已暂停";
-        case geosun::splat::app::SessionState::Completed:
+        case app::SessionState::Completed:
             return "训练完成";
-        case geosun::splat::app::SessionState::Stopped:
+        case app::SessionState::Stopped:
             return "已停止";
-        case geosun::splat::app::SessionState::Failed:
+        case app::SessionState::Failed:
             return "错误";
         }
         return "";
     }
 
-    ImVec4 stateColor(const geosun::splat::app::SessionState st) {
+    ImVec4 stateColor(const app::SessionState st) {
         switch (st) {
-        case geosun::splat::app::SessionState::Loading:
+        case app::SessionState::Loading:
             return theme::colors::kAccent;
-        case geosun::splat::app::SessionState::Training:
+        case app::SessionState::Training:
             return theme::colors::kSuccess;
-        case geosun::splat::app::SessionState::Paused:
+        case app::SessionState::Paused:
             return theme::colors::kWarning;
-        case geosun::splat::app::SessionState::Completed:
+        case app::SessionState::Completed:
             return theme::colors::kInfo;
-        case geosun::splat::app::SessionState::Failed:
+        case app::SessionState::Failed:
             return theme::colors::kDanger;
         default:
             return theme::colors::kTextSecondary;
@@ -157,7 +155,9 @@ namespace geosun::splat::gui {
             if (only_val && !cams[i].is_val)
                 continue;
             ++total_pool;
-            if (filter_buf && filter_buf[0] != '\0' && !containsCaseInsensitive(cams[i].name, filter_buf))
+            if (filter_buf && filter_buf[0] != '\0' &&
+                !containsCaseInsensitive(cams[i].name, filter_buf) &&
+                !containsCaseInsensitive(std::to_string(i), filter_buf))
                 continue;
             hits.push_back(i);
         }
@@ -256,4 +256,4 @@ namespace geosun::splat::gui {
         return selected_any;
     }
 
-} // namespace geosun::splat::gui
+}  // namespace geosun::splat::gui

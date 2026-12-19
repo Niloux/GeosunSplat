@@ -1,360 +1,648 @@
-/* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
- *
- * SPDX-License-Identifier: GPL-3.0-or-later */
+/* Copyright (c) 2026 Geosun. All rights reserved. */
 
-#include "gui_entry.hpp"
-
-#include "app_context.hpp"
-#include "cuda_renderer.hpp"
-#include "d3d11_host.hpp"
-#include "export_modal.hpp"
-#include "gui_helpers.hpp"
-#include "image_compare.hpp"
-#include "log_drawer.hpp"
-#include "nav_camera.hpp"
-#include "params_panel.hpp"
-#include "sidebar_panel.hpp"
-#include "status_bar.hpp"
-#include "theme.hpp"
-#include "title_bar.hpp"
-#include "ui_state.hpp"
-#include "viewport_bridge.hpp"
-#include "viewport_stage.hpp"
+#include "gui/gui_entry.hpp"
 
 #include "app/runtime_context.hpp"
 #include "app/training_session.hpp"
 #include "core/executable_path.hpp"
 #include "core/logger.hpp"
 #include "core/path_utils.hpp"
+#include "gui/app_context.hpp"
+#include "gui/command_palette.hpp"
+#include "gui/confirm_modals.hpp"
+#include "gui/cuda_renderer.hpp"
+#include "gui/d3d11_host.hpp"
+#include "gui/export_modal.hpp"
+#include "gui/gui_helpers.hpp"
+#include "gui/image_compare.hpp"
+#include "gui/nav_camera.hpp"
+#include "gui/outliner_panel.hpp"
+#include "gui/params_panel.hpp"
+#include "gui/sidebar_panel.hpp"
+#include "gui/start_train_modal.hpp"
+#include "gui/status_bar.hpp"
+#include "gui/telemetry_dock.hpp"
+#include "gui/theme.hpp"
+#include "gui/title_bar.hpp"
+#include "gui/toast_overlay.hpp"
+#include "gui/ui_state.hpp"
+#include "gui/viewport_bridge.hpp"
+#include "gui/viewport_stage.hpp"
 
 #include <cuda_runtime.h>
 #include <imgui.h>
 
 #include <algorithm>
+#include <cctype>
+#include <cmath>
 #include <filesystem>
 #include <format>
 #include <string>
-#include <vector>
 
 namespace geosun::splat::gui {
 
     int run_gui(GuiLaunchOptions options) {
         detachOwnedConsoleIfExplorerLaunch();
-        geosun::splat::app::apply_process_tuning();
 
-        const auto preflight = geosun::splat::app::preflight_gpu(
-            options.min_sm,
-            options.initial_params ? options.initial_params->gpu_device : std::nullopt);
-        if (!preflight.ok) {
+        app::apply_process_tuning();
+        app::initialize_process_diagnostics();
+
+        const std::optional<int> requested_gpu =
+            options.initial_params ? options.initial_params->gpu_device : std::nullopt;
+        const auto gpu_preflight = app::preflight_gpu(options.min_sm, requested_gpu);
+        if (!gpu_preflight.ok) {
             MessageBoxW(
                 nullptr,
-                L"未检测到可用的 NVIDIA CUDA GPU 或驱动版本过低。",
+                geosun::splat::core::utf8_to_wstring("CUDA / GPU 初始化失败:\n\n" + gpu_preflight.error).c_str(),
                 L"Geosun Splat",
-                MB_ICONERROR | MB_OK);
-            geosun::splat::app::teardown_and_exit(1, false);
+                MB_OK | MB_ICONERROR);
+            app::teardown_and_exit(1, false);
         }
-        const std::string gpu_label = preflight.display_label();
 
-        {
-            UiState ui_state = loadUiState();
+        UiState ui_state = loadUiState();
 
-            D3D11Host host;
-            if (!host.create({L"Geosun Splat", ui_state.win_width, ui_state.win_height, true, ui_state.win_maximized})) {
-                MessageBoxW(nullptr, L"无法初始化 Direct3D 11 窗口。", L"Geosun Splat", MB_ICONERROR | MB_OK);
-                geosun::splat::app::teardown_and_exit(1, false);
+        D3D11Host host;
+        HostConfig host_cfg{};
+        host_cfg.title = L"Geosun Splat";
+        host_cfg.width = ui_state.win_width;
+        host_cfg.height = ui_state.win_height;
+        host_cfg.start_maximized = ui_state.win_maximized;
+        host_cfg.vsync = true;
+
+        if (!host.create(host_cfg)) {
+            MessageBoxW(
+                nullptr,
+                L"创建 D3D11 窗口失败。",
+                L"Geosun Splat",
+                MB_OK | MB_ICONERROR);
+            app::teardown_and_exit(1, false);
+        }
+
+        theme::applyGraphiteStyle();
+        const theme::Fonts fonts = theme::loadFonts(geosun::splat::core::getExecutableDir());
+
+        float applied_dpi_scale = 0.0f;
+        auto sync_dpi_scale = [&](float target_dpi) {
+            target_dpi = std::clamp(target_dpi, 0.85f, 3.0f);
+            if (std::abs(target_dpi - applied_dpi_scale) > 0.01f) {
+                if (applied_dpi_scale > 0.0f) {
+                    ImGui::GetStyle() = ImGuiStyle{};
+                    theme::applyGraphiteStyle();
+                }
+                theme::applyDpiScale(target_dpi);
+                applied_dpi_scale = target_dpi;
             }
+        };
+        sync_dpi_scale(host.dpiScale() * ui_state.ui_scale_multiplier);
 
-            theme::applyGraphiteStyle();
-            const auto fonts = theme::loadFonts(geosun::splat::core::getExecutableDir());
-            theme::applyDpiScale(host.dpiScale());
-
-            CudaViewportRenderer renderer;
-            if (!renderer.initialize()) {
-                host.shutdown();
-                geosun::splat::app::teardown_and_exit(1, false);
+        std::string err;
+        app::TrainingSession session;
+        if (!session.initializeRuntime(err)) {
+            LOG_ERROR("Runtime initialization warning: {}", err);
+        }
+        if (options.initial_params) {
+            session.params() = *options.initial_params;
+        }
+        if (!options.config_path.empty()) {
+            std::string cfg_err;
+            if (!session.loadConfigJson(options.config_path, cfg_err)) {
+                LOG_WARN("Initial config load failed: {}", cfg_err);
             }
+        }
+        if (!options.output_path.empty()) {
+            session.params().dataset.output_path = options.output_path;
+            session.params().dataset.output_path_explicit = options.output_path_explicit;
+        }
 
-            CudaD3D11Texture viewport_tex;
-            NavCamera nav;
-            RenderSettings render_settings{};
-            render_settings.show_frustums = ui_state.show_frustums;
-            render_settings.show_cropbox = ui_state.show_cropbox;
+        ViewportBridge viewport_bridge;
+        CudaViewportRenderer renderer;
+        if (!renderer.initialize()) {
+            LOG_WARN("CudaViewportRenderer initialization failed; viewport will retry on demand.");
+        }
+        CudaD3D11Texture viewport_tex;
+        NavCamera nav;
+        RenderSettings render_settings;
+        ParamsPanel params_panel;
+        ImageComparePanel compare_panel;
+        const std::string gpu_label = gpu_preflight.display_label();
 
-            geosun::splat::app::TrainingSession session;
-            ViewportBridge viewport_bridge;
-            ParamsPanel params_panel;
-            ImageComparePanel compare_panel;
+        GuiAppContext ctx{
+            .session = session,
+            .viewport_bridge = viewport_bridge,
+            .host = host,
+            .renderer = renderer,
+            .viewport_tex = viewport_tex,
+            .nav = nav,
+            .render_settings = render_settings,
+            .ui_state = ui_state,
+            .fonts = fonts,
+            .params_panel = params_panel,
+            .compare_panel = compare_panel,
+            .gpu_label = gpu_label,
+        };
+        ctx.policy_defaults = app::default_training_parameters();
+        ctx.ui_scale_multiplier = std::clamp(ui_state.ui_scale_multiplier, 0.85f, 1.50f);
+        ctx.left_outliner_width = ui_state.left_outliner_width;
+        ctx.studio_inspector_width = ui_state.studio_inspector_width;
+        ctx.lab_inspector_width = ui_state.lab_inspector_width;
+        ctx.bottom_dock_height = ui_state.bottom_dock_height;
+        ctx.bottom_dock_tab = std::clamp(ui_state.bottom_dock_tab, 0, 2);
+        ctx.bottom_dock_open = ui_state.bottom_dock_open;
+        ctx.lab_param_page = std::clamp(ui_state.lab_param_page, 0, 5);
+        ctx.lab_mode = ui_state.lab_mode;
+        ctx.zen_mode = false;
+        ctx.inspector_open = ui_state.inspector_open;
+        render_settings.show_frustums = ui_state.show_frustums;
+        render_settings.show_cropbox = ui_state.show_cropbox;
+        ctx.show_gizmo = ui_state.show_gizmo;
+        ctx.show_hud = ui_state.show_hud;
 
-            GuiAppContext ctx{
-                session,
-                viewport_bridge,
-                host,
-                renderer,
-                viewport_tex,
-                nav,
-                render_settings,
-                ui_state,
-                fonts,
-                params_panel,
-                compare_panel,
-                gpu_label,
+        ctx.run_options.eval_mode = ui_state.run_defaults.eval_mode;
+        ctx.run_options.eval_interval = ui_state.run_defaults.eval_interval;
+        ctx.run_options.save_log = ui_state.run_defaults.save_log;
+        ctx.run_options.save_config = ui_state.run_defaults.save_config;
+        ctx.run_options.save_eval_summary = ui_state.run_defaults.save_eval_summary;
+        ctx.run_options.save_checkpoint = ui_state.run_defaults.save_checkpoint;
+        ctx.run_options.checkpoint_every = ui_state.run_defaults.checkpoint_every;
+        ctx.run_options.auto_export_sog = ui_state.run_defaults.auto_export_sog;
+        ctx.run_options.auto_export_ply = ui_state.run_defaults.auto_export_ply;
+        ctx.run_options.export_background_variants = ui_state.run_defaults.export_background_variants;
+        if (!options.output_path.empty()) {
+            ctx.run_options.output_dir = options.output_path;
+            ctx.output_dir_confirmed_for_scene = options.output_path_explicit;
+        }
+        session.set_eval_policy(ctx.run_options.eval_mode, ctx.run_options.eval_interval);
+
+        host.setDropCallback([&](const std::vector<std::filesystem::path>& paths) {
+            auto lower_ext = [](const std::filesystem::path& p) {
+                std::string ext = geosun::splat::core::path_to_utf8(p.extension());
+                for (char& c : ext) {
+                    c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                }
+                return ext;
             };
-            ctx.sidebar_open = ui_state.sidebar_open;
-            ctx.sidebar_width = ui_state.sidebar_width;
-            ctx.sidebar_anim = ctx.sidebar_open ? 1.0f : 0.0f;
-            ctx.log_drawer_open = ui_state.log_drawer_open;
-            ctx.log_drawer_height = ui_state.log_drawer_height;
-            ctx.show_gizmo = ui_state.show_gizmo;
-            ctx.show_hud = ui_state.show_hud;
-
-            if (!session.initializeRuntime(ctx.banner_error)) {
-                LOG_ERROR("Runtime init failed: {}", ctx.banner_error);
-            }
-
-            if (options.initial_params) {
-                session.params() = *options.initial_params;
-                viewport_bridge.syncRenderSettingsFromParams(session.params(), render_settings);
-            }
-            if (!options.output_path.empty()) {
-                session.params().dataset.output_path = options.output_path;
-                session.params().dataset.output_path_explicit = options.output_path_explicit;
-            }
-            if (!options.config_path.empty()) {
-                session.setLoadedConfigPath(options.config_path);
-            }
-
-            if (!options.data_path.empty()) {
-                ctx.openDataset(options.data_path, false);
-            } else if (!options.view_path.empty()) {
-                ctx.openFile(options.view_path);
-            }
-
-            host.setDropCallback([&ctx](const std::vector<std::filesystem::path>& paths) {
-                if (paths.empty())
-                    return;
-                const auto& p = paths.front();
+            std::filesystem::path dropped_config;
+            std::filesystem::path dropped_dataset;
+            std::filesystem::path dropped_file;
+            for (const auto& dropped : paths) {
                 std::error_code ec;
-                if (std::filesystem::is_directory(p, ec)) {
-                    ctx.openDataset(p);
-                } else if (p.extension() == ".json") {
-                    ctx.openConfig(p);
+                if (std::filesystem::is_directory(dropped, ec)) {
+                    if (dropped_dataset.empty())
+                        dropped_dataset = dropped;
+                } else if (lower_ext(dropped) == ".json") {
+                    if (dropped_config.empty())
+                        dropped_config = dropped;
                 } else {
-                    ctx.openFile(p);
+                    if (dropped_file.empty())
+                        dropped_file = dropped;
                 }
-            });
+            }
+            const bool replacing_scene = !dropped_dataset.empty() || !dropped_file.empty();
+            if (replacing_scene && ctx.needsReplaceConfirm()) {
+                ctx.queueReplaceAction(GuiAppContext::PendingSceneAction{
+                    .active = true,
+                    .config_path = dropped_config,
+                    .dataset_path = dropped_dataset,
+                    .file_path = dropped_file,
+                    .auto_load_config = dropped_config.empty(),
+                });
+                return;
+            }
+            if (!dropped_config.empty())
+                ctx.openConfig(dropped_config);
+            if (!dropped_dataset.empty())
+                ctx.openDataset(dropped_dataset, dropped_config.empty(), true);
+            else if (!dropped_file.empty())
+                ctx.openFile(dropped_file, true);
+        });
 
-            host.setCloseCheckCallback([&ctx]() -> bool {
-                const auto st = ctx.session.stats().state;
-                if (st == geosun::splat::app::SessionState::Training || st == geosun::splat::app::SessionState::Paused) {
-                    const int ans = MessageBoxW(
-                        ctx.host.hwnd(),
-                        L"当前仍有训练正在运行，确定要停止训练并退出吗？",
-                        L"确认退出",
-                        MB_YESNO | MB_ICONQUESTION);
-                    return ans == IDYES;
-                }
+        host.setPreFrameCallback([&](float host_dpi_scale) {
+            sync_dpi_scale(host_dpi_scale * ctx.ui_scale_multiplier);
+        });
+
+        host.setMinimizedTickCallback([&](float dt) {
+            session.pollUpdates(static_cast<double>(dt));
+        });
+
+        host.setCloseCheckCallback([&]() -> bool {
+            if (ctx.confirmed_close)
                 return true;
-            });
+            const auto st = session.stats().state;
+            if (st == app::SessionState::Training || st == app::SessionState::Paused ||
+                session.is_evaluating() || session.isExporting() || ctx.has_unexported_result) {
+                ctx.show_close_confirm_modal = true;
+                return false;
+            }
+            return true;
+        });
 
-            host.setMinimizedTickCallback([&ctx](const float dt) {
-                ctx.session.pollUpdates(dt);
-            });
-
-            host.run([&ctx](const float dt, const float dpi_scale) {
-                ctx.frame_dt = dt;
-                ctx.dpi_scale = dpi_scale;
-
-                theme::applyDpiScale(dpi_scale);
-                theme::beginFrame(dt);
-                ctx.session.pollUpdates(dt);
-                if (const double now_sec = ImGui::GetTime(); (now_sec - ctx.last_vram_poll_sec) >= 0.5) {
-                    ctx.last_vram_poll_sec = now_sec;
-                    size_t free_b = 0;
-                    size_t total_b = 0;
-                    if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && total_b >= free_b) {
-                        constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
-                        ctx.vram_total_gb = static_cast<double>(total_b) / kGiB;
-                        ctx.vram_used_gb = static_cast<double>(total_b - free_b) / kGiB;
-                    }
-                }
-                ctx.nav.update(dt);
-
-                if (const auto load_done = ctx.session.consumeCompletedLoad(); load_done.completed) {
-                    if (load_done.success) {
-                        ctx.banner_error.clear();
-                        ctx.viewport_bridge.syncFromSession(ctx.session);
-                        if (load_done.is_dataset || load_done.params_updated) {
-                            ctx.viewport_bridge.syncRenderSettingsFromParams(ctx.session.params(), ctx.render_settings);
-                        }
-                        ctx.viewport_bridge.frameLoadedContent(ctx.session, ctx.nav, ctx.render_settings);
-                        ctx.compare_panel.resetResources();
-                        pushRecent(ctx.ui_state, load_done.path, load_done.is_dataset);
-                        saveUiState(ctx.ui_state);
-                        ctx.sidebar_tab = load_done.is_dataset ? 0 : 1;
-                        if (ctx.viewport_bridge.cameras().empty() && ctx.main_tab == 1) {
-                            ctx.main_tab = 0;
-                        }
-                        if (load_done.config_auto_loaded) {
-                            ctx.showToast("已自动加载数据集配置: trainer.json", ImGui::GetTime(), ToastLevel::Info);
-                        }
-                    } else {
-                        ctx.banner_error = load_done.error;
-                    }
-                }
-
-                update_unread_logs(ctx);
-
-                if (ctx.main_tab == 1 && ctx.prev_main_tab != 1) {
-                    if (ctx.nav.lockedCameraIndex() >= 0)
-                        ctx.compare_panel.syncCameraIndex(ctx.nav.lockedCameraIndex());
-                    ctx.compare_panel.markDirty();
-                }
-                ctx.prev_main_tab = ctx.main_tab;
-
-                ctx.stats = ctx.session.stats();
-                if (ctx.session.consumeTrainingRenderDirty()) {
-                    ctx.training_render_pending = true;
-                }
-                const bool training_just_ended =
-                    (ctx.prev_session_state == geosun::splat::app::SessionState::Training &&
-                     ctx.stats.state != geosun::splat::app::SessionState::Training);
-                ctx.prev_session_state = ctx.stats.state;
-                if (training_just_ended) {
-                    ctx.training_render_pending = true;
-                }
-                ctx.export_status = ctx.session.exportStatus();
-                ctx.loading_status = ctx.session.loadingStatus();
-                if (ctx.prev_export_active && !ctx.export_status.active && !ctx.export_status.last_message.empty()) {
-                    ctx.showToast(ctx.export_status.last_message, ImGui::GetTime(),
-                                  ctx.export_status.last_error ? ToastLevel::Error : ToastLevel::Success);
-                }
-                ctx.prev_export_active = ctx.export_status.active;
-                if (!ctx.export_status.active && !ctx.export_toast.empty() && ImGui::GetTime() > ctx.export_toast_expire_sec) {
-                    ctx.export_toast.clear();
-                }
-
-                // Global hotkeys (only when no text input, active widget, or modal/popup is active)
-                const bool shortcut_modal_open = ImGui::IsPopupOpen("快捷键速查##ShortcutsModal");
-                if (shortcut_modal_open && !ImGui::GetIO().WantTextInput &&
-                    (ImGui::IsKeyPressed(ImGuiKey_F1) ||
-                     (ImGui::IsKeyPressed(ImGuiKey_Slash) && ImGui::GetIO().KeyShift))) {
-                    ctx.show_shortcuts_modal = true;
-                } else if (!ImGui::GetIO().WantTextInput &&
-                           !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId)) {
-                    if (ImGui::IsKeyPressed(ImGuiKey_B) && ImGui::GetIO().KeyCtrl) {
-                        ctx.sidebar_open = !ctx.sidebar_open;
-                    }
-                    if (ImGui::IsKeyPressed(ImGuiKey_F) && ImGui::GetIO().KeyCtrl) {
-                        ctx.sidebar_open = true;
-                        ctx.sidebar_tab = 0;
-                        ctx.params_panel.requestSearchFocus();
-                    }
-                    if (ImGui::IsKeyPressed(ImGuiKey_GraveAccent)) {
-                        ctx.log_drawer_open = !ctx.log_drawer_open;
-                    }
-                    if (ImGui::IsKeyPressed(ImGuiKey_F1) ||
-                        (ImGui::IsKeyPressed(ImGuiKey_Slash) && ImGui::GetIO().KeyShift)) {
-                        ctx.show_shortcuts_modal = true;
-                    }
-                    if (!ImGui::IsAnyItemActive()) {
-                        if (ImGui::IsKeyPressed(ImGuiKey_Tab) && !ctx.viewport_bridge.cameras().empty()) {
-                            ctx.main_tab = (ctx.main_tab == 0) ? 1 : 0;
-                        }
-                        if (ImGui::IsKeyPressed(ImGuiKey_Space) && !ctx.loading_status.active &&
-                            (!ctx.session.params().dataset.data_path.empty() || ctx.session.hasTrainer())) {
-                            if (ctx.stats.state == geosun::splat::app::SessionState::Training ||
-                                ctx.stats.state == geosun::splat::app::SessionState::Paused) {
-                                ctx.session.pauseTraining();
-                            } else {
-                                ctx.startTraining();
-                            }
-                        }
-                        if (ctx.main_tab == 0 && ctx.session.hasRenderableContent()) {
-                            const DisplayMode modes[6] = {
-                                DisplayMode::RGB,
-                                DisplayMode::Depth,
-                                DisplayMode::Normal,
-                                DisplayMode::Alpha,
-                                DisplayMode::Rings,
-                                DisplayMode::PointCloud,
-                            };
-                            const ImGuiKey keys[6] = {
-                                ImGuiKey_1, ImGuiKey_2, ImGuiKey_3, ImGuiKey_4, ImGuiKey_5, ImGuiKey_6};
-                            for (int k = 0; k < 6; ++k) {
-                                if (ImGui::IsKeyPressed(keys[k])) {
-                                    ctx.render_settings.display_mode = modes[k];
-                                    ctx.nav.markDirty();
-                                }
-                            }
-                        }
-                    }
-                }
-
-                const std::string src_title = ctx.session.sourceTitle();
-                const float title_progress = (ctx.stats.total_iterations > 0)
-                                                 ? std::clamp(static_cast<float>(ctx.stats.iteration) / static_cast<float>(ctx.stats.total_iterations), 0.0f, 1.0f)
-                                                 : 0.0f;
-                std::string desired_title = "Geosun Splat";
-                if (ctx.stats.state == geosun::splat::app::SessionState::Training && ctx.stats.total_iterations > 0) {
-                    desired_title = std::format("[{:.0f}%] {} - Geosun Splat", title_progress * 100.0f, src_title);
-                } else if (ctx.stats.state == geosun::splat::app::SessionState::Paused && ctx.stats.total_iterations > 0) {
-                    desired_title = std::format("[已暂停 {:.0f}%] {} - Geosun Splat", title_progress * 100.0f, src_title);
-                } else if (ctx.session.hasRenderableContent() || !ctx.session.params().dataset.data_path.empty()) {
-                    desired_title = std::format("{} - Geosun Splat", src_title);
-                }
-                if (desired_title != ctx.last_window_title) {
-                    ctx.host.setTitle(geosun::splat::core::utf8_to_wstring(desired_title));
-                    ctx.last_window_title = desired_title;
-                }
-
-                const ImGuiViewport* vp = ImGui::GetMainViewport();
-                ctx.sidebar_anim = theme::smoothDamp(ctx.sidebar_anim, ctx.sidebar_open ? 1.0f : 0.0f, 18.0f, dt);
-                const float target_sidebar_w = std::clamp(ctx.sidebar_width * dpi_scale, 280.0f * dpi_scale, 500.0f * dpi_scale);
-                const float cur_sidebar_w = target_sidebar_w * ctx.sidebar_anim;
-
-                const float top_bar_pad_y = 6.0f * dpi_scale;
-                const float top_bar_h = std::max(42.0f * dpi_scale, ImGui::GetFrameHeight() + top_bar_pad_y * 2.0f);
-                const float status_bar_pad_y = 4.0f * dpi_scale;
-                const float log_btn_h = ImGui::GetTextLineHeight() + 6.0f * dpi_scale;
-                const float status_bar_h = std::max(28.0f * dpi_scale, log_btn_h + status_bar_pad_y * 2.0f);
-                const float actual_log_h = ctx.log_drawer_open ? std::clamp(ctx.log_drawer_height * dpi_scale, 110.0f * dpi_scale, 420.0f * dpi_scale) : 0.0f;
-                const float body_y = vp->Pos.y + top_bar_h;
-                const float body_h = std::max(100.0f, vp->Size.y - top_bar_h - status_bar_h - actual_log_h);
-                const float status_y = vp->Pos.y + vp->Size.y - status_bar_h;
-
-                draw_title_bar(ctx, top_bar_h, cur_sidebar_w);
-                draw_sidebar_panel(ctx, body_y, body_h, cur_sidebar_w, target_sidebar_w);
-                draw_center_stage(ctx, body_y, body_h, cur_sidebar_w);
-                if (ctx.log_drawer_open) {
-                    draw_log_drawer(ctx, body_y, body_h, actual_log_h);
-                }
-                draw_status_bar(ctx, status_y, status_bar_h);
-                draw_shortcuts_modal(ctx);
-                draw_export_modal(ctx);
-            });
-
-            // Save persistent UI layout & preferences before shutdown
-            ui_state.win_maximized = host.isMaximized();
-            host.windowRestoredSize(ui_state.win_width, ui_state.win_height);
-            ui_state.sidebar_open = ctx.sidebar_open;
-            ui_state.sidebar_width = ctx.sidebar_width;
-            ui_state.log_drawer_open = ctx.log_drawer_open;
-            ui_state.log_drawer_height = ctx.log_drawer_height;
-            ui_state.show_frustums = render_settings.show_frustums;
-            ui_state.show_cropbox = render_settings.show_cropbox;
-            ui_state.show_gizmo = ctx.show_gizmo;
-            ui_state.show_hud = ctx.show_hud;
-            saveUiState(ui_state);
-
-            // Deterministic GPU/D3D11 shutdown order.
-            session.shutdown();
-            compare_panel.resetResources();
-            viewport_tex.reset();
-            renderer.shutdown();
-            host.shutdown();
+        if (!options.data_path.empty()) {
+            ctx.openDataset(options.data_path, options.config_path.empty());
+        } else if (!options.view_path.empty()) {
+            ctx.openFile(options.view_path);
         }
 
-        geosun::splat::app::teardown_and_exit(0, true);
+        host.run([&](float dt, float /*host_dpi_scale*/) {
+            ctx.frame_dt = dt;
+            ctx.dpi_scale = applied_dpi_scale;
+
+            session.pollUpdates(static_cast<double>(dt));
+
+            const auto load_done = session.consumeCompletedLoad();
+            if (load_done.completed) {
+                if (load_done.success) {
+                    pushRecent(ctx.ui_state, load_done.path, load_done.is_dataset);
+                    if (load_done.is_dataset) {
+                        ctx.policy_defaults = session.params();
+                        ctx.run_options.eval_mode = session.eval_mode();
+                        ctx.run_options.eval_interval = session.eval_interval();
+                        ctx.run_options.output_dir = session.params().dataset.output_path;
+                        if (const std::string stem = session.params().dataset.output_stem(); !stem.empty()) {
+                            ctx.run_options.output_stem = app::RunArtifacts::sanitize_output_stem(stem);
+                        }
+                    }
+                    viewport_bridge.syncFromSession(session);
+                    viewport_bridge.syncRenderSettingsFromParams(session.params(), render_settings);
+                    viewport_bridge.frameLoadedContent(session, nav, render_settings);
+                    compare_panel.resetResources();
+                    ctx.zen_mode = false;
+                    ctx.output_dir_confirmed_for_scene = session.params().dataset.output_path_explicit;
+                    ctx.clearResumeCheckpoint(false);
+                    ctx.has_unexported_result = false;
+                    ctx.last_vram_poll_sec = -10.0;
+                    if (!load_done.is_dataset)
+                        ctx.main_tab = 0;
+                    ctx.banner_error.clear();
+                    ctx.showToast(
+                        std::format("已加载{}: {}", load_done.is_dataset ? "数据集" : "模型", session.sourceTitle()),
+                        ImGui::GetTime(),
+                        ToastLevel::Info);
+                } else {
+                    ctx.clearViewportStateOnSceneReset();
+                    if (!load_done.error.empty())
+                        ctx.banner_error = load_done.error;
+                }
+            }
+
+            ctx.stats = session.stats();
+            ctx.export_status = session.exportStatus();
+            ctx.loading_status = session.loadingStatus();
+
+            const double now_sec = ImGui::GetTime();
+            if (const auto run_done = session.consume_run_completion(); run_done.completed) {
+                if (run_done.final_iteration > 0 && run_done.exported_files.empty()) {
+                    ctx.has_unexported_result = true;
+                }
+                std::string msg;
+                ToastLevel lvl = run_done.warnings.empty() ? ToastLevel::Success : ToastLevel::Warning;
+                if (run_done.succeeded) {
+                    msg = std::format("训练完成 (Iter {})", run_done.final_iteration);
+                    if (!run_done.exported_files.empty()) {
+                        msg += std::format(" · 已自动导出 {} 个模型文件", run_done.exported_files.size());
+                    } else if (!run_done.checkpoint_path.empty()) {
+                        msg += " · 已保存检查点与报告";
+                    }
+                } else if (run_done.stopped) {
+                    msg = std::format("训练已停止 (Iter {})", run_done.final_iteration);
+                    if (!run_done.checkpoint_path.empty()) {
+                        msg += " · 已自动保存检查点";
+                    }
+                    lvl = run_done.warnings.empty() ? ToastLevel::Info : ToastLevel::Warning;
+                } else {
+                    msg = "训练失败: " + (run_done.error.empty() ? std::string("未知错误") : run_done.error);
+                    lvl = ToastLevel::Error;
+                }
+                if (!run_done.warnings.empty()) {
+                    msg += std::format("（{} 项落盘警告，详见日志）", run_done.warnings.size());
+                }
+                ctx.showToast(msg, now_sec, lvl, run_done.output_dir);
+            }
+            if (const auto eval_done = session.consume_manual_eval_completion(); eval_done.completed) {
+                if (eval_done.cancelled) {
+                    ctx.showToast(
+                        std::format("已取消手动评估（用时 {:.1f}s）", eval_done.elapsed_sec),
+                        now_sec, ToastLevel::Info);
+                } else if (eval_done.success && eval_done.summary.has_value()) {
+                    const auto& ev = *eval_done.summary;
+                    ctx.showToast(
+                        std::format("手动评估完成 (PSNR {:.2f} dB · SSIM {:.4f} · {:.1f}s)",
+                                    ev.psnr, ev.ssim, eval_done.elapsed_sec),
+                        now_sec, ToastLevel::Success, session.active_output_dir());
+                } else {
+                    ctx.showToast(
+                        "手动评估失败: " + (eval_done.error.empty() ? std::string("未知错误") : eval_done.error),
+                        now_sec, ToastLevel::Error);
+                }
+            }
+            if (ctx.prev_export_active && !ctx.export_status.active && !ctx.export_status.last_message.empty()) {
+                if (!ctx.export_status.last_error) {
+                    ctx.has_unexported_result = false;
+                }
+                ctx.showToast(
+                    ctx.export_status.last_message,
+                    now_sec,
+                    ctx.export_status.last_error ? ToastLevel::Error : ToastLevel::Success);
+            }
+            ctx.prev_export_active = ctx.export_status.active;
+
+            if (now_sec - ctx.last_vram_poll_sec >= 0.5) {
+                size_t free_b = 0, total_b = 0;
+                const bool cuda_ok = (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && total_b > 0);
+                if (cuda_ok) {
+                    constexpr double kInvGiB = 1.0 / (1024.0 * 1024.0 * 1024.0);
+                    ctx.vram_total_gb = static_cast<double>(total_b) * kInvGiB;
+                    ctx.vram_used_gb = static_cast<double>(total_b - free_b) * kInvGiB;
+                }
+
+                const auto dxgi_vram = host.queryProcessVram();
+                ctx.perf_snapshot = session.perf_snapshot();
+
+                const ViewerGpuMemory vmem = renderer.gpuMemoryBreakdown();
+                const size_t compare_bytes = compare_panel.gpuMemoryBytes();
+                const size_t vp_tex_bytes = viewport_tex.cudaStagingBytes() + viewport_tex.d3dTextureBytes();
+                const size_t viewer_bytes = vmem.point_cloud_bytes + compare_bytes + vp_tex_bytes;
+
+                telemetry::VramBreakdownInput vin{};
+                vin.device_total_bytes = cuda_ok ? total_b : ctx.perf_snapshot.cuda_total_bytes;
+                vin.device_used_bytes = (cuda_ok && total_b >= free_b)
+                                            ? (total_b - free_b)
+                                            : (ctx.perf_snapshot.cuda_total_bytes > ctx.perf_snapshot.cuda_free_bytes
+                                                   ? (ctx.perf_snapshot.cuda_total_bytes - ctx.perf_snapshot.cuda_free_bytes)
+                                                   : 0u);
+                vin.dxgi_valid = dxgi_vram.valid || ctx.perf_snapshot.dxgi_valid;
+                vin.process_used_bytes = dxgi_vram.valid
+                                             ? static_cast<size_t>(dxgi_vram.current_usage_bytes)
+                                             : ctx.perf_snapshot.dxgi_used_bytes;
+                vin.process_budget_bytes = dxgi_vram.valid
+                                               ? static_cast<size_t>(dxgi_vram.budget_bytes)
+                                               : ctx.perf_snapshot.dxgi_budget_bytes;
+
+                if (session.hasTrainer()) {
+                    vin.model_bytes = ctx.perf_snapshot.model_bytes;
+                    vin.optimizer_bytes = ctx.perf_snapshot.optimizer_bytes;
+                    vin.arena_mapped_bytes = ctx.perf_snapshot.arena_bytes;
+                    vin.arena_peak_bytes = ctx.perf_snapshot.arena_peak_bytes;
+                    vin.prefetcher_viewer_bytes = ctx.perf_snapshot.prefetcher_gpu_bytes + viewer_bytes;
+                    vin.splat_count = static_cast<int64_t>(ctx.perf_snapshot.splat_count);
+                    vin.is_training_model = true;
+                } else {
+                    size_t standalone_model_bytes = 0;
+                    int64_t standalone_splat_count = 0;
+                    if (const auto* sm = session.standaloneSplatPtr()) {
+                        const auto tb = [](const geosun::splat::core::Tensor& t) noexcept -> size_t {
+                            return (t.is_valid() && t.device() == geosun::splat::core::Device::CUDA) ? t.bytes() : 0u;
+                        };
+                        standalone_model_bytes =
+                            tb(sm->means_raw()) + tb(sm->sh0_raw()) + tb(sm->shN_raw()) +
+                            tb(sm->shN_value_bounds()) + tb(sm->scaling_raw()) +
+                            tb(sm->rotation_raw()) + tb(sm->opacity_raw()) +
+                            tb(sm->sb_params_raw()) + tb(sm->deleted());
+                        standalone_splat_count = static_cast<int64_t>(sm->size());
+                    }
+                    vin.model_bytes = standalone_model_bytes;
+                    vin.prefetcher_viewer_bytes = viewer_bytes;
+                    vin.splat_count = standalone_splat_count;
+                    vin.is_training_model = false;
+                }
+                ctx.vram_breakdown = telemetry::computeVramBreakdown(vin);
+                ctx.last_vram_poll_sec = now_sec;
+            }
+
+            const std::string src_title = session.sourceTitle();
+            std::string desired_title = src_title.empty() ? "Geosun Splat" : (src_title + " - Geosun Splat");
+            if ((ctx.stats.state == app::SessionState::Training ||
+                 ctx.stats.state == app::SessionState::Paused) &&
+                ctx.stats.total_iterations > 0) {
+                const int pct = std::clamp(
+                    static_cast<int>((static_cast<long long>(ctx.stats.iteration) * 100LL) /
+                                     static_cast<long long>(ctx.stats.total_iterations)),
+                    0, 100);
+                desired_title = std::format("[{}%] {}", pct, desired_title);
+            }
+            if (desired_title != ctx.last_window_title) {
+                host.setTitle(geosun::splat::core::utf8_to_wstring(desired_title));
+                ctx.last_window_title = desired_title;
+            }
+
+            update_unread_logs(ctx);
+            theme::beginFrame(dt);
+
+            const ImGuiIO& cur_io = ImGui::GetIO();
+            const bool any_popup = ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId);
+            const bool shortcuts_open = ImGui::IsPopupOpen("快捷键速查##ShortcutsModal");
+            if (!cur_io.WantTextInput && (!any_popup || shortcuts_open)) {
+                if ((!cur_io.KeyCtrl && !cur_io.KeyAlt && !cur_io.KeySuper && ImGui::IsKeyPressed(ImGuiKey_F1)) ||
+                    (!cur_io.KeyCtrl && !cur_io.KeyAlt && !cur_io.KeySuper && cur_io.KeyShift && ImGui::IsKeyPressed(ImGuiKey_Slash))) {
+                    ctx.show_shortcuts_modal = true;
+                }
+            }
+            if (!cur_io.WantTextInput && !any_popup) {
+                if (cur_io.KeyCtrl && !cur_io.KeyAlt && !cur_io.KeyShift && ImGui::IsKeyPressed(ImGuiKey_K))
+                    ctx.show_command_palette = true;
+                if (cur_io.KeyCtrl && !cur_io.KeyAlt && !cur_io.KeyShift && ImGui::IsKeyPressed(ImGuiKey_E) &&
+                    ctx.isDatasetScene()) {
+                    ctx.lab_mode = !ctx.lab_mode;
+                    ctx.zen_mode = false;
+                    ctx.bottom_dock_open = ctx.lab_mode;
+                    if (ctx.lab_mode)
+                        ctx.inspector_open = true;
+                }
+                if (cur_io.KeyCtrl && !cur_io.KeyAlt && !cur_io.KeyShift && ImGui::IsKeyPressed(ImGuiKey_B) &&
+                    ctx.hasLoadedScene() && !ctx.zen_mode) {
+                    ctx.inspector_open = !ctx.inspector_open;
+                }
+                if (cur_io.KeyCtrl && !cur_io.KeyAlt && !cur_io.KeyShift && ImGui::IsKeyPressed(ImGuiKey_F) &&
+                    ctx.isDatasetScene()) {
+                    ctx.lab_mode = true;
+                    ctx.zen_mode = false;
+                    ctx.inspector_open = true;
+                    params_panel.requestSearchFocus();
+                }
+                if (cur_io.KeyCtrl && !cur_io.KeyAlt && !cur_io.KeySuper) {
+                    if (ImGui::IsKeyPressed(ImGuiKey_Equal) || ImGui::IsKeyPressed(ImGuiKey_KeypadAdd))
+                        ctx.stepUiScale(1);
+                    else if (ImGui::IsKeyPressed(ImGuiKey_Minus) || ImGui::IsKeyPressed(ImGuiKey_KeypadSubtract))
+                        ctx.stepUiScale(-1);
+                    else if (ImGui::IsKeyPressed(ImGuiKey_0) || ImGui::IsKeyPressed(ImGuiKey_Keypad0))
+                        ctx.resetUiScale();
+                }
+
+                const bool no_mods = !cur_io.KeyCtrl && !cur_io.KeyAlt && !cur_io.KeySuper;
+                const bool no_mods_or_shift = no_mods && !cur_io.KeyShift;
+                if (no_mods && !ImGui::IsAnyItemActive()) {
+                    if (no_mods_or_shift && ImGui::IsKeyPressed(ImGuiKey_Z) &&
+                        ctx.session.hasRenderableContent() && !ctx.loading_status.active) {
+                        ctx.zen_mode = !ctx.zen_mode;
+                        if (ctx.zen_mode)
+                            ctx.main_tab = 0;
+                    }
+                    if (no_mods_or_shift && ImGui::IsKeyPressed(ImGuiKey_Escape) && ctx.zen_mode)
+                        ctx.zen_mode = false;
+                    if (no_mods_or_shift && ImGui::IsKeyPressed(ImGuiKey_GraveAccent)) {
+                        if (ctx.bottom_dock_open && ctx.bottom_dock_tab == 2) {
+                            ctx.bottom_dock_open = false;
+                        } else {
+                            ctx.bottom_dock_open = true;
+                            ctx.zen_mode = false;
+                            ctx.bottom_dock_tab = 2;
+                        }
+                    }
+                    if (no_mods_or_shift && !ctx.zen_mode && ImGui::IsKeyPressed(ImGuiKey_Tab) &&
+                        !viewport_bridge.cameras().empty()) {
+                        ctx.main_tab = (ctx.main_tab == 0) ? 1 : 0;
+                    }
+                    if (no_mods_or_shift && ImGui::IsKeyPressed(ImGuiKey_Space) &&
+                        !ctx.loading_status.active && ctx.isDatasetScene() && !session.is_evaluating()) {
+                        if (ctx.stats.state == app::SessionState::Training) {
+                            session.pauseTraining();
+                        } else if (ctx.stats.state == app::SessionState::Paused) {
+                            if (!ctx.export_status.active)
+                                session.pauseTraining();
+                        } else if (!ctx.export_status.active) {
+                            ctx.startTraining();
+                        }
+                    }
+                    if (no_mods_or_shift && ctx.main_tab == 0 && !ctx.loading_status.active) {
+                        if (ImGui::IsKeyPressed(ImGuiKey_1)) {
+                            render_settings.display_mode = DisplayMode::RGB;
+                            nav.markDirty();
+                        }
+                        if (ImGui::IsKeyPressed(ImGuiKey_2)) {
+                            render_settings.display_mode = DisplayMode::Depth;
+                            nav.markDirty();
+                        }
+                        if (ImGui::IsKeyPressed(ImGuiKey_3)) {
+                            render_settings.display_mode = DisplayMode::Normal;
+                            nav.markDirty();
+                        }
+                        if (ImGui::IsKeyPressed(ImGuiKey_4)) {
+                            render_settings.display_mode = DisplayMode::Alpha;
+                            nav.markDirty();
+                        }
+                        if (ImGui::IsKeyPressed(ImGuiKey_5)) {
+                            render_settings.display_mode = DisplayMode::PointCloud;
+                            nav.markDirty();
+                        }
+                        if (ImGui::IsKeyPressed(ImGuiKey_6)) {
+                            render_settings.display_mode = DisplayMode::Rings;
+                            nav.markDirty();
+                        }
+                    }
+                }
+            }
+
+            if (ctx.main_tab == 1 && ctx.prev_main_tab != 1 && nav.lockedCameraIndex() >= 0) {
+                compare_panel.syncCameraIndex(nav.lockedCameraIndex());
+            }
+            ctx.prev_main_tab = ctx.main_tab;
+
+            if (ctx.stats.state != ctx.prev_session_state) {
+                if (ctx.stats.state == app::SessionState::Paused ||
+                    ctx.stats.state == app::SessionState::Completed ||
+                    ctx.stats.state == app::SessionState::Stopped) {
+                    nav.markDirty();
+                    compare_panel.markDirty();
+                }
+                ctx.prev_session_state = ctx.stats.state;
+            }
+
+            const ImGuiViewport* vp = ImGui::GetMainViewport();
+            const float dpi = ctx.dpi_scale;
+            const float top_bar_h = ctx.zen_mode ? 0.0f : std::max(46.0f * dpi, ImGui::GetFrameHeight() + 14.0f * dpi);
+            const float status_bar_h = ctx.zen_mode ? 0.0f : std::max(30.0f * dpi, ImGui::GetTextLineHeight() + 12.0f * dpi);
+
+            const bool has_scene = ctx.hasLoadedScene();
+            const bool is_ds = ctx.isDatasetScene();
+            const bool effective_lab = is_ds && ctx.lab_mode;
+            const bool want_left = has_scene && effective_lab && !ctx.zen_mode;
+            const bool want_right = has_scene && ctx.inspector_open && !ctx.zen_mode;
+            const bool want_bottom = !ctx.zen_mode && ctx.bottom_dock_open &&
+                                     (is_ds || ctx.bottom_dock_tab == 2 || (has_scene && ctx.bottom_dock_tab == 1));
+
+            auto snap_anim = [](float v) {
+                if (v < 0.002f)
+                    return 0.0f;
+                if (v > 0.998f)
+                    return 1.0f;
+                return v;
+            };
+            ctx.left_anim = snap_anim(theme::smoothDamp(ctx.left_anim, want_left ? 1.0f : 0.0f, 16.0f, dt));
+            ctx.right_anim = snap_anim(theme::smoothDamp(ctx.right_anim, want_right ? 1.0f : 0.0f, 16.0f, dt));
+            ctx.bottom_anim = snap_anim(theme::smoothDamp(ctx.bottom_anim, want_bottom ? 1.0f : 0.0f, 16.0f, dt));
+
+            const float max_left_w = std::max(160.0f * dpi, std::min(380.0f * dpi, vp->Size.x * 0.28f));
+            const float min_left_w = std::min(220.0f * dpi, max_left_w);
+            const float target_left_w = std::clamp(ctx.left_outliner_width * dpi, min_left_w, max_left_w);
+            const float right_base_w = effective_lab ? ctx.lab_inspector_width : ctx.studio_inspector_width;
+            const float max_right_w = std::max(200.0f * dpi, std::min(560.0f * dpi, vp->Size.x * 0.44f));
+            const float min_right_w = std::min(290.0f * dpi, max_right_w);
+            const float target_right_w = std::clamp(right_base_w * dpi, min_right_w, max_right_w);
+            const float max_dock_h = std::max(160.0f * dpi, (vp->Size.y - top_bar_h - status_bar_h) * 0.45f);
+            const float target_bottom_h = std::clamp(ctx.bottom_dock_height * dpi, 160.0f * dpi, max_dock_h);
+
+            const float cur_left_w = target_left_w * ctx.left_anim;
+            const float cur_right_w = target_right_w * ctx.right_anim;
+            const float cur_bottom_h = target_bottom_h * ctx.bottom_anim;
+
+            const float body_y = vp->Pos.y + top_bar_h;
+            const float body_h = std::max(120.0f, vp->Size.y - top_bar_h - status_bar_h - cur_bottom_h);
+            const float dock_y = body_y + body_h;
+            const float status_bar_y = vp->Pos.y + vp->Size.y - status_bar_h;
+            const float center_x = vp->Pos.x + cur_left_w;
+            const float center_w = std::max(120.0f, vp->Size.x - cur_left_w - cur_right_w);
+
+            draw_title_bar(ctx, top_bar_h, cur_left_w, cur_right_w);
+            if (cur_left_w >= 4.0f)
+                draw_outliner_panel(ctx, body_y, body_h, cur_left_w, target_left_w);
+            draw_center_stage(ctx, center_x, body_y, center_w, body_h);
+            if (cur_right_w >= 4.0f)
+                draw_sidebar_panel(ctx, body_y, body_h, cur_right_w, target_right_w);
+            if (cur_bottom_h >= 4.0f)
+                draw_telemetry_dock(ctx, dock_y, cur_bottom_h, target_bottom_h);
+            if (!ctx.zen_mode)
+                draw_status_bar(ctx, status_bar_y, status_bar_h);
+            draw_toast_overlay(ctx, center_x + center_w, body_y + body_h);
+            draw_export_modal(ctx);
+            draw_start_train_modal(ctx);
+            draw_confirm_modals(ctx);
+            draw_shortcuts_modal(ctx);
+            draw_command_palette(ctx);
+        });
+
+        host.windowRestoredSize(ctx.ui_state.win_width, ctx.ui_state.win_height);
+        ctx.ui_state.win_maximized = host.isMaximized();
+        ctx.ui_state.left_outliner_width = ctx.left_outliner_width;
+        ctx.ui_state.studio_inspector_width = ctx.studio_inspector_width;
+        ctx.ui_state.lab_inspector_width = ctx.lab_inspector_width;
+        ctx.ui_state.bottom_dock_height = ctx.bottom_dock_height;
+        ctx.ui_state.bottom_dock_tab = ctx.bottom_dock_tab;
+        ctx.ui_state.bottom_dock_open = ctx.bottom_dock_open;
+        ctx.ui_state.lab_mode = ctx.lab_mode;
+        ctx.ui_state.inspector_open = ctx.inspector_open;
+        ctx.ui_state.lab_param_page = ctx.lab_param_page;
+        ctx.ui_state.ui_scale_multiplier = ctx.ui_scale_multiplier;
+        ctx.ui_state.run_defaults.eval_mode = ctx.run_options.eval_mode;
+        ctx.ui_state.run_defaults.eval_interval = ctx.run_options.eval_interval;
+        ctx.ui_state.run_defaults.save_log = ctx.run_options.save_log;
+        ctx.ui_state.run_defaults.save_config = ctx.run_options.save_config;
+        ctx.ui_state.run_defaults.save_eval_summary = ctx.run_options.save_eval_summary;
+        ctx.ui_state.run_defaults.save_checkpoint = ctx.run_options.save_checkpoint;
+        ctx.ui_state.run_defaults.checkpoint_every = ctx.run_options.checkpoint_every;
+        ctx.ui_state.run_defaults.auto_export_sog = ctx.run_options.auto_export_sog;
+        ctx.ui_state.run_defaults.auto_export_ply = ctx.run_options.auto_export_ply;
+        ctx.ui_state.run_defaults.export_background_variants = ctx.run_options.export_background_variants;
+        ctx.ui_state.show_frustums = render_settings.show_frustums;
+        ctx.ui_state.show_cropbox = render_settings.show_cropbox;
+        ctx.ui_state.show_gizmo = ctx.show_gizmo;
+        ctx.ui_state.show_hud = ctx.show_hud;
+        saveUiState(ctx.ui_state);
+
+        session.shutdown();
+        viewport_tex.reset();
+        compare_panel.resetResources();
+        renderer.shutdown();
+        host.shutdown();
+        return 0;
     }
 
 } // namespace geosun::splat::gui

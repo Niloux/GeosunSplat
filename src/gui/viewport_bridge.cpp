@@ -26,6 +26,49 @@ namespace geosun::splat::gui {
             const int64_t n = splat.size();
             const int64_t step = std::max<int64_t>(1, n / 4096);
 
+            geosun::splat::core::Tensor cpu_opac;
+            const float* opac_ptr = nullptr;
+            if (splat.opacity_raw().is_valid() && splat.opacity_raw().numel() >= static_cast<size_t>(n)) {
+                cpu_opac = splat.opacity_raw().to(geosun::splat::core::Device::CPU).contiguous();
+                opac_ptr = cpu_opac.ptr<float>();
+            }
+            geosun::splat::core::Tensor cpu_del;
+            const bool* del_ptr = nullptr;
+            if (splat.deleted_mask_matches_size() && splat.deleted().is_valid()) {
+                cpu_del = splat.deleted().to(geosun::splat::core::Device::CPU).contiguous();
+                del_ptr = cpu_del.ptr<bool>();
+            }
+
+            auto collect_samples = [&](bool filter_low_opacity,
+                                       std::vector<float>& xs,
+                                       std::vector<float>& ys,
+                                       std::vector<float>& zs,
+                                       glm::vec3& raw_min,
+                                       glm::vec3& raw_max) {
+                xs.clear();
+                ys.clear();
+                zs.clear();
+                raw_min = glm::vec3(1e30f);
+                raw_max = glm::vec3(-1e30f);
+                for (int64_t i = 0; i < n; i += step) {
+                    if (del_ptr && del_ptr[i])
+                        continue;
+                    if (filter_low_opacity && opac_ptr && opac_ptr[i] < -3.5f)
+                        continue;
+                    const float x = pts[i * 3 + 0];
+                    const float y = pts[i * 3 + 1];
+                    const float z = pts[i * 3 + 2];
+                    if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z))
+                        continue;
+                    xs.push_back(x);
+                    ys.push_back(y);
+                    zs.push_back(z);
+                    const glm::vec3 p(x, y, z);
+                    raw_min = glm::min(raw_min, p);
+                    raw_max = glm::max(raw_max, p);
+                }
+            };
+
             std::vector<float> xs;
             std::vector<float> ys;
             std::vector<float> zs;
@@ -36,26 +79,27 @@ namespace geosun::splat::gui {
 
             glm::vec3 raw_min(1e30f);
             glm::vec3 raw_max(-1e30f);
-            for (int64_t i = 0; i < n; i += step) {
-                const float x = pts[i * 3 + 0];
-                const float y = pts[i * 3 + 1];
-                const float z = pts[i * 3 + 2];
-                if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z))
-                    continue;
-                xs.push_back(x);
-                ys.push_back(y);
-                zs.push_back(z);
-                const glm::vec3 p(x, y, z);
-                raw_min = glm::min(raw_min, p);
-                raw_max = glm::max(raw_max, p);
+            collect_samples(true, xs, ys, zs, raw_min, raw_max);
+            if (xs.size() < 32 && opac_ptr) {
+                std::vector<float> fb_xs, fb_ys, fb_zs;
+                glm::vec3 fb_min(1e30f), fb_max(-1e30f);
+                collect_samples(false, fb_xs, fb_ys, fb_zs, fb_min, fb_max);
+                if (fb_xs.size() > xs.size()) {
+                    xs.swap(fb_xs);
+                    ys.swap(fb_ys);
+                    zs.swap(fb_zs);
+                    raw_min = fb_min;
+                    raw_max = fb_max;
+                }
             }
             if (xs.empty())
                 return;
 
             glm::vec3 min_pt = raw_min;
             glm::vec3 max_pt = raw_max;
-            if (xs.size() >= 20) {
-                const size_t lo_idx = xs.size() / 20;
+            if (xs.size() >= 25) {
+                // Outlier-resistant [p08, p92] auto-framing matching archive/v2-cleanroom.
+                const size_t lo_idx = (xs.size() * 2) / 25;
                 const size_t hi_idx = xs.size() - 1 - lo_idx;
                 auto pct = [&](std::vector<float>& v, const size_t k) {
                     std::nth_element(v.begin(), v.begin() + k, v.end());
@@ -128,18 +172,23 @@ namespace geosun::splat::gui {
         const geosun::splat::app::TrainingSession& session,
         NavCamera& nav,
         RenderSettings& settings) const {
+        if (!session.hasSplats() && session.hasPointCloud()) {
+            settings.display_mode = DisplayMode::PointCloud;
+        } else {
+            settings.display_mode = DisplayMode::RGB;
+        }
+        reframeContent(session, nav);
+    }
+
+    void ViewportBridge::reframeContent(
+        const geosun::splat::app::TrainingSession& session,
+        NavCamera& nav) const {
         if (!cameras_.empty()) {
             nav.setWorldUpFromCameras(cameras_);
         } else if (usesStandaloneWorldUp(session)) {
             nav.setWorldUp(standalone_world_up_);
         } else {
             nav.resetWorldUp();
-        }
-
-        if (!session.hasSplats() && session.hasPointCloud()) {
-            settings.display_mode = DisplayMode::PointCloud;
-        } else {
-            settings.display_mode = DisplayMode::RGB;
         }
 
         if (const auto* splat = session.standaloneSplatPtr(); splat != nullptr && splat->size() > 0) {

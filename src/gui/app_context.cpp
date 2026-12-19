@@ -1,19 +1,124 @@
-/* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
- *
- * SPDX-License-Identifier: GPL-3.0-or-later */
+/* Copyright (c) 2026 Geosun. All rights reserved. */
 
-#include "app_context.hpp"
+#include "gui/app_context.hpp"
+
+#include "app/run_artifacts.hpp"
+#include "core/path_utils.hpp"
+#include "gui/start_train_modal.hpp"
+
+#include <algorithm>
+#include <cctype>
+#include <cmath>
+#include <format>
 
 namespace geosun::splat::gui {
 
-    void GuiAppContext::openDataset(const std::filesystem::path& dir, const bool auto_load_config) {
+    namespace {
+        std::string lowerAsciiExt(const std::filesystem::path& p) {
+            std::string ext = geosun::splat::core::path_to_utf8(p.extension());
+            for (char& c : ext) {
+                c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            }
+            return ext;
+        }
+
+        bool isSupportedStandaloneFile(const std::filesystem::path& p) {
+            const std::string ext = lowerAsciiExt(p);
+            return ext == ".ply" || ext == ".sog" || ext == ".resume";
+        }
+    } // namespace
+
+    bool GuiAppContext::needsReplaceConfirm() const noexcept {
+        return has_unexported_result && !session.isLoading() &&
+               !session.isTraining() && !session.isExporting() && !session.is_evaluating();
+    }
+
+    void GuiAppContext::queueReplaceAction(PendingSceneAction action) {
+        pending_scene_action = std::move(action);
+        pending_scene_action.active = true;
+        show_replace_confirm_modal = true;
+    }
+
+    void GuiAppContext::executePendingSceneAction() {
+        if (!pending_scene_action.active)
+            return;
+        PendingSceneAction act = std::move(pending_scene_action);
+        pending_scene_action = {};
+        if (!act.config_path.empty()) {
+            openConfig(act.config_path);
+        }
+        if (!act.dataset_path.empty()) {
+            openDataset(act.dataset_path, act.auto_load_config, true);
+        } else if (!act.file_path.empty()) {
+            openFile(act.file_path, true);
+        }
+    }
+
+    void GuiAppContext::invalidatePlotCache() {
+        telemetry = {};
+        telemetry_last_refresh_sec = -10.0;
+        plot_iters.clear();
+        plot_loss_raw.clear();
+        plot_loss_ema.clear();
+        plot_reg_iters.clear();
+        plot_reg_scale_ema.clear();
+        plot_reg_opacity_ema.clear();
+        plot_reg_tv_ema.clear();
+        plot_reg_ppisp_ema.clear();
+        splat_hist_iters.clear();
+        splat_hist_millions.clear();
+        last_splat_hist_iter = -1;
+    }
+
+    void GuiAppContext::clearViewportStateOnSceneReset() {
+        viewport_bridge.clearCameras();
+        viewport_tex.reset();
+        compare_panel.resetResources();
+        renderer.invalidatePointCloudCache();
+        params_panel.clearSearchAndDiff();
+        nav.clearLockedCamera();
+        last_render_w = 0;
+        last_render_h = 0;
+        last_render_ms = 0.0;
+        last_viewer_gpu_ms = 0.0;
+        last_full_render_ms = 0.0;
+        interact_render_ema_ms = 0.0;
+        last_viewport_err_sec = -10.0;
+        invalidatePlotCache();
+        nav_render_pending = false;
+        training_render_pending = false;
+        main_tab = 0;
+        zen_mode = false;
+        has_unexported_result = false;
+        output_dir_confirmed_for_scene = false;
+        run_options.output_dir.clear();
+        resume_ckpt_path.clear();
+        resume_ckpt_info.reset();
+        pre_resume_params_backup.reset();
+    }
+
+    void GuiAppContext::syncCameraSplitFromParams() {
+        viewport_bridge.syncFromSession(session);
+        compare_panel.markDirty();
+    }
+
+    void GuiAppContext::openDataset(const std::filesystem::path& dir, bool auto_load_config, bool skip_confirm) {
         if (dir.empty())
             return;
+        if (!skip_confirm && needsReplaceConfirm()) {
+            queueReplaceAction(PendingSceneAction{
+                .active = true,
+                .dataset_path = dir,
+                .auto_load_config = auto_load_config,
+            });
+            return;
+        }
         std::string err;
         if (!session.startLoadDatasetAsync(dir, err, auto_load_config)) {
             banner_error = err;
         } else {
             banner_error.clear();
+            clearViewportStateOnSceneReset();
             viewport_bridge.syncRenderSettingsFromParams(session.params(), render_settings);
         }
     }
@@ -21,42 +126,177 @@ namespace geosun::splat::gui {
     void GuiAppContext::openConfig(const std::filesystem::path& file) {
         if (file.empty())
             return;
+        if (session.isTraining() || session.isLoading() || session.is_evaluating()) {
+            banner_error = "请先停止训练、取消评估或等待加载完成后再加载配置文件";
+            return;
+        }
         std::string err;
         if (session.loadConfigJson(file, err)) {
             banner_error.clear();
             viewport_bridge.syncRenderSettingsFromParams(session.params(), render_settings);
+            syncCameraSplitFromParams();
             nav.markDirty();
+            showToast("已加载配置: " + geosun::splat::core::path_to_utf8(file.filename()),
+                      ImGui::GetTime(), ToastLevel::Info);
         } else {
             banner_error = err;
         }
     }
 
-    void GuiAppContext::openFile(const std::filesystem::path& file) {
+    void GuiAppContext::openFile(const std::filesystem::path& file, bool skip_confirm) {
         if (file.empty())
             return;
+        if (!isSupportedStandaloneFile(file)) {
+            banner_error = "不支持的文件格式（仅支持 .ply / .sog / .resume）";
+            return;
+        }
+        if (!skip_confirm && needsReplaceConfirm()) {
+            queueReplaceAction(PendingSceneAction{
+                .active = true,
+                .file_path = file,
+            });
+            return;
+        }
         std::string err;
         if (!session.startLoadStandaloneFileAsync(file, err)) {
             banner_error = err;
         } else {
             banner_error.clear();
+            clearViewportStateOnSceneReset();
         }
     }
 
-    bool GuiAppContext::startTraining() {
-        std::string err;
-        if (!session.startTraining(err)) {
-            banner_error = err;
+    bool GuiAppContext::setResumeCheckpoint(
+        const std::filesystem::path& ckpt_path, std::string& error_out) {
+        if (ckpt_path.empty()) {
+            error_out = "检查点路径为空";
             return false;
         }
+        const auto peek = app::RunArtifacts::peek_run_checkpoint(ckpt_path);
+        if (!peek.valid) {
+            error_out = peek.error.empty() ? "无法读取 LFKP .resume 检查点" : peek.error;
+            return false;
+        }
+        const auto before_params = session.params();
+        if (auto ckpt_params = geosun::splat::core::load_checkpoint_params(peek.path); ckpt_params) {
+            // Preserve currently loaded dataset path when resuming across directories.
+            const auto saved_data = session.params().dataset.data_path;
+            session.params() = std::move(*ckpt_params);
+            if (!saved_data.empty()) {
+                session.params().dataset.data_path = saved_data;
+            }
+        }
+        if (!pre_resume_params_backup.has_value()) {
+            pre_resume_params_backup = before_params;
+        }
+        resume_ckpt_path = peek.path;
+        resume_ckpt_info = peek;
+        viewport_bridge.syncRenderSettingsFromParams(session.params(), render_settings);
+        syncCameraSplitFromParams();
+        nav.markDirty();
+        return true;
+    }
+
+    void GuiAppContext::clearResumeCheckpoint(bool restore_prior_params) {
+        if (restore_prior_params && pre_resume_params_backup.has_value()) {
+            session.params() = *pre_resume_params_backup;
+            viewport_bridge.syncRenderSettingsFromParams(session.params(), render_settings);
+            syncCameraSplitFromParams();
+            nav.markDirty();
+        }
+        resume_ckpt_path.clear();
+        resume_ckpt_info.reset();
+        pre_resume_params_backup.reset();
+    }
+
+    bool GuiAppContext::requestStartTraining() {
+        if (session.isLoading() || session.isTraining() || session.isExporting() || session.is_evaluating()) {
+            return false;
+        }
+        if (!isDatasetScene()) {
+            banner_error = "请先打开数据集后再开始训练";
+            return false;
+        }
+        const std::filesystem::path target_dir = currentOutputDir();
+        const auto insp = app::RunArtifacts::inspect_output_dir(target_dir);
+        bool resume_valid = true;
+        if (!resume_ckpt_path.empty()) {
+            if (!resume_ckpt_info.has_value() || !resume_ckpt_info->valid ||
+                static_cast<int>(session.params().optimization.iterations) <= resume_ckpt_info->iteration) {
+                resume_valid = false;
+            }
+        }
+        if (output_dir_confirmed_for_scene && !target_dir.empty() && !insp.has_any_artifacts && resume_valid) {
+            app::RunOptions opts = run_options;
+            opts.output_dir = target_dir;
+            opts.resume_checkpoint = resume_ckpt_path;
+            std::string err;
+            if (!launchTraining(opts, resume_ckpt_path, false, err)) {
+                banner_error = err;
+                return false;
+            }
+            return true;
+        }
+        open_start_train_modal(*this, false, resume_ckpt_path);
+        return false;
+    }
+
+    bool GuiAppContext::launchTraining(
+        const app::RunOptions& opts,
+        const std::filesystem::path& resume_ckpt,
+        const bool clean_existing,
+        std::string& error_out) {
+        if (clean_existing && !opts.output_dir.empty()) {
+            if (auto clean_res = app::RunArtifacts::clean_run_artifacts_for_overwrite(
+                    opts.output_dir, opts.output_stem, resume_ckpt);
+                !clean_res) {
+                error_out = clean_res.error();
+                banner_error = error_out;
+                return false;
+            }
+        }
+
+        run_options = opts;
+        session.params().dataset.output_path = opts.output_dir;
+        session.params().dataset.output_path_explicit = !opts.output_dir.empty();
+        session.params().dataset.output_name = opts.output_stem;
+        session.set_eval_policy(opts.eval_mode, opts.eval_interval);
+
+        bool ok = false;
+        if (!resume_ckpt.empty()) {
+            ok = session.resume_run(resume_ckpt, opts, error_out);
+        } else {
+            ok = session.start_run(opts, error_out);
+        }
+        if (!ok) {
+            banner_error = error_out;
+            return false;
+        }
+
         banner_error.clear();
+        output_dir_confirmed_for_scene = true;
+        has_unexported_result = false;
+        resume_ckpt_path.clear();
+        resume_ckpt_info.reset();
+        pre_resume_params_backup.reset();
         viewport_bridge.syncFromSession(session);
         viewport_bridge.syncRenderSettingsFromParams(session.params(), render_settings);
         compare_panel.resetResources();
+        last_render_ms = 0.0;
+        last_viewer_gpu_ms = 0.0;
+        last_full_render_ms = 0.0;
+        interact_render_ema_ms = 0.0;
+        last_viewport_err_sec = -10.0;
+        invalidatePlotCache();
         if (render_settings.display_mode == DisplayMode::PointCloud) {
             render_settings.display_mode = DisplayMode::RGB;
         }
         nav.markDirty();
         return true;
+    }
+
+    bool GuiAppContext::startTraining() {
+        return requestStartTraining();
     }
 
     bool GuiAppContext::resetTraining() {
@@ -66,20 +306,85 @@ namespace geosun::splat::gui {
             return false;
         }
         banner_error.clear();
+        has_unexported_result = false;
+        resume_ckpt_path.clear();
+        resume_ckpt_info.reset();
+        pre_resume_params_backup.reset();
         viewport_bridge.syncFromSession(session);
         viewport_bridge.syncRenderSettingsFromParams(session.params(), render_settings);
         compare_panel.resetResources();
+        last_render_ms = 0.0;
+        last_viewer_gpu_ms = 0.0;
+        last_full_render_ms = 0.0;
+        interact_render_ema_ms = 0.0;
+        last_viewport_err_sec = -10.0;
+        invalidatePlotCache();
         if (!session.params().dataset.data_path.empty()) {
             viewport_bridge.frameLoadedContent(session, nav, render_settings);
         }
-        compare_panel.resetResources();
         return true;
     }
 
-    void GuiAppContext::showToast(const std::string& message, const double now_sec, const ToastLevel level) {
-        export_toast = message;
-        toast_level = level;
-        export_toast_expire_sec = now_sec + 6.0;
+    void GuiAppContext::setUiScale(float multiplier) {
+        const float clamped = std::clamp(multiplier, kUiScalePresets.front(), kUiScalePresets.back());
+        if (std::abs(clamped - ui_scale_multiplier) < 1e-3f)
+            return;
+        ui_scale_multiplier = clamped;
+        const int pct = static_cast<int>(std::lround(ui_scale_multiplier * 100.0f));
+        showToast(std::format("界面缩放已切换至 {}%", pct), ImGui::GetTime(), ToastLevel::Info);
+    }
+
+    void GuiAppContext::stepUiScale(int delta) {
+        int nearest = 0;
+        float best_dist = 1e9f;
+        for (int i = 0; i < static_cast<int>(kUiScalePresets.size()); ++i) {
+            const float d = std::abs(kUiScalePresets[static_cast<size_t>(i)] - ui_scale_multiplier);
+            if (d < best_dist) {
+                best_dist = d;
+                nearest = i;
+            }
+        }
+        const int next = std::clamp(nearest + delta, 0, static_cast<int>(kUiScalePresets.size()) - 1);
+        setUiScale(kUiScalePresets[static_cast<size_t>(next)]);
+    }
+
+    void GuiAppContext::resetUiScale() {
+        setUiScale(1.0f);
+    }
+
+    void GuiAppContext::cycleUiScale() {
+        int nearest = 0;
+        float best_dist = 1e9f;
+        for (int i = 0; i < static_cast<int>(kUiScalePresets.size()); ++i) {
+            const float d = std::abs(kUiScalePresets[static_cast<size_t>(i)] - ui_scale_multiplier);
+            if (d < best_dist) {
+                best_dist = d;
+                nearest = i;
+            }
+        }
+        const int next = (nearest + 1) % static_cast<int>(kUiScalePresets.size());
+        setUiScale(kUiScalePresets[static_cast<size_t>(next)]);
+    }
+
+    void GuiAppContext::showToast(
+        const std::string& message,
+        double now_sec,
+        ToastLevel level,
+        const std::filesystem::path& action_dir) {
+        if (message.empty())
+            return;
+        const double duration = (level == ToastLevel::Error) ? 7.5 : (action_dir.empty() ? 4.5 : 6.5);
+        toasts.push_back(ToastItem{
+            .id = next_toast_id++,
+            .message = message,
+            .level = level,
+            .created_sec = now_sec,
+            .expire_sec = now_sec + duration,
+            .action_dir = action_dir,
+        });
+        if (toasts.size() > 4) {
+            toasts.erase(toasts.begin());
+        }
     }
 
 } // namespace geosun::splat::gui

@@ -174,8 +174,8 @@ namespace geosun::splat::gui {
 
         const ImVec2 center((rect_min.x + rect_max.x) * 0.5f, (rect_min.y + rect_max.y) * 0.48f);
         const float glow_r = std::min(w, h) * 0.62f;
-        addRadialGradientDisc(dl, center, glow_r, IM_COL32(76, 139, 245, 16), IM_COL32(76, 139, 245, 0), 56);
-        addRadialGradientDisc(dl, center, glow_r * 0.52f, IM_COL32(98, 155, 248, 10), IM_COL32(98, 155, 248, 0), 48);
+        addRadialGradientDisc(dl, center, glow_r, IM_COL32(43, 184, 200, 12), IM_COL32(43, 184, 200, 0), 56);
+        addRadialGradientDisc(dl, center, glow_r * 0.52f, IM_COL32(58, 198, 214, 7), IM_COL32(58, 198, 214, 0), 48);
 
         const float step = std::max(18.0f, 28.0f * dpi_scale);
         const float max_dist = std::max(1.0f, std::sqrt(w * w + h * h) * 0.55f);
@@ -296,7 +296,7 @@ namespace geosun::splat::gui {
         updateOrbitTargetFromLook();
     }
 
-    void NavCamera::resetHome() {
+    void NavCamera::resetHome(const std::optional<float> target_vfov) {
         gliding_ = true;
         zoom_damping_ = false;
         clearMomentum();
@@ -306,7 +306,9 @@ namespace geosun::splat::gui {
         glide_start_vfov_ = vfov_deg_;
         glide_end_pos_ = home_pos_;
         glide_end_rot_ = home_rot_;
-        glide_end_vfov_ = vfov_deg_;
+        glide_end_vfov_ = target_vfov.has_value()
+                              ? std::clamp(*target_vfov, 20.0f, 120.0f)
+                              : home_vfov_;
         if (glm::dot(glide_start_rot_, glide_end_rot_) < 0.0f)
             glide_end_rot_ = -glide_end_rot_;
         target_ = home_target_;
@@ -485,7 +487,40 @@ namespace geosun::splat::gui {
         return was;
     }
 
-    float NavCamera::renderScale(const float dt_seconds, const double last_full_render_ms) {
+    float NavCamera::renderScale(
+        const float dt_seconds,
+        const double last_full_render_ms,
+        const bool training_active,
+        const int64_t splat_count,
+        const float viewport_w,
+        const float viewport_h) {
+        if (training_active) {
+            float train_preview_scale =
+                (splat_count >= 2500000) ? 0.45f :
+                (splat_count >= 1000000) ? 0.55f : 0.65f;
+            if (viewport_w > 1.0f && viewport_h > 1.0f) {
+                const float pixel_budget =
+                    (splat_count >= 2500000) ? 320000.0f :
+                    (splat_count >= 1000000) ? 420000.0f : 560000.0f;
+                const float avail_px = viewport_w * viewport_h;
+                train_preview_scale = std::clamp(std::sqrt(pixel_budget / avail_px), 0.35f, 0.75f);
+            }
+            if (isInteracting()) {
+                idle_timer_ = 0.0f;
+                if (std::abs(current_scale_ - train_preview_scale) > 0.02f) {
+                    current_scale_ = train_preview_scale;
+                    dirty_ = true;
+                }
+                return current_scale_;
+            }
+            idle_timer_ += dt_seconds;
+            if (idle_timer_ >= 0.20f && current_scale_ < 1.0f) {
+                current_scale_ = 1.0f;
+                dirty_ = true;
+            }
+            return current_scale_;
+        }
+
         const bool fast_gpu = (last_full_render_ms <= 20.0);
         if (fast_gpu) {
             if (current_scale_ != 1.0f) {

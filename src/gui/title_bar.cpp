@@ -1,14 +1,12 @@
-/* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
- *
- * SPDX-License-Identifier: GPL-3.0-or-later */
+/* Copyright (c) 2026 Geosun. All rights reserved. */
 
-#include "title_bar.hpp"
-
-#include "export_modal.hpp"
-#include "gui_helpers.hpp"
-#include "theme.hpp"
+#include "gui/title_bar.hpp"
 
 #include "core/path_utils.hpp"
+#include "gui/app_context.hpp"
+#include "gui/export_modal.hpp"
+#include "gui/gui_helpers.hpp"
+#include "gui/theme.hpp"
 
 #include <imgui.h>
 
@@ -19,20 +17,30 @@
 
 namespace geosun::splat::gui {
 
-    void draw_title_bar(GuiAppContext& ctx, const float top_bar_h, const float cur_sidebar_w) {
+    void draw_title_bar(
+        GuiAppContext& ctx,
+        float top_bar_h,
+        float cur_left_w,
+        float cur_right_w) {
+        if (top_bar_h <= 2.0f) {
+            ctx.host.setTitleBarHitRegion(0, {}, false);
+            return;
+        }
+
         const ImGuiViewport* vp = ImGui::GetMainViewport();
         const ImGuiStyle& ui_style = ImGui::GetStyle();
-        const float dpi_scale = ctx.dpi_scale;
-        const float top_bar_pad_x = 12.0f * dpi_scale;
-        const float top_bar_pad_y = 6.0f * dpi_scale;
+        const float dpi = ctx.dpi_scale;
+        const float pad_x = 12.0f * dpi;
+        const float pad_y = 5.0f * dpi;
         const ImU32 hairline_col = theme::colors::u32(theme::colors::kBorderSubtle);
         const std::string src_title = ctx.session.sourceTitle();
+        const bool loaded = ctx.hasLoadedScene();
 
         ImGui::SetNextWindowPos(vp->Pos);
         ImGui::SetNextWindowSize(ImVec2(vp->Size.x, top_bar_h));
         ImGui::PushStyleColor(ImGuiCol_WindowBg, theme::colors::kBgSurface);
         ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
-        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(top_bar_pad_x, top_bar_pad_y));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(pad_x, pad_y));
         ImGui::Begin("##TopBar", nullptr,
                      ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
                          ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoScrollbar |
@@ -50,21 +58,15 @@ namespace geosun::splat::gui {
                 });
             };
 
-            const float bar_item_y = (top_bar_h - ImGui::GetFrameHeight()) * 0.5f;
-            const float win_btn_w = 44.0f * dpi_scale;
+            const float item_h = ImGui::GetFrameHeight();
+            const float bar_item_y = (top_bar_h - item_h) * 0.5f;
+            const float win_btn_w = 42.0f * dpi;
             const float win_ctrl_w = win_btn_w * 3.0f;
 
-            ImGui::SetCursorPos(ImVec2(top_bar_pad_x, bar_item_y));
-            if (theme::ghostIconButton("##ToggleSidebar", theme::IconType::SidebarLeft,
-                                       "展开/收起侧边栏 (Ctrl+B)", false)) {
-                ctx.sidebar_open = !ctx.sidebar_open;
-            }
-            recordTitlebarItem();
-
-            ImGui::SameLine(0.0f, 10.0f * dpi_scale);
+            // Brand logo + Wordmark
+            ImGui::SetCursorPos(ImVec2(pad_x, bar_item_y + (item_h - 18.0f * dpi) * 0.5f));
             {
-                const float logo_sz = 18.0f * dpi_scale;
-                ImGui::SetCursorPosY(bar_item_y + (ImGui::GetFrameHeight() - logo_sz) * 0.5f);
+                const float logo_sz = 18.0f * dpi;
                 const ImVec2 lp = ImGui::GetCursorScreenPos();
                 ImGui::Dummy(ImVec2(logo_sz, logo_sz));
                 theme::drawBrandLogo(
@@ -73,7 +75,7 @@ namespace geosun::splat::gui {
                     logo_sz);
             }
 
-            ImGui::SameLine(0.0f, 8.0f * dpi_scale);
+            ImGui::SameLine(0.0f, 8.0f * dpi);
             ImGui::SetCursorPosY(bar_item_y);
             if (ctx.fonts.ui_semibold)
                 ImGui::PushFont(ctx.fonts.ui_semibold, theme::kFontSizeBody);
@@ -81,49 +83,126 @@ namespace geosun::splat::gui {
             ImGui::TextUnformatted("Geosun Splat");
             if (ctx.fonts.ui_semibold)
                 ImGui::PopFont();
-            ImGui::SameLine(0.0f, 0.0f);
-            ImGui::SetCursorPosY(bar_item_y);
-            ImGui::AlignTextToFramePadding();
-            ImGui::TextColored(theme::colors::kTextMuted, "  /  ");
 
-            constexpr const char* kMainTabs[] = {"3D 视口", "图像对比"};
+            const bool is_ds = ctx.isDatasetScene();
             const bool has_cams = !ctx.viewport_bridge.cameras().empty();
-            const bool tab_enabled[2] = {true, has_cams};
-            const char* const tab_disabled_tips[2] = {nullptr, "请先打开包含相机的 COLMAP 数据集"};
-            const float toggle_w = theme::segmentedToggleWidth(kMainTabs, 2);
-            const float help_w = ImGui::GetFrameHeight();
-            const float right_group_w =
-                theme::ghostDropdownButtonWidth("打开") +
-                theme::ghostDropdownButtonWidth("导出") +
-                help_w +
-                ui_style.ItemSpacing.x * 2.0f;
-            const float right_actions_start_x = vp->Size.x - win_ctrl_w - 14.0f * dpi_scale - right_group_w;
-            const float ideal_center_x = cur_sidebar_w + std::max(0.0f, vp->Size.x - cur_sidebar_w) * 0.5f - toggle_w * 0.5f;
+            const bool show_center_tabs = loaded && has_cams;
+            constexpr const char* kMainTabs[] = {"3D 视口", "图像对比"};
+            const float toggle_w = show_center_tabs ? theme::segmentedToggleWidth(kMainTabs, 2) : 0.0f;
 
-            ImGui::SameLine(0.0f, 0.0f);
-            const float title_start_x = ImGui::GetCursorPosX();
-            const float min_center_x = title_start_x + 12.0f * dpi_scale;
-            const float max_center_x = std::max(min_center_x, right_actions_start_x - toggle_w - 12.0f * dpi_scale);
-            const float target_center_x = std::clamp(ideal_center_x, min_center_x, max_center_x);
+            const char* cmd_lbl = "Ctrl+K";
+            const float cmd_w = theme::iconTextButtonWidth(cmd_lbl);
+            constexpr const char* kModeTabs[] = {"工作室", "专家"};
+            const float mode_seg_w = is_ds ? theme::segmentedToggleWidth(kModeTabs, 2, item_h) : 0.0f;
+            const float open_w = theme::ghostDropdownButtonWidth("打开");
+            const float export_w = theme::ghostDropdownButtonWidth("导出");
+            const int scale_pct = static_cast<int>(std::lround(ctx.ui_scale_multiplier * 100.0f));
+            const std::string scale_lbl = std::format("{}%", scale_pct);
+            const float scale_chev_w = 12.0f * dpi;
+            const float scale_w = ImGui::CalcTextSize(scale_lbl.c_str()).x + ui_style.FramePadding.x * 1.4f + scale_chev_w;
+            const float help_w = item_h;
 
-            const float avail_title_w = std::max(0.0f, target_center_x - title_start_x - 12.0f * dpi_scale);
-            const std::string disp_title = truncateUtf8ToWidth(src_title, avail_title_w);
-            if (!disp_title.empty()) {
+            float right_group_w = cmd_w + ui_style.ItemSpacing.x +
+                                  (is_ds ? (mode_seg_w + ui_style.ItemSpacing.x) : 0.0f) +
+                                  open_w + ui_style.ItemSpacing.x +
+                                  export_w + ui_style.ItemSpacing.x +
+                                  scale_w + ui_style.ItemSpacing.x +
+                                  help_w;
+            const float right_actions_start_x = vp->Size.x - win_ctrl_w - 14.0f * dpi - right_group_w;
+
+            const float stage_center_x = cur_left_w + std::max(0.0f, vp->Size.x - cur_left_w - cur_right_w) * 0.5f;
+            const float ideal_center_x = stage_center_x - toggle_w * 0.5f;
+
+            if (loaded && !src_title.empty()) {
+                ImGui::SameLine(0.0f, 0.0f);
                 ImGui::SetCursorPosY(bar_item_y);
                 ImGui::AlignTextToFramePadding();
-                ImGui::TextColored(theme::colors::kTextSecondary, "%s", disp_title.c_str());
-            } else {
-                ImGui::Dummy(ImVec2(0.0f, ImGui::GetFrameHeight()));
+                ImGui::TextColored(theme::colors::kTextMuted, "  /  ");
+
+                ImGui::SameLine(0.0f, 0.0f);
+                const float title_start_x = ImGui::GetCursorPosX();
+                const float right_limit = show_center_tabs
+                                              ? std::max(title_start_x + 40.0f * dpi, std::min(ideal_center_x, right_actions_start_x - toggle_w - 14.0f * dpi))
+                                              : right_actions_start_x;
+                const float avail_title_w = std::max(0.0f, right_limit - title_start_x - 14.0f * dpi);
+
+                std::string live_s;
+                float live_w = 0.0f;
+                if (ctx.stats.state == app::SessionState::Training || ctx.stats.state == app::SessionState::Paused) {
+                    live_s = std::format("{} / {}", ctx.stats.iteration, std::max(1, ctx.stats.total_iterations));
+                    if (ctx.fonts.mono)
+                        ImGui::PushFont(ctx.fonts.mono, theme::kFontSizeSmall);
+                    else
+                        ImGui::PushFont(nullptr, theme::kFontSizeSmall);
+                    live_w = ImGui::CalcTextSize(live_s.c_str()).x + 20.0f * dpi;
+                    ImGui::PopFont();
+                }
+                const bool show_live = (!live_s.empty() && avail_title_w > live_w + 64.0f * dpi);
+                const std::string disp_title = truncateUtf8ToWidth(src_title, avail_title_w - (show_live ? live_w : 0.0f));
+                if (!disp_title.empty()) {
+                    ImGui::SetCursorPosY(bar_item_y);
+                    ImGui::AlignTextToFramePadding();
+                    ImGui::TextColored(theme::colors::kTextSecondary, "%s", disp_title.c_str());
+                }
+                if (show_live) {
+                    ImGui::SameLine(0.0f, 10.0f * dpi);
+                    const ImVec2 dp = ImGui::GetCursorScreenPos();
+                    const float cy = vp->Pos.y + top_bar_h * 0.5f;
+                    const ImVec4 dot_col = (ctx.stats.state == app::SessionState::Training)
+                                               ? theme::colors::kSuccess
+                                               : theme::colors::kWarning;
+                    ImGui::GetWindowDrawList()->AddCircleFilled(ImVec2(dp.x + 3.0f * dpi, cy), 3.0f * dpi, theme::colors::u32(dot_col), 10);
+                    ImGui::SetCursorPosX(ImGui::GetCursorPosX() + 10.0f * dpi);
+                    if (ctx.fonts.mono)
+                        ImGui::PushFont(ctx.fonts.mono, theme::kFontSizeSmall);
+                    else
+                        ImGui::PushFont(nullptr, theme::kFontSizeSmall);
+                    const float live_y = std::floor((top_bar_h - ImGui::GetTextLineHeight()) * 0.5f + 0.5f);
+                    ImGui::SetCursorPosY(live_y);
+                    ImGui::TextColored(dot_col, "%s", live_s.c_str());
+                    ImGui::PopFont();
+                }
             }
 
-            // Center [3D 视口 | 图像对比] segmented pill aligned over the 3D stage
-            ImGui::SameLine(std::max(ImGui::GetCursorPosX() + 8.0f * dpi_scale, target_center_x));
+            if (show_center_tabs) {
+                const float min_cx = ImGui::GetCursorPosX() + 12.0f * dpi;
+                const float max_cx = std::max(min_cx, right_actions_start_x - toggle_w - 12.0f * dpi);
+                const float target_cx = std::clamp(ideal_center_x, min_cx, max_cx);
+                ImGui::SameLine(target_cx);
+                ImGui::SetCursorPosY(bar_item_y);
+                theme::segmentedToggle("##MainTab", kMainTabs, 2, &ctx.main_tab);
+                recordTitlebarItem();
+            }
+
+            ImGui::SameLine(std::max(ImGui::GetCursorPosX() + 8.0f * dpi, right_actions_start_x));
             ImGui::SetCursorPosY(bar_item_y);
-            theme::segmentedToggle("##MainTab", kMainTabs, 2, &ctx.main_tab, 0.0f, tab_enabled, tab_disabled_tips);
+            if (theme::ghostIconTextButton("Ctrl+K##TopCmd", theme::IconType::Search, ImVec2(cmd_w, 0.0f))) {
+                ctx.show_command_palette = true;
+            }
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+                ImGui::SetTooltip("全局命令面板 (Ctrl+K)");
+            }
             recordTitlebarItem();
 
-            // Right unified actions: [打开] [导出] [?]
-            ImGui::SameLine(std::max(ImGui::GetCursorPosX() + 8.0f * dpi_scale, right_actions_start_x));
+            if (is_ds) {
+                ImGui::SameLine();
+                ImGui::SetCursorPosY(bar_item_y);
+                int mode_idx = ctx.lab_mode ? 1 : 0;
+                if (theme::segmentedToggle("##TopModeSeg", kModeTabs, 2, &mode_idx, item_h)) {
+                    ctx.lab_mode = (mode_idx == 1);
+                    ctx.zen_mode = false;
+                    ctx.bottom_dock_open = ctx.lab_mode;
+                    if (ctx.lab_mode)
+                        ctx.inspector_open = true;
+                }
+                if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+                    ImGui::SetTooltip("切换 工作室 / 专家工作台 (Ctrl+E)");
+                }
+                recordTitlebarItem();
+            }
+
+            // Open Dropdown
+            ImGui::SameLine();
             ImGui::SetCursorPosY(bar_item_y);
             const bool open_popup_active = ImGui::IsPopupOpen("##OpenPopup");
             if (theme::ghostDropdownButton("打开", theme::IconType::Folder, open_popup_active)) {
@@ -133,21 +212,19 @@ namespace geosun::splat::gui {
             const ImVec2 open_btn_max = ImGui::GetItemRectMax();
             recordTitlebarItem();
 
-            ImGui::SetNextWindowPos(ImVec2(open_btn_min.x, open_btn_max.y + 4.0f * dpi_scale), ImGuiCond_Appearing);
-            ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(8.0f * dpi_scale, 8.0f * dpi_scale));
-            ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(10.0f * dpi_scale, 6.0f * dpi_scale));
-            if (ImGui::BeginPopup("##OpenPopup")) {
-                if (ImGui::MenuItem("打开数据集", "COLMAP")) {
-                    ctx.openDataset(D3D11Host::pickFolder(ctx.host.hwnd(), L"选择 COLMAP 数据集目录"));
+            ImGui::SetNextWindowPos(ImVec2(open_btn_min.x, open_btn_max.y + 4.0f * dpi), ImGuiCond_Appearing);
+            if (theme::PopupScope pop("##OpenPopup", dpi); pop) {
+                if (ImGui::MenuItem("打开数据集", "SceneBundle / COLMAP")) {
+                    ctx.openDataset(D3D11Host::pickFolder(ctx.host.hwnd(), L"选择 SceneBundle / COLMAP 数据集目录"));
                 }
                 if (ImGui::MenuItem("打开模型", ".ply / .sog / .resume")) {
                     ctx.openFile(D3D11Host::pickOpenFile(
                         ctx.host.hwnd(), L"打开 PLY / SOG / Checkpoint",
                         L"3DGS / PointCloud / Checkpoint", L"*.ply;*.sog;*.resume"));
                 }
-                if (ImGui::MenuItem("打开配置文件", ".json")) {
+                if (ImGui::MenuItem("加载训练配置", ".json")) {
                     ctx.openConfig(D3D11Host::pickOpenFile(
-                        ctx.host.hwnd(), L"加载 trainer.json", L"JSON 配置文件 (*.json)", L"*.json"));
+                        ctx.host.hwnd(), L"加载训练配置 JSON", L"JSON 配置文件 (*.json)", L"*.json"));
                 }
                 ImGui::Separator();
                 if (ImGui::BeginMenu("最近打开", !ctx.ui_state.recent.empty())) {
@@ -162,15 +239,15 @@ namespace geosun::splat::gui {
                             else
                                 ctx.openFile(p);
                         }
-                        if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort))
+                        if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
                             ImGui::SetTooltip("%s", r.path.c_str());
+                        }
                     }
                     ImGui::EndMenu();
                 }
-                ImGui::EndPopup();
             }
-            ImGui::PopStyleVar(2);
 
+            // Export Dropdown
             ImGui::SameLine();
             ImGui::SetCursorPosY(bar_item_y);
             const bool export_popup_active = ImGui::IsPopupOpen("##ExportPopup");
@@ -181,10 +258,8 @@ namespace geosun::splat::gui {
             const ImVec2 export_btn_max = ImGui::GetItemRectMax();
             recordTitlebarItem();
 
-            ImGui::SetNextWindowPos(ImVec2(export_btn_min.x, export_btn_max.y + 4.0f * dpi_scale), ImGuiCond_Appearing);
-            ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(8.0f * dpi_scale, 8.0f * dpi_scale));
-            ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(10.0f * dpi_scale, 6.0f * dpi_scale));
-            if (ImGui::BeginPopup("##ExportPopup")) {
+            ImGui::SetNextWindowPos(ImVec2(export_btn_min.x, export_btn_max.y + 4.0f * dpi), ImGuiCond_Appearing);
+            if (theme::PopupScope pop("##ExportPopup", dpi); pop) {
                 const bool can_splat = ctx.session.hasSplats() && !ctx.export_status.active && !ctx.loading_status.active;
                 const bool can_ckpt = ctx.session.hasTrainer() && !ctx.export_status.active && !ctx.loading_status.active;
                 const auto* shot_tex = (ctx.main_tab == 1 && ctx.compare_panel.primaryExportTexture())
@@ -200,11 +275,12 @@ namespace geosun::splat::gui {
                 }
                 if (ImGui::MenuItem("保存 Checkpoint", ".resume", false, can_ckpt)) {
                     if (auto dst = D3D11Host::pickSaveFile(
-                            ctx.host.hwnd(), L"保存训练 Checkpoint", L"Checkpoint (*.resume)", L"*.resume", L"resume", L"checkpoint.resume");
+                            ctx.host.hwnd(), L"保存训练 Checkpoint", L"LFKP Checkpoint (*.resume)", L"*.resume", L"resume", L"checkpoint.resume");
                         !dst.empty()) {
                         std::string err;
                         if (ctx.session.saveCheckpoint(dst, err)) {
-                            ctx.showToast("已保存 Checkpoint: " + geosun::splat::core::path_to_utf8(dst), ImGui::GetTime());
+                            ctx.showToast("已保存 Checkpoint: " + geosun::splat::core::path_to_utf8(dst.filename()),
+                                          ImGui::GetTime(), ToastLevel::Success, dst.parent_path());
                         } else {
                             ctx.banner_error = err;
                         }
@@ -217,37 +293,94 @@ namespace geosun::splat::gui {
                         !dst.empty()) {
                         std::string err;
                         if (ctx.viewport_bridge.saveScreenshotPng(*shot_tex, dst, err)) {
-                            ctx.showToast("已保存截图: " + geosun::splat::core::path_to_utf8(dst), ImGui::GetTime());
+                            ctx.showToast("已保存截图: " + geosun::splat::core::path_to_utf8(dst.filename()),
+                                          ImGui::GetTime(), ToastLevel::Success, dst.parent_path());
                         } else {
                             ctx.banner_error = err;
                         }
                     }
                 }
-                ImGui::EndPopup();
             }
-            ImGui::PopStyleVar(2);
 
+            // UI Scale Dropdown Button
             ImGui::SameLine();
             ImGui::SetCursorPosY(bar_item_y);
-            if (theme::ghostIconButton("##ShortcutsBtn", theme::IconType::Keyboard,
-                                       "快捷键速查 (F1 / ?)")) {
+            const bool scale_popup_open = ImGui::IsPopupOpen("##UiScalePopup");
+            ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, scale_popup_open ? 1.0f : 0.0f);
+            ImGui::PushStyleColor(ImGuiCol_Button, scale_popup_open ? theme::colors::kBgInteractive : ImVec4(0, 0, 0, 0));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, theme::colors::kBgInteractive);
+            ImGui::PushStyleColor(ImGuiCol_Border, theme::colors::kBorderStrong);
+            ImGui::PushStyleColor(ImGuiCol_Text, scale_popup_open ? theme::colors::kTextPrimary : theme::colors::kTextSecondary);
+            const ImVec2 sb_min = ImGui::GetCursorScreenPos();
+            if (ImGui::Button("##UiScaleBtn", ImVec2(scale_w, item_h))) {
+                ImGui::OpenPopup("##UiScalePopup");
+            }
+            const ImVec2 sb_max = ImGui::GetItemRectMax();
+            const bool sb_hov = ImGui::IsItemHovered();
+            if (sb_hov)
+                ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+                ImGui::SetTooltip("调整界面缩放比例 (Ctrl++ / Ctrl+- / Ctrl+0)");
+            }
+            {
+                ImDrawList* dl = ImGui::GetWindowDrawList();
+                if (ctx.fonts.mono)
+                    ImGui::PushFont(ctx.fonts.mono, theme::kFontSizeSmall);
+                else
+                    ImGui::PushFont(nullptr, theme::kFontSizeSmall);
+                const ImVec2 tsz = ImGui::CalcTextSize(scale_lbl.c_str());
+                const float tx = sb_min.x + ui_style.FramePadding.x * 0.7f;
+                const float ty = std::floor((sb_min.y + sb_max.y - tsz.y) * 0.5f + 0.5f);
+                dl->AddText(ImVec2(tx, ty),
+                            theme::colors::u32((scale_popup_open || sb_hov) ? theme::colors::kTextPrimary : theme::colors::kTextSecondary),
+                            scale_lbl.c_str());
+                ImGui::PopFont();
+                theme::drawIcon(
+                    dl, theme::IconType::ChevronDown,
+                    ImVec2(sb_max.x - 8.5f * dpi, (sb_min.y + sb_max.y) * 0.5f),
+                    8.5f * dpi,
+                    theme::colors::u32((scale_popup_open || sb_hov) ? theme::colors::kTextPrimary : theme::colors::kTextMuted));
+            }
+            ImGui::PopStyleColor(4);
+            ImGui::PopStyleVar();
+            recordTitlebarItem();
+
+            ImGui::SetNextWindowPos(ImVec2(sb_max.x, sb_max.y + 4.0f * dpi), ImGuiCond_Appearing, ImVec2(1.0f, 0.0f));
+            if (theme::PopupScope pop("##UiScalePopup", dpi); pop) {
+                for (const float preset : kUiScalePresets) {
+                    const int pct = static_cast<int>(std::lround(preset * 100.0f));
+                    const bool selected = std::abs(ctx.ui_scale_multiplier - preset) < 0.01f;
+                    const std::string item_lbl = (pct == 100) ? "100%  (默认)" : std::format("{}%", pct);
+                    const char* shortcut = (pct == 100) ? "Ctrl+0" : nullptr;
+                    if (ImGui::MenuItem(item_lbl.c_str(), shortcut, selected)) {
+                        ctx.setUiScale(preset);
+                    }
+                }
+                ImGui::Separator();
+                ImGui::PushFont(nullptr, theme::kFontSizeSmall);
+                ImGui::TextColored(theme::colors::kTextMuted, "快捷键: Ctrl++ / Ctrl+- / Ctrl+0");
+                ImGui::PopFont();
+            }
+
+            // Shortcuts Help
+            ImGui::SameLine();
+            ImGui::SetCursorPosY(bar_item_y);
+            if (theme::ghostIconButton("##ShortcutsBtn", theme::IconType::Keyboard, "快捷键速查 (F1 / ?)")) {
                 ctx.show_shortcuts_modal = true;
             }
             recordTitlebarItem();
 
-            // Subtle vertical divider before native window controls
+            // Divider & Native Window Controls
             ImDrawList* top_dl = ImGui::GetWindowDrawList();
-            const float div_x = vp->Pos.x + vp->Size.x - win_ctrl_w - 7.0f * dpi_scale;
+            const float div_x = vp->Pos.x + vp->Size.x - win_ctrl_w - 7.0f * dpi;
             top_dl->AddLine(
-                ImVec2(div_x, vp->Pos.y + 10.0f * dpi_scale),
-                ImVec2(div_x, vp->Pos.y + top_bar_h - 10.0f * dpi_scale),
+                ImVec2(div_x, vp->Pos.y + 10.0f * dpi),
+                ImVec2(div_x, vp->Pos.y + top_bar_h - 10.0f * dpi),
                 hairline_col, 1.0f);
 
-            // Flush-right window caption buttons (Minimize / Maximize-Restore / Close)
             ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0.0f, 0.0f));
             ImGui::SetCursorPos(ImVec2(vp->Size.x - win_ctrl_w, 0.0f));
-            if (theme::windowControlButton(
-                    "##WinMin", theme::IconType::WinMinimize, "最小化", win_btn_w, top_bar_h)) {
+            if (theme::windowControlButton("##WinMin", theme::IconType::WinMinimize, "最小化", win_btn_w, top_bar_h)) {
                 ctx.host.minimizeWindow();
             }
             recordTitlebarItem();
@@ -264,14 +397,12 @@ namespace geosun::splat::gui {
             recordTitlebarItem();
 
             ImGui::SameLine();
-            if (theme::windowControlButton(
-                    "##WinClose", theme::IconType::WinClose, "关闭", win_btn_w, top_bar_h, true)) {
+            if (theme::windowControlButton("##WinClose", theme::IconType::WinClose, "关闭", win_btn_w, top_bar_h, true)) {
                 ctx.host.requestClose();
             }
             recordTitlebarItem();
             ImGui::PopStyleVar();
 
-            // Single-pixel bottom hairline across full width
             top_dl->AddLine(
                 ImVec2(vp->Pos.x, vp->Pos.y + top_bar_h - 1.0f),
                 ImVec2(vp->Pos.x + vp->Size.x, vp->Pos.y + top_bar_h - 1.0f),

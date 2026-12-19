@@ -457,6 +457,27 @@ namespace geosun::splat::gui::cuda_kernels {
             }
             out_rgba[idx] = make_uchar4(to_u8(r), to_u8(g), to_u8(b), 255);
         }
+
+        __global__ void u8_chw_masked_to_rgba8_kernel(
+            const uint8_t* __restrict__ rgb_chw,
+            const float* __restrict__ mask_hw,
+            uchar4* __restrict__ out_rgba,
+            const int hw,
+            const int mask_show_mode,
+            const bool three_band) {
+            const int idx = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+            if (idx >= hw)
+                return;
+            constexpr float kInv255 = 1.0f / 255.0f;
+            float r = static_cast<float>(rgb_chw[idx]) * kInv255;
+            float g = static_cast<float>(rgb_chw[hw + idx]) * kInv255;
+            float b = static_cast<float>(rgb_chw[2 * hw + idx]) * kInv255;
+            if (apply_mask_overlay_rgb(r, g, b, mask_hw, idx, mask_show_mode, three_band)) {
+                out_rgba[idx] = make_uchar4(17, 18, 20, 255);
+                return;
+            }
+            out_rgba[idx] = make_uchar4(to_u8(r), to_u8(g), to_u8(b), 255);
+        }
     } // namespace
 
     void launch_rgb_chw_to_rgba8(
@@ -617,6 +638,17 @@ namespace geosun::splat::gui::cuda_kernels {
             return;
         constexpr int kBlock = 256;
         rgb_masked_to_rgba8_kernel<<<(hw + kBlock - 1) / kBlock, kBlock, 0, stream>>>(
+            rgb_chw, mask_hw, out_rgba, hw, mask_show_mode, three_band);
+    }
+
+    void launch_u8_chw_masked_to_rgba8(
+        const uint8_t* rgb_chw, const float* mask_hw, uchar4* out_rgba,
+        int width, int height, int mask_show_mode, bool three_band, cudaStream_t stream) {
+        const int hw = width * height;
+        if (hw <= 0 || !rgb_chw || !out_rgba)
+            return;
+        constexpr int kBlock = 256;
+        u8_chw_masked_to_rgba8_kernel<<<(hw + kBlock - 1) / kBlock, kBlock, 0, stream>>>(
             rgb_chw, mask_hw, out_rgba, hw, mask_show_mode, three_band);
     }
 

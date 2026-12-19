@@ -56,7 +56,7 @@ namespace geosun::splat::gui {
     public:
         NavCamera();
 
-        void resetHome();
+        void resetHome(std::optional<float> target_vfov = std::nullopt);
         void setWorldUp(const glm::vec3& up);
         void setWorldUpFromCameras(const std::vector<CameraEntry>& cams);
         void resetWorldUp() noexcept;
@@ -73,14 +73,18 @@ namespace geosun::splat::gui {
         int lockedCameraIndex() const noexcept { return locked_camera_idx_; }
         bool isGliding() const noexcept { return gliding_; }
         bool isMouseDragging() const noexcept { return mouse_dragging_; }
-        bool isInteracting() const noexcept { return interacting_ || gliding_ || zoom_damping_ || hasMomentum(); }
+        bool isInteracting() const noexcept {
+            return interacting_ || mouse_dragging_ || gliding_ || zoom_damping_ || hasMomentum();
+        }
         bool showSpeedToast() const noexcept { return speed_toast_timer_ > 0.0f; }
         float speedToastRemaining() const noexcept { return speed_toast_timer_; }
         bool consumeDirty() noexcept;
         void markDirty() noexcept { dirty_ = true; }
 
-        // Adaptive preview scale: keeps 1.0x when full-res render <= 20ms, otherwise 0.6x while moving.
-        float renderScale(float dt_seconds, double last_full_render_ms);
+        // Adaptive preview scale: lowers resolution during active dragging/training on heavy models.
+        float renderScale(float dt_seconds, double last_full_render_ms,
+                          bool training_active = false, int64_t splat_count = 0,
+                          float viewport_w = 0.0f, float viewport_h = 0.0f);
 
         // Process mouse/keyboard input inside the hovered/active/focused viewport rectangle.
         void handleInput(bool viewport_hovered, bool viewport_active, bool viewport_focused, ImVec2 viewport_size, float dt_seconds);
@@ -98,6 +102,9 @@ namespace geosun::splat::gui {
         float vfovDeg() const noexcept { return vfov_deg_; }
         float& speed() noexcept { return move_speed_; }
         float speed() const noexcept { return move_speed_; }
+        void setMoveSpeed(float s) noexcept { move_speed_ = std::clamp(s, 0.05f, 200.0f); }
+        glm::vec3 orbitTarget() const noexcept { return target_; }
+        float orbitDistance() const noexcept { return orbit_dist_; }
 
         bool projectWorldPoint(const glm::vec3& world_pt, ImVec2 rect_min, ImVec2 rect_max, ImVec2& out_screen) const;
 
@@ -150,7 +157,7 @@ namespace geosun::splat::gui {
         float target_orbit_dist_ = 4.2f;
         glm::vec3 zoom_pivot_pending_{0.0f};
         bool zoom_damping_ = false;
-        float vfov_deg_ = 90.0f;
+        float vfov_deg_ = 60.0f;
         float move_speed_ = 4.0f;
         float speed_toast_timer_ = 0.0f;
 
@@ -171,7 +178,7 @@ namespace geosun::splat::gui {
         glm::quat home_rot_{1.0f, 0.0f, 0.0f, 0.0f};
         glm::vec3 home_target_{0.0f, 0.0f, 0.0f};
         float home_dist_ = 4.2f;
-        float home_vfov_ = 90.0f;
+        float home_vfov_ = 60.0f;
 
         // 0.3s cubic-ease glide state
         bool gliding_ = false;
@@ -179,10 +186,10 @@ namespace geosun::splat::gui {
         static constexpr float kGlideDuration = 0.30f;
         glm::vec3 glide_start_pos_{0.0f};
         glm::quat glide_start_rot_{1.0f, 0.0f, 0.0f, 0.0f};
-        float glide_start_vfov_ = 90.0f;
+        float glide_start_vfov_ = 60.0f;
         glm::vec3 glide_end_pos_{0.0f};
         glm::quat glide_end_rot_{1.0f, 0.0f, 0.0f, 0.0f};
-        float glide_end_vfov_ = 90.0f;
+        float glide_end_vfov_ = 60.0f;
 
         int locked_camera_idx_ = -1;
         bool interacting_ = false;
