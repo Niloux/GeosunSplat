@@ -730,7 +730,8 @@ namespace gsplat_lfs {
             const bool can_speculate =
                 allow_speculative && C == 1 && !packed && sort &&
                 tiles.end == UINT32_MAX && n_elements > 0 && sentinel_safe &&
-                cache.h_n_isects_pinned != nullptr && cache.n_isects_ready_event != nullptr;
+                cache.h_n_isects_pinned != nullptr && cache.h_n_isects_is_pinned &&
+                cache.n_isects_ready_event != nullptr;
 
             int64_t spec_cap = 0;
             if (can_speculate) {
@@ -984,9 +985,13 @@ namespace gsplat_lfs {
                         cudaMemcpyAsync(cache.h_n_isects_pinned, d_n_isects,
                                         sizeof(int64_t), cudaMemcpyDeviceToHost, stream),
                         "gsplat speculative intersection-count readback");
-                    LFS_CUDA_CHECK_MSG(
-                        cudaEventRecord(cache.n_isects_ready_event, stream),
-                        "gsplat speculative intersection-count event record");
+                    const cudaError_t rec_err = cudaEventRecord(cache.n_isects_ready_event, stream);
+                    if (rec_err != cudaSuccess) {
+                        (void)cudaStreamSynchronize(stream);
+                        LFS_CUDA_CHECK_MSG(
+                            rec_err,
+                            "gsplat speculative intersection-count event record");
+                    }
                     pending_guard.ev = cache.n_isects_ready_event;
 
                     uint32_t* const band_k32 = use_keys32 ? static_cast<uint32_t*>(band_keys_in) : nullptr;

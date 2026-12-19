@@ -15,6 +15,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cuda_runtime.h>
+#include <utility>
 
 namespace gsplat_lfs {
 
@@ -824,10 +825,10 @@ namespace gsplat_lfs {
                     compact_guard.hooks->rewind(compact_guard.saved_mark);
                     compact_guard.used_arena = false;
                 } else if (compact_guard.ptr != nullptr) {
+                    char* const p = std::exchange(compact_guard.ptr, nullptr);
                     LFS_CUDA_CHECK_MSG(
-                        cudaFreeAsync(compact_guard.ptr, compact_guard.stream),
+                        cudaFreeAsync(p, compact_guard.stream),
                         "gsplat backward compact_vjp free");
-                    compact_guard.ptr = nullptr;
                 }
             }
         }

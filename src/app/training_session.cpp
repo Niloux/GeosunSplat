@@ -2388,8 +2388,8 @@ namespace geosun::splat::app {
                 return false;
             }
             ofs.flush();
+            ofs.close();
             if (!ofs) {
-                ofs.close();
                 geosun::splat::core::native_fs::remove(tmp_path, ec);
                 error_out = "写入 Checkpoint 临时文件失败: " + geosun::splat::core::path_to_utf8(tmp_path);
                 return false;
@@ -2448,8 +2448,8 @@ namespace geosun::splat::app {
                     written += chunk;
                 }
                 ofs.flush();
+                ofs.close();
                 if (!ofs) {
-                    ofs.close();
                     geosun::splat::core::native_fs::remove(tmp_path, ec);
                     error_out = "写入 Checkpoint 临时文件失败: " + geosun::splat::core::path_to_utf8(tmp_path);
                     return false;

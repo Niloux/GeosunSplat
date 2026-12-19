@@ -10,6 +10,7 @@
 #include "core/logger.hpp"
 #include "core/tensor/internal/cuda_stream_context.hpp"
 #include "gsplat/GeometryFeatures.h"
+#include "gsplat/GutProfile.h"
 #include "gsplat/Intersect.h"
 #include "gsplat/Ops.h"
 #include "training/splat_dilation.hpp"
@@ -1036,6 +1037,12 @@ namespace geosun::splat::training {
                             phase_arena->rewind(spec.retain_mark);
                         }
                         phase_arena->retain_current();
+                        if (result.tile_offsets != nullptr) {
+                            const uint32_t isect_tw = (image_width + tile_size - 1) / tile_size;
+                            const uint32_t isect_th = (image_height + tile_size - 1) / tile_size;
+                            gsplat_lfs::GutSubstageProfiler::instance().sample_tiles(
+                                result.tile_offsets, isect_tw * isect_th, actual_n_isects, fwd_stream);
+                        }
                     }
                 } else {
                     phase_arena->rewind(spec.rewind_mark);
@@ -1048,6 +1055,7 @@ namespace geosun::splat::training {
                     result.sub_tile_masks = false;
                     result.tile_order = nullptr;
                     result.batches.clear();
+                    gsplat_lfs::GutSubstageProfiler::instance().prepare_speculative_retry();
                     gsplat_lfs::rasterize_from_world_with_sh_fwd(
                         means_ptr,
                         quats_ptr,
@@ -2011,7 +2019,9 @@ namespace geosun::splat::training {
                !gsplat_thread_caches.image_chw.is_valid() &&
                !gsplat_thread_caches.alpha_chw.is_valid() &&
                !gsplat_thread_caches.depth_chw.is_valid() &&
-               !gsplat_thread_caches.tile_sub_masks.is_valid();
+               !gsplat_thread_caches.tile_sub_masks.is_valid() &&
+               !gsplat_thread_caches.gid_to_vis_buf.is_valid() &&
+               !gsplat_thread_caches.vis_gids.is_valid();
     }
 
     namespace {

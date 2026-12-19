@@ -43,6 +43,14 @@ namespace gsplat_lfs {
             if (!gut_profile_enabled())
                 return;
             std::lock_guard lock(mu_);
+            if (retry_pending_) {
+                retry_pending_ = false;
+                if (active_slot_ >= 0 && slots_[active_slot_].occupied) {
+                    slots_[active_slot_].stream = stream;
+                    slots_[active_slot_].n_isects = 0;
+                    return;
+                }
+            }
             ensure_init();
             ++fwd_calls_;
             const int slot_idx = static_cast<int>((fwd_calls_ - 1) % kRingSize);
@@ -68,10 +76,18 @@ namespace gsplat_lfs {
             slots_[active_slot_].stream = stream;
         }
 
+        void prepare_speculative_retry() {
+            if (!gut_profile_enabled())
+                return;
+            std::lock_guard lock(mu_);
+            retry_pending_ = true;
+        }
+
         void end_bwd() {
             if (!gut_profile_enabled())
                 return;
             std::lock_guard lock(mu_);
+            retry_pending_ = false;
             if (fwd_calls_ > kWarmupCalls && (fwd_calls_ % kReportStride == 0)) {
                 // Harvest all completed slots except the last few in flight.
                 for (auto& s : slots_) {
@@ -265,6 +281,7 @@ namespace gsplat_lfs {
         bool initialized_ = false;
         std::array<Slot, kRingSize> slots_{};
         int active_slot_ = -1;
+        bool retry_pending_ = false;
         uint64_t fwd_calls_ = 0;
         uint64_t steady_frames_ = 0;
         double sum_N_ = 0.0;

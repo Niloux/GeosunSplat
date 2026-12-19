@@ -1824,17 +1824,25 @@ namespace gsplat_lfs {
                 const float dx = (o7.x - o0.x) * inv7;
                 const float dy = (o7.y - o0.y) * inv7;
                 const float dz = (o7.z - o0.z) * inv7;
-                float delta_max2 = 0.f;
+                constexpr float kThresh2 = kLinearRsMaxResidualM * kLinearRsMaxResidualM;
+                bool lin_ok = isfinite(o0.x) && isfinite(o0.y) && isfinite(o0.z) &&
+                              isfinite(dx) && isfinite(dy) && isfinite(dz);
+                if (lin_ok) {
 #pragma unroll
-                for (int u = 1; u < static_cast<int>(kSplatBwdSub) - 1; ++u) {
-                    const float uf = static_cast<float>(u);
-                    const float3 ou = s_ray_o[u];
-                    const float ex = ou.x - (o0.x + uf * dx);
-                    const float ey = ou.y - (o0.y + uf * dy);
-                    const float ez = ou.z - (o0.z + uf * dz);
-                    delta_max2 = fmaxf(delta_max2, ex * ex + ey * ey + ez * ez);
+                    for (int u = 1; u < static_cast<int>(kSplatBwdSub) - 1; ++u) {
+                        const float uf = static_cast<float>(u);
+                        const float3 ou = s_ray_o[u];
+                        const float ex = ou.x - (o0.x + uf * dx);
+                        const float ey = ou.y - (o0.y + uf * dy);
+                        const float ez = ou.z - (o0.z + uf * dz);
+                        const float r2 = ex * ex + ey * ey + ez * ez;
+                        if (!(r2 <= kThresh2)) {
+                            lin_ok = false;
+                            break;
+                        }
+                    }
                 }
-                linear_rs = (delta_max2 <= kLinearRsMaxResidualM * kLinearRsMaxResidualM);
+                linear_rs = lin_ok;
             }
             linear_rs = (__shfl_sync(0xffffffffu, linear_rs ? 1 : 0, 0) != 0);
         }

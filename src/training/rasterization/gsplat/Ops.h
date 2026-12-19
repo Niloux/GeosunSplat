@@ -291,7 +291,8 @@ namespace gsplat_lfs {
         const ::CameraModelType camera_model,
         const float* unit_rays) {
         const bool cached_rays = !perfect_pinhole && unit_rays != nullptr &&
-                                 camera_model != ::CameraModelType::PINHOLE;
+                                 camera_model != ::CameraModelType::PINHOLE &&
+                                 camera_model != ::CameraModelType::ORTHO;
         return global_shutter && (perfect_pinhole || cached_rays);
     }
 
