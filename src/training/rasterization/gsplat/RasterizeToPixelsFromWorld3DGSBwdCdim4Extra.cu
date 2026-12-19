@@ -26,7 +26,8 @@ namespace gsplat_lfs {
         const cudaStream_t stream, const TileRange tiles, const ScreenFootprint& footprint,
         const ColorVarianceRender& color_variance, float* blend_peak_out,
         const RenderGradPlanes& grad_planes, const bool edge_weight_fp16,
-        const ExtraDepthBwd& extra_depth, const int32_t* vis_gids) {
+        const ExtraDepthBwd& extra_depth, const int32_t* vis_gids,
+        const VisibleSplat* visible_splats, const CompactVjpGradBuf& compact_vjp) {
         launch_bwd_splat_for_extra<4, true, false>(
             grid, threads, global_shutter, perfect_pinhole,
             means, quats, scales, colors, opacities, backgrounds, bg_images, masks,
@@ -38,7 +39,7 @@ namespace gsplat_lfs {
             densification_weight, densification_error, densification_error_map,
             edge_weight_map, edge_score_out, stream, tiles, footprint,
             color_variance, blend_peak_out, grad_planes, edge_weight_fp16,
-            extra_depth, vis_gids);
+            extra_depth, vis_gids, visible_splats, compact_vjp);
     }
 
 } // namespace gsplat_lfs

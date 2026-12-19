@@ -67,6 +67,18 @@ namespace gsplat_lfs {
         return 0;
     }
 
+    static bool use_splat_backward_env() {
+        static const bool enabled = [] {
+            const char* value = std::getenv("GSPLAT_GUT_SPLAT_BWD");
+            return value == nullptr || value[0] != '0';
+        }();
+        return enabled;
+    }
+
+    static size_t align256_bytes(const size_t n) {
+        return (n + size_t{255}) & ~size_t{255};
+    }
+
     //=========================================================================
     // Forward rasterization dispatcher
     //=========================================================================
@@ -109,7 +121,8 @@ namespace gsplat_lfs {
         int32_t* median_ids,
         float* median_deltas,
         const int32_t* vis_gids,
-        const float ring_width) {
+        const float ring_width,
+        const VisibleSplat* visible_splats) {
         gsplat_lfs::debug_validate_cuda_pointer(means, "means");
         gsplat_lfs::debug_validate_cuda_pointer(quats, "quats");
         gsplat_lfs::debug_validate_cuda_pointer(scales, "scales");
@@ -131,7 +144,7 @@ namespace gsplat_lfs {
             radial_coeffs, tangential_coeffs, thin_prism_coeffs,     \
             tile_offsets, flatten_ids,                               \
             renders, alphas, last_ids, stream, tiles, median_depth,  \
-            footprint, median_ids, median_deltas, vis_gids, ring_width); \
+            footprint, median_ids, median_deltas, vis_gids, ring_width, visible_splats); \
         break;
 
         switch (channels) {
@@ -200,7 +213,9 @@ namespace gsplat_lfs {
         const RenderGradPlanes& grad_planes,
         const bool edge_weight_fp16,
         const ExtraDepthBwd& extra_depth,
-        const int32_t* vis_gids) {
+        const int32_t* vis_gids,
+        const VisibleSplat* visible_splats,
+        const CompactVjpGradBuf& compact_vjp) {
         gsplat_lfs::debug_validate_cuda_pointer(means, "means");
         gsplat_lfs::debug_validate_cuda_pointer(quats, "quats");
         gsplat_lfs::debug_validate_cuda_pointer(scales, "scales");
@@ -234,7 +249,7 @@ namespace gsplat_lfs {
             densification_weight, densification_error, densification_error_map,     \
             edge_weight_map, edge_score_out, stream, tiles, footprint,              \
             color_variance, blend_peak_out, grad_planes, edge_weight_fp16,          \
-            extra_depth, vis_gids);                                                 \
+            extra_depth, vis_gids, visible_splats, compact_vjp);                      \
         break;
 
         switch (channels) {
@@ -464,7 +479,7 @@ namespace gsplat_lfs {
                                 .tile_order = micro_ok ? batch.tile_order : nullptr,
                                 .splitk_scratch = splitk_scratch,
                                 .splitk_scratch_bytes = splitk_scratch_bytes},
-                median_ids, median_deltas, active_vis_gids, ring_width);
+                median_ids, median_deltas, active_vis_gids, ring_width, result.visible_splats);
         };
 
         // Step 3: Tile intersection.
@@ -617,7 +632,8 @@ namespace gsplat_lfs {
         const IntersectArenaHooks* arena_hooks,
         const int32_t* vis_gids,
         uint32_t nnz,
-        const float* sh0_clamp_ref) {
+        const float* sh0_clamp_ref,
+        const VisibleSplat* visible_splats) {
         // Determine output channels
         uint32_t channels = 3;
         if (render_mode == 1 || render_mode == 2) {
@@ -649,6 +665,69 @@ namespace gsplat_lfs {
             cudaMemsetAsync(v_colors, 0, color_bytes, stream),
             "gsplat backward color-gradient initialization");
 
+        const bool global_shutter = (rs_type == ShutterType::GLOBAL && viewmats1 == nullptr);
+        const bool perfect_pinhole = (camera_model == CameraModelType::PINHOLE &&
+                                      radial_coeffs == nullptr && tangential_coeffs == nullptr &&
+                                      thin_prism_coeffs == nullptr);
+        const bool gs_dispatched = bwd_splat_dispatches_global_shutter(
+            global_shutter, perfect_pinhole, camera_model, cached_unit_rays);
+        const bool gs_contract_ok = (gs_dispatched == global_shutter);
+        const VisibleSplat* const active_visible_splats = gs_contract_ok ? visible_splats : nullptr;
+        const bool bwd_splat_eligible =
+            (channels <= 8u) &&
+            (tile_size % 8u == 0u) &&
+            (camera_model != CameraModelType::ORTHO) &&
+            (means2d != nullptr && conics != nullptr && radii != nullptr) &&
+            !(channels == 8u && extra_depth.enabled() &&
+              !(extra_depth.value_only_normal_grad && extra_depth.value_only_median_alpha)) &&
+            gs_contract_ok &&
+            use_splat_backward_env();
+        const bool has_work = (n_isects > 0u || !batches.empty());
+        const bool use_compact_vjp =
+            compact && nnz > 0u && active_visible_splats != nullptr && bwd_splat_eligible && has_work;
+
+        CompactVjpGradBuf compact_vjp{};
+        struct CompactVjpGuard {
+            const IntersectArenaHooks* hooks = nullptr;
+            bool used_arena = false;
+            size_t saved_mark = 0;
+            char* ptr = nullptr;
+            cudaStream_t stream = nullptr;
+            ~CompactVjpGuard() {
+                if (used_arena && hooks != nullptr) {
+                    hooks->rewind(saved_mark);
+                } else if (ptr != nullptr) {
+                    (void)cudaFreeAsync(ptr, stream);
+                }
+            }
+        } compact_guard{};
+        if (use_compact_vjp) {
+            const size_t v_mt_bytes = align256_bytes(static_cast<size_t>(nnz) * 9u * sizeof(float));
+            const size_t v_gro_bytes = align256_bytes(static_cast<size_t>(nnz) * 3u * sizeof(float));
+            const size_t v_opac_bytes = align256_bytes(static_cast<size_t>(nnz) * sizeof(float));
+            const size_t total_compact_bytes = v_mt_bytes + v_gro_bytes + v_opac_bytes;
+            char* compact_blob = nullptr;
+            if (arena_hooks != nullptr) {
+                compact_guard.hooks = arena_hooks;
+                compact_guard.saved_mark = arena_hooks->mark();
+                compact_guard.used_arena = true;
+                compact_blob = arena_hooks->allocate(total_compact_bytes);
+            } else {
+                LFS_CUDA_CHECK_MSG(
+                    cudaMallocAsync(&compact_blob, total_compact_bytes, stream),
+                    "gsplat backward compact_vjp alloc");
+                compact_guard.ptr = compact_blob;
+                compact_guard.stream = stream;
+            }
+            LFS_CUDA_CHECK_MSG(
+                cudaMemsetAsync(compact_blob, 0, total_compact_bytes, stream),
+                "gsplat backward compact_vjp zero");
+            compact_vjp.v_mt = reinterpret_cast<float*>(compact_blob);
+            compact_vjp.v_gro = reinterpret_cast<float*>(compact_blob + v_mt_bytes);
+            compact_vjp.v_opac = reinterpret_cast<float*>(compact_blob + v_mt_bytes + v_gro_bytes);
+            compact_vjp.nnz = nnz;
+        }
+
         const uint32_t* tile_keys32_ptr = tile_keys32;
         auto render_backward = [&](TileRange tiles) {
             rasterize_to_pixels_from_world_3dgs_bwd(
@@ -672,7 +751,8 @@ namespace gsplat_lfs {
                                 .tile_sub_masks = tile_sub_masks,
                                 .unit_rays = cached_unit_rays,
                                 .tile_order = (batches.empty() && C == 1) ? tile_order : nullptr},
-                color_variance, blend_peak_out, grad_planes, edge_weight_fp16, extra_depth, active_vis_gids);
+                color_variance, blend_peak_out, grad_planes, edge_weight_fp16, extra_depth, active_vis_gids,
+                active_visible_splats, compact_vjp);
         };
         GutSubstageProfiler::instance().begin_bwd(stream);
         {
@@ -702,6 +782,27 @@ namespace gsplat_lfs {
                 }
                 if (arena_hooks != nullptr) {
                     arena_hooks->rewind(batch_mark);
+                }
+            }
+            if (compact_vjp.enabled()) {
+                launch_visible_splat_vjp_scatter_kernel(
+                    active_visible_splats,
+                    means, quats, scales, opacities,
+                    compensations, dilations,
+                    active_vis_gids,
+                    viewmats0, gs_dispatched,
+                    compact_vjp,
+                    v_means, v_quats, v_scales, v_opacities,
+                    stream);
+                // Rewind compact_vjp immediately so peak VRAM stays bounded.
+                if (compact_guard.used_arena && compact_guard.hooks != nullptr) {
+                    compact_guard.hooks->rewind(compact_guard.saved_mark);
+                    compact_guard.used_arena = false;
+                } else if (compact_guard.ptr != nullptr) {
+                    LFS_CUDA_CHECK_MSG(
+                        cudaFreeAsync(compact_guard.ptr, compact_guard.stream),
+                        "gsplat backward compact_vjp free");
+                    compact_guard.ptr = nullptr;
                 }
             }
         }

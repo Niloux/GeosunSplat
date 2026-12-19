@@ -60,7 +60,8 @@ namespace gsplat_lfs {
         int32_t* median_ids = nullptr, // lets the micro-tile forward cull sub-tiles
         float* median_deltas = nullptr,
         const int32_t* vis_gids = nullptr,
-        float ring_width = 0.0f);
+        float ring_width = 0.0f,
+        const VisibleSplat* visible_splats = nullptr);
 
     /////////////////////////////////////////////////
     // rasterize_to_pixels_from_world_3dgs - Backward
@@ -124,7 +125,9 @@ namespace gsplat_lfs {
         const RenderGradPlanes& grad_planes = {},
         bool edge_weight_fp16 = false,
         const ExtraDepthBwd& extra_depth = {},
-        const int32_t* vis_gids = nullptr);
+        const int32_t* vis_gids = nullptr,
+        const VisibleSplat* visible_splats = nullptr,
+        const CompactVjpGradBuf& compact_vjp = {});
 
     /////////////////////////////////////////////////
     // rasterize_to_indices_3dgs

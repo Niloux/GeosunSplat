@@ -1439,7 +1439,9 @@ namespace gsplat_lfs {
         const RenderGradPlanes grad_planes,
         const bool edge_weight_fp16,
         const ExtraDepthBwd extra_depth,
-        const int32_t* __restrict__ vis_gids) {
+        const int32_t* __restrict__ vis_gids,
+        const VisibleSplat* __restrict__ visible_splats,
+        const CompactVjpGradBuf compact_vjp) {
         const uint32_t subs = tile_size / kSplatBwdSub;
         uint32_t cid = 0, tile_id = 0, sub_bit = 0, sub_y = 0, sub_x = 0;
         if (footprint.tile_order != nullptr) {
@@ -1811,6 +1813,32 @@ namespace gsplat_lfs {
         if (bin_max < range_start)
             return;
 
+        // Compute 8-row linear rolling-shutter guard after pixel compaction so it is not live
+        // across from_world_pixel_ray / compaction register pressure.
+        bool linear_rs = false;
+        if constexpr (!kGlobalShutter) {
+            if (lane == 0) {
+                const float3 o0 = s_ray_o[0];
+                const float3 o7 = s_ray_o[kSplatBwdSub - 1u];
+                const float inv7 = 1.0f / 7.0f;
+                const float dx = (o7.x - o0.x) * inv7;
+                const float dy = (o7.y - o0.y) * inv7;
+                const float dz = (o7.z - o0.z) * inv7;
+                float delta_max2 = 0.f;
+#pragma unroll
+                for (int u = 1; u < static_cast<int>(kSplatBwdSub) - 1; ++u) {
+                    const float uf = static_cast<float>(u);
+                    const float3 ou = s_ray_o[u];
+                    const float ex = ou.x - (o0.x + uf * dx);
+                    const float ey = ou.y - (o0.y + uf * dy);
+                    const float ez = ou.z - (o0.z + uf * dz);
+                    delta_max2 = fmaxf(delta_max2, ex * ex + ey * ey + ez * ez);
+                }
+                linear_rs = (delta_max2 <= kLinearRsMaxResidualM * kLinearRsMaxResidualM);
+            }
+            linear_rs = (__shfl_sync(0xffffffffu, linear_rs ? 1 : 0, 0) != 0);
+        }
+
         const float sub_x0 = static_cast<float>(sub_x * kSplatBwdSub);
         const float sub_y0 = static_cast<float>(sub_y * kSplatBwdSub);
         const bool cull = footprint.means2d != nullptr && footprint.conics != nullptr &&
@@ -1878,29 +1906,45 @@ namespace gsplat_lfs {
                     rgb[sc] = 0.f;
                 }
                 if (owns) {
-                    const vec3 xyz = means[g];
-                    opac = activated_opacity(opacities[g]);
-                    if (compensations != nullptr)
-                        opac *= compensations[vid];
-                    if (opac >= (1.f / 255.f))
-                        max_grayDist = 2.0f * __logf(255.0f * opac) + 1e-3f;
-                    vec3 scale_init = activated_scale(scales[g]);
-                    if constexpr (kHasRayDepth && kExtraDepth) {
-                        fs_s_mid = free_space_mid_scale(scale_init[0], scale_init[1], scale_init[2]);
-                    }
-                    if (dilations != nullptr)
-                        scale_init = dilated_scale(scale_init, dilations[vid]);
-                    const vec4 quat_init = quats[g];
-                    const mat3 S = mat3(
-                        1.0f / scale_init[0], 0.f, 0.f,
-                        0.f, 1.0f / scale_init[1], 0.f,
-                        0.f, 0.f, 1.0f / scale_init[2]);
-                    Mt = glm::transpose(quat_to_rotmat(quat_init) * S);
-                    if constexpr (kGlobalShutter) {
-                        const float3 o3 = s_ray_o[0];
-                        splat_pos_or_gro = Mt * (vec3{o3.x, o3.y, o3.z} - xyz);
+                    if (visible_splats != nullptr) {
+                        const float4* const vs_ptr = reinterpret_cast<const float4*>(visible_splats + vid);
+                        const float4 f0 = __ldg(vs_ptr + 0);
+                        const float4 f1 = __ldg(vs_ptr + 1);
+                        const float4 f2 = __ldg(vs_ptr + 2);
+                        const float4 f3 = __ldg(vs_ptr + 3);
+                        splat_pos_or_gro = vec3{f0.x, f0.y, f0.z};
+                        opac = f0.w;
+                        fs_s_mid = f1.w;
+                        max_grayDist = f2.w;
+                        Mt = mat3(
+                            f1.x, f1.y, f1.z,
+                            f2.x, f2.y, f2.z,
+                            f3.x, f3.y, f3.z);
                     } else {
-                        splat_pos_or_gro = xyz;
+                        const vec3 xyz = means[g];
+                        opac = activated_opacity(opacities[g]);
+                        if (compensations != nullptr)
+                            opac *= compensations[vid];
+                        if (opac >= (1.f / 255.f))
+                            max_grayDist = 2.0f * __logf(255.0f * opac) + 1e-3f;
+                        vec3 scale_init = activated_scale(scales[g]);
+                        if constexpr (kHasRayDepth && kExtraDepth) {
+                            fs_s_mid = free_space_mid_scale(scale_init[0], scale_init[1], scale_init[2]);
+                        }
+                        if (dilations != nullptr)
+                            scale_init = dilated_scale(scale_init, dilations[vid]);
+                        const vec4 quat_init = quats[g];
+                        const mat3 S = mat3(
+                            1.0f / scale_init[0], 0.f, 0.f,
+                            0.f, 1.0f / scale_init[1], 0.f,
+                            0.f, 0.f, 1.0f / scale_init[2]);
+                        Mt = glm::transpose(quat_to_rotmat(quat_init) * S);
+                        if constexpr (kGlobalShutter) {
+                            const float3 o3 = s_ray_o[0];
+                            splat_pos_or_gro = Mt * (vec3{o3.x, o3.y, o3.z} - xyz);
+                        } else {
+                            splat_pos_or_gro = xyz;
+                        }
                     }
 #pragma unroll
                     for (uint32_t sc = 0; sc < kLoadColors; ++sc) {
@@ -1916,7 +1960,22 @@ namespace gsplat_lfs {
                 // The mean and quaternion/scale VJPs are linear in v_gro and v_Mt, so
                 // the pixels' terms are summed here and pushed through them once.
                 vec3 v_gro_sum{0.f};
+                vec3 v_gro_u_sum{0.f};
                 mat3 v_Mt_sum{0.f};
+                vec3 gro_0{0.f};
+                vec3 d_gro{0.f};
+                if constexpr (!kGlobalShutter) {
+                    if (linear_rs && owns) {
+                        const float3 o0 = s_ray_o[0];
+                        const float3 o7 = s_ray_o[kSplatBwdSub - 1u];
+                        const vec3 do_row{
+                            (o7.x - o0.x) * (1.0f / 7.0f),
+                            (o7.y - o0.y) * (1.0f / 7.0f),
+                            (o7.z - o0.z) * (1.0f / 7.0f)};
+                        gro_0 = Mt * (vec3{o0.x, o0.y, o0.z} - splat_pos_or_gro);
+                        d_gro = Mt * do_row;
+                    }
+                }
                 float v_opacity = 0.f;
                 float dens_w = 0.f;
                 float dens_e = 0.f;
@@ -1950,15 +2009,18 @@ namespace gsplat_lfs {
                         if constexpr (!kGlobalShutter) {
                             xy = s_local_xy[p];
                         }
-                        vec3 o_minus_mu{0.f};
+                        int u = 0;
                         vec3 gro;
                         if constexpr (kGlobalShutter) {
                             gro = splat_pos_or_gro;
                         } else {
-                            const int u = static_cast<int>(row_shutter ? (xy >> 3) : (xy & 7u));
-                            const float3 o3 = s_ray_o[u];
-                            o_minus_mu = vec3{o3.x, o3.y, o3.z} - splat_pos_or_gro;
-                            gro = Mt * o_minus_mu;
+                            u = static_cast<int>(row_shutter ? (xy >> 3) : (xy & 7u));
+                            if (linear_rs) {
+                                gro = gro_0 + static_cast<float>(u) * d_gro;
+                            } else {
+                                const float3 o3 = s_ray_o[u];
+                                gro = Mt * (vec3{o3.x, o3.y, o3.z} - splat_pos_or_gro);
+                            }
                         }
                         const vec3 ray_d{s_ray_dx[p], s_ray_dy[p], s_ray_dz[p]};
                         float depth_scale = 1.0f;
@@ -2221,7 +2283,12 @@ namespace gsplat_lfs {
                                     }
                                     if constexpr (kGlobalShutter) {
                                         v_Mt_sum += glm::outerProduct(v_grd, ray_d);
+                                    } else if (linear_rs) {
+                                        v_Mt_sum += glm::outerProduct(v_grd, ray_d);
+                                        v_gro_u_sum += static_cast<float>(u) * v_gro;
                                     } else {
+                                        const float3 o3 = s_ray_o[u];
+                                        const vec3 o_minus_mu = vec3{o3.x, o3.y, o3.z} - splat_pos_or_gro;
                                         v_Mt_sum += glm::outerProduct(v_grd, ray_d) +
                                                     glm::outerProduct(v_gro, o_minus_mu);
                                     }
@@ -2255,51 +2322,86 @@ namespace gsplat_lfs {
                         }
                     }
                     if (has_geom_grad) {
-                        const vec3 v_mean = -(glm::transpose(Mt) * v_gro_sum);
-                        if constexpr (kGlobalShutter) {
-                            const float3 o3 = s_ray_o[0];
-                            const vec3 o_minus_mu = vec3{o3.x, o3.y, o3.z} - means[g];
-                            v_Mt_sum += glm::outerProduct(v_gro_sum, o_minus_mu);
+                        if constexpr (!kGlobalShutter) {
+                            if (linear_rs) {
+                                const float3 o0 = s_ray_o[0];
+                                const float3 o7 = s_ray_o[kSplatBwdSub - 1u];
+                                const vec3 o0_minus_mu = vec3{o0.x, o0.y, o0.z} - splat_pos_or_gro;
+                                const vec3 do_row{
+                                    (o7.x - o0.x) * (1.0f / 7.0f),
+                                    (o7.y - o0.y) * (1.0f / 7.0f),
+                                    (o7.z - o0.z) * (1.0f / 7.0f)};
+                                v_Mt_sum += glm::outerProduct(v_gro_sum, o0_minus_mu) +
+                                            glm::outerProduct(v_gro_u_sum, do_row);
+                            }
                         }
-                        const vec4 quat = quats[g];
-                        vec3 scale_act = activated_scale(scales[g]);
-                        if (dilations != nullptr)
-                            scale_act = dilated_scale(scale_act, dilations[vid]);
-                        vec3 v_scale{0.f};
-                        vec4 v_quat{0.f};
-                        quat_scale_to_preci_half_vjp(
-                            quat, scale_act, quat_to_rotmat(quat), glm::transpose(v_Mt_sum), v_quat, v_scale);
-                        float* v_mean_ptr = reinterpret_cast<float*>(v_means) + 3 * g;
-                        if (v_mean.x != 0.f)
-                            gpuAtomicAdd(v_mean_ptr, v_mean.x);
-                        if (v_mean.y != 0.f)
-                            gpuAtomicAdd(v_mean_ptr + 1, v_mean.y);
-                        if (v_mean.z != 0.f)
-                            gpuAtomicAdd(v_mean_ptr + 2, v_mean.z);
-                        float* v_scale_ptr = reinterpret_cast<float*>(v_scales) + 3 * g;
-                        const vec3 scale_chain = log_scale_chain(scale_act, scales, dilations, g);
-                        const vec3 v_log_scale = v_scale * scale_chain;
-                        if (v_log_scale.x != 0.f)
-                            gpuAtomicAdd(v_scale_ptr, v_log_scale.x);
-                        if (v_log_scale.y != 0.f)
-                            gpuAtomicAdd(v_scale_ptr + 1, v_log_scale.y);
-                        if (v_log_scale.z != 0.f)
-                            gpuAtomicAdd(v_scale_ptr + 2, v_log_scale.z);
-                        float* v_quat_ptr = reinterpret_cast<float*>(v_quats) + 4 * g;
-                        if (v_quat.x != 0.f)
-                            gpuAtomicAdd(v_quat_ptr, v_quat.x);
-                        if (v_quat.y != 0.f)
-                            gpuAtomicAdd(v_quat_ptr + 1, v_quat.y);
-                        if (v_quat.z != 0.f)
-                            gpuAtomicAdd(v_quat_ptr + 2, v_quat.z);
-                        if (v_quat.w != 0.f)
-                            gpuAtomicAdd(v_quat_ptr + 3, v_quat.w);
+                        if (compact_vjp.enabled()) {
+                            float* const v_mt_ptr = compact_vjp.v_mt + static_cast<size_t>(vid) * 9u;
+                            if (v_Mt_sum[0][0] != 0.f) gpuAtomicAdd(v_mt_ptr + 0, v_Mt_sum[0][0]);
+                            if (v_Mt_sum[0][1] != 0.f) gpuAtomicAdd(v_mt_ptr + 1, v_Mt_sum[0][1]);
+                            if (v_Mt_sum[0][2] != 0.f) gpuAtomicAdd(v_mt_ptr + 2, v_Mt_sum[0][2]);
+                            if (v_Mt_sum[1][0] != 0.f) gpuAtomicAdd(v_mt_ptr + 3, v_Mt_sum[1][0]);
+                            if (v_Mt_sum[1][1] != 0.f) gpuAtomicAdd(v_mt_ptr + 4, v_Mt_sum[1][1]);
+                            if (v_Mt_sum[1][2] != 0.f) gpuAtomicAdd(v_mt_ptr + 5, v_Mt_sum[1][2]);
+                            if (v_Mt_sum[2][0] != 0.f) gpuAtomicAdd(v_mt_ptr + 6, v_Mt_sum[2][0]);
+                            if (v_Mt_sum[2][1] != 0.f) gpuAtomicAdd(v_mt_ptr + 7, v_Mt_sum[2][1]);
+                            if (v_Mt_sum[2][2] != 0.f) gpuAtomicAdd(v_mt_ptr + 8, v_Mt_sum[2][2]);
+                            float* const v_gro_ptr = compact_vjp.v_gro + static_cast<size_t>(vid) * 3u;
+                            if (v_gro_sum.x != 0.f) gpuAtomicAdd(v_gro_ptr + 0, v_gro_sum.x);
+                            if (v_gro_sum.y != 0.f) gpuAtomicAdd(v_gro_ptr + 1, v_gro_sum.y);
+                            if (v_gro_sum.z != 0.f) gpuAtomicAdd(v_gro_ptr + 2, v_gro_sum.z);
+                        } else {
+                            const vec3 v_mean = -(glm::transpose(Mt) * v_gro_sum);
+                            if constexpr (kGlobalShutter) {
+                                const float3 o3 = s_ray_o[0];
+                                const vec3 o_minus_mu = vec3{o3.x, o3.y, o3.z} - means[g];
+                                v_Mt_sum += glm::outerProduct(v_gro_sum, o_minus_mu);
+                            }
+                            const vec4 quat = quats[g];
+                            vec3 scale_act = activated_scale(scales[g]);
+                            if (dilations != nullptr)
+                                scale_act = dilated_scale(scale_act, dilations[vid]);
+                            vec3 v_scale{0.f};
+                            vec4 v_quat{0.f};
+                            quat_scale_to_preci_half_vjp(
+                                quat, scale_act, quat_to_rotmat(quat), glm::transpose(v_Mt_sum), v_quat, v_scale);
+                            float* v_mean_ptr = reinterpret_cast<float*>(v_means) + 3 * g;
+                            if (v_mean.x != 0.f)
+                                gpuAtomicAdd(v_mean_ptr, v_mean.x);
+                            if (v_mean.y != 0.f)
+                                gpuAtomicAdd(v_mean_ptr + 1, v_mean.y);
+                            if (v_mean.z != 0.f)
+                                gpuAtomicAdd(v_mean_ptr + 2, v_mean.z);
+                            float* v_scale_ptr = reinterpret_cast<float*>(v_scales) + 3 * g;
+                            const vec3 scale_chain = log_scale_chain(scale_act, scales, dilations, g);
+                            const vec3 v_log_scale = v_scale * scale_chain;
+                            if (v_log_scale.x != 0.f)
+                                gpuAtomicAdd(v_scale_ptr, v_log_scale.x);
+                            if (v_log_scale.y != 0.f)
+                                gpuAtomicAdd(v_scale_ptr + 1, v_log_scale.y);
+                            if (v_log_scale.z != 0.f)
+                                gpuAtomicAdd(v_scale_ptr + 2, v_log_scale.z);
+                            float* v_quat_ptr = reinterpret_cast<float*>(v_quats) + 4 * g;
+                            if (v_quat.x != 0.f)
+                                gpuAtomicAdd(v_quat_ptr, v_quat.x);
+                            if (v_quat.y != 0.f)
+                                gpuAtomicAdd(v_quat_ptr + 1, v_quat.y);
+                            if (v_quat.z != 0.f)
+                                gpuAtomicAdd(v_quat_ptr + 2, v_quat.z);
+                            if (v_quat.w != 0.f)
+                                gpuAtomicAdd(v_quat_ptr + 3, v_quat.w);
+                        }
                     }
-                    if (compensations != nullptr)
-                        v_opacity *= compensations[vid];
-                    const float v_raw_opac = v_opacity * geosun::splat::core::sigmoid_derivative_from_logit(opacities[g]);
-                    if (v_raw_opac != 0.f)
-                        gpuAtomicAdd(v_opacities + g, v_raw_opac);
+                    if (compact_vjp.enabled()) {
+                        if (v_opacity != 0.f)
+                            gpuAtomicAdd(compact_vjp.v_opac + vid, v_opacity);
+                    } else {
+                        if (compensations != nullptr)
+                            v_opacity *= compensations[vid];
+                        const float v_raw_opac = v_opacity * geosun::splat::core::sigmoid_derivative_from_logit(opacities[g]);
+                        if (v_raw_opac != 0.f)
+                            gpuAtomicAdd(v_opacities + g, v_raw_opac);
+                    }
                     if (do_dens) {
                         if (densification_weight != nullptr && dens_w != 0.f)
                             gpuAtomicAdd(densification_weight + g, dens_w);
@@ -2411,7 +2513,16 @@ namespace gsplat_lfs {
         const RenderGradPlanes& grad_planes,
         const bool edge_weight_fp16,
         const ExtraDepthBwd& extra_depth,
-        const int32_t* vis_gids) {
+        const int32_t* vis_gids,
+        const VisibleSplat* visible_splats,
+        const CompactVjpGradBuf& compact_vjp) {
+        const bool gs_dispatched = bwd_splat_dispatches_global_shutter(
+            global_shutter, perfect_pinhole, camera_model, footprint.unit_rays);
+        // Consumer contract: VisibleSplat::xyz_or_gro_opac and compact_vjp deferred outerProduct
+        // require kGlobalShutter_dispatched == is_global_shutter_launch(rs_type, viewmats1).
+        const bool gs_contract_ok = (gs_dispatched == global_shutter);
+        const VisibleSplat* const safe_visible_splats = gs_contract_ok ? visible_splats : nullptr;
+        const CompactVjpGradBuf safe_compact_vjp = gs_contract_ok ? compact_vjp : CompactVjpGradBuf{};
         auto launch_splat = [&](auto kernel) {
             cudaFuncSetAttribute(kernel, cudaFuncAttributePreferredSharedMemoryCarveout,
                                  cudaSharedmemCarveoutMaxShared);
@@ -2431,7 +2542,8 @@ namespace gsplat_lfs {
                 reinterpret_cast<vec3*>(v_scales),
                 v_colors, v_opacities, densification_weight, densification_error, densification_error_map,
                 edge_weight_map, edge_score_out, tiles, footprint, color_variance, blend_peak_out,
-                grad_planes, edge_weight_fp16, extra_depth, vis_gids);
+                grad_planes, edge_weight_fp16, extra_depth, vis_gids,
+                safe_visible_splats, safe_compact_vjp);
             LFS_CUDA_LAUNCH_CHECK(stream, "gsplat.rasterize_to_pixels_bwd_splat");
         };
         const bool edges = edge_weight_map != nullptr && edge_score_out != nullptr;
@@ -2493,7 +2605,8 @@ namespace gsplat_lfs {
         cudaStream_t stream, TileRange tiles, const ScreenFootprint& footprint,
         const ColorVarianceRender& color_variance, float* blend_peak_out,
         const RenderGradPlanes& grad_planes, bool edge_weight_fp16,
-        const ExtraDepthBwd& extra_depth, const int32_t* vis_gids);
+        const ExtraDepthBwd& extra_depth, const int32_t* vis_gids,
+        const VisibleSplat* visible_splats, const CompactVjpGradBuf& compact_vjp);
 
     void launch_bwd_splat_extra_cdim8(
         dim3 grid, dim3 threads, bool global_shutter, bool perfect_pinhole,
@@ -2515,7 +2628,8 @@ namespace gsplat_lfs {
         cudaStream_t stream, TileRange tiles, const ScreenFootprint& footprint,
         const ColorVarianceRender& color_variance, float* blend_peak_out,
         const RenderGradPlanes& grad_planes, bool edge_weight_fp16,
-        const ExtraDepthBwd& extra_depth, const int32_t* vis_gids);
+        const ExtraDepthBwd& extra_depth, const int32_t* vis_gids,
+        const VisibleSplat* visible_splats, const CompactVjpGradBuf& compact_vjp);
 
     template <uint32_t CDIM>
     void launch_rasterize_to_pixels_from_world_3dgs_bwd_kernel(
@@ -2567,7 +2681,9 @@ namespace gsplat_lfs {
         const RenderGradPlanes& grad_planes,
         const bool edge_weight_fp16,
         const ExtraDepthBwd& extra_depth,
-        const int32_t* vis_gids) {
+        const int32_t* vis_gids,
+        const VisibleSplat* visible_splats,
+        const CompactVjpGradBuf& compact_vjp) {
         const bool packed = false; // Only support non-packed for now
         const uint32_t tile_width = (image_width + tile_size - 1) / tile_size;
         const uint32_t tile_height = (image_height + tile_size - 1) / tile_size;
@@ -2654,7 +2770,7 @@ namespace gsplat_lfs {
                             densification_weight, densification_error, densification_error_map,
                             edge_weight_map, edge_score_out, stream, tiles, footprint,
                             color_variance, blend_peak_out, grad_planes, edge_weight_fp16,
-                            extra_depth, vis_gids);
+                            extra_depth, vis_gids, visible_splats, compact_vjp);
                         return;
                     }
                 } else if constexpr (CDIM == 8) {
@@ -2671,7 +2787,7 @@ namespace gsplat_lfs {
                                 densification_weight, densification_error, densification_error_map,
                                 edge_weight_map, edge_score_out, stream, tiles, footprint,
                                 color_variance, blend_peak_out, grad_planes, edge_weight_fp16,
-                                extra_depth, vis_gids);
+                                extra_depth, vis_gids, visible_splats, compact_vjp);
                             return;
                         }
                         // Non-value-only CDIM=8 Extra falls through to the per-pixel backward kernel.
@@ -2687,7 +2803,7 @@ namespace gsplat_lfs {
                             densification_weight, densification_error, densification_error_map,
                             edge_weight_map, edge_score_out, stream, tiles, footprint,
                             color_variance, blend_peak_out, grad_planes, edge_weight_fp16,
-                            extra_depth, vis_gids);
+                            extra_depth, vis_gids, visible_splats, compact_vjp);
                         return;
                     }
                 } else if constexpr (CDIM == 1) {
@@ -2703,7 +2819,7 @@ namespace gsplat_lfs {
                             densification_weight, densification_error, densification_error_map,
                             edge_weight_map, edge_score_out, stream, tiles, footprint,
                             color_variance, blend_peak_out, grad_planes, edge_weight_fp16,
-                            extra_depth, vis_gids);
+                            extra_depth, vis_gids, visible_splats, compact_vjp);
                         return;
                     }
                 }
@@ -2719,7 +2835,7 @@ namespace gsplat_lfs {
                         densification_weight, densification_error, densification_error_map,
                         edge_weight_map, edge_score_out, stream, tiles, footprint,
                         color_variance, blend_peak_out, grad_planes, edge_weight_fp16,
-                        extra_depth, vis_gids);
+                        extra_depth, vis_gids, visible_splats, compact_vjp);
                     return;
                 }
             }
@@ -2863,6 +2979,8 @@ namespace gsplat_lfs {
         const RenderGradPlanes& grad_planes,                                   \
         bool edge_weight_fp16,                                                 \
         const ExtraDepthBwd& extra_depth,                                      \
-        const int32_t* vis_gids);
+        const int32_t* vis_gids,                                               \
+        const VisibleSplat* visible_splats,                                    \
+        const CompactVjpGradBuf& compact_vjp);
 
 } // namespace gsplat_lfs

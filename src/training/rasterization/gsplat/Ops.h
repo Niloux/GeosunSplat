@@ -242,6 +242,48 @@ namespace gsplat_lfs {
     };
     static_assert(sizeof(VisibleSplat) == 64);
 
+    struct CompactVjpGradBuf {
+        float* v_mt = nullptr;    // [nnz, 9] column-major mat3 gradient
+        float* v_gro = nullptr;   // [nnz, 3]
+        float* v_opac = nullptr;  // [nnz] pre-compensation opacity grad
+        uint32_t nnz = 0;
+        [[nodiscard]] __host__ __device__ bool enabled() const noexcept {
+            return nnz > 0 && v_mt != nullptr && v_gro != nullptr && v_opac != nullptr;
+        }
+    };
+    inline constexpr float kLinearRsMaxResidualM = 1e-4f;
+
+    inline bool fwd_micro_dispatches_global_shutter(
+        const bool global_shutter,
+        const bool perfect_pinhole,
+        const ::CameraModelType camera_model,
+        const float* unit_rays) {
+        const bool cached_rays = !perfect_pinhole && unit_rays != nullptr &&
+                                 camera_model != ::CameraModelType::PINHOLE &&
+                                 camera_model != ::CameraModelType::ORTHO;
+        return global_shutter && (perfect_pinhole || cached_rays);
+    }
+
+    inline bool bwd_splat_dispatches_global_shutter(
+        const bool global_shutter,
+        const bool perfect_pinhole,
+        const ::CameraModelType camera_model,
+        const float* unit_rays) {
+        const bool cached_rays = !perfect_pinhole && unit_rays != nullptr &&
+                                 camera_model != ::CameraModelType::PINHOLE;
+        return global_shutter && (perfect_pinhole || cached_rays);
+    }
+
+    void launch_visible_splat_vjp_scatter_kernel(
+        const VisibleSplat* visible_splats,
+        const float* means, const float* quats, const float* scales, const float* opacities,
+        const float* compensations, const float* dilations,
+        const int32_t* vis_gids,
+        const float* viewmats0, bool global_shutter,
+        const CompactVjpGradBuf& compact_vjp,
+        float* v_means, float* v_quats, float* v_scales, float* v_opacities,
+        cudaStream_t stream);
+
     void projection_ut_3dgs_compact(
         const float* means,
         const float* quats,
@@ -331,7 +373,8 @@ namespace gsplat_lfs {
         int32_t* median_ids = nullptr, // lets the micro-tile forward cull sub-tiles
         float* median_deltas = nullptr,
         const int32_t* vis_gids = nullptr,
-        float ring_width = 0.0f);
+        float ring_width = 0.0f,
+        const VisibleSplat* visible_splats = nullptr);
 
     //=========================================================================
     // Rasterization - Backward
@@ -551,7 +594,9 @@ namespace gsplat_lfs {
         const RenderGradPlanes& grad_planes = {},
         bool edge_weight_fp16 = false,
         const ExtraDepthBwd& extra_depth = {},
-        const int32_t* vis_gids = nullptr);
+        const int32_t* vis_gids = nullptr,
+        const VisibleSplat* visible_splats = nullptr,
+        const CompactVjpGradBuf& compact_vjp = {});
 
     //=========================================================================
     // High-level API: Fully fused rasterization with SH evaluation
@@ -725,6 +770,7 @@ namespace gsplat_lfs {
         const IntersectArenaHooks* arena_hooks = nullptr,
         const int32_t* vis_gids = nullptr,
         uint32_t nnz = 0,
-        const float* sh0_clamp_ref = nullptr);
+        const float* sh0_clamp_ref = nullptr,
+        const VisibleSplat* visible_splats = nullptr);
 
 } // namespace gsplat_lfs

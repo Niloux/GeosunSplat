@@ -1670,7 +1670,10 @@ namespace geosun::splat::training {
             }
 
             std::optional<gsplat_lfs::IntersectArenaHooks> bwd_arena_hooks;
-            if (ctx.phase_arena && (!ctx.batches.empty() || (ctx.vis_gids_ptr != nullptr && static_cast<bool>(on_sh_colors_ready)))) {
+            if (ctx.phase_arena &&
+                (!ctx.batches.empty() ||
+                 (ctx.vis_gids_ptr != nullptr && ctx.nnz > 0 && ctx.visible_splats_ptr != nullptr) ||
+                 (ctx.vis_gids_ptr != nullptr && static_cast<bool>(on_sh_colors_ready)))) {
                 auto make_bwd_oom_error = [](const size_t bytes) {
                     return geosun::splat::Exception(geosun::splat::make_error(geosun::splat::ErrorInit{
                         .code = geosun::splat::ErrorCode::ResourceExhausted,
@@ -1799,7 +1802,8 @@ namespace geosun::splat::training {
                 bwd_arena_hooks ? &*bwd_arena_hooks : nullptr,
                 ctx.vis_gids_ptr,
                 ctx.nnz,
-                sh0_clamp_ref_ptr);
+                sh0_clamp_ref_ptr,
+                ctx.visible_splats_ptr);
 
             gsplat_lfs::flatten_scale_grad(ctx.scales.ptr<float>(), v_scales_ptr, N, flatten_weight, stream);
             optimizer.set_ray_depth_view(ctx.cam_position_ptr, ctx.far_plane);
