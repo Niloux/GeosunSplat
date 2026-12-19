@@ -521,63 +521,21 @@ namespace geosun::splat::app {
             return true;
         }
         std::error_code ec;
-        const auto trainer_cfg = dir / "trainer.json";
-        if (!geosun::splat::core::native_fs::is_regular_file(trainer_cfg, ec)) {
-            const auto bundle_path = dir / "scene.dat";
-            if (!geosun::splat::core::native_fs::is_regular_file(bundle_path, ec)) {
-                if (dir != previous_data_path) {
-                    params_.cropbox.reset();
-                    params_.cropbox_rotation.reset();
-                }
-                return true;
+        const auto bundle_path = dir / "scene.dat";
+        if (!geosun::splat::core::native_fs::is_regular_file(bundle_path, ec)) {
+            if (dir != previous_data_path) {
+                params_.cropbox.reset();
+                params_.cropbox_rotation.reset();
             }
-
-            const auto bundle = geosun::splat::io::read_scene_bundle_cached(bundle_path);
-            if (!bundle) {
-                error_out = bundle.error();
-                LOG_ERROR("Failed to auto-load dataset bundle '{}': {}",
-                          geosun::splat::core::path_to_utf8(bundle_path), error_out);
-                return false;
-            }
-
-            auto base_params = default_training_parameters();
-            if (params_.dataset.output_path_explicit && !params_.dataset.output_path.empty()) {
-                base_params.dataset.output_path = params_.dataset.output_path;
-                base_params.dataset.output_path_explicit = true;
-            }
-            base_params.dataset.data_path = dir;
-
-            if (const auto res = geosun::splat::io::apply_scene_bundle_policy(base_params, **bundle); !res) {
-                error_out = res.error();
-                LOG_ERROR("Failed to apply scene policy for '{}': {}",
-                          geosun::splat::core::path_to_utf8(bundle_path), error_out);
-                return false;
-            }
-
-            if (const auto norm = normalize_loaded_training_parameters(base_params, /*apply_step_scaling=*/false);
-                !norm) {
-                error_out = norm.error();
-                LOG_ERROR("Invalid scene policy parameters for '{}': {}",
-                          geosun::splat::core::path_to_utf8(bundle_path), error_out);
-                return false;
-            }
-
-            params_ = std::move(base_params);
-            params_.dataset.data_path = dir;
-            if (!params_.dataset.output_path.empty()) {
-                params_.dataset.output_path_explicit = true;
-            } else {
-                params_.dataset.output_path = geosun::splat::core::param::default_dataset_output_path(dir);
-                params_.dataset.output_path_explicit = false;
-            }
-
-            loaded_config_path_.clear();
-            out_auto_loaded = true;
-            LOG_INFO("Auto-applied scene bundle policy: {} (iterations={}, max_cap={})",
-                     geosun::splat::core::path_to_utf8(bundle_path),
-                     params_.optimization.iterations,
-                     params_.optimization.max_cap);
             return true;
+        }
+
+        const auto bundle = geosun::splat::io::read_scene_bundle_cached(bundle_path);
+        if (!bundle) {
+            error_out = bundle.error();
+            LOG_ERROR("Failed to auto-load dataset bundle '{}': {}",
+                      geosun::splat::core::path_to_utf8(bundle_path), error_out);
+            return false;
         }
 
         auto base_params = default_training_parameters();
@@ -587,36 +545,36 @@ namespace geosun::splat::app {
         }
         base_params.dataset.data_path = dir;
 
-        auto loaded = geosun::splat::core::param::read_training_parameters_from_json(trainer_cfg, base_params);
-        if (!loaded) {
-            error_out = geosun::splat::format_for_developer(loaded.error());
-            LOG_ERROR("Failed to auto-load dataset config '{}': {}",
-                      geosun::splat::core::path_to_utf8(trainer_cfg), error_out);
+        if (const auto res = geosun::splat::io::apply_scene_bundle_policy(base_params, **bundle); !res) {
+            error_out = res.error();
+            LOG_ERROR("Failed to apply scene policy for '{}': {}",
+                      geosun::splat::core::path_to_utf8(bundle_path), error_out);
             return false;
         }
 
-        if (const auto norm = normalize_loaded_training_parameters(*loaded); !norm) {
+        if (const auto norm = normalize_loaded_training_parameters(base_params, /*apply_step_scaling=*/false);
+            !norm) {
             error_out = norm.error();
-            LOG_ERROR("Invalid scaled dataset config '{}': {}",
-                      geosun::splat::core::path_to_utf8(trainer_cfg), error_out);
+            LOG_ERROR("Invalid scene policy parameters for '{}': {}",
+                      geosun::splat::core::path_to_utf8(bundle_path), error_out);
             return false;
         }
 
-        params_ = std::move(*loaded);
+        params_ = std::move(base_params);
         params_.dataset.data_path = dir;
         if (!params_.dataset.output_path.empty()) {
-            params_.dataset.output_path_explicit = true;
-        } else if (base_params.dataset.output_path_explicit && !base_params.dataset.output_path.empty()) {
-            params_.dataset.output_path = base_params.dataset.output_path;
             params_.dataset.output_path_explicit = true;
         } else {
             params_.dataset.output_path = geosun::splat::core::param::default_dataset_output_path(dir);
             params_.dataset.output_path_explicit = false;
         }
 
-        loaded_config_path_ = trainer_cfg;
+        loaded_config_path_.clear();
         out_auto_loaded = true;
-        LOG_INFO("Auto-loaded dataset config: {}", geosun::splat::core::path_to_utf8(trainer_cfg));
+        LOG_INFO("Auto-applied scene bundle policy: {} (iterations={}, max_cap={})",
+                 geosun::splat::core::path_to_utf8(bundle_path),
+                 params_.optimization.iterations,
+                 params_.optimization.max_cap);
         return true;
     }
 

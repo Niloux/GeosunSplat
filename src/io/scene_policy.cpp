@@ -115,7 +115,29 @@ namespace geosun::splat::io {
         const ScenePolicyOptions& options) {
         auto& opt = params.optimization;
 
-        if (!options.explicit_cropbox && !params.cropbox.has_value()) {
+        const bool explicit_use_depth_loss =
+            options.explicit_use_depth_loss || params.overrides.has_optimization_key("use_depth_loss");
+        const bool explicit_use_normal_loss =
+            options.explicit_use_normal_loss || params.overrides.has_optimization_key("use_normal_loss");
+        const bool explicit_cropbox =
+            options.explicit_cropbox || params.overrides.cropbox.has_value();
+        const bool explicit_steps_scaler =
+            options.explicit_steps_scaler ||
+            (params.overrides.has_optimization_key("steps_scaler") && !options.explicit_iterations.has_value());
+        const std::optional<size_t> explicit_iterations =
+            options.explicit_iterations
+                ? options.explicit_iterations
+                : ((params.overrides.has_optimization_key("iterations") && !explicit_steps_scaler)
+                       ? std::optional<size_t>(opt.iterations)
+                       : std::nullopt);
+        const std::optional<int> explicit_max_cap =
+            options.explicit_max_cap
+                ? options.explicit_max_cap
+                : (params.overrides.has_optimization_key("max_cap")
+                       ? std::optional<int>(opt.max_cap)
+                       : std::nullopt);
+
+        if (!explicit_cropbox && !params.cropbox.has_value()) {
             if ((bundle.flags & SceneBundle::kFlagHasCropbox) != 0) {
                 std::array<float, 6> box{};
                 for (size_t i = 0; i < 6; ++i) {
@@ -150,10 +172,10 @@ namespace geosun::splat::io {
         }
 
         if ((bundle.flags & SceneBundle::kFlagHasSupervision) == 0) {
-            if (!options.explicit_use_depth_loss) {
+            if (!explicit_use_depth_loss) {
                 opt.use_depth_loss = false;
             }
-            if (!options.explicit_use_normal_loss) {
+            if (!explicit_use_normal_loss) {
                 opt.use_normal_loss = false;
             }
         }
@@ -172,16 +194,16 @@ namespace geosun::splat::io {
         }
 
         size_t target_iters = opt.iterations;
-        if (options.explicit_iterations) {
-            target_iters = *options.explicit_iterations;
-        } else if (options.apply_adaptive_schedule && !options.explicit_steps_scaler && train_images > 0) {
+        if (explicit_iterations) {
+            target_iters = *explicit_iterations;
+        } else if (options.apply_adaptive_schedule && !explicit_steps_scaler && train_images > 0) {
             const double raw = static_cast<double>(opt.iterations) *
                                std::pow(static_cast<double>(train_images) / 550.0, 0.6);
             const double clamped = std::clamp(raw, 20000.0, 120000.0);
             target_iters = static_cast<size_t>(std::llround(clamped / 1000.0) * 1000LL);
         }
 
-        if (options.explicit_steps_scaler) {
+        if (explicit_steps_scaler) {
             opt.iterations = target_iters;
         } else if (target_iters == opt.iterations) {
             opt.steps_scaler = 1.0f;
@@ -196,8 +218,8 @@ namespace geosun::splat::io {
             }
         }
 
-        if (options.explicit_max_cap) {
-            opt.max_cap = *options.explicit_max_cap;
+        if (explicit_max_cap) {
+            opt.max_cap = *explicit_max_cap;
         } else if (options.apply_adaptive_schedule && (train_images > 0 || bundle.geom_point_count > 0)) {
             const double vram_gb =
                 (options.vram_gb_override && std::isfinite(*options.vram_gb_override) &&

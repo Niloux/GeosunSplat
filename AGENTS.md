@@ -15,7 +15,6 @@ This repository holds `GeosunSplat`, a native C++23/CUDA 3D Gaussian Splatting t
 - `src/io/`: Dataset loaders, native nvJPEG pipelined loader, checkpoints, PLY/SOG I/O (`gsplat_io`, `gsplat_io_cuda`).
 - `src/core/`: Tensor runtime, CUDA kernels, memory arena, LPIPS evaluation kernels (`src/core/nn`), parameters, logger, runtime path resolution, crash handler (`gsplat_core`, `gsplat_core_cuda`, `gsplat_tensor_kernels`, `gsplat_nn_kernels`, `gsplat_logger`).
 - `src/geometry/`: `EuclideanTransform`, `BoundingBox`, and geometry utilities (`gsplat_geometry`).
-- `src/diagnostics/`: Structured diagnostic reporting (`gsplat_diagnostics`).
 - `cmake/vcpkg-overlays/`: Vendored vcpkg overlay ports (`nlohmann-json`, `zlib`) referenced by `vcpkg-configuration.json`.
 - `tests/`: Minimal CTest/GTest regression suite (`geosunsplat_tests`, enabled with `-DGSPLAT_BUILD_TESTS=ON`).
 

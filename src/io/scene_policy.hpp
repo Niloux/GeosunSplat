@@ -13,6 +13,8 @@ namespace geosun::splat::io {
 
     [[nodiscard]] std::optional<double> query_training_gpu_vram_gib();
 
+    // Explicit flags from CLI (here) and --config (params.overrides) both win over scene_policy;
+    // options.* take precedence over params.overrides when both are present.
     struct ScenePolicyOptions {
         bool apply_adaptive_schedule = true;
         std::optional<size_t> explicit_iterations;

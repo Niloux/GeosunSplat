@@ -8,14 +8,17 @@
 #include "core/logger.hpp"
 #include "core/parameters.hpp"
 #include "core/path_utils.hpp"
+#include "io/scene_bundle.hpp"
 
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
 
+#include <array>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -109,51 +112,167 @@ namespace {
         EXPECT_FALSE(res.has_value());
     }
 
-    TEST(CliAndParamsTest, AutoLoadsTrainerJsonFromDatasetDirectory) {
-        ScopedTempDir root("trainer_json");
+    TEST(CliAndParamsTest, DoesNotAutoDiscoverLegacyTrainerJsonInDataDir) {
+        ScopedTempDir root("no_auto_trainer_json");
         const auto data_dir = root.path / "dataset";
         const auto out_dir = root.path / "output";
         std::error_code ec;
         fs::create_directories(data_dir, ec);
 
         {
-            auto opt = geosun::splat::core::param::OptimizationParameters::mrnf_defaults();
-            opt.iterations = 12345;
-            opt.max_cap = 1500000;
-            nlohmann::json cfg;
-            cfg["optimization"] = opt.to_json();
+            nlohmann::json cfg = {
+                {"optimization",
+                 {
+                     {"iterations", 12345},
+                     {"max_cap", 1500000},
+                     {"color_variance_weight", 0.25},
+                 }},
+            };
             std::ofstream ofs(data_dir / "trainer.json", std::ios::binary);
+            ofs << cfg.dump(2);
+        }
+
+        const auto defaults = geosun::splat::core::param::OptimizationParameters::mrnf_defaults();
+        const std::string data_utf8 = geosun::splat::core::path_to_utf8(data_dir);
+        const std::string out_utf8 = geosun::splat::core::path_to_utf8(out_dir);
+
+        // Without scene.dat: ignores trainer.json and uses mrnf_defaults().
+        {
+            const char* argv[] = {"GeosunSplat.exe", "--headless", "-d", data_utf8.c_str(), "-o", out_utf8.c_str()};
+            auto res = geosun::splat::app::parse_cli(6, argv, true);
+            ASSERT_TRUE(res.has_value()) << res.error();
+            ASSERT_TRUE(res->params != nullptr);
+            EXPECT_TRUE(res->config_path.empty());
+            EXPECT_EQ(res->params->optimization.iterations, defaults.iterations);
+            EXPECT_EQ(res->params->optimization.max_cap, defaults.max_cap);
+            EXPECT_FLOAT_EQ(res->params->optimization.color_variance_weight, defaults.color_variance_weight);
+        }
+
+        // With scene.dat: still ignores trainer.json and adapts from scene_policy.
+        geosun::splat::io::SceneBundle bundle;
+        bundle.flags = geosun::splat::io::SceneBundle::kFlagHasSupervision |
+                       geosun::splat::io::SceneBundle::kFlagHasMasks;
+        bundle.registered_images = 588;
+        bundle.selected_images = 588;
+        bundle.geom_point_count = 881'495;
+        ASSERT_TRUE(geosun::splat::io::write_scene_bundle(data_dir / "scene.dat", bundle).has_value());
+
+        {
+            const char* argv[] = {"GeosunSplat.exe", "--headless", "-d", data_utf8.c_str(), "-o", out_utf8.c_str()};
+            auto res = geosun::splat::app::parse_cli(6, argv, true);
+            ASSERT_TRUE(res.has_value()) << res.error();
+            ASSERT_TRUE(res->params != nullptr);
+            EXPECT_TRUE(res->config_path.empty());
+            EXPECT_EQ(res->params->optimization.iterations, 31'000u);
+            EXPECT_EQ(res->params->optimization.max_cap, 2'600'000);
+            EXPECT_FLOAT_EQ(res->params->optimization.color_variance_weight, defaults.color_variance_weight);
+        }
+    }
+
+    TEST(CliAndParamsTest, PartialConfigExplicitKeysWinOverScenePolicyWhileOmittedKeysAdapt) {
+        ScopedTempDir root("partial_config_policy");
+        const auto data_dir = root.path / "dataset";
+        const auto out_dir = root.path / "output";
+        const auto cfg_path = root.path / "partial.json";
+        std::error_code ec;
+        fs::create_directories(data_dir, ec);
+
+        geosun::splat::io::SceneBundle bundle;
+        bundle.flags = geosun::splat::io::SceneBundle::kFlagHasSupervision |
+                       geosun::splat::io::SceneBundle::kFlagHasDepths |
+                       geosun::splat::io::SceneBundle::kFlagHasNormals |
+                       geosun::splat::io::SceneBundle::kFlagHasMasks |
+                       geosun::splat::io::SceneBundle::kFlagHasCropbox;
+        bundle.registered_images = 588;
+        bundle.selected_images = 588;
+        bundle.geom_point_count = 881'495;
+        bundle.cropbox = {-10.0, -20.0, -5.0, 15.0, 25.0, 12.0};
+        ASSERT_TRUE(geosun::splat::io::write_scene_bundle(data_dir / "scene.dat", bundle).has_value());
+
+        {
+            nlohmann::json cfg = {
+                {"iterations", 12000},
+                {"use_depth_loss", false},
+                {"color_variance_weight", 0.09},
+                {"vis_opacity_entropy_reg", 0.55},
+                {"gut_vis_opacity_entropy_reg", 0.25},
+                {"sky_nullspace_reg", 0.075},
+            };
+            std::ofstream ofs(cfg_path, std::ios::binary);
             ofs << cfg.dump(2);
         }
 
         const std::string data_utf8 = geosun::splat::core::path_to_utf8(data_dir);
         const std::string out_utf8 = geosun::splat::core::path_to_utf8(out_dir);
-        const char* argv[] = {"GeosunSplat.exe", "--headless", "-d", data_utf8.c_str(), "-o", out_utf8.c_str()};
-        auto res = geosun::splat::app::parse_cli(6, argv, true);
-        ASSERT_TRUE(res.has_value()) << res.error();
-        ASSERT_TRUE(res->params != nullptr);
-        EXPECT_EQ(res->config_path, data_dir / "trainer.json");
-        EXPECT_EQ(res->params->optimization.iterations, 12345u);
-        EXPECT_EQ(res->params->optimization.max_cap, 1500000);
+        const std::string cfg_utf8 = geosun::splat::core::path_to_utf8(cfg_path);
+        const std::array<float, 6> expected_box{-10.0f, -20.0f, -5.0f, 15.0f, 25.0f, 12.0f};
+
+        // Partial --config wins for explicit keys; omitted max_cap and cropbox still adapt from scene.dat.
+        {
+            const char* argv[] = {
+                "GeosunSplat.exe", "--headless", "-d", data_utf8.c_str(), "-o", out_utf8.c_str(),
+                "--config", cfg_utf8.c_str()};
+            auto res = geosun::splat::app::parse_cli(8, argv, true);
+            ASSERT_TRUE(res.has_value()) << res.error();
+            ASSERT_TRUE(res->params != nullptr);
+            EXPECT_EQ(res->params->optimization.iterations, 12000u);
+            EXPECT_FALSE(res->params->optimization.use_depth_loss);
+            EXPECT_TRUE(res->params->optimization.use_normal_loss);
+            EXPECT_FLOAT_EQ(res->params->optimization.color_variance_weight, 0.09f);
+            EXPECT_FLOAT_EQ(res->params->optimization.vis_opacity_entropy_reg, 0.55f);
+            EXPECT_FLOAT_EQ(res->params->optimization.gut_vis_opacity_entropy_reg, 0.25f);
+            EXPECT_FLOAT_EQ(res->params->optimization.sky_nullspace_reg, 0.075f);
+            EXPECT_EQ(res->params->optimization.max_cap, 2'600'000);
+            ASSERT_TRUE(res->params->cropbox.has_value());
+            EXPECT_EQ(*res->params->cropbox, expected_box);
+        }
+
+        // Explicit CLI -i beats --config while remaining config keys and scene_policy adaptations persist.
+        {
+            const char* argv[] = {
+                "GeosunSplat.exe", "--headless", "-d", data_utf8.c_str(), "-o", out_utf8.c_str(),
+                "--config", cfg_utf8.c_str(), "-i", "8000"};
+            auto res = geosun::splat::app::parse_cli(10, argv, true);
+            ASSERT_TRUE(res.has_value()) << res.error();
+            ASSERT_TRUE(res->params != nullptr);
+            EXPECT_EQ(res->params->optimization.iterations, 8000u);
+            EXPECT_FALSE(res->params->optimization.use_depth_loss);
+            EXPECT_FLOAT_EQ(res->params->optimization.color_variance_weight, 0.09f);
+            EXPECT_EQ(res->params->optimization.max_cap, 2'600'000);
+            ASSERT_TRUE(res->params->cropbox.has_value());
+            EXPECT_EQ(*res->params->cropbox, expected_box);
+        }
+
+        // Positional .json config still works explicitly.
+        {
+            const char* argv[] = {
+                "GeosunSplat.exe", "--headless", "-d", data_utf8.c_str(), "-o", out_utf8.c_str(),
+                cfg_utf8.c_str()};
+            auto res = geosun::splat::app::parse_cli(7, argv, true);
+            ASSERT_TRUE(res.has_value()) << res.error();
+            ASSERT_TRUE(res->params != nullptr);
+            EXPECT_EQ(res->config_path, cfg_path);
+            EXPECT_EQ(res->params->optimization.iterations, 12000u);
+            EXPECT_FALSE(res->params->optimization.use_depth_loss);
+            EXPECT_FLOAT_EQ(res->params->optimization.color_variance_weight, 0.09f);
+        }
     }
 
-    TEST(CliAndParamsTest, GrowthExchangeJsonAndCliFlags) {
-        EXPECT_TRUE(geosun::splat::core::param::OptimizationParameters::mrnf_defaults().growth_exchange);
-
-        ScopedTempDir root("growth_exchange");
+    TEST(CliAndParamsTest, NoDepthLossAndNoNormalLossFlagsDisableDefaults) {
+        ScopedTempDir root("no_geom_loss_flags");
         const auto data_dir = root.path / "dataset";
         const auto out_dir = root.path / "output";
         std::error_code ec;
         fs::create_directories(data_dir, ec);
 
-        {
-            auto opt = geosun::splat::core::param::OptimizationParameters::mrnf_defaults();
-            opt.growth_exchange = false;
-            nlohmann::json cfg;
-            cfg["optimization"] = opt.to_json();
-            std::ofstream ofs(data_dir / "trainer.json", std::ios::binary);
-            ofs << cfg.dump(2);
-        }
+        geosun::splat::io::SceneBundle bundle;
+        bundle.flags = geosun::splat::io::SceneBundle::kFlagHasSupervision |
+                       geosun::splat::io::SceneBundle::kFlagHasDepths |
+                       geosun::splat::io::SceneBundle::kFlagHasNormals;
+        bundle.registered_images = 550;
+        bundle.selected_images = 550;
+        bundle.geom_point_count = 1'000'000;
+        ASSERT_TRUE(geosun::splat::io::write_scene_bundle(data_dir / "scene.dat", bundle).has_value());
 
         const std::string data_utf8 = geosun::splat::core::path_to_utf8(data_dir);
         const std::string out_utf8 = geosun::splat::core::path_to_utf8(out_dir);
@@ -162,29 +281,164 @@ namespace {
             const char* argv[] = {"GeosunSplat.exe", "--headless", "-d", data_utf8.c_str(), "-o", out_utf8.c_str()};
             auto res = geosun::splat::app::parse_cli(6, argv, true);
             ASSERT_TRUE(res.has_value()) << res.error();
+            EXPECT_TRUE(res->params->optimization.use_depth_loss);
+            EXPECT_TRUE(res->params->optimization.use_normal_loss);
+        }
+        {
+            const char* argv[] = {
+                "GeosunSplat.exe", "--headless", "-d", data_utf8.c_str(), "-o", out_utf8.c_str(),
+                "--no-depth-loss"};
+            auto res = geosun::splat::app::parse_cli(7, argv, true);
+            ASSERT_TRUE(res.has_value()) << res.error();
+            EXPECT_FALSE(res->params->optimization.use_depth_loss);
+            EXPECT_TRUE(res->params->optimization.use_normal_loss);
+        }
+        {
+            const char* argv[] = {
+                "GeosunSplat.exe", "--headless", "-d", data_utf8.c_str(), "-o", out_utf8.c_str(),
+                "--no-normal-loss"};
+            auto res = geosun::splat::app::parse_cli(7, argv, true);
+            ASSERT_TRUE(res.has_value()) << res.error();
+            EXPECT_TRUE(res->params->optimization.use_depth_loss);
+            EXPECT_FALSE(res->params->optimization.use_normal_loss);
+        }
+        {
+            const char* argv[] = {
+                "GeosunSplat.exe", "--headless", "-d", data_utf8.c_str(), "-o", out_utf8.c_str(),
+                "--no-depth-loss", "--no-normal-loss"};
+            auto res = geosun::splat::app::parse_cli(8, argv, true);
+            ASSERT_TRUE(res.has_value()) << res.error();
+            EXPECT_FALSE(res->params->optimization.use_depth_loss);
+            EXPECT_FALSE(res->params->optimization.use_normal_loss);
+        }
+        {
+            const char* argv[] = {
+                "GeosunSplat.exe", "--headless", "-d", data_utf8.c_str(), "-o", out_utf8.c_str(),
+                "--use-depth-loss", "--no-depth-loss"};
+            EXPECT_FALSE(geosun::splat::app::parse_cli(8, argv, true).has_value());
+        }
+        {
+            const char* argv[] = {
+                "GeosunSplat.exe", "--headless", "-d", data_utf8.c_str(), "-o", out_utf8.c_str(),
+                "--use-normal-loss", "--no-normal-loss"};
+            EXPECT_FALSE(geosun::splat::app::parse_cli(8, argv, true).has_value());
+        }
+    }
+
+    TEST(CliAndParamsTest, EvalMaskConvergedToMasksFolderAndCropboxAccepted) {
+        ScopedTempDir root("eval_mask_cropbox");
+        const auto data_dir = root.path / "dataset";
+        const auto out_dir = root.path / "output";
+        const auto masks_dir = root.path / "eval_masks";
+        std::error_code ec;
+        fs::create_directories(data_dir, ec);
+        fs::create_directories(masks_dir, ec);
+
+        const std::string data_utf8 = geosun::splat::core::path_to_utf8(data_dir);
+        const std::string out_utf8 = geosun::splat::core::path_to_utf8(out_dir);
+        const std::string mask_spec = "masks:" + geosun::splat::core::path_to_utf8(masks_dir);
+
+        {
+            const char* argv[] = {
+                "GeosunSplat.exe", "--headless", "-d", data_utf8.c_str(), "-o", out_utf8.c_str(),
+                "--eval", "--eval-mask", mask_spec.c_str(), "--eval-mask-report", "mask,unmasked,inverted"};
+            auto res = geosun::splat::app::parse_cli(11, argv, true);
+            ASSERT_TRUE(res.has_value()) << res.error();
+            EXPECT_TRUE(res->params->optimization.enable_eval);
+            EXPECT_TRUE(geosun::splat::core::param::is_eval_mask_folder(res->params->optimization.eval_mask));
+            EXPECT_EQ(res->params->optimization.eval_mask_report, "mask,unmasked,inverted");
+        }
+        {
+            const char* argv[] = {
+                "GeosunSplat.exe", "--headless", "-d", data_utf8.c_str(), "-o", out_utf8.c_str(),
+                "--eval", "--eval-mask", "none"};
+            auto res = geosun::splat::app::parse_cli(9, argv, true);
+            ASSERT_TRUE(res.has_value()) << res.error();
+            EXPECT_TRUE(res->params->optimization.eval_mask.empty());
+            EXPECT_TRUE(res->params->optimization.eval_mask_report.empty());
+        }
+        for (const char* rejected_spec : {
+                 "bbox:0,0,0,1,1,1", "cropbox", "mesh:scene.obj",
+                 "splat:model.ply", "points:cloud.ply", "depth:d.png"}) {
+            const char* argv[] = {
+                "GeosunSplat.exe", "--headless", "-d", data_utf8.c_str(), "-o", out_utf8.c_str(),
+                "--eval", "--eval-mask", rejected_spec};
+            EXPECT_FALSE(geosun::splat::app::parse_cli(9, argv, true).has_value())
+                << "Expected --eval-mask rejection for: " << rejected_spec;
+        }
+        {
+            const char* argv[] = {
+                "GeosunSplat.exe", "--headless", "-d", data_utf8.c_str(), "-o", out_utf8.c_str(),
+                "--eval", "--eval-mask-report", "mask"};
+            EXPECT_FALSE(geosun::splat::app::parse_cli(9, argv, true).has_value());
+        }
+        {
+            const char* argv[] = {
+                "GeosunSplat.exe", "--headless", "-d", data_utf8.c_str(), "-o", out_utf8.c_str(),
+                "--cropbox", "-1,-2,-3,4,5,6", "--cropbox-rotation", "1,2,3", "--crop"};
+            auto res = geosun::splat::app::parse_cli(11, argv, true);
+            ASSERT_TRUE(res.has_value()) << res.error();
+            ASSERT_TRUE(res->params->cropbox.has_value());
+            EXPECT_EQ(*res->params->cropbox, (std::array<float, 6>{-1.0f, -2.0f, -3.0f, 4.0f, 5.0f, 6.0f}));
+            ASSERT_TRUE(res->params->cropbox_rotation.has_value());
+            EXPECT_EQ(*res->params->cropbox_rotation, (std::array<float, 3>{1.0f, 2.0f, 3.0f}));
+            EXPECT_TRUE(res->params->optimization.crop_to_cropbox);
+        }
+        {
+            const char* argv[] = {
+                "GeosunSplat.exe", "--headless", "-d", data_utf8.c_str(), "-o", out_utf8.c_str(),
+                "--crop"};
+            EXPECT_FALSE(geosun::splat::app::parse_cli(7, argv, true).has_value());
+        }
+        {
+            const char* argv[] = {
+                "GeosunSplat.exe", "--headless", "-d", data_utf8.c_str(), "-o", out_utf8.c_str(),
+                "--cropbox-rotation", "1,2,3"};
+            EXPECT_FALSE(geosun::splat::app::parse_cli(8, argv, true).has_value());
+        }
+    }
+
+    TEST(CliAndParamsTest, GrowthExchangeJsonRoundTripAndCliFlagsRemoved) {
+        EXPECT_TRUE(geosun::splat::core::param::OptimizationParameters::mrnf_defaults().growth_exchange);
+
+        ScopedTempDir root("growth_exchange");
+        const auto data_dir = root.path / "dataset";
+        const auto out_dir = root.path / "output";
+        const auto cfg_path = root.path / "growth.json";
+        std::error_code ec;
+        fs::create_directories(data_dir, ec);
+
+        {
+            auto opt = geosun::splat::core::param::OptimizationParameters::mrnf_defaults();
+            opt.growth_exchange = false;
+            nlohmann::json cfg;
+            cfg["optimization"] = opt.to_json();
+            std::ofstream ofs(cfg_path, std::ios::binary);
+            ofs << cfg.dump(2);
+        }
+
+        const std::string data_utf8 = geosun::splat::core::path_to_utf8(data_dir);
+        const std::string out_utf8 = geosun::splat::core::path_to_utf8(out_dir);
+        const std::string cfg_utf8 = geosun::splat::core::path_to_utf8(cfg_path);
+
+        {
+            const char* argv[] = {
+                "GeosunSplat.exe", "--headless", "-d", data_utf8.c_str(), "-o", out_utf8.c_str(),
+                "--config", cfg_utf8.c_str()};
+            auto res = geosun::splat::app::parse_cli(8, argv, true);
+            ASSERT_TRUE(res.has_value()) << res.error();
             ASSERT_TRUE(res->params != nullptr);
             EXPECT_FALSE(res->params->optimization.growth_exchange);
         }
-
         {
             const char* argv[] = {"GeosunSplat.exe", "--headless", "-d", data_utf8.c_str(), "-o", out_utf8.c_str(),
                                   "--growth-exchange"};
-            auto res = geosun::splat::app::parse_cli(7, argv, true);
-            ASSERT_TRUE(res.has_value()) << res.error();
-            ASSERT_TRUE(res->params != nullptr);
-            EXPECT_TRUE(res->params->optimization.growth_exchange);
+            EXPECT_FALSE(geosun::splat::app::parse_cli(7, argv, true).has_value());
         }
-
-        const auto no_cfg_dir = root.path / "no_cfg";
-        fs::create_directories(no_cfg_dir, ec);
-        const std::string no_cfg_utf8 = geosun::splat::core::path_to_utf8(no_cfg_dir);
         {
-            const char* argv[] = {"GeosunSplat.exe", "--headless", "-d", no_cfg_utf8.c_str(), "-o", out_utf8.c_str(),
+            const char* argv[] = {"GeosunSplat.exe", "--headless", "-d", data_utf8.c_str(), "-o", out_utf8.c_str(),
                                   "--no-growth-exchange"};
-            auto res = geosun::splat::app::parse_cli(7, argv, true);
-            ASSERT_TRUE(res.has_value()) << res.error();
-            ASSERT_TRUE(res->params != nullptr);
-            EXPECT_FALSE(res->params->optimization.growth_exchange);
+            EXPECT_FALSE(geosun::splat::app::parse_cli(7, argv, true).has_value());
         }
     }
 
@@ -218,50 +472,63 @@ namespace {
         ScopedTempDir root("export_cli");
         const auto data_dir = root.path / "dataset";
         const auto out_dir = root.path / "output";
+        const auto cfg_path = root.path / "export_cfg.json";
         std::error_code ec;
         fs::create_directories(data_dir, ec);
 
         {
             auto opt = geosun::splat::core::param::OptimizationParameters::mrnf_defaults();
-            opt.sb_strip_on_export = true;
+            opt.sb_strip_on_export = false;
             opt.export_background = false;
             nlohmann::json cfg;
             cfg["optimization"] = opt.to_json();
-            std::ofstream ofs(data_dir / "trainer.json", std::ios::binary);
+            std::ofstream ofs(cfg_path, std::ios::binary);
             ofs << cfg.dump(2);
         }
 
         const std::string data_utf8 = geosun::splat::core::path_to_utf8(data_dir);
         const std::string out_utf8 = geosun::splat::core::path_to_utf8(out_dir);
+        const std::string cfg_utf8 = geosun::splat::core::path_to_utf8(cfg_path);
 
-        // CLI overrides JSON settings
+        // Explicit --config sets sb_strip_on_export; CLI --export-background overrides JSON.
         {
             const char* argv[] = {
                 "GeosunSplat.exe", "--headless", "-d", data_utf8.c_str(), "-o", out_utf8.c_str(),
-                "--export-background", "--no-sb-strip-on-export"};
-            auto res = geosun::splat::app::parse_cli(8, argv, true);
+                "--config", cfg_utf8.c_str(), "--export-background"};
+            auto res = geosun::splat::app::parse_cli(9, argv, true);
             ASSERT_TRUE(res.has_value()) << res.error();
             ASSERT_TRUE(res->params != nullptr);
             EXPECT_TRUE(res->params->optimization.export_background);
             EXPECT_FALSE(res->params->optimization.sb_strip_on_export);
         }
 
-        // Negative flags and mutual exclusion
+        // Negative flag and mutual exclusion
         {
             const char* argv[] = {
                 "GeosunSplat.exe", "--headless", "-d", data_utf8.c_str(), "-o", out_utf8.c_str(),
-                "--no-export-background", "--sb-strip-on-export"};
-            auto res = geosun::splat::app::parse_cli(8, argv, true);
+                "--no-export-background"};
+            auto res = geosun::splat::app::parse_cli(7, argv, true);
             ASSERT_TRUE(res.has_value()) << res.error();
             EXPECT_FALSE(res->params->optimization.export_background);
-            EXPECT_TRUE(res->params->optimization.sb_strip_on_export);
         }
         {
             const char* argv[] = {
                 "GeosunSplat.exe", "--headless", "-d", data_utf8.c_str(), "-o", out_utf8.c_str(),
                 "--export-background", "--no-export-background"};
-            auto res = geosun::splat::app::parse_cli(8, argv, true);
-            EXPECT_FALSE(res.has_value());
+            EXPECT_FALSE(geosun::splat::app::parse_cli(8, argv, true).has_value());
+        }
+        // Dropped CLI flags for SB stripping are rejected.
+        {
+            const char* argv[] = {
+                "GeosunSplat.exe", "--headless", "-d", data_utf8.c_str(), "-o", out_utf8.c_str(),
+                "--sb-strip-on-export"};
+            EXPECT_FALSE(geosun::splat::app::parse_cli(7, argv, true).has_value());
+        }
+        {
+            const char* argv[] = {
+                "GeosunSplat.exe", "--headless", "-d", data_utf8.c_str(), "-o", out_utf8.c_str(),
+                "--no-sb-strip-on-export"};
+            EXPECT_FALSE(geosun::splat::app::parse_cli(7, argv, true).has_value());
         }
     }
 
@@ -327,12 +594,13 @@ namespace {
 #endif
     }
 
-    TEST(CliAndParamsTest, ValueOnlyGeometryGradCliAndJsonRoundTrip) {
+    TEST(CliAndParamsTest, ValueOnlyGeometryGradJsonRoundTripAndCliFlagsRemoved) {
         EXPECT_TRUE(geosun::splat::core::param::OptimizationParameters::mrnf_defaults().value_only_geometry_grad);
 
         ScopedTempDir root("value_only_geom");
         const auto data_dir = root.path / "dataset";
         const auto out_dir = root.path / "output";
+        const auto cfg_path = root.path / "value_only_geom.json";
         std::error_code ec;
         fs::create_directories(data_dir, ec);
 
@@ -341,47 +609,34 @@ namespace {
             opt.value_only_geometry_grad = false;
             nlohmann::json cfg;
             cfg["optimization"] = opt.to_json();
-            std::ofstream ofs(data_dir / "trainer.json", std::ios::binary);
+            std::ofstream ofs(cfg_path, std::ios::binary);
             ofs << cfg.dump(2);
         }
 
         const std::string data_utf8 = geosun::splat::core::path_to_utf8(data_dir);
         const std::string out_utf8 = geosun::splat::core::path_to_utf8(out_dir);
+        const std::string cfg_utf8 = geosun::splat::core::path_to_utf8(cfg_path);
 
         {
-            const char* argv[] = {"GeosunSplat.exe", "--headless", "-d", data_utf8.c_str(), "-o", out_utf8.c_str()};
-            auto res = geosun::splat::app::parse_cli(6, argv, true);
+            const char* argv[] = {
+                "GeosunSplat.exe", "--headless", "-d", data_utf8.c_str(), "-o", out_utf8.c_str(),
+                "--config", cfg_utf8.c_str()};
+            auto res = geosun::splat::app::parse_cli(8, argv, true);
             ASSERT_TRUE(res.has_value()) << res.error();
             ASSERT_TRUE(res->params != nullptr);
             EXPECT_FALSE(res->params->optimization.value_only_geometry_grad);
         }
-
         {
             const char* argv[] = {
                 "GeosunSplat.exe", "--headless", "-d", data_utf8.c_str(), "-o", out_utf8.c_str(),
                 "--value-only-geometry-grad"};
-            auto res = geosun::splat::app::parse_cli(7, argv, true);
-            ASSERT_TRUE(res.has_value()) << res.error();
-            ASSERT_TRUE(res->params != nullptr);
-            EXPECT_TRUE(res->params->optimization.value_only_geometry_grad);
+            EXPECT_FALSE(geosun::splat::app::parse_cli(7, argv, true).has_value());
         }
-
         {
             const char* argv[] = {
                 "GeosunSplat.exe", "--headless", "-d", data_utf8.c_str(), "-o", out_utf8.c_str(),
                 "--no-value-only-geometry-grad"};
-            auto res = geosun::splat::app::parse_cli(7, argv, true);
-            ASSERT_TRUE(res.has_value()) << res.error();
-            ASSERT_TRUE(res->params != nullptr);
-            EXPECT_FALSE(res->params->optimization.value_only_geometry_grad);
-        }
-
-        {
-            const char* argv[] = {
-                "GeosunSplat.exe", "--headless", "-d", data_utf8.c_str(), "-o", out_utf8.c_str(),
-                "--value-only-geometry-grad", "--no-value-only-geometry-grad"};
-            auto res = geosun::splat::app::parse_cli(8, argv, true);
-            EXPECT_FALSE(res.has_value());
+            EXPECT_FALSE(geosun::splat::app::parse_cli(7, argv, true).has_value());
         }
     }
 
@@ -432,6 +687,67 @@ namespace {
         expect_rejected({"--bg-mode", "random"}, "--bg-mode random");
         expect_rejected({"--mask-mode", "segment"}, "--mask-mode segment");
         expect_rejected({"--mask-mode", "alpha_consistent"}, "--mask-mode alpha_consistent");
+        // Granular internal hyperparameters dropped in P6 CLI convergence (configurable via --config JSON / GUI).
+        expect_rejected({"--sb-lobes", "2"}, "--sb-lobes 2");
+        expect_rejected({"--sb-params-lr", "0.002"}, "--sb-params-lr 0.002");
+        expect_rejected({"--sb-color-reg", "0.1"}, "--sb-color-reg 0.1");
+        expect_rejected({"--sb-chroma-reg", "0.5"}, "--sb-chroma-reg 0.5");
+        expect_rejected({"--sb-min-beta", "0.2"}, "--sb-min-beta 0.2");
+        expect_rejected({"--sb-start-iter", "300"}, "--sb-start-iter 300");
+        expect_rejected({"--morton-reorder-interval", "500"}, "--morton-reorder-interval 500");
+        expect_rejected({"--min-opacity", "0.01"}, "--min-opacity 0.01");
+        expect_rejected({"--cropbox-lr-scale", "0.2"}, "--cropbox-lr-scale 0.2");
+        expect_rejected({"--cropbox-loss-weight", "0.1"}, "--cropbox-loss-weight 0.1");
+        expect_rejected({"--cropbox-growth-inside", "0.8"}, "--cropbox-growth-inside 0.8");
+        expect_rejected({"--thin-structure-weight", "0.5"}, "--thin-structure-weight 0.5");
+        expect_rejected({"--late-lr-anneal", "0.5"}, "--late-lr-anneal 0.5");
+        expect_rejected({"--gradient-loss-weight", "1.0"}, "--gradient-loss-weight 1.0");
+        expect_rejected({"--densify-structure-weight", "0.5"}, "--densify-structure-weight 0.5");
+        expect_rejected({"--color-variance-weight", "0.05"}, "--color-variance-weight 0.05");
+        expect_rejected({"--color-variance-warmup-iters", "500"}, "--color-variance-warmup-iters 500");
+        expect_rejected({"--opacity-decay-rendered-only"}, "--opacity-decay-rendered-only");
+        expect_rejected({"--no-opacity-decay-rendered-only"}, "--no-opacity-decay-rendered-only");
+        expect_rejected({"--no-error-map"}, "--no-error-map");
+        expect_rejected({"--densify-error-map", "ssim"}, "--densify-error-map ssim");
+        expect_rejected({"--max-screen-share", "0.1"}, "--max-screen-share 0.1");
+        expect_rejected({"--screen-share-penalty", "1.0"}, "--screen-share-penalty 1.0");
+        expect_rejected({"--vis-opacity-entropy-reg", "0.5"}, "--vis-opacity-entropy-reg 0.5");
+        expect_rejected({"--gut-vis-opacity-entropy-reg", "0.5"}, "--gut-vis-opacity-entropy-reg 0.5");
+        expect_rejected({"--sky-nullspace-reg", "0.05"}, "--sky-nullspace-reg 0.05");
+        expect_rejected({"--no-edge-map"}, "--no-edge-map");
+        expect_rejected({"--min-track-length", "3"}, "--min-track-length 3");
+        expect_rejected({"--no-cpu-cache"}, "--no-cpu-cache");
+        expect_rejected({"--invert-masks"}, "--invert-masks");
+        expect_rejected({"--no-alpha-as-mask"}, "--no-alpha-as-mask");
+        expect_rejected({"--depth-loss-weight", "1.0"}, "--depth-loss-weight 1.0");
+        expect_rejected({"--depth-loss-mode", "ssi"}, "--depth-loss-mode ssi");
+        expect_rejected({"--normal-loss-weight", "0.01"}, "--normal-loss-weight 0.01");
+        expect_rejected({"--depth-distortion-weight", "0.02"}, "--depth-distortion-weight 0.02");
+        expect_rejected({"--normal-start-fraction", "0.1"}, "--normal-start-fraction 0.1");
+        expect_rejected({"--normal-end-fraction", "0.9"}, "--normal-end-fraction 0.9");
+        expect_rejected({"--normal-loss-space", "world"}, "--normal-loss-space world");
+        expect_rejected({"--loss-saturation-threshold", "0.95"}, "--loss-saturation-threshold 0.95");
+        expect_rejected({"--exposure-correction"}, "--exposure-correction");
+        expect_rejected({"--ppisp-holdout-appearance", "mean"}, "--ppisp-holdout-appearance mean");
+        expect_rejected({"--no-keep-all-checkpoints"}, "--no-keep-all-checkpoints");
+        expect_rejected({"--log-filter", "*foo*"}, "--log-filter *foo*");
+        expect_rejected({"--resize_factor", "2"}, "--resize_factor 2");
+
+        // Regularization fields remain configurable and round-trip via JSON.
+        {
+            auto opt = geosun::splat::core::param::OptimizationParameters::mrnf_defaults();
+            opt.vis_opacity_entropy_reg = 0.42f;
+            opt.gut_vis_opacity_entropy_reg = 0.17f;
+            opt.sky_nullspace_reg = 0.08f;
+            const auto serialized = opt.to_json();
+            EXPECT_FLOAT_EQ(serialized.at("vis_opacity_entropy_reg").get<float>(), 0.42f);
+            EXPECT_FLOAT_EQ(serialized.at("gut_vis_opacity_entropy_reg").get<float>(), 0.17f);
+            EXPECT_FLOAT_EQ(serialized.at("sky_nullspace_reg").get<float>(), 0.08f);
+            const auto loaded = geosun::splat::core::param::OptimizationParameters::from_json(serialized);
+            EXPECT_FLOAT_EQ(loaded.vis_opacity_entropy_reg, 0.42f);
+            EXPECT_FLOAT_EQ(loaded.gut_vis_opacity_entropy_reg, 0.17f);
+            EXPECT_FLOAT_EQ(loaded.sky_nullspace_reg, 0.08f);
+        }
 
         // Serialized optimization defaults must not expose removed training/export fields.
         const auto json = geosun::splat::core::param::OptimizationParameters::mrnf_defaults().to_json();
@@ -450,13 +766,14 @@ namespace {
         {
             const char* argv[] = {
                 "GeosunSplat.exe", "--headless", "-d", data_utf8.c_str(), "-o", out_utf8.c_str(),
-                "--iter", "1000", "--max-cap", "500000", "-r", "2"};
-            auto res = geosun::splat::app::parse_cli(12, argv, true);
+                "--iter", "1000", "--max-cap", "500000", "-r", "2", "--bg-mode", "solid"};
+            auto res = geosun::splat::app::parse_cli(14, argv, true);
             ASSERT_TRUE(res.has_value()) << res.error();
             ASSERT_TRUE(res->params != nullptr);
             EXPECT_EQ(res->params->optimization.iterations, 1000u);
             EXPECT_EQ(res->params->optimization.max_cap, 500000);
             EXPECT_EQ(res->params->dataset.resize_factor, 2);
+            EXPECT_EQ(res->params->optimization.bg_mode, geosun::splat::core::param::BackgroundMode::SolidColor);
         }
     }
 

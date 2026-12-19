@@ -378,7 +378,6 @@ namespace geosun::splat::app {
 #else
 
 #include "core/environment.hpp"
-#include "core/error.hpp"
 #include "core/logger.hpp"
 #include "io/scene_bundle.hpp"
 #include "io/scene_policy.hpp"
@@ -394,7 +393,6 @@ namespace geosun::splat::app {
 #include <initializer_list>
 #include <nlohmann/json.hpp>
 #include <optional>
-#include <set>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -445,10 +443,6 @@ namespace geosun::splat::app {
             return fmt_string(d.*Member);
         }
 
-        std::string default_densify_error_map(const OptParams& d) {
-            return std::string(geosun::splat::core::param::densify_error_map_name(d.densify_error_map));
-        }
-
         std::string default_bg_mode(const OptParams& d) {
             return d.bg_mode == geosun::splat::core::param::BackgroundMode::Skybox ? "skybox" : "solidcolor";
         }
@@ -463,74 +457,23 @@ namespace geosun::splat::app {
             }
         }
 
-        std::string default_ppisp_holdout_appearance(const OptParams& d) {
-            return d.ppisp_holdout_appearance == geosun::splat::core::param::PPISPHoldoutAppearance::Nearest
-                       ? "nearest"
-                       : "mean";
-        }
-
-        std::string default_normal_loss_space(const OptParams& d) {
-            return std::string(geosun::splat::core::param::normal_loss_space_name(d.normal_loss_space));
-        }
-
         constexpr std::array OPTIMIZATION_CLI_BINDINGS{
             OptimizationCliBinding{"--iter", "Maximum number of training iterations", &default_size<&OptParams::iterations>, false, "; cannot be combined with --steps-scaler"},
-            OptimizationCliBinding{"--sb-lobes", "Spherical Beta specular lobes per splat, added on top of the SH color; 0 turns it off", &default_int<&OptParams::sb_lobes>, false, " [0-8]; uses the gsplat rasterizer"},
-            OptimizationCliBinding{"--sb-params-lr", "Learning rate for Spherical Beta lobe parameters", &default_float<&OptParams::sb_params_lr>},
-            OptimizationCliBinding{"--sb-color-reg", "Keeps the Spherical Beta lobe colors small so lobes cannot flare in colors from new viewpoints; 0 turns it off", &default_float<&OptParams::sb_color_reg>},
-            OptimizationCliBinding{"--sb-chroma-reg", "Pulls each Spherical Beta lobe's RGB channels toward neutral grey to suppress complementary green/magenta view-splitting; 0 turns it off", &default_float<&OptParams::sb_chroma_reg>},
-            OptimizationCliBinding{"--sb-min-beta", "Minimum sharpness parameter beta (exponent = 4 * exp(beta)) preventing wide diffuse lobes", &default_float<&OptParams::sb_min_beta>},
-            OptimizationCliBinding{"--sb-start-iter", "Iteration at which Spherical Beta lobes activate", &default_int<&OptParams::sb_start_iter>},
-            OptimizationCliBinding{"--sb-strip-on-export", "Remove Spherical Beta lobes from final exported splats to deliver pure diffuse SH0", &default_bool<&OptParams::sb_strip_on_export>},
-            OptimizationCliBinding{"--no-sb-strip-on-export", "Remove Spherical Beta lobes from final exported splats to deliver pure diffuse SH0", &default_bool<&OptParams::sb_strip_on_export>, true},
             OptimizationCliBinding{"--export-background", "Merge learned skybox background into the exported splat file when present", &default_bool<&OptParams::export_background>},
             OptimizationCliBinding{"--no-export-background", "Merge learned skybox background into the exported splat file when present", &default_bool<&OptParams::export_background>, true},
-            OptimizationCliBinding{"--morton-reorder-interval", "Reorder Gaussians by 3D Morton code every N iterations (0 disables)", &default_size<&OptParams::morton_reorder_interval>},
             OptimizationCliBinding{"--max-cap", "Maximum number of gaussians", &default_int<&OptParams::max_cap>},
-            OptimizationCliBinding{"--min-opacity", "Minimum opacity for pruning", &default_float<&OptParams::min_opacity>},
-            OptimizationCliBinding{"--cropbox-lr-scale", "Scales Adam steps and refinement signals for rejected splats; strategy noise, decay, and resets remain active", &default_float<&OptParams::cropbox_lr_scale>},
-            OptimizationCliBinding{"--cropbox-loss-weight", "Scales pixel losses for camera rays outside the active crop box", &default_float<&OptParams::cropbox_loss_weight>},
-            OptimizationCliBinding{"--cropbox-growth-inside", "Share of new splats placed inside the active crop box", &default_float<&OptParams::cropbox_growth_inside>},
             OptimizationCliBinding{"--crop", "With an active crop box, removes every splat outside it when training completes and leaves them out of every export. Stopping keeps every splat so the run can resume", &default_bool<&OptParams::crop_to_cropbox>},
-            OptimizationCliBinding{"--thin-structure-weight", "Makes errors on thin lines such as cables and branches count more so they are not blurred away; 0 turns it off, 0.5 to 1 works well", &default_float<&OptParams::thin_structure_weight>},
-            OptimizationCliBinding{"--late-lr-anneal", "After growth ends, color and opacity learning slows to this fraction of normal speed by the last iteration, so the model does not memorize single photos; 1 turns it off", &default_float<&OptParams::late_lr_anneal>},
-            OptimizationCliBinding{"--gradient-loss-weight", "From iteration 2000, also matches edges and fine texture of the photos to keep the result sharp; 0 turns it off", &default_float<&OptParams::gradient_loss_weight>},
-            OptimizationCliBinding{"--densify-structure-weight", "Gives thin lines such as cables and branches priority when new splats are added; 0 turns it off", &default_float<&OptParams::densify_structure_weight>},
-            OptimizationCliBinding{"--color-variance-weight", "Reduces noise in stochastic rendering by aligning visible splat colors; 0 disables", &default_float<&OptParams::color_variance_weight>},
-            OptimizationCliBinding{"--gut-vis-opacity-entropy-reg", "Penalizes broad translucent splats during GUT MRNF refinement", &default_float<&OptParams::gut_vis_opacity_entropy_reg>, false, "; GUT MRNF with pixel-error densification, 0 disables (default)"},
-            OptimizationCliBinding{"--color-variance-warmup-iters", "Completed training iterations before color variance starts", &default_size<&OptParams::color_variance_warmup_iters>},
-            OptimizationCliBinding{"--opacity-decay-rendered-only", "Fades the opacity only of splats drawn since the last refinement, so splats out of view are not lost; no effect with GUT", &default_bool<&OptParams::opacity_decay_rendered_only>},
-            OptimizationCliBinding{"--no-opacity-decay-rendered-only", "Fades the opacity only of splats drawn since the last refinement, so splats out of view are not lost; no effect with GUT", &default_bool<&OptParams::opacity_decay_rendered_only>, true},
             OptimizationCliBinding{"--steps-scaler", "Scale training step counts", &default_float<&OptParams::steps_scaler>, false, "; cannot be combined with --iter"},
-            OptimizationCliBinding{"--no-error-map", "Weight MRNF refine signal by per-pixel SSIM error map", &default_bool<&OptParams::use_error_map>, true},
-            OptimizationCliBinding{"--densify-error-map", "Densification error map: full SSIM or contrast-structure only", &default_densify_error_map, false, "; values: ssim, ssim_cs"},
-            OptimizationCliBinding{"--max-screen-share", "Shrink splats that cover more than this share of the view; 0 or 1 disables", &default_float<&OptParams::max_screen_share>},
-            OptimizationCliBinding{"--screen-share-penalty", "Soft hinge weight on log-scale for splats over the screen-share cap", &default_float<&OptParams::screen_share_penalty>},
-            OptimizationCliBinding{"--no-edge-map", "Weight MRNF refine signal by Canny edge map on GT images", &default_bool<&OptParams::use_edge_map>, true},
-            OptimizationCliBinding{"--growth-exchange", "At max_cap, recycle low-value splats to keep MRNF growth active until grow_until_iter", &default_bool<&OptParams::growth_exchange>},
-            OptimizationCliBinding{"--no-growth-exchange", "At max_cap, recycle low-value splats to keep MRNF growth active until grow_until_iter", &default_bool<&OptParams::growth_exchange>, true},
-            OptimizationCliBinding{"--bg-mode", "Background mode", &default_bg_mode, false, "; values: solidcolor, skybox"},
+            OptimizationCliBinding{"--bg-mode", "Background mode", &default_bg_mode, false, "; values: solid, solidcolor, skybox"},
             OptimizationCliBinding{"--mask-mode", "Attention mask behavior during training", &default_mask_mode, false, "; values: none, ignore, segment_and_ignore"},
-            OptimizationCliBinding{"--invert-masks", "Swap object and background in masks", &default_bool<&OptParams::invert_masks>},
-            OptimizationCliBinding{"--no-alpha-as-mask", "Use alpha channel from RGBA images as mask source", &default_bool<&OptParams::use_alpha_as_mask>, true},
             OptimizationCliBinding{"--use-depth-loss", "Use dataset depth maps for depth supervision", &default_bool<&OptParams::use_depth_loss>},
-            OptimizationCliBinding{"--depth-loss-weight", "Weight for depth supervision", &default_float<&OptParams::depth_loss_weight>},
-            OptimizationCliBinding{"--depth-loss-mode", "Depth prior convention: ssi (auto-detect), ssi-disparity, or ssi-depth", &default_string<&OptParams::depth_loss_mode>},
+            OptimizationCliBinding{"--no-depth-loss", "Use dataset depth maps for depth supervision", &default_bool<&OptParams::use_depth_loss>, true},
             OptimizationCliBinding{"--use-normal-loss", "Use dataset normal maps for normal supervision", &default_bool<&OptParams::use_normal_loss>},
-            OptimizationCliBinding{"--normal-loss-weight", "Weight for prior normal supervision", &default_float<&OptParams::normal_loss_weight>},
-            OptimizationCliBinding{"--depth-distortion-weight", "Weight for the spread of depth along each ray, which thins layered surfaces (--gut)", &default_float<&OptParams::depth_distortion_weight>},
-            OptimizationCliBinding{"--normal-start-fraction", "Fraction of total iterations at which normal supervision starts", &default_float<&OptParams::normal_start_fraction>},
-            OptimizationCliBinding{"--normal-end-fraction", "Fraction of total iterations at which normal supervision stops; 1.0 keeps it on until the end", &default_float<&OptParams::normal_end_fraction>},
-            OptimizationCliBinding{"--value-only-geometry-grad", "Keep external depth and normal supervision gradients off opacity and transmittance to prevent prior-induced fog", &default_bool<&OptParams::value_only_geometry_grad>},
-            OptimizationCliBinding{"--no-value-only-geometry-grad", "Keep external depth and normal supervision gradients off opacity and transmittance to prevent prior-induced fog", &default_bool<&OptParams::value_only_geometry_grad>, true},
-            OptimizationCliBinding{"--ppisp-holdout-appearance", "Nearest uses bracketing training photos from the same camera and photo folder", &default_ppisp_holdout_appearance},
-            OptimizationCliBinding{"--normal-loss-space", "Normal prior coordinate space: auto, camera-opencv, camera-opengl, or world", &default_normal_loss_space},
-            OptimizationCliBinding{"--exposure-correction", "Combine a per-photo exposure/white-balance model with a local residual grid", &default_bool<&OptParams::use_exposure_correction>},
+            OptimizationCliBinding{"--no-normal-loss", "Use dataset normal maps for normal supervision", &default_bool<&OptParams::use_normal_loss>, true},
             OptimizationCliBinding{"--no-exposure-correction", "Combine a per-photo exposure/white-balance model with a local residual grid", &default_bool<&OptParams::use_exposure_correction>, true},
-            OptimizationCliBinding{"--no-calibration-correction", "Fits a small, smooth warp to every training photo that absorbs what the calibration missed (rolling shutter, stabilization, focus breathing, a slightly wrong pose), so photos that disagree by a pixel no longer blur the scene. Starts at step 1000, scaled with the step count; evaluation scores each held-out view as rendered and, in addition, after aligning the render to the photo.", &default_bool<&OptParams::calibration_correction>, true},
+            OptimizationCliBinding{"--no-calibration-correction", "Fits a small, smooth warp to every training photo that absorbs what the calibration missed (rolling shutter, stabilization, focus breathing, a slightly wrong pose)", &default_bool<&OptParams::calibration_correction>, true},
             OptimizationCliBinding{"--eval", "Run evaluation at specified steps", &default_bool<&OptParams::enable_eval>},
             OptimizationCliBinding{"--keep-all-checkpoints", "Keep every saved training checkpoint. By default, each new checkpoint replaces the previous one.", &default_bool<&OptParams::keep_all_checkpoints>},
-            OptimizationCliBinding{"--no-keep-all-checkpoints", "Keep every saved training checkpoint. By default, each new checkpoint replaces the previous one.", &default_bool<&OptParams::keep_all_checkpoints>, true},
             OptimizationCliBinding{"--eval-all", "Train on every image and evaluate all of them; no image is held out", &default_bool<&OptParams::eval_all>},
             OptimizationCliBinding{"--eval-flip", "Also compute FLIP per evaluated image and save its error map next to the evaluation images", &default_bool<&OptParams::eval_flip>},
             OptimizationCliBinding{"--eval-mask", "Scores only part of each evaluated image using a mask folder (masks:<folder>); training is not affected", &default_string<&OptParams::eval_mask>, false, ". Sources: masks:<folder> one mask per image, white pixels scored, found at the image's relative path in the folder, else by file name, as .png, .jpg, .jpeg, .mask.png or the image's own extension (a relative folder is resolved from the current directory); none clears a mask stored in a resumed checkpoint"},
@@ -614,11 +557,8 @@ namespace geosun::splat::app {
         }
 
         constexpr std::string_view EVAL_MASK_REPORT_HELP =
-            "Pixel sets scored with the evaluation mask, as a comma list of mask (the mask), unmasked (every valid "
-            "pixel, as without the mask) and inverted (the valid pixels outside the mask); only the listed sets are "
-            "scored. The first set is the headline: its scores go to metrics.csv, the log and the GUI. Every listed set "
-            "gets its own entry in per_image_metrics.json. Each view is rendered and its reference decoded once and SSIM "
-            "reuses its full-image map; LPIPS and FLIP run once per set. Needs --eval-mask (default: mask)";
+            "Pixel sets scored with the evaluation mask, as a comma list of mask, unmasked, and inverted; "
+            "the first set is the headline. Needs --eval-mask (default: mask)";
 
         std::expected<std::string, std::string> parse_eval_mask_report(const std::string_view value) {
             const auto sets = geosun::splat::core::param::parse_eval_pixel_sets(value);
@@ -657,7 +597,7 @@ namespace geosun::splat::app {
 
         std::optional<geosun::splat::core::param::BackgroundMode> parse_bg_mode(const std::string& mode) {
             using geosun::splat::core::param::BackgroundMode;
-            if (mode == "solidcolor")
+            if (mode == "solid" || mode == "solidcolor")
                 return BackgroundMode::SolidColor;
             if (mode == "skybox")
                 return BackgroundMode::Skybox;
@@ -812,19 +752,6 @@ namespace geosun::splat::app {
             return view_path;
         }
 
-        struct SogFlags {
-            ::args::ValueFlag<int> iterations;
-
-            explicit SogFlags(::args::Group& group)
-                : iterations(group, "iterations", "SOG k-means iterations (default: 10)", {"sog-iterations"}) {}
-
-            bool read(geosun::splat::core::param::TrainingParameters& params) {
-                if (iterations)
-                    params.sog_iterations = ::args::get(iterations);
-                return params.sog_iterations >= 1;
-            }
-        };
-
     } // namespace
 
     std::expected<ParsedCli, std::string> parse_cli(
@@ -854,8 +781,10 @@ namespace geosun::splat::app {
                 "  GeosunSplat\n"
                 "  GeosunSplat ./data\n"
                 "  GeosunSplat model.ply\n"
-                "  GeosunSplat --headless -d ./data -o ./output --export ply\n"
-                "  GeosunSplat --config trainer.json -d ./data -o ./output\n"
+                "  GeosunSplat --headless -d ./data -o ./output --export ply,sog\n"
+                "  GeosunSplat --config config.json -d ./data -o ./output\n"
+                "\nNOTE:\n"
+                "  Granular training hyperparameters are configured via --config <json> or the GUI panel.\n"
                 "\nENVIRONMENT:\n"
                 "  GSPLAT_LOG_LEVEL / GEOSUN_LOG_LEVEL        Set log level (trace/debug/info/perf/warn/error)\n"
                 "  GSPLAT_LOG_DIR                             Override directory for session and crash logs\n"
@@ -865,112 +794,101 @@ namespace geosun::splat::app {
             parser.helpParams.width = 240;
 
             // =========================================================================
-            // MODE / LAUNCH
+            // MODES & PATHS
             // =========================================================================
-            ::args::Group mode_group(parser, "MODE / LAUNCH:");
+            ::args::Group mode_group(parser, "MODES & PATHS:");
             ::args::HelpFlag help(mode_group, "help", "Display help menu", {'h', "help"});
             ::args::Flag version(mode_group, "version", "Display version information", {'V', "version"});
             ::args::Flag headless(mode_group, "headless",
                                   optimization_cli_help("--headless"), {"headless"});
             ::args::ValueFlag<std::string> view_flag(
                 mode_group, "file", "Open standalone .ply / .sog / .resume in GUI", {'v', "view"});
+            ::args::ValueFlag<std::string> data_path(
+                mode_group, "data_path", "Path to training dataset directory", {'d', "data-path"});
+            ::args::ValueFlag<std::string> output_path(
+                mode_group, "output_path", "Directory for outputs and --export files", {'o', "output-path"});
+            ::args::ValueFlag<std::string> output_name(
+                mode_group, "output_name", "Base name for outputs and --export files", {"output-name"});
+            ::args::ValueFlag<std::string> config_file(
+                mode_group, "config_file", "Training configuration file (JSON)", {'c', "config"});
+            ::args::ValueFlag<std::string> init_path(
+                mode_group, "path", "Initialize from a splat or point cloud file", {"init"});
             ::args::PositionalList<std::string> positional_args(
-                parser, "source", "Dataset directory, model file (.ply/.sog/.resume), or trainer.json");
+                parser, "source", "Dataset directory, model file (.ply/.sog/.resume), or config JSON");
 
             // =========================================================================
-            // TRAINING PATHS
+            // OUTPUT & DEVICE
             // =========================================================================
-            ::args::Group paths_sep(parser, " ");
-            ::args::Group paths_group(parser, "TRAINING PATHS:");
-            ::args::ValueFlag<std::string> data_path(
-                paths_group, "data_path", "Path to training dataset directory", {'d', "data-path"});
-            ::args::ValueFlag<std::string> output_path(
-                paths_group, "output_path", "Directory for outputs and --export files", {'o', "output-path"});
-            ::args::ValueFlag<std::string> output_name(
-                paths_group, "output_name", "Base name for outputs and --export files", {"output-name"});
-            ::args::ValueFlag<std::string> config_file(
-                paths_group, "config_file", "Training configuration file (JSON)", {'c', "config"});
-            ::args::ValueFlag<std::string> init_path(
-                paths_group, "path", "Initialize from a splat or point cloud file", {"init"});
+            ::args::Group output_dev_sep(parser, " ");
+            ::args::Group output_dev_group(parser, "OUTPUT & DEVICE:");
+            ::args::ValueFlag<std::string> export_formats(
+                output_dev_group, "formats",
+                "Export the final trained splat: comma-separated ply, sog", {"export"});
+            ::args::ValueFlag<int> sog_iterations(
+                output_dev_group, "iterations", "SOG k-means iterations (default: 10)", {"sog-iterations"});
+            ::args::Flag export_background(
+                output_dev_group, "export_background",
+                optimization_cli_help("--export-background"), {"export-background"});
+            ::args::Flag no_export_background(
+                output_dev_group, "no_export_background",
+                optimization_cli_help("--no-export-background"), {"no-export-background"});
+            ::args::Flag export_background_variants(
+                output_dev_group, "export_background_variants",
+                "Export both foreground-only and merged-skybox outputs when skybox is active",
+                {"export-background-variants"});
             ::args::Flag no_provenance(
-                paths_group, "no-provenance",
+                output_dev_group, "no-provenance",
                 "Strip identifying metadata (export id, timestamps, training info) from outputs",
                 {"no-provenance"});
-            ::args::ValueFlag<std::string> export_formats(
-                paths_group, "formats",
-                "Export the final trained splat: comma-separated ply, sog",
-                {"export"});
             ::args::ValueFlag<int> gpu_device_flag(
-                paths_group, "index",
-                "CUDA GPU device index (default: highest-VRAM GPU meeting SM requirement)",
-                {"gpu"});
+                output_dev_group, "index",
+                "CUDA GPU device index (default: highest-VRAM GPU meeting SM requirement)", {"gpu"});
             ::args::ValueFlag<std::string> cancel_event(
-                paths_group, "name",
+                output_dev_group, "name",
                 "Win32 named event that triggers graceful cancellation in headless training",
                 {"cancel-event"});
             ::args::ValueFlag<std::string> progress_file(
-                paths_group, "path",
+                output_dev_group, "path",
                 "Write structured JSONL progress events to this file during headless training",
                 {"progress-file"});
-            ::args::Flag export_background_variants(
-                paths_group, "export_background_variants",
-                "Export both foreground-only and merged-skybox outputs when skybox is active",
-                {"export-background-variants"});
             ::args::Flag skip_export_on_cancel(
-                paths_group, "skip_export_on_cancel",
+                output_dev_group, "skip_export_on_cancel",
                 "Skip final splat export when headless training is cancelled",
                 {"skip-export-on-cancel"});
-            SogFlags sog_flags(paths_group);
 
             // =========================================================================
-            // TRAINING PARAMETERS
+            // TRAINING OVERRIDES
             // =========================================================================
             ::args::Group training_sep(parser, " ");
-            ::args::Group training_group(parser, "TRAINING PARAMETERS:");
+            ::args::Group training_group(parser, "TRAINING OVERRIDES:");
             ::args::ValueFlag<uint32_t> iterations(
                 training_group, "iterations", optimization_cli_help("--iter"), {'i', "iter"});
-            ::args::ValueFlag<int> sb_lobes(
-                training_group, "sb_lobes", optimization_cli_help("--sb-lobes"), {"sb-lobes"});
-            ::args::ValueFlag<float> sb_params_lr(
-                training_group, "sb_params_lr",
-                optimization_cli_help("--sb-params-lr"), {"sb-params-lr"});
-            ::args::ValueFlag<float> sb_color_reg(
-                training_group, "sb_color_reg",
-                optimization_cli_help("--sb-color-reg"), {"sb-color-reg"});
-            ::args::ValueFlag<float> sb_chroma_reg(
-                training_group, "sb_chroma_reg",
-                optimization_cli_help("--sb-chroma-reg"), {"sb-chroma-reg"});
-            ::args::ValueFlag<float> sb_min_beta(
-                training_group, "sb_min_beta",
-                optimization_cli_help("--sb-min-beta"), {"sb-min-beta"});
-            ::args::ValueFlag<int> sb_start_iter(
-                training_group, "sb_start_iter",
-                optimization_cli_help("--sb-start-iter"), {"sb-start-iter"});
-            ::args::Flag sb_strip_on_export(
-                training_group, "sb_strip_on_export",
-                optimization_cli_help("--sb-strip-on-export"), {"sb-strip-on-export"});
-            ::args::Flag no_sb_strip_on_export(
-                training_group, "no_sb_strip_on_export",
-                optimization_cli_help("--no-sb-strip-on-export"), {"no-sb-strip-on-export"});
-            ::args::Flag export_background(
-                training_group, "export_background",
-                optimization_cli_help("--export-background"), {"export-background"});
-            ::args::Flag no_export_background(
-                training_group, "no_export_background",
-                optimization_cli_help("--no-export-background"), {"no-export-background"});
-            ::args::ValueFlag<int> morton_reorder_interval(
-                training_group, "morton_reorder_interval",
-                optimization_cli_help("--morton-reorder-interval"), {"morton-reorder-interval"});
             ::args::ValueFlag<int> max_cap(
                 training_group, "max_cap", optimization_cli_help("--max-cap"), {"max-cap"});
-            ::args::ValueFlag<std::uint64_t> seed_flag(
-                training_group, "seed", "Deterministic training/MRNF seed", {"seed"});
+            ::args::ValueFlag<float> steps_scaler(
+                training_group, "steps_scaler", optimization_cli_help("--steps-scaler"), {"steps-scaler"});
             ::args::Flag full_budget_schedule_flag(
                 training_group, "full_budget_schedule",
                 "Lock scene_policy iteration and max_cap budget to full registered image count",
                 {"full-budget-schedule"});
-            ::args::ValueFlag<float> min_opacity(
-                training_group, "min_opacity", optimization_cli_help("--min-opacity"), {"min-opacity"});
+            ::args::MapFlag<std::string, int> resize_factor(
+                training_group, "resize_factor",
+                "Resize resolution by factor: auto, 1, 2, 4, 8 (default: auto)",
+                {'r', "resize-factor"},
+                std::unordered_map<std::string, int>{
+                    {"auto", 1}, {"1", 1}, {"2", 2}, {"4", 4}, {"8", 8}});
+            ::args::ValueFlag<int> max_width(
+                training_group, "max_width",
+                "Max width of images in px; 0 disables the cap (default: 3840)", {"max-width"});
+            ::args::ValueFlag<std::string> images_folder(
+                training_group, "images", "Images folder name", {"images"});
+            ::args::ValueFlag<int> test_every(
+                training_group, "test_every", "Use every Nth image as test", {"test-every"});
+            ::args::ValueFlag<std::string> val_list_flag(
+                training_group, "path",
+                "Text file listing held-out validation image names (one per line)", {"val-list"});
+            ::args::ValueFlag<std::uint64_t> seed_flag(
+                training_group, "seed", "Deterministic training/MRNF seed", {"seed"});
             ::args::ValueFlag<std::string> cropbox(
                 training_group, "x0,y0,z0,x1,y1,z1",
                 "Train with a region of interest cropbox in dataset coordinates", {"cropbox"});
@@ -979,263 +897,93 @@ namespace geosun::splat::app {
                 "Rotate the --cropbox about its centre in degrees (Rx*Ry*Rz)", {"cropbox-rotation"});
             ::args::Flag crop(
                 training_group, "crop", optimization_cli_help("--crop"), {"crop"});
-            ::args::ValueFlag<float> cropbox_lr_scale(
-                training_group, "scale",
-                optimization_cli_help("--cropbox-lr-scale"), {"cropbox-lr-scale"});
-            ::args::ValueFlag<float> cropbox_loss_weight(
-                training_group, "weight",
-                optimization_cli_help("--cropbox-loss-weight"), {"cropbox-loss-weight"});
-            ::args::ValueFlag<float> cropbox_growth_inside(
-                training_group, "share",
-                optimization_cli_help("--cropbox-growth-inside"), {"cropbox-growth-inside"});
-            ::args::ValueFlag<float> thin_structure_weight(
-                training_group, "weight",
-                optimization_cli_help("--thin-structure-weight"), {"thin-structure-weight"});
-            ::args::ValueFlag<float> late_lr_anneal(
-                training_group, "fraction",
-                optimization_cli_help("--late-lr-anneal"), {"late-lr-anneal"});
-            ::args::ValueFlag<float> gradient_loss_weight(
-                training_group, "weight",
-                optimization_cli_help("--gradient-loss-weight"), {"gradient-loss-weight"});
-            ::args::ValueFlag<float> densify_structure_weight(
-                training_group, "weight",
-                optimization_cli_help("--densify-structure-weight"), {"densify-structure-weight"});
-            ::args::ValueFlag<float> color_variance_weight(
-                training_group, "weight",
-                optimization_cli_help("--color-variance-weight"), {"color-variance-weight"});
-            ::args::ValueFlag<int> color_variance_warmup_iters(
-                training_group, "iterations",
-                optimization_cli_help("--color-variance-warmup-iters"),
-                {"color-variance-warmup-iters"});
-            ::args::Flag opacity_decay_rendered_only(
-                training_group, "enabled",
-                optimization_cli_help("--opacity-decay-rendered-only"),
-                {"opacity-decay-rendered-only"});
-            ::args::Flag no_opacity_decay_rendered_only(
-                training_group, "disabled",
-                optimization_cli_help("--no-opacity-decay-rendered-only"),
-                {"no-opacity-decay-rendered-only"});
-            ::args::ValueFlag<float> steps_scaler(
-                training_group, "steps_scaler",
-                optimization_cli_help("--steps-scaler"), {"steps-scaler"});
-            ::args::Flag no_calibration_correction(
-                training_group, "no_calibration_correction",
-                optimization_cli_help("--no-calibration-correction"),
-                {"no-calibration-correction"});
-            ::args::Flag no_error_map(
-                training_group, "no_error_map",
-                optimization_cli_help("--no-error-map"), {"no-error-map"});
-            ::args::MapFlag<std::string, geosun::splat::core::param::DensifyErrorMap> densify_error_map(
-                training_group, "densify_error_map",
-                optimization_cli_help("--densify-error-map"),
-                {"densify-error-map"},
-                std::unordered_map<std::string, geosun::splat::core::param::DensifyErrorMap>{
-                    {"ssim", geosun::splat::core::param::DensifyErrorMap::Ssim},
-                    {"ssim_cs", geosun::splat::core::param::DensifyErrorMap::SsimCs}});
-            ::args::ValueFlag<float> max_screen_share(
-                training_group, "max_screen_share",
-                optimization_cli_help("--max-screen-share"), {"max-screen-share"});
-            ::args::ValueFlag<float> screen_share_penalty(
-                training_group, "screen_share_penalty",
-                optimization_cli_help("--screen-share-penalty"), {"screen-share-penalty"});
-            ::args::ValueFlag<float> vis_opacity_entropy_reg(
-                training_group, "weight",
-                "Area-squared concave visible-footprint opacity sparsity weight (MRNF default: 0.9, 0 disables)",
-                {"vis-opacity-entropy-reg"});
-            ::args::ValueFlag<float> gut_vis_opacity_entropy_reg(
-                training_group, "weight",
-                optimization_cli_help("--gut-vis-opacity-entropy-reg"),
-                {"gut-vis-opacity-entropy-reg"});
-            ::args::ValueFlag<float> sky_nullspace_reg(
-                training_group, "weight",
-                "Sky-nullspace color-match opacity tie-breaker weight (MRNF default: 0.025, 0 disables)",
-                {"sky-nullspace-reg"});
-            ::args::Flag no_edge_map(
-                training_group, "no_edge_map",
-                optimization_cli_help("--no-edge-map"), {"no-edge-map"});
-            ::args::Flag growth_exchange(
-                training_group, "growth_exchange",
-                optimization_cli_help("--growth-exchange"), {"growth-exchange"});
-            ::args::Flag no_growth_exchange(
-                training_group, "no_growth_exchange",
-                optimization_cli_help("--no-growth-exchange"), {"no-growth-exchange"});
+
+            // =========================================================================
+            // CORE SWITCHES
+            // =========================================================================
+            ::args::Group switches_sep(parser, " ");
+            ::args::Group switches_group(parser, "CORE SWITCHES:");
             ::args::ValueFlag<std::string> bg_mode(
-                training_group, "mode", optimization_cli_help("--bg-mode"), {"bg-mode"});
+                switches_group, "mode", optimization_cli_help("--bg-mode"), {"bg-mode"});
             ::args::ValueFlag<std::string> bg_color(
-                training_group, "color",
+                switches_group, "color",
                 "solidcolor background color as #RRGGBB or (R,G,B) with 0-255 channels (default: #000000)",
                 {"bg-color"});
-
-            // =========================================================================
-            // DATASET OPTIONS
-            // =========================================================================
-            ::args::Group dataset_sep(parser, " ");
-            ::args::Group dataset_group(parser, "DATASET OPTIONS:");
-            ::args::ValueFlag<std::string> images_folder(
-                dataset_group, "images", "Images folder name", {"images"});
-            ::args::ValueFlag<int> test_every(
-                dataset_group, "test_every", "Use every Nth image as test", {"test-every"});
-            ::args::ValueFlag<std::string> val_list_flag(
-                dataset_group, "path",
-                "Text file listing held-out validation image names (one per line)",
-                {"val-list"});
-            ::args::MapFlag<std::string, int> resize_factor(
-                dataset_group, "resize_factor",
-                "Resize resolution by factor: auto, 1, 2, 4, 8 (default: auto)",
-                {'r', "resize_factor"},
-                std::unordered_map<std::string, int>{
-                    {"auto", 1}, {"1", 1}, {"2", 2}, {"4", 4}, {"8", 8}});
-            ::args::ValueFlag<int> max_width(
-                dataset_group, "max_width",
-                "Max width of images in px; 0 disables the cap (default: 3840)", {"max-width"});
-            ::args::ValueFlag<int> min_track_length(
-                dataset_group, "min_track_length",
-                "Minimum point track length for COLMAP sparse point import; 0 disables filtering",
-                {"min-track-length"});
-            ::args::Flag no_cpu_cache(
-                dataset_group, "no_cpu_cache", "Disable CPU memory caching (default: enabled)", {"no-cpu-cache"});
-
-            // =========================================================================
-            // MASK / DEPTH / NORMAL OPTIONS
-            // =========================================================================
-            ::args::Group mask_sep(parser, " ");
-            ::args::Group mask_group(parser, "MASK / DEPTH / NORMAL OPTIONS:");
             ::args::MapFlag<std::string, geosun::splat::core::param::MaskMode> mask_mode(
-                mask_group, "mask_mode",
-                optimization_cli_help("--mask-mode"),
-                {"mask-mode"},
+                switches_group, "mask_mode",
+                optimization_cli_help("--mask-mode"), {"mask-mode"},
                 std::unordered_map<std::string, geosun::splat::core::param::MaskMode>{
                     {"none", geosun::splat::core::param::MaskMode::None},
                     {"ignore", geosun::splat::core::param::MaskMode::Ignore},
                     {"segment_and_ignore", geosun::splat::core::param::MaskMode::SegmentAndIgnore}});
-            ::args::Flag invert_masks(
-                mask_group, "invert_masks",
-                optimization_cli_help("--invert-masks"), {"invert-masks"});
-            ::args::Flag no_alpha_as_mask(
-                mask_group, "no_alpha_as_mask",
-                optimization_cli_help("--no-alpha-as-mask"), {"no-alpha-as-mask"});
             ::args::Flag use_depth_loss(
-                mask_group, "use_depth_loss",
+                switches_group, "use_depth_loss",
                 optimization_cli_help("--use-depth-loss"), {"use-depth-loss"});
-            ::args::ValueFlag<float> depth_loss_weight(
-                mask_group, "depth_loss_weight",
-                optimization_cli_help("--depth-loss-weight"), {"depth-loss-weight"});
-            ::args::ValueFlag<std::string> depth_loss_mode(
-                mask_group, "depth_loss_mode",
-                optimization_cli_help("--depth-loss-mode"), {"depth-loss-mode"});
+            ::args::Flag no_depth_loss(
+                switches_group, "no_depth_loss",
+                optimization_cli_help("--no-depth-loss"), {"no-depth-loss"});
             ::args::Flag use_normal_loss(
-                mask_group, "use_normal_loss",
+                switches_group, "use_normal_loss",
                 optimization_cli_help("--use-normal-loss"), {"use-normal-loss"});
-            ::args::ValueFlag<float> normal_loss_weight(
-                mask_group, "normal_loss_weight",
-                optimization_cli_help("--normal-loss-weight"), {"normal-loss-weight"});
-            ::args::ValueFlag<float> depth_distortion_weight(
-                mask_group, "depth_distortion_weight",
-                optimization_cli_help("--depth-distortion-weight"), {"depth-distortion-weight"});
-            ::args::ValueFlag<float> normal_start_fraction(
-                mask_group, "normal_start_fraction",
-                optimization_cli_help("--normal-start-fraction"), {"normal-start-fraction"});
-            ::args::ValueFlag<float> normal_end_fraction(
-                mask_group, "normal_end_fraction",
-                optimization_cli_help("--normal-end-fraction"), {"normal-end-fraction"});
-            ::args::ValueFlag<std::string> normal_loss_space(
-                mask_group, "normal_loss_space",
-                optimization_cli_help("--normal-loss-space"), {"normal-loss-space"});
-            ::args::Flag value_only_geometry_grad(
-                mask_group, "value_only_geometry_grad",
-                optimization_cli_help("--value-only-geometry-grad"),
-                {"value-only-geometry-grad"});
-            ::args::Flag no_value_only_geometry_grad(
-                mask_group, "no_value_only_geometry_grad",
-                "Disable value-only geometry gradient isolation",
-                {"no-value-only-geometry-grad"});
-            ::args::ValueFlag<float> loss_saturation_threshold(
-                mask_group, "threshold",
-                "Mask pixels where both render and target max-channel >= threshold (0 disables)",
-                {"loss-saturation-threshold"});
-
-            // =========================================================================
-            // RENDERING OPTIONS
-            // =========================================================================
-            ::args::Group rendering_sep(parser, " ");
-            ::args::Group rendering_group(parser, "RENDERING OPTIONS:");
-            ::args::Flag use_exposure_correction(
-                rendering_group, "exposure_correction",
-                optimization_cli_help("--exposure-correction"), {"exposure-correction"});
+            ::args::Flag no_normal_loss(
+                switches_group, "no_normal_loss",
+                optimization_cli_help("--no-normal-loss"), {"no-normal-loss"});
             ::args::Flag no_exposure_correction(
-                rendering_group, "no_exposure_correction",
+                switches_group, "no_exposure_correction",
                 optimization_cli_help("--no-exposure-correction"), {"no-exposure-correction"});
-            ::args::ValueFlag<std::string> ppisp_holdout_appearance(
-                rendering_group, "ppisp_holdout_appearance",
-                optimization_cli_help("--ppisp-holdout-appearance"), {"ppisp-holdout-appearance"});
+            ::args::Flag no_calibration_correction(
+                switches_group, "no_calibration_correction",
+                optimization_cli_help("--no-calibration-correction"), {"no-calibration-correction"});
 
             // =========================================================================
-            // OUTPUT / EVAL
+            // EVAL & LOGGING
             // =========================================================================
-            ::args::Group output_sep(parser, " ");
-            ::args::Group output_group(parser, "OUTPUT / EVAL:");
+            ::args::Group eval_sep(parser, " ");
+            ::args::Group eval_group(parser, "EVAL & LOGGING:");
             ::args::Flag enable_eval(
-                output_group, "eval", optimization_cli_help("--eval"), {"eval"});
+                eval_group, "eval", optimization_cli_help("--eval"), {"eval"});
             ::args::Flag eval_all(
-                output_group, "eval_all", optimization_cli_help("--eval-all"), {"eval-all"});
+                eval_group, "eval_all", optimization_cli_help("--eval-all"), {"eval-all"});
+            ::args::ValueFlag<std::string> eval_only_model(
+                eval_group, "model_path",
+                "Offline evaluation mode: score an exported .ply or .sog model without training",
+                {"eval-only"});
             ::args::Flag eval_flip(
-                output_group, "eval_flip", optimization_cli_help("--eval-flip"), {"eval-flip"});
+                eval_group, "eval_flip", optimization_cli_help("--eval-flip"), {"eval-flip"});
             ::args::Flag eval_align_flag(
-                output_group, "eval_align",
+                eval_group, "eval_align",
                 "Score geometrically aligned renders even when calibration_correction is disabled",
                 {"eval-align"});
             ::args::Flag eval_photo_align_flag(
-                output_group, "eval_photo_align",
-                "Also score 1-DoF exposure-aligned PSNR during evaluation",
-                {"eval-photo-align"});
-            ::args::ValueFlag<std::string> eval_only_model(
-                output_group, "model_path",
-                "Offline evaluation mode: score an exported .ply or .sog model without training",
-                {"eval-only"});
+                eval_group, "eval_photo_align",
+                "Also score 1-DoF exposure-aligned PSNR during evaluation", {"eval-photo-align"});
             ::args::ValueFlag<std::string> eval_mask(
-                output_group, "source", optimization_cli_help("--eval-mask"), {"eval-mask"});
+                eval_group, "source", optimization_cli_help("--eval-mask"), {"eval-mask"});
             ::args::ValueFlag<std::string> eval_mask_report(
-                output_group, "sets", std::string(EVAL_MASK_REPORT_HELP), {"eval-mask-report"});
+                eval_group, "sets", std::string(EVAL_MASK_REPORT_HELP), {"eval-mask-report"});
             ::args::ValueFlagList<std::string> eval_steps(
-                output_group, "eval_steps",
+                eval_group, "eval_steps",
                 "Evaluation iterations as a comma list, e.g. 1000,7000,30000", {"eval-steps"});
             ::args::Flag no_save_eval_images(
-                output_group, "no_save_eval_images",
+                eval_group, "no_save_eval_images",
                 "Disable saving of evaluation comparison images (default: enabled)", {"no-save-eval-images"});
             ::args::Flag keep_all_checkpoints(
-                output_group, "enabled",
+                eval_group, "enabled",
                 optimization_cli_help("--keep-all-checkpoints"), {"keep-all-checkpoints"});
-            ::args::Flag no_keep_all_checkpoints(
-                output_group, "disabled",
-                "Replace the checkpoint superseded by each new training save", {"no-keep-all-checkpoints"});
-
-            // =========================================================================
-            // PERF / PROFILING
-            // =========================================================================
-            ::args::Group perf_sep(parser, " ");
-            ::args::Group perf_group(parser, "PERF / PROFILING:");
             ::args::ValueFlag<std::string> profile_window(
-                perf_group, "START:STOP",
+                eval_group, "START:STOP",
                 "cudaProfilerStart/Stop window [START, STOP); enables per-iter NVTX ranges", {"profile-window"});
-
-            // =========================================================================
-            // LOGGING
-            // =========================================================================
-            ::args::Group logging_sep(parser, " ");
-            ::args::Group logging_group(parser, "LOGGING:");
             ::args::ValueFlag<std::string> log_level(
-                logging_group, "level",
+                eval_group, "level",
                 "Log level: trace, debug, info, perf, warn, error, critical, off (default: info)",
                 {"log-level"});
             ::args::Flag verbose(
-                logging_group, "verbose", "Verbose output (equivalent to --log-level debug)", {"verbose"});
+                eval_group, "verbose", "Verbose output (equivalent to --log-level debug)", {"verbose"});
             ::args::Flag quiet(
-                logging_group, "quiet", "Suppress non-error output (equivalent to --log-level error)",
+                eval_group, "quiet", "Suppress non-error output (equivalent to --log-level error)",
                 {'q', "quiet"});
             ::args::ValueFlag<std::string> log_file(
-                logging_group, "file", "Optional log file path", {"log-file"});
-            ::args::ValueFlag<std::string> log_filter(
-                logging_group, "pattern", "Filter log messages (glob: *foo*, regex: \\\\d+)", {"log-filter"});
+                eval_group, "file", "Optional log file path", {"log-file"});
 
             try {
                 parser.Prog(args.front());
@@ -1257,7 +1005,6 @@ namespace geosun::splat::app {
                 out.help_text = parser.Help();
                 return out;
             }
-
             if (version) {
                 out.mode = AppMode::Version;
                 return out;
@@ -1274,10 +1021,8 @@ namespace geosun::splat::app {
                             arg.starts_with(name) && arg[name.size()] == '=') {
                             return true;
                         }
-                        const bool short_joined =
-                            name.size() == 2 && name[1] != '-' &&
-                            arg.size() > name.size() && arg.starts_with(name);
-                        if (short_joined) {
+                        if (name.size() == 2 && name[1] != '-' &&
+                            arg.size() > name.size() && arg.starts_with(name)) {
                             return true;
                         }
                     }
@@ -1291,32 +1036,25 @@ namespace geosun::splat::app {
                            (arg.starts_with(flag) && arg.size() > flag.size() && arg[flag.size()] == '=');
                 });
             };
-            const auto flag_value = [&args](const std::string_view flag) -> std::optional<std::string_view> {
-                const std::string joined = std::string(flag) + "=";
-                for (size_t i = 0; i < args.size(); ++i) {
-                    if (args[i] == flag && i + 1 < args.size()) {
-                        return args[i + 1];
-                    }
-                    if (args[i].starts_with(joined)) {
-                        return std::string_view(args[i]).substr(joined.size());
-                    }
-                }
-                return std::nullopt;
-            };
 
-            if (keep_all_checkpoints && no_keep_all_checkpoints) {
-                return std::unexpected("--keep-all-checkpoints and --no-keep-all-checkpoints are mutually exclusive");
-            }
             if (cli_option_present({"-i", "--iter"}) && cli_option_present({"--steps-scaler"})) {
                 return std::unexpected(
                     "--iter and --steps-scaler are mutually exclusive: --iter sets the iteration count exactly, "
                     "--steps-scaler rescales the default schedule");
             }
+            if (export_background && no_export_background) {
+                return std::unexpected("ERROR: --export-background and --no-export-background cannot be used together");
+            }
+            if (use_depth_loss && no_depth_loss) {
+                return std::unexpected("--use-depth-loss and --no-depth-loss are mutually exclusive");
+            }
+            if (use_normal_loss && no_normal_loss) {
+                return std::unexpected("--use-normal-loss and --no-normal-loss are mutually exclusive");
+            }
 
             // Resolve logger configuration (applied by the executable after early exits and output_path resolution)
             {
                 auto level = geosun::splat::core::LogLevel::Info;
-
                 auto env_level = geosun::splat::core::environment::value("GSPLAT_LOG_LEVEL");
                 if (const auto geosun_level = geosun::splat::core::environment::value("GEOSUN_LOG_LEVEL")) {
                     env_level = geosun_level;
@@ -1342,9 +1080,6 @@ namespace geosun::splat::app {
                 out.log_level = level;
                 if (log_file) {
                     out.log_file = geosun::splat::core::utf8_to_path(::args::get(log_file));
-                }
-                if (log_filter) {
-                    out.log_filter = ::args::get(log_filter);
                 }
             }
 
@@ -1414,7 +1149,7 @@ namespace geosun::splat::app {
                 params->gpu_device = dev;
             }
 
-            // Resolve paths
+            // Resolve paths (no implicit <data_dir>/trainer.json auto-discovery; pass --config explicitly).
             std::filesystem::path resolved_data_path;
             if (data_path && !::args::get(data_path).empty()) {
                 resolved_data_path = absolute_input_path(::args::get(data_path));
@@ -1427,14 +1162,6 @@ namespace geosun::splat::app {
                 resolved_config_path = absolute_input_path(::args::get(config_file));
             } else if (!pos_config_path.empty()) {
                 resolved_config_path = pos_config_path;
-            }
-            const bool config_explicit = !resolved_config_path.empty();
-            if (!config_explicit && !resolved_data_path.empty()) {
-                std::error_code ec;
-                const auto candidate = resolved_data_path / "trainer.json";
-                if (geosun::splat::core::native_fs::is_regular_file(candidate, ec)) {
-                    resolved_config_path = candidate;
-                }
             }
 
             std::filesystem::path resolved_view_path;
@@ -1509,7 +1236,6 @@ namespace geosun::splat::app {
                 }
                 params->init_path = geosun::splat::core::path_to_utf8(absolute_input_path(path_str));
             }
-
             if (cropbox) {
                 const auto box = geosun::splat::core::param::parse_cropbox_bounds(::args::get(cropbox));
                 if (!box) {
@@ -1531,9 +1257,11 @@ namespace geosun::splat::app {
                 }
                 params->cropbox_rotation = *rotation;
             }
-
-            if (!sog_flags.read(*params)) {
-                return std::unexpected("Invalid SOG options");
+            if (sog_iterations) {
+                params->sog_iterations = ::args::get(sog_iterations);
+                if (params->sog_iterations < 1) {
+                    return std::unexpected("Invalid SOG options");
+                }
             }
             if (export_formats) {
                 auto formats = parse_export_format_list(::args::get(export_formats));
@@ -1554,64 +1282,15 @@ namespace geosun::splat::app {
             if (skip_export_on_cancel) {
                 params->skip_export_on_cancel = true;
             }
-
             if (max_width && ::args::get(max_width) < 0) {
                 return std::unexpected("ERROR: --max-width must be 0 or greater");
-            }
-            if (min_track_length && ::args::get(min_track_length) < 0) {
-                return std::unexpected("ERROR: --min-track-length must be 0 or greater");
-            }
-            if (sb_lobes) {
-                const int lobes = ::args::get(sb_lobes);
-                if (lobes < 0 || lobes > 8) {
-                    return std::unexpected("ERROR: --sb-lobes must be between 0 and 8 (0 disables Spherical Beta)");
-                }
-            }
-            if (sb_params_lr && (!std::isfinite(::args::get(sb_params_lr)) || ::args::get(sb_params_lr) < 0.0f)) {
-                return std::unexpected("ERROR: --sb-params-lr must be finite and >= 0");
-            }
-            if (sb_color_reg && (!std::isfinite(::args::get(sb_color_reg)) || ::args::get(sb_color_reg) < 0.0f)) {
-                return std::unexpected("ERROR: --sb-color-reg must be finite and >= 0");
-            }
-            if (sb_chroma_reg && (!std::isfinite(::args::get(sb_chroma_reg)) || ::args::get(sb_chroma_reg) < 0.0f)) {
-                return std::unexpected("ERROR: --sb-chroma-reg must be finite and >= 0");
-            }
-            if (sb_min_beta &&
-                (!std::isfinite(::args::get(sb_min_beta)) || ::args::get(sb_min_beta) < -4.0f || ::args::get(sb_min_beta) > 4.0f)) {
-                return std::unexpected("ERROR: --sb-min-beta must be finite and within [-4, 4]");
-            }
-            if (sb_start_iter && ::args::get(sb_start_iter) < 0) {
-                return std::unexpected("ERROR: --sb-start-iter must be >= 0");
-            }
-            if (sb_strip_on_export && no_sb_strip_on_export) {
-                return std::unexpected("ERROR: --sb-strip-on-export and --no-sb-strip-on-export cannot be used together");
-            }
-            if (export_background && no_export_background) {
-                return std::unexpected("ERROR: --export-background and --no-export-background cannot be used together");
-            }
-            if (value_only_geometry_grad && no_value_only_geometry_grad) {
-                return std::unexpected("ERROR: --value-only-geometry-grad and --no-value-only-geometry-grad cannot be used together");
-            }
-            if (ppisp_holdout_appearance &&
-                !geosun::splat::core::param::ppisp_holdout_appearance_from_string(::args::get(ppisp_holdout_appearance))) {
-                return std::unexpected("ERROR: --ppisp-holdout-appearance must be mean or nearest");
-            }
-            if (morton_reorder_interval && ::args::get(morton_reorder_interval) < 0) {
-                return std::unexpected("ERROR: --morton-reorder-interval must be >= 0 (0 disables)");
-            }
-            if (color_variance_warmup_iters && ::args::get(color_variance_warmup_iters) < 0) {
-                return std::unexpected("ERROR: --color-variance-warmup-iters must be >= 0");
-            }
-            if (min_opacity && (::args::get(min_opacity) < 0.0f || ::args::get(min_opacity) > 1.0f)) {
-                return std::unexpected("ERROR: --min-opacity must be between 0.0 and 1.0");
             }
 
             std::optional<geosun::splat::core::param::BackgroundMode> parsed_bg_mode;
             if (bg_mode) {
                 parsed_bg_mode = parse_bg_mode(::args::get(bg_mode));
                 if (!parsed_bg_mode) {
-                    return std::unexpected(
-                        "ERROR: --bg-mode must be one of solidcolor or skybox");
+                    return std::unexpected("ERROR: --bg-mode must be one of solid, solidcolor, or skybox");
                 }
             }
             std::optional<std::array<float, 3>> parsed_bg_color;
@@ -1630,7 +1309,6 @@ namespace geosun::splat::app {
                 }
                 eval_steps_val = std::move(*steps);
             }
-
             std::optional<std::string> eval_mask_val;
             if (cli_option_present({"--eval-mask"})) {
                 auto parsed = parse_eval_mask(::args::get(eval_mask));
@@ -1639,7 +1317,6 @@ namespace geosun::splat::app {
                 }
                 eval_mask_val = std::move(*parsed);
             }
-
             std::optional<std::string> eval_mask_report_val;
             if (cli_option_present({"--eval-mask-report"})) {
                 auto parsed = parse_eval_mask_report(::args::get(eval_mask_report));
@@ -1649,17 +1326,7 @@ namespace geosun::splat::app {
                 eval_mask_report_val = std::move(*parsed);
             }
 
-            std::optional<geosun::splat::core::param::NormalLossSpace> parsed_normal_loss_space;
-            if (cli_option_present({"--normal-loss-space"})) {
-                parsed_normal_loss_space =
-                    geosun::splat::core::param::normal_loss_space_from_string(::args::get(normal_loss_space));
-                if (!parsed_normal_loss_space) {
-                    return std::unexpected(
-                        "ERROR: --normal-loss-space must be one of auto, camera-opencv, camera-opengl, or world");
-                }
-            }
-
-            // Load --config or apply base defaults
+            // Load explicit --config or apply built-in defaults
             if (!resolved_config_path.empty()) {
                 params->optimization.config_file = geosun::splat::core::path_to_utf8(resolved_config_path);
                 const auto opt_result = geosun::splat::core::param::read_optim_params_from_json(
@@ -1694,7 +1361,7 @@ namespace geosun::splat::app {
                 }
             }
 
-            // Apply CLI overrides and record ExplicitTrainingOverrides
+            // Apply CLI overrides, run scene_policy honoring both CLI and --config explicit keys, and merge overlay.
             {
                 auto& opt = params->optimization;
                 auto& ds = params->dataset;
@@ -1709,14 +1376,6 @@ namespace geosun::splat::app {
                     if (present)
                         ds_keys.push_back(key);
                 };
-                auto set_val = [](const auto& opt_val, auto& target) {
-                    if (opt_val)
-                        target = *opt_val;
-                };
-                auto set_flag = [](const bool present, bool& target) {
-                    if (present)
-                        target = true;
-                };
 
                 const bool steps_scaler_present = cli_option_present({"--steps-scaler"});
                 if (steps_scaler_present) {
@@ -1728,38 +1387,19 @@ namespace geosun::splat::app {
                 const bool iterations_present = cli_option_present({"-i", "--iter"});
                 const std::optional<size_t> cli_iterations_val =
                     iterations_present ? std::optional<size_t>(::args::get(iterations)) : std::nullopt;
-                const bool morton_reorder_present = cli_option_present({"--morton-reorder-interval"});
-                const bool color_var_warmup_present = cli_option_present({"--color-variance-warmup-iters"});
-
                 params->cli_iterations_set = iterations_present;
                 params->cli_step_values_set =
-                    iterations_present || morton_reorder_present ||
-                    color_var_warmup_present || (eval_steps_val && !eval_steps_val->empty());
-                note_opt("iterations", iterations_present);
+                    iterations_present || (eval_steps_val && !eval_steps_val->empty());
 
                 if (resize_factor) {
                     ds.resize_factor = ::args::get(resize_factor);
                 } else if (!params->overrides.has_dataset_key("resize_factor")) {
                     ds.resize_factor = geosun::splat::core::param::DatasetConfig{}.resize_factor;
                 }
-                note_ds("resize_factor", static_cast<bool>(resize_factor));
-
                 if (max_width) {
                     ds.max_width = ::args::get(max_width);
                 } else if (!params->overrides.has_dataset_key("max_width")) {
                     ds.max_width = geosun::splat::core::param::DatasetConfig{}.max_width;
-                }
-                note_ds("max_width", static_cast<bool>(max_width));
-
-                const bool min_track_present = cli_option_present({"--min-track-length"});
-                if (min_track_present) {
-                    ds.min_track_length = ::args::get(min_track_length);
-                }
-                note_ds("min_track_length", min_track_present);
-
-                const bool no_cpu_cache_flag = static_cast<bool>(no_cpu_cache);
-                if (no_cpu_cache_flag) {
-                    ds.loading_params.use_cpu_memory = false;
                 }
 
                 const bool max_cap_present = cli_option_present({"--max-cap"});
@@ -1767,36 +1407,7 @@ namespace geosun::splat::app {
                 const bool test_every_present = cli_option_present({"--test-every"});
                 const bool val_list_present = cli_option_present({"--val-list"});
                 const bool seed_present = cli_option_present({"--seed"});
-                const bool thin_structure_present = cli_option_present({"--thin-structure-weight"});
-                const bool late_lr_present = cli_option_present({"--late-lr-anneal"});
-                const bool grad_loss_present = cli_option_present({"--gradient-loss-weight"});
-                const bool densify_struct_present = cli_option_present({"--densify-structure-weight"});
-                const bool color_var_present = cli_option_present({"--color-variance-weight"});
-                const bool sb_lobes_present = cli_option_present({"--sb-lobes"});
-                const bool sb_params_lr_present = cli_option_present({"--sb-params-lr"});
-                const bool sb_color_reg_present = cli_option_present({"--sb-color-reg"});
-                const bool sb_chroma_reg_present = cli_option_present({"--sb-chroma-reg"});
-                const bool sb_min_beta_present = cli_option_present({"--sb-min-beta"});
-                const bool sb_start_iter_present = cli_option_present({"--sb-start-iter"});
-                const bool min_opacity_present = cli_option_present({"--min-opacity"});
-                const bool cropbox_lr_present = cli_option_present({"--cropbox-lr-scale"});
-                const bool cropbox_loss_present = cli_option_present({"--cropbox-loss-weight"});
-                const bool cropbox_growth_present = cli_option_present({"--cropbox-growth-inside"});
                 const bool mask_mode_present = cli_option_present({"--mask-mode"});
-                const bool depth_loss_weight_present = cli_option_present({"--depth-loss-weight"});
-                const bool depth_loss_mode_present = cli_option_present({"--depth-loss-mode"});
-                const bool normal_loss_weight_present = cli_option_present({"--normal-loss-weight"});
-                const bool depth_distortion_present = cli_option_present({"--depth-distortion-weight"});
-                const bool normal_start_present = cli_option_present({"--normal-start-fraction"});
-                const bool normal_end_present = cli_option_present({"--normal-end-fraction"});
-                const bool ppisp_holdout_present = cli_option_present({"--ppisp-holdout-appearance"});
-                const bool loss_sat_present = cli_option_present({"--loss-saturation-threshold"});
-                const bool densify_error_map_present = cli_option_present({"--densify-error-map"});
-                const bool max_screen_share_present = cli_option_present({"--max-screen-share"});
-                const bool screen_share_penalty_present = cli_option_present({"--screen-share-penalty"});
-                const bool vis_opacity_present = cli_option_present({"--vis-opacity-entropy-reg"});
-                const bool gut_vis_opacity_present = cli_option_present({"--gut-vis-opacity-entropy-reg"});
-                const bool sky_nullspace_present = cli_option_present({"--sky-nullspace-reg"});
                 const bool output_name_present = cli_option_present({"--output-name"});
 
                 if (max_cap_present) opt.max_cap = ::args::get(max_cap);
@@ -1812,101 +1423,47 @@ namespace geosun::splat::app {
                     }
                     ds.val_list_path = vpath;
                 }
-                if (thin_structure_present) opt.thin_structure_weight = ::args::get(thin_structure_weight);
-                if (late_lr_present) opt.late_lr_anneal = ::args::get(late_lr_anneal);
-                if (grad_loss_present) opt.gradient_loss_weight = ::args::get(gradient_loss_weight);
-                if (densify_struct_present) opt.densify_structure_weight = ::args::get(densify_structure_weight);
-                if (color_var_present) opt.color_variance_weight = ::args::get(color_variance_weight);
-                if (color_var_warmup_present) {
-                    opt.color_variance_warmup_iters = static_cast<size_t>(::args::get(color_variance_warmup_iters));
-                }
-                if (opacity_decay_rendered_only) opt.opacity_decay_rendered_only = true;
-                if (no_opacity_decay_rendered_only) opt.opacity_decay_rendered_only = false;
+                if (output_name_present) ds.output_name = ::args::get(output_name);
                 if (crop) opt.crop_to_cropbox = true;
-                if (morton_reorder_present) {
-                    opt.morton_reorder_interval = static_cast<size_t>(::args::get(morton_reorder_interval));
-                }
-                if (sb_lobes_present) opt.sb_lobes = ::args::get(sb_lobes);
-                if (sb_params_lr_present) opt.sb_params_lr = ::args::get(sb_params_lr);
-                if (sb_color_reg_present) opt.sb_color_reg = ::args::get(sb_color_reg);
-                if (sb_chroma_reg_present) opt.sb_chroma_reg = ::args::get(sb_chroma_reg);
-                if (sb_min_beta_present) opt.sb_min_beta = ::args::get(sb_min_beta);
-                if (sb_start_iter_present) opt.sb_start_iter = ::args::get(sb_start_iter);
-                if (sb_strip_on_export) opt.sb_strip_on_export = true;
-                if (no_sb_strip_on_export) opt.sb_strip_on_export = false;
                 if (export_background) opt.export_background = true;
                 if (no_export_background) opt.export_background = false;
-                if (min_opacity_present) opt.min_opacity = ::args::get(min_opacity);
-                if (cropbox_lr_present) opt.cropbox_lr_scale = ::args::get(cropbox_lr_scale);
-                if (cropbox_loss_present) opt.cropbox_loss_weight = ::args::get(cropbox_loss_weight);
-                if (cropbox_growth_present) opt.cropbox_growth_inside = ::args::get(cropbox_growth_inside);
-                if (output_name_present) ds.output_name = ::args::get(output_name);
-
-                set_val(parsed_profile_start, opt.profile_start_iter);
-                set_val(parsed_profile_stop, opt.profile_stop_iter);
-
-                set_flag(bool(use_exposure_correction), opt.use_exposure_correction);
+                if (parsed_profile_start) opt.profile_start_iter = *parsed_profile_start;
+                if (parsed_profile_stop) opt.profile_stop_iter = *parsed_profile_stop;
                 if (no_exposure_correction) opt.use_exposure_correction = false;
                 if (no_calibration_correction) opt.calibration_correction = false;
-                set_flag(bool(enable_eval) || is_eval_only, opt.enable_eval);
-                set_flag(bool(eval_all), opt.eval_all);
-                set_flag(bool(eval_all), opt.enable_eval);
-                set_flag(bool(eval_flip), opt.eval_flip);
-                set_flag(bool(eval_align_flag), opt.eval_align);
-                set_flag(bool(eval_photo_align_flag), opt.eval_photo_align);
-                set_val(eval_mask_val, opt.eval_mask);
-                set_val(eval_mask_report_val, opt.eval_mask_report);
+                if (enable_eval || is_eval_only) opt.enable_eval = true;
+                if (eval_all) {
+                    opt.eval_all = true;
+                    opt.enable_eval = true;
+                }
+                if (eval_flip) opt.eval_flip = true;
+                if (eval_align_flag) opt.eval_align = true;
+                if (eval_photo_align_flag) opt.eval_photo_align = true;
+                if (eval_mask_val) opt.eval_mask = *eval_mask_val;
+                if (eval_mask_report_val) opt.eval_mask_report = *eval_mask_report_val;
                 if (eval_mask_val && eval_mask_val->empty()) {
                     opt.eval_mask_report.clear();
                 }
                 opt.headless = is_headless;
                 if (no_save_eval_images) opt.enable_save_eval_images = false;
                 if (keep_all_checkpoints) opt.keep_all_checkpoints = true;
-                if (no_keep_all_checkpoints) opt.keep_all_checkpoints = false;
-
-                if (parsed_bg_mode) {
-                    opt.bg_mode = *parsed_bg_mode;
-                }
-                set_val(parsed_bg_color, opt.bg_color);
+                if (parsed_bg_mode) opt.bg_mode = *parsed_bg_mode;
                 if (parsed_bg_color) {
+                    opt.bg_color = *parsed_bg_color;
                     params->cli_bg_color_set = true;
                 }
-                if (no_error_map) opt.use_error_map = false;
-                if (densify_error_map_present) opt.densify_error_map = ::args::get(densify_error_map);
-                if (max_screen_share_present) opt.max_screen_share = ::args::get(max_screen_share);
-                if (screen_share_penalty_present) opt.screen_share_penalty = ::args::get(screen_share_penalty);
-                if (vis_opacity_present) opt.vis_opacity_entropy_reg = ::args::get(vis_opacity_entropy_reg);
-                if (gut_vis_opacity_present) opt.gut_vis_opacity_entropy_reg = ::args::get(gut_vis_opacity_entropy_reg);
-                if (sky_nullspace_present) opt.sky_nullspace_reg = ::args::get(sky_nullspace_reg);
-                if (no_edge_map) opt.use_edge_map = false;
-                if (growth_exchange) opt.growth_exchange = true;
-                if (no_growth_exchange) opt.growth_exchange = false;
                 if (eval_steps_val && !eval_steps_val->empty()) {
                     opt.eval_steps = *eval_steps_val;
                 }
-
                 if (mask_mode_present) opt.mask_mode = ::args::get(mask_mode);
-                set_flag(bool(invert_masks), opt.invert_masks);
-                if (no_alpha_as_mask) opt.use_alpha_as_mask = false;
-                set_flag(bool(use_depth_loss), opt.use_depth_loss);
-                if (depth_loss_weight_present) opt.depth_loss_weight = ::args::get(depth_loss_weight);
-                if (depth_loss_mode_present) opt.depth_loss_mode = ::args::get(depth_loss_mode);
-                set_flag(bool(use_normal_loss), opt.use_normal_loss);
-                if (normal_loss_weight_present) opt.normal_loss_weight = ::args::get(normal_loss_weight);
-                if (depth_distortion_present) opt.depth_distortion_weight = ::args::get(depth_distortion_weight);
-                if (normal_start_present) opt.normal_start_fraction = ::args::get(normal_start_fraction);
-                if (normal_end_present) opt.normal_end_fraction = ::args::get(normal_end_fraction);
-                if (ppisp_holdout_present) {
-                    opt.ppisp_holdout_appearance =
-                        *geosun::splat::core::param::ppisp_holdout_appearance_from_string(::args::get(ppisp_holdout_appearance));
-                }
-                set_val(parsed_normal_loss_space, opt.normal_loss_space);
-                if (loss_sat_present) opt.loss_saturation_threshold = ::args::get(loss_saturation_threshold);
-                if (value_only_geometry_grad) opt.value_only_geometry_grad = true;
-                if (no_value_only_geometry_grad) opt.value_only_geometry_grad = false;
+                if (use_depth_loss) opt.use_depth_loss = true;
+                if (no_depth_loss) opt.use_depth_loss = false;
+                if (use_normal_loss) opt.use_normal_loss = true;
+                if (no_normal_loss) opt.use_normal_loss = false;
                 ds.invert_masks = opt.invert_masks;
                 ds.mask_threshold = opt.mask_threshold;
 
+                // Apply scene.dat policy while preserving explicit keys from both CLI and --config.
                 {
                     std::error_code ec;
                     const auto bundle_path = !resolved_data_path.empty()
@@ -1920,17 +1477,33 @@ namespace geosun::splat::app {
                         if (!bundle) {
                             return std::unexpected(bundle.error());
                         }
+                        const bool cfg_iterations_present = params->overrides.has_optimization_key("iterations");
+                        const bool cfg_max_cap_present = params->overrides.has_optimization_key("max_cap");
+                        const bool cfg_steps_scaler_present = params->overrides.has_optimization_key("steps_scaler");
+                        const bool cfg_use_depth_loss_present = params->overrides.has_optimization_key("use_depth_loss");
+                        const bool cfg_use_normal_loss_present = params->overrides.has_optimization_key("use_normal_loss");
+                        const bool cfg_cropbox_present = params->overrides.cropbox.has_value();
+
                         geosun::splat::io::ScenePolicyOptions policy_opts;
-                        policy_opts.apply_adaptive_schedule =
-                            (resolved_config_path != (resolved_data_path / "trainer.json"));
-                        policy_opts.explicit_iterations = cli_iterations_val;
+                        policy_opts.apply_adaptive_schedule = true;
+                        if (cli_iterations_val) {
+                            policy_opts.explicit_iterations = *cli_iterations_val;
+                        } else if (cfg_iterations_present && !steps_scaler_present && !cfg_steps_scaler_present) {
+                            policy_opts.explicit_iterations = opt.iterations;
+                        }
                         if (max_cap_present) {
                             policy_opts.explicit_max_cap = ::args::get(max_cap);
+                        } else if (cfg_max_cap_present) {
+                            policy_opts.explicit_max_cap = opt.max_cap;
                         }
-                        policy_opts.explicit_steps_scaler = steps_scaler_present;
-                        policy_opts.explicit_use_depth_loss = bool(use_depth_loss);
-                        policy_opts.explicit_use_normal_loss = bool(use_normal_loss);
-                        policy_opts.explicit_cropbox = bool(cropbox) || params->cropbox.has_value();
+                        policy_opts.explicit_steps_scaler =
+                            steps_scaler_present || (cfg_steps_scaler_present && !cli_iterations_val.has_value());
+                        policy_opts.explicit_use_depth_loss =
+                            bool(use_depth_loss) || bool(no_depth_loss) || cfg_use_depth_loss_present;
+                        policy_opts.explicit_use_normal_loss =
+                            bool(use_normal_loss) || bool(no_normal_loss) || cfg_use_normal_loss_present;
+                        policy_opts.explicit_cropbox =
+                            bool(cropbox) || cfg_cropbox_present || params->cropbox.has_value();
                         policy_opts.lock_full_budget = opt.full_budget_schedule;
                         if (const auto res =
                                 geosun::splat::io::apply_scene_bundle_policy(*params, **bundle, policy_opts);
@@ -1939,9 +1512,7 @@ namespace geosun::splat::app {
                         }
                     } else if (cli_iterations_val) {
                         const bool custom_steps_given =
-                            steps_scaler_present ||
-                            morton_reorder_present || color_var_warmup_present ||
-                            (eval_steps_val && !eval_steps_val->empty());
+                            steps_scaler_present || (eval_steps_val && !eval_steps_val->empty());
                         if (!custom_steps_given && opt.iterations != *cli_iterations_val) {
                             try {
                                 opt.steps_scaler = 1.0f;
@@ -1956,42 +1527,21 @@ namespace geosun::splat::app {
                     }
                 }
 
+                note_ds("resize_factor", static_cast<bool>(resize_factor));
+                note_ds("max_width", static_cast<bool>(max_width));
                 note_ds("images", images_present);
                 note_ds("test_every", test_every_present);
                 note_ds("val_list_path", val_list_present);
                 note_ds("output_name", output_name_present);
-                note_ds("invert_masks", bool(invert_masks));
+
+                note_opt("iterations", iterations_present);
                 note_opt("max_cap", max_cap_present);
-                note_opt("thin_structure_weight", thin_structure_present);
-                note_opt("late_lr_anneal", late_lr_present);
-                note_opt("gradient_loss_weight", grad_loss_present);
-                note_opt("densify_structure_weight", densify_struct_present);
-                note_opt("color_variance_weight", color_var_present);
-                note_opt("color_variance_warmup_iters", color_var_warmup_present);
-                note_opt("vis_opacity_entropy_reg", vis_opacity_present);
-                note_opt("gut_vis_opacity_entropy_reg", gut_vis_opacity_present);
-                note_opt("sky_nullspace_reg", sky_nullspace_present);
-                note_opt("opacity_decay_rendered_only",
-                         bool(opacity_decay_rendered_only) || bool(no_opacity_decay_rendered_only));
                 note_opt("steps_scaler", steps_scaler_present);
-                note_opt("morton_reorder_interval", morton_reorder_present);
-                note_opt("sb_lobes", sb_lobes_present);
-                note_opt("sb_params_lr", sb_params_lr_present);
-                note_opt("sb_color_reg", sb_color_reg_present);
-                note_opt("sb_chroma_reg", sb_chroma_reg_present);
-                note_opt("sb_min_beta", sb_min_beta_present);
-                note_opt("sb_start_iter", sb_start_iter_present);
-                note_opt("sb_strip_on_export", bool(sb_strip_on_export) || bool(no_sb_strip_on_export));
                 note_opt("export_background", bool(export_background) || bool(no_export_background));
-                note_opt("min_opacity", min_opacity_present);
-                note_opt("cropbox_lr_scale", cropbox_lr_present);
-                note_opt("cropbox_loss_weight", cropbox_loss_present);
-                note_opt("cropbox_growth_inside", cropbox_growth_present);
                 note_opt("crop_to_cropbox", bool(crop));
                 note_opt("profile_start_iter", parsed_profile_start.has_value());
                 note_opt("profile_stop_iter", parsed_profile_stop.has_value());
-                note_opt("use_exposure_correction",
-                         bool(use_exposure_correction) || bool(no_exposure_correction));
+                note_opt("use_exposure_correction", bool(no_exposure_correction));
                 note_opt("calibration_correction", bool(no_calibration_correction));
                 note_opt("enable_eval", bool(enable_eval) || bool(eval_all) || is_eval_only);
                 note_opt("eval_all", bool(eval_all));
@@ -2005,32 +1555,13 @@ namespace geosun::splat::app {
                          eval_mask_report_val.has_value() || (eval_mask_val && eval_mask_val->empty()));
                 note_opt("headless", bool(headless));
                 note_opt("enable_save_eval_images", bool(no_save_eval_images));
-                note_opt("keep_all_checkpoints",
-                         bool(keep_all_checkpoints) || bool(no_keep_all_checkpoints));
+                note_opt("keep_all_checkpoints", bool(keep_all_checkpoints));
                 note_opt("bg_mode", parsed_bg_mode.has_value());
                 note_opt("bg_color", parsed_bg_color.has_value());
-                note_opt("use_error_map", bool(no_error_map));
-                note_opt("densify_error_map", densify_error_map_present);
-                note_opt("max_screen_share", max_screen_share_present);
-                note_opt("screen_share_penalty", screen_share_penalty_present);
-                note_opt("use_edge_map", bool(no_edge_map));
-                note_opt("growth_exchange", bool(growth_exchange) || bool(no_growth_exchange));
                 note_opt("eval_steps", eval_steps_val && !eval_steps_val->empty());
                 note_opt("mask_mode", mask_mode_present);
-                note_opt("invert_masks", bool(invert_masks));
-                note_opt("use_alpha_as_mask", bool(no_alpha_as_mask));
-                note_opt("use_depth_loss", bool(use_depth_loss));
-                note_opt("depth_loss_weight", depth_loss_weight_present);
-                note_opt("depth_loss_mode", depth_loss_mode_present);
-                note_opt("use_normal_loss", bool(use_normal_loss));
-                note_opt("normal_loss_weight", normal_loss_weight_present);
-                note_opt("depth_distortion_weight", depth_distortion_present);
-                note_opt("normal_start_fraction", normal_start_present);
-                note_opt("normal_end_fraction", normal_end_present);
-                note_opt("ppisp_holdout_appearance", ppisp_holdout_present);
-                note_opt("normal_loss_space", parsed_normal_loss_space.has_value());
-                note_opt("loss_saturation_threshold", loss_sat_present);
-                note_opt("value_only_geometry_grad", bool(value_only_geometry_grad) || bool(no_value_only_geometry_grad));
+                note_opt("use_depth_loss", bool(use_depth_loss) || bool(no_depth_loss));
+                note_opt("use_normal_loss", bool(use_normal_loss) || bool(no_normal_loss));
 
                 if (!opt_keys.empty()) {
                     const auto serialized = opt.to_json();
@@ -2045,8 +1576,7 @@ namespace geosun::splat::app {
                             params->overrides.optimization_json, cli_opt.dump());
                     }
                 }
-
-                if (!ds_keys.empty() || no_cpu_cache_flag) {
+                if (!ds_keys.empty()) {
                     const auto serialized = ds.to_json();
                     nlohmann::json cli_ds;
                     for (const char* key : ds_keys) {
@@ -2054,8 +1584,6 @@ namespace geosun::splat::app {
                             cli_ds[key] = serialized[key];
                         }
                     }
-                    if (no_cpu_cache_flag)
-                        cli_ds["loading_params"]["use_cpu_memory"] = false;
                     if (!cli_ds.empty()) {
                         geosun::splat::core::param::merge_explicit_json_overlay(
                             params->overrides.dataset_json, cli_ds.dump());
@@ -2072,47 +1600,6 @@ namespace geosun::splat::app {
                 return std::unexpected(
                     "--crop removes the splats outside the training crop box when training completes and when exporting: "
                     "it needs --cropbox");
-            }
-            const auto validate_cli_nonnegative = [&flag_given](
-                                                      const std::string_view flag,
-                                                      const std::string_view name,
-                                                      const float value) -> std::optional<std::string> {
-                if (!flag_given(flag)) {
-                    return std::nullopt;
-                }
-                if (!std::isfinite(value) || value < 0.0f) {
-                    return std::format("{} must be finite and nonnegative (got {})", name, value);
-                }
-                return std::nullopt;
-            };
-            if (const auto err = validate_cli_nonnegative("--normal-loss-weight", "normal_loss_weight",
-                                                          params->optimization.normal_loss_weight)) {
-                return std::unexpected("ERROR: " + *err);
-            }
-            if (const auto err = validate_cli_nonnegative("--depth-distortion-weight", "depth_distortion_weight",
-                                                          params->optimization.depth_distortion_weight)) {
-                return std::unexpected("ERROR: " + *err);
-            }
-            if (const auto err = validate_cli_nonnegative("--vis-opacity-entropy-reg", "vis_opacity_entropy_reg",
-                                                          params->optimization.vis_opacity_entropy_reg)) {
-                return std::unexpected("ERROR: " + *err);
-            }
-            if (const auto err = validate_cli_nonnegative("--gut-vis-opacity-entropy-reg",
-                                                          "gut_vis_opacity_entropy_reg",
-                                                          params->optimization.gut_vis_opacity_entropy_reg)) {
-                return std::unexpected("ERROR: " + *err);
-            }
-            if (const auto err = validate_cli_nonnegative("--sky-nullspace-reg", "sky_nullspace_reg",
-                                                          params->optimization.sky_nullspace_reg)) {
-                return std::unexpected("ERROR: " + *err);
-            }
-            if (flag_given("--max-screen-share") &&
-                (!std::isfinite(params->optimization.max_screen_share) ||
-                 params->optimization.max_screen_share < 0.0f ||
-                 params->optimization.max_screen_share > 1.0f)) {
-                return std::unexpected(std::format(
-                    "ERROR: max_screen_share must be finite and within [0, 1] (got {})",
-                    params->optimization.max_screen_share));
             }
             if (flag_given("--eval-steps") && !params->optimization.enable_eval) {
                 return std::unexpected("--eval-steps needs --eval or --eval-all; without them no evaluation runs");
