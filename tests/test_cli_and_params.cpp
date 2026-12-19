@@ -415,6 +415,7 @@ namespace {
         expect_rejected({"--colors-only"}, "--colors-only");
         expect_rejected({"--undistort"}, "--undistort");
         expect_rejected({"--bg-modulation"}, "--bg-modulation");
+        expect_rejected({"--bg-mode", "modulation"}, "--bg-mode modulation");
         expect_rejected({"--eval-green-infill"}, "--eval-green-infill");
         expect_rejected({"--export-sh-degree", "0"}, "--export-sh-degree 0");
         expect_rejected({"--no-gut"}, "--no-gut");

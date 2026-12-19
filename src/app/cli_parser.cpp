@@ -462,7 +462,7 @@ namespace lfs::app {
             OptimizationCliBinding{"--growth-exchange", "growth_exchange", OptimizationCliParseType::Bool},
             OptimizationCliBinding{"--no-growth-exchange", "growth_exchange", OptimizationCliParseType::Bool, true},
             OptimizationCliBinding{"--bg-mode", "bg_mode", OptimizationCliParseType::Enum, false,
-                                   "; values: solidcolor, modulation, image, random, skybox", "solid_color", "solidcolor"},
+                                   "; values: solidcolor, image, random, skybox", "solid_color", "solidcolor"},
             OptimizationCliBinding{"--random", "random", OptimizationCliParseType::Bool},
             OptimizationCliBinding{"--init-num-pts", "init_num_pts", OptimizationCliParseType::Integer},
             OptimizationCliBinding{"--init-extent", "init_extent", OptimizationCliParseType::Float},
@@ -749,8 +749,6 @@ namespace lfs::app {
             using lfs::core::param::BackgroundMode;
             if (mode == "solidcolor")
                 return BackgroundMode::SolidColor;
-            if (mode == "modulation")
-                return BackgroundMode::Modulation;
             if (mode == "image")
                 return BackgroundMode::Image;
             if (mode == "random")
@@ -1913,7 +1911,7 @@ namespace lfs::app {
                 parsed_bg_mode = parse_bg_mode(::args::get(bg_mode));
                 if (!parsed_bg_mode) {
                     return std::unexpected(
-                        "ERROR: --bg-mode must be one of solidcolor, modulation, image, random, or skybox");
+                        "ERROR: --bg-mode must be one of solidcolor, image, random, or skybox");
                 }
             }
             std::optional<std::array<float, 3>> parsed_bg_color;

@@ -194,7 +194,6 @@ namespace lfs::core {
         // Background mode for training - only one can be active at a time
         enum class BackgroundMode {
             SolidColor, // Use bg_color RGB values
-            Modulation, // Sinusoidal background modulation
             Image,      // Use custom background image
             Random,     // Random per-pixel colors each iteration
             Skybox      // Learned spherical-harmonics sky of the ray direction

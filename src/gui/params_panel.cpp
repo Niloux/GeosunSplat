@@ -572,10 +572,9 @@ namespace lfs::gui {
                     });
             using BgMode = lfs::core::param::BackgroundMode;
             static_assert(static_cast<int>(BgMode::SolidColor) == 0);
-            static_assert(static_cast<int>(BgMode::Modulation) == 1);
-            static_assert(static_cast<int>(BgMode::Image) == 2);
-            static_assert(static_cast<int>(BgMode::Random) == 3);
-            static_assert(static_cast<int>(BgMode::Skybox) == 4);
+            static_assert(static_cast<int>(BgMode::Image) == 1);
+            static_assert(static_cast<int>(BgMode::Random) == 2);
+            static_assert(static_cast<int>(BgMode::Skybox) == 3);
             auto sync_bg_state = [&]() {
                 render_settings.show_skybox = (opt.bg_mode == BgMode::Skybox);
                 nav_dirty_out = true;
@@ -588,10 +587,9 @@ namespace lfs::gui {
                         sync_bg_state();
                     },
                     [&]() {
-                        int bg_idx = std::clamp(static_cast<int>(opt.bg_mode), 0, 4);
+                        int bg_idx = std::clamp(static_cast<int>(opt.bg_mode), 0, 3);
                         constexpr const char* kBgModes[] = {
                             "纯色 (SolidColor)",
-                            "调制 (Modulation)",
                             "图像 (Image)",
                             "随机 (Random)",
                             "天空球 (Skybox)"};
