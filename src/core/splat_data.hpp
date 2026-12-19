@@ -195,11 +195,6 @@ namespace geosun::splat::core {
         }
     };
 
-    using SplatTensorAllocator = std::function<Tensor(TensorShape shape,
-                                                      size_t capacity,
-                                                      DataType dtype,
-                                                      std::string_view name)>;
-
     /**
      * @brief Core data structure for Gaussian splat representation
      *
@@ -235,7 +230,7 @@ namespace geosun::splat::core {
                   Tensor opacity,
                   float scene_scale);
 
-        // Deep-copies scalars and tensors. Skips allocator, capacity hook,
+        // Deep-copies scalars and tensors. Skips capacity hook,
         // LOD tree, and layout generation.
         [[nodiscard]] SplatData clone() const;
 
@@ -388,7 +383,7 @@ namespace geosun::splat::core {
         [[nodiscard]] bool deleted_mask_matches_size() const;
 
         // Bump deleted_mask_version after external writers replace/mutate
-        // deleted() storage (strategies, compact gathers, exportable rebind).
+        // deleted() storage (strategies, compact gathers).
         void notify_deleted_mask_changed();
 
         // Permanently remove deleted gaussians (compacts data)
@@ -407,7 +402,7 @@ namespace geosun::splat::core {
 
         // ========== Serialization ==========
         void serialize(std::ostream& os) const;
-        void deserialize(std::istream& is, SplatTensorAllocator tensor_allocator = {});
+        void deserialize(std::istream& is);
         // Advance `is` by one serialized SplatData without allocating tensors.
         // Leaves the stream at the same position deserialize() would.
         static void skip_serialized(std::istream& is);
@@ -416,31 +411,12 @@ namespace geosun::splat::core {
         from_raw_tensors(int active_sh_degree, int max_sh_degree,
                          float scene_scale, Tensor means, Tensor sh0,
                          Tensor shN_canonical, Tensor scaling, Tensor rotation,
-                         Tensor opacity, Tensor deleted, Tensor densification,
-                         SplatTensorAllocator tensor_allocator = {});
+                         Tensor opacity, Tensor deleted, Tensor densification);
 
-        // Allocator used to back the parameter tensors (e.g. Vulkan-external interop
-        // storage). Retained so edits that rebuild tensors (apply_deleted) can keep
-        // them in the same storage the renderer requires, instead of falling back to
-        // the default device allocator.
-        void set_tensor_allocator(SplatTensorAllocator allocator) {
-            _tensor_allocator = std::move(allocator);
-        }
-        [[nodiscard]] bool has_tensor_allocator() const noexcept {
-            return static_cast<bool>(_tensor_allocator);
-        }
-        // Allocate a named param tensor via the active backing allocator when set,
-        // otherwise zeros_direct.
-        [[nodiscard]] Tensor allocate_named_param(
-            const TensorShape& shape,
-            std::size_t capacity,
-            DataType dtype,
-            std::string_view name);
-
-        // Optional hook for exportable / external storage growth.
-        // When densification needs more rows than the committed exportable block,
-        // AdamOptimizer calls this before falling back to Tensor::cat (which would
-        // leave the Vulkan zero-copy path). Returns true if capacity >= needed.
+        // Optional hook for external storage growth.
+        // When densification needs more rows than the committed block,
+        // AdamOptimizer calls this before falling back to Tensor::cat.
+        // Returns true if capacity >= needed.
         using CapacityEnsureFn = std::function<bool(std::size_t needed_rows)>;
         void set_capacity_ensure(CapacityEnsureFn fn) {
             _capacity_ensure = std::move(fn);
@@ -454,9 +430,7 @@ namespace geosun::splat::core {
         [[nodiscard]] CapacityEnsureFn release_capacity_ensure() {
             return std::move(_capacity_ensure);
         }
-        // Bumped by rebindSplatData / exportable grow so densify code that holds
-        // Tensor& locals across ensure_param_capacity can detect invalidated
-        // references after a grow.
+        // Bumped when densify/reorder code invalidates cached Tensor& locals.
         [[nodiscard]] std::uint64_t param_layout_generation() const noexcept {
             return _param_layout_generation;
         }
@@ -532,10 +506,8 @@ namespace geosun::splat::core {
         // this to refresh per-ring opacity copies when the mask is updated in place.
         std::atomic<std::uint64_t> _deleted_mask_version{0};
 
-        // Backing allocator for parameter tensors (see set_tensor_allocator).
-        SplatTensorAllocator _tensor_allocator;
         CapacityEnsureFn _capacity_ensure;
-        // Monotonic; advanced when exportable rebind rewrites param tensor VAs.
+        // Monotonic; advanced when layout changes rewrite param tensors.
         std::uint64_t _param_layout_generation = 0;
 
         // Allow free functions in splat_data_transform.cpp to access private members
@@ -559,7 +531,6 @@ namespace geosun::splat::core {
         const param::TrainingParameters& params,
         Tensor scene_center,
         const PointCloud& point_cloud,
-        int capacity = 0,
-        SplatTensorAllocator tensor_allocator = {});
+        int capacity = 0);
 
 } // namespace geosun::splat::core

@@ -319,9 +319,6 @@ namespace geosun::splat::training {
         // With crop_to_cropbox on, the training crop box that exports of the trained model are cropped to.
         [[nodiscard]] std::optional<TrainingCropBoxGeometry> export_cropbox() const;
         void set_lpips_weights_preparer(std::function<std::optional<core::nn::WeightFile>()> preparer);
-        void setSplatTensorAllocator(geosun::splat::core::SplatTensorAllocator allocator) {
-            splat_tensor_allocator_ = std::move(allocator);
-        }
 
         void setOnIterationStart(std::function<void()> cb) { on_iteration_start_ = std::move(cb); }
         void setOnPaused(std::function<void(int)> cb) { on_paused_ = std::move(cb); }
@@ -675,9 +672,6 @@ namespace geosun::splat::training {
 
         std::shared_ptr<CameraLossHeatmapState> getCameraLossHeatmap() const;
         void setCameraLossHeatmap(std::shared_ptr<CameraLossHeatmapState> heatmap);
-        std::expected<void, std::string> ensureModelTensorAllocatorStorage(
-            geosun::splat::core::SplatData& model,
-            std::string_view reason);
 
         geosun::splat::core::Scene* scene_ = nullptr;
         std::shared_ptr<CameraDataset> train_dataset_;
@@ -692,7 +686,6 @@ namespace geosun::splat::training {
         geosun::splat::core::param::TrainingParameters params_;
         std::optional<geosun::splat::core::param::TrainingParameters> pending_params_;
         geosun::splat::io::MaskDiscoveryCache mask_discovery_cache_;
-        geosun::splat::core::SplatTensorAllocator splat_tensor_allocator_;
 
         geosun::splat::core::Tensor background_{};
         geosun::splat::core::Tensor sat_mask_buffer_{};  // Reusable [H, W] buffer for mutual saturation weight mask

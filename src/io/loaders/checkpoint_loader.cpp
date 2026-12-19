@@ -73,7 +73,7 @@ namespace geosun::splat::io {
         }
 
         LOG_INFO("Loading checkpoint file: {}", geosun::splat::core::path_to_utf8(path));
-        auto splat_result = geosun::splat::core::load_checkpoint_splat_data(path, options.splat_tensor_allocator);
+        auto splat_result = geosun::splat::core::load_checkpoint_splat_data(path);
         if (!splat_result) {
             return make_error(ErrorCode::CORRUPTED_DATA,
                               std::format("Failed to load checkpoint: {}", splat_result.error()), path);

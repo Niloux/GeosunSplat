@@ -164,22 +164,7 @@ namespace geosun::splat::training {
             } mutation_guard;
             ++mutation_epoch_;
             strategy_->remove_gaussians(*outside);
-            // Compaction may replace renderer-shareable tensors with ordinary CUDA
-            // allocations. Restore them while the model and renderer are locked.
-            if (auto storage = geosun::splat::from_legacy_expected(
-                    ensureModelTensorAllocatorStorage(model, "crop at training completion"),
-                    geosun::splat::LegacyErrorContext{
-                        .code = geosun::splat::ErrorCode::Internal,
-                        .domain = geosun::splat::ErrorDomain::Training,
-                        .operation = "restore model storage after training ROI crop",
-                        .source = LFS_SOURCE_SITE_CURRENT(),
-                    });
-                !storage) {
-                return geosun::splat::Status::failure(std::move(storage).error());
-            }
-            // MCMC only marks the rows deleted; the scene's live count reads the cached deleted count.
             strategy_->get_model().refresh_deleted_count();
-            syncTrainingSceneTopology(scene_, strategy_->get_model());
             recordParamsReady();
         }
         // MCMC soft-deletes removed splats, so count the live ones.
@@ -948,21 +933,6 @@ namespace geosun::splat::training {
 
                         const bool topology_changed =
                             static_cast<size_t>(model.size()) != model_size_before;
-                        if (topology_changed) {
-                            syncTrainingSceneTopology(scene_, model, /*notify_viewport=*/false);
-                        }
-                        if (auto result = ensureModelTensorAllocatorStorage(model, "strategy step"); !result) {
-                            return geosun::splat::Status::failure(geosun::splat::from_legacy_expected<StepDisposition>(
-                                       std::unexpected(result.error()),
-                                       geosun::splat::LegacyErrorContext{
-                                           .code = geosun::splat::ErrorCode::Internal,
-                                           .domain = geosun::splat::ErrorDomain::Training,
-                                           .operation = "ensure model tensor allocator storage (strategy step)",
-                                           .source = LFS_SOURCE_SITE_CURRENT(),
-                                       })
-                                .error());
-                        }
-
                         if (topology_changed || refining) {
                             // Reclaim genuine pool tails after densify/prune/refine spikes
                             // without stalling every step on a device-wide sync.

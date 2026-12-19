@@ -1041,8 +1041,6 @@ namespace geosun::splat::training {
     }
 
     void Trainer::recordParamsReady() {
-        if (scene_)
-            scene_->invalidateBounds();
         std::lock_guard<std::mutex> lock(stream_sync_mutex_);
         if (!params_ready_event_) {
             return;
@@ -2264,7 +2262,6 @@ namespace geosun::splat::training {
                 LOG_WARN("Max cap ({}) is less than initial splat count ({}), randomly selecting {} splats",
                          max_cap, splat.size(), max_cap);
                 geosun::splat::core::random_choose(splat, max_cap);
-                syncTrainingSceneTopology(scene_, splat);
             }
 
             if (params_.optimization.sb_lobes > 0) {
@@ -2280,12 +2277,6 @@ namespace geosun::splat::training {
             // Re-initialize strategy with new parameters
             strategy_->set_training_dataset(train_dataset_);
             strategy_->initialize(get_runtime_optimization_params());
-            {
-                std::unique_lock<std::shared_mutex> render_lock(render_mutex_);
-                if (auto result = ensureModelTensorAllocatorStorage(splat, "strategy initialization"); !result) {
-                    return std::unexpected(result.error());
-                }
-            }
             LOG_DEBUG("Strategy initialized");
 
             // Initialize bilateral grid if enabled
@@ -2509,24 +2500,6 @@ namespace geosun::splat::training {
     void Trainer::setCameraLossHeatmap(std::shared_ptr<CameraLossHeatmapState> heatmap) {
         std::lock_guard<std::mutex> lock(camera_loss_heatmap_mutex_);
         camera_loss_heatmap_ = std::move(heatmap);
-    }
-
-    std::expected<void, std::string> Trainer::ensureModelTensorAllocatorStorage(
-        geosun::splat::core::SplatData& model,
-        const std::string_view reason) {
-        if (!splat_tensor_allocator_) {
-            return {};
-        }
-
-        if (auto result = geosun::splat::training::migrateTrainingModelToAllocator(
-                params_, model, splat_tensor_allocator_);
-            !result) {
-            return std::unexpected(std::format(
-                "Failed to keep training model in Vulkan-external storage after {}: {}",
-                reason,
-                result.error()));
-        }
-        return {};
     }
 
     std::expected<Trainer::CameraMetricsSnapshot, std::string> Trainer::computeCameraMetrics(
@@ -4611,7 +4584,7 @@ namespace geosun::splat::training {
         auto result = geosun::splat::training::load_checkpoint(
             source, source_bytes, *strategy_, params_,
             bilateral_grid_.get(), ppisp_.get(),
-            splat_tensor_allocator_, source_name, preloaded_model,
+            source_name, preloaded_model,
             calibration_correction_.get(), skybox_.get(),
             camera_light_grid_.get(), camera_veiling_glare_.get());
         if (!result) {
@@ -4669,11 +4642,6 @@ namespace geosun::splat::training {
         }
         {
             std::unique_lock<std::shared_mutex> render_lock(render_mutex_);
-            if (auto storage_result = ensureModelTensorAllocatorStorage(
-                    strategy_->get_model(), "checkpoint load");
-                !storage_result) {
-                return std::unexpected(storage_result.error());
-            }
             if (params_.optimization.sb_lobes > 0) {
                 auto& resumed_model = strategy_->get_model();
                 if (!resumed_model.has_spherical_beta()) {
@@ -4707,12 +4675,6 @@ namespace geosun::splat::training {
                 } mutation_guard;
                 ++mutation_epoch_;
                 strategy_->remove_gaussians(*over);
-                if (auto storage_result = ensureModelTensorAllocatorStorage(
-                        strategy_->get_model(), "checkpoint max_cap trim");
-                    !storage_result) {
-                    return std::unexpected(storage_result.error());
-                }
-                syncTrainingSceneTopology(scene_, strategy_->get_model());
                 recordParamsReady();
             }
         }

@@ -229,15 +229,6 @@ namespace geosun::splat::training {
             }
         }
 
-        inline void syncTrainingSceneTopology(geosun::splat::core::Scene* const scene,
-                                              const geosun::splat::core::SplatData& model,
-                                              const bool notify_viewport = true) {
-            if (!scene) {
-                return;
-            }
-            scene->syncTrainingModelTopology(static_cast<size_t>(model.size()), notify_viewport);
-        }
-
         inline size_t reported_gaussian_count(const geosun::splat::core::SplatData& model) {
             const size_t count = model.size();
             return count - std::min(count, model.deleted_count());

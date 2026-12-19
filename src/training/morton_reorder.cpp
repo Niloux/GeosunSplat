@@ -6,7 +6,6 @@
 #include "core/assert.hpp"
 #include "core/cuda_error.hpp"
 #include "core/logger.hpp"
-#include "core/splat_exportable_storage.hpp"
 #include "core/tensor/internal/cuda_stream_context.hpp"
 #include "kernels/morton_reorder_kernels.hpp"
 #include "training/idle_arena_scratch.hpp"
@@ -86,8 +85,7 @@ namespace geosun::splat::training::morton {
         }
 
         // Gathers the first perm.numel() rows into the scratch and copies them
-        // back in place, keeping any tail. In place also keeps the exportable
-        // allocator's fixed per-name region views pointing at the rows.
+        // back in place, keeping any tail and fixed per-name region views.
         void permute_rows_in_place(Tensor& tensor, const Tensor& perm, const IdleArenaScratch& scratch,
                                    cudaStream_t stream) {
             const std::size_t n = perm.numel();

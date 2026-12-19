@@ -14,7 +14,6 @@
 #include "core/native_fs.hpp"
 #include "core/path_utils.hpp"
 #include "core/provenance.hpp"
-#include "core/scene.hpp"
 #include "core/splat_data.hpp"
 #include "eval_image_labels.hpp"
 #include "eval_mask.hpp"

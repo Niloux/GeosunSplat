@@ -408,13 +408,6 @@ namespace geosun::splat::training {
             const size_t start = g_refine_window_start.load(std::memory_order_relaxed);
             available += static_cast<double>(held > start ? held - start : 0);
         }
-        // Rows the viewer-shared parameter block keeps committed past live N
-        // need no new memory.
-        if (const auto& means = splat_data.means(); means.external_storage_kind() == "splat.exportable" &&
-                                                    means.capacity() > n) {
-            available += static_cast<double>(means.capacity() - n) *
-                         static_cast<double>(state_bytes.params_bytes) / static_cast<double>(n);
-        }
         const auto rooms = [&](const size_t free_now) {
             const double usable = static_cast<double>(free_now) + available - reserve;
             return std::pair{usable - arena_headroom, usable - static_cast<double>(transient) * static_cast<double>(n)};

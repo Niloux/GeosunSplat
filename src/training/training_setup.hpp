@@ -9,7 +9,6 @@
 #include "core/point_cloud.hpp"
 #include "core/scene.hpp"
 #include "core/splat_data.hpp"
-#include "core/uuid.hpp"
 #include "io/loader.hpp"
 #include <cstddef>
 #include <expected>
@@ -25,35 +24,6 @@
 
 namespace geosun::splat::training {
     class Trainer;
-
-    /// Scene-graph payload produced by prepareTrainingModel(). Heavy tensor work
-    /// is finished; the owner thread still has to replace the POINTCLOUD node.
-    struct TrainingModelGraphInstall {
-        std::unique_ptr<geosun::splat::core::SplatData> model;
-        geosun::splat::core::NodeId parent_id = geosun::splat::core::NULL_NODE;
-        geosun::splat::core::NodeId point_cloud_node_id = geosun::splat::core::NULL_NODE;
-        glm::mat4 node_transform{1.0f};
-        bool has_preserved_cropbox = false;
-        geosun::splat::core::CropBoxData preserved_cropbox_data{};
-        glm::mat4 preserved_cropbox_transform{1.0f};
-    };
-
-    /// Owner-thread snapshot of the graph inputs initializeTrainingModel needs.
-    /// The point cloud is copied so the worker can prepare without walking nodes_.
-    struct TrainingModelGraphCapture {
-        geosun::splat::core::NodeId point_cloud_node_id = geosun::splat::core::NULL_NODE;
-        geosun::splat::core::NodeId parent_id = geosun::splat::core::NULL_NODE;
-        glm::mat4 node_transform{1.0f};
-        std::optional<geosun::splat::core::PointCloud> point_cloud;
-        geosun::splat::core::CropBoxData preserved_cropbox_data{};
-        glm::mat4 preserved_cropbox_transform{1.0f};
-        bool has_preserved_cropbox = false;
-        geosun::splat::core::SplatData* training_model = nullptr;
-        geosun::splat::core::Tensor scene_center;
-        glm::vec3 training_data_origin{0.0f};
-    };
-
-    [[nodiscard]] TrainingModelGraphCapture captureTrainingModelGraph(geosun::splat::core::Scene& scene);
 
     [[nodiscard]] bool training_depth_priors_enabled(const geosun::splat::core::param::OptimizationParameters& opt);
     [[nodiscard]] bool training_normal_priors_enabled(const geosun::splat::core::param::OptimizationParameters& opt);
@@ -142,45 +112,13 @@ namespace geosun::splat::training {
      */
     std::expected<void, std::string> initializeTrainingModel(
         const geosun::splat::core::param::TrainingParameters& params,
-        geosun::splat::core::Scene& scene,
-        geosun::splat::core::SplatTensorAllocator tensor_allocator = {});
+        geosun::splat::core::Scene& scene);
 
     /// Give the training model the enabled --cropbox crop box, turned by --cropbox-rotation about its centre.
     /// Does nothing without --cropbox.
     [[nodiscard]] geosun::splat::Status applyTrainingCropBox(
         const geosun::splat::core::param::TrainingParameters& params,
         geosun::splat::core::Scene& scene);
-
-    /// Build the training splat without mutating the scene graph. A nullopt
-    /// result means an existing training model was updated in place. A populated
-    /// install payload must be applied with installTrainingModel() on the thread
-    /// that owns the scene graph (the viewer thread in the GUI).
-    [[nodiscard]] std::expected<std::optional<TrainingModelGraphInstall>, std::string>
-    prepareTrainingModel(
-        const geosun::splat::core::param::TrainingParameters& params,
-        geosun::splat::core::Scene& scene,
-        geosun::splat::core::SplatTensorAllocator tensor_allocator = {},
-        const TrainingModelGraphCapture* graph_capture = nullptr);
-
-    /// Replace the POINTCLOUD node with the prepared training model. Must run on
-    /// the scene-owner thread; it is the only phase that erases/inserts nodes.
-    [[nodiscard]] std::expected<void, std::string> installTrainingModel(
-        geosun::splat::core::Scene& scene,
-        TrainingModelGraphInstall&& install);
-
-    /**
-     * @brief Copy an existing training model into caller-provided tensor storage.
-     *
-     * GUI/Vulkan training uses this to repair loaded or restored scene-owned
-     * SplatData before VkSplat renders it. It preserves the SplatData object and
-     * swaps only its parameter tensors, so strategies that hold a SplatData
-     * reference remain valid.
-     */
-    std::expected<void, std::string> migrateTrainingModelToAllocator(
-        const geosun::splat::core::param::TrainingParameters& params,
-        geosun::splat::core::SplatData& model,
-        const geosun::splat::core::SplatTensorAllocator& tensor_allocator,
-        bool force_reallocation = false);
 
     /**
      * @brief Validate dataset path without loading data

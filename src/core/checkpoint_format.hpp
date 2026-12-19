@@ -70,15 +70,13 @@ namespace geosun::splat::core {
         uint64_t file_size);
 
     LFS_CORE_API std::expected<SplatData, std::string> load_checkpoint_splat_data(
-        const std::filesystem::path& path,
-        SplatTensorAllocator tensor_allocator = {});
+        const std::filesystem::path& path);
     using CheckpointSplatDataLoadResult =
         decltype(load_checkpoint_splat_data(std::filesystem::path{}));
 
     LFS_CORE_API CheckpointSplatDataLoadResult load_checkpoint_splat_data(
         std::istream& stream,
-        uint64_t file_size,
-        SplatTensorAllocator tensor_allocator = {});
+        uint64_t file_size);
 
     LFS_CORE_API std::expected<param::TrainingParameters, std::string> load_checkpoint_params(
         const std::filesystem::path& path);

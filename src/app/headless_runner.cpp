@@ -439,12 +439,7 @@ namespace geosun::splat::app {
         auto model_owned = ((*splat_ptr)->means_raw().device() == geosun::splat::core::Device::CUDA)
                                ? std::make_unique<geosun::splat::core::SplatData>(std::move(**splat_ptr))
                                : std::make_unique<geosun::splat::core::SplatData>((*splat_ptr)->to(geosun::splat::core::Device::CUDA));
-        const auto model_id = scene.addSplat("eval_model", std::move(model_owned));
-        if (model_id == geosun::splat::core::NULL_NODE) {
-            LOG_ERROR("Failed to register evaluation model in scene");
-            teardown_and_exit(1, false);
-        }
-        scene.setTrainingModelNode(model_id);
+        scene.setTrainingModel(std::move(model_owned));
         if (params->cropbox.has_value()) {
             if (const auto applied = geosun::splat::training::applyTrainingCropBox(*params, scene); !applied) {
                 LOG_WARN("CropBox skipped during eval-only health check: {}", applied.error().user_message());

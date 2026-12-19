@@ -27,30 +27,19 @@ namespace geosun::splat::training {
 
     std::optional<TrainingCropBoxGeometry> resolve_training_cropbox_geom(
         const core::Scene& scene) {
-        const auto* training_node = scene.getNodeByUuid(scene.getTrainingModelNodeUuid());
-        if (!training_node) {
-            return std::nullopt;
-        }
-
-        const core::NodeId cropbox_id = scene.getCropForRole(training_node->id, core::CropRole::Primary, core::NodeType::CROPBOX);
-        if (cropbox_id == core::NULL_NODE) {
-            return std::nullopt;
-        }
-
-        const auto* cropbox = scene.getCropBoxData(cropbox_id);
-        if (!cropbox || !cropbox->enabled) {
+        const auto& cropbox = scene.getCropBox();
+        if (!cropbox || !cropbox->data.enabled) {
             return std::nullopt;
         }
 
         const glm::mat4 world_to_cropbox =
-            glm::inverse(scene.getWorldTransform(cropbox_id));
+            glm::inverse(cropbox->world_transform);
         return TrainingCropBoxGeometry{
-            .min = cropbox->min,
-            .max = cropbox->max,
+            .min = cropbox->data.min,
+            .max = cropbox->data.max,
             .world_to_cropbox = world_to_cropbox,
-            .model_to_cropbox =
-                world_to_cropbox * scene.getWorldTransform(training_node->id),
-            .inverse = cropbox->inverse};
+            .model_to_cropbox = world_to_cropbox,
+            .inverse = cropbox->data.inverse};
     }
 
     bool training_crop_region_contains(

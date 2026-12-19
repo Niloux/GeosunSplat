@@ -82,8 +82,6 @@ set(CORE_SOURCES
         uuid.cpp
         splat_data.cpp
         splat_data_transform.cpp
-        splat_exportable_storage.cpp
-        shareable_allocation_limit.cpp
         system_info.cpp
 )
 

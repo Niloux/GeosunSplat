@@ -138,8 +138,7 @@ namespace geosun::splat::core {
     }
 
     std::expected<SplatData, std::string> load_checkpoint_splat_data(
-        const std::filesystem::path& path,
-        SplatTensorAllocator tensor_allocator) {
+        const std::filesystem::path& path) {
 
         try {
             std::ifstream file;
@@ -152,7 +151,7 @@ namespace geosun::splat::core {
                 return std::unexpected(skip_result.error());
 
             SplatData splat;
-            splat.deserialize(file, std::move(tensor_allocator));
+            splat.deserialize(file);
             if (static_cast<uint64_t>(splat.size()) != header->num_gaussians)
                 return std::unexpected("Invalid checkpoint: model count does not match header");
             if (splat.get_max_sh_degree() != header->sh_degree)
@@ -168,8 +167,7 @@ namespace geosun::splat::core {
 
     CheckpointSplatDataLoadResult load_checkpoint_splat_data(
         std::istream& stream,
-        const uint64_t file_size,
-        SplatTensorAllocator tensor_allocator) {
+        const uint64_t file_size) {
         try {
             auto header = read_and_validate(stream, file_size);
             if (!header) {
@@ -181,7 +179,7 @@ namespace geosun::splat::core {
             }
 
             SplatData splat;
-            splat.deserialize(stream, std::move(tensor_allocator));
+            splat.deserialize(stream);
             if (static_cast<uint64_t>(splat.size()) != header->num_gaussians)
                 return std::unexpected("Invalid checkpoint: model count does not match header");
             if (splat.get_max_sh_degree() != header->sh_degree)

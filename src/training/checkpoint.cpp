@@ -36,24 +36,6 @@
 namespace geosun::splat::training {
 
     namespace {
-        [[nodiscard]] geosun::splat::core::SplatTensorAllocator make_checkpoint_tensor_allocator(
-            geosun::splat::core::SplatTensorAllocator allocator,
-            const std::size_t target_row_capacity) {
-            if (!allocator) {
-                return {};
-            }
-            return [allocator = std::move(allocator), target_row_capacity](
-                       geosun::splat::core::TensorShape shape,
-                       std::size_t capacity,
-                       geosun::splat::core::DataType dtype,
-                       std::string_view name) mutable -> geosun::splat::core::Tensor {
-                if (target_row_capacity > capacity && name != "SplatData.shN") {
-                    capacity = target_row_capacity;
-                }
-                return allocator(std::move(shape), capacity, dtype, name);
-            };
-        }
-
         [[nodiscard]] geosun::splat::Error checkpoint_stream_error(
             const geosun::splat::ErrorCode code,
             std::string detail,
@@ -629,7 +611,6 @@ namespace geosun::splat::training {
         geosun::splat::core::param::TrainingParameters& params,
         BilateralGrid* bilateral_grid,
         PPISP* ppisp,
-        geosun::splat::core::SplatTensorAllocator tensor_allocator,
         CalibrationCorrection* calibration_correction,
         BackgroundSH* skybox,
         BilateralGrid* camera_light_grid,
@@ -653,7 +634,6 @@ namespace geosun::splat::training {
         return load_checkpoint(
             file, file_size, strategy, params, bilateral_grid,
             ppisp,
-            std::move(tensor_allocator),
             geosun::splat::core::path_to_utf8(path), nullptr,
             calibration_correction, skybox,
             camera_light_grid, camera_veiling_glare);
@@ -666,7 +646,6 @@ namespace geosun::splat::training {
         geosun::splat::core::param::TrainingParameters& params,
         BilateralGrid* bilateral_grid,
         PPISP* ppisp,
-        geosun::splat::core::SplatTensorAllocator tensor_allocator,
         const std::string_view source_name,
         geosun::splat::core::SplatData* preloaded_model,
         CalibrationCorrection* calibration_correction,
@@ -791,11 +770,6 @@ namespace geosun::splat::training {
             // Parse into an isolated state graph. Nothing reachable from the live
             // trainer is changed until every model, strategy, and component field
             // has passed its byte budget and logical schema checks.
-            const size_t target_capacity =
-                loaded_params.optimization.max_cap > 0
-                    ? std::max<std::size_t>(static_cast<std::size_t>(loaded_params.optimization.max_cap),
-                                            static_cast<std::size_t>(header.num_gaussians))
-                    : 0;
             const auto splat_started = std::chrono::steady_clock::now();
             geosun::splat::core::SplatData loaded_model;
             bool reused_preloaded_model = false;
@@ -807,16 +781,8 @@ namespace geosun::splat::training {
                 geosun::splat::core::SplatData::skip_serialized(file);
                 loaded_model = std::move(*preloaded_model);
                 reused_preloaded_model = true;
-                // A preloaded model is a plain copy of the scene's, and the commit below swaps it into the scene
-                // while the viewer may draw; the viewer renders only tensors in the caller's storage.
-                if (auto migrated = migrateTrainingModelToAllocator(loaded_params, loaded_model, tensor_allocator);
-                    !migrated) {
-                    throw std::runtime_error(migrated.error());
-                }
             } else {
-                loaded_model.deserialize(
-                    file,
-                    make_checkpoint_tensor_allocator(std::move(tensor_allocator), target_capacity));
+                loaded_model.deserialize(file);
             }
             if (static_cast<uint64_t>(loaded_model.size()) != header.num_gaussians)
                 throw std::runtime_error("Invalid checkpoint: model count does not match header");

@@ -15,9 +15,6 @@
 namespace geosun::splat::core {
 
     class Scene;
-    using NodeId = int32_t;
-
-    inline constexpr std::string_view kSkyboxBackgroundNodeName = "Background";
 
     struct SkyboxShellOptions {
         int subdivisions = 5; // Icosphere subdivisions (5 -> 10,242 splats, ~2.1 deg spacing)
@@ -43,11 +40,10 @@ namespace geosun::splat::core {
         const SplatData* reference_model = nullptr,
         const SkyboxShellOptions& options = {});
 
-    // Upserts a separate sibling SPLAT node named kSkyboxBackgroundNodeName ("Background")
-    // next to the training model (or first non-background SPLAT node), matching its parent
-    // and local transform. Returns NULL_NODE when the skybox is black or the scene has no
-    // reference splat model.
-    [[nodiscard]] LFS_CORE_API NodeId upsert_skybox_background_node(
+    // Attaches or replaces Scene's background shell model synthesized from the
+    // learned skybox SH snapshot. Returns false when the skybox is black or the
+    // scene has no training model.
+    [[nodiscard]] LFS_CORE_API bool upsert_skybox_background_node(
         Scene& scene,
         const SkyboxSHSnapshot& snapshot,
         const SkyboxShellOptions& options = {});

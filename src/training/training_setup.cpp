@@ -12,7 +12,6 @@
 #include "core/point_cloud.hpp"
 #include "core/provenance.hpp"
 #include "core/scene.hpp"
-#include "core/shareable_allocation_limit.hpp"
 #include "core/skybox_shell.hpp"
 #include "core/source_site.hpp"
 #include "core/splat_data.hpp"
@@ -47,10 +46,6 @@
 namespace geosun::splat::training {
 
     namespace {
-        geosun::splat::core::SplatData* localTrainingModel(geosun::splat::core::Scene& scene) {
-            return scene.getTrainingModel();
-        }
-
         int effectiveMinTrackLengthForLoad(const geosun::splat::core::param::TrainingParameters& params) {
             if (params.dataset.min_track_length > 0 &&
                 params.init_path.has_value() &&
@@ -277,9 +272,7 @@ namespace geosun::splat::training {
         geosun::splat::Result<void> attachDatasetPointCloud(
             const geosun::splat::core::param::TrainingParameters& params,
             geosun::splat::core::Scene& scene,
-            const geosun::splat::core::NodeId dataset_id,
-            const geosun::splat::io::LoadedScene& data,
-            const bool verbose) {
+            const geosun::splat::io::LoadedScene& data) {
             std::shared_ptr<geosun::splat::core::PointCloud> point_cloud;
             if (params.init_path.has_value() && !params.init_path->empty()) {
                 auto loaded = loadInitReplacementPointCloud(geosun::splat::core::utf8_to_path(*params.init_path));
@@ -298,31 +291,15 @@ namespace geosun::splat::training {
                     .detection = LFS_SOURCE_SITE_CURRENT(),
                 }));
             }
-            (void)verbose;
 
-            scene.setInitialPointCloud(point_cloud);
-            scene.addPointCloud("PointCloud", point_cloud, dataset_id);
+            scene.setInitialPointCloud(std::move(point_cloud));
             return {};
         }
 
-        TrainingModelGraphInstall makeGraphInstall(const TrainingModelGraphCapture& context,
-                                                   std::unique_ptr<geosun::splat::core::SplatData> model) {
-            TrainingModelGraphInstall install;
-            install.model = std::move(model);
-            install.parent_id = context.parent_id;
-            install.point_cloud_node_id = context.point_cloud_node_id;
-            install.node_transform = context.node_transform;
-            install.has_preserved_cropbox = context.has_preserved_cropbox;
-            install.preserved_cropbox_data = context.preserved_cropbox_data;
-            install.preserved_cropbox_transform = context.preserved_cropbox_transform;
-            return install;
-        }
-
-        std::expected<TrainingModelGraphInstall, std::string> loadGaussianInitModel(
+        std::expected<std::unique_ptr<geosun::splat::core::SplatData>, std::string> loadGaussianInitModel(
             const geosun::splat::core::param::TrainingParameters& /*params*/,
-            geosun::splat::core::Scene& scene,
-            const std::filesystem::path& init_file,
-            const TrainingModelGraphCapture* graph_capture) {
+            const geosun::splat::core::Scene& scene,
+            const std::filesystem::path& init_file) {
             std::unique_ptr<geosun::splat::core::SplatData> model;
             auto loader = geosun::splat::io::Loader::create();
             auto init_result = loader->load(init_file);
@@ -342,215 +319,17 @@ namespace geosun::splat::training {
             }
             model = std::make_unique<geosun::splat::core::SplatData>(std::move(**splat_ptr));
 
-            centerInitializationMeans(model->means(), graph_capture
-                                                          ? graph_capture->training_data_origin
-                                                          : scene.getTrainingDataOrigin());
-            const geosun::splat::core::Tensor scene_center =
-                graph_capture
-                    ? graph_capture->scene_center
-                    : scene.getSceneCenter();
-            recomputeInitSplatSceneScale(*model, scene_center, init_file);
+            centerInitializationMeans(model->means(), scene.getTrainingDataOrigin());
+            recomputeInitSplatSceneScale(*model, scene.getSceneCenter(), init_file);
             applyTrainingSHDegree(*model);
             LOG_INFO("Loaded {} gaussians from {} (sh={})",
                      model->size(),
                      geosun::splat::core::path_to_utf8(init_file.filename()),
                      model->get_max_sh_degree());
 
-            return makeGraphInstall(graph_capture ? *graph_capture : captureTrainingModelGraph(scene),
-                                    std::move(model));
-        }
-
-        [[nodiscard]] bool isAllocatorBackedTrainingTensorReady(const geosun::splat::core::Tensor& tensor,
-                                                                const size_t required_capacity) {
-            if (!tensor.is_valid() || tensor.numel() == 0) {
-                return required_capacity == 0;
-            }
-            if (!tensor.is_external_storage() || tensor.capacity() < required_capacity) {
-                return false;
-            }
-            const auto kind = tensor.external_storage_kind();
-            return kind == "vulkan_external_buffer" || kind == "splat.exportable";
-        }
-
-        std::expected<void, std::string> migrateTrainingModelToAllocatorImpl(
-            const geosun::splat::core::param::TrainingParameters& params,
-            geosun::splat::core::SplatData& model,
-            const geosun::splat::core::SplatTensorAllocator& tensor_allocator,
-            const bool force_reallocation) {
-            if (!tensor_allocator) {
-                return {};
-            }
-
-            const size_t n = static_cast<size_t>(model.size());
-
-            // exportable blocks commit live-N + headroom, not max_cap.
-            // Requiring capacity >= max_cap made readiness always fail (allocator
-            // clamps to the committed row budget), so every strategy step rebuilt
-            // SplatData and wiped capacity_ensure → densify abort.
-            //
-            // Kind note: CUDA-only views use "splat.exportable"; the GUI interop
-            // allocator tags the same clamped VMM block as "vulkan_external_buffer".
-            // Treat both as live-N when committed capacity is below max_cap.
-            const size_t configured_max =
-                params.optimization.max_cap > 0
-                    ? std::max<size_t>(static_cast<size_t>(params.optimization.max_cap), n)
-                    : 0;
-            const auto means_kind =
-                model.means_raw().is_valid() ? model.means_raw().external_storage_kind()
-                                             : std::string{};
-            const bool exportable_or_interop =
-                means_kind == "splat.exportable" || means_kind == "vulkan_external_buffer";
-            const bool exportable_live_n =
-                model.means_raw().is_valid() && model.means_raw().is_external_storage() &&
-                exportable_or_interop && model.means_raw().capacity() > 0 &&
-                (configured_max == 0 || model.means_raw().capacity() < configured_max);
-            // For exportable live-N: stay on the current committed capacity (growth
-            // is capacity_ensure's job). For other external kinds: target max_cap.
-            const size_t target_capacity =
-                exportable_live_n
-                    ? std::max<size_t>(model.means_raw().capacity(), n)
-                    : (configured_max > 0
-                           ? configured_max
-                           : std::max<size_t>(model.means_raw().capacity(), n));
-            const auto layout_rest = static_cast<std::uint32_t>(model.max_sh_coeffs_rest());
-            const bool shN_ready =
-                layout_rest == 0 ||
-                isAllocatorBackedTrainingTensorReady(model.shN_raw(), target_capacity);
-
-            const bool already_allocator_backed =
-                isAllocatorBackedTrainingTensorReady(model.means_raw(), target_capacity) &&
-                isAllocatorBackedTrainingTensorReady(model.sh0_raw(), target_capacity) &&
-                isAllocatorBackedTrainingTensorReady(model.scaling_raw(), target_capacity) &&
-                isAllocatorBackedTrainingTensorReady(model.rotation_raw(), target_capacity) &&
-                isAllocatorBackedTrainingTensorReady(model.opacity_raw(), target_capacity) &&
-                (!model.has_spherical_beta() ||
-                 (model.sb_params_raw().is_valid() &&
-                  model.sb_params_raw().device() == geosun::splat::core::Device::CUDA &&
-                  model.sb_params_raw().is_contiguous() &&
-                  model.sb_params_raw().capacity() >= target_capacity)) &&
-                shN_ready;
-            if (already_allocator_backed && !force_reallocation) {
-                model.set_tensor_allocator(tensor_allocator);
-                return {};
-            }
-
-            try {
-                // model = move(migrated) replaces private hooks; transfer densify grow.
-                auto capacity_ensure = model.release_capacity_ensure();
-
-                const int max_sh = model.get_max_sh_degree();
-                const int active_sh = model.get_active_sh_degree();
-                const float scene_scale = model.get_scene_scale();
-                geosun::splat::core::Tensor deleted = model.has_deleted_mask() ? model.deleted() : geosun::splat::core::Tensor{};
-                geosun::splat::core::Tensor densification_info = model._densification_info;
-                geosun::splat::core::Tensor max_screen_share = model._max_screen_share;
-
-                const auto copy_param =
-                    [&](const geosun::splat::core::Tensor& source,
-                        const geosun::splat::core::TensorShape& shape,
-                        const size_t capacity,
-                        const std::string_view name) -> geosun::splat::core::Tensor {
-                    geosun::splat::core::Tensor source_cuda = source.device() == geosun::splat::core::Device::CUDA
-                                                        ? source
-                                                        : source.cuda();
-                    if (!source_cuda.is_contiguous()) {
-                        source_cuda = source_cuda.contiguous();
-                    }
-                    geosun::splat::core::Tensor dst = tensor_allocator(
-                        shape,
-                        capacity,
-                        source_cuda.dtype(),
-                        name);
-                    dst.set_name(std::string{name});
-                    dst.copy_from(source_cuda);
-                    return dst;
-                };
-
-                geosun::splat::core::Tensor means = copy_param(
-                    model.means_raw(), model.means_raw().shape(), target_capacity, "SplatData.means");
-                geosun::splat::core::Tensor sh0 = copy_param(
-                    model.sh0_raw(), model.sh0_raw().shape(), target_capacity, "SplatData.sh0");
-                geosun::splat::core::Tensor scaling = copy_param(
-                    model.scaling_raw(), model.scaling_raw().shape(), target_capacity, "SplatData.scaling");
-                geosun::splat::core::Tensor rotation = copy_param(
-                    model.rotation_raw(), model.rotation_raw().shape(), target_capacity, "SplatData.rotation");
-                geosun::splat::core::Tensor opacity = copy_param(
-                    model.opacity_raw(), model.opacity_raw().shape(), target_capacity, "SplatData.opacity");
-                const int sb_lobes = model.get_sb_lobes();
-                geosun::splat::core::Tensor sb_params;
-                if (model.has_spherical_beta()) {
-                    geosun::splat::core::Tensor src_sb = model.sb_params_raw();
-                    if (src_sb.device() != geosun::splat::core::Device::CUDA) {
-                        src_sb = src_sb.cuda();
-                    }
-                    if (!src_sb.is_contiguous()) {
-                        src_sb = src_sb.contiguous();
-                    }
-                    const size_t sb_cap = std::max<size_t>(
-                        target_capacity, src_sb.shape().rank() > 0 ? src_sb.shape()[0] : 0);
-                    if (src_sb.capacity() >= sb_cap) {
-                        sb_params = std::move(src_sb);
-                    } else {
-                        sb_params = geosun::splat::core::Tensor::zeros_direct(
-                            src_sb.shape(), sb_cap, geosun::splat::core::Device::CUDA, src_sb.dtype());
-                        sb_params.set_name("SplatData.sb_params");
-                        if (src_sb.numel() > 0) {
-                            sb_params.copy_from(src_sb);
-                        }
-                    }
-                }
-
-                geosun::splat::core::Tensor shN;
-                if (layout_rest > 0 && model.shN_raw().is_valid() && model.shN_raw().numel() > 0) {
-                    shN = copy_param(
-                        model.shN_raw(), model.shN_raw().shape(), target_capacity, "SplatData.shN");
-                }
-
-                geosun::splat::core::SplatData migrated(max_sh,
-                                              std::move(means),
-                                              std::move(sh0),
-                                              std::move(shN),
-                                              std::move(scaling),
-                                              std::move(rotation),
-                                              std::move(opacity),
-                                              scene_scale);
-                migrated.set_active_sh_degree(active_sh);
-                if (deleted.is_valid()) {
-                    migrated.deleted() = std::move(deleted);
-                    migrated.refresh_deleted_count();
-                }
-                if (densification_info.is_valid()) {
-                    migrated._densification_info = std::move(densification_info);
-                }
-                if (max_screen_share.is_valid()) {
-                    migrated._max_screen_share = std::move(max_screen_share);
-                }
-                if (sb_lobes > 0 && sb_params.is_valid()) {
-                    migrated.set_sb_params(std::move(sb_params), sb_lobes);
-                }
-                model = std::move(migrated);
-                model.set_tensor_allocator(tensor_allocator);
-                if (capacity_ensure) {
-                    model.set_capacity_ensure(std::move(capacity_ensure));
-                }
-                geosun::splat::core::Tensor::trim_memory_pool();
-            } catch (const std::exception& e) {
-                return std::unexpected(std::format(
-                    "Failed to migrate training SplatData to Vulkan-external storage: {}",
-                    e.what()));
-            }
-
-            return {};
+            return model;
         }
     } // namespace
-
-    std::expected<void, std::string> migrateTrainingModelToAllocator(
-        const geosun::splat::core::param::TrainingParameters& params,
-        geosun::splat::core::SplatData& model,
-        const geosun::splat::core::SplatTensorAllocator& tensor_allocator,
-        const bool force_reallocation) {
-        return migrateTrainingModelToAllocatorImpl(params, model, tensor_allocator, force_reallocation);
-    }
 
     geosun::splat::io::Result<geosun::splat::io::LoadResult> loadTrainingData(
         const geosun::splat::core::param::TrainingParameters& params) {
@@ -593,11 +372,7 @@ namespace geosun::splat::training {
             if constexpr (std::is_same_v<T, std::shared_ptr<geosun::splat::core::SplatData>>) {
                 auto model = std::make_unique<geosun::splat::core::SplatData>(std::move(*data));
                 applyTrainingSHDegree(*model);
-                const auto model_id = scene.addSplat("loaded_model", std::move(model));
-                if (model_id == geosun::splat::core::NULL_NODE) {
-                    return std::unexpected("Failed to add loaded training model to scene");
-                }
-                scene.setTrainingModelNode(model_id);
+                scene.setTrainingModel(std::move(model));
                 LOG_INFO("Loaded PLY directly into scene");
                 return {};
 
@@ -606,7 +381,6 @@ namespace geosun::splat::training {
                 scene.setTrainingDataOrigin(centralizedDatasetOrigin(load_result->georeference));
                 scene.setImagesHaveAlpha(load_result->images_have_alpha);
 
-                // Build dataset hierarchy in scene graph
                 std::string dataset_name = geosun::splat::core::path_to_utf8(params.dataset.data_path.filename());
                 if (dataset_name.empty()) {
                     dataset_name = geosun::splat::core::path_to_utf8(params.dataset.data_path.parent_path().filename());
@@ -615,9 +389,7 @@ namespace geosun::splat::training {
                     dataset_name = "Dataset";
                 }
 
-                const auto dataset_id = scene.addDataset(dataset_name);
-
-                if (auto attached = attachDatasetPointCloud(params, scene, dataset_id, data, true);
+                if (auto attached = attachDatasetPointCloud(params, scene, data);
                     !attached) {
                     return std::unexpected(std::string(attached.error().user_message()));
                 }
@@ -637,39 +409,15 @@ namespace geosun::splat::training {
                     }
                 }
 
-                const auto cameras_group_id = scene.addGroup("Cameras", dataset_id);
-
-                const auto train_cameras_id = scene.addCameraGroup(
-                    "Training",
-                    cameras_group_id,
-                    train_count);
-
-                for (size_t i = 0; i < cameras.size(); ++i) {
-                    if (cameras[i]->split() != geosun::splat::core::CameraSplit::Eval) {
-                        scene.addCamera(cameras[i]->image_name(), train_cameras_id, cameras[i]);
-                    }
+                if (!hold_out) {
+                    std::erase_if(cameras, [](const auto& cam) {
+                        return cam && cam->split() == geosun::splat::core::CameraSplit::Eval;
+                    });
                 }
+                scene.setCameras(std::move(cameras));
 
-                if (hold_out && val_count > 0) {
-                    const auto val_cameras_id = scene.addCameraGroup(
-                        "Validation",
-                        cameras_group_id,
-                        val_count);
-
-                    for (size_t i = 0; i < cameras.size(); ++i) {
-                        if (cameras[i]->split() == geosun::splat::core::CameraSplit::Eval) {
-                            scene.addCamera(cameras[i]->image_name(), val_cameras_id, cameras[i]);
-                        }
-                    }
-                }
-
-                const std::unordered_set<int> disabled_uids(params.disabled_camera_uids.begin(),
-                                                            params.disabled_camera_uids.end());
-                for (const auto* node : scene.getNodes()) {
-                    if (node->type == geosun::splat::core::NodeType::CAMERA && node->camera &&
-                        disabled_uids.contains(node->camera->uid())) {
-                        scene.setCameraTrainingEnabled(node->id, false);
-                    }
+                for (const int uid : params.disabled_camera_uids) {
+                    scene.setCameraTrainingEnabled(uid, false);
                 }
 
                 LOG_INFO("Loaded dataset '{}' into scene: {} train{} cameras{}",
@@ -710,212 +458,13 @@ namespace geosun::splat::training {
         return loaded->point_cloud;
     }
 
-    TrainingModelGraphCapture captureTrainingModelGraph(geosun::splat::core::Scene& scene) {
-        TrainingModelGraphCapture context;
-        context.training_model = localTrainingModel(scene);
-        context.scene_center = scene.getSceneCenter();
-        context.training_data_origin = scene.getTrainingDataOrigin();
-        if (const auto* node = scene.getDatasetPointCloudNode()) {
-            context.point_cloud_node_id = node->id;
-            context.parent_id = node->parent_id;
-            context.node_transform = node->transform();
-            context.point_cloud = *node->point_cloud;
-        }
-        if (context.point_cloud_node_id == geosun::splat::core::NULL_NODE) {
-            return context;
-        }
-
-        const geosun::splat::core::NodeId cropbox_id = scene.getCropForRole(context.point_cloud_node_id, geosun::splat::core::CropRole::Primary, geosun::splat::core::NodeType::CROPBOX);
-        if (cropbox_id == geosun::splat::core::NULL_NODE) {
-            return context;
-        }
-        const auto* cropbox_node = scene.getNodeById(cropbox_id);
-        if (!cropbox_node || !cropbox_node->cropbox) {
-            return context;
-        }
-        context.preserved_cropbox_data = *cropbox_node->cropbox;
-        context.preserved_cropbox_transform =
-            cropbox_node->parent_id == context.point_cloud_node_id
-                ? cropbox_node->transform()
-                : glm::inverse(scene.getWorldTransform(context.point_cloud_node_id)) *
-                      scene.getWorldTransform(cropbox_node->id);
-        context.has_preserved_cropbox = true;
-        return context;
-    }
-
-    std::expected<std::optional<TrainingModelGraphInstall>, std::string> prepareTrainingModel(
-        const geosun::splat::core::param::TrainingParameters& params,
-        geosun::splat::core::Scene& scene,
-        geosun::splat::core::SplatTensorAllocator tensor_allocator,
-        const TrainingModelGraphCapture* graph_capture) {
-
-        const auto finalize_new_model = [&](geosun::splat::core::SplatData& model)
-            -> std::expected<void, std::string> {
-            applyTrainingSHDegree(model);
-            if (auto result = migrateTrainingModelToAllocator(params, model, tensor_allocator); !result) {
-                return result;
-            }
-            return {};
-        };
-
-        const bool has_training_model =
-            graph_capture ? graph_capture->training_model != nullptr : localTrainingModel(scene) != nullptr;
-        if (!has_training_model) {
-            if (const auto init_file = gaussianSplatInitPath(params)) {
-                auto loaded = loadGaussianInitModel(params, scene, *init_file, graph_capture);
-                if (!loaded) {
-                    return std::unexpected(std::move(loaded.error()));
-                }
-                const int max_cap = params.optimization.max_cap;
-                if (max_cap > 0 && loaded->model->size() > max_cap) {
-                    LOG_WARN("Max cap ({}) is less than initial splat count ({}), randomly selecting {} splats",
-                             max_cap, loaded->model->size(), max_cap);
-                    geosun::splat::core::random_choose(*loaded->model, max_cap);
-                }
-                if (auto result = migrateTrainingModelToAllocator(
-                        params, *loaded->model, tensor_allocator);
-                    !result) {
-                    return std::unexpected(std::move(result.error()));
-                }
-                return std::optional<TrainingModelGraphInstall>{std::move(*loaded)};
-            }
-        }
-
-        if (auto* model = graph_capture ? graph_capture->training_model : localTrainingModel(scene)) {
-            applyTrainingSHDegree(*model);
-
-            const int max_cap = params.optimization.max_cap;
-            if (max_cap > 0 && model->size() > max_cap) {
-                LOG_WARN("Max cap ({}) is less than initial splat count ({}), randomly selecting {} splats",
-                         max_cap, model->size(), max_cap);
-                geosun::splat::core::random_choose(*model, max_cap);
-            }
-
-            if (auto result = migrateTrainingModelToAllocator(params, *model, tensor_allocator); !result) {
-                return std::unexpected(std::move(result.error()));
-            }
-            if (!graph_capture) {
-                scene.syncTrainingModelTopology(static_cast<size_t>(model->size()));
-                scene.notifyMutation(geosun::splat::core::Scene::MutationType::MODEL_CHANGED);
-            }
-            return std::optional<TrainingModelGraphInstall>{};
-        }
-
-        const TrainingModelGraphCapture owned_capture =
-            graph_capture ? TrainingModelGraphCapture{} : captureTrainingModelGraph(scene);
-        const TrainingModelGraphCapture& context = graph_capture ? *graph_capture : owned_capture;
-        const geosun::splat::core::PointCloud* point_cloud =
-            context.point_cloud ? &*context.point_cloud : nullptr;
-        geosun::splat::core::PointCloud point_cloud_to_use;
-        const int max_cap = params.optimization.max_cap;
-
-        if (point_cloud && point_cloud->size() > 0) {
-            // An enabled crop box previews the region and supplies ROI weights.
-            // Only an explicit Apply removes seed points before training.
-            point_cloud_to_use = *point_cloud;
-            if (max_cap > 0) {
-                point_cloud_to_use.means = point_cloud_to_use.means.cpu();
-                point_cloud_to_use.colors = point_cloud_to_use.colors.cpu();
-            }
-        } else {
-            return std::unexpected("No sparse points available and no --init file was given");
-        }
-
-        const int init_cap = max_cap > 0
-                                 ? std::max(1, static_cast<int>(std::llround(0.75 * static_cast<double>(max_cap))))
-                                 : 0;
-        if (init_cap > 0 &&
-            point_cloud_to_use.size() > static_cast<int64_t>(init_cap)) {
-            LOG_WARN("Max cap ({}) reserves densification headroom (init cap {} < initial point count {}), "
-                     "sampling point cloud before training tensor allocation",
-                     max_cap, init_cap, point_cloud_to_use.size());
-            randomChoosePointCloud(point_cloud_to_use, init_cap);
-        }
-
-        geosun::splat::core::Tensor scene_center = context.scene_center;
-        if (!scene_center.is_valid() || scene_center.numel() == 0) {
-            LOG_WARN("No scene center from loader, computing from point cloud");
-            if (point_cloud_to_use.size() > 0) {
-                auto means_cpu = point_cloud_to_use.means.cpu();
-                auto mean = means_cpu.mean({0});
-                scene_center = max_cap > 0 ? mean : mean.cuda();
-            } else {
-                scene_center = geosun::splat::core::Tensor::zeros({3}, geosun::splat::core::Device::CPU);
-            }
-        } else {
-            scene_center = max_cap > 0 ? scene_center.cpu() : scene_center.cuda();
-        }
-
-        auto splat_result = geosun::splat::core::init_model_from_pointcloud(
-            params, scene_center, point_cloud_to_use, max_cap, tensor_allocator);
-
-        if (!splat_result) {
-            return std::unexpected(std::format("Failed to initialize model: {}", splat_result.error()));
-        }
-
-        if (init_cap > 0 && init_cap < static_cast<int>(splat_result->size())) {
-            LOG_WARN("Max cap ({}) reserves densification headroom (init cap {} < initial splat count {}), "
-                     "randomly selecting {} splats",
-                     max_cap, init_cap, splat_result->size(), init_cap);
-            geosun::splat::core::random_choose(*splat_result, init_cap);
-        }
-
-        auto model = std::make_unique<geosun::splat::core::SplatData>(std::move(*splat_result));
-        if (auto result = finalize_new_model(*model); !result) {
-            return std::unexpected(std::move(result.error()));
-        }
-        if (params.init_path.has_value() && !params.init_path->empty()) {
-            LOG_INFO("Init {} gaussians from {} (sh={})",
-                     model->size(),
-                     geosun::splat::core::path_to_utf8(geosun::splat::core::utf8_to_path(*params.init_path).filename()),
-                     model->get_max_sh_degree());
-        } else {
-            LOG_INFO("Created training model with {} gaussians", model->size());
-        }
-        auto install = makeGraphInstall(context, std::move(model));
-        return std::optional<TrainingModelGraphInstall>{std::move(install)};
-    }
-
-    std::expected<void, std::string> installTrainingModel(
-        geosun::splat::core::Scene& scene,
-        TrainingModelGraphInstall&& install) {
-        if (!install.model) {
-            return std::unexpected("Training model install is missing splat data");
-        }
-
-        if (install.point_cloud_node_id != geosun::splat::core::NULL_NODE) {
-            if (const auto* pc_node = scene.getNodeById(install.point_cloud_node_id)) {
-                scene.removeNode(pc_node->name, false);
-            }
-        }
-
-        const geosun::splat::core::NodeId model_id =
-            scene.addSplat("Model", std::move(install.model), install.parent_id);
-        if (model_id == geosun::splat::core::NULL_NODE) {
-            return std::unexpected("Failed to add training model to scene");
-        }
-        if (install.node_transform != glm::mat4{1.0f}) {
-            scene.setNodeTransform(model_id, install.node_transform);
-        }
-        scene.setTrainingModelNode(model_id);
-        if (install.has_preserved_cropbox) {
-            const geosun::splat::core::NodeId model_cropbox_id = scene.addCropBox("Model_cropbox", model_id);
-            if (model_cropbox_id != geosun::splat::core::NULL_NODE) {
-                scene.setCropBoxData(model_cropbox_id, install.preserved_cropbox_data);
-                scene.setNodeTransform(model_cropbox_id, install.preserved_cropbox_transform);
-            }
-        }
-        return {};
-    }
-
     geosun::splat::Status applyTrainingCropBox(
         const geosun::splat::core::param::TrainingParameters& params,
         geosun::splat::core::Scene& scene) {
         if (!params.cropbox) {
             return {};
         }
-        const auto* model = scene.getNodeByUuid(scene.getTrainingModelNodeUuid());
-        if (!model) {
+        if (!scene.getTrainingModel()) {
             return geosun::splat::Status::failure(geosun::splat::make_error(geosun::splat::ErrorInit{
                 .code = geosun::splat::ErrorCode::FailedPrecondition,
                 .domain = geosun::splat::ErrorDomain::Training,
@@ -923,23 +472,12 @@ namespace geosun::splat::training {
                 .detection = LFS_SOURCE_SITE_CURRENT(),
             }));
         }
-        geosun::splat::core::NodeId cropbox_id = scene.getCropForRole(model->id, geosun::splat::core::CropRole::Primary, geosun::splat::core::NodeType::CROPBOX);
-        if (cropbox_id != geosun::splat::core::NULL_NODE) {
+        if (scene.getCropBox().has_value()) {
             LOG_INFO("Region of interest: keeping existing crop region on training model");
             return {};
         }
-        cropbox_id = scene.addCropBox("Model_cropbox", model->id);
-        if (cropbox_id == geosun::splat::core::NULL_NODE) {
-            return geosun::splat::Status::failure(geosun::splat::make_error(geosun::splat::ErrorInit{
-                .code = geosun::splat::ErrorCode::Internal,
-                .domain = geosun::splat::ErrorDomain::Training,
-                .user_message = "Failed to add the --cropbox region of interest to the training model",
-                .detection = LFS_SOURCE_SITE_CURRENT(),
-            }));
-        }
         const auto& box = *params.cropbox;
-        geosun::splat::core::CropBoxData data = scene.getCropBoxData(cropbox_id) ? *scene.getCropBoxData(cropbox_id)
-                                                                       : geosun::splat::core::CropBoxData{};
+        geosun::splat::core::CropBoxData data{};
         data.min = {box[0], box[1], box[2]};
         data.max = {box[3], box[4], box[5]};
         data.inverse = false;
@@ -957,25 +495,106 @@ namespace geosun::splat::training {
             LOG_INFO("Region of interest: crop box turned by ({}, {}, {}) degrees about its centre", degrees[0],
                      degrees[1], degrees[2]);
         }
-        scene.setCropBoxData(cropbox_id, data);
-        scene.setNodeTransform(cropbox_id, transform);
+        scene.setCropBox(data, transform);
         return {};
     }
 
     std::expected<void, std::string> initializeTrainingModel(
         const geosun::splat::core::param::TrainingParameters& params,
-        geosun::splat::core::Scene& scene,
-        geosun::splat::core::SplatTensorAllocator tensor_allocator) {
-        auto prepared = prepareTrainingModel(params, scene, std::move(tensor_allocator));
-        if (!prepared) {
-            return std::unexpected(std::move(prepared.error()));
-        }
-        if (!*prepared) {
+        geosun::splat::core::Scene& scene) {
+        if (auto* model = scene.getTrainingModel()) {
+            applyTrainingSHDegree(*model);
+            const int max_cap = params.optimization.max_cap;
+            if (max_cap > 0 && model->size() > max_cap) {
+                LOG_WARN("Max cap ({}) is less than initial splat count ({}), randomly selecting {} splats",
+                         max_cap, model->size(), max_cap);
+                geosun::splat::core::random_choose(*model, max_cap);
+            }
             return {};
         }
-        if (auto installed = installTrainingModel(scene, std::move(**prepared)); !installed) {
-            return installed;
+
+        std::unique_ptr<geosun::splat::core::SplatData> model;
+        if (const auto init_file = gaussianSplatInitPath(params)) {
+            auto loaded = loadGaussianInitModel(params, scene, *init_file);
+            if (!loaded) {
+                return std::unexpected(std::move(loaded.error()));
+            }
+            model = std::move(*loaded);
+            const int max_cap = params.optimization.max_cap;
+            if (max_cap > 0 && model->size() > max_cap) {
+                LOG_WARN("Max cap ({}) is less than initial splat count ({}), randomly selecting {} splats",
+                         max_cap, model->size(), max_cap);
+                geosun::splat::core::random_choose(*model, max_cap);
+            }
+        } else {
+            const auto point_cloud = scene.getInitialPointCloud();
+            geosun::splat::core::PointCloud point_cloud_to_use;
+            const int max_cap = params.optimization.max_cap;
+
+            if (point_cloud && point_cloud->size() > 0) {
+                // An enabled crop box previews the region and supplies ROI weights.
+                // Only an explicit Apply removes seed points before training.
+                point_cloud_to_use = *point_cloud;
+                if (max_cap > 0) {
+                    point_cloud_to_use.means = point_cloud_to_use.means.cpu();
+                    point_cloud_to_use.colors = point_cloud_to_use.colors.cpu();
+                }
+            } else {
+                return std::unexpected("No sparse points available and no --init file was given");
+            }
+
+            const int init_cap = max_cap > 0
+                                     ? std::max(1, static_cast<int>(std::llround(0.75 * static_cast<double>(max_cap))))
+                                     : 0;
+            if (init_cap > 0 &&
+                point_cloud_to_use.size() > static_cast<int64_t>(init_cap)) {
+                LOG_WARN("Max cap ({}) reserves densification headroom (init cap {} < initial point count {}), "
+                         "sampling point cloud before training tensor allocation",
+                         max_cap, init_cap, point_cloud_to_use.size());
+                randomChoosePointCloud(point_cloud_to_use, init_cap);
+            }
+
+            geosun::splat::core::Tensor scene_center = scene.getSceneCenter();
+            if (!scene_center.is_valid() || scene_center.numel() == 0) {
+                LOG_WARN("No scene center from loader, computing from point cloud");
+                if (point_cloud_to_use.size() > 0) {
+                    auto means_cpu = point_cloud_to_use.means.cpu();
+                    auto mean = means_cpu.mean({0});
+                    scene_center = max_cap > 0 ? mean : mean.cuda();
+                } else {
+                    scene_center = geosun::splat::core::Tensor::zeros({3}, geosun::splat::core::Device::CPU);
+                }
+            } else {
+                scene_center = max_cap > 0 ? scene_center.cpu() : scene_center.cuda();
+            }
+
+            auto splat_result = geosun::splat::core::init_model_from_pointcloud(
+                params, scene_center, point_cloud_to_use, max_cap);
+
+            if (!splat_result) {
+                return std::unexpected(std::format("Failed to initialize model: {}", splat_result.error()));
+            }
+
+            if (init_cap > 0 && init_cap < static_cast<int>(splat_result->size())) {
+                LOG_WARN("Max cap ({}) reserves densification headroom (init cap {} < initial splat count {}), "
+                         "randomly selecting {} splats",
+                         max_cap, init_cap, splat_result->size(), init_cap);
+                geosun::splat::core::random_choose(*splat_result, init_cap);
+            }
+
+            model = std::make_unique<geosun::splat::core::SplatData>(std::move(*splat_result));
+            applyTrainingSHDegree(*model);
+            if (params.init_path.has_value() && !params.init_path->empty()) {
+                LOG_INFO("Init {} gaussians from {} (sh={})",
+                         model->size(),
+                         geosun::splat::core::path_to_utf8(geosun::splat::core::utf8_to_path(*params.init_path).filename()),
+                         model->get_max_sh_degree());
+            } else {
+                LOG_INFO("Created training model with {} gaussians", model->size());
+            }
         }
+
+        scene.setTrainingModel(std::move(model));
         if (auto applied = applyTrainingCropBox(params, scene); !applied) {
             return std::unexpected(std::string(applied.error().user_message()));
         }
@@ -1016,11 +635,7 @@ namespace geosun::splat::training {
             if constexpr (std::is_same_v<T, std::shared_ptr<geosun::splat::core::SplatData>>) {
                 auto model = std::make_unique<geosun::splat::core::SplatData>(std::move(*data));
                 applyTrainingSHDegree(*model);
-                const auto model_id = scene.addSplat("loaded_model", std::move(model));
-                if (model_id == geosun::splat::core::NULL_NODE) {
-                    return std::unexpected("Failed to add loaded training model to scene");
-                }
-                scene.setTrainingModelNode(model_id);
+                scene.setTrainingModel(std::move(model));
                 return {};
 
             } else if constexpr (std::is_same_v<T, geosun::splat::io::LoadedScene>) {
@@ -1036,9 +651,7 @@ namespace geosun::splat::training {
                     dataset_name = "Dataset";
                 }
 
-                const auto dataset_id = scene.addDataset(dataset_name);
-
-                if (auto attached = attachDatasetPointCloud(params, scene, dataset_id, data, false);
+                if (auto attached = attachDatasetPointCloud(params, scene, data);
                     !attached) {
                     return std::unexpected(std::string(attached.error().user_message()));
                 }
@@ -1057,25 +670,12 @@ namespace geosun::splat::training {
                         ++mask_count;
                 }
 
-                const auto cameras_group_id = scene.addGroup("Cameras", dataset_id);
-                const auto train_cameras_id = scene.addCameraGroup(
-                    "Training", cameras_group_id, train_count);
-
-                for (size_t i = 0; i < cameras.size(); ++i) {
-                    if (cameras[i]->split() != geosun::splat::core::CameraSplit::Eval) {
-                        scene.addCamera(cameras[i]->image_name(), train_cameras_id, cameras[i]);
-                    }
+                if (!hold_out) {
+                    std::erase_if(cameras, [](const auto& cam) {
+                        return cam && cam->split() == geosun::splat::core::CameraSplit::Eval;
+                    });
                 }
-
-                if (hold_out && val_count > 0) {
-                    const auto val_cameras_id = scene.addCameraGroup(
-                        "Validation", cameras_group_id, val_count);
-                    for (size_t i = 0; i < cameras.size(); ++i) {
-                        if (cameras[i]->split() == geosun::splat::core::CameraSplit::Eval) {
-                            scene.addCamera(cameras[i]->image_name(), val_cameras_id, cameras[i]);
-                        }
-                    }
-                }
+                scene.setCameras(std::move(cameras));
 
                 LOG_INFO("Dataset '{}': {} train{} cameras{}",
                          dataset_name, train_count,

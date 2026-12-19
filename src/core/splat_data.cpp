@@ -9,8 +9,6 @@
 #include "core/parameters.hpp"
 #include "core/pinned_memory_allocator.hpp"
 #include "core/point_cloud.hpp"
-#include "core/shareable_allocation_limit.hpp"
-#include "core/splat_exportable_storage.hpp"
 #include "core/tensor/internal/cuda_stream_context.hpp"
 #include "core/tensor/internal/memory_pool.hpp"
 #include "core/tensor/internal/tensor_serialization.hpp"
@@ -130,40 +128,14 @@ namespace {
 
     geosun::splat::core::Tensor allocate_param_tensor(const geosun::splat::core::TensorShape& shape,
                                             size_t capacity,
-                                            const geosun::splat::core::SplatTensorAllocator& allocator,
                                             std::string_view name,
                                             geosun::splat::core::DataType dtype = geosun::splat::core::DataType::Float32) {
         using namespace geosun::splat::core;
-        const bool use_allocator = allocator && name != "SplatData.sb_params";
         const size_t rows = shape.rank() > 0 ? shape[0] : 0;
         const size_t alloc_capacity = std::max(capacity, rows);
-        Tensor tensor = use_allocator
-                            ? allocator(shape, capacity, dtype, name)
-                            : Tensor::zeros_direct(shape, alloc_capacity, Device::CUDA, dtype);
+        Tensor tensor = Tensor::zeros_direct(shape, alloc_capacity, Device::CUDA, dtype);
         tensor.set_name(std::string{name});
         return tensor;
-    }
-
-    geosun::splat::core::Tensor home_param_tensor(const geosun::splat::core::Tensor& gathered,
-                                        const geosun::splat::core::Tensor& capacity_src,
-                                        const geosun::splat::core::SplatTensorAllocator& allocator,
-                                        std::string_view name) {
-        using namespace geosun::splat::core;
-        if (!gathered.is_valid()) {
-            return {};
-        }
-        if (!allocator) {
-            Tensor out = gathered;
-            out.set_name(std::string{name});
-            return out;
-        }
-        const size_t n = gathered.shape().rank() > 0
-                             ? static_cast<size_t>(gathered.shape()[0])
-                             : static_cast<size_t>(gathered.numel());
-        const size_t cap = std::max(n, capacity_src.is_valid() ? capacity_src.capacity() : n);
-        Tensor dest = allocate_param_tensor(gathered.shape(), cap, allocator, name);
-        dest.copy_from(gathered);
-        return dest;
     }
 
     [[nodiscard]] geosun::splat::core::Tensor normalize_canonical_shN(
@@ -375,7 +347,6 @@ namespace geosun::splat::core {
           _deleted(std::move(other._deleted)),
           _deleted_count(other._deleted_count.load(std::memory_order_relaxed)),
           _deleted_mask_version(other._deleted_mask_version.load(std::memory_order_relaxed)),
-          _tensor_allocator(std::move(other._tensor_allocator)),
           _capacity_ensure(std::move(other._capacity_ensure)),
           _param_layout_generation(other._param_layout_generation),
           lod_tree(std::move(other.lod_tree)) {
@@ -416,7 +387,6 @@ namespace geosun::splat::core {
                                  std::memory_order_relaxed);
             _deleted_mask_version.store(other._deleted_mask_version.load(std::memory_order_relaxed),
                                         std::memory_order_relaxed);
-            _tensor_allocator = std::move(other._tensor_allocator);
             _capacity_ensure = std::move(other._capacity_ensure);
             _param_layout_generation = other._param_layout_generation;
             other._deleted_count.store(0, std::memory_order_relaxed);
@@ -659,14 +629,6 @@ namespace geosun::splat::core {
         _active_sh_degree = std::clamp(sh_degree, 0, _max_sh_degree);
     }
 
-    Tensor SplatData::allocate_named_param(
-        const TensorShape& shape,
-        std::size_t capacity,
-        DataType dtype,
-        std::string_view name) {
-        return allocate_param_tensor(shape, capacity, _tensor_allocator, name, dtype);
-    }
-
     void SplatData::set_max_sh_degree(int sh_degree) {
         const int target_degree = std::clamp(sh_degree, 0, MAX_SUPPORTED_SH_DEGREE);
         _max_sh_degree = target_degree;
@@ -707,16 +669,7 @@ namespace geosun::splat::core {
                 t.reserve(cap_rows);
                 return;
             }
-            // Renderer-backed tensors grow with live N via capacity_ensure / migrate.
-            // Rebuilding them onto private zeros_direct detaches the zero-copy block.
-            // cuda.direct still rebuilds here (checkpoint resume).
-            const auto kind = t.external_storage_kind();
-            if (kind == "vulkan_external_buffer" || kind == "splat.exportable") {
-                LOG_DEBUG("reserve_capacity: skip grow of renderer-backed storage "
-                          "(kind={}); growth is owned by capacity_ensure/migrate",
-                          kind);
-                return;
-            }
+            // cuda.direct rebuilds with zeros_direct + D2D copy (checkpoint resume).
             auto grown = Tensor::zeros_direct(t.shape(), cap_rows, t.device(), t.dtype());
             if (t.numel() > 0 && t.data_ptr() && grown.data_ptr()) {
                 const size_t elem_bytes = dtype_size(t.dtype());
@@ -1122,9 +1075,8 @@ namespace geosun::splat::core {
         };
 
         try {
-            // Gather params and shN into pooled tensors first. Homing is the first
-            // overwrite of exportable regions; a throw during gather restores by
-            // handles alone.
+            // Gather params and shN into pooled tensors first so a throw during gather
+            // leaves existing handles intact.
             const auto gather_rows = [&](const Tensor& src) {
                 return src.index_select(0, kept_indices).contiguous();
             };
@@ -1155,25 +1107,17 @@ namespace geosun::splat::core {
                 gathered_shN.set_name("splat.shN");
             }
 
-            Tensor new_means = home_param_tensor(gathered_means, _means, _tensor_allocator,
-                                                 "SplatData.means");
-            Tensor new_sh0 = home_param_tensor(gathered_sh0, _sh0, _tensor_allocator,
-                                               "SplatData.sh0");
-            Tensor new_scaling = home_param_tensor(gathered_scaling, _scaling, _tensor_allocator,
-                                                   "SplatData.scaling");
-            Tensor new_rotation = home_param_tensor(gathered_rotation, _rotation, _tensor_allocator,
-                                                    "SplatData.rotation");
-            Tensor new_opacity = home_param_tensor(gathered_opacity, _opacity, _tensor_allocator,
-                                                   "SplatData.opacity");
-            if (gathered_shN.is_valid() && _tensor_allocator) {
-                gathered_shN = home_param_tensor(gathered_shN, _shN, _tensor_allocator, "SplatData.shN");
-            }
+            gathered_means.set_name("SplatData.means");
+            gathered_sh0.set_name("SplatData.sh0");
+            gathered_scaling.set_name("SplatData.scaling");
+            gathered_rotation.set_name("SplatData.rotation");
+            gathered_opacity.set_name("SplatData.opacity");
 
-            _means = std::move(new_means);
-            _sh0 = std::move(new_sh0);
-            _scaling = std::move(new_scaling);
-            _rotation = std::move(new_rotation);
-            _opacity = std::move(new_opacity);
+            _means = std::move(gathered_means);
+            _sh0 = std::move(gathered_sh0);
+            _scaling = std::move(gathered_scaling);
+            _rotation = std::move(gathered_rotation);
+            _opacity = std::move(gathered_opacity);
             if (gathered_sb_params.is_valid()) {
                 _sb_params = std::move(gathered_sb_params);
             } else {
@@ -1269,7 +1213,7 @@ namespace geosun::splat::core {
         LOG_DEBUG("Serialized SplatData: {} Gaussians, SH {}/{}", size(), _active_sh_degree, _max_sh_degree);
     }
 
-    void SplatData::deserialize(std::istream& is, SplatTensorAllocator tensor_allocator) {
+    void SplatData::deserialize(std::istream& is) {
         const auto deserialize_started =
             std::chrono::steady_clock::now();
         uint32_t magic = 0, version = 0;
@@ -1422,55 +1366,20 @@ namespace geosun::splat::core {
                 if (!source_cuda.is_contiguous()) {
                     source_cuda = source_cuda.contiguous();
                 }
-                if (!tensor_allocator || name == "SplatData.sb_params") {
-                    source_cuda.set_name(std::string{name});
-                    return source_cuda;
-                }
-                Tensor dst = allocate_param_tensor(source_cuda.shape(),
-                                                   source_cuda.capacity(),
-                                                   tensor_allocator,
-                                                   name);
-                source_cuda.sync_to_stream(dst.stream());
-                dst.copy_from(source_cuda);
-                return dst;
+                source_cuda.set_name(std::string{name});
+                return source_cuda;
             }
             upload_keep_alive.push_back(std::move(source));
             Tensor& host = upload_keep_alive.back();
             if (!host.is_contiguous()) {
                 host = host.contiguous();
             }
-            if (!tensor_allocator) {
-                Tensor source_cuda = host.to(Device::CUDA, upload_stream);
-                if (!source_cuda.is_contiguous()) {
-                    source_cuda = source_cuda.contiguous();
-                }
-                source_cuda.set_name(std::string{name});
-                return source_cuda;
+            Tensor source_cuda = host.to(Device::CUDA, upload_stream);
+            if (!source_cuda.is_contiguous()) {
+                source_cuda = source_cuda.contiguous();
             }
-            Tensor dst = allocate_param_tensor(host.shape(),
-                                               host.capacity(),
-                                               tensor_allocator,
-                                               name);
-            if (host.numel() > 0) {
-                if (dst.device() == Device::CUDA && dst.dtype() == host.dtype() &&
-                    dst.is_contiguous()) {
-                    LFS_CUDA_CHECK_MSG_STREAM_ARGS(
-                        cudaMemcpyAsync(dst.data_ptr(), host.data_ptr(), host.bytes(),
-                                        cudaMemcpyHostToDevice, upload_stream),
-                        upload_stream,
-                        reinterpret_cast<uintptr_t>(dst.data_ptr()),
-                        reinterpret_cast<uintptr_t>(host.data_ptr()),
-                        host.bytes(),
-                        "while uploading tensor '{}' shape={} dtype={} to CUDA",
-                        name,
-                        host.shape().str(),
-                        dtype_name(host.dtype()));
-                    dst.record_stream(upload_stream);
-                } else {
-                    dst.copy_from(host);
-                }
-            }
-            return dst;
+            source_cuda.set_name(std::string{name});
+            return source_cuda;
         };
 
         Tensor loaded_means = copy_param(std::move(means), "SplatData.means");
@@ -1526,7 +1435,6 @@ namespace geosun::splat::core {
 
         // Commit only after the complete serialized model has been read,
         // schema-checked, allocated, and uploaded successfully.
-        _tensor_allocator = std::move(tensor_allocator);
         _means = std::move(loaded_means);
         _sh0 = std::move(loaded_sh0);
         _scaling = std::move(loaded_scaling);
@@ -1645,7 +1553,7 @@ namespace geosun::splat::core {
         const int active_sh_degree, const int max_sh_degree,
         const float scene_scale, Tensor means, Tensor sh0, Tensor shN_canonical,
         Tensor scaling, Tensor rotation, Tensor opacity, Tensor deleted,
-        Tensor densification, SplatTensorAllocator tensor_allocator) {
+        Tensor densification) {
         try {
             if (max_sh_degree < 0 || max_sh_degree > MAX_SUPPORTED_SH_DEGREE ||
                 active_sh_degree < 0 || active_sh_degree > max_sh_degree ||
@@ -1719,18 +1627,10 @@ namespace geosun::splat::core {
                 }
             }
             auto result = std::make_unique<SplatData>();
-            result->_tensor_allocator = std::move(tensor_allocator);
             const auto copy_param = [&](Tensor source, const std::string_view name) {
                 Tensor source_cuda = std::move(source).cuda();
-                if (!result->_tensor_allocator) {
-                    source_cuda.set_name(std::string(name));
-                    return source_cuda;
-                }
-                Tensor destination = allocate_param_tensor(
-                    source_cuda.shape(), source_cuda.capacity(),
-                    result->_tensor_allocator, name);
-                destination.copy_from(source_cuda);
-                return destination;
+                source_cuda.set_name(std::string(name));
+                return source_cuda;
             };
             result->_means = copy_param(std::move(means), "SplatData.means");
             result->_sh0 = copy_param(std::move(sh0), "SplatData.sh0");
@@ -1768,8 +1668,7 @@ namespace geosun::splat::core {
         const param::TrainingParameters& params,
         Tensor scene_center,
         const PointCloud& pcd,
-        int capacity,
-        SplatTensorAllocator tensor_allocator) {
+        int capacity) {
 
         try {
             LOG_DEBUG("=== init_model_from_pointcloud starting ===");
@@ -1852,7 +1751,6 @@ namespace geosun::splat::core {
 
                 means_ = allocate_param_tensor(TensorShape({num_points, 3}),
                                                static_cast<size_t>(capacity),
-                                               tensor_allocator,
                                                "SplatData.means");
                 LOG_DEBUG("  means_ allocated: is_valid={}, ptr={}, shape={}, numel={}",
                           means_.is_valid(), static_cast<void*>(means_.ptr<float>()),
@@ -1860,7 +1758,6 @@ namespace geosun::splat::core {
 
                 scaling_ = allocate_param_tensor(TensorShape({num_points, 3}),
                                                  static_cast<size_t>(capacity),
-                                                 tensor_allocator,
                                                  "SplatData.scaling");
                 LOG_DEBUG("  scaling_ allocated: is_valid={}, ptr={}, shape={}, numel={}",
                           scaling_.is_valid(), static_cast<void*>(scaling_.ptr<float>()),
@@ -1868,7 +1765,6 @@ namespace geosun::splat::core {
 
                 rotation_ = allocate_param_tensor(TensorShape({num_points, 4}),
                                                   static_cast<size_t>(capacity),
-                                                  tensor_allocator,
                                                   "SplatData.rotation");
                 LOG_DEBUG("  rotation_ allocated: is_valid={}, ptr={}, shape={}, numel={}",
                           rotation_.is_valid(), static_cast<void*>(rotation_.ptr<float>()),
@@ -1876,7 +1772,6 @@ namespace geosun::splat::core {
 
                 opacity_ = allocate_param_tensor(TensorShape({num_points, 1}),
                                                  static_cast<size_t>(capacity),
-                                                 tensor_allocator,
                                                  "SplatData.opacity");
                 LOG_DEBUG("  opacity_ allocated: is_valid={}, ptr={}, shape={}, numel={}",
                           opacity_.is_valid(), static_cast<void*>(opacity_.ptr<float>()),
@@ -1884,7 +1779,6 @@ namespace geosun::splat::core {
 
                 sh0_ = allocate_param_tensor(TensorShape({num_points, 1, 3}),
                                              static_cast<size_t>(capacity),
-                                             tensor_allocator,
                                              "SplatData.sh0");
                 LOG_DEBUG("  sh0_ allocated: is_valid={}, ptr={}, shape={}, numel={}",
                           sh0_.is_valid(), static_cast<void*>(sh0_.ptr<float>()),
@@ -1994,13 +1888,12 @@ namespace geosun::splat::core {
                 std::move(rotation_),
                 std::move(opacity_),
                 scene_scale);
-            result.set_tensor_allocator(std::move(tensor_allocator));
             if (params.optimization.sb_lobes > 0) {
                 result.init_spherical_beta(params.optimization.sb_lobes, params.optimization.sb_min_beta);
             }
 
-            // One-shot pool trim after dataset SfM points finish loading into
-            // SplatData / exportable storage. Not on the per-tensor path.
+            // One-shot pool trim after dataset SfM points finish loading into SplatData.
+            // Not on the per-tensor path.
             Tensor::trim_memory_pool();
 
             return result;

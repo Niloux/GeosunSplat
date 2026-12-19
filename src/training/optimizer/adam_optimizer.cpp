@@ -8,7 +8,6 @@
 #include "core/checkpoint_format.hpp"
 #include "core/cuda_error.hpp"
 #include "core/logger.hpp"
-#include "core/splat_exportable_storage.hpp"
 #include "core/tensor/internal/cuda_stream_context.hpp"
 #include "core/tensor/internal/tensor_serialization.hpp"
 #include "training/kernels/gut_regularization.cuh"
@@ -1744,11 +1743,11 @@ namespace geosun::splat::training {
             return true;
         }
         if (!means.is_external_storage()) {
-            // Non-exportable paths fall back to Tensor::cat in add_new_params;
+            // Pooled tensors fall back to Tensor::cat in add_new_params;
             // no capacity-ensure gate to fail.
             return true;
         }
-        // Grow/rebind the shared exportable block once before any densify
+        // Grow/rebind externally backed storage once before any densify
         // mutation. Failure must leave row counts untouched.
         bool layout_changed = false;
         const bool ok = splat_data_.ensure_param_capacity(new_size, &layout_changed);
@@ -1791,14 +1790,13 @@ namespace geosun::splat::training {
         const size_t new_size = old_size + n_new;
         bool layout_changed = false;
         if (param.capacity() < new_size && param.is_external_storage()) {
-            // grow exportable block (and rebind) instead of cat, which
-            // would orphan the Vulkan zero-copy mapping. Prefer preflight_grow_capacity
-            // at densify entry so this path is a last-resort safety net that still
-            // throws BEFORE mutating this param (no partial append on failure).
+            // External storage cannot fall back to Tensor::cat without losing
+            // its backing. Prefer preflight_grow_capacity at densify entry so
+            // this safety net throws BEFORE mutating this param.
             if (!splat_data_.ensure_param_capacity(new_size, &layout_changed)) {
                 throw std::runtime_error(std::format(
                     "add_new_params: external storage capacity {} < needed {} and "
-                    "capacity-ensure failed (exportable grow/rebind)",
+                    "capacity-ensure failed",
                     param.capacity(),
                     new_size));
             }

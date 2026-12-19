@@ -279,51 +279,21 @@ namespace geosun::splat::core {
             scene_scale);
     }
 
-    NodeId upsert_skybox_background_node(Scene& scene, const SkyboxSHSnapshot& snapshot,
-                                         const SkyboxShellOptions& options) {
+    bool upsert_skybox_background_node(Scene& scene, const SkyboxSHSnapshot& snapshot,
+                                       const SkyboxShellOptions& options) {
         if (!skybox_snapshot_is_non_black(snapshot))
-            return NULL_NODE;
+            return false;
 
-        const SceneNode* anchor = scene.getNodeByUuid(scene.getTrainingModelNodeUuid());
-        if (!anchor || anchor->type != NodeType::SPLAT || !anchor->model) {
-            anchor = nullptr;
-            for (const auto* node : scene.getNodes()) {
-                if (node && node->type == NodeType::SPLAT && node->model &&
-                    node->name != kSkyboxBackgroundNodeName) {
-                    anchor = node;
-                    break;
-                }
-            }
-        }
-        if (!anchor || !anchor->model)
-            return NULL_NODE;
+        const SplatData* anchor = scene.getTrainingModel();
+        if (!anchor)
+            return false;
 
-        auto shell = build_skybox_shell_splat_data(snapshot, anchor->model.get(), options);
+        auto shell = build_skybox_shell_splat_data(snapshot, anchor, options);
         if (!shell)
-            return NULL_NODE;
+            return false;
 
-        const NodeId parent_id = anchor->parent_id;
-        bool visible = true;
-        bool locked = false;
-        glm::mat4 transform = anchor->local_transform;
-
-        if (const auto* existing = scene.getNode(std::string(kSkyboxBackgroundNodeName));
-            existing && existing->type == NodeType::SPLAT) {
-            visible = existing->visible;
-            locked = existing->locked;
-            transform = existing->local_transform;
-            scene.removeNodeById(existing->id, false);
-        }
-
-        const NodeId bg_id = scene.addSplat(std::string(kSkyboxBackgroundNodeName), std::move(shell), parent_id);
-        if (bg_id != NULL_NODE) {
-            scene.setNodeTransform(bg_id, transform);
-            if (!visible)
-                scene.setNodeVisibility(bg_id, false);
-            if (locked)
-                scene.setNodeLocked(std::string(kSkyboxBackgroundNodeName), true);
-        }
-        return bg_id;
+        scene.setBackgroundModel(std::move(shell));
+        return true;
     }
 
 } // namespace geosun::splat::core

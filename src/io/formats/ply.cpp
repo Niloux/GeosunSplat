@@ -10,7 +10,6 @@
 #include "core/pinned_memory_allocator.hpp"
 #include "core/provenance.hpp"
 #include "core/splat_data.hpp"
-#include "core/splat_exportable_storage.hpp"
 #include "core/tensor.hpp"
 #include "core/tensor/internal/cuda_stream_context.hpp"
 #include "core/tensor/internal/memory_pool.hpp"
@@ -1417,25 +1416,14 @@ namespace geosun::splat::io {
 
     [[nodiscard]] Tensor allocate_float_tensor(const std::span<const float> data,
                                                TensorShape shape,
-                                               const LoadOptions& options,
-                                               const std::string_view name,
-                                               const size_t capacity = 0) {
+                                               const std::string_view name) {
         LFS_ASSERT_MSG(shape.elements() == data.size(),
                        std::format("PLY tensor shape must match its staging buffer "
                                    "(name='{}', shape_elements={}, staging_elements={})",
                                    name, shape.elements(), data.size()));
-        Tensor tensor;
-        if (data.empty()) {
-            tensor = Tensor::zeros(std::move(shape), Device::CUDA, DataType::Float32);
-        } else if (options.splat_tensor_allocator) {
-            const size_t row_capacity = capacity != 0
-                                            ? capacity
-                                            : (shape.rank() > 0 ? shape[0] : 0);
-            tensor = options.splat_tensor_allocator(
-                shape, row_capacity, DataType::Float32, name);
-        } else {
-            tensor = Tensor::empty(shape, Device::CUDA, DataType::Float32);
-        }
+        Tensor tensor = data.empty()
+                            ? Tensor::zeros(std::move(shape), Device::CUDA, DataType::Float32)
+                            : Tensor::empty(std::move(shape), Device::CUDA, DataType::Float32);
         tensor.set_name(std::string{name});
         return tensor;
     }
@@ -2156,33 +2144,29 @@ namespace geosun::splat::io {
             LOG_DEBUG("Creating Tensor objects and uploading to CUDA");
 
             Tensor means = allocate_float_tensor(
-                host_span(host.means), {N, 3}, options, "SplatData.means");
+                host_span(host.means), {N, 3}, "SplatData.means");
             Tensor sh0 = allocate_float_tensor(
                 host_span(host.sh0),
                 {N, static_cast<size_t>(sh0_dim1), static_cast<size_t>(sh0_dim2)},
-                options,
                 "SplatData.sh0");
             Tensor shN;
             if (layout_rest > 0 && host.shN.count > 0) {
                 shN = allocate_float_tensor(
                     host_span(host.shN),
                     {N, static_cast<size_t>(layout_rest), static_cast<size_t>(ply_constants::COLOR_CHANNELS)},
-                    options,
-                    "SplatData.shN",
-                    N);
+                    "SplatData.shN");
             }
             Tensor scaling = allocate_float_tensor(
-                host_span(host.scaling), {N, 3}, options, "SplatData.scaling");
+                host_span(host.scaling), {N, 3}, "SplatData.scaling");
             Tensor rotation = allocate_float_tensor(
-                host_span(host.rotation), {N, 4}, options, "SplatData.rotation");
+                host_span(host.rotation), {N, 4}, "SplatData.rotation");
             Tensor opacity = allocate_float_tensor(
-                host_span(host.opacity), {N, 1}, options, "SplatData.opacity");
+                host_span(host.opacity), {N, 1}, "SplatData.opacity");
             Tensor sb_params;
             if (layout.sb_count > 0) {
                 sb_params = allocate_float_tensor(
                     host_span(host.sb_params),
                     {N, static_cast<size_t>(layout.sb_count)},
-                    options,
                     "SplatData.sb_params");
             }
 
@@ -2219,8 +2203,6 @@ namespace geosun::splat::io {
                     std::move(sb_params),
                     layout.sb_count / SplatData::SB_PARAMS_PER_LOBE);
             }
-
-            splat_data.set_tensor_allocator(options.splat_tensor_allocator);
 
             Tensor::trim_memory_pool();
 

@@ -209,7 +209,7 @@ namespace geosun::splat::training {
         void add_new_params(ParamType type, const geosun::splat::core::Tensor& new_values, bool validate = false);
         void add_new_params_gather(ParamType type, const geosun::splat::core::Tensor& indices);
 
-        // preflight exportable capacity for a densify grow of
+        // Preflight external storage capacity for a densify grow of
         /// `n_new` rows BEFORE any free_mask / param mutation. Returns false when
         /// capacity-ensure fails so callers can abort with zero torn state.
         [[nodiscard]] bool preflight_grow_capacity(size_t n_new);

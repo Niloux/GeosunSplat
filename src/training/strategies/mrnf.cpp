@@ -488,27 +488,8 @@ namespace geosun::splat::training {
             // is already direct-allocated at that capacity. Re-allocating would briefly hold
             // both old and new buffers (≈2× peak) before the cuda caching allocator releases the
             // freed chunk — so only replace if the param's capacity is actually below the target.
-            // Only skip Vulkan/exportable interop storage. zeros_direct marks
-            // external_kind="cuda.direct", which is_external_storage() also reports
-            // true for — those must still grow to max_cap here.
-            // "splat.exportable" is the CUDA-only view of the same packed
-            // block (post-grow pre-Vulkan-reimport). Stealing either kind onto a
-            // private max_cap buffer orphans the zero-copy layout and, for q16 SH,
-            // mis-sizes float topology capacity against pad-dropped cells.
-            auto is_interop_external = [](const Tensor& t) {
-                if (!t.is_external_storage())
-                    return false;
-                const auto kind = t.external_storage_kind();
-                return kind == "vulkan_external_buffer" || kind == "splat.exportable";
-            };
-
-            auto ensure_capacity_direct = [capacity, &is_interop_external](Tensor& param) {
+            auto ensure_capacity_direct = [capacity](Tensor& param) {
                 if (param.capacity() >= capacity)
-                    return;
-                // GUI exportable / Vulkan-external tensors grow with live N via
-                // SplatExportableStorage; do not steal them onto a
-                // private zeros_direct max_cap buffer.
-                if (is_interop_external(param))
                     return;
                 auto new_param = Tensor::zeros_direct(param.shape(), capacity);
                 cudaMemcpy(new_param.ptr<float>(), param.ptr<float>(),
@@ -2251,42 +2232,16 @@ namespace geosun::splat::training {
             t = std::move(dest);
         };
 
-        auto compact_param = [&](Tensor& t, std::string_view param_name) {
-            if (!t.is_valid() || t.numel() == 0)
-                return;
-            if (!_splat_data->has_tensor_allocator() || t.device() != Device::CUDA) {
-                compact(t);
-                return;
-            }
-            auto dims = t.shape().dims();
-            dims[0] = new_size;
-            const size_t dest_cap = cap > 0 ? cap : std::max(new_size, t.capacity());
-            Tensor dest = _splat_data->allocate_named_param(
-                TensorShape(dims), dest_cap, t.dtype(), param_name);
-            dest.set_stream(t.stream());
-            if (new_size > 0) {
-                if (dest.data_ptr() == t.data_ptr()) {
-                    Tensor tmp = Tensor::zeros_direct(
-                        TensorShape(dims), new_size, t.device(), t.dtype());
-                    t.index_select_into(tmp, 0, valid_indices, BoundaryMode::Assert);
-                    dest.copy_from(tmp);
-                } else {
-                    t.index_select_into(dest, 0, valid_indices, BoundaryMode::Assert);
-                }
-            }
-            t = std::move(dest);
-        };
-
-        compact_param(_splat_data->means(), "SplatData.means");
-        compact_param(_splat_data->sh0(), "SplatData.sh0");
+        compact(_splat_data->means());
+        compact(_splat_data->sh0());
         if (_splat_data->shN().is_valid() && _splat_data->shN().numel() > 0) {
-            compact_param(_splat_data->shN(), "SplatData.shN");
+            compact(_splat_data->shN());
         }
-        compact_param(_splat_data->scaling_raw(), "SplatData.scaling");
-        compact_param(_splat_data->rotation_raw(), "SplatData.rotation");
-        compact_param(_splat_data->opacity_raw(), "SplatData.opacity");
+        compact(_splat_data->scaling_raw());
+        compact(_splat_data->rotation_raw());
+        compact(_splat_data->opacity_raw());
         if (has_sb) {
-            compact_param(_splat_data->sb_params(), "SplatData.sb_params");
+            compact(_splat_data->sb_params());
         }
 
         static constexpr ParamType ALL_PARAMS[] = {

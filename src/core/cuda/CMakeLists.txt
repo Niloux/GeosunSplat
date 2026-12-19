@@ -9,7 +9,6 @@
 
 set(GSPLAT_CORE_CUDA_SOURCES
     memory_arena.cu
-    exportable_storage.cpp
     lanczos_resize/lanczos_resize.cu
     kernels/splat_transform.cu
     kernels/initial_scales.cu

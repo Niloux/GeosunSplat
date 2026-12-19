@@ -6,7 +6,6 @@
 #include "core/cuda_device.hpp"
 #include "core/image_io.hpp"
 #include "core/parameters.hpp"
-#include "core/scene.hpp"
 #include "core/splat_data.hpp"
 #include "core/tensor.hpp"
 #include "io/loader.hpp"

@@ -7,7 +7,6 @@
 #include "core/cuda/splat_transform.hpp"
 #include "core/logger.hpp"
 #include "core/point_cloud.hpp"
-#include "core/scene.hpp"
 #include "core/splat_data.hpp"
 #include "core/tensor/internal/cuda_stream_context.hpp"
 #include "geometry/bounding_box.hpp"
@@ -728,9 +727,6 @@ namespace geosun::splat::core {
 
         LOG_DEBUG("Randomly selecting {} points from {} total points (seed: {})",
                   num_required_splat, num_points, seed);
-        const size_t old_capacity = splat_data._means.is_valid()
-                                        ? splat_data._means.capacity()
-                                        : static_cast<size_t>(num_points);
 
         std::vector<int> all_indices(num_points);
         std::iota(all_indices.begin(), all_indices.end(), 0);
@@ -763,29 +759,6 @@ namespace geosun::splat::core {
         splat_data._opacity = splat_data._opacity.index_select(0, indices_tensor).contiguous();
         if (has_sb) {
             splat_data._sb_params = splat_data._sb_params.index_select(0, indices_tensor).contiguous();
-        }
-        if (splat_data._tensor_allocator) {
-            const size_t dest_cap = std::max(static_cast<size_t>(num_required_splat), old_capacity);
-            const auto home = [&](Tensor& tensor, std::string_view name) {
-                if (!tensor.is_valid()) {
-                    return;
-                }
-                Tensor dest = splat_data.allocate_named_param(
-                    tensor.shape(), dest_cap, tensor.dtype(), name);
-                dest.copy_from(tensor);
-                tensor = std::move(dest);
-            };
-            home(splat_data._means, "SplatData.means");
-            home(splat_data._sh0, "SplatData.sh0");
-            home(splat_data._scaling, "SplatData.scaling");
-            home(splat_data._rotation, "SplatData.rotation");
-            home(splat_data._opacity, "SplatData.opacity");
-            if (has_sb) {
-                home(splat_data._sb_params, "SplatData.sb_params");
-            }
-            if (splat_data._shN.is_valid() && splat_data._shN.numel() > 0) {
-                home(splat_data._shN, "SplatData.shN");
-            }
         }
 
         if (splat_data._densification_info.is_valid()) {

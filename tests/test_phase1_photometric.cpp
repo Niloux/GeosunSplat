@@ -2028,7 +2028,7 @@ TEST(Phase1PhotometricTest, MrnfBehindStateCheckpointRoundTrip) {
     mrnf2.initialize(params2.optimization);
     ss.clear();
     ss.seekg(0, std::ios::beg);
-    const auto loaded = load_checkpoint(ss, ser->bytes, mrnf2, params2, nullptr, nullptr, nullptr);
+    const auto loaded = load_checkpoint(ss, ser->bytes, mrnf2, params2, nullptr, nullptr);
     ASSERT_TRUE(loaded.has_value()) << loaded.error();
     auto bufs2 = mrnf2.behind_distrust_buffers(25);
     const auto d_after = bufs2.distrust.cpu().to_vector();
@@ -2057,7 +2057,7 @@ TEST(Phase1PhotometricTest, MrnfBehindStateCheckpointRoundTrip) {
     mrnf4.initialize(params4.optimization);
     ss_v4.clear();
     ss_v4.seekg(0, std::ios::beg);
-    const auto loaded_v4 = load_checkpoint(ss_v4, ser_v4->bytes, mrnf4, params4, nullptr, nullptr, nullptr);
+    const auto loaded_v4 = load_checkpoint(ss_v4, ser_v4->bytes, mrnf4, params4, nullptr, nullptr);
     ASSERT_TRUE(loaded_v4.has_value()) << loaded_v4.error();
     auto bufs4 = mrnf4.behind_distrust_buffers(16);
     for (int step = 0; step < 20; ++step) {
@@ -3839,7 +3839,7 @@ TEST(Phase1PhotometricTest, CheckpointRoundTripPreservesCameraLightGridAndVeilin
     ckpt_stream.seekg(0, std::ios::beg);
     const auto loaded = load_checkpoint(
         ckpt_stream, ser->bytes, mrnf_dst, params_dst,
-        &img_grid_dst, nullptr, {}, "mem_ckpt", nullptr,
+        &img_grid_dst, nullptr, "mem_ckpt", nullptr,
         nullptr, nullptr, &cam_light_dst, &glare_dst);
     ASSERT_TRUE(loaded.has_value()) << loaded.error();
     EXPECT_EQ(*loaded, 250);
@@ -3882,7 +3882,7 @@ TEST(Phase1PhotometricTest, CheckpointRoundTripPreservesCameraLightGridAndVeilin
     legacy_stream.seekg(0, std::ios::beg);
     const auto loaded_legacy = load_checkpoint(
         legacy_stream, ser_legacy->bytes, mrnf_dst, params_dst,
-        &img_grid_dst, nullptr, {}, "legacy_ckpt", nullptr,
+        &img_grid_dst, nullptr, "legacy_ckpt", nullptr,
         nullptr, nullptr, &cam_light_dst, &glare_dst);
     ASSERT_TRUE(loaded_legacy.has_value()) << loaded_legacy.error();
     EXPECT_EQ(*loaded_legacy, 100);
