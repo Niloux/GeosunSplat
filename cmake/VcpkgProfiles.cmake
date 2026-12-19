@@ -32,11 +32,11 @@ function(gsplat_validate_vcpkg_profile)
             "Active generator: '${CMAKE_GENERATOR}', build type: '${CMAKE_BUILD_TYPE}'.")
     endif()
 
-    if(NOT VCPKG_TARGET_TRIPLET MATCHES "^x64-(windows|linux)$" OR
+    if(NOT VCPKG_TARGET_TRIPLET STREQUAL "x64-windows" OR
        NOT VCPKG_HOST_TRIPLET STREQUAL VCPKG_TARGET_TRIPLET)
         message(FATAL_ERROR
             "The GeosunSplat Release-only vcpkg profile requires matching native "
-            "x64-windows or x64-linux target and host triplets. Use the standard "
+            "x64-windows target and host triplets. Use the standard "
             "presets for other architectures or custom triplets.")
     endif()
 

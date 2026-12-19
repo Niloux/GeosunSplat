@@ -73,29 +73,16 @@
       }
     },
     {
-      "name": "linux-release",
-      "displayName": "Linux x64 Release (Release-only dependencies)",
-      "description": "Native Linux x64 Release headless build of GeosunSplat with Release-only target and host dependencies",
-      "inherits": "release-only-base",
-      "condition": {
-        "type": "equals",
-        "lhs": "${hostSystemName}",
-        "rhs": "Linux"
-      },
+      "name": "windows-delivery",
+      "displayName": "Windows x64 OEM Delivery Trainer (gs_train)",
+      "description": "Windows x64 delivery trainer build (gs_train.exe) without GUI or sensitive logging/metadata",
+      "inherits": "windows-release",
+      "binaryDir": "${sourceDir}/build-windows-delivery",
       "cacheVariables": {
-        "VCPKG_TARGET_TRIPLET": "x64-linux",
-        "VCPKG_HOST_TRIPLET": "x64-linux",
-        "GSPLAT_ENABLE_GUI": "OFF"
-      }
-    },
-    {
-      "name": "linux-relwithdebinfo",
-      "displayName": "Linux x64 RelWithDebInfo (Release-only dependencies)",
-      "description": "Optimized Linux x64 headless GeosunSplat build with debug information, reusing the linux-release dependency profile",
-      "inherits": "linux-release",
-      "cacheVariables": {
-        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
-        "GSPLAT_ENABLE_GUI": "OFF"
+        "GSPLAT_ENABLE_GUI": "OFF",
+        "GSPLAT_DELIVERY_MODE": "ON",
+        "GSPLAT_BUILD_TESTS": "OFF",
+        "ENABLE_COMPILER_CACHE": "OFF"
       }
     }
   ],
@@ -141,22 +128,12 @@
       "jobs": 6
     },
     {
-      "name": "linux-release",
-      "configurePreset": "linux-release",
+      "name": "windows-delivery",
+      "configurePreset": "windows-delivery",
       "condition": {
         "type": "equals",
         "lhs": "${hostSystemName}",
-        "rhs": "Linux"
-      },
-      "jobs": 6
-    },
-    {
-      "name": "linux-relwithdebinfo",
-      "configurePreset": "linux-relwithdebinfo",
-      "condition": {
-        "type": "equals",
-        "lhs": "${hostSystemName}",
-        "rhs": "Linux"
+        "rhs": "Windows"
       },
       "jobs": 6
     }

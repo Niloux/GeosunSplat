@@ -34,18 +34,6 @@ function(gsplat_deploy_runtime_deps)
         message(FATAL_ERROR "gsplat_deploy_runtime_deps requires TARGET")
     endif()
 
-    if(UNIX)
-        set(_target_rpath "$ORIGIN" "$ORIGIN/lib" "${CUDAToolkit_LIBRARY_DIR}")
-        if(DEFINED VCPKG_TARGET_TRIPLET)
-            list(APPEND _target_rpath "${CMAKE_BINARY_DIR}/vcpkg_installed/${VCPKG_TARGET_TRIPLET}/lib")
-        endif()
-        list(JOIN _target_rpath ":" _target_rpath)
-        set_target_properties(${ARG_TARGET} PROPERTIES
-            BUILD_RPATH "${_target_rpath}"
-            INSTALL_RPATH "$ORIGIN:$ORIGIN/../lib"
-        )
-    endif()
-
     if(WIN32)
         if(CUDAToolkit_FOUND)
             file(GLOB _cuda_dlls

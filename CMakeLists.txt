@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: GPL-3.0-or-later
 
-# windows/linux platform independent
+# Windows x64 build configuration
 set(RAW_VCPKG_PATH $ENV{VCPKG_ROOT})
 file(TO_CMAKE_PATH "${RAW_VCPKG_PATH}" VCPKG_ROOT)
 
@@ -102,7 +102,7 @@ endif()
 include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/VcpkgProfiles.cmake")
 gsplat_validate_vcpkg_profile()
 
-project(GeosunSplat VERSION 1.2.4 LANGUAGES CUDA CXX C)
+project(GeosunSplat VERSION 2.0.0 LANGUAGES CUDA CXX C)
 
 if(GSPLAT_ENABLE_GUI AND NOT WIN32)
     message(FATAL_ERROR "GSPLAT_ENABLE_GUI is only supported on Windows (Win32/D3D11)")
@@ -129,35 +129,6 @@ else()
 endif()
 configure_file(cmake/product_identity.hpp.in include/product_identity.hpp @ONLY)
 add_compile_definitions(LFS_STATIC_BUILD)
-
-include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/SelectFastLinker.cmake")
-
-# On Linux, hide symbols pulled in from third-party image / compression static
-# archives so they don't escape into the dynamic symbol tables of the binaries
-# we ship. Without this, every .so/exe we build re-exports e.g.
-# png_destroy_read_struct from its statically-linked libpng16. When the GTK
-# file-chooser dialog asks gdk-pixbuf to decode a PNG icon, gdk-pixbuf
-# allocates a png_struct against the system libpng but the dynamic linker
-# resolves png_destroy_read_struct to one of our re-exported copies; the two
-# libpng versions have incompatible png_struct layouts and the icon-decode
-# path crashes inside free(). The list is targeted at libraries with known
-# clashes against system loaders (libpng + libz for gdk-pixbuf, libjpeg /
-# libtiff / libwebp for the same code path); our own static archives
-# (gsplat_tensor_kernels, gsplat_core_cuda, ...) stay exported so the rest of our
-# .so graph keeps resolving cross-module symbols.
-if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    # ld accepts comma- or colon-separated archive lists for --exclude-libs,
-    # but the comma form collides with the way `-Wl,` itself splits on commas
-    # (each comma becomes a separate ld argument). Use colons so the whole
-    # list reaches ld as a single argument.
-    set(_LFS_EXCLUDE_STATIC_ARCHIVES
-        "libpng16.a:libpng.a:libz.a:libjpeg.a:libturbojpeg.a:libtiff.a:libwebp.a:libwebpdecoder.a:libsharpyuv.a:liblzma.a:libdeflate.a:libzstd.a:libOpenEXRCore-3_4.a:libOpenEXRCore.a:libImath-3_2.a:libImath-3_1.a:libopenjph.a"
-    )
-    string(APPEND CMAKE_EXE_LINKER_FLAGS    " -Wl,--exclude-libs,${_LFS_EXCLUDE_STATIC_ARCHIVES}")
-    string(APPEND CMAKE_SHARED_LINKER_FLAGS " -Wl,--exclude-libs,${_LFS_EXCLUDE_STATIC_ARCHIVES}")
-    string(APPEND CMAKE_MODULE_LINKER_FLAGS " -Wl,--exclude-libs,${_LFS_EXCLUDE_STATIC_ARCHIVES}")
-    unset(_LFS_EXCLUDE_STATIC_ARCHIVES)
-endif()
 
 # The application ships CUDA DLLs and links CUDA::cudart throughout the target graph.
 # Keep CUDA language targets on the shared runtime as well; MSVC otherwise adds
@@ -215,11 +186,6 @@ option(GSPLAT_FAST_COMPILE "Optimize measured slow C++ components for build spee
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
 include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/DeveloperOptions.cmake")
-
-# Add -rdynamic for backtrace symbol resolution
-if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -rdynamic")
-endif()
 
 # PTX-only: smaller binary (~66MB vs ~750MB), JIT compiles at runtime
 option(BUILD_CUDA_PTX_ONLY "Build PTX-only (JIT at runtime, ~5-15s first startup)" OFF)
