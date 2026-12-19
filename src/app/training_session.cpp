@@ -210,6 +210,7 @@ void TrainingSession::clearLoadedScene() {
   frames_.clear();
   points_xyz_.clear();
   points_rgb_.clear();
+  sfm_points_xyz_.clear();
   cropbox_ = OrientedCropBox{};
   locked_closed_black_ = false;
   policy_summary_ = ScenePolicySummary{};
@@ -415,6 +416,7 @@ bool TrainingSession::startLoadDatasetAsync(const std::filesystem::path& dir,
       res.frames = std::move(loaded->dataset.frames);
       res.points_xyz = std::move(loaded->dataset.points_xyz);
       res.points_rgb = std::move(loaded->dataset.points_rgb);
+      res.sfm_points_xyz = std::move(loaded->dataset.sfm_points_xyz);
       countCameras(res.frames, res.config, res.train_cam_count, res.val_cam_count);
     }
 
@@ -561,6 +563,7 @@ LoadCompletion TrainingSession::consumeCompletedLoad() {
     frames_ = std::move(done->frames);
     points_xyz_ = std::move(done->points_xyz);
     points_rgb_ = std::move(done->points_rgb);
+    sfm_points_xyz_ = std::move(done->sfm_points_xyz);
     train_cam_count_ = done->train_cam_count;
     val_cam_count_ = done->val_cam_count;
     policy_summary_ = ScenePolicySummary{
@@ -763,6 +766,7 @@ bool TrainingSession::startTraining(const TrainingLaunchOptions& launch, std::st
   const std::vector<CameraFrameMeta> frames_snap = frames_;
   const std::vector<float> pts_xyz_snap = points_xyz_;
   const std::vector<uint8_t> pts_rgb_snap = points_rgb_;
+  const std::vector<float> sfm_xyz_snap = sfm_points_xyz_;
   const std::filesystem::path pack_path_snap = supervision_pack_path_;
   const bool locked_black_snap = locked_closed_black_;
   const ScenePolicySummary policy_snap = policy_summary_;
@@ -840,7 +844,7 @@ bool TrainingSession::startTraining(const TrainingLaunchOptions& launch, std::st
   }
 
   train_thread_ = std::jthread(
-      [this, cfg_snap, cropbox_snap, frames_snap, pts_xyz_snap, pts_rgb_snap,
+      [this, cfg_snap, cropbox_snap, frames_snap, pts_xyz_snap, pts_rgb_snap, sfm_xyz_snap,
        pack_path_snap, locked_black_snap, policy_snap, out_dir_snap, output_stem_snap,
        persist_snap, resume_path_snap, append_log_snap, val_cam_snap](std::stop_token st) {
         ScopedRunLogFile run_log_guard{};
@@ -920,7 +924,7 @@ bool TrainingSession::startTraining(const TrainingLaunchOptions& launch, std::st
             init_model = std::move(ckpt_res->model);
             resume_ckpt = std::move(*ckpt_res);
           } else {
-            init_model.init_from_points(pts_xyz_snap, pts_rgb_snap, run_cfg.sb_lobes, 0.50f);
+            init_model.init_from_points(pts_xyz_snap, pts_rgb_snap, run_cfg.sb_lobes, 0.25f);
           }
 
           auto pf = std::make_unique<FramePrefetcher>();
@@ -951,9 +955,11 @@ bool TrainingSession::startTraining(const TrainingLaunchOptions& launch, std::st
           auto tr = std::make_unique<Trainer>();
           const std::vector<float>* ref_las_xyz =
               resume_ckpt.has_value() ? &pts_xyz_snap : nullptr;
+          const std::vector<float>* sfm_anchor_xyz =
+              !sfm_xyz_snap.empty() ? &sfm_xyz_snap : &pts_xyz_snap;
           if (auto init_st = tr->init(
                   run_cfg, run_cropbox, frames_snap, std::move(init_model),
-                  run_locked_black, nullptr, ref_las_xyz);
+                  run_locked_black, nullptr, ref_las_xyz, pack_path_snap, sfm_anchor_xyz);
               !init_st) {
             pf->close();
             fail_init(init_st.error());

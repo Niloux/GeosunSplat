@@ -408,18 +408,27 @@ Result<ColmapDataset> load_colmap_dataset(const std::filesystem::path& dataset_d
 
   ColmapDataset dataset;
 
-  // Read points3D.ply preferentially (zero file probing when SceneBundle is provided).
+  // Read points3D.ply preferentially for Gaussian initialization, and also load
+  // sparse/0/points3D.bin (when present) as pure visual SfM anchors for depth calibration.
   const auto ply_path = sparse_dir / "points3D.ply";
+  const auto bin_path = sparse_dir / "points3D.bin";
   if (std::filesystem::exists(ply_path)) {
     if (auto st = read_points3d_ply_27b(ply_path, dataset.points_xyz, dataset.points_rgb); !st) {
       return std::unexpected(st.error());
     }
+    if (std::filesystem::exists(bin_path)) {
+      std::vector<uint8_t> sfm_rgb_unused;
+      if (auto st = read_colmap_points3d_bin(bin_path, dataset.sfm_points_xyz, sfm_rgb_unused);
+          !st) {
+        dataset.sfm_points_xyz.clear();
+      }
+    }
   } else {
-    const auto bin_path = sparse_dir / "points3D.bin";
     if (auto st = read_colmap_points3d_bin(bin_path, dataset.points_xyz, dataset.points_rgb);
         !st) {
       return std::unexpected(st.error());
     }
+    dataset.sfm_points_xyz = dataset.points_xyz;
   }
 
   std::unordered_map<std::string, const geosun::SceneBundle::ImageRecord*> bundle_by_name;

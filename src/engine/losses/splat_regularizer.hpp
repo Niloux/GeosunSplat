@@ -23,16 +23,16 @@ struct SplatRegularizerConfig {
   float solid_flat_op_lo = 0.25f;
   float solid_flat_op_hi = 0.55f;
 
-  // Bipolar Solid opacity regularization: w * inv_n * o * (1 - o)
-  // Pushes active foreground Solid splats (o > 0.5, frame_fg_weight >= 0.05) toward 1 and wispy floaters (o < 0.5) toward 0.
-  float solid_opacity_entropy_weight = 0.0f;       // Trainer sets cfg_.solid_opacity_entropy_weight (0.0018f)
-  float solid_opacity_upward_fg_floor = 0.05f;     // Min per-frame foreground blend weight to push o > 0.5 upward
-  int solid_opacity_entropy_start_iter = 0;        // Trainer sets 20% of total_iterations
-  int solid_opacity_entropy_ramp_iters = 0;        // Trainer sets 25% of total_iterations (20% -> 45%)
+  // One-sided area-boosted low-opacity fog suppression (LFS vis_opacity_entropy_grad):
+  // Pushes translucent Solid foreground fog sheets (op < 0.30) toward 0 with superlinear screen-area boost,
+  // while returning exact 0 for op >= 0.30 (never welding displaced clumps) and for Transition / Sky splats.
+  float vis_opacity_entropy_weight = 0.0f;       // Trainer sets cfg_.vis_opacity_entropy_weight (0.90f)
+  int vis_opacity_entropy_start_iter = 0;        // Trainer sets 10% of total_iterations
+  int vis_opacity_entropy_ramp_iters = 0;        // Trainer sets 15% of total_iterations (10% -> 25%)
 
   // Splat geometry & color regularizers
   int total_iterations = 0;  // 0 = constant weight for unit tests; Trainer sets cfg_.iterations
-  float opacity_reg = 0.005f;
+  float opacity_reg = 0.002f;
   float scale_reg = 0.01f;
   float erank_reg = 0.001f;
   float dc_reg = 0.001f;

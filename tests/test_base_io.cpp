@@ -164,12 +164,12 @@ TEST(TrainConfigTest, TunedDefaultsAndStrictJsonValidation) {
   EXPECT_TRUE(cfg.use_skybox);
   EXPECT_TRUE(cfg.use_mask);
   EXPECT_TRUE(cfg.use_depth_loss);
-  EXPECT_FLOAT_EQ(cfg.depth_loss_weight, 2.0f);
+  EXPECT_FLOAT_EQ(cfg.depth_loss_weight, 1.0f);
   EXPECT_TRUE(cfg.use_normal_loss);
   EXPECT_FLOAT_EQ(cfg.normal_loss_weight, 0.015f);
   EXPECT_FLOAT_EQ(cfg.normal_consistency_weight, 0.005f);
   EXPECT_FLOAT_EQ(cfg.depth_distortion_weight, 0.010f);
-  EXPECT_FLOAT_EQ(cfg.solid_opacity_entropy_weight, 0.0018f);
+  EXPECT_FLOAT_EQ(cfg.vis_opacity_entropy_weight, 0.90f);
   EXPECT_FLOAT_EQ(cfg.solid_flat_weight, 0.6f);
   EXPECT_TRUE(cfg.value_only_geometry_grad);
   EXPECT_FALSE(cfg.use_mip_filter);
@@ -179,11 +179,11 @@ TEST(TrainConfigTest, TunedDefaultsAndStrictJsonValidation) {
   EXPECT_FLOAT_EQ(cfg.lambda_dssim, 0.22f);
   EXPECT_FLOAT_EQ(cfg.gradient_loss_weight, 1.8f);
   EXPECT_FLOAT_EQ(cfg.thin_structure_weight, 0.5f);
-  EXPECT_FLOAT_EQ(cfg.opacity_reg, 0.005f);
+  EXPECT_FLOAT_EQ(cfg.opacity_reg, 0.002f);
   EXPECT_FLOAT_EQ(cfg.scale_reg, 0.01f);
   EXPECT_FLOAT_EQ(cfg.erank_reg, 0.001f);
   EXPECT_FLOAT_EQ(cfg.dc_reg, 0.001f);
-  EXPECT_FLOAT_EQ(cfg.means_lr, 2.17871e-5f);
+  EXPECT_FLOAT_EQ(cfg.means_lr, 4.5e-5f);
   EXPECT_FLOAT_EQ(cfg.opacity_lr, 0.025f);
   EXPECT_FLOAT_EQ(cfg.scale_lr, 0.00828016f);
   EXPECT_FLOAT_EQ(cfg.quat_lr, 0.0015f);
@@ -203,6 +203,7 @@ TEST(TrainConfigTest, TunedDefaultsAndStrictJsonValidation) {
     EXPECT_NE(s.name, "color_variance_weight");
     EXPECT_NE(s.name, "color_variance_warmup");
     EXPECT_NE(s.name, "depth_normal_weight");
+    EXPECT_NE(s.name, "solid_opacity_entropy_weight");
     EXPECT_NE(s.name, "raster_tile_ray_sort");
   }
 
@@ -503,6 +504,21 @@ TEST(SupervisionPackAndSceneBundleTest, RoundTripAndMaskPriorityDownsample) {
     row[24] = 10; row[25] = 255; row[26] = 30;
     ofs.write(reinterpret_cast<const char*>(row), 27);
   }
+  {
+    std::vector<uint8_t> pts;
+    append_le<uint64_t>(pts, 1ULL);
+    append_le<uint64_t>(pts, 42ULL);
+    append_le<double>(pts, 0.5);
+    append_le<double>(pts, -0.25);
+    append_le<double>(pts, 2.0);
+    pts.push_back(120u);
+    pts.push_back(130u);
+    pts.push_back(140u);
+    append_le<double>(pts, 0.4);
+    append_le<uint64_t>(pts, 0ULL);
+    std::ofstream ofs(root / "sparse" / "0" / "points3D.bin", std::ios::binary);
+    ofs.write(reinterpret_cast<const char*>(pts.data()), static_cast<std::streamsize>(pts.size()));
+  }
 
   // 4. Write SceneBundle v4 (scene.dat)
   geosun::SceneBundle sb;
@@ -516,7 +532,7 @@ TEST(SupervisionPackAndSceneBundleTest, RoundTripAndMaskPriorityDownsample) {
              geosun::SceneBundle::kFlagHasSupervisionPack |
              geosun::SceneBundle::kFlagNormalsOct16 |
              geosun::SceneBundle::kFlagMasksBand2Bit |
-             geosun::SceneBundle::kFlagSparseObservedDepth;
+             geosun::SceneBundle::kFlagAnchoredMonoDepth;
   sb.registered_images = 1;
   sb.selected_images = 1;
   sb.init_point_count = 2;
@@ -566,6 +582,10 @@ TEST(SupervisionPackAndSceneBundleTest, RoundTripAndMaskPriorityDownsample) {
   ASSERT_TRUE(colmap.has_value()) << colmap.error();
   ASSERT_EQ(colmap->frames.size(), 1u);
   EXPECT_EQ(colmap->points_xyz.size(), 6u);
+  ASSERT_EQ(colmap->sfm_points_xyz.size(), 3u);
+  EXPECT_FLOAT_EQ(colmap->sfm_points_xyz[0], 0.5f);
+  EXPECT_FLOAT_EQ(colmap->sfm_points_xyz[1], -0.25f);
+  EXPECT_FLOAT_EQ(colmap->sfm_points_xyz[2], 2.0f);
   EXPECT_FLOAT_EQ(colmap->frames[0].blur_weight, 0.85f);
   EXPECT_FLOAT_EQ(colmap->frames[0].depth_min_m, 0.5f);
   EXPECT_FLOAT_EQ(colmap->frames[0].depth_max_m, 25.0f);
@@ -652,7 +672,7 @@ TEST(SceneBundleV4ContractTest, SparseObservedDepthAndDecoupledNormalsVerifyClea
              geosun::SceneBundle::kFlagHasSupervisionPack |
              geosun::SceneBundle::kFlagNormalsOct16 |
              geosun::SceneBundle::kFlagMasksBand2Bit |
-             geosun::SceneBundle::kFlagSparseObservedDepth;
+             geosun::SceneBundle::kFlagAnchoredMonoDepth;
   sb.registered_images = 2;
   sb.selected_images = 2;
   geosun::SceneBundle::CameraRecord cam{};

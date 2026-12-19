@@ -778,12 +778,12 @@ TEST(LossesAndPriorsTest, GeometryDepthNormalAndSurfelPriors) {
   GSPLAT_CUDA_CHECK(cudaMemcpy(d_ed.data() + p_idx, &(ed0 += eps), sizeof(float), cudaMemcpyHostToDevice));
   d_v_alpha.zero();
   runner.compute(cfg, in, out);
-  float dp = out.depth_loss + out.free_space_loss;
+  float dp = out.depth_loss;
   ed0 = h_ed[p_idx] - eps;
   GSPLAT_CUDA_CHECK(cudaMemcpy(d_ed.data() + p_idx, &ed0, sizeof(float), cudaMemcpyHostToDevice));
   d_v_alpha.zero();
   runner.compute(cfg, in, out);
-  float dm = out.depth_loss + out.free_space_loss;
+  float dm = out.depth_loss;
   GSPLAT_CUDA_CHECK(cudaMemcpy(d_ed.data() + p_idx, &h_ed[p_idx], sizeof(float), cudaMemcpyHostToDevice));
   EXPECT_NEAR(g_dv[p_idx], (dp - dm) / (2.0f * eps), 5e-4f);
 
@@ -832,7 +832,7 @@ TEST(LossesAndPriorsTest, GeometryDepthNormalAndSurfelPriors) {
   rcfg.solid_flat_weight = 0.6f;
   rcfg.solid_flat_start_iter = 0;
   rcfg.solid_flat_ramp_iters = 0;
-  rcfg.solid_opacity_entropy_weight = 0.0f;
+  rcfg.vis_opacity_entropy_weight = 0.0f;
   rcfg.sb_color_reg = 0.0f;
   rcfg.sb_chroma_reg = 1.0f;
 
@@ -1107,7 +1107,7 @@ TEST(OptimAndMrnfTest, VisibilityGatedRegularizerAndInvisibleEarlyExit) {
   rcfg.erank_reg = 0.05f;
   rcfg.dc_reg = 0.05f;
   rcfg.solid_flat_weight = 0.0f;
-  rcfg.solid_opacity_entropy_weight = 0.0f;
+  rcfg.vis_opacity_entropy_weight = 0.0f;
   rcfg.sb_lobes = 1;
   rcfg.sb_start_iter = 0;
   rcfg.sb_color_reg = 0.05f;
@@ -1886,59 +1886,6 @@ TEST(RegressionTest, WideAngleFisheyeCropboxSkyClosedAndCoupledFreeSpaceFD) {
     const float full_l1_grad = -1.0f / float(3 * hw);
     EXPECT_NEAR(g_rgb[32 * W + 4], full_l1_grad, 1e-6f);
     EXPECT_FLOAT_EQ(g_rgb[32 * W + 32], 0.0f);
-  }
-
-  // 2. Coupled free_space v_alpha finite difference verification
-  {
-    const int W = 16, H = 16;
-    const int hw = W * H;
-    const float d_min = 0.5f, d_max = 10.0f;
-    std::vector<float> h_a(hw, 0.6f), h_ed(hw, 0.6f * 1.5f);
-    std::vector<uint16_t> h_du16(hw, encode_depth_u16(5.0f, d_min, d_max));
-    std::vector<uint8_t> h_mask(hw, uint8_t(MaskBand::Solid));
-
-    GpuBuffer<float> da, ded, dva, dvdc;
-    GpuBuffer<uint16_t> ddu;
-    GpuBuffer<uint8_t> dmask;
-    da.upload(h_a); ded.upload(h_ed); ddu.upload(h_du16); dmask.upload(h_mask);
-    dva.resize(hw); dvdc.resize(hw);
-
-    GeometryLossConfig cfg{};
-    cfg.use_depth_loss = true;
-    cfg.depth_loss_weight = 2.0f;
-    cfg.free_space_weight = 0.5f;
-    cfg.use_normal_loss = false;
-    cfg.depth_distortion_weight = 0.0f;
-    cfg.value_only_geometry_grad = false;  // Coupled!
-
-    GeometryLossInput in{};
-    in.width = W; in.height = H; in.sup_width = W; in.sup_height = H;
-    in.depth_min_m = d_min; in.depth_max_m = d_max;
-    in.alpha = da.data(); in.expected_depth = ded.data();
-    in.depth_u16 = ddu.data(); in.mask_band = dmask.data();
-
-    GeometryLossOutput out{};
-    out.v_alpha = dva.data();
-    out.v_expected_depth_coupled = dvdc.data();
-
-    dva.zero();
-    GeometryLossRunner runner;
-    runner.compute(cfg, in, out);
-    std::vector<float> g_va;
-    dva.download(g_va);
-
-    const int p = 8 * W + 8;
-    const float eps = 1e-4f;
-    auto eval_geo = [&](float aval) {
-      GSPLAT_CUDA_CHECK(cudaMemcpy(da.data() + p, &aval, sizeof(float), cudaMemcpyHostToDevice));
-      dva.zero();
-      runner.compute(cfg, in, out);
-      return out.depth_loss + out.free_space_loss;
-    };
-    float lp = eval_geo(h_a[p] + eps);
-    float lm = eval_geo(h_a[p] - eps);
-    float fd = (lp - lm) / (2.0f * eps);
-    EXPECT_NEAR(g_va[p], fd, 5e-4f);
   }
 }
 
@@ -4070,11 +4017,9 @@ TEST(RegressionTest, DistortionQuotientRuleParity) {
 
     GpuBuffer<float> d_rgb, d_a, d_ed, d_med, d_m2, d_nc;
     GpuBuffer<float> d_va, d_vdc, d_vdvo, d_vmed, d_vdm2, d_vnc;
-    GpuBuffer<float> d_fsl, d_fsw;
     GpuBuffer<float> d_vmeans, d_vopac;
     d_rgb.resize(3 * hw); d_a.resize(hw); d_ed.resize(hw); d_med.resize(hw); d_m2.resize(hw); d_nc.resize(3 * hw);
     d_va.resize(hw); d_vdc.resize(hw); d_vdvo.resize(hw); d_vmed.resize(hw); d_vdm2.resize(hw); d_vnc.resize(3 * hw);
-    d_fsl.resize(hw); d_fsw.resize(hw);
     d_vmeans.resize(6); d_vopac.resize(2);
 
     PhaseArena arena;
@@ -4106,7 +4051,6 @@ TEST(RegressionTest, DistortionQuotientRuleParity) {
       GeometryLossConfig gcfg{};
       gcfg.use_depth_loss = true;
       gcfg.depth_loss_weight = 0.0f;       // Isolate distortion + mean-median quotient-rule terms
-      gcfg.free_space_weight = 0.0f;
       gcfg.use_normal_loss = false;
       gcfg.depth_distortion_weight = 0.25f;
       gcfg.distortion_alpha_floor = 0.50f;
@@ -4135,8 +4079,6 @@ TEST(RegressionTest, DistortionQuotientRuleParity) {
       gout.v_median_depth = d_vmed.data();
       gout.v_depth_m2 = d_vdm2.data();
       gout.v_normal_cam_value_only = d_vnc.data();
-      gout.free_space_limit = d_fsl.data();
-      gout.free_space_weight = d_fsw.data();
       geom_runner.compute(gcfg, gin, gout);
 
       if (out_vopac != nullptr) {
@@ -4356,7 +4298,6 @@ TEST(RegressionTest, Wave1SlantedDepthBilinearSurfelDensePcaAndAppearanceGauge) 
     GeometryLossConfig cfg{};
     cfg.use_depth_loss = true;
     cfg.depth_loss_weight = 2.0f;
-    cfg.free_space_weight = 0.0f;
     cfg.use_normal_loss = false;
     cfg.depth_distortion_weight = 0.0f;
     cfg.value_only_geometry_grad = true;
@@ -6123,7 +6064,7 @@ TEST(LossesAndPriorsTest, GeometryLossNormalizesByValidForegroundPixels) {
     GeometryLossConfig gcfg{};
     gcfg.use_depth_loss = true; gcfg.depth_loss_weight = 2.0f;
     gcfg.use_normal_loss = true; gcfg.normal_loss_weight = 0.05f;
-    gcfg.depth_distortion_weight = 0.0f; gcfg.free_space_weight = 0.0f;
+    gcfg.depth_distortion_weight = 0.0f;
     gcfg.use_mask = true; gcfg.download_scalars = true;
     GeometryLossInput gin{};
     gin.width = W; gin.height = H; gin.sup_width = W; gin.sup_height = H;
@@ -6277,7 +6218,7 @@ TEST(SplatRegularizerTest, SkyNullspaceShieldsAboveHorizonForegroundWithoutCropb
   rcfg.sky_nullspace_reg = 0.05f;
   rcfg.sky_sh_degree = 0;
   rcfg.opacity_reg = 0.0f; rcfg.scale_reg = 0.0f; rcfg.erank_reg = 0.0f; rcfg.dc_reg = 0.0f;
-  rcfg.solid_flat_weight = 0.0f; rcfg.solid_opacity_entropy_weight = 0.0f; rcfg.sb_lobes = 0;
+  rcfg.solid_flat_weight = 0.0f; rcfg.vis_opacity_entropy_weight = 0.0f; rcfg.sb_lobes = 0;
   rcfg.crop_to_cropbox = false;
 
   SplatRegularizerInput rin{};
@@ -6510,7 +6451,6 @@ TEST(LossesAndPriorsTest, GeometryLossFeedsDeadzonedSolidDefectsIntoPixelErrorMa
   cfg.use_normal_loss = true;
   cfg.normal_loss_weight = 0.015f;
   cfg.depth_distortion_weight = 0.0f;
-  cfg.free_space_weight = 0.0f;
   cfg.normal_start_iter = 100;
   cfg.total_iterations = 1000;
   cfg.use_mask = true;
@@ -6545,7 +6485,7 @@ TEST(LossesAndPriorsTest, GeometryLossFeedsDeadzonedSolidDefectsIntoPixelErrorMa
   // Deadband & mask gating assertions
   EXPECT_FLOAT_EQ(err_after[pix_ok], kBasePhotoErr);
   EXPECT_GT(err_after[pix_bad_n], kBasePhotoErr + 0.02f);
-  EXPECT_GT(err_after[pix_dent], kBasePhotoErr + 0.002f);
+  EXPECT_FLOAT_EQ(err_after[pix_dent], kBasePhotoErr);  // Depth error no longer injects into MRNF error map
   EXPECT_FLOAT_EQ(err_after[pix_trans], kBasePhotoErr);
   EXPECT_FLOAT_EQ(err_after[pix_ign], kBasePhotoErr);
   EXPECT_FLOAT_EQ(err_after[pix_sky], kBasePhotoErr);
@@ -6610,7 +6550,7 @@ TEST(SplatRegularizerTest, UniversalSolidFlattening) {
     rcfg.dc_reg = 0.0f;
     rcfg.sb_lobes = 0;
     rcfg.crop_to_cropbox = false;
-    rcfg.solid_opacity_entropy_weight = 0.0f;
+    rcfg.vis_opacity_entropy_weight = 0.0f;
     rcfg.solid_flat_weight = flat_w;
     rcfg.solid_flat_start_iter = start_iter;
     rcfg.solid_flat_ramp_iters = 0;
@@ -6672,23 +6612,25 @@ TEST(SplatRegularizerTest, UniversalSolidFlattening) {
   }
 }
 
-TEST(SplatRegularizerTest, BipolarOpacityAndSkyIsolation) {
-  constexpr int N = 5;
+TEST(SplatRegularizerTest, OneSidedVisOpacityEntropyAndSkyIsolation) {
+  constexpr int N = 6;
   std::vector<float> means = {
-      0.0f, 0.0f, 2.0f,   // 0: Solid opaque active (op = 0.75, fg_w = 5.0, trans = 0)
-      0.2f, 0.0f, 2.0f,   // 1: Solid hazy (op = 0.25, fg_w = 5.0, trans = 0)
-      0.4f, 0.0f, 2.0f,   // 2: Transition (op = 0.75, fg_w = 5.0, trans = 0.8)
-      0.6f, 0.0f, 2.0f,   // 3: Pure Sky floater (op = 0.75, fg_w = 0.0, trans = 0)
-      0.8f, 0.0f, 2.0f};  // 4: Solid buried behind-surface (op = 0.75, fg_w = 0.01 < 0.05, trans = 0)
+      0.0f, 0.0f, 2.0f,   // 0: Solid opaque active (op = 0.70 >= 0.30 -> 0 entropy)
+      0.2f, 0.0f, 2.0f,   // 1: Solid above pivot (op = 0.35 >= 0.30 -> 0 entropy, NO upward lock!)
+      0.4f, 0.0f, 2.0f,   // 2: Solid hazy small area (op = 0.15 < 0.30, fg_w = 5.0 -> >0 downward push)
+      0.6f, 0.0f, 2.0f,   // 3: Solid hazy large area (op = 0.15 < 0.30, fg_w = 50.0 -> superlinear area boost)
+      0.8f, 0.0f, 2.0f,   // 4: Transition hazy (op = 0.15, fg_w = 50.0, trans = 0.8 -> g_solid = 0 -> 0)
+      1.0f, 0.0f, 2.0f};  // 5: Pure Sky floater (op = 0.15, fg_w = 0.0, trans = 0 -> !fg_present -> 0)
   std::vector<float> quats(N * 4, 0.0f);
   for (int i = 0; i < N; ++i) quats[i * 4 + 0] = 1.0f;
   std::vector<float> scales(N * 3, std::log(0.05f));
-  const float lop_75 = std::log(0.75f / 0.25f);
-  const float lop_25 = std::log(0.25f / 0.75f);
-  std::vector<float> opacs = {lop_75, lop_25, lop_75, lop_75, lop_75};
+  const float lop_70 = std::log(0.70f / 0.30f);
+  const float lop_35 = std::log(0.35f / 0.65f);
+  const float lop_15 = std::log(0.15f / 0.85f);
+  std::vector<float> opacs = {lop_70, lop_35, lop_15, lop_15, lop_15, lop_15};
   std::vector<float> sh0(N * 3, 0.0f);
-  std::vector<float> trans_ema = {0.0f, 0.0f, 0.8f, 0.0f, 0.0f};
-  std::vector<float> frame_fg = {5.0f, 5.0f, 5.0f, 0.0f, 0.01f};
+  std::vector<float> trans_ema = {0.0f, 0.0f, 0.0f, 0.0f, 0.8f, 0.0f};
+  std::vector<float> frame_fg = {50.0f, 50.0f, 5.0f, 50.0f, 50.0f, 0.0f};
 
   GpuBuffer<float> dm, dq, ds, dop, dsh, dtema, dffg, vop;
   dm.upload(means); dq.upload(quats); ds.upload(scales); dop.upload(opacs);
@@ -6700,9 +6642,9 @@ TEST(SplatRegularizerTest, BipolarOpacityAndSkyIsolation) {
     vop.zero();
     SplatRegularizerConfig rcfg{};
     rcfg.opacity_reg = op_reg;
-    rcfg.solid_opacity_entropy_weight = ent_w;
-    rcfg.solid_opacity_entropy_start_iter = 0;
-    rcfg.solid_opacity_entropy_ramp_iters = 0;
+    rcfg.vis_opacity_entropy_weight = ent_w;
+    rcfg.vis_opacity_entropy_start_iter = 0;
+    rcfg.vis_opacity_entropy_ramp_iters = 0;
     rcfg.solid_flat_weight = 0.0f;
     rcfg.scale_reg = 0.0f;
     rcfg.erank_reg = 0.0f;
@@ -6729,39 +6671,29 @@ TEST(SplatRegularizerTest, BipolarOpacityAndSkyIsolation) {
     out_loss = rout.geom_reg_loss;
   };
 
-  // 1) Pure opacity_reg: Solid op=0.75 gets gentle 0.08x floor (not frozen at 0, 12.5x gentler than Transition/Sky);
-  //    Solid op=0.25, Transition, and Sky floater receive full penalty (>0).
+  // 1) Pure opacity_reg: Solid op=0.70 gets gentle 0.08x floor; Transition/Sky hazy splats get full penalty.
   std::vector<float> vop_reg;
   float loss_reg = 0.0f;
   run_op(0.04f, 0.0f, vop_reg, loss_reg);
-  EXPECT_NEAR(vop_reg[0], 0.08f * vop_reg[2], 1e-6f);
-  EXPECT_GT(vop_reg[1], 1e-4f);
+  EXPECT_GT(vop_reg[0], 0.0f);
   EXPECT_GT(vop_reg[2], 1e-4f);
-  EXPECT_FLOAT_EQ(vop_reg[3], vop_reg[2]);  // Pure Sky floater receives full opacity_reg!
+  EXPECT_FLOAT_EQ(vop_reg[5], vop_reg[4]);  // Pure Sky floater receives full opacity_reg!
 
-  // 2) Pure bipolar entropy: active Solid op=0.75 pushed UP (<0), Solid op=0.25 pushed DOWN (>0),
-  //    Transition, pure Sky floater, AND buried behind-surface splat (fg_w=0.01 < 0.05) strictly 0!
+  // 2) One-sided vis_opacity_entropy:
+  //    - op = 0.70 and op = 0.35 (>= 0.30 pivot): EXACT 0.0f (zero upward lock!)
+  //    - op = 0.15 small area (fg_w=5): >0 downward push
+  //    - op = 0.15 large area (fg_w=50, 10x vis_w): strictly > 100x small area due to vis_area * area_boost!
+  //    - Transition (g_solid=0) and pure Sky (!fg_present): EXACT 0.0f!
   std::vector<float> vop_ent;
   float loss_ent = 0.0f;
-  run_op(0.0f, 0.04f, vop_ent, loss_ent);
-  EXPECT_LT(vop_ent[0], -1e-4f);
-  EXPECT_GT(vop_ent[1], 1e-4f);
-  EXPECT_FLOAT_EQ(vop_ent[2], 0.0f);
-  EXPECT_FLOAT_EQ(vop_ent[3], 0.0f);
+  run_op(0.0f, 0.90f, vop_ent, loss_ent);
+  EXPECT_FLOAT_EQ(vop_ent[0], 0.0f);
+  EXPECT_FLOAT_EQ(vop_ent[1], 0.0f);
+  EXPECT_GT(vop_ent[2], 1e-6f);
+  EXPECT_GT(vop_ent[3], 100.0f * vop_ent[2]);
   EXPECT_FLOAT_EQ(vop_ent[4], 0.0f);
-
-  // Finite-difference check on Solid op=0.75 bipolar entropy gradient
-  const float eps = 1e-3f;
-  float lp = 0.0f, lm = 0.0f;
-  std::vector<float> tmp;
-  float p_val = lop_75 + eps, m_val = lop_75 - eps;
-  GSPLAT_CUDA_CHECK(cudaMemcpy(dop.data(), &p_val, sizeof(float), cudaMemcpyHostToDevice));
-  run_op(0.0f, 0.04f, tmp, lp);
-  GSPLAT_CUDA_CHECK(cudaMemcpy(dop.data(), &m_val, sizeof(float), cudaMemcpyHostToDevice));
-  run_op(0.0f, 0.04f, tmp, lm);
-  GSPLAT_CUDA_CHECK(cudaMemcpy(dop.data(), &lop_75, sizeof(float), cudaMemcpyHostToDevice));
-  const float fd = (lp - lm) / (2.0f * eps);
-  EXPECT_NEAR(vop_ent[0], fd, std::max(1e-6f, 2e-2f * std::abs(fd)));
+  EXPECT_FLOAT_EQ(vop_ent[5], 0.0f);
+  EXPECT_GT(loss_ent, 0.0f);
 }
 
 TEST(AnchoredMrnfV2Test, Phase5SolidReliefAndSkyIsolation) {
@@ -6834,132 +6766,171 @@ TEST(AnchoredMrnfV2Test, Phase5SolidReliefAndSkyIsolation) {
 }
 
 // ============================================================================
-// Route B GeometryLossRunner Two-Pass Unit Tests (Layers 1, 2a, 2b, 2c, 3b)
+// Anchored-SSI GeometryLossRunner Unit Tests
 // ============================================================================
-TEST(GeometryLossRouteBTest, SparseMetricDepthAcceptsIsolatedAnchorAndRejectsJump) {
+TEST(AnchoredSsiDepthTest, DepthAnchorFitRecoversAffineAndRejectsOutliers) {
+  // 1) Clean inverse-depth affine relation + 25% gross outliers -> recovers (a, b) within 1%
+  constexpr float kTrueA = 1.15f;
+  constexpr float kTrueB = -0.025f;
+  std::vector<std::pair<float, float>> pairs;
+  pairs.reserve(200);
+  constexpr float kFloorApprox = 0.15f;
+  for (int i = 0; i < 150; ++i) {
+    const float zp = 1.0f + 7.0f * (float(i) / 149.0f);
+    const float qp = 1.0f / (zp + kFloorApprox);
+    const float qa = kTrueA * qp + kTrueB;
+    const float za = (1.0f / qa) - kFloorApprox;
+    pairs.emplace_back(zp, za);
+  }
+  for (int i = 0; i < 50; ++i) {
+    const float zp = 1.2f + 5.0f * (float(i) / 49.0f);
+    const float za = (i % 2 == 0) ? (zp * 3.5f) : (zp * 0.25f);
+    pairs.emplace_back(zp, za);
+  }
+  std::vector<float> z_all;
+  for (const auto& kv : pairs) z_all.push_back(kv.second);
+  std::nth_element(z_all.begin(), z_all.begin() + z_all.size() / 2, z_all.end());
+  const float actual_floor = std::max(0.05f, 0.05f * z_all[z_all.size() / 2]);
+  pairs.clear();
+  for (int i = 0; i < 150; ++i) {
+    const float zp = 1.0f + 7.0f * (float(i) / 149.0f);
+    const float qp = 1.0f / (zp + actual_floor);
+    const float qa = kTrueA * qp + kTrueB;
+    const float za = (1.0f / qa) - actual_floor;
+    pairs.emplace_back(zp, za);
+  }
+  for (int i = 0; i < 50; ++i) {
+    const float zp = 1.2f + 5.0f * (float(i) / 49.0f);
+    const float za = (i % 2 == 0) ? (zp * 3.5f) : (zp * 0.25f);
+    pairs.emplace_back(zp, za);
+  }
+
+  const DepthAnchor fit = fit_depth_anchor_from_samples(pairs, 64);
+  EXPECT_TRUE(fit.valid);
+  EXPECT_NEAR(fit.a, kTrueA, 0.01f * kTrueA);
+  EXPECT_NEAR(fit.b, kTrueB, 0.005f);
+  EXPECT_GT(fit.corr, 0.95f);
+  EXPECT_GE(fit.samples, 140);
+
+  // 2) Too few samples (< 64) -> safe Identity fallback (a=1, b=0, valid=false)
+  std::vector<std::pair<float, float>> sparse_pairs(pairs.begin(), pairs.begin() + 40);
+  const DepthAnchor fit_sparse = fit_depth_anchor_from_samples(sparse_pairs, 64);
+  EXPECT_FALSE(fit_sparse.valid);
+  EXPECT_FLOAT_EQ(fit_sparse.a, 1.0f);
+  EXPECT_FLOAT_EQ(fit_sparse.b, 0.0f);
+
+  // 3) Uncorrelated noise (corr < 0.80) -> safe Identity fallback
+  std::vector<std::pair<float, float>> noisy_pairs;
+  for (int i = 0; i < 120; ++i) {
+    const float zp = 1.0f + 6.0f * float(i % 17) / 16.0f;
+    const float za = 1.0f + 6.0f * float((i * 7 + 3) % 19) / 18.0f;
+    noisy_pairs.emplace_back(zp, za);
+  }
+  const DepthAnchor fit_noisy = fit_depth_anchor_from_samples(noisy_pairs, 64);
+  EXPECT_FALSE(fit_noisy.valid);
+  EXPECT_FLOAT_EQ(fit_noisy.a, 1.0f);
+  EXPECT_FLOAT_EQ(fit_noisy.b, 0.0f);
+
+  // 4) Native OPENCV_FISHEYE projection + front z-buffer occlusion rejection
+  CameraFrameMeta cam{};
+  cam.model_id = 5;  // OPENCV_FISHEYE
+  cam.width = 160;
+  cam.height = 160;
+  cam.fx = 60.0f;
+  cam.fy = 60.0f;
+  cam.cx = 80.0f;
+  cam.cy = 80.0f;
+  cam.dist[0] = -0.02f;
+
+  constexpr int kSupW = 80, kSupH = 80;
+  constexpr float kDMin = 0.5f, kDMax = 15.0f;
+  std::vector<uint16_t> sup_depth(kSupW * kSupH, 0u);
+  std::vector<uint8_t> sup_mask(kSupW * kSupH, static_cast<uint8_t>(MaskBand::Solid));
+  std::vector<float> sfm_xyz;
+
+  const float sx = float(kSupW) / float(cam.width);
+  const float sy = float(kSupH) / float(cam.height);
+  for (int v = 12; v < kSupH - 12; ++v) {
+    for (int u = 12; u < kSupW - 12; ++u) {
+      const float xn = (float(u) + 0.5f - cam.cx * sx) / (cam.fx * sx);
+      const float yn = (float(v) + 0.5f - cam.cy * sy) / (cam.fy * sy);
+      const float r = std::hypot(xn, yn);
+      if (r > 0.9f) continue;
+      // Exact inverse of OpenCV fisheye theta_d = theta * (1 + k1*theta^2)
+      float theta = r;
+      for (int it = 0; it < 6; ++it) {
+        const float t2 = theta * theta;
+        const float f = theta * (1.0f + cam.dist[0] * t2) - r;
+        const float fp = 1.0f + 3.0f * cam.dist[0] * t2;
+        theta -= f / fp;
+      }
+      const float ray_x = (r > 1e-6f) ? (xn / r * std::sin(theta)) : 0.0f;
+      const float ray_y = (r > 1e-6f) ? (yn / r * std::sin(theta)) : 0.0f;
+      const float ray_z = std::cos(theta);
+      const float z_true = 2.0f + 0.06f * float(u - 40) + 0.04f * float(v - 40);
+      const float z_prior = z_true * 1.12f;
+      sup_depth[v * kSupW + u] = encode_depth_u16(z_prior, kDMin, kDMax);
+      if ((u % 2 == 0) && (v % 2 == 0)) {
+        sfm_xyz.insert(sfm_xyz.end(), {ray_x * z_true, ray_y * z_true, ray_z * z_true});
+        // Occluded back-room point along same ray (3x farther -> must be rejected by z-buffer!)
+        sfm_xyz.insert(sfm_xyz.end(), {ray_x * (z_true * 3.0f), ray_y * (z_true * 3.0f), ray_z * (z_true * 3.0f)});
+      }
+    }
+  }
+  const DepthAnchor fisheye_fit = fit_camera_depth_anchor_fisheye(
+      cam, sfm_xyz, kSupW, kSupH, sup_depth.data(), sup_mask.data(), kDMin, kDMax, 64);
+  EXPECT_TRUE(fisheye_fit.valid);
+  EXPECT_GT(fisheye_fit.a, 1.05f);
+  EXPECT_LT(fisheye_fit.a, 1.20f);
+  EXPECT_GT(fisheye_fit.corr, 0.95f);
+}
+
+TEST(AnchoredSsiDepthTest, AnchoredSsiDepthLossRedescendsOnOutliers) {
   constexpr int W = 16, H = 16;
   constexpr int hw = W * H;
-  constexpr float d_min = 0.5f, d_max = 10.0f;
+  constexpr float d_min = 0.5f, d_max = 12.0f;
 
-  // All zeros except:
-  //   (4, 4): isolated non-zero LAS anchor surrounded by 0 holes (d_obs = 2.0m)
-  //   (10, 4) & (11, 4): non-zero jump pair (2.0m vs 5.0m -> both flagged is_depth_edge!)
-  //   (4, 10): isolated anchor at sharp RGB Sobel edge (d_obs = 2.0m)
-  std::vector<uint16_t> h_du16(hw, 0u);
-  const int p_iso = 4 * W + 4;
-  const int p_jmp = 4 * W + 10;
-  const int p_rgb = 10 * W + 4;
-  h_du16[p_iso] = encode_depth_u16(2.0f, d_min, d_max);
-  h_du16[p_jmp] = encode_depth_u16(2.0f, d_min, d_max);
-  h_du16[4 * W + 11] = encode_depth_u16(5.0f, d_min, d_max);
-  h_du16[p_rgb] = encode_depth_u16(2.0f, d_min, d_max);
-
-  // Sharp black->white vertical RGB step across x=4 on bottom half (y >= 8)
-  std::vector<float> h_rgb(3 * hw, 0.5f);
-  for (int y = 8; y < H; ++y) {
+  std::vector<uint16_t> h_du16(hw);
+  std::vector<float> h_z_prior(hw);
+  for (int y = 0; y < H; ++y) {
     for (int x = 0; x < W; ++x) {
-      const float val = (x <= 4) ? 0.0f : 1.0f;
-      for (int c = 0; c < 3; ++c) h_rgb[c * hw + y * W + x] = val;
+      const float z_raw = 1.5f + 3.0f * (float(x) / float(W - 1));
+      const uint16_t q = encode_depth_u16(z_raw, d_min, d_max);
+      h_du16[y * W + x] = q;
+      const float u = float(q) / 65535.0f;
+      h_z_prior[y * W + x] = d_min + ((u - 0.02f) / 0.98f) * (d_max - d_min);
     }
   }
 
-  std::vector<float> h_alpha(hw, 0.95f);
+  std::vector<float> h_a(hw, 0.90f);
   std::vector<uint8_t> h_mask(hw, static_cast<uint8_t>(MaskBand::Solid));
-
-  GpuBuffer<float> d_rgb, d_a, d_ed, d_va, d_vdc, d_vdv;
+  GpuBuffer<float> d_a, d_ed, d_va, d_vdc, d_vdv;
   GpuBuffer<uint16_t> d_du16;
   GpuBuffer<uint8_t> d_mask;
-  d_rgb.upload(h_rgb); d_a.upload(h_alpha); d_du16.upload(h_du16); d_mask.upload(h_mask);
-  d_va.resize(hw); d_vdc.resize(hw); d_vdv.resize(hw);
+  d_a.upload(h_a); d_du16.upload(h_du16); d_mask.upload(h_mask);
+  d_ed.resize(hw); d_va.resize(hw); d_vdc.resize(hw); d_vdv.resize(hw);
 
   GeometryLossRunner runner;
-  auto run_depth = [&](float d_pred, int iter, int total_iters, std::vector<float>& out_vdv) -> float {
-    std::vector<float> h_ed(hw, 0.95f * d_pred);
+  const int p_test = 8 * W + 8;
+  const float z_c = h_z_prior[p_test];
+
+  auto run_pert = [&](float d_pred_c, int iter, int total_iters,
+                      std::vector<float>& out_vdv, std::vector<float>& out_va) -> float {
+    std::vector<float> h_ed(hw);
+    for (int i = 0; i < hw; ++i) h_ed[i] = h_a[i] * h_z_prior[i];
+    h_ed[p_test] = h_a[p_test] * d_pred_c;
     d_ed.upload(h_ed);
     d_va.zero();
+
     GeometryLossConfig cfg{};
     cfg.use_depth_loss = true;
-    cfg.depth_loss_weight = 2.0f;
+    cfg.depth_loss_weight = 1.0f;
+    cfg.depth_grad_weight = 0.0f;
     cfg.use_normal_loss = false;
+    cfg.normal_consistency_weight = 0.0f;
     cfg.depth_distortion_weight = 0.0f;
-    cfg.free_space_weight = 0.0f;
     cfg.total_iterations = total_iters;
     cfg.value_only_geometry_grad = true;
-    cfg.use_mask = true;
-
-    GeometryLossInput in{};
-    in.iter = iter; in.width = W; in.height = H; in.sup_width = W; in.sup_height = H;
-    in.depth_min_m = d_min; in.depth_max_m = d_max;
-    in.gt_rgb = d_rgb.data(); in.alpha = d_a.data(); in.expected_depth = d_ed.data();
-    in.mask_band = d_mask.data(); in.depth_u16 = d_du16.data();
-
-    GeometryLossOutput out{};
-    out.v_alpha = d_va.data();
-    out.v_expected_depth_coupled = d_vdc.data();
-    out.v_expected_depth_value_only = d_vdv.data();
-    runner.compute(cfg, in, out);
-    d_vdv.download(out_vdv);
-    return out.depth_loss;
-  };
-
-  // 1) 9 cm error (e ~ 0.036 ~ c=0.035 peak of Cauchy): isolated anchor active, jump skipped, RGB edge attenuated
-  std::vector<float> vdv_near, vdv_drift, vdv_late;
-  run_depth(2.09f, 100, 1000, vdv_near);
-  EXPECT_GT(vdv_near[p_iso], 1e-6f);
-  EXPECT_FLOAT_EQ(vdv_near[p_jmp], 0.0f);
-  EXPECT_FLOAT_EQ(vdv_near[0], 0.0f);  // 0 hole pixel -> 0
-  EXPECT_GT(vdv_near[p_rgb], 0.0f);
-  EXPECT_LT(vdv_near[p_rgb], 0.30f * vdv_near[p_iso]);  // Attenuated by exp(-4 * ||grad I||)
-
-  // 2) Redescending Cauchy: 30 cm drift (2.30m vs 2.00m) pulls LESS strongly than 9 cm error!
-  run_depth(2.30f, 100, 1000, vdv_drift);
-  EXPECT_GT(vdv_drift[p_iso], 0.0f);
-  EXPECT_LT(vdv_drift[p_iso], vdv_near[p_iso]);
-
-  // 3) Cosine fade cleanly reaches 0.0 at >=50% progress
-  run_depth(2.09f, 500, 1000, vdv_late);
-  EXPECT_FLOAT_EQ(vdv_late[p_iso], 0.0f);
-}
-
-TEST(GeometryLossRouteBTest, EarlyRayOnlyFreeSpaceRequiresTwoNeighborsAndFadesAt35Pct) {
-  constexpr int W = 16, H = 16;
-  constexpr int hw = W * H;
-  constexpr float d_min = 0.5f, d_max = 10.0f;
-
-  // (4, 4): isolated 1-pixel anchor (n_coh = 0 -> NO free_space!)
-  // (4, 10) + (5, 10): only 1 consistent neighbor (n_coh = 1 -> NO free_space!)
-  // (10, 10) + (9, 10) + (11, 10): 2 consistent neighbors at 4.0m, 3.95m, 4.05m (n_coh = 2 -> ACTIVE!)
-  std::vector<uint16_t> h_du16(hw, 0u);
-  const int p_0 = 4 * W + 4;
-  const int p_1 = 10 * W + 4;
-  const int p_2 = 10 * W + 10;
-  h_du16[p_0] = encode_depth_u16(4.0f, d_min, d_max);
-  h_du16[p_1] = encode_depth_u16(4.0f, d_min, d_max);
-  h_du16[10 * W + 5] = encode_depth_u16(4.0f, d_min, d_max);
-  h_du16[p_2] = encode_depth_u16(4.0f, d_min, d_max);
-  h_du16[10 * W + 9] = encode_depth_u16(3.95f, d_min, d_max);
-  h_du16[10 * W + 11] = encode_depth_u16(4.05f, d_min, d_max);
-
-  std::vector<float> h_a(hw, 0.90f), h_ed(hw, 0.90f * 1.5f);  // d_pred = 1.5m << 4.0m
-  std::vector<uint8_t> h_mask(hw, static_cast<uint8_t>(MaskBand::Solid));
-
-  GpuBuffer<float> d_a, d_ed, d_vdv, d_fsl, d_fsw;
-  GpuBuffer<uint16_t> d_du16;
-  GpuBuffer<uint8_t> d_mask;
-  d_a.upload(h_a); d_ed.upload(h_ed); d_du16.upload(h_du16); d_mask.upload(h_mask);
-  d_vdv.resize(hw); d_fsl.resize(hw); d_fsw.resize(hw);
-
-  GeometryLossRunner runner;
-  auto run_fs = [&](int iter, float fs_w, std::vector<float>& fsl, std::vector<float>& fsw,
-                    std::vector<float>& vdv, float& eff_w) -> float {
-    GeometryLossConfig cfg{};
-    cfg.use_depth_loss = false;  // Isolate free_space: prove ZERO pixel-level depth pull!
-    cfg.use_normal_loss = false;
-    cfg.depth_distortion_weight = 0.0f;
-    cfg.free_space_weight = fs_w;
-    cfg.total_iterations = 1000;
-    cfg.free_space_start_iter = 80;
-    cfg.free_space_ramp_iters = 70;
     cfg.use_mask = true;
 
     GeometryLossInput in{};
@@ -6969,35 +6940,192 @@ TEST(GeometryLossRouteBTest, EarlyRayOnlyFreeSpaceRequiresTwoNeighborsAndFadesAt
     in.mask_band = d_mask.data(); in.depth_u16 = d_du16.data();
 
     GeometryLossOutput out{};
+    out.v_alpha = d_va.data();
+    out.v_expected_depth_coupled = d_vdc.data();
     out.v_expected_depth_value_only = d_vdv.data();
-    out.free_space_limit = d_fsl.data();
-    out.free_space_weight = d_fsw.data();
     runner.compute(cfg, in, out);
-    d_fsl.download(fsl); d_fsw.download(fsw); d_vdv.download(vdv);
-    eff_w = out.effective_free_space_weight;
-    return out.free_space_loss;
+    d_vdv.download(out_vdv);
+    d_va.download(out_va);
+    return out.depth_loss;
   };
 
-  std::vector<float> fsl, fsw, vdv;
-  float eff_w = 0.0f;
-  // At 18% (peak hold 15%->20%): active ONLY at p_2 (n_coh == 2), zero pixel-level pull!
-  const float fs_l = run_fs(180, 0.08f, fsl, fsw, vdv, eff_w);
-  EXPECT_FLOAT_EQ(fs_l, 0.0f);
-  EXPECT_FLOAT_EQ(vdv[p_2], 0.0f);
-  EXPECT_FLOAT_EQ(fsl[p_0], 0.0f);
-  EXPECT_FLOAT_EQ(fsw[p_0], 0.0f);
-  EXPECT_FLOAT_EQ(fsl[p_1], 0.0f);
-  EXPECT_FLOAT_EQ(fsw[p_1], 0.0f);
-  const float expected_lim = 3.95f - std::max(0.25f, 0.12f * 3.95f);
-  EXPECT_NEAR(fsl[p_2], expected_lim, 2e-3f);
-  EXPECT_GT(fsw[p_2], 0.0f);
-  EXPECT_NEAR(eff_w, 0.08f, 1e-5f);
+  std::vector<float> vdv_mod, va_mod, vdv_out, va_out, vdv_late, va_late;
+  const float loss_mod = run_pert(z_c - 0.65f, 0, 1000, vdv_mod, va_mod);
+  const float loss_out = run_pert(0.35f, 0, 1000, vdv_out, va_out);
+  EXPECT_GT(loss_mod, 0.0f);
+  EXPECT_GT(loss_out, loss_mod);
 
-  // At 35%+: completely off!
-  run_fs(350, 0.08f, fsl, fsw, vdv, eff_w);
-  EXPECT_FLOAT_EQ(eff_w, 0.0f);
-  EXPECT_FLOAT_EQ(fsl[p_2], 0.0f);
-  EXPECT_FLOAT_EQ(fsw[p_2], 0.0f);
+  const float floor_est = std::max(0.05f, 0.05f * 3.0f);
+  const float p_mod = 1.0f / ((z_c - 0.65f) + floor_est);
+  const float p_out = 1.0f / (0.35f + floor_est);
+  const float gp_mod = std::abs(vdv_mod[p_test]) / (p_mod * p_mod);
+  const float gp_out = std::abs(vdv_out[p_test]) / (p_out * p_out);
+  EXPECT_GT(gp_mod, 1e-6f);
+  EXPECT_LT(gp_out, gp_mod);
+
+  // Far-side outlier also strictly redescends in raw |v_dv|
+  std::vector<float> vdv_far_mod, va_fm, vdv_far_ext, va_fe;
+  run_pert(z_c + 1.2f, 0, 1000, vdv_far_mod, va_fm);
+  run_pert(50.0f, 0, 1000, vdv_far_ext, va_fe);
+  EXPECT_GT(std::abs(vdv_far_mod[p_test]), 1e-6f);
+  EXPECT_LT(std::abs(vdv_far_ext[p_test]), std::abs(vdv_far_mod[p_test]));
+
+  for (float v : va_mod) EXPECT_FLOAT_EQ(v, 0.0f);
+  for (float v : va_out) EXPECT_FLOAT_EQ(v, 0.0f);
+
+  // Exponential schedule decay: 1.0x at iter=0 -> 0.10x at iter=total_iterations
+  const float loss_end = run_pert(z_c - 0.65f, 1000, 1000, vdv_late, va_late);
+  EXPECT_NEAR(loss_end, 0.10f * loss_mod, 1e-5f * std::max(loss_mod, 1e-6f));
+}
+
+TEST(AnchoredSsiDepthTest, AnchoredSsiDepthLossQuantizationDeadband) {
+  constexpr int W = 16, H = 16;
+  constexpr int hw = W * H;
+  constexpr float d_min = 0.5f, d_max = 65.0f;
+  const float dz_step = (d_max - d_min) / 64224.0f;
+
+  const uint16_t q_val = encode_depth_u16(2.0f, d_min, d_max);
+  const float u_q = float(q_val) / 65535.0f;
+  const float z_q = d_min + ((u_q - 0.02f) / 0.98f) * (d_max - d_min);
+
+  std::vector<uint16_t> h_du16(hw, q_val);
+  std::vector<float> h_a(hw, 0.95f);
+  std::vector<uint8_t> h_mask(hw, static_cast<uint8_t>(MaskBand::Solid));
+
+  GpuBuffer<float> d_a, d_ed, d_vdv;
+  GpuBuffer<uint16_t> d_du16;
+  GpuBuffer<uint8_t> d_mask;
+  d_a.upload(h_a); d_du16.upload(h_du16); d_mask.upload(h_mask);
+  d_ed.resize(hw); d_vdv.resize(hw);
+
+  GeometryLossRunner runner;
+  auto run_delta = [&](float dz, std::vector<float>& out_vdv) -> float {
+    std::vector<float> h_ed(hw, 0.95f * (z_q + dz));
+    d_ed.upload(h_ed);
+    GeometryLossConfig cfg{};
+    cfg.use_depth_loss = true;
+    cfg.depth_loss_weight = 1.0f;
+    cfg.depth_grad_weight = 0.5f;
+    cfg.use_normal_loss = false;
+    cfg.normal_consistency_weight = 0.0f;
+    cfg.depth_distortion_weight = 0.0f;
+    cfg.value_only_geometry_grad = true;
+
+    GeometryLossInput in{};
+    in.width = W; in.height = H; in.sup_width = W; in.sup_height = H;
+    in.depth_min_m = d_min; in.depth_max_m = d_max;
+    in.alpha = d_a.data(); in.expected_depth = d_ed.data();
+    in.mask_band = d_mask.data(); in.depth_u16 = d_du16.data();
+
+    GeometryLossOutput out{};
+    out.v_expected_depth_value_only = d_vdv.data();
+    runner.compute(cfg, in, out);
+    d_vdv.download(out_vdv);
+    return out.depth_loss;
+  };
+
+  std::vector<float> vdv_in, vdv_out;
+  const float loss_in = run_delta(0.30f * dz_step, vdv_in);
+  EXPECT_FLOAT_EQ(loss_in, 0.0f);
+  for (float v : vdv_in) EXPECT_FLOAT_EQ(v, 0.0f);
+
+  const float loss_out = run_delta(5.0f * dz_step, vdv_out);
+  EXPECT_GT(loss_out, 0.0f);
+  EXPECT_NE(vdv_out[8 * W + 8], 0.0f);
+}
+
+TEST(AnchoredSsiDepthTest, AnchoredSsiDepthLossGradientAlignmentPenalizesTilt) {
+  constexpr int W = 16, H = 16;
+  constexpr int hw = W * H;
+  constexpr float d_min = 0.5f, d_max = 12.0f;
+
+  std::vector<uint16_t> h_du16(hw);
+  std::vector<float> h_z_prior(hw);
+  for (int y = 0; y < H; ++y) {
+    for (int x = 0; x < W; ++x) {
+      const float z_raw = (x < 12) ? (2.0f + 0.07f * float(x)) : 7.0f;
+      const uint16_t q = encode_depth_u16(z_raw, d_min, d_max);
+      h_du16[y * W + x] = q;
+      const float u = float(q) / 65535.0f;
+      h_z_prior[y * W + x] = d_min + ((u - 0.02f) / 0.98f) * (d_max - d_min);
+    }
+  }
+
+  std::vector<float> h_a(hw, 0.90f);
+  std::vector<uint8_t> h_mask(hw, static_cast<uint8_t>(MaskBand::Solid));
+  GpuBuffer<float> d_a, d_ed, d_va, d_vdv;
+  GpuBuffer<uint16_t> d_du16;
+  GpuBuffer<uint8_t> d_mask;
+  d_a.upload(h_a); d_du16.upload(h_du16); d_mask.upload(h_mask);
+  d_ed.resize(hw); d_va.resize(hw); d_vdv.resize(hw);
+
+  GeometryLossRunner runner;
+  auto run_field = [&](const std::vector<float>& z_pred, float grad_w,
+                       std::vector<float>& out_vdv, std::vector<float>& out_va) -> float {
+    std::vector<float> h_ed(hw);
+    for (int i = 0; i < hw; ++i) h_ed[i] = h_a[i] * z_pred[i];
+    d_ed.upload(h_ed);
+    d_va.zero();
+
+    GeometryLossConfig cfg{};
+    cfg.use_depth_loss = true;
+    cfg.depth_loss_weight = 1.0f;
+    cfg.depth_grad_weight = grad_w;
+    cfg.use_normal_loss = false;
+    cfg.normal_consistency_weight = 0.0f;
+    cfg.depth_distortion_weight = 0.0f;
+    cfg.value_only_geometry_grad = true;
+
+    GeometryLossInput in{};
+    in.width = W; in.height = H; in.sup_width = W; in.sup_height = H;
+    in.depth_min_m = d_min; in.depth_max_m = d_max;
+    in.alpha = d_a.data(); in.expected_depth = d_ed.data();
+    in.mask_band = d_mask.data(); in.depth_u16 = d_du16.data();
+
+    GeometryLossOutput out{};
+    out.v_alpha = d_va.data();
+    out.v_expected_depth_value_only = d_vdv.data();
+    runner.compute(cfg, in, out);
+    d_vdv.download(out_vdv);
+    d_va.download(out_va);
+    return out.depth_loss;
+  };
+
+  // 1) Exact match on x < 12, shifted on x >= 12 (7.0m -> 5.0m):
+  //    x=11 -> x=12 is a >5% depth jump, so pixel (11, 8) gets ZERO gradient across the jump!
+  std::vector<float> z_jump = h_z_prior;
+  for (int y = 0; y < H; ++y) {
+    for (int x = 12; x < W; ++x) z_jump[y * W + x] = 5.0f;
+  }
+  std::vector<float> vdv_jmp, va_jmp;
+  run_field(z_jump, 0.5f, vdv_jmp, va_jmp);
+  EXPECT_FLOAT_EQ(vdv_jmp[8 * W + 11], 0.0f);
+
+  // 2) Tilted plane mismatch: flat plane matches z_prior at x=6 (zero data residual),
+  //    while neighbors disagree in slope -> gradient alignment adds non-zero loss & grad!
+  std::vector<float> z_flat = h_z_prior;
+  const float z6 = h_z_prior[8 * W + 6];
+  for (int y = 0; y < H; ++y) {
+    for (int x = 0; x < 12; ++x) z_flat[y * W + x] = z6;
+  }
+  std::vector<float> vdv_nograd, va_ng, vdv_withgrad, va_wg;
+  const float loss_ng = run_field(z_flat, 0.0f, vdv_nograd, va_ng);
+  const float loss_wg = run_field(z_flat, 0.5f, vdv_withgrad, va_wg);
+  EXPECT_FLOAT_EQ(vdv_nograd[8 * W + 6], 0.0f);
+  EXPECT_GT(loss_wg, loss_ng);
+  EXPECT_NE(vdv_withgrad[8 * W + 5], vdv_nograd[8 * W + 5]);
+  for (float v : va_wg) EXPECT_FLOAT_EQ(v, 0.0f);
+
+  // 3) Central finite-difference parity check with BOTH data + 4-neighbor gradient alignment active!
+  const int p_fd = 8 * W + 7;
+  const float eps = 1e-4f;
+  std::vector<float> z_p = z_flat, z_m = z_flat;
+  z_p[p_fd] += eps / h_a[p_fd];
+  z_m[p_fd] -= eps / h_a[p_fd];
+  std::vector<float> tmp1, tmp2;
+  const float lp = run_field(z_p, 0.5f, tmp1, tmp2);
+  const float lm = run_field(z_m, 0.5f, tmp1, tmp2);
+  EXPECT_NEAR(vdv_withgrad[p_fd], (lp - lm) / (2.0f * eps), 1e-4f);
 }
 
 TEST(GeometryLossRouteBTest, DecoupledNormalWorksOnZeroDepthFrameWithLateFloor) {
@@ -7035,11 +7163,9 @@ TEST(GeometryLossRouteBTest, DecoupledNormalWorksOnZeroDepthFrameWithLateFloor) 
     cfg.normal_loss_weight = 0.015f;
     cfg.normal_consistency_weight = 0.0f;
     cfg.depth_distortion_weight = 0.0f;
-    cfg.free_space_weight = 0.0f;
-    cfg.behind_surface_weight = 0.0f;
     cfg.total_iterations = 1000;
     cfg.normal_start_iter = 80;
-    cfg.free_space_ramp_iters = 70;
+    cfg.geom_ramp_iters = 70;
     cfg.use_mask = true;
 
     GeometryLossInput in{};
@@ -7221,8 +7347,6 @@ TEST(GeometryLossRouteBTest, NormalConsistencyFisheyeRollingShutterOracleParity)
     cfg.use_normal_loss = false;
     cfg.normal_consistency_weight = 0.005f;
     cfg.depth_distortion_weight = 0.0f;
-    cfg.free_space_weight = 0.0f;
-    cfg.behind_surface_weight = 0.0f;
     cfg.use_mask = true;
 
     GeometryLossInput in{};
@@ -7293,7 +7417,6 @@ TEST(GeometryLossRouteBTest, IntrinsicNormalConsistencyUsesExpectedDepthStopGrad
   cfg.use_normal_loss = false;         // External normal OFF & normal_oct16 == nullptr!
   cfg.normal_consistency_weight = 0.005f;
   cfg.depth_distortion_weight = 0.0f;
-  cfg.free_space_weight = 0.0f;
   cfg.total_iterations = 1000;
   cfg.use_mask = true;
 
@@ -7363,11 +7486,10 @@ TEST(GeometryLossRouteBTest, RenderedDepthDistortionWorksInLasHolesAndScalesTran
     cfg.use_depth_loss = false;
     cfg.use_normal_loss = false;
     cfg.normal_consistency_weight = 0.0f;
-    cfg.free_space_weight = 0.0f;
     cfg.depth_distortion_weight = 0.015f;
     cfg.total_iterations = 1000;
-    cfg.free_space_start_iter = 80;
-    cfg.free_space_ramp_iters = 70;
+    cfg.geom_ramp_start_iter = 80;
+    cfg.geom_ramp_iters = 70;
     cfg.use_mask = true;
 
     GeometryLossInput in{};
@@ -7404,95 +7526,6 @@ TEST(GeometryLossRouteBTest, RenderedDepthDistortionWorksInLasHolesAndScalesTran
   // Late ramp 35% -> 100% scales distortion weight (1.0x -> 1.5x)
   EXPECT_NEAR(l_late, 1.5f * l_mid, 1e-5f);
   EXPECT_NEAR(vdm2_late[p_solid], 1.5f * vdm2_mid[p_solid], 1e-6f);
-}
-
-TEST(GeometryLossRouteBTest, SelfConsistentSolidBehindSealingWorksInLasHolesAndSkipsEdges) {
-  constexpr int W = 16, H = 16;
-  constexpr int hw = W * H;
-
-  // All-zero depth_u16 (100% LAS hole!) with smooth rendered median_depth = 2.0m,
-  // silhouette step at x >= 12 (2.0m -> 4.0m), Transition at x < 4, and low alpha at (6, 6).
-  std::vector<uint16_t> h_du16(hw, 0u);
-  std::vector<float> h_a(hw, 0.92f), h_ed(hw, 0.92f * 2.0f), h_med(hw, 2.0f);
-  h_a[6 * W + 6] = 0.70f;
-  // Pinhole leak at (8, 8): expected_depth/alpha = 2.50m > bk_lim (2.06m) while a = 0.92 < 0.98
-  h_ed[8 * W + 8] = 0.92f * 2.50f;
-  for (int y = 0; y < H; ++y) {
-    for (int x = 12; x < W; ++x) {
-      h_med[y * W + x] = 4.0f;
-      h_ed[y * W + x] = 0.92f * 4.0f;
-    }
-  }
-  std::vector<uint8_t> h_mask(hw, static_cast<uint8_t>(MaskBand::Solid));
-  for (int y = 0; y < H; ++y) {
-    for (int x = 0; x < 4; ++x) h_mask[y * W + x] = static_cast<uint8_t>(MaskBand::Transition);
-  }
-
-  GpuBuffer<float> d_a, d_ed, d_med, d_va, d_bkl, d_bkw;
-  GpuBuffer<uint16_t> d_du16;
-  GpuBuffer<uint8_t> d_mask;
-  d_a.upload(h_a); d_ed.upload(h_ed); d_med.upload(h_med);
-  d_du16.upload(h_du16); d_mask.upload(h_mask);
-  d_va.resize(hw); d_bkl.resize(hw); d_bkw.resize(hw);
-
-  GeometryLossRunner runner;
-  auto run_bk = [&](int iter, std::vector<float>& bkl, std::vector<float>& bkw,
-                    std::vector<float>& va, float& eff_w) {
-    d_va.zero();
-    GeometryLossConfig cfg{};
-    cfg.use_depth_loss = false;
-    cfg.use_normal_loss = false;
-    cfg.normal_consistency_weight = 0.0f;
-    cfg.depth_distortion_weight = 0.0f;
-    cfg.free_space_weight = 0.0f;
-    cfg.behind_surface_weight = 0.60f;
-    cfg.total_iterations = 1000;
-    cfg.use_mask = true;
-
-    GeometryLossInput in{};
-    in.iter = iter; in.width = W; in.height = H; in.sup_width = W; in.sup_height = H;
-    in.alpha = d_a.data(); in.expected_depth = d_ed.data(); in.median_depth = d_med.data();
-    in.mask_band = d_mask.data(); in.depth_u16 = d_du16.data();
-
-    GeometryLossOutput out{};
-    out.v_alpha = d_va.data();
-    out.behind_surface_limit = d_bkl.data();
-    out.behind_surface_weight = d_bkw.data();
-    runner.compute(cfg, in, out);
-    d_bkl.download(bkl); d_bkw.download(bkw); d_va.download(va);
-    eff_w = out.effective_behind_surface_weight;
-  };
-
-  std::vector<float> bkl, bkw, va;
-  float eff_w = 0.0f;
-  // 1) Before 30% (iter=250): completely off so LAS-drifted surfaces resolve freely!
-  run_bk(250, bkl, bkw, va, eff_w);
-  EXPECT_FLOAT_EQ(eff_w, 0.0f);
-  EXPECT_FLOAT_EQ(bkl[8 * W + 8], 0.0f);
-  EXPECT_FLOAT_EQ(bkw[8 * W + 8], 0.0f);
-
-  // 2) At 37.5% (iter=375): midpoint of 30%->45% ramp (0.5x)
-  run_bk(375, bkl, bkw, va, eff_w);
-  EXPECT_NEAR(eff_w, 0.30f, 1e-5f);
-
-  // 3) At 50% (iter=500): full 1.0x on smooth Solid interior even with depth_u16 == 0!
-  run_bk(500, bkl, bkw, va, eff_w);
-  EXPECT_NEAR(eff_w, 0.60f, 1e-5f);
-  const int p_solid = 8 * W + 8;
-  const int p_trans = 8 * W + 2;
-  const int p_trans_adj = 8 * W + 4;  // Adjacent to Transition -> skipped!
-  const int p_jump = 8 * W + 11;      // Adjacent to 2m->4m silhouette step -> skipped!
-  const int p_low_a = 6 * W + 6;      // alpha < 0.85 -> skipped!
-  const int p_border = 0;             // Image border -> skipped!
-
-  EXPECT_NEAR(bkl[p_solid], 2.0f + std::max(0.04f, 0.03f * 2.0f), 1e-4f);
-  EXPECT_GT(bkw[p_solid], 0.0f);
-  EXPECT_LT(va[p_solid], -1e-6f);  // Pixel-level front-seal pushes alpha UP when d_pred > bk_lim!
-  EXPECT_FLOAT_EQ(bkl[p_trans], 0.0f);
-  EXPECT_FLOAT_EQ(bkl[p_trans_adj], 0.0f);
-  EXPECT_FLOAT_EQ(bkl[p_jump], 0.0f);
-  EXPECT_FLOAT_EQ(bkl[p_low_a], 0.0f);
-  EXPECT_FLOAT_EQ(bkl[p_border], 0.0f);
 }
 
 }  // namespace

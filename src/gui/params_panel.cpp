@@ -189,7 +189,7 @@ int ParamsPanel::countModifiedOnPage(
              floatModified(cfg.normal_loss_weight, defaults.normal_loss_weight) +
              floatModified(cfg.normal_consistency_weight, defaults.normal_consistency_weight) +
              floatModified(cfg.depth_distortion_weight, defaults.depth_distortion_weight) +
-             floatModified(cfg.solid_opacity_entropy_weight, defaults.solid_opacity_entropy_weight) +
+             floatModified(cfg.vis_opacity_entropy_weight, defaults.vis_opacity_entropy_weight) +
              floatModified(cfg.solid_flat_weight, defaults.solid_flat_weight) +
              (cfg.value_only_geometry_grad != defaults.value_only_geometry_grad);
     case LabParamPage::Appearance:
@@ -677,8 +677,8 @@ bool ParamsPanel::drawLabInspectorPage(
                can_depth ? "启用稀疏验证 LAS/SfM 度量深度红降 Cauchy 监督。" : "当前数据集无深度监督数据。");
       ImGui::EndDisabled();
       if (searching || cfg.use_depth_loss) {
-        float_row("稀疏深度 Cauchy 权重", "--depth-loss-weight", cfg.depth_loss_weight, defaults.depth_loss_weight,
-                  0.0f, 100.0f, 0.05f, "%.3f", "稀疏观测度量深度红降 Cauchy 损失权重。", !searching);
+        float_row("锚定单目深度权重", "--depth-loss-weight", cfg.depth_loss_weight, defaults.depth_loss_weight,
+                  0.0f, 100.0f, 0.05f, "%.3f", "锚定单目逆深度 Geman-McClure 与空间梯度对齐损失权重。", !searching);
       }
 
       ImGui::BeginDisabled(!can_normal);
@@ -694,9 +694,9 @@ bool ParamsPanel::drawLabInspectorPage(
                 "零外部依赖的渲染面片法向与 s=2 期望深度法向自洽权重。");
       float_row("射线深度畸变权重", "--depth-distortion-weight", cfg.depth_distortion_weight,
                 defaults.depth_distortion_weight, 0.0f, 10.0f, 0.002f, "%.4f", "射线权重集中度与单层压实正则权重。");
-      float_row("实心双极不透明度权重", "--solid-opacity-entropy-weight", cfg.solid_opacity_entropy_weight,
-                defaults.solid_opacity_entropy_weight, 0.0f, 1.0f, 0.0005f, "%.4f",
-                "实心前景双峰不透明度极化正则权重。");
+      float_row("单向面积压雾权重", "--vis-opacity-entropy-weight", cfg.vis_opacity_entropy_weight,
+                defaults.vis_opacity_entropy_weight, 0.0f, 10.0f, 0.05f, "%.3f",
+                "实心前景低不透明度（o<0.30）单向面积加权压雾权重，o>=0.30 零惩罚。");
       float_row("实心短轴扁平权重", "--solid-flat-weight", cfg.solid_flat_weight,
                 defaults.solid_flat_weight, 0.0f, 10.0f, 0.05f, "%.3f",
                 "实心不透明高斯最短轴扁平压实正则权重。");

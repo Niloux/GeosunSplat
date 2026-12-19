@@ -37,6 +37,9 @@ struct ColmapDataset {
   std::vector<CameraFrameMeta> frames;
   std::vector<float> points_xyz;
   std::vector<uint8_t> points_rgb;
+  // Pure visual SfM 3D points (x,y,z...) loaded from sparse/0/points3D.bin when available,
+  // used for startup per-camera Anchored-SSI depth calibration.
+  std::vector<float> sfm_points_xyz;
 };
 
 Result<std::unordered_map<int32_t, ColmapCamera>> read_colmap_cameras_bin(

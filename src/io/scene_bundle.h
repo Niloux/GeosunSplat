@@ -49,7 +49,7 @@ struct SceneBundle {
     kFlagHasSupervisionPack = 1u << 14,
     kFlagNormalsOct16 = 1u << 15,
     kFlagMasksBand2Bit = 1u << 16,
-    kFlagSparseObservedDepth = 1u << 17,
+    kFlagAnchoredMonoDepth = 1u << 17,
   };
 
   struct CameraRecord {

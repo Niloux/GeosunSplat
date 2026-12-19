@@ -46,7 +46,7 @@ class GaussianModel {
   void init_from_points(std::span<const float> xyz,
                         std::span<const uint8_t> rgb,
                         int sb_lobes_per_splat = 2,
-                        float init_opacity = 0.50f,
+                        float init_opacity = 0.25f,
                         cudaStream_t stream = nullptr);
 
   static std::vector<float> compute_initial_log_scales(std::span<const float> xyz,

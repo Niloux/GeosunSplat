@@ -76,40 +76,19 @@ struct BackwardSmemBase {
     uint8_t pix_rs_idx[kMaxMicroPixels];
 };
 
-template <bool HasNormal, bool HasExtraDepth>
+template <bool HasNormal>
 struct BackwardSmem : BackwardSmemBase {};
 
 template <>
-struct BackwardSmem<true, false> : BackwardSmemBase {
+struct BackwardSmem<true> : BackwardSmemBase {
     float pix_v_nc[kMaxMicroPixels][3];
 };
 
-template <>
-struct BackwardSmem<false, true> : BackwardSmemBase {
-    float pix_fs_lim[kMaxMicroPixels];
-    float pix_fs_w[kMaxMicroPixels];
-    float pix_bk_lim[kMaxMicroPixels];
-    float pix_bk_w[kMaxMicroPixels];
-    float pix_behind_buf[kMaxMicroPixels];
-};
+static_assert(sizeof(BackwardSmem<true>) <= 6144,
+              "BackwardSmem<true> must fit 14+ blocks/SM in 100 KiB SMEM including 1 KiB HW overhead");
 
-template <>
-struct BackwardSmem<true, true> : BackwardSmemBase {
-    float pix_v_nc[kMaxMicroPixels][3];
-    float pix_fs_lim[kMaxMicroPixels];
-    float pix_fs_w[kMaxMicroPixels];
-    float pix_bk_lim[kMaxMicroPixels];
-    float pix_bk_w[kMaxMicroPixels];
-    float pix_behind_buf[kMaxMicroPixels];
-};
-
-static_assert(sizeof(BackwardSmem<true, true>) <= 7424,
-              "BackwardSmem<1,1> must fit 12 blocks/SM in 100 KiB SMEM including 1 KiB HW overhead");
-static_assert(sizeof(BackwardSmem<true, false>) <= 6144,
-              "BackwardSmem<1,0> must fit 14 blocks/SM in 100 KiB SMEM including 1 KiB HW overhead");
-
-template <bool HasNormal, bool HasExtraDepth, bool MipFilter>
-__global__ void __launch_bounds__(32, (MipFilter || (HasNormal && HasExtraDepth)) ? 12 : 16) raster_backward_kernel(
+template <bool HasNormal, bool MipFilter>
+__global__ void __launch_bounds__(32, MipFilter ? 12 : 16) raster_backward_kernel(
     const CameraViewPod cam,
     const GaussianViewPod gaussians,
     int num_tiles_x,
@@ -123,7 +102,7 @@ __global__ void __launch_bounds__(32, (MipFilter || (HasNormal && HasExtraDepth)
     const GaussianGradOut grad_out,
     float* __restrict__ v_color_vis) {
     extern __shared__ uint8_t smem_raw[];
-    using SmemType = BackwardSmem<HasNormal, HasExtraDepth>;
+    using SmemType = BackwardSmem<HasNormal>;
     SmemType& smem = *reinterpret_cast<SmemType*>(smem_raw);
 
     // 1 warp per 8x8 sub-tile, scheduled in descending tile splat-count order
@@ -162,10 +141,6 @@ __global__ void __launch_bounds__(32, (MipFilter || (HasNormal && HasExtraDepth)
         smem.rs_o_w[lane][2] = ro.z;
     }
 
-    const bool has_free_space =
-        HasExtraDepth && (grad_in.free_space_limit != nullptr && grad_in.free_space_weight != nullptr);
-    const bool has_behind =
-        HasExtraDepth && (grad_in.behind_surface_limit != nullptr && grad_in.behind_surface_weight != nullptr);
     const bool need_sens = (grad_out.frame_marginal_sens != nullptr);
     const bool need_trans = (grad_out.frame_transition_weight != nullptr);
     const bool need_fg_w = (grad_out.frame_fg_weight != nullptr);
@@ -207,8 +182,6 @@ __global__ void __launch_bounds__(32, (MipFilter || (HasNormal && HasExtraDepth)
         float va = 0.0f, vdc = 0.0f, vdvo = 0.0f, vmed = 0.0f, vdm2 = 0.0f;
         float vnc0 = 0.0f, vnc1 = 0.0f, vnc2 = 0.0f;
         float err_p = 0.0f;
-        float fs_lim = 0.0f, fs_w = 0.0f;
-        float bk_lim = 0.0f, bk_w = 0.0f;
         bool has_pix_sup = false;
         bool pix_is_fg = false;
         bool pix_is_trans = false;
@@ -232,12 +205,6 @@ __global__ void __launch_bounds__(32, (MipFilter || (HasNormal && HasExtraDepth)
             err_p = (err_out_ptr != nullptr && grad_in.pixel_error_map != nullptr)
                         ? grad_in.pixel_error_map[pix]
                         : 0.0f;
-            if constexpr (HasExtraDepth) {
-                fs_lim = has_free_space ? grad_in.free_space_limit[pix] : 0.0f;
-                fs_w = (fs_lim > 0.0f) ? grad_in.free_space_weight[pix] : 0.0f;
-                bk_lim = has_behind ? grad_in.behind_surface_limit[pix] : 0.0f;
-                bk_w = (bk_lim > 0.0f) ? grad_in.behind_surface_weight[pix] : 0.0f;
-            }
 
             // Skip completely unsupervised / Ignore-mask pixels (keep converged foreground pixels active for sensitivity)
             has_pix_sup =
@@ -245,9 +212,7 @@ __global__ void __launch_bounds__(32, (MipFilter || (HasNormal && HasExtraDepth)
                 (va != 0.0f) || (vdc != 0.0f) || (vdvo != 0.0f) || (vmed != 0.0f) || (vdm2 != 0.0f) ||
                 (vnc0 != 0.0f) || (vnc1 != 0.0f) || (vnc2 != 0.0f) ||
                 (err_p > 0.0f) ||
-                (need_fg_stats && pix_is_fg) ||
-                (fs_lim > 0.0f && fs_w != 0.0f) ||
-                (bk_lim > 0.0f && bk_w != 0.0f);
+                (need_fg_stats && pix_is_fg);
         }
 
         const bool is_active = inside && (last_c >= 0) && has_pix_sup;
@@ -300,13 +265,6 @@ __global__ void __launch_bounds__(32, (MipFilter || (HasNormal && HasExtraDepth)
                 smem.pix_v_nc[dst][2] = vnc2;
             }
             smem.pix_err[dst] = err_p;
-            if constexpr (HasExtraDepth) {
-                smem.pix_fs_lim[dst] = fs_lim;
-                smem.pix_fs_w[dst] = fs_w;
-                smem.pix_bk_lim[dst] = bk_lim;
-                smem.pix_bk_w[dst] = bk_w;
-                smem.pix_behind_buf[dst] = 0.0f;
-            }
         }
         uint64_t fg_bit = (is_active && pix_is_fg) ? (1ull << uint32_t(dst)) : 0ull;
         uint64_t tr_bit = (is_active && pix_is_trans) ? (1ull << uint32_t(dst)) : 0ull;
@@ -406,7 +364,6 @@ __global__ void __launch_bounds__(32, (MipFilter || (HasNormal && HasExtraDepth)
             float M3 = 0.0f, M4 = 0.0f, M5 = 0.0f;
             float M6 = 0.0f, M7 = 0.0f, M8 = 0.0f;
             float c_r = 0.0f, c_g = 0.0f, c_b = 0.0f;
-            float fs_s_mid = 0.0f;
 
             if (active) {
                 my_off = smem.surv_off[base + int(lane)];
@@ -434,15 +391,6 @@ __global__ void __launch_bounds__(32, (MipFilter || (HasNormal && HasExtraDepth)
                 c_r = ps.rgb[0];
                 c_g = ps.rgb[1];
                 c_b = ps.rgb[2];
-
-                if constexpr (HasExtraDepth) {
-                    if (has_free_space) {
-                        const float sx = expf(gaussians.log_scales[g * 3 + 0]);
-                        const float sy = expf(gaussians.log_scales[g * 3 + 1]);
-                        const float sz = expf(gaussians.log_scales[g * 3 + 2]);
-                        fs_s_mid = free_space_mid_scale(sx, sy, sz);
-                    }
-                }
             }
 
             bool touched = false;
@@ -451,7 +399,6 @@ __global__ void __launch_bounds__(32, (MipFilter || (HasNormal && HasExtraDepth)
             float G_M6 = 0.0f, G_M7 = 0.0f, G_M8 = 0.0f;
             float g_ml0 = 0.0f, g_ml1 = 0.0f, g_ml2 = 0.0f;
             float g_opac_photo = 0.0f;
-            float g_opac_dir = 0.0f;
             float g_vc0 = 0.0f, g_vc1 = 0.0f, g_vc2 = 0.0f;
             float g_err = 0.0f, g_w = 0.0f, g_blend_peak = 0.0f;
             float g_sens = 0.0f, g_trans = 0.0f, g_fg_w = 0.0f;
@@ -516,17 +463,6 @@ __global__ void __launch_bounds__(32, (MipFilter || (HasNormal && HasExtraDepth)
                                 g_vc1 += w_i * vr1;
                                 g_vc2 += w_i * vr2;
 
-                                float fs_lim = 0.0f;
-                                float fs_w = 0.0f;
-                                float bk_lim = 0.0f;
-                                float bk_w = 0.0f;
-                                if constexpr (HasExtraDepth) {
-                                    fs_lim = smem.pix_fs_lim[p];
-                                    fs_w = smem.pix_fs_w[p];
-                                    bk_lim = smem.pix_bk_lim[p];
-                                    bk_w = smem.pix_bk_w[p];
-                                }
-
                                 const float v_dc = smem.pix_v_dc[p];
                                 const float v_dm2 = smem.pix_v_dm2[p];
                                 const float v_dvo = smem.pix_v_dvo[p];
@@ -546,33 +482,8 @@ __global__ void __launch_bounds__(32, (MipFilter || (HasNormal && HasExtraDepth)
                                 smem.pix_S[p] = S_cur + w_i * u_i;
                                 smem.pix_T[p] = T_i;
 
-                                // Self-consistent Solid behind-surface opacity suppression + front-surface sealing,
-                                // plus early ray-level free-space floater opacity suppression
-                                bool is_occluded_behind = false;
-                                float g_opac_direct = 0.0f;
-                                if constexpr (HasExtraDepth) {
-                                    if (bk_lim > 0.0f && bk_w > 0.0f) {
-                                        if (tau > bk_lim) {
-                                            is_occluded_behind = true;
-                                            g_opac_direct += T_i * gauss_w * bk_w;
-                                            smem.pix_behind_buf[p] += (0.5f * bk_w) * w_i;
-                                        } else if (raw_alpha < kMaxAlpha) {
-                                            const bool in_front_band = (fs_lim <= 0.0f) || (tau >= fs_lim);
-                                            if (in_front_band) {
-                                                g_opac_direct += gauss_w * (-smem.pix_behind_buf[p] * inv_oma);
-                                            }
-                                        }
-                                    }
-                                    if (fs_lim > 0.0f && tau > 0.0f && tau < fs_lim && fs_w > 0.0f) {
-                                        const float fs_eff =
-                                            free_space_effective_weight(tau, tau, fs_lim, fs_w, fs_s_mid);
-                                        g_opac_direct += gauss_w * fs_eff;
-                                    }
-                                }
-
                                 const float v_raw_alpha = (raw_alpha < kMaxAlpha) ? v_alpha : 0.0f;
                                 g_opac_photo += v_raw_alpha * gauss_w;
-                                g_opac_dir += g_opac_direct;
 
                                 if (v_raw_alpha != 0.0f || v_tau != 0.0f) {
                                     const float v_gauss_w = v_raw_alpha * opac;
@@ -618,17 +529,13 @@ __global__ void __launch_bounds__(32, (MipFilter || (HasNormal && HasExtraDepth)
                                 }
 
                                 if constexpr (HasNormal) {
-                                    if (!is_occluded_behind) {
-                                        g_vnc0 += w_i * smem.pix_v_nc[p][0];
-                                        g_vnc1 += w_i * smem.pix_v_nc[p][1];
-                                        g_vnc2 += w_i * smem.pix_v_nc[p][2];
-                                    }
+                                    g_vnc0 += w_i * smem.pix_v_nc[p][0];
+                                    g_vnc1 += w_i * smem.pix_v_nc[p][1];
+                                    g_vnc2 += w_i * smem.pix_v_nc[p][2];
                                 }
 
-                                if (!is_occluded_behind) {
-                                    g_err += w_i * smem.pix_err[p];
-                                    g_w += w_i;
-                                }
+                                g_err += w_i * smem.pix_err[p];
+                                g_w += w_i;
                                 if (need_fg_stats) {
                                     const bool p_fg = ((fg_mask_bits >> uint32_t(p)) & 1ull) != 0ull;
                                     const bool p_trans = ((trans_mask_bits >> uint32_t(p)) & 1ull) != 0ull;
@@ -636,7 +543,7 @@ __global__ void __launch_bounds__(32, (MipFilter || (HasNormal && HasExtraDepth)
                                         const float a0 = __half2float(smem.pix_A_after[p][0]);
                                         const float a1 = __half2float(smem.pix_A_after[p][1]);
                                         const float a2 = __half2float(smem.pix_A_after[p][2]);
-                                        if (p_fg && !is_occluded_behind) {
+                                        if (p_fg) {
                                             const float dc0 = alpha * (T_i * c_r - a0 * inv_oma);
                                             const float dc1 = alpha * (T_i * c_g - a1 * inv_oma);
                                             const float dc2 = alpha * (T_i * c_b - a2 * inv_oma);
@@ -650,16 +557,14 @@ __global__ void __launch_bounds__(32, (MipFilter || (HasNormal && HasExtraDepth)
                                         smem.pix_A_after[p][1] = __float2half(a1 + w_i * c_g);
                                         smem.pix_A_after[p][2] = __float2half(a2 + w_i * c_b);
                                     }
-                                    if (p_fg && !is_occluded_behind) {
+                                    if (p_fg) {
                                         g_fg_w += w_i;
                                         if (p_trans) {
                                             g_trans += w_i;
                                         }
                                     }
                                 }
-                                if (!is_occluded_behind) {
-                                    g_blend_peak = fmaxf(g_blend_peak, w_i);
-                                }
+                                g_blend_peak = fmaxf(g_blend_peak, w_i);
                             }
                         }
                     }
@@ -722,7 +627,7 @@ __global__ void __launch_bounds__(32, (MipFilter || (HasNormal && HasExtraDepth)
                 float GR6 = 0.0f, GR7 = 0.0f, GR8 = 0.0f;
 
                 if constexpr (!MipFilter) {
-                    g_logit_opac = (g_opac_photo + g_opac_dir) * opac * (1.0f - opac);
+                    g_logit_opac = g_opac_photo * opac * (1.0f - opac);
                     float s_inv[3];
                     #pragma unroll
                     for (int k = 0; k < 3; ++k) {
@@ -747,7 +652,7 @@ __global__ void __launch_bounds__(32, (MipFilter || (HasNormal && HasExtraDepth)
                     //   C_w = Sigma_w + F_w,  M^T M = Q = C_w^-1,  opac_eff = opac_raw * m_iv
                     const float opac_raw = sigmoidf(gaussians.logit_opacities[g]);
                     const float m_iv = ps_post.mip_scale;
-                    g_logit_opac = (g_opac_photo + g_opac_dir) * m_iv * opac_raw * (1.0f - opac_raw);
+                    g_logit_opac = g_opac_photo * m_iv * opac_raw * (1.0f - opac_raw);
 
                     // 1) G_C = -0.25 * (H * Q + (H * Q)^T), where H = M^T * G_M and Q = M^T * M
                     double gc0 = 0.0, gc1 = 0.0, gc2 = 0.0, gc3 = 0.0, gc4 = 0.0, gc5 = 0.0;
@@ -1082,7 +987,7 @@ __global__ void eval_vis_colors_bwd_kernel(
     }
 }
 
-template <bool HasNormal, bool HasExtraDepth, bool MipFilter>
+template <bool HasNormal, bool MipFilter>
 void launch_backward_variant(
     uint32_t num_micro_tiles,
     cudaStream_t stream,
@@ -1098,17 +1003,17 @@ void launch_backward_variant(
     const RasterBackwardIn& grad_in,
     const GaussianGradOut& grad_out,
     float* v_color_vis) {
-    using SmemType = BackwardSmem<HasNormal, HasExtraDepth>;
+    using SmemType = BackwardSmem<HasNormal>;
     constexpr size_t smem_bytes = sizeof(SmemType);
     static const bool configured = []() {
-        auto* fn = &raster_backward_kernel<HasNormal, HasExtraDepth, MipFilter>;
+        auto* fn = &raster_backward_kernel<HasNormal, MipFilter>;
         cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, int(smem_bytes));
         cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
         return true;
     }();
     (void)configured;
 
-    raster_backward_kernel<HasNormal, HasExtraDepth, MipFilter><<<dim3(num_micro_tiles), dim3(32, 1, 1), smem_bytes, stream>>>(
+    raster_backward_kernel<HasNormal, MipFilter><<<dim3(num_micro_tiles), dim3(32, 1, 1), smem_bytes, stream>>>(
         cam, gaussians, num_tiles_x, meta, tile_ranges, sorted_ids,
         final_T_buf, last_contrib_buf, median_contrib_buf,
         grad_in, grad_out, v_color_vis);
@@ -1266,9 +1171,6 @@ bool rasterize_backward(
     }
 
     const bool has_normal = (grad_in.v_normal_cam_value_only != nullptr);
-    const bool has_extra_depth =
-        (grad_in.free_space_limit != nullptr && grad_in.free_space_weight != nullptr) ||
-        (grad_in.behind_surface_limit != nullptr && grad_in.behind_surface_weight != nullptr);
 
     if (N > 0 && grad_out.skip_dense_zero && saved.visible_count > 0 && saved.vis_gids != nullptr) {
         const int sb_dim = (gaussians.num_sb_lobes > 0) ? (gaussians.num_sb_lobes * 6) : 0;
@@ -1280,29 +1182,19 @@ bool rasterize_backward(
     }
 
     const uint32_t num_micro_tiles = num_tiles * 4u;
-    auto launch_bwd = [&](auto has_n, auto has_ed, auto has_m) {
-        launch_backward_variant<decltype(has_n)::value, decltype(has_ed)::value, decltype(has_m)::value>(
+    auto launch_bwd = [&](auto has_n, auto has_m) {
+        launch_backward_variant<decltype(has_n)::value, decltype(has_m)::value>(
             num_micro_tiles, stream, cam, gaussians, num_tiles_x, meta_ptr,
             tile_ranges, sorted_ids, final_T_buf, last_contrib_buf, median_contrib_buf,
             grad_in, grad_out, v_color_vis);
     };
     const bool mip_filter = saved.mip_filter || gaussians.mip_filter;
     if (has_normal) {
-        if (has_extra_depth) {
-            if (mip_filter) launch_bwd(std::true_type{}, std::true_type{}, std::true_type{});
-            else launch_bwd(std::true_type{}, std::true_type{}, std::false_type{});
-        } else {
-            if (mip_filter) launch_bwd(std::true_type{}, std::false_type{}, std::true_type{});
-            else launch_bwd(std::true_type{}, std::false_type{}, std::false_type{});
-        }
+        if (mip_filter) launch_bwd(std::true_type{}, std::true_type{});
+        else launch_bwd(std::true_type{}, std::false_type{});
     } else {
-        if (has_extra_depth) {
-            if (mip_filter) launch_bwd(std::false_type{}, std::true_type{}, std::true_type{});
-            else launch_bwd(std::false_type{}, std::true_type{}, std::false_type{});
-        } else {
-            if (mip_filter) launch_bwd(std::false_type{}, std::false_type{}, std::true_type{});
-            else launch_bwd(std::false_type{}, std::false_type{}, std::false_type{});
-        }
+        if (mip_filter) launch_bwd(std::false_type{}, std::true_type{});
+        else launch_bwd(std::false_type{}, std::false_type{});
     }
     if (cudaGetLastError() != cudaSuccess) {
         return false;

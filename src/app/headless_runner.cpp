@@ -264,7 +264,7 @@ int run_headless_training(const ParsedCli& cli, int min_sm) {
   } else {
     initial_model.init_from_points(
         loaded.dataset.points_xyz, loaded.dataset.points_rgb,
-        loaded.config.sb_lobes, 0.50f);
+        loaded.config.sb_lobes, 0.25f);
   }
 
   FramePrefetcher prefetcher;
@@ -282,9 +282,12 @@ int run_headless_training(const ParsedCli& cli, int min_sm) {
   Trainer trainer;
   const std::vector<float>* ref_las_xyz =
       resume_ckpt.has_value() ? &loaded.dataset.points_xyz : nullptr;
+  const std::vector<float>* sfm_anchor_xyz =
+      !loaded.dataset.sfm_points_xyz.empty() ? &loaded.dataset.sfm_points_xyz
+                                             : &loaded.dataset.points_xyz;
   if (auto st = trainer.init(loaded.config, loaded.cropbox, std::move(loaded.dataset.frames),
                              std::move(initial_model), init_locked_closed_black, nullptr,
-                             ref_las_xyz);
+                             ref_las_xyz, loaded.supervision_pack_path, sfm_anchor_xyz);
       !st) {
     log::error("Failed to initialize trainer: {}", st.error());
     progress.emit({{"type", "failed"}, {"stage", "loading"}, {"error", st.error()}});

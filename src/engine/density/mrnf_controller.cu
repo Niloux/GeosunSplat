@@ -1156,7 +1156,7 @@ void MrnfController::init(
   peak_blend_.zero(stream);
   if (initial_count > 0) {
     const int init_n = std::min(initial_count, capacity_);
-    fill_f32_kernel<<<(init_n + 255) / 256, 256, 0, stream>>>(init_n, 0.5f, peak_blend_.data());
+    fill_f32_kernel<<<(init_n + 255) / 256, 256, 0, stream>>>(init_n, 0.25f, peak_blend_.data());
   }
   sens_ema_.zero(stream);
   sens_views_ema_.zero(stream);

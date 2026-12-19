@@ -23,6 +23,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <filesystem>
 #include <functional>
 #include <mutex>
 #include <shared_mutex>
@@ -99,7 +100,9 @@ class Trainer {
               GaussianModel initial_model,
               bool locked_closed_black = false,
               cudaStream_t stream = nullptr,
-              const std::vector<float>* reference_las_xyz = nullptr);
+              const std::vector<float>* reference_las_xyz = nullptr,
+              const std::filesystem::path& supervision_pack_path = {},
+              const std::vector<float>* sfm_anchor_xyz = nullptr);
 
   // Executes a single training iteration on the provided GPU frame batch.
   Result<TrainStepMetrics> step_frame(int iter,
@@ -206,6 +209,7 @@ class Trainer {
   std::vector<CameraFrameMeta> frames_;
   std::vector<uint32_t> train_indices_;
   std::vector<uint32_t> eval_indices_;
+  std::vector<DepthAnchor> depth_anchors_;
   std::unordered_map<int32_t, int> camera_to_lens_;
   float sky_up_[3] = {0.0f, -1.0f, 0.0f};
 
@@ -244,10 +248,6 @@ class Trainer {
   GpuBuffer<float> v_normal_cam_value_only_;
   GpuBuffer<float> v_bg_rgb_;
   GpuBuffer<float> pixel_error_map_;
-  GpuBuffer<float> free_space_limit_;
-  GpuBuffer<float> free_space_weight_;
-  GpuBuffer<float> behind_surface_limit_;
-  GpuBuffer<float> behind_surface_weight_;
 
   // Reusable per-splat gradient & MRNF accumulators (sized to max_cap)
   int splat_buf_cap_ = 0;

@@ -370,6 +370,7 @@ class TrainingSession {
     std::vector<CameraFrameMeta> frames;
     std::vector<float> points_xyz;
     std::vector<uint8_t> points_rgb;
+    std::vector<float> sfm_points_xyz;
     std::unique_ptr<GaussianModel> standalone_model;
     std::unique_ptr<SkyboxSH> standalone_skybox;
     int standalone_iter = 0;
@@ -421,6 +422,7 @@ class TrainingSession {
   std::vector<CameraFrameMeta> frames_;
   std::vector<float> points_xyz_;
   std::vector<uint8_t> points_rgb_;
+  std::vector<float> sfm_points_xyz_;
   int train_cam_count_ = 0;
   int val_cam_count_ = 0;
   std::optional<DatasetLoadFingerprint> loaded_fingerprint_;

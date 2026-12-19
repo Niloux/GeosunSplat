@@ -91,7 +91,7 @@ void draw_outliner_panel(
           "##PolRow1",
           "掩码", pol.has_masks ? "4-Band" : "无",
           pol.has_masks ? theme::colors::kSuccess : theme::colors::kTextMuted,
-          "深度", pol.has_depths ? "LiDAR" : "无",
+          "深度", pol.has_depths ? "锚定单目" : "无",
           pol.has_depths ? theme::colors::kSuccess : theme::colors::kTextMuted,
           ctx.fonts.mono);
       drawPolicyBadgeRow(

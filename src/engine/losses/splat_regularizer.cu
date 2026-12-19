@@ -234,26 +234,28 @@ __global__ void splat_regularizers_kernel(
           }
         }
 
-        // 2. Bipolar Solid opacity polarization: L_bin = w_eff * o * (1 - o)
-        //    dL/dlogit = w_eff * o * (1 - o) * (1 - 2*o)
-        //    Upward push (o > 0.5) requires meaningful foreground contribution (>= solid_opacity_upward_fg_floor)
-        //    so heavily occluded behind-surface splats are never locked opaque.
-        if (cfg.solid_opacity_entropy_weight > 0.0f && v_logit_opacities &&
-            fg_present && g_solid > 0.0f && iter >= cfg.solid_opacity_entropy_start_iter) {
-          const bool upward_allowed =
-              (op <= 0.5f) || (frame_fg_weight == nullptr) ||
-              (frame_fg_weight[i] >= cfg.solid_opacity_upward_fg_floor);
-          if (upward_allowed) {
-            const float bin_ramp =
-                (cfg.solid_opacity_entropy_ramp_iters > 0)
-                    ? clampf(float(iter - cfg.solid_opacity_entropy_start_iter) /
-                                 float(cfg.solid_opacity_entropy_ramp_iters),
+        // 2. One-sided area-boosted fog suppression (LFS vis_opacity_entropy_grad):
+        //    Active ONLY on Solid foreground splats with op < 0.30; strictly 0 for op >= 0.30
+        //    so displaced clumps are never welded upward, and 0 on Transition / pure-Sky splats.
+        if (cfg.vis_opacity_entropy_weight > 0.0f && v_logit_opacities &&
+            fg_present && g_solid > 0.0f && frame_fg_weight != nullptr &&
+            iter >= cfg.vis_opacity_entropy_start_iter) {
+          constexpr float kOpaquePivot = 0.30f;
+          if (op < kOpaquePivot) {
+            const float ent_ramp =
+                (cfg.vis_opacity_entropy_ramp_iters > 0)
+                    ? clampf(float(iter - cfg.vis_opacity_entropy_start_iter) /
+                                 float(cfg.vis_opacity_entropy_ramp_iters),
                              0.0f, 1.0f)
                     : 1.0f;
-            if (bin_ramp > 0.0f) {
-              const float w_bin = cfg.solid_opacity_entropy_weight * bin_ramp * g_solid * inv_n;
-              l_geom += w_bin * dop_dlop;
-              v_logit_opacities[i] += w_bin * dop_dlop * (1.0f - 2.0f * op);
+            const float vis_w = fmaxf(frame_fg_weight[i], 0.0f) * w_pix;
+            if (ent_ramp > 0.0f && vis_w > 0.0f) {
+              const float vis_area = fminf(vis_w / fmaxf(op, 1.0f / 255.0f), 1.0f);
+              const float u = (kOpaquePivot - op) / kOpaquePivot;
+              const float area_boost = 1.0f + 1500.0f * vis_area * u;
+              const float w_ent = cfg.vis_opacity_entropy_weight * ent_ramp * g_solid;
+              l_geom += (1.0f / 3.0f) * w_ent * vis_area * vis_w * kOpaquePivot * (u * u * u);
+              v_logit_opacities[i] += w_ent * vis_area * area_boost * vis_w * (u * u) * (1.0f - op);
             }
           }
         }

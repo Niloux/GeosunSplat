@@ -4,9 +4,11 @@
 
 #include "base/cuda_check.hpp"
 #include "base/log.hpp"
+#include "io/scene_bundle.h"
 #include "io/scene_policy.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -59,7 +61,9 @@ Status Trainer::init(
     GaussianModel initial_model,
     bool locked_closed_black,
     cudaStream_t stream,
-    const std::vector<float>* reference_las_xyz) {
+    const std::vector<float>* reference_las_xyz,
+    const std::filesystem::path& supervision_pack_path,
+    const std::vector<float>* sfm_anchor_xyz) {
   if (auto st = validate_train_config(cfg); !st) {
     return st;
   }
@@ -250,6 +254,97 @@ Status Trainer::init(
     optimizer_.init(max_cap, model_.num_sb_lobes, active_stream);
     mrnf_.init(max_cap, int(model_.count()), int(train_indices_.size()),
                cam_centers_xyz, model_.means.data(), 0.15f, active_stream, model_.free_mask.data());
+  }
+
+  // Startup per-camera inverse-depth affine anchoring against visual SfM points (Identity fallback).
+  depth_anchors_.assign(frames_.size(), DepthAnchor{});
+  if (cfg_.use_depth_loss && cfg_.depth_loss_weight > 0.0f &&
+      !supervision_pack_path.empty() && sfm_anchor_xyz != nullptr &&
+      sfm_anchor_xyz->size() >= 3 * 64) {
+    std::error_code pack_ec;
+    if (std::filesystem::exists(supervision_pack_path, pack_ec)) {
+      MappedFile pack_map;
+      std::string map_err;
+      if (pack_map.open(supervision_pack_path, map_err)) {
+        const auto t_anchor_start = std::chrono::steady_clock::now();
+        const std::span<const float> anchor_pts(*sfm_anchor_xyz);
+        const uint8_t* pack_data = pack_map.data();
+        const size_t pack_size = pack_map.size();
+        const unsigned hw_threads = std::max(1u, std::thread::hardware_concurrency());
+        const size_t n_workers = std::min<size_t>(
+            std::min<size_t>(hw_threads, 8u), std::max<size_t>(train_indices_.size(), 1u));
+        std::atomic<size_t> next_slot{0};
+
+        auto worker = [&]() {
+          geosun::SupervisionChunkData chunk;
+          std::string dec_err;
+          while (true) {
+            const size_t slot = next_slot.fetch_add(1, std::memory_order_relaxed);
+            if (slot >= train_indices_.size()) break;
+            const uint32_t fidx = train_indices_[slot];
+            const auto& f = frames_[fidx];
+            if (f.pack_bytes == 0 || f.pack_offset + f.pack_bytes > pack_size ||
+                !(f.depth_max_m > f.depth_min_m) || !(f.depth_max_m > 0.0f)) {
+              continue;
+            }
+            if (!geosun::TryDecodeSupervisionChunk(
+                    pack_data + f.pack_offset, f.pack_bytes, chunk, dec_err)) {
+              continue;
+            }
+            if ((chunk.channels & geosun::kPackChannelDepth) == 0u ||
+                chunk.sup_w == 0u || chunk.sup_h == 0u ||
+                chunk.depth_u16.size() < size_t(chunk.sup_w) * size_t(chunk.sup_h)) {
+              continue;
+            }
+            const bool has_mask = (chunk.channels & geosun::kPackChannelMask) != 0u &&
+                                  chunk.mask_w > 0u && chunk.mask_h > 0u &&
+                                  !chunk.mask_packed.empty();
+            depth_anchors_[fidx] = fit_camera_depth_anchor_fisheye(
+                f, anchor_pts, int(chunk.sup_w), int(chunk.sup_h),
+                chunk.depth_u16.data(), nullptr,
+                f.depth_min_m, f.depth_max_m, 64,
+                has_mask ? chunk.mask_packed.data() : nullptr,
+                has_mask ? int(chunk.mask_w) : 0,
+                has_mask ? int(chunk.mask_h) : 0);
+          }
+        };
+
+        std::vector<std::thread> threads;
+        threads.reserve(n_workers);
+        for (size_t w = 0; w < n_workers; ++w) threads.emplace_back(worker);
+        for (auto& th : threads) th.join();
+
+        std::vector<float> as, bs, corrs;
+        for (uint32_t fidx : train_indices_) {
+          const auto& da = depth_anchors_[fidx];
+          if (da.valid) {
+            as.push_back(da.a);
+            bs.push_back(da.b);
+            corrs.push_back(da.corr);
+          }
+        }
+        const double ms = std::chrono::duration<double, std::milli>(
+                              std::chrono::steady_clock::now() - t_anchor_start)
+                              .count();
+        const size_t n_valid = as.size();
+        const size_t n_id = train_indices_.size() - n_valid;
+        if (n_valid > 0) {
+          auto med_of = [](std::vector<float>& v) {
+            std::nth_element(v.begin(), v.begin() + ptrdiff_t(v.size() / 2), v.end());
+            return v[v.size() / 2];
+          };
+          geosun::splat::log::info(
+              "DepthAnchor startup fit: {}/{} train views anchored (median a={:.3f}, b={:+.4f}, "
+              "corr={:.3f}), {} Identity fallback ({:.0f} ms)",
+              n_valid, train_indices_.size(),
+              med_of(as), med_of(bs), med_of(corrs), n_id, ms);
+        } else {
+          geosun::splat::log::info(
+              "DepthAnchor startup fit: 0/{} views anchored, all Identity fallback ({:.0f} ms)",
+              train_indices_.size(), ms);
+        }
+      }
+    }
   }
 
   ensure_splat_buffers(max_cap, active_stream);
@@ -619,8 +714,6 @@ void Trainer::update_memory_breakdown() {
       v_median_depth_.capacity_bytes() + v_depth_m2_.capacity_bytes() +
       v_normal_cam_value_only_.capacity_bytes() + v_bg_rgb_.capacity_bytes() +
       pixel_error_map_.capacity_bytes() +
-      free_space_limit_.capacity_bytes() + free_space_weight_.capacity_bytes() +
-      behind_surface_limit_.capacity_bytes() + behind_surface_weight_.capacity_bytes() +
       appearance_.gpu_memory_bytes() + photo_loss_.gpu_memory_bytes() +
       geom_loss_.gpu_memory_bytes() + evaluator_.gpu_memory_bytes();
   b.snapshot_bytes = snapshot_gpu_bytes_.load(std::memory_order_relaxed);
@@ -950,10 +1043,6 @@ void Trainer::ensure_frame_buffers(int width, int height, cudaStream_t stream) {
   v_normal_cam_value_only_.resize(3 * hw, stream);
   v_bg_rgb_.resize(3 * hw, stream);
   pixel_error_map_.resize(hw, stream);
-  free_space_limit_.resize(hw, stream);
-  free_space_weight_.resize(hw, stream);
-  behind_surface_limit_.resize(hw, stream);
-  behind_surface_weight_.resize(hw, stream);
 }
 
 void Trainer::ensure_splat_buffers(int capacity, cudaStream_t stream) {
@@ -1248,7 +1337,7 @@ Result<TrainStepMetrics> Trainer::step_frame(
   photo_loss_.compute(photo_cfg, photo_in, photo_out, stream);
   GSPLAT_CUDA_CHECK(cudaGetLastError());
 
-  const int fs_start = int(std::floor(0.08f * float(cfg_.iterations)));
+  const int geom_ramp_start = int(std::floor(0.08f * float(cfg_.iterations)));
 
   GeometryLossConfig geom_cfg{};
   geom_cfg.use_depth_loss = cfg_.use_depth_loss;
@@ -1260,9 +1349,9 @@ Result<TrainStepMetrics> Trainer::step_frame(
   geom_cfg.value_only_geometry_grad = cfg_.value_only_geometry_grad;
   geom_cfg.use_mask = cfg_.use_mask;
   geom_cfg.total_iterations = cfg_.iterations;
-  geom_cfg.normal_start_iter = fs_start;
-  geom_cfg.free_space_start_iter = fs_start;
-  geom_cfg.free_space_ramp_iters = std::max(1, int(std::ceil(0.07f * float(cfg_.iterations))));
+  geom_cfg.normal_start_iter = geom_ramp_start;
+  geom_cfg.geom_ramp_start_iter = geom_ramp_start;
+  geom_cfg.geom_ramp_iters = std::max(1, int(std::ceil(0.07f * float(cfg_.iterations))));
   geom_cfg.download_scalars = false;
   geom_cfg.async_scalar_dst = sample_scalars ? (h_loss_scalars_.data() + 4) : nullptr;
 
@@ -1274,6 +1363,8 @@ Result<TrainStepMetrics> Trainer::step_frame(
   geom_in.sup_height = batch.sup_h;
   geom_in.depth_min_m = batch.depth_min_m;
   geom_in.depth_max_m = batch.depth_max_m;
+  geom_in.depth_anchor =
+      (frame_index < depth_anchors_.size()) ? depth_anchors_[frame_index] : DepthAnchor{};
   geom_in.cam = cam;
   geom_in.gt_rgb = batch.rgb_chw;
   geom_in.alpha = alpha_.data();
@@ -1294,10 +1385,6 @@ Result<TrainStepMetrics> Trainer::step_frame(
   geom_out.v_median_depth = v_median_depth_.data();
   geom_out.v_depth_m2 = v_depth_m2_.data();
   geom_out.v_normal_cam_value_only = v_normal_cam_value_only_.data();
-  geom_out.free_space_limit = free_space_limit_.data();
-  geom_out.free_space_weight = free_space_weight_.data();
-  geom_out.behind_surface_limit = behind_surface_limit_.data();
-  geom_out.behind_surface_weight = behind_surface_weight_.data();
   geom_out.pixel_error_map = pixel_error_map_.data();
   geom_loss_.compute(geom_cfg, geom_in, geom_out, stream);
   GSPLAT_CUDA_CHECK(cudaGetLastError());
@@ -1344,14 +1431,6 @@ Result<TrainStepMetrics> Trainer::step_frame(
   rbin.v_depth_m2 = v_depth_m2_.data();
   rbin.v_normal_cam_value_only = v_normal_cam_value_only_.data();
   rbin.pixel_error_map = pixel_error_map_.data();
-  rbin.free_space_limit =
-      (geom_out.effective_free_space_weight > 0.0f) ? free_space_limit_.data() : nullptr;
-  rbin.free_space_weight =
-      (geom_out.effective_free_space_weight > 0.0f) ? free_space_weight_.data() : nullptr;
-  rbin.behind_surface_limit =
-      (geom_out.effective_behind_surface_weight > 0.0f) ? behind_surface_limit_.data() : nullptr;
-  rbin.behind_surface_weight =
-      (geom_out.effective_behind_surface_weight > 0.0f) ? behind_surface_weight_.data() : nullptr;
   rbin.mask_band = cfg_.use_mask ? batch.mask_band : nullptr;
   rbin.hole_sens_weight = 1.0f;
 
@@ -1397,13 +1476,14 @@ Result<TrainStepMetrics> Trainer::step_frame(
   if (has_visible_splats && n_splats > 0) {
     SplatRegularizerConfig reg_cfg{};
     reg_cfg.solid_flat_weight = cfg_.solid_flat_weight;
-    reg_cfg.solid_flat_start_iter = (cfg_.iterations >= 2000) ? (fs_start + 500) : 0;
+    reg_cfg.solid_flat_start_iter = (cfg_.iterations >= 2000) ? (geom_ramp_start + 500) : 0;
     reg_cfg.solid_flat_ramp_iters = (cfg_.iterations >= 2000) ? 1500 : 0;
-    reg_cfg.solid_opacity_entropy_weight = cfg_.solid_opacity_entropy_weight;
-    reg_cfg.solid_opacity_entropy_start_iter =
-        (cfg_.iterations >= 2000) ? int(std::floor(0.20f * float(cfg_.iterations))) : 0;
-    reg_cfg.solid_opacity_entropy_ramp_iters =
-        (cfg_.iterations >= 2000) ? std::max(1, int(std::ceil(0.25f * float(cfg_.iterations)))) : 0;
+    const float post_refine_ent_scale = (iter >= cfg_.stop_refine) ? 0.20f : 1.0f;
+    reg_cfg.vis_opacity_entropy_weight = cfg_.vis_opacity_entropy_weight * post_refine_ent_scale;
+    reg_cfg.vis_opacity_entropy_start_iter =
+        (cfg_.iterations >= 2000) ? int(std::floor(0.10f * float(cfg_.iterations))) : 0;
+    reg_cfg.vis_opacity_entropy_ramp_iters =
+        (cfg_.iterations >= 2000) ? std::max(1, int(std::ceil(0.15f * float(cfg_.iterations)))) : 0;
     reg_cfg.total_iterations = cfg_.iterations;
     reg_cfg.opacity_reg = cfg_.opacity_reg;
     reg_cfg.scale_reg = cfg_.scale_reg;
