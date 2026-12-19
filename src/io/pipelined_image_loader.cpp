@@ -1832,15 +1832,77 @@ namespace geosun::splat::io {
         if (!data)
             return;
         const size_t size = data->size();
+
+        if (size > config_.max_cache_bytes) {
+            std::vector<PendingSpillItem> pending_spills;
+            std::vector<std::filesystem::path> files_to_remove;
+            std::filesystem::path spill_folder;
+            {
+                std::lock_guard<std::mutex> lock(jpeg_cache_mutex_);
+                if (const auto it = jpeg_cache_.find(cache_key); it != jpeg_cache_.end()) {
+                    jpeg_cache_bytes_ -= it->second.size_bytes;
+                    jpeg_lru_list_.erase(it->second.lru_it);
+                    jpeg_cache_.erase(it);
+                }
+                if (const auto it = in_flight_spills_.find(cache_key); it != in_flight_spills_.end()) {
+                    in_flight_spill_bytes_ -= it->second.size_bytes;
+                    in_flight_spills_.erase(it);
+                }
+                if (const auto it = spill_cache_.find(cache_key); it != spill_cache_.end()) {
+                    spill_cache_bytes_ -= it->second.size_bytes;
+                    schedule_spill_file_remove_locked(
+                        it->second.spill_id, it->second.path, files_to_remove);
+                    spill_cache_.erase(it);
+                }
+                enqueue_spill_locked(cache_key, std::move(data), pending_spills);
+                begin_spill_batch_locked(pending_spills, spill_folder);
+            }
+            remove_files_unlocked(files_to_remove);
+            write_spilled_items_unlocked(std::move(pending_spills), spill_folder);
+            return;
+        }
+
+        // Phase 1: extract evicted LRU entries (keeping existing cache_key intact if it is
+        // not itself evicted) so live RAM (jpeg_cache_bytes_ + in_flight_spill_bytes_) can
+        // drain below the cap BEFORE `data` is inserted.
         std::vector<PendingSpillItem> pending_spills;
-        std::vector<std::filesystem::path> files_to_remove;
         std::filesystem::path spill_folder;
         {
             std::lock_guard<std::mutex> lock(jpeg_cache_mutex_);
+            size_t existing_ram_bytes = 0;
             if (const auto it = jpeg_cache_.find(cache_key); it != jpeg_cache_.end()) {
-                jpeg_cache_bytes_ -= it->second.size_bytes;
-                jpeg_lru_list_.erase(it->second.lru_it);
-                jpeg_cache_.erase(it);
+                existing_ram_bytes = it->second.size_bytes;
+            }
+            const size_t evict_need = size > existing_ram_bytes ? size : 0;
+            evict_jpeg_cache_if_needed_locked(evict_need, pending_spills);
+            begin_spill_batch_locked(pending_spills, spill_folder);
+        }
+        if (!pending_spills.empty()) {
+            write_spilled_items_unlocked(std::move(pending_spills), spill_folder);
+        }
+
+        // Phase 2: re-check live RAM strictly after drains finish. If concurrent spills still
+        // hold the budget, invalidate any stale entry for cache_key and skip RAM insertion
+        // rather than overshooting config_.max_cache_bytes or blocking.
+        std::vector<std::filesystem::path> files_to_remove;
+        {
+            std::lock_guard<std::mutex> lock(jpeg_cache_mutex_);
+            const size_t cached = jpeg_cache_bytes_.load(std::memory_order_relaxed);
+            const size_t live_ram_bytes =
+                cached <= std::numeric_limits<size_t>::max() - in_flight_spill_bytes_
+                    ? cached + in_flight_spill_bytes_
+                    : std::numeric_limits<size_t>::max();
+            size_t existing_ram_bytes = 0;
+            const auto existing_jpeg = jpeg_cache_.find(cache_key);
+            if (existing_jpeg != jpeg_cache_.end()) {
+                existing_ram_bytes = existing_jpeg->second.size_bytes;
+            }
+            const size_t live_after_replace = live_ram_bytes - existing_ram_bytes;
+
+            if (existing_jpeg != jpeg_cache_.end()) {
+                jpeg_cache_bytes_ -= existing_jpeg->second.size_bytes;
+                jpeg_lru_list_.erase(existing_jpeg->second.lru_it);
+                jpeg_cache_.erase(existing_jpeg);
             }
             if (const auto it = in_flight_spills_.find(cache_key); it != in_flight_spills_.end()) {
                 in_flight_spill_bytes_ -= it->second.size_bytes;
@@ -1853,32 +1915,20 @@ namespace geosun::splat::io {
                 spill_cache_.erase(it);
             }
 
-            if (size > config_.max_cache_bytes) {
-                enqueue_spill_locked(cache_key, std::move(data), pending_spills);
-            } else {
-                evict_jpeg_cache_if_needed_locked(size, pending_spills);
+            if (live_after_replace <= config_.max_cache_bytes &&
+                size <= config_.max_cache_bytes - live_after_replace) {
                 jpeg_lru_list_.push_front(cache_key);
                 try {
                     jpeg_cache_.emplace(
                         cache_key, JpegCacheEntry{std::move(data), jpeg_lru_list_.begin(), size});
                 } catch (...) {
                     jpeg_lru_list_.pop_front();
-                    for (const auto& item : pending_spills) {
-                        if (const auto inflight = in_flight_spills_.find(item.key);
-                            inflight != in_flight_spills_.end() &&
-                            inflight->second.token == item.token) {
-                            in_flight_spill_bytes_ -= inflight->second.size_bytes;
-                            in_flight_spills_.erase(inflight);
-                        }
-                    }
                     throw;
                 }
                 jpeg_cache_bytes_ += size;
             }
-            begin_spill_batch_locked(pending_spills, spill_folder);
         }
         remove_files_unlocked(files_to_remove);
-        write_spilled_items_unlocked(std::move(pending_spills), spill_folder);
     }
 
     void PipelinedImageLoader::put_in_jpeg_cache(const std::string& cache_key, std::vector<uint8_t>&& data) {

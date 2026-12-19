@@ -483,6 +483,11 @@ namespace geosun::splat::io {
             return loader.in_flight_spills_.empty() && loader.in_flight_spill_bytes_ == 0 &&
                    loader.active_spill_writers_ == 0 && loader.spill_file_refs_.empty();
         }
+        static size_t live_ram_bytes(const PipelinedImageLoader& loader) {
+            std::lock_guard<std::mutex> lock(loader.jpeg_cache_mutex_);
+            return loader.jpeg_cache_bytes_.load(std::memory_order_relaxed) +
+                   loader.in_flight_spill_bytes_;
+        }
         static size_t in_flight_spill_bytes(const PipelinedImageLoader& loader) {
             std::lock_guard<std::mutex> lock(loader.jpeg_cache_mutex_);
             return loader.in_flight_spill_bytes_;
@@ -598,14 +603,86 @@ TEST(NvJpegIoTest, UnlockedSpillConcurrentLookupAndRecoveryRepromotion) {
             loader, "key_" + std::to_string(k), make_tagged_payload(k, 1u, kEntryBytes));
     }
 
-    // 2. Concurrent readers, writers, and release_host_cache(128 KiB).
+    // 2a. Concurrent readers + release_host_cache(128 KiB) (no concurrent put budget-skips):
+    //     zero deadlocks, zero lost keys, zero corruption, live RAM strictly <= budget.
     {
         std::atomic<bool> stop{false};
         std::atomic<bool> failed{false};
         std::atomic<size_t> missing_keys{0};
         std::atomic<size_t> corrupt_keys{0};
+        std::atomic<size_t> peak_live{0};
+
+        std::thread probe([&] {
+            while (!stop.load(std::memory_order_relaxed)) {
+                const size_t live = PipelinedImageLoaderCacheTestAccess::live_ram_bytes(loader);
+                size_t prev = peak_live.load(std::memory_order_relaxed);
+                while (live > prev &&
+                       !peak_live.compare_exchange_weak(prev, live, std::memory_order_relaxed)) {
+                }
+            }
+        });
+        std::vector<std::thread> readers;
+        for (int r = 0; r < 3; ++r) {
+            readers.emplace_back([&, r] {
+                size_t iter = 0;
+                while (!stop.load(std::memory_order_relaxed) || iter < 60) {
+                    const uint32_t k = static_cast<uint32_t>((iter * 5 + r * 3) % kNumKeys);
+                    auto got = PipelinedImageLoaderCacheTestAccess::get(loader, "key_" + std::to_string(k));
+                    if (!got) {
+                        missing_keys.fetch_add(1u, std::memory_order_relaxed);
+                        failed.store(true, std::memory_order_relaxed);
+                    } else if (!verify_tagged_payload(*got, k, kEntryBytes)) {
+                        corrupt_keys.fetch_add(1u, std::memory_order_relaxed);
+                        failed.store(true, std::memory_order_relaxed);
+                    }
+                    ++iter;
+                    if (iter > 300)
+                        break;
+                }
+            });
+        }
+        std::thread evictor([&] {
+            for (int i = 0; i < 40; ++i) {
+                (void)loader.release_host_cache(128u * 1024u);
+                std::this_thread::yield();
+            }
+        });
+
+        evictor.join();
+        stop.store(true, std::memory_order_relaxed);
+        for (auto& t : readers)
+            t.join();
+        probe.join();
+
+        EXPECT_FALSE(failed.load()) << "missing_keys=" << missing_keys.load()
+                                    << " corrupt_keys=" << corrupt_keys.load();
+        EXPECT_EQ(missing_keys.load(), 0u);
+        EXPECT_EQ(corrupt_keys.load(), 0u);
+        EXPECT_LE(peak_live.load(), kBudgetBytes);
+        EXPECT_EQ(loader.get_stats().jpeg_cache_entries + loader.get_stats().spill_cache_entries, kNumKeys);
+        EXPECT_TRUE(PipelinedImageLoaderCacheTestAccess::verify_lru_invariants(loader));
+    }
+
+    // 2b. Concurrent readers, writers, and release_host_cache(128 KiB):
+    //     zero deadlocks, zero corrupted bytes, strict live RAM cap, exact accounting.
+    //     (Under concurrent re-promotion/spill saturation, put may best-effort skip RAM
+    //     insertion rather than overshooting max_cache_bytes, so cache misses are allowed here.)
+    {
+        std::atomic<bool> stop{false};
+        std::atomic<bool> failed{false};
+        std::atomic<size_t> corrupt_keys{0};
+        std::atomic<size_t> peak_live{0};
         std::atomic<uint32_t> version_seq{2u};
 
+        std::thread probe([&] {
+            while (!stop.load(std::memory_order_relaxed)) {
+                const size_t live = PipelinedImageLoaderCacheTestAccess::live_ram_bytes(loader);
+                size_t prev = peak_live.load(std::memory_order_relaxed);
+                while (live > prev &&
+                       !peak_live.compare_exchange_weak(prev, live, std::memory_order_relaxed)) {
+                }
+            }
+        });
         std::vector<std::thread> workers;
         // Writers overwriting existing keys with monotonically increasing versions.
         for (int w = 0; w < 2; ++w) {
@@ -618,17 +695,14 @@ TEST(NvJpegIoTest, UnlockedSpillConcurrentLookupAndRecoveryRepromotion) {
                 }
             });
         }
-        // Readers looking up keys concurrently with evictions and spills.
+        // Readers looking up keys concurrently with evictions, writes, and spills.
         for (int r = 0; r < 3; ++r) {
             workers.emplace_back([&, r] {
                 size_t iter = 0;
                 while (!stop.load(std::memory_order_relaxed) || iter < 60) {
                     const uint32_t k = static_cast<uint32_t>((iter * 5 + r * 3) % kNumKeys);
                     auto got = PipelinedImageLoaderCacheTestAccess::get(loader, "key_" + std::to_string(k));
-                    if (!got) {
-                        missing_keys.fetch_add(1u, std::memory_order_relaxed);
-                        failed.store(true, std::memory_order_relaxed);
-                    } else if (!verify_tagged_payload(*got, k, kEntryBytes)) {
+                    if (got && !verify_tagged_payload(*got, k, kEntryBytes)) {
                         corrupt_keys.fetch_add(1u, std::memory_order_relaxed);
                         failed.store(true, std::memory_order_relaxed);
                     }
@@ -652,18 +726,24 @@ TEST(NvJpegIoTest, UnlockedSpillConcurrentLookupAndRecoveryRepromotion) {
         stop.store(true, std::memory_order_relaxed);
         for (size_t i = 2; i < workers.size(); ++i)
             workers[i].join();
+        probe.join();
 
-        EXPECT_FALSE(failed.load()) << "missing_keys=" << missing_keys.load()
-                                    << " corrupt_keys=" << corrupt_keys.load();
-        EXPECT_EQ(missing_keys.load(), 0u);
+        EXPECT_FALSE(failed.load()) << "corrupt_keys=" << corrupt_keys.load();
         EXPECT_EQ(corrupt_keys.load(), 0u);
+        EXPECT_LE(peak_live.load(), kBudgetBytes);
 
         const auto stats = loader.get_stats();
         EXPECT_LE(stats.jpeg_cache_bytes, kBudgetBytes);
         EXPECT_EQ(stats.jpeg_cache_bytes, PipelinedImageLoaderCacheTestAccess::cached_bytes_exact(loader));
         EXPECT_EQ(stats.spill_cache_bytes, PipelinedImageLoaderCacheTestAccess::spilled_bytes_exact(loader));
-        EXPECT_EQ(stats.jpeg_cache_entries + stats.spill_cache_entries, kNumKeys);
+        EXPECT_LE(stats.jpeg_cache_entries + stats.spill_cache_entries, kNumKeys);
         EXPECT_TRUE(PipelinedImageLoaderCacheTestAccess::verify_lru_invariants(loader));
+    }
+
+    // Re-populate all keys deterministically before Step 3 in case Step 2b skipped a RAM insert at cap.
+    for (uint32_t k = 0; k < kNumKeys; ++k) {
+        PipelinedImageLoaderCacheTestAccess::put(
+            loader, "key_" + std::to_string(k), make_tagged_payload(k, 1000u, kEntryBytes));
     }
 
     // 3. Re-promotion: release all cached RAM entries to spill, then read one back when RAM & budget allow.
@@ -754,10 +834,24 @@ TEST(NvJpegIoTest, UnlockedSpillConcurrentLookupAndRecoveryRepromotion) {
         EXPECT_EQ(loader.get_stats().jpeg_cache_bytes, 8u * kEntryBytes);
         EXPECT_TRUE(PipelinedImageLoaderCacheTestAccess::spill_path_for(loader, "key_1").has_value());
 
-        // Inserting 16 KiB while cached (128 KiB) + in_flight (128 KiB) == 256 KiB must evict 1 entry
-        // so cached remains 128 KiB instead of growing to 144 KiB.
+        // Inserting 16 KiB while cached (128 KiB) + in_flight (128 KiB) == 256 KiB must evict
+        // and drain to disk FIRST so live RAM (cached + in_flight) NEVER exceeds 256 KiB.
+        std::atomic<bool> stop_probe{false};
+        std::atomic<size_t> peak_live{0};
+        std::thread probe([&] {
+            while (!stop_probe.load(std::memory_order_relaxed)) {
+                const size_t live = PipelinedImageLoaderCacheTestAccess::live_ram_bytes(loader);
+                size_t prev = peak_live.load(std::memory_order_relaxed);
+                while (live > prev &&
+                       !peak_live.compare_exchange_weak(prev, live, std::memory_order_relaxed)) {
+                }
+            }
+        });
         PipelinedImageLoaderCacheTestAccess::put(
             loader, "budget_probe", make_tagged_payload(888u, 1u, kEntryBytes));
+        stop_probe.store(true, std::memory_order_relaxed);
+        probe.join();
+        EXPECT_LE(peak_live.load(), kBudgetBytes);
         EXPECT_EQ(loader.get_stats().jpeg_cache_bytes, 8u * kEntryBytes);
         EXPECT_EQ(PipelinedImageLoaderCacheTestAccess::in_flight_spill_bytes(loader), 128u * 1024u);
 
@@ -776,6 +870,19 @@ TEST(NvJpegIoTest, UnlockedSpillConcurrentLookupAndRecoveryRepromotion) {
             EXPECT_EQ(loader.get_stats().jpeg_cache_bytes, 9u * kEntryBytes);
             EXPECT_FALSE(PipelinedImageLoaderCacheTestAccess::spill_path_for(loader, "key_1").has_value());
         }
+
+        // Full cap (256 KiB) occupied by another thread's in-flight spill: put(16 KiB) must
+        // evict RAM down to 0 and skip RAM insertion so live RAM never exceeds 256 KiB.
+        PipelinedImageLoaderCacheTestAccess::inject_in_flight_spill(
+            loader, "inflight_full", make_tagged_payload(777u, 1u, kBudgetBytes));
+        ASSERT_EQ(PipelinedImageLoaderCacheTestAccess::in_flight_spill_bytes(loader), kBudgetBytes);
+        PipelinedImageLoaderCacheTestAccess::put(
+            loader, "full_cap_probe", make_tagged_payload(778u, 1u, kEntryBytes));
+        EXPECT_EQ(loader.get_stats().jpeg_cache_bytes, 0u);
+        EXPECT_EQ(PipelinedImageLoaderCacheTestAccess::live_ram_bytes(loader), kBudgetBytes);
+        EXPECT_EQ(PipelinedImageLoaderCacheTestAccess::get(loader, "full_cap_probe"), nullptr);
+
+        PipelinedImageLoaderCacheTestAccess::clear_in_flight_spill(loader, "inflight_full");
         EXPECT_TRUE(PipelinedImageLoaderCacheTestAccess::verify_lru_invariants(loader));
     }
 }
