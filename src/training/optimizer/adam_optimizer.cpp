@@ -519,6 +519,8 @@ namespace geosun::splat::training {
             }
             if (type == ParamType::Sh0) {
                 e.apply_gut_dc_reg = 1;
+                e.sh0_oob_block = prepare_sh0_oob_block(
+                    state, param_size, gut_cfg.dc_weight, gut_cfg.dc_max_rgb, batch_stream);
             }
             if (type == ParamType::Opacity) {
                 e.apply_gut_opacity_reg = 1;
@@ -677,6 +679,7 @@ namespace geosun::splat::training {
         const ParamType contiguous[] = {
             ParamType::Means, ParamType::Sh0, ParamType::Scaling,
             ParamType::Rotation, ParamType::Opacity};
+        bool flushed_sh0 = false;
 
         for (const auto type : contiguous) {
             auto& param_live = get_param(type);
@@ -742,6 +745,9 @@ namespace geosun::splat::training {
             state.exp_avg.set_stream(batch_stream);
             state.joint_bounds.set_stream(batch_stream);
             state.lazy_step.set_stream(batch_stream);
+            if (type == ParamType::Sh0) {
+                flushed_sh0 = true;
+            }
         }
         if (n_entries > 0) {
             if (need_mean_step_far && mean_step_far_mask_storage_.is_valid()) {
@@ -761,6 +767,9 @@ namespace geosun::splat::training {
                 mean_step_median_extent_, mean_step_far_mask_, mean_step_far_mask_n_,
                 nullptr, 0, 0.0f, 0.0f,
                 {}, /*flush_only=*/true);
+            if (flushed_sh0) {
+                mark_sh0_oob_dirty();
+            }
         }
         if (splat_data_.has_spherical_beta()) {
             const auto sb_name = param_name(ParamType::SbParams);
@@ -854,9 +863,13 @@ namespace geosun::splat::training {
             alloc_quantized_state(type, state, param, alloc_cap, alloc_cap);
             state.exp_avg.set_name("adam." + name + ".exp_avg");
             state.grad = {};
+            state.sh0_oob_block = {};
             state.capacity = alloc_cap;
             state.size = param_size;
             state.step_count = 0;
+            if (type == ParamType::Sh0) {
+                last_dc_max_rgb_ = 0.0f;
+            }
             LOG_DEBUG("allocate_gradients({}): cap={}", name, state.capacity);
         }
         LOG_DEBUG("Allocated gradients for {} parameter groups", states_.size());
@@ -1025,6 +1038,10 @@ namespace geosun::splat::training {
         state.capacity = prim_capacity;
         state.size = param_size;
         state.step_count = 0;
+        if (type == ParamType::Sh0) {
+            state.sh0_oob_block = {};
+            last_dc_max_rgb_ = 0.0f;
+        }
         LOG_DEBUG("Initialized optimizer state for {}: size={}, capacity={}", name, param_size, state.capacity);
     }
 
@@ -1179,6 +1196,9 @@ namespace geosun::splat::training {
                 state.lazy_step.fill_(static_cast<float>(state.step_count), execution_stream);
                 state.lazy_step.set_stream(execution_stream);
             }
+            if (type == ParamType::Sh0) {
+                mark_sh0_oob_dirty();
+            }
             return;
         }
 
@@ -1252,6 +1272,8 @@ namespace geosun::splat::training {
         entry.bias_correction2_sqrt_rcp = static_cast<float>(bias_correction2_sqrt_rcp);
         entry.zero_grad = 0;
         entry.apply_gut_dc_reg = 1;
+        entry.sh0_oob_block = prepare_sh0_oob_block(
+            state, param_size, gut_sh0_dc_weight_, gut_sh0_dc_max_rgb_, execution_stream);
         entry.grad_stride = color_stride;
         entry.grad_scale = 0.28209479177387814f; // SH_C0
         entry.grad_index_map = gid_to_vis;
@@ -1445,6 +1467,9 @@ namespace geosun::splat::training {
         }
         state.exp_avg.set_stream(stream);
         LFS_CUDA_CHECK(cudaFreeAsync(d_indices, stream));
+        if (type == ParamType::Sh0) {
+            mark_sh0_oob_dirty();
+        }
     }
 
     void AdamOptimizer::reset_state_at_indices(ParamType type, const geosun::splat::core::Tensor& indices) {
@@ -1583,6 +1608,9 @@ namespace geosun::splat::training {
             }
             state.size = new_size;
             state.capacity = state.exp_avg.capacity();
+            if (type == ParamType::Sh0) {
+                mark_sh0_oob_dirty();
+            }
             return;
         }
 
@@ -1691,6 +1719,9 @@ namespace geosun::splat::training {
                 }
                 state.exp_avg.set_stream(stream);
                 state.joint_bounds.set_stream(stream);
+            }
+            if (type == ParamType::Sh0) {
+                mark_sh0_oob_dirty();
             }
             return;
         }
@@ -1886,6 +1917,9 @@ namespace geosun::splat::training {
                     stream);
             }
             state.exp_avg.set_stream(stream);
+            if (type == ParamType::Sh0) {
+                mark_sh0_oob_dirty();
+            }
             return;
         }
     }
@@ -2168,6 +2202,7 @@ namespace geosun::splat::training {
         config_ = std::move(loaded_config);
         states_ = std::move(loaded_states);
         has_lazy_pending_ = false;
+        last_dc_max_rgb_ = 0.0f;
 
         // Gradient buffers are transient and allocated lazily by get_grad().
         const auto milliseconds = [](const auto begin, const auto end) {
@@ -2188,6 +2223,10 @@ namespace geosun::splat::training {
         config_ = std::move(loaded.config_);
         states_ = std::move(loaded.states_);
         has_lazy_pending_ = loaded.has_lazy_pending_;
+        last_dc_max_rgb_ = 0.0f;
+        if (auto it = states_.find(param_name(ParamType::Sh0)); it != states_.end()) {
+            it->second.sh0_oob_block = {};
+        }
     }
 
     void AdamOptimizer::reserve_capacity(const size_t capacity) {
@@ -2240,6 +2279,76 @@ namespace geosun::splat::training {
         if (state->lazy_step.is_valid())
             state->lazy_step.zero_();
         state->step_count = 0;
+        if (type == ParamType::Sh0) {
+            mark_sh0_oob_dirty();
+        }
+    }
+
+    void AdamOptimizer::mark_sh0_oob_dirty() {
+        last_dc_max_rgb_ = 0.0f;
+        const auto it = states_.find(param_name(ParamType::Sh0));
+        if (it == states_.end()) {
+            return;
+        }
+        auto& buf = it->second.sh0_oob_block;
+        if (!buf.is_valid() || buf.numel() == 0) {
+            return;
+        }
+        const cudaStream_t stream = geosun::splat::core::getCurrentCUDAStream();
+        buf.sync_to_stream(stream);
+        LFS_CUDA_CHECK(cudaMemsetAsync(buf.ptr<uint8_t>(), 1, buf.numel(), stream));
+        buf.set_stream(stream);
+    }
+
+    uint8_t* AdamOptimizer::prepare_sh0_oob_block(AdamParamState& state,
+                                                  const size_t n_prims,
+                                                  const float dc_weight,
+                                                  const float dc_max_rgb,
+                                                  const cudaStream_t stream) {
+        if (dc_weight <= 0.0f) {
+            last_dc_max_rgb_ = 0.0f;
+            return nullptr;
+        }
+        const size_t nb = joint_adam::n_bounds_for_prims(n_prims);
+        if (nb == 0) {
+            return nullptr;
+        }
+        const size_t nb_cap = joint_adam::n_bounds_for_prims(std::max(n_prims, state.capacity));
+        const float eff_max = std::max(dc_max_rgb, 1.0f);
+        const bool need_full_dirty = (last_dc_max_rgb_ <= 0.0f) || (eff_max < last_dc_max_rgb_);
+        auto& buf = state.sh0_oob_block;
+        if (!buf.is_valid() || buf.ndim() != 1 ||
+            buf.dtype() != geosun::splat::core::DataType::UInt8 ||
+            buf.capacity() < nb) {
+            buf = (nb_cap > nb && nb_cap > 0)
+                      ? geosun::splat::core::Tensor::zeros_direct(
+                            {nb}, nb_cap, get_param(ParamType::Sh0).device(),
+                            geosun::splat::core::DataType::UInt8)
+                      : geosun::splat::core::Tensor::zeros(
+                            {nb}, get_param(ParamType::Sh0).device(),
+                            geosun::splat::core::DataType::UInt8);
+            buf.sync_to_stream(stream);
+            LFS_CUDA_CHECK(cudaMemsetAsync(buf.ptr<uint8_t>(), 1, nb, stream));
+            buf.set_stream(stream);
+        } else {
+            const size_t cur = buf.shape()[0];
+            buf.sync_to_stream(stream);
+            if (cur < nb) {
+                buf.append_zeros(nb - cur);
+                buf.sync_to_stream(stream);
+                if (!need_full_dirty) {
+                    LFS_CUDA_CHECK(cudaMemsetAsync(buf.ptr<uint8_t>() + cur, 1, nb - cur, stream));
+                }
+            } else if (cur > nb) {
+                buf.truncate_rows(nb);
+            }
+            if (need_full_dirty) {
+                LFS_CUDA_CHECK(cudaMemsetAsync(buf.ptr<uint8_t>(), 1, nb, stream));
+            }
+            buf.set_stream(stream);
+        }
+        last_dc_max_rgb_ = eff_max;
+        return buf.ptr<uint8_t>();
     }
 
 } // namespace geosun::splat::training

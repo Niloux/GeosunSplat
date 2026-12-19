@@ -355,6 +355,7 @@ namespace geosun::splat::training::morton {
 
         if (optimizer != nullptr) {
             permute_optimizer(*optimizer, result.permutation, perm32, stream, scratch, bounds);
+            optimizer->mark_sh0_oob_dirty();
         }
         if (extra_rows) {
             extra_rows([&](Tensor& rows) { permute_row_tensor(rows, perm32, scratch, stream); });

@@ -118,6 +118,9 @@ namespace fast_lfs::optimizer {
             if (host_entries[i].lazy_step != nullptr) {
                 LFS_VALIDATE_CUDA_DEVICE_POINTER(host_entries[i].lazy_step, "lazy_step");
             }
+            if (host_entries[i].sh0_oob_block != nullptr) {
+                LFS_VALIDATE_CUDA_DEVICE_POINTER(host_entries[i].sh0_oob_block, "sh0_oob_block");
+            }
             if (host_entries[i].n_prims <= 0 || host_entries[i].n_attr <= 0 || host_entries[i].n_attr > 4) {
                 throw std::runtime_error("adam_step_joint_contiguous_batched: n_prims/n_attr (n_attr must be 1..4)");
             }

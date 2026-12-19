@@ -20,14 +20,6 @@ namespace fast_lfs::optimizer {
         constexpr float kSbMinRawRgb = -0.75f;
         constexpr float kSbMaxRawRgb = 1.25f;
 
-        __device__ __forceinline__ float sb_comp_lr_mult(const int comp) {
-            if (comp < 3)
-                return 1.0f; // raw rgb
-            if (comp < 5)
-                return 5.0f; // theta, phi (radians)
-            return 2.0f;     // beta (sharpness)
-        }
-
         __device__ __forceinline__ float sb_softplus(const float x) {
             const float z = x * kSbSoftplusBeta;
             if (z > 20.0f) {
@@ -48,7 +40,7 @@ namespace fast_lfs::optimizer {
         }
 
         template <int BITS, int MAX_LOBES>
-        __global__ void adam_step_sb_joint_from_color_cu(
+        __global__ void __launch_bounds__(256, 2) adam_step_sb_joint_from_color_cu(
             float* __restrict__ sb_params,
             std::uint8_t* __restrict__ packed,
             float* __restrict__ bounds,
@@ -90,7 +82,9 @@ namespace fast_lfs::optimizer {
             }
             const int prim = bidx * kBS + static_cast<int>(threadIdx.x);
             const bool in_range = prim < n_prims;
-            const int n_attr = sb_lobes * kSbParamsPerLobe;
+            const int n_attr = (MAX_LOBES == 2 && sb_lobes == 2)
+                                   ? (2 * kSbParamsPerLobe)
+                                   : (sb_lobes * kSbParamsPerLobe);
             const bool has_bp = (in_range && blend_peak != nullptr && blend_peak[prim] > 0.0f);
             auto resolve_vid = [&]() -> std::int32_t {
                 if (!in_range)
@@ -150,89 +144,107 @@ namespace fast_lfs::optimizer {
 
             float g_sb[kMaxAttr];
             float us_s[kMaxAttr];
-            if (in_range) {
-                for (int k = 0; k < n_attr; ++k) {
-                    g_sb[k] = 0.0f;
-                }
-                if (!flush_only && vid >= 0 && v_colors != nullptr && dirs != nullptr) {
-                    const float* const vc = v_colors + static_cast<int64_t>(vid) * color_stride;
-                    const float vr = vc[0];
-                    const float vg = vc[1];
-                    const float vb = vc[2];
-                    if (vr != 0.0f || vg != 0.0f || vb != 0.0f) {
-                        const float dx = dirs[static_cast<int64_t>(vid) * 3 + 0];
-                        const float dy = dirs[static_cast<int64_t>(vid) * 3 + 1];
-                        const float dz = dirs[static_cast<int64_t>(vid) * 3 + 2];
-                        const float dir_sq = dx * dx + dy * dy + dz * dz;
-                        if (dir_sq > 1e-12f) {
-                            const float inv_len = rsqrtf(dir_sq);
-                            const float vx = dx * inv_len;
-                            const float vy = dy * inv_len;
-                            const float vz = dz * inv_len;
+#pragma unroll
+            for (int k = 0; k < kMaxAttr; ++k) {
+                g_sb[k] = 0.0f;
+            }
 
-                            const float* const row = sb_params + static_cast<int64_t>(prim) * n_attr;
-                            float g_vx = 0.0f;
-                            float g_vy = 0.0f;
-                            float g_vz = 0.0f;
+            if (in_range && !flush_only && vid >= 0 && v_colors != nullptr && dirs != nullptr) {
+                const float* const vc = v_colors + static_cast<int64_t>(vid) * color_stride;
+                const float vr = vc[0];
+                const float vg = vc[1];
+                const float vb = vc[2];
+                if (vr != 0.0f || vg != 0.0f || vb != 0.0f) {
+                    const float dx = dirs[static_cast<int64_t>(vid) * 3 + 0];
+                    const float dy = dirs[static_cast<int64_t>(vid) * 3 + 1];
+                    const float dz = dirs[static_cast<int64_t>(vid) * 3 + 2];
+                    const float dir_sq = dx * dx + dy * dy + dz * dz;
+                    if (dir_sq > 1e-12f) {
+                        const float inv_len = rsqrtf(dir_sq);
+                        const float vx = dx * inv_len;
+                        const float vy = dy * inv_len;
+                        const float vz = dz * inv_len;
 
-                            for (int l = 0; l < sb_lobes; ++l) {
-                                const int off = l * kSbParamsPerLobe;
-                                const float r_raw = row[off + 0];
-                                const float g_raw = row[off + 1];
-                                const float b_raw = row[off + 2];
-                                const float theta = row[off + 3];
-                                const float phi = row[off + 4];
-                                const float beta_raw = row[off + 5];
+                        const float* const row = sb_params + static_cast<int64_t>(prim) * n_attr;
+                        float g_vx = 0.0f;
+                        float g_vy = 0.0f;
+                        float g_vz = 0.0f;
 
-                                float sin_t = 0.0f, cos_t = 0.0f, sin_p = 0.0f, cos_p = 0.0f;
-                                sincosf(theta, &sin_t, &cos_t);
-                                sincosf(phi, &sin_p, &cos_p);
+                        const auto eval_lobe = [&](const int l, const int off) {
+                            const float r_raw = row[off + 0];
+                            const float g_raw = row[off + 1];
+                            const float b_raw = row[off + 2];
+                            const float theta = row[off + 3];
+                            const float phi = row[off + 4];
+                            const float beta_raw = row[off + 5];
 
-                                const float ax = sin_t * cos_p;
-                                const float ay = sin_t * sin_p;
-                                const float az = cos_t;
-                                const float cos_sim = vx * ax + vy * ay + vz * az;
-                                if (cos_sim <= 1e-7f) {
-                                    continue;
-                                }
+                            float sin_t = 0.0f, cos_t = 0.0f, sin_p = 0.0f, cos_p = 0.0f;
+                            sincosf(theta, &sin_t, &cos_t);
+                            sincosf(phi, &sin_p, &cos_p);
 
-                                const float beta_clamped = fminf(fmaxf(beta_raw, -4.0f), 4.0f);
-                                const float exponent = 4.0f * expf(beta_clamped);
-                                const float w = powf(cos_sim, exponent);
-
-                                const float ar = sb_softplus(r_raw);
-                                const float ag = sb_softplus(g_raw);
-                                const float ab = sb_softplus(b_raw);
-
-                                g_sb[off + 0] += vr * w * sb_softplus_deriv(r_raw);
-                                g_sb[off + 1] += vg * w * sb_softplus_deriv(g_raw);
-                                g_sb[off + 2] += vb * w * sb_softplus_deriv(b_raw);
-
-                                const float dot_c = vr * ar + vg * ag + vb * ab;
-                                const float d_safe = (exponent < 1.0f) ? fmaxf(cos_sim, 1e-3f) : cos_sim;
-                                const float v_cos = dot_c * exponent * powf(d_safe, exponent - 1.0f);
-
-                                if (beta_raw >= -4.0f && beta_raw <= 4.0f) {
-                                    g_sb[off + 5] += dot_c * w * exponent * logf(fmaxf(cos_sim, 1e-7f));
-                                }
-
-                                const float d_theta = vx * (cos_t * cos_p) + vy * (cos_t * sin_p) - vz * sin_t;
-                                const float d_phi = vx * (-sin_t * sin_p) + vy * (sin_t * cos_p);
-
-                                g_sb[off + 3] += v_cos * d_theta;
-                                g_sb[off + 4] += v_cos * d_phi;
-
-                                g_vx += v_cos * ax;
-                                g_vy += v_cos * ay;
-                                g_vz += v_cos * az;
+                            const float ax = sin_t * cos_p;
+                            const float ay = sin_t * sin_p;
+                            const float az = cos_t;
+                            const float cos_sim = vx * ax + vy * ay + vz * az;
+                            if (cos_sim <= 1e-7f) {
+                                return;
                             }
 
-                            if (v_means != nullptr) {
-                                const float dot_vv = g_vx * vx + g_vy * vy + g_vz * vz;
-                                v_means[static_cast<int64_t>(prim) * 3 + 0] += (g_vx - dot_vv * vx) * inv_len;
-                                v_means[static_cast<int64_t>(prim) * 3 + 1] += (g_vy - dot_vv * vy) * inv_len;
-                                v_means[static_cast<int64_t>(prim) * 3 + 2] += (g_vz - dot_vv * vz) * inv_len;
+                            const float beta_clamped = fminf(fmaxf(beta_raw, -4.0f), 4.0f);
+                            const float exponent = 4.0f * expf(beta_clamped);
+                            const float w = powf(cos_sim, exponent);
+
+                            const float ar = sb_softplus(r_raw);
+                            const float ag = sb_softplus(g_raw);
+                            const float ab = sb_softplus(b_raw);
+
+                            g_sb[off + 0] += vr * w * sb_softplus_deriv(r_raw);
+                            g_sb[off + 1] += vg * w * sb_softplus_deriv(g_raw);
+                            g_sb[off + 2] += vb * w * sb_softplus_deriv(b_raw);
+
+                            const float dot_c = vr * ar + vg * ag + vb * ab;
+                            const float cos_pow_m1 = (exponent < 1.0f)
+                                                         ? powf(fmaxf(cos_sim, 1e-3f), exponent - 1.0f)
+                                                         : (w / cos_sim);
+                            const float v_cos = dot_c * exponent * cos_pow_m1;
+
+                            if (beta_raw >= -4.0f && beta_raw <= 4.0f) {
+                                g_sb[off + 5] += dot_c * w * exponent * logf(fmaxf(cos_sim, 1e-7f));
                             }
+
+                            const float d_theta = vx * (cos_t * cos_p) + vy * (cos_t * sin_p) - vz * sin_t;
+                            const float d_phi = vx * (-sin_t * sin_p) + vy * (sin_t * cos_p);
+
+                            g_sb[off + 3] += v_cos * d_theta;
+                            g_sb[off + 4] += v_cos * d_phi;
+
+                            g_vx += v_cos * ax;
+                            g_vy += v_cos * ay;
+                            g_vz += v_cos * az;
+                            (void)l;
+                        };
+
+                        if constexpr (MAX_LOBES == 2) {
+                            if (sb_lobes == 2) {
+                                eval_lobe(0, 0);
+                                eval_lobe(1, kSbParamsPerLobe);
+                            } else {
+                                eval_lobe(0, 0);
+                            }
+                        } else {
+#pragma unroll
+                            for (int l = 0; l < MAX_LOBES; ++l) {
+                                if (l < sb_lobes) {
+                                    eval_lobe(l, l * kSbParamsPerLobe);
+                                }
+                            }
+                        }
+
+                        if (v_means != nullptr) {
+                            const float dot_vv = g_vx * vx + g_vy * vy + g_vz * vz;
+                            v_means[static_cast<int64_t>(prim) * 3 + 0] += (g_vx - dot_vv * vx) * inv_len;
+                            v_means[static_cast<int64_t>(prim) * 3 + 1] += (g_vy - dot_vv * vy) * inv_len;
+                            v_means[static_cast<int64_t>(prim) * 3 + 2] += (g_vz - dot_vv * vz) * inv_len;
                         }
                     }
                 }
@@ -262,13 +274,11 @@ namespace fast_lfs::optimizer {
             if (in_range) {
                 const bool visible = (blend_peak == nullptr || has_bp);
                 const int64_t base_cell = static_cast<int64_t>(prim) * n_attr;
-                float lobe_orig_rgb[3] = {0.0f, 0.0f, 0.0f};
-                float lobe_rgb[3] = {0.0f, 0.0f, 0.0f};
-                for (int i = 0; i < n_attr; ++i) {
-                    const int64_t cell = base_cell + i;
-                    const int comp = i % kSbParamsPerLobe;
-                    const float comp_step_size = step_size * sb_comp_lr_mult(comp);
-                    float2 mv = C::decode_g1g2(packed, cell, old_mm);
+
+                const auto step_comp = [&](const int idx, const float lr_mult,
+                                           float& out_catchup, float& out_step) {
+                    const float comp_step_size = step_size * lr_mult;
+                    float2 mv = C::decode_g1g2(packed, base_cell + idx, old_mm);
                     float m = mv.x;
                     float v = mv.y;
 
@@ -284,7 +294,7 @@ namespace fast_lfs::optimizer {
 
                     float step_delta = 0.0f;
                     if (!flush_only && apply_step) {
-                        const float grad = g_sb[i];
+                        const float grad = g_sb[idx];
                         m = beta1 * m + beta1_comp * grad;
                         v = beta2 * v + beta2_comp * grad * grad;
                         if (m != 0.0f) {
@@ -293,56 +303,92 @@ namespace fast_lfs::optimizer {
                         }
                     }
 
-                    if (comp == 3 || comp == 4) {
-                        const float total_delta = catchup_delta + step_delta;
-                        if (total_delta != 0.0f) {
-                            sb_params[cell] -= total_delta;
-                        }
-                    } else if (comp < 3) {
-                        const float orig_pval = sb_params[cell];
-                        lobe_orig_rgb[comp] = orig_pval;
-                        lobe_rgb[comp] = orig_pval - catchup_delta - step_delta;
-                        if (comp == 2) {
-                            if (!flush_only && visible && (color_decay > 0.0f || chroma_decay > 0.0f)) {
-                                float dev[3] = {0.0f, 0.0f, 0.0f};
-                                if (chroma_decay > 0.0f) {
-                                    const float a0 = sb_softplus(lobe_rgb[0]);
-                                    const float a1 = sb_softplus(lobe_rgb[1]);
-                                    const float a2 = sb_softplus(lobe_rgb[2]);
-                                    dev[0] = (2.0f * a0 - a1 - a2) * (1.0f / 3.0f);
-                                    dev[1] = (2.0f * a1 - a0 - a2) * (1.0f / 3.0f);
-                                    dev[2] = (2.0f * a2 - a0 - a1) * (1.0f / 3.0f);
-                                }
-                                const float lobe_beta = fminf(fmaxf(sb_params[cell + 3], min_beta), max_beta);
-                                const float pos_beta = fmaxf(lobe_beta, 0.0f);
-                                const float eff_color_decay = color_decay * expf(-pos_beta);
-                                const float eff_chroma_decay = chroma_decay;
-                                for (int c = 0; c < 3; ++c) {
-                                    lobe_rgb[c] -= (eff_color_decay + eff_chroma_decay * dev[c]) * sb_softplus_deriv(lobe_rgb[c]);
-                                }
-                            }
-                            for (int c = 0; c < 3; ++c) {
-                                const float clamped = fminf(fmaxf(lobe_rgb[c], kSbMinRawRgb), kSbMaxRawRgb);
-                                if (clamped != lobe_orig_rgb[c]) {
-                                    sb_params[cell - 2 + c] = clamped;
-                                }
-                            }
-                        }
-                    } else { // comp == 5 (beta)
-                        const float orig_pval = sb_params[cell];
-                        const float pval = orig_pval - catchup_delta - step_delta;
-                        const float clamped = fminf(fmaxf(pval, min_beta), max_beta);
-                        if (clamped != orig_pval) {
-                            sb_params[cell] = clamped;
-                        }
-                    }
                     const float2 prim_us = C::g1g2_to_us(m, v);
-                    g_sb[i] = prim_us.x; // reuse g_sb buffer for encoded u values
-                    us_s[i] = prim_us.y;
+                    g_sb[idx] = prim_us.x; // reuse g_sb buffer for encoded u values
+                    us_s[idx] = prim_us.y;
                     local_u_min = fminf(local_u_min, prim_us.x);
                     local_u_max = fmaxf(local_u_max, prim_us.x);
                     local_s_min = fminf(local_s_min, prim_us.y);
                     local_s_max = fmaxf(local_s_max, prim_us.y);
+
+                    out_catchup = catchup_delta;
+                    out_step = step_delta;
+                };
+
+                const auto step_lobe = [&](const int off) {
+                    float cd0 = 0.0f, sd0 = 0.0f;
+                    float cd1 = 0.0f, sd1 = 0.0f;
+                    float cd2 = 0.0f, sd2 = 0.0f;
+                    step_comp(off + 0, 1.0f, cd0, sd0);
+                    step_comp(off + 1, 1.0f, cd1, sd1);
+                    step_comp(off + 2, 1.0f, cd2, sd2);
+
+                    const float orig_r = sb_params[base_cell + off + 0];
+                    const float orig_g = sb_params[base_cell + off + 1];
+                    const float orig_b = sb_params[base_cell + off + 2];
+                    float rgb_r = orig_r - cd0 - sd0;
+                    float rgb_g = orig_g - cd1 - sd1;
+                    float rgb_b = orig_b - cd2 - sd2;
+                    if (!flush_only && visible && (color_decay > 0.0f || chroma_decay > 0.0f)) {
+                        float dev_r = 0.0f, dev_g = 0.0f, dev_b = 0.0f;
+                        if (chroma_decay > 0.0f) {
+                            const float a0 = sb_softplus(rgb_r);
+                            const float a1 = sb_softplus(rgb_g);
+                            const float a2 = sb_softplus(rgb_b);
+                            dev_r = (2.0f * a0 - a1 - a2) * (1.0f / 3.0f);
+                            dev_g = (2.0f * a1 - a0 - a2) * (1.0f / 3.0f);
+                            dev_b = (2.0f * a2 - a0 - a1) * (1.0f / 3.0f);
+                        }
+                        const float lobe_beta = fminf(fmaxf(sb_params[base_cell + off + 5], min_beta), max_beta);
+                        const float pos_beta = fmaxf(lobe_beta, 0.0f);
+                        const float eff_color_decay = color_decay * expf(-pos_beta);
+                        rgb_r -= (eff_color_decay + chroma_decay * dev_r) * sb_softplus_deriv(rgb_r);
+                        rgb_g -= (eff_color_decay + chroma_decay * dev_g) * sb_softplus_deriv(rgb_g);
+                        rgb_b -= (eff_color_decay + chroma_decay * dev_b) * sb_softplus_deriv(rgb_b);
+                    }
+                    const float clamped_r = fminf(fmaxf(rgb_r, kSbMinRawRgb), kSbMaxRawRgb);
+                    const float clamped_g = fminf(fmaxf(rgb_g, kSbMinRawRgb), kSbMaxRawRgb);
+                    const float clamped_b = fminf(fmaxf(rgb_b, kSbMinRawRgb), kSbMaxRawRgb);
+                    if (clamped_r != orig_r)
+                        sb_params[base_cell + off + 0] = clamped_r;
+                    if (clamped_g != orig_g)
+                        sb_params[base_cell + off + 1] = clamped_g;
+                    if (clamped_b != orig_b)
+                        sb_params[base_cell + off + 2] = clamped_b;
+
+                    float cd3 = 0.0f, sd3 = 0.0f;
+                    float cd4 = 0.0f, sd4 = 0.0f;
+                    step_comp(off + 3, 5.0f, cd3, sd3);
+                    step_comp(off + 4, 5.0f, cd4, sd4);
+                    const float td3 = cd3 + sd3;
+                    const float td4 = cd4 + sd4;
+                    if (td3 != 0.0f)
+                        sb_params[base_cell + off + 3] -= td3;
+                    if (td4 != 0.0f)
+                        sb_params[base_cell + off + 4] -= td4;
+
+                    float cd5 = 0.0f, sd5 = 0.0f;
+                    step_comp(off + 5, 2.0f, cd5, sd5);
+                    const float orig_beta = sb_params[base_cell + off + 5];
+                    const float clamped_beta = fminf(fmaxf(orig_beta - cd5 - sd5, min_beta), max_beta);
+                    if (clamped_beta != orig_beta)
+                        sb_params[base_cell + off + 5] = clamped_beta;
+                };
+
+                if constexpr (MAX_LOBES == 2) {
+                    if (sb_lobes == 2) {
+                        step_lobe(0);
+                        step_lobe(kSbParamsPerLobe);
+                    } else {
+                        step_lobe(0);
+                    }
+                } else {
+#pragma unroll
+                    for (int l = 0; l < MAX_LOBES; ++l) {
+                        if (l < sb_lobes) {
+                            step_lobe(l * kSbParamsPerLobe);
+                        }
+                    }
                 }
             }
 
@@ -376,9 +422,28 @@ namespace fast_lfs::optimizer {
 
             if (in_range) {
                 const int64_t base_cell = static_cast<int64_t>(prim) * n_attr;
-                for (int i = 0; i < n_attr; ++i) {
-                    C::encode_us_sr(packed, base_cell + i,
-                                    g_sb[i], us_s[i], new_mm.x, new_mm.z, inv_u, inv_s, sr_seed);
+                if constexpr (MAX_LOBES == 2) {
+                    if (sb_lobes == 2) {
+#pragma unroll
+                        for (int i = 0; i < 2 * kSbParamsPerLobe; ++i) {
+                            C::encode_us_sr(packed, base_cell + i,
+                                            g_sb[i], us_s[i], new_mm.x, new_mm.z, inv_u, inv_s, sr_seed);
+                        }
+                    } else {
+#pragma unroll
+                        for (int i = 0; i < kSbParamsPerLobe; ++i) {
+                            C::encode_us_sr(packed, base_cell + i,
+                                            g_sb[i], us_s[i], new_mm.x, new_mm.z, inv_u, inv_s, sr_seed);
+                        }
+                    }
+                } else {
+#pragma unroll
+                    for (int i = 0; i < kMaxAttr; ++i) {
+                        if (i < n_attr) {
+                            C::encode_us_sr(packed, base_cell + i,
+                                            g_sb[i], us_s[i], new_mm.x, new_mm.z, inv_u, inv_s, sr_seed);
+                        }
+                    }
                 }
             }
         }

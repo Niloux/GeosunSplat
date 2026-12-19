@@ -8,6 +8,7 @@
 #include "core/splat_data.hpp"
 #include "core/tensor.hpp"
 #include "training/joint_adam_codec.hpp"
+#include "training/morton_reorder.hpp"
 #include "training/optimizer/adam_optimizer.hpp"
 #include "training/optimizer/cuda/include/adam_api.h"
 #include "training/rasterization/gsplat/Common.h"
@@ -25,6 +26,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <vector>
 
@@ -1167,6 +1169,318 @@ namespace {
         EXPECT_TRUE(std::isfinite(got_loss));
         EXPECT_GT(got_loss, 0.0f);
         EXPECT_LE(std::fabs(got_loss - ref_loss), 1e-5f);
+    }
+
+    TEST(Phase1PerfTest, Sh0OobDirtyBitsetSkipsInBoundsAndInvalidatesOnExternalMutation) {
+        if (!has_cuda_device()) {
+            GTEST_SKIP() << "CUDA device required";
+        }
+        using namespace geosun::splat::core;
+        using namespace geosun::splat::training;
+
+        constexpr size_t kN = 512; // 2 blocks of 256
+        constexpr float kDcWeight = 1.0f;
+        constexpr float kSh0C0 = 0.28209479177387814f;
+        constexpr float kLr = 0.05f;
+        constexpr float kBeta1 = 0.9f;
+        constexpr float kBeta2 = 0.999f;
+        constexpr float kEps = 1e-15f;
+
+        auto make_splats = [&](const float oob_val, const float in_bounds_val) {
+            std::vector<float> h_means(kN * 3, 0.0f);
+            std::vector<float> h_sh0(kN * 3, in_bounds_val);
+            for (size_t i = 0; i < kN; ++i) {
+                h_means[i * 3 + 0] = static_cast<float>(i % 16) * 0.2f;
+                h_means[i * 3 + 1] = static_cast<float>((i / 16) % 16) * 0.2f;
+                h_means[i * 3 + 2] = static_cast<float>(i / 256) * 2.0f;
+            }
+            // Place 1 OOB row in Block 1 only (row 300)
+            h_sh0[300 * 3 + 0] = oob_val;
+            SplatData s(
+                0,
+                Tensor::from_vector(h_means, {kN, 3}, Device::CUDA),
+                Tensor::from_vector(h_sh0, {kN, 1, 3}, Device::CUDA),
+                Tensor::empty({kN, 0, 3}, Device::CUDA),
+                Tensor::full({kN, 3}, -2.0f, Device::CUDA),
+                Tensor::zeros({kN, 4}, Device::CUDA),
+                Tensor::zeros({kN, 1}, Device::CUDA),
+                1.0f);
+            s.rotation_raw().slice(1, 0, 1).fill_(1.0f);
+            return s;
+        };
+
+        auto make_config = [&]() {
+            AdamConfig cfg;
+            cfg.beta1 = kBeta1;
+            cfg.beta2 = kBeta2;
+            cfg.eps = kEps;
+            cfg.param_lrs["sh0"] = kLr;
+            cfg.param_lrs["means"] = 0.0;
+            cfg.param_lrs["scaling"] = 0.0;
+            cfg.param_lrs["rotation"] = 0.0;
+            cfg.param_lrs["opacity"] = 0.0;
+            return cfg;
+        };
+
+        auto read_u8 = [](const Tensor& t) {
+            const auto c = t.cpu().contiguous();
+            return std::vector<uint8_t>(c.ptr<uint8_t>(), c.ptr<uint8_t>() + c.numel());
+        };
+        auto read_i32 = [](const Tensor& t) {
+            return t.cpu().contiguous().to_vector_int();
+        };
+        auto expect_bitwise_eq = [](const Tensor& a, const Tensor& b, const char* msg) {
+            const auto av = a.cpu().contiguous().to_vector();
+            const auto bv = b.cpu().contiguous().to_vector();
+            ASSERT_EQ(av.size(), bv.size()) << msg;
+            for (size_t i = 0; i < av.size(); ++i) {
+                uint32_t ab = 0, bb = 0;
+                std::memcpy(&ab, &av[i], sizeof(ab));
+                std::memcpy(&bb, &bv[i], sizeof(bb));
+                EXPECT_EQ(ab, bb) << msg << " at idx " << i << " (" << av[i] << " vs " << bv[i] << ")";
+            }
+        };
+
+        auto run_full_scan_fused_step = [&](SplatData& ref_s, AdamOptimizer& ref_opt,
+                                            const Tensor& v_colors, const Tensor& bp,
+                                            const float dc_max_rgb) {
+            auto* st = ref_opt.get_state_mutable(ParamType::Sh0);
+            ASSERT_NE(st, nullptr);
+            ensure_lazy_step_capacity(st->lazy_step, ref_s.size(), st->capacity, Device::CUDA,
+                                      static_cast<int32_t>(st->step_count), false);
+            st->step_count++;
+            fast_lfs::optimizer::JointContiguousBatchEntry ent{};
+            ent.param = ref_s.sh0().ptr<float>();
+            ent.packed = st->exp_avg.ptr<uint8_t>();
+            ent.bounds = st->joint_bounds.ptr<float>();
+            ent.grad = const_cast<float*>(v_colors.ptr<float>());
+            ent.n_prims = static_cast<int>(st->size);
+            ent.n_attr = 3;
+            ent.lr = kLr;
+            ent.bias_correction1_rcp = static_cast<float>(1.0 / (1.0 - std::pow(kBeta1, st->step_count)));
+            ent.bias_correction2_sqrt_rcp = static_cast<float>(1.0 / std::sqrt(1.0 - std::pow(kBeta2, st->step_count)));
+            ent.apply_gut_dc_reg = 1;
+            ent.grad_stride = 3;
+            ent.grad_scale = kSh0C0;
+            ent.lazy_step = st->lazy_step.ptr<int32_t>();
+            ent.step_count = static_cast<int>(st->step_count);
+            ent.allow_lazy = 1;
+            ent.check_grad_for_active = 0;
+            ent.sh0_oob_block = nullptr; // full scan reference
+            const fast_lfs::optimizer::GutRegularizationArgs gut_reg{
+                bp.ptr<float>(), 0.0f, 0.0f, 0.0f, kDcWeight, nullptr, nullptr, nullptr, dc_max_rgb, 0.0f};
+            fast_lfs::optimizer::adam_step_joint_contiguous_batched(
+                &ent, 1, nullptr, 0, 1.0f, kBeta1, kBeta2, kEps, nullptr,
+                nullptr, 0, 0.0f, nullptr, 0, nullptr, 0, 0.0f, 0.0f, gut_reg);
+            ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        };
+        auto flush_full_scan = [&](SplatData& ref_s, AdamOptimizer& ref_opt) {
+            auto* st = ref_opt.get_state_mutable(ParamType::Sh0);
+            ASSERT_NE(st, nullptr);
+            if (!st->lazy_step.is_valid() || st->step_count <= 0) {
+                return;
+            }
+            fast_lfs::optimizer::JointContiguousBatchEntry ent{};
+            ent.param = ref_s.sh0().ptr<float>();
+            ent.packed = st->exp_avg.ptr<uint8_t>();
+            ent.bounds = st->joint_bounds.ptr<float>();
+            ent.grad = nullptr;
+            ent.n_prims = static_cast<int>(st->size);
+            ent.n_attr = 3;
+            ent.lr = kLr;
+            ent.bias_correction1_rcp = static_cast<float>(1.0 / (1.0 - std::pow(kBeta1, st->step_count)));
+            ent.bias_correction2_sqrt_rcp = static_cast<float>(1.0 / std::sqrt(1.0 - std::pow(kBeta2, st->step_count)));
+            ent.lazy_step = st->lazy_step.ptr<int32_t>();
+            ent.step_count = static_cast<int>(st->step_count);
+            fast_lfs::optimizer::adam_step_joint_contiguous_batched(
+                &ent, 1, nullptr, 0, 1.0f, kBeta1, kBeta2, kEps, nullptr,
+                nullptr, 0, 0.0f, nullptr, 0, nullptr, 0, 0.0f, 0.0f, {}, /*flush_only=*/true);
+            ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        };
+
+        // --- Part 1: Hot path step_gut_fused_sh0 ---
+        const float hi_1 = (1.0f - 0.5f) / kSh0C0; // ~1.77245f
+        SplatData splats = make_splats(2.3f, 0.2f);
+        SplatData ref_splats = make_splats(2.3f, 0.2f);
+        AdamOptimizer opt(splats, make_config());
+        AdamOptimizer ref_opt(ref_splats, make_config());
+        opt.allocate_gradients();
+        ref_opt.allocate_gradients();
+
+        // Advance step_count to 100 so allow_lazy=1 engages immediately on next step.
+        auto* sh0_st = opt.get_state_mutable(ParamType::Sh0);
+        auto* ref_st = ref_opt.get_state_mutable(ParamType::Sh0);
+        ASSERT_NE(sh0_st, nullptr);
+        ASSERT_NE(ref_st, nullptr);
+        sh0_st->step_count = 100;
+        ref_st->step_count = 100;
+        ensure_lazy_step_capacity(sh0_st->lazy_step, kN, sh0_st->capacity, Device::CUDA, 100, true);
+        ensure_lazy_step_capacity(ref_st->lazy_step, kN, ref_st->capacity, Device::CUDA, 100, true);
+
+        const Tensor v_colors = Tensor::zeros({kN, 3}, Device::CUDA);
+        const Tensor bp = Tensor::zeros({kN}, Device::CUDA);
+
+        // Step 101 (dirty initial state): Block 0 clears to 0 and does not advance lazy_step[0]; Block 1 pulls back.
+        opt.set_gut_sh0_fusion(true, kDcWeight, 1.0f);
+        ASSERT_TRUE(opt.step_gut_fused_sh0(101, v_colors.ptr<float>(), 3, bp.ptr<float>(), nullptr));
+        run_full_scan_fused_step(ref_splats, ref_opt, v_colors, bp, 1.0f);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        ASSERT_TRUE(sh0_st->sh0_oob_block.is_valid());
+        EXPECT_EQ(read_u8(sh0_st->sh0_oob_block), (std::vector<uint8_t>{0u, 1u}));
+        const auto ls_after_101 = read_i32(sh0_st->lazy_step);
+        EXPECT_EQ(ls_after_101[0], 100);
+        EXPECT_EQ(ls_after_101[1], 101);
+        expect_bitwise_eq(splats.sh0(), ref_splats.sh0(), "fused step 101");
+
+        // Step 102: Block 0 skips (sh0_oob_block[0] == 0, lazy_step[0] stays 100); Block 1 keeps pulling.
+        opt.set_gut_sh0_fusion(true, kDcWeight, 1.0f);
+        ASSERT_TRUE(opt.step_gut_fused_sh0(102, v_colors.ptr<float>(), 3, bp.ptr<float>(), nullptr));
+        run_full_scan_fused_step(ref_splats, ref_opt, v_colors, bp, 1.0f);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        const auto ls_after_102 = read_i32(sh0_st->lazy_step);
+        EXPECT_EQ(ls_after_102[0], 100);
+        EXPECT_EQ(ls_after_102[1], 102);
+        expect_bitwise_eq(splats.sh0(), ref_splats.sh0(), "fused step 102");
+
+        // Step Block 1 until row 300 is pulled back inside [lo_limit, hi_1], then verify sh0_oob_block[1] clears to 0.
+        int iter = 103;
+        bool cleared_block1 = false;
+        for (; iter < 160; ++iter) {
+            opt.set_gut_sh0_fusion(true, kDcWeight, 1.0f);
+            ASSERT_TRUE(opt.step_gut_fused_sh0(iter, v_colors.ptr<float>(), 3, bp.ptr<float>(), nullptr));
+            run_full_scan_fused_step(ref_splats, ref_opt, v_colors, bp, 1.0f);
+            ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+            expect_bitwise_eq(splats.sh0(), ref_splats.sh0(), "fused convergence");
+            const auto oob = read_u8(sh0_st->sh0_oob_block);
+            EXPECT_EQ(oob[0], 0u);
+            if (oob[1] == 0u) {
+                cleared_block1 = true;
+                EXPECT_LE(splats.sh0().cpu().to_vector()[300 * 3], hi_1);
+                break;
+            }
+        }
+        ASSERT_TRUE(cleared_block1) << "Block 1 did not converge back in bounds and clear sh0_oob_block[1]";
+
+        // --- Part 2: Invalidation on add_new_params(Sh0) ---
+        const Tensor add_oob = Tensor::full({1, 1, 3}, 2.4f, Device::CUDA);
+        opt.add_new_params(ParamType::Means, Tensor::zeros({1, 3}, Device::CUDA), true);
+        opt.add_new_params(ParamType::Sh0, add_oob, true);
+        opt.add_new_params(ParamType::Scaling, Tensor::full({1, 3}, -2.0f, Device::CUDA), true);
+        opt.add_new_params(ParamType::Rotation, Tensor::from_vector({1.0f, 0.0f, 0.0f, 0.0f}, {1, 4}, Device::CUDA), true);
+        opt.add_new_params(ParamType::Opacity, Tensor::zeros({1, 1}, Device::CUDA), true);
+
+        flush_full_scan(ref_splats, ref_opt);
+        ref_opt.add_new_params(ParamType::Means, Tensor::zeros({1, 3}, Device::CUDA), true);
+        ref_opt.add_new_params(ParamType::Sh0, add_oob, true);
+        ref_opt.add_new_params(ParamType::Scaling, Tensor::full({1, 3}, -2.0f, Device::CUDA), true);
+        ref_opt.add_new_params(ParamType::Rotation, Tensor::from_vector({1.0f, 0.0f, 0.0f, 0.0f}, {1, 4}, Device::CUDA), true);
+        ref_opt.add_new_params(ParamType::Opacity, Tensor::zeros({1, 1}, Device::CUDA), true);
+
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        const auto oob_after_add = read_u8(sh0_st->sh0_oob_block);
+        for (const uint8_t b : oob_after_add) {
+            EXPECT_EQ(b, 1u);
+        }
+        const Tensor v_colors_513 = Tensor::zeros({kN + 1, 3}, Device::CUDA);
+        const Tensor bp_513 = Tensor::zeros({kN + 1}, Device::CUDA);
+        ++iter;
+        opt.set_gut_sh0_fusion(true, kDcWeight, 1.0f);
+        ASSERT_TRUE(opt.step_gut_fused_sh0(iter, v_colors_513.ptr<float>(), 3, bp_513.ptr<float>(), nullptr));
+        run_full_scan_fused_step(ref_splats, ref_opt, v_colors_513, bp_513, 1.0f);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        expect_bitwise_eq(splats.sh0(), ref_splats.sh0(), "after add_new_params");
+
+        // --- Part 3: Invalidation on permute (morton::apply_morton_reorder) ---
+        // Set all blocks clean first by pulling new row back inside bounds, then reorder.
+        const auto reorder_opt = morton::apply_morton_reorder(splats, &opt);
+        ASSERT_TRUE(reorder_opt.applied);
+        flush_full_scan(ref_splats, ref_opt);
+        const auto reorder_ref = morton::apply_morton_reorder(ref_splats, &ref_opt);
+        ASSERT_TRUE(reorder_ref.applied);
+        const auto oob_after_perm = read_u8(sh0_st->sh0_oob_block);
+        for (const uint8_t b : oob_after_perm) {
+            EXPECT_EQ(b, 1u);
+        }
+        ++iter;
+        opt.set_gut_sh0_fusion(true, kDcWeight, 1.0f);
+        ASSERT_TRUE(opt.step_gut_fused_sh0(iter, v_colors_513.ptr<float>(), 3, bp_513.ptr<float>(), nullptr));
+        run_full_scan_fused_step(ref_splats, ref_opt, v_colors_513, bp_513, 1.0f);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        expect_bitwise_eq(splats.sh0(), ref_splats.sh0(), "after permute");
+
+        // --- Part 4: Tightened dc_max_rgb (1.5f -> 1.0f) via BOTH step_gut_fused_sh0 and step ---
+        SplatData t_splats = make_splats(0.2f, 0.2f);
+        SplatData t_ref = make_splats(0.2f, 0.2f);
+        // Put row 10 at 2.5f: in-bounds for dc_max_rgb=1.5f (hi=3.545f), OOB for dc_max_rgb=1.0f (hi=1.772f).
+        t_splats.sh0().slice(0, 10, 11).fill_(2.5f);
+        t_ref.sh0().slice(0, 10, 11).fill_(2.5f);
+        AdamOptimizer t_opt(t_splats, make_config());
+        AdamOptimizer t_ref_opt(t_ref, make_config());
+        t_opt.allocate_gradients();
+        t_ref_opt.allocate_gradients();
+        auto* t_st = t_opt.get_state_mutable(ParamType::Sh0);
+        auto* t_ref_st = t_ref_opt.get_state_mutable(ParamType::Sh0);
+        t_st->step_count = 100;
+        t_ref_st->step_count = 100;
+        ensure_lazy_step_capacity(t_st->lazy_step, kN, t_st->capacity, Device::CUDA, 100, true);
+        ensure_lazy_step_capacity(t_ref_st->lazy_step, kN, t_ref_st->capacity, Device::CUDA, 100, true);
+
+        t_opt.set_gut_sh0_fusion(true, kDcWeight, 1.5f);
+        ASSERT_TRUE(t_opt.step_gut_fused_sh0(101, v_colors.ptr<float>(), 3, bp.ptr<float>(), nullptr));
+        run_full_scan_fused_step(t_ref, t_ref_opt, v_colors, bp, 1.5f);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        EXPECT_EQ(read_u8(t_st->sh0_oob_block), (std::vector<uint8_t>{0u, 0u}));
+
+        // Tighten dc_max_rgb to 1.0f without manual mark_sh0_oob_dirty(); auto re-dirty MUST catch row 10.
+        t_opt.set_gut_sh0_fusion(true, kDcWeight, 1.0f);
+        ASSERT_TRUE(t_opt.step_gut_fused_sh0(102, v_colors.ptr<float>(), 3, bp.ptr<float>(), nullptr));
+        run_full_scan_fused_step(t_ref, t_ref_opt, v_colors, bp, 1.0f);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        EXPECT_EQ(read_u8(t_st->sh0_oob_block)[0], 1u);
+        EXPECT_LT(t_splats.sh0().cpu().to_vector()[10 * 3], 2.5f);
+        expect_bitwise_eq(t_splats.sh0(), t_ref.sh0(), "tighten dc_max_rgb fused");
+
+        // --- Part 5: Non-fused AdamOptimizer::step (prepare_contiguous(Sh0)) ---
+        SplatData s_splats = make_splats(0.2f, 0.2f);
+        SplatData s_ref = make_splats(0.2f, 0.2f);
+        s_splats.sh0().slice(0, 10, 11).fill_(2.5f);
+        s_ref.sh0().slice(0, 10, 11).fill_(2.5f);
+        AdamOptimizer s_opt(s_splats, make_config());
+        AdamOptimizer s_ref_opt(s_ref, make_config());
+        s_opt.allocate_gradients();
+        s_ref_opt.allocate_gradients();
+        s_opt.get_grad(ParamType::Sh0).zero_();
+        s_ref_opt.get_grad(ParamType::Sh0).zero_();
+        auto* s_st = s_opt.get_state_mutable(ParamType::Sh0);
+        auto* s_ref_st = s_ref_opt.get_state_mutable(ParamType::Sh0);
+        s_st->step_count = 100;
+        s_ref_st->step_count = 100;
+        ensure_lazy_step_capacity(s_st->lazy_step, kN, s_st->capacity, Device::CUDA, 100, true);
+        ensure_lazy_step_capacity(s_ref_st->lazy_step, kN, s_ref_st->capacity, Device::CUDA, 100, true);
+
+        s_opt.set_gut_regularization({bp.ptr<float>(), 0.0f, 0.0f, 0.0f, kDcWeight, 1.5f, 0.0f, true});
+        s_opt.step(101);
+        run_full_scan_fused_step(s_ref, s_ref_opt, v_colors, bp, 1.5f);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        ASSERT_TRUE(s_st->sh0_oob_block.is_valid());
+        EXPECT_EQ(read_u8(s_st->sh0_oob_block), (std::vector<uint8_t>{0u, 0u}));
+
+        s_opt.get_grad(ParamType::Sh0).zero_();
+        s_opt.set_gut_regularization({bp.ptr<float>(), 0.0f, 0.0f, 0.0f, kDcWeight, 1.5f, 0.0f, true});
+        s_opt.step(102);
+        run_full_scan_fused_step(s_ref, s_ref_opt, v_colors, bp, 1.5f);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        EXPECT_EQ(read_i32(s_st->lazy_step)[0], 100);
+        EXPECT_EQ(read_i32(s_st->lazy_step)[1], 100);
+
+        s_opt.get_grad(ParamType::Sh0).zero_();
+        s_opt.set_gut_regularization({bp.ptr<float>(), 0.0f, 0.0f, 0.0f, kDcWeight, 1.0f, 0.0f, true});
+        s_opt.step(103);
+        run_full_scan_fused_step(s_ref, s_ref_opt, v_colors, bp, 1.0f);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        EXPECT_EQ(read_u8(s_st->sh0_oob_block)[0], 1u);
+        EXPECT_LT(s_splats.sh0().cpu().to_vector()[10 * 3], 2.5f);
+        expect_bitwise_eq(s_splats.sh0(), s_ref.sh0(), "tighten dc_max_rgb step()");
     }
 
 } // namespace

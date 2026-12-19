@@ -51,6 +51,7 @@ namespace geosun::splat::training {
         geosun::splat::core::Tensor exp_avg;
         geosun::splat::core::Tensor joint_bounds; // [n_bounds, 4] fp32; joint codec only
         geosun::splat::core::Tensor lazy_step;    // [n_bounds] int32; last materialized step per 256-splat block
+        geosun::splat::core::Tensor sh0_oob_block; // [n_bounds] uint8; Sh0 dc_reg dirty/OOB block bitset
         int joint_bits = 0;             // 0=legacy, 8=SH, 16=non-SH
         int64_t step_count = 0;
         size_t capacity = 0; // Primitive rows, or float-layout cells for SH-rest (never packed bytes)
@@ -243,6 +244,7 @@ namespace geosun::splat::training {
 
         // Control notifications for external mutations
         void reset_state(ParamType type);
+        void mark_sh0_oob_dirty();
 
         /// Telemetry: times the capacity=0 / no-headroom slow grow path has fired
         /// (process-wide). Loud LOG_WARN is emitted at each site; tests assert this counter.
@@ -282,6 +284,7 @@ namespace geosun::splat::training {
         bool gut_sh0_fusion_enabled_ = false;
         float gut_sh0_dc_weight_ = 0.0f;
         float gut_sh0_dc_max_rgb_ = 1.0f;
+        float last_dc_max_rgb_ = 0.0f; // 0 = Sh0 OOB bitset untracked/dirty
         uint8_t zeroed_in_step_mask_ = 0;
         bool has_lazy_pending_ = false;
         GutRegularizationConfig gut_reg_{};
@@ -294,6 +297,8 @@ namespace geosun::splat::training {
         std::string param_name(ParamType type) const;
         void init_state(ParamType type, bool allocate_grad = false);
         void ensure_grad(ParamType type);
+        uint8_t* prepare_sh0_oob_block(AdamParamState& state, size_t n_prims, float dc_weight,
+                                       float dc_max_rgb, cudaStream_t stream);
         void step_param(ParamType type, int iteration);
         void validate_mean_step_far_mask();
         [[nodiscard]] bool ray_depth_bound();

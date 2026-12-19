@@ -2325,6 +2325,9 @@ namespace geosun::splat::training {
             LFS_DEBUG_ASSERT_MSG(state->capacity >= state->size,
                                  "MRNF::compact_splats: state.capacity < state.size");
         }
+        if (_optimizer != nullptr) {
+            _optimizer->mark_sh0_oob_dirty();
+        }
 
         const auto& info = _splat_data->_densification_info;
         if (info.is_valid() && info.ndim() == 2 && info.shape()[1] == old_size) {
@@ -2658,6 +2661,9 @@ namespace geosun::splat::training {
 
         clear_rendered_support(target_indices);
         set_deleted_mask_rows(*_splat_data, _free_mask, target_indices, false);
+        if (_optimizer != nullptr) {
+            _optimizer->mark_sh0_oob_dirty();
+        }
 
         return {target_indices, count - slots_to_fill};
     }

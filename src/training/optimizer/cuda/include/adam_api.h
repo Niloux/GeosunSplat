@@ -42,6 +42,8 @@ namespace fast_lfs::optimizer {
         int allow_lazy = 0;
         int check_grad_for_active = 0;
         int clamp_sh0_nonneg = 0;
+        // Per-256-splat-block dirty/OOB bitset for Sh0 dc_reg (1 = may contain OOB row or dirty)
+        std::uint8_t* sh0_oob_block = nullptr;
     };
 
     struct GutRegularizationArgs {

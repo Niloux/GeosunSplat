@@ -5,6 +5,7 @@
 #include "core/parameters.hpp"
 #include "core/splat_data.hpp"
 #include "core/tensor.hpp"
+#include "training/joint_adam_codec.hpp"
 #include "training/kernels/gut_regularization.cuh"
 #include "optimizer/cuda/include/adam_api.h"
 #include "rasterization/gsplat/SphericalBeta.h"
@@ -248,3 +249,268 @@ TEST(SphericalBetaTest, BetaAwareChromaDecayAndFusedParity) {
     EXPECT_GT(broad_drop, 0.01f);
     EXPECT_NEAR(sharp_drop / broad_drop, 1.0f, 1e-5f);
 }
+
+TEST(SphericalBetaTest, AdamSbJointMultiLobeAndPowfIdentityParity) {
+    using namespace geosun::splat::core;
+
+    constexpr float kSoftplusBeta = 6.931471805599453f;
+    constexpr float kMinRawRgb = -0.75f;
+    constexpr float kMaxRawRgb = 1.25f;
+    constexpr float kMinBeta = -4.0f;
+    constexpr float kMaxBeta = 4.0f;
+    constexpr float kLr = 0.0025f;
+    constexpr float kBeta1 = 0.9f;
+    constexpr float kBeta2 = 0.999f;
+    constexpr float kEps = 1e-15f;
+    constexpr float kColorDecay = 0.02f;
+    constexpr float kChromaDecay = 0.05f;
+    constexpr int kBlockSize = 256;
+
+    auto softplus = [](const float x) -> float {
+        const float z = x * kSoftplusBeta;
+        if (z > 20.0f) {
+            return x;
+        }
+        return std::log1p(std::exp(z)) / kSoftplusBeta;
+    };
+    auto softplus_deriv = [](const float x) -> float {
+        const float z = x * kSoftplusBeta;
+        if (z > 20.0f) {
+            return 1.0f;
+        }
+        if (z < -20.0f) {
+            return std::exp(z);
+        }
+        return 1.0f / (1.0f + std::exp(-z));
+    };
+    auto comp_lr_mult = [](const int comp) -> float {
+        if (comp < 3) {
+            return 1.0f;
+        }
+        if (comp < 5) {
+            return 5.0f;
+        }
+        return 2.0f;
+    };
+    auto g1g2_to_us = [](const float m, const float v) -> std::pair<float, float> {
+        const float s = std::sqrt(std::fmax(v, 0.0f));
+        const float log_s = 0.5f * std::log(std::fmax(v, 0.0f) + 1e-24f);
+        const float u = m / (s + 1e-12f);
+        return {u, log_s};
+    };
+    auto decode_packed = [](const std::vector<uint8_t>& packed, const int cell,
+                            const int bits, const std::array<float, 4>& mm) -> std::pair<float, float> {
+        float g1 = 0.0f;
+        float g2 = 0.0f;
+        if (bits == 8) {
+            geosun::splat::training::joint_adam::Codec<8>::decode_g1g2(
+                packed.data(), static_cast<size_t>(cell), mm[0], mm[1], mm[2], mm[3], g1, g2);
+        } else {
+            geosun::splat::training::joint_adam::Codec<16>::decode_g1g2(
+                packed.data(), static_cast<size_t>(cell), mm[0], mm[1], mm[2], mm[3], g1, g2);
+        }
+        return {g1, g2};
+    };
+    auto unit_from_angles = [](const float theta, const float phi) -> std::array<float, 3> {
+        const float st = std::sin(theta);
+        return {st * std::cos(phi), st * std::sin(phi), std::cos(theta)};
+    };
+    auto make_dir_with_cos = [&](const float theta, const float phi, const float target_cos,
+                                 const float scale) -> std::array<float, 3> {
+        const auto a = unit_from_angles(theta, phi);
+        // Orthogonal unit tangent in phi direction
+        std::array<float, 3> t = {-std::sin(phi), std::cos(phi), 0.0f};
+        const float tn = std::sqrt(t[0] * t[0] + t[1] * t[1] + t[2] * t[2]);
+        if (tn < 1e-5f) {
+            t = {1.0f, 0.0f, 0.0f};
+        } else {
+            t = {t[0] / tn, t[1] / tn, t[2] / tn};
+        }
+        const float s = std::sqrt(std::fmax(1.0f - target_cos * target_cos, 0.0f));
+        return {
+            (target_cos * a[0] + s * t[0]) * scale,
+            (target_cos * a[1] + s * t[1]) * scale,
+            (target_cos * a[2] + s * t[2]) * scale};
+    };
+
+    const std::array<float, 9> beta_cases = {
+        -4.5f, -4.0f, -2.5f, -std::log(4.0f), -0.5f, 0.0f, 1.5f, 4.0f, 4.5f};
+    const std::array<float, 7> cos_cases = {
+        -0.25f, 5e-8f, 2e-7f, 5e-4f, 1e-3f, 0.5f, 1.0f};
+
+    for (const int bits : {8, 16}) {
+        for (const int sb_lobes : {1, 2, 3, 4, 8}) {
+            const int n_prims = static_cast<int>(beta_cases.size() * cos_cases.size());
+            const int n_attr = sb_lobes * 6;
+            const int n_blocks = (n_prims + kBlockSize - 1) / kBlockSize;
+            const int bpc = (bits == 8) ? 2 : 4;
+
+            std::vector<float> h_sb(static_cast<size_t>(n_prims) * n_attr);
+            std::vector<float> h_vc(static_cast<size_t>(n_prims) * 4, 0.0f);
+            std::vector<float> h_dirs(static_cast<size_t>(n_prims) * 3, 0.0f);
+            std::vector<float> h_bp(static_cast<size_t>(n_prims), 0.0f);
+
+            for (int p = 0; p < n_prims; ++p) {
+                const float beta_val = beta_cases[static_cast<size_t>(p / static_cast<int>(cos_cases.size()))];
+                const float target_cos = cos_cases[static_cast<size_t>(p % static_cast<int>(cos_cases.size()))];
+                const float base_theta = 0.7f + 0.05f * static_cast<float>(p % 7);
+                const float base_phi = -0.9f + 0.13f * static_cast<float>(p % 11);
+                for (int l = 0; l < sb_lobes; ++l) {
+                    const int off = (p * sb_lobes + l) * 6;
+                    const float fl = static_cast<float>(l);
+                    h_sb[static_cast<size_t>(off + 0)] = -0.35f + 0.18f * std::sin(static_cast<float>(p) * 0.3f + fl);
+                    h_sb[static_cast<size_t>(off + 1)] = 0.15f + 0.25f * std::cos(static_cast<float>(p) * 0.2f + fl);
+                    h_sb[static_cast<size_t>(off + 2)] = 0.45f - 0.12f * std::sin(static_cast<float>(p) * 0.4f - fl);
+                    h_sb[static_cast<size_t>(off + 3)] = base_theta + 0.35f * fl;
+                    h_sb[static_cast<size_t>(off + 4)] = base_phi - 0.45f * fl;
+                    h_sb[static_cast<size_t>(off + 5)] = (l == 0) ? beta_val : beta_cases[static_cast<size_t>((p + l) % beta_cases.size())];
+                }
+                const auto d = make_dir_with_cos(base_theta, base_phi, target_cos, 1.5f + 0.1f * static_cast<float>(p % 5));
+                h_dirs[static_cast<size_t>(p * 3 + 0)] = d[0];
+                h_dirs[static_cast<size_t>(p * 3 + 1)] = d[1];
+                h_dirs[static_cast<size_t>(p * 3 + 2)] = d[2];
+
+                h_vc[static_cast<size_t>(p * 4 + 0)] = 0.6f * std::sin(static_cast<float>(p) * 0.7f + 0.2f);
+                h_vc[static_cast<size_t>(p * 4 + 1)] = -0.4f * std::cos(static_cast<float>(p) * 0.5f + 0.1f);
+                h_vc[static_cast<size_t>(p * 4 + 2)] = 0.5f * std::sin(static_cast<float>(p) * 0.3f - 0.4f);
+                h_bp[static_cast<size_t>(p)] = (p % 5 == 0) ? 0.0f : 0.75f;
+            }
+
+            Tensor sb_fused = Tensor::from_vector(h_sb, {static_cast<size_t>(n_prims), static_cast<size_t>(n_attr)}, Device::CUDA);
+            Tensor packed = Tensor::zeros({static_cast<size_t>(n_prims), static_cast<size_t>(n_attr * bpc)}, Device::CUDA, DataType::UInt8);
+            Tensor bounds = Tensor::zeros({static_cast<size_t>(n_blocks), 4}, Device::CUDA);
+            Tensor lazy_step = Tensor::zeros({static_cast<size_t>(n_blocks)}, Device::CUDA, DataType::Int32);
+            Tensor v_colors = Tensor::from_vector(h_vc, {static_cast<size_t>(n_prims), 4}, Device::CUDA);
+            Tensor dirs = Tensor::from_vector(h_dirs, {static_cast<size_t>(n_prims), 3}, Device::CUDA);
+            Tensor blend_peak = Tensor::from_vector(h_bp, {static_cast<size_t>(n_prims)}, Device::CUDA);
+            Tensor v_means_fused = Tensor::zeros({static_cast<size_t>(n_prims), 3}, Device::CUDA);
+
+            // Warmup step 1 (no decay, gap=0) so packed moments (m, v) and bounds are non-zero before the lazy gap test.
+            fast_lfs::optimizer::adam_step_sb_joint_from_color(
+                sb_fused.ptr<float>(), packed.ptr<uint8_t>(), bounds.ptr<float>(), lazy_step.ptr<int32_t>(),
+                v_colors.ptr<float>(), dirs.ptr<float>(), v_means_fused.ptr<float>(), 4,
+                nullptr, 0, 1.0f, n_prims, sb_lobes, bits, kLr, kBeta1, kBeta2, kEps,
+                1.0f / (1.0f - kBeta1), 1.0f / std::sqrt(1.0f - kBeta2),
+                kMinBeta, kMaxBeta, 0.0f, 0.0f, blend_peak.ptr<float>(),
+                1, false, false, nullptr, 0u, nullptr, false);
+            ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+            // Snapshot post-warmup state for unfused reference (launch_spherical_beta_bwd_kernel + CPU Adam reference).
+            const std::vector<float> h_sb_pre = sb_fused.cpu().to_vector();
+            const std::vector<float> h_bounds_pre = bounds.cpu().to_vector();
+            const auto packed_cpu_t = packed.cpu().contiguous();
+            const std::vector<uint8_t> h_packed_pre(
+                packed_cpu_t.ptr<uint8_t>(),
+                packed_cpu_t.ptr<uint8_t>() + static_cast<size_t>(n_prims) * n_attr * bpc);
+
+            Tensor v_sb_ref = Tensor::zeros({static_cast<size_t>(n_prims), static_cast<size_t>(n_attr)}, Device::CUDA);
+            Tensor v_means_ref = Tensor::zeros({static_cast<size_t>(n_prims), 3}, Device::CUDA);
+            gsplat_lfs::launch_spherical_beta_bwd_kernel(
+                dirs.ptr<float>(), sb_fused.ptr<float>(), v_colors.ptr<float>(),
+                static_cast<uint32_t>(sb_lobes), 1u, static_cast<uint32_t>(n_prims), 4u,
+                v_sb_ref.ptr<float>(), v_means_ref.ptr<float>(), nullptr, nullptr);
+            ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+            const std::vector<float> h_vsb_ref = v_sb_ref.cpu().to_vector();
+            const std::vector<float> h_vm_ref = v_means_ref.cpu().to_vector();
+
+            // Run step 5 with lazy gap = 5 - 1 - 1 = 3, color_decay > 0, chroma_decay > 0.
+            constexpr int kStepCount = 5;
+            constexpr int kGap = kStepCount - 1 - 1;
+            const float bc1_rcp = 1.0f / (1.0f - std::pow(kBeta1, static_cast<float>(kStepCount)));
+            const float bc2_sqrt_rcp = 1.0f / std::sqrt(1.0f - std::pow(kBeta2, static_cast<float>(kStepCount)));
+            v_means_fused.zero_();
+            fast_lfs::optimizer::adam_step_sb_joint_from_color(
+                sb_fused.ptr<float>(), packed.ptr<uint8_t>(), bounds.ptr<float>(), lazy_step.ptr<int32_t>(),
+                v_colors.ptr<float>(), dirs.ptr<float>(), v_means_fused.ptr<float>(), 4,
+                nullptr, 0, 1.0f, n_prims, sb_lobes, bits, kLr, kBeta1, kBeta2, kEps,
+                bc1_rcp, bc2_sqrt_rcp,
+                kMinBeta, kMaxBeta, kColorDecay, kChromaDecay, blend_peak.ptr<float>(),
+                kStepCount, true, false, nullptr, 0u, nullptr, false);
+            ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+            const std::vector<float> h_sb_got = sb_fused.cpu().to_vector();
+            const std::vector<float> h_vm_got = v_means_fused.cpu().to_vector();
+
+            // 1) Exact v_means parity against unfused launch_spherical_beta_bwd_kernel
+            for (size_t i = 0; i < h_vm_ref.size(); ++i) {
+                ASSERT_TRUE(std::isfinite(h_vm_got[i])) << "bits=" << bits << " lobes=" << sb_lobes << " i=" << i;
+                EXPECT_NEAR(h_vm_got[i], h_vm_ref[i], 1e-5f * std::max(1.0f, std::fabs(h_vm_ref[i])))
+                    << "v_means mismatch bits=" << bits << " lobes=" << sb_lobes << " i=" << i;
+            }
+
+            // 2) Exact sb_params parity against unfused bwd grad + Adam + lazy catchup + decay reference
+            const float gf = static_cast<float>(kGap);
+            const float catchup_b1 = std::pow(kBeta1, gf);
+            const float catchup_b2 = std::pow(kBeta2, gf);
+            const float rho = kBeta1 / std::sqrt(kBeta2);
+            const float catchup_geom = rho * (1.0f - std::pow(rho, gf)) / (1.0f - rho);
+            const float step_size = kLr * bc1_rcp;
+            const std::array<float, 4> mm = {h_bounds_pre[0], h_bounds_pre[1], h_bounds_pre[2], h_bounds_pre[3]};
+            (void)g1g2_to_us;
+
+            std::vector<float> h_sb_exp = h_sb_pre;
+            for (int p = 0; p < n_prims; ++p) {
+                const bool visible = (h_bp[static_cast<size_t>(p)] > 0.0f);
+                for (int l = 0; l < sb_lobes; ++l) {
+                    const int base = p * n_attr + l * 6;
+                    std::array<float, 3> lobe_rgb{};
+                    for (int comp = 0; comp < 6; ++comp) {
+                        const int cell = base + comp;
+                        const float comp_step = step_size * comp_lr_mult(comp);
+                        const auto mv = decode_packed(h_packed_pre, cell, bits, mm);
+                        float catchup_delta = 0.0f;
+                        if (mv.first != 0.0f) {
+                            const float denom_c = std::sqrt(mv.second) * bc2_sqrt_rcp + kEps;
+                            catchup_delta = (comp_step * catchup_geom) * mv.first / denom_c;
+                        }
+                        float m = mv.first * catchup_b1;
+                        float v = mv.second * catchup_b2;
+                        const float g = h_vsb_ref[static_cast<size_t>(cell)];
+                        m = kBeta1 * m + (1.0f - kBeta1) * g;
+                        v = kBeta2 * v + (1.0f - kBeta2) * g * g;
+                        float step_delta = 0.0f;
+                        if (m != 0.0f) {
+                            const float denom = std::sqrt(v) * bc2_sqrt_rcp + kEps;
+                            step_delta = comp_step * m / denom;
+                        }
+                        if (comp < 3) {
+                            lobe_rgb[static_cast<size_t>(comp)] = h_sb_pre[static_cast<size_t>(cell)] - catchup_delta - step_delta;
+                        } else if (comp < 5) {
+                            h_sb_exp[static_cast<size_t>(cell)] = h_sb_pre[static_cast<size_t>(cell)] - (catchup_delta + step_delta);
+                        } else {
+                            h_sb_exp[static_cast<size_t>(cell)] =
+                                std::fmin(std::fmax(h_sb_pre[static_cast<size_t>(cell)] - catchup_delta - step_delta, kMinBeta), kMaxBeta);
+                        }
+                    }
+                    if (visible) {
+                        const float a0 = softplus(lobe_rgb[0]);
+                        const float a1 = softplus(lobe_rgb[1]);
+                        const float a2 = softplus(lobe_rgb[2]);
+                        const std::array<float, 3> dev = {
+                            (2.0f * a0 - a1 - a2) / 3.0f,
+                            (2.0f * a1 - a0 - a2) / 3.0f,
+                            (2.0f * a2 - a0 - a1) / 3.0f};
+                        const float lobe_beta = std::fmin(std::fmax(h_sb_pre[static_cast<size_t>(base + 5)], kMinBeta), kMaxBeta);
+                        const float eff_color_decay = kColorDecay * std::exp(-std::fmax(lobe_beta, 0.0f));
+                        for (int c = 0; c < 3; ++c) {
+                            lobe_rgb[static_cast<size_t>(c)] -=
+                                (eff_color_decay + kChromaDecay * dev[static_cast<size_t>(c)]) *
+                                softplus_deriv(lobe_rgb[static_cast<size_t>(c)]);
+                        }
+                    }
+                    for (int c = 0; c < 3; ++c) {
+                        h_sb_exp[static_cast<size_t>(base + c)] =
+                            std::fmin(std::fmax(lobe_rgb[static_cast<size_t>(c)], kMinRawRgb), kMaxRawRgb);
+                    }
+                }
+            }
+
+            for (size_t i = 0; i < h_sb_exp.size(); ++i) {
+                ASSERT_TRUE(std::isfinite(h_sb_got[i])) << "bits=" << bits << " lobes=" << sb_lobes << " i=" << i;
+                EXPECT_NEAR(h_sb_got[i], h_sb_exp[i], 1e-5f)
+                    << "sb_params mismatch bits=" << bits << " lobes=" << sb_lobes << " i=" << i;
+            }
+        }
+    }
+}
+

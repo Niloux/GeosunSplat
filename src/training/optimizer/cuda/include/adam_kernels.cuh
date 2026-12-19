@@ -251,6 +251,9 @@ namespace fast_lfs::optimizer::kernels::adam {
             }
             if (!__syncthreads_or(prim_active)) {
                 if (ent.apply_gut_dc_reg && n_attr == 3 && gut_reg.dc_weight > 0.0f) {
+                    if (ent.sh0_oob_block != nullptr && ent.sh0_oob_block[bidx] == 0u) {
+                        return;
+                    }
                     bool dc_active = false;
                     if (in_range) {
                         constexpr float kSh0 = 0.28209479177387814f;
@@ -264,6 +267,9 @@ namespace fast_lfs::optimizer::kernels::adam {
                                      v2 > hi_limit || v2 < lo_limit);
                     }
                     if (!__syncthreads_or(dc_active)) {
+                        if (threadIdx.x == 0 && ent.sh0_oob_block != nullptr) {
+                            ent.sh0_oob_block[bidx] = 0u;
+                        }
                         return;
                     }
                 } else {
@@ -454,6 +460,26 @@ namespace fast_lfs::optimizer::kernels::adam {
                 local_u_max = fmaxf(local_u_max, prim_us.x);
                 local_s_min = fminf(local_s_min, prim_us.y);
                 local_s_max = fmaxf(local_s_max, prim_us.y);
+            }
+        }
+
+        if (!flush_only && ent.sh0_oob_block != nullptr &&
+            ent.apply_gut_dc_reg && n_attr == 3 && gut_reg.dc_weight > 0.0f) {
+            bool still_oob = false;
+            if (in_range) {
+                constexpr float kSh0 = 0.28209479177387814f;
+                const float lo_limit = -0.5f / kSh0;
+                const float hi_limit = (fmaxf(gut_reg.dc_max_rgb, 1.0f) - 0.5f) / kSh0;
+                const float v0 = param[3 * prim + 0];
+                const float v1 = param[3 * prim + 1];
+                const float v2 = param[3 * prim + 2];
+                still_oob = (v0 > hi_limit || v0 < lo_limit ||
+                             v1 > hi_limit || v1 < lo_limit ||
+                             v2 > hi_limit || v2 < lo_limit);
+            }
+            const bool any_oob = (__syncthreads_or(still_oob) != 0);
+            if (threadIdx.x == 0) {
+                ent.sh0_oob_block[bidx] = any_oob ? 1u : 0u;
             }
         }
 
