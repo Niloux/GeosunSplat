@@ -1380,8 +1380,9 @@ namespace gsplat_lfs {
     inline constexpr uint32_t kSplatBwdPixels = kSplatBwdSub * kSplatBwdSub;
     inline constexpr int kSplatBwdSurvivors = 96;
 
-    template <uint32_t CDIM, bool kExtraDepth>
-    inline constexpr int kSplatBwdMinBlocks = (CDIM == 8 || kExtraDepth) ? 12 : 16;
+    template <uint32_t CDIM, bool kExtraDepth, bool kCachedRays, bool kGlobalShutter>
+    inline constexpr int kSplatBwdMinBlocks =
+        (CDIM == 8 || kExtraDepth || (!kCachedRays && !kGlobalShutter)) ? 12 : 16;
 
     template <uint32_t CDIM>
     __device__ __forceinline__ float4 load_cv_target_on_hit(
@@ -1434,7 +1435,7 @@ namespace gsplat_lfs {
     template <uint32_t CDIM, bool kPerfectPinhole, bool kEdgeScoring,
               bool kColorVariance = false, bool kCachedRays = false, bool kGlobalShutter = false,
               bool kExtraDepth = false, bool kValueOnlyGeom = false>
-    __global__ void __launch_bounds__(32, kSplatBwdMinBlocks<CDIM, kExtraDepth>)
+    __global__ void __launch_bounds__(32, kSplatBwdMinBlocks<CDIM, kExtraDepth, kCachedRays, kGlobalShutter>)
     rasterize_to_pixels_from_world_3dgs_bwd_splat_kernel(
         const uint32_t C,
         const uint32_t N,
