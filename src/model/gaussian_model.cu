@@ -750,6 +750,29 @@ float GaussianModel::compute_point_cloud_scale(std::span<const float> xyz) {
   return std::max(0.1f, radii[idx95] * 1.1f);
 }
 
+float GaussianModel::compute_median_scene_size(std::span<const float> xyz) {
+  const size_t n = xyz.size() / 3;
+  if (n < 2) return 1.0f;
+  float spans[3] = {0.1f, 0.1f, 0.1f};
+  std::vector<float> coords(n);
+  const size_t i10 = static_cast<size_t>(0.10 * static_cast<double>(n - 1));
+  const size_t i90 = static_cast<size_t>(0.90 * static_cast<double>(n - 1));
+  for (int axis = 0; axis < 3; ++axis) {
+    for (size_t i = 0; i < n; ++i) {
+      coords[i] = xyz[i * 3 + static_cast<size_t>(axis)];
+    }
+    std::nth_element(coords.begin(), coords.begin() + static_cast<ptrdiff_t>(i10), coords.end());
+    const float p10 = coords[i10];
+    std::nth_element(coords.begin() + static_cast<ptrdiff_t>(i10),
+                     coords.begin() + static_cast<ptrdiff_t>(i90),
+                     coords.end());
+    const float p90 = coords[i90];
+    spans[axis] = std::max(0.0f, p90 - p10);
+  }
+  std::sort(spans, spans + 3);
+  return std::max(0.1f, spans[1]);
+}
+
 float GaussianModel::compute_camera_extent(std::span<const CameraFrameMeta> frames) {
   if (frames.size() < 2) return 1.0f;
   std::vector<double> cx(frames.size()), cy(frames.size()), cz(frames.size());
@@ -822,7 +845,9 @@ void GaussianModel::init_from_points(std::span<const float> xyz,
     }
   }
 
-  const std::vector<float> h_log_scales = compute_initial_log_scales(xyz);
+  const float median_size = compute_median_scene_size(xyz);
+  const float max_init_scale = std::max(0.1f * median_size, 1e-2f);
+  const std::vector<float> h_log_scales = compute_initial_log_scales(xyz, 1e-3f, max_init_scale);
 
   reserve(n, stream);
   means.upload(xyz, stream);

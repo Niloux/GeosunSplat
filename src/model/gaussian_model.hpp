@@ -53,6 +53,7 @@ class GaussianModel {
                                                        float min_scale = 1e-4f,
                                                        float max_scale = 10.0f);
   static float compute_point_cloud_scale(std::span<const float> xyz);
+  static float compute_median_scene_size(std::span<const float> xyz);
   static float compute_camera_extent(std::span<const CameraFrameMeta> frames);
 };
 

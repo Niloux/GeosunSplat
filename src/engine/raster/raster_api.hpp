@@ -88,6 +88,17 @@ struct RasterBackwardIn {
     const float* pixel_error_map = nullptr;
     const uint8_t* mask_band = nullptr;           // [H * W] MaskBand (0=Ignore, 1=Sky, 2=Transition, 3=Solid; nullptr => Solid)
     float hole_sens_weight = 1.0f;                // Weight on alpha-hole exposure term (Delta T_final)^2 in marginal sens
+    const float* render_rgb = nullptr;            // [3, H, W] forward rendered RGB (for in-rasterizer ColorVarianceLoss)
+    const float* color_variance_weight_map = nullptr; // [H * W] optional per-pixel weight (nullptr => 1 on foreground)
+    const float* color_variance_valid_count = nullptr; // [1] optional normalizer (nullptr => H * W)
+    float color_variance_weight = 0.0f;           // Per-ray color variance penalty weight (0 disables)
+    const float* free_space_limit = nullptr;      // [H * W] > 0 conservative empty-air ray depth ceiling (m)
+    const float* free_space_weight = nullptr;     // [H * W] per-pixel free-space opacity suppression weight
+    const float* behind_surface_limit = nullptr;  // [H * W] > 0 behind-kill, -2 glass, -1 opaque edge/transition
+    const float* behind_surface_weight = nullptr; // [H * W] per-pixel behind-surface opacity penalty weight
+    const float* prior_surface_depth = nullptr;   // [H * W] > 0 solid prior depth; < 0 -dc on transition
+    const float* behind_distrust = nullptr;       // [N] per-splat multi-view behind-ghost confidence [0, 1] (nullptr => 1.0)
+    const uint8_t* splat_in_roi_mask = nullptr;   // [N] 1 = inside cropbox (nullptr => all inside)
 };
 
 struct GaussianGradOut {
@@ -106,6 +117,9 @@ struct GaussianGradOut {
     float* frame_transition_weight = nullptr; // Per-frame sum_{p in Transition} w_i
     float* frame_fg_weight = nullptr;       // Per-frame sum_{p in fg} w_i (Solid || Transition)
     float* blend_peak_accum = nullptr;      // Max w_i = alpha_i * T_i per splat computed in backward
+    float* behind_step_front = nullptr;     // [N] per-step front-surface blend mass sum (cleared each step)
+    float* behind_step_back = nullptr;      // [N] per-step behind-surface blend mass sum (cleared each step)
+    float* behind_step_confirm = nullptr;   // [N] per-step depth-consistent front confirmation mass (cleared each step)
     uint8_t* splat_touched = nullptr;
     bool skip_dense_zero = false;           // Caller already owns zeroed N-buffers and clears vis_gids sparsely
 };

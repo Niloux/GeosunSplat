@@ -167,7 +167,7 @@ TEST(TrainConfigTest, TunedDefaultsAndStrictJsonValidation) {
   EXPECT_FLOAT_EQ(cfg.depth_loss_weight, 1.0f);
   EXPECT_TRUE(cfg.use_normal_loss);
   EXPECT_FLOAT_EQ(cfg.normal_loss_weight, 0.015f);
-  EXPECT_FLOAT_EQ(cfg.normal_consistency_weight, 0.005f);
+  EXPECT_FLOAT_EQ(cfg.normal_consistency_weight, 0.0f);
   EXPECT_FLOAT_EQ(cfg.depth_distortion_weight, 0.010f);
   EXPECT_FLOAT_EQ(cfg.vis_opacity_entropy_weight, 0.90f);
   EXPECT_FLOAT_EQ(cfg.solid_flat_weight, 0.6f);
@@ -179,11 +179,12 @@ TEST(TrainConfigTest, TunedDefaultsAndStrictJsonValidation) {
   EXPECT_FLOAT_EQ(cfg.lambda_dssim, 0.22f);
   EXPECT_FLOAT_EQ(cfg.gradient_loss_weight, 1.8f);
   EXPECT_FLOAT_EQ(cfg.thin_structure_weight, 0.5f);
-  EXPECT_FLOAT_EQ(cfg.opacity_reg, 0.002f);
+  EXPECT_FLOAT_EQ(cfg.color_variance_weight, 0.05f);
+  EXPECT_FLOAT_EQ(cfg.opacity_reg, 0.005f);
   EXPECT_FLOAT_EQ(cfg.scale_reg, 0.01f);
   EXPECT_FLOAT_EQ(cfg.erank_reg, 0.001f);
   EXPECT_FLOAT_EQ(cfg.dc_reg, 0.001f);
-  EXPECT_FLOAT_EQ(cfg.means_lr, 4.5e-5f);
+  EXPECT_FLOAT_EQ(cfg.means_lr, 2.17871e-5f);
   EXPECT_FLOAT_EQ(cfg.opacity_lr, 0.025f);
   EXPECT_FLOAT_EQ(cfg.scale_lr, 0.00828016f);
   EXPECT_FLOAT_EQ(cfg.quat_lr, 0.0015f);
@@ -200,7 +201,6 @@ TEST(TrainConfigTest, TunedDefaultsAndStrictJsonValidation) {
   // Verify deprecated/dead parameters are absent from specs and rejected by JSON parser.
   for (const auto& s : train_config_specs()) {
     EXPECT_NE(s.name, "calibration_correction");
-    EXPECT_NE(s.name, "color_variance_weight");
     EXPECT_NE(s.name, "color_variance_warmup");
     EXPECT_NE(s.name, "depth_normal_weight");
     EXPECT_NE(s.name, "solid_opacity_entropy_weight");
@@ -218,7 +218,7 @@ TEST(TrainConfigTest, TunedDefaultsAndStrictJsonValidation) {
   EXPECT_EQ(*parsed, cfg);
 
   EXPECT_FALSE(train_config_from_json(R"({"calibration_correction": true})").has_value());
-  EXPECT_FALSE(train_config_from_json(R"({"color_variance_weight": 0.05})").has_value());
+  EXPECT_TRUE(train_config_from_json(R"({"color_variance_weight": 0.05})").has_value());
   EXPECT_FALSE(train_config_from_json(R"({"color_variance_warmup": 1500})").has_value());
   EXPECT_FALSE(train_config_from_json(R"({"unknown_key": 1})").has_value());
   EXPECT_FALSE(train_config_from_json(R"({"iterations": 12.5})").has_value());
@@ -256,8 +256,9 @@ TEST(GaussianModelTest, InitFromPointsCompactAndSkyboxSH) {
 
   std::vector<float> h_scales;
   model.log_scales.download(h_scales);
-  // Initial scale follows master:initial_scales.cu: 0.25 * (d0 + d1) on 0.5m grid = 0.25m.
-  EXPECT_NEAR(std::exp(h_scales[0]), 0.25f, 0.05f);
+  // Initial scale follows v1.2.4 initial_scales.cu: clamp(0.25*(d0+d1), 1e-3, 0.1*median_size).
+  // Here 4x4x4 grid of 0.5m spacing has central-80% median_size = 1.5m -> upper clamp = 0.15m.
+  EXPECT_NEAR(std::exp(h_scales[0]), 0.15f, 1e-3f);
 
   // Mark half as deleted and compact.
   std::vector<uint8_t> h_mask(64, 0);

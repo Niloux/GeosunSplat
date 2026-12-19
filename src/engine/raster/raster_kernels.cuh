@@ -51,10 +51,59 @@ struct alignas(16) PrecompSplat {
     float nc_cam[3];  // camera-facing unit normal in readout-line OpenCV camera space
     float k_min_f;    // float(argmin(log_scales))
     float mip_scale;  // Calibrated transverse Mip energy scalar m_iv (1.0 when !mip_filter)
-    uint32_t _pad;
+    float s_mid;      // Middle physical axis scale (for v1.2.4 free-space angular floater boost)
 };
 
 static_assert(sizeof(PrecompSplat) == 96, "PrecompSplat must be 96 bytes (6 x float4)");
+
+// v1.2.4 behind-surface & free-space constants / helpers (Ops.h)
+constexpr float kBehindDeadBlendPeak = 1.0e-4f;
+constexpr float kBehindPriorOccludedMaxT = 0.25f;
+constexpr float kBehindEvidenceMinT = 0.02f;
+constexpr float kBehindFrontSealMinScale = 0.50f;
+constexpr float kBehindPriorAbsMarginM = 0.08f;
+constexpr float kBehindPriorRelMargin = 0.05f;
+constexpr float kBehindFrontConfirmMinT = 0.50f;
+constexpr float kBehindFrontConfirmAbsTolM = 0.05f;
+constexpr float kBehindFrontConfirmRelTol = 0.03f;
+constexpr float kBehindGlassSentinel = -1.5f;
+
+__host__ __device__ __forceinline__ float free_space_mid_scale(float sx, float sy, float sz) {
+    if (sx > sy) {
+        return (sy > sz) ? sy : ((sx > sz) ? sz : sx);
+    }
+    return (sx > sz) ? sx : ((sy > sz) ? sz : sy);
+}
+
+__host__ __device__ __forceinline__ float free_space_effective_weight(
+    float depth,
+    float ray_dist,
+    float fs_lim,
+    float fs_weight,
+    float s_mid) {
+    if (!(fs_lim > 0.0f && depth > 0.0f && depth < fs_lim && fs_weight > 0.0f)) {
+        return 0.0f;
+    }
+    if (!(s_mid > 0.0f && ray_dist > 0.0f)) {
+        return fs_weight;
+    }
+    // Dimensionless projected angular half-width (rad): thin wires <= 0.015 rad keep 1x,
+    // wide volumetric air floaters >= 0.035 rad ramp smoothly up to 10x boost deep inside empty air.
+    const float ang_mid = s_mid / ray_dist;
+    const float ang_t = (ang_mid - 0.015f) * (1.0f / 0.020f);
+    if (ang_t <= 0.0f) {
+        return fs_weight;
+    }
+    const float wide_gate = (ang_t >= 1.0f) ? 1.0f : ang_t;
+    const float rel_gap = (fs_lim - depth) / fs_lim;
+    const float rel_t = (rel_gap - 0.12f) * (1.0f / 0.20f);
+    if (rel_t <= 0.0f) {
+        return fs_weight;
+    }
+    const float rel_gate = (rel_t >= 1.0f) ? 1.0f : rel_t;
+    constexpr float kWideAirMaxBoost = 9.0f;
+    return fs_weight * (1.0f + kWideAirMaxBoost * wide_gate * rel_gate);
+}
 
 // Conservative 4-plane 3D ellipsoid-frustum support test (zero matrix inverse; safe for ultra-thin surfels).
 // Rejects tile only when the entire k_sigma-ellipsoid lies strictly outside one of the 4 tile frustum planes.

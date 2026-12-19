@@ -21,12 +21,6 @@ __host__ __device__ __forceinline__ float clampf(float x, float lo, float hi) {
   return fminf(fmaxf(x, lo), hi);
 }
 
-// Smoothstep(0.65, 0.35, op): 0.0 for op >= 0.65 (converged Solid), 1.0 for op <= 0.35 (wispy floater).
-__device__ __forceinline__ float solid_low_opacity_weight(float op) {
-  const float t = clampf((0.65f - op) / (0.65f - 0.35f), 0.0f, 1.0f);
-  return t * t * (3.0f - 2.0f * t);
-}
-
 __host__ __device__ __forceinline__ bool point_in_cropbox_reg(
     float px, float py, float pz, const OrientedCropBox& box) {
   if (!box.enabled) return true;
@@ -222,11 +216,9 @@ __global__ void splat_regularizers_kernel(
       const float g_solid = fg_present ? clampf(1.0f - 2.0f * trans_frac, 0.0f, 1.0f) : 0.0f;
 
       if (is_touched) {
-        // 1. Solid-relieved opacity sparsity regularization (0.08 floor prevents buried zombies freezing)
+        // 1. Uniform opacity sparsity regularization (v1.2.4: no Solid relief shield so opaque dirty clumps still decay)
         if (cfg.opacity_reg > 0.0f && v_logit_opacities) {
-          const float solid_floor = 0.08f + 0.92f * solid_low_opacity_weight(op);
-          const float solid_op_mult = (1.0f - g_solid) + g_solid * solid_floor;
-          const float w_op = cfg.opacity_reg * solid_op_mult * inv_n;
+          const float w_op = cfg.opacity_reg * inv_n;
           if (w_op > 0.0f) {
             const float op_deriv = (lop > 0.0f) ? 0.25f : dop_dlop;
             l_geom += w_op * fmaxf(op, 0.5f + 0.25f * lop);

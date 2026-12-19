@@ -193,6 +193,7 @@ class Trainer {
   void ensure_frame_buffers(int width, int height, cudaStream_t stream);
   void ensure_splat_buffers(int capacity, cudaStream_t stream);
   MrnfModelBuffers build_mrnf_model_buffers();
+  BehindEvidenceBuffers build_behind_evidence_buffers();
   void wait_for_model_readers(cudaStream_t writer_stream);
   void wait_for_model_readers_host();
   void record_params_ready(cudaStream_t stream);
@@ -248,6 +249,11 @@ class Trainer {
   GpuBuffer<float> v_normal_cam_value_only_;
   GpuBuffer<float> v_bg_rgb_;
   GpuBuffer<float> pixel_error_map_;
+  GpuBuffer<float> free_space_limit_;
+  GpuBuffer<float> free_space_weight_;
+  GpuBuffer<float> behind_surface_limit_;
+  GpuBuffer<float> behind_surface_weight_;
+  GpuBuffer<float> prior_surface_depth_;
 
   // Reusable per-splat gradient & MRNF accumulators (sized to max_cap)
   int splat_buf_cap_ = 0;
@@ -274,6 +280,15 @@ class Trainer {
   GpuBuffer<float> frame_marginal_sens_;
   GpuBuffer<float> frame_transition_weight_;
   GpuBuffer<float> frame_fg_weight_;
+  GpuBuffer<float> behind_front_ema_;
+  GpuBuffer<float> behind_back_ema_;
+  GpuBuffer<float> behind_obs_ema_;
+  GpuBuffer<float> behind_front_confirm_;
+  GpuBuffer<float> behind_distrust_;
+  GpuBuffer<float> behind_step_front_;
+  GpuBuffer<float> behind_step_back_;
+  GpuBuffer<float> behind_step_confirm_;
+  GpuBuffer<uint8_t> splat_in_roi_mask_;
   GpuBuffer<uint8_t> splat_touched_;
   GpuBuffer<int> mrnf_reset_slots_;
   GpuBuffer<int> mrnf_new_to_old_;
@@ -288,6 +303,7 @@ class Trainer {
   float cached_distortion_loss_ = 0.0f;
   float cached_reg_loss_ = 0.0f;
   float cached_dc_max_rgb_ = 1.0f;
+  float median_scene_size_ = 1.0f;
   int start_iter_ = 0;
 
   // Periodic CUDA event timing (recorded only every 500 iterations)

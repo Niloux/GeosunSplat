@@ -92,41 +92,31 @@ __device__ __forceinline__ void quat_col(float w, float x, float y, float z, int
   }
 }
 
-// One block (256 threads) per capsule segment computes local 10th-nearest point distance d10
-// and derives adaptive radius r_k = (d10 < 0.06) ? 0 : clamp(0.45 * d10, 0.03, r_max).
-__global__ void compute_capsule_d10_kernel(
-    int num_capsules,
+// One block (256 threads) per camera center computes exact 5th- and 10th-nearest active point
+// distances (out_d5[c], out_d10[c]). When fewer than 10 active points exist, falls back to the
+// farthest finite active point so sparse clouds remain well-defined.
+__global__ void compute_station_d10_kernel(
+    int num_cams,
     int num_points,
-    float r_max,
+    const float* __restrict__ cam_xyz,
     const float* __restrict__ init_means,
     const uint8_t* __restrict__ init_free_mask,
-    float* __restrict__ capsule_segs) {
+    float* __restrict__ out_d5,
+    float* __restrict__ out_d10) {
   constexpr int kK = 10;
   __shared__ float s_top[256][kK];
 
   const int c = blockIdx.x;
-  if (c >= num_capsules) return;
+  if (c >= num_cams) return;
   const int tid = threadIdx.x;
 
-  const float ax = capsule_segs[c * kCapsuleStride + 0];
-  const float ay = capsule_segs[c * kCapsuleStride + 1];
-  const float az = capsule_segs[c * kCapsuleStride + 2];
-  const float bx = capsule_segs[c * kCapsuleStride + 3];
-  const float by = capsule_segs[c * kCapsuleStride + 4];
-  const float bz = capsule_segs[c * kCapsuleStride + 5];
-
-  const float d_cut = fmaxf(r_max / 0.45f, 0.15f);
-  const float d2_cut = d_cut * d_cut;
-  const float min_x = fminf(ax, bx) - d_cut;
-  const float max_x = fmaxf(ax, bx) + d_cut;
-  const float min_y = fminf(ay, by) - d_cut;
-  const float max_y = fmaxf(ay, by) + d_cut;
-  const float min_z = fminf(az, bz) - d_cut;
-  const float max_z = fmaxf(az, bz) + d_cut;
+  const float cx = cam_xyz[c * 3 + 0];
+  const float cy = cam_xyz[c * 3 + 1];
+  const float cz = cam_xyz[c * 3 + 2];
 
   float top[kK];
 #pragma unroll
-  for (int k = 0; k < kK; ++k) top[k] = d2_cut;
+  for (int k = 0; k < kK; ++k) top[k] = FLT_MAX;
 
   for (int p = tid; p < num_points; p += 256) {
     if (init_free_mask != nullptr && init_free_mask[p] != 0u) continue;
@@ -134,8 +124,10 @@ __global__ void compute_capsule_d10_kernel(
     const float py = init_means[p * 3 + 1];
     const float pz = init_means[p * 3 + 2];
     if (!isfinite(px) || !isfinite(py) || !isfinite(pz)) continue;
-    if (px < min_x || px > max_x || py < min_y || py > max_y || pz < min_z || pz > max_z) continue;
-    const float d2 = dist_sq_point_segment(px, py, pz, ax, ay, az, bx, by, bz);
+    const float dx = px - cx;
+    const float dy = py - cy;
+    const float dz = pz - cz;
+    const float d2 = dx * dx + dy * dy + dz * dz;
     if (d2 < top[kK - 1]) {
       int pos = kK - 1;
       while (pos > 0 && d2 < top[pos - 1]) {
@@ -150,7 +142,6 @@ __global__ void compute_capsule_d10_kernel(
   for (int k = 0; k < kK; ++k) s_top[tid][k] = top[k];
   __syncthreads();
 
-  // Parallel sorted merge reduction (256 -> 1)
   for (int stride = 128; stride > 0; stride >>= 1) {
     if (tid < stride) {
       float merged[kK];
@@ -174,9 +165,73 @@ __global__ void compute_capsule_d10_kernel(
   }
 
   if (tid == 0) {
-    const float d10 = sqrtf(fmaxf(s_top[0][kK - 1], 0.0f));
-    const float r_k = (d10 < 0.06f) ? 0.0f : clampf(0.45f * d10, 0.03f, r_max);
-    capsule_segs[c * kCapsuleStride + 6] = r_k;
+    int valid_n = 0;
+    for (int k = 0; k < kK; ++k) {
+      if (s_top[0][k] < 1e30f) ++valid_n;
+    }
+    if (valid_n == 0) {
+      out_d5[c] = 0.0f;
+      out_d10[c] = 0.0f;
+    } else {
+      const int idx5 = min(4, valid_n - 1);
+      const int idx10 = valid_n - 1;
+      out_d5[c] = sqrtf(fmaxf(s_top[0][idx5], 0.0f));
+      out_d10[c] = sqrtf(fmaxf(s_top[0][idx10], 0.0f));
+    }
+  }
+}
+
+// One block (256 threads) per candidate capsule counts initial points inside the capsule (dist < r).
+__global__ void count_points_in_capsules_kernel(
+    int num_capsules,
+    int num_points,
+    const float* __restrict__ capsule_segs,
+    const float* __restrict__ init_means,
+    const uint8_t* __restrict__ init_free_mask,
+    int* __restrict__ out_counts) {
+  __shared__ int s_cnt[256];
+  const int c = blockIdx.x;
+  if (c >= num_capsules) return;
+  const int tid = threadIdx.x;
+
+  const float ax = capsule_segs[c * kCapsuleStride + 0];
+  const float ay = capsule_segs[c * kCapsuleStride + 1];
+  const float az = capsule_segs[c * kCapsuleStride + 2];
+  const float bx = capsule_segs[c * kCapsuleStride + 3];
+  const float by = capsule_segs[c * kCapsuleStride + 4];
+  const float bz = capsule_segs[c * kCapsuleStride + 5];
+  const float r = capsule_segs[c * kCapsuleStride + 6];
+  const float r2 = r * r;
+
+  const float min_x = fminf(ax, bx) - r;
+  const float max_x = fmaxf(ax, bx) + r;
+  const float min_y = fminf(ay, by) - r;
+  const float max_y = fmaxf(ay, by) + r;
+  const float min_z = fminf(az, bz) - r;
+  const float max_z = fmaxf(az, bz) + r;
+
+  int local_cnt = 0;
+  if (r > 0.0f) {
+    for (int p = tid; p < num_points; p += 256) {
+      if (init_free_mask != nullptr && init_free_mask[p] != 0u) continue;
+      const float px = init_means[p * 3 + 0];
+      const float py = init_means[p * 3 + 1];
+      const float pz = init_means[p * 3 + 2];
+      if (px < min_x || px > max_x || py < min_y || py > max_y || pz < min_z || pz > max_z) continue;
+      if (dist_sq_point_segment(px, py, pz, ax, ay, az, bx, by, bz) < r2) {
+        ++local_cnt;
+      }
+    }
+  }
+  s_cnt[tid] = local_cnt;
+  __syncthreads();
+
+  for (int stride = 128; stride > 0; stride >>= 1) {
+    if (tid < stride) s_cnt[tid] += s_cnt[tid + stride];
+    __syncthreads();
+  }
+  if (tid == 0) {
+    out_counts[c] = s_cnt[0];
   }
 }
 
@@ -249,12 +304,10 @@ __global__ void update_state_and_hard_prune_kernel(
     pz = means[i * 3 + 2];
   }
 
-  // Adaptive d10 camera free-space capsule check (disabled in FinalCleanup)
+  // Adaptive v1.2.4 camera free-space capsule check (enabled in Full, CleanupOnly, and FinalCleanup)
   bool in_capsule = false;
-  if (mode != MrnfRefineMode::FinalCleanup &&
-      num_capsules > 0 && cfg.camera_capsule_radius_m > 0.0f &&
-      capsule_segs != nullptr && capsule_chunk_aabbs != nullptr) {
-    const float r_cfg = cfg.camera_capsule_radius_m;
+  if (num_capsules > 0 && capsule_segs != nullptr && capsule_chunk_aabbs != nullptr) {
+    const float r_cfg = cfg.camera_capsule_radius_m;  // <= 0 => uncapped per-capsule adaptive radius
     for (int ch = 0; ch < num_chunks; ++ch) {
       const int base = ch * kCapsuleChunk;
       const int chunk = min(kCapsuleChunk, num_capsules - base);
@@ -272,7 +325,7 @@ __global__ void update_state_and_hard_prune_kernel(
           pz >= s_aabb[2] && pz <= s_aabb[5]) {
         for (int k = 0; k < chunk; ++k) {
           const int off = k * kCapsuleStride;
-          const float rk = fminf(s_segs[off + 6], r_cfg);
+          const float rk = (r_cfg > 0.0f) ? fminf(s_segs[off + 6], r_cfg) : s_segs[off + 6];
           if (rk <= 0.0f) continue;
           const float d2 = dist_sq_point_segment(
               px, py, pz,
@@ -365,15 +418,19 @@ __global__ void update_state_and_hard_prune_kernel(
                                   fmaxf(expf(fminf(ls1, 10.0f)), expf(fminf(ls2, 10.0f))))
                           : 0.0f;
 
+  const float max_ls = finite_ok ? fmaxf(ls0, fmaxf(ls1, ls2)) : 0.0f;
   const bool world_oversize =
-      (mode != MrnfRefineMode::FinalCleanup) &&
       (s_max > cfg.max_world_scale_frac * fmaxf(scene_scale, 1e-3f));
-  const bool dead_basic = !finite_ok || (q_norm2 < 1e-12f) || (op < cfg.min_opacity) || world_oversize;
+  const bool scale_collapse = finite_ok && (max_ls < -23.02585f);  // exp(-23.02585) = 1e-10
+  const bool dead_basic =
+      !finite_ok || (q_norm2 < 1e-12f) || (op < cfg.min_opacity) || world_oversize || scale_collapse;
 
   const int age = iter - birth_iter[i];
   const bool mature_ghost =
-      (iter >= ghost_start) && (op < 0.04f) && (p_blend < 0.04f) &&
-      (total_renders >= 30u) && (age >= grace_iters);
+      (mode == MrnfRefineMode::FinalCleanup)
+          ? (op < 0.04f)
+          : ((iter >= ghost_start) && (op < 0.04f) && (p_blend < 0.04f) &&
+             (total_renders >= 30u) && (age >= grace_iters));
 
   const bool stale_unrendered =
       (iter >= stale_steps) && (unrendered_streak >= uint32_t(min(stale_steps, 65535)));
@@ -543,13 +600,37 @@ __global__ void split_cropbox_flags_kernel(
   }
 }
 
-// Phase 4a: Dead-zone retirement keys (peak_blend < 0.01f, past grace, non-parent)
-__global__ void compute_dead_zone_keys_kernel(
+__global__ void extract_max_log_scale_kernel(
+    int count,
+    const uint8_t* __restrict__ free_mask,
+    const float* __restrict__ log_scales,
+    float* __restrict__ out_keys) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= count) return;
+  if (free_mask[i] != 0u) {
+    out_keys[i] = FLT_MAX;
+    return;
+  }
+  const float ls0 = log_scales[i * 3 + 0];
+  const float ls1 = log_scales[i * 3 + 1];
+  const float ls2 = log_scales[i * 3 + 2];
+  const float m = fmaxf(ls0, fmaxf(ls1, ls2));
+  out_keys[i] = isfinite(m) ? m : FLT_MAX;
+}
+
+// Phase 4a: v1.2.4 retire_lowest_reach keys.
+// Dead rows (peak < 0.01) map to [-1, -0.99) and retire first; live low-reach / translucent
+// haze rows map to clamp(peak / max(op, 0.35), 0, 1). Huge occluded backing splats
+// (max_ls >= covered_log_size_floor && op >= 0.35 && peak >= 0.01 && peak/op < 0.5) are spared.
+__global__ void compute_retire_reach_keys_kernel(
     int count,
     int iter,
     int grace_iters,
+    float covered_log_size_floor,
     const uint8_t* __restrict__ free_mask,
     const uint8_t* __restrict__ is_parent_flag,
+    const float* __restrict__ log_scales,
+    const float* __restrict__ logit_opacities,
     const float* __restrict__ peak_blend,
     const int32_t* __restrict__ birth_iter,
     const uint32_t* __restrict__ visit_state,
@@ -563,10 +644,27 @@ __global__ void compute_dead_zone_keys_kernel(
     out_keys[i] = FLT_MAX;
     return;
   }
-  const float pb = peak_blend[i];
   const uint32_t renders = visit_state[i] & 0xFFFFu;
   const bool past_grace = ((iter - birth_iter[i]) >= grace_iters) || (renders >= 30u);
-  out_keys[i] = (past_grace && pb < 0.01f) ? pb : FLT_MAX;
+  if (!past_grace) {
+    out_keys[i] = FLT_MAX;
+    return;
+  }
+  const float pb = peak_blend[i];
+  const float op = 1.0f / (1.0f + expf(-logit_opacities[i]));
+  if (pb < 0.01f) {
+    out_keys[i] = pb - 1.0f;
+    return;
+  }
+  const float max_ls = fmaxf(log_scales[i * 3 + 0],
+                             fmaxf(log_scales[i * 3 + 1], log_scales[i * 3 + 2]));
+  const float reach = (op > 1e-4f) ? clampf(pb / op, 0.0f, 1.0f) : 1.0f;
+  if (max_ls >= covered_log_size_floor && op >= 0.35f && reach < 0.50f) {
+    out_keys[i] = FLT_MAX;
+    return;
+  }
+  const float denom = fmaxf(op, 0.35f);
+  out_keys[i] = clampf(pb / denom, 0.0f, 1.0f);
 }
 
 // Phase 4b: Unified area-capped visibility + marginal-sensitivity victim keys for 1:1 exchange.
@@ -782,17 +880,21 @@ __global__ void smooth_cov_split_kernel(
   out_reset_slots[k * 2 + 1] = t;
 }
 
-// Phase 5: Rendered-only Solid-relieved decay (with fg_present Sky isolation) + screen-share backstop + needle taming
+// Phase 5: v1.2.4 uniform opacity decay (sparing only huge covered backing splats)
+//          + all-splat scale decay + screen-share backstop + needle taming
 __global__ void post_refine_decay_and_clamp_kernel(
     int count,
     int iter,
+    int grace_iters,
     float t_rem,
+    float covered_log_size_floor,
     MrnfConfig cfg,
     const uint8_t* __restrict__ free_mask,
     const int32_t* __restrict__ birth_iter,
+    const uint32_t* __restrict__ visit_state,
+    const float* __restrict__ peak_blend,
     const uint32_t* __restrict__ rendered_count_accum,
     const float* __restrict__ max_screen_share_accum,
-    const float* __restrict__ transition_total_weight_accum,
     const float* __restrict__ trans_frac_ema,
     float* __restrict__ log_scales,
     float* __restrict__ logit_opacities,
@@ -800,32 +902,28 @@ __global__ void post_refine_decay_and_clamp_kernel(
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= count || free_mask[i] != 0u) return;
   if (birth_iter[i] == iter) return;  // Never decay/clamp splats born or split on this iter
-  if (rendered_count_accum != nullptr && rendered_count_accum[i] == 0u) return;  // Strictly rendered-only
 
-  // 1) Solid-relieved linear-taper opacity decay:
-  //    Converged foreground Solid splats (op >= 0.65) are exempt from downward decay;
-  //    Solid wispy floaters (op <= 0.35) take full 100% decay; Transition & pure-Sky floaters
-  //    (transition_total_weight_accum <= 1e-4f => fg_present=false => g_solid=0) keep relief_non_solid.
-  if (cfg.opacity_decay > 0.0f && t_rem > 0.0f) {
-    const float lop = logit_opacities[i];
-    const float op = 1.0f / (1.0f + expf(-lop));
-    const float one_m_op = 1.0f - op;
-    const float relief_non_solid = 0.25f + 0.75f * (one_m_op * one_m_op);
-    const bool fg_present =
-        (transition_total_weight_accum == nullptr) || (transition_total_weight_accum[i] > 1e-4f);
-    const float f_trans = (trans_frac_ema != nullptr) ? clampf(trans_frac_ema[i], 0.0f, 1.0f) : 0.0f;
-    const float g_solid = fg_present ? clampf(1.0f - 2.0f * f_trans, 0.0f, 1.0f) : 0.0f;
-    const float t_low = clampf((0.65f - op) / (0.65f - 0.35f), 0.0f, 1.0f);
-    const float relief_solid = 0.05f + 0.95f * (t_low * t_low * (3.0f - 2.0f * t_low));
-    const float relief_eff = (1.0f - g_solid) * relief_non_solid + g_solid * relief_solid;
-    const float op_new = clampf(op - cfg.opacity_decay * t_rem * relief_eff, 1e-5f, 1.0f - 1e-5f);
-    logit_opacities[i] = logf(op_new / (1.0f - op_new));
-  }
-
+  const bool was_rendered = (rendered_count_accum == nullptr) || (rendered_count_accum[i] > 0u);
   float ls[3] = {log_scales[i * 3 + 0], log_scales[i * 3 + 1], log_scales[i * 3 + 2]};
   bool scale_dirty = false;
 
-  // 2) Mild rendered-only log-scale decay
+  // 1) Rendered-only uniform opacity decay (v1.2.4: no Solid relief shield; only huge covered backing slowed)
+  if (was_rendered && cfg.opacity_decay > 0.0f && t_rem > 0.0f) {
+    const float lop = logit_opacities[i];
+    const float op = 1.0f / (1.0f + expf(-lop));
+    const float pb = peak_blend ? peak_blend[i] : 1.0f;
+    const uint32_t renders = visit_state ? (visit_state[i] & 0xFFFFu) : 0u;
+    const bool past_grace = ((iter - birth_iter[i]) >= grace_iters) || (renders >= 30u);
+    const float max_ls = fmaxf(ls[0], fmaxf(ls[1], ls[2]));
+    const float reach = (op > 1e-4f) ? clampf(pb / op, 0.0f, 1.0f) : 1.0f;
+    const bool is_covered_huge =
+        past_grace && (max_ls >= covered_log_size_floor) && (op >= 0.35f) && (pb >= 0.01f) && (reach < 0.50f);
+    const float r_mult = is_covered_huge ? reach : 1.0f;
+    const float op_new = clampf(op - cfg.opacity_decay * t_rem * r_mult, 1e-5f, 1.0f - 1e-5f);
+    logit_opacities[i] = logf(op_new / (1.0f - op_new));
+  }
+
+  // 2) All-splat log-scale decay (v1.2.4: hidden oversized splats still shrink)
   if (cfg.scale_decay > 0.0f && t_rem > 0.0f) {
     const float ds = cfg.scale_decay * t_rem;
     for (int d = 0; d < 3; ++d) {
@@ -836,8 +934,8 @@ __global__ void post_refine_decay_and_clamp_kernel(
     }
   }
 
-  // 3) Mild longest-axis-weighted 1.5x screen-share hard clip backstop
-  if (max_screen_share_accum != nullptr && cfg.max_screen_share > 0.0f) {
+  // 3) Longest-axis-weighted 1.5x screen-share hard clip backstop
+  if (was_rendered && max_screen_share_accum != nullptr && cfg.max_screen_share > 0.0f) {
     const float share = max_screen_share_accum[i];
     if (share > cfg.max_screen_share) {
       const float clip_step = logf(fminf(share / cfg.max_screen_share, 1.5f));
@@ -851,7 +949,7 @@ __global__ void post_refine_decay_and_clamp_kernel(
   }
 
   // 4) Continuous semantic needle taming (R_max interpolated between Solid and Transition by trans_frac_ema)
-  if (cfg.solid_elongation_ratio > 1.0f) {
+  if (was_rendered && cfg.solid_elongation_ratio > 1.0f) {
     int ord[3] = {0, 1, 2};
     if (ls[ord[1]] < ls[ord[0]]) { int tmp = ord[0]; ord[0] = ord[1]; ord[1] = tmp; }
     if (ls[ord[2]] < ls[ord[1]]) { int tmp = ord[1]; ord[1] = ord[2]; ord[2] = tmp; }
@@ -881,6 +979,25 @@ __global__ void post_refine_decay_and_clamp_kernel(
     log_scales[i * 3 + 0] = ls[0];
     log_scales[i * 3 + 1] = ls[1];
     log_scales[i * 3 + 2] = ls[2];
+  }
+}
+
+__global__ void polish_screen_share_clip_kernel(
+    int count,
+    float max_screen_share,
+    const uint8_t* __restrict__ free_mask,
+    const float* __restrict__ max_screen_share_accum,
+    float* __restrict__ log_scales) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= count || free_mask[i] != 0u || max_screen_share_accum == nullptr) return;
+  const float share = max_screen_share_accum[i];
+  if (!(share > max_screen_share) || !(max_screen_share > 0.0f)) return;
+  float ls[3] = {log_scales[i * 3 + 0], log_scales[i * 3 + 1], log_scales[i * 3 + 2]};
+  const float clip_step = logf(fminf(share / max_screen_share, 1.5f));
+  const float ls_max_v = fmaxf(ls[0], fmaxf(ls[1], ls[2]));
+  for (int d = 0; d < 3; ++d) {
+    const float w_ax = expf(2.0f * (ls[d] - ls_max_v));
+    log_scales[i * 3 + d] = clampf(ls[d] - clip_step * w_ax, -12.0f, 6.0f);
   }
 }
 
@@ -1052,74 +1169,291 @@ void MrnfController::init(
   target_cap_ = std::max(max_cap, 1);
   capacity_ = std::max(target_cap_, std::max(initial_count, 1));
   num_views_ = std::max(num_views, 1);
+  retire_first_iter_ = -1;
 
-  const float r_max = std::max(max_capsule_radius_m, 0.0f);
+  const float r_max = std::max(max_capsule_radius_m, 0.0f);  // 0 => uncapped v1.2.4 adaptive radius
   const int raw_cams = int(camera_centers_xyz.size() / 3);
-  struct Pt3 { float x, y, z; };
+  const int d10_count = (init_means_count >= 0) ? init_means_count : initial_count;
   std::vector<float> h_segs;
-  constexpr float kDedupMinDist2 = 0.05f * 0.05f;
-  constexpr float kMaxLinkDist2 = 2.0f * 2.0f;
 
-  // Build trajectory segments respecting NaN lens/track breaks and 2m jump gaps
-  std::vector<Pt3> track;
-  auto flush_track = [&]() {
-    if (track.empty()) return;
-    std::vector<uint8_t> linked(track.size(), 0u);
-    for (size_t k = 0; k + 1 < track.size(); ++k) {
-      const Pt3& a = track[k];
-      const Pt3& b = track[k + 1];
-      const float dx = b.x - a.x, dy = b.y - a.y, dz = b.z - a.z;
-      if (dx * dx + dy * dy + dz * dz <= kMaxLinkDist2) {
-        h_segs.insert(h_segs.end(), {a.x, a.y, a.z, b.x, b.y, b.z, r_max});
-        linked[k] = 1u;
-        linked[k + 1] = 1u;
+  if (init_means_dev != nullptr && d10_count > 0 && raw_cams > 0) {
+    // v1.2.4 adaptive camera free-space envelope:
+    //   1) Exact (d5, d10) per camera station -> r_k = min(0.55 * d10[k], 0.85 * d5[k], 1.50 * median_d10)
+    //      (disables station if d5 < 0.06m so walls hugging the lens are never carved; <= 4 points inside!)
+    //   2) Dedup stations within 0.25 * min(r_k, prev.r)
+    //   3) Link nearest + opposite-direction neighbor within 4 * max(r_i, r_j)
+    //   4) Verify each edge against initial cloud (<= 4 points; else retry at 0.60 * r)
+    //   5) Add uncovered station spheres
+    std::vector<float> valid_cam_xyz;
+    valid_cam_xyz.reserve(size_t(raw_cams) * 3);
+    for (int i = 0; i < raw_cams; ++i) {
+      const float x = camera_centers_xyz[size_t(i) * 3 + 0];
+      const float y = camera_centers_xyz[size_t(i) * 3 + 1];
+      const float z = camera_centers_xyz[size_t(i) * 3 + 2];
+      if (std::isfinite(x) && std::isfinite(y) && std::isfinite(z)) {
+        valid_cam_xyz.push_back(x);
+        valid_cam_xyz.push_back(y);
+        valid_cam_xyz.push_back(z);
       }
     }
-    for (size_t k = 0; k < track.size(); ++k) {
-      if (linked[k] == 0u) {
+    const int num_valid_cams = int(valid_cam_xyz.size() / 3);
+    if (num_valid_cams > 0) {
+      GpuBuffer<float> cam_dev;
+      GpuBuffer<float> d5_dev;
+      GpuBuffer<float> d10_dev;
+      cam_dev.upload(valid_cam_xyz, stream);
+      d5_dev.resize(num_valid_cams, stream);
+      d10_dev.resize(num_valid_cams, stream);
+      compute_station_d10_kernel<<<num_valid_cams, 256, 0, stream>>>(
+          num_valid_cams, d10_count, cam_dev.data(), init_means_dev, init_free_mask_dev,
+          d5_dev.data(), d10_dev.data());
+      GSPLAT_CUDA_CHECK(cudaGetLastError());
+      std::vector<float> d5_host(size_t(num_valid_cams), 0.0f);
+      std::vector<float> d10_host(size_t(num_valid_cams), 0.0f);
+      GSPLAT_CUDA_CHECK(cudaMemcpyAsync(
+          d5_host.data(), d5_dev.data(), size_t(num_valid_cams) * sizeof(float),
+          cudaMemcpyDeviceToHost, stream));
+      GSPLAT_CUDA_CHECK(cudaMemcpyAsync(
+          d10_host.data(), d10_dev.data(), size_t(num_valid_cams) * sizeof(float),
+          cudaMemcpyDeviceToHost, stream));
+      GSPLAT_CUDA_CHECK(cudaStreamSynchronize(stream));
+
+      std::vector<float> pos_d10;
+      pos_d10.reserve(size_t(num_valid_cams));
+      for (float v : d10_host) {
+        if (std::isfinite(v) && v > 0.0f) pos_d10.push_back(v);
+      }
+      if (!pos_d10.empty()) {
+        std::nth_element(pos_d10.begin(), pos_d10.begin() + ptrdiff_t(pos_d10.size() / 2), pos_d10.end());
+        const float median_d10 = pos_d10[pos_d10.size() / 2];
+
+        struct KeptCam { float x, y, z, r; };
+        std::vector<KeptCam> kept;
+        kept.reserve(size_t(num_valid_cams));
+        for (int k = 0; k < num_valid_cams; ++k) {
+          const float d5k = d5_host[size_t(k)];
+          const float d10k = d10_host[size_t(k)];
+          if (!std::isfinite(d10k) || !(d10k > 0.0f) || !(d5k >= 0.06f)) continue;
+          float rk = std::min({0.55f * d10k, 0.85f * d5k, 1.50f * median_d10});
+          if (r_max > 0.0f) rk = std::min(rk, r_max);
+          if (!(rk > 1e-4f)) continue;
+          const float cx = valid_cam_xyz[size_t(k) * 3 + 0];
+          const float cy = valid_cam_xyz[size_t(k) * 3 + 1];
+          const float cz = valid_cam_xyz[size_t(k) * 3 + 2];
+          bool too_close = false;
+          for (const auto& prev : kept) {
+            const float dx = cx - prev.x, dy = cy - prev.y, dz = cz - prev.z;
+            const float min_sep = 0.25f * std::min(rk, prev.r);
+            if (dx * dx + dy * dy + dz * dz < min_sep * min_sep) {
+              too_close = true;
+              break;
+            }
+          }
+          if (!too_close) kept.push_back({cx, cy, cz, rk});
+        }
+
+        const int num_kept = int(kept.size());
+        std::vector<std::pair<int, int>> candidate_edges;
+        for (int i = 0; i < num_kept; ++i) {
+          int j1 = -1;
+          float best_d2_1 = FLT_MAX;
+          float dir1[3] = {0.0f, 0.0f, 0.0f};
+          for (int j = 0; j < num_kept; ++j) {
+            if (j == i) continue;
+            const float dx = kept[size_t(j)].x - kept[size_t(i)].x;
+            const float dy = kept[size_t(j)].y - kept[size_t(i)].y;
+            const float dz = kept[size_t(j)].z - kept[size_t(i)].z;
+            const float d2 = dx * dx + dy * dy + dz * dz;
+            const float max_link = 4.0f * std::max(kept[size_t(i)].r, kept[size_t(j)].r);
+            if (d2 > 0.0f && d2 <= max_link * max_link && d2 < best_d2_1) {
+              best_d2_1 = d2;
+              j1 = j;
+              const float inv_d = 1.0f / std::sqrt(d2);
+              dir1[0] = dx * inv_d;
+              dir1[1] = dy * inv_d;
+              dir1[2] = dz * inv_d;
+            }
+          }
+          if (j1 >= 0) {
+            candidate_edges.emplace_back(std::min(i, j1), std::max(i, j1));
+            int j2 = -1;
+            float best_d2_2 = FLT_MAX;
+            for (int j = 0; j < num_kept; ++j) {
+              if (j == i || j == j1) continue;
+              const float dx = kept[size_t(j)].x - kept[size_t(i)].x;
+              const float dy = kept[size_t(j)].y - kept[size_t(i)].y;
+              const float dz = kept[size_t(j)].z - kept[size_t(i)].z;
+              const float d2 = dx * dx + dy * dy + dz * dz;
+              const float max_link = 4.0f * std::max(kept[size_t(i)].r, kept[size_t(j)].r);
+              if (d2 > 0.0f && d2 <= max_link * max_link && d2 < best_d2_2) {
+                const float inv_d = 1.0f / std::sqrt(d2);
+                const float dot = (dx * inv_d) * dir1[0] + (dy * inv_d) * dir1[1] + (dz * inv_d) * dir1[2];
+                if (dot < 0.0f) {
+                  best_d2_2 = d2;
+                  j2 = j;
+                }
+              }
+            }
+            if (j2 >= 0) {
+              candidate_edges.emplace_back(std::min(i, j2), std::max(i, j2));
+            }
+          }
+        }
+        std::sort(candidate_edges.begin(), candidate_edges.end());
+        candidate_edges.erase(std::unique(candidate_edges.begin(), candidate_edges.end()),
+                              candidate_edges.end());
+
+        std::vector<float> max_incident_r(size_t(num_kept), 0.0f);
+        std::vector<float> max_sphere_r(size_t(num_kept), 0.0f);
+        for (int i = 0; i < num_kept; ++i) max_sphere_r[size_t(i)] = kept[size_t(i)].r;
+        auto verify_edges = [&](const std::vector<float>& cand_segs, std::vector<int>& counts_out) {
+          const int nc = int(cand_segs.size() / kCapsuleStride);
+          counts_out.assign(size_t(nc), 0);
+          if (nc <= 0) return;
+          GpuBuffer<float> cand_dev;
+          GpuBuffer<int> cnt_dev;
+          cand_dev.upload(cand_segs, stream);
+          cnt_dev.resize(nc, stream);
+          count_points_in_capsules_kernel<<<nc, 256, 0, stream>>>(
+              nc, d10_count, cand_dev.data(), init_means_dev, init_free_mask_dev, cnt_dev.data());
+          GSPLAT_CUDA_CHECK(cudaGetLastError());
+          GSPLAT_CUDA_CHECK(cudaMemcpyAsync(
+              counts_out.data(), cnt_dev.data(), size_t(nc) * sizeof(int),
+              cudaMemcpyDeviceToHost, stream));
+          GSPLAT_CUDA_CHECK(cudaStreamSynchronize(stream));
+        };
+
+        if (!candidate_edges.empty()) {
+          std::vector<float> cand_segs;
+          cand_segs.reserve(candidate_edges.size() * kCapsuleStride);
+          for (const auto& [u, v] : candidate_edges) {
+            const float r_cap = std::min(kept[size_t(u)].r, kept[size_t(v)].r);
+            cand_segs.insert(cand_segs.end(),
+                             {kept[size_t(u)].x, kept[size_t(u)].y, kept[size_t(u)].z,
+                              kept[size_t(v)].x, kept[size_t(v)].y, kept[size_t(v)].z, r_cap});
+          }
+          std::vector<int> counts;
+          verify_edges(cand_segs, counts);
+
+          std::vector<int> fb_edge_idx;
+          std::vector<float> fb_segs;
+          for (size_t c = 0; c < candidate_edges.size(); ++c) {
+            const int u = candidate_edges[c].first;
+            const int v = candidate_edges[c].second;
+            const float r_cap = std::min(kept[size_t(u)].r, kept[size_t(v)].r);
+            if (counts[c] <= 4) {
+              max_incident_r[size_t(u)] = std::max(max_incident_r[size_t(u)], r_cap);
+              max_incident_r[size_t(v)] = std::max(max_incident_r[size_t(v)], r_cap);
+              h_segs.insert(h_segs.end(),
+                            cand_segs.begin() + ptrdiff_t(c * kCapsuleStride),
+                            cand_segs.begin() + ptrdiff_t((c + 1) * kCapsuleStride));
+            } else {
+              const float r_fb = 0.60f * r_cap;
+              // Never allow endpoint station spheres to bulge past a wall-shrunk corridor!
+              max_sphere_r[size_t(u)] = std::min(max_sphere_r[size_t(u)], r_fb);
+              max_sphere_r[size_t(v)] = std::min(max_sphere_r[size_t(v)], r_fb);
+              if (r_fb > 1e-4f) {
+                fb_edge_idx.push_back(int(c));
+                fb_segs.insert(fb_segs.end(),
+                               {kept[size_t(u)].x, kept[size_t(u)].y, kept[size_t(u)].z,
+                                kept[size_t(v)].x, kept[size_t(v)].y, kept[size_t(v)].z, r_fb});
+              }
+            }
+          }
+          if (!fb_edge_idx.empty()) {
+            std::vector<int> fb_counts;
+            verify_edges(fb_segs, fb_counts);
+            for (size_t fi = 0; fi < fb_edge_idx.size(); ++fi) {
+              const int c = fb_edge_idx[fi];
+              const int u = candidate_edges[size_t(c)].first;
+              const int v = candidate_edges[size_t(c)].second;
+              if (fb_counts[fi] <= 4) {
+                const float r_fb = 0.60f * std::min(kept[size_t(u)].r, kept[size_t(v)].r);
+                max_incident_r[size_t(u)] = std::max(max_incident_r[size_t(u)], r_fb);
+                max_incident_r[size_t(v)] = std::max(max_incident_r[size_t(v)], r_fb);
+                h_segs.insert(h_segs.end(),
+                              fb_segs.begin() + ptrdiff_t(fi * kCapsuleStride),
+                              fb_segs.begin() + ptrdiff_t((fi + 1) * kCapsuleStride));
+              } else {
+                max_sphere_r[size_t(u)] = 0.0f;
+                max_sphere_r[size_t(v)] = 0.0f;
+              }
+            }
+          }
+        }
+        for (int i = 0; i < num_kept; ++i) {
+          const float r_sph = max_sphere_r[size_t(i)];
+          if (r_sph > max_incident_r[size_t(i)] + 1e-4f) {
+            h_segs.insert(h_segs.end(),
+                          {kept[size_t(i)].x, kept[size_t(i)].y, kept[size_t(i)].z,
+                           kept[size_t(i)].x, kept[size_t(i)].y, kept[size_t(i)].z,
+                           r_sph});
+          }
+        }
+      }
+    }
+  } else if (raw_cams > 0) {
+    // Fallback when no initial point cloud is supplied (e.g. isolated unit tests)
+    const float r_fb = (r_max > 0.0f) ? r_max : 0.15f;
+    struct Pt3 { float x, y, z; };
+    constexpr float kDedupMinDist2 = 0.05f * 0.05f;
+    constexpr float kMaxLinkDist2 = 2.0f * 2.0f;
+    std::vector<Pt3> track;
+    auto flush_track = [&]() {
+      if (track.empty()) return;
+      std::vector<uint8_t> linked(track.size(), 0u);
+      for (size_t k = 0; k + 1 < track.size(); ++k) {
         const Pt3& a = track[k];
-        h_segs.insert(h_segs.end(), {a.x, a.y, a.z, a.x, a.y, a.z, r_max});
+        const Pt3& b = track[k + 1];
+        const float dx = b.x - a.x, dy = b.y - a.y, dz = b.z - a.z;
+        if (dx * dx + dy * dy + dz * dz <= kMaxLinkDist2) {
+          h_segs.insert(h_segs.end(), {a.x, a.y, a.z, b.x, b.y, b.z, r_fb});
+          linked[k] = 1u;
+          linked[k + 1] = 1u;
+        }
       }
+      for (size_t k = 0; k < track.size(); ++k) {
+        if (linked[k] == 0u) {
+          const Pt3& a = track[k];
+          h_segs.insert(h_segs.end(), {a.x, a.y, a.z, a.x, a.y, a.z, r_fb});
+        }
+      }
+      track.clear();
+    };
+    for (int i = 0; i < raw_cams; ++i) {
+      const Pt3 p{
+          camera_centers_xyz[size_t(i) * 3 + 0],
+          camera_centers_xyz[size_t(i) * 3 + 1],
+          camera_centers_xyz[size_t(i) * 3 + 2]};
+      if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) {
+        flush_track();
+        continue;
+      }
+      if (!track.empty()) {
+        const float dx = p.x - track.back().x;
+        const float dy = p.y - track.back().y;
+        const float dz = p.z - track.back().z;
+        if (dx * dx + dy * dy + dz * dz < kDedupMinDist2) continue;
+      }
+      track.push_back(p);
     }
-    track.clear();
-  };
-
-  for (int i = 0; i < raw_cams; ++i) {
-    const Pt3 p{
-        camera_centers_xyz[size_t(i) * 3 + 0],
-        camera_centers_xyz[size_t(i) * 3 + 1],
-        camera_centers_xyz[size_t(i) * 3 + 2]};
-    if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) {
-      flush_track();
-      continue;
-    }
-    if (!track.empty()) {
-      const float dx = p.x - track.back().x;
-      const float dy = p.y - track.back().y;
-      const float dz = p.z - track.back().z;
-      if (dx * dx + dy * dy + dz * dz < kDedupMinDist2) continue;
-    }
-    track.push_back(p);
+    flush_track();
   }
-  flush_track();
 
   num_capsules_ = int(h_segs.size() / kCapsuleStride);
   num_capsule_chunks_ = (num_capsules_ + kCapsuleChunk - 1) / kCapsuleChunk;
   if (num_capsules_ > 0) {
     capsule_segs_.upload(h_segs, stream);
-    const int d10_count = (init_means_count >= 0) ? init_means_count : initial_count;
-    if (init_means_dev != nullptr && d10_count > 0 && r_max > 0.0f) {
-      compute_capsule_d10_kernel<<<num_capsules_, 256, 0, stream>>>(
-          num_capsules_, d10_count, r_max, init_means_dev, init_free_mask_dev, capsule_segs_.data());
-      GSPLAT_CUDA_CHECK(cudaGetLastError());
-    }
     std::vector<float> h_aabbs(size_t(num_capsule_chunks_) * 6);
     for (int ch = 0; ch < num_capsule_chunks_; ++ch) {
       const int c0 = ch * kCapsuleChunk;
       const int c1 = std::min(c0 + kCapsuleChunk, num_capsules_);
       float min_x = FLT_MAX, min_y = FLT_MAX, min_z = FLT_MAX;
       float max_x = -FLT_MAX, max_y = -FLT_MAX, max_z = -FLT_MAX;
+      float ch_r_max = 0.0f;
       for (int c = c0; c < c1; ++c) {
+        const float rc = h_segs[size_t(c) * kCapsuleStride + 6];
+        ch_r_max = std::max(ch_r_max, rc);
         for (int ep = 0; ep < 2; ++ep) {
           const int off = c * kCapsuleStride + ep * 3;
           min_x = std::min(min_x, h_segs[size_t(off) + 0]);
@@ -1130,13 +1464,12 @@ void MrnfController::init(
           max_z = std::max(max_z, h_segs[size_t(off) + 2]);
         }
       }
-      // Pad chunk AABB by upper bound r_max so per-segment r_k <= r_max is always covered
-      h_aabbs[size_t(ch) * 6 + 0] = min_x - r_max;
-      h_aabbs[size_t(ch) * 6 + 1] = min_y - r_max;
-      h_aabbs[size_t(ch) * 6 + 2] = min_z - r_max;
-      h_aabbs[size_t(ch) * 6 + 3] = max_x + r_max;
-      h_aabbs[size_t(ch) * 6 + 4] = max_y + r_max;
-      h_aabbs[size_t(ch) * 6 + 5] = max_z + r_max;
+      h_aabbs[size_t(ch) * 6 + 0] = min_x - ch_r_max;
+      h_aabbs[size_t(ch) * 6 + 1] = min_y - ch_r_max;
+      h_aabbs[size_t(ch) * 6 + 2] = min_z - ch_r_max;
+      h_aabbs[size_t(ch) * 6 + 3] = max_x + ch_r_max;
+      h_aabbs[size_t(ch) * 6 + 4] = max_y + ch_r_max;
+      h_aabbs[size_t(ch) * 6 + 5] = max_z + ch_r_max;
     }
     capsule_chunk_aabbs_.upload(h_aabbs, stream);
   } else {
@@ -1172,6 +1505,7 @@ void MrnfController::init(
 
 void MrnfController::on_checkpoint_restore(int restored_iter, int count, cudaStream_t stream) {
   const int n = std::min(std::max(count, 0), capacity_);
+  retire_first_iter_ = -1;
   peak_blend_.zero(stream);
   sens_ema_.zero(stream);
   sens_views_ema_.zero(stream);
@@ -1199,6 +1533,18 @@ MrnfRefineStats MrnfController::refine(
   out_reset_slots.clear();
 
   if (model.count <= 0) return stats;
+  if (mode == MrnfRefineMode::PolishClip) {
+    if (model.max_screen_share_accum != nullptr && cfg.max_screen_share > 0.0f) {
+      const int pb = (model.count + 255) / 256;
+      polish_screen_share_clip_kernel<<<pb, 256, 0, stream>>>(
+          model.count, cfg.max_screen_share, model.free_mask, model.max_screen_share_accum, model.log_scales);
+      GSPLAT_CUDA_CHECK(cudaMemsetAsync(
+          model.max_screen_share_accum, 0, size_t(capacity_) * sizeof(float), stream));
+    }
+    stats.active_count = model.count;
+    stats.new_count = model.count;
+    return stats;
+  }
   if (mode == MrnfRefineMode::Full && iter >= cfg.stop_refine) return stats;
 
   const int n = model.count;
@@ -1439,18 +1785,47 @@ MrnfRefineStats MrnfController::refine(
       n_actual_parents = n_oversize + n_need;
     }
 
+    // Compute covered-backing size floor = median_max_log_scale + log(6.0) (v1.2.4 MRNF_KEEP_COVERED_SIZE_FACTOR)
+    float covered_log_size_floor = FLT_MAX;
+    if (active_count > 0) {
+      extract_max_log_scale_kernel<<<blocks, 256, 0, stream>>>(
+          n, model.free_mask, model.log_scales, keys_in_.data());
+      size_t tmp_bytes = 0;
+      cub::DeviceRadixSort::SortKeys(
+          nullptr, tmp_bytes, keys_in_.data(), keys_out_.data(), n, 0, 32, stream);
+      cub_tmp_.resize(std::max(tmp_bytes, size_t(1)), stream);
+      cub::DeviceRadixSort::SortKeys(
+          cub_tmp_.data(), tmp_bytes, keys_in_.data(), keys_out_.data(), n, 0, 32, stream);
+      const int med_idx = std::min(active_count / 2, n - 1);
+      GSPLAT_CUDA_CHECK(cudaMemcpyAsync(
+          h_f32_scratch_.data(), keys_out_.data() + med_idx, sizeof(float),
+          cudaMemcpyDeviceToHost, stream));
+      GSPLAT_CUDA_CHECK(cudaStreamSynchronize(stream));
+      const float med_ls = h_f32_scratch_.data()[0];
+      if (std::isfinite(med_ls) && med_ls < 1e20f) {
+        covered_log_size_floor = med_ls + std::log(6.0f);
+      }
+    }
+
     // =========================================================================
-    // Phase 4a: Dead-zone retirement (peak_blend < 0.01f, up to 1% cap)
+    // Phase 4a: v1.2.4 retire_lowest_reach (dead rows first, then lowest peak/max(op, 0.35),
+    //           1.5% linear taper from first refine at cap -> 0 at grow_until_iter)
     // =========================================================================
     int n_dead_retired = 0;
-    if (at_cap && iter < cfg.stop_refine) {
-      const int total_cap = std::max(1, int(std::ceil(0.04 * double(active_count))));
-      const int dead_cap = std::min(
-          std::max(1, int(std::ceil(0.01 * double(active_count)))),
-          std::max(0, total_cap - n_pruned));
+    if (at_cap && iter < cfg.grow_until_iter) {
+      if (retire_first_iter_ < 0) {
+        retire_first_iter_ = iter;
+      }
+      const float span = float(std::max(cfg.grow_until_iter - retire_first_iter_, 1));
+      const float taper = std::clamp(float(cfg.grow_until_iter - iter) / span, 0.0f, 1.0f);
+      const int total_cap = std::max(1, int(std::ceil(total_churn_frac * double(active_count))));
+      const int reach_quota = int(std::lround(0.015 * double(active_count) * double(taper)));
+      const int dead_cap = std::min(reach_quota, std::max(0, total_cap - n_pruned));
       if (dead_cap > 0) {
-        compute_dead_zone_keys_kernel<<<blocks, 256, 0, stream>>>(
-            n, iter, grace_iters, model.free_mask, is_parent_flag_.data(),
+        compute_retire_reach_keys_kernel<<<blocks, 256, 0, stream>>>(
+            n, iter, grace_iters, covered_log_size_floor,
+            model.free_mask, is_parent_flag_.data(),
+            model.log_scales, model.logit_opacities,
             peak_blend_.data(), birth_iter_.data(), visit_state_.data(),
             keys_in_.data(), idx_in_.data());
 
@@ -1564,7 +1939,7 @@ MrnfRefineStats MrnfController::refine(
     }
 
     // =========================================================================
-    // Phase 5: Rendered-only gentle decay + screen-share backstop + needle taming
+    // Phase 5: Uniform opacity decay + all-splat scale decay + screen-share backstop + needle taming
     // =========================================================================
     if (new_total_count > 0) {
       const float t_rem = std::clamp(
@@ -1572,15 +1947,20 @@ MrnfRefineStats MrnfController::refine(
       int* needle_cnt_dev = counters_.data() + kNumPruneCounters + 3;
       GSPLAT_CUDA_CHECK(cudaMemsetAsync(needle_cnt_dev, 0, sizeof(int), stream));
       post_refine_decay_and_clamp_kernel<<<(new_total_count + 255) / 256, 256, 0, stream>>>(
-          new_total_count, iter, t_rem, cfg,
-          model.free_mask, birth_iter_.data(), model.rendered_count_accum,
-          model.max_screen_share_accum, model.transition_total_weight_accum, trans_frac_ema_.data(),
+          new_total_count, iter, grace_iters, t_rem, covered_log_size_floor, cfg,
+          model.free_mask, birth_iter_.data(), visit_state_.data(), peak_blend_.data(),
+          model.rendered_count_accum, model.max_screen_share_accum, trans_frac_ema_.data(),
           model.log_scales, model.logit_opacities, needle_cnt_dev);
       GSPLAT_CUDA_CHECK(cudaMemcpyAsync(
           h_int_scratch_.data(), needle_cnt_dev, sizeof(int), cudaMemcpyDeviceToHost, stream));
       GSPLAT_CUDA_CHECK(cudaStreamSynchronize(stream));
       stats.clamped_needles = h_int_scratch_.data()[0];
     }
+  } else if (mode == MrnfRefineMode::FinalCleanup && new_total_count > 0 &&
+             model.max_screen_share_accum != nullptr && cfg.max_screen_share > 0.0f) {
+    polish_screen_share_clip_kernel<<<(new_total_count + 255) / 256, 256, 0, stream>>>(
+        new_total_count, cfg.max_screen_share, model.free_mask,
+        model.max_screen_share_accum, model.log_scales);
   }
 
   model.count = new_total_count;

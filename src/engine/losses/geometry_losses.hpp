@@ -49,9 +49,18 @@ DepthAnchor fit_camera_depth_anchor_fisheye(const CameraFrameMeta& cam,
 struct GeometryLossConfig {
   bool use_depth_loss = true;
   float depth_loss_weight = 1.0f;
-  float depth_grad_weight = 0.5f;      // 4-neighbor inverse-depth spatial gradient alignment weight
-  float depth_grad_jump_rel = 0.05f;   // Skip gradient pairs across >5% depth discontinuities
-  float depth_late_floor = 0.10f;      // Exponential decay 1.0 -> 0.10x across [0, total_iterations]
+  float depth_grad_weight = 0.80f;      // 4-neighbor log-depth gradient alignment multiplier (0.20*0.80=0.16)
+  float depth_median_weight = 0.80f;    // Direct median_depth supervision multiplier (0.20*0.80=0.16, starts at normal_start_iter)
+  float depth_grad_jump_rel = 0.035f;   // v1.2.4 kMetricEdgeRelJump: skip interior/gradient pairs across >3.5% depth jumps
+  float depth_deadband_abs_m = 0.015f;  // v1.2.4 kMetricDeadbandAbsM: 1.5 cm absolute deadband
+  float depth_deadband_rel = 0.008f;    // v1.2.4 kMetricDeadbandRel: 0.8% relative deadband
+  float depth_huber_delta = 0.05f;      // v1.2.4 kMetricHuberDelta: 5% Huber transition (constant L1 slope above)
+  float depth_grad_huber_delta = 0.03f; // v1.2.4 kMetricGradHuberDelta: 3% gradient Huber transition
+  float depth_late_floor = 0.05f;       // Exponential decay 1.0 -> 0.05x across [0, total_iterations]
+
+  // v1.2.4 per-ray free-space & behind-surface opacity supervision (ramps 8%->20%, shallow +-1.2/1.5cm slab at >=14%)
+  float free_space_weight = 0.08f;
+  float behind_surface_weight = 0.80f;
 
   // Schedules (0 = no delay/decay for isolated unit tests).
   int total_iterations = 0;
@@ -61,17 +70,17 @@ struct GeometryLossConfig {
 
   bool use_normal_loss = true;
   float normal_loss_weight = 0.015f;
-  float normal_consistency_weight = 0.005f;
+  float normal_consistency_weight = 0.0f;  // Off by default (sg(n_d) bakes depth waves into splat normals)
   float normal_fade_start_fraction = 0.60f;
   float normal_late_floor = 0.25f;
   float transition_normal_scale = 0.15f;
-  float normal_error_map_weight = 0.06f;
+  float normal_error_map_weight = 0.0f;    // Off by default (prevents noisy normals from splitting flat walls)
   float normal_error_map_deadband = 0.0603f;  // 1 - cos(20 deg)
 
   float depth_distortion_weight = 0.010f;
-  float distortion_late_multiplier = 1.5f;
+  float distortion_late_multiplier = 1.0f;
   float transition_distortion_scale = 0.33f;
-  float distortion_alpha_floor = 0.80f;
+  float distortion_alpha_floor = 0.50f;
   float distortion_saturation = 0.12f;
 
   float edge_beta = 4.0f;
@@ -114,20 +123,73 @@ struct GeometryLossOutput {
   float* v_normal_cam_value_only = nullptr;      // [3, H, W] (overwritten by Pass 1, += by Pass 2)
   float* pixel_error_map = nullptr;              // [H, W] optional MRNF error map (accumulated +=)
 
+  // Optional v1.2.4 per-ray prior maps populated when non-null (passed directly to rasterize_backward)
+  float* free_space_limit = nullptr;             // [H, W] > 0 conservative empty-air ceiling (m)
+  float* free_space_weight = nullptr;            // [H, W] per-pixel free-space penalty weight
+  float* behind_surface_limit = nullptr;         // [H, W] > 0 behind-kill, -2 glass, -1 opaque edge/transition
+  float* behind_surface_weight = nullptr;        // [H, W] per-pixel behind-surface penalty weight
+  float* prior_surface_depth = nullptr;          // [H, W] > 0 solid prior depth, < 0 -dc on transition
+
   float depth_loss = 0.0f;
   float normal_loss = 0.0f;
   float distortion_loss = 0.0f;
 };
+
+struct BehindEvidenceBuffers {
+  float* step_front = nullptr;     // [N] per-step front-surface blend mass sum (zeroed after fold)
+  float* step_back = nullptr;      // [N] per-step behind-surface blend mass sum (zeroed after fold)
+  float* step_confirm = nullptr;   // [N] per-step depth-consistent front confirmation mass (zeroed after fold)
+  float* front_ema = nullptr;      // [N] persistent front evidence EMA
+  float* back_ema = nullptr;       // [N] persistent behind evidence EMA
+  float* obs_ema = nullptr;        // [N] persistent observation maturity EMA
+  float* front_confirm = nullptr;  // [N] persistent multi-view front-surface confirmation count
+  float* distrust = nullptr;       // [N] output ghost confidence in [0, 1]
+};
+
+// v1.2.4 sparse per-step behind-surface evidence fold (exact mrnf_retire_kernels.cu parity).
+void launch_update_behind_evidence_sparse(
+    const BehindEvidenceBuffers& buf,
+    int splat_count,
+    const int32_t* vis_gids,
+    int vis_count,
+    cudaStream_t stream = nullptr);
+
+// Sparse per-visible-splat cropbox membership mask (1 = inside cropbox or cropbox disabled).
+void launch_fill_splat_in_roi_sparse(
+    const float* means,
+    const OrientedCropBox& cropbox,
+    int splat_count,
+    const int32_t* vis_gids,
+    int vis_count,
+    uint8_t* out_in_roi_mask,
+    cudaStream_t stream = nullptr);
+
+// Zero persistent behind-evidence EMAs at newly split / recycled MRNF slots.
+void launch_reset_behind_evidence_slots(
+    const BehindEvidenceBuffers& buf,
+    const int* reset_slots,
+    int num_reset,
+    int splat_count,
+    cudaStream_t stream = nullptr);
+
+// Permute persistent behind-evidence EMAs after Morton Z-order / cropbox compaction.
+void launch_permute_behind_evidence(
+    const BehindEvidenceBuffers& buf,
+    const int* new_to_old,
+    int new_count,
+    raster::ScratchAllocator scratch,
+    cudaStream_t stream = nullptr);
 
 class GeometryLossRunner {
  public:
   GeometryLossRunner() = default;
   ~GeometryLossRunner() = default;
 
-  // Two-pass geometry supervision pipeline:
-  //   Pass 1: Anchored-SSI inverse-depth Geman-McClure + 4-neighbor gradient alignment (value_only)
+  // Multi-pass geometry supervision pipeline:
+  //   Pass 1: v1.2.4 metric deadband_huber depth (expected + direct median + 4-neighbor log-depth gradient)
   //           + decoupled camera-space splat normal (n_r, 60%->100% cosine to 0.25x)
-  //           + rendered-depth-smooth saturated depth distortion & mean-median consistency + MRNF error map.
+  //           + v1.2.4 L1/sqrt depth distortion & log-Charbonnier mean-median consistency + MRNF error map
+  //           + v1.2.4 per-ray free_space / behind_surface / shallow +-1.2-1.5cm slab / prior_surface_depth maps.
   //   Pass 2: Native fisheye/SO(3)-RS ray-space intrinsic normal consistency n_r <-> sg(n_d^exp(s=2))
   //           with tight continuity & single-surface coherence gate.
   void compute(const GeometryLossConfig& cfg,
@@ -142,8 +204,8 @@ class GeometryLossRunner {
 
  private:
   GpuBuffer<float> scalar_accum_;        // [4]: depth_data, depth_grad, normal, distortion
-  GpuBuffer<double> depth_stats_accum_;  // [6]: pass-1/2 double reduction accumulators
-  GpuBuffer<float> depth_finals_;        // [6]: valid, floor_f, mean_d, std_d, sigma_d_frame, reserved
+  GpuBuffer<double> depth_stats_accum_;  // [3]: sum_aw, sum_w, sum_wz
+  GpuBuffer<float> depth_finals_;        // [3]: valid, floor_f, inv_norm_depth
   PinnedBuffer<float> h_scalars_;        // [4]
 };
 

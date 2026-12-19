@@ -146,52 +146,97 @@ __device__ __forceinline__ float rgb_sobel_grad_mag(
   return fminf(sqrtf(gx * gx + gy * gy), 1.0f);
 }
 
-// Strictly redescending Geman-McClure M-estimator:
-//   rho(x) = 0.5 * x^2 / (1 + x^2)
-//   psi(x) = x / (1 + x^2)^2   (peaks at |x| = 1/sqrt(3) ~ 0.577, decays to 0 for gross outliers)
-__device__ __forceinline__ float gm_rho(float x) {
-  const float x2 = x * x;
-  return 0.5f * x2 / (1.0f + x2);
+// v1.2.4 metric deadband-Huber depth loss (constant L1 restoring force above deadband + kappa).
+__device__ __forceinline__ float deadband_huber_val(float r, float deadband, float kappa) {
+  const float ar = fabsf(r) - deadband;
+  if (ar <= 0.0f) return 0.0f;
+  return (ar <= kappa) ? (0.5f * ar * ar / kappa) : (ar - 0.5f * kappa);
 }
 
-__device__ __forceinline__ float gm_psi(float x) {
-  const float x2 = x * x;
-  const float den = 1.0f + x2;
-  return x / (den * den);
+__device__ __forceinline__ float deadband_huber_grad(float r, float deadband, float kappa) {
+  const float ar = fabsf(r) - deadband;
+  if (ar <= 0.0f) return 0.0f;
+  const float s = (r > 0.0f) ? 1.0f : -1.0f;
+  return s * ((ar <= kappa) ? (ar / kappa) : 1.0f);
 }
 
-__device__ __forceinline__ float deadband_residual(float r, float delta) {
-  const float ar = fabsf(r);
-  if (ar <= delta) return 0.0f;
-  return (r > 0.0f) ? (ar - delta) : -(ar - delta);
-}
+constexpr float kMetricMinTargetDepth = 0.05f;
+constexpr float kMetricMedianMinAlpha = 0.50f;
+constexpr float kFreeSpaceAbsMarginM = 0.10f;
+constexpr float kFreeSpaceRelMargin = 0.06f;
+constexpr float kFreeSpaceMinLimitM = 0.15f;
+constexpr float kFreeSpaceGrossRelRatio = 0.65f;
+constexpr float kFreeSpaceGrossAbsGapM = 0.35f;
+constexpr float kFreeSpaceMacroRelRatio = 0.75f;
+constexpr float kFreeSpaceMacroAbsGapM = 0.85f;
+constexpr float kFreeSpaceSmoothPatchRel = 0.25f;
+constexpr float kFreeSpaceGrossAbsMarginM = 0.25f;
+constexpr float kFreeSpaceGrossRelMargin = 0.15f;
+constexpr float kFreeSpaceGrossWeightScale = 2.5f;
+constexpr int kFreeSpaceCrossRadius = 5;
+constexpr float kBehindSmoothPatchRel = 0.12f;
+constexpr float kBehindMedGlassAbsM = 0.50f;
+constexpr float kBehindMedGlassRel = 0.35f;
+constexpr float kBehindAbsMarginM = 0.06f;
+constexpr float kBehindRelMargin = 0.035f;
+constexpr float kBehindShallowFlatPatchRel = 0.05f;
+constexpr float kBehindShallowConfirmAbsTolM = 0.05f;
+constexpr float kBehindShallowConfirmRelTol = 0.03f;
+constexpr float kBehindShallowMedSmoothAbsM = 0.015f;
+constexpr float kBehindShallowMedSmoothRel = 0.015f;
+constexpr float kBehindShallowAbsMarginM = 0.012f;
+constexpr float kBehindShallowRelMargin = 0.008f;
+constexpr float kFreeSpaceShallowAbsMarginM = 0.015f;
+constexpr float kFreeSpaceShallowRelMargin = 0.010f;
 
-struct DepthPixelSample {
-  bool ok = false;
-  float a_safe = 1.0f;
-  float d_pred = 0.0f;
-  float z_prior = 0.0f;
-  float p = 0.0f;
-  float d = 0.0f;
-  float delta_q = 0.0f;
-  float sigma_eff = 1.0f;
-  float w_pix = 0.0f;
-};
-
-__device__ __forceinline__ DepthPixelSample load_depth_pixel(
+__device__ __forceinline__ bool sample_anchored_metric_depth(
     int x, int y, int W, int H,
     int sup_W, int sup_H,
     float d_min, float d_max,
     float anc_a, float anc_b,
-    float floor_f, float sigma_d_frame,
-    float inv_norm,
+    float floor_f,
+    const uint16_t* __restrict__ depth_u16,
+    float& out_d_gt) {
+  float z_prior = 0.0f;
+  if (!sample_depth_u16_smooth(x, y, W, H, sup_W, sup_H, d_min, d_max, depth_u16, z_prior)) {
+    return false;
+  }
+  float d_gt = z_prior;
+  if (anc_a != 1.0f || anc_b != 0.0f) {
+    const float inv_z_f = 1.0f / (z_prior + floor_f);
+    const float d_inv = anc_a * inv_z_f + anc_b;
+    if (!(d_inv > 0.0f) || !isfinite(d_inv)) return false;
+    d_gt = (1.0f / d_inv) - floor_f;
+  }
+  if (!(d_gt >= kMetricMinTargetDepth) || !isfinite(d_gt)) return false;
+  out_d_gt = d_gt;
+  return true;
+}
+
+struct MetricDepthSample {
+  bool ok = false;
+  bool interior = false;
+  float alpha = 1.0f;
+  float aw = 0.0f;
+  float e = 0.0f;
+  float d_gt = 0.0f;
+};
+
+template <bool CheckInterior>
+__device__ __forceinline__ MetricDepthSample load_metric_depth_pixel(
+    int x, int y, int W, int H,
+    int sup_W, int sup_H,
+    float d_min, float d_max,
+    float anc_a, float anc_b,
+    float floor_f,
+    float edge_jump_rel,
     bool use_mask,
     const float* __restrict__ alpha,
     const float* __restrict__ expected_depth,
     const float* __restrict__ roi_weight,
     const uint8_t* __restrict__ mask_band,
     const uint16_t* __restrict__ depth_u16) {
-  DepthPixelSample s{};
+  MetricDepthSample s{};
   if (x < 0 || x >= W || y < 0 || y >= H) return s;
   const int idx = y * W + x;
   const uint8_t band =
@@ -205,52 +250,94 @@ __device__ __forceinline__ DepthPixelSample load_depth_pixel(
   const float a = alpha ? alpha[idx] : 1.0f;
   if (!(a > 0.05f) || !isfinite(a)) return s;
   const float ed = expected_depth ? expected_depth[idx] : 0.0f;
-  if (!isfinite(ed)) return s;
+  if (!(ed > 0.0f) || !isfinite(ed)) return s;
 
-  float z_prior = 0.0f;
-  if (!sample_depth_u16_smooth(x, y, W, H, sup_W, sup_H, d_min, d_max, depth_u16, z_prior)) {
+  float d_gt = 0.0f;
+  if (!sample_anchored_metric_depth(
+          x, y, W, H, sup_W, sup_H, d_min, d_max, anc_a, anc_b, floor_f, depth_u16, d_gt)) {
     return s;
   }
-  const float inv_z_f = 1.0f / (z_prior + floor_f);
-  const float d_raw = anc_a * inv_z_f + anc_b;
-  if (!(d_raw > 0.0f) || !isfinite(d_raw)) return s;
-
-  const float p_max = 1.0f / floor_f;
-  const float d = fminf(d_raw, p_max);
-  const float a_safe = fmaxf(a, 1e-4f);
-  const float d_pred = fmaxf(ed, 0.0f) / a_safe;
-  const float p = 1.0f / (d_pred + floor_f);
-  const float dz_step = (d_max > d_min) ? ((d_max - d_min) / 64224.0f) : 0.0f;
-  const float delta_q = 0.5f * dz_step * fabsf(anc_a) * (inv_z_f * inv_z_f);
-  const float metric_floor = (0.05f + 0.01f * z_prior) * d * d;
-  const float sigma_eff = fmaxf(fmaxf(sigma_d_frame, metric_floor), 1e-5f);
 
   s.ok = true;
-  s.a_safe = a_safe;
-  s.d_pred = d_pred;
-  s.z_prior = z_prior;
-  s.p = p;
-  s.d = d;
-  s.delta_q = delta_q;
-  s.sigma_eff = sigma_eff;
-  s.w_pix = roi_w * inv_norm;
+  s.alpha = a;
+  s.aw = a * roi_w;
+  s.e = fmaxf(ed / a, 1.0e-4f);
+  s.d_gt = d_gt;
+
+  if constexpr (CheckInterior) {
+    if (x > 0 && x + 1 < W && y > 0 && y + 1 < H) {
+      const int nx_arr[4] = {x - 1, x + 1, x, x};
+      const int ny_arr[4] = {y, y, y - 1, y + 1};
+      bool smooth = true;
+      #pragma unroll
+      for (int k = 0; k < 4; ++k) {
+        float dn = 0.0f;
+        if (!sample_anchored_metric_depth(
+                nx_arr[k], ny_arr[k], W, H, sup_W, sup_H, d_min, d_max, anc_a, anc_b, floor_f,
+                depth_u16, dn) ||
+            fabsf(dn - d_gt) > edge_jump_rel * fminf(dn, d_gt)) {
+          smooth = false;
+          break;
+        }
+      }
+      s.interior = smooth;
+    }
+  }
   return s;
 }
 
-// Pass 1A (Identity-fallback floor_f): reduces mean z_prior over valid foreground depth pixels.
+__device__ __forceinline__ bool prior_depth_is_edge(
+    int x, int y, int W, int H,
+    int sup_W, int sup_H,
+    float d_min, float d_max,
+    const uint16_t* __restrict__ depth_u16) {
+  if (!depth_u16 || sup_W <= 0 || sup_H <= 0 || !(d_max > d_min) || !(d_max > 0.0f)) {
+    return false;
+  }
+  float dc = 0.0f;
+  if (!sample_depth_u16_smooth(x, y, W, H, sup_W, sup_H, d_min, d_max, depth_u16, dc) ||
+      !(dc >= 0.05f)) {
+    return true;
+  }
+  for (int dy = -1; dy <= 1; ++dy) {
+    const int ny = y + dy;
+    if (ny < 0 || ny >= H) continue;
+    for (int dx = -1; dx <= 1; ++dx) {
+      if (dx == 0 && dy == 0) continue;
+      const int nx = x + dx;
+      if (nx < 0 || nx >= W) continue;
+      float dn = 0.0f;
+      if (!sample_depth_u16_smooth(nx, ny, W, H, sup_W, sup_H, d_min, d_max, depth_u16, dn) ||
+          !(dn >= 0.05f)) {
+        return true;
+      }
+      if (fabsf(dn - dc) > 0.035f * fminf(dn, dc)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+// Pass 1A: reduces sum(alpha * roi_w) (v1.2.4 metric_depth_stats_kernel) and mean z_prior.
 __global__ void depth_stats_pass1_kernel(
     int W, int H, int sup_W, int sup_H,
     float d_min, float d_max,
+    float anc_a, float anc_b,
+    float eval_floor,
     bool use_mask,
     const float* __restrict__ alpha,
+    const float* __restrict__ expected_depth,
     const float* __restrict__ roi_weight,
     const uint8_t* __restrict__ mask_band,
     const uint16_t* __restrict__ depth_u16,
     double* __restrict__ stats_accum) {
+  __shared__ double s_aw[256];
   __shared__ double s_w[256];
   __shared__ double s_wz[256];
   const int tid = threadIdx.x;
   const int hw = W * H;
+  double loc_aw = 0.0;
   double loc_w = 0.0;
   double loc_wz = 0.0;
   for (int idx = blockIdx.x * blockDim.x + tid; idx < hw; idx += blockDim.x * gridDim.x) {
@@ -264,29 +351,38 @@ __global__ void depth_stats_pass1_kernel(
     if (!(roi_w > 0.0f)) continue;
     const float a = alpha ? alpha[idx] : 1.0f;
     if (!(a > 0.05f) || !isfinite(a)) continue;
+    const float ed = expected_depth ? expected_depth[idx] : 0.0f;
+    if (!(ed > 0.0f) || !isfinite(ed)) continue;
     const int x = idx % W;
     const int y = idx / W;
-    float zp = 0.0f;
-    if (!sample_depth_u16_smooth(x, y, W, H, sup_W, sup_H, d_min, d_max, depth_u16, zp)) {
+    float d_gt = 0.0f;
+    if (!sample_anchored_metric_depth(
+            x, y, W, H, sup_W, sup_H, d_min, d_max, anc_a, anc_b, eval_floor, depth_u16, d_gt)) {
       continue;
     }
+    loc_aw += double(a) * double(roi_w);
     loc_w += double(roi_w);
-    loc_wz += double(roi_w) * double(zp);
+    loc_wz += double(roi_w) * double(d_gt);
   }
+  s_aw[tid] = loc_aw;
   s_w[tid] = loc_w;
   s_wz[tid] = loc_wz;
   __syncthreads();
   for (int stride = 128; stride > 0; stride >>= 1) {
     if (tid < stride) {
+      s_aw[tid] += s_aw[tid + stride];
       s_w[tid] += s_w[tid + stride];
       s_wz[tid] += s_wz[tid + stride];
     }
     __syncthreads();
   }
   if (tid == 0) {
+    if (s_aw[0] > 0.0) {
+      atomicAdd(&stats_accum[0], s_aw[0]);
+    }
     if (s_w[0] > 0.0) {
-      atomicAdd(&stats_accum[0], s_w[0]);
-      atomicAdd(&stats_accum[1], s_wz[0]);
+      atomicAdd(&stats_accum[1], s_w[0]);
+      atomicAdd(&stats_accum[2], s_wz[0]);
     }
   }
 }
@@ -296,104 +392,15 @@ __global__ void depth_stats_finalize1_kernel(
     float* __restrict__ finals,
     float fixed_floor) {
   if (threadIdx.x != 0) return;
-  if (fixed_floor > 0.0f) {
-    finals[1] = fixed_floor;
-    return;
-  }
-  const double sw = stats_accum[0];
-  const float mean_z = (sw > 0.0) ? float(stats_accum[1] / sw) : 1.0f;
-  finals[1] = fmaxf(0.05f * mean_z, 0.05f);
-}
-
-// Pass 1B: computes weighted mean_d and std_d of target inverse depth d = clamp(a/(z_prior+floor)+b, 0, 1/floor).
-__global__ void depth_stats_pass2_kernel(
-    int W, int H, int sup_W, int sup_H,
-    float d_min, float d_max,
-    float anc_a, float anc_b,
-    bool use_mask,
-    const float* __restrict__ alpha,
-    const float* __restrict__ roi_weight,
-    const uint8_t* __restrict__ mask_band,
-    const uint16_t* __restrict__ depth_u16,
-    const float* __restrict__ finals,
-    double* __restrict__ stats_accum) {
-  __shared__ double s_w[256];
-  __shared__ double s_wd[256];
-  __shared__ double s_wd2[256];
-  const int tid = threadIdx.x;
-  const int hw = W * H;
-  const float floor_f = fmaxf(finals[1], 0.05f);
-  const float p_max = 1.0f / floor_f;
-
-  double loc_w = 0.0;
-  double loc_wd = 0.0;
-  double loc_wd2 = 0.0;
-  for (int idx = blockIdx.x * blockDim.x + tid; idx < hw; idx += blockDim.x * gridDim.x) {
-    const uint8_t band =
-        (use_mask && mask_band) ? mask_band[idx] : static_cast<uint8_t>(MaskBand::Solid);
-    if (band == static_cast<uint8_t>(MaskBand::Ignore) ||
-        band == static_cast<uint8_t>(MaskBand::Sky)) {
-      continue;
-    }
-    const float roi_w = roi_weight ? roi_weight[idx] : 1.0f;
-    if (!(roi_w > 0.0f)) continue;
-    const float a = alpha ? alpha[idx] : 1.0f;
-    if (!(a > 0.05f) || !isfinite(a)) continue;
-    const int x = idx % W;
-    const int y = idx / W;
-    float zp = 0.0f;
-    if (!sample_depth_u16_smooth(x, y, W, H, sup_W, sup_H, d_min, d_max, depth_u16, zp)) {
-      continue;
-    }
-    const float d_raw = anc_a / (zp + floor_f) + anc_b;
-    if (!(d_raw > 0.0f) || !isfinite(d_raw)) continue;
-    const double d = double(fminf(d_raw, p_max));
-    const double w = double(roi_w);
-    loc_w += w;
-    loc_wd += w * d;
-    loc_wd2 += w * d * d;
-  }
-  s_w[tid] = loc_w;
-  s_wd[tid] = loc_wd;
-  s_wd2[tid] = loc_wd2;
-  __syncthreads();
-  for (int stride = 128; stride > 0; stride >>= 1) {
-    if (tid < stride) {
-      s_w[tid] += s_w[tid + stride];
-      s_wd[tid] += s_wd[tid + stride];
-      s_wd2[tid] += s_wd2[tid + stride];
-    }
-    __syncthreads();
-  }
-  if (tid == 0) {
-    if (s_w[0] > 0.0) {
-      atomicAdd(&stats_accum[2], s_w[0]);
-      atomicAdd(&stats_accum[3], s_wd[0]);
-      atomicAdd(&stats_accum[4], s_wd2[0]);
-    }
-  }
-}
-
-__global__ void depth_stats_finalize2_kernel(
-    const double* __restrict__ stats_accum,
-    float* __restrict__ finals) {
-  if (threadIdx.x != 0) return;
-  const double sw = stats_accum[2];
-  if (!(sw > 0.0)) {
-    finals[0] = 0.0f;
-    finals[2] = 0.0f;
-    finals[3] = 0.0f;
-    finals[4] = 1.0f;
-    return;
-  }
-  const double mean_d = stats_accum[3] / sw;
-  const double var_d = fmax(stats_accum[4] / sw - mean_d * mean_d, 0.0);
-  const double std_d = sqrt(var_d);
-  const float sigma_frame = float(fmax(0.5 * std_d, 0.02 * mean_d));
-  finals[0] = 1.0f;
-  finals[2] = float(mean_d);
-  finals[3] = float(std_d);
-  finals[4] = fmaxf(sigma_frame, 1e-5f);
+  const double sum_aw = stats_accum[0];
+  const double sw = stats_accum[1];
+  const float floor_f = (fixed_floor > 0.0f)
+                            ? fixed_floor
+                            : ((sw > 0.0) ? fmaxf(0.05f * float(stats_accum[2] / sw), 0.05f) : 0.05f);
+  const bool valid = (sum_aw > 0.0);
+  finals[0] = valid ? 1.0f : 0.0f;
+  finals[1] = floor_f;
+  finals[2] = valid ? float(1.0 / sum_aw) : 0.0f;
 }
 
 __device__ __forceinline__ float pixel_rs_time(
@@ -406,16 +413,16 @@ __device__ __forceinline__ float pixel_rs_time(
 }
 
 // Pass 1:
-//   - Layer 1: Anchored-SSI inverse-depth Geman-McClure + 4-neighbor gradient alignment
+//   - Layer 1: Scale-calibrated Anchored-SSI inverse-depth Geman-McClure (expected + median + 4-neighbor gradient)
 //   - Layer 2a: decoupled external camera-space normal -> rendered splat normal n_r
-//   - Layer 3b: rendered-depth-smooth saturated depth distortion + mean-median consistency
-//   - MRNF geometry error map (decoupled Solid normal defect)
+//   - Layer 3b: v1.2.4 L1/sqrt relative depth distortion + 0.5% log-Charbonnier mean-median (prior-depth edge gated)
 __global__ void geometry_loss_kernel(
     int W, int H,
     int sup_W, int sup_H,
     float d_min, float d_max,
     float anc_a, float anc_b,
     float depth_sched,
+    float med_depth_sched,
     float norm_sched,
     float dist_sched,
     GeometryLossConfig cfg,
@@ -483,71 +490,97 @@ __global__ void geometry_loss_kernel(
     }
 
     // ------------------------------------------------------------------
-    // Layer 1: Anchored-SSI inverse-depth Geman-McClure + 4-neighbor gradient alignment
+    // Layer 1: v1.2.4 metric log-depth deadband_huber
+    //          (expected depth + direct median depth + 4-neighbor log-depth gradient alignment)
     // ------------------------------------------------------------------
     if (cfg.use_depth_loss && cfg.depth_loss_weight > 0.0f && depth_sched > 0.0f &&
         depth_finals != nullptr && depth_finals[0] > 0.5f &&
         depth_u16 != nullptr && sup_W > 0 && sup_H > 0) {
       const float floor_f = fmaxf(depth_finals[1], 0.05f);
-      const float sigma_d_frame = fmaxf(depth_finals[4], 1e-5f);
-      const DepthPixelSample c = load_depth_pixel(
+      const float inv_norm_d = depth_finals[2];
+      const MetricDepthSample c = load_metric_depth_pixel<true>(
           x, y, W, H, sup_W, sup_H, d_min, d_max, anc_a, anc_b,
-          floor_f, sigma_d_frame, inv_norm, cfg.use_mask,
+          floor_f, cfg.depth_grad_jump_rel, cfg.use_mask,
           alpha, expected_depth, roi_weight, mask_band, depth_u16);
-      if (c.ok) {
-        const float w_scale = cfg.depth_loss_weight * depth_sched;
-        float g_p = 0.0f;
+      if (c.ok && inv_norm_d > 0.0f) {
+        const float w_exp = 0.20f * cfg.depth_loss_weight * depth_sched;
+        const float w_grad = w_exp * cfg.depth_grad_weight;
+        const float w_med = w_exp * cfg.depth_median_weight * med_depth_sched;
+        const float deadband = fmaxf(cfg.depth_deadband_abs_m / c.d_gt, cfg.depth_deadband_rel);
+        const float kappa = fmaxf(cfg.depth_huber_delta, 1e-4f);
+        float g_e = 0.0f;
 
-        // Data term: strictly redescending Geman-McClure with quantization half-step deadband
-        const float inv_2sig = 1.0f / (2.0f * c.sigma_eff);
-        const float x_r = deadband_residual(c.p - c.d, c.delta_q) * inv_2sig;
-        if (x_r != 0.0f) {
-          const float w_data = w_scale * c.w_pix;
-          l_depth += w_data * gm_rho(x_r);
-          g_p += w_data * gm_psi(x_r) * inv_2sig;
+        // Data term (expected depth): constant-slope deadband Huber on interior smooth pixels
+        if (c.interior && w_exp > 0.0f) {
+          const float r = logf(c.e) - logf(c.d_gt);
+          const float val = deadband_huber_val(r, deadband, kappa);
+          if (val > 0.0f) {
+            l_depth += w_exp * inv_norm_d * c.aw * val;
+            g_e += w_exp * inv_norm_d * c.aw * deadband_huber_grad(r, deadband, kappa) / c.e;
+          }
         }
 
-        // Spatial 4-neighbor inverse-depth gradient alignment (skips >5% depth jumps)
-        if (cfg.depth_grad_weight > 0.0f) {
-          const int ox[4] = {1, 0, -1, 0};
-          const int oy[4] = {0, 1, 0, -1};
-          for (int dir = 0; dir < 4; ++dir) {
-            const DepthPixelSample n = load_depth_pixel(
-                x + ox[dir], y + oy[dir], W, H, sup_W, sup_H, d_min, d_max, anc_a, anc_b,
-                floor_f, sigma_d_frame, inv_norm, cfg.use_mask,
-                alpha, expected_depth, roi_weight, mask_band, depth_u16);
-            if (!n.ok) continue;
-            const float z_mid = 0.5f * (c.z_prior + n.z_prior);
-            if (fabsf(n.z_prior - c.z_prior) > cfg.depth_grad_jump_rel * z_mid) continue;
-            const float sigma_pair = 0.5f * (c.sigma_eff + n.sigma_eff);
-            const float inv_2sig_pair = 1.0f / (2.0f * sigma_pair);
-            const float w_pair = w_scale * cfg.depth_grad_weight * fminf(c.w_pix, n.w_pix);
-            if (dir < 2) {
-              // Forward edges (+x, +y): count undirected edge loss once; dh/dp_c = -1
-              const float h = (n.p - c.p) - (n.d - c.d);
-              const float x_h = deadband_residual(h, c.delta_q + n.delta_q) * inv_2sig_pair;
-              if (x_h != 0.0f) {
-                l_depth_grad += w_pair * gm_rho(x_h);
-                g_p -= w_pair * gm_psi(x_h) * inv_2sig_pair;
-              }
-            } else {
-              // Backward edges (-x, -y): gradient contribution only; dh/dp_c = +1
-              const float h = (c.p - n.p) - (c.d - n.d);
-              const float x_h = deadband_residual(h, c.delta_q + n.delta_q) * inv_2sig_pair;
-              if (x_h != 0.0f) {
-                g_p += w_pair * gm_psi(x_h) * inv_2sig_pair;
-              }
+        // Direct median_depth supervision (v1.2.4 w_med = 0.16 at depth_loss_weight = 1.0)
+        if (median_depth != nullptr && w_med > 0.0f && c.interior && c.alpha > kMetricMedianMinAlpha) {
+          const float dm = median_depth[idx];
+          if (dm > 1.0e-4f && isfinite(dm)) {
+            const float r_m = logf(dm) - logf(c.d_gt);
+            const float val_m = deadband_huber_val(r_m, deadband, kappa);
+            if (val_m > 0.0f) {
+              l_depth += w_med * inv_norm_d * c.aw * val_m;
+              v_med += w_med * inv_norm_d * c.aw * deadband_huber_grad(r_m, deadband, kappa) / dm;
             }
           }
         }
 
-        if (g_p != 0.0f) {
-          const float g_dpred = g_p * (-c.p * c.p);
+        // Spatial 4-neighbor log-depth gradient alignment (v1.2.4 kappa_grad = 3%, skips >3.5% jumps)
+        if (w_grad > 0.0f) {
+          const float kappa_grad = fmaxf(cfg.depth_grad_huber_delta, 1e-4f);
+          const float dz_step = (d_max > d_min) ? ((d_max - d_min) / 64224.0f) : 0.0f;
+          const float half_q_step = 0.5f * dz_step;
+          const float log_ec = logf(c.e);
+          const float log_dc = logf(c.d_gt);
+          float g_log_e = 0.0f;
+          const int ox[4] = {1, 0, -1, 0};
+          const int oy[4] = {0, 1, 0, -1};
+          for (int dir = 0; dir < 4; ++dir) {
+            const MetricDepthSample n = load_metric_depth_pixel<false>(
+                x + ox[dir], y + oy[dir], W, H, sup_W, sup_H, d_min, d_max, anc_a, anc_b,
+                floor_f, cfg.depth_grad_jump_rel, cfg.use_mask,
+                alpha, expected_depth, roi_weight, mask_band, depth_u16);
+            if (!n.ok || fabsf(n.d_gt - c.d_gt) > cfg.depth_grad_jump_rel * fminf(n.d_gt, c.d_gt)) {
+              continue;
+            }
+            const float w2 = fminf(c.aw, n.aw);
+            const float q_band = fmaxf(half_q_step * (1.0f / c.d_gt + 1.0f / n.d_gt), 1.0e-5f);
+            if (dir < 2) {
+              // Forward edges (+x, +y): count undirected edge loss once; d(diff)/d(log_ec) = -1
+              const float diff = (logf(n.e) - log_ec) - (logf(n.d_gt) - log_dc);
+              const float val = deadband_huber_val(diff, q_band, kappa_grad);
+              if (val > 0.0f) {
+                l_depth_grad += w_grad * inv_norm_d * w2 * val;
+                g_log_e -= w2 * deadband_huber_grad(diff, q_band, kappa_grad);
+              }
+            } else {
+              // Backward edges (-x, -y): gradient contribution only; d(diff)/d(log_ec) = +1
+              const float diff = (log_ec - logf(n.e)) - (log_dc - logf(n.d_gt));
+              const float val = deadband_huber_val(diff, q_band, kappa_grad);
+              if (val > 0.0f) {
+                g_log_e += w2 * deadband_huber_grad(diff, q_band, kappa_grad);
+              }
+            }
+          }
+          if (g_log_e != 0.0f) {
+            g_e += w_grad * inv_norm_d * g_log_e / c.e;
+          }
+        }
+
+        if (g_e != 0.0f) {
           if (cfg.value_only_geometry_grad) {
-            v_dv += g_dpred / c.a_safe;
+            v_dv += g_e / c.alpha;
           } else {
-            v_dc += g_dpred / c.a_safe;
-            if (v_alpha) v_alpha[idx] += -g_dpred * (c.d_pred / c.a_safe);
+            v_dc += g_e / c.alpha;
+            if (v_alpha) v_alpha[idx] += -g_e * (c.e / c.alpha);
           }
         }
       }
@@ -594,76 +627,50 @@ __global__ void geometry_loss_kernel(
     }
 
     // ------------------------------------------------------------------
-    // Layer 3b: Rendered-depth-smooth saturated depth distortion + mean-median
-    //           (completely independent of depth_u16; active inside LAS holes!)
+    // Layer 3b: v1.2.4 L1/sqrt relative depth distortion + 0.5% log-Charbonnier
+    //           mean-median consistency, gated by prior depth 3.5% jumps
     // ------------------------------------------------------------------
     if (!is_ignore && !is_sky &&
         cfg.depth_distortion_weight > 0.0f && dist_sched > 0.0f && roi_w > 0.0f &&
-        depth_m2 && expected_depth && a >= cfg.distortion_alpha_floor && ed > 1e-3f) {
-      const float d_c = ed / a;
-      const float d_tol = 0.06f * fmaxf(d_c, 0.1f);
-      bool rendered_jump = false;
-      for (int oy = -1; oy <= 1 && !rendered_jump; ++oy) {
-        const int ny = y + oy;
-        if (ny < 0 || ny >= H) continue;
-        for (int ox = -1; ox <= 1; ++ox) {
-          if (ox == 0 && oy == 0) continue;
-          const int nx = x + ox;
-          if (nx < 0 || nx >= W) continue;
-          const int nidx = ny * W + nx;
-          const float an = alpha ? alpha[nidx] : 1.0f;
-          if (an < 0.50f) continue;
-          const float edn = expected_depth[nidx];
-          if (edn <= 1e-3f) continue;
-          const float dn = edn / an;
-          if (fabsf(dn - d_c) > d_tol) {
-            rendered_jump = true;
-            break;
-          }
-        }
-      }
-
-      if (!rendered_jump) {
+        depth_m2 && expected_depth && a > cfg.distortion_alpha_floor && ed > 1e-4f) {
+      const float inv_a = 1.0f / a;
+      const float e = ed * inv_a;
+      if (e > 0.05f && !prior_depth_is_edge(x, y, W, H, sup_W, sup_H, d_min, d_max, depth_u16)) {
         const float band_dist = is_solid ? 1.0f : cfg.transition_distortion_scale;
         const float m2 = depth_m2[idx];
-        const float num = fmaxf(0.0f, m2 * a - ed * ed);
-        const float den = ed * ed + 1e-4f * a * a;
-        const float ratio = num / den;
-        const float sat_s = fmaxf(cfg.distortion_saturation, 1e-4f);
-        const float sat = (sat_s * ratio) / (sat_s + ratio);
-        const float dsat_dratio = (sat_s / (sat_s + ratio)) * (sat_s / (sat_s + ratio));
+        const float var = m2 * inv_a - e * e;
+        const float denom = fmaxf(e, 0.80f);
+        const float inv_denom_sq = 1.0f / (denom * denom);
+        const float raw = var * inv_denom_sq;
         const float w_dist = 6.0f * cfg.depth_distortion_weight * dist_sched * band_dist * roi_w * inv_norm;
-        l_dist += w_dist * sat;
-
-        if (num > 0.0f) {
-          const float w_eff = w_dist * dsat_dratio;
-          v_dm2 += w_eff * (a / den);
-          const float inv_den2 = 1.0f / (den * den);
-          v_dc += w_eff * (-2.0f * ed * (den + num) * inv_den2);
+        if (raw > 1.0e-6f) {
+          constexpr float kRelEps = 0.002f;
+          const float sat_s = fmaxf(cfg.distortion_saturation, 1e-4f);
+          const float rho = sqrtf(raw + kRelEps * kRelEps);
+          l_dist += w_dist * sat_s * log1pf(rho / sat_s);
+          const float g = w_dist * (0.5f / (rho * (1.0f + rho / sat_s)));
+          v_dm2 += g * (inv_a * inv_denom_sq);
+          v_dc += g * (-2.0f * e * inv_a * inv_denom_sq);
           if (v_alpha) {
-            v_alpha[idx] += w_eff * ((m2 * den - num * (2e-4f * a)) * inv_den2);
+            v_alpha[idx] += g * ((2.0f * e * e - m2 * inv_a) * inv_a * inv_denom_sq);
           }
         }
 
-        // Mean-median ray consistency
+        // Mean-median log-Charbonnier ray consistency (eps = 0.005, 0.5%)
         if (median_depth) {
           const float dm = median_depth[idx];
-          if (dm > 1e-3f) {
-            const float d_mean = ed / a;
-            const float sigma = fmaxf(0.05f * dm, 0.02f);
-            const float u = (d_mean - dm) / sigma;
+          if (dm > 1.0e-4f && isfinite(dm)) {
+            constexpr float kMmEps = 0.005f;
             const float w_mm = 1.5f * cfg.depth_distortion_weight * dist_sched * band_dist * roi_w * inv_norm;
-            const float log_t = log1pf(u * u);
-            l_dist += w_mm * log_t;
-            const float dloss_du = w_mm * (2.0f * u) / (1.0f + u * u);
-            const float dloss_dmean = dloss_du / sigma;
-            v_dc += dloss_dmean / a;
+            const float u = logf(e) - logf(dm);
+            const float den_mm = sqrtf(u * u + kMmEps * kMmEps);
+            l_dist += w_mm * (den_mm - kMmEps);
+            const float g_mm = w_mm * (u / den_mm);
+            v_dc += g_mm / ed;
             if (v_alpha) {
-              v_alpha[idx] += -dloss_dmean * (d_mean / a);
+              v_alpha[idx] += -g_mm / a;
             }
-            const float dsigma_ddm = (0.05f * dm > 0.02f) ? 0.05f : 0.0f;
-            const float du_ddm = (-1.0f / sigma) - u * (dsigma_ddm / sigma);
-            v_med += dloss_du * du_ddm;
+            v_med += -g_mm / dm;
           }
         }
       }
@@ -915,6 +922,317 @@ __global__ void normal_consistency_kernel(
       atomicAdd(&scalar_accum[2], s_l_norm[0]);
     }
   }
+}
+
+// Pass 1C: v1.2.4 per-ray free_space / behind_surface / shallow +-1.2-1.5cm slab / prior_surface_depth maps.
+__global__ void build_free_space_map_kernel(
+    int W, int H,
+    int sup_W, int sup_H,
+    float d_min, float d_max,
+    float anc_a, float anc_b,
+    float fallback_floor,
+    const float* __restrict__ depth_finals,
+    float free_base_weight,
+    float behind_base_weight,
+    bool enable_shallow_median,
+    bool use_mask,
+    const float* __restrict__ roi_weight,
+    const uint8_t* __restrict__ mask_band,
+    const float* __restrict__ median_depth,
+    const uint16_t* __restrict__ depth_u16,
+    float* __restrict__ free_space_limit_out,
+    float* __restrict__ free_space_weight_out,
+    float* __restrict__ behind_limit_out,
+    float* __restrict__ behind_weight_out,
+    float* __restrict__ prior_depth_out) {
+  const int x = blockIdx.x * blockDim.x + threadIdx.x;
+  const int y = blockIdx.y * blockDim.y + threadIdx.y;
+  if (x >= W || y >= H) return;
+  const int idx = y * W + x;
+
+  float limit_out = 0.0f;
+  float weight_out = 0.0f;
+  float bk_limit_out = 0.0f;
+  float bk_weight_out = 0.0f;
+  float prior_out = 0.0f;
+
+  const uint8_t band =
+      (use_mask && mask_band != nullptr) ? mask_band[idx] : static_cast<uint8_t>(MaskBand::Solid);
+  const bool solid_ok = (band == static_cast<uint8_t>(MaskBand::Solid));
+  const bool keep_ok = solid_ok || (band == static_cast<uint8_t>(MaskBand::Transition));
+  const float w = (keep_ok && roi_weight != nullptr) ? roi_weight[idx] : (keep_ok ? 1.0f : 0.0f);
+
+  const bool build_free =
+      (free_space_limit_out != nullptr && free_space_weight_out != nullptr && free_base_weight > 0.0f);
+  const bool build_behind =
+      (behind_limit_out != nullptr && behind_weight_out != nullptr && behind_base_weight > 0.0f);
+  const bool build_prior = (prior_depth_out != nullptr);
+  const float floor_f = (depth_finals != nullptr && depth_finals[0] > 0.5f)
+                            ? fmaxf(depth_finals[1], 0.05f)
+                            : fmaxf(fallback_floor, 0.05f);
+
+  if (w > 0.0f && depth_u16 != nullptr && sup_W > 0 && sup_H > 0 &&
+      (build_free || build_behind || build_prior)) {
+    const auto load_med = [&](int nx, int ny, float& out) -> bool {
+      if (median_depth == nullptr) return false;
+      const float dm = median_depth[ny * W + nx];
+      if (!(dm > kFreeSpaceMinLimitM) || !isfinite(dm)) return false;
+      out = dm;
+      return true;
+    };
+    float d_med = 0.0f;
+    const bool has_d_med = load_med(x, y, d_med);
+
+    bool has_valid_prior = false;
+    float dc_ray = 0.0f;
+    if (build_behind || build_prior || (build_free && enable_shallow_median)) {
+      float dc = 0.0f;
+      if (sample_anchored_metric_depth(
+              x, y, W, H, sup_W, sup_H, d_min, d_max, anc_a, anc_b, floor_f, depth_u16, dc) &&
+          dc > kFreeSpaceMinLimitM) {
+        has_valid_prior = true;
+        dc_ray = dc;
+        if (build_prior) {
+          prior_out = solid_ok ? dc : -dc;
+        }
+      }
+    }
+    if (build_behind && (!solid_ok || has_valid_prior) && (median_depth == nullptr || has_d_med)) {
+      bk_limit_out = -1.0f;
+    }
+
+    if ((build_free || build_behind) && x >= 2 && x + 2 < W && y >= 2 && y + 2 < H) {
+      float p_min = 1.0e30f;
+      float p_max = 0.0f;
+      bool all_valid = true;
+      for (int dy = -2; dy <= 2 && all_valid; ++dy) {
+        const int ny = y + dy;
+        for (int dx = -2; dx <= 2; ++dx) {
+          float dn = 0.0f;
+          if (!sample_anchored_metric_depth(
+                  x + dx, ny, W, H, sup_W, sup_H, d_min, d_max, anc_a, anc_b, floor_f, depth_u16, dn)) {
+            all_valid = false;
+            break;
+          }
+          p_min = fminf(p_min, dn);
+          p_max = fmaxf(p_max, dn);
+        }
+      }
+      if (all_valid) {
+        const bool behind_smooth = (p_max - p_min) <= kBehindSmoothPatchRel * p_min;
+        const float med_glass_limit = p_max + fmaxf(kBehindMedGlassAbsM, kBehindMedGlassRel * p_max);
+        const bool med_ok = (median_depth == nullptr) || (has_d_med && d_med <= med_glass_limit);
+        bool has_shallow_slab = false;
+        float d_med_min = 0.0f;
+        float d_med_max = 0.0f;
+        if (enable_shallow_median && solid_ok && behind_smooth && med_ok &&
+            has_d_med && has_valid_prior) {
+          const bool behind_flat = (p_max - p_min) <= kBehindShallowFlatPatchRel * p_min;
+          const float confirm_tol =
+              fmaxf(kBehindShallowConfirmAbsTolM, kBehindShallowConfirmRelTol * dc_ray);
+          if (behind_flat && fabsf(d_med - dc_ray) <= confirm_tol) {
+            float dm_l = 0.0f, dm_r = 0.0f, dm_u = 0.0f, dm_d = 0.0f;
+            const float med_smooth_tol =
+                fmaxf(kBehindShallowMedSmoothAbsM, kBehindShallowMedSmoothRel * d_med);
+            if (load_med(x - 1, y, dm_l) && load_med(x + 1, y, dm_r) &&
+                load_med(x, y - 1, dm_u) && load_med(x, y + 1, dm_d) &&
+                fabsf(dm_l - d_med) <= med_smooth_tol &&
+                fabsf(dm_r - d_med) <= med_smooth_tol &&
+                fabsf(dm_u - d_med) <= med_smooth_tol &&
+                fabsf(dm_d - d_med) <= med_smooth_tol) {
+              d_med_min = fminf(d_med, fminf(fminf(dm_l, dm_r), fminf(dm_u, dm_d)));
+              d_med_max = fmaxf(d_med, fmaxf(fmaxf(dm_l, dm_r), fmaxf(dm_u, dm_d)));
+              has_shallow_slab = true;
+            }
+          }
+        }
+        if (build_free) {
+          float d_ref = p_min;
+          bool gross_air_violation = false;
+          if (median_depth != nullptr) {
+            const auto is_gross_depth_gap = [&](float dm) -> bool {
+              const float gap = p_min - dm;
+              return (dm < kFreeSpaceGrossRelRatio * p_min && gap > kFreeSpaceGrossAbsGapM) ||
+                     (dm < kFreeSpaceMacroRelRatio * p_min && gap > kFreeSpaceMacroAbsGapM);
+            };
+            const auto is_gross_violation = [&](int nx, int ny) -> bool {
+              float dm = 0.0f;
+              return load_med(nx, ny, dm) && is_gross_depth_gap(dm);
+            };
+            const bool smooth_patch = (p_max - p_min) <= kFreeSpaceSmoothPatchRel * p_min;
+            if (has_d_med && smooth_patch && is_gross_depth_gap(d_med) &&
+                x >= kFreeSpaceCrossRadius && x + kFreeSpaceCrossRadius < W &&
+                y >= kFreeSpaceCrossRadius && y + kFreeSpaceCrossRadius < H) {
+              gross_air_violation =
+                  is_gross_violation(x - kFreeSpaceCrossRadius, y) &&
+                  is_gross_violation(x + kFreeSpaceCrossRadius, y) &&
+                  is_gross_violation(x, y - kFreeSpaceCrossRadius) &&
+                  is_gross_violation(x, y + kFreeSpaceCrossRadius);
+            }
+          }
+          float d_free = 0.0f;
+          float w_scale = 1.0f;
+          if (gross_air_violation) {
+            d_free = p_min - fmaxf(kFreeSpaceGrossAbsMarginM, kFreeSpaceGrossRelMargin * p_min);
+            w_scale = kFreeSpaceGrossWeightScale;
+          } else {
+            if (has_d_med) {
+              d_ref = fminf(d_ref, d_med);
+            }
+            d_free = d_ref - fmaxf(kFreeSpaceAbsMarginM, kFreeSpaceRelMargin * d_ref);
+            if (has_shallow_slab) {
+              const float d_free_med =
+                  d_med_min - fmaxf(kFreeSpaceShallowAbsMarginM, kFreeSpaceShallowRelMargin * d_med_min);
+              d_free = fmaxf(d_free, d_free_med);
+            }
+          }
+          if (d_free > kFreeSpaceMinLimitM) {
+            limit_out = d_free;
+            weight_out = free_base_weight * w * w_scale;
+          }
+        }
+        if (build_behind) {
+          if (solid_ok && behind_smooth && has_d_med && !med_ok) {
+            // Channel A sentinel: locally smooth SOLID prior bridged over see-through glass / wire mesh.
+            bk_limit_out = -2.0f;
+          } else if (solid_ok && behind_smooth && med_ok) {
+            float d_back = p_max + fmaxf(kBehindAbsMarginM, kBehindRelMargin * p_max);
+            if (has_shallow_slab) {
+              const float d_back_med =
+                  d_med_max + fmaxf(kBehindShallowAbsMarginM, kBehindShallowRelMargin * d_med_max);
+              d_back = fminf(d_back, d_back_med);
+            }
+            if (d_back > kFreeSpaceMinLimitM) {
+              bk_limit_out = d_back;
+              bk_weight_out = behind_base_weight * w;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  if (free_space_limit_out != nullptr) free_space_limit_out[idx] = limit_out;
+  if (free_space_weight_out != nullptr) free_space_weight_out[idx] = weight_out;
+  if (behind_limit_out != nullptr) behind_limit_out[idx] = bk_limit_out;
+  if (behind_weight_out != nullptr) behind_weight_out[idx] = bk_weight_out;
+  if (prior_depth_out != nullptr) prior_depth_out[idx] = prior_out;
+}
+
+__global__ void update_behind_evidence_sparse_kernel(
+    BehindEvidenceBuffers buf,
+    int splat_count,
+    const int32_t* __restrict__ vis_gids,
+    int vis_count) {
+  const int t = blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= vis_count) return;
+  const int g = vis_gids[t];
+  if (g < 0 || g >= splat_count) return;
+
+  const float sf = buf.step_front ? buf.step_front[g] : 0.0f;
+  const float sb = buf.step_back ? buf.step_back[g] : 0.0f;
+  const float sc = buf.step_confirm ? buf.step_confirm[g] : 0.0f;
+  if (sf == 0.0f && sb == 0.0f && sc == 0.0f) return;
+
+  if (buf.step_front) buf.step_front[g] = 0.0f;
+  if (buf.step_back) buf.step_back[g] = 0.0f;
+  if (buf.step_confirm) buf.step_confirm[g] = 0.0f;
+
+  constexpr float kFrontDecay = 0.92f;
+  constexpr float kBackDecay = 0.92f;
+  constexpr float kObsDecay = 0.85f;
+
+  float fc = 0.0f;
+  if (buf.front_confirm != nullptr) {
+    constexpr float kFrontConfirmMinStepMass = 0.08f;
+    constexpr float kFrontConfirmMax = 12.0f;
+    constexpr float kFrontConfirmBackDecay = 0.015f;
+    constexpr float kFrontConfirmMinDecayBackMass = 0.01f;
+    fc = buf.front_confirm[g];
+    if (sc >= kFrontConfirmMinStepMass && sc >= sb && isfinite(sc)) {
+      fc = fminf(fc + 1.0f, kFrontConfirmMax);
+    } else if (sb >= kFrontConfirmMinDecayBackMass && isfinite(sb)) {
+      const float decay_w = fminf(sb * 10.0f, 1.0f);
+      fc = fmaxf(0.0f, fc - kFrontConfirmBackDecay * decay_w);
+    }
+    buf.front_confirm[g] = fc;
+  }
+
+  const float stot = sf + sb;
+  float fe = buf.front_ema[g];
+  float be = buf.back_ema[g];
+  float oe = buf.obs_ema[g];
+  if (stot > 1.0e-4f && isfinite(stot)) {
+    const float mf = log1pf(fmaxf(sf, 0.0f));
+    const float mb = log1pf(fmaxf(sb, 0.0f));
+    fe = kFrontDecay * fe + (1.0f - kFrontDecay) * mf;
+    be = kBackDecay * be + (1.0f - kBackDecay) * mb;
+    const float obs_w = fminf(stot * (1.0f / 0.05f), 1.0f);
+    oe = oe + (1.0f - kObsDecay) * obs_w * (1.0f - oe);
+    buf.front_ema[g] = fe;
+    buf.back_ema[g] = be;
+    buf.obs_ema[g] = oe;
+  }
+  const float denom = fe + be;
+  const float back_ratio = (denom > 1.0e-8f) ? (be / denom) : 0.0f;
+  const float ratio_gate = clampf((back_ratio - 0.70f) * (1.0f / 0.22f), 0.0f, 1.0f);
+  const float mature_gate = clampf((oe - 0.35f) * (1.0f / 0.45f), 0.0f, 1.0f);
+  const float confirm_veto =
+      (buf.front_confirm != nullptr) ? clampf(2.0f - fc, 0.0f, 1.0f) : 1.0f;
+  buf.distrust[g] = ratio_gate * mature_gate * confirm_veto;
+}
+
+__global__ void fill_splat_in_roi_sparse_kernel(
+    const float* __restrict__ means,
+    OrientedCropBox box,
+    int splat_count,
+    const int32_t* __restrict__ vis_gids,
+    int vis_count,
+    uint8_t* __restrict__ out_in_roi) {
+  const int t = blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= vis_count) return;
+  const int g = vis_gids[t];
+  if (g < 0 || g >= splat_count) return;
+  if (!box.enabled) {
+    out_in_roi[g] = 1u;
+    return;
+  }
+  const float dx = means[g * 3 + 0] - box.center[0];
+  const float dy = means[g * 3 + 1] - box.center[1];
+  const float dz = means[g * 3 + 2] - box.center[2];
+  const float lx = box.R_world_to_box[0] * dx + box.R_world_to_box[1] * dy + box.R_world_to_box[2] * dz;
+  const float ly = box.R_world_to_box[3] * dx + box.R_world_to_box[4] * dy + box.R_world_to_box[5] * dz;
+  const float lz = box.R_world_to_box[6] * dx + box.R_world_to_box[7] * dy + box.R_world_to_box[8] * dz;
+  const bool in_box = (fabsf(lx) <= box.half_extent[0]) &&
+                      (fabsf(ly) <= box.half_extent[1]) &&
+                      (fabsf(lz) <= box.half_extent[2]);
+  out_in_roi[g] = in_box ? 1u : 0u;
+}
+
+__global__ void reset_behind_evidence_slots_kernel(
+    BehindEvidenceBuffers buf,
+    const int* __restrict__ reset_slots,
+    int num_reset,
+    int splat_count) {
+  const int t = blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= num_reset) return;
+  const int g = reset_slots[t];
+  if (g < 0 || g >= splat_count) return;
+  if (buf.front_ema) buf.front_ema[g] = 0.0f;
+  if (buf.back_ema) buf.back_ema[g] = 0.0f;
+  if (buf.obs_ema) buf.obs_ema[g] = 0.0f;
+  if (buf.front_confirm) buf.front_confirm[g] = 0.0f;
+  if (buf.distrust) buf.distrust[g] = 0.0f;
+}
+
+__global__ void permute_f32_gather_kernel(
+    const float* __restrict__ src,
+    const int* __restrict__ new_to_old,
+    int new_count,
+    float* __restrict__ dst) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= new_count) return;
+  dst[i] = src[new_to_old[i]];
 }
 
 }  // namespace
@@ -1309,47 +1627,37 @@ void GeometryLossRunner::compute(
                                 ? in.depth_anchor.floor
                                 : 0.0f;
 
+  const float med_depth_sched = (in.iter >= cfg.normal_start_iter) ? 1.0f : 0.0f;
+
   if (do_depth) {
-    depth_stats_accum_.resize(6, stream);
+    depth_stats_accum_.resize(3, stream);
+    depth_finals_.resize(3, stream);
     depth_stats_accum_.zero(stream);
-    depth_finals_.resize(6, stream);
     const int hw = in.width * in.height;
     const int stat_blocks = std::min((hw + 255) / 256, 256);
-
-    if (fixed_floor <= 0.0f) {
-      depth_stats_pass1_kernel<<<stat_blocks, 256, 0, stream>>>(
-          in.width, in.height, in.sup_width, in.sup_height,
-          in.depth_min_m, in.depth_max_m, cfg.use_mask,
-          in.alpha, in.roi_weight, in.mask_band, in.depth_u16,
-          depth_stats_accum_.data());
-      GSPLAT_CUDA_CHECK(cudaGetLastError());
-    }
+    const float eval_floor = (fixed_floor > 0.0f) ? fixed_floor : 0.05f;
+    depth_stats_pass1_kernel<<<stat_blocks, 256, 0, stream>>>(
+        in.width, in.height, in.sup_width, in.sup_height,
+        in.depth_min_m, in.depth_max_m, anc_a, anc_b, eval_floor, cfg.use_mask,
+        in.alpha, in.expected_depth, in.roi_weight, in.mask_band, in.depth_u16,
+        depth_stats_accum_.data());
+    GSPLAT_CUDA_CHECK(cudaGetLastError());
     depth_stats_finalize1_kernel<<<1, 1, 0, stream>>>(
         depth_stats_accum_.data(), depth_finals_.data(), fixed_floor);
-    GSPLAT_CUDA_CHECK(cudaGetLastError());
-
-    depth_stats_pass2_kernel<<<stat_blocks, 256, 0, stream>>>(
-        in.width, in.height, in.sup_width, in.sup_height,
-        in.depth_min_m, in.depth_max_m, anc_a, anc_b, cfg.use_mask,
-        in.alpha, in.roi_weight, in.mask_band, in.depth_u16,
-        depth_finals_.data(), depth_stats_accum_.data());
-    GSPLAT_CUDA_CHECK(cudaGetLastError());
-
-    depth_stats_finalize2_kernel<<<1, 1, 0, stream>>>(
-        depth_stats_accum_.data(), depth_finals_.data());
     GSPLAT_CUDA_CHECK(cudaGetLastError());
   }
 
   const dim3 block(16, 16);
   const dim3 grid((in.width + 15) / 16, (in.height + 15) / 16);
 
-  // Pass 1: Anchored-SSI depth + gradient alignment, decoupled n_r, rendered-depth-smooth distortion
+  // Pass 1: v1.2.4 metric deadband_huber depth, decoupled n_r, L1/sqrt distortion + log-Charbonnier mean-median
   geometry_loss_kernel<<<grid, block, 0, stream>>>(
       in.width, in.height,
       in.sup_width, in.sup_height,
       in.depth_min_m, in.depth_max_m,
       anc_a, anc_b,
       depth_sched,
+      med_depth_sched,
       norm_sched,
       dist_sched,
       cfg,
@@ -1362,6 +1670,50 @@ void GeometryLossRunner::compute(
       out.pixel_error_map,
       record_scalars ? scalar_accum_.data() : nullptr);
   GSPLAT_CUDA_CHECK(cudaGetLastError());
+
+  // Pass 1C: v1.2.4 per-ray free_space / behind_surface / shallow +-1.2-1.5cm slab / prior_surface_depth maps
+  const bool want_ray_maps =
+      (out.free_space_limit != nullptr && out.free_space_weight != nullptr) ||
+      (out.behind_surface_limit != nullptr && out.behind_surface_weight != nullptr) ||
+      (out.prior_surface_depth != nullptr);
+  if (want_ray_maps) {
+    float ramp_fs = 1.0f;
+    if (has_schedule) {
+      constexpr float kFsStart = 0.08f;
+      const bool fb_active = (in.iter >= cfg.normal_start_iter) && (progress >= kFsStart);
+      ramp_fs = fb_active ? std::clamp((progress - kFsStart) / 0.12f, 0.0f, 1.0f) : 0.0f;
+    }
+    const bool has_prior_u16 =
+        cfg.use_depth_loss && cfg.depth_loss_weight > 0.0f &&
+        in.depth_u16 != nullptr && in.sup_width > 0 && in.sup_height > 0 &&
+        in.depth_max_m > in.depth_min_m && in.depth_max_m > 0.0f;
+    const float num_pixels = float(std::max(1, in.width * in.height));
+    const float free_base_w = has_prior_u16 ? (cfg.free_space_weight * ramp_fs / num_pixels) : 0.0f;
+    const float behind_base_w = has_prior_u16 ? (cfg.behind_surface_weight * ramp_fs / num_pixels) : 0.0f;
+    const bool enable_shallow_median = (ramp_fs >= 0.5f);
+    const float map_floor = (fixed_floor > 0.0f) ? fixed_floor : 0.05f;
+    build_free_space_map_kernel<<<grid, block, 0, stream>>>(
+        in.width, in.height,
+        in.sup_width, in.sup_height,
+        in.depth_min_m, in.depth_max_m,
+        anc_a, anc_b,
+        map_floor,
+        has_prior_u16 ? depth_finals_.data() : nullptr,
+        free_base_w,
+        behind_base_w,
+        enable_shallow_median,
+        cfg.use_mask,
+        in.roi_weight,
+        in.mask_band,
+        in.median_depth,
+        has_prior_u16 ? in.depth_u16 : nullptr,
+        out.free_space_limit,
+        out.free_space_weight,
+        out.behind_surface_limit,
+        out.behind_surface_weight,
+        out.prior_surface_depth);
+    GSPLAT_CUDA_CHECK(cudaGetLastError());
+  }
 
   // Pass 2: native fisheye/SO(3)-RS intrinsic normal consistency n_r <-> sg(n_d^exp(s=2))
   const bool run_2c = cfg.normal_consistency_weight > 0.0f && nc_sched > 0.0f &&
@@ -1400,6 +1752,79 @@ void GeometryLossRunner::compute(
     out.depth_loss = h_scalars_.data()[0] + h_scalars_.data()[1];
     out.normal_loss = h_scalars_.data()[2];
     out.distortion_loss = h_scalars_.data()[3];
+  }
+}
+
+void launch_update_behind_evidence_sparse(
+    const BehindEvidenceBuffers& buf,
+    int splat_count,
+    const int32_t* vis_gids,
+    int vis_count,
+    cudaStream_t stream) {
+  if (splat_count <= 0 || vis_count <= 0 || vis_gids == nullptr ||
+      buf.front_ema == nullptr || buf.back_ema == nullptr ||
+      buf.obs_ema == nullptr || buf.distrust == nullptr) {
+    return;
+  }
+  const int blocks = (vis_count + 255) / 256;
+  update_behind_evidence_sparse_kernel<<<blocks, 256, 0, stream>>>(
+      buf, splat_count, vis_gids, vis_count);
+  GSPLAT_CUDA_CHECK(cudaGetLastError());
+}
+
+void launch_fill_splat_in_roi_sparse(
+    const float* means,
+    const OrientedCropBox& cropbox,
+    int splat_count,
+    const int32_t* vis_gids,
+    int vis_count,
+    uint8_t* out_in_roi_mask,
+    cudaStream_t stream) {
+  if (splat_count <= 0 || vis_count <= 0 || vis_gids == nullptr ||
+      means == nullptr || out_in_roi_mask == nullptr) {
+    return;
+  }
+  const int blocks = (vis_count + 255) / 256;
+  fill_splat_in_roi_sparse_kernel<<<blocks, 256, 0, stream>>>(
+      means, cropbox, splat_count, vis_gids, vis_count, out_in_roi_mask);
+  GSPLAT_CUDA_CHECK(cudaGetLastError());
+}
+
+void launch_reset_behind_evidence_slots(
+    const BehindEvidenceBuffers& buf,
+    const int* reset_slots,
+    int num_reset,
+    int splat_count,
+    cudaStream_t stream) {
+  if (num_reset <= 0 || splat_count <= 0 || reset_slots == nullptr) {
+    return;
+  }
+  const int blocks = (num_reset + 255) / 256;
+  reset_behind_evidence_slots_kernel<<<blocks, 256, 0, stream>>>(
+      buf, reset_slots, num_reset, splat_count);
+  GSPLAT_CUDA_CHECK(cudaGetLastError());
+}
+
+void launch_permute_behind_evidence(
+    const BehindEvidenceBuffers& buf,
+    const int* new_to_old,
+    int new_count,
+    raster::ScratchAllocator scratch,
+    cudaStream_t stream) {
+  if (new_count <= 0 || new_to_old == nullptr || scratch.allocate == nullptr) {
+    return;
+  }
+  const size_t bytes = size_t(new_count) * sizeof(float);
+  float* tmp = static_cast<float*>(scratch.allocate(scratch.ctx, bytes, 16));
+  if (tmp == nullptr) return;
+  const int blocks = (new_count + 255) / 256;
+  float* arrays[5] = {
+      buf.front_ema, buf.back_ema, buf.obs_ema, buf.front_confirm, buf.distrust};
+  for (float* arr : arrays) {
+    if (arr == nullptr) continue;
+    permute_f32_gather_kernel<<<blocks, 256, 0, stream>>>(arr, new_to_old, new_count, tmp);
+    GSPLAT_CUDA_CHECK(cudaGetLastError());
+    GSPLAT_CUDA_CHECK(cudaMemcpyAsync(arr, tmp, bytes, cudaMemcpyDeviceToDevice, stream));
   }
 }
 

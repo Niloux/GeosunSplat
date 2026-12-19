@@ -47,6 +47,7 @@ struct OptimizerStepInput {
   int count = 0;
   int num_sb_lobes = 2;
   float scene_scale = 1.0f;
+  float means_lr_scale = 0.0f;  // When > 0, overrides scene_scale for means_lr (v1.2.4 median_size)
   float cam_pos[3] = {0.0f, 0.0f, 0.0f};
   OrientedCropBox cropbox{};
 

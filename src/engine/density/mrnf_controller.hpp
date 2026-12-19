@@ -13,7 +13,8 @@ namespace geosun::splat {
 enum class MrnfRefineMode : uint8_t {
   Full = 0,
   CleanupOnly = 1,   // stop_refine: Phase 1 + Phase 2 + reset accumulators (no split/exchange/decay)
-  FinalCleanup = 2,  // final_iter: dead/NaN/ghost/stale cleanup only (no capsule, no split)
+  FinalCleanup = 2,  // final_iter: capsules + dead/oversize/collapse + unconditional op<0.04 + screen-share clip
+  PolishClip = 3,    // polish cadence: screen-share hard clip backstop only (matches v1.2.4)
 };
 
 struct MrnfConfig {
@@ -32,13 +33,13 @@ struct MrnfConfig {
 
   float max_screen_share = 0.08f;
   float oversize_split_fraction = 0.15f;
-  float reclaim_max_fraction = 0.025f;
-  float reclaim_step_cap = 0.02f;
+  float reclaim_max_fraction = 0.05f;
+  float reclaim_step_cap = 0.05f;
 
   float solid_elongation_ratio = 6.0f;
   float transition_elongation_ratio = 18.0f;
 
-  float camera_capsule_radius_m = 0.15f;
+  float camera_capsule_radius_m = 0.0f;  // <= 0 => uncapped v1.2.4 adaptive min(0.55*d10, 1.50*median_d10)
   float cropbox_growth_inside = 0.95f;
 
   // Rendered-only post-refine gentle decay
@@ -101,7 +102,7 @@ class MrnfController {
             int num_views,
             const std::vector<float>& camera_centers_xyz,
             const float* init_means_dev = nullptr,
-            float max_capsule_radius_m = 0.15f,
+            float max_capsule_radius_m = 0.0f,
             cudaStream_t stream = nullptr,
             const uint8_t* init_free_mask_dev = nullptr,
             int init_means_count = -1);
@@ -168,6 +169,7 @@ class MrnfController {
   int target_cap_ = 0;
   int capacity_ = 0;
   int num_views_ = 1;
+  int retire_first_iter_ = -1;
   int num_capsules_ = 0;
   int num_capsule_chunks_ = 0;
 

@@ -218,6 +218,7 @@ int ParamsPanel::countModifiedOnPage(
       return floatModified(cfg.lambda_dssim, defaults.lambda_dssim) +
              floatModified(cfg.gradient_loss_weight, defaults.gradient_loss_weight) +
              floatModified(cfg.thin_structure_weight, defaults.thin_structure_weight) +
+             floatModified(cfg.color_variance_weight, defaults.color_variance_weight) +
              floatModified(cfg.opacity_reg, defaults.opacity_reg) +
              floatModified(cfg.scale_reg, defaults.scale_reg) +
              floatModified(cfg.erank_reg, defaults.erank_reg) +
@@ -834,6 +835,7 @@ bool ParamsPanel::drawLabInspectorPage(
       float_row("D-SSIM 权重", "--lambda-dssim", cfg.lambda_dssim, defaults.lambda_dssim, 0.0f, 1.0f, 0.01f, "%.3f", "结构相似性损失混合比例。");
       float_row("Sobel 梯度权重", "--gradient-loss-weight", cfg.gradient_loss_weight, defaults.gradient_loss_weight, 0.0f, 50.0f, 0.05f, "%.3f", "边缘空间梯度残差损失权重。");
       float_row("细结构增强权重", "--thin-structure-weight", cfg.thin_structure_weight, defaults.thin_structure_weight, 0.0f, 50.0f, 0.05f, "%.3f", "线缆/细杆等脊线特征加强权重。");
+      float_row("射线颜色方差权重", "--color-variance-weight", cfg.color_variance_weight, defaults.color_variance_weight, 0.0f, 5.0f, 0.005f, "%.4f", "光栅反向逐射线颜色方差惩罚，压制异色重影与中空浮尘。");
       float_row("不透明度正则", "--opacity-reg", cfg.opacity_reg, defaults.opacity_reg, 0.0f, 5.0f, 0.0005f, "%.5f", "推动低贡献浮漂透明化回收。");
       float_row("尺度正则", "--scale-reg", cfg.scale_reg, defaults.scale_reg, 0.0f, 5.0f, 0.0005f, "%.5f", "抑制过大背景飞片高斯。");
       float_row("有效秩细针惩罚", "--erank-reg", cfg.erank_reg, defaults.erank_reg, 0.0f, 5.0f, 0.0002f, "%.5f", "抑制退化细针状高斯椭圆。");

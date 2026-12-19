@@ -464,8 +464,9 @@ void JointAdamOptimizer::step(
   const int blocks = (work_n + kBlockSize - 1) / kBlockSize;
 
   const float progress = std::clamp(float(in.iter) / float(std::max(in.max_iters, 1)), 0.0f, 1.0f);
+  const float lr_scale = (in.means_lr_scale > 0.0f) ? in.means_lr_scale : in.scene_scale;
   const float means_lr_sched = cfg.means_lr * std::pow(std::max(cfg.Means_lr_final_mult, 1e-4f), progress) *
-                               std::max(in.scene_scale, 1e-3f);
+                               std::max(lr_scale, 1e-3f);
   const float scales_lr_sched = cfg.scales_lr * std::pow(0.60385f, progress);
   float late_lr_factor = 1.0f;
   if (in.iter >= cfg.grow_until_iter && in.max_iters > cfg.grow_until_iter &&

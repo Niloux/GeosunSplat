@@ -82,6 +82,11 @@ Status Trainer::init(
   if (cam_ext > 1e-3f) {
     model_.scene_scale = std::max(model_.scene_scale, cam_ext);
   }
+  {
+    std::vector<float> h_init_means;
+    model_.means.download(h_init_means, stream);
+    median_scene_size_ = GaussianModel::compute_median_scene_size(h_init_means);
+  }
 
   if (train_stream_ == nullptr) {
     int least_pri = 0;
@@ -248,12 +253,12 @@ Status Trainer::init(
     ref_pts_gpu.upload(*reference_las_xyz, active_stream);
     optimizer_.init(max_cap, model_.num_sb_lobes, active_stream);
     mrnf_.init(max_cap, int(model_.count()), int(train_indices_.size()),
-               cam_centers_xyz, ref_pts_gpu.data(), 0.15f, active_stream, nullptr, ref_n);
+               cam_centers_xyz, ref_pts_gpu.data(), 0.0f, active_stream, nullptr, ref_n);
     GSPLAT_CUDA_CHECK(cudaStreamSynchronize(active_stream));
   } else {
     optimizer_.init(max_cap, model_.num_sb_lobes, active_stream);
     mrnf_.init(max_cap, int(model_.count()), int(train_indices_.size()),
-               cam_centers_xyz, model_.means.data(), 0.15f, active_stream, model_.free_mask.data());
+               cam_centers_xyz, model_.means.data(), 0.0f, active_stream, model_.free_mask.data());
   }
 
   // Startup per-camera inverse-depth affine anchoring against visual SfM points (Identity fallback).
@@ -698,6 +703,11 @@ void Trainer::update_memory_breakdown() {
       splat_weight_accum_.capacity_bytes() + frame_blend_weight_.capacity_bytes() +
       frame_splat_error_.capacity_bytes() + frame_marginal_sens_.capacity_bytes() +
       frame_transition_weight_.capacity_bytes() + frame_fg_weight_.capacity_bytes() +
+      behind_front_ema_.capacity_bytes() + behind_back_ema_.capacity_bytes() +
+      behind_obs_ema_.capacity_bytes() + behind_front_confirm_.capacity_bytes() +
+      behind_distrust_.capacity_bytes() + behind_step_front_.capacity_bytes() +
+      behind_step_back_.capacity_bytes() + behind_step_confirm_.capacity_bytes() +
+      splat_in_roi_mask_.capacity_bytes() +
       splat_touched_.capacity_bytes() + mrnf_reset_slots_.capacity_bytes() +
       mrnf_new_to_old_.capacity_bytes() +
       mrnf_.gpu_memory_bytes() + splat_reg_.gpu_memory_bytes();
@@ -714,6 +724,9 @@ void Trainer::update_memory_breakdown() {
       v_median_depth_.capacity_bytes() + v_depth_m2_.capacity_bytes() +
       v_normal_cam_value_only_.capacity_bytes() + v_bg_rgb_.capacity_bytes() +
       pixel_error_map_.capacity_bytes() +
+      free_space_limit_.capacity_bytes() + free_space_weight_.capacity_bytes() +
+      behind_surface_limit_.capacity_bytes() + behind_surface_weight_.capacity_bytes() +
+      prior_surface_depth_.capacity_bytes() +
       appearance_.gpu_memory_bytes() + photo_loss_.gpu_memory_bytes() +
       geom_loss_.gpu_memory_bytes() + evaluator_.gpu_memory_bytes();
   b.snapshot_bytes = snapshot_gpu_bytes_.load(std::memory_order_relaxed);
@@ -1043,6 +1056,11 @@ void Trainer::ensure_frame_buffers(int width, int height, cudaStream_t stream) {
   v_normal_cam_value_only_.resize(3 * hw, stream);
   v_bg_rgb_.resize(3 * hw, stream);
   pixel_error_map_.resize(hw, stream);
+  free_space_limit_.resize(hw, stream);
+  free_space_weight_.resize(hw, stream);
+  behind_surface_limit_.resize(hw, stream);
+  behind_surface_weight_.resize(hw, stream);
+  prior_surface_depth_.resize(hw, stream);
 }
 
 void Trainer::ensure_splat_buffers(int capacity, cudaStream_t stream) {
@@ -1079,6 +1097,15 @@ void Trainer::ensure_splat_buffers(int capacity, cudaStream_t stream) {
   frame_marginal_sens_.resize(capacity, stream);
   frame_transition_weight_.resize(capacity, stream);
   frame_fg_weight_.resize(capacity, stream);
+  behind_front_ema_.resize(capacity, stream);
+  behind_back_ema_.resize(capacity, stream);
+  behind_obs_ema_.resize(capacity, stream);
+  behind_front_confirm_.resize(capacity, stream);
+  behind_distrust_.resize(capacity, stream);
+  behind_step_front_.resize(capacity, stream);
+  behind_step_back_.resize(capacity, stream);
+  behind_step_confirm_.resize(capacity, stream);
+  splat_in_roi_mask_.resize(capacity, stream);
   splat_touched_.resize(capacity, stream);
 
   max_screen_share_accum_.zero(stream);
@@ -1097,7 +1124,29 @@ void Trainer::ensure_splat_buffers(int capacity, cudaStream_t stream) {
   frame_marginal_sens_.zero(stream);
   frame_transition_weight_.zero(stream);
   frame_fg_weight_.zero(stream);
+  behind_front_ema_.zero(stream);
+  behind_back_ema_.zero(stream);
+  behind_obs_ema_.zero(stream);
+  behind_front_confirm_.zero(stream);
+  behind_distrust_.zero(stream);
+  behind_step_front_.zero(stream);
+  behind_step_back_.zero(stream);
+  behind_step_confirm_.zero(stream);
+  splat_in_roi_mask_.zero(stream);
   splat_touched_.zero(stream);
+}
+
+BehindEvidenceBuffers Trainer::build_behind_evidence_buffers() {
+  BehindEvidenceBuffers b{};
+  b.step_front = behind_step_front_.data();
+  b.step_back = behind_step_back_.data();
+  b.step_confirm = behind_step_confirm_.data();
+  b.front_ema = behind_front_ema_.data();
+  b.back_ema = behind_back_ema_.data();
+  b.obs_ema = behind_obs_ema_.data();
+  b.front_confirm = behind_front_confirm_.data();
+  b.distrust = behind_distrust_.data();
+  return b;
 }
 
 MrnfModelBuffers Trainer::build_mrnf_model_buffers() {
@@ -1378,6 +1427,17 @@ Result<TrainStepMetrics> Trainer::step_frame(
   geom_in.depth_u16 = batch.depth_u16;
   geom_in.normal_oct16 = batch.normal_oct16;
 
+  const bool use_ray_priors =
+      cfg_.use_depth_loss && cfg_.depth_loss_weight > 0.0f &&
+      batch.depth_u16 != nullptr && batch.sup_w > 0 && batch.sup_h > 0 &&
+      batch.depth_max_m > batch.depth_min_m && batch.depth_max_m > 0.0f;
+  const float ray_prior_progress =
+      (cfg_.iterations > 0)
+          ? std::clamp(float(iter) / float(cfg_.iterations), 0.0f, 1.0f)
+          : 1.0f;
+  const bool free_behind_active =
+      use_ray_priors && (iter >= geom_ramp_start) && (ray_prior_progress >= 0.08f);
+
   GeometryLossOutput geom_out{};
   geom_out.v_alpha = v_alpha_.data();
   geom_out.v_expected_depth_coupled = v_expected_depth_coupled_.data();
@@ -1386,6 +1446,15 @@ Result<TrainStepMetrics> Trainer::step_frame(
   geom_out.v_depth_m2 = v_depth_m2_.data();
   geom_out.v_normal_cam_value_only = v_normal_cam_value_only_.data();
   geom_out.pixel_error_map = pixel_error_map_.data();
+  if (use_ray_priors) {
+    geom_out.prior_surface_depth = prior_surface_depth_.data();
+    if (free_behind_active) {
+      geom_out.free_space_limit = free_space_limit_.data();
+      geom_out.free_space_weight = free_space_weight_.data();
+      geom_out.behind_surface_limit = behind_surface_limit_.data();
+      geom_out.behind_surface_weight = behind_surface_weight_.data();
+    }
+  }
   geom_loss_.compute(geom_cfg, geom_in, geom_out, stream);
   GSPLAT_CUDA_CHECK(cudaGetLastError());
   if (do_profile) {
@@ -1422,6 +1491,13 @@ Result<TrainStepMetrics> Trainer::step_frame(
     GSPLAT_CUDA_CHECK(cudaEventRecord(ev_app_bwd_, stream));
   }
 
+  const bool has_visible_splats = (saved.visible_count > 0 && saved.vis_gids != nullptr);
+  if (free_behind_active && cropbox_.enabled && has_visible_splats && n_splats > 0) {
+    launch_fill_splat_in_roi_sparse(
+        model_.means.data(), cropbox_, n_splats,
+        saved.vis_gids, saved.visible_count, splat_in_roi_mask_.data(), stream);
+  }
+
   raster::RasterBackwardIn rbin{};
   rbin.v_rgb = v_raw_rgb_.data();
   rbin.v_alpha = v_alpha_.data();
@@ -1433,6 +1509,24 @@ Result<TrainStepMetrics> Trainer::step_frame(
   rbin.pixel_error_map = pixel_error_map_.data();
   rbin.mask_band = cfg_.use_mask ? batch.mask_band : nullptr;
   rbin.hole_sens_weight = 1.0f;
+  const float cv_ramp = (cfg_.iterations >= 1500)
+                            ? std::clamp(float(iter + 1) / 1500.0f, 0.0f, 1.0f)
+                            : 1.0f;
+  rbin.render_rgb = raw_rgb_.data();
+  rbin.color_variance_weight_map = photo_loss_.roi_weights_dev();
+  rbin.color_variance_valid_count = photo_loss_.valid_count_dev();
+  rbin.color_variance_weight = cfg_.color_variance_weight * cv_ramp;
+  if (use_ray_priors) {
+    rbin.prior_surface_depth = prior_surface_depth_.data();
+    if (free_behind_active) {
+      rbin.free_space_limit = free_space_limit_.data();
+      rbin.free_space_weight = free_space_weight_.data();
+      rbin.behind_surface_limit = behind_surface_limit_.data();
+      rbin.behind_surface_weight = behind_surface_weight_.data();
+      rbin.behind_distrust = behind_distrust_.data();
+      rbin.splat_in_roi_mask = cropbox_.enabled ? splat_in_roi_mask_.data() : nullptr;
+    }
+  }
 
   raster::GaussianGradOut rgout{};
   rgout.v_means = v_means_.data();
@@ -1450,6 +1544,13 @@ Result<TrainStepMetrics> Trainer::step_frame(
   rgout.splat_weight_accum = nullptr;  // Folded from frame_blend_weight in post-step update (eliminates dual bwd atomicAdd)
   rgout.frame_blend_weight = frame_blend_weight_.data();
   rgout.blend_peak_accum = blend_peak_accum_.data();
+  if (use_ray_priors) {
+    rgout.behind_step_confirm = behind_step_confirm_.data();
+    if (free_behind_active) {
+      rgout.behind_step_front = behind_step_front_.data();
+      rgout.behind_step_back = behind_step_back_.data();
+    }
+  }
   rgout.splat_touched = splat_touched_.data();
   rgout.skip_dense_zero = true;
 
@@ -1457,13 +1558,16 @@ Result<TrainStepMetrics> Trainer::step_frame(
     return make_error("rasterize_backward failed");
   }
   GSPLAT_CUDA_CHECK(cudaGetLastError());
+  if (use_ray_priors && has_visible_splats && n_splats > 0) {
+    launch_update_behind_evidence_sparse(
+        build_behind_evidence_buffers(), n_splats, saved.vis_gids, saved.visible_count, stream);
+  }
   if (do_profile) {
     GSPLAT_CUDA_CHECK(cudaEventRecord(ev_raster_bwd_, stream));
   }
 
   float cam_pos[3];
   compute_camera_center(meta, cam_pos);
-  const bool has_visible_splats = (saved.visible_count > 0 && saved.vis_gids != nullptr);
 
   float sky_null_weight = 0.0f;
   if (bg_is_image && iter < cfg_.stop_refine) {
@@ -1576,6 +1680,7 @@ Result<TrainStepMetrics> Trainer::step_frame(
       opt_in.count = n_splats;
       opt_in.num_sb_lobes = model_.num_sb_lobes;
       opt_in.scene_scale = model_.scene_scale;
+      opt_in.means_lr_scale = median_scene_size_;
       std::memcpy(opt_in.cam_pos, cam_pos, sizeof(cam_pos));
       opt_in.cropbox = cropbox_;
       opt_in.means = model_.means.data();
@@ -1667,6 +1772,7 @@ Result<TrainStepMetrics> Trainer::step_frame(
     //   1) final_iter (iter + 1 == iterations): FinalCleanup + Morton compact
     //   2) stop_refine (0 < stop_refine < iterations && iter == stop_refine): CleanupOnly + Morton compact
     //   3) regular cadence (iter > 0 && iter % refine_every == 0 && iter < stop_refine): Full refine
+    //   4) polish cadence (iter > stop_refine && iter % refine_every == 0): PolishClip screen-share backstop
     MrnfRefineMode refine_mode = MrnfRefineMode::Full;
     bool do_refine = false;
     bool force_morton = false;
@@ -1683,6 +1789,10 @@ Result<TrainStepMetrics> Trainer::step_frame(
                (iter % cfg_.refine_every == 0) && iter < cfg_.stop_refine) {
       do_refine = true;
       refine_mode = MrnfRefineMode::Full;
+    } else if (cfg_.stop_refine > 0 && iter > cfg_.stop_refine &&
+               cfg_.refine_every > 0 && (iter % cfg_.refine_every == 0)) {
+      do_refine = true;
+      refine_mode = MrnfRefineMode::PolishClip;
     }
 
     if (do_refine) {
@@ -1699,6 +1809,7 @@ Result<TrainStepMetrics> Trainer::step_frame(
       mcfg.morton_reorder_interval = cfg_.morton_reorder_interval;
       mcfg.cropbox_growth_inside = cfg_.cropbox_growth_inside;
       mcfg.max_screen_share = cfg_.max_screen_share;
+      mcfg.camera_capsule_radius_m = 0.0f;
 
       MrnfModelBuffers mbuf = build_mrnf_model_buffers();
       MrnfRefineStats rstats = mrnf_.refine(
@@ -1710,37 +1821,42 @@ Result<TrainStepMetrics> Trainer::step_frame(
       model_.resize(size_t(mbuf.count), stream);
       if (!mrnf_reset_slots_.empty()) {
         optimizer_.reset_slots(mrnf_reset_slots_.data(), int(mrnf_reset_slots_.size()), stream);
+        launch_reset_behind_evidence_slots(
+            build_behind_evidence_buffers(),
+            mrnf_reset_slots_.data(), int(mrnf_reset_slots_.size()), int(model_.count()), stream);
       }
       if (time_mrnf) {
         GSPLAT_CUDA_CHECK(cudaEventRecord(ev_mrnf_end_, stream));
         mrnf_timing_in_flight_ = true;
         mrnf_timing_iter_ = iter;
       }
-      metrics.refined = true;
-      metrics.active_splats = rstats.active_count;
+      if (refine_mode != MrnfRefineMode::PolishClip) {
+        metrics.refined = true;
+        metrics.active_splats = rstats.active_count;
 
-      const int reclaimed = rstats.retired_dead_zone + rstats.exchanged_slots;
-      const bool log_at_info = (refine_mode != MrnfRefineMode::Full) ||
-                               (cfg_.refine_every > 0 && ((iter / cfg_.refine_every) % 5 == 0)) ||
-                               (iter <= cfg_.refine_every);
-      if (log_at_info) {
-        geosun::splat::log::info(
-            "[MRNF iter={}] active={} (cap={}, at_cap={}) | pruned: dead={}, cap={}, ghost={}, stale={} | "
-            "reclaimed={} (dz={}, exch={}) | split: oversize={}, need={} | needles={}",
-            iter, rstats.active_count, cfg_.max_cap, rstats.at_cap ? 1 : 0,
-            rstats.pruned_dead, rstats.pruned_capsule, rstats.pruned_ghost,
-            rstats.pruned_stale,
-            reclaimed, rstats.retired_dead_zone, rstats.exchanged_slots,
-            rstats.split_oversize, rstats.split_need, rstats.clamped_needles);
-      } else {
-        geosun::splat::log::debug(
-            "[MRNF iter={}] active={} (cap={}, at_cap={}) | pruned: dead={}, cap={}, ghost={}, stale={} | "
-            "reclaimed={} (dz={}, exch={}) | split: oversize={}, need={} | needles={}",
-            iter, rstats.active_count, cfg_.max_cap, rstats.at_cap ? 1 : 0,
-            rstats.pruned_dead, rstats.pruned_capsule, rstats.pruned_ghost,
-            rstats.pruned_stale,
-            reclaimed, rstats.retired_dead_zone, rstats.exchanged_slots,
-            rstats.split_oversize, rstats.split_need, rstats.clamped_needles);
+        const int reclaimed = rstats.retired_dead_zone + rstats.exchanged_slots;
+        const bool log_at_info = (refine_mode != MrnfRefineMode::Full) ||
+                                 (cfg_.refine_every > 0 && ((iter / cfg_.refine_every) % 5 == 0)) ||
+                                 (iter <= cfg_.refine_every);
+        if (log_at_info) {
+          geosun::splat::log::info(
+              "[MRNF iter={}] active={} (cap={}, at_cap={}) | pruned: dead={}, cap={}, ghost={}, stale={} | "
+              "reclaimed={} (dz={}, exch={}) | split: oversize={}, need={} | needles={}",
+              iter, rstats.active_count, cfg_.max_cap, rstats.at_cap ? 1 : 0,
+              rstats.pruned_dead, rstats.pruned_capsule, rstats.pruned_ghost,
+              rstats.pruned_stale,
+              reclaimed, rstats.retired_dead_zone, rstats.exchanged_slots,
+              rstats.split_oversize, rstats.split_need, rstats.clamped_needles);
+        } else {
+          geosun::splat::log::debug(
+              "[MRNF iter={}] active={} (cap={}, at_cap={}) | pruned: dead={}, cap={}, ghost={}, stale={} | "
+              "reclaimed={} (dz={}, exch={}) | split: oversize={}, need={} | needles={}",
+              iter, rstats.active_count, cfg_.max_cap, rstats.at_cap ? 1 : 0,
+              rstats.pruned_dead, rstats.pruned_capsule, rstats.pruned_ghost,
+              rstats.pruned_stale,
+              reclaimed, rstats.retired_dead_zone, rstats.exchanged_slots,
+              rstats.split_oversize, rstats.split_need, rstats.clamped_needles);
+        }
       }
     }
 
@@ -1763,6 +1879,9 @@ Result<TrainStepMetrics> Trainer::step_frame(
         arena_.reset();
         optimizer_.permute_state(
             mrnf_new_to_old_.data(), new_active, stream, arena_.as_scratch_allocator());
+        launch_permute_behind_evidence(
+            build_behind_evidence_buffers(),
+            mrnf_new_to_old_.data(), new_active, arena_.as_scratch_allocator(), stream);
       }
       if (time_morton) {
         GSPLAT_CUDA_CHECK(cudaEventRecord(ev_morton_end_, stream));
@@ -2054,6 +2173,15 @@ Status Trainer::restore_from_checkpoint(
   frame_marginal_sens_.zero(active_stream);
   frame_transition_weight_.zero(active_stream);
   frame_fg_weight_.zero(active_stream);
+  behind_front_ema_.zero(active_stream);
+  behind_back_ema_.zero(active_stream);
+  behind_obs_ema_.zero(active_stream);
+  behind_front_confirm_.zero(active_stream);
+  behind_distrust_.zero(active_stream);
+  behind_step_front_.zero(active_stream);
+  behind_step_back_.zero(active_stream);
+  behind_step_confirm_.zero(active_stream);
+  splat_in_roi_mask_.zero(active_stream);
   splat_touched_.zero(active_stream);
   record_params_ready(active_stream);
   GSPLAT_CUDA_CHECK(cudaStreamSynchronize(active_stream));
@@ -2085,6 +2213,9 @@ int Trainer::apply_cropbox_roi(cudaStream_t stream) {
     arena_.reset();
     optimizer_.permute_state(
         mrnf_new_to_old_.data(), new_active, active_stream, arena_.as_scratch_allocator());
+    launch_permute_behind_evidence(
+        build_behind_evidence_buffers(),
+        mrnf_new_to_old_.data(), new_active, arena_.as_scratch_allocator(), active_stream);
   }
   record_params_ready(active_stream);
   GSPLAT_CUDA_CHECK(cudaStreamSynchronize(active_stream));

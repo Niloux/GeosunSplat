@@ -866,7 +866,7 @@ __global__ void bake_vis_splats_and_emit_keys_kernel(
     dst_ps.nc_cam[2] = nc.z;
     dst_ps.k_min_f = k_min_f;
     dst_ps.mip_scale = m_iv;
-    dst_ps._pad = 0u;
+    dst_ps.s_mid = free_space_mid_scale(s_raw[0], s_raw[1], s_raw[2]);
 
     // 2) Emit (tile_id | depth_bits, quad_mask | vid) using exact analytic row-span
     //    + matching 4-plane 3D frustum culling with rotation-invariant radial depth r_sort.
@@ -1167,6 +1167,8 @@ __global__ void raster_forward_kernel(
     float accum_depth = 0.0f;
     float accum_depth_m2 = 0.0f;
     float median_depth = 0.0f;
+    float prev_depth = 0.0f;
+    bool has_prev_splat = false;
     float accum_nx = 0.0f, accum_ny = 0.0f, accum_nz = 0.0f;
     int32_t last_contrib = -1;
     int32_t median_contrib = -1;
@@ -1305,9 +1307,17 @@ __global__ void raster_forward_kernel(
 
                             const int32_t orig_off = surv_off[j];
                             if (T > 0.5f && T_next <= 0.5f) {
-                                median_depth = tau;
+                                if (has_prev_splat) {
+                                    const float denom = fmaxf(-__logf(1.0f - alpha), 1e-6f);
+                                    const float w_med = fminf(fmaxf((__logf(T) + 0.69314718056f) / denom, 0.0f), 1.0f);
+                                    median_depth = prev_depth + w_med * (tau - prev_depth);
+                                } else {
+                                    median_depth = tau;
+                                }
                                 median_contrib = orig_off;
                             }
+                            prev_depth = tau;
+                            has_prev_splat = true;
 
                             last_contrib = orig_off;
                             T = T_next;
@@ -1894,6 +1904,8 @@ __global__ void raster_forward_splitk_reduce_kernel(
             bool done_r = !pix_wants_c || (T_run < kStopTransmittance);
             float med_fallback_tau = 0.0f;
             int32_t med_fallback_off = -1;
+            float prev_depth_r = 0.0f;
+            bool has_prev_r = false;
 
             const uint32_t c_start = ht.range_start + c * kSplitKChunkSize;
             const uint32_t c_end = min(ht.range_end, c_start + kSplitKChunkSize);
@@ -2015,12 +2027,20 @@ __global__ void raster_forward_splitk_reduce_kernel(
                                             med_fallback_off = orig_off;
                                         }
                                         if (T_run > 0.5f && T_next <= 0.5f) {
-                                            median_depth = tau;
+                                            if (has_prev_r) {
+                                                const float denom = fmaxf(-__logf(1.0f - alpha), 1e-6f);
+                                                const float w_med = fminf(fmaxf((__logf(T_run) + 0.69314718056f) / denom, 0.0f), 1.0f);
+                                                median_depth = prev_depth_r + w_med * (tau - prev_depth_r);
+                                            } else {
+                                                median_depth = tau;
+                                            }
                                             median_contrib = orig_off;
                                             if (!peak_active_c && !stop_active_c) {
                                                 done_r = true;
                                             }
                                         }
+                                        prev_depth_r = tau;
+                                        has_prev_r = true;
                                     }
                                     T_run = T_next;
                                     if (T_run < kStopTransmittance) done_r = true;
