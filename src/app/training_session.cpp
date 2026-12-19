@@ -24,12 +24,25 @@
 #include "training/strategies/istrategy.hpp"
 #include "training/training_setup.hpp"
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <Windows.h>
+#include <dxgi1_4.h>
+#include <wrl/client.h>
+#endif
+
 #include <cuda_runtime.h>
 
 #include <algorithm>
 #include <cctype>
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <ctime>
 #include <format>
 #include <fstream>
@@ -39,6 +52,12 @@
 namespace geosun::splat::app {
 
     namespace {
+        double steady_now_sec() noexcept {
+            return std::chrono::duration<double>(
+                       std::chrono::steady_clock::now().time_since_epoch())
+                .count();
+        }
+
         std::string to_lower_ascii(std::string s) {
             std::transform(s.begin(), s.end(), s.begin(), [](const unsigned char c) {
                 return static_cast<char>(std::tolower(c));
@@ -57,7 +76,247 @@ namespace geosun::splat::app {
                 }
             }
         }
+
+        EvalSummary eval_metrics_to_summary(const geosun::splat::training::EvalMetrics& ev) noexcept {
+            return EvalSummary{
+                .psnr = ev.psnr,
+                .ssim = ev.ssim,
+                .lpips = ev.lpips,
+                .flip = ev.flip,
+                .depth_absrel = ev.depth_absrel,
+                .normal_angle_deg = ev.normal_angle_deg,
+            };
+        }
+
+        EvalSummary eval_record_to_summary(const EvalHistoryRecord& rec) noexcept {
+            return EvalSummary{
+                .psnr = rec.psnr,
+                .ssim = rec.ssim,
+                .lpips = rec.lpips,
+                .flip = rec.flip,
+                .depth_absrel = rec.depth_absrel,
+                .normal_angle_deg = rec.normal_angle_deg,
+            };
+        }
+
+        struct ScopedRunLogFile {
+            bool attached = false;
+            ~ScopedRunLogFile() {
+                if (attached) {
+                    RunArtifacts::detach_run_log();
+                }
+            }
+        };
+
+        void downsample_in_place(std::vector<float>& xs, std::vector<float>& ys) {
+            if (xs.size() != ys.size() || xs.size() < 4) {
+                return;
+            }
+            const size_t n = xs.size();
+            std::vector<float> nx;
+            std::vector<float> ny;
+            nx.reserve((n + 1) / 2 + 1);
+            ny.reserve((n + 1) / 2 + 1);
+            for (size_t i = 0; i < n; i += 2) {
+                nx.push_back(xs[i]);
+                ny.push_back(ys[i]);
+            }
+            if ((n - 1) % 2 != 0) {
+                nx.push_back(xs.back());
+                ny.push_back(ys.back());
+            }
+            xs = std::move(nx);
+            ys = std::move(ny);
+        }
+
+        void downsample_loss_buffers(std::vector<float>& iters,
+                                   std::vector<float>& vals,
+                                   std::vector<float>& ema) {
+            if (iters.size() != vals.size() || iters.size() < 4) {
+                return;
+            }
+            const size_t n = iters.size();
+            const bool has_ema = (ema.size() == n);
+            std::vector<float> ni;
+            std::vector<float> nv;
+            std::vector<float> ne;
+            ni.reserve((n + 1) / 2 + 1);
+            nv.reserve((n + 1) / 2 + 1);
+            if (has_ema) {
+                ne.reserve((n + 1) / 2 + 1);
+            }
+            for (size_t i = 0; i < n; i += 2) {
+                ni.push_back(iters[i]);
+                nv.push_back(vals[i]);
+                if (has_ema) {
+                    ne.push_back(ema[i]);
+                }
+            }
+            if ((n - 1) % 2 != 0) {
+                ni.push_back(iters.back());
+                nv.push_back(vals.back());
+                if (has_ema) {
+                    ne.push_back(ema.back());
+                }
+            }
+            iters = std::move(ni);
+            vals = std::move(nv);
+            if (has_ema) {
+                ema = std::move(ne);
+            }
+        }
     } // namespace
+
+    struct TrainingSession::DxgiVramMonitor {
+#ifdef _WIN32
+        int bound_cuda_device = -1;
+        Microsoft::WRL::ComPtr<IDXGIAdapter3> adapter3;
+
+        bool ensure_adapter() noexcept {
+            int dev = 0;
+            if (cudaGetDevice(&dev) != cudaSuccess) {
+                return false;
+            }
+            if (adapter3 && bound_cuda_device == dev) {
+                return true;
+            }
+            adapter3.Reset();
+            bound_cuda_device = dev;
+
+            cudaDeviceProp prop{};
+            if (cudaGetDeviceProperties(&prop, dev) != cudaSuccess) {
+                return false;
+            }
+            Microsoft::WRL::ComPtr<IDXGIFactory1> factory;
+            if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))) || !factory) {
+                return false;
+            }
+            for (UINT i = 0;; ++i) {
+                Microsoft::WRL::ComPtr<IDXGIAdapter1> cand;
+                if (factory->EnumAdapters1(i, &cand) == DXGI_ERROR_NOT_FOUND || !cand) {
+                    break;
+                }
+                DXGI_ADAPTER_DESC1 desc{};
+                if (FAILED(cand->GetDesc1(&desc))) {
+                    continue;
+                }
+                if ((desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0) {
+                    continue;
+                }
+                static_assert(sizeof(prop.luid) == sizeof(desc.AdapterLuid));
+                if (std::memcmp(&desc.AdapterLuid, prop.luid, sizeof(desc.AdapterLuid)) == 0) {
+                    if (SUCCEEDED(cand.As(&adapter3)) && adapter3) {
+                        return true;
+                    }
+                    break;
+                }
+            }
+            return false;
+        }
+
+        bool query(uint64_t& used_bytes_out, uint64_t& budget_bytes_out) noexcept {
+            if (!ensure_adapter()) {
+                return false;
+            }
+            DXGI_QUERY_VIDEO_MEMORY_INFO info{};
+            if (FAILED(adapter3->QueryVideoMemoryInfo(
+                    0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info))) {
+                return false;
+            }
+            used_bytes_out = static_cast<uint64_t>(info.CurrentUsage);
+            budget_bytes_out = static_cast<uint64_t>(info.Budget);
+            return true;
+        }
+#else
+        bool query(uint64_t&, uint64_t&) noexcept { return false; }
+#endif
+    };
+
+    TrainingTimingMetrics computeTrainingTiming(const TrainingStats& stats) noexcept {
+        TrainingTimingMetrics out{};
+        const int session_iters = std::max(0, stats.iteration - stats.session_start_iter);
+        if (stats.elapsed_seconds > 0.05 && session_iters > 0) {
+            out.avg_ips = static_cast<double>(session_iters) / stats.elapsed_seconds;
+        }
+        if (stats.recent_iters_per_sec > 0.01 && std::isfinite(stats.recent_iters_per_sec)) {
+            out.effective_ips = stats.recent_iters_per_sec;
+        } else {
+            out.effective_ips = out.avg_ips;
+        }
+        const int remaining = stats.total_iterations - stats.iteration;
+        if (remaining > 0 && out.effective_ips > 0.01 && std::isfinite(out.effective_ips)) {
+            out.eta_seconds = static_cast<double>(remaining) / out.effective_ips;
+        }
+        return out;
+    }
+
+    void TrainingClockTracker::reset(const int start_iter) noexcept {
+        accum_sec_ = 0.0;
+        clock_running_ = false;
+        run_start_sec_ = 0.0;
+        session_start_iter_ = std::max(0, start_iter);
+        recent_iters_per_sec_ = 0.0;
+        prev_stepping_ = false;
+        speed_samples_.clear();
+    }
+
+    void TrainingClockTracker::start(const double now_sec) noexcept {
+        if (!clock_running_) {
+            run_start_sec_ = now_sec;
+            clock_running_ = true;
+        }
+    }
+
+    void TrainingClockTracker::pause(const double now_sec) noexcept {
+        if (clock_running_) {
+            if (now_sec > run_start_sec_) {
+                accum_sec_ += (now_sec - run_start_sec_);
+            }
+            clock_running_ = false;
+        }
+        speed_samples_.clear();
+        recent_iters_per_sec_ = 0.0;
+        prev_stepping_ = false;
+    }
+
+    double TrainingClockTracker::elapsedSeconds(const double now_sec) const noexcept {
+        double total = accum_sec_;
+        if (clock_running_ && now_sec > run_start_sec_) {
+            total += (now_sec - run_start_sec_);
+        }
+        return total;
+    }
+
+    void TrainingClockTracker::sampleProgress(const double now_sec,
+                                              const int current_iter,
+                                              const bool actively_stepping) {
+        if (!actively_stepping) {
+            if (prev_stepping_) {
+                pause(now_sec);
+            }
+            return;
+        }
+        if (!prev_stepping_) {
+            start(now_sec);
+            prev_stepping_ = true;
+            speed_samples_.clear();
+        }
+        const double elapsed = elapsedSeconds(now_sec);
+        if (speed_samples_.empty() || current_iter > speed_samples_.back().second) {
+            speed_samples_.emplace_back(elapsed, current_iter);
+        }
+        while (speed_samples_.size() > 2 &&
+               (elapsed - speed_samples_.front().first) > 5.0) {
+            speed_samples_.pop_front();
+        }
+        if (speed_samples_.size() >= 2) {
+            const double dt_win = speed_samples_.back().first - speed_samples_.front().first;
+            const int di_win = speed_samples_.back().second - speed_samples_.front().second;
+            if (dt_win >= 0.4 && di_win >= 2) {
+                recent_iters_per_sec_ = static_cast<double>(di_win) / dt_win;
+            }
+        }
+    }
 
     TrainingSession::TrainingSession()
         : params_(default_training_parameters()),
@@ -82,6 +341,7 @@ namespace geosun::splat::app {
     }
 
     void TrainingSession::joinWorker() {
+        joinEvalWorker();
         if (trainer_) {
             trainer_->request_stop();
         }
@@ -96,6 +356,29 @@ namespace geosun::splat::app {
             load_thread_.request_stop();
             load_thread_.join();
         }
+    }
+
+    void TrainingSession::joinEvalWorker() {
+        eval_stop_source_.request_stop();
+        if (eval_thread_.joinable()) {
+            eval_thread_.request_stop();
+            eval_thread_.join();
+        }
+        eval_in_progress_.store(false, std::memory_order_release);
+    }
+
+    void TrainingSession::resetTelemetryBuffers() {
+        std::lock_guard<std::mutex> lk(telemetry_mutex_);
+        last_recorded_iter_ = -1;
+        last_recorded_reg_iter_ = -1;
+        loss_iters_.clear();
+        loss_values_.clear();
+        loss_ema_values_.clear();
+        reg_iters_.clear();
+        reg_scale_values_.clear();
+        reg_opacity_values_.clear();
+        reg_tv_values_.clear();
+        reg_ppisp_values_.clear();
     }
 
     void TrainingSession::clearLoadedScene() {
@@ -113,11 +396,18 @@ namespace geosun::splat::app {
         loaded_dataset_fingerprint_.reset();
         train_cam_count_ = 0;
         val_cam_count_ = 0;
-        loss_iters_.clear();
-        loss_values_.clear();
-        loss_ema_values_.clear();
-        last_recorded_iter_ = -1;
-        train_elapsed_sec_ = 0.0;
+        resetTelemetryBuffers();
+        {
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            clock_tracker_.reset(0);
+            last_eval_.reset();
+            eval_records_.clear();
+            pending_eval_completion_.reset();
+            pending_run_completion_.reset();
+            finalizing_stage_.clear();
+            active_output_dir_.clear();
+            last_checkpoint_path_.clear();
+        }
         if (!scene_) {
             scene_ = std::make_unique<geosun::splat::core::Scene>();
         } else {
@@ -143,9 +433,13 @@ namespace geosun::splat::app {
         if (scene_) {
             scene_->clear();
         }
+        std::lock_guard<std::mutex> dxgi_lk(dxgi_mutex_);
+        dxgi_monitor_.reset();
     }
 
-    void TrainingSession::countSceneCameras(const geosun::splat::core::Scene& scene, int& out_train_count, int& out_val_count) {
+    void TrainingSession::countSceneCameras(const geosun::splat::core::Scene& scene,
+                                            int& out_train_count,
+                                            int& out_val_count) {
         out_train_count = 0;
         out_val_count = 0;
         for (const auto& cam : scene.getAllCameras()) {
@@ -372,6 +666,9 @@ namespace geosun::splat::app {
             std::lock_guard<std::mutex> lk(state_mutex_);
             state_ = SessionState::DatasetReady;
             last_error_.clear();
+            eval_mode_ = params_.optimization.enable_eval
+                             ? (params_.optimization.eval_steps.empty() ? EvalMode::FinalOnly : EvalMode::Periodic)
+                             : EvalMode::Off;
         }
         LOG_INFO("Dataset ready: {} train + {} eval cameras, {} initial points",
                  train_cam_count_, val_cam_count_, initial_pc_ ? initial_pc_->size() : 0);
@@ -462,6 +759,14 @@ namespace geosun::splat::app {
             error_out = "数据集目录为空";
             return false;
         }
+        if (isExporting()) {
+            error_out = "请等待当前导出任务完成";
+            return false;
+        }
+        if (is_evaluating()) {
+            error_out = "请等待或取消当前评估后再加载数据集";
+            return false;
+        }
         std::string rt_err;
         if (!initializeRuntime(rt_err)) {
             error_out = rt_err;
@@ -540,6 +845,14 @@ namespace geosun::splat::app {
     bool TrainingSession::startLoadStandaloneFileAsync(const std::filesystem::path& file, std::string& error_out) {
         if (file.empty()) {
             error_out = "文件路径为空";
+            return false;
+        }
+        if (isExporting()) {
+            error_out = "请等待当前导出任务完成";
+            return false;
+        }
+        if (is_evaluating()) {
+            error_out = "请等待或取消当前评估后再打开文件";
             return false;
         }
         std::string rt_err;
@@ -723,6 +1036,11 @@ namespace geosun::splat::app {
         return loading_status_.active;
     }
 
+    bool TrainingSession::isExporting() const {
+        std::lock_guard<std::mutex> lk(export_mutex_);
+        return export_status_.active;
+    }
+
     TrainingSession::DatasetLoadFingerprint TrainingSession::captureDatasetLoadFingerprint(
         const geosun::splat::core::param::TrainingParameters& p) {
         const auto& ds = p.dataset;
@@ -772,23 +1090,167 @@ namespace geosun::splat::app {
                fp.eval_all != opt.eval_all;
     }
 
+    std::vector<size_t> TrainingSession::build_eval_steps(
+        const EvalMode mode,
+        const int eval_interval,
+        const int total_iterations) {
+        std::vector<size_t> steps;
+        if (mode != EvalMode::Periodic || eval_interval <= 0 || total_iterations <= 0) {
+            return steps;
+        }
+        for (int s = eval_interval; s < total_iterations; s += eval_interval) {
+            steps.push_back(static_cast<size_t>(s));
+        }
+        return steps;
+    }
+
+    void TrainingSession::set_eval_policy(const EvalMode mode, const int eval_interval) {
+        const int clamped_interval = std::max(0, eval_interval);
+        {
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            eval_mode_ = mode;
+            eval_interval_ = clamped_interval;
+        }
+        params_.optimization.enable_eval = (mode != EvalMode::Off);
+        params_.optimization.eval_steps = build_eval_steps(
+            mode, clamped_interval, static_cast<int>(params_.optimization.iterations));
+    }
+
+    EvalMode TrainingSession::eval_mode() const noexcept {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        return eval_mode_;
+    }
+
+    int TrainingSession::eval_interval() const noexcept {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        return eval_interval_;
+    }
+
+    std::filesystem::path TrainingSession::active_output_dir() const {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        return active_output_dir_;
+    }
+
+    std::filesystem::path TrainingSession::last_checkpoint_path() const {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        return last_checkpoint_path_;
+    }
+
+    RunCompletionSummary TrainingSession::consume_run_completion() {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        if (!pending_run_completion_.has_value()) {
+            return {};
+        }
+        RunCompletionSummary out = std::move(*pending_run_completion_);
+        pending_run_completion_.reset();
+        return out;
+    }
+
+    ManualEvalStatus TrainingSession::consume_manual_eval_completion() {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        if (!pending_eval_completion_.has_value()) {
+            return {};
+        }
+        ManualEvalStatus out = std::move(*pending_eval_completion_);
+        pending_eval_completion_.reset();
+        return out;
+    }
+
+    int TrainingSession::manual_eval_view_count() const noexcept {
+        if (!trainer_) {
+            return 0;
+        }
+        return static_cast<int>(trainer_->eval_view_count());
+    }
+
+    bool TrainingSession::is_model_roi_cropped() const noexcept {
+        return trainer_ && trainer_->is_roi_cropped();
+    }
+
+    bool TrainingSession::resume_run(
+        const std::filesystem::path& checkpoint_path,
+        const RunOptions& options,
+        std::string& error_out) {
+        if (checkpoint_path.empty()) {
+            error_out = "Resume checkpoint 路径为空";
+            return false;
+        }
+        const auto peek = RunArtifacts::peek_run_checkpoint(checkpoint_path);
+        if (!peek.valid) {
+            error_out = peek.error.empty() ? "无效的 .resume checkpoint 文件" : peek.error;
+            return false;
+        }
+        RunOptions copy = options;
+        copy.resume_checkpoint = peek.path;
+        if (copy.output_dir.empty()) {
+            copy.output_dir = peek.path.parent_path();
+        }
+        if (params_.dataset.data_path.empty()) {
+            if (auto ckpt_params = geosun::splat::core::load_checkpoint_params(peek.path);
+                ckpt_params && !ckpt_params->dataset.data_path.empty()) {
+                params_.dataset.data_path = ckpt_params->dataset.data_path;
+            }
+        }
+        return start_run(copy, error_out);
+    }
+
     bool TrainingSession::startTraining(std::string& error_out) {
+        if (trainer_ && trainer_->is_paused()) {
+            if (is_evaluating()) {
+                error_out = "正在执行手动评估，请等待或取消评估后再继续训练";
+                return false;
+            }
+            trainer_->request_resume();
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            clock_tracker_.start(steady_now_sec());
+            state_ = SessionState::Training;
+            return true;
+        }
+        RunOptions opts;
+        opts.output_dir = params_.dataset.output_path;
+        opts.output_stem = "splats";
+        opts.eval_mode = params_.optimization.enable_eval
+                             ? (params_.optimization.eval_steps.empty() ? EvalMode::FinalOnly : EvalMode::Periodic)
+                             : EvalMode::Off;
+        opts.eval_interval = eval_interval();
+        opts.save_log = true;
+        opts.save_config = true;
+        opts.save_eval_summary = true;
+        opts.save_checkpoint = false;
+        opts.checkpoint_every = 0;
+        opts.auto_export_sog = false;
+        opts.auto_export_ply = false;
+        opts.export_background_variants = params_.export_background_variants;
+        return start_run(opts, error_out);
+    }
+
+    bool TrainingSession::start_run(const RunOptions& options, std::string& error_out) {
         if (isLoading()) {
             error_out = "正在加载数据，请稍候";
             return false;
         }
-        if (trainer_ && trainer_->is_paused()) {
-            trainer_->request_resume();
-            speed_samples_.clear();
-            recent_iters_per_sec_ = 0.0;
-            std::lock_guard<std::mutex> lk(state_mutex_);
-            state_ = SessionState::Training;
-            return true;
+        if (isExporting()) {
+            error_out = "正在导出模型，请等待导出完成";
+            return false;
         }
-
+        if (is_evaluating()) {
+            error_out = "正在执行手动评估，请等待或取消评估后再开始训练";
+            return false;
+        }
         if (params_.dataset.data_path.empty()) {
             error_out = "请先打开数据集目录";
             return false;
+        }
+
+        const bool is_resume = !options.resume_checkpoint.empty();
+        int resume_iter = 0;
+        if (is_resume) {
+            const auto peek = RunArtifacts::peek_run_checkpoint(options.resume_checkpoint);
+            if (!peek.valid) {
+                error_out = peek.error.empty() ? "无法读取待恢复的 checkpoint 头部" : peek.error;
+                return false;
+            }
+            resume_iter = peek.iteration;
         }
 
         std::string rt_err;
@@ -797,10 +1259,34 @@ namespace geosun::splat::app {
             return false;
         }
 
+        RunOptions opts = options;
+        opts.output_stem = RunArtifacts::sanitize_output_stem(opts.output_stem);
+        if (opts.output_dir.empty()) {
+            opts.output_dir = !params_.dataset.output_path.empty()
+                                  ? params_.dataset.output_path
+                                  : geosun::splat::core::param::default_dataset_output_path(params_.dataset.data_path);
+        }
+        params_.dataset.output_path = opts.output_dir;
+        params_.dataset.output_path_explicit = true;
+
+        set_eval_policy(opts.eval_mode, opts.eval_interval);
+        if (is_resume) {
+            params_.resume_checkpoint = opts.resume_checkpoint;
+        } else {
+            params_.resume_checkpoint.reset();
+        }
+
+        if (opts.overwrite_output && !is_resume) {
+            if (const auto clean = RunArtifacts::clean_run_artifacts_for_overwrite(
+                    opts.output_dir, opts.output_stem, {});
+                !clean) {
+                error_out = clean.error();
+                return false;
+            }
+        }
+
         install_image_loader(params_.dataset.loading_params.use_cpu_memory);
 
-        // Fresh trainer initialization requires clean dataset point cloud / scene state,
-        // or a reload when load-time dataset/split/prior options changed since last load.
         const bool reload_for_params = !trainer_ && scene_ && scene_->hasTrainingData() && needsDatasetReload();
         if (trainer_ || !scene_ || !scene_->hasTrainingData() || reload_for_params) {
             if (reload_for_params) {
@@ -808,6 +1294,13 @@ namespace geosun::splat::app {
             }
             if (!loadDataset(params_.dataset.data_path, error_out)) {
                 return false;
+            }
+            // Re-apply run-specific settings after dataset reload
+            params_.dataset.output_path = opts.output_dir;
+            params_.dataset.output_path_explicit = true;
+            set_eval_policy(opts.eval_mode, opts.eval_interval);
+            if (is_resume) {
+                params_.resume_checkpoint = opts.resume_checkpoint;
             }
         }
 
@@ -820,9 +1313,6 @@ namespace geosun::splat::app {
         standalone_cameras_.clear();
 
         params_.optimization.headless = false;
-        if (params_.dataset.output_path.empty()) {
-            params_.dataset.output_path = geosun::splat::core::param::default_dataset_output_path(params_.dataset.data_path);
-        }
 
         if (const auto res = geosun::splat::training::initializeTrainingModel(params_, *scene_); !res) {
             error_out = res.error();
@@ -840,47 +1330,191 @@ namespace geosun::splat::app {
         }
         configure_lpips_preparer(*trainer_, params_);
 
-        // Refresh camera counts and cropbox in case Trainer resolved cropbox or evaluation splits.
+        const int start_iter = trainer_->get_current_iteration();
         countSceneCameras(*scene_, train_cam_count_, val_cam_count_);
         cropbox_geom_ = geosun::splat::training::resolve_training_cropbox_geom(*scene_);
-
         geosun::splat::core::Tensor::trim_memory_pool();
 
-        loss_iters_.clear();
-        loss_values_.clear();
-        loss_ema_values_.clear();
-        speed_samples_.clear();
-        recent_iters_per_sec_ = 0.0;
-        last_recorded_iter_ = -1;
-        train_elapsed_sec_ = 0.0;
-        training_render_dirty_.store(true);
+        resetTelemetryBuffers();
+
+        std::vector<EvalHistoryRecord> restored_history;
+        std::vector<std::string> startup_warnings;
+        if (is_resume && !opts.output_dir.empty()) {
+            std::string hist_warn;
+            restored_history = RunArtifacts::load_eval_history(
+                opts.output_dir, std::max(start_iter, resume_iter), &hist_warn);
+            if (!hist_warn.empty()) {
+                LOG_WARN("{}", hist_warn);
+                startup_warnings.push_back(hist_warn);
+            }
+        }
 
         {
             std::lock_guard<std::mutex> lk(state_mutex_);
+            clock_tracker_.reset(start_iter);
+            clock_tracker_.start(steady_now_sec());
+            active_output_dir_ = opts.output_dir;
+            last_checkpoint_path_ = is_resume ? opts.resume_checkpoint : std::filesystem::path{};
+            pending_run_completion_.reset();
+            pending_eval_completion_.reset();
+            finalizing_stage_.clear();
+            eval_records_ = restored_history;
+            if (!eval_records_.empty()) {
+                last_eval_ = eval_record_to_summary(eval_records_.back());
+            } else {
+                last_eval_.reset();
+            }
             state_ = SessionState::Training;
             last_error_.clear();
         }
+        training_render_dirty_.store(true);
 
-        train_thread_ = std::jthread([this](std::stop_token stop_tok) {
-            (void)geosun::splat::core::bind_active_cuda_device();
-            auto result = trainer_->train(stop_tok);
-            std::lock_guard<std::mutex> lk(state_mutex_);
-            if (!result) {
-                last_error_ = geosun::splat::format_for_developer(result.error());
-                state_ = SessionState::Failed;
-                LOG_ERROR("Training error: {}", last_error_);
-            } else if (trainer_->is_training_complete()) {
-                state_ = SessionState::Completed;
-                LOG_INFO("Training completed");
-            } else {
-                state_ = SessionState::Stopped;
-                LOG_INFO("Training stopped by user");
-            }
-            training_render_dirty_.store(true);
-        });
+        const auto out_dir_snap = opts.output_dir;
+        trainer_->set_evaluation_callback(
+            [this, out_dir_snap, opts](const geosun::splat::training::EvalMetrics& ev) {
+                if (!ev.valid || ev.cancelled || eval_in_progress_.load(std::memory_order_acquire)) {
+                    return;
+                }
+                const int total_iters = trainer_ ? trainer_->get_total_iterations() : 0;
+                const char* status_str = (ev.iteration >= total_iters && total_iters > 0) ? "completed" : "periodic";
+                const auto rec = RunArtifacts::make_history_record(ev, status_str);
+                const auto summary = eval_metrics_to_summary(ev);
+                std::vector<EvalHistoryRecord> records_snap;
+                double elapsed = 0.0;
+                {
+                    std::lock_guard<std::mutex> lk(state_mutex_);
+                    eval_records_.push_back(rec);
+                    records_snap = eval_records_;
+                    last_eval_ = summary;
+                    elapsed = clock_tracker_.elapsedSeconds(steady_now_sec());
+                }
+                if (opts.save_eval_summary && !out_dir_snap.empty()) {
+                    const float loss_now = trainer_ ? trainer_->get_current_loss() : 0.0f;
+                    if (const auto st = RunArtifacts::save_eval_summary(
+                            out_dir_snap, ev, &records_snap, status_str, elapsed, loss_now);
+                        !st) {
+                        LOG_WARN("Failed updating eval_summary.json: {}", st.error());
+                    }
+                }
+            });
 
-        LOG_INFO("Started training ({} iters, strategy={})",
-                 params_.optimization.iterations, params_.optimization.strategy);
+        if (opts.save_checkpoint && opts.checkpoint_every > 0 && !out_dir_snap.empty()) {
+            const auto ckpt_path = out_dir_snap / RunArtifacts::kDefaultCheckpointName;
+            const int every = opts.checkpoint_every;
+            trainer_->set_progress_callback(
+                [this, ckpt_path, every, start_iter](const int iter, const int total_iters) {
+                    if (iter <= start_iter || iter >= total_iters || (iter % every) != 0) {
+                        return;
+                    }
+                    std::string ckpt_err;
+                    if (saveCheckpointAtomicLocked(ckpt_path, ckpt_err)) {
+                        std::lock_guard<std::mutex> lk(state_mutex_);
+                        last_checkpoint_path_ = ckpt_path;
+                    } else {
+                        LOG_WARN("Periodic checkpoint save failed at iter {}: {}", iter, ckpt_err);
+                    }
+                });
+        } else {
+            trainer_->set_progress_callback({});
+        }
+
+        const auto run_params_snap = params_;
+        train_thread_ = std::jthread(
+            [this, opts, out_dir_snap, run_params_snap, is_resume, startup_warnings](std::stop_token stop_tok) {
+                (void)geosun::splat::core::bind_active_cuda_device();
+                ScopedRunLogFile log_guard;
+                std::vector<std::string> warnings = startup_warnings;
+
+                if (opts.save_log && !out_dir_snap.empty()) {
+                    if (const auto attached = RunArtifacts::attach_run_log(out_dir_snap, !is_resume); attached) {
+                        log_guard.attached = true;
+                    } else {
+                        LOG_WARN("Failed attaching run log: {}", attached.error());
+                        warnings.push_back("日志文件挂接失败: " + attached.error());
+                    }
+                }
+                if (opts.save_config && !out_dir_snap.empty()) {
+                    if (const auto cfg_res = RunArtifacts::save_run_config(out_dir_snap, run_params_snap); !cfg_res) {
+                        LOG_WARN("Failed saving training_config.json: {}", cfg_res.error());
+                        warnings.push_back("参数配置保存失败: " + cfg_res.error());
+                    }
+                }
+
+                auto result = trainer_->train(stop_tok);
+                const int final_iter = trainer_ ? trainer_->get_current_iteration() : 0;
+                const bool completed = result.has_value() && trainer_ && trainer_->is_training_complete();
+                const bool stopped = result.has_value() && !completed;
+                std::string err_msg;
+                if (!result) {
+                    err_msg = geosun::splat::format_for_developer(result.error());
+                }
+
+                std::filesystem::path saved_ckpt;
+                std::vector<std::filesystem::path> exported_files;
+
+                if (result && opts.save_checkpoint && !out_dir_snap.empty()) {
+                    {
+                        std::lock_guard<std::mutex> lk(state_mutex_);
+                        finalizing_stage_ = "正在保存 Checkpoint...";
+                    }
+                    const auto ckpt_path = out_dir_snap / RunArtifacts::kDefaultCheckpointName;
+                    std::string ckpt_err;
+                    if (saveCheckpointAtomicLocked(ckpt_path, ckpt_err)) {
+                        saved_ckpt = ckpt_path;
+                    } else {
+                        LOG_WARN("Final checkpoint save failed: {}", ckpt_err);
+                        warnings.push_back("Checkpoint 保存失败: " + ckpt_err);
+                    }
+                }
+
+                if (completed && !stop_tok.stop_requested() && (opts.auto_export_sog || opts.auto_export_ply)) {
+                    {
+                        std::lock_guard<std::mutex> lk(state_mutex_);
+                        finalizing_stage_ = "正在自动导出模型...";
+                    }
+                    exported_files = runAutoExports(opts, stop_tok, warnings);
+                }
+
+                std::lock_guard<std::mutex> lk(state_mutex_);
+                clock_tracker_.pause(steady_now_sec());
+                finalizing_stage_.clear();
+                if (!saved_ckpt.empty()) {
+                    last_checkpoint_path_ = saved_ckpt;
+                }
+                if (!result) {
+                    last_error_ = err_msg;
+                    state_ = SessionState::Failed;
+                    LOG_ERROR("Training error: {}", last_error_);
+                } else if (completed) {
+                    state_ = SessionState::Completed;
+                    LOG_INFO("Training completed");
+                } else {
+                    state_ = SessionState::Stopped;
+                    LOG_INFO("Training stopped by user");
+                }
+                pending_run_completion_ = RunCompletionSummary{
+                    .completed = true,
+                    .succeeded = completed,
+                    .stopped = stopped,
+                    .final_iteration = final_iter,
+                    .elapsed_seconds = clock_tracker_.elapsedSeconds(steady_now_sec()),
+                    .output_dir = out_dir_snap,
+                    .checkpoint_path = saved_ckpt,
+                    .exported_files = std::move(exported_files),
+                    .error = err_msg,
+                    .warnings = std::move(warnings),
+                };
+                training_render_dirty_.store(true);
+            });
+
+        LOG_INFO("Started run (iters={}, strategy={}, eval_mode={}, out='{}'{})",
+                 params_.optimization.iterations,
+                 params_.optimization.strategy,
+                 opts.eval_mode == EvalMode::Off ? "off"
+                 : opts.eval_mode == EvalMode::FinalOnly ? "final"
+                                                         : "periodic",
+                 geosun::splat::core::path_to_utf8(opts.output_dir),
+                 is_resume ? ", resumed" : "");
         return true;
     }
 
@@ -889,16 +1523,18 @@ namespace geosun::splat::app {
             return;
         }
         if (trainer_->is_paused()) {
+            if (is_evaluating()) {
+                LOG_WARN("Cannot resume training while manual evaluation is active");
+                return;
+            }
             trainer_->request_resume();
-            speed_samples_.clear();
-            recent_iters_per_sec_ = 0.0;
             std::lock_guard<std::mutex> lk(state_mutex_);
+            clock_tracker_.start(steady_now_sec());
             state_ = SessionState::Training;
         } else if (trainer_->is_running()) {
             trainer_->request_pause();
-            speed_samples_.clear();
-            recent_iters_per_sec_ = 0.0;
             std::lock_guard<std::mutex> lk(state_mutex_);
+            clock_tracker_.pause(steady_now_sec());
             state_ = SessionState::Paused;
         }
     }
@@ -920,13 +1556,16 @@ namespace geosun::splat::app {
             trainer_->shutdown();
             trainer_.reset();
         }
-        loss_iters_.clear();
-        loss_values_.clear();
-        loss_ema_values_.clear();
-        speed_samples_.clear();
-        recent_iters_per_sec_ = 0.0;
-        last_recorded_iter_ = -1;
-        train_elapsed_sec_ = 0.0;
+        resetTelemetryBuffers();
+        {
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            clock_tracker_.reset(0);
+            last_eval_.reset();
+            eval_records_.clear();
+            pending_run_completion_.reset();
+            pending_eval_completion_.reset();
+            finalizing_stage_.clear();
+        }
 
         if (!params_.dataset.data_path.empty()) {
             return loadDataset(params_.dataset.data_path, error_out);
@@ -937,7 +1576,152 @@ namespace geosun::splat::app {
         return true;
     }
 
-    void TrainingSession::pollUpdates(const double dt_seconds) {
+    bool TrainingSession::request_manual_eval(const bool save_summary_json, std::string& error_out) {
+        if (isLoading()) {
+            error_out = "正在加载数据，请稍候";
+            return false;
+        }
+        if (isExporting()) {
+            error_out = "正在导出模型，请等待导出完成";
+            return false;
+        }
+        if (is_evaluating()) {
+            error_out = "当前已有评估任务正在执行";
+            return false;
+        }
+        if (!trainer_) {
+            error_out = "当前没有可评估的训练模型";
+            return false;
+        }
+        if (isTraining()) {
+            error_out = "请先暂停或完成训练后再执行手动评估";
+            return false;
+        }
+        if (!trainer_->can_manual_eval()) {
+            error_out = "当前运行未启用评估或没有留出验证视角";
+            return false;
+        }
+        if (eval_thread_.joinable()) {
+            eval_thread_.join();
+        }
+
+        eval_stop_source_ = std::stop_source{};
+        const auto stop_tok = eval_stop_source_.get_token();
+        const auto out_dir = active_output_dir();
+        const SessionState cur_state = stats().state;
+        const int eval_iter = trainer_->get_current_iteration();
+        const float eval_loss = trainer_->get_current_loss();
+        double eval_elapsed = 0.0;
+        {
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            pending_eval_completion_.reset();
+            eval_elapsed = clock_tracker_.elapsedSeconds(steady_now_sec());
+        }
+        eval_in_progress_.store(true, std::memory_order_release);
+
+        eval_thread_ = std::jthread(
+            [this, stop_tok, save_summary_json, out_dir, cur_state, eval_iter, eval_loss, eval_elapsed](std::stop_token) {
+                (void)geosun::splat::core::bind_active_cuda_device();
+                const auto t0 = std::chrono::steady_clock::now();
+                auto done_guard = [this]() noexcept {
+                    eval_in_progress_.store(false, std::memory_order_release);
+                };
+                try {
+                    const cudaStream_t tr_stream = trainer_->trainingStream();
+                    std::optional<geosun::splat::core::CUDAStreamGuard> stream_guard;
+                    if (tr_stream != nullptr) {
+                        stream_guard.emplace(tr_stream);
+                    }
+                    std::shared_lock<std::shared_mutex> rlock(trainer_->getRenderMutex());
+                    std::shared_lock<std::shared_mutex> mlock(trainer_->getModelAccessMutex());
+                    std::optional<geosun::splat::training::EvalMetrics> metrics_opt;
+                    const auto st = trainer_->evaluate_current_model(
+                        stop_tok, save_summary_json, &metrics_opt);
+                    if (tr_stream != nullptr) {
+                        (void)cudaStreamSynchronize(tr_stream);
+                    }
+                    const double elapsed = std::chrono::duration<double>(
+                                               std::chrono::steady_clock::now() - t0)
+                                               .count();
+                    if (metrics_opt && metrics_opt->cancelled) {
+                        std::lock_guard<std::mutex> lk(state_mutex_);
+                        pending_eval_completion_ = ManualEvalStatus{
+                            .completed = true,
+                            .cancelled = true,
+                            .success = false,
+                            .iter = eval_iter,
+                            .elapsed_sec = elapsed,
+                        };
+                        done_guard();
+                        return;
+                    }
+                    if (!st || !metrics_opt || !metrics_opt->valid) {
+                        const std::string msg = !st ? geosun::splat::format_for_developer(st.error())
+                                                    : std::string("Manual evaluation produced no valid metrics");
+                        std::lock_guard<std::mutex> lk(state_mutex_);
+                        pending_eval_completion_ = ManualEvalStatus{
+                            .completed = true,
+                            .cancelled = false,
+                            .success = false,
+                            .iter = eval_iter,
+                            .elapsed_sec = elapsed,
+                            .error = msg,
+                        };
+                        done_guard();
+                        return;
+                    }
+                    const char* status_str =
+                        (cur_state == SessionState::Completed) ? "completed" : "manual_eval";
+                    const auto rec = RunArtifacts::make_history_record(*metrics_opt, status_str);
+                    const auto summary = eval_metrics_to_summary(*metrics_opt);
+                    std::vector<EvalHistoryRecord> records_snap;
+                    {
+                        std::lock_guard<std::mutex> lk(state_mutex_);
+                        eval_records_.push_back(rec);
+                        records_snap = eval_records_;
+                        last_eval_ = summary;
+                    }
+                    if (save_summary_json && !out_dir.empty()) {
+                        if (const auto ev_st = RunArtifacts::save_eval_summary(
+                                out_dir, *metrics_opt, &records_snap, status_str, eval_elapsed, eval_loss);
+                            !ev_st) {
+                            LOG_WARN("Failed writing manual eval_summary.json: {}", ev_st.error());
+                        }
+                    }
+                    std::lock_guard<std::mutex> lk(state_mutex_);
+                    pending_eval_completion_ = ManualEvalStatus{
+                        .completed = true,
+                        .cancelled = false,
+                        .success = true,
+                        .iter = eval_iter,
+                        .elapsed_sec = elapsed,
+                        .summary = summary,
+                    };
+                } catch (const std::exception& ex) {
+                    const double elapsed = std::chrono::duration<double>(
+                                               std::chrono::steady_clock::now() - t0)
+                                               .count();
+                    LOG_ERROR("Manual eval exception: {}", ex.what());
+                    std::lock_guard<std::mutex> lk(state_mutex_);
+                    pending_eval_completion_ = ManualEvalStatus{
+                        .completed = true,
+                        .cancelled = false,
+                        .success = false,
+                        .iter = eval_iter,
+                        .elapsed_sec = elapsed,
+                        .error = ex.what(),
+                    };
+                }
+                done_guard();
+            });
+        return true;
+    }
+
+    void TrainingSession::cancel_manual_eval() noexcept {
+        eval_stop_source_.request_stop();
+    }
+
+    void TrainingSession::pollUpdates(const double /*dt_seconds*/) {
         auto snap = geosun::splat::core::Logger::get().log_buffer_snapshot(last_log_gen_);
         if (snap.generation != last_log_gen_) {
             last_log_gen_ = snap.generation;
@@ -965,26 +1749,32 @@ namespace geosun::splat::app {
             return;
         }
 
-        if (trainer_->is_running() && !trainer_->is_paused()) {
-            train_elapsed_sec_ += dt_seconds;
-            const int iter = trainer_->get_current_iteration();
+        const double now = steady_now_sec();
+        const bool actively_stepping = trainer_->is_running() && !trainer_->is_paused();
+        const int iter = trainer_->get_current_iteration();
+        {
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            clock_tracker_.sampleProgress(now, iter, actively_stepping);
+            if (!actively_stepping) {
+                if (state_ == SessionState::Training && trainer_->is_paused()) {
+                    state_ = SessionState::Paused;
+                }
+            } else if (state_ == SessionState::Paused) {
+                state_ = SessionState::Training;
+            }
+        }
+
+        if (actively_stepping) {
             const float loss = trainer_->get_current_loss();
+            const auto terms = trainer_->latest_loss_terms();
+            std::lock_guard<std::mutex> tlk(telemetry_mutex_);
             if (iter > last_recorded_iter_) {
                 last_recorded_iter_ = iter;
                 training_render_dirty_.store(true);
-                speed_samples_.emplace_back(train_elapsed_sec_, iter);
-                while (speed_samples_.size() > 2 &&
-                       (train_elapsed_sec_ - speed_samples_.front().first) > 5.0) {
-                    speed_samples_.pop_front();
-                }
-                if (speed_samples_.size() >= 2) {
-                    const double dt_win = speed_samples_.back().first - speed_samples_.front().first;
-                    const int di_win = speed_samples_.back().second - speed_samples_.front().second;
-                    if (dt_win >= 0.4 && di_win >= 2) {
-                        recent_iters_per_sec_ = static_cast<double>(di_win) / dt_win;
-                    }
-                }
                 if (iter > 0 && std::isfinite(loss)) {
+                    if (loss_iters_.size() >= kMaxTelemetrySamples) {
+                        downsample_loss_buffers(loss_iters_, loss_values_, loss_ema_values_);
+                    }
                     loss_iters_.push_back(static_cast<float>(iter));
                     loss_values_.push_back(loss);
                     const float ema = loss_ema_values_.empty()
@@ -993,12 +1783,22 @@ namespace geosun::splat::app {
                     loss_ema_values_.push_back(ema);
                 }
             }
-        } else {
-            std::lock_guard<std::mutex> lk(state_mutex_);
-            if (state_ == SessionState::Training && trainer_->is_paused()) {
-                state_ = SessionState::Paused;
-            } else if (state_ == SessionState::Paused && trainer_->is_running() && !trainer_->is_paused()) {
-                state_ = SessionState::Training;
+            if (terms.valid && terms.iter > last_recorded_reg_iter_) {
+                last_recorded_reg_iter_ = terms.iter;
+                if (reg_iters_.size() >= kMaxTelemetrySamples) {
+                    auto copy_iters = reg_iters_;
+                    downsample_in_place(copy_iters, reg_scale_values_);
+                    copy_iters = reg_iters_;
+                    downsample_in_place(copy_iters, reg_opacity_values_);
+                    copy_iters = reg_iters_;
+                    downsample_in_place(copy_iters, reg_tv_values_);
+                    downsample_in_place(reg_iters_, reg_ppisp_values_);
+                }
+                reg_iters_.push_back(static_cast<float>(terms.iter));
+                reg_scale_values_.push_back(terms.scale_reg);
+                reg_opacity_values_.push_back(terms.opacity_reg);
+                reg_tv_values_.push_back(terms.tv_reg);
+                reg_ppisp_values_.push_back(terms.ppisp_reg);
             }
         }
     }
@@ -1021,13 +1821,20 @@ namespace geosun::splat::app {
 
     TrainingStats TrainingSession::stats() const {
         TrainingStats st{};
+        const double now = steady_now_sec();
         {
             std::lock_guard<std::mutex> lk(state_mutex_);
             st.state = state_;
             st.last_error = last_error_;
+            st.finalizing_stage = finalizing_stage_;
+            st.session_start_iter = clock_tracker_.sessionStartIter();
+            st.elapsed_seconds = clock_tracker_.elapsedSeconds(now);
+            st.recent_iters_per_sec = clock_tracker_.recentItersPerSec();
+            st.eval_mode = eval_mode_;
+            st.eval_interval = eval_interval_;
+            st.last_eval = last_eval_;
         }
-        st.elapsed_seconds = train_elapsed_sec_;
-        st.recent_iters_per_sec = recent_iters_per_sec_;
+        st.is_evaluating = is_evaluating();
         if (trainer_) {
             st.iteration = trainer_->get_current_iteration();
             st.total_iterations = trainer_->get_total_iterations();
@@ -1036,8 +1843,11 @@ namespace geosun::splat::app {
             st.has_ppisp = trainer_->hasPPISP();
             st.has_calib_correction =
                 (trainer_->getCalibrationCorrection() != nullptr && params_.optimization.calibration_correction);
-            if (const auto& ev = trainer_->latest_evaluation(); ev.has_value()) {
-                st.last_eval = EvalSummary{ev->psnr, ev->ssim, ev->lpips};
+            st.is_roi_cropped = trainer_->is_roi_cropped();
+            if (!st.last_eval.has_value()) {
+                if (const auto& ev = trainer_->latest_evaluation(); ev.has_value()) {
+                    st.last_eval = eval_metrics_to_summary(*ev);
+                }
             }
             std::shared_lock<std::shared_mutex> mlock(trainer_->getModelAccessMutex());
             st.splat_count = trainer_->get_strategy().get_model().size();
@@ -1046,7 +1856,63 @@ namespace geosun::splat::app {
         } else if (initial_pc_) {
             st.splat_count = initial_pc_->size();
         }
+        st.eta_seconds = computeTrainingTiming(st).eta_seconds;
         return st;
+    }
+
+    geosun::splat::training::PerfSnapshot TrainingSession::perf_snapshot() const {
+        geosun::splat::training::PerfSnapshot snap{};
+        if (trainer_) {
+            snap = trainer_->perf_snapshot();
+        }
+        uint64_t dxgi_used = 0;
+        uint64_t dxgi_budget = 0;
+        bool dxgi_ok = false;
+        {
+            std::lock_guard<std::mutex> dlk(dxgi_mutex_);
+            if (!dxgi_monitor_) {
+                dxgi_monitor_ = std::make_unique<DxgiVramMonitor>();
+            }
+            dxgi_ok = dxgi_monitor_->query(dxgi_used, dxgi_budget);
+        }
+        if (dxgi_ok) {
+            snap.valid = true;
+            snap.dxgi_valid = true;
+            snap.dxgi_used_bytes = dxgi_used;
+            snap.dxgi_budget_bytes = dxgi_budget;
+            const uint64_t accounted = snap.model_bytes + snap.optimizer_bytes + snap.arena_bytes;
+            snap.other_bytes = dxgi_used > accounted ? (dxgi_used - accounted) : 0;
+        }
+        return snap;
+    }
+
+    TelemetrySnapshot TrainingSession::telemetry_snapshot() const {
+        TelemetrySnapshot out{};
+        const TrainingStats st = stats();
+        const auto timing = computeTrainingTiming(st);
+        out.elapsed_seconds = st.elapsed_seconds;
+        out.recent_iters_per_sec = st.recent_iters_per_sec;
+        out.avg_iters_per_sec = timing.avg_ips;
+        out.eta_seconds = timing.eta_seconds;
+        out.session_start_iter = st.session_start_iter;
+        out.iteration = st.iteration;
+        out.total_iterations = st.total_iterations;
+        {
+            std::lock_guard<std::mutex> slk(state_mutex_);
+            out.eval_history = eval_records_;
+        }
+        {
+            std::lock_guard<std::mutex> tlk(telemetry_mutex_);
+            out.loss_iters = loss_iters_;
+            out.loss_values = loss_values_;
+            out.loss_ema_values = loss_ema_values_;
+            out.reg_iters = reg_iters_;
+            out.reg_scale_values = reg_scale_values_;
+            out.reg_opacity_values = reg_opacity_values_;
+            out.reg_tv_values = reg_tv_values_;
+            out.reg_ppisp_values = reg_ppisp_values_;
+        }
+        return out;
     }
 
     ModelSummary TrainingSession::modelSummary() const {
@@ -1104,8 +1970,9 @@ namespace geosun::splat::app {
         std::string& error_out,
         std::shared_ptr<const geosun::splat::core::SkyboxSHSnapshot>* skybox_out) const {
         std::optional<geosun::splat::core::SplatData> snapshot;
-        if (skybox_out)
+        if (skybox_out) {
             skybox_out->reset();
+        }
         if (trainer_) {
             // Preserve lock order: render_mutex_ before model_access_mutex_.
             std::shared_lock<std::shared_mutex> rlock(trainer_->getRenderMutex());
@@ -1131,6 +1998,84 @@ namespace geosun::splat::app {
         }
         error_out = "当前没有可导出的高斯模型";
         return std::nullopt;
+    }
+
+    std::vector<std::filesystem::path> TrainingSession::runAutoExports(
+        const RunOptions& opts,
+        std::stop_token stop_tok,
+        std::vector<std::string>& warnings_out) {
+        std::vector<std::filesystem::path> written;
+        if (opts.output_dir.empty()) {
+            return written;
+        }
+        std::error_code ec;
+        geosun::splat::core::native_fs::create_directories(opts.output_dir, ec);
+        if (ec) {
+            warnings_out.push_back("自动导出目录创建失败: " + ec.message());
+            return written;
+        }
+        std::shared_ptr<const geosun::splat::core::SkyboxSHSnapshot> skybox_snap;
+        std::string snap_err;
+        auto snapshot = captureExportSnapshot(snap_err, &skybox_snap);
+        if (!snapshot) {
+            warnings_out.push_back("自动导出快照失败: " + snap_err);
+            return written;
+        }
+        const bool has_non_black_sky =
+            skybox_snap && geosun::splat::core::skybox_snapshot_is_non_black(*skybox_snap);
+        const std::string stem = RunArtifacts::sanitize_output_stem(opts.output_stem);
+
+        auto write_one = [&](const bool is_sog, const bool with_bg, const std::string& suffix) {
+            if (stop_tok.stop_requested()) {
+                return;
+            }
+            const std::filesystem::path dst =
+                opts.output_dir / (stem + suffix + (is_sog ? ".sog" : ".ply"));
+            geosun::splat::core::SplatExportOptions exp_opts{};
+            exp_opts.include_sb = !is_sog && !params_.optimization.sb_strip_on_export;
+            exp_opts.include_background = with_bg;
+            const auto prepared = geosun::splat::core::prepare_splat_for_export(
+                *snapshot, with_bg ? skybox_snap.get() : nullptr, exp_opts);
+            geosun::splat::io::Result<void> res;
+            if (is_sog) {
+                geosun::splat::io::SogSaveOptions sopt;
+                sopt.output_path = dst;
+                sopt.kmeans_iterations = std::max(1, params_.sog_iterations);
+                sopt.use_gpu = true;
+                res = geosun::splat::io::save_sog(prepared.splat, sopt);
+            } else {
+                geosun::splat::io::PlySaveOptions popt;
+                popt.output_path = dst;
+                popt.binary = true;
+                res = geosun::splat::io::save_ply(prepared.splat, popt);
+            }
+            if (res) {
+                written.push_back(dst);
+                LOG_INFO("Auto-exported {}: {}", is_sog ? "SOG" : "PLY",
+                         geosun::splat::core::path_to_utf8(dst));
+            } else {
+                const std::string msg = res.error().format();
+                LOG_WARN("Auto-export failed '{}': {}",
+                         geosun::splat::core::path_to_utf8(dst), msg);
+                warnings_out.push_back("自动导出失败: " + msg);
+            }
+        };
+
+        auto emit_format = [&](const bool is_sog) {
+            if (opts.export_background_variants && has_non_black_sky) {
+                write_one(is_sog, true, "_with_bg");
+                write_one(is_sog, false, "_fg");
+            } else {
+                write_one(is_sog, params_.optimization.export_background && has_non_black_sky, "");
+            }
+        };
+        if (opts.auto_export_sog) {
+            emit_format(true);
+        }
+        if (opts.auto_export_ply) {
+            emit_format(false);
+        }
+        return written;
     }
 
     bool TrainingSession::startExport(const ExportRequest& request, std::string& error_out) {
@@ -1297,6 +2242,85 @@ namespace geosun::splat::app {
             error_out);
     }
 
+    bool TrainingSession::saveCheckpointAtomicLocked(
+        const std::filesystem::path& dst_path,
+        std::string& error_out) const {
+        if (!trainer_) {
+            error_out = "需要先初始化或运行训练，才能保存训练 Checkpoint (.resume)";
+            return false;
+        }
+        std::error_code ec;
+        if (const auto parent = dst_path.parent_path(); !parent.empty()) {
+            geosun::splat::core::native_fs::create_directories(parent, ec);
+            if (ec) {
+                error_out = "无法创建 Checkpoint 目录: " + geosun::splat::core::path_to_utf8(parent);
+                return false;
+            }
+        }
+
+        // Preserve lock order: render_mutex_ before model_access_mutex_.
+        std::shared_lock<std::shared_mutex> rlock(trainer_->getRenderMutex());
+        std::shared_lock<std::shared_mutex> mlock(trainer_->getModelAccessMutex());
+        cudaStreamSynchronize(trainer_->trainingStream());
+
+        std::filesystem::path tmp_path = dst_path;
+        tmp_path += ".tmp";
+        {
+            std::ofstream ofs;
+            if (!geosun::splat::core::open_file_for_write(
+                    tmp_path, std::ios::out | std::ios::binary | std::ios::trunc, ofs)) {
+                error_out = "无法打开临时文件: " + geosun::splat::core::path_to_utf8(tmp_path);
+                return false;
+            }
+            const auto snap_params = trainer_->getParams();
+            const auto res = geosun::splat::training::serialize_checkpoint(
+                ofs,
+                trainer_->get_current_iteration(),
+                trainer_->get_strategy(),
+                snap_params,
+                trainer_->getBilateralGrid(),
+                trainer_->getPPISP(),
+                trainer_->getCalibrationCorrection(),
+                trainer_->getSkybox(),
+                trainer_->getCameraLightGrid(),
+                trainer_->getCameraVeilingGlare());
+            if (!res) {
+                ofs.close();
+                geosun::splat::core::native_fs::remove(tmp_path, ec);
+                error_out = geosun::splat::format_for_developer(res.error());
+                return false;
+            }
+            ofs.flush();
+            if (!ofs) {
+                ofs.close();
+                geosun::splat::core::native_fs::remove(tmp_path, ec);
+                error_out = "写入 Checkpoint 临时文件失败: " + geosun::splat::core::path_to_utf8(tmp_path);
+                return false;
+            }
+        }
+#ifdef _WIN32
+        const auto tmp_native = geosun::splat::core::native_fs::native_path(tmp_path);
+        const auto dst_native = geosun::splat::core::native_fs::native_path(dst_path);
+        if (!MoveFileExW(tmp_native.c_str(), dst_native.c_str(),
+                         MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            const DWORD err = GetLastError();
+            geosun::splat::core::native_fs::remove(tmp_path, ec);
+            error_out = std::format("原子替换 Checkpoint 失败 (err={})", err);
+            return false;
+        }
+#else
+        geosun::splat::core::native_fs::rename(tmp_path, dst_path, ec);
+        if (ec) {
+            geosun::splat::core::native_fs::remove(tmp_path, ec);
+            error_out = "原子替换 Checkpoint 失败: " + ec.message();
+            return false;
+        }
+#endif
+        LOG_INFO("Saved checkpoint '{}' (iter={})",
+                 geosun::splat::core::path_to_utf8(dst_path), trainer_->get_current_iteration());
+        return true;
+    }
+
     bool TrainingSession::saveCheckpoint(const std::filesystem::path& path, std::string& error_out) {
         if (isLoading()) {
             error_out = "正在加载数据，请稍候";
@@ -1306,39 +2330,11 @@ namespace geosun::splat::app {
             error_out = "Checkpoint 路径为空";
             return false;
         }
-        if (!trainer_) {
-            error_out = "需要先初始化或运行训练，才能保存训练 Checkpoint (.resume)";
+        if (!saveCheckpointAtomicLocked(path, error_out)) {
             return false;
         }
-
-        // Preserve lock order: render_mutex_ before model_access_mutex_.
-        std::shared_lock<std::shared_mutex> rlock(trainer_->getRenderMutex());
-        std::shared_lock<std::shared_mutex> mlock(trainer_->getModelAccessMutex());
-        cudaStreamSynchronize(trainer_->trainingStream());
-
-        std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
-        if (!ofs.is_open()) {
-            error_out = "无法打开目标文件: " + geosun::splat::core::path_to_utf8(path);
-            return false;
-        }
-
-        const auto res = geosun::splat::training::serialize_checkpoint(
-            ofs,
-            trainer_->get_current_iteration(),
-            trainer_->get_strategy(),
-            params_,
-            trainer_->getBilateralGrid(),
-            trainer_->getPPISP(),
-            trainer_->getCalibrationCorrection(),
-            trainer_->getSkybox(),
-            trainer_->getCameraLightGrid(),
-            trainer_->getCameraVeilingGlare());
-        if (!res) {
-            error_out = geosun::splat::format_for_developer(res.error());
-            return false;
-        }
-        LOG_INFO("Saved checkpoint '{}' (iter={})",
-                 geosun::splat::core::path_to_utf8(path), trainer_->get_current_iteration());
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        last_checkpoint_path_ = path;
         return true;
     }
 

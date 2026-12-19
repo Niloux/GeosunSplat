@@ -1,0 +1,262 @@
+/* SPDX-FileCopyrightText: 2026 Geosun. All rights reserved.
+ *
+ * SPDX-License-Identifier: GPL-3.0-or-later */
+
+#include "app/run_artifacts.hpp"
+#include "app/training_session.hpp"
+#include "core/checkpoint_format.hpp"
+#include "core/logger.hpp"
+#include "core/parameters.hpp"
+#include "training/metrics/metrics.hpp"
+#include "training/trainer.hpp"
+
+#include <gtest/gtest.h>
+#include <nlohmann/json.hpp>
+
+#include <chrono>
+#include <cmath>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <vector>
+
+namespace {
+
+    struct TempDirGuard {
+        std::filesystem::path path;
+        explicit TempDirGuard(const std::string& tag) {
+            const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+            path = std::filesystem::temp_directory_path() /
+                   ("geosunsplat_test_" + tag + "_" + std::to_string(stamp));
+            std::filesystem::create_directories(path);
+        }
+        ~TempDirGuard() {
+            std::error_code ec;
+            std::filesystem::remove_all(path, ec);
+        }
+    };
+
+    void write_lfkp_header_file(const std::filesystem::path& file,
+                                const int32_t iteration,
+                                const uint32_t num_gaussians,
+                                const int32_t sh_degree = 3) {
+        std::filesystem::create_directories(file.parent_path());
+        geosun::splat::core::CheckpointHeader hdr{};
+        hdr.magic = geosun::splat::core::CHECKPOINT_MAGIC;
+        hdr.version = geosun::splat::core::CHECKPOINT_VERSION;
+        hdr.iteration = iteration;
+        hdr.num_gaussians = num_gaussians;
+        hdr.sh_degree = sh_degree;
+        hdr.flags = geosun::splat::core::CheckpointFlags::NONE;
+        hdr.params_json_offset = 0;
+        hdr.params_json_size = 0;
+
+        std::ofstream ofs(file, std::ios::binary | std::ios::trunc);
+        ASSERT_TRUE(ofs.is_open());
+        ofs.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
+        ofs.flush();
+        ASSERT_TRUE(ofs.good());
+    }
+
+} // namespace
+
+TEST(RunArtifactsTest, RunArtifactsPeeksLfkCheckpointAndRestoresEvalHistory) {
+    using geosun::splat::app::EvalHistoryRecord;
+    using geosun::splat::app::RunArtifacts;
+    using geosun::splat::training::DiffuseEvalSummary;
+    using geosun::splat::training::EvalMetrics;
+
+    TempDirGuard tmp("run_artifacts");
+
+    // 1. Write LFKP .resume headers (default checkpoint.resume + checkpoints/*.resume).
+    const auto main_ckpt = tmp.path / "checkpoint.resume";
+    const auto older_ckpt = tmp.path / "checkpoints" / "ckpt_005000.resume";
+    write_lfkp_header_file(main_ckpt, /*iteration=*/12345, /*num_gaussians=*/67890, /*sh_degree=*/3);
+    write_lfkp_header_file(older_ckpt, /*iteration=*/5000, /*num_gaussians=*/32000, /*sh_degree=*/3);
+
+    const auto discovered = RunArtifacts::discover_checkpoints(tmp.path);
+    ASSERT_GE(discovered.size(), 2u);
+    EXPECT_EQ(discovered.front().filename(), "checkpoint.resume");
+
+    const auto peek = RunArtifacts::peek_run_checkpoint(tmp.path);
+    EXPECT_TRUE(peek.valid);
+    EXPECT_EQ(peek.iteration, 12345);
+    EXPECT_EQ(peek.num_gaussians, 67890u);
+    EXPECT_EQ(peek.sh_degree, 3);
+    EXPECT_EQ(peek.version, geosun::splat::core::CHECKPOINT_VERSION);
+    EXPECT_EQ(peek.file_size_bytes, sizeof(geosun::splat::core::CheckpointHeader));
+
+    // Corrupted checkpoint must be rejected explicitly.
+    const auto bad_ckpt = tmp.path / "bad.resume";
+    {
+        std::ofstream ofs(bad_ckpt, std::ios::binary | std::ios::trunc);
+        const char junk[] = "NOT_LFKP_HEADER_DATA_AT_ALL_0123456789";
+        ofs.write(junk, sizeof(junk));
+    }
+    const auto bad_peek = RunArtifacts::peek_run_checkpoint(bad_ckpt);
+    EXPECT_FALSE(bad_peek.valid);
+    EXPECT_FALSE(bad_peek.error.empty());
+
+    // 2. Round-trip training_config.json via v1.2.4 TrainingParameters JSON serialization.
+    geosun::splat::core::param::TrainingParameters params{};
+    params.optimization.iterations = 24000;
+    params.optimization.max_cap = 500000;
+    ASSERT_TRUE(RunArtifacts::save_run_config(tmp.path, params).has_value());
+    const auto loaded_cfg = RunArtifacts::load_run_config(tmp.path);
+    ASSERT_TRUE(loaded_cfg.has_value());
+    EXPECT_EQ(loaded_cfg->optimization.iterations, size_t{24000});
+    EXPECT_EQ(loaded_cfg->optimization.max_cap, 500000);
+
+    // 3. Write eval_summary.json preserving v1.2.4 top-level keys alongside 2 history records.
+    EvalMetrics m1{};
+    m1.valid = true;
+    m1.iteration = 5000;
+    m1.num_gaussians = 32000;
+    m1.psnr = 26.5f;
+    m1.ssim = 0.85f;
+    m1.lpips = 0.21f;
+    m1.flip = 0.14f;
+    m1.psnr_aligned = 27.1f;
+    m1.solid255_alpha_lt05_frac = 0.03f;
+    m1.depth_absrel = 0.09f;
+    m1.normal_angle_deg = 12.4f;
+
+    EvalMetrics m2{};
+    m2.valid = true;
+    m2.iteration = 12345;
+    m2.num_gaussians = 67890;
+    m2.psnr = 29.25f;
+    m2.ssim = 0.91f;
+    m2.lpips = 0.15f;
+    m2.flip = 0.09f;
+    m2.psnr_aligned = 29.8f;
+    m2.solid255_alpha_lt05_frac = 0.015f;
+    m2.depth_absrel = 0.055f;
+    m2.normal_angle_deg = 8.7f;
+    m2.diffuse_summary = DiffuseEvalSummary{
+        .psnr = 28.9f,
+        .ssim = 0.90f,
+        .lpips = 0.16f,
+        .flip = 0.10f,
+    };
+
+    const std::vector<EvalHistoryRecord> history = {
+        RunArtifacts::make_history_record(m1, "periodic"),
+        RunArtifacts::make_history_record(m2, "completed"),
+    };
+    ASSERT_TRUE(RunArtifacts::save_eval_summary(tmp.path, m2, &history, "completed", 123.4, 0.025f).has_value());
+
+    const auto summary_path = tmp.path / RunArtifacts::kEvalSummaryFileName;
+    std::ifstream ifs(summary_path, std::ios::binary);
+    ASSERT_TRUE(ifs.is_open());
+    const auto parsed = nlohmann::json::parse(ifs);
+    ASSERT_TRUE(parsed.is_object());
+
+    // Assert v1.2.4 top-level keys remain intact.
+    EXPECT_NEAR(parsed.at("psnr").get<float>(), 29.25f, 1e-4f);
+    EXPECT_NEAR(parsed.at("ssim").get<float>(), 0.91f, 1e-4f);
+    EXPECT_NEAR(parsed.at("lpips").get<float>(), 0.15f, 1e-4f);
+    EXPECT_NEAR(parsed.at("flip").get<float>(), 0.09f, 1e-4f);
+    EXPECT_NEAR(parsed.at("psnr_aligned").get<float>(), 29.8f, 1e-4f);
+    EXPECT_NEAR(parsed.at("solid255_alpha_lt05_frac").get<float>(), 0.015f, 1e-5f);
+    EXPECT_NEAR(parsed.at("depth_absrel").get<float>(), 0.055f, 1e-5f);
+    EXPECT_NEAR(parsed.at("normal_angle_deg").get<float>(), 8.7f, 1e-4f);
+    ASSERT_TRUE(parsed.contains("diffuse") && parsed["diffuse"].is_object());
+    EXPECT_NEAR(parsed["diffuse"].at("psnr").get<float>(), 28.9f, 1e-4f);
+    ASSERT_TRUE(parsed.contains("history") && parsed["history"].is_array());
+    EXPECT_EQ(parsed["history"].size(), 2u);
+
+    // 4. Restore full eval history and verify max_iter filter.
+    std::string warning;
+    const auto restored = RunArtifacts::load_eval_history(tmp.path, 12345, &warning);
+    EXPECT_TRUE(warning.empty());
+    ASSERT_EQ(restored.size(), 2u);
+    EXPECT_EQ(restored[0].iter, 5000);
+    EXPECT_NEAR(restored[0].psnr, 26.5f, 1e-4f);
+    EXPECT_EQ(restored[1].iter, 12345);
+    EXPECT_NEAR(restored[1].psnr, 29.25f, 1e-4f);
+    ASSERT_TRUE(restored[1].depth_absrel.has_value());
+    EXPECT_NEAR(*restored[1].depth_absrel, 0.055f, 1e-5f);
+
+    const auto truncated = RunArtifacts::load_eval_history(tmp.path, 5000);
+    ASSERT_EQ(truncated.size(), 1u);
+    EXPECT_EQ(truncated[0].iter, 5000);
+
+    // 5. Inspect output directory summary.
+    const auto insp = RunArtifacts::inspect_output_dir(tmp.path);
+    EXPECT_TRUE(insp.dir_exists);
+    EXPECT_TRUE(insp.has_config);
+    EXPECT_TRUE(insp.has_eval);
+    EXPECT_TRUE(insp.has_checkpoint);
+    ASSERT_TRUE(insp.checkpoint_info.has_value());
+    EXPECT_EQ(insp.checkpoint_info->iteration, 12345);
+}
+
+TEST(RunArtifactsTest, StepTimingProfilerIsReadOnlyAndNonNegative) {
+    using geosun::splat::app::EvalMode;
+    using geosun::splat::app::TrainingClockTracker;
+    using geosun::splat::app::TrainingSession;
+    using geosun::splat::app::TrainingStats;
+    using geosun::splat::app::computeTrainingTiming;
+    using geosun::splat::training::PerfSnapshot;
+
+    PerfSnapshot defaults{};
+    EXPECT_FALSE(defaults.valid);
+    EXPECT_FALSE(defaults.timing_valid);
+    EXPECT_GE(defaults.raster_fwd_ms, 0.0f);
+    EXPECT_GE(defaults.loss_ms, 0.0f);
+    EXPECT_GE(defaults.raster_bwd_ms, 0.0f);
+    EXPECT_GE(defaults.optim_ms, 0.0f);
+    EXPECT_GE(defaults.densify_ms, 0.0f);
+    EXPECT_GE(defaults.total_ms, 0.0f);
+    EXPECT_EQ(defaults.dxgi_used_bytes, 0u);
+    EXPECT_EQ(defaults.dxgi_budget_bytes, 0u);
+    EXPECT_EQ(defaults.cuda_free_bytes, 0u);
+    EXPECT_EQ(defaults.cuda_total_bytes, 0u);
+    EXPECT_EQ(defaults.model_bytes, 0u);
+    EXPECT_EQ(defaults.optimizer_bytes, 0u);
+    EXPECT_EQ(defaults.arena_bytes, 0u);
+    EXPECT_EQ(defaults.other_bytes, 0u);
+
+    // Verify 3-state eval schedule generation.
+    EXPECT_TRUE(TrainingSession::build_eval_steps(EvalMode::Off, 5000, 30000).empty());
+    EXPECT_TRUE(TrainingSession::build_eval_steps(EvalMode::FinalOnly, 5000, 30000).empty());
+    const auto periodic = TrainingSession::build_eval_steps(EvalMode::Periodic, 5000, 16000);
+    const std::vector<size_t> expected = {5000u, 10000u, 15000u};
+    EXPECT_EQ(periodic, expected);
+
+    // Verify freeze-safe steady-clock tracker and ETA computation.
+    TrainingClockTracker clk;
+    clk.reset(100);
+    clk.start(10.0);
+    EXPECT_NEAR(clk.elapsedSeconds(14.5), 4.5, 1e-9);
+    clk.pause(15.0);
+    EXPECT_NEAR(clk.elapsedSeconds(25.0), 5.0, 1e-9);
+    clk.start(30.0);
+    EXPECT_NEAR(clk.elapsedSeconds(33.0), 8.0, 1e-9);
+
+    TrainingStats stats{};
+    stats.session_start_iter = 100;
+    stats.iteration = 200;
+    stats.total_iterations = 400;
+    stats.elapsed_seconds = 10.0;
+    stats.recent_iters_per_sec = 20.0;
+    const auto timing = computeTrainingTiming(stats);
+    EXPECT_NEAR(timing.avg_ips, 10.0, 1e-9);
+    EXPECT_NEAR(timing.effective_ips, 20.0, 1e-9);
+    ASSERT_TRUE(timing.eta_seconds.has_value());
+    EXPECT_NEAR(*timing.eta_seconds, 10.0, 1e-9);
+
+    // Read-only perf_snapshot() on an idle TrainingSession must stay finite and non-negative.
+    TrainingSession session;
+    const PerfSnapshot snap = session.perf_snapshot();
+    EXPECT_FALSE(snap.timing_valid);
+    EXPECT_TRUE(std::isfinite(snap.raster_fwd_ms) && snap.raster_fwd_ms >= 0.0f);
+    EXPECT_TRUE(std::isfinite(snap.loss_ms) && snap.loss_ms >= 0.0f);
+    EXPECT_TRUE(std::isfinite(snap.raster_bwd_ms) && snap.raster_bwd_ms >= 0.0f);
+    EXPECT_TRUE(std::isfinite(snap.optim_ms) && snap.optim_ms >= 0.0f);
+    EXPECT_TRUE(std::isfinite(snap.densify_ms) && snap.densify_ms >= 0.0f);
+    EXPECT_TRUE(std::isfinite(snap.total_ms) && snap.total_ms >= 0.0f);
+    EXPECT_TRUE(std::isfinite(snap.wall_step_ms) && snap.wall_step_ms >= 0.0);
+    EXPECT_TRUE(std::isfinite(snap.prefetch_wait_ms) && snap.prefetch_wait_ms >= 0.0);
+}

@@ -1622,6 +1622,57 @@ namespace geosun::splat::training {
         return true;
     }
 
+    nlohmann::json eval_metrics_to_summary_json(const EvalMetrics& metrics) {
+        nlohmann::json summary = {
+            {"iteration", metrics.iteration},
+            {"num_gaussians", metrics.num_gaussians},
+            {"evaluated_cameras", metrics.evaluated_cameras},
+            {"rolling_shutter_cameras", metrics.rolling_shutter_cameras},
+            {"lpips_skipped_views", metrics.lpips_skipped_views},
+            {"psnr", metrics.psnr},
+            {"ssim", metrics.ssim},
+            {"lpips", json_metric(metrics.lpips)},
+            {"flip", json_metric(metrics.flip)},
+            {"psnr_aligned", json_metric(metrics.psnr_aligned)},
+            {"ssim_aligned", json_metric(metrics.ssim_aligned)},
+            {"lpips_aligned", json_metric(metrics.lpips_aligned)},
+            {"psnr_photo_aligned", json_metric(metrics.psnr_photo_aligned)},
+            {"eval_photo_gain_ev_p50", json_metric(metrics.eval_photo_gain_ev_p50)},
+            {"align_disp_p95_px", json_metric(metrics.align_disp_p95_px)},
+            {"solid255_alpha_lt05_frac", json_metric(metrics.solid255_alpha_lt05_frac)},
+            {"solid255_alpha_lt05_worst5", json_metric(metrics.solid255_alpha_lt05_worst5)},
+            {"solid255_alpha_lt05_lower_frac", json_metric(metrics.solid255_alpha_lt05_lower_frac)},
+            {"solid255_alpha_lt05_upper_frac", json_metric(metrics.solid255_alpha_lt05_upper_frac)},
+            {"solid255_alpha_lt09_frac", json_metric(metrics.solid255_alpha_lt09_frac)},
+            {"solid255_alpha_lt09_lower_frac", json_metric(metrics.solid255_alpha_lt09_lower_frac)},
+            {"solid255_alpha_lt09_upper_frac", json_metric(metrics.solid255_alpha_lt09_upper_frac)},
+            {"solid255_pixel_fraction", json_metric(metrics.solid255_pixel_fraction)},
+            {"sky128_alpha_gt01_frac", json_metric(metrics.sky128_alpha_gt01_frac)},
+            {"sky128_pixel_fraction", json_metric(metrics.sky128_pixel_fraction)},
+            {"depth_std_p50_m", json_metric(metrics.depth_std_p50_m)},
+            {"depth_std_p90_m", json_metric(metrics.depth_std_p90_m)},
+            {"depth_absrel", json_metric(metrics.depth_absrel)},
+            {"depth_absrel_median", json_metric(metrics.depth_absrel_median)},
+            {"normal_angle_deg", json_metric(metrics.normal_angle_deg)},
+            {"normal_flip_gt90_frac", json_metric(metrics.normal_flip_gt90_frac)},
+            {"bias", {metrics.bias_r, metrics.bias_g, metrics.bias_b}},
+            {"bias_corr", {metrics.bias_corr_r, metrics.bias_corr_g, metrics.bias_corr_b}},
+        };
+        if (metrics.diffuse_summary) {
+            summary["diffuse"] = {
+                {"psnr", metrics.diffuse_summary->psnr},
+                {"ssim", metrics.diffuse_summary->ssim},
+                {"lpips", json_metric(metrics.diffuse_summary->lpips)},
+                {"flip", json_metric(metrics.diffuse_summary->flip)},
+                {"psnr_aligned", json_metric(metrics.diffuse_summary->psnr_aligned)},
+                {"ssim_aligned", json_metric(metrics.diffuse_summary->ssim_aligned)},
+                {"lpips_aligned", json_metric(metrics.diffuse_summary->lpips_aligned)},
+                {"psnr_photo_aligned", json_metric(metrics.diffuse_summary->psnr_photo_aligned)},
+            };
+        }
+        return summary;
+    }
+
     EvalMetrics MetricsEvaluator::evaluate(const int iteration,
                                            const geosun::splat::core::SplatData& splatData,
                                            std::shared_ptr<CameraDataset> val_dataset,
@@ -1693,54 +1744,13 @@ namespace geosun::splat::training {
             if (metrics.cancelled || !metrics.valid || _params.dataset.output_path.empty()) {
                 return;
             }
-            nlohmann::json summary = {
-                {"iteration", metrics.iteration},
-                {"num_gaussians", metrics.num_gaussians},
-                {"evaluated_cameras", metrics.evaluated_cameras},
-                {"rolling_shutter_cameras", metrics.rolling_shutter_cameras},
-                {"lpips_skipped_views", metrics.lpips_skipped_views},
-                {"psnr", metrics.psnr},
-                {"ssim", metrics.ssim},
-                {"lpips", json_metric(metrics.lpips)},
-                {"flip", json_metric(metrics.flip)},
-                {"psnr_aligned", json_metric(metrics.psnr_aligned)},
-                {"ssim_aligned", json_metric(metrics.ssim_aligned)},
-                {"lpips_aligned", json_metric(metrics.lpips_aligned)},
-                {"psnr_photo_aligned", json_metric(metrics.psnr_photo_aligned)},
-                {"eval_photo_gain_ev_p50", json_metric(metrics.eval_photo_gain_ev_p50)},
-                {"align_disp_p95_px", json_metric(metrics.align_disp_p95_px)},
-                {"solid255_alpha_lt05_frac", json_metric(metrics.solid255_alpha_lt05_frac)},
-                {"solid255_alpha_lt05_worst5", json_metric(metrics.solid255_alpha_lt05_worst5)},
-                {"solid255_alpha_lt05_lower_frac", json_metric(metrics.solid255_alpha_lt05_lower_frac)},
-                {"solid255_alpha_lt05_upper_frac", json_metric(metrics.solid255_alpha_lt05_upper_frac)},
-                {"solid255_alpha_lt09_frac", json_metric(metrics.solid255_alpha_lt09_frac)},
-                {"solid255_alpha_lt09_lower_frac", json_metric(metrics.solid255_alpha_lt09_lower_frac)},
-                {"solid255_alpha_lt09_upper_frac", json_metric(metrics.solid255_alpha_lt09_upper_frac)},
-                {"solid255_pixel_fraction", json_metric(metrics.solid255_pixel_fraction)},
-                {"sky128_alpha_gt01_frac", json_metric(metrics.sky128_alpha_gt01_frac)},
-                {"sky128_pixel_fraction", json_metric(metrics.sky128_pixel_fraction)},
-                {"depth_std_p50_m", json_metric(metrics.depth_std_p50_m)},
-                {"depth_std_p90_m", json_metric(metrics.depth_std_p90_m)},
-                {"depth_absrel", json_metric(metrics.depth_absrel)},
-                {"depth_absrel_median", json_metric(metrics.depth_absrel_median)},
-                {"normal_angle_deg", json_metric(metrics.normal_angle_deg)},
-                {"normal_flip_gt90_frac", json_metric(metrics.normal_flip_gt90_frac)},
-                {"bias", {metrics.bias_r, metrics.bias_g, metrics.bias_b}},
-                {"bias_corr", {metrics.bias_corr_r, metrics.bias_corr_g, metrics.bias_corr_b}},
-            };
-            if (metrics.diffuse_summary) {
-                summary["diffuse"] = {
-                    {"psnr", metrics.diffuse_summary->psnr},
-                    {"ssim", metrics.diffuse_summary->ssim},
-                    {"lpips", json_metric(metrics.diffuse_summary->lpips)},
-                    {"flip", json_metric(metrics.diffuse_summary->flip)},
-                    {"psnr_aligned", json_metric(metrics.diffuse_summary->psnr_aligned)},
-                    {"ssim_aligned", json_metric(metrics.diffuse_summary->ssim_aligned)},
-                    {"lpips_aligned", json_metric(metrics.diffuse_summary->lpips_aligned)},
-                    {"psnr_photo_aligned", json_metric(metrics.diffuse_summary->psnr_photo_aligned)},
-                };
+            const auto summary_path = _params.dataset.output_path / "eval_summary.json";
+            nlohmann::json summary = eval_metrics_to_summary_json(metrics);
+            if (const auto existing = read_json_object(summary_path);
+                existing.contains("history") && existing["history"].is_array()) {
+                summary["history"] = existing["history"];
             }
-            write_json_file(_params.dataset.output_path / "eval_summary.json", summary);
+            write_json_file(summary_path, summary);
         };
         write_eval_summary();
         return metrics;

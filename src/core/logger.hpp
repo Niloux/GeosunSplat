@@ -110,6 +110,13 @@ namespace geosun::splat::core {
         // Module control
         void set_level(LogLevel level);
         void flush();
+        // Hot-attach or switch a run-local log file sink (e.g. <output>/train.log).
+        // Passing an empty path detaches any currently attached run log file.
+        bool attach_file(const std::filesystem::path& path,
+                         bool truncate = false,
+                         std::string* error_out = nullptr);
+        void detach_file();
+        [[nodiscard]] std::filesystem::path attached_file_path() const;
         [[nodiscard]] LogLevel level() const;
         [[nodiscard]] size_t buffered_log_count() const;
         [[nodiscard]] uint64_t buffered_log_generation() const;

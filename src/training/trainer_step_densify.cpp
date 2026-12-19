@@ -927,7 +927,13 @@ namespace geosun::splat::training {
                             current_phase = StepPhase::RefinementCommit;
                             ++mutation_epoch_;
                             persistent_commit = true;
+                            if (refining) {
+                                record_timing_densify_start();
+                            }
                             post_backward_or_undo(iter, r_output, refine_undone);
+                            if (refining) {
+                                record_timing_densify_end();
+                            }
                         }
                         const bool fuse_gut_shN_here =
                             update_gaussians_this_iter && strategy_ &&
@@ -1049,8 +1055,13 @@ namespace geosun::splat::training {
                         if (bilateral_grid_ && step_params.bilateral_grid_active()) {
                             bilateral_grid_->log_eval_diagnostics("BilateralGrid");
                         }
-                        if (!metrics.cancelled)
+                        if (!metrics.cancelled) {
+                            const bool was_valid = metrics.valid;
                             latest_evaluation_ = std::move(metrics);
+                            if (was_valid && evaluation_callback_ && latest_evaluation_) {
+                                evaluation_callback_(*latest_evaluation_);
+                            }
+                        }
                         // B2: retain only the current active shape after evaluation.
                         photometric_loss_.arena().shrink_to_required();
                     }

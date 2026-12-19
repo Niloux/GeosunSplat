@@ -618,6 +618,88 @@ namespace geosun::splat::core {
             }
         }
 
+        class AttachableFileSink final : public spdlog::sinks::base_sink<std::mutex> {
+        public:
+            AttachableFileSink() {
+                set_level(spdlog::level::trace);
+                set_pattern(DEFAULT_LOG_FILE_PATTERN);
+            }
+
+            ~AttachableFileSink() override {
+                std::lock_guard<std::mutex> lock(this->mutex_);
+                close_locked();
+            }
+
+            bool attach(const fs::path& path, const bool truncate, std::string* error_out) {
+                std::lock_guard<std::mutex> lock(this->mutex_);
+                close_locked();
+                if (path.empty()) {
+                    return true;
+                }
+                std::error_code ec;
+                if (const auto parent = path.parent_path(); !parent.empty()) {
+                    native_fs::create_directories(parent, ec);
+                    if (ec) {
+                        if (error_out) {
+                            *error_out = "Failed to create log directory: " + path_to_utf8(parent) +
+                                         " (" + ec.message() + ")";
+                        }
+                        return false;
+                    }
+                }
+                std::FILE* opened = open_file(path, truncate ? "wb" : "ab");
+                if (!opened) {
+                    if (error_out) {
+                        *error_out = "Failed to open log file: " + path_to_utf8(path);
+                    }
+                    return false;
+                }
+                file_ = opened;
+                path_ = path;
+                return true;
+            }
+
+            void detach() {
+                (void)attach({}, false, nullptr);
+            }
+
+            [[nodiscard]] std::filesystem::path attached_path() {
+                std::lock_guard<std::mutex> lock(this->mutex_);
+                return path_;
+            }
+
+        protected:
+            void sink_it_(const spdlog::details::log_msg& msg) override {
+                if (!file_) {
+                    return;
+                }
+                spdlog::memory_buf_t formatted;
+                formatter_->format(msg, formatted);
+                if (formatted.size() > 0) {
+                    (void)std::fwrite(formatted.data(), 1, formatted.size(), file_);
+                }
+            }
+
+            void flush_() override {
+                if (file_) {
+                    (void)std::fflush(file_);
+                }
+            }
+
+        private:
+            void close_locked() {
+                if (file_) {
+                    (void)std::fflush(file_);
+                    (void)std::fclose(file_);
+                    file_ = nullptr;
+                }
+                path_.clear();
+            }
+
+            std::FILE* file_ = nullptr;
+            fs::path path_;
+        };
+
         bool same_log_target(const fs::path& a, const fs::path& b) {
             std::error_code ec_a, ec_b;
             const fs::path resolved_a = native_fs::weakly_canonical(a, ec_a);
@@ -634,6 +716,7 @@ namespace geosun::splat::core {
         std::shared_ptr<spdlog::logger> logger;
         std::shared_ptr<ColorSink> console_sink;
         std::shared_ptr<MemorySink> memory_sink;
+        std::shared_ptr<AttachableFileSink> attached_file_sink;
         std::mutex mutex;
         std::mutex handler_mutex;
     };
@@ -730,6 +813,11 @@ namespace geosun::splat::core {
                 sinks.push_back(std::move(explicit_sink));
         }
 
+        if (!impl_->attached_file_sink) {
+            impl_->attached_file_sink = std::make_shared<AttachableFileSink>();
+        }
+        sinks.push_back(impl_->attached_file_sink);
+
         impl_->logger = std::make_shared<spdlog::logger>("gsplat", sinks.begin(), sinks.end());
         impl_->logger->set_level(spdlog::level::trace);
         // Gallery stage records are INFO lines. Flush at INFO so a native crash
@@ -778,6 +866,10 @@ namespace geosun::splat::core {
 
     void Logger::reset_for_testing() noexcept {
         std::lock_guard lock(impl_->mutex);
+        if (impl_->attached_file_sink) {
+            impl_->attached_file_sink->detach();
+        }
+        impl_->attached_file_sink.reset();
         impl_->logger.reset();
         impl_->console_sink.reset();
         impl_->memory_sink.reset();
@@ -864,6 +956,40 @@ namespace geosun::splat::core {
     void Logger::flush() {
         if (impl_->logger)
             impl_->logger->flush();
+    }
+
+    bool Logger::attach_file(const std::filesystem::path& path,
+                             const bool truncate,
+                             std::string* error_out) {
+        std::shared_ptr<AttachableFileSink> sink;
+        {
+            std::lock_guard lock(impl_->mutex);
+            if (!impl_->attached_file_sink) {
+                impl_->attached_file_sink = std::make_shared<AttachableFileSink>();
+            }
+            sink = impl_->attached_file_sink;
+        }
+        return sink->attach(path, truncate, error_out);
+    }
+
+    void Logger::detach_file() {
+        std::shared_ptr<AttachableFileSink> sink;
+        {
+            std::lock_guard lock(impl_->mutex);
+            sink = impl_->attached_file_sink;
+        }
+        if (sink) {
+            sink->detach();
+        }
+    }
+
+    std::filesystem::path Logger::attached_file_path() const {
+        std::shared_ptr<AttachableFileSink> sink;
+        {
+            std::lock_guard lock(impl_->mutex);
+            sink = impl_->attached_file_sink;
+        }
+        return sink ? sink->attached_path() : std::filesystem::path{};
     }
 
     LogLevel Logger::level() const {

@@ -5,6 +5,7 @@
 #include "app/headless_runner.hpp"
 
 #include "app/headless_run_coordinator.hpp"
+#include "app/run_artifacts.hpp"
 #include "app/runtime_context.hpp"
 #include "core/error.hpp"
 #include "core/logger.hpp"
@@ -145,6 +146,12 @@ namespace geosun::splat::app {
         LOG_INFO("{} {} ({})", GSPLAT_PRODUCT_NAME, GIT_TAGGED_VERSION, GIT_COMMIT_HASH_SHORT);
         if (!params->optimization.config_file.empty()) {
             LOG_INFO("Using training config: {}", params->optimization.config_file);
+        }
+        if (!params->dataset.output_path.empty()) {
+            if (const auto saved_cfg = RunArtifacts::save_run_config(params->dataset.output_path, *params);
+                !saved_cfg) {
+                LOG_WARN("Failed saving run config snapshot: {}", saved_cfg.error());
+            }
         }
 #endif
         apply_process_tuning();

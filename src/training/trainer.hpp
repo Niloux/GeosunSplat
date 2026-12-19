@@ -71,6 +71,58 @@ namespace geosun::splat::training {
                                     std::vector<std::shared_ptr<geosun::splat::core::Camera>>& cameras,
                                     std::unordered_map<int, int>* legacy_uids = nullptr);
 
+    struct LossTermsSnapshot {
+        bool valid = false;
+        int iter = 0;
+        float total = 0.0f;
+        float photo = 0.0f;
+        float depth = 0.0f;
+        float normal = 0.0f;
+        float scale_reg = 0.0f;
+        float opacity_reg = 0.0f;
+        float tv_reg = 0.0f;
+        float ppisp_reg = 0.0f;
+    };
+
+    // Read-only VRAM breakdown + non-blocking CUDA Event step timing snapshot.
+    struct PerfSnapshot {
+        bool valid = false;
+        bool timing_valid = false;
+        bool dxgi_valid = false;
+        int sample_iter = 0;
+        int sample_count = 0;
+        int densify_count = 0;
+
+        // VRAM breakdown (bytes)
+        uint64_t dxgi_used_bytes = 0;
+        uint64_t dxgi_budget_bytes = 0;
+        uint64_t cuda_free_bytes = 0;
+        uint64_t cuda_total_bytes = 0;
+        uint64_t model_bytes = 0;
+        uint64_t optimizer_bytes = 0;
+        uint64_t arena_bytes = 0;
+        uint64_t arena_peak_bytes = 0;
+        uint64_t prefetcher_gpu_bytes = 0;
+        uint64_t prefetcher_ram_cache_bytes = 0;
+        uint64_t other_bytes = 0;
+
+        // Per-phase step timing (EMA ms from non-blocking CUDA Event ring)
+        float raster_fwd_ms = 0.0f;
+        float loss_ms = 0.0f;
+        float raster_bwd_ms = 0.0f;
+        float optim_ms = 0.0f;
+        float densify_ms = 0.0f;
+        float last_densify_ms = 0.0f;
+        float densify_amortized_ms = 0.0f;
+        float total_ms = 0.0f;
+
+        // Host-side observer metrics
+        double wall_step_ms = 0.0;
+        double prefetch_wait_ms = 0.0;
+        int64_t splat_count = 0;
+        bool is_roi_cropped = false;
+    };
+
     struct PPISPViewportOverrides {
         // Exposure
         float exposure_offset = 0.0f;
@@ -174,6 +226,10 @@ namespace geosun::splat::training {
 
         // Scores the model at the current iteration and writes the report; nothing is trained or saved.
         [[nodiscard]] geosun::splat::Status evaluate_current_model();
+        [[nodiscard]] geosun::splat::Status evaluate_current_model(
+            std::stop_token stop_token,
+            bool save_report = true,
+            std::optional<EvalMetrics>* metrics_out = nullptr);
 
         // Control methods for GUI interaction
         void request_pause() { pause_requested_ = true; }
@@ -182,9 +238,19 @@ namespace geosun::splat::training {
 
         bool is_paused() const { return is_paused_.load(); }
         bool is_running() const { return is_running_.load(); }
+        bool is_evaluating() const noexcept { return evaluation_active_.load(std::memory_order_acquire); }
         bool is_training_complete() const { return training_complete_.load(); }
         bool has_stopped() const { return stop_requested_.load(); }
         bool is_saving_model() const { return saving_model_.load(std::memory_order_acquire); }
+        bool is_roi_cropped() const noexcept { return roi_cropped_.load(std::memory_order_acquire); }
+        [[nodiscard]] size_t eval_view_count() const noexcept { return val_dataset_ ? val_dataset_->size() : 0; }
+        [[nodiscard]] bool can_manual_eval() const noexcept {
+            return evaluator_ && evaluator_->is_enabled() && val_dataset_ && val_dataset_->size() > 0;
+        }
+        [[nodiscard]] PerfSnapshot perf_snapshot() const noexcept;
+        [[nodiscard]] LossTermsSnapshot latest_loss_terms() const noexcept;
+        [[nodiscard]] double last_wall_step_ms() const noexcept { return wall_step_ms_ema_.load(std::memory_order_relaxed); }
+        [[nodiscard]] double last_prefetch_wait_ms() const noexcept { return prefetch_wait_ms_ema_.load(std::memory_order_relaxed); }
 
         // The scores of the run's latest completed evaluation, each held-out view's among them.
         [[nodiscard]] const std::optional<EvalMetrics>& latest_evaluation() const { return latest_evaluation_; }
@@ -253,6 +319,7 @@ namespace geosun::splat::training {
         void setOnIterationStart(std::function<void()> cb) { on_iteration_start_ = std::move(cb); }
         void setOnPaused(std::function<void(int)> cb) { on_paused_ = std::move(cb); }
         void set_progress_callback(std::function<void(int, int)> cb) { progress_callback_ = std::move(cb); }
+        void set_evaluation_callback(std::function<void(const EvalMetrics&)> cb) { evaluation_callback_ = std::move(cb); }
 
         geosun::splat::core::Scene* getScene() const { return scene_; }
         std::shared_ptr<geosun::splat::io::PipelinedImageLoader> getActiveImageLoader() const;
@@ -867,6 +934,7 @@ namespace geosun::splat::training {
         std::atomic<bool> evaluation_active_{false};
         std::atomic<bool> training_complete_{false};
         std::atomic<bool> saving_model_{false};
+        std::atomic<bool> roi_cropped_{false};
         std::atomic<bool> ready_to_start_{false};
         std::atomic<bool> initialized_{false};
         std::atomic<bool> shutdown_complete_{false};
@@ -874,6 +942,8 @@ namespace geosun::splat::training {
         // Current training state
         std::atomic<int> current_iteration_{0};
         std::atomic<float> current_loss_{0.0f};
+        std::atomic<double> wall_step_ms_ema_{0.0};
+        std::atomic<double> prefetch_wait_ms_ema_{0.0};
 
         // Monotonic, never rolls back. Incremented at the frozen persistent
         // commit boundaries and embedded in terminal MutationStamp context.
@@ -990,6 +1060,39 @@ namespace geosun::splat::training {
         std::array<LossReadbackSlot, LOSS_RING> loss_slots_{};
         size_t loss_slot_head_ = 0;
 
+        // Read-only, non-blocking CUDA Event timing ring (never calls cudaEventSynchronize on hot path).
+        static constexpr size_t TIMING_RING = 4;
+        struct StepTimingSlot {
+            cudaEvent_t start = nullptr;
+            cudaEvent_t fwd_end = nullptr;
+            cudaEvent_t bwd_start = nullptr;
+            cudaEvent_t bwd_end = nullptr;
+            cudaEvent_t densify_start = nullptr;
+            cudaEvent_t densify_end = nullptr;
+            cudaEvent_t end = nullptr;
+            int iter = 0;
+            bool in_flight = false;
+            bool has_bwd = false;
+            bool has_densify = false;
+        };
+        std::array<StepTimingSlot, TIMING_RING> timing_slots_{};
+        size_t timing_slot_head_ = 0;
+        int active_timing_slot_ = -1;
+        bool timing_events_ready_ = false;
+        double densify_total_ms_ = 0.0;
+        mutable std::mutex perf_mutex_;
+        PerfSnapshot perf_cache_{};
+        LossTermsSnapshot latest_loss_terms_{};
+
+        void poll_step_timing_ring();
+        void record_timing_event(cudaEvent_t ev) const noexcept;
+        void record_timing_bwd_start() noexcept;
+        void record_timing_bwd_end() noexcept;
+        void record_timing_densify_start() noexcept;
+        void record_timing_densify_end() noexcept;
+        void update_perf_memory_cache();
+        void reset_perf_state() noexcept;
+
         // Always-compiled fault-injection seam used only by the OOM
         // recovery tests. Empty in production, where cudaDeviceSynchronize is
         // called directly.
@@ -1019,6 +1122,7 @@ namespace geosun::splat::training {
         std::function<void()> on_iteration_start_;
         std::function<void(int)> on_paused_;
         std::function<void(int, int)> progress_callback_;
+        std::function<void(const EvalMetrics&)> evaluation_callback_;
         GTLoadConfigSnapshot gt_load_config_snapshot_;
     };
 

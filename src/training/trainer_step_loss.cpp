@@ -806,6 +806,24 @@ namespace geosun::splat::training {
             }
 
             current_loss_ = loss_value;
+            {
+                auto finite_or_zero = [](float v) noexcept {
+                    return std::isfinite(v) ? v : 0.0f;
+                };
+                std::lock_guard<std::mutex> lock(perf_mutex_);
+                latest_loss_terms_ = LossTermsSnapshot{
+                    .valid = true,
+                    .iter = slot.iter,
+                    .total = finite_or_zero(loss_value),
+                    .photo = finite_or_zero(slot.pinned[kLossPhoto]),
+                    .depth = finite_or_zero(slot.pinned[kLossDepth]),
+                    .normal = finite_or_zero(slot.pinned[kLossNormal]),
+                    .scale_reg = finite_or_zero(slot.pinned[kLossScaleReg]),
+                    .opacity_reg = finite_or_zero(slot.pinned[kLossOpacityReg]),
+                    .tv_reg = finite_or_zero(slot.pinned[kLossTvReg]),
+                    .ppisp_reg = finite_or_zero(slot.pinned[kLossPpispReg]),
+                };
+            }
             if (progress_) {
                 progress_->update(
                     slot.iter,
@@ -2990,6 +3008,7 @@ namespace geosun::splat::training {
                         grad_scene_total = {};
 
                         current_phase = StepPhase::Backward;
+                        record_timing_bwd_start();
                         nvtxRangePush("rasterize_backward");
                         {
                             LFS_VRAM_SCOPE("train.rasterize_backward");
@@ -3140,6 +3159,7 @@ namespace geosun::splat::training {
                                 }
                             }
                         }
+                        record_timing_bwd_end();
                         nvtxRangePop();
         return {};
     }

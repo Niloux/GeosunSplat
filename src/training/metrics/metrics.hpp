@@ -503,6 +503,9 @@ namespace geosun::splat::training {
     [[nodiscard]] nlohmann::json add_view_evaluation(nlohmann::json document, const ViewMetrics& view, int step,
                                                      std::string_view split, bool pixel_sets);
 
+    // Serializes EvalMetrics into the canonical v1.2.4 eval_summary.json object.
+    [[nodiscard]] nlohmann::json eval_metrics_to_summary_json(const EvalMetrics& metrics);
+
     // Metrics reporter class
     class MetricsReporter {
     public:

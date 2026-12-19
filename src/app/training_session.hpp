@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include "app/run_artifacts.hpp"
 #include "core/camera.hpp"
 #include "core/logger.hpp"
 #include "core/parameters.hpp"
@@ -21,8 +22,10 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <stop_token>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace geosun::splat::app {
@@ -39,6 +42,42 @@ namespace geosun::splat::app {
         Failed,
     };
 
+    enum class EvalMode {
+        Off,
+        Periodic,
+        FinalOnly,
+    };
+
+    struct RunOptions {
+        std::filesystem::path output_dir;
+        std::string output_stem = "splats";
+        EvalMode eval_mode = EvalMode::FinalOnly;
+        int eval_interval = 5000;
+        bool save_log = true;
+        bool save_config = true;
+        bool save_eval_summary = true;
+        bool save_checkpoint = true;
+        int checkpoint_every = 5000; // 0 = save final checkpoint only
+        bool auto_export_sog = true;
+        bool auto_export_ply = false;
+        bool export_background_variants = true;
+        bool overwrite_output = false;
+        std::filesystem::path resume_checkpoint;
+    };
+
+    struct RunCompletionSummary {
+        bool completed = false;
+        bool succeeded = false;
+        bool stopped = false;
+        int final_iteration = 0;
+        double elapsed_seconds = 0.0;
+        std::filesystem::path output_dir;
+        std::filesystem::path checkpoint_path;
+        std::vector<std::filesystem::path> exported_files;
+        std::string error;
+        std::vector<std::string> warnings;
+    };
+
     struct LogLine {
         geosun::splat::core::LogLevel level = geosun::splat::core::LogLevel::Info;
         std::string text;
@@ -48,6 +87,19 @@ namespace geosun::splat::app {
         float psnr = 0.0f;
         float ssim = 0.0f;
         std::optional<float> lpips;
+        std::optional<float> flip;
+        std::optional<float> depth_absrel;
+        std::optional<float> normal_angle_deg;
+    };
+
+    struct ManualEvalStatus {
+        bool completed = false;
+        bool cancelled = false;
+        bool success = false;
+        int iter = 0;
+        double elapsed_sec = 0.0;
+        std::optional<EvalSummary> summary;
+        std::string error;
     };
 
     struct ExportStatus {
@@ -96,17 +148,72 @@ namespace geosun::splat::app {
 
     struct TrainingStats {
         SessionState state = SessionState::Idle;
+        int session_start_iter = 0;
         int iteration = 0;
         int total_iterations = 0;
         float loss = 0.0f;
         int64_t splat_count = 0;
         double elapsed_seconds = 0.0;
         double recent_iters_per_sec = 0.0;
+        std::optional<double> eta_seconds;
         std::string last_error;
+        std::string finalizing_stage;
         bool has_skybox = false;
         bool has_ppisp = false;
         bool has_calib_correction = false;
+        EvalMode eval_mode = EvalMode::FinalOnly;
+        int eval_interval = 5000;
+        bool is_evaluating = false;
+        bool is_roi_cropped = false;
         std::optional<EvalSummary> last_eval;
+    };
+
+    struct TelemetrySnapshot {
+        std::vector<float> loss_iters;
+        std::vector<float> loss_values;
+        std::vector<float> loss_ema_values;
+        std::vector<float> reg_iters;
+        std::vector<float> reg_scale_values;
+        std::vector<float> reg_opacity_values;
+        std::vector<float> reg_tv_values;
+        std::vector<float> reg_ppisp_values;
+        std::vector<EvalHistoryRecord> eval_history;
+        double elapsed_seconds = 0.0;
+        double recent_iters_per_sec = 0.0;
+        double avg_iters_per_sec = 0.0;
+        std::optional<double> eta_seconds;
+        int session_start_iter = 0;
+        int iteration = 0;
+        int total_iterations = 0;
+    };
+
+    struct TrainingTimingMetrics {
+        double avg_ips = 0.0;
+        double effective_ips = 0.0;
+        std::optional<double> eta_seconds;
+    };
+
+    [[nodiscard]] TrainingTimingMetrics computeTrainingTiming(const TrainingStats& stats) noexcept;
+
+    // Steady-clock elapsed/ETA tracker that freezes cleanly while paused.
+    class TrainingClockTracker {
+    public:
+        void reset(int start_iter = 0) noexcept;
+        void start(double now_sec) noexcept;
+        void pause(double now_sec) noexcept;
+        [[nodiscard]] double elapsedSeconds(double now_sec) const noexcept;
+        [[nodiscard]] int sessionStartIter() const noexcept { return session_start_iter_; }
+        [[nodiscard]] double recentItersPerSec() const noexcept { return recent_iters_per_sec_; }
+        void sampleProgress(double now_sec, int current_iter, bool actively_stepping);
+
+    private:
+        double accum_sec_ = 0.0;
+        bool clock_running_ = false;
+        double run_start_sec_ = 0.0;
+        int session_start_iter_ = 0;
+        double recent_iters_per_sec_ = 0.0;
+        bool prev_stepping_ = false;
+        std::deque<std::pair<double, int>> speed_samples_;
     };
 
     class TrainingSession {
@@ -131,9 +238,35 @@ namespace geosun::splat::app {
         LoadCompletion consumeCompletedLoad();
         LoadingStatus loadingStatus() const;
         bool isLoading() const;
+        bool isExporting() const;
         [[nodiscard]] bool isTraining() const noexcept;
+        [[nodiscard]] bool is_evaluating() const noexcept {
+            return eval_in_progress_.load(std::memory_order_acquire);
+        }
         bool needsDatasetReload() const noexcept;
 
+        // Run lifecycle & persistence (Task 8 M4b primary APIs).
+        bool start_run(const RunOptions& options, std::string& error_out);
+        bool resume_run(const std::filesystem::path& checkpoint_path,
+                        const RunOptions& options,
+                        std::string& error_out);
+        RunCompletionSummary consume_run_completion();
+        [[nodiscard]] std::filesystem::path active_output_dir() const;
+        [[nodiscard]] std::filesystem::path last_checkpoint_path() const;
+
+        // 3-state eval policy & cancellable manual eval.
+        void set_eval_policy(EvalMode mode, int eval_interval);
+        [[nodiscard]] EvalMode eval_mode() const noexcept;
+        [[nodiscard]] int eval_interval() const noexcept;
+        [[nodiscard]] static std::vector<size_t> build_eval_steps(
+            EvalMode mode, int eval_interval, int total_iterations);
+        bool request_manual_eval(bool save_summary_json, std::string& error_out);
+        void cancel_manual_eval() noexcept;
+        [[nodiscard]] int manual_eval_view_count() const noexcept;
+        ManualEvalStatus consume_manual_eval_completion();
+        [[nodiscard]] bool is_model_roi_cropped() const noexcept;
+
+        // Existing training controls (preserved for current v1.2.4 GUI compatibility).
         bool startTraining(std::string& error_out);
         void pauseTraining();
         void stopTraining();
@@ -179,6 +312,8 @@ namespace geosun::splat::app {
         }
 
         TrainingStats stats() const;
+        [[nodiscard]] geosun::splat::training::PerfSnapshot perf_snapshot() const;
+        [[nodiscard]] TelemetrySnapshot telemetry_snapshot() const;
         ModelSummary modelSummary() const;
         void clearError();
         const std::vector<float>& lossIters() const noexcept { return loss_iters_; }
@@ -229,10 +364,13 @@ namespace geosun::splat::app {
             bool operator==(const DatasetLoadFingerprint&) const = default;
         };
 
+        struct DxgiVramMonitor;
+
         static DatasetLoadFingerprint captureDatasetLoadFingerprint(const geosun::splat::core::param::TrainingParameters& p);
 
         void joinWorker();
         void joinLoadWorker();
+        void joinEvalWorker();
         void clearLoadedScene();
         bool applyDatasetAutoConfig(const std::filesystem::path& dir,
                                     const std::filesystem::path& previous_data_path,
@@ -240,9 +378,15 @@ namespace geosun::splat::app {
                                     bool& out_auto_loaded,
                                     std::string& error_out);
         static void countSceneCameras(const geosun::splat::core::Scene& scene, int& out_train_count, int& out_val_count);
+        bool saveCheckpointAtomicLocked(const std::filesystem::path& dst_path, std::string& error_out) const;
+        std::vector<std::filesystem::path> runAutoExports(
+            const RunOptions& opts,
+            std::stop_token stop_tok,
+            std::vector<std::string>& warnings_out);
         std::optional<geosun::splat::core::SplatData> captureExportSnapshot(
             std::string& error_out,
             std::shared_ptr<const geosun::splat::core::SkyboxSHSnapshot>* skybox_out = nullptr) const;
+        void resetTelemetryBuffers();
 
         bool runtime_ready_ = false;
         geosun::splat::core::param::TrainingParameters params_;
@@ -269,18 +413,42 @@ namespace geosun::splat::app {
         std::jthread export_thread_;
         mutable std::mutex export_mutex_;
         ExportStatus export_status_;
+
+        std::jthread eval_thread_;
+        std::stop_source eval_stop_source_;
+        std::atomic<bool> eval_in_progress_{false};
+
         mutable std::mutex state_mutex_;
         SessionState state_ = SessionState::Idle;
         std::string last_error_;
-        double train_elapsed_sec_ = 0.0;
-        std::deque<std::pair<double, int>> speed_samples_;
-        double recent_iters_per_sec_ = 0.0;
+        std::string finalizing_stage_;
+        EvalMode eval_mode_ = EvalMode::FinalOnly;
+        int eval_interval_ = 5000;
+        std::filesystem::path active_output_dir_;
+        std::filesystem::path last_checkpoint_path_;
+        std::optional<RunCompletionSummary> pending_run_completion_;
+        std::optional<ManualEvalStatus> pending_eval_completion_;
+        std::optional<EvalSummary> last_eval_;
+        std::vector<EvalHistoryRecord> eval_records_;
+        TrainingClockTracker clock_tracker_;
 
+        mutable std::mutex telemetry_mutex_;
         int last_recorded_iter_ = -1;
+        int last_recorded_reg_iter_ = -1;
         std::vector<float> loss_iters_;
         std::vector<float> loss_values_;
         std::vector<float> loss_ema_values_;
+        std::vector<float> reg_iters_;
+        std::vector<float> reg_scale_values_;
+        std::vector<float> reg_opacity_values_;
+        std::vector<float> reg_tv_values_;
+        std::vector<float> reg_ppisp_values_;
+        static constexpr size_t kMaxTelemetrySamples = 4096;
+
         std::atomic<bool> training_render_dirty_{false};
+
+        mutable std::mutex dxgi_mutex_;
+        mutable std::unique_ptr<DxgiVramMonitor> dxgi_monitor_;
 
         uint64_t last_log_gen_ = 0;
         std::deque<LogLine> log_lines_;

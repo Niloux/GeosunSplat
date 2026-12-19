@@ -8,7 +8,10 @@ set(_gsplat_app_sources
     headless_runner.cpp
 )
 if(NOT GSPLAT_DELIVERY_MODE)
-    list(APPEND _gsplat_app_sources training_session.cpp)
+    list(APPEND _gsplat_app_sources
+        run_artifacts.cpp
+        training_session.cpp
+    )
 endif()
 
 add_library(gsplat_app STATIC
@@ -35,6 +38,8 @@ target_link_libraries(gsplat_app
         spdlog::spdlog
         nlohmann_json::nlohmann_json
         taywee::args
+    PRIVATE
+        $<$<PLATFORM_ID:Windows>:dxgi>
 )
 
 target_compile_features(gsplat_app PUBLIC cxx_std_23)

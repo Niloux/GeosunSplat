@@ -1028,6 +1028,45 @@ namespace geosun::splat::training {
         mask_norm_pinned_ = static_cast<float*>(
             geosun::splat::core::PinnedMemoryAllocator::instance().allocate(sizeof(float)));
         LFS_ASSERT_MSG(mask_norm_pinned_ != nullptr, "Trainer mask-normalization pinned allocation failed");
+
+        timing_events_ready_ = true;
+        for (size_t i = 0; i < timing_slots_.size(); ++i) {
+            auto& slot = timing_slots_[i];
+            slot = StepTimingSlot{};
+            const cudaError_t errs[] = {
+                cudaEventCreate(&slot.start),
+                cudaEventCreate(&slot.fwd_end),
+                cudaEventCreate(&slot.bwd_start),
+                cudaEventCreate(&slot.bwd_end),
+                cudaEventCreate(&slot.densify_start),
+                cudaEventCreate(&slot.densify_end),
+                cudaEventCreate(&slot.end),
+            };
+            for (const cudaError_t err : errs) {
+                if (err != cudaSuccess) {
+                    LOG_WARN("Step timing profiler event creation failed ({}); disabling CUDA phase timing",
+                             cudaGetErrorString(err));
+                    timing_events_ready_ = false;
+                    break;
+                }
+            }
+            if (!timing_events_ready_) {
+                break;
+            }
+        }
+        if (!timing_events_ready_) {
+            for (auto& slot : timing_slots_) {
+                for (cudaEvent_t* ev : {&slot.start, &slot.fwd_end, &slot.bwd_start, &slot.bwd_end,
+                                        &slot.densify_start, &slot.densify_end, &slot.end}) {
+                    if (*ev) {
+                        (void)cudaEventDestroy(*ev);
+                        *ev = nullptr;
+                    }
+                }
+                slot = StepTimingSlot{};
+            }
+        }
+        reset_perf_state();
     }
 
     void Trainer::destroySyncPrimitives() {
@@ -1068,6 +1107,19 @@ namespace geosun::splat::training {
             mask_norm_pinned_ = nullptr;
         }
         mask_norm_in_flight_ = false;
+        timing_events_ready_ = false;
+        active_timing_slot_ = -1;
+        for (auto& slot : timing_slots_) {
+            for (cudaEvent_t* ev : {&slot.start, &slot.fwd_end, &slot.bwd_start, &slot.bwd_end,
+                                    &slot.densify_start, &slot.densify_end, &slot.end}) {
+                if (*ev) {
+                    LFS_CUDA_LOG_TEARDOWN(cudaEventDestroy(*ev), nullptr,
+                                          "destroy step-timing event");
+                    *ev = nullptr;
+                }
+            }
+            slot = StepTimingSlot{};
+        }
         for (const cudaEvent_t event : orphaned_sidecar_events_) {
             LFS_CUDA_LOG_TEARDOWN(cudaEventDestroy(event), nullptr,
                                   "destroy orphaned sidecar event");
@@ -2689,6 +2741,9 @@ namespace geosun::splat::training {
             }
 
             initialized_ = true;
+            roi_cropped_.store(false, std::memory_order_release);
+            reset_perf_state();
+            update_perf_memory_cache();
 
             return {};
         } catch (const std::exception& e) {
@@ -3352,6 +3407,214 @@ namespace geosun::splat::training {
                !stop_token.stop_requested();
     }
 
+    void Trainer::reset_perf_state() noexcept {
+        active_timing_slot_ = -1;
+        timing_slot_head_ = 0;
+        densify_total_ms_ = 0.0;
+        for (auto& slot : timing_slots_) {
+            slot.iter = 0;
+            slot.in_flight = false;
+            slot.has_bwd = false;
+            slot.has_densify = false;
+        }
+        wall_step_ms_ema_.store(0.0, std::memory_order_relaxed);
+        prefetch_wait_ms_ema_.store(0.0, std::memory_order_relaxed);
+        std::lock_guard<std::mutex> lock(perf_mutex_);
+        perf_cache_ = PerfSnapshot{};
+        latest_loss_terms_ = LossTermsSnapshot{};
+    }
+
+    void Trainer::record_timing_event(cudaEvent_t ev) const noexcept {
+        if (ev && training_stream_) {
+            (void)cudaEventRecord(ev, training_stream_);
+        }
+    }
+
+    void Trainer::record_timing_bwd_start() noexcept {
+        if (active_timing_slot_ >= 0 && timing_events_ready_) {
+            auto& slot = timing_slots_[static_cast<size_t>(active_timing_slot_)];
+            record_timing_event(slot.bwd_start);
+            slot.has_bwd = true;
+        }
+    }
+
+    void Trainer::record_timing_bwd_end() noexcept {
+        if (active_timing_slot_ >= 0 && timing_events_ready_) {
+            auto& slot = timing_slots_[static_cast<size_t>(active_timing_slot_)];
+            if (slot.has_bwd) {
+                record_timing_event(slot.bwd_end);
+            }
+        }
+    }
+
+    void Trainer::record_timing_densify_start() noexcept {
+        if (active_timing_slot_ >= 0 && timing_events_ready_) {
+            auto& slot = timing_slots_[static_cast<size_t>(active_timing_slot_)];
+            record_timing_event(slot.densify_start);
+            slot.has_densify = true;
+        }
+    }
+
+    void Trainer::record_timing_densify_end() noexcept {
+        if (active_timing_slot_ >= 0 && timing_events_ready_) {
+            auto& slot = timing_slots_[static_cast<size_t>(active_timing_slot_)];
+            if (slot.has_densify) {
+                record_timing_event(slot.densify_end);
+            }
+        }
+    }
+
+    void Trainer::poll_step_timing_ring() {
+        if (!timing_events_ready_) {
+            return;
+        }
+        auto safe_elapsed = [](cudaEvent_t a, cudaEvent_t b) noexcept -> float {
+            if (!a || !b) {
+                return 0.0f;
+            }
+            float ms = 0.0f;
+            if (cudaEventElapsedTime(&ms, a, b) != cudaSuccess || !std::isfinite(ms)) {
+                return 0.0f;
+            }
+            return std::max(0.0f, ms);
+        };
+        for (auto& slot : timing_slots_) {
+            if (!slot.in_flight || !slot.end) {
+                continue;
+            }
+            // Strictly non-blocking observer: never call cudaEventSynchronize on the hot path.
+            const cudaError_t q = cudaEventQuery(slot.end);
+            if (q == cudaErrorNotReady) {
+                continue;
+            }
+            if (q != cudaSuccess) {
+                slot.in_flight = false;
+                continue;
+            }
+            const float fwd_ms = safe_elapsed(slot.start, slot.fwd_end);
+            const float loss_ms = slot.has_bwd
+                                      ? safe_elapsed(slot.fwd_end, slot.bwd_start)
+                                      : safe_elapsed(slot.fwd_end, slot.end);
+            const float bwd_ms = slot.has_bwd ? safe_elapsed(slot.bwd_start, slot.bwd_end) : 0.0f;
+            const float densify_ms = slot.has_densify ? safe_elapsed(slot.densify_start, slot.densify_end) : 0.0f;
+            const float post_bwd_ms = slot.has_bwd ? safe_elapsed(slot.bwd_end, slot.end) : 0.0f;
+            const float optim_ms = std::max(0.0f, post_bwd_ms - densify_ms);
+            const float total_ms = safe_elapsed(slot.start, slot.end);
+            const int sample_iter = slot.iter;
+            const bool sampled_densify = slot.has_densify;
+            slot.in_flight = false;
+
+            std::lock_guard<std::mutex> lock(perf_mutex_);
+            constexpr float kEmaAlpha = 0.2f;
+            if (!perf_cache_.timing_valid || perf_cache_.sample_count == 0) {
+                perf_cache_.raster_fwd_ms = fwd_ms;
+                perf_cache_.loss_ms = loss_ms;
+                perf_cache_.raster_bwd_ms = bwd_ms;
+                perf_cache_.optim_ms = optim_ms;
+                perf_cache_.densify_ms = densify_ms;
+                perf_cache_.total_ms = total_ms;
+            } else {
+                auto ema = [](float prev, float cur) noexcept {
+                    return prev + kEmaAlpha * (cur - prev);
+                };
+                perf_cache_.raster_fwd_ms = ema(perf_cache_.raster_fwd_ms, fwd_ms);
+                perf_cache_.loss_ms = ema(perf_cache_.loss_ms, loss_ms);
+                perf_cache_.raster_bwd_ms = ema(perf_cache_.raster_bwd_ms, bwd_ms);
+                perf_cache_.optim_ms = ema(perf_cache_.optim_ms, optim_ms);
+                if (sampled_densify) {
+                    perf_cache_.densify_ms = perf_cache_.densify_count > 0
+                                                 ? ema(perf_cache_.densify_ms, densify_ms)
+                                                 : densify_ms;
+                }
+                perf_cache_.total_ms = ema(perf_cache_.total_ms, total_ms);
+            }
+            if (sampled_densify) {
+                perf_cache_.last_densify_ms = densify_ms;
+                ++perf_cache_.densify_count;
+                densify_total_ms_ += static_cast<double>(densify_ms);
+            }
+            if (sample_iter > 0) {
+                perf_cache_.densify_amortized_ms =
+                    static_cast<float>(densify_total_ms_ / static_cast<double>(sample_iter));
+            }
+            perf_cache_.timing_valid = true;
+            perf_cache_.sample_iter = sample_iter;
+            ++perf_cache_.sample_count;
+        }
+    }
+
+    void Trainer::update_perf_memory_cache() {
+        uint64_t model_bytes = 0;
+        uint64_t optimizer_bytes = 0;
+        uint64_t arena_bytes = 0;
+        uint64_t arena_peak_bytes = 0;
+        uint64_t prefetch_gpu_bytes = 0;
+        uint64_t prefetch_ram_bytes = 0;
+        int64_t splat_count = 0;
+
+        if (strategy_) {
+            const auto& model = strategy_->get_model();
+            const auto& opt = strategy_->get_optimizer();
+            const auto ledger = compute_training_state_ledger(model, &opt);
+            model_bytes = static_cast<uint64_t>(ledger.params_bytes + ledger.densify_aux_bytes);
+            optimizer_bytes = static_cast<uint64_t>(ledger.optimizer_bytes + ledger.gradients_or_helpers_bytes);
+            splat_count = static_cast<int64_t>(ledger.live_splats);
+        }
+        if (auto* arena = geosun::splat::core::GlobalArenaManager::instance().try_get_arena()) {
+            const auto info = arena->get_memory_info();
+            arena_bytes = static_cast<uint64_t>(info.arena_capacity);
+            arena_peak_bytes = static_cast<uint64_t>(info.peak_usage);
+        }
+        if (const auto loader = getActiveImageLoader()) {
+            const auto gpu_st = loader->get_gpu_memory_stats();
+            prefetch_gpu_bytes = static_cast<uint64_t>(
+                gpu_st.output_image_bytes + gpu_st.output_mask_bytes +
+                gpu_st.pending_image_bytes + gpu_st.pending_mask_bytes);
+            const auto st = loader->get_stats();
+            prefetch_ram_bytes = static_cast<uint64_t>(st.jpeg_cache_bytes);
+        }
+
+        std::lock_guard<std::mutex> lock(perf_mutex_);
+        perf_cache_.valid = true;
+        perf_cache_.model_bytes = model_bytes;
+        perf_cache_.optimizer_bytes = optimizer_bytes;
+        perf_cache_.arena_bytes = arena_bytes;
+        perf_cache_.arena_peak_bytes = arena_peak_bytes;
+        perf_cache_.prefetcher_gpu_bytes = prefetch_gpu_bytes;
+        perf_cache_.prefetcher_ram_cache_bytes = prefetch_ram_bytes;
+        perf_cache_.splat_count = splat_count;
+        perf_cache_.is_roi_cropped = roi_cropped_.load(std::memory_order_acquire);
+    }
+
+    PerfSnapshot Trainer::perf_snapshot() const noexcept {
+        PerfSnapshot snap{};
+        {
+            std::lock_guard<std::mutex> lock(perf_mutex_);
+            snap = perf_cache_;
+        }
+        snap.wall_step_ms = wall_step_ms_ema_.load(std::memory_order_relaxed);
+        snap.prefetch_wait_ms = prefetch_wait_ms_ema_.load(std::memory_order_relaxed);
+        snap.is_roi_cropped = roi_cropped_.load(std::memory_order_acquire);
+        size_t free_bytes = 0;
+        size_t total_bytes = 0;
+        if (initialized_.load(std::memory_order_acquire) &&
+            cudaMemGetInfo(&free_bytes, &total_bytes) == cudaSuccess) {
+            snap.valid = true;
+            snap.cuda_free_bytes = static_cast<uint64_t>(free_bytes);
+            snap.cuda_total_bytes = static_cast<uint64_t>(total_bytes);
+            const uint64_t used_bytes =
+                snap.cuda_total_bytes >= snap.cuda_free_bytes ? (snap.cuda_total_bytes - snap.cuda_free_bytes) : 0;
+            const uint64_t accounted = snap.model_bytes + snap.optimizer_bytes + snap.arena_bytes;
+            snap.other_bytes = used_bytes > accounted ? (used_bytes - accounted) : 0;
+        }
+        return snap;
+    }
+
+    LossTermsSnapshot Trainer::latest_loss_terms() const noexcept {
+        std::lock_guard<std::mutex> lock(perf_mutex_);
+        return latest_loss_terms_;
+    }
+
     geosun::splat::Result<Trainer::StepDisposition> Trainer::train_step(
         int iter,
         geosun::splat::core::Camera* cam,
@@ -3451,6 +3714,25 @@ namespace geosun::splat::training {
                 ctx.step_params_ptr = &params_.optimization;
                 ctx.gaussian_optimizer = &strategy_->get_optimizer();
 
+                // Read-only, non-blocking CUDA Event step timing observer.
+                poll_step_timing_ring();
+                active_timing_slot_ = -1;
+                const bool should_sample_timing =
+                    timing_events_ready_ &&
+                    (iter == 1 || (iter % 5 == 0) || (strategy_ && strategy_->is_refining(iter)));
+                if (should_sample_timing) {
+                    const size_t candidate = timing_slot_head_ % TIMING_RING;
+                    if (!timing_slots_[candidate].in_flight) {
+                        auto& slot = timing_slots_[candidate];
+                        slot.iter = iter;
+                        slot.has_bwd = false;
+                        slot.has_densify = false;
+                        active_timing_slot_ = static_cast<int>(candidate);
+                        timing_slot_head_ = (candidate + 1) % TIMING_RING;
+                    }
+                }
+                auto timing_slot_guard = makeScopeGuard([this] { active_timing_slot_ = -1; });
+
                 if (auto bg_res = execute_step_prepare_background(ctx); !bg_res) {
                     return std::move(bg_res).error();
                 }
@@ -3459,8 +3741,14 @@ namespace geosun::splat::training {
                 {
                     nvtxRangePush("rasterize");
                     auto rasterize_nvtx_guard = makeScopeGuard([] { nvtxRangePop(); });
+                    if (active_timing_slot_ >= 0) {
+                        record_timing_event(timing_slots_[static_cast<size_t>(active_timing_slot_)].start);
+                    }
                     if (auto fwd_res = execute_step_render_tile(ctx); !fwd_res) {
                         return std::move(fwd_res).error();
+                    }
+                    if (active_timing_slot_ >= 0) {
+                        record_timing_event(timing_slots_[static_cast<size_t>(active_timing_slot_)].fwd_end);
                     }
                     auto tile_context_guard = makeScopeGuard([this, &ctx]() {
                         ctx.cleanup_tile_context(*this);
@@ -3501,6 +3789,14 @@ namespace geosun::splat::training {
 
                 if (auto commit_res = execute_step_regularize_and_commit(ctx); !commit_res) {
                     return std::move(commit_res).error();
+                }
+
+                if (active_timing_slot_ >= 0) {
+                    auto& slot = timing_slots_[static_cast<size_t>(active_timing_slot_)];
+                    record_timing_event(slot.end);
+                    slot.in_flight = true;
+                    active_timing_slot_ = -1;
+                    update_perf_memory_cache();
                 }
 
                 if (live_vram_profiler_enabled() && strategy_) {
@@ -3603,11 +3899,22 @@ namespace geosun::splat::training {
         LOG_INFO("{}", metrics.to_string());
         for (const auto& line : metrics.mask_set_summaries())
             LOG_INFO("{}", line);
+        const bool was_valid = metrics.valid;
         latest_evaluation_ = std::move(metrics);
+        if (was_valid && evaluation_callback_ && latest_evaluation_) {
+            evaluation_callback_(*latest_evaluation_);
+        }
         photometric_loss_.arena().shrink_to_required();
     }
 
     geosun::splat::Status Trainer::evaluate_current_model() {
+        return evaluate_current_model({}, /*save_report=*/true, nullptr);
+    }
+
+    geosun::splat::Status Trainer::evaluate_current_model(
+        std::stop_token stop_token,
+        const bool save_report,
+        std::optional<EvalMetrics>* metrics_out) {
         if (!evaluator_ || !evaluator_->is_enabled()) {
             return geosun::splat::Status::failure(geosun::splat::make_error(geosun::splat::ErrorInit{
                 .code = geosun::splat::ErrorCode::FailedPrecondition,
@@ -3617,14 +3924,70 @@ namespace geosun::splat::training {
                 .detection = LFS_SOURCE_SITE_CURRENT(),
             }));
         }
+        if (!val_dataset_ || val_dataset_->size() == 0) {
+            return geosun::splat::Status::failure(geosun::splat::make_error(geosun::splat::ErrorInit{
+                .code = geosun::splat::ErrorCode::FailedPrecondition,
+                .domain = geosun::splat::ErrorDomain::Training,
+                .user_message = "No evaluation views available.",
+                .detail = "evaluate_current_model has an empty validation dataset",
+                .detection = LFS_SOURCE_SITE_CURRENT(),
+            }));
+        }
         deferred_evaluation_error_.reset();
-        evaluate_at(current_iteration_.load());
-        evaluator_->save_report();
-        if (deferred_evaluation_error_) {
-            auto error = std::move(*deferred_evaluation_error_);
-            deferred_evaluation_error_.reset();
+        const int eval_iter = current_iteration_.load();
+        evaluator_->print_evaluation_header(eval_iter);
+        geosun::splat::diagnostics::VramProfiler::instance().mark("evaluation");
+        eval_ppisp_applied_.store(0);
+        eval_ppisp_exif_.store(0);
+        eval_ppisp_nearest_.store(0);
+        const auto evaluation_image_loader = getActiveImageLoader();
+        evaluation_active_.store(true, std::memory_order_release);
+        auto evaluation_guard = makeScopeGuard([this] {
+            evaluation_active_.store(false, std::memory_order_release);
+        });
+        auto metrics = evaluate_model(eval_iter,
+                                      evaluation_image_loader.get(),
+                                      [this, stop_token] {
+                                          return !stop_token.stop_requested() &&
+                                                 !stop_requested_.load(std::memory_order_acquire);
+                                      });
+        if (metrics.cancelled) {
+            LOG_INFO("Evaluation cancelled at iteration {}", eval_iter);
+            if (metrics_out) {
+                *metrics_out = std::move(metrics);
+            }
+            photometric_loss_.arena().shrink_to_required();
+            return {};
+        }
+        if (!metrics.valid) {
+            auto error = geosun::splat::make_error(geosun::splat::ErrorInit{
+                .code = geosun::splat::ErrorCode::FailedPrecondition,
+                .domain = geosun::splat::ErrorDomain::Training,
+                .user_message = "Evaluation produced no valid metrics.",
+                .detail = std::format(
+                    "Evaluation at iteration {} skipped every view or produced no valid metric values",
+                    eval_iter),
+                .detection = LFS_SOURCE_SITE_CURRENT(),
+            });
+            LOG_ERROR("{}", geosun::splat::format_for_developer(error));
+            photometric_loss_.arena().shrink_to_required();
             return geosun::splat::Status::failure(std::move(error));
         }
+        log_eval_appearance();
+        LOG_INFO("{}", metrics.to_string());
+        for (const auto& line : metrics.mask_set_summaries())
+            LOG_INFO("{}", line);
+        if (metrics_out) {
+            *metrics_out = metrics;
+        }
+        latest_evaluation_ = std::move(metrics);
+        if (evaluation_callback_ && latest_evaluation_) {
+            evaluation_callback_(*latest_evaluation_);
+        }
+        if (save_report) {
+            evaluator_->save_report();
+        }
+        photometric_loss_.arena().shrink_to_required();
         return {};
     }
 
@@ -4216,6 +4579,14 @@ namespace geosun::splat::training {
                                       : StepDisposition::Stop;
                 } else {
                     oom_steps_in_a_row = 0;
+                    const double prev_step_ms = wall_step_ms_ema_.load(std::memory_order_relaxed);
+                    wall_step_ms_ema_.store(
+                        prev_step_ms <= 0.0 ? training_step_ms : (0.85 * prev_step_ms + 0.15 * training_step_ms),
+                        std::memory_order_relaxed);
+                    const double prev_wait_ms = prefetch_wait_ms_ema_.load(std::memory_order_relaxed);
+                    prefetch_wait_ms_ema_.store(
+                        prev_wait_ms <= 0.0 ? dl_wait_ms : (0.85 * prev_wait_ms + 0.15 * dl_wait_ms),
+                        std::memory_order_relaxed);
                     train_dataloader->observe_training_iteration(
                         training_step_ms, dl_wait_ms, iter);
                 }
@@ -4346,6 +4717,7 @@ namespace geosun::splat::training {
             if (auto cropped = crop_to_training_cropbox(); !cropped) {
                 append_terminal_error(std::move(cropped).error());
             } else if (strategy_) {
+                roi_cropped_.store(true, std::memory_order_release);
                 log_and_save_model_health(
                     params_.dataset.output_path.empty() ? std::filesystem::path{} : (params_.dataset.output_path / "model_health_post_crop.json"),
                     terminal_iteration,
@@ -4644,6 +5016,7 @@ namespace geosun::splat::training {
         }
 
         current_iteration_ = *result;
+        update_perf_memory_cache();
 
         LOG_INFO("Restored training state from checkpoint at iteration {}", *result);
         return result;
