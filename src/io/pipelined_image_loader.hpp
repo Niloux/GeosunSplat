@@ -643,6 +643,7 @@ namespace geosun::splat::io {
         struct InFlightSpill {
             std::shared_ptr<std::vector<uint8_t>> data;
             std::uint64_t token = 0;
+            size_t size_bytes = 0;
         };
         struct SpillFileRef {
             size_t readers = 0;
@@ -651,6 +652,7 @@ namespace geosun::splat::io {
         std::list<std::string> jpeg_lru_list_; // front = MRU, back = LRU
         std::unordered_map<std::string, JpegCacheEntry> jpeg_cache_;
         std::unordered_map<std::string, InFlightSpill> in_flight_spills_;
+        size_t in_flight_spill_bytes_ = 0;
         std::unordered_map<std::uint64_t, SpillFileRef> spill_file_refs_;
         mutable std::mutex jpeg_cache_mutex_;
         std::condition_variable spill_io_cv_;

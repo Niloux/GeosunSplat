@@ -480,8 +480,30 @@ namespace geosun::splat::io {
                 if (entry.lru_it == loader.jpeg_lru_list_.end() || *entry.lru_it != key)
                     return false;
             }
-            return loader.in_flight_spills_.empty() && loader.active_spill_writers_ == 0 &&
-                   loader.spill_file_refs_.empty();
+            return loader.in_flight_spills_.empty() && loader.in_flight_spill_bytes_ == 0 &&
+                   loader.active_spill_writers_ == 0 && loader.spill_file_refs_.empty();
+        }
+        static size_t in_flight_spill_bytes(const PipelinedImageLoader& loader) {
+            std::lock_guard<std::mutex> lock(loader.jpeg_cache_mutex_);
+            return loader.in_flight_spill_bytes_;
+        }
+        static void inject_in_flight_spill(PipelinedImageLoader& loader,
+                                           const std::string& key,
+                                           std::shared_ptr<std::vector<uint8_t>> data) {
+            std::lock_guard<std::mutex> lock(loader.jpeg_cache_mutex_);
+            const size_t size = data->size();
+            const std::uint64_t token = ++loader.spill_token_sequence_;
+            loader.in_flight_spills_.emplace(
+                key, PipelinedImageLoader::InFlightSpill{std::move(data), token, size});
+            loader.in_flight_spill_bytes_ += size;
+        }
+        static void clear_in_flight_spill(PipelinedImageLoader& loader, const std::string& key) {
+            std::lock_guard<std::mutex> lock(loader.jpeg_cache_mutex_);
+            if (const auto it = loader.in_flight_spills_.find(key);
+                it != loader.in_flight_spills_.end()) {
+                loader.in_flight_spill_bytes_ -= it->second.size_bytes;
+                loader.in_flight_spills_.erase(it);
+            }
         }
         static std::optional<std::filesystem::path> spill_path_for(
             const PipelinedImageLoader& loader,
@@ -710,6 +732,50 @@ TEST(NvJpegIoTest, UnlockedSpillConcurrentLookupAndRecoveryRepromotion) {
         PipelinedImageLoaderCacheTestAccess::relieve_pressure_at(loader, kT0 + 5100 * kMs, kFakeTotal, kFakeAvailable);
         EXPECT_EQ(loader.get_stats().jpeg_cache_entries, 8u);
         EXPECT_EQ(loader.get_stats().jpeg_cache_bytes, 8u * kEntryBytes);
+        EXPECT_TRUE(PipelinedImageLoaderCacheTestAccess::verify_lru_invariants(loader));
+    }
+
+    // 5. Live in-flight spill bytes gate re-promotion and eviction budget, then drain cleanly to zero.
+    {
+        const size_t cur_ram = loader.get_stats().jpeg_cache_bytes;
+        ASSERT_EQ(cur_ram, 8u * kEntryBytes); // 128 KiB cached, 128 KiB remaining under 256 KiB budget
+        ASSERT_EQ(PipelinedImageLoaderCacheTestAccess::in_flight_spill_bytes(loader), 0u);
+
+        // Pin 128 KiB as in-flight spill so cached + in_flight == max_cache_bytes (256 KiB).
+        PipelinedImageLoaderCacheTestAccess::inject_in_flight_spill(
+            loader, "inflight_blocker", make_tagged_payload(999u, 1u, 128u * 1024u));
+        ASSERT_EQ(PipelinedImageLoaderCacheTestAccess::in_flight_spill_bytes(loader), 128u * 1024u);
+
+        // Re-promotion of a spilled entry must be blocked while live RAM is at budget.
+        ASSERT_TRUE(PipelinedImageLoaderCacheTestAccess::spill_path_for(loader, "key_1").has_value());
+        auto blocked_get = PipelinedImageLoaderCacheTestAccess::get(loader, "key_1");
+        ASSERT_NE(blocked_get, nullptr);
+        EXPECT_TRUE(verify_tagged_payload(*blocked_get, 1u, kEntryBytes));
+        EXPECT_EQ(loader.get_stats().jpeg_cache_bytes, 8u * kEntryBytes);
+        EXPECT_TRUE(PipelinedImageLoaderCacheTestAccess::spill_path_for(loader, "key_1").has_value());
+
+        // Inserting 16 KiB while cached (128 KiB) + in_flight (128 KiB) == 256 KiB must evict 1 entry
+        // so cached remains 128 KiB instead of growing to 144 KiB.
+        PipelinedImageLoaderCacheTestAccess::put(
+            loader, "budget_probe", make_tagged_payload(888u, 1u, kEntryBytes));
+        EXPECT_EQ(loader.get_stats().jpeg_cache_bytes, 8u * kEntryBytes);
+        EXPECT_EQ(PipelinedImageLoaderCacheTestAccess::in_flight_spill_bytes(loader), 128u * 1024u);
+
+        // Once the in-flight spill finishes draining, in_flight_spill_bytes_ returns to 0 and
+        // re-promotion succeeds when budget allows.
+        PipelinedImageLoaderCacheTestAccess::clear_in_flight_spill(loader, "inflight_blocker");
+        ASSERT_EQ(PipelinedImageLoaderCacheTestAccess::in_flight_spill_bytes(loader), 0u);
+        auto unblocked_get = PipelinedImageLoaderCacheTestAccess::get(loader, "key_1");
+        ASSERT_NE(unblocked_get, nullptr);
+        EXPECT_TRUE(verify_tagged_payload(*unblocked_get, 1u, kEntryBytes));
+        const size_t available = get_available_physical_memory();
+        const size_t repromote_threshold =
+            static_cast<size_t>(static_cast<double>(total_phys) * 0.10) +
+            static_cast<size_t>(static_cast<double>(total_phys) * 0.10);
+        if (available > repromote_threshold) {
+            EXPECT_EQ(loader.get_stats().jpeg_cache_bytes, 9u * kEntryBytes);
+            EXPECT_FALSE(PipelinedImageLoaderCacheTestAccess::spill_path_for(loader, "key_1").has_value());
+        }
         EXPECT_TRUE(PipelinedImageLoaderCacheTestAccess::verify_lru_invariants(loader));
     }
 }

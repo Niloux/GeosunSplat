@@ -1778,12 +1778,16 @@ namespace geosun::splat::io {
                 if (can_repromote) {
                     const auto spill_it = spill_cache_.find(cache_key);
                     const size_t cached = jpeg_cache_bytes_.load(std::memory_order_relaxed);
+                    const size_t live_ram_bytes =
+                        cached <= std::numeric_limits<size_t>::max() - in_flight_spill_bytes_
+                            ? cached + in_flight_spill_bytes_
+                            : std::numeric_limits<size_t>::max();
                     if (spill_it != spill_cache_.end() &&
                         spill_it->second.spill_id == read_spill_id &&
                         jpeg_cache_.find(cache_key) == jpeg_cache_.end() &&
                         in_flight_spills_.find(cache_key) == in_flight_spills_.end() &&
-                        cached <= config_.max_cache_bytes &&
-                        data->size() <= config_.max_cache_bytes - cached) {
+                        live_ram_bytes <= config_.max_cache_bytes &&
+                        data->size() <= config_.max_cache_bytes - live_ram_bytes) {
                         jpeg_lru_list_.push_front(cache_key);
                         try {
                             jpeg_cache_.emplace(
@@ -1838,7 +1842,10 @@ namespace geosun::splat::io {
                 jpeg_lru_list_.erase(it->second.lru_it);
                 jpeg_cache_.erase(it);
             }
-            in_flight_spills_.erase(cache_key);
+            if (const auto it = in_flight_spills_.find(cache_key); it != in_flight_spills_.end()) {
+                in_flight_spill_bytes_ -= it->second.size_bytes;
+                in_flight_spills_.erase(it);
+            }
             if (const auto it = spill_cache_.find(cache_key); it != spill_cache_.end()) {
                 spill_cache_bytes_ -= it->second.size_bytes;
                 schedule_spill_file_remove_locked(
@@ -1860,6 +1867,7 @@ namespace geosun::splat::io {
                         if (const auto inflight = in_flight_spills_.find(item.key);
                             inflight != in_flight_spills_.end() &&
                             inflight->second.token == item.token) {
+                            in_flight_spill_bytes_ -= inflight->second.size_bytes;
                             in_flight_spills_.erase(inflight);
                         }
                     }
@@ -1886,7 +1894,10 @@ namespace geosun::splat::io {
                 jpeg_lru_list_.erase(it->second.lru_it);
                 jpeg_cache_.erase(it);
             }
-            in_flight_spills_.erase(cache_key);
+            if (const auto it = in_flight_spills_.find(cache_key); it != in_flight_spills_.end()) {
+                in_flight_spill_bytes_ -= it->second.size_bytes;
+                in_flight_spills_.erase(it);
+            }
             if (const auto it = spill_cache_.find(cache_key); it != spill_cache_.end()) {
                 spill_cache_bytes_ -= it->second.size_bytes;
                 schedule_spill_file_remove_locked(
@@ -1900,17 +1911,26 @@ namespace geosun::splat::io {
     void PipelinedImageLoader::evict_jpeg_cache_if_needed_locked(
         const size_t required_bytes,
         std::vector<PendingSpillItem>& pending_spills) {
+        const size_t cached = jpeg_cache_bytes_.load(std::memory_order_relaxed);
+        const size_t live_ram_bytes =
+            cached <= std::numeric_limits<size_t>::max() - in_flight_spill_bytes_
+                ? cached + in_flight_spill_bytes_
+                : std::numeric_limits<size_t>::max();
         size_t target = config_.max_cache_bytes;
         const size_t available = get_available_physical_memory();
         const size_t min_free = static_cast<size_t>(
             static_cast<double>(get_total_physical_memory()) * HOST_FREE_RAM_EVICTION_RATIO);
 
         if (available < min_free + required_bytes) {
-            target = std::min(target, jpeg_cache_bytes_.load(std::memory_order_relaxed) / 2);
+            target = std::min(target, live_ram_bytes / 2);
         }
 
+        const size_t reserved =
+            in_flight_spill_bytes_ <= std::numeric_limits<size_t>::max() - required_bytes
+                ? in_flight_spill_bytes_ + required_bytes
+                : std::numeric_limits<size_t>::max();
         (void)extract_least_recent_until_locked(
-            target > required_bytes ? target - required_bytes : 0, pending_spills);
+            target > reserved ? target - reserved : 0, pending_spills);
     }
 
     size_t PipelinedImageLoader::extract_least_recent_until_locked(
@@ -1942,11 +1962,19 @@ namespace geosun::splat::io {
         std::vector<PendingSpillItem>& pending_spills) {
         if (!data || run_spill_folder_.empty())
             return;
+        const size_t data_size = data->size();
         pending_spills.reserve(pending_spills.size() + 1);
         const std::uint64_t spill_id = ++spill_sequence_;
         const std::uint64_t token = ++spill_token_sequence_;
         const auto path = run_spill_folder_ / ("blob_" + std::to_string(spill_id) + ".bin");
-        in_flight_spills_[cache_key] = InFlightSpill{data, token};
+        if (const auto existing = in_flight_spills_.find(cache_key);
+            existing != in_flight_spills_.end()) {
+            in_flight_spill_bytes_ -= existing->second.size_bytes;
+            existing->second = InFlightSpill{data, token, data_size};
+        } else {
+            in_flight_spills_.emplace(cache_key, InFlightSpill{data, token, data_size});
+        }
+        in_flight_spill_bytes_ += data_size;
         pending_spills.push_back(
             PendingSpillItem{cache_key, std::move(data), path, spill_id, token});
     }
@@ -2121,6 +2149,7 @@ namespace geosun::splat::io {
                     it != in_flight_spills_.end() &&
                     it->second.token == item.token;
                 if (still_current) {
+                    in_flight_spill_bytes_ -= it->second.size_bytes;
                     in_flight_spills_.erase(it);
                     if (write_ok) {
                         if (const auto old_spill = spill_cache_.find(item.key);
@@ -2154,6 +2183,7 @@ namespace geosun::splat::io {
             folder_to_remove = std::move(run_spill_folder_);
             run_spill_folder_.clear();
             in_flight_spills_.clear();
+            in_flight_spill_bytes_ = 0;
             spill_cache_.clear();
             spill_cache_bytes_ = 0;
             spill_io_cv_.wait(lock, [this] {
