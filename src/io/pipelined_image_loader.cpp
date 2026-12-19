@@ -45,6 +45,10 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <malloc.h>
 #include <windows.h>
 #else
 #include <csignal>
@@ -172,11 +176,15 @@ namespace geosun::splat::io {
 
         constexpr double HOST_FREE_RAM_EVICTION_RATIO = 0.10;
         constexpr double HOST_FREE_RAM_RELIEF_HYSTERESIS_RATIO = 0.05;
+        constexpr double HOST_FREE_RAM_REPROMOTE_HEADROOM_RATIO = 0.10;
         constexpr std::chrono::milliseconds HOST_MEMORY_CHECK_INTERVAL{500};
 
         void return_freed_heap_to_os() {
 #ifdef __GLIBC__
             malloc_trim(0);
+#elif defined(_WIN32)
+            (void)_heapmin();
+            (void)HeapCompact(GetProcessHeap(), 0);
 #endif
         }
     } // namespace
@@ -647,7 +655,7 @@ namespace geosun::splat::io {
             config_.decode_frame_ring_capacity, 4, DECODE_FRAME_RING_CAPACITY);
         if (config_.max_cache_bytes == 0)
             config_.max_cache_bytes = static_cast<size_t>(
-                static_cast<double>(get_total_physical_memory()) * 0.90);
+                static_cast<double>(get_total_physical_memory()) * 0.55);
         raw_cache_budget_bytes_ = std::min(
             config_.max_cache_bytes,
             static_cast<size_t>(static_cast<double>(get_total_physical_memory()) *
@@ -1121,6 +1129,7 @@ namespace geosun::splat::io {
     }
 
     std::filesystem::path PipelinedImageLoader::run_spill_directory() const {
+        std::lock_guard<std::mutex> lock(jpeg_cache_mutex_);
         return run_spill_folder_;
     }
 
@@ -1707,60 +1716,161 @@ namespace geosun::splat::io {
     std::shared_ptr<std::vector<uint8_t>> PipelinedImageLoader::get_from_jpeg_cache(const std::string& cache_key) {
         relieve_host_memory_pressure();
         std::filesystem::path spill_path;
+        std::uint64_t read_spill_id = 0;
         {
             std::lock_guard<std::mutex> lock(jpeg_cache_mutex_);
             if (const auto it = jpeg_cache_.find(cache_key); it != jpeg_cache_.end()) {
-                it->second.last_access = std::chrono::steady_clock::now();
+                jpeg_lru_list_.splice(jpeg_lru_list_.begin(), jpeg_lru_list_, it->second.lru_it);
+                return it->second.data;
+            }
+            if (const auto it = in_flight_spills_.find(cache_key); it != in_flight_spills_.end()) {
                 return it->second.data;
             }
             if (const auto it = spill_cache_.find(cache_key); it != spill_cache_.end()) {
                 it->second.last_access = std::chrono::steady_clock::now();
                 spill_path = it->second.path;
+                read_spill_id = it->second.spill_id;
+                ++spill_file_refs_[read_spill_id].readers;
             }
         }
 
         if (spill_path.empty())
             return nullptr;
+
+        std::shared_ptr<std::vector<uint8_t>> data;
+        bool read_failed = false;
         try {
-            return std::make_shared<std::vector<uint8_t>>(read_file(spill_path));
+            data = std::make_shared<std::vector<uint8_t>>(read_file(spill_path));
         } catch (const std::exception& e) {
+            read_failed = true;
             LOG_WARN("[PipelinedImageLoader] Run spill read failed for {}: {}",
                      geosun::splat::core::path_to_utf8(spill_path), e.what());
-            std::lock_guard<std::mutex> lock(jpeg_cache_mutex_);
-            if (const auto it = spill_cache_.find(cache_key); it != spill_cache_.end()) {
-                spill_cache_bytes_ -= it->second.size_bytes;
-                std::error_code ec;
-                geosun::splat::core::native_fs::remove(it->second.path, ec);
-                spill_cache_.erase(it);
-            }
-            return nullptr;
         }
+
+        std::vector<std::filesystem::path> files_to_remove;
+        auto release_spill_reader_locked = [&] {
+            if (const auto ref_it = spill_file_refs_.find(read_spill_id);
+                ref_it != spill_file_refs_.end()) {
+                if (--ref_it->second.readers == 0) {
+                    const bool do_remove = ref_it->second.remove_pending;
+                    spill_file_refs_.erase(ref_it);
+                    if (do_remove)
+                        files_to_remove.push_back(spill_path);
+                    if (spill_file_refs_.empty())
+                        spill_io_cv_.notify_all();
+                }
+            }
+        };
+
+        if (!read_failed && data) {
+            const size_t total = get_total_physical_memory();
+            const size_t min_free = static_cast<size_t>(
+                static_cast<double>(total) * HOST_FREE_RAM_EVICTION_RATIO);
+            const size_t repromote_headroom = static_cast<size_t>(
+                static_cast<double>(total) * HOST_FREE_RAM_REPROMOTE_HEADROOM_RATIO);
+            const size_t available = get_available_physical_memory();
+            const bool can_repromote =
+                available > min_free + repromote_headroom &&
+                data->size() <= config_.max_cache_bytes;
+
+            {
+                std::unique_lock<std::mutex> lock(jpeg_cache_mutex_);
+                if (can_repromote) {
+                    const auto spill_it = spill_cache_.find(cache_key);
+                    const size_t cached = jpeg_cache_bytes_.load(std::memory_order_relaxed);
+                    if (spill_it != spill_cache_.end() &&
+                        spill_it->second.spill_id == read_spill_id &&
+                        jpeg_cache_.find(cache_key) == jpeg_cache_.end() &&
+                        in_flight_spills_.find(cache_key) == in_flight_spills_.end() &&
+                        cached <= config_.max_cache_bytes &&
+                        data->size() <= config_.max_cache_bytes - cached) {
+                        jpeg_lru_list_.push_front(cache_key);
+                        try {
+                            jpeg_cache_.emplace(
+                                cache_key,
+                                JpegCacheEntry{data, jpeg_lru_list_.begin(), data->size()});
+                        } catch (...) {
+                            jpeg_lru_list_.pop_front();
+                            release_spill_reader_locked();
+                            lock.unlock();
+                            remove_files_unlocked(files_to_remove);
+                            throw;
+                        }
+                        jpeg_cache_bytes_ += data->size();
+                        spill_cache_bytes_ -= spill_it->second.size_bytes;
+                        schedule_spill_file_remove_locked(
+                            read_spill_id, spill_it->second.path, files_to_remove);
+                        spill_cache_.erase(spill_it);
+                    }
+                }
+                release_spill_reader_locked();
+            }
+            remove_files_unlocked(files_to_remove);
+            return data;
+        }
+
+        {
+            std::lock_guard<std::mutex> lock(jpeg_cache_mutex_);
+            if (const auto spill_it = spill_cache_.find(cache_key);
+                spill_it != spill_cache_.end() && spill_it->second.spill_id == read_spill_id) {
+                spill_cache_bytes_ -= spill_it->second.size_bytes;
+                schedule_spill_file_remove_locked(
+                    read_spill_id, spill_it->second.path, files_to_remove);
+                spill_cache_.erase(spill_it);
+            }
+            release_spill_reader_locked();
+        }
+        remove_files_unlocked(files_to_remove);
+        return nullptr;
     }
 
     void PipelinedImageLoader::put_in_jpeg_cache(const std::string& cache_key, std::shared_ptr<std::vector<uint8_t>> data) {
         if (!data)
             return;
         const size_t size = data->size();
+        std::vector<PendingSpillItem> pending_spills;
+        std::vector<std::filesystem::path> files_to_remove;
+        std::filesystem::path spill_folder;
         {
             std::lock_guard<std::mutex> lock(jpeg_cache_mutex_);
             if (const auto it = jpeg_cache_.find(cache_key); it != jpeg_cache_.end()) {
                 jpeg_cache_bytes_ -= it->second.size_bytes;
+                jpeg_lru_list_.erase(it->second.lru_it);
                 jpeg_cache_.erase(it);
             }
+            in_flight_spills_.erase(cache_key);
             if (const auto it = spill_cache_.find(cache_key); it != spill_cache_.end()) {
                 spill_cache_bytes_ -= it->second.size_bytes;
-                std::error_code ec;
-                geosun::splat::core::native_fs::remove(it->second.path, ec);
+                schedule_spill_file_remove_locked(
+                    it->second.spill_id, it->second.path, files_to_remove);
                 spill_cache_.erase(it);
             }
-            evict_jpeg_cache_if_needed(size);
+
             if (size > config_.max_cache_bytes) {
-                spill_cache_entry_locked(cache_key, data);
+                enqueue_spill_locked(cache_key, std::move(data), pending_spills);
             } else {
-                jpeg_cache_[cache_key] = JpegCacheEntry{data, std::chrono::steady_clock::now(), size};
+                evict_jpeg_cache_if_needed_locked(size, pending_spills);
+                jpeg_lru_list_.push_front(cache_key);
+                try {
+                    jpeg_cache_.emplace(
+                        cache_key, JpegCacheEntry{std::move(data), jpeg_lru_list_.begin(), size});
+                } catch (...) {
+                    jpeg_lru_list_.pop_front();
+                    for (const auto& item : pending_spills) {
+                        if (const auto inflight = in_flight_spills_.find(item.key);
+                            inflight != in_flight_spills_.end() &&
+                            inflight->second.token == item.token) {
+                            in_flight_spills_.erase(inflight);
+                        }
+                    }
+                    throw;
+                }
                 jpeg_cache_bytes_ += size;
             }
+            begin_spill_batch_locked(pending_spills, spill_folder);
         }
+        remove_files_unlocked(files_to_remove);
+        write_spilled_items_unlocked(std::move(pending_spills), spill_folder);
     }
 
     void PipelinedImageLoader::put_in_jpeg_cache(const std::string& cache_key, std::vector<uint8_t>&& data) {
@@ -1768,53 +1878,119 @@ namespace geosun::splat::io {
     }
 
     void PipelinedImageLoader::invalidate_cache_entry(const std::string& cache_key) {
-        std::lock_guard<std::mutex> lock(jpeg_cache_mutex_);
-        if (const auto it = jpeg_cache_.find(cache_key); it != jpeg_cache_.end()) {
-            jpeg_cache_bytes_ -= it->second.size_bytes;
-            jpeg_cache_.erase(it);
+        std::vector<std::filesystem::path> files_to_remove;
+        {
+            std::lock_guard<std::mutex> lock(jpeg_cache_mutex_);
+            if (const auto it = jpeg_cache_.find(cache_key); it != jpeg_cache_.end()) {
+                jpeg_cache_bytes_ -= it->second.size_bytes;
+                jpeg_lru_list_.erase(it->second.lru_it);
+                jpeg_cache_.erase(it);
+            }
+            in_flight_spills_.erase(cache_key);
+            if (const auto it = spill_cache_.find(cache_key); it != spill_cache_.end()) {
+                spill_cache_bytes_ -= it->second.size_bytes;
+                schedule_spill_file_remove_locked(
+                    it->second.spill_id, it->second.path, files_to_remove);
+                spill_cache_.erase(it);
+            }
         }
-        if (const auto it = spill_cache_.find(cache_key); it != spill_cache_.end()) {
-            spill_cache_bytes_ -= it->second.size_bytes;
-            std::error_code ec;
-            geosun::splat::core::native_fs::remove(it->second.path, ec);
-            spill_cache_.erase(it);
-        }
+        remove_files_unlocked(files_to_remove);
     }
 
-    void PipelinedImageLoader::evict_jpeg_cache_if_needed(size_t required_bytes) {
+    void PipelinedImageLoader::evict_jpeg_cache_if_needed_locked(
+        const size_t required_bytes,
+        std::vector<PendingSpillItem>& pending_spills) {
         size_t target = config_.max_cache_bytes;
         const size_t available = get_available_physical_memory();
-        const size_t min_free = static_cast<size_t>(get_total_physical_memory() * HOST_FREE_RAM_EVICTION_RATIO);
+        const size_t min_free = static_cast<size_t>(
+            static_cast<double>(get_total_physical_memory()) * HOST_FREE_RAM_EVICTION_RATIO);
 
         if (available < min_free + required_bytes) {
-            target = std::min(target, jpeg_cache_bytes_.load() / 2);
+            target = std::min(target, jpeg_cache_bytes_.load(std::memory_order_relaxed) / 2);
         }
 
-        spill_least_recent_until_locked(target > required_bytes ? target - required_bytes : 0);
+        (void)extract_least_recent_until_locked(
+            target > required_bytes ? target - required_bytes : 0, pending_spills);
     }
 
-    size_t PipelinedImageLoader::spill_least_recent_until_locked(const size_t cached_bytes_target) {
+    size_t PipelinedImageLoader::extract_least_recent_until_locked(
+        const size_t cached_bytes_target,
+        std::vector<PendingSpillItem>& pending_spills) {
         size_t released = 0;
-        while (jpeg_cache_bytes_ > cached_bytes_target && !jpeg_cache_.empty()) {
-            const auto oldest = std::ranges::min_element(
-                jpeg_cache_, {}, [](const auto& entry) { return entry.second.last_access; });
-            const auto key = oldest->first;
-            const auto data = oldest->second.data;
-            jpeg_cache_bytes_ -= oldest->second.size_bytes;
-            released += oldest->second.size_bytes;
-            jpeg_cache_.erase(oldest);
-            spill_cache_entry_locked(key, data);
+        while (jpeg_cache_bytes_.load(std::memory_order_relaxed) > cached_bytes_target &&
+               !jpeg_lru_list_.empty()) {
+            const std::string key = jpeg_lru_list_.back();
+            const auto it = jpeg_cache_.find(key);
+            if (it == jpeg_cache_.end()) {
+                jpeg_lru_list_.pop_back();
+                continue;
+            }
+            auto data = std::move(it->second.data);
+            const size_t entry_bytes = it->second.size_bytes;
+            jpeg_cache_bytes_ -= entry_bytes;
+            released += entry_bytes;
+            jpeg_cache_.erase(it);
+            jpeg_lru_list_.pop_back();
+            enqueue_spill_locked(key, std::move(data), pending_spills);
         }
         return released;
     }
 
+    void PipelinedImageLoader::enqueue_spill_locked(
+        const std::string& cache_key,
+        std::shared_ptr<std::vector<uint8_t>> data,
+        std::vector<PendingSpillItem>& pending_spills) {
+        if (!data || run_spill_folder_.empty())
+            return;
+        pending_spills.reserve(pending_spills.size() + 1);
+        const std::uint64_t spill_id = ++spill_sequence_;
+        const std::uint64_t token = ++spill_token_sequence_;
+        const auto path = run_spill_folder_ / ("blob_" + std::to_string(spill_id) + ".bin");
+        in_flight_spills_[cache_key] = InFlightSpill{data, token};
+        pending_spills.push_back(
+            PendingSpillItem{cache_key, std::move(data), path, spill_id, token});
+    }
+
+    void PipelinedImageLoader::begin_spill_batch_locked(
+        const std::vector<PendingSpillItem>& pending_spills,
+        std::filesystem::path& spill_folder) {
+        if (!pending_spills.empty()) {
+            spill_folder = run_spill_folder_;
+            ++active_spill_writers_;
+        }
+    }
+
+    void PipelinedImageLoader::schedule_spill_file_remove_locked(
+        const std::uint64_t spill_id,
+        std::filesystem::path path,
+        std::vector<std::filesystem::path>& files_to_remove) {
+        if (const auto ref_it = spill_file_refs_.find(spill_id);
+            ref_it != spill_file_refs_.end()) {
+            ref_it->second.remove_pending = true;
+            return;
+        }
+        files_to_remove.push_back(std::move(path));
+    }
+
+    void PipelinedImageLoader::remove_files_unlocked(const std::vector<std::filesystem::path>& files) {
+        for (const auto& path : files) {
+            std::error_code ec;
+            geosun::splat::core::native_fs::remove(path, ec);
+        }
+    }
+
     size_t PipelinedImageLoader::release_host_cache(const size_t bytes) {
         size_t released = 0;
+        std::vector<PendingSpillItem> pending_spills;
+        std::filesystem::path spill_folder;
         {
             std::lock_guard<std::mutex> lock(jpeg_cache_mutex_);
-            const size_t cached = jpeg_cache_bytes_.load();
-            released = spill_least_recent_until_locked(cached > bytes ? cached - bytes : 0);
+            const size_t cached = jpeg_cache_bytes_.load(std::memory_order_relaxed);
+            released = extract_least_recent_until_locked(
+                cached > bytes ? cached - bytes : 0, pending_spills);
+            begin_spill_batch_locked(pending_spills, spill_folder);
         }
+        write_spilled_items_unlocked(std::move(pending_spills), spill_folder);
         if (released > 0) {
             return_freed_heap_to_os();
             LOG_INFO("[PipelinedImageLoader] Moved {:.1f} MiB of cached images from RAM to the run spill "
@@ -1838,63 +2014,160 @@ namespace geosun::splat::io {
         if (jpeg_cache_bytes_.load(std::memory_order_relaxed) == 0)
             return;
 
-        const size_t total = get_total_physical_memory();
-        const auto min_free = static_cast<size_t>(total * HOST_FREE_RAM_EVICTION_RATIO);
-        const size_t available = get_available_physical_memory();
-        if (available >= min_free)
+        const std::int64_t last_relief = last_host_relief_ns_.load(std::memory_order_relaxed);
+        if (last_relief > 0 && now - last_relief < kHostReliefCooldownNs) {
             return;
-        release_host_cache(min_free - available +
-                           static_cast<size_t>(total * HOST_FREE_RAM_RELIEF_HYSTERESIS_RATIO));
+        }
+
+        relieve_host_memory_pressure_with_snapshot(
+            now, get_total_physical_memory(), get_available_physical_memory());
     }
 
-    void PipelinedImageLoader::spill_cache_entry_locked(
-        const std::string& cache_key,
-        const std::shared_ptr<std::vector<uint8_t>>& data) {
-        if (!data || run_spill_folder_.empty())
+    void PipelinedImageLoader::relieve_host_memory_pressure_with_snapshot(
+        const std::int64_t now_ns,
+        const size_t total_phys,
+        const size_t available_phys) {
+        if (jpeg_cache_bytes_.load(std::memory_order_relaxed) == 0)
             return;
-        std::error_code space_error;
-        const auto space = geosun::splat::core::native_fs::space(run_spill_folder_, space_error);
-        if (space_error || space.available < config_.min_spill_free_bytes ||
-            space.available - config_.min_spill_free_bytes < data->size()) {
-            if (!spill_floor_reported_) {
-                LOG_WARN("[PipelinedImageLoader] Run spill stopped in {} ({}); evicted images are decoded again",
-                         geosun::splat::core::path_to_utf8(run_spill_folder_),
-                         space_error ? space_error.message()
-                                     : std::format("{:.1f} GiB free", static_cast<double>(space.available) / double(1ull << 30)));
-                spill_floor_reported_ = true;
-            }
+        const auto min_free = static_cast<size_t>(
+            static_cast<double>(total_phys) * HOST_FREE_RAM_EVICTION_RATIO);
+        if (available_phys >= min_free)
+            return;
+        std::int64_t last_relief = last_host_relief_ns_.load(std::memory_order_relaxed);
+        if (last_relief > 0 && now_ns - last_relief < kHostReliefCooldownNs) {
             return;
         }
+        if (!last_host_relief_ns_.compare_exchange_strong(
+                last_relief, now_ns, std::memory_order_acq_rel)) {
+            return;
+        }
+        release_host_cache(min_free - available_phys +
+                           static_cast<size_t>(
+                               static_cast<double>(total_phys) * HOST_FREE_RAM_RELIEF_HYSTERESIS_RATIO));
+    }
 
-        const auto path = run_spill_folder_ /
-                          ("blob_" + std::to_string(++spill_sequence_) + ".bin");
-        std::ofstream file;
-        if (!geosun::splat::core::open_file_for_write(path, std::ios::binary, file)) {
-            LOG_WARN("[PipelinedImageLoader] Failed to open run spill: {}", geosun::splat::core::path_to_utf8(path));
+    void PipelinedImageLoader::write_spilled_items_unlocked(
+        std::vector<PendingSpillItem> items,
+        const std::filesystem::path& spill_folder) {
+        if (items.empty())
             return;
+        struct WriterGuard {
+            PipelinedImageLoader* self;
+            ~WriterGuard() {
+                std::lock_guard<std::mutex> lock(self->jpeg_cache_mutex_);
+                if (self->active_spill_writers_ > 0)
+                    --self->active_spill_writers_;
+                if (self->active_spill_writers_ == 0)
+                    self->spill_io_cv_.notify_all();
+            }
+        } guard{this};
+
+        std::vector<std::filesystem::path> files_to_remove;
+        for (auto& item : items) {
+            if (!item.data)
+                continue;
+            {
+                std::lock_guard<std::mutex> lock(jpeg_cache_mutex_);
+                const auto it = in_flight_spills_.find(item.key);
+                if (run_spill_folder_.empty() ||
+                    it == in_flight_spills_.end() ||
+                    it->second.token != item.token) {
+                    continue;
+                }
+            }
+
+            bool write_ok = false;
+            bool attempted_file = false;
+            if (!spill_folder.empty()) {
+                std::error_code space_error;
+                const auto space = geosun::splat::core::native_fs::space(spill_folder, space_error);
+                if (space_error || space.available < config_.min_spill_free_bytes ||
+                    space.available - config_.min_spill_free_bytes < item.data->size()) {
+                    if (!spill_floor_reported_.exchange(true, std::memory_order_relaxed)) {
+                        LOG_WARN("[PipelinedImageLoader] Run spill stopped in {} ({}); evicted images are decoded again",
+                                 geosun::splat::core::path_to_utf8(spill_folder),
+                                 space_error ? space_error.message()
+                                             : std::format("{:.1f} GiB free",
+                                                           static_cast<double>(space.available) / double(1ull << 30)));
+                    }
+                } else {
+                    attempted_file = true;
+                    std::ofstream file;
+                    if (!geosun::splat::core::open_file_for_write(item.path, std::ios::binary, file)) {
+                        LOG_WARN("[PipelinedImageLoader] Failed to open run spill: {}",
+                                 geosun::splat::core::path_to_utf8(item.path));
+                    } else {
+                        if (!item.data->empty()) {
+                            file.write(reinterpret_cast<const char*>(item.data->data()),
+                                       static_cast<std::streamsize>(item.data->size()));
+                        }
+                        const bool body_ok = file.good();
+                        file.close();
+                        write_ok = body_ok && !file.fail();
+                        if (!write_ok) {
+                            LOG_WARN("[PipelinedImageLoader] Failed to write run spill: {}",
+                                     geosun::splat::core::path_to_utf8(item.path));
+                        }
+                    }
+                }
+            }
+
+            const size_t data_size = item.data->size();
+            {
+                std::lock_guard<std::mutex> lock(jpeg_cache_mutex_);
+                const auto it = in_flight_spills_.find(item.key);
+                const bool still_current =
+                    !run_spill_folder_.empty() &&
+                    it != in_flight_spills_.end() &&
+                    it->second.token == item.token;
+                if (still_current) {
+                    in_flight_spills_.erase(it);
+                    if (write_ok) {
+                        if (const auto old_spill = spill_cache_.find(item.key);
+                            old_spill != spill_cache_.end()) {
+                            spill_cache_bytes_ -= old_spill->second.size_bytes;
+                            schedule_spill_file_remove_locked(
+                                old_spill->second.spill_id, old_spill->second.path, files_to_remove);
+                            spill_cache_.erase(old_spill);
+                        }
+                        spill_cache_.emplace(
+                            item.key,
+                            SpillCacheEntry{
+                                item.path, std::chrono::steady_clock::now(), data_size, item.spill_id});
+                        spill_cache_bytes_ += data_size;
+                    } else if (attempted_file) {
+                        files_to_remove.push_back(item.path);
+                    }
+                } else if (attempted_file) {
+                    files_to_remove.push_back(item.path);
+                }
+            }
+            item.data.reset();
         }
-        file.write(reinterpret_cast<const char*>(data->data()), static_cast<std::streamsize>(data->size()));
-        if (!file.good()) {
-            LOG_WARN("[PipelinedImageLoader] Failed to write run spill: {}", geosun::splat::core::path_to_utf8(path));
-            return;
-        }
-        spill_cache_[cache_key] = SpillCacheEntry{path, std::chrono::steady_clock::now(), data->size()};
-        spill_cache_bytes_ += data->size();
+        remove_files_unlocked(files_to_remove);
     }
 
     void PipelinedImageLoader::cleanup_run_spill_directory() {
-        if (run_spill_folder_.empty())
+        std::filesystem::path folder_to_remove;
+        {
+            std::unique_lock<std::mutex> lock(jpeg_cache_mutex_);
+            folder_to_remove = std::move(run_spill_folder_);
+            run_spill_folder_.clear();
+            in_flight_spills_.clear();
+            spill_cache_.clear();
+            spill_cache_bytes_ = 0;
+            spill_io_cv_.wait(lock, [this] {
+                return active_spill_writers_ == 0 && spill_file_refs_.empty();
+            });
+        }
+        if (folder_to_remove.empty())
             return;
         std::error_code ec;
-        geosun::splat::core::native_fs::remove_all(run_spill_folder_, ec);
+        geosun::splat::core::native_fs::remove_all(folder_to_remove, ec);
         if (ec) {
             LOG_WARN("[PipelinedImageLoader] Failed to remove run spill {}: {}",
-                     geosun::splat::core::path_to_utf8(run_spill_folder_), ec.message());
+                     geosun::splat::core::path_to_utf8(folder_to_remove), ec.message());
         }
-        run_spill_folder_.clear();
-        std::lock_guard<std::mutex> lock(jpeg_cache_mutex_);
-        spill_cache_.clear();
-        spill_cache_bytes_ = 0;
     }
 
     void PipelinedImageLoader::cleanup_stale_run_spill_directories() {

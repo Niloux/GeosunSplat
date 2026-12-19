@@ -6,6 +6,7 @@
 #include "core/image_io.hpp"
 #include "core/tensor.hpp"
 #include "io/nvjpeg_decoder.hpp"
+#include "io/pipelined_image_loader.hpp"
 
 #include <cuda_runtime.h>
 #include <gtest/gtest.h>
@@ -431,4 +432,284 @@ TEST(NvJpegIoTest, Uint16GrayscalePngDepthDecodeExact) {
         EXPECT_EQ(recovered, src[i]) << "Float depth mismatch at pixel " << i;
     }
     free_image_float(gray_f32);
+}
+
+namespace geosun::splat::io {
+    struct PipelinedImageLoaderCacheTestAccess {
+        static size_t max_cache_bytes(const PipelinedImageLoader& loader) {
+            return loader.config_.max_cache_bytes;
+        }
+        static void put(PipelinedImageLoader& loader,
+                        const std::string& key,
+                        std::shared_ptr<std::vector<uint8_t>> data) {
+            loader.put_in_jpeg_cache(key, std::move(data));
+        }
+        static std::shared_ptr<std::vector<uint8_t>> get(PipelinedImageLoader& loader,
+                                                         const std::string& key) {
+            return loader.get_from_jpeg_cache(key);
+        }
+        static size_t cached_bytes_exact(const PipelinedImageLoader& loader) {
+            std::lock_guard<std::mutex> lock(loader.jpeg_cache_mutex_);
+            size_t sum = 0;
+            for (const auto& [k, entry] : loader.jpeg_cache_) {
+                (void)k;
+                sum += entry.size_bytes;
+            }
+            return sum;
+        }
+        static size_t spilled_bytes_exact(const PipelinedImageLoader& loader) {
+            std::lock_guard<std::mutex> lock(loader.jpeg_cache_mutex_);
+            size_t sum = 0;
+            for (const auto& [k, entry] : loader.spill_cache_) {
+                (void)k;
+                sum += entry.size_bytes;
+            }
+            return sum;
+        }
+        static void relieve_pressure_at(PipelinedImageLoader& loader,
+                                        const std::int64_t now_ns,
+                                        const size_t total_phys,
+                                        const size_t available_phys) {
+            loader.relieve_host_memory_pressure_with_snapshot(now_ns, total_phys, available_phys);
+        }
+        static bool verify_lru_invariants(const PipelinedImageLoader& loader) {
+            std::lock_guard<std::mutex> lock(loader.jpeg_cache_mutex_);
+            if (loader.jpeg_lru_list_.size() != loader.jpeg_cache_.size())
+                return false;
+            for (const auto& [key, entry] : loader.jpeg_cache_) {
+                if (entry.lru_it == loader.jpeg_lru_list_.end() || *entry.lru_it != key)
+                    return false;
+            }
+            return loader.in_flight_spills_.empty() && loader.active_spill_writers_ == 0 &&
+                   loader.spill_file_refs_.empty();
+        }
+        static std::optional<std::filesystem::path> spill_path_for(
+            const PipelinedImageLoader& loader,
+            const std::string& key) {
+            std::lock_guard<std::mutex> lock(loader.jpeg_cache_mutex_);
+            if (const auto it = loader.spill_cache_.find(key); it != loader.spill_cache_.end())
+                return it->second.path;
+            return std::nullopt;
+        }
+    };
+} // namespace geosun::splat::io
+
+namespace {
+    std::shared_ptr<std::vector<uint8_t>> make_tagged_payload(const uint32_t key_id,
+                                                              const uint32_t version,
+                                                              const size_t size_bytes) {
+        auto buf = std::make_shared<std::vector<uint8_t>>(size_bytes);
+        if (size_bytes >= 8) {
+            std::memcpy(buf->data(), &key_id, sizeof(key_id));
+            std::memcpy(buf->data() + 4, &version, sizeof(version));
+        }
+        for (size_t i = 8; i < size_bytes; ++i) {
+            (*buf)[i] = static_cast<uint8_t>((key_id * 31u + version * 17u + i) & 0xFFu);
+        }
+        return buf;
+    }
+
+    bool verify_tagged_payload(const std::vector<uint8_t>& buf,
+                               const uint32_t key_id,
+                               const size_t expected_size,
+                               const uint32_t* exact_version = nullptr) {
+        if (buf.size() != expected_size || expected_size < 8)
+            return false;
+        uint32_t got_key = 0;
+        uint32_t got_ver = 0;
+        std::memcpy(&got_key, buf.data(), sizeof(got_key));
+        std::memcpy(&got_ver, buf.data() + 4, sizeof(got_ver));
+        if (got_key != key_id)
+            return false;
+        if (exact_version && got_ver != *exact_version)
+            return false;
+        for (size_t i = 8; i < expected_size; ++i) {
+            const uint8_t expected = static_cast<uint8_t>((key_id * 31u + got_ver * 17u + i) & 0xFFu);
+            if (buf[i] != expected)
+                return false;
+        }
+        return true;
+    }
+} // namespace
+
+TEST(NvJpegIoTest, UnlockedSpillConcurrentLookupAndRecoveryRepromotion) {
+    using geosun::splat::io::PipelinedImageLoader;
+    using geosun::splat::io::PipelinedImageLoaderCacheTestAccess;
+    using geosun::splat::io::PipelinedLoaderConfig;
+    using geosun::splat::io::get_available_physical_memory;
+    using geosun::splat::io::get_total_physical_memory;
+
+    const size_t total_phys = get_total_physical_memory();
+    ASSERT_GT(total_phys, 0u);
+
+    // 1. Default auto max_cache_bytes must be lowered to 0.55 * total_phys (<= 0.56 * total_phys).
+    {
+        PipelinedLoaderConfig default_cfg;
+        default_cfg.use_gpu_jpeg_decode = false;
+        default_cfg.io_threads = 0;
+        default_cfg.cold_process_threads = 0;
+        default_cfg.max_cache_bytes = 0;
+        PipelinedImageLoader loader(default_cfg);
+        const size_t cap = PipelinedImageLoaderCacheTestAccess::max_cache_bytes(loader);
+        EXPECT_LE(cap, static_cast<size_t>(static_cast<double>(total_phys) * 0.56))
+            << "cap=" << cap << " total_phys=" << total_phys;
+        EXPECT_GE(cap, static_cast<size_t>(static_cast<double>(total_phys) * 0.54))
+            << "cap=" << cap << " total_phys=" << total_phys;
+    }
+
+    constexpr size_t kBudgetBytes = 256u * 1024u;
+    constexpr size_t kEntryBytes = 16u * 1024u;
+    constexpr uint32_t kNumKeys = 24u; // 384 KiB > 256 KiB budget -> forces spilling
+
+    PipelinedLoaderConfig cfg;
+    cfg.use_gpu_jpeg_decode = false;
+    cfg.io_threads = 0;
+    cfg.cold_process_threads = 0;
+    cfg.max_cache_bytes = kBudgetBytes;
+    cfg.min_spill_free_bytes = 0;
+    PipelinedImageLoader loader(cfg);
+    ASSERT_FALSE(loader.run_spill_directory().empty());
+
+    // Pre-populate all keys once so every key exists before concurrent stress.
+    for (uint32_t k = 0; k < kNumKeys; ++k) {
+        PipelinedImageLoaderCacheTestAccess::put(
+            loader, "key_" + std::to_string(k), make_tagged_payload(k, 1u, kEntryBytes));
+    }
+
+    // 2. Concurrent readers, writers, and release_host_cache(128 KiB).
+    {
+        std::atomic<bool> stop{false};
+        std::atomic<bool> failed{false};
+        std::atomic<size_t> missing_keys{0};
+        std::atomic<size_t> corrupt_keys{0};
+        std::atomic<uint32_t> version_seq{2u};
+
+        std::vector<std::thread> workers;
+        // Writers overwriting existing keys with monotonically increasing versions.
+        for (int w = 0; w < 2; ++w) {
+            workers.emplace_back([&, w] {
+                for (int i = 0; i < 120; ++i) {
+                    const uint32_t k = static_cast<uint32_t>((i * 7 + w * 11) % kNumKeys);
+                    const uint32_t ver = version_seq.fetch_add(1u, std::memory_order_relaxed);
+                    PipelinedImageLoaderCacheTestAccess::put(
+                        loader, "key_" + std::to_string(k), make_tagged_payload(k, ver, kEntryBytes));
+                }
+            });
+        }
+        // Readers looking up keys concurrently with evictions and spills.
+        for (int r = 0; r < 3; ++r) {
+            workers.emplace_back([&, r] {
+                size_t iter = 0;
+                while (!stop.load(std::memory_order_relaxed) || iter < 60) {
+                    const uint32_t k = static_cast<uint32_t>((iter * 5 + r * 3) % kNumKeys);
+                    auto got = PipelinedImageLoaderCacheTestAccess::get(loader, "key_" + std::to_string(k));
+                    if (!got) {
+                        missing_keys.fetch_add(1u, std::memory_order_relaxed);
+                        failed.store(true, std::memory_order_relaxed);
+                    } else if (!verify_tagged_payload(*got, k, kEntryBytes)) {
+                        corrupt_keys.fetch_add(1u, std::memory_order_relaxed);
+                        failed.store(true, std::memory_order_relaxed);
+                    }
+                    ++iter;
+                    if (iter > 400)
+                        break;
+                }
+            });
+        }
+        // Evictor thread repeatedly spilling 128 KiB from RAM to disk.
+        std::thread evictor([&] {
+            for (int i = 0; i < 40; ++i) {
+                (void)loader.release_host_cache(128u * 1024u);
+                std::this_thread::yield();
+            }
+        });
+
+        for (size_t i = 0; i < 2; ++i)
+            workers[i].join();
+        evictor.join();
+        stop.store(true, std::memory_order_relaxed);
+        for (size_t i = 2; i < workers.size(); ++i)
+            workers[i].join();
+
+        EXPECT_FALSE(failed.load()) << "missing_keys=" << missing_keys.load()
+                                    << " corrupt_keys=" << corrupt_keys.load();
+        EXPECT_EQ(missing_keys.load(), 0u);
+        EXPECT_EQ(corrupt_keys.load(), 0u);
+
+        const auto stats = loader.get_stats();
+        EXPECT_LE(stats.jpeg_cache_bytes, kBudgetBytes);
+        EXPECT_EQ(stats.jpeg_cache_bytes, PipelinedImageLoaderCacheTestAccess::cached_bytes_exact(loader));
+        EXPECT_EQ(stats.spill_cache_bytes, PipelinedImageLoaderCacheTestAccess::spilled_bytes_exact(loader));
+        EXPECT_EQ(stats.jpeg_cache_entries + stats.spill_cache_entries, kNumKeys);
+        EXPECT_TRUE(PipelinedImageLoaderCacheTestAccess::verify_lru_invariants(loader));
+    }
+
+    // 3. Re-promotion: release all cached RAM entries to spill, then read one back when RAM & budget allow.
+    {
+        const size_t before_release_ram = loader.get_stats().jpeg_cache_bytes;
+        const size_t released = loader.release_host_cache(before_release_ram + kBudgetBytes);
+        EXPECT_EQ(released, before_release_ram);
+        const auto after_release = loader.get_stats();
+        ASSERT_EQ(after_release.jpeg_cache_entries, 0u);
+        ASSERT_EQ(after_release.jpeg_cache_bytes, 0u);
+        ASSERT_EQ(after_release.spill_cache_entries, kNumKeys);
+        EXPECT_TRUE(PipelinedImageLoaderCacheTestAccess::verify_lru_invariants(loader));
+
+        const auto key0_spill_path = PipelinedImageLoaderCacheTestAccess::spill_path_for(loader, "key_0");
+        ASSERT_TRUE(key0_spill_path.has_value());
+        std::error_code fs_ec;
+        ASSERT_TRUE(std::filesystem::exists(*key0_spill_path, fs_ec));
+
+        const size_t available = get_available_physical_memory();
+        const size_t min_free = static_cast<size_t>(static_cast<double>(total_phys) * 0.10);
+        const size_t repromote_threshold = min_free + static_cast<size_t>(static_cast<double>(total_phys) * 0.10);
+        if (available > repromote_threshold) {
+            auto got = PipelinedImageLoaderCacheTestAccess::get(loader, "key_0");
+            ASSERT_NE(got, nullptr);
+            EXPECT_TRUE(verify_tagged_payload(*got, 0u, kEntryBytes));
+
+            const auto after_read = loader.get_stats();
+            EXPECT_EQ(after_read.jpeg_cache_entries, 1u);
+            EXPECT_EQ(after_read.jpeg_cache_bytes, kEntryBytes);
+            EXPECT_EQ(after_read.spill_cache_entries, kNumKeys - 1u);
+            EXPECT_EQ(after_read.spill_cache_bytes,
+                      PipelinedImageLoaderCacheTestAccess::spilled_bytes_exact(loader));
+            EXPECT_FALSE(std::filesystem::exists(*key0_spill_path, fs_ec));
+            EXPECT_TRUE(PipelinedImageLoaderCacheTestAccess::verify_lru_invariants(loader));
+        } else {
+            GTEST_SKIP() << "Host free RAM below 20% re-promotion threshold";
+        }
+    }
+
+    // 4. Cooldown: repeated relief calls within 5s must NOT avalanche-evict remaining cached entries.
+    {
+        for (uint32_t k = 0; k < 16u; ++k) {
+            PipelinedImageLoaderCacheTestAccess::put(
+                loader, "cd_" + std::to_string(k), make_tagged_payload(100u + k, 1u, kEntryBytes));
+        }
+        ASSERT_EQ(loader.get_stats().jpeg_cache_bytes, kBudgetBytes);
+        ASSERT_EQ(loader.get_stats().jpeg_cache_entries, 16u);
+
+        // total = 1,000,000 => min_free = 100,000, hysteresis = 50,000, deficit = 1,000 => target release = 51,000 (4 entries = 64 KiB)
+        constexpr size_t kFakeTotal = 1'000'000u;
+        constexpr size_t kFakeAvailable = 99'000u;
+        constexpr std::int64_t kT0 = 100'000'000'000LL;
+        constexpr std::int64_t kMs = 1'000'000LL;
+
+        PipelinedImageLoaderCacheTestAccess::relieve_pressure_at(loader, kT0, kFakeTotal, kFakeAvailable);
+        EXPECT_EQ(loader.get_stats().jpeg_cache_entries, 12u);
+        EXPECT_EQ(loader.get_stats().jpeg_cache_bytes, 12u * kEntryBytes);
+
+        // Inside 5s cooldown (600ms and 4900ms later, past the 500ms check interval): no additional eviction.
+        PipelinedImageLoaderCacheTestAccess::relieve_pressure_at(loader, kT0 + 600 * kMs, kFakeTotal, kFakeAvailable);
+        EXPECT_EQ(loader.get_stats().jpeg_cache_entries, 12u);
+        PipelinedImageLoaderCacheTestAccess::relieve_pressure_at(loader, kT0 + 4900 * kMs, kFakeTotal, kFakeAvailable);
+        EXPECT_EQ(loader.get_stats().jpeg_cache_entries, 12u);
+
+        // After 5s cooldown expires: relief triggers again and evicts another 4 entries (64 KiB).
+        PipelinedImageLoaderCacheTestAccess::relieve_pressure_at(loader, kT0 + 5100 * kMs, kFakeTotal, kFakeAvailable);
+        EXPECT_EQ(loader.get_stats().jpeg_cache_entries, 8u);
+        EXPECT_EQ(loader.get_stats().jpeg_cache_bytes, 8u * kEntryBytes);
+        EXPECT_TRUE(PipelinedImageLoaderCacheTestAccess::verify_lru_invariants(loader));
+    }
 }

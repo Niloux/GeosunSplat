@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <future>
+#include <list>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -300,6 +301,8 @@ namespace geosun::splat::io {
         [[nodiscard]] std::filesystem::path run_spill_directory() const;
 
     private:
+        friend struct PipelinedImageLoaderCacheTestAccess;
+
         struct PrefetchedImage {
             size_t sequence_id;
             std::uint64_t loader_generation = 0;
@@ -533,15 +536,37 @@ namespace geosun::splat::io {
         CUevent_st* record_sidecar_ready_event(cudaStream_t stream);
         std::pair<int, int> sidecar_target_size(const PrefetchedImage& item, int src_w, int src_h) const;
 
+        struct PendingSpillItem {
+            std::string key;
+            std::shared_ptr<std::vector<uint8_t>> data;
+            std::filesystem::path path;
+            std::uint64_t spill_id = 0;
+            std::uint64_t token = 0;
+        };
+
         std::shared_ptr<std::vector<uint8_t>> get_from_jpeg_cache(const std::string& cache_key);
         void put_in_jpeg_cache(const std::string& cache_key, std::shared_ptr<std::vector<uint8_t>> data);
         void put_in_jpeg_cache(const std::string& cache_key, std::vector<uint8_t>&& data);
         void invalidate_cache_entry(const std::string& cache_key);
-        void evict_jpeg_cache_if_needed(size_t required_bytes);
-        size_t spill_least_recent_until_locked(size_t cached_bytes_target);
+        void evict_jpeg_cache_if_needed_locked(size_t required_bytes,
+                                               std::vector<PendingSpillItem>& pending_spills);
+        size_t extract_least_recent_until_locked(size_t cached_bytes_target,
+                                                 std::vector<PendingSpillItem>& pending_spills);
+        void enqueue_spill_locked(const std::string& cache_key,
+                                  std::shared_ptr<std::vector<uint8_t>> data,
+                                  std::vector<PendingSpillItem>& pending_spills);
+        void begin_spill_batch_locked(const std::vector<PendingSpillItem>& pending_spills,
+                                      std::filesystem::path& spill_folder);
+        void write_spilled_items_unlocked(std::vector<PendingSpillItem> items,
+                                          const std::filesystem::path& spill_folder);
+        void schedule_spill_file_remove_locked(std::uint64_t spill_id,
+                                               std::filesystem::path path,
+                                               std::vector<std::filesystem::path>& files_to_remove);
+        static void remove_files_unlocked(const std::vector<std::filesystem::path>& files);
         void relieve_host_memory_pressure();
-        void spill_cache_entry_locked(const std::string& cache_key,
-                                      const std::shared_ptr<std::vector<uint8_t>>& data);
+        void relieve_host_memory_pressure_with_snapshot(std::int64_t now_ns,
+                                                        size_t total_phys,
+                                                        size_t available_phys);
         void cleanup_run_spill_directory();
         static void cleanup_stale_run_spill_directories();
 
@@ -608,26 +633,44 @@ namespace geosun::splat::io {
         ThreadSafeQueue<PrefetchedImage> cold_queue_;
         ThreadSafeQueue<std::uint64_t> output_queue_;
 
+        static constexpr std::int64_t kHostReliefCooldownNs = 5'000'000'000LL;
+
         struct JpegCacheEntry {
             std::shared_ptr<std::vector<uint8_t>> data;
-            std::chrono::steady_clock::time_point last_access;
-            size_t size_bytes;
+            std::list<std::string>::iterator lru_it;
+            size_t size_bytes = 0;
         };
+        struct InFlightSpill {
+            std::shared_ptr<std::vector<uint8_t>> data;
+            std::uint64_t token = 0;
+        };
+        struct SpillFileRef {
+            size_t readers = 0;
+            bool remove_pending = false;
+        };
+        std::list<std::string> jpeg_lru_list_; // front = MRU, back = LRU
         std::unordered_map<std::string, JpegCacheEntry> jpeg_cache_;
+        std::unordered_map<std::string, InFlightSpill> in_flight_spills_;
+        std::unordered_map<std::uint64_t, SpillFileRef> spill_file_refs_;
         mutable std::mutex jpeg_cache_mutex_;
+        std::condition_variable spill_io_cv_;
+        size_t active_spill_writers_ = 0;
         std::atomic<size_t> jpeg_cache_bytes_{0};
         std::atomic<std::int64_t> next_host_memory_check_ns_{0};
+        std::atomic<std::int64_t> last_host_relief_ns_{0};
 
         struct SpillCacheEntry {
             std::filesystem::path path;
             std::chrono::steady_clock::time_point last_access;
             size_t size_bytes = 0;
+            std::uint64_t spill_id = 0;
         };
         std::unordered_map<std::string, SpillCacheEntry> spill_cache_;
         std::filesystem::path run_spill_folder_;
         size_t spill_cache_bytes_ = 0;
         std::uint64_t spill_sequence_ = 0;
-        bool spill_floor_reported_ = false;
+        std::uint64_t spill_token_sequence_ = 0;
+        std::atomic<bool> spill_floor_reported_{false};
 
         struct DecodedFrameRing;
         std::shared_ptr<DecodedFrameRing> decoded_frame_ring_;
